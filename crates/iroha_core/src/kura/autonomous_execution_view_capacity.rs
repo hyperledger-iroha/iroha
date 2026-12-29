@@ -251,11 +251,9 @@ impl Kura {
                     &index_path,
                     "lane block execution input",
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "failed to make existing lane block execution input durable",
-                        ),
-                        data_path,
+                    return Err(io_other_at(
+                        &data_path,
+                        "failed to make existing lane block execution input durable",
                     ));
                 }
                 return Ok(());
@@ -353,9 +351,9 @@ impl Kura {
             &publication.namespace,
         );
         if !wrote {
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist lane block execution input"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist lane block execution input",
             ));
         }
         let mut accounting_complete = before_bytes.is_some();
@@ -446,7 +444,7 @@ impl Kura {
                     false,
                     Some(&namespace),
                 )
-                .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+                .map_err(io_error_at(&index_path))?;
                 let layout = SidecarIndexLayout::read_from(&mut index, index_metadata.file.len())
                     .map_err(|reason| {
                     Self::invalid_lane_artifact_error(

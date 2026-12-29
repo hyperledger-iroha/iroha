@@ -6011,6 +6011,16 @@ mod tests {
     const TEST_GENESIS_HASH: [u8; 32] = [0x91; 32];
     const TEST_BLOCK_HEIGHT: u64 = 2;
 
+    // Keep each unchanged privacy-ISI assertion payload as one declarative case row.
+    macro_rules! privacy_isi_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+    }
+
     fn test_network_id() -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed(TEST_GENESIS_HASH),
@@ -6196,11 +6206,7 @@ mod tests {
                     .iter()
                     .zip(&public_keys)
                     .map(|(account, public_key)| {
-                        assert_eq!(
-                            account.public_key.as_bytes(),
-                            public_key.as_point().as_bytes(),
-                            "payment key order must equal the bootstrapped table"
-                        );
+                        privacy_isi_check!(eq => account.public_key.as_bytes(), public_key.as_point().as_bytes(), "payment key order must equal the bootstrapped table");
                         TwistedElGamalCiphertextV1::from_sec1_bytes(
                             account.encrypted_balance.left.as_bytes(),
                             account.encrypted_balance.right.as_bytes(),
@@ -6979,15 +6985,8 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, transaction)
             .expect_err("adversarial proof-managed submission must reject");
-        assert!(
-            format!("{error:?}").contains(expected_error),
-            "unexpected proof-managed rejection: {error:?}"
-        );
-        assert_eq!(
-            proof_managed_state_snapshot(transaction, config_key),
-            before,
-            "rejected submission mutated an exact root, head, nullifier, commitment/frontier, configuration, or budget byte: {error:?}"
-        );
+        privacy_isi_check!(bool => format!("{error:?}").contains(expected_error), "unexpected proof-managed rejection: {error:?}");
+        privacy_isi_check!(eq => proof_managed_state_snapshot(transaction, config_key), before, "rejected submission mutated an exact root, head, nullifier, commitment/frontier, configuration, or budget byte: {error:?}");
     }
 
     include!("privacy/core_state_tests.rs");
@@ -7143,11 +7142,7 @@ mod tests {
                     },
                 )
                 .expect_err("adversarial private-IVM apply must reject");
-                assert_eq!(
-                    proof_managed_state_snapshot(transaction, config_key),
-                    before,
-                    "rejected apply mutated roots, heads, nullifiers, commitments, config, or budget: {error:?}"
-                );
+                privacy_isi_check!(eq => proof_managed_state_snapshot(transaction, config_key), before, "rejected apply mutated roots, heads, nullifiers, commitments, config, or budget: {error:?}");
             };
 
         let mut wrong_next_root = successor.root().into_bytes();
@@ -7256,11 +7251,7 @@ mod tests {
             },
         )
         .expect_err("adversarial PQ-MASP apply must reject");
-        assert_eq!(
-            proof_managed_state_snapshot(&transaction, pq_config_key),
-            before,
-            "rejected PQ-MASP apply mutated roots, heads, nullifiers, commitments, config, or budget: {error:?}"
-        );
+        privacy_isi_check!(eq => proof_managed_state_snapshot(&transaction, pq_config_key), before, "rejected PQ-MASP apply mutated roots, heads, nullifiers, commitments, config, or budget: {error:?}");
     }
 
     #[test]
@@ -7276,21 +7267,14 @@ mod tests {
 
         let error = load_active_bootle_lantern_policy_v1(&statement, &commitments.view())
             .expect_err("missing authoritative policy must reject");
-        assert!(
-            smart_contract_parameter_message(&error).contains("not registered"),
-            "{error:?}"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("not registered"), "{error:?}");
 
         commitments.insert(
             key,
             PrivacyStateItemRecordV1::bootle_lantern_issuer_policy_governance(policy.clone(), 7)
                 .expect("valid governed Bootle/Lantern policy"),
         );
-        assert_eq!(
-            load_active_bootle_lantern_policy_v1(&statement, &commitments.view())
-                .expect("exact active policy"),
-            policy
-        );
+        privacy_isi_check!(eq => load_active_bootle_lantern_policy_v1(&statement, &commitments.view()) .expect("exact active policy"), policy);
 
         let statement_mutations: [(&str, fn(&mut IrohaBootleLanternAnoncredStatementV1), &str); 6] = [
             (
@@ -7329,10 +7313,7 @@ mod tests {
             mutate(&mut substituted);
             let error = load_active_bootle_lantern_policy_v1(&substituted, &commitments.view())
                 .expect_err("statement substitution must reject");
-            assert!(
-                smart_contract_parameter_message(&error).contains(expected),
-                "{label} substitution returned {error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains(expected), "{label} substitution returned {error:?}");
         }
 
         let rotated = rotate_bootle_lantern_policy(&policy);
@@ -7343,16 +7324,9 @@ mod tests {
         );
         let error = load_active_bootle_lantern_policy_v1(&statement, &commitments.view())
             .expect_err("statement selecting a superseded policy revision must reject");
-        assert!(
-            smart_contract_parameter_message(&error).contains("does not exactly match"),
-            "{error:?}"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("does not exactly match"), "{error:?}");
         let rotated_statement = bootle_lantern_statement(&rotated);
-        assert_eq!(
-            load_active_bootle_lantern_policy_v1(&rotated_statement, &commitments.view())
-                .expect("statement selects current rotated policy"),
-            rotated
-        );
+        privacy_isi_check!(eq => load_active_bootle_lantern_policy_v1(&rotated_statement, &commitments.view()) .expect("statement selects current rotated policy"), rotated);
 
         let revoked = revoke_bootle_lantern_policy(&rotated);
         let revoked_statement = bootle_lantern_statement(&revoked);
@@ -7363,10 +7337,7 @@ mod tests {
         );
         let error = load_active_bootle_lantern_policy_v1(&revoked_statement, &commitments.view())
             .expect_err("revoked policy must reject");
-        assert!(
-            smart_contract_parameter_message(&error).contains("revoked"),
-            "{error:?}"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("revoked"), "{error:?}");
 
         let mut corrupted = policy.clone();
         corrupted.record_digest.0[0] ^= 1;
@@ -7379,10 +7350,7 @@ mod tests {
         );
         let error = load_active_bootle_lantern_policy_v1(&statement, &commitments.view())
             .expect_err("corrupted authoritative policy must reject");
-        assert!(
-            matches!(error, Error::InvariantViolation(_)),
-            "corrupted policy returned {error:?}"
-        );
+        privacy_isi_check!(bool => matches!(error, Error::InvariantViolation(_)), "corrupted policy returned {error:?}");
 
         commitments.insert(
             key,
@@ -7391,10 +7359,7 @@ mod tests {
         );
         let error = load_active_bootle_lantern_policy_v1(&statement, &commitments.view())
             .expect_err("wrong-role authoritative state must reject");
-        assert!(
-            matches!(error, Error::InvariantViolation(_)),
-            "wrong-role state returned {error:?}"
-        );
+        privacy_isi_check!(bool => matches!(error, Error::InvariantViolation(_)), "wrong-role state returned {error:?}");
     }
 
     #[test]
@@ -7414,10 +7379,7 @@ mod tests {
         let error = RegisterPrivacyBootleLanternIssuerPolicyV1::new(initial.clone())
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("an unrelated compiled activation does not register Bootle/Lantern");
-        assert!(
-            smart_contract_parameter_message(&error).contains("not registered"),
-            "{error:?}"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("not registered"), "{error:?}");
         assert_eq!(transaction.world.privacy_commitments.get(&key), None);
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
 
@@ -7435,14 +7397,8 @@ mod tests {
         let error = RegisterPrivacyBootleLanternIssuerPolicyV1::new(initial)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("a wrong-role activation under the exact key fails closed");
-        assert!(
-            matches!(error, Error::InvariantViolation(_)),
-            "wrong-role activation returned {error:?}"
-        );
-        assert!(
-            error.to_string().contains("mismatched protocol id"),
-            "{error}"
-        );
+        privacy_isi_check!(bool => matches!(error, Error::InvariantViolation(_)), "wrong-role activation returned {error:?}");
+        privacy_isi_check!(bool => error.to_string().contains("mismatched protocol id"), "{error}");
         assert_eq!(transaction.world.privacy_commitments.get(&key), None);
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
     }
@@ -7467,13 +7423,7 @@ mod tests {
                 .expect_err("governance permission is mandatory");
             assert!(error.to_string().contains("CanEnactGovernance"), "{error}");
             assert_eq!(transaction.world.privacy_commitments.get(&key), None);
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("empty Bootle/Lantern registry"),
-                0
-            );
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("empty Bootle/Lantern registry"), 0);
             assert_eq!(transaction.privacy_budget_for_testing(), (0, 0, 0, 0));
         }
 
@@ -7490,25 +7440,9 @@ mod tests {
             instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("register exact origin policy");
-            assert_eq!(
-                transaction.privacy_budget_for_testing().0,
-                1,
-                "registration reserves one action"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing().1,
-                encoded_instruction_bytes,
-                "governance preflight accounts for the complete ISI encoding"
-            );
-            assert_eq!(
-                load_privacy_bootle_lantern_issuer_policy_v1(
-                    initial.issuer_id,
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("registered policy"),
-                initial
-            );
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing().0, 1, "registration reserves one action");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing().1, encoded_instruction_bytes, "governance preflight accounts for the complete ISI encoding");
+            privacy_isi_check!(eq => load_privacy_bootle_lantern_issuer_policy_v1( initial.issuer_id, initial.policy_id, &transaction.world.privacy_commitments, ) .expect("registered policy"), initial);
             transaction.apply();
         }
 
@@ -7522,25 +7456,9 @@ mod tests {
             let error = RegisterPrivacyBootleLanternIssuerPolicyV1::new(initial.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("duplicate registration must reject");
-            assert!(
-                smart_contract_parameter_message(&error).contains("already registered"),
-                "{error:?}"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("duplicate rejection preserves the registry"),
-                count_before
-            );
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&initial)
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("already registered"), "{error:?}");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("duplicate rejection preserves the registry"), count_before);
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&initial));
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -7550,15 +7468,7 @@ mod tests {
             RotatePrivacyBootleLanternIssuerPolicyV1::new(initial.record_digest, rotated.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("rotate exactly one active epoch");
-            assert_eq!(
-                load_privacy_bootle_lantern_issuer_policy_v1(
-                    initial.issuer_id,
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("rotated policy"),
-                rotated
-            );
+            privacy_isi_check!(eq => load_privacy_bootle_lantern_issuer_policy_v1( initial.issuer_id, initial.policy_id, &transaction.world.privacy_commitments, ) .expect("rotated policy"), rotated);
             transaction.apply();
         }
 
@@ -7589,26 +7499,10 @@ mod tests {
             )
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("stale compare-and-swap digest must reject");
-            assert!(
-                smart_contract_parameter_message(&error).contains("stale or substituted"),
-                "{error:?}"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("stale CAS rejection preserves the registry"),
-                count_before
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("stale or substituted"), "{error:?}");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("stale CAS rejection preserves the registry"), count_before);
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&rotated)
-            );
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&rotated));
         }
 
         let revoked = revoke_bootle_lantern_policy(&rotated);
@@ -7617,15 +7511,7 @@ mod tests {
             RevokePrivacyBootleLanternIssuerPolicyV1::new(rotated.record_digest, revoked.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("revoke exactly one epoch without changing policy material");
-            assert_eq!(
-                load_privacy_bootle_lantern_issuer_policy_v1(
-                    initial.issuer_id,
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("terminal policy"),
-                revoked
-            );
+            privacy_isi_check!(eq => load_privacy_bootle_lantern_issuer_policy_v1( initial.issuer_id, initial.policy_id, &transaction.world.privacy_commitments, ) .expect("terminal policy"), revoked);
             transaction.apply();
         }
 
@@ -7652,26 +7538,10 @@ mod tests {
                 RotatePrivacyBootleLanternIssuerPolicyV1::new(revoked.record_digest, post_terminal)
                     .execute(&ALICE_ID, &mut transaction)
                     .expect_err("revoked lineage is terminal");
-            assert!(
-                smart_contract_parameter_message(&error).contains("already revoked"),
-                "{error:?}"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("terminal rejection preserves the registry"),
-                count_before
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("already revoked"), "{error:?}");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("terminal rejection preserves the registry"), count_before);
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&revoked)
-            );
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&revoked));
         }
     }
 
@@ -7750,32 +7620,10 @@ mod tests {
             let error = instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err(label);
-            assert!(
-                smart_contract_parameter_message(&error).contains(expected_message),
-                "{label} returned {error:?}"
-            );
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&current),
-                "{label} changed the current policy"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("rejected rotation preserves a valid registry"),
-                1,
-                "{label} changed the registry count"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "{label} reserved privacy budget"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains(expected_message), "{label} returned {error:?}");
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&current), "{label} changed the current policy");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("rejected rotation preserves a valid registry"), 1, "{label} changed the registry count");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "{label} reserved privacy budget");
         }
 
         let mut mutating_revocation = rotated.clone();
@@ -7805,32 +7653,10 @@ mod tests {
             let error = instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err(label);
-            assert!(
-                smart_contract_parameter_message(&error).contains(expected_message),
-                "{label} returned {error:?}"
-            );
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&current),
-                "{label} changed the current policy"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("rejected revocation preserves a valid registry"),
-                1,
-                "{label} changed the registry count"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "{label} reserved privacy budget"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains(expected_message), "{label} returned {error:?}");
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&current), "{label} changed the current policy");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("rejected revocation preserves a valid registry"), 1, "{label} changed the registry count");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "{label} reserved privacy budget");
         }
     }
 
@@ -7854,12 +7680,7 @@ mod tests {
         let error = RegisterPrivacyBootleLanternIssuerPolicyV1::new(initial.clone())
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("exhausted transaction action budget");
-        assert!(
-            error
-                .to_string()
-                .contains("action count per transaction exceeded"),
-            "{error}"
-        );
+        privacy_isi_check!(bool => error .to_string() .contains("action count per transaction exceeded"), "{error}");
         assert_eq!(transaction.world.privacy_commitments.get(&key), None);
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
 
@@ -7893,31 +7714,12 @@ mod tests {
                     .privacy_commitments
                     .insert(policy_key, record);
             }
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("valid registry below the cap"),
-                BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1 - 1
-            );
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("valid registry below the cap"), BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1 - 1);
             RegisterPrivacyBootleLanternIssuerPolicyV1::new(initial.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("the final policy slot is admissible");
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("valid registry exactly at the cap"),
-                BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1
-            );
-            assert_eq!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(&key)
-                    .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy),
-                Some(&initial)
-            );
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("valid registry exactly at the cap"), BOOTLE_LANTERN_MAX_ISSUER_POLICIES_V1);
+            privacy_isi_check!(eq => transaction .world .privacy_commitments .get(&key) .and_then(PrivacyStateItemRecordV1::bootle_lantern_issuer_policy), Some(&initial));
             transaction.apply();
         }
 
@@ -7943,17 +7745,8 @@ mod tests {
             let error = RegisterPrivacyBootleLanternIssuerPolicyV1::new(over_policy)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("policy registry at cap must reject");
-            assert!(
-                smart_contract_parameter_message(&error).contains("registry is full"),
-                "{error:?}"
-            );
-            assert_eq!(
-                privacy_bootle_lantern_issuer_policy_count_v1(
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("failed registration preserves a valid capped registry"),
-                count_before
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("registry is full"), "{error:?}");
+            privacy_isi_check!(eq => privacy_bootle_lantern_issuer_policy_count_v1( &transaction.world.privacy_commitments, ) .expect("failed registration preserves a valid capped registry"), count_before);
             assert_eq!(transaction.world.privacy_commitments.get(&over_key), None);
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
@@ -7980,21 +7773,9 @@ mod tests {
         let error = RegisterPrivacyVegaIssuerV1::new(origin)
             .execute(&ALICE_ID, &mut unrelated_transaction)
             .expect_err("an unrelated activation cannot admit Vega governance");
-        assert!(
-            smart_contract_parameter_message(&error).contains("not registered"),
-            "{error:?}"
-        );
-        assert_eq!(
-            unrelated_transaction
-                .world
-                .privacy_commitments
-                .get(&origin_key),
-            None
-        );
-        assert_eq!(
-            unrelated_transaction.privacy_budget_for_testing(),
-            unrelated_budget
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("not registered"), "{error:?}");
+        privacy_isi_check!(eq => unrelated_transaction .world .privacy_commitments .get(&origin_key), None);
+        privacy_isi_check!(eq => unrelated_transaction.privacy_budget_for_testing(), unrelated_budget);
 
         let state = state_with_exact_vega_activation();
         let mut block = state.block(test_header());
@@ -8015,16 +7796,8 @@ mod tests {
             RegisterPrivacyVegaIssuerV1::new(origin)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("register exact active Vega issuer origin");
-            assert_eq!(
-                privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                    .expect("valid singleton Vega registry"),
-                1
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("registered Vega issuer"),
-                origin
-            );
+            privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("valid singleton Vega registry"), 1);
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("registered Vega issuer"), origin);
             transaction.apply();
         }
 
@@ -8087,27 +7860,10 @@ mod tests {
             let error = instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err(label);
-            assert!(
-                smart_contract_parameter_message(&error).contains(expected_message),
-                "{label} returned {error:?}"
-            );
-            assert_eq!(
-                privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                    .expect("rejected rotation preserves registry"),
-                1,
-                "{label} changed the registry"
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("origin remains current"),
-                origin,
-                "{label} changed the current revision"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "{label} reserved privacy budget"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains(expected_message), "{label} returned {error:?}");
+            privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("rejected rotation preserves registry"), 1, "{label} changed the registry");
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("origin remains current"), origin, "{label} changed the current revision");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "{label} reserved privacy budget");
         }
 
         {
@@ -8115,11 +7871,7 @@ mod tests {
             RotatePrivacyVegaIssuerV1::new(origin.record_digest, rotated)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("rotate by exactly one active immutable revision");
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("rotated Vega issuer"),
-                rotated
-            );
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("rotated Vega issuer"), rotated);
             transaction.apply();
         }
 
@@ -8136,15 +7888,8 @@ mod tests {
             let error = RevokePrivacyVegaIssuerV1::new(rotated.record_digest, mutating_revocation)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("revocation cannot rotate key or policy material");
-            assert!(
-                smart_contract_parameter_message(&error).contains("changed"),
-                "{error:?}"
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("failed revocation preserves current revision"),
-                rotated
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("changed"), "{error:?}");
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("failed revocation preserves current revision"), rotated);
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -8160,16 +7905,8 @@ mod tests {
             RevokePrivacyVegaIssuerV1::new(rotated.record_digest, revoked)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("append exact terminal Vega issuer revision");
-            assert_eq!(
-                privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                    .expect("valid terminal Vega registry"),
-                3
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("terminal Vega issuer"),
-                revoked
-            );
+            privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("valid terminal Vega registry"), 3);
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("terminal Vega issuer"), revoked);
             transaction.apply();
         }
 
@@ -8185,15 +7922,8 @@ mod tests {
         let error = RotatePrivacyVegaIssuerV1::new(revoked.record_digest, post_terminal)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("revoked Vega lineage is terminal");
-        assert!(
-            smart_contract_parameter_message(&error).contains("not active"),
-            "{error:?}"
-        );
-        assert_eq!(
-            privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                .expect("terminal rejection preserves registry"),
-            3
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("not active"), "{error:?}");
+        privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("terminal rejection preserves registry"), 3);
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
     }
 
@@ -8247,21 +7977,9 @@ mod tests {
         ));
         {
             let transaction = block.transaction();
-            assert_eq!(
-                privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                    .expect("committed Vega key-owner registry"),
-                2
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(first_issuer, &transaction.world.privacy_commitments,)
-                    .expect("committed first key owner"),
-                first
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(second_issuer, &transaction.world.privacy_commitments,)
-                    .expect("committed second key owner"),
-                second
-            );
+            privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("committed Vega key-owner registry"), 2);
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(first_issuer, &transaction.world.privacy_commitments,) .expect("committed first key owner"), first);
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(second_issuer, &transaction.world.privacy_commitments,) .expect("committed second key owner"), second);
         }
 
         let alias_issuer = PrivacyIssuerIdV1::new([0xD6; 32]);
@@ -8284,10 +8002,7 @@ mod tests {
             let error = RegisterPrivacyVegaIssuerV1::new(alias)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a Vega key cannot be registered under another issuer id");
-            assert!(
-                smart_contract_parameter_message(&error).contains("permanently owned"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("permanently owned"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -8310,10 +8025,7 @@ mod tests {
             let error = RotatePrivacyVegaIssuerV1::new(first.record_digest, cross_lineage_rotation)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a rotation cannot adopt another Vega lineage's key");
-            assert!(
-                smart_contract_parameter_message(&error).contains("permanently owned"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("permanently owned"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -8338,29 +8050,14 @@ mod tests {
             let error = RotatePrivacyVegaIssuerV1::new(first.record_digest, off_curve_rotation)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("off-curve Vega rotation key must reject before storage");
-            assert!(
-                smart_contract_parameter_message(&error).contains("invalid P-256 key"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("invalid P-256 key"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
         let transaction = block.transaction();
-        assert_eq!(
-            privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                .expect("failed key substitutions preserve the registry"),
-            2
-        );
-        assert_eq!(
-            load_privacy_vega_issuer_v1(first_issuer, &transaction.world.privacy_commitments,)
-                .expect("first issuer remains at its origin"),
-            first
-        );
-        assert_eq!(
-            load_privacy_vega_issuer_v1(second_issuer, &transaction.world.privacy_commitments,)
-                .expect("second issuer remains at its origin"),
-            second
-        );
+        privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("failed key substitutions preserve the registry"), 2);
+        privacy_isi_check!(eq => load_privacy_vega_issuer_v1(first_issuer, &transaction.world.privacy_commitments,) .expect("first issuer remains at its origin"), first);
+        privacy_isi_check!(eq => load_privacy_vega_issuer_v1(second_issuer, &transaction.world.privacy_commitments,) .expect("second issuer remains at its origin"), second);
     }
 
     #[test]
@@ -8413,16 +8110,8 @@ mod tests {
         ));
         {
             let transaction = block.transaction();
-            assert_eq!(
-                privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                    .expect("committed Vega rotation lineage"),
-                2
-            );
-            assert_eq!(
-                load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                    .expect("committed Vega rotation"),
-                rotated
-            );
+            privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("committed Vega rotation lineage"), 2);
+            privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("committed Vega rotation"), rotated);
         }
 
         let retired_key_alias = vega_issuer_record(
@@ -8438,10 +8127,7 @@ mod tests {
             let error = RegisterPrivacyVegaIssuerV1::new(retired_key_alias)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a retired Vega key cannot acquire a new issuer identity");
-            assert!(
-                smart_contract_parameter_message(&error).contains("permanently owned"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("permanently owned"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -8458,10 +8144,7 @@ mod tests {
             let error = RotatePrivacyVegaIssuerV1::new(rotated.record_digest, reactivated)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a Vega rotation cannot reactivate its retired origin key");
-            assert!(
-                smart_contract_parameter_message(&error).contains("reactivate a retired"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("reactivate a retired"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
@@ -8493,24 +8176,13 @@ mod tests {
             let error = RegisterPrivacyVegaIssuerV1::new(revoked_key_alias)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a revoked Vega key cannot acquire a new issuer identity");
-            assert!(
-                smart_contract_parameter_message(&error).contains("permanently owned"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("permanently owned"), "{error:?}");
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }
 
         let transaction = block.transaction();
-        assert_eq!(
-            privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                .expect("rejected historical aliases preserve the registry"),
-            3
-        );
-        assert_eq!(
-            load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments)
-                .expect("canonical revocation remains current"),
-            revoked
-        );
+        privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("rejected historical aliases preserve the registry"), 3);
+        privacy_isi_check!(eq => load_privacy_vega_issuer_v1(issuer_id, &transaction.world.privacy_commitments) .expect("canonical revocation remains current"), revoked);
     }
 
     #[test]
@@ -8544,11 +8216,7 @@ mod tests {
                     .expect("bounded Vega revision"),
             );
         }
-        assert_eq!(
-            privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                .expect("exact lineage cap is valid"),
-            VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1
-        );
+        privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("exact lineage cap is valid"), VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1);
         let successor = vega_issuer_record(
             issuer_id,
             current.record_epoch + 1,
@@ -8560,15 +8228,8 @@ mod tests {
         let error = RotatePrivacyVegaIssuerV1::new(current.record_digest, successor)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("exactly full Vega lineage must reject another revision");
-        assert!(
-            smart_contract_parameter_message(&error).contains("lineage is full"),
-            "{error:?}"
-        );
-        assert_eq!(
-            privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments)
-                .expect("cap rejection preserves registry"),
-            VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("lineage is full"), "{error:?}");
+        privacy_isi_check!(eq => privacy_vega_issuer_record_count_v1(&transaction.world.privacy_commitments) .expect("cap rejection preserves registry"), VEGA_MAX_ISSUER_RECORD_REVISIONS_PER_LINEAGE_V1);
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
     }
 
@@ -8600,14 +8261,7 @@ mod tests {
             RegisterPrivacyZkAcePolicyV1::new(initial.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("exact compiled-profile policy registration");
-            assert_eq!(
-                load_privacy_zk_ace_policy_v1(
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("registered policy"),
-                initial
-            );
+            privacy_isi_check!(eq => load_privacy_zk_ace_policy_v1( initial.policy_id, &transaction.world.privacy_commitments, ) .expect("registered policy"), initial);
             transaction.apply();
         }
 
@@ -8617,15 +8271,8 @@ mod tests {
             let error = RegisterPrivacyZkAcePolicyV1::new(initial.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("duplicate policy registration");
-            assert!(
-                smart_contract_parameter_message(&error).contains("already registered"),
-                "{error:?}"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "duplicate rejection must not reserve budget"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("already registered"), "{error:?}");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "duplicate rejection must not reserve budget");
         }
 
         let rotated = zk_ace_policy(2, 0xA4, PrivacyZkAcePolicyLifecycleV1::Active);
@@ -8634,14 +8281,7 @@ mod tests {
             RotatePrivacyZkAcePolicyV1::new(initial.record_digest, rotated.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("one-epoch policy rotation");
-            assert_eq!(
-                load_privacy_zk_ace_policy_v1(
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("rotated policy"),
-                rotated
-            );
+            privacy_isi_check!(eq => load_privacy_zk_ace_policy_v1( initial.policy_id, &transaction.world.privacy_commitments, ) .expect("rotated policy"), rotated);
             transaction.apply();
         }
 
@@ -8665,23 +8305,9 @@ mod tests {
             let error = RotatePrivacyZkAcePolicyV1::new(initial.record_digest, stale_successor)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("stale expected-current digest");
-            assert!(
-                smart_contract_parameter_message(&error).contains("stale or substituted"),
-                "{error:?}"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "stale rotation must not reserve budget"
-            );
-            assert_eq!(
-                load_privacy_zk_ace_policy_v1(
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("unchanged rotated policy"),
-                rotated
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("stale or substituted"), "{error:?}");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "stale rotation must not reserve budget");
+            privacy_isi_check!(eq => load_privacy_zk_ace_policy_v1( initial.policy_id, &transaction.world.privacy_commitments, ) .expect("unchanged rotated policy"), rotated);
         }
 
         let revoked = zk_ace_policy(3, 0xA4, PrivacyZkAcePolicyLifecycleV1::Revoked);
@@ -8690,14 +8316,7 @@ mod tests {
             RevokePrivacyZkAcePolicyV1::new(rotated.record_digest, revoked.clone())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("one-epoch irreversible revocation");
-            assert_eq!(
-                load_privacy_zk_ace_policy_v1(
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("revoked policy"),
-                revoked
-            );
+            privacy_isi_check!(eq => load_privacy_zk_ace_policy_v1( initial.policy_id, &transaction.world.privacy_commitments, ) .expect("revoked policy"), revoked);
             transaction.apply();
         }
 
@@ -8708,23 +8327,9 @@ mod tests {
             let error = RotatePrivacyZkAcePolicyV1::new(revoked.record_digest, post_terminal)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("revoked policy is terminal");
-            assert!(
-                smart_contract_parameter_message(&error).contains("not active"),
-                "{error:?}"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "terminal-policy rejection must not reserve budget"
-            );
-            assert_eq!(
-                load_privacy_zk_ace_policy_v1(
-                    initial.policy_id,
-                    &transaction.world.privacy_commitments,
-                )
-                .expect("terminal policy remains unchanged"),
-                revoked
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("not active"), "{error:?}");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "terminal-policy rejection must not reserve budget");
+            privacy_isi_check!(eq => load_privacy_zk_ace_policy_v1( initial.policy_id, &transaction.world.privacy_commitments, ) .expect("terminal policy remains unchanged"), revoked);
         }
     }
 
@@ -8809,65 +8414,22 @@ mod tests {
             .clone()
             .execute(&ALICE_ID, &mut transaction)
             .expect("native ZK-ACE submit and state transition");
-        assert_eq!(
-            transaction
-                .world
-                .assets
-                .get(&source_asset_id)
-                .map(|value| value.as_ref().clone()),
-            Some(Quantity::from(81_u32))
-        );
-        assert_eq!(
-            transaction
-                .world
-                .assets
-                .get(&destination_asset_id)
-                .map(|value| value.as_ref().clone()),
-            Some(Quantity::from(19_u32))
-        );
+        privacy_isi_check!(eq => transaction .world .assets .get(&source_asset_id) .map(|value| value.as_ref().clone()), Some(Quantity::from(81_u32)));
+        privacy_isi_check!(eq => transaction .world .assets .get(&destination_asset_id) .map(|value| value.as_ref().clone()), Some(Quantity::from(19_u32)));
         let replay_key =
             PrivacyNullifierKeyV1::zk_ace_replay(statement.policy_id, statement.replay_nullifier)
                 .expect("ZK-ACE replay key");
-        assert!(
-            transaction
-                .world
-                .privacy_nullifiers
-                .get(&replay_key)
-                .is_some()
-        );
+        privacy_isi_check!(bool => transaction .world .privacy_nullifiers .get(&replay_key) .is_some());
 
         let budget_after_success = transaction.privacy_budget_for_testing();
         bind_submit_privacy_instruction(&mut transaction, &instruction);
         let replay_error = instruction
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("ZK-ACE replay must reject");
-        assert!(
-            smart_contract_parameter_message(&replay_error).contains("already consumed"),
-            "{replay_error:?}"
-        );
-        assert_eq!(
-            transaction.privacy_budget_for_testing(),
-            budget_after_success,
-            "replay rejection must not reserve budget"
-        );
-        assert_eq!(
-            transaction
-                .world
-                .assets
-                .get(&source_asset_id)
-                .map(|value| value.as_ref().clone()),
-            Some(Quantity::from(81_u32)),
-            "replay rejection must not debit twice"
-        );
-        assert_eq!(
-            transaction
-                .world
-                .assets
-                .get(&destination_asset_id)
-                .map(|value| value.as_ref().clone()),
-            Some(Quantity::from(19_u32)),
-            "replay rejection must not credit twice"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&replay_error).contains("already consumed"), "{replay_error:?}");
+        privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_after_success, "replay rejection must not reserve budget");
+        privacy_isi_check!(eq => transaction .world .assets .get(&source_asset_id) .map(|value| value.as_ref().clone()), Some(Quantity::from(81_u32)), "replay rejection must not debit twice");
+        privacy_isi_check!(eq => transaction .world .assets .get(&destination_asset_id) .map(|value| value.as_ref().clone()), Some(Quantity::from(19_u32)), "replay rejection must not credit twice");
     }
 
     #[test]
@@ -8995,27 +8557,9 @@ mod tests {
             .get(&head_key)
             .copied()
             .expect("ZK-AMS successor root head");
-        assert_eq!(
-            (head_after_batch.epoch(), head_after_batch.root()),
-            (
-                batch.next_account_registry_root_epoch,
-                batch.next_account_registry_root
-            )
-        );
+        privacy_isi_check!(eq => (head_after_batch.epoch(), head_after_batch.root()), ( batch.next_account_registry_root_epoch, batch.next_account_registry_root ));
         for anchor in &batch.anchors {
-            assert!(
-                transaction
-                    .world
-                    .privacy_commitments
-                    .get(
-                        &PrivacyCommitmentKeyV1::zk_ams_seed_key(
-                            namespace,
-                            anchor.seed_public_key,
-                        )
-                        .expect("admitted ZK-AMS seed key")
-                    )
-                    .is_some()
-            );
+            privacy_isi_check!(bool => transaction .world .privacy_commitments .get( &PrivacyCommitmentKeyV1::zk_ams_seed_key( namespace, anchor.seed_public_key, ) .expect("admitted ZK-AMS seed key") ) .is_some());
         }
         transaction.apply();
 
@@ -9037,35 +8581,14 @@ mod tests {
             .get(&head_key)
             .copied()
             .expect("committed ZK-AMS successor root head");
-        assert_eq!(
-            (committed_head.epoch(), committed_head.root()),
-            (
-                provision.account_registry_root_epoch,
-                provision.account_registry_root
-            ),
-            "provisioning transaction must inherit the admitted batch successor"
-        );
+        privacy_isi_check!(eq => (committed_head.epoch(), committed_head.root()), ( provision.account_registry_root_epoch, provision.account_registry_root ), "provisioning transaction must inherit the admitted batch successor");
         bind_submit_privacy_instruction(&mut transaction, &provision_instruction);
         provision_instruction
             .clone()
             .execute(&ALICE_ID, &mut transaction)
             .expect("native ZK-AMS provisioning transition");
-        assert!(
-            transaction
-                .world
-                .accounts
-                .get(&provision.account_id)
-                .is_some(),
-            "ZK-AMS provisioning must create the proof-bound account"
-        );
-        assert!(
-            transaction
-                .world
-                .privacy_nullifiers
-                .get(&key_image_key)
-                .is_some(),
-            "ZK-AMS provisioning must persist the replay key image"
-        );
+        privacy_isi_check!(bool => transaction .world .accounts .get(&provision.account_id) .is_some(), "ZK-AMS provisioning must create the proof-bound account");
+        privacy_isi_check!(bool => transaction .world .privacy_nullifiers .get(&key_image_key) .is_some(), "ZK-AMS provisioning must persist the replay key image");
         transaction.apply();
         block
             .commit()
@@ -9084,14 +8607,7 @@ mod tests {
             BlockHeader::new(replay_height, None, None, None, replay_timestamp_ms, 0);
         let mut replay_block = state.block(replay_header);
         let mut transaction = replay_block.transaction();
-        assert!(
-            transaction
-                .world
-                .accounts
-                .get(&provision.account_id)
-                .is_some(),
-            "ZK-AMS provisioning account must survive the block commit"
-        );
+        privacy_isi_check!(bool => transaction .world .accounts .get(&provision.account_id) .is_some(), "ZK-AMS provisioning account must survive the block commit");
         let budget_before_replay = transaction.privacy_budget_for_testing();
         let account_count_before_replay = transaction.world.accounts.iter().count();
         let key_image_before_replay = transaction
@@ -9110,30 +8626,11 @@ mod tests {
         let replay_error = provision_instruction
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("ZK-AMS key-image replay must reject");
-        assert!(
-            smart_contract_parameter_message(&replay_error).contains("already consumed"),
-            "{replay_error:?}"
-        );
-        assert_eq!(
-            transaction.privacy_budget_for_testing(),
-            budget_before_replay,
-            "ZK-AMS replay rejection must not reserve budget"
-        );
-        assert_eq!(
-            transaction.world.accounts.iter().count(),
-            account_count_before_replay,
-            "ZK-AMS replay rejection must not create another account"
-        );
-        assert_eq!(
-            transaction.world.privacy_nullifiers.get(&key_image_key),
-            Some(&key_image_before_replay),
-            "ZK-AMS replay rejection must preserve key-image provenance"
-        );
-        assert_eq!(
-            transaction.world.privacy_root_heads.get(&head_key).copied(),
-            Some(head_before_replay),
-            "ZK-AMS replay rejection must preserve the registry head"
-        );
+        privacy_isi_check!(bool => smart_contract_parameter_message(&replay_error).contains("already consumed"), "{replay_error:?}");
+        privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before_replay, "ZK-AMS replay rejection must not reserve budget");
+        privacy_isi_check!(eq => transaction.world.accounts.iter().count(), account_count_before_replay, "ZK-AMS replay rejection must not create another account");
+        privacy_isi_check!(eq => transaction.world.privacy_nullifiers.get(&key_image_key), Some(&key_image_before_replay), "ZK-AMS replay rejection must preserve key-image provenance");
+        privacy_isi_check!(eq => transaction.world.privacy_root_heads.get(&head_key).copied(), Some(head_before_replay), "ZK-AMS replay rejection must preserve the registry head");
     }
 
     #[test]
@@ -9188,20 +8685,9 @@ mod tests {
             let error = RegisterPrivacyZkAcePolicyV1::new(valid_zk_ace_policy())
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("substituted activation must fail closed");
-            assert!(
-                matches!(error, Error::InvariantViolation(_)),
-                "profile substitution `{label}` returned {error:?}"
-            );
-            assert_eq!(
-                transaction.world.privacy_commitments.iter().count(),
-                0,
-                "profile substitution `{label}` created policy state"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "profile substitution `{label}` reserved budget"
-            );
+            privacy_isi_check!(bool => matches!(error, Error::InvariantViolation(_)), "profile substitution `{label}` returned {error:?}");
+            privacy_isi_check!(eq => transaction.world.privacy_commitments.iter().count(), 0, "profile substitution `{label}` created policy state");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "profile substitution `{label}` reserved budget");
         }
     }
 
@@ -9243,11 +8729,7 @@ mod tests {
             invalid
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("malformed or non-tightening schedule");
-            assert_eq!(
-                *transaction.world.privacy_consensus_policy.get(),
-                original,
-                "rejected scheduling must be read-only"
-            );
+            privacy_isi_check!(eq => *transaction.world.privacy_consensus_policy.get(), original, "rejected scheduling must be read-only");
         }
 
         valid
@@ -9266,15 +8748,8 @@ mod tests {
             SchedulePrivacyConsensusPolicyTighteningV1::new(TEST_BLOCK_HEIGHT + 301, other_limits)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("a pending schedule cannot be overwritten");
-        assert!(
-            error.to_string().contains("already has a pending"),
-            "{error}"
-        );
-        assert_eq!(
-            *transaction.world.privacy_consensus_policy.get(),
-            scheduled,
-            "overwrite rejection must preserve the first schedule byte-for-byte"
-        );
+        privacy_isi_check!(bool => error.to_string().contains("already has a pending"), "{error}");
+        privacy_isi_check!(eq => *transaction.world.privacy_consensus_policy.get(), scheduled, "overwrite rejection must preserve the first schedule byte-for-byte");
     }
 
     #[test]
@@ -9312,10 +8787,7 @@ mod tests {
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("governance permission is mandatory");
         assert!(error.to_string().contains("CanEnactGovernance"), "{error}");
-        assert_eq!(
-            transaction.world.privacy_activations.get(&key),
-            Some(&current)
-        );
+        privacy_isi_check!(eq => transaction.world.privacy_activations.get(&key), Some(&current));
 
         grant_governance(&mut transaction);
         let invalid = [
@@ -9363,11 +8835,7 @@ mod tests {
             instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("invalid protocol schedule");
-            assert_eq!(
-                transaction.world.privacy_activations.get(&key),
-                Some(&current),
-                "rejected scheduling must preserve the activation"
-            );
+            privacy_isi_check!(eq => transaction.world.privacy_activations.get(&key), Some(&current), "rejected scheduling must preserve the activation");
         }
 
         valid
@@ -9393,14 +8861,8 @@ mod tests {
         )
         .execute(&ALICE_ID, &mut transaction)
         .expect_err("a pending protocol schedule cannot be overwritten");
-        assert!(
-            error.to_string().contains("already has a pending"),
-            "{error}"
-        );
-        assert_eq!(
-            transaction.world.privacy_activations.get(&key),
-            Some(&scheduled)
-        );
+        privacy_isi_check!(bool => error.to_string().contains("already has a pending"), "{error}");
+        privacy_isi_check!(eq => transaction.world.privacy_activations.get(&key), Some(&scheduled));
     }
 
     #[test]
@@ -9436,10 +8898,7 @@ mod tests {
                 .clone()
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("inactive or future activation");
-            assert!(
-                error.to_string().contains("before") || error.to_string().contains("not effective"),
-                "{error}"
-            );
+            privacy_isi_check!(bool => error.to_string().contains("before") || error.to_string().contains("not effective"), "{error}");
             assert_empty_and_unbudgeted(&transaction);
         }
     }
@@ -9476,12 +8935,7 @@ mod tests {
         let error = valid_bootstrap_instruction()
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("exhausted action budget");
-        assert!(
-            error
-                .to_string()
-                .contains("action count per transaction exceeded"),
-            "{error}"
-        );
+        privacy_isi_check!(bool => error .to_string() .contains("action count per transaction exceeded"), "{error}");
         assert_eq!(privacy_map_counts(&transaction), (0, 0, 0, 0));
         assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
     }
@@ -9522,10 +8976,7 @@ mod tests {
         let error = altered_proof
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("altered native proof");
-        assert!(
-            error.to_string().contains("proof verification failed"),
-            "{error}"
-        );
+        privacy_isi_check!(bool => error.to_string().contains("proof verification failed"), "{error}");
         assert_empty_and_unbudgeted(&transaction);
     }
 
@@ -9622,22 +9073,9 @@ mod tests {
             }
             let counts_before = privacy_map_counts(&transaction);
             let budget_before = transaction.privacy_budget_for_testing();
-            assert!(
-                valid_bootstrap_instruction()
-                    .execute(&ALICE_ID, &mut transaction)
-                    .is_err(),
-                "{orphan:?} must reject"
-            );
-            assert_eq!(
-                privacy_map_counts(&transaction),
-                counts_before,
-                "{orphan:?}: rejection added privacy state"
-            );
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                budget_before,
-                "{orphan:?}: rejection consumed privacy budget"
-            );
+            privacy_isi_check!(bool => valid_bootstrap_instruction() .execute(&ALICE_ID, &mut transaction) .is_err(), "{orphan:?} must reject");
+            privacy_isi_check!(eq => privacy_map_counts(&transaction), counts_before, "{orphan:?}: rejection added privacy state");
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), budget_before, "{orphan:?}: rejection consumed privacy budget");
         }
     }
 
@@ -9661,10 +9099,7 @@ mod tests {
                 .execute(&ALICE_ID, &mut transaction)
                 .expect("complete native bootstrap");
             assert_eq!(privacy_map_counts(&transaction), (1, 16, 1, 1));
-            assert_eq!(
-                transaction.privacy_budget_for_testing(),
-                (1, encoded_action_bytes, 1, encoded_action_bytes)
-            );
+            privacy_isi_check!(eq => transaction.privacy_budget_for_testing(), (1, encoded_action_bytes, 1, encoded_action_bytes));
             transaction.apply();
         }
 
@@ -9675,10 +9110,7 @@ mod tests {
             let error = instruction
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("double bootstrap");
-            assert!(
-                smart_contract_parameter_message(&error).contains("already initialized"),
-                "{error:?}"
-            );
+            privacy_isi_check!(bool => smart_contract_parameter_message(&error).contains("already initialized"), "{error:?}");
             assert_eq!(privacy_map_counts(&transaction), counts_before);
             assert_eq!(transaction.privacy_budget_for_testing(), budget_before);
         }

@@ -81,70 +81,19 @@ struct SignedTransaction {
 // Provide safe slice-based decoders for nested types used by derive expansions.
 impl<'a> norito::core::DecodeFromSlice<'a> for DomainId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), norito::core::archived_payload_align::<Self>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
-        Ok((v, bytes.len()))
+        Ok((norito::core::decode_archived_field(bytes)?, bytes.len()))
     }
 }
 
 impl<'a> norito::core::DecodeFromSlice<'a> for AccountId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), norito::core::archived_payload_align::<Self>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
-        Ok((v, bytes.len()))
+        Ok((norito::core::decode_archived_field(bytes)?, bytes.len()))
     }
 }
 
 impl<'a> norito::core::DecodeFromSlice<'a> for AssetDefinitionId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), norito::core::archived_payload_align::<Self>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
-        Ok((v, bytes.len()))
+        Ok((norito::core::decode_archived_field(bytes)?, bytes.len()))
     }
 }
 

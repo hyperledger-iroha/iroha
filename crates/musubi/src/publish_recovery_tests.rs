@@ -1,3 +1,15 @@
+macro_rules! musubi_recovery_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 // Publication recovery, retry, readback, and finalization tests.
 
 #[test]
@@ -57,16 +69,8 @@ fn retry_and_receipt_substitution_never_advance_the_journal() {
             .join(format!("{operation_id}.{JOURNAL_EXTENSION}")),
     )
     .expect("read journal");
-    assert!(
-        !journal_bytes
-            .windows(b"runtime-only-car-secret".len())
-            .any(|window| window == b"runtime-only-car-secret")
-    );
-    assert!(
-        !journal_bytes
-            .windows(plan_bytes.len())
-            .any(|window| window == plan_bytes.as_slice())
-    );
+    musubi_recovery_exact_check!(bool => !journal_bytes .windows(b"runtime-only-car-secret".len()) .any(|window| window == b"runtime-only-car-secret"));
+    musubi_recovery_exact_check!(bool => !journal_bytes .windows(plan_bytes.len()) .any(|window| window == plan_bytes.as_slice()));
 
     let mut backend = EarlyBackend {
         broker,
@@ -87,22 +91,11 @@ fn retry_and_receipt_substitution_never_advance_the_journal() {
     assert_eq!(unchanged.phase, PublicationPhaseV1::Validation);
     assert_eq!(unchanged.revision, 1);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("retry validation"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("retry validation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress));
     let error = engine
         .advance_once(operation_id, &source, &mut backend)
         .expect_err("substituted receipt must fail");
-    assert!(matches!(
-        error,
-        PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::SeedIngress,
-            ..
-        }
-    ));
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::InvalidEvidence { phase: PublicationPhaseV1::SeedIngress, .. } ));
     let unchanged = store
         .load(operation_id)
         .expect("unchanged after substitution");
@@ -134,51 +127,19 @@ fn future_issued_receipt_waits_within_service_skew_before_registration() {
         prepare_calls: 0,
     };
 
-    assert_eq!(
-        within_engine
-            .advance_once(within_operation, &source, &mut within_backend)
-            .expect("validate within-skew operation"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    );
-    assert_eq!(
-        within_engine
-            .advance_once(within_operation, &source, &mut within_backend)
-            .expect("accept bounded future-issued receipt"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => within_engine .advance_once(within_operation, &source, &mut within_backend) .expect("validate within-skew operation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress));
+    musubi_recovery_exact_check!(eq => within_engine .advance_once(within_operation, &source, &mut within_backend) .expect("accept bounded future-issued receipt"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let waiting = within_store
         .load(within_operation)
         .expect("future-issued receipt journal");
-    assert_eq!(
-        within_engine
-            .advance_once(within_operation, &source, &mut within_backend)
-            .expect("wait for receipt issue time"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ArchiveRegistration)
-    );
-    assert_eq!(
-        within_store
-            .load(within_operation)
-            .expect("unchanged waiting journal"),
-        waiting
-    );
+    musubi_recovery_exact_check!(eq => within_engine .advance_once(within_operation, &source, &mut within_backend) .expect("wait for receipt issue time"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ArchiveRegistration));
+    musubi_recovery_exact_check!(eq => within_store .load(within_operation) .expect("unchanged waiting journal"), waiting);
     assert_eq!(within_backend.prepare_calls, 0);
 
     within_backend.now_ms = issued_at_ms;
-    assert_eq!(
-        within_engine
-            .advance_once(within_operation, &source, &mut within_backend)
-            .expect("prepare at the inclusive issue time"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => within_engine .advance_once(within_operation, &source, &mut within_backend) .expect("prepare at the inclusive issue time"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     assert_eq!(within_backend.prepare_calls, 1);
-    assert_eq!(
-        within_store
-            .load(within_operation)
-            .expect("prepared registration journal")
-            .archive_registration_attempts
-            .len(),
-        1
-    );
+    musubi_recovery_exact_check!(eq => within_store .load(within_operation) .expect("prepared registration journal") .archive_registration_attempts .len(), 1);
 }
 
 #[cfg(unix)]
@@ -206,13 +167,7 @@ fn future_issued_receipt_beyond_service_skew_is_rejected_before_persistence() {
     beyond_engine
         .advance_once(beyond_operation, &source, &mut beyond_backend)
         .expect("validate beyond-skew operation");
-    assert!(matches!(
-        beyond_engine.advance_once(beyond_operation, &source, &mut beyond_backend),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::SeedIngress,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( beyond_engine.advance_once(beyond_operation, &source, &mut beyond_backend), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::SeedIngress, .. }) ));
     let rejected = beyond_store
         .load(beyond_operation)
         .expect("unchanged beyond-skew journal");
@@ -250,24 +205,9 @@ fn registration_intent_recovers_a_dropped_commit_response_after_expiry_and_resta
         registration_mode: ArchiveRecoveryMode::Commit,
     };
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("validate"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stage"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist exact registration intent"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("validate"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress));
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stage"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("persist exact registration intent"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let intent_journal = store.load(operation_id).expect("intent journal");
     let durable_intent = intent_journal
         .archive_registration_attempts
@@ -284,39 +224,17 @@ fn registration_intent_recovers_a_dropped_commit_response_after_expiry_and_resta
     let error = resumed
         .advance_once(operation_id, &source, &mut backend)
         .expect_err("simulate response loss after finalized archive commit");
-    assert!(matches!(
-        error,
-        PublicationError::Backend(ref backend_error)
-            if backend_error.code() == "ARCHIVE_COMMIT_RESPONSE_DROPPED"
-    ));
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::Backend(ref backend_error) if backend_error.code() == "ARCHIVE_COMMIT_RESPONSE_DROPPED" ));
     let interrupted = reopened.load(operation_id).expect("interrupted journal");
-    assert_eq!(
-        interrupted
-            .archive_registration_attempts
-            .last()
-            .map(|attempt| &attempt.intent),
-        Some(&durable_intent)
-    );
+    musubi_recovery_exact_check!(eq => interrupted .archive_registration_attempts .last() .map(|attempt| &attempt.intent), Some(&durable_intent));
     assert!(interrupted.registered_archive.is_none());
     assert!(backend.now_ms > durable_intent.staging_receipt.payload.expires_at_ms);
 
-    assert_eq!(
-        resumed
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("recover authoritative archive after receipt expiry"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => resumed .advance_once(operation_id, &source, &mut backend) .expect("recover authoritative archive after receipt expiry"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let recovered = reopened
         .load(operation_id)
         .expect("recovered archive journal");
-    assert_eq!(
-        recovered
-            .registered_archive
-            .as_ref()
-            .expect("authoritative archive")
-            .finalized_transaction_hash,
-        durable_intent.transaction_hash
-    );
+    musubi_recovery_exact_check!(eq => recovered .registered_archive .as_ref() .expect("authoritative archive") .finalized_transaction_hash, durable_intent.transaction_hash);
     assert!(recovered.archive_location_attempts.is_empty());
     assert_eq!(backend.staged_receipts.len(), 1);
     assert_eq!(backend.prepare_calls, 1);
@@ -325,19 +243,9 @@ fn registration_intent_recovers_a_dropped_commit_response_after_expiry_and_resta
 
     let pin_store = PublicationJournalStore::open(temp.path()).expect("reopen before pin");
     let pin_resume = PublicationEngine::new(&pin_store);
-    assert_eq!(
-        pin_resume
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("coordinate storage after durable archive recovery"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => pin_resume .advance_once(operation_id, &source, &mut backend) .expect("coordinate storage after durable archive recovery"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     assert_eq!(backend.pin_calls, 1);
-    assert_eq!(
-        pin_resume
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("finalize exact journaled location transaction"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication)
-    );
+    musubi_recovery_exact_check!(eq => pin_resume .advance_once(operation_id, &source, &mut backend) .expect("finalize exact journaled location transaction"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication));
 }
 
 #[cfg(unix)]
@@ -376,28 +284,14 @@ fn archive_location_generation_recovers_prepared_submitted_applied_and_retired_c
     let error = submitted_engine
         .advance_once(operation_id, &source, &mut backend)
         .expect_err("simulate loss after the exact transaction applied");
-    assert!(matches!(
-        error,
-        PublicationError::Backend(ref error)
-            if error.code() == "ARCHIVE_LOCATION_COMMIT_RESPONSE_DROPPED"
-    ));
-    assert_eq!(
-        submitted_store
-            .load(operation_id)
-            .expect("unchanged submitted journal"),
-        prepared
-    );
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::Backend(ref error) if error.code() == "ARCHIVE_LOCATION_COMMIT_RESPONSE_DROPPED" ));
+    musubi_recovery_exact_check!(eq => submitted_store .load(operation_id) .expect("unchanged submitted journal"), prepared);
     assert_eq!(backend.applied_generations, vec![1]);
 
     let applied_store =
         PublicationJournalStore::open(temp.path()).expect("reopen after applied cut");
     let applied_engine = PublicationEngine::new(&applied_store);
-    assert_eq!(
-        applied_engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("recover exact finalized application"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication)
-    );
+    musubi_recovery_exact_check!(eq => applied_engine .advance_once(operation_id, &source, &mut backend) .expect("recover exact finalized application"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication));
     let applied = applied_store
         .load(operation_id)
         .expect("applied location journal");
@@ -406,24 +300,13 @@ fn archive_location_generation_recovers_prepared_submitted_applied_and_retired_c
     assert!(applied_attempt.registration.is_some());
     assert!(applied_attempt.terminal.is_none());
 
-    assert_eq!(
-        applied_engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist authoritative retirement"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => applied_engine .advance_once(operation_id, &source, &mut backend) .expect("persist authoritative retirement"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let retired = applied_store
         .load(operation_id)
         .expect("retired location journal");
     assert_eq!(retired.archive_location_attempts.len(), 1);
-    assert_eq!(
-        retired.archive_location_attempts[0].intent,
-        applied_attempt.intent
-    );
-    assert_eq!(
-        retired.archive_location_attempts[0].registration,
-        applied_attempt.registration
-    );
+    musubi_recovery_exact_check!(eq => retired.archive_location_attempts[0].intent, applied_attempt.intent);
+    musubi_recovery_exact_check!(eq => retired.archive_location_attempts[0].registration, applied_attempt.registration);
     assert!(retired.archive_location_attempts[0].terminal.is_some());
     assert!(retired.replication.is_none());
     assert!(retired.readbacks.is_empty());
@@ -431,52 +314,26 @@ fn archive_location_generation_recovers_prepared_submitted_applied_and_retired_c
     let replacement_store =
         PublicationJournalStore::open(temp.path()).expect("reopen after retirement");
     let replacement_engine = PublicationEngine::new(&replacement_store);
-    assert_eq!(
-        replacement_engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist replacement exact intent"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => replacement_engine .advance_once(operation_id, &source, &mut backend) .expect("persist replacement exact intent"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let replacement_prepared = replacement_store
         .load(operation_id)
         .expect("replacement intent journal");
     assert_eq!(replacement_prepared.archive_location_attempts.len(), 2);
-    assert_eq!(
-        replacement_prepared.archive_location_attempts[0],
-        retired.archive_location_attempts[0]
-    );
+    musubi_recovery_exact_check!(eq => replacement_prepared.archive_location_attempts[0], retired.archive_location_attempts[0]);
     let second = &replacement_prepared.archive_location_attempts[1];
     assert_eq!(second.generation, 2);
     assert_ne!(second.intent.location_id, first_intent.location_id);
-    assert_ne!(
-        second.intent.transaction_hash,
-        first_intent.transaction_hash
-    );
+    musubi_recovery_exact_check!(ne => second.intent.transaction_hash, first_intent.transaction_hash);
     assert!(second.registration.is_none());
     assert!(second.terminal.is_none());
-    assert_eq!(
-        backend.prepared_generations,
-        vec![(1, Vec::new()), (2, vec![first_intent.location_id])]
-    );
+    musubi_recovery_exact_check!(eq => backend.prepared_generations, vec![(1, Vec::new()), (2, vec![first_intent.location_id])]);
 
-    assert_eq!(
-        replacement_engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("finalize replacement location"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication)
-    );
+    musubi_recovery_exact_check!(eq => replacement_engine .advance_once(operation_id, &source, &mut backend) .expect("finalize replacement location"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::Replication));
     let replacement = replacement_store
         .load(operation_id)
         .expect("replacement finalized journal");
-    assert_eq!(
-        replacement.archive_location_attempts[0],
-        retired.archive_location_attempts[0]
-    );
-    assert!(
-        replacement.archive_location_attempts[1]
-            .registration
-            .is_some()
-    );
+    musubi_recovery_exact_check!(eq => replacement.archive_location_attempts[0], retired.archive_location_attempts[0]);
+    musubi_recovery_exact_check!(bool => replacement.archive_location_attempts[1] .registration .is_some());
     assert!(replacement.archive_location_attempts[1].terminal.is_none());
 }
 
@@ -512,12 +369,7 @@ fn retirement_is_rechecked_before_replication_and_readback() {
                 .advance_once(operation_id, &source, &mut backend)
                 .expect("advance to guarded phase");
         }
-        assert_eq!(
-            engine
-                .advance_once(operation_id, &source, &mut backend)
-                .expect("authoritative retirement rotates the location"),
-            PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-        );
+        musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("authoritative retirement rotates the location"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
         let retired = store.load(operation_id).expect("retired journal");
         assert!(retired.archive_location_attempts[0].terminal.is_some());
         assert!(retired.replication.is_none());
@@ -552,63 +404,19 @@ fn selected_location_renewal_requires_terminal_rotation_and_fresh_readbacks() {
             .advance_once(operation_id, &source, &mut backend)
             .unwrap_or_else(|error| panic!("reach replication step {step}: {error}"));
     }
-    assert_eq!(
-        store.load(operation_id).expect("replication journal").phase,
-        PublicationPhaseV1::Replication
-    );
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("replication journal").phase, PublicationPhaseV1::Replication);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist renewed healthy location"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::Readback)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("persist renewed healthy location"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::Readback));
     let renewed = store.load(operation_id).expect("renewed journal");
-    assert_eq!(
-        renewed
-            .replication
-            .as_ref()
-            .expect("renewed replication")
-            .finalized_page
-            .items[0]
-            .revision,
-        3
-    );
+    musubi_recovery_exact_check!(eq => renewed .replication .as_ref() .expect("renewed replication") .finalized_page .items[0] .revision, 3);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stale finalized poll remains retryable"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::Readback)
-    );
-    assert_eq!(
-        store.load(operation_id).expect("unchanged stale journal"),
-        renewed
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stale finalized poll remains retryable"), PublicationAdvanceV1::Pending(PublicationPhaseV1::Readback));
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("unchanged stale journal"), renewed);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("exact journaled revision resumes readback"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("changed selected location keeps the stale-readback intent unsent"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("exact journaled revision resumes readback"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("changed selected location keeps the stale-readback intent unsent"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
     let guarded = store.load(operation_id).expect("guarded journal");
-    assert_eq!(
-        guarded.release_submission_attempts[0]
-            .intent
-            .preparation
-            .replication
-            .finalized_page
-            .items[0]
-            .revision,
-        3
-    );
+    musubi_recovery_exact_check!(eq => guarded.release_submission_attempts[0] .intent .preparation .replication .finalized_page .items[0] .revision, 3);
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_submissions, 0);
 }
@@ -643,26 +451,13 @@ fn stale_pre_send_poll_preserves_the_live_intent_and_replays_identical_bytes() {
     assert_eq!(guarded.phase, PublicationPhaseV1::ReleaseSubmission);
     assert_eq!(guarded.readbacks.len(), 2);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stale healthy page remains retryable"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        store.load(operation_id).expect("unchanged journal"),
-        guarded
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stale healthy page remains retryable"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("unchanged journal"), guarded);
     assert_eq!(backend.release_submissions, 0);
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_intents.len(), 1);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("exact checkpoint permits submission"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("exact checkpoint permits submission"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification));
     assert_eq!(backend.release_submissions, 1);
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_intents.len(), 2);
@@ -702,24 +497,14 @@ fn authoritative_pending_status_never_resigns_or_replaces_the_live_transaction()
         .signed_transaction_digest;
 
     for _ in 0..2 {
-        assert_eq!(
-            engine
-                .advance_once(operation_id, &source, &mut backend)
-                .expect("pending exact status remains retryable"),
-            PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-        );
+        musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("pending exact status remains retryable"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
         assert_eq!(store.load(operation_id).expect("unchanged journal"), live);
     }
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_submissions, 0);
     assert_eq!(backend.release_intents, vec![digest, digest]);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("the same exact transaction is eventually applied"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("the same exact transaction is eventually applied"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification));
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_submissions, 1);
     assert_eq!(backend.release_intents, vec![digest, digest, digest]);
@@ -761,23 +546,14 @@ fn lost_release_response_restarts_from_the_same_journaled_transaction() {
     let error = engine
         .advance_once(operation_id, &source, &mut backend)
         .expect_err("a lost response leaves the exact live intent durable");
-    assert!(matches!(
-        error,
-        PublicationError::Backend(ref error)
-            if error.code() == "RELEASE_COMMIT_RESPONSE_DROPPED"
-    ));
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::Backend(ref error) if error.code() == "RELEASE_COMMIT_RESPONSE_DROPPED" ));
     assert_eq!(store.load(operation_id).expect("unchanged journal"), before);
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_submissions, 1);
     let reopened_store =
         PublicationJournalStore::open(temp.path()).expect("reopen publication journal");
     let reopened_engine = PublicationEngine::new(&reopened_store);
-    assert_eq!(
-        reopened_engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("status-first recovery observes the exact applied transaction"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification)
-    );
+    musubi_recovery_exact_check!(eq => reopened_engine .advance_once(operation_id, &source, &mut backend) .expect("status-first recovery observes the exact applied transaction"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::FinalVerification));
     assert_eq!(backend.release_submissions, 1);
     assert_eq!(backend.release_preparations, 1);
     assert_eq!(backend.release_intents, vec![exact_digest, exact_digest]);
@@ -815,30 +591,14 @@ fn stale_retirement_is_pending_in_readback() {
         }
         let guarded = store.load(operation_id).expect("guarded journal");
 
-        assert_eq!(
-            engine
-                .advance_once(operation_id, &source, &mut backend)
-                .expect("stale retirement remains retryable"),
-            PublicationAdvanceV1::Pending(guarded_phase)
-        );
-        assert_eq!(
-            store.load(operation_id).expect("unchanged journal"),
-            guarded
-        );
+        musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stale retirement remains retryable"), PublicationAdvanceV1::Pending(guarded_phase));
+        musubi_recovery_exact_check!(eq => store.load(operation_id).expect("unchanged journal"), guarded);
 
-        assert_eq!(
-            engine
-                .advance_once(operation_id, &source, &mut backend)
-                .expect("strictly later retirement permits rotation"),
-            PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-        );
+        musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("strictly later retirement permits rotation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
         let retired = store.load(operation_id).expect("retired journal");
         let attempt = &retired.archive_location_attempts[0];
         assert!(attempt.terminal.is_some());
-        assert!(matches!(
-            &attempt.terminal_floor,
-            Some(PublicationArchiveLocationTerminalFloorV1::Replication(_))
-        ));
+        musubi_recovery_exact_check!(bool => matches!( &attempt.terminal_floor, Some(PublicationArchiveLocationTerminalFloorV1::Replication(_)) ));
         let reopened = PublicationJournalStore::open(temp.path())
             .expect("reopen journal store")
             .load(operation_id)
@@ -856,13 +616,7 @@ fn stale_retirement_is_pending_in_readback() {
             .as_mut()
             .expect("persisted terminal")
             .finalized_page = stale_terminal.finalized_page;
-        assert!(matches!(
-            regressed.validate(),
-            Err(PublicationError::InvalidEvidence {
-                phase: PublicationPhaseV1::Replication,
-                ..
-            })
-        ));
+        musubi_recovery_exact_check!(bool => matches!( regressed.validate(), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
     }
 }
 
@@ -896,42 +650,16 @@ fn stale_post_rejection_retirement_preserves_the_latest_checkpoint() {
     }
     let guarded = store.load(operation_id).expect("release journal");
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist the exact rejected transaction outcome"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("persist the exact rejected transaction outcome"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission));
     let terminal = store.load(operation_id).expect("terminal release journal");
     assert_ne!(terminal, guarded);
-    assert!(matches!(
-        terminal.release_submission_attempts[0].outcome,
-        Some(PublicationReleaseSubmissionOutcomeV1::Terminal(_))
-    ));
+    musubi_recovery_exact_check!(bool => matches!( terminal.release_submission_attempts[0].outcome, Some(PublicationReleaseSubmissionOutcomeV1::Terminal(_)) ));
     assert_eq!(backend.release_submissions, 1);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stale post-rejection retirement remains retryable"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        store.load(operation_id).expect("unchanged journal"),
-        terminal
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("unchanged location cannot authorize a new signature"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("later post-rejection retirement permits rotation"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stale post-rejection retirement remains retryable"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("unchanged journal"), terminal);
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("unchanged location cannot authorize a new signature"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("later post-rejection retirement permits rotation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     assert_eq!(backend.release_submissions, 1);
 }
 
@@ -965,33 +693,15 @@ fn rejected_release_never_resigns_against_stale_or_unchanged_location_state() {
     }
     let guarded = store.load(operation_id).expect("release journal");
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist the authoritative rejection and exact absence"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("persist the authoritative rejection and exact absence"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission));
     let terminal = store.load(operation_id).expect("terminal release journal");
     assert_ne!(terminal, guarded);
     assert_eq!(backend.release_submissions, 1);
     assert_eq!(backend.release_preparations, 1);
 
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stale post-rejection page remains retryable"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        store.load(operation_id).expect("unchanged journal"),
-        terminal
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("unchanged current location cannot authorize a successor"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("stale post-rejection page remains retryable"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("unchanged journal"), terminal);
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("unchanged current location cannot authorize a successor"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ReleaseSubmission));
     assert_eq!(backend.release_submissions, 1);
     assert_eq!(backend.release_preparations, 1);
 }
@@ -1013,11 +723,7 @@ fn checkpoint_allows_higher_target_revision_at_equal_location_height_on_a_newer_
         .expect("previous fixture location")
         .finalized_height;
 
-    assert_eq!(
-        replication_checkpoint_progress(&request, &registration, &previous, &current)
-            .expect("newer full page authenticates the higher local revision"),
-        PublicationLocationProgressV1::Current
-    );
+    musubi_recovery_exact_check!(eq => replication_checkpoint_progress(&request, &registration, &previous, &current) .expect("newer full page authenticates the higher local revision"), PublicationLocationProgressV1::Current);
 }
 
 #[cfg(unix)]
@@ -1046,22 +752,9 @@ fn rejected_release_rotates_only_after_post_rejection_retirement_evidence() {
             .advance_once(operation_id, &source, &mut backend)
             .unwrap_or_else(|error| panic!("reach release submission step {step}: {error}"));
     }
-    assert_eq!(
-        store.load(operation_id).expect("release journal").phase,
-        PublicationPhaseV1::ReleaseSubmission
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist exact rejection before any location rotation"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission)
-    );
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("post-rejection retirement permits rotation"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("release journal").phase, PublicationPhaseV1::ReleaseSubmission);
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("persist exact rejection before any location rotation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ReleaseSubmission));
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("post-rejection retirement permits rotation"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration));
     let retired = store.load(operation_id).expect("post-rejection journal");
     assert!(retired.archive_location_attempts[0].terminal.is_some());
     assert!(retired.submission.is_none());
@@ -1099,12 +792,7 @@ fn expired_receipt_is_refreshed_only_before_registration_intent() {
         .advance_once(operation_id, &source, &mut backend)
         .expect("stage first receipt");
     backend.now_ms = 1_101;
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("discard expired receipt before intent"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("discard expired receipt before intent"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress));
     let reset = store.load(operation_id).expect("receipt reset journal");
     assert!(reset.staging_receipt.is_none());
     assert!(reset.archive_registration_attempts.is_empty());
@@ -1159,20 +847,12 @@ fn expired_unsubmitted_intent_rotates_only_after_authoritative_terminal_absence(
     backend.now_ms = first_attempt.intent.staging_receipt.payload.expires_at_ms + 1;
     let reopened = PublicationJournalStore::open(temp.path()).expect("reopen journal store");
     let resumed = PublicationEngine::new(&reopened);
-    assert_eq!(
-        resumed
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("persist authoritative expiration and absence"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    );
+    musubi_recovery_exact_check!(eq => resumed .advance_once(operation_id, &source, &mut backend) .expect("persist authoritative expiration and absence"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress));
     let terminal = reopened
         .load(operation_id)
         .expect("terminal first generation");
     assert_eq!(terminal.archive_registration_attempts.len(), 1);
-    assert_eq!(
-        terminal.archive_registration_attempts[0].intent,
-        first_attempt.intent
-    );
+    musubi_recovery_exact_check!(eq => terminal.archive_registration_attempts[0].intent, first_attempt.intent);
     assert!(terminal.archive_registration_attempts[0].terminal.is_some());
     assert!(terminal.staging_receipt.is_none());
 
@@ -1186,23 +866,9 @@ fn expired_unsubmitted_intent_rotates_only_after_authoritative_terminal_absence(
         .load(operation_id)
         .expect("replacement generation journal");
     assert_eq!(replacement.archive_registration_attempts.len(), 2);
-    assert_eq!(
-        replacement.archive_registration_attempts[0],
-        terminal.archive_registration_attempts[0]
-    );
-    assert!(
-        replacement.archive_registration_attempts[1]
-            .terminal
-            .is_none()
-    );
-    assert_ne!(
-        replacement.archive_registration_attempts[0]
-            .intent
-            .transaction_hash,
-        replacement.archive_registration_attempts[1]
-            .intent
-            .transaction_hash
-    );
+    musubi_recovery_exact_check!(eq => replacement.archive_registration_attempts[0], terminal.archive_registration_attempts[0]);
+    musubi_recovery_exact_check!(bool => replacement.archive_registration_attempts[1] .terminal .is_none());
+    musubi_recovery_exact_check!(ne => replacement.archive_registration_attempts[0] .intent .transaction_hash, replacement.archive_registration_attempts[1] .intent .transaction_hash);
     assert_eq!(backend.staged_receipts.len(), 2);
     assert_eq!(backend.prepare_calls, 2);
 }
@@ -1242,12 +908,7 @@ fn unknown_or_pending_application_state_never_rotates_the_exact_intent() {
         .expect("persist exact intent");
     let before = store.load(operation_id).expect("intent journal");
     backend.now_ms = 10_000;
-    assert_eq!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("unknown application state remains pending"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::ArchiveRegistration)
-    );
+    musubi_recovery_exact_check!(eq => engine .advance_once(operation_id, &source, &mut backend) .expect("unknown application state remains pending"), PublicationAdvanceV1::Pending(PublicationPhaseV1::ArchiveRegistration));
     assert_eq!(store.load(operation_id).expect("unchanged journal"), before);
     assert_eq!(backend.staged_receipts.len(), 1);
     assert_eq!(backend.prepare_calls, 1);
@@ -1310,12 +971,7 @@ fn archive_registration_attempt_generation_is_strictly_bounded() {
     let error = PublicationEngine::new(&store)
         .advance_once(operation_id, &source, &mut backend)
         .expect_err("a ninth generation must not be staged");
-    assert!(matches!(
-        error,
-        PublicationError::Backend(ref error)
-            if error.code() == "ARCHIVE_REGISTRATION_ATTEMPT_LIMIT_REACHED"
-                && error.class() == PublicationBackendFailureClass::Permanent
-    ));
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::Backend(ref error) if error.code() == "ARCHIVE_REGISTRATION_ATTEMPT_LIMIT_REACHED" && error.class() == PublicationBackendFailureClass::Permanent ));
     assert!(backend.staged_receipts.is_empty());
 
     let mut oversized = journal;
@@ -1328,11 +984,7 @@ fn archive_registration_attempt_generation_is_strictly_bounded() {
     ninth.generation = u8::try_from(MUSUBI_MAX_ARCHIVE_REGISTRATION_ATTEMPTS_V1 + 1)
         .expect("ninth generation fits u8");
     oversized.archive_registration_attempts.push(ninth);
-    assert!(matches!(
-        oversized.validate(),
-        Err(PublicationError::InvalidJournal(ref reason))
-            if reason.contains("attempt bound")
-    ));
+    musubi_recovery_exact_check!(bool => matches!( oversized.validate(), Err(PublicationError::InvalidJournal(ref reason)) if reason.contains("attempt bound") ));
 }
 
 #[cfg(unix)]
@@ -1385,10 +1037,7 @@ fn archive_location_attempt_generation_is_bounded_and_encoded_below_journal_limi
         .expect("bounded journal metadata")
         .len();
     assert!(persisted_bytes <= MAX_JOURNAL_BYTES);
-    assert_eq!(
-        store.load(operation_id).expect("reload bounded journal"),
-        journal
-    );
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("reload bounded journal"), journal);
 
     let mut rewritten = journal.clone();
     rewritten.archive_location_attempts[0]
@@ -1396,10 +1045,7 @@ fn archive_location_attempt_generation_is_bounded_and_encoded_below_journal_limi
         .as_mut()
         .expect("first terminal")
         .transaction_hash = [0xee; 32];
-    assert!(!archive_location_attempts_are_append_only(
-        &journal.archive_location_attempts,
-        &rewritten.archive_location_attempts,
-    ));
+    musubi_recovery_exact_check!(bool => !archive_location_attempts_are_append_only( &journal.archive_location_attempts, &rewritten.archive_location_attempts, ));
 
     let generation =
         u8::try_from(MUSUBI_MAX_ARCHIVE_LOCATION_ATTEMPTS_V1 + 1).expect("ninth fits u8");
@@ -1419,11 +1065,7 @@ fn archive_location_attempt_generation_is_bounded_and_encoded_below_journal_limi
                 replication,
             )),
         });
-    assert!(matches!(
-        oversized.validate(),
-        Err(PublicationError::InvalidJournal(ref reason))
-            if reason.contains("archive-location attempt bound")
-    ));
+    musubi_recovery_exact_check!(bool => matches!( oversized.validate(), Err(PublicationError::InvalidJournal(ref reason)) if reason.contains("archive-location attempt bound") ));
 }
 
 #[cfg(unix)]
@@ -1476,18 +1118,7 @@ fn terminal_and_replacement_pages_reject_same_snapshot_or_revision_substitution(
         .finalized_page
         .snapshot
         .index_revision -= 1;
-    assert!(
-        lower_index_retirement
-            .validate_for(
-                operation_id,
-                &request,
-                &registered,
-                &active_second_attempt,
-                &prior_location_ids,
-                &PublicationArchiveLocationTerminalFloorV1::Registered,
-            )
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => lower_index_retirement .validate_for( operation_id, &request, &registered, &active_second_attempt, &prior_location_ids, &PublicationArchiveLocationTerminalFloorV1::Registered, ) .is_err());
 
     let exact_expiry = PublicationArchiveLocationTerminalV1 {
         transaction_hash: second.intent.transaction_hash,
@@ -1526,18 +1157,7 @@ fn terminal_and_replacement_pages_reject_same_snapshot_or_revision_substitution(
         .archive
         .location_ids = vec![unrelated.location_id];
     same_snapshot_substituted.finalized_page.items = vec![unrelated.clone()];
-    assert!(
-        same_snapshot_substituted
-            .validate_for(
-                operation_id,
-                &request,
-                &registered,
-                &second_attempt,
-                &prior_location_ids,
-                &PublicationArchiveLocationTerminalFloorV1::Prepared,
-            )
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => same_snapshot_substituted .validate_for( operation_id, &request, &registered, &second_attempt, &prior_location_ids, &PublicationArchiveLocationTerminalFloorV1::Prepared, ) .is_err());
 
     let mut same_revision_substituted = exact_expiry;
     same_revision_substituted
@@ -1561,18 +1181,7 @@ fn terminal_and_replacement_pages_reject_same_snapshot_or_revision_substitution(
         .archive
         .location_ids = vec![unrelated.location_id];
     same_revision_substituted.finalized_page.items = vec![unrelated.clone()];
-    assert!(
-        same_revision_substituted
-            .validate_for(
-                operation_id,
-                &request,
-                &registered,
-                &second_attempt,
-                &prior_location_ids,
-                &PublicationArchiveLocationTerminalFloorV1::Prepared,
-            )
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => same_revision_substituted .validate_for( operation_id, &request, &registered, &second_attempt, &prior_location_ids, &PublicationArchiveLocationTerminalFloorV1::Prepared, ) .is_err());
 
     let mut journal = PublicationJournalV1::new(request.clone()).expect("publication journal");
     journal.validation = Some(validation_evidence(&request));
@@ -1609,11 +1218,7 @@ fn terminal_and_replacement_pages_reject_same_snapshot_or_revision_substitution(
     unrelated.finalized_height = prepared.snapshot.finalized_height;
     prepared.archive.location_ids = vec![unrelated.location_id];
     prepared.items = vec![unrelated];
-    assert!(matches!(
-        replacement_substituted.validate(),
-        Err(PublicationError::InvalidJournal(ref reason))
-            if reason.contains("regressed prior terminal finality")
-    ));
+    musubi_recovery_exact_check!(bool => matches!( replacement_substituted.validate(), Err(PublicationError::InvalidJournal(ref reason)) if reason.contains("regressed prior terminal finality") ));
     let encoded =
         norito::encode_canonical(&replacement_substituted).expect("encode substituted journal");
     let temp = tempdir().expect("substituted journal root");
@@ -1622,11 +1227,7 @@ fn terminal_and_replacement_pages_reject_same_snapshot_or_revision_substitution(
         .root
         .replace(&journal_relative_path(operation_id), &encoded)
         .expect("persist substituted restart image");
-    assert!(matches!(
-        store.load(operation_id),
-        Err(PublicationError::InvalidJournal(ref reason))
-            if reason.contains("regressed prior terminal finality")
-    ));
+    musubi_recovery_exact_check!(bool => matches!( store.load(operation_id), Err(PublicationError::InvalidJournal(ref reason)) if reason.contains("regressed prior terminal finality") ));
 }
 
 #[cfg(unix)]
@@ -1662,20 +1263,10 @@ fn conflicting_authoritative_archive_never_reaches_pin_coordination() {
     engine
         .advance_once(operation_id, &source, &mut backend)
         .expect("persist intent");
-    assert!(matches!(
-        engine.advance_once(operation_id, &source, &mut backend),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::ArchiveRegistration,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( engine.advance_once(operation_id, &source, &mut backend), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::ArchiveRegistration, .. }) ));
     let unchanged = store.load(operation_id).expect("unchanged intent journal");
     assert_eq!(unchanged.archive_registration_attempts.len(), 1);
-    assert!(
-        unchanged.archive_registration_attempts[0]
-            .terminal
-            .is_none()
-    );
+    musubi_recovery_exact_check!(bool => unchanged.archive_registration_attempts[0] .terminal .is_none());
     assert!(unchanged.registered_archive.is_none());
     assert_eq!(backend.pin_calls, 0);
 }
@@ -1700,22 +1291,12 @@ fn detached_resume_crosses_all_seven_phases_and_reuses_amx_submission() {
         submissions: 0,
     };
 
-    assert_eq!(
-        engine
-            .publish(request, &source, &mut backend)
-            .expect("start publication"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::Replication)
-    );
+    musubi_recovery_exact_check!(eq => engine .publish(request, &source, &mut backend) .expect("start publication"), PublicationAdvanceV1::Pending(PublicationPhaseV1::Replication));
     let replication_wait = store.load(operation_id).expect("replication journal");
     assert_eq!(replication_wait.phase, PublicationPhaseV1::Replication);
     assert_eq!(replication_wait.revision, 7);
 
-    assert_eq!(
-        engine
-            .resume(operation_id, &source, &mut backend)
-            .expect("resume through AMX"),
-        PublicationAdvanceV1::Pending(PublicationPhaseV1::FinalVerification)
-    );
+    musubi_recovery_exact_check!(eq => engine .resume(operation_id, &source, &mut backend) .expect("resume through AMX"), PublicationAdvanceV1::Pending(PublicationPhaseV1::FinalVerification));
     assert_eq!(backend.submissions, 1);
     let finality_wait = store.load(operation_id).expect("finality journal");
     assert_eq!(finality_wait.phase, PublicationPhaseV1::FinalVerification);
@@ -1729,12 +1310,7 @@ fn detached_resume_crosses_all_seven_phases_and_reuses_amx_submission() {
     };
     assert_eq!(result.operation_id, operation_id);
     assert_eq!(backend.submissions, 1);
-    assert!(matches!(
-        engine
-            .resume(operation_id, &source, &mut backend)
-            .expect("idempotent completed resume"),
-        PublicationAdvanceV1::Complete(_)
-    ));
+    musubi_recovery_exact_check!(bool => matches!( engine .resume(operation_id, &source, &mut backend) .expect("idempotent completed resume"), PublicationAdvanceV1::Complete(_) ));
     assert_eq!(backend.submissions, 1);
 }
 
@@ -1757,30 +1333,11 @@ fn trait_backed_readback_skips_corrupt_provider_and_uses_later_quorum() {
         readback_providers: Vec::new(),
         submissions: 0,
     };
-    assert!(matches!(
-        engine
-            .publish(request, &source, &mut backend)
-            .expect("later providers satisfy the readback floor"),
-        PublicationAdvanceV1::Complete(_)
-    ));
+    musubi_recovery_exact_check!(bool => matches!( engine .publish(request, &source, &mut backend) .expect("later providers satisfy the readback floor"), PublicationAdvanceV1::Complete(_) ));
     assert_eq!(backend.submissions, 1);
-    assert_eq!(
-        backend.readback_providers,
-        vec![
-            ProviderId::new([1; 32]),
-            ProviderId::new([2; 32]),
-            ProviderId::new([3; 32]),
-        ]
-    );
+    musubi_recovery_exact_check!(eq => backend.readback_providers, vec![ ProviderId::new([1; 32]), ProviderId::new([2; 32]), ProviderId::new([3; 32]), ]);
     let journal = store.load(operation_id).expect("completed journal");
-    assert_eq!(
-        journal
-            .readbacks
-            .iter()
-            .map(|readback| readback.provider)
-            .collect::<Vec<_>>(),
-        vec![ProviderId::new([2; 32]), ProviderId::new([3; 32])]
-    );
+    musubi_recovery_exact_check!(eq => journal .readbacks .iter() .map(|readback| readback.provider) .collect::<Vec<_>>(), vec![ProviderId::new([2; 32]), ProviderId::new([3; 32])]);
     journal.validate().expect("fallback journal remains valid");
 }
 
@@ -1813,14 +1370,7 @@ fn trait_backed_invalid_readback_quorum_stops_before_amx_without_journal_mutatio
     assert_eq!(phase, PublicationPhaseV1::Readback);
     assert_eq!(reason, "provider readback evidence was substituted");
     assert_eq!(backend.submissions, 0);
-    assert_eq!(
-        backend.readback_providers,
-        vec![
-            ProviderId::new([1; 32]),
-            ProviderId::new([2; 32]),
-            ProviderId::new([3; 32]),
-        ]
-    );
+    musubi_recovery_exact_check!(eq => backend.readback_providers, vec![ ProviderId::new([1; 32]), ProviderId::new([2; 32]), ProviderId::new([3; 32]), ]);
     let unchanged = store.load(operation_id).expect("readback journal");
     assert_eq!(unchanged.phase, PublicationPhaseV1::Readback);
     assert!(unchanged.readbacks.is_empty());
@@ -1833,17 +1383,8 @@ fn trait_backed_invalid_readback_quorum_stops_before_amx_without_journal_mutatio
     let error = engine
         .resume(operation_id, &source, &mut backend)
         .expect_err("retry still lacks two valid providers");
-    assert!(matches!(
-        error,
-        PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Readback,
-            ..
-        }
-    ));
-    assert_eq!(
-        store.load(operation_id).expect("retried readback journal"),
-        unchanged
-    );
+    musubi_recovery_exact_check!(bool => matches!( error, PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Readback, .. } ));
+    musubi_recovery_exact_check!(eq => store.load(operation_id).expect("retried readback journal"), unchanged);
     assert_eq!(backend.submissions, 0);
 }
 
@@ -1890,14 +1431,7 @@ fn trait_backed_readback_exhaustion_preserves_backend_failure_class_and_code() {
         assert_eq!(error.class(), class);
         assert_eq!(error.code(), code);
         assert_eq!(backend.submissions, 0);
-        assert_eq!(
-            backend.readback_providers,
-            vec![
-                ProviderId::new([1; 32]),
-                ProviderId::new([2; 32]),
-                ProviderId::new([3; 32]),
-            ]
-        );
+        musubi_recovery_exact_check!(eq => backend.readback_providers, vec![ ProviderId::new([1; 32]), ProviderId::new([2; 32]), ProviderId::new([3; 32]), ]);
         let unchanged = store.load(operation_id).expect("readback journal");
         assert_eq!(unchanged.phase, PublicationPhaseV1::Readback);
         assert!(unchanged.readbacks.is_empty());
@@ -1922,10 +1456,7 @@ fn journal_rejects_missing_phase_evidence_and_tampered_receipt_signature() {
 
     let mut missing = store.load(operation_id).expect("load journal");
     missing.phase = PublicationPhaseV1::Replication;
-    assert!(matches!(
-        missing.validate(),
-        Err(PublicationError::InvalidJournal(_))
-    ));
+    musubi_recovery_exact_check!(bool => matches!( missing.validate(), Err(PublicationError::InvalidJournal(_)) ));
 
     let source = BytesSource(b"car".to_vec());
     let mut backend = EarlyBackend {
@@ -1936,18 +1467,8 @@ fn journal_rejects_missing_phase_evidence_and_tampered_receipt_signature() {
         receipt_window: None,
         prepare_calls: 0,
     };
-    assert!(matches!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("validate"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress)
-    ));
-    assert!(matches!(
-        engine
-            .advance_once(operation_id, &source, &mut backend)
-            .expect("stage"),
-        PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration)
-    ));
+    musubi_recovery_exact_check!(bool => matches!( engine .advance_once(operation_id, &source, &mut backend) .expect("validate"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::SeedIngress) ));
+    musubi_recovery_exact_check!(bool => matches!( engine .advance_once(operation_id, &source, &mut backend) .expect("stage"), PublicationAdvanceV1::Progressed(PublicationPhaseV1::ArchiveRegistration) ));
     let mut tampered = store.load(operation_id).expect("load staged journal");
     let (_, attacker) = account(99);
     tampered
@@ -1961,13 +1482,7 @@ fn journal_rejects_missing_phase_evidence_and_tampered_receipt_signature() {
         .root
         .replace(&journal_relative_path(operation_id), &tampered)
         .expect("simulate durable disk substitution");
-    assert!(matches!(
-        store.load(operation_id),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::SeedIngress,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( store.load(operation_id), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::SeedIngress, .. }) ));
 }
 
 #[test]
@@ -2022,13 +1537,7 @@ fn journal_rejects_archive_registration_receipt_replay_from_another_nonce() {
         .finalized_page
         .archive
         .staging_receipt = signed_receipt(&replayed_binding, &broker);
-    assert!(matches!(
-        journal.validate(),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::ArchiveRegistration,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( journal.validate(), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::ArchiveRegistration, .. }) ));
 }
 
 #[test]
@@ -2076,11 +1585,7 @@ fn journal_rejects_a_refreshed_receipt_after_archive_registration() {
             terminal_floor: None,
         });
     journal.phase = PublicationPhaseV1::Replication;
-    assert!(matches!(
-        journal.validate(),
-        Err(PublicationError::InvalidJournal(ref reason))
-            if reason.contains("exact staging receipt")
-    ));
+    musubi_recovery_exact_check!(bool => matches!( journal.validate(), Err(PublicationError::InvalidJournal(ref reason)) if reason.contains("exact staging receipt") ));
 }
 
 #[test]
@@ -2112,36 +1617,18 @@ fn replication_requires_three_exact_finalized_providers() {
         .expect("valid archive registration");
 
     let below_quorum = location(&request, &registration, 2);
-    assert!(matches!(
-        validate_replication(&request, &registration, &below_quorum),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Replication,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( validate_replication(&request, &registration, &below_quorum), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
 
     let exact = location(&request, &registration, 3);
     validate_replication(&request, &registration, &exact).expect("three-provider quorum");
 
     let mut stale = exact.clone();
     stale.revision -= 1;
-    assert!(matches!(
-        validate_replication(&request, &registration, &stale),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Replication,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( validate_replication(&request, &registration, &stale), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
 
     let mut equal_revision_substitution = exact.clone();
     equal_revision_substitution.renew_after_epoch += 1;
-    assert!(matches!(
-        validate_replication(&request, &registration, &equal_revision_substitution),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Replication,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( validate_replication(&request, &registration, &equal_revision_substitution), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
 
     let mut renewed_registration = registration.clone();
     renewed_registration.intent.pin_manifest = ManifestDigest::new([0xD1; 32]);
@@ -2153,39 +1640,21 @@ fn replication_requires_three_exact_finalized_providers() {
     renewed.finalized_height = 71;
     validate_replication(&request, &registration, &renewed)
         .expect("same stable location may carry an authenticated finalized renewal");
-    assert_eq!(
-        location_progress(&renewed, &renewed).expect("exact renewal is current"),
-        PublicationLocationProgressV1::Current
-    );
+    musubi_recovery_exact_check!(eq => location_progress(&renewed, &renewed).expect("exact renewal is current"), PublicationLocationProgressV1::Current);
     let mut newer = renewed.clone();
     newer.revision += 1;
     newer.finalized_height += 1;
-    assert_eq!(
-        location_progress(&renewed, &newer).expect("newer renewal is current"),
-        PublicationLocationProgressV1::Current
-    );
+    musubi_recovery_exact_check!(eq => location_progress(&renewed, &newer).expect("newer renewal is current"), PublicationLocationProgressV1::Current);
     validate_replication(&request, &registration, &newer)
         .expect("newer authenticated renewal remains selectable");
     let mut higher_revision_lower_height = newer;
     higher_revision_lower_height.finalized_height = renewed.finalized_height - 1;
-    assert!(matches!(
-        location_progress(&renewed, &higher_revision_lower_height),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Replication,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( location_progress(&renewed, &higher_revision_lower_height), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
 
     let mut substituted = exact;
     substituted.provider_attestation_set_digest =
         MusubiProviderBundleAttestationSetDigestV1::new([0xEE; 32]);
-    assert!(matches!(
-        validate_replication(&request, &registration, &substituted),
-        Err(PublicationError::InvalidEvidence {
-            phase: PublicationPhaseV1::Replication,
-            ..
-        })
-    ));
+    musubi_recovery_exact_check!(bool => matches!( validate_replication(&request, &registration, &substituted), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Replication, .. }) ));
 }
 
 #[test]
@@ -2222,37 +1691,21 @@ fn archive_location_checkpoints_reject_revision_and_snapshot_substitution() {
     let mut target_revision_regressed = registration.clone();
     target_revision_regressed.finalized_page.items[0].revision =
         registration.intent.expected_location_revision;
-    assert!(
-        target_revision_regressed
-            .validate_for(request.operation_id(), &request, &registered, &[])
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => target_revision_regressed .validate_for(request.operation_id(), &request, &registered, &[]) .is_err());
 
     let mut first_application_substituted = registration.clone();
     first_application_substituted.finalized_page.items[0].pin_manifest =
         ManifestDigest::new([0xe1; 32]);
-    assert!(
-        first_application_substituted
-            .validate_for(request.operation_id(), &request, &registered, &[])
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => first_application_substituted .validate_for(request.operation_id(), &request, &registered, &[]) .is_err());
 
     let mut first_application_not_healthy = registration.clone();
     first_application_not_healthy.finalized_page.items[0].state =
         MusubiArchiveLocationStateV1::Degraded;
-    assert!(
-        first_application_not_healthy
-            .validate_for(request.operation_id(), &request, &registered, &[])
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => first_application_not_healthy .validate_for(request.operation_id(), &request, &registered, &[]) .is_err());
 
     let mut first_application_wrong_height = registration.clone();
     first_application_wrong_height.applied_height -= 1;
-    assert!(
-        first_application_wrong_height
-            .validate_for(request.operation_id(), &request, &registered, &[])
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => first_application_wrong_height .validate_for(request.operation_id(), &request, &registered, &[]) .is_err());
 
     let mut archive_revision_regressed = registration.finalized_page.clone();
     archive_revision_regressed.snapshot.finalized_height += 1;
@@ -2260,11 +1713,7 @@ fn archive_location_checkpoints_reject_revision_and_snapshot_substitution() {
     archive_revision_regressed.archive.location_revision -= 1;
     archive_revision_regressed.archive.location_ids.clear();
     archive_revision_regressed.items.clear();
-    assert!(
-        registration
-            .validate_polled_page(&request, &archive_revision_regressed)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => registration .validate_polled_page(&request, &archive_revision_regressed) .is_err());
 
     let mut equal_archive_revision_substituted = registration.finalized_page.clone();
     equal_archive_revision_substituted.snapshot.finalized_height += 1;
@@ -2276,35 +1725,20 @@ fn archive_location_checkpoints_reject_revision_and_snapshot_substitution() {
         .location_ids
         .clear();
     equal_archive_revision_substituted.items.clear();
-    assert!(
-        registration
-            .validate_polled_page(&request, &equal_archive_revision_substituted)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => registration .validate_polled_page(&request, &equal_archive_revision_substituted) .is_err());
 
     let mut same_snapshot_higher_revision = registration.finalized_page.clone();
     same_snapshot_higher_revision.archive.location_revision += 1;
     same_snapshot_higher_revision.items[0].revision += 1;
-    assert!(
-        registration
-            .validate_polled_page(&request, &same_snapshot_higher_revision)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => registration .validate_polled_page(&request, &same_snapshot_higher_revision) .is_err());
 
     let mut item_ahead_of_archive = registration.finalized_page.clone();
     item_ahead_of_archive.items[0].revision += 1;
-    assert!(
-        registration
-            .validate_polled_page(&request, &item_ahead_of_archive)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => registration .validate_polled_page(&request, &item_ahead_of_archive) .is_err());
 
     let mut same_snapshot_archive_substitution = registration.intent.prepared_page.clone();
     same_snapshot_archive_substitution.archive.location_revision += 1;
-    assert!(
-        validate_archive_location_page(&request, &registered, &same_snapshot_archive_substitution,)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => validate_archive_location_page(&request, &registered, &same_snapshot_archive_substitution,) .is_err());
 
     let mut registered_current = registered;
     registered_current.snapshot = registration.finalized_page.snapshot;
@@ -2320,14 +1754,7 @@ fn archive_location_checkpoints_reject_revision_and_snapshot_substitution() {
         .location_ids
         .clear();
     later_archive_revision_regression.items.clear();
-    assert!(
-        validate_archive_location_page(
-            &request,
-            &registered_current,
-            &later_archive_revision_regression,
-        )
-        .is_err()
-    );
+    musubi_recovery_exact_check!(bool => validate_archive_location_page( &request, &registered_current, &later_archive_revision_regression, ) .is_err());
 }
 
 #[test]
@@ -2350,18 +1777,10 @@ fn readback_rejects_provider_or_commitment_substitution() {
 
     let mut wrong_provider = exact.clone();
     wrong_provider.provider = location.providers[1];
-    assert!(
-        wrong_provider
-            .validate_for(&request, &location, provider)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => wrong_provider .validate_for(&request, &location, provider) .is_err());
     let mut wrong_car = exact;
     wrong_car.commitment.car_digest = MusubiContentDigestV1::new([0xEF; 32]);
-    assert!(
-        wrong_car
-            .validate_for(&request, &location, provider)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => wrong_car .validate_for(&request, &location, provider) .is_err());
 }
 
 #[test]
@@ -2394,20 +1813,7 @@ fn release_preparation_requires_a_sorted_distinct_location_provider_subset() {
     .expect("any sorted two-provider location subset is valid");
 
     let assert_rejected = |readbacks| {
-        assert!(matches!(
-            PublicationReleasePreparationFloorV1::try_new(
-                registration.intent.generation,
-                replication.clone(),
-                readbacks,
-                &request,
-                &registration,
-            ),
-            Err(PublicationError::InvalidEvidence {
-                phase: PublicationPhaseV1::Readback,
-                ref reason,
-            }) if reason
-                == "provider readbacks were not a strictly ordered distinct location-provider subset"
-        ));
+        musubi_recovery_exact_check!(bool => matches!( PublicationReleasePreparationFloorV1::try_new( registration.intent.generation, replication.clone(), readbacks, &request, &registration, ), Err(PublicationError::InvalidEvidence { phase: PublicationPhaseV1::Readback, ref reason, }) if reason == "provider readbacks were not a strictly ordered distinct location-provider subset" ));
     };
 
     let mut duplicate = later_subset.clone();
@@ -2435,18 +1841,10 @@ fn amx_and_final_index_evidence_bind_the_exact_release() {
         .expect("exact AMX submission");
     let mut substituted_submission = exact_submission;
     substituted_submission.instruction_digest = [0x72; 32];
-    assert!(
-        substituted_submission
-            .validate_for(operation_id, &instruction)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => substituted_submission .validate_for(operation_id, &instruction) .is_err());
     let mut heightless_submission = exact_submission;
     heightless_submission.applied_height = 0;
-    assert!(
-        heightless_submission
-            .validate_for(operation_id, &instruction)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => heightless_submission .validate_for(operation_id, &instruction) .is_err());
 
     let exact_final = final_evidence(&request);
     exact_final
@@ -2474,11 +1872,7 @@ fn amx_and_final_index_evidence_bind_the_exact_release() {
         .selection
         .storage
         .index_revision += 1;
-    assert!(
-        future_storage_projection
-            .validate_for(&request, &exact_submission)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => future_storage_projection .validate_for(&request, &exact_submission) .is_err());
     let mut mismatched_tip_storage = exact_final.clone();
     mismatched_tip_storage
         .universal_release
@@ -2490,35 +1884,19 @@ fn amx_and_final_index_evidence_bind_the_exact_release() {
         .selection
         .storage
         .finalized_block_hash = [0x77; 32];
-    assert!(
-        mismatched_tip_storage
-            .validate_for(&request, &exact_submission)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => mismatched_tip_storage .validate_for(&request, &exact_submission) .is_err());
     let mut pre_application_snapshot = exact_final.clone();
     pre_application_snapshot.snapshot.finalized_height = exact_submission.applied_height - 1;
     pre_application_snapshot.snapshot.finalized_block_hash = [0x76; 32];
-    assert!(
-        pre_application_snapshot
-            .validate_for(&request, &exact_submission)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => pre_application_snapshot .validate_for(&request, &exact_submission) .is_err());
     let mut wrong_network = exact_final.clone();
     // Another deployment may reuse the same human-facing ChainName, but its
     // distinct genesis-derived identity is never valid evidence for this request.
     wrong_network.network_id = publication_test_network_id(0x75);
-    assert!(
-        wrong_network
-            .validate_for(&request, &exact_submission)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => wrong_network .validate_for(&request, &exact_submission) .is_err());
     let mut substituted_index = exact_final;
     substituted_index.universal_release.source_digest = MusubiContentDigestV1::new([0x73; 32]);
-    assert!(
-        substituted_index
-            .validate_for(&request, &exact_submission)
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => substituted_index .validate_for(&request, &exact_submission) .is_err());
 }
 
 #[test]
@@ -2528,9 +1906,5 @@ fn detached_operation_ids_are_canonical_nonzero_lowercase_hex() {
     assert_eq!(operation_id.to_string().parse(), Ok(operation_id));
     assert!("00".repeat(32).parse::<PublicationOperationIdV1>().is_err());
     let canonical = operation_id.to_string();
-    assert!(
-        format!("A{}", &canonical[1..])
-            .parse::<PublicationOperationIdV1>()
-            .is_err()
-    );
+    musubi_recovery_exact_check!(bool => format!("A{}", &canonical[1..]) .parse::<PublicationOperationIdV1>() .is_err());
 }

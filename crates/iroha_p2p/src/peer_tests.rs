@@ -16,6 +16,12 @@ mod tests {
     use super::{Connection, SoranetHandshakeConfig, cryptographer::Cryptographer, state::*};
     use crate::{ConfidentialHandshakeCaps, ConsensusConfigCaps, ConsensusMode, RelayRole};
 
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     const TEST_SORANET_TRANSPORT_BINDING: [u8; iroha_crypto::Hash::LENGTH] =
         [0xD7; iroha_crypto::Hash::LENGTH];
 
@@ -105,15 +111,9 @@ mod tests {
         let signed = signed_delegation(&node, &transport, &network_id, challenge);
 
         assert!(!signed.canonical_signed_frame.is_empty());
-        assert!(
-            signed.canonical_signed_frame.len()
-                <= super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES
-        );
+        assertion_rows! { assert!( signed.canonical_signed_frame.len() <= super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES ); }
         let decoded = decode_signed_delegation(&signed.canonical_signed_frame);
-        assert_eq!(
-            encode_signed_delegation(&decoded),
-            signed.canonical_signed_frame
-        );
+        assertion_rows! { assert_eq!( encode_signed_delegation(&decoded), signed.canonical_signed_frame ); }
         assert_eq!(decoded.statement.p2p_preface_version, super::PRE_VERSION);
         assert_eq!(decoded.statement.challenge, challenge);
         assert_eq!(decoded.statement.network_id, network_id);
@@ -129,10 +129,7 @@ mod tests {
         .expect("canonical delegation must verify");
         assert_eq!(verified.transport_public_key, transport_public_key);
         assert_eq!(verified.binding, signed.binding);
-        assert_eq!(
-            signed.binding,
-            super::soranet_transport_delegation_binding_v3(&signed.canonical_signed_frame)
-        );
+        assertion_rows! { assert_eq!( signed.binding, super::soranet_transport_delegation_binding_v3(&signed.canonical_signed_frame) ); }
 
         let repeated = signed_delegation(
             &delegation_test_key(0x11, Algorithm::BlsNormal),
@@ -140,10 +137,7 @@ mod tests {
             &network_id,
             challenge,
         );
-        assert_eq!(
-            signed.canonical_signed_frame,
-            repeated.canonical_signed_frame
-        );
+        assertion_rows! { assert_eq!( signed.canonical_signed_frame, repeated.canonical_signed_frame ); }
         assert_eq!(signed.binding, repeated.binding);
     }
 
@@ -158,12 +152,7 @@ mod tests {
             challenge,
         )
         .expect_err("an Ed25519 key must not enter the BLS node role");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::LocalNodeAlgorithmMismatch {
-                found: Algorithm::Ed25519
-            }
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::LocalNodeAlgorithmMismatch { found: Algorithm::Ed25519 } )); }
 
         let error = super::sign_soranet_transport_delegation_v3(
             &delegation_test_key(0x33, Algorithm::BlsNormal),
@@ -172,12 +161,7 @@ mod tests {
             challenge,
         )
         .expect_err("a BLS key must not enter the Ed25519 transport role");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::LocalTransportAlgorithmMismatch {
-                found: Algorithm::BlsNormal
-            }
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::LocalTransportAlgorithmMismatch { found: Algorithm::BlsNormal } )); }
     }
 
     #[test]
@@ -191,10 +175,7 @@ mod tests {
         let captured = signed_delegation(&node, &transport, &network_id, old_challenge);
         let fresh = signed_delegation(&node, &transport, &network_id, fresh_challenge);
 
-        assert_ne!(
-            captured.canonical_signed_frame,
-            fresh.canonical_signed_frame
-        );
+        assertion_rows! { assert_ne!( captured.canonical_signed_frame, fresh.canonical_signed_frame ); }
         assert_ne!(captured.binding, fresh.binding);
         let error = super::verify_soranet_transport_delegation_v3(
             &captured.canonical_signed_frame,
@@ -237,55 +218,18 @@ mod tests {
             challenge,
         );
 
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &frame.canonical_signed_frame,
-                &expected_network,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::NetworkMismatch { expected, found })
-                if expected == expected_network && found == signed_network
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &frame.canonical_signed_frame, &expected_network, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::NetworkMismatch { expected, found }) if expected == expected_network && found == signed_network )); }
         assert_eq!(display_name.as_str(), "delegation-shared-name");
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &frame.canonical_signed_frame,
-                &signed_network,
-                &other_node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::PeerMismatch { expected, found })
-                if expected == other_node_id && found == node_id
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &frame.canonical_signed_frame, &signed_network, &other_node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::PeerMismatch { expected, found }) if expected == other_node_id && found == node_id )); }
 
         let mut wrong_version = decode_signed_delegation(&frame.canonical_signed_frame);
         wrong_version.statement.p2p_preface_version = 2;
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&wrong_version),
-                &signed_network,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::UnsupportedVersion {
-                expected: 3,
-                found: 2
-            })
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&wrong_version), &signed_network, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::UnsupportedVersion { expected: 3, found: 2 }) )); }
 
         let mut wrong_signer = decode_signed_delegation(&frame.canonical_signed_frame);
         wrong_signer.node_signature =
             sign_delegation_statement(&other_node, &wrong_signer.statement);
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&wrong_signer),
-                &signed_network,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::InvalidNodeSignature)
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&wrong_signer), &signed_network, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::InvalidNodeSignature) )); }
     }
 
     #[test]
@@ -307,19 +251,7 @@ mod tests {
             node_signature: sign_delegation_statement(&ed_node, &non_bls_statement),
             statement: non_bls_statement,
         };
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&non_bls),
-                &network_id,
-                &ed_node_id,
-                &challenge,
-            ),
-            Err(
-                crate::SoranetTransportDelegationError::NodeAlgorithmMismatch {
-                    found: Algorithm::Ed25519
-                }
-            )
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&non_bls), &network_id, &ed_node_id, &challenge, ), Err( crate::SoranetTransportDelegationError::NodeAlgorithmMismatch { found: Algorithm::Ed25519 } ) )); }
 
         let bls_node = delegation_test_key(0x64, Algorithm::BlsNormal);
         let bls_node_id = iroha_data_model::peer::PeerId::from(bls_node.public_key().clone());
@@ -336,19 +268,7 @@ mod tests {
             node_signature: sign_delegation_statement(&bls_node, &non_ed_statement),
             statement: non_ed_statement,
         };
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&non_ed),
-                &network_id,
-                &bls_node_id,
-                &challenge,
-            ),
-            Err(
-                crate::SoranetTransportDelegationError::TransportAlgorithmMismatch {
-                    found: Algorithm::BlsNormal
-                }
-            )
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&non_ed), &network_id, &bls_node_id, &challenge, ), Err( crate::SoranetTransportDelegationError::TransportAlgorithmMismatch { found: Algorithm::BlsNormal } ) )); }
     }
 
     #[test]
@@ -369,43 +289,16 @@ mod tests {
         for found in [0, 1, expected_len - 1, expected_len + 1] {
             let mut malformed = signed.clone();
             malformed.node_signature = vec![0xA5; found];
-            assert!(matches!(
-                super::verify_soranet_transport_delegation_v3(
-                    &encode_signed_delegation(&malformed),
-                    &network_id,
-                    &node_id,
-                    &challenge,
-                ),
-                Err(crate::SoranetTransportDelegationError::NodeSignatureLength {
-                    expected,
-                    found: actual
-                }) if expected == expected_len && actual == found
-            ));
+            assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&malformed), &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::NodeSignatureLength { expected, found: actual }) if expected == expected_len && actual == found )); }
         }
 
         let mut all_zero = signed.clone();
         all_zero.node_signature = vec![0; expected_len];
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&all_zero),
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::MalformedNodeSignature)
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&all_zero), &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::MalformedNodeSignature) )); }
 
         let mut bit_flipped = signed;
         bit_flipped.node_signature[0] ^= 1;
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &encode_signed_delegation(&bit_flipped),
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::InvalidNodeSignature)
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &encode_signed_delegation(&bit_flipped), &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::InvalidNodeSignature) )); }
     }
 
     #[test]
@@ -421,54 +314,17 @@ mod tests {
             challenge,
         );
 
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(&[], &network_id, &node_id, &challenge,),
-            Err(crate::SoranetTransportDelegationError::EmptyFrame)
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3(&[], &network_id, &node_id, &challenge,), Err(crate::SoranetTransportDelegationError::EmptyFrame) )); }
         let oversized = vec![0; super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1];
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &oversized,
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::FrameTooLarge { found, max })
-                if found == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1
-                    && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &oversized, &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::FrameTooLarge { found, max }) if found == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1 && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES )); }
 
         let mut truncated = frame.canonical_signed_frame.clone();
         truncated.pop();
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &truncated,
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_))
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &truncated, &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_)) )); }
         let mut trailing = frame.canonical_signed_frame.clone();
         trailing.push(0);
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &trailing,
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_))
-        ));
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &[0xFF; 16],
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_))
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &trailing, &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_)) )); }
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &[0xFF; 16], &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::NonCanonicalEncoding(_)) )); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -487,10 +343,7 @@ mod tests {
         let error = read_delegation_wire(&[0, 0], &network_id, &node_id, &challenge)
             .await
             .expect_err("zero-length frame must fail");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::EmptyFrame
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::EmptyFrame )); }
 
         let oversized_len = u16::try_from(super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1)
             .expect("wire bound fits u16");
@@ -502,12 +355,7 @@ mod tests {
         )
         .await
         .expect_err("oversized declaration must fail before allocation");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::FrameTooLarge { found, max }
-                if found == usize::from(oversized_len)
-                    && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::FrameTooLarge { found, max } if found == usize::from(oversized_len) && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES )); }
 
         let declared_len =
             u16::try_from(frame.canonical_signed_frame.len()).expect("fixture fits u16");
@@ -515,12 +363,7 @@ mod tests {
         truncated_wire.extend_from_slice(
             &frame.canonical_signed_frame[..frame.canonical_signed_frame.len() - 1],
         );
-        assert!(matches!(
-            read_delegation_wire(&truncated_wire, &network_id, &node_id, &challenge)
-                .await
-                .expect_err("EOF inside frame must fail"),
-            crate::Error::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof
-        ));
+        assertion_rows! { assert!(matches!( read_delegation_wire(&truncated_wire, &network_id, &node_id, &challenge) .await .expect_err("EOF inside frame must fail"), crate::Error::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof )); }
 
         let trailing_len =
             u16::try_from(frame.canonical_signed_frame.len() + 1).expect("fixture fits u16");
@@ -530,10 +373,7 @@ mod tests {
         let error = read_delegation_wire(&trailing_wire, &network_id, &node_id, &challenge)
             .await
             .expect_err("trailing payload byte must fail canonical decoding");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::NonCanonicalEncoding(_)
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::NonCanonicalEncoding(_) )); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -582,10 +422,7 @@ mod tests {
         .await
         .expect("fresh delegation must verify before SoraNet work");
         assert_eq!(verified.transport_public_key, transport_public_key);
-        assert_eq!(
-            verified.binding,
-            server_task.await.expect("server exchange must complete")
-        );
+        assertion_rows! { assert_eq!( verified.binding, server_task.await.expect("server exchange must complete") ); }
 
         let mut client_preface = TrackingWrite::new();
         super::write_client_pre_handshake_header(&mut client_preface, &challenge)
@@ -648,14 +485,8 @@ mod tests {
         );
         let outbound = outbound.expect("initiator v3 + SoraNet handshake");
         let inbound = inbound.expect("responder v3 + SoraNet handshake");
-        assert_eq!(
-            outbound.soranet_transport_binding, inbound.soranet_transport_binding,
-            "both sides must bind the same exact signed delegation frame"
-        );
-        assert_eq!(
-            outbound.cryptographer.session_binding, inbound.cryptographer.session_binding,
-            "both sides must derive the same mandatory SoraNet ML-KEM session"
-        );
+        assertion_rows! { assert_eq!( outbound.soranet_transport_binding, inbound.soranet_transport_binding, "both sides must bind the same exact signed delegation frame" ); }
+        assertion_rows! { assert_eq!( outbound.cryptographer.session_binding, inbound.cryptographer.session_binding, "both sides must derive the same mandatory SoraNet ML-KEM session" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -713,20 +544,8 @@ mod tests {
         let (expected, found, post_delegation_read) = server_task
             .await
             .expect("malicious server task must finish");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::ChallengeMismatch {
-                expected: actual_expected,
-                found: actual_found,
-            } if actual_expected == expected && actual_found == found
-        ));
-        assert!(
-            matches!(
-                post_delegation_read,
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
-            ),
-            "the client must close without writing a puzzle ticket, client hello, or KEM bytes"
-        );
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::ChallengeMismatch { expected: actual_expected, found: actual_found, } if actual_expected == expected && actual_found == found )); }
+        assertion_rows! { assert!( matches!( post_delegation_read, Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof ), "the client must close without writing a puzzle ticket, client hello, or KEM bytes" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -766,10 +585,7 @@ mod tests {
         let error = super::write_soranet_transport_delegation_v3(&mut rejecting_writer, &[])
             .await
             .expect_err("empty frame must fail closed");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::EmptyFrame
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::EmptyFrame )); }
         assert!(rejecting_writer.buffer.is_empty());
 
         let oversized_len = super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1;
@@ -777,12 +593,7 @@ mod tests {
         let error = super::write_soranet_transport_delegation_v3(&mut rejecting_writer, &oversized)
             .await
             .expect_err("oversized frame must fail closed");
-        assert!(matches!(
-            unwrap_delegation_error(error),
-            crate::SoranetTransportDelegationError::FrameTooLarge { found, max }
-                if found == oversized_len
-                    && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES
-        ));
+        assertion_rows! { assert!(matches!( unwrap_delegation_error(error), crate::SoranetTransportDelegationError::FrameTooLarge { found, max } if found == oversized_len && max == super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES )); }
         assert!(rejecting_writer.buffer.is_empty());
         assert_eq!(rejecting_writer.flushes, 0);
     }
@@ -824,15 +635,7 @@ mod tests {
             None,
         );
         assert_ne!(canonical_payload, mutated_payload);
-        assert!(matches!(
-            super::verify_soranet_transport_delegation_v3(
-                &mutated_frame,
-                &network_id,
-                &node_id,
-                &challenge,
-            ),
-            Err(crate::SoranetTransportDelegationError::InvalidNodeSignature)
-        ));
+        assertion_rows! { assert!(matches!( super::verify_soranet_transport_delegation_v3( &mutated_frame, &network_id, &node_id, &challenge, ), Err(crate::SoranetTransportDelegationError::InvalidNodeSignature) )); }
     }
     fn sample_consensus_config_caps() -> ConsensusConfigCaps {
         ConsensusConfigCaps {
@@ -1055,11 +858,7 @@ mod tests {
         let mut expected = Vec::from(&super::PRE_MAGIC[..]);
         expected.push(super::PRE_VERSION);
         expected.extend_from_slice(&challenge);
-        assert_eq!(
-            &writer.buffer[..expected.len()],
-            expected.as_slice(),
-            "preface bytes should be written first"
-        );
+        assertion_rows! { assert_eq!( &writer.buffer[..expected.len()], expected.as_slice(), "preface bytes should be written first" ); }
 
         let frame = &writer.buffer[expected.len()..];
         assert_eq!(frame.len(), 2 + payload.len());
@@ -1130,10 +929,7 @@ mod tests {
             .expect("valid key length");
         let mut same_compact_prefix = cryptographer.clone();
         same_compact_prefix.session_binding[iroha_crypto::Hash::LENGTH - 1] ^= 1;
-        assert_eq!(
-            cryptographer.disambiguator, same_compact_prefix.disambiguator,
-            "fixture must preserve the 64-bit operational tie-breaker"
-        );
+        assertion_rows! { assert_eq!( cryptographer.disambiguator, same_compact_prefix.disambiguator, "fixture must preserve the 64-bit operational tie-breaker" ); }
 
         let expected = handshake_signature_payload::<ChaCha20Poly1305>(
             &cryptographer,
@@ -1148,10 +944,7 @@ mod tests {
             None,
         );
 
-        assert_ne!(
-            expected, changed,
-            "identity authentication must bind all 256 session-binding bits"
-        );
+        assertion_rows! { assert_ne!( expected, changed, "identity authentication must bind all 256 session-binding bits" ); }
     }
 
     #[test]
@@ -1172,68 +965,23 @@ mod tests {
 
         let mut changed = hello.clone();
         changed.relay = RelayRole::Hub;
-        assert_ne!(
-            expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &TEST_SORANET_TRANSPORT_BINDING,
-                None,
-            ),
-            "relay capability must be authenticated"
-        );
+        assertion_rows! { assert_ne!( expected, handshake_signature_payload::<ChaCha20Poly1305>( &cryptographer, &changed, &TEST_SORANET_TRANSPORT_BINDING, None, ), "relay capability must be authenticated" ); }
 
         let mut changed = hello.clone();
         changed.consensus.mode = Some(ConsensusMode::Npos);
-        assert_ne!(
-            expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &TEST_SORANET_TRANSPORT_BINDING,
-                None,
-            ),
-            "consensus capabilities must be authenticated"
-        );
+        assertion_rows! { assert_ne!( expected, handshake_signature_payload::<ChaCha20Poly1305>( &cryptographer, &changed, &TEST_SORANET_TRANSPORT_BINDING, None, ), "consensus capabilities must be authenticated" ); }
 
         let mut changed = hello.clone();
         changed.confidential.enabled = Some(false);
-        assert_ne!(
-            expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &TEST_SORANET_TRANSPORT_BINDING,
-                None,
-            ),
-            "confidential capabilities must be authenticated"
-        );
+        assertion_rows! { assert_ne!( expected, handshake_signature_payload::<ChaCha20Poly1305>( &cryptographer, &changed, &TEST_SORANET_TRANSPORT_BINDING, None, ), "confidential capabilities must be authenticated" ); }
 
         let mut changed = hello.clone();
         changed.crypto.sm_enabled = Some(true);
-        assert_ne!(
-            expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &TEST_SORANET_TRANSPORT_BINDING,
-                None,
-            ),
-            "cryptographic capabilities must be authenticated"
-        );
+        assertion_rows! { assert_ne!( expected, handshake_signature_payload::<ChaCha20Poly1305>( &cryptographer, &changed, &TEST_SORANET_TRANSPORT_BINDING, None, ), "cryptographic capabilities must be authenticated" ); }
 
         let mut changed = hello;
         changed.trust.scion_supported = true;
-        assert_ne!(
-            expected,
-            handshake_signature_payload::<ChaCha20Poly1305>(
-                &cryptographer,
-                &changed,
-                &TEST_SORANET_TRANSPORT_BINDING,
-                None,
-            ),
-            "trust and transport capabilities must be authenticated"
-        );
+        assertion_rows! { assert_ne!( expected, handshake_signature_payload::<ChaCha20Poly1305>( &cryptographer, &changed, &TEST_SORANET_TRANSPORT_BINDING, None, ), "trust and transport capabilities must be authenticated" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1260,10 +1008,7 @@ mod tests {
             Ok(_) => panic!("capabilities changed after signing must fail authentication"),
             Err(error) => error,
         };
-        assert!(
-            matches!(error, crate::Error::Keys(_)),
-            "expected signature verification failure, got {error:?}"
-        );
+        assertion_rows! { assert!( matches!(error, crate::Error::Keys(_)), "expected signature verification failure, got {error:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1319,12 +1064,7 @@ mod tests {
             .expect("sender task panicked")
             .expect("sending handshake should succeed");
 
-        assert!(matches!(
-            error,
-            crate::Error::HandshakeNetworkMismatch { expected, found }
-                if expected == test_network_id("genesis-b")
-                    && found == test_network_id("genesis-a")
-        ));
+        assertion_rows! { assert!(matches!( error, crate::Error::HandshakeNetworkMismatch { expected, found } if expected == test_network_id("genesis-b") && found == test_network_id("genesis-a") )); }
         assert_eq!(display_name.as_str(), "shared-display-name");
     }
 
@@ -1489,10 +1229,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1503,10 +1240,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1519,10 +1253,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1533,10 +1264,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1550,10 +1278,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1567,10 +1292,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1603,10 +1325,7 @@ mod tests {
             )
             .await;
 
-            assert!(
-                matches!(err, crate::Error::HandshakeConfidentialMismatch),
-                "{label} should produce confidential mismatch, got {err:?}"
-            );
+            assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "{label} should produce confidential mismatch, got {err:?}" ); }
         }
     }
 
@@ -1619,10 +1338,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1634,10 +1350,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1649,10 +1362,7 @@ mod tests {
         )
         .await;
 
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeConfidentialMismatch), "expected confidential mismatch, got {err:?}" ); }
     }
 
     #[test]
@@ -1697,10 +1407,7 @@ mod tests {
         let raw = hello.encode();
         let encrypted = cryptographer.encrypt(&raw).expect("encrypt raw handshake");
         let decoded = decode_handshake_message(&cryptographer, &encrypted);
-        assert!(
-            matches!(decoded, Err(crate::Error::Format)),
-            "untagged handshake must be rejected"
-        );
+        assertion_rows! { assert!( matches!(decoded, Err(crate::Error::Format)), "untagged handshake must be rejected" ); }
     }
 
     #[test]
@@ -1761,17 +1468,7 @@ mod tests {
 
         let error = decode_handshake_body_with_limits(&body, no_sequence_budget)
             .expect_err("the handshake decoder must not widen its caller's resource budget");
-        assert!(
-            matches!(
-                error,
-                crate::Error::NoritoCodec(norito::core::Error::SequenceLengthExceeded { .. })
-                    | crate::Error::NoritoCodec(norito::core::Error::TotalElementsExceeded { .. })
-                    | crate::Error::NoritoCodec(
-                        norito::core::Error::TotalAllocationExceeded { .. }
-                    )
-            ),
-            "expected a decode-budget rejection, got {error:?}"
-        );
+        assertion_rows! { assert!( matches!( error, crate::Error::NoritoCodec(norito::core::Error::SequenceLengthExceeded { .. }) | crate::Error::NoritoCodec(norito::core::Error::TotalElementsExceeded { .. }) | crate::Error::NoritoCodec( norito::core::Error::TotalAllocationExceeded { .. } ) ), "expected a decode-budget rejection, got {error:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1809,10 +1506,7 @@ mod tests {
             Ok(_) => panic!("expected HandshakeMessageTooLarge error"),
             Err(err) => err,
         };
-        assert!(
-            matches!(err, crate::Error::HandshakeMessageTooLarge),
-            "expected HandshakeMessageTooLarge, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::HandshakeMessageTooLarge), "expected HandshakeMessageTooLarge, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1870,10 +1564,7 @@ mod tests {
             .expect("sending handshake should succeed");
 
         assert!(ready.trust_gossip, "handshake should enable trust gossip");
-        assert!(
-            ready.scion_supported,
-            "handshake should propagate SCION support flag"
-        );
+        assertion_rows! { assert!( ready.scion_supported, "handshake should propagate SCION support flag" ); }
     }
 
     async fn write_framed_handshake<W>(writer: &mut W, encoded: &[u8])
@@ -1951,10 +1642,7 @@ mod tests {
             Ok(_) => panic!("all-zero handshake signature material must be rejected"),
             Err(err) => err,
         };
-        assert!(
-            matches!(err, crate::Error::Keys(_)),
-            "expected signature parse failure, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::Keys(_)), "expected signature parse failure, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2017,10 +1705,7 @@ mod tests {
                 Ok(_) => panic!("{label} Ed25519 handshake signature R must be rejected"),
                 Err(err) => err,
             };
-            assert!(
-                matches!(err, crate::Error::Keys(_)),
-                "expected {label} signature parse failure, got {err:?}"
-            );
+            assertion_rows! { assert!( matches!(err, crate::Error::Keys(_)), "expected {label} signature parse failure, got {err:?}" ); }
         }
     }
 
@@ -2068,10 +1753,7 @@ mod tests {
                 Ok(_) => panic!("{label} ML-DSA handshake signature unexpectedly verified"),
                 Err(err) => err,
             };
-            assert!(
-                matches!(err, crate::Error::Keys(_)),
-                "expected {label} ML-DSA signature parse failure, got {err:?}"
-            );
+            assertion_rows! { assert!( matches!(err, crate::Error::Keys(_)), "expected {label} ML-DSA signature parse failure, got {err:?}" ); }
         }
     }
 
@@ -2208,10 +1890,7 @@ mod tests {
             .expect("sender task panicked")
             .expect("sending handshake should succeed");
 
-        assert!(
-            matches!(err, crate::Error::Keys(_)),
-            "expected signature verification failure, got {err:?}"
-        );
+        assertion_rows! { assert!( matches!(err, crate::Error::Keys(_)), "expected signature verification failure, got {err:?}" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]

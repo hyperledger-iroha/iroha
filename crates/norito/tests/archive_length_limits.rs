@@ -30,6 +30,14 @@ fn mutate_header_len(bytes: &[u8], new_len: u64) -> Vec<u8> {
     mutated
 }
 
+fn assert_archive_length(error: Error, expected_length: u64, expected_limit: u64) {
+    assert!(matches!(
+        error,
+        Error::ArchiveLengthExceeded { length, limit }
+            if length == expected_length && limit == expected_limit
+    ));
+}
+
 #[test]
 fn rejects_payloads_exceeding_configured_limit() {
     let payload = vec![1u8, 2, 3, 4, 5];
@@ -41,25 +49,13 @@ fn rejects_payloads_exceeding_configured_limit() {
         Ok(_) => panic!("from_compressed_bytes accepted oversize payload"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 
     let err = match norito::deserialize_stream::<_, Vec<u8>>(Cursor::new(&inflated)) {
         Ok(_) => panic!("deserialize_stream accepted oversize payload"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 }
 
 #[test]
@@ -71,25 +67,13 @@ fn streaming_sequences_reject_oversize_payloads() {
 
     let err = norito::stream_vec_collect_from_reader::<_, u32>(Cursor::new(&inflated))
         .expect_err("stream vec must reject oversize payload");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 
     let err = match norito::stream_seq_iter::<_, u32>(Cursor::new(inflated)) {
         Ok(_) => panic!("stream seq iter accepted oversize payload"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 }
 
 #[test]
@@ -103,25 +87,13 @@ fn streaming_maps_reject_oversize_payloads() {
 
     let err = norito::stream_hashmap_collect_from_reader::<_, String, u32>(Cursor::new(&inflated))
         .expect_err("stream hashmap must reject oversize payload");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 
     let err = match norito::StreamMapIter::<String, u32>::new_hash(Cursor::new(inflated)) {
         Ok(_) => panic!("stream map iter accepted oversize payload"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 
     let mut btree = BTreeMap::new();
     btree.insert("k".to_string(), 9u32);
@@ -130,13 +102,7 @@ fn streaming_maps_reject_oversize_payloads() {
 
     let err = norito::stream_btreemap_collect_from_reader::<_, String, u32>(Cursor::new(&inflated))
         .expect_err("stream btreemap must reject oversize payload");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert_archive_length(err, limit + 1, limit);
 }
 
 #[test]
@@ -150,13 +116,7 @@ fn streaming_sequence_counts_respect_archive_limit() {
         core::frame_bare_with_header_flags::<Vec<u32>>(&payload, 0).expect("frame payload");
     let err = norito::stream_vec_collect_from_reader::<_, u32>(Cursor::new(&framed))
         .expect_err("stream vec must reject oversize count");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == oversized && lim == limit
-    ));
+    assert_archive_length(err, oversized, limit);
 }
 
 #[test]
@@ -172,25 +132,13 @@ fn streaming_map_entry_lengths_respect_archive_limit() {
         .expect("frame payload");
     let err = norito::stream_hashmap_collect_from_reader::<_, String, u32>(Cursor::new(&framed))
         .expect_err("stream hashmap must reject oversize key length");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == oversized && lim == limit
-    ));
+    assert_archive_length(err, oversized, limit);
 
     let framed = core::frame_bare_with_header_flags::<BTreeMap<String, u32>>(&payload, 0)
         .expect("frame payload");
     let err = norito::stream_btreemap_collect_from_reader::<_, String, u32>(Cursor::new(&framed))
         .expect_err("stream btreemap must reject oversize key length");
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == oversized && lim == limit
-    ));
+    assert_archive_length(err, oversized, limit);
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -206,10 +154,6 @@ fn rejects_lengths_overflowing_usize_on_32bit() {
             Ok(_) => panic!("from_compressed_bytes accepted overflow length"),
             Err(err) => err,
         };
-        assert!(matches!(
-            err,
-            Error::ArchiveLengthExceeded { length, limit }
-                if length == pointer_cap + 1 && limit == pointer_cap
-        ));
+        assert_archive_length(err, pointer_cap + 1, pointer_cap);
     });
 }

@@ -26,7 +26,6 @@ use iroha_data_model::{
         MusubiSemanticReleaseManifestV1, MusubiVerificationLockV1,
         validate_musubi_portable_path_set_v1,
     },
-    name::Name,
     sorafs::pin_registry::{ChunkerProfileHandle, ManifestRootCid},
 };
 use ivm::{SyscallPolicy, syscalls::compute_abi_hash};
@@ -41,6 +40,10 @@ use sorafs_car::{
 use crate::{
     lockfile::{MUSUBI_MAX_VERIFICATION_LOCK_BYTES_V1, render_verification_lock},
     manifest::Inheritable,
+    platform_fs::{
+        is_bidi_control, is_reserved_windows_component, metadata_has_one_hard_link,
+        metadata_is_link_or_reparse, normalize_portable_component,
+    },
     workspace::WorkspaceMember,
 };
 
@@ -1707,35 +1710,12 @@ fn canonical_portable_component(component: &str) -> Result<String, PackageError>
                 || matches!(character, '<' | '>' | '"' | '|' | '?' | '*')
         })
         || component.ends_with(['.', ' '])
-        || is_reserved_component(component)
+        || is_reserved_windows_component(component)
     {
         return Err(PackageError::NonPortablePath(component.to_owned()));
     }
-    normalize_nfc(component).map_err(|()| PackageError::NonPortablePath(component.to_owned()))
-}
-
-fn normalize_nfc(component: &str) -> Result<String, ()> {
-    let mut output = String::with_capacity(component.len());
-    let mut segment = String::new();
-    let flush = |segment: &mut String, output: &mut String| -> Result<(), ()> {
-        if segment.is_empty() {
-            return Ok(());
-        }
-        let normalized = Name::from_str(segment).map_err(|_| ())?;
-        output.push_str(normalized.as_ref());
-        segment.clear();
-        Ok(())
-    };
-    for character in component.chars() {
-        if matches!(character, '@' | '#' | '$') || character.is_whitespace() {
-            flush(&mut segment, &mut output)?;
-            output.push(character);
-        } else {
-            segment.push(character);
-        }
-    }
-    flush(&mut segment, &mut output)?;
-    Ok(output)
+    normalize_portable_component(component)
+        .map_err(|()| PackageError::NonPortablePath(component.to_owned()))
 }
 
 fn portable_collision_key(components: &[String]) -> String {
@@ -1748,57 +1728,6 @@ fn portable_collision_key(components: &[String]) -> String {
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        metadata.file_type().is_symlink()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        true
-    }
-}
-
-fn metadata_has_one_hard_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
-}
-
-fn is_reserved_component(component: &str) -> bool {
-    let basename = component.split('.').next().unwrap_or(component);
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
-        .iter()
-        .any(|reserved| basename.eq_ignore_ascii_case(reserved))
-    {
-        return true;
-    }
-    if let (Some(prefix), Some(suffix)) = (basename.get(..3), basename.get(3..)) {
-        let numbered = prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT");
-        let reserved_digit = suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9');
-        return numbered && (reserved_digit || matches!(suffix, "¹" | "²" | "³"));
-    }
-    false
-}
-
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 fn is_fixed_generated_file(path: &Path) -> bool {

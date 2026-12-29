@@ -49,6 +49,16 @@ fn encode_payload_with_flags<T: NoritoSerialize>(value: &T, flags: u8) -> Vec<u8
     payload
 }
 
+fn corrupt_first_dynamic_offset(flags: u8, payload: &mut [u8]) {
+    let guard = DecodeFlagsGuard::enter(flags);
+    let (len, offset) = read_seq_len_slice(payload).expect("seq len");
+    assert!(len > 0);
+    assert!(offset < payload.len());
+    payload[offset] = 0x7F;
+    drop(guard);
+    reset_decode_state();
+}
+
 #[test]
 fn vec_packed_truncated_yields_length_mismatch() {
     if !packed_seq_supported() {
@@ -121,15 +131,7 @@ fn btree_set_offsets_tampered_yields_length_mismatch() {
     set.insert(1u32);
     set.insert(2u32);
     let (flags, mut payload) = encode_payload(&set);
-    {
-        let guard = DecodeFlagsGuard::enter(flags);
-        let (len, offset) = read_seq_len_slice(&payload).expect("seq len");
-        assert!(len > 0);
-        assert!(offset < payload.len());
-        payload[offset] = 0x7F; // exaggerate first element size
-        drop(guard);
-        reset_decode_state();
-    }
+    corrupt_first_dynamic_offset(flags, &mut payload);
     expect_len_mismatch::<BTreeSet<u32>>(flags, &payload);
 }
 
@@ -142,15 +144,7 @@ fn hash_set_offsets_tampered_yields_length_mismatch() {
     set.insert(1u32);
     set.insert(2u32);
     let (flags, mut payload) = encode_payload(&set);
-    {
-        let guard = DecodeFlagsGuard::enter(flags);
-        let (len, offset) = read_seq_len_slice(&payload).expect("seq len");
-        assert!(len > 0);
-        assert!(offset < payload.len());
-        payload[offset] = 0x7F;
-        drop(guard);
-        reset_decode_state();
-    }
+    corrupt_first_dynamic_offset(flags, &mut payload);
     expect_len_mismatch::<HashSet<u32>>(flags, &payload);
 }
 
@@ -161,15 +155,7 @@ fn btree_map_offsets_tampered_yields_length_mismatch() {
     }
     let map = BTreeMap::from([(1u32, 10u32), (2u32, 20u32)]);
     let (flags, mut payload) = encode_payload(&map);
-    {
-        let guard = DecodeFlagsGuard::enter(flags);
-        let (len, offset) = read_seq_len_slice(&payload).expect("seq len");
-        assert!(len > 0);
-        assert!(offset < payload.len());
-        payload[offset] = 0x7F;
-        drop(guard);
-        reset_decode_state();
-    }
+    corrupt_first_dynamic_offset(flags, &mut payload);
     expect_len_mismatch::<BTreeMap<u32, u32>>(flags, &payload);
 }
 
@@ -180,15 +166,7 @@ fn hash_map_offsets_tampered_yields_length_mismatch() {
     }
     let map = HashMap::from([(1u32, 42u32), (2u32, 84u32)]);
     let (flags, mut payload) = encode_payload(&map);
-    {
-        let guard = DecodeFlagsGuard::enter(flags);
-        let (len, offset) = read_seq_len_slice(&payload).expect("seq len");
-        assert!(len > 0);
-        assert!(offset < payload.len());
-        payload[offset] = 0x7F;
-        drop(guard);
-        reset_decode_state();
-    }
+    corrupt_first_dynamic_offset(flags, &mut payload);
     expect_len_mismatch::<HashMap<u32, u32>>(flags, &payload);
 }
 

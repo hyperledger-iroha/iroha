@@ -2,7 +2,7 @@
 
 use std::{env, fs, path::PathBuf};
 
-use assert_cmd::cargo::cargo_bin_cmd;
+use assert_cmd::{Command, cargo::cargo_bin_cmd};
 use norito::decode_from_bytes;
 use norito::json::Value;
 use sorafs_car::{TrustlessVerificationError, TrustlessVerifier, TrustlessVerifierConfig};
@@ -27,21 +27,39 @@ fn tempdir() -> Result<TempDir, std::io::Error> {
         .tempdir_in(canonical_temp_base())
 }
 
-#[test]
-fn trustless_verifier_reports_gateway_fixture_digests() {
+fn gateway_material() -> (TrustlessVerifierConfig, ManifestV1, Vec<u8>) {
     let config_path = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
     let config =
         TrustlessVerifierConfig::from_file(&config_path).expect("gateway config parses cleanly");
-
     let manifest_bytes = fs::read(workspace_path(
         "fixtures/sorafs_gateway/1.0.0/manifest_v1.to",
     ))
     .expect("manifest bytes");
-    let manifest: ManifestV1 =
-        decode_from_bytes(&manifest_bytes).expect("manifest Norito decoding succeeds");
-
-    let car_bytes = fs::read(workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car"))
+    let manifest = decode_from_bytes(&manifest_bytes).expect("manifest Norito decoding succeeds");
+    let car = fs::read(workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car"))
         .expect("gateway CAR bytes");
+    (config, manifest, car)
+}
+
+fn gateway_verifier_command() -> Command {
+    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
+    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
+    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
+    let mut command = cargo_bin_cmd!("soranet_trustless_verifier");
+    command.args([
+        "--manifest",
+        manifest.to_str().expect("manifest path is utf-8"),
+        "--car",
+        car.to_str().expect("CAR path is utf-8"),
+        "--config",
+        config.to_str().expect("config path is utf-8"),
+    ]);
+    command
+}
+
+#[test]
+fn trustless_verifier_reports_gateway_fixture_digests() {
+    let (config, manifest, car_bytes) = gateway_material();
 
     let outcome = TrustlessVerifier::new(config)
         .verify_full(&manifest, &car_bytes)
@@ -85,17 +103,7 @@ fn trustless_verifier_reports_gateway_fixture_digests() {
 
 #[test]
 fn trustless_verifier_rejects_manifest_chunk_plan_and_por_root_substitution() {
-    let config_path = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-    let config =
-        TrustlessVerifierConfig::from_file(&config_path).expect("gateway config parses cleanly");
-    let manifest_bytes = fs::read(workspace_path(
-        "fixtures/sorafs_gateway/1.0.0/manifest_v1.to",
-    ))
-    .expect("manifest bytes");
-    let manifest: ManifestV1 =
-        decode_from_bytes(&manifest_bytes).expect("manifest Norito decoding succeeds");
-    let car_bytes = fs::read(workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car"))
-        .expect("gateway CAR bytes");
+    let (config, manifest, car_bytes) = gateway_material();
     let verifier = TrustlessVerifier::new(config);
 
     let mut substituted_plan = manifest.clone();
@@ -115,22 +123,8 @@ fn trustless_verifier_rejects_manifest_chunk_plan_and_por_root_substitution() {
 
 #[test]
 fn trustless_verifier_emits_reference_validation_outcome() {
-    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
-    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
-    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-
-    let output = cargo_bin_cmd!("soranet_trustless_verifier")
-        .args([
-            "--manifest",
-            manifest.to_str().expect("manifest path is utf-8"),
-            "--car",
-            car.to_str().expect("CAR path is utf-8"),
-            "--config",
-            config.to_str().expect("config path is utf-8"),
-            "--validation-outcome",
-            "--generated-at",
-            "123",
-        ])
+    let output = gateway_verifier_command()
+        .args(["--validation-outcome", "--generated-at", "123"])
         .output()
         .expect("run trustless verifier");
     assert!(
@@ -155,18 +149,8 @@ fn trustless_verifier_emits_reference_validation_outcome() {
 fn trustless_verifier_writes_validation_outcome_json_out() {
     let temp = tempdir().expect("tempdir");
     let outcome_path = temp.path().join("validation_outcome.json");
-    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
-    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
-    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-
-    let output = cargo_bin_cmd!("soranet_trustless_verifier")
+    let output = gateway_verifier_command()
         .args([
-            "--manifest",
-            manifest.to_str().expect("manifest path is utf-8"),
-            "--car",
-            car.to_str().expect("CAR path is utf-8"),
-            "--config",
-            config.to_str().expect("config path is utf-8"),
             "--validation-outcome",
             "--generated-at",
             "123",
@@ -196,21 +180,8 @@ fn trustless_verifier_writes_validation_outcome_json_out() {
 
 #[test]
 fn retired_local_pin_record_flag_is_rejected() {
-    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
-    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
-    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-
-    let output = cargo_bin_cmd!("soranet_trustless_verifier")
-        .args([
-            "--manifest",
-            manifest.to_str().expect("manifest path is utf-8"),
-            "--car",
-            car.to_str().expect("CAR path is utf-8"),
-            "--config",
-            config.to_str().expect("config path is utf-8"),
-            "--finalized-pin-record",
-            "finalized-pin-record.to",
-        ])
+    let output = gateway_verifier_command()
+        .args(["--finalized-pin-record", "finalized-pin-record.to"])
         .output()
         .expect("run trustless verifier");
 
@@ -224,10 +195,6 @@ fn retired_local_pin_record_flag_is_rejected() {
 
 #[test]
 fn validation_outcome_rejects_noncanonical_generated_at() {
-    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
-    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
-    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-
     for (value, expected) in [
         ("0", "greater than zero"),
         ("0123", "leading zeros"),
@@ -237,14 +204,8 @@ fn validation_outcome_rejects_noncanonical_generated_at() {
     ] {
         let temp = tempdir().expect("tempdir");
         let outcome_path = temp.path().join("validation_outcome.json");
-        let output = cargo_bin_cmd!("soranet_trustless_verifier")
+        let output = gateway_verifier_command()
             .args([
-                "--manifest",
-                manifest.to_str().expect("manifest path is utf-8"),
-                "--car",
-                car.to_str().expect("CAR path is utf-8"),
-                "--config",
-                config.to_str().expect("config path is utf-8"),
                 "--validation-outcome",
                 "--generated-at",
                 value,
@@ -272,21 +233,8 @@ fn validation_outcome_rejects_noncanonical_generated_at() {
 
 #[test]
 fn generated_at_requires_validation_outcome_mode() {
-    let manifest = workspace_path("fixtures/sorafs_gateway/1.0.0/manifest_v1.to");
-    let car = workspace_path("fixtures/sorafs_gateway/1.0.0/gateway.car");
-    let config = workspace_path("configs/soranet/gateway_m0/gateway_trustless_verifier.toml");
-
-    let output = cargo_bin_cmd!("soranet_trustless_verifier")
-        .args([
-            "--manifest",
-            manifest.to_str().expect("manifest path is utf-8"),
-            "--car",
-            car.to_str().expect("CAR path is utf-8"),
-            "--config",
-            config.to_str().expect("config path is utf-8"),
-            "--generated-at",
-            "123",
-        ])
+    let output = gateway_verifier_command()
+        .args(["--generated-at", "123"])
         .output()
         .expect("run trustless verifier");
 

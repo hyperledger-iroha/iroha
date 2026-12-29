@@ -46,6 +46,18 @@ pub const ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1: usize = 256;
 /// turning validator or HTTP ingress into an unbounded allocation surface.
 pub const ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1: usize = 64 * 1024;
 const ORDERBOOK_DECODE_MAX_DEPTH_V1: usize = 64;
+/// Production resource limits for decoding one canonical V1 orderbook payload.
+///
+/// Callers may intersect this budget with a tighter request-scoped budget via
+/// the `*_with_limits` decoders. No caller-provided budget can loosen these
+/// protocol ceilings.
+pub const ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::new(
+    512,
+    ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1,
+    ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1 * 2,
+    ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1 * 4,
+    ORDERBOOK_DECODE_MAX_DEPTH_V1,
+);
 const ORDERBOOK_TRADE_ID_DOMAIN_V1: &[u8] = b"sorafs.orderbook.trade-id.v1";
 /// Domain separator for settlement-channel identifiers derived from trades.
 pub const ORDERBOOK_SETTLEMENT_CHANNEL_ID_DOMAIN_V1: &[u8] =
@@ -456,68 +468,118 @@ pub struct OrderBookMatchOutcomeV1 {
 pub fn decode_order_request_v1(
     bytes: &[u8],
 ) -> Result<OrderRequestV1, OrderbookPayloadDecodeError> {
-    decode_orderbook_payload_v1(bytes, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, 512)
+    decode_order_request_v1_with_limits(bytes, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+}
+
+/// Decode an exact canonical V1 order request under caller-composed limits.
+pub fn decode_order_request_v1_with_limits(
+    bytes: &[u8],
+    limits: norito::DecodeLimits,
+) -> Result<OrderRequestV1, OrderbookPayloadDecodeError> {
+    decode_orderbook_payload_v1(bytes, limits)
 }
 
 /// Decode an exact canonical V1 order cancellation under production resource limits.
 pub fn decode_order_cancel_v1(bytes: &[u8]) -> Result<OrderCancelV1, OrderbookPayloadDecodeError> {
-    decode_orderbook_payload_v1(bytes, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, 512)
+    decode_order_cancel_v1_with_limits(bytes, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+}
+
+/// Decode an exact canonical V1 order cancellation under caller-composed limits.
+pub fn decode_order_cancel_v1_with_limits(
+    bytes: &[u8],
+    limits: norito::DecodeLimits,
+) -> Result<OrderCancelV1, OrderbookPayloadDecodeError> {
+    decode_orderbook_payload_v1(bytes, limits)
 }
 
 /// Decode an exact canonical V1 trade event under production resource limits.
 pub fn decode_trade_event_v1(bytes: &[u8]) -> Result<TradeEventV1, OrderbookPayloadDecodeError> {
-    decode_orderbook_payload_v1(bytes, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, 512)
+    decode_trade_event_v1_with_limits(bytes, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+}
+
+/// Decode an exact canonical V1 trade event under caller-composed limits.
+pub fn decode_trade_event_v1_with_limits(
+    bytes: &[u8],
+    limits: norito::DecodeLimits,
+) -> Result<TradeEventV1, OrderbookPayloadDecodeError> {
+    decode_orderbook_payload_v1(bytes, limits)
 }
 
 /// Decode an exact canonical V1 settlement channel under production resource limits.
 pub fn decode_settlement_channel_v1(
     bytes: &[u8],
 ) -> Result<SettlementChannelV1, OrderbookPayloadDecodeError> {
-    decode_orderbook_payload_v1(bytes, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, 512)
+    decode_settlement_channel_v1_with_limits(bytes, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+}
+
+/// Decode an exact canonical V1 settlement channel under caller-composed limits.
+pub fn decode_settlement_channel_v1_with_limits(
+    bytes: &[u8],
+    limits: norito::DecodeLimits,
+) -> Result<SettlementChannelV1, OrderbookPayloadDecodeError> {
+    decode_orderbook_payload_v1(bytes, limits)
 }
 
 /// Decode an exact canonical V1 settlement receipt under production resource limits.
 pub fn decode_settlement_receipt_v1(
     bytes: &[u8],
 ) -> Result<SettlementReceiptV1, OrderbookPayloadDecodeError> {
-    decode_orderbook_payload_v1(bytes, ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1, 512)
+    decode_settlement_receipt_v1_with_limits(bytes, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+}
+
+/// Decode an exact canonical V1 settlement receipt under caller-composed limits.
+pub fn decode_settlement_receipt_v1_with_limits(
+    bytes: &[u8],
+    limits: norito::DecodeLimits,
+) -> Result<SettlementReceiptV1, OrderbookPayloadDecodeError> {
+    decode_orderbook_payload_v1(bytes, limits)
 }
 
 fn decode_orderbook_payload_v1<T>(
     bytes: &[u8],
-    maximum_bytes: usize,
-    maximum_sequence_elements: usize,
+    limits: norito::DecodeLimits,
 ) -> Result<T, OrderbookPayloadDecodeError>
 where
     for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
 {
-    if bytes.len() > maximum_bytes {
+    if bytes.len() > ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1 {
         return Err(OrderbookPayloadDecodeError::PayloadTooLarge {
             length: bytes.len(),
-            maximum: maximum_bytes,
+            maximum: ORDERBOOK_PAYLOAD_MAX_CANONICAL_BYTES_V1,
         });
     }
-    let limits = norito::DecodeLimits::new(
-        maximum_sequence_elements,
-        maximum_bytes,
-        maximum_bytes.saturating_mul(2),
-        maximum_bytes.saturating_mul(4),
-        ORDERBOOK_DECODE_MAX_DEPTH_V1,
-    );
-    let payload: T = norito::decode_from_bytes_with_limits(bytes, limits).map_err(|error| {
-        OrderbookPayloadDecodeError::Decode {
-            reason: error.to_string(),
+    let limits = intersect_orderbook_decode_limits(limits);
+    norito::decode_canonical_with_limits(bytes, limits).map_err(|error| {
+        if error.is_decode_resource_limit() {
+            OrderbookPayloadDecodeError::DecodeResourceLimit
+        } else if matches!(error, norito::Error::NonCanonicalEncoding) {
+            OrderbookPayloadDecodeError::NonCanonicalEncoding
+        } else {
+            OrderbookPayloadDecodeError::Decode {
+                reason: error.to_string(),
+            }
         }
-    })?;
-    let canonical = norito::to_bytes(&payload).map_err(|error| {
-        OrderbookPayloadDecodeError::CanonicalEncoding {
-            reason: error.to_string(),
-        }
-    })?;
-    if canonical != bytes {
-        return Err(OrderbookPayloadDecodeError::NonCanonicalEncoding);
-    }
-    Ok(payload)
+    })
+}
+
+fn intersect_orderbook_decode_limits(limits: norito::DecodeLimits) -> norito::DecodeLimits {
+    norito::DecodeLimits::new(
+        limits
+            .max_sequence_elements()
+            .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_sequence_elements()),
+        limits
+            .max_field_bytes()
+            .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_field_bytes()),
+        limits
+            .max_total_elements()
+            .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_total_elements()),
+        limits
+            .max_total_allocated_bytes()
+            .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_total_allocated_bytes()),
+        limits
+            .max_nesting_depth()
+            .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_nesting_depth()),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1431,14 +1493,26 @@ fn orderbook_signature_digest<T: norito::core::NoritoSerialize>(
     domain: &[u8],
     payload: &T,
 ) -> Result<[u8; 32], OrderbookValidationError> {
-    let payload_bytes = norito::to_bytes(payload).map_err(|err| {
-        OrderbookValidationError::SignaturePayloadEncoding {
-            reason: err.to_string(),
+    struct Blake3Writer<'a>(&'a mut Hasher);
+
+    impl std::io::Write for Blake3Writer<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
         }
-    })?;
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     let mut hasher = Hasher::new();
     hasher.update(domain);
-    hasher.update(&payload_bytes);
+    norito::core::write_frame_to_writer(payload, &mut Blake3Writer(&mut hasher)).map_err(
+        |err| OrderbookValidationError::SignaturePayloadEncoding {
+            reason: err.to_string(),
+        },
+    )?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -1549,6 +1623,9 @@ pub enum OrderbookPayloadDecodeError {
         /// Maximum accepted canonical length.
         maximum: usize,
     },
+    /// Decoding reached a caller or protocol resource boundary.
+    #[error("orderbook payload exceeded its decode resource limit")]
+    DecodeResourceLimit,
     /// Norito rejected the archive under the bounded decode budget.
     #[error("failed to decode orderbook payload: {reason}")]
     Decode {
@@ -1564,6 +1641,14 @@ pub enum OrderbookPayloadDecodeError {
     /// The archive decoded but was not the exact canonical Norito encoding.
     #[error("orderbook payload is not the exact canonical Norito encoding")]
     NonCanonicalEncoding,
+}
+
+impl OrderbookPayloadDecodeError {
+    /// Return whether decoding stopped at a caller-provided resource boundary.
+    #[must_use]
+    pub const fn is_decode_resource_limit(&self) -> bool {
+        matches!(self, Self::DecodeResourceLimit)
+    }
 }
 
 /// Validation errors for SoraFS orderbook payloads.
@@ -1899,6 +1984,10 @@ mod tests {
         vec![seed; 33]
     }
 
+    fn xor_micro(value: u128) -> XorQuantity {
+        XorQuantity::try_from_micro(value).expect("legacy micro-XOR value is representable")
+    }
+
     fn signature() -> OrderbookSignatureV1 {
         OrderbookSignatureV1 {
             algorithm: SignatureAlgorithm::Ed25519,
@@ -1938,6 +2027,17 @@ mod tests {
         ]
     }
 
+    fn historical_signature_digest<T: norito::core::NoritoSerialize>(
+        domain: &[u8],
+        value: &T,
+    ) -> [u8; 32] {
+        let bytes = norito::to_bytes(value).expect("encode historical signature preimage");
+        let mut hasher = Hasher::new();
+        hasher.update(domain);
+        hasher.update(&bytes);
+        *hasher.finalize().as_bytes()
+    }
+
     fn sign_order(order: OrderRequestV1, seed: u8) -> OrderRequestV1 {
         let key = signing_key(seed);
         sign_order_request_ed25519_v1(order, &key).expect("signed order")
@@ -1968,15 +2068,19 @@ mod tests {
             range: ByteRangeV1 { start: 10, end: 42 },
             chunk_hash: id(8),
             bytes_delivered: 32,
-            xor_debited: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            provider_credit: XorQuantity::try_from_micro(90)
-                .expect("legacy micro-XOR value is representable"),
-            fee_amount: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
+            xor_debited: xor_micro(100),
+            provider_credit: xor_micro(90),
+            fee_amount: xor_micro(10),
             issued_at_unix: 1_800_000_200,
             settlement_signature: signature(),
         }
+    }
+
+    fn full_delivery_receipt(channel_id: [u8; 32]) -> SettlementReceiptV1 {
+        let mut receipt = receipt();
+        receipt.channel_id = channel_id;
+        receipt.range = ByteRangeV1 { start: 0, end: 32 };
+        receipt
     }
 
     fn sign_receipt(receipt: SettlementReceiptV1, seed: u8) -> SettlementReceiptV1 {
@@ -1992,8 +2096,7 @@ mod tests {
             order_id: derive_orderbook_order_id_v1(&owner_account, nonce),
             side: OrderSideV1::Bid,
             tier: OrderTierV1::Hot,
-            price_per_gib: XorQuantity::try_from_micro(1_500_000)
-                .expect("legacy micro-XOR value is representable"),
+            price_per_gib: xor_micro(1_500_000),
             quantity_gib: 10,
             remaining_gib: 10,
             owner_account,
@@ -2006,6 +2109,32 @@ mod tests {
         }
     }
 
+    fn paired_orders(
+        taker_price_per_gib_micro: u128,
+        maker_remaining_gib: u64,
+        taker_quantity_gib: u64,
+        taker_remaining_gib: u64,
+    ) -> (OrderRequestV1, OrderRequestV1) {
+        let mut maker = order();
+        maker.side = OrderSideV1::Ask;
+        maker.provider_id = Some(id(11));
+        maker.owner_account = account(11);
+        refresh_order_id(&mut maker);
+        maker.price_per_gib = xor_micro(1_500_000);
+        maker.remaining_gib = maker_remaining_gib;
+        maker.maker_fee_bps = 5;
+
+        let mut taker = order();
+        taker.side = OrderSideV1::Bid;
+        taker.owner_account = account(12);
+        refresh_order_id(&mut taker);
+        taker.price_per_gib = xor_micro(taker_price_per_gib_micro);
+        taker.quantity_gib = taker_quantity_gib;
+        taker.remaining_gib = taker_remaining_gib;
+        taker.taker_fee_bps = 10;
+        (maker, taker)
+    }
+
     fn book_order(
         seed: u8,
         side: OrderSideV1,
@@ -2014,8 +2143,7 @@ mod tests {
     ) -> OrderRequestV1 {
         let mut order = order();
         order.side = side;
-        order.price_per_gib = XorQuantity::try_from_micro(price_per_gib_micro)
-            .expect("legacy micro-XOR value is representable");
+        order.price_per_gib = xor_micro(price_per_gib_micro);
         order.quantity_gib = quantity_gib;
         order.remaining_gib = quantity_gib;
         order.owner_account = account(seed);
@@ -2040,13 +2168,10 @@ mod tests {
             maker_order_id: id(2),
             taker_order_id: id(3),
             tier: OrderTierV1::Hot,
-            price_per_gib: XorQuantity::try_from_micro(1_400_000)
-                .expect("legacy micro-XOR value is representable"),
+            price_per_gib: xor_micro(1_400_000),
             filled_gib: 2,
-            maker_fee: XorQuantity::try_from_micro(14_000)
-                .expect("legacy micro-XOR value is representable"),
-            taker_fee: XorQuantity::try_from_micro(28_000)
-                .expect("legacy micro-XOR value is representable"),
+            maker_fee: xor_micro(14_000),
+            taker_fee: xor_micro(28_000),
             timestamp_unix: 1_800_000_100,
         }
     }
@@ -2054,6 +2179,48 @@ mod tests {
     fn snapshot_channel(trade: &TradeEventV1) -> SettlementChannelV1 {
         open_settlement_channel_for_trade_v1(trade, id(5), account(9), id(6), 1_800_000_100)
             .expect("snapshot channel should open")
+    }
+
+    fn settlement_channel_fixture(
+        total_bytes: u64,
+        remaining_bytes: u64,
+        xor_locked: XorQuantity,
+        fee_xor_locked: XorQuantity,
+    ) -> SettlementChannelV1 {
+        SettlementChannelV1 {
+            version: SETTLEMENT_CHANNEL_VERSION_V1,
+            channel_id: id(5),
+            trade_id: id(4),
+            buyer_account: account(8),
+            provider_id: id(6),
+            total_bytes,
+            remaining_bytes,
+            xor_locked: xor_locked.clone(),
+            initial_xor_locked: xor_locked,
+            initial_fee_xor_locked: fee_xor_locked.clone(),
+            remaining_fee_xor_locked: fee_xor_locked,
+            status: SettlementChannelStatusV1::Open,
+            opened_at_unix: 1_800_000_100,
+            updated_at_unix: 1_800_000_100,
+        }
+    }
+
+    fn assert_reused_order_id_rejected(reused: &OrderRequestV1, original_order_id: [u8; 32]) {
+        let expected_order_id = derive_orderbook_order_id_v1(&reused.owner_account, reused.nonce);
+        assert_eq!(
+            reused.validate(),
+            Err(OrderbookValidationError::OrderIdDerivationMismatch {
+                order_id: original_order_id,
+                expected_order_id,
+            })
+        );
+    }
+
+    fn owner_account_too_long_error() -> OrderbookValidationError {
+        OrderbookValidationError::OwnerAccountTooLong {
+            length: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1,
+            max: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1,
+        }
     }
 
     #[derive(Debug)]
@@ -2328,10 +2495,7 @@ mod tests {
         oversized.owner_account = vec![0x42; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1];
         oversized.order_id = [0xAA; 32];
         oversized.signature.signature.clear();
-        let expected = OrderbookValidationError::OwnerAccountTooLong {
-            length: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1,
-            max: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1,
-        };
+        let expected = owner_account_too_long_error();
 
         assert_eq!(oversized.validate(), Err(expected.clone()));
         assert_eq!(order_request_signature_digest_v1(&oversized), Err(expected));
@@ -2352,10 +2516,7 @@ mod tests {
         let mut oversized = cancel();
         oversized.owner_account = vec![0x43; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1];
         oversized.signature.signature.clear();
-        let expected = OrderbookValidationError::OwnerAccountTooLong {
-            length: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1,
-            max: ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1,
-        };
+        let expected = owner_account_too_long_error();
 
         assert_eq!(oversized.validate(), Err(expected.clone()));
         assert_eq!(order_cancel_signature_digest_v1(&oversized), Err(expected));
@@ -2402,15 +2563,7 @@ mod tests {
         let original = order();
         let mut reused = original.clone();
         reused.nonce = original.nonce + 1;
-        let expected_order_id = derive_orderbook_order_id_v1(&reused.owner_account, reused.nonce);
-
-        assert_eq!(
-            reused.validate(),
-            Err(OrderbookValidationError::OrderIdDerivationMismatch {
-                order_id: original.order_id,
-                expected_order_id,
-            })
-        );
+        assert_reused_order_id_rejected(&reused, original.order_id);
     }
 
     #[test]
@@ -2418,15 +2571,7 @@ mod tests {
         let original = order();
         let mut reused = original.clone();
         reused.owner_account = account(4);
-        let expected_order_id = derive_orderbook_order_id_v1(&reused.owner_account, reused.nonce);
-
-        assert_eq!(
-            reused.validate(),
-            Err(OrderbookValidationError::OrderIdDerivationMismatch {
-                order_id: original.order_id,
-                expected_order_id,
-            })
-        );
+        assert_reused_order_id_rejected(&reused, original.order_id);
     }
 
     #[test]
@@ -2517,6 +2662,30 @@ mod tests {
     }
 
     #[test]
+    fn clone_and_clear_order_and_cancel_signing_bytes_preserve_historical_digests() {
+        let order = sign_order(order(), 0x11);
+        let mut owned_order = order.clone();
+        owned_order.signature.signature.clear();
+        let cancel = sign_cancel(cancel(), 0x12);
+        let mut owned_cancel = cancel.clone();
+        owned_cancel.signature.signature.clear();
+        for flags in supported_layouts() {
+            let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
+            assert_eq!(
+                order_request_signature_digest_v1(&order).expect("clone-and-clear order digest"),
+                historical_signature_digest(ORDERBOOK_ORDER_SIGNATURE_DOMAIN_V1, &owned_order),
+                "clone-and-clear order digest changed for flags 0x{flags:02x}"
+            );
+            assert_eq!(
+                order_cancel_signature_digest_v1(&cancel)
+                    .expect("clone-and-clear cancellation digest"),
+                historical_signature_digest(ORDERBOOK_CANCEL_SIGNATURE_DOMAIN_V1, &owned_cancel),
+                "clone-and-clear cancellation digest changed for flags 0x{flags:02x}"
+            );
+        }
+    }
+
+    #[test]
     fn borrowed_settlement_receipt_signing_view_is_byte_exact_for_every_layout() {
         let receipt = sign_receipt(receipt(), 0x14);
         let mut owned = receipt.clone();
@@ -2558,8 +2727,7 @@ mod tests {
             assert_eq!(
                 settlement_receipt_signature_digest_v1(&receipt)
                     .expect("digest borrowed settlement signing view"),
-                orderbook_signature_digest(SETTLEMENT_RECEIPT_SIGNATURE_DOMAIN_V1, &owned)
-                    .expect("digest historical owned settlement payload"),
+                historical_signature_digest(SETTLEMENT_RECEIPT_SIGNATURE_DOMAIN_V1, &owned),
                 "settlement signature digest changed for flags 0x{flags:02x}"
             );
         }
@@ -2742,24 +2910,7 @@ mod tests {
 
     #[test]
     fn match_orders_creates_trade_and_remaining_quantities() {
-        let mut maker = order();
-        maker.side = OrderSideV1::Ask;
-        maker.provider_id = Some(id(11));
-        maker.owner_account = account(11);
-        refresh_order_id(&mut maker);
-        maker.price_per_gib = XorQuantity::try_from_micro(1_500_000)
-            .expect("legacy micro-XOR value is representable");
-        maker.remaining_gib = 10;
-        maker.maker_fee_bps = 5;
-        let mut taker = order();
-        taker.side = OrderSideV1::Bid;
-        taker.owner_account = account(12);
-        refresh_order_id(&mut taker);
-        taker.price_per_gib = XorQuantity::try_from_micro(1_600_000)
-            .expect("legacy micro-XOR value is representable");
-        taker.quantity_gib = 4;
-        taker.remaining_gib = 4;
-        taker.taker_fee_bps = 10;
+        let (maker, taker) = paired_orders(1_600_000, 10, 4, 4);
 
         let outcome =
             match_orders_v1(&maker, &taker, id(13), 1_700_000_000).expect("orders should match");
@@ -2788,19 +2939,7 @@ mod tests {
 
     #[test]
     fn match_orders_rejects_non_crossing_prices() {
-        let mut maker = order();
-        maker.side = OrderSideV1::Ask;
-        maker.provider_id = Some(id(11));
-        maker.owner_account = account(11);
-        refresh_order_id(&mut maker);
-        maker.price_per_gib = XorQuantity::try_from_micro(1_500_000)
-            .expect("legacy micro-XOR value is representable");
-        let mut taker = order();
-        taker.side = OrderSideV1::Bid;
-        taker.owner_account = account(12);
-        refresh_order_id(&mut taker);
-        taker.price_per_gib = XorQuantity::try_from_micro(1_400_000)
-            .expect("legacy micro-XOR value is representable");
+        let (maker, taker) = paired_orders(1_400_000, 10, 10, 10);
 
         assert_eq!(
             match_orders_v1(&maker, &taker, id(13), 1_700_000_000),
@@ -3058,23 +3197,7 @@ mod tests {
 
     #[test]
     fn open_settlement_channel_for_trade_locks_trade_value_and_fees() {
-        let mut maker = order();
-        maker.side = OrderSideV1::Ask;
-        maker.provider_id = Some(id(11));
-        maker.owner_account = account(11);
-        refresh_order_id(&mut maker);
-        maker.price_per_gib = XorQuantity::try_from_micro(1_500_000)
-            .expect("legacy micro-XOR value is representable");
-        maker.remaining_gib = 4;
-        maker.maker_fee_bps = 5;
-        let mut taker = order();
-        taker.side = OrderSideV1::Bid;
-        taker.owner_account = account(12);
-        refresh_order_id(&mut taker);
-        taker.price_per_gib = XorQuantity::try_from_micro(1_600_000)
-            .expect("legacy micro-XOR value is representable");
-        taker.remaining_gib = 4;
-        taker.taker_fee_bps = 10;
+        let (maker, taker) = paired_orders(1_600_000, 4, 10, 4);
         let trade = match_orders_v1(&maker, &taker, id(13), 1_700_000_000)
             .expect("orders should match")
             .trade;
@@ -3129,24 +3252,8 @@ mod tests {
 
     #[test]
     fn channel_rejects_remaining_bytes_over_total() {
-        let channel = SettlementChannelV1 {
-            version: SETTLEMENT_CHANNEL_VERSION_V1,
-            channel_id: id(5),
-            trade_id: id(4),
-            buyer_account: account(8),
-            provider_id: id(6),
-            total_bytes: 1_024,
-            remaining_bytes: 1_025,
-            xor_locked: XorQuantity::try_from_micro(3_000_000)
-                .expect("legacy micro-XOR value is representable"),
-            initial_xor_locked: XorQuantity::try_from_micro(3_000_000)
-                .expect("legacy micro-XOR value is representable"),
-            initial_fee_xor_locked: XorQuantity::zero(),
-            remaining_fee_xor_locked: XorQuantity::zero(),
-            status: SettlementChannelStatusV1::Open,
-            opened_at_unix: 1_800_000_100,
-            updated_at_unix: 1_800_000_100,
-        };
+        let channel =
+            settlement_channel_fixture(1_024, 1_025, xor_micro(3_000_000), XorQuantity::zero());
         assert_eq!(
             channel.validate(),
             Err(OrderbookValidationError::InvalidRemainingBytes {
@@ -3194,30 +3301,13 @@ mod tests {
 
     #[test]
     fn settlement_receipt_rejects_imbalanced_receipt() {
-        let receipt = SettlementReceiptV1 {
-            version: SETTLEMENT_RECEIPT_VERSION_V1,
-            receipt_id: id(7),
-            channel_id: id(5),
-            trade_id: id(4),
-            range: ByteRangeV1 { start: 10, end: 42 },
-            chunk_hash: id(8),
-            bytes_delivered: 32,
-            xor_debited: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            provider_credit: XorQuantity::try_from_micro(91)
-                .expect("legacy micro-XOR value is representable"),
-            fee_amount: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            issued_at_unix: 1_800_000_200,
-            settlement_signature: signature(),
-        };
+        let mut receipt = receipt();
+        receipt.provider_credit = xor_micro(91);
         assert_eq!(
             receipt.validate(),
             Err(OrderbookValidationError::SettlementImbalance {
-                debited: XorQuantity::try_from_micro(100)
-                    .expect("legacy micro-XOR value is representable"),
-                credited_plus_fees: XorQuantity::try_from_micro(101)
-                    .expect("legacy micro-XOR value is representable"),
+                debited: xor_micro(100),
+                credited_plus_fees: xor_micro(101),
             })
         );
     }
@@ -3280,43 +3370,8 @@ mod tests {
 
     #[test]
     fn apply_settlement_receipt_closes_channel_when_fully_delivered() {
-        let channel = SettlementChannelV1 {
-            version: SETTLEMENT_CHANNEL_VERSION_V1,
-            channel_id: id(5),
-            trade_id: id(4),
-            buyer_account: account(8),
-            provider_id: id(6),
-            total_bytes: 32,
-            remaining_bytes: 32,
-            xor_locked: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            initial_xor_locked: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            initial_fee_xor_locked: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            remaining_fee_xor_locked: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            status: SettlementChannelStatusV1::Open,
-            opened_at_unix: 1_800_000_100,
-            updated_at_unix: 1_800_000_100,
-        };
-        let receipt = SettlementReceiptV1 {
-            version: SETTLEMENT_RECEIPT_VERSION_V1,
-            receipt_id: id(7),
-            channel_id: id(5),
-            trade_id: id(4),
-            range: ByteRangeV1 { start: 0, end: 32 },
-            chunk_hash: id(8),
-            bytes_delivered: 32,
-            xor_debited: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            provider_credit: XorQuantity::try_from_micro(90)
-                .expect("legacy micro-XOR value is representable"),
-            fee_amount: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            issued_at_unix: 1_800_000_200,
-            settlement_signature: signature(),
-        };
+        let channel = settlement_channel_fixture(32, 32, xor_micro(100), xor_micro(10));
+        let receipt = full_delivery_receipt(id(5));
 
         let updated =
             apply_settlement_receipt_v1(&channel, &receipt).expect("receipt should apply");
@@ -3343,22 +3398,8 @@ mod tests {
     fn chunked_settlement_prorates_fee_and_consumes_final_rounding_dust_exactly() {
         let initial_total = XorQuantity::try_from_micro(101).expect("channel total");
         let initial_fee = XorQuantity::try_from_micro(10).expect("channel fee");
-        let mut channel = SettlementChannelV1 {
-            version: SETTLEMENT_CHANNEL_VERSION_V1,
-            channel_id: id(5),
-            trade_id: id(4),
-            buyer_account: account(8),
-            provider_id: id(6),
-            total_bytes: 3,
-            remaining_bytes: 3,
-            xor_locked: initial_total.clone(),
-            initial_xor_locked: initial_total.clone(),
-            initial_fee_xor_locked: initial_fee.clone(),
-            remaining_fee_xor_locked: initial_fee.clone(),
-            status: SettlementChannelStatusV1::Open,
-            opened_at_unix: 1_800_000_100,
-            updated_at_unix: 1_800_000_100,
-        };
+        let mut channel =
+            settlement_channel_fixture(3, 3, initial_total.clone(), initial_fee.clone());
         let mut total_debited = XorQuantity::zero();
         let mut total_provider_credit = XorQuantity::zero();
         let mut total_fees = XorQuantity::zero();
@@ -3415,22 +3456,12 @@ mod tests {
 
     #[test]
     fn settlement_rejects_balanced_but_inflated_receipt_amounts() {
-        let channel = SettlementChannelV1 {
-            version: SETTLEMENT_CHANNEL_VERSION_V1,
-            channel_id: id(5),
-            trade_id: id(4),
-            buyer_account: account(8),
-            provider_id: id(6),
-            total_bytes: 10,
-            remaining_bytes: 10,
-            xor_locked: XorQuantity::try_from_micro(100).expect("channel total"),
-            initial_xor_locked: XorQuantity::try_from_micro(100).expect("channel total"),
-            initial_fee_xor_locked: XorQuantity::try_from_micro(10).expect("channel fee"),
-            remaining_fee_xor_locked: XorQuantity::try_from_micro(10).expect("channel fee"),
-            status: SettlementChannelStatusV1::Open,
-            opened_at_unix: 1_800_000_100,
-            updated_at_unix: 1_800_000_100,
-        };
+        let channel = settlement_channel_fixture(
+            10,
+            10,
+            XorQuantity::try_from_micro(100).expect("channel total"),
+            XorQuantity::try_from_micro(10).expect("channel fee"),
+        );
         let expected = deterministic_settlement_split_v1(
             &channel.xor_locked,
             &channel.remaining_fee_xor_locked,
@@ -3447,20 +3478,12 @@ mod tests {
             .provider_credit
             .checked_add(&inflation)
             .expect("inflated provider credit");
-        let receipt = SettlementReceiptV1 {
-            version: SETTLEMENT_RECEIPT_VERSION_V1,
-            receipt_id: id(7),
-            channel_id: channel.channel_id,
-            trade_id: channel.trade_id,
-            range: ByteRangeV1 { start: 0, end: 5 },
-            chunk_hash: id(8),
-            bytes_delivered: 5,
-            xor_debited: inflated_debit,
-            provider_credit: inflated_provider_credit,
-            fee_amount: expected.fee_amount,
-            issued_at_unix: 1_800_000_200,
-            settlement_signature: signature(),
-        };
+        let mut receipt = receipt();
+        receipt.range = ByteRangeV1 { start: 0, end: 5 };
+        receipt.bytes_delivered = 5;
+        receipt.xor_debited = inflated_debit;
+        receipt.provider_credit = inflated_provider_credit;
+        receipt.fee_amount = expected.fee_amount;
 
         assert!(matches!(
             apply_settlement_receipt_v1(&channel, &receipt),
@@ -3470,43 +3493,8 @@ mod tests {
 
     #[test]
     fn apply_settlement_receipt_rejects_channel_mismatch() {
-        let channel = SettlementChannelV1 {
-            version: SETTLEMENT_CHANNEL_VERSION_V1,
-            channel_id: id(5),
-            trade_id: id(4),
-            buyer_account: account(8),
-            provider_id: id(6),
-            total_bytes: 32,
-            remaining_bytes: 32,
-            xor_locked: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            initial_xor_locked: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            initial_fee_xor_locked: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            remaining_fee_xor_locked: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            status: SettlementChannelStatusV1::Open,
-            opened_at_unix: 1_800_000_100,
-            updated_at_unix: 1_800_000_100,
-        };
-        let receipt = SettlementReceiptV1 {
-            version: SETTLEMENT_RECEIPT_VERSION_V1,
-            receipt_id: id(7),
-            channel_id: id(55),
-            trade_id: id(4),
-            range: ByteRangeV1 { start: 0, end: 32 },
-            chunk_hash: id(8),
-            bytes_delivered: 32,
-            xor_debited: XorQuantity::try_from_micro(100)
-                .expect("legacy micro-XOR value is representable"),
-            provider_credit: XorQuantity::try_from_micro(90)
-                .expect("legacy micro-XOR value is representable"),
-            fee_amount: XorQuantity::try_from_micro(10)
-                .expect("legacy micro-XOR value is representable"),
-            issued_at_unix: 1_800_000_200,
-            settlement_signature: signature(),
-        };
+        let channel = settlement_channel_fixture(32, 32, xor_micro(100), xor_micro(10));
+        let receipt = full_delivery_receipt(id(55));
 
         assert_eq!(
             apply_settlement_receipt_v1(&channel, &receipt),
@@ -3540,6 +3528,25 @@ mod tests {
     fn bounded_decoder_rejects_noncanonical_trailing_bytes() {
         let mut encoded = norito::to_bytes(&order()).expect("encode order");
         encoded.push(0);
-        assert!(decode_order_request_v1(&encoded).is_err());
+        assert_eq!(
+            decode_order_request_v1(&encoded),
+            Err(OrderbookPayloadDecodeError::NonCanonicalEncoding)
+        );
+    }
+
+    #[test]
+    fn caller_decode_budget_cannot_be_loosened_or_bypassed() {
+        let encoded = norito::to_bytes(&order()).expect("encode order");
+        let no_allocation = norito::DecodeLimits::new(
+            ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_sequence_elements(),
+            ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_field_bytes(),
+            ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_total_elements(),
+            0,
+            ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_nesting_depth(),
+        );
+        assert_eq!(
+            decode_order_request_v1_with_limits(&encoded, no_allocation),
+            Err(OrderbookPayloadDecodeError::DecodeResourceLimit)
+        );
     }
 }

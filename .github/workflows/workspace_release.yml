@@ -10,6 +10,7 @@ on:
   workflow_call:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -18,8 +19,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CARGO_HOME: ${{ runner.temp }}/iroha-tool-cargo-home
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  RUSTUP_HOME: ${{ runner.temp }}/iroha-rustup-home
   RUSTUP_TOOLCHAIN: 1.93.1
 
 jobs:
@@ -54,18 +57,67 @@ jobs:
       - name: Install pinned workflow-test dependency
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3
       - name: Verify release-workflow semantics
-        run: python3 -m pytest -q pytests/scripts/workspace_release_gate_test.py
+        run: >-
+          python3 -m pytest -q
+          pytests/scripts/workspace_release_gate_test.py
+          scripts/tests/run_authenticated_cargo_test.py
+          scripts/tests/run_authenticated_cargo_windows_test.py
+          scripts/tests/prepare_authenticated_cargo_inputs_test.py
+          scripts/tests/qualify_authenticated_cargo_inputs_test.py
+          scripts/tests/authenticated_exact_source_worker_test.py
+          scripts/tests/authenticated_sumeragi_formal_plan_test.py
+          scripts/tests/linux_isolation_contract_test.py
+          scripts/tests/linux_isolation_source_contract_test.py
+          scripts/tests/authenticated_source_identity_test.py
+          scripts/tests/qualify_authenticated_fuzz_inputs_test.py
+          scripts/tests/qualify_authenticated_sumeragi_formal_inputs_test.py
+          scripts/tests/qualify_authenticated_nexus_pr_inputs_test.py
+          scripts/tests/prepare_authenticated_nexus_pr_handoff_test.py
+          scripts/tests/prepare_authenticated_formal_fuzz_handoff_test.py
+          scripts/tests/qualify_compile_unit_baseline_test.py
+          scripts/tests/run_paired_cargo_profiles_test.py
+          scripts/tests/compare_cargo_profiles_test.py
+          scripts/tests/run_authenticated_fuzz_test.py
+          scripts/tests/authenticated_four_validator_suite_test.py
+          scripts/tests/check_authenticated_four_validator_contract_test.py
+          scripts/tests/check_prebuilt_binary_artifact_test.py
+      - name: Enforce the first-party Rust closeout objective
+        run: >-
+          python3 scripts/check_source_file_budget.py
+          --require-objective
+          --json-out target/ci/source-objective.json
+      - name: Upload source-objective evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-source-objective
+          path: target/ci/source-objective.json
+          if-no-files-found: error
       - name: Verify locked metadata and workspace formatting
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
-          cargo metadata --locked --no-deps --format-version 1 > /dev/null
-          cargo fmt --all -- --check
+          scripts/run_ci_cargo.sh release-metadata -- \
+            cargo metadata --locked --no-deps --format-version 1
+          scripts/run_ci_cargo.sh release-format -- cargo fmt --all -- --check
+      - name: Upload format authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-format-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
-  build:
-    name: Workspace build
+  compile_unit_budget:
+    name: Four-lane compile-unit budget
+    needs: format
     runs-on: [self-hosted, Linux, iroha2]
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 90
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -86,48 +138,53 @@ jobs:
         with:
           cache: "false"
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: workspace-release-build-1.93.1
-      - name: Build the full workspace
-        run: cargo build --locked --workspace
-
-  doc:
-    name: Workspace documentation
-    runs-on: [self-hosted, Linux, iroha2]
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-          ref: ${{ github.sha }}
-      - name: Verify exact workflow source
+      - name: Seal caller profile roots
         shell: bash
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
-          test "$(git rev-parse HEAD)" = "$source_sha"
-          test "$WORKFLOW_SHA" = "$source_sha"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+          profile_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          profile_rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          test -d "$profile_cargo_home"
+          test -d "$profile_rustup_home"
+          chmod 700 "$profile_cargo_home" "$profile_rustup_home"
+      - name: Capture the four cold compile-unit profiles
+        shell: bash
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          scripts/run_ci_cargo.sh iroha_data_model_lib --profile -- \
+            cargo build --locked -p iroha_data_model --lib
+          scripts/run_ci_cargo.sh irohad_iroha3d --profile -- \
+            cargo build --locked -p irohad --bin iroha3d
+          scripts/run_ci_cargo.sh iroha_cli_iroha --profile -- \
+            cargo build --locked -p iroha_cli --bin iroha
+          scripts/run_ci_cargo.sh workspace_release --profile -- \
+            cargo build --locked --workspace --release
+      - name: Enforce the reviewed compile-unit baseline
+        shell: bash
+        run: |
+          evidence_dir="$RUNNER_TEMP/iroha-authenticated-cargo-evidence"
+          python3 scripts/check_compile_unit_budget.py \
+            --baseline ci/compile_unit_baselines.json \
+            --profile-report "$evidence_dir/iroha_data_model_lib.json" \
+            --profile-report "$evidence_dir/irohad_iroha3d.json" \
+            --profile-report "$evidence_dir/iroha_cli_iroha.json" \
+            --profile-report "$evidence_dir/workspace_release.json" \
+            --json-out "$evidence_dir/compile-unit-budget.json"
+      - name: Upload compile-unit profiles and evaluation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          cache: "false"
-          toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: workspace-release-doc-1.93.1
-      - name: Document every workspace feature
-        run: cargo doc --locked --workspace --no-deps --all-features
+          name: workspace-release-compile-unit-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+            ${{ runner.temp }}/iroha-authenticated-cargo-profile-targets/*/cargo-timings
+          if-no-files-found: error
+          retention-days: 30
 
-  test:
-    name: Workspace tests
+  release_protocol:
+    name: Release protocol invariants
+    needs: [format, compile_unit_budget]
     runs-on: [self-hosted, Linux, iroha2]
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
@@ -152,34 +209,229 @@ jobs:
         with:
           cache: "false"
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: workspace-release-test-1.93.1
-      - name: Enforce data-model compile-unit budget
-        run: >-
-          python3 scripts/check_compile_unit_budget.py
-          --locked
-          --lib
-          -p iroha_data_model
-          --artifact-scope workspace
-          --baseline ci/compile_unit_baselines.json
-          --baseline-key iroha_data_model_lib
-          --budget-percent 2
-          --budget-min-growth 3
-          --json-out target/ci/iroha-data-model-compile-units.json
-      - name: Upload data-model compile-unit evidence
+      - name: Verify release protocol invariants and focused recovery modules
+        shell: bash
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          scripts/run_ci_cargo.sh release-protocol-abi-syscalls -- \
+            cargo test --locked -p ivm --test ivm_group_01 abi_syscall_list_golden::
+          scripts/run_ci_cargo.sh release-protocol-pointer-ids -- \
+            cargo test --locked -p ivm --test ivm_group_06 pointer_type_ids_golden::
+          scripts/run_ci_cargo.sh release-protocol-abi-hash -- \
+            cargo test --locked -p ivm --test ivm_group_01 abi_hash_versions::
+          scripts/run_ci_cargo.sh release-protocol-signed-block-wire -- \
+            cargo test --locked -p iroha_data_model --test iroha_data_model_group_02 signed_block_wire
+          scripts/run_ci_cargo.sh release-protocol-cross-sdk-fixtures -- \
+            cargo test --locked -p iroha_data_model --test iroha_data_model_group_02 \
+              sumeragi_v2_cross_sdk_fixtures:: -- --test-threads=1
+          scripts/run_ci_cargo.sh release-protocol-cross-sdk-check -- \
+            cargo run --locked -p iroha_data_model --features dev-tools \
+              --bin sumeragi_v2_wire_fixtures -- --check
+          scripts/run_ci_cargo.sh release-protocol-kura-recovery -- \
+            cargo test --locked -p iroha_core --lib \
+              kura::tests -- --test-threads=1
+          scripts/run_ci_cargo.sh release-protocol-kura-lane-geometry -- \
+            cargo test --locked -p iroha_core --lib \
+              kura::lane_geometry::tests -- --test-threads=1
+          scripts/run_ci_cargo.sh release-protocol-sumeragi-recovery -- \
+            cargo test --locked -p iroha_core --lib \
+              sumeragi::v2_recovery::tests:: -- --test-threads=1
+          scripts/run_ci_cargo.sh release-protocol-sumeragi-lifecycle-recovery -- \
+            cargo test --locked -p iroha_core --lib \
+              sumeragi::v2_lifecycle_recovery::tests -- --test-threads=1
+      - name: Upload release protocol authenticated Cargo evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: workspace-release-compile-units
-          path: target/ci/iroha-data-model-compile-units.json
+          name: workspace-release-protocol-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
           if-no-files-found: error
+          retention-days: 30
+
+  four_validator_protocol:
+    name: Authenticated four-validator release suite
+    if: >-
+      ${{ always() && needs.format.result == 'success' &&
+          needs.compile_unit_budget.result == 'success' &&
+          needs.release_protocol.result == 'success' }}
+    needs: [format, compile_unit_budget, release_protocol]
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11"
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          cache: "false"
+          toolchain: 1.93.1
+      - name: Validate and execute the fixed four-validator release suite
+        shell: bash
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_authenticated_four_validator_contract.py --root "$GITHUB_WORKSPACE" --json-out "$RUNNER_TEMP/iroha-four-validator-contract.json"
+          scripts/run_ci_cargo.sh four_validator_release_v1 --suite four-validator-release-v1
+      - name: Upload four-validator authenticated evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-four-validator-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/iroha-four-validator-contract.json
+            ${{ runner.temp }}/iroha-authenticated-cargo-evidence/four_validator_release_v1.json
+            ${{ runner.temp }}/iroha-authenticated-cargo-evidence/four_validator_release_v1-transcripts
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    name: Workspace build
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          cache: "false"
+          toolchain: 1.93.1
+      - name: Build the full workspace
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: >-
+          scripts/run_ci_cargo.sh release-build --
+          cargo build --locked --workspace
+      - name: Upload build authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-build-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
+
+  doc:
+    name: Workspace documentation
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          cache: "false"
+          toolchain: 1.93.1
+      - name: Document every workspace feature
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: >-
+          scripts/run_ci_cargo.sh release-doc --
+          cargo doc --locked --workspace --no-deps --all-features
+      - name: Upload documentation authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-doc-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
+
+  test:
+    name: Workspace tests
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: hyperledger/iroha2-ci:nightly-2025-05-08
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact workflow source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          cache: "false"
+          toolchain: 1.93.1
       - name: Test the full workspace
-        run: cargo test --locked --workspace --no-fail-fast
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: >-
+          scripts/run_ci_cargo.sh release-test --
+          cargo test --locked --workspace --no-fail-fast
+      - name: Upload test authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-test-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
   coverage:
     name: Workspace coverage
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
     runs-on: [self-hosted, Linux, iroha2]
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
@@ -208,41 +460,54 @@ jobs:
           cache: "false"
           components: llvm-tools-preview
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: workspace-release-coverage-1.93.1
       - uses: taiki-e/install-action@10ddf82bb4948219b68187f154decde56c89ee88
       - uses: taiki-e/install-action@75a348306ce8f67c0b06fc62c32a8546140ba955
       - name: Collect workspace test coverage
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: >-
+          scripts/run_ci_cargo.sh release-coverage-tests --
           mold --run cargo llvm-cov nextest
           --workspace --locked
           --branch --no-report
       - name: Collect documentation-test coverage
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: >-
-          mold --run cargo llvm-cov --doc
-          --branch --no-report
+          scripts/run_ci_cargo.sh release-coverage-docs --
+          mold --run cargo llvm-cov --doc --locked --branch --no-report
       - name: Generate LCOV report
-        run: >-
-          cargo llvm-cov report --doctests
-          --ignore-filename-regex 'iroha_cli|iroha_torii'
-          --lcov --output-path lcov.info
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          scripts/run_ci_cargo.sh release-coverage-report -- \
+          cargo llvm-cov report --locked --doctests \
+          --ignore-filename-regex 'iroha_cli|iroha_torii' \
+          --lcov --output-path "$RUNNER_TEMP/iroha-authenticated-cargo-target/lcov.info"
+      - name: Upload coverage authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-coverage-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload LCOV report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: report-coverage
-          path: lcov.info
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-target/lcov.info
           if-no-files-found: error
       - name: Upload coverage to Coveralls
         uses: coverallsapp/github-action@648a8eb78e6d50909eff900e4ec85cab4524a45b
         with:
-          file: lcov.info
+          file: ${{ runner.temp }}/iroha-authenticated-cargo-target/lcov.info
           format: lcov
           github-token: ${{ github.token }}
 
   clippy:
     name: Strict workspace Clippy
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
     runs-on: [self-hosted, Linux, iroha2]
     container:
       image: hyperledger/iroha2-ci:nightly-2025-05-08
@@ -268,24 +533,27 @@ jobs:
           cache: "false"
           components: clippy
           toolchain: 1.93.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          cache-on-failure: "true"
-          shared-key: workspace-release-clippy-1.93.1
       - name: Lint every workspace target and feature
+        env:
+          IROHA_CI_ARTIFACT_TOKEN: ${{ github.token }}
         run: >-
+          scripts/run_ci_cargo.sh release-clippy --
           cargo clippy --locked --workspace --all-targets --all-features
           -- -D warnings
+      - name: Upload Clippy authenticated Cargo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-release-clippy-cargo-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/iroha-authenticated-cargo-evidence
+          if-no-files-found: error
+          retention-days: 30
 
   adversarial:
     name: Adversarial Norito and IVM fuzz gate
+    needs: [format, compile_unit_budget, release_protocol, four_validator_protocol]
     runs-on: [self-hosted, Linux, iroha2]
     timeout-minutes: 180
-    env:
-      RUNS: "10000"
-      FUZZ_MAX_TOTAL_TIME: "60"
-      FUZZ_RSS_LIMIT_MB: "3072"
-      FUZZ_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -302,16 +570,7 @@ jobs:
           source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
           test "$(git rev-parse HEAD)" = "$source_sha"
           test "$WORKFLOW_SHA" = "$source_sha"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
-        with:
-          cache: "false"
-          toolchain: nightly-2025-05-08
-      - name: Install pinned cargo-fuzz
-        run: |
-          cargo +nightly-2025-05-08 install cargo-fuzz \
-            --version 0.13.2 \
-            --locked
-          test "$(cargo-fuzz --version)" = "cargo-fuzz 0.13.2"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - name: Verify immutable security-corpus integrity fingerprints
         run: python3 scripts/replay_security_corpora.py
       - name: Verify integrity and fuzz inventory contracts without executing Cargo
@@ -319,15 +578,18 @@ jobs:
           python3 -m unittest -v
           pytests.scripts.corpora_integrity_replay_test
           pytests.scripts.fuzz_smoke_inventory_test
-      - name: Run strict Norito and IVM fuzz targets
-        run: scripts/fuzz_smoke.sh --strict
-      - name: Archive fuzz crash artifacts
+      - name: Validate pending authenticated nightly fuzz inputs
+        run: |
+          python3 scripts/run_authenticated_fuzz.py \
+            --root "$GITHUB_WORKSPACE" \
+            --qualification ci/authenticated_fuzz_inputs.json \
+            --expected-source-commit "${{ github.sha }}" \
+            --json-out "$RUNNER_TEMP/authenticated-fuzz-preflight.json"
+      - name: Upload authenticated nightly fuzz preflight evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: workspace-release-fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            crates/norito/fuzz/artifacts
-            crates/ivm/fuzz/artifacts
-          if-no-files-found: ignore
+          name: workspace-release-fuzz-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/authenticated-fuzz-preflight.json
+          if-no-files-found: error
           retention-days: 30

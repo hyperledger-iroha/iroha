@@ -1,5 +1,18 @@
 //! Proof-of-Retrievability (PoR) challenge, proof, and audit verdict schemas.
 
+#[cfg(test)]
+macro_rules! sorafs_por_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -3129,10 +3142,7 @@ mod tests {
         assert_eq!(seed_a, seed_b, "seed derivation must be deterministic");
 
         let seed_forced = derive_challenge_seed(&drand, None, &manifest, epoch);
-        assert_ne!(
-            seed_a, seed_forced,
-            "missing VRF output should alter the derived seed"
-        );
+        sorafs_por_exact_check!(ne => seed_a, seed_forced, "missing VRF output should alter the derived seed");
     }
 
     include!("por/provider_vrf_tests.rs");
@@ -3145,16 +3155,10 @@ mod tests {
 
         let id_epoch_10 = derive_challenge_id(&seed, &manifest, &provider, 10, 100);
         let id_epoch_11 = derive_challenge_id(&seed, &manifest, &provider, 11, 100);
-        assert_ne!(
-            id_epoch_10, id_epoch_11,
-            "epoch should influence challenge identifier"
-        );
+        sorafs_por_exact_check!(ne => id_epoch_10, id_epoch_11, "epoch should influence challenge identifier");
 
         let id_round_101 = derive_challenge_id(&seed, &manifest, &provider, 10, 101);
-        assert_ne!(
-            id_epoch_10, id_round_101,
-            "drand round must influence challenge identifier"
-        );
+        sorafs_por_exact_check!(ne => id_epoch_10, id_round_101, "drand round must influence challenge identifier");
     }
 
     #[test]
@@ -3207,10 +3211,7 @@ mod tests {
         let decoded: PorChallengePublicationV1 =
             norito::decode_from_bytes(&encoded).expect("decode challenge publication");
         assert_eq!(decoded, publication);
-        assert_eq!(
-            norito::to_bytes(&decoded).expect("re-encode challenge publication"),
-            encoded
-        );
+        sorafs_por_exact_check!(eq => norito::to_bytes(&decoded).expect("re-encode challenge publication"), encoded);
     }
 
     #[test]
@@ -3227,86 +3228,33 @@ mod tests {
         let challenge_exact = challenge
             .encoded_len_exact()
             .expect("challenge exposes exact canonical length");
-        assert_eq!(
-            preflight_por_challenge_len(&challenge, challenge_exact),
-            Ok(challenge_exact)
-        );
-        assert_eq!(
-            preflight_por_challenge_len(&challenge, challenge_exact - 1),
-            Err(PorChallengeValidationError::PayloadTooLarge {
-                found: challenge_exact,
-                maximum: challenge_exact - 1,
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_por_challenge_len(&challenge, challenge_exact), Ok(challenge_exact));
+        sorafs_por_exact_check!(eq => preflight_por_challenge_len(&challenge, challenge_exact - 1), Err(PorChallengeValidationError::PayloadTooLarge { found: challenge_exact, maximum: challenge_exact - 1, }));
         validate_por_challenge_profile(&"p".repeat(POR_CHALLENGE_PROFILE_MAX_BYTES_V1))
             .expect("exact profile boundary");
-        assert_eq!(
-            validate_por_challenge_profile(&"p".repeat(POR_CHALLENGE_PROFILE_MAX_BYTES_V1 + 1)),
-            Err(PorChallengeValidationError::InvalidChunkerProfile {
-                found: POR_CHALLENGE_PROFILE_MAX_BYTES_V1 + 1,
-                maximum: POR_CHALLENGE_PROFILE_MAX_BYTES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => validate_por_challenge_profile(&"p".repeat(POR_CHALLENGE_PROFILE_MAX_BYTES_V1 + 1)), Err(PorChallengeValidationError::InvalidChunkerProfile { found: POR_CHALLENGE_PROFILE_MAX_BYTES_V1 + 1, maximum: POR_CHALLENGE_PROFILE_MAX_BYTES_V1, }));
 
         let encoded = norito::to_bytes(&challenge).expect("encode bounded challenge");
-        assert_eq!(
-            decode_por_challenge_v1(&encoded).expect("bounded challenge decoder"),
-            challenge
-        );
-        assert!(
-            decode_por_challenge_v1(&vec![0; POR_CHALLENGE_MAX_CANONICAL_BYTES_V1 + 1]).is_err()
-        );
+        sorafs_por_exact_check!(eq => decode_por_challenge_v1(&encoded).expect("bounded challenge decoder"), challenge);
+        sorafs_por_exact_check!(bool => decode_por_challenge_v1(&vec![0; POR_CHALLENGE_MAX_CANONICAL_BYTES_V1 + 1]).is_err());
 
         challenge.sample_count += 1;
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::TooManyDeclaredSamples {
-                found: u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1 + 1)
-                    .expect("sample ceiling plus one fits u16"),
-                maximum: POR_CHALLENGE_MAX_SAMPLES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::TooManyDeclaredSamples { found: u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1 + 1) .expect("sample ceiling plus one fits u16"), maximum: POR_CHALLENGE_MAX_SAMPLES_V1, }));
 
         challenge.sample_count -= 1;
         challenge.sample_indices.push(999);
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::TooManySampleIndices {
-                found: POR_CHALLENGE_MAX_SAMPLES_V1 + 1,
-                maximum: POR_CHALLENGE_MAX_SAMPLES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::TooManySampleIndices { found: POR_CHALLENGE_MAX_SAMPLES_V1 + 1, maximum: POR_CHALLENGE_MAX_SAMPLES_V1, }));
 
         let publication = PorChallengePublicationV1::try_new(challenge_fixture(vec![10, 42]), 0)
             .expect("bounded challenge publication");
         let publication_exact = publication
             .encoded_len_exact()
             .expect("publication exposes exact canonical length");
-        assert_eq!(
-            preflight_por_challenge_publication_len(&publication, publication_exact),
-            Ok(publication_exact)
-        );
-        assert_eq!(
-            preflight_por_challenge_publication_len(&publication, publication_exact - 1),
-            Err(PorChallengePublicationValidationError::PayloadTooLarge {
-                found: publication_exact,
-                maximum: publication_exact - 1,
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_por_challenge_publication_len(&publication, publication_exact), Ok(publication_exact));
+        sorafs_por_exact_check!(eq => preflight_por_challenge_publication_len(&publication, publication_exact - 1), Err(PorChallengePublicationValidationError::PayloadTooLarge { found: publication_exact, maximum: publication_exact - 1, }));
         let encoded = norito::to_bytes(&publication).expect("encode challenge publication");
-        assert_eq!(
-            decode_por_challenge_publication_v1(&encoded)
-                .expect("bounded challenge-publication decoder"),
-            publication
-        );
-        assert!(
-            decode_por_challenge_publication_v1(&vec![
-                0;
-                POR_CHALLENGE_PUBLICATION_MAX_CANONICAL_BYTES_V1
-                    + 1
-            ])
-            .is_err()
-        );
+        sorafs_por_exact_check!(eq => decode_por_challenge_publication_v1(&encoded) .expect("bounded challenge-publication decoder"), publication);
+        sorafs_por_exact_check!(bool => decode_por_challenge_publication_v1(&vec![ 0; POR_CHALLENGE_PUBLICATION_MAX_CANONICAL_BYTES_V1 + 1 ]) .is_err());
     }
 
     #[test]
@@ -3317,31 +3265,15 @@ mod tests {
 
         let mut invalid = publication.clone();
         invalid.version = 2;
-        assert_eq!(
-            invalid.validate(),
-            Err(PorChallengePublicationValidationError::UnsupportedVersion { found: 2 })
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorChallengePublicationValidationError::UnsupportedVersion { found: 2 }));
 
         let mut invalid = publication.clone();
         invalid.duplicate_samples = 0;
-        assert_eq!(
-            invalid.validate(),
-            Err(
-                PorChallengePublicationValidationError::DuplicateSampleCountMismatch {
-                    declared: 0,
-                    actual: 1,
-                }
-            )
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err( PorChallengePublicationValidationError::DuplicateSampleCountMismatch { declared: 0, actual: 1, } ));
 
         let mut invalid = publication;
         invalid.duplicate_samples = invalid.challenge.sample_count + 1;
-        assert!(matches!(
-            invalid.validate(),
-            Err(
-                PorChallengePublicationValidationError::DuplicateSampleCountExceedsSampleCount { .. }
-            )
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err( PorChallengePublicationValidationError::DuplicateSampleCountExceedsSampleCount { .. } ) ));
     }
 
     #[test]
@@ -3351,10 +3283,7 @@ mod tests {
             usize::from(u16::MAX) + 1,
         )
         .expect_err("oversized duplicate count must fail before publication");
-        assert!(matches!(
-            error,
-            PorChallengePublicationValidationError::DuplicateSampleCountOutOfRange { .. }
-        ));
+        sorafs_por_exact_check!(bool => matches!( error, PorChallengePublicationValidationError::DuplicateSampleCountOutOfRange { .. } ));
     }
 
     #[test]
@@ -3392,17 +3321,11 @@ mod tests {
         let mut with_vrf = challenge.clone();
         with_vrf.vrf_output = Some([0x31; 32]);
         with_vrf.vrf_proof = Some(iroha_crypto::vrf::VrfProof::SigInG1([0x32; 48]));
-        assert_eq!(
-            with_vrf.validate(),
-            Err(PorChallengeValidationError::ForcedWithVrf)
-        );
+        sorafs_por_exact_check!(eq => with_vrf.validate(), Err(PorChallengeValidationError::ForcedWithVrf));
 
         let mut orphan_proof = challenge;
         orphan_proof.vrf_proof = Some(iroha_crypto::vrf::VrfProof::SigInG1([0x33; 48]));
-        assert_eq!(
-            orphan_proof.validate(),
-            Err(PorChallengeValidationError::ForcedWithOrphanProof)
-        );
+        sorafs_por_exact_check!(eq => orphan_proof.validate(), Err(PorChallengeValidationError::ForcedWithOrphanProof));
     }
 
     #[test]
@@ -3429,28 +3352,16 @@ mod tests {
             issued_at: 1,
             deadline_at: 2,
         };
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::MissingEpochId)
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::MissingEpochId));
 
         challenge.epoch_id = 5;
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::MissingDrandRound)
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::MissingDrandRound));
 
         challenge.drand_round = 7;
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::InvalidDrandRandomness)
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::InvalidDrandRandomness));
 
         challenge.drand_randomness = [1; 32];
-        assert_eq!(
-            challenge.validate(),
-            Err(PorChallengeValidationError::InvalidDrandSignature)
-        );
+        sorafs_por_exact_check!(eq => challenge.validate(), Err(PorChallengeValidationError::InvalidDrandSignature));
     }
 
     #[test]
@@ -3468,41 +3379,20 @@ mod tests {
         assert!(proof.validate().is_ok());
 
         proof.samples.push(proof.samples[0].clone());
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::TooManySamples {
-                found: POR_PROOF_MAX_SAMPLES_V1 + 1,
-                maximum: POR_PROOF_MAX_SAMPLES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::TooManySamples { found: POR_PROOF_MAX_SAMPLES_V1 + 1, maximum: POR_PROOF_MAX_SAMPLES_V1, }));
 
         proof.samples.truncate(POR_PROOF_MAX_SAMPLES_V1);
         proof.auth_path.push([7; 32]);
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::AuthPathTooDeep {
-                found: POR_PROOF_MAX_AUTH_PATH_NODES_V1 + 1,
-                maximum: POR_PROOF_MAX_AUTH_PATH_NODES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::AuthPathTooDeep { found: POR_PROOF_MAX_AUTH_PATH_NODES_V1 + 1, maximum: POR_PROOF_MAX_AUTH_PATH_NODES_V1, }));
 
         let proof = proof_fixture();
         let exact = proof
             .encoded_len_exact()
             .expect("PoR proof exposes an exact canonical length");
         assert_eq!(preflight_por_proof_len(&proof, exact), Ok(exact));
-        assert_eq!(
-            preflight_por_proof_len(&proof, exact.saturating_sub(1)),
-            Err(PorProofValidationError::PayloadTooLarge {
-                found: exact,
-                maximum: exact.saturating_sub(1),
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_por_proof_len(&proof, exact.saturating_sub(1)), Err(PorProofValidationError::PayloadTooLarge { found: exact, maximum: exact.saturating_sub(1), }));
         let encoded = norito::to_bytes(&proof).expect("encode bounded proof");
-        assert_eq!(
-            decode_por_proof_v1(&encoded).expect("decode bounded canonical proof"),
-            proof
-        );
+        sorafs_por_exact_check!(eq => decode_por_proof_v1(&encoded).expect("decode bounded canonical proof"), proof);
 
         let mut allocation_bomb = proof_fixture();
         allocation_bomb.signature.signature = vec![9; POR_PROOF_MAX_CANONICAL_BYTES_V1];
@@ -3518,52 +3408,20 @@ mod tests {
         let owned = PorProofSigningPayloadV1::from(&proof);
         let borrowed = PorProofSigningPayloadViewV1::from(&proof);
 
-        assert_eq!(
-            <PorProofSigningPayloadViewV1<'_> as norito::core::NoritoSerialize>::schema_hash(),
-            PorProofSigningPayloadV1::schema_hash()
-        );
-        assert_eq!(
-            norito::to_bytes(&borrowed).expect("encode borrowed proof signing payload"),
-            norito::to_bytes(&owned).expect("encode historical owned proof signing payload")
-        );
-        assert_eq!(
-            proof
-                .signature_payload_bytes()
-                .expect("encode proof signing payload"),
-            norito::to_bytes(&owned).expect("encode historical proof signing payload")
-        );
+        sorafs_por_exact_check!(eq => <PorProofSigningPayloadViewV1<'_> as norito::core::NoritoSerialize>::schema_hash(), PorProofSigningPayloadV1::schema_hash());
+        sorafs_por_exact_check!(eq => norito::to_bytes(&borrowed).expect("encode borrowed proof signing payload"), norito::to_bytes(&owned).expect("encode historical owned proof signing payload"));
+        sorafs_por_exact_check!(eq => proof .signature_payload_bytes() .expect("encode proof signing payload"), norito::to_bytes(&owned).expect("encode historical proof signing payload"));
 
         for flags in supported_layouts() {
             let owned_bytes = encode_bare_with_flags(&owned, flags);
             let borrowed_bytes = encode_bare_with_flags(&borrowed, flags);
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "borrowed PoR proof signing bytes changed for flags 0x{flags:02x}"
-            );
+            sorafs_por_exact_check!(eq => borrowed_bytes, owned_bytes, "borrowed PoR proof signing bytes changed for flags 0x{flags:02x}");
             let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-            assert_eq!(
-                borrowed.encoded_len_exact(),
-                owned.encoded_len_exact(),
-                "borrowed PoR proof signing size changed for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                norito::core::encoded_payload_len(&borrowed)
-                    .expect("borrowed proof length must be countable"),
-                borrowed_bytes.len()
-            );
+            sorafs_por_exact_check!(eq => borrowed.encoded_len_exact(), owned.encoded_len_exact(), "borrowed PoR proof signing size changed for flags 0x{flags:02x}");
+            sorafs_por_exact_check!(eq => norito::core::encoded_payload_len(&borrowed) .expect("borrowed proof length must be countable"), borrowed_bytes.len());
             let owned_frame = encode_frame_with_flags(&owned, flags);
-            assert_eq!(
-                encode_frame_with_flags(&borrowed, flags),
-                owned_frame,
-                "borrowed PoR proof canonical frame or layout flags changed for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                proof
-                    .signature_payload_bytes()
-                    .expect("encode borrowed proof signing payload"),
-                owned_frame,
-                "PoR proof signature frame changed for flags 0x{flags:02x}"
-            );
+            sorafs_por_exact_check!(eq => encode_frame_with_flags(&borrowed, flags), owned_frame, "borrowed PoR proof canonical frame or layout flags changed for flags 0x{flags:02x}");
+            sorafs_por_exact_check!(eq => proof .signature_payload_bytes() .expect("encode borrowed proof signing payload"), owned_frame, "PoR proof signature frame changed for flags 0x{flags:02x}");
         }
     }
 
@@ -3571,23 +3429,11 @@ mod tests {
     fn proof_validation_requires_exact_ed25519_lengths() {
         let mut proof = proof_fixture();
         proof.signature.public_key.pop();
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::InvalidPublicKeyLength {
-                found: PUBLIC_KEY_LENGTH - 1,
-                expected: PUBLIC_KEY_LENGTH,
-            })
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::InvalidPublicKeyLength { found: PUBLIC_KEY_LENGTH - 1, expected: PUBLIC_KEY_LENGTH, }));
 
         let mut proof = proof_fixture();
         proof.signature.signature.push(9);
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::InvalidSignatureLength {
-                found: SIGNATURE_LENGTH + 1,
-                expected: SIGNATURE_LENGTH,
-            })
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::InvalidSignatureLength { found: SIGNATURE_LENGTH + 1, expected: SIGNATURE_LENGTH, }));
     }
 
     #[test]
@@ -3610,13 +3456,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert_ne!(tampered.proof_digest(), original_digest);
-            assert!(
-                matches!(
-                    tampered.verify_signature(),
-                    Err(PorSignatureVerificationError::Verification { .. })
-                ),
-                "mutation {mutation} must invalidate the signature"
-            );
+            sorafs_por_exact_check!(bool => matches!( tampered.verify_signature(), Err(PorSignatureVerificationError::Verification { .. }) ), "mutation {mutation} must invalidate the signature");
         }
     }
 
@@ -3630,22 +3470,13 @@ mod tests {
             .verifying_key()
             .to_bytes()
             .to_vec();
-        assert!(matches!(
-            proof.verify_signature(),
-            Err(PorSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( proof.verify_signature(), Err(PorSignatureVerificationError::Verification { .. }) ));
 
         proof.signature.public_key = vec![1; 31];
-        assert_eq!(
-            proof.verify_signature(),
-            Err(PorSignatureVerificationError::InvalidPublicKeyLength { length: 31 })
-        );
+        sorafs_por_exact_check!(eq => proof.verify_signature(), Err(PorSignatureVerificationError::InvalidPublicKeyLength { length: 31 }));
         proof.signature.public_key = signing_key.verifying_key().to_bytes().to_vec();
         proof.signature.signature = vec![1; 63];
-        assert_eq!(
-            proof.verify_signature(),
-            Err(PorSignatureVerificationError::InvalidSignatureLength { length: 63 })
-        );
+        sorafs_por_exact_check!(eq => proof.verify_signature(), Err(PorSignatureVerificationError::InvalidSignatureLength { length: 63 }));
     }
 
     #[test]
@@ -3658,10 +3489,7 @@ mod tests {
         proof
             .verify_signature_for_provider(&signing_key.verifying_key().to_bytes())
             .expect("admitted provider signature");
-        assert_eq!(
-            proof.verify_signature_for_provider(&other_key.verifying_key().to_bytes()),
-            Err(PorSignatureVerificationError::ProviderSignerMismatch)
-        );
+        sorafs_por_exact_check!(eq => proof.verify_signature_for_provider(&other_key.verifying_key().to_bytes()), Err(PorSignatureVerificationError::ProviderSignerMismatch));
     }
 
     #[test]
@@ -3687,18 +3515,12 @@ mod tests {
             submitted_at: 1_700_000_100,
         };
 
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::InvalidSignature)
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::InvalidSignature));
 
         proof.signature.signature = vec![9; 64];
         proof.signature.public_key = vec![0; 32];
 
-        assert_eq!(
-            proof.validate(),
-            Err(PorProofValidationError::InvalidSignature)
-        );
+        sorafs_por_exact_check!(eq => proof.validate(), Err(PorProofValidationError::InvalidSignature));
     }
 
     #[test]
@@ -3750,34 +3572,19 @@ mod tests {
                 public_key: vec![0xA5; 32],
                 signature: vec![0xA5; 64],
             });
-        assert_eq!(
-            too_many_signatures.validate(),
-            Err(AuditVerdictValidationError::TooManySignatures {
-                found: AUDIT_VERDICT_MAX_SIGNATURES_V1 + 1,
-                maximum: AUDIT_VERDICT_MAX_SIGNATURES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => too_many_signatures.validate(), Err(AuditVerdictValidationError::TooManySignatures { found: AUDIT_VERDICT_MAX_SIGNATURES_V1 + 1, maximum: AUDIT_VERDICT_MAX_SIGNATURES_V1, }));
 
         let mut reason_too_long = verdict.clone();
         reason_too_long.auditor_signatures.truncate(1);
         reason_too_long.failure_reason =
             Some("x".repeat(AUDIT_VERDICT_FAILURE_REASON_MAX_BYTES_V1 + 1));
-        assert_eq!(
-            reason_too_long.validate(),
-            Err(AuditVerdictValidationError::FailureReasonTooLong {
-                found: AUDIT_VERDICT_FAILURE_REASON_MAX_BYTES_V1 + 1,
-                maximum: AUDIT_VERDICT_FAILURE_REASON_MAX_BYTES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => reason_too_long.validate(), Err(AuditVerdictValidationError::FailureReasonTooLong { found: AUDIT_VERDICT_FAILURE_REASON_MAX_BYTES_V1 + 1, maximum: AUDIT_VERDICT_FAILURE_REASON_MAX_BYTES_V1, }));
 
         for invalid_reason in [" padded", "padded ", "line\nbreak", "\u{7f}"] {
             let mut invalid = verdict.clone();
             invalid.auditor_signatures.truncate(1);
             invalid.failure_reason = Some(invalid_reason.to_owned());
-            assert_eq!(
-                invalid.validate(),
-                Err(AuditVerdictValidationError::InvalidFailureReason)
-            );
+            sorafs_por_exact_check!(eq => invalid.validate(), Err(AuditVerdictValidationError::InvalidFailureReason));
         }
 
         let mut too_many_metadata = verdict;
@@ -3786,13 +3593,7 @@ mod tests {
             key: "overflow".to_owned(),
             value: "v".to_owned(),
         });
-        assert_eq!(
-            too_many_metadata.validate(),
-            Err(AuditVerdictValidationError::TooManyMetadataEntries {
-                found: AUDIT_VERDICT_MAX_METADATA_ENTRIES_V1 + 1,
-                maximum: AUDIT_VERDICT_MAX_METADATA_ENTRIES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => too_many_metadata.validate(), Err(AuditVerdictValidationError::TooManyMetadataEntries { found: AUDIT_VERDICT_MAX_METADATA_ENTRIES_V1 + 1, maximum: AUDIT_VERDICT_MAX_METADATA_ENTRIES_V1, }));
     }
 
     #[test]
@@ -3810,20 +3611,14 @@ mod tests {
                 signature: vec![7; 64],
             },
         ];
-        assert_eq!(
-            verdict.validate(),
-            Err(AuditVerdictValidationError::DuplicateAuditorSigner { index: 1 })
-        );
+        sorafs_por_exact_check!(eq => verdict.validate(), Err(AuditVerdictValidationError::DuplicateAuditorSigner { index: 1 }));
 
         verdict.auditor_signatures.truncate(1);
         verdict.metadata = vec![CapacityMetadataEntry {
             key: "audit.note".to_owned(),
             value: "x".repeat(crate::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES + 1),
         }];
-        assert!(matches!(
-            verdict.validate(),
-            Err(AuditVerdictValidationError::InvalidMetadata { index: 0, .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( verdict.validate(), Err(AuditVerdictValidationError::InvalidMetadata { index: 0, .. }) ));
 
         verdict.metadata = (0..16)
             .map(|index| CapacityMetadataEntry {
@@ -3831,26 +3626,13 @@ mod tests {
                 value: "x".repeat(crate::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES - 6),
             })
             .collect();
-        assert_eq!(
-            verdict
-                .metadata
-                .iter()
-                .map(|entry| entry.key.len() + entry.value.len())
-                .sum::<usize>(),
-            AUDIT_VERDICT_MAX_METADATA_BYTES_V1
-        );
+        sorafs_por_exact_check!(eq => verdict .metadata .iter() .map(|entry| entry.key.len() + entry.value.len()) .sum::<usize>(), AUDIT_VERDICT_MAX_METADATA_BYTES_V1);
         verdict
             .validate()
             .expect("exact audit metadata aggregate boundary validates");
 
         verdict.metadata[0].value.push('x');
-        assert_eq!(
-            verdict.validate(),
-            Err(AuditVerdictValidationError::MetadataTooLarge {
-                found: AUDIT_VERDICT_MAX_METADATA_BYTES_V1 + 1,
-                maximum: AUDIT_VERDICT_MAX_METADATA_BYTES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => verdict.validate(), Err(AuditVerdictValidationError::MetadataTooLarge { found: AUDIT_VERDICT_MAX_METADATA_BYTES_V1 + 1, maximum: AUDIT_VERDICT_MAX_METADATA_BYTES_V1, }));
     }
 
     #[test]
@@ -3865,18 +3647,9 @@ mod tests {
             .encoded_len_exact()
             .expect("audit verdict exposes an exact canonical length");
         assert_eq!(preflight_audit_verdict_len(&verdict, exact), Ok(exact));
-        assert_eq!(
-            preflight_audit_verdict_len(&verdict, exact.saturating_sub(1)),
-            Err(AuditVerdictValidationError::PayloadTooLarge {
-                found: exact,
-                maximum: exact.saturating_sub(1),
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_audit_verdict_len(&verdict, exact.saturating_sub(1)), Err(AuditVerdictValidationError::PayloadTooLarge { found: exact, maximum: exact.saturating_sub(1), }));
         let encoded = norito::to_bytes(&verdict).expect("encode bounded verdict");
-        assert_eq!(
-            decode_audit_verdict_v1(&encoded).expect("decode bounded canonical verdict"),
-            verdict
-        );
+        sorafs_por_exact_check!(eq => decode_audit_verdict_v1(&encoded).expect("decode bounded canonical verdict"), verdict);
 
         let mut allocation_bomb = verdict_fixture();
         allocation_bomb.auditor_signatures.push(AdvertSignature {
@@ -3904,52 +3677,20 @@ mod tests {
         let owned = AuditVerdictSigningPayloadV1::from(&verdict);
         let borrowed = AuditVerdictSigningPayloadViewV1::from(&verdict);
 
-        assert_eq!(
-            <AuditVerdictSigningPayloadViewV1<'_> as norito::core::NoritoSerialize>::schema_hash(),
-            AuditVerdictSigningPayloadV1::schema_hash()
-        );
-        assert_eq!(
-            norito::to_bytes(&borrowed).expect("encode borrowed verdict signing payload"),
-            norito::to_bytes(&owned).expect("encode historical owned verdict signing payload")
-        );
-        assert_eq!(
-            verdict
-                .signature_payload_bytes()
-                .expect("encode verdict signing payload"),
-            norito::to_bytes(&owned).expect("encode historical verdict signing payload")
-        );
+        sorafs_por_exact_check!(eq => <AuditVerdictSigningPayloadViewV1<'_> as norito::core::NoritoSerialize>::schema_hash(), AuditVerdictSigningPayloadV1::schema_hash());
+        sorafs_por_exact_check!(eq => norito::to_bytes(&borrowed).expect("encode borrowed verdict signing payload"), norito::to_bytes(&owned).expect("encode historical owned verdict signing payload"));
+        sorafs_por_exact_check!(eq => verdict .signature_payload_bytes() .expect("encode verdict signing payload"), norito::to_bytes(&owned).expect("encode historical verdict signing payload"));
 
         for flags in supported_layouts() {
             let owned_bytes = encode_bare_with_flags(&owned, flags);
             let borrowed_bytes = encode_bare_with_flags(&borrowed, flags);
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "borrowed audit-verdict signing bytes changed for flags 0x{flags:02x}"
-            );
+            sorafs_por_exact_check!(eq => borrowed_bytes, owned_bytes, "borrowed audit-verdict signing bytes changed for flags 0x{flags:02x}");
             let _guard = norito::core::DecodeFlagsGuard::enter_with_hint(flags, flags);
-            assert_eq!(
-                borrowed.encoded_len_exact(),
-                owned.encoded_len_exact(),
-                "borrowed audit-verdict signing size changed for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                norito::core::encoded_payload_len(&borrowed)
-                    .expect("borrowed audit verdict length must be countable"),
-                borrowed_bytes.len()
-            );
+            sorafs_por_exact_check!(eq => borrowed.encoded_len_exact(), owned.encoded_len_exact(), "borrowed audit-verdict signing size changed for flags 0x{flags:02x}");
+            sorafs_por_exact_check!(eq => norito::core::encoded_payload_len(&borrowed) .expect("borrowed audit verdict length must be countable"), borrowed_bytes.len());
             let owned_frame = encode_frame_with_flags(&owned, flags);
-            assert_eq!(
-                encode_frame_with_flags(&borrowed, flags),
-                owned_frame,
-                "borrowed audit-verdict canonical frame or layout flags changed for flags 0x{flags:02x}"
-            );
-            assert_eq!(
-                verdict
-                    .signature_payload_bytes()
-                    .expect("encode borrowed verdict signing payload"),
-                owned_frame,
-                "audit-verdict signature frame changed for flags 0x{flags:02x}"
-            );
+            sorafs_por_exact_check!(eq => encode_frame_with_flags(&borrowed, flags), owned_frame, "borrowed audit-verdict canonical frame or layout flags changed for flags 0x{flags:02x}");
+            sorafs_por_exact_check!(eq => verdict .signature_payload_bytes() .expect("encode borrowed verdict signing payload"), owned_frame, "audit-verdict signature frame changed for flags 0x{flags:02x}");
         }
     }
 
@@ -3966,27 +3707,18 @@ mod tests {
         let mut tampered = verdict.clone();
         tampered.outcome = AuditOutcomeV1::Failed;
         tampered.failure_reason = Some("forged failure".to_owned());
-        assert!(matches!(
-            tampered.verify_signatures(),
-            Err(PorSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( tampered.verify_signatures(), Err(PorSignatureVerificationError::Verification { .. }) ));
 
         let mut cross_provider = verdict.clone();
         cross_provider.provider_id[0] ^= 1;
-        assert!(matches!(
-            cross_provider.verify_signatures(),
-            Err(PorSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( cross_provider.verify_signatures(), Err(PorSignatureVerificationError::Verification { .. }) ));
 
         let mut metadata_tamper = verdict.clone();
         metadata_tamper.metadata.push(CapacityMetadataEntry {
             key: "audit.note".to_owned(),
             value: "tampered".to_owned(),
         });
-        assert!(matches!(
-            metadata_tamper.verify_signatures(),
-            Err(PorSignatureVerificationError::Verification { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( metadata_tamper.verify_signatures(), Err(PorSignatureVerificationError::Verification { .. }) ));
     }
 
     #[test]
@@ -3997,10 +3729,7 @@ mod tests {
         verdict
             .auditor_signatures
             .push(verdict.auditor_signatures[0].clone());
-        assert_eq!(
-            verdict.verify_signatures(),
-            Err(PorSignatureVerificationError::DuplicateSigner)
-        );
+        sorafs_por_exact_check!(eq => verdict.verify_signatures(), Err(PorSignatureVerificationError::DuplicateSigner));
     }
 
     #[test]
@@ -4015,15 +3744,7 @@ mod tests {
 
         let mut one_signature = verdict_fixture();
         add_verdict_signature(&mut one_signature, &first);
-        assert_eq!(
-            one_signature.verify_signatures_with_policy(&trusted, 2),
-            Err(
-                PorSignatureVerificationError::InsufficientTrustedAuditorSignatures {
-                    actual: 1,
-                    required: 2,
-                }
-            )
-        );
+        sorafs_por_exact_check!(eq => one_signature.verify_signatures_with_policy(&trusted, 2), Err( PorSignatureVerificationError::InsufficientTrustedAuditorSignatures { actual: 1, required: 2, } ));
 
         let mut threshold_verdict = verdict_fixture();
         add_verdict_signature(&mut threshold_verdict, &first);
@@ -4035,29 +3756,11 @@ mod tests {
         let mut padded = verdict_fixture();
         add_verdict_signature(&mut padded, &first);
         add_verdict_signature(&mut padded, &attacker);
-        assert_eq!(
-            padded.verify_signatures_with_policy(&trusted, 2),
-            Err(PorSignatureVerificationError::UntrustedAuditorSigner)
-        );
+        sorafs_por_exact_check!(eq => padded.verify_signatures_with_policy(&trusted, 2), Err(PorSignatureVerificationError::UntrustedAuditorSigner));
 
-        assert_eq!(
-            threshold_verdict.verify_signatures_with_policy(&[], 1),
-            Err(PorSignatureVerificationError::EmptyTrustedAuditorSet)
-        );
-        assert_eq!(
-            threshold_verdict.verify_signatures_with_policy(&trusted, 3),
-            Err(PorSignatureVerificationError::InvalidAuditorThreshold {
-                threshold: 3,
-                trusted: 2,
-            })
-        );
-        assert_eq!(
-            threshold_verdict.verify_signatures_with_policy(&trusted, 0),
-            Err(PorSignatureVerificationError::InvalidAuditorThreshold {
-                threshold: 0,
-                trusted: 2,
-            })
-        );
+        sorafs_por_exact_check!(eq => threshold_verdict.verify_signatures_with_policy(&[], 1), Err(PorSignatureVerificationError::EmptyTrustedAuditorSet));
+        sorafs_por_exact_check!(eq => threshold_verdict.verify_signatures_with_policy(&trusted, 3), Err(PorSignatureVerificationError::InvalidAuditorThreshold { threshold: 3, trusted: 2, }));
+        sorafs_por_exact_check!(eq => threshold_verdict.verify_signatures_with_policy(&trusted, 0), Err(PorSignatureVerificationError::InvalidAuditorThreshold { threshold: 0, trusted: 2, }));
     }
 
     #[test]
@@ -4079,18 +3782,12 @@ mod tests {
             metadata: Vec::new(),
         };
 
-        assert_eq!(
-            verdict.validate(),
-            Err(AuditVerdictValidationError::InvalidSignature)
-        );
+        sorafs_por_exact_check!(eq => verdict.validate(), Err(AuditVerdictValidationError::InvalidSignature));
 
         verdict.auditor_signatures[0].signature = vec![6; 64];
         verdict.auditor_signatures[0].public_key = vec![0; 32];
 
-        assert_eq!(
-            verdict.validate(),
-            Err(AuditVerdictValidationError::InvalidSignature)
-        );
+        sorafs_por_exact_check!(eq => verdict.validate(), Err(AuditVerdictValidationError::InvalidSignature));
     }
 
     #[test]
@@ -4127,26 +3824,14 @@ mod tests {
 
         let mut noncanonical = opaque.clone();
         noncanonical.push('=');
-        assert!(matches!(
-            PorStatusCursorV1::decode_opaque(&noncanonical),
-            Err(PorStatusCursorCodecError::Base64)
-                | Err(PorStatusCursorCodecError::EncodedLength { .. })
-        ));
-        assert!(matches!(
-            PorStatusCursorV1::decode_opaque(
-                &"A".repeat(POR_STATUS_CURSOR_MAX_ENCODED_BYTES_V1 + 1)
-            ),
-            Err(PorStatusCursorCodecError::EncodedLength { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( PorStatusCursorV1::decode_opaque(&noncanonical), Err(PorStatusCursorCodecError::Base64) | Err(PorStatusCursorCodecError::EncodedLength { .. }) ));
+        sorafs_por_exact_check!(bool => matches!( PorStatusCursorV1::decode_opaque( &"A".repeat(POR_STATUS_CURSOR_MAX_ENCODED_BYTES_V1 + 1) ), Err(PorStatusCursorCodecError::EncodedLength { .. }) ));
 
         let invalid = PorStatusCursorV1 {
             last_epoch_id: 0,
             ..cursor
         };
-        assert_eq!(
-            invalid.validate(),
-            Err(PorStatusCursorValidationError::InvalidEpoch)
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorStatusCursorValidationError::InvalidEpoch));
     }
 
     #[test]
@@ -4193,20 +3878,14 @@ mod tests {
             failure_reason: Some("provider missed deadline".to_owned()),
             verifier_latency_ms: None,
         };
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::MissingRepairTaskId)
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::MissingRepairTaskId));
 
         status.repair_task_id = Some([4; 32]);
         status.validate().expect("canonical failed status");
         status.status = PorChallengeOutcome::Repaired;
         status.responded_at = Some(1_700_000_100);
         status.proof_digest = Some([5; 32]);
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::UnexpectedRepairTaskId)
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::UnexpectedRepairTaskId));
     }
 
     #[test]
@@ -4234,10 +3913,7 @@ mod tests {
 
         status.responded_at = Some(1_700_000_100);
         status.proof_digest = Some([4; 32]);
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::UnexpectedProofMaterial)
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::UnexpectedProofMaterial));
 
         status.status = PorChallengeOutcome::ProofSubmitted;
         status.forced = true;
@@ -4250,10 +3926,7 @@ mod tests {
             .validate()
             .expect("verified status carries proof response material");
         status.proof_digest = None;
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::InconsistentProofMaterial)
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::InconsistentProofMaterial));
 
         status.proof_digest = Some([4; 32]);
         status.status = PorChallengeOutcome::Repaired;
@@ -4292,10 +3965,7 @@ mod tests {
             verifier_latency_ms: Some(1_500),
         };
         let legacy_bytes = norito::to_bytes(&legacy).expect("encode legacy status");
-        assert!(
-            norito::decode_from_bytes::<PorChallengeStatusV1>(&legacy_bytes).is_err(),
-            "the pre-release 16-byte repair task form must not decode"
-        );
+        sorafs_por_exact_check!(bool => norito::decode_from_bytes::<PorChallengeStatusV1>(&legacy_bytes).is_err(), "the pre-release 16-byte repair task form must not decode");
 
         let missing = MissingRepairTaskFieldStatusV1 {
             version: POR_CHALLENGE_STATUS_VERSION_V1,
@@ -4314,10 +3984,7 @@ mod tests {
             verifier_latency_ms: Some(1_500),
         };
         let missing_bytes = norito::to_bytes(&missing).expect("encode missing-field status");
-        assert!(
-            norito::decode_from_bytes::<PorChallengeStatusV1>(&missing_bytes).is_err(),
-            "a status that omits the canonical repair-task field must not decode"
-        );
+        sorafs_por_exact_check!(bool => norito::decode_from_bytes::<PorChallengeStatusV1>(&missing_bytes).is_err(), "a status that omits the canonical repair-task field must not decode");
     }
 
     #[test]
@@ -4369,50 +4036,22 @@ mod tests {
         let exact = status
             .encoded_len_exact()
             .expect("status exposes exact canonical length");
-        assert_eq!(
-            preflight_por_challenge_status_len(&status, exact),
-            Ok(exact)
-        );
-        assert_eq!(
-            preflight_por_challenge_status_len(&status, exact - 1),
-            Err(PorChallengeStatusValidationError::PayloadTooLarge {
-                found: exact,
-                maximum: exact - 1,
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_por_challenge_status_len(&status, exact), Ok(exact));
+        sorafs_por_exact_check!(eq => preflight_por_challenge_status_len(&status, exact - 1), Err(PorChallengeStatusValidationError::PayloadTooLarge { found: exact, maximum: exact - 1, }));
         let encoded = norito::to_bytes(&status).expect("encode bounded status");
-        assert_eq!(
-            decode_por_challenge_status_v1(&encoded).expect("bounded status decoder"),
-            status
-        );
-        assert!(
-            decode_por_challenge_status_v1(&vec![
-                0;
-                POR_CHALLENGE_STATUS_MAX_CANONICAL_BYTES_V1 + 1
-            ])
-            .is_err()
-        );
+        sorafs_por_exact_check!(eq => decode_por_challenge_status_v1(&encoded).expect("bounded status decoder"), status);
+        sorafs_por_exact_check!(bool => decode_por_challenge_status_v1(&vec![ 0; POR_CHALLENGE_STATUS_MAX_CANONICAL_BYTES_V1 + 1 ]) .is_err());
 
         status
             .failure_reason
             .as_mut()
             .expect("failure reason")
             .push('x');
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::InvalidFailureReason)
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::InvalidFailureReason));
 
         status.failure_reason = Some("failure".to_owned());
         status.sample_count += 1;
-        assert_eq!(
-            status.validate(),
-            Err(PorChallengeStatusValidationError::TooManySamples {
-                found: u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1 + 1)
-                    .expect("sample ceiling plus one fits u16"),
-                maximum: POR_CHALLENGE_MAX_SAMPLES_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => status.validate(), Err(PorChallengeStatusValidationError::TooManySamples { found: u16::try_from(POR_CHALLENGE_MAX_SAMPLES_V1 + 1) .expect("sample ceiling plus one fits u16"), maximum: POR_CHALLENGE_MAX_SAMPLES_V1, }));
     }
 
     #[test]
@@ -4436,30 +4075,14 @@ mod tests {
         };
         let exact_page = vec![status.clone(); POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1];
         let exact_bytes = norito::to_bytes(&exact_page).expect("encode exact status page");
-        assert_eq!(
-            decode_por_challenge_status_page_v1(
-                &exact_bytes,
-                POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1,
-            )
-            .expect("protocol-maximum status page"),
-            exact_page
-        );
+        sorafs_por_exact_check!(eq => decode_por_challenge_status_page_v1( &exact_bytes, POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1, ) .expect("protocol-maximum status page"), exact_page);
 
         let oversized_page =
             vec![status; POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1.saturating_add(1)];
         let oversized_bytes =
             norito::to_bytes(&oversized_page).expect("encode oversized status page");
-        assert!(
-            decode_por_challenge_status_page_v1(
-                &oversized_bytes,
-                POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1,
-            )
-            .is_err()
-        );
-        assert!(
-            decode_por_challenge_status_page_v1(&[], POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1 + 1,)
-                .is_err()
-        );
+        sorafs_por_exact_check!(bool => decode_por_challenge_status_page_v1( &oversized_bytes, POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1, ) .is_err());
+        sorafs_por_exact_check!(bool => decode_por_challenge_status_page_v1(&[], POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1 + 1,) .is_err());
     }
 
     #[test]
@@ -4468,18 +4091,12 @@ mod tests {
             year: 1999,
             week: 1,
         };
-        assert!(matches!(
-            invalid_year.validate(),
-            Err(PorReportIsoWeekValidationError::InvalidYear { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid_year.validate(), Err(PorReportIsoWeekValidationError::InvalidYear { .. }) ));
         let invalid_week = PorReportIsoWeek {
             year: 2025,
             week: 0,
         };
-        assert!(matches!(
-            invalid_week.validate(),
-            Err(PorReportIsoWeekValidationError::InvalidWeek { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid_week.validate(), Err(PorReportIsoWeekValidationError::InvalidWeek { .. }) ));
         let valid = PorReportIsoWeek {
             year: 2025,
             week: 12,
@@ -4507,16 +4124,10 @@ mod tests {
         assert!(summary.validate().is_ok());
 
         summary.success_rate_bps = 10_001;
-        assert!(matches!(
-            summary.validate(),
-            Err(PorProviderSummaryValidationError::InvalidSuccessRateBps { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( summary.validate(), Err(PorProviderSummaryValidationError::InvalidSuccessRateBps { .. }) ));
 
         summary.success_rate_bps = 9_001;
-        assert!(matches!(
-            summary.validate(),
-            Err(PorProviderSummaryValidationError::InconsistentSuccessRateBps { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( summary.validate(), Err(PorProviderSummaryValidationError::InconsistentSuccessRateBps { .. }) ));
     }
 
     #[test]
@@ -4590,31 +4201,19 @@ mod tests {
 
         let mut invalid = report.clone();
         invalid.providers_missing_vrf.reverse();
-        assert!(matches!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedMissingVrfProviders { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err(PorWeeklyReportValidationError::UnsortedMissingVrfProviders { .. }) ));
 
         let mut invalid = report.clone();
         invalid.providers_missing_vrf[1] = invalid.providers_missing_vrf[0];
-        assert!(matches!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedMissingVrfProviders { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err(PorWeeklyReportValidationError::UnsortedMissingVrfProviders { .. }) ));
 
         let mut invalid = report.clone();
         invalid.top_offenders.reverse();
-        assert!(matches!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedTopOffenders { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err(PorWeeklyReportValidationError::UnsortedTopOffenders { .. }) ));
 
         let mut invalid = report.clone();
         invalid.top_offenders[1].provider_id = invalid.top_offenders[0].provider_id;
-        assert!(matches!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::DuplicateTopOffender { .. })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err(PorWeeklyReportValidationError::DuplicateTopOffender { .. }) ));
 
         let slashing_event = |decided_at| PorSlashingEventV1 {
             provider_id: [1; 32],
@@ -4625,31 +4224,19 @@ mod tests {
         };
         let mut invalid = report.clone();
         invalid.slashing_events = vec![slashing_event(2), slashing_event(1)];
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 })
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 }));
 
         let mut invalid = report.clone();
         invalid.slashing_events = vec![slashing_event(1), slashing_event(1)];
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 })
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorWeeklyReportValidationError::UnsortedOrDuplicateSlashingEvent { index: 1 }));
 
         let mut invalid = report.clone();
         invalid.p95_latency_ms = Some(799);
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::InvalidLatencyOrder)
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorWeeklyReportValidationError::InvalidLatencyOrder));
 
         let mut invalid = report.clone();
         invalid.repairs_completed = invalid.repairs_enqueued + 1;
-        assert_eq!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::InvalidRepairTotals)
-        );
+        sorafs_por_exact_check!(eq => invalid.validate(), Err(PorWeeklyReportValidationError::InvalidRepairTotals));
 
         let mut invalid = report;
         invalid.top_offenders = (1_u8..=11)
@@ -4668,10 +4255,7 @@ mod tests {
                 ticket_id: None,
             })
             .collect();
-        assert!(matches!(
-            invalid.validate(),
-            Err(PorWeeklyReportValidationError::TooManyTopOffenders { count: 11 })
-        ));
+        sorafs_por_exact_check!(bool => matches!( invalid.validate(), Err(PorWeeklyReportValidationError::TooManyTopOffenders { count: 11 }) ));
     }
 
     #[test]
@@ -4691,20 +4275,11 @@ mod tests {
         assert!(report.validate().is_ok());
 
         report.providers_missing_vrf.push([0xFF; 32]);
-        assert_eq!(
-            report.validate(),
-            Err(PorWeeklyReportValidationError::TooManyMissingVrfProviders {
-                found: POR_WEEKLY_REPORT_MAX_MISSING_VRF_PROVIDERS_V1 + 1,
-                maximum: POR_WEEKLY_REPORT_MAX_MISSING_VRF_PROVIDERS_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => report.validate(), Err(PorWeeklyReportValidationError::TooManyMissingVrfProviders { found: POR_WEEKLY_REPORT_MAX_MISSING_VRF_PROVIDERS_V1 + 1, maximum: POR_WEEKLY_REPORT_MAX_MISSING_VRF_PROVIDERS_V1, }));
 
         let mut notes_too_long = canonical_weekly_report();
         notes_too_long.notes = Some("x".repeat(POR_WEEKLY_REPORT_NOTES_MAX_BYTES_V1 + 1));
-        assert_eq!(
-            notes_too_long.validate(),
-            Err(PorWeeklyReportValidationError::InvalidNotes)
-        );
+        sorafs_por_exact_check!(eq => notes_too_long.validate(), Err(PorWeeklyReportValidationError::InvalidNotes));
     }
 
     #[test]
@@ -4732,13 +4307,7 @@ mod tests {
         report
             .slashing_events
             .push(report.slashing_events[0].clone());
-        assert_eq!(
-            report.validate(),
-            Err(PorWeeklyReportValidationError::TooManySlashingEvents {
-                found: POR_WEEKLY_REPORT_MAX_SLASHING_EVENTS_V1 + 1,
-                maximum: POR_WEEKLY_REPORT_MAX_SLASHING_EVENTS_V1,
-            })
-        );
+        sorafs_por_exact_check!(eq => report.validate(), Err(PorWeeklyReportValidationError::TooManySlashingEvents { found: POR_WEEKLY_REPORT_MAX_SLASHING_EVENTS_V1 + 1, maximum: POR_WEEKLY_REPORT_MAX_SLASHING_EVENTS_V1, }));
     }
 
     #[test]
@@ -4747,10 +4316,7 @@ mod tests {
         summary.ticket_id = Some("t".repeat(POR_WEEKLY_REPORT_IDENTIFIER_MAX_BYTES_V1));
         assert!(summary.validate().is_ok());
         summary.ticket_id = Some("t".repeat(POR_WEEKLY_REPORT_IDENTIFIER_MAX_BYTES_V1 + 1));
-        assert_eq!(
-            summary.validate(),
-            Err(PorProviderSummaryValidationError::InvalidTicketId)
-        );
+        sorafs_por_exact_check!(eq => summary.validate(), Err(PorProviderSummaryValidationError::InvalidTicketId));
 
         let mut event = PorSlashingEventV1 {
             provider_id: [1; 32],
@@ -4761,21 +4327,12 @@ mod tests {
         };
         assert!(event.validate().is_ok());
         event.verdict_cid = "v".repeat(POR_WEEKLY_REPORT_IDENTIFIER_MAX_BYTES_V1 + 1);
-        assert_eq!(
-            event.validate(),
-            Err(PorSlashingEventValidationError::InvalidVerdictCid)
-        );
+        sorafs_por_exact_check!(eq => event.validate(), Err(PorSlashingEventValidationError::InvalidVerdictCid));
 
         summary.ticket_id = Some("ticket\nid".to_owned());
-        assert_eq!(
-            summary.validate(),
-            Err(PorProviderSummaryValidationError::InvalidTicketId)
-        );
+        sorafs_por_exact_check!(eq => summary.validate(), Err(PorProviderSummaryValidationError::InvalidTicketId));
         event.verdict_cid = "verdict\ncid".to_owned();
-        assert_eq!(
-            event.validate(),
-            Err(PorSlashingEventValidationError::InvalidVerdictCid)
-        );
+        sorafs_por_exact_check!(eq => event.validate(), Err(PorSlashingEventValidationError::InvalidVerdictCid));
     }
 
     #[test]
@@ -4785,18 +4342,9 @@ mod tests {
             .encoded_len_exact()
             .expect("weekly report exposes an exact canonical length");
         assert_eq!(preflight_por_weekly_report_len(&report, exact), Ok(exact));
-        assert_eq!(
-            preflight_por_weekly_report_len(&report, exact.saturating_sub(1)),
-            Err(PorWeeklyReportValidationError::PayloadTooLarge {
-                found: exact,
-                maximum: exact.saturating_sub(1),
-            })
-        );
+        sorafs_por_exact_check!(eq => preflight_por_weekly_report_len(&report, exact.saturating_sub(1)), Err(PorWeeklyReportValidationError::PayloadTooLarge { found: exact, maximum: exact.saturating_sub(1), }));
         let encoded = norito::to_bytes(&report).expect("encode bounded weekly report");
-        assert_eq!(
-            decode_por_weekly_report_v1(&encoded).expect("decode bounded canonical weekly report"),
-            report
-        );
+        sorafs_por_exact_check!(eq => decode_por_weekly_report_v1(&encoded).expect("decode bounded canonical weekly report"), report);
     }
 
     #[test]
@@ -4815,10 +4363,7 @@ mod tests {
             pending_repairs: 0,
             ticket_id: None,
         };
-        assert_eq!(
-            summary.validate(),
-            Err(PorProviderSummaryValidationError::InconsistentCounts)
-        );
+        sorafs_por_exact_check!(eq => summary.validate(), Err(PorProviderSummaryValidationError::InconsistentCounts));
     }
 
     #[test]
@@ -4841,10 +4386,7 @@ mod tests {
 
         let mut impossible = failed_forced;
         impossible.forced = 2;
-        assert_eq!(
-            impossible.validate(),
-            Err(PorProviderSummaryValidationError::InconsistentCounts)
-        );
+        sorafs_por_exact_check!(eq => impossible.validate(), Err(PorProviderSummaryValidationError::InconsistentCounts));
     }
 
     #[test]

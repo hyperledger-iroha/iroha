@@ -1607,7 +1607,9 @@ impl<'tx> AcceptedTransaction<'tx> {
             TransactionSignatureError::AuthorityKeyMismatch
             | TransactionSignatureError::CryptoError(_) => SignatureRejectionCode::InvalidSignature,
             TransactionSignatureError::InvalidFeePaymentIntent(_)
-            | TransactionSignatureError::MissingTimeToLive => {
+            | TransactionSignatureError::MissingTimeToLive
+            | TransactionSignatureError::GenesisDomainNotAllowed
+            | TransactionSignatureError::GenesisDomainRequired => {
                 SignatureRejectionCode::MalformedSignature
             }
             TransactionSignatureError::UnexpectedMultisigSignatures
@@ -2251,7 +2253,7 @@ impl<'tx> AcceptedTransaction<'tx> {
 
     /// Consume the accepted transaction and return its wrapped entrypoint.
     #[must_use]
-    pub(crate) fn into_entrypoint(self) -> TransactionEntrypoint {
+    pub fn into_entrypoint(self) -> TransactionEntrypoint {
         self.entrypoint.into_owned()
     }
 
@@ -5423,6 +5425,16 @@ pub mod tests {
         state::{State, StateBlock, StateReadOnly, World},
     };
 
+    // Keep each unchanged assertion payload as one declarative test-case row.
+    macro_rules! tx_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+    }
+
     fn checked_signature_of<T: norito::codec::Encode>(
         private_key: &PrivateKey,
         payload: &T,
@@ -5451,17 +5463,9 @@ pub mod tests {
 
     #[test]
     fn tx_fixture_key_generation_preserves_algorithms() {
-        assert_eq!(
-            checked_random_tx_keypair().public_key().algorithm(),
-            Algorithm::default()
-        );
+        tx_check!(eq => checked_random_tx_keypair().public_key().algorithm(), Algorithm::default());
         for algorithm in [Algorithm::Ed25519, Algorithm::Secp256k1] {
-            assert_eq!(
-                checked_random_tx_keypair_with_algorithm(algorithm)
-                    .public_key()
-                    .algorithm(),
-                algorithm
-            );
+            tx_check!(eq => checked_random_tx_keypair_with_algorithm(algorithm) .public_key() .algorithm(), algorithm);
         }
     }
 
@@ -5543,10 +5547,7 @@ pub mod tests {
                 .expect_err("UAID routing must require a dataspace binding");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(
-                    msg.contains("not bound to dataspace"),
-                    "expected missing binding rejection message, got {msg}"
-                );
+                tx_check!(bool => msg.contains("not bound to dataspace"), "expected missing binding rejection message, got {msg}");
             }
             other => panic!("expected NotPermitted rejection, got {other:?}"),
         }
@@ -5633,10 +5634,7 @@ pub mod tests {
                 .expect_err("inactive target manifest must be rejected");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(
-                    msg.contains("not active"),
-                    "expected inactive-manifest rejection message, got {msg}"
-                );
+                tx_check!(bool => msg.contains("not active"), "expected inactive-manifest rejection message, got {msg}");
             }
             other => panic!("expected NotPermitted rejection, got {other:?}"),
         }
@@ -5727,16 +5725,7 @@ pub mod tests {
         )));
 
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
-        assert!(matches!(
-            AcceptedTransaction::validate_genesis_with_now(
-                &tx,
-                Duration::from_secs(1),
-                &GENESIS_ACCOUNT.id,
-                &crypto_cfg,
-                now,
-            ),
-            Err(AcceptTransactionFail::SignatureVerification(_))
-        ));
+        tx_check!(bool => matches!( AcceptedTransaction::validate_genesis_with_now( &tx, Duration::from_secs(1), &GENESIS_ACCOUNT.id, &crypto_cfg, now, ), Err(AcceptTransactionFail::SignatureVerification(_)) ));
     }
 
     #[test]
@@ -5765,33 +5754,8 @@ pub mod tests {
         .sign(&GENESIS_ACCOUNT.key);
         let crypto_cfg = iroha_config::parameters::actual::Crypto::default();
 
-        assert!(matches!(
-            AcceptedTransaction::validate_genesis_with_now(
-                &runtime,
-                Duration::from_secs(1),
-                &GENESIS_ACCOUNT.id,
-                &crypto_cfg,
-                now,
-            ),
-            Err(AcceptTransactionFail::TransactionDomainMismatch(Mismatch {
-                expected: TransactionDomain::Genesis,
-                actual: TransactionDomain::Network(actual),
-            })) if actual == network_id
-        ));
-        assert!(matches!(
-            AcceptedTransaction::validate_with_now(
-                &genesis,
-                &network_id,
-                Duration::from_secs(1),
-                TransactionParameters::default(),
-                &crypto_cfg,
-                now,
-            ),
-            Err(AcceptTransactionFail::TransactionDomainMismatch(Mismatch {
-                expected: TransactionDomain::Network(expected),
-                actual: TransactionDomain::Genesis,
-            })) if expected == network_id
-        ));
+        tx_check!(bool => matches!( AcceptedTransaction::validate_genesis_with_now( &runtime, Duration::from_secs(1), &GENESIS_ACCOUNT.id, &crypto_cfg, now, ), Err(AcceptTransactionFail::TransactionDomainMismatch(Mismatch { expected: TransactionDomain::Genesis, actual: TransactionDomain::Network(actual), })) if actual == network_id ));
+        tx_check!(bool => matches!( AcceptedTransaction::validate_with_now( &genesis, &network_id, Duration::from_secs(1), TransactionParameters::default(), &crypto_cfg, now, ), Err(AcceptTransactionFail::TransactionDomainMismatch(Mismatch { expected: TransactionDomain::Network(expected), actual: TransactionDomain::Genesis, })) if expected == network_id ));
     }
 
     #[test]
@@ -5827,27 +5791,19 @@ pub mod tests {
 
         match err {
             super::AcceptTransactionFail::TransactionLimit(fail) => {
-                assert!(
-                    fail.reason.contains("Too many signatures"),
-                    "error message should explain the signature cap: {:?}",
-                    fail.reason
-                );
+                tx_check!(bool => fail.reason.contains("Too many signatures"), "error message should explain the signature cap: {:?}", fail.reason);
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
     }
 
-    #[test]
-    fn malformed_multisig_bundle_shapes_have_stable_rejection_code() {
-        for error in [
-            TransactionSignatureError::UnexpectedMultisigSignatures,
-            TransactionSignatureError::NonCanonicalMultisigSignatures,
-        ] {
-            assert_eq!(
-                AcceptedTransaction::signature_rejection_code(&error),
-                SignatureRejectionCode::MalformedSignature,
-            );
-        }
+    mod signature_rejection_tests {
+        //! Verifies stable rejection-code classification for malformed
+        //! signature bundles and transaction-domain metadata.
+
+        use super::*;
+
+        include!("tx/signature_rejection_tests.rs");
     }
 
     #[test]
@@ -5876,15 +5832,8 @@ pub mod tests {
             &crypto_cfg,
         ) {
             Err(AcceptTransactionFail::SignatureVerification(fail)) => {
-                assert_eq!(
-                    fail.code(),
-                    SignatureRejectionCode::MissingSignatures,
-                    "expected multisig missing-signatures code"
-                );
-                assert_eq!(
-                    fail.detail,
-                    "missing multisig signatures for multisig authority"
-                );
+                tx_check!(eq => fail.code(), SignatureRejectionCode::MissingSignatures, "expected multisig missing-signatures code");
+                tx_check!(eq => fail.detail, "missing multisig signatures for multisig authority");
             }
             other => panic!("expected SignatureVerification failure, got {other:?}"),
         }
@@ -6079,10 +6028,7 @@ pub mod tests {
 
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
-                assert!(
-                    reason.contains("multisig"),
-                    "unexpected reject reason: {reason}"
-                );
+                tx_check!(bool => reason.contains("multisig"), "unexpected reject reason: {reason}");
             }
             other => panic!("expected multisig direct-sign reject, got {other:?}"),
         }
@@ -6146,10 +6092,7 @@ pub mod tests {
         state_tx.apply();
         block.commit().expect("commit contract deactivation");
 
-        assert!(
-            code::is_historical_contract_subject(state.view().world(), &contract_subject),
-            "deactivation must retain the canonical subject in the admission-denial index"
-        );
+        tx_check!(bool => code::is_historical_contract_subject(state.view().world(), &contract_subject), "deactivation must retain the canonical subject in the admission-denial index");
     }
 
     #[test]
@@ -6213,10 +6156,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-        assert!(
-            result.is_ok(),
-            "single-key signatories with multisig roles should keep ordinary direct-signing rights: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "single-key signatories with multisig roles should keep ordinary direct-signing rights: {result:?}");
     }
 
     #[test]
@@ -6307,10 +6247,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-        assert!(
-            result.is_ok(),
-            "multisig propose envelope should bypass direct-sign rejection for signatory roles: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "multisig propose envelope should bypass direct-sign rejection for signatory roles: {result:?}");
     }
 
     #[test]
@@ -6430,10 +6367,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-        assert!(
-            result.is_ok(),
-            "lane validator gating should not reject multisig propose envelopes from live signers: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "lane validator gating should not reject multisig propose envelopes from live signers: {result:?}");
     }
 
     #[test]
@@ -6504,10 +6438,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-        assert!(
-            result.is_ok(),
-            "lane validator gating should ignore plain transactions that do not touch governance surfaces: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "lane validator gating should ignore plain transactions that do not touch governance surfaces: {result:?}");
     }
 
     #[test]
@@ -6568,10 +6499,7 @@ pub mod tests {
         let registers_other = Executable::Instructions(
             vec![InstructionBox::from(Register::account(Account::new(other)))].into(),
         );
-        assert!(!executable_self_registers_authority(
-            &registers_other,
-            &authority
-        ));
+        tx_check!(bool => !executable_self_registers_authority( &registers_other, &authority ));
         assert!(!allows_unregistered_authority(&registers_other, &authority));
 
         let registration_is_not_first = Executable::Instructions(
@@ -6581,14 +6509,8 @@ pub mod tests {
             ]
             .into(),
         );
-        assert!(!executable_self_registers_authority(
-            &registration_is_not_first,
-            &authority
-        ));
-        assert!(!allows_unregistered_authority(
-            &registration_is_not_first,
-            &authority
-        ));
+        tx_check!(bool => !executable_self_registers_authority( &registration_is_not_first, &authority ));
+        tx_check!(bool => !allows_unregistered_authority( &registration_is_not_first, &authority ));
     }
 
     #[test]
@@ -6628,10 +6550,7 @@ pub mod tests {
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
         assert!(result.is_ok(), "self-register flow should pass: {result:?}");
-        assert!(
-            block.world.accounts.get(&authority).is_some(),
-            "authority account should be created by the first transaction"
-        );
+        tx_check!(bool => block.world.accounts.get(&authority).is_some(), "authority account should be created by the first transaction");
     }
 
     #[test]
@@ -6671,10 +6590,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-        assert!(
-            result.is_ok(),
-            "duplicate self-register should remain a no-op: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "duplicate self-register should remain a no-op: {result:?}");
     }
 
     #[test]
@@ -6878,11 +6794,7 @@ pub mod tests {
             &crypto_cfg,
         ) {
             Err(AcceptTransactionFail::TransactionLimit(fail)) => {
-                assert!(
-                    fail.reason.contains("Too many signatures"),
-                    "expected signature limit failure, got {:?}",
-                    fail.reason
-                );
+                tx_check!(bool => fail.reason.contains("Too many signatures"), "expected signature limit failure, got {:?}", fail.reason);
             }
             other => panic!("expected signature limit rejection, got {other:?}"),
         }
@@ -6990,12 +6902,7 @@ pub mod tests {
         assert_eq!(prepared.signed_hash, signed.hash());
         assert_eq!(prepared.entrypoint_hash, signed.hash_as_entrypoint());
         assert_eq!(prepared.encoded_len, expected_len);
-        assert!(
-            prepared
-                .signed_bytes
-                .as_ref()
-                .is_some_and(|bytes| Arc::ptr_eq(bytes, &signed_bytes))
-        );
+        tx_check!(bool => prepared .signed_bytes .as_ref() .is_some_and(|bytes| Arc::ptr_eq(bytes, &signed_bytes)));
         assert_eq!(accepted.clone().encoded_len(), expected_len);
         let cloned_bytes = accepted
             .clone()
@@ -7028,9 +6935,7 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "secp256k1-fast-path".into())])
         .sign(secp_keypair.private_key());
 
-        assert!(!AcceptedTransaction::has_single_ed25519_signature(
-            &secp_signed
-        ));
+        tx_check!(bool => !AcceptedTransaction::has_single_ed25519_signature( &secp_signed ));
         assert!(AcceptedTransaction::parsed_single_ed25519_key(&secp_signed).is_none());
 
         let mut short_signature_tx = signed.clone();
@@ -7039,9 +6944,7 @@ pub mod tests {
             iroha_crypto::SignatureOf::from_signature(short_signature),
         ));
 
-        assert!(!AcceptedTransaction::has_single_ed25519_signature(
-            &short_signature_tx
-        ));
+        tx_check!(bool => !AcceptedTransaction::has_single_ed25519_signature( &short_signature_tx ));
         assert!(AcceptedTransaction::parsed_single_ed25519_key(&short_signature_tx).is_none());
     }
 
@@ -7056,10 +6959,7 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "borrowed-hash".into())])
         .sign(keypair.private_key());
 
-        assert_eq!(
-            AcceptedTransaction::external_entrypoint_hash_from_signed(&signed),
-            signed.hash_as_entrypoint()
-        );
+        tx_check!(eq => AcceptedTransaction::external_entrypoint_hash_from_signed(&signed), signed.hash_as_entrypoint());
     }
 
     #[test]
@@ -7075,20 +6975,13 @@ pub mod tests {
         let signed_bytes =
             norito::encode_canonical(&signed).expect("signed transaction encodes canonically");
 
-        assert_eq!(
-            AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&signed_bytes)
-                .expect("signed frame hashes"),
-            signed.hash_as_entrypoint()
-        );
+        tx_check!(eq => AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&signed_bytes) .expect("signed frame hashes"), signed.hash_as_entrypoint());
 
         let mut corrupted = signed_bytes.clone();
         let payload_start = norito::core::Header::SIZE
             + AcceptedTransaction::framed_padding_for::<SignedTransaction>();
         corrupted[payload_start] ^= 0x01;
-        assert!(matches!(
-            AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&corrupted),
-            Err(norito::core::Error::ChecksumMismatch)
-        ));
+        tx_check!(bool => matches!( AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&corrupted), Err(norito::core::Error::ChecksumMismatch) ));
 
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -7099,10 +6992,7 @@ pub mod tests {
         assert_ne!(alternate, signed_bytes);
         norito::decode_from_bytes::<SignedTransaction>(&alternate)
             .expect("ordinary Norito accepts its advertised layout");
-        assert!(matches!(
-            AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&alternate),
-            Err(norito::core::Error::NonCanonicalEncoding)
-        ));
+        tx_check!(bool => matches!( AcceptedTransaction::external_entrypoint_hash_from_signed_frame(&alternate), Err(norito::core::Error::NonCanonicalEncoding) ));
     }
 
     #[test]
@@ -7176,10 +7066,7 @@ pub mod tests {
 
         let cached = accepted.signed_bytes().expect("canonical bytes cached");
         assert!(Arc::ptr_eq(&cached, &signed_bytes));
-        assert_eq!(
-            accepted.entrypoint_bytes().as_slice(),
-            expected_entrypoint_bytes.as_slice()
-        );
+        tx_check!(eq => accepted.entrypoint_bytes().as_slice(), expected_entrypoint_bytes.as_slice());
     }
 
     #[test]
@@ -7208,24 +7095,8 @@ pub mod tests {
         assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
         assert_eq!(decoded.encoded_len(), expected_len);
         assert_eq!(decoded.prepared.encoded_len, expected_len);
-        assert_eq!(
-            decoded
-                .prepared
-                .signed_bytes
-                .as_ref()
-                .expect("canonical signed bytes are seeded from ingress")
-                .as_slice(),
-            norito::encode_canonical(&signed).unwrap().as_slice()
-        );
-        assert_eq!(
-            decoded
-                .prepared
-                .entrypoint_bytes
-                .as_ref()
-                .expect("canonical entrypoint bytes are seeded from ingress")
-                .as_slice(),
-            expected_entrypoint_bytes.as_slice()
-        );
+        tx_check!(eq => decoded .prepared .signed_bytes .as_ref() .expect("canonical signed bytes are seeded from ingress") .as_slice(), norito::encode_canonical(&signed).unwrap().as_slice());
+        tx_check!(eq => decoded .prepared .entrypoint_bytes .as_ref() .expect("canonical entrypoint bytes are seeded from ingress") .as_slice(), expected_entrypoint_bytes.as_slice());
         assert_eq!(decoded.prepared.payload_hash, HashOf::new(signed.payload()));
         assert!(decoded.prepared.single_ed25519_key.is_some());
 
@@ -7238,10 +7109,7 @@ pub mod tests {
         assert_eq!(accepted.hash(), signed.hash());
         assert_eq!(accepted.hash_as_entrypoint(), signed.hash_as_entrypoint());
         assert_eq!(accepted.encoded_len(), expected_len);
-        assert_eq!(
-            accepted.entrypoint_bytes().as_slice(),
-            expected_entrypoint_bytes.as_slice()
-        );
+        tx_check!(eq => accepted.entrypoint_bytes().as_slice(), expected_entrypoint_bytes.as_slice());
         assert_eq!(accepted.payload_hash(), Some(HashOf::new(signed.payload())));
         assert!(accepted.single_ed25519_key().is_some());
     }
@@ -7263,10 +7131,7 @@ pub mod tests {
         )])
         .sign(keypair.private_key());
         let actual_payload_len = norito::codec::Encode::encode(&signed).len();
-        assert!(
-            norito::core::NoritoSerialize::encoded_len_exact(&signed).is_none(),
-            "adaptive confidential payload must not advertise an exact encoded length"
-        );
+        tx_check!(bool => norito::core::NoritoSerialize::encoded_len_exact(&signed).is_none(), "adaptive confidential payload must not advertise an exact encoded length");
         let canonical_len = norito::to_bytes(&signed)
             .expect("signed transaction encodes")
             .len();
@@ -7274,31 +7139,19 @@ pub mod tests {
             <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
 
         assert_eq!(versioned.len().saturating_sub(1), actual_payload_len);
-        assert_eq!(
-            AcceptedTransaction::signed_encoded_len(&signed),
-            canonical_len
-        );
+        tx_check!(eq => AcceptedTransaction::signed_encoded_len(&signed), canonical_len);
 
         let decoded = DecodedVersionedSignedTransaction::decode_versioned(&versioned)
             .expect("versioned signed transaction decodes");
 
         assert_eq!(decoded.signed(), &signed);
-        assert_eq!(
-            AcceptedTransaction::external_entrypoint_hash_from_signed(&signed),
-            signed.hash_as_entrypoint()
-        );
+        tx_check!(eq => AcceptedTransaction::external_entrypoint_hash_from_signed(&signed), signed.hash_as_entrypoint());
         assert_eq!(decoded.hash(), signed.hash());
         assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
         assert_eq!(decoded.encoded_len(), canonical_len);
         assert_eq!(decoded.prepared.encoded_len, canonical_len);
-        assert!(
-            decoded.prepared.signed_bytes.is_some(),
-            "canonical adaptive ingress payload should seed signed bytes"
-        );
-        assert!(
-            decoded.prepared.entrypoint_bytes.is_some(),
-            "canonical adaptive ingress payload should seed entrypoint bytes"
-        );
+        tx_check!(bool => decoded.prepared.signed_bytes.is_some(), "canonical adaptive ingress payload should seed signed bytes");
+        tx_check!(bool => decoded.prepared.entrypoint_bytes.is_some(), "canonical adaptive ingress payload should seed entrypoint bytes");
     }
 
     #[test]
@@ -7369,10 +7222,7 @@ pub mod tests {
             match error {
                 AcceptTransactionFail::SignatureVerification(failure) => {
                     assert_eq!(failure.code(), SignatureRejectionCode::MalformedSignature);
-                    assert!(
-                        failure.detail.contains("fee_sponsor"),
-                        "{path} returned an unrelated rejection: {failure}"
-                    );
+                    tx_check!(bool => failure.detail.contains("fee_sponsor"), "{path} returned an unrelated rejection: {failure}");
                 }
                 other => panic!("{path} returned an unrelated rejection: {other:?}"),
             }
@@ -7454,21 +7304,9 @@ pub mod tests {
             .expect("signed transaction encodes")
             .len();
 
-        assert_eq!(
-            AcceptedTransaction::framed_encoded_len(&signed),
-            signed_expected_len
-        );
-        assert_eq!(
-            AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone())).encoded_len(),
-            signed_expected_len
-        );
-        assert_eq!(
-            AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
-                TransactionEntrypoint::External(signed)
-            ))
-            .encoded_len(),
-            signed_expected_len
-        );
+        tx_check!(eq => AcceptedTransaction::framed_encoded_len(&signed), signed_expected_len);
+        tx_check!(eq => AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone())).encoded_len(), signed_expected_len);
+        tx_check!(eq => AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned( TransactionEntrypoint::External(signed) )) .encoded_len(), signed_expected_len);
 
         let time_entrypoint = TimeTriggerEntrypoint {
             id: "accepted-entrypoint-len-trigger".parse().unwrap(),
@@ -7479,17 +7317,8 @@ pub mod tests {
             .expect("time entrypoint encodes")
             .len();
 
-        assert_eq!(
-            AcceptedTransaction::framed_encoded_len(&time_entrypoint),
-            time_expected_len
-        );
-        assert_eq!(
-            AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(TransactionEntrypoint::Time(
-                time_entrypoint
-            )))
-            .encoded_len(),
-            time_expected_len
-        );
+        tx_check!(eq => AcceptedTransaction::framed_encoded_len(&time_entrypoint), time_expected_len);
+        tx_check!(eq => AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(TransactionEntrypoint::Time( time_entrypoint ))) .encoded_len(), time_expected_len);
     }
 
     #[test]
@@ -7515,14 +7344,8 @@ pub mod tests {
             .expect("signed transaction encodes")
             .len();
 
-        assert!(
-            norito::NoritoSerialize::encoded_len_exact(&signed).is_some(),
-            "representative signed transaction should have an exact encoded length"
-        );
-        assert_eq!(
-            AcceptedTransaction::signed_encoded_len(&signed),
-            expected_len
-        );
+        tx_check!(bool => norito::NoritoSerialize::encoded_len_exact(&signed).is_some(), "representative signed transaction should have an exact encoded length");
+        tx_check!(eq => AcceptedTransaction::signed_encoded_len(&signed), expected_len);
 
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
         assert_eq!(prepared.encoded_len, expected_len);
@@ -7548,12 +7371,7 @@ pub mod tests {
 
         ensure_metadata_depth_with_prepared(signed.metadata(), 4, Some(&prepared))
             .expect("prepared metadata depth should accept equal max depth");
-        assert_eq!(
-            ensure_metadata_depth_with_prepared(signed.metadata(), 3, Some(&prepared))
-                .expect_err("prepared metadata depth should reject too deep metadata"),
-            ensure_metadata_depth(signed.metadata(), 3)
-                .expect_err("direct metadata depth should reject too deep metadata")
-        );
+        tx_check!(eq => ensure_metadata_depth_with_prepared(signed.metadata(), 3, Some(&prepared)) .expect_err("prepared metadata depth should reject too deep metadata"), ensure_metadata_depth(signed.metadata(), 3) .expect_err("direct metadata depth should reject too deep metadata"));
     }
 
     #[test]
@@ -7582,18 +7400,8 @@ pub mod tests {
         assert_eq!(actual.payload_hash, expected.payload_hash);
         assert_eq!(actual.encoded_len, expected.encoded_len);
         assert!(actual.signed_bytes.is_none());
-        assert_eq!(
-            actual
-                .entrypoint_bytes
-                .as_ref()
-                .expect("gossip metadata keeps canonical entrypoint bytes")
-                .as_slice(),
-            entrypoint_bytes.as_slice()
-        );
-        assert_eq!(
-            actual.single_ed25519_key.is_some(),
-            expected.single_ed25519_key.is_some()
-        );
+        tx_check!(eq => actual .entrypoint_bytes .as_ref() .expect("gossip metadata keeps canonical entrypoint bytes") .as_slice(), entrypoint_bytes.as_slice());
+        tx_check!(eq => actual.single_ed25519_key.is_some(), expected.single_ed25519_key.is_some());
     }
 
     #[test]
@@ -7611,13 +7419,7 @@ pub mod tests {
         prepared.encoded_len = usize::MAX;
         prepared.signed_bytes = Some(Arc::clone(&signed_bytes));
 
-        assert_eq!(
-            AcceptedTransaction::signed_encoded_len_for_limit_with_prepared(
-                &signed,
-                Some(&prepared)
-            ),
-            u64::try_from(signed_bytes.len()).expect("length fits in u64")
-        );
+        tx_check!(eq => AcceptedTransaction::signed_encoded_len_for_limit_with_prepared( &signed, Some(&prepared) ), u64::try_from(signed_bytes.len()).expect("length fits in u64"));
     }
 
     #[test]
@@ -7640,12 +7442,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
-        assert!(matches!(
-            result,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(_)
-            ))
-        ));
+        tx_check!(bool => matches!( result, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(_) )) ));
     }
 
     #[test]
@@ -7690,10 +7487,7 @@ pub mod tests {
             &crypto_cfg,
         )
         .expect_err("system clock should see TTL expired relative to mock timestamp");
-        assert!(matches!(
-            err,
-            AcceptTransactionFail::TransactionExpired { .. }
-        ));
+        tx_check!(bool => matches!( err, AcceptTransactionFail::TransactionExpired { .. } ));
     }
 
     #[test]
@@ -7711,10 +7505,7 @@ pub mod tests {
             "\"time_to_live_ms\":{}",
             iroha_data_model::transaction::DEFAULT_TRANSACTION_TIME_TO_LIVE.as_millis()
         );
-        assert!(
-            encoded.contains(&ttl_field),
-            "fixture must carry the builder's signature-bound TTL: {encoded}"
-        );
+        tx_check!(bool => encoded.contains(&ttl_field), "fixture must carry the builder's signature-bound TTL: {encoded}");
         let malformed_json = encoded.replacen(&ttl_field, "\"time_to_live_ms\":null", 1);
         let malformed: SignedTransaction =
             norito::json::from_str(&malformed_json).expect("decode malformed wire fixture");
@@ -7811,26 +7602,18 @@ pub mod tests {
             1_700_000_000_000,
             governance,
         );
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            repo
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( repo )));
         let reverse = iroha_data_model::isi::repo::ReverseRepoIsi::new(agreement_id.clone());
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            reverse
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( reverse )));
         let margin_call = iroha_data_model::isi::repo::RepoMarginCallIsi::new(agreement_id.clone());
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            margin_call
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( margin_call )));
 
         let exit = iroha_data_model::isi::staking::ExitPublicLaneValidator {
             lane_id: TestLaneId::SINGLE,
             validator: counterparty.clone(),
             release_at_ms: 1_700_000_000_000,
         };
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            exit
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( exit )));
         let request_id = iroha_crypto::Hash::new("unbond");
         let unbond = iroha_data_model::isi::staking::SchedulePublicLaneUnbond {
             lane_id: TestLaneId::SINGLE,
@@ -7840,18 +7623,14 @@ pub mod tests {
             amount: 1u32.into(),
             release_at_ms: 1_700_000_000_000,
         };
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            unbond
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( unbond )));
         let finalize = iroha_data_model::isi::staking::FinalizePublicLaneUnbond {
             lane_id: TestLaneId::SINGLE,
             validator: counterparty.clone(),
             staker: counterparty.clone(),
             request_id,
         };
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            finalize
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( finalize )));
 
         let settlement_id: iroha_data_model::isi::settlement::SettlementId =
             "settlement-1".parse().expect("settlement id");
@@ -7877,9 +7656,7 @@ pub mod tests {
             ),
             iroha_data_model::isi::settlement::SettlementPlan::default(),
         );
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            dvp
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( dvp )));
         let pvp = iroha_data_model::isi::settlement::PvpIsi::new(
             settlement_id,
             iroha_data_model::isi::settlement::SettlementLeg::new(
@@ -7902,16 +7679,12 @@ pub mod tests {
             ),
             iroha_data_model::isi::settlement::SettlementPlan::default(),
         );
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            pvp
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( pvp )));
 
         let trigger_id: iroha_data_model::trigger::TriggerId =
             "nts-trigger".parse().expect("trigger id");
         let execute_trigger = iroha_data_model::isi::ExecuteTrigger::new(trigger_id);
-        assert!(super::is_time_sensitive_instruction(&InstructionBox::from(
-            execute_trigger
-        )));
+        tx_check!(bool => super::is_time_sensitive_instruction(&InstructionBox::from( execute_trigger )));
 
         let log_box = InstructionBox::from(Log::new(Level::INFO, "ok".into()));
         assert!(!super::is_time_sensitive_instruction(&log_box));
@@ -8017,14 +7790,7 @@ pub mod tests {
             }
             other => panic!("expected NetworkTimeUnhealthy, got {other:?}"),
         }
-        assert!(
-            super::enforce_time_sensitive_with_nts(
-                &tx,
-                status,
-                iroha_config::parameters::actual::NtsEnforcementMode::Warn,
-            )
-            .is_ok()
-        );
+        tx_check!(bool => super::enforce_time_sensitive_with_nts( &tx, status, iroha_config::parameters::actual::NtsEnforcementMode::Warn, ) .is_ok());
     }
 
     #[test]
@@ -8060,12 +7826,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
-        assert!(matches!(
-            result,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(_)
-            ))
-        ));
+        tx_check!(bool => matches!( result, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(_) )) ));
     }
 
     #[test]
@@ -8121,10 +7882,7 @@ pub mod tests {
             .expect_err("inconsistent band must be rejected");
         match result {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                assert!(
-                    reason.contains("inconsistent"),
-                    "unexpected error message: {reason}"
-                );
+                tx_check!(bool => reason.contains("inconsistent"), "unexpected error message: {reason}");
             }
             other => panic!("expected Validation::NotPermitted, got {other:?}"),
         }
@@ -8201,10 +7959,7 @@ pub mod tests {
 
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                assert!(
-                    reason.contains("64 bytes"),
-                    "unexpected rejection reason: {reason}"
-                );
+                tx_check!(bool => reason.contains("64 bytes"), "unexpected rejection reason: {reason}");
             }
             other => panic!("expected Validation::NotPermitted, got {other:?}"),
         }
@@ -8244,10 +7999,7 @@ pub mod tests {
 
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                assert!(
-                    reason.contains("signature payload must not be all zero"),
-                    "unexpected rejection reason: {reason}"
-                );
+                tx_check!(bool => reason.contains("signature payload must not be all zero"), "unexpected rejection reason: {reason}");
             }
             other => panic!("expected Validation::NotPermitted, got {other:?}"),
         }
@@ -8308,10 +8060,7 @@ pub mod tests {
 
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                    assert!(
-                        reason.contains("signature is malformed"),
-                        "{label} R produced unexpected rejection reason: {reason}"
-                    );
+                    tx_check!(bool => reason.contains("signature is malformed"), "{label} R produced unexpected rejection reason: {reason}");
                 }
                 other => panic!("expected Validation::NotPermitted for {label} R, got {other:?}"),
             }
@@ -8366,10 +8115,7 @@ pub mod tests {
 
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
-                    assert!(
-                        reason.contains("signature is malformed"),
-                        "{label} ML-DSA signature length produced unexpected rejection reason: {reason}"
-                    );
+                    tx_check!(bool => reason.contains("signature is malformed"), "{label} ML-DSA signature length produced unexpected rejection reason: {reason}");
                 }
                 other => {
                     panic!(
@@ -8415,12 +8161,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let accepted = super::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         let (_hash, res) = block.validate_transaction(accepted, &mut ivm_cache);
-        assert!(matches!(
-            res,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(_)
-            ))
-        ));
+        tx_check!(bool => matches!( res, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(_) )) ));
     }
 
     #[test]
@@ -8546,10 +8287,7 @@ pub mod tests {
     /// Build a minimal program and insert a literal-section padding block so the artifact
     /// reaches `total_len` bytes.
     fn minimal_ivm_program_with_literal_padding(abi_version: u8, total_len: usize) -> Vec<u8> {
-        assert!(
-            total_len >= IVM_METADATA_HEADER_LEN + 4 + 16,
-            "literal padding requires at least one opcode and metadata block"
-        );
+        tx_check!(bool => total_len >= IVM_METADATA_HEADER_LEN + 4 + 16, "literal padding requires at least one opcode and metadata block");
         let mut program = minimal_ivm_program(abi_version);
         let mut code = program.split_off(IVM_METADATA_HEADER_LEN);
         debug_assert_eq!(
@@ -8561,19 +8299,13 @@ pub mod tests {
         let pad_len = total_len
             .checked_sub(IVM_METADATA_HEADER_LEN + code.len())
             .expect("total_len smaller than header + code");
-        assert!(
-            pad_len >= 16,
-            "literal table header consumes 16 bytes; remaining pad must fit that"
-        );
+        tx_check!(bool => pad_len >= 16, "literal table header consumes 16 bytes; remaining pad must fit that");
         let data_and_pad = pad_len - 16;
         let literal_data_len = data_and_pad
             .checked_sub(data_and_pad % 4)
             .expect("literal padding underflow");
         let post_pad = data_and_pad - literal_data_len;
-        assert!(
-            post_pad == (4 - (literal_data_len % 4)) % 4,
-            "requested total_len cannot be represented by a valid literal section"
-        );
+        tx_check!(bool => post_pad == (4 - (literal_data_len % 4)) % 4, "requested total_len cannot be represented by a valid literal section");
         let literal_data_len_u32 = u32::try_from(literal_data_len)
             .expect("literal data length exceeds literal section encoding");
         let post_pad_u32 =
@@ -8586,11 +8318,7 @@ pub mod tests {
         padded.extend_from_slice(&literal_data_len_u32.to_le_bytes());
         padded.resize(padded.len() + literal_data_len + post_pad, 0);
         padded.append(&mut code);
-        assert_eq!(
-            padded.len(),
-            total_len,
-            "padding must reach exact target length"
-        );
+        tx_check!(eq => padded.len(), total_len, "padding must reach exact target length");
         padded
     }
 
@@ -8773,12 +8501,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        assert!(matches!(
-            result,
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                message
-            ))) if message.contains("reserved `contract_manifest`")
-        ));
+        tx_check!(bool => matches!( result, Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted( message ))) if message.contains("reserved `contract_manifest`") ));
     }
 
     #[test]
@@ -8826,15 +8549,7 @@ pub mod tests {
         let mut ivm_cache = IvmCache::new();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
-        assert!(matches!(
-            result,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::IvmAdmission(
-                    iroha_data_model::executor::IvmAdmissionError::ArtifactAbiHashMismatch(info)
-                )
-            )) if info.expected == iroha_crypto::Hash::prehashed(expected)
-                && info.actual == iroha_crypto::Hash::prehashed(actual)
-        ));
+        tx_check!(bool => matches!( result, Err(TransactionRejectionReason::Validation( ValidationFail::IvmAdmission( iroha_data_model::executor::IvmAdmissionError::ArtifactAbiHashMismatch(info) ) )) if info.expected == iroha_crypto::Hash::prehashed(expected) && info.actual == iroha_crypto::Hash::prehashed(actual) ));
     }
 
     #[test]
@@ -9504,10 +9219,7 @@ pub mod tests {
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 let expected = format!("unknown syscall number 0x{syscall:02x}");
-                assert!(
-                    msg.contains(&expected) && msg.contains("abi_version 1"),
-                    "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}"
-                );
+                tx_check!(bool => msg.contains(&expected) && msg.contains("abi_version 1"), "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}");
             }
             other => panic!("Expected UnknownSyscall rejection, got {other:?}"),
         }
@@ -9529,10 +9241,7 @@ pub mod tests {
         let mut block = state.block(header);
 
         let syscall = 0x02_0000;
-        assert!(!ivm::syscalls::is_syscall_allowed(
-            ivm::SyscallPolicy::AbiV1,
-            syscall
-        ));
+        tx_check!(bool => !ivm::syscalls::is_syscall_allowed( ivm::SyscallPolicy::AbiV1, syscall ));
 
         let prog = minimal_ivm_program_with_syscallx(1, syscall);
         let tx = TransactionBuilder::new(
@@ -9549,10 +9258,7 @@ pub mod tests {
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 let expected = format!("unknown syscall number 0x{syscall:02x}");
-                assert!(
-                    msg.contains(&expected) && msg.contains("abi_version 1"),
-                    "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}"
-                );
+                tx_check!(bool => msg.contains(&expected) && msg.contains("abi_version 1"), "expected UnknownSyscall rejection to surface via NotPermitted, got {msg}");
             }
             other => panic!("Expected UnknownSyscall rejection, got {other:?}"),
         }
@@ -9574,10 +9280,7 @@ pub mod tests {
         .sign(keypair.private_key());
         let mut invalid_tx = tx.clone();
         let mut signature_payload = invalid_tx.signature().payload().payload().to_vec();
-        assert!(
-            !signature_payload.is_empty(),
-            "transaction signature payload should never be empty"
-        );
+        tx_check!(bool => !signature_payload.is_empty(), "transaction signature payload should never be empty");
         let flip_index = signature_payload.len() - 1;
         signature_payload[flip_index] ^= 0xFF;
         let forged_signature = iroha_crypto::Signature::try_from_bytes(&signature_payload)
@@ -9729,13 +9432,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
+                tx_check!(bool => limit .reason .contains("missing gas limit in fee payment intent"), "unexpected reason: {}", limit.reason);
             }
             other => panic!("Expected TransactionLimit failure, got {other:?}"),
         }
@@ -9758,12 +9455,7 @@ pub mod tests {
         .try_sign(kp.private_key())
         .expect_err("retired gas-limit metadata must fail before admission");
 
-        assert!(
-            error
-                .to_string()
-                .contains("legacy transaction metadata key `gas_limit`"),
-            "unexpected error: {error}"
-        );
+        tx_check!(bool => error .to_string() .contains("legacy transaction metadata key `gas_limit`"), "unexpected error: {error}");
     }
 
     #[test]
@@ -9799,13 +9491,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
+                tx_check!(bool => limit .reason .contains("missing gas limit in fee payment intent"), "unexpected reason: {}", limit.reason);
             }
             other => panic!("Expected TransactionLimit failure, got {other:?}"),
         }
@@ -9847,13 +9533,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit
-                        .reason
-                        .contains("missing gas limit in fee payment intent"),
-                    "unexpected reason: {}",
-                    limit.reason
-                );
+                tx_check!(bool => limit .reason .contains("missing gas limit in fee payment intent"), "unexpected reason: {}", limit.reason);
             }
             other => panic!("Expected TransactionLimit failure, got {other:?}"),
         }
@@ -9896,11 +9576,7 @@ pub mod tests {
         )
         .expect_err("mixed batch without a signed gas limit must be rejected");
 
-        assert!(matches!(
-            err,
-            AcceptTransactionFail::TransactionLimit(ref limit)
-                if limit.reason.contains("missing gas limit in fee payment intent")
-        ));
+        tx_check!(bool => matches!( err, AcceptTransactionFail::TransactionLimit(ref limit) if limit.reason.contains("missing gas limit in fee payment intent") ));
     }
 
     #[test]
@@ -9923,11 +9599,7 @@ pub mod tests {
         )
         .expect_err("empty executable batch must be rejected");
 
-        assert!(matches!(
-            err,
-            AcceptTransactionFail::TransactionLimit(ref limit)
-                if limit.reason.contains("must not be empty")
-        ));
+        tx_check!(bool => matches!( err, AcceptTransactionFail::TransactionLimit(ref limit) if limit.reason.contains("must not be empty") ));
     }
 
     #[test]
@@ -9971,10 +9643,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("Transaction size"),
-                    "expected max_tx_bytes rejection, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("Transaction size"), "expected max_tx_bytes rejection, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10021,10 +9690,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("attachments expand"),
-                    "expected max_decompressed_bytes rejection, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("attachments expand"), "expected max_decompressed_bytes rejection, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10061,10 +9727,7 @@ pub mod tests {
         forged_hash[0] ^= 0x80;
         forged_envelope_hash.envelope_hash = Some(forged_hash);
 
-        assert!(matches!(
-            ProofAttachmentList::try_from(Vec::new()),
-            Err(iroha_data_model::proof::ProofAttachmentListError::Empty)
-        ));
+        tx_check!(bool => matches!( ProofAttachmentList::try_from(Vec::new()), Err(iroha_data_model::proof::ProofAttachmentListError::Empty) ));
 
         let cases = [
             (
@@ -10138,11 +9801,7 @@ pub mod tests {
 
             match err {
                 AcceptTransactionFail::TransactionLimit(limit) => {
-                    assert!(
-                        limit.reason.contains(expected_reason),
-                        "case {label}: expected reason to contain {expected_reason}, got {}",
-                        limit.reason
-                    );
+                    tx_check!(bool => limit.reason.contains(expected_reason), "case {label}: expected reason to contain {expected_reason}, got {}", limit.reason);
                 }
                 other => panic!("case {label}: expected TransactionLimit failure, got {other:?}"),
             }
@@ -10188,10 +9847,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("expires_at_height"),
-                    "expected expires_at_height failure, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("expires_at_height"), "expected expires_at_height failure, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10236,10 +9892,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("tx_sequence"),
-                    "expected tx_sequence failure, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("tx_sequence"), "expected tx_sequence failure, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10276,11 +9929,7 @@ pub mod tests {
             &crypto_cfg,
             now,
         );
-        assert!(matches!(
-            result,
-            Err(AcceptTransactionFail::SignatureVerification(err))
-                if err.code == SignatureRejectionCode::InvalidSignature
-        ));
+        tx_check!(bool => matches!( result, Err(AcceptTransactionFail::SignatureVerification(err)) if err.code == SignatureRejectionCode::InvalidSignature ));
     }
 
     #[test]
@@ -10312,12 +9961,7 @@ pub mod tests {
             &time_source,
         )
         .expect_err("retired string heartbeat marker must be rejected");
-        assert!(matches!(
-            error,
-            AcceptTransactionFail::TransactionLimit(limit)
-                if limit.reason.contains("sumeragi_heartbeat")
-                    && limit.reason.contains("retired")
-        ));
+        tx_check!(bool => matches!( error, AcceptTransactionFail::TransactionLimit(limit) if limit.reason.contains("sumeragi_heartbeat") && limit.reason.contains("retired") ));
     }
 
     #[test]
@@ -10352,10 +9996,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("sumeragi_heartbeat"),
-                    "expected heartbeat marker rejection, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("sumeragi_heartbeat"), "expected heartbeat marker rejection, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10393,10 +10034,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("sumeragi_heartbeat"),
-                    "expected heartbeat marker rejection, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("sumeragi_heartbeat"), "expected heartbeat marker rejection, got {limit:?}");
             }
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
@@ -10435,10 +10073,7 @@ pub mod tests {
 
         match err {
             AcceptTransactionFail::TransactionLimit(limit) => {
-                assert!(
-                    limit.reason.contains("sumeragi_heartbeat") && limit.reason.contains("retired"),
-                    "expected heartbeat rejection, got {limit:?}"
-                );
+                tx_check!(bool => limit.reason.contains("sumeragi_heartbeat") && limit.reason.contains("retired"), "expected heartbeat rejection, got {limit:?}");
             }
             other => panic!("expected retired heartbeat rejection, got {other:?}"),
         }
@@ -10505,10 +10140,7 @@ pub mod tests {
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                assert!(
-                    msg.contains("expired"),
-                    "expected expiry rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("expired"), "expected expiry rejection, got {msg}");
             }
             other => {
                 panic!("expected Validation::NotPermitted for expired transaction, got {other:?}")
@@ -10578,10 +10210,7 @@ pub mod tests {
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                assert!(
-                    msg.contains("sequence"),
-                    "expected sequence rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("sequence"), "expected sequence rejection, got {msg}");
             }
             other => panic!(
                 "expected Validation::NotPermitted for non-increasing sequence, got {other:?}"
@@ -10989,10 +10618,7 @@ pub mod tests {
                 .iter()
                 .filter(|event| matches!(event, EventBox::Data(_)))
                 .count();
-            assert_eq!(
-                data_events, 0,
-                "failing data trigger must not emit persisted data events"
-            );
+            tx_check!(eq => data_events, 0, "failing data trigger must not emit persisted data events");
             assert_events(
                 &events,
                 format!("data_trigger/aborts_on_execution_error-{snapshot_suffix}"),
@@ -11025,10 +10651,7 @@ pub mod tests {
                 .iter()
                 .filter(|event| matches!(event, EventBox::Data(_)))
                 .count();
-            assert_eq!(
-                data_events, 0,
-                "failing data trigger must not emit persisted data events"
-            );
+            tx_check!(eq => data_events, 0, "failing data trigger must not emit persisted data events");
             assert_events(
                 &events,
                 format!("data_trigger/aborts_on_zero_amount-{snapshot_suffix}"),
@@ -11198,10 +10821,7 @@ pub mod tests {
         .sign(primary_keypair.private_key());
         match enforce_manifest_quorum(lane_alias, &rules, &tx) {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                assert!(
-                    msg.contains("quorum"),
-                    "expected quorum rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("quorum"), "expected quorum rejection, got {msg}");
             }
             other => panic!("expected quorum rejection, got {other:?}"),
         }
@@ -11234,10 +10854,7 @@ pub mod tests {
 
         match super::canonical_manifest_validators("gov", &rules) {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                assert!(
-                    msg.contains("duplicate validators"),
-                    "expected duplicate validator rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("duplicate validators"), "expected duplicate validator rejection, got {msg}");
             }
             other => panic!("expected duplicate validator rejection, got {other:?}"),
         }
@@ -11271,10 +10888,7 @@ pub mod tests {
 
         match enforce_manifest_quorum("gov", &rules, &tx) {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
-                assert!(
-                    msg.contains("duplicate approvers"),
-                    "expected duplicate approver rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("duplicate approvers"), "expected duplicate approver rejection, got {msg}");
             }
             other => panic!("expected duplicate approver rejection, got {other:?}"),
         }
@@ -11315,10 +10929,7 @@ pub mod tests {
             .expect_err("missing governance metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(
-                    msg.contains("gov_contract_address"),
-                    "expected gov_contract_address rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("gov_contract_address"), "expected gov_contract_address rejection, got {msg}");
             }
             other => panic!("expected NotPermitted rejection, got {other:?}"),
         }
@@ -11400,10 +11011,7 @@ pub mod tests {
                 .expect_err("legacy multi-instruction rotation must be rejected");
         match error {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) => {
-                assert!(
-                    message.contains("CommitContractDeployment"),
-                    "unexpected protected rotation rejection: {message}"
-                );
+                tx_check!(bool => message.contains("CommitContractDeployment"), "unexpected protected rotation rejection: {message}");
             }
             other => panic!("expected NotPermitted rejection, got {other:?}"),
         }
@@ -11485,11 +11093,7 @@ pub mod tests {
                 "seiyaku NativeUploadGovernance { view fn inspect() -> int { return 1; } }",
             )
             .expect("compile self-describing contract fixture");
-        assert!(
-            code.len()
-                <= iroha_data_model::isi::smart_contract_code::SMART_CONTRACT_CODE_CHUNK_BYTES,
-            "governance fixture must fit the declared one-chunk upload"
-        );
+        tx_check!(bool => code.len() <= iroha_data_model::isi::smart_contract_code::SMART_CONTRACT_CODE_CHUNK_BYTES, "governance fixture must fit the declared one-chunk upload");
         let code_hash = ivm::contract_code_hash(&code);
         let total_size = u64::try_from(code.len()).expect("contract fixture size fits u64");
         let descriptor = crate::state::SmartContractCodeUploadDescriptor {
@@ -11507,19 +11111,8 @@ pub mod tests {
             },
             Metadata::default()
         );
-        assert!(matches!(
-            missing_upload_metadata,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(message)
-            )) if message.contains("gov_contract_address")
-        ));
-        assert_eq!(
-            block
-                .world
-                .contract_code_upload_progress(&authority, &code_hash),
-            None,
-            "rejected upload must not create resumable staging"
-        );
+        tx_check!(bool => matches!( missing_upload_metadata, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(message) )) if message.contains("gov_contract_address") ));
+        tx_check!(eq => block .world .contract_code_upload_progress(&authority, &code_hash), None, "rejected upload must not create resumable staging");
 
         let accepted_upload = validate_instruction!(
             UploadSmartContractCodeChunk {
@@ -11531,19 +11124,8 @@ pub mod tests {
             },
             governance_metadata.clone()
         );
-        assert!(
-            accepted_upload.is_ok(),
-            "governance metadata should admit upload: {accepted_upload:?}"
-        );
-        assert_eq!(
-            block
-                .world
-                .contract_code_upload_progress(&authority, &code_hash),
-            Some(crate::state::SmartContractCodeUploadProgress {
-                descriptor,
-                received_chunks: 1,
-            })
-        );
+        tx_check!(bool => accepted_upload.is_ok(), "governance metadata should admit upload: {accepted_upload:?}");
+        tx_check!(eq => block .world .contract_code_upload_progress(&authority, &code_hash), Some(crate::state::SmartContractCodeUploadProgress { descriptor, received_chunks: 1, }));
 
         let missing_finalize_metadata = validate_instruction!(
             FinalizeSmartContractCodeUpload {
@@ -11553,22 +11135,8 @@ pub mod tests {
             },
             Metadata::default()
         );
-        assert!(matches!(
-            missing_finalize_metadata,
-            Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(message)
-            )) if message.contains("gov_contract_address")
-        ));
-        assert_eq!(
-            block
-                .world
-                .contract_code_upload_progress(&authority, &code_hash),
-            Some(crate::state::SmartContractCodeUploadProgress {
-                descriptor,
-                received_chunks: 1,
-            }),
-            "rejected finalization must preserve resumable staging"
-        );
+        tx_check!(bool => matches!( missing_finalize_metadata, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(message) )) if message.contains("gov_contract_address") ));
+        tx_check!(eq => block .world .contract_code_upload_progress(&authority, &code_hash), Some(crate::state::SmartContractCodeUploadProgress { descriptor, received_chunks: 1, }), "rejected finalization must preserve resumable staging");
         assert!(block.world.contract_code().get(&code_hash).is_none());
 
         let accepted_finalize = validate_instruction!(
@@ -11579,25 +11147,9 @@ pub mod tests {
             },
             governance_metadata.clone()
         );
-        assert!(
-            accepted_finalize.is_ok(),
-            "governance metadata should admit finalization: {accepted_finalize:?}"
-        );
-        assert_eq!(
-            block
-                .world
-                .contract_code()
-                .get(&code_hash)
-                .map(Vec::as_slice),
-            Some(code.as_slice())
-        );
-        assert_eq!(
-            block
-                .world
-                .contract_code_upload_progress(&authority, &code_hash),
-            None,
-            "successful finalization must clear staging"
-        );
+        tx_check!(bool => accepted_finalize.is_ok(), "governance metadata should admit finalization: {accepted_finalize:?}");
+        tx_check!(eq => block .world .contract_code() .get(&code_hash) .map(Vec::as_slice), Some(code.as_slice()));
+        tx_check!(eq => block .world .contract_code_upload_progress(&authority, &code_hash), None, "successful finalization must clear staging");
 
         let cancelled_hash = Hash::new(b"owner-scoped cleanup");
         let accepted_cancel_stage = validate_instruction!(
@@ -11610,26 +11162,15 @@ pub mod tests {
             },
             governance_metadata
         );
-        assert!(
-            accepted_cancel_stage.is_ok(),
-            "cleanup fixture upload should be staged: {accepted_cancel_stage:?}"
-        );
+        tx_check!(bool => accepted_cancel_stage.is_ok(), "cleanup fixture upload should be staged: {accepted_cancel_stage:?}");
         let accepted_cancel = validate_instruction!(
             iroha_data_model::isi::smart_contract_code::CancelSmartContractCodeUpload {
                 code_hash: cancelled_hash,
             },
             Metadata::default()
         );
-        assert!(
-            accepted_cancel.is_ok(),
-            "owner cleanup must remain outside protected deployment governance: {accepted_cancel:?}"
-        );
-        assert_eq!(
-            block
-                .world
-                .contract_code_upload_progress(&authority, &cancelled_hash),
-            None
-        );
+        tx_check!(bool => accepted_cancel.is_ok(), "owner cleanup must remain outside protected deployment governance: {accepted_cancel:?}");
+        tx_check!(eq => block .world .contract_code_upload_progress(&authority, &cancelled_hash), None);
     }
 
     #[test]
@@ -11693,24 +11234,9 @@ pub mod tests {
             let mut ivm_cache = IvmCache::new();
             let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
 
-            assert!(matches!(
-                result,
-                Err(TransactionRejectionReason::Validation(
-                    ValidationFail::IvmAdmission(
-                        iroha_data_model::executor::IvmAdmissionError::GenericSyscallNotAllowed(
-                            rejected
-                        )
-                    )
-                )) if rejected == syscall
-            ));
-            assert!(
-                block.world.contract_code().iter().next().is_none(),
-                "rejected generic syscall must not register contract bytes"
-            );
-            assert!(
-                block.world.contract_instances().iter().next().is_none(),
-                "rejected generic syscall must not activate a contract instance"
-            );
+            tx_check!(bool => matches!( result, Err(TransactionRejectionReason::Validation( ValidationFail::IvmAdmission( iroha_data_model::executor::IvmAdmissionError::GenericSyscallNotAllowed( rejected ) ) )) if rejected == syscall ));
+            tx_check!(bool => block.world.contract_code().iter().next().is_none(), "rejected generic syscall must not register contract bytes");
+            tx_check!(bool => block.world.contract_instances().iter().next().is_none(), "rejected generic syscall must not activate a contract instance");
         }
     }
 
@@ -11741,10 +11267,7 @@ pub mod tests {
             .expect_err("missing metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(
-                    msg.contains("requires metadata"),
-                    "expected metadata rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("requires metadata"), "expected metadata rejection, got {msg}");
             }
             other => panic!("expected NotPermitted rejection, got {other:?}"),
         }
@@ -11793,10 +11316,7 @@ pub mod tests {
         };
         let engine = LaneComplianceEngine::from_policies(vec![policy], false).expect("engine");
         state.install_lane_compliance_engine(Some(Arc::new(engine)));
-        assert!(
-            state.lane_compliance_engine().is_some(),
-            "lane compliance engine should be installed"
-        );
+        tx_check!(bool => state.lane_compliance_engine().is_some(), "lane compliance engine should be installed");
 
         let tx = TransactionBuilder::new(
             test_network_id(),
@@ -11818,10 +11338,7 @@ pub mod tests {
             .expect_err("compliance denial should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                assert!(
-                    msg.contains("denied account") || msg.contains("lane compliance"),
-                    "expected compliance rejection, got {msg}"
-                );
+                tx_check!(bool => msg.contains("denied account") || msg.contains("lane compliance"), "expected compliance rejection, got {msg}");
             }
             other => panic!("expected compliance rejection, got {other:?}"),
         }
@@ -11894,10 +11411,7 @@ pub mod tests {
         let assignment = single_lane_assignment(&stx.nexus.dataspace_catalog);
 
         let result = super::enforce_lane_policies(&tx, &stx, &assignment);
-        assert!(
-            result.is_ok(),
-            "non-governed manifest validators must not reject contract metadata: {result:?}"
-        );
+        tx_check!(bool => result.is_ok(), "non-governed manifest validators must not reject contract metadata: {result:?}");
     }
 
     #[test]
@@ -12165,12 +11679,7 @@ pub mod tests {
         let (_hash, result) = block.validate_transaction(accepted, &mut ivm_cache);
         match result.expect_err("disabled Nexus must keep autoscale traffic on blocked base lane") {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) => {
-                assert!(
-                    message.contains("governance")
-                        || message.contains("base-governance")
-                        || message.contains("lane"),
-                    "expected blocked base-lane policy rejection, got {message}"
-                );
+                tx_check!(bool => message.contains("governance") || message.contains("base-governance") || message.contains("lane"), "expected blocked base-lane policy rejection, got {message}");
             }
             other => panic!("expected base-lane NotPermitted rejection, got {other:?}"),
         }
@@ -12406,11 +11915,7 @@ pub mod tests {
             })
             .take(2)
             .collect::<Vec<_>>();
-        assert_eq!(
-            entrypoints.len(),
-            2,
-            "fixture should find two transactions routed to the elastic lane"
-        );
+        tx_check!(eq => entrypoints.len(), 2, "fixture should find two transactions routed to the elastic lane");
         let expected_hashes = entrypoints
             .iter()
             .map(TransactionEntrypoint::hash)
@@ -12431,17 +11936,8 @@ pub mod tests {
             .expect("valid lane execution input should execute");
 
         assert_eq!(results.len(), 2);
-        assert_eq!(
-            results
-                .iter()
-                .map(|(index, _, _)| *index)
-                .collect::<Vec<_>>(),
-            vec![2, 0]
-        );
-        assert_eq!(
-            results.iter().map(|(_, hash, _)| *hash).collect::<Vec<_>>(),
-            expected_hashes
-        );
+        tx_check!(eq => results .iter() .map(|(index, _, _)| *index) .collect::<Vec<_>>(), vec![2, 0]);
+        tx_check!(eq => results.iter().map(|(_, hash, _)| *hash).collect::<Vec<_>>(), expected_hashes);
         for (_, _, result) in results {
             result.expect("descriptor-routed lane transaction should pass");
         }
@@ -12484,10 +11980,7 @@ pub mod tests {
             .validate_lane_block_execution_input_with_routing_context(&artifact, &mut ivm_cache)
             .expect_err("forged execution input hashes must be rejected");
 
-        assert_eq!(
-            err,
-            "execution input entrypoint hashes do not match proposal descriptor"
-        );
+        tx_check!(eq => err, "execution input entrypoint hashes do not match proposal descriptor");
     }
 
     #[test]
@@ -12629,10 +12122,7 @@ pub mod tests {
 
         let snapshot = state.lane_privacy_registry.read().clone();
         assert!(!snapshot.is_empty(), "privacy registry should not be empty");
-        assert!(
-            snapshot.lane(TestLaneId::SINGLE).is_some(),
-            "privacy registry should contain lane entry"
-        );
+        tx_check!(bool => snapshot.lane(TestLaneId::SINGLE).is_some(), "privacy registry should contain lane entry");
     }
 
     /// Lightweight end-to-end harness for exercising transaction, trigger, and block flow in tests.

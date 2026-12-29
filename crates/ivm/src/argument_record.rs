@@ -1903,6 +1903,28 @@ mod tests {
         }
     }
 
+    fn argument_field(name: &str, kind: EntrypointValueKindV1) -> EntrypointArgumentFieldV1 {
+        EntrypointArgumentFieldV1 {
+            name: name.to_owned(),
+            ty: argument_type(kind),
+        }
+    }
+
+    fn argument_schema(fields: Vec<EntrypointArgumentFieldV1>) -> EntrypointArgumentSchemaV1 {
+        EntrypointArgumentSchemaV1 { fields }
+    }
+
+    fn single_field_schema(name: &str, ty: EntrypointValueTypeV1) -> EntrypointArgumentSchemaV1 {
+        argument_schema(vec![EntrypointArgumentFieldV1 {
+            name: name.to_owned(),
+            ty,
+        }])
+    }
+
+    fn scalar_schema(name: &str, kind: EntrypointValueKindV1) -> EntrypointArgumentSchemaV1 {
+        single_field_schema(name, argument_type(kind))
+    }
+
     fn list_type(capacity: u8, element: EntrypointValueTypeV1) -> EntrypointValueTypeV1 {
         let mut nodes = Vec::with_capacity(element.nodes.len().saturating_add(1));
         nodes.push(EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 {
@@ -2024,6 +2046,63 @@ mod tests {
             .into_int()
     }
 
+    fn install_precharged(
+        prepared: &PreparedArgumentRecord,
+        precharge_message: &str,
+    ) -> (IVM, u64, u64) {
+        let mut vm = IVM::new(u64::MAX);
+        let record_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
+        let schema_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.schema_bytes());
+        vm.set_register(10, record_ptr);
+        vm.set_register(11, schema_ptr);
+        prepared.precharge_vm(&mut vm).expect(precharge_message);
+        (vm, record_ptr, schema_ptr)
+    }
+
+    fn install_heap_prepared(prepared: &PreparedArgumentRecord) -> (IVM, u64, u64) {
+        let mut vm = IVM::new(u64::MAX);
+        vm.alloc_input_tlv(&vec![0_u8; crate::memory::Memory::INPUT_SIZE as usize])
+            .expect("fill INPUT exactly");
+        let binding_envelope =
+            encode_tlv(PointerType::NoritoBytes, prepared.binding_bytes()).expect("binding TLV");
+        let record_ptr = vm
+            .alloc_host_tlv(&binding_envelope)
+            .expect("spill binding to HEAP");
+        let schema_envelope =
+            encode_tlv(PointerType::NoritoBytes, prepared.schema_bytes()).expect("schema TLV");
+        let schema_ptr = vm
+            .alloc_host_tlv(&schema_envelope)
+            .expect("spill schema to HEAP");
+        vm.set_register(10, record_ptr);
+        vm.set_register(11, schema_ptr);
+        (vm, record_ptr, schema_ptr)
+    }
+
+    fn raw_record_envelopes(
+        schema: &EntrypointArgumentSchemaV1,
+        record: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let record_envelope =
+            encode_tlv(PointerType::NoritoBytes, record).expect("encode record TLV");
+        let schema_envelope = encode_tlv(
+            PointerType::NoritoBytes,
+            &to_bytes(schema).expect("encode schema"),
+        )
+        .expect("encode schema TLV");
+        (record_envelope, schema_envelope)
+    }
+
+    fn prepare_json_record(
+        schema: &EntrypointArgumentSchemaV1,
+        payload: Json,
+        encode_message: &str,
+        prepare_message: &str,
+    ) -> PreparedArgumentRecord {
+        let canonical: Arc<[u8]> =
+            Arc::from(encode_argument_record_from_json(schema, &payload).expect(encode_message));
+        prepare_argument_record_with_gas_limit(schema, canonical, u64::MAX).expect(prepare_message)
+    }
+
     #[test]
     fn argument_record_binding_v1_golden() {
         let canonical_record = hex::decode("000102ff").expect("decode golden record bytes");
@@ -2036,22 +2115,11 @@ mod tests {
     #[test]
     fn complete_record_performs_exactly_one_record_decode() {
         RECORD_DECODE_COUNT.with(|count| count.set(0));
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "count".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "label".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Name),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "bytes".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Blob),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("count", EntrypointValueKindV1::Int),
+            argument_field("label", EntrypointValueKindV1::Name),
+            argument_field("bytes", EntrypointValueKindV1::Blob),
+        ]);
         let payload = Json::from(norito::json!({
             "count": "7",
             "label": "ready",
@@ -2077,18 +2145,10 @@ mod tests {
 
     #[test]
     fn prepared_record_materializes_without_a_second_record_decode() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "count".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "label".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Name),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("count", EntrypointValueKindV1::Int),
+            argument_field("label", EntrypointValueKindV1::Name),
+        ]);
         let payload = Json::from(norito::json!({
             "count": "7",
             "label": "ready",
@@ -2112,14 +2172,8 @@ mod tests {
             "the guest capability must not be the bare record digest"
         );
 
-        let mut vm = IVM::new(u64::MAX);
-        let record_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
-        let schema_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.schema_bytes());
-        vm.set_register(10, record_ptr);
-        vm.set_register(11, schema_ptr);
-        prepared
-            .precharge_vm(&mut vm)
-            .expect("precharge prepared arguments");
+        let (mut vm, record_ptr, _schema_ptr) =
+            install_precharged(&prepared, "precharge prepared arguments");
         prepared
             .decode_gas_quote(&vm, record_ptr)
             .expect("quote prepared arguments");
@@ -2134,19 +2188,13 @@ mod tests {
 
     #[test]
     fn prepared_record_rejects_substituted_record_or_schema() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "count".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(&schema, &Json::from(norito::json!({"count": "7"})))
-                .expect("encode argument record"),
+        let schema = scalar_schema("count", EntrypointValueKindV1::Int);
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({"count": "7"})),
+            "encode argument record",
+            "prepare arguments",
         );
-        let prepared =
-            prepare_argument_record_with_gas_limit(&schema, Arc::clone(&canonical), u64::MAX)
-                .expect("prepare arguments");
         let mut vm = IVM::new(u64::MAX);
         let issued_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
         let substituted_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
@@ -2161,12 +2209,7 @@ mod tests {
             Err(VMError::DecodeError)
         ));
 
-        let other_schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "different".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
+        let other_schema = scalar_schema("different", EntrypointValueKindV1::Int);
         let other_schema_ptr = alloc(
             &mut vm,
             PointerType::NoritoBytes,
@@ -2182,18 +2225,13 @@ mod tests {
 
     #[test]
     fn prepared_quote_defers_same_length_schema_authentication_until_after_precharge() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "count".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(&schema, &Json::from(norito::json!({"count": "7"})))
-                .expect("encode argument record"),
+        let schema = scalar_schema("count", EntrypointValueKindV1::Int);
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({"count": "7"})),
+            "encode argument record",
+            "prepare arguments",
         );
-        let prepared = prepare_argument_record_with_gas_limit(&schema, canonical, u64::MAX)
-            .expect("prepare arguments");
         let mut vm = IVM::new(u64::MAX);
         let issued_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
         let mut substituted_schema = prepared.schema_bytes().to_vec();
@@ -2222,12 +2260,7 @@ mod tests {
 
     #[test]
     fn unaffordable_preparation_rejects_before_canonical_record_decode() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "payload".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::String),
-            }],
-        };
+        let schema = scalar_schema("payload", EntrypointValueKindV1::String);
         let canonical: Arc<[u8]> = Arc::from(
             encode_argument_record_from_json(
                 &schema,
@@ -2255,18 +2288,10 @@ mod tests {
 
     #[test]
     fn allocation_free_schema_length_matches_canonical_norito_frame() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "count".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "payload".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Blob),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("count", EntrypointValueKindV1::Int),
+            argument_field("payload", EntrypointValueKindV1::Blob),
+        ]);
         let canonical = canonical_norito_frame(&schema).expect("encode canonical schema");
         assert_eq!(canonical_norito_frame_len(&schema), canonical.len());
 
@@ -2287,21 +2312,17 @@ mod tests {
 
     #[test]
     fn canonical_argument_boundary_ignores_ambient_norito_layout_flags() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Result,
-                        EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 2 }),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
-                        EntrypointValueTypeNodeV1::Tuple(2),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
+        let ty = EntrypointValueTypeV1 {
+            nodes: vec![
+                EntrypointValueTypeNodeV1::Result,
+                EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 2 }),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
+                EntrypointValueTypeNodeV1::Tuple(2),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+            ],
         };
+        let schema = single_field_schema("value", ty);
         let payload = Json::from(norito::json!({
             "value": { "err": ["7", "9"] }
         }));
@@ -2359,12 +2380,10 @@ mod tests {
 
     #[test]
     fn canonical_validator_rejects_semantically_equivalent_alternate_norito_layout() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "values".to_owned(),
-                ty: list_type(2, argument_type(EntrypointValueKindV1::String)),
-            }],
-        };
+        let schema = single_field_schema(
+            "values",
+            list_type(2, argument_type(EntrypointValueKindV1::String)),
+        );
         let record = argument_record_from_json(
             &schema,
             &Json::from(norito::json!({ "values": ["first", "second"] })),
@@ -2398,30 +2417,16 @@ mod tests {
 
     #[test]
     fn large_prepared_argument_spills_to_heap_without_input_arena_trap() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "payload".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::String),
-            }],
-        };
+        let schema = scalar_schema("payload", EntrypointValueKindV1::String);
         let large = "x".repeat((crate::memory::Memory::INPUT_SIZE as usize) * 2);
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(
-                &schema,
-                &Json::from(norito::json!({ "payload": large })),
-            )
-            .expect("encode large argument record"),
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({ "payload": large })),
+            "encode large argument record",
+            "prepare large record",
         );
-        let prepared = prepare_argument_record_with_gas_limit(&schema, canonical, u64::MAX)
-            .expect("prepare large record");
-        let mut vm = IVM::new(u64::MAX);
-        let record_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
-        let schema_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.schema_bytes());
-        vm.set_register(10, record_ptr);
-        vm.set_register(11, schema_ptr);
-        prepared
-            .precharge_vm(&mut vm)
-            .expect("precharge large prepared value");
+        let (mut vm, record_ptr, _schema_ptr) =
+            install_precharged(&prepared, "precharge large prepared value");
 
         prepared
             .install_into_vm(&mut vm, record_ptr)
@@ -2443,12 +2448,7 @@ mod tests {
 
     #[test]
     fn exact_wire_cap_record_is_admitted_and_materialized() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "payload".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Blob),
-            }],
-        };
+        let schema = scalar_schema("payload", EntrypointValueKindV1::Blob);
         let schema_bytes = to_bytes(&schema).expect("encode schema");
         let mut payload_len = MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES.saturating_sub(256);
         let mut canonical = Vec::new();
@@ -2482,14 +2482,8 @@ mod tests {
         let prepared =
             prepare_argument_record_with_gas_limit(&schema, Arc::from(canonical), gas_bound)
                 .expect("the exact V1 wire cap must be executable at its schema-derived gas bound");
-        let mut vm = IVM::new(u64::MAX);
-        let binding_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
-        let schema_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.schema_bytes());
-        vm.set_register(10, binding_ptr);
-        vm.set_register(11, schema_ptr);
-        prepared
-            .precharge_vm(&mut vm)
-            .expect("precharge exact-cap prepared value");
+        let (mut vm, binding_ptr, _schema_ptr) =
+            install_precharged(&prepared, "precharge exact-cap prepared value");
         prepared
             .install_into_vm(&mut vm, binding_ptr)
             .expect("exact-cap pointer atom and word table fit the V1 VM resource envelope");
@@ -2503,36 +2497,19 @@ mod tests {
 
     #[test]
     fn materialization_preflight_prevents_partial_allocation_on_oom() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "small".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::String),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "large".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::String),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("small", EntrypointValueKindV1::String),
+            argument_field("large", EntrypointValueKindV1::String),
+        ]);
         let large = "x".repeat((crate::memory::Memory::INPUT_SIZE as usize) * 2);
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(
-                &schema,
-                &Json::from(norito::json!({ "small": "fits-input", "large": large })),
-            )
-            .expect("encode large argument record"),
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({ "small": "fits-input", "large": large })),
+            "encode large argument record",
+            "prepare large record",
         );
-        let prepared = prepare_argument_record_with_gas_limit(&schema, canonical, u64::MAX)
-            .expect("prepare large record");
-        let mut vm = IVM::new(u64::MAX);
-        let record_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.binding_bytes());
-        let schema_ptr = alloc(&mut vm, PointerType::NoritoBytes, prepared.schema_bytes());
-        vm.set_register(10, record_ptr);
-        vm.set_register(11, schema_ptr);
-        prepared
-            .precharge_vm(&mut vm)
-            .expect("precharge prepared value");
+        let (mut vm, record_ptr, schema_ptr) =
+            install_precharged(&prepared, "precharge prepared value");
         vm.memory
             .set_heap_limit(crate::memory::Memory::INPUT_SIZE)
             .expect("constrain test heap");
@@ -2562,37 +2539,18 @@ mod tests {
 
     #[test]
     fn materialization_preflight_combines_tlv_spill_and_list_heap_capacity() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "values".to_owned(),
-                ty: list_type(8, argument_type(EntrypointValueKindV1::String)),
-            }],
-        };
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(
-                &schema,
-                &Json::from(norito::json!({ "values": ["heap-spill"] })),
-            )
-            .expect("encode list argument record"),
+        let schema = single_field_schema(
+            "values",
+            list_type(8, argument_type(EntrypointValueKindV1::String)),
         );
-        let prepared = prepare_argument_record_with_gas_limit(&schema, canonical, u64::MAX)
-            .expect("prepare list argument record");
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({ "values": ["heap-spill"] })),
+            "encode list argument record",
+            "prepare list argument record",
+        );
 
-        let mut vm = IVM::new(u64::MAX);
-        vm.alloc_input_tlv(&vec![0_u8; crate::memory::Memory::INPUT_SIZE as usize])
-            .expect("fill INPUT exactly");
-        let binding_envelope =
-            encode_tlv(PointerType::NoritoBytes, prepared.binding_bytes()).expect("binding TLV");
-        let record_ptr = vm
-            .alloc_host_tlv(&binding_envelope)
-            .expect("spill binding to HEAP");
-        let schema_envelope =
-            encode_tlv(PointerType::NoritoBytes, prepared.schema_bytes()).expect("schema TLV");
-        let schema_ptr = vm
-            .alloc_host_tlv(&schema_envelope)
-            .expect("spill schema to HEAP");
-        vm.set_register(10, record_ptr);
-        vm.set_register(11, schema_ptr);
+        let (mut vm, record_ptr, schema_ptr) = install_heap_prepared(&prepared);
 
         let plan = &prepared.inner.decode_plan;
         let raw_heap_bytes = plan.raw_heap_bytes();
@@ -2654,36 +2612,14 @@ mod tests {
 
     #[test]
     fn prepared_outputs_spill_pointer_and_word_table_to_owned_heap() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "payload".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::String),
-            }],
-        };
-        let canonical: Arc<[u8]> = Arc::from(
-            encode_argument_record_from_json(
-                &schema,
-                &Json::from(norito::json!({ "payload": "heap-owned" })),
-            )
-            .expect("encode argument record"),
+        let schema = scalar_schema("payload", EntrypointValueKindV1::String);
+        let prepared = prepare_json_record(
+            &schema,
+            Json::from(norito::json!({ "payload": "heap-owned" })),
+            "encode argument record",
+            "prepare arguments",
         );
-        let prepared = prepare_argument_record_with_gas_limit(&schema, canonical, u64::MAX)
-            .expect("prepare arguments");
-        let mut vm = IVM::new(u64::MAX);
-        vm.alloc_input_tlv(&vec![0_u8; crate::memory::Memory::INPUT_SIZE as usize])
-            .expect("fill INPUT exactly");
-        let binding_envelope =
-            encode_tlv(PointerType::NoritoBytes, prepared.binding_bytes()).expect("binding TLV");
-        let record_ptr = vm
-            .alloc_host_tlv(&binding_envelope)
-            .expect("spill binding to HEAP");
-        let schema_envelope =
-            encode_tlv(PointerType::NoritoBytes, prepared.schema_bytes()).expect("schema TLV");
-        let schema_ptr = vm
-            .alloc_host_tlv(&schema_envelope)
-            .expect("spill schema to HEAP");
-        vm.set_register(10, record_ptr);
-        vm.set_register(11, schema_ptr);
+        let (mut vm, record_ptr, _schema_ptr) = install_heap_prepared(&prepared);
         prepared
             .precharge_vm(&mut vm)
             .expect("precharge prepared arguments");
@@ -2707,24 +2643,13 @@ mod tests {
 
     #[test]
     fn raw_argument_record_decoder_accepts_heap_backed_record_and_schema() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "payload".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::String),
-            }],
-        };
+        let schema = scalar_schema("payload", EntrypointValueKindV1::String);
         let record = encode_argument_record_from_json(
             &schema,
             &Json::from(norito::json!({ "payload": "heap-input" })),
         )
         .expect("encode argument record");
-        let record_envelope =
-            encode_tlv(PointerType::NoritoBytes, &record).expect("encode record TLV");
-        let schema_envelope = encode_tlv(
-            PointerType::NoritoBytes,
-            &to_bytes(&schema).expect("encode schema"),
-        )
-        .expect("encode schema TLV");
+        let (record_envelope, schema_envelope) = raw_record_envelopes(&schema, &record);
         let mut vm = IVM::new(u64::MAX);
         let record_pointer = vm
             .alloc_heap(u64::try_from(record_envelope.len()).expect("record length fits u64"))
@@ -2751,22 +2676,11 @@ mod tests {
 
     #[test]
     fn raw_argument_record_decoder_rejects_forged_pointer_regions_before_output() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "count".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
+        let schema = scalar_schema("count", EntrypointValueKindV1::Int);
         let record =
             encode_argument_record_from_json(&schema, &Json::from(norito::json!({ "count": "7" })))
                 .expect("encode argument record");
-        let record_envelope =
-            encode_tlv(PointerType::NoritoBytes, &record).expect("encode record TLV");
-        let schema_envelope = encode_tlv(
-            PointerType::NoritoBytes,
-            &to_bytes(&schema).expect("encode schema"),
-        )
-        .expect("encode schema TLV");
+        let (record_envelope, schema_envelope) = raw_record_envelopes(&schema, &record);
 
         for (label, pointer) in [
             ("unallocated HEAP", crate::memory::Memory::HEAP_START),
@@ -2861,46 +2775,17 @@ mod tests {
         let domain_literal = domain.to_string();
         let nft_literal = nft.to_string();
         let wide_literal = wide.to_string();
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "ready".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Bool),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "memo".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::String),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "wide".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "account".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::AccountId),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "definition".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::AssetDefinitionId),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "asset".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::AssetId),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "domain".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::DomainId),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "nft".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::NftId),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "dataspace".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::DataSpaceId),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("ready", EntrypointValueKindV1::Bool),
+            argument_field("memo", EntrypointValueKindV1::String),
+            argument_field("wide", EntrypointValueKindV1::Int),
+            argument_field("account", EntrypointValueKindV1::AccountId),
+            argument_field("definition", EntrypointValueKindV1::AssetDefinitionId),
+            argument_field("asset", EntrypointValueKindV1::AssetId),
+            argument_field("domain", EntrypointValueKindV1::DomainId),
+            argument_field("nft", EntrypointValueKindV1::NftId),
+            argument_field("dataspace", EntrypointValueKindV1::DataSpaceId),
+        ]);
         let payload = Json::from(norito::json!({
             "ready": true,
             "memo": "言霊",
@@ -2966,29 +2851,25 @@ mod tests {
 
     #[test]
     fn recursive_struct_tuple_option_and_result_decode_in_one_pass() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "request".into(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Struct(
-                            ivm_abi::entrypoint::EntrypointStructTypeNodeV1 {
-                                name: "Request".into(),
-                                fields: vec!["pair".into(), "memo".into(), "outcome".into()],
-                            },
-                        ),
-                        EntrypointValueTypeNodeV1::Tuple(2),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
-                        EntrypointValueTypeNodeV1::Option,
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
-                        EntrypointValueTypeNodeV1::Result,
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Name),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
-                    ],
-                },
-            }],
+        let ty = EntrypointValueTypeV1 {
+            nodes: vec![
+                EntrypointValueTypeNodeV1::Struct(
+                    ivm_abi::entrypoint::EntrypointStructTypeNodeV1 {
+                        name: "Request".into(),
+                        fields: vec!["pair".into(), "memo".into(), "outcome".into()],
+                    },
+                ),
+                EntrypointValueTypeNodeV1::Tuple(2),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
+                EntrypointValueTypeNodeV1::Option,
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
+                EntrypointValueTypeNodeV1::Result,
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Name),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
+            ],
         };
+        let schema = single_field_schema("request", ty);
         assert_eq!(schema.word_count(), Some(4));
         let payload = Json::from(norito::json!({
             "request": {
@@ -3031,12 +2912,7 @@ mod tests {
     fn nested_quantity_lists_materialize_as_one_schema_bound_sequence() {
         let quantity = argument_type(EntrypointValueKindV1::Quantity);
         let inner = list_type(2, quantity);
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "amounts".to_owned(),
-                ty: list_type(2, inner),
-            }],
-        };
+        let schema = single_field_schema("amounts", list_type(2, inner));
         let payload = Json::from(norito::json!({
             "amounts": [["1.25"], ["2"]],
         }));
@@ -3074,12 +2950,7 @@ mod tests {
     #[test]
     fn maximum_flat_list_depth_decodes_validates_and_materializes_on_the_test_thread() {
         let levels = MAX_ENTRYPOINT_ARGUMENT_TYPE_DEPTH - 1;
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: nested_list_type(levels),
-            }],
-        };
+        let schema = single_field_schema("value", nested_list_type(levels));
         assert!(schema.validate());
 
         let mut value = njson::Value::String("7".to_owned());
@@ -3101,12 +2972,10 @@ mod tests {
         }
         assert_eq!(decoded_int(&vm, word), BigInt::from_i128(7));
 
-        let over_limit = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: nested_list_type(MAX_ENTRYPOINT_ARGUMENT_TYPE_DEPTH),
-            }],
-        };
+        let over_limit = single_field_schema(
+            "value",
+            nested_list_type(MAX_ENTRYPOINT_ARGUMENT_TYPE_DEPTH),
+        );
         assert!(!over_limit.validate());
         assert_eq!(
             argument_record_from_json(&over_limit, &payload),
@@ -3123,12 +2992,7 @@ mod tests {
                 EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
             ],
         };
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "pairs".to_owned(),
-                ty: list_type(2, tuple),
-            }],
-        };
+        let schema = single_field_schema("pairs", list_type(2, tuple));
         let payload = Json::from(norito::json!({
             "pairs": [["7", true], ["9", false]],
         }));
@@ -3232,12 +3096,10 @@ mod tests {
             atoms: Vec<LegacyAtom>,
         }
 
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "values".to_owned(),
-                ty: list_type(1, argument_type(EntrypointValueKindV1::Int)),
-            }],
-        };
+        let schema = single_field_schema(
+            "values",
+            list_type(1, argument_type(EntrypointValueKindV1::Int)),
+        );
         let schema_bytes = to_bytes(&schema).expect("encode list schema");
         let legacy = LegacyRecord {
             schema_hash: entrypoint_argument_schema_hash_v1(&schema_bytes),
@@ -3262,26 +3124,22 @@ mod tests {
 
     #[test]
     fn empty_flat_list_advances_past_its_element_subtree_before_a_sibling() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "request".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Struct(
-                            ivm_abi::entrypoint::EntrypointStructTypeNodeV1 {
-                                name: "Request".to_owned(),
-                                fields: vec!["pairs".to_owned(), "nonce".to_owned()],
-                            },
-                        ),
-                        EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 2 }),
-                        EntrypointValueTypeNodeV1::Tuple(2),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
+        let ty = EntrypointValueTypeV1 {
+            nodes: vec![
+                EntrypointValueTypeNodeV1::Struct(
+                    ivm_abi::entrypoint::EntrypointStructTypeNodeV1 {
+                        name: "Request".to_owned(),
+                        fields: vec!["pairs".to_owned(), "nonce".to_owned()],
+                    },
+                ),
+                EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 2 }),
+                EntrypointValueTypeNodeV1::Tuple(2),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
+                EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+            ],
         };
+        let schema = single_field_schema("request", ty);
         let mut vm = install_record(
             &schema,
             &Json::from(norito::json!({
@@ -3313,12 +3171,7 @@ mod tests {
                 EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool),
             ],
         };
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "values".to_owned(),
-                ty: list_type(3, element),
-            }],
-        };
+        let schema = single_field_schema("values", list_type(3, element));
         let payload = Json::from(norito::json!({
             "values": [
                 { "some": { "ok": "1.25" } },
@@ -3393,12 +3246,7 @@ mod tests {
             njson::Value::Null,
         ];
         for value in invalid {
-            let schema = EntrypointArgumentSchemaV1 {
-                fields: vec![EntrypointArgumentFieldV1 {
-                    name: "value".into(),
-                    ty: option_type.clone(),
-                }],
-            };
+            let schema = single_field_schema("value", option_type.clone());
             let payload = Json::from(norito::json!({ "value": value }));
             assert_eq!(
                 argument_record_from_json(&schema, &payload),
@@ -3409,17 +3257,15 @@ mod tests {
 
     #[test]
     fn runtime_rejects_schema_mismatch_hidden_payload_and_malformed_pointer() {
-        let option_schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".into(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Option,
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
-        };
+        let option_schema = single_field_schema(
+            "value",
+            EntrypointValueTypeV1 {
+                nodes: vec![
+                    EntrypointValueTypeNodeV1::Option,
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                ],
+            },
+        );
         let option_schema_bytes = to_bytes(&option_schema).expect("option schema bytes");
         let hidden = EntrypointArgumentRecordV1 {
             schema_hash: entrypoint_argument_schema_hash_v1(&option_schema_bytes),
@@ -3435,12 +3281,7 @@ mod tests {
         let mut vm = install_raw_record(&option_schema, &wrong_hash);
         assert_eq!(decode_argument_record(&mut vm), Err(VMError::DecodeError));
 
-        let name_schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".into(),
-                ty: argument_type(EntrypointValueKindV1::Name),
-            }],
-        };
+        let name_schema = scalar_schema("value", EntrypointValueKindV1::Name);
         let name_schema_bytes = to_bytes(&name_schema).expect("Name schema bytes");
         let malformed_name = EntrypointArgumentRecordV1 {
             schema_hash: entrypoint_argument_schema_hash_v1(&name_schema_bytes),
@@ -3455,12 +3296,7 @@ mod tests {
 
     #[test]
     fn canonical_record_rejects_trailing_truncated_and_adversarial_counts() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".into(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
+        let schema = scalar_schema("value", EntrypointValueKindV1::Int);
         let canonical =
             encode_argument_record_from_json(&schema, &Json::from(norito::json!({ "value": "7" })))
                 .expect("canonical record");
@@ -3543,12 +3379,7 @@ mod tests {
 
         for (kind, value) in cases {
             RECORD_DECODE_COUNT.with(|count| count.set(0));
-            let schema = EntrypointArgumentSchemaV1 {
-                fields: vec![EntrypointArgumentFieldV1 {
-                    name: "value".into(),
-                    ty: argument_type(kind),
-                }],
-            };
+            let schema = scalar_schema("value", kind);
             let payload = Json::from(norito::json!({ "value": value }));
             assert_eq!(
                 argument_record_from_json(&schema, &payload),
@@ -3559,18 +3390,10 @@ mod tests {
     }
 
     fn quote_fixture() -> IVM {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "count".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "bytes".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Blob),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("count", EntrypointValueKindV1::Int),
+            argument_field("bytes", EntrypointValueKindV1::Blob),
+        ]);
         let max_count = i64::MAX.to_string();
         let payload = Json::from(norito::json!({
             "count": max_count,
@@ -3732,12 +3555,10 @@ mod tests {
 
     #[test]
     fn aggregate_predecode_gas_bound_covers_fixed_and_nested_raw_heap_layouts() {
-        let empty_string_list = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: list_type(64, argument_type(EntrypointValueKindV1::String)),
-            }],
-        };
+        let empty_string_list = single_field_schema(
+            "value",
+            list_type(64, argument_type(EntrypointValueKindV1::String)),
+        );
         let empty_list_payload = Json::from(norito::json!({ "value": [] }));
         let empty_string_list_bound =
             schema_materialization_bound(&empty_string_list).expect("list schema bound");
@@ -3759,21 +3580,19 @@ mod tests {
             528,
         );
 
-        let option_wide_tuple = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Option,
-                        EntrypointValueTypeNodeV1::Tuple(4),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
-        };
+        let option_wide_tuple = single_field_schema(
+            "value",
+            EntrypointValueTypeV1 {
+                nodes: vec![
+                    EntrypointValueTypeNodeV1::Option,
+                    EntrypointValueTypeNodeV1::Tuple(4),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                ],
+            },
+        );
         let none_payload = Json::from(norito::json!({ "value": { "none": true } }));
         assert_eq!(
             schema_materialization_bound(&option_wide_tuple)
@@ -3788,25 +3607,23 @@ mod tests {
             40,
         );
 
-        let named_product = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Struct(EntrypointStructTypeNodeV1 {
-                            name: "Pair".to_owned(),
-                            fields: vec!["items".to_owned(), "maybe".to_owned()],
-                        }),
-                        EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 1 }),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Option,
-                        EntrypointValueTypeNodeV1::Tuple(2),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
-        };
+        let named_product = single_field_schema(
+            "value",
+            EntrypointValueTypeV1 {
+                nodes: vec![
+                    EntrypointValueTypeNodeV1::Struct(EntrypointStructTypeNodeV1 {
+                        name: "Pair".to_owned(),
+                        fields: vec!["items".to_owned(), "maybe".to_owned()],
+                    }),
+                    EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 1 }),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Option,
+                    EntrypointValueTypeNodeV1::Tuple(2),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                ],
+            },
+        );
         let product_payload = Json::from(norito::json!({
             "value": { "items": [], "maybe": { "none": true } }
         }));
@@ -3825,23 +3642,21 @@ mod tests {
             48,
         );
 
-        let result_unequal_branches = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::Result,
-                        EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 64 }),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
-                        EntrypointValueTypeNodeV1::Tuple(4),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
-        };
+        let result_unequal_branches = single_field_schema(
+            "value",
+            EntrypointValueTypeV1 {
+                nodes: vec![
+                    EntrypointValueTypeNodeV1::Result,
+                    EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 64 }),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
+                    EntrypointValueTypeNodeV1::Tuple(4),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                ],
+            },
+        );
         let err_payload = Json::from(norito::json!({ "value": { "err": ["1", "2", "3", "4"] } }));
         assert_eq!(
             schema_materialization_bound(&result_unequal_branches)
@@ -3864,12 +3679,7 @@ mod tests {
                 EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::String),
             ],
         };
-        let nested = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: list_type(64, nested_element),
-            }],
-        };
+        let nested = single_field_schema("value", list_type(64, nested_element));
         assert_eq!(
             schema_materialization_bound(&nested)
                 .expect("nested schema bound")
@@ -3903,12 +3713,7 @@ mod tests {
         nodes.push(EntrypointValueTypeNodeV1::Leaf(
             EntrypointValueKindV1::String,
         ));
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 { nodes },
-            }],
-        };
+        let schema = single_field_schema("value", EntrypointValueTypeV1 { nodes });
         assert!(schema.validate());
         assert_eq!(
             schema_materialization_bound(&schema)
@@ -3927,17 +3732,15 @@ mod tests {
 
     #[test]
     fn malformed_schema_cannot_obtain_a_cheaper_predecode_quote() {
-        let malformed = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: EntrypointValueTypeV1 {
-                    nodes: vec![
-                        EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 0 }),
-                        EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
-                    ],
-                },
-            }],
-        };
+        let malformed = single_field_schema(
+            "value",
+            EntrypointValueTypeV1 {
+                nodes: vec![
+                    EntrypointValueTypeNodeV1::List(EntrypointListTypeNodeV1 { capacity: 0 }),
+                    EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int),
+                ],
+            },
+        );
         assert_eq!(
             schema_materialization_bound(&malformed),
             Err(VMError::DecodeError)
@@ -4135,18 +3938,10 @@ mod tests {
 
     #[test]
     fn gas_quote_does_not_decode_invalid_schema_before_debit() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![
-                EntrypointArgumentFieldV1 {
-                    name: "same".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Int),
-                },
-                EntrypointArgumentFieldV1 {
-                    name: "same".to_owned(),
-                    ty: argument_type(EntrypointValueKindV1::Blob),
-                },
-            ],
-        };
+        let schema = argument_schema(vec![
+            argument_field("same", EntrypointValueKindV1::Int),
+            argument_field("same", EntrypointValueKindV1::Blob),
+        ]);
         let record = EntrypointArgumentRecordV1 {
             schema_hash: [0; 32],
             atoms: Vec::new(),
@@ -4179,12 +3974,7 @@ mod tests {
 
     #[test]
     fn gas_quote_does_not_authenticate_envelope_digest_before_debit() {
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".to_owned(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
+        let schema = scalar_schema("value", EntrypointValueKindV1::Int);
         let record =
             encode_argument_record_from_json(&schema, &Json::from(norito::json!({"value": "1"})))
                 .expect("encode record");
@@ -4230,12 +4020,7 @@ mod tests {
     #[test]
     fn quote_rejects_oversized_envelopes_without_decoding_them() {
         RECORD_DECODE_COUNT.with(|count| count.set(0));
-        let schema = EntrypointArgumentSchemaV1 {
-            fields: vec![EntrypointArgumentFieldV1 {
-                name: "value".into(),
-                ty: argument_type(EntrypointValueKindV1::Int),
-            }],
-        };
+        let schema = scalar_schema("value", EntrypointValueKindV1::Int);
         let oversized: Arc<[u8]> = Arc::from(vec![0_u8; MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES + 1]);
         assert!(matches!(
             prepare_argument_record_with_gas_limit(&schema, oversized, u64::MAX),

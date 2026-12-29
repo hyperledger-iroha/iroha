@@ -14,6 +14,19 @@
 //! [`EvidenceViewerTransparencyProjectionV1`]; the older `NodeHandle`
 //! session/access registry is intentionally not fed by this service.
 
+#[cfg(test)]
+macro_rules! evidence_viewer_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -8222,13 +8235,7 @@ mod tests {
     ) {
         let mut state = service.state.lock().expect("test erasure state lock");
         for intent in intents {
-            assert!(
-                state
-                    .erasure_intents
-                    .insert(intent.quarantine_id, intent)
-                    .is_none(),
-                "test erasure intents must use distinct quarantine ids"
-            );
+            evidence_viewer_exact_check!(bool => state .erasure_intents .insert(intent.quarantine_id, intent) .is_none(), "test erasure intents must use distinct quarantine ids");
         }
         service
             .persist_locked(&mut state)
@@ -8285,19 +8292,7 @@ mod tests {
             [0xE8; 32],
             cutoff + 1,
         );
-        assert_eq!(
-            fixture
-                .checkpoint_store
-                .current()
-                .expect("authoritative direct successor")
-                .generation,
-            stale_state
-                .checkpoint_record
-                .as_ref()
-                .expect("stale checkpoint record")
-                .generation
-                + 1
-        );
+        evidence_viewer_exact_check!(eq => fixture .checkpoint_store .current() .expect("authoritative direct successor") .generation, stale_state .checkpoint_record .as_ref() .expect("stale checkpoint record") .generation + 1);
 
         if corrupt_artifact {
             let mut corrupt = fixture.compaction_archive.artifact(first.operation_id);
@@ -8314,22 +8309,9 @@ mod tests {
                 .remove_artifact(first.operation_id);
         }
 
-        assert_eq!(
-            stale
-                .refresh_authoritative_checkpoint()
-                .expect_err("historical archive damage must reject live refresh"),
-            expected_error
-        );
-        assert_eq!(
-            *stale.state.lock().expect("post-refresh stale state lock"),
-            stale_state,
-            "archive verification must precede in-memory adoption"
-        );
-        assert_eq!(
-            fs::read(&stale_config.checkpoint_path).expect("read rejected refresh cache"),
-            stale_cache,
-            "archive verification must precede local-cache replacement"
-        );
+        evidence_viewer_exact_check!(eq => stale .refresh_authoritative_checkpoint() .expect_err("historical archive damage must reject live refresh"), expected_error);
+        evidence_viewer_exact_check!(eq => *stale.state.lock().expect("post-refresh stale state lock"), stale_state, "archive verification must precede in-memory adoption");
+        evidence_viewer_exact_check!(eq => fs::read(&stale_config.checkpoint_path).expect("read rejected refresh cache"), stale_cache, "archive verification must precede local-cache replacement");
     }
 
     fn assert_receipt_chain(
@@ -8419,18 +8401,10 @@ mod tests {
     fn opaque_secrets_are_bounded_ascii_and_redacted() {
         let secret =
             OpaqueEvidenceViewerSecretV1::new("runtime-token-1".to_owned()).expect("valid token");
-        assert_eq!(
-            format!("{secret:?}"),
-            "OpaqueEvidenceViewerSecretV1(<redacted>)"
-        );
+        evidence_viewer_exact_check!(eq => format!("{secret:?}"), "OpaqueEvidenceViewerSecretV1(<redacted>)");
         assert!(OpaqueEvidenceViewerSecretV1::new("contains whitespace".to_owned()).is_err());
         assert!(OpaqueEvidenceViewerSecretV1::new("nön-ascii".to_owned()).is_err());
-        assert!(
-            OpaqueEvidenceViewerSecretV1::new(
-                "x".repeat(EVIDENCE_VIEWER_MAX_OPAQUE_TOKEN_BYTES_V1.saturating_add(1))
-            )
-            .is_err()
-        );
+        evidence_viewer_exact_check!(bool => OpaqueEvidenceViewerSecretV1::new( "x".repeat(EVIDENCE_VIEWER_MAX_OPAQUE_TOKEN_BYTES_V1.saturating_add(1)) ) .is_err());
     }
 
     #[test]
@@ -8469,11 +8443,7 @@ mod tests {
         ] {
             let mut config = valid_config(key.verifying_key().to_bytes());
             config.erasure_handle = unsafe_handle.to_owned();
-            assert_eq!(
-                config.validate(),
-                Err(EvidenceViewerErrorV1::InvalidConfig),
-                "unsafe runtime handle must fail closed: {unsafe_handle:?}"
-            );
+            evidence_viewer_exact_check!(eq => config.validate(), Err(EvidenceViewerErrorV1::InvalidConfig), "unsafe runtime handle must fail closed: {unsafe_handle:?}");
         }
         for unsafe_handle in ["x".repeat(257), "kms:prød/evidence".to_owned()] {
             let mut config = valid_config(key.verifying_key().to_bytes());
@@ -8483,47 +8453,29 @@ mod tests {
         let mut zero_revision = valid_config(key.verifying_key().to_bytes());
         zero_revision.expected_grant_qualification =
             EvidenceViewerRuntimeProviderQualificationV1::new(0, [0xA2; 32]);
-        assert_eq!(
-            zero_revision.validate(),
-            Err(EvidenceViewerErrorV1::InvalidConfig)
-        );
+        evidence_viewer_exact_check!(eq => zero_revision.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
         let mut zero_policy_digest = valid_config(key.verifying_key().to_bytes());
         zero_policy_digest.expected_receipt_signer_qualification =
             EvidenceViewerRuntimeProviderQualificationV1::new(1, [0; 32]);
-        assert_eq!(
-            zero_policy_digest.validate(),
-            Err(EvidenceViewerErrorV1::InvalidConfig)
-        );
+        evidence_viewer_exact_check!(eq => zero_policy_digest.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
         let mut zero_archive_id = valid_config(key.verifying_key().to_bytes());
         zero_archive_id.compaction_archive_id = [0; 32];
-        assert_eq!(
-            zero_archive_id.validate(),
-            Err(EvidenceViewerErrorV1::InvalidConfig)
-        );
+        evidence_viewer_exact_check!(eq => zero_archive_id.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
         let mut zero_archive_key = valid_config(key.verifying_key().to_bytes());
         zero_archive_key.compaction_archive_public_key = [0; 32];
-        assert_eq!(
-            zero_archive_key.validate(),
-            Err(EvidenceViewerErrorV1::InvalidConfig)
-        );
+        evidence_viewer_exact_check!(eq => zero_archive_key.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
         for interval_ms in [
             EVIDENCE_VIEWER_MIN_COMPACTION_INTERVAL_MS_V1 - 1,
             EVIDENCE_VIEWER_MAX_COMPACTION_INTERVAL_MS_V1 + 1,
         ] {
             let mut invalid = valid_config(key.verifying_key().to_bytes());
             invalid.compaction_interval_ms = interval_ms;
-            assert_eq!(
-                invalid.validate(),
-                Err(EvidenceViewerErrorV1::InvalidConfig)
-            );
+            evidence_viewer_exact_check!(eq => invalid.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
         }
         let mut invalid_compaction_bound = valid_config(key.verifying_key().to_bytes());
         invalid_compaction_bound.compaction_max_records =
             EVIDENCE_VIEWER_MAX_COMPACTION_RECORDS_V1 + 1;
-        assert_eq!(
-            invalid_compaction_bound.validate(),
-            Err(EvidenceViewerErrorV1::InvalidConfig)
-        );
+        evidence_viewer_exact_check!(eq => invalid_compaction_bound.validate(), Err(EvidenceViewerErrorV1::InvalidConfig));
     }
 
     include!("evidence_viewer/webauthn_session_transparency_tests.rs");
@@ -8533,12 +8485,7 @@ mod tests {
         let fixture = EvidenceViewerFixture::new();
         let mut config = fixture.config.clone();
         config.checkpoint_max_bytes = 1;
-        assert_eq!(
-            fixture
-                .open_with(config, fixture.deps.clone())
-                .expect_err("the initial signed checkpoint must be durable before exposure"),
-            EvidenceViewerErrorV1::ResourceExhausted
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(config, fixture.deps.clone()) .expect_err("the initial signed checkpoint must be durable before exposure"), EvidenceViewerErrorV1::ResourceExhausted);
     }
 
     #[test]
@@ -8546,37 +8493,10 @@ mod tests {
         let fixture = EvidenceViewerFixture::new();
         let service = fixture.open();
         let object_index = fixture.node.moderation_quarantine_objects.clone();
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = object_index
-                    .write()
-                    .expect("acquire quarantine object index for poison test");
-                panic!("poison quarantine object index");
-            })
-            .join()
-            .is_err()
-        );
+        evidence_viewer_exact_check!(bool => std::thread::spawn(move || { let _guard = object_index .write() .expect("acquire quarantine object index for poison test"); panic!("poison quarantine object index"); }) .join() .is_err());
         let provider_calls = fixture.webauthn.issue_call_count();
-        assert_eq!(
-            service
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xCE; 32],
-                    now_unix_ms: BASE_UNIX_MS,
-                })
-                .expect_err("poisoned object state must remain distinguishable from absence"),
-            EvidenceViewerErrorV1::StateUnavailable
-        );
-        assert_eq!(
-            fixture.webauthn.issue_call_count(),
-            provider_calls,
-            "object-state failure must precede every external challenge operation"
-        );
+        evidence_viewer_exact_check!(eq => service .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xCE; 32], now_unix_ms: BASE_UNIX_MS, }) .expect_err("poisoned object state must remain distinguishable from absence"), EvidenceViewerErrorV1::StateUnavailable);
+        evidence_viewer_exact_check!(eq => fixture.webauthn.issue_call_count(), provider_calls, "object-state failure must precede every external challenge operation");
     }
 
     #[test]
@@ -8590,18 +8510,9 @@ mod tests {
         assert_eq!(genesis.generation, 1);
         assert_eq!(genesis.predecessor_revision, None);
         assert_eq!(genesis.predecessor_checkpoint_digest, None);
-        assert_eq!(
-            genesis.checkpoint_store_handle,
-            TEST_CHECKPOINT_STORE_HANDLE
-        );
-        assert_eq!(
-            genesis.checkpoint_store_revision,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.revision()
-        );
-        assert_eq!(
-            genesis.checkpoint_store_policy_digest,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest()
-        );
+        evidence_viewer_exact_check!(eq => genesis.checkpoint_store_handle, TEST_CHECKPOINT_STORE_HANDLE);
+        evidence_viewer_exact_check!(eq => genesis.checkpoint_store_revision, TEST_CHECKPOINT_STORE_QUALIFICATION.revision());
+        evidence_viewer_exact_check!(eq => genesis.checkpoint_store_policy_digest, TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest());
         assert_eq!(genesis.revision, checkpoint_store_record_revision(&genesis));
         let (_, genesis_anchor) =
             verify_checkpoint_store_record(&fixture.config, &service.checkpoint_store, &genesis)
@@ -8609,18 +8520,9 @@ mod tests {
         assert_eq!(genesis_anchor.checkpoint_generation, genesis.generation);
         assert_eq!(genesis_anchor.predecessor_checkpoint_revision, None);
         assert_eq!(genesis_anchor.predecessor_checkpoint_digest, None);
-        assert_eq!(
-            genesis_anchor.checkpoint_store_handle,
-            TEST_CHECKPOINT_STORE_HANDLE
-        );
-        assert_eq!(
-            genesis_anchor.checkpoint_store_revision,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.revision()
-        );
-        assert_eq!(
-            genesis_anchor.checkpoint_store_policy_digest,
-            TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest()
-        );
+        evidence_viewer_exact_check!(eq => genesis_anchor.checkpoint_store_handle, TEST_CHECKPOINT_STORE_HANDLE);
+        evidence_viewer_exact_check!(eq => genesis_anchor.checkpoint_store_revision, TEST_CHECKPOINT_STORE_QUALIFICATION.revision());
+        evidence_viewer_exact_check!(eq => genesis_anchor.checkpoint_store_policy_digest, TEST_CHECKPOINT_STORE_QUALIFICATION.policy_digest());
         assert_eq!(fixture.checkpoint_store.cas_call_count(), 1);
         assert_eq!(fixture.checkpoint_store.load_call_count(), 4);
 
@@ -8637,22 +8539,13 @@ mod tests {
             .expect("authoritative successor");
         assert_eq!(successor.generation, 2);
         assert_eq!(successor.predecessor_revision, Some(genesis.revision));
-        assert_eq!(
-            successor.predecessor_checkpoint_digest,
-            Some(genesis.checkpoint_digest)
-        );
+        evidence_viewer_exact_check!(eq => successor.predecessor_checkpoint_digest, Some(genesis.checkpoint_digest));
         let (_, successor_anchor) =
             verify_checkpoint_store_record(&fixture.config, &service.checkpoint_store, &successor)
                 .expect("successor record signature and canonical checkpoint");
         assert_eq!(successor_anchor.checkpoint_generation, successor.generation);
-        assert_eq!(
-            successor_anchor.predecessor_checkpoint_revision,
-            Some(genesis.revision)
-        );
-        assert_eq!(
-            successor_anchor.predecessor_checkpoint_digest,
-            Some(genesis.checkpoint_digest)
-        );
+        evidence_viewer_exact_check!(eq => successor_anchor.predecessor_checkpoint_revision, Some(genesis.revision));
+        evidence_viewer_exact_check!(eq => successor_anchor.predecessor_checkpoint_digest, Some(genesis.checkpoint_digest));
         assert_eq!(fixture.checkpoint_store.cas_call_count(), 2);
         assert_eq!(fixture.checkpoint_store.load_call_count(), 8);
     }
@@ -8685,65 +8578,24 @@ mod tests {
             [0xC5; 32],
             BASE_UNIX_MS,
         );
-        assert_eq!(
-            fs::read(&stale_config.checkpoint_path).expect("read untouched stale cache"),
-            stale_genesis,
-            "a remote writer must not mutate another replica's local cache"
-        );
-        assert_eq!(
-            stale_replica
-                .audit_status()
-                .expect_err("stale replica must not serve its process-local projection"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
+        evidence_viewer_exact_check!(eq => fs::read(&stale_config.checkpoint_path).expect("read untouched stale cache"), stale_genesis, "a remote writer must not mutate another replica's local cache");
+        evidence_viewer_exact_check!(eq => stale_replica .audit_status() .expect_err("stale replica must not serve its process-local projection"), EvidenceViewerErrorV1::CheckpointChanged);
         let writer_status = writer_replica
             .audit_status()
             .expect("writer replica remains current");
         assert_eq!(writer_status.challenge_count, 1);
         let committed_cas_calls = fixture.checkpoint_store.cas_call_count();
         let issued_challenges = fixture.webauthn.issue_call_count();
-        assert_eq!(
-            stale_replica
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xC6; 32],
-                    now_unix_ms: BASE_UNIX_MS + 1,
-                })
-                .expect_err("stale replica must not issue a WebAuthn challenge"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            fixture.webauthn.issue_call_count(),
-            issued_challenges,
-            "a fenced replica must not issue an untracked runtime challenge"
-        );
-        assert_eq!(
-            fixture.checkpoint_store.cas_call_count(),
-            committed_cas_calls,
-            "a fenced replica must not attempt a checkpoint CAS"
-        );
+        evidence_viewer_exact_check!(eq => stale_replica .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xC6; 32], now_unix_ms: BASE_UNIX_MS + 1, }) .expect_err("stale replica must not issue a WebAuthn challenge"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => fixture.webauthn.issue_call_count(), issued_challenges, "a fenced replica must not issue an untracked runtime challenge");
+        evidence_viewer_exact_check!(eq => fixture.checkpoint_store.cas_call_count(), committed_cas_calls, "a fenced replica must not attempt a checkpoint CAS");
 
         let refreshed_anchor = stale_replica
             .refresh_authoritative_checkpoint()
             .expect("verify and install the exact successor");
         assert_eq!(refreshed_anchor, writer_status.checkpoint_anchor);
-        assert_eq!(
-            fs::read(&stale_config.checkpoint_path).expect("read refreshed local cache"),
-            fs::read(&writer_config.checkpoint_path).expect("read authoritative writer cache"),
-            "explicit refresh must install the exact authoritative record"
-        );
-        assert_eq!(
-            stale_replica
-                .audit_status()
-                .expect("refreshed replica serves the authoritative projection")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => fs::read(&stale_config.checkpoint_path).expect("read refreshed local cache"), fs::read(&writer_config.checkpoint_path).expect("read authoritative writer cache"), "explicit refresh must install the exact authoritative record");
+        evidence_viewer_exact_check!(eq => stale_replica .audit_status() .expect("refreshed replica serves the authoritative projection") .challenge_count, 1);
 
         fixture.issue_challenge(
             &stale_replica,
@@ -8752,19 +8604,8 @@ mod tests {
             [0xC7; 32],
             BASE_UNIX_MS + 2,
         );
-        assert_eq!(
-            stale_replica
-                .audit_status()
-                .expect("refreshed replica can acquire the next CAS generation")
-                .challenge_count,
-            2
-        );
-        assert_eq!(
-            writer_replica
-                .audit_status()
-                .expect_err("the previous writer is fenced after handoff"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
+        evidence_viewer_exact_check!(eq => stale_replica .audit_status() .expect("refreshed replica can acquire the next CAS generation") .challenge_count, 2);
+        evidence_viewer_exact_check!(eq => writer_replica .audit_status() .expect_err("the previous writer is fenced after handoff"), EvidenceViewerErrorV1::CheckpointChanged);
         let writer_cache =
             fs::read(&writer_config.checkpoint_path).expect("read fenced writer cache");
         fixture.issue_challenge(
@@ -8774,17 +8615,8 @@ mod tests {
             [0xC8; 32],
             BASE_UNIX_MS + 3,
         );
-        assert_eq!(
-            writer_replica
-                .refresh_authoritative_checkpoint()
-                .expect_err("refresh must not skip a signed predecessor"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            fs::read(&writer_config.checkpoint_path).expect("read rejected writer cache"),
-            writer_cache,
-            "a rejected refresh must leave the local cache unchanged"
-        );
+        evidence_viewer_exact_check!(eq => writer_replica .refresh_authoritative_checkpoint() .expect_err("refresh must not skip a signed predecessor"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => fs::read(&writer_config.checkpoint_path).expect("read rejected writer cache"), writer_cache, "a rejected refresh must leave the local cache unchanged");
     }
 
     #[test]
@@ -8821,26 +8653,9 @@ mod tests {
         fixture
             .checkpoint_store
             .set_next_cas_mode(MockCheckpointCasMode::RejectedNoCommit);
-        assert_eq!(
-            service
-                .compact_expired_with_archive(request.clone())
-                .expect_err("checkpoint failure follows durable archive install"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("failed checkpoint commit preserves source state")
-                .challenge_count,
-            1
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("failed checkpoint commit preserves source session")
-                .session_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(request.clone()) .expect_err("checkpoint failure follows durable archive install"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("failed checkpoint commit preserves source state") .challenge_count, 1);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("failed checkpoint commit preserves source session") .session_count, 1);
         assert_eq!(archive.retained_artifact_count(), 1);
         assert_eq!(archive.install_call_count(), 1);
 
@@ -8859,35 +8674,15 @@ mod tests {
         assert_eq!(head.session_count, 1);
         assert_eq!(archive.retained_artifact_count(), 1);
         assert_eq!(archive.install_call_count(), 2);
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("compacted authoritative status")
-                .challenge_count,
-            0
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("expired session was compacted")
-                .session_count,
-            0
-        );
-        assert_eq!(
-            service
-                .compaction_archive_head()
-                .expect("read signed archive head"),
-            Some(head.clone())
-        );
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("compacted authoritative status") .challenge_count, 0);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("expired session was compacted") .session_count, 0);
+        evidence_viewer_exact_check!(eq => service .compaction_archive_head() .expect("read signed archive head"), Some(head.clone()));
         let compacted_checkpoint = current_checkpoint_digest(&service);
         let projection = service
             .transparency_projection(compacted_checkpoint, None, 16)
             .expect("project exact signed compaction state");
         assert_eq!(projection.compaction_archive_head, Some(head.clone()));
-        assert_eq!(
-            projection.checkpoint_anchor.compaction_archive_head_digest,
-            Some(head.head_digest)
-        );
+        evidence_viewer_exact_check!(eq => projection.checkpoint_anchor.compaction_archive_head_digest, Some(head.head_digest));
         projection
             .verify(
                 &fixture.config.receipt_signer_handle,
@@ -8896,68 +8691,22 @@ mod tests {
             .expect("verify archive-bound transparency projection");
         let mut omitted_archive = projection;
         omitted_archive.compaction_archive_head = None;
-        assert_eq!(
-            omitted_archive.verify(
-                &fixture.config.receipt_signer_handle,
-                fixture.config.receipt_signer_public_key,
-            ),
-            Err(EvidenceViewerErrorV1::InvalidCheckpoint)
-        );
+        evidence_viewer_exact_check!(eq => omitted_archive.verify( &fixture.config.receipt_signer_handle, fixture.config.receipt_signer_public_key, ), Err(EvidenceViewerErrorV1::InvalidCheckpoint));
 
         let install_calls = archive.install_call_count();
         let read_calls = archive.read_call_count();
-        assert_eq!(
-            service
-                .compact_expired_with_archive(request.clone())
-                .expect("completed transition is an exact readback replay"),
-            head
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(request.clone()) .expect("completed transition is an exact readback replay"), head);
         assert_eq!(archive.install_call_count(), install_calls);
         assert_eq!(archive.read_call_count(), read_calls + 1);
 
         let webauthn_calls = fixture.webauthn.issue_call_count();
-        assert_eq!(
-            service
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xD1; 32],
-                    now_unix_ms: BASE_UNIX_MS,
-                })
-                .expect_err("archived challenge idempotency remains fenced"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
-        assert_eq!(
-            fixture.webauthn.issue_call_count(),
-            webauthn_calls,
-            "archive compaction must retain a replay tombstone"
-        );
+        evidence_viewer_exact_check!(eq => service .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xD1; 32], now_unix_ms: BASE_UNIX_MS, }) .expect_err("archived challenge idempotency remains fenced"), EvidenceViewerErrorV1::AuthenticationRejected);
+        evidence_viewer_exact_check!(eq => fixture.webauthn.issue_call_count(), webauthn_calls, "archive compaction must retain a replay tombstone");
 
         let reopened = fixture.open();
-        assert_eq!(
-            reopened
-                .compaction_archive_head()
-                .expect("reopen signed archive head"),
-            Some(head)
-        );
-        assert_eq!(
-            reopened
-                .audit_status()
-                .expect("reopened compacted checkpoint")
-                .challenge_count,
-            0
-        );
-        assert_eq!(
-            reopened
-                .audit_status()
-                .expect("reopened compacted session state")
-                .session_count,
-            0
-        );
+        evidence_viewer_exact_check!(eq => reopened .compaction_archive_head() .expect("reopen signed archive head"), Some(head));
+        evidence_viewer_exact_check!(eq => reopened .audit_status() .expect("reopened compacted checkpoint") .challenge_count, 0);
+        evidence_viewer_exact_check!(eq => reopened .audit_status() .expect("reopened compacted session state") .session_count, 0);
     }
 
     #[test]
@@ -8966,10 +8715,7 @@ mod tests {
         fixture.config.compaction_interval_ms = EVIDENCE_VIEWER_MIN_COMPACTION_INTERVAL_MS_V1;
         fixture.config.compaction_max_records = 1;
         let service = fixture.open();
-        assert_eq!(
-            service.compaction_interval_ms(),
-            EVIDENCE_VIEWER_MIN_COMPACTION_INTERVAL_MS_V1
-        );
+        evidence_viewer_exact_check!(eq => service.compaction_interval_ms(), EVIDENCE_VIEWER_MIN_COMPACTION_INTERVAL_MS_V1);
         for idempotency_key in [[0xE1; 32], [0xE2; 32]] {
             fixture.issue_challenge(
                 &service,
@@ -8986,13 +8732,7 @@ mod tests {
             .expect("one expired record");
         assert_eq!(first.challenge_count, 1);
         assert_eq!(first.session_count, 0);
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("first bounded compaction status")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("first bounded compaction status") .challenge_count, 1);
         let second = service
             .compact_expired_tick(cutoff)
             .expect("second bounded compaction tick")
@@ -9001,19 +8741,8 @@ mod tests {
         assert_eq!(second.predecessor_head_digest, Some(first.head_digest));
         assert_eq!(second.predecessor_operation_id, Some(first.operation_id));
         assert_eq!(second.challenge_count, 1);
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("second bounded compaction status")
-                .challenge_count,
-            0
-        );
-        assert_eq!(
-            service
-                .compact_expired_tick(cutoff)
-                .expect("empty bounded compaction tick"),
-            None
-        );
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("second bounded compaction status") .challenge_count, 0);
+        evidence_viewer_exact_check!(eq => service .compact_expired_tick(cutoff) .expect("empty bounded compaction tick"), None);
     }
 
     #[test]
@@ -9051,30 +8780,17 @@ mod tests {
         missing_fixture.config.compaction_max_records = 1;
         let (missing_service, first, second) = build_two_generation_archive(&missing_fixture);
         assert_eq!(second.predecessor_head_digest, Some(first.head_digest));
-        assert_eq!(
-            second.predecessor_operation_id,
-            Some(first.operation_id),
-            "the signed successor must retain a recoverable predecessor operation"
-        );
+        evidence_viewer_exact_check!(eq => second.predecessor_operation_id, Some(first.operation_id), "the signed successor must retain a recoverable predecessor operation");
         verify_compaction_archive_lineage_link(&second, &first)
             .expect("contiguous authenticated generations");
         let mut jumped = second.clone();
         jumped.generation = jumped.generation.saturating_add(1);
-        assert_eq!(
-            verify_compaction_archive_lineage_link(&jumped, &first),
-            Err(EvidenceViewerErrorV1::InvalidCheckpoint),
-            "a signed lineage link must reject generation jumps"
-        );
+        evidence_viewer_exact_check!(eq => verify_compaction_archive_lineage_link(&jumped, &first), Err(EvidenceViewerErrorV1::InvalidCheckpoint), "a signed lineage link must reject generation jumps");
         drop(missing_service);
         missing_fixture
             .compaction_archive
             .remove_artifact(first.operation_id);
-        assert_eq!(
-            missing_fixture
-                .open_with(missing_fixture.config.clone(), missing_fixture.deps.clone(),)
-                .expect_err("restart must fail when an old generation is missing"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => missing_fixture .open_with(missing_fixture.config.clone(), missing_fixture.deps.clone(),) .expect_err("restart must fail when an old generation is missing"), EvidenceViewerErrorV1::RuntimeUnavailable);
 
         let mut corrupt_fixture = EvidenceViewerFixture::new();
         corrupt_fixture.config.compaction_max_records = 1;
@@ -9090,12 +8806,7 @@ mod tests {
         corrupt_fixture
             .compaction_archive
             .replace_artifact(corrupt_first.operation_id, corrupt_bytes);
-        assert_eq!(
-            corrupt_fixture
-                .open_with(corrupt_fixture.config.clone(), corrupt_fixture.deps.clone(),)
-                .expect_err("restart must fail when an old generation is corrupt"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => corrupt_fixture .open_with(corrupt_fixture.config.clone(), corrupt_fixture.deps.clone(),) .expect_err("restart must fail when an old generation is corrupt"), EvidenceViewerErrorV1::InvalidCheckpoint);
     }
 
     #[test]
@@ -9113,10 +8824,7 @@ mod tests {
         let service = fixture
             .open_with(second_config.clone(), second_deps.clone())
             .expect("open with one exactly-next governed archive epoch pending");
-        assert_eq!(
-            current_compaction_archive_head(&service),
-            Some(first.clone())
-        );
+        evidence_viewer_exact_check!(eq => current_compaction_archive_head(&service), Some(first.clone()));
 
         fixture.issue_challenge(
             &service,
@@ -9132,12 +8840,7 @@ mod tests {
         assert_eq!(second.generation, first.generation + 1);
         assert_eq!(second.archive_revision, 2);
         assert_eq!(second.archive_policy_digest, second_policy);
-        assert_eq!(
-            second.archive_public_key,
-            SigningKey::from_bytes(&second_seed)
-                .verifying_key()
-                .to_bytes()
-        );
+        evidence_viewer_exact_check!(eq => second.archive_public_key, SigningKey::from_bytes(&second_seed) .verifying_key() .to_bytes());
         verify_compaction_archive_lineage_link(&second, &first)
             .expect("service-signed exactly-next archive transition");
         drop(service);
@@ -9146,12 +8849,7 @@ mod tests {
             .open_with(second_config, second_deps)
             .expect("restart verifies both historical archive identities");
         assert_eq!(current_compaction_archive_head(&reopened), Some(second));
-        assert!(
-            second_archive
-                .read(first.operation_id)
-                .expect("qualified current archive reads historical operation")
-                .is_some()
-        );
+        evidence_viewer_exact_check!(bool => second_archive .read(first.operation_id) .expect("qualified current archive reads historical operation") .is_some());
     }
 
     #[test]
@@ -9164,12 +8862,7 @@ mod tests {
             [0xC6; 32],
             [0x63; 32],
         );
-        assert_eq!(
-            fixture
-                .open_with(config, deps)
-                .expect_err("archive configuration cannot skip an unpublished epoch"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(config, deps) .expect_err("archive configuration cannot skip an unpublished epoch"), EvidenceViewerErrorV1::InvalidCheckpoint);
     }
 
     #[test]
@@ -9182,12 +8875,7 @@ mod tests {
             [0xD6; 32],
             [0x64; 32],
         );
-        assert_eq!(
-            fixture
-                .open_with(config, deps)
-                .expect_err("same-revision archive identity substitution must fail"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(config, deps) .expect_err("same-revision archive identity substitution must fail"), EvidenceViewerErrorV1::InvalidCheckpoint);
     }
 
     #[test]
@@ -9208,12 +8896,7 @@ mod tests {
         config.compaction_archive_public_key = archive.signing_public_key();
         let mut deps = fixture.deps.clone();
         deps.compaction_archive = archive;
-        assert_eq!(
-            fixture
-                .open_with(config, deps)
-                .expect_err("archive namespace cannot change across an identity epoch"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(config, deps) .expect_err("archive namespace cannot change across an identity epoch"), EvidenceViewerErrorV1::InvalidCheckpoint);
     }
 
     #[test]
@@ -9250,12 +8933,7 @@ mod tests {
             TEST_COMPACTION_ARCHIVE_QUALIFICATION.policy_digest(),
             TEST_COMPACTION_ARCHIVE_SIGNING_SEED,
         );
-        assert_eq!(
-            fixture
-                .open_with(rollback_config, rollback_deps)
-                .expect_err("archive provider revision rollback must fail"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(rollback_config, rollback_deps) .expect_err("archive provider revision rollback must fail"), EvidenceViewerErrorV1::InvalidCheckpoint);
     }
 
     #[test]
@@ -9301,20 +8979,9 @@ mod tests {
             [0xB5; 32],
             BASE_UNIX_MS + 2,
         );
-        assert_eq!(
-            service
-                .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms + 2)
-                .expect_err("a retired archive key cannot become a new head"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms + 2) .expect_err("a retired archive key cannot become a new head"), EvidenceViewerErrorV1::InvalidCheckpoint);
         assert_eq!(third_archive.install_call_count(), 0);
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("retired-key rejection preserves source state")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("retired-key rejection preserves source state") .challenge_count, 1);
     }
 
     #[test]
@@ -9360,12 +9027,7 @@ mod tests {
             [0xB7; 32],
             BASE_UNIX_MS + 2,
         );
-        assert_eq!(
-            service
-                .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms + 2)
-                .expect_err("a retired archive policy cannot become a new head"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms + 2) .expect_err("a retired archive policy cannot become a new head"), EvidenceViewerErrorV1::InvalidCheckpoint);
         assert_eq!(third_archive.install_call_count(), 0);
     }
 
@@ -9394,14 +9056,7 @@ mod tests {
             .signing_key
             .sign(&compaction_archive_receipt_message(&forged))
             .to_bytes();
-        assert_eq!(
-            forged.verify(
-                &fixture.config.receipt_signer_handle,
-                fixture.config.receipt_signer_public_key,
-            ),
-            Err(EvidenceViewerErrorV1::InvalidCheckpoint),
-            "an archive receipt cannot authorize a transition without the governed service signature"
-        );
+        evidence_viewer_exact_check!(eq => forged.verify( &fixture.config.receipt_signer_handle, fixture.config.receipt_signer_public_key, ), Err(EvidenceViewerErrorV1::InvalidCheckpoint), "an archive receipt cannot authorize a transition without the governed service signature");
     }
 
     #[test]
@@ -9444,13 +9099,7 @@ mod tests {
         let error =
             norito::decode_from_bytes_with_limits::<Vec<ChallengeRecordV1>>(&framed, limits)
                 .expect_err("maximal declared record count must fail before allocation");
-        assert!(matches!(
-            error,
-            norito::core::Error::SequenceLengthExceeded {
-                length: u64::MAX,
-                limit: 7
-            }
-        ));
+        evidence_viewer_exact_check!(bool => matches!( error, norito::core::Error::SequenceLengthExceeded { length: u64::MAX, limit: 7 } ));
     }
 
     #[test]
@@ -9468,19 +9117,8 @@ mod tests {
             .compaction_archive
             .qualification
             .drift_policy_after_next_operation([0xF2; 32]);
-        assert_eq!(
-            service
-                .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms)
-                .expect_err("archive policy drift must fail closed"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("archive drift preserves source state")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_tick(BASE_UNIX_MS + fixture.config.challenge_ttl_ms) .expect_err("archive policy drift must fail closed"), EvidenceViewerErrorV1::RuntimeUnavailable);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("archive drift preserves source state") .challenge_count, 1);
     }
 
     #[test]
@@ -9509,33 +9147,14 @@ mod tests {
         ));
         let mut substituted_deps = fixture.deps.clone();
         substituted_deps.compaction_archive = substituted_archive.clone();
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), substituted_deps)
-                .expect_err("substituted archive identity must fail"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), substituted_deps) .expect_err("substituted archive identity must fail"), EvidenceViewerErrorV1::InvalidConfig);
         assert_eq!(substituted_archive.install_call_count(), 0);
 
         let checkpoint_cas_calls = fixture.checkpoint_store.cas_call_count();
         archive.append_trailing_on_next_read();
-        assert_eq!(
-            service
-                .compact_expired_with_archive(request.clone())
-                .expect_err("trailing archive data must fail closed"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
-        assert_eq!(
-            fixture.checkpoint_store.cas_call_count(),
-            checkpoint_cas_calls
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("trailing readback cannot prune")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(request.clone()) .expect_err("trailing archive data must fail closed"), EvidenceViewerErrorV1::InvalidCheckpoint);
+        evidence_viewer_exact_check!(eq => fixture.checkpoint_store.cas_call_count(), checkpoint_cas_calls);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("trailing readback cannot prune") .challenge_count, 1);
 
         let operation_id = archive.sole_operation_id();
         let canonical = archive.artifact(operation_id);
@@ -9551,23 +9170,9 @@ mod tests {
             operation_id,
             norito::to_bytes(&forged).expect("encode forged canonical artifact"),
         );
-        assert_eq!(
-            service
-                .compact_expired_with_archive(request.clone())
-                .expect_err("forged signed readback must fail closed"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
-        assert_eq!(
-            fixture.checkpoint_store.cas_call_count(),
-            checkpoint_cas_calls
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect("forged readback cannot prune")
-                .challenge_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(request.clone()) .expect_err("forged signed readback must fail closed"), EvidenceViewerErrorV1::InvalidCheckpoint);
+        evidence_viewer_exact_check!(eq => fixture.checkpoint_store.cas_call_count(), checkpoint_cas_calls);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect("forged readback cannot prune") .challenge_count, 1);
 
         archive.replace_artifact(operation_id, canonical);
         let head = service
@@ -9575,31 +9180,10 @@ mod tests {
             .expect("install verified artifact after adversarial readbacks");
         let mut forged_head = head.clone();
         forged_head.signature[0] ^= 1;
-        assert_eq!(
-            forged_head.verify(
-                &fixture.config.receipt_signer_handle,
-                fixture.config.receipt_signer_public_key,
-            ),
-            Err(EvidenceViewerErrorV1::InvalidCheckpoint)
-        );
+        evidence_viewer_exact_check!(eq => forged_head.verify( &fixture.config.receipt_signer_handle, fixture.config.receipt_signer_public_key, ), Err(EvidenceViewerErrorV1::InvalidCheckpoint));
         archive.corrupt_signature(head.operation_id);
-        assert_eq!(
-            service
-                .compact_expired_with_archive(EvidenceViewerCompactionArchiveRequestV1 {
-                    expected_checkpoint_anchor: head.source_checkpoint_anchor.clone(),
-                    expected_archive_head_digest: head.predecessor_head_digest,
-                    compacted_through_unix_ms: head.compacted_through_unix_ms,
-                    maximum_records: head.maximum_records,
-                })
-                .expect_err("forged archive receipt signature must fail closed"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), fixture.deps.clone())
-                .expect_err("restart must re-read and verify the current archive artifact"),
-            EvidenceViewerErrorV1::InvalidCheckpoint
-        );
+        evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(EvidenceViewerCompactionArchiveRequestV1 { expected_checkpoint_anchor: head.source_checkpoint_anchor.clone(), expected_archive_head_digest: head.predecessor_head_digest, compacted_through_unix_ms: head.compacted_through_unix_ms, maximum_records: head.maximum_records, }) .expect_err("forged archive receipt signature must fail closed"), EvidenceViewerErrorV1::InvalidCheckpoint);
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), fixture.deps.clone()) .expect_err("restart must re-read and verify the current archive artifact"), EvidenceViewerErrorV1::InvalidCheckpoint);
 
         let mut skipped_generation = head.clone();
         skipped_generation.generation = 2;
@@ -9624,14 +9208,7 @@ mod tests {
             .signing_key
             .sign(&compaction_archive_receipt_message(&skipped_generation))
             .to_bytes();
-        assert_eq!(
-            skipped_generation.verify(
-                &fixture.config.receipt_signer_handle,
-                fixture.config.receipt_signer_public_key,
-            ),
-            Err(EvidenceViewerErrorV1::InvalidCheckpoint),
-            "even a correctly signed skipped generation must be rejected"
-        );
+        evidence_viewer_exact_check!(eq => skipped_generation.verify( &fixture.config.receipt_signer_handle, fixture.config.receipt_signer_public_key, ), Err(EvidenceViewerErrorV1::InvalidCheckpoint), "even a correctly signed skipped generation must be rejected");
 
         fixture.issue_challenge(
             &service,
@@ -9646,23 +9223,9 @@ mod tests {
             .checkpoint_anchor;
         let install_calls = archive.install_call_count();
         for substituted_predecessor in [None, Some([0xD4; 32])] {
-            assert_eq!(
-                service
-                    .compact_expired_with_archive(EvidenceViewerCompactionArchiveRequestV1 {
-                        expected_checkpoint_anchor: current_anchor.clone(),
-                        expected_archive_head_digest: substituted_predecessor,
-                        compacted_through_unix_ms: BASE_UNIX_MS + 120_001,
-                        maximum_records: 1,
-                    })
-                    .expect_err("rollback/forked archive predecessor must fail"),
-                EvidenceViewerErrorV1::CheckpointChanged
-            );
+            evidence_viewer_exact_check!(eq => service .compact_expired_with_archive(EvidenceViewerCompactionArchiveRequestV1 { expected_checkpoint_anchor: current_anchor.clone(), expected_archive_head_digest: substituted_predecessor, compacted_through_unix_ms: BASE_UNIX_MS + 120_001, maximum_records: 1, }) .expect_err("rollback/forked archive predecessor must fail"), EvidenceViewerErrorV1::CheckpointChanged);
         }
-        assert_eq!(
-            archive.install_call_count(),
-            install_calls,
-            "forked or rolled-back fences must fail before archive installation"
-        );
+        evidence_viewer_exact_check!(eq => archive.install_call_count(), install_calls, "forked or rolled-back fences must fail before archive installation");
     }
 
     #[test]
@@ -9679,21 +9242,8 @@ mod tests {
             [0xC1; 32],
             BASE_UNIX_MS,
         );
-        assert_eq!(
-            committed_service
-                .audit_status()
-                .expect("exact committed readback is accepted")
-                .challenge_count,
-            1
-        );
-        assert_eq!(
-            committed_fixture
-                .checkpoint_store
-                .current()
-                .expect("committed ambiguous successor")
-                .generation,
-            2
-        );
+        evidence_viewer_exact_check!(eq => committed_service .audit_status() .expect("exact committed readback is accepted") .challenge_count, 1);
+        evidence_viewer_exact_check!(eq => committed_fixture .checkpoint_store .current() .expect("committed ambiguous successor") .generation, 2);
 
         let unchanged_fixture = EvidenceViewerFixture::new();
         let unchanged_service = unchanged_fixture.open();
@@ -9704,32 +9254,9 @@ mod tests {
         unchanged_fixture
             .checkpoint_store
             .set_next_cas_mode(MockCheckpointCasMode::AmbiguousNoCommit);
-        assert_eq!(
-            unchanged_service
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: unchanged_fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xC2; 32],
-                    now_unix_ms: BASE_UNIX_MS,
-                })
-                .expect_err("unchanged readback must not claim a commit"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            unchanged_fixture.checkpoint_store.current(),
-            Some(predecessor)
-        );
-        assert_eq!(
-            unchanged_service
-                .audit_status()
-                .expect("definite unchanged predecessor permits rollback")
-                .challenge_count,
-            0
-        );
+        evidence_viewer_exact_check!(eq => unchanged_service .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: unchanged_fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xC2; 32], now_unix_ms: BASE_UNIX_MS, }) .expect_err("unchanged readback must not claim a commit"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => unchanged_fixture.checkpoint_store.current(), Some(predecessor));
+        evidence_viewer_exact_check!(eq => unchanged_service .audit_status() .expect("definite unchanged predecessor permits rollback") .challenge_count, 0);
     }
 
     #[test]
@@ -9760,58 +9287,15 @@ mod tests {
             .checkpoint_store
             .set_next_cas_mode(MockCheckpointCasMode::RaceWith(Box::new(competing.clone())));
 
-        assert_eq!(
-            writer
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xC3; 32],
-                    now_unix_ms: BASE_UNIX_MS,
-                })
-                .expect_err("competing authoritative successor must fail the local writer"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            writer
-                .audit_status()
-                .expect("writer adopts the authenticated competing successor")
-                .challenge_count,
-            0
-        );
-        assert_eq!(
-            writer
-                .state
-                .lock()
-                .expect("writer state lock")
-                .checkpoint_record
-                .as_ref(),
-            Some(&competing)
-        );
-        assert_eq!(
-            read_local_checkpoint_store_record(&fixture.config, &writer.checkpoint_store)
-                .expect("read automatically refreshed writer cache"),
-            Some(competing.clone())
-        );
-        assert_eq!(
-            replica
-                .audit_status()
-                .expect_err("the other live replica is now fenced"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
+        evidence_viewer_exact_check!(eq => writer .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xC3; 32], now_unix_ms: BASE_UNIX_MS, }) .expect_err("competing authoritative successor must fail the local writer"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => writer .audit_status() .expect("writer adopts the authenticated competing successor") .challenge_count, 0);
+        evidence_viewer_exact_check!(eq => writer .state .lock() .expect("writer state lock") .checkpoint_record .as_ref(), Some(&competing));
+        evidence_viewer_exact_check!(eq => read_local_checkpoint_store_record(&fixture.config, &writer.checkpoint_store) .expect("read automatically refreshed writer cache"), Some(competing.clone()));
+        evidence_viewer_exact_check!(eq => replica .audit_status() .expect_err("the other live replica is now fenced"), EvidenceViewerErrorV1::CheckpointChanged);
         replica
             .refresh_authoritative_checkpoint()
             .expect("second replica adopts the exact direct successor");
-        assert_eq!(
-            replica
-                .audit_status()
-                .expect("both live replicas remain usable")
-                .challenge_count,
-            0
-        );
+        evidence_viewer_exact_check!(eq => replica .audit_status() .expect("both live replicas remain usable") .challenge_count, 0);
     }
 
     #[test]
@@ -9860,27 +9344,8 @@ mod tests {
             .checkpoint_store
             .set_next_cas_mode(MockCheckpointCasMode::RaceWith(Box::new(jumped)));
 
-        assert_eq!(
-            service
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Juror,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0xCC; 32],
-                    now_unix_ms: BASE_UNIX_MS,
-                })
-                .expect_err("generation-jump race must be treated as unverifiable"),
-            EvidenceViewerErrorV1::CheckpointUnavailable
-        );
-        assert_eq!(
-            service
-                .audit_status()
-                .expect_err("unverifiable race must poison process-local state"),
-            EvidenceViewerErrorV1::CheckpointUnavailable
-        );
+        evidence_viewer_exact_check!(eq => service .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Juror, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0xCC; 32], now_unix_ms: BASE_UNIX_MS, }) .expect_err("generation-jump race must be treated as unverifiable"), EvidenceViewerErrorV1::CheckpointUnavailable);
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect_err("unverifiable race must poison process-local state"), EvidenceViewerErrorV1::CheckpointUnavailable);
     }
 
     #[test]
@@ -9901,31 +9366,13 @@ mod tests {
         drop(service);
 
         let restarted = fixture.open();
-        assert_eq!(
-            restarted
-                .audit_status()
-                .expect("single predecessor cache is repaired")
-                .challenge_count,
-            1
-        );
-        assert_eq!(
-            read_local_checkpoint_store_record(&fixture.config, &restarted.checkpoint_store)
-                .expect("read repaired cache"),
-            Some(authoritative.clone())
-        );
+        evidence_viewer_exact_check!(eq => restarted .audit_status() .expect("single predecessor cache is repaired") .challenge_count, 1);
+        evidence_viewer_exact_check!(eq => read_local_checkpoint_store_record(&fixture.config, &restarted.checkpoint_store) .expect("read repaired cache"), Some(authoritative.clone()));
         drop(restarted);
 
         std::fs::remove_file(&fixture.config.checkpoint_path).expect("remove local cache");
         let cacheless_restart = fixture.open();
-        assert_eq!(
-            cacheless_restart
-                .state
-                .lock()
-                .expect("cacheless restart state lock")
-                .checkpoint_record
-                .as_ref(),
-            Some(&authoritative)
-        );
+        evidence_viewer_exact_check!(eq => cacheless_restart .state .lock() .expect("cacheless restart state lock") .checkpoint_record .as_ref(), Some(&authoritative));
     }
 
     #[test]
@@ -9947,23 +9394,11 @@ mod tests {
             [0xC7; 32],
             BASE_UNIX_MS + 1,
         );
-        assert_eq!(
-            fixture
-                .checkpoint_store
-                .current()
-                .expect("two-generation successor")
-                .generation,
-            3
-        );
+        evidence_viewer_exact_check!(eq => fixture .checkpoint_store .current() .expect("two-generation successor") .generation, 3);
         write_local_checkpoint_store_record(&fixture.config, &genesis)
             .expect("install cache two generations behind");
         drop(service);
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), fixture.deps.clone())
-                .expect_err("multi-generation stale cache must fail closed"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), fixture.deps.clone()) .expect_err("multi-generation stale cache must fail closed"), EvidenceViewerErrorV1::CheckpointChanged);
     }
 
     #[test]
@@ -9985,12 +9420,7 @@ mod tests {
         checkpoint_tamper.revision = checkpoint_store_record_revision(&checkpoint_tamper);
         for tampered in [signature_tamper, revision_tamper, checkpoint_tamper] {
             fixture.checkpoint_store.replace_latest(Some(tampered));
-            assert_eq!(
-                fixture
-                    .open_with(fixture.config.clone(), fixture.deps.clone())
-                    .expect_err("forged authoritative record must fail startup"),
-                EvidenceViewerErrorV1::InvalidCheckpoint
-            );
+            evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), fixture.deps.clone()) .expect_err("forged authoritative record must fail startup"), EvidenceViewerErrorV1::InvalidCheckpoint);
         }
     }
 
@@ -10000,35 +9430,13 @@ mod tests {
         let substituted = Arc::new(MockCheckpointStore::new(
             "sealed:prod-unexpected-evidence-checkpoints",
         ));
-        assert_eq!(
-            EvidenceViewerServiceV1::open_with_checkpoint_store(
-                substituted_fixture.config.clone(),
-                substituted_fixture.deps.clone(),
-                substituted_fixture.node.clone(),
-                TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
-                TEST_CHECKPOINT_STORE_QUALIFICATION,
-                substituted.clone(),
-            )
-            .expect_err("substituted checkpoint store must fail startup"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => EvidenceViewerServiceV1::open_with_checkpoint_store( substituted_fixture.config.clone(), substituted_fixture.deps.clone(), substituted_fixture.node.clone(), TEST_CHECKPOINT_STORE_HANDLE.to_owned(), TEST_CHECKPOINT_STORE_QUALIFICATION, substituted.clone(), ) .expect_err("substituted checkpoint store must fail startup"), EvidenceViewerErrorV1::InvalidConfig);
         assert_eq!(substituted.load_call_count(), 0);
         assert!(!substituted_fixture.config.checkpoint_path.exists());
 
         let test_marked_fixture = EvidenceViewerFixture::new();
         let test_marked = Arc::new(MockCheckpointStore::new("sealed:test-evidence-checkpoints"));
-        assert_eq!(
-            EvidenceViewerServiceV1::open_with_checkpoint_store(
-                test_marked_fixture.config.clone(),
-                test_marked_fixture.deps.clone(),
-                test_marked_fixture.node.clone(),
-                "sealed:test-evidence-checkpoints".to_owned(),
-                TEST_CHECKPOINT_STORE_QUALIFICATION,
-                test_marked.clone(),
-            )
-            .expect_err("test-marked checkpoint store must fail startup"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => EvidenceViewerServiceV1::open_with_checkpoint_store( test_marked_fixture.config.clone(), test_marked_fixture.deps.clone(), test_marked_fixture.node.clone(), "sealed:test-evidence-checkpoints".to_owned(), TEST_CHECKPOINT_STORE_QUALIFICATION, test_marked.clone(), ) .expect_err("test-marked checkpoint store must fail startup"), EvidenceViewerErrorV1::InvalidConfig);
         assert_eq!(test_marked.load_call_count(), 0);
         assert!(!test_marked_fixture.config.checkpoint_path.exists());
 
@@ -10037,18 +9445,7 @@ mod tests {
         stale.qualification.set_failure(Some(
             EvidenceViewerRuntimeProviderReadinessErrorV1::Unavailable,
         ));
-        assert_eq!(
-            EvidenceViewerServiceV1::open_with_checkpoint_store(
-                stale_fixture.config.clone(),
-                stale_fixture.deps.clone(),
-                stale_fixture.node.clone(),
-                TEST_CHECKPOINT_STORE_HANDLE.to_owned(),
-                TEST_CHECKPOINT_STORE_QUALIFICATION,
-                stale.clone(),
-            )
-            .expect_err("stale checkpoint store must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => EvidenceViewerServiceV1::open_with_checkpoint_store( stale_fixture.config.clone(), stale_fixture.deps.clone(), stale_fixture.node.clone(), TEST_CHECKPOINT_STORE_HANDLE.to_owned(), TEST_CHECKPOINT_STORE_QUALIFICATION, stale.clone(), ) .expect_err("stale checkpoint store must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
         assert_eq!(stale.load_call_count(), 0);
         assert!(!stale_fixture.config.checkpoint_path.exists());
     }
@@ -10085,25 +9482,8 @@ mod tests {
         fixture
             .authorization
             .set_finalized_anchor(78, [0xA2; 32], BASE_UNIX_MS);
-        assert_eq!(
-            service
-                .manifest(
-                    issued.session.local_session.session_id,
-                    JUROR_ACCOUNT,
-                    &opaque(&initial_grant),
-                    [0xA3; 32],
-                    [0xA4; 32],
-                    BASE_UNIX_MS + 2,
-                )
-                .expect_err("rejected checkpoint CAS must suppress access response"),
-            EvidenceViewerErrorV1::CheckpointChanged
-        );
-        assert_eq!(
-            service
-                .transparency_projection(checkpoint_digest, None, 16)
-                .expect("projection rolls back after precommit failure"),
-            before
-        );
+        evidence_viewer_exact_check!(eq => service .manifest( issued.session.local_session.session_id, JUROR_ACCOUNT, &opaque(&initial_grant), [0xA3; 32], [0xA4; 32], BASE_UNIX_MS + 2, ) .expect_err("rejected checkpoint CAS must suppress access response"), EvidenceViewerErrorV1::CheckpointChanged);
+        evidence_viewer_exact_check!(eq => service .transparency_projection(checkpoint_digest, None, 16) .expect("projection rolls back after precommit failure"), before);
         let rolled_back_session = service
             .state
             .lock()
@@ -10124,12 +9504,7 @@ mod tests {
 
         drop(service);
         let restarted = fixture.open();
-        assert_eq!(
-            restarted
-                .transparency_projection(checkpoint_digest, None, 16)
-                .expect("restart from pre-access checkpoint"),
-            before
-        );
+        evidence_viewer_exact_check!(eq => restarted .transparency_projection(checkpoint_digest, None, 16) .expect("restart from pre-access checkpoint"), before);
         fixture
             .authorization
             .set_finalized_anchor(78, [0xA2; 32], BASE_UNIX_MS);
@@ -10169,10 +9544,7 @@ mod tests {
             idempotency_key: [0x12; 32],
             now_unix_ms: BASE_UNIX_MS + 1,
         });
-        assert_eq!(
-            substituted.expect_err("purpose substitution must fail"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
+        evidence_viewer_exact_check!(eq => substituted.expect_err("purpose substitution must fail"), EvidenceViewerErrorV1::AuthenticationRejected);
 
         let issued = fixture
             .create_session(
@@ -10183,18 +9555,7 @@ mod tests {
                 BASE_UNIX_MS + 2,
             )
             .expect("unmodified challenge remains usable");
-        assert_eq!(
-            fixture
-                .create_session(
-                    &service,
-                    &challenge_token,
-                    b"different-assertion",
-                    [0x14; 32],
-                    BASE_UNIX_MS + 3,
-                )
-                .expect_err("consumed challenge must not replay"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
+        evidence_viewer_exact_check!(eq => fixture .create_session( &service, &challenge_token, b"different-assertion", [0x14; 32], BASE_UNIX_MS + 3, ) .expect_err("consumed challenge must not replay"), EvidenceViewerErrorV1::AuthenticationRejected);
 
         let second_challenge = fixture.issue_challenge(
             &service,
@@ -10203,18 +9564,7 @@ mod tests {
             [0x15; 32],
             BASE_UNIX_MS + 4,
         );
-        assert_eq!(
-            fixture
-                .create_session(
-                    &service,
-                    second_challenge.challenge.expose(),
-                    b"valid-webauthn-assertion",
-                    [0x16; 32],
-                    BASE_UNIX_MS + 5,
-                )
-                .expect_err("assertion bytes must not be reused across challenges"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
+        evidence_viewer_exact_check!(eq => fixture .create_session( &service, second_challenge.challenge.expose(), b"valid-webauthn-assertion", [0x16; 32], BASE_UNIX_MS + 5, ) .expect_err("assertion bytes must not be reused across challenges"), EvidenceViewerErrorV1::AuthenticationRejected);
         let stale_challenge = fixture.issue_challenge(
             &service,
             JUROR_ACCOUNT,
@@ -10222,46 +9572,9 @@ mod tests {
             [0x19; 32],
             BASE_UNIX_MS + 6,
         );
-        assert_eq!(
-            fixture
-                .create_session(
-                    &service,
-                    stale_challenge.challenge.expose(),
-                    b"valid-webauthn-assertion-stale",
-                    [0x1A; 32],
-                    stale_challenge.expires_at_unix_ms,
-                )
-                .expect_err("challenge must expire at its exact boundary"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
-        assert_eq!(
-            service
-                .manifest(
-                    issued.session.local_session.session_id,
-                    LEGAL_ACCOUNT,
-                    &opaque(issued.grant.expose()),
-                    [0x17; 32],
-                    [0xB7; 32],
-                    stale_challenge.expires_at_unix_ms + 1,
-                )
-                .expect_err("account substitution must fail"),
-            EvidenceViewerErrorV1::SessionInactive
-        );
-        assert_eq!(
-            service
-                .issue_challenge(EvidenceViewerChallengeRequestV1 {
-                    case_id: CASE_ID.to_owned(),
-                    round_id: ROUND_ID.to_owned(),
-                    quarantine_id: fixture.quarantine_id,
-                    viewer_account: JUROR_ACCOUNT.to_owned(),
-                    role: EvidenceViewerRoleV1::Legal,
-                    purpose: REVIEW_PURPOSE.to_owned(),
-                    idempotency_key: [0x18; 32],
-                    now_unix_ms: stale_challenge.expires_at_unix_ms + 2,
-                })
-                .expect_err("role substitution must fail"),
-            EvidenceViewerErrorV1::Forbidden
-        );
+        evidence_viewer_exact_check!(eq => fixture .create_session( &service, stale_challenge.challenge.expose(), b"valid-webauthn-assertion-stale", [0x1A; 32], stale_challenge.expires_at_unix_ms, ) .expect_err("challenge must expire at its exact boundary"), EvidenceViewerErrorV1::AuthenticationRejected);
+        evidence_viewer_exact_check!(eq => service .manifest( issued.session.local_session.session_id, LEGAL_ACCOUNT, &opaque(issued.grant.expose()), [0x17; 32], [0xB7; 32], stale_challenge.expires_at_unix_ms + 1, ) .expect_err("account substitution must fail"), EvidenceViewerErrorV1::SessionInactive);
+        evidence_viewer_exact_check!(eq => service .issue_challenge(EvidenceViewerChallengeRequestV1 { case_id: CASE_ID.to_owned(), round_id: ROUND_ID.to_owned(), quarantine_id: fixture.quarantine_id, viewer_account: JUROR_ACCOUNT.to_owned(), role: EvidenceViewerRoleV1::Legal, purpose: REVIEW_PURPOSE.to_owned(), idempotency_key: [0x18; 32], now_unix_ms: stale_challenge.expires_at_unix_ms + 2, }) .expect_err("role substitution must fail"), EvidenceViewerErrorV1::Forbidden);
     }
 
     #[test]
@@ -10298,10 +9611,7 @@ mod tests {
                 BASE_UNIX_MS + 2,
             )
             .expect("place legal hold");
-        assert_eq!(
-            placement.body.kind,
-            EvidenceViewerReceiptKindV1::LegalHoldPlaced
-        );
+        evidence_viewer_exact_check!(eq => placement.body.kind, EvidenceViewerReceiptKindV1::LegalHoldPlaced);
         let retain_until = issued.session.local_session.expires_at_unix_ms
             + fixture.config.retention_after_expiry_ms;
         let (retention, _) = service
@@ -10317,33 +9627,12 @@ mod tests {
             )
             .expect("record legal-hold-aware retention");
         assert!(retention.legal_hold_precedence);
-        assert!(
-            service
-                .retention_due(retain_until, 16)
-                .expect("evaluate retention under hold")
-                .is_empty()
-        );
+        evidence_viewer_exact_check!(bool => service .retention_due(retain_until, 16) .expect("evaluate retention under hold") .is_empty());
 
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x26; 32],
-                    [0xB6; 32],
-                    BASE_UNIX_MS + 4,
-                )
-                .expect_err("active legal hold must prevent erasure"),
-            EvidenceViewerErrorV1::LegalHoldPrecedence
-        );
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x26; 32], [0xB6; 32], BASE_UNIX_MS + 4, ) .expect_err("active legal hold must prevent erasure"), EvidenceViewerErrorV1::LegalHoldPrecedence);
         assert_eq!(fixture.erasure.call_count(), 0);
         let denial_receipts = service.receipts(None, 16).expect("read denial receipt");
-        assert_eq!(
-            denial_receipts.last().map(|receipt| receipt.body.kind),
-            Some(EvidenceViewerReceiptKindV1::ErasureDeniedLegalHold)
-        );
+        evidence_viewer_exact_check!(eq => denial_receipts.last().map(|receipt| receipt.body.kind), Some(EvidenceViewerReceiptKindV1::ErasureDeniedLegalHold));
 
         let (released, _) = service
             .release_legal_hold(
@@ -10357,27 +9646,9 @@ mod tests {
             )
             .expect("release legal hold");
         assert_eq!(released.released_at_unix_ms, Some(BASE_UNIX_MS + 5));
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x28; 32],
-                    [0xB8; 32],
-                    BASE_UNIX_MS + 6,
-                )
-                .expect_err("retention deadline must prevent early erasure"),
-            EvidenceViewerErrorV1::RetentionActive
-        );
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x28; 32], [0xB8; 32], BASE_UNIX_MS + 6, ) .expect_err("retention deadline must prevent early erasure"), EvidenceViewerErrorV1::RetentionActive);
         assert_eq!(fixture.erasure.call_count(), 0);
-        assert_eq!(
-            service
-                .retention_due(retain_until, 16)
-                .expect("evaluate retention after release"),
-            vec![fixture.quarantine_id]
-        );
+        evidence_viewer_exact_check!(eq => service .retention_due(retain_until, 16) .expect("evaluate retention after release"), vec![fixture.quarantine_id]);
         let (erasure, receipt) = service
             .erase(
                 CASE_ID,
@@ -10390,49 +9661,12 @@ mod tests {
             )
             .expect("erase at exact retention boundary");
         assert_eq!(fixture.erasure.call_count(), 1);
-        assert_eq!(
-            receipt.body.kind,
-            EvidenceViewerReceiptKindV1::ErasureCompleted
-        );
+        evidence_viewer_exact_check!(eq => receipt.body.kind, EvidenceViewerReceiptKindV1::ErasureCompleted);
         assert_eq!(erasure.receipt_digest, receipt.receipt_digest);
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x28; 32],
-                    [0xB8; 32],
-                    retain_until + 1,
-                )
-                .expect_err("completed erasure idempotency key must not replay"),
-            EvidenceViewerErrorV1::AuthenticationRejected
-        );
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x28; 32], [0xB8; 32], retain_until + 1, ) .expect_err("completed erasure idempotency key must not replay"), EvidenceViewerErrorV1::AuthenticationRejected);
         assert_eq!(fixture.erasure.call_count(), 1);
-        assert!(
-            service
-                .state
-                .lock()
-                .expect("service state lock")
-                .sessions
-                .get(&session_id)
-                .expect("persisted session")
-                .revoked
-        );
-        assert_eq!(
-            service
-                .manifest(
-                    session_id,
-                    JUROR_ACCOUNT,
-                    &opaque(&active_grant),
-                    [0x2A; 32],
-                    [0xBA; 32],
-                    retain_until + 2,
-                )
-                .expect_err("erasure must revoke active sessions"),
-            EvidenceViewerErrorV1::SessionInactive
-        );
+        evidence_viewer_exact_check!(bool => service .state .lock() .expect("service state lock") .sessions .get(&session_id) .expect("persisted session") .revoked);
+        evidence_viewer_exact_check!(eq => service .manifest( session_id, JUROR_ACCOUNT, &opaque(&active_grant), [0x2A; 32], [0xBA; 32], retain_until + 2, ) .expect_err("erasure must revoke active sessions"), EvidenceViewerErrorV1::SessionInactive);
 
         drop(service);
         let restarted = fixture.open();
@@ -10444,40 +9678,14 @@ mod tests {
         assert_eq!(status.erasure_count, 1);
         let receipts = restarted.receipts(None, 16).expect("restart receipt chain");
         assert_receipt_chain(&receipts, &fixture.config);
-        assert_eq!(
-            receipts
-                .iter()
-                .map(|receipt| receipt.body.kind)
-                .collect::<Vec<_>>(),
-            vec![
-                EvidenceViewerReceiptKindV1::SessionIssued,
-                EvidenceViewerReceiptKindV1::LegalHoldPlaced,
-                EvidenceViewerReceiptKindV1::RetentionEvaluated,
-                EvidenceViewerReceiptKindV1::ErasureDeniedLegalHold,
-                EvidenceViewerReceiptKindV1::LegalHoldReleased,
-                EvidenceViewerReceiptKindV1::ErasureCompleted,
-            ]
-        );
+        evidence_viewer_exact_check!(eq => receipts .iter() .map(|receipt| receipt.body.kind) .collect::<Vec<_>>(), vec![ EvidenceViewerReceiptKindV1::SessionIssued, EvidenceViewerReceiptKindV1::LegalHoldPlaced, EvidenceViewerReceiptKindV1::RetentionEvaluated, EvidenceViewerReceiptKindV1::ErasureDeniedLegalHold, EvidenceViewerReceiptKindV1::LegalHoldReleased, EvidenceViewerReceiptKindV1::ErasureCompleted, ]);
     }
 
     #[test]
     fn default_retention_uses_latest_session_expiry_and_never_erases_without_a_deadline() {
         let fixture = EvidenceViewerFixture::new();
         let service = fixture.open();
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x61; 32],
-                    [0xD1; 32],
-                    BASE_UNIX_MS,
-                )
-                .expect_err("object without a retention basis must not be erased"),
-            EvidenceViewerErrorV1::RetentionActive
-        );
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x61; 32], [0xD1; 32], BASE_UNIX_MS, ) .expect_err("object without a retention basis must not be erased"), EvidenceViewerErrorV1::RetentionActive);
         assert_eq!(fixture.erasure.call_count(), 0);
 
         let first_challenge = fixture.issue_challenge(
@@ -10517,34 +9725,10 @@ mod tests {
         let latest_deadline = second.session.local_session.expires_at_unix_ms
             + fixture.config.retention_after_expiry_ms;
         assert!(latest_deadline > first_deadline);
-        assert!(
-            service
-                .retention_due(first_deadline, 16)
-                .expect("evaluate first-session deadline")
-                .is_empty(),
-            "the later session must extend default retention"
-        );
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x66; 32],
-                    [0xD6; 32],
-                    first_deadline,
-                )
-                .expect_err("latest session must extend erasure deadline"),
-            EvidenceViewerErrorV1::RetentionActive
-        );
+        evidence_viewer_exact_check!(bool => service .retention_due(first_deadline, 16) .expect("evaluate first-session deadline") .is_empty(), "the later session must extend default retention");
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x66; 32], [0xD6; 32], first_deadline, ) .expect_err("latest session must extend erasure deadline"), EvidenceViewerErrorV1::RetentionActive);
         assert_eq!(fixture.erasure.call_count(), 0);
-        assert_eq!(
-            service
-                .retention_due(latest_deadline, 16)
-                .expect("evaluate exact latest deadline"),
-            vec![fixture.quarantine_id]
-        );
+        evidence_viewer_exact_check!(eq => service .retention_due(latest_deadline, 16) .expect("evaluate exact latest deadline"), vec![fixture.quarantine_id]);
         service
             .erase(
                 CASE_ID,
@@ -10589,38 +9773,14 @@ mod tests {
         {
             let state = service.state.lock().expect("compacted state lock");
             assert!(state.sessions.is_empty());
-            assert_eq!(
-                state
-                    .default_retention_floors
-                    .get(&fixture.quarantine_id)
-                    .map(|floor| floor.retain_until_unix_ms),
-                Some(retention_deadline)
-            );
+            evidence_viewer_exact_check!(eq => state .default_retention_floors .get(&fixture.quarantine_id) .map(|floor| floor.retain_until_unix_ms), Some(retention_deadline));
         }
         drop(service);
 
         let reopened = fixture.open();
-        assert_eq!(
-            reopened
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x6A; 32],
-                    [0xDA; 32],
-                    retention_deadline - 1,
-                )
-                .expect_err("compaction must not erase the default retention floor"),
-            EvidenceViewerErrorV1::RetentionActive
-        );
+        evidence_viewer_exact_check!(eq => reopened .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x6A; 32], [0xDA; 32], retention_deadline - 1, ) .expect_err("compaction must not erase the default retention floor"), EvidenceViewerErrorV1::RetentionActive);
         assert_eq!(fixture.erasure.call_count(), 0);
-        assert_eq!(
-            reopened
-                .retention_due(retention_deadline, 16)
-                .expect("compacted object becomes due at the retained boundary"),
-            vec![fixture.quarantine_id]
-        );
+        evidence_viewer_exact_check!(eq => reopened .retention_due(retention_deadline, 16) .expect("compacted object becomes due at the retained boundary"), vec![fixture.quarantine_id]);
         reopened
             .erase(
                 CASE_ID,
@@ -10633,15 +9793,7 @@ mod tests {
             )
             .expect("erase at the retained boundary");
         assert_eq!(fixture.erasure.call_count(), 1);
-        assert!(
-            !reopened
-                .state
-                .lock()
-                .expect("post-erasure state lock")
-                .default_retention_floors
-                .contains_key(&fixture.quarantine_id),
-            "a completed erasure removes the no-longer-needed retention floor"
-        );
+        evidence_viewer_exact_check!(bool => !reopened .state .lock() .expect("post-erasure state lock") .default_retention_floors .contains_key(&fixture.quarantine_id), "a completed erasure removes the no-longer-needed retention floor");
     }
 
     #[test]
@@ -10689,44 +9841,18 @@ mod tests {
             .expect("erased session remains eligible for archival");
         assert_eq!(head.session_count, 1);
         assert_eq!(fixture.compaction_archive.retained_artifact_count(), 1);
-        assert_eq!(
-            fixture
-                .checkpoint_store
-                .current()
-                .expect("committable post-compaction checkpoint")
-                .generation,
-            source_generation + 1,
-            "the installed archive must have a matching committed checkpoint"
-        );
+        evidence_viewer_exact_check!(eq => fixture .checkpoint_store .current() .expect("committable post-compaction checkpoint") .generation, source_generation + 1, "the installed archive must have a matching committed checkpoint");
         {
             let state = service.state.lock().expect("post-compaction state lock");
             assert!(state.sessions.is_empty());
             assert!(state.erasures.contains_key(&fixture.quarantine_id));
-            assert!(
-                !state
-                    .default_retention_floors
-                    .contains_key(&fixture.quarantine_id),
-                "terminal erasure must suppress compacted default-retention state"
-            );
+            evidence_viewer_exact_check!(bool => !state .default_retention_floors .contains_key(&fixture.quarantine_id), "terminal erasure must suppress compacted default-retention state");
         }
         drop(service);
 
         let reopened = fixture.open();
-        assert_eq!(
-            reopened
-                .audit_status()
-                .expect("restart from erasure-compaction checkpoint")
-                .erasure_count,
-            1
-        );
-        assert!(
-            reopened
-                .state
-                .lock()
-                .expect("reopened erasure-compaction state")
-                .default_retention_floors
-                .is_empty()
-        );
+        evidence_viewer_exact_check!(eq => reopened .audit_status() .expect("restart from erasure-compaction checkpoint") .erasure_count, 1);
+        evidence_viewer_exact_check!(bool => reopened .state .lock() .expect("reopened erasure-compaction state") .default_retention_floors .is_empty());
     }
 
     #[test]
@@ -10748,28 +9874,10 @@ mod tests {
             .expect("record erasure recovery retention");
 
         fixture.erasure.commit_then_unavailable_once();
-        assert_eq!(
-            service
-                .erase(
-                    CASE_ID,
-                    ROUND_ID,
-                    fixture.quarantine_id,
-                    LEGAL_ACCOUNT,
-                    [0x73; 32],
-                    [0x74; 32],
-                    retain_until,
-                )
-                .expect_err("ambiguous external result must fail closed"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => service .erase( CASE_ID, ROUND_ID, fixture.quarantine_id, LEGAL_ACCOUNT, [0x73; 32], [0x74; 32], retain_until, ) .expect_err("ambiguous external result must fail closed"), EvidenceViewerErrorV1::RuntimeUnavailable);
         assert_eq!(fixture.erasure.call_count(), 1);
         assert_eq!(fixture.erasure.commit_count(), 1);
-        assert_eq!(
-            service
-                .audit_status()
-                .expect_err("uncertain in-process state must remain unavailable"),
-            EvidenceViewerErrorV1::CheckpointUnavailable
-        );
+        evidence_viewer_exact_check!(eq => service .audit_status() .expect_err("uncertain in-process state must remain unavailable"), EvidenceViewerErrorV1::CheckpointUnavailable);
 
         drop(service);
         let recovered = fixture.open();
@@ -10777,24 +9885,14 @@ mod tests {
             .audit_status()
             .expect("durable intent must reconcile on restart");
         assert_eq!(fixture.erasure.call_count(), 2);
-        assert_eq!(
-            fixture.erasure.commit_count(),
-            1,
-            "stable operation id must suppress a second irreversible commit"
-        );
+        evidence_viewer_exact_check!(eq => fixture.erasure.commit_count(), 1, "stable operation id must suppress a second irreversible commit");
         assert_eq!(status.erasure_count, 1);
         assert_eq!(status.retention_count, 1);
         assert_eq!(status.receipt_count, 2);
         drop(recovered);
 
         let stable_restart = fixture.open();
-        assert_eq!(
-            stable_restart
-                .audit_status()
-                .expect("terminal erasure survives restart")
-                .erasure_count,
-            1
-        );
+        evidence_viewer_exact_check!(eq => stable_restart .audit_status() .expect("terminal erasure survives restart") .erasure_count, 1);
         assert_eq!(fixture.erasure.call_count(), 2);
         assert_eq!(fixture.erasure.commit_count(), 1);
     }
@@ -10839,36 +9937,11 @@ mod tests {
             persist_test_erasure_intents(&writer, [intent]);
             fixture.erasure.inject_results(&[injected_result]);
 
-            assert_eq!(
-                stale
-                    .refresh_authoritative_checkpoint()
-                    .expect_err("failed reconciliation must reject refreshed service state"),
-                EvidenceViewerErrorV1::RuntimeUnavailable,
-                "{label}"
-            );
+            evidence_viewer_exact_check!(eq => stale .refresh_authoritative_checkpoint() .expect_err("failed reconciliation must reject refreshed service state"), EvidenceViewerErrorV1::RuntimeUnavailable, "{label}");
             assert_eq!(fixture.erasure.commit_count(), expected_commits, "{label}");
-            assert!(
-                stale
-                    .state
-                    .lock()
-                    .expect("failed reconciliation state lock")
-                    .durability_uncertain,
-                "{label}"
-            );
-            assert_eq!(
-                stale
-                    .audit_status()
-                    .expect_err("subsequent reads must fail after uncertain reconciliation"),
-                EvidenceViewerErrorV1::CheckpointUnavailable,
-                "{label}"
-            );
-            assert_eq!(
-                stale
-                    .retention_due(BASE_UNIX_MS, 1)
-                    .expect_err("subsequent projections must fail after reconciliation"),
-                EvidenceViewerErrorV1::CheckpointUnavailable,
-                "{label}"
-            );
+            evidence_viewer_exact_check!(bool => stale .state .lock() .expect("failed reconciliation state lock") .durability_uncertain, "{label}");
+            evidence_viewer_exact_check!(eq => stale .audit_status() .expect_err("subsequent reads must fail after uncertain reconciliation"), EvidenceViewerErrorV1::CheckpointUnavailable, "{label}");
+            evidence_viewer_exact_check!(eq => stale .retention_due(BASE_UNIX_MS, 1) .expect_err("subsequent projections must fail after reconciliation"), EvidenceViewerErrorV1::CheckpointUnavailable, "{label}");
         }
     }
 
@@ -10906,12 +9979,7 @@ mod tests {
             MockErasureInjectedResult::Unavailable,
         ]);
 
-        assert_eq!(
-            stale
-                .refresh_authoritative_checkpoint()
-                .expect_err("second intent failure must reject a partially reconciled refresh"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => stale .refresh_authoritative_checkpoint() .expect_err("second intent failure must reject a partially reconciled refresh"), EvidenceViewerErrorV1::RuntimeUnavailable);
         assert_eq!(fixture.erasure.call_count(), 2);
         assert_eq!(fixture.erasure.commit_count(), 1);
         {
@@ -10931,18 +9999,8 @@ mod tests {
             .expect("authoritative pending-intent checkpoint");
         assert_eq!(authoritative_checkpoint.erasure_intents.len(), 2);
         assert!(authoritative_checkpoint.erasures.is_empty());
-        assert_eq!(
-            stale
-                .audit_status()
-                .expect_err("partial reconciliation must poison later service reads"),
-            EvidenceViewerErrorV1::CheckpointUnavailable
-        );
-        assert_eq!(
-            stale
-                .receipts(None, 1)
-                .expect_err("partial reconciliation must poison later receipt reads"),
-            EvidenceViewerErrorV1::CheckpointUnavailable
-        );
+        evidence_viewer_exact_check!(eq => stale .audit_status() .expect_err("partial reconciliation must poison later service reads"), EvidenceViewerErrorV1::CheckpointUnavailable);
+        evidence_viewer_exact_check!(eq => stale .receipts(None, 1) .expect_err("partial reconciliation must poison later receipt reads"), EvidenceViewerErrorV1::CheckpointUnavailable);
     }
 
     #[test]
@@ -10962,32 +10020,17 @@ mod tests {
             webauthn: Arc::new(MockWebAuthn::new("webauthn:unexpected-provider")),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), drifted_webauthn)
-                .expect_err("WebAuthn identity drift must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), drifted_webauthn) .expect_err("WebAuthn identity drift must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
         let drifted_grants = EvidenceViewerRuntimeDepsV1 {
             grants: Arc::new(MockGrantBoundary::new("kms:unexpected-grants")),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), drifted_grants)
-                .expect_err("grant identity drift must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), drifted_grants) .expect_err("grant identity drift must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
         let drifted_erasure = EvidenceViewerRuntimeDepsV1 {
             erasure: Arc::new(MockErasureBoundary::new("kms:unexpected-erasure")),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), drifted_erasure)
-                .expect_err("erasure identity drift must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), drifted_erasure) .expect_err("erasure identity drift must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
         let wrong_signer = Arc::new(MockReceiptSigner::new(
             "pkcs11:unexpected-receipts",
             SigningKey::from_bytes(&[0x52; 32]),
@@ -10996,12 +10039,7 @@ mod tests {
             receipt_signer: wrong_signer,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), drifted_signer)
-                .expect_err("receipt signer identity drift must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), drifted_signer) .expect_err("receipt signer identity drift must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
         let substituted_archive_id = EvidenceViewerRuntimeDepsV1 {
             compaction_archive: Arc::new(MockCompactionArchive::with_identity(
                 TEST_COMPACTION_ARCHIVE_HANDLE,
@@ -11010,12 +10048,7 @@ mod tests {
             )),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), substituted_archive_id)
-                .expect_err("archive namespace substitution must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), substituted_archive_id) .expect_err("archive namespace substitution must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
         let substituted_archive_key = EvidenceViewerRuntimeDepsV1 {
             compaction_archive: Arc::new(MockCompactionArchive::with_identity(
                 TEST_COMPACTION_ARCHIVE_HANDLE,
@@ -11024,12 +10057,7 @@ mod tests {
             )),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), substituted_archive_key)
-                .expect_err("archive verification-key substitution must fail closed"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), substituted_archive_key) .expect_err("archive verification-key substitution must fail closed"), EvidenceViewerErrorV1::InvalidConfig);
 
         let service = fixture.open();
         let challenge = fixture.issue_challenge(
@@ -11040,18 +10068,7 @@ mod tests {
             BASE_UNIX_MS + 1,
         );
         fixture.signer.set_corrupt_signatures(true);
-        assert_eq!(
-            fixture
-                .create_session(
-                    &service,
-                    challenge.challenge.expose(),
-                    b"valid-webauthn-assertion",
-                    [0x33; 32],
-                    BASE_UNIX_MS + 2,
-                )
-                .expect_err("invalid receipt signature must abort the session"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .create_session( &service, challenge.challenge.expose(), b"valid-webauthn-assertion", [0x33; 32], BASE_UNIX_MS + 2, ) .expect_err("invalid receipt signature must abort the session"), EvidenceViewerErrorV1::RuntimeUnavailable);
         let issued_tokens = fixture.grants.issued_tokens();
         assert_eq!(issued_tokens.len(), 1);
         assert!(fixture.grants.was_revoked(&issued_tokens[0]));
@@ -11072,12 +10089,7 @@ mod tests {
             webauthn: test_marked_webauthn,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), test_marked_deps)
-                .expect_err("test-marked WebAuthn provider must fail startup"),
-            EvidenceViewerErrorV1::InvalidConfig
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), test_marked_deps) .expect_err("test-marked WebAuthn provider must fail startup"), EvidenceViewerErrorV1::InvalidConfig);
 
         let mismatched_grants = Arc::new(MockGrantBoundary::new(&fixture.config.grant_handle));
         mismatched_grants.qualification.set_revision(2);
@@ -11085,12 +10097,7 @@ mod tests {
             grants: mismatched_grants,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), mismatched_deps)
-                .expect_err("provider revision outside deployment policy must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), mismatched_deps) .expect_err("provider revision outside deployment policy must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
 
         let stale_grants = Arc::new(MockGrantBoundary::new(&fixture.config.grant_handle));
         stale_grants.qualification.set_failure(Some(
@@ -11117,17 +10124,8 @@ mod tests {
             receipt_signer: unavailable_signer.clone(),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), unavailable_signer_deps)
-                .expect_err("unqualified receipt signer must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
-        assert_eq!(
-            unavailable_signer.public_key_call_count(),
-            0,
-            "signer metadata must not be trusted before expected qualification"
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), unavailable_signer_deps) .expect_err("unqualified receipt signer must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
+        evidence_viewer_exact_check!(eq => unavailable_signer.public_key_call_count(), 0, "signer metadata must not be trusted before expected qualification");
 
         let drifting_signer = Arc::new(MockReceiptSigner::new(
             &fixture.config.receipt_signer_handle,
@@ -11140,12 +10138,7 @@ mod tests {
             receipt_signer: drifting_signer.clone(),
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), drifting_signer_deps)
-                .expect_err("qualification drift during signer-key read must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), drifting_signer_deps) .expect_err("qualification drift during signer-key read must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
         assert_eq!(drifting_signer.public_key_call_count(), 1);
         assert_eq!(drifting_signer.sign_call_count(), 0);
 
@@ -11158,12 +10151,7 @@ mod tests {
             receipt_signer: invalid_signer,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), invalid_signer_deps)
-                .expect_err("zero signer policy digest must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), invalid_signer_deps) .expect_err("zero signer policy digest must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
 
         let invalid_erasure = Arc::new(MockErasureBoundary::new(&fixture.config.erasure_handle));
         invalid_erasure.qualification.set_revision(0);
@@ -11171,12 +10159,7 @@ mod tests {
             erasure: invalid_erasure,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), invalid_erasure_deps)
-                .expect_err("zero erasure-provider revision must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), invalid_erasure_deps) .expect_err("zero erasure-provider revision must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
 
         let stale_archive = Arc::new(MockCompactionArchive::new(
             &fixture.config.compaction_archive_handle,
@@ -11188,22 +10171,10 @@ mod tests {
             compaction_archive: stale_archive,
             ..fixture.deps.clone()
         };
-        assert_eq!(
-            fixture
-                .open_with(fixture.config.clone(), stale_archive_deps)
-                .expect_err("unqualified immutable archive must fail startup"),
-            EvidenceViewerErrorV1::RuntimeUnavailable
-        );
+        evidence_viewer_exact_check!(eq => fixture .open_with(fixture.config.clone(), stale_archive_deps) .expect_err("unqualified immutable archive must fail startup"), EvidenceViewerErrorV1::RuntimeUnavailable);
 
-        assert!(
-            !fixture.config.checkpoint_path.exists(),
-            "qualification must finish before checkpoint creation or loading"
-        );
-        assert_eq!(
-            fixture.signer.sign_call_count(),
-            0,
-            "qualification failure must precede signer operations"
-        );
+        evidence_viewer_exact_check!(bool => !fixture.config.checkpoint_path.exists(), "qualification must finish before checkpoint creation or loading");
+        evidence_viewer_exact_check!(eq => fixture.signer.sign_call_count(), 0, "qualification failure must precede signer operations");
     }
 
     // Keep provider-policy, redaction, and signed-state tamper regressions in this

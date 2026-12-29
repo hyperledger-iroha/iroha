@@ -1,8 +1,6 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Verify that Connect routes are stable while runtime configuration controls availability.
-
 use std::sync::Arc;
-
 use axum::http::{Request, StatusCode, Uri};
 use iroha_config::base::WithOrigin;
 use iroha_core::{
@@ -14,7 +12,6 @@ use iroha_data_model::block::BlockHeader;
 use iroha_primitives::addr::socket_addr;
 use nonzero_ext::nonzero;
 use tower::ServiceExt;
-
 fn request_with_loopback_connect_info(
     request: Request<axum::body::Body>,
 ) -> Request<axum::body::Body> {
@@ -27,17 +24,14 @@ fn request_with_loopback_connect_info(
         ))));
     request
 }
-
 async fn connect_request(
     app: &axum::Router,
     request: Request<axum::body::Body>,
 ) -> Result<axum::response::Response, std::convert::Infallible> {
     app.clone().oneshot(request).await
 }
-
 fn connect_session_request_body(seed: u8) -> (String, String) {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-
     let network_id = iroha_torii::test_utils::signed_query_network_id();
     let app_pk = [seed; 32];
     let nonce = [seed.wrapping_add(1); 16];
@@ -53,7 +47,6 @@ fn connect_session_request_body(seed: u8) -> (String, String) {
     .expect("Connect session JSON serialization");
     (sid_b64, body)
 }
-
 async fn create_connect_session_payload(
     app: &axum::Router,
     seed: u8,
@@ -80,7 +73,6 @@ async fn create_connect_session_payload(
     let payload = norito::json::from_slice(&bytes).unwrap();
     (sid_fixed, payload)
 }
-
 #[cfg(feature = "ws_integration_tests")]
 async fn connect_status_payload(app: &axum::Router) -> norito::json::Value {
     let response = connect_request(
@@ -99,7 +91,6 @@ async fn connect_status_payload(app: &axum::Router) -> norito::json::Value {
         .to_bytes();
     norito::json::from_slice(&body).unwrap()
 }
-
 async fn connect_status_json(app: &axum::Router) -> norito::json::Value {
     let response = connect_request(
         app,
@@ -117,18 +108,15 @@ async fn connect_status_json(app: &axum::Router) -> norito::json::Value {
         .to_bytes();
     norito::json::from_slice(&body).expect("status should be valid JSON")
 }
-
 struct ConnectStatusCounters {
     p2p_rebroadcasts_total: u64,
     p2p_rebroadcast_skipped_total: u64,
     relay_effective_strategy: String,
     relay_p2p_attached: bool,
 }
-
 fn connect_status_policy(payload: &norito::json::Value) -> &norito::json::Value {
     payload.get("policy").unwrap_or(&norito::json::Value::Null)
 }
-
 fn connect_status_counters(payload: &norito::json::Value) -> ConnectStatusCounters {
     let p2p_rebroadcasts_total = payload
         .get("p2p_rebroadcasts_total")
@@ -154,7 +142,6 @@ fn connect_status_counters(payload: &norito::json::Value) -> ConnectStatusCounte
         relay_p2p_attached,
     }
 }
-
 #[cfg(feature = "ws_integration_tests")]
 fn connect_status_counters_or_defaults(
     payload: &norito::json::Value,
@@ -186,7 +173,6 @@ fn connect_status_counters_or_defaults(
         relay_p2p_attached,
     }
 }
-
 struct AttachedConnectRelayStatus {
     relay_strategy: String,
     relay_effective_strategy: String,
@@ -194,7 +180,6 @@ struct AttachedConnectRelayStatus {
     p2p_rebroadcasts_total: u64,
     p2p_rebroadcast_skipped_total: u64,
 }
-
 fn attached_connect_relay_status(payload: &norito::json::Value) -> AttachedConnectRelayStatus {
     let relay_strategy = connect_status_policy(payload)
         .get("relay_strategy")
@@ -226,7 +211,6 @@ fn attached_connect_relay_status(payload: &norito::json::Value) -> AttachedConne
         p2p_rebroadcast_skipped_total,
     }
 }
-
 async fn await_connect_p2p_attachment(app: &axum::Router) -> norito::json::Value {
     let mut payload_opt = None;
     for _ in 0..50 {
@@ -243,7 +227,6 @@ async fn await_connect_p2p_attachment(app: &axum::Router) -> norito::json::Value
     }
     payload_opt.expect("p2p should attach to connect bus")
 }
-
 #[cfg(feature = "ws_integration_tests")]
 async fn wait_for_connect_relay_p2p_attachment(app: &axum::Router) -> bool {
     let mut relay_p2p_attached = false;
@@ -261,7 +244,6 @@ async fn wait_for_connect_relay_p2p_attachment(app: &axum::Router) -> bool {
     }
     relay_p2p_attached
 }
-
 #[cfg(feature = "ws_integration_tests")]
 fn spawn_test_server(listener: tokio::net::TcpListener, app: axum::Router) {
     tokio::spawn(async move {
@@ -273,7 +255,6 @@ fn spawn_test_server(listener: tokio::net::TcpListener, app: axum::Router) {
         .unwrap();
     });
 }
-
 #[cfg(feature = "ws_integration_tests")]
 async fn bind_connect_test_listener(
     test_name: &str,
@@ -289,18 +270,15 @@ async fn bind_connect_test_listener(
     let address = listener.local_addr().unwrap();
     Some((listener, address))
 }
-
 #[cfg(feature = "ws_integration_tests")]
 struct ConnectAppSession {
     sid: String,
     token_app: String,
     sid_bytes: [u8; 32],
 }
-
 #[cfg(feature = "ws_integration_tests")]
 async fn create_connect_app_session(app: &axum::Router, seed: u8) -> ConnectAppSession {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-
     let (sid_fixed, payload) = create_connect_session_payload(app, seed).await;
     let sid = payload
         .get("sid")
@@ -322,14 +300,12 @@ async fn create_connect_app_session(app: &axum::Router, seed: u8) -> ConnectAppS
         sid_bytes,
     }
 }
-
 #[cfg(feature = "ws_integration_tests")]
 async fn open_connect_app_websocket(
     addr: std::net::SocketAddr,
     session: &ConnectAppSession,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-
     let app_url = format!("ws://{addr}/v1/connect/ws?sid={}&role=app", session.sid);
     let mut app_req = app_url.into_client_request().expect("app ws request");
     app_req.headers_mut().insert(
@@ -344,11 +320,9 @@ async fn open_connect_app_websocket(
     assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
     app_ws
 }
-
 fn checked_connect_key_fixture() -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_random().expect("generate checked connect fixture keypair")
 }
-
 fn checked_connect_transport_key_fixture() -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_from_seed(
         b"iroha:torii:connect-gating:soranet-transport:v1".to_vec(),
@@ -356,7 +330,6 @@ fn checked_connect_transport_key_fixture() -> iroha_crypto::KeyPair {
     )
     .expect("generate dedicated connect SoraNet transport fixture keypair")
 }
-
 #[test]
 fn connect_config_fixture_uses_checked_key_generation() {
     let key_pair = checked_connect_key_fixture();
@@ -364,9 +337,7 @@ fn connect_config_fixture_uses_checked_key_generation() {
         .public_key()
         .try_algorithm()
         .expect("fixture connect public key has a valid algorithm");
-
     assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
-
     let transport_key_pair = checked_connect_transport_key_fixture();
     assert_eq!(
         transport_key_pair.algorithm(),
@@ -374,15 +345,12 @@ fn connect_config_fixture_uses_checked_key_generation() {
     );
     assert_ne!(transport_key_pair.public_key(), key_pair.public_key());
 }
-
 #[allow(clippy::too_many_lines)]
 fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::actual::Root {
     use iroha_config::parameters::{actual as A, defaults};
     use iroha_crypto::streaming::StreamingKeyMaterial;
     use iroha_data_model::peer::Peer;
-
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-
     // Preserve every deliberate Connect-fixture departure from the shared minimal root.
     cfg.common.key_pair = checked_connect_key_fixture();
     cfg.common.soranet_transport_key_pair = checked_connect_transport_key_fixture();
@@ -399,13 +367,11 @@ fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::act
         pops: std::collections::BTreeMap::new(),
     });
     cfg.common.chain_discriminant = WithOrigin::inline(defaults::common::chain_discriminant());
-
     cfg.network.lane_profile = A::LaneProfile::Core;
     cfg.genesis.public_key = checked_connect_key_fixture().public_key().clone();
     cfg.genesis.expected_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
         b"Connect gating test genesis trust anchor",
     ));
-
     cfg.torii.connect = A::Connect {
         enabled: connect_enabled,
         ws_max_sessions: defaults::connect::WS_MAX_SESSIONS,
@@ -426,7 +392,6 @@ fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::act
     cfg.torii.sorafs_gateway = A::SorafsGateway::default();
     cfg.torii.webhook = A::Webhook::default();
     cfg.torii.zk_prover_reports_ttl_secs = defaults::torii::ZK_PROVER_REPORTS_TTL_SECS;
-
     cfg.kura.fsync_mode = iroha_config::kura::FsyncMode::Batched;
     cfg.tiered_state.enabled = false;
     cfg.tiered_state.hot_retained_keys = 0;
@@ -446,7 +411,6 @@ fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::act
         required_minimum_band: None,
         attesters: Vec::new(),
     };
-
     cfg.gov.conviction_step_blocks = 1;
     cfg.gov.max_conviction = 1;
     cfg.gov.min_enactment_delay = 1;
@@ -455,12 +419,10 @@ fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::act
     cfg.gov.pipeline_study_sla_blocks = 1;
     cfg.gov.pipeline_review_sla_blocks = 1;
     cfg.gov.pipeline_enactment_sla_blocks = 2;
-
     cfg.accel.merkle_min_leaves_gpu = defaults::accel::MERKLE_MIN_LEAVES_GPU;
     cfg.concurrency.scheduler_min_threads = defaults::concurrency::SCHEDULER_MIN;
     cfg.concurrency.scheduler_max_threads = defaults::concurrency::SCHEDULER_MAX;
     cfg.concurrency.rayon_global_threads = defaults::concurrency::RAYON_GLOBAL;
-
     cfg.zk.fastpq.proof_sidecar_queue_cap = defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP;
     cfg.zk.fastpq.proof_sidecar_max_bytes = defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES;
     cfg.zk.fastpq.proof_sidecar_max_retries = defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES;
@@ -469,14 +431,11 @@ fn minimal_actual_config(connect_enabled: bool) -> iroha_config::parameters::act
     cfg.zk.fastpq.metal_trace = defaults::zk::fastpq::METAL_TRACE;
     cfg.zk.fastpq.metal_debug_enum = defaults::zk::fastpq::METAL_DEBUG_ENUM;
     cfg.zk.fastpq.metal_debug_fused = defaults::zk::fastpq::METAL_DEBUG_FUSED;
-
     cfg.streaming.key_material =
         StreamingKeyMaterial::new(checked_connect_key_fixture()).expect("streaming key material");
     cfg.streaming.codec = A::StreamingCodec::from_defaults();
-
     cfg
 }
-
 fn build_torii(cfg: &iroha_config::parameters::actual::Root) -> iroha_torii::Torii {
     let (kiso, _child) = KisoHandle::start(cfg.clone());
     let kura = Kura::blank_kura_for_testing();
@@ -498,9 +457,7 @@ fn build_torii(cfg: &iroha_config::parameters::actual::Root) -> iroha_torii::Tor
     let queue = Arc::new(Queue::from_config(queue_cfg, events_sender));
     let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
     let _ = (peers_tx, time_source);
-
     let telemetry = iroha_torii::MaybeTelemetry::disabled();
-
     iroha_torii::Torii::new_with_handle(
         cfg.common.chain.clone(),
         iroha_torii::test_utils::signed_query_network_id(),
@@ -517,13 +474,11 @@ fn build_torii(cfg: &iroha_config::parameters::actual::Root) -> iroha_torii::Tor
         telemetry,
     )
 }
-
 #[tokio::test]
 async fn connect_endpoints_report_typed_unavailability_when_disabled() {
     let cfg = minimal_actual_config(false);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     // The WebSocket route remains mounted but rejects the upgrade while disabled.
     let resp = connect_request(
         &app,
@@ -537,7 +492,6 @@ async fn connect_endpoints_report_typed_unavailability_when_disabled() {
     .await
     .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-
     // Ordinary REST routes return the shared typed error envelope.
     let resp = connect_request(
         &app,
@@ -563,13 +517,11 @@ async fn connect_endpoints_report_typed_unavailability_when_disabled() {
         Some("connect_disabled")
     );
 }
-
 #[tokio::test]
 async fn connect_status_present_when_enabled() {
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let ConnectStatusCounters {
         p2p_rebroadcasts_total,
         p2p_rebroadcast_skipped_total,
@@ -584,14 +536,12 @@ async fn connect_status_present_when_enabled() {
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(!relay_p2p_attached);
 }
-
 #[tokio::test]
 async fn connect_status_forces_unknown_relay_strategy_to_local_only() {
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "bogus_strategy";
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let payload = connect_status_json(&app).await;
     let relay_strategy = payload
         .get("policy")
@@ -610,7 +560,6 @@ async fn connect_status_forces_unknown_relay_strategy_to_local_only() {
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(!relay_p2p_attached);
 }
-
 #[tokio::test]
 async fn connect_status_normalizes_relay_strategy_aliases() {
     for (raw_strategy, expected) in [
@@ -623,7 +572,6 @@ async fn connect_status_normalizes_relay_strategy_aliases() {
         cfg.torii.connect.relay_strategy = raw_strategy;
         let torii = build_torii(&cfg);
         let app = torii.api_router_for_tests();
-
         let payload = connect_status_json(&app).await;
         let relay_strategy = payload
             .get("policy")
@@ -652,14 +600,12 @@ async fn connect_status_normalizes_relay_strategy_aliases() {
         assert!(!relay_p2p_attached);
     }
 }
-
 #[tokio::test]
 async fn connect_status_reports_broadcast_effective_when_p2p_attached() {
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "broadcast";
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let AttachedConnectRelayStatus {
         relay_strategy,
         relay_effective_strategy,
@@ -667,14 +613,12 @@ async fn connect_status_reports_broadcast_effective_when_p2p_attached() {
         p2p_rebroadcasts_total,
         p2p_rebroadcast_skipped_total,
     } = attached_connect_relay_status(&await_connect_p2p_attachment(&app).await);
-
     assert_eq!(relay_strategy, "broadcast");
     assert_eq!(relay_effective_strategy, "broadcast");
     assert!(relay_p2p_attached);
     assert_eq!(p2p_rebroadcasts_total, 0);
     assert_eq!(p2p_rebroadcast_skipped_total, 0);
 }
-
 #[tokio::test]
 async fn connect_status_reports_local_only_when_relay_disabled_with_p2p_attached() {
     let mut cfg = minimal_actual_config(true);
@@ -682,7 +626,6 @@ async fn connect_status_reports_local_only_when_relay_disabled_with_p2p_attached
     cfg.torii.connect.relay_strategy = "broadcast";
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let AttachedConnectRelayStatus {
         relay_strategy,
         relay_effective_strategy,
@@ -690,21 +633,18 @@ async fn connect_status_reports_local_only_when_relay_disabled_with_p2p_attached
         p2p_rebroadcasts_total,
         p2p_rebroadcast_skipped_total,
     } = attached_connect_relay_status(&await_connect_p2p_attachment(&app).await);
-
     assert_eq!(relay_strategy, "broadcast");
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(relay_p2p_attached);
     assert_eq!(p2p_rebroadcasts_total, 0);
     assert_eq!(p2p_rebroadcast_skipped_total, 0);
 }
-
 #[tokio::test]
 async fn connect_status_reports_unknown_strategy_as_local_only_with_p2p_attached() {
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "bogus_strategy";
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let AttachedConnectRelayStatus {
         relay_strategy,
         relay_effective_strategy,
@@ -712,20 +652,17 @@ async fn connect_status_reports_unknown_strategy_as_local_only_with_p2p_attached
         p2p_rebroadcasts_total,
         p2p_rebroadcast_skipped_total,
     } = attached_connect_relay_status(&await_connect_p2p_attachment(&app).await);
-
     assert_eq!(relay_strategy, "local_only");
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(relay_p2p_attached);
     assert_eq!(p2p_rebroadcasts_total, 0);
     assert_eq!(p2p_rebroadcast_skipped_total, 0);
 }
-
 #[tokio::test]
 async fn connect_session_delete_endpoint_removes_tokens() {
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let (sid_fixed, payload) = create_connect_session_payload(&app, 0x24).await;
     let sid = payload
         .get("sid")
@@ -737,7 +674,6 @@ async fn connect_session_delete_endpoint_removes_tokens() {
         .and_then(|x| x.as_str())
         .expect("token_management present")
         .to_owned();
-
     let delete_uri = format!("/v1/connect/session/{sid}");
     let missing_token_resp = connect_request(
         &app,
@@ -750,7 +686,6 @@ async fn connect_session_delete_endpoint_removes_tokens() {
     .await
     .unwrap();
     assert_eq!(missing_token_resp.status(), StatusCode::UNAUTHORIZED);
-
     let delete_resp = connect_request(
         &app,
         Request::builder()
@@ -766,7 +701,6 @@ async fn connect_session_delete_endpoint_removes_tokens() {
     .await
     .unwrap();
     assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
-
     let delete_again = connect_request(
         &app,
         Request::builder()
@@ -783,13 +717,11 @@ async fn connect_session_delete_endpoint_removes_tokens() {
     .unwrap();
     assert_eq!(delete_again.status(), StatusCode::NOT_FOUND);
 }
-
 #[tokio::test]
 async fn connect_session_status_requires_management_token() {
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let (sid_fixed, payload) = create_connect_session_payload(&app, 0x34).await;
     let sid = payload
         .get("sid")
@@ -799,7 +731,6 @@ async fn connect_session_status_requires_management_token() {
         .get("token_management")
         .and_then(|x| x.as_str())
         .expect("token_management present");
-
     let status_uri = format!("/v1/connect/status?sid={sid}");
     let missing_token_resp = connect_request(
         &app,
@@ -811,7 +742,6 @@ async fn connect_session_status_requires_management_token() {
     .await
     .unwrap();
     assert_eq!(missing_token_resp.status(), StatusCode::UNAUTHORIZED);
-
     let status_resp = connect_request(
         &app,
         Request::builder()
@@ -838,26 +768,21 @@ async fn connect_session_status_requires_management_token() {
         Some(false)
     );
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_session_delete_rejects_ws_attach() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_session_delete_rejects_ws_attach").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     // Use a second router handle for in-process REST calls.
     let app2 = torii.api_router_for_tests();
-
     let (sid_fixed, payload) = create_connect_session_payload(&app2, 0x44).await;
     let sid = payload
         .get("sid")
@@ -872,7 +797,6 @@ async fn connect_session_delete_rejects_ws_attach() {
         .get("token_management")
         .and_then(|x| x.as_str())
         .expect("token_management");
-
     // Delete the session through REST and ensure it reports success.
     let delete_uri = format!("/v1/connect/session/{sid}");
     let delete_resp = connect_request(
@@ -890,7 +814,6 @@ async fn connect_session_delete_rejects_ws_attach() {
     .await
     .unwrap();
     assert_eq!(delete_resp.status(), StatusCode::NO_CONTENT);
-
     // Attempt to attach over WS using the stale token; expect 401.
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut request = url.into_client_request().expect("ws request");
@@ -908,7 +831,6 @@ async fn connect_session_delete_rejects_ws_attach() {
         Err(err) => panic!("unexpected ws failure: {err:?}"),
     }
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_handshake_succeeds_when_enabled() {
@@ -924,10 +846,8 @@ async fn connect_ws_handshake_succeeds_when_enabled() {
         return;
     };
     spawn_test_server(listener, app);
-
     // Create a session via in-process router call to obtain tokens and sid
     let app2 = torii.api_router_for_tests();
-
     let (sid_fixed, v) = create_connect_session_payload(&app2, 0x52).await;
     let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
     assert_eq!(sid, sid_fixed);
@@ -935,7 +855,6 @@ async fn connect_ws_handshake_succeeds_when_enabled() {
         .get("token_app")
         .and_then(|x| x.as_str())
         .expect("token_app");
-
     // Attempt WS connect using the provided sid/token
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut request = url.into_client_request().expect("ws request");
@@ -950,26 +869,21 @@ async fn connect_ws_handshake_succeeds_when_enabled() {
         .expect("ws handshake ok");
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_accepts_protocol_token() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::header};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_accepts_protocol_token").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
-
     let (sid_fixed, v) = create_connect_session_payload(&app2, 0x62).await;
     let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
     assert_eq!(sid, sid_fixed);
@@ -977,7 +891,6 @@ async fn connect_ws_accepts_protocol_token() {
         .get("token_app")
         .and_then(|x| x.as_str())
         .expect("token_app");
-
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut request = url.into_client_request().expect("ws request");
     let encoded = B64.encode(token_app.as_bytes());
@@ -992,7 +905,6 @@ async fn connect_ws_accepts_protocol_token() {
         .expect("ws handshake ok");
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_closes_on_role_direction_mismatch() {
@@ -1001,20 +913,16 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, sleep, timeout};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_closes_on_role_direction_mismatch").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
-
     let (sid_fixed, v) = create_connect_session_payload(&app2, 0x92).await;
     let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
     assert_eq!(sid, sid_fixed);
@@ -1022,11 +930,9 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
         .get("token_app")
         .and_then(|x| x.as_str())
         .expect("token_app");
-
     let mut sid_bytes = [0u8; 32];
     let sid_vec = B64.decode(sid).expect("decode sid");
     sid_bytes.copy_from_slice(&sid_vec);
-
     // Attach as app, then send a mismatched direction (WalletToApp).
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut request = url.into_client_request().expect("ws request");
@@ -1040,7 +946,6 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
         .await
         .expect("ws handshake ok");
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
     let mismatch = proto::ConnectFrameV1 {
         sid: sid_bytes,
         dir: proto::Dir::WalletToApp,
@@ -1051,7 +956,6 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
     ws.send(Message::Binary(payload.into()))
         .await
         .expect("send mismatch frame");
-
     let mut saw_connect_close = false;
     let mut saw_ws_close = false;
     for _ in 0..5 {
@@ -1089,7 +993,6 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
         saw_connect_close || saw_ws_close,
         "expected websocket termination after role/direction mismatch"
     );
-
     // Poll status until mismatch closure is reflected.
     let mut mismatch_total = 0u64;
     let mut sessions_total = u64::MAX;
@@ -1111,7 +1014,6 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
     assert!(mismatch_total >= 1, "mismatch counter should increment");
     assert_eq!(sessions_total, 0, "session should be terminated");
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_duplicate_frame_does_not_close_session() {
@@ -1120,20 +1022,16 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, timeout};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_duplicate_frame_does_not_close_session").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
-
     let (sid_fixed, v) = create_connect_session_payload(&app2, 0xA3).await;
     let sid = v.get("sid").and_then(|x| x.as_str()).expect("sid");
     assert_eq!(sid, sid_fixed);
@@ -1145,11 +1043,9 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         .get("token_wallet")
         .and_then(|x| x.as_str())
         .expect("token_wallet");
-
     let mut sid_bytes = [0u8; 32];
     let sid_vec = B64.decode(sid).expect("decode sid");
     sid_bytes.copy_from_slice(&sid_vec);
-
     // Connect app role.
     let app_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app");
     let mut app_req = app_url.into_client_request().expect("app ws request");
@@ -1163,7 +1059,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         .await
         .expect("app ws handshake ok");
     assert_eq!(app_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
     // Connect wallet role.
     let wallet_url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=wallet");
     let mut wallet_req = wallet_url.into_client_request().expect("wallet ws request");
@@ -1177,7 +1072,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         .await
         .expect("wallet ws handshake ok");
     assert_eq!(wallet_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-
     let seq1 = proto::ConnectFrameV1 {
         sid: sid_bytes,
         dir: proto::Dir::AppToWallet,
@@ -1192,7 +1086,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         ))
         .await
         .expect("send seq1");
-
     // Wallet should receive first frame.
     let first = timeout(Duration::from_millis(500), wallet_ws.next())
         .await
@@ -1204,7 +1097,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         other => panic!("expected binary frame, got {other:?}"),
     };
     assert_eq!(first_frame.seq, 1);
-
     // Send duplicate seq=1; dedupe should drop it and keep session alive.
     app_ws
         .send(Message::Binary(
@@ -1226,7 +1118,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
             .is_err(),
         "duplicate frame should not close app websocket"
     );
-
     let seq2 = proto::ConnectFrameV1 {
         sid: sid_bytes,
         dir: proto::Dir::AppToWallet,
@@ -1251,7 +1142,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         other => panic!("expected binary frame, got {other:?}"),
     };
     assert_eq!(second_frame.seq, 2);
-
     let status_json = connect_status_payload(&app2).await;
     let dedupe_drops = status_json
         .get("dedupe_drops_total")
@@ -1267,7 +1157,6 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         "duplicate frame must not trigger sequence-violation close"
     );
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
@@ -1275,13 +1164,11 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, sleep};
     use tokio_tungstenite::tungstenite::Message;
-
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "broadcast";
     cfg.torii.connect.p2p_ttl_hops = 1;
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter")
             .await
@@ -1289,14 +1176,11 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
     let session = create_connect_app_session(&app2, 0xB4).await;
-
     // Wait until async bus attachment reports active P2P relay wiring.
     let mut relay_p2p_attached = wait_for_connect_relay_p2p_attachment(&app2).await;
     assert!(relay_p2p_attached, "connect relay should attach P2P bus");
-
     let mut app_ws = open_connect_app_websocket(addr, &session).await;
     let sid_bytes = session.sid_bytes;
     let seq1 = proto::ConnectFrameV1 {
@@ -1313,7 +1197,6 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
         ))
         .await
         .expect("send seq1");
-
     let mut rebroadcasts = 0u64;
     let mut skipped = 0u64;
     let mut relay_effective_strategy = String::new();
@@ -1330,7 +1213,6 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
         }
         sleep(Duration::from_millis(20)).await;
     }
-
     assert!(rebroadcasts >= 1, "expected at least one p2p rebroadcast");
     assert_eq!(
         skipped, 0,
@@ -1339,7 +1221,6 @@ async fn connect_ws_broadcast_relay_updates_p2p_rebroadcast_counter() {
     assert_eq!(relay_effective_strategy, "broadcast");
     assert!(relay_p2p_attached);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter() {
@@ -1347,13 +1228,11 @@ async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, sleep};
     use tokio_tungstenite::tungstenite::Message;
-
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "broadcast";
     cfg.torii.connect.p2p_ttl_hops = 1;
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) = bind_connect_test_listener(
         "connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter",
     )
@@ -1362,12 +1241,10 @@ async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
     let session = create_connect_app_session(&app2, 0xC5).await;
     let mut app_ws = open_connect_app_websocket(addr, &session).await;
     let sid_bytes = session.sid_bytes;
-
     let seq1 = proto::ConnectFrameV1 {
         sid: sid_bytes,
         dir: proto::Dir::AppToWallet,
@@ -1382,7 +1259,6 @@ async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter
         ))
         .await
         .expect("send seq1");
-
     let mut rebroadcasts = 0u64;
     let mut skipped = 0u64;
     let mut relay_effective_strategy = String::new();
@@ -1399,7 +1275,6 @@ async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter
         }
         sleep(Duration::from_millis(20)).await;
     }
-
     assert_eq!(rebroadcasts, 0);
     assert!(
         skipped >= 1,
@@ -1408,7 +1283,6 @@ async fn connect_ws_broadcast_without_p2p_increments_skipped_rebroadcast_counter
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(!relay_p2p_attached);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
@@ -1416,26 +1290,21 @@ async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, sleep};
     use tokio_tungstenite::tungstenite::Message;
-
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_strategy = "local_only";
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_local_only_with_p2p_does_not_rebroadcast").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
     let session = create_connect_app_session(&app2, 0xD6).await;
-
     // Wait for async P2P bus attachment before sending frames.
     let mut relay_p2p_attached = wait_for_connect_relay_p2p_attachment(&app2).await;
     assert!(relay_p2p_attached, "connect relay should attach P2P bus");
-
     let mut app_ws = open_connect_app_websocket(addr, &session).await;
     let sid_bytes = session.sid_bytes;
     let seq1 = proto::ConnectFrameV1 {
@@ -1452,7 +1321,6 @@ async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
         ))
         .await
         .expect("send seq1");
-
     let mut rebroadcasts = 0u64;
     let mut skipped = 0u64;
     let mut relay_effective_strategy = String::new();
@@ -1469,13 +1337,11 @@ async fn connect_ws_local_only_with_p2p_does_not_rebroadcast() {
         }
         sleep(Duration::from_millis(20)).await;
     }
-
     assert_eq!(rebroadcasts, 0);
     assert_eq!(skipped, 0);
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(relay_p2p_attached);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
@@ -1483,27 +1349,22 @@ async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
     use iroha_torii_shared::connect as proto;
     use tokio::time::{Duration, sleep};
     use tokio_tungstenite::tungstenite::Message;
-
     let mut cfg = minimal_actual_config(true);
     cfg.torii.connect.relay_enabled = false;
     cfg.torii.connect.relay_strategy = "broadcast";
     let torii = build_torii(&cfg).with_p2p(iroha_core::IrohaNetwork::closed_for_tests());
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) =
         bind_connect_test_listener("connect_ws_relay_disabled_with_p2p_does_not_rebroadcast").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let app2 = torii.api_router_for_tests();
     let session = create_connect_app_session(&app2, 0xE7).await;
-
     // Wait for async P2P bus attachment before sending frames.
     let mut relay_p2p_attached = wait_for_connect_relay_p2p_attachment(&app2).await;
     assert!(relay_p2p_attached, "connect relay should attach P2P bus");
-
     let mut app_ws = open_connect_app_websocket(addr, &session).await;
     let sid_bytes = session.sid_bytes;
     let seq1 = proto::ConnectFrameV1 {
@@ -1520,7 +1381,6 @@ async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
         ))
         .await
         .expect("send seq1");
-
     let mut rebroadcasts = 0u64;
     let mut skipped = 0u64;
     let mut relay_effective_strategy = String::new();
@@ -1537,28 +1397,23 @@ async fn connect_ws_relay_disabled_with_p2p_does_not_rebroadcast() {
         }
         sleep(Duration::from_millis(20)).await;
     }
-
     assert_eq!(rebroadcasts, 0);
     assert_eq!(skipped, 0);
     assert_eq!(relay_effective_strategy, "local_only");
     assert!(relay_p2p_attached);
 }
-
 #[cfg(feature = "ws_integration_tests")]
 #[tokio::test]
 async fn connect_ws_rejects_query_token() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-
     let cfg = minimal_actual_config(true);
     let torii = build_torii(&cfg);
     let app = torii.api_router_for_tests();
-
     let Some((listener, addr)) = bind_connect_test_listener("connect_ws_rejects_query_token").await
     else {
         return;
     };
     spawn_test_server(listener, app);
-
     let sid = B64.encode([0x72u8; 32]);
     let url = format!("ws://{addr}/v1/connect/ws?sid={sid}&role=app&token=deadbeef");
     let err = tokio_tungstenite::connect_async(&url)
@@ -1570,5 +1425,4 @@ async fn connect_ws_rejects_query_token() {
     };
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
-
 include!("connect_gating_disabled_ws_test.rs");

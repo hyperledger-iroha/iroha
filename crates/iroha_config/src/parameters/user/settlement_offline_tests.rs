@@ -1,156 +1,21 @@
 use super::*;
 
-#[test]
-fn offline_parse_defaults_to_universal_capability_without_operator_catalog() {
-    let mut emitter = Emitter::new();
-    let actual = Offline::default().parse(&mut emitter);
+config_user_logical_case!(#[test] sync config_user_case_0284, "offline_parse_defaults_to_universal_capability_without_operator_catalog", "user/settlement_offline_tests.rs", 303, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c712255ef39113fecfb6669ddcb74d00dac622d7da181c2baa0439e7a69f4959", "fd2a792f86f40a91dbd8eb09d183d9ac880f852533d2b93ee97fe38c0c85b4f4", 6 => { let mut emitter = Emitter::new(); let actual = Offline::default().parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert!(actual.escrow_accounts.is_empty()); assert!(actual.kagemusha_release_policy_path.is_none()); assert!(actual.kagemusha_artifact_dir.is_none()); assert!(actual.kagemusha_catalog_qualification_seal_path.is_none()); assert_eq!( actual.kagemusha_max_decoded_bytes, defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES ); });
 
-    assert!(emitter.into_result().is_ok());
-    assert!(actual.escrow_accounts.is_empty());
-    assert!(actual.kagemusha_release_policy_path.is_none());
-    assert!(actual.kagemusha_artifact_dir.is_none());
-    assert!(actual.kagemusha_catalog_qualification_seal_path.is_none());
-    assert_eq!(
-        actual.kagemusha_max_decoded_bytes,
-        defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES
-    );
-}
+config_user_logical_case!(#[test] sync config_user_case_0285, "offline_parse_requires_release_paths_as_a_pair", "user/settlement_offline_tests.rs", 304, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "00e4ba06d626f827f2cb00e33f9a44317d82030cd40714be3addf1c313679d2e", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { for offline in [ Offline { kagemusha_release_policy_path: Some("policy.norito".into()), ..Offline::default() }, Offline { kagemusha_artifact_dir: Some("artifacts".into()), ..Offline::default() }, ] { let mut emitter = Emitter::new(); let _ = offline.parse(&mut emitter); assert!(emitter.into_result().is_err()); } });
 
-#[test]
-fn offline_parse_requires_release_paths_as_a_pair() {
-    for offline in [
-        Offline {
-            kagemusha_release_policy_path: Some("policy.norito".into()),
-            ..Offline::default()
-        },
-        Offline {
-            kagemusha_artifact_dir: Some("artifacts".into()),
-            ..Offline::default()
-        },
-    ] {
-        let mut emitter = Emitter::new();
-        let _ = offline.parse(&mut emitter);
-        assert!(emitter.into_result().is_err());
-    }
-}
+config_user_logical_case!(#[test] sync config_user_case_0286, "offline_parse_preserves_paired_release_paths", "user/settlement_offline_tests.rs", 305, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7fb2f9c1a1b07fc835501af4013519c6ae422f1072b2848f1e7461f8f2a9ffd1", "a9610e76b71495f6e332d14115a622152bbc8513d16e7c924ff4dd54fc1017e2", 4 => { let policy = PathBuf::from("policy.norito"); let artifacts = PathBuf::from("artifacts"); let seal = PathBuf::from("/var/lib/iroha/kagemusha/catalog-seal.norito"); let mut emitter = Emitter::new(); let actual = Offline { kagemusha_release_policy_path: Some(policy.clone()), kagemusha_artifact_dir: Some(artifacts.clone()), kagemusha_catalog_qualification_seal_path: Some(seal.clone()), ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!(actual.kagemusha_release_policy_path, Some(policy)); assert_eq!(actual.kagemusha_artifact_dir, Some(artifacts)); assert_eq!(actual.kagemusha_catalog_qualification_seal_path, Some(seal)); });
 
-#[test]
-fn offline_parse_preserves_paired_release_paths() {
-    let policy = PathBuf::from("policy.norito");
-    let artifacts = PathBuf::from("artifacts");
-    let seal = PathBuf::from("/var/lib/iroha/kagemusha/catalog-seal.norito");
-    let mut emitter = Emitter::new();
-    let actual = Offline {
-        kagemusha_release_policy_path: Some(policy.clone()),
-        kagemusha_artifact_dir: Some(artifacts.clone()),
-        kagemusha_catalog_qualification_seal_path: Some(seal.clone()),
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
+config_user_logical_case!(#[test] sync config_user_case_0287, "offline_parse_rejects_qualification_seal_without_release_paths", "user/settlement_offline_tests.rs", 306, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fa28597a33edaaff255d9d79de1257a1903779b51c7f01773b53ab9a76fbd735", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::new(); let _ = Offline { kagemusha_catalog_qualification_seal_path: Some( "/var/lib/iroha/kagemusha/catalog-seal.norito".into(), ), ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); });
 
-    assert!(emitter.into_result().is_ok());
-    assert_eq!(actual.kagemusha_release_policy_path, Some(policy));
-    assert_eq!(actual.kagemusha_artifact_dir, Some(artifacts));
-    assert_eq!(actual.kagemusha_catalog_qualification_seal_path, Some(seal));
-}
+config_user_logical_case!(#[test] sync config_user_case_0288, "offline_parse_rejects_relative_qualification_seal_path", "user/settlement_offline_tests.rs", 307, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "23f25031960399a6287028b882044867696a5fd1495de249735a5870b34b02b1", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::new(); let _ = Offline { kagemusha_release_policy_path: Some("policy.norito".into()), kagemusha_artifact_dir: Some("artifacts".into()), kagemusha_catalog_qualification_seal_path: Some("catalog-seal.norito".into()), ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); });
 
-#[test]
-fn offline_parse_rejects_qualification_seal_without_release_paths() {
-    let mut emitter = Emitter::new();
-    let _ = Offline {
-        kagemusha_catalog_qualification_seal_path: Some(
-            "/var/lib/iroha/kagemusha/catalog-seal.norito".into(),
-        ),
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
+config_user_logical_case!(#[test] sync config_user_case_0289, "offline_parse_rejects_empty_release_paths", "user/settlement_offline_tests.rs", 308, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "73ddcad7de07bc3e3cc6a14e2b8ef65b0aa67f4d68e4c34b0db292bf58be3122", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::new(); let _ = Offline { kagemusha_release_policy_path: Some(PathBuf::new()), kagemusha_artifact_dir: Some(PathBuf::from("artifacts")), ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); });
 
-    assert!(emitter.into_result().is_err());
-}
+config_user_logical_case!(#[test] sync config_user_case_0290, "offline_parse_rejects_empty_qualification_seal_path", "user/settlement_offline_tests.rs", 309, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8f39543c7c8fe8342375288b4877cd89d29553f3217a607cf7f968f1b3f70345", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::new(); let _ = Offline { kagemusha_release_policy_path: Some(PathBuf::from("policy.norito")), kagemusha_artifact_dir: Some(PathBuf::from("artifacts")), kagemusha_catalog_qualification_seal_path: Some(PathBuf::new()), ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); });
 
-#[test]
-fn offline_parse_rejects_relative_qualification_seal_path() {
-    let mut emitter = Emitter::new();
-    let _ = Offline {
-        kagemusha_release_policy_path: Some("policy.norito".into()),
-        kagemusha_artifact_dir: Some("artifacts".into()),
-        kagemusha_catalog_qualification_seal_path: Some("catalog-seal.norito".into()),
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
+config_user_logical_case!(#[test] sync config_user_case_0291, "offline_parse_rejects_zero_kagemusha_decoded_budget", "user/settlement_offline_tests.rs", 310, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8f46f3ed48e65ff22a695ea49801b2c4b7de1d2f672aef3be392d811147cb2d0", "011b2e5dfcbc63389532e931444560774c9ce262fdc34c1114357bb80563d7e4", 2 => { let mut emitter = Emitter::new(); let actual = Offline { kagemusha_max_decoded_bytes: 0, ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); assert_eq!( actual.kagemusha_max_decoded_bytes, defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES ); });
 
-    assert!(emitter.into_result().is_err());
-}
+config_user_logical_case!(#[test] sync config_user_case_0292, "offline_parse_rejects_kagemusha_budget_above_safety_ceiling", "user/settlement_offline_tests.rs", 311, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0e6818dd82763eeff199a93bf0904233e15ba50254a73fcf09a4f1fbb8e2add0", "011b2e5dfcbc63389532e931444560774c9ce262fdc34c1114357bb80563d7e4", 2 => { let mut emitter = Emitter::new(); let actual = Offline { kagemusha_max_decoded_bytes: defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES + 1, ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); assert_eq!( actual.kagemusha_max_decoded_bytes, defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES ); });
 
-#[test]
-fn offline_parse_rejects_empty_release_paths() {
-    let mut emitter = Emitter::new();
-    let _ = Offline {
-        kagemusha_release_policy_path: Some(PathBuf::new()),
-        kagemusha_artifact_dir: Some(PathBuf::from("artifacts")),
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
-
-    assert!(emitter.into_result().is_err());
-}
-
-#[test]
-fn offline_parse_rejects_empty_qualification_seal_path() {
-    let mut emitter = Emitter::new();
-    let _ = Offline {
-        kagemusha_release_policy_path: Some(PathBuf::from("policy.norito")),
-        kagemusha_artifact_dir: Some(PathBuf::from("artifacts")),
-        kagemusha_catalog_qualification_seal_path: Some(PathBuf::new()),
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
-
-    assert!(emitter.into_result().is_err());
-}
-
-#[test]
-fn offline_parse_rejects_zero_kagemusha_decoded_budget() {
-    let mut emitter = Emitter::new();
-    let actual = Offline {
-        kagemusha_max_decoded_bytes: 0,
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
-
-    assert!(emitter.into_result().is_err());
-    assert_eq!(
-        actual.kagemusha_max_decoded_bytes,
-        defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES
-    );
-}
-
-#[test]
-fn offline_parse_rejects_kagemusha_budget_above_safety_ceiling() {
-    let mut emitter = Emitter::new();
-    let actual = Offline {
-        kagemusha_max_decoded_bytes: defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES + 1,
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
-
-    assert!(emitter.into_result().is_err());
-    assert_eq!(
-        actual.kagemusha_max_decoded_bytes,
-        defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES
-    );
-}
-
-#[test]
-fn offline_parse_allows_lower_kagemusha_budget() {
-    let lower = defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES / 2;
-    let mut emitter = Emitter::new();
-    let actual = Offline {
-        kagemusha_max_decoded_bytes: lower,
-        ..Offline::default()
-    }
-    .parse(&mut emitter);
-
-    assert!(emitter.into_result().is_ok());
-    assert_eq!(actual.kagemusha_max_decoded_bytes, lower);
-}
+config_user_logical_case!(#[test] sync config_user_case_0293, "offline_parse_allows_lower_kagemusha_budget", "user/settlement_offline_tests.rs", 312, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "04b6d01d8282a6b19157059f2412215b2c3c6812c3f5cd438e116e379abc342f", "9d506547cf7bc33a74fcd02441c749baf78b9df0a1ddb29f23a1bce416c7adcc", 2 => { let lower = defaults::settlement::offline::KAGEMUSHA_MAX_DECODED_BYTES / 2; let mut emitter = Emitter::new(); let actual = Offline { kagemusha_max_decoded_bytes: lower, ..Offline::default() } .parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!(actual.kagemusha_max_decoded_bytes, lower); });

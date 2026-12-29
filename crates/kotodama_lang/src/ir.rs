@@ -1521,11 +1521,7 @@ fn lower_json_construction(
                 ctx.record_error("native JSON value-table offset exceeds the V1 limit".into());
                 return emit_i64_const(ctx, 0);
             };
-            ctx.current_instr(Instr::Store64Imm {
-                base: table,
-                imm: offset,
-                value: word,
-            });
+            emit_store64_imm(ctx, table, offset, word);
         }
         table
     };
@@ -1703,20 +1699,12 @@ fn sum_active_payload_type(ty: &Type, tag: u64) -> Option<Option<Type>> {
 fn emit_sum_value(ctx: &mut LowerCtx, sum_ty: &Type, tag: u64, payload: Option<Temp>) -> Temp {
     let Some(layout) = sum_layout_for_type(sum_ty) else {
         ctx.record_error("internal error: invalid sum layout".into());
-        let invalid = ctx.new_temp();
-        ctx.current_instr(Instr::Const {
-            dest: invalid,
-            value: 0,
-        });
+        let invalid = emit_i64_const(ctx, 0);
         return invalid;
     };
     let Some(payload_ty) = sum_active_payload_type(sum_ty, tag) else {
         ctx.record_error("internal error: invalid sum tag".into());
-        let invalid = ctx.new_temp();
-        ctx.current_instr(Instr::Const {
-            dest: invalid,
-            value: 0,
-        });
+        let invalid = emit_i64_const(ctx, 0);
         return invalid;
     };
 
@@ -1741,26 +1729,14 @@ fn emit_sum_value(ctx: &mut LowerCtx, sum_ty: &Type, tag: u64, payload: Option<T
             ctx.record_error("internal error: sum allocation exceeds V1 limits".into());
             8
         });
-    let byte_count = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: byte_count,
-        value: bytes,
-    });
+    let byte_count = emit_i64_const(ctx, bytes);
     let value = ctx.new_temp();
     ctx.current_instr(Instr::Alloc {
         dest: value,
         bytes: byte_count,
     });
-    let tag_temp = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: tag_temp,
-        value: i64::try_from(tag).expect("canonical sum tag fits int"),
-    });
-    ctx.current_instr(Instr::Store64Imm {
-        base: value,
-        imm: 0,
-        value: tag_temp,
-    });
+    let tag_temp = emit_i64_const(ctx, i64::try_from(tag).expect("canonical sum tag fits int"));
+    emit_store64_imm(ctx, value, 0, tag_temp);
     for (index, word) in payload_words.into_iter().enumerate() {
         let offset = index
             .checked_add(1)
@@ -1780,12 +1756,7 @@ fn emit_sum_value(ctx: &mut LowerCtx, sum_ty: &Type, tag: u64, payload: Option<T
 }
 
 fn load_sum_tag(ctx: &mut LowerCtx, value: Temp) -> Temp {
-    let tag = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: tag,
-        base: value,
-        imm: 0,
-    });
+    let tag = emit_load64_imm(ctx, value, 0);
     tag
 }
 
@@ -1836,6 +1807,101 @@ fn emit_i64_const(ctx: &mut LowerCtx, value: i64) -> Temp {
     temp
 }
 
+#[inline]
+fn emit_data_ref_into(ctx: &mut LowerCtx, dest: Temp, kind: DataRefKind, value: String) {
+    ctx.current_instr(Instr::DataRef { dest, kind, value });
+}
+
+#[inline]
+fn emit_data_ref(ctx: &mut LowerCtx, kind: DataRefKind, value: String) -> Temp {
+    let dest = ctx.new_temp();
+    emit_data_ref_into(ctx, dest, kind, value);
+    dest
+}
+
+#[inline]
+fn emit_copy(ctx: &mut LowerCtx, dest: Temp, src: Temp) {
+    ctx.current_instr(Instr::Copy { dest, src });
+}
+
+#[inline]
+fn emit_binary(ctx: &mut LowerCtx, op: BinaryOp, left: Temp, right: Temp) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::Binary {
+        dest,
+        op,
+        left,
+        right,
+    });
+    dest
+}
+
+#[inline]
+fn emit_numeric_compare(
+    ctx: &mut LowerCtx,
+    op: BinaryOp,
+    left: Temp,
+    right: Temp,
+    kind: WideNumericKind,
+) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::NumericCompare {
+        dest,
+        op,
+        left,
+        right,
+        kind,
+    });
+    dest
+}
+
+#[inline]
+fn emit_pointer_eq(ctx: &mut LowerCtx, left: Temp, right: Temp) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::PointerEq { dest, left, right });
+    dest
+}
+
+#[inline]
+fn emit_unary(ctx: &mut LowerCtx, op: UnaryOp, operand: Temp) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::Unary { dest, op, operand });
+    dest
+}
+
+#[inline]
+fn emit_load64_imm(ctx: &mut LowerCtx, base: Temp, imm: i16) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::Load64Imm { dest, base, imm });
+    dest
+}
+
+#[inline]
+fn emit_store64_imm(ctx: &mut LowerCtx, base: Temp, imm: i16, value: Temp) {
+    ctx.current_instr(Instr::Store64Imm { base, imm, value });
+}
+
+#[inline]
+fn emit_tuple_get(ctx: &mut LowerCtx, tuple: Temp, index: usize) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::TupleGet { dest, tuple, index });
+    dest
+}
+
+#[inline]
+fn emit_tuple_pack(ctx: &mut LowerCtx, items: Vec<Temp>) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::TuplePack { dest, items });
+    dest
+}
+
+#[inline]
+fn emit_state_get(ctx: &mut LowerCtx, path: Temp) -> Temp {
+    let dest = ctx.new_temp();
+    ctx.current_instr(Instr::StateGet { dest, path });
+    dest
+}
+
 /// Cross the internal scalar/source-value boundary explicitly.
 ///
 /// Some internal arithmetic protocols return signed 64-bit words. A Kotodama
@@ -1880,17 +1946,9 @@ fn emit_list_allocation(ctx: &mut LowerCtx, list_ty: &Type, initial_len: u64) ->
     let list = ctx.new_temp();
     ctx.current_instr(Instr::Alloc { dest: list, bytes });
     let len = emit_i64_const(ctx, i64::try_from(initial_len).unwrap_or(i64::MAX));
-    ctx.current_instr(Instr::Store64Imm {
-        base: list,
-        imm: 0,
-        value: len,
-    });
+    emit_store64_imm(ctx, list, 0, len);
     let capacity = emit_i64_const(ctx, i64::from(layout.capacity()));
-    ctx.current_instr(Instr::Store64Imm {
-        base: list,
-        imm: 8,
-        value: capacity,
-    });
+    emit_store64_imm(ctx, list, 8, capacity);
     list
 }
 
@@ -1903,20 +1961,8 @@ fn emit_list_slot_base(ctx: &mut LowerCtx, list: Temp, index: Temp, element_word
             8
         });
     let stride = emit_i64_const(ctx, stride);
-    let offset = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: offset,
-        op: BinaryOp::Mul,
-        left: index,
-        right: stride,
-    });
-    let slot = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: slot,
-        op: BinaryOp::Add,
-        left: list,
-        right: offset,
-    });
+    let offset = emit_binary(ctx, BinaryOp::Mul, index, stride);
+    let slot = emit_binary(ctx, BinaryOp::Add, list, offset);
     slot
 }
 
@@ -1930,13 +1976,7 @@ fn emit_list_word_address(ctx: &mut LowerCtx, slot: Temp, word_index: usize) -> 
             16
         });
     let offset = emit_i64_const(ctx, offset);
-    let address = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: address,
-        op: BinaryOp::Add,
-        left: slot,
-        right: offset,
-    });
+    let address = emit_binary(ctx, BinaryOp::Add, slot, offset);
     address
 }
 
@@ -2010,29 +2050,9 @@ fn emit_list_index_is_present(ctx: &mut LowerCtx, index: Temp, len: Temp) -> Tem
         value: "0".to_owned(),
     });
     let len = emit_int_from_u64(ctx, len);
-    let non_negative = ctx.new_temp();
-    ctx.current_instr(Instr::NumericCompare {
-        dest: non_negative,
-        op: BinaryOp::Ge,
-        left: index,
-        right: zero,
-        kind: WideNumericKind::Int,
-    });
-    let below_len = ctx.new_temp();
-    ctx.current_instr(Instr::NumericCompare {
-        dest: below_len,
-        op: BinaryOp::Lt,
-        left: index,
-        right: len,
-        kind: WideNumericKind::Int,
-    });
-    let present = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: present,
-        op: BinaryOp::And,
-        left: non_negative,
-        right: below_len,
-    });
+    let non_negative = emit_numeric_compare(ctx, BinaryOp::Ge, index, zero, WideNumericKind::Int);
+    let below_len = emit_numeric_compare(ctx, BinaryOp::Lt, index, len, WideNumericKind::Int);
+    let present = emit_binary(ctx, BinaryOp::And, non_negative, below_len);
     present
 }
 
@@ -2078,12 +2098,7 @@ fn lower_list_comprehension(
         return emit_i64_const(ctx, 0);
     };
     let result = emit_list_allocation(ctx, list_ty, 0);
-    let source_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: source_len,
-        base: source_list,
-        imm: 0,
-    });
+    let source_len = emit_load64_imm(ctx, source_list, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
     let header = ctx.new_label();
@@ -2094,13 +2109,7 @@ fn lower_list_comprehension(
     ctx.finish_current(Terminator::Jump(header));
 
     ctx.start_block(header);
-    let keep_going = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: keep_going,
-        op: BinaryOp::Lt,
-        left: index,
-        right: source_len,
-    });
+    let keep_going = emit_binary(ctx, BinaryOp::Lt, index, source_len);
     ctx.finish_current(Terminator::Branch {
         cond: keep_going,
         then_bb: body,
@@ -2124,12 +2133,7 @@ fn lower_list_comprehension(
 
     ctx.start_block(append);
     let value = lower_expr(ctx, expression, &mut comprehension_vars);
-    let result_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: result_len,
-        base: result,
-        imm: 0,
-    });
+    let result_len = emit_load64_imm(ctx, result, 0);
     store_list_element(ctx, result, result_len, value, &result_element);
     ctx.current_instr(Instr::Binary {
         dest: result_len,
@@ -2137,11 +2141,7 @@ fn lower_list_comprehension(
         left: result_len,
         right: one,
     });
-    ctx.current_instr(Instr::Store64Imm {
-        base: result,
-        imm: 0,
-        value: result_len,
-    });
+    emit_store64_imm(ctx, result, 0, result_len);
     ctx.finish_current(Terminator::Jump(step));
 
     ctx.start_block(step);
@@ -2178,13 +2178,7 @@ fn emit_product_value_eq(
             index,
         });
         let equal = emit_typed_value_eq(ctx, left_field, right_field, &field_ty);
-        let combined = ctx.new_temp();
-        ctx.current_instr(Instr::Binary {
-            dest: combined,
-            op: BinaryOp::And,
-            left: result,
-            right: equal,
-        });
+        let combined = emit_binary(ctx, BinaryOp::And, result, equal);
         result = combined;
     }
     result
@@ -2194,13 +2188,7 @@ fn emit_product_value_eq(
 fn emit_sum_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -> Temp {
     let left_tag = load_sum_tag(ctx, left);
     let right_tag = load_sum_tag(ctx, right);
-    let tags_equal = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: tags_equal,
-        op: BinaryOp::Eq,
-        left: left_tag,
-        right: right_tag,
-    });
+    let tags_equal = emit_binary(ctx, BinaryOp::Eq, left_tag, right_tag);
 
     let matching_tags = ctx.new_label();
     let different_tags = ctx.new_label();
@@ -2214,10 +2202,7 @@ fn emit_sum_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -> 
 
     ctx.start_block(different_tags);
     let false_value = emit_i64_const(ctx, 0);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: false_value,
-    });
+    emit_copy(ctx, result, false_value);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(matching_tags);
@@ -2233,20 +2218,14 @@ fn emit_sum_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -> 
 
             ctx.start_block(none);
             let true_value = emit_i64_const(ctx, 1);
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: true_value,
-            });
+            emit_copy(ctx, result, true_value);
             ctx.finish_current(Terminator::Jump(end));
 
             ctx.start_block(some);
             let left_payload = load_sum_payload(ctx, left, &payload);
             let right_payload = load_sum_payload(ctx, right, &payload);
             let equal = emit_typed_value_eq(ctx, left_payload, right_payload, &payload);
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: equal,
-            });
+            emit_copy(ctx, result, equal);
             ctx.finish_current(Terminator::Jump(end));
         }
         Type::Result(ok, err) => {
@@ -2262,29 +2241,20 @@ fn emit_sum_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -> 
             let left_error = load_sum_payload(ctx, left, &err);
             let right_error = load_sum_payload(ctx, right, &err);
             let equal = emit_typed_value_eq(ctx, left_error, right_error, &err);
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: equal,
-            });
+            emit_copy(ctx, result, equal);
             ctx.finish_current(Terminator::Jump(end));
 
             ctx.start_block(success);
             let left_value = load_sum_payload(ctx, left, &ok);
             let right_value = load_sum_payload(ctx, right, &ok);
             let equal = emit_typed_value_eq(ctx, left_value, right_value, &ok);
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: equal,
-            });
+            emit_copy(ctx, result, equal);
             ctx.finish_current(Terminator::Jump(end));
         }
         _ => {
             ctx.record_error("internal error: aggregate equality expected Option or Result".into());
             let false_value = emit_i64_const(ctx, 0);
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: false_value,
-            });
+            emit_copy(ctx, result, false_value);
             ctx.finish_current(Terminator::Jump(end));
         }
     }
@@ -2295,25 +2265,9 @@ fn emit_sum_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -> 
 
 /// Compare two bounded Lists by length and recursively by their active elements.
 fn emit_list_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, element_ty: &Type) -> Temp {
-    let left_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: left_len,
-        base: left,
-        imm: 0,
-    });
-    let right_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: right_len,
-        base: right,
-        imm: 0,
-    });
-    let lengths_equal = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: lengths_equal,
-        op: BinaryOp::Eq,
-        left: left_len,
-        right: right_len,
-    });
+    let left_len = emit_load64_imm(ctx, left, 0);
+    let right_len = emit_load64_imm(ctx, right, 0);
+    let lengths_equal = emit_binary(ctx, BinaryOp::Eq, left_len, right_len);
 
     let compare_elements = ctx.new_label();
     let header = ctx.new_label();
@@ -2335,13 +2289,7 @@ fn emit_list_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, element_ty: &
     ctx.finish_current(Terminator::Jump(header));
 
     ctx.start_block(header);
-    let keep_going = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: keep_going,
-        op: BinaryOp::Lt,
-        left: index,
-        right: left_len,
-    });
+    let keep_going = emit_binary(ctx, BinaryOp::Lt, index, left_len);
     ctx.finish_current(Terminator::Branch {
         cond: keep_going,
         then_bb: body,
@@ -2369,18 +2317,12 @@ fn emit_list_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, element_ty: &
 
     ctx.start_block(different);
     let false_value = emit_i64_const(ctx, 0);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: false_value,
-    });
+    emit_copy(ctx, result, false_value);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(equal);
     let true_value = emit_i64_const(ctx, 1);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: true_value,
-    });
+    emit_copy(ctx, result, true_value);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(end);
@@ -2427,10 +2369,7 @@ fn emit_typed_value_eq(ctx: &mut LowerCtx, left: Temp, right: Temp, ty: &Type) -
                     "internal error: List.contains cannot compare `{leaf:?}`"
                 ));
                 let false_value = emit_i64_const(ctx, 0);
-                ctx.current_instr(Instr::Copy {
-                    dest: equal,
-                    src: false_value,
-                });
+                emit_copy(ctx, equal, false_value);
             }
             equal
         }
@@ -2445,12 +2384,7 @@ fn lower_list_get(
 ) -> Temp {
     let list = lower_expr(ctx, &args[0], vars);
     let index = lower_expr(ctx, &args[1], vars);
-    let len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: len,
-        base: list,
-        imm: 0,
-    });
+    let len = emit_load64_imm(ctx, list, 0);
     let present = emit_list_index_is_present(ctx, index, len);
     let some = ctx.new_label();
     let none = ctx.new_label();
@@ -2473,18 +2407,12 @@ fn lower_list_get(
     let index = emit_int_try_to_u64(ctx, index);
     let value = load_list_element(ctx, list, index, &element_ty);
     let value = emit_sum_value(ctx, result_ty, 1, Some(value));
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: value,
-    });
+    emit_copy(ctx, result, value);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(none);
     let value = emit_sum_value(ctx, result_ty, 0, None);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: value,
-    });
+    emit_copy(ctx, result, value);
     ctx.finish_current(Terminator::Jump(end));
     ctx.start_block(end);
     result
@@ -2502,12 +2430,7 @@ fn lower_list_try_set(
         ctx.record_error("internal error: List.try_set receiver lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: len,
-        base: list,
-        imm: 0,
-    });
+    let len = emit_load64_imm(ctx, list, 0);
     let present = emit_list_index_is_present(ctx, index, len);
     let success = ctx.new_label();
     let failure = ctx.new_label();
@@ -2524,18 +2447,12 @@ fn lower_list_try_set(
     let index = emit_int_try_to_u64(ctx, index);
     store_list_element(ctx, list, index, value, &element_ty);
     let one = emit_i64_const(ctx, 1);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: one,
-    });
+    emit_copy(ctx, result, one);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(failure);
     let zero = emit_i64_const(ctx, 0);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: zero,
-    });
+    emit_copy(ctx, result, zero);
     ctx.finish_current(Terminator::Jump(end));
     ctx.start_block(end);
     result
@@ -2552,20 +2469,9 @@ fn lower_list_try_push(
         ctx.record_error("internal error: List.try_push receiver lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: len,
-        base: list,
-        imm: 0,
-    });
+    let len = emit_load64_imm(ctx, list, 0);
     let capacity = emit_i64_const(ctx, i64::from(capacity));
-    let has_capacity = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: has_capacity,
-        op: BinaryOp::Lt,
-        left: len,
-        right: capacity,
-    });
+    let has_capacity = emit_binary(ctx, BinaryOp::Lt, len, capacity);
     let success = ctx.new_label();
     let failure = ctx.new_label();
     let end = ctx.new_label();
@@ -2579,30 +2485,14 @@ fn lower_list_try_push(
     ctx.start_block(success);
     store_list_element(ctx, list, len, value, &element_ty);
     let one = emit_i64_const(ctx, 1);
-    let new_len = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: new_len,
-        op: BinaryOp::Add,
-        left: len,
-        right: one,
-    });
-    ctx.current_instr(Instr::Store64Imm {
-        base: list,
-        imm: 0,
-        value: new_len,
-    });
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: one,
-    });
+    let new_len = emit_binary(ctx, BinaryOp::Add, len, one);
+    emit_store64_imm(ctx, list, 0, new_len);
+    emit_copy(ctx, result, one);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(failure);
     let zero = emit_i64_const(ctx, 0);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: zero,
-    });
+    emit_copy(ctx, result, zero);
     ctx.finish_current(Terminator::Jump(end));
     ctx.start_block(end);
     result
@@ -2619,20 +2509,9 @@ fn lower_list_pop(
         ctx.record_error("internal error: List.pop result is not Option<T>".into());
         return emit_i64_const(ctx, 0);
     };
-    let len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: len,
-        base: list,
-        imm: 0,
-    });
+    let len = emit_load64_imm(ctx, list, 0);
     let zero = emit_i64_const(ctx, 0);
-    let non_empty = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: non_empty,
-        op: BinaryOp::Gt,
-        left: len,
-        right: zero,
-    });
+    let non_empty = emit_binary(ctx, BinaryOp::Gt, len, zero);
     let some = ctx.new_label();
     let none = ctx.new_label();
     let end = ctx.new_label();
@@ -2645,33 +2524,17 @@ fn lower_list_pop(
 
     ctx.start_block(some);
     let one = emit_i64_const(ctx, 1);
-    let new_len = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: new_len,
-        op: BinaryOp::Sub,
-        left: len,
-        right: one,
-    });
+    let new_len = emit_binary(ctx, BinaryOp::Sub, len, one);
     let value = load_list_element(ctx, list, new_len, &element_ty);
     clear_list_element(ctx, list, new_len, &element_ty);
-    ctx.current_instr(Instr::Store64Imm {
-        base: list,
-        imm: 0,
-        value: new_len,
-    });
+    emit_store64_imm(ctx, list, 0, new_len);
     let value = emit_sum_value(ctx, result_ty, 1, Some(value));
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: value,
-    });
+    emit_copy(ctx, result, value);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(none);
     let value = emit_sum_value(ctx, result_ty, 0, None);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: value,
-    });
+    emit_copy(ctx, result, value);
     ctx.finish_current(Terminator::Jump(end));
     ctx.start_block(end);
     result
@@ -2688,12 +2551,7 @@ fn lower_list_contains(
         ctx.record_error("internal error: List.contains receiver lost List type".into());
         return emit_i64_const(ctx, 0);
     };
-    let len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: len,
-        base: list,
-        imm: 0,
-    });
+    let len = emit_load64_imm(ctx, list, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
     let result = emit_i64_const(ctx, 0);
@@ -2705,13 +2563,7 @@ fn lower_list_contains(
     ctx.finish_current(Terminator::Jump(header));
 
     ctx.start_block(header);
-    let keep_going = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: keep_going,
-        op: BinaryOp::Lt,
-        left: index,
-        right: len,
-    });
+    let keep_going = emit_binary(ctx, BinaryOp::Lt, index, len);
     ctx.finish_current(Terminator::Branch {
         cond: keep_going,
         then_bb: body,
@@ -2728,10 +2580,7 @@ fn lower_list_contains(
     });
 
     ctx.start_block(found);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: one,
-    });
+    emit_copy(ctx, result, one);
     ctx.finish_current(Terminator::Jump(end));
 
     ctx.start_block(step);
@@ -2763,12 +2612,7 @@ fn lower_list_take(
         return emit_i64_const(ctx, 0);
     };
     let result = emit_list_allocation(ctx, result_ty, 0);
-    let source_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: source_len,
-        base: source,
-        imm: 0,
-    });
+    let source_len = emit_load64_imm(ctx, source, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
     let header = ctx.new_label();
@@ -2777,27 +2621,9 @@ fn lower_list_take(
     ctx.finish_current(Terminator::Jump(header));
 
     ctx.start_block(header);
-    let below_len = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: below_len,
-        op: BinaryOp::Lt,
-        left: index,
-        right: source_len,
-    });
-    let below_limit = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: below_limit,
-        op: BinaryOp::Lt,
-        left: index,
-        right: limit,
-    });
-    let keep_going = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: keep_going,
-        op: BinaryOp::And,
-        left: below_len,
-        right: below_limit,
-    });
+    let below_len = emit_binary(ctx, BinaryOp::Lt, index, source_len);
+    let below_limit = emit_binary(ctx, BinaryOp::Lt, index, limit);
+    let keep_going = emit_binary(ctx, BinaryOp::And, below_len, below_limit);
     ctx.finish_current(Terminator::Branch {
         cond: keep_going,
         then_bb: body,
@@ -2807,22 +2633,9 @@ fn lower_list_take(
     ctx.start_block(body);
     let value = load_list_element(ctx, source, index, &source_element);
     store_list_element(ctx, result, index, value, &result_element);
-    let new_len = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: new_len,
-        op: BinaryOp::Add,
-        left: index,
-        right: one,
-    });
-    ctx.current_instr(Instr::Store64Imm {
-        base: result,
-        imm: 0,
-        value: new_len,
-    });
-    ctx.current_instr(Instr::Copy {
-        dest: index,
-        src: new_len,
-    });
+    let new_len = emit_binary(ctx, BinaryOp::Add, index, one);
+    emit_store64_imm(ctx, result, 0, new_len);
+    emit_copy(ctx, index, new_len);
     ctx.finish_current(Terminator::Jump(header));
     ctx.start_block(end);
     result
@@ -2844,12 +2657,7 @@ fn lower_list_enumerate(
         return emit_i64_const(ctx, 0);
     };
     let result = emit_list_allocation(ctx, result_ty, 0);
-    let source_len = ctx.new_temp();
-    ctx.current_instr(Instr::Load64Imm {
-        dest: source_len,
-        base: source,
-        imm: 0,
-    });
+    let source_len = emit_load64_imm(ctx, source, 0);
     let index = emit_i64_const(ctx, 0);
     let one = emit_i64_const(ctx, 1);
     let header = ctx.new_label();
@@ -2858,13 +2666,7 @@ fn lower_list_enumerate(
     ctx.finish_current(Terminator::Jump(header));
 
     ctx.start_block(header);
-    let keep_going = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: keep_going,
-        op: BinaryOp::Lt,
-        left: index,
-        right: source_len,
-    });
+    let keep_going = emit_binary(ctx, BinaryOp::Lt, index, source_len);
     ctx.finish_current(Terminator::Branch {
         cond: keep_going,
         then_bb: body,
@@ -2880,22 +2682,9 @@ fn lower_list_enumerate(
         items: vec![source_index, value],
     });
     store_list_element(ctx, result, index, pair, &result_element);
-    let new_len = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: new_len,
-        op: BinaryOp::Add,
-        left: index,
-        right: one,
-    });
-    ctx.current_instr(Instr::Store64Imm {
-        base: result,
-        imm: 0,
-        value: new_len,
-    });
-    ctx.current_instr(Instr::Copy {
-        dest: index,
-        src: new_len,
-    });
+    let new_len = emit_binary(ctx, BinaryOp::Add, index, one);
+    emit_store64_imm(ctx, result, 0, new_len);
+    emit_copy(ctx, index, new_len);
     ctx.finish_current(Terminator::Jump(header));
     ctx.start_block(end);
     result
@@ -2911,12 +2700,7 @@ fn lower_list_intrinsic(
     Some(match name {
         semantic::LIST_LEN_INTRINSIC => {
             let list = lower_expr(ctx, &args[0], vars);
-            let len = ctx.new_temp();
-            ctx.current_instr(Instr::Load64Imm {
-                dest: len,
-                base: list,
-                imm: 0,
-            });
+            let len = emit_load64_imm(ctx, list, 0);
             emit_int_from_u64(ctx, len)
         }
         semantic::LIST_GET_INTRINSIC => lower_list_get(ctx, args, result_ty, vars),
@@ -3173,11 +2957,7 @@ fn rebuild_runtime_value(ctx: &mut LowerCtx, ty: &Type, words: &[Temp]) -> Temp 
         rebuild_function_value_from_words(ctx, ty, words, &mut index).unwrap_or_else(|| {
             ctx.record_error("internal error: cannot rebuild branch result".into());
             words.first().copied().unwrap_or_else(|| {
-                let invalid = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: invalid,
-                    value: 0,
-                });
+                let invalid = emit_i64_const(ctx, 0);
                 invalid
             })
         });
@@ -3683,23 +3463,9 @@ fn load_entrypoint_payload(ctx: &mut LowerCtx, test_mode: bool) -> Temp {
     }
 
     let override_path = build_state_path_literal(ctx, TEST_TRIGGER_EVENT_OVERRIDE_KEY);
-    let override_payload = ctx.new_temp();
-    ctx.current_instr(Instr::StateGet {
-        dest: override_payload,
-        path: override_path,
-    });
-    let zero = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: zero,
-        value: 0,
-    });
-    let has_override = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: has_override,
-        op: BinaryOp::Ne,
-        left: override_payload,
-        right: zero,
-    });
+    let override_payload = emit_state_get(ctx, override_path);
+    let zero = emit_i64_const(ctx, 0);
+    let has_override = emit_binary(ctx, BinaryOp::Ne, override_payload, zero);
 
     let override_bb = ctx.new_label();
     let host_bb = ctx.new_label();
@@ -3718,19 +3484,13 @@ fn load_entrypoint_payload(ctx: &mut LowerCtx, test_mode: bool) -> Temp {
         dest: decoded_override,
         blob: override_payload,
     });
-    ctx.current_instr(Instr::Copy {
-        dest: payload,
-        src: decoded_override,
-    });
+    emit_copy(ctx, payload, decoded_override);
     ctx.finish_current(Terminator::Jump(join_bb));
 
     ctx.start_block(host_bb);
     let host_payload = ctx.new_temp();
     ctx.current_instr(Instr::GetTriggerEvent { dest: host_payload });
-    ctx.current_instr(Instr::Copy {
-        dest: payload,
-        src: host_payload,
-    });
+    emit_copy(ctx, payload, host_payload);
     ctx.finish_current(Terminator::Jump(join_bb));
 
     ctx.start_block(join_bb);
@@ -3745,11 +3505,7 @@ fn lower_invoke_entrypoint_call(
     vars: &mut HashMap<String, Temp>,
 ) -> Temp {
     let override_path = build_state_path_literal(ctx, TEST_TRIGGER_EVENT_OVERRIDE_KEY);
-    let previous_payload = ctx.new_temp();
-    ctx.current_instr(Instr::StateGet {
-        dest: previous_payload,
-        path: override_path,
-    });
+    let previous_payload = emit_state_get(ctx, override_path);
 
     let payload = lower_expr(ctx, payload_expr, vars);
     let encoded_payload = ctx.new_temp();
@@ -3768,11 +3524,7 @@ fn lower_invoke_entrypoint_call(
             args: Vec::new(),
             dest: None,
         });
-        let unit = ctx.new_temp();
-        ctx.current_instr(Instr::Const {
-            dest: unit,
-            value: 0,
-        });
+        let unit = emit_i64_const(ctx, 0);
         unit
     } else if let Some(word_types) = function_value_word_types(result_ty) {
         let mut dests = Vec::with_capacity(word_types.len());
@@ -3799,18 +3551,8 @@ fn lower_invoke_entrypoint_call(
         dest
     };
 
-    let zero = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: zero,
-        value: 0,
-    });
-    let has_previous = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: has_previous,
-        op: BinaryOp::Ne,
-        left: previous_payload,
-        right: zero,
-    });
+    let zero = emit_i64_const(ctx, 0);
+    let has_previous = emit_binary(ctx, BinaryOp::Ne, previous_payload, zero);
 
     let restore_bb = ctx.new_label();
     let clear_bb = ctx.new_label();
@@ -4356,10 +4098,7 @@ fn initialize_loop_phi(
             continue;
         };
         let slot = ctx.new_temp();
-        ctx.current_instr(Instr::Copy {
-            dest: slot,
-            src: temp,
-        });
+        emit_copy(ctx, slot, temp);
         phi.insert(name.clone(), slot);
     }
     phi
@@ -4741,26 +4480,10 @@ fn lower_statement(
             let base_start_i64: i64 = 0;
             let limit_value = base_start_i64.saturating_add(max_iters_i64);
 
-            let index = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: index,
-                value: base_start_i64,
-            });
-            let limit = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: limit,
-                value: limit_value,
-            });
-            let sixteen = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: sixteen,
-                value: 16,
-            });
-            let one = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: one,
-                value: 1,
-            });
+            let index = emit_i64_const(ctx, base_start_i64);
+            let limit = emit_i64_const(ctx, limit_value);
+            let sixteen = emit_i64_const(ctx, 16);
+            let one = emit_i64_const(ctx, 1);
 
             let loop_label = ctx.new_label();
             let body_label = ctx.new_label();
@@ -4779,13 +4502,7 @@ fn lower_statement(
             ctx.finish_current(Terminator::Jump(loop_label));
 
             ctx.start_block(loop_label);
-            let cond_t = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: cond_t,
-                op: BinaryOp::Lt,
-                left: index,
-                right: limit,
-            });
+            let cond_t = emit_binary(ctx, BinaryOp::Lt, index, limit);
             ctx.finish_current(Terminator::Branch {
                 cond: cond_t,
                 then_bb: body_label,
@@ -4794,32 +4511,10 @@ fn lower_statement(
 
             ctx.start_block(body_label);
             let mut body_vars = loop_env;
-            let offset_bytes = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: offset_bytes,
-                op: BinaryOp::Mul,
-                left: index,
-                right: sixteen,
-            });
-            let addr = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: addr,
-                op: BinaryOp::Add,
-                left: base,
-                right: offset_bytes,
-            });
-            let key_temp = ctx.new_temp();
-            ctx.current_instr(Instr::Load64Imm {
-                dest: key_temp,
-                base: addr,
-                imm: 0,
-            });
-            let value_temp = ctx.new_temp();
-            ctx.current_instr(Instr::Load64Imm {
-                dest: value_temp,
-                base: addr,
-                imm: 8,
-            });
+            let offset_bytes = emit_binary(ctx, BinaryOp::Mul, index, sixteen);
+            let addr = emit_binary(ctx, BinaryOp::Add, base, offset_bytes);
+            let key_temp = emit_load64_imm(ctx, addr, 0);
+            let value_temp = emit_load64_imm(ctx, addr, 8);
             body_vars.insert(key.clone(), key_temp);
             if let Some(val_name) = value {
                 body_vars.insert(val_name.clone(), value_temp);
@@ -4886,16 +4581,8 @@ fn lower_state_foreach_map(
     if bound == Some(0) {
         return;
     }
-    let offset = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: offset,
-        value: i64::from_le_bytes(start.to_le_bytes()),
-    });
-    let limit = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: limit,
-        value: bound.unwrap_or(0).min(i64::MAX as usize) as i64,
-    });
+    let offset = emit_i64_const(ctx, i64::from_le_bytes(start.to_le_bytes()));
+    let limit = emit_i64_const(ctx, bound.unwrap_or(0).min(i64::MAX as usize) as i64);
     let dynamic_access_hint = DynamicAccessHint {
         base_key: format!("{}{base_name}", semantic::V1_DYNAMIC_ACCESS_BASE_PREFIX),
         key_type: semantic::type_name(key_ty),
@@ -4989,16 +4676,8 @@ fn lower_state_foreach_page(
         dynamic_access_hint: Some(dynamic_access_hint),
     });
 
-    let index = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: index,
-        value: 0,
-    });
-    let one = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: one,
-        value: 1,
-    });
+    let index = emit_i64_const(ctx, 0);
+    let one = emit_i64_const(ctx, 1);
 
     let loop_label = ctx.new_label();
     let body_label = ctx.new_label();
@@ -5017,13 +4696,7 @@ fn lower_state_foreach_page(
     ctx.finish_current(Terminator::Jump(loop_label));
 
     ctx.start_block(loop_label);
-    let cond_t = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: cond_t,
-        op: BinaryOp::Lt,
-        left: index,
-        right: limit,
-    });
+    let cond_t = emit_binary(ctx, BinaryOp::Lt, index, limit);
     ctx.finish_current(Terminator::Branch {
         cond: cond_t,
         then_bb: body_label,
@@ -5038,18 +4711,8 @@ fn lower_state_foreach_page(
         base,
         index,
     });
-    let zero = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: zero,
-        value: 0,
-    });
-    let has_key = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: has_key,
-        op: BinaryOp::Ne,
-        left: key_blob,
-        right: zero,
-    });
+    let zero = emit_i64_const(ctx, 0);
+    let has_key = emit_binary(ctx, BinaryOp::Ne, key_blob, zero);
     let present_bb = ctx.new_label();
     ctx.finish_current(Terminator::Branch {
         cond: has_key,
@@ -5483,6 +5146,139 @@ fn lower_transfer_batch_call(
     t
 }
 
+#[derive(Clone, Copy)]
+enum MapFallback {
+    EagerDefault,
+    LazyDefault,
+    InsertDefault,
+}
+
+fn lower_map_fallback(
+    ctx: &mut LowerCtx,
+    map_expr: &TypedExpr,
+    key_expr: &TypedExpr,
+    default_expr: &TypedExpr,
+    fallback: MapFallback,
+    vars: &mut HashMap<String, Temp>,
+) -> Temp {
+    let key = lower_expr(ctx, key_expr, vars);
+    if let Some(base) = state_map_base_name(map_expr)
+        && let Some(spec) = ctx.state_map_configs.get(&base).cloned()
+        && let Some(key_codec) = key_codec_for_type(&spec.key)
+    {
+        let path = build_state_map_path(ctx, &base, key, &key_codec);
+        let blob = emit_state_get(ctx, path);
+        let zero = emit_i64_const(ctx, 0);
+        let result_words = runtime_value_word_types(&spec.value)
+            .into_iter()
+            .map(|_| ctx.new_temp())
+            .collect::<Vec<_>>();
+        let present = emit_binary(ctx, BinaryOp::Ne, blob, zero);
+        let present_block = ctx.new_label();
+        let default_block = ctx.new_label();
+        let end_block = ctx.new_label();
+        ctx.finish_current(Terminator::Branch {
+            cond: present,
+            then_bb: present_block,
+            else_bb: default_block,
+        });
+
+        ctx.start_block(present_block);
+        let existing = decode_state_map_value_blob(ctx, blob, &spec.value)
+            .expect("durable map value should decode");
+        copy_runtime_value_words(ctx, existing, &spec.value, &result_words);
+        ctx.finish_current(Terminator::Jump(end_block));
+
+        ctx.start_block(default_block);
+        let default = lower_expr(ctx, default_expr, vars);
+        if matches!(fallback, MapFallback::InsertDefault) {
+            let _ = lower_state_map_set_value(ctx, &base, key, &spec.key, &spec.value, default);
+        }
+        copy_runtime_value_words(ctx, default, &spec.value, &result_words);
+        ctx.finish_current(Terminator::Jump(end_block));
+
+        ctx.start_block(end_block);
+        return rebuild_runtime_value(ctx, &spec.value, &result_words);
+    }
+
+    let map = lower_expr(ctx, map_expr, vars);
+    let eager_default = match fallback {
+        MapFallback::EagerDefault => Some(lower_expr(ctx, default_expr, vars)),
+        MapFallback::LazyDefault | MapFallback::InsertDefault => None,
+    };
+    let stored_key = ctx.new_temp();
+    let stored_value = ctx.new_temp();
+    ctx.current_instr(Instr::MapLoadPair {
+        dest_key: stored_key,
+        dest_val: stored_value,
+        map,
+        offset: 0,
+    });
+    let zero = emit_i64_const(ctx, 0);
+    let result = ctx.new_temp();
+    let present = lower_map_key_eq(ctx, &key_expr.ty, stored_key, key);
+    let present_block = ctx.new_label();
+    let default_block = ctx.new_label();
+    let end_block = ctx.new_label();
+    ctx.finish_current(Terminator::Branch {
+        cond: present,
+        then_bb: present_block,
+        else_bb: default_block,
+    });
+
+    ctx.start_block(present_block);
+    ctx.current_instr(Instr::Binary {
+        dest: result,
+        op: BinaryOp::Add,
+        left: stored_value,
+        right: zero,
+    });
+    ctx.finish_current(Terminator::Jump(end_block));
+
+    ctx.start_block(default_block);
+    let default = match eager_default {
+        Some(default) => default,
+        None => lower_expr(ctx, default_expr, vars),
+    };
+    if matches!(fallback, MapFallback::InsertDefault) {
+        ctx.current_instr(Instr::MapSet {
+            map,
+            key,
+            value: default,
+        });
+    }
+    ctx.current_instr(Instr::Binary {
+        dest: result,
+        op: BinaryOp::Add,
+        left: default,
+        right: zero,
+    });
+    ctx.finish_current(Terminator::Jump(end_block));
+
+    ctx.start_block(end_block);
+    result
+}
+
+fn lower_take2_pair(
+    ctx: &mut LowerCtx,
+    args: &[TypedExpr],
+    vars: &mut HashMap<String, Temp>,
+) -> (Temp, Temp) {
+    let base = lower_expr(ctx, &args[0], vars);
+    let start = lower_expr_as_u64(ctx, &args[1], vars);
+    let which = lower_expr_as_u64(ctx, &args[2], vars);
+    let one = emit_i64_const(ctx, 1);
+    let masked = emit_binary(ctx, BinaryOp::And, which, one);
+    let index = emit_binary(ctx, BinaryOp::Add, start, masked);
+    let sixteen = emit_i64_const(ctx, 16);
+    let bytes = emit_binary(ctx, BinaryOp::Mul, index, sixteen);
+    let address = emit_binary(ctx, BinaryOp::Add, base, bytes);
+    (
+        emit_load64_imm(ctx, address, 0),
+        emit_load64_imm(ctx, address, 8),
+    )
+}
+
 fn lower_surface_builtin_call(
     ctx: &mut LowerCtx,
     builtin: Builtin,
@@ -5525,20 +5321,8 @@ fn lower_surface_builtin_call(
             // ABI v1 exposes only r10..r14. Keep the source-level API explicit while
             // packing the two booleans into one physical flags word.
             let two = emit_i64_const(ctx, 2);
-            let outgoing_bit = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: outgoing_bit,
-                op: BinaryOp::Mul,
-                left: outgoing,
-                right: two,
-            });
-            let availability_flags = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: availability_flags,
-                op: BinaryOp::Add,
-                left: incoming,
-                right: outgoing_bit,
-            });
+            let outgoing_bit = emit_binary(ctx, BinaryOp::Mul, outgoing, two);
+            let availability_flags = emit_binary(ctx, BinaryOp::Add, incoming, outgoing_bit);
             let dest = ctx.new_temp();
             ctx.current_instr(Instr::DirectHelperSyscall {
                 dest,
@@ -6001,11 +5785,7 @@ fn lower_surface_builtin_call(
         Builtin::SetVl => {
             let value = lower_expr_as_u64(ctx, &args[0], vars);
             ctx.current_instr(Instr::SetVl { value });
-            let temp = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: temp,
-                value: 0,
-            });
+            let temp = emit_i64_const(ctx, 0);
             temp
         }
         Builtin::StateGet => {
@@ -6162,11 +5942,7 @@ fn lower_surface_builtin_call(
                 _ => unreachable!("matched operation-specific instruction bridge"),
             };
             ctx.current_instr(Instr::VendorExecuteInstruction { payload, kind });
-            let temp = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: temp,
-                value: 0,
-            });
+            let temp = emit_i64_const(ctx, 0);
             temp
         }
         Builtin::ExecuteQuery => {
@@ -6183,20 +5959,12 @@ fn lower_surface_builtin_call(
         }
         Builtin::SubscriptionBill => {
             ctx.current_instr(Instr::SubscriptionBill);
-            let temp = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: temp,
-                value: 0,
-            });
+            let temp = emit_i64_const(ctx, 0);
             temp
         }
         Builtin::SubscriptionRecordUsage => {
             ctx.current_instr(Instr::SubscriptionRecordUsage);
-            let temp = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: temp,
-                value: 0,
-            });
+            let temp = emit_i64_const(ctx, 0);
             temp
         }
         Builtin::GetAccountBalance => {
@@ -6256,12 +6024,7 @@ fn lower_surface_builtin_call(
         Builtin::Require => {
             let cond = lower_expr(ctx, &args[0], vars);
             let code = lower_expr_as_u64(ctx, &args[1], vars);
-            let reject = ctx.new_temp();
-            ctx.current_instr(Instr::Unary {
-                dest: reject,
-                op: UnaryOp::Not,
-                operand: cond,
-            });
+            let reject = emit_unary(ctx, UnaryOp::Not, cond);
             ctx.current_instr(Instr::AbortIf { cond: reject, code });
             let t = ctx.new_temp();
             ctx.current_instr(Instr::Const { dest: t, value: 0 });
@@ -6786,11 +6549,7 @@ fn lower_surface_builtin_call(
                 number: direct_builtin_syscall(builtin),
                 payload,
             });
-            let temp = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: temp,
-                value: 0,
-            });
+            let temp = emit_i64_const(ctx, 0);
             temp
         }
         Builtin::VrfEpochSeed => {
@@ -6934,23 +6693,9 @@ fn lower_surface_builtin_call(
                 && let Some(key_codec) = key_codec_for_type(&spec.key)
             {
                 let t_path = build_state_map_path(ctx, &bn, key_tmp, &key_codec);
-                let t_blob = ctx.new_temp();
-                ctx.current_instr(Instr::StateGet {
-                    dest: t_blob,
-                    path: t_path,
-                });
-                let zero = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: zero,
-                    value: 0,
-                });
-                let out = ctx.new_temp();
-                ctx.current_instr(Instr::Binary {
-                    dest: out,
-                    op: BinaryOp::Ne,
-                    left: t_blob,
-                    right: zero,
-                });
+                let t_blob = emit_state_get(ctx, t_path);
+                let zero = emit_i64_const(ctx, 0);
+                let out = emit_binary(ctx, BinaryOp::Ne, t_blob, zero);
                 return out;
             }
             let m = lower_expr(ctx, mexpr, vars);
@@ -6964,414 +6709,42 @@ fn lower_surface_builtin_call(
             });
             lower_map_key_eq(ctx, &kexpr.ty, sk, key_tmp)
         }
-        Builtin::GetOrDefault => {
-            let mexpr = &args[0];
-            let kexpr = &args[1];
-            let dexpr = &args[2];
-            let key_tmp = lower_expr(ctx, kexpr, vars);
-            if let Some(bn) = state_map_base_name(mexpr)
-                && let Some(spec) = ctx.state_map_configs.get(&bn).cloned()
-                && let Some(key_codec) = key_codec_for_type(&spec.key)
-            {
-                let t_path = build_state_map_path(ctx, &bn, key_tmp, &key_codec);
-                let t_blob = ctx.new_temp();
-                ctx.current_instr(Instr::StateGet {
-                    dest: t_blob,
-                    path: t_path,
-                });
-                let zero = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: zero,
-                    value: 0,
-                });
-                let result_words = runtime_value_word_types(&spec.value)
-                    .into_iter()
-                    .map(|_| ctx.new_temp())
-                    .collect::<Vec<_>>();
-                let cond = ctx.new_temp();
-                ctx.current_instr(Instr::Binary {
-                    dest: cond,
-                    op: BinaryOp::Ne,
-                    left: t_blob,
-                    right: zero,
-                });
-                let then_bb = ctx.new_label();
-                let else_bb = ctx.new_label();
-                let end_bb = ctx.new_label();
-                ctx.finish_current(Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                });
-                ctx.start_block(then_bb);
-                let decoded = decode_state_map_value_blob(ctx, t_blob, &spec.value)
-                    .expect("durable map value should decode");
-                copy_runtime_value_words(ctx, decoded, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(else_bb);
-                let def = lower_expr(ctx, dexpr, vars);
-                copy_runtime_value_words(ctx, def, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(end_bb);
-                return rebuild_runtime_value(ctx, &spec.value, &result_words);
-            }
-            let m = lower_expr(ctx, mexpr, vars);
-            let d = lower_expr(ctx, dexpr, vars);
-            let sk = ctx.new_temp();
-            let sv = ctx.new_temp();
-            ctx.current_instr(Instr::MapLoadPair {
-                dest_key: sk,
-                dest_val: sv,
-                map: m,
-                offset: 0,
-            });
-            let zero = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: zero,
-                value: 0,
-            });
-            let result = ctx.new_temp();
-            let cond = lower_map_key_eq(ctx, &kexpr.ty, sk, key_tmp);
-            let then_bb = ctx.new_label();
-            let else_bb = ctx.new_label();
-            let end_bb = ctx.new_label();
-            ctx.finish_current(Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            });
-            ctx.start_block(then_bb);
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: sv,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(else_bb);
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: d,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(end_bb);
-            result
-        }
-        Builtin::GetOr => {
-            let mexpr = &args[0];
-            let kexpr = &args[1];
-            let dexpr = &args[2];
-            let key_tmp = lower_expr(ctx, kexpr, vars);
-            if let Some(bn) = state_map_base_name(mexpr)
-                && let Some(spec) = ctx.state_map_configs.get(&bn).cloned()
-                && let Some(key_codec) = key_codec_for_type(&spec.key)
-            {
-                let t_path = build_state_map_path(ctx, &bn, key_tmp, &key_codec);
-                let t_blob = ctx.new_temp();
-                ctx.current_instr(Instr::StateGet {
-                    dest: t_blob,
-                    path: t_path,
-                });
-                let zero = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: zero,
-                    value: 0,
-                });
-                let result_words = runtime_value_word_types(&spec.value)
-                    .into_iter()
-                    .map(|_| ctx.new_temp())
-                    .collect::<Vec<_>>();
-                let cond = ctx.new_temp();
-                ctx.current_instr(Instr::Binary {
-                    dest: cond,
-                    op: BinaryOp::Ne,
-                    left: t_blob,
-                    right: zero,
-                });
-                let then_bb = ctx.new_label();
-                let else_bb = ctx.new_label();
-                let end_bb = ctx.new_label();
-                ctx.finish_current(Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                });
-                ctx.start_block(then_bb);
-                let existing = decode_state_map_value_blob(ctx, t_blob, &spec.value)
-                    .expect("durable map value should decode");
-                copy_runtime_value_words(ctx, existing, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(else_bb);
-                let def = lower_expr(ctx, dexpr, vars);
-                copy_runtime_value_words(ctx, def, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(end_bb);
-                return rebuild_runtime_value(ctx, &spec.value, &result_words);
-            }
-            let m = lower_expr(ctx, mexpr, vars);
-            let sk = ctx.new_temp();
-            let sv = ctx.new_temp();
-            ctx.current_instr(Instr::MapLoadPair {
-                dest_key: sk,
-                dest_val: sv,
-                map: m,
-                offset: 0,
-            });
-            let zero = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: zero,
-                value: 0,
-            });
-            let result = ctx.new_temp();
-            let cond = lower_map_key_eq(ctx, &kexpr.ty, sk, key_tmp);
-            let then_bb = ctx.new_label();
-            let else_bb = ctx.new_label();
-            let end_bb = ctx.new_label();
-            ctx.finish_current(Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            });
-            ctx.start_block(then_bb);
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: sv,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(else_bb);
-            let def = lower_expr(ctx, dexpr, vars);
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: def,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(end_bb);
-            result
-        }
-        Builtin::Ensure => {
-            let mexpr = &args[0];
-            let kexpr = &args[1];
-            let dexpr = &args[2];
-            let key_tmp = lower_expr(ctx, kexpr, vars);
-            if let Some(bn) = state_map_base_name(mexpr)
-                && let Some(spec) = ctx.state_map_configs.get(&bn).cloned()
-                && let Some(key_codec) = key_codec_for_type(&spec.key)
-            {
-                let t_path = build_state_map_path(ctx, &bn, key_tmp, &key_codec);
-                let t_blob = ctx.new_temp();
-                ctx.current_instr(Instr::StateGet {
-                    dest: t_blob,
-                    path: t_path,
-                });
-                let zero = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: zero,
-                    value: 0,
-                });
-                let result_words = runtime_value_word_types(&spec.value)
-                    .into_iter()
-                    .map(|_| ctx.new_temp())
-                    .collect::<Vec<_>>();
-                let cond = ctx.new_temp();
-                ctx.current_instr(Instr::Binary {
-                    dest: cond,
-                    op: BinaryOp::Ne,
-                    left: t_blob,
-                    right: zero,
-                });
-                let then_bb = ctx.new_label();
-                let else_bb = ctx.new_label();
-                let end_bb = ctx.new_label();
-                ctx.finish_current(Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                });
-                ctx.start_block(then_bb);
-                let existing = decode_state_map_value_blob(ctx, t_blob, &spec.value)
-                    .expect("durable map value should decode");
-                copy_runtime_value_words(ctx, existing, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(else_bb);
-                let def = lower_expr(ctx, dexpr, vars);
-                let _ = lower_state_map_set_value(ctx, &bn, key_tmp, &spec.key, &spec.value, def);
-                copy_runtime_value_words(ctx, def, &spec.value, &result_words);
-                ctx.finish_current(Terminator::Jump(end_bb));
-                ctx.start_block(end_bb);
-                return rebuild_runtime_value(ctx, &spec.value, &result_words);
-            }
-            let m = lower_expr(ctx, mexpr, vars);
-            let sk = ctx.new_temp();
-            let sv = ctx.new_temp();
-            ctx.current_instr(Instr::MapLoadPair {
-                dest_key: sk,
-                dest_val: sv,
-                map: m,
-                offset: 0,
-            });
-            let zero = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: zero,
-                value: 0,
-            });
-            let result = ctx.new_temp();
-            let cond = lower_map_key_eq(ctx, &kexpr.ty, sk, key_tmp);
-            let then_bb = ctx.new_label();
-            let else_bb = ctx.new_label();
-            let end_bb = ctx.new_label();
-            ctx.finish_current(Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            });
-            ctx.start_block(then_bb);
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: sv,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(else_bb);
-            let def = lower_expr(ctx, dexpr, vars);
-            ctx.current_instr(Instr::MapSet {
-                map: m,
-                key: key_tmp,
-                value: def,
-            });
-            ctx.current_instr(Instr::Binary {
-                dest: result,
-                op: BinaryOp::Add,
-                left: def,
-                right: zero,
-            });
-            ctx.finish_current(Terminator::Jump(end_bb));
-            ctx.start_block(end_bb);
-            result
-        }
+        Builtin::GetOrDefault => lower_map_fallback(
+            ctx,
+            &args[0],
+            &args[1],
+            &args[2],
+            MapFallback::EagerDefault,
+            vars,
+        ),
+        Builtin::GetOr => lower_map_fallback(
+            ctx,
+            &args[0],
+            &args[1],
+            &args[2],
+            MapFallback::LazyDefault,
+            vars,
+        ),
+        Builtin::Ensure => lower_map_fallback(
+            ctx,
+            &args[0],
+            &args[1],
+            &args[2],
+            MapFallback::InsertDefault,
+            vars,
+        ),
         Builtin::StateMapRemove => lower_state_map_remove_option(ctx, args, vars),
         Builtin::KeysTake2 | Builtin::ValuesTake2 => {
-            let base = lower_expr(ctx, &args[0], vars);
-            let start_t = lower_expr_as_u64(ctx, &args[1], vars);
-            let which_t = lower_expr_as_u64(ctx, &args[2], vars);
-            let one = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: one,
-                value: 1,
-            });
-            let masked = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: masked,
-                op: BinaryOp::And,
-                left: which_t,
-                right: one,
-            });
-            let idx = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: idx,
-                op: BinaryOp::Add,
-                left: start_t,
-                right: masked,
-            });
-            let sixteen = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: sixteen,
-                value: 16,
-            });
-            let bytes = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: bytes,
-                op: BinaryOp::Mul,
-                left: idx,
-                right: sixteen,
-            });
-            let addr = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: addr,
-                op: BinaryOp::Add,
-                left: base,
-                right: bytes,
-            });
-            let k = ctx.new_temp();
-            let v = ctx.new_temp();
-            ctx.current_instr(Instr::Load64Imm {
-                dest: k,
-                base: addr,
-                imm: 0,
-            });
-            ctx.current_instr(Instr::Load64Imm {
-                dest: v,
-                base: addr,
-                imm: 8,
-            });
-            if builtin == Builtin::KeysTake2 { k } else { v }
+            let (key, value) = lower_take2_pair(ctx, args, vars);
+            if builtin == Builtin::KeysTake2 {
+                key
+            } else {
+                value
+            }
         }
         Builtin::KeysValuesTake2 => {
-            let base = lower_expr(ctx, &args[0], vars);
-            let start_t = lower_expr_as_u64(ctx, &args[1], vars);
-            let which_t = lower_expr_as_u64(ctx, &args[2], vars);
-            let one = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: one,
-                value: 1,
-            });
-            let masked = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: masked,
-                op: BinaryOp::And,
-                left: which_t,
-                right: one,
-            });
-            let idx = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: idx,
-                op: BinaryOp::Add,
-                left: start_t,
-                right: masked,
-            });
-            let sixteen = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: sixteen,
-                value: 16,
-            });
-            let bytes = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: bytes,
-                op: BinaryOp::Mul,
-                left: idx,
-                right: sixteen,
-            });
-            let addr = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: addr,
-                op: BinaryOp::Add,
-                left: base,
-                right: bytes,
-            });
-            let k = ctx.new_temp();
-            let v = ctx.new_temp();
-            ctx.current_instr(Instr::Load64Imm {
-                dest: k,
-                base: addr,
-                imm: 0,
-            });
-            ctx.current_instr(Instr::Load64Imm {
-                dest: v,
-                base: addr,
-                imm: 8,
-            });
-            let tup = ctx.new_temp();
-            ctx.current_instr(Instr::TuplePack {
-                dest: tup,
-                items: vec![k, v],
-            });
-            tup
+            let (key, value) = lower_take2_pair(ctx, args, vars);
+            emit_tuple_pack(ctx, vec![key, value])
         }
         Builtin::TestInvokeEntrypoint
         | Builtin::TestInvokeEntrypointAs
@@ -7496,11 +6869,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
             } = &expr.ty
             else {
                 ctx.record_error("named struct literal lost its declared field layout".into());
-                let value = ctx.new_temp();
-                ctx.current_instr(Instr::Const {
-                    dest: value,
-                    value: 0,
-                });
+                let value = emit_i64_const(ctx, 0);
                 return value;
             };
             let mut items = Vec::with_capacity(declared_fields.len());
@@ -7512,11 +6881,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     ctx.record_error(format!(
                         "named struct literal is missing lowered field `{declared_name}`"
                     ));
-                    let placeholder = ctx.new_temp();
-                    ctx.current_instr(Instr::Const {
-                        dest: placeholder,
-                        value: 0,
-                    });
+                    let placeholder = emit_i64_const(ctx, 0);
                     items.push(placeholder);
                     continue;
                 };
@@ -7592,11 +6957,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
             t
         }
         semantic::ExprKind::Bool(b) => {
-            let t = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: t,
-                value: if *b { 1 } else { 0 },
-            });
+            let t = emit_i64_const(ctx, if *b { 1 } else { 0 });
             t
         }
         semantic::ExprKind::String(s) => {
@@ -7654,12 +7015,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 });
                 t
             } else {
-                let t = ctx.new_temp();
-                ctx.current_instr(Instr::Unary {
-                    dest: t,
-                    op: *op,
-                    operand: v,
-                });
+                let t = emit_unary(ctx, *op, v);
                 t
             }
         }
@@ -7710,13 +7066,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
             });
             ctx.current_instr(Instr::NumericStatus { dest: status });
             let zero = emit_i64_const(ctx, 0);
-            let succeeded = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: succeeded,
-                op: BinaryOp::Eq,
-                left: status,
-                right: zero,
-            });
+            let succeeded = emit_binary(ctx, BinaryOp::Eq, status, zero);
             let success = ctx.new_label();
             let failure = ctx.new_label();
             let end = ctx.new_label();
@@ -7729,10 +7079,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
 
             ctx.start_block(success);
             let ok = emit_sum_value(ctx, &expr.ty, 1, Some(converted));
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: ok,
-            });
+            emit_copy(ctx, result, ok);
             ctx.finish_current(Terminator::Jump(end));
 
             ctx.start_block(failure);
@@ -7742,10 +7089,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 value: status,
             });
             let error = emit_sum_value(ctx, &expr.ty, 0, Some(fault));
-            ctx.current_instr(Instr::Copy {
-                dest: result,
-                src: error,
-            });
+            emit_copy(ctx, result, error);
             ctx.finish_current(Terminator::Jump(end));
             ctx.start_block(end);
             result
@@ -7811,23 +7155,12 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     right: r,
                 });
                 if *op == BinaryOp::Ne {
-                    let t2 = ctx.new_temp();
-                    ctx.current_instr(Instr::Unary {
-                        dest: t2,
-                        op: UnaryOp::Not,
-                        operand: t,
-                    });
+                    let t2 = emit_unary(ctx, UnaryOp::Not, t);
                     return t2;
                 }
                 return t;
             }
-            let t = ctx.new_temp();
-            ctx.current_instr(Instr::Binary {
-                dest: t,
-                op: *op,
-                left: l,
-                right: r,
-            });
+            let t = emit_binary(ctx, *op, l, r);
             t
         }
         semantic::ExprKind::Conditional {
@@ -8240,11 +7573,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                 "E_STATE_MAP_OPTIONAL_READ: StateMap rvalue indexing is invalid; use `map.get(key)`"
                     .into(),
             );
-            let invalid = ctx.new_temp();
-            ctx.current_instr(Instr::Const {
-                dest: invalid,
-                value: 0,
-            });
+            let invalid = emit_i64_const(ctx, 0);
             invalid
         }
         semantic::ExprKind::Member { object, field } => {
@@ -8298,12 +7627,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
             // Generic tuple/struct field access via TupleGet when index is numeric.
             if let Ok(idx) = field.parse::<usize>() {
                 let tup = lower_expr(ctx, object, vars);
-                let out = ctx.new_temp();
-                ctx.current_instr(Instr::TupleGet {
-                    dest: out,
-                    tuple: tup,
-                    index: idx,
-                });
+                let out = emit_tuple_get(ctx, tup, idx);
                 return out;
             }
             // Named struct fields: map to tuple index using type info.
@@ -8315,12 +7639,7 @@ fn lower_expr(ctx: &mut LowerCtx, expr: &TypedExpr, vars: &mut HashMap<String, T
                     .find(|(_, (fname, _))| fname == field)
             {
                 let tup = lower_expr(ctx, object, vars);
-                let out = ctx.new_temp();
-                ctx.current_instr(Instr::TupleGet {
-                    dest: out,
-                    tuple: tup,
-                    index: idx,
-                });
+                let out = emit_tuple_get(ctx, tup, idx);
                 return out;
             }
             // Semantic analysis must prove every member against a tuple or named
@@ -8353,12 +7672,7 @@ fn lower_sum_type_call(
         "is_none" | "is_err" => {
             let tagged_value = lower_expr(ctx, &args[0], vars);
             let tag = load_sum_tag(ctx, tagged_value);
-            let inverted = ctx.new_temp();
-            ctx.current_instr(Instr::Unary {
-                dest: inverted,
-                op: UnaryOp::Not,
-                operand: tag,
-            });
+            let inverted = emit_unary(ctx, UnaryOp::Not, tag);
             inverted
         }
         "unwrap_or" => lower_tagged_unwrap(ctx, &args[0], &args[1], true, vars),
@@ -8438,10 +7752,7 @@ fn lower_present_or_inactive_state_value(
     ctx.start_block(present_block);
     let decoded = decode_aggregate_state_value(ctx, blob, &resolved)?;
     let some = emit_sum_value(ctx, &option_ty, 1, Some(decoded));
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: some,
-    });
+    emit_copy(ctx, result, some);
     if let Some(path) = delete_when_present {
         ctx.current_instr(Instr::StateDel { path });
     }
@@ -8449,10 +7760,7 @@ fn lower_present_or_inactive_state_value(
 
     ctx.start_block(absent_block);
     let none = emit_sum_value(ctx, &option_ty, 0, None);
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: none,
-    });
+    emit_copy(ctx, result, none);
     ctx.finish_current(Terminator::Jump(end_block));
 
     ctx.start_block(end_block);
@@ -8489,18 +7797,8 @@ fn lower_state_map_get_option(
     let path = build_state_map_path(ctx, &base, key, &key_codec);
     let blob = ctx.new_temp();
     ctx.current_instr(Instr::StateGet { dest: blob, path });
-    let zero = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: zero,
-        value: 0,
-    });
-    let present = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: present,
-        op: BinaryOp::Ne,
-        left: blob,
-        right: zero,
-    });
+    let zero = emit_i64_const(ctx, 0);
+    let present = emit_binary(ctx, BinaryOp::Ne, blob, zero);
 
     lower_present_or_inactive_state_value(ctx, blob, present, &spec.value, None).unwrap_or_else(
         || {
@@ -8533,18 +7831,8 @@ fn lower_state_map_remove_option(
     let path = build_state_map_path(ctx, &base, key, &key_codec);
     let blob = ctx.new_temp();
     ctx.current_instr(Instr::StateGet { dest: blob, path });
-    let zero = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: zero,
-        value: 0,
-    });
-    let present = ctx.new_temp();
-    ctx.current_instr(Instr::Binary {
-        dest: present,
-        op: BinaryOp::Ne,
-        left: blob,
-        right: zero,
-    });
+    let zero = emit_i64_const(ctx, 0);
+    let present = emit_binary(ctx, BinaryOp::Ne, blob, zero);
 
     lower_present_or_inactive_state_value(ctx, blob, present, &spec.value, Some(path))
         .unwrap_or_else(|| {
@@ -8879,23 +8167,13 @@ fn lower_short_circuit_bool(
     // Both predecessors use `Copy` so compiler fact propagation treats `result` as
     // a genuine control-flow merge rather than a block-local constant.
     ctx.start_block(short_label);
-    let short_result = ctx.new_temp();
-    ctx.current_instr(Instr::Const {
-        dest: short_result,
-        value: short_value,
-    });
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: short_result,
-    });
+    let short_result = emit_i64_const(ctx, short_value);
+    emit_copy(ctx, result, short_result);
     ctx.finish_current(Terminator::Jump(join_label));
 
     ctx.start_block(rhs_label);
     let right_value = lower_expr(ctx, right, &mut vars.clone());
-    ctx.current_instr(Instr::Copy {
-        dest: result,
-        src: right_value,
-    });
+    emit_copy(ctx, result, right_value);
     ctx.finish_current(Terminator::Jump(join_label));
 
     ctx.start_block(join_label);
@@ -11122,386 +10400,114 @@ seiyaku RangeOffsetBits {{
         );
     }
 
-    #[test]
-    fn lower_resolve_account_alias_builtin() {
-        let src =
-            "fn main() { let _acct = ledger::account::resolve_alias(\"banking@centralbank\"); }";
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_resolve_account_alias = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                if let Instr::ResolveAccountAlias { .. } = instr {
-                    saw_resolve_account_alias = true;
-                }
-            }
-        }
-        assert!(
-            saw_resolve_account_alias,
-            "expected ResolveAccountAlias instruction in lowered IR"
-        );
+    #[derive(Clone, Copy)]
+    enum AliasLiteralExpectation {
+        Ignore,
+        String(&'static str),
+        DataRef(DataRefKind, &'static str),
+        CanonicalAccount,
     }
 
-    #[test]
-    fn lower_resolve_account_alias_builtin_uses_string_literal() {
-        let src = r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@paynet"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_string = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::StringConst { value, .. } if value == "merchant@paynet" => {
-                        saw_alias_string = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_alias_string,
-            "expected builtin alias literal string constant"
-        );
-        assert!(
-            saw_resolve_account_alias,
-            "expected ResolveAccountAlias for builtin alias resolution"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "resolve_account_alias builtin must not lower to a static AccountId dataref"
-        );
+    #[derive(Clone, Copy)]
+    enum AliasSource {
+        Static(&'static str),
+        CanonicalAccount,
     }
 
-    #[test]
-    fn lower_resolve_account_alias_invalid_literal_uses_string_literal() {
-        let src = r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_string = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::StringConst { value, .. } if value == "merchant@" => {
-                        saw_alias_string = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_alias_string,
-            "expected malformed builtin alias literal string constant"
-        );
-        assert!(
-            saw_resolve_account_alias,
-            "malformed builtin aliases should still lower to ResolveAccountAlias"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "malformed builtin aliases must not lower to a static AccountId dataref"
-        );
+    #[derive(Clone, Copy)]
+    struct AliasLoweringCase {
+        id: &'static str,
+        source: AliasSource,
+        literal: AliasLiteralExpectation,
+        resolve: Option<bool>,
+        static_account: Option<bool>,
     }
 
-    #[test]
-    fn lower_resolve_account_alias_domain_qualified_builtin_uses_string_literal() {
-        let src =
-            r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@bank.paynet"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_string = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::StringConst { value, .. } if value == "merchant@bank.paynet" => {
-                        saw_alias_string = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_alias_string,
-            "expected domain-qualified builtin alias literal string constant"
-        );
-        assert!(
-            saw_resolve_account_alias,
-            "expected ResolveAccountAlias for domain-qualified builtin"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "resolve_account_alias builtin must not lower to a static AccountId dataref"
-        );
-    }
+    #[rustfmt::skip]
+    const ALIAS_LOWERING_CASES: &[AliasLoweringCase] = &[
+        AliasLoweringCase { id: "lower_resolve_account_alias_builtin/alias_lowering", source: AliasSource::Static("fn main() { let _acct = ledger::account::resolve_alias(\"banking@centralbank\"); }"), literal: AliasLiteralExpectation::Ignore, resolve: Some(true), static_account: None },
+        AliasLoweringCase { id: "lower_resolve_account_alias_builtin_uses_string_literal/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@paynet"); }"#), literal: AliasLiteralExpectation::String("merchant@paynet"), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_resolve_account_alias_invalid_literal_uses_string_literal/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@"); }"#), literal: AliasLiteralExpectation::String("merchant@"), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_resolve_account_alias_domain_qualified_builtin_uses_string_literal/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@bank.paynet"); }"#), literal: AliasLiteralExpectation::String("merchant@bank.paynet"), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_resolve_account_alias_invalid_domain_qualified_literal_uses_string_literal/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@bank."); }"#), literal: AliasLiteralExpectation::String("merchant@bank."), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_account_id_alias_literal_to_resolve_account_alias/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = AccountId::parse("merchant@paynet"); }"#), literal: AliasLiteralExpectation::DataRef(DataRefKind::Blob, "merchant@paynet"), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_account_id_domain_qualified_alias_literal_to_resolve_account_alias/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = AccountId::parse("merchant@bank.paynet"); }"#), literal: AliasLiteralExpectation::DataRef(DataRefKind::Blob, "merchant@bank.paynet"), resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_account_id_invalid_non_alias_literal_keeps_static_account_dataref/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = AccountId::parse("merchant"); }"#), literal: AliasLiteralExpectation::DataRef(DataRefKind::Account, "merchant"), resolve: Some(false), static_account: Some(true) },
+        AliasLoweringCase { id: "lower_account_id_canonical_literal_to_static_account_dataref/alias_lowering", source: AliasSource::CanonicalAccount, literal: AliasLiteralExpectation::CanonicalAccount, resolve: Some(false), static_account: Some(true) },
+        AliasLoweringCase { id: "lower_account_id_invalid_alias_shaped_literal_to_resolve_account_alias/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = AccountId::parse("merchant@"); }"#), literal: AliasLiteralExpectation::Ignore, resolve: Some(true), static_account: Some(false) },
+        AliasLoweringCase { id: "lower_account_id_invalid_domain_qualified_alias_literal_to_resolve_account_alias/alias_lowering", source: AliasSource::Static(r#"fn main() { let _acct = AccountId::parse("merchant@bank."); }"#), literal: AliasLiteralExpectation::Ignore, resolve: Some(true), static_account: Some(false) },
+    ];
 
     #[test]
-    fn lower_resolve_account_alias_invalid_domain_qualified_literal_uses_string_literal() {
-        let src = r#"fn main() { let _acct = ledger::account::resolve_alias("merchant@bank."); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_string = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::StringConst { value, .. } if value == "merchant@bank." => {
-                        saw_alias_string = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_alias_string,
-            "expected malformed domain-qualified builtin alias literal string constant"
-        );
-        assert!(
-            saw_resolve_account_alias,
-            "malformed domain-qualified builtin aliases should still lower to ResolveAccountAlias"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "malformed domain-qualified builtin aliases must not lower to a static AccountId dataref"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_alias_literal_to_resolve_account_alias() {
-        let src = r#"fn main() { let _acct = AccountId::parse("merchant@paynet"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_blob = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::DataRef { kind, value, .. }
-                        if *kind == DataRefKind::Blob && value == "merchant@paynet" =>
-                    {
-                        saw_alias_blob = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(saw_alias_blob, "expected alias literal blob dataref");
-        assert!(
-            saw_resolve_account_alias,
-            "expected ResolveAccountAlias for alias shorthand"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "alias shorthand must not lower to a static AccountId dataref"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_domain_qualified_alias_literal_to_resolve_account_alias() {
-        let src = r#"fn main() { let _acct = AccountId::parse("merchant@bank.paynet"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_alias_blob = false;
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::DataRef { kind, value, .. }
-                        if *kind == DataRefKind::Blob && value == "merchant@bank.paynet" =>
-                    {
-                        saw_alias_blob = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_alias_blob,
-            "expected domain-qualified alias literal blob dataref"
-        );
-        assert!(
-            saw_resolve_account_alias,
-            "expected ResolveAccountAlias for domain-qualified alias shorthand"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "domain-qualified alias shorthand must not lower to a static AccountId dataref"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_invalid_non_alias_literal_keeps_static_account_dataref() {
-        let src = r#"fn main() { let _acct = AccountId::parse("merchant"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_static_account_ref = false;
-        let mut saw_resolve_account_alias = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::DataRef { kind, value, .. }
-                        if *kind == DataRefKind::Account && value == "merchant" =>
-                    {
-                        saw_static_account_ref = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_static_account_ref,
-            "non-alias account_id literals should stay on the static AccountId path"
-        );
-        assert!(
-            !saw_resolve_account_alias,
-            "non-alias account_id literals must not lower to runtime alias resolution"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_canonical_literal_to_static_account_dataref() {
+    fn alias_lowering_case_registry() {
         let canonical = iroha_data_model::account::AccountId::new(
             "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
                 .parse()
                 .expect("public key"),
         )
         .to_string();
-        let src = format!(r#"fn main() {{ let _acct = AccountId::parse("{canonical}"); }}"#);
-        let prog = parse(&src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_static_account_ref = false;
-        let mut saw_resolve_account_alias = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::DataRef { kind, value, .. }
-                        if *kind == DataRefKind::Account && value == &canonical =>
-                    {
-                        saw_static_account_ref = true;
-                    }
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    _ => {}
+        let mut seen = std::collections::BTreeSet::new();
+        for case in ALIAS_LOWERING_CASES {
+            assert!(
+                seen.insert(case.id),
+                "duplicate alias lowering case: {}",
+                case.id
+            );
+            let source = match case.source {
+                AliasSource::Static(source) => source.to_owned(),
+                AliasSource::CanonicalAccount => {
+                    format!(r#"fn main() {{ let _acct = AccountId::parse("{canonical}"); }}"#)
                 }
+            };
+            let program = lower(&analyze(&parse(&source).unwrap()).unwrap()).expect("lower");
+            let instructions = program.functions[0]
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instrs)
+                .collect::<Vec<_>>();
+            let resolves = instructions
+                .iter()
+                .any(|instruction| matches!(instruction, Instr::ResolveAccountAlias { .. }));
+            let static_account = instructions.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instr::DataRef {
+                        kind: DataRefKind::Account,
+                        ..
+                    }
+                )
+            });
+            if let Some(expected) = case.resolve {
+                assert_eq!(resolves, expected, "{}", case.id);
+            }
+            if let Some(expected) = case.static_account {
+                assert_eq!(static_account, expected, "{}", case.id);
+            }
+            match case.literal {
+                AliasLiteralExpectation::Ignore => {}
+                AliasLiteralExpectation::String(expected) => assert!(
+                    instructions.iter().any(
+                        |instruction| matches!(instruction, Instr::StringConst { value, .. } if value == expected),
+                    ),
+                    "{}: missing string literal {expected:?}",
+                    case.id,
+                ),
+                AliasLiteralExpectation::DataRef(kind, expected) => assert!(
+                    instructions.iter().any(
+                        |instruction| matches!(instruction, Instr::DataRef { kind: actual_kind, value, .. } if *actual_kind == kind && value == expected),
+                    ),
+                    "{}: missing {kind:?} literal {expected:?}",
+                    case.id,
+                ),
+                AliasLiteralExpectation::CanonicalAccount => assert!(
+                    instructions.iter().any(
+                        |instruction| matches!(instruction, Instr::DataRef { kind: DataRefKind::Account, value, .. } if value == &canonical),
+                    ),
+                    "{}: missing canonical account literal",
+                    case.id,
+                ),
             }
         }
-        assert!(
-            saw_static_account_ref,
-            "canonical account literals should stay as static AccountId datarefs"
-        );
-        assert!(
-            !saw_resolve_account_alias,
-            "canonical account literals must not call alias resolution"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_invalid_alias_shaped_literal_to_resolve_account_alias() {
-        let src = r#"fn main() { let _acct = AccountId::parse("merchant@"); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_resolve_account_alias,
-            "alias-shaped account_id literals should defer validation to the host"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "invalid alias-shaped literals must not be encoded as static AccountIds"
-        );
-    }
-
-    #[test]
-    fn lower_account_id_invalid_domain_qualified_alias_literal_to_resolve_account_alias() {
-        let src = r#"fn main() { let _acct = AccountId::parse("merchant@bank."); }"#;
-        let prog = parse(src).unwrap();
-        let typed = analyze(&prog).unwrap();
-        let ir = lower(&typed).expect("lower");
-        let f = &ir.functions[0];
-        let mut saw_resolve_account_alias = false;
-        let mut saw_static_account_ref = false;
-        for bb in &f.blocks {
-            for instr in &bb.instrs {
-                match instr {
-                    Instr::ResolveAccountAlias { .. } => saw_resolve_account_alias = true,
-                    Instr::DataRef { kind, .. } if *kind == DataRefKind::Account => {
-                        saw_static_account_ref = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            saw_resolve_account_alias,
-            "invalid domain-qualified alias-shaped literals should defer validation to the host"
-        );
-        assert!(
-            !saw_static_account_ref,
-            "invalid domain-qualified alias-shaped literals must not be encoded as static AccountIds"
-        );
     }
 
     #[test]

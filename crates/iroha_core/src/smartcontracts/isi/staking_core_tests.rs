@@ -2,27 +2,162 @@
 
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
-    assert_eq!(
-        checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
-        Algorithm::Ed25519
-    );
-    assert_eq!(
-        checked_keypair_with_algorithm(Algorithm::BlsNormal).algorithm(),
-        Algorithm::BlsNormal
-    );
+    staking_exact_check!(eq => checked_keypair().algorithm(),Algorithm::default());
+    staking_exact_check!(eq => checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),Algorithm::Ed25519);
+    staking_exact_check!(eq => checked_keypair_with_algorithm(Algorithm::BlsNormal).algorithm(),Algorithm::BlsNormal);
 }
 
 #[test]
 fn staking_amount_boundary_rejects_negative_and_zero_values() {
-    assert!(
-        Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err(),
-        "negative signed values must not enter the nominal stake domain"
-    );
+    staking_exact_check!(bool => Quantity::try_from_numeric(Numeric::new(-1_i32,0)).is_err(),"negative signed values must not enter the nominal stake domain");
 
     let error = ensure_positive_amount(&Quantity::zero(), "stake amount")
         .expect_err("zero stake amount must be rejected");
-    assert!(matches!(error, Error::InvariantViolation(_)));
+    staking_exact_check!(bool => matches!(error,Error::InvariantViolation(_)));
+}
+
+#[test]
+fn finalize_pending_activations_skips_non_owner_shared_universal_dataspace_rows() {
+    let mut state = setup_state();
+    set_epoch_length(&mut state, 3);
+    let mut state_block = state.block(block_header_with_height(7));
+    let mut stx = state_block.transaction();
+    let (owner_validator, sibling_validator, _, _) = prepare_accounts(&mut stx);
+    let owner_lane = LaneId::SINGLE;
+    let sibling_lane = LaneId::new(1);
+    set_transaction_lane_catalog(
+        &mut stx,
+        shared_universal_staking_lane_catalog(sibling_lane, "pending-shared-staking-sibling"),
+    );
+    insert_validator_record_for_key(
+        &mut stx,
+        owner_lane,
+        owner_lane,
+        &owner_validator,
+        PublicLaneValidatorStatus::PendingActivation(2),
+        Quantity::from(1_000_u64),
+    );
+    insert_validator_record_for_key(
+        &mut stx,
+        sibling_lane,
+        sibling_lane,
+        &sibling_validator,
+        PublicLaneValidatorStatus::PendingActivation(2),
+        Quantity::from(1_000_u64),
+    );
+
+    finalize_pending_activations(&mut stx).expect("activation pass should complete");
+    let owner = stx
+        .world
+        .public_lane_validators()
+        .get(&(owner_lane, owner_validator))
+        .expect("canonical owner validator remains present");
+    staking_exact_check!(bool => matches!(owner.status,PublicLaneValidatorStatus::Active));
+    let sibling = stx
+        .world
+        .public_lane_validators()
+        .get(&(sibling_lane, sibling_validator))
+        .expect("non-owner sibling validator remains present");
+    staking_exact_check!(bool => matches!(sibling.status,PublicLaneValidatorStatus::PendingActivation(2)));
+    staking_exact_check!(eq => sibling.activation_epoch,None);
+    staking_exact_check!(eq => sibling.activation_height,None);
+}
+
+#[test]
+fn out_of_order_sibling_lane_rewards_preserve_canonical_owner_reward_epoch() {
+    let state = setup_state();
+    let block = new_block();
+    let mut state_block = state.block(block.as_ref().header());
+    let mut stx = state_block.transaction();
+    let owner_lane = LaneId::SINGLE;
+    let serviced_lane = LaneId::new(1);
+    let (_sink, validator, reward_asset, _) = configure_reward_fixture(&mut stx, owner_lane, 500);
+    stx.world
+        .public_lane_validators
+        .get_mut(&(owner_lane, validator.clone()))
+        .expect("canonical owner validator")
+        .status = PublicLaneValidatorStatus::Active;
+    set_transaction_lane_catalog(
+        &mut stx,
+        shared_universal_staking_lane_catalog(serviced_lane, "reward-serviced-sibling"),
+    );
+
+    let validator_share = PublicLaneRewardShare {
+        account: validator.clone(),
+        role: PublicLaneRewardRole::Validator,
+        amount: Quantity::from(25_u64),
+    };
+    RecordPublicLaneRewards {
+        lane_id: owner_lane,
+        epoch: 10,
+        reward_asset: reward_asset.clone(),
+        total_reward: Quantity::from(25_u64),
+        shares: vec![validator_share.clone()],
+        metadata: Metadata::default(),
+    }
+    .execute(&ALICE_ID, &mut stx)
+    .expect("the canonical lane may first record its later epoch");
+    RecordPublicLaneRewards {
+        lane_id: serviced_lane,
+        epoch: 5,
+        reward_asset,
+        total_reward: Quantity::from(25_u64),
+        shares: vec![validator_share],
+        metadata: Metadata::default(),
+    }
+    .execute(&ALICE_ID, &mut stx)
+    .expect("a serviced sibling may record rewards for the shared validator cohort");
+
+    staking_exact_check!(bool => stx.world.public_lane_rewards.get(&(serviced_lane,5)).is_some(),"the reward ledger remains keyed to the serviced lane");
+    staking_exact_check!(eq => stx.world.public_lane_validators.get(&(owner_lane,validator.clone())).expect("canonical owner validator after reward").last_reward_epoch,Some(10),"an older sibling-lane epoch must not regress the shared validator marker");
+    staking_exact_check!(bool => stx.world.public_lane_validators.get(&(serviced_lane,validator)).is_none(),"reward recording must not create a sibling stake projection");
+}
+
+#[test]
+fn register_rejects_non_owner_shared_universal_dataspace_before_stake_moves() {
+    let state = setup_state();
+    let block = new_block();
+    let mut state_block = state.block(block.as_ref().header());
+    let mut stx = state_block.transaction();
+    let (validator, _, escrow, asset_definition) = prepare_accounts(&mut stx);
+    let owner_lane = LaneId::SINGLE;
+    let sibling_lane = LaneId::new(1);
+    set_transaction_lane_catalog(
+        &mut stx,
+        shared_universal_staking_lane_catalog(sibling_lane, "shared-staking-sibling"),
+    );
+    staking_exact_check!(eq => stx.staking_authority_lane(sibling_lane),Some(owner_lane));
+
+    let validator_asset = AssetId::new(asset_definition.clone(), validator.clone());
+    let escrow_asset = AssetId::new(asset_definition, escrow);
+    let validator_balance_before = stx
+        .world
+        .assets
+        .get(&validator_asset)
+        .expect("validator stake balance")
+        .as_ref()
+        .clone();
+    let escrow_balance_before = stx
+        .world
+        .assets
+        .get(&escrow_asset)
+        .map(|asset| asset.as_ref().clone());
+    let err = RegisterPublicLaneValidator {
+        lane_id: sibling_lane,
+        peer_id: validator_peer_id(&validator),
+        validator: validator.clone(),
+        stake_account: validator.clone(),
+        initial_stake: Quantity::from(1_000_u64),
+        metadata: Metadata::default(),
+    }
+    .execute(&validator, &mut stx)
+    .expect_err("a non-owner sibling must not create a second stake projection");
+
+    staking_exact_check!(bool => matches!(err,Error::InvalidParameter(InvalidParameterError::SmartContract(message))if message.contains("staking owner is lane")));
+    staking_exact_check!(eq => stx.world.assets.get(&validator_asset).expect("validator stake balance after rejection").as_ref(),&validator_balance_before);
+    staking_exact_check!(eq => stx.world.assets.get(&escrow_asset).map(|asset|asset.as_ref().clone()),escrow_balance_before);
+    staking_exact_check!(bool => stx.world.public_lane_validators.get(&(sibling_lane,validator.clone())).is_none());
+    staking_exact_check!(bool => stx.world.public_lane_stake_shares.get(&(sibling_lane,validator.clone(),validator)).is_none());
 }
 
 fn new_block() -> crate::block::CommittedBlock {
@@ -72,18 +207,30 @@ fn record_block_commit(state_block: &mut StateBlock<'_>, block: &crate::block::C
 }
 
 fn setup_state() -> State {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let mut state = State::new(World::default(), kura, query_handle);
-    let mut nexus = state.nexus_snapshot();
-    nexus.enabled = true;
+    let mut nexus = iroha_config::parameters::actual::Nexus {
+        enabled: true,
+        ..Default::default()
+    };
     nexus.lane_catalog = staking_test_lane_catalog();
-    nexus.lane_config =
-        iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
-    state
-        .set_nexus(nexus)
-        .expect("staking test lane catalog should be valid");
-    state
+    nexus.dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(
+        nexus
+            .lane_catalog
+            .lanes()
+            .iter()
+            .map(|lane| iroha_data_model::nexus::DataSpaceMetadata {
+                id: lane.dataspace_id,
+                alias: if lane.dataspace_id == DataSpaceId::UNIVERSAL {
+                    "universal".to_owned()
+                } else {
+                    format!("staking-test-dataspace-{}", lane.dataspace_id.as_u64())
+                },
+                description: None,
+                fault_tolerance: 1,
+            })
+            .collect(),
+    )
+    .expect("staking test dataspace catalog should match its lanes");
+    State::new_with_nexus_for_testing(World::default(), nexus, LiveQueryStore::start_test())
 }
 
 fn staking_test_lane_catalog() -> LaneCatalog {
@@ -93,7 +240,11 @@ fn staking_test_lane_catalog() -> LaneCatalog {
             let lane_id = LaneId::new(id);
             LaneConfig {
                 id: lane_id,
-                dataspace_id: DataSpaceId::UNIVERSAL,
+                dataspace_id: if lane_id == LaneId::SINGLE {
+                    DataSpaceId::UNIVERSAL
+                } else {
+                    DataSpaceId::new(u64::from(id))
+                },
                 alias: if lane_id == LaneId::SINGLE {
                     "default".to_string()
                 } else {
@@ -110,6 +261,23 @@ fn set_transaction_lane_catalog(stx: &mut StateTransaction<'_, '_>, lane_catalog
     stx.nexus.lane_catalog = lane_catalog;
     stx.nexus.lane_config =
         iroha_config::parameters::actual::LaneConfig::from_catalog(&stx.nexus.lane_catalog);
+}
+
+fn shared_universal_staking_lane_catalog(sibling_lane: LaneId, alias: &str) -> LaneCatalog {
+    LaneCatalog::new(
+        nonzero!(2_u32),
+        vec![
+            LaneConfig::default(),
+            LaneConfig {
+                id: sibling_lane,
+                alias: alias.to_owned(),
+                dataspace_id: DataSpaceId::UNIVERSAL,
+                visibility: LaneVisibility::Public,
+                ..LaneConfig::default()
+            },
+        ],
+    )
+    .expect("two public lanes may share the universal dataspace")
 }
 
 fn register_peer_for_account(
@@ -204,10 +372,7 @@ fn seed_validator_consensus_key_with_heights(
 }
 
 fn set_epoch_length(state: &mut State, epoch_length_blocks: u64) {
-    assert!(
-        epoch_length_blocks >= 3,
-        "signed NPoS fixtures need disjoint commit/reveal windows before the epoch cutoff"
-    );
+    staking_exact_check!(bool => epoch_length_blocks>=3,"signed NPoS fixtures need disjoint commit/reveal windows before the epoch cutoff");
     let mut wb = state.world.block();
     {
         let params = wb.parameters.get_mut();

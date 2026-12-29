@@ -378,23 +378,20 @@ fn test_runtime(
     .expect("runtime")
 }
 
+// Keep every provider-ingest assertion payload as one exact declarative row.
+macro_rules! provider_ingest_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+}
+
 #[test]
 fn runtime_requires_marked_network_identity_and_preserves_it_exactly() {
     let row = fixture_row(0x30);
-    assert!(matches!(
-        test_runtime_with_network_id(
-            row.clone(),
-            true,
-            Ok(vec![0xA5]),
-            0,
-            ProviderIngestIngressDispositionV1::Submitted,
-            false,
-            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-                Hash::prehashed([0; 32]),
-            )),
-        ),
-        Err(ProviderIngestRuntimeErrorV1::InvalidNetworkId)
-    ));
+    provider_ingest_check!(bool => matches!( test_runtime_with_network_id( row.clone(), true, Ok(vec![0xA5]), 0, ProviderIngestIngressDispositionV1::Submitted, false, NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked( Hash::prehashed([0; 32]), )), ), Err(ProviderIngestRuntimeErrorV1::InvalidNetworkId) ));
 
     let (runtime, _, _, _) = test_runtime(
         row,
@@ -415,42 +412,27 @@ fn finalized_page_rejects_cursor_order_and_pagination_substitution() {
 
     let mut wrong_cursor = page.clone();
     wrong_cursor.finalized_cursor = cursor(9);
-    assert!(matches!(
-        validate_page(&wrong_cursor, None, cursor(8), 16),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
+    provider_ingest_check!(bool => matches!( validate_page(&wrong_cursor, None, cursor(8), 16), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
 
     let mut duplicate = page.clone();
     duplicate.rows.push(row);
-    assert!(matches!(
-        validate_page(&duplicate, None, cursor(8), 16),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
+    provider_ingest_check!(bool => matches!( validate_page(&duplicate, None, cursor(8), 16), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
 
     let mut forged_next = page;
     forged_next.next_after_order_id = Some([0xFF; 32]);
-    assert!(matches!(
-        validate_page(&forged_next, None, cursor(8), 16),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
+    provider_ingest_check!(bool => matches!( validate_page(&forged_next, None, cursor(8), 16), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
 }
 
 #[test]
 fn finalized_cursor_and_order_lifecycle_fail_closed_on_substitution() {
     assert!(validate_monotonic_finalized_cursor(None, cursor(8)).is_ok());
     assert!(validate_monotonic_finalized_cursor(Some(cursor(8)), cursor(8)).is_ok());
-    assert!(matches!(
-        validate_monotonic_finalized_cursor(Some(cursor(8)), cursor(7)),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
+    provider_ingest_check!(bool => matches!( validate_monotonic_finalized_cursor(Some(cursor(8)), cursor(7)), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
     let fork = ProviderIngestFinalizedCursorV1 {
         height: 8,
         block_hash: [0xFE; 32],
     };
-    assert!(matches!(
-        validate_monotonic_finalized_cursor(Some(cursor(8)), fork),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
+    provider_ingest_check!(bool => matches!( validate_monotonic_finalized_cursor(Some(cursor(8)), fork), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
 
     let mut unassigned_completion = fixture_row(0x30);
     unassigned_completion
@@ -461,27 +443,11 @@ fn finalized_cursor_and_order_lifecycle_fail_closed_on_substitution() {
             account(9),
             8,
         ));
-    assert!(matches!(
-        validate_assignment(
-            &unassigned_completion,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment( &unassigned_completion, cursor(8), LOCAL_PROVIDER, runtime_policy(), ), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 
     let mut inconsistent_status = fixture_row(0x31);
     inconsistent_status.order.status = ReplicationOrderStatus::Completed(8);
-    assert!(matches!(
-        validate_assignment(
-            &inconsistent_status,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment( &inconsistent_status, cursor(8), LOCAL_PROVIDER, runtime_policy(), ), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 }
 
 #[test]
@@ -491,17 +457,7 @@ fn finalized_claim_factory_and_runtime_reject_musubi_binding_substitution() {
     let binding = musubi_binding_for_row(&row, 0x81);
     let mut substituted_pin = row.pin.manifest.clone();
     substituted_pin.content_length = substituted_pin.content_length.saturating_add(1);
-    assert_eq!(
-        factory.seal_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            *row.order.order_id.as_bytes(),
-            &substituted_pin,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected),
-        "a reader cannot seal a publisher-substituted pin commitment"
-    );
+    provider_ingest_check!(eq => factory.seal_musubi_archive( &test_network_id(), cursor(8), *row.order.order_id.as_bytes(), &substituted_pin, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected), "a reader cannot seal a publisher-substituted pin commitment");
     let claim = factory
         .seal_musubi_archive(
             &test_network_id(),
@@ -514,51 +470,26 @@ fn finalized_claim_factory_and_runtime_reject_musubi_binding_substitution() {
     assert_eq!(claim.replication_order(), *row.order.order_id.as_bytes());
     assert_eq!(claim.archive_id(), binding.archive_id);
     row.musubi_archive = Some(claim);
-    assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
     row.order.musubi_archive = Some(binding.archive_id);
-    assert!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
-        "an exact finalized claim must remain usable"
-    );
+    provider_ingest_check!(bool => validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(), "an exact finalized claim must remain usable");
     let validated = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()).unwrap();
     let receipt = test_verified_musubi_receipt(
         row.musubi_archive.as_ref().unwrap(),
         &validated.authorization,
     );
     assert!(receipt.validate_stored(&validated.authorization));
-    assert!(
-        norito::to_bytes(&receipt.to_stored()).unwrap().len()
-            <= PROVIDER_INGEST_VERIFIED_MUSUBI_RECEIPT_MAX_CANONICAL_BYTES_V1
-    );
+    provider_ingest_check!(bool => norito::to_bytes(&receipt.to_stored()).unwrap().len() <= PROVIDER_INGEST_VERIFIED_MUSUBI_RECEIPT_MAX_CANONICAL_BYTES_V1);
 
     let mut missing_claim = row.clone();
     missing_claim.musubi_archive = None;
-    assert!(matches!(
-        validate_assignment(&missing_claim, cursor(8), LOCAL_PROVIDER, runtime_policy(),),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment(&missing_claim, cursor(8), LOCAL_PROVIDER, runtime_policy(),), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 
     let other_order = fixture_row(0x33);
-    assert_eq!(
-        factory.seal_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            *other_order.order.order_id.as_bytes(),
-            &other_order.pin.manifest,
-            binding,
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected),
-        "a reader cannot seal another order's publisher-shaped binding"
-    );
+    provider_ingest_check!(eq => factory.seal_musubi_archive( &test_network_id(), cursor(8), *other_order.order.order_id.as_bytes(), &other_order.pin.manifest, binding, ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected), "a reader cannot seal another order's publisher-shaped binding");
 
     row.pin.manifest.content_length = row.pin.manifest.content_length.saturating_add(1);
-    assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 }
 
 #[test]
@@ -566,18 +497,7 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
     let factory = ProviderIngestFinalizedClaimFactoryV1::new(test_network_id(), LOCAL_PROVIDER);
     let mut pending = fixture_musubi_row(0x34, 0x82);
     let binding = musubi_binding_for_row(&pending, 0x82);
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &pending.order,
-            &pending.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected),
-        "a pending local provider cannot receive a completed-row capability"
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &pending.order, &pending.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected), "a pending local provider cannot receive a completed-row capability");
     assert!(validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok());
 
     let mut completed_other = pending.clone();
@@ -589,16 +509,7 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
             account(9),
             8,
         ));
-    assert!(
-        validate_assignment(
-            &completed_other,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        )
-        .is_ok(),
-        "another provider's completion must not require a local completed claim"
-    );
+    provider_ingest_check!(bool => validate_assignment( &completed_other, cursor(8), LOCAL_PROVIDER, runtime_policy(), ) .is_ok(), "another provider's completion must not require a local completed claim");
 
     pending.order.provider_completions.push(completion_record(
         ProviderId::new(LOCAL_PROVIDER),
@@ -616,19 +527,10 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         )
         .expect("seal exact local finalized completion");
     assert_eq!(completed.provider_id(), LOCAL_PROVIDER);
-    assert!(
-        completed.completed_musubi_store_instance.is_none(),
-        "generic finalized-ledger claims must not carry attestation store authority"
-    );
-    assert_eq!(
-        completed.completion(),
-        &pending.order.provider_completions[0]
-    );
+    provider_ingest_check!(bool => completed.completed_musubi_store_instance.is_none(), "generic finalized-ledger claims must not carry attestation store authority");
+    provider_ingest_check!(eq => completed.completion(), &pending.order.provider_completions[0]);
     pending.completed_musubi_archive = Some(completed);
-    assert!(
-        validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
-        "a completed Musubi row must carry its exact post-completion capability"
-    );
+    provider_ingest_check!(bool => validate_assignment(&pending, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(), "a completed Musubi row must carry its exact post-completion capability");
 
     let mut substituted_claim = pending.clone();
     substituted_claim
@@ -636,22 +538,11 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         .as_mut()
         .expect("completed claim")
         .observed_finalized_cursor = cursor(7);
-    assert!(matches!(
-        validate_assignment(
-            &substituted_claim,
-            cursor(8),
-            LOCAL_PROVIDER,
-            runtime_policy(),
-        ),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment( &substituted_claim, cursor(8), LOCAL_PROVIDER, runtime_policy(), ), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 
     let mut missing = pending.clone();
     missing.completed_musubi_archive = None;
-    assert!(matches!(
-        validate_assignment(&missing, cursor(8), LOCAL_PROVIDER, runtime_policy()),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment(&missing, cursor(8), LOCAL_PROVIDER, runtime_policy()), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 
     let mut generic = fixture_row(0x35);
     generic.order.provider_completions.push(completion_record(
@@ -659,15 +550,9 @@ fn completed_musubi_claim_exists_only_for_the_local_finalized_completion() {
         account(8),
         8,
     ));
-    assert!(
-        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(),
-        "a generic finalized completion must not carry a Musubi capability"
-    );
+    provider_ingest_check!(bool => validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()).is_ok(), "a generic finalized completion must not carry a Musubi capability");
     generic.completed_musubi_archive = pending.completed_musubi_archive;
-    assert!(matches!(
-        validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()),
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
-    ));
+    provider_ingest_check!(bool => matches!( validate_assignment(&generic, cursor(8), LOCAL_PROVIDER, runtime_policy()), Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding) ));
 }
 
 #[test]
@@ -684,15 +569,8 @@ fn musubi_claims_and_receipts_remain_valid_across_later_finalized_scans() {
     later_claim.observed_finalized_cursor = cursor(9);
     assert!(later_claim.matches_authorization(&admission));
     assert!(admitted_receipt.matches(&later_claim, &admission));
-    assert!(
-        ProviderIngestMusubiArchiveFetchBindingV1::from_finalized_claim(&later_claim)
-            .matches_authorization(&admission)
-    );
-    assert_eq!(
-        ProviderIngestSourceRequestV1::new(admission.clone(), vec![SOURCE_PROVIDER], None,),
-        Err(ProviderIngestSourceFetchErrorV1::Rejected),
-        "a durable Musubi authorization cannot be downgraded to a generic fetch"
-    );
+    provider_ingest_check!(bool => ProviderIngestMusubiArchiveFetchBindingV1::from_finalized_claim(&later_claim) .matches_authorization(&admission));
+    provider_ingest_check!(eq => ProviderIngestSourceRequestV1::new(admission.clone(), vec![SOURCE_PROVIDER], None,), Err(ProviderIngestSourceFetchErrorV1::Rejected), "a durable Musubi authorization cannot be downgraded to a generic fetch");
 
     let generic_authorization = FinalizedProviderIngestAuthorizationV1::from_finalized_state(
         admission.finalized_height(),
@@ -707,15 +585,7 @@ fn musubi_claims_and_receipts_remain_valid_across_later_finalized_scans() {
         admission.content_length(),
     )
     .expect("generic authorization with the same storage binding");
-    assert_eq!(
-        ProviderIngestSourceRequestV1::new(
-            generic_authorization,
-            vec![SOURCE_PROVIDER],
-            Some(ProviderIngestMusubiArchiveFetchBindingV1::from_finalized_claim(&later_claim,)),
-        ),
-        Err(ProviderIngestSourceFetchErrorV1::Rejected),
-        "a generic authorization cannot be upgraded by an informational fetch binding"
-    );
+    provider_ingest_check!(eq => ProviderIngestSourceRequestV1::new( generic_authorization, vec![SOURCE_PROVIDER], Some(ProviderIngestMusubiArchiveFetchBindingV1::from_finalized_claim(&later_claim,)), ), Err(ProviderIngestSourceFetchErrorV1::Rejected), "a generic authorization cannot be upgraded by an informational fetch binding");
 
     let later_receipt = test_verified_musubi_receipt(&later_claim, &admission);
     assert!(later_receipt.validate_stored(&admission));
@@ -744,12 +614,7 @@ fn musubi_claims_and_receipts_remain_valid_across_later_finalized_scans() {
     outbox
         .enqueue(admission.clone())
         .expect("enqueue admission authorization");
-    assert!(matches!(
-        outbox
-            .enqueue(replay_authorization)
-            .expect("replay at later finalized head"),
-        crate::provider_ingest_outbox::ProviderIngestEnqueueResultV1::ExistingActive { .. }
-    ));
+    provider_ingest_check!(bool => matches!( outbox .enqueue(replay_authorization) .expect("replay at later finalized head"), crate::provider_ingest_outbox::ProviderIngestEnqueueResultV1::ExistingActive { .. } ));
     let retained = outbox
         .authorization(admission.job_id())
         .expect("retained admission authorization");
@@ -781,11 +646,7 @@ fn musubi_claims_and_receipts_remain_valid_across_later_finalized_scans() {
     else {
         panic!("expected persisted Musubi verifier receipt");
     };
-    assert!(persisted_receipt_matches(
-        &retained,
-        Some(&latest_claim),
-        Some(stored_receipt.as_ref()),
-    ));
+    provider_ingest_check!(bool => persisted_receipt_matches( &retained, Some(&latest_claim), Some(stored_receipt.as_ref()), ));
 
     let mut stale_claim = admitted_claim.clone();
     stale_claim.observed_finalized_cursor = cursor(7);
@@ -832,45 +693,17 @@ fn musubi_attestation_approval_request_binds_exact_completed_verified_evidence()
     assert_eq!(first, ambient);
     assert_ne!(first.completion_claim_digest(), [0; 32]);
     assert_eq!(first.observed_finalized_cursor(), cursor(8));
-    assert_eq!(
-        first.signer_policy(),
-        claim.completion().completion_authority.signer_policy
-    );
+    provider_ingest_check!(eq => first.signer_policy(), claim.completion().completion_authority.signer_policy);
     assert_eq!(first.payload().version, MUSUBI_REGISTRY_VERSION_V1);
-    assert_eq!(
-        first.payload().binding.network_id,
-        *claim.network_id(),
-        "payload must bind the runtime-selected network"
-    );
-    assert_eq!(
-        first.payload().binding.provider_id,
-        ProviderId::new(LOCAL_PROVIDER)
-    );
-    assert_eq!(
-        first.payload().binding.replication_order.as_bytes(),
-        &claim.replication_order()
-    );
+    provider_ingest_check!(eq => first.payload().binding.network_id, *claim.network_id(), "payload must bind the runtime-selected network");
+    provider_ingest_check!(eq => first.payload().binding.provider_id, ProviderId::new(LOCAL_PROVIDER));
+    provider_ingest_check!(eq => first.payload().binding.replication_order.as_bytes(), &claim.replication_order());
     assert_eq!(first.payload().binding.archive_id, commitment.archive_id());
-    assert_eq!(
-        first.payload().binding.bundle_digest,
-        commitment.bundle_digest
-    );
-    assert_eq!(
-        first.payload().binding.descriptor_digest,
-        commitment.descriptor_digest
-    );
-    assert_eq!(
-        first.payload().binding.semantic_release_manifest_digest,
-        verified.semantic_release().semantic_digest()
-    );
-    assert_eq!(
-        first.payload().binding.verification_lock_digest,
-        verified.verification_lock().digest()
-    );
-    assert_eq!(
-        first.payload().signing_hash(),
-        second.payload().signing_hash()
-    );
+    provider_ingest_check!(eq => first.payload().binding.bundle_digest, commitment.bundle_digest);
+    provider_ingest_check!(eq => first.payload().binding.descriptor_digest, commitment.descriptor_digest);
+    provider_ingest_check!(eq => first.payload().binding.semantic_release_manifest_digest, verified.semantic_release().semantic_digest());
+    provider_ingest_check!(eq => first.payload().binding.verification_lock_digest, verified.verification_lock().digest());
+    provider_ingest_check!(eq => first.payload().signing_hash(), second.payload().signing_hash());
 
     let mut later_claim = claim.clone();
     later_claim.observed_finalized_cursor = cursor(9);
@@ -880,10 +713,7 @@ fn musubi_attestation_approval_request_binds_exact_completed_verified_evidence()
     )
     .expect("the identical completed row can be reverified at a later finalized head");
     assert_eq!(later.payload(), first.payload());
-    assert_eq!(
-        later.completion_claim_digest(),
-        first.completion_claim_digest()
-    );
+    provider_ingest_check!(eq => later.completion_claim_digest(), first.completion_claim_digest());
     assert_eq!(later.observed_finalized_cursor(), cursor(9));
 }
 
@@ -896,14 +726,7 @@ fn musubi_attestation_approval_request_rejects_substituted_evidence() {
     } = verified_attestation_bundle_fixture(0xD2);
     let claim = completed_attestation_claim(commitment);
     let other_verified = verified_attestation_bundle_fixture(0xD3).verified;
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &claim,
-            &other_verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "verified bundle evidence from another commitment must fail"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &claim, &other_verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "verified bundle evidence from another commitment must fail");
 
     let mut substituted_bundle_commitment = claim.clone();
     substituted_bundle_commitment
@@ -914,14 +737,7 @@ fn musubi_attestation_approval_request_rejects_substituted_evidence() {
         .binding
         .commitment
         .archive_id();
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &substituted_bundle_commitment,
-            &verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "verified evidence must retain the exact archive identity, not only projected fields"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &substituted_bundle_commitment, &verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "verified evidence must retain the exact archive identity, not only projected fields");
 
     let mut substituted_descriptor_commitment = claim.clone();
     substituted_descriptor_commitment
@@ -932,47 +748,19 @@ fn musubi_attestation_approval_request_rejects_substituted_evidence() {
         .binding
         .commitment
         .archive_id();
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &substituted_descriptor_commitment,
-            &verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "a substituted descriptor commitment must fail even with a self-consistent archive ID"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &substituted_descriptor_commitment, &verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "a substituted descriptor commitment must fail even with a self-consistent archive ID");
 
     let mut substituted_completion = claim.clone();
     substituted_completion.completion.provider_id = ProviderId::new(SOURCE_PROVIDER);
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &substituted_completion,
-            &verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "another provider's completion must fail"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &substituted_completion, &verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "another provider's completion must fail");
 
     let mut substituted_cursor = claim;
     substituted_cursor.observed_finalized_cursor.block_hash = [0xD5; 32];
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &substituted_cursor,
-            &verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "a same-height cursor that does not cover the completion anchor must fail"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &substituted_cursor, &verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "a same-height cursor that does not cover the completion anchor must fail");
 
     let mut lower_cursor = substituted_cursor;
     lower_cursor.observed_finalized_cursor = cursor(7);
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &lower_cursor,
-            &verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-        "a cursor below the completed-row anchor must fail"
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &lower_cursor, &verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected), "a cursor below the completed-row anchor must fail");
 }
 
 #[test]
@@ -988,10 +776,7 @@ fn completed_musubi_claim_matches_only_exact_authorization_and_finalized_prefix(
         block_hash: cursor(9).block_hash,
     };
     let late_admission = completed_attestation_authorization(&claim, [0x93; 32]);
-    assert!(
-        claim.matches_authorization(&late_admission),
-        "a completed row may first be observed after its own finalized anchor"
-    );
+    provider_ingest_check!(bool => claim.matches_authorization(&late_admission), "a completed row may first be observed after its own finalized anchor");
 
     let mut stale = claim.clone();
     stale.observed_finalized_cursor = cursor(8);
@@ -1027,10 +812,7 @@ fn completed_musubi_claim_matches_only_exact_authorization_and_finalized_prefix(
                 .expect("conflicting-admission Musubi context"),
         )
         .expect("conflicting retained authorization");
-    assert!(
-        !claim.matches_authorization(&conflicting_admission),
-        "admission and completion cannot name different blocks at one height"
-    );
+    provider_ingest_check!(bool => !claim.matches_authorization(&conflicting_admission), "admission and completion cannot name different blocks at one height");
 }
 
 #[test]
@@ -1079,20 +861,9 @@ fn store_bound_admitted_payload_lease_mints_completed_musubi_approval_request() 
             &fixture.verified,
         )
         .expect("rederive approval request under a restarted store instance");
-    assert!(
-        !first_request
-            .completed_musubi_store_instance
-            .matches(&restarted_request.completed_musubi_store_instance,),
-        "a restarted process must receive a fresh in-memory authority"
-    );
-    assert_eq!(
-        claim, restarted_claim,
-        "public claim equality must ignore the process-local authority"
-    );
-    assert_eq!(
-        first_request, restarted_request,
-        "public request equality must ignore the process-local authority"
-    );
+    provider_ingest_check!(bool => !first_request .completed_musubi_store_instance .matches(&restarted_request.completed_musubi_store_instance,), "a restarted process must receive a fresh in-memory authority");
+    provider_ingest_check!(eq => claim, restarted_claim, "public claim equality must ignore the process-local authority");
+    provider_ingest_check!(eq => first_request, restarted_request, "public request equality must ignore the process-local authority");
     let first_candidate = ProviderIngestCompletedMusubiCaptureCandidateV1 {
         authorization: authorization.clone(),
         completed_claim: claim.clone(),
@@ -1103,30 +874,13 @@ fn store_bound_admitted_payload_lease_mints_completed_musubi_approval_request() 
         completed_claim: restarted_claim.clone(),
         completed_musubi_store_instance: restarted_request.completed_musubi_store_instance.clone(),
     };
-    assert_eq!(
-        first_candidate, restarted_candidate,
-        "public candidate equality must ignore the process-local authority"
-    );
-    assert_eq!(
-        first_request.completion_claim_digest(),
-        restarted_request.completion_claim_digest(),
-        "the ephemeral authority must not enter the stable completion digest"
-    );
-    assert_eq!(
-        musubi_provider_attestation_approval_id_v1(&first_request),
-        musubi_provider_attestation_approval_id_v1(&restarted_request),
-        "the ephemeral authority must not enter the durable approval ID"
-    );
+    provider_ingest_check!(eq => first_candidate, restarted_candidate, "public candidate equality must ignore the process-local authority");
+    provider_ingest_check!(eq => first_request.completion_claim_digest(), restarted_request.completion_claim_digest(), "the ephemeral authority must not enter the stable completion digest");
+    provider_ingest_check!(eq => musubi_provider_attestation_approval_id_v1(&first_request), musubi_provider_attestation_approval_id_v1(&restarted_request), "the ephemeral authority must not enter the durable approval ID");
 
     let mut unbound_claim = claim.clone();
     unbound_claim.completed_musubi_store_instance = None;
-    assert_eq!(
-        ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion(
-            &unbound_claim,
-            &fixture.verified,
-        ),
-        Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),
-    );
+    provider_ingest_check!(eq => ProviderIngestMusubiAttestationApprovalRequestV1::from_verified_completion( &unbound_claim, &fixture.verified, ), Err(ProviderIngestMusubiAttestationApprovalRequestErrorV1::Rejected),);
     let foreign_store_instance = CompletedMusubiStoreInstanceV1::new();
     let (foreign_result, first_reader_still_available) = backend
         .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| {
@@ -1140,14 +894,8 @@ fn store_bound_admitted_payload_lease_mints_completed_musubi_approval_request() 
         })
         .expect("acquire foreign-instance lifecycle lease")
         .expect("completed-attestation payload remains admitted");
-    assert_eq!(
-        foreign_result,
-        Err(ProviderIngestLocalStorageErrorV1::Permanent)
-    );
-    assert!(
-        first_reader_still_available,
-        "foreign instance must fail before any admitted payload reader opens"
-    );
+    provider_ingest_check!(eq => foreign_result, Err(ProviderIngestLocalStorageErrorV1::Permanent));
+    provider_ingest_check!(bool => first_reader_still_available, "foreign instance must fail before any admitted payload reader opens");
 
     assert_eq!(fixture.verified.archive_id(), claim.archive_id());
     let (request, fourth_reader_rejected) = backend
@@ -1167,79 +915,24 @@ fn store_bound_admitted_payload_lease_mints_completed_musubi_approval_request() 
         .expect("acquire completed-attestation lifecycle lease")
         .expect("completed-attestation payload remains admitted");
     let request = request.expect("fresh lease verification mints approval request");
-    assert!(
-        fourth_reader_rejected,
-        "verification must consume exactly three fresh readers"
-    );
+    provider_ingest_check!(bool => fourth_reader_rejected, "verification must consume exactly three fresh readers");
     assert_eq!(request.payload().binding.archive_id, claim.archive_id());
 
     let mut substituted_plan = fixture.plan.clone();
     substituted_plan.payload_digest = blake3::hash(b"substituted admitted payload");
-    assert_eq!(
-        backend
-            .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| {
-                lease.verify_completed_musubi_bundle(
-                    &store_instance,
-                    &substituted_plan,
-                    &authorization,
-                    &claim,
-                )
-            },)
-            .expect("acquire substituted-plan lifecycle lease")
-            .expect("completed-attestation payload remains admitted"),
-        Err(ProviderIngestLocalStorageErrorV1::Permanent),
-    );
+    provider_ingest_check!(eq => backend .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| { lease.verify_completed_musubi_bundle( &store_instance, &substituted_plan, &authorization, &claim, ) },) .expect("acquire substituted-plan lifecycle lease") .expect("completed-attestation payload remains admitted"), Err(ProviderIngestLocalStorageErrorV1::Permanent),);
 
     let substituted_authorization = completed_attestation_authorization(&claim, [0xDC; 32]);
-    assert_eq!(
-        backend
-            .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| {
-                lease.verify_completed_musubi_bundle(
-                    &store_instance,
-                    &fixture.plan,
-                    &substituted_authorization,
-                    &claim,
-                )
-            },)
-            .expect("acquire substituted-authorization lifecycle lease")
-            .expect("completed-attestation payload remains admitted"),
-        Err(ProviderIngestLocalStorageErrorV1::Permanent),
-    );
+    provider_ingest_check!(eq => backend .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| { lease.verify_completed_musubi_bundle( &store_instance, &fixture.plan, &substituted_authorization, &claim, ) },) .expect("acquire substituted-authorization lifecycle lease") .expect("completed-attestation payload remains admitted"), Err(ProviderIngestLocalStorageErrorV1::Permanent),);
 
     let mut stale_claim = claim.clone();
     stale_claim.observed_finalized_cursor = cursor(7);
-    assert_eq!(
-        backend
-            .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| {
-                lease.verify_completed_musubi_bundle(
-                    &store_instance,
-                    &fixture.plan,
-                    &authorization,
-                    &stale_claim,
-                )
-            },)
-            .expect("acquire stale-claim lifecycle lease")
-            .expect("completed-attestation payload remains admitted"),
-        Err(ProviderIngestLocalStorageErrorV1::Permanent),
-    );
+    provider_ingest_check!(eq => backend .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| { lease.verify_completed_musubi_bundle( &store_instance, &fixture.plan, &authorization, &stale_claim, ) },) .expect("acquire stale-claim lifecycle lease") .expect("completed-attestation payload remains admitted"), Err(ProviderIngestLocalStorageErrorV1::Permanent),);
 
     let mut substituted_claim = claim;
     substituted_claim.binding.commitment.bundle_digest = MusubiContentDigestV1::new([0xDD; 32]);
     substituted_claim.binding.archive_id = substituted_claim.binding.commitment.archive_id();
-    assert_eq!(
-        backend
-            .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| {
-                lease.verify_completed_musubi_bundle(
-                    &store_instance,
-                    &fixture.plan,
-                    &authorization,
-                    &substituted_claim,
-                )
-            },)
-            .expect("acquire substituted-claim lifecycle lease")
-            .expect("completed-attestation payload remains admitted"),
-        Err(ProviderIngestLocalStorageErrorV1::Permanent),
-    );
+    provider_ingest_check!(eq => backend .with_admitted_payload_read_lease_by_digest(&manifest_digest, &schedulers, |lease| { lease.verify_completed_musubi_bundle( &store_instance, &fixture.plan, &authorization, &substituted_claim, ) },) .expect("acquire substituted-claim lifecycle lease") .expect("completed-attestation payload remains admitted"), Err(ProviderIngestLocalStorageErrorV1::Permanent),);
 }
 
 #[test]
@@ -1251,18 +944,14 @@ fn completed_musubi_lease_preserves_transient_reader_classification() {
         io::ErrorKind::NotFound,
         io::ErrorKind::Other,
     ] {
-        assert!(provider_ingest_admitted_payload_read_error_is_retryable(
-            kind
-        ));
+        provider_ingest_check!(bool => provider_ingest_admitted_payload_read_error_is_retryable( kind ));
     }
     for kind in [
         io::ErrorKind::InvalidData,
         io::ErrorKind::UnexpectedEof,
         io::ErrorKind::PermissionDenied,
     ] {
-        assert!(!provider_ingest_admitted_payload_read_error_is_retryable(
-            kind
-        ));
+        provider_ingest_check!(bool => !provider_ingest_admitted_payload_read_error_is_retryable( kind ));
     }
 }
 
@@ -1317,15 +1006,7 @@ fn verified_musubi_receipt_rejects_archive_identity_substitution() {
         .validate()
         .expect("structurally valid substituted binding");
     let substituted_authorization = authorization_for(&substituted);
-    assert_eq!(
-        ProviderIngestVerifiedMusubiBundleReceiptV1::from_verified_bundle(
-            &substituted,
-            &substituted_authorization,
-            &verified,
-        ),
-        Err(ProviderIngestLocalStorageErrorV1::Permanent),
-        "a verifier result cannot be replayed under a different archive identity"
-    );
+    provider_ingest_check!(eq => ProviderIngestVerifiedMusubiBundleReceiptV1::from_verified_bundle( &substituted, &substituted_authorization, &verified, ), Err(ProviderIngestLocalStorageErrorV1::Permanent), "a verifier result cannot be replayed under a different archive identity");
 }
 
 #[test]
@@ -1339,85 +1020,25 @@ fn completed_musubi_claim_factory_rejects_completion_substitutions() {
     ));
     let binding = musubi_binding_for_row(&row, 0x83);
 
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &foreign_test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &row.order,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(SOURCE_PROVIDER),
-            &row.order,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &foreign_test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &row.order, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(SOURCE_PROVIDER), &row.order, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
     let mut earlier_cursor = cursor(7);
     earlier_cursor.block_hash = [0xE7; 32];
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            earlier_cursor,
-            ProviderId::new(LOCAL_PROVIDER),
-            &row.order,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), earlier_cursor, ProviderId::new(LOCAL_PROVIDER), &row.order, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 
     let mut substituted_pin = row.pin.manifest.clone();
     substituted_pin.por_root = [0xE8; 32];
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &row.order,
-            &substituted_pin,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &row.order, &substituted_pin, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 
     let mut substituted_completion = row.order.clone();
     substituted_completion.provider_completions[0].assignment_revision = 2;
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &substituted_completion,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &substituted_completion, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 
     let mut duplicate_completion = row.order.clone();
     duplicate_completion
         .provider_completions
         .push(duplicate_completion.provider_completions[0].clone());
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &duplicate_completion,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &duplicate_completion, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 
     let mut unassigned_order = row.order.clone();
     let mut canonical_order = decode_from_bytes_with_limits::<ReplicationOrderV1>(
@@ -1429,30 +1050,10 @@ fn completed_musubi_claim_factory_rejects_completion_substitutions() {
         .assignments
         .retain(|assignment| assignment.provider_id != LOCAL_PROVIDER);
     unassigned_order.canonical_order = norito::to_bytes(&canonical_order).expect("order bytes");
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &unassigned_order,
-            &row.pin.manifest,
-            binding.clone(),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &unassigned_order, &row.pin.manifest, binding.clone(), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 
     let other = fixture_musubi_row(0x37, 0x84);
-    assert_eq!(
-        factory.seal_completed_musubi_archive(
-            &test_network_id(),
-            cursor(8),
-            ProviderId::new(LOCAL_PROVIDER),
-            &row.order,
-            &row.pin.manifest,
-            musubi_binding_for_row(&other, 0x84),
-        ),
-        Err(ProviderIngestFinalizedLedgerErrorV1::Rejected)
-    );
+    provider_ingest_check!(eq => factory.seal_completed_musubi_archive( &test_network_id(), cursor(8), ProviderId::new(LOCAL_PROVIDER), &row.order, &row.pin.manifest, musubi_binding_for_row(&other, 0x84), ), Err(ProviderIngestFinalizedLedgerErrorV1::Rejected));
 }
 
 #[tokio::test]
@@ -1486,14 +1087,8 @@ async fn runtime_recovers_durable_finalized_high_water_before_scanning() {
     )
     .expect("restart runtime");
     assert_eq!(restarted.last_finalized_cursor, Some(cursor(9)));
-    assert!(matches!(
-        restarted.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
-    ));
-    assert_eq!(
-        restarted.outbox.finalized_cursor_high_water().unwrap(),
-        Some(cursor(9))
-    );
+    provider_ingest_check!(bool => matches!( restarted.tick().await, Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage) ));
+    provider_ingest_check!(eq => restarted.outbox.finalized_cursor_high_water().unwrap(), Some(cursor(9)));
 }
 
 #[tokio::test]
@@ -1527,16 +1122,8 @@ async fn finalized_block_time_equivocation_is_rejected_after_restart() {
         runtime.clock.clone(),
     )
     .expect("restart runtime");
-    assert!(matches!(
-        restarted.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::Outbox(
-            ProviderIngestOutboxError::FinalizedSnapshotConflict
-        ))
-    ));
-    assert_eq!(
-        restarted.outbox.finalized_snapshot_high_water().unwrap(),
-        Some((cursor(8), 8_000))
-    );
+    provider_ingest_check!(bool => matches!( restarted.tick().await, Err(ProviderIngestRuntimeErrorV1::Outbox( ProviderIngestOutboxError::FinalizedSnapshotConflict )) ));
+    provider_ingest_check!(eq => restarted.outbox.finalized_snapshot_high_water().unwrap(), Some((cursor(8), 8_000)));
 }
 
 #[tokio::test]
@@ -1555,17 +1142,8 @@ async fn local_existing_path_skips_network_and_preflights_before_ambiguity() {
     assert_eq!(outcome.completions_signed, 1);
     assert_eq!(outcome.completion_submissions, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        *ingress.events.lock().unwrap(),
-        vec!["prepare_signed", "expose_ambiguous"]
-    );
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Submitted { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(eq => *ingress.events.lock().unwrap(), vec!["prepare_signed", "expose_ambiguous"]);
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 }
 
 #[test]
@@ -1595,18 +1173,8 @@ fn musubi_local_stored_without_verifier_receipt_is_never_checkpointed() {
             cursor(8),
         )
         .expect("claim Musubi source job");
-    assert_eq!(
-        runtime.outbox.mark_local_stored(
-            &source_claim,
-            1_001,
-            hex::encode(authorization.manifest_digest()),
-        ),
-        Err(ProviderIngestOutboxError::InvalidAuthorization)
-    );
-    assert!(matches!(
-        runtime.outbox.status(authorization.job_id()).unwrap().state,
-        ProviderIngestDeliveryStateV1::SourceClaimed { .. }
-    ));
+    provider_ingest_check!(eq => runtime.outbox.mark_local_stored( &source_claim, 1_001, hex::encode(authorization.manifest_digest()), ), Err(ProviderIngestOutboxError::InvalidAuthorization));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(authorization.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::SourceClaimed { .. } ));
     assert!(ingress.events.lock().unwrap().is_empty());
 }
 
@@ -1637,13 +1205,7 @@ async fn single_replica_without_remote_sources_releases_source_claim_for_retry()
     let outcome = runtime.tick().await.expect("single-replica source tick");
     assert_eq!(outcome.source_jobs_claimed, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::RetryScheduled {
-            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::RetryScheduled { failure_class: ProviderIngestFailureClassV1::SourceUnavailable, .. } ));
 }
 
 #[tokio::test]
@@ -1659,13 +1221,7 @@ async fn corrupt_authenticated_source_is_retryable_not_a_permanent_dead_letter()
     );
     runtime.tick().await.expect("tick");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::RetryScheduled {
-            failure_class: ProviderIngestFailureClassV1::SourceRejected,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::RetryScheduled { failure_class: ProviderIngestFailureClassV1::SourceRejected, .. } ));
 }
 
 #[tokio::test]
@@ -1680,18 +1236,9 @@ async fn authenticated_source_binding_rejection_is_terminal_for_the_tick() {
         false,
     );
 
-    assert!(matches!(
-        runtime.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation)
-    ));
+    provider_ingest_check!(bool => matches!( runtime.tick().await, Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation) ));
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::RetryScheduled {
-            failure_class: ProviderIngestFailureClassV1::SourceRejected,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::RetryScheduled { failure_class: ProviderIngestFailureClassV1::SourceRejected, .. } ));
 }
 
 #[tokio::test]
@@ -1739,17 +1286,7 @@ async fn ineligible_early_source_does_not_consume_fair_work_budget() {
         validate_assignment(&second, cursor(8), LOCAL_PROVIDER, runtime_policy())
             .unwrap()
             .authorization;
-    assert!(matches!(
-        runtime
-            .outbox
-            .status(second_authorization.job_id())
-            .unwrap()
-            .state,
-        ProviderIngestDeliveryStateV1::RetryScheduled {
-            failure_class: ProviderIngestFailureClassV1::SourceRejected,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime .outbox .status(second_authorization.job_id()) .unwrap() .state, ProviderIngestDeliveryStateV1::RetryScheduled { failure_class: ProviderIngestFailureClassV1::SourceRejected, .. } ));
 }
 
 #[tokio::test]
@@ -1765,10 +1302,7 @@ async fn slow_fetch_renews_the_source_lease_until_atomic_storage_finishes() {
     );
     runtime.tick().await.expect("renewed tick");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored { .. }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { .. } ));
 }
 
 #[tokio::test]
@@ -1783,13 +1317,7 @@ async fn semantic_completion_from_another_replica_wins_over_ambiguous_local_hash
         false,
     );
     runtime.tick().await.expect("first tick");
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ambiguous { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ambiguous { .. }, .. } ));
 
     {
         let mut page = ledger.page.lock().unwrap();
@@ -1820,15 +1348,7 @@ async fn semantic_completion_from_another_replica_wins_over_ambiguous_local_hash
     }
 
     runtime.tick().await.expect("semantic reconciliation");
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::FinalizedCompleted {
-            completion_epoch: 9,
-            completed_by,
-            committed_transaction_hash: None,
-            ..
-        } if completed_by == account(9)
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { completion_epoch: 9, completed_by, committed_transaction_hash: None, .. } if completed_by == account(9) ));
 }
 
 #[tokio::test]
@@ -1860,28 +1380,14 @@ async fn finalized_completion_first_row_bypasses_full_active_capacity() {
                 .authorization;
         runtime.outbox.enqueue(authorization).expect("fill active");
     }
-    assert_eq!(
-        runtime
-            .outbox
-            .aggregate_counts()
-            .expect("full active inventory")
-            .active,
-        runtime.outbox.policy().max_active_entries
-    );
+    provider_ingest_check!(eq => runtime .outbox .aggregate_counts() .expect("full active inventory") .active, runtime.outbox.policy().max_active_entries);
 
     let outcome = runtime.tick().await.expect("finalized reconciliation");
     assert_eq!(outcome.rows_scanned, 1);
     assert_eq!(outcome.jobs_inserted, 0);
     assert_eq!(outcome.jobs_finalized, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::FinalizedCompleted {
-            manifest_id: None,
-            completion_epoch: 9,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: None, completion_epoch: 9, .. } ));
 }
 
 #[tokio::test]
@@ -1898,16 +1404,7 @@ async fn preflight_rejection_resigns_without_entering_ambiguous_state() {
     *ingress.prepare_error.lock().unwrap() = Some(ProviderIngestIngressPrepareErrorV1::Rejected);
     runtime.tick().await.expect("preflight rejection");
     assert_eq!(*ingress.events.lock().unwrap(), vec!["prepare_signed"]);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                last_failure_class: Some(ProviderIngestFailureClassV1::TransactionRejected),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { last_failure_class: Some(ProviderIngestFailureClassV1::TransactionRejected), .. }, .. } ));
 }
 
 #[tokio::test]
@@ -1922,33 +1419,9 @@ async fn payload_and_preflight_failures_are_durably_backed_off() {
         false,
     );
     payload_runtime.tick().await.expect("payload failure tick");
-    assert!(matches!(
-        payload_runtime
-            .outbox
-            .status(payload_ingress.job_id)
-            .unwrap()
-            .state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                attempts: 1,
-                last_failure_class: Some(ProviderIngestFailureClassV1::PayloadPreparationFailed),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( payload_runtime .outbox .status(payload_ingress.job_id) .unwrap() .state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, last_failure_class: Some(ProviderIngestFailureClassV1::PayloadPreparationFailed), .. }, .. } ));
     payload_runtime.tick().await.expect("payload backoff tick");
-    assert!(matches!(
-        payload_runtime
-            .outbox
-            .status(payload_ingress.job_id)
-            .unwrap()
-            .state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( payload_runtime .outbox .status(payload_ingress.job_id) .unwrap() .state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, .. }, .. } ));
 
     let ingress_row = fixture_row(0x3C);
     let (mut ingress_runtime, _, _, ingress) = test_runtime(
@@ -1962,21 +1435,7 @@ async fn payload_and_preflight_failures_are_durably_backed_off() {
     *ingress.prepare_error.lock().unwrap() = Some(ProviderIngestIngressPrepareErrorV1::Unavailable);
     ingress_runtime.tick().await.expect("ingress unavailable");
     assert_eq!(*ingress.events.lock().unwrap(), vec!["prepare_signed"]);
-    assert!(matches!(
-        ingress_runtime
-            .outbox
-            .status(ingress.job_id)
-            .unwrap()
-            .state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Signed {
-                attempts: 2,
-                next_attempt_at_ms,
-                ..
-            },
-            ..
-        } if next_attempt_at_ms > ingress_runtime.clock.now_ms()
-    ));
+    provider_ingest_check!(bool => matches!( ingress_runtime .outbox .status(ingress.job_id) .unwrap() .state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signed { attempts: 2, next_attempt_at_ms, .. }, .. } if next_attempt_at_ms > ingress_runtime.clock.now_ms() ));
     ingress_runtime.tick().await.expect("signed retry not due");
     assert_eq!(*ingress.events.lock().unwrap(), vec!["prepare_signed"]);
 }
@@ -2007,16 +1466,7 @@ async fn ambiguous_unknown_retries_only_after_a_later_finalized_cursor() {
     }
 
     runtime.tick().await.expect("finalized absence");
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Signed {
-                baseline_finalized_cursor,
-                ..
-            },
-            ..
-        } if baseline_finalized_cursor == cursor(9)
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signed { baseline_finalized_cursor, .. }, .. } if baseline_finalized_cursor == cursor(9) ));
 }
 
 #[tokio::test]
@@ -2046,13 +1496,7 @@ async fn committed_hash_outcome_never_substitutes_for_semantic_completion() {
 
     let outcome = runtime.tick().await.expect("committed-success observation");
     assert_eq!(outcome.jobs_finalized, 0);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Submitted { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 
     *ingress.observation.lock().unwrap() =
         ProviderIngestTransactionObservationV1::CommittedRejected;
@@ -2060,16 +1504,7 @@ async fn committed_hash_outcome_never_substitutes_for_semantic_completion() {
         .tick()
         .await
         .expect("committed rejection is retryable");
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                last_failure_class: Some(ProviderIngestFailureClassV1::TransactionRejected),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { last_failure_class: Some(ProviderIngestFailureClassV1::TransactionRejected), .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2104,13 +1539,7 @@ async fn owner_rotation_reconciles_exposed_transaction_before_authority_change()
 
     runtime.tick().await.expect("owner rotation");
     assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Submitted { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2144,13 +1573,7 @@ async fn signer_policy_rotation_reconciles_exposed_transaction_before_authority_
 
     runtime.tick().await.expect("signer policy rotation");
     assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Submitted { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2182,13 +1605,7 @@ async fn owner_removal_reconciles_exposed_transaction_before_authority_change() 
 
     runtime.tick().await.expect("owner removal");
     assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Submitted { .. },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2209,16 +1626,7 @@ async fn owner_rotation_invalidates_never_exposed_signed_bytes_without_preflight
         .expect("sign before unavailable preflight");
     assert_eq!(first.completions_signed, 1);
     assert_eq!(first.completion_submissions, 0);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Signed {
-                ever_exposed: false,
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signed { ever_exposed: false, .. }, .. } ));
 
     {
         let mut page = ledger.page.lock().unwrap();
@@ -2239,16 +1647,7 @@ async fn owner_rotation_invalidates_never_exposed_signed_bytes_without_preflight
     runtime.tick().await.expect("invalidate stale owner");
     assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(*ingress.events.lock().unwrap(), vec!["prepare_signed"]);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                last_failure_class: Some(ProviderIngestFailureClassV1::ProviderOwnerChanged),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { last_failure_class: Some(ProviderIngestFailureClassV1::ProviderOwnerChanged), .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2288,16 +1687,7 @@ async fn signer_policy_rotation_invalidates_never_exposed_signed_bytes_without_p
         .expect("invalidate stale signer policy");
     assert_eq!(ingress.observe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(*ingress.events.lock().unwrap(), vec!["prepare_signed"]);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                last_failure_class: Some(ProviderIngestFailureClassV1::SignerPolicyChanged),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { last_failure_class: Some(ProviderIngestFailureClassV1::SignerPolicyChanged), .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2351,20 +1741,8 @@ async fn policy_rotation_after_durable_begin_never_reaches_ingress_exposure() {
         .expect("policy loss after durable begin is retryable");
     assert_eq!(second.completions_signed, 0);
     assert_eq!(second.completion_submissions, 0);
-    assert_eq!(
-        *ingress.events.lock().unwrap(),
-        vec!["prepare_signed", "prepare_signed"]
-    );
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Signed {
-                ever_exposed: true,
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(eq => *ingress.events.lock().unwrap(), vec!["prepare_signed", "prepare_signed"]);
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signed { ever_exposed: true, .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2382,10 +1760,7 @@ async fn mutating_storage_soft_timeout_awaits_late_success_without_retry() {
     let outcome = runtime.tick().await.expect("late atomic store");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert_eq!(outcome.manifests_stored, 1);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored { .. }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { .. } ));
 }
 
 #[tokio::test]
@@ -2416,15 +1791,7 @@ async fn newly_admitted_quarantine_is_a_receipt_bound_terminal() {
     assert_eq!(terminal.provider_id, LOCAL_PROVIDER);
     assert_eq!(terminal.order_id, [0x45; 32]);
     assert_eq!(terminal.manifest_digest, expected_manifest_digest);
-    assert!(matches!(
-        terminal.state,
-        ProviderIngestDeliveryStateV1::DeadLetter {
-            attempts: 1,
-            reason: ProviderIngestDeadLetterReasonV1::StorageRejected,
-            last_failure_class: ProviderIngestFailureClassV1::StorageRejected,
-            observed_finalized_cursor,
-        } if observed_finalized_cursor == cursor(8)
-    ));
+    provider_ingest_check!(bool => matches!( terminal.state, ProviderIngestDeliveryStateV1::DeadLetter { attempts: 1, reason: ProviderIngestDeadLetterReasonV1::StorageRejected, last_failure_class: ProviderIngestFailureClassV1::StorageRejected, observed_finalized_cursor, } if observed_finalized_cursor == cursor(8) ));
 }
 
 #[tokio::test]
@@ -2438,20 +1805,8 @@ async fn wrong_owner_signer_is_released_and_fails_the_supervised_runtime() {
         ProviderIngestIngressDispositionV1::Submitted,
         true,
     );
-    assert!(matches!(
-        runtime.tick().await,
-        Err(ProviderIngestRuntimeErrorV1::SignerProtocolViolation)
-    ));
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::LocalStored {
-            completion: ProviderIngestCompletionStateV1::Ready {
-                last_failure_class: Some(ProviderIngestFailureClassV1::SignerUnavailable),
-                ..
-            },
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.tick().await, Err(ProviderIngestRuntimeErrorV1::SignerProtocolViolation) ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { last_failure_class: Some(ProviderIngestFailureClassV1::SignerUnavailable), .. }, .. } ));
 }
 
 #[tokio::test]
@@ -2472,13 +1827,7 @@ async fn finalized_expiry_cancels_retained_work_without_fetching() {
     assert_eq!(authorization.job_id(), ingress.job_id);
     runtime.tick().await.expect("expiry tick");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        runtime.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::Cancelled {
-            reason: ProviderIngestCancellationReasonV1::OrderExpired,
-            ..
-        }
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(ingress.job_id).unwrap().state, ProviderIngestDeliveryStateV1::Cancelled { reason: ProviderIngestCancellationReasonV1::OrderExpired, .. } ));
 }
 
 #[tokio::test]
@@ -2512,10 +1861,7 @@ async fn cooperative_shutdown_drains_active_store_before_skipping_next_row() {
 
     assert_eq!(outcome.rows_scanned, 1);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        runtime.outbox.status(second_authorization.job_id()),
-        Err(ProviderIngestOutboxError::UnknownJob)
-    ));
+    provider_ingest_check!(bool => matches!( runtime.outbox.status(second_authorization.job_id()), Err(ProviderIngestOutboxError::UnknownJob) ));
 }
 
 #[tokio::test]

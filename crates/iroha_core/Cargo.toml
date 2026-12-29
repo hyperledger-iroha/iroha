@@ -267,60 +267,69 @@ rand_08 = { package = "rand", version = "=0.8.7" }
 
 [[bench]]
 name = "validation"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "kura"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "state"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "apply_blocks"
+required-features = ["dev-tools"]
 harness = false
 path = "benches/blocks/apply_blocks_benchmark.rs"
 
 [[bench]]
 name = "validate_blocks"
+required-features = ["dev-tools"]
 harness = false
 path = "benches/blocks/validate_blocks_benchmark.rs"
 
 [[bench]]
 name = "zk_poseidon"
 harness = false
-required-features = ["zk-halo2", "zk-halo2-ipa", "zk-halo2-ipa-poseidon"]
-
+required-features = ["dev-tools", "zk-halo2", "zk-halo2-ipa", "zk-halo2-ipa-poseidon"]
 [[bench]]
 name = "crypto_hotpaths"
 harness = false
-required-features = ["zk-halo2", "zk-halo2-ipa"]
-
+required-features = ["dev-tools", "zk-halo2", "zk-halo2-ipa"]
 [[bench]]
 name = "isi_gas_calibration"
+required-features = ["dev-tools"]
 path = "benches/isi_gas_calibration.rs"
 harness = false
 
 [[bench]]
 name = "queries"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "queries_client"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "kotodama_runtime_cache"
+required-features = ["dev-tools"]
 harness = false
 
 [[example]]
 name = "apply_blocks"
+required-features = ["dev-tools"]
 harness = false
 path = "benches/blocks/apply_blocks_oneshot.rs"
 
 [[example]]
 name = "validate_blocks"
+required-features = ["dev-tools"]
 harness = false
 path = "benches/blocks/validate_blocks_oneshot.rs"
 
@@ -365,3 +374,33 @@ path = "tests/grouped/group_04.rs"
 [[test]]
 name = "iroha_core_group_05"
 path = "tests/grouped/group_05.rs"
+
+[[example]]
+name = "confidential_v2_vk_json"
+path = "examples/confidential_v2_vk_json.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "gen_pin_snapshot"
+path = "examples/gen_pin_snapshot.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "generate_parity_fixtures"
+path = "examples/generate_parity_fixtures.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "memory"
+path = "examples/memory.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "tx_size"
+path = "examples/tx_size.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "zk_vote_tally_bundle"
+path = "examples/zk_vote_tally_bundle.rs"
+required-features = ["dev-tools"]

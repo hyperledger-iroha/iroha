@@ -12,47 +12,13 @@
             .split_once("// RECOVERED_WAL_SIGN_COORDINATOR_OPEN_END")
             .expect("recovered Sign coordinator open ends")
             .0;
-        for required in [
-            "pub(super) struct AuthenticatedRecoveredWalSignProjection",
-            "parent: CandidateAdmission",
-            "child: CandidateAdmission",
-            "parent_address: ConcreteWorkAddress",
-            "child_address: ConcreteWorkAddress",
-            "fn repaired_pair_is_exact(",
-            "record.replay_matches_candidate(&self.child)",
-            "parent.replay_matches_candidate(&self.parent)",
-            "parent.terminal() == Some(Some(super::TerminalOutcome::Advanced))",
-            "parent.continuation()",
-            "fn insert_repaired_child_from_record(",
-            "record.owner() != self.child_address.owner",
-            "record.ordinal() != self.child_address.ordinal",
-            "fn splice_candidates(",
-            "(Some(parent), None) if parent == &self.parent",
-            "(None, Some(child)) if child == &self.child",
-            "pub(crate) struct OpenedRecoveredWalSignLifecycleCut<'registry>",
-            "pub(crate) struct RecoveredWalSignLifecycleOpenError<'registry>",
-            "LifecycleCoordinator::prepare_with_authority_borrowed(",
-            "self.prepared_join_is_exact(&prepared, &recovery, &projection)",
-            "prepared.commit(payload_store, &recovery)",
-            "self.opened_join_is_exact(&coordinator, &recovery, &projection)",
-            "PostCommitMismatch",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-001") {
             assert!(
                 open.contains(required),
                 "recovered Sign open omitted {required}"
             );
         }
-        for forbidden in [
-            "pub parent:",
-            "pub child:",
-            "fn new(",
-            "into_parts",
-            "pub(crate) fn effect(",
-            "pub(crate) fn pending(",
-            "pub(crate) fn receipt(",
-            "publish_status(",
-            "RuntimeEffectOwnership",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-002") {
             assert!(
                 !open.contains(forbidden),
                 "recovered Sign open exposed forbidden surface {forbidden}"
@@ -69,14 +35,7 @@
             .expect("postcommit exact join exists");
         assert!(precommit < commit && commit < postcommit);
 
-        for seed in [
-            "seed_parent_candidate_for_test",
-            "seed_child_candidate_for_test",
-            "seed_both_candidates_for_test",
-            "seed_parent_recovery_for_test",
-            "seed_child_recovery_for_test",
-            "seed_both_recovery_for_test",
-        ] {
+        for seed in recovery_source_contract_inventory("recovery-surface-003") {
             let offset = open.find(seed).unwrap_or_else(|| panic!("missing {seed}"));
             let prefix = &open[offset.saturating_sub(180)..offset];
             assert!(
@@ -91,21 +50,13 @@
             .split_once("/// Sealed coordinator-open result")
             .expect("opaque installed projection impl ends")
             .0;
-        for seed in [
-            "seed_parent_candidate_for_test",
-            "seed_child_candidate_for_test",
-            "seed_both_candidates_for_test",
-        ] {
+        for seed in recovery_source_contract_inventory("recovery-surface-004") {
             assert!(
                 projection_impl.contains(seed),
                 "fixture seed {seed} must require the opaque installed projection"
             );
         }
-        for seed in [
-            "seed_parent_recovery_for_test",
-            "seed_child_recovery_for_test",
-            "seed_both_recovery_for_test",
-        ] {
+        for seed in recovery_source_contract_inventory("recovery-surface-005") {
             let offset = open.find(seed).unwrap_or_else(|| panic!("missing {seed}"));
             let method = &open[offset
                 ..offset
@@ -135,12 +86,7 @@
             .expect("opaque recovery splice ends")
             .0;
         assert!(splice.contains("projection: &AuthenticatedRecoveredWalSignProjection"));
-        for forbidden in [
-            "parent: &CandidateAdmission",
-            "child: &CandidateAdmission",
-            "CandidateAdmission) ->",
-            "into_parts",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-006") {
             assert!(
                 !splice.contains(forbidden),
                 "recovery splice accepts forbidden caller material {forbidden}"
@@ -179,46 +125,13 @@
             .split_once("// DURABLE_VALIDATE_ASYNC_HANDOFF_DECLARATIONS_END")
             .expect("detached Validate declarations end")
             .0;
-        for required in [
-            "struct DetachedDurableValidateExecution",
-            "address: ConcreteWorkAddress",
-            "incumbent_digest: LifecycleDigest",
-            "tag: EventTag",
-            "round: wire::ConsensusRound",
-            "subject: wire::BlockSubject",
-            "durable_receipt: DurableBodyReceipt",
-            "expected_manifest_hash: HashOf<wire::PayloadManifest>",
-            "causal_lifecycle_key: Hash",
-            "candidate_statement: Option<RuntimeCandidateSemanticStatement>",
-            "lifecycle_key: LifecycleKey",
-            "lifecycle_stage: LifecycleStage",
-            "struct ExecutedDurableValidateExecution",
-            "request: DetachedDurableValidateExecution",
-            "outcome: DurableBodyValidationOutcome",
-            "struct PreparedDurableValidateCompletion<'a>",
-            "&'a mut ConcreteLifecycleWorkRegistry",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-007") {
             assert!(
                 declarations.contains(required),
                 "detached Validate declarations omitted {required}"
             );
         }
-        for forbidden in [
-            "derive(Clone",
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-            "lifecycle_ordinal",
-            "ordinal:",
-            "TurnLease",
-            "WaitToken",
-            "ReadyEvent",
-            "SchedulerInputs",
-            "SchedulerRank",
-            "TurnPlan",
-            "TurnOutcome",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-008") {
             assert!(
                 !declarations.contains(forbidden),
                 "detached Validate declarations acquired forbidden scheduler surface: {forbidden}"
@@ -240,28 +153,7 @@
                 .count(),
             1
         );
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-            "lifecycle_ordinal",
-            "ordinal:",
-            "TurnLease",
-            "WaitToken",
-            "ReadyEvent",
-            "SchedulerInputs",
-            "SchedulerRank",
-            "TurnPlan",
-            "TurnOutcome",
-            "into_parts",
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "enqueue_",
-            ".publish_ready(",
-            ".replace_before_publication(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-009") {
             assert!(
                 !implementation.contains(forbidden),
                 "detached Validate implementation acquired forbidden authority: {forbidden}"
@@ -275,31 +167,13 @@
             .split("pub(super) fn borrow_for_lease(")
             .next()
             .expect("generic borrow follows detached Validate reattachment");
-        for required in [
-            "ConcreteWorkAddress::new",
-            "work.validates_at(request.address)",
-            "work.digest != request.incumbent_digest",
-            "DurableValidateBody(validate)",
-            "exactly_binds_adapter_effect",
-            "causal_lifecycle_key() != &request.causal_lifecycle_key",
-            "candidate_statement() != request.candidate_statement",
-            "executed.outcome.durable_body() != &request.durable_receipt",
-            "validate_validated_receipt_authority(validate, receipt)?",
-            "return Err((error, executed))",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-010") {
             assert!(
                 reattachment.contains(required),
                 "detached Validate reattachment omitted {required}"
             );
         }
-        for forbidden in [
-            "fn commit(",
-            ".insert(",
-            ".remove(",
-            "enqueue_",
-            ".publish_ready(",
-            ".replace_before_publication(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-011") {
             assert!(
                 !reattachment.contains(forbidden),
                 "detached Validate reattachment acquired forbidden mutation: {forbidden}"
@@ -340,27 +214,13 @@
             .split_once("// DURABLE_VALIDATE_WAIT_DISPATCH_DECLARATIONS_END")
             .expect("wait-dispatch declarations end")
             .0;
-        for required in [
-            "struct DurableValidateWakeAuthority",
-            "wait_token: WaitToken",
-            "struct DurableValidateDispatch",
-            "request: DetachedDurableValidateExecution",
-            "struct ExecutedDurableValidateDispatch",
-            "executed: ExecutedDurableValidateExecution",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-012") {
             assert!(
                 declarations.contains(required),
                 "wait-dispatch declaration omitted {required}"
             );
         }
-        for forbidden in [
-            "derive(Clone",
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-            "lifecycle_ordinal",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-013") {
             assert!(
                 !declarations.contains(forbidden),
                 "wait-dispatch declaration acquired legacy authority: {forbidden}"
@@ -377,16 +237,7 @@
         assert_eq!(implementation.matches("pub(super) fn execute").count(), 1);
         assert!(implementation.contains("request.execute(body_store, validator)"));
         assert!(implementation.contains("Err((error, Self { request, wake }))"));
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "enqueue_",
-            "publish_ready",
-            "ReadyEvent",
-            "replace_before_publication",
-            "persist_durable_projection",
-            "fn commit(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-014") {
             assert!(
                 !implementation.contains(forbidden),
                 "wait-dispatch execution acquired forbidden authority: {forbidden}"
@@ -423,21 +274,7 @@
             .split("/// Atomically publish one exact executable Validate result across the")
             .next()
             .expect("Validate completion follows dispatch entrypoint");
-        for required in [
-            "claimed_durable_validate_record_is_exact",
-            "prepare_durable_validate_execution",
-            "prepared.matches_durable_payload(metadata.payload)",
-            "durable_validation_wait_source",
-            "observed_generation",
-            "observed_generation == u64::MAX",
-            "AliasedWaitSource",
-            "stage_durable_transaction",
-            "TurnOutcome::Blocked(wait_token)",
-            "staged_durable_validate_wait_is_exact",
-            "seal_waiting_dispatch(wait_token)",
-            "DurableValidateDispatchError, TurnLease",
-            "*self = next",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-015") {
             assert!(
                 entrypoint.contains(required),
                 "dispatch entrypoint omitted {required}"
@@ -453,18 +290,7 @@
             .find("*self = next")
             .expect("entrypoint publishes its staged coordinator");
         assert!(staging < sealing && sealing < publication);
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "enqueue_",
-            "publish_ready",
-            "ReadyEvent",
-            "replace_before_publication",
-            "persist_durable_projection",
-            "checked_add(",
-            "LeaseId(",
-            "SchedulerRank::new",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-016") {
             assert!(
                 !entrypoint.contains(forbidden),
                 "dispatch entrypoint acquired forbidden authority: {forbidden}"
@@ -478,16 +304,7 @@
             .split("fn staged_durable_validate_wait_is_exact(")
             .next()
             .expect("staged wait helper follows claimed exactness");
-        for required in [
-            "filter(|candidate| candidate.ordinal == record.ordinal)",
-            "filter(|candidate| candidate.key == record.key)",
-            "filter(|ordinal| **ordinal == record.ordinal)",
-            "filter(|owner| **owner == record.owner)",
-            "record.episode.frozen_predecessors.is_empty()",
-            "episode_authority.universe_for(record.key)",
-            "episode_authority.admits_slots(",
-            "durable_validate_payload_is_exact(record.key, metadata.payload)",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-017") {
             assert!(
                 claimed_helper.contains(required),
                 "claimed Validate exactness omitted reverse identity check {required}"
@@ -500,12 +317,7 @@
             .split("fn concrete_work_location(")
             .next()
             .expect("concrete location helper follows staged wait");
-        for required in [
-            "next.episode_authority == current.episode_authority",
-            "next.ledger_store.is_some() == current.ledger_store.is_some()",
-            "next.active_lease.is_none()",
-            "next.observed_generation == expected_observed",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-018") {
             assert!(
                 staged_helper.contains(required),
                 "staged Validate wait omitted exact projection check {required}"
@@ -520,18 +332,7 @@
             .split("pub(super) fn reducer_fence_wait_source")
             .next()
             .expect("reducer-fence projection follows durable validation");
-        for required in [
-            "DURABLE_VALIDATION_WAIT_SOURCE_DOMAIN",
-            "owner.causal_root().digest()",
-            "owner.first_admission_ordinal()",
-            "incumbent_digest",
-            "causal_lifecycle_key",
-            "candidate_statement",
-            "durable_frame_hash",
-            "expected_manifest_hash",
-            "lifecycle_key",
-            "lifecycle_stage",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-019") {
             assert!(
                 projection.contains(required),
                 "durable validation wait projection omitted {required}"
@@ -565,27 +366,13 @@
             .split("enum ConcreteLifecycleWorkKind")
             .next()
             .expect("work-kind inventory follows Validate completion carrier");
-        for required in [
-            "address: ConcreteWorkAddress",
-            "incumbent: DurableValidateBody",
-            "incumbent_digest: LifecycleDigest",
-            "outcome: DurableBodyValidationOutcome",
-            "self.incumbent.validates(self.incumbent_digest)",
-            "self.address.owner.causal_root()",
-            "exactly_binds_adapter_effect",
-            "self.outcome.durable_body() == &self.incumbent.durable_receipt",
-            "self.incumbent.durable_receipt.manifest_hash()",
-            "self.incumbent.expected_manifest_hash",
-            "validate_validated_receipt_authority(&self.incumbent, receipt)",
-            "durable_validate_completion_digest(",
-            "installed_digest != self.incumbent_digest",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-020") {
             assert!(
                 carrier.contains(required),
                 "Validate completion carrier omitted {required}"
             );
         }
-        for forbidden in ["derive(Clone", "fn new(", "into_parts"] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-021") {
             assert!(
                 !carrier.contains(forbidden),
                 "Validate completion carrier acquired raw or remintable authority: {forbidden}"
@@ -608,16 +395,7 @@
             .split("fn validated_body_completion_digest(")
             .next()
             .expect("validated digest follows shared authority helper");
-        for required in [
-            "validated_receipt.durable() != &validate.durable_receipt",
-            "validated_receipt.execution_commitment().validate().is_err()",
-            "validate.pending.candidate_statement()",
-            "statement.context_id() != round.context_id",
-            "statement.proposal_round() != *round",
-            "statement.subject() != Some(*subject)",
-            ".execution_commitment()",
-            "DurableValidateExecutionError::ConflictingValidationCommitment",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-022") {
             assert!(
                 validated_authority.contains(required),
                 "shared validated authority helper omitted {required}"
@@ -638,31 +416,13 @@
             .split_once("// DURABLE_VALIDATE_VOLATILE_COMPLETION_DECLARATIONS_END")
             .expect("volatile completion declarations end")
             .0;
-        for required in [
-            "struct DurableValidateCompletionAuthority",
-            "lifecycle_key: LifecycleKey",
-            "lifecycle_stage: LifecycleStage",
-            "struct PublishedValidated",
-            "struct PublishedRejected",
-            "struct DeferredDurableValidateDispatch",
-            "dispatch: ExecutedDurableValidateDispatch",
-            "enum DurableValidateCompletionPublication",
-            "#[allow(variant_size_differences, clippy::large_enum_variant)]",
-            "struct PreparedExecutedDurableValidateCompletion<'a>",
-            "struct StagedDurableValidateCompletion<'a>",
-            "request: Option<DetachedDurableValidateExecution>",
-            "wake: Option<DurableValidateWakeAuthority>",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-023") {
             assert!(
                 declarations.contains(required),
                 "volatile completion declarations omitted {required}"
             );
         }
-        for move_only in [
-            "pub(super) struct DeferredDurableValidateDispatch",
-            "pub(super) struct PreparedExecutedDurableValidateCompletion<'a>",
-            "pub(super) struct StagedDurableValidateCompletion<'a>",
-        ] {
+        for move_only in recovery_source_contract_inventory("recovery-surface-024") {
             let declaration = declarations
                 .split(move_only)
                 .next()
@@ -675,14 +435,7 @@
                 "{move_only} must remain move-only"
             );
         }
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-            "SchedulerRank",
-            "TurnPlan",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-025") {
             assert!(
                 !declarations.contains(forbidden),
                 "volatile completion declarations acquired legacy scheduler authority: {forbidden}"
@@ -696,14 +449,7 @@
             .split_once("// DURABLE_VALIDATE_VOLATILE_COMPLETION_IMPLEMENTATION_END")
             .expect("volatile completion implementation ends")
             .0;
-        for required in [
-            "pub(super) fn stage_executable_carrier",
-            "ConcreteLifecycleWorkKind::DurableValidateBody(incumbent)",
-            "ConcreteLifecycleWorkKind::DurableValidateCompletion(completion)",
-            "impl Drop for StagedDurableValidateCompletion<'_>",
-            "drop(self.restore())",
-            "pub(super) fn missing_reference",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-026") {
             assert!(
                 implementation.contains(required),
                 "volatile completion implementation omitted {required}"
@@ -719,27 +465,13 @@
             .expect("guard Drop follows commit");
         assert!(commit.contains("self.armed = false;"));
         assert!(commit.contains("self.publication"));
-        for forbidden in [
-            ".get(", ".insert(", ".remove(", "expect(", "assert", "panic!", "?;", "Result<",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-027") {
             assert!(
                 !commit.contains(forbidden),
                 "post-swap guard commit acquired a fallible operation: {forbidden}"
             );
         }
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeLifecycleOrdinalSource",
-            "SchedulerRank",
-            "LeaseId(",
-            "next_lease",
-            "replace_before_publication",
-            "enqueue_",
-            "persist_durable_projection",
-            "into_parts",
-            "pub(super) fn new(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-028") {
             assert!(
                 !implementation.contains(forbidden),
                 "volatile completion implementation acquired forbidden authority: {forbidden}"
@@ -803,18 +535,7 @@
         assert!(coordinator_stage < registry_stage);
         assert!(registry_stage < coordinator_swap);
         assert!(coordinator_swap < registry_commit);
-        for forbidden in [
-            "EffectWorkId",
-            "BodyValidationTask",
-            "RuntimeLifecycleOrdinalSource",
-            "SchedulerRank",
-            "LeaseId(",
-            "next_lease",
-            "enqueue_",
-            "persist_durable_projection",
-            "ledger_store.",
-            "replace_before_publication",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-029") {
             assert!(
                 !entrypoint.contains(forbidden),
                 "completion entrypoint acquired forbidden durable or scheduler machinery: {forbidden}"
@@ -828,19 +549,7 @@
             .split("fn staged_durable_validate_ready_is_exact(")
             .next()
             .expect("staged Ready helper follows waiting exactness");
-        for required in [
-            "record.key == authority.lifecycle_key()",
-            "record.stage == authority.lifecycle_stage()",
-            "record.episode.frozen_predecessors.is_empty()",
-            "episode_authority.universe_for(record.key)",
-            "episode_authority.admits_slots(",
-            "filter(|candidate| candidate.ordinal == record.ordinal)",
-            "filter(|candidate| candidate.key == record.key)",
-            "filter(|ordinal| **ordinal == record.ordinal)",
-            "filter(|owner| **owner == record.owner)",
-            "durable_validate_payload_is_exact(record.key, metadata.payload)",
-            "authority.matches_durable_payload(metadata.payload)",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-030") {
             assert!(
                 waiting_exact.contains(required),
                 "waiting completion exactness omitted {required}"
@@ -937,15 +646,7 @@
             .split("fn exact_selected_response_matches(")
             .next()
             .expect("exact dequeue validation follows durable binding");
-        for required in [
-            "receipt.request_hash()",
-            "receipt.response_hash()",
-            "durable_body.context_id()",
-            "durable_body.round()",
-            "durable_body.subject()",
-            "durable_body.manifest_hash()",
-            "fetch_effect_matches_manifest",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-031") {
             assert!(
                 durable_binding.contains(required),
                 "durable Fetch binding omitted {required}"
@@ -968,15 +669,7 @@
             .split_once("impl ReadyRecoveredDecisionApplyAttestation")
             .expect("recovered Apply attestation implementation follows its declaration")
             .0;
-        for forbidden in [
-            "AdapterEffect",
-            "ValidatedBodyReceipt",
-            "PendingRuntimeEffectBinding",
-            "ConcreteWorkAddress",
-            "LifecycleDigest",
-            "pub demand:",
-            "pub dispatch_key:",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-032") {
             assert!(
                 !declaration.contains(forbidden),
                 "recovered Apply attestation exposed {forbidden}"
@@ -996,16 +689,7 @@
             .split_once("/// Project one exact claimed recovered Decision Apply")
             .expect("recovered Apply classifier ends before dispatch projection")
             .0;
-        for required in [
-            "exact_single_record_slot(record, LifecycleWorkClass::Apply.capacity_class())",
-            "record.key.phase() != LifecyclePhase::Apply",
-            "record.stage.kind() != LifecycleStageKind::ApplyDecision",
-            ".filter(|candidate| candidate.ordinal == ordinal)",
-            "metadata.continuation != super::schema::DurableContinuation::None",
-            "ConcreteLifecycleWorkKind::DurableRecoveredDecisionApply(apply)",
-            "apply.matches_current_ready_record(address, digest, coordinator)",
-            "ReadyRecoveredDecisionApplyDemand::BoundedIo",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-033") {
             assert!(
                 classifier.contains(required),
                 "recovered Apply classifier omitted {required}"
@@ -1018,25 +702,13 @@
             .split_once("/// Bind one guarded Applied worker result")
             .expect("recovered Apply dispatch ends before terminal rejoin")
             .0;
-        for required in [
-            "apply.matches_claimed_record(address, digest, coordinator, lease)",
-            "apply.dispatch_key.is_some()",
-            "RecoveredDecisionApplyDispatchIdentityV1::new(",
-            ".project_recovered_apply_task(identity)",
-            "PreparedRecoveredDecisionApplyDispatch",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-034") {
             assert!(
                 dispatch.contains(required),
                 "recovered Apply dispatch projection omitted {required}"
             );
         }
-        for forbidden in [
-            "into_pair(",
-            "validated_receipt(",
-            "apply_effect(",
-            "PendingRuntimeEffectBinding",
-            "EffectWorkId",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-035") {
             assert!(
                 !dispatch.contains(forbidden),
                 "recovered Apply dispatch reopened legacy authority {forbidden}"
@@ -1057,23 +729,13 @@
             .split_once("/// Recheck the immutable WAL/body lineage and final effect binding.")
             .expect("carrier validation follows the body-binding oracle")
             .0;
-        for required in [
-            "exactly_matches_validated_receipt",
-            "exactly_binds_adapter_effect",
-            "certificate.execution_commitment",
-            "self.validated_receipt.execution_commitment()",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-036") {
             assert!(
                 body_binding.contains(required),
                 "recovered Apply carrier omitted transitive body binding {required}"
             );
         }
-        for forbidden in [
-            "into_pair(",
-            "take_for_lease(",
-            "validated_receipt(",
-            "apply_effect(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-037") {
             assert!(
                 !classifier.contains(forbidden),
                 "recovered Apply classifier opened raw surface {forbidden}"
@@ -1126,15 +788,7 @@
             .split_once("impl PreparedRecoveredDecisionApplyAdapterCompletionV1")
             .expect("the fixed adapter commit follows completion projection")
             .0;
-        for required in [
-            "self.exact_body_binding()",
-            "key.matches_carrier(self.context, self.installed_digest())",
-            "completion.subject()",
-            "completion.certificate()",
-            "completion.validated_receipt()",
-            "artifact.validate()",
-            "receipt.artifact_hash() != HashOf::new(artifact)",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-038") {
             assert!(
                 completion_projection.contains(required),
                 "completion projection omitted {required}"
@@ -1148,14 +802,7 @@
             .split_once("/// Publish one exact recovered Apply terminal")
             .expect("terminal publication follows completion rejoin")
             .0;
-        for required in [
-            "coordinator.active_lease.as_ref() != Some(lease)",
-            "apply.matches_claimed_record(address, digest, coordinator, lease)",
-            "apply.dispatch_key != Some(dispatch_key)",
-            "dispatch_key.matches(coordinator.active_context, address, digest)",
-            "RecoveredDecisionApplyCompletionProjectionPermit::new()",
-            ".project_recovered_apply_completion(",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-039") {
             assert!(prepare.contains(required), "completion rejoin omitted {required}");
         }
 
@@ -1166,20 +813,7 @@
             .split_once("/// Prepare execution of one exact Ready durable Validate completion.")
             .expect("terminal publication ends before Validate execution")
             .0;
-        for required in [
-            "let exact_current =",
-            "let mut expected = current.stage_durable_transaction()",
-            "expected.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)",
-            "expected.records == staged.records",
-            "expected.key_index == staged.key_index",
-            "expected.owner_index == staged.owner_index",
-            "expected.ready_index == staged.ready_index",
-            "expected.durable_records == staged.durable_records",
-            "expected.capacity_used == staged.capacity_used",
-            "expected.producer_debts == staged.producer_debts",
-            "match publish()",
-            ".remove(&prepared.address)",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-040") {
             assert!(publication.contains(required), "publication omitted {required}");
         }
         let preflight = publication.find("if !exact_current || !exact_staged").unwrap();
@@ -1194,21 +828,7 @@
             .split_once("/// Decide whether an exact internal callback")
             .expect("the recovered Apply preview stays bounded")
             .0;
-        for required in [
-            "let mut next_registry = self.registry.clone()",
-            "let mut next_reducer = self.reducer.clone()",
-            "reducer::Event::ApplicationCompleted",
-            "outcome.disposition() != reducer::StepDisposition::Applied",
-            "!outcome.effects().is_empty()",
-            "self.pending_persistence_id.is_some()",
-            "!self.deferred_completions.is_empty()",
-            "!self.deferred_progress_inputs.is_empty()",
-            "!self.deferred_inputs.is_empty()",
-            "!next_reducer.ready_to_finish()",
-            "core::mem::swap(&mut self.reducer, &mut next_reducer)",
-            "let committed_status = self.status()",
-            "self.last_progress = prior_last_progress",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-041") {
             assert!(adapter_preview.contains(required), "adapter preview omitted {required}");
         }
         assert!(!adapter_preview.contains("self.step("));
@@ -1222,25 +842,7 @@
             .split_once("/// Fail-stop failure while consuming the recovered lifecycle owner")
             .expect("terminal settlement ends before launch errors")
             .0;
-        for required in [
-            "drain_recovered_decision_apply_completion()",
-            "RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference }",
-            "completion.authorizes_sidecar_owner(services, lane_work)",
-            "sidecar.register(lane_work)",
-            "MergeSidecarDeferralDisposition::Fetching",
-            "MergeSidecarDeferralDisposition::RetryLater",
-            "RecoveredDecisionApplyWorkerResultV1::Applied(applied)",
-            "prepare_recovered_decision_apply_terminal_transition(",
-            "executor.prepare_recovered_decision_apply_completion(authority)",
-            "staged.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)",
-            "publish_recovered_decision_apply_terminal_transition(",
-            "persist_exact_staged_successor(&staged)",
-            "owner.coordinator = staged",
-            "adapter.commit_after_durable_settlement()",
-            "executor.commit_recovered_decision_apply_finality(finality)",
-            "completion.acknowledge_after_owner_settlement()",
-            "status::set_v2_status(status)",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-042") {
             assert!(settlement.contains(required), "settlement omitted {required}");
         }
         let deferred_retry = launch
@@ -1261,12 +863,7 @@
             .split_once("/// Exercise recovered Apply dispatch")
             .expect("the sidecar drive stays bounded")
             .0;
-        for required in [
-            "authorizes_sidecar_owner(&self.services, lane_work)",
-            "deferred.sidecar.register(lane_work)",
-            "dispatch_next_recovered_apply_sidecar_request(",
-            "deferred.retry_after_available()",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-043") {
             assert!(drive.contains(required), "sidecar drive omitted {required}");
         }
         assert!(!drive.contains("dispatch_lane_work_effects("));
@@ -1285,17 +882,7 @@
             .split_once("#[cfg(test)]")
             .expect("exact request dispatch ends before test-only authority")
             .0;
-        for required in [
-            "let Some(next) = self.next_effect()",
-            "CertifiedMergeSidecarMessage::Request(request)",
-            "request.request_id != request.canonical_request_id()",
-            "request.entry_hash != reference.entry_hash",
-            "request.reference_digest != certified_merge_reference_digest(reference)",
-            ".can_retain_lane_work_effect(&next)",
-            "let Some(drained) = self.drain_effects(1).pop()",
-            "ExactFanoutOwnership::SourceRetained",
-            "self.requeue_effect(",
-        ] {
+        for required in recovery_source_contract_inventory("recovery-surface-044") {
             assert!(
                 exact_request.contains(required),
                 "exact sidecar request dispatch omitted {required}"
@@ -1333,15 +920,23 @@
                 && executor < acknowledgement
                 && acknowledgement < status
         );
-        for forbidden in [
-            "complete_application(",
-            "EffectWorkId",
-            "RuntimeEffectOwnership",
-            "drain_completions(",
-        ] {
+        for forbidden in recovery_source_contract_inventory("recovery-surface-045") {
             assert!(
                 !settlement.contains(forbidden),
                 "terminal settlement reopened {forbidden}"
             );
         }
+    }
+
+    fn recovery_source_contract_inventory(
+        section: &'static str,
+    ) -> impl Iterator<Item = &'static str> {
+        include_str!(
+            "../registry_assets/v2_lifecycle_work_registry_recovery_surface_contracts.tsv"
+        )
+        .lines()
+        .filter_map(move |line| {
+            line.split_once('\t')
+                .and_then(|(owner, value)| (owner == section).then_some(value))
+        })
     }

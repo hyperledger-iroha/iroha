@@ -1,0 +1,1782 @@
+{
+  "format_version": 1,
+  "cases": [
+    {
+      "name": "retired_numeric_spellings_are_rejected_as_source_unit_identities/001",
+      "source": "module i64 { fn run() {} }",
+      "phase": "ProductionRejectExact",
+      "code": "E_RESERVED_DECLARATION",
+      "message": "source unit `i64` uses a compiler-reserved name",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/001",
+      "source": "seiyaku TestContract {\nstruct Empty {} fn typed() -> List<Empty, 1> { [Empty {}] }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/002",
+      "source": "seiyaku TestContract {\nstruct Empty {} fn inferred() { let values = [Empty {}]; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/003",
+      "source": "seiyaku TestContract {\nstruct Empty {} fn contextual() { let List<Empty, 2> values = []; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/004",
+      "source": "seiyaku TestContract {\nstruct Empty {} struct Pair { Empty left, Empty right } fn parameter(List<Pair, 1> values) { let _values = values; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/005",
+      "source": "seiyaku TestContract {\nstruct Empty {} fn nested(Option<List<Empty, 1>> value) { let _value = value; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/006",
+      "source": "seiyaku TestContract {\nstruct Empty {} struct Holder { List<Empty, 1> invalid } fn unused() { return; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "zero_sized_list_elements_are_rejected_at_every_semantic_boundary/007",
+      "source": "seiyaku TestContract {\nstruct Empty {} fn comprehension() { let source = [1]; let values = [Empty {} for item in source]; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_ZERO_SIZED_ELEMENT",
+      "message": "at least one word",
+      "line": 0
+    },
+    {
+      "name": "json_parse_literals_fail_during_semantic_analysis/001",
+      "source": "seiyaku TestContract {\nfn duplicate() -> Json {\n                Json::parse(\"{\\\"owner\\\":1,\\\"owner\\\":2}\")\n            }\n}",
+      "phase": "ProductionReject",
+      "code": "E_JSON_DUPLICATE_KEY",
+      "message": "owner",
+      "line": 0
+    },
+    {
+      "name": "json_parse_literals_fail_during_semantic_analysis/002",
+      "source": "seiyaku TestContract {\nfn malformed() -> Json {\n                Json::parse(\"{\\\"owner\\\":\")\n            }\n}",
+      "phase": "ProductionReject",
+      "code": "E_JSON_LITERAL_INVALID",
+      "message": "Json::parse",
+      "line": 0
+    },
+    {
+      "name": "native_json_requires_explicit_result_and_struct_conversion/001",
+      "source": "seiyaku TestContract {\nfn invalid(Result<int, int> value) -> Json { json { value: value } }\n}",
+      "phase": "ProductionReject",
+      "code": "E_JSON_VALUE_TYPE",
+      "message": "Result",
+      "line": 0
+    },
+    {
+      "name": "native_json_requires_explicit_result_and_struct_conversion/002",
+      "source": "seiyaku TestContract {\nstruct Payload { int value } fn invalid(Payload value) -> Json { json { value: value } }\n}",
+      "phase": "ProductionReject",
+      "code": "E_JSON_VALUE_TYPE",
+      "message": "arbitrary struct",
+      "line": 0
+    },
+    {
+      "name": "unchecked_list_reads_and_writes_have_actionable_diagnostics/001",
+      "source": "seiyaku TestContract {\nfn read() { let values = [1]; let value = values[0]; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_UNSAFE_INDEX",
+      "message": "list.get(index)",
+      "line": 0
+    },
+    {
+      "name": "unchecked_list_reads_and_writes_have_actionable_diagnostics/002",
+      "source": "seiyaku TestContract {\nfn write() { var values = [1]; values[0] = 2; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_LIST_UNSAFE_INDEX",
+      "message": "try_set",
+      "line": 0
+    },
+    {
+      "name": "struct_literals_reject_unknown_missing_and_positional_fields/001",
+      "source": "seiyaku TestContract {\nstruct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1, second: \"two\", third: 3 }; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_UNKNOWN_STRUCT_FIELD",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "struct_literals_reject_unknown_missing_and_positional_fields/002",
+      "source": "seiyaku TestContract {\nstruct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1 }; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_MISSING_STRUCT_FIELD",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "struct_literals_reject_unknown_missing_and_positional_fields/003",
+      "source": "seiyaku TestContract {\nstruct Pair { int first, string second } fn build() -> Pair { return Pair(1, \"two\"); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_POSITIONAL_STRUCT",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments/001",
+      "source": "seiyaku TestContract {\nfn target(int first, string second) {} fn main() { target(first: 1, third: \"three\"); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_UNKNOWN_NAMED_ARGUMENT",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments/002",
+      "source": "seiyaku TestContract {\nfn target(int first, string second) {} fn main() { target(first: 1); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_MISSING_NAMED_ARGUMENT",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments/003",
+      "source": "seiyaku TestContract {\nfn target(int left, int right) {} fn main() { target(1, 2); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_NAMED_ARGUMENTS_REQUIRED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments/004",
+      "source": "seiyaku TestContract {\nfn target(int left, int right) {} fn main() { target(right: 2, left: 1); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "privileged_and_effectful_calls_with_three_parameters_require_names/001",
+      "source": "seiyaku TestContract {\nkotoage fn publish(int first, string second, bool third) authorize(\"Publish\") {} fn main() { publish(1, \"two\", true); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_NAMED_ARGUMENTS_REQUIRED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "privileged_and_effectful_calls_with_three_parameters_require_names/002",
+      "source": "seiyaku TestContract {\nfn main(AccountId account, Name key, Json value) { ledger::account::set_detail(account, key, value); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_NAMED_ARGUMENTS_REQUIRED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "privileged_and_effectful_calls_with_three_parameters_require_names/003",
+      "source": "seiyaku TestContract {\nfn sink(AccountId account, Name key, Json value) { ledger::account::set_detail(account: account, key: key, value: value); } fn wrapper(AccountId account, Name key, Json value) { sink(account: account, key: key, value: value); } fn main(AccountId account, Name key, Json value) { wrapper(account, key, value); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_NAMED_ARGUMENTS_REQUIRED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "named_method_arguments_do_not_mix_with_the_receiver/001",
+      "source": "seiyaku TestContract {\nfn lookup(Json object, Name key) -> Option<int> { return object.get_int(key: key); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "pagination_calls_require_offset_and_limit_names/001",
+      "source": "seiyaku TestContract {\nfn page(bytes path) -> bytes { return state::keys(path, 0, 10); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_NAMED_ARGUMENTS_REQUIRED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "pagination_calls_require_offset_and_limit_names/002",
+      "source": "seiyaku TestContract {\nfn page(bytes path) -> bytes { return state::keys(limit: 10, path: path, offset: 0); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "durable_state_calls_reject_legacy_name_path_carriers/001",
+      "source": "seiyaku TestContract {\nfn read() { let _value = state::get(Name::parse(\"legacy\")); }\n}",
+      "phase": "ProductionReject",
+      "code": "K2003",
+      "message": "bytes StatePath",
+      "line": 0
+    },
+    {
+      "name": "durable_state_calls_reject_legacy_name_path_carriers/002",
+      "source": "seiyaku TestContract {\nfn write(bytes value) { state::set(path: Name::parse(\"legacy\"), value: value); }\n}",
+      "phase": "ProductionReject",
+      "code": "K2003",
+      "message": "bytes StatePath",
+      "line": 0
+    },
+    {
+      "name": "durable_state_calls_reject_legacy_name_path_carriers/003",
+      "source": "seiyaku TestContract {\nfn delete() { state::delete(Name::parse(\"legacy\")); }\n}",
+      "phase": "ProductionReject",
+      "code": "K2003",
+      "message": "bytes StatePath",
+      "line": 0
+    },
+    {
+      "name": "durable_state_calls_reject_legacy_name_path_carriers/004",
+      "source": "seiyaku TestContract {\nfn scan() { let _keys = state::keys(path: Name::parse(\"legacy\"), offset: 0, limit: 1); }\n}",
+      "phase": "ProductionReject",
+      "code": "K2003",
+      "message": "bytes StatePath",
+      "line": 0
+    },
+    {
+      "name": "durable_state_calls_reject_legacy_name_path_carriers/005",
+      "source": "seiyaku TestContract {\nfn read(Name base) -> bytes { let bytes path = base.path(1); return state::get(path); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_path_method_rejects_wrong_receiver_and_segment_types/001",
+      "source": "seiyaku TestContract {\nfn invalid(string base) { let _path = base.path(1); }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "K2003",
+      "message": "path expects (Name, int|bytes)",
+      "line": 0
+    },
+    {
+      "name": "state_path_method_rejects_wrong_receiver_and_segment_types/002",
+      "source": "seiyaku TestContract {\nfn invalid(Name base) { let _path = base.path(true); }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "K2003",
+      "message": "path expects (Name, int|bytes)",
+      "line": 0
+    },
+    {
+      "name": "duplicate_top_level_declarations_are_rejected/001",
+      "source": "seiyaku TestContract {\nfn repeated() {} fn repeated() {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate function `repeated`",
+      "line": 0
+    },
+    {
+      "name": "duplicate_top_level_declarations_are_rejected/002",
+      "source": "seiyaku TestContract {\nstruct Repeated { int value; } struct Repeated { int value; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate type `Repeated`",
+      "line": 0
+    },
+    {
+      "name": "duplicate_top_level_declarations_are_rejected/003",
+      "source": "seiyaku TestContract {\nstate int repeated; state int repeated;\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate state `repeated`",
+      "line": 0
+    },
+    {
+      "name": "duplicate_top_level_declarations_are_rejected/004",
+      "source": "seiyaku TestContract {\nconst int repeated = 1; const int repeated = 2;\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate const `repeated`",
+      "line": 0
+    },
+    {
+      "name": "cross_kind_declaration_collisions_are_rejected/001",
+      "source": "seiyaku TestContract {\nstruct Shared { int value; } fn Shared() {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_DUPLICATE_DECLARATION",
+      "message": "declaration name `Shared` is already used by a type",
+      "line": 0
+    },
+    {
+      "name": "compiler_owned_declaration_names_are_rejected/001",
+      "source": "seiyaku TestContract {\nfn account_id(string value) -> int { return 1; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_RESERVED_DECLARATION",
+      "message": "function `account_id` uses a compiler-reserved name",
+      "line": 0
+    },
+    {
+      "name": "compiler_owned_declaration_names_are_rejected/002",
+      "source": "seiyaku TestContract {\nfn __kotodama_link_private() {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_RESERVED_DECLARATION",
+      "message": "function `__kotodama_link_private` uses a compiler-reserved name",
+      "line": 0
+    },
+    {
+      "name": "compiler_owned_declaration_names_are_rejected/003",
+      "source": "seiyaku TestContract {\nstruct Option { int value; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_RESERVED_DECLARATION",
+      "message": "type `Option` uses a compiler-reserved name",
+      "line": 0
+    },
+    {
+      "name": "duplicate_function_parameters_are_rejected/001",
+      "source": "seiyaku TestContract {\nfn repeated(int value, bool value) {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate parameter `value` in function `repeated`",
+      "line": 0
+    },
+    {
+      "name": "duplicate_struct_fields_are_rejected/001",
+      "source": "seiyaku TestContract {\nstruct Repeated { int value; bool value; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "duplicate field `value` in type `Repeated`",
+      "line": 0
+    },
+    {
+      "name": "unknown_path_and_generic_types_are_rejected/001",
+      "source": "seiyaku TestContract {\nfn use_missing(Missing value) {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "unknown type `Missing`",
+      "line": 0
+    },
+    {
+      "name": "unknown_path_and_generic_types_are_rejected/002",
+      "source": "seiyaku TestContract {\nfn generic(Missing<int> value) {}\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "unknown generic type `Missing`",
+      "line": 0
+    },
+    {
+      "name": "forward_declared_struct_types_are_accepted/001",
+      "source": "seiyaku TestContract {\nstruct First { Second second; } struct Second { int value; } fn read(First first) -> int { return first.second.value; }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "cyclic_value_structs_are_rejected_before_resolution/001",
+      "source": "seiyaku TestContract {\nstruct Node { Node next; } state Node root;\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "cyclic value struct definition: Node -> Node",
+      "line": 0
+    },
+    {
+      "name": "cyclic_value_structs_are_rejected_before_resolution/002",
+      "source": "seiyaku TestContract {\nstruct Left { Right right; } struct Right { Left left; } state Left root;\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "cyclic value struct definition: Left -> Right -> Left",
+      "line": 0
+    },
+    {
+      "name": "get_private_input_requires_build_configured_zk_mode/001",
+      "source": "seiyaku TestContract {\nfn read() -> int { return crypto::private_input(0); }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "builtin `crypto::private_input` requires ZK mode in compiler build configuration",
+      "line": 0
+    },
+    {
+      "name": "get_private_input_requires_build_configured_zk_mode/002",
+      "source": "\n            seiyaku ZkContract {\n                fn read() -> Secret<int> { return crypto::private_input(0); }\n            }\n            ",
+      "phase": "ZkPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_type_match/001",
+      "source": "seiyaku TestContract {\nfn f() -> bool { return true; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_type_match/002",
+      "source": "seiyaku TestContract {\nfn g() -> int { return 1; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_type_match/003",
+      "source": "seiyaku TestContract {\nfn h() { return; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_type_mismatch/001",
+      "source": "seiyaku TestContract {\nfn f() -> bool { return 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_type_mismatch/002",
+      "source": "seiyaku TestContract {\nfn h() { return 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "non_unit_must_return_all_paths/001",
+      "source": "seiyaku TestContract {\nfn f() -> int { if true { return 1; } } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "non_unit_must_return_all_paths/002",
+      "source": "seiyaku TestContract {\nfn g() -> int { if true { return 1; } else { return 2; } } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_value_requires_declared_type/001",
+      "source": "seiyaku TestContract {\nfn f() { return 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "return_value_requires_declared_type/002",
+      "source": "seiyaku TestContract {\nfn g() { return; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "param_type_enforcement_primitives/001",
+      "source": "seiyaku TestContract {\nfn f(bool x) { let y = x + 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "param_type_enforcement_primitives/002",
+      "source": "seiyaku TestContract {\nfn g(string s) { let y = s + 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "param_type_enforcement_primitives/003",
+      "source": "seiyaku TestContract {\nfn h(int x, int y) -> int { return x + y; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "typed_id_parameters_reject_arithmetic/001",
+      "source": "seiyaku TestContract {\nfn f(AccountId who) { let y = who + 1; } \n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "typed_id_parameters_reject_arithmetic/002",
+      "source": "seiyaku TestContract {\nfn g(AccountId a, AccountId b) -> bool { return a == b; } \n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_iteration_accepts_pointer_keys/001",
+      "source": "seiyaku TestContract {\nstate StateMap<Name, int> Items; fn main() { for (k, v) in Items.take(1) { let _x = v; } }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "dynamic_map_take_rejects_non_literal_bounds/001",
+      "source": "seiyaku TestContract {\nstate StateMap<int, int> M; fn main(int n) { for (k, v) in M.take(n) { let _x = v; } }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "requires a non-negative int literal",
+      "line": 0
+    },
+    {
+      "name": "dynamic_map_range_rejects_non_literal_bounds/001",
+      "source": "seiyaku TestContract {\nstate StateMap<int, int> M; fn main(int start, int end) { for (k, v) in M.range(start, end) { let _x = v; } }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "requires non-negative int literals",
+      "line": 0
+    },
+    {
+      "name": "state_map_alias_is_rejected/001",
+      "source": "seiyaku TestContract {\nstate StateMap<int, int> M; fn main() { let m = M; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_MAP_ALIAS",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_reassignment_is_rejected/001",
+      "source": "seiyaku TestContract {\nstate StateMap<int, int> M; fn main() { M = StateMap::new(); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_MAP_ALIAS",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_cannot_be_passed_to_user_fn/001",
+      "source": "seiyaku TestContract {\nstate StateMap<int, int> M; fn f(StateMap<int, int> m) { let _x = 0; } fn main() { f(M); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_MAP_ALIAS",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_requires_hajimari/001",
+      "source": "seiyaku TestContract {\nstate int counter; fn read() -> int { return counter; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_STATE_HAJIMARI_REQUIRED",
+      "message": "seiyaku scalar state requires a `hajimari()`/`始まり()` declaration",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_hajimari_reports_every_missing_write/001",
+      "source": "seiyaku TestContract {\nstate int first; state int second; hajimari() { first = 0; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_STATE_HAJIMARI_INCOMPLETE",
+      "message": "hajimari() must initialize every scalar state on every normal return or fallthrough path; missing: second",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_intersects_conditional_paths/001",
+      "source": "seiyaku TestContract {\nstate int value; hajimari() { if true { value = 1; } else { value = 2; } }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_intersects_conditional_paths/002",
+      "source": "seiyaku TestContract {\nstate int value; hajimari() { if true { value = 1; } }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_HAJIMARI_INCOMPLETE",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_checks_early_returns/001",
+      "source": "seiyaku TestContract {\nstate int value; hajimari() { if true { return; } value = 1; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_HAJIMARI_INCOMPLETE",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_checks_early_returns/002",
+      "source": "seiyaku TestContract {\nstate int value; hajimari() { if true { value = 1; return; } value = 2; }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_does_not_trust_optional_execution/001",
+      "source": "seiyaku TestContract {\nstate int value; hajimari() { for index in range(1) { value = index; } }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_HAJIMARI_INCOMPLETE",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_initialization_does_not_trust_optional_execution/002",
+      "source": "seiyaku TestContract {\nstate int value; fn seed() -> bool { value = 1; return true; } hajimari() { let ignored = false && seed(); }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_HAJIMARI_INCOMPLETE",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "scalar_state_hajimari_accepts_transitive_complete_initialization/001",
+      "source": "seiyaku TestContract {\nstate int counter; struct Ledger { int total; } state Ledger ledger; fn seed() { counter = 0; ledger = Ledger { total: 0 }; } hajimari() { seed(); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "map_assignment_requires_map_target/001",
+      "source": "seiyaku TestContract {\nfn f() { let x = 1; x[0] = 2; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "map assignment expects StateMap<K,V>",
+      "line": 0
+    },
+    {
+      "name": "assignment_rejects_bool_to_int/001",
+      "source": "seiyaku TestContract {\nfn f() { var int x = true; x = false; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "immutable_local_reassignment_is_rejected/001",
+      "source": "seiyaku TestContract {\nfn f() { let value = 1; value = 2; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_IMMUTABLE_ASSIGNMENT",
+      "message": "cannot assign to immutable binding `value`; declare a mutable local with `var`",
+      "line": 0
+    },
+    {
+      "name": "mutable_local_reassignment_is_accepted/001",
+      "source": "seiyaku TestContract {\nfn f() -> int { var value = 1; value += 2; return value; }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "function_parameters_are_immutable/001",
+      "source": "seiyaku TestContract {\nfn f(int value) { value = 2; }\n}",
+      "phase": "ProductionRejectExact",
+      "code": "E_IMMUTABLE_ASSIGNMENT",
+      "message": "cannot assign to immutable binding `value`; declare a mutable local with `var`",
+      "line": 0
+    },
+    {
+      "name": "local_declarations_cannot_duplicate_or_shadow_bindings/001",
+      "source": "seiyaku TestContract {\nfn f() { let value = 1; let value = 2; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "local_declarations_cannot_duplicate_or_shadow_bindings/002",
+      "source": "seiyaku TestContract {\nfn f(int value) { let value = 2; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "local_declarations_cannot_duplicate_or_shadow_bindings/003",
+      "source": "seiyaku TestContract {\nfn f() { let (left, left) = (1, 2); }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "parameters_and_locals_cannot_shadow_any_source_declaration/001",
+      "source": "seiyaku App { fn helper() {} fn inspect(int helper) {} }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "shadows a source declaration",
+      "line": 0
+    },
+    {
+      "name": "parameters_and_locals_cannot_shadow_any_source_declaration/002",
+      "source": "seiyaku App { struct Receipt { int value; } fn inspect() { let Receipt = 1; } }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "shadows a source declaration",
+      "line": 0
+    },
+    {
+      "name": "parameters_and_locals_cannot_shadow_any_source_declaration/003",
+      "source": "seiyaku App { fn inspect() { let App = 1; } }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "shadows a source declaration",
+      "line": 0
+    },
+    {
+      "name": "source_unit_identity_cannot_be_redeclared_inside_the_unit/001",
+      "source": "seiyaku App { fn App() {} }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "already used by a source unit",
+      "line": 0
+    },
+    {
+      "name": "break_requires_loop_context/001",
+      "source": "seiyaku TestContract {\nfn f() { break; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_BREAK_OUTSIDE_LOOP",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "continue_requires_loop_context/001",
+      "source": "seiyaku TestContract {\nfn f() { continue; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_CONTINUE_OUTSIDE_LOOP",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_shadowing_is_rejected_in_let/001",
+      "source": "seiyaku TestContract {\nstate int counter; fn f() { let counter = 1; }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_SHADOWED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_shadowing_is_rejected_in_params/001",
+      "source": "seiyaku TestContract {\nstate int counter; fn f(int counter) {}\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_SHADOWED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_shadowing_is_rejected_in_map_loop_vars/001",
+      "source": "seiyaku TestContract {\nstate int counter; state StateMap<int, int> M; fn f() { for (counter, v) in M.take(1) { let _x = v; } }\n}",
+      "phase": "ProductionReject",
+      "code": "E_STATE_SHADOWED",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "c_style_for_is_rejected_before_semantic_analysis/001",
+      "source": "seiyaku TestContract {\nfn f() { for let pair = (1, 2); pair.0 < 3; {} }\n}",
+      "phase": "ParseReject",
+      "code": "",
+      "message": "only `for item in range(end)`",
+      "line": 0
+    },
+    {
+      "name": "c_style_for_is_rejected_before_semantic_analysis/002",
+      "source": "seiyaku TestContract {\nfn f() { for let i = 0; i < 1; let pair = (1, 2) {} }\n}",
+      "phase": "ParseReject",
+      "code": "",
+      "message": "only `for item in range(end)`",
+      "line": 0
+    },
+    {
+      "name": "equality_rejects_tuple_types/001",
+      "source": "seiyaku TestContract {\nfn f() { let a = (1, 2); let b = (1, 2); let _x = a == b; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "equality is not supported",
+      "line": 0
+    },
+    {
+      "name": "pointer_constructor_accepts_string_binding/001",
+      "source": "seiyaku TestContract {\nfn f() { let s = \"wonderland\"; let _n = Name::parse(s); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "japanese_branded_capability_segments_normalize_to_the_canonical_registry/001",
+      "source": "\n            seiyaku BrandedCapabilities {\n                kotoage fn inspect() authorize(\"Inspect\") {\n                    let _selector = context::言挙げ();\n                    ledger::誓約::grant_kotoage(\n                        account: context::authority(),\n                        言挙げ: \"inspect\",\n                    );\n                }\n            }\n            ",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "for_body_bindings_do_not_escape_loop/001",
+      "source": "seiyaku TestContract {\nfn f() { for i in range(1) { let x = 1; } let _y = x; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "undefined variable",
+      "line": 0
+    },
+    {
+      "name": "tuple_pattern_requires_tuple_type/001",
+      "source": "seiyaku TestContract {\nfn f() { let (a, b) = 1; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "tuple destructuring expects a tuple",
+      "line": 0
+    },
+    {
+      "name": "tuple_pattern_requires_arity_match/001",
+      "source": "seiyaku TestContract {\nfn f() { let (a, b, c) = (1, 2); }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "tuple destructuring expects 2 bindings",
+      "line": 0
+    },
+    {
+      "name": "struct_pattern_requires_arity_match/001",
+      "source": "seiyaku TestContract {\nstruct Pair { int a, int b } fn f() { let (a) = Pair { a: 1, b: 2 }; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "struct destructuring expects 2 bindings",
+      "line": 0
+    },
+    {
+      "name": "assert_rejects_extra_args/001",
+      "source": "seiyaku TestContract {\nfn f() { test::assert(true, false); }\n}",
+      "phase": "TestReject",
+      "code": "",
+      "message": "assert expects (bool) or (bool, string|int)",
+      "line": 0
+    },
+    {
+      "name": "bytes_equality_is_allowed/001",
+      "source": "seiyaku TestContract {\nfn f() { let bytes b = b\"hi\"; let bytes c = b\"hi\"; let _x = b == c; }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_key_type_is_validated/001",
+      "source": "seiyaku TestContract {\nstate StateMap<Json, int> M; fn f() {}\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "StateMap key type `Json` is not supported",
+      "line": 0
+    },
+    {
+      "name": "field_assignment_is_rejected/001",
+      "source": "seiyaku TestContract {\nfn f() { let t = (1, 2); t.0 = 3; }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "assignment target must be",
+      "line": 0
+    },
+    {
+      "name": "info_accepts_int/001",
+      "source": "seiyaku TestContract {\nfn f() { debug::info(42); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_observable_debug_logging/001",
+      "source": "seiyaku Demo { view fn inspect() { debug::info(42); } }",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "view function `inspect` cannot perform host side effects",
+      "line": 0
+    },
+    {
+      "name": "vector_length_control_is_not_a_source_builtin/001",
+      "source": "seiyaku TestContract {\nfn f() { runtime::set_vector_length(8); }\n}",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "unknown function or builtin `runtime::set_vector_length`",
+      "line": 0
+    },
+    {
+      "name": "trigger_event_accepts_no_args/001",
+      "source": "seiyaku TestContract {\nfn f() { let ev = context::trigger_event(); let _kind = ev.get_name(Name::parse(\"kind\")); }\n}",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "public_entrypoints_reject_trigger_event/001",
+      "source": "seiyaku Demo { kotoage fn f() authorize(\"InspectTrigger\") { let _ev = context::trigger_event(); } }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "cannot use `context::trigger_event` here",
+      "line": 0
+    },
+    {
+      "name": "trigger_callbacks_accept_trigger_event_payload_helpers/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run() authorize(\"RunTrigger\") {\n                    let ev = context::trigger_event();\n                    let _escrow_id = ev.get_name(Name::parse(\"escrow_id\"));\n                    let _condition_code = ev.get_int(Name::parse(\"condition_code\"));\n                }\n\n                trigger wake -> run {\n                    on execute trigger wake;\n                }\n            }\n            ",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "namespaced_trigger_callback_does_not_require_local_entrypoint/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn arm() authorize(\"ArmTrigger\") {}\n\n                trigger wake -> callee::run {\n                    on time pre_commit;\n                }\n            }\n            ",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn arm() authorize(\"ArmTrigger\") {}\n                kotoage fn run() authorize(\"RunTrigger\") {\n                    let _ev = context::trigger_event();\n                }\n\n                trigger wake -> callee::run {\n                    on time pre_commit;\n                }\n            }\n            ",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "cannot use `context::trigger_event` here",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_accepts_test_functions/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count + 1; }\n\n                #[test]\n                fn drive_run() {\n                    let next = test::invoke_kotoage(\"run\", Json::parse(\"{\\\"count\\\": 7}\"));\n                    test::assert_eq(actual: next, expected: 8);\n                }\n            }\n            ",
+      "phase": "TestPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_rejects_non_test_functions/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count; }\n\n                fn helper() {\n                    let _next = test::invoke_kotoage(\"run\", Json::parse(\"{\\\"count\\\": 7}\"));\n                }\n            }\n            ",
+      "phase": "TestReject",
+      "code": "",
+      "message": "only available inside #[test]",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_accepts_name_literal_target/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count + 1; }\n\n                #[test]\n                fn drive_run() {\n                    let next = test::invoke_kotoage(Name::parse(\"run\"), Json::parse(\"{\\\"count\\\": 7}\"));\n                    test::assert_eq(actual: next, expected: 8);\n                }\n            }\n            ",
+      "phase": "TestPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_rejects_non_literal_target/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count; }\n\n                #[test]\n                fn drive_run() {\n                    let target = \"run\";\n                    let _next = test::invoke_kotoage(target, Json::parse(\"{\\\"count\\\": 7}\"));\n                }\n            }\n            ",
+      "phase": "TestReject",
+      "code": "",
+      "message": "requires a literal public or lifecycle target",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_rejects_non_json_payload/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count; }\n\n                #[test]\n                fn drive_run() {\n                    let _next = test::invoke_kotoage(\"run\", 7);\n                }\n            }\n            ",
+      "phase": "TestReject",
+      "code": "",
+      "message": "expects a Json payload",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_rejects_internal_target/001",
+      "source": "\n            seiyaku Demo {\n                fn helper() -> int { return 7; }\n\n                #[test]\n                fn drive_run() {\n                    let _next = test::invoke_kotoage(\"helper\", Json::parse(\"{}\"));\n                }\n            }\n            ",
+      "phase": "TestReject",
+      "code": "",
+      "message": "may only target kotoage/view/hajimari/kaizen",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_as_and_actor_helpers_type_check_in_tests/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> int authorize(\"Run\") { return count + 1; }\n\n                #[test]\n                fn drive_run() {\n                    let next = test::invoke_kotoage_as(\n                        actor: \"issuer\",\n                        kotoage: \"run\",\n                        arguments: Json::parse(\"{\\\"count\\\": 7}\"),\n                    );\n                    let acct = test::actor_account(\"issuer\");\n                    let pk = test::actor_public_key(\"issuer\");\n                    let sig = test::actor_sign(\"issuer\", b\"demo\");\n                    test::expect_reject_as(\n                        actor: \"issuer\",\n                        kotoage: \"run\",\n                        arguments: Json::parse(\"{\\\"count\\\": -1}\"),\n                    );\n                    let _ = (next, acct, pk, sig);\n                }\n            }\n            ",
+      "phase": "TestPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "invoke_entrypoint_as_accepts_tuple_returning_targets/001",
+      "source": "\n            seiyaku Demo {\n                kotoage fn run(int count) -> (int, int) authorize(\"Run\") { return (count, count + 1); }\n\n                #[test]\n                fn drive_run() {\n                    let _pair = test::invoke_kotoage_as(\n                        actor: \"issuer\",\n                        kotoage: \"run\",\n                        arguments: Json::parse(\"{\\\"count\\\": 7}\"),\n                    );\n                }\n            }\n            ",
+      "phase": "TestPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "actor_helpers_reject_non_test_functions/001",
+      "source": "\n            seiyaku Demo {\n                fn helper() {\n                    let _acct = test::actor_account(\"issuer\");\n                }\n            }\n            ",
+      "phase": "TestReject",
+      "code": "",
+      "message": "only available inside #[test]",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_accept_explicit_json_getter_on_typed_json_parameter/001",
+      "source": "seiyaku Demo { view fn f(Json ev) -> Option<int> { return ev.get_int(Name::parse(\"n\")); } }",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_ensure/001",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.ensure(key: 7, default: 9); } }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "`view fn` functions cannot use mutating map helper `ensure`",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_accept_get_or/001",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.get_or(key: 7, default: 9); } }",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_reads_require_explicit_option_handling/001",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn read() -> int { return balances[1]; } }",
+      "phase": "ProductionReject",
+      "code": "E_STATE_MAP_OPTIONAL_READ",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_reads_require_explicit_option_handling/002",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; kotoage fn add() authorize(\"Write\") { balances[1] += 1; } }",
+      "phase": "ProductionReject",
+      "code": "E_STATE_MAP_OPTIONAL_READ",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "state_map_reads_require_explicit_option_handling/003",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn read() -> Option<int> { return get(balances, 1); } }",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "unknown function or builtin `get`",
+      "line": 0
+    },
+    {
+      "name": "state_map_reads_require_explicit_option_handling/004",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; kotoage fn set(int key, int value) authorize(\"Write\") { balances[key] = value; } }",
+      "phase": "ProductionPass",
+      "code": "",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_state_map_remove/001",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> Option<int> { return balances.remove(7); } }",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "view function `f` cannot perform durable state mutation",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_direct_durable_state_assignment/001",
+      "source": "seiyaku Demo { state int counter; hajimari() { counter = 0; } view fn f() -> int { counter = 1; return counter; } }",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "view function `f` cannot perform durable state mutation",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_state_map_mutation/001",
+      "source": "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { balances[7] = 9; return 1; } }",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "view function `f` cannot perform durable state mutation",
+      "line": 0
+    },
+    {
+      "name": "view_entrypoints_reject_transitive_durable_state_mutation/001",
+      "source": "seiyaku Demo { state int counter; hajimari() { counter = 0; } fn helper() { counter = counter + 1; } view fn f() -> int { helper(); return counter; } }",
+      "phase": "ProductionRejectExact",
+      "code": "",
+      "message": "view function `f` cannot call `helper` because `helper` performs durable state mutation",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::open_offer(\n    offer: Name::parse(\"deal\"),\n    asset_definition: Name::parse(\"rose\"),\n    amount: 10,\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::open_offer expects (Name, AssetDefinitionId, quantity[, bytes evidence_hashes])",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::accept(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::accept expects (Name)",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::open_dispute(Name::parse(\"deal\"), 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::open_dispute expects (Name[, bytes evidence_hashes])",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::resolve_dispute(\n    offer: Name::parse(\"deal\"),\n    buyer_amount: Name::parse(\"buyer\"),\n    seller_amount: 4,\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::resolve_dispute expects (Name, quantity, quantity[, bytes evidence_hashes])",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/005",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::anonymous::open_offer(Name::parse(\"deal\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::anonymous::open_offer expects (bytes) Norito request payload",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/006",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::anonymous::accept(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::anonymous::accept expects (Name)",
+      "line": 0
+    },
+    {
+      "name": "escrow_builtins_reject_invalid_arguments/007",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::escrow::anonymous::open_dispute(Name::parse(\"deal\"), 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::escrow::anonymous::open_dispute expects (Name[, bytes evidence_hashes])",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::account::add_signatory(account, Name::parse(\"not_json\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::add_signatory expects (AccountId, Json)",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::account::set_quorum(account, Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::set_quorum expects (AccountId, int)",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\nfn main(AccountId account) { ledger::account::set_quorum(account, -1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "account quorum must be in the protocol range 1..=65535",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\nfn main(AccountId account) { ledger::account::set_quorum(account, 0); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "account quorum must be in the protocol range 1..=65535",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/005",
+      "source": "\nseiyaku CompilerFixture {\nfn main(AccountId account) { ledger::account::set_quorum(account, 65536); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "account quorum must be in the protocol range 1..=65535",
+      "line": 0
+    },
+    {
+      "name": "account_multisig_admin_builtins_reject_invalid_arguments/006",
+      "source": "\nseiyaku CompilerFixture {\nfn main(AccountId account) { ledger::account::set_quorum(account, 18446744073709551616); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "account quorum must be in the protocol range 1..=65535",
+      "line": 0
+    },
+    {
+      "name": "account_balance_query_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  let _balance = ledger::asset::balance(account, Name::parse(\"not_asset\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::balance expects (AccountId, AssetDefinitionId)",
+      "line": 0
+    },
+    {
+      "name": "set_account_detail_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::account::set_detail(account: account, key: 1, value: Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::set_detail expects (AccountId, Name, Json)",
+      "line": 0
+    },
+    {
+      "name": "set_account_detail_builtin_rejects_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::account::set_detail(\n    account: account,\n    key: Name::parse(\"status\"),\n    value: Name::parse(\"not_json\"),\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::set_detail expects (AccountId, Name, Json)",
+      "line": 0
+    },
+    {
+      "name": "native_asset_operation_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::asset::transfer(source: account, destination: account, asset_definition: Name::parse(\"not_asset\"), amount: 1, dataspace: DataSpaceId::parse(\"0\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::transfer expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)",
+      "line": 0
+    },
+    {
+      "name": "native_asset_operation_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account, AssetDefinitionId asset) {\n  ledger::asset::mint(account: account, asset_definition: asset, amount: Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::mint expects (AccountId, AssetDefinitionId, quantity)",
+      "line": 0
+    },
+    {
+      "name": "native_asset_operation_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account, AssetDefinitionId asset) {\n  ledger::asset::burn(account: account, asset_definition: Name::parse(\"not_asset\"), amount: 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::burn expects (AccountId, AssetDefinitionId, quantity)",
+      "line": 0
+    },
+    {
+      "name": "nft_asset_operation_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::nft::mint(Name::parse(\"bad\"), account);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::nft::mint expects (NftId, AccountId)",
+      "line": 0
+    },
+    {
+      "name": "nft_asset_operation_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(NftId nft) {\n  ledger::nft::set_metadata(nft: nft, key: 1, value: Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::nft::set_metadata expects (NftId, Name, Json)",
+      "line": 0
+    },
+    {
+      "name": "nft_asset_operation_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::nft::burn(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::nft::burn expects (NftId)",
+      "line": 0
+    },
+    {
+      "name": "nft_asset_operation_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account, NftId nft) {\n  ledger::nft::transfer(source: account, nft: nft, destination: Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::nft::transfer expects (AccountId, NftId, AccountId)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::domain::register(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::domain::register expects (DomainId)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::account::register(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::register expects (AccountId)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::unregister(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::unregister expects (AssetDefinitionId)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AssetDefinitionId asset) {\n  ledger::asset::register(asset_definition: Name::parse(\"bad\"), name: \"ROSE\", scale: 1, mintable: 0);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::register expects (AssetDefinitionId, string, int, int)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/005",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AssetDefinitionId asset, AccountId account) {\n  ledger::asset::create(asset_definition: asset, name: Json::parse(\"{}\"), scale: 1, owner: account, mintable: 0);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::create expects (AssetDefinitionId, string, int, AccountId, int)",
+      "line": 0
+    },
+    {
+      "name": "lifecycle_builtins_reject_invalid_arguments/006",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::domain::transfer(source: account, domain: Json::parse(\"{}\"), destination: account);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::domain::transfer expects (AccountId, DomainId, AccountId)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::peer::register(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::peer::register expects (Json)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::trigger::create(Name::parse(\"bad\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::trigger::create expects (Json)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::trigger::unregister(Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::trigger::unregister expects (Name)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::trigger::set_enabled(Name::parse(\"wake\"), Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::trigger::set_enabled expects (Name, int)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/005",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::role::create(Name::parse(\"auditor\"), Name::parse(\"read_blocks\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::role::create expects (Name, Json)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/006",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::role::delete(Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::role::delete expects (Name)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/007",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::role::grant(account, Json::parse(\"{}\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::role::grant expects (AccountId, Name)",
+      "line": 0
+    },
+    {
+      "name": "role_permission_peer_trigger_builtins_reject_invalid_arguments/008",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main(AccountId account) {\n  ledger::permission::revoke(account, 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::permission::revoke expects (AccountId, Name|Json)",
+      "line": 0
+    },
+    {
+      "name": "public_input_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _payload = context::public_input(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "context::public_input expects (Name)",
+      "line": 0
+    },
+    {
+      "name": "assertion_logging_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  test::assert(1);\n}\n\n}\n",
+      "phase": "TestReject",
+      "code": "",
+      "message": "test::assert expects (bool) or (bool, string|int)",
+      "line": 0
+    },
+    {
+      "name": "assertion_logging_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  require(true, false);\n}\n\n}\n",
+      "phase": "TestReject",
+      "code": "",
+      "message": "require expects a declared error variant as its second argument",
+      "line": 0
+    },
+    {
+      "name": "assertion_logging_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  debug::info(Name::parse(\"not_scalar\"));\n}\n\n}\n",
+      "phase": "TestReject",
+      "code": "",
+      "message": "debug::info expects (string|int)",
+      "line": 0
+    },
+    {
+      "name": "assertion_logging_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  test::assert_eq(actual: true, expected: 1);\n}\n\n}\n",
+      "phase": "TestReject",
+      "code": "",
+      "message": "test::assert_eq expects two int args",
+      "line": 0
+    },
+    {
+      "name": "privacy_output_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let Secret<int> _secret = crypto::private_input(Name::parse(\"not_index\"));\n}\n\n}\n",
+      "phase": "ZkReject",
+      "code": "",
+      "message": "crypto::private_input expects (int index)",
+      "line": 0
+    },
+    {
+      "name": "privacy_output_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  crypto::commit_output(1);\n}\n\n}\n",
+      "phase": "ZkReject",
+      "code": "",
+      "message": "crypto::commit_output expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "fastpq_batch_apply_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::batch::apply(Name::parse(\"not_batch\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::batch::apply expects (bytes) Norito TransferAssetBatch",
+      "line": 0
+    },
+    {
+      "name": "fastpq_batch_boundary_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::batch::begin(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::batch::begin expects ()",
+      "line": 0
+    },
+    {
+      "name": "fastpq_batch_boundary_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::batch::end(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::batch::end expects ()",
+      "line": 0
+    },
+    {
+      "name": "fastpq_batch_boundary_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::batch::begin(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::batch::begin expects ()",
+      "line": 0
+    },
+    {
+      "name": "fastpq_batch_boundary_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::batch::end(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::batch::end expects ()",
+      "line": 0
+    },
+    {
+      "name": "transfer_batch_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::transfer_batch();\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::transfer_batch expects at least one entry",
+      "line": 0
+    },
+    {
+      "name": "transfer_batch_builtin_rejects_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::asset::transfer_batch(context::authority());\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::transfer_batch expects (AccountId, AccountId, AssetDefinitionId, quantity) tuple entries",
+      "line": 0
+    },
+    {
+      "name": "verify_proof_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _ok = crypto::verify_proof(Name::parse(\"not_envelope\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope",
+      "line": 0
+    },
+    {
+      "name": "prove_execution_builtin_rejects_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _proof = crypto::prove_execution(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::prove_execution expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "vrf_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::vrf::verify(\n    message: payload,\n    proof: payload,\n    public_key: payload,\n    variant: 1,\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "E_RETIRED_VRF_VERIFY_ARGS",
+      "message": "four-register VRF verify form is retired",
+      "line": 0
+    },
+    {
+      "name": "vrf_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bad = crypto::vrf::verify(request: 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::vrf::verify expects one bytes-encoded VrfVerifyRequest",
+      "line": 0
+    },
+    {
+      "name": "vrf_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bad = crypto::vrf::verify_batch(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::vrf::verify_batch expects (bytes)",
+      "line": 0
+    },
+    {
+      "name": "zk_verify_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  crypto::zk::verify_transfer(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::zk::verify_transfer expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
+      "line": 0
+    },
+    {
+      "name": "zk_verify_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::governance::verify_tally(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::governance::verify_tally expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
+      "line": 0
+    },
+    {
+      "name": "inline_zk_builder_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bytes = ledger::governance::build_submit_ballot(\n    election_id: \"election\",\n    ciphertext: 1,\n    nullifier: b\"00\",\n    backend: \"halo2\",\n    proof: b\"proof\",\n    verification_key: b\"vk\",\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::governance::build_submit_ballot expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)",
+      "line": 0
+    },
+    {
+      "name": "inline_zk_builder_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bytes = crypto::zk::build_unshield(\n    asset_definition: Name::parse(\"asset\"),\n    destination: context::authority(),\n    amount: 1,\n    inputs: b\"00\",\n    backend: \"halo2\",\n    proof: b\"proof\",\n    verification_key: b\"vk\",\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::zk::build_unshield expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)",
+      "line": 0
+    },
+    {
+      "name": "inline_zk_builder_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bytes = crypto::zk::build_unshield(\n    asset_definition: AssetDefinitionId::parse(\"62Fk4FPcMuLvW5QjDGNF2a4jAmjM\"),\n    destination: context::authority(),\n    amount: 1,\n    inputs: b\"00\",\n    backend: \"halo2\",\n    proof: 1,\n    verification_key: b\"vk\",\n  );\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::zk::build_unshield expects (AssetDefinitionId, AccountId, quantity amount, bytes inputs32, [bytes outputs32,] string backend, bytes proof, bytes vk)",
+      "line": 0
+    },
+    {
+      "name": "vendor_bridge_and_subscription_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::sccp::record(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::sccp::record expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
+      "line": 0
+    },
+    {
+      "name": "vendor_bridge_and_subscription_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  ledger::subscription::record_usage(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::subscription::record_usage expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "hash_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bad = crypto::sha256(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::sha256 expects (bytes) argument pointing to INPUT TLV",
+      "line": 0
+    },
+    {
+      "name": "hash_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let _bad = crypto::sm3(1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::sm3 expects (bytes) argument pointing to INPUT TLV",
+      "line": 0
+    },
+    {
+      "name": "crypto_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::sm2::verify(message: payload, signature: payload);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "E_MISSING_NAMED_ARGUMENT",
+      "message": "",
+      "line": 0
+    },
+    {
+      "name": "crypto_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::sm2::verify(message: payload, signature: payload, public_key: payload, distid: 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::sm2::verify optional distid must be provided as bytes pointer",
+      "line": 0
+    },
+    {
+      "name": "crypto_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::verify_signature(message: payload, signature: payload, public_key: payload, scheme: Name::parse(\"scheme\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::verify_signature expects scheme code as int",
+      "line": 0
+    },
+    {
+      "name": "crypto_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::sm4_gcm::seal(key: payload, nonce: payload, aad: payload, payload: 1);\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::sm4_gcm::seal expects (bytes, bytes, bytes, bytes)",
+      "line": 0
+    },
+    {
+      "name": "crypto_builtins_reject_invalid_arguments/005",
+      "source": "\nseiyaku CompilerFixture {\n\nfn main() {\n  let payload = b\"\\x01\\x02\\x03\";\n  let _bad = crypto::sm4_ccm::seal(key: payload, nonce: payload, aad: payload, payload: payload, tag_length: Name::parse(\"tag\"));\n}\n\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "crypto::sm4_ccm::seal optional tag length must be int",
+      "line": 0
+    },
+    {
+      "name": "public_scalar_valcom_is_rejected/001",
+      "source": "\nseiyaku CompilerFixture {\n  view fn rejected() -> int {\n    return crypto::valcom(left: 1, right: 2);\n  }\n}\n",
+      "phase": "ZkRejectExact",
+      "code": "K2003",
+      "message": "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments",
+      "line": 0
+    },
+    {
+      "name": "resolve_account_alias_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { let _acct = ledger::account::resolve_alias(json::object()); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::resolve_alias expects (string|bytes)",
+      "line": 0
+    },
+    {
+      "name": "public_context_builtins_reject_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { let _authority = context::authority(1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "context::authority expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "public_context_builtins_reject_invalid_arguments/002",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { let _subject = context::seiyaku_subject(1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "context::seiyaku_subject expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "public_context_builtins_reject_invalid_arguments/003",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { let _height = context::block_height(1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "context::block_height expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "public_context_builtins_reject_invalid_arguments/004",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { let _chain = context::chain_id(1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "context::chain_id expects no arguments",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/001",
+      "source": "\nseiyaku CompilerFixture {\nfn apply(AccountId account, AssetDefinitionId asset) {\n  ledger::asset::set_transfer_availability(account: account, asset_definition: asset, expected_revision: 0, incoming: true, outgoing: 1, reason: Option::some(\"operator review\"));\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/002",
+      "source": "\nseiyaku CompilerFixture {\nfn apply(AccountId account, AssetDefinitionId asset) {\n  ledger::asset::set_transfer_daily_limit(account: account, asset_definition: asset, cap: true);\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/003",
+      "source": "\nseiyaku CompilerFixture {\nfn apply(AccountId account, AssetDefinitionId asset) {\n  ledger::asset::set_holding_limit(account: account, asset_definition: asset, limit: true);\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/004",
+      "source": "\nseiyaku CompilerFixture {\nfn apply(AccountId replacement) {\n  ledger::account::recovery::propose(Name::parse(\"not_string\"), replacement);\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::recovery::propose expects (string, AccountId)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/005",
+      "source": "\nseiyaku CompilerFixture {\nfn apply(AccountId alias) {\n  ledger::account::recovery::approve(alias);\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::recovery::approve expects (string)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/006",
+      "source": "\nseiyaku CompilerFixture {\nfn apply() {\n  ledger::account::recovery::cancel(\"alias@domain\", \"extra\");\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::recovery::cancel expects (string)",
+      "line": 0
+    },
+    {
+      "name": "native_control_and_recovery_builtins_reject_wrong_types_and_arity/007",
+      "source": "\nseiyaku CompilerFixture {\nfn apply() {\n  ledger::account::recovery::finalize();\n}\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::account::recovery::finalize expects (string)",
+      "line": 0
+    },
+    {
+      "name": "create_nfts_for_all_users_builtin_rejects_invalid_arguments/001",
+      "source": "\nseiyaku CompilerFixture {\nfn main() { ledger::nft::create_for_all_users(1); }\n}\n",
+      "phase": "ProductionReject",
+      "code": "",
+      "message": "ledger::nft::create_for_all_users expects no arguments",
+      "line": 0
+    }
+  ]
+}
+

@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufWriter, Read, Write},
+    io::{BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -13,9 +13,7 @@ use norito::{
     decode_from_bytes,
     json::{Map, Value},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use sorafs_car::scoreboard::open_eyre_output_file as open_output_file;
 
 const DEFAULT_CHUNK_TEMPLATE: &str = "chunk_{index:05}.bin";
 const MAX_CHUNK_TEMPLATE_WIDTH: usize = 20;
@@ -422,134 +420,6 @@ fn write_summary_json(
     let mut file = open_output_file(path, "summary JSON")?;
     file.write_all(rendered.as_bytes())
         .wrap_err_with(|| format!("failed to write summary `{}`", path.display()))
-}
-
-fn open_output_file(path: &Path, label: &str) -> Result<File> {
-    validate_output_path(path)?;
-    ensure_parent_dir(path)?;
-    validate_output_path(path)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    set_no_follow_flag(&mut options);
-    let file = options
-        .open(path)
-        .wrap_err_with(|| format!("failed to open {label} `{}`", path.display()))?;
-    let metadata = file
-        .metadata()
-        .wrap_err_with(|| format!("failed to inspect {label} `{}` after open", path.display()))?;
-    if !metadata.is_file() {
-        return Err(eyre!(
-            "failed to write {label} `{}`: output must be a regular file",
-            path.display()
-        ));
-    }
-    Ok(file)
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent)
-            .wrap_err_with(|| format!("failed to create output parent `{}`", parent.display()))?;
-    }
-    Ok(())
-}
-
-fn validate_output_path(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(eyre!("output `{}` must not be a symlink", path.display()));
-            }
-            if metadata.is_dir() {
-                return Err(eyre!("output `{}` must not be a directory", path.display()));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .wrap_err_with(|| format!("failed to inspect output `{}`", path.display()));
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        for ancestor in std::iter::once(parent).chain(parent.ancestors().skip(1)) {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            match fs::symlink_metadata(ancestor) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(eyre!(
-                            "output parent `{}` must not be a symlink",
-                            ancestor.display()
-                        ));
-                    }
-                    if !metadata.is_dir() {
-                        return Err(eyre!(
-                            "output parent `{}` must be a directory",
-                            ancestor.display()
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(err).wrap_err_with(|| {
-                        format!("failed to inspect output parent `{}`", ancestor.display())
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_no_follow_flag(options: &mut fs::OpenOptions) {
-    options.custom_flags(platform_no_follow_flag());
-}
-
-#[cfg(not(unix))]
-fn set_no_follow_flag(_options: &mut fs::OpenOptions) {}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn platform_no_follow_flag() -> i32 {
-    0o400000
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android")),
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-fn platform_no_follow_flag() -> i32 {
-    0x100
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-fn platform_no_follow_flag() -> i32 {
-    0
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
-use assert_cmd::cargo::cargo_bin_cmd;
+use assert_cmd::{Command, cargo::cargo_bin_cmd};
 use norito::json::Value;
 use sorafs_car::{ChunkStore, fetch_plan::chunk_fetch_plan_from_json};
-use sorafs_chunker::fixtures::FixtureProfile;
+use sorafs_chunker::fixtures::{FixtureProfile, FixtureVectors};
 use tempfile::{NamedTempFile, TempDir};
 
 fn canonical_temp_base() -> std::path::PathBuf {
@@ -23,6 +23,19 @@ fn named_temp_file(label: &str) -> NamedTempFile {
         .expect(label)
 }
 
+fn fixture_file() -> (FixtureVectors, NamedTempFile) {
+    let fixture = FixtureProfile::SF1_V1.generate_vectors();
+    let mut file = named_temp_file("tempfile");
+    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    (fixture, file)
+}
+
+fn chunk_store_command(payload: &std::path::Path) -> Command {
+    let mut command = cargo_bin_cmd!("sorafs_chunk_store");
+    command.arg(payload);
+    command
+}
+
 fn write_payload(path: &std::path::PathBuf, size: usize) -> Vec<u8> {
     let mut buf = vec![0u8; size];
     for (idx, byte) in buf.iter_mut().enumerate() {
@@ -32,14 +45,45 @@ fn write_payload(path: &std::path::PathBuf, size: usize) -> Vec<u8> {
     buf
 }
 
+fn persisted_chunks(report: &Value, expected_bytes: usize) -> &Value {
+    let persisted = report
+        .get("persisted_chunks")
+        .expect("persisted_chunks object");
+    assert_eq!(
+        persisted
+            .get("total_bytes")
+            .and_then(Value::as_u64)
+            .expect("total_bytes"),
+        expected_bytes as u64
+    );
+    persisted
+}
+
+fn report_chunk_count(path: &std::path::Path) -> u64 {
+    let report: Value = norito::json::from_slice(&std::fs::read(path).expect("read report"))
+        .expect("parse report json");
+    report
+        .get("chunk_count")
+        .and_then(Value::as_u64)
+        .expect("chunk_count")
+}
+
+fn chunk_store_stdout(payload_name: &str, payload_size: usize, output_arg: &str) -> String {
+    let tempdir = tempdir().expect("tempdir");
+    let payload_path = tempdir.path().join(payload_name);
+    write_payload(&payload_path, payload_size);
+    let assert = chunk_store_command(&payload_path)
+        .arg(output_arg)
+        .assert()
+        .success();
+    String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout")
+}
+
 #[test]
 fn cli_emits_chunk_metadata_for_fixture() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (fixture, file) = fixture_file();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .output()
         .expect("run chunk store CLI");
     assert!(output.status.success(), "cli exited with failure");
@@ -142,12 +186,9 @@ fn cli_lists_registered_profiles() {
 
 #[test]
 fn cli_accepts_profile_handle() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (_fixture, file) = fixture_file();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg("--profile=sorafs.sf1@1.0.0")
         .output()
         .expect("run chunk store CLI");
@@ -183,12 +224,9 @@ fn cli_accepts_profile_handle() {
 
 #[test]
 fn cli_rejects_conflicting_profile_flags() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (_fixture, file) = fixture_file();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg("--profile-id=1")
         .arg("--profile=sorafs.sf1@1.0.0")
         .output()
@@ -219,8 +257,7 @@ fn cli_rejects_noncanonical_operator_inputs() {
         ("--por-sample-seed=0x02", "canonical unsigned"),
         ("--por-proof=01:0:0", "canonical unsigned decimal"),
     ] {
-        let output = cargo_bin_cmd!("sorafs_chunk_store")
-            .arg(&payload_path)
+        let output = chunk_store_command(&payload_path)
             .arg(arg)
             .output()
             .expect("run chunk store CLI");
@@ -235,14 +272,11 @@ fn cli_rejects_noncanonical_operator_inputs() {
 
 #[test]
 fn cli_writes_por_json() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (fixture, file) = fixture_file();
     let por_path = named_temp_file("por file");
     let por_path = por_path.into_temp_path();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg(format!("--por-json-out={}", por_path.display()))
         .output()
         .expect("run chunk store CLI");
@@ -261,13 +295,10 @@ fn cli_writes_por_json() {
 
 #[test]
 fn cli_writes_por_proof() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (fixture, file) = fixture_file();
     let proof_path = named_temp_file("proof file").into_temp_path();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg("--por-proof=0:0:0")
         .arg(format!("--por-proof-out={}", proof_path.display()))
         .output()
@@ -309,8 +340,7 @@ fn cli_writes_por_proof() {
     assert_eq!(leaf_hex, expected_leaf_hex);
     assert!(proof.verify(tree.root()));
 
-    let verify = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let verify = chunk_store_command(file.path())
         .arg(format!("--por-proof-verify={}", proof_path.display()))
         .output()
         .expect("run verification CLI");
@@ -327,13 +357,10 @@ fn cli_writes_por_proof() {
 
 #[test]
 fn cli_writes_chunk_fetch_plan_json() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (_fixture, file) = fixture_file();
     let plan_path = named_temp_file("plan file").into_temp_path();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg(format!("--chunk-fetch-plan-out={}", plan_path.display()))
         .output()
         .expect("run chunk store CLI");
@@ -372,25 +399,14 @@ fn cli_persists_chunks_to_directory() {
         .expect("canonical tempdir")
         .join("persisted-chunks");
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
+    let output = chunk_store_command(&payload_path)
         .arg(format!("--chunk-dir-out={}", chunk_dir.display()))
         .output()
         .expect("run chunk store CLI");
     assert!(output.status.success(), "cli exited with failure");
 
     let stdout_json: Value = norito::json::from_slice(&output.stdout).expect("parse stdout json");
-    let persisted = stdout_json
-        .get("persisted_chunks")
-        .and_then(Value::as_object)
-        .expect("persisted_chunks object");
-    assert_eq!(
-        persisted
-            .get("total_bytes")
-            .and_then(Value::as_u64)
-            .expect("total_bytes"),
-        payload.len() as u64
-    );
+    let persisted = persisted_chunks(&stdout_json, payload.len());
     assert_eq!(
         persisted.get("publication").and_then(Value::as_str),
         Some("durable")
@@ -452,8 +468,7 @@ fn cli_persists_empty_payload_to_directory() {
         .expect("canonical tempdir")
         .join("empty-chunks");
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
+    let output = chunk_store_command(&payload_path)
         .arg(format!("--chunk-dir-out={}", chunk_dir.display()))
         .output()
         .expect("run chunk store CLI");
@@ -517,8 +532,7 @@ fn cli_rejects_non_empty_chunk_directory() {
     std::fs::create_dir(&chunk_dir).expect("create chunk dir");
     std::fs::write(chunk_dir.join("existing.bin"), b"do not remove").expect("write sentinel");
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
+    let output = chunk_store_command(&payload_path)
         .arg(format!("--chunk-dir-out={}", chunk_dir.display()))
         .output()
         .expect("run chunk store CLI");
@@ -552,17 +566,7 @@ fn manifest_cli_persists_chunks_to_directory() {
     assert!(output.status.success(), "cli exited with failure");
 
     let stdout_json: Value = norito::json::from_slice(&output.stdout).expect("parse stdout json");
-    let persisted = stdout_json
-        .get("persisted_chunks")
-        .and_then(Value::as_object)
-        .expect("persisted_chunks object");
-    assert_eq!(
-        persisted
-            .get("total_bytes")
-            .and_then(Value::as_u64)
-            .expect("total_bytes"),
-        payload.len() as u64
-    );
+    let persisted = persisted_chunks(&stdout_json, payload.len());
     let first_record = persisted
         .get("records")
         .and_then(Value::as_array)
@@ -591,16 +595,7 @@ fn manifest_cli_writes_report_to_json_out() {
         .expect("run manifest chunk store CLI");
     assert!(output.status.success(), "cli exited with failure");
 
-    let report: Value =
-        norito::json::from_slice(&std::fs::read(&report_path).expect("read report"))
-            .expect("parse report json");
-    assert_eq!(
-        report
-            .get("chunk_count")
-            .and_then(Value::as_u64)
-            .expect("chunk_count"),
-        1
-    );
+    assert_eq!(report_chunk_count(&report_path), 1);
 }
 
 #[test]
@@ -642,38 +637,18 @@ fn cli_writes_report_to_json_out() {
     write_payload(&payload_path, 4096);
     let report_path = temp_path.join("chunk-report.json");
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
+    let output = chunk_store_command(&payload_path)
         .arg(format!("--json-out={}", report_path.display()))
         .output()
         .expect("run chunk store CLI");
     assert!(output.status.success(), "cli exited with failure");
 
-    let report: Value =
-        norito::json::from_slice(&std::fs::read(&report_path).expect("read report"))
-            .expect("parse report json");
-    assert_eq!(
-        report
-            .get("chunk_count")
-            .and_then(Value::as_u64)
-            .expect("chunk_count"),
-        1
-    );
+    assert_eq!(report_chunk_count(&report_path), 1);
 }
 
 #[test]
 fn cli_writes_report_to_stdout_when_json_dash() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload_path = tempdir.path().join("payload.bin");
-    write_payload(&payload_path, 4096);
-
-    let assert = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
-        .arg("--json-out=-")
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+    let stdout = chunk_store_stdout("payload.bin", 4096, "--json-out=-");
     let report: Value = norito::json::from_str(&stdout).expect("parse stdout json");
     assert_eq!(
         report
@@ -686,17 +661,7 @@ fn cli_writes_report_to_stdout_when_json_dash() {
 
 #[test]
 fn cli_writes_por_json_to_stdout_when_dash() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload_path = tempdir.path().join("input.bin");
-    write_payload(&payload_path, 8 * 1024);
-
-    let assert = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
-        .arg("--por-json-out=-")
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+    let stdout = chunk_store_stdout("input.bin", 8 * 1024, "--por-json-out=-");
     let por_tree_value: Value = norito::json::from_str(&stdout).expect("parse stdout json");
     assert!(
         por_tree_value.is_object(),
@@ -706,17 +671,7 @@ fn cli_writes_por_json_to_stdout_when_dash() {
 
 #[test]
 fn cli_writes_chunk_fetch_plan_to_stdout_when_dash() {
-    let tempdir = tempdir().expect("tempdir");
-    let payload_path = tempdir.path().join("input.bin");
-    write_payload(&payload_path, 8 * 1024);
-
-    let assert = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(&payload_path)
-        .arg("--chunk-fetch-plan-out=-")
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+    let stdout = chunk_store_stdout("input.bin", 8 * 1024, "--chunk-fetch-plan-out=-");
     let plan_value: Value = norito::json::from_str(&stdout).expect("parse chunk fetch plan");
     let plan = chunk_fetch_plan_from_json(&plan_value).expect("canonical V1 plan from stdout");
     assert!(
@@ -727,13 +682,10 @@ fn cli_writes_chunk_fetch_plan_to_stdout_when_dash() {
 
 #[test]
 fn cli_samples_por_leaves() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (fixture, file) = fixture_file();
     let sample_path = named_temp_file("sample file").into_temp_path();
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg("--por-sample=3")
         .arg("--por-sample-seed=42")
         .arg(format!("--por-sample-out={}", sample_path.display()))
@@ -802,9 +754,7 @@ fn cli_samples_por_leaves() {
 
 #[test]
 fn car_cli_truncates_samples_when_request_exceeds_leaves() {
-    let fixture = FixtureProfile::SF1_V1.generate_vectors();
-    let mut file = named_temp_file("tempfile");
-    std::io::Write::write_all(&mut file, &fixture.input).expect("write fixture");
+    let (fixture, file) = fixture_file();
 
     let total_leaves = {
         let mut store = ChunkStore::new();
@@ -813,8 +763,7 @@ fn car_cli_truncates_samples_when_request_exceeds_leaves() {
     };
     let request = total_leaves + 5;
 
-    let output = cargo_bin_cmd!("sorafs_chunk_store")
-        .arg(file.path())
+    let output = chunk_store_command(file.path())
         .arg(format!("--por-sample={request}"))
         .arg("--por-sample-seed=1234")
         .output()

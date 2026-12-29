@@ -2674,7 +2674,6 @@ def test_exact_serve_cross_file_boundaries_survive_item_digest_refresh(
     if relative == "crates/iroha_core/src/sumeragi/v2_runner.rs" and item_name == "run_inner":
         for alias_group, alias_key in (
             ("_PRODUCTION_RUNNER_ACK_SEAM_ITEM_SHA256", "run_inner"),
-            ("_PRODUCTION_LOCAL_RUNNER_SERVICE_ITEM_SHA256", "run_inner"),
             ("_PRODUCTION_EXACT_OUTPUT_RUNNER_ITEM_SHA256", "run_inner"),
             ("_TIMEOUT_VOTE_EPISODE_RUST_ITEM_SHA256", "runner::run_inner"),
             (
@@ -3296,7 +3295,7 @@ def test_post_serve_producer_handoff_regression_survives_digest_refresh(
     (
         (
             "    if !recovering_interrupted_tip {\n",
-            "    if !recovering_interrupted_tip && older_runtime_episode_claimed {\n",
+            "    if !recovering_interrupted_tip && _predecessor_admission_open {\n",
         ),
         (
             "    if !recovering_interrupted_tip {\n"
@@ -3309,8 +3308,8 @@ def test_post_serve_producer_handoff_regression_survives_digest_refresh(
             "    let _ = CertifiedServeBarrierLivenessAction::TimeoutRecoveryPrefix;\n",
         ),
         (
-            "        || service(CertifiedServeBarrierLivenessAction::Pacemaker),\n",
-            "        || service(CertifiedServeBarrierLivenessAction::TimeoutRecoveryPrefix),\n",
+            "        service(CertifiedServeBarrierLivenessAction::Pacemaker)\n",
+            "        service(CertifiedServeBarrierLivenessAction::TimeoutRecoveryPrefix)\n",
         ),
     ),
 )
@@ -3344,7 +3343,7 @@ def test_selected_serve_liveness_helper_survives_own_digest_refresh(
     )
     assert len(mutated_items) == 1
     module._PRODUCTION_LOCAL_RUNNER_SERVICE_ITEM_SHA256[
-        "service_certified_serve_barrier_liveness_turn"
+        "runner::service_certified_serve_barrier_liveness_turn"
     ] = module._rust_item_token_sha256(mutated_items[0])
 
     errors = module._local_runner_service_contract_source_fidelity_errors(
@@ -3361,908 +3360,7 @@ def test_selected_serve_liveness_helper_survives_own_digest_refresh(
         for error in errors
     ), errors
 
-@pytest.mark.parametrize(
-    (
-        "seal_key",
-        "source_kind",
-        "item_kind",
-        "item_name",
-        "old",
-        "new",
-        "expected_error",
-    ),
-    (
-        (
-            "runner::CertifiedServeBarrierLivenessAction",
-            "runner",
-            "enum",
-            "CertifiedServeBarrierLivenessAction",
-            "    Pacemaker,\n",
-            "    PacemakerBypass,\n",
-            "selected-Serve liveness action vocabulary must remain closed",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "                        recovery.service_timeout_vote_episode()\n",
-            "                        recovery.service_pacemaker()\n",
-            "selected-Serve regression must drive the real ingress, worker, runtime, TC, and EnterView terminal",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "    for older_runtime_episode_claimed in [true, false] {\n",
-            "    for older_runtime_episode_claimed in [true, true] {\n",
-            "completed selected-Serve predecessor claims must retain the same bounded pacemaker turn",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "    .expect_err(\"live runner propagates a typed pacemaker failure\");\n",
-            "    .expect(\"live runner swallows a typed pacemaker failure\");\n",
-            "selected-Serve pacemaker regression must propagate typed failure and suppress only interrupted-tip recovery",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "            let older_runtime_episode_claimed = recovery\n"
-            "                .service_exact_serve_runtime_prefix()\n"
-            "                .expect(\"service the exact selected-Serve runtime prefix\");\n",
-            "            let older_runtime_episode_claimed = false;\n",
-            "selected-Serve regression must drive the real ingress, worker, runtime, TC, and EnterView terminal",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "                older_runtime_episode_claimed,\n"
-            "                |action| match action {\n",
-            "                false,\n"
-            "                |action| match action {\n",
-            "selected-Serve regression must drive the real ingress, worker, runtime, TC, and EnterView terminal",
-        ),
-        (
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
-            "runner_test",
-            "item",
-            "complete_certified_serve_episode_cannot_veto_pacemaker",
-            "        let mut late_passive_fetch =\n"
-            "            super::super::v2_worker::tests::SelectedServeTimeoutRecoveryFixture::new_late_passive_fetch();\n"
-            "        late_passive_fetch.assert_late_passive_fetch_completion_reopens_selected_serve();\n",
-            "",
-            "selected-Serve regression must execute the real late-passive-Fetch completion, target release, and producer handoff",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryMode",
-            "worker",
-            "enum",
-            "SelectedServeTimeoutRecoveryMode",
-            "        LatePassiveFetch,\n",
-            "        LatePassiveFetchBypass,\n",
-            "selected-Serve fixture mode vocabulary must remain closed",
-        ),
-        (
-            "worker::SelectedServeLatePassiveFetch",
-            "worker",
-            "struct",
-            "SelectedServeLatePassiveFetch",
-            "        body_store: V2BodyStore,\n",
-            "",
-            "late-passive-Fetch fixture must retain the exact body store, immutable task owner, manifest, and body",
-        ),
-        (
-            "worker::SelectedServeLatePassiveFetch",
-            "worker",
-            "struct",
-            "SelectedServeLatePassiveFetch",
-            "        task: BodyFetchTask,\n",
-            "",
-            "late-passive-Fetch fixture must retain the exact body store, immutable task owner, manifest, and body",
-        ),
-        (
-            "worker::SelectedServeLatePassiveFetch",
-            "worker",
-            "struct",
-            "SelectedServeLatePassiveFetch",
-            "        manifest: wire::PayloadManifest,\n",
-            "",
-            "late-passive-Fetch fixture must retain the exact body store, immutable task owner, manifest, and body",
-        ),
-        (
-            "worker::SelectedServeLatePassiveFetch",
-            "worker",
-            "struct",
-            "SelectedServeLatePassiveFetch",
-            "        body: Vec<u8>,\n",
-            "",
-            "late-passive-Fetch fixture must retain the exact body store, immutable task owner, manifest, and body",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture",
-            "worker",
-            "struct",
-            "SelectedServeTimeoutRecoveryFixture",
-            "        late_passive_fetch: Option<SelectedServeLatePassiveFetch>,\n",
-            "",
-            "selected-Serve regression must retain every real ingress, runtime, worker, and observation owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture",
-            "worker",
-            "struct",
-            "SelectedServeTimeoutRecoveryFixture",
-            "        missing_proposal_request: AuthenticatedCertifiedBodyRequest,\n",
-            "",
-            "selected-Serve regression must retain every real ingress, runtime, worker, and observation owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture",
-            "worker",
-            "struct",
-            "SelectedServeTimeoutRecoveryFixture",
-            "        missing_proposal_request_hash: HashOf<wire::CertifiedBodyRequest>,\n",
-            "",
-            "selected-Serve regression must retain every real ingress, runtime, worker, and observation owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new",
-            "worker",
-            "method",
-            "new",
-            "            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::TimeoutRecovery)\n",
-            "            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::LatePassiveFetch)\n",
-            "the timeout-recovery fixture constructor must select only its exact closed mode",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_late_passive_fetch",
-            "worker",
-            "method",
-            "new_late_passive_fetch",
-            "            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::LatePassiveFetch)\n",
-            "            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::TimeoutRecovery)\n",
-            "the late-passive-Fetch fixture constructor must select only its exact closed mode",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                    .take(2)\n",
-            "                    .take(1)\n",
-            "selected-Serve fixture must enqueue exactly two distinct remote timeout signers",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                        timeout_owner.lifecycle_ordinal(),\n"
-            "                        1,\n"
-            "                        \"the height-start timeout owns the first actor-global scheduler position\"\n",
-            "                        timeout_owner.lifecycle_ordinal(),\n"
-            "                        2,\n"
-            "                        \"the height-start timeout owns the first actor-global scheduler position\"\n",
-            "selected-Serve fixture must freeze the height-start timeout at actor-global ordinal one",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                allow_fixture_block_payload(&mut services.context);\n",
-            "                let _ = &services.context;\n",
-            "late-passive-Fetch mode must widen the exact context and rebuild its recovery authority before cloning any context-bound service",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                    services.context.height,\n"
-            "                    [0xF4; 32],\n"
-            "                    services.active_tag.view(),\n"
-            "                    false,\n",
-            "                    services.context.height,\n"
-            "                    [0xF5; 32],\n"
-            "                    services.active_tag.view(),\n"
-            "                    false,\n",
-            "late-passive-Fetch mode must widen the exact context and rebuild its recovery authority before cloning any context-bound service",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                services.chunk_root = runtime_directory.path().join(\"chunks\");\n",
-            "                services.chunk_root = PathBuf::new();\n",
-            "late-passive-Fetch mode must retain an isolated chunk root before dispatching body work",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                SelectedServeTimeoutRecoveryMode::LatePassiveFetch => {\n"
-            "                    Duration::from_secs(24 * 60 * 60)\n"
-            "                }\n",
-            "                SelectedServeTimeoutRecoveryMode::LatePassiveFetch => {\n"
-            "                    Duration::from_millis(1)\n"
-            "                }\n",
-            "selected-Serve fixture must keep only timeout recovery due while the late-Fetch pipeline owns one long non-due clock",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                    executor\n"
-            "                        .arm_live_clocks(late_dispatch_at)\n"
-            "                        .expect(\"arm non-due late-passive-Fetch clocks\");\n",
-            "",
-            "late-passive-Fetch mode must arm exactly one fresh non-due clock",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                            .step(late_dispatch_at, &mut services)\n"
-            "                            .expect(\"dispatch the signed proposal into passive Fetch work\"),\n",
-            "                            .step_pacemaker_once(late_dispatch_at, &mut services)\n"
-            "                            .expect(\"dispatch the signed proposal into passive Fetch work\"),\n",
-            "late-passive-Fetch mode must arm and reuse one non-due instant for a real signed Proposal and one serialized production step establishing exactly one passive Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                            .step(late_dispatch_at, &mut services)\n",
-            "                            .step(Instant::now(), &mut services)\n",
-            "late-passive-Fetch mode must arm and reuse one non-due instant for a real signed Proposal and one serialized production step establishing exactly one passive Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                        &proposal.signature_preimage(),\n",
-            "                        b\"forged late-passive-Fetch proposal\",\n",
-            "late-passive-Fetch mode must arm and reuse one non-due instant for a real signed Proposal and one serialized production step establishing exactly one passive Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                        executor.status().pending_fetches,\n"
-            "                        1,\n",
-            "                        executor.status().pending_fetches,\n"
-            "                        0,\n",
-            "late-passive-Fetch mode must arm and reuse one non-due instant for a real signed Proposal and one serialized production step establishing exactly one passive Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            ".checked_add(1)",
-            ".checked_add(2)",
-            "selected Serve must take exactly the next shared actor-global ordinal after the passive Fetch",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "            if mode == SelectedServeTimeoutRecoveryMode::TimeoutRecovery {\n",
-            "            if mode != SelectedServeTimeoutRecoveryMode::TimeoutRecovery {\n",
-            "only timeout-recovery mode may enqueue the two remote TimeoutVote owners",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                context.roster.len(),\n"
-            "                4,\n",
-            "                context.roster.len(),\n"
-            "                3,\n",
-            "selected-Serve fixture must use four validators and a non-leader local timeout owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "            let (command_tx, command_rx, admission) = test_io_command_channel(8);\n",
-            "            let (command_tx, command_rx, admission) = test_io_command_channel(7);\n",
-            "selected-Serve fixture must share one actor-global ordinal and tracked completion owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "            ingress.require_leader_wire_lifecycle_gate();\n",
-            "",
-            "selected-Serve fixture must require and bind the real Serve and leader-wire gates",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                    lifecycle_ordinals.clone(),\n",
-            "                    RuntimeLifecycleOrdinalSource::after_high_watermark(0),\n",
-            "selected-Serve fixture must bind leader-wire admission to the same lifecycle source",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                    missing_request.request(),\n"
-            "                    authenticated_via,\n",
-            "                    missing_request.request(),\n"
-            "                    services.local_peer.clone(),\n",
-            "selected-Serve fixture must admit a remote authenticated missing-proposal request",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                        &timeout_vote.signature_preimage(),\n",
-            "                        b\"forged selected-Serve timeout vote\",\n",
-            "selected-Serve fixture remote timeout votes must be signed and authenticated by their roster sources",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                lifecycle_ordinals,\n"
-            "            )\n"
-            "            .expect(\"construct selected-Serve serialized runtime\");\n",
-            "                RuntimeLifecycleOrdinalSource::after_high_watermark(0),\n"
-            "            )\n"
-            "            .expect(\"construct selected-Serve serialized runtime\");\n",
-            "selected-Serve fixture runtime must consume the shared actor-global lifecycle source",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                        body,\n"
-            "                    })\n",
-            "                        body: Vec::new(),\n"
-            "                    })\n",
-            "late-passive-Fetch mode must retain the exact dispatched task, manifest, body, and isolated durable store",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::new_for_mode",
-            "worker",
-            "method",
-            "new_for_mode",
-            "                late_passive_fetch,\n"
-            "                executor,\n"
-            "                services,\n",
-            "                late_passive_fetch: None,\n"
-            "                executor,\n"
-            "                services,\n",
-            "selected-Serve fixture must retain the authenticated target and complete late-Fetch state with the live executor and services",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let completion_evidence = self\n"
-            "                .services\n"
-            "                .certified_serve_predecessor_completion_evidence(\n"
-            "                    self.executor.remaining_completion_capacity() != 0,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )?;\n"
-            "            if let Some(witness) = self\n"
-            "                .executor\n"
-            "                .exact_serve_predecessor_episode_witness(\n"
-            "                    Instant::now(),\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                    completion_evidence,\n"
-            "                )\n"
-            "                .map_err(|error| error.to_string())?\n"
-            "            {\n"
-            "                let _ = self\n"
-            "                    .services\n"
-            "                    .observe_certified_serve_predecessor_episode_witness(barrier, witness)?;\n"
-            "            }\n",
-            "",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let completion_evidence = self\n"
-            "                .services\n"
-            "                .certified_serve_predecessor_completion_evidence(\n"
-            "                    self.executor.remaining_completion_capacity() != 0,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )?;\n"
-            "            if let Some(witness) = self\n",
-            "            let completion_evidence = self\n"
-            "                .services\n"
-            "                .certified_serve_predecessor_completion_evidence(\n"
-            "                    self.executor.remaining_completion_capacity() == 0,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )?;\n"
-            "            if let Some(witness) = self\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let _ = self\n"
-            "                .services\n"
-            "                .drain_exact_serve_runtime_predecessor(\n"
-            "                    &mut self.executor,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )\n"
-            "                .map_err(|error| error.to_string())?;\n"
-            "            let completion_evidence = self\n"
-            "                .services\n"
-            "                .certified_serve_predecessor_completion_evidence(\n"
-            "                    self.executor.remaining_completion_capacity() != 0,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )?;\n",
-            "            let _ = self\n"
-            "                .services\n"
-            "                .drain_exact_serve_runtime_predecessor(\n"
-            "                    &mut self.executor,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )\n"
-            "                .map_err(|error| error.to_string())?;\n"
-            "            let completion_evidence = None;\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "                .ok_or_else(|| \"selected-Serve fixture lost its exact barrier\".to_owned())?;\n"
-            "            let completion_evidence = self\n",
-            "                .ok_or_else(|| \"selected-Serve fixture lost its exact barrier\".to_owned())?;\n"
-            "            let _ = self.services.drain_exact_serve_runtime_predecessor(\n"
-            "                &mut self.executor,\n"
-            "                barrier.scheduler_ordinal(),\n"
-            "            );\n"
-            "            let completion_evidence = self\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let claimed = self\n"
-            "                .services\n"
-            "                .claim_certified_serve_runtime_episode(barrier)?;\n",
-            "            let claimed = true;\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let _ = self\n"
-            "                .services\n"
-            "                .drain_exact_serve_runtime_predecessor(\n"
-            "                    &mut self.executor,\n"
-            "                    barrier.scheduler_ordinal(),\n"
-            "                )\n"
-            "                .map_err(|error| error.to_string())?;\n",
-            "            let _ = Ok::<(), String>(());\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            if predecessor_witness.is_some()\n"
-            "                && self\n"
-            "                    .services\n"
-            "                    .certified_serve_runtime_predecessor_capacity_available(barrier)?\n",
-            "            if predecessor_witness.is_some()\n"
-            "                || self\n"
-            "                    .services\n"
-            "                    .certified_serve_runtime_predecessor_capacity_available(barrier)?\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            ".step(Instant::now(), &mut self.services)",
-            ".step_pacemaker_once(Instant::now(), &mut self.services)",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "            let older_predecessor_remains = predecessor_witness.is_some();\n",
-            "            let older_predecessor_remains = false;\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix",
-            "worker",
-            "method",
-            "service_exact_serve_runtime_prefix",
-            "                .finish_certified_serve_runtime_episode_turn(barrier, older_predecessor_remains)?;\n",
-            "                .finish_certified_serve_runtime_episode_turn(barrier, false)?;\n",
-            "selected-Serve exact runtime prefix must observe before claim, drain the strict completion, service at most one witnessed capacity-gated predecessor, then re-observe and finish",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the passive Fetch alone cannot reopen the completed episode\"),\n",
-            "                self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the passive Fetch alone cannot reopen the completed episode\"),\n",
-            "the integrated late-Fetch regression must first seal a real selected-Serve episode Complete while passive Fetch work remains non-runnable",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            assert!(\n"
-            "                self.service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"complete the initially selected Serve predecessor episode\")\n"
-            "            );\n"
-            "            assert!(\n"
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the passive Fetch alone cannot reopen the completed episode\"),\n"
-            "                \"transport-passive Fetch work is not runnable reducer progress\"\n"
-            "            );\n"
-            "\n"
-            "            assert_eq!(\n"
-            "                self.executor\n"
-            "                    .complete_body_reconstruction(\n"
-            "                        &late.task,\n"
-            "                        late.manifest.clone(),\n"
-            "                        late.body.clone(),\n"
-            "                        &mut self.services,\n"
-            "                    )\n"
-            "                    .expect(\"complete the exact passive body reconstruction\"),\n"
-            "                CompletionDisposition::Accepted\n"
-            "            );\n"
-            "            assert!(\n"
-            "                self.service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the late BodyAvailable successor reopens the Serve episode\")\n"
-            "            );\n",
-            "            assert_eq!(\n"
-            "                self.executor\n"
-            "                    .complete_body_reconstruction(\n"
-            "                        &late.task,\n"
-            "                        late.manifest.clone(),\n"
-            "                        late.body.clone(),\n"
-            "                        &mut self.services,\n"
-            "                    )\n"
-            "                    .expect(\"complete the exact passive body reconstruction\"),\n"
-            "                CompletionDisposition::Accepted\n"
-            "            );\n"
-            "            assert!(\n"
-            "                self.service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the late BodyAvailable successor reopens the Serve episode\")\n"
-            "            );\n"
-            "\n"
-            "            assert!(\n"
-            "                self.service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"complete the initially selected Serve predecessor episode\")\n"
-            "            );\n"
-            "            assert!(\n"
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the passive Fetch alone cannot reopen the completed episode\"),\n"
-            "                \"transport-passive Fetch work is not runnable reducer progress\"\n"
-            "            );\n",
-            "integrated late-Fetch completion must seal Complete before reconstruction, acknowledge Store and Validate in order, retire the owner, drain Serve, and only then hand off producer ownership",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                        late.body.clone(),\n",
-            "                        Vec::new(),\n",
-            "a real accepted BodyAvailable completion must reopen the previously Complete selected-Serve episode",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                store_task.lifecycle_ordinal(),\n"
-            "                fetch_ordinal,\n",
-            "                store_task.lifecycle_ordinal(),\n"
-            "                fetch_ordinal + 1,\n",
-            "the reopened body pipeline must execute Store and publish its tracked completion under the immutable original Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            assert!(\n"
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"an incomplete Store cannot reopen the completed episode\"),\n"
-            "                \"active Store work remains passive until its tracked completion exists\"\n"
-            "            );\n",
-            "",
-            "the reopened body pipeline must execute Store and publish its tracked completion under the immutable original Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                V2IoCompletion::Stored(stored),\n"
-            "                Some(fetch_ordinal),\n",
-            "                V2IoCompletion::Stored(stored),\n"
-            "                None,\n",
-            "the reopened body pipeline must execute Store and publish its tracked completion under the immutable original Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            self.command_rx.complete_work(store_task.id());\n",
-            "",
-            "the reopened body pipeline must execute Store and publish its tracked completion under the immutable original Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                validation_task.lifecycle_ordinal(),\n"
-            "                fetch_ordinal,\n",
-            "                validation_task.lifecycle_ordinal(),\n"
-            "                fetch_ordinal + 1,\n",
-            "Stored must causally re-fanout exactly one Validate command under the same immutable Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            assert!(\n"
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"an incomplete Validate cannot reopen the completed episode\"),\n"
-            "                \"active Validate work remains passive until its tracked completion exists\"\n"
-            "            );\n",
-            "",
-            "Stored must causally re-fanout exactly one Validate command under the same immutable Fetch owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            assert!(matches!(\n"
-            "                &validated,\n"
-            "                BodyValidationCompletion::Rejected { work_id, reason }\n"
-            "                    if *work_id == validation_task.id()\n"
-            "                        && reason == \"deterministic late-passive-Fetch rejection\"\n"
-            "            ));\n",
-            "",
-            "Validate must terminate deterministically through an exact tracked rejection completion rather than opening an unbounded Sign suffix",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            self.command_rx.complete_work(validation_task.id());\n",
-            "",
-            "Validate must terminate deterministically through an exact tracked rejection completion rather than opening an unbounded Sign suffix",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                V2IoCompletion::Validated(validated),\n"
-            "                Some(fetch_ordinal),\n",
-            "                V2IoCompletion::Validated(validated),\n"
-            "                None,\n",
-            "Validate must terminate deterministically through an exact tracked rejection completion rather than opening an unbounded Sign suffix",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                !self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the retired body pipeline leaves no older predecessor\"),\n",
-            "                self\n"
-            "                    .service_exact_serve_runtime_prefix()\n"
-            "                    .expect(\"the retired body pipeline leaves no older predecessor\"),\n",
-            "the ValidationFailed terminal must drain the original owner and leave the selected-Serve predecessor episode Complete again",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                    && request.request_hash() == self.missing_proposal_request_hash\n",
-            "                    && request.request_hash() != self.missing_proposal_request_hash\n",
-            "after the older owner retires, the exact selected Serve must commit and materialize only its authenticated retained request",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            let requester = self.missing_proposal_request.request().requester.clone();\n",
-            "            let producer_episode = self\n"
-            "                .services\n"
-            "                .try_begin_certified_serve_producer_episode()\n"
-            "                .expect(\"inspect producer ownership after exact Serve drain\")\n"
-            "                .expect(\"the exact Serve completion must reopen one producer episode\");\n"
-            "            assert!(\n"
-            "                self.services\n"
-            "                    .try_begin_certified_serve_producer_episode()\n"
-            "                    .is_err(),\n"
-            "                \"one live producer lease must reject a nested ownership claim\"\n"
-            "            );\n"
-            "            drop(producer_episode);\n"
-            "            let requester = self.missing_proposal_request.request().requester.clone();\n",
-            "integrated late-Fetch completion must seal Complete before reconstruction, acknowledge Store and Validate in order, retire the owner, drain Serve, and only then hand off producer ownership",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                .expect(\"the exact Serve completion must reopen one producer episode\");\n",
-            "                ;\n",
-            "final Serve retirement must yield the ordinary producer handoff while its live lease rejects duplicate ownership",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "                    .is_err(),\n"
-            "                \"one live producer lease must reject a nested ownership claim\"\n",
-            "                    .is_ok(),\n"
-            "                \"one live producer lease must reject a nested ownership claim\"\n",
-            "final Serve retirement must yield the ordinary producer handoff while its live lease rejects duplicate ownership",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve",
-            "worker",
-            "method",
-            "assert_late_passive_fetch_completion_reopens_selected_serve",
-            "            drop(producer_episode);\n",
-            "            drop(producer_episode);\n"
-            "            assert!(\n"
-            "                self.services\n"
-            "                    .try_begin_certified_serve_producer_episode()\n"
-            "                    .expect(\"inspect post-drop producer ownership\")\n"
-            "                    .is_none(),\n"
-            "                \"the producer debt must be impossible after the first lease drops\"\n"
-            "            );\n",
-            "integrated late-Fetch producer handoff must make exactly one claim and one nested rejection before dropping the live lease, with no post-drop claim",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_timeout_vote_episode",
-            "worker",
-            "method",
-            "service_timeout_vote_episode",
-            "                    FairV2IngressBarrierBypass::TimeoutVoteEpisode,\n",
-            "                    FairV2IngressBarrierBypass::None,\n",
-            "selected-Serve fixture must use only the reviewed direct TimeoutVote bypass predicate",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_timeout_recovery_prefix",
-            "worker",
-            "method",
-            "service_timeout_recovery_prefix",
-            "                        Some(lifecycle_ordinal),\n",
-            "                        None,\n",
-            "selected-Serve fixture local timeout signature must retain its tracked lifecycle ordinal",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::service_pacemaker",
-            "worker",
-            "method",
-            "service_pacemaker",
-            ".step_pacemaker_once(Instant::now(), &mut self.services)",
-            ".step(Instant::now(), &mut self.services)",
-            "selected-Serve fixture must run exactly one typed pacemaker transition at the live ingress cut",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::entered_view_one",
-            "worker",
-            "method",
-            "entered_view_one",
-            "self.executor.current_tag().view() == 1 && self.services.active_tag.view() == 1",
-            "self.executor.current_tag().view() == 1",
-            "selected-Serve fixture EnterView terminal must agree between reducer and production service",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_complete",
-            "worker",
-            "method",
-            "assert_complete",
-            "            assert_eq!(self.remote_timeout_votes_admitted, 2);\n",
-            "            assert_eq!(self.remote_timeout_votes_admitted, 1);\n",
-            "selected-Serve fixture must retain the Serve and reach exact local plus dual-remote recovery counts",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_complete",
-            "worker",
-            "method",
-            "assert_complete",
-            "                            .sum::<usize>()\n"
-            "                            == 3\n",
-            "                            .sum::<usize>()\n"
-            "                            == 2\n",
-            "selected-Serve fixture must observe an exact three-signer timeout certificate",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::assert_missing_proposal_serve_selected",
-            "worker",
-            "method",
-            "assert_missing_proposal_serve_selected",
-            "            assert_eq!(barrier.request_hash(), self.missing_proposal_request_hash);\n",
-            "            assert_ne!(barrier.request_hash(), self.missing_proposal_request_hash);\n",
-            "selected-Serve fixture must retain the exact missing-proposal request owner",
-        ),
-        (
-            "worker::SelectedServeTimeoutRecoveryFixture::drop",
-            "worker",
-            "drop",
-            "drop",
-            "            drop(self.services.io.take());\n",
-            "            let _ = self.services.io.as_ref();\n",
-            "selected-Serve synchronous fixture teardown must detach its worker endpoints without a synthetic shutdown",
-        ),
-    ),
-)
-def test_selected_serve_liveness_items_survive_individual_digest_refresh(
+def _assert_selected_serve_liveness_item_semantic_mutation(
     tmp_path: Path,
     seal_key: str,
     source_kind: str,
@@ -4352,6 +3450,16 @@ def test_selected_serve_liveness_items_survive_individual_digest_refresh(
     items = selected_items(source)
     assert len(items) == 1
     item = items[0]
+    if source_kind == "worker" and item.source.count(old) == 0:
+        # The reviewed worker fixture moved from a nested inline module into
+        # one include provider, removing exactly one four-space indent level.
+        def extracted_provider_text(value: str) -> str:
+            return "".join(
+                line[4:] if line.startswith("    ") else line
+                for line in value.splitlines(keepends=True)
+            )
+
+        old, new = extracted_provider_text(old), extracted_provider_text(new)
     assert item.source.count(old) == 1, (seal_key, old)
     mutated_item = item.source.replace(old, new, 1)
     assert source.count(item.source) == 1, seal_key
@@ -4376,6 +3484,194 @@ def test_selected_serve_liveness_items_survive_individual_digest_refresh(
         expected_error in error and "exact reviewed token digest" not in error
         for error in errors
     ), errors
+
+
+@pytest.mark.parametrize(
+    ("seal_key", "source_kind", "item_kind", "item_name", "old", "new", "expected_error"),
+    (('runner::CertifiedServeBarrierLivenessAction',
+      'runner',
+      'enum',
+      'CertifiedServeBarrierLivenessAction',
+      '    Pacemaker,\n',
+      '    PacemakerBypass,\n',
+      'selected-Serve liveness action vocabulary must remain closed'),
+     ('runner::closed_certified_serve_predecessor_admission_cannot_veto_pacemaker',
+      'runner_test',
+      'item',
+      'closed_certified_serve_predecessor_admission_cannot_veto_pacemaker',
+      '    service_certified_serve_barrier_pacemaker_turn(false, || {\n'
+      '        calls.set(calls.get().saturating_add(1));\n'
+      '        Ok::<(), ()>(())\n'
+      '    })\n'
+      '    .expect("live certified Serve barrier services one pacemaker turn");\n'
+      '    assert_eq!(\n'
+      '        calls.get(),\n'
+      '        1,\n'
+      '        "a closed predecessor admission cannot veto the live pacemaker"\n'
+      '    );\n',
+      '    service_certified_serve_barrier_pacemaker_turn(true, || {\n'
+      '        calls.set(calls.get().saturating_add(1));\n'
+      '        Ok::<(), ()>(())\n'
+      '    })\n'
+      '    .expect("live certified Serve barrier services one pacemaker turn");\n'
+      '    assert_eq!(\n'
+      '        calls.get(),\n'
+      '        1,\n'
+      '        "a closed predecessor admission cannot veto the live pacemaker"\n'
+      '    );\n',
+      'a closed selected-Serve predecessor admission must retain the bounded pacemaker turn'),
+     ('worker::SelectedServeTimeoutRecoveryMode',
+      'worker',
+      'enum',
+      'SelectedServeTimeoutRecoveryMode',
+      '        LatePassiveFetch,\n',
+      '        LatePassiveFetchBypass,\n',
+      'selected-Serve fixture mode vocabulary must remain closed'),
+     ('worker::SelectedServeLatePassiveFetch',
+      'worker',
+      'struct',
+      'SelectedServeLatePassiveFetch',
+      '        body_store: V2BodyStore,\n',
+      '',
+      'late-passive-Fetch fixture must retain the exact body store, immutable task owner, manifest, '
+      'and body'),
+     ('worker::SelectedServeTimeoutRecoveryFixture',
+      'worker',
+      'struct',
+      'SelectedServeTimeoutRecoveryFixture',
+      '        late_passive_fetch: Option<SelectedServeLatePassiveFetch>,\n',
+      '',
+      'selected-Serve regression must retain every real ingress, runtime, worker, and observation '
+      'owner'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::new',
+      'worker',
+      'method',
+      'new',
+      '            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::TimeoutRecovery)\n',
+      '            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::LatePassiveFetch)\n',
+      'the timeout-recovery fixture constructor must select only its exact closed mode'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::new_late_passive_fetch',
+      'worker',
+      'method',
+      'new_late_passive_fetch',
+      '            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::LatePassiveFetch)\n',
+      '            Self::new_for_mode(SelectedServeTimeoutRecoveryMode::TimeoutRecovery)\n',
+      'the late-passive-Fetch fixture constructor must select only its exact closed mode'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::new_for_mode',
+      'worker',
+      'method',
+      'new_for_mode',
+      '                    .take(2)\n',
+      '                    .take(1)\n',
+      'selected-Serve fixture must enqueue exactly two distinct remote timeout signers'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::service_exact_serve_runtime_prefix',
+      'worker',
+      'method',
+      'service_exact_serve_runtime_prefix',
+      '            let _ = self\n'
+      '                .services\n'
+      '                .drain_exact_serve_runtime_predecessor(\n'
+      '                    &mut self.executor,\n'
+      '                    barrier.scheduler_ordinal(),\n'
+      '                )\n'
+      '                .map_err(|error| error.to_string())?;\n'
+      '            let completion_evidence = self\n'
+      '                .services\n'
+      '                .certified_serve_predecessor_completion_evidence(\n'
+      '                    self.executor.remaining_completion_capacity() != 0,\n'
+      '                    barrier.scheduler_ordinal(),\n'
+      '                )?;\n',
+      '            let _ = self\n'
+      '                .services\n'
+      '                .drain_exact_serve_runtime_predecessor(\n'
+      '                    &mut self.executor,\n'
+      '                    barrier.scheduler_ordinal(),\n'
+      '                )\n'
+      '                .map_err(|error| error.to_string())?;\n'
+      '            let completion_evidence = None;\n',
+      'selected-Serve exact runtime prefix must open one direct-observation admission, drain the '
+      'strict completion, service at most one capacity-gated predecessor, then re-observe and retire '
+      'the move-only guard'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::assert_late_passive_fetch_completion_reopens_selected_serve',
+      'worker',
+      'method',
+      'assert_late_passive_fetch_completion_reopens_selected_serve',
+      '            assert!(matches!(\n'
+      '                &validated,\n'
+      '                BodyValidationCompletion::Rejected { work_id, reason }\n'
+      '                    if *work_id == validation_task.id()\n'
+      '                        && reason == "deterministic late-passive-Fetch rejection"\n'
+      '            ));\n',
+      '',
+      'Validate must terminate deterministically through an exact tracked rejection completion rather '
+      'than opening an unbounded Sign suffix'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::service_timeout_vote_episode',
+      'worker',
+      'method',
+      'service_timeout_vote_episode',
+      '                    FairV2IngressBarrierBypass::TimeoutVoteEpisode,\n',
+      '                    FairV2IngressBarrierBypass::None,\n',
+      'selected-Serve fixture must use only the reviewed direct TimeoutVote bypass predicate'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::service_timeout_recovery_prefix',
+      'worker',
+      'method',
+      'service_timeout_recovery_prefix',
+      '                        Some(lifecycle_ordinal),\n',
+      '                        None,\n',
+      'selected-Serve fixture local timeout signature must retain its tracked lifecycle ordinal'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::service_pacemaker',
+      'worker',
+      'method',
+      'service_pacemaker',
+      '.step_pacemaker_once(Instant::now(), &mut self.services)',
+      '.step(Instant::now(), &mut self.services)',
+      'selected-Serve fixture must run exactly one typed pacemaker transition at the live ingress cut'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::entered_view_one',
+      'worker',
+      'method',
+      'entered_view_one',
+      'self.executor.current_tag().view() == 1 && self.services.active_tag.view() == 1',
+      'self.executor.current_tag().view() == 1',
+      'selected-Serve fixture EnterView terminal must agree between reducer and production service'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::assert_complete',
+      'worker',
+      'method',
+      'assert_complete',
+      '            assert_eq!(self.remote_timeout_votes_admitted, 2);\n',
+      '            assert_eq!(self.remote_timeout_votes_admitted, 1);\n',
+      'selected-Serve fixture must retain the Serve and reach exact local plus dual-remote recovery '
+      'counts'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::assert_missing_proposal_serve_selected',
+      'worker',
+      'method',
+      'assert_missing_proposal_serve_selected',
+      '            assert_eq!(barrier.request_hash(), self.missing_proposal_request_hash);\n',
+      '            assert_ne!(barrier.request_hash(), self.missing_proposal_request_hash);\n',
+      'selected-Serve fixture must retain the exact missing-proposal request owner'),
+     ('worker::SelectedServeTimeoutRecoveryFixture::drop',
+      'worker',
+      'drop',
+      'drop',
+      '            drop(self.services.io.take());\n',
+      '            let _ = self.services.io.as_ref();\n',
+      'selected-Serve synchronous fixture teardown must detach its worker endpoints without a '
+      'synthetic shutdown')),
+)
+def test_selected_serve_liveness_items_survive_individual_digest_refresh(
+    tmp_path: Path,
+    seal_key: str,
+    source_kind: str,
+    item_kind: str,
+    item_name: str,
+    old: str,
+    new: str,
+    expected_error: str,
+) -> None:
+    """Each current sealed selected-Serve item retains one semantic mutation."""
+
+    _assert_selected_serve_liveness_item_semantic_mutation(
+        tmp_path, seal_key, source_kind, item_kind, item_name, old, new, expected_error
+    )
 
 def test_selected_serve_timeout_owner_freeze_must_precede_serve_ingress_after_digest_refresh(
     tmp_path: Path,

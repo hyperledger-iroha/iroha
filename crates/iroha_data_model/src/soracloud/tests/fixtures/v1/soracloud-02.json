@@ -1,0 +1,26 @@
+{
+          "schema_version": 1,
+          "guest_os": "DebianSlim",
+          "guest_images": {
+            "x86_64": {
+              "kernel_image_path": "/inrou/x86_64/vmlinux",
+              "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
+              "initrd_image_path": null,
+              "published_artifact": {
+                "manifest_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "content_cid": "__X86_CONTENT_CID__",
+                "manifest_id_hex": null
+              }
+            },
+            "aarch64": {
+              "kernel_image_path": "/inrou/aarch64/vmlinux",
+              "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
+              "initrd_image_path": null,
+              "published_artifact": {
+                "manifest_digest_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "content_cid": "__AARCH64_CONTENT_CID__",
+                "manifest_id_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
+            }
+          },
+          "ssh_authorized_keys": ["ssh-ed25519 AAAA real"]

@@ -952,6 +952,45 @@ mod tests {
         (delivery, retained)
     }
 
+    fn retained_charge_rent(
+        account: &ReserveProviderAccountV1,
+        context: &ReserveTransactionContextV1,
+    ) -> (
+        ReserveTransactionPendingV1,
+        ReserveTransactionReconciliationV1,
+    ) {
+        retained_delivery(
+            ReserveOperationV1::ChargeRent(ChargeSorafsReserveRent::new(
+                account.terms.provider_id,
+                account.revision,
+                1,
+                context.policy_record.policy_digest,
+            )),
+            context,
+        )
+    }
+
+    fn projected_provider(context: &ReserveTransactionContextV1) -> &ReserveProviderAccountV1 {
+        let ReserveTransactionProjectionV1::Provider { account } = &context.projection else {
+            unreachable!()
+        };
+        account
+    }
+
+    fn rotate_snapshot_policy(
+        snapshot: &mut ReserveFinalizedSnapshotV1,
+        operations: &KeyPair,
+        decision: &KeyPair,
+        retained: &ReserveTransactionReconciliationV1,
+    ) {
+        snapshot.policy_record = Some(policy_record(
+            operations,
+            decision,
+            2,
+            Some(retained.policy_record.policy_digest),
+        ));
+    }
+
     fn snapshot_from_retained(
         delivery: &ReserveTransactionPendingV1,
         retained: &ReserveTransactionReconciliationV1,
@@ -985,6 +1024,20 @@ mod tests {
         snapshot
     }
 
+    fn plan_delivery_action(
+        delivery: &ReserveTransactionPendingV1,
+        envelope: ReserveEnvelopeReconciliationV1,
+        semantics: ReserveSemanticReconciliationV1,
+    ) -> ReserveWorkerActionV1 {
+        plan_reserve_worker_action(
+            &ChainId::from(CHAIN),
+            Some(&delivery.authority),
+            delivery,
+            envelope,
+            semantics,
+        )
+    }
+
     #[test]
     fn all_nine_native_operations_are_ready_only_on_the_exact_finalized_projection() {
         let operations = key(0x31);
@@ -995,13 +1048,7 @@ mod tests {
         let provider_projection = provider_context(&operations, &decision, &provider);
         let movement_projection = movement_context(&operations, &decision, &provider);
         let appeal_projection = appeal_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider {
-            account: provider_account,
-        } = &provider_projection.projection
-        else {
-            unreachable!()
-        };
-        let provider_account = provider_account.clone();
+        let provider_account = projected_provider(&provider_projection).clone();
         let ReserveTransactionProjectionV1::MovementDecision { movement, .. } =
             &movement_projection.projection
         else {
@@ -1128,16 +1175,8 @@ mod tests {
         let decision = key(0x39);
         let provider = key(0x3A);
         let context = provider_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider { account } = &context.projection else {
-            unreachable!()
-        };
-        let original = ReserveOperationV1::ChargeRent(ChargeSorafsReserveRent::new(
-            account.terms.provider_id,
-            account.revision,
-            1,
-            context.policy_record.policy_digest,
-        ));
-        let (delivery, retained) = retained_delivery(original, &context);
+        let account = projected_provider(&context);
+        let (delivery, retained) = retained_charge_rent(account, &context);
         let snapshot = snapshot_from_retained(&delivery, &retained, context.finalized_cursor);
         let mut substituted = retained;
         substituted.request.operation =
@@ -1161,19 +1200,8 @@ mod tests {
         let decision = key(0x42);
         let provider = key(0x43);
         let context = provider_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider {
-            account: provider_account,
-        } = &context.projection
-        else {
-            unreachable!()
-        };
-        let operation = ReserveOperationV1::ChargeRent(ChargeSorafsReserveRent::new(
-            provider_account.terms.provider_id,
-            provider_account.revision,
-            1,
-            context.policy_record.policy_digest,
-        ));
-        let (delivery, retained) = retained_delivery(operation, &context);
+        let provider_account = projected_provider(&context);
+        let (delivery, retained) = retained_charge_rent(provider_account, &context);
         let advanced = cursor(12, 0x12);
         let mut snapshot = snapshot_from_retained(&delivery, &retained, advanced);
         snapshot.baseline_block_hash = Some([0xEE; 32]);
@@ -1187,12 +1215,7 @@ mod tests {
             ReserveSemanticReconciliationV1::Deferred,
         );
         snapshot.baseline_block_hash = Some(delivery.baseline_finalized_block_hash);
-        snapshot.policy_record = Some(policy_record(
-            &operations,
-            &decision,
-            2,
-            Some(retained.policy_record.policy_digest),
-        ));
+        rotate_snapshot_policy(&mut snapshot, &operations, &decision, &retained);
         assert_eq!(
             reconcile_reserve_semantics(&ChainId::from(CHAIN), &delivery, &retained, &snapshot,),
             ReserveSemanticReconciliationV1::Conflict(advanced),
@@ -1214,9 +1237,7 @@ mod tests {
         let decision = key(0x52);
         let provider = key(0x53);
         let context = provider_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider { account } = &context.projection else {
-            unreachable!()
-        };
+        let account = projected_provider(&context);
         let request = ReserveOperationV1::RequestMovement(RequestSorafsReserveMovement::new(
             [0x91; 32],
             account.terms.provider_id,
@@ -1244,12 +1265,7 @@ mod tests {
             decided_at_unix: None,
             rationale: None,
         });
-        snapshot.policy_record = Some(policy_record(
-            &operations,
-            &decision,
-            2,
-            Some(retained.policy_record.policy_digest),
-        ));
+        rotate_snapshot_policy(&mut snapshot, &operations, &decision, &retained);
         assert_eq!(
             reconcile_reserve_semantics(&ChainId::from(CHAIN), &delivery, &retained, &snapshot,),
             ReserveSemanticReconciliationV1::Finalized(cursor(12, 0x12)),
@@ -1283,12 +1299,7 @@ mod tests {
             decided_at_unix: None,
             rationale: None,
         });
-        snapshot.policy_record = Some(policy_record(
-            &operations,
-            &decision,
-            2,
-            Some(retained.policy_record.policy_digest),
-        ));
+        rotate_snapshot_policy(&mut snapshot, &operations, &decision, &retained);
         assert_eq!(
             reconcile_reserve_semantics(&ChainId::from(CHAIN), &delivery, &retained, &snapshot,),
             ReserveSemanticReconciliationV1::Finalized(cursor(12, 0x12)),
@@ -1301,16 +1312,8 @@ mod tests {
         let decision = key(0x62);
         let provider = key(0x63);
         let context = provider_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider { account } = &context.projection else {
-            unreachable!()
-        };
-        let operation = ReserveOperationV1::ChargeRent(ChargeSorafsReserveRent::new(
-            account.terms.provider_id,
-            account.revision,
-            1,
-            context.policy_record.policy_digest,
-        ));
-        let (mut delivery, _) = retained_delivery(operation, &context);
+        let account = projected_provider(&context);
+        let (mut delivery, _) = retained_charge_rent(account, &context);
         let signed_transaction_bytes = vec![1, 2, 3];
         let transaction_digest = *blake3::hash(&signed_transaction_bytes).as_bytes();
         delivery.state = ReserveTransactionDeliveryStateV1::Submitted;
@@ -1319,9 +1322,7 @@ mod tests {
         delivery.signed_transaction_bytes = Some(signed_transaction_bytes);
         let applied = cursor(12, 0x12);
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Applied {
                     transaction_digest,
@@ -1332,9 +1333,7 @@ mod tests {
             ReserveWorkerActionV1::Defer(ReserveWorkerDeferReasonV1::InvalidDurableState),
         );
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Applied {
                     transaction_digest,
@@ -1348,9 +1347,7 @@ mod tests {
             },
         );
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Applied {
                     transaction_digest: [0xA1; 32],
@@ -1363,9 +1360,7 @@ mod tests {
         );
         delivery.state = ReserveTransactionDeliveryStateV1::Ambiguous;
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Pending {
                     transaction_digest,
@@ -1376,9 +1371,7 @@ mod tests {
             ReserveWorkerActionV1::AdoptExactPending,
         );
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Unavailable,
                 ReserveSemanticReconciliationV1::Conflict(applied),
@@ -1387,9 +1380,7 @@ mod tests {
         );
         delivery.state = ReserveTransactionDeliveryStateV1::Signed;
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Absent {
                     transaction_digest,
@@ -1400,9 +1391,7 @@ mod tests {
             ReserveWorkerActionV1::SubmitSignedBytes,
         );
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Absent {
                     transaction_digest,
@@ -1414,9 +1403,7 @@ mod tests {
         );
         delivery.state = ReserveTransactionDeliveryStateV1::Submitted;
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Absent {
                     transaction_digest,
@@ -1429,9 +1416,7 @@ mod tests {
             },
         );
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::Rejected {
                     transaction_digest,
@@ -1447,9 +1432,7 @@ mod tests {
         let mut corrupted = delivery;
         corrupted.signed_transaction_bytes = Some(vec![9, 9, 9]);
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&corrupted.authority),
+            plan_delivery_action(
                 &corrupted,
                 ReserveEnvelopeReconciliationV1::Applied {
                     transaction_digest,
@@ -1468,23 +1451,10 @@ mod tests {
         let decision = key(0x72);
         let provider = key(0x73);
         let context = provider_context(&operations, &decision, &provider);
-        let ReserveTransactionProjectionV1::Provider {
-            account: provider_account,
-        } = &context.projection
-        else {
-            unreachable!()
-        };
-        let operation = ReserveOperationV1::ChargeRent(ChargeSorafsReserveRent::new(
-            provider_account.terms.provider_id,
-            provider_account.revision,
-            1,
-            context.policy_record.policy_digest,
-        ));
-        let (delivery, _) = retained_delivery(operation, &context);
+        let provider_account = projected_provider(&context);
+        let (delivery, _) = retained_charge_rent(provider_account, &context);
         assert_eq!(
-            plan_reserve_worker_action(
-                &ChainId::from(CHAIN),
-                Some(&delivery.authority),
+            plan_delivery_action(
                 &delivery,
                 ReserveEnvelopeReconciliationV1::NotSigned,
                 ReserveSemanticReconciliationV1::Ready(context.finalized_cursor),

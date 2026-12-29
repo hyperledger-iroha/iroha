@@ -23,6 +23,7 @@ use tower::ServiceExt as _;
 const FIXTURE_BACKEND: &str = "halo2/ipa";
 const FIXTURE_CIRCUIT_ID: &str = "tiny-add-public";
 const FIXTURE_ENVELOPE_CIRCUIT_ID: &str = "halo2/ipa:tiny-add-public";
+type ReportQuery = iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>;
 
 fn ensure_quota_config() {
     static INIT: Once = Once::new();
@@ -119,87 +120,167 @@ async fn created_attachment_id(resp: axum::response::Response) -> String {
     meta.get("id").and_then(|v| v.as_str()).unwrap().to_string()
 }
 
+fn configured_test_data_dir() -> iroha_torii::test_utils::TestDataDirGuard {
+    let guard = iroha_torii::test_utils::TestDataDirGuard::new();
+    ensure_quota_config();
+    guard
+}
+
+async fn list_reports(query: ReportQuery) -> axum::response::Response {
+    iroha_torii::zk_prover::handle_list_reports(query)
+        .await
+        .into_response()
+}
+
+async fn count_reports(query: ReportQuery) -> axum::response::Response {
+    iroha_torii::zk_prover::handle_count_reports(query)
+        .await
+        .into_response()
+}
+
+async fn delete_reports(query: ReportQuery) -> axum::response::Response {
+    iroha_torii::zk_prover::handle_delete_reports(query)
+        .await
+        .into_response()
+}
+
+async fn get_report(id: axum::extract::Path<String>) -> axum::response::Response {
+    iroha_torii::zk_prover::handle_get_report(id)
+        .await
+        .into_response()
+}
+
+async fn delete_report(id: axum::extract::Path<String>) -> axum::response::Response {
+    iroha_torii::zk_prover::handle_delete_report(id)
+        .await
+        .into_response()
+}
+
+fn reports_list_router() -> Router {
+    Router::new().route("/v1/zk/prover/reports", get(list_reports))
+}
+
+fn reports_list_item_router() -> Router {
+    reports_list_router().route("/v1/zk/prover/reports/{id}", get(get_report))
+}
+
+fn reports_mutable_item_router() -> Router {
+    reports_list_item_router().route("/v1/zk/prover/reports/{id}", delete(delete_report))
+}
+
+fn reports_bulk_delete_router() -> Router {
+    reports_list_router().route("/v1/zk/prover/reports", delete(delete_reports))
+}
+
+fn reports_bulk_delete_count_router() -> Router {
+    reports_bulk_delete_router().route("/v1/zk/prover/reports/count", get(count_reports))
+}
+
+fn reports_list_count_router() -> Router {
+    reports_list_router().route("/v1/zk/prover/reports/count", get(count_reports))
+}
+
+async fn submit_attachment(
+    content_type: &'static str,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(content_type),
+    );
+    iroha_torii::zk_attachments::handle_post_attachment(
+        AttachmentTenant::anonymous(),
+        headers,
+        body,
+    )
+    .await
+    .into_response()
+}
+
+async fn submit_attachment_id(content_type: &'static str, body: axum::body::Bytes) -> String {
+    created_attachment_id(submit_attachment(content_type, body).await).await
+}
+
+fn zk1_attachment_body(entries: &[(&[u8; 4], u32, &[u8])]) -> Vec<u8> {
+    let mut body = b"ZK1\0".to_vec();
+    for (tag, declared_len, payload) in entries {
+        body.extend_from_slice(*tag);
+        body.extend_from_slice(&declared_len.to_le_bytes());
+        body.extend_from_slice(payload);
+    }
+    body
+}
+
+async fn send_request(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    expected_status: axum::http::StatusCode,
+) -> axum::response::Response {
+    let request = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), expected_status);
+    response
+}
+
+async fn collect_response_bytes(response: axum::response::Response) -> axum::body::Bytes {
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
+async fn fetch_report_list(app: &Router, uri: &str) -> Vec<norito::json::Value> {
+    let response = send_request(app, "GET", uri, axum::http::StatusCode::OK).await;
+    norito::json::from_slice(&collect_response_bytes(response).await).unwrap()
+}
+
+async fn fetch_report_value(app: &Router, uri: &str) -> norito::json::Value {
+    let response = send_request(app, "GET", uri, axum::http::StatusCode::OK).await;
+    norito::json::from_slice(&collect_response_bytes(response).await).unwrap()
+}
+
+async fn fetch_report_ids(app: &Router, uri: &str) -> Vec<String> {
+    let response = send_request(app, "GET", uri, axum::http::StatusCode::OK).await;
+    norito::json::from_slice(&collect_response_bytes(response).await).unwrap()
+}
+
+async fn assert_rejected_query_contains(app: &Router, method: &str, uri: &str, expected: &str) {
+    let response = send_request(app, method, uri, http::StatusCode::BAD_REQUEST).await;
+    let body = collect_response_bytes(response).await;
+    assert!(std::str::from_utf8(&body).unwrap().contains(expected));
+}
+
 #[tokio::test]
 async fn prover_reports_list_get_delete() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let _data_dir = configured_test_data_dir();
     // Build a minimal router wiring prover endpoints
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            get(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_get_report(id).await
-            }),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            delete(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_delete_report(id).await
-            }),
-        );
+    let app = reports_mutable_item_router();
 
     // Create an attachment
     iroha_torii::zk_attachments::init_persistence();
-    let body = fixture_attachment_bytes();
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-norito"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
-        axum::body::Bytes::from(body),
+    let id = submit_attachment_id(
+        "application/x-norito",
+        axum::body::Bytes::from(fixture_attachment_bytes()),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Trigger scan once
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 1);
 
     // List reports
-    let req_list = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_list = app.clone().oneshot(req_list).await.unwrap();
-    assert_eq!(resp_list.status(), http::StatusCode::OK);
-    let list_bytes = resp_list.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&list_bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports").await;
     assert!(
         arr.iter()
             .any(|m| m.get("id").and_then(|v| v.as_str()) == Some(&id))
     );
 
     // Get specific report
-    let req_get = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get = app.clone().oneshot(req_get).await.unwrap();
-    assert_eq!(resp_get.status(), http::StatusCode::OK);
-    let bytes = resp_get.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(&app, &format!("/v1/zk/prover/reports/{id}")).await;
     assert_eq!(
         v.get("ok").and_then(norito::json::Value::as_bool),
         Some(true)
@@ -208,87 +289,45 @@ async fn prover_reports_list_get_delete() {
     assert!(v.get("proof_hash").and_then(|x| x.as_str()).is_some());
 
     // Delete the report
-    let req_del = http::Request::builder()
-        .method("DELETE")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_del = app.clone().oneshot(req_del).await.unwrap();
-    assert_eq!(resp_del.status(), http::StatusCode::NO_CONTENT);
+    send_request(
+        &app,
+        "DELETE",
+        &format!("/v1/zk/prover/reports/{id}"),
+        http::StatusCode::NO_CONTENT,
+    )
+    .await;
 
     // Getting it again should 404
-    let req_get2 = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get2 = app.clone().oneshot(req_get2).await.unwrap();
-    assert_eq!(resp_get2.status(), http::StatusCode::NOT_FOUND);
+    send_request(
+        &app,
+        "GET",
+        &format!("/v1/zk/prover/reports/{id}"),
+        http::StatusCode::NOT_FOUND,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn prover_reports_zk1_tags_present_for_norito() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let _data_dir = configured_test_data_dir();
     // Build a minimal router wiring prover endpoints
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            get(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_get_report(id).await
-            }),
-        );
+    let app = reports_list_item_router();
 
     // Create a ZK1 attachment with minimal envelope and one TLV: PROF (0 bytes)
     iroha_torii::zk_attachments::init_persistence();
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
-        axum::body::Bytes::from(body),
+    let id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Trigger scan once
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 1);
 
     // List reports and assert zk1_tags present with ["PROF"]
-    let req_list = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_list = app.clone().oneshot(req_list).await.unwrap();
-    assert_eq!(resp_list.status(), http::StatusCode::OK);
-    let list_bytes = resp_list.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&list_bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports").await;
     let rec = arr
         .iter()
         .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(&id))
@@ -305,15 +344,7 @@ async fn prover_reports_zk1_tags_present_for_norito() {
     assert_eq!(tags.unwrap(), vec![norito::json::Value::from("PROF")]);
 
     // Get specific report and assert zk1_tags again
-    let req_get = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get = app.clone().oneshot(req_get).await.unwrap();
-    assert_eq!(resp_get.status(), http::StatusCode::OK);
-    let bytes = resp_get.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(&app, &format!("/v1/zk/prover/reports/{id}")).await;
     assert_eq!(
         v.get("ok").and_then(norito::json::Value::as_bool),
         Some(false)
@@ -326,71 +357,28 @@ async fn prover_reports_zk1_tags_present_for_norito() {
 #[tokio::test]
 async fn prover_reports_zk1_tags_order_prof_ipak() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let _data_dir = configured_test_data_dir();
     // Build a minimal router wiring prover endpoints
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            get(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_get_report(id).await
-            }),
-        );
+    let app = reports_list_item_router();
 
     // Create a ZK1 attachment with envelope containing two TLVs: PROF (0), IPAK (4 -> k=5)
     iroha_torii::zk_attachments::init_persistence();
-    let mut body = b"ZK1\0".to_vec();
-    // PROF TLV
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    // IPAK TLV
-    body.extend_from_slice(b"IPAK");
-    body.extend_from_slice(&4u32.to_le_bytes());
-    body.extend_from_slice(&5u32.to_le_bytes());
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
-        axum::body::Bytes::from(body),
+    let five = 5u32.to_le_bytes();
+    let id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[
+            (b"PROF", 0u32, &[]),
+            (b"IPAK", 4u32, &five),
+        ])),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Trigger scan once
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 1);
 
     // List and check exact order
-    let req_list = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_list = app.clone().oneshot(req_list).await.unwrap();
-    assert_eq!(resp_list.status(), http::StatusCode::OK);
-    let list_bytes = resp_list.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&list_bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports").await;
     let rec = arr
         .iter()
         .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(&id))
@@ -412,15 +400,7 @@ async fn prover_reports_zk1_tags_order_prof_ipak() {
     );
 
     // Get and check order again
-    let req_get = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get = app.clone().oneshot(req_get).await.unwrap();
-    assert_eq!(resp_get.status(), http::StatusCode::OK);
-    let bytes = resp_get.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(&app, &format!("/v1/zk/prover/reports/{id}")).await;
     assert_eq!(
         v.get("ok").and_then(norito::json::Value::as_bool),
         Some(false)
@@ -440,67 +420,25 @@ async fn prover_reports_zk1_tags_order_prof_ipak() {
 #[allow(clippy::items_after_statements)]
 async fn prover_reports_error_for_truncated_tlv() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let _data_dir = configured_test_data_dir();
     // Build a minimal router wiring prover endpoints
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            get(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_get_report(id).await
-            }),
-        );
+    let app = reports_list_item_router();
 
     // Create a ZK1 attachment with truncated TLV payload
     iroha_torii::zk_attachments::init_persistence();
-    let mut body = b"ZK1\0".to_vec();
     // TLV header present: PROF + len=10, but payload missing
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&10u32.to_le_bytes());
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
-        axum::body::Bytes::from(body),
+    let id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 10u32, &[])])),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Scan once
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 1);
 
     // List and assert error present and ok=false
-    let req_list = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_list = app.clone().oneshot(req_list).await.unwrap();
-    assert_eq!(resp_list.status(), http::StatusCode::OK);
-    let list_bytes = resp_list.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&list_bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports").await;
     let rec = arr
         .iter()
         .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(&id))
@@ -515,15 +453,7 @@ async fn prover_reports_error_for_truncated_tlv() {
     assert!(rec.get("zk1_tags").is_none(), "tags not present on error");
 
     // Get and assert error again
-    let req_get = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get = app.clone().oneshot(req_get).await.unwrap();
-    assert_eq!(resp_get.status(), http::StatusCode::OK);
-    let bytes = resp_get.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(&app, &format!("/v1/zk/prover/reports/{id}")).await;
     assert_eq!(
         v.get("ok").and_then(norito::json::Value::as_bool),
         Some(false)
@@ -532,30 +462,14 @@ async fn prover_reports_error_for_truncated_tlv() {
     assert!(err2.contains("truncated TLV"));
 
     // Query errors_only filter should include this report
-    let req_errs = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?errors_only=true")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_errs = app.clone().oneshot(req_errs).await.unwrap();
-    assert_eq!(resp_errs.status(), http::StatusCode::OK);
-    let bytes = resp_errs.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports?errors_only=true").await;
     assert!(
         arr.iter()
             .any(|m| m.get("id").and_then(|x| x.as_str()) == Some(&id))
     );
 
     // messages_only projection returns array of { id, error }
-    let req_msgs = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?messages_only=true")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_msgs = app.clone().oneshot(req_msgs).await.unwrap();
-    assert_eq!(resp_msgs.status(), http::StatusCode::OK);
-    let bytes = resp_msgs.into_body().collect().await.unwrap().to_bytes();
-    let msgs: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let msgs = fetch_report_list(&app, "/v1/zk/prover/reports?messages_only=true").await;
     assert!(
         msgs.iter()
             .any(|m| m.get("id").and_then(|x| x.as_str()) == Some(&id))
@@ -571,83 +485,22 @@ async fn prover_reports_error_for_truncated_tlv() {
 
 #[tokio::test]
 async fn prover_reports_invalid_query_id_is_rejected() {
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports",
-            delete(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_delete_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/count",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_count_reports(q).await
-                },
-            ),
-        );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_bulk_delete_count_router();
 
     for (method, uri) in [
         ("GET", "/v1/zk/prover/reports?id=bad"),
         ("GET", "/v1/zk/prover/reports/count?id=bad"),
         ("DELETE", "/v1/zk/prover/reports?id=bad"),
     ] {
-        let req = http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("invalid report id"));
+        assert_rejected_query_contains(&app, method, uri, "invalid report id").await;
     }
 }
 
 #[tokio::test]
 async fn prover_reports_invalid_tag_filter_is_rejected() {
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports",
-            delete(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_delete_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/count",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_count_reports(q).await
-                },
-            ),
-        );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_bulk_delete_count_router();
 
     for (method, uri) in [
         ("GET", "/v1/zk/prover/reports?has_tag=ABCDE"),
@@ -657,84 +510,35 @@ async fn prover_reports_invalid_tag_filter_is_rejected() {
             "/v1/zk/prover/reports?has_tag=%C3%A9%C3%A9%C3%A9%C3%A9",
         ),
     ] {
-        let req = http::Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("invalid ZK1 tag filter"));
+        assert_rejected_query_contains(&app, method, uri, "invalid ZK1 tag filter").await;
     }
 }
 
 #[tokio::test]
 async fn prover_reports_ok_and_failed_filters_together_return_all_reports() {
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new().route(
-        "/v1/zk/prover/reports",
-        get(
-            |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                iroha_torii::zk_prover::handle_list_reports(q).await
-            },
-        ),
-    );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_list_router();
 
     iroha_torii::zk_attachments::init_persistence();
-    let headers_norito = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-norito"),
-        );
-        h
-    };
-    let headers_zk1 = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-
-    let proof_resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_norito,
+    let _proof_id = submit_attachment_id(
+        "application/x-norito",
         axum::body::Bytes::from(fixture_attachment_bytes()),
     )
-    .await
-    .into_response();
-    let _proof_id = created_attachment_id(proof_resp).await;
-
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let zk1_resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1,
-        axum::body::Bytes::from(body),
+    .await;
+    let _zk1_id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
-    let _zk1_id = created_attachment_id(zk1_resp).await;
+    .await;
 
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 2);
 
-    let req = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?ok_only=true&failed_only=true&order=asc")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(
+        &app,
+        "/v1/zk/prover/reports?ok_only=true&failed_only=true&order=asc",
+    )
+    .await;
     assert_eq!(arr.len(), 2);
     assert!(arr.iter().any(|report| {
         report.get("ok").and_then(norito::json::Value::as_bool) == Some(true)
@@ -750,51 +554,20 @@ async fn prover_reports_ok_and_failed_filters_together_return_all_reports() {
 async fn prover_reports_latest_messages_only_ignores_order_offset_and_limit() {
     use std::time::Duration;
 
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new().route(
-        "/v1/zk/prover/reports",
-        get(
-            |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                iroha_torii::zk_prover::handle_list_reports(q).await
-            },
-        ),
-    );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_list_router();
 
     iroha_torii::zk_attachments::init_persistence();
-    let headers_zk1 = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-
-    let mut unsupported_body = b"ZK1\0".to_vec();
-    unsupported_body.extend_from_slice(b"PROF");
-    unsupported_body.extend_from_slice(&0u32.to_le_bytes());
-    let first_resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1.clone(),
-        axum::body::Bytes::from(unsupported_body),
+    let first_id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
-    let first_id = created_attachment_id(first_resp).await;
-
-    let mut truncated_body = b"ZK1\0".to_vec();
-    truncated_body.extend_from_slice(b"PROF");
-    truncated_body.extend_from_slice(&10u32.to_le_bytes());
-    let second_resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1,
-        axum::body::Bytes::from(truncated_body),
+    .await;
+    let second_id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 10u32, &[])])),
     )
-    .await
-    .into_response();
-    let second_id = created_attachment_id(second_resp).await;
+    .await;
 
     let first = iroha_torii::zk_prover::process_attachment_once(&first_id).expect("first report");
     std::thread::sleep(Duration::from_millis(2));
@@ -802,15 +575,11 @@ async fn prover_reports_latest_messages_only_ignores_order_offset_and_limit() {
         iroha_torii::zk_prover::process_attachment_once(&second_id).expect("second report");
     assert!(first.processed_ms <= second.processed_ms);
 
-    let req = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?messages_only=true&latest=true&order=asc&offset=1&limit=1")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(
+        &app,
+        "/v1/zk/prover/reports?messages_only=true&latest=true&order=asc&offset=1&limit=1",
+    )
+    .await;
     assert_eq!(arr.len(), 1);
     assert_eq!(
         arr[0].get("id").and_then(|x| x.as_str()),
@@ -823,71 +592,34 @@ async fn prover_reports_latest_messages_only_ignores_order_offset_and_limit() {
 #[tokio::test]
 async fn prover_reports_server_side_filters() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new().route(
-        "/v1/zk/prover/reports",
-        get(
-            |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                iroha_torii::zk_prover::handle_list_reports(q).await
-            },
-        ),
-    );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_list_router();
 
     // Create two attachments: proof (ok) and ZK1 (unsupported but tagged)
     iroha_torii::zk_attachments::init_persistence();
-    let headers_norito = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-norito"),
-        );
-        h
-    };
-    let headers_zk1 = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let proof_body = fixture_attachment_bytes();
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_norito.clone(),
-        axum::body::Bytes::from(proof_body),
+    let response = submit_attachment(
+        "application/x-norito",
+        axum::body::Bytes::from(fixture_attachment_bytes()),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
     // ZK1 with PROF
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let resp2 = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1,
-        axum::body::Bytes::from(body),
+    let response = submit_attachment(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
-    assert_eq!(resp2.status(), axum::http::StatusCode::CREATED);
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
 
     // Scan
     let _ = iroha_torii::zk_prover::scan_once();
 
     // Filter: content_type application/x-zk1 and has_tag=PROF
-    let req = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?content_type=application/x-zk1&has_tag=PROF")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(
+        &app,
+        "/v1/zk/prover/reports?content_type=application/x-zk1&has_tag=PROF",
+    )
+    .await;
     assert_eq!(arr.len(), 1, "should return only the ZK1 report");
     let ct = arr[0]
         .get("content_type")
@@ -896,15 +628,11 @@ async fn prover_reports_server_side_filters() {
     assert!(ct.contains("application/x-zk1"));
 
     // Filter ids_only
-    let req_ids = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports?content_type=application/x-zk1&ids_only=true")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_ids = app.clone().oneshot(req_ids).await.unwrap();
-    assert_eq!(resp_ids.status(), http::StatusCode::OK);
-    let bytes = resp_ids.into_body().collect().await.unwrap().to_bytes();
-    let ids: Vec<String> = norito::json::from_slice(&bytes).unwrap();
+    let ids = fetch_report_ids(
+        &app,
+        "/v1/zk/prover/reports?content_type=application/x-zk1&ids_only=true",
+    )
+    .await;
     assert!(!ids.is_empty());
 }
 
@@ -914,64 +642,15 @@ async fn prover_reports_server_side_filters() {
 async fn prover_reports_server_side_paging_limit_since() {
     use std::time::Duration;
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new().route(
-        "/v1/zk/prover/reports",
-        get(
-            |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                iroha_torii::zk_prover::handle_list_reports(q).await
-            },
-        ),
-    );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_list_router();
 
     // Create three attachments and process in order with delays to ensure increasing processed_ms
     iroha_torii::zk_attachments::init_persistence();
     let mk_json = |s: &str| axum::body::Bytes::from(format!("{{\"v\":\"{s}\"}}"));
-    let headers_json = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        h
-    };
-    let post = |b: axum::body::Bytes| async {
-        iroha_torii::zk_attachments::handle_post_attachment(
-            AttachmentTenant::anonymous(),
-            headers_json.clone(),
-            b,
-        )
-        .await
-        .into_response()
-    };
-    let r1 = post(mk_json("a")).await;
-    assert_eq!(r1.status(), axum::http::StatusCode::CREATED);
-    let (_p1, b1) = r1.into_parts();
-    let id1: String = {
-        let bytes = b1.collect().await.unwrap().to_bytes();
-        let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-        v.get("id").and_then(|x| x.as_str()).unwrap().to_string()
-    };
-
-    let r2 = post(mk_json("b")).await;
-    assert_eq!(r2.status(), axum::http::StatusCode::CREATED);
-    let (_p2, b2) = r2.into_parts();
-    let id2: String = {
-        let bytes = b2.collect().await.unwrap().to_bytes();
-        let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-        v.get("id").and_then(|x| x.as_str()).unwrap().to_string()
-    };
-
-    let r3 = post(mk_json("c")).await;
-    assert_eq!(r3.status(), axum::http::StatusCode::CREATED);
-    let (_p3, b3) = r3.into_parts();
-    let id3: String = {
-        let bytes = b3.collect().await.unwrap().to_bytes();
-        let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-        v.get("id").and_then(|x| x.as_str()).unwrap().to_string()
-    };
+    let id1 = submit_attachment_id("application/json", mk_json("a")).await;
+    let id2 = submit_attachment_id("application/json", mk_json("b")).await;
+    let id3 = submit_attachment_id("application/json", mk_json("c")).await;
 
     // Process in order with sleep to ensure processed_ms increases
     let rep1 = iroha_torii::zk_prover::process_attachment_once(&id1).expect("rep1");
@@ -987,15 +666,7 @@ async fn prover_reports_server_side_paging_limit_since() {
         "/v1/zk/prover/reports?since_ms={}&limit=1",
         rep1.processed_ms + 1
     );
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, &uri).await;
     assert_eq!(arr.len(), 1);
     let got_id = arr[0].get("id").and_then(|x| x.as_str());
     assert_eq!(got_id, Some(id2.as_str()));
@@ -1005,45 +676,21 @@ async fn prover_reports_server_side_paging_limit_since() {
         "/v1/zk/prover/reports?since_ms={}&limit=10",
         rep2.processed_ms + 1
     );
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, &uri).await;
     assert_eq!(arr.len(), 1);
     let got_id = arr[0].get("id").and_then(|x| x.as_str());
     assert_eq!(got_id, Some(id3.as_str()));
 
     // Order desc, limit=1 should return latest (rep3)
     let uri = "/v1/zk/prover/reports?order=desc&limit=1";
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, uri).await;
     assert_eq!(arr.len(), 1);
     let got_id = arr[0].get("id").and_then(|x| x.as_str());
     assert_eq!(got_id, Some(id3.as_str()));
 
     // latest=true should also return rep3
     let uri = "/v1/zk/prover/reports?latest=true";
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, uri).await;
     assert_eq!(arr.len(), 1);
     let got_id = arr[0].get("id").and_then(|x| x.as_str());
     assert_eq!(got_id, Some(id3.as_str()));
@@ -1053,15 +700,7 @@ async fn prover_reports_server_side_paging_limit_since() {
         "/v1/zk/prover/reports?before_ms={}",
         rep2.processed_ms.saturating_sub(1)
     );
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, &uri).await;
     assert_eq!(arr.len(), 1);
     let got_id = arr[0].get("id").and_then(|x| x.as_str());
     assert_eq!(got_id, Some(id1.as_str()));
@@ -1070,104 +709,48 @@ async fn prover_reports_server_side_paging_limit_since() {
 #[tokio::test]
 async fn prover_reports_server_side_count_matches_filtered_list() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/count",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_count_reports(q).await
-                },
-            ),
-        );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_list_count_router();
 
     // Create attachments: one JSON and two ZK1 (PROF and IPAK)
     iroha_torii::zk_attachments::init_persistence();
     // JSON
-    let headers_json = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        h
-    };
-    let _ = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_json,
+    let _ = submit_attachment(
+        "application/json",
         axum::body::Bytes::from_static(br#"{"a":1}"#),
     )
-    .await
-    .into_response();
+    .await;
 
     // ZK1 with PROF
-    let headers_zk1 = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let _ = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1.clone(),
-        axum::body::Bytes::from(body),
+    let _ = submit_attachment(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
+    .await;
     // ZK1 with IPAK
-    let mut body2 = b"ZK1\0".to_vec();
-    body2.extend_from_slice(b"IPAK");
-    body2.extend_from_slice(&4u32.to_le_bytes());
-    body2.extend_from_slice(&5u32.to_le_bytes());
-    let _ = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1,
-        axum::body::Bytes::from(body2),
+    let five = 5u32.to_le_bytes();
+    let _ = submit_attachment(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"IPAK", 4u32, &five)])),
     )
-    .await
-    .into_response();
+    .await;
 
     // Scan
     let _ = iroha_torii::zk_prover::scan_once();
 
     // List with has_tag=PROF and count with same filter should match length
-    let uri_list = "/v1/zk/prover/reports?content_type=application/x-zk1&has_tag=PROF";
-    let req_list = http::Request::builder()
-        .method("GET")
-        .uri(uri_list)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_list = app.clone().oneshot(req_list).await.unwrap();
-    assert_eq!(resp_list.status(), http::StatusCode::OK);
-    let bytes = resp_list.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(
+        &app,
+        "/v1/zk/prover/reports?content_type=application/x-zk1&has_tag=PROF",
+    )
+    .await;
     let expected_len = arr.len() as u64;
 
-    let uri_count = "/v1/zk/prover/reports/count?content_type=application/x-zk1&has_tag=PROF";
-    let req_count = http::Request::builder()
-        .method("GET")
-        .uri(uri_count)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_count = app.clone().oneshot(req_count).await.unwrap();
-    assert_eq!(resp_count.status(), http::StatusCode::OK);
-    let bytes = resp_count.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(
+        &app,
+        "/v1/zk/prover/reports/count?content_type=application/x-zk1&has_tag=PROF",
+    )
+    .await;
     let got = v
         .get("count")
         .and_then(norito::json::Value::as_u64)
@@ -1178,87 +761,38 @@ async fn prover_reports_server_side_count_matches_filtered_list() {
 #[tokio::test]
 async fn prover_reports_server_side_bulk_delete() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
-
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports",
-            delete(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_delete_reports(q).await
-                },
-            ),
-        );
+    let _data_dir = configured_test_data_dir();
+    let app = reports_bulk_delete_router();
 
     // Create attachments: one JSON and one ZK1
     iroha_torii::zk_attachments::init_persistence();
     // JSON
-    let headers_json = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        h
-    };
-    let _ = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_json,
+    let _ = submit_attachment(
+        "application/json",
         axum::body::Bytes::from_static(br#"{"a":1}"#),
     )
-    .await
-    .into_response();
+    .await;
     // ZK1
-    let headers_zk1 = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let _ = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers_zk1,
-        axum::body::Bytes::from(body),
+    let _ = submit_attachment(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", 0u32, &[])])),
     )
-    .await
-    .into_response();
+    .await;
 
     // Scan
     let _ = iroha_torii::zk_prover::scan_once();
 
     // Delete JSON reports only
-    let req_del = http::Request::builder()
-        .method("DELETE")
-        .uri("/v1/zk/prover/reports?content_type=application/json")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_del = app.clone().oneshot(req_del).await.unwrap();
-    assert_eq!(resp_del.status(), http::StatusCode::OK);
+    send_request(
+        &app,
+        "DELETE",
+        "/v1/zk/prover/reports?content_type=application/json",
+        http::StatusCode::OK,
+    )
+    .await;
 
     // Verify only Norito report(s) remain
-    let req_all = http::Request::builder()
-        .method("GET")
-        .uri("/v1/zk/prover/reports")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_all = app.clone().oneshot(req_all).await.unwrap();
-    assert_eq!(resp_all.status(), http::StatusCode::OK);
-    let bytes = resp_all.into_body().collect().await.unwrap().to_bytes();
-    let arr: Vec<norito::json::Value> = norito::json::from_slice(&bytes).unwrap();
+    let arr = fetch_report_list(&app, "/v1/zk/prover/reports").await;
     assert!(arr.iter().all(
         |v| v.get("content_type").and_then(|x| x.as_str()).unwrap_or("") != "application/json"
     ));
@@ -1267,66 +801,25 @@ async fn prover_reports_server_side_bulk_delete() {
 #[tokio::test]
 async fn prover_reports_error_for_oversized_tlv() {
     // Use a temp dir for persistence
-    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let _data_dir = configured_test_data_dir();
     // Build a minimal router wiring prover endpoints
-    let app = Router::new()
-        .route(
-            "/v1/zk/prover/reports",
-            get(
-                |q: iroha_torii::NoritoQuery<iroha_torii::zk_prover::ProverListQuery>| async move {
-                    iroha_torii::zk_prover::handle_list_reports(q).await
-                },
-            ),
-        )
-        .route(
-            "/v1/zk/prover/reports/{id}",
-            get(|id: axum::extract::Path<String>| async move {
-                iroha_torii::zk_prover::handle_get_report(id).await
-            }),
-        );
+    let app = reports_list_item_router();
 
     // Create a ZK1 attachment with oversized TLV payload length (> 8 MiB)
     iroha_torii::zk_attachments::init_persistence();
-    let mut body = b"ZK1\0".to_vec();
-    body.extend_from_slice(b"PROF");
     let oversized: u32 = (8 * 1024 * 1024 + 1) as u32; // 8 MiB + 1
-    body.extend_from_slice(&oversized.to_le_bytes());
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-zk1"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
-        axum::body::Bytes::from(body),
+    let id = submit_attachment_id(
+        "application/x-zk1",
+        axum::body::Bytes::from(zk1_attachment_body(&[(b"PROF", oversized, &[])])),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Scan once
     let created = iroha_torii::zk_prover::scan_once();
     assert!(created >= 1);
 
     // Fetch report and assert error about payload too large
-    let req_get = http::Request::builder()
-        .method("GET")
-        .uri(format!("/v1/zk/prover/reports/{id}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp_get = app.clone().oneshot(req_get).await.unwrap();
-    assert_eq!(resp_get.status(), http::StatusCode::OK);
-    let bytes = resp_get.into_body().collect().await.unwrap().to_bytes();
-    let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    let v = fetch_report_value(&app, &format!("/v1/zk/prover/reports/{id}")).await;
     assert_eq!(
         v.get("ok").and_then(norito::json::Value::as_bool),
         Some(false)
@@ -1342,31 +835,15 @@ async fn prover_reports_error_for_oversized_tlv() {
 async fn prover_reports_ttl_gc_deletes_old_reports() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     // Use a temp dir for persistence
-    let data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
-    ensure_quota_config();
+    let data_dir = configured_test_data_dir();
 
     // Create a simple JSON attachment and produce a report
     iroha_torii::zk_attachments::init_persistence();
-    let headers = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        h
-    };
-    let resp = iroha_torii::zk_attachments::handle_post_attachment(
-        AttachmentTenant::anonymous(),
-        headers,
+    let id = submit_attachment_id(
+        "application/json",
         axum::body::Bytes::from_static(br#"{"a":1}"#),
     )
-    .await
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::CREATED);
-    let (_parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    let meta: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    let id = meta.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+    .await;
 
     // Generate report
     let _ = iroha_torii::zk_prover::scan_once();

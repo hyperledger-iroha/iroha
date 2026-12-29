@@ -21,7 +21,7 @@ run_dump() {
   local json="$1"
   local tape="${json%.json}.tape"
   echo "  $json -> $tape"
-  cargo run -q --manifest-path crates/norito/Cargo.toml --example dump_tape --features json -- "$json" > "$tape"
+  cargo run -q --manifest-path crates/norito/Cargo.toml --example dump_tape --features dev-tools --features json -- "$json" > "$tape"
 }
 
 shopt -s nullglob

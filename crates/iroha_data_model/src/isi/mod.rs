@@ -163,6 +163,15 @@ impl Instruction for OpaqueInstruction {
         Some(self.bare_payload.len())
     }
 
+    fn dyn_write_frame(&self, writer: &mut dyn std::io::Write) -> Result<(), norito::core::Error> {
+        std::io::Write::write_all(writer, &self.framed_payload)?;
+        Ok(())
+    }
+
+    fn dyn_frame_len(&self) -> Result<usize, norito::core::Error> {
+        Ok(self.framed_payload.len())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -199,328 +208,96 @@ impl Ord for InstructionBox {
 // blanket `Instruction` impl ensures `as_any` exposes the inner type.
 impl crate::seal::Instruction for InstructionBox {}
 
+macro_rules! impl_direct_instruction_box {
+    ($($instruction:ty),+ $(,)?) => {
+        $(
+            impl From<$instruction> for InstructionBox {
+                fn from(instruction: $instruction) -> Self {
+                    InstructionBox(Box::new(instruction))
+                }
+            }
+        )+
+    };
+}
+
 // Allow direct boxing of standalone instructions that are not part of a grouped enum.
-impl From<crate::isi::zk::VerifyProof> for InstructionBox {
-    fn from(i: crate::isi::zk::VerifyProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::PruneProofs> for InstructionBox {
-    fn from(i: crate::isi::zk::PruneProofs) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyProtocolActivationV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyProtocolActivationV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::PublishPrivacyRootV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::PublishPrivacyRootV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyOrchardPoolV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyOrchardPoolV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyPgcAccountsV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyPgcAccountsV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkAcePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkAcePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyVegaIssuerV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyVegaIssuerV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RegisterPrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RegisterPrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RotatePrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RotatePrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::RevokePrivacyZkX509CrlV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::RevokePrivacyZkX509CrlV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::privacy::SubmitPrivacyProofV1> for InstructionBox {
-    fn from(i: crate::isi::privacy::SubmitPrivacyProofV1) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::SubmitBridgeProof> for InstructionBox {
-    fn from(i: crate::isi::bridge::SubmitBridgeProof) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordBridgeReceipt> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordBridgeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RecordSccpMessage> for InstructionBox {
-    fn from(i: crate::isi::bridge::RecordSccpMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::ApplySccpRouteGovernance> for InstructionBox {
-    fn from(i: crate::isi::bridge::ApplySccpRouteGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::FundSccpRouteEscrow> for InstructionBox {
-    fn from(i: crate::isi::bridge::FundSccpRouteEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::bridge::RefundSccpRouteEscrow> for InstructionBox {
-    fn from(i: crate::isi::bridge::RefundSccpRouteEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_alias::SetAssetDefinitionAlias> for InstructionBox {
-    fn from(i: crate::isi::asset_alias::SetAssetDefinitionAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferAvailability> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferAvailability) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferBlacklist> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferBlacklist) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetTransferControl> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetTransferControl) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::asset_transfer_control::SetAssetHoldingLimit> for InstructionBox {
-    fn from(i: crate::isi::asset_transfer_control::SetAssetHoldingLimit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::zk::VerifyProof);
+impl_direct_instruction_box!(crate::isi::zk::PruneProofs);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyProtocolActivationV1);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyConsensusPolicyTighteningV1);
+impl_direct_instruction_box!(crate::isi::privacy::SchedulePrivacyProtocolLimitsTighteningV1);
+impl_direct_instruction_box!(crate::isi::privacy::TransitionPrivacyProtocolLifecycleV1);
+impl_direct_instruction_box!(crate::isi::privacy::PublishPrivacyRootV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyOrchardPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyProofManagedPoolV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyPgcAccountsV1);
+impl_direct_instruction_box!(crate::isi::privacy::BootstrapPrivacyZkAmsRegistryV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkAcePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyBootleLanternIssuerPolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyVegaIssuerV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509TrustAnchorV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CertificatePolicyV1);
+impl_direct_instruction_box!(crate::isi::privacy::RegisterPrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::RotatePrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CrlV1);
+impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyProofV1);
+impl_direct_instruction_box!(crate::isi::bridge::SubmitBridgeProof);
+impl_direct_instruction_box!(crate::isi::bridge::RecordBridgeReceipt);
+impl_direct_instruction_box!(crate::isi::bridge::RecordSccpMessage);
+impl_direct_instruction_box!(crate::isi::bridge::ApplySccpRouteGovernance);
+impl_direct_instruction_box!(crate::isi::bridge::FundSccpRouteEscrow);
+impl_direct_instruction_box!(crate::isi::bridge::RefundSccpRouteEscrow);
+impl_direct_instruction_box!(crate::isi::asset_alias::SetAssetDefinitionAlias);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferAvailability);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferBlacklist);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetTransferControl);
+impl_direct_instruction_box!(crate::isi::asset_transfer_control::SetAssetHoldingLimit);
 
 // Allow direct boxing of ZK asset and voting instructions
-impl From<crate::isi::zk::RegisterZkAsset> for InstructionBox {
-    fn from(i: crate::isi::zk::RegisterZkAsset) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::ScheduleConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::ScheduleConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CancelConfidentialPolicyTransition> for InstructionBox {
-    fn from(i: crate::isi::zk::CancelConfidentialPolicyTransition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::CreateElection> for InstructionBox {
-    fn from(i: crate::isi::zk::CreateElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::SubmitBallot> for InstructionBox {
-    fn from(i: crate::isi::zk::SubmitBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::zk::FinalizeElection> for InstructionBox {
-    fn from(i: crate::isi::zk::FinalizeElection) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::zk::RegisterZkAsset);
+impl_direct_instruction_box!(crate::isi::zk::ScheduleConfidentialPolicyTransition);
+impl_direct_instruction_box!(crate::isi::zk::CancelConfidentialPolicyTransition);
+impl_direct_instruction_box!(crate::isi::zk::CreateElection);
+impl_direct_instruction_box!(crate::isi::zk::SubmitBallot);
+impl_direct_instruction_box!(crate::isi::zk::FinalizeElection);
 
-impl From<crate::isi::staking::ActivatePublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ActivatePublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::ActivatePublicLaneValidator);
 
-impl From<crate::isi::staking::ExitPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::ExitPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::ExitPublicLaneValidator);
 
-impl From<crate::isi::staking::RebindPublicLaneValidatorPeer> for InstructionBox {
-    fn from(i: crate::isi::staking::RebindPublicLaneValidatorPeer) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::RebindPublicLaneValidatorPeer);
 
-impl From<crate::isi::kaigi::CreateKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::CreateKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::CreateKaigi);
 
-impl From<crate::isi::kaigi::JoinKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::JoinKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::JoinKaigi);
 
-impl From<crate::isi::kaigi::LeaveKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::LeaveKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::LeaveKaigi);
 
-impl From<crate::isi::kaigi::EndKaigi> for InstructionBox {
-    fn from(i: crate::isi::kaigi::EndKaigi) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::EndKaigi);
 
-impl From<crate::isi::kaigi::RecordKaigiUsage> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RecordKaigiUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::RecordKaigiUsage);
 
-impl From<crate::isi::kaigi::SetKaigiRelayManifest> for InstructionBox {
-    fn from(i: crate::isi::kaigi::SetKaigiRelayManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::SetKaigiRelayManifest);
 
-impl From<crate::isi::kaigi::RegisterKaigiRelay> for InstructionBox {
-    fn from(i: crate::isi::kaigi::RegisterKaigiRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::RegisterKaigiRelay);
 
-impl From<crate::isi::kaigi::ReportKaigiRelayHealth> for InstructionBox {
-    fn from(i: crate::isi::kaigi::ReportKaigiRelayHealth) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::kaigi::ReportKaigiRelayHealth);
 
-impl From<crate::isi::nexus::SetLaneRelayEmergencyValidators> for InstructionBox {
-    fn from(i: crate::isi::nexus::SetLaneRelayEmergencyValidators) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::nexus::SetLaneRelayEmergencyValidators);
 
-impl From<crate::isi::nexus::RegisterVerifiedLaneRelay> for InstructionBox {
-    fn from(i: crate::isi::nexus::RegisterVerifiedLaneRelay) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::nexus::RegisterVerifiedLaneRelay);
 
-impl From<crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation> for InstructionBox {
-    fn from(i: crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation);
 
 macro_rules! impl_nexus_program_instruction_box {
     ($($ty:ident),+ $(,)?) => {
@@ -547,347 +324,119 @@ impl_nexus_program_instruction_box!(
     WithdrawFeeSponsorProgram,
 );
 
-impl From<crate::isi::identifier::RegisterIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::RegisterIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::identifier::RegisterIdentifierPolicy);
 
-impl From<crate::isi::identifier::ActivateIdentifierPolicy> for InstructionBox {
-    fn from(i: crate::isi::identifier::ActivateIdentifierPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::identifier::ActivateIdentifierPolicy);
 
-impl From<crate::isi::identifier::ClaimIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::ClaimIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::identifier::ClaimIdentifier);
 
-impl From<crate::isi::identifier::RevokeIdentifier> for InstructionBox {
-    fn from(i: crate::isi::identifier::RevokeIdentifier) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::identifier::RevokeIdentifier);
 
-impl From<crate::isi::soracloud::DeploySoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudService);
 
-impl From<crate::isi::soracloud::UpgradeSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::UpgradeSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::UpgradeSoracloudService);
 
-impl From<crate::isi::soracloud::DeploySoracloudAppInfra> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudAppInfra) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudAppInfra);
 
-impl From<crate::isi::soracloud::UpgradeSoracloudAppInfra> for InstructionBox {
-    fn from(i: crate::isi::soracloud::UpgradeSoracloudAppInfra) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::UpgradeSoracloudAppInfra);
 
-impl From<crate::isi::soracloud::RollbackSoracloudService> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudService) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudService);
 
-impl From<crate::isi::soracloud::SetSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudServiceConfig);
 
-impl From<crate::isi::soracloud::DeleteSoracloudServiceConfig> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceConfig) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::DeleteSoracloudServiceConfig);
 
-impl From<crate::isi::soracloud::SetSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudServiceSecret);
 
-impl From<crate::isi::soracloud::DeleteSoracloudServiceSecret> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeleteSoracloudServiceSecret) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::DeleteSoracloudServiceSecret);
 
-impl From<crate::isi::soracloud::MutateSoracloudState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::MutateSoracloudState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::MutateSoracloudState);
 
-impl From<crate::isi::soracloud::RegisterSoracloudFhePolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudFhePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudFhePolicy);
 
-impl From<crate::isi::soracloud::RotateSoracloudFhePolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RotateSoracloudFhePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RotateSoracloudFhePolicy);
 
-impl From<crate::isi::soracloud::RevokeSoracloudFhePolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RevokeSoracloudFhePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RevokeSoracloudFhePolicy);
 
-impl From<crate::isi::soracloud::RunSoracloudFheJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudFheJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RunSoracloudFheJob);
 
-impl From<crate::isi::soracloud::RecordSoracloudDecryptionRequest> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudDecryptionRequest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudDecryptionRequest);
 
-impl From<crate::isi::soracloud::JoinSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::JoinSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::JoinSoracloudHfSharedLease);
 
-impl From<crate::isi::soracloud::LeaveSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::LeaveSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::LeaveSoracloudHfSharedLease);
 
-impl From<crate::isi::soracloud::RenewSoracloudHfSharedLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudHfSharedLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RenewSoracloudHfSharedLease);
 
-impl From<crate::isi::soracloud::AdvertiseSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::AdvertiseSoracloudModelHost);
 
-impl From<crate::isi::soracloud::HeartbeatSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::HeartbeatSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::HeartbeatSoracloudModelHost);
 
-impl From<crate::isi::soracloud::WithdrawSoracloudModelHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudModelHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::WithdrawSoracloudModelHost);
 
-impl From<crate::isi::soracloud::ReconcileSoracloudModelHosts> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudModelHosts) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ReconcileSoracloudModelHosts);
 
-impl From<crate::isi::soracloud::AdvertiseSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvertiseSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::AdvertiseSoracloudInrouHost);
 
-impl From<crate::isi::soracloud::WithdrawSoracloudInrouHost> for InstructionBox {
-    fn from(i: crate::isi::soracloud::WithdrawSoracloudInrouHost) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::WithdrawSoracloudInrouHost);
 
-impl From<crate::isi::soracloud::ReconcileSoracloudInrouPlacements> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReconcileSoracloudInrouPlacements) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ReconcileSoracloudInrouPlacements);
 
-impl From<crate::isi::soracloud::ReportSoracloudModelHostViolation> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudModelHostViolation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ReportSoracloudModelHostViolation);
 
-impl From<crate::isi::soracloud::DeploySoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::DeploySoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::DeploySoracloudAgentApartment);
 
-impl From<crate::isi::soracloud::RenewSoracloudAgentLease> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RenewSoracloudAgentLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RenewSoracloudAgentLease);
 
-impl From<crate::isi::soracloud::RestartSoracloudAgentApartment> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RestartSoracloudAgentApartment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RestartSoracloudAgentApartment);
 
-impl From<crate::isi::soracloud::RevokeSoracloudAgentPolicy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RevokeSoracloudAgentPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RevokeSoracloudAgentPolicy);
 
-impl From<crate::isi::soracloud::RequestSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RequestSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RequestSoracloudAgentWalletSpend);
 
-impl From<crate::isi::soracloud::ApproveSoracloudAgentWalletSpend> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ApproveSoracloudAgentWalletSpend) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ApproveSoracloudAgentWalletSpend);
 
-impl From<crate::isi::soracloud::EnqueueSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::EnqueueSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::EnqueueSoracloudAgentMessage);
 
-impl From<crate::isi::soracloud::AcknowledgeSoracloudAgentMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AcknowledgeSoracloudAgentMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::AcknowledgeSoracloudAgentMessage);
 
-impl From<crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::AllowSoracloudAgentAutonomyArtifact);
 
-impl From<crate::isi::soracloud::RunSoracloudAgentAutonomy> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RunSoracloudAgentAutonomy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RunSoracloudAgentAutonomy);
 
-impl From<crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudAgentAutonomyExecution);
 
-impl From<crate::isi::soracloud::StartSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::StartSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::StartSoracloudTrainingJob);
 
-impl From<crate::isi::soracloud::CheckpointSoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::CheckpointSoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::CheckpointSoracloudTrainingJob);
 
-impl From<crate::isi::soracloud::RetrySoracloudTrainingJob> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RetrySoracloudTrainingJob) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RetrySoracloudTrainingJob);
 
-impl From<crate::isi::soracloud::RegisterSoracloudModelArtifact> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelArtifact) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudModelArtifact);
 
-impl From<crate::isi::soracloud::RegisterSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudModelWeight);
 
-impl From<crate::isi::soracloud::PromoteSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::PromoteSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::PromoteSoracloudModelWeight);
 
-impl From<crate::isi::soracloud::RollbackSoracloudModelWeight> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RollbackSoracloudModelWeight) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudModelWeight);
 
-impl From<crate::isi::soracloud::RegisterSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RegisterSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudUploadedModelBundle);
 
-impl From<crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle> for InstructionBox {
-    fn from(i: crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle);
 
-impl From<crate::isi::soracloud::AdvanceSoracloudRollout> for InstructionBox {
-    fn from(i: crate::isi::soracloud::AdvanceSoracloudRollout) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::AdvanceSoracloudRollout);
 
-impl From<crate::isi::soracloud::SetSoracloudRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudRuntimeState);
 
-impl From<crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState);
 
-impl From<crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState);
 
-impl From<crate::isi::soracloud::ReportSoracloudServiceLeaseUsage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::ReportSoracloudServiceLeaseUsage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::ReportSoracloudServiceLeaseUsage);
 
-impl From<crate::isi::soracloud::RecordSoracloudMailboxMessage> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudMailboxMessage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudMailboxMessage);
 
-impl From<crate::isi::soracloud::RecordSoracloudRuntimeReceipt> for InstructionBox {
-    fn from(i: crate::isi::soracloud::RecordSoracloudRuntimeReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soracloud::RecordSoracloudRuntimeReceipt);
 
 impl From<crate::isi::soracloud::RecordSoracloudPrivateUploadedModelExecutionReceipt>
     for InstructionBox
@@ -898,335 +447,83 @@ impl From<crate::isi::soracloud::RecordSoracloudPrivateUploadedModelExecutionRec
 }
 
 // Allow direct boxing of runtime upgrade instructions
-impl From<crate::isi::runtime_upgrade::ProposeRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ProposeRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::ActivateRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::ActivateRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::runtime_upgrade::CancelRuntimeUpgrade> for InstructionBox {
-    fn from(i: crate::isi::runtime_upgrade::CancelRuntimeUpgrade) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::runtime_upgrade::ProposeRuntimeUpgrade);
+impl_direct_instruction_box!(crate::isi::runtime_upgrade::ActivateRuntimeUpgrade);
+impl_direct_instruction_box!(crate::isi::runtime_upgrade::CancelRuntimeUpgrade);
 
 // Allow direct boxing of verifying-keys registry instructions
-impl From<crate::isi::verifying_keys::RegisterVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::RegisterVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::verifying_keys::UpdateVerifyingKey> for InstructionBox {
-    fn from(i: crate::isi::verifying_keys::UpdateVerifyingKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::verifying_keys::RegisterVerifyingKey);
+impl_direct_instruction_box!(crate::isi::verifying_keys::UpdateVerifyingKey);
 // Allow direct boxing of consensus key lifecycle instructions.
-impl From<crate::isi::consensus_keys::RegisterConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RegisterConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::RotateConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::RotateConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::consensus_keys::DisableConsensusKey> for InstructionBox {
-    fn from(i: crate::isi::consensus_keys::DisableConsensusKey) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::consensus_keys::RegisterConsensusKey);
+impl_direct_instruction_box!(crate::isi::consensus_keys::RotateConsensusKey);
+impl_direct_instruction_box!(crate::isi::consensus_keys::DisableConsensusKey);
 // Domain endorsement management instructions.
-impl From<crate::isi::endorsement::RegisterDomainCommittee> for InstructionBox {
-    fn from(i: crate::isi::endorsement::RegisterDomainCommittee) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SetDomainEndorsementPolicy> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SetDomainEndorsementPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::endorsement::SubmitDomainEndorsement> for InstructionBox {
-    fn from(i: crate::isi::endorsement::SubmitDomainEndorsement) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::endorsement::RegisterDomainCommittee);
+impl_direct_instruction_box!(crate::isi::endorsement::SetDomainEndorsementPolicy);
+impl_direct_instruction_box!(crate::isi::endorsement::SubmitDomainEndorsement);
 // Allow direct boxing of social incentive instructions.
-impl From<crate::isi::social::ClaimTwitterFollowReward> for InstructionBox {
-    fn from(i: crate::isi::social::ClaimTwitterFollowReward) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::SendToTwitter> for InstructionBox {
-    fn from(i: crate::isi::social::SendToTwitter) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::social::CancelTwitterEscrow> for InstructionBox {
-    fn from(i: crate::isi::social::CancelTwitterEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::social::ClaimTwitterFollowReward);
+impl_direct_instruction_box!(crate::isi::social::SendToTwitter);
+impl_direct_instruction_box!(crate::isi::social::CancelTwitterEscrow);
 
 // Allow direct boxing of native asset escrow instructions.
-impl From<crate::isi::escrow::OpenAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AcceptAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::AcceptAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::MarkEscrowPaymentSent> for InstructionBox {
-    fn from(i: crate::isi::escrow::MarkEscrowPaymentSent) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ReleaseAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ReleaseAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAssetEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAssetEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ResolveEscrowDispute> for InstructionBox {
-    fn from(i: crate::isi::escrow::ResolveEscrowDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::OpenConditionalEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::OpenConditionalEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::AttestEscrowCondition> for InstructionBox {
-    fn from(i: crate::isi::escrow::AttestEscrowCondition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ExpireConditionalEscrow> for InstructionBox {
-    fn from(i: crate::isi::escrow::ExpireConditionalEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::DrawdownAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::DrawdownAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::CancelAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::CancelAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::escrow::ExpireAssetLock> for InstructionBox {
-    fn from(i: crate::isi::escrow::ExpireAssetLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::escrow::OpenAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::AcceptAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::MarkEscrowPaymentSent);
+impl_direct_instruction_box!(crate::isi::escrow::ReleaseAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::CancelAssetEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::OpenEscrowDispute);
+impl_direct_instruction_box!(crate::isi::escrow::ResolveEscrowDispute);
+impl_direct_instruction_box!(crate::isi::escrow::OpenAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::OpenConditionalEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::AttestEscrowCondition);
+impl_direct_instruction_box!(crate::isi::escrow::ExpireConditionalEscrow);
+impl_direct_instruction_box!(crate::isi::escrow::DrawdownAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::CancelAssetLock);
+impl_direct_instruction_box!(crate::isi::escrow::ExpireAssetLock);
 // Allow direct boxing of SoraNet VPN lease escrow instructions.
-impl From<crate::isi::vpn::OpenVpnLeaseEscrow> for InstructionBox {
-    fn from(i: crate::isi::vpn::OpenVpnLeaseEscrow) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::vpn::SettleVpnLease> for InstructionBox {
-    fn from(i: crate::isi::vpn::SettleVpnLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::vpn::RefundExpiredVpnLease> for InstructionBox {
-    fn from(i: crate::isi::vpn::RefundExpiredVpnLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::vpn::OpenVpnLeaseEscrow);
+impl_direct_instruction_box!(crate::isi::vpn::SettleVpnLease);
+impl_direct_instruction_box!(crate::isi::vpn::RefundExpiredVpnLease);
 
 // Allow direct boxing of SoraFS capacity marketplace instructions.
-impl From<crate::isi::sorafs::RegisterCapacityDeclaration> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDeclaration) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RecordCapacityTelemetry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RecordCapacityTelemetry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RegisterCapacityDispute> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterCapacityDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ResolveSorafsCapacityDispute> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ResolveSorafsCapacityDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterCapacityDeclaration);
+impl_direct_instruction_box!(crate::isi::sorafs::RecordCapacityTelemetry);
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterCapacityDispute);
+impl_direct_instruction_box!(crate::isi::sorafs::ResolveSorafsCapacityDispute);
 
 // Allow direct boxing of SoraFS pin registry instructions
-impl From<crate::isi::sorafs::RegisterPinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterPinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ApprovePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ApprovePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RetirePinManifest> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RetirePinManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterPinManifest);
+impl_direct_instruction_box!(crate::isi::sorafs::ApprovePinManifest);
+impl_direct_instruction_box!(crate::isi::sorafs::RetirePinManifest);
 
 // Allow direct boxing of content lane instructions.
-impl From<crate::isi::content::PublishContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::PublishContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::content::RetireContentBundle> for InstructionBox {
-    fn from(i: crate::isi::content::RetireContentBundle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::BindManifestAlias> for InstructionBox {
-    fn from(i: crate::prelude::BindManifestAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::IssueReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::IssueReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::CompleteReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::CompleteReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::ReviseReplicationOrderAssignments> for InstructionBox {
-    fn from(i: crate::prelude::ReviseReplicationOrderAssignments) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::ExpireReplicationOrder> for InstructionBox {
-    fn from(i: crate::prelude::ExpireReplicationOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::SetProviderIngestCompletionAuthority> for InstructionBox {
-    fn from(i: crate::prelude::SetProviderIngestCompletionAuthority) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::RevokeProviderIngestCompletionAuthority> for InstructionBox {
-    fn from(i: crate::prelude::RevokeProviderIngestCompletionAuthority) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::SetPricingSchedule> for InstructionBox {
-    fn from(i: crate::prelude::SetPricingSchedule) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::prelude::UpsertProviderCredit> for InstructionBox {
-    fn from(i: crate::prelude::UpsertProviderCredit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsOrderbookPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsOrderbookPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsOrderbookOrder> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsOrderbookOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::CancelSorafsOrderbookOrder> for InstructionBox {
-    fn from(i: crate::isi::sorafs::CancelSorafsOrderbookOrder) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::MatchSorafsOrderbook> for InstructionBox {
-    fn from(i: crate::isi::sorafs::MatchSorafsOrderbook) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::MaintainSorafsOrderbook> for InstructionBox {
-    fn from(i: crate::isi::sorafs::MaintainSorafsOrderbook) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsRepairTask> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsRepairTask) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ApplySorafsRepairTaskAction> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ApplySorafsRepairTaskAction) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsRepairAppeal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsRepairAppeal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsProofOutcome> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsProofOutcome) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AppendSorafsPorReputationJournalEntry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AppendSorafsPorReputationJournalEntry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::content::PublishContentBundle);
+impl_direct_instruction_box!(crate::isi::content::RetireContentBundle);
+impl_direct_instruction_box!(crate::prelude::BindManifestAlias);
+impl_direct_instruction_box!(crate::prelude::IssueReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::CompleteReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::ReviseReplicationOrderAssignments);
+impl_direct_instruction_box!(crate::prelude::ExpireReplicationOrder);
+impl_direct_instruction_box!(crate::prelude::SetProviderIngestCompletionAuthority);
+impl_direct_instruction_box!(crate::prelude::RevokeProviderIngestCompletionAuthority);
+impl_direct_instruction_box!(crate::prelude::SetPricingSchedule);
+impl_direct_instruction_box!(crate::prelude::UpsertProviderCredit);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsOrderbookPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsOrderbookOrder);
+impl_direct_instruction_box!(crate::isi::sorafs::CancelSorafsOrderbookOrder);
+impl_direct_instruction_box!(crate::isi::sorafs::MatchSorafsOrderbook);
+impl_direct_instruction_box!(crate::isi::sorafs::MaintainSorafsOrderbook);
+impl_direct_instruction_box!(crate::isi::sorafs::RecordSorafsOrderbookSettlementReceipt);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsRepairTask);
+impl_direct_instruction_box!(crate::isi::sorafs::ApplySorafsRepairTaskAction);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsRepairAppeal);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsProofOutcomeSignerPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsProofOutcome);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsReputationJournalAuthorityPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::AppendSorafsPorReputationJournalEntry);
+impl_direct_instruction_box!(crate::isi::sorafs::AppendSorafsStreamTokenReputationJournalEntry);
 macro_rules! impl_sorafs_reserve_instruction_box {
     ($($instruction:ty),+ $(,)?) => {
         $(
@@ -1250,168 +547,40 @@ impl_sorafs_reserve_instruction_box!(
     crate::isi::sorafs::SubmitSorafsReserveAppeal,
     crate::isi::sorafs::DecideSorafsReserveAppeal,
 );
-impl From<crate::isi::sorafs::SetSorafsPopIssuerPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsPopIssuerPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::CommitSorafsPopCredentialBatch> for InstructionBox {
-    fn from(i: crate::isi::sorafs::CommitSorafsPopCredentialBatch) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::PublishSorafsPopRevocationList> for InstructionBox {
-    fn from(i: crate::isi::sorafs::PublishSorafsPopRevocationList) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SetSorafsModerationPolicy> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SetSorafsModerationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationAppeal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationAppeal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RegisterSorafsModerationJurorEligibility> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RegisterSorafsModerationJurorEligibility) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::FinalizeSorafsModerationSortition> for InstructionBox {
-    fn from(i: crate::isi::sorafs::FinalizeSorafsModerationSortition) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::AcceptSorafsModerationJurorAssignment> for InstructionBox {
-    fn from(i: crate::isi::sorafs::AcceptSorafsModerationJurorAssignment) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ActivateSorafsModerationCase> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ActivateSorafsModerationCase) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationCommit> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationCommit) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::RaiseSorafsModerationChallenge> for InstructionBox {
-    fn from(i: crate::isi::sorafs::RaiseSorafsModerationChallenge) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::ResolveSorafsModerationChallenge> for InstructionBox {
-    fn from(i: crate::isi::sorafs::ResolveSorafsModerationChallenge) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::SubmitSorafsModerationReveal> for InstructionBox {
-    fn from(i: crate::isi::sorafs::SubmitSorafsModerationReveal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::sorafs::FinalizeSorafsModerationCase> for InstructionBox {
-    fn from(i: crate::isi::sorafs::FinalizeSorafsModerationCase) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::space_directory::PublishSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::PublishSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsPopIssuerPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::CommitSorafsPopCredentialBatch);
+impl_direct_instruction_box!(crate::isi::sorafs::PublishSorafsPopRevocationList);
+impl_direct_instruction_box!(crate::isi::sorafs::SetSorafsModerationPolicy);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationAppeal);
+impl_direct_instruction_box!(crate::isi::sorafs::RegisterSorafsModerationJurorEligibility);
+impl_direct_instruction_box!(crate::isi::sorafs::FinalizeSorafsModerationSortition);
+impl_direct_instruction_box!(crate::isi::sorafs::AcceptSorafsModerationJurorAssignment);
+impl_direct_instruction_box!(crate::isi::sorafs::ActivateSorafsModerationCase);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationCommit);
+impl_direct_instruction_box!(crate::isi::sorafs::RaiseSorafsModerationChallenge);
+impl_direct_instruction_box!(crate::isi::sorafs::ResolveSorafsModerationChallenge);
+impl_direct_instruction_box!(crate::isi::sorafs::SubmitSorafsModerationReveal);
+impl_direct_instruction_box!(crate::isi::sorafs::FinalizeSorafsModerationCase);
+impl_direct_instruction_box!(crate::isi::space_directory::PublishSpaceDirectoryManifest);
 
-impl From<crate::isi::space_directory::RevokeSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::RevokeSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::space_directory::RevokeSpaceDirectoryManifest);
 
-impl From<crate::isi::space_directory::ExpireSpaceDirectoryManifest> for InstructionBox {
-    fn from(i: crate::isi::space_directory::ExpireSpaceDirectoryManifest) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::EnsureAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::EnsureAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::RenewAliasLease> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::RenewAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::ConfigureAliasAutoRenew> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::ConfigureAliasAutoRenew) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::RebindAccountAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::RebindAccountAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias> for InstructionBox {
-    fn from(i: crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_alias_lease::AcquireAccountAliasLease> for InstructionBox {
-    fn from(i: crate::isi::account_alias_lease::AcquireAccountAliasLease) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::domain_link::SetAccountAliasBinding> for InstructionBox {
-    fn from(i: crate::isi::domain_link::SetAccountAliasBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ReplaceAccountController> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ReplaceAccountController) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::SetAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::SetAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ClearAccountRecoveryPolicy> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ClearAccountRecoveryPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ProposeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ProposeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::ApproveAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::ApproveAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::CancelAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::CancelAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::account_recovery::FinalizeAccountRecovery> for InstructionBox {
-    fn from(i: crate::isi::account_recovery::FinalizeAccountRecovery) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::contract_alias::SetContractAlias> for InstructionBox {
-    fn from(i: crate::isi::contract_alias::SetContractAlias) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::space_directory::ExpireSpaceDirectoryManifest);
+impl_direct_instruction_box!(crate::isi::alias_setup::EnsureAlias);
+impl_direct_instruction_box!(crate::isi::alias_setup::RenewAliasLease);
+impl_direct_instruction_box!(crate::isi::alias_setup::ConfigureAliasAutoRenew);
+impl_direct_instruction_box!(crate::isi::alias_setup::RebindAccountAlias);
+impl_direct_instruction_box!(crate::isi::alias_setup::CompareAndSetPrimaryAccountAlias);
+impl_direct_instruction_box!(crate::isi::account_alias_lease::AcquireAccountAliasLease);
+impl_direct_instruction_box!(crate::isi::domain_link::SetAccountAliasBinding);
+impl_direct_instruction_box!(crate::isi::account_recovery::ReplaceAccountController);
+impl_direct_instruction_box!(crate::isi::account_recovery::SetAccountRecoveryPolicy);
+impl_direct_instruction_box!(crate::isi::account_recovery::ClearAccountRecoveryPolicy);
+impl_direct_instruction_box!(crate::isi::account_recovery::ProposeAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::ApproveAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::CancelAccountRecovery);
+impl_direct_instruction_box!(crate::isi::account_recovery::FinalizeAccountRecovery);
+impl_direct_instruction_box!(crate::isi::contract_alias::SetContractAlias);
 // Allow direct boxing of first-release Musubi registry instructions.
 macro_rules! impl_musubi_instruction_box {
     ($($instruction:ident),+ $(,)?) => {
@@ -1446,337 +615,113 @@ impl_musubi_instruction_box!(
     SetMusubiRegistryPolicyV1,
     AssertMusubiReleaseDigestV1,
 );
-impl From<crate::isi::offline::TopUpKagemushaRecursiveV4> for InstructionBox {
-    fn from(i: crate::isi::offline::TopUpKagemushaRecursiveV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::offline::TopUpKagemushaRecursiveV4);
 
-impl From<crate::isi::offline::RedeemKagemushaRecursiveV4> for InstructionBox {
-    fn from(i: crate::isi::offline::RedeemKagemushaRecursiveV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::offline::RedeemKagemushaRecursiveV4);
 
-impl From<crate::isi::offline::ActivateKagemushaRecursiveReleaseV4> for InstructionBox {
-    fn from(i: crate::isi::offline::ActivateKagemushaRecursiveReleaseV4) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::offline::ActivateKagemushaRecursiveReleaseV4);
 
-impl From<crate::isi::offline::RegisterOfflineDeviceAttestation> for InstructionBox {
-    fn from(i: crate::isi::offline::RegisterOfflineDeviceAttestation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::offline::RegisterOfflineDeviceAttestation);
 
-impl From<crate::isi::offline::SetOfflineDeviceAttestationPolicy> for InstructionBox {
-    fn from(i: crate::isi::offline::SetOfflineDeviceAttestationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::offline::SetOfflineDeviceAttestationPolicy);
 
 // Allow direct boxing of oracle feed instructions.
-impl From<crate::isi::oracle::RegisterOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::RegisterOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::RegisterOracleFeed);
 
-impl From<crate::isi::oracle::SubmitOracleObservation> for InstructionBox {
-    fn from(i: crate::isi::oracle::SubmitOracleObservation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::SubmitOracleObservation);
 
-impl From<crate::isi::oracle::AggregateOracleFeed> for InstructionBox {
-    fn from(i: crate::isi::oracle::AggregateOracleFeed) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::AggregateOracleFeed);
 
-impl From<crate::isi::oracle::OpenOracleDispute> for InstructionBox {
-    fn from(i: crate::isi::oracle::OpenOracleDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::OpenOracleDispute);
 
-impl From<crate::isi::oracle::ResolveOracleDispute> for InstructionBox {
-    fn from(i: crate::isi::oracle::ResolveOracleDispute) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::ResolveOracleDispute);
 
-impl From<crate::isi::oracle::ProposeOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::ProposeOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::ProposeOracleChange);
 
-impl From<crate::isi::oracle::VoteOracleChangeStage> for InstructionBox {
-    fn from(i: crate::isi::oracle::VoteOracleChangeStage) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::VoteOracleChangeStage);
 
-impl From<crate::isi::oracle::RollbackOracleChange> for InstructionBox {
-    fn from(i: crate::isi::oracle::RollbackOracleChange) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::RollbackOracleChange);
 
-impl From<crate::isi::oracle::SubmitDefiOracleAttestation> for InstructionBox {
-    fn from(i: crate::isi::oracle::SubmitDefiOracleAttestation) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::SubmitDefiOracleAttestation);
 
-impl From<crate::isi::oracle::RecordTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RecordTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::RecordTwitterBinding);
 
-impl From<crate::isi::oracle::RevokeTwitterBinding> for InstructionBox {
-    fn from(i: crate::isi::oracle::RevokeTwitterBinding) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::oracle::RevokeTwitterBinding);
 
 // Allow direct boxing of SoraDNS resolver-directory instructions.
-impl From<crate::isi::soradns::SubmitDirectoryDraft> for InstructionBox {
-    fn from(i: crate::isi::soradns::SubmitDirectoryDraft) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::PublishDirectory> for InstructionBox {
-    fn from(i: crate::isi::soradns::PublishDirectory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::RevokeResolver> for InstructionBox {
-    fn from(i: crate::isi::soradns::RevokeResolver) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::UnrevokeResolver> for InstructionBox {
-    fn from(i: crate::isi::soradns::UnrevokeResolver) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::AddReleaseSigner> for InstructionBox {
-    fn from(i: crate::isi::soradns::AddReleaseSigner) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::RemoveReleaseSigner> for InstructionBox {
-    fn from(i: crate::isi::soradns::RemoveReleaseSigner) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::soradns::SetDirectoryRotationPolicy> for InstructionBox {
-    fn from(i: crate::isi::soradns::SetDirectoryRotationPolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::soradns::SubmitDirectoryDraft);
+impl_direct_instruction_box!(crate::isi::soradns::PublishDirectory);
+impl_direct_instruction_box!(crate::isi::soradns::RevokeResolver);
+impl_direct_instruction_box!(crate::isi::soradns::UnrevokeResolver);
+impl_direct_instruction_box!(crate::isi::soradns::AddReleaseSigner);
+impl_direct_instruction_box!(crate::isi::soradns::RemoveReleaseSigner);
+impl_direct_instruction_box!(crate::isi::soradns::SetDirectoryRotationPolicy);
 
 // Allow direct boxing of public lane staking instructions.
-impl From<crate::isi::staking::RegisterPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::RegisterPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::RegisterPublicLaneValidator);
 
-impl From<crate::isi::staking::BondPublicLaneStake> for InstructionBox {
-    fn from(i: crate::isi::staking::BondPublicLaneStake) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::BondPublicLaneStake);
 
-impl From<crate::isi::staking::SchedulePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::SchedulePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::SchedulePublicLaneUnbond);
 
-impl From<crate::isi::staking::FinalizePublicLaneUnbond> for InstructionBox {
-    fn from(i: crate::isi::staking::FinalizePublicLaneUnbond) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::FinalizePublicLaneUnbond);
 
-impl From<crate::isi::staking::SlashPublicLaneValidator> for InstructionBox {
-    fn from(i: crate::isi::staking::SlashPublicLaneValidator) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::SlashPublicLaneValidator);
 
-impl From<crate::isi::staking::CancelConsensusEvidencePenalty> for InstructionBox {
-    fn from(i: crate::isi::staking::CancelConsensusEvidencePenalty) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::CancelConsensusEvidencePenalty);
 
-impl From<crate::isi::staking::RecordPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::RecordPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::RecordPublicLaneRewards);
 
-impl From<crate::isi::staking::ClaimPublicLaneRewards> for InstructionBox {
-    fn from(i: crate::isi::staking::ClaimPublicLaneRewards) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::staking::ClaimPublicLaneRewards);
 // Allow direct boxing of confidential parameter registry instructions
-impl From<crate::isi::confidential::PublishPedersenParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPedersenParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPedersenParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPedersenParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::PublishPoseidonParams> for InstructionBox {
-    fn from(i: crate::isi::confidential::PublishPoseidonParams) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::confidential::SetPoseidonParamsLifecycle> for InstructionBox {
-    fn from(i: crate::isi::confidential::SetPoseidonParamsLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::confidential::PublishPedersenParams);
+impl_direct_instruction_box!(crate::isi::confidential::SetPedersenParamsLifecycle);
+impl_direct_instruction_box!(crate::isi::confidential::PublishPoseidonParams);
+impl_direct_instruction_box!(crate::isi::confidential::SetPoseidonParamsLifecycle);
 
 // Allow direct boxing of governance instructions
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeDeployContract> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeDeployContract) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeDeployContract);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeRuntimeUpgradeProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeRuntimeUpgradeProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeRuntimeUpgradeProposal);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeSccpRouteGovernance> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeSccpRouteGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeSccpRouteGovernance);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeSorafsProviderGovernance> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeSorafsProviderGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeSorafsProviderGovernance);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeValidationFeePolicy> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeValidationFeePolicy) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePolicy);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ProposeValidationFeePayoutLifecycle> for InstructionBox {
-    fn from(i: crate::isi::governance::ProposeValidationFeePayoutLifecycle) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ProposeValidationFeePayoutLifecycle);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastZkBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastZkBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::CastZkBallot);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastPlainBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastPlainBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::CastPlainBallot);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::SlashGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::SlashGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::SlashGovernanceLock);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::RestituteGovernanceLock> for InstructionBox {
-    fn from(i: crate::isi::governance::RestituteGovernanceLock) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::RestituteGovernanceLock);
 
 // Allow direct boxing of asset metadata helpers
-impl From<crate::isi::transparent::SetAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::transparent::SetAssetKeyValue);
 
-impl From<crate::isi::transparent::RemoveAssetKeyValue> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveAssetKeyValue) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::transparent::RemoveAssetKeyValue);
 
-impl From<crate::isi::transparent::AddSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::AddSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::transparent::AddSignatory);
 
-impl From<crate::isi::transparent::RemoveSignatory> for InstructionBox {
-    fn from(i: crate::isi::transparent::RemoveSignatory) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::transparent::RemoveSignatory);
 
-impl From<crate::isi::transparent::SetAccountQuorum> for InstructionBox {
-    fn from(i: crate::isi::transparent::SetAccountQuorum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::transparent::SetAccountQuorum);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::EnactReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::EnactReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::EnactReferendum);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::EnactSccpRouteGovernance> for InstructionBox {
-    fn from(i: crate::isi::governance::EnactSccpRouteGovernance) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::EnactSccpRouteGovernance);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::FinalizeReferendum> for InstructionBox {
-    fn from(i: crate::isi::governance::FinalizeReferendum) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::FinalizeReferendum);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::ApproveGovernanceProposal> for InstructionBox {
-    fn from(i: crate::isi::governance::ApproveGovernanceProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::ApproveGovernanceProposal);
 #[cfg(feature = "governance")]
-impl From<crate::isi::governance::CastParliamentBallot> for InstructionBox {
-    fn from(i: crate::isi::governance::CastParliamentBallot) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
-impl From<crate::isi::ministry::SubmitAgendaProposal> for InstructionBox {
-    fn from(i: crate::isi::ministry::SubmitAgendaProposal) -> Self {
-        InstructionBox(Box::new(i))
-    }
-}
+impl_direct_instruction_box!(crate::isi::governance::CastParliamentBallot);
+impl_direct_instruction_box!(crate::isi::ministry::SubmitAgendaProposal);
 
 /// Object-safe cloning support for [`Instruction`] trait objects.
 pub trait InstructionDynClone {
@@ -1811,6 +756,12 @@ pub trait Instruction: InstructionDynClone + seal::Instruction + Send + Sync + '
     fn dyn_encoded_len(&self) -> Option<usize> {
         None
     }
+
+    /// Write the exact canonical Norito frame without materializing an intermediate payload.
+    fn dyn_write_frame(&self, writer: &mut dyn std::io::Write) -> Result<(), norito::core::Error>;
+
+    /// Return the exact canonical Norito frame length without allocating.
+    fn dyn_frame_len(&self) -> Result<usize, norito::core::Error>;
 
     /// Downcast to concrete type
     fn as_any(&self) -> &dyn Any;
@@ -1871,6 +822,15 @@ where
         norito::NoritoSerialize::encoded_len_exact(self)
     }
 
+    fn dyn_write_frame(&self, writer: &mut dyn std::io::Write) -> Result<(), norito::core::Error> {
+        let mut writer = writer;
+        norito::core::write_frame_to_writer(self, &mut writer)
+    }
+
+    fn dyn_frame_len(&self) -> Result<usize, norito::core::Error> {
+        norito::core::encoded_frame_len(self)
+    }
+
     fn as_any(&self) -> &dyn Any {
         // Special-case: if `self` is `InstructionBox`, expose its inner instruction
         // to preserve downcasting behavior used by the visitor helpers.
@@ -1922,33 +882,10 @@ fn instruction_tuple_flags() -> u8 {
     }
 }
 
-type InstructionPayloadFrameWriter =
-    fn(&mut dyn std::io::Write, &[u8], u8) -> Result<(), norito::core::Error>;
-
-struct EncodedInstructionPayload {
-    name: &'static str,
-    bare_payload: Vec<u8>,
-    framed_payload_len: usize,
-    payload_header_flags: u8,
-    write_framed_payload: InstructionPayloadFrameWriter,
-}
-
-fn write_raw_instruction_payload(
-    writer: &mut dyn std::io::Write,
-    payload: &[u8],
-    _payload_header_flags: u8,
-) -> Result<(), norito::core::Error> {
-    std::io::Write::write_all(writer, payload)?;
-    Ok(())
-}
-
-fn write_instruction_pair_fields<W: std::io::Write>(
+fn write_instruction_pair_prefix<W: std::io::Write>(
     mut writer: W,
     name: &str,
     framed_payload_len: usize,
-    bare_payload: &[u8],
-    payload_header_flags: u8,
-    write_framed_payload: InstructionPayloadFrameWriter,
 ) -> Result<(), norito::core::Error> {
     let flags = instruction_tuple_flags();
 
@@ -1979,51 +916,89 @@ fn write_instruction_pair_fields<W: std::io::Write>(
         &mut writer,
         u64::try_from(framed_payload_len).map_err(|_| norito::core::Error::LengthMismatch)?,
     )?;
-    write_framed_payload(&mut writer, bare_payload, payload_header_flags)?;
     Ok(())
 }
 
-fn encoded_instruction_payload(instr: &InstructionBox) -> Option<EncodedInstructionPayload> {
-    let inner = peel_instruction_box(&**instr);
-    if let Some(opaque) = inner.as_any().downcast_ref::<OpaqueInstruction>() {
-        return Some(EncodedInstructionPayload {
-            name: opaque.wire_id,
-            bare_payload: opaque.framed_payload.clone(),
-            framed_payload_len: opaque.framed_payload.len(),
-            payload_header_flags: 0,
-            write_framed_payload: write_raw_instruction_payload,
-        });
+struct ExactInstructionFrameWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+    expected: usize,
+    written: usize,
+    rejected_write: bool,
+}
+
+impl<'a, W: std::io::Write + ?Sized> ExactInstructionFrameWriter<'a, W> {
+    fn new(inner: &'a mut W, expected: usize) -> Self {
+        Self {
+            inner,
+            expected,
+            written: 0,
+            rejected_write: false,
+        }
     }
-    let type_name = Instruction::id(inner);
-    let entry = {
-        let registry = instruction_registry();
-        registry.entry_for_type_name(type_name)?
-    };
-    let mut bare_payload = Vec::new();
-    if let Some(hint) = {
-        let _guard = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        Instruction::dyn_encode_capacity_hint(inner)
-    } {
-        bare_payload.reserve_exact(hint);
+
+    fn is_complete(&self) -> bool {
+        !self.rejected_write && self.written == self.expected
     }
-    let _ = norito::codec::take_last_encode_flags();
-    Instruction::dyn_encode_into(inner, &mut bare_payload);
-    let payload_header_flags =
-        norito::codec::take_last_encode_flags().unwrap_or_else(norito::core::default_encode_flags);
-    let framed_payload_len = (entry.frame_len)(bare_payload.len())?;
-    Some(EncodedInstructionPayload {
-        name: entry.wire_id,
-        bare_payload,
-        framed_payload_len,
-        payload_header_flags,
-        write_framed_payload: entry.frame_write,
-    })
+
+    fn rejected_write(&self) -> bool {
+        self.rejected_write
+    }
+
+    fn written(&self) -> usize {
+        self.written
+    }
+
+    fn admit(&mut self, additional: usize) -> std::io::Result<()> {
+        let Some(end) = self.written.checked_add(additional) else {
+            self.rejected_write = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "instruction frame length overflow",
+            ));
+        };
+        if end > self.expected {
+            self.rejected_write = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "instruction frame exceeded its counted length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for ExactInstructionFrameWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.admit(bytes.len())?;
+        let written = self.inner.write(bytes)?;
+        self.written += written;
+        Ok(written)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.admit(bytes.len())?;
+        self.inner.write_all(bytes)?;
+        self.written += bytes.len();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Return the stable registry wire identifier used to frame an instruction.
 #[must_use]
 pub fn instruction_wire_id(instr: &InstructionBox) -> Option<&'static str> {
-    encoded_instruction_payload(instr).map(|payload| payload.name)
+    let inner = peel_instruction_box(&**instr);
+    if let Some(opaque) = inner.as_any().downcast_ref::<OpaqueInstruction>() {
+        return Some(opaque.wire_id);
+    }
+    let type_name = Instruction::id(inner);
+    let registry = instruction_registry();
+    registry
+        .entry_for_type_name(type_name)
+        .map(|entry| entry.wire_id)
 }
 
 /// Encode one registered instruction into its stable wire id and exact Norito frame.
@@ -2034,15 +1009,29 @@ pub fn instruction_wire_id(instr: &InstructionBox) -> Option<&'static str> {
 /// clients must verify and submit without altering instruction bytes.
 #[must_use]
 pub fn framed_instruction_payload(instr: &InstructionBox) -> Option<(&'static str, Vec<u8>)> {
-    let encoded = encoded_instruction_payload(instr)?;
-    let mut payload = Vec::with_capacity(encoded.framed_payload_len);
-    (encoded.write_framed_payload)(
-        &mut payload,
-        &encoded.bare_payload,
-        encoded.payload_header_flags,
-    )
-    .ok()?;
-    Some((encoded.name, payload))
+    let inner = peel_instruction_box(&**instr);
+    if let Some(opaque) = inner.as_any().downcast_ref::<OpaqueInstruction>() {
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(opaque.framed_payload.len())
+            .ok()?;
+        payload.extend_from_slice(&opaque.framed_payload);
+        return Some((opaque.wire_id, payload));
+    }
+    let type_name = Instruction::id(inner);
+    let entry = {
+        let registry = instruction_registry();
+        registry.entry_for_type_name(type_name)
+    }?;
+    let framed_payload_len = inner.dyn_frame_len().ok()?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(framed_payload_len).ok()?;
+    let mut exact = ExactInstructionFrameWriter::new(&mut payload, framed_payload_len);
+    let write_result = inner.dyn_write_frame(&mut exact);
+    let complete = exact.is_complete();
+    drop(exact);
+    write_result.ok()?;
+    complete.then_some((entry.wire_id, payload))
 }
 
 #[cfg(test)]
@@ -2060,11 +1049,7 @@ fn encoded_instruction_pair_len(instr: &InstructionBox) -> Option<usize> {
         let registry = instruction_registry();
         registry.entry_for_type_name(type_name)?
     };
-    let payload_len = {
-        let _guard = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        Instruction::dyn_encoded_len(inner)?
-    };
-    let framed_payload_len = (entry.frame_len)(payload_len)?;
+    let framed_payload_len = inner.dyn_frame_len().ok()?;
     encoded_instruction_tuple_len(entry.wire_id, framed_payload_len)
 }
 
@@ -2123,17 +1108,39 @@ impl norito::core::NoritoSerialize for InstructionBox {
     }
 
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
-        let payload = encoded_instruction_payload(self).ok_or_else(|| {
+        let inner = peel_instruction_box(&**self);
+        if let Some(opaque) = inner.as_any().downcast_ref::<OpaqueInstruction>() {
+            write_instruction_pair_prefix(
+                &mut *writer,
+                opaque.wire_id,
+                opaque.framed_payload.len(),
+            )?;
+            std::io::Write::write_all(writer, &opaque.framed_payload)?;
+            return Ok(());
+        }
+
+        let type_name = Instruction::id(inner);
+        let entry = {
+            let registry = instruction_registry();
+            registry.entry_for_type_name(type_name)
+        }
+        .ok_or_else(|| {
             norito::core::Error::Message("failed to encode instruction payload".to_owned())
         })?;
-        write_instruction_pair_fields(
-            writer,
-            payload.name,
-            payload.framed_payload_len,
-            &payload.bare_payload,
-            payload.payload_header_flags,
-            payload.write_framed_payload,
-        )
+        let framed_payload_len = inner.dyn_frame_len()?;
+        write_instruction_pair_prefix(&mut *writer, entry.wire_id, framed_payload_len)?;
+        let mut exact = ExactInstructionFrameWriter::new(writer, framed_payload_len);
+        let write_result = inner.dyn_write_frame(&mut exact);
+        let rejected_write = exact.rejected_write();
+        let written = exact.written();
+        drop(exact);
+        if rejected_write {
+            return Err(norito::core::Error::LengthMismatch);
+        }
+        write_result?;
+        (written == framed_payload_len)
+            .then_some(())
+            .ok_or(norito::core::Error::LengthMismatch)
     }
 
     fn encoded_len_hint(&self) -> Option<usize> {
@@ -2255,10 +1262,14 @@ impl norito::json::FastJsonWrite for InstructionBox {
     fn write_json(&self, out: &mut String) {
         // JSON uses base64 of the canonical Norito-framed payload so clients can
         // round-trip without guessing decode flags.
-        let bytes =
-            norito::encode_canonical(self).expect("InstructionBox should canonically Norito-frame");
-        let encoded = STANDARD.encode(bytes);
-        norito::json::JsonSerialize::json_serialize(&encoded, out);
+        norito::json::write_canonical_base64_json(self, out);
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_canonical_base64_json_to(self, out)
     }
 }
 
@@ -2671,7 +1682,6 @@ struct RegistryEntry {
     ctor: InstructionConstructor,
     wire_id: &'static str,
     frame: fn(&[u8], u8) -> Result<Vec<u8>, norito::core::Error>,
-    frame_write: InstructionPayloadFrameWriter,
     frame_len: fn(usize) -> Option<usize>,
 }
 
@@ -2705,20 +1715,6 @@ impl InstructionRegistry {
         {
             norito::core::frame_bare_with_header_flags::<T>(payload, header_flags)
         }
-        fn frame_write<T>(
-            writer: &mut dyn std::io::Write,
-            payload: &[u8],
-            header_flags: u8,
-        ) -> Result<(), norito::core::Error>
-        where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
-        {
-            norito::core::write_bare_frame_with_header_flags::<T, _>(writer, payload, header_flags)
-        }
         fn frame_len<T>(payload_len: usize) -> Option<usize>
         where
             T: Instruction
@@ -2735,7 +1731,6 @@ impl InstructionRegistry {
             ctor: ctor::<T>,
             wire_id: name,
             frame: frame::<T>,
-            frame_write: frame_write::<T>,
             frame_len: frame_len::<T>,
         };
         self.insert_entry(entry);
@@ -2766,20 +1761,6 @@ impl InstructionRegistry {
         {
             norito::core::frame_bare_with_header_flags::<T>(payload, header_flags)
         }
-        fn frame_write<T>(
-            writer: &mut dyn std::io::Write,
-            payload: &[u8],
-            header_flags: u8,
-        ) -> Result<(), norito::core::Error>
-        where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
-        {
-            norito::core::write_bare_frame_with_header_flags::<T, _>(writer, payload, header_flags)
-        }
         fn frame_len<T>(payload_len: usize) -> Option<usize>
         where
             T: Instruction
@@ -2796,7 +1777,6 @@ impl InstructionRegistry {
             ctor: ctor::<T>,
             wire_id,
             frame: frame::<T>,
-            frame_write: frame_write::<T>,
             frame_len: frame_len::<T>,
         };
         self.insert_entry(entry);
@@ -2830,20 +1810,6 @@ impl InstructionRegistry {
         {
             norito::core::frame_bare_with_header_flags::<T>(payload, header_flags)
         }
-        fn frame_write<T>(
-            writer: &mut dyn std::io::Write,
-            payload: &[u8],
-            header_flags: u8,
-        ) -> Result<(), norito::core::Error>
-        where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
-        {
-            norito::core::write_bare_frame_with_header_flags::<T, _>(writer, payload, header_flags)
-        }
         fn frame_len<T>(payload_len: usize) -> Option<usize>
         where
             T: Instruction
@@ -2860,7 +1826,6 @@ impl InstructionRegistry {
             ctor: ctor::<T>,
             wire_id: name,
             frame: frame::<T>,
-            frame_write: frame_write::<T>,
             frame_len: frame_len::<T>,
         };
         self.insert_entry(entry);
@@ -2895,20 +1860,6 @@ impl InstructionRegistry {
         {
             norito::core::frame_bare_with_header_flags::<T>(payload, header_flags)
         }
-        fn frame_write<T>(
-            writer: &mut dyn std::io::Write,
-            payload: &[u8],
-            header_flags: u8,
-        ) -> Result<(), norito::core::Error>
-        where
-            T: Instruction
-                + Decode
-                + 'static
-                + norito::NoritoSerialize
-                + for<'a> norito::NoritoDeserialize<'a>,
-        {
-            norito::core::write_bare_frame_with_header_flags::<T, _>(writer, payload, header_flags)
-        }
         fn frame_len<T>(payload_len: usize) -> Option<usize>
         where
             T: Instruction
@@ -2925,7 +1876,6 @@ impl InstructionRegistry {
             ctor: ctor::<T>,
             wire_id,
             frame: frame::<T>,
-            frame_write: frame_write::<T>,
             frame_len: frame_len::<T>,
         };
         self.insert_entry(entry);
@@ -3342,6 +2292,15 @@ macro_rules! enum_type {
                     $( Self::$variant => stringify!($variant), )+
                 });
                 out.push('"');
+            }
+
+            fn write_json_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                norito::json::write_json_string_to(match self {
+                    $( Self::$variant => stringify!($variant), )+
+                }, out)
             }
         }
 
@@ -4025,6 +2984,20 @@ pub mod error {
                 self.actual.json_serialize(out);
                 out.push('}');
             }
+
+            fn json_serialize_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                out.begin_container()?;
+                out.push_str("{\"expected\":")?;
+                self.expected.json_serialize_to(out)?;
+                out.push_str(",\"actual\":")?;
+                self.actual.json_serialize_to(out)?;
+                out.push('}')?;
+                out.end_container();
+                Ok(())
+            }
         }
 
         #[cfg(feature = "json")]
@@ -4382,1094 +3355,5 @@ pub mod prelude {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::too_many_lines)]
-
-    use iroha_primitives::const_vec::ConstVec;
-
-    use super::*;
-    use crate::prelude::*;
-    macro_rules! check_enum {
-        ($name:ident { $($variant:ident),+ $(,)? }) => {
-            $(assert_eq!($name::try_from($name::$variant as u8).unwrap(), $name::$variant);)+
-            assert!($name::try_from(u8::MAX).is_err());
-            $(assert_eq!(format!("{}", $name::$variant), stringify!($variant));)+
-        };
-    }
-
-    struct RegistryGuard;
-
-    impl RegistryGuard {
-        fn set(registry: InstructionRegistry) -> Self {
-            set_instruction_registry(registry);
-            Self
-        }
-    }
-
-    impl Drop for RegistryGuard {
-        fn drop(&mut self) {
-            set_instruction_registry(crate::instruction_registry::default());
-        }
-    }
-
-    fn outbound_sccp_context() -> crate::bridge::SccpOutboundMessageContextV1 {
-        crate::bridge::SccpOutboundMessageContextV1::new(
-            crate::bridge::SccpLaneIdV1 {
-                source: crate::bridge::SccpNetworkV1::SoraTaira,
-                target: crate::bridge::SccpNetworkV1::BscTestnet,
-            },
-            [0x44; 32],
-            [0x45; 32],
-        )
-        .expect("valid outbound SCCP context")
-    }
-
-    fn test_domain_id() -> DomainId {
-        DomainId::try_new("wonderland", "universal").expect("domain id")
-    }
-
-    fn framed_instruction_payload<T>(value: &T) -> Vec<u8>
-    where
-        T: Instruction + norito::codec::Encode + 'static + norito::core::NoritoSerialize,
-    {
-        let (payload, flags) = norito::codec::encode_with_header_flags(value);
-        norito::core::frame_bare_with_header_flags::<T>(&payload, flags)
-            .expect("frame instruction payload")
-    }
-
-    fn bare_instruction_pair(name: &str, framed_payload: Vec<u8>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        norito::core::serialize_to_buffer(&(name.to_owned(), framed_payload), &mut bytes)
-            .expect("serialize instruction pair");
-        bytes
-    }
-
-    fn framed_instruction_pair(name: &str, framed_payload: Vec<u8>) -> Vec<u8> {
-        norito::core::to_bytes(&(name.to_owned(), framed_payload))
-            .expect("serialize framed instruction pair")
-    }
-
-    #[test]
-    fn aa_setup_instruction_registry() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-    }
-
-    #[test]
-    fn register_and_decode_instruction() {
-        let registry = InstructionRegistry::new().register_slice::<Log>();
-        // Sanity: decode map contains type name and entries are populated
-        assert!(
-            !registry.is_empty(),
-            "registry should contain at least one entry"
-        );
-        assert!(registry.contains(std::any::type_name::<Log>()));
-        let name = std::any::type_name::<Log>();
-        let instruction = Log {
-            level: Level::INFO,
-            msg: "test".into(),
-        };
-        let (payload, flags) = norito::codec::encode_with_header_flags(&instruction);
-        let bytes = norito::core::frame_bare_with_header_flags::<Log>(&payload, flags)
-            .expect("frame instruction payload");
-        // Use the decode API directly to ensure local registry wiring works
-        let decoded = InstructionRegistry::decode(&registry, name, &bytes)
-            .expect("constructor not found in decode map")
-            .expect("failed to decode");
-        // Verify type id and payload equivalence without relying on downcast
-        assert_eq!(Instruction::id(&*decoded), name);
-        assert_eq!(Instruction::dyn_encode(&*decoded), payload);
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn instruction_box_json_is_canonical_and_ambient_independent() {
-        let registry = InstructionRegistry::new().register_slice::<Log>();
-        let _registry = RegistryGuard::set(registry);
-        let instruction = InstructionBox::from(Log::new(
-            Level::INFO,
-            "canonical JSON instruction".to_owned(),
-        ));
-        let canonical_json =
-            norito::json::to_json(&instruction).expect("encode canonical InstructionBox JSON");
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        {
-            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            assert_eq!(
-                norito::json::to_json(&instruction)
-                    .expect("encode InstructionBox JSON under alternate ambient layout"),
-                canonical_json
-            );
-        }
-
-        let alternate_frame = {
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            norito::to_bytes(&instruction).expect("encode alternate-layout InstructionBox")
-        };
-        let alternate_json = norito::json::to_json(&STANDARD.encode(alternate_frame))
-            .expect("encode alternate frame as JSON string");
-        norito::json::from_json::<InstructionBox>(&alternate_json)
-            .expect_err("alternate-layout InstructionBox JSON must be rejected");
-    }
-
-    #[test]
-    fn decode_unregistered_instruction() {
-        let registry = InstructionRegistry::new();
-        assert!(registry.decode("missing", &[]).is_none());
-    }
-
-    #[test]
-    fn record_sccp_message_registry_roundtrip_preserves_payload_bytes() {
-        let registry = InstructionRegistry::new().register_slice::<RecordSccpMessage>();
-        let _guard = RegistryGuard::set(registry);
-        let instruction = RecordSccpMessage::new(outbound_sccp_context(), vec![0xAA, 0xBB, 0xCC]);
-        let (bytes, expected_flags) = norito::codec::encode_with_header_flags(&instruction);
-        let framed = frame_instruction_payload(std::any::type_name::<RecordSccpMessage>(), &bytes)
-            .expect("record sccp message must frame");
-        let view = norito::core::from_bytes_view(&framed).expect("framed instruction payload");
-        assert_eq!(view.flags(), expected_flags);
-        let decoded =
-            decode_instruction_from_pair(std::any::type_name::<RecordSccpMessage>(), &framed)
-                .expect("record sccp message must decode");
-        let decoded = decoded
-            .as_any()
-            .downcast_ref::<RecordSccpMessage>()
-            .expect("decoded instruction type");
-        assert_eq!(decoded.context, outbound_sccp_context());
-        assert_eq!(decoded.payload_bytes, vec![0xAA, 0xBB, 0xCC]);
-    }
-
-    #[test]
-    fn registry_decode_accepts_misaligned_framed_payload() {
-        let registry = InstructionRegistry::new().register_slice::<Log>();
-        let name = std::any::type_name::<Log>();
-        let instruction = Log::new(Level::INFO, "misaligned framed payload".to_owned());
-        let payload = instruction.encode();
-        let framed = frame_instruction_payload(name, &payload).expect("frame instruction payload");
-        let mut misaligned = Vec::with_capacity(framed.len() + 1);
-        misaligned.push(0xAA);
-        misaligned.extend_from_slice(&framed);
-
-        let decoded = InstructionRegistry::decode(&registry, name, &misaligned[1..])
-            .expect("constructor not found in decode map")
-            .expect("decode misaligned framed payload");
-
-        assert_eq!(Instruction::id(&*decoded), name);
-        assert_eq!(Instruction::dyn_encode(&*decoded), payload);
-    }
-
-    #[test]
-    fn record_sccp_registry_decode_accepts_misaligned_framed_payload() {
-        let registry = InstructionRegistry::new().register_slice::<RecordSccpMessage>();
-        let name = std::any::type_name::<RecordSccpMessage>();
-        let instruction =
-            RecordSccpMessage::new(outbound_sccp_context(), vec![0xAA, 0xBB, 0xCC, 0xDD]);
-        let payload = instruction.encode();
-        let framed = frame_instruction_payload(name, &payload).expect("frame instruction payload");
-        let mut misaligned = Vec::with_capacity(framed.len() + 1);
-        misaligned.push(0xAA);
-        misaligned.extend_from_slice(&framed);
-
-        let decoded = InstructionRegistry::decode(&registry, name, &misaligned[1..])
-            .expect("constructor not found in decode map")
-            .expect("decode misaligned framed payload");
-
-        assert_eq!(Instruction::id(&*decoded), name);
-        assert_eq!(Instruction::dyn_encode(&*decoded), payload);
-    }
-
-    #[test]
-    fn instruction_box_embeds_instruction_payload_with_recorded_flags() {
-        let registry = InstructionRegistry::new().register_slice::<RecordSccpMessage>();
-        let _guard = RegistryGuard::set(registry);
-        let instruction = RecordSccpMessage::new(outbound_sccp_context(), vec![0xAA, 0xBB, 0xCC]);
-        let (_, expected_flags) = norito::codec::encode_with_header_flags(&instruction);
-        let boxed = InstructionBox::from(instruction);
-
-        let (_, framed_payload) =
-            super::encoded_instruction_pair_payload(&boxed).expect("instruction pair payload");
-
-        let view =
-            norito::core::from_bytes_view(&framed_payload).expect("framed instruction payload");
-        assert_eq!(view.flags(), expected_flags);
-    }
-
-    #[test]
-    fn frame_payload_accepts_non_static_type_name() {
-        let log = Log::new(Level::INFO, "framed".to_string());
-        let payload = log.encode();
-        let type_name = std::any::type_name::<Log>().to_string();
-        let framed =
-            frame_instruction_payload(&type_name, &payload).expect("frame instruction payload");
-        let decoded: Log = norito::decode_from_bytes(&framed).expect("decode framed payload");
-        assert_eq!(decoded, log);
-    }
-
-    #[test]
-    fn dyn_encode_matches_instruction_box() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "test".to_string(),
-        };
-        let boxed = InstructionBox::from(log.clone());
-        let expected = Instruction::dyn_encode(&*boxed);
-        let actual = Instruction::dyn_encode(&log);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn dyn_encode_into_matches_dyn_encode() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "stream encode".to_string(),
-        };
-        let expected = Instruction::dyn_encode(&log);
-        let mut actual = Vec::with_capacity(
-            Instruction::dyn_encode_capacity_hint(&log).expect("encode capacity hint"),
-        );
-
-        Instruction::dyn_encode_into(&log, &mut actual);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn opaque_instruction_dyn_encode_into_appends_bare_payload() {
-        let opaque = OpaqueInstruction {
-            wire_id: "opaque/test",
-            bare_payload: vec![0xAA, 0xBB, 0xCC],
-            framed_payload: vec![0xF0, 0xF1, 0xF2],
-        };
-        let mut actual = vec![0x11];
-
-        Instruction::dyn_encode_into(&opaque, &mut actual);
-
-        assert_eq!(actual, vec![0x11, 0xAA, 0xBB, 0xCC]);
-        assert_eq!(
-            Instruction::dyn_encode_capacity_hint(&opaque),
-            Some(opaque.bare_payload.len())
-        );
-    }
-
-    #[test]
-    fn opaque_instruction_serializes_preserved_framed_payload() {
-        let log = Log::new(Level::INFO, "opaque preserve".to_owned());
-        let wire_id = "opaque/test";
-        let bare_payload = Instruction::dyn_encode(&log);
-        let framed_payload = norito::core::frame_bare_with_header_flags::<Log>(
-            &bare_payload,
-            norito::core::default_encode_flags(),
-        )
-        .expect("frame payload");
-        let opaque = InstructionBox::from(
-            OpaqueInstruction::from_framed(wire_id, &framed_payload).expect("opaque payload"),
-        );
-
-        assert_eq!(Instruction::dyn_encode(&*opaque), bare_payload);
-        assert_eq!(
-            opaque
-                .as_any()
-                .downcast_ref::<OpaqueInstruction>()
-                .expect("opaque")
-                .framed_payload(),
-            framed_payload.as_slice()
-        );
-        assert_eq!(
-            norito::to_bytes(&opaque).expect("encode opaque"),
-            norito::to_bytes(&(wire_id.to_owned(), framed_payload)).expect("encode pair"),
-        );
-    }
-
-    #[test]
-    fn opaque_instruction_rejects_unframed_or_malformed_payloads() {
-        let log = Log::new(Level::INFO, "opaque reject raw".to_owned());
-        let raw_payload = Instruction::dyn_encode(&log);
-
-        assert!(
-            OpaqueInstruction::from_framed("opaque/raw", &raw_payload).is_err(),
-            "opaque instructions must carry a Norito-framed payload"
-        );
-        assert!(
-            OpaqueInstruction::from_framed("opaque/short", &[0x01, 0x02]).is_err(),
-            "short garbage must not be accepted as a framed opaque payload"
-        );
-    }
-
-    #[test]
-    fn as_any_downcasts() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "downcast".to_string(),
-        };
-        let instr: &dyn Instruction = &log;
-        assert!(instr.as_any().downcast_ref::<Log>().is_some());
-    }
-
-    #[test]
-    fn into_instruction_box_produces_equivalent() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "into".to_string(),
-        };
-        let boxed = Instruction::into_instruction_box(Box::new(log.clone()));
-        let expected = Instruction::dyn_encode(&*InstructionBox::from(log));
-        assert_eq!(Instruction::dyn_encode(&*boxed), expected);
-    }
-
-    #[test]
-    fn dyn_execute_does_not_panic() {
-        let log = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "exec".to_string(),
-        });
-        Instruction::dyn_execute(&*log);
-    }
-
-    #[test]
-    fn instruction_box_display() {
-        let log = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "display".to_string(),
-        });
-        assert_eq!(log.to_string(), "InstructionBox");
-    }
-
-    #[test]
-    fn norito_serialize_trait_object() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "serialize".to_string(),
-        };
-        let boxed = InstructionBox::from(log.clone());
-        let bytes = norito::core::to_bytes(&boxed).expect("serialize");
-        let archived = norito::core::from_bytes::<(String, Vec<u8>)>(&bytes).expect("from_bytes");
-        let (name, payload) =
-            norito::core::NoritoDeserialize::try_deserialize(archived).expect("deserialize");
-        assert_eq!(name, Log::WIRE_ID);
-        let bare = Instruction::dyn_encode(&log);
-        let payload_slice = payload.as_slice();
-        assert!(
-            payload_slice.starts_with(&norito::core::MAGIC),
-            "Instruction payload must include Norito header",
-        );
-        assert!(
-            payload.len() >= norito::core::Header::SIZE,
-            "Instruction payload shorter than Norito header",
-        );
-        assert_eq!(
-            &payload_slice[norito::core::Header::SIZE..],
-            bare.as_slice()
-        );
-    }
-
-    #[test]
-    fn instruction_box_direct_serialize_matches_tuple_wire_layout() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let boxed = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "tuple layout".to_string(),
-        });
-
-        for flags in [0, norito::core::default_encode_flags()] {
-            let _flags = norito::core::DecodeFlagsGuard::enter(flags);
-            let (name, payload) =
-                super::encoded_instruction_pair_payload(&boxed).expect("instruction pair payload");
-            let expected_pair = (name.to_owned(), payload);
-
-            let mut expected = Vec::new();
-            norito::core::serialize_to_buffer(&expected_pair, &mut expected)
-                .expect("serialize expected tuple");
-
-            let mut actual = Vec::new();
-            norito::core::serialize_to_buffer(&boxed, &mut actual)
-                .expect("serialize instruction box");
-
-            assert_eq!(actual, expected, "flags=0x{flags:02x}");
-        }
-    }
-
-    #[test]
-    fn instruction_box_encoded_len_exact_matches_norito() {
-        let boxed = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "exact length".to_string(),
-        });
-        let expected = norito::core::to_bytes(&boxed)
-            .expect("serialize instruction box")
-            .len()
-            - norito::core::Header::SIZE;
-
-        assert_eq!(
-            norito::core::NoritoSerialize::encoded_len_exact(&boxed)
-                .expect("instruction box exact len"),
-            expected
-        );
-    }
-
-    #[test]
-    fn instruction_box_len_hint_does_not_force_exact_inner_len() {
-        let boxed = InstructionBox::from(CustomInstruction::new("custom length hint"));
-        let exact = norito::core::NoritoSerialize::encoded_len_exact(&boxed);
-        let hint = norito::core::NoritoSerialize::encoded_len_hint(&boxed)
-            .expect("instruction box length hint");
-        let actual = norito::core::to_bytes(&boxed)
-            .expect("serialize instruction box")
-            .len()
-            - norito::core::Header::SIZE;
-
-        assert!(
-            exact.is_none() || exact == Some(actual),
-            "exact length must be absent or byte-accurate"
-        );
-        assert!(hint >= actual, "length hint must not under-reserve");
-    }
-
-    #[test]
-    fn norito_roundtrip_trait_object_deserialize() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "deserialize".to_string(),
-        };
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let boxed = InstructionBox::from(log.clone());
-        let bytes = norito::core::to_bytes(&boxed).expect("serialize");
-        let archived = norito::core::from_bytes::<InstructionBox>(&bytes).expect("from_bytes");
-        let decoded =
-            norito::core::NoritoDeserialize::try_deserialize(archived).expect("deserialize");
-        // Validate via type id and payload equality rather than downcast
-        assert_eq!(Instruction::id(&*decoded), Instruction::id(&log));
-        assert_eq!(
-            Instruction::dyn_encode(&*decoded),
-            Instruction::dyn_encode(&log)
-        );
-    }
-
-    #[test]
-    fn instruction_pair_canonical_decode_covers_payload_body() {
-        let expected = ("force-decode".to_owned(), vec![1_u8, 2, 3, 4]);
-        let framed =
-            norito::core::to_bytes(&expected).expect("serialize instruction tuple with Norito");
-        let archived =
-            norito::core::from_bytes::<(String, Vec<u8>)>(&framed).expect("decode framed tuple");
-        let decoded = norito::core::NoritoDeserialize::try_deserialize(archived).expect("decode");
-        assert_eq!(decoded, expected);
-    }
-
-    #[test]
-    fn borrowed_instruction_pair_decodes_without_owned_payload() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let expected = InstructionBox::from(Log::new(Level::INFO, "borrowed pair".to_owned()));
-        let mut bytes = Vec::new();
-        norito::core::serialize_to_buffer(&expected, &mut bytes)
-            .expect("serialize instruction box tuple");
-
-        let (decoded, used) =
-            super::decode_instruction_from_borrowed_pair(&bytes).expect("borrowed pair decode");
-
-        assert_eq!(used, bytes.len());
-        assert_eq!(Instruction::id(&*decoded), Instruction::id(&*expected));
-        assert_eq!(
-            Instruction::dyn_encode(&*decoded),
-            Instruction::dyn_encode(&*expected)
-        );
-    }
-
-    #[test]
-    fn borrowed_instruction_pair_honors_inner_frame_flags_under_outer_canonical_layout() {
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let log = Log::new(Level::INFO, "inner compact frame".to_owned());
-        let expected = InstructionBox::from(log.clone());
-        let framed_payload = framed_instruction_payload(&log);
-        assert_eq!(
-            framed_payload[norito::core::Header::SIZE - 1]
-                & norito::core::header_flags::COMPACT_LEN,
-            norito::core::header_flags::COMPACT_LEN
-        );
-
-        let _layout = norito::core::DecodeFlagsGuard::enter(0);
-        let bytes = bare_instruction_pair(Log::WIRE_ID, framed_payload);
-        let (decoded, used) =
-            super::decode_instruction_from_borrowed_pair(&bytes).expect("borrowed pair decode");
-
-        assert_eq!(used, bytes.len());
-        assert_eq!(Instruction::id(&*decoded), Instruction::id(&*expected));
-        assert_eq!(
-            Instruction::dyn_encode(&*decoded),
-            Instruction::dyn_encode(&*expected)
-        );
-    }
-
-    #[test]
-    fn instruction_box_decode_from_slice_accepts_misaligned_borrowed_pair() {
-        use norito::core::DecodeFromSlice;
-
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let expected = InstructionBox::from(Log::new(Level::INFO, "misaligned pair".to_owned()));
-        let mut bytes = vec![0xAA];
-        norito::core::serialize_to_buffer(&expected, &mut bytes)
-            .expect("serialize instruction box tuple");
-
-        let (decoded, used) =
-            InstructionBox::decode_from_slice(&bytes[1..]).expect("decode misaligned pair");
-
-        assert_eq!(used, bytes.len() - 1);
-        assert_eq!(Instruction::id(&*decoded), Instruction::id(&*expected));
-        assert_eq!(
-            Instruction::dyn_encode(&*decoded),
-            Instruction::dyn_encode(&*expected)
-        );
-    }
-
-    #[test]
-    fn instruction_box_rejects_non_norito_payload() {
-        use norito::core::DecodeFromSlice;
-
-        let err = InstructionBox::decode_from_slice(&[0x01, 0x02])
-            .expect_err("non-canonical payload must be rejected");
-        match err {
-            norito::core::Error::Message(msg) => assert!(
-                msg.contains("canonical Norito framing"),
-                "error should steer callers to the canonical encoding: {msg}"
-            ),
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn instruction_box_lossy_deserialize_maps_malformed_pair_payload_to_invalid_instruction() {
-        let malformed_pair_payload = vec![0xFF; 32];
-        let framed = norito::core::frame_bare_with_header_flags::<InstructionBox>(
-            &malformed_pair_payload,
-            norito::core::default_encode_flags(),
-        )
-        .expect("frame malformed instruction-box payload");
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed).expect("instruction-box frame");
-
-        assert!(
-            norito::core::NoritoDeserialize::try_deserialize(archived).is_err(),
-            "strict decode must reject malformed pair payloads"
-        );
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("malformed pair becomes invalid placeholder");
-
-        assert_eq!(invalid.wire_id, "<norito>");
-        assert_eq!(invalid.payload_hash, [0; 32]);
-        assert!(
-            invalid.message.len() <= 256,
-            "Norito tuple decode error should be bounded, got {} bytes",
-            invalid.message.len()
-        );
-    }
-
-    #[test]
-    fn instruction_box_decoders_reject_registered_wire_id_with_unframed_payload() {
-        use norito::core::DecodeFromSlice;
-
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let malformed_payload = vec![0x01, 0x02, 0x03];
-        let framed_pair = framed_instruction_pair(Log::WIRE_ID, malformed_payload.clone());
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed_pair).expect("instruction pair");
-
-        assert!(
-            norito::core::NoritoDeserialize::try_deserialize(archived).is_err(),
-            "strict decode must reject unframed payload bytes for registered wire ids"
-        );
-
-        let bare_pair = bare_instruction_pair(Log::WIRE_ID, malformed_payload.clone());
-        assert!(
-            InstructionBox::decode_from_slice(&bare_pair).is_err(),
-            "borrowed-pair decode must reject unframed payload bytes for registered wire ids"
-        );
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("malformed registered payload becomes invalid placeholder");
-        let expected_hash: [u8; 32] = iroha_crypto::Hash::new(&malformed_payload).into();
-
-        assert_eq!(invalid.wire_id, Log::WIRE_ID);
-        assert_eq!(invalid.payload_hash, expected_hash);
-    }
-
-    #[test]
-    fn instruction_box_strict_decoders_reject_removed_direct_instruction_pairs() {
-        use norito::core::DecodeFromSlice;
-
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let direct_register = Register::domain(Domain::new(test_domain_id()));
-        let direct_repo = repo::RepoMarginCallIsi::new(
-            "instruction_box_removed_direct"
-                .parse()
-                .expect("repo agreement id"),
-        );
-
-        for (removed_name, framed_payload) in [
-            (
-                std::any::type_name::<Register<Domain>>(),
-                framed_instruction_payload(&direct_register),
-            ),
-            (
-                repo::RepoMarginCallIsi::WIRE_ID,
-                framed_instruction_payload(&direct_repo),
-            ),
-        ] {
-            let framed_pair = framed_instruction_pair(removed_name, framed_payload.clone());
-            let archived = norito::core::from_bytes::<InstructionBox>(&framed_pair)
-                .expect("instruction pair bytes");
-            assert!(
-                norito::core::NoritoDeserialize::try_deserialize(archived).is_err(),
-                "{removed_name} must be rejected by strict InstructionBox deserialization"
-            );
-
-            let bare_pair = bare_instruction_pair(removed_name, framed_payload);
-            assert!(
-                InstructionBox::decode_from_slice(&bare_pair).is_err(),
-                "{removed_name} must be rejected by canonical borrowed-pair decoding"
-            );
-        }
-    }
-
-    #[test]
-    fn instruction_box_lossy_deserialize_maps_removed_direct_pair_to_invalid_instruction() {
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let direct_register = Register::domain(Domain::new(test_domain_id()));
-        let removed_name = std::any::type_name::<Register<Domain>>();
-        let framed_payload = framed_instruction_payload(&direct_register);
-        let framed_pair = framed_instruction_pair(removed_name, framed_payload.clone());
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed_pair).expect("instruction pair");
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("removed direct instruction becomes invalid placeholder");
-        let expected_hash: [u8; 32] = iroha_crypto::Hash::new(&framed_payload).into();
-
-        assert_eq!(invalid.wire_id, removed_name);
-        assert_eq!(invalid.payload_hash, expected_hash);
-        assert!(
-            invalid.message.contains("not registered")
-                || invalid.message.contains("unknown instruction"),
-            "invalid placeholder should preserve the decode failure: {}",
-            invalid.message
-        );
-    }
-
-    #[test]
-    fn instruction_box_strict_decoders_reject_cross_family_instruction_pairs() {
-        use norito::core::DecodeFromSlice;
-
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let register_payload = framed_instruction_payload(&RegisterBox::Domain(Register::domain(
-            Domain::new(test_domain_id()),
-        )));
-        let repo_payload = framed_instruction_payload(&repo::RepoInstructionBox::MarginCall(
-            repo::RepoMarginCallIsi::new("instruction_box_cross_family".parse().expect("repo id")),
-        ));
-
-        for (spoofed_name, mismatched_payload) in [
-            (MintBox::WIRE_ID, register_payload),
-            (settlement::SettlementInstructionBox::WIRE_ID, repo_payload),
-        ] {
-            let framed_pair = framed_instruction_pair(spoofed_name, mismatched_payload.clone());
-            let archived = norito::core::from_bytes::<InstructionBox>(&framed_pair)
-                .expect("instruction pair bytes");
-            assert!(
-                norito::core::NoritoDeserialize::try_deserialize(archived).is_err(),
-                "{spoofed_name} must reject a payload from another boxed family"
-            );
-
-            let bare_pair = bare_instruction_pair(spoofed_name, mismatched_payload);
-            assert!(
-                InstructionBox::decode_from_slice(&bare_pair).is_err(),
-                "{spoofed_name} must reject mismatched borrowed-pair payloads"
-            );
-        }
-    }
-
-    #[test]
-    fn instruction_box_lossy_deserialize_maps_cross_family_pair_to_invalid_instruction() {
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let framed_payload = framed_instruction_payload(&RegisterBox::Domain(Register::domain(
-            Domain::new(test_domain_id()),
-        )));
-        let framed_pair = framed_instruction_pair(MintBox::WIRE_ID, framed_payload.clone());
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed_pair).expect("instruction pair");
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("cross-family instruction becomes invalid placeholder");
-        let expected_hash: [u8; 32] = iroha_crypto::Hash::new(&framed_payload).into();
-
-        assert_eq!(invalid.wire_id, MintBox::WIRE_ID);
-        assert_eq!(invalid.payload_hash, expected_hash);
-    }
-
-    #[test]
-    fn instruction_box_lossy_deserialize_bounds_unknown_wire_error_message() {
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let hostile_name = format!("iroha.{}", "x".repeat(2048));
-        let framed_pair = framed_instruction_pair(&hostile_name, Vec::new());
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed_pair).expect("instruction pair");
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("unknown instruction becomes invalid placeholder");
-        let expected_hash: [u8; 32] = iroha_crypto::Hash::new([]).into();
-
-        assert_eq!(invalid.wire_id, hostile_name);
-        assert_eq!(invalid.payload_hash, expected_hash);
-        assert!(
-            invalid.message.len() <= 256,
-            "decode error should be bounded, got {} bytes",
-            invalid.message.len()
-        );
-        assert!(
-            invalid.message.contains("unknown instruction"),
-            "invalid placeholder should explain the rejected wire id"
-        );
-    }
-
-    #[test]
-    fn instruction_box_decode_from_slice_rejects_trailing_bytes_after_valid_pair() {
-        use norito::core::DecodeFromSlice;
-
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let boxed = InstructionBox::from(Log::new(Level::INFO, "pair tail".to_owned()));
-        let mut bare_pair = Vec::new();
-        norito::core::serialize_to_buffer(&boxed, &mut bare_pair)
-            .expect("serialize instruction box pair");
-        bare_pair.extend_from_slice(&[0xAA, 0x55]);
-
-        let err = InstructionBox::decode_from_slice(&bare_pair)
-            .expect_err("trailing bytes after a valid pair must be rejected");
-        match err {
-            norito::core::Error::Message(msg) => assert!(
-                msg.contains("canonical Norito framing"),
-                "error should reject non-canonical trailing bytes: {msg}"
-            ),
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn instruction_box_try_deserialize_rejects_trailing_bytes_inside_framed_pair() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-        let boxed = InstructionBox::from(Log::new(Level::INFO, "framed pair tail".to_owned()));
-        let mut bare_pair = Vec::new();
-        norito::core::serialize_to_buffer(&boxed, &mut bare_pair)
-            .expect("serialize instruction box pair");
-        bare_pair.extend_from_slice(&[0xAA, 0x55]);
-        let framed = norito::core::frame_bare_with_header_flags::<InstructionBox>(
-            &bare_pair,
-            norito::core::default_encode_flags(),
-        )
-        .expect("frame tailed instruction pair");
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed).expect("instruction box frame");
-
-        let err = norito::core::NoritoDeserialize::try_deserialize(archived)
-            .expect_err("framed instruction pairs with trailing bytes must be rejected");
-        match err {
-            norito::core::Error::Message(msg) => assert!(
-                msg.contains("canonical Norito framing"),
-                "error should reject non-canonical trailing bytes: {msg}"
-            ),
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn instruction_box_lossy_deserialize_maps_trailing_pair_bytes_to_invalid_instruction() {
-        let _guard = RegistryGuard::set(instruction_registry_with_ids![Log]);
-        let boxed = InstructionBox::from(Log::new(Level::INFO, "lossy pair tail".to_owned()));
-        let (wire_id, framed_payload) =
-            encoded_instruction_pair_payload(&boxed).expect("encoded instruction payload");
-        assert_eq!(wire_id, Log::WIRE_ID);
-        let mut bare_pair = Vec::new();
-        norito::core::serialize_to_buffer(&boxed, &mut bare_pair)
-            .expect("serialize instruction box pair");
-        bare_pair.extend_from_slice(&[0xAA, 0x55]);
-        let framed = norito::core::frame_bare_with_header_flags::<InstructionBox>(
-            &bare_pair,
-            norito::core::default_encode_flags(),
-        )
-        .expect("frame tailed instruction pair");
-        let archived =
-            norito::core::from_bytes::<InstructionBox>(&framed).expect("instruction box frame");
-
-        let decoded: InstructionBox = norito::core::NoritoDeserialize::deserialize(archived);
-        let invalid = decoded
-            .as_any()
-            .downcast_ref::<transparent::InvalidInstruction>()
-            .expect("tailed instruction pair becomes invalid placeholder");
-        let expected_hash: [u8; 32] = iroha_crypto::Hash::new(&framed_payload).into();
-
-        assert_eq!(invalid.wire_id, Log::WIRE_ID);
-        assert_eq!(invalid.payload_hash, expected_hash);
-        assert!(
-            invalid.message.contains("canonical Norito framing"),
-            "invalid placeholder should explain non-canonical trailing bytes: {}",
-            invalid.message
-        );
-    }
-
-    #[test]
-    fn const_vec_instruction_box_decodes_with_varint_tail() {
-        let _guard = RegistryGuard::set(instruction_registry![Log]);
-
-        let instruction = InstructionBox::from(Log {
-            level: Level::INFO,
-            msg: "varint tail regression".to_owned(),
-        });
-        let expected = vec![instruction.clone()];
-        let original = ConstVec::from(expected.clone());
-
-        let framed = norito::core::to_bytes(&original).expect("serialize ConstVec<InstructionBox>");
-        let flags = framed[norito::core::Header::SIZE - 1];
-        let payload = &framed[norito::core::Header::SIZE..];
-        let mut mutated = payload.to_vec();
-
-        let (len, used_hdr) = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            norito::core::read_seq_len_slice(&mutated).expect("sequence header")
-        };
-        eprintln!("const_vec len={len} used_hdr={used_hdr}");
-        assert_eq!(len, expected.len());
-
-        {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            let mut cursor = used_hdr;
-            for _ in 0..len {
-                let (_, hdr) =
-                    norito::core::read_len_dyn_slice(&mutated[cursor..]).expect("element header");
-                eprintln!("const_vec element hdr={hdr}");
-                for byte in &mut mutated[cursor..cursor + hdr] {
-                    *byte = 0;
-                }
-                cursor += hdr;
-            }
-        }
-
-        let decoded = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(flags);
-            let (value, used) =
-                norito::core::decode_field_canonical::<ConstVec<InstructionBox>>(&mutated)
-                    .expect("decode const vec from tail offsets");
-            assert!(used > 0);
-            value
-        };
-        norito::core::reset_decode_state();
-        assert_eq!(decoded.into_vec(), expected);
-    }
-
-    #[test]
-    fn encode_as_instruction_box_uses_encode() {
-        let log = Log {
-            level: Level::INFO,
-            msg: "encode".to_string(),
-        };
-        let expected = log.encode();
-        let actual = BuiltInInstruction::encode_as_instruction_box(&log);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn default_registry_roundtrip_selected_instructions() {
-        // Install default registry covering built-ins and keep a local handle
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-        let local_registry = crate::instruction_registry::default();
-
-        // Build a small suite of representative instructions
-        let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let account_id = AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .unwrap(),
-        );
-        let asset_def_id: AssetDefinitionId =
-            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("wonderland", "universal").unwrap(),
-                "rose".parse().unwrap(),
-            );
-        let asset_id = AssetId::of(asset_def_id.clone(), account_id.clone());
-        let nft_id: NftId = "n0$wonderland".parse().unwrap();
-        let role_id: RoleId = "auditor".parse().unwrap();
-        let key: Name = "k".parse().unwrap();
-
-        let cases: Vec<InstructionBox> = vec![
-            // Register/Unregister
-            Register::domain(Domain::new(domain_id.clone())).into(),
-            Unregister::domain(domain_id.clone()).into(),
-            // Set/Remove metadata
-            SetKeyValue::domain(domain_id.clone(), key.clone(), Json::new(1u32)).into(),
-            RemoveKeyValue::domain(domain_id.clone(), key.clone()).into(),
-            // Mint/Burn asset
-            Mint::asset_quantity(10_u32, asset_id.clone()).into(),
-            Burn::asset_quantity(5_u32, asset_id.clone()).into(),
-            // Transfer asset
-            Transfer::asset_quantity(asset_id.clone(), 1_u32, account_id.clone()).into(),
-            // NFT register + transfer
-            Register::nft(Nft::new(nft_id.clone(), Metadata::default())).into(),
-            Transfer::nft(account_id.clone(), nft_id.clone(), account_id.clone()).into(),
-            // Grant/Revoke role
-            Grant::account_role(role_id.clone(), account_id.clone()).into(),
-            Revoke::account_role(role_id.clone(), account_id.clone()).into(),
-            // SetParameter
-            SetParameter::new(Parameter::Transaction(
-                crate::parameter::TransactionParameter::MaxInstructions(nonzero_ext::nonzero!(
-                    10_u64
-                )),
-            ))
-            .into(),
-            // Log
-            Log::new(Level::INFO, "hello".into()).into(),
-        ];
-
-        for instr in cases {
-            let bytes = norito::to_bytes(&instr).expect("serialize");
-            // Decode without relying on the global registry during this window
-            let (name, payload) = norito::decode_from_bytes::<(String, Vec<u8>)>(&bytes)
-                .expect("extract tag + payload");
-            let decoded = local_registry
-                .decode(&name, &payload)
-                .unwrap_or_else(|| panic!("instruction `{name}` is not registered"))
-                .expect("decode via default registry");
-            assert_eq!(instr, decoded);
-        }
-    }
-
-    #[test]
-    fn revoke_encode_as_instruction_box_uses_encode() {
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let signatory = "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-            .parse()
-            .unwrap();
-        let account_id = AccountId::new(signatory);
-        let permission = Permission::new("dummy".parse().unwrap(), Json::new(()));
-        let revoke = Revoke::account_permission(permission, account_id);
-        let expected = revoke.encode();
-        let actual = BuiltInInstruction::encode_as_instruction_box(&revoke);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn discriminant_roundtrip() {
-        check_enum!(SetKeyValueType {
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Trigger
-        });
-        check_enum!(RemoveKeyValueType {
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Trigger
-        });
-        check_enum!(RegisterType {
-            Peer,
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Role,
-            Trigger
-        });
-        check_enum!(UnregisterType {
-            Peer,
-            Domain,
-            Account,
-            AssetDefinition,
-            Nft,
-            Role,
-            Trigger
-        });
-        check_enum!(MintType {
-            Asset,
-            TriggerRepetitions
-        });
-        check_enum!(BurnType {
-            Asset,
-            TriggerRepetitions
-        });
-        check_enum!(TransferType {
-            Domain,
-            AssetDefinition,
-            Asset,
-            Nft
-        });
-        check_enum!(GrantType {
-            Permission,
-            Role,
-            RolePermission
-        });
-        check_enum!(RevokeType {
-            Permission,
-            Role,
-            RolePermission
-        });
-    }
-
-    #[test]
-    fn ordering_is_preserved_across_roundtrip() {
-        // Ensure the total ordering of InstructionBox is stable after Norito roundtrip.
-        let _guard = RegistryGuard::set(crate::instruction_registry::default());
-
-        let domain_id: DomainId = DomainId::try_new("alice", "universal").unwrap();
-        let account_id = AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .expect("public key"),
-        );
-        let asset_def_id: AssetDefinitionId =
-            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("alice", "universal").unwrap(),
-                "coin".parse().unwrap(),
-            );
-        let asset_id = AssetId::of(asset_def_id.clone(), account_id.clone());
-        let role_id: RoleId = "auditor".parse().unwrap();
-
-        let mut instrs = vec![
-            Register::domain(Domain::new(domain_id.clone())).into(),
-            Grant::account_role(role_id.clone(), account_id.clone()).into(),
-            Mint::asset_quantity(5_u32, asset_id.clone()).into(),
-            Transfer::asset_quantity(asset_id.clone(), 1_u32, account_id.clone()).into(),
-            Burn::asset_quantity(1_u32, asset_id.clone()).into(),
-            Unregister::domain(domain_id.clone()).into(),
-            Log::new(Level::INFO, "x".into()).into(),
-        ];
-        // Sort by Ord
-        instrs.sort();
-        // Roundtrip each via Norito bytes
-        let rt: Vec<InstructionBox> = instrs
-            .iter()
-            // Explicitly specify the generic type so the compiler knows which
-            // `NoritoSerialize` implementation to use for the `InstructionBox`
-            // trait object reference.
-            .map(|i| norito::to_bytes::<InstructionBox>(i).expect("encode"))
-            .map(|b| norito::decode_from_bytes::<InstructionBox>(&b).expect("decode"))
-            .collect();
-        let mut rt_sorted = rt.clone();
-        rt_sorted.sort();
-        assert_eq!(instrs, rt_sorted);
-    }
-
-    include!("default_registry_tail_test.rs");
-}
+#[path = "instruction_enum_tests.rs"]
+mod tests;

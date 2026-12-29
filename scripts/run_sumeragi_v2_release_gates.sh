@@ -2,6 +2,7 @@
 # Execute the source-bound Sumeragi v2 PR or production-release corridor.
 
 set -euo pipefail
+umask 077
 
 profile="${1:---pr}"
 if [[ $# -gt 1 ]] || [[ "$profile" != "--pr" && "$profile" != "--release" ]]; then
@@ -10,6 +11,27 @@ if [[ $# -gt 1 ]] || [[ "$profile" != "--pr" && "$profile" != "--release" ]]; th
 fi
 
 readonly repo_root="$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd -P)"
+
+configure_release_framework_python_loader() {
+  local python_executable="$1"
+  local suffix=/bin/python3
+  if [[ "$python_executable" != *"$suffix" ]]; then
+    return 0
+  fi
+  local runtime_root="${python_executable%"$suffix"}"
+  local dylib_root="${runtime_root}/lib/iroha-dylibs"
+  if [[ ! -d "$dylib_root" || -L "$dylib_root" ]]; then
+    return 0
+  fi
+  if [[ ! -d "$runtime_root" || -L "$runtime_root" \
+    || ! -f "$python_executable" || -L "$python_executable" ]]; then
+    echo "framework Python runtime loader roots are not regular and internal" >&2
+    return 1
+  fi
+  export DYLD_FRAMEWORK_PATH="$runtime_root"
+  export DYLD_LIBRARY_PATH="$dylib_root"
+}
+
 # A production release is launched only by the externally authenticated
 # bootstrap.  Validate that capability before changing the bootstrap's closed
 # environment or executing any other candidate helper.  The sealed child is
@@ -38,6 +60,15 @@ if [[ "$profile" == "--release" \
     echo "production release requires matching protected runtime-helper aliases" >&2
     exit 1
   fi
+  if [[ -z "${SUMERAGI_V2_RELEASE_TOOL_PROBE_HELPER:-}" \
+    || "$SUMERAGI_V2_RELEASE_TOOL_PROBE_HELPER" \
+      != "${IROHA_RELEASE_TOOL_PROBE_HELPER:-}" \
+    || -z "${SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256:-}" \
+    || "$SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256" \
+      != "${IROHA_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256:-}" ]]; then
+    echo "production release requires matching protected tool-probe aliases" >&2
+    exit 1
+  fi
   if [[ -z "${SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256:-}" \
     || "${SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256}" \
       != "${IROHA_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256:-}" ]]; then
@@ -50,7 +81,18 @@ if [[ "$profile" == "--release" \
     exit 1
   fi
   bootstrap_python="${SUMERAGI_V2_RELEASE_BOOTSTRAP_EVIDENCE_DIR}/python3"
-  if [[ ! -f "$bootstrap_python" || ! -x "$bootstrap_python" ]]; then
+  bootstrap_framework_python="${SUMERAGI_V2_RELEASE_BOOTSTRAP_EVIDENCE_DIR}/python-runtime/bin/python3"
+  if [[ -f "$bootstrap_framework_python" \
+    && ! -L "$bootstrap_framework_python" ]]; then
+    if [[ -e "$bootstrap_python" || -L "$bootstrap_python" ]]; then
+      echo "production release bootstrap Python archive is ambiguous" >&2
+      exit 1
+    fi
+    bootstrap_python="$bootstrap_framework_python"
+  fi
+  unset bootstrap_framework_python
+  if [[ ! -f "$bootstrap_python" || -L "$bootstrap_python" \
+    || ! -x "$bootstrap_python" ]]; then
     echo "production release requires the bootstrap-archived Python" >&2
     exit 1
   fi
@@ -71,11 +113,33 @@ if [[ "$profile" == "--release" \
     echo "production release requires IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST from the authenticated bootstrap environment" >&2
     exit 1
   fi
+  if [[ -z "${IROHA_RELEASE_SDK_DEPENDENCY_BUNDLE_MANIFEST:-}" \
+    || ! "${IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256:-}" \
+      =~ ^[0-9a-f]{64}$ ]]; then
+    echo "production release requires one protected SDK dependency manifest and digest" >&2
+    exit 1
+  fi
+fi
+if [[ "$profile" == "--release" ]]; then
+  if [[ "${IROHA_RELEASE_SEALED_WORKTREE:-0}" == 1 ]]; then
+    configure_release_framework_python_loader \
+      "${IROHA_RELEASE_PYTHON_BIN:-}" || exit $?
+  else
+    configure_release_framework_python_loader "$bootstrap_python" || exit $?
+  fi
 fi
 readonly inherited_cargo_cache_home="${CARGO_HOME:-${HOME:-}/.cargo}"
 cd "$repo_root"
 if [[ "$profile" == "--release" ]]; then
-  export IROHA_RELEASE_POLICY_PYTHON="${IROHA_RELEASE_PYTHON_BIN:-$bootstrap_python}"
+  if [[ "${IROHA_RELEASE_SEALED_WORKTREE:-0}" == 1 ]]; then
+    if [[ -z "${IROHA_RELEASE_PYTHON_BIN:-}" ]]; then
+      echo "production release sealed child requires its authenticated Python" >&2
+      exit 1
+    fi
+    export IROHA_RELEASE_POLICY_PYTHON="$IROHA_RELEASE_PYTHON_BIN"
+  else
+    export IROHA_RELEASE_POLICY_PYTHON="$bootstrap_python"
+  fi
 fi
 # Every real-network leg in this parent shell must fail rather than translate a
 # socket/sandbox denial into a successful developer skip.
@@ -89,6 +153,7 @@ unset IROHA_TEST_BUILD_PROFILE IROHA_TEST_BUILD_TIMEOUT_MS PROFILE
 unset TLAPM_BIN TLAPM_STDLIB TLA2TOOLS_JAR
 unset APALACHE_BIN APALACHE_INSTALL_ROOT
 unset JAVA_BIN SUMERAGI_V2_TLC_PROFILE SUMERAGI_TLAPS_THREADS
+unset IROHA_RELEASE_FORMAL_PROCESS_OBSERVATION_MODE
 unset SUMERAGI_V2_FORMAL_EVIDENCE_DIR SUMERAGI_V2_CHAOS_EVIDENCE_DIR
 unset SUMERAGI_V2_SEED_MATRIX_EVIDENCE_DIR
 unset PYTEST_ADDOPTS PYTHONPATH NODE_OPTIONS
@@ -134,51 +199,33 @@ export GIT_CONFIG_VALUE_0=/dev/null
 export GIT_CONFIG_KEY_1=core.fsmonitor
 export GIT_CONFIG_VALUE_1=false
 
-sha256_file() {
+readonly release_runner_support_components=(
+  scripts/run_sumeragi_v2_release_gates_support.sh
+)
+readonly release_runner_support_sha256="1c112ff344866044a830811900e77a8f0efc30f0b6b4a688997f2eb07959563d"
+if ((${#release_runner_support_components[@]} != 1)); then
+  echo "release runner support manifest is invalid" >&2
+  exit 1
+fi
+release_runner_support_path="${repo_root}/${release_runner_support_components[0]}"
+if [[ ! -f "$release_runner_support_path" || -L "$release_runner_support_path" ]]; then
+  echo "release runner support component must be a regular non-symlink file" >&2
+  exit 1
+fi
+release_runner_support_observed_sha256="$(
   python3 -I -S -c \
     'from pathlib import Path; import hashlib, sys; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' \
-    "$1"
-}
+    "$release_runner_support_path"
+)" || exit $?
+if [[ "$release_runner_support_observed_sha256" != "$release_runner_support_sha256" ]]; then
+  echo "release runner support component digest mismatch" >&2
+  exit 1
+fi
+# The sealed release boundary is owner-private and quiescent while the exact
+# authenticated bytes are lexically loaded; it does not claim same-UID defense.
+source "${repo_root}/scripts/run_sumeragi_v2_release_gates_support.sh"
+unset release_runner_support_path release_runner_support_observed_sha256
 
-canonical_executable() {
-  local executable
-  executable="$(command -v "$1")" || return 1
-  python3 -I -S -c \
-    'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
-    "$executable"
-}
-
-canonical_git_executable() {
-  local executable
-  executable="$(canonical_executable git)" || return 1
-  # `/usr/bin/git` on macOS is an xcode-select launcher. Archiving that shim
-  # would leave the selected developer-tool Git binary outside the protected
-  # digest and evidence directory. Resolve the implementation that the shim
-  # would execute; the caller-supplied SHA-256 policy below then authenticates
-  # those exact bytes before they are used.
-  if [[ "$(uname -s)" == Darwin && "$executable" == /usr/bin/git ]]; then
-    executable="$(/usr/bin/xcrun --find git)" || return 1
-    executable="$(canonical_path "$executable")" || return 1
-  fi
-  printf '%s\n' "$executable"
-}
-
-canonical_path() {
-  python3 -I -S -c \
-    'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
-    "$1"
-}
-
-resolve_pinned_rust_tool_executable() {
-  local rustup_bin="$1"
-  local tool="$2"
-  local resolved_tool
-
-  resolved_tool="$(
-    RUSTUP_AUTO_INSTALL=0 "$rustup_bin" which --toolchain 1.93.1 "$tool"
-  )" || return 1
-  canonical_path "$resolved_tool"
-}
 
 if [[ "$profile" != "--release" && "${IROHA_RELEASE_PRIVATE_PR:-0}" != 1 ]]; then
   pr_rustup_bin="$(canonical_executable rustup)" || {
@@ -202,18 +249,6 @@ fi
 if [[ "${IROHA_RELEASE_PRIVATE_PR:-0}" != 1 ]]; then
   unset RUSTUP_HOME
 fi
-release_identity_json() {
-  python3 -I -S scripts/compute_workspace_source_manifest.py \
-    --root "$repo_root" \
-    --release-identity-json
-}
-identity_field() {
-  local identity_path="$1"
-  local field="$2"
-  python3 -I -S -c \
-    'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]])' \
-    "$identity_path" "$field"
-}
 # PR validation is deliberately developer evidence, not signed release
 # evidence. Even so, execute every build-capable child in a private independent
 # clone with private runtime roots so neither the caller source nor its Cargo
@@ -358,6 +393,24 @@ PY
     "$pr_python_bin" "$pr_git_bin" "$pr_bash_bin" "$pr_cargo_source" "$pr_rustc_source"
     "$pr_git_upload_pack_bin" "$pr_git_index_pack_bin"
   )
+  pr_shell_utility_names=(
+    awk basename cat chmod cmp cp cut diff dirname env find grep ln ls mkdir
+    mkfifo mktemp mv openssl rm rmdir sed sh sleep tail tee tr uname wc xargs
+  )
+  if [[ "$(uname -s)" == Darwin ]]; then
+    pr_shell_utility_names+=(shasum)
+  else
+    pr_shell_utility_names+=(sha256sum)
+  fi
+  for pr_shell_utility_name in "${pr_shell_utility_names[@]}"; do
+    pr_shell_utility_source="$(
+      canonical_executable "$pr_shell_utility_name"
+    )" || {
+      echo "private PR command closure lacks ${pr_shell_utility_name}" >&2
+      exit 1
+    }
+    pr_runtime_sources+=("$pr_shell_utility_source")
+  done
   pr_runtime_arguments=()
   for pr_runtime_source in "${pr_runtime_sources[@]}"; do
     pr_runtime_arguments+=(--runtime-source "$pr_runtime_source")
@@ -387,7 +440,7 @@ PY
     trap - EXIT
     unset OLDPWD
     exec 9<&-
-    /usr/bin/env -i \
+    "$pr_bin/env" -i \
     IROHA_RELEASE_PRIVATE_PR=1 \
     IROHA_RELEASE_PRIVATE_PR_SOURCE_SEALED=1 \
     IROHA_RELEASE_INVOCATION_ROOT="$pr_invocation_root" \
@@ -409,7 +462,7 @@ PY
     CARGO_TARGET_DIR="$pr_target_root" \
     RUSTUP_HOME="$pr_host_root/rustup-home" \
     HOME="$pr_host_root/home" TMPDIR="$pr_host_root/tmp" TMP="$pr_host_root/tmp" \
-    TEMP="$pr_host_root/tmp" XDG_CACHE_HOME="$pr_host_root/cache" PATH="$pr_bin:/usr/bin:/bin" LANG=C LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 \
+    TEMP="$pr_host_root/tmp" XDG_CACHE_HOME="$pr_host_root/cache" PATH="$pr_bin" LANG=C LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 \
     "$pr_bin/bash" "$pr_source_root/scripts/run_sumeragi_v2_release_gates.sh" --pr
   )
   pr_status=$?
@@ -444,7 +497,7 @@ if [[ "$profile" == "--pr" && "${IROHA_RELEASE_PRIVATE_PR:-0}" == 1 ]]; then
   "$IROHA_RELEASE_PR_PYTHON_BIN" -I -S \
     "$repo_root/scripts/seal_workspace_source.py" \
     --verify --root "$repo_root" --no-writable-paths
-  export PATH="$IROHA_RELEASE_PR_BIN:/usr/bin:/bin" GIT_EXEC_PATH="$IROHA_RELEASE_PR_BIN"
+  export PATH="$IROHA_RELEASE_PR_BIN" GIT_EXEC_PATH="$IROHA_RELEASE_PR_BIN"
 fi
 
 # Production evidence never executes in the caller's mutable checkout. Require
@@ -474,6 +527,17 @@ if [[ "$profile" == "--release" && "${IROHA_RELEASE_SEALED_WORKTREE:-0}" != 1 ]]
     exit 1
   fi
   readonly release_runtime_helper
+  release_tool_probe_helper="$(
+    canonical_path "$SUMERAGI_V2_RELEASE_TOOL_PROBE_HELPER"
+  )" || exit 1
+  if [[ "$release_tool_probe_helper" \
+      != "$release_bootstrap_evidence_dir/probe-release-tools.py" \
+    || "$(sha256_file "$release_tool_probe_helper")" \
+      != "$SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256" ]]; then
+    echo "protected tool-probe helper escaped or changed after bootstrap" >&2
+    exit 1
+  fi
+  readonly release_tool_probe_helper
   release_scaling_source_manifest="$(
     canonical_path "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"
   )" || {
@@ -489,6 +553,24 @@ if [[ "$profile" == "--release" && "${IROHA_RELEASE_SEALED_WORKTREE:-0}" != 1 ]]
     exit 1
   fi
   readonly release_scaling_source_manifest
+  release_sdk_dependency_bundle_manifest="$(
+    canonical_path "$IROHA_RELEASE_SDK_DEPENDENCY_BUNDLE_MANIFEST"
+  )" || {
+    echo "the protected SDK dependency manifest is unavailable" >&2
+    exit 1
+  }
+  if [[ "$release_sdk_dependency_bundle_manifest" \
+      != "$release_bootstrap_evidence_dir/sdk-dependency-bundle-manifest.json" \
+    || "$release_sdk_dependency_bundle_manifest" \
+      != "$IROHA_RELEASE_SDK_DEPENDENCY_BUNDLE_MANIFEST" \
+    || ! -f "$release_sdk_dependency_bundle_manifest" \
+    || -L "$release_sdk_dependency_bundle_manifest" \
+    || "$(sha256_file "$release_sdk_dependency_bundle_manifest")" \
+      != "$IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256" ]]; then
+    echo "SDK dependency manifest escaped or changed after bootstrap" >&2
+    exit 1
+  fi
+  readonly release_sdk_dependency_bundle_manifest
   release_git_bin="$(canonical_git_executable)" || {
     echo "a resolved Git executable is required for the release corridor" >&2
     exit 1
@@ -516,7 +598,7 @@ if [[ "$profile" == "--release" && "${IROHA_RELEASE_SEALED_WORKTREE:-0}" != 1 ]]
   readonly release_git_bin release_ssh_keygen_bin release_python_bin release_bash_bin
   if [[ "$release_git_bin" != "$release_bootstrap_evidence_dir/git" \
     || "$release_ssh_keygen_bin" != "$release_bootstrap_evidence_dir/ssh-keygen" \
-    || "$release_python_bin" != "$release_bootstrap_evidence_dir/python3" \
+    || "$release_python_bin" != "$bootstrap_python" \
     || "$release_bash_bin" != "$release_bootstrap_evidence_dir/bash" ]]; then
     echo "release executables escaped the authenticated bootstrap archive" >&2
     exit 1
@@ -799,18 +881,30 @@ if hashlib.sha256(marker_bytes).hexdigest() != expected_marker_digest:
     raise SystemExit("bootstrap marker changed before Git helper validation")
 marker = json.loads(marker_bytes)
 tools = marker.get("runner", {}).get("tools", {})
-for name in ("git-upload-pack", "git-index-pack"):
+expected_tools = {
+    "awk", "basename", "cargo", "cargo-verus", "cat", "chmod", "cmp", "cp",
+    "cut", "diff", "dirname", "env", "find", "git-index-pack",
+    "git-upload-pack", "grep", "java", "ln", "ls", "mkdir", "mkfifo",
+    "mktemp", "mv", "node", "openssl", "rm", "rmdir", "rustc", "sed", "sh",
+    "sleep", "swift", "tail", "tee", "tlapm", "tr", "uname", "verus", "wc",
+    "xargs", "shasum" if sys.platform == "darwin" else "sha256sum",
+}
+if not isinstance(tools, dict) or set(tools) != expected_tools:
+    raise SystemExit("production release runner-tool command closure is not exact")
+for name in sorted(expected_tools):
     record = tools.get(name)
     alias = exec_path / name
     if not isinstance(record, dict) or set(record) != {
-        "alias_name", "alias_path", "sha256", "size_bytes", "source_mode", "source_path"
+        "archive_id", "alias_name", "archive_name", "mode", "sha256", "size_bytes"
     }:
-        raise SystemExit(f"production release lacks authenticated Git helper {name}")
-    source = Path(record["source_path"])
+        raise SystemExit(f"production release lacks authenticated runner tool {name}")
+    expected_archive_name = f"runner-tools/{name}"
+    archive = exec_path.parent / expected_archive_name
+    relative_target = os.path.relpath(archive, alias.parent)
     alias_metadata = alias.lstat()
-    source_metadata = source.lstat()
+    archive_metadata = archive.lstat()
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(source, flags)
+    descriptor = os.open(archive, flags)
     try:
         opened = os.fstat(descriptor)
         digest = hashlib.sha256()
@@ -819,28 +913,29 @@ for name in ("git-upload-pack", "git-index-pack"):
         source_after = os.fstat(descriptor)
     finally:
         os.close(descriptor)
-    path_after = source.lstat()
+    path_after = archive.lstat()
     alias_after = alias.lstat()
     stable_fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
     if (
         record["alias_name"] != name
-        or record["alias_path"] != str(alias)
+        or record["archive_id"] != f"release-runner-tool.{name}.v1"
+        or record["archive_name"] != expected_archive_name
         or not stat.S_ISLNK(alias_metadata.st_mode)
-        or os.readlink(alias) != str(source)
-        or source.resolve(strict=True) != source
-        or stat.S_ISLNK(source_metadata.st_mode)
-        or not stat.S_ISREG(source_metadata.st_mode)
-        or any(getattr(source_metadata, field) != getattr(opened, field) or getattr(opened, field) != getattr(source_after, field) or getattr(source_after, field) != getattr(path_after, field) for field in stable_fields)
+        or os.readlink(alias) != relative_target
+        or archive.resolve(strict=True) != archive
+        or stat.S_ISLNK(archive_metadata.st_mode)
+        or not stat.S_ISREG(archive_metadata.st_mode)
+        or any(getattr(archive_metadata, field) != getattr(opened, field) or getattr(opened, field) != getattr(source_after, field) or getattr(source_after, field) != getattr(path_after, field) for field in stable_fields)
         or (alias_metadata.st_dev, alias_metadata.st_ino, alias_metadata.st_mode) != (alias_after.st_dev, alias_after.st_ino, alias_after.st_mode)
-        or os.readlink(alias) != str(source)
-        or source_metadata.st_uid not in {0, os.geteuid()}
-        or source_metadata.st_mode & 0o022
-        or source_metadata.st_mode & 0o111 == 0
-        or source_metadata.st_size != record["size_bytes"]
-        or format(stat.S_IMODE(source_metadata.st_mode), "04o") != record["source_mode"]
+        or os.readlink(alias) != relative_target
+        or archive_metadata.st_uid != os.geteuid()
+        or archive_metadata.st_nlink != 1
+        or stat.S_IMODE(archive_metadata.st_mode) != 0o500
+        or archive_metadata.st_size != record["size_bytes"]
+        or record["mode"] != "0500"
         or digest.hexdigest() != record["sha256"]
     ):
-        raise SystemExit(f"authenticated Git helper {name} changed")
+        raise SystemExit(f"authenticated runner tool {name} changed")
 PY
   mkdir -m 0700 -- "$release_target_root" "$release_host_root"
   "$release_python_bin" -I -S - \
@@ -948,13 +1043,32 @@ PY
     echo "candidate identity changed while the independent mirror was created" >&2
     exit 1
   fi
+  release_shell_utility_names=(
+    awk basename cat chmod cmp cp cut diff dirname env find grep ln ls mkdir
+    mkfifo mktemp mv openssl rm rmdir sed sh sleep tail tee tr uname wc xargs
+  )
+  if [[ "$(uname -s)" == Darwin ]]; then
+    release_shell_utility_names+=(shasum)
+  else
+    release_shell_utility_names+=(sha256sum)
+  fi
   release_runtime_sources=(
     "$release_python_bin" "$release_git_bin" "$release_ssh_keygen_bin" "$release_bash_bin"
+    "$release_bootstrap_evidence_dir/copy-release-runtime.py"
     "$release_cargo_bin" "$release_rustc_bin" "$release_node_bin" "$release_swift_bin"
     "$release_tlapm_bin" "$release_java_bin" "$release_verus_bin" "$release_cargo_verus_bin"
     "$release_tla2tools_jar" "$release_tlapm_stdlib"
     "$release_git_exec_path/git-upload-pack" "$release_git_exec_path/git-index-pack"
   )
+  for release_shell_utility_name in "${release_shell_utility_names[@]}"; do
+    release_shell_utility_source="$(
+      canonical_executable "$release_shell_utility_name"
+    )" || {
+      echo "authenticated bootstrap runner-tool closure lacks ${release_shell_utility_name}" >&2
+      exit 1
+    }
+    release_runtime_sources+=("$release_shell_utility_source")
+  done
   release_runtime_arguments=()
   for release_runtime_source in "${release_runtime_sources[@]}"; do
     release_runtime_arguments+=(--runtime-source "$release_runtime_source")
@@ -964,6 +1078,166 @@ PY
     --copy-runtime --runtime-root "$release_child_runtime" \
     --runtime-inventory "$release_runtime_inventory" "${release_runtime_arguments[@]}"
   readonly release_runtime_inventory_sha256="$(sha256_file "$release_runtime_inventory")"
+  release_child_loader_environment=()
+  if [[ -d "$release_child_runtime/lib/iroha-dylibs" \
+    && ! -L "$release_child_runtime/lib/iroha-dylibs" ]]; then
+    if [[ -L "$release_child_runtime" \
+      || ! -f "$release_child_bin/python3" \
+      || -L "$release_child_bin/python3" ]]; then
+      echo "private framework Python runtime loader roots are unsafe" >&2
+      exit 1
+    fi
+    release_child_loader_environment=(
+      "DYLD_FRAMEWORK_PATH=$release_child_runtime"
+      "DYLD_LIBRARY_PATH=$release_child_runtime/lib/iroha-dylibs"
+    )
+  fi
+  readonly -a release_child_loader_environment
+  run_release_child_python() {
+    if ((${#release_child_loader_environment[@]})); then
+      DYLD_FRAMEWORK_PATH="$release_child_runtime" \
+      DYLD_LIBRARY_PATH="$release_child_runtime/lib/iroha-dylibs" \
+        "$release_child_bin/python3" "$@"
+    else
+      "$release_child_bin/python3" "$@"
+    fi
+  }
+  readonly release_runtime_tool_probe_manifest="$release_invocation_root/runtime-tool-probe-manifest.json"
+  readonly release_runtime_tool_probe_result="$release_invocation_root/runtime-tool-probe-result.json"
+  readonly release_runtime_tool_probe_output="$release_invocation_root/.runtime-tool-probe-result.tmp"
+  "$release_python_bin" -I -S - \
+    "$release_child_runtime" "$release_runtime_tool_probe_manifest" <<'PY'
+from pathlib import Path
+import hashlib
+import json
+import os
+import stat
+import sys
+
+runtime = Path(sys.argv[1]).resolve(strict=True)
+manifest = Path(sys.argv[2])
+digest_name = "shasum" if sys.platform == "darwin" else "sha256sum"
+names = {
+    "awk", "basename", "cargo", "cargo-verus", "cat", "chmod", "cmp",
+    "cp", "cut", "diff", "dirname", "env", "find", "git-index-pack",
+    "git-upload-pack", "grep", "java", "ln", "ls", "mkdir", "mkfifo",
+    "mktemp", "mv", "node", "openssl", "rm", "rmdir", "rustc", "sed",
+    "sh", digest_name, "sleep", "swift", "tail", "tee", "tlapm", "tr",
+    "uname", "verus", "wc", "xargs",
+}
+if len(names) != 41:
+    raise SystemExit("runtime release-tool name closure is not exact")
+
+def tool_path(name: str) -> Path:
+    if name in {"cargo", "rustc"}:
+        return runtime / "rust-toolchain" / "bin" / name
+    if name == "swift":
+        return runtime / "swift-toolchain" / "bin" / name
+    if name == "java":
+        return runtime / "java-runtime" / "bin" / name
+    if name in {"verus", "cargo-verus"}:
+        return runtime / "verus-distribution" / name
+    return runtime / "bin" / name
+
+tools = {}
+for name in sorted(names):
+    path = tool_path(name)
+    before = path.lstat()
+    if (
+        path.resolve(strict=True) != path
+        or stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISREG(before.st_mode)
+        or before.st_uid != os.geteuid()
+        or before.st_nlink != 1
+        or stat.S_IMODE(before.st_mode) != 0o500
+    ):
+        raise SystemExit(f"private runtime tool {name} is unsafe")
+    data = path.read_bytes()
+    after = path.lstat()
+    if any(
+        getattr(before, field) != getattr(after, field)
+        for field in (
+            "st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size",
+            "st_mtime_ns", "st_ctime_ns",
+        )
+    ):
+        raise SystemExit(f"private runtime tool {name} changed while hashed")
+    tools[name] = {
+        "archive_id": f"release-runtime-tool.{name}.v1",
+        "path": str(path),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+payload = (json.dumps(
+    {"schema_version": 1, "tools": tools},
+    ensure_ascii=True, separators=(",", ":"), sort_keys=True,
+) + "\n").encode("ascii")
+descriptor = os.open(
+    manifest,
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+    0o400,
+)
+try:
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise SystemExit("runtime tool-probe manifest write was incomplete")
+        view = view[written:]
+    os.fchmod(descriptor, 0o400)
+    os.fsync(descriptor)
+finally:
+    os.close(descriptor)
+PY
+  readonly release_runtime_tool_probe_manifest_sha256="$(
+    sha256_file "$release_runtime_tool_probe_manifest"
+  )"
+  run_release_child_python -I -S "$release_tool_probe_helper" \
+    --tool-manifest "$release_runtime_tool_probe_manifest" \
+    --expected-tool-manifest-sha256 \
+      "$release_runtime_tool_probe_manifest_sha256" \
+    --probe-root "$release_invocation_root/.runtime-tool-probe" \
+    >"$release_runtime_tool_probe_output"
+  "$release_python_bin" -I -S - \
+    "$release_runtime_tool_probe_output" "$release_runtime_tool_probe_result" <<'PY'
+from pathlib import Path
+import json
+import os
+import sys
+
+source, target = map(Path, sys.argv[1:])
+data = source.read_bytes()
+if len(data) > 1024 * 1024:
+    raise SystemExit("runtime tool-probe result exceeds its byte bound")
+try:
+    value = json.loads(data)
+except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    raise SystemExit("runtime tool-probe result is malformed") from error
+canonical = (json.dumps(
+    value, ensure_ascii=True, separators=(",", ":"), sort_keys=True,
+) + "\n").encode("ascii")
+if data != canonical:
+    raise SystemExit("runtime tool-probe result is not canonical")
+descriptor = os.open(
+    target,
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+    0o400,
+)
+try:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise SystemExit("runtime tool-probe result write was incomplete")
+        view = view[written:]
+    os.fchmod(descriptor, 0o400)
+    os.fsync(descriptor)
+finally:
+    os.close(descriptor)
+source.unlink()
+PY
+  readonly release_runtime_tool_probe_result_sha256="$(
+    sha256_file "$release_runtime_tool_probe_result"
+  )"
   "$release_python_bin" -I -S \
     "$release_runtime_helper" \
     --source-cargo-home "$inherited_cargo_cache_home" \
@@ -981,6 +1255,22 @@ PY
     --bundle-root "$release_scaling_bundle" \
     --inventory "$release_scaling_inventory"
   readonly release_scaling_inventory_sha256="$(sha256_file "$release_scaling_inventory")"
+  readonly release_sdk_input_root="$release_invocation_root/sdk-inputs"
+  readonly release_sdk_work_root="$release_invocation_root/sdk-work"
+  readonly release_sdk_archive="$release_invocation_root/sdk-dependency-bundle.tar"
+  readonly release_sdk_inventory="$release_invocation_root/sdk-dependency-input.json"
+  readonly release_sdk_work_final_inventory="$release_invocation_root/sdk-dependency-work-final.json"
+  "$release_python_bin" -I -S "$release_runtime_helper" \
+    --copy-sdk-dependencies \
+    --sdk-dependency-bundle-manifest "$release_sdk_dependency_bundle_manifest" \
+    --expected-sdk-dependency-bundle-manifest-sha256 \
+      "$IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256" \
+    --repository-root "$sealed_repo_root" \
+    --sdk-input-root "$release_sdk_input_root" \
+    --sdk-work-root "$release_sdk_work_root" \
+    --sdk-archive "$release_sdk_archive" \
+    --sdk-dependency-inventory "$release_sdk_inventory"
+  readonly release_sdk_inventory_sha256="$(sha256_file "$release_sdk_inventory")"
 
   "$release_python_bin" -I -S - "$sealed_repo_root" <<'PY'
 from pathlib import Path
@@ -1022,7 +1312,8 @@ PY
   set +e
   (
     cd "$sealed_repo_root" || exit 1
-    /usr/bin/env -i \
+    "$release_child_bin/env" -i \
+    "${release_child_loader_environment[@]}" \
     IROHA_RELEASE_SEALED_WORKTREE=1 \
     IROHA_RELEASE_SEALED_ROOT="$sealed_repo_root" \
     IROHA_RELEASE_HOST_ROOT="$release_host_root" \
@@ -1057,6 +1348,12 @@ PY
     IROHA_RELEASE_CARGO_CACHE_INPUT_INVENTORY_SHA256="$release_cargo_cache_input_inventory_sha256" \
     IROHA_RELEASE_RUNTIME_INVENTORY="$release_runtime_inventory" \
     IROHA_RELEASE_RUNTIME_INVENTORY_SHA256="$release_runtime_inventory_sha256" \
+    IROHA_RELEASE_SDK_INPUT_ROOT="$release_sdk_input_root" \
+    IROHA_RELEASE_SDK_INPUT_INVENTORY="$release_sdk_inventory" \
+    IROHA_RELEASE_SDK_INPUT_INVENTORY_SHA256="$release_sdk_inventory_sha256" \
+    IROHA_RELEASE_SDK_WORK_PARENT="$release_invocation_root" \
+    IROHA_RELEASE_SDK_WORK_HELPER="$release_child_runtime/copy-release-runtime.py" \
+    IROHA_RELEASE_SDK_WORK_HELPER_SHA256="$SUMERAGI_V2_RELEASE_EXPECTED_RUNTIME_HELPER_SHA256" \
     CARGO_INCREMENTAL=0 \
     HOME="$release_host_root/home" \
     TMPDIR="$release_host_root/tmp" \
@@ -1069,6 +1366,88 @@ PY
   sealed_status=$?
   set -e
   runtime_verification_status=0
+  readonly release_runtime_tool_probe_post_output="$release_invocation_root/.runtime-tool-probe-post.tmp"
+  if [[ "$(sha256_file "$release_tool_probe_helper")" \
+    != "$SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256" ]]; then
+    echo "protected release tool-probe helper changed while the child executed" >&2
+    runtime_verification_status=1
+  fi
+  if ((runtime_verification_status == 0)); then
+    set -C
+    run_release_child_python -I -S "$release_tool_probe_helper" \
+      --tool-manifest "$release_runtime_tool_probe_manifest" \
+      --expected-tool-manifest-sha256 \
+        "$release_runtime_tool_probe_manifest_sha256" \
+      --probe-root "$release_invocation_root/.runtime-tool-probe-post" \
+      >"$release_runtime_tool_probe_post_output" \
+      || runtime_verification_status=$?
+    set +C
+  fi
+  if ((runtime_verification_status == 0)); then
+    "$release_python_bin" -I -S - \
+      "$release_runtime_tool_probe_post_output" \
+      "$release_runtime_tool_probe_result" \
+      "$release_runtime_tool_probe_result_sha256" <<'PY' || runtime_verification_status=$?
+from pathlib import Path
+import hashlib
+import os
+import stat
+import sys
+
+observed_path, retained_path = map(Path, sys.argv[1:3])
+expected_digest = sys.argv[3]
+
+def read_regular(path: Path, mode: int) -> bytes:
+    before = path.lstat()
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        chunks = []
+        total = 0
+        while True:
+            block = os.read(descriptor, 65536)
+            if not block:
+                break
+            total += len(block)
+            if total > 1024 * 1024:
+                raise SystemExit("runtime tool-probe replay exceeds its byte bound")
+            chunks.append(block)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    final = path.lstat()
+    fields = (
+        "st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size",
+        "st_mtime_ns", "st_ctime_ns",
+    )
+    if (
+        path.resolve(strict=True) != path
+        or stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISREG(before.st_mode)
+        or before.st_uid != os.geteuid()
+        or before.st_nlink != 1
+        or stat.S_IMODE(before.st_mode) != mode
+        or any(
+            getattr(before, field) != getattr(opened, field)
+            or getattr(opened, field) != getattr(after, field)
+            or getattr(after, field) != getattr(final, field)
+            for field in fields
+        )
+    ):
+        raise SystemExit("runtime tool-probe replay metadata is unsafe")
+    return b"".join(chunks)
+
+observed = read_regular(observed_path, 0o600)
+retained = read_regular(retained_path, 0o400)
+if (
+    observed != retained
+    or hashlib.sha256(retained).hexdigest() != expected_digest
+):
+    raise SystemExit("runtime tool-probe post-run replay changed")
+observed_path.unlink()
+PY
+  fi
   "$release_python_bin" -I -S \
     "$release_runtime_helper" \
     --verify-runtime-sources --runtime-root "$release_child_runtime" \
@@ -1089,6 +1468,20 @@ PY
     --bundle-source "${release_scaling_source_manifest%/*}" \
     --bundle-root "$release_scaling_bundle" \
     --inventory "$release_scaling_inventory" || runtime_verification_status=$?
+  [[ "$(sha256_file "$release_sdk_inventory")" == "$release_sdk_inventory_sha256" ]] \
+    || runtime_verification_status=1
+  "$release_python_bin" -I -S "$release_runtime_helper" \
+    --verify-sdk-dependencies \
+    --sdk-dependency-bundle-manifest "$release_sdk_dependency_bundle_manifest" \
+    --expected-sdk-dependency-bundle-manifest-sha256 \
+      "$IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256" \
+    --repository-root "$sealed_repo_root" \
+    --sdk-input-root "$release_sdk_input_root" \
+    --sdk-work-root "$release_sdk_work_root" \
+    --sdk-archive "$release_sdk_archive" \
+    --sdk-dependency-inventory "$release_sdk_inventory" \
+    --sdk-work-final-inventory "$release_sdk_work_final_inventory" \
+    || runtime_verification_status=$?
   ((runtime_verification_status == 0)) || sealed_status=$runtime_verification_status
   if ((sealed_status == 0)); then
     child_result_fields="$(
@@ -1223,6 +1616,13 @@ PY
       --g12-seed-completion "$nexus_cross_completion_path" \
       --g12-fault-soak-completion "$nexus_cross_soak_completion_path" \
       --scaling-evidence-manifest "$release_scaling_evidence_manifest" \
+      --sdk-dependency-archive "$release_sdk_archive" \
+      --sdk-dependency-input-inventory "$release_sdk_inventory" \
+      --sdk-dependency-final-work-inventory \
+        "$release_sdk_work_final_inventory" \
+      --runtime-tool-probe-manifest \
+        "$release_runtime_tool_probe_manifest" \
+      --runtime-tool-probe-result "$release_runtime_tool_probe_result" \
       --expected-scaling-trial-harness-sha256 \
         "$IROHA_RELEASE_SCALING_TRIAL_HARNESS_SHA256" \
       --expected-scaling-configuration-sha256 \
@@ -1264,6 +1664,17 @@ PY
       --invocation-root "$release_invocation_root" \
       --bootstrap-evidence "$release_bootstrap_evidence_dir" \
       --source-manifest-sha256 "$sealed_manifest_sha256" \
+      --candidate-root "$repo_root" \
+      --scaling-evidence-manifest "$release_scaling_evidence_manifest" \
+      --expected-signer-fingerprint \
+        "$SUMERAGI_V2_RELEASE_EXPECTED_SIGNER_FINGERPRINT" \
+      --expected-scaling-trial-harness-sha256 \
+        "$IROHA_RELEASE_SCALING_TRIAL_HARNESS_SHA256" \
+      --expected-scaling-configuration-sha256 \
+        "$IROHA_RELEASE_SCALING_CONFIGURATION_SHA256" \
+      --expected-scaling-irohad-sha256 "$IROHA_RELEASE_SCALING_IROHAD_SHA256" \
+      --expected-scaling-iroha-cli-sha256 \
+        "$IROHA_RELEASE_SCALING_IROHA_CLI_SHA256" \
       || sealed_status=$?
   fi
   if ((sealed_status == 0)); then
@@ -1278,6 +1689,7 @@ PY
     else
       release_invocation_retained=1
       echo "aggregate release receipt: ${release_bootstrap_evidence_dir}/RELEASE_COMPLETED.json" >&2
+      echo "Sumeragi v2 production release gates passed, including exact 525/525 G-UNIT, strict 10/10 G-12P, the two-hour G-12P fault soak, sealed G-SCALE evidence, 100,000 heights, and the 24-hour Taira soak; receipt=${release_bootstrap_evidence_dir}/RELEASE_COMPLETED.json" >&2
     fi
   fi
   exit "$sealed_status"
@@ -1289,150 +1701,6 @@ bash ci/check_sumeragi_v2_multilane_release_inventory.sh
 release_gate_boundary "release-inventory:after-natural-completion" || exit $?
 source "${repo_root}/scripts/sumeragi_v2_prebuilt_bundle.sh"
 
-localnet_binary_attestation_valid() {
-  sumeragi_v2_localnet_binary_attestation_valid \
-    "$repo_root" "$IROHA_RELEASE_SOURCE_MANIFEST_SHA256"
-}
-
-ensure_source_bound_localnet_binaries() {
-  sumeragi_v2_ensure_source_bound_localnet_binaries \
-    "$repo_root" "$IROHA_RELEASE_SOURCE_MANIFEST_SHA256"
-}
-
-export_source_bound_localnet_binaries() {
-  sumeragi_v2_export_source_bound_localnet_binaries \
-    "$repo_root" "$IROHA_RELEASE_SOURCE_MANIFEST_SHA256"
-}
-
-verify_release_identity() {
-  local checkpoint="$1"
-  [[ "$profile" == "--release" ]] || return 0
-  if [[ "${IROHA_RELEASE_SEALED_WORKTREE:-0}" != 1 \
-    || "${IROHA_RELEASE_SEALED_ROOT:-}" != "$repo_root" \
-    || -z "${IROHA_RELEASE_HOST_ROOT:-}" \
-    || -z "${IROHA_RELEASE_WORKSPACE_TARGET:-}" \
-    || -z "${IROHA_RELEASE_ARTIFACT_ROOT:-}" \
-    || -z "${IROHA_RELEASE_INVOCATION_ROOT:-}" \
-    || -z "${CARGO_TARGET_DIR:-}" \
-    || -z "${IROHA_RELEASE_CANCEL_REQUEST_PATH:-}" \
-    || -z "${IROHA_RELEASE_EXPECTED_IDENTITY_PATH:-}" \
-    || -z "${IROHA_RELEASE_CANDIDATE_SOURCE_MANIFEST_SHA256:-}" \
-    || -z "${IROHA_RELEASE_SCALING_CONFIGURATION_SHA256:-}" \
-    || -z "${IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST:-}" \
-    || -z "${IROHA_RELEASE_SCALING_IROHAD_SHA256:-}" \
-    || -z "${IROHA_RELEASE_SCALING_IROHA_CLI_SHA256:-}" \
-    || -z "${IROHA_RELEASE_SCALING_TRIAL_HARNESS_SHA256:-}" \
-    || -z "${IROHA_RELEASE_PYTHON_BIN:-}" \
-    || "$IROHA_RELEASE_SEALED_ROOT" \
-      != "$IROHA_RELEASE_INVOCATION_ROOT/source" \
-    || "$IROHA_RELEASE_WORKSPACE_TARGET" \
-      != "$IROHA_RELEASE_INVOCATION_ROOT/target" \
-    || "$IROHA_RELEASE_ARTIFACT_ROOT" \
-      != "$IROHA_RELEASE_INVOCATION_ROOT/output" \
-    || "$IROHA_RELEASE_HOST_ROOT" != "$IROHA_RELEASE_ARTIFACT_ROOT" \
-    || "${PWD:-}" != "$repo_root" \
-    || ( -n "${OLDPWD:-}" && "$OLDPWD" != "$repo_root" ) \
-    || "${HOME:-}" != "$IROHA_RELEASE_HOST_ROOT/home" \
-    || "${TMPDIR:-}" != "$IROHA_RELEASE_HOST_ROOT/tmp" \
-    || "${TMP:-}" != "$IROHA_RELEASE_HOST_ROOT/tmp" \
-    || "${TEMP:-}" != "$IROHA_RELEASE_HOST_ROOT/tmp" \
-    || "${XDG_CACHE_HOME:-}" != "$IROHA_RELEASE_HOST_ROOT/cache" \
-    || ! -f "$IROHA_RELEASE_EXPECTED_IDENTITY_PATH" \
-    || ! -f "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST" \
-    || -L "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST" ]]; then
-    echo "production release corridor must run from its signed, sealed independent mirror" >&2
-    return 1
-  fi
-  local withheld_name
-  for withheld_name in \
-    SUMERAGI_V2_RELEASE_BOOTSTRAP_COMPLETION \
-    SUMERAGI_V2_RELEASE_BOOTSTRAP_IDENTITY_ATTESTATION \
-    SUMERAGI_V2_RELEASE_BOOTSTRAP_IDENTITY_TRANSCRIPT \
-    SUMERAGI_V2_RELEASE_BOOTSTRAP_IDENTITY \
-    SUMERAGI_V2_RELEASE_BOOTSTRAP_EVIDENCE_DIR \
-    SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256 \
-    IROHA_RELEASE_BOOTSTRAP_COMPLETION \
-    IROHA_RELEASE_BOOTSTRAP_IDENTITY_ATTESTATION \
-    IROHA_RELEASE_BOOTSTRAP_IDENTITY_TRANSCRIPT \
-    IROHA_RELEASE_BOOTSTRAP_IDENTITY \
-    IROHA_RELEASE_BOOTSTRAP_EVIDENCE_DIR \
-    IROHA_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256 \
-    IROHA_RELEASE_CANDIDATE_IDENTITY_PATH \
-    IROHA_RELEASE_AGGREGATE_RECEIPT_PATH \
-    IROHA_RELEASE_BOOTSTRAP_SOURCE_BINDING \
-    IROHA_RELEASE_BOOTSTRAP_CANDIDATE_ROOT \
-    IROHA_RELEASE_BOOTSTRAP_RUNNER \
-    IROHA_RELEASE_SIGNATURE_ATTESTATION \
-    IROHA_RELEASE_SIGNATURE_TRANSCRIPT \
-    IROHA_RELEASE_SIGNATURE_RAW_COMMIT \
-    IROHA_RELEASE_SIGNATURE_CARGO_LOCK \
-    IROHA_RELEASE_SIGNATURE_ALLOWED_SIGNERS \
-    IROHA_RELEASE_SIGNATURE_REVOCATION; do
-    if [[ -n "${!withheld_name:-}" ]]; then
-      echo "protected outer-only input ${withheld_name} reached the build child" >&2
-      return 1
-    fi
-  done
-  local scaling_digest_name
-  for scaling_digest_name in \
-    IROHA_RELEASE_SCALING_CONFIGURATION_SHA256 \
-    IROHA_RELEASE_SCALING_IROHAD_SHA256 \
-    IROHA_RELEASE_SCALING_IROHA_CLI_SHA256 \
-    IROHA_RELEASE_SCALING_TRIAL_HARNESS_SHA256; do
-    if [[ ! "${!scaling_digest_name}" =~ ^[0-9a-f]{64}$ ]]; then
-      echo "scaling trust anchor ${scaling_digest_name} changed at ${checkpoint}" >&2
-      return 1
-    fi
-  done
-  local observed_scaling_manifest
-  if ! observed_scaling_manifest="$(
-    canonical_path "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"
-  )" \
-    || [[ "$observed_scaling_manifest" \
-        != "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST" \
-      || "${observed_scaling_manifest##*/}" != scaling_evidence.json ]]; then
-    echo "G-SCALE evidence path changed or became noncanonical at ${checkpoint}" >&2
-    return 1
-  fi
-  local observed_target expected_target
-  if [[ -e "$repo_root/target" || -L "$repo_root/target" ]]; then
-    echo "sealed source unexpectedly contains a target path at ${checkpoint}" >&2
-    return 1
-  fi
-  if ! require_external_cargo_target_dir "$repo_root" \
-    || ! require_external_release_artifact_root "$repo_root" \
-    || ! require_disjoint_release_roots "$repo_root"; then
-    echo "sealed release output roots changed at ${checkpoint}" >&2
-    return 1
-  fi
-  observed_target="$(
-    python3 -I -S -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
-      "$CARGO_TARGET_DIR"
-  )"
-  expected_target="$(
-    python3 -I -S -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' \
-      "$IROHA_RELEASE_WORKSPACE_TARGET"
-  )"
-  if [[ "$observed_target" != "$expected_target" ]]; then
-    echo "sealed release target changed at ${checkpoint}" >&2
-    return 1
-  fi
-  local expected observed
-  expected="$(<"$IROHA_RELEASE_EXPECTED_IDENTITY_PATH")"
-  if ! observed="$(release_identity_json)"; then
-    echo "failed to compute release identity at ${checkpoint}" >&2
-    return 1
-  fi
-  if [[ "$observed" != "$expected" ]]; then
-    echo "release source identity changed at ${checkpoint}" >&2
-    return 1
-  fi
-  if ! python3 -I -S scripts/seal_workspace_source.py \
-    --verify --root "$repo_root" --no-writable-paths; then
-    echo "release source seal changed at ${checkpoint}" >&2
-    return 1
-  fi
-}
 
 if [[ "$profile" == "--release" ]]; then
   export CARGO_TARGET_DIR="$IROHA_RELEASE_WORKSPACE_TARGET"
@@ -1447,6 +1715,12 @@ if [[ "$profile" == "--release" ]]; then
   readonly IROHA_RELEASE_SCALING_IROHAD_SHA256
   readonly IROHA_RELEASE_SCALING_IROHA_CLI_SHA256
   readonly IROHA_RELEASE_SCALING_TRIAL_HARNESS_SHA256
+  readonly IROHA_RELEASE_SDK_INPUT_ROOT
+  readonly IROHA_RELEASE_SDK_INPUT_INVENTORY
+  readonly IROHA_RELEASE_SDK_INPUT_INVENTORY_SHA256
+  readonly IROHA_RELEASE_SDK_WORK_PARENT
+  readonly IROHA_RELEASE_SDK_WORK_HELPER
+  readonly IROHA_RELEASE_SDK_WORK_HELPER_SHA256
 fi
 
 # Production emits signed release evidence. PR runs developer validation with
@@ -1505,7 +1779,7 @@ if [[ "$profile" != "--release" ]]; then
     || "${RUSTUP_HOME:-}" != "${IROHA_RELEASE_INVOCATION_ROOT:-}/host/rustup-home" \
     || "${XDG_CACHE_HOME:-}" \
       != "${IROHA_RELEASE_INVOCATION_ROOT:-}/host/cache" \
-    || "${PATH:-}" != "${IROHA_RELEASE_INVOCATION_ROOT:-}/runtime/bin:/usr/bin:/bin" \
+    || "${PATH:-}" != "${IROHA_RELEASE_INVOCATION_ROOT:-}/runtime/bin" \
     || "${GIT_EXEC_PATH:-}" != "${IROHA_RELEASE_INVOCATION_ROOT:-}/runtime/bin" \
     || ! -x "${IROHA_RELEASE_CARGO_BIN:-}" \
     || ! -x "${IROHA_RELEASE_RUSTC_BIN:-}" \
@@ -1537,6 +1811,7 @@ export IROHA_TEST_BUILD_PROFILE=release
 export PROFILE=release
 export CARGO_NET_OFFLINE=true
 if [[ "$profile" == "--release" ]]; then
+  export IROHA_RELEASE_FORMAL_PROCESS_OBSERVATION_MODE="owned-darwin-process-group-v1"
   for required_tool_path in \
     IROHA_RELEASE_TLAPM_BIN \
     IROHA_RELEASE_TLAPM_STDLIB \
@@ -1568,7 +1843,7 @@ if [[ "$profile" == "--release" ]]; then
   export CARGO_HOME="$IROHA_RELEASE_CARGO_HOME"
   export CARGO="$IROHA_RELEASE_CARGO_BIN"
   export RUSTC="$IROHA_RELEASE_RUSTC_BIN"
-  export PATH="${IROHA_RELEASE_VERUS_DIR}:$(dirname "$IROHA_RELEASE_GIT_BIN"):$(dirname "$IROHA_RELEASE_SSH_KEYGEN_BIN"):$(dirname "$IROHA_RELEASE_CARGO_BIN"):$(dirname "$IROHA_RELEASE_RUSTC_BIN"):$(dirname "$IROHA_RELEASE_PYTHON_BIN"):$(dirname "$IROHA_RELEASE_NODE_BIN"):$(dirname "$IROHA_RELEASE_BASH_BIN"):/usr/bin:/bin"
+  export PATH="${IROHA_RELEASE_INVOCATION_ROOT}/runtime/bin"
   for pinned_tool in git ssh-keygen cargo rustc python3 node bash; do
     pinned_variable="IROHA_RELEASE_${pinned_tool^^}_BIN"
     [[ "$pinned_tool" == python3 ]] && pinned_variable=IROHA_RELEASE_PYTHON_BIN
@@ -1578,6 +1853,28 @@ if [[ "$profile" == "--release" ]]; then
       exit 1
     fi
   done
+fi
+
+# Reject an oversized or newly unbudgeted production source before the first
+# build command. The log and both identity checkpoints are sealed-manifest-bound.
+if [[ "$profile" == "--release" ]]; then
+  readonly source_budget_log="${release_source_bound_root}/source-file-budget.log"
+  mkdir -m 700 -p -- "$release_source_bound_root"
+  verify_release_identity "before source-file budget guard"
+  release_gate_boundary "source-file-budget:before" || exit $?
+  set +e
+  "$IROHA_RELEASE_PYTHON_BIN" -I -S scripts/check_source_file_budget.py \
+    2>&1 | tee "$source_budget_log"
+  source_budget_pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  release_gate_boundary "source-file-budget:after-natural-completion" || exit $?
+  if ((source_budget_pipeline_status[0] != 0 \
+    || source_budget_pipeline_status[1] != 0)); then
+    echo "production source-file budget guard failed closed" >&2
+    exit 1
+  fi
+  chmod 0400 "$source_budget_log"
+  verify_release_identity "after source-file budget guard"
 fi
 
 # Build every real-localnet executable before any Cargo test process starts.
@@ -1615,203 +1912,6 @@ if [[ "$profile" == "--release" ]]; then
 fi
 readonly corridor_enabled
 
-record_corridor_log() {
-  local leg_id="$1"
-  local kind="$2"
-  local required_test_count="$3"
-  local command_text="$4"
-  local log_path="$5"
-  local command_status="$6"
-  local tee_status="$7"
-  corridor_last_log="$log_path"
-  ((corridor_enabled)) || return 0
-  if ((command_status != 0 || tee_status != 0)); then
-    echo "release corridor leg ${leg_id} failed (command=${command_status}, tee=${tee_status})" >&2
-    return 1
-  fi
-  local observed_test_count
-  observed_test_count="$(python3 -I -S - "$kind" "$log_path" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-kind, raw_path = sys.argv[1:]
-lines = Path(raw_path).read_text(encoding="utf-8").splitlines()
-if kind == "cargo-focus":
-    running = [line for line in lines if line == "running 1 test"]
-    results = [
-        line
-        for line in lines
-        if re.fullmatch(
-            r"test result: ok\. 1 passed; 0 failed; 0 ignored; "
-            r"0 measured; [0-9]+ filtered out; finished in .+",
-            line,
-        )
-    ]
-    if not running or len(running) != len(results):
-        raise SystemExit("ambiguous focused Cargo test transcript")
-    print(len(results))
-elif kind.startswith("cargo-"):
-    running = [re.fullmatch(r"running ([0-9]+) tests?", line) for line in lines]
-    running = [match for match in running if match]
-    results = [
-        re.fullmatch(
-            r"test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; "
-            r"0 measured; [0-9]+ filtered out; finished in .+",
-            line,
-        )
-        for line in lines
-    ]
-    results = [match for match in results if match]
-    if len(running) != 1 or len(results) != 1 or running[0].group(1) != results[0].group(1):
-        raise SystemExit("ambiguous Cargo test transcript")
-    print(results[0].group(1))
-elif kind == "pytest":
-    matches = [
-        re.fullmatch(
-            r"([0-9]+) passed in [0-9]+(?:\.[0-9]+)?s"
-            r"(?: \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?",
-            line,
-        )
-        for line in lines
-    ]
-    matches = [match for match in matches if match]
-    if len(matches) != 1:
-        raise SystemExit("ambiguous pytest transcript")
-    print(matches[0].group(1))
-elif kind == "node":
-    passed = [re.fullmatch(r"# pass ([0-9]+)", line) for line in lines]
-    passed = [match for match in passed if match]
-    if (
-        len(passed) != 1
-        or lines.count(f"# tests {passed[0].group(1)}") != 1
-        or lines.count("# fail 0") != 1
-        or lines.count("# cancelled 0") != 1
-        or lines.count("# skipped 0") != 1
-        or lines.count("# todo 0") != 1
-    ):
-        raise SystemExit("ambiguous Node test transcript")
-    print(passed[0].group(1))
-elif kind == "native-amx-sdk":
-    matches = [
-        re.fullmatch(
-            r"native-amx-v2-grouped-parity surface=[a-z]+ tests=([0-9]+) "
-            r"fixture_sha256=[0-9a-f]{64} "
-            r"suite_source_manifest_sha256=[0-9a-f]{64}",
-            line,
-        )
-        for line in lines
-    ]
-    matches = [match for match in matches if match]
-    if len(matches) != 1:
-        raise SystemExit("ambiguous grouped Native AMX V2 SDK transcript")
-    print(matches[0].group(1))
-elif kind == "sdk-diagnostics":
-    matches = [
-        re.fullmatch(
-            r"sumeragi-v2-sdk-diagnostics surface=[a-z]+ tests=([0-9]+) "
-            r"suite_source_manifest_sha256=[0-9a-f]{64}",
-            line,
-        )
-        for line in lines
-    ]
-    matches = [match for match in matches if match]
-    if len(matches) != 1:
-        raise SystemExit("ambiguous Sumeragi v2 SDK diagnostics transcript")
-    print(matches[0].group(1))
-elif kind == "command":
-    print(0)
-else:
-    raise SystemExit(f"unknown corridor leg kind: {kind}")
-PY
-)" || {
-    echo "release corridor leg ${leg_id} has invalid test output" >&2
-    return 1
-  }
-  if [[ "$kind" == "native-amx-sdk" ]]; then
-    local expected_surface="${leg_id#native-amx-grouped-}"
-    local expected_marker
-    expected_marker="native-amx-v2-grouped-parity surface=${expected_surface} tests=${observed_test_count} fixture_sha256=${native_amx_grouped_fixture_sha256:-} suite_source_manifest_sha256=${native_amx_grouped_suite_source_manifest_sha256:-}"
-    if [[ "$(grep -Fxc -- "$expected_marker" "$log_path" || true)" != 1 ]]; then
-      echo "release corridor leg ${leg_id} is not bound to the exact grouped Native AMX V2 corpus and suite sources" >&2
-      return 1
-    fi
-  elif [[ "$kind" == "sdk-diagnostics" ]]; then
-    local expected_surface="${leg_id#sumeragi-diagnostics-}"
-    local expected_marker
-    expected_marker="sumeragi-v2-sdk-diagnostics surface=${expected_surface} tests=${observed_test_count} suite_source_manifest_sha256=${sumeragi_v2_sdk_diagnostics_suite_source_manifest_sha256:-}"
-    if [[ "$(grep -Fxc -- "$expected_marker" "$log_path" || true)" != 1 ]]; then
-      echo "release corridor leg ${leg_id} is not bound to the exact Sumeragi v2 SDK diagnostics suite sources" >&2
-      return 1
-    fi
-  fi
-  if [[ "$kind" == "cargo-module" ]]; then
-    if ((observed_test_count == 0 || observed_test_count < required_test_count)); then
-      echo "release corridor module ${leg_id} ran fewer tests than its required inventory" >&2
-      return 1
-    fi
-  elif [[ "$observed_test_count" != "$required_test_count" ]]; then
-    echo "release corridor leg ${leg_id} ran ${observed_test_count} tests, expected ${required_test_count}" >&2
-    return 1
-  fi
-  local relative_log log_sha256
-  relative_log="logs/$(basename "$log_path")"
-  log_sha256="$(sha256_file "$log_path")"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$corridor_leg_index" "$leg_id" "$kind" "$required_test_count" \
-    "$observed_test_count" "$command_status" "$tee_status" "$log_sha256" \
-    "$relative_log" "$command_text" >>"$corridor_summary"
-  ((corridor_leg_index += 1))
-}
-
-run_corridor_leg() {
-  local leg_id="$1"
-  local kind="$2"
-  local required_test_count="$3"
-  local command_text="$4"
-  shift 4
-  release_gate_boundary "${leg_id}:before" || return $?
-  if ((!corridor_enabled)); then
-    "$@"
-    release_gate_boundary "${leg_id}:after-natural-completion" || return $?
-    return
-  fi
-  local log_path
-  printf -v log_path '%s/%02d-%s.log' \
-    "$corridor_logs_dir" "$corridor_leg_index" "$leg_id"
-  set +e
-  "$@" 2>&1 | tee "$log_path"
-  local pipeline_status=("${PIPESTATUS[@]}")
-  set -e
-  record_corridor_log \
-    "$leg_id" "$kind" "$required_test_count" "$command_text" "$log_path" \
-    "${pipeline_status[0]}" "${pipeline_status[1]}"
-  release_gate_boundary "${leg_id}:after-natural-completion" || return $?
-}
-
-run_cooperative_gate() {
-  local gate_id="$1"
-  local status
-  shift
-  release_gate_boundary "${gate_id}:before" || return $?
-  if "$@"; then
-    status=0
-  else
-    status=$?
-  fi
-  release_gate_boundary "${gate_id}:after-natural-completion" || return $?
-  return "$status"
-}
-
-corridor_contract_log_path() {
-  local leg_id="$1"
-  if ((corridor_enabled)); then
-    printf '%s/%02d-%s.log\n' \
-      "$corridor_logs_dir" "$corridor_leg_index" "$leg_id"
-  else
-    mktemp "${TMPDIR:-/tmp}/${leg_id}.XXXXXX"
-  fi
-}
 
 # Inventory and execute the production adapter/runtime ownership boundary before
 # the slower network and formal corridors. The pure reducer harness cannot
@@ -2099,6 +2199,7 @@ required_production_liveness_tests=(
   sumeragi::v2::tests::authentication_rejects_valid_commitment_conflicts_without_mutating_adapter
   sumeragi::v2::tests::deferred_adapter_activation_marker_survives_a_no_progress_publication
   sumeragi::v2::tests::deferred_adapter_replay_with_startup_effects_publishes_no_status
+  sumeragi::v2::tests::production_recovered_proposal_sign_joins_exact_next_vote_body_store
   sumeragi::v2::tests::persistence_macro_step_budgets_have_exact_four_effect_maximum
   sumeragi::v2::tests::drive_effects_rejects_oversized_non_persisting_batch
   sumeragi::v2::tests::drive_effects_rejects_record_specific_overbudget_before_wal_append
@@ -2170,7 +2271,7 @@ required_production_liveness_tests=(
   sumeragi::v2_effects::tests::production_commit_certificate_response_conflict_keeps_discovery_outstanding_and_runtime_open
   sumeragi::v2_effects::tests::proposal_a_distinct_prepare_qc_b_and_timeout_sign_progress_at_capacity_two
   sumeragi::v2_effects::tests::passive_fetch_does_not_block_prepare_qc_or_timeout_in_serialized_runtime
-  sumeragi::v2_effects::tests::late_passive_fetch_completion_issues_one_serve_predecessor_episode_and_steps
+  sumeragi::v2_effects::tests::late_passive_fetch_completion_opens_one_serve_predecessor_admission_and_steps
   sumeragi::v2_effects::tests::fetch_retransmissions_reuse_one_work_slot_and_one_signed_request
   sumeragi::v2_effects::tests::apply_retransmissions_reuse_one_work_slot
   sumeragi::v2_effects::tests::full_capacity_certified_fetch_retains_its_exact_owner_until_capacity_releases
@@ -2352,7 +2453,7 @@ required_production_liveness_tests=(
   sumeragi::v2_runner::tests::runner_dispatch_rejects_certified_sidecar_chunk_without_reply_route
   sumeragi::v2_runner::tests::runner_dispatch_rejects_durable_response_without_reply_routes
   sumeragi::v2_runner::tests::exact_locked_body_is_reencoded_at_the_reproposal_round_without_byte_drift
-  sumeragi::v2_runner::tests::replayed_proposal_sign_reserves_only_the_exact_current_lock_owner
+  sumeragi::v2_runner::tests::recovered_lifecycle_proposal_attempt_binds_only_the_exact_current_lock_owner
   sumeragi::v2_runner::tests::first_same_subject_lock_preserves_pending_local_proposal_events
   sumeragi::v2_runner::tests::higher_same_subject_lock_retires_prior_origin_work
   sumeragi::v2_runner::tests::first_same_subject_lock_from_prior_view_retires_unlocked_work
@@ -2398,10 +2499,11 @@ required_production_liveness_tests=(
   sumeragi::v2_worker::tests::auxiliary_completion_drain_is_batch_bounded
   sumeragi::v2_worker::tests::actor_backpressure_retains_exact_final_lane_commit_qc_post
   sumeragi::v2_worker::tests::actor_backpressure_retains_complete_merge_share_fanout
-  sumeragi::v2_worker::tests::exact_serve_predecessor_episode_services_older_local_without_admitting_later_io
-  sumeragi::v2_worker::tests::repeated_exact_serve_claims_close_all_older_sources_before_later_io
-  sumeragi::v2_worker::tests::completed_exact_serve_episode_reopens_once_for_new_runtime_witness
-  sumeragi::v2_worker::tests::exact_serve_claim_waits_out_full_control_prefix_before_older_causal_admission
+  sumeragi::v2_worker::tests::exact_serve_predecessor_admission_services_older_local_without_admitting_later_io
+  sumeragi::v2_worker::tests::repeated_exact_serve_admissions_close_all_older_sources_before_later_io
+  sumeragi::v2_worker::tests::dropping_exact_serve_predecessor_admission_closes_transient_aperture
+  sumeragi::v2_worker::tests::exact_serve_predecessor_admission_is_transient_and_barrier_bound
+  sumeragi::v2_worker::tests::exact_serve_admission_waits_out_full_control_prefix_before_older_causal_work
   sumeragi::v2_worker::tests::fair_ingress_exact_ticket_coalesces_and_commits_before_later_io_producers
   sumeragi::v2_worker::tests::drained_exact_retransmission_gets_fresh_scheduler_ordinal
   sumeragi::v2_worker::tests::fair_ingress_gate_overflow_closes_without_partial_admission
@@ -2673,7 +2775,7 @@ required_production_liveness_tests=(
   parameters::user::duration_clamp_tests::sumeragi_authenticated_non_validator_sources_must_fit_network_geometry
   parameters::user::duration_clamp_tests::sumeragi_authenticated_non_validator_sources_use_effective_lane_profile_geometry
 )
-readonly expected_production_liveness_test_count=854
+readonly expected_production_liveness_test_count=856
 if (( ${#required_production_liveness_tests[@]} != expected_production_liveness_test_count )); then
   echo "expected exactly ${expected_production_liveness_test_count} production Sumeragi v2 liveness tests, found ${#required_production_liveness_tests[@]}" >&2
   exit 1
@@ -2729,14 +2831,6 @@ production_data_model_modules=(
   offline::kagemusha_v4_topup_provenance_tests
   block::consensus_v2::tests
 )
-is_production_data_model_module() {
-  local candidate="$1"
-  local data_model_module
-  for data_model_module in "${production_data_model_modules[@]}"; do
-    [[ "$candidate" == "$data_model_module" ]] && return 0
-  done
-  return 1
-}
 for required_test in "${required_production_liveness_tests[@]}"; do
   required_unit_list="$production_unit_list"
   required_ignored_unit_list="$production_ignored_unit_list"
@@ -2772,7 +2866,7 @@ for required_test in "${required_production_liveness_tests[@]}"; do
 done
 
 # Keep the multilane closure-critical focused tests explicit even when they do
-# not belong to the canonical 854-test liveness inventory above. The later
+# not belong to the canonical 856-test liveness inventory above. The later
 # source-sealed workspace leg executes these non-ignored tests; this preflight
 # prevents a rename, deletion, or accidental `#[ignore]` from hiding behind
 # Cargo's successful zero-test filtering.
@@ -3446,47 +3540,6 @@ for required_test in "${required_multilane_integration_lib_focus_tests[@]}"; do
   fi
 done
 
-run_multilane_focus_crate_tests() {
-  local package="$1"
-  shift
-  local focus_test
-  for focus_test in "$@"; do
-    run_cargo test --locked --offline -p "$package" --lib \
-      "$focus_test" -- --exact --test-threads=1 || return
-  done
-}
-
-run_multilane_focus_test_target() {
-  local package="$1"
-  local test_target="$2"
-  shift 2
-  local focus_test
-  for focus_test in "$@"; do
-    run_cargo test --locked --offline -p "$package" --test "$test_target" \
-      "$focus_test" -- --exact --test-threads=1 || return
-  done
-}
-
-append_g_unit_inventory() {
-  local leg_id="$1"
-  local package="$2"
-  shift 2
-  local focus_test
-  for focus_test in "$@"; do
-    printf '%s\t%s\t%s\n' "$leg_id" "$package" "$focus_test" \
-      >>"$corridor_g_unit_inventory"
-  done
-}
-
-require_g_unit_log_results() {
-  local focus_test
-  for focus_test in "$@"; do
-    if [[ "$(grep -Fxc -- "test ${focus_test} ... ok" "$corridor_last_log" || true)" != 1 ]]; then
-      echo "G-UNIT corridor log does not contain one passing result for ${focus_test}" >&2
-      return 1
-    fi
-  done
-}
 
 # G-UNIT is an execution receipt, not a name-only inventory. Each crate-bound
 # leg invokes every exact non-ignored focus test above and archives one
@@ -3970,13 +4023,35 @@ run_corridor_leg \
   run_cargo test --locked --offline -p iroha_data_model --test "$cross_sdk_fixture_target" \
     sumeragi_v2_cross_sdk_fixtures:: -- --test-threads=1
 
-# The checked-in grouped golden and negative-control corpus must be byte-for-
-# byte reproducible by its Rust owner before any downstream SDK consumes it.
+# The checked-in grouped golden, negative-control corpus, and wire TSV must be
+# reproduced independently twice by their Rust owner before any downstream SDK
+# consumes them. The shared closure resolver rejects an incomplete inventory,
+# disagreement between the two runs, or drift from the checked-in authority.
+readonly native_amx_fixture_regeneration_root="${release_source_bound_root}/fixture-regeneration"
+readonly native_amx_fixture_regeneration_first="${native_amx_fixture_regeneration_root}/first"
+readonly native_amx_fixture_regeneration_second="${native_amx_fixture_regeneration_root}/second"
+mkdir -m 700 -p -- \
+  "$native_amx_fixture_regeneration_first" \
+  "$native_amx_fixture_regeneration_second"
+regenerate_native_amx_rust_fixtures_twice() {
+  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \
+    --bin sumeragi_v2_wire_fixtures -- \
+    --out-dir "$native_amx_fixture_regeneration_first"
+  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \
+    --bin sumeragi_v2_wire_fixtures -- \
+    --out-dir "$native_amx_fixture_regeneration_second"
+  python3 -I -S ci/resolve_sumeragi_v2_sdk_source_closure.py \
+    --root "$repo_root" \
+    --manifest ci/sumeragi_v2_sdk_source_closure.json \
+    --suite native-amx-v2-grouped \
+    --check-regeneration rust-fixtures \
+    --first-output-root "$native_amx_fixture_regeneration_first" \
+    --second-output-root "$native_amx_fixture_regeneration_second"
+}
 run_corridor_leg \
   native-amx-rust-fixture-check command 0 \
-  "cargo run --locked --offline -p iroha_data_model --features dev-tools --bin sumeragi_v2_wire_fixtures -- --check" \
-  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \
-    --bin sumeragi_v2_wire_fixtures -- --check
+  "regenerate Native AMX Rust fixture authority twice into disjoint private roots and byte-authenticate both outputs" \
+  regenerate_native_amx_rust_fixtures_twice
 
 # Execute every maintained consumer of the Rust-owned grouped Native AMX V2
 # golden and negative corpus in the source-sealed production corridor. Each
@@ -4121,15 +4196,15 @@ source_manifest_pipeline_status=("${PIPESTATUS[@]}")
 set -e
 release_gate_boundary "preflight-source-seal:after-natural-completion" || exit $?
 source_manifest_pass_summary="$(
-  grep -Ec '^30 passed in [0-9]+([.][0-9]+)?s$' "$source_manifest_contract_log" || true
+  grep -Ec '^78 passed in [0-9]+([.][0-9]+)?s$' "$source_manifest_contract_log" || true
 )"
 if ((source_manifest_pipeline_status[0] != 0 || source_manifest_pipeline_status[1] != 0)) \
   || [[ "$source_manifest_pass_summary" != 1 ]]; then
-  echo "Sumeragi v2 source-manifest/seal contract preflight did not run exactly 30 passing tests (pytest=${source_manifest_pipeline_status[0]}, tee=${source_manifest_pipeline_status[1]})" >&2
+  echo "Sumeragi v2 source-manifest/seal contract preflight did not run exactly 78 passing tests (pytest=${source_manifest_pipeline_status[0]}, tee=${source_manifest_pipeline_status[1]})" >&2
   exit 1
 fi
 record_corridor_log \
-  preflight-source-seal pytest 30 \
+  preflight-source-seal pytest 78 \
   "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${source_manifest_contract_tests[*]}" \
   "$source_manifest_contract_log" \
   "${source_manifest_pipeline_status[0]}" "${source_manifest_pipeline_status[1]}"
@@ -4224,16 +4299,16 @@ if [[ "$profile" == "--release" ]]; then
   release_gate_boundary "preflight-release-identity:after-natural-completion" \
     || exit $?
   release_identity_pass_summary="$(
-    grep -Ec '^68 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+    grep -Ec '^75 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
       "$release_identity_contract_log" || true
   )"
   if ((release_identity_pipeline_status[0] != 0 || release_identity_pipeline_status[1] != 0)) \
     || [[ "$release_identity_pass_summary" != 1 ]]; then
-    echo "Sumeragi v2 release-identity preflight did not run exactly 68 passing tests (pytest=${release_identity_pipeline_status[0]}, tee=${release_identity_pipeline_status[1]})" >&2
+    echo "Sumeragi v2 release-identity preflight did not run exactly 75 passing tests (pytest=${release_identity_pipeline_status[0]}, tee=${release_identity_pipeline_status[1]})" >&2
     exit 1
   fi
   record_corridor_log \
-    preflight-release-identity pytest 68 \
+    preflight-release-identity pytest 75 \
     'SUMERAGI_V2_TEST_RELOCATABLE_SSH_KEYGEN_BIN=$IROHA_RELEASE_SSH_KEYGEN_BIN PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider pytests/scripts/sumeragi_v2_release_identity_signature_test.py' \
     "$release_identity_contract_log" \
     "${release_identity_pipeline_status[0]}" "${release_identity_pipeline_status[1]}"
@@ -4252,16 +4327,16 @@ if [[ "$profile" == "--release" ]]; then
   release_gate_boundary "preflight-release-bootstrap:after-natural-completion" \
     || exit $?
   release_bootstrap_pass_summary="$(
-    grep -Ec '^257 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+    grep -Ec '^262 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
       "$release_bootstrap_contract_log" || true
   )"
   if ((release_bootstrap_pipeline_status[0] != 0 || release_bootstrap_pipeline_status[1] != 0)) \
     || [[ "$release_bootstrap_pass_summary" != 1 ]]; then
-    echo "Sumeragi v2 release-bootstrap preflight did not run exactly 257 passing tests (pytest=${release_bootstrap_pipeline_status[0]}, tee=${release_bootstrap_pipeline_status[1]})" >&2
+    echo "Sumeragi v2 release-bootstrap preflight did not run exactly 262 passing tests (pytest=${release_bootstrap_pipeline_status[0]}, tee=${release_bootstrap_pipeline_status[1]})" >&2
     exit 1
   fi
   record_corridor_log \
-    preflight-release-bootstrap pytest 257 \
+    preflight-release-bootstrap pytest 262 \
     "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${release_bootstrap_contract_files[*]}" \
     "$release_bootstrap_contract_log" \
     "${release_bootstrap_pipeline_status[0]}" "${release_bootstrap_pipeline_status[1]}"
@@ -4282,21 +4357,85 @@ if [[ "$profile" == "--release" ]]; then
   release_gate_boundary \
     "preflight-release-bootstrap-validator:after-natural-completion" || exit $?
   release_bootstrap_validator_pass_summary="$(
-    grep -Ec '^37 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+    grep -Ec '^52 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
       "$release_bootstrap_validator_contract_log" || true
   )"
   if ((release_bootstrap_validator_pipeline_status[0] != 0 \
     || release_bootstrap_validator_pipeline_status[1] != 0)) \
     || [[ "$release_bootstrap_validator_pass_summary" != 1 ]]; then
-    echo "Sumeragi v2 bootstrap-validator preflight did not run exactly 37 passing tests (pytest=${release_bootstrap_validator_pipeline_status[0]}, tee=${release_bootstrap_validator_pipeline_status[1]})" >&2
+    echo "Sumeragi v2 bootstrap-validator preflight did not run exactly 52 passing tests (pytest=${release_bootstrap_validator_pipeline_status[0]}, tee=${release_bootstrap_validator_pipeline_status[1]})" >&2
     exit 1
   fi
   record_corridor_log \
-    preflight-release-bootstrap-validator pytest 37 \
+    preflight-release-bootstrap-validator pytest 52 \
     "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${release_bootstrap_validator_contract_files[*]}" \
     "$release_bootstrap_validator_contract_log" \
     "${release_bootstrap_validator_pipeline_status[0]}" \
     "${release_bootstrap_validator_pipeline_status[1]}"
+
+  release_tool_probe_contract_files=(
+    pytests/scripts/sumeragi_v2_release_tool_probe_cases.py
+  )
+  release_tool_probe_contract_log="$(
+    corridor_contract_log_path preflight-release-tool-probe
+  )"
+  release_gate_boundary "preflight-release-tool-probe:before" || exit $?
+  set +e
+  PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider \
+    "${release_tool_probe_contract_files[@]}" 2>&1 \
+    | tee "$release_tool_probe_contract_log"
+  release_tool_probe_pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  release_gate_boundary \
+    "preflight-release-tool-probe:after-natural-completion" || exit $?
+  release_tool_probe_pass_summary="$(
+    grep -Ec '^20 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+      "$release_tool_probe_contract_log" || true
+  )"
+  if ((release_tool_probe_pipeline_status[0] != 0 \
+    || release_tool_probe_pipeline_status[1] != 0)) \
+    || [[ "$release_tool_probe_pass_summary" != 1 ]]; then
+    echo "Sumeragi v2 release tool-probe preflight did not run exactly 20 passing tests (pytest=${release_tool_probe_pipeline_status[0]}, tee=${release_tool_probe_pipeline_status[1]})" >&2
+    exit 1
+  fi
+  record_corridor_log \
+    preflight-release-tool-probe pytest 20 \
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${release_tool_probe_contract_files[*]}" \
+    "$release_tool_probe_contract_log" \
+    "${release_tool_probe_pipeline_status[0]}" \
+    "${release_tool_probe_pipeline_status[1]}"
+
+  release_sdk_closure_contract_files=(
+    pytests/scripts/sumeragi_v2_sdk_source_closure_test.py
+  )
+  release_sdk_closure_contract_log="$(
+    corridor_contract_log_path preflight-release-sdk-closure
+  )"
+  release_gate_boundary "preflight-release-sdk-closure:before" || exit $?
+  set +e
+  PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider \
+    "${release_sdk_closure_contract_files[@]}" 2>&1 \
+    | tee "$release_sdk_closure_contract_log"
+  release_sdk_closure_pipeline_status=("${PIPESTATUS[@]}")
+  set -e
+  release_gate_boundary \
+    "preflight-release-sdk-closure:after-natural-completion" || exit $?
+  release_sdk_closure_pass_summary="$(
+    grep -Ec '^21 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+      "$release_sdk_closure_contract_log" || true
+  )"
+  if ((release_sdk_closure_pipeline_status[0] != 0 \
+    || release_sdk_closure_pipeline_status[1] != 0)) \
+    || [[ "$release_sdk_closure_pass_summary" != 1 ]]; then
+    echo "Sumeragi v2 release SDK-closure preflight did not run exactly 21 passing tests (pytest=${release_sdk_closure_pipeline_status[0]}, tee=${release_sdk_closure_pipeline_status[1]})" >&2
+    exit 1
+  fi
+  record_corridor_log \
+    preflight-release-sdk-closure pytest 21 \
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${release_sdk_closure_contract_files[*]}" \
+    "$release_sdk_closure_contract_log" \
+    "${release_sdk_closure_pipeline_status[0]}" \
+    "${release_sdk_closure_pipeline_status[1]}"
 fi
 
 # Aggregate receipt validation must reject cross-source and post-completion
@@ -4317,16 +4456,16 @@ release_receipt_pipeline_status=("${PIPESTATUS[@]}")
 set -e
 release_gate_boundary "preflight-release-receipt:after-natural-completion" || exit $?
 release_receipt_pass_summary="$(
-  grep -Ec '^363 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
+  grep -Ec '^370 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' \
     "$release_receipt_contract_log" || true
 )"
 if ((release_receipt_pipeline_status[0] != 0 || release_receipt_pipeline_status[1] != 0)) \
   || [[ "$release_receipt_pass_summary" != 1 ]]; then
-  echo "Sumeragi v2 aggregate-receipt/bundle contract preflight did not run exactly 363 passing tests (pytest=${release_receipt_pipeline_status[0]}, tee=${release_receipt_pipeline_status[1]})" >&2
+  echo "Sumeragi v2 aggregate-receipt/bundle contract preflight did not run exactly 370 passing tests (pytest=${release_receipt_pipeline_status[0]}, tee=${release_receipt_pipeline_status[1]})" >&2
   exit 1
 fi
 record_corridor_log \
-  preflight-release-receipt pytest 363 \
+  preflight-release-receipt pytest 370 \
   "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${release_receipt_contract_files[*]}" \
   "$release_receipt_contract_log" \
   "${release_receipt_pipeline_status[0]}" "${release_receipt_pipeline_status[1]}"
@@ -4432,15 +4571,15 @@ formal_launcher_pipeline_status=("${PIPESTATUS[@]}")
 set -e
 release_gate_boundary "preflight-formal-launcher:after-natural-completion" || exit $?
 formal_launcher_pass_summary="$(
-  grep -Ec '^26 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' "$formal_launcher_contract_log" || true
+  grep -Ec '^27 passed in [0-9]+([.][0-9]+)?s( \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$' "$formal_launcher_contract_log" || true
 )"
 if ((formal_launcher_pipeline_status[0] != 0 || formal_launcher_pipeline_status[1] != 0)) \
   || [[ "$formal_launcher_pass_summary" != 1 ]]; then
-  echo "Sumeragi v2 formal-launcher contract preflight did not run exactly 26 passing tests (pytest=${formal_launcher_pipeline_status[0]}, tee=${formal_launcher_pipeline_status[1]})" >&2
+  echo "Sumeragi v2 formal-launcher contract preflight did not run exactly 27 passing tests (pytest=${formal_launcher_pipeline_status[0]}, tee=${formal_launcher_pipeline_status[1]})" >&2
   exit 1
 fi
 record_corridor_log \
-  preflight-formal-launcher pytest 26 \
+  preflight-formal-launcher pytest 27 \
   "PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 python3 -m pytest -q -p no:cacheprovider ${formal_launcher_contract_files[*]}" \
   "$formal_launcher_contract_log" \
   "${formal_launcher_pipeline_status[0]}" "${formal_launcher_pipeline_status[1]}"
@@ -4493,8 +4632,8 @@ publish_corridor_completion() {
   fi
   # 40 production-module + 9 G-UNIT + 2 exact data-model + 6 source-sealed
   # command + 6 Taira + 1 cross-SDK Rust + 1 Native AMX fixture + 6 grouped
-  # SDK + 6 diagnostics + 11 pytest legs = 88.
-  readonly expected_corridor_leg_count=88
+  # SDK + 6 diagnostics + 13 pytest legs = 90.
+  readonly expected_corridor_leg_count=90
   if ((corridor_leg_index != expected_corridor_leg_count)); then
     echo "release corridor recorded ${corridor_leg_index} legs, expected ${expected_corridor_leg_count}" >&2
     exit 1
@@ -4607,7 +4746,7 @@ publish_corridor_completion() {
 }
 verify_release_identity "after release contract preflights"
 
-run_release_scaling_and_formal_gates() {
+run_release_scaling_gate() {
   scaling_preflight_report="${IROHA_RELEASE_HOST_ROOT}/scaling-validation-preflight.json"
   rm -f -- "$scaling_preflight_report"
   run_cooperative_gate source-bound-g-scale-validation \
@@ -4635,9 +4774,12 @@ run_release_scaling_and_formal_gates() {
   fi
   rm -f -- "$scaling_preflight_report"
   verify_release_identity "after source-bound G-SCALE validation"
+}
 
-  # Bind the strict deductive ledger and its backend evidence only after the
-  # mandatory fresh-network and fault-soak corridors have completed.
+run_release_formal_gate() {
+  # Bind the strict deductive ledger and its backend evidence before any seed,
+  # network, scaling, chaos, or soak work so a proof failure stops release
+  # execution at the first expensive boundary.
   export SUMERAGI_V2_FORMAL_EVIDENCE_DIR="${IROHA_RELEASE_ARTIFACT_ROOT}/formal/sumeragi_v2"
   mkdir -p -m 0700 -- "$SUMERAGI_V2_FORMAL_EVIDENCE_DIR"
   require_release_artifact_directory "$SUMERAGI_V2_FORMAL_EVIDENCE_DIR"
@@ -4651,6 +4793,10 @@ run_release_scaling_and_formal_gates() {
   fi
   verify_release_identity "after strict formal corridor"
 }
+
+if [[ "$profile" == "--release" ]]; then
+  run_release_formal_gate
+fi
 
 seed_completion_path_file=""
 if [[ "$profile" == "--release" ]]; then
@@ -4773,7 +4919,7 @@ if [[ "$profile" == "--release" ]]; then
     fi
   done
   verify_release_identity "after G-12P two-hour rotating-validator fault soak"
-  run_release_scaling_and_formal_gates
+  run_release_scaling_gate
 fi
 
 if [[ "$profile" == "--pr" ]]; then

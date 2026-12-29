@@ -1,0 +1,155 @@
+{
+  "artifact_repository": "hyperledger/iroha",
+  "cargo_cache": {
+    "normalized_tree": {
+      "bytes": null,
+      "files": null,
+      "records": null,
+      "sha256": null
+    }
+  },
+  "cargo_fuzz": {
+    "bytes": null,
+    "relative_path": "tools/cargo-fuzz",
+    "sha256": null,
+    "version": "0.13.2"
+  },
+  "execution_contract": {
+    "cargo": {
+      "install_allowed": false,
+      "lock_policy": "materialize-both-authenticated-v4-locks-and-check-unchanged",
+      "net_offline": true
+    },
+    "checkpoints": {
+      "extracted_input": [
+        "after-extraction",
+        "after-each-target",
+        "after-workload"
+      ],
+      "source_snapshot": [
+        "after-copy",
+        "before-each-target",
+        "after-each-target"
+      ],
+      "target_lease": [
+        "before-each-target",
+        "after-each-target",
+        "after-workload"
+      ],
+      "tool_payload": [
+        "after-extraction",
+        "before-each-target",
+        "after-each-target"
+      ],
+      "transcript": [
+        "exclusive-create",
+        "stable-read-after-target",
+        "final-hash"
+      ]
+    },
+    "limits": {
+      "codegen_units": 16,
+      "max_total_time_seconds": 60,
+      "rss_limit_mb": 3072,
+      "runs": 10000
+    },
+    "network_allowed_after_qualification": false,
+    "source": {
+      "exact_commit_required": true,
+      "private_snapshot_required": true,
+      "read_only_except_fuzz_outputs": true,
+      "tracked_and_untracked_clean_required": true
+    },
+    "targets": {
+      "ivm": [
+        "tlv_validate",
+        "kotodama_lower",
+        "numeric_v1"
+      ],
+      "norito": [
+        "json_parse_string",
+        "json_parse_string_ref",
+        "json_skip_value",
+        "json_from_json_equiv",
+        "aos_view_optstr_equiv",
+        "aos_view_optu32_equiv",
+        "aos_view_enum_equiv",
+        "aos_ncb_equiv_str_u32",
+        "aos_ncb_equiv_bytes_u32"
+      ]
+    },
+    "transcript": {
+      "bounded": true,
+      "per_target": true,
+      "stable_identity_required": true
+    }
+  },
+  "fuzz_workspaces": {
+    "ivm": {
+      "lock": {
+        "bytes": null,
+        "relative_path": "locks/ivm/Cargo.lock",
+        "sha256": null
+      },
+      "manifest": {
+        "bytes": 699,
+        "path": "crates/ivm/fuzz/Cargo.toml",
+        "sha256": "071a3bb9eb6ca307b1ec84963a3eadc80dd5aba9791944024753e938b5953e34"
+      }
+    },
+    "norito": {
+      "lock": {
+        "bytes": null,
+        "relative_path": "locks/norito/Cargo.lock",
+        "sha256": null
+      },
+      "manifest": {
+        "bytes": 1436,
+        "path": "crates/norito/fuzz/Cargo.toml",
+        "sha256": "b0f3f178c0112ec78073cc439576ba14873b349b7328ba7ea66be564458814a7"
+      }
+    }
+  },
+  "host_triple": "x86_64-unknown-linux-gnu",
+  "input_bundle": {
+    "artifact_id": null,
+    "bytes": null,
+    "format": "deterministic-zip-v1",
+    "sha256": null
+  },
+  "nightly_toolchain": {
+    "cargo": {
+      "bytes": null,
+      "relative_path": "rustup-home/toolchains/nightly-2025-05-08-x86_64-unknown-linux-gnu/bin/cargo",
+      "sha256": null
+    },
+    "name": "nightly-2025-05-08",
+    "rustc": {
+      "bytes": null,
+      "relative_path": "rustup-home/toolchains/nightly-2025-05-08-x86_64-unknown-linux-gnu/bin/rustc",
+      "sha256": null
+    },
+    "rustdoc": {
+      "bytes": null,
+      "relative_path": "rustup-home/toolchains/nightly-2025-05-08-x86_64-unknown-linux-gnu/bin/rustdoc",
+      "sha256": null
+    },
+    "tree": {
+      "bytes": null,
+      "files": null,
+      "records": null,
+      "sha256": null
+    }
+  },
+  "qualification": "pending",
+  "reason": "Pending an independently reviewed immutable nightly fuzz bundle, downloaded-artifact qualification, and authenticated offline executor; no artifact lookup, Rust tool, or fuzz workload may start.",
+  "required_source_commit": null,
+  "reviewed_by": null,
+  "rustup": {
+    "bytes": null,
+    "relative_path": "tools/rustup",
+    "sha256": null
+  },
+  "schema_version": 1,
+  "workspace_source_manifest_sha256": null
+}

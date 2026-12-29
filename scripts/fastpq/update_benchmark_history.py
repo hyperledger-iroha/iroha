@@ -198,7 +198,7 @@ def merkle_section(merkle_dir: Path) -> str:
     if not merkle_dir.exists():
         return (
             "No merkle threshold captures found. Run "
-            "`cargo run --release -p ivm --features metal --example merkle_threshold -- --json` "
+            "`cargo run --release -p ivm --features metal --example merkle_threshold --features dev-tools -- --json` "
             "and store the output under `benchmarks/merkle_threshold/`."
         )
     rows = []
@@ -209,7 +209,7 @@ def merkle_section(merkle_dir: Path) -> str:
     if not rows:
         return (
             "No merkle threshold captures found. Run "
-            "`cargo run --release -p ivm --features metal --example merkle_threshold -- --json`."
+            "`cargo run --release -p ivm --features metal --example merkle_threshold --features dev-tools -- --json`."
         )
     return "\n".join(rows)
 
@@ -304,7 +304,7 @@ def render_document(
         ## Merkle Threshold Sweeps
 
         Reference captures gathered via
-        `cargo run --release -p ivm --features metal --example merkle_threshold -- --json`
+        `cargo run --release -p ivm --features metal --example merkle_threshold --features dev-tools -- --json`
         live under `benchmarks/merkle_threshold/`. List entries show whether the host
         exposed Metal devices when the sweep ran; GPU-enabled captures should report
         `metal_available=true`.

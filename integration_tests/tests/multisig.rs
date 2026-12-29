@@ -56,6 +56,19 @@ fn start_network(
     .unwrap()
 }
 
+fn start_supported_network(
+    builder: NetworkBuilder,
+    context: &'static str,
+    unsupported: &str,
+) -> Option<(sandbox::SerializedNetwork, Runtime)> {
+    let (network, runtime) = start_network(builder, context)?;
+    if !multisig_supported(&network.client()) {
+        eprintln!("skipping {context}: {unsupported}");
+        return None;
+    }
+    Some((network, runtime))
+}
+
 fn multisig_supported(_client: &Client) -> bool {
     // Multisig instructions are carried via `CustomInstruction` envelope and are
     // executed by the core runtime path; they are not guaranteed to appear as
@@ -202,6 +215,134 @@ fn wait_for_account_metadata_value(
             last_seen.unwrap_or_else(|| "nothing".to_owned())
         ))
     }
+}
+
+fn wait_for_materialized_account(
+    client: &Client,
+    account_id: &AccountId,
+    context: &str,
+    assertion_message: &str,
+) -> Result<Account> {
+    let account = wait_for_account_visibility(client, account_id, context)?;
+    let created_via_key: Name = "iroha:created_via".parse().unwrap();
+    assert_eq!(
+        account.metadata().get(&created_via_key),
+        Some(&Json::new("multisig")),
+        "{assertion_message}"
+    );
+    Ok(account)
+}
+
+#[derive(Clone, Copy)]
+enum RegistrationAuthority {
+    Bob,
+    NonSignatory,
+}
+
+struct MaterializedRegistration {
+    existing_signer: (AccountId, KeyPair),
+    missing_signer: (AccountId, KeyPair),
+    spec: MultisigSpec,
+}
+
+fn register_with_missing_signatory(
+    network: &sandbox::SerializedNetwork,
+    client: &Client,
+    domain_name: &str,
+    authority: RegistrationAuthority,
+    upgrade: bool,
+    assert_missing_precondition: bool,
+    submit_context: &str,
+) -> Result<MaterializedRegistration> {
+    let domain = DomainId::try_new(domain_name, "universal").unwrap();
+    register_runtime_domain_and_transfer_to_bob(network, client, &domain)?;
+    if upgrade {
+        upgrade_executor(client)?;
+    }
+
+    let existing_signer = gen_account_in(&domain);
+    let non_signatory =
+        matches!(authority, RegistrationAuthority::NonSignatory).then(|| gen_account_in(&domain));
+    let bob_client = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), client);
+    if let Some((account_id, _)) = &non_signatory {
+        bob_client.submit_all_blocking(
+            [
+                Register::account(Account::new(existing_signer.0.clone())),
+                Register::account(Account::new(account_id.clone())),
+            ],
+            FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+    } else {
+        bob_client.submit_blocking(
+            Register::account(Account::new(existing_signer.0.clone())),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )?;
+    }
+
+    let missing_signer = gen_account_in(&domain);
+    if assert_missing_precondition {
+        assert!(
+            find_account(client, &missing_signer.0)?.is_none(),
+            "precondition: missing signatory must not exist before multisig registration"
+        );
+    }
+    let spec = MultisigSpec::new(
+        BTreeMap::from([
+            (existing_signer.0.clone(), 1),
+            (missing_signer.0.clone(), 1),
+        ]),
+        NonZeroU16::new(2).unwrap(),
+        NonZeroU64::MAX,
+    );
+    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
+    let registrar = match authority {
+        RegistrationAuthority::Bob => bob_client,
+        RegistrationAuthority::NonSignatory => alt_client(
+            non_signatory.expect("non-signatory registrar must exist"),
+            client,
+        ),
+    };
+    registrar
+        .submit_blocking::<InstructionBox>(
+            MultisigRegister::with_account(seed_account, domain, spec.clone()).into(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err(submit_context)?;
+
+    Ok(MaterializedRegistration {
+        existing_signer,
+        missing_signer,
+        spec,
+    })
+}
+
+fn register_single_member_multisig(
+    network: &sandbox::SerializedNetwork,
+    client: &Client,
+    domain_name: &str,
+) -> Result<(AccountId, (AccountId, KeyPair))> {
+    let domain = DomainId::try_new(domain_name, "universal").unwrap();
+    register_runtime_domain_and_transfer_to_bob(network, client, &domain)?;
+    let existing_signer = gen_account_in(&domain);
+    let bob_client = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), client);
+    bob_client.submit_blocking(
+        Register::account(Account::new(existing_signer.0.clone())),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let spec = MultisigSpec::new(
+        BTreeMap::from([(existing_signer.0.clone(), 1)]),
+        NonZeroU16::new(1).unwrap(),
+        NonZeroU64::MAX,
+    );
+    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
+    bob_client.submit_blocking::<InstructionBox>(
+        MultisigRegister::with_account(seed_account, domain.clone(), spec.clone()).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    Ok((
+        canonical_multisig_account_id(&spec),
+        gen_account_in(&domain),
+    ))
 }
 
 fn register_runtime_domain(network: &Network, client: &Client, domain: &DomainId) -> Result<()> {
@@ -368,7 +509,6 @@ fn wait_for_multisig_cancel_action(
             &MultisigCancelRequestDto {
                 selector: selector.clone(),
                 signer_account_id: signer_account_id.clone(),
-                private_key: None,
                 public_key_hex: None,
                 signature_b64: None,
                 creation_time_ms: None,
@@ -574,15 +714,14 @@ fn multisig_recursion_expires() -> Result<()> {
 #[test]
 fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
     let context = stringify!(multisig_cancel_route_persists_canceled_terminal_state);
-    let builder = NetworkBuilder::new();
-    let Some((network, rt)) = start_network(builder, context) else {
+    let Some((network, rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not support multisig",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig");
-        return Ok(());
-    }
 
     let domain: DomainId = DomainId::try_new("multisig-cancel-terminal", "universal").unwrap();
     register_runtime_domain(&network, &test_client, &domain)
@@ -636,7 +775,6 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         &MultisigCancelRequestDto {
             selector: selector.clone(),
             signer_account_id: BOB_ID.clone(),
-            private_key: None,
             public_key_hex: None,
             signature_b64: None,
             creation_time_ms: None,
@@ -749,15 +887,14 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let context = stringify!(multisig_cli_list_all_resolves_hashed_role_suffixes);
     let cli_program =
         iroha_program().wrap_err("resolve `iroha` CLI before creating expiring proposals")?;
-    let builder = NetworkBuilder::new().with_min_peers(4);
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new().with_min_peers(4),
+        context,
+        "executor does not support multisig",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig");
-        return Ok(());
-    }
 
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
@@ -1002,52 +1139,29 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
 #[test]
 fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
     let context = stringify!(multisig_register_materializes_missing_signatory_account);
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
-    let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId = DomainId::try_new("multisig-register-materialize", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_blocking(
-        Register::account(Account::new(existing_signer.0.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let client = network.client();
+    let registration = register_with_missing_signatory(
+        &network,
+        &client,
+        "multisig-register-materialize",
+        RegistrationAuthority::Bob,
+        false,
+        false,
+        "register multisig account",
     )?;
-
-    let missing_signer = gen_account_in(&domain);
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = wait_for_account_visibility(
-        &test_client,
-        &missing_signer.0,
+    wait_for_materialized_account(
+        &client,
+        &registration.missing_signer.0,
         "multisig register materialization",
+        "materialized signatory should be marked as multisig-created",
     )?;
-    assert_eq!(
-        created.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized signatory should be marked as multisig-created"
-    );
 
     Ok(())
 }
@@ -1055,57 +1169,33 @@ fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
 #[test]
 fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
     let context = stringify!(multisig_materialized_signatory_can_propose_and_approve);
-    let builder = NetworkBuilder::new().with_min_peers(4);
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new().with_min_peers(4),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId = DomainId::try_new("multisig-materialized-author", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_blocking(
-        Register::account(Account::new(existing_signer.0.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let MaterializedRegistration {
+        existing_signer,
+        missing_signer,
+        spec,
+    } = register_with_missing_signatory(
+        &network,
+        &test_client,
+        "multisig-materialized-author",
+        RegistrationAuthority::Bob,
+        false,
+        true,
+        "register multisig account with one missing signatory",
     )?;
-
-    let missing_signer = gen_account_in(&domain);
-    assert!(
-        find_account(&test_client, &missing_signer.0)?.is_none(),
-        "precondition: missing signatory must not exist before multisig registration"
-    );
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec.clone()).into(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .wrap_err("register multisig account with one missing signatory")?;
-
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let materialized = wait_for_account_visibility(
+    let materialized = wait_for_materialized_account(
         &test_client,
         &missing_signer.0,
         "materialized signatory authoring",
+        "materialized signatory should be marked as multisig-created",
     )?;
-    assert_eq!(
-        materialized.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized signatory should be marked as multisig-created"
-    );
     assert!(
         materialized.controller().single_signatory().is_some(),
         "materialized signatory must remain a single-key authority"
@@ -1200,60 +1290,29 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
 fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -> Result<()> {
     let context =
         stringify!(multisig_register_by_non_signatory_materializes_missing_signatory_account);
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
-    let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId =
-        DomainId::try_new("multisig-register-rejected-materialize", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    let non_signatory = gen_account_in(&domain);
-    let register_accounts: [InstructionBox; 2] = [
-        Register::account(Account::new(existing_signer.0.clone())).into(),
-        Register::account(Account::new(non_signatory.0.clone())).into(),
-    ];
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_all_blocking(
-        register_accounts,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let client = network.client();
+    let registration = register_with_missing_signatory(
+        &network,
+        &client,
+        "multisig-register-rejected-materialize",
+        RegistrationAuthority::NonSignatory,
+        false,
+        false,
+        "non-signatory should register multisig without a separate grant",
     )?;
-
-    let missing_signer = gen_account_in(&domain);
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
-    alt_client(non_signatory, &test_client)
-        .submit_blocking::<InstructionBox>(
-            register.into(),
-            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("non-signatory should register multisig without a separate grant");
-
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = wait_for_account_visibility(
-        &test_client,
-        &missing_signer.0,
+    wait_for_materialized_account(
+        &client,
+        &registration.missing_signer.0,
         "non-signatory multisig register materialization",
+        "materialized signatory should be marked as multisig-created",
     )?;
-    assert_eq!(
-        created.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized signatory should be marked as multisig-created"
-    );
 
     Ok(())
 }
@@ -1262,57 +1321,32 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -
 fn multisig_register_materializes_missing_signatory_account_after_executor_upgrade() -> Result<()> {
     let context =
         stringify!(multisig_register_materializes_missing_signatory_account_after_executor_upgrade);
-    let builder = NetworkBuilder::new().with_ivm_fuel(IvmFuelConfig::Auto);
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new().with_ivm_fuel(IvmFuelConfig::Auto),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
-    let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId =
-        DomainId::try_new("multisig-register-materialize-upgraded", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
+    let client = network.client();
     // This regression targets multisig account materialization after the executor
     // upgrade. Keep the domain bootstrap on the pre-upgrade executor so the test
     // stays scoped to the multisig path rather than unrelated domain admission.
-    upgrade_executor(&test_client)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_blocking(
-        Register::account(Account::new(existing_signer.0.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let registration = register_with_missing_signatory(
+        &network,
+        &client,
+        "multisig-register-materialize-upgraded",
+        RegistrationAuthority::Bob,
+        true,
+        false,
+        "register multisig account after executor upgrade",
     )?;
-
-    let missing_signer = gen_account_in(&domain);
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = wait_for_account_visibility(
-        &test_client,
-        &missing_signer.0,
+    wait_for_materialized_account(
+        &client,
+        &registration.missing_signer.0,
         "post-upgrade multisig register materialization",
+        "materialized signatory should be marked as multisig-created",
     )?;
-    assert_eq!(
-        created.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized signatory should be marked as multisig-created"
-    );
 
     Ok(())
 }
@@ -1323,63 +1357,31 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account_aft
     let context = stringify!(
         multisig_register_by_non_signatory_materializes_missing_signatory_account_after_executor_upgrade
     );
-    let builder = NetworkBuilder::new().with_ivm_fuel(IvmFuelConfig::Auto);
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new().with_ivm_fuel(IvmFuelConfig::Auto),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
-    let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId =
-        DomainId::try_new("multisig-register-rejected-upgraded", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
+    let client = network.client();
     // Keep domain bootstrap outside the upgraded executor so this test continues
     // to isolate the post-upgrade multisig register behavior it actually covers.
-    upgrade_executor(&test_client)?;
-
-    let existing_signer = gen_account_in(&domain);
-    let non_signatory = gen_account_in(&domain);
-    let register_accounts: [InstructionBox; 2] = [
-        Register::account(Account::new(existing_signer.0.clone())).into(),
-        Register::account(Account::new(non_signatory.0.clone())).into(),
-    ];
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_all_blocking(
-        register_accounts,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let registration = register_with_missing_signatory(
+        &network,
+        &client,
+        "multisig-register-rejected-upgraded",
+        RegistrationAuthority::NonSignatory,
+        true,
+        false,
+        "non-signatory should register multisig without a separate grant",
     )?;
-
-    let missing_signer = gen_account_in(&domain);
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
-    alt_client(non_signatory, &test_client)
-        .submit_blocking::<InstructionBox>(
-            register.into(),
-            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .expect("non-signatory should register multisig without a separate grant");
-
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = wait_for_account_visibility(
-        &test_client,
-        &missing_signer.0,
+    wait_for_materialized_account(
+        &client,
+        &registration.missing_signer.0,
         "non-signatory post-upgrade multisig register materialization",
+        "materialized signatory should be marked as multisig-created",
     )?;
-    assert_eq!(
-        created.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized signatory should be marked as multisig-created"
-    );
 
     Ok(())
 }
@@ -1387,41 +1389,16 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account_aft
 #[test]
 fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
     let context = stringify!(multisig_add_signatory_materializes_missing_account);
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not advertise multisig instructions",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
-
-    let domain: DomainId = DomainId::try_new("multisig-auto-materialize", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_blocking(
-        Register::account(Account::new(existing_signer.0.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )?;
-
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(existing_signer.0.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone())
-                .into(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-
-    let multisig_account_id = canonical_multisig_account_id(&spec);
-
-    let missing_signer = gen_account_in(&domain);
+    let (multisig_account_id, missing_signer) =
+        register_single_member_multisig(&network, &test_client, "multisig-auto-materialize")?;
     assert!(
         find_account(&test_client, &missing_signer.0)?.is_none(),
         "precondition: missing signatory must not exist"
@@ -1433,17 +1410,12 @@ fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
             FeePaymentIntent::authority(Vec::new(), None),
         )?;
 
-    let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = wait_for_account_visibility(
+    wait_for_materialized_account(
         &test_client,
         &missing_signer.0,
         "multisig add-signatory materialization",
+        "materialized account should be marked as multisig-created",
     )?;
-    assert_eq!(
-        created.metadata().get(&created_via_key),
-        Some(&Json::new("multisig")),
-        "materialized account should be marked as multisig-created"
-    );
 
     Ok(())
 }
@@ -1451,42 +1423,20 @@ fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
 #[test]
 fn multisig_add_signatory_rejected_does_not_materialize_missing_account() -> Result<()> {
     let context = stringify!(multisig_add_signatory_rejected_does_not_materialize_missing_account);
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not support multisig register",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
-    let domain: DomainId =
-        DomainId::try_new("multisig-add-rejected-materialize", "universal").unwrap();
-    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_blocking(
-        Register::account(Account::new(existing_signer.0.clone())),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    let (multisig_account_id, missing_signer) = register_single_member_multisig(
+        &network,
+        &test_client,
+        "multisig-add-rejected-materialize",
     )?;
-
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(existing_signer.0.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::MAX,
-    );
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone())
-                .into(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )?;
-
-    let multisig_account_id = canonical_multisig_account_id(&spec);
-
-    let missing_signer = gen_account_in(&domain);
+    let domain = DomainId::try_new("multisig-add-rejected-materialize", "universal").unwrap();
     let ghost_authority = gen_account_in(&domain);
     assert!(
         find_account(&test_client, &ghost_authority.0)?.is_none(),
@@ -1576,15 +1526,14 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         transaction_ttl_ms_opt,
     } = suite;
 
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not advertise multisig instructions",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
 
     // Assume some domain registered after genesis
     register_runtime_domain(&network, &test_client, &domain)
@@ -1836,15 +1785,14 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
 fn multisig_recursion_base(suite: TestSuite, context: &'static str) -> Result<()> {
     let _ = suite;
 
-    let builder = NetworkBuilder::new();
-    let Some((network, _rt)) = start_network(builder, context) else {
+    let Some((network, _rt)) = start_supported_network(
+        NetworkBuilder::new(),
+        context,
+        "executor does not advertise multisig instructions",
+    ) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
 
     let wonderland = "wonderland";
     let signatories = core::iter::repeat_with(|| gen_account_in(wonderland))

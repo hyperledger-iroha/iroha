@@ -8,23 +8,26 @@
 //! acknowledged to the reducer.  Consequently a caller can never observe a
 //! signing, broadcast, view-change, or apply effect which was causally ordered
 //! after an unacknowledged safety write.
+use super::v2_core as reducer;
 
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+#[path = "v2_pending_kura_recovery.rs"]
+mod pending_kura_recovery;
+pub(in crate::sumeragi) use pending_kura_recovery::{
+    InstalledPendingKuraApplyV1, PreparedRecoveredPendingKuraApplyReplayV1,
+    RecoveredPendingKuraApplyReplayV1,
 };
 
-use super::v2_core as reducer;
-use iroha_crypto::{Hash, HashOf, KeyPair, Signature};
-use iroha_data_model::{account::AccountId, block::consensus_v2 as wire, peer::PeerId};
-use norito::codec::{Decode, Encode};
-use thiserror::Error;
-
+#[cfg(test)]
+use super::v2_lifecycle_coordinator::{
+    AuthenticatedLifecycleRecoveryCut, DurableAuthenticatedRecoveredWalValidateLifecycleRepair,
+    InstalledRecoveredWalSignRegistryCut, OpenedRecoveredWalSignLifecycleCut,
+    RecoveredWalSignInstallError, RecoveredWalSignLifecycleOpenError,
+    RecoveredWalValidateLedgerPersistError, RecoveredWalValidateRegistryCut,
+    RecoveredWalValidateRegistryJoinError, append_same_owner_foreign_terminal_for_test,
+    substitute_recovered_control_replay_authority_for_test,
+    substitute_recovered_decision_fetch_owner_for_test,
+    substitute_recovered_decision_fetch_replay_authority_for_test,
+};
 use super::{
     safety_wal::{
         RecoveredRecord, SafetyWal, SafetyWalAppendReceipt, SafetyWalError,
@@ -39,7 +42,11 @@ use super::{
         ServicedCandidateKey, ServicedCandidateStore, serviced_candidate_stage_for_kind_code,
     },
     v2_body_store::{
-        DurableBodyReceipt, RecoveredDecisionApplyAdapterPreviewPermit, ValidatedBodyReceipt,
+        DurableBodyReceipt, RecoveredDecisionApplyAdapterPreviewPermit,
+        RecoveredLifecycleColdProposalOutputMintPermitV1,
+        RecoveredLifecycleNextVoteBodyColdAuthorityMintPermitV1,
+        RecoveredLifecycleNextVoteBodyColdPreviewBindPermitV1, V2BodyStoreInstanceIdentity,
+        ValidatedBodyReceipt,
     },
     v2_lifecycle_coordinator::{
         AdapterEffectAdmissionError, AuthenticatedRecoveredWalControlProjection,
@@ -47,7 +54,7 @@ use super::{
         AuthenticatedRecoveredWalValidateLifecycleRepair, CandidateAdmission,
         DurableValidateReplayEvidenceV1, ExactStoreRecoveredWalPersistError,
         ExactStoreRecoveredWalSignInstallError, InstalledRecoveredWalSignStorage,
-        InvalidBodyReportReplayEvidenceV1, LifecycleContext, LifecycleDigest,
+        InvalidBodyReportReplayEvidenceV1, LifecycleContext, LifecycleDigest, LifecycleLedgerV1,
         LifecycleWorkRegistryHolder, LiveValidateSignRegistryReservation,
         LiveValidateSignWorkProjectionPermit, OpenedRecoveredWalValidateLedger,
         PersistedRecoveredWalValidateLedger, PreparedLiveValidateSignRegistryWork,
@@ -57,6 +64,7 @@ use super::{
         RecoveredDecisionApplyCandidateLineageV1, RecoveredDecisionApplyCompletionProjectionPermit,
         RecoveredDecisionApplyDispatchIdentityV1, RecoveredDecisionApplyDispatchKeyV1,
         RecoveredDecisionApplyPendingLineageV1, RecoveredDecisionApplyRegistryProjectionPermit,
+        RecoveredDecisionFetchStoreProjectionV1, RecoveredLifecycleNextWalVoteSealV1,
         RecoveredWalControlReplayEvidenceV1, RecoveredWalDecisionFetchReplayEvidenceV1,
         RecoveredWalParentFactoryError, RecoveredWalProductionOwnerOpenV1,
         RecoveredWalVoteReplayEvidenceV1, SealedInvalidBodyReportProjectionPermit,
@@ -67,23 +75,24 @@ use super::{
         RecoveredWalControlPendingMintPermit, RecoveredWalDecisionFetchPendingMintPermit,
     },
 };
-
-#[cfg(test)]
-use super::v2_lifecycle_coordinator::{
-    AuthenticatedLifecycleRecoveryCut, DurableAuthenticatedRecoveredWalValidateLifecycleRepair,
-    InstalledRecoveredWalSignRegistryCut, OpenedRecoveredWalSignLifecycleCut,
-    RecoveredWalSignInstallError, RecoveredWalSignLifecycleOpenError,
-    RecoveredWalValidateLedgerPersistError, RecoveredWalValidateRegistryCut,
-    RecoveredWalValidateRegistryJoinError, append_same_owner_foreign_terminal_for_test,
-    substitute_recovered_control_replay_authority_for_test,
-    substitute_recovered_decision_fetch_owner_for_test,
-    substitute_recovered_decision_fetch_replay_authority_for_test,
+use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, Signature};
+use iroha_data_model::{account::AccountId, block::consensus_v2 as wire, peer::PeerId};
+use norito::codec::{Decode, Encode};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
-
+use thiserror::Error;
 // Keep wire admission and reducer capacity identical; mismatches fail at compile time.
 const _: [(); wire::MAX_VALIDATORS_PER_HEIGHT] = [(); reducer::MAX_VOTING_ROSTER_LEN];
-use crate::kura::{Kura, KuraInstanceIdentity, KuraV2CommitReceipt};
-
+use crate::kura::{
+    Kura, KuraInstanceIdentity, KuraSafetyWalDirectoryAuthority, KuraV2CommitReceipt,
+};
 const AGGREGATE_TOKEN_PREFIX: &[u8] = b"sumeragi-v2:verified-aggregate\0";
 const MAX_DEFERRED_INPUTS: usize = 1024;
 const MAX_DEFERRED_PROGRESS_INPUTS: usize = wire::MAX_VALIDATORS_PER_HEIGHT * 2 + 3;
@@ -92,7 +101,6 @@ const MAX_INGRESS_SEMANTIC_KEYS: usize = 1024;
 // reducer occurrence. One canonical key makes Normal/Progress rerouting
 // coalesce to the same service identity.
 const ROUTE_NEUTRAL_SERVICED_CANDIDATE_CLASS: u8 = u8::MAX;
-
 /// Maximum adapter effects returned by one serialized runtime invocation.
 ///
 /// A reducer transition without persistence already has this exact source
@@ -102,7 +110,6 @@ const ROUTE_NEUTRAL_SERVICED_CANDIDATE_CLASS: u8 = u8::MAX;
 /// adapter bound equal to the reducer bound therefore matches the executor's
 /// retained-batch contract without inflating either queue.
 const MAX_ADAPTER_EFFECTS_PER_MACRO_STEP: usize = reducer::MAX_EFFECTS_PER_STEP;
-
 /// Maximum validation-marker identities which can be authoritative at restart.
 ///
 /// The replayed adapter contributes at most one durable lock and one durable
@@ -110,7 +117,6 @@ const MAX_ADAPTER_EFFECTS_PER_MACRO_STEP: usize = reducer::MAX_EFFECTS_PER_STEP;
 /// view-local markers outside this frontier remain body-availability evidence,
 /// but cannot force synchronous execution or restore vote authority.
 const MAX_RECOVERED_VALIDATION_AUTHORITIES: usize = MAX_ADAPTER_EFFECTS_PER_MACRO_STEP + 2;
-
 /// Largest record-specific `Persist -> Persisted` flattened batch.
 ///
 /// The witness is locally formed `InstallTimeout`: its individual TimeoutVote
@@ -119,13 +125,11 @@ const MAX_RECOVERED_VALIDATION_AUTHORITIES: usize = MAX_ADAPTER_EFFECTS_PER_MACR
 /// broadcast, and one reconstructed locked Commit signature. Thus the exact
 /// maximum is four.
 const MAX_FLATTENED_PERSISTENCE_EFFECTS_PER_MACRO_STEP: usize = 4;
-
 // Every persistence-flattened batch must fit the executor's already verified
 // source-transition capacity. A future record shape which breaks this
 // relation fails at compile time as well as at the runtime checks below.
 const _: () =
     assert!(MAX_FLATTENED_PERSISTENCE_EFFECTS_PER_MACRO_STEP <= MAX_ADAPTER_EFFECTS_PER_MACRO_STEP);
-
 /// WAL-record class used to select the exact adapter macro-step budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistenceMacroStepClass {
@@ -144,7 +148,6 @@ enum PersistenceMacroStepClass {
     /// Durable Commit certificate decision.
     Decision,
 }
-
 impl PersistenceMacroStepClass {
     /// Classify every safety-WAL record; a new record cannot silently inherit a
     /// budget because the exhaustive match must be deliberately extended.
@@ -159,7 +162,6 @@ impl PersistenceMacroStepClass {
             reducer::WalRecord::Decision(_) => Self::Decision,
         }
     }
-
     /// Return the exact reviewed upper bounds for the source transition and
     /// its persistence acknowledgement continuation.
     fn budget(self) -> PersistenceMacroStepBudget {
@@ -188,7 +190,6 @@ impl PersistenceMacroStepClass {
             Self::Decision => PersistenceMacroStepBudget::new(2, 2),
         }
     }
-
     /// Canonical class inventory for exhaustive bound tests.
     #[cfg(test)]
     const ALL: [Self; 7] = [
@@ -201,7 +202,6 @@ impl PersistenceMacroStepClass {
         Self::Decision,
     ];
 }
-
 /// Reviewed source/continuation lengths for one WAL-record class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PersistenceMacroStepBudget {
@@ -210,7 +210,6 @@ struct PersistenceMacroStepBudget {
     /// Maximum effects emitted by the matching `Persisted` transition.
     continuation_effects: usize,
 }
-
 impl PersistenceMacroStepBudget {
     /// Construct one compile-time record-specific budget.
     const fn new(initial_effects: usize, continuation_effects: usize) -> Self {
@@ -219,14 +218,12 @@ impl PersistenceMacroStepBudget {
             continuation_effects,
         }
     }
-
     /// Maximum returned effects after replacing the sole `Persist` effect with
     /// the acknowledgement continuation.
     const fn flattened_effects(self) -> usize {
         self.initial_effects - 1 + self.continuation_effects
     }
 }
-
 /// Node-local fingerprints exported through the compact v2 status record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterFingerprints {
@@ -237,7 +234,6 @@ pub(crate) struct AdapterFingerprints {
     /// Hash of all consensus-relevant configuration.
     pub config: Hash,
 }
-
 /// Read-only reducer facts needed by the bounded local proposal assembler.
 ///
 /// The reducer remains the sole owner of lock and view state. Candidate code
@@ -251,7 +247,6 @@ pub(crate) struct LocalProposalDirective {
     locked_subject: Option<wire::BlockSubject>,
     decided_subject: Option<wire::BlockSubject>,
 }
-
 impl LocalProposalDirective {
     /// Build an exact directive fixture without exposing reducer-owned fields
     /// in production builds.
@@ -271,33 +266,27 @@ impl LocalProposalDirective {
             decided_subject,
         }
     }
-
     /// Exact height/view/generation which owns candidate work.
     pub(crate) const fn tag(self) -> reducer::EventTag {
         self.tag
     }
-
     /// Frozen-roster validator expected to propose in this view.
     pub(crate) const fn leader(self) -> wire::ValidatorIndex {
         self.leader
     }
-
     /// Subject whose exact immutable body must remain recoverable while locked.
     pub(crate) const fn locked_subject(self) -> Option<wire::BlockSubject> {
         self.locked_subject
     }
-
     /// Exact round/subject pair protected by the active durable lock.
     pub(crate) fn locked_body(self) -> Option<(wire::ConsensusRound, wire::BlockSubject)> {
         self.locked_round.zip(self.locked_subject)
     }
-
     /// Subject already decided at this height, if application is pending.
     pub(crate) const fn decided_subject(self) -> Option<wire::BlockSubject> {
         self.decided_subject
     }
 }
-
 /// Opaque authenticated frontier for restoring validation-marker authority.
 ///
 /// Construction is restricted to a fully replayed adapter, so a checksummed
@@ -310,13 +299,11 @@ pub(crate) struct RecoveredValidationAuthority {
     height: wire::Height,
     keys: BTreeSet<(wire::ConsensusRound, wire::BlockSubject)>,
 }
-
 impl RecoveredValidationAuthority {
     /// Whether this capability belongs to the exact immutable height context.
     pub(crate) fn authorizes_context(&self, context: &wire::HeightContext) -> bool {
         self.context_id == context.id() && self.height == context.height
     }
-
     /// Whether one exact proposal origin belongs to the authenticated frontier.
     pub(crate) fn authorizes(
         &self,
@@ -325,13 +312,11 @@ impl RecoveredValidationAuthority {
     ) -> bool {
         self.keys.contains(&(round, subject))
     }
-
     /// Number of exact identities in the bounded replay frontier.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
     }
-
     /// Construct a bounded exact frontier for body-store seam tests.
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -350,7 +335,6 @@ impl RecoveredValidationAuthority {
         }
     }
 }
-
 // RECOVERED_WAL_VOTE_SIGN_SEAL_BEGIN
 /// Opaque identity of one exact verified and fsynced safety-WAL frame.
 ///
@@ -363,7 +347,6 @@ pub(crate) struct RecoveredWalFrameIdentity {
     persistence_id: u64,
     frame_hash: [u8; 32],
 }
-
 /// Opaque identity minted only from one successful live WAL append.
 ///
 /// Unlike recovered startup authority, this move-only seal requires the exact
@@ -377,14 +360,11 @@ pub(super) struct LiveWalFrameIdentity {
     frame_hash: [u8; 32],
     _linearity: LiveWalFrameLinearity,
 }
-
 #[derive(PartialEq, Eq)]
 struct LiveWalFrameLinearity;
-
 impl Drop for LiveWalFrameLinearity {
     fn drop(&mut self) {}
 }
-
 impl LiveWalFrameIdentity {
     fn from_append_receipt(
         record: &RecoveredRecord,
@@ -402,12 +382,13 @@ impl LiveWalFrameIdentity {
         };
         identity.is_exact().then_some(identity)
     }
-
     /// Return whether the live append has the canonical reducer relation.
     pub(super) const fn is_exact(&self) -> bool {
-        self.frame_sequence.checked_add(1) == Some(self.persistence_id)
+        match self.frame_sequence.checked_add(1) {
+            Some(next) => next == self.persistence_id,
+            None => false,
+        }
     }
-
     /// Project inert codec evidence without exposing locator scalar parts.
     pub(super) const fn persisted_locator(&self) -> PersistedWalFrameLocatorV1 {
         PersistedWalFrameLocatorV1 {
@@ -416,7 +397,6 @@ impl LiveWalFrameIdentity {
             frame_hash: self.frame_hash,
         }
     }
-
     /// Construct a move-only live identity for focused authority tests.
     #[cfg(test)]
     pub(super) fn for_test(frame_sequence: u64, persistence_id: u64, frame_hash: [u8; 32]) -> Self {
@@ -428,7 +408,6 @@ impl LiveWalFrameIdentity {
         }
     }
 }
-
 impl RecoveredWalFrameIdentity {
     fn from_recovered_record(record: &RecoveredRecord, persistence_id: u64) -> Option<Self> {
         let identity = Self {
@@ -438,19 +417,19 @@ impl RecoveredWalFrameIdentity {
         };
         identity.is_exact().then_some(identity)
     }
-
     /// Return whether this sealed frame has the canonical reducer persistence relation.
     pub(crate) const fn is_exact(self) -> bool {
-        self.frame_sequence.checked_add(1) == Some(self.persistence_id)
+        match self.frame_sequence.checked_add(1) {
+            Some(next) => next == self.persistence_id,
+            None => false,
+        }
     }
-
     /// Match another sealed WAL-frame identity without exposing its parts.
-    pub(crate) const fn exactly_matches(self, other: Self) -> bool {
+    pub(crate) fn exactly_matches(self, other: Self) -> bool {
         self.frame_sequence == other.frame_sequence
             && self.persistence_id == other.persistence_id
             && self.frame_hash == other.frame_hash
     }
-
     /// Project inert codec evidence without making the runtime seal decodable.
     pub(crate) const fn persisted_locator(self) -> PersistedWalFrameLocatorV1 {
         PersistedWalFrameLocatorV1 {
@@ -459,14 +438,12 @@ impl RecoveredWalFrameIdentity {
             frame_hash: self.frame_hash,
         }
     }
-
     #[cfg(test)]
     fn exactly_matches_record(self, record: &RecoveredRecord) -> bool {
         self.frame_sequence == record.sequence()
             && self.frame_hash == record.frame_hash()
             && self.is_exact()
     }
-
     /// Construct an exact scalar fixture without widening the production mint.
     #[cfg(test)]
     pub(crate) const fn for_test(
@@ -481,7 +458,6 @@ impl RecoveredWalFrameIdentity {
         }
     }
 }
-
 /// Codec-only V1 projection of a verified WAL-frame identity.
 ///
 /// Decoding this value establishes only a structural locator. It is never
@@ -494,21 +470,21 @@ pub(crate) struct PersistedWalFrameLocatorV1 {
     persistence_id: u64,
     frame_hash: [u8; 32],
 }
-
 impl PersistedWalFrameLocatorV1 {
     /// Check the canonical reducer persistence relation without authenticating provenance.
     pub(crate) const fn is_exact(self) -> bool {
-        self.frame_sequence.checked_add(1) == Some(self.persistence_id)
+        match self.frame_sequence.checked_add(1) {
+            Some(next) => next == self.persistence_id,
+            None => false,
+        }
     }
-
     /// Compare inert persisted evidence with one sealed runtime identity.
-    pub(crate) const fn exactly_matches_runtime(self, runtime: RecoveredWalFrameIdentity) -> bool {
+    pub(crate) fn exactly_matches_runtime(self, runtime: RecoveredWalFrameIdentity) -> bool {
         self.frame_sequence == runtime.frame_sequence
             && self.persistence_id == runtime.persistence_id
             && self.frame_hash == runtime.frame_hash
     }
 }
-
 /// Opaque authority for one startup vote whose local safety intent is already durable.
 ///
 /// The adapter is the sole constructor. Minting consumes a private, non-clone
@@ -527,7 +503,6 @@ pub(crate) struct RecoveredWalVoteSign {
     vote: wire::Vote,
     prepare_certificate: Option<wire::QuorumCertificate>,
 }
-
 /// Opaque authority for one payload-free control signature owned by an exact WAL frame.
 ///
 /// The adapter consumes the sole matching startup effect into this move-only
@@ -540,7 +515,6 @@ pub(crate) struct RecoveredWalControlSign {
     replay_evidence: RecoveredWalControlReplayEvidenceV1,
     effect: AdapterEffect,
 }
-
 /// Opaque authority for the exact certified Fetch emitted by a durable Decision.
 ///
 /// This token retains the authenticated Decision frame, complete CommitQC,
@@ -553,7 +527,6 @@ pub(crate) struct RecoveredWalDecisionFetch {
     replay_evidence: RecoveredWalDecisionFetchReplayEvidenceV1,
     effect: AdapterEffect,
 }
-
 impl RecoveredWalControlSign {
     /// Consume both runtime one-shot permits into the sealed lifecycle projection.
     #[allow(clippy::result_large_err)]
@@ -596,7 +569,6 @@ impl RecoveredWalControlSign {
         )
     }
 }
-
 impl RecoveredWalDecisionFetch {
     /// Consume both private permits into one sealed lifecycle projection.
     #[allow(clippy::result_large_err)]
@@ -643,41 +615,34 @@ impl RecoveredWalDecisionFetch {
         )
     }
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl RecoveredWalVoteSign {
     /// Return the complete opaque WAL-frame identity for sealed recovery joins.
     pub(crate) const fn wal_identity(&self) -> RecoveredWalFrameIdentity {
         self.wal_identity
     }
-
     /// Borrow the inert canonical replay evidence attached by the WAL mint.
     pub(crate) const fn replay_evidence(&self) -> &RecoveredWalVoteReplayEvidenceV1 {
         &self.replay_evidence
     }
-
     /// Revalidate the attached evidence against this complete recovered vote.
     pub(crate) fn replay_evidence_is_exact(&self) -> bool {
         self.replay_evidence
             .exactly_matches_recovered_vote(self.wal_identity, self.tag, &self.vote)
     }
-
     /// Revalidate this authority against the same verified recovered record.
     #[cfg(test)]
     fn exactly_matches_wal_record(&self, record: &RecoveredRecord) -> bool {
         self.wal_identity.exactly_matches_record(record)
     }
-
     /// Return the exact replay incarnation which owns the startup signature.
     pub(crate) const fn tag(&self) -> reducer::EventTag {
         self.tag
     }
-
     /// Borrow the exact canonical unsigned Prepare or Commit vote.
     pub(crate) const fn vote(&self) -> &wire::Vote {
         &self.vote
     }
-
     /// Borrow the exact authenticated PrepareQC carried by `LockAndCommit`.
     ///
     /// A `PrepareIntent` authority returns `None`.
@@ -685,7 +650,6 @@ impl RecoveredWalVoteSign {
         self.prepare_certificate.as_ref()
     }
 }
-
 /// Unpublished startup effects retained beside the adapter which produced them.
 ///
 /// Fields are private and the value is not cloneable. Its only consuming
@@ -703,7 +667,6 @@ pub(crate) struct RecoveredAdapterStartup {
     adapter: SumeragiV2Adapter,
     effects: Vec<AdapterEffect>,
 }
-
 /// Startup cut after the WAL frontier and current WAL work are authenticated.
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use = "authenticated adapter startup must enter the unified durable recovery owner"]
@@ -714,9 +677,7 @@ pub(crate) struct AuthenticatedRecoveredAdapterStartup {
     validation_authority: RecoveredValidationAuthority,
     factory_owner: Arc<AuthenticatedRecoveredAdapterFactoryOwnerV1>,
 }
-
 struct AuthenticatedRecoveredAdapterFactoryOwnerV1;
-
 /// Exhaustive and mutually exclusive current recovered-WAL work authority.
 #[allow(variant_size_differences)]
 enum RecoveredWalStartupAuthorityV1 {
@@ -725,15 +686,78 @@ enum RecoveredWalStartupAuthorityV1 {
     ControlSign(RecoveredWalControlSign),
     DecisionFetch(RecoveredWalDecisionFetch),
 }
-
 #[allow(variant_size_differences)]
 enum PreparedRecoveredWalStartupAuthorityV1 {
     None,
     PhaseVote(RecoveredWalVoteSign),
-    ControlSign(AuthenticatedRecoveredWalControlProjection),
+    ControlSign {
+        projection: AuthenticatedRecoveredWalControlProjection,
+        local_proposal_attempt: Option<RecoveredLifecycleLocalProposalAttemptV1>,
+    },
     DecisionFetch(AuthenticatedRecoveredWalDecisionFetchProjection),
 }
 
+/// Opaque recovered ownership of one already-attempted local Proposal.
+///
+/// The WAL-authenticated control Sign is the sole mint. The token exposes only
+/// a fixed comparison against the reducer's current proposal directive, so the
+/// runner can suppress duplicate local assembly without receiving a replayed
+/// effect, tag, round, or subject.
+#[must_use = "recovered local Proposal ownership must initialize runner proposal state"]
+pub(in crate::sumeragi) struct RecoveredLifecycleLocalProposalAttemptV1 {
+    tag: reducer::EventTag,
+    round: wire::ConsensusRound,
+    subject: wire::BlockSubject,
+}
+
+impl RecoveredLifecycleLocalProposalAttemptV1 {
+    fn from_control(control: &RecoveredWalControlSign) -> Option<Self> {
+        let AdapterEffect::Sign {
+            tag,
+            request: SignRequest::Proposal(proposal),
+        } = &control.effect
+        else {
+            return None;
+        };
+        Some(Self {
+            tag: *tag,
+            round: proposal.round,
+            subject: proposal.subject,
+        })
+    }
+
+    /// Compare only against reducer-owned current proposal constraints.
+    pub(in crate::sumeragi) fn exactly_matches_directive(
+        &self,
+        current: LocalProposalDirective,
+    ) -> bool {
+        self.tag == current.tag()
+            && self.round.height == self.tag.height()
+            && self.round.view == self.tag.view()
+            && current.decided_subject().is_none()
+            && current
+                .locked_body()
+                .is_none_or(|(locked_round, locked_subject)| {
+                    self.round.context_id == locked_round.context_id
+                        && self.round.height == locked_round.height
+                        && self.subject == locked_subject
+                })
+    }
+
+    /// Build a comparison-only recovery owner for focused boundary tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) const fn for_test(
+        tag: reducer::EventTag,
+        round: wire::ConsensusRound,
+        subject: wire::BlockSubject,
+    ) -> Self {
+        Self {
+            tag,
+            round,
+            subject,
+        }
+    }
+}
 /// Adapter and residual replay effects retained by the sole lifecycle owner.
 ///
 /// The fields have no extraction surface. A consuming launch moves this state
@@ -743,7 +767,6 @@ enum PreparedRecoveredWalStartupAuthorityV1 {
 pub(crate) struct ProductionLifecycleAdapterStartupV1 {
     state: ProductionLifecycleAdapterStartupStateV1,
 }
-
 /// Move-only Kura- and recovery-bound lifecycle storage authority.
 ///
 /// Recovery is the sole production mint. It freezes the exact Kura instance,
@@ -762,13 +785,12 @@ pub(crate) struct RecoveredLifecycleStorageAuthorityV1 {
     body_store_root: PathBuf,
     signature_policy: super::v2_body_store::BlockSignaturePolicy,
 }
-
 /// Move-only execution and storage inputs for the recovered lifecycle owner.
 ///
-/// The authenticated adapter is the sole production mint. It consumes the
-/// recovered storage authority only after the supplied State and Kura are the
-/// exact live instances for the recovered network. No dependency or storage
-/// component can be projected back out of this seal.
+/// The authenticated adapter and runner-private dependency permit jointly mint
+/// this cut. It consumes the recovered storage authority only after the
+/// supplied State and Kura are the exact live instances for the recovered
+/// network. No dependency or storage component can be projected back out.
 #[must_use = "recovered lifecycle factory inputs must enter the unified owner"]
 pub(in crate::sumeragi) struct RecoveredLifecycleOwnerFactoryInputsV1 {
     adapter_owner: Arc<AuthenticatedRecoveredAdapterFactoryOwnerV1>,
@@ -782,8 +804,8 @@ pub(in crate::sumeragi) struct RecoveredLifecycleOwnerFactoryInputsV1 {
         Option<Arc<crate::query::reputation_finalized::ReputationFinalizedArchive>>,
     block_cadence: Duration,
     events_sender: crate::EventsSender,
+    local_signer: KeyPair,
 }
-
 /// Opaque live-Kura binding retained after the storage authority is consumed.
 ///
 /// Only the production storage factory can construct this seal. It exposes
@@ -793,43 +815,49 @@ pub(crate) struct RecoveredLifecycleOwnerKuraBindingV1 {
     kura_identity: KuraInstanceIdentity,
     wal_path: PathBuf,
     chunk_root: PathBuf,
+    local_signer: Option<PublicKey>,
 }
-
 /// Canonical launch paths projected only after the live Kura rejoins recovery.
 #[must_use = "recovered launch storage paths must enter the sealed launch"]
 pub(in crate::sumeragi) struct RecoveredLifecycleLaunchStoragePathsV1 {
     wal_path: PathBuf,
     chunk_root: PathBuf,
 }
-
 impl RecoveredLifecycleLaunchStoragePathsV1 {
     /// Borrow the exact recovery-derived safety-WAL path for adapter binding.
     pub(in crate::sumeragi) fn wal_path(&self) -> &std::path::Path {
         &self.wal_path
     }
-
     /// Borrow the exact recovery-derived chunk root for durable Serve restore.
     pub(in crate::sumeragi) fn chunk_root(&self) -> &std::path::Path {
         &self.chunk_root
     }
-
     /// Consume the path seal into the exact worker-owned chunk root.
     pub(in crate::sumeragi) fn into_chunk_root(self) -> PathBuf {
         self.chunk_root
     }
 }
-
 impl RecoveredLifecycleOwnerKuraBindingV1 {
     /// Compare the retained recovery owner with one live Kura instance.
     pub(in crate::sumeragi) fn matches_kura(&self, kura: &Kura) -> bool {
         self.kura_identity.matches(kura)
     }
-
+    /// Compare the recovery-bound Kura and local signer with one launch input.
+    pub(in crate::sumeragi) fn matches_launch_identity(
+        &self,
+        kura: &Kura,
+        key_pair: &KeyPair,
+    ) -> bool {
+        self.matches_kura(kura)
+            && self
+                .local_signer
+                .as_ref()
+                .is_some_and(|public_key| public_key == key_pair.public_key())
+    }
     /// Compare the retained recovery owner with another sealed Kura identity.
     pub(in crate::sumeragi) fn matches_identity(&self, identity: &KuraInstanceIdentity) -> bool {
         self.kura_identity.same_instance(identity)
     }
-
     /// Project canonical height-local paths only for the exact live Kura.
     pub(in crate::sumeragi) fn storage_paths_for_launch(
         &self,
@@ -841,9 +869,9 @@ impl RecoveredLifecycleOwnerKuraBindingV1 {
                 chunk_root: self.chunk_root.clone(),
             })
     }
-
     #[cfg(test)]
-    pub(in crate::sumeragi) fn for_test(kura: &Kura) -> Self {
+    /// Build a Kura binding for unlaunchable raw-root fixtures or exact-signer tests.
+    pub(in crate::sumeragi) fn for_test(kura: &Kura, local_signer: Option<&KeyPair>) -> Self {
         Self {
             kura_identity: kura.instance_identity(),
             wal_path: kura
@@ -851,10 +879,10 @@ impl RecoveredLifecycleOwnerKuraBindingV1 {
                 .join("wal")
                 .join(format!("{:020}.wal", 1_u64)),
             chunk_root: kura.sumeragi_v2_storage_root().join("chunks"),
+            local_signer: local_signer.map(|key_pair| key_pair.public_key().clone()),
         }
     }
 }
-
 impl RecoveredLifecycleStorageAuthorityV1 {
     /// Mint the sole production storage seal from authenticated height recovery.
     pub(in crate::sumeragi) fn mint_from_recovered_height(
@@ -883,7 +911,6 @@ impl RecoveredLifecycleStorageAuthorityV1 {
             signature_policy: signature_policy.clone(),
         }
     }
-
     /// Build the exact sealed storage input for a production-factory fixture.
     #[cfg(test)]
     fn for_test(
@@ -911,18 +938,18 @@ impl RecoveredLifecycleStorageAuthorityV1 {
         }
     }
 }
-
 #[allow(variant_size_differences)]
 enum ProductionLifecycleAdapterStartupStateV1 {
     Recovered {
         adapter: SumeragiV2Adapter,
         effects: Vec<AdapterEffect>,
+        pending_kura_apply: Option<RecoveredPendingKuraApplyReplayV1>,
+        local_proposal_attempt: Option<RecoveredLifecycleLocalProposalAttemptV1>,
         leader_wire_launch_prepared: bool,
     },
     #[cfg(test)]
     Fixture,
 }
-
 /// Move-only adapter projection for opening the adjacent leader-wire gate.
 ///
 /// The wrapper retains the descriptor-bound WAL sibling authority together
@@ -937,7 +964,6 @@ pub(in crate::sumeragi) struct ProductionLeaderWireLaunchAuthorityV1 {
     producer_terminals: Vec<ProducerContinuationTerminalToken>,
     restored_producer_ordinal_high_watermark: Option<u128>,
 }
-
 impl ProductionLeaderWireLaunchAuthorityV1 {
     /// Largest producer ordinal authenticated by the adapter's adjacent store.
     pub(in crate::sumeragi) const fn restored_producer_ordinal_high_watermark(
@@ -945,7 +971,6 @@ impl ProductionLeaderWireLaunchAuthorityV1 {
     ) -> Option<u128> {
         self.restored_producer_ordinal_high_watermark
     }
-
     /// Consume the complete adapter projection into one canonical gate open.
     pub(in crate::sumeragi) fn open_gate(
         self,
@@ -991,18 +1016,34 @@ impl ProductionLeaderWireLaunchAuthorityV1 {
         Ok((gate, restore, self.recovery_authority))
     }
 }
-
 impl ProductionLifecycleAdapterStartupV1 {
     fn recovered(adapter: SumeragiV2Adapter, effects: Vec<AdapterEffect>) -> Self {
         Self {
             state: ProductionLifecycleAdapterStartupStateV1::Recovered {
                 adapter,
                 effects,
+                pending_kura_apply: None,
+                local_proposal_attempt: None,
                 leader_wire_launch_prepared: false,
             },
         }
     }
 
+    fn recovered_with_local_proposal_attempt(
+        adapter: SumeragiV2Adapter,
+        effects: Vec<AdapterEffect>,
+        local_proposal_attempt: Option<RecoveredLifecycleLocalProposalAttemptV1>,
+    ) -> Self {
+        Self {
+            state: ProductionLifecycleAdapterStartupStateV1::Recovered {
+                adapter,
+                effects,
+                pending_kura_apply: None,
+                local_proposal_attempt,
+                leader_wire_launch_prepared: false,
+            },
+        }
+    }
     /// Compare the sealed adapter startup with one exact verified owner.
     pub(in crate::sumeragi) fn authorizes_verified_context(
         &self,
@@ -1021,7 +1062,516 @@ impl ProductionLifecycleAdapterStartupV1 {
             ProductionLifecycleAdapterStartupStateV1::Fixture => true,
         }
     }
-
+    /// Preview one already-fsynced Broadcast-plus-next-Sign crash cut.
+    ///
+    /// WAL recovery has authenticated the historical unsigned request and its
+    /// signed Broadcast. This consuming preview independently verifies the
+    /// signature and replays the reducer on clones, accepting only the exact
+    /// `Broadcast` then `Sign(Vote)` successor. The original cold adapter stays
+    /// unchanged and sealed inside the result until the next Vote's durable
+    /// body and WAL owner have also rejoined.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn prepare_recovered_lifecycle_signed_broadcast_and_sign(
+        self,
+        verified: &VerifiedHeightContext,
+        authority: RecoveredLifecycleSignedBroadcastColdPreviewAuthorityV1,
+    ) -> Result<PreparedRecoveredLifecycleSignedBroadcastAndSignColdPreviewV1, &'static str> {
+        let ProductionLifecycleAdapterStartupStateV1::Recovered {
+            adapter,
+            effects,
+            pending_kura_apply: None,
+            local_proposal_attempt,
+            leader_wire_launch_prepared: false,
+        } = self.state
+        else {
+            return Err("recovered Broadcast-and-Sign preview startup is not pristine");
+        };
+        if !effects.is_empty()
+            || &adapter.wire_context != verified.context()
+            || adapter.proofs_of_possession.as_slice() != verified.proofs_of_possession()
+            || adapter.current_tag().height() != verified.context().height
+            || adapter.pending_persistence_id.is_some()
+            || !adapter.deferred_completions.is_empty()
+            || !adapter.deferred_progress_inputs.is_empty()
+            || !adapter.deferred_inputs.is_empty()
+            || adapter.ensure_ingress().is_err()
+        {
+            return Err("recovered Broadcast-and-Sign preview changed its exact context");
+        }
+        let RecoveredLifecycleSignedBroadcastColdPreviewAuthorityV1 {
+            tag,
+            request,
+            signature,
+            broadcast,
+        } = authority;
+        if adapter.current_tag() != tag {
+            return Err("recovered Broadcast-and-Sign preview tag changed across restart");
+        }
+        let AdapterEffect::Broadcast(message) = &broadcast else {
+            return Err("recovered Broadcast-and-Sign preview lost its signed Broadcast");
+        };
+        verified
+            .verify_consensus_message(message)
+            .map_err(|_| "recovered Broadcast-and-Sign preview signature is not authorized")?;
+        let mut next_registry = adapter.registry.clone();
+        let awaiting = adapter.reducer.awaiting_signature().ok_or(
+            "recovered Broadcast-and-Sign preview is not awaiting its historical signature",
+        )?;
+        let awaiting_request = match awaiting {
+            reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
+                next_registry
+                    .unsigned_proposal_to_wire(proposal, adapter.aggregator.as_ref())
+                    .map_err(|_| {
+                        "recovered Broadcast-and-Sign preview Proposal could not be reconstructed"
+                    })?,
+            ),
+            reducer::SignableMessage::Vote(vote) => SignRequest::Vote(
+                next_registry
+                    .unsigned_vote_to_wire(*vote)
+                    .map_err(|_| {
+                        "recovered Broadcast-and-Sign preview vote could not be reconstructed"
+                    })?,
+            ),
+            reducer::SignableMessage::TimeoutVote(_) => {
+                return Err("recovered Broadcast-and-Sign preview cannot start from timeout Sign");
+            }
+        };
+        if awaiting_request != request {
+            return Err("recovered Broadcast-and-Sign preview request changed across restart");
+        }
+        let event = reducer::Event::Signed {
+            tag,
+            signature: reducer::OpaqueSignature::new(signature),
+        };
+        let mut next_reducer = adapter.reducer.clone();
+        let outcome = next_reducer
+            .step(event)
+            .map_err(|_| "recovered Broadcast-and-Sign preview reducer replay failed")?;
+        if outcome.disposition() != reducer::StepDisposition::Applied {
+            return Err("recovered Broadcast-and-Sign preview reducer did not apply");
+        }
+        let core_effects = outcome.into_effects();
+        let [
+            reducer::Effect::Broadcast(replayed_message),
+            reducer::Effect::Sign {
+                tag: replayed_next_tag,
+                message: reducer::SignableMessage::Vote(replayed_next_vote),
+            },
+        ] = core_effects.as_slice()
+        else {
+            return Err("recovered Broadcast-and-Sign preview has another reducer successor");
+        };
+        let replayed_broadcast = AdapterEffect::Broadcast(
+            next_registry
+                .message_to_wire(replayed_message.clone(), adapter.aggregator.as_ref())
+                .map_err(|_| "recovered Broadcast-and-Sign preview wire projection failed")?,
+        );
+        let next_sign = AdapterEffect::Sign {
+            tag: *replayed_next_tag,
+            request: SignRequest::Vote(
+                next_registry
+                    .unsigned_vote_to_wire(*replayed_next_vote)
+                    .map_err(|_| {
+                        "recovered Broadcast-and-Sign preview next Vote could not be reconstructed"
+                    })?,
+            ),
+        };
+        if replayed_broadcast != broadcast
+            || next_reducer.pending_persistence_record().is_some()
+            || next_reducer.awaiting_signature()
+                != Some(&reducer::SignableMessage::Vote(*replayed_next_vote))
+        {
+            return Err("recovered Broadcast-and-Sign preview children changed across restart");
+        }
+        let expected_proposal_manifest_hash = match &message.payload {
+            wire::ConsensusMessageV2Payload::Proposal(proposal) => {
+                Some(HashOf::new(&proposal.manifest))
+            }
+            wire::ConsensusMessageV2Payload::Vote(vote)
+                if vote.phase == wire::GlobalPhase::Prepare =>
+            {
+                None
+            }
+            _ => {
+                return Err(
+                    "recovered Broadcast-and-Sign preview parent is not Proposal or Prepare",
+                );
+            }
+        };
+        Ok(
+            PreparedRecoveredLifecycleSignedBroadcastAndSignColdPreviewV1 {
+                startup: Self::recovered_with_local_proposal_attempt(
+                    adapter,
+                    effects,
+                    local_proposal_attempt,
+                ),
+                broadcast,
+                next_sign,
+                expected_proposal_manifest_hash,
+                body_store_identity: None,
+                cold_proposal_output: None,
+                body_lookup_minted: false,
+            },
+        )
+    }
+    /// Rebuild the reducer's already-fsynced recovered Fetch-to-Store crash cut.
+    ///
+    /// The adapter transition is installed only after the opaque body and WAL
+    /// Fetch project the exact Store candidate found in LedgerV1. No ordinary
+    /// runtime work identity or free-standing effect leaves this method.
+    pub(in crate::sumeragi) fn advance_recovered_decision_fetch_store(
+        self,
+        verified: &VerifiedHeightContext,
+        fetch: &AuthenticatedRecoveredWalDecisionFetchProjection,
+        body: super::v2_body_store::RecoveredDecisionFetchStoreBodyAuthorityV1,
+    ) -> Result<(Self, RecoveredDecisionFetchStoreProjectionV1), &'static str> {
+        let ProductionLifecycleAdapterStartupStateV1::Recovered {
+            mut adapter,
+            effects,
+            pending_kura_apply: None,
+            local_proposal_attempt: None,
+            leader_wire_launch_prepared: false,
+        } = self.state
+        else {
+            return Err("recovered Decision Store adapter startup is not pristine");
+        };
+        if !effects.is_empty()
+            || &adapter.wire_context != verified.context()
+            || adapter.proofs_of_possession.as_slice() != verified.proofs_of_possession()
+            || adapter.current_tag().height() != verified.context().height
+        {
+            return Err("recovered Decision Store adapter startup changed its exact context");
+        }
+        let projection_body = body.clone();
+        let authority = fetch
+            .project_store_adapter_authority(body)
+            .ok_or("recovered Decision Store body does not bind the WAL Fetch")?;
+        let preview = adapter
+            .prepare_recovered_decision_fetch_store(authority)
+            .map_err(|_| "recovered Decision Store reducer preview is inconsistent")?;
+        let store = fetch
+            .project_decision_fetch_store(verified, projection_body, preview.store_effect())
+            .ok_or("recovered Decision Store projection is inconsistent")?;
+        preview.commit_after_durable_settlement();
+        Ok((Self::recovered(adapter, effects), store))
+    }
+    /// Rebuild one already-fsynced Vote/Timeout `Signed` transition.
+    ///
+    /// The cold authority has already joined the WAL Sign, its exact
+    /// Sign-to-Broadcast LedgerV1 continuation, and the verified roster. This
+    /// method independently replays the reducer on cloned state and accepts
+    /// only the single-Broadcast shape which the current durable transaction
+    /// can recover. No status, WAL, output, or worker acknowledgement occurs.
+    pub(in crate::sumeragi) fn advance_recovered_lifecycle_signed_broadcast(
+        self,
+        verified: &VerifiedHeightContext,
+        authority: RecoveredLifecycleSignColdAdapterAuthorityV1,
+    ) -> Result<Self, &'static str> {
+        let ProductionLifecycleAdapterStartupStateV1::Recovered {
+            mut adapter,
+            effects,
+            pending_kura_apply: None,
+            local_proposal_attempt,
+            leader_wire_launch_prepared: false,
+        } = self.state
+        else {
+            return Err("recovered signed Broadcast adapter startup is not pristine");
+        };
+        if !effects.is_empty()
+            || &adapter.wire_context != verified.context()
+            || adapter.proofs_of_possession.as_slice() != verified.proofs_of_possession()
+            || adapter.current_tag().height() != verified.context().height
+            || adapter.pending_persistence_id.is_some()
+            || !adapter.deferred_completions.is_empty()
+            || !adapter.deferred_progress_inputs.is_empty()
+            || !adapter.deferred_inputs.is_empty()
+        {
+            return Err("recovered signed Broadcast adapter startup changed its exact context");
+        }
+        let RecoveredLifecycleSignColdAdapterAuthorityV1 {
+            tag,
+            request,
+            signature,
+            broadcast,
+        } = authority;
+        if adapter.ensure_ingress().is_err() || adapter.current_tag() != tag {
+            return Err("recovered signed Broadcast tag no longer matches the reducer");
+        }
+        let signer = match &request {
+            SignRequest::Vote(vote) => vote.signer,
+            SignRequest::TimeoutVote(vote) => vote.signer,
+            SignRequest::Proposal(_) => {
+                // TODO: Admit recovered Proposal only after the same durable
+                // transaction also authenticates its body chunks and fsyncs
+                // the reducer's Prepare-WAL successor.
+                return Err("Proposal cold replay requires its body and Prepare WAL successor");
+            }
+        };
+        let local_signer = adapter
+            .reducer
+            .local_validator()
+            .map(|validator| adapter.registry.validator_index(validator))
+            .transpose()
+            .map_err(|_| "recovered signed Broadcast local signer is inconsistent")?
+            .ok_or("recovered signed Broadcast has no local signer")?;
+        if signer != local_signer
+            || verify_individual_signature(
+                &adapter.wire_context,
+                signer,
+                &signature,
+                &request.signature_preimage(),
+            )
+            .is_err()
+        {
+            return Err("recovered signed Broadcast signature is not locally authorized");
+        }
+        let mut next_registry = adapter.registry.clone();
+        let awaiting = adapter
+            .reducer
+            .awaiting_signature()
+            .ok_or("recovered signed Broadcast reducer is not awaiting a signature")?;
+        let awaiting_request = match awaiting {
+            reducer::SignableMessage::Vote(vote) => SignRequest::Vote(
+                next_registry
+                    .unsigned_vote_to_wire(*vote)
+                    .map_err(|_| "recovered signed vote could not be reconstructed")?,
+            ),
+            reducer::SignableMessage::TimeoutVote(vote) => SignRequest::TimeoutVote(
+                next_registry
+                    .unsigned_timeout_vote_to_wire(vote, adapter.aggregator.as_ref())
+                    .map_err(|_| "recovered signed timeout could not be reconstructed")?,
+            ),
+            reducer::SignableMessage::Proposal(_) => {
+                return Err("Proposal cold replay requires its body and Prepare WAL successor");
+            }
+        };
+        if awaiting_request != request {
+            return Err("recovered signed Broadcast request changed across restart");
+        }
+        let event = reducer::Event::Signed {
+            tag,
+            signature: reducer::OpaqueSignature::new(signature),
+        };
+        let mut next_reducer = adapter.reducer.clone();
+        let outcome = next_reducer
+            .step(event.clone())
+            .map_err(|_| "recovered signed Broadcast reducer replay failed")?;
+        if outcome.disposition() != reducer::StepDisposition::Applied {
+            return Err("recovered signed Broadcast reducer did not apply");
+        }
+        let core_effects = outcome.into_effects();
+        let [reducer::Effect::Broadcast(message)] = core_effects.as_slice() else {
+            return Err("recovered signed Broadcast has another reducer successor");
+        };
+        let replayed = AdapterEffect::Broadcast(
+            next_registry
+                .message_to_wire(message.clone(), adapter.aggregator.as_ref())
+                .map_err(|_| "recovered signed Broadcast wire projection failed")?,
+        );
+        if replayed != broadcast
+            || next_reducer.pending_persistence_record().is_some()
+            || next_reducer.awaiting_signature().is_some()
+        {
+            return Err("recovered signed Broadcast is not the exact single-child successor");
+        }
+        let next_fence = ReducerFenceProjection {
+            pending_persistence: None,
+            awaiting_signature: None,
+            replay_complete: adapter.replay_complete,
+        };
+        let next_fence_generation = if next_fence == adapter.reducer_fence_projection() {
+            adapter.reducer_fence_generation
+        } else {
+            adapter
+                .reducer_fence_generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or("recovered signed Broadcast exhausted reducer fence generation")?
+        };
+        adapter.reducer = next_reducer;
+        adapter.registry = next_registry;
+        adapter.reducer_fence_generation = next_fence_generation;
+        adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &core_effects);
+        adapter.log_body_progress(
+            &event,
+            reducer::StepDisposition::Applied,
+            core_effects.len(),
+        );
+        Ok(Self::recovered_with_local_proposal_attempt(
+            adapter,
+            effects,
+            local_proposal_attempt,
+        ))
+    }
+    /// Rejoin an already-fsynced Broadcast-plus-next-Sign pair to the cold adapter.
+    ///
+    /// WAL recovery has already authenticated both durable children and retained
+    /// their executable registry authority. The cold reducer still awaits the
+    /// historical signature whose worker result was lost at the crash. This
+    /// method independently verifies that signature, replays it on cloned state,
+    /// and accepts only the exact `Broadcast`-then-`Sign(Vote)` successor already
+    /// present in LedgerV1. It publishes no status or output and mutates no WAL.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn advance_recovered_lifecycle_signed_broadcast_and_sign(
+        self,
+        verified: &VerifiedHeightContext,
+        authority: RecoveredLifecycleSignBroadcastAndSignColdAdapterAuthorityV1,
+    ) -> Result<Self, &'static str> {
+        let ProductionLifecycleAdapterStartupStateV1::Recovered {
+            adapter,
+            effects,
+            pending_kura_apply: None,
+            local_proposal_attempt,
+            leader_wire_launch_prepared: false,
+        } = self.state
+        else {
+            return Err("recovered Broadcast-and-Sign adapter startup is not pristine");
+        };
+        if !effects.is_empty()
+            || &adapter.wire_context != verified.context()
+            || adapter.proofs_of_possession.as_slice() != verified.proofs_of_possession()
+            || adapter.current_tag().height() != verified.context().height
+            || adapter.pending_persistence_id.is_some()
+            || !adapter.deferred_completions.is_empty()
+            || !adapter.deferred_progress_inputs.is_empty()
+            || !adapter.deferred_inputs.is_empty()
+            || adapter.ensure_ingress().is_err()
+        {
+            return Err("recovered Broadcast-and-Sign adapter startup changed its exact context");
+        }
+        let RecoveredLifecycleSignBroadcastAndSignColdAdapterAuthorityV1 {
+            broadcast,
+            next_sign,
+        } = authority;
+        let AdapterEffect::Broadcast(message) = &broadcast else {
+            return Err("recovered Broadcast-and-Sign authority lost its Broadcast");
+        };
+        verified.verify_consensus_message(message).map_err(
+            |_| "recovered Broadcast-and-Sign message failed frozen-roster verification",
+        )?;
+        let (request, signature) = match &message.payload {
+            wire::ConsensusMessageV2Payload::Proposal(signed) => {
+                let mut unsigned = signed.clone();
+                let signature = core::mem::take(&mut unsigned.signature);
+                (SignRequest::Proposal(unsigned), signature)
+            }
+            wire::ConsensusMessageV2Payload::Vote(signed) => {
+                let mut unsigned = signed.clone();
+                let signature = core::mem::take(&mut unsigned.signature);
+                (SignRequest::Vote(unsigned), signature)
+            }
+            _ => {
+                return Err(
+                    "recovered Broadcast-and-Sign message is not a Proposal or Prepare vote",
+                );
+            }
+        };
+        let AdapterEffect::Sign {
+            request: SignRequest::Vote(_),
+            ..
+        } = &next_sign
+        else {
+            return Err("recovered Broadcast-and-Sign authority lost its next Vote Sign");
+        };
+        let mut next_registry = adapter.registry.clone();
+        let awaiting = adapter.reducer.awaiting_signature().ok_or(
+            "recovered Broadcast-and-Sign reducer is not awaiting its historical signature",
+        )?;
+        let awaiting_request = match awaiting {
+            reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
+                next_registry
+                    .unsigned_proposal_to_wire(proposal, adapter.aggregator.as_ref())
+                    .map_err(
+                        |_| "recovered Broadcast-and-Sign Proposal could not be reconstructed",
+                    )?,
+            ),
+            reducer::SignableMessage::Vote(vote) => SignRequest::Vote(
+                next_registry
+                    .unsigned_vote_to_wire(*vote)
+                    .map_err(|_| "recovered Broadcast-and-Sign vote could not be reconstructed")?,
+            ),
+            reducer::SignableMessage::TimeoutVote(_) => {
+                return Err("recovered Broadcast-and-Sign cannot start from a timeout Sign");
+            }
+        };
+        if awaiting_request != request {
+            return Err("recovered Broadcast-and-Sign historical request changed across restart");
+        }
+        let event = reducer::Event::Signed {
+            tag: adapter.current_tag(),
+            signature: reducer::OpaqueSignature::new(signature),
+        };
+        let mut next_reducer = adapter.reducer.clone();
+        let outcome = next_reducer
+            .step(event.clone())
+            .map_err(|_| "recovered Broadcast-and-Sign reducer replay failed")?;
+        if outcome.disposition() != reducer::StepDisposition::Applied {
+            return Err("recovered Broadcast-and-Sign reducer did not apply");
+        }
+        let core_effects = outcome.into_effects();
+        let [
+            reducer::Effect::Broadcast(replayed_message),
+            reducer::Effect::Sign {
+                tag: replayed_next_tag,
+                message: reducer::SignableMessage::Vote(replayed_next_vote),
+            },
+        ] = core_effects.as_slice()
+        else {
+            return Err("recovered Broadcast-and-Sign has another reducer successor");
+        };
+        let replayed_broadcast = AdapterEffect::Broadcast(
+            next_registry
+                .message_to_wire(replayed_message.clone(), adapter.aggregator.as_ref())
+                .map_err(|_| "recovered Broadcast-and-Sign wire projection failed")?,
+        );
+        let replayed_next_sign = AdapterEffect::Sign {
+            tag: *replayed_next_tag,
+            request: SignRequest::Vote(
+                next_registry
+                    .unsigned_vote_to_wire(*replayed_next_vote)
+                    .map_err(|_| "recovered next Vote Sign could not be reconstructed")?,
+            ),
+        };
+        if replayed_broadcast != broadcast
+            || replayed_next_sign != next_sign
+            || next_reducer.pending_persistence_record().is_some()
+            || next_reducer.awaiting_signature()
+                != Some(&reducer::SignableMessage::Vote(*replayed_next_vote))
+        {
+            return Err("recovered Broadcast-and-Sign children changed across restart");
+        }
+        let next_fence = ReducerFenceProjection {
+            pending_persistence: None,
+            awaiting_signature: next_reducer.awaiting_signature().cloned(),
+            replay_complete: adapter.replay_complete,
+        };
+        let next_fence_generation = if next_fence == adapter.reducer_fence_projection() {
+            adapter.reducer_fence_generation
+        } else {
+            adapter
+                .reducer_fence_generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or("recovered Broadcast-and-Sign exhausted reducer fence generation")?
+        };
+        let mut adapter = adapter;
+        adapter.reducer = next_reducer;
+        adapter.registry = next_registry;
+        adapter.reducer_fence_generation = next_fence_generation;
+        adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &core_effects);
+        adapter.log_body_progress(
+            &event,
+            reducer::StepDisposition::Applied,
+            core_effects.len(),
+        );
+        Ok(Self::recovered_with_local_proposal_attempt(
+            adapter,
+            effects,
+            local_proposal_attempt,
+        ))
+    }
     /// Seal every adapter-owned input required by the adjacent gate open.
     ///
     /// The comparison occurs before the owner opens any lifecycle store. It is
@@ -1036,6 +1586,7 @@ impl ProductionLifecycleAdapterStartupV1 {
                 adapter,
                 effects,
                 leader_wire_launch_prepared,
+                ..
             } if effects.is_empty()
                 && !*leader_wire_launch_prepared
                 && adapter.wal.matches_path(expected_wal_path) =>
@@ -1075,53 +1626,12 @@ impl ProductionLifecycleAdapterStartupV1 {
             }
         }
     }
-
-    /// Consume the sealed adapter startup directly into the serialized runtime.
-    pub(in crate::sumeragi) fn into_serialized_runtime(
-        self,
-        started_at: Instant,
-        round_timeout: std::time::Duration,
-        queue_config: super::v2_runtime::RuntimeQueueConfig,
-        lifecycle_ordinals: super::v2_runtime::RuntimeLifecycleOrdinalSource,
-    ) -> Result<super::v2_runtime::SerializedV2Runtime, super::v2_runtime::RuntimeConfigError> {
-        match self.state {
-            ProductionLifecycleAdapterStartupStateV1::Recovered {
-                adapter,
-                effects,
-                leader_wire_launch_prepared: true,
-            } if effects.is_empty() => {
-                let (runtime, returned_effects) =
-                    super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                        adapter,
-                        effects,
-                        started_at,
-                        round_timeout,
-                        queue_config,
-                        lifecycle_ordinals,
-                    )?;
-                if returned_effects.is_empty() {
-                    Ok(runtime)
-                } else {
-                    Err(super::v2_runtime::RuntimeConfigError::InvalidLifecycleOwnership)
-                }
-            }
-            ProductionLifecycleAdapterStartupStateV1::Recovered { .. } => {
-                Err(super::v2_runtime::RuntimeConfigError::InvalidLifecycleOwnership)
-            }
-            #[cfg(test)]
-            ProductionLifecycleAdapterStartupStateV1::Fixture => {
-                Err(super::v2_runtime::RuntimeConfigError::InvalidLifecycleOwnership)
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(in crate::sumeragi) const fn fixture_for_test() -> Self {
         Self {
             state: ProductionLifecycleAdapterStartupStateV1::Fixture,
         }
     }
-
     #[cfg(test)]
     pub(in crate::sumeragi) fn is_exact_for_test(&self) -> bool {
         match &self.state {
@@ -1134,18 +1644,14 @@ impl ProductionLifecycleAdapterStartupV1 {
         }
     }
 }
-
 // TODO: The lifecycle completion transaction must consume the current recovered
 // Sign, execute its reducer acknowledgement through this retained adapter, and
 // authenticate only the next `awaiting_signature` emitted by that step. Queued
 // signatures deliberately have no eager lifecycle token or pre-bound event tag.
-
 struct ProductionRecoveredLifecycleOwnerAssemblyLinearity;
-
 impl Drop for ProductionRecoveredLifecycleOwnerAssemblyLinearity {
     fn drop(&mut self) {}
 }
-
 /// One-shot proof that adapter startup and recovered lifecycle open remained paired.
 ///
 /// Only the private combined startup wrapper in this module can mint this
@@ -1154,7 +1660,6 @@ impl Drop for ProductionRecoveredLifecycleOwnerAssemblyLinearity {
 pub(in crate::sumeragi) struct ProductionRecoveredLifecycleOwnerAssemblyPermitV1 {
     _linearity: ProductionRecoveredLifecycleOwnerAssemblyLinearity,
 }
-
 impl ProductionRecoveredLifecycleOwnerAssemblyPermitV1 {
     fn mint_paired() -> Self {
         Self {
@@ -1162,13 +1667,11 @@ impl ProductionRecoveredLifecycleOwnerAssemblyPermitV1 {
         }
     }
 }
-
 #[must_use = "the paired recovered startup must enter its lifecycle owner"]
 struct ProductionRecoveredLifecycleOwnerStartupV1 {
     adapter_startup: ProductionLifecycleAdapterStartupV1,
     opened: RecoveredWalProductionOwnerOpenV1,
 }
-
 impl ProductionRecoveredLifecycleOwnerStartupV1 {
     fn into_owner(
         self,
@@ -1193,7 +1696,6 @@ impl ProductionRecoveredLifecycleOwnerStartupV1 {
         )
     }
 }
-
 /// Owned startup failure from the sole first-release lifecycle-owner factory.
 #[derive(Debug, Error)]
 #[error("{kind}")]
@@ -1201,7 +1703,6 @@ impl ProductionRecoveredLifecycleOwnerStartupV1 {
 pub(crate) struct ProductionLifecycleOwnerStartupErrorV1 {
     kind: ProductionLifecycleOwnerStartupErrorKindV1,
 }
-
 #[derive(Debug, Error)]
 #[allow(variant_size_differences)]
 enum ProductionLifecycleOwnerStartupErrorKindV1 {
@@ -1242,13 +1743,11 @@ enum ProductionLifecycleOwnerStartupErrorKindV1 {
     #[error("recovered WAL Decision Apply startup is unavailable: {0}")]
     RecoveredDecisionApply(&'static str),
 }
-
 impl ProductionLifecycleOwnerStartupErrorV1 {
     fn new(kind: ProductionLifecycleOwnerStartupErrorKindV1) -> Self {
         Self { kind }
     }
 }
-
 /// Startup cut whose recovered vote has joined one exact lifecycle repair.
 ///
 /// The adapter and every remaining startup effect stay sealed beside the
@@ -1265,7 +1764,6 @@ struct AuthenticatedRecoveredWalLifecycleStartup<'registry> {
     effects: Vec<AdapterEffect>,
     repair: AuthenticatedRecoveredWalValidateLifecycleRepair<'registry>,
 }
-
 /// Storage-authenticated recovered-parent startup assembled without scheduler authority.
 ///
 /// The exact opened LedgerV1 store/frame, adapter, unpublished effects, and
@@ -1280,14 +1778,12 @@ struct StorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     ledger: OpenedRecoveredWalValidateLedger,
     repair: AuthenticatedRecoveredWalValidateLifecycleRepair<'registry>,
 }
-
 /// Opaque recovered-parent factory failure retaining the whole startup seal.
 #[allow(dead_code)]
 #[must_use = "failed recovered-parent startup still owns all recovery authority"]
 struct StorageAuthenticatedRecoveredWalLifecycleStartupError<'body> {
     failure: StorageAuthenticatedRecoveredWalLifecycleStartupFailure<'body>,
 }
-
 #[allow(clippy::large_enum_variant, variant_size_differences)]
 enum StorageAuthenticatedRecoveredWalLifecycleStartupFailure<'body> {
     MissingVote {
@@ -1299,7 +1795,6 @@ enum StorageAuthenticatedRecoveredWalLifecycleStartupFailure<'body> {
         _error: RecoveredWalParentFactoryError<'body>,
     },
 }
-
 #[allow(dead_code)]
 impl StorageAuthenticatedRecoveredWalLifecycleStartupError<'_> {
     /// Return one stable classification without exposing retained authority.
@@ -1314,7 +1809,6 @@ impl StorageAuthenticatedRecoveredWalLifecycleStartupError<'_> {
         }
     }
 }
-
 /// Exact-store startup after the recovered LedgerV1 repair is durable.
 #[must_use = "the durable recovered startup must install its exact Sign"]
 struct PersistedStorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
@@ -1322,60 +1816,61 @@ struct PersistedStorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     effects: Vec<AdapterEffect>,
     persisted: PersistedRecoveredWalValidateLedger<'registry>,
 }
-
 /// Exact-store startup after Sign installation and before final recovery open.
 #[must_use = "the installed recovered startup must enter its production owner"]
 struct InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
-    adapter: SumeragiV2Adapter,
-    effects: Vec<AdapterEffect>,
+    adapter_startup: ProductionLifecycleAdapterStartupV1,
+    verified: VerifiedHeightContext,
     installed: InstalledRecoveredWalSignStorage<'registry>,
 }
-
 #[must_use = "failed exact-store persistence requires process restart"]
 struct StorageRecoveredWalPersistError<'registry> {
     _adapter: SumeragiV2Adapter,
     _effects: Vec<AdapterEffect>,
     error: ExactStoreRecoveredWalPersistError<'registry>,
 }
-
 #[must_use = "failed exact-store Sign installation requires process restart"]
 struct StorageRecoveredWalSignInstallError<'registry> {
-    _adapter: SumeragiV2Adapter,
-    _effects: Vec<AdapterEffect>,
-    error: ExactStoreRecoveredWalSignInstallError<'registry>,
+    failure: StorageRecoveredWalSignInstallFailure<'registry>,
 }
-
+#[allow(variant_size_differences)]
+enum StorageRecoveredWalSignInstallFailure<'registry> {
+    Adapter {
+        reason: &'static str,
+    },
+    Install {
+        _startup: ProductionLifecycleAdapterStartupV1,
+        error: ExactStoreRecoveredWalSignInstallError<'registry>,
+    },
+}
 #[must_use = "failed exact-store lifecycle open requires process restart"]
 struct StorageRecoveredWalOpenError<'registry> {
     failure: StorageRecoveredWalOpenFailure<'registry>,
 }
-
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 enum StorageRecoveredWalOpenFailure<'registry> {
     Storage {
-        _adapter: SumeragiV2Adapter,
-        _effects: Vec<AdapterEffect>,
+        _adapter_startup: ProductionLifecycleAdapterStartupV1,
         error: ProductionRecoveredWalStorageError,
     },
     OwnerSeal {
-        _adapter: SumeragiV2Adapter,
-        _effects: Vec<AdapterEffect>,
+        _adapter_startup: ProductionLifecycleAdapterStartupV1,
         _opened: ProductionOpenedRecoveredWalSignLifecycleCut<'registry>,
     },
 }
-
 impl StorageRecoveredWalPersistError<'_> {
     fn reason(&self) -> &'static str {
         self.error.reason()
     }
 }
-
 impl StorageRecoveredWalSignInstallError<'_> {
     fn reason(&self) -> &'static str {
-        self.error.reason()
+        match &self.failure {
+            StorageRecoveredWalSignInstallFailure::Adapter { reason, .. } => reason,
+            StorageRecoveredWalSignInstallFailure::Install { error, .. } => error.reason(),
+        }
     }
 }
-
 impl StorageRecoveredWalOpenError<'_> {
     fn reason(&self) -> &'static str {
         match &self.failure {
@@ -1386,7 +1881,6 @@ impl StorageRecoveredWalOpenError<'_> {
         }
     }
 }
-
 /// Sealed startup cut after the complete recovered LedgerV1 frame was fsynced.
 ///
 /// The adapter and unpublished effects remain inseparable from the durable
@@ -1399,7 +1893,6 @@ struct DurableAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     effects: Vec<AdapterEffect>,
     repair: DurableAuthenticatedRecoveredWalValidateLifecycleRepair<'registry>,
 }
-
 /// Sealed startup cut after its exact recovered Sign child was installed.
 ///
 /// The adapter and unpublished startup batch remain inseparable from the
@@ -1413,7 +1906,6 @@ struct InstalledRecoveredWalLifecycleStartup<'registry> {
     effects: Vec<AdapterEffect>,
     installed: InstalledRecoveredWalSignRegistryCut<'registry>,
 }
-
 #[cfg(test)]
 #[allow(dead_code, variant_size_differences, clippy::large_enum_variant)]
 enum RecoveredWalLifecycleStartupFailure<'registry> {
@@ -1427,7 +1919,6 @@ enum RecoveredWalLifecycleStartupFailure<'registry> {
         error: RecoveredWalValidateRegistryJoinError<'registry>,
     },
 }
-
 /// Drop-safe failure which retains the complete sealed startup cut.
 ///
 /// No adapter, startup effect, recovered vote, or lifecycle binding is exposed
@@ -1439,7 +1930,6 @@ enum RecoveredWalLifecycleStartupFailure<'registry> {
 struct RecoveredWalLifecycleStartupError<'registry> {
     failure: RecoveredWalLifecycleStartupFailure<'registry>,
 }
-
 /// Fail-stop recovered-startup persistence error retaining every sealed input.
 ///
 /// The error exposes only a stable diagnostic. It cannot release the adapter,
@@ -1453,7 +1943,6 @@ struct RecoveredWalLifecycleLedgerPersistError<'registry> {
     _effects: Vec<AdapterEffect>,
     error: RecoveredWalValidateLedgerPersistError<'registry>,
 }
-
 /// Fail-stop Sign-install error retaining the adapter, unpublished batch, and
 /// complete uninstalled post-fsync authority.
 #[cfg(test)]
@@ -1464,7 +1953,6 @@ struct RecoveredWalLifecycleSignInstallError<'registry> {
     effects: Vec<AdapterEffect>,
     error: RecoveredWalSignInstallError<'registry>,
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleLedgerPersistError<'_> {
     /// Return a stable classification without exposing retained authority.
@@ -1472,7 +1960,6 @@ impl RecoveredWalLifecycleLedgerPersistError<'_> {
         self.error.reason()
     }
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleSignInstallError<'_> {
     /// Return a stable classification without exposing retained authority.
@@ -1480,7 +1967,6 @@ impl RecoveredWalLifecycleSignInstallError<'_> {
         self.error.reason()
     }
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleStartupError<'_> {
     /// Return a stable failure classification without exposing retained authority.
@@ -1493,7 +1979,6 @@ impl RecoveredWalLifecycleStartupError<'_> {
         }
     }
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl RecoveredAdapterStartup {
     /// Exhaustively authenticate the WAL frontier and current startup authority.
@@ -1577,7 +2062,6 @@ impl RecoveredAdapterStartup {
         })
     }
 }
-
 impl AuthenticatedRecoveredAdapterStartup {
     /// Borrow the exact marker frontier derived before the startup effect was sealed.
     ///
@@ -1587,34 +2071,33 @@ impl AuthenticatedRecoveredAdapterStartup {
     const fn recovered_validation_authority(&self) -> &RecoveredValidationAuthority {
         &self.validation_authority
     }
-
     /// Largest producer ordinal authenticated by the replayed adjacent store.
     #[cfg(test)]
     const fn restored_producer_continuation_ordinal_high_watermark(&self) -> Option<u128> {
         self.adapter
             .restored_producer_continuation_ordinal_high_watermark()
     }
-
     /// Reconstruct the exact generic leader-wire recovery boundary.
     #[cfg(test)]
     fn leader_wire_recovery_authority(&self) -> Result<LeaderWireRecoveryAuthority, AdapterError> {
         self.adapter.leader_wire_recovery_authority()
     }
-
     /// Clone only typed durable producer terminals needed by the adjacent gate.
     #[cfg(test)]
     fn durable_producer_terminal_tokens(&self) -> Vec<ProducerContinuationTerminalToken> {
         self.adapter.durable_producer_terminal_tokens()
     }
-
     /// Consume recovered storage into one exact lifecycle execution-input seal.
     ///
     /// The State must own the supplied Kura Arc and the recovered adapter's
-    /// network. Block cadence is derived from that State rather than accepted
-    /// as a caller-controlled semantic validation input.
-    #[allow(clippy::too_many_arguments)]
+    /// network. The private runner permit supplies both the local signer and
+    /// the cadence authenticated by signed-genesis or snapshot recovery. Fresh
+    /// height-one startup must not derive cadence from the uncommitted State
+    /// placeholder.
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
     pub(in crate::sumeragi) fn bind_production_lifecycle_owner_factory_inputs_v1(
         &self,
+        permit: super::v2_runner::RecoveredLifecycleOwnerFactoryDependencyPermitV1,
         storage: RecoveredLifecycleStorageAuthorityV1,
         state: Arc<crate::state::State>,
         queue: Arc<crate::queue::Queue>,
@@ -1636,7 +2119,7 @@ impl AuthenticatedRecoveredAdapterStartup {
                 ProductionLifecycleOwnerStartupErrorKindV1::ExecutionIdentity,
             ));
         }
-        let block_cadence = state.sumeragi_block_cadence();
+        let (local_signer, block_cadence) = permit.into_factory_dependencies();
         Ok(RecoveredLifecycleOwnerFactoryInputsV1 {
             adapter_owner: Arc::clone(&self.factory_owner),
             storage,
@@ -1647,33 +2130,33 @@ impl AuthenticatedRecoveredAdapterStartup {
             reputation_finalized_archive,
             block_cadence,
             events_sender,
+            local_signer,
         })
     }
-
     /// Consume all recovered adapter and storage authority into one V1 owner.
     ///
     /// The no-authority, phase-vote, control-Sign, and Decision-Fetch cases are
     /// private branches over this type's sealed authority enum. The lifecycle
     /// Ledger and Serve stores are derived internally from the exact Kura owner
     /// and frozen context; callers cannot substitute raw publication roots.
-    /// The raw opened body store must belong to that same Kura layout and the
-    /// exact recovery-authenticated signature policy. This factory applies the
-    /// finality and WAL marker filters, replays semantic validation with the
-    /// exact service retained for live Apply, and only then opens lifecycle
-    /// storage. No body root, recovery snapshot, callback, effect, pending
-    /// binding, ordinal, or branch selector crosses this boundary.
+    /// The fresh quarantined body store must belong to that same Kura layout
+    /// and the exact recovery-authenticated signature policy. Its sole
+    /// consuming replay transition applies the finality and WAL marker filters,
+    /// replays semantic validation with the exact service retained for live
+    /// Apply, and only then seals the store so lifecycle storage may open. No
+    /// body root, recovery snapshot, callback, effect, pending binding, ordinal,
+    /// or branch selector crosses this boundary.
     #[allow(
         clippy::result_large_err,
         clippy::too_many_arguments,
         clippy::too_many_lines
     )]
-    pub(crate) fn open_production_lifecycle_owner_v1(
+    pub(in crate::sumeragi) fn open_production_lifecycle_owner_v1(
         self,
         config: &iroha_config::parameters::actual::SumeragiV2Config,
         reply_route_source_capacity: usize,
         factory_inputs: RecoveredLifecycleOwnerFactoryInputsV1,
-        mut body_store: super::v2_body_store::V2BodyStore,
-        local_signer: &KeyPair,
+        body_store: super::v2_body_store::QuarantinedV2BodyStore,
     ) -> Result<ProductionLifecycleOwnerV1, ProductionLifecycleOwnerStartupErrorV1> {
         if !self.effects.is_empty() {
             return Err(ProductionLifecycleOwnerStartupErrorV1::new(
@@ -1690,6 +2173,7 @@ impl AuthenticatedRecoveredAdapterStartup {
             reputation_finalized_archive,
             block_cadence,
             events_sender,
+            local_signer,
         } = factory_inputs;
         let context = self.adapter.wire_context.clone();
         if !Arc::ptr_eq(&adapter_owner, &self.factory_owner) {
@@ -1734,44 +2218,13 @@ impl AuthenticatedRecoveredAdapterStartup {
                 ProductionLifecycleOwnerStartupErrorKindV1::ExecutionIdentity,
             ));
         }
-        if let Some(subject) =
-            apply_service
-                .recovered_finality_subject(&context)
-                .map_err(|error| {
-                    ProductionLifecycleOwnerStartupErrorV1::new(
-                        ProductionLifecycleOwnerStartupErrorKindV1::MarkerReplay(error),
-                    )
-                })?
-        {
-            body_store
-                .retain_recovered_markers_for_subject(subject)
-                .map_err(|error| {
-                    ProductionLifecycleOwnerStartupErrorV1::new(
-                        ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
-                    )
-                })?;
-        }
-        body_store
-            .retain_recovered_markers_for_authority(validation_authority)
+        let body_store = body_store
+            .into_revalidated_lifecycle_startup(&apply_service, &context, validation_authority)
             .map_err(|error| {
                 ProductionLifecycleOwnerStartupErrorV1::new(
-                    ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
+                    ProductionLifecycleOwnerStartupErrorKindV1::MarkerReplay(error),
                 )
             })?;
-        body_store
-            .revalidate_recovered_markers(|body| {
-                apply_service.revalidate_recovered_candidate(&context, body)
-            })
-            .map_err(|error| {
-                ProductionLifecycleOwnerStartupErrorV1::new(
-                    ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
-                )
-            })?;
-        let body_store = body_store.into_revalidated_startup().map_err(|error| {
-            ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
-            )
-        })?;
         let RecoveredLifecycleStorageAuthorityV1 {
             kura_identity,
             wal_path,
@@ -1785,16 +2238,16 @@ impl AuthenticatedRecoveredAdapterStartup {
             &lifecycle_root,
             &lifecycle_root,
             body_store,
-            local_signer,
+            &local_signer,
         )?;
         let kura_binding = RecoveredLifecycleOwnerKuraBindingV1 {
             kura_identity,
             wal_path,
             chunk_root,
+            local_signer: Some(local_signer.public_key().clone()),
         };
         Ok(owner.with_recovered_kura_binding_and_apply_service(kura_binding, apply_service))
     }
-
     /// Shared implementation after production or a test-only fixture has
     /// authenticated the complete lifecycle storage target.
     #[allow(
@@ -1837,6 +2290,8 @@ impl AuthenticatedRecoveredAdapterStartup {
                 PreparedRecoveredWalStartupAuthorityV1::PhaseVote(vote)
             }
             RecoveredWalStartupAuthorityV1::ControlSign(control) => {
+                let local_proposal_attempt =
+                    RecoveredLifecycleLocalProposalAttemptV1::from_control(&control);
                 let projected = crate::sumeragi::v2_runtime::project_recovered_wal_control_sign(
                     &verified, control,
                 )
@@ -1847,7 +2302,10 @@ impl AuthenticatedRecoveredAdapterStartup {
                         ),
                     )
                 })?;
-                PreparedRecoveredWalStartupAuthorityV1::ControlSign(projected)
+                PreparedRecoveredWalStartupAuthorityV1::ControlSign {
+                    projection: projected,
+                    local_proposal_attempt,
+                }
             }
             RecoveredWalStartupAuthorityV1::DecisionFetch(fetch) => {
                 let projected = crate::sumeragi::v2_runtime::project_recovered_wal_decision_fetch(
@@ -1872,109 +2330,113 @@ impl AuthenticatedRecoveredAdapterStartup {
         }
         let authority = match authority {
             PreparedRecoveredWalStartupAuthorityV1::DecisionFetch(fetch) => {
-                match body_store.detach_recovered_decision_apply_body(&fetch) {
-                    Ok(body) => {
-                        if !body.exactly_matches_decision(&fetch) {
-                            return Err(ProductionLifecycleOwnerStartupErrorV1::new(
-                                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
-                                    "detached Decision body lost its exact same-store binding",
+                if body_store.has_rejected_recovered_decision_body(&fetch) {
+                    return Err(ProductionLifecycleOwnerStartupErrorV1::new(
+                        ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionBody(
+                            super::v2_body_store::RecoveredDecisionApplyBodyCutError::DeterministicRejection,
+                        ),
+                    ));
+                }
+                if !body_store.has_exact_recovered_decision_fetch_parent(&fetch) {
+                    PreparedRecoveredWalStartupAuthorityV1::DecisionFetch(fetch)
+                } else {
+                    // Establish marker presence before taking the move-only body
+                    // cut so the cut's borrow ends before the store is consumed.
+                    let body = body_store
+                        .detach_recovered_decision_apply_body(&fetch)
+                        .map_err(|error| {
+                            ProductionLifecycleOwnerStartupErrorV1::new(
+                                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionBody(
+                                    error,
                                 ),
-                            ));
-                        }
-                        let lineage =
-                            body.prepare_replay_lineage(&verified, &fetch)
-                                .ok_or_else(|| {
-                                    ProductionLifecycleOwnerStartupErrorV1::new(
+                            )
+                        })?;
+                    if !body.exactly_matches_decision(&fetch) {
+                        return Err(ProductionLifecycleOwnerStartupErrorV1::new(
+                            ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                                "detached Decision body lost its exact same-store binding",
+                            ),
+                        ));
+                    }
+                    let lineage =
+                        body.prepare_replay_lineage(&verified, &fetch)
+                            .ok_or_else(|| {
+                                ProductionLifecycleOwnerStartupErrorV1::new(
                                 ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
                                     "Decision body replay lineage is inconsistent",
                                 ),
                             )
-                                })?;
-                        let preview = body
-                            .into_adapter_preview(adapter, &verified, fetch, lineage)
-                            .map_err(|error| {
-                                let _ = error.reason();
-                                ProductionLifecycleOwnerStartupErrorV1::new(
+                            })?;
+                    let preview = body
+                        .into_adapter_preview(adapter, &verified, fetch, lineage)
+                        .map_err(|error| {
+                            let _ = error.reason();
+                            ProductionLifecycleOwnerStartupErrorV1::new(
                                 ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
                                     "Decision body reducer fast-forward is inconsistent",
                                 ),
                             )
-                            })?;
-                        let storage =
-                            preview.into_storage_preview(&verified).map_err(|_error| {
-                                ProductionLifecycleOwnerStartupErrorV1::new(
-                                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
-                                    "Decision body storage lineage is inconsistent",
-                                ),
-                            )
-                            })?;
-                        if !storage.validates(&verified) {
-                            return Err(ProductionLifecycleOwnerStartupErrorV1::new(
-                                ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
-                                    "Decision body storage projection lost its same-store binding",
-                                ),
-                            ));
-                        }
-                        let restored = storage.restore_body();
-                        debug_assert!(restored.staged().validates(&verified));
-                        let staged = restored.into_staged();
-                        let body_store = body_store
-                            .into_lifecycle_owner_store(verified.context())
-                            .map_err(|error| {
-                                ProductionLifecycleOwnerStartupErrorV1::new(
-                                    ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
-                                )
-                            })?;
-                        let (payload_store, recovered_payloads) =
-                            super::v2_certified_serve_payload_store::CertifiedServePayloadStoreV1::open(
-                                serve_payload_root,
-                                verified.context(),
-                            )
-                            .map_err(|error| {
-                                ProductionLifecycleOwnerStartupErrorV1::new(
-                                    ProductionLifecycleOwnerStartupErrorKindV1::ServeStore(error),
-                                )
-                            })?;
-                        let serve_payloads = recovered_payloads
-                            .authenticate(&verified, local_signer, &body_store)
-                            .map_err(|error| {
-                                ProductionLifecycleOwnerStartupErrorV1::new(
-                                    ProductionLifecycleOwnerStartupErrorKindV1::ServeRecovery(
-                                        error,
-                                    ),
-                                )
-                            })?;
-                        let owner =
-                            ProductionLifecycleOwnerV1::open_recovered_decision_apply_startup(
-                                verified,
-                                staged,
-                                effects,
-                                ledger_root,
-                                body_store,
-                                config,
-                                reply_route_source_capacity,
-                                payload_store,
-                                serve_payloads,
-                            )
-                            .map_err(|error| {
-                                ProductionLifecycleOwnerStartupErrorV1::new(
-                                    ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
-                                        error.reason(),
-                                    ),
-                                )
-                            })?;
-                        return Ok(owner);
-                    }
-                    Err(
-                        super::v2_body_store::RecoveredDecisionApplyBodyCutError::MissingMarker,
-                    ) => PreparedRecoveredWalStartupAuthorityV1::DecisionFetch(fetch),
-                    Err(error) => {
+                        })?;
+                    let storage = preview.into_storage_preview(&verified).map_err(|_error| {
+                        ProductionLifecycleOwnerStartupErrorV1::new(
+                            ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                                "Decision body storage lineage is inconsistent",
+                            ),
+                        )
+                    })?;
+                    if !storage.validates(&verified) {
                         return Err(ProductionLifecycleOwnerStartupErrorV1::new(
-                            ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionBody(
-                                error,
+                            ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                                "Decision body storage projection lost its same-store binding",
                             ),
                         ));
                     }
+                    let restored = storage.restore_body();
+                    debug_assert!(restored.staged().validates(&verified));
+                    let staged = restored.into_staged();
+                    let body_store = body_store
+                        .into_lifecycle_owner_store(verified.context())
+                        .map_err(|error| {
+                            ProductionLifecycleOwnerStartupErrorV1::new(
+                                ProductionLifecycleOwnerStartupErrorKindV1::BodyStore(error),
+                            )
+                        })?;
+                    let (payload_store, recovered_payloads) =
+                        super::v2_certified_serve_payload_store::CertifiedServePayloadStoreV1::open(
+                                serve_payload_root,
+                                verified.context(),
+                            )
+                        .map_err(|error| {
+                            ProductionLifecycleOwnerStartupErrorV1::new(
+                                    ProductionLifecycleOwnerStartupErrorKindV1::ServeStore(error),
+                                )
+                        })?;
+                    let serve_payloads = recovered_payloads
+                        .authenticate(&verified, local_signer, &body_store)
+                        .map_err(|error| {
+                            ProductionLifecycleOwnerStartupErrorV1::new(
+                                ProductionLifecycleOwnerStartupErrorKindV1::ServeRecovery(error),
+                            )
+                        })?;
+                    let owner = ProductionLifecycleOwnerV1::open_recovered_decision_apply_startup(
+                        verified,
+                        staged,
+                        effects,
+                        ledger_root,
+                        body_store,
+                        config,
+                        reply_route_source_capacity,
+                        payload_store,
+                        serve_payloads,
+                    )
+                    .map_err(|error| {
+                        ProductionLifecycleOwnerStartupErrorV1::new(
+                            ProductionLifecycleOwnerStartupErrorKindV1::RecoveredDecisionApply(
+                                error.reason(),
+                            ),
+                        )
+                    })?;
+                    return Ok(owner);
                 }
             }
             authority => authority,
@@ -2003,7 +2465,6 @@ impl AuthenticatedRecoveredAdapterStartup {
                     ProductionLifecycleOwnerStartupErrorKindV1::ServeRecovery(error),
                 )
             })?;
-
         let vote = match authority {
             PreparedRecoveredWalStartupAuthorityV1::None => {
                 let owner = ProductionLifecycleOwnerV1::open_storage_only_recovered_startup(
@@ -2023,7 +2484,10 @@ impl AuthenticatedRecoveredAdapterStartup {
                 })?;
                 return Ok(owner);
             }
-            PreparedRecoveredWalStartupAuthorityV1::ControlSign(control) => {
+            PreparedRecoveredWalStartupAuthorityV1::ControlSign {
+                projection: control,
+                local_proposal_attempt,
+            } => {
                 let owner = ProductionLifecycleOwnerV1::open_recovered_control_startup(
                     verified,
                     control,
@@ -2033,7 +2497,11 @@ impl AuthenticatedRecoveredAdapterStartup {
                     reply_route_source_capacity,
                     payload_store,
                     serve_payloads,
-                    ProductionLifecycleAdapterStartupV1::recovered(adapter, effects),
+                    ProductionLifecycleAdapterStartupV1::recovered_with_local_proposal_attempt(
+                        adapter,
+                        effects,
+                        local_proposal_attempt,
+                    ),
                 )
                 .map_err(|error| {
                     ProductionLifecycleOwnerStartupErrorV1::new(
@@ -2087,11 +2555,13 @@ impl AuthenticatedRecoveredAdapterStartup {
                 ProductionLifecycleOwnerStartupErrorKindV1::Persist(error.reason()),
             )
         })?;
-        let installed = persisted.install_recovered_sign().map_err(|error| {
-            ProductionLifecycleOwnerStartupErrorV1::new(
-                ProductionLifecycleOwnerStartupErrorKindV1::SignInstall(error.reason()),
-            )
-        })?;
+        let installed = persisted
+            .install_recovered_sign(&body_store)
+            .map_err(|error| {
+                ProductionLifecycleOwnerStartupErrorV1::new(
+                    ProductionLifecycleOwnerStartupErrorKindV1::SignInstall(error.reason()),
+                )
+            })?;
         let paired = installed
             .open_production_owner_seals(
                 config,
@@ -2114,7 +2584,6 @@ impl AuthenticatedRecoveredAdapterStartup {
             })?;
         Ok(owner)
     }
-
     /// Open an empty-marker test body store and enter the exact production handoff.
     ///
     /// Production has no root-reopen counterpart. Fixtures which persist a
@@ -2177,7 +2646,6 @@ impl AuthenticatedRecoveredAdapterStartup {
             local_signer,
         )
     }
-
     /// Enter the shared owner implementation with an already-revalidated test store.
     #[cfg(test)]
     #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -2199,7 +2667,6 @@ impl AuthenticatedRecoveredAdapterStartup {
             local_signer,
         )
     }
-
     #[cfg(test)]
     fn recovered_phase_vote_for_test(&self) -> Option<&RecoveredWalVoteSign> {
         match &self.authority {
@@ -2209,12 +2676,10 @@ impl AuthenticatedRecoveredAdapterStartup {
             | RecoveredWalStartupAuthorityV1::DecisionFetch(_) => None,
         }
     }
-
     #[cfg(test)]
     fn has_no_recovered_wal_authority_for_test(&self) -> bool {
         matches!(self.authority, RecoveredWalStartupAuthorityV1::None)
     }
-
     #[cfg(test)]
     fn has_recovered_control_sign_for_test(&self) -> bool {
         matches!(
@@ -2222,7 +2687,6 @@ impl AuthenticatedRecoveredAdapterStartup {
             RecoveredWalStartupAuthorityV1::ControlSign(_)
         )
     }
-
     /// Finish a startup whose current reducer state owns no WAL continuation.
     ///
     /// This extraction is retained only for focused adapter tests. Production
@@ -2241,7 +2705,6 @@ impl AuthenticatedRecoveredAdapterStartup {
         }
         Ok((self.adapter, self.effects))
     }
-
     /// Reconstruct the recovered Validate parent from exact durable storage.
     ///
     /// This production factory consumes no scheduler lease, runtime ordinal
@@ -2299,7 +2762,6 @@ impl AuthenticatedRecoveredAdapterStartup {
             }),
         }
     }
-
     /// Join the recovered phase vote to one opaque exact-Validate registry cut.
     ///
     /// The cut owns the closed validated completion; no raw effect or pending
@@ -2349,7 +2811,6 @@ impl AuthenticatedRecoveredAdapterStartup {
         }
     }
 }
-
 impl<'registry> StorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     /// Fsync the repaired frame against the store retained since reconstruction.
     #[allow(clippy::result_large_err)]
@@ -2365,7 +2826,12 @@ impl<'registry> StorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
             ledger,
             repair,
         } = self;
-        match ledger.persist_recovered_wal_repair(repair) {
+        let verified = VerifiedHeightContext {
+            context: adapter.wire_context.clone(),
+            proofs_of_possession: adapter.proofs_of_possession.clone(),
+            parent_verification: adapter.parent_verification.clone(),
+        };
+        match ledger.persist_recovered_wal_repair(&verified, repair) {
             Ok(persisted) => Ok(PersistedStorageAuthenticatedRecoveredWalLifecycleStartup {
                 adapter,
                 effects,
@@ -2379,12 +2845,12 @@ impl<'registry> StorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
         }
     }
 }
-
 impl<'registry> PersistedStorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     /// Install the repaired Sign while retaining the exact post-fsync store.
     #[allow(clippy::result_large_err)]
     fn install_recovered_sign(
         self,
+        body_store: &super::v2_body_store::V2BodyStore,
     ) -> Result<
         InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'registry>,
         StorageRecoveredWalSignInstallError<'registry>,
@@ -2394,21 +2860,32 @@ impl<'registry> PersistedStorageAuthenticatedRecoveredWalLifecycleStartup<'regis
             effects,
             persisted,
         } = self;
+        let verified = VerifiedHeightContext {
+            context: adapter.wire_context.clone(),
+            proofs_of_possession: adapter.proofs_of_possession.clone(),
+            parent_verification: adapter.parent_verification.clone(),
+        };
+        let adapter_startup = ProductionLifecycleAdapterStartupV1::recovered(adapter, effects);
+        let (adapter_startup, persisted) = persisted
+            .prepare_cold_adapter_startup(&verified, adapter_startup, body_store)
+            .map_err(|reason| StorageRecoveredWalSignInstallError {
+                failure: StorageRecoveredWalSignInstallFailure::Adapter { reason },
+            })?;
         match persisted.install_recovered_wal_sign() {
             Ok(installed) => Ok(InstalledStorageAuthenticatedRecoveredWalLifecycleStartup {
-                adapter,
-                effects,
+                adapter_startup,
+                verified,
                 installed,
             }),
             Err(error) => Err(StorageRecoveredWalSignInstallError {
-                _adapter: adapter,
-                _effects: effects,
-                error,
+                failure: StorageRecoveredWalSignInstallFailure::Install {
+                    _startup: adapter_startup,
+                    error,
+                },
             }),
         }
     }
 }
-
 impl<'registry> InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     /// Complete final-frame recovery and release only no-lifetime owner seals.
     #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -2422,15 +2899,10 @@ impl<'registry> InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'regis
     ) -> Result<ProductionRecoveredLifecycleOwnerStartupV1, StorageRecoveredWalOpenError<'registry>>
     {
         let Self {
-            adapter,
-            effects,
+            adapter_startup,
+            verified,
             installed,
         } = self;
-        let verified = VerifiedHeightContext {
-            context: adapter.wire_context.clone(),
-            proofs_of_possession: adapter.proofs_of_possession.clone(),
-            parent_verification: adapter.parent_verification.clone(),
-        };
         let opened = match installed.open_production_lifecycle(
             &verified,
             config,
@@ -2443,8 +2915,7 @@ impl<'registry> InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'regis
             Err(error) => {
                 return Err(StorageRecoveredWalOpenError {
                     failure: StorageRecoveredWalOpenFailure::Storage {
-                        _adapter: adapter,
-                        _effects: effects,
+                        _adapter_startup: adapter_startup,
                         error,
                     },
                 });
@@ -2455,20 +2926,18 @@ impl<'registry> InstalledStorageAuthenticatedRecoveredWalLifecycleStartup<'regis
             Err(opened) => {
                 return Err(StorageRecoveredWalOpenError {
                     failure: StorageRecoveredWalOpenFailure::OwnerSeal {
-                        _adapter: adapter,
-                        _effects: effects,
+                        _adapter_startup: adapter_startup,
                         _opened: opened,
                     },
                 });
             }
         };
         Ok(ProductionRecoveredLifecycleOwnerStartupV1 {
-            adapter_startup: ProductionLifecycleAdapterStartupV1::recovered(adapter, effects),
+            adapter_startup,
             opened,
         })
     }
 }
-
 #[cfg(test)]
 impl<'registry> AuthenticatedRecoveredWalLifecycleStartup<'registry> {
     /// Consume the entire sealed startup through the focused LedgerV1 fsync
@@ -2509,7 +2978,6 @@ impl<'registry> AuthenticatedRecoveredWalLifecycleStartup<'registry> {
             }),
         }
     }
-
     /// Exercise the stale-opened-snapshot path while preserving the same
     /// whole-startup ownership on both unexpected success and expected error.
     #[allow(clippy::result_large_err)]
@@ -2538,7 +3006,6 @@ impl<'registry> AuthenticatedRecoveredWalLifecycleStartup<'registry> {
             }),
         }
     }
-
     /// Re-enter the fsync seam from a fresh startup over an already-repaired
     /// ledger frame, retaining the whole startup seal.
     #[allow(clippy::result_large_err)]
@@ -2574,7 +3041,6 @@ impl<'registry> AuthenticatedRecoveredWalLifecycleStartup<'registry> {
         }
     }
 }
-
 #[cfg(test)]
 impl<'registry> DurableAuthenticatedRecoveredWalLifecycleStartup<'registry> {
     /// Verify that the focused post-fsync startup still owns its adapter, has
@@ -2584,7 +3050,6 @@ impl<'registry> DurableAuthenticatedRecoveredWalLifecycleStartup<'registry> {
             && self.adapter.current_tag().height() == self.adapter.wire_context.height
             && self.repair.remains_exact_for_test(root)
     }
-
     /// Consume this whole post-fsync startup seal into the exact closed Sign
     /// registry row without publishing adapter status or mutating a
     /// coordinator.
@@ -2615,7 +3080,6 @@ impl<'registry> DurableAuthenticatedRecoveredWalLifecycleStartup<'registry> {
         }
     }
 }
-
 #[cfg(test)]
 impl InstalledRecoveredWalLifecycleStartup<'_> {
     /// Verify that startup remains sealed around one exact recovered Sign row.
@@ -2625,7 +3089,6 @@ impl InstalledRecoveredWalLifecycleStartup<'_> {
             && self.installed.exact_installed_shape_for_test(root)
     }
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleSignInstallError<'_> {
     /// Verify that a failed install retains the whole startup and both vacant
@@ -2636,9 +3099,7 @@ impl RecoveredWalLifecycleSignInstallError<'_> {
             && self.error.retains_exact_vacancies_for_test(root)
     }
 }
-
 // RECOVERED_WAL_VOTE_SIGN_SEAL_END
-
 // RECOVERED_WAL_SIGN_STATUS_PUBLICATION_BEGIN
 /// Fully opened recovered-WAL startup after adapter status publication.
 ///
@@ -2653,14 +3114,12 @@ struct PublishedRecoveredWalLifecycleStartup<'registry> {
     effects: Vec<AdapterEffect>,
     opened: OpenedRecoveredWalSignLifecycleCut<'registry>,
 }
-
 /// Fail-stop open/publication error retaining the complete sealed startup.
 #[cfg(test)]
 #[must_use = "failed recovered WAL startup publication still owns all authority"]
 struct RecoveredWalLifecycleOpenPublicationError<'registry> {
     failure: RecoveredWalLifecycleOpenPublicationFailure<'registry>,
 }
-
 #[cfg(test)]
 #[allow(dead_code, clippy::large_enum_variant, variant_size_differences)]
 enum RecoveredWalLifecycleOpenPublicationFailure<'registry> {
@@ -2676,7 +3135,6 @@ enum RecoveredWalLifecycleOpenPublicationFailure<'registry> {
         error: AdapterError,
     },
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleOpenPublicationError<'_> {
     /// Return one stable classification without exposing retained authority.
@@ -2690,7 +3148,6 @@ impl RecoveredWalLifecycleOpenPublicationError<'_> {
         }
     }
 }
-
 #[cfg(test)]
 impl<'registry> InstalledRecoveredWalLifecycleStartup<'registry> {
     #[allow(clippy::result_large_err)]
@@ -2736,10 +3193,9 @@ impl<'registry> InstalledRecoveredWalLifecycleStartup<'registry> {
             opened,
         })
     }
-
     /// Open and publish one recovered coordinator using only the adapter's
     /// immutable verified context and production configuration.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     #[allow(clippy::result_large_err)]
     fn open_coordinator_and_publish(
         self,
@@ -2772,7 +3228,6 @@ impl<'registry> InstalledRecoveredWalLifecycleStartup<'registry> {
         );
         Self::publish_open_result(adapter, effects, opened)
     }
-
     #[cfg(test)]
     #[allow(clippy::result_large_err)]
     fn open_coordinator_and_publish_for_test(
@@ -2799,7 +3254,6 @@ impl<'registry> InstalledRecoveredWalLifecycleStartup<'registry> {
         Self::publish_open_result(adapter, effects, opened)
     }
 }
-
 #[cfg(test)]
 impl PublishedRecoveredWalLifecycleStartup<'_> {
     fn exact_published_join_for_test(&self) -> bool {
@@ -2808,7 +3262,6 @@ impl PublishedRecoveredWalLifecycleStartup<'_> {
             && self.opened.exact_join_for_test()
     }
 }
-
 #[cfg(test)]
 impl RecoveredWalLifecycleOpenPublicationError<'_> {
     fn retains_closed_registry_row_for_test(&self) -> bool {
@@ -2821,7 +3274,6 @@ impl RecoveredWalLifecycleOpenPublicationError<'_> {
             } => effects.is_empty() && opened.exact_join_for_test(),
         }
     }
-
     fn retains_exact_installed_for_test(&self, ledger_root: &std::path::Path) -> bool {
         match &self.failure {
             RecoveredWalLifecycleOpenPublicationFailure::Open { effects, error, .. } => {
@@ -2835,9 +3287,9 @@ impl RecoveredWalLifecycleOpenPublicationError<'_> {
 }
 // RECOVERED_WAL_SIGN_STATUS_PUBLICATION_END
 
-// TODO: Make the serialized runner consume the owner factory above and delete
-// its independent adapter/store startup in the same cut; no dual launch may
-// coexist with this owner.
+// PendingKura uses its dedicated lifecycle-owned no-clock height. Every ordinary,
+// applied, snapshot, and CompleteTip height now consumes this owner factory;
+// those modes never construct the independent adapter/store stack.
 
 /// Structurally and cryptographically verified immutable context for one
 /// height.
@@ -2852,7 +3304,6 @@ pub(crate) struct VerifiedHeightContext {
     proofs_of_possession: Vec<Vec<u8>>,
     parent_verification: Option<ParentVerificationContext>,
 }
-
 /// Frozen parent-roster material retained solely to authenticate the
 /// parent CommitQC carried by a view-zero proposal.
 #[derive(Clone)]
@@ -2860,7 +3311,6 @@ struct ParentVerificationContext {
     context: wire::HeightContext,
     proofs_of_possession: Vec<Vec<u8>>,
 }
-
 impl VerifiedHeightContext {
     /// Verify a genesis height context against its configured BLS roster.
     pub(crate) fn genesis(
@@ -2882,7 +3332,6 @@ impl VerifiedHeightContext {
             parent_verification: None,
         })
     }
-
     /// Verify the complete first context authenticated by an audited snapshot payload.
     pub(crate) fn snapshot_bootstrap(
         record: &wire::SnapshotV2BootstrapRecord,
@@ -2902,7 +3351,6 @@ impl VerifiedHeightContext {
             parent_verification: None,
         })
     }
-
     /// Verify a successor context from a durable parent artifact.
     pub(crate) fn successor(
         context: wire::HeightContext,
@@ -2926,7 +3374,6 @@ impl VerifiedHeightContext {
             &parent_artifact.commit_qc,
             parent_proofs_of_possession,
         )?;
-
         let parent_qc = context
             .parent_commit_qc
             .as_ref()
@@ -2985,7 +3432,6 @@ impl VerifiedHeightContext {
             }),
         })
     }
-
     /// Build a structurally exact successor owner for closed lifecycle fixtures.
     ///
     /// Production must use [`Self::successor`]. Some ledger fixtures retain
@@ -3008,12 +3454,10 @@ impl VerifiedHeightContext {
             }),
         }
     }
-
     /// Borrow the exact frozen wire context.
     pub(crate) const fn context(&self) -> &wire::HeightContext {
         &self.context
     }
-
     /// Borrow the exact durable predecessor context which authenticated this
     /// successor. Genesis and audited snapshot-bootstrap contexts have no such
     /// predecessor and therefore return `None`.
@@ -3022,12 +3466,10 @@ impl VerifiedHeightContext {
             .as_ref()
             .map(|parent| &parent.context)
     }
-
     /// Borrow proofs of possession in the exact frozen-roster order.
     pub(crate) fn proofs_of_possession(&self) -> &[Vec<u8>] {
         &self.proofs_of_possession
     }
-
     /// Verify one quorum certificate against this exact frozen roster and its
     /// already-authenticated proofs of possession.
     pub(crate) fn verify_quorum_certificate(
@@ -3036,8 +3478,25 @@ impl VerifiedHeightContext {
     ) -> Result<(), AdapterError> {
         verify_quorum_certificate(&self.context, certificate, &self.proofs_of_possession)
     }
+    /// Verify one complete consensus envelope against this frozen height.
+    ///
+    /// Lifecycle cold recovery uses this fixed oracle after LedgerV1 has
+    /// decoded a signed Broadcast but before the original recovered WAL Sign
+    /// may reconstruct a live carrier. This covers the individual signature
+    /// and every embedded proposal/timeout justification under the exact
+    /// retained predecessor and proof-of-possession authority.
+    pub(in crate::sumeragi) fn verify_consensus_message(
+        &self,
+        message: &wire::ConsensusMessageV2,
+    ) -> Result<(), AdapterError> {
+        verify_authenticated_message(
+            &self.context,
+            self.parent_verification.as_ref(),
+            message,
+            &self.proofs_of_possession,
+        )
+    }
 }
-
 /// A canonical message whose safety intent is already durable and may be signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignRequest {
@@ -3048,7 +3507,6 @@ pub(crate) enum SignRequest {
     /// Timeout vote with an empty signature field.
     TimeoutVote(wire::TimeoutVote),
 }
-
 impl SignRequest {
     /// Return the canonical bytes authorized by this durable signing request.
     pub(crate) fn signature_preimage(&self) -> Vec<u8> {
@@ -3058,7 +3516,6 @@ impl SignRequest {
             Self::TimeoutVote(vote) => vote.signature_preimage(),
         }
     }
-
     /// Return the exact block subject owned by proposal or phase-vote work.
     ///
     /// Timeout votes carry only an optional high-QC report and do not own that
@@ -3070,7 +3527,6 @@ impl SignRequest {
             Self::TimeoutVote(_) => None,
         }
     }
-
     /// Return the exact proposal/body origin owned by proposal or phase-vote work.
     ///
     /// As with [`Self::subject`], a timeout vote is view-progress work rather
@@ -3083,7 +3539,6 @@ impl SignRequest {
         }
     }
 }
-
 /// Return whether a proposal still satisfies the safe-value rule for one lock.
 ///
 /// The exact locked subject remains safe in a later justified view. A different
@@ -3118,7 +3573,6 @@ pub(crate) fn proposal_is_safe_for_lock(
                 .is_some_and(|selected| selected == highest)
     })
 }
-
 /// Effects delivered by the production adapter to asynchronous services.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3199,7 +3653,6 @@ pub(crate) enum AdapterEffect {
         certificate: wire::QuorumCertificate,
     },
 }
-
 /// Closed output of one exact live `Persist -> Persisted` adapter cut.
 ///
 /// WAL-owned effects remain inseparable from their non-decodable replay seal;
@@ -3211,13 +3664,11 @@ pub(crate) enum AdapterEffect {
 struct SealedLiveWalPersistedContinuationBatch {
     items: Vec<SealedLiveWalPersistedContinuationItem>,
 }
-
 #[allow(dead_code, variant_size_differences, clippy::large_enum_variant)]
 enum SealedLiveWalPersistedContinuationItem {
     Ordinary { _effect: AdapterEffect },
     WalOwned(SealedLiveWalPersistedEffectV1),
 }
-
 #[cfg(test)]
 impl SealedLiveWalPersistedContinuationBatch {
     /// Compare the sole WAL-owned item without releasing any batch member.
@@ -3232,7 +3683,6 @@ impl SealedLiveWalPersistedContinuationBatch {
             && owned.next().is_none()
     }
 }
-
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 /// Record-checked linear cause for one exact post-fsync WAL continuation.
 pub(super) enum ExactLiveWalPersistedContinuationCause {
@@ -3253,7 +3703,6 @@ pub(super) enum ExactLiveWalPersistedContinuationCause {
         effect: AdapterEffect,
     },
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LiveWalOwnedStage {
     SignProposal,
@@ -3263,7 +3712,6 @@ enum LiveWalOwnedStage {
     Apply,
     EnterView,
 }
-
 fn live_wal_owned_adapter_effect(effect: &AdapterEffect) -> Option<LiveWalOwnedStage> {
     match effect {
         AdapterEffect::Sign {
@@ -3291,7 +3739,6 @@ fn live_wal_owned_adapter_effect(effect: &AdapterEffect) -> Option<LiveWalOwnedS
         | AdapterEffect::ReportInvalidCertifiedBody { .. } => None,
     }
 }
-
 /// Exact process-local pair of authenticated artifacts proving equivocation.
 ///
 /// The variants are deliberately closed over the three signed consensus
@@ -3307,7 +3754,6 @@ pub(crate) enum AdapterEquivocationEvidence {
     /// Two different high-QC claims signed for one timeout round.
     TimeoutVote(SealedEquivocationPair<wire::TimeoutVote>),
 }
-
 /// An authenticated same-class conflict whose constructor is sealed inside
 /// the adapter module.
 ///
@@ -3319,26 +3765,21 @@ pub(crate) struct SealedEquivocationPair<T> {
     first: T,
     second: T,
 }
-
 impl<T> SealedEquivocationPair<T> {
     fn new(first: T, second: T) -> Self {
         Self { first, second }
     }
 }
-
 impl AdapterEquivocationEvidence {
     fn proposal(first: wire::Proposal, second: wire::Proposal) -> Self {
         Self::Proposal(SealedEquivocationPair::new(first, second))
     }
-
     fn vote(first: wire::Vote, second: wire::Vote) -> Self {
         Self::Vote(SealedEquivocationPair::new(first, second))
     }
-
     fn timeout_vote(first: wire::TimeoutVote, second: wire::TimeoutVote) -> Self {
         Self::TimeoutVote(SealedEquivocationPair::new(first, second))
     }
-
     /// Return the conflicting message class derived from the pair variant.
     pub(crate) const fn kind(&self) -> reducer::EquivocationKind {
         match self {
@@ -3347,7 +3788,6 @@ impl AdapterEquivocationEvidence {
             Self::TimeoutVote(_) => reducer::EquivocationKind::Timeout,
         }
     }
-
     /// Return the offending validator index derived from the first artifact.
     pub(crate) const fn offender_index(&self) -> wire::ValidatorIndex {
         match self {
@@ -3356,7 +3796,6 @@ impl AdapterEquivocationEvidence {
             Self::TimeoutVote(pair) => pair.first.signer,
         }
     }
-
     /// Return the common conflict round derived from the first artifact.
     pub(crate) const fn round(&self) -> wire::ConsensusRound {
         match self {
@@ -3365,7 +3804,6 @@ impl AdapterEquivocationEvidence {
             Self::TimeoutVote(pair) => pair.first.round,
         }
     }
-
     /// Return the complete signed artifacts in observation order.
     pub(crate) fn signed_artifact_pair(&self) -> (Vec<u8>, Vec<u8>) {
         match self {
@@ -3374,7 +3812,6 @@ impl AdapterEquivocationEvidence {
             Self::TimeoutVote(pair) => (pair.first.encode(), pair.second.encode()),
         }
     }
-
     /// Return the unsigned conflicting statements in canonical pair order.
     pub(crate) fn canonical_unsigned_statement_pair(&self) -> (Vec<u8>, Vec<u8>) {
         let (mut first, mut second) = match self {
@@ -3396,7 +3833,6 @@ impl AdapterEquivocationEvidence {
         }
         (first, second)
     }
-
     /// Project the sealed authenticated pair into the canonical persisted wire form.
     pub(crate) fn to_wire(&self) -> wire::SumeragiV2Equivocation {
         let conflict = match self {
@@ -3415,7 +3851,6 @@ impl AdapterEquivocationEvidence {
         };
         super::evidence::canonicalize_v2_conflict(&conflict)
     }
-
     /// Recheck the sealed pair's structural contract against one frozen height
     /// context.
     ///
@@ -3469,19 +3904,16 @@ impl AdapterEquivocationEvidence {
             .then_some(())
             .ok_or_else(|| "authenticated equivocation artifacts do not form one conflict".into())
     }
-
     #[cfg(all(test, feature = "bls"))]
     /// Construct a proposal pair for sibling-module tests only.
     pub(crate) fn proposal_for_test(first: wire::Proposal, second: wire::Proposal) -> Self {
         Self::proposal(first, second)
     }
-
     #[cfg(test)]
     /// Construct a vote pair for sibling-module tests only.
     pub(crate) fn vote_for_test(first: wire::Vote, second: wire::Vote) -> Self {
         Self::vote(first, second)
     }
-
     #[cfg(all(test, feature = "bls"))]
     /// Construct a timeout-vote pair for sibling-module tests only.
     pub(crate) fn timeout_vote_for_test(
@@ -3490,7 +3922,6 @@ impl AdapterEquivocationEvidence {
     ) -> Self {
         Self::timeout_vote(first, second)
     }
-
     #[cfg(test)]
     /// Consume a vote pair in sibling-module tests only.
     pub(crate) fn into_vote_pair_for_test(self) -> Option<(wire::Vote, wire::Vote)> {
@@ -3499,7 +3930,6 @@ impl AdapterEquivocationEvidence {
         };
         Some((pair.first, pair.second))
     }
-
     #[cfg(test)]
     fn proposal_pair(&self) -> Option<(&wire::Proposal, &wire::Proposal)> {
         let Self::Proposal(pair) = self else {
@@ -3507,7 +3937,6 @@ impl AdapterEquivocationEvidence {
         };
         Some((&pair.first, &pair.second))
     }
-
     #[cfg(test)]
     fn vote_pair(&self) -> Option<(&wire::Vote, &wire::Vote)> {
         let Self::Vote(pair) = self else {
@@ -3516,7 +3945,6 @@ impl AdapterEquivocationEvidence {
         Some((&pair.first, &pair.second))
     }
 }
-
 /// Result of one serialized reducer input after all synchronous WAL work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdapterOutcome {
@@ -3525,7 +3953,6 @@ pub(crate) struct AdapterOutcome {
     deferred_admission_ordinal: Option<u128>,
     producer_handoff: Option<ProducerContinuationHandoffToken>,
 }
-
 /// Exact reducer fences which can make a lifecycle-owned completion return
 /// `Busy` without consuming that completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3534,7 +3961,6 @@ struct ReducerFenceProjection {
     awaiting_signature: Option<reducer::SignableMessage>,
     replay_complete: bool,
 }
-
 /// Borrow-bound generation snapshot for one direct completion blocked by the
 /// reducer's persistence or signature fence.
 ///
@@ -3548,7 +3974,6 @@ struct PreparedReducerFenceWait<'a> {
     context_id: wire::HeightContextId,
     generation: u64,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedReducerFenceWait<'_> {
     /// Return the authenticated height-context identity used to derive the
@@ -3556,14 +3981,12 @@ impl PreparedReducerFenceWait<'_> {
     const fn context_id(&self) -> wire::HeightContextId {
         self.context_id
     }
-
     /// Return the exact monotone reducer-fence generation observed by this
     /// blocked attempt.
     const fn generation(&self) -> u64 {
         self.generation
     }
 }
-
 /// Exact idempotent disposition of a direct certified-body completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectCertifiedBodyAvailableStutter {
@@ -3572,7 +3995,6 @@ enum DirectCertifiedBodyAvailableStutter {
     /// The exact body already advanced beyond the missing state.
     Duplicate,
 }
-
 /// Closed non-applied result of one direct body-completion preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectCertifiedBodyAvailableInactive {
@@ -3583,7 +4005,6 @@ enum DirectCertifiedBodyAvailableInactive {
     /// A conflicting Busy-deferred proposal still owns registry state.
     DeferredConflict,
 }
-
 /// Borrow-bound non-applied direct-completion classification.
 ///
 /// The future lifecycle transaction must settle the corresponding logical
@@ -3595,7 +4016,6 @@ struct PreparedDirectCertifiedBodyAvailableInactive<'a> {
     _adapter: &'a mut SumeragiV2Adapter,
     disposition: DirectCertifiedBodyAvailableInactive,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectCertifiedBodyAvailableInactive<'_> {
     /// Return the exact closed non-applied disposition.
@@ -3603,7 +4023,6 @@ impl PreparedDirectCertifiedBodyAvailableInactive<'_> {
         self.disposition
     }
 }
-
 /// Fully checked direct `BodyAvailable -> StoreBody` transition.
 ///
 /// Preparation executes the reducer transition only on cloned state and holds
@@ -3621,23 +4040,51 @@ struct PreparedDirectCertifiedBodyAvailable<'a> {
     store_effect: AdapterEffect,
     next_fence_generation: u64,
 }
-
+/// Borrow-bound direct adapter preview for recovered Decision Fetch settlement.
+///
+/// The body authority remains opaque beside the cloned reducer transition.
+/// Only the recovered registry transaction may inspect the derived Store
+/// effect and consume this token after LedgerV1 publication.
+#[must_use = "recovered Decision Store adapter preview has not been published"]
+pub(in crate::sumeragi) struct PreparedRecoveredDecisionFetchStoreAdapterV1<'a> {
+    preview: PreparedDirectCertifiedBodyAvailable<'a>,
+    body: super::v2_body_store::RecoveredDecisionFetchStoreBodyAuthorityV1,
+}
+impl PreparedRecoveredDecisionFetchStoreAdapterV1<'_> {
+    /// Borrow the reducer-derived Store effect only for fixed registry projection.
+    pub(in crate::sumeragi) const fn store_effect(&self) -> &AdapterEffect {
+        self.preview.store_effect()
+    }
+    /// Clone only the opaque body authority for the sealed successor projection.
+    pub(in crate::sumeragi) fn body_authority(
+        &self,
+    ) -> super::v2_body_store::RecoveredDecisionFetchStoreBodyAuthorityV1 {
+        self.body.clone()
+    }
+    /// Install the already-checked reducer transition after durable publication.
+    pub(in crate::sumeragi) fn commit_after_durable_settlement(self) {
+        let expected = self.preview.store_effect().clone();
+        let committed = self.preview.commit();
+        assert_eq!(committed, expected);
+        drop(self.body);
+    }
+}
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectCertifiedBodyAvailable<'_> {
     /// Borrow the single exact Store effect derived by the staged reducer.
     const fn store_effect(&self) -> &AdapterEffect {
         &self.store_effect
     }
-
     /// Install the already-checked reducer and registry state.
     ///
     /// This method performs only infallible in-memory moves and accounting. The
     /// future composite transaction must call it only after every fallible
     /// lifecycle/registry/service preflight succeeds and the selected ingress
     /// occurrence is committed under the output fail-stop guard.
-    // TODO: Keep this commit private until the composite transaction also owns
-    // a crash-recoverable ready-body source. A durable Store lifecycle without
-    // those exact bytes cannot be reconstructed after power loss.
+    // Recovered Decision Fetch settlement now reaches this commit only while
+    // its opaque body authority remains in the prepared registry successor.
+    // Cold open reconstructs the resulting dedicated Store carrier from the
+    // same fsynced body receipt and the payload-free WAL Fetch lineage.
     fn commit(self) -> AdapterEffect {
         let Self {
             adapter,
@@ -3660,7 +4107,6 @@ impl PreparedDirectCertifiedBodyAvailable<'_> {
         store_effect
     }
 }
-
 /// Read-only classification of one direct certified-body completion attempt.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3678,7 +4124,6 @@ enum DirectCertifiedBodyAvailablePreparation<'a> {
     /// direct completion executable.
     Inactive(PreparedDirectCertifiedBodyAvailableInactive<'a>),
 }
-
 /// Exact idempotent disposition of one direct durable-body completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectBodyStoredStutter {
@@ -3687,7 +4132,6 @@ enum DirectBodyStoredStutter {
     /// The exact body already advanced beyond the available state.
     Duplicate,
 }
-
 /// Closed non-applied result of one direct durable-body completion preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectBodyStoredInactive {
@@ -3696,7 +4140,6 @@ enum DirectBodyStoredInactive {
     /// The effect belongs to a stale reducer incarnation or view.
     Superseded(reducer::IgnoreReason),
 }
-
 /// Borrow-bound non-applied durable-body completion classification.
 ///
 /// Retaining the adapter borrow prevents a check-then-use race while the
@@ -3708,7 +4151,6 @@ struct PreparedDirectBodyStoredInactive<'a> {
     _adapter: &'a mut SumeragiV2Adapter,
     disposition: DirectBodyStoredInactive,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectBodyStoredInactive<'_> {
     /// Return the exact closed non-applied disposition.
@@ -3716,7 +4158,6 @@ impl PreparedDirectBodyStoredInactive<'_> {
         self.disposition
     }
 }
-
 /// Fully checked direct `BodyStored -> ValidateBody` transition.
 ///
 /// Preparation executes the reducer transition only on cloned state and holds
@@ -3734,14 +4175,12 @@ struct PreparedDirectBodyStored<'a> {
     validate_effect: AdapterEffect,
     next_fence_generation: u64,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectBodyStored<'_> {
     /// Borrow the single exact Validate effect derived by the staged reducer.
     const fn validate_effect(&self) -> &AdapterEffect {
         &self.validate_effect
     }
-
     /// Install the already-checked reducer and registry state.
     ///
     /// This method performs only infallible in-memory moves and accounting. It
@@ -3772,7 +4211,6 @@ impl PreparedDirectBodyStored<'_> {
         validate_effect
     }
 }
-
 /// Read-only classification of one direct durable-body completion attempt.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3785,7 +4223,6 @@ enum DirectBodyStoredPreparation<'a> {
     /// The exact attempt was an idempotent stutter or superseded incarnation.
     Inactive(PreparedDirectBodyStoredInactive<'a>),
 }
-
 /// Exact idempotent disposition of one direct failed-validation preview.
 #[derive(Debug, PartialEq, Eq)]
 enum DirectValidationFailedStutter {
@@ -3794,7 +4231,6 @@ enum DirectValidationFailedStutter {
     /// The exact body was already rejected or otherwise left the durable state.
     Duplicate,
 }
-
 /// Closed non-Busy ignored result of one direct failed-validation preview.
 #[derive(Debug, PartialEq, Eq)]
 enum DirectValidationFailedInactive {
@@ -3807,7 +4243,6 @@ enum DirectValidationFailedInactive {
     /// state change.
     Superseded(reducer::IgnoreReason),
 }
-
 /// Borrow-bound failed-validation preview blocked by a reducer fence.
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use = "a blocked direct rejection still owns staged validation authority"]
@@ -3817,20 +4252,17 @@ struct PreparedDirectValidationFailedBusy<'a> {
     context_id: wire::HeightContextId,
     generation: u64,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationFailedBusy<'_> {
     /// Return the authenticated context owning the sampled reducer fence.
     const fn context_id(&self) -> wire::HeightContextId {
         self.context_id
     }
-
     /// Return the exact non-reserved reducer-fence generation observed.
     const fn generation(&self) -> u64 {
         self.generation
     }
 }
-
 /// Borrow-bound non-Busy ignored failed-validation preview.
 ///
 /// Both staged authorities remain sealed even for a reducer stutter so an
@@ -3843,7 +4275,6 @@ struct PreparedDirectValidationFailedInactive<'a> {
     next_registry: WireRegistry,
     disposition: DirectValidationFailedInactive,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationFailedInactive<'_> {
     /// Borrow the exact closed ignored disposition.
@@ -3851,7 +4282,6 @@ impl PreparedDirectValidationFailedInactive<'_> {
         &self.disposition
     }
 }
-
 /// Borrow-bound applied rejection which emits no child effect.
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use = "an effect-free direct rejection still owns staged reducer authority"]
@@ -3862,7 +4292,6 @@ struct PreparedDirectValidationFailedNoEffect<'a> {
     event: reducer::Event,
     next_fence_generation: u64,
 }
-
 /// Borrow-bound applied rejection which emits one exact PrepareQC report.
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use = "a direct rejection report still owns staged reducer authority"]
@@ -3875,7 +4304,6 @@ struct PreparedDirectValidationFailedReport<'a> {
     report_effect: AdapterEffect,
     next_fence_generation: u64,
 }
-
 /// Unforgeable move-only proof that an exact invalid-body report names the PrepareQC
 /// retained by the adapter's post-rejection registry clone.
 ///
@@ -3889,14 +4317,12 @@ struct PreparedDirectValidationFailedReport<'a> {
 pub(in crate::sumeragi) struct RegisteredPrepareInvalidBodyReportCapability {
     report_effect: AdapterEffect,
 }
-
 impl RegisteredPrepareInvalidBodyReportCapability {
     /// Return whether this move-only proof names the exact retained report.
     pub(in crate::sumeragi) fn exactly_matches_report(&self, effect: &AdapterEffect) -> bool {
         &self.report_effect == effect
     }
 }
-
 /// Opaque proof that one staged `LockAndCommit` record retained the exact
 /// registered Prepare certificate promoted by its unsigned Commit vote.
 ///
@@ -3909,7 +4335,6 @@ pub(in crate::sumeragi) struct RegisteredPrepareValidateSignCapability {
     prepare: wire::QuorumCertificate,
     commit_effect: AdapterEffect,
 }
-
 impl RegisteredPrepareValidateSignCapability {
     fn from_staged_lock_and_commit(
         record: &reducer::WalRecord,
@@ -3951,7 +4376,6 @@ impl RegisteredPrepareValidateSignCapability {
             commit_effect: commit_effect.clone(),
         })
     }
-
     /// Return whether this unforgeable registered carrier authorizes the exact
     /// ordinary Validate predecessor and unsigned Commit successor.
     pub(in crate::sumeragi) fn authorizes_ordinary_validate_commit(
@@ -3986,14 +4410,12 @@ impl RegisteredPrepareValidateSignCapability {
             && self.prepare.execution_commitment == vote.execution_commitment
     }
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationFailedReport<'_> {
     /// Borrow the exact certified-body rejection report.
     const fn report_effect(&self) -> &AdapterEffect {
         &self.report_effect
     }
-
     fn registered_prepare_report_capability(
         &self,
     ) -> Option<RegisteredPrepareInvalidBodyReportCapability> {
@@ -4028,7 +4450,6 @@ impl PreparedDirectValidationFailedReport<'_> {
         })
     }
 }
-
 /// Closed classification of one direct deterministic validation rejection.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4043,7 +4464,6 @@ enum DirectValidationFailedPreparation<'a> {
     /// Rejection applied and emitted one exact invalid-certified-body report.
     Report(PreparedDirectValidationFailedReport<'a>),
 }
-
 /// Exact idempotent disposition of one direct successful-validation preview.
 #[derive(Debug, PartialEq, Eq)]
 enum DirectValidationSucceededStutter {
@@ -4052,7 +4472,6 @@ enum DirectValidationSucceededStutter {
     /// The exact body was already validated or otherwise left the durable state.
     Duplicate,
 }
-
 /// Closed non-Busy ignored result of one direct successful-validation preview.
 #[derive(Debug, PartialEq, Eq)]
 enum DirectValidationSucceededInactive {
@@ -4066,7 +4485,6 @@ enum DirectValidationSucceededInactive {
     /// stutter.
     Superseded(reducer::IgnoreReason),
 }
-
 /// Borrow-bound successful-validation preview blocked by a reducer fence.
 ///
 /// The staged registry retains the independently durable execution commitment
@@ -4080,20 +4498,17 @@ struct PreparedDirectValidationSucceededBusy<'a> {
     context_id: wire::HeightContextId,
     generation: u64,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationSucceededBusy<'_> {
     /// Return the authenticated context owning the sampled reducer fence.
     const fn context_id(&self) -> wire::HeightContextId {
         self.context_id
     }
-
     /// Return the exact non-reserved reducer-fence generation observed.
     const fn generation(&self) -> u64 {
         self.generation
     }
 }
-
 /// Borrow-bound non-Busy ignored successful-validation preview.
 ///
 /// Both staged authorities are retained because an ignored reducer outcome can
@@ -4107,7 +4522,6 @@ struct PreparedDirectValidationSucceededInactive<'a> {
     next_registry: WireRegistry,
     disposition: DirectValidationSucceededInactive,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationSucceededInactive<'_> {
     /// Borrow the exact closed ignored disposition.
@@ -4115,7 +4529,6 @@ impl PreparedDirectValidationSucceededInactive<'_> {
         &self.disposition
     }
 }
-
 /// Borrow-bound applied validation which emits no child effect.
 #[allow(dead_code)]
 #[must_use = "an effect-free direct validation still owns staged reducer authority"]
@@ -4126,9 +4539,8 @@ struct PreparedDirectValidationSucceededNoEffect<'a> {
     event: reducer::Event,
     next_fence_generation: u64,
 }
-
 /// Borrow-bound applied validation which emits one exact decision application.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 #[must_use = "a direct validation Apply result still owns staged reducer authority"]
 struct PreparedDirectValidationSucceededApply<'a> {
     _adapter: &'a mut SumeragiV2Adapter,
@@ -4139,14 +4551,9 @@ struct PreparedDirectValidationSucceededApply<'a> {
     apply_effect: AdapterEffect,
     next_fence_generation: u64,
 }
-
 /// Opaque staged adapter state for the fixed recovered Decision body fast-forward.
-///
-/// The adapter already contains the staged BodyAvailable, BodyStored, and
-/// ValidationCompleted reducer states. Intermediate Store/Validate effects
-/// and all predecessor-derived pending bindings remain private. The same-store
-/// body module wraps this value with the original Fetch projection, body cut,
-/// and replay lineage before it can leave the preview boundary.
+/// It keeps intermediate effects and bindings private until the body module
+/// rejoins the original Fetch projection, body cut, and replay lineage.
 #[must_use = "staged recovered Decision adapter state must enter its body-owned composite"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyStagedAdapterV1 {
     adapter: SumeragiV2Adapter,
@@ -4155,13 +4562,9 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyStagedAdapterV1 {
     apply_effect: AdapterEffect,
     pending: RecoveredDecisionApplyPendingLineageV1,
 }
-
 /// Closed staged adapter plus exact recovered-Decision logical lineage.
-///
-/// The authenticated Fetch projection remains attached to the derived body
-/// children. Ledger and registry code receive only fixed comparison oracles;
-/// adapter state and concrete authority separate only inside the final
-/// publication transaction.
+/// The authenticated Fetch stays attached; consumers receive only fixed
+/// comparison oracles until the final publication transaction.
 #[must_use = "recovered Decision storage projection must enter exact publication"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyStagedStorageV1 {
     adapter: SumeragiV2Adapter,
@@ -4171,12 +4574,8 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyStagedStorageV1 {
     apply_pending: PendingRuntimeEffectBinding,
     validated_receipt: ValidatedBodyReceipt,
 }
-
 /// Dedicated closed registry carrier for one recovered Decision Apply.
-///
-/// The original WAL Fetch and the complete body-backed logical lineage remain
-/// attached to the final effect binding. Generic lifecycle work cannot obtain
-/// an effect/pending pair from this type.
+/// It keeps the original WAL Fetch and body lineage inseparable from Apply.
 #[must_use = "a recovered Decision Apply carrier must remain in exact startup"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyRegistryCarrierV1 {
     context: LifecycleContext,
@@ -4186,12 +4585,8 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyRegistryCarrierV1 {
     apply_pending: PendingRuntimeEffectBinding,
     validated_receipt: ValidatedBodyReceipt,
 }
-
 /// Exact recovered Apply completion projected by the installed registry carrier.
-///
-/// The worker's finality material remains bound to the original Apply tag and
-/// dispatch key. Only the adapter's fixed completion preview can consume this
-/// authority; no raw effect, pending binding, or runtime owner is exposed.
+/// Finality remains bound to the exact Apply tag and dispatch key.
 #[must_use = "recovered Apply completion authority must enter the adapter preview"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterCompletionAuthorityV1 {
     tag: reducer::EventTag,
@@ -4200,7 +4595,1776 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterCompletionAuthorityV
     receipt: KuraV2CommitReceipt,
     artifact: wire::finality::V2FinalityArtifact,
 }
+/// Adapter-private one-shot permit for unpacking a guarded recovered Sign result.
+///
+/// The worker owns the only constructor for the guarded material and this
+/// module owns the only constructor for the permit. Consequently no sibling
+/// can combine caller-supplied request/signature bytes into the reducer preview.
+pub(in crate::sumeragi) struct RecoveredLifecycleSignAdapterCompletionPermitV1 {
+    _linearity: RecoveredLifecycleSignAdapterCompletionPermitLinearityV1,
+}
+struct RecoveredLifecycleSignAdapterCompletionPermitLinearityV1;
+impl Drop for RecoveredLifecycleSignAdapterCompletionPermitLinearityV1 {
+    fn drop(&mut self) {}
+}
+impl RecoveredLifecycleSignAdapterCompletionPermitV1 {
+    fn new() -> Self {
+        Self {
+            _linearity: RecoveredLifecycleSignAdapterCompletionPermitLinearityV1,
+        }
+    }
+}
+/// Adapter-private one-shot permit for sealing a follow-on recovered Vote Sign.
+///
+/// Replay evidence is structurally comparable, but only the adapter can mint
+/// this permit after reproducing the exact `Signed` reducer transition and
+/// authenticating the WAL frontier which owns the successor.
+pub(in crate::sumeragi) struct RecoveredLifecycleNextWalVoteSealPermitV1 {
+    _linearity: RecoveredLifecycleNextWalVoteSealPermitLinearityV1,
+}
+struct RecoveredLifecycleNextWalVoteSealPermitLinearityV1;
+impl Drop for RecoveredLifecycleNextWalVoteSealPermitLinearityV1 {
+    fn drop(&mut self) {}
+}
+impl RecoveredLifecycleNextWalVoteSealPermitV1 {
+    fn new() -> Self {
+        Self {
+            _linearity: RecoveredLifecycleNextWalVoteSealPermitLinearityV1,
+        }
+    }
+}
+/// Opaque body lookup derived from the reducer's exact follow-on Vote Sign.
+///
+/// The lookup carries only the immutable Vote/body coordinates and the signed
+/// Proposal manifest hash, when the parent Broadcast is a Proposal. It has no
+/// receipt or coordinate accessors. Only the production service/executor join
+/// or the cold body-store-private join may consume it to select one exact
+/// validated body-store owner.
+#[must_use = "a recovered next-Vote body lookup must enter the exact production service"]
+pub(in crate::sumeragi) struct RecoveredLifecycleNextVoteBodyLookupV1 {
+    round: wire::ConsensusRound,
+    proposal_round: wire::ConsensusRound,
+    subject: wire::BlockSubject,
+    execution_commitment: wire::ExecutionCommitment,
+    expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+}
+impl RecoveredLifecycleNextVoteBodyLookupV1 {
+    fn from_adapter_preview(
+        next_sign: &AdapterEffect,
+        expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+    ) -> Option<Self> {
+        let AdapterEffect::Sign {
+            request: SignRequest::Vote(vote),
+            ..
+        } = next_sign
+        else {
+            return None;
+        };
+        if !vote.signature.is_empty()
+            || vote.round.context_id != vote.proposal_round.context_id
+            || vote.round.height != vote.proposal_round.height
+            || vote.execution_commitment.validate().is_err()
+        {
+            return None;
+        }
+        Some(Self {
+            round: vote.round,
+            proposal_round: vote.proposal_round,
+            subject: vote.subject,
+            execution_commitment: vote.execution_commitment,
+            expected_proposal_manifest_hash,
+        })
+    }
+    /// Compare the lookup with one immutable height/service owner.
+    pub(in crate::sumeragi) fn matches_height_context(
+        &self,
+        context: &wire::HeightContext,
+    ) -> bool {
+        self.round.context_id == context.id()
+            && self.round.height == context.height
+            && self.proposal_round.context_id == context.id()
+            && self.proposal_round.height == context.height
+    }
+    /// Compare one executor-retained validated receipt without exposing its key.
+    pub(in crate::sumeragi) fn matches_validated_body(
+        &self,
+        validated: &ValidatedBodyReceipt,
+    ) -> bool {
+        let durable = validated.durable();
+        durable.context_id() == self.round.context_id
+            && durable.round() == self.proposal_round
+            && durable.subject() == self.subject
+            && validated.execution_commitment() == self.execution_commitment
+            && self
+                .expected_proposal_manifest_hash
+                .is_none_or(|expected| durable.manifest_hash() == expected)
+    }
+    /// Compare the recovered manifest and durable catalog entry as one owner.
+    pub(in crate::sumeragi) fn matches_recovered_body(
+        &self,
+        manifest: &wire::PayloadManifest,
+        durable: &DurableBodyReceipt,
+    ) -> bool {
+        manifest.round == self.proposal_round
+            && manifest.subject == self.subject
+            && durable.context_id() == self.round.context_id
+            && durable.round() == self.proposal_round
+            && durable.subject() == self.subject
+            && durable.manifest_hash() == HashOf::new(manifest)
+            && self
+                .expected_proposal_manifest_hash
+                .is_none_or(|expected| HashOf::new(manifest) == expected)
+    }
+    fn matches_adapter_successor(
+        &self,
+        next_sign: &AdapterEffect,
+        expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+    ) -> bool {
+        let AdapterEffect::Sign {
+            request: SignRequest::Vote(vote),
+            ..
+        } = next_sign
+        else {
+            return false;
+        };
+        vote.signature.is_empty()
+            && vote.round == self.round
+            && vote.proposal_round == self.proposal_round
+            && vote.subject == self.subject
+            && vote.execution_commitment == self.execution_commitment
+            && expected_proposal_manifest_hash == self.expected_proposal_manifest_hash
+    }
+    #[cfg(test)]
+    /// Build one inert lookup from a test-only unsigned Vote projection.
+    pub(in crate::sumeragi) fn for_test(
+        vote: &wire::Vote,
+        expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+    ) -> Option<Self> {
+        Self::from_adapter_preview(
+            &AdapterEffect::Sign {
+                tag: reducer::EventTag::new(
+                    vote.round.height,
+                    vote.round.view,
+                    reducer::Generation::new(vote.round.height),
+                ),
+                request: SignRequest::Vote(vote.clone()),
+            },
+            expected_proposal_manifest_hash,
+        )
+    }
+}
+/// Adapter-private permit for consuming one executor-authenticated body owner.
+pub(in crate::sumeragi) struct RecoveredLifecycleNextVoteBodyConsumePermitV1 {
+    _linearity: RecoveredLifecycleNextVoteBodyConsumePermitLinearityV1,
+}
+struct RecoveredLifecycleNextVoteBodyConsumePermitLinearityV1;
+impl Drop for RecoveredLifecycleNextVoteBodyConsumePermitLinearityV1 {
+    fn drop(&mut self) {}
+}
+impl RecoveredLifecycleNextVoteBodyConsumePermitV1 {
+    fn new() -> Self {
+        Self {
+            _linearity: RecoveredLifecycleNextVoteBodyConsumePermitLinearityV1,
+        }
+    }
+}
+/// Move-only exact validated-body owner authenticated by a production owner.
+///
+/// Construction requires either the executor-private live permit or the body
+/// store's cold-recovery permit after the exact validated, durable, and
+/// recovered manifest catalogs have rejoined one store instance. The adapter
+/// can consume this value only while rejoining the same next Sign and signed
+/// Proposal manifest; no raw receipt or parts API is exposed.
+#[must_use = "an authenticated next-Vote body owner must enter the adapter preview"]
+pub(in crate::sumeragi) struct RecoveredLifecycleNextVoteBodyAuthorityV1 {
+    lookup: RecoveredLifecycleNextVoteBodyLookupV1,
+    validated: ValidatedBodyReceipt,
+    body_store_identity: V2BodyStoreInstanceIdentity,
+}
+impl RecoveredLifecycleNextVoteBodyAuthorityV1 {
+    /// Mint only after the exact production executor catalog join succeeds.
+    pub(in crate::sumeragi) fn from_exact_executor(
+        _permit: super::v2_effects::RecoveredLifecycleNextVoteBodyAuthorityMintPermitV1,
+        lookup: RecoveredLifecycleNextVoteBodyLookupV1,
+        validated: ValidatedBodyReceipt,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Option<Self> {
+        lookup.matches_validated_body(&validated).then_some(Self {
+            lookup,
+            validated,
+            body_store_identity,
+        })
+    }
+    /// Mint only after the cold body store rejoined its exact recovered catalogs.
+    ///
+    /// The non-clone permit is constructible only inside the body-store module;
+    /// callers cannot promote a receipt or a comparison-only lookup directly.
+    pub(in crate::sumeragi) fn from_exact_revalidated_body_store(
+        _permit: RecoveredLifecycleNextVoteBodyColdAuthorityMintPermitV1,
+        lookup: RecoveredLifecycleNextVoteBodyLookupV1,
+        validated: ValidatedBodyReceipt,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Option<Self> {
+        lookup.matches_validated_body(&validated).then_some(Self {
+            lookup,
+            validated,
+            body_store_identity,
+        })
+    }
+    fn consume_for_adapter(
+        self,
+        _permit: RecoveredLifecycleNextVoteBodyConsumePermitV1,
+        next_sign: &AdapterEffect,
+        expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+        expected_body_store_identity: &V2BodyStoreInstanceIdentity,
+    ) -> Result<ValidatedBodyReceipt, AdapterError> {
+        let Self {
+            lookup,
+            validated,
+            body_store_identity,
+        } = self;
+        if !body_store_identity.same_instance(expected_body_store_identity)
+            || !lookup.matches_adapter_successor(next_sign, expected_proposal_manifest_hash)
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        Ok(validated)
+    }
+    #[cfg(test)]
+    fn for_test(
+        lookup: RecoveredLifecycleNextVoteBodyLookupV1,
+        validated: ValidatedBodyReceipt,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Option<Self> {
+        lookup.matches_validated_body(&validated).then_some(Self {
+            lookup,
+            validated,
+            body_store_identity,
+        })
+    }
+    /// Compare the retained receipt/store owner without exposing either part.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn exactly_matches_for_test(
+        &self,
+        validated: &ValidatedBodyReceipt,
+        body_store_identity: &V2BodyStoreInstanceIdentity,
+    ) -> bool {
+        self.validated == *validated && self.body_store_identity.same_instance(body_store_identity)
+    }
+}
+/// Closed reducer successor shape produced by one exact recovered signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) enum RecoveredLifecycleSignAdapterSuccessorShapeV1 {
+    /// The signed message emitted only its mandatory Broadcast.
+    Broadcast,
+    /// The Broadcast was followed by one already-WAL-authorized Sign.
+    BroadcastAndSign,
+    /// A signed local Proposal emitted Broadcast plus a new Prepare-intent WAL write.
+    ProposalPrepareWal,
+}
 
+/// Closed structural family used to choose one recovered Sign settler.
+///
+/// This is a selection-only oracle over the publication-inert adapter preview.
+/// In particular, it does not claim that the follow-on Vote has rejoined its
+/// body-store, output, WAL, or registry authorities; the chosen settler must
+/// still authenticate those affine owners before publication.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) enum RecoveredLifecycleSignAdapterSettlementFamilyV1 {
+    /// The signed message emitted only its mandatory Broadcast.
+    Broadcast,
+    /// A local Proposal must first append its exact Prepare-intent WAL record.
+    ProposalPrepareWal,
+    /// A signed Prepare Vote emitted Broadcast followed by Commit Sign.
+    VoteBroadcastAndSign,
+    /// A WAL-ahead signed Proposal emitted Broadcast followed by Prepare Sign.
+    ProposalBroadcastAndSign,
+}
+/// Adapter-authenticated authority for projecting one recovered Broadcast child.
+///
+/// Unlike the output projection, this value retains the adapter effect in its
+/// lifecycle form so the original WAL carrier can derive the exact pending
+/// binding and durable replay admission. Only the WAL-recovery module can
+/// unpack it, and only after the adapter has cryptographically verified the
+/// worker signature and reproduced the reducer's mandatory Broadcast.
+#[must_use = "authenticated recovered Broadcast must rejoin its WAL carrier"]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignBroadcastProjectionAuthorityV1 {
+    dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+    broadcast: AdapterEffect,
+}
+/// Adapter-authenticated signed Proposal plus its exact canonical payload.
+///
+/// The worker-restored payload cannot be exposed independently from the
+/// cryptographically checked Proposal.  The production output service consumes
+/// this move-only value to prepare the control and chunk fanouts under one
+/// exact-output corridor lock; no message, payload, or parts accessor exists.
+#[must_use = "recovered Proposal output must enter its atomic exact-output corridor"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct RecoveredLifecycleProposalExactOutputAuthorityV1 {
+    dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+    tag: reducer::EventTag,
+    proposal: wire::ConsensusMessageV2,
+    payload: super::v2_chunks::EncodedV2Payload,
+    body_store_identity: V2BodyStoreInstanceIdentity,
+    output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl RecoveredLifecycleProposalExactOutputAuthorityV1 {
+    fn validated(
+        context: &wire::HeightContext,
+        dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        tag: reducer::EventTag,
+        proposal: wire::ConsensusMessageV2,
+        payload: super::v2_chunks::EncodedV2Payload,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Option<Self> {
+        let wire::ConsensusMessageV2Payload::Proposal(signed) = &proposal.payload else {
+            return None;
+        };
+        (dispatch_key.matches_height_context(context)
+            && signed.round.context_id == context.id()
+            && signed.round.height == context.height
+            && tag.height() == signed.round.height
+            && tag.view() == signed.round.view
+            && !signed.signature.is_empty()
+            && payload.manifest() == &signed.manifest)
+            .then_some(Self {
+                dispatch_key,
+                tag,
+                proposal,
+                payload,
+                body_store_identity,
+                output_guard,
+            })
+    }
+    /// Consume only through the production service's private permit.
+    pub(in crate::sumeragi) fn consume_for_service(
+        self,
+        _permit: super::v2_worker::RecoveredLifecycleProposalExactOutputPermitV1,
+    ) -> (
+        super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        reducer::EventTag,
+        wire::ConsensusMessageV2,
+        super::v2_chunks::EncodedV2Payload,
+        V2BodyStoreInstanceIdentity,
+        Arc<super::output_guard::ConsensusOutputGuard>,
+    ) {
+        (
+            self.dispatch_key,
+            self.tag,
+            self.proposal,
+            self.payload,
+            self.body_store_identity,
+            self.output_guard,
+        )
+    }
+    /// Reconstitute the same opaque authority after a capacity-only retry cut.
+    ///
+    /// Only the service-private permit can invoke this path. The immutable
+    /// context, tag, signed Proposal, and manifest join are all rechecked, so
+    /// the service cannot turn unpacked bytes into a different authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::sumeragi) fn from_service_retry(
+        _permit: super::v2_worker::RecoveredLifecycleProposalExactOutputPermitV1,
+        context: &wire::HeightContext,
+        dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        tag: reducer::EventTag,
+        proposal: wire::ConsensusMessageV2,
+        payload: super::v2_chunks::EncodedV2Payload,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Option<Self> {
+        Self::validated(
+            context,
+            dispatch_key,
+            tag,
+            proposal,
+            payload,
+            body_store_identity,
+            output_guard,
+        )
+    }
+    /// Build one exact authority for focused output-corridor behavior tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn for_test(
+        context: &wire::HeightContext,
+        dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        tag: reducer::EventTag,
+        proposal: wire::ConsensusMessageV2,
+        payload: super::v2_chunks::EncodedV2Payload,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Option<Self> {
+        Self::validated(
+            context,
+            dispatch_key,
+            tag,
+            proposal,
+            payload,
+            body_store_identity,
+            output_guard,
+        )
+    }
+}
+/// Adapter-authenticated combined successor of one recovered signature.
+///
+/// The mandatory signed Broadcast remains paired with the reducer's exact
+/// follow-on Vote Sign. The latter is already sealed to its latest matching
+/// authenticated WAL frame and exact validated body receipt. Only WAL recovery
+/// can unpack this value, and no independent Broadcast or Sign accessor exists.
+#[must_use = "combined recovered Broadcast and Sign authority must remain inseparable"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignBroadcastAndSignAuthorityV1 {
+    dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+    broadcast: AdapterEffect,
+    next_sign: RecoveredLifecycleNextWalVoteSealV1,
+}
+/// WAL- and Ledger-authenticated input for replaying one fsynced `Signed` event.
+///
+/// This authority is intentionally narrower than a worker completion: it has
+/// no dispatch key, output ownership, or acknowledgement. The recovered WAL
+/// parent is the sole mint, after the signed child has rejoined the exact
+/// durable continuation and verified-height roster. Proposal is excluded
+/// because its reducer successor also requires body chunks and a Prepare WAL.
+#[must_use = "cold signed Broadcast authority must advance its exact adapter startup"]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignColdAdapterAuthorityV1 {
+    tag: reducer::EventTag,
+    request: SignRequest,
+    signature: Vec<u8>,
+    broadcast: AdapterEffect,
+}
+/// Comparison-only authority for advancing a cold adapter to the next Sign.
+///
+/// The complete executable Broadcast-and-Sign projection remains owned by WAL
+/// recovery. This token carries only cloned semantic witnesses and cannot
+/// install registry work or expose either effect to callers.
+#[must_use = "cold Broadcast-and-Sign authority must advance the exact adapter startup"]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignBroadcastAndSignColdAdapterAuthorityV1 {
+    broadcast: AdapterEffect,
+    next_sign: AdapterEffect,
+}
+/// WAL-authenticated historical signature input for a cold two-child preview.
+///
+/// This authority has no dispatch key or worker completion. WAL recovery is
+/// the sole mint: its private permit binds the unsigned request to the exact
+/// signed Proposal or Prepare-vote Broadcast already reconstructed from the
+/// durable parent. The cold adapter consumes it without publishing either
+/// reducer child.
+#[must_use = "a cold signed-Broadcast preview authority must enter the adapter"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignedBroadcastColdPreviewAuthorityV1 {
+    tag: reducer::EventTag,
+    request: SignRequest,
+    signature: Vec<u8>,
+    broadcast: AdapterEffect,
+}
+/// Unpublished cold replay of one historical signature's two exact children.
+///
+/// The original adapter startup remains unmodified and owned by this value.
+/// The next Vote Sign can only project an opaque body lookup through the body
+/// store's private permit, and the lookup is affine even when body
+/// authentication fails. Dropping this preview publishes no effect, WAL,
+/// registry, status, or output mutation.
+#[must_use = "a cold Broadcast-and-Sign preview must authenticate its next body"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct PreparedRecoveredLifecycleSignedBroadcastAndSignColdPreviewV1 {
+    startup: ProductionLifecycleAdapterStartupV1,
+    broadcast: AdapterEffect,
+    next_sign: AdapterEffect,
+    expected_proposal_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+    body_store_identity: Option<V2BodyStoreInstanceIdentity>,
+    cold_proposal_output: Option<RecoveredLifecycleColdProposalOutputV1>,
+    body_lookup_minted: bool,
+}
+/// Canonical Proposal payload retained for cold exact-output reconstruction.
+///
+/// The value is minted only while the next Vote rejoins the same revalidated
+/// body-store instance. It exposes neither chunks nor process identity; the
+/// launched output service may consume it only through its private permit.
+#[derive(Clone)]
+#[must_use = "cold recovered Proposal output must remain with its durable Broadcast"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct RecoveredLifecycleColdProposalOutputV1 {
+    payload: super::v2_chunks::EncodedV2Payload,
+    body_store_identity: V2BodyStoreInstanceIdentity,
+}
+/// Cold adapter/body seal awaiting the frame-bound WAL/Ledger join.
+///
+/// The adapter startup is still at the historical pre-signature state. The
+/// Broadcast and follow-on Vote Sign remain inseparable, with the latter
+/// sealed to its exact WAL frame and semantically revalidated body. Only WAL
+/// recovery can unpack this value; there is no general parts API.
+#[must_use = "a cold Broadcast-and-Sign seal must enter WAL/Ledger recovery"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct RecoveredLifecycleSignedBroadcastAndSignColdSealV1 {
+    startup: ProductionLifecycleAdapterStartupV1,
+    broadcast: AdapterEffect,
+    next_sign: RecoveredLifecycleNextWalVoteSealV1,
+    cold_proposal_output: Option<RecoveredLifecycleColdProposalOutputV1>,
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl RecoveredLifecycleSignedBroadcastColdPreviewAuthorityV1 {
+    /// Seal one exact historical Proposal or Prepare-vote signature.
+    ///
+    /// The permit is constructible only by WAL recovery. Cryptographic and
+    /// reducer-state verification is deliberately repeated by the consuming
+    /// cold adapter preview.
+    pub(in crate::sumeragi) fn from_recovered_wal(
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+        tag: reducer::EventTag,
+        request: SignRequest,
+        broadcast: AdapterEffect,
+    ) -> Option<Self> {
+        let AdapterEffect::Broadcast(message) = &broadcast else {
+            return None;
+        };
+        let signature = match (&request, &message.payload) {
+            (
+                SignRequest::Proposal(unsigned),
+                wire::ConsensusMessageV2Payload::Proposal(signed),
+            ) => {
+                let mut expected = unsigned.clone();
+                if !expected.signature.is_empty()
+                    || signed.signature.is_empty()
+                    || tag.height() != unsigned.round.height
+                    || tag.view() != unsigned.round.view
+                {
+                    return None;
+                }
+                expected.signature.clone_from(&signed.signature);
+                (expected == *signed).then(|| signed.signature.clone())?
+            }
+            (SignRequest::Vote(unsigned), wire::ConsensusMessageV2Payload::Vote(signed)) => {
+                let mut expected = unsigned.clone();
+                if unsigned.phase != wire::GlobalPhase::Prepare
+                    || !expected.signature.is_empty()
+                    || signed.signature.is_empty()
+                    || tag.height() != unsigned.round.height
+                    || tag.view() != unsigned.round.view
+                {
+                    return None;
+                }
+                expected.signature.clone_from(&signed.signature);
+                (expected == *signed).then(|| signed.signature.clone())?
+            }
+            (SignRequest::TimeoutVote(_), _)
+            | (SignRequest::Proposal(_) | SignRequest::Vote(_), _) => return None,
+        };
+        Some(Self {
+            tag,
+            request,
+            signature,
+            broadcast,
+        })
+    }
+}
+impl RecoveredLifecycleSignBroadcastAndSignColdAdapterAuthorityV1 {
+    /// Seal the exact two-child relation under WAL recovery's private permit.
+    pub(in crate::sumeragi) fn from_recovered_wal(
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+        broadcast: AdapterEffect,
+        next_sign: AdapterEffect,
+    ) -> Option<Self> {
+        let AdapterEffect::Broadcast(message) = &broadcast else {
+            return None;
+        };
+        let AdapterEffect::Sign {
+            tag,
+            request: SignRequest::Vote(next_vote),
+        } = &next_sign
+        else {
+            return None;
+        };
+        let next_vote_tag_is_exact = match next_vote.phase {
+            wire::GlobalPhase::Prepare => tag.view() == next_vote.round.view,
+            wire::GlobalPhase::Commit => tag.view() >= next_vote.round.view,
+        };
+        if !next_vote.signature.is_empty()
+            || tag.height() != next_vote.round.height
+            || !next_vote_tag_is_exact
+        {
+            return None;
+        }
+        let relation_is_exact = match &message.payload {
+            wire::ConsensusMessageV2Payload::Proposal(proposal) => {
+                !proposal.signature.is_empty()
+                    && next_vote.phase == wire::GlobalPhase::Prepare
+                    && next_vote.round == proposal.round
+                    && next_vote.proposal_round == proposal.round
+                    && next_vote.subject == proposal.subject
+                    && next_vote.signer == proposal.proposer
+            }
+            wire::ConsensusMessageV2Payload::Vote(vote) => {
+                !vote.signature.is_empty()
+                    && vote.phase == wire::GlobalPhase::Prepare
+                    && next_vote.phase == wire::GlobalPhase::Commit
+                    && next_vote.round == vote.round
+                    && next_vote.proposal_round == vote.proposal_round
+                    && next_vote.subject == vote.subject
+                    && next_vote.execution_commitment == vote.execution_commitment
+                    && next_vote.signer == vote.signer
+            }
+            wire::ConsensusMessageV2Payload::TimeoutVote(_)
+            | wire::ConsensusMessageV2Payload::QuorumCertificate(_)
+            | wire::ConsensusMessageV2Payload::TimeoutCertificate(_)
+            | wire::ConsensusMessageV2Payload::PayloadManifest(_)
+            | wire::ConsensusMessageV2Payload::PayloadChunk(_)
+            | wire::ConsensusMessageV2Payload::CertifiedBodyRequest(_)
+            | wire::ConsensusMessageV2Payload::CertifiedBodyResponse(_)
+            | wire::ConsensusMessageV2Payload::CommitCertificateRequest(_)
+            | wire::ConsensusMessageV2Payload::CommitCertificateResponse(_)
+            | wire::ConsensusMessageV2Payload::VrfCommit(_)
+            | wire::ConsensusMessageV2Payload::VrfReveal(_) => false,
+        };
+        relation_is_exact.then_some(Self {
+            broadcast,
+            next_sign,
+        })
+    }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl RecoveredLifecycleColdProposalOutputV1 {
+    /// Build canonical output for focused service routing tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn for_test(
+        payload: super::v2_chunks::EncodedV2Payload,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Self {
+        Self {
+            payload,
+            body_store_identity,
+        }
+    }
+    /// Compare two sealed payload owners without exposing either constituent.
+    pub(in crate::sumeragi) fn exactly_matches(&self, other: &Self) -> bool {
+        self.payload == other.payload
+            && self
+                .body_store_identity
+                .same_instance(&other.body_store_identity)
+    }
+    /// Compare the retained payload with one exact signed Proposal Broadcast.
+    pub(in crate::sumeragi) fn matches_broadcast(&self, broadcast: &AdapterEffect) -> bool {
+        let AdapterEffect::Broadcast(wire::ConsensusMessageV2 {
+            payload: wire::ConsensusMessageV2Payload::Proposal(proposal),
+            ..
+        }) = broadcast
+        else {
+            return false;
+        };
+        self.payload.manifest() == &proposal.manifest
+    }
+    /// Release canonical output only to the production service's private permit.
+    pub(in crate::sumeragi) fn consume_for_service(
+        self,
+        _permit: super::v2_worker::RecoveredLifecycleProposalExactOutputPermitV1,
+    ) -> (
+        super::v2_chunks::EncodedV2Payload,
+        V2BodyStoreInstanceIdentity,
+    ) {
+        (self.payload, self.body_store_identity)
+    }
+}
+impl RecoveredLifecycleSignColdAdapterAuthorityV1 {
+    /// Seal one exact Vote/Timeout signature under the WAL module's permit.
+    pub(in crate::sumeragi) fn from_recovered_wal(
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+        tag: reducer::EventTag,
+        request: SignRequest,
+        broadcast: AdapterEffect,
+    ) -> Option<Self> {
+        let AdapterEffect::Broadcast(message) = &broadcast else {
+            return None;
+        };
+        let signature = match (&request, &message.payload) {
+            (SignRequest::Vote(unsigned), wire::ConsensusMessageV2Payload::Vote(signed)) => {
+                let mut expected = unsigned.clone();
+                if !expected.signature.is_empty() || signed.signature.is_empty() {
+                    return None;
+                }
+                expected.signature.clone_from(&signed.signature);
+                (expected == *signed).then(|| signed.signature.clone())?
+            }
+            (
+                SignRequest::TimeoutVote(unsigned),
+                wire::ConsensusMessageV2Payload::TimeoutVote(signed),
+            ) => {
+                let mut expected = unsigned.clone();
+                if !expected.signature.is_empty() || signed.signature.is_empty() {
+                    return None;
+                }
+                expected.signature.clone_from(&signed.signature);
+                (expected == *signed).then(|| signed.signature.clone())?
+            }
+            (SignRequest::Proposal(_), _)
+            | (SignRequest::Vote(_) | SignRequest::TimeoutVote(_), _) => return None,
+        };
+        Some(Self {
+            tag,
+            request,
+            signature,
+            broadcast,
+        })
+    }
+}
+impl RecoveredLifecycleSignBroadcastProjectionAuthorityV1 {
+    /// Consume the sealed effect only through the WAL carrier's private permit.
+    pub(in crate::sumeragi) fn consume_for_recovered_wal(
+        self,
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+    ) -> (
+        super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        AdapterEffect,
+    ) {
+        (self.dispatch_key, self.broadcast)
+    }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl PreparedRecoveredLifecycleSignedBroadcastAndSignColdPreviewV1 {
+    /// Project the reducer-derived next-body lookup only to the exact body store.
+    ///
+    /// The store supplies both the unforgeable bind permit and its process
+    /// identity. A failed catalog join therefore consumes the sole lookup and
+    /// leaves this preview inert rather than permitting fallback to another
+    /// store instance.
+    pub(in crate::sumeragi) fn project_next_vote_body_lookup(
+        &mut self,
+        _permit: RecoveredLifecycleNextVoteBodyColdPreviewBindPermitV1,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Result<RecoveredLifecycleNextVoteBodyLookupV1, &'static str> {
+        if self.body_lookup_minted || self.body_store_identity.is_some() {
+            return Err("cold next-Vote body lookup was already projected");
+        }
+        let lookup = RecoveredLifecycleNextVoteBodyLookupV1::from_adapter_preview(
+            &self.next_sign,
+            self.expected_proposal_manifest_hash,
+        )
+        .ok_or("cold next-Vote body lookup changed its reducer successor")?;
+        self.body_store_identity = Some(body_store_identity);
+        self.body_lookup_minted = true;
+        Ok(lookup)
+    }
+    /// Retain canonical Proposal output only from the exact body-store join.
+    ///
+    /// Prepare-vote parents have no payload fanout and therefore deliberately
+    /// discard the reconstructed bytes after proving the same body catalog.
+    pub(in crate::sumeragi) fn bind_cold_proposal_output(
+        &mut self,
+        _permit: RecoveredLifecycleColdProposalOutputMintPermitV1,
+        payload: super::v2_chunks::EncodedV2Payload,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+    ) -> Result<(), &'static str> {
+        let retained_identity = self
+            .body_store_identity
+            .as_ref()
+            .ok_or("cold Proposal output was bound before its next-body lookup")?;
+        if !retained_identity.same_instance(&body_store_identity)
+            || self.cold_proposal_output.is_some()
+        {
+            return Err("cold Proposal output changed its body-store owner");
+        }
+        let Some(expected_manifest_hash) = self.expected_proposal_manifest_hash else {
+            return Ok(());
+        };
+        if HashOf::new(payload.manifest()) != expected_manifest_hash {
+            return Err("cold Proposal output changed its signed manifest");
+        }
+        self.cold_proposal_output = Some(RecoveredLifecycleColdProposalOutputV1 {
+            payload,
+            body_store_identity,
+        });
+        Ok(())
+    }
+    /// Bind the previewed next Vote to its exact WAL frame and validated body.
+    ///
+    /// Success retains the still-unmodified adapter startup beside the sealed
+    /// pair. Any failure is fail-stop: no adapter or storage mutation has been
+    /// published, and no body authority can escape for a retry against another
+    /// preview.
+    pub(in crate::sumeragi) fn seal_recovered_lifecycle_next_wal_vote(
+        self,
+        body_authority: RecoveredLifecycleNextVoteBodyAuthorityV1,
+    ) -> Result<RecoveredLifecycleSignedBroadcastAndSignColdSealV1, &'static str> {
+        let Self {
+            startup,
+            broadcast,
+            next_sign,
+            expected_proposal_manifest_hash,
+            body_store_identity,
+            cold_proposal_output,
+            body_lookup_minted,
+        } = self;
+        if !body_lookup_minted {
+            return Err("cold next-Vote body lookup was not authenticated");
+        }
+        if cold_proposal_output.is_some() != expected_proposal_manifest_hash.is_some()
+            || cold_proposal_output
+                .as_ref()
+                .is_some_and(|output| !output.matches_broadcast(&broadcast))
+        {
+            return Err("cold Proposal output did not rejoin its signed Broadcast");
+        }
+        let body_store_identity = body_store_identity
+            .as_ref()
+            .ok_or("cold next-Vote body store identity was not retained")?;
+        let validated = body_authority
+            .consume_for_adapter(
+                RecoveredLifecycleNextVoteBodyConsumePermitV1::new(),
+                &next_sign,
+                expected_proposal_manifest_hash,
+                body_store_identity,
+            )
+            .map_err(|_| "cold next-Vote body authority changed its exact owner")?;
+        let ProductionLifecycleAdapterStartupStateV1::Recovered {
+            adapter,
+            effects,
+            pending_kura_apply: None,
+            local_proposal_attempt: _,
+            leader_wire_launch_prepared: false,
+        } = &startup.state
+        else {
+            return Err("cold next-Vote adapter startup changed after preview");
+        };
+        if !effects.is_empty() {
+            return Err("cold next-Vote adapter startup retained residual effects");
+        }
+        let next_sign = adapter
+            .authenticate_recovered_lifecycle_next_vote(
+                &next_sign,
+                &validated,
+                expected_proposal_manifest_hash,
+            )
+            .map_err(|_| "cold next-Vote WAL/body seal is inconsistent")?;
+        Ok(RecoveredLifecycleSignedBroadcastAndSignColdSealV1 {
+            startup,
+            broadcast,
+            next_sign,
+            cold_proposal_output,
+        })
+    }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl RecoveredLifecycleSignedBroadcastAndSignColdSealV1 {
+    /// Release the sealed startup and pair only to WAL recovery's private permit.
+    pub(in crate::sumeragi) fn consume_for_recovered_wal(
+        self,
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+    ) -> (
+        ProductionLifecycleAdapterStartupV1,
+        AdapterEffect,
+        RecoveredLifecycleNextWalVoteSealV1,
+        Option<RecoveredLifecycleColdProposalOutputV1>,
+    ) {
+        (
+            self.startup,
+            self.broadcast,
+            self.next_sign,
+            self.cold_proposal_output,
+        )
+    }
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl RecoveredLifecycleSignBroadcastAndSignAuthorityV1 {
+    /// Consume the combined authority only through WAL recovery's one-shot permit.
+    pub(in crate::sumeragi) fn consume_for_recovered_wal(
+        self,
+        _permit: super::v2_lifecycle_coordinator::RecoveredLifecycleSignBroadcastProjectionPermitV1,
+    ) -> (
+        super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        AdapterEffect,
+        RecoveredLifecycleNextWalVoteSealV1,
+    ) {
+        (self.dispatch_key, self.broadcast, self.next_sign)
+    }
+    /// Compare the complete combined projection in focused substitution tests.
+    #[cfg(test)]
+    fn exactly_matches_for_test(
+        &self,
+        dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+        broadcast: &AdapterEffect,
+        next_wal_identity: RecoveredWalFrameIdentity,
+        next_sign: &AdapterEffect,
+        validated: &ValidatedBodyReceipt,
+    ) -> bool {
+        self.dispatch_key == dispatch_key
+            && self.broadcast == *broadcast
+            && self
+                .next_sign
+                .exactly_matches(next_wal_identity, next_sign, validated)
+    }
+}
+/// Borrow-bound preview of the recovered reducer's exact `Signed` transition.
+///
+/// The reducer and wire registry are cloned. No WAL append, output fanout,
+/// service mutation, or live-adapter mutation occurs until a lifecycle
+/// transaction has durably published the corresponding successor family.
+/// Broadcast, already-WAL-ahead Broadcast-and-Sign, and the initial Proposal
+/// Prepare-intent WAL cut all have sealed LedgerV1 consumers.  The initial
+/// Proposal path reserves exact output before its WAL append and keeps that
+/// fail-stop owner through the two-child Ledger publication.
+#[must_use = "prepared recovered Sign completion has not crossed LedgerV1"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sumeragi) struct PreparedRecoveredLifecycleSignAdapterCompletionV1<'a> {
+    adapter: &'a mut SumeragiV2Adapter,
+    next_reducer: reducer::Reducer,
+    next_registry: WireRegistry,
+    event: reducer::Event,
+    core_effects: Vec<reducer::Effect>,
+    broadcast: AdapterEffect,
+    next_sign: Option<AdapterEffect>,
+    combined_authority_minted: bool,
+    proposal_output_authority_minted: bool,
+    next_vote_body_store_identity: Option<V2BodyStoreInstanceIdentity>,
+    next_vote_output_guard: Option<Arc<super::output_guard::ConsensusOutputGuard>>,
+    pending_prepare: Option<(reducer::EventTag, reducer::WalEntry)>,
+    prepared_prepare_wal: Option<PreparedRecoveredLifecycleProposalPrepareWalV1>,
+    persisted_prepare_wal: Option<RecoveredLifecycleProposalPrepareWalContinuationV1>,
+    outbound_payload: Option<super::v2_chunks::EncodedV2Payload>,
+    next_fence_generation: u64,
+    dispatch_key: super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1,
+}
+/// Preflighted continuation of the initial local Proposal `PrepareIntent`.
+///
+/// This value is still pre-WAL: it owns only cloned reducer/registry-derived
+/// state, the canonical encoded frame, and the exact future Prepare Sign.  It
+/// cannot authorize either lifecycle child until the retained adapter appends
+/// and reauthenticates that frame.
+struct PreparedRecoveredLifecycleProposalPrepareWalV1 {
+    next_reducer: reducer::Reducer,
+    persisted_event: reducer::Event,
+    sign_core_effect: reducer::Effect,
+    sign_effect: AdapterEffect,
+    expected_wal_sequence: u64,
+    encoded_wal_payload: Vec<u8>,
+    next_fence_generation: u64,
+}
+/// Exact post-append acknowledgement retained until LedgerV1 publication.
+///
+/// The adapter keeps its persistence identifier armed while this value exists.
+/// The launched transaction must either publish the two children and consume
+/// it in the assertion-only commit tail, or close admission for restart.
+struct RecoveredLifecycleProposalPrepareWalContinuationV1 {
+    persisted_event: reducer::Event,
+    sign_core_effect: reducer::Effect,
+    persistence_id: u64,
+}
+#[cfg_attr(not(test), allow(dead_code))]
+impl PreparedRecoveredLifecycleSignAdapterCompletionV1<'_> {
+    /// Return the closed reducer successor class for fixed lifecycle projection.
+    pub(in crate::sumeragi) const fn shape(&self) -> RecoveredLifecycleSignAdapterSuccessorShapeV1 {
+        if self.pending_prepare.is_some() {
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+        } else if self.next_sign.is_some() {
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+        } else {
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::Broadcast
+        }
+    }
+
+    /// Classify the sole legal settlement family without binding body authority.
+    ///
+    /// The returned family is suitable only for selecting one mutually
+    /// exclusive lifecycle settler. The selected settler repeats the complete
+    /// body/WAL/registry authentication before it may publish either child.
+    pub(in crate::sumeragi) fn settlement_family(
+        &self,
+    ) -> Option<RecoveredLifecycleSignAdapterSettlementFamilyV1> {
+        match self.shape() {
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::Broadcast => {
+                Some(RecoveredLifecycleSignAdapterSettlementFamilyV1::Broadcast)
+            }
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal => {
+                Some(RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalPrepareWal)
+            }
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign => {
+                let AdapterEffect::Broadcast(message) = &self.broadcast else {
+                    return None;
+                };
+                let Some(AdapterEffect::Sign {
+                    tag,
+                    request: SignRequest::Vote(next_vote),
+                }) = &self.next_sign
+                else {
+                    return None;
+                };
+                let next_vote_tag_is_exact = match next_vote.phase {
+                    wire::GlobalPhase::Prepare => tag.view() == next_vote.round.view,
+                    wire::GlobalPhase::Commit => tag.view() >= next_vote.round.view,
+                };
+                if !next_vote.signature.is_empty()
+                    || tag.height() != next_vote.round.height
+                    || !next_vote_tag_is_exact
+                {
+                    return None;
+                }
+                match &message.payload {
+                    wire::ConsensusMessageV2Payload::Proposal(proposal)
+                        if !proposal.signature.is_empty()
+                            && next_vote.phase == wire::GlobalPhase::Prepare
+                            && next_vote.round == proposal.round
+                            && next_vote.proposal_round == proposal.round
+                            && next_vote.subject == proposal.subject
+                            && next_vote.signer == proposal.proposer =>
+                    {
+                        Some(
+                            RecoveredLifecycleSignAdapterSettlementFamilyV1::ProposalBroadcastAndSign,
+                        )
+                    }
+                    wire::ConsensusMessageV2Payload::Vote(vote)
+                        if !vote.signature.is_empty()
+                            && vote.phase == wire::GlobalPhase::Prepare
+                            && next_vote.phase == wire::GlobalPhase::Commit
+                            && next_vote.round == vote.round
+                            && next_vote.proposal_round == vote.proposal_round
+                            && next_vote.subject == vote.subject
+                            && next_vote.execution_commitment == vote.execution_commitment
+                            && next_vote.signer == vote.signer =>
+                    {
+                        Some(
+                            RecoveredLifecycleSignAdapterSettlementFamilyV1::VoteBroadcastAndSign,
+                        )
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+    /// Borrow only the exact signed Broadcast for focused adapter tests.
+    #[cfg(test)]
+    pub(in crate::sumeragi) const fn broadcast_effect(&self) -> &AdapterEffect {
+        &self.broadcast
+    }
+    /// Borrow the optional already-WAL-authorized follow-on Sign.
+    pub(in crate::sumeragi) const fn next_sign_effect(&self) -> Option<&AdapterEffect> {
+        self.next_sign.as_ref()
+    }
+    /// Return whether the unsealed successor is Prepare Broadcast then Commit Sign.
+    ///
+    /// This structural preflight deliberately does not require the affine
+    /// combined WAL/body authority: the registry mints that authority only
+    /// after it rejoins the exact claimed carrier. Post-seal publication must
+    /// use [`Self::is_vote_broadcast_and_sign`].
+    pub(in crate::sumeragi) fn is_vote_broadcast_and_sign_shape(&self) -> bool {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+            || self.next_vote_body_store_identity.is_none()
+            || self.next_vote_output_guard.is_none()
+            || self.outbound_payload.is_some()
+            || self.pending_prepare.is_some()
+        {
+            return false;
+        }
+        let (
+            AdapterEffect::Broadcast(wire::ConsensusMessageV2 {
+                payload: wire::ConsensusMessageV2Payload::Vote(broadcast),
+                ..
+            }),
+            Some(AdapterEffect::Sign {
+                tag,
+                request: SignRequest::Vote(next),
+            }),
+        ) = (&self.broadcast, &self.next_sign)
+        else {
+            return false;
+        };
+        broadcast.phase == wire::GlobalPhase::Prepare
+            && next.phase == wire::GlobalPhase::Commit
+            && !broadcast.signature.is_empty()
+            && next.signature.is_empty()
+            && next.round == broadcast.round
+            && next.proposal_round == broadcast.proposal_round
+            && next.subject == broadcast.subject
+            && next.execution_commitment == broadcast.execution_commitment
+            && next.signer == broadcast.signer
+            && tag.height() == next.round.height
+            && tag.view() >= next.round.view
+    }
+    /// Return whether the exact Prepare-Broadcast/Commit-Sign authority is sealed.
+    pub(in crate::sumeragi) fn is_vote_broadcast_and_sign(&self) -> bool {
+        self.combined_authority_minted && self.is_vote_broadcast_and_sign_shape()
+    }
+    /// Return whether Proposal output and both child projections are sealed.
+    pub(in crate::sumeragi) fn is_authorized_proposal_broadcast_and_sign(&self) -> bool {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+            || !self.combined_authority_minted
+            || !self.proposal_output_authority_minted
+            || self.next_vote_body_store_identity.is_none()
+            || self.next_vote_output_guard.is_none()
+            || self.pending_prepare.is_some()
+        {
+            return false;
+        }
+        let (
+            AdapterEffect::Broadcast(wire::ConsensusMessageV2 {
+                payload: wire::ConsensusMessageV2Payload::Proposal(proposal),
+                ..
+            }),
+            Some(payload),
+        ) = (&self.broadcast, &self.outbound_payload)
+        else {
+            return false;
+        };
+        !proposal.signature.is_empty() && payload.manifest() == &proposal.manifest
+    }
+    /// Return the dedicated worker/registry identity retained by the preview.
+    pub(in crate::sumeragi) const fn dispatch_key(
+        &self,
+    ) -> super::v2_lifecycle_coordinator::RecoveredLifecycleSignDispatchKeyV1 {
+        self.dispatch_key
+    }
+    /// Mint the sole adapter-authenticated WAL/registry projection authority.
+    pub(in crate::sumeragi) fn project_registry_broadcast_authority(
+        &self,
+    ) -> RecoveredLifecycleSignBroadcastProjectionAuthorityV1 {
+        RecoveredLifecycleSignBroadcastProjectionAuthorityV1 {
+            dispatch_key: self.dispatch_key,
+            broadcast: self.broadcast.clone(),
+        }
+    }
+    /// Seal the signed Proposal and worker-restored payload for atomic output.
+    ///
+    /// This projection is affine but does not consume the adapter preview: the
+    /// same preview must remain borrowed through body/WAL authentication and
+    /// the later LedgerV1 transaction.  Only Proposal shapes with the exact
+    /// retained manifest may mint it.
+    pub(in crate::sumeragi) fn project_proposal_exact_output_authority(
+        &mut self,
+    ) -> Result<RecoveredLifecycleProposalExactOutputAuthorityV1, AdapterError> {
+        let shape = self.shape();
+        if self.proposal_output_authority_minted
+            || !matches!(
+                shape,
+                RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+                    | RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+            )
+            || (shape == RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+                && self.prepared_prepare_wal.is_none())
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let AdapterEffect::Broadcast(proposal) = &self.broadcast else {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        };
+        let wire::ConsensusMessageV2Payload::Proposal(signed) = &proposal.payload else {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        };
+        let payload = self
+            .outbound_payload
+            .as_ref()
+            .filter(|payload| payload.manifest() == &signed.manifest)
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let reducer::Event::Signed { tag, .. } = &self.event else {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        };
+        if tag.height() != signed.round.height || tag.view() != signed.round.view {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let body_store_identity = self
+            .next_vote_body_store_identity
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let output_guard = self
+            .next_vote_output_guard
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        self.proposal_output_authority_minted = true;
+        Ok(RecoveredLifecycleProposalExactOutputAuthorityV1 {
+            dispatch_key: self.dispatch_key,
+            tag: *tag,
+            proposal: proposal.clone(),
+            payload: payload.clone(),
+            body_store_identity: body_store_identity.clone(),
+            output_guard: Arc::clone(output_guard),
+        })
+    }
+    fn broadcast_proposal_manifest_hash(
+        &self,
+    ) -> Result<Option<HashOf<wire::PayloadManifest>>, AdapterError> {
+        match &self.broadcast {
+            AdapterEffect::Broadcast(wire::ConsensusMessageV2 {
+                payload: wire::ConsensusMessageV2Payload::Proposal(proposal),
+                ..
+            }) => Ok(Some(HashOf::new(&proposal.manifest))),
+            AdapterEffect::Broadcast(_) => Ok(None),
+            _ => Err(AdapterError::RecoveredLifecycleSignCompletionMismatch),
+        }
+    }
+    /// Preflight the initial Proposal's exact `PrepareIntent -> Sign(Prepare)` cut.
+    ///
+    /// The WAL payload and acknowledgement continuation are derived entirely
+    /// on cloned reducer state.  The returned body lookup is inert and remains
+    /// bound to the same launched store/output owner; no WAL byte, adapter
+    /// state, or lifecycle row changes until
+    /// [`Self::append_recovered_lifecycle_proposal_prepare_wal`] succeeds.
+    pub(in crate::sumeragi) fn prepare_proposal_prepare_wal_body_lookup(
+        &mut self,
+        _permit: super::v2_effects::RecoveredLifecycleNextVoteBodyPreviewBindPermitV1,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Result<RecoveredLifecycleNextVoteBodyLookupV1, AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+            || self.prepared_prepare_wal.is_some()
+            || self.persisted_prepare_wal.is_some()
+            || self.next_vote_body_store_identity.is_some()
+            || self.next_vote_output_guard.is_some()
+            || self.proposal_output_authority_minted
+            || self.combined_authority_minted
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let (persist_tag, entry) = self
+            .pending_prepare
+            .as_ref()
+            .cloned()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let expected_vote = match entry.record() {
+            reducer::WalRecord::PrepareIntent(vote) if vote.phase() == reducer::Phase::Prepare => {
+                *vote
+            }
+            _ => return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch),
+        };
+        if self.adapter.fail_closed
+            || self.adapter.pending_persistence_id.is_some()
+            || self.next_reducer.pending_persistence_record() != Some(entry.record())
+            || self.next_reducer.awaiting_signature().is_some()
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let expected_wal_sequence = match self.adapter.wal.recovered_records().last() {
+            Some(record) => record
+                .sequence()
+                .checked_add(1)
+                .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?,
+            None => 0,
+        };
+        if expected_wal_sequence.checked_add(1) != Some(entry.id().get()) {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let encoded_wal_payload = self
+            .next_registry
+            .encode_wal_entry(&entry, self.adapter.aggregator.as_ref())?;
+        let pre_ack_fence = ReducerFenceProjection {
+            pending_persistence: self.next_reducer.pending_persistence_record().cloned(),
+            awaiting_signature: self.next_reducer.awaiting_signature().cloned(),
+            replay_complete: self.adapter.replay_complete,
+        };
+        let persisted_event = reducer::Event::Persisted {
+            tag: persist_tag,
+            id: entry.id(),
+        };
+        let mut next_reducer = self.next_reducer.clone();
+        let continuation = next_reducer.step(persisted_event.clone())?;
+        if continuation.disposition() != reducer::StepDisposition::Applied {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let mut continuation_effects = continuation.into_effects();
+        if continuation_effects.len() != 1 {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let sign_core_effect = continuation_effects
+            .pop()
+            .expect("one checked Proposal persistence continuation remains");
+        let sign_effect = match &sign_core_effect {
+            reducer::Effect::Sign {
+                tag,
+                message: reducer::SignableMessage::Vote(vote),
+            } if *tag == persist_tag && *vote == expected_vote => AdapterEffect::Sign {
+                tag: *tag,
+                request: SignRequest::Vote(self.next_registry.unsigned_vote_to_wire(*vote)?),
+            },
+            _ => return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch),
+        };
+        if next_reducer.pending_persistence_record().is_some()
+            || next_reducer.awaiting_signature()
+                != Some(&reducer::SignableMessage::Vote(expected_vote))
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let post_ack_fence = ReducerFenceProjection {
+            pending_persistence: next_reducer.pending_persistence_record().cloned(),
+            awaiting_signature: next_reducer.awaiting_signature().cloned(),
+            replay_complete: self.adapter.replay_complete,
+        };
+        let next_fence_generation = if post_ack_fence == pre_ack_fence {
+            self.next_fence_generation
+        } else {
+            self.next_fence_generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
+        };
+        let lookup = RecoveredLifecycleNextVoteBodyLookupV1::from_adapter_preview(
+            &sign_effect,
+            self.broadcast_proposal_manifest_hash()?,
+        )
+        .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        self.next_vote_body_store_identity = Some(body_store_identity);
+        self.next_vote_output_guard = Some(output_guard);
+        self.prepared_prepare_wal = Some(PreparedRecoveredLifecycleProposalPrepareWalV1 {
+            next_reducer,
+            persisted_event,
+            sign_core_effect,
+            sign_effect,
+            expected_wal_sequence,
+            encoded_wal_payload,
+            next_fence_generation,
+        });
+        Ok(lookup)
+    }
+    /// Append and fsync the preflighted initial Proposal `PrepareIntent`.
+    ///
+    /// Success advances only this borrow-bound preview to its exact
+    /// `Broadcast(Proposal) + Sign(Prepare)` successor.  The live adapter keeps
+    /// the persistence identifier armed until LedgerV1 publishes both
+    /// children.  Any append or receipt ambiguity fail-closes the adapter and
+    /// requires cold recovery; it is never reported as a retryable error.
+    pub(in crate::sumeragi) fn append_recovered_lifecycle_proposal_prepare_wal(
+        &mut self,
+        permit: super::v2_worker::RecoveredLifecycleProposalPrepareWalAppendPermitV1<'_>,
+    ) -> Result<(), AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+            || self.prepared_prepare_wal.is_none()
+            || self.persisted_prepare_wal.is_some()
+            || !self.proposal_output_authority_minted
+            || self.next_vote_body_store_identity.is_none()
+            || self.next_vote_output_guard.is_none()
+            || self.adapter.fail_closed
+            || self.adapter.pending_persistence_id.is_some()
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        if !permit.authorizes(
+            self.dispatch_key,
+            self.next_vote_body_store_identity
+                .as_ref()
+                .expect("checked Proposal body-store identity remains retained"),
+            self.next_vote_output_guard
+                .as_ref()
+                .expect("checked Proposal output guard remains retained"),
+        ) {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let (persist_tag, entry) = self
+            .pending_prepare
+            .as_ref()
+            .cloned()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let prepared = self
+            .prepared_prepare_wal
+            .as_ref()
+            .expect("checked Proposal WAL preflight remains retained");
+        if self
+            .adapter
+            .wal
+            .recovered_records()
+            .last()
+            .map_or(prepared.expected_wal_sequence != 0, |record| {
+                record.sequence().checked_add(1) != Some(prepared.expected_wal_sequence)
+            })
+            || prepared.expected_wal_sequence.checked_add(1) != Some(entry.id().get())
+            || self.next_reducer.pending_persistence_record() != Some(entry.record())
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let PreparedRecoveredLifecycleProposalPrepareWalV1 {
+            next_reducer,
+            persisted_event,
+            sign_core_effect,
+            sign_effect,
+            expected_wal_sequence,
+            encoded_wal_payload,
+            next_fence_generation,
+        } = self
+            .prepared_prepare_wal
+            .take()
+            .expect("checked Proposal WAL preflight remains retained");
+        let persistence_id = entry.id().get();
+        self.adapter.pending_persistence_id = Some(persistence_id);
+        permit.cross_wal_attempt_boundary();
+        let receipt = match self.adapter.wal.append(&encoded_wal_payload) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.adapter.fail_closed = true;
+                return Err(error.into());
+            }
+        };
+        let frame_sequence = receipt.sequence();
+        let frame_hash = receipt.frame_hash();
+        let post_wal: Result<SealedLiveWalPersistedEffectV1, AdapterError> = (|| {
+            let frame = self.adapter.wal.recovered_records().last().ok_or(
+                AdapterError::WalFrameIdentityMismatch {
+                    frame_sequence,
+                    persistence_id,
+                    frame_hash,
+                },
+            )?;
+            if frame_sequence != expected_wal_sequence
+                || frame.payload() != encoded_wal_payload.as_slice()
+            {
+                return Err(AdapterError::WalFrameIdentityMismatch {
+                    frame_sequence,
+                    persistence_id,
+                    frame_hash,
+                });
+            }
+            let wal_identity =
+                LiveWalFrameIdentity::from_append_receipt(frame, receipt, persistence_id).ok_or(
+                    AdapterError::WalFrameIdentityMismatch {
+                        frame_sequence,
+                        persistence_id,
+                        frame_hash,
+                    },
+                )?;
+            let pending = PendingRuntimeEffectBinding::from_exact_live_wal_append(
+                &wal_identity,
+                &sign_effect,
+            )
+            .ok_or(AdapterError::LiveWalReplayCauseMismatch)?;
+            SealedLiveWalPersistedEffectV1::from_exact_live_append(
+                ExactLiveWalPersistedContinuationCause::PayloadFree {
+                    wal_identity,
+                    effect: sign_effect.clone(),
+                    pending,
+                },
+            )
+            .ok_or(AdapterError::LiveWalReplayCauseMismatch)
+        })();
+        let persisted_sign = match post_wal {
+            Ok(persisted_sign) => persisted_sign,
+            Err(error) => {
+                self.adapter.fail_closed = true;
+                return Err(error);
+            }
+        };
+        drop(persisted_sign);
+        self.next_reducer = next_reducer;
+        self.next_sign = Some(sign_effect);
+        self.pending_prepare = None;
+        self.persisted_prepare_wal = Some(RecoveredLifecycleProposalPrepareWalContinuationV1 {
+            persisted_event,
+            sign_core_effect,
+            persistence_id,
+        });
+        self.next_fence_generation = next_fence_generation;
+        debug_assert!(matches!(
+            &self.event,
+            reducer::Event::Signed { tag, .. } if *tag == persist_tag
+        ));
+        Ok(())
+    }
+    /// Project an inert exact-body lookup for the reducer-produced next Vote.
+    ///
+    /// The production service must consume this lookup while exclusively
+    /// borrowing the launched executor and rejoining the exact body-store
+    /// instance. It contains no validated receipt and cannot authorize WAL or
+    /// runtime work by itself.
+    pub(in crate::sumeragi) fn project_broadcast_and_sign_body_lookup(
+        &mut self,
+        _permit: super::v2_effects::RecoveredLifecycleNextVoteBodyPreviewBindPermitV1,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Result<RecoveredLifecycleNextVoteBodyLookupV1, AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        if self.next_vote_body_store_identity.is_some() || self.next_vote_output_guard.is_some() {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let next_sign = self
+            .next_sign
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let lookup = RecoveredLifecycleNextVoteBodyLookupV1::from_adapter_preview(
+            next_sign,
+            self.broadcast_proposal_manifest_hash()?,
+        )
+        .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        self.next_vote_body_store_identity = Some(body_store_identity);
+        self.next_vote_output_guard = Some(output_guard);
+        Ok(lookup)
+    }
+    #[cfg(test)]
+    fn project_broadcast_and_sign_body_lookup_for_test(
+        &mut self,
+        body_store_identity: V2BodyStoreInstanceIdentity,
+        output_guard: Arc<super::output_guard::ConsensusOutputGuard>,
+    ) -> Result<RecoveredLifecycleNextVoteBodyLookupV1, AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+            || self.next_vote_body_store_identity.is_some()
+            || self.next_vote_output_guard.is_some()
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let next_sign = self
+            .next_sign
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let lookup = RecoveredLifecycleNextVoteBodyLookupV1::from_adapter_preview(
+            next_sign,
+            self.broadcast_proposal_manifest_hash()?,
+        )
+        .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        self.next_vote_body_store_identity = Some(body_store_identity);
+        self.next_vote_output_guard = Some(output_guard);
+        Ok(lookup)
+    }
+    /// Seal the exact Broadcast-and-Sign successor against WAL and body authority.
+    ///
+    /// Live settlement consumes this authority as one opaque two-child input;
+    /// neither child is reconstructed from caller-supplied bytes. Cold owner
+    /// assembly must independently rejoin the persisted pair before use.
+    pub(in crate::sumeragi) fn project_broadcast_and_sign_authority(
+        &mut self,
+        body_authority: RecoveredLifecycleNextVoteBodyAuthorityV1,
+    ) -> Result<RecoveredLifecycleSignBroadcastAndSignAuthorityV1, AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        if self.combined_authority_minted {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let next_sign = self
+            .next_sign
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let expected_manifest_hash = self.broadcast_proposal_manifest_hash()?;
+        let expected_body_store_identity = self
+            .next_vote_body_store_identity
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let validated = body_authority.consume_for_adapter(
+            RecoveredLifecycleNextVoteBodyConsumePermitV1::new(),
+            next_sign,
+            expected_manifest_hash,
+            expected_body_store_identity,
+        )?;
+        let next_sign = if self.persisted_prepare_wal.is_some() {
+            core::mem::swap(&mut self.adapter.reducer, &mut self.next_reducer);
+            core::mem::swap(&mut self.adapter.registry, &mut self.next_registry);
+            let authenticated = self.adapter.authenticate_recovered_lifecycle_next_vote(
+                next_sign,
+                &validated,
+                expected_manifest_hash,
+            );
+            core::mem::swap(&mut self.adapter.registry, &mut self.next_registry);
+            core::mem::swap(&mut self.adapter.reducer, &mut self.next_reducer);
+            authenticated?
+        } else {
+            self.adapter.authenticate_recovered_lifecycle_next_vote(
+                next_sign,
+                &validated,
+                expected_manifest_hash,
+            )?
+        };
+        self.combined_authority_minted = true;
+        Ok(RecoveredLifecycleSignBroadcastAndSignAuthorityV1 {
+            dispatch_key: self.dispatch_key,
+            broadcast: self.broadcast.clone(),
+            next_sign,
+        })
+    }
+    /// Exercise fail-closed next-Sign substitution without exposing production parts.
+    #[cfg(test)]
+    fn project_broadcast_and_substituted_sign_for_test(
+        &mut self,
+        next_sign: &AdapterEffect,
+        body_authority: RecoveredLifecycleNextVoteBodyAuthorityV1,
+    ) -> Result<RecoveredLifecycleSignBroadcastAndSignAuthorityV1, AdapterError> {
+        if self.shape() != RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        if self.combined_authority_minted {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let expected_manifest_hash = self.broadcast_proposal_manifest_hash()?;
+        let expected_body_store_identity = self
+            .next_vote_body_store_identity
+            .as_ref()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let validated = body_authority.consume_for_adapter(
+            RecoveredLifecycleNextVoteBodyConsumePermitV1::new(),
+            next_sign,
+            expected_manifest_hash,
+            expected_body_store_identity,
+        )?;
+        let next_sign = self.adapter.authenticate_recovered_lifecycle_next_vote(
+            next_sign,
+            &validated,
+            expected_manifest_hash,
+        )?;
+        self.combined_authority_minted = true;
+        Ok(RecoveredLifecycleSignBroadcastAndSignAuthorityV1 {
+            dispatch_key: self.dispatch_key,
+            broadcast: self.broadcast.clone(),
+            next_sign,
+        })
+    }
+    /// Install an exact Broadcast-only reducer successor after LedgerV1 fsync.
+    ///
+    /// Follow-on Sign and Proposal-persistence shapes deliberately remain
+    /// ineligible: their complete successor families require separate durable
+    /// transactions. This tail performs only in-memory moves and accounting.
+    pub(in crate::sumeragi) fn commit_after_durable_broadcast(self) {
+        assert_eq!(
+            self.shape(),
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::Broadcast,
+            "single-child Sign settlement cannot discard another reducer successor"
+        );
+        let Self {
+            adapter,
+            next_reducer,
+            next_registry,
+            event,
+            core_effects,
+            broadcast: _,
+            next_sign: None,
+            combined_authority_minted: _,
+            proposal_output_authority_minted: _,
+            next_vote_body_store_identity: _,
+            next_vote_output_guard: _,
+            pending_prepare: None,
+            prepared_prepare_wal: None,
+            persisted_prepare_wal: None,
+            outbound_payload: None,
+            next_fence_generation,
+            dispatch_key: _,
+        } = self
+        else {
+            unreachable!("Broadcast-only shape was asserted above")
+        };
+        let effect_count = core_effects.len();
+        adapter.reducer = next_reducer;
+        adapter.registry = next_registry;
+        adapter.reducer_fence_generation = next_fence_generation;
+        adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &core_effects);
+        adapter.log_body_progress(&event, reducer::StepDisposition::Applied, effect_count);
+    }
+    /// Install an exact Proposal Broadcast-and-next-Sign reducer successor.
+    ///
+    /// Both affine projections must already have crossed their respective
+    /// durable owners: LedgerV1 owns the Broadcast and WAL-backed Sign rows,
+    /// while the exact-output reservation owns the Proposal control and chunk
+    /// fanouts. This assertion-only tail cannot discard either prerequisite.
+    pub(in crate::sumeragi) fn commit_after_durable_broadcast_and_sign(self) {
+        assert_eq!(
+            self.shape(),
+            RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign,
+            "combined Sign settlement requires exactly Broadcast and Sign"
+        );
+        let Self {
+            adapter,
+            next_reducer,
+            next_registry,
+            event,
+            core_effects,
+            broadcast: _,
+            next_sign: Some(_),
+            combined_authority_minted: true,
+            proposal_output_authority_minted: true,
+            next_vote_body_store_identity: Some(_),
+            next_vote_output_guard: Some(_),
+            pending_prepare: None,
+            prepared_prepare_wal: None,
+            persisted_prepare_wal,
+            outbound_payload: Some(_),
+            next_fence_generation,
+            dispatch_key: _,
+        } = self
+        else {
+            unreachable!("combined Proposal settlement retained every affine authority")
+        };
+        let effect_count = core_effects.len();
+        match persisted_prepare_wal {
+            None => assert_eq!(
+                core_effects.len(),
+                2,
+                "WAL-ahead Proposal successor must contain Broadcast then Sign"
+            ),
+            Some(RecoveredLifecycleProposalPrepareWalContinuationV1 {
+                persisted_event,
+                sign_core_effect,
+                persistence_id,
+            }) => {
+                assert_eq!(
+                    core_effects.len(),
+                    2,
+                    "initial Proposal successor must contain Broadcast then PrepareIntent"
+                );
+                assert_eq!(
+                    adapter.pending_persistence_id,
+                    Some(persistence_id),
+                    "initial Proposal WAL acknowledgement must remain armed through LedgerV1"
+                );
+                adapter.pending_persistence_id = None;
+                adapter.reducer = next_reducer;
+                adapter.registry = next_registry;
+                adapter.reducer_fence_generation = next_fence_generation;
+                adapter.record_reducer_outcome(
+                    &event,
+                    reducer::StepDisposition::Applied,
+                    &core_effects,
+                );
+                adapter.log_body_progress(&event, reducer::StepDisposition::Applied, effect_count);
+                adapter.record_reducer_outcome(
+                    &persisted_event,
+                    reducer::StepDisposition::Applied,
+                    core::slice::from_ref(&sign_core_effect),
+                );
+                return;
+            }
+        }
+        adapter.reducer = next_reducer;
+        adapter.registry = next_registry;
+        adapter.reducer_fence_generation = next_fence_generation;
+        adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &core_effects);
+        adapter.log_body_progress(&event, reducer::StepDisposition::Applied, effect_count);
+    }
+    /// Install an exact Prepare Broadcast-and-Commit-Sign reducer successor.
+    ///
+    /// Vote output remains owned by the durable Broadcast row and is refanned
+    /// by the typed post-publication driver. Unlike Proposal, this mode has no
+    /// canonical chunk payload or pre-fsync exact-output reservation.
+    pub(in crate::sumeragi) fn commit_after_durable_vote_broadcast_and_sign(self) {
+        assert!(
+            self.is_vote_broadcast_and_sign(),
+            "combined Vote settlement requires Prepare Broadcast then Commit Sign"
+        );
+        let Self {
+            adapter,
+            next_reducer,
+            next_registry,
+            event,
+            core_effects,
+            broadcast: _,
+            next_sign: Some(_),
+            combined_authority_minted: true,
+            proposal_output_authority_minted: false,
+            next_vote_body_store_identity: Some(_),
+            next_vote_output_guard: Some(_),
+            pending_prepare: None,
+            prepared_prepare_wal: None,
+            persisted_prepare_wal: None,
+            outbound_payload: None,
+            next_fence_generation,
+            dispatch_key: _,
+        } = self
+        else {
+            unreachable!("combined Vote settlement retained every affine authority")
+        };
+        assert_eq!(
+            core_effects.len(),
+            2,
+            "combined Vote successor must contain Broadcast then Sign"
+        );
+        let effect_count = core_effects.len();
+        adapter.reducer = next_reducer;
+        adapter.registry = next_registry;
+        adapter.reducer_fence_generation = next_fence_generation;
+        adapter.record_reducer_outcome(&event, reducer::StepDisposition::Applied, &core_effects);
+        adapter.log_body_progress(&event, reducer::StepDisposition::Applied, effect_count);
+    }
+}
 /// Borrow-bound adapter successor for one registry-owned recovered Apply.
 ///
 /// Preparation executes `ApplicationCompleted` only on cloned reducer and
@@ -4218,7 +6382,6 @@ pub(in crate::sumeragi) struct PreparedRecoveredDecisionApplyAdapterCompletionV1
     artifact: wire::finality::V2FinalityArtifact,
     committed_status: wire::SumeragiV2Status,
 }
-
 /// Post-Ledger finality values emitted only by the fixed adapter commit.
 #[must_use = "recovered Apply finality must be installed in the exact executor"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterFinalityV1 {
@@ -4228,7 +6391,6 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterFinalityV1 {
     artifact: wire::finality::V2FinalityArtifact,
     committed_status: wire::SumeragiV2Status,
 }
-
 impl RecoveredDecisionApplyAdapterFinalityV1 {
     /// Consume this terminal only for the exact executor-owned finality install.
     pub(in crate::sumeragi) fn consume_for_executor(
@@ -4250,7 +6412,6 @@ impl RecoveredDecisionApplyAdapterFinalityV1 {
         )
     }
 }
-
 /// Opaque projection failure retaining every staged input.
 #[must_use = "failed recovered Decision storage projection requires restart"]
 pub(in crate::sumeragi) struct RecoveredDecisionApplyStorageProjectionErrorV1 {
@@ -4258,7 +6419,6 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyStorageProjectionErrorV1 {
     _fetch: AuthenticatedRecoveredWalDecisionFetchProjection,
     _replay: super::v2_lifecycle_coordinator::RecoveredDecisionApplyReplayLineageV1,
 }
-
 /// One-shot proof that the fixed staged adapter still owns all body successors.
 ///
 /// Replay projection consumes this permit while effects and predecessor-derived
@@ -4266,13 +6426,10 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyStorageProjectionErrorV1 {
 pub(in crate::sumeragi) struct RecoveredDecisionApplyCandidateProjectionPermit {
     _linearity: RecoveredDecisionApplyCandidateProjectionLinearity,
 }
-
 struct RecoveredDecisionApplyCandidateProjectionLinearity;
-
 impl Drop for RecoveredDecisionApplyCandidateProjectionLinearity {
     fn drop(&mut self) {}
 }
-
 /// Opaque failure retaining the original, unstaged cold adapter.
 ///
 /// The caller receives only a stable diagnostic. A failed preview has no
@@ -4282,7 +6439,6 @@ pub(in crate::sumeragi) struct RecoveredDecisionApplyAdapterStagingError {
     error: AdapterError,
     _adapter: SumeragiV2Adapter,
 }
-
 struct RecoveredDecisionApplyAdapterRollback {
     reducer: reducer::Reducer,
     registry: WireRegistry,
@@ -4293,7 +6449,6 @@ struct RecoveredDecisionApplyAdapterRollback {
         wire::SumeragiV2ProgressTransition,
     )>,
 }
-
 impl RecoveredDecisionApplyAdapterRollback {
     fn restore(self, adapter: &mut SumeragiV2Adapter) {
         adapter.reducer = self.reducer;
@@ -4302,7 +6457,6 @@ impl RecoveredDecisionApplyAdapterRollback {
         adapter.last_progress = self.last_progress;
     }
 }
-
 impl RecoveredDecisionApplyAdapterStagingError {
     /// Retain the restored cold adapter without releasing a fallback surface.
     pub(in crate::sumeragi) fn retain(error: AdapterError, adapter: SumeragiV2Adapter) -> Self {
@@ -4311,13 +6465,11 @@ impl RecoveredDecisionApplyAdapterStagingError {
             _adapter: adapter,
         }
     }
-
     /// Borrow the non-authorizing adapter diagnostic.
     pub(in crate::sumeragi) const fn error(&self) -> &AdapterError {
         &self.error
     }
 }
-
 impl RecoveredDecisionApplyStagedAdapterV1 {
     /// Recheck the fixed effect shapes, derived pending lineage, and final state.
     pub(in crate::sumeragi) fn validates(&self) -> bool {
@@ -4367,7 +6519,6 @@ impl RecoveredDecisionApplyStagedAdapterV1 {
                 },
             )
     }
-
     /// Consume the fixed preview into one closed durable lineage.
     #[allow(clippy::result_large_err)]
     pub(in crate::sumeragi) fn into_storage_projection(
@@ -4435,7 +6586,6 @@ impl RecoveredDecisionApplyStagedAdapterV1 {
         })
     }
 }
-
 impl RecoveredDecisionApplyStagedStorageV1 {
     /// Recheck the complete Fetch-to-Apply projection without releasing parts.
     pub(in crate::sumeragi) fn validates(&self, verified: &VerifiedHeightContext) -> bool {
@@ -4457,19 +6607,16 @@ impl RecoveredDecisionApplyStagedStorageV1 {
                         == self.validated_receipt.execution_commitment()
             )
     }
-
     /// Borrow the opaque logical lineage for fixed ledger and registry oracles.
     pub(in crate::sumeragi) const fn lineage(&self) -> &RecoveredDecisionApplyCandidateLineageV1 {
         &self.lineage
     }
-
     /// Borrow the original exact Fetch only for its fixed ledger-row oracle.
     pub(in crate::sumeragi) const fn fetch(
         &self,
     ) -> &AuthenticatedRecoveredWalDecisionFetchProjection {
         &self.fetch
     }
-
     /// Consume the staged adapter into the sole dedicated registry carrier.
     ///
     /// Only the concrete work registry can mint the projection permit. Failure
@@ -4516,7 +6663,6 @@ impl RecoveredDecisionApplyStagedStorageV1 {
         ))
     }
 }
-
 impl RecoveredDecisionApplyRegistryCarrierV1 {
     fn exact_body_binding(&self) -> bool {
         self.lineage
@@ -4531,7 +6677,6 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
                         == self.validated_receipt.execution_commitment()
             )
     }
-
     /// Recheck the immutable WAL/body lineage and final effect binding.
     pub(in crate::sumeragi) fn validates(&self, verified: &VerifiedHeightContext) -> bool {
         let mut context = [0_u8; 32];
@@ -4542,21 +6687,33 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
             && self.exact_body_binding()
     }
 
-    /// Return the exact physical digest while it remains attached to the carrier.
+    /// Rejoin this carrier to its exact four-row ledger lineage.
+    pub(in crate::sumeragi) fn validates_in_ledger(
+        &self,
+        verified: &VerifiedHeightContext,
+        ledger: &LifecycleLedgerV1,
+        installed_apply_ordinal: u128,
+    ) -> bool {
+        self.validates(verified)
+            && ledger.exactly_matches_recovered_decision_apply_carrier(
+                &self.fetch,
+                &self.lineage,
+                installed_apply_ordinal,
+            )
+    }
+
+    /// Return the attached physical digest.
     pub(in crate::sumeragi) fn installed_digest(&self) -> LifecycleDigest {
         LifecycleDigest::new(*self.apply_pending.exact_effect_identity().as_ref())
     }
-
     /// Return the immutable lifecycle context fixed by the verified projection.
     pub(in crate::sumeragi) const fn context(&self) -> LifecycleContext {
         self.context
     }
-
     /// Borrow the closed body lineage only for fixed recovery/record oracles.
     pub(in crate::sumeragi) const fn lineage(&self) -> &RecoveredDecisionApplyCandidateLineageV1 {
         &self.lineage
     }
-
     /// Compare a reconstructed candidate with the sole retained live Apply.
     pub(in crate::sumeragi) fn exactly_matches_candidate(
         &self,
@@ -4565,11 +6722,7 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
         self.exact_body_binding() && self.lineage.exactly_matches_apply_candidate(candidate)
     }
 
-    /// Project one registry-minted dispatch identity into the dedicated worker task.
-    ///
-    /// The fixed projection revalidates every retained body/effect/pending
-    /// binding and passes only the exact Apply subject, CommitQC, and validated
-    /// receipt to the worker boundary. There is no generic parts accessor.
+    /// Project a registry identity and exact Apply material into the worker task.
     pub(in crate::sumeragi) fn project_recovered_apply_task(
         &self,
         identity: RecoveredDecisionApplyDispatchIdentityV1,
@@ -4596,7 +6749,6 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
             ),
         )
     }
-
     /// Bind one applied worker result back to this exact installed carrier.
     ///
     /// The registry-minted permit proves the active lease and in-flight key.
@@ -4645,7 +6797,6 @@ impl RecoveredDecisionApplyRegistryCarrierV1 {
         })
     }
 }
-
 impl PreparedRecoveredDecisionApplyAdapterCompletionV1<'_> {
     /// Install the already-checked reducer successor after durable settlement.
     ///
@@ -4684,7 +6835,6 @@ impl PreparedRecoveredDecisionApplyAdapterCompletionV1<'_> {
         }
     }
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
 impl PreparedDirectValidationSucceededApply<'_> {
     /// Borrow the exact canonical application effect derived from the Decision.
@@ -4692,7 +6842,6 @@ impl PreparedDirectValidationSucceededApply<'_> {
         &self.apply_effect
     }
 }
-
 /// Borrow-bound applied validation which emits one exact safety-WAL request.
 ///
 /// The complete core `Persist` effect stays sealed here. In particular this
@@ -4708,7 +6857,6 @@ struct PreparedDirectValidationSucceededPersist<'a> {
     persist_effect: reducer::Effect,
     next_fence_generation: u64,
 }
-
 /// Closed classification of one direct successful deterministic validation.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4726,7 +6874,6 @@ enum DirectValidationSucceededPreparation<'a> {
     /// Validation applied and emitted one exact safety-WAL effect.
     Persist(PreparedDirectValidationSucceededPersist<'a>),
 }
-
 // READY_DURABLE_VALIDATE_ADAPTER_PREVIEW_BEGIN
 /// Opaque adapter-owned half of one fixed Ready Validate preview join.
 ///
@@ -4738,7 +6885,6 @@ enum DirectValidationSucceededPreparation<'a> {
 pub(crate) struct SealedReadyDurableValidateAdapterPreview<'a>(
     ReadyDurableValidateAdapterPreviewKind<'a>,
 );
-
 /// Closed adapter classifications accepted by the fixed registry join.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[allow(dead_code)]
@@ -4762,7 +6908,6 @@ enum ReadyDurableValidateAdapterPreviewKind<'a> {
     /// Deterministic rejection prepared one exact invalid-body report.
     RejectedReport(PreparedDirectValidationFailedReport<'a>),
 }
-
 /// Closed publication shape retained after the adapter finishes every
 /// fallible, non-durable Ready Validate refinement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4787,7 +6932,6 @@ pub(crate) enum ReadyDurableValidateAdapterPublicationKind {
     /// Deterministic rejection prepared one exact invalid-body report.
     RejectedReport,
 }
-
 /// Opaque, drop-inert adapter publication preflight for one Ready Validate row.
 ///
 /// Every variant retains the exclusive adapter borrow and all staged state.
@@ -4798,7 +6942,6 @@ pub(crate) enum ReadyDurableValidateAdapterPublicationKind {
 pub(crate) struct PreparedReadyDurableValidateAdapterPublication<'a>(
     ReadyDurableValidateAdapterPublicationState<'a>,
 );
-
 /// Adapter-owned half of one closed invalid-body replay pre-admission cut.
 ///
 /// The rejected preview, report effect, derived child binding, and canonical
@@ -4812,9 +6955,8 @@ pub(in crate::sumeragi) struct PreparedInvalidBodyReportAdapterReplay<'a> {
     child_pending: PendingRuntimeEffectBinding,
     replay_evidence: InvalidBodyReportReplayEvidenceV1,
 }
-
 #[cfg_attr(not(test), allow(dead_code))]
-impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
+impl PreparedReadyDurableValidateAdapterPublication<'_> {
     /// Return only the exact closed publication discriminator.
     pub(crate) const fn kind(&self) -> ReadyDurableValidateAdapterPublicationKind {
         match &self.0 {
@@ -4847,7 +6989,6 @@ impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
             }
         }
     }
-
     /// Return whether this preflight retains the supplied exact emitted child.
     ///
     /// No effect bytes or staged adapter state escape this equality oracle.
@@ -4872,7 +7013,6 @@ impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
         }
     }
 }
-
 impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
     /// Consume only the exact rejected-report branch into canonical replay evidence.
     ///
@@ -4943,7 +7083,6 @@ impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
         Ok(sealed)
     }
 }
-
 impl PreparedInvalidBodyReportAdapterReplay<'_> {
     /// Compare the complete adapter report and canonical replay envelope with
     /// one already-retained Validate origin without exposing either side.
@@ -4980,7 +7119,6 @@ impl PreparedInvalidBodyReportAdapterReplay<'_> {
                 &self.child_pending,
             )
     }
-
     /// Project the exact report candidate while this adapter half remains
     /// nested under its registry-owned replay token.
     ///
@@ -5009,7 +7147,6 @@ impl PreparedInvalidBodyReportAdapterReplay<'_> {
             )
     }
 }
-
 /// Private retained authority for every prepared publication branch.
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[allow(dead_code)]
@@ -5024,7 +7161,6 @@ enum ReadyDurableValidateAdapterPublicationState<'a> {
     RejectedNoEffect(PreparedDirectValidationFailedNoEffect<'a>),
     RejectedReport(PreparedDirectValidationFailedReport<'a>),
 }
-
 /// Purely preflighted `Persist -> Persisted -> Sign` branch.
 ///
 /// The encoded payload is retained but unappended. The reducer and registry are
@@ -5045,7 +7181,6 @@ struct PreparedReadyDurableValidatePersistPublication<'a> {
     registered_prepare: Option<RegisteredPrepareValidateSignCapability>,
     next_fence_generation: u64,
 }
-
 // READY_DURABLE_VALIDATE_LIVE_SIGN_BEGIN
 /// Pre-WAL Ready-Validate vote publication bound to the exact installed
 /// Validate predecessor without exposing either pending binding.
@@ -5055,7 +7190,6 @@ pub(in crate::sumeragi) struct PreparedReadyDurableValidateBoundSignPublication<
     prepared: PreparedReadyDurableValidatePersistPublication<'a>,
     child_pending: PendingRuntimeEffectBinding,
 }
-
 /// Post-fsync Ready-Validate vote authority.
 ///
 /// The reducer, registry, and fence remain staged until the lifecycle-ledger
@@ -5079,7 +7213,6 @@ pub(in crate::sumeragi) struct PreparedReadyDurableValidatePersistedSign<'a> {
     next_fence_generation: u64,
     armed: bool,
 }
-
 /// Opaque ownership-retaining failure from the real live-WAL Sign append.
 ///
 /// A pre-WAL contract mismatch retains the complete bound token. Any append
@@ -5090,7 +7223,6 @@ pub(in crate::sumeragi) struct PreparedReadyDurableValidatePersistedSign<'a> {
 pub(in crate::sumeragi) struct ReadyDurableValidateSignWalError<'a> {
     failure: ReadyDurableValidateSignWalFailure<'a>,
 }
-
 #[allow(variant_size_differences, clippy::large_enum_variant)]
 #[allow(dead_code)]
 enum ReadyDurableValidateSignWalFailure<'a> {
@@ -5102,7 +7234,6 @@ enum ReadyDurableValidateSignWalFailure<'a> {
         _error: AdapterError,
     },
 }
-
 impl Drop for PreparedReadyDurableValidatePersistedSign<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -5110,7 +7241,6 @@ impl Drop for PreparedReadyDurableValidatePersistedSign<'_> {
         }
     }
 }
-
 impl PreparedReadyDurableValidatePersistedSign<'_> {
     fn post_wal_publication_is_exact(&self) -> bool {
         let (
@@ -5176,11 +7306,10 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
             && validation_tag == persist_tag
             && persist_tag == persisted_tag
             && persisted_tag == sign_tag
-            && id == entry.id()
+            && *id == entry.id()
             && next_reducer.pending_persistence_record().is_none()
             && next_reducer.awaiting_signature() == Some(message)
     }
-
     /// Project the already-authorized post-WAL child without repeating pending
     /// refinement or exposing effect/replay parts.
     pub(in crate::sumeragi) fn project_validate_sign_candidate(
@@ -5196,7 +7325,6 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
             .expect("exact post-WAL publication retains its Sign seal")
             .project_sealed_validate_sign_candidate(permit, verified)
     }
-
     /// Consume the nested Sign seal into one closed ordinary registry carrier.
     ///
     /// Failure returns the complete armed token. Success still publishes
@@ -5225,7 +7353,6 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
             }
         }
     }
-
     /// Match the closed prepared work against the staged coordinator digest.
     pub(in crate::sumeragi) fn registry_work_matches(
         &self,
@@ -5241,7 +7368,6 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
                 .as_ref()
                 .is_some_and(|work| work.validates_publication(owner, ordinal, slot, digest))
     }
-
     /// Publish the prechecked registry child and staged adapter state after
     /// exact LedgerV1 fsync.
     ///
@@ -5284,7 +7410,6 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
             .sign_core_effect
             .take()
             .expect("pre-fsync publication retains its Sign effect");
-
         work.install_into(reservation);
         self.adapter.reducer = next_reducer;
         self.adapter.registry = next_registry;
@@ -5306,7 +7431,6 @@ impl PreparedReadyDurableValidatePersistedSign<'_> {
         super::status::set_v2_status(committed_status);
     }
 }
-
 impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
     /// Bind only a `ValidatedPersist` branch to the registry-minted exact
     /// Validate predecessor. A wrong branch or failed refinement returns this
@@ -5329,7 +7453,6 @@ impl<'a> PreparedReadyDurableValidateAdapterPublication<'a> {
         }
     }
 }
-
 impl<'a> PreparedReadyDurableValidatePersistPublication<'a> {
     fn bind_validate_sign_predecessor(
         self,
@@ -5349,7 +7472,6 @@ impl<'a> PreparedReadyDurableValidatePersistPublication<'a> {
         })
     }
 }
-
 #[allow(dead_code)]
 impl<'a> PreparedReadyDurableValidateBoundSignPublication<'a> {
     fn pre_wal_is_exact(&self) -> bool {
@@ -5378,7 +7500,6 @@ impl<'a> PreparedReadyDurableValidateBoundSignPublication<'a> {
                 })
             && prepared.expected_wal_sequence.checked_add(1) == Some(entry.id().get())
     }
-
     /// Append and fsync the exact pre-encoded WAL payload, then mint the live
     /// frame identity solely from the returned receipt and retained frame.
     #[allow(clippy::result_large_err, clippy::too_many_lines)]
@@ -5431,7 +7552,7 @@ impl<'a> PreparedReadyDurableValidateBoundSignPublication<'a> {
         // boundary without weakening the production WAL API.
         let frame_sequence = receipt.sequence();
         let frame_hash = receipt.frame_hash();
-        let post_wal = (|| {
+        let post_wal: Result<SealedLiveWalPersistedEffectV1, AdapterError> = (|| {
             let frame = adapter.wal.recovered_records().last().ok_or(
                 AdapterError::WalFrameIdentityMismatch {
                     frame_sequence,
@@ -5486,7 +7607,6 @@ impl<'a> PreparedReadyDurableValidateBoundSignPublication<'a> {
             }
         };
         debug_assert!(persisted_sign.exactly_binds_validate_sign_pending());
-
         // Build the exact post-commit status before LifecycleLedgerV1 can
         // advance. Temporarily installing the already-preflighted reducer and
         // registry is publication-inert: the old adapter state and armed WAL
@@ -5539,14 +7659,12 @@ impl<'a> PreparedReadyDurableValidateBoundSignPublication<'a> {
         })
     }
 }
-
 impl PreparedReadyDurableValidatePersistPublication<'_> {
     fn child_pending_is_exact(&self, pending: &PendingRuntimeEffectBinding) -> bool {
         pending.exactly_binds_adapter_effect(&self.sign_effect)
     }
 }
 // READY_DURABLE_VALIDATE_LIVE_SIGN_END
-
 impl<'a> SealedReadyDurableValidateAdapterPreview<'a> {
     /// Consume the sealed preview into a fully checked, still-inert publication.
     ///
@@ -5590,7 +7708,6 @@ impl<'a> SealedReadyDurableValidateAdapterPreview<'a> {
         Ok(PreparedReadyDurableValidateAdapterPublication(state))
     }
 }
-
 impl<'a> PreparedDirectValidationSucceededPersist<'a> {
     fn preflight_publication(
         self,
@@ -5624,7 +7741,6 @@ impl<'a> PreparedDirectValidationSucceededPersist<'a> {
         if next_reducer.pending_persistence_record() != Some(entry.record()) {
             return Err(AdapterError::ReadyDurableValidatePublicationContractViolation);
         }
-
         let expected_wal_sequence = match adapter.wal.recovered_records().last() {
             Some(record) => record
                 .sequence()
@@ -5637,7 +7753,6 @@ impl<'a> PreparedDirectValidationSucceededPersist<'a> {
         }
         let encoded_wal_payload =
             next_registry.encode_wal_entry(&entry, adapter.aggregator.as_ref())?;
-
         let pre_ack_fence = ReducerFenceProjection {
             pending_persistence: next_reducer.pending_persistence_record().cloned(),
             awaiting_signature: next_reducer.awaiting_signature().cloned(),
@@ -5699,7 +7814,6 @@ impl<'a> PreparedDirectValidationSucceededPersist<'a> {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         Ok(PreparedReadyDurableValidatePersistPublication {
             _adapter: adapter,
             next_reducer,
@@ -5717,13 +7831,11 @@ impl<'a> PreparedDirectValidationSucceededPersist<'a> {
     }
 }
 // READY_DURABLE_VALIDATE_ADAPTER_PREVIEW_END
-
 /// Post-finality cleanup result for a reducer height already durable in Kura.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FinalizedV2Height {
     wal_retirement_warning: Option<String>,
 }
-
 impl FinalizedV2Height {
     /// Cleanup diagnostic after Kura already made the decision durable.
     ///
@@ -5733,28 +7845,33 @@ impl FinalizedV2Height {
     pub(crate) fn wal_retirement_warning(&self) -> Option<&str> {
         self.wal_retirement_warning.as_deref()
     }
-}
 
+    /// Consume the cleanup result into its retained warning.
+    ///
+    /// The lifecycle finalization type state keeps this diagnostic beside the
+    /// typed Kura receipt until output rollover has crossed its durable
+    /// handoff. It exposes no reducer, WAL, or serviced-candidate owner.
+    pub(in crate::sumeragi) fn into_wal_retirement_warning(self) -> Option<String> {
+        self.wal_retirement_warning
+    }
+}
 /// Canonical consensus input whose structure and cryptography were verified.
 ///
 /// The tuple field is private so networking code cannot manufacture the token
 /// without passing [`SumeragiV2Adapter::authenticate`].
 #[derive(Clone)]
 pub(crate) struct AuthenticatedConsensusMessage(wire::ConsensusMessageV2);
-
 impl AuthenticatedConsensusMessage {
     /// Borrow the cryptographically authenticated consensus payload.
     pub(crate) const fn payload(&self) -> &wire::ConsensusMessageV2Payload {
         &self.0.payload
     }
-
     /// Borrow the complete authenticated envelope for exact process-local
     /// ownership association. The private constructor remains the only way to
     /// mint this token.
     pub(crate) const fn wire_envelope(&self) -> &wire::ConsensusMessageV2 {
         &self.0
     }
-
     /// Return whether two authenticated tokens contain the exact same
     /// deterministic wire envelope.
     ///
@@ -5764,7 +7881,6 @@ impl AuthenticatedConsensusMessage {
     pub(crate) fn same_wire_envelope(&self, other: &Self) -> bool {
         self.0 == other.0
     }
-
     /// Return whether this authenticated token contains the supplied exact
     /// deterministic wire envelope.
     ///
@@ -5775,26 +7891,22 @@ impl AuthenticatedConsensusMessage {
     pub(crate) fn matches_wire_envelope(&self, message: &wire::ConsensusMessageV2) -> bool {
         self.0 == *message
     }
-
     /// Canonical bytes of the exact authenticated envelope retained by this
     /// process-local token.
     pub(crate) fn canonical_wire_bytes(&self) -> Vec<u8> {
         self.0.encode()
     }
-
     /// Clone the exact authenticated envelope for fair-ingress unit fixtures.
     #[cfg(test)]
     pub(crate) fn wire_envelope_for_test(&self) -> wire::ConsensusMessageV2 {
         self.0.clone()
     }
-
     /// Construct an authenticated token for scheduling-boundary unit tests.
     #[cfg(test)]
     pub(crate) fn for_test(message: wire::ConsensusMessageV2) -> Self {
         Self(message)
     }
 }
-
 /// Full trusted evidence retained while a body-pipeline completion waits in
 /// the adapter's Busy-deferred lane.
 ///
@@ -5830,7 +7942,6 @@ pub(crate) enum BodyPipelineCompletionEvidence {
         subject: wire::BlockSubject,
     },
 }
-
 /// Decision-time disposition for one exact local-proposal completion owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecisionLocalProposalDisposition {
@@ -5841,7 +7952,6 @@ pub(crate) enum DecisionLocalProposalDisposition {
     /// The queued trusted evidence conflicts with the installed Decision.
     Conflict,
 }
-
 /// Classify one queued local-proposal completion against a durable Decision.
 ///
 /// `None` means the completion does not belong to the selected durable body.
@@ -5883,7 +7993,6 @@ pub(crate) fn classify_decided_local_proposal(
         },
     )
 }
-
 #[derive(Clone, Debug)]
 struct DeferredInput {
     admission_ordinal: u128,
@@ -5898,11 +8007,9 @@ struct DeferredInput {
     admitted_at: Instant,
     eligible_skips: u64,
 }
-
 struct DeferPolicyOutcome {
     outcome: AdapterOutcome,
 }
-
 impl PartialEq for DeferredInput {
     fn eq(&self, other: &Self) -> bool {
         self.event == other.event
@@ -5913,9 +8020,7 @@ impl PartialEq for DeferredInput {
             && self.authenticated_wire_identity == other.authenticated_wire_identity
     }
 }
-
 impl Eq for DeferredInput {}
-
 /// Actor-owned source of process-local deferred admission ordinals.
 ///
 /// The source is deliberately shared across height adapters. Replacing an
@@ -5927,12 +8032,10 @@ pub(crate) struct DeferredAdmissionOrdinalSource {
     state: Arc<Mutex<DeferredAdmissionOrdinalState>>,
     identity: Arc<()>,
 }
-
 #[derive(Debug)]
 struct DeferredAdmissionOrdinalState {
     next: u128,
 }
-
 impl DeferredAdmissionOrdinalSource {
     /// Construct an actor-global source whose first successful admission uses
     /// `first`.
@@ -5946,7 +8049,6 @@ impl DeferredAdmissionOrdinalSource {
             identity: Arc::new(()),
         }
     }
-
     fn mint(
         &self,
         origin: DeferredAdmissionOrigin,
@@ -5975,7 +8077,6 @@ impl DeferredAdmissionOrdinalSource {
             unbound_fixture: false,
         })
     }
-
     #[cfg(test)]
     fn next_for_test(&self) -> u128 {
         self.state
@@ -5984,13 +8085,11 @@ impl DeferredAdmissionOrdinalSource {
             .next
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredAdmissionOrigin {
     LocalOrCausal,
     DirectAuthenticated,
 }
-
 impl DeferredAdmissionOrigin {
     const fn code(self) -> u8 {
         match self {
@@ -5998,12 +8097,10 @@ impl DeferredAdmissionOrigin {
             Self::DirectAuthenticated => 1,
         }
     }
-
     const fn is_authenticated(self) -> bool {
         matches!(self, Self::DirectAuthenticated)
     }
 }
-
 /// Runtime-owned fields frozen when one Busy occurrence crosses the adapter
 /// boundary.
 ///
@@ -6019,7 +8116,6 @@ struct DeferredRuntimeOwnershipBinding {
     source_physical_ordinal: Option<u64>,
     physical_cut: u128,
 }
-
 impl DeferredRuntimeOwnershipBinding {
     fn validate_exact(&self) -> bool {
         self.initial_lifecycle_ordinal != 0
@@ -6029,7 +8125,6 @@ impl DeferredRuntimeOwnershipBinding {
                 .is_none_or(|source| u128::from(source) < self.physical_cut)
     }
 }
-
 #[derive(Clone, Debug)]
 struct DeferredAdmissionCapability {
     ordinal: u128,
@@ -6041,7 +8136,6 @@ struct DeferredAdmissionCapability {
     #[cfg(test)]
     unbound_fixture: bool,
 }
-
 impl PartialEq for DeferredAdmissionCapability {
     fn eq(&self, other: &Self) -> bool {
         self.ordinal == other.ordinal
@@ -6068,9 +8162,7 @@ impl PartialEq for DeferredAdmissionCapability {
             }
     }
 }
-
 impl Eq for DeferredAdmissionCapability {}
-
 impl DeferredAdmissionCapability {
     fn pending() -> Self {
         Self {
@@ -6084,7 +8176,6 @@ impl DeferredAdmissionCapability {
             unbound_fixture: false,
         }
     }
-
     #[cfg(test)]
     fn for_test(ordinal: u128) -> Self {
         Self {
@@ -6097,39 +8188,32 @@ impl DeferredAdmissionCapability {
             unbound_fixture: true,
         }
     }
-
     #[cfg(test)]
     fn for_authenticated_test(ordinal: u128) -> Self {
         let mut capability = Self::for_test(ordinal);
         capability.origin = DeferredAdmissionOrigin::DirectAuthenticated;
         capability
     }
-
     fn claim_adapter_service_once(&self) -> bool {
         self.adapter_service_claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
-
     fn adapter_service_is_claimed(&self) -> bool {
         self.adapter_service_claimed.load(Ordering::Acquire)
     }
-
     fn claim_runtime_handoff_once(&self) -> bool {
         self.runtime_handoff_claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
-
     fn runtime_handoff_is_claimed(&self) -> bool {
         self.runtime_handoff_claimed.load(Ordering::Acquire)
     }
-
     fn runtime_ownership_seal(&self) -> Option<DeferredRuntimeOwnershipSeal> {
         DeferredRuntimeOwnershipSeal::from_capability(self)
     }
 }
-
 /// Opaque adapter-issued seal for the runtime owner attached to one Busy
 /// occurrence.
 ///
@@ -6149,7 +8233,6 @@ pub(crate) struct DeferredRuntimeOwnershipSeal {
     #[cfg(test)]
     unbound_fixture: bool,
 }
-
 impl PartialEq for DeferredRuntimeOwnershipSeal {
     fn eq(&self, other: &Self) -> bool {
         self.admission_ordinal == other.admission_ordinal
@@ -6177,9 +8260,7 @@ impl PartialEq for DeferredRuntimeOwnershipSeal {
             }
     }
 }
-
 impl Eq for DeferredRuntimeOwnershipSeal {}
-
 impl DeferredRuntimeOwnershipSeal {
     fn from_capability(capability: &DeferredAdmissionCapability) -> Option<Self> {
         let binding = capability.runtime_ownership.clone()?;
@@ -6197,7 +8278,6 @@ impl DeferredRuntimeOwnershipSeal {
         seal.projection_hash = deferred_runtime_ownership_seal_projection_hash(&seal);
         seal.validate_identity().then_some(seal)
     }
-
     fn matches_capability(&self, capability: &DeferredAdmissionCapability) -> bool {
         self.validate_identity()
             && self.admission_ordinal == capability.ordinal
@@ -6223,7 +8303,6 @@ impl DeferredRuntimeOwnershipSeal {
                 }
             }
     }
-
     /// Validate immutable capability identity independently of mutable claim
     /// state.
     pub(crate) fn validate_identity(&self) -> bool {
@@ -6231,14 +8310,12 @@ impl DeferredRuntimeOwnershipSeal {
             && self.origin.is_authenticated() == self.binding.authenticated_ingress
             && self.projection_hash == deferred_runtime_ownership_seal_projection_hash(self)
     }
-
     /// Whether the exact Busy occurrence remains retained and unclaimed.
     pub(crate) fn still_retained(&self) -> bool {
         self.validate_identity()
             && !self.adapter_service_claimed.load(Ordering::Acquire)
             && !self.runtime_handoff_claimed.load(Ordering::Acquire)
     }
-
     /// Whether this seal came from the runtime actor's exact deferred ordinal
     /// source rather than a same-number foreign capability.
     pub(crate) fn belongs_to(&self, source: &DeferredAdmissionOrdinalSource) -> bool {
@@ -6252,7 +8329,6 @@ impl DeferredRuntimeOwnershipSeal {
             exact
         }
     }
-
     /// Match the immutable runtime fields carried by a deferred wrapper.
     pub(crate) fn matches_runtime_owner(
         &self,
@@ -6273,22 +8349,18 @@ impl DeferredRuntimeOwnershipSeal {
                 lifecycle_ordinal == self.binding.initial_lifecycle_ordinal
             }
     }
-
     /// Actor-global adapter ordinal sealed into this exact capability.
     pub(crate) const fn admission_ordinal(&self) -> u128 {
         self.admission_ordinal
     }
-
     /// Logical owner at the instant the adapter admitted this Busy occurrence.
     pub(crate) const fn initial_lifecycle_ordinal(&self) -> u128 {
         self.binding.initial_lifecycle_ordinal
     }
-
     /// Process-local integrity projection used by enclosing scheduler evidence.
     pub(crate) const fn projection_hash(&self) -> &Hash {
         &self.projection_hash
     }
-
     /// Construct a capability-consistent seal for scheduler-shell tests which
     /// do not instantiate the production adapter.
     #[cfg(test)]
@@ -6316,7 +8388,6 @@ impl DeferredRuntimeOwnershipSeal {
             .runtime_ownership_seal()
             .expect("test runtime ownership binding is exact")
     }
-
     /// Construct a seal from a real, independently owned ordinal source so
     /// runtime tests can distinguish same-number foreign capabilities from the
     /// deliberate unbound fake-driver fixture above.
@@ -6349,7 +8420,6 @@ impl DeferredRuntimeOwnershipSeal {
             .expect("foreign test runtime ownership binding is exact")
     }
 }
-
 fn deferred_runtime_ownership_seal_projection_hash(seal: &DeferredRuntimeOwnershipSeal) -> Hash {
     let mut projection = Vec::new();
     projection.extend_from_slice(b"iroha:sumeragi:v2:deferred-runtime-owner:v1");
@@ -6375,7 +8445,6 @@ fn deferred_runtime_ownership_seal_projection_hash(seal: &DeferredRuntimeOwnersh
     projection.push(u8::from(seal.unbound_fixture));
     Hash::new(projection)
 }
-
 /// Immutable adapter-issued identity of one still-retained Busy occurrence.
 ///
 /// Unlike a service token, this snapshot does not claim or remove the owner.
@@ -6390,7 +8459,6 @@ pub(crate) struct DeferredOccurrenceOwnershipEvidence {
     admission_capability: DeferredAdmissionCapability,
     projection_hash: Hash,
 }
-
 impl DeferredOccurrenceOwnershipEvidence {
     fn from_input(input: &DeferredInput, source: &DeferredAdmissionOrdinalSource) -> Option<Self> {
         let source_is_exact = Arc::ptr_eq(
@@ -6426,7 +8494,6 @@ impl DeferredOccurrenceOwnershipEvidence {
         evidence.projection_hash = deferred_occurrence_ownership_projection_hash(&evidence);
         evidence.validate_exact().then_some(evidence)
     }
-
     /// Mint one exact local/causal Busy capability and its matching runtime
     /// seal for serialized-runtime boundary tests.
     #[cfg(test)]
@@ -6460,7 +8527,6 @@ impl DeferredOccurrenceOwnershipEvidence {
         assert!(evidence.validate_exact());
         (evidence, runtime_seal)
     }
-
     /// Validate the private actor capability and immutable provenance bit.
     pub(crate) fn validate_exact(&self) -> bool {
         self.admission_capability.ordinal == self.admission_ordinal
@@ -6476,7 +8542,6 @@ impl DeferredOccurrenceOwnershipEvidence {
             )
             && self.projection_hash == deferred_occurrence_ownership_projection_hash(self)
     }
-
     /// Whether the underlying occurrence remains retained and neither service
     /// seam has claimed it yet.
     pub(crate) fn still_retained(&self) -> bool {
@@ -6484,22 +8549,18 @@ impl DeferredOccurrenceOwnershipEvidence {
             && !self.admission_capability.adapter_service_is_claimed()
             && !self.admission_capability.runtime_handoff_is_claimed()
     }
-
     /// Adapter-global Busy admission ordinal owned by this snapshot.
     pub(crate) const fn admission_ordinal(&self) -> u128 {
         self.admission_ordinal
     }
-
     /// Whether the occurrence itself directly carried authenticated ingress.
     pub(crate) const fn is_authenticated_ingress(&self) -> bool {
         self.authenticated_ingress
     }
-
     /// Process-local integrity projection consumed by runtime evidence.
     pub(crate) const fn projection_hash(&self) -> &Hash {
         &self.projection_hash
     }
-
     /// Bind a live occurrence snapshot to a previously retained runtime seal.
     pub(crate) fn matches_runtime_ownership_seal(
         &self,
@@ -6507,7 +8568,6 @@ impl DeferredOccurrenceOwnershipEvidence {
     ) -> bool {
         self.validate_exact() && seal.matches_capability(&self.admission_capability)
     }
-
     /// Live-map form of [`Self::matches_runtime_ownership_seal`].
     pub(crate) fn matches_retained_runtime_ownership_seal(
         &self,
@@ -6515,14 +8575,12 @@ impl DeferredOccurrenceOwnershipEvidence {
     ) -> bool {
         self.still_retained() && seal.still_retained() && self.matches_runtime_ownership_seal(seal)
     }
-
     /// Whether this occurrence was minted by the supplied actor-owned source.
     pub(crate) fn belongs_to(&self, source: &DeferredAdmissionOrdinalSource) -> bool {
         self.validate_exact()
             && Arc::ptr_eq(&self.admission_capability.source_identity, &source.identity)
     }
 }
-
 fn deferred_occurrence_ownership_projection_hash(
     evidence: &DeferredOccurrenceOwnershipEvidence,
 ) -> Hash {
@@ -6549,7 +8607,6 @@ fn deferred_occurrence_ownership_projection_hash(
     }
     Hash::new(projection)
 }
-
 /// Three bounded classes in the adapter-owned Busy-deferred lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeferredPriority {
@@ -6562,7 +8619,6 @@ pub(crate) enum DeferredPriority {
     /// Proposals and individual control votes.
     Normal,
 }
-
 impl DeferredPriority {
     const fn code(self) -> u8 {
         match self {
@@ -6572,7 +8628,6 @@ impl DeferredPriority {
         }
     }
 }
-
 /// Typed reducer-event discriminant retained by a deferred service token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeferredEventKind {
@@ -6609,7 +8664,6 @@ pub(crate) enum DeferredEventKind {
     /// Local application completion.
     ApplicationCompleted,
 }
-
 impl DeferredEventKind {
     const fn code(self) -> u8 {
         match self {
@@ -6632,7 +8686,6 @@ impl DeferredEventKind {
         }
     }
 }
-
 /// Exact local retagging relation for one selected deferred occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeferredRetagRelation {
@@ -6646,7 +8699,6 @@ pub(crate) enum DeferredRetagRelation {
         to: reducer::EventTag,
     },
 }
-
 /// Per-class deferred queue lengths around one exact service selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DeferredQueueLengths {
@@ -6657,19 +8709,16 @@ pub(crate) struct DeferredQueueLengths {
     /// Normal-lane owners.
     pub(crate) normal: u64,
 }
-
 impl DeferredQueueLengths {
     fn total(self) -> u64 {
         self.checked_total()
             .expect("bounded deferred queue totals fit u64")
     }
-
     fn checked_total(self) -> Option<u64> {
         self.completion
             .checked_add(self.progress)?
             .checked_add(self.normal)
     }
-
     const fn for_priority(self, priority: DeferredPriority) -> u64 {
         match priority {
             DeferredPriority::Completion => self.completion,
@@ -6678,7 +8727,6 @@ impl DeferredQueueLengths {
         }
     }
 }
-
 /// Adapter-private authority for one exact Busy-deferred queue removal.
 ///
 /// Public length/cursor projections are useful for rank checking, but a
@@ -6703,7 +8751,6 @@ struct DeferredQueueSelectionSeal {
     selected_evidence_hash: Hash,
     projection_hash: Hash,
 }
-
 impl PartialEq for DeferredQueueSelectionSeal {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.source_identity, &other.source_identity)
@@ -6725,9 +8772,7 @@ impl PartialEq for DeferredQueueSelectionSeal {
             && self.projection_hash == other.projection_hash
     }
 }
-
 impl Eq for DeferredQueueSelectionSeal {}
-
 fn deferred_queue_selection_projection_hash(seal: &DeferredQueueSelectionSeal) -> Hash {
     let mut projection = Vec::new();
     projection.extend_from_slice(b"iroha:sumeragi:v2:deferred-queue-selection:v1");
@@ -6763,7 +8808,6 @@ fn deferred_queue_selection_projection_hash(seal: &DeferredQueueSelectionSeal) -
     append_deferred_projection_field(&mut projection, seal.selected_evidence_hash.as_ref());
     Hash::new(projection)
 }
-
 impl DeferredQueueSelectionSeal {
     #[allow(clippy::too_many_arguments)]
     fn mint(
@@ -6799,7 +8843,6 @@ impl DeferredQueueSelectionSeal {
         seal.projection_hash = deferred_queue_selection_projection_hash(&seal);
         seal.validate_identity().then_some(seal)
     }
-
     fn validate_identity(&self) -> bool {
         let eligible_count = self
             .eligible_queue_lengths_before
@@ -6836,7 +8879,6 @@ impl DeferredQueueSelectionSeal {
                     == self.queue_lengths_after.for_priority(priority)
             })
     }
-
     fn matches_evidence(&self, evidence: &DeferredServiceEvidence) -> bool {
         let source_is_exact = Arc::ptr_eq(
             &self.source_identity,
@@ -6864,7 +8906,6 @@ impl DeferredQueueSelectionSeal {
             && self.selected_evidence_hash == evidence.projection_hash
             && self.selected_evidence_hash == deferred_service_projection_hash(evidence)
     }
-
     fn matches_eligible_admission_ordinals(&self, eligible: &BTreeSet<u128>) -> bool {
         self.validate_identity()
             && self.eligible_admission_ordinals.len() == eligible.len()
@@ -6874,7 +8915,6 @@ impl DeferredQueueSelectionSeal {
                 .copied()
                 .eq(eligible.iter().copied())
     }
-
     fn claim_adapter_selection_once(&self) -> bool {
         self.validate_identity()
             && self
@@ -6882,12 +8922,10 @@ impl DeferredQueueSelectionSeal {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
     }
-
     fn adapter_selection_is_claimed(&self) -> bool {
         self.adapter_selection_claimed.load(Ordering::Acquire)
     }
 }
-
 /// Exact process-local owner discharged by one Busy-deferred service turn.
 ///
 /// The full typed events remain process-local and make semantic identity
@@ -6941,7 +8979,6 @@ pub(crate) struct DeferredServiceEvidence {
     admission_capability: DeferredAdmissionCapability,
     selection_seal: Option<DeferredQueueSelectionSeal>,
 }
-
 impl DeferredServiceEvidence {
     /// Construct one internally consistent Completion-lane token for scheduler
     /// shell tests which use a fake driver rather than a real adapter.
@@ -7026,7 +9063,6 @@ impl DeferredServiceEvidence {
         assert!(evidence.validate_exact());
         evidence
     }
-
     /// Return whether every redundant field and rank transition still matches
     /// the exact selected occurrence.
     pub(crate) fn validate_exact(&self) -> bool {
@@ -7161,12 +9197,10 @@ impl DeferredServiceEvidence {
         };
         retag_is_exact && self.projection_hash == deferred_service_projection_hash(self)
     }
-
     /// Return whether this token owns the supplied exact reducer event.
     pub(crate) fn matches_effective_event(&self, event: &reducer::Event) -> bool {
         self.validate_exact() && self.effective_event == *event
     }
-
     /// Return whether the adapter claimed this owner before reducer dispatch.
     pub(crate) fn adapter_service_is_claimed(&self) -> bool {
         self.admission_capability.adapter_service_is_claimed()
@@ -7175,7 +9209,6 @@ impl DeferredServiceEvidence {
                 .as_ref()
                 .is_some_and(DeferredQueueSelectionSeal::adapter_selection_is_claimed)
     }
-
     /// Match the complete target-relative ordinal set supplied by the
     /// serialized runtime before accepting this adapter selection.
     pub(crate) fn matches_eligible_admission_ordinals(&self, eligible: &BTreeSet<u128>) -> bool {
@@ -7185,7 +9218,6 @@ impl DeferredServiceEvidence {
                 .as_ref()
                 .is_some_and(|seal| seal.matches_eligible_admission_ordinals(eligible))
     }
-
     fn claim_adapter_service_once(&self) -> bool {
         self.validate_exact()
             && self
@@ -7194,7 +9226,6 @@ impl DeferredServiceEvidence {
                 .is_some_and(DeferredQueueSelectionSeal::claim_adapter_selection_once)
             && self.admission_capability.claim_adapter_service_once()
     }
-
     /// Atomically consume the adapter-to-runtime handoff once. Cloned or
     /// replayed tokens retain the same process-local capability and fail after
     /// the first successful claim.
@@ -7203,12 +9234,10 @@ impl DeferredServiceEvidence {
             && self.adapter_service_is_claimed()
             && self.admission_capability.claim_runtime_handoff_once()
     }
-
     /// Return whether both production seams consumed this exact occurrence.
     pub(crate) fn service_handoff_is_complete(&self) -> bool {
         self.adapter_service_is_claimed() && self.admission_capability.runtime_handoff_is_claimed()
     }
-
     /// Whether this deferred occurrence originated at authenticated network
     /// ingress and therefore requires the runtime's matching fair-ingress
     /// carrier until service completes.
@@ -7218,7 +9247,6 @@ impl DeferredServiceEvidence {
             DeferredRetagRelation::AuthenticatedIngress { .. }
         )
     }
-
     /// Whether this token retains the exact canonical authenticated envelope
     /// carried by the serialized runtime owner.
     pub(crate) fn matches_authenticated_runtime_bytes(&self, canonical_bytes: &[u8]) -> bool {
@@ -7228,12 +9256,10 @@ impl DeferredServiceEvidence {
                 .as_deref()
                 .is_some_and(|identity| identity == canonical_bytes)
     }
-
     #[cfg(test)]
     pub(crate) fn claim_adapter_service_for_test(&self) -> bool {
         self.claim_adapter_service_once()
     }
-
     /// Attach the fake runtime's exact wrapper fields to this test capability.
     #[cfg(test)]
     pub(crate) fn bind_runtime_ownership_for_test(
@@ -7265,7 +9291,6 @@ impl DeferredServiceEvidence {
             .then(|| self.admission_capability.runtime_ownership_seal())
             .flatten()
     }
-
     /// Return whether this occurrence was minted by the supplied actor-owned
     /// source rather than another runtime actor with an overlapping ordinal.
     pub(crate) fn belongs_to(&self, source: &DeferredAdmissionOrdinalSource) -> bool {
@@ -7279,7 +9304,6 @@ impl DeferredServiceEvidence {
             exact
         }
     }
-
     /// Verify that post-service evidence came from the same adapter capability
     /// whose immutable runtime seal was retained before selection.
     pub(crate) fn matches_runtime_ownership_seal(
@@ -7292,12 +9316,10 @@ impl DeferredServiceEvidence {
             && seal.matches_capability(&self.admission_capability)
     }
 }
-
 struct DeferredServiceSelection {
     input: DeferredInput,
     evidence: DeferredServiceEvidence,
 }
-
 fn deferred_event_kind(event: &reducer::Event) -> DeferredEventKind {
     match event {
         reducer::Event::ResumeAfterReplay { .. } => DeferredEventKind::ResumeAfterReplay,
@@ -7322,7 +9344,6 @@ fn deferred_event_kind(event: &reducer::Event) -> DeferredEventKind {
         reducer::Event::ApplicationCompleted { .. } => DeferredEventKind::ApplicationCompleted,
     }
 }
-
 fn deferred_event_tag(event: &reducer::Event) -> reducer::EventTag {
     match event {
         reducer::Event::ResumeAfterReplay { tag }
@@ -7343,42 +9364,35 @@ fn deferred_event_tag(event: &reducer::Event) -> reducer::EventTag {
         | reducer::Event::ApplicationCompleted { tag, .. } => *tag,
     }
 }
-
 fn append_deferred_projection_field(projection: &mut Vec<u8>, field: &[u8]) {
     let len = u64::try_from(field.len()).expect("bounded deferred projection field fits u64");
     projection.extend_from_slice(&len.to_le_bytes());
     projection.extend_from_slice(field);
 }
-
 fn append_deferred_projection_u64(projection: &mut Vec<u8>, value: u64) {
     append_deferred_projection_field(projection, &value.to_le_bytes());
 }
-
 fn append_deferred_projection_tag(projection: &mut Vec<u8>, tag: reducer::EventTag) {
     append_deferred_projection_u64(projection, tag.height());
     append_deferred_projection_u64(projection, tag.view());
     append_deferred_projection_u64(projection, tag.generation().get());
 }
-
 fn append_deferred_projection_round(projection: &mut Vec<u8>, round: reducer::Round) {
     append_deferred_projection_u64(projection, round.height());
     append_deferred_projection_u64(projection, round.view());
 }
-
 fn append_deferred_projection_phase(projection: &mut Vec<u8>, phase: reducer::Phase) {
     projection.push(match phase {
         reducer::Phase::Prepare => 1,
         reducer::Phase::Commit => 2,
     });
 }
-
 fn append_deferred_projection_signature(
     projection: &mut Vec<u8>,
     signature: &reducer::OpaqueSignature,
 ) {
     append_deferred_projection_field(projection, signature.as_bytes());
 }
-
 fn append_deferred_projection_certificate(
     projection: &mut Vec<u8>,
     certificate: &reducer::QuorumCertificate,
@@ -7399,7 +9413,6 @@ fn append_deferred_projection_certificate(
         append_deferred_projection_signature(projection, share.signature());
     }
 }
-
 fn append_deferred_projection_manifest(
     projection: &mut Vec<u8>,
     manifest: &reducer::PayloadManifest,
@@ -7410,7 +9423,6 @@ fn append_deferred_projection_manifest(
     append_deferred_projection_u64(projection, manifest.byte_len());
     append_deferred_projection_field(projection, &manifest.chunk_count().to_le_bytes());
 }
-
 fn append_deferred_projection_timeout_certificate(
     projection: &mut Vec<u8>,
     certificate: &reducer::TimeoutCertificate,
@@ -7439,7 +9451,6 @@ fn append_deferred_projection_timeout_certificate(
         }
     }
 }
-
 /// Append the semantic identity of a certified occurrence without projecting
 /// the replaceable quorum subset or aggregate-signature carrier.
 fn append_serviced_candidate_certificate(
@@ -7453,7 +9464,6 @@ fn append_serviced_candidate_certificate(
     append_deferred_projection_phase(projection, reference.phase());
     append_deferred_projection_field(projection, reference.subject().as_bytes());
 }
-
 /// Append the semantic timeout occurrence selected by the certified round and
 /// highest Prepare reference. Signer grouping and aggregate bytes are
 /// authenticated carriers, not additional logical owners.
@@ -7471,7 +9481,6 @@ fn append_serviced_candidate_timeout_certificate(
         None => projection.push(0),
     }
 }
-
 fn append_deferred_projection_event(projection: &mut Vec<u8>, event: &reducer::Event) {
     projection.push(deferred_event_kind(event).code());
     append_deferred_projection_tag(projection, deferred_event_tag(event));
@@ -7575,13 +9584,11 @@ fn append_deferred_projection_event(projection: &mut Vec<u8>, event: &reducer::E
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServicedCandidatePolicy {
     /// An already durable occurrence is consumed without re-entering the reducer.
     Suppress,
 }
-
 /// Closed adapter-event projection used by the serviced-identity bound.
 ///
 /// These are exactly the reducer input classes which may retain a transient
@@ -7602,7 +9609,6 @@ enum ServicedCandidateStage {
     ValidationCompleted,
     ApplicationCompleted,
 }
-
 impl ServicedCandidateStage {
     const ALL: [Self; 11] = [
         Self::LocalProposalReady,
@@ -7618,7 +9624,6 @@ impl ServicedCandidateStage {
         Self::ApplicationCompleted,
     ];
     const COUNT: usize = Self::ALL.len();
-
     const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::LocalProposalReady),
@@ -7636,7 +9641,6 @@ impl ServicedCandidateStage {
         }
     }
 }
-
 /// Physical source which makes a volatile producer parent replayable after a
 /// same-height crash.
 ///
@@ -7664,7 +9668,6 @@ enum ProducerParentReplaySource {
     /// Durable Decision recreates Apply until the matching completion arrives.
     DurableDecision,
 }
-
 const fn producer_parent_replay_source_for_stage(
     stage: ServicedCandidateStage,
 ) -> ProducerParentReplaySource {
@@ -7688,7 +9691,6 @@ const fn producer_parent_replay_source_for_stage(
         ServicedCandidateStage::ApplicationCompleted => ProducerParentReplaySource::DurableDecision,
     }
 }
-
 const fn producer_parent_is_locally_reconstructible(stage: ServicedCandidateStage) -> bool {
     matches!(
         producer_parent_replay_source_for_stage(stage),
@@ -7697,7 +9699,6 @@ const fn producer_parent_is_locally_reconstructible(stage: ServicedCandidateStag
             | ProducerParentReplaySource::DurableDecision
     )
 }
-
 fn producer_parent_has_exact_local_replay_binding(
     event: &reducer::Event,
     completion_evidence: Option<&BodyPipelineCompletionEvidence>,
@@ -7733,16 +9734,13 @@ fn producer_parent_has_exact_local_replay_binding(
         }
     }
 }
-
 fn serviced_candidate_stage(event: &reducer::Event) -> Option<ServicedCandidateStage> {
     let stage = serviced_candidate_stage_for_kind_code(deferred_event_kind(event).code())?;
     ServicedCandidateStage::from_code(stage)
 }
-
 fn serviced_candidate_policy(event: &reducer::Event) -> Option<ServicedCandidatePolicy> {
     serviced_candidate_stage(event).map(|_| ServicedCandidatePolicy::Suppress)
 }
-
 fn is_authenticated_ingress_event(event: &reducer::Event) -> bool {
     matches!(
         event,
@@ -7753,7 +9751,6 @@ fn is_authenticated_ingress_event(event: &reducer::Event) -> bool {
             | reducer::Event::TimeoutCertificateReceived { .. }
     )
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServicedCandidateRecordKind {
     /// Same-process memory which prevents an applied identity from re-entering
@@ -7763,7 +9760,6 @@ enum ServicedCandidateRecordKind {
     /// after its asynchronous owner disappeared.
     DurableTerminal,
 }
-
 /// Exact process-local lifecycle owner supplied by the serialized runtime.
 ///
 /// This carrier is deliberately not serialized. The causal key and immutable
@@ -7774,7 +9770,6 @@ struct SelectedProducerLifecycle {
     causal_lifecycle_key: Hash,
     admission_ordinal: u128,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProducerReservationChange {
     Unchanged,
@@ -7785,13 +9780,11 @@ enum ProducerReservationChange {
         durable_previous: Option<ProducerContinuationRecord>,
     },
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProducerReservationToken {
     address: ProducerContinuationAddress,
     change: ProducerReservationChange,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingProducerHandoff {
     token: ProducerContinuationHandoffToken,
@@ -7800,7 +9793,6 @@ struct PendingProducerHandoff {
     durable_terminal_evidence: bool,
     durable_previous: Option<ProducerContinuationRecord>,
 }
-
 /// Exact evidence consumed when a runtime-owned producer reservation retires.
 ///
 /// A concrete successor is acknowledged only after the runtime has installed
@@ -7817,7 +9809,6 @@ pub(crate) enum ProducerContinuationHandoffEvidence {
     /// Exact durable terminal evidence replaces the drained producer.
     DurableTerminal,
 }
-
 /// Classify the only dispositions which consume a serviced-identity slot.
 ///
 /// Authenticated junk, stale/policy rejection, and ordinary duplicates remain
@@ -7839,7 +9830,6 @@ fn serviced_candidate_record_kind(
         None
     }
 }
-
 /// Append a route-neutral event projection which deliberately excludes the
 /// process-local reducer generation and consumer-episode tag. The immutable
 /// height context and semantic source view are projected by the caller.
@@ -7942,7 +9932,6 @@ fn append_serviced_candidate_event(projection: &mut Vec<u8>, event: &reducer::Ev
         }
     }
 }
-
 fn serviced_candidate_event_fields(event: &reducer::Event) -> (wire::View, Option<[u8; 32]>, u8) {
     let tag_view = deferred_event_tag(event).view();
     match event {
@@ -8008,7 +9997,6 @@ fn serviced_candidate_event_fields(event: &reducer::Event) -> (wire::View, Optio
         | reducer::Event::Signed { .. } => (tag_view, None, 0),
     }
 }
-
 fn append_deferred_projection_receipt(projection: &mut Vec<u8>, receipt: &DurableBodyReceipt) {
     append_deferred_projection_field(projection, &receipt.context_id().encode());
     append_deferred_projection_field(projection, &receipt.round().encode());
@@ -8016,7 +10004,6 @@ fn append_deferred_projection_receipt(projection: &mut Vec<u8>, receipt: &Durabl
     append_deferred_projection_field(projection, receipt.manifest_hash().as_ref());
     append_deferred_projection_field(projection, receipt.frame_hash().as_ref());
 }
-
 fn append_deferred_projection_completion_evidence(
     projection: &mut Vec<u8>,
     evidence: Option<&BodyPipelineCompletionEvidence>,
@@ -8071,7 +10058,6 @@ fn append_deferred_projection_completion_evidence(
         }
     }
 }
-
 fn append_deferred_projection_admission(
     projection: &mut Vec<u8>,
     admission: Option<IngressAdmission>,
@@ -8123,7 +10109,6 @@ fn append_deferred_projection_admission(
     projection.push(u8::from(admission.inserted_equivocation));
     projection.push(u8::from(admission.locked_commit_progress));
 }
-
 fn deferred_service_projection_hash(evidence: &DeferredServiceEvidence) -> Hash {
     let mut projection = Vec::new();
     append_deferred_projection_field(&mut projection, &evidence.admission_ordinal.to_le_bytes());
@@ -8180,7 +10165,6 @@ fn deferred_service_projection_hash(evidence: &DeferredServiceEvidence) -> Hash 
     }
     Hash::new(projection)
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredProgressClass {
     LockedCommitVote,
@@ -8189,7 +10173,6 @@ enum DeferredProgressClass {
     CommitCertificate,
     TimeoutCertificate,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredProgressOwner {
     LockedCommitVote(reducer::ValidatorId),
@@ -8198,7 +10181,6 @@ enum DeferredProgressOwner {
     CommitCertificate,
     TimeoutCertificate,
 }
-
 impl DeferredProgressOwner {
     const fn class(self) -> DeferredProgressClass {
         match self {
@@ -8210,7 +10192,6 @@ impl DeferredProgressOwner {
         }
     }
 }
-
 fn deferred_progress_owner(input: &DeferredInput) -> Option<DeferredProgressOwner> {
     if input.protected_progress {
         return match &input.event {
@@ -8240,11 +10221,9 @@ fn deferred_progress_owner(input: &DeferredInput) -> Option<DeferredProgressOwne
         _ => None,
     }
 }
-
 fn deferred_progress_class(input: &DeferredInput) -> Option<DeferredProgressClass> {
     deferred_progress_owner(input).map(DeferredProgressOwner::class)
 }
-
 const fn deferred_progress_capacity(roster_len: usize) -> usize {
     let required = roster_len.saturating_mul(2).saturating_add(3);
     if required < MAX_DEFERRED_PROGRESS_INPUTS {
@@ -8253,13 +10232,11 @@ const fn deferred_progress_capacity(roster_len: usize) -> usize {
         MAX_DEFERRED_PROGRESS_INPUTS
     }
 }
-
 const fn semantic_ingress_capacity(roster_len: usize) -> usize {
     // One exact locked Commit set plus current and adjacent-future TimeoutVote
     // sets bypass the ordinary semantic table.
     MAX_INGRESS_SEMANTIC_KEYS.saturating_add(roster_len.saturating_mul(3))
 }
-
 /// Maximum distinct service stages which one immutable lifecycle can cross.
 ///
 /// This is mechanically derived from the closed reducer-event projection
@@ -8267,12 +10244,10 @@ const fn semantic_ingress_capacity(roster_len: usize) -> usize {
 /// number. It is neither a wire field nor a deployment knob.
 const _: () = assert!(SERVICED_CANDIDATE_STAGES_PER_LIFECYCLE == ServicedCandidateStage::COUNT);
 const _: () = assert!(SERVICED_CANDIDATE_STAGES_PER_LIFECYCLE == 11);
-
 /// Dormant restart/historical roots in the reviewed lifecycle geometry.
 ///
 /// The formal model uses the same fixed `AsyncDormantDurableLifecycleCapacity`.
 const CANDIDATE_LIFECYCLE_DURABLE_REPLAY_CAPACITY: usize = 8;
-
 /// Existing runtime/effect capacities which bound active candidate roots.
 ///
 /// Production passes the already validated Sumeragi v2 queue configuration
@@ -8283,7 +10258,6 @@ pub(crate) struct ServicedCandidateCapacityGeometry {
     runtime_command_capacity: usize,
     effect_work_capacity: usize,
 }
-
 impl ServicedCandidateCapacityGeometry {
     /// Bind the existing runtime command and effect-work capacities.
     pub(crate) const fn new(runtime_command_capacity: usize, effect_work_capacity: usize) -> Self {
@@ -8293,14 +10267,12 @@ impl ServicedCandidateCapacityGeometry {
         }
     }
 }
-
 // Standalone adapter fixtures are paired with the existing 1024-command and
 // 1024-effect test defaults. Production construction always supplies the
 // validated height configuration explicitly through the runner.
 #[cfg(test)]
 const DEFAULT_SERVICED_CANDIDATE_CAPACITY_GEOMETRY: ServicedCandidateCapacityGeometry =
     ServicedCandidateCapacityGeometry::new(MAX_DEFERRED_INPUTS, MAX_DEFERRED_INPUTS);
-
 const fn candidate_lifecycle_capacity(
     roster_len: usize,
     geometry: ServicedCandidateCapacityGeometry,
@@ -8320,7 +10292,6 @@ const fn candidate_lifecycle_capacity(
         // The due timeout clock owns one disjoint lifecycle reservation.
         .saturating_add(1)
 }
-
 /// Maximum same-view serviced identities retained by one adapter generation.
 ///
 /// This is the complete reviewed lifecycle geometry: service queues, active
@@ -8336,7 +10307,6 @@ const fn serviced_candidate_capacity_with_geometry(
     candidate_lifecycle_capacity(roster_len, geometry)
         .saturating_mul(SERVICED_CANDIDATE_STAGES_PER_LIFECYCLE)
 }
-
 #[cfg(test)]
 const fn serviced_candidate_capacity(roster_len: usize) -> usize {
     serviced_candidate_capacity_with_geometry(
@@ -8344,7 +10314,6 @@ const fn serviced_candidate_capacity(roster_len: usize) -> usize {
         DEFAULT_SERVICED_CANDIDATE_CAPACITY_GEOMETRY,
     )
 }
-
 /// Completion variant staged directly in the Busy-deferred lane by seam tests.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8360,7 +10329,6 @@ pub(crate) enum DeferredBodyPipelineStageForTest {
     /// Local proposal construction completed.
     LocalProposalReady,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredBodyPipelineCompletionStage {
     LocalProposalReady,
@@ -8368,7 +10336,6 @@ enum DeferredBodyPipelineCompletionStage {
     BodyStored,
     Validation,
 }
-
 fn deferred_body_pipeline_completion_stage(
     input: &DeferredInput,
     tag: reducer::EventTag,
@@ -8426,7 +10393,6 @@ fn deferred_body_pipeline_completion_stage(
         | reducer::Event::ApplicationCompleted { .. } => None,
     }
 }
-
 fn classify_deferred_decided_local_proposal(
     input: &DeferredInput,
     decision_tag: reducer::EventTag,
@@ -8475,7 +10441,6 @@ fn classify_deferred_decided_local_proposal(
     }
     disposition
 }
-
 impl DeferredPriority {
     const fn next(self) -> Self {
         match self {
@@ -8485,7 +10450,6 @@ impl DeferredPriority {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum IngressSemanticKey {
     Proposal {
@@ -8502,7 +10466,6 @@ enum IngressSemanticKey {
         signer: wire::ValidatorIndex,
     },
 }
-
 impl IngressSemanticKey {
     fn round(self) -> wire::ConsensusRound {
         match self {
@@ -8512,7 +10475,6 @@ impl IngressSemanticKey {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IngressFingerprint {
     Proposal(Hash),
@@ -8523,7 +10485,6 @@ enum IngressFingerprint {
     ),
     TimeoutVote(Option<wire::QuorumCertificateRef>),
 }
-
 fn ingress_equivocation_identity(
     payload: &wire::ConsensusMessageV2Payload,
 ) -> Option<(IngressSemanticKey, IngressFingerprint)> {
@@ -8566,14 +10527,12 @@ fn ingress_equivocation_identity(
         | wire::ConsensusMessageV2Payload::VrfReveal(_) => None,
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IngressEquivocationArtifact {
     Proposal(Arc<wire::Proposal>),
     Vote(Arc<wire::Vote>),
     TimeoutVote(Arc<wire::TimeoutVote>),
 }
-
 impl IngressEquivocationArtifact {
     fn from_payload(payload: &wire::ConsensusMessageV2Payload) -> Option<Self> {
         match payload {
@@ -8596,7 +10555,6 @@ impl IngressEquivocationArtifact {
             | wire::ConsensusMessageV2Payload::VrfReveal(_) => None,
         }
     }
-
     fn conflict_with(
         &self,
         payload: &wire::ConsensusMessageV2Payload,
@@ -8615,7 +10573,6 @@ impl IngressEquivocationArtifact {
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IngressEquivocationRecord {
     fingerprint: IngressFingerprint,
@@ -8624,14 +10581,12 @@ struct IngressEquivocationRecord {
     capacity_bypass: bool,
     admitted_at: Instant,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IngressDeliveryRecord {
     fingerprint: IngressFingerprint,
     generation: reducer::Generation,
     locked_commit_progress: bool,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IngressAdmission {
     key: IngressSemanticKey,
@@ -8640,36 +10595,30 @@ struct IngressAdmission {
     inserted_equivocation: bool,
     locked_commit_progress: bool,
 }
-
 impl AdapterOutcome {
     /// Return whether the reducer applied or deliberately ignored the input.
     pub(crate) const fn disposition(&self) -> reducer::StepDisposition {
         self.disposition
     }
-
     /// Borrow the effects now safe for asynchronous execution.
     #[cfg(test)]
     pub(crate) fn effects(&self) -> &[AdapterEffect] {
         &self.effects
     }
-
     /// Consume the outcome and return its asynchronous effects.
     pub(crate) fn into_effects(self) -> Vec<AdapterEffect> {
         self.effects
     }
-
     /// Exact producer reservation which the serialized runtime must
     /// acknowledge only after installing its replacement owner.
     pub(crate) const fn producer_handoff(&self) -> Option<ProducerContinuationHandoffToken> {
         self.producer_handoff
     }
-
     /// Actor-global owner retained when this exact input crossed into the
     /// adapter's Busy-deferred queue.
     pub(crate) const fn deferred_admission_ordinal(&self) -> Option<u128> {
         self.deferred_admission_ordinal
     }
-
     /// Whether Busy backpressure retained no adapter-owned occurrence and the
     /// serialized runtime must keep the exact physical command in its FIFO.
     pub(crate) const fn requires_runtime_retry(&self) -> bool {
@@ -8679,16 +10628,13 @@ impl AdapterOutcome {
         ) && self.deferred_admission_ordinal.is_none()
     }
 }
-
 /// Signature aggregation boundary used when the reducer forms a local QC or TC.
 pub(crate) trait SignatureAggregator: Send + Sync {
     /// Aggregate the canonical signer-ordered BLS signature shares.
     fn aggregate(&self, signatures: &[&[u8]]) -> Result<Vec<u8>, String>;
 }
-
 #[derive(Debug, Default)]
 struct BlsNormalSignatureAggregator;
-
 impl SignatureAggregator for BlsNormalSignatureAggregator {
     fn aggregate(&self, signatures: &[&[u8]]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "bls")]
@@ -8703,7 +10649,6 @@ impl SignatureAggregator for BlsNormalSignatureAggregator {
         }
     }
 }
-
 /// Fatal or structurally invalid adapter input.
 #[derive(Debug, Error)]
 pub(crate) enum AdapterError {
@@ -8807,6 +10752,15 @@ pub(crate) enum AdapterError {
     /// The recovered Decision did not own one exact certificate-backed Fetch.
     #[error("Sumeragi v2 recovered Decision Fetch does not match its WAL authority")]
     RecoveredDecisionFetchMismatch,
+    /// The interrupted canonical Kura tip did not own the sole recovered Decision Fetch.
+    #[error("Sumeragi v2 pending Kura tip does not match its recovered Decision Fetch")]
+    RecoveredPendingKuraApplyMismatch,
+    /// No-clock activation was requested before exact pending-tip completion.
+    #[error("Sumeragi v2 pending Kura tip is not ready for no-clock activation")]
+    PendingKuraActivationNotReady,
+    /// A lifecycle-owned recovered Fetch body did not produce its exact Store successor.
+    #[error("Sumeragi v2 recovered Decision Fetch Store successor violated its closed contract")]
+    RecoveredDecisionFetchStoreMismatch,
     /// The private recovered-Decision body fast-forward did not emit exactly
     /// Store, Validate, and final Apply under one unchanged Decision owner.
     #[error(
@@ -8817,6 +10771,10 @@ pub(crate) enum AdapterError {
     /// body, CommitQC, Kura receipt, finality artifact, or reducer successor.
     #[error("Sumeragi v2 recovered Decision Apply completion violated its closed contract")]
     RecoveredDecisionApplyCompletionMismatch,
+    /// A lifecycle-owned recovered Sign completion changed its exact worker
+    /// request, signature, Proposal payload, reducer fence, or closed successor shape.
+    #[error("Sumeragi v2 recovered Sign completion violated its closed contract")]
+    RecoveredLifecycleSignCompletionMismatch,
     /// The residual ResumeAfterReplay inventory was not one supported exact effect.
     #[error("Sumeragi v2 recovered startup effect inventory is inconsistent")]
     RecoveredStartupEffectMismatch,
@@ -8928,7 +10886,6 @@ pub(crate) enum AdapterError {
     #[error("Sumeragi v2 network ingress is closed until WAL replay completes")]
     ReplayNotComplete,
 }
-
 /// Production wrapper around the sole executable Sumeragi v2 reducer.
 pub(crate) struct SumeragiV2Adapter {
     wire_context: wire::HeightContext,
@@ -9003,7 +10960,14 @@ pub(crate) struct SumeragiV2Adapter {
     replay_complete: bool,
     fail_closed: bool,
 }
-
+enum SafetyWalOpenTarget<'kura> {
+    Kura {
+        kura: &'kura Kura,
+        authority: KuraSafetyWalDirectoryAuthority,
+    },
+    #[cfg(test)]
+    FixturePath(PathBuf),
+}
 fn commit_qc_status(
     certificate: &wire::QuorumCertificate,
     context: &wire::HeightContext,
@@ -9029,7 +10993,6 @@ fn commit_qc_status(
         total_power: context.quorum.total_power,
     })
 }
-
 impl SumeragiV2Adapter {
     /// Open the safety WAL, replay every complete frame, and resume durable work.
     ///
@@ -9058,7 +11021,6 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     /// Open using the already validated runtime/effect ownership geometry.
     ///
     /// The production runner uses this constructor so a configured command
@@ -9066,7 +11028,8 @@ impl SumeragiV2Adapter {
     /// serviced-identity table while its legitimate lifecycles remain active.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_capacity_geometry(
-        wal_path: impl Into<PathBuf>,
+        kura: &Kura,
+        wal_authority: KuraSafetyWalDirectoryAuthority,
         verified_context: VerifiedHeightContext,
         local_validator: Option<wire::ValidatorIndex>,
         generation: reducer::Generation,
@@ -9076,7 +11039,10 @@ impl SumeragiV2Adapter {
         deferred_admission_ordinals: DeferredAdmissionOrdinalSource,
     ) -> Result<(Self, Vec<AdapterEffect>), AdapterError> {
         Self::open_with_aggregator_and_publication_with_capacity(
-            wal_path,
+            SafetyWalOpenTarget::Kura {
+                kura,
+                authority: wal_authority,
+            },
             verified_context,
             local_validator,
             generation,
@@ -9088,16 +11054,16 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     /// Open one adapter while keeping its startup batch behind the WAL-recovery seal.
     ///
     /// Unlike [`Self::open_with_capacity_geometry`], this constructor neither
     /// publishes initial status nor exposes the replay batch before the final
     /// WAL record is authenticated and any unique phase vote is removed.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_recovered_startup_with_capacity_geometry(
-        wal_path: impl Into<PathBuf>,
+        kura: &Kura,
+        wal_authority: KuraSafetyWalDirectoryAuthority,
         verified_context: VerifiedHeightContext,
         local_validator: Option<wire::ValidatorIndex>,
         generation: reducer::Generation,
@@ -9107,7 +11073,10 @@ impl SumeragiV2Adapter {
         deferred_admission_ordinals: DeferredAdmissionOrdinalSource,
     ) -> Result<RecoveredAdapterStartup, AdapterError> {
         let (adapter, effects) = Self::open_with_aggregator_and_publication_with_capacity(
-            wal_path,
+            SafetyWalOpenTarget::Kura {
+                kura,
+                authority: wal_authority,
+            },
             verified_context,
             local_validator,
             generation,
@@ -9120,7 +11089,6 @@ impl SumeragiV2Adapter {
         )?;
         Ok(RecoveredAdapterStartup { adapter, effects })
     }
-
     /// Open and replay the adapter without publishing its initial reducer
     /// status.
     ///
@@ -9151,11 +11119,11 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     /// Open with deferred status publication and the validated queue geometry.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_deferred_status_with_capacity_geometry(
-        wal_path: impl Into<PathBuf>,
+        kura: &Kura,
+        wal_authority: KuraSafetyWalDirectoryAuthority,
         verified_context: VerifiedHeightContext,
         local_validator: Option<wire::ValidatorIndex>,
         generation: reducer::Generation,
@@ -9165,7 +11133,10 @@ impl SumeragiV2Adapter {
         deferred_admission_ordinals: DeferredAdmissionOrdinalSource,
     ) -> Result<(Self, Vec<AdapterEffect>), AdapterError> {
         Self::open_with_aggregator_and_publication_with_capacity(
-            wal_path,
+            SafetyWalOpenTarget::Kura {
+                kura,
+                authority: wal_authority,
+            },
             verified_context,
             local_validator,
             generation,
@@ -9177,7 +11148,6 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_with_aggregator(
@@ -9202,7 +11172,6 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     /// Test constructor for the same sealed recovery startup cut with a custom aggregator.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -9229,7 +11198,6 @@ impl SumeragiV2Adapter {
         )?;
         Ok(RecoveredAdapterStartup { adapter, effects })
     }
-
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn open_with_aggregator_and_publication(
@@ -9244,7 +11212,7 @@ impl SumeragiV2Adapter {
         deferred_admission_ordinals: DeferredAdmissionOrdinalSource,
     ) -> Result<(Self, Vec<AdapterEffect>), AdapterError> {
         Self::open_with_aggregator_and_publication_with_capacity(
-            wal_path,
+            SafetyWalOpenTarget::FixturePath(wal_path.into()),
             verified_context,
             local_validator,
             generation,
@@ -9256,10 +11224,9 @@ impl SumeragiV2Adapter {
             deferred_admission_ordinals,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn open_with_aggregator_and_publication_with_capacity(
-        wal_path: impl Into<PathBuf>,
+        wal_target: SafetyWalOpenTarget<'_>,
         verified_context: VerifiedHeightContext,
         local_validator: Option<wire::ValidatorIndex>,
         generation: reducer::Generation,
@@ -9275,7 +11242,6 @@ impl SumeragiV2Adapter {
             proofs_of_possession,
             parent_verification,
         } = verified_context;
-        let wal_path = wal_path.into();
         let mut registry = WireRegistry::new(&wire_context)?;
         let context = registry.core_context(&wire_context)?;
         let local_validator = local_validator
@@ -9298,12 +11264,31 @@ impl SumeragiV2Adapter {
                     "producer-continuation lifecycle capacity is not representable".to_owned(),
                 )
             })?;
-        let wal = SafetyWal::open(
-            wal_path.clone(),
-            wire::PROTOCOL_VERSION,
-            network_id,
-            consensus_key_hash,
-        )?;
+        let (wal_path, wal) = match wal_target {
+            SafetyWalOpenTarget::Kura { kura, authority } => {
+                let wal_name = format!("{:020}.wal", wire_context.height);
+                let wal_path = kura.sumeragi_v2_storage_root().join("wal").join(&wal_name);
+                let wal = SafetyWal::open_with_kura_authority(
+                    kura,
+                    authority,
+                    wal_name,
+                    wire::PROTOCOL_VERSION,
+                    network_id,
+                    consensus_key_hash,
+                )?;
+                (wal_path, wal)
+            }
+            #[cfg(test)]
+            SafetyWalOpenTarget::FixturePath(wal_path) => {
+                let wal = SafetyWal::open(
+                    wal_path.clone(),
+                    wire::PROTOCOL_VERSION,
+                    network_id,
+                    consensus_key_hash,
+                )?;
+                (wal_path, wal)
+            }
+        };
         let serviced_candidate_storage = wal.mint_serviced_candidate_store_authority(&wal_path)?;
         let (serviced_candidate_store, restored_serviced_candidates) =
             ServicedCandidateStore::open_with_safety_wal_authority(
@@ -9314,7 +11299,6 @@ impl SumeragiV2Adapter {
                 candidate_lifecycle_capacity,
             )
             .map_err(AdapterError::ServicedCandidateStore)?;
-
         let entries = wal
             .recovered_records()
             .iter()
@@ -9415,18 +11399,15 @@ impl SumeragiV2Adapter {
         }
         Ok((adapter, startup))
     }
-
     /// Return the tag which must accompany a new asynchronous operation.
     pub(crate) const fn current_tag(&self) -> reducer::EventTag {
         self.reducer.current_tag()
     }
-
     /// Borrow the immutable wire context authenticated by this height's
     /// reducer adapter.
     pub(crate) const fn wire_context(&self) -> &wire::HeightContext {
         &self.wire_context
     }
-
     /// Return the reducer body state for one wire identity in seam tests.
     #[cfg(test)]
     pub(crate) fn body_state_for_test(
@@ -9438,7 +11419,6 @@ impl SumeragiV2Adapter {
         let subject = reducer::Subject::new(Hash::new(subject.encode()).into());
         self.reducer.body_state(round, subject)
     }
-
     /// Actor-global ordinal source shared with every replacement height
     /// adapter owned by this runtime actor.
     pub(crate) const fn deferred_admission_ordinal_source(
@@ -9446,7 +11426,6 @@ impl SumeragiV2Adapter {
     ) -> &DeferredAdmissionOrdinalSource {
         &self.deferred_admission_ordinals
     }
-
     /// Largest producer lifecycle ordinal validated while opening this height.
     ///
     /// This remains the opening value even if strict-view or Decision
@@ -9457,7 +11436,6 @@ impl SumeragiV2Adapter {
     ) -> Option<u128> {
         self.restored_producer_continuation_ordinal_high_watermark
     }
-
     /// Resolve one restart-dormant deterministic runtime root by its exact
     /// persisted causal key. Every stage in one lifecycle must agree on the
     /// immutable first-admission ordinal.
@@ -9466,7 +11444,6 @@ impl SumeragiV2Adapter {
         causal_lifecycle_key: &Hash,
     ) -> super::v2_runtime::RuntimeDormantProducerLifecycle {
         use super::v2_runtime::RuntimeDormantProducerLifecycle as Dormant;
-
         let mut admission_ordinal = None;
         for address in &self.restored_dormant_producer_continuations {
             let Some(record) = self.producer_continuations.get(address) else {
@@ -9491,7 +11468,6 @@ impl SumeragiV2Adapter {
             admission_ordinal,
         })
     }
-
     /// Retire one exact restart-dormant producer before its volatile runtime
     /// replacement is released without reducer service.
     ///
@@ -9517,7 +11493,6 @@ impl SumeragiV2Adapter {
                     .to_owned(),
             ));
         }
-
         let matches = self
             .producer_continuations
             .iter()
@@ -9540,7 +11515,6 @@ impl SumeragiV2Adapter {
         self.persist_restored_body_producer_retirement(*address, record)?;
         Ok(true)
     }
-
     /// Retire the exact restart-dormant stage-7 parent named by a terminal
     /// reconstructed-body fetch.
     ///
@@ -9590,7 +11564,6 @@ impl SumeragiV2Adapter {
                     })
             })
             .transpose()?;
-
         let coordinate_matches = self
             .producer_continuations
             .iter()
@@ -9625,7 +11598,6 @@ impl SumeragiV2Adapter {
         self.persist_restored_body_producer_retirement(*address, record)?;
         Ok(true)
     }
-
     /// Persist the removal of one preflighted restart-dormant body producer.
     fn persist_restored_body_producer_retirement(
         &mut self,
@@ -9651,7 +11623,6 @@ impl SumeragiV2Adapter {
                     .to_owned(),
             ));
         }
-
         let process_previous = self
             .producer_continuations
             .remove(&address)
@@ -9683,7 +11654,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     /// Return the restart-dormant Local stages which already reserve a
     /// completion-FIFO position.
     ///
@@ -9705,7 +11675,6 @@ impl SumeragiV2Adapter {
                 "restart-dormant producer index disagreed with active snapshot records".to_owned(),
             );
         }
-
         let mut lifecycle_ordinals = BTreeMap::<Hash, u128>::new();
         let mut reservations = BTreeSet::new();
         for address in &self.restored_dormant_producer_continuations {
@@ -9776,7 +11745,6 @@ impl SumeragiV2Adapter {
         }
         Ok(reservations.into_iter().collect())
     }
-
     /// Snapshot the exact reducer-owned facts which constrain local proposal
     /// construction. Proposal justification remains internal to the reducer.
     pub(crate) fn local_proposal_directive(&self) -> Result<LocalProposalDirective, AdapterError> {
@@ -9803,7 +11771,6 @@ impl SumeragiV2Adapter {
             decided_subject,
         })
     }
-
     /// Mint the bounded validation-marker frontier authorized by WAL replay.
     ///
     /// Marker files from superseded views remain checksummed local data, not
@@ -9830,7 +11797,6 @@ impl SumeragiV2Adapter {
             keys.insert((round, subject));
             Ok(())
         };
-
         if let Some(certificate) = self.reducer.durable_state().locked() {
             retain(
                 self.registry.round_to_wire(certificate.proposal_round()),
@@ -9883,7 +11849,6 @@ impl SumeragiV2Adapter {
             keys,
         })
     }
-
     /// Reauthenticate one complete recovered WAL frame and seal its exact identity.
     fn authenticate_recovered_wal_frame(
         &self,
@@ -9920,7 +11885,6 @@ impl SumeragiV2Adapter {
         )?;
         Ok((identity, envelope))
     }
-
     /// Authenticate terminal WAL continuity independently of the current Sign owner.
     fn authenticate_recovered_wal_frontier(&self) -> Result<(), AdapterError> {
         let durable_last_id = self.reducer.durable_state().last_id().get();
@@ -9935,7 +11899,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     // RECOVERED_WAL_VOTE_SIGN_MINT_BEGIN
     /// Extract the current startup phase vote from its latest exact WAL owner.
     ///
@@ -9973,7 +11936,6 @@ impl SumeragiV2Adapter {
         if startup_effects.len() != 1 {
             return Err(AdapterError::RecoveredVoteSignAmbiguous);
         }
-
         let signer_in_roster =
             usize::try_from(vote.signer).is_ok_and(|index| index < self.wire_context.roster.len());
         let Some(local_validator) = self.reducer.local_validator() else {
@@ -10001,7 +11963,6 @@ impl SumeragiV2Adapter {
         if !tag_is_exact {
             return Err(AdapterError::RecoveredVoteSignMismatch);
         }
-
         let active_commit_lock = match vote.phase {
             wire::GlobalPhase::Prepare => None,
             wire::GlobalPhase::Commit => {
@@ -10016,7 +11977,6 @@ impl SumeragiV2Adapter {
                 Some(locked)
             }
         };
-
         let mut owner = None;
         for frame in self.wal.recovered_records().iter().rev() {
             let (wal_identity, envelope) = self.authenticate_recovered_wal_frame(frame)?;
@@ -10060,7 +12020,6 @@ impl SumeragiV2Adapter {
         let Some((wal_identity, prepare_certificate)) = owner else {
             return Err(AdapterError::RecoveredVoteSignMismatch);
         };
-
         let mut vote_effects = startup_effects
             .iter()
             .enumerate()
@@ -10085,7 +12044,6 @@ impl SumeragiV2Adapter {
         else {
             return Err(AdapterError::RecoveredVoteSignMismatch);
         };
-
         let removed = startup_effects.remove(effect_index);
         debug_assert!(matches!(
             removed,
@@ -10103,7 +12061,116 @@ impl SumeragiV2Adapter {
         }))
     }
     // RECOVERED_WAL_VOTE_SIGN_MINT_END
-
+    /// Bind one reducer-produced follow-on Vote Sign to its durable WAL and body.
+    ///
+    /// The reverse scan deliberately selects the latest exact matching owner.
+    /// Authenticated unrelated later records neither redirect nor invalidate the
+    /// vote lineage. This helper mints the inert authority consumed by the
+    /// atomic combined Ledger/registry publication or exact cold recovery join.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn authenticate_recovered_lifecycle_next_vote(
+        &self,
+        effect: &AdapterEffect,
+        validated: &ValidatedBodyReceipt,
+        expected_manifest_hash: Option<HashOf<wire::PayloadManifest>>,
+    ) -> Result<RecoveredLifecycleNextWalVoteSealV1, AdapterError> {
+        self.ensure_ingress()?;
+        self.authenticate_recovered_wal_frontier()?;
+        let AdapterEffect::Sign {
+            tag,
+            request: SignRequest::Vote(vote),
+        } = effect
+        else {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        };
+        let local_signer = self
+            .reducer
+            .local_validator()
+            .map(|validator| self.registry.validator_index(validator))
+            .transpose()?
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let signer_in_roster =
+            usize::try_from(vote.signer).is_ok_and(|index| index < self.wire_context.roster.len());
+        let tag_is_exact = tag.height() == vote.round.height
+            && match vote.phase {
+                wire::GlobalPhase::Prepare => tag.view() == vote.round.view,
+                wire::GlobalPhase::Commit => tag.view() >= vote.round.view,
+            };
+        let durable = validated.durable();
+        if !vote.signature.is_empty()
+            || vote.round != vote.proposal_round
+            || vote.round.context_id != self.wire_context.id()
+            || vote.round.height != self.wire_context.height
+            || vote.execution_commitment.validate().is_err()
+            || !signer_in_roster
+            || vote.signer != local_signer
+            || *tag != self.current_tag()
+            || !tag_is_exact
+            || durable.context_id() != vote.round.context_id
+            || durable.round() != vote.proposal_round
+            || durable.subject() != vote.subject
+            || expected_manifest_hash.is_some_and(|expected| durable.manifest_hash() != expected)
+            || validated.execution_commitment() != vote.execution_commitment
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let active_commit_lock = match vote.phase {
+            wire::GlobalPhase::Prepare => None,
+            wire::GlobalPhase::Commit => self.reducer.durable_state().locked(),
+        };
+        if vote.phase == wire::GlobalPhase::Commit && active_commit_lock.is_none() {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let mut owner = None;
+        for frame in self.wal.recovered_records().iter().rev() {
+            let (wal_identity, envelope) = self.authenticate_recovered_wal_frame(frame)?;
+            match envelope.record {
+                WalRecordV2::PrepareIntent(candidate)
+                    if vote.phase == wire::GlobalPhase::Prepare && candidate == *vote =>
+                {
+                    owner = Some(wal_identity);
+                    break;
+                }
+                WalRecordV2::LockAndCommit {
+                    prepare,
+                    vote: candidate,
+                } if vote.phase == wire::GlobalPhase::Commit
+                    && candidate == *vote
+                    && prepare.phase == wire::GlobalPhase::Prepare
+                    && prepare.round == prepare.proposal_round
+                    && prepare.round == vote.round
+                    && prepare.proposal_round == vote.proposal_round
+                    && prepare.subject == vote.subject
+                    && prepare.execution_commitment == vote.execution_commitment
+                    && active_commit_lock.is_some_and(|locked| {
+                        self.registry.reducer_qc_matches_wire(locked, &prepare)
+                    }) =>
+                {
+                    owner = Some(wal_identity);
+                    break;
+                }
+                WalRecordV2::ProposalIntent(_)
+                | WalRecordV2::PrepareIntent(_)
+                | WalRecordV2::ObservePrepare(_)
+                | WalRecordV2::LockAndCommit { .. }
+                | WalRecordV2::TimeoutIntent(_)
+                | WalRecordV2::InstallTimeout(_)
+                | WalRecordV2::Decision(_) => {}
+            }
+        }
+        let wal_identity = owner.ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let replay_evidence =
+            RecoveredWalVoteReplayEvidenceV1::from_sealed_recovered_vote(wal_identity, *tag, vote)
+                .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        RecoveredLifecycleNextWalVoteSealV1::from_authenticated_adapter(
+            RecoveredLifecycleNextWalVoteSealPermitV1::new(),
+            wal_identity,
+            replay_evidence,
+            effect.clone(),
+            validated.clone(),
+        )
+        .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)
+    }
     /// Consume the current ProposalIntent/TimeoutIntent control Sign from replay.
     ///
     /// The reducer awaiting-signature state, tag, local role, unsigned action,
@@ -10225,7 +12292,6 @@ impl SumeragiV2Adapter {
             effect,
         }))
     }
-
     /// Consume the exact certificate-backed Fetch owned by a durable Decision.
     ///
     /// The reducer Decision, current tag, complete one-effect inventory,
@@ -10273,7 +12339,6 @@ impl SumeragiV2Adapter {
                 Ok(None)
             };
         }
-
         let mut owner = None;
         for frame in self.wal.recovered_records().iter().rev() {
             let (identity, envelope) = self.authenticate_recovered_wal_frame(frame)?;
@@ -10309,7 +12374,6 @@ impl SumeragiV2Adapter {
             effect,
         }))
     }
-
     /// Return the exact Decision key reconstructed from complete WAL frames.
     ///
     /// Startup uses this before ingress opens to bind an interrupted canonical
@@ -10342,12 +12406,10 @@ impl SumeragiV2Adapter {
             })
             .transpose()
     }
-
     /// Return whether WAL replay completed and authenticated ingress may open.
     pub(crate) const fn ingress_ready(&self) -> bool {
         self.replay_complete && !self.fail_closed
     }
-
     /// Return whether application completed and no unfinished safety write,
     /// signature, or adapter-owned deferred input remains before height
     /// rollover.
@@ -10358,7 +12420,6 @@ impl SumeragiV2Adapter {
             && self.deferred_inputs.is_empty()
             && self.reducer.ready_to_finish()
     }
-
     /// Verify a canonical consensus message against this adapter's frozen
     /// roster and prevalidated proofs of possession.
     pub(crate) fn authenticate(
@@ -10384,7 +12445,6 @@ impl SumeragiV2Adapter {
         }
         Ok(authenticated)
     }
-
     fn retained_authenticated_equivocation(
         &self,
         payload: &wire::ConsensusMessageV2Payload,
@@ -10396,7 +12456,6 @@ impl SumeragiV2Adapter {
             .get(&key)
             .is_some_and(|record| record.fingerprint != fingerprint)
     }
-
     /// Return whether authenticated ingress belongs to the active lock's
     /// reserved progress path.
     ///
@@ -10410,7 +12469,6 @@ impl SumeragiV2Adapter {
     ) -> bool {
         self.wire_ingress_may_use_progress(message.payload())
     }
-
     /// Return the tag of an exact Commit/Prepare QC already owned by the
     /// adapter's Busy-deferred progress lane.
     ///
@@ -10425,7 +12483,6 @@ impl SumeragiV2Adapter {
         self.deferred_quorum_certificate_owner(candidate)
             .map(|(tag, _)| tag)
     }
-
     /// Return the tag and actor-global admission ordinal of an exact
     /// Commit/Prepare QC already owned by the Busy-deferred progress lane.
     ///
@@ -10447,7 +12504,6 @@ impl SumeragiV2Adapter {
                 .then_some((*tag, input.admission_ordinal))
         })
     }
-
     /// Return the tag and actor-global admission ordinal of an exact canonical
     /// authenticated envelope already owned by a Busy-deferred lane.
     ///
@@ -10477,7 +12533,6 @@ impl SumeragiV2Adapter {
                     .then_some((deferred_event_tag(&input.event), input.admission_ordinal))
             })
     }
-
     /// Exact actor-global ordinals currently retained by authenticated
     /// Busy-deferred inputs across all service classes.
     ///
@@ -10493,7 +12548,6 @@ impl SumeragiV2Adapter {
             .map(|input| input.admission_ordinal)
             .collect()
     }
-
     /// Exact actor-global ordinals retained by every Busy-deferred input.
     /// Runtime lifecycle ownership uses this complete set; the authenticated
     /// subset above remains the separate fair-ingress carrier authority.
@@ -10505,7 +12559,6 @@ impl SumeragiV2Adapter {
             .map(|input| input.admission_ordinal)
             .collect()
     }
-
     /// Snapshot the private actor capability of one exact retained Busy owner
     /// without claiming its service turn.
     pub(crate) fn deferred_occurrence_ownership(
@@ -10524,7 +12577,6 @@ impl SumeragiV2Adapter {
         }
         DeferredOccurrenceOwnershipEvidence::from_input(input, &self.deferred_admission_ordinals)
     }
-
     /// Atomically attach the runtime's immutable lifecycle/cut owner to one
     /// newly admitted Busy occurrence and return its opaque adapter seal.
     ///
@@ -10596,7 +12648,6 @@ impl SumeragiV2Adapter {
         }
         Ok(seal)
     }
-
     /// Return whether a wire payload may use the active lock's progress lane.
     ///
     /// This is only a pre-authentication capacity hint. Callers must still
@@ -10612,7 +12663,6 @@ impl SumeragiV2Adapter {
                 if self.is_exact_locked_commit_vote(vote)
         )
     }
-
     /// Return the body identity whose direct vote lacks a locally validated
     /// execution commitment.
     ///
@@ -10641,7 +12691,6 @@ impl SumeragiV2Adapter {
         )
         .then_some((vote.proposal_round, vote.subject))
     }
-
     fn ensure_authenticated_manifest_compatible(
         &self,
         authenticated: &AuthenticatedConsensusMessage,
@@ -10654,7 +12703,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     fn ensure_authenticated_execution_commitments_compatible(
         &self,
         authenticated: &AuthenticatedConsensusMessage,
@@ -10716,7 +12764,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     fn ensure_vote_execution_commitment_bound(
         &self,
         round: wire::ConsensusRound,
@@ -10751,7 +12798,6 @@ impl SumeragiV2Adapter {
             None => Err(AdapterError::MissingExecutionCommitment),
         }
     }
-
     fn ensure_tc_execution_commitments_compatible(
         &self,
         certificate: &wire::TimeoutCertificate,
@@ -10768,7 +12814,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     fn ensure_qc_execution_commitment_compatible(
         &self,
         certificate: &wire::QuorumCertificate,
@@ -10785,7 +12830,6 @@ impl SumeragiV2Adapter {
             observed,
         )
     }
-
     fn ensure_execution_commitment_compatible(
         &self,
         round: wire::ConsensusRound,
@@ -10819,7 +12863,6 @@ impl SumeragiV2Adapter {
         observed.push((round, subject, commitment));
         Ok(())
     }
-
     fn is_exact_locked_commit_vote(&self, vote: &wire::Vote) -> bool {
         if vote.phase != wire::GlobalPhase::Commit {
             return false;
@@ -10847,7 +12890,6 @@ impl SumeragiV2Adapter {
                 .execution_commitment(locked.round(), locked.subject())
                 .is_ok_and(|commitment| commitment == vote.execution_commitment)
     }
-
     fn deferred_owns_ingress(
         &self,
         key: IngressSemanticKey,
@@ -10867,7 +12909,6 @@ impl SumeragiV2Adapter {
                 })
             })
     }
-
     #[allow(clippy::too_many_lines)]
     fn admit_authenticated_payload(
         &mut self,
@@ -10944,7 +12985,6 @@ impl SumeragiV2Adapter {
         let artifact = IngressEquivocationArtifact::from_payload(payload)
             .ok_or(AdapterError::EquivocationArtifactMismatch)?;
         let deferred_owner = self.deferred_owns_ingress(key, fingerprint);
-
         if let Some(record) = self.ingress_equivocations.get_mut(&key) {
             if record.fingerprint == fingerprint {
                 if deferred_owner
@@ -10994,7 +13034,6 @@ impl SumeragiV2Adapter {
                 None,
             ));
         }
-
         let capacity_bypass = self.ingress_equivocations.len() >= MAX_INGRESS_SEMANTIC_KEYS;
         let protected_capacity_bypass =
             locked_commit_progress || matches!(key, IngressSemanticKey::TimeoutVote { .. });
@@ -11034,7 +13073,6 @@ impl SumeragiV2Adapter {
         }
         Ok((None, Some(admission)))
     }
-
     fn prune_ingress_records(&mut self) {
         let current_view = self.reducer.current_tag().view();
         let current_height = self.wire_context.height;
@@ -11093,7 +13131,6 @@ impl SumeragiV2Adapter {
                 .is_some_and(|record| record.fingerprint == delivery.fingerprint)
         });
     }
-
     fn ignored_outcome(reason: reducer::IgnoreReason) -> AdapterOutcome {
         AdapterOutcome {
             disposition: reducer::StepDisposition::Ignored(reason),
@@ -11102,7 +13139,6 @@ impl SumeragiV2Adapter {
             producer_handoff: None,
         }
     }
-
     /// Feed a signature-checked and structurally verified canonical message.
     fn receive_verified(
         &mut self,
@@ -11131,7 +13167,6 @@ impl SumeragiV2Adapter {
         }
         result
     }
-
     fn receive_admitted_payload(
         &mut self,
         payload: wire::ConsensusMessageV2Payload,
@@ -11209,7 +13244,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     fn dispatch_staged_authenticated_ingress(
         &mut self,
         registry: WireRegistry,
@@ -11248,7 +13282,6 @@ impl SumeragiV2Adapter {
         }
         result.map(|result| result.outcome)
     }
-
     /// Pass an authenticated canonical envelope to the reducer.
     pub(crate) fn receive_authenticated(
         &mut self,
@@ -11256,7 +13289,6 @@ impl SumeragiV2Adapter {
     ) -> Result<AdapterOutcome, AdapterError> {
         self.receive_verified(message.0)
     }
-
     /// Notify the reducer that its one constant round timer expired.
     pub(crate) fn timeout_elapsed(
         &mut self,
@@ -11265,7 +13297,6 @@ impl SumeragiV2Adapter {
         self.ensure_ingress()?;
         self.step(reducer::Event::TimeoutElapsed { tag })
     }
-
     /// Retry any missing proposal or certified body after the derived
     /// retransmission interval.
     pub(crate) fn retransmit_elapsed(
@@ -11275,7 +13306,6 @@ impl SumeragiV2Adapter {
         self.ensure_ingress()?;
         self.step(reducer::Event::RetransmitElapsed { tag })
     }
-
     /// Submit a locally assembled, durably stored, deterministically validated body.
     ///
     /// While the height is undecided, only the expected leader can take this
@@ -11328,7 +13358,6 @@ impl SumeragiV2Adapter {
             Some(completion_evidence),
         )
     }
-
     /// Bind an exact body-store validation marker into the wire registry.
     ///
     /// This monotone authority update is independent of the reducer consumer
@@ -11351,7 +13380,6 @@ impl SumeragiV2Adapter {
             return Err(AdapterError::DurableBodyMismatch);
         }
         validated_receipt.execution_commitment().validate()?;
-
         // Stage registry expansion so any mismatch leaves canonical authority
         // unchanged. Registration is idempotent for the exact receipt and
         // rejects a conflicting commitment before mutation.
@@ -11366,7 +13394,6 @@ impl SumeragiV2Adapter {
         self.registry = registry;
         Ok(())
     }
-
     /// Restore a body-store validation marker into the replayed wire registry.
     ///
     /// Proposal intent persistence deliberately precedes signing. On restart,
@@ -11381,7 +13408,6 @@ impl SumeragiV2Adapter {
     ) -> Result<(), AdapterError> {
         self.bind_validated_body(manifest, validated_receipt)
     }
-
     /// Stage the fixed recovered Decision body fast-forward on this owned cold adapter.
     ///
     /// The non-forgeable body-cut permit and opaque Decision-Fetch projection
@@ -11482,7 +13508,6 @@ impl SumeragiV2Adapter {
             ),
             last_progress: self.last_progress.clone(),
         };
-
         let validate_prepared =
             match self.prepare_direct_body_stored(tag, manifest.round, manifest.subject, durable) {
                 Ok(DirectBodyStoredPreparation::Applied(prepared)) => prepared,
@@ -11507,7 +13532,6 @@ impl SumeragiV2Adapter {
         self.reducer = validate_reducer;
         self.registry = validate_registry;
         self.reducer_fence_generation = validate_fence_generation;
-
         let apply_prepared = match self.prepare_direct_validation_succeeded(
             tag,
             manifest.round,
@@ -11561,7 +13585,6 @@ impl SumeragiV2Adapter {
                 AdapterError::RecoveredDecisionApplyFastForwardMismatch
             );
         };
-
         self.reducer = apply_reducer;
         self.registry = apply_registry;
         self.reducer_fence_generation = apply_fence_generation;
@@ -11603,7 +13626,29 @@ impl SumeragiV2Adapter {
         }
         Ok(preview)
     }
-
+    /// Preview the exact recovered Decision `BodyAvailable -> StoreBody` transition.
+    ///
+    /// The dedicated authority preserves the recovered WAL identity and opaque
+    /// body receipt while the resulting token exclusively borrows the adapter
+    /// until durable settlement either publishes or abandons the preview.
+    pub(in crate::sumeragi) fn prepare_recovered_decision_fetch_store(
+        &mut self,
+        authority: super::v2_lifecycle_coordinator::RecoveredDecisionFetchStoreAdapterAuthorityV1,
+    ) -> Result<PreparedRecoveredDecisionFetchStoreAdapterV1<'_>, AdapterError> {
+        let tag = authority.tag();
+        let prepared =
+            match self.prepare_direct_certified_body_available(tag, authority.manifest())? {
+                DirectCertifiedBodyAvailablePreparation::Applied(prepared) => prepared,
+                DirectCertifiedBodyAvailablePreparation::Blocked(_)
+                | DirectCertifiedBodyAvailablePreparation::Inactive(_) => {
+                    return Err(AdapterError::RecoveredDecisionFetchStoreMismatch);
+                }
+            };
+        Ok(PreparedRecoveredDecisionFetchStoreAdapterV1 {
+            preview: prepared,
+            body: authority.into_body(),
+        })
+    }
     /// Preview a certified Fetch completion directly against the sole reducer.
     ///
     /// No adapter-owned deferred queue, serviced-candidate marker, producer
@@ -11627,7 +13672,6 @@ impl SumeragiV2Adapter {
     ) -> Result<DirectCertifiedBodyAvailablePreparation<'_>, AdapterError> {
         self.ensure_ingress()?;
         manifest.validate(&self.wire_context)?;
-
         let mut next_registry = self.registry.clone();
         let round = next_registry.round_to_core(manifest.round, &self.wire_context)?;
         let subject = next_registry.register_subject(manifest.subject)?;
@@ -11646,7 +13690,6 @@ impl SumeragiV2Adapter {
         if core_manifest.subject() != subject {
             return Err(AdapterError::DurableBodyMismatch);
         }
-
         let event = reducer::Event::BodyAvailable {
             tag,
             round,
@@ -11693,7 +13736,6 @@ impl SumeragiV2Adapter {
                 },
             ));
         }
-
         let store_effect = match core_effects.as_slice() {
             [
                 reducer::Effect::StoreBody {
@@ -11727,7 +13769,6 @@ impl SumeragiV2Adapter {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         Ok(DirectCertifiedBodyAvailablePreparation::Applied(
             PreparedDirectCertifiedBodyAvailable {
                 adapter: self,
@@ -11740,7 +13781,6 @@ impl SumeragiV2Adapter {
             },
         ))
     }
-
     /// Preview one durable Store completion directly against the sole reducer.
     ///
     /// The receipt is rebound to the exact registered manifest before any
@@ -11770,7 +13810,6 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::DurableBodyMismatch);
         }
-
         let mut next_registry = self.registry.clone();
         let core_round = next_registry.round_to_core(round, &self.wire_context)?;
         let core_subject = next_registry.register_subject(subject)?;
@@ -11781,7 +13820,6 @@ impl SumeragiV2Adapter {
         if receipt.manifest_hash() != HashOf::new(manifest) {
             return Err(AdapterError::DurableBodyMismatch);
         }
-
         let event = reducer::Event::BodyStored {
             tag,
             round: core_round,
@@ -11826,7 +13864,6 @@ impl SumeragiV2Adapter {
                 },
             ));
         }
-
         let validate_effect = match core_effects.as_slice() {
             [
                 reducer::Effect::ValidateBody {
@@ -11863,7 +13900,6 @@ impl SumeragiV2Adapter {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         Ok(DirectBodyStoredPreparation::Applied(
             PreparedDirectBodyStored {
                 adapter: self,
@@ -11876,7 +13912,6 @@ impl SumeragiV2Adapter {
             },
         ))
     }
-
     /// Preview one exact successful deterministic validation directly against
     /// cloned reducer and wire-registry state.
     ///
@@ -11907,7 +13942,6 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::DurableBodyMismatch);
         }
-
         let mut next_registry = self.registry.clone();
         let core_round = next_registry.round_to_core(round, &self.wire_context)?;
         let core_subject = next_registry.register_subject(subject)?;
@@ -11928,7 +13962,6 @@ impl SumeragiV2Adapter {
         if reducer_fence_generation == u64::MAX {
             return Err(AdapterError::ReducerFenceGenerationExhausted);
         }
-
         let event = reducer::Event::ValidationCompleted {
             tag,
             round: core_round,
@@ -11939,7 +13972,6 @@ impl SumeragiV2Adapter {
         let outcome = next_reducer.step(event.clone())?;
         let disposition = outcome.disposition();
         let mut core_effects = outcome.into_effects();
-
         if disposition == reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy) {
             if !core_effects.is_empty() {
                 return Err(AdapterError::DirectValidationSucceededContractViolation);
@@ -11980,7 +14012,6 @@ impl SumeragiV2Adapter {
         if disposition != reducer::StepDisposition::Applied {
             return Err(AdapterError::DirectValidationSucceededContractViolation);
         }
-
         let next_fence = ReducerFenceProjection {
             pending_persistence: next_reducer.pending_persistence_record().cloned(),
             awaiting_signature: next_reducer.awaiting_signature().cloned(),
@@ -11994,7 +14025,6 @@ impl SumeragiV2Adapter {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         match core_effects.as_slice() {
             [] => Ok(DirectValidationSucceededPreparation::NoEffect(
                 PreparedDirectValidationSucceededNoEffect {
@@ -12067,7 +14097,6 @@ impl SumeragiV2Adapter {
             _ => Err(AdapterError::DirectValidationSucceededContractViolation),
         }
     }
-
     /// Preview one exact deterministic rejection directly against cloned
     /// reducer and wire-registry state.
     ///
@@ -12096,7 +14125,6 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::DurableBodyMismatch);
         }
-
         let mut next_registry = self.registry.clone();
         let core_round = next_registry.round_to_core(round, &self.wire_context)?;
         let core_subject = next_registry.register_subject(subject)?;
@@ -12111,7 +14139,6 @@ impl SumeragiV2Adapter {
         if reducer_fence_generation == u64::MAX {
             return Err(AdapterError::ReducerFenceGenerationExhausted);
         }
-
         let event = reducer::Event::ValidationCompleted {
             tag,
             round: core_round,
@@ -12122,7 +14149,6 @@ impl SumeragiV2Adapter {
         let outcome = next_reducer.step(event.clone())?;
         let disposition = outcome.disposition();
         let mut core_effects = outcome.into_effects();
-
         if disposition == reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy) {
             if !core_effects.is_empty() {
                 return Err(AdapterError::DirectValidationFailedContractViolation);
@@ -12161,7 +14187,6 @@ impl SumeragiV2Adapter {
         if disposition != reducer::StepDisposition::Applied {
             return Err(AdapterError::DirectValidationFailedContractViolation);
         }
-
         let next_fence = ReducerFenceProjection {
             pending_persistence: next_reducer.pending_persistence_record().cloned(),
             awaiting_signature: next_reducer.awaiting_signature().cloned(),
@@ -12175,7 +14200,6 @@ impl SumeragiV2Adapter {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         match core_effects.as_slice() {
             [] => Ok(DirectValidationFailedPreparation::NoEffect(
                 PreparedDirectValidationFailedNoEffect {
@@ -12237,7 +14261,6 @@ impl SumeragiV2Adapter {
             _ => Err(AdapterError::DirectValidationFailedContractViolation),
         }
     }
-
     // READY_DURABLE_VALIDATE_ADAPTER_BRIDGE_BEGIN
     /// Preview one successful Ready Validate completion from sealed registry authority.
     ///
@@ -12270,7 +14293,6 @@ impl SumeragiV2Adapter {
                 })
             })
     }
-
     /// Preview one rejected Ready Validate completion from sealed registry authority.
     ///
     /// Diagnostic rejection text never crosses this boundary. The registry
@@ -12300,7 +14322,6 @@ impl SumeragiV2Adapter {
             })
     }
     // READY_DURABLE_VALIDATE_ADAPTER_BRIDGE_END
-
     /// Complete a body reconstruction requested by [`AdapterEffect::FetchBody`].
     pub(crate) fn body_available(
         &mut self,
@@ -12331,7 +14352,6 @@ impl SumeragiV2Adapter {
             Some(completion_evidence),
         )
     }
-
     /// Retag one Busy-deferred body completion for the reducer incarnation installed by a TC.
     ///
     /// Only lifecycle ownership changes; the manifest proposal round and
@@ -12361,7 +14381,6 @@ impl SumeragiV2Adapter {
         }
         rebound_count
     }
-
     /// Retire one Busy-deferred body completion whose exact pipeline was superseded.
     pub(crate) fn retire_deferred_body_available(
         &mut self,
@@ -12393,7 +14412,6 @@ impl SumeragiV2Adapter {
         debug_assert_eq!(retired, retiring.len());
         Ok(retired)
     }
-
     /// Count every Busy-deferred completion stage for one exact body pipeline.
     pub(crate) fn deferred_body_pipeline_completion_counts(
         &self,
@@ -12427,7 +14445,6 @@ impl SumeragiV2Adapter {
         }
         counts
     }
-
     /// Retire every Busy-deferred completion stage for one exact body pipeline.
     pub(crate) fn retire_deferred_body_pipeline_completions(
         &mut self,
@@ -12484,7 +14501,6 @@ impl SumeragiV2Adapter {
         retire(&mut self.deferred_inputs);
         Ok(retired)
     }
-
     /// Count logical and exact completion owners in the Busy-deferred lane.
     ///
     /// A logical owner occupies the same tag/stage/round/subject slot. An
@@ -12563,7 +14579,6 @@ impl SumeragiV2Adapter {
                 )
             })
     }
-
     /// Return the adapter admission ordinals of exact Busy-deferred owners.
     ///
     /// The serialized runtime joins these ordinals to its retained lifecycle
@@ -12609,7 +14624,6 @@ impl SumeragiV2Adapter {
             .map(|input| input.admission_ordinal)
             .collect()
     }
-
     /// Return exact body-stage terminal evidence retained behind the Busy
     /// reducer boundary. `BodyAvailable` is intentionally excluded because
     /// its persistent producer and restart aliases have stricter ownership
@@ -12677,7 +14691,6 @@ impl SumeragiV2Adapter {
             })
             .collect()
     }
-
     /// Report whether the exact Busy-deferred `BodyAvailable` owner carries
     /// the adapter's sole persistent producer reservation.
     ///
@@ -12730,7 +14743,6 @@ impl SumeragiV2Adapter {
         }
         Ok(true)
     }
-
     /// Classify exact decided `LocalProposalReady` owners without mutating any
     /// Busy-deferred lane.
     pub(crate) fn deferred_decided_local_proposal_counts(
@@ -12758,7 +14770,6 @@ impl SumeragiV2Adapter {
         }
         counts
     }
-
     /// Retire Busy-deferred proposal work after one exact decision is installed.
     ///
     /// All authenticated proposals and nonmatching local completions for the
@@ -12845,7 +14856,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     /// Retire deferred proposals made unsafe by an installed durable lock.
     ///
     /// The locked subject may remain queued in a later justified view. A
@@ -12899,7 +14909,6 @@ impl SumeragiV2Adapter {
         debug_assert_eq!(retired, retiring.len());
         Ok(retired)
     }
-
     /// Stage one exact completion at the adapter boundary for runtime/executor seam tests.
     #[cfg(test)]
     pub(crate) fn defer_body_available_for_test(
@@ -12933,7 +14942,6 @@ impl SumeragiV2Adapter {
         });
         Ok(())
     }
-
     /// Stage one authenticated proposal and its exact semantic admission
     /// records in the Busy-deferred lane for runtime seam tests.
     #[cfg(test)]
@@ -13006,7 +15014,6 @@ impl SumeragiV2Adapter {
         );
         Ok(())
     }
-
     /// Stage one non-fetch body completion in the Busy-deferred lane for seam tests.
     #[cfg(test)]
     pub(crate) fn defer_body_pipeline_stage_for_test(
@@ -13112,7 +15119,6 @@ impl SumeragiV2Adapter {
         });
         Ok(())
     }
-
     fn deferred_conflicting_proposal_owner(
         &self,
         round: reducer::Round,
@@ -13176,7 +15182,6 @@ impl SumeragiV2Adapter {
             registered_equivocation,
         ))
     }
-
     fn rollback_deferred_conflicting_proposal(
         &mut self,
         round: reducer::Round,
@@ -13201,7 +15206,6 @@ impl SumeragiV2Adapter {
                 &registered_proposal,
             )
         };
-
         let retiring = self
             .deferred_inputs
             .iter()
@@ -13219,7 +15223,6 @@ impl SumeragiV2Adapter {
         debug_assert_eq!(removed_equivocation, Some(registered_equivocation));
         Ok(true)
     }
-
     fn deferred_input_owns_registered_proposal(
         input: &DeferredInput,
         round: reducer::Round,
@@ -13247,7 +15250,6 @@ impl SumeragiV2Adapter {
                 == Some(core_manifest.chunk_count())
             && proposal.signature().as_bytes() == registered.signature
     }
-
     /// Acknowledge durable storage requested by [`AdapterEffect::StoreBody`].
     pub(crate) fn body_stored(
         &mut self,
@@ -13286,7 +15288,6 @@ impl SumeragiV2Adapter {
             Some(completion_evidence),
         )
     }
-
     /// Return successful deterministic validation requested by
     /// [`AdapterEffect::ValidateBody`].
     pub(crate) fn validation_succeeded(
@@ -13332,7 +15333,6 @@ impl SumeragiV2Adapter {
             Some(completion_evidence),
         )
     }
-
     /// Report deterministic rejection of a durable body. A rejection cannot
     /// authorize a vote, so it requires no success receipt.
     pub(crate) fn validation_failed(
@@ -13355,7 +15355,6 @@ impl SumeragiV2Adapter {
             Some(completion_evidence),
         )
     }
-
     /// Return the opaque signature requested by [`AdapterEffect::Sign`].
     pub(crate) fn signature_completed(
         &mut self,
@@ -13367,7 +15366,248 @@ impl SumeragiV2Adapter {
             signature: reducer::OpaqueSignature::new(signature),
         })
     }
-
+    /// Preview one lifecycle-owned recovered signature without appending WAL
+    /// or publishing output.
+    ///
+    /// The guarded worker result is unpacked only through this module's
+    /// private permit. The cloned reducer must emit exactly one signed
+    /// Broadcast, optionally followed by one already-durable Sign, or—for a
+    /// local Proposal—one Prepare-intent persistence request. A recovered
+    /// Proposal whose exact Prepare intent was already fsynced may instead
+    /// emit Broadcast followed by its Prepare Sign. Any quorum,
+    /// timeout-install, report, body, or unrelated persistence shape fails
+    /// closed before lifecycle publication.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::sumeragi) fn prepare_recovered_lifecycle_sign_completion(
+        &mut self,
+        authority: super::v2_worker::RecoveredLifecycleSignAdapterCompletionAuthorityV1,
+    ) -> Result<PreparedRecoveredLifecycleSignAdapterCompletionV1<'_>, AdapterError> {
+        self.ensure_ingress()?;
+        let (dispatch_key, tag, request, signature, outbound_payload) =
+            authority.consume_for_adapter(RecoveredLifecycleSignAdapterCompletionPermitV1::new());
+        if !dispatch_key.matches_height_context(&self.wire_context)
+            || self.current_tag() != tag
+            || self.pending_persistence_id.is_some()
+            || !self.deferred_completions.is_empty()
+            || !self.deferred_progress_inputs.is_empty()
+            || !self.deferred_inputs.is_empty()
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let signer = match &request {
+            SignRequest::Proposal(proposal) => proposal.proposer,
+            SignRequest::Vote(vote) => vote.signer,
+            SignRequest::TimeoutVote(vote) => vote.signer,
+        };
+        let local_signer = self
+            .reducer
+            .local_validator()
+            .map(|validator| self.registry.validator_index(validator))
+            .transpose()?
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        if signer != local_signer
+            || verify_individual_signature(
+                &self.wire_context,
+                signer,
+                &signature,
+                &request.signature_preimage(),
+            )
+            .is_err()
+            || match (&request, &outbound_payload) {
+                (SignRequest::Proposal(proposal), Some(payload)) => {
+                    payload.manifest() != &proposal.manifest
+                }
+                (SignRequest::Vote(_) | SignRequest::TimeoutVote(_), None) => false,
+                (SignRequest::Proposal(_), None)
+                | (SignRequest::Vote(_) | SignRequest::TimeoutVote(_), Some(_)) => true,
+            }
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let mut next_registry = self.registry.clone();
+        let awaiting = self
+            .reducer
+            .awaiting_signature()
+            .ok_or(AdapterError::RecoveredLifecycleSignCompletionMismatch)?;
+        let awaiting_request = match awaiting {
+            reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
+                next_registry.unsigned_proposal_to_wire(proposal, self.aggregator.as_ref())?,
+            ),
+            reducer::SignableMessage::Vote(vote) => {
+                SignRequest::Vote(next_registry.unsigned_vote_to_wire(*vote)?)
+            }
+            reducer::SignableMessage::TimeoutVote(vote) => SignRequest::TimeoutVote(
+                next_registry.unsigned_timeout_vote_to_wire(vote, self.aggregator.as_ref())?,
+            ),
+        };
+        if awaiting_request != request {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let event = reducer::Event::Signed {
+            tag,
+            signature: reducer::OpaqueSignature::new(signature.clone()),
+        };
+        let mut next_reducer = self.reducer.clone();
+        let outcome = next_reducer.step(event.clone())?;
+        if outcome.disposition() != reducer::StepDisposition::Applied {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let core_effects = outcome.into_effects();
+        let mut converted = Vec::with_capacity(core_effects.len());
+        for effect in &core_effects {
+            let converted_effect = match effect {
+                reducer::Effect::Broadcast(message) => AdapterEffect::Broadcast(
+                    next_registry.message_to_wire(message.clone(), self.aggregator.as_ref())?,
+                ),
+                reducer::Effect::Sign { tag, message } => {
+                    let request = match message {
+                        reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
+                            next_registry
+                                .unsigned_proposal_to_wire(proposal, self.aggregator.as_ref())?,
+                        ),
+                        reducer::SignableMessage::Vote(vote) => {
+                            SignRequest::Vote(next_registry.unsigned_vote_to_wire(*vote)?)
+                        }
+                        reducer::SignableMessage::TimeoutVote(vote) => SignRequest::TimeoutVote(
+                            next_registry
+                                .unsigned_timeout_vote_to_wire(vote, self.aggregator.as_ref())?,
+                        ),
+                    };
+                    AdapterEffect::Sign { tag: *tag, request }
+                }
+                reducer::Effect::Persist { .. }
+                | reducer::Effect::FetchBody { .. }
+                | reducer::Effect::StoreBody { .. }
+                | reducer::Effect::ValidateBody { .. }
+                | reducer::Effect::Apply { .. }
+                | reducer::Effect::EnterView { .. }
+                | reducer::Effect::ReportEquivocation { .. }
+                | reducer::Effect::ReportInvalidCertifiedBody { .. } => continue,
+            };
+            converted.push(converted_effect);
+        }
+        let mut expected_signed_request = request.clone();
+        match &mut expected_signed_request {
+            SignRequest::Proposal(proposal) => proposal.signature.clone_from(&signature),
+            SignRequest::Vote(vote) => vote.signature.clone_from(&signature),
+            SignRequest::TimeoutVote(vote) => vote.signature.clone_from(&signature),
+        }
+        let expected_broadcast = AdapterEffect::Broadcast(wire::ConsensusMessageV2::new(
+            match expected_signed_request {
+                SignRequest::Proposal(proposal) => {
+                    wire::ConsensusMessageV2Payload::Proposal(proposal)
+                }
+                SignRequest::Vote(vote) => wire::ConsensusMessageV2Payload::Vote(vote),
+                SignRequest::TimeoutVote(vote) => {
+                    wire::ConsensusMessageV2Payload::TimeoutVote(vote)
+                }
+            },
+        ));
+        if converted.first() != Some(&expected_broadcast) {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let broadcast = converted.remove(0);
+        let mut pending_prepare = None;
+        let mut persist_count = 0_usize;
+        for effect in &core_effects {
+            if let reducer::Effect::Persist {
+                tag: persist_tag,
+                entry,
+            } = effect
+            {
+                persist_count = persist_count.saturating_add(1);
+                if !matches!(
+                    (&request, entry.record()),
+                    (
+                        SignRequest::Proposal(proposal),
+                        reducer::WalRecord::PrepareIntent(vote),
+                    ) if vote.phase() == reducer::Phase::Prepare
+                        && vote.round().height() == proposal.round.height
+                        && vote.round().view() == proposal.round.view
+                        && self.registry.subject(vote.subject()).ok() == Some(proposal.subject)
+                ) {
+                    return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+                }
+                pending_prepare = Some((*persist_tag, entry.clone()));
+            }
+        }
+        if persist_count > 1 || converted.len() > 1 {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let next_sign = converted.pop();
+        if next_sign
+            .as_ref()
+            .is_some_and(|effect| !matches!(effect, AdapterEffect::Sign { .. }))
+        {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let expected_shape_is_exact = match (&request, &pending_prepare, &next_sign) {
+            (SignRequest::Proposal(_), Some((persist_tag, entry)), None) => {
+                *persist_tag == tag
+                    && next_reducer.pending_persistence_record() == Some(entry.record())
+                    && next_reducer.awaiting_signature().is_none()
+                    && core_effects.len() == 2
+            }
+            (
+                SignRequest::Proposal(_),
+                None,
+                Some(AdapterEffect::Sign {
+                    request: SignRequest::Vote(vote),
+                    ..
+                }),
+            ) => {
+                vote.phase == wire::GlobalPhase::Prepare
+                    && next_reducer.pending_persistence_record().is_none()
+                    && next_reducer.awaiting_signature().is_some()
+                    && core_effects.len() == 2
+            }
+            (SignRequest::Vote(_) | SignRequest::TimeoutVote(_), None, possible_next_sign) => {
+                next_reducer.pending_persistence_record().is_none()
+                    && match (next_reducer.awaiting_signature(), possible_next_sign) {
+                        (None, None) => true,
+                        (Some(_), Some(AdapterEffect::Sign { .. })) => true,
+                        _ => false,
+                    }
+                    && core_effects.len() == 1 + usize::from(possible_next_sign.is_some())
+            }
+            _ => false,
+        };
+        if !expected_shape_is_exact {
+            return Err(AdapterError::RecoveredLifecycleSignCompletionMismatch);
+        }
+        let next_fence = ReducerFenceProjection {
+            pending_persistence: next_reducer.pending_persistence_record().cloned(),
+            awaiting_signature: next_reducer.awaiting_signature().cloned(),
+            replay_complete: self.replay_complete,
+        };
+        let next_fence_generation = if next_fence == self.reducer_fence_projection() {
+            self.reducer_fence_generation
+        } else {
+            self.reducer_fence_generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
+        };
+        Ok(PreparedRecoveredLifecycleSignAdapterCompletionV1 {
+            adapter: self,
+            next_reducer,
+            next_registry,
+            event,
+            core_effects,
+            broadcast,
+            next_sign,
+            combined_authority_minted: false,
+            proposal_output_authority_minted: false,
+            next_vote_body_store_identity: None,
+            next_vote_output_guard: None,
+            pending_prepare,
+            prepared_prepare_wal: None,
+            persisted_prepare_wal: None,
+            outbound_payload,
+            next_fence_generation,
+            dispatch_key,
+        })
+    }
     /// Acknowledge successful application of the exact tagged decision.
     ///
     /// The reducer validates the current `(height, view, generation)` tag and
@@ -13381,7 +15621,6 @@ impl SumeragiV2Adapter {
         let subject = self.registry.register_subject(subject)?;
         self.step(reducer::Event::ApplicationCompleted { tag, subject })
     }
-
     /// Preview the sole registry-owned recovered Apply completion.
     ///
     /// The adapter transition runs on cloned reducer and registry state. The
@@ -13412,7 +15651,6 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::RecoveredDecisionApplyCompletionMismatch);
         }
-
         let mut next_registry = self.registry.clone();
         let core_subject = next_registry.register_subject(subject)?;
         let event = reducer::Event::ApplicationCompleted {
@@ -13447,7 +15685,6 @@ impl SumeragiV2Adapter {
                 .filter(|next| *next != u64::MAX)
                 .ok_or(AdapterError::ReducerFenceGenerationExhausted)?
         };
-
         // Precompute the exact status before LedgerV1 can advance. The old
         // adapter state and progress marker are restored before returning.
         core::mem::swap(&mut self.reducer, &mut next_reducer);
@@ -13459,7 +15696,6 @@ impl SumeragiV2Adapter {
         core::mem::swap(&mut self.registry, &mut next_registry);
         core::mem::swap(&mut self.reducer, &mut next_reducer);
         let committed_status = committed_status?;
-
         Ok(PreparedRecoveredDecisionApplyAdapterCompletionV1 {
             adapter: self,
             next_reducer,
@@ -13472,7 +15708,6 @@ impl SumeragiV2Adapter {
             committed_status,
         })
     }
-
     /// Decide whether an exact internal callback still needs a serialized
     /// runtime admission.
     ///
@@ -13487,14 +15722,12 @@ impl SumeragiV2Adapter {
         command: &super::v2_runtime::AdapterCommand,
     ) -> super::v2_runtime::RuntimeCommandAdmissionPreflight {
         use super::v2_runtime::{AdapterCommand, RuntimeCommandAdmissionPreflight as Preflight};
-
         if matches!(command, AdapterCommand::Authenticated(_)) {
             return Preflight::Admit;
         }
         if self.fail_closed || !self.replay_complete {
             return Preflight::Reject;
         }
-
         let projected = (|| -> Result<_, AdapterError> {
             let mut registry = self.registry.clone();
             let (event, completion_evidence) = match command {
@@ -13668,7 +15901,6 @@ impl SumeragiV2Adapter {
         let Ok((event, completion_evidence)) = projected else {
             return Preflight::Reject;
         };
-
         // Internal completions retain their originating reducer incarnation.
         // A delayed completion from an obsolete incarnation is a harmless
         // stutter, but it must be discarded before allocating a new runtime
@@ -13677,7 +15909,6 @@ impl SumeragiV2Adapter {
         if tag != self.reducer.current_tag() {
             return Preflight::Coalesce;
         }
-
         let serviced_candidate = self.serviced_candidate(
             &event,
             DeferredPriority::Completion,
@@ -13725,7 +15956,6 @@ impl SumeragiV2Adapter {
                 _ => return Preflight::Reject,
             }
         }
-
         // The reducer's persistence/signing fences intentionally report Busy
         // before dispatching an event to its phase handler. Consult the
         // phase-specific monotone facts first so an exact callback which has
@@ -13835,7 +16065,6 @@ impl SumeragiV2Adapter {
         if let Some(preflight) = phase_fact {
             return preflight;
         }
-
         let mut projected_reducer = self.reducer.clone();
         match projected_reducer.step(event) {
             Ok(outcome) => match outcome.disposition() {
@@ -13849,7 +16078,6 @@ impl SumeragiV2Adapter {
             Err(_) => Preflight::Reject,
         }
     }
-
     /// Consume an applied height after Kura has durably associated the exact
     /// canonical block and CommitQC artifact.
     ///
@@ -13878,7 +16106,6 @@ impl SumeragiV2Adapter {
             .registry
             .qc_to_wire(&core_decision, self.aggregator.as_ref())?;
         let wire_subject = self.registry.subject(core_decision.subject())?;
-
         if artifact.height_context != self.wire_context
             || artifact.validator_set_pops != self.proofs_of_possession
             || artifact.subject != wire_subject
@@ -13892,7 +16119,6 @@ impl SumeragiV2Adapter {
         {
             return Err(AdapterError::DurableCommitMismatch);
         }
-
         let reducer_receipt = reducer::DurableCommitReceipt::from_trusted_storage(
             context_id(self.wire_context.id()),
             self.wire_context.height,
@@ -13922,7 +16148,6 @@ impl SumeragiV2Adapter {
             wal_retirement_warning,
         })
     }
-
     /// Build the compact canonical status payload from durable reducer state.
     pub(crate) fn status(&mut self) -> Result<wire::SumeragiV2Status, AdapterError> {
         let durable = self.reducer.durable_state();
@@ -13987,7 +16212,6 @@ impl SumeragiV2Adapter {
             validator_count,
             quorum: self.wire_context.quorum,
         };
-
         let (phase, body_state) = if let Some(decision) = &decision {
             if self.reducer.applied_subject() == Some(decision.subject()) {
                 (
@@ -14038,15 +16262,12 @@ impl SumeragiV2Adapter {
                 wire::SumeragiV2BodyState::Missing,
             )
         };
-
         #[cfg(not(test))]
         let output_guard_restart_required =
             super::output_guard::process_consensus_output_guard().restart_required();
         #[cfg(test)]
         let output_guard_restart_required = false;
-
         let liveness = self.liveness_status()?;
-
         Ok(wire::SumeragiV2Status {
             protocol_version: wire::PROTOCOL_VERSION,
             node_fingerprint: self.fingerprints.node,
@@ -14070,7 +16291,6 @@ impl SumeragiV2Adapter {
             liveness,
         })
     }
-
     /// Record and snapshot the runner-owned live-successor boundary.
     ///
     /// The marker lives in the adapter rather than only in the global status
@@ -14090,7 +16310,6 @@ impl SumeragiV2Adapter {
         ));
         self.status()
     }
-
     fn liveness_status(&mut self) -> Result<wire::SumeragiV2LivenessStatus, AdapterError> {
         let min_signers = u32::try_from(self.reducer.context().minimum_signer_count())
             .map_err(|_| wire::ValidationError::RosterTooLarge)?;
@@ -14132,7 +16351,6 @@ impl SumeragiV2Adapter {
                 })
             })
             .collect::<Result<Vec<_>, AdapterError>>()?;
-
         let outbound_intents = self.outbound_intent_statuses()?;
         let work = self.local_work_status();
         let queues = self.adapter_queue_statuses();
@@ -14151,7 +16369,6 @@ impl SumeragiV2Adapter {
                 count: self.ignore_counts.get(&core).copied().unwrap_or_default(),
             })
             .collect();
-
         Ok(wire::SumeragiV2LivenessStatus {
             generation: self.reducer.generation().get(),
             prepare_quorums,
@@ -14166,7 +16383,6 @@ impl SumeragiV2Adapter {
             ignore_counts,
         })
     }
-
     fn outbound_intent_statuses(
         &self,
     ) -> Result<Vec<wire::SumeragiV2OutboundIntentStatus>, AdapterError> {
@@ -14202,7 +16418,6 @@ impl SumeragiV2Adapter {
         }
         Ok(intents.into_values().collect())
     }
-
     fn retain_intent(
         intents: &mut BTreeMap<
             wire::SumeragiV2OutboundIntentKind,
@@ -14225,7 +16440,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     fn intent_from_wal_record(
         &self,
         record: &reducer::WalRecord,
@@ -14251,7 +16465,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     fn intent_from_signable(
         &self,
         signable: &reducer::SignableMessage,
@@ -14267,7 +16480,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     fn intent_from_message(
         &self,
         message: &reducer::ConsensusMessageV2,
@@ -14292,7 +16504,6 @@ impl SumeragiV2Adapter {
         };
         Ok(Some(intent))
     }
-
     fn intent_for_proposal(
         &self,
         proposal: &reducer::Proposal,
@@ -14307,7 +16518,6 @@ impl SumeragiV2Adapter {
             stage,
         })
     }
-
     fn intent_for_vote(
         &self,
         vote: &reducer::Vote,
@@ -14328,7 +16538,6 @@ impl SumeragiV2Adapter {
             stage,
         })
     }
-
     fn intent_for_certificate(
         &self,
         certificate: &reducer::QuorumCertificate,
@@ -14349,7 +16558,6 @@ impl SumeragiV2Adapter {
             stage,
         })
     }
-
     fn intent_for_timeout_vote(
         &self,
         vote: &reducer::TimeoutVote,
@@ -14364,7 +16572,6 @@ impl SumeragiV2Adapter {
             stage,
         }
     }
-
     fn intent_for_timeout_certificate(
         &self,
         certificate: &reducer::TimeoutCertificate,
@@ -14379,10 +16586,8 @@ impl SumeragiV2Adapter {
             stage,
         }
     }
-
     fn local_work_status(&self) -> wire::SumeragiV2WorkStatus {
         use wire::SumeragiV2LocalWorkStage::{Complete, Idle, Queued};
-
         let durable = self.reducer.durable_state();
         let decision = durable.decision();
         let applied = decision.is_some_and(|certificate| {
@@ -14423,7 +16628,6 @@ impl SumeragiV2Adapter {
         }
         work
     }
-
     fn adapter_queue_statuses(&self) -> Vec<wire::SumeragiV2QueueStatus> {
         let now = Instant::now();
         let ingress_oldest = self
@@ -14460,7 +16664,6 @@ impl SumeragiV2Adapter {
             ),
         ]
     }
-
     fn serviced_candidate(
         &self,
         event: &reducer::Event,
@@ -14532,12 +16735,10 @@ impl SumeragiV2Adapter {
             policy,
         ))
     }
-
     fn fail_serviced_candidate_store(&mut self, reason: String) -> AdapterError {
         self.fail_closed = true;
         AdapterError::ServicedCandidateStore(reason)
     }
-
     /// Verify the sole producer-owner state permitted after a durable Decision.
     ///
     /// The Decision WAL acknowledgement reclaims every candidate and producer
@@ -14566,7 +16767,6 @@ impl SumeragiV2Adapter {
         }
         Ok(true)
     }
-
     /// Bind the immutable lifecycle selected by the serialized runtime to the
     /// next adapter transition.
     ///
@@ -14589,12 +16789,10 @@ impl SumeragiV2Adapter {
         });
         Ok(())
     }
-
     /// Clear the one-transition runtime binding.
     pub(crate) fn clear_selected_producer_lifecycle(&mut self) {
         self.selected_producer_lifecycle = None;
     }
-
     fn producer_lifecycle_slot(
         &self,
         candidate: ServicedCandidateKey,
@@ -14617,7 +16815,6 @@ impl SumeragiV2Adapter {
         if let Some(slot) = existing_slot {
             return Ok(slot);
         }
-
         (1..=self.producer_continuation_lifecycle_capacity)
             .find(|slot| {
                 self.producer_continuations
@@ -14632,7 +16829,6 @@ impl SumeragiV2Adapter {
             })
             .ok_or_else(|| "bounded producer lifecycle slots are exhausted".to_owned())
     }
-
     /// Return whether an independently authenticated route selected a
     /// semantic producer which is already owned by one live Busy-deferred
     /// occurrence.
@@ -14684,7 +16880,6 @@ impl SumeragiV2Adapter {
                 "live producer alias partially changed its immutable key or ordinal".to_owned(),
             ));
         }
-
         let owners = self
             .deferred_producer_continuations
             .iter()
@@ -14761,7 +16956,6 @@ impl SumeragiV2Adapter {
         }
         Ok(true)
     }
-
     /// Reserve the exact selected lifecycle-stage address before reducer
     /// service can retire its source.
     fn reserve_selected_producer_continuation(
@@ -14919,7 +17113,6 @@ impl SumeragiV2Adapter {
         }
         Ok(Some(ProducerReservationToken { address, change }))
     }
-
     fn persist_producer_lifecycles(&mut self) -> Result<(), AdapterError> {
         self.serviced_candidate_store
             .persist_with_producer_continuations(
@@ -14929,7 +17122,6 @@ impl SumeragiV2Adapter {
             )
             .map_err(|reason| self.fail_serviced_candidate_store(reason))
     }
-
     fn rollback_producer_reservation(
         &mut self,
         token: Option<ProducerReservationToken>,
@@ -14967,7 +17159,6 @@ impl SumeragiV2Adapter {
         }
         self.persist_producer_lifecycles()
     }
-
     fn release_unrecorded_producer(
         &mut self,
         token: Option<ProducerReservationToken>,
@@ -14977,7 +17168,6 @@ impl SumeragiV2Adapter {
         };
         self.persist_unrecorded_producer_releases(std::slice::from_ref(&token))
     }
-
     /// Publish one or more producer releases as a single durable transition.
     ///
     /// Every caller still owns the source occurrence while this method runs.
@@ -15029,7 +17219,6 @@ impl SumeragiV2Adapter {
                 ));
             }
         }
-
         let process_previous = self.producer_continuations.clone();
         let durable_previous = self.durable_producer_continuations.clone();
         let dormant_previous = self.restored_dormant_producer_continuations.clone();
@@ -15079,7 +17268,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     fn terminalize_producer_continuation(
         &mut self,
         address: Option<ProducerContinuationAddress>,
@@ -15104,7 +17292,6 @@ impl SumeragiV2Adapter {
         self.producer_continuations.insert(address, terminal);
         Ok(Some(previous))
     }
-
     /// Persistently release producer reservations before their exact
     /// adapter-owned Busy occurrences are removed.
     fn release_deferred_producer_continuations_before_owner_removal(
@@ -15134,7 +17321,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     /// Release a speculative active record when the same macro-step reached a
     /// durable goal (Decision or strict view advance) before a producer
     /// continuation was needed. A strict view advance restores an exact older
@@ -15147,7 +17333,6 @@ impl SumeragiV2Adapter {
     ) -> Result<(), AdapterError> {
         self.release_unrecorded_producer(reservation)
     }
-
     /// Reserve bounded serviced-identity capacity before mutating the reducer.
     ///
     /// The fast path needs no speculative reducer step. Only a theoretically
@@ -15169,7 +17354,6 @@ impl SumeragiV2Adapter {
         if self.serviced_candidates.len() < capacity {
             return Ok(());
         }
-
         let mut projected = self.reducer.clone();
         let disposition = projected.step(event.clone())?.disposition();
         if serviced_candidate_record_kind(event, disposition).is_none() {
@@ -15179,7 +17363,6 @@ impl SumeragiV2Adapter {
             "derived serviced-candidate capacity {capacity} is exhausted before semantic service"
         )))
     }
-
     /// Mark one non-Busy reducer occurrence before its final owner is returned
     /// to the caller or serialized runtime.
     ///
@@ -15302,7 +17485,6 @@ impl SumeragiV2Adapter {
         }
         Ok(Some(token))
     }
-
     /// Classify the exact replacement evidence retained for one pending handoff.
     ///
     /// A non-empty effect batch is a concrete causal successor. An empty batch
@@ -15329,7 +17511,6 @@ impl SumeragiV2Adapter {
             ProducerContinuationHandoffEvidence::VolatileTerminal
         })
     }
-
     /// Consume one exact runtime handoff after its replacement owner exists.
     ///
     /// The opaque token is checked against both the live continuation record
@@ -15454,7 +17635,6 @@ impl SumeragiV2Adapter {
             )
         })
     }
-
     /// Return the safety-WAL replay cut used to reconcile generic ingress.
     ///
     /// The adapter is opened before the adjacent leader-wire store. Its
@@ -15475,7 +17655,6 @@ impl SumeragiV2Adapter {
             self.reducer.durable_state().decision().is_some(),
         ))
     }
-
     /// Mint the sole fixed leader-wire sibling owner from this exact open WAL.
     pub(crate) fn mint_leader_wire_store_authority(
         &self,
@@ -15486,7 +17665,6 @@ impl SumeragiV2Adapter {
             .mint_leader_wire_store_authority(expected_wal_path)
             .map_err(AdapterError::from)
     }
-
     /// Read-only restart-stable producer terminals restored from the adjacent
     /// serviced-candidate snapshot.
     pub(crate) fn durable_producer_terminal_tokens(
@@ -15497,7 +17675,6 @@ impl SumeragiV2Adapter {
             .filter_map(ProducerContinuationRecord::terminal_token)
             .collect()
     }
-
     /// Reconcile restart-only Reserved producers against the replayed durable
     /// frontier before the runtime can install dormant capacity.
     ///
@@ -15573,7 +17750,6 @@ impl SumeragiV2Adapter {
         if retiring.is_empty() {
             return Ok(());
         }
-
         let process_previous = self.producer_continuations.clone();
         let durable_previous = self.durable_producer_continuations.clone();
         let dormant_previous = self.restored_dormant_producer_continuations.clone();
@@ -15598,7 +17774,6 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     /// Reclaim only epochs made obsolete by a strict certified view advance
     /// or by the first durable Decision in this height.
     fn reclaim_serviced_candidates(&mut self) -> Result<(), AdapterError> {
@@ -15694,12 +17869,10 @@ impl SumeragiV2Adapter {
         }
         Ok(())
     }
-
     #[cfg(test)]
     fn serviced_candidate_count_for_test(&self) -> usize {
         self.serviced_candidates.len()
     }
-
     #[cfg(test)]
     pub(crate) fn producer_continuation_counts_for_test(&self) -> (usize, usize, usize) {
         (
@@ -15708,17 +17881,14 @@ impl SumeragiV2Adapter {
             self.deferred_producer_continuations.len(),
         )
     }
-
     #[cfg(test)]
     fn serviced_candidate_store_path_for_test(&self) -> &std::path::Path {
         self.serviced_candidate_store.path_for_test()
     }
-
     #[cfg(test)]
     fn serviced_candidate_views_for_test(&self) -> BTreeSet<wire::View> {
         self.serviced_candidates.values().copied().collect()
     }
-
     fn reducer_fence_projection(&self) -> ReducerFenceProjection {
         ReducerFenceProjection {
             pending_persistence: self.reducer.pending_persistence_record().cloned(),
@@ -15726,7 +17896,6 @@ impl SumeragiV2Adapter {
             replay_complete: self.replay_complete,
         }
     }
-
     fn advance_reducer_fence_generation(&mut self) -> Result<(), AdapterError> {
         let Some(next) = self
             .reducer_fence_generation
@@ -15739,7 +17908,6 @@ impl SumeragiV2Adapter {
         self.reducer_fence_generation = next;
         Ok(())
     }
-
     fn step_reducer(
         &mut self,
         event: reducer::Event,
@@ -15751,7 +17919,6 @@ impl SumeragiV2Adapter {
         }
         Ok(outcome)
     }
-
     /// Return the current process-local reducer-fence generation.
     ///
     /// The lifecycle scheduler must pair this value with a domain-separated
@@ -15761,7 +17928,6 @@ impl SumeragiV2Adapter {
     pub(crate) const fn reducer_fence_generation(&self) -> u64 {
         self.reducer_fence_generation
     }
-
     fn ensure_ingress(&self) -> Result<(), AdapterError> {
         if self.fail_closed {
             Err(AdapterError::FailClosed)
@@ -15771,11 +17937,9 @@ impl SumeragiV2Adapter {
             Ok(())
         }
     }
-
     fn step(&mut self, event: reducer::Event) -> Result<AdapterOutcome, AdapterError> {
         self.step_with_completion_evidence(event, None)
     }
-
     fn step_with_completion_evidence(
         &mut self,
         event: reducer::Event,
@@ -15802,7 +17966,6 @@ impl SumeragiV2Adapter {
         self.step_with_defer_policy(event, false, priority, None, completion_evidence, None)
             .map(|result| result.outcome)
     }
-
     #[cfg(test)]
     fn step_authenticated_ingress(
         &mut self,
@@ -15812,7 +17975,6 @@ impl SumeragiV2Adapter {
         self.step_authenticated_ingress_with_ownership(event, admission, None)
             .map(|result| result.outcome)
     }
-
     fn step_authenticated_ingress_with_ownership(
         &mut self,
         event: reducer::Event,
@@ -15839,7 +18001,6 @@ impl SumeragiV2Adapter {
             authenticated_wire_identity,
         )
     }
-
     fn step_with_defer_policy(
         &mut self,
         event: reducer::Event,
@@ -16044,7 +18205,6 @@ impl SumeragiV2Adapter {
             },
         })
     }
-
     fn record_ingress_delivery(&mut self, admission: IngressAdmission) {
         self.ingress_deliveries.insert(
             admission.key,
@@ -16055,14 +18215,12 @@ impl SumeragiV2Adapter {
             },
         );
     }
-
     fn record_disposition(&mut self, disposition: reducer::StepDisposition) {
         if let reducer::StepDisposition::Ignored(reason) = disposition {
             let count = self.ignore_counts.entry(reason).or_default();
             *count = count.saturating_add(1);
         }
     }
-
     fn record_reducer_outcome(
         &mut self,
         event: &reducer::Event,
@@ -16209,7 +18367,6 @@ impl SumeragiV2Adapter {
             self.last_progress = Some((self.reducer.generation(), round, transition));
         }
     }
-
     fn log_body_progress(
         &self,
         event: &reducer::Event,
@@ -16257,7 +18414,6 @@ impl SumeragiV2Adapter {
             "processed Sumeragi v2 body-progress reducer input"
         );
     }
-
     fn enqueue_deferred(
         &mut self,
         event: reducer::Event,
@@ -16367,7 +18523,6 @@ impl SumeragiV2Adapter {
         }
         Ok(Some(admission_ordinal))
     }
-
     fn mint_deferred_admission_ordinal(
         &mut self,
         authenticated_ingress: bool,
@@ -16385,7 +18540,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     /// Return whether one adapter-owned Busy-deferred input can cross the
     /// reducer boundary now.
     ///
@@ -16402,7 +18556,6 @@ impl SumeragiV2Adapter {
                 || !self.deferred_progress_inputs.is_empty()
                 || !self.deferred_inputs.is_empty())
     }
-
     /// Return whether replay or a pending safety-WAL acknowledgement owns the
     /// only legal next reducer transition. Pacemaker ingress must remain
     /// queued until that exact asynchronous completion is delivered.
@@ -16410,7 +18563,6 @@ impl SumeragiV2Adapter {
         !self.fail_closed
             && (!self.replay_complete || self.reducer.pending_persistence_record().is_some())
     }
-
     /// Return whether an active signature request is the sole reducer fence.
     /// Certified TC/CommitQC ingress may bypass only this state; persistence
     /// and replay fences always precede every network transition.
@@ -16420,7 +18572,6 @@ impl SumeragiV2Adapter {
             && self.reducer.pending_persistence_record().is_none()
             && self.reducer.awaiting_signature().is_some()
     }
-
     /// Return the exact active signer owner used to scope runtime retry
     /// exclusions. A duplicate certified message leaves this identity
     /// unchanged, while consuming the signer or installing a successor
@@ -16436,7 +18587,6 @@ impl SumeragiV2Adapter {
             .cloned()
             .map(|message| (self.reducer.current_tag(), message))
     }
-
     /// Return whether one exact runtime completion opens the active signing
     /// fence which currently makes older adapter-owned debt unserviceable.
     ///
@@ -16459,7 +18609,6 @@ impl SumeragiV2Adapter {
         use super::v2_runtime::{
             AdapterCommand, RuntimeCommandAdmissionPreflight as AdmissionPreflight,
         };
-
         !self.fail_closed
             && self.replay_complete
             && tag == self.reducer.current_tag()
@@ -16468,7 +18617,6 @@ impl SumeragiV2Adapter {
             && matches!(command, AdapterCommand::SignatureCompleted(_))
             && self.preflight_runtime_command_admission(tag, command) == AdmissionPreflight::Admit
     }
-
     /// Return whether this exact queued command is forced to report `Busy` by
     /// the same active signing fence opened by
     /// [`Self::completion_unblocks_deferred_fence`].
@@ -16490,7 +18638,6 @@ impl SumeragiV2Adapter {
         use super::v2_runtime::{
             AdapterCommand, RuntimeCommandAdmissionPreflight as AdmissionPreflight,
         };
-
         if self.fail_closed
             || !self.replay_complete
             || self.reducer.pending_persistence_record().is_some()
@@ -16515,7 +18662,6 @@ impl SumeragiV2Adapter {
             }
         }
     }
-
     /// Conservatively prove that authenticated ingress reaches the reducer's
     /// active signing fence in the current adapter state.
     ///
@@ -16556,7 +18702,6 @@ impl SumeragiV2Adapter {
         if unsafe_proposal {
             return false;
         }
-
         let semantic_key = match payload {
             wire::ConsensusMessageV2Payload::Proposal(proposal) => {
                 if proposal.round.view != current_view {
@@ -16613,7 +18758,6 @@ impl SumeragiV2Adapter {
                 return false;
             }
         }
-
         // Authentication has already verified the envelope signature. Repeat
         // the registry conversion on a clone so conflicting identities or
         // commitments cannot be mislabeled as reducer-fenced work.
@@ -16658,7 +18802,6 @@ impl SumeragiV2Adapter {
             | wire::ConsensusMessageV2Payload::VrfReveal(_) => false,
         }
     }
-
     /// Service at most one adapter-owned Busy-deferred reducer transition.
     ///
     /// Returning one macro-step preserves the executor's fixed retained-batch
@@ -16669,7 +18812,6 @@ impl SumeragiV2Adapter {
         self.drain_deferred_with_evidence()
             .map(|selection| selection.map_or_else(Vec::new, |(effects, _)| effects))
     }
-
     /// Service one deferred transition and return its exact process-local
     /// ownership token with the resulting effects.
     ///
@@ -16683,7 +18825,6 @@ impl SumeragiV2Adapter {
         let eligible = self.all_deferred_admission_ordinals();
         self.drain_deferred_with_evidence_for_ordinals(&eligible)
     }
-
     /// Service one deferred transition from the exact target-relative set
     /// selected by the serialized runtime.
     ///
@@ -16708,7 +18849,6 @@ impl SumeragiV2Adapter {
         }
         Ok(Some((effects, evidence)))
     }
-
     /// Production deferred-service seam retaining an exact producer token
     /// until the serialized runtime installs the returned successor owner.
     pub(crate) fn drain_deferred_with_handoff_for_ordinals(
@@ -16830,7 +18970,6 @@ impl SumeragiV2Adapter {
         self.log_body_progress(&observed_event, disposition, effects.len());
         Ok(Some((effects, selection.evidence, producer_handoff)))
     }
-
     fn retain_failed_serviced_deferred_owner(&mut self, input: DeferredInput) {
         match input.priority {
             DeferredPriority::Completion => self.deferred_completions.push_front(input),
@@ -16838,7 +18977,6 @@ impl SumeragiV2Adapter {
             DeferredPriority::Normal => self.deferred_inputs.push_front(input),
         }
     }
-
     fn deferred_authenticated_event_matches_wire(
         &self,
         evidence: &DeferredServiceEvidence,
@@ -16869,14 +19007,12 @@ impl SumeragiV2Adapter {
             .message_to_wire(message, self.aggregator.as_ref())
             .is_ok_and(|message| message.encode().as_slice() == identity)
     }
-
     /// Fail closed when the deferred-service predicate and reducer Busy
     /// contract disagree.
     fn fail_deferred_service_contract(&mut self) -> AdapterError {
         self.fail_closed = true;
         AdapterError::DeferredServiceContractViolation
     }
-
     /// Snapshot every physically retained deferred owner by queue class.
     fn deferred_queue_lengths(&self) -> DeferredQueueLengths {
         DeferredQueueLengths {
@@ -16888,7 +19024,6 @@ impl SumeragiV2Adapter {
                 .expect("bounded normal queue length fits u64"),
         }
     }
-
     /// Snapshot only the lifecycle-minimal candidates the runtime authorized
     /// for this service turn.
     ///
@@ -16913,13 +19048,11 @@ impl SumeragiV2Adapter {
             normal: count(&self.deferred_inputs),
         }
     }
-
     #[cfg(test)]
     fn pop_deferred_next(&mut self) -> Result<Option<DeferredServiceSelection>, AdapterError> {
         let eligible = self.all_deferred_admission_ordinals();
         self.pop_deferred_next_eligible(&eligible)
     }
-
     fn pop_deferred_next_eligible(
         &mut self,
         eligible: &BTreeSet<u128>,
@@ -17061,13 +19194,11 @@ impl SumeragiV2Adapter {
         }
         Ok(None)
     }
-
     fn publish_status(&mut self) -> Result<(), AdapterError> {
         let status = self.status()?;
         super::status::set_v2_status(status);
         Ok(())
     }
-
     /// Permanently close the adapter after an internal macro-step shape
     /// violates the reviewed reducer/continuation contract.
     fn fail_macro_step(&mut self, error: AdapterError) -> AdapterError {
@@ -17078,7 +19209,6 @@ impl SumeragiV2Adapter {
         self.fail_closed = true;
         error
     }
-
     /// Execute one exact live WAL persistence cut into a closed linear batch.
     ///
     /// This future pre-admission entry point has no production caller yet. It
@@ -17117,7 +19247,6 @@ impl SumeragiV2Adapter {
             self.fail_closed = true;
             return Err(AdapterError::LiveWalReplayCauseMismatch);
         }
-
         let id = entry.id();
         self.pending_persistence_id = Some(id.get());
         if self.replay_complete
@@ -17146,7 +19275,6 @@ impl SumeragiV2Adapter {
                 return Err(error.into());
             }
         };
-
         let sealed = (|| {
             let Some(frame) = self.wal.recovered_records().last() else {
                 return Err(AdapterError::WalFrameIdentityMismatch {
@@ -17173,7 +19301,6 @@ impl SumeragiV2Adapter {
                     frame_hash: receipt.frame_hash(),
                 });
             };
-
             self.pending_persistence_id = None;
             let persisted = reducer::Event::Persisted { tag, id };
             let continuation = self.step_reducer(persisted.clone())?;
@@ -17206,7 +19333,6 @@ impl SumeragiV2Adapter {
                     }),
                 );
             }
-
             let mut converted = Vec::with_capacity(continuation.len());
             for effect in continuation {
                 converted.push(self.convert_effect(effect)?);
@@ -17264,7 +19390,6 @@ impl SumeragiV2Adapter {
         }
         sealed
     }
-
     fn live_wal_record_exactly_owns_effect(
         &mut self,
         persist_tag: reducer::EventTag,
@@ -17402,7 +19527,6 @@ impl SumeragiV2Adapter {
             ) => Ok(false),
         }
     }
-
     fn drive_effects(
         &mut self,
         effects: Vec<reducer::Effect>,
@@ -17439,7 +19563,6 @@ impl SumeragiV2Adapter {
             };
             return Err(self.fail_macro_step(error));
         }
-
         let mut pending = VecDeque::from(effects);
         let mut ready = Vec::new();
         let mut observed_continuation_effects = 0usize;
@@ -17557,7 +19680,6 @@ impl SumeragiV2Adapter {
         }
         Ok(ready)
     }
-
     fn convert_effect(&mut self, effect: reducer::Effect) -> Result<AdapterEffect, AdapterError> {
         match effect {
             reducer::Effect::Persist { .. } => {
@@ -17701,7 +19823,6 @@ impl SumeragiV2Adapter {
         }
     }
 }
-
 const ALL_IGNORE_REASONS: [(reducer::IgnoreReason, wire::SumeragiV2IgnoreReason); 12] = [
     (
         reducer::IgnoreReason::WrongHeight,
@@ -17752,7 +19873,6 @@ const ALL_IGNORE_REASONS: [(reducer::IgnoreReason, wire::SumeragiV2IgnoreReason)
         wire::SumeragiV2IgnoreReason::UnsafeProposal,
     ),
 ];
-
 const fn outbound_stage_rank(stage: wire::SumeragiV2OutboundIntentStage) -> u8 {
     match stage {
         wire::SumeragiV2OutboundIntentStage::PendingPersistence => 0,
@@ -17761,15 +19881,12 @@ const fn outbound_stage_rank(stage: wire::SumeragiV2OutboundIntentStage) -> u8 {
         wire::SumeragiV2OutboundIntentStage::Sent => 3,
     }
 }
-
 fn bounded_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
-
 fn duration_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
-
 fn queue_status(
     queue: wire::SumeragiV2QueueKind,
     depth: usize,
@@ -17785,7 +19902,6 @@ fn queue_status(
         service_debt,
     }
 }
-
 fn deferred_queue_status(
     queue: wire::SumeragiV2QueueKind,
     inputs: &VecDeque<DeferredInput>,
@@ -17804,7 +19920,6 @@ fn deferred_queue_status(
         .unwrap_or_default();
     queue_status(queue, inputs.len(), capacity, oldest_age, service_debt)
 }
-
 #[cfg(test)]
 fn progress_rank(event: &reducer::Event) -> u8 {
     match event {
@@ -17831,14 +19946,12 @@ fn progress_rank(event: &reducer::Event) -> u8 {
         | reducer::Event::ApplicationCompleted { .. } => 0,
     }
 }
-
 #[derive(Clone, Debug, Decode, Encode)]
 struct WalEnvelopeV2 {
     protocol_version: u16,
     persistence_id: u64,
     record: WalRecordV2,
 }
-
 #[derive(Clone, Debug, Decode, Encode)]
 enum WalRecordV2 {
     ProposalIntent(wire::Proposal),
@@ -17852,7 +19965,6 @@ enum WalRecordV2 {
     InstallTimeout(wire::TimeoutCertificate),
     Decision(wire::QuorumCertificate),
 }
-
 #[derive(Clone, Default)]
 struct WireRegistry {
     wire_context: Option<wire::HeightContext>,
@@ -17865,7 +19977,6 @@ struct WireRegistry {
     certificates: BTreeMap<reducer::CertificateRef, wire::QuorumCertificate>,
     proposals: BTreeMap<(reducer::Round, reducer::Subject), wire::Proposal>,
 }
-
 impl WireRegistry {
     fn new(context: &wire::HeightContext) -> Result<Self, AdapterError> {
         let mut registry = Self {
@@ -17884,7 +19995,6 @@ impl WireRegistry {
         }
         Ok(registry)
     }
-
     fn core_context(
         &mut self,
         context: &wire::HeightContext,
@@ -17954,7 +20064,6 @@ impl WireRegistry {
         }
         .map_err(Into::into)
     }
-
     fn validator_id(
         &self,
         index: wire::ValidatorIndex,
@@ -17968,7 +20077,6 @@ impl WireRegistry {
             Err(AdapterError::ValidatorIndexOutOfRange(index))
         }
     }
-
     fn validator_index(
         &self,
         validator: reducer::ValidatorId,
@@ -17978,7 +20086,6 @@ impl WireRegistry {
             .copied()
             .ok_or(AdapterError::UnknownValidator(validator))
     }
-
     fn peer(&self, validator: reducer::ValidatorId) -> Result<PeerId, AdapterError> {
         let index = self.validator_index(validator)?;
         self.peers
@@ -17986,7 +20093,6 @@ impl WireRegistry {
             .cloned()
             .ok_or(AdapterError::ValidatorIndexOutOfRange(index))
     }
-
     fn register_subject(
         &mut self,
         subject: wire::BlockSubject,
@@ -18001,7 +20107,6 @@ impl WireRegistry {
             }
         }
     }
-
     fn manifest_conflicts(&self, incoming: &wire::PayloadManifest) -> bool {
         let round = reducer::Round::new(incoming.round.height, incoming.round.view);
         let subject = reducer::Subject::new(Hash::new(incoming.subject.encode()).into());
@@ -18009,14 +20114,12 @@ impl WireRegistry {
             .get(&(round, subject))
             .is_some_and(|registered| registered != incoming)
     }
-
     fn subject(&self, subject: reducer::Subject) -> Result<wire::BlockSubject, AdapterError> {
         self.subjects
             .get(&subject)
             .copied()
             .ok_or(AdapterError::UnknownSubject(subject))
     }
-
     fn register_execution_commitment(
         &mut self,
         round: reducer::Round,
@@ -18042,7 +20145,6 @@ impl WireRegistry {
             }
         }
     }
-
     fn execution_commitment(
         &self,
         round: reducer::Round,
@@ -18053,7 +20155,6 @@ impl WireRegistry {
             .copied()
             .ok_or(AdapterError::MissingExecutionCommitment)
     }
-
     fn round_to_core(
         &self,
         round: wire::ConsensusRound,
@@ -18064,7 +20165,6 @@ impl WireRegistry {
         }
         Ok(reducer::Round::new(round.height, round.view))
     }
-
     fn round_to_wire(&self, round: reducer::Round) -> wire::ConsensusRound {
         wire::ConsensusRound {
             context_id: self
@@ -18074,21 +20174,18 @@ impl WireRegistry {
             view: round.view(),
         }
     }
-
     fn phase_to_core(phase: wire::GlobalPhase) -> reducer::Phase {
         match phase {
             wire::GlobalPhase::Prepare => reducer::Phase::Prepare,
             wire::GlobalPhase::Commit => reducer::Phase::Commit,
         }
     }
-
     fn phase_to_wire(phase: reducer::Phase) -> wire::GlobalPhase {
         match phase {
             reducer::Phase::Prepare => wire::GlobalPhase::Prepare,
             reducer::Phase::Commit => wire::GlobalPhase::Commit,
         }
     }
-
     fn vote_to_core(
         &mut self,
         vote: &wire::Vote,
@@ -18116,7 +20213,6 @@ impl WireRegistry {
             reducer::OpaqueSignature::new(vote.signature.clone()),
         ))
     }
-
     fn unsigned_vote_to_wire(&self, vote: reducer::Vote) -> Result<wire::Vote, AdapterError> {
         Ok(wire::Vote {
             round: self.round_to_wire(vote.round()),
@@ -18129,13 +20225,11 @@ impl WireRegistry {
             signature: Vec::new(),
         })
     }
-
     fn signed_vote_to_wire(&self, vote: &reducer::SignedVote) -> Result<wire::Vote, AdapterError> {
         let mut wire = self.unsigned_vote_to_wire(vote.vote())?;
         wire.signature = vote.signature().as_bytes().to_vec();
         Ok(wire)
     }
-
     fn qc_reference_to_core(
         &mut self,
         reference: &wire::QuorumCertificateRef,
@@ -18147,7 +20241,6 @@ impl WireRegistry {
         };
         self.qc_reference_to_core_for_context(reference, wire_context_id)
     }
-
     fn qc_reference_to_core_for_context(
         &mut self,
         reference: &wire::QuorumCertificateRef,
@@ -18185,7 +20278,6 @@ impl WireRegistry {
             subject,
         ))
     }
-
     /// Register the predecessor CommitQC frozen into a successor context.
     ///
     /// This is the sole certificate conversion that does not target the active
@@ -18210,7 +20302,6 @@ impl WireRegistry {
         self.certificates.insert(core, certificate.clone());
         Ok(core)
     }
-
     fn qc_to_core(
         &mut self,
         certificate: &wire::QuorumCertificate,
@@ -18233,7 +20324,6 @@ impl WireRegistry {
         self.certificates.insert(reference, certificate.clone());
         Ok(core)
     }
-
     fn qc_to_wire(
         &mut self,
         certificate: &reducer::QuorumCertificate,
@@ -18259,7 +20349,6 @@ impl WireRegistry {
             .insert(certificate.reference(), wire.clone());
         Ok(wire)
     }
-
     /// Return whether a reducer QC retains this exact authenticated wire QC.
     ///
     /// Network QCs store the aggregate signature as the same opaque token on
@@ -18295,7 +20384,6 @@ impl WireRegistry {
                     && share.signature() == &aggregate
             })
     }
-
     fn timeout_vote_to_core(
         &mut self,
         vote: &wire::TimeoutVote,
@@ -18318,7 +20406,6 @@ impl WireRegistry {
             reducer::OpaqueSignature::new(vote.signature.clone()),
         ))
     }
-
     fn unsigned_timeout_vote_to_wire(
         &mut self,
         vote: &reducer::TimeoutVote,
@@ -18335,7 +20422,6 @@ impl WireRegistry {
             signature: Vec::new(),
         })
     }
-
     fn signed_timeout_vote_to_wire(
         &mut self,
         vote: &reducer::SignedTimeoutVote,
@@ -18345,7 +20431,6 @@ impl WireRegistry {
         wire.signature = vote.signature().as_bytes().to_vec();
         Ok(wire)
     }
-
     fn tc_to_core(
         &mut self,
         certificate: &wire::TimeoutCertificate,
@@ -18383,7 +20468,6 @@ impl WireRegistry {
         );
         Ok(core)
     }
-
     fn tc_to_wire(
         &mut self,
         certificate: &reducer::TimeoutCertificate,
@@ -18416,7 +20500,6 @@ impl WireRegistry {
         };
         Ok(wire)
     }
-
     fn manifest_to_core(
         &mut self,
         manifest: &wire::PayloadManifest,
@@ -18443,7 +20526,6 @@ impl WireRegistry {
             chunk_count,
         ))
     }
-
     fn manifest_to_wire(
         &self,
         round: reducer::Round,
@@ -18454,7 +20536,6 @@ impl WireRegistry {
             .cloned()
             .ok_or(AdapterError::MissingManifest)
     }
-
     fn proposal_to_core(
         &mut self,
         proposal: &wire::Proposal,
@@ -18466,7 +20547,6 @@ impl WireRegistry {
             reducer::OpaqueSignature::new(proposal.signature.clone()),
         ))
     }
-
     fn proposal_body_to_core(
         &mut self,
         proposal: &wire::Proposal,
@@ -18498,7 +20578,6 @@ impl WireRegistry {
             .or_insert_with(|| proposal.clone());
         Ok(core_proposal)
     }
-
     fn justification_to_core(
         &mut self,
         justification: &wire::ProposalJustification,
@@ -18523,7 +20602,6 @@ impl WireRegistry {
             }
         }
     }
-
     fn justification_to_wire(
         &mut self,
         justification: &reducer::ProposalJustification,
@@ -18558,7 +20636,6 @@ impl WireRegistry {
             }
         }
     }
-
     fn unsigned_proposal_to_wire(
         &mut self,
         proposal: &reducer::Proposal,
@@ -18582,7 +20659,6 @@ impl WireRegistry {
         self.proposals.insert(key, wire.clone());
         Ok(wire)
     }
-
     fn signed_proposal_to_wire(
         &mut self,
         proposal: &reducer::SignedProposal,
@@ -18599,7 +20675,6 @@ impl WireRegistry {
         );
         Ok(wire)
     }
-
     fn message_to_wire(
         &mut self,
         message: reducer::ConsensusMessageV2,
@@ -18636,7 +20711,6 @@ impl WireRegistry {
         };
         Ok(wire::ConsensusMessageV2::new(payload))
     }
-
     fn encode_wal_entry(
         &mut self,
         entry: &reducer::WalEntry,
@@ -18673,7 +20747,6 @@ impl WireRegistry {
         }
         .encode())
     }
-
     fn decode_wal_entry(
         &mut self,
         frame: &RecoveredRecord,
@@ -18817,7 +20890,6 @@ impl WireRegistry {
             record,
         ))
     }
-
     fn qc_to_core_unchecked(
         &mut self,
         certificate: &wire::QuorumCertificate,
@@ -18838,7 +20910,6 @@ impl WireRegistry {
         self.certificates.insert(reference, certificate.clone());
         Ok(core)
     }
-
     fn tc_to_core_unchecked(
         &mut self,
         certificate: &wire::TimeoutCertificate,
@@ -18874,7 +20945,6 @@ impl WireRegistry {
         ))
     }
 }
-
 fn verify_proposal_justification_authority(
     context: &wire::HeightContext,
     parent_verification: Option<&ParentVerificationContext>,
@@ -18910,7 +20980,6 @@ fn verify_proposal_justification_authority(
         }
     }
 }
-
 /// Reauthenticate every external authority proof embedded in one durable WAL
 /// record before reducer replay may consume it.
 ///
@@ -18968,7 +21037,6 @@ fn verify_wal_record_authority(
         }
     }
 }
-
 fn verify_authenticated_message(
     context: &wire::HeightContext,
     parent_verification: Option<&ParentVerificationContext>,
@@ -18980,7 +21048,6 @@ fn verify_authenticated_message(
     // which has already validated the immutable context, every BLS key, and
     // the complete aligned PoP vector. Do not rescan the boundary snapshot for
     // every hostile ingress message.
-
     match &message.payload {
         wire::ConsensusMessageV2Payload::Proposal(proposal) => {
             proposal.validate(context)?;
@@ -19034,7 +21101,6 @@ fn verify_authenticated_message(
         | wire::ConsensusMessageV2Payload::VrfReveal(_) => Err(AdapterError::TransportPayload),
     }
 }
-
 fn verify_roster_proofs(
     context: &wire::HeightContext,
     proofs_of_possession: &[Vec<u8>],
@@ -19049,7 +21115,6 @@ fn verify_roster_proofs(
         }
     })
 }
-
 fn verify_next_epoch_snapshot_proofs(context: &wire::HeightContext) -> Result<(), AdapterError> {
     let Some(snapshot) = &context.next_epoch_snapshot else {
         return Ok(());
@@ -19060,7 +21125,6 @@ fn verify_next_epoch_snapshot_proofs(context: &wire::HeightContext) -> Result<()
     )
     .map_err(|error| AdapterError::Cryptography(error.to_string()))
 }
-
 fn verify_individual_signature(
     context: &wire::HeightContext,
     signer: wire::ValidatorIndex,
@@ -19077,7 +21141,6 @@ fn verify_individual_signature(
         .verify(context.roster[index].validator.public_key(), preimage)
         .map_err(|error| AdapterError::Cryptography(error.to_string()))
 }
-
 fn verify_quorum_certificate(
     context: &wire::HeightContext,
     certificate: &wire::QuorumCertificate,
@@ -19099,7 +21162,6 @@ fn verify_quorum_certificate(
         other => AdapterError::Cryptography(other.to_string()),
     })
 }
-
 /// Verify one certificate against immutable historical context authority.
 ///
 /// This deliberately reuses the exact production roster-PoP and aggregate
@@ -19114,7 +21176,6 @@ pub(crate) fn verify_historical_quorum_certificate(
     verify_roster_proofs(context, proofs_of_possession)?;
     verify_quorum_certificate(context, certificate, proofs_of_possession)
 }
-
 fn verify_timeout_certificate(
     context: &wire::HeightContext,
     certificate: &wire::TimeoutCertificate,
@@ -19147,7 +21208,6 @@ fn verify_timeout_certificate(
     }
     Ok(())
 }
-
 fn verify_aggregate_signature(
     context: &wire::HeightContext,
     signers: &[wire::ValidatorIndex],
@@ -19183,24 +21243,20 @@ fn verify_aggregate_signature(
         ))
     }
 }
-
 fn validator_token(index: wire::ValidatorIndex) -> reducer::ValidatorId {
     let mut bytes = [0_u8; 32];
     bytes[28..].copy_from_slice(&index.to_be_bytes());
     reducer::ValidatorId::new(bytes)
 }
-
 fn context_id(id: wire::HeightContextId) -> reducer::ContextId {
     reducer::ContextId::new(*id.0.as_ref())
 }
-
 fn aggregate_token(signature: &[u8]) -> reducer::OpaqueSignature {
     let mut token = Vec::with_capacity(AGGREGATE_TOKEN_PREFIX.len() + signature.len());
     token.extend_from_slice(AGGREGATE_TOKEN_PREFIX);
     token.extend_from_slice(signature);
     reducer::OpaqueSignature::new(token)
 }
-
 fn aggregate_core_shares(
     shares: &[reducer::SignatureShare],
     aggregator: &dyn SignatureAggregator,
@@ -19234,7156 +21290,11 @@ fn aggregate_core_shares(
         .aggregate(&signatures)
         .map_err(AdapterError::SignatureAggregation)
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, io::Write as _, num::NonZeroU64, time::Duration};
-
-    #[cfg(feature = "bls")]
-    use std::collections::BTreeMap;
-
-    use iroha_config::parameters::actual::{
-        SUMERAGI_V2_CONFIG_FORMAT_VERSION, SumeragiV2Config, SumeragiV2KeyPolicy, SumeragiV2Limits,
-    };
-    use iroha_crypto::{Algorithm, HashOf, KeyPair, SignatureOf};
-    use iroha_data_model::block::{BlockHeader, BlockSignature, SignedBlock};
-    use tempfile::TempDir;
-
-    use super::super::serviced_candidate_store::ProducerContinuationSourceClass;
-    use super::*;
-    use crate::sumeragi::{
-        v2_chunks::encode_payload,
-        v2_runtime::{
-            PendingRuntimeEffectBinding, RuntimeEffectOwnership,
-            bind_adapter_effect_batch_ownership,
-        },
-    };
-
-    fn test_network_id(seed: u8) -> iroha_data_model::NetworkId {
-        iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::<
-            iroha_data_model::block::BlockHeader,
-        >::from_untyped_unchecked(
-            Hash::prehashed([seed; Hash::LENGTH])
-        ))
-    }
-
-    #[test]
-    fn recovered_lifecycle_kura_binding_releases_paths_only_to_exact_kura() {
-        let kura = Kura::blank_kura_for_testing();
-        let foreign_kura = Kura::blank_kura_for_testing();
-        let binding = RecoveredLifecycleOwnerKuraBindingV1::for_test(kura.as_ref());
-
-        let storage_root = kura.sumeragi_v2_storage_root();
-        let expected_chunk_root = storage_root.join("chunks");
-        let paths = binding
-            .storage_paths_for_launch(kura.as_ref())
-            .expect("the exact Kura projects its sealed launch paths");
-        assert_eq!(
-            paths.wal_path(),
-            storage_root.join("wal").join(format!("{:020}.wal", 1_u64))
-        );
-        assert_eq!(paths.chunk_root(), expected_chunk_root);
-        assert!(
-            binding
-                .storage_paths_for_launch(foreign_kura.as_ref())
-                .is_none(),
-            "a foreign Kura must not project launch storage paths"
-        );
-        assert_eq!(paths.into_chunk_root(), expected_chunk_root);
-    }
-
-    #[derive(Debug)]
-    struct TestAggregator;
-
-    impl SignatureAggregator for TestAggregator {
-        fn aggregate(&self, signatures: &[&[u8]]) -> Result<Vec<u8>, String> {
-            let mut aggregate = Vec::new();
-            for signature in signatures {
-                aggregate.extend_from_slice(
-                    &u32::try_from(signature.len())
-                        .map_err(|error| error.to_string())?
-                        .to_le_bytes(),
-                );
-                aggregate.extend_from_slice(signature);
-            }
-            Ok(aggregate)
-        }
-    }
-
-    fn peer(seed: u8) -> PeerId {
-        let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-            .expect("deterministic peer key");
-        PeerId::new(key.public_key().clone())
-    }
-
-    fn context() -> wire::HeightContext {
-        let mut roster = (1_u8..=4)
-            .map(|seed| wire::ValidatorPower {
-                validator: peer(seed),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
-        roster.sort();
-        wire::HeightContext {
-            network_id: test_network_id(0x61),
-            protocol_version: wire::PROTOCOL_VERSION,
-            height: 1,
-            epoch: 1,
-            epoch_end_height: 100,
-            next_epoch_snapshot: None,
-            mode: wire::ConsensusMode::Permissioned,
-            parent_commit_qc: None,
-            snapshot_bootstrap: None,
-            quorum: wire::DualQuorum::from_roster(&roster).expect("fixture quorum"),
-            roster,
-            nexus_amx_context_hash: Hash::new(b"nexus amx context"),
-            execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-            da_layout: wire::DataAvailabilityLayout {
-                encoding: wire::PayloadEncoding::ReedSolomon16,
-                chunk_size_bytes: 1024,
-                data_shards: 1,
-                parity_shards: 1,
-                max_payload_size_bytes: 512 * 1024,
-                max_chunk_count: 1024,
-            },
-            leader_seed: [0xA5; 32],
-        }
-    }
-
-    fn verified_genesis(context: wire::HeightContext) -> VerifiedHeightContext {
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS-normal key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        assert!(
-            keys.iter()
-                .zip(&context.roster)
-                .all(|(key, entry)| key.public_key() == entry.validator.public_key())
-        );
-        let proofs = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("BLS proof of possession")
-            })
-            .collect();
-        VerifiedHeightContext::genesis(context, proofs).expect("verified genesis context")
-    }
-
-    include!("tests/v2_adapter_activation_context.rs");
-
-    #[cfg(feature = "bls")]
-    fn authenticated_context() -> (wire::HeightContext, Vec<KeyPair>, Vec<Vec<u8>>) {
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS-normal key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let pops = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("BLS proof of possession")
-            })
-            .collect::<Vec<_>>();
-        let roster = keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
-        let context = wire::HeightContext {
-            network_id: test_network_id(0x62),
-            protocol_version: wire::PROTOCOL_VERSION,
-            height: 1,
-            epoch: 3,
-            epoch_end_height: 100,
-            next_epoch_snapshot: None,
-            mode: wire::ConsensusMode::Permissioned,
-            parent_commit_qc: None,
-            snapshot_bootstrap: None,
-            quorum: wire::DualQuorum::from_roster(&roster).expect("fixture quorum"),
-            roster,
-            nexus_amx_context_hash: Hash::new(b"authenticated nexus amx context"),
-            execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-            da_layout: wire::DataAvailabilityLayout {
-                encoding: wire::PayloadEncoding::ReedSolomon16,
-                chunk_size_bytes: 1024,
-                data_shards: 1,
-                parity_shards: 1,
-                max_payload_size_bytes: 512 * 1024,
-                max_chunk_count: 1024,
-            },
-            leader_seed: [0x5A; 32],
-        };
-        (context, keys, pops)
-    }
-
-    #[cfg(feature = "bls")]
-    fn authenticate_qc(certificate: &mut wire::QuorumCertificate, keys: &[KeyPair]) {
-        let signer = certificate
-            .signers
-            .first()
-            .copied()
-            .expect("fixture certificate has signers");
-        let preimage = wire::Vote {
-            round: certificate.round,
-            proposal_round: certificate.proposal_round,
-            phase: certificate.phase,
-            subject: certificate.subject,
-            execution_commitment: certificate.execution_commitment,
-            signer,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let shares = certificate
-            .signers
-            .iter()
-            .map(|signer| {
-                let index = usize::try_from(*signer).expect("small fixture signer index");
-                Signature::new(keys[index].private_key(), &preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        certificate.aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(
-            &shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )
-        .expect("aggregate fixture certificate");
-    }
-
-    #[cfg(feature = "bls")]
-    fn authenticated_timeout_certificate(
-        round: wire::ConsensusRound,
-        highest_prepare_qc: Option<wire::QuorumCertificate>,
-        signers: Vec<wire::ValidatorIndex>,
-        keys: &[KeyPair],
-    ) -> wire::TimeoutCertificate {
-        let signer = signers
-            .first()
-            .copied()
-            .expect("fixture timeout certificate has signers");
-        let preimage = wire::TimeoutVote {
-            round,
-            highest_prepare_qc: highest_prepare_qc.clone(),
-            signer,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let shares = signers
-            .iter()
-            .map(|signer| {
-                let index = usize::try_from(*signer).expect("small timeout signer index");
-                Signature::new(keys[index].private_key(), &preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(
-            &shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )
-        .expect("aggregate fixture timeout certificate");
-        wire::TimeoutCertificate {
-            round,
-            groups: vec![wire::TimeoutVoteGroup {
-                highest_prepare_qc,
-                signers,
-                aggregate_signature,
-            }],
-        }
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn height_context_rejects_missing_and_rogue_proofs_of_possession() {
-        let (context, _keys, mut proofs) = authenticated_context();
-        assert!(matches!(
-            VerifiedHeightContext::genesis(context.clone(), proofs[..3].to_vec()),
-            Err(AdapterError::ProofOfPossessionCount {
-                expected: 4,
-                actual: 3
-            })
-        ));
-        proofs.swap(0, 1);
-        assert!(matches!(
-            VerifiedHeightContext::genesis(context, proofs),
-            Err(AdapterError::Cryptography(_))
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn aggregate_verification_rejects_signer_without_aligned_pop() {
-        let (context, _keys, proofs) = authenticated_context();
-        let signer = u32::try_from(context.roster.len() - 1).expect("small fixture roster");
-
-        assert!(matches!(
-            verify_aggregate_signature(
-                &context,
-                &[signer],
-                &[],
-                b"missing aligned proof of possession",
-                &proofs[..proofs.len() - 1],
-            ),
-            Err(AdapterError::ValidatorIndexOutOfRange(index)) if index == signer
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn boundary_context_rejects_missing_invalid_and_foreign_future_pops_before_voting() {
-        let (mut context, _keys, proofs) = authenticated_context();
-        context.epoch_end_height = context.height;
-        context.next_epoch_snapshot = Some(wire::finality::FinalizedNextEpochSnapshot {
-            epoch: context.epoch + 1,
-            epoch_end_height: context.height + 10,
-            mode: context.mode,
-            roster: context.roster.clone(),
-            validator_set_pops: proofs.clone(),
-            quorum: context.quorum,
-            leader_seed: [0x6A; 32],
-        });
-        VerifiedHeightContext::genesis(context.clone(), proofs.clone())
-            .expect("valid future PoPs are admitted before voting");
-
-        let mut missing = context.clone();
-        missing
-            .next_epoch_snapshot
-            .as_mut()
-            .expect("boundary snapshot")
-            .validator_set_pops
-            .pop();
-        assert!(matches!(
-            VerifiedHeightContext::genesis(missing, proofs.clone()),
-            Err(AdapterError::WireValidation(
-                wire::ValidationError::NextEpochProofOfPossessionCount
-            ))
-        ));
-
-        let foreign_key =
-            KeyPair::try_from_seed(vec![0xE9; 32], Algorithm::BlsNormal).expect("foreign BLS key");
-        let foreign_pop =
-            iroha_crypto::bls_normal_pop_prove(foreign_key.private_key()).expect("foreign PoP");
-        let mut foreign = context.clone();
-        foreign
-            .next_epoch_snapshot
-            .as_mut()
-            .expect("boundary snapshot")
-            .validator_set_pops[0] = foreign_pop;
-        assert!(matches!(
-            VerifiedHeightContext::genesis(foreign, proofs.clone()),
-            Err(AdapterError::Cryptography(_))
-        ));
-
-        let mut corrupted = context;
-        corrupted
-            .next_epoch_snapshot
-            .as_mut()
-            .expect("boundary snapshot")
-            .validator_set_pops[0][0] ^= 0x80;
-        assert!(matches!(
-            VerifiedHeightContext::genesis(corrupted, proofs),
-            Err(AdapterError::Cryptography(_))
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn successor_context_requires_the_durable_cryptographic_parent() {
-        let (parent_context, keys, proofs) = authenticated_context();
-        let parent_subject = wire::BlockSubject {
-            parent_block_hash: None,
-            block_hash: HashOf::from_untyped_unchecked(Hash::new(b"parent block")),
-            payload_hash: Hash::new(b"parent payload"),
-        };
-        let round = wire::ConsensusRound {
-            context_id: parent_context.id(),
-            height: parent_context.height,
-            view: 0,
-        };
-        let preimage = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: parent_subject,
-            execution_commitment: execution_commitment(0x21),
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let share_refs = shares.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let parent_qc = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: parent_subject,
-            execution_commitment: execution_commitment(0x21),
-            signers: vec![0, 1, 2],
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&share_refs)
-                .expect("aggregate parent CommitQC"),
-        };
-        let artifact = wire::finality::V2FinalityArtifact::new(
-            parent_context.clone(),
-            parent_subject,
-            parent_qc.clone(),
-            proofs.clone(),
-        );
-        artifact.validate().expect("valid parent artifact");
-        let receipt = KuraV2CommitReceipt::for_test(&artifact);
-        let mut successor = parent_context.clone();
-        successor.height = 2;
-        successor.parent_commit_qc = Some(parent_qc.clone());
-
-        let verified_successor = VerifiedHeightContext::successor(
-            successor.clone(),
-            proofs.clone(),
-            &artifact,
-            &receipt,
-            &proofs,
-        )
-        .expect("durable verified parent anchors successor");
-        assert_eq!(
-            verified_successor.verified_predecessor_context(),
-            Some(&parent_context)
-        );
-
-        let mut substituted_execution_policy = successor.clone();
-        substituted_execution_policy.execution_policy_hash =
-            Hash::new(b"substituted successor execution policy");
-        assert!(matches!(
-            VerifiedHeightContext::successor(
-                substituted_execution_policy,
-                proofs.clone(),
-                &artifact,
-                &receipt,
-                &proofs,
-            ),
-            Err(AdapterError::ParentContextMismatch)
-        ));
-
-        let mut substituted_successor_pops = proofs.clone();
-        substituted_successor_pops.swap(0, 1);
-        assert!(matches!(
-            VerifiedHeightContext::successor(
-                successor.clone(),
-                substituted_successor_pops,
-                &artifact,
-                &receipt,
-                &proofs,
-            ),
-            Err(AdapterError::EpochTransitionMismatch)
-        ));
-
-        let mut substituted_parent_artifact = artifact.clone();
-        substituted_parent_artifact.validator_set_pops.swap(0, 1);
-        let substituted_receipt = KuraV2CommitReceipt::for_test(&substituted_parent_artifact);
-        assert!(matches!(
-            VerifiedHeightContext::successor(
-                successor.clone(),
-                proofs.clone(),
-                &substituted_parent_artifact,
-                &substituted_receipt,
-                &proofs,
-            ),
-            Err(AdapterError::ParentContextMismatch)
-        ));
-
-        // The same parent decision can acquire a valid CommitQC in another
-        // view. Semantic proposal admission accepts it, but the authentication
-        // boundary must still verify that alternate certificate under the
-        // retained parent roster rather than trusting the leader signature.
-        let alternate_round = wire::ConsensusRound {
-            view: round.view + 1,
-            ..round
-        };
-        let alternate_preimage = wire::Vote {
-            round: alternate_round,
-            proposal_round: alternate_round,
-            phase: wire::GlobalPhase::Commit,
-            subject: parent_subject,
-            execution_commitment: execution_commitment(0x21),
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let alternate_shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &alternate_preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let alternate_refs = alternate_shares
-            .iter()
-            .map(Vec::as_slice)
-            .collect::<Vec<_>>();
-        let alternate_parent_qc = wire::QuorumCertificate {
-            round: alternate_round,
-            proposal_round: alternate_round,
-            phase: wire::GlobalPhase::Commit,
-            subject: parent_subject,
-            execution_commitment: execution_commitment(0x21),
-            signers: vec![0, 1, 2],
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&alternate_refs)
-                .expect("aggregate alternate parent CommitQC"),
-        };
-        let proposal_round = wire::ConsensusRound {
-            context_id: successor.id(),
-            height: successor.height,
-            view: 0,
-        };
-        let mut proposal_subject = subject(0x72);
-        let proposal_body = b"parent-auth-body".to_vec();
-        proposal_subject.payload_hash = Hash::new(&proposal_body);
-        let manifest = encode_payload(&successor, proposal_round, proposal_subject, &proposal_body)
-            .expect("encode successor fixture payload")
-            .manifest()
-            .clone();
-        let proposer = successor.leader(0);
-        let mut proposal = wire::Proposal {
-            round: proposal_round,
-            proposer,
-            subject: proposal_subject,
-            manifest,
-            justification: wire::ProposalJustification::ParentCommit(
-                wire::ParentCommitJustification {
-                    certificate: Some(alternate_parent_qc),
-                },
-            ),
-            signature: Vec::new(),
-        };
-        proposal.signature = Signature::new(
-            keys[usize::try_from(proposer).expect("small proposer index")].private_key(),
-            &proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("successor-safety.wal"),
-            verified_successor.clone(),
-            None,
-            reducer::Generation::new(2),
-            [0x62; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            DeferredAdmissionOrdinalSource::new(1),
-        )
-        .expect("open successor adapter");
-        assert!(startup.is_empty());
-        let authenticated = adapter
-            .authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Proposal(proposal.clone()),
-            ))
-            .expect("alternate-view parent CommitQC is cryptographically verified");
-
-        let mut alternate_registry = adapter.registry.clone();
-        alternate_registry
-            .proposal_to_core(&proposal, &successor)
-            .expect("alternate-view parent CommitQC retains the durable parent decision");
-
-        let foreign_parent_subject = subject(0x73);
-        let foreign_parent_commitment = execution_commitment(0x73);
-        let foreign_preimage = wire::Vote {
-            round: alternate_round,
-            proposal_round: alternate_round,
-            phase: wire::GlobalPhase::Commit,
-            subject: foreign_parent_subject,
-            execution_commitment: foreign_parent_commitment,
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let foreign_shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &foreign_preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let foreign_refs = foreign_shares.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let foreign_parent_qc = wire::QuorumCertificate {
-            round: alternate_round,
-            proposal_round: alternate_round,
-            phase: wire::GlobalPhase::Commit,
-            subject: foreign_parent_subject,
-            execution_commitment: foreign_parent_commitment,
-            signers: vec![0, 1, 2],
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&foreign_refs)
-                .expect("aggregate foreign parent CommitQC"),
-        };
-        let mut retargeted_proposal = proposal.clone();
-        let wire::ProposalJustification::ParentCommit(parent) =
-            &mut retargeted_proposal.justification
-        else {
-            unreachable!("fixture carries a parent certificate")
-        };
-        parent.certificate = Some(foreign_parent_qc);
-        retargeted_proposal.signature = Signature::new(
-            keys[usize::try_from(proposer).expect("small proposer index")].private_key(),
-            &retargeted_proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let retargeted_message = wire::ConsensusMessageV2::new(
-            wire::ConsensusMessageV2Payload::Proposal(retargeted_proposal),
-        );
-        assert!(matches!(
-            adapter.authenticate(retargeted_message.clone()),
-            Err(AdapterError::WireValidation(
-                wire::ValidationError::InvalidProposalJustification
-            ))
-        ));
-        let registry_before_retargeting = adapter.registry.clone();
-        // Exercise the staged conversion defense directly. Production ingress
-        // reaches this only after `authenticate`, whose structural check above
-        // already rejects the retargeting; the inner conversion must still be
-        // fail-closed if a caller violates that private precondition.
-        assert!(matches!(
-            adapter.receive_verified(retargeted_message),
-            Err(AdapterError::ParentContextMismatch)
-        ));
-        assert_registry_eq(&adapter.registry, &registry_before_retargeting);
-        assert!(adapter.ingress_equivocations.is_empty());
-        assert!(adapter.ingress_deliveries.is_empty());
-
-        let admitted = adapter
-            .receive_authenticated(authenticated)
-            .expect("parent CommitQC remains bound to the predecessor during conversion");
-        assert!(matches!(
-            admitted.effects(),
-            [AdapterEffect::FetchBody { manifest: Some(manifest), .. }]
-                if manifest.round == proposal.round && manifest.subject == proposal.subject
-        ));
-        assert!(matches!(
-            verify_authenticated_message(
-                &successor,
-                None,
-                &wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(
-                    proposal.clone(),
-                )),
-                &proofs,
-            ),
-            Err(AdapterError::ParentContextMismatch)
-        ));
-
-        if let wire::ProposalJustification::ParentCommit(parent) = &mut proposal.justification {
-            parent
-                .certificate
-                .as_mut()
-                .expect("alternate parent certificate")
-                .aggregate_signature[0] ^= 0x20;
-        } else {
-            unreachable!("fixture carries a parent certificate")
-        }
-        proposal.signature = Signature::new(
-            keys[usize::try_from(proposer).expect("small proposer index")].private_key(),
-            &proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Proposal(proposal),
-            )),
-            Err(AdapterError::Cryptography(_))
-        ));
-
-        successor
-            .parent_commit_qc
-            .as_mut()
-            .expect("parent QC")
-            .aggregate_signature[0] ^= 0x80;
-        assert!(matches!(
-            VerifiedHeightContext::successor(
-                successor,
-                proofs.clone(),
-                &artifact,
-                &receipt,
-                &proofs,
-            ),
-            Err(AdapterError::Cryptography(_))
-        ));
-
-        let mut different_artifact = artifact.clone();
-        different_artifact.commit_qc.aggregate_signature[0] ^= 0x40;
-        let wrong_receipt = KuraV2CommitReceipt::for_test(&different_artifact);
-        let mut successor = parent_context;
-        successor.height = 2;
-        successor.parent_commit_qc = Some(parent_qc);
-        assert!(matches!(
-            VerifiedHeightContext::successor(
-                successor,
-                proofs.clone(),
-                &artifact,
-                &wrong_receipt,
-                &proofs,
-            ),
-            Err(AdapterError::ParentContextMismatch)
-        ));
-    }
-
-    fn fingerprints() -> AdapterFingerprints {
-        AdapterFingerprints {
-            node: Hash::new(b"node"),
-            build: Hash::new(b"build"),
-            config: Hash::new(b"config"),
-        }
-    }
-
-    fn subject(byte: u8) -> wire::BlockSubject {
-        wire::BlockSubject {
-            parent_block_hash: Some(HashOf::from_untyped_unchecked(Hash::new([byte, 0]))),
-            block_hash: HashOf::from_untyped_unchecked(Hash::new([byte, 1])),
-            payload_hash: Hash::new([byte, 2]),
-        }
-    }
-
-    fn execution_commitment(byte: u8) -> wire::ExecutionCommitment {
-        wire::ExecutionCommitment::without_topups_or_merge_carrier(
-            Hash::new([byte, 3]),
-            Hash::new([byte, 4]),
-            Hash::new([byte, 5]),
-            1,
-            Hash::new([byte, 6]),
-        )
-    }
-
-    #[test]
-    fn commit_qc_status_reports_equal_vote_projection_in_npos_mode() {
-        let mut context = context();
-        context.mode = wire::ConsensusMode::Npos;
-        let certificate = wire::QuorumCertificate {
-            round: wire::ConsensusRound {
-                context_id: context.id(),
-                height: context.height,
-                view: 2,
-            },
-            proposal_round: wire::ConsensusRound {
-                context_id: context.id(),
-                height: context.height,
-                view: 2,
-            },
-            phase: wire::GlobalPhase::Commit,
-            subject: subject(0x31),
-            execution_commitment: execution_commitment(0x31),
-            signers: vec![0, 2, 3],
-            aggregate_signature: vec![0xA5; 48],
-        };
-
-        let summary = commit_qc_status(&certificate, &context).expect("valid CommitQC summary");
-
-        assert_eq!(summary.certificate, certificate.as_ref());
-        assert_eq!(summary.validator_count, 4);
-        assert_eq!(summary.signer_count, 3);
-        assert_eq!(summary.min_signers, 3);
-        assert_eq!(summary.signed_power, 3);
-        assert_eq!(summary.total_power, 4);
-    }
-
-    #[test]
-    fn vote_body_ownership_uses_the_authenticated_proposal_origin() {
-        let context = context();
-        let proposal_round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 1,
-        };
-        let finality_round = wire::ConsensusRound {
-            view: 3,
-            ..proposal_round
-        };
-        let request = SignRequest::Vote(wire::Vote {
-            round: finality_round,
-            proposal_round,
-            phase: wire::GlobalPhase::Commit,
-            subject: subject(0x30),
-            execution_commitment: execution_commitment(0x30),
-            signer: 0,
-            signature: Vec::new(),
-        });
-
-        assert_eq!(request.body_round(), Some(proposal_round));
-    }
-
-    #[test]
-    fn locked_subject_reproposal_and_strict_higher_prepare_are_safe() {
-        let context = context();
-        let locked_round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 1,
-        };
-        let locked_subject = subject(0x32);
-        let locked_payload = [0x32, 2];
-        let exact_manifest =
-            encode_payload(&context, locked_round, locked_subject, &locked_payload)
-                .expect("encode exact locked payload")
-                .manifest()
-                .clone();
-        let exact = wire::Proposal {
-            round: locked_round,
-            proposer: context.leader(locked_round.view),
-            subject: locked_subject,
-            manifest: exact_manifest,
-            justification: wire::ProposalJustification::ParentCommit(
-                wire::ParentCommitJustification { certificate: None },
-            ),
-            signature: Vec::new(),
-        };
-        assert!(proposal_is_safe_for_lock(
-            &exact,
-            locked_round,
-            locked_subject
-        ));
-
-        let later_round = wire::ConsensusRound {
-            view: locked_round.view + 1,
-            ..locked_round
-        };
-        let later = wire::Proposal {
-            round: later_round,
-            proposer: context.leader(later_round.view),
-            manifest: encode_payload(&context, later_round, locked_subject, &locked_payload)
-                .expect("encode later same-subject payload")
-                .manifest()
-                .clone(),
-            ..exact
-        };
-        assert!(proposal_is_safe_for_lock(
-            &later,
-            locked_round,
-            locked_subject
-        ));
-
-        let prepared_subject = subject(0x33);
-        let prepared_round = wire::ConsensusRound {
-            view: locked_round.view + 1,
-            ..locked_round
-        };
-        let proposal_round = wire::ConsensusRound {
-            view: prepared_round.view + 1,
-            ..prepared_round
-        };
-        let prepared_payload = [0x33, 2];
-        let highest_prepare = wire::QuorumCertificate {
-            round: prepared_round,
-            proposal_round: prepared_round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: prepared_subject,
-            execution_commitment: execution_commitment(0x33),
-            signers: vec![0, 1, 2],
-            aggregate_signature: vec![0x33; 48],
-        };
-        let prepared_proposal = wire::Proposal {
-            round: proposal_round,
-            proposer: context.leader(proposal_round.view),
-            subject: prepared_subject,
-            manifest: encode_payload(
-                &context,
-                proposal_round,
-                prepared_subject,
-                &prepared_payload,
-            )
-            .expect("encode prepared-subject payload")
-            .manifest()
-            .clone(),
-            justification: wire::ProposalJustification::Timeout(wire::TimeoutJustification {
-                timeout_certificate: wire::TimeoutCertificate {
-                    round: prepared_round,
-                    groups: vec![wire::TimeoutVoteGroup {
-                        highest_prepare_qc: Some(highest_prepare.clone()),
-                        signers: vec![0, 1, 2],
-                        aggregate_signature: vec![0x34; 48],
-                    }],
-                },
-                highest_prepare_qc: Some(highest_prepare),
-            }),
-            signature: vec![0x35; 48],
-        };
-        assert!(proposal_is_safe_for_lock(
-            &prepared_proposal,
-            locked_round,
-            locked_subject
-        ));
-        let mut registry = WireRegistry::new(&context).expect("wire registry");
-        registry
-            .justification_to_core(&prepared_proposal.justification, &context)
-            .expect("matching strict-higher PrepareQC authorizes the proposal subject");
-
-        let mut missing_repeated_high = prepared_proposal.clone();
-        let wire::ProposalJustification::Timeout(timeout) =
-            &mut missing_repeated_high.justification
-        else {
-            unreachable!("prepared fixture carries a timeout")
-        };
-        timeout.highest_prepare_qc = None;
-        assert!(
-            !proposal_is_safe_for_lock(&missing_repeated_high, locked_round, locked_subject),
-            "safe-value admission must reject a TC-selected high omitted by the proposal"
-        );
-        let mut missing_registry = WireRegistry::new(&context).expect("wire registry");
-        assert!(matches!(
-            missing_registry.justification_to_core(&missing_repeated_high.justification, &context),
-            Err(AdapterError::InvalidProposalJustification)
-        ));
-        assert!(
-            missing_registry.subjects.is_empty()
-                && missing_registry.execution_commitments.is_empty()
-                && missing_registry.certificates.is_empty(),
-            "the omitted repeated-QC gate must reject before registry mutation"
-        );
-
-        let mut invented_repeated_high = prepared_proposal.clone();
-        let wire::ProposalJustification::Timeout(timeout) =
-            &mut invented_repeated_high.justification
-        else {
-            unreachable!("prepared fixture carries a timeout")
-        };
-        timeout.timeout_certificate.groups[0].highest_prepare_qc = None;
-        assert!(
-            !proposal_is_safe_for_lock(&invented_repeated_high, locked_round, locked_subject),
-            "safe-value admission must reject a repeated high absent from the TC"
-        );
-        let mut invented_registry = WireRegistry::new(&context).expect("wire registry");
-        assert!(matches!(
-            invented_registry
-                .justification_to_core(&invented_repeated_high.justification, &context),
-            Err(AdapterError::InvalidProposalJustification)
-        ));
-        assert!(
-            invented_registry.subjects.is_empty()
-                && invented_registry.execution_commitments.is_empty()
-                && invented_registry.certificates.is_empty(),
-            "the invented repeated-QC gate must reject before registry mutation"
-        );
-
-        let mut alternate_evidence = prepared_proposal.clone();
-        let wire::ProposalJustification::Timeout(timeout) = &mut alternate_evidence.justification
-        else {
-            unreachable!("prepared fixture carries a timeout")
-        };
-        let tc_selected = timeout
-            .timeout_certificate
-            .highest_prepare_qc()
-            .expect("prepared fixture TC carries a high QC")
-            .clone();
-        let repeated = timeout
-            .highest_prepare_qc
-            .as_mut()
-            .expect("prepared fixture repeats the high QC");
-        repeated.signers = vec![0, 1, 3];
-        repeated.aggregate_signature = vec![0x36; 48];
-        assert_eq!(repeated.as_ref(), tc_selected.as_ref());
-        assert_ne!(repeated, &tc_selected);
-        assert!(
-            !proposal_is_safe_for_lock(&alternate_evidence, locked_round, locked_subject),
-            "safe-value admission must reject same-reference alternate evidence"
-        );
-        let mut alternate_registry = WireRegistry::new(&context).expect("wire registry");
-        assert!(matches!(
-            alternate_registry.justification_to_core(&alternate_evidence.justification, &context),
-            Err(AdapterError::InvalidProposalJustification)
-        ));
-        assert!(
-            alternate_registry.subjects.is_empty()
-                && alternate_registry.execution_commitments.is_empty()
-                && alternate_registry.certificates.is_empty(),
-            "the exact repeated-QC gate must reject before registry mutation"
-        );
-
-        let mut equal_rank = prepared_proposal.clone();
-        let wire::ProposalJustification::Timeout(timeout) = &mut equal_rank.justification else {
-            unreachable!("prepared fixture carries a timeout")
-        };
-        let selected = timeout
-            .highest_prepare_qc
-            .as_mut()
-            .expect("prepared fixture carries a high QC");
-        selected.round = locked_round;
-        selected.proposal_round = locked_round;
-        timeout.timeout_certificate.groups[0].highest_prepare_qc = Some(selected.clone());
-        assert!(
-            !proposal_is_safe_for_lock(&equal_rank, locked_round, locked_subject),
-            "an equal-rank PrepareQC cannot release a different lock subject"
-        );
-    }
-
-    fn proposal(
-        context: &wire::HeightContext,
-        proposer: wire::ValidatorIndex,
-        subject: wire::BlockSubject,
-    ) -> wire::ConsensusMessageV2 {
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let payload = b"chunk";
-        let chunks = wire::encode_payload_chunks(context.da_layout, payload)
-            .expect("encode complete canonical fixture chunks");
-        let manifest = wire::PayloadManifest::derive(
-            context,
-            round,
-            subject,
-            u64::try_from(payload.len()).expect("fixture payload length fits u64"),
-            &chunks,
-        )
-        .expect("valid fixture manifest");
-        wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(wire::Proposal {
-            round,
-            proposer,
-            subject,
-            manifest,
-            justification: wire::ProposalJustification::ParentCommit(
-                wire::ParentCommitJustification { certificate: None },
-            ),
-            signature: vec![0x91],
-        }))
-    }
-
-    #[test]
-    fn adapter_equivocation_evidence_derives_authority_from_all_three_signed_pairs() {
-        let context = context();
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let proposer = context.leader(0);
-        let wire::ConsensusMessageV2Payload::Proposal(first_proposal) =
-            proposal(&context, proposer, subject(0xE1)).payload
-        else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        let wire::ConsensusMessageV2Payload::Proposal(second_proposal) =
-            proposal(&context, proposer, subject(0xE2)).payload
-        else {
-            unreachable!("proposal helper returns a proposal")
-        };
-
-        let first_vote = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: subject(0xE3),
-            execution_commitment: execution_commitment(0xE3),
-            signer: 1,
-            signature: vec![0xE3],
-        };
-        let second_vote = wire::Vote {
-            subject: subject(0xE4),
-            execution_commitment: execution_commitment(0xE4),
-            signature: vec![0xE4],
-            ..first_vote.clone()
-        };
-
-        let high_prepare = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: subject(0xE5),
-            execution_commitment: execution_commitment(0xE5),
-            signers: vec![0, 1, 2],
-            aggregate_signature: vec![0xE5],
-        };
-        let timeout_round = wire::ConsensusRound { view: 1, ..round };
-        let first_timeout = wire::TimeoutVote {
-            round: timeout_round,
-            highest_prepare_qc: None,
-            signer: 2,
-            signature: vec![0xE6],
-        };
-        let second_timeout = wire::TimeoutVote {
-            highest_prepare_qc: Some(high_prepare),
-            signature: vec![0xE7],
-            ..first_timeout.clone()
-        };
-
-        let cases = [
-            (
-                AdapterEquivocationEvidence::proposal(first_proposal, second_proposal),
-                reducer::EquivocationKind::Proposal,
-                proposer,
-                round,
-            ),
-            (
-                AdapterEquivocationEvidence::vote(first_vote, second_vote),
-                reducer::EquivocationKind::Vote,
-                1,
-                round,
-            ),
-            (
-                AdapterEquivocationEvidence::timeout_vote(first_timeout, second_timeout),
-                reducer::EquivocationKind::Timeout,
-                2,
-                timeout_round,
-            ),
-        ];
-        for (evidence, kind, offender, expected_round) in cases {
-            evidence
-                .validate_structure(&context)
-                .expect("complete signed pair is structurally valid equivocation evidence");
-            assert_eq!(evidence.kind(), kind);
-            assert_eq!(evidence.offender_index(), offender);
-            assert_eq!(evidence.round(), expected_round);
-            let (first, second) = evidence.canonical_unsigned_statement_pair();
-            assert!(
-                first < second,
-                "conflicting statements have canonical order"
-            );
-        }
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn forged_conflict_cannot_mint_adapter_equivocation_evidence() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (context, keys, pops) = authenticated_context();
-        let verified =
-            VerifiedHeightContext::genesis(context.clone(), pops).expect("verified context");
-        let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("forged-equivocation-safety.wal"),
-            verified,
-            None,
-            reducer::Generation::new(1),
-            [0xE8; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("open observing adapter");
-        assert!(startup.is_empty());
-
-        let proposer = context.leader(0);
-        let proposer_index = usize::try_from(proposer).expect("small proposer index");
-        let mut first = proposal(&context, proposer, subject(0xE8));
-        let wire::ConsensusMessageV2Payload::Proposal(first_proposal) = &mut first.payload else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        first_proposal.signature = Signature::new(
-            keys[proposer_index].private_key(),
-            &first_proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let expected_first = first_proposal.clone();
-        let authenticated_first = adapter
-            .authenticate(first)
-            .expect("authenticate the first proposal");
-        adapter
-            .receive_authenticated(authenticated_first)
-            .expect("admit the first proposal");
-
-        let mut conflicting = proposal(&context, proposer, subject(0xE9));
-        let wrong_index = (proposer_index + 1) % keys.len();
-        let wire::ConsensusMessageV2Payload::Proposal(conflicting_proposal) =
-            &mut conflicting.payload
-        else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        conflicting_proposal.signature = Signature::new(
-            keys[wrong_index].private_key(),
-            &conflicting_proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        assert!(matches!(
-            adapter.authenticate(conflicting.clone()),
-            Err(AdapterError::Cryptography(_))
-        ));
-        let ingress_key = IngressSemanticKey::Proposal {
-            round: expected_first.round,
-            proposer,
-        };
-        assert!(
-            !adapter
-                .ingress_equivocations
-                .get(&ingress_key)
-                .expect("first authenticated proposal owns the semantic key")
-                .equivocation_reported,
-            "a forged conflicting signature cannot consume the one evidence report"
-        );
-
-        let wire::ConsensusMessageV2Payload::Proposal(conflicting_proposal) =
-            &mut conflicting.payload
-        else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        conflicting_proposal.signature = Signature::new(
-            keys[proposer_index].private_key(),
-            &conflicting_proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let expected_second = conflicting_proposal.clone();
-        let authenticated_conflict = adapter
-            .authenticate(conflicting)
-            .expect("authenticate the genuinely conflicting proposal");
-        let outcome = adapter
-            .receive_authenticated(authenticated_conflict)
-            .expect("emit exact authenticated equivocation evidence");
-        let [AdapterEffect::ReportEquivocation { evidence }] = outcome.effects() else {
-            panic!("authenticated proposal conflict must emit one evidence effect")
-        };
-        let (retained_first, retained_second) = evidence
-            .proposal_pair()
-            .expect("proposal conflict carries a sealed proposal pair");
-        assert_eq!(retained_first, &expected_first);
-        assert_eq!(retained_second, &expected_second);
-    }
-
-    fn synthetic_ingress_proposal(
-        context: &wire::HeightContext,
-        round: wire::ConsensusRound,
-        proposer: wire::ValidatorIndex,
-        salt: usize,
-    ) -> IngressEquivocationArtifact {
-        let salt = u8::try_from(salt % usize::from(u8::MAX)).expect("bounded fixture salt");
-        let wire::ConsensusMessageV2Payload::Proposal(mut proposal) =
-            proposal(context, context.leader(round.view), subject(salt)).payload
-        else {
-            unreachable!("proposal fixture")
-        };
-        proposal.round = round;
-        proposal.manifest.round = round;
-        proposal.proposer = proposer;
-        proposal.signature = vec![salt];
-        IngressEquivocationArtifact::Proposal(Arc::new(proposal))
-    }
-
-    fn authenticated_wire_identity(payload: wire::ConsensusMessageV2Payload) -> Arc<[u8]> {
-        Arc::from(wire::ConsensusMessageV2::new(payload).encode())
-    }
-
-    fn durable_body_receipt(
-        adapter: &SumeragiV2Adapter,
-        round: wire::ConsensusRound,
-        subject: wire::BlockSubject,
-    ) -> DurableBodyReceipt {
-        let manifest = adapter
-            .registry
-            .manifests
-            .values()
-            .find(|manifest| manifest.round == round && manifest.subject == subject)
-            .expect("registered proposal manifest");
-        DurableBodyReceipt::for_test(
-            adapter.wire_context.id(),
-            round,
-            subject,
-            HashOf::new(manifest),
-        )
-    }
-
-    fn only_pending_persist(outcome: reducer::StepOutcome) -> reducer::Effect {
-        let mut effects = outcome.into_effects();
-        assert_eq!(effects.len(), 1, "fixture must stage one exact Persist");
-        let effect = effects.pop().expect("one Persist remains");
-        assert!(matches!(&effect, reducer::Effect::Persist { .. }));
-        effect
-    }
-
-    fn preview_live_wal_owned_effect(
-        adapter: &SumeragiV2Adapter,
-        persist: &reducer::Effect,
-    ) -> AdapterEffect {
-        let reducer::Effect::Persist { tag, entry } = persist else {
-            panic!("live WAL preview requires Persist")
-        };
-        let mut preview = adapter.reducer.clone();
-        let continuation = preview
-            .step(reducer::Event::Persisted {
-                tag: *tag,
-                id: entry.id(),
-            })
-            .expect("preview exact Persisted continuation")
-            .into_effects();
-        let mut registry = adapter.registry.clone();
-        let mut owned = None;
-        for effect in continuation {
-            let converted = match effect {
-                reducer::Effect::Sign { tag, message } => {
-                    let request = match message {
-                        reducer::SignableMessage::Proposal(proposal) => SignRequest::Proposal(
-                            registry
-                                .unsigned_proposal_to_wire(&proposal, adapter.aggregator.as_ref())
-                                .expect("convert preview proposal"),
-                        ),
-                        reducer::SignableMessage::Vote(vote) => SignRequest::Vote(
-                            registry
-                                .unsigned_vote_to_wire(vote)
-                                .expect("convert preview vote"),
-                        ),
-                        reducer::SignableMessage::TimeoutVote(vote) => SignRequest::TimeoutVote(
-                            registry
-                                .unsigned_timeout_vote_to_wire(&vote, adapter.aggregator.as_ref())
-                                .expect("convert preview timeout vote"),
-                        ),
-                    };
-                    Some(AdapterEffect::Sign { tag, request })
-                }
-                reducer::Effect::Apply {
-                    tag,
-                    subject,
-                    certificate,
-                } => Some(AdapterEffect::Apply {
-                    tag,
-                    subject: registry.subject(subject).expect("convert preview subject"),
-                    certificate: registry
-                        .qc_to_wire(&certificate, adapter.aggregator.as_ref())
-                        .expect("convert preview Decision"),
-                }),
-                reducer::Effect::EnterView {
-                    tag,
-                    certificate,
-                    protected_lock,
-                } => Some(AdapterEffect::EnterView {
-                    tag,
-                    certificate: registry
-                        .tc_to_wire(&certificate, adapter.aggregator.as_ref())
-                        .expect("convert preview timeout certificate"),
-                    protected_lock: protected_lock
-                        .as_ref()
-                        .map(|lock| registry.qc_to_wire(lock, adapter.aggregator.as_ref()))
-                        .transpose()
-                        .expect("convert preview protected lock"),
-                }),
-                reducer::Effect::Persist { .. }
-                | reducer::Effect::FetchBody { .. }
-                | reducer::Effect::StoreBody { .. }
-                | reducer::Effect::ValidateBody { .. }
-                | reducer::Effect::Broadcast(_)
-                | reducer::Effect::ReportEquivocation { .. }
-                | reducer::Effect::ReportInvalidCertifiedBody { .. } => None,
-            };
-            if let Some(converted) = converted {
-                assert!(
-                    owned.replace(converted).is_none(),
-                    "one WAL-owned successor"
-                );
-            }
-        }
-        owned.expect("Persisted continuation has one WAL-owned effect")
-    }
-
-    fn drive_live_wal_fixture(
-        adapter: &mut SumeragiV2Adapter,
-        persist: reducer::Effect,
-        stage: LiveWalOwnedStage,
-    ) {
-        let expected = preview_live_wal_owned_effect(adapter, &persist);
-        assert_eq!(live_wal_owned_adapter_effect(&expected), Some(stage));
-        let mut foreign = expected.clone();
-        let tag = match &mut foreign {
-            AdapterEffect::Sign { tag, .. }
-            | AdapterEffect::Apply { tag, .. }
-            | AdapterEffect::EnterView { tag, .. } => tag,
-            _ => unreachable!("fixture expected one WAL-owned effect"),
-        };
-        *tag = reducer::EventTag::new(
-            tag.height(),
-            tag.view(),
-            reducer::Generation::new(
-                tag.generation()
-                    .get()
-                    .checked_add(1)
-                    .expect("fixture generation remains bounded"),
-            ),
-        );
-        let before = adapter.wal.recovered_records().len();
-        let batch = adapter
-            .drive_exact_persisted_continuation(persist)
-            .expect("append, fsync, and seal exact live continuation");
-        assert!(batch.exactly_matches_wal_owned_effect_for_test(&expected));
-        assert!(!batch.exactly_matches_wal_owned_effect_for_test(&foreign));
-        assert_eq!(adapter.wal.recovered_records().len(), before + 1);
-        drop(batch);
-        assert_eq!(
-            adapter.wal.recovered_records().len(),
-            before + 1,
-            "dropping inert publication authority never rolls back WAL durability"
-        );
-        assert!(!adapter.fail_closed);
-    }
-
-    fn validated_receipts_for_manifest(
-        context: &wire::HeightContext,
-        manifest: &wire::PayloadManifest,
-    ) -> (DurableBodyReceipt, ValidatedBodyReceipt) {
-        let durable = DurableBodyReceipt::for_test(
-            context.id(),
-            manifest.round,
-            manifest.subject,
-            HashOf::new(manifest),
-        );
-        let validated = ValidatedBodyReceipt::for_test(durable.clone());
-        (durable, validated)
-    }
-
-    fn deferred_admission_ordinals() -> DeferredAdmissionOrdinalSource {
-        DeferredAdmissionOrdinalSource::new(1)
-    }
-
-    struct ProcessOnlyProducerReplacement {
-        address: ProducerContinuationAddress,
-        incumbent: ProducerContinuationRecord,
-        candidate: (ServicedCandidateKey, wire::View, ServicedCandidatePolicy),
-        reservation: ProducerReservationToken,
-    }
-
-    fn reserve_process_only_producer_replacement(
-        adapter: &mut SumeragiV2Adapter,
-        marker: u8,
-    ) -> ProcessOnlyProducerReplacement {
-        let event = reducer::Event::TimeoutElapsed {
-            tag: adapter.current_tag(),
-        };
-        let candidate = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"process-only predecessor"), 1)
-            .expect("bind process-only predecessor");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve process-only predecessor")
-            .expect("tracked predecessor reserves");
-        let handoff = adapter
-            .record_serviced_candidate(Some(candidate), false, false, Some(reservation))
-            .expect("drain process-only predecessor")
-            .expect("drained predecessor retains its exact reservation");
-        let address = handoff.address();
-        adapter
-            .acknowledge_producer_handoff(
-                handoff,
-                ProducerContinuationHandoffEvidence::VolatileTerminal,
-            )
-            .expect("terminalize process-only predecessor");
-        let incumbent = adapter.producer_continuations[&address].clone();
-        assert_eq!(incumbent.status(), ProducerContinuationStatus::Terminal);
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&address),
-            "volatile predecessor must not have restart-stable state"
-        );
-
-        let replacement_key = ServicedCandidateKey::new(
-            adapter.wire_context.id(),
-            adapter.wire_context.height,
-            adapter.fingerprints.node.into(),
-            adapter.wire_context.leader(1),
-            1,
-            Some([marker; 32]),
-            0,
-            ROUTE_NEUTRAL_SERVICED_CANDIDATE_CLASS,
-            DeferredEventKind::TimeoutElapsed.code(),
-            [marker; 32],
-        );
-        let candidate = (replacement_key, 1, ServicedCandidatePolicy::Suppress);
-        adapter.clear_selected_producer_lifecycle();
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"newer replacement"), 2)
-            .expect("bind newer replacement");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("replace process-only terminal")
-            .expect("tracked replacement reserves");
-        assert_eq!(reservation.address, address);
-        let ProducerReservationChange::ReplacedTerminal {
-            process_previous,
-            durable_previous,
-        } = &reservation.change
-        else {
-            panic!("newer lifecycle must replace the process-only terminal");
-        };
-        assert_eq!(process_previous, &incumbent);
-        assert!(
-            durable_previous.is_none(),
-            "replacement must retain the absence of durable predecessor state"
-        );
-
-        ProcessOnlyProducerReplacement {
-            address,
-            incumbent,
-            candidate,
-            reservation,
-        }
-    }
-
-    fn assert_process_only_predecessor_absent_after_restart(directory: &TempDir) {
-        let (restarted, startup) = open_test(directory).expect("restart adapter");
-        assert!(startup.is_empty());
-        assert!(
-            restarted.producer_continuations.is_empty()
-                && restarted.durable_producer_continuations.is_empty()
-                && restarted.restored_dormant_producer_continuations.is_empty(),
-            "a process-only predecessor must not be synthesized during restart"
-        );
-    }
-
-    fn open_test(
-        directory: &TempDir,
-    ) -> Result<(SumeragiV2Adapter, Vec<AdapterEffect>), AdapterError> {
-        SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(1),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-    }
-
-    #[test]
-    fn production_leader_wire_launch_authority_requires_exact_wal_and_opens_gate() {
-        let directory = TempDir::new().expect("temporary leader-wire launch directory");
-        let wal_path = directory.path().join("safety.wal");
-        let (adapter, effects) = open_test(&directory).expect("open exact adapter");
-        assert!(effects.is_empty());
-        let context = adapter.wire_context.clone();
-        let mut startup = ProductionLifecycleAdapterStartupV1::recovered(adapter, effects);
-
-        assert!(
-            startup
-                .prepare_leader_wire_launch(&directory.path().join("foreign.wal"))
-                .is_err(),
-            "a foreign WAL path must not project leader-wire launch authority"
-        );
-        let launch = startup
-            .prepare_leader_wire_launch(&wal_path)
-            .expect("exact WAL projects one leader-wire launch authority");
-        assert!(
-            startup.prepare_leader_wire_launch(&wal_path).is_err(),
-            "the adapter can mint its leader-wire launch authority only once"
-        );
-        assert_eq!(launch.restored_producer_ordinal_high_watermark(), None);
-        let (gate, restore, _service_recovery_authority) = launch
-            .open_gate(
-                &context,
-                &super::super::v2_body_store::V2BodyStore::open_with_policy(
-                    directory.path().join("bodies"),
-                    context.clone(),
-                    super::super::v2_body_store::BlockSignaturePolicy::RotatingLeader,
-                )
-                .expect("open exact empty body store"),
-            )
-            .expect("adapter-bound authority opens the adjacent gate");
-        assert_eq!(restore.scheduler_ordinal_high_watermark(), 0);
-        assert!(gate.restore().is_ok());
-    }
-
-    fn open_recovered_startup_test(
-        directory: &TempDir,
-    ) -> Result<RecoveredAdapterStartup, AdapterError> {
-        open_recovered_startup_at_test_path(directory.path().join("safety.wal"))
-    }
-
-    fn open_recovered_startup_at_test_path(
-        wal_path: impl Into<PathBuf>,
-    ) -> Result<RecoveredAdapterStartup, AdapterError> {
-        SumeragiV2Adapter::open_recovered_startup_with_aggregator(
-            wal_path,
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(1),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-    }
-
-    fn open_recovered_leader_startup_test(
-        directory: &TempDir,
-    ) -> Result<RecoveredAdapterStartup, AdapterError> {
-        let context = context();
-        let leader = context.leader(0);
-        SumeragiV2Adapter::open_recovered_startup_with_aggregator(
-            directory.path().join("leader-safety.wal"),
-            verified_genesis(context),
-            Some(leader),
-            reducer::Generation::new(1),
-            [0x22; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-    }
-
-    #[cfg(feature = "bls")]
-    fn write_and_reopen_authenticated_wal_startup(
-        directory: &TempDir,
-        context: &wire::HeightContext,
-        proofs_of_possession: &[Vec<u8>],
-        local_validator: wire::ValidatorIndex,
-        consensus_key_hash: [u8; 32],
-        records: Vec<WalRecordV2>,
-    ) -> RecoveredAdapterStartup {
-        let wal_path = directory.path().join("authenticated-fifo-safety.wal");
-        let verified =
-            VerifiedHeightContext::genesis(context.clone(), proofs_of_possession.to_vec())
-                .expect("verify authenticated FIFO context");
-        let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-            wal_path.clone(),
-            verified,
-            Some(local_validator),
-            reducer::Generation::new(50),
-            consensus_key_hash,
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("open authenticated FIFO WAL writer");
-        assert!(startup.is_empty());
-        for (index, record) in records.into_iter().enumerate() {
-            let persistence_id = u64::try_from(index)
-                .expect("small FIFO index")
-                .checked_add(1)
-                .expect("FIFO persistence id");
-            let payload = WalEnvelopeV2 {
-                protocol_version: wire::PROTOCOL_VERSION,
-                persistence_id,
-                record,
-            }
-            .encode();
-            let receipt = adapter.wal.append(&payload).expect("append FIFO WAL frame");
-            assert_eq!(receipt.sequence().checked_add(1), Some(persistence_id));
-        }
-        drop(adapter);
-
-        let verified =
-            VerifiedHeightContext::genesis(context.clone(), proofs_of_possession.to_vec())
-                .expect("reverify authenticated FIFO context");
-        SumeragiV2Adapter::open_recovered_startup_with_aggregator(
-            wal_path,
-            verified,
-            Some(local_validator),
-            reducer::Generation::new(50),
-            consensus_key_hash,
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen authenticated FIFO WAL")
-    }
-
-    fn take_current_sign(effects: &mut Vec<AdapterEffect>) -> AdapterEffect {
-        let signs = effects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, effect)| {
-                matches!(effect, AdapterEffect::Sign { .. }).then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let [index] = signs.as_slice() else {
-            panic!("expected one current Sign beside inert completion effects: {effects:?}")
-        };
-        effects.remove(*index)
-    }
-
-    fn persist_proposal_intent_for_control_recovery(directory: &TempDir, marker: u8) {
-        let (mut adapter, startup) =
-            open_test_as_leader(directory).expect("open local ProposalIntent fixture");
-        assert!(startup.is_empty());
-        let proposal = proposal(
-            &adapter.wire_context,
-            adapter.wire_context.leader(0),
-            subject(marker),
-        );
-        let wire::ConsensusMessageV2Payload::Proposal(proposal) = proposal.payload else {
-            unreachable!("proposal fixture")
-        };
-        let (durable, validated) =
-            validated_receipts_for_manifest(&adapter.wire_context, &proposal.manifest);
-        let sign = adapter
-            .local_proposal_ready(
-                adapter.current_tag(),
-                proposal.manifest,
-                &durable,
-                &validated,
-            )
-            .expect("persist exact ProposalIntent");
-        assert!(matches!(
-            sign.effects(),
-            [AdapterEffect::Sign {
-                request: SignRequest::Proposal(_),
-                ..
-            }]
-        ));
-    }
-
-    fn persist_timeout_intent_for_control_recovery(directory: &TempDir) {
-        let (mut adapter, startup) = open_test(directory).expect("open TimeoutIntent fixture");
-        assert!(startup.is_empty());
-        let sign = adapter
-            .timeout_elapsed(adapter.current_tag())
-            .expect("persist exact TimeoutIntent");
-        assert!(matches!(
-            sign.effects(),
-            [AdapterEffect::Sign {
-                request: SignRequest::TimeoutVote(_),
-                ..
-            }]
-        ));
-    }
-
-    fn open_control_owner_for_test(
-        safety: &TempDir,
-        storage: &TempDir,
-        proposal: bool,
-    ) -> ProductionLifecycleOwnerV1 {
-        let startup = if proposal {
-            open_recovered_leader_startup_test(safety)
-        } else {
-            open_recovered_startup_test(safety)
-        }
-        .expect("open exact recovered control startup");
-        let authenticated = startup
-            .authenticate_final_wal_startup_authority()
-            .unwrap_or_else(|(error, _startup)| {
-                panic!("authenticate exact recovered control startup: {error}")
-            });
-        assert!(authenticated.has_recovered_control_sign_for_test());
-        assert!(authenticated.effects.is_empty());
-        let local_signer = KeyPair::try_from_seed(vec![1; 32], Algorithm::BlsNormal)
-            .expect("deterministic BLS control-startup signer");
-        authenticated
-            .open_production_lifecycle_owner_v1_from_roots_for_test(
-                &lifecycle_owner_config(),
-                4,
-                &storage.path().join("ledger"),
-                &storage.path().join("serve"),
-                &storage.path().join("body"),
-                super::super::v2_body_store::BlockSignaturePolicy::RotatingLeader,
-                &local_signer,
-            )
-            .unwrap_or_else(|error| panic!("open exact recovered control owner: {error}"))
-    }
-
-    #[cfg(feature = "bls")]
-    fn write_authenticated_decision_startup(
-        safety: &TempDir,
-        marker: u8,
-    ) -> (RecoveredAdapterStartup, wire::HeightContext, Vec<Vec<u8>>) {
-        let (context, keys, proofs) = authenticated_context();
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let mut decision = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: subject(marker),
-            execution_commitment: execution_commitment(marker),
-            signers: vec![0, 1, 2],
-            aggregate_signature: Vec::new(),
-        };
-        authenticate_qc(&mut decision, &keys);
-        let startup = write_and_reopen_authenticated_wal_startup(
-            safety,
-            &context,
-            &proofs,
-            0,
-            [marker; 32],
-            vec![WalRecordV2::Decision(decision)],
-        );
-        (startup, context, proofs)
-    }
-
-    #[cfg(feature = "bls")]
-    fn reopen_authenticated_decision_startup(
-        safety: &TempDir,
-        context: &wire::HeightContext,
-        proofs: Vec<Vec<u8>>,
-        marker: u8,
-    ) -> RecoveredAdapterStartup {
-        let verified = VerifiedHeightContext::genesis(context.clone(), proofs)
-            .expect("reverify Decision Fetch context");
-        SumeragiV2Adapter::open_recovered_startup_with_aggregator(
-            safety.path().join("authenticated-fifo-safety.wal"),
-            verified,
-            Some(0),
-            reducer::Generation::new(50),
-            [marker; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen authenticated Decision WAL")
-    }
-
-    #[cfg(feature = "bls")]
-    #[derive(Clone, Copy)]
-    enum DecisionBodyMarkerFixture {
-        Validated,
-        Rejected,
-    }
-
-    #[cfg(feature = "bls")]
-    #[allow(clippy::too_many_lines)]
-    fn write_decision_startup_with_body_marker(
-        safety: &TempDir,
-        body_root: &std::path::Path,
-        marker: u8,
-        outcome: DecisionBodyMarkerFixture,
-    ) -> (
-        RecoveredAdapterStartup,
-        super::super::v2_body_store::V2BodyStore,
-    ) {
-        let (context, keys, proofs) = authenticated_context();
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let leader = context.leader(round.view);
-        let leader_index = usize::try_from(leader).expect("fixture leader index fits usize");
-        let header = BlockHeader::new(
-            NonZeroU64::new(round.height).expect("fixture height is non-zero"),
-            None,
-            None,
-            None,
-            8_000 + u64::from(marker),
-            round.view,
-        );
-        let signature = SignatureOf::try_from_hash(keys[leader_index].private_key(), header.hash())
-            .expect("sign Decision body-marker fixture");
-        let block = SignedBlock::presigned(
-            BlockSignature::new(u64::from(leader), signature),
-            header,
-            Vec::new(),
-        );
-        let canonical_wire = block
-            .encode_wire()
-            .expect("encode Decision body-marker SignedBlockWire");
-        let subject = wire::BlockSubject {
-            parent_block_hash: None,
-            block_hash: block.hash(),
-            payload_hash: Hash::new(&canonical_wire),
-        };
-        let chunks = wire::encode_payload_chunks(context.da_layout, &canonical_wire)
-            .expect("encode Decision body-marker chunks");
-        let manifest = wire::PayloadManifest::derive(
-            &context,
-            round,
-            subject,
-            u64::try_from(canonical_wire.len()).expect("fixture body length fits u64"),
-            &chunks,
-        )
-        .expect("derive Decision body-marker manifest");
-        let mut body_store =
-            super::super::v2_body_store::V2BodyStore::open(body_root, context.clone())
-                .expect("open Decision body-marker store");
-        let durable = body_store
-            .store(manifest, canonical_wire)
-            .expect("fsync Decision body-marker body");
-        let commitment = execution_commitment(marker);
-        let validation = match outcome {
-            DecisionBodyMarkerFixture::Validated => body_store.execute_durable_validation(
-                durable.clone(),
-                durable.manifest_hash(),
-                |_| Ok::<_, String>(commitment),
-            ),
-            DecisionBodyMarkerFixture::Rejected => body_store.execute_durable_validation(
-                durable.clone(),
-                durable.manifest_hash(),
-                |_| {
-                    Err::<wire::ExecutionCommitment, _>(
-                        "deterministic Decision body rejection".to_owned(),
-                    )
-                },
-            ),
-        }
-        .expect("fsync Decision body outcome marker");
-        match outcome {
-            DecisionBodyMarkerFixture::Validated => {
-                assert!(validation.validated_receipt().is_some())
-            }
-            DecisionBodyMarkerFixture::Rejected => {
-                assert!(validation.rejection_reason().is_some())
-            }
-        }
-
-        let mut decision = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject,
-            execution_commitment: commitment,
-            signers: vec![0, 1, 2],
-            aggregate_signature: Vec::new(),
-        };
-        authenticate_qc(&mut decision, &keys);
-        let startup = write_and_reopen_authenticated_wal_startup(
-            safety,
-            &context,
-            &proofs,
-            0,
-            [marker; 32],
-            vec![WalRecordV2::Decision(decision)],
-        );
-        (startup, body_store)
-    }
-
-    fn lifecycle_owner_config() -> SumeragiV2Config {
-        SumeragiV2Config {
-            format_version: SUMERAGI_V2_CONFIG_FORMAT_VERSION,
-            protocol_version: wire::PROTOCOL_VERSION,
-            mode: wire::ConsensusMode::Permissioned,
-            block_cadence_ms: 1_000,
-            limits: SumeragiV2Limits {
-                max_transactions: 512,
-                max_payload_bytes: 16 * 1024 * 1024,
-                max_queue_scan: 2_048,
-                control_queue_capacity: 128,
-                runtime_command_capacity: 8,
-                runtime_progress_reserve: 2,
-                runtime_completion_reserve: 2,
-                body_queue_capacity: 16,
-                authenticated_non_validator_source_capacity: 2,
-                body_bytes: 160 * 1024 * 1024,
-                body_source_bytes: 32 * 1024 * 1024,
-                chunk_queue_capacity: 64,
-                effect_work_capacity: 2,
-                ready_body_capacity: 8,
-                ready_body_bytes: 32 * 1024 * 1024,
-                certified_request_capacity: 8,
-                authenticated_merge_qc_capacity: 64,
-                merge_leader_body_frame_headroom_bytes: 1024 * 1024,
-                autonomous_carrier_headroom_bytes: 1024 * 1024,
-                autonomous_producer_recheck_ms: 100,
-                historical_recovery_stuck_attempts: 32,
-                historical_recovery_retry_tier_attempts: 4,
-                historical_recovery_max_retry_tier: 6,
-                sidecar_service_burst: 8,
-                merge_sidecar_inbound_session_capacity: 32,
-                merge_sidecar_inbound_sessions_per_peer: 4,
-                merge_sidecar_inbound_assembly_bytes: 64 * 1024 * 1024,
-                merge_sidecar_inbound_assembly_bytes_per_peer: 32 * 1024 * 1024,
-                merge_sidecar_deferred_block_capacity: 128,
-                merge_sidecar_future_block_distance: 64,
-                merge_sidecar_request_timeout_ms: 10_000,
-                merge_sidecar_outbound_sessions_per_source: 2,
-                merge_sidecar_outbound_bytes_per_source: 16 * 1024 * 1024,
-                merge_sidecar_server_request_gates_per_source: 4,
-                pending_certified_merge_entry_capacity: 1_024,
-                pending_queue_plan_admission_capacity: 1_024,
-                pending_control_sidecar_bytes: 256 * 1024 * 1024,
-                merge_signing_guard_record_capacity: 1_024,
-                merge_signing_guard_record_bytes: 16 * 1024 * 1024 + 64 * 1024,
-                merge_signing_guard_total_bytes: 256 * 1024 * 1024,
-                native_amx_signing_guard_record_capacity: 524_288,
-                native_amx_signing_guard_record_bytes: 16 * 1024,
-                native_amx_signing_guard_anchor_bytes: 4 * 1024,
-            },
-            key_policy: SumeragiV2KeyPolicy {
-                activation_lead_blocks: 1,
-                overlap_grace_blocks: 1,
-                expiry_grace_blocks: 1,
-                require_hsm: false,
-                allowed_algorithms: vec![Algorithm::BlsNormal],
-                allowed_hsm_providers: Vec::new(),
-            },
-        }
-    }
-
-    fn lifecycle_factory_state_for_test(
-        kura: Arc<Kura>,
-        network_id: iroha_data_model::NetworkId,
-    ) -> Arc<crate::state::State> {
-        Arc::new(
-            crate::state::State::new_with_chain_and_network_id_for_testing(
-                crate::state::World::default(),
-                kura,
-                crate::query::store::LiveQueryStore::start_test(),
-                "sumeragi-v2-lifecycle-test"
-                    .parse()
-                    .expect("lifecycle fixture chain id"),
-                network_id,
-            ),
-        )
-    }
-
-    fn lifecycle_factory_inputs_for_test(
-        startup: &AuthenticatedRecoveredAdapterStartup,
-        storage: RecoveredLifecycleStorageAuthorityV1,
-        kura: Arc<Kura>,
-    ) -> RecoveredLifecycleOwnerFactoryInputsV1 {
-        let state = lifecycle_factory_state_for_test(
-            Arc::clone(&kura),
-            startup.adapter.wire_context.network_id,
-        );
-        try_lifecycle_factory_inputs_for_test(startup, storage, state, kura)
-            .unwrap_or_else(|error| panic!("bind exact lifecycle factory inputs: {error}"))
-    }
-
-    fn try_lifecycle_factory_inputs_for_test(
-        startup: &AuthenticatedRecoveredAdapterStartup,
-        storage: RecoveredLifecycleStorageAuthorityV1,
-        state: Arc<crate::state::State>,
-        kura: Arc<Kura>,
-    ) -> Result<RecoveredLifecycleOwnerFactoryInputsV1, ProductionLifecycleOwnerStartupErrorV1>
-    {
-        let (events_sender, _events_receiver) = tokio::sync::broadcast::channel(8);
-        let queue = Arc::new(crate::queue::Queue::from_config(
-            iroha_config::parameters::actual::Queue::default(),
-            events_sender.clone(),
-        ));
-        startup.bind_production_lifecycle_owner_factory_inputs_v1(
-            storage,
-            state,
-            queue,
-            kura,
-            None,
-            None,
-            events_sender,
-        )
-    }
-
-    fn open_test_with_capacity_geometry(
-        directory: &TempDir,
-        capacity_geometry: ServicedCandidateCapacityGeometry,
-    ) -> Result<(SumeragiV2Adapter, Vec<AdapterEffect>), AdapterError> {
-        SumeragiV2Adapter::open_with_aggregator_and_publication_with_capacity(
-            directory.path().join("capacity-safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(1),
-            [0x12; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            true,
-            capacity_geometry,
-            deferred_admission_ordinals(),
-        )
-    }
-
-    fn assert_registry_eq(actual: &WireRegistry, expected: &WireRegistry) {
-        assert_eq!(actual.wire_context, expected.wire_context);
-        assert_eq!(actual.context_id, expected.context_id);
-        assert_eq!(actual.peers, expected.peers);
-        assert_eq!(actual.validators, expected.validators);
-        assert_eq!(actual.subjects, expected.subjects);
-        assert_eq!(actual.manifests, expected.manifests);
-        assert_eq!(actual.execution_commitments, expected.execution_commitments);
-        assert_eq!(actual.certificates, expected.certificates);
-        assert_eq!(actual.proposals, expected.proposals);
-    }
-
-    fn open_test_as_leader(
-        directory: &TempDir,
-    ) -> Result<(SumeragiV2Adapter, Vec<AdapterEffect>), AdapterError> {
-        let context = context();
-        let leader = context.leader(0);
-        SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("leader-safety.wal"),
-            verified_genesis(context),
-            Some(leader),
-            reducer::Generation::new(1),
-            [0x22; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-    }
-
-    fn unowned_body_event(adapter: &SumeragiV2Adapter, marker: u8) -> reducer::Event {
-        reducer::Event::BodyAvailable {
-            tag: adapter.current_tag(),
-            round: reducer::Round::new(adapter.wire_context.height, adapter.current_tag().view()),
-            subject: reducer::Subject::repeat(marker),
-        }
-    }
-
-    fn durably_retire_unowned_body_event(adapter: &mut SumeragiV2Adapter, marker: u8) {
-        let event = unowned_body_event(adapter, marker);
-        assert!(
-            adapter
-                .enqueue_deferred(event, false, DeferredPriority::Completion, None, None, None,)
-                .expect("retain the terminal candidate under exact deferred ownership")
-                .is_some()
-        );
-        assert!(
-            adapter
-                .drain_deferred()
-                .expect("durably retire the terminal candidate")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn direct_internal_discard_tombstones_a_b_a_and_survives_restart() {
-        let directory = TempDir::new().expect("temporary directory");
-        let a_marker = 0x31;
-        let b_marker = 0x32;
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let initial = adapter.serviced_candidate_count_for_test();
-            let a = unowned_body_event(&adapter, a_marker);
-            let b = unowned_body_event(&adapter, b_marker);
-            assert_ne!(a, b);
-            assert_ne!(
-                adapter
-                    .step(a.clone())
-                    .expect("service candidate A")
-                    .disposition(),
-                reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-            );
-            assert_ne!(
-                adapter
-                    .step(b)
-                    .expect("service equal-rank replacement B")
-                    .disposition(),
-                reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), initial + 2);
-            assert_eq!(adapter.durable_serviced_candidates.len(), initial + 2);
-            assert_eq!(
-                adapter
-                    .step(a)
-                    .expect("coalesce resurrected candidate A")
-                    .disposition(),
-                reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate)
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), initial + 2);
-        }
-
-        let context = context();
-        let (mut restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context.clone()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen with exact direct-discard terminal records");
-        assert!(startup.is_empty());
-        let retained = restarted.serviced_candidate_count_for_test();
-        assert_eq!(
-            retained, 2,
-            "direct and deferred internal NoMatchingWork discards are restart-stable"
-        );
-        let restarted_a = unowned_body_event(&restarted, a_marker);
-        assert_eq!(
-            restarted
-                .step(restarted_a)
-                .expect("coalesce A after process generation changes")
-                .disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate)
-        );
-        assert_eq!(restarted.serviced_candidate_count_for_test(), retained);
-    }
-
-    #[test]
-    fn nonquorum_vote_retransmission_rebuilds_volatile_pool_after_restart() {
-        let directory = TempDir::new().expect("temporary directory");
-        let context = context();
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let vote =
-            wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(wire::Vote {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: subject(0x35),
-                execution_commitment: execution_commitment(0x35),
-                signer: 1,
-                signature: vec![0x35],
-            }));
-        let replacement =
-            wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(wire::Vote {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: subject(0x35),
-                execution_commitment: execution_commitment(0x35),
-                signer: 2,
-                signature: vec![0x36],
-            }));
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            assert_eq!(
-                adapter
-                    .receive_authenticated(AuthenticatedConsensusMessage::for_test(vote.clone()))
-                    .expect("admit one nonquorum Prepare vote")
-                    .disposition(),
-                reducer::StepDisposition::Applied
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), 1);
-            assert!(
-                adapter.durable_serviced_candidates.is_empty(),
-                "a volatile quorum contribution is process-local, never a restart tombstone"
-            );
-            let first_key = IngressSemanticKey::Vote {
-                round,
-                phase: wire::GlobalPhase::Prepare,
-                signer: 1,
-            };
-            adapter.ingress_deliveries.remove(&first_key);
-            adapter.ingress_equivocations.remove(&first_key);
-            assert_eq!(
-                adapter
-                    .receive_authenticated(AuthenticatedConsensusMessage::for_test(replacement,))
-                    .expect("service equal-rank candidate B")
-                    .disposition(),
-                reducer::StepDisposition::Applied
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), 2);
-            let replacement_key = IngressSemanticKey::Vote {
-                round,
-                phase: wire::GlobalPhase::Prepare,
-                signer: 2,
-            };
-            adapter.ingress_deliveries.remove(&replacement_key);
-            adapter.ingress_equivocations.remove(&replacement_key);
-            assert_eq!(
-                adapter
-                    .receive_authenticated(AuthenticatedConsensusMessage::for_test(vote.clone()))
-                    .expect("coalesce candidate A after equal-rank replacement B")
-                    .disposition(),
-                reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate),
-                "same-generation A -> B -> A service must not resurrect A"
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), 2);
-            assert!(
-                adapter
-                    .status()
-                    .expect("one-vote status")
-                    .liveness
-                    .prepare_quorums
-                    .iter()
-                    .any(|quorum| quorum.round == round && quorum.signer_count == 2)
-            );
-        }
-
-        let (mut restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restart after losing the volatile vote pool");
-        assert!(startup.is_empty());
-        assert_eq!(restarted.serviced_candidate_count_for_test(), 0);
-        assert!(
-            restarted
-                .status()
-                .expect("empty post-restart pool")
-                .liveness
-                .prepare_quorums
-                .is_empty()
-        );
-        assert_eq!(
-            restarted
-                .receive_authenticated(AuthenticatedConsensusMessage::for_test(vote))
-                .expect("retransmission reconstructs the lost vote owner")
-                .disposition(),
-            reducer::StepDisposition::Applied
-        );
-        assert!(
-            restarted
-                .status()
-                .expect("rebuilt vote pool")
-                .liveness
-                .prepare_quorums
-                .iter()
-                .any(|quorum| quorum.round == round && quorum.signer_count == 1)
-        );
-    }
-
-    #[test]
-    fn deferred_discard_tombstones_before_owner_release_and_restart() {
-        let directory = TempDir::new().expect("temporary directory");
-        let marker = 0x33;
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let initial = adapter.serviced_candidate_count_for_test();
-            let discarded = unowned_body_event(&adapter, marker);
-            assert!(
-                adapter
-                    .enqueue_deferred(
-                        discarded.clone(),
-                        false,
-                        DeferredPriority::Completion,
-                        None,
-                        None,
-                        None,
-                    )
-                    .expect("retain the candidate under deferred ownership")
-                    .is_some()
-            );
-            assert_eq!(adapter.deferred_completions.len(), 1);
-
-            let effects = adapter
-                .drain_deferred()
-                .expect("service the nondispatchable candidate exactly once");
-            assert!(effects.is_empty());
-            assert!(adapter.deferred_completions.is_empty());
-            assert_eq!(
-                adapter.serviced_candidate_count_for_test(),
-                initial + 1,
-                "the terminal discard must be durable before the deferred owner is released"
-            );
-            assert_eq!(
-                adapter
-                    .step(discarded)
-                    .expect("coalesce retransmission after deferred drain")
-                    .disposition(),
-                reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate)
-            );
-            assert_eq!(adapter.serviced_candidate_count_for_test(), initial + 1);
-        }
-
-        let context = context();
-        let (mut restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restore the terminal candidate tombstone");
-        assert!(startup.is_empty());
-        let retained = restarted.serviced_candidate_count_for_test();
-        let retransmitted = unowned_body_event(&restarted, marker);
-        assert_eq!(
-            restarted
-                .step(retransmitted)
-                .expect("coalesce retransmission after same-height restart")
-                .disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate)
-        );
-        assert_eq!(restarted.serviced_candidate_count_for_test(), retained);
-    }
-
-    #[test]
-    fn serviced_candidate_write_failure_is_fail_closed_and_retains_deferred_owner() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        durably_retire_unowned_body_event(&mut adapter, 0x40);
-        let event = unowned_body_event(&adapter, 0x41);
-        assert!(
-            adapter
-                .enqueue_deferred(event, false, DeferredPriority::Completion, None, None, None,)
-                .expect("retain candidate in deferred ownership")
-                .is_some()
-        );
-        let path = adapter
-            .serviced_candidate_store_path_for_test()
-            .to_path_buf();
-        std::fs::remove_file(&path).expect("remove published snapshot");
-        std::fs::create_dir(&path).expect("replace snapshot target with a directory");
-        let retained = adapter.deferred_completions.len();
-        assert!(matches!(
-            adapter.drain_deferred(),
-            Err(AdapterError::ServicedCandidateStore(_))
-        ));
-        assert!(adapter.fail_closed);
-        assert_eq!(
-            adapter.deferred_completions.len(),
-            retained,
-            "failed publication retains the selected owner before fail-stop"
-        );
-    }
-
-    #[test]
-    fn restored_producer_reuses_runtime_key_and_ordinal_and_does_not_resurrect() {
-        let directory = TempDir::new().expect("temporary directory");
-        let causal_key;
-        {
-            let (adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let started_at = Instant::now();
-            let lifecycle_ordinals =
-                super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(0);
-            let (mut runtime, startup) =
-                super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                    adapter,
-                    startup,
-                    started_at,
-                    Duration::from_secs(4),
-                    super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                    lifecycle_ordinals,
-                )
-                .expect("construct the original serialized runtime");
-            assert!(startup.is_empty());
-            runtime
-                .arm_live_clocks(started_at)
-                .expect("arm the original runtime");
-            let owner = runtime
-                .frozen_timeout_owner_for_test(started_at + Duration::from_secs(4))
-                .expect("freeze the deterministic original timeout owner");
-            causal_key = owner.causal_origin().lifecycle_key;
-            assert_eq!(owner.lifecycle_ordinal(), 1);
-            let mut adapter = runtime.into_driver();
-            let event = reducer::Event::TimeoutElapsed {
-                tag: adapter.current_tag(),
-            };
-            let candidate = adapter
-                .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-                .expect("timeout has a producer stage");
-            adapter
-                .bind_selected_producer_lifecycle(causal_key, owner.lifecycle_ordinal())
-                .expect("bind selected source");
-            let reservation = adapter
-                .reserve_selected_producer_continuation(Some(candidate))
-                .expect("reserve before source retirement")
-                .expect("tracked candidate reserves an address");
-            let address = reservation.address;
-            assert_eq!(
-                adapter.producer_continuations[&address].status(),
-                ProducerContinuationStatus::Reserved
-            );
-            assert_eq!(
-                adapter.durable_producer_continuations.get(&address),
-                adapter.producer_continuations.get(&address),
-                "reservation is synchronized before its source can retire"
-            );
-        }
-
-        let (restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restart with exact active admission metadata");
-        assert!(startup.is_empty());
-        let restored = restarted
-            .producer_continuations
-            .values()
-            .next()
-            .expect("active producer metadata reopens");
-        assert_eq!(restored.status(), ProducerContinuationStatus::Reserved);
-        assert_eq!(restored.identity().admission_ordinal(), 1);
-        let restored_address = restored.identity().address();
-        assert_eq!(restored_address.lifecycle_slot(), 1);
-        assert_eq!(
-            restarted.restored_producer_continuation_ordinal_high_watermark(),
-            Some(1)
-        );
-        assert!(
-            restarted
-                .restored_dormant_producer_continuations
-                .contains(&restored_address)
-        );
-        assert!(
-            restarted
-                .dormant_local_fifo_reservations()
-                .expect("validate restored timeout metadata")
-                .is_empty(),
-            "a restart-dormant timeout remains a non-FIFO clock root"
-        );
-
-        let lifecycle_ordinals =
-            super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(1);
-        let started_at = Instant::now();
-        let (mut runtime, startup) =
-            super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                restarted,
-                startup,
-                started_at,
-                Duration::from_secs(4),
-                super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                lifecycle_ordinals,
-            )
-            .expect("construct the restarted serialized runtime");
-        assert!(startup.is_empty());
-        assert_eq!(
-            runtime.remaining_completion_capacity(),
-            6,
-            "the non-FIFO timeout root cannot consume completion capacity"
-        );
-        runtime
-            .arm_live_clocks(started_at)
-            .expect("arm the restarted runtime");
-        let step = runtime
-            .step(started_at + Duration::from_secs(4))
-            .expect("replayed timeout reuses and crosses the exact runtime handoff");
-        let super::super::v2_runtime::RuntimeStep::Advanced(effects) = step else {
-            panic!("the exact replayed timeout must advance");
-        };
-        assert!(!effects.is_empty(), "timeout retains a concrete successor");
-        let scheduler = runtime
-            .take_last_scheduler_ownership()
-            .expect("timeout publishes exact scheduler ownership");
-        assert_eq!(
-            scheduler.selected,
-            super::super::v2_runtime::RuntimeSelectedOwnerKind::Timeout
-        );
-        let effect_ownership = runtime
-            .take_effect_ownership(effects.len())
-            .expect("take the concrete successor ownership");
-        assert!(
-            effect_ownership
-                .iter()
-                .all(|ownership| ownership.owner().lifecycle_ordinal() == 1),
-            "every concrete successor retains the original owner 1"
-        );
-        let retained = runtime
-            .driver()
-            .producer_continuations
-            .get(&restored_address)
-            .expect("runtime acknowledgement retains its process-local terminal");
-        assert_eq!(
-            retained.identity().admission_ordinal(),
-            1,
-            "restart cannot replace the immutable first-admission ordinal"
-        );
-        assert_eq!(
-            retained.identity().causal_lifecycle_key(),
-            effect_ownership[0].owner().causal_origin().lifecycle_key
-        );
-        assert_eq!(
-            retained.identity().causal_lifecycle_key(),
-            causal_key,
-            "the exact retry retains its persisted causal identity"
-        );
-        assert_eq!(retained.status(), ProducerContinuationStatus::Terminal);
-        assert!(
-            !runtime
-                .driver()
-                .durable_producer_continuations
-                .contains_key(&restored_address),
-            "a concrete volatile successor removes the dormant restart record"
-        );
-        assert!(
-            !runtime
-                .driver()
-                .restored_dormant_producer_continuations
-                .contains(&restored_address)
-        );
-
-        drop(runtime.into_driver());
-        let (restarted_again, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(3),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restart after the runtime handoff");
-        assert!(
-            matches!(
-                startup.as_slice(),
-                [AdapterEffect::Sign {
-                    request: SignRequest::TimeoutVote(_),
-                    ..
-                }]
-            ),
-            "restart reconstructs the durable exact successor instead of the drained timeout stage"
-        );
-        assert!(
-            restarted_again.producer_continuations.is_empty()
-                && restarted_again.durable_producer_continuations.is_empty()
-                && restarted_again
-                    .restored_dormant_producer_continuations
-                    .is_empty(),
-            "the drained logical request cannot be recreated at its old stage"
-        );
-    }
-
-    struct StageSevenCrashCut {
-        wire_context: wire::HeightContext,
-        round: wire::ConsensusRound,
-        body_subject: wire::BlockSubject,
-        manifest: wire::PayloadManifest,
-        logical_key: Hash,
-        logical_ordinal: u128,
-        restored_address: ProducerContinuationAddress,
-    }
-
-    fn persist_stage_seven_crash_cut(directory: &TempDir, marker: u8) -> StageSevenCrashCut {
-        let wire_context = context();
-        let round = wire::ConsensusRound {
-            context_id: wire_context.id(),
-            height: wire_context.height,
-            view: 0,
-        };
-        let body_subject = subject(marker);
-        let payload = vec![marker; 32];
-        let chunks = wire::encode_payload_chunks(wire_context.da_layout, &payload)
-            .expect("encode canonical body chunks");
-        let manifest = wire::PayloadManifest::derive(
-            &wire_context,
-            round,
-            body_subject,
-            u64::try_from(payload.len()).expect("fixture payload length fits u64"),
-            &chunks,
-        )
-        .expect("derive canonical body manifest");
-        let logical_key;
-        let logical_ordinal;
-        let restored_address;
-        {
-            let (adapter, startup) = open_test(directory).expect("open original adapter");
-            assert!(startup.is_empty());
-            let tag = adapter.current_tag();
-            let fetch = AdapterEffect::FetchBody {
-                tag,
-                round,
-                subject: body_subject,
-                manifest: Some(manifest.clone()),
-                certified_sources: Vec::new(),
-                certificate: None,
-            };
-            let started_at = Instant::now();
-            let lifecycle_ordinals =
-                super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(0);
-            let (mut runtime, startup) =
-                super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                    adapter,
-                    vec![fetch.clone()],
-                    started_at,
-                    Duration::from_secs(4),
-                    super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                    lifecycle_ordinals,
-                )
-                .expect("construct runtime with the original body fetch");
-            assert_eq!(startup, vec![fetch]);
-            let mut ownership = runtime
-                .take_effect_ownership(1)
-                .expect("take the original body-fetch ownership");
-            let fetch_ownership = ownership.pop().expect("one body-fetch owner");
-            assert!(ownership.is_empty());
-            logical_key = fetch_ownership.owner().causal_origin().lifecycle_key;
-            logical_ordinal = fetch_ownership.owner().lifecycle_ordinal();
-            assert_eq!(logical_ordinal, 1);
-
-            let mut adapter = runtime.into_driver();
-            let event = reducer::Event::BodyAvailable {
-                tag,
-                round: reducer::Round::new(round.height, round.view),
-                subject: reducer::Subject::new(Hash::new(body_subject.encode()).into()),
-            };
-            let completion_evidence = BodyPipelineCompletionEvidence::BodyAvailable {
-                manifest: manifest.clone(),
-            };
-            let candidate = adapter
-                .serviced_candidate(
-                    &event,
-                    DeferredPriority::Completion,
-                    Some(&completion_evidence),
-                    None,
-                )
-                .expect("BodyAvailable has a producer stage");
-            adapter
-                .bind_selected_producer_lifecycle(logical_key, logical_ordinal)
-                .expect("bind the body-fetch lifecycle");
-            let reservation = adapter
-                .reserve_selected_producer_continuation(Some(candidate))
-                .expect("persist before the BodyAvailable reducer step")
-                .expect("BodyAvailable reserves a producer continuation");
-            restored_address = reservation.address;
-            let record = &adapter.producer_continuations[&restored_address];
-            assert_eq!(record.status(), ProducerContinuationStatus::Reserved);
-            assert_eq!(
-                record.identity().stage(),
-                ServicedCandidateStage::BodyAvailable as u8
-            );
-            assert_eq!(
-                record.source_class(),
-                ProducerContinuationSourceClass::VolatileBody
-            );
-            assert_eq!(
-                adapter
-                    .durable_producer_continuations
-                    .get(&restored_address),
-                Some(record),
-                "the stage-7 crash cut must be durable before reducer service"
-            );
-        }
-        StageSevenCrashCut {
-            wire_context,
-            round,
-            body_subject,
-            manifest,
-            logical_key,
-            logical_ordinal,
-            restored_address,
-        }
-    }
-
-    #[test]
-    fn body_rebind_coalescence_preserves_the_only_persistent_producer() {
-        let directory = TempDir::new().expect("temporary durable coalescence directory");
-        let StageSevenCrashCut {
-            wire_context,
-            round,
-            body_subject,
-            manifest,
-            logical_key,
-            logical_ordinal,
-            restored_address,
-        } = persist_stage_seven_crash_cut(&directory, 0xBC);
-        let (restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen the stage-7 coalescence crash cut");
-        assert!(startup.is_empty());
-        let previous = restarted.current_tag();
-        let certificate = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: body_subject,
-            execution_commitment: wire::ExecutionCommitment::without_topups_or_merge_carrier(
-                Hash::new(b"coalescence parent state"),
-                Hash::new(b"coalescence post state"),
-                Hash::new(b"coalescence writes"),
-                1,
-                Hash::new(b"coalescence executed block"),
-            ),
-            signers: vec![0, 1, 2],
-            aggregate_signature: vec![0xBC; 96],
-        };
-        certificate
-            .validate(&wire_context)
-            .expect("coalescence reconstruction certificate is structurally valid");
-        let protected_lock = wire::QuorumCertificate {
-            phase: wire::GlobalPhase::Prepare,
-            ..certificate.clone()
-        };
-        let fetch = AdapterEffect::FetchBody {
-            tag: previous,
-            round,
-            subject: body_subject,
-            manifest: Some(manifest.clone()),
-            certified_sources: wire_context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect(),
-            certificate: Some(certificate),
-        };
-        let lifecycle_ordinals =
-            super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(
-                logical_ordinal,
-            );
-        let started_at = Instant::now();
-        let (mut runtime, startup) =
-            super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                restarted,
-                vec![fetch.clone()],
-                started_at,
-                Duration::from_secs(4),
-                super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                lifecycle_ordinals,
-            )
-            .expect("construct runtime for durable coalescence");
-        assert_eq!(startup, vec![fetch]);
-        let mut ownership = runtime
-            .take_effect_ownership(1)
-            .expect("take the reconstructed body-fetch owner");
-        let fetch_ownership = ownership.pop().expect("one reconstructed fetch owner");
-        let reservation = runtime
-            .reserve_body_available_with_owner(previous, manifest.clone(), &fetch_ownership)
-            .expect("reserve the restart-restored body completion");
-        runtime
-            .commit_body_available(reservation)
-            .expect("materialize the restart-restored source owner");
-
-        let rebound = reducer::EventTag::new(
-            previous.height(),
-            previous.view() + 1,
-            reducer::Generation::new(previous.generation().get() + 1),
-        );
-        runtime
-            .observe_effects_with_test_ownership(
-                started_at,
-                &[AdapterEffect::EnterView {
-                    tag: rebound,
-                    certificate: wire::TimeoutCertificate {
-                        round,
-                        groups: vec![wire::TimeoutVoteGroup {
-                            highest_prepare_qc: None,
-                            signers: vec![0, 1, 2],
-                            aggregate_signature: vec![0xCD; 96],
-                        }],
-                    },
-                    protected_lock: Some(protected_lock),
-                }],
-            )
-            .expect("install the certified destination incarnation");
-        runtime
-            .enqueue_volatile_body_available_for_test(rebound, manifest.clone())
-            .expect("stage an independently volatile destination owner");
-        assert_eq!(runtime.queued_commands(), 2);
-
-        assert!(
-            runtime
-                .rebind_body_available(previous, rebound, &manifest)
-                .expect("coalesce while retaining the persistent source")
-        );
-        assert_eq!(runtime.queued_commands(), 1);
-        assert!(
-            !runtime
-                .rebind_body_available(previous, rebound, &manifest)
-                .expect("the old source tag is now vacant")
-        );
-        let retained = runtime
-            .driver()
-            .producer_continuations
-            .get(&restored_address)
-            .expect("coalescence retains the process producer record");
-        assert_eq!(retained.identity().causal_lifecycle_key(), logical_key);
-        assert_eq!(retained.identity().admission_ordinal(), logical_ordinal);
-        assert_eq!(
-            runtime
-                .driver()
-                .durable_producer_continuations
-                .get(&restored_address),
-            Some(retained),
-        );
-        assert!(
-            runtime
-                .driver()
-                .restored_dormant_producer_continuations
-                .contains(&restored_address),
-            "the rebound volatile carrier aliases the same restart-dormant producer",
-        );
-
-        drop(runtime.into_driver());
-        let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(3),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen after durable-owner coalescence");
-        let reopened = restarted_again
-            .producer_continuations
-            .get(&restored_address)
-            .expect("the surviving producer remains restart-recoverable");
-        assert_eq!(reopened.identity().causal_lifecycle_key(), logical_key);
-        assert_eq!(reopened.identity().admission_ordinal(), logical_ordinal);
-        assert!(
-            restarted_again
-                .restored_dormant_producer_continuations
-                .contains(&restored_address),
-        );
-    }
-
-    #[test]
-    fn restored_body_available_reuses_logical_lifecycle_spends_one_fresh_slot_and_does_not_resurrect()
-     {
-        let directory = TempDir::new().expect("temporary directory");
-        let StageSevenCrashCut {
-            wire_context,
-            round,
-            body_subject,
-            manifest,
-            logical_key,
-            logical_ordinal,
-            restored_address,
-        } = persist_stage_seven_crash_cut(&directory, 0xB7);
-
-        let (restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen the stage-7 crash cut");
-        assert!(startup.is_empty());
-        let restored = restarted
-            .producer_continuations
-            .get(&restored_address)
-            .expect("stage-7 logical lifecycle reopens");
-        assert_eq!(restored.status(), ProducerContinuationStatus::Reserved);
-        assert_eq!(restored.identity().causal_lifecycle_key(), logical_key);
-        assert_eq!(restored.identity().admission_ordinal(), logical_ordinal);
-        assert_eq!(
-            restored.source_class(),
-            ProducerContinuationSourceClass::VolatileBody
-        );
-        assert!(
-            restarted
-                .dormant_local_fifo_reservations()
-                .expect("validate restored BodyAvailable metadata")
-                .is_empty(),
-            "stage 7 preserves logical identity without a latent FIFO slot"
-        );
-
-        let restarted_tag = restarted.current_tag();
-        let certificate = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: body_subject,
-            execution_commitment: wire::ExecutionCommitment::without_topups_or_merge_carrier(
-                Hash::new(b"stage-seven parent state"),
-                Hash::new(b"stage-seven post state"),
-                Hash::new(b"stage-seven writes"),
-                1,
-                Hash::new(b"stage-seven executed block"),
-            ),
-            signers: vec![0, 1, 2],
-            aggregate_signature: vec![0xB7; 96],
-        };
-        certificate
-            .validate(&wire_context)
-            .expect("certified reconstruction is structurally valid");
-        let reconstructed_fetch = AdapterEffect::FetchBody {
-            tag: restarted_tag,
-            round,
-            subject: body_subject,
-            manifest: Some(manifest.clone()),
-            certified_sources: wire_context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect(),
-            certificate: Some(certificate),
-        };
-        let lifecycle_ordinals =
-            super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(
-                logical_ordinal,
-            );
-        let started_at = Instant::now();
-        let (mut runtime, startup) =
-            super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                restarted,
-                vec![reconstructed_fetch.clone()],
-                started_at,
-                Duration::from_secs(4),
-                super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                lifecycle_ordinals.clone(),
-            )
-            .expect("construct runtime with the reconstructed body fetch");
-        assert_eq!(startup, vec![reconstructed_fetch.clone()]);
-        runtime
-            .arm_live_clocks(started_at)
-            .expect("arm the restarted runtime");
-        let mut ownership = runtime
-            .take_effect_ownership(1)
-            .expect("take reconstructed body-fetch ownership");
-        let fetch_ownership = ownership.pop().expect("one reconstructed fetch owner");
-        assert!(ownership.is_empty());
-        assert_ne!(
-            fetch_ownership.owner().causal_origin().lifecycle_key,
-            logical_key,
-            "certified reconstruction owns a different physical Fetch lifecycle"
-        );
-        assert_eq!(
-            fetch_ownership.owner().lifecycle_ordinal(),
-            logical_ordinal + 1
-        );
-        assert_eq!(
-            lifecycle_ordinals
-                .next_ordinal_for_test()
-                .expect("inspect the shared source before completion admission"),
-            Some(logical_ordinal + 2),
-            "the certified Fetch owns one new external lifecycle before completion admission"
-        );
-
-        let capacity_before = runtime.remaining_completion_capacity();
-        let reservation = runtime
-            .reserve_body_available_with_owner(restarted_tag, manifest.clone(), &fetch_ownership)
-            .expect("reserve the reconstructed stage-7 completion");
-        assert!(reservation.owns_new_slot());
-        assert_eq!(runtime.remaining_completion_capacity(), capacity_before - 1);
-        let source_after_reserve = lifecycle_ordinals
-            .next_ordinal_for_test()
-            .expect("inspect the shared source after completion admission");
-        assert_eq!(source_after_reserve, Some(logical_ordinal + 3));
-
-        let retry = runtime
-            .reserve_body_available_with_owner(restarted_tag, manifest.clone(), &fetch_ownership)
-            .expect("exact reconstruction retry coalesces with its token");
-        assert_eq!(retry, reservation);
-        assert_eq!(runtime.remaining_completion_capacity(), capacity_before - 1);
-        assert_eq!(
-            lifecycle_ordinals
-                .next_ordinal_for_test()
-                .expect("inspect the shared source after exact retry"),
-            source_after_reserve,
-            "an exact retry cannot spend a second physical admission position"
-        );
-
-        runtime
-            .commit_body_available(retry)
-            .expect("materialize the reconstructed completion");
-        assert_eq!(runtime.queued_commands(), 1);
-        let step = runtime
-            .step(started_at)
-            .expect("service the restored BodyAvailable handoff");
-        let super::super::v2_runtime::RuntimeStep::Advanced(effects) = step else {
-            panic!("the restored BodyAvailable completion must dispatch");
-        };
-        runtime
-            .take_last_scheduler_ownership()
-            .expect("BodyAvailable dispatch publishes scheduler ownership");
-        if !effects.is_empty() {
-            runtime
-                .take_effect_ownership(effects.len())
-                .expect("take BodyAvailable successor ownership");
-        }
-        let terminal = runtime
-            .driver()
-            .producer_continuations
-            .get(&restored_address)
-            .expect("service acknowledgement retains a process-local terminal");
-        assert_eq!(terminal.status(), ProducerContinuationStatus::Terminal);
-        assert_eq!(terminal.identity().causal_lifecycle_key(), logical_key);
-        assert_eq!(terminal.identity().admission_ordinal(), logical_ordinal);
-        assert!(
-            !runtime
-                .driver()
-                .durable_producer_continuations
-                .contains_key(&restored_address),
-            "the service handoff removes the restart-stable stage-7 record"
-        );
-
-        drop(runtime.into_driver());
-        let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(3),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen after the stage-7 service handoff");
-        assert!(
-            restarted_again.producer_continuations.is_empty()
-                && restarted_again.durable_producer_continuations.is_empty()
-                && restarted_again
-                    .restored_dormant_producer_continuations
-                    .is_empty(),
-            "the serviced old stage cannot resurrect on a second restart"
-        );
-    }
-
-    fn assert_restored_stage_seven_retirement_does_not_resurrect(
-        marker: u8,
-        reserve_completion: bool,
-        materialize_before_retirement: bool,
-        inject_persistence_failure: bool,
-    ) {
-        let directory = TempDir::new().expect("temporary stage-7 retirement directory");
-        let StageSevenCrashCut {
-            wire_context,
-            round,
-            body_subject,
-            manifest,
-            logical_key,
-            logical_ordinal,
-            restored_address,
-        } = persist_stage_seven_crash_cut(&directory, marker);
-        let (restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen the stage-7 retirement crash cut");
-        assert!(startup.is_empty());
-        assert!(
-            restarted
-                .restored_dormant_producer_continuations
-                .contains(&restored_address)
-        );
-
-        let restarted_tag = restarted.current_tag();
-        let certificate = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Commit,
-            subject: body_subject,
-            execution_commitment: wire::ExecutionCommitment::without_topups_or_merge_carrier(
-                Hash::new([marker, 3]),
-                Hash::new([marker, 4]),
-                Hash::new([marker, 5]),
-                1,
-                Hash::new([marker, 6]),
-            ),
-            signers: vec![0, 1, 2],
-            aggregate_signature: vec![marker; 96],
-        };
-        certificate
-            .validate(&wire_context)
-            .expect("certified retirement reconstruction is structurally valid");
-        let reconstructed_fetch = AdapterEffect::FetchBody {
-            tag: restarted_tag,
-            round,
-            subject: body_subject,
-            manifest: (marker != 0xBD).then_some(manifest.clone()),
-            certified_sources: wire_context
-                .roster
-                .iter()
-                .map(|entry| entry.validator.clone())
-                .collect(),
-            certificate: Some(certificate),
-        };
-        let lifecycle_ordinals =
-            super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(
-                logical_ordinal,
-            );
-        let started_at = Instant::now();
-        let (mut runtime, startup) =
-            super::super::v2_runtime::SerializedV2Runtime::new_with_lifecycle_ordinals(
-                restarted,
-                vec![reconstructed_fetch.clone()],
-                started_at,
-                Duration::from_secs(4),
-                super::super::v2_runtime::RuntimeQueueConfig::new(6, 2, 1),
-                lifecycle_ordinals,
-            )
-            .expect("construct runtime for restored stage-7 retirement");
-        assert_eq!(startup, vec![reconstructed_fetch.clone()]);
-        runtime
-            .arm_live_clocks(started_at)
-            .expect("arm the stage-7 retirement runtime");
-        let mut ownership = runtime
-            .take_effect_ownership(1)
-            .expect("take reconstructed retirement fetch ownership");
-        let fetch_ownership = ownership.pop().expect("one reconstructed fetch owner");
-        assert!(ownership.is_empty());
-        assert_ne!(
-            fetch_ownership.owner().causal_origin().lifecycle_key,
-            logical_key
-        );
-
-        let capacity_before = runtime.remaining_completion_capacity();
-        if !reserve_completion {
-            assert!(
-                runtime
-                    .retire_restored_body_fetch_parent(&reconstructed_fetch, &fetch_ownership)
-                    .expect("persist terminal restored fetch-parent retirement")
-            );
-            assert_eq!(runtime.remaining_completion_capacity(), capacity_before);
-            assert!(
-                !runtime
-                    .driver()
-                    .producer_continuations
-                    .contains_key(&restored_address)
-                    && !runtime
-                        .driver()
-                        .durable_producer_continuations
-                        .contains_key(&restored_address)
-                    && !runtime
-                        .driver()
-                        .restored_dormant_producer_continuations
-                        .contains(&restored_address),
-                "terminal fetch cancellation must remove its dormant stage-7 parent"
-            );
-            drop(runtime.into_driver());
-            let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-                directory.path().join("safety.wal"),
-                verified_genesis(context()),
-                Some(0),
-                reducer::Generation::new(3),
-                [0x11; 32],
-                fingerprints(),
-                Box::new(TestAggregator),
-                deferred_admission_ordinals(),
-            )
-            .expect("reopen after terminal restored fetch cancellation");
-            assert!(restarted_again.producer_continuations.is_empty());
-            return;
-        }
-        let reservation = runtime
-            .reserve_body_available_with_owner(restarted_tag, manifest, &fetch_ownership)
-            .expect("reserve the restored completion before terminal retirement");
-        assert_eq!(runtime.remaining_completion_capacity(), capacity_before - 1);
-        assert!(
-            !inject_persistence_failure || !materialize_before_retirement,
-            "the persistence-failure seam targets the unpublished token"
-        );
-        let sabotaged_snapshot = inject_persistence_failure.then(|| {
-            let path = runtime
-                .driver()
-                .serviced_candidate_store_path_for_test()
-                .to_path_buf();
-            let bytes = std::fs::read(&path).expect("read the stage-7 producer snapshot");
-            std::fs::remove_file(&path).expect("remove the published producer snapshot");
-            std::fs::create_dir(&path).expect("replace producer snapshot with a directory");
-            (path, bytes)
-        });
-        let retired = if materialize_before_retirement {
-            runtime
-                .commit_body_available(reservation)
-                .expect("materialize restored completion before pipeline retirement");
-            runtime
-                .retire_body_pipeline_completions(restarted_tag, round, body_subject)
-                .map(|retired| retired.body_available())
-        } else {
-            runtime.retire_unpublished_body_available(restarted_tag, round, body_subject)
-        };
-        if let Some((path, bytes)) = sabotaged_snapshot {
-            assert!(
-                retired.is_err(),
-                "a failed durable release cannot publish volatile token retirement"
-            );
-            assert_eq!(
-                runtime.remaining_completion_capacity(),
-                capacity_before - 1,
-                "failed persistence retains the exact unpublished physical owner"
-            );
-            assert!(runtime.driver().fail_closed);
-            assert_eq!(
-                runtime
-                    .driver()
-                    .producer_continuations
-                    .get(&restored_address),
-                runtime
-                    .driver()
-                    .durable_producer_continuations
-                    .get(&restored_address),
-                "failed persistence restores both in-memory producer aliases"
-            );
-            assert!(
-                runtime
-                    .driver()
-                    .restored_dormant_producer_continuations
-                    .contains(&restored_address)
-            );
-            std::fs::remove_dir(&path).expect("remove sabotaged producer directory");
-            std::fs::write(&path, bytes).expect("restore the pre-retirement producer snapshot");
-            drop(runtime.into_driver());
-            let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-                directory.path().join("safety.wal"),
-                verified_genesis(context()),
-                Some(0),
-                reducer::Generation::new(3),
-                [0x11; 32],
-                fingerprints(),
-                Box::new(TestAggregator),
-                deferred_admission_ordinals(),
-            )
-            .expect("reopen the retained stage-7 producer after failed retirement");
-            assert!(
-                restarted_again
-                    .restored_dormant_producer_continuations
-                    .contains(&restored_address),
-                "failed retirement must reopen the old owner instead of losing it"
-            );
-            return;
-        }
-        assert!(retired.expect("persist and retire the restored body completion"));
-        assert_eq!(runtime.remaining_completion_capacity(), capacity_before);
-        assert!(
-            !runtime
-                .driver()
-                .producer_continuations
-                .contains_key(&restored_address)
-                && !runtime
-                    .driver()
-                    .durable_producer_continuations
-                    .contains_key(&restored_address)
-                && !runtime
-                    .driver()
-                    .restored_dormant_producer_continuations
-                    .contains(&restored_address),
-            "terminal runtime retirement must persistently release the restored producer"
-        );
-
-        drop(runtime.into_driver());
-        let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(3),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen after terminal stage-7 retirement");
-        assert!(
-            restarted_again.producer_continuations.is_empty()
-                && restarted_again.durable_producer_continuations.is_empty()
-                && restarted_again
-                    .restored_dormant_producer_continuations
-                    .is_empty(),
-            "a terminally retired stage-7 producer cannot resurrect on restart"
-        );
-    }
-
-    #[test]
-    fn restored_body_available_terminal_retirement_is_persistent_before_token_release() {
-        assert_restored_stage_seven_retirement_does_not_resurrect(0xB8, true, false, false);
-        assert_restored_stage_seven_retirement_does_not_resurrect(0xB9, true, true, false);
-        assert_restored_stage_seven_retirement_does_not_resurrect(0xBA, true, false, true);
-        assert_restored_stage_seven_retirement_does_not_resurrect(0xBB, false, false, false);
-        assert_restored_stage_seven_retirement_does_not_resurrect(0xBD, false, false, false);
-    }
-
-    #[test]
-    fn live_producer_owner_cannot_replace_immutable_identity() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let event = reducer::Event::TimeoutElapsed {
-            tag: adapter.current_tag(),
-        };
-        let candidate = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"live producer owner"), 1)
-            .expect("bind first live owner");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve first live owner")
-            .expect("tracked source reserves an address");
-        let address = reservation.address;
-        let original = adapter.producer_continuations[&address].clone();
-        assert!(
-            adapter.restored_dormant_producer_continuations.is_empty(),
-            "same-process reservations are never restart-dormant"
-        );
-
-        adapter.clear_selected_producer_lifecycle();
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"forged equal-rank owner"), 1)
-            .expect("bind a distinct equal-rank owner");
-        assert!(matches!(
-            adapter.reserve_selected_producer_continuation(Some(candidate)),
-            Err(AdapterError::ServicedCandidateStore(_))
-        ));
-        assert_eq!(adapter.producer_continuations[&address], original);
-        assert_eq!(
-            adapter.durable_producer_continuations.get(&address),
-            Some(&original),
-            "rejected live replacement changes no durable alias"
-        );
-    }
-
-    #[test]
-    fn restored_producer_rejects_a_mismatched_replay_identity_without_mutation() {
-        let directory = TempDir::new().expect("temporary directory");
-        let candidate;
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let event = reducer::Event::TimeoutElapsed {
-                tag: adapter.current_tag(),
-            };
-            candidate = adapter
-                .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-                .expect("timeout has a producer stage");
-            adapter
-                .bind_selected_producer_lifecycle(Hash::new(b"stored producer owner"), 1)
-                .expect("bind stored owner");
-            adapter
-                .reserve_selected_producer_continuation(Some(candidate))
-                .expect("persist stored owner")
-                .expect("tracked source reserves an address");
-        }
-
-        let (mut restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restore dormant producer");
-        assert!(startup.is_empty());
-        let (address, original) = restarted
-            .producer_continuations
-            .iter()
-            .next()
-            .map(|(address, record)| (*address, record.clone()))
-            .expect("restored producer exists");
-        restarted
-            .bind_selected_producer_lifecycle(Hash::new(b"replayed producer owner"), 2)
-            .expect("bind replay owner");
-
-        assert!(matches!(
-            restarted.reserve_selected_producer_continuation(Some(candidate)),
-            Err(AdapterError::ServicedCandidateStore(_))
-        ));
-        assert_eq!(restarted.producer_continuations[&address], original);
-        assert_eq!(
-            restarted.durable_producer_continuations.get(&address),
-            Some(&original)
-        );
-        assert!(
-            restarted
-                .restored_dormant_producer_continuations
-                .contains(&address),
-            "a rejected identity replacement cannot claim the dormant alias"
-        );
-    }
-
-    #[test]
-    fn conditional_transport_service_reserves_and_coalesces_a_producer_lifecycle() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let leader = adapter.wire_context.leader(adapter.current_tag().view());
-        let message = proposal(&adapter.wire_context, leader, subject(0x6D));
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"conditional transport source"), 17)
-            .expect("bind exact transport owner");
-        let outcome = adapter
-            .receive_authenticated(AuthenticatedConsensusMessage::for_test(message))
-            .expect("service authenticated proposal");
-        let handoff = outcome
-            .producer_handoff()
-            .expect("transport service retains a producer handoff");
-        assert_eq!(
-            handoff.source_class(),
-            ProducerContinuationSourceClass::ConditionalTransport
-        );
-        assert_eq!(handoff.identity().admission_ordinal(), 17);
-        let address = handoff.identity().address();
-        assert_eq!(
-            adapter.producer_continuations[&address].status(),
-            ProducerContinuationStatus::Reserved
-        );
-        adapter
-            .acknowledge_producer_handoff(
-                handoff,
-                ProducerContinuationHandoffEvidence::ConcreteSuccessor,
-            )
-            .expect("physical runtime successor acknowledges transport service");
-        assert_eq!(
-            adapter.producer_continuations[&address].status(),
-            ProducerContinuationStatus::Terminal
-        );
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&address),
-            "volatile transport completion cannot become a restart-stable terminal"
-        );
-    }
-
-    #[test]
-    fn retired_empty_handoff_terminalizes_once_and_exact_replay_coalesces() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let event = reducer::Event::TimeoutElapsed {
-            tag: adapter.current_tag(),
-        };
-        let candidate = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"retired empty handoff"), 18)
-            .expect("bind exact local owner");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve before source retirement")
-            .expect("tracked source reserves an address");
-        let handoff = adapter
-            .record_serviced_candidate(Some(candidate), false, false, Some(reservation))
-            .expect("drain source without a concrete successor")
-            .expect("drained source retains its exact reservation");
-        let address = handoff.identity().address();
-        assert_eq!(
-            adapter
-                .producer_handoff_evidence(handoff, false)
-                .expect("classify empty handoff"),
-            ProducerContinuationHandoffEvidence::VolatileTerminal
-        );
-        let terminal = adapter
-            .acknowledge_producer_handoff(
-                handoff,
-                ProducerContinuationHandoffEvidence::VolatileTerminal,
-            )
-            .expect("retired empty handoff terminalizes");
-        assert_eq!(terminal.identity(), handoff.identity());
-        assert_eq!(
-            adapter.producer_continuations[&address].status(),
-            ProducerContinuationStatus::Terminal
-        );
-        assert_eq!(adapter.producer_continuations.len(), 1);
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&address),
-            "process-local retirement must not be upgraded to restart-stable evidence"
-        );
-
-        let replay = adapter
-            .step(event)
-            .expect("coalesce exact retransmission after drain");
-        assert_eq!(
-            replay.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Duplicate)
-        );
-        assert!(
-            replay.producer_handoff().is_none(),
-            "the drained identity cannot mint a second producer lifecycle"
-        );
-        assert_eq!(adapter.producer_continuations.len(), 1);
-        assert_eq!(
-            adapter.producer_continuations[&address].status(),
-            ProducerContinuationStatus::Terminal,
-            "exact replay cannot resurrect the retired old stage"
-        );
-    }
-
-    #[test]
-    fn every_producer_stage_has_an_explicit_replay_parent_contract() {
-        let classified = ServicedCandidateStage::ALL
-            .map(|stage| (stage, producer_parent_replay_source_for_stage(stage)));
-        assert_eq!(classified.len(), SERVICED_CANDIDATE_STAGES_PER_LIFECYCLE);
-        assert_eq!(
-            classified,
-            [
-                (
-                    ServicedCandidateStage::LocalProposalReady,
-                    ProducerParentReplaySource::DurableBodyPipeline,
-                ),
-                (
-                    ServicedCandidateStage::ProposalReceived,
-                    ProducerParentReplaySource::ConditionalResponsiveTransport,
-                ),
-                (
-                    ServicedCandidateStage::VoteReceived,
-                    ProducerParentReplaySource::ConditionalResponsiveTransport,
-                ),
-                (
-                    ServicedCandidateStage::QuorumCertificateReceived,
-                    ProducerParentReplaySource::ConditionalResponsiveTransport,
-                ),
-                (
-                    ServicedCandidateStage::TimeoutVoteReceived,
-                    ProducerParentReplaySource::ConditionalResponsiveTransport,
-                ),
-                (
-                    ServicedCandidateStage::TimeoutCertificateReceived,
-                    ProducerParentReplaySource::ConditionalResponsiveTransport,
-                ),
-                (
-                    ServicedCandidateStage::TimeoutElapsed,
-                    ProducerParentReplaySource::SafetyWal,
-                ),
-                (
-                    ServicedCandidateStage::BodyAvailable,
-                    ProducerParentReplaySource::VolatileBodyReconstruction,
-                ),
-                (
-                    ServicedCandidateStage::BodyStored,
-                    ProducerParentReplaySource::DurableBodyPipeline,
-                ),
-                (
-                    ServicedCandidateStage::ValidationCompleted,
-                    ProducerParentReplaySource::DurableBodyPipeline,
-                ),
-                (
-                    ServicedCandidateStage::ApplicationCompleted,
-                    ProducerParentReplaySource::DurableDecision,
-                ),
-            ]
-        );
-        for stage in ServicedCandidateStage::ALL {
-            let expected = matches!(
-                stage,
-                ServicedCandidateStage::LocalProposalReady
-                    | ServicedCandidateStage::TimeoutElapsed
-                    | ServicedCandidateStage::BodyStored
-                    | ServicedCandidateStage::ValidationCompleted
-                    | ServicedCandidateStage::ApplicationCompleted
-            );
-            assert_eq!(
-                producer_parent_is_locally_reconstructible(stage),
-                expected,
-                "only an independently durable local parent may reserve"
-            );
-        }
-    }
-
-    #[test]
-    fn speculative_producer_rollback_restores_free_and_terminal_slots() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let event = reducer::Event::TimeoutElapsed {
-            tag: adapter.current_tag(),
-        };
-        let first = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"first source"), 1)
-            .expect("bind first source");
-        let inserted = adapter
-            .reserve_selected_producer_continuation(Some(first))
-            .expect("reserve free slot")
-            .expect("tracked source reserves");
-        let address = inserted.address;
-        assert_eq!(inserted.change, ProducerReservationChange::Inserted);
-        let original = adapter.producer_continuations[&address].clone();
-        adapter.clear_selected_producer_lifecycle();
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"first source"), 1)
-            .expect("bind the exact physical retry");
-        let coalesced = adapter
-            .reserve_selected_producer_continuation(Some(first))
-            .expect("coalesce the same logical request")
-            .expect("tracked retry retains its original address");
-        assert_eq!(coalesced.address, address);
-        assert_eq!(coalesced.change, ProducerReservationChange::Unchanged);
-        assert_eq!(adapter.producer_continuations[&address], original);
-        adapter
-            .rollback_producer_reservation(Some(coalesced))
-            .expect("roll back coalesced reservation");
-        adapter
-            .rollback_producer_reservation(Some(inserted))
-            .expect("roll back inserted reservation");
-        assert!(!adapter.producer_continuations.contains_key(&address));
-
-        adapter.clear_selected_producer_lifecycle();
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"first source"), 1)
-            .expect("rebind first source");
-        let inserted = adapter
-            .reserve_selected_producer_continuation(Some(first))
-            .expect("reserve first owner")
-            .expect("tracked source reserves");
-        adapter
-            .terminalize_producer_continuation(Some(inserted.address))
-            .expect("terminalize incumbent");
-        let terminal = adapter.producer_continuations[&inserted.address].clone();
-
-        let replacement_key = ServicedCandidateKey::new(
-            adapter.wire_context.id(),
-            adapter.wire_context.height,
-            adapter.fingerprints.node.into(),
-            adapter.wire_context.leader(1),
-            1,
-            Some([0x47; 32]),
-            0,
-            ROUTE_NEUTRAL_SERVICED_CANDIDATE_CLASS,
-            DeferredEventKind::TimeoutElapsed.code(),
-            [0x47; 32],
-        );
-        let replacement = (replacement_key, 1, ServicedCandidatePolicy::Suppress);
-        adapter.clear_selected_producer_lifecycle();
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"replacement source"), 2)
-            .expect("bind replacement source");
-        let replaced = adapter
-            .reserve_selected_producer_continuation(Some(replacement))
-            .expect("replace terminal slot")
-            .expect("tracked replacement reserves");
-        assert!(matches!(
-            replaced.change,
-            ProducerReservationChange::ReplacedTerminal { .. }
-        ));
-        adapter
-            .rollback_producer_reservation(Some(replaced))
-            .expect("roll back terminal replacement");
-        assert_eq!(adapter.producer_continuations[&address], terminal);
-    }
-
-    #[test]
-    fn process_only_producer_replacement_rollback_stays_volatile_across_restart() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let replacement = reserve_process_only_producer_replacement(&mut adapter, 0x48);
-
-        adapter
-            .rollback_producer_reservation(Some(replacement.reservation))
-            .expect("roll back process-only terminal replacement");
-        assert_eq!(
-            adapter.producer_continuations[&replacement.address],
-            replacement.incumbent
-        );
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&replacement.address),
-            "rollback cannot publish the process-only predecessor"
-        );
-
-        drop(adapter);
-        assert_process_only_predecessor_absent_after_restart(&directory);
-    }
-
-    #[test]
-    fn process_only_producer_replacement_release_stays_volatile_across_restart() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let replacement = reserve_process_only_producer_replacement(&mut adapter, 0x49);
-
-        adapter
-            .release_unrecorded_producer(Some(replacement.reservation))
-            .expect("release process-only terminal replacement");
-        assert_eq!(
-            adapter.producer_continuations[&replacement.address],
-            replacement.incumbent
-        );
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&replacement.address),
-            "release cannot publish the process-only predecessor"
-        );
-
-        drop(adapter);
-        assert_process_only_predecessor_absent_after_restart(&directory);
-    }
-
-    #[test]
-    fn durable_decision_release_does_not_restore_stale_process_only_predecessor() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let replacement = reserve_process_only_producer_replacement(&mut adapter, 0x4B);
-        adapter.clear_selected_producer_lifecycle();
-
-        let decided_subject = subject(0x4C);
-        let leader = adapter.wire_context.leader(0);
-        let proposal = proposal(&adapter.wire_context, leader, decided_subject);
-        let wire::ConsensusMessageV2Payload::Proposal(proposal) = proposal.payload else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        let manifest = proposal.manifest;
-        let (_, validated) = validated_receipts_for_manifest(&adapter.wire_context, &manifest);
-        let mut decision = wire::QuorumCertificate {
-            round: manifest.round,
-            proposal_round: manifest.round,
-            phase: wire::GlobalPhase::Commit,
-            subject: decided_subject,
-            execution_commitment: validated.execution_commitment(),
-            signers: vec![0, 1, 2],
-            aggregate_signature: Vec::new(),
-        };
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS-normal key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        authenticate_qc(&mut decision, &keys);
-        adapter
-            .receive_authenticated(AuthenticatedConsensusMessage::for_test(
-                wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::QuorumCertificate(
-                    decision,
-                )),
-            ))
-            .expect("install the durable Decision and reclaim producer ownership");
-        assert!(adapter.serviced_candidates_decision_reclaimed);
-        assert!(adapter.serviced_candidates.is_empty());
-        assert!(adapter.durable_serviced_candidates.is_empty());
-        assert!(adapter.producer_continuations.is_empty());
-        assert!(adapter.durable_producer_continuations.is_empty());
-        assert!(adapter.restored_dormant_producer_continuations.is_empty());
-        assert!(adapter.deferred_producer_continuations.is_empty());
-        assert!(adapter.pending_producer_handoffs.is_empty());
-        let reclaimed_snapshot = std::fs::read(adapter.serviced_candidate_store_path_for_test())
-            .expect("read canonical reclaimed owner snapshot");
-
-        adapter
-            .release_unrecorded_producer(Some(replacement.reservation))
-            .expect("discard stale pre-Decision undo token");
-        assert!(adapter.serviced_candidates.is_empty());
-        assert!(adapter.durable_serviced_candidates.is_empty());
-        assert!(adapter.producer_continuations.is_empty());
-        assert!(adapter.durable_producer_continuations.is_empty());
-        assert!(adapter.restored_dormant_producer_continuations.is_empty());
-        assert!(adapter.deferred_producer_continuations.is_empty());
-        assert!(adapter.pending_producer_handoffs.is_empty());
-        assert_eq!(
-            std::fs::read(adapter.serviced_candidate_store_path_for_test())
-                .expect("reread canonical reclaimed owner snapshot"),
-            reclaimed_snapshot,
-            "a stale pre-Decision undo token cannot republish reclaimed ownership"
-        );
-
-        adapter
-            .bind_selected_producer_lifecycle(Hash::new(b"post-Decision retry"), 3)
-            .expect("bind post-Decision retry");
-        assert!(
-            adapter
-                .reserve_selected_producer_continuation(Some(replacement.candidate))
-                .expect("canonical post-Decision retry remains serviceable")
-                .is_none(),
-            "the durable Decision remains the sole restart owner"
-        );
-        assert!(!adapter.fail_closed);
-
-        drop(adapter);
-        let (restarted, _) = open_test(&directory).expect("replay the durable Decision");
-        assert!(restarted.reducer.durable_state().decision().is_some());
-        assert!(restarted.serviced_candidates_decision_reclaimed);
-        assert!(restarted.serviced_candidates.is_empty());
-        assert!(restarted.durable_serviced_candidates.is_empty());
-        assert!(restarted.producer_continuations.is_empty());
-        assert!(restarted.durable_producer_continuations.is_empty());
-        assert!(restarted.restored_dormant_producer_continuations.is_empty());
-        assert!(restarted.deferred_producer_continuations.is_empty());
-        assert!(restarted.pending_producer_handoffs.is_empty());
-    }
-
-    #[test]
-    fn process_only_producer_replacement_handoff_does_not_resurrect_predecessor() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let replacement = reserve_process_only_producer_replacement(&mut adapter, 0x4A);
-
-        let handoff = adapter
-            .record_serviced_candidate(
-                Some(replacement.candidate),
-                false,
-                false,
-                Some(replacement.reservation),
-            )
-            .expect("stage volatile replacement handoff")
-            .expect("replacement retains an exact handoff");
-        adapter
-            .acknowledge_producer_handoff(
-                handoff,
-                ProducerContinuationHandoffEvidence::VolatileTerminal,
-            )
-            .expect("acknowledge volatile replacement handoff");
-        assert_eq!(
-            adapter.producer_continuations[&replacement.address].status(),
-            ProducerContinuationStatus::Terminal
-        );
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&replacement.address),
-            "non-durable acknowledgement cannot resurrect the process-only predecessor"
-        );
-
-        drop(adapter);
-        assert_process_only_predecessor_absent_after_restart(&directory);
-    }
-
-    #[test]
-    fn retiring_busy_local_parent_releases_unacknowledged_producer_owner() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let tag = adapter.current_tag();
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: tag.view(),
-        };
-        let subject = subject(0x4A);
-        let payload = [0x4A, 2];
-        let manifest = encode_payload(&adapter.wire_context, round, subject, &payload)
-            .expect("encode producer-retirement payload")
-            .manifest()
-            .clone();
-        adapter
-            .defer_body_pipeline_stage_for_test(
-                tag,
-                &manifest,
-                DeferredBodyPipelineStageForTest::BodyStored,
-            )
-            .expect("stage exact local parent");
-        let (admission_ordinal, candidate) = {
-            let input = adapter
-                .deferred_completions
-                .back()
-                .expect("deferred local parent");
-            (
-                input.admission_ordinal,
-                adapter
-                    .serviced_candidate(
-                        &input.event,
-                        input.priority,
-                        input.completion_evidence.as_ref(),
-                        input.authenticated_wire_identity.as_deref(),
-                    )
-                    .expect("body-store completion has a serviced identity"),
-            )
-        };
-        adapter
-            .bind_selected_producer_lifecycle(
-                Hash::new(b"retired busy local parent"),
-                admission_ordinal,
-            )
-            .expect("bind exact lifecycle");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve before adapter ownership")
-            .expect("local durable parent reserves");
-        let address = reservation.address;
-        adapter
-            .deferred_producer_continuations
-            .insert(admission_ordinal, reservation);
-
-        adapter
-            .retire_deferred_body_pipeline_completions(tag, round, subject)
-            .expect("persist exact local-parent retirement before queue release");
-
-        assert!(adapter.deferred_completions.is_empty());
-        assert!(
-            !adapter
-                .deferred_producer_continuations
-                .contains_key(&admission_ordinal)
-        );
-        assert!(
-            !adapter.producer_continuations.contains_key(&address),
-            "goal-reaching retirement cannot manufacture successor acknowledgement"
-        );
-    }
-
-    #[test]
-    fn failed_busy_parent_retirement_retains_queue_and_durable_owner() {
-        let directory = TempDir::new().expect("temporary deferred-retirement directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let tag = adapter.current_tag();
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: tag.view(),
-        };
-        let subject = subject(0x4B);
-        let manifest = encode_payload(&adapter.wire_context, round, subject, &[0x4B, 2])
-            .expect("encode deferred-retirement payload")
-            .manifest()
-            .clone();
-        adapter
-            .defer_body_pipeline_stage_for_test(
-                tag,
-                &manifest,
-                DeferredBodyPipelineStageForTest::BodyStored,
-            )
-            .expect("stage exact deferred producer");
-        let (admission_ordinal, candidate) = {
-            let input = adapter
-                .deferred_completions
-                .back()
-                .expect("deferred producer input");
-            (
-                input.admission_ordinal,
-                adapter
-                    .serviced_candidate(
-                        &input.event,
-                        input.priority,
-                        input.completion_evidence.as_ref(),
-                        input.authenticated_wire_identity.as_deref(),
-                    )
-                    .expect("deferred body-store producer identity"),
-            )
-        };
-        adapter
-            .bind_selected_producer_lifecycle(
-                Hash::new(b"failed deferred producer retirement"),
-                admission_ordinal,
-            )
-            .expect("bind exact deferred lifecycle");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve deferred producer")
-            .expect("deferred producer has one durable reservation");
-        let address = reservation.address;
-        adapter
-            .deferred_producer_continuations
-            .insert(admission_ordinal, reservation);
-
-        let path = adapter
-            .serviced_candidate_store_path_for_test()
-            .to_path_buf();
-        let snapshot = std::fs::read(&path).expect("read producer snapshot before sabotage");
-        std::fs::remove_file(&path).expect("remove producer snapshot");
-        std::fs::create_dir(&path).expect("replace producer snapshot with a directory");
-        assert!(matches!(
-            adapter.retire_deferred_body_pipeline_completions(tag, round, subject),
-            Err(AdapterError::ServicedCandidateStore(_))
-        ));
-        assert!(adapter.fail_closed);
-        assert_eq!(adapter.deferred_completions.len(), 1);
-        assert!(
-            adapter
-                .deferred_producer_continuations
-                .contains_key(&admission_ordinal)
-        );
-        assert_eq!(
-            adapter.producer_continuations.get(&address),
-            adapter.durable_producer_continuations.get(&address),
-            "failed publication restores both producer aliases before returning"
-        );
-
-        std::fs::remove_dir(&path).expect("remove sabotaged producer directory");
-        std::fs::write(&path, snapshot).expect("restore pre-retirement producer snapshot");
-        drop(adapter);
-        let (restarted, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restart after failed deferred retirement");
-        assert!(
-            restarted
-                .restored_dormant_producer_continuations
-                .contains(&address),
-            "failed retirement must reopen the exact producer instead of losing work"
-        );
-    }
-
-    #[test]
-    fn restart_frontier_retains_all_four_stages_of_the_protected_body_pipeline() {
-        let directory = TempDir::new().expect("temporary protected-frontier directory");
-        let expected_addresses;
-        let expected_stage_codes = BTreeSet::from([
-            ServicedCandidateStage::LocalProposalReady as u8,
-            ServicedCandidateStage::BodyAvailable as u8,
-            ServicedCandidateStage::BodyStored as u8,
-            ServicedCandidateStage::ValidationCompleted as u8,
-        ]);
-        let protected_target;
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let tag = adapter.current_tag();
-            let round = wire::ConsensusRound {
-                context_id: adapter.wire_context.id(),
-                height: adapter.wire_context.height,
-                view: tag.view(),
-            };
-            let body_subject = subject(0x4C);
-            let manifest = encode_payload(&adapter.wire_context, round, body_subject, &[0x4C, 2])
-                .expect("encode protected producer payload")
-                .manifest()
-                .clone();
-            let mut addresses = BTreeSet::new();
-            for (stage, lifecycle_marker, lifecycle_ordinal) in [
-                (
-                    DeferredBodyPipelineStageForTest::LocalProposalReady,
-                    0x40,
-                    41,
-                ),
-                (DeferredBodyPipelineStageForTest::BodyAvailable, 0x41, 42),
-                (DeferredBodyPipelineStageForTest::BodyStored, 0x42, 43),
-                (
-                    DeferredBodyPipelineStageForTest::ValidationSucceeded,
-                    0x43,
-                    44,
-                ),
-            ] {
-                adapter
-                    .defer_body_pipeline_stage_for_test(tag, &manifest, stage)
-                    .expect("stage protected body producer");
-                let (deferred_ordinal, candidate) = {
-                    let input = adapter
-                        .deferred_completions
-                        .back()
-                        .expect("protected producer input");
-                    (
-                        input.admission_ordinal,
-                        adapter
-                            .serviced_candidate(
-                                &input.event,
-                                input.priority,
-                                input.completion_evidence.as_ref(),
-                                input.authenticated_wire_identity.as_deref(),
-                            )
-                            .expect("protected body stage has a producer identity"),
-                    )
-                };
-                adapter
-                    .bind_selected_producer_lifecycle(
-                        Hash::new([0x4C, lifecycle_marker]),
-                        lifecycle_ordinal,
-                    )
-                    .expect("bind one protected producer lifecycle");
-                let reservation = adapter
-                    .reserve_selected_producer_continuation(Some(candidate))
-                    .expect("persist protected producer stage")
-                    .expect("protected body stage reserves one address");
-                assert!(addresses.insert(reservation.address));
-                assert!(
-                    adapter
-                        .deferred_producer_continuations
-                        .insert(deferred_ordinal, reservation)
-                        .is_none()
-                );
-                adapter.clear_selected_producer_lifecycle();
-            }
-            assert_eq!(addresses.len(), expected_stage_codes.len());
-
-            let (_, validated) = validated_receipts_for_manifest(&adapter.wire_context, &manifest);
-            let mut keys = (1_u8..=4)
-                .map(|seed| {
-                    KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                        .expect("deterministic BLS-normal key")
-                })
-                .collect::<Vec<_>>();
-            keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-            let mut prepare = wire::QuorumCertificate {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: body_subject,
-                execution_commitment: validated.execution_commitment(),
-                signers: vec![1, 2, 3],
-                aggregate_signature: Vec::new(),
-            };
-            authenticate_qc(&mut prepare, &keys);
-            let timeout_signers = vec![1, 2, 3];
-            let timeout_preimage = wire::TimeoutVote {
-                round,
-                highest_prepare_qc: Some(prepare.clone()),
-                signer: timeout_signers[0],
-                signature: Vec::new(),
-            }
-            .signature_preimage();
-            let timeout_shares = timeout_signers
-                .iter()
-                .map(|signer| {
-                    Signature::new(
-                        keys[usize::try_from(*signer).expect("small fixture signer")].private_key(),
-                        &timeout_preimage,
-                    )
-                    .payload()
-                    .to_vec()
-                })
-                .collect::<Vec<_>>();
-            let timeout_signature = iroha_crypto::bls_normal_aggregate_signatures(
-                &timeout_shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-            )
-            .expect("aggregate protected frontier timeout votes");
-            let timeout = wire::TimeoutCertificate {
-                round,
-                groups: vec![wire::TimeoutVoteGroup {
-                    highest_prepare_qc: Some(prepare),
-                    signers: timeout_signers,
-                    aggregate_signature: timeout_signature,
-                }],
-            };
-            adapter
-                .receive_verified(wire::ConsensusMessageV2::new(
-                    wire::ConsensusMessageV2Payload::TimeoutCertificate(timeout),
-                ))
-                .expect("durably install the protected lock and successor view");
-            assert_eq!(adapter.current_tag().view(), tag.view() + 1);
-            let locked = adapter
-                .reducer
-                .durable_state()
-                .locked()
-                .expect("TC installs its highest PrepareQC as the durable lock");
-            protected_target = *locked.subject().as_bytes();
-            assert_eq!(locked.proposal_round().view(), tag.view());
-            expected_addresses = addresses;
-        }
-
-        let (restarted, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen the protected four-stage producer frontier");
-        assert_eq!(restarted.current_tag().view(), 1);
-        assert_eq!(
-            restarted.restored_dormant_producer_continuations, expected_addresses,
-            "restart must retain every and only protected body-pipeline stage"
-        );
-        assert_eq!(
-            restarted
-                .producer_continuations
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            expected_addresses
-        );
-        assert_eq!(
-            restarted
-                .durable_producer_continuations
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            expected_addresses
-        );
-        let restored_stage_codes = restarted
-            .producer_continuations
-            .values()
-            .map(|record| {
-                assert_eq!(record.status(), ProducerContinuationStatus::Reserved);
-                assert_eq!(record.identity().candidate().source_view(), 0);
-                assert_eq!(
-                    record.identity().candidate().target(),
-                    Some(protected_target)
-                );
-                record.identity().stage()
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(restored_stage_codes, expected_stage_codes);
-        assert_eq!(
-            restarted
-                .dormant_local_fifo_reservations()
-                .expect("project protected Local stages into FIFO reservations")
-                .len(),
-            3,
-            "BodyAvailable remains fetch-backed while the other three protected stages retain local FIFO slots"
-        );
-        assert!(!restarted.fail_closed);
-    }
-
-    #[test]
-    fn restart_frontier_rejects_reserved_producer_beyond_the_durable_view() {
-        let directory = TempDir::new().expect("temporary future-producer directory");
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let current = adapter.current_tag();
-            let future = reducer::EventTag::new(
-                current.height(),
-                current.view() + 1,
-                reducer::Generation::new(current.generation().get() + 1),
-            );
-            let event = reducer::Event::TimeoutElapsed { tag: future };
-            let candidate = adapter
-                .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-                .expect("future timeout has a producer identity");
-            assert_eq!(candidate.0.source_view(), current.view() + 1);
-            adapter
-                .bind_selected_producer_lifecycle(
-                    Hash::new(b"future producer beyond durable view"),
-                    51,
-                )
-                .expect("bind future producer fixture");
-            let reservation = adapter
-                .reserve_selected_producer_continuation(Some(candidate))
-                .expect("persist future producer fixture")
-                .expect("future producer reserves one address");
-            assert_eq!(
-                adapter.producer_continuations[&reservation.address].status(),
-                ProducerContinuationStatus::Reserved
-            );
-            assert_eq!(adapter.current_tag(), current);
-        }
-
-        assert!(matches!(
-            SumeragiV2Adapter::open_with_aggregator(
-                directory.path().join("safety.wal"),
-                verified_genesis(context()),
-                Some(0),
-                reducer::Generation::new(2),
-                [0x11; 32],
-                fingerprints(),
-                Box::new(TestAggregator),
-                deferred_admission_ordinals(),
-            ),
-            Err(AdapterError::ServicedCandidateStore(reason))
-                if reason.contains("originated beyond the replayed durable view")
-        ));
-    }
-
-    #[test]
-    fn strict_view_advance_retains_live_producer_admission_until_owner_release() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let tag = adapter.current_tag();
-        let event = reducer::Event::TimeoutElapsed { tag };
-        let candidate = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        let causal_key = Hash::new(b"live producer across strict view advance");
-        adapter
-            .bind_selected_producer_lifecycle(causal_key.clone(), 1)
-            .expect("bind live producer owner");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve live producer")
-            .expect("tracked timeout reserves");
-        let address = reservation.address;
-        adapter.clear_selected_producer_lifecycle();
-
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: tag.view(),
-        };
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS-normal key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let timeout_signers = vec![0, 1, 2];
-        let timeout_preimage = wire::TimeoutVote {
-            round,
-            highest_prepare_qc: None,
-            signer: timeout_signers[0],
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let timeout_shares = timeout_signers
-            .iter()
-            .map(|signer| {
-                Signature::new(
-                    keys[usize::try_from(*signer).expect("small fixture signer")].private_key(),
-                    &timeout_preimage,
-                )
-                .payload()
-                .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let timeout_signature = iroha_crypto::bls_normal_aggregate_signatures(
-            &timeout_shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )
-        .expect("aggregate strict-view timeout votes");
-        let timeout = wire::TimeoutCertificate {
-            round,
-            groups: vec![wire::TimeoutVoteGroup {
-                highest_prepare_qc: None,
-                signers: timeout_signers,
-                aggregate_signature: timeout_signature,
-            }],
-        };
-        adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(timeout),
-            ))
-            .expect("install timeout certificate and advance the view");
-        assert_eq!(adapter.current_tag().view(), tag.view() + 1);
-        assert_eq!(
-            adapter.durable_producer_continuations.get(&address),
-            adapter.producer_continuations.get(&address),
-            "strict-view reclamation must not split a still-live producer from its durable admission"
-        );
-
-        adapter
-            .bind_selected_producer_lifecycle(causal_key, 1)
-            .expect("rebind exact live retry");
-        let retry = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("exact live retry remains admissible")
-            .expect("exact live retry retains its reservation");
-        assert_eq!(retry.address, address);
-        assert_eq!(retry.change, ProducerReservationChange::Unchanged);
-        assert!(!adapter.fail_closed);
-
-        drop(retry);
-        drop(adapter);
-        let (restarted, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen after the WAL won before volatile owner cleanup");
-        assert!(
-            !restarted.producer_continuations.contains_key(&address)
-                && !restarted
-                    .durable_producer_continuations
-                    .contains_key(&address)
-                && !restarted
-                    .restored_dormant_producer_continuations
-                    .contains(&address),
-            "restart must persistently prune an obsolete old-view Reserved producer"
-        );
-        drop(restarted);
-        let (restarted_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(3),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("reopen after persisted restored-frontier pruning");
-        assert!(
-            !restarted_again
-                .producer_continuations
-                .contains_key(&address)
-        );
-    }
-
-    #[test]
-    fn strict_view_advance_reclaims_process_terminal_before_retagged_retry() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let tag = adapter.current_tag();
-        let event = reducer::Event::TimeoutElapsed { tag };
-        let candidate = adapter
-            .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-            .expect("timeout has a producer stage");
-        let causal_key = Hash::new(b"process terminal before retagged retry");
-        adapter
-            .bind_selected_producer_lifecycle(causal_key.clone(), 1)
-            .expect("bind original producer owner");
-        let reservation = adapter
-            .reserve_selected_producer_continuation(Some(candidate))
-            .expect("reserve original producer")
-            .expect("tracked timeout reserves");
-        let handoff = adapter
-            .record_serviced_candidate(Some(candidate), false, false, Some(reservation))
-            .expect("record original producer service")
-            .expect("original service returns a handoff");
-        let address = handoff.identity().address();
-        adapter
-            .acknowledge_producer_handoff(
-                handoff,
-                ProducerContinuationHandoffEvidence::ConcreteSuccessor,
-            )
-            .expect("acknowledge volatile successor");
-        adapter.clear_selected_producer_lifecycle();
-        assert_eq!(
-            adapter.producer_continuations[&address].status(),
-            ProducerContinuationStatus::Terminal
-        );
-        assert!(
-            !adapter
-                .durable_producer_continuations
-                .contains_key(&address)
-        );
-        assert!(adapter.serviced_candidates.contains_key(&candidate.0));
-
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: tag.view(),
-        };
-        let timeout = wire::TimeoutCertificate {
-            round,
-            groups: vec![wire::TimeoutVoteGroup {
-                highest_prepare_qc: None,
-                signers: vec![0, 1, 2],
-                aggregate_signature: vec![0xA6; 96],
-            }],
-        };
-        adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(timeout),
-            ))
-            .expect("install timeout certificate and advance the view");
-        assert_eq!(adapter.current_tag().view(), tag.view() + 1);
-        assert!(!adapter.serviced_candidates.contains_key(&candidate.0));
-        assert!(
-            !adapter.producer_continuations.contains_key(&address),
-            "the strict episode exit must reclaim its process-only terminal"
-        );
-
-        let retagged_candidate = (candidate.0, adapter.current_tag().view(), candidate.2);
-        adapter
-            .bind_selected_producer_lifecycle(causal_key, 1)
-            .expect("rebind the exact deferred owner");
-        let retry = adapter
-            .reserve_selected_producer_continuation(Some(retagged_candidate))
-            .expect("retagged exact retry does not collide with a stale terminal")
-            .expect("retagged exact retry reserves");
-        assert_eq!(retry.change, ProducerReservationChange::Inserted);
-        assert!(!adapter.fail_closed);
-    }
-
-    #[test]
-    fn terminal_producer_tombstone_survives_restart_blocks_aba_and_advances_shared_source() {
-        let directory = TempDir::new().expect("temporary directory");
-        let causal_key = Hash::new(b"terminal producer parent");
-        let address;
-        let terminal;
-        {
-            let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-            assert!(startup.is_empty());
-            let event = reducer::Event::TimeoutElapsed {
-                tag: adapter.current_tag(),
-            };
-            let candidate = adapter
-                .serviced_candidate(&event, DeferredPriority::Completion, None, None)
-                .expect("timeout has a producer stage");
-            adapter
-                .bind_selected_producer_lifecycle(causal_key.clone(), 41)
-                .expect("bind selected source");
-            address = adapter
-                .reserve_selected_producer_continuation(Some(candidate))
-                .expect("reserve producer")
-                .expect("tracked candidate reserves an address")
-                .address;
-            adapter
-                .terminalize_producer_continuation(Some(address))
-                .expect("terminalize after source retirement");
-            terminal = adapter.producer_continuations[&address].clone();
-            adapter
-                .durable_producer_continuations
-                .insert(address, terminal.clone());
-            let terminal_candidate = terminal.identity().candidate();
-            adapter
-                .durable_serviced_candidates
-                .insert(terminal_candidate, terminal_candidate.source_view());
-            adapter
-                .serviced_candidate_store
-                .persist_with_producer_continuations(
-                    &adapter.durable_serviced_candidates,
-                    &adapter.durable_producer_continuations,
-                    adapter.serviced_candidates_decision_reclaimed,
-                )
-                .expect("publish terminal high-watermark");
-        }
-
-        let (mut restarted, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("safety.wal"),
-            verified_genesis(context()),
-            Some(0),
-            reducer::Generation::new(2),
-            [0x11; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restore terminal producer high-watermark");
-        assert!(startup.is_empty());
-        assert_eq!(restarted.producer_continuations[&address], terminal);
-        let restored_high_watermark = restarted
-            .restored_producer_continuation_ordinal_high_watermark()
-            .expect("restored producer tombstone carries an ordinal");
-        assert_eq!(restored_high_watermark, 41);
-        let serve_high_watermark = 7;
-        assert!(restored_high_watermark > serve_high_watermark);
-        let lifecycle_ordinals =
-            super::super::v2_runtime::RuntimeLifecycleOrdinalSource::after_high_watermark(
-                serve_high_watermark,
-            );
-        lifecycle_ordinals
-            .advance_past(restored_high_watermark)
-            .expect("fold producer high-watermark into actor source");
-        let first_runtime_owner = lifecycle_ordinals
-            .reserve_one()
-            .expect("mint first post-restart runtime owner");
-        let first_serve_owner = lifecycle_ordinals
-            .reserve_one()
-            .expect("mint first post-restart Serve owner");
-        assert_eq!(first_runtime_owner, restored_high_watermark + 1);
-        assert!(first_serve_owner > first_runtime_owner);
-        assert!(
-            restarted
-                .serviced_candidate_store
-                .reserve_producer_continuation(
-                    &mut restarted.producer_continuations,
-                    ProducerContinuationRecord::new(
-                        terminal.identity(),
-                        ProducerContinuationStatus::Reserved,
-                        Vec::new(),
-                    )
-                    .expect("construct stale ABA retry"),
-                )
-                .is_err(),
-            "a drained logical stage cannot resurrect through its old identity"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn serviced_candidate_reclaim_failure_fail_stops_then_replay_reclaims() {
-        let directory = TempDir::new().expect("temporary directory");
-        let context = context();
-        let snapshot_path;
-        let stale_snapshot;
-        let marker = 0x42;
-        {
-            let (mut adapter, startup) =
-                open_test_as_leader(&directory).expect("open leader adapter");
-            assert!(startup.is_empty());
-            durably_retire_unowned_body_event(&mut adapter, marker);
-            let pre_decision_timeout = reducer::Event::TimeoutElapsed {
-                tag: adapter.current_tag(),
-            };
-            let pre_decision_producer = adapter
-                .serviced_candidate(
-                    &pre_decision_timeout,
-                    DeferredPriority::Completion,
-                    None,
-                    None,
-                )
-                .expect("timeout has a producer identity");
-            adapter
-                .bind_selected_producer_lifecycle(Hash::new(b"pre-Decision producer tombstone"), 1)
-                .expect("bind pre-Decision producer");
-            let pre_decision_reservation = adapter
-                .reserve_selected_producer_continuation(Some(pre_decision_producer))
-                .expect("reserve pre-Decision producer")
-                .expect("tracked timeout reserves");
-            let handoff = adapter
-                .record_serviced_candidate(
-                    Some(pre_decision_producer),
-                    true,
-                    true,
-                    Some(pre_decision_reservation),
-                )
-                .expect("stage paired pre-Decision producer tombstone")
-                .expect("pre-Decision producer has a runtime handoff");
-            adapter
-                .acknowledge_producer_handoff(
-                    handoff,
-                    ProducerContinuationHandoffEvidence::DurableTerminal,
-                )
-                .expect("publish paired pre-Decision producer tombstone");
-            adapter.clear_selected_producer_lifecycle();
-            assert!(!adapter.producer_continuations.is_empty());
-            assert!(!adapter.durable_producer_continuations.is_empty());
-            assert!(adapter.serviced_candidate_count_for_test() > 0);
-            snapshot_path = adapter
-                .serviced_candidate_store_path_for_test()
-                .to_path_buf();
-            stale_snapshot =
-                std::fs::read(&snapshot_path).expect("retain the pre-Decision snapshot");
-
-            let decided_subject = subject(0x43);
-            let leader = adapter.wire_context.leader(0);
-            let proposal = proposal(&adapter.wire_context, leader, decided_subject);
-            let wire::ConsensusMessageV2Payload::Proposal(proposal) = proposal.payload else {
-                unreachable!("proposal helper returns a proposal")
-            };
-            let manifest = proposal.manifest;
-            let (_, validated) = validated_receipts_for_manifest(&adapter.wire_context, &manifest);
-            let decision = wire::QuorumCertificate {
-                round: manifest.round,
-                proposal_round: manifest.round,
-                phase: wire::GlobalPhase::Commit,
-                subject: decided_subject,
-                execution_commitment: validated.execution_commitment(),
-                signers: vec![0, 1, 2],
-                aggregate_signature: vec![0x43; 96],
-            };
-
-            std::fs::remove_file(&snapshot_path).expect("remove the published snapshot");
-            std::fs::create_dir(&snapshot_path)
-                .expect("replace the reclaim target with a directory");
-            let wal_records_before = adapter.wal.recovered_records().len();
-            assert!(matches!(
-                adapter.receive_authenticated(AuthenticatedConsensusMessage::for_test(
-                    wire::ConsensusMessageV2::new(
-                        wire::ConsensusMessageV2Payload::QuorumCertificate(decision),
-                    ),
-                )),
-                Err(AdapterError::ServicedCandidateStore(_))
-            ));
-            assert!(adapter.fail_closed);
-            assert!(
-                adapter.wal.recovered_records().len() > wal_records_before,
-                "the safety WAL advances before adjacent tombstone reclamation"
-            );
-            assert!(
-                adapter.reducer.durable_state().decision().is_some(),
-                "the failed adjacent snapshot publication cannot roll back the durable Decision"
-            );
-        }
-
-        std::fs::remove_dir(&snapshot_path).expect("remove the injected reclaim obstacle");
-        std::fs::write(&snapshot_path, &stale_snapshot)
-            .expect("restore the last durable pre-Decision snapshot");
-        let leader = context.leader(0);
-        let (restarted, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("leader-safety.wal"),
-            verified_genesis(context.clone()),
-            Some(leader),
-            reducer::Generation::new(2),
-            [0x22; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("replay the durable Decision and reclaim the stale snapshot");
-        assert!(restarted.reducer.durable_state().decision().is_some());
-        assert!(restarted.serviced_candidates_decision_reclaimed);
-        assert_eq!(restarted.serviced_candidate_count_for_test(), 0);
-        assert!(restarted.producer_continuations.is_empty());
-        assert!(restarted.durable_producer_continuations.is_empty());
-        assert_ne!(
-            std::fs::read(&snapshot_path).expect("read replay-reclaimed snapshot"),
-            stale_snapshot,
-            "replay must durably replace the stale pre-Decision snapshot"
-        );
-        drop(restarted);
-
-        let (mut replayed_again, _startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("leader-safety.wal"),
-            verified_genesis(context),
-            Some(leader),
-            reducer::Generation::new(3),
-            [0x22; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("restore the replay-reclaimed snapshot on a second restart");
-        assert!(replayed_again.reducer.durable_state().decision().is_some());
-        assert!(replayed_again.serviced_candidates_decision_reclaimed);
-        assert_eq!(replayed_again.serviced_candidate_count_for_test(), 0);
-        assert!(replayed_again.producer_continuations.is_empty());
-        assert!(replayed_again.durable_producer_continuations.is_empty());
-        let decision_subject = replayed_again
-            .reducer
-            .durable_state()
-            .decision()
-            .expect("replayed Decision exists")
-            .subject();
-        let completion = reducer::Event::ApplicationCompleted {
-            tag: replayed_again.current_tag(),
-            subject: decision_subject,
-        };
-        let completion_candidate = replayed_again
-            .serviced_candidate(&completion, DeferredPriority::Completion, None, None)
-            .expect("application completion has a service identity");
-        replayed_again
-            .bind_selected_producer_lifecycle(Hash::new(b"post-Decision completion"), 1)
-            .expect("bind post-Decision completion");
-        let completion_reservation = replayed_again
-            .reserve_selected_producer_continuation(Some(completion_candidate))
-            .expect("suppress post-Decision producer reservation");
-        assert!(completion_reservation.is_none());
-        assert!(replayed_again.durable_producer_continuations.is_empty());
-        assert!(replayed_again.producer_continuations.is_empty());
-        replayed_again.clear_selected_producer_lifecycle();
-        let post_replay = unowned_body_event(&replayed_again, marker);
-        replayed_again
-            .step(post_replay)
-            .expect("post-Decision candidate handling remains fail-safe");
-        assert_eq!(
-            replayed_again.serviced_candidate_count_for_test(),
-            0,
-            "replay reclamation prevents the old candidate epoch from resurrecting"
-        );
-    }
-
-    #[test]
-    fn serviced_candidate_snapshot_is_bound_to_the_local_validator_owner() {
-        let directory = TempDir::new().expect("temporary directory");
-        let context = context();
-        let owner_a_wal = directory.path().join("owner-a.wal");
-        let owner_a_snapshot;
-        {
-            let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-                &owner_a_wal,
-                verified_genesis(context.clone()),
-                Some(0),
-                reducer::Generation::new(1),
-                [0xA1; 32],
-                fingerprints(),
-                Box::new(TestAggregator),
-                deferred_admission_ordinals(),
-            )
-            .expect("open owner-A adapter");
-            assert!(startup.is_empty());
-            durably_retire_unowned_body_event(&mut adapter, 0xA1);
-            owner_a_snapshot = adapter
-                .serviced_candidate_store_path_for_test()
-                .to_path_buf();
-        }
-
-        let owner_b_wal = directory.path().join("owner-b.wal");
-        let owner_b_snapshot = directory.path().join("owner-b.wal.serviced-candidates");
-        std::fs::copy(&owner_a_snapshot, &owner_b_snapshot)
-            .expect("transplant owner-A sidecar onto owner-B path");
-        let mut owner_b_fingerprints = fingerprints();
-        owner_b_fingerprints.node = Hash::new(b"owner-b node");
-        assert!(matches!(
-            SumeragiV2Adapter::open_with_aggregator(
-                owner_b_wal,
-                verified_genesis(context),
-                Some(1),
-                reducer::Generation::new(1),
-                [0xB2; 32],
-                owner_b_fingerprints,
-                Box::new(TestAggregator),
-                deferred_admission_ordinals(),
-            ),
-            Err(AdapterError::ServicedCandidateStore(_))
-        ));
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn aggregate_carrier_and_priority_variants_coalesce_to_one_semantic_candidate() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let tag = adapter.current_tag();
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: 0,
-        };
-        let signer_subsets = [
-            vec![0, 1, 2],
-            vec![0, 1, 3],
-            vec![0, 2, 3],
-            vec![1, 2, 3],
-            vec![0, 1, 2, 3],
-        ];
-        let marker_count = adapter.serviced_candidate_count_for_test();
-        let mut qc_key = None;
-        for (variant, signers) in signer_subsets.iter().enumerate() {
-            let marker = u8::try_from(variant).expect("small carrier variant");
-            let certificate = wire::QuorumCertificate {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: subject(0xC1),
-                execution_commitment: execution_commitment(0xC1),
-                signers: signers.clone(),
-                aggregate_signature: vec![0xC0 | marker; 96],
-            };
-            let carrier = wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::QuorumCertificate(certificate.clone()),
-            )
-            .encode();
-            let certificate = adapter
-                .registry
-                .qc_to_core(&certificate, &adapter.wire_context)
-                .expect("convert valid same-reference QC carrier");
-            let candidate = adapter
-                .serviced_candidate(
-                    &reducer::Event::QuorumCertificateReceived { tag, certificate },
-                    if variant % 2 == 0 {
-                        DeferredPriority::Normal
-                    } else {
-                        DeferredPriority::Progress
-                    },
-                    None,
-                    Some(&carrier),
-                )
-                .expect("QC has a service identity");
-            assert_eq!(
-                candidate.0.class(),
-                ROUTE_NEUTRAL_SERVICED_CANDIDATE_CLASS,
-                "scheduler priority is excluded from the logical key"
-            );
-            match qc_key {
-                Some(expected) => assert_eq!(
-                    candidate.0, expected,
-                    "valid quorum subset and aggregate replacement is not a new QC owner"
-                ),
-                None => qc_key = Some(candidate.0),
-            }
-            adapter
-                .record_serviced_candidate(Some(candidate), false, false, None)
-                .expect("coalesce QC carrier variant");
-        }
-        assert_eq!(
-            adapter.serviced_candidate_count_for_test(),
-            marker_count + 1,
-            "all valid QC carrier variants share one transient identity"
-        );
-
-        let mut tc_key = None;
-        for (variant, signers) in signer_subsets.iter().enumerate() {
-            let marker = u8::try_from(variant).expect("small carrier variant");
-            let certificate = wire::TimeoutCertificate {
-                round,
-                groups: vec![wire::TimeoutVoteGroup {
-                    highest_prepare_qc: None,
-                    signers: signers.clone(),
-                    aggregate_signature: vec![0xD0 | marker; 96],
-                }],
-            };
-            let carrier = wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(certificate.clone()),
-            )
-            .encode();
-            let certificate = adapter
-                .registry
-                .tc_to_core(&certificate, &adapter.wire_context)
-                .expect("convert valid same-reference TC carrier");
-            let candidate = adapter
-                .serviced_candidate(
-                    &reducer::Event::TimeoutCertificateReceived { tag, certificate },
-                    if variant % 2 == 0 {
-                        DeferredPriority::Normal
-                    } else {
-                        DeferredPriority::Progress
-                    },
-                    None,
-                    Some(&carrier),
-                )
-                .expect("TC has a service identity");
-            match tc_key {
-                Some(expected) => assert_eq!(
-                    candidate.0, expected,
-                    "valid timeout quorum subset and aggregate replacement is not a new owner"
-                ),
-                None => tc_key = Some(candidate.0),
-            }
-            adapter
-                .record_serviced_candidate(Some(candidate), false, false, None)
-                .expect("coalesce TC carrier variant");
-        }
-        assert_ne!(qc_key, tc_key);
-        assert_eq!(
-            adapter.serviced_candidate_count_for_test(),
-            marker_count + 2
-        );
-
-        let mut timeout_vote_key = None;
-        for (variant, signers) in signer_subsets.iter().enumerate() {
-            let marker = u8::try_from(variant).expect("small carrier variant");
-            let highest_prepare = wire::QuorumCertificate {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: subject(0xC2),
-                execution_commitment: execution_commitment(0xC2),
-                signers: signers.clone(),
-                aggregate_signature: vec![0xE0 | marker; 96],
-            };
-            let vote = wire::TimeoutVote {
-                round,
-                highest_prepare_qc: Some(highest_prepare),
-                signer: 0,
-                signature: vec![0x70 | marker; 96],
-            };
-            let carrier = wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutVote(vote.clone()),
-            )
-            .encode();
-            let vote = adapter
-                .registry
-                .timeout_vote_to_core(&vote, &adapter.wire_context)
-                .expect("convert TimeoutVote with alternate high-QC carrier");
-            let candidate = adapter
-                .serviced_candidate(
-                    &reducer::Event::TimeoutVoteReceived { tag, vote },
-                    if variant % 2 == 0 {
-                        DeferredPriority::Normal
-                    } else {
-                        DeferredPriority::Progress
-                    },
-                    None,
-                    Some(&carrier),
-                )
-                .expect("TimeoutVote has a service identity");
-            match timeout_vote_key {
-                Some(expected) => assert_eq!(
-                    candidate.0, expected,
-                    "nested high-QC signer and signature variants are one TimeoutVote owner"
-                ),
-                None => timeout_vote_key = Some(candidate.0),
-            }
-            adapter
-                .record_serviced_candidate(Some(candidate), false, false, None)
-                .expect("coalesce nested TimeoutVote carrier variant");
-        }
-        assert_eq!(
-            adapter.serviced_candidate_count_for_test(),
-            marker_count + 3
-        );
-
-        let proposal_round = wire::ConsensusRound { view: 1, ..round };
-        let proposal_subject = subject(0xC3);
-        let proposal_payload = [0xC3, 2];
-        let manifest = encode_payload(
-            &adapter.wire_context,
-            proposal_round,
-            proposal_subject,
-            &proposal_payload,
-        )
-        .expect("encode proposal payload")
-        .manifest()
-        .clone();
-        let mut proposal_key = None;
-        for (variant, signers) in signer_subsets.iter().enumerate() {
-            let marker = u8::try_from(variant).expect("small carrier variant");
-            let certificate = wire::TimeoutCertificate {
-                round,
-                groups: vec![wire::TimeoutVoteGroup {
-                    highest_prepare_qc: None,
-                    signers: signers.clone(),
-                    aggregate_signature: vec![0x50 | marker; 96],
-                }],
-            };
-            let proposal = wire::Proposal {
-                round: proposal_round,
-                proposer: adapter.wire_context.leader(proposal_round.view),
-                subject: proposal_subject,
-                manifest: manifest.clone(),
-                justification: wire::ProposalJustification::Timeout(wire::TimeoutJustification {
-                    timeout_certificate: certificate,
-                    highest_prepare_qc: None,
-                }),
-                signature: vec![0x60 | marker; 96],
-            };
-            let carrier = wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Proposal(
-                proposal.clone(),
-            ))
-            .encode();
-            let proposal = adapter
-                .registry
-                .proposal_to_core(&proposal, &adapter.wire_context)
-                .expect("convert proposal with alternate TC carrier");
-            let candidate = adapter
-                .serviced_candidate(
-                    &reducer::Event::ProposalReceived { tag, proposal },
-                    if variant % 2 == 0 {
-                        DeferredPriority::Normal
-                    } else {
-                        DeferredPriority::Progress
-                    },
-                    None,
-                    Some(&carrier),
-                )
-                .expect("proposal has a service identity");
-            match proposal_key {
-                Some(expected) => assert_eq!(
-                    candidate.0, expected,
-                    "nested TC and proposal-signature variants are one proposal owner"
-                ),
-                None => proposal_key = Some(candidate.0),
-            }
-            adapter
-                .record_serviced_candidate(Some(candidate), false, false, None)
-                .expect("coalesce nested proposal carrier variant");
-        }
-        assert_eq!(
-            adapter.serviced_candidate_count_for_test(),
-            marker_count + 4
-        );
-
-        let mut vote_key = None;
-        for variant in 0_u8..5 {
-            let vote = wire::Vote {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: subject(0xC4),
-                execution_commitment: execution_commitment(0xC4),
-                signer: 1,
-                signature: vec![0x20 | variant; 96],
-            };
-            let carrier =
-                wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(vote.clone()))
-                    .encode();
-            let vote = adapter
-                .registry
-                .vote_to_core(&vote, &adapter.wire_context)
-                .expect("convert alternate vote signature carrier");
-            let candidate = adapter
-                .serviced_candidate(
-                    &reducer::Event::VoteReceived { tag, vote },
-                    if variant % 2 == 0 {
-                        DeferredPriority::Normal
-                    } else {
-                        DeferredPriority::Progress
-                    },
-                    None,
-                    Some(&carrier),
-                )
-                .expect("vote has a service identity");
-            match vote_key {
-                Some(expected) => assert_eq!(
-                    candidate.0, expected,
-                    "authenticated signature replacements are one vote owner"
-                ),
-                None => vote_key = Some(candidate.0),
-            }
-            adapter
-                .record_serviced_candidate(Some(candidate), false, false, None)
-                .expect("coalesce vote carrier variant");
-        }
-        assert_eq!(
-            adapter.serviced_candidate_count_for_test(),
-            marker_count + 5
-        );
-    }
-
-    #[test]
-    fn serviced_candidate_capacity_exhaustion_never_evicts_an_old_owner() {
-        let directory = TempDir::new().expect("temporary directory");
-        let geometry = ServicedCandidateCapacityGeometry::new(7, 3);
-        let (mut adapter, startup) = open_test_with_capacity_geometry(&directory, geometry)
-            .expect("open adapter with non-default production geometry");
-        assert!(startup.is_empty());
-        let capacity =
-            serviced_candidate_capacity_with_geometry(adapter.wire_context.roster.len(), geometry);
-        assert_eq!(adapter.serviced_candidate_capacity, capacity);
-        assert_ne!(
-            capacity,
-            serviced_candidate_capacity(adapter.wire_context.roster.len()),
-            "the configured runtime/effect geometry must replace the fixture default"
-        );
-        adapter.serviced_candidates.clear();
-        for index in 0..capacity {
-            let mut evidence = [0_u8; 32];
-            evidence[..8].copy_from_slice(
-                &u64::try_from(index)
-                    .expect("bounded capacity index fits u64")
-                    .to_le_bytes(),
-            );
-            let source_view = u64::try_from(index).expect("bounded source view fits u64");
-            assert_eq!(
-                adapter.serviced_candidates.insert(
-                    ServicedCandidateKey::new(
-                        adapter.wire_context.id(),
-                        adapter.wire_context.height,
-                        adapter.fingerprints.node.into(),
-                        adapter.wire_context.leader(source_view),
-                        source_view,
-                        None,
-                        0,
-                        DeferredPriority::Normal.code(),
-                        u8::MAX,
-                        evidence,
-                    ),
-                    adapter.current_tag().view(),
-                ),
-                None
-            );
-        }
-        let retained = adapter.serviced_candidates.clone();
-        let reducer_before = adapter.reducer.clone();
-        let overflow = unowned_body_event(&adapter, 0x42);
-        assert!(matches!(
-            adapter.step(overflow),
-            Err(AdapterError::ServicedCandidateStore(reason))
-                if reason.contains("capacity")
-        ));
-        assert!(adapter.fail_closed);
-        assert_eq!(
-            adapter.serviced_candidates, retained,
-            "capacity exhaustion cannot evict a prior tombstone"
-        );
-        assert_eq!(
-            adapter.reducer, reducer_before,
-            "capacity must be reserved before the consuming reducer transition"
-        );
-    }
-
-    #[test]
-    fn persistence_macro_step_budgets_have_exact_four_effect_maximum() {
-        let expected = [
-            (
-                PersistenceMacroStepClass::ProposalIntent,
-                PersistenceMacroStepBudget::new(1, 1),
-            ),
-            (
-                PersistenceMacroStepClass::PrepareIntent,
-                PersistenceMacroStepBudget::new(2, 1),
-            ),
-            (
-                PersistenceMacroStepClass::ObservePrepare,
-                PersistenceMacroStepBudget::new(4, 1),
-            ),
-            (
-                PersistenceMacroStepClass::LockAndCommit,
-                PersistenceMacroStepBudget::new(3, 1),
-            ),
-            (
-                PersistenceMacroStepClass::TimeoutIntent,
-                PersistenceMacroStepBudget::new(1, 1),
-            ),
-            (
-                PersistenceMacroStepClass::InstallTimeout,
-                PersistenceMacroStepBudget::new(1, 4),
-            ),
-            (
-                PersistenceMacroStepClass::Decision,
-                PersistenceMacroStepBudget::new(2, 2),
-            ),
-        ];
-        assert_eq!(
-            PersistenceMacroStepClass::ALL,
-            expected.map(|(class, _)| class),
-            "the exhaustive WAL class inventory must remain source ordered"
-        );
-        for (class, budget) in expected {
-            assert_eq!(class.budget(), budget);
-            assert!(budget.initial_effects >= 1);
-            assert!(budget.continuation_effects <= reducer::MAX_EFFECTS_PER_STEP);
-            assert!(budget.flattened_effects() <= MAX_ADAPTER_EFFECTS_PER_MACRO_STEP);
-        }
-        assert_eq!(
-            PersistenceMacroStepClass::ALL
-                .into_iter()
-                .map(|class| class.budget().flattened_effects())
-                .max(),
-            Some(MAX_FLATTENED_PERSISTENCE_EFFECTS_PER_MACRO_STEP)
-        );
-        assert_eq!(
-            PersistenceMacroStepClass::InstallTimeout
-                .budget()
-                .flattened_effects(),
-            MAX_FLATTENED_PERSISTENCE_EFFECTS_PER_MACRO_STEP,
-            "local TC formation is the four-effect persistence witness"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn exact_live_wal_cut_seals_all_six_real_persisted_continuations() {
-        {
-            let directory = TempDir::new().expect("temporary proposal WAL directory");
-            let (mut adapter, startup) =
-                open_test_as_leader(&directory).expect("open leader adapter");
-            assert!(startup.is_empty());
-            let leader = adapter.wire_context.leader(0);
-            let wire::ConsensusMessageV2Payload::Proposal(proposal) =
-                proposal(&adapter.wire_context, leader, subject(0xD1)).payload
-            else {
-                unreachable!("proposal fixture")
-            };
-            let (_, validated) =
-                validated_receipts_for_manifest(&adapter.wire_context, &proposal.manifest);
-            let context = adapter.wire_context.clone();
-            let manifest = adapter
-                .registry
-                .manifest_to_core(&proposal.manifest, &context)
-                .expect("register local proposal manifest");
-            let round = adapter
-                .registry
-                .round_to_core(proposal.round, &context)
-                .expect("convert local proposal round");
-            adapter
-                .registry
-                .register_execution_commitment(
-                    round,
-                    manifest.subject(),
-                    validated.execution_commitment(),
-                )
-                .expect("register local proposal execution result");
-            adapter.active_subject = Some((round, manifest.subject()));
-            let tag = adapter.current_tag();
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::LocalProposalReady { tag, manifest })
-                    .expect("stage real ProposalIntent"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::SignProposal);
-        }
-
-        {
-            let directory = TempDir::new().expect("temporary Prepare WAL directory");
-            let (mut adapter, startup) = open_test(&directory).expect("open Prepare adapter");
-            assert!(startup.is_empty());
-            let (tag, manifest, _durable, validated) =
-                advance_direct_validation_fixture_to_durable(&mut adapter, 0xD2);
-            let round = reducer::Round::new(manifest.round.height, manifest.round.view);
-            let subject = reducer::Subject::new(Hash::new(manifest.subject.encode()).into());
-            adapter
-                .registry
-                .register_execution_commitment(round, subject, validated.execution_commitment())
-                .expect("register Prepare execution result");
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::ValidationCompleted {
-                        tag,
-                        round,
-                        subject,
-                        valid: true,
-                    })
-                    .expect("stage real PrepareIntent"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::SignPrepare);
-        }
-
-        {
-            let directory = TempDir::new().expect("temporary Commit WAL directory");
-            let (mut adapter, startup) = open_test(&directory).expect("open Commit adapter");
-            assert!(startup.is_empty());
-            let (tag, manifest, _durable, validated) =
-                advance_direct_validation_fixture_to_durable(&mut adapter, 0xD3);
-            let prepare = wire::QuorumCertificate {
-                round: manifest.round,
-                proposal_round: manifest.round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: manifest.subject,
-                execution_commitment: validated.execution_commitment(),
-                signers: vec![0, 1, 2],
-                aggregate_signature: vec![0xD3; 96],
-            };
-            let observed = adapter
-                .receive_authenticated(AuthenticatedConsensusMessage::for_test(
-                    wire::ConsensusMessageV2::new(
-                        wire::ConsensusMessageV2Payload::QuorumCertificate(prepare),
-                    ),
-                ))
-                .expect("durably observe exact PrepareQC");
-            assert!(observed.effects().is_empty());
-            let round = reducer::Round::new(manifest.round.height, manifest.round.view);
-            let subject = reducer::Subject::new(Hash::new(manifest.subject.encode()).into());
-            adapter
-                .registry
-                .register_execution_commitment(round, subject, validated.execution_commitment())
-                .expect("register Commit execution result");
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::ValidationCompleted {
-                        tag,
-                        round,
-                        subject,
-                        valid: true,
-                    })
-                    .expect("stage real LockAndCommit"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::SignCommit);
-        }
-
-        {
-            let directory = TempDir::new().expect("temporary timeout WAL directory");
-            let (mut adapter, startup) = open_test(&directory).expect("open timeout adapter");
-            assert!(startup.is_empty());
-            let tag = adapter.current_tag();
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::TimeoutElapsed { tag })
-                    .expect("stage real TimeoutIntent"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::SignTimeout);
-        }
-
-        {
-            let directory = TempDir::new().expect("temporary EnterView WAL directory");
-            let (mut adapter, startup) = open_test(&directory).expect("open EnterView adapter");
-            assert!(startup.is_empty());
-            let round = wire::ConsensusRound {
-                context_id: adapter.wire_context.id(),
-                height: adapter.wire_context.height,
-                view: adapter.current_tag().view(),
-            };
-            let certificate = wire::TimeoutCertificate {
-                round,
-                groups: vec![wire::TimeoutVoteGroup {
-                    highest_prepare_qc: None,
-                    signers: vec![0, 1, 2],
-                    aggregate_signature: vec![0xD4; 96],
-                }],
-            };
-            let context = adapter.wire_context.clone();
-            let certificate = adapter
-                .registry
-                .tc_to_core(&certificate, &context)
-                .expect("convert exact timeout certificate");
-            let tag = adapter.current_tag();
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::TimeoutCertificateReceived { tag, certificate })
-                    .expect("stage real InstallTimeout"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::EnterView);
-        }
-
-        {
-            let directory = TempDir::new().expect("temporary Apply WAL directory");
-            let (mut adapter, startup) = open_test(&directory).expect("open Apply adapter");
-            assert!(startup.is_empty());
-            let (tag, manifest, _durable, validated) =
-                advance_direct_validation_fixture_to_durable(&mut adapter, 0xD5);
-            let sign = adapter
-                .validation_succeeded(tag, manifest.round, manifest.subject, &validated)
-                .expect("durably validate exact Apply body");
-            assert!(matches!(
-                sign.effects(),
-                [AdapterEffect::Sign {
-                    request: SignRequest::Vote(vote),
-                    ..
-                }] if vote.phase == wire::GlobalPhase::Prepare
-            ));
-            let decision = wire::QuorumCertificate {
-                round: manifest.round,
-                proposal_round: manifest.round,
-                phase: wire::GlobalPhase::Commit,
-                subject: manifest.subject,
-                execution_commitment: validated.execution_commitment(),
-                signers: vec![0, 1, 2],
-                aggregate_signature: vec![0xD5; 96],
-            };
-            let context = adapter.wire_context.clone();
-            let certificate = adapter
-                .registry
-                .qc_to_core(&decision, &context)
-                .expect("convert exact CommitQC Decision");
-            let persist = only_pending_persist(
-                adapter
-                    .reducer
-                    .step(reducer::Event::QuorumCertificateReceived { tag, certificate })
-                    .expect("stage real Decision"),
-            );
-            drive_live_wal_fixture(&mut adapter, persist, LiveWalOwnedStage::Apply);
-        }
-    }
-
-    include!("tests/v2_adapter_04_wal_recovery.rs");
-    include!("tests/v2_adapter_04b_lifecycle_startup.rs");
-    include!("tests/v2_adapter_05_direct_lifecycle.rs");
-
-    #[test]
-    fn recovered_wal_sign_status_publication_is_exact_last_and_unwired() {
-        let source = include_str!("v2.rs");
-        let (production, _) = source
-            .split_once("\n#[cfg(test)]\nmod tests {")
-            .expect("locate unconditional production/test boundary");
-        let publication = production
-            .split_once("// RECOVERED_WAL_SIGN_STATUS_PUBLICATION_BEGIN")
-            .expect("recovered Sign publication begins")
-            .1
-            .split_once("// RECOVERED_WAL_SIGN_STATUS_PUBLICATION_END")
-            .expect("recovered Sign publication ends")
-            .0;
-        assert!(
-            publication.contains("#[cfg(test)]"),
-            "the superseded parts-based publication remains test-only"
-        );
-        for required in [
-            "struct PublishedRecoveredWalLifecycleStartup<'registry>",
-            "struct RecoveredWalLifecycleOpenPublicationError<'registry>",
-            "OpenedRecoveredWalSignLifecycleCut<'registry>",
-            "RecoveredWalSignLifecycleOpenError<'registry>",
-            "fn publish_open_result(",
-            "let opened = match opened",
-            "if let Err(error) = adapter.publish_status()",
-            "RecoveredWalLifecycleOpenPublicationFailure::Status",
-            "fn open_coordinator_and_publish(",
-            "installed.open_coordinator_from_verified(",
-            "fn open_coordinator_and_publish_for_test(",
-            "installed.open_coordinator_for_test(",
-        ] {
-            assert!(
-                publication.contains(required),
-                "status-last publication omitted {required}"
-            );
-        }
-        assert_eq!(publication.matches("adapter.publish_status()").count(), 1);
-        let opened = publication
-            .find("let opened = match opened")
-            .expect("inner exact open is classified");
-        let status = publication
-            .find("adapter.publish_status()")
-            .expect("adapter status is published");
-        assert!(opened < status, "status must follow the exact open result");
-        let owner_factory = production
-            .split_once("pub(crate) fn open_production_lifecycle_owner_v1(")
-            .expect("locate the sole production owner factory")
-            .1
-            .split_once("/// Open an empty-marker test body store")
-            .expect("locate the end of the production owner factory")
-            .0;
-        let canonical_factory = owner_factory
-            .split_once("fn open_production_lifecycle_owner_v1_at_authenticated_roots(")
-            .expect("locate the private authenticated-root implementation")
-            .0;
-        let factory_inputs = canonical_factory
-            .find("factory_inputs: RecoveredLifecycleOwnerFactoryInputsV1")
-            .expect("factory consumes the adapter-bound execution/storage seal");
-        assert!(canonical_factory.contains(
-            "mut body_store: super::v2_body_store::V2BodyStore"
-        ));
-        assert!(!canonical_factory.contains(
-            "body_store: super::v2_body_store::RevalidatedV2BodyStore"
-        ));
-        let residual = canonical_factory
-            .find("if !self.effects.is_empty()")
-            .expect("factory rejects residual effects before marker replay");
-        let startup_binding = canonical_factory
-            .find("Arc::ptr_eq(&adapter_owner, &self.factory_owner)")
-            .expect("factory input remains bound to this exact authenticated startup");
-        let context_binding = canonical_factory
-            .find("storage.context_id != context.id()")
-            .expect("factory binds the storage authority to the recovered context");
-        let body_root = canonical_factory
-            .find("body_store.matches_lifecycle_storage_root(")
-            .expect("factory joins the body store to the sealed root and policy");
-        let wal_path = canonical_factory
-            .find("self.adapter.wal.matches_path(&storage.wal_path)")
-            .expect("factory joins the adapter to the recovery-sealed WAL path");
-        let apply_service = canonical_factory
-            .find("let apply_service = super::v2_apply::V2ApplyService::new(")
-            .expect("factory constructs one exact marker/live Apply service");
-        let finality = canonical_factory
-            .find(".recovered_finality_subject(&context)")
-            .expect("factory derives the recovered-finality marker subject");
-        let subject_filter = canonical_factory
-            .find(".retain_recovered_markers_for_subject(subject)")
-            .expect("factory filters markers to recovered finality first");
-        let authority_filter = canonical_factory
-            .find(".retain_recovered_markers_for_authority(validation_authority)")
-            .expect("factory then filters markers to authenticated WAL authority");
-        let replay = canonical_factory
-            .find(".revalidate_recovered_markers(|body|")
-            .expect("factory semantically replays retained markers");
-        let seal = canonical_factory
-            .find("body_store.into_revalidated_startup()")
-            .expect("factory seals only replayed markers");
-        let sealed_parts = canonical_factory
-            .find("let RecoveredLifecycleStorageAuthorityV1 {")
-            .expect("factory opens the storage authority only after validation");
-        let authenticated_roots = canonical_factory
-            .find("self.open_production_lifecycle_owner_v1_at_authenticated_roots(")
-            .expect("factory enters the private implementation after target checks");
-        let kura_binding = canonical_factory
-            .find("owner.with_recovered_kura_binding_and_apply_service(")
-            .expect("factory retains the Kura and replay service in one owner transition");
-        assert!(factory_inputs < residual);
-        assert!(residual < startup_binding);
-        assert!(startup_binding < context_binding);
-        assert!(context_binding < body_root);
-        assert!(body_root < wal_path);
-        assert!(wal_path < apply_service);
-        assert!(apply_service < finality);
-        assert!(finality < subject_filter);
-        assert!(subject_filter < authority_filter);
-        assert!(authority_filter < replay);
-        assert!(replay < seal);
-        assert!(seal < sealed_parts);
-        assert!(sealed_parts < authenticated_roots);
-        assert!(authenticated_roots < kura_binding);
-        for forbidden in [
-            "kura: &Kura",
-            "ledger_root: &std::path::Path",
-            "serve_payload_root: &std::path::Path",
-            "body_root: &std::path::Path",
-            "body_signature_policy:",
-        ] {
-            assert!(
-                !canonical_factory.contains(forbidden),
-                "production owner factory accepts forbidden raw target {forbidden}"
-            );
-        }
-        let control_projection = owner_factory
-            .find("project_recovered_wal_control_sign")
-            .expect("factory projects the sealed control authority");
-        let decision_projection = owner_factory
-            .find("project_recovered_wal_decision_fetch")
-            .expect("factory projects the sealed Decision authority");
-        let decision_body_preflight = owner_factory
-            .find("detach_recovered_decision_apply_body")
-            .expect("factory preflights an opaque same-store Decision body");
-        let body_handoff = owner_factory
-            .find("into_lifecycle_owner_store")
-            .expect("factory consumes the revalidated same-store handoff");
-        let serve_open = owner_factory
-            .find("CertifiedServePayloadStoreV1::open(")
-            .expect("factory opens the Serve store");
-        let owner_open = owner_factory
-            .find(".into_owner(registry, payload_store, body_store)")
-            .expect("factory constructs the recovered owner");
-        assert!(residual < control_projection);
-        assert!(control_projection < body_handoff);
-        assert!(decision_projection < decision_body_preflight);
-        assert!(decision_body_preflight < body_handoff);
-        assert!(body_handoff < serve_open);
-        assert!(serve_open < owner_open);
-        assert!(!owner_factory.contains("publish_recovered_adapter_status"));
-        assert!(!owner_factory.contains("recovery: AuthenticatedLifecycleRecoveryCut"));
-        assert!(
-            owner_factory
-                .contains("ProductionLifecycleOwnerV1::open_recovered_decision_apply_startup")
-        );
-        assert!(
-            !owner_factory.contains("restart-closed Decision Apply publication is not implemented")
-        );
-        assert!(!owner_factory.contains("V2BodyStore::open_with_policy("));
-        assert!(!owner_factory.contains("body_root:"));
-        for forbidden in [
-            "CandidateAdmission",
-            "PendingRuntimeEffectBinding",
-            "RuntimeEffectOwnership",
-            "into_parts",
-            "pub(crate) fn coordinator(",
-            "pub(crate) fn effect(",
-            "pub(crate) fn receipt(",
-        ] {
-            assert!(
-                !publication.contains(forbidden),
-                "status publication exposes forbidden surface {forbidden}"
-            );
-        }
-        for runner_source in [
-            include_str!("v2_runner.rs"),
-            include_str!("v2_worker.rs"),
-            include_str!("v2_effects.rs"),
-        ] {
-            assert!(!runner_source.contains("open_coordinator_and_publish("));
-            assert!(!runner_source.contains("PublishedRecoveredWalLifecycleStartup"));
-        }
-    }
-
-    #[test]
-    fn direct_certified_body_busy_wait_observes_monotone_reducer_fence() {
-        let directory = TempDir::new().expect("temporary direct-fence directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let proposer = adapter.status().expect("status").leader;
-        let subject = subject(0xA2);
-        let fetch = adapter
-            .receive_verified(proposal(&adapter.wire_context, proposer, subject))
-            .expect("accept proposal")
-            .into_effects();
-        let (fetch_tag, manifest) = match fetch.as_slice() {
-            [
-                AdapterEffect::FetchBody {
-                    tag,
-                    manifest: Some(manifest),
-                    ..
-                },
-            ] => (*tag, manifest.clone()),
-            effects => panic!("unexpected proposal effects: {effects:?}"),
-        };
-
-        let timeout_tag = adapter.current_tag();
-        let sign = adapter
-            .timeout_elapsed(timeout_tag)
-            .expect("persist timeout intent")
-            .into_effects();
-        assert!(matches!(
-            sign.as_slice(),
-            [AdapterEffect::Sign {
-                tag,
-                request: SignRequest::TimeoutVote(_),
-            }] if *tag == timeout_tag
-        ));
-        let blocked_generation = adapter.reducer_fence_generation();
-        let DirectCertifiedBodyAvailablePreparation::Blocked(wait) = adapter
-            .prepare_direct_certified_body_available(fetch_tag, &manifest)
-            .expect("classify persistence/signature-fenced body completion")
-        else {
-            panic!("active signature work must return an explicit reducer-fence wait")
-        };
-        assert_eq!(wait.context_id(), manifest.round.context_id);
-        assert_eq!(wait.generation(), blocked_generation);
-        drop(wait);
-
-        adapter
-            .signature_completed(timeout_tag, vec![0xA2; 96])
-            .expect("complete exact timeout signature");
-        assert!(adapter.reducer_fence_generation() > blocked_generation);
-        assert!(matches!(
-            adapter
-                .prepare_direct_certified_body_available(fetch_tag, &manifest)
-                .expect("retry after the observed fence advances"),
-            DirectCertifiedBodyAvailablePreparation::Applied(_)
-        ));
-    }
-
-    #[test]
-    fn reducer_fence_generation_reserves_max_for_coordinator_overflow_detection() {
-        let directory = TempDir::new().expect("temporary reducer-fence-overflow directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        adapter.reducer_fence_generation = u64::MAX - 1;
-
-        assert!(matches!(
-            adapter.timeout_elapsed(adapter.current_tag()),
-            Err(AdapterError::ReducerFenceGenerationExhausted)
-        ));
-        assert_eq!(adapter.reducer_fence_generation, u64::MAX - 1);
-        assert!(adapter.fail_closed);
-    }
-
-    #[test]
-    fn pacemaker_certificate_stays_queued_until_exact_wal_acknowledgement() {
-        use super::super::v2_runtime::{
-            RuntimeQueueConfig, RuntimeSelectedCandidateOwnership, RuntimeSelectedOwnerKind,
-            RuntimeStep, SerializedV2Runtime,
-        };
-
-        let directory = TempDir::new().expect("temporary pending-WAL directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let pending = adapter
-            .reducer
-            .step(reducer::Event::TimeoutElapsed {
-                tag: adapter.current_tag(),
-            })
-            .expect("stage one real TimeoutIntent persistence fence");
-        assert!(matches!(
-            pending.effects(),
-            [reducer::Effect::Persist { .. }]
-        ));
-        assert!(adapter.pacemaker_escape_is_parked());
-        assert!(!adapter.signature_fence_is_active());
-
-        let wire_context = adapter.wire_context.clone();
-        let mut keys = (1_u8..=4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic pending-WAL key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        assert!(
-            keys.iter()
-                .zip(&wire_context.roster)
-                .all(|(key, validator)| key.public_key() == validator.validator.public_key())
-        );
-        let round = wire::ConsensusRound {
-            context_id: wire_context.id(),
-            height: wire_context.height,
-            view: 0,
-        };
-        let signers = vec![0, 1, 2];
-        let preimage = wire::TimeoutVote {
-            round,
-            highest_prepare_qc: None,
-            signer: signers[0],
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let shares = signers
-            .iter()
-            .map(|signer| {
-                Signature::new(
-                    keys[usize::try_from(*signer).expect("small signer index")].private_key(),
-                    &preimage,
-                )
-                .payload()
-                .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let share_refs = shares.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let certificate = wire::ConsensusMessageV2::new(
-            wire::ConsensusMessageV2Payload::TimeoutCertificate(wire::TimeoutCertificate {
-                round,
-                groups: vec![wire::TimeoutVoteGroup {
-                    highest_prepare_qc: None,
-                    signers,
-                    aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&share_refs)
-                        .expect("aggregate pending-WAL timeout certificate"),
-                }],
-            }),
-        );
-
-        let now = Instant::now();
-        let (mut runtime, startup) = SerializedV2Runtime::new(
-            adapter,
-            startup,
-            now,
-            Duration::from_secs(10),
-            RuntimeQueueConfig::new(4, 1, 1),
-        )
-        .expect("construct runtime across the pending persistence cut");
-        assert!(startup.is_empty());
-        runtime
-            .arm_live_clocks(now)
-            .expect("arm runtime while persistence owns dispatch");
-        runtime
-            .enqueue_network(certificate)
-            .expect("admit the authenticated TC behind the WAL fence");
-        assert_eq!(runtime.queued_commands(), 1);
-        assert!(
-            runtime
-                .try_step_pacemaker_escape(now)
-                .expect("parked pacemaker observation remains valid")
-                .is_none(),
-            "certified progress cannot cross an unacknowledged safety write"
-        );
-        assert_eq!(runtime.queued_commands(), 1);
-        assert!(runtime.last_scheduler_ownership().is_none());
-
-        let post_persist = runtime
-            .driver_mut_for_test()
-            .drive_effects(pending.into_effects())
-            .expect("append, fsync, and acknowledge the exact TimeoutIntent");
-        assert!(matches!(
-            post_persist.as_slice(),
-            [AdapterEffect::Sign {
-                request: SignRequest::TimeoutVote(_),
-                ..
-            }]
-        ));
-        runtime
-            .observe_effects_with_test_ownership(now, &post_persist)
-            .expect("retain the signer effect's runtime owner");
-        assert!(!runtime.driver().pacemaker_escape_is_parked());
-        assert!(runtime.driver().signature_fence_is_active());
-
-        let escaped = runtime
-            .try_step_pacemaker_escape(now)
-            .expect("post-ack pacemaker selection remains exact")
-            .expect("the queued TC advances after its WAL predecessor");
-        let RuntimeStep::Advanced(effects) = escaped else {
-            panic!("the post-ack TC unexpectedly idled")
-        };
-        assert!(matches!(
-            effects.as_slice(),
-            [AdapterEffect::EnterView { tag, .. }] if tag.view() == 1
-        ));
-        let evidence = runtime
-            .take_last_scheduler_ownership()
-            .expect("post-ack TC retains one exact scheduler owner");
-        assert_eq!(
-            evidence.selected,
-            RuntimeSelectedOwnerKind::PacemakerProgress
-        );
-        assert!(matches!(
-            evidence.candidate,
-            RuntimeSelectedCandidateOwnership::Exact(_)
-        ));
-        assert_eq!(evidence.validate_exact(), Ok(()));
-        runtime
-            .take_effect_ownership(effects.len())
-            .expect("consume the post-ack EnterView ownership");
-        assert_eq!(runtime.queued_commands(), 0);
-        assert!(!runtime.driver().fail_closed);
-    }
-
-    #[test]
-    fn tc_promoted_lock_requires_same_subject_reproposal_before_commit() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let round = wire::ConsensusRound {
-            context_id: adapter.wire_context.id(),
-            height: adapter.wire_context.height,
-            view: 0,
-        };
-        let subject = subject(0x97);
-        let payload = [0x97, 2];
-        let manifest = encode_payload(&adapter.wire_context, round, subject, &payload)
-            .expect("encode certified-body payload")
-            .manifest()
-            .clone();
-        let (durable, validated) =
-            validated_receipts_for_manifest(&adapter.wire_context, &manifest);
-        let execution_commitment = validated.execution_commitment();
-        let prepare = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment,
-            signers: vec![1, 2, 3],
-            aggregate_signature: vec![0x97; 96],
-        };
-
-        let timeout_tag = adapter.current_tag();
-        let timeout_sign = adapter
-            .timeout_elapsed(timeout_tag)
-            .expect("persist a local timeout without the remote PrepareQC")
-            .into_effects();
-        assert!(matches!(
-            timeout_sign.as_slice(),
-            [AdapterEffect::Sign {
-                tag,
-                request: SignRequest::TimeoutVote(vote),
-            }] if *tag == timeout_tag && vote.highest_prepare_qc.is_none()
-        ));
-        assert_eq!(adapter.wal.recovered_records().len(), 1);
-        adapter
-            .signature_completed(timeout_tag, vec![0xA7; 96])
-            .expect("complete the timeout vote before installing the remote TC");
-
-        let timeout = wire::TimeoutCertificate {
-            round,
-            groups: vec![wire::TimeoutVoteGroup {
-                highest_prepare_qc: Some(prepare.clone()),
-                signers: vec![1, 2, 3],
-                aggregate_signature: vec![0xB7; 96],
-            }],
-        };
-        let installed = adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(timeout),
-            ))
-            .expect("install the TC carrying a PrepareQC missed by this validator")
-            .into_effects();
-        assert_eq!(adapter.wal.recovered_records().len(), 2);
-        assert!(
-            installed
-                .iter()
-                .all(|effect| !matches!(effect, AdapterEffect::Sign { .. })),
-            "the TC cannot expose Commit signing before local body validation"
-        );
-        let fetch_tag = match installed.as_slice() {
-            [
-                AdapterEffect::EnterView {
-                    tag: enter_tag,
-                    protected_lock: Some(protected_lock),
-                    ..
-                },
-                AdapterEffect::FetchBody {
-                    tag,
-                    round: fetched_round,
-                    subject: fetched_subject,
-                    certificate: Some(certificate),
-                    ..
-                },
-            ] if enter_tag == tag
-                && protected_lock == &prepare
-                && *fetched_round == round
-                && *fetched_subject == subject
-                && certificate.as_ref() == prepare.as_ref() =>
-            {
-                *tag
-            }
-            effects => panic!(
-                "TC acknowledgement must expose EnterView before its exact body fetch: {effects:?}"
-            ),
-        };
-
-        assert!(matches!(
-            adapter
-                .body_available(fetch_tag, manifest)
-                .expect("recover the TC-protected body")
-                .effects(),
-            [AdapterEffect::StoreBody {
-                tag,
-                round: stored_round,
-                subject: stored_subject,
-            }] if *tag == fetch_tag
-                && *stored_round == round
-                && *stored_subject == subject
-        ));
-        assert!(matches!(
-            adapter
-                .body_stored(fetch_tag, round, subject, &durable)
-                .expect("store the TC-protected body")
-                .effects(),
-            [AdapterEffect::ValidateBody {
-                tag,
-                round: validated_round,
-                subject: validated_subject,
-            }] if *tag == fetch_tag
-                && *validated_round == round
-                && *validated_subject == subject
-        ));
-        let validation = adapter
-            .validation_succeeded(fetch_tag, round, subject, &validated)
-            .expect("validate the TC-protected body without relabelling its origin")
-            .into_effects();
-        let current_round = wire::ConsensusRound {
-            view: fetch_tag.view(),
-            ..round
-        };
-        assert_eq!(
-            current_round.view,
-            round.view + 1,
-            "the TC installs the successor proposal view"
-        );
-        assert!(
-            validation.is_empty(),
-            "validating an old-round lock cannot mint a split-round Commit vote: {validation:?}"
-        );
-        assert_eq!(
-            adapter.wal.recovered_records().len(),
-            2,
-            "validation must not append LockAndCommit until the immutable body is re-proposed"
-        );
-        assert_eq!(adapter.reducer.durable_state().last_id().get(), 2);
-        let core_current_round = reducer::Round::new(current_round.height, current_round.view);
-        assert_eq!(
-            adapter
-                .reducer
-                .durable_state()
-                .commit_intent(core_current_round),
-            None,
-            "only a new same-round PrepareQC may authorize Commit in the successor view"
-        );
-        let status = adapter.status().expect("protected reproposal status");
-        assert!(status.liveness.outbound_intents.iter().all(|intent| {
-            !matches!(
-                intent.kind,
-                wire::SumeragiV2OutboundIntentKind::CommitVote
-                    | wire::SumeragiV2OutboundIntentKind::CommitQc
-            )
-        }));
-    }
-
-    #[test]
-    fn leader_without_owned_candidate_work_reports_missing_proposal_state() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test_as_leader(&directory).expect("open leader adapter");
-        assert!(startup.is_empty());
-        let status = adapter.status().expect("fresh leader status");
-        let local = adapter
-            .registry
-            .validator_index(
-                adapter
-                    .reducer
-                    .local_validator()
-                    .expect("fixture has a local validator"),
-            )
-            .expect("map local validator");
-        assert_eq!(status.leader, local, "fixture local validator is leader");
-        assert_eq!(
-            status.liveness.work.candidate,
-            wire::SumeragiV2LocalWorkStage::Idle,
-            "leadership alone is not ownership of candidate construction"
-        );
-        assert_eq!(status.phase, wire::SumeragiV2StatusPhase::AwaitingProposal);
-    }
-
-    #[test]
-    fn one_round_and_subject_cannot_change_its_registered_manifest() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, _) = open_test(&directory).expect("open adapter");
-        let proposer = adapter.status().expect("status").leader;
-        let subject = subject(0x3D);
-        let fetch = adapter
-            .receive_verified(proposal(&adapter.wire_context, proposer, subject))
-            .expect("accept proposal")
-            .into_effects();
-        let (tag, manifest) = match fetch.as_slice() {
-            [
-                AdapterEffect::FetchBody {
-                    tag,
-                    manifest: Some(manifest),
-                    ..
-                },
-            ] => (*tag, manifest.clone()),
-            effects => panic!("unexpected proposal effects: {effects:?}"),
-        };
-        adapter
-            .body_available(tag, manifest.clone())
-            .expect("register exact manifest");
-        let alternate_body = b"other";
-        let alternate_chunks =
-            wire::encode_payload_chunks(adapter.wire_context.da_layout, alternate_body)
-                .expect("encode complete canonical alternate-body chunks");
-        // Deliberately bind the complete canonical alternate body to the
-        // original subject so this remains a manifest-conflict negative.
-        let conflicting = wire::PayloadManifest::derive(
-            &adapter.wire_context,
-            manifest.round,
-            manifest.subject,
-            u64::try_from(alternate_body.len()).expect("alternate body length fits u64"),
-            &alternate_chunks,
-        )
-        .expect("structurally valid conflicting manifest");
-
-        assert!(matches!(
-            adapter.body_available(tag, conflicting),
-            Err(AdapterError::ConflictingManifest)
-        ));
-    }
-
-    #[test]
-    fn authenticated_proposal_cannot_conflict_with_registered_canonical_manifest() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, _) = open_test(&directory).expect("open adapter");
-        let context = adapter.wire_context.clone();
-        let proposer = adapter.status().expect("status").leader;
-        let subject = subject(0x3E);
-        let canonical = proposal(&context, proposer, subject);
-        let wire::ConsensusMessageV2Payload::Proposal(canonical_proposal) = &canonical.payload
-        else {
-            panic!("fixture is a proposal")
-        };
-        adapter
-            .registry
-            .manifest_to_core(&canonical_proposal.manifest, &context)
-            .expect("register canonical body manifest before proposal arrival");
-
-        let canonical = AuthenticatedConsensusMessage::for_test(canonical);
-        adapter
-            .ensure_authenticated_manifest_compatible(&canonical)
-            .expect("the exact registered manifest remains admissible");
-
-        let mut conflicting = proposal(&context, proposer, subject);
-        let wire::ConsensusMessageV2Payload::Proposal(conflicting_proposal) =
-            &mut conflicting.payload
-        else {
-            panic!("fixture is a proposal")
-        };
-        let alternate_body = b"other";
-        let alternate_chunks = wire::encode_payload_chunks(context.da_layout, alternate_body)
-            .expect("encode complete canonical alternate-body chunks");
-        // Deliberately bind the complete canonical alternate body to the
-        // original subject so this remains a manifest-conflict negative.
-        conflicting_proposal.manifest = wire::PayloadManifest::derive(
-            &context,
-            conflicting_proposal.round,
-            conflicting_proposal.subject,
-            u64::try_from(alternate_body.len()).expect("alternate body length fits u64"),
-            &alternate_chunks,
-        )
-        .expect("structurally valid alternate manifest");
-        let conflicting = AuthenticatedConsensusMessage::for_test(conflicting);
-        assert!(matches!(
-            adapter.ensure_authenticated_manifest_compatible(&conflicting),
-            Err(AdapterError::ConflictingManifest)
-        ));
-        assert!(!adapter.fail_closed);
-    }
-
-    include!("tests/v2_adapter_01_replay_and_registry.rs");
-    include!("tests/v2_adapter_02_view_and_lock_progress.rs");
-    include!("tests/v2_adapter_03_tc_and_terminal_ingress.rs");
-    #[test]
-    fn full_normal_deferred_lane_cannot_drop_absolute_timeout() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-
-        // Leave the reducer waiting for a Prepare signature, then model a
-        // saturated untrusted deferred lane. The absolute timeout is delivered
-        // while that signature fence is active, exactly where it used to be
-        // classified as normal traffic and silently discarded.
-        let proposer = adapter.status().expect("status").leader;
-        let proposed_subject = subject(0xD2);
-        let fetch = adapter
-            .receive_verified(proposal(&adapter.wire_context, proposer, proposed_subject))
-            .expect("accept proposal")
-            .into_effects();
-        let (tag, manifest) = match fetch.as_slice() {
-            [
-                AdapterEffect::FetchBody {
-                    tag,
-                    manifest: Some(manifest),
-                    ..
-                },
-            ] => (*tag, manifest.clone()),
-            effects => panic!("unexpected proposal effects: {effects:?}"),
-        };
-        let round = manifest.round;
-        adapter
-            .body_available(tag, manifest)
-            .expect("body available");
-        let receipt = durable_body_receipt(&adapter, round, proposed_subject);
-        adapter
-            .body_stored(tag, round, proposed_subject, &receipt)
-            .expect("body stored");
-        let validated = ValidatedBodyReceipt::for_test(receipt);
-        let sign = adapter
-            .validation_succeeded(tag, round, proposed_subject, &validated)
-            .expect("body valid")
-            .into_effects();
-        let sign_tag = match sign.as_slice() {
-            [AdapterEffect::Sign { tag, .. }] => *tag,
-            effects => panic!("unexpected validation effects: {effects:?}"),
-        };
-
-        let normal_vote = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: subject(0xD3),
-            execution_commitment: execution_commitment(0xD3),
-            signer: 1,
-            signature: vec![0xD3],
-        };
-        let deferred_vote = adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(normal_vote.clone()),
-            ))
-            .expect("defer normal authenticated vote");
-        assert_eq!(
-            deferred_vote.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-        );
-        let filler = adapter
-            .deferred_inputs
-            .front()
-            .expect("normal vote is queued")
-            .clone();
-        assert_eq!(filler.priority, DeferredPriority::Normal);
-        let mut saturated_inputs = VecDeque::from([filler.clone()]);
-        for _ in 1..MAX_DEFERRED_INPUTS {
-            let admission_capability = adapter
-                .deferred_admission_ordinals
-                .mint(filler.admission_capability.origin)
-                .expect("each saturated fixture owns a distinct adapter admission");
-            let mut distinct_filler = filler.clone();
-            distinct_filler.admission_ordinal = admission_capability.ordinal;
-            distinct_filler.admission_capability = admission_capability;
-            saturated_inputs.push_back(distinct_filler);
-        }
-        adapter.deferred_inputs = saturated_inputs;
-
-        let mut backpressured_vote = normal_vote;
-        backpressured_vote.signer = 2;
-        backpressured_vote.signature = vec![0xD4];
-        let backpressured_key = IngressSemanticKey::Vote {
-            round,
-            phase: wire::GlobalPhase::Prepare,
-            signer: 2,
-        };
-        let backpressured = adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(backpressured_vote.clone()),
-            ))
-            .expect("apply normal-lane backpressure");
-        assert_eq!(
-            backpressured.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-        );
-        assert!(
-            adapter
-                .ingress_equivocations
-                .contains_key(&backpressured_key)
-        );
-        assert!(
-            !adapter.ingress_deliveries.contains_key(&backpressured_key),
-            "admission without queue ownership must remain retryable"
-        );
-
-        adapter.deferred_inputs.pop_back();
-        let retried = adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(backpressured_vote),
-            ))
-            .expect("retry after reserved ownership becomes available");
-        assert_eq!(
-            retried.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-        );
-        assert!(adapter.ingress_deliveries.contains_key(&backpressured_key));
-        assert_eq!(adapter.deferred_inputs.len(), MAX_DEFERRED_INPUTS);
-
-        // Saturate the ordinary semantic table as well. TimeoutVote owns an
-        // independent signer-bounded semantic slot, so it must still reach the
-        // protected Busy-deferred partition instead of being rejected before
-        // the reducer boundary.
-        saturate_ordinary_semantic_history(&mut adapter, round);
-
-        let timeout_vote = wire::TimeoutVote {
-            round,
-            highest_prepare_qc: None,
-            signer: 1,
-            signature: vec![0xD5],
-        };
-        let timeout_key = IngressSemanticKey::TimeoutVote { round, signer: 1 };
-        let deferred_timeout_vote = adapter
-            .receive_verified(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutVote(timeout_vote),
-            ))
-            .expect("defer TimeoutVote through its protected class");
-        assert_eq!(
-            deferred_timeout_vote.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-        );
-        assert_eq!(adapter.deferred_inputs.len(), MAX_DEFERRED_INPUTS);
-        assert!(
-            adapter
-                .ingress_equivocations
-                .get(&timeout_key)
-                .is_some_and(|record| record.capacity_bypass),
-            "current-view TimeoutVote must bypass saturated ordinary semantic capacity"
-        );
-        assert!(adapter.ingress_deliveries.contains_key(&timeout_key));
-        assert!(matches!(
-            adapter.deferred_progress_inputs.back(),
-            Some(DeferredInput {
-                event: reducer::Event::TimeoutVoteReceived { .. },
-                priority: DeferredPriority::Progress,
-                protected_progress: false,
-                ..
-            })
-        ));
-        assert_eq!(
-            deferred_progress_class(
-                adapter
-                    .deferred_progress_inputs
-                    .back()
-                    .expect("deferred TimeoutVote owns the progress lane")
-            ),
-            Some(DeferredProgressClass::TimeoutVote)
-        );
-
-        let timeout = adapter
-            .timeout_elapsed(sign_tag)
-            .expect("defer trusted absolute timeout");
-        assert_eq!(
-            timeout.disposition(),
-            reducer::StepDisposition::Ignored(reducer::IgnoreReason::Busy)
-        );
-        assert_eq!(adapter.deferred_inputs.len(), MAX_DEFERRED_INPUTS);
-        assert!(matches!(
-            adapter.deferred_completions.front(),
-            Some(DeferredInput {
-                event: reducer::Event::TimeoutElapsed { .. },
-                priority: DeferredPriority::Completion,
-                ..
-            })
-        ));
-
-        let completed = adapter
-            .signature_completed(sign_tag, vec![0xD2; 96])
-            .expect("complete outstanding Prepare signature")
-            .into_effects();
-        assert!(completed.iter().all(|effect| !matches!(
-            effect,
-            AdapterEffect::Sign {
-                request: SignRequest::TimeoutVote(_),
-                ..
-            }
-        )));
-        let timeout_effects = adapter
-            .drain_deferred()
-            .expect("service the absolute timeout as one deferred macro-step");
-        let timeout_sign_tag = timeout_effects
-            .iter()
-            .find_map(|effect| match effect {
-                AdapterEffect::Sign {
-                    tag,
-                    request: SignRequest::TimeoutVote(_),
-                } => Some(*tag),
-                _ => None,
-            })
-            .expect("absolute timeout starts the durable local TimeoutVote signature");
-        assert!(adapter.deferred_completions.is_empty());
-        assert_eq!(
-            adapter.deferred_progress_inputs.len(),
-            1,
-            "the remote TimeoutVote remains owned while the local TimeoutVote signature fences the reducer"
-        );
-
-        adapter
-            .signature_completed(timeout_sign_tag, vec![0xD6; 96])
-            .expect("complete the local TimeoutVote signature");
-        adapter
-            .drain_deferred()
-            .expect("service protected progress in its own macro-step");
-        assert!(adapter.deferred_progress_inputs.is_empty());
-    }
-
-    #[test]
-    fn failed_ingress_conversion_rolls_back_registry_and_admission() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (mut adapter, startup) = open_test(&directory).expect("open adapter");
-        assert!(startup.is_empty());
-        let proposer = adapter.status().expect("status").leader;
-        let proposed_subject = subject(0xE0);
-        let valid = proposal(&adapter.wire_context, proposer, proposed_subject);
-        let mut malformed = valid.clone();
-        let wire::ConsensusMessageV2Payload::Proposal(proposal) = &mut malformed.payload else {
-            unreachable!("proposal helper returns a proposal")
-        };
-        proposal.justification = wire::ProposalJustification::Timeout(wire::TimeoutJustification {
-            timeout_certificate: wire::TimeoutCertificate {
-                round: proposal.round,
-                groups: Vec::new(),
-            },
-            highest_prepare_qc: None,
-        });
-
-        let subject_count = adapter.registry.subjects.len();
-        let manifest_count = adapter.registry.manifests.len();
-        assert!(adapter.receive_verified(malformed).is_err());
-        assert_eq!(adapter.registry.subjects.len(), subject_count);
-        assert_eq!(adapter.registry.manifests.len(), manifest_count);
-        assert!(adapter.ingress_equivocations.is_empty());
-        assert!(adapter.ingress_deliveries.is_empty());
-        assert!(adapter.active_subject.is_none());
-
-        // The failed conversion did not poison the semantic key; the valid
-        // proposal for the same leader and round is still admitted.
-        assert!(matches!(
-            adapter
-                .receive_verified(valid)
-                .expect("valid retry")
-                .effects(),
-            [AdapterEffect::FetchBody { .. }]
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn authentication_rejects_valid_commitment_conflicts_without_mutating_adapter() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (context, keys, pops) = authenticated_context();
-        let verified =
-            VerifiedHeightContext::genesis(context.clone(), pops).expect("verified context");
-        let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("commitment-auth-safety.wal"),
-            verified,
-            None,
-            reducer::Generation::new(1),
-            [0x83; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("open observing adapter");
-        assert!(startup.is_empty());
-
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let locally_validated_subject = subject(0x87);
-        let locally_validated_payload = [0x87, 2];
-        let locally_validated_manifest = encode_payload(
-            &context,
-            round,
-            locally_validated_subject,
-            &locally_validated_payload,
-        )
-        .expect("encode locally validated payload")
-        .manifest()
-        .clone();
-        let (_, locally_validated_receipt) =
-            validated_receipts_for_manifest(&context, &locally_validated_manifest);
-        let locally_validated_commitment = locally_validated_receipt.execution_commitment();
-        let wrong_unbound_commitment = execution_commitment(0x87);
-        assert_ne!(wrong_unbound_commitment, locally_validated_commitment);
-        let signed_vote = |execution_commitment| {
-            let mut vote = wire::Vote {
-                round,
-                proposal_round: round,
-                phase: wire::GlobalPhase::Prepare,
-                subject: locally_validated_subject,
-                execution_commitment,
-                signer: 0,
-                signature: Vec::new(),
-            };
-            vote.signature = Signature::new(
-                keys[usize::try_from(vote.signer).expect("small signer")].private_key(),
-                &vote.signature_preimage(),
-            )
-            .payload()
-            .to_vec();
-            vote
-        };
-        let wrong_unbound_vote = signed_vote(wrong_unbound_commitment);
-        let canonical_unbound_vote = signed_vote(locally_validated_commitment);
-        let registry_before_unbound_votes = adapter.registry.clone();
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(wrong_unbound_vote.clone()),
-            )),
-            Err(AdapterError::MissingExecutionCommitment)
-        ));
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(canonical_unbound_vote.clone()),
-            )),
-            Err(AdapterError::MissingExecutionCommitment)
-        ));
-        assert_registry_eq(&adapter.registry, &registry_before_unbound_votes);
-        assert!(adapter.ingress_equivocations.is_empty());
-        assert!(adapter.ingress_deliveries.is_empty());
-        assert!(adapter.deferred_completions.is_empty());
-        assert!(adapter.deferred_progress_inputs.is_empty());
-        assert!(adapter.deferred_inputs.is_empty());
-        assert!(adapter.ingress_ready());
-        assert!(!adapter.fail_closed);
-
-        adapter
-            .recover_validated_body(&locally_validated_manifest, &locally_validated_receipt)
-            .expect("local deterministic validation establishes canonical commitment authority");
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(wrong_unbound_vote),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        adapter
-            .authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(canonical_unbound_vote),
-            ))
-            .expect("the same signed canonical vote is admissible after local validation");
-        assert!(adapter.ingress_ready());
-        assert!(!adapter.fail_closed);
-
-        let bound_subject = subject(0x83);
-        let canonical_commitment = execution_commitment(0x83);
-        let conflicting_commitment = execution_commitment(0x84);
-        let core_subject = adapter
-            .registry
-            .register_subject(bound_subject)
-            .expect("register canonical subject");
-        adapter
-            .registry
-            .register_execution_commitment(
-                reducer::Round::new(round.height, round.view),
-                core_subject,
-                canonical_commitment,
-            )
-            .expect("bind canonical validated execution result");
-        let retained_registry = adapter.registry.clone();
-        let retained_equivocations = adapter.ingress_equivocations.clone();
-        let retained_deliveries = adapter.ingress_deliveries.clone();
-        let retained_queue_lengths = (
-            adapter.deferred_completions.len(),
-            adapter.deferred_progress_inputs.len(),
-            adapter.deferred_inputs.len(),
-        );
-
-        let mut conflicting_vote = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: bound_subject,
-            execution_commitment: conflicting_commitment,
-            signer: 0,
-            signature: Vec::new(),
-        };
-        conflicting_vote.signature = Signature::new(
-            keys[usize::try_from(conflicting_vote.signer).expect("small signer")].private_key(),
-            &conflicting_vote.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(conflicting_vote.clone()),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        let mut conflicting_qc = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: bound_subject,
-            execution_commitment: conflicting_commitment,
-            signers: vec![0, 1, 2],
-            aggregate_signature: Vec::new(),
-        };
-        authenticate_qc(&mut conflicting_qc, &keys);
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::QuorumCertificate(conflicting_qc.clone()),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        let later_round = wire::ConsensusRound { view: 1, ..round };
-        let mut cross_round_conflicting_vote = wire::Vote {
-            round: later_round,
-            proposal_round: later_round,
-            signature: Vec::new(),
-            ..conflicting_vote
-        };
-        cross_round_conflicting_vote.signature = Signature::new(
-            keys[usize::try_from(cross_round_conflicting_vote.signer).expect("small signer index")]
-                .private_key(),
-            &cross_round_conflicting_vote.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let cross_round_conflicting_payload =
-            wire::ConsensusMessageV2Payload::Vote(cross_round_conflicting_vote.clone());
-        assert_eq!(
-            adapter.wire_ingress_missing_execution_commitment(&cross_round_conflicting_payload),
-            None,
-            "a same-subject cross-round conflict must drain instead of retaining fair-ingress ownership"
-        );
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                cross_round_conflicting_payload,
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        let mut cross_round_canonical_vote = wire::Vote {
-            execution_commitment: canonical_commitment,
-            signature: Vec::new(),
-            ..cross_round_conflicting_vote
-        };
-        cross_round_canonical_vote.signature = Signature::new(
-            keys[usize::try_from(cross_round_canonical_vote.signer).expect("small signer index")]
-                .private_key(),
-            &cross_round_canonical_vote.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let cross_round_canonical_payload =
-            wire::ConsensusMessageV2Payload::Vote(cross_round_canonical_vote);
-        assert_eq!(
-            adapter.wire_ingress_missing_execution_commitment(&cross_round_canonical_payload),
-            Some((later_round, bound_subject)),
-            "the same commitment on another round remains unbound until exact-round validation"
-        );
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(cross_round_canonical_payload,)),
-            Err(AdapterError::MissingExecutionCommitment)
-        ));
-
-        let mut cross_round_conflict = wire::QuorumCertificate {
-            round: later_round,
-            proposal_round: later_round,
-            ..conflicting_qc.clone()
-        };
-        authenticate_qc(&mut cross_round_conflict, &keys);
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::QuorumCertificate(cross_round_conflict),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        let mut cross_round_canonical = wire::QuorumCertificate {
-            round: later_round,
-            proposal_round: later_round,
-            execution_commitment: canonical_commitment,
-            ..conflicting_qc.clone()
-        };
-        authenticate_qc(&mut cross_round_canonical, &keys);
-        adapter
-            .authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::QuorumCertificate(cross_round_canonical),
-            ))
-            .expect("an unchanged re-proposal authenticates the same deterministic execution");
-
-        let timeout_round = wire::ConsensusRound { view: 1, ..round };
-        let timeout_preimage = wire::TimeoutVote {
-            round: timeout_round,
-            highest_prepare_qc: Some(conflicting_qc.clone()),
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let timeout_shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &timeout_preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let timeout_signature = iroha_crypto::bls_normal_aggregate_signatures(
-            &timeout_shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )
-        .expect("aggregate valid timeout signatures");
-        let mut conflicting_timeout_vote = wire::TimeoutVote {
-            round: timeout_round,
-            highest_prepare_qc: Some(conflicting_qc.clone()),
-            signer: 0,
-            signature: Vec::new(),
-        };
-        conflicting_timeout_vote.signature = Signature::new(
-            keys[usize::try_from(conflicting_timeout_vote.signer).expect("small signer")]
-                .private_key(),
-            &conflicting_timeout_vote.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutVote(conflicting_timeout_vote),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        let conflicting_tc = wire::TimeoutCertificate {
-            round: timeout_round,
-            groups: vec![wire::TimeoutVoteGroup {
-                highest_prepare_qc: Some(conflicting_qc.clone()),
-                signers: vec![0, 1, 2],
-                aggregate_signature: timeout_signature,
-            }],
-        };
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(conflicting_tc.clone()),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        let proposal_round = wire::ConsensusRound { view: 2, ..round };
-        let proposal_subject = bound_subject;
-        let proposal_body = vec![0x83, 2];
-        let proposal_manifest =
-            encode_payload(&context, proposal_round, proposal_subject, &proposal_body)
-                .expect("encode later-view proposal payload")
-                .manifest()
-                .clone();
-        let proposer = context.leader(proposal_round.view);
-        let mut conflicting_proposal = wire::Proposal {
-            round: proposal_round,
-            proposer,
-            subject: proposal_subject,
-            manifest: proposal_manifest,
-            justification: wire::ProposalJustification::Timeout(wire::TimeoutJustification {
-                timeout_certificate: conflicting_tc,
-                highest_prepare_qc: Some(conflicting_qc.clone()),
-            }),
-            signature: Vec::new(),
-        };
-        conflicting_proposal.signature = Signature::new(
-            keys[usize::try_from(proposer).expect("small proposer index")].private_key(),
-            &conflicting_proposal.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        let conflicting_proposal_message = wire::ConsensusMessageV2::new(
-            wire::ConsensusMessageV2Payload::Proposal(conflicting_proposal),
-        );
-        // Exercise the read-only embedded-certificate compatibility walk
-        // directly, then confirm ordinary ingress rejects the same
-        // structurally valid proposal for its conflicting deterministic
-        // execution result.
-        let authenticated_conflicting_proposal =
-            AuthenticatedConsensusMessage::for_test(conflicting_proposal_message.clone());
-        assert!(matches!(
-            adapter.ensure_authenticated_execution_commitments_compatible(
-                &authenticated_conflicting_proposal,
-            ),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        assert!(matches!(
-            adapter.authenticate(conflicting_proposal_message),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        let unbound_subject = subject(0x85);
-        let mut unbound_qc_a = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: unbound_subject,
-            execution_commitment: execution_commitment(0x85),
-            signers: vec![0, 1, 2],
-            aggregate_signature: Vec::new(),
-        };
-        authenticate_qc(&mut unbound_qc_a, &keys);
-        let mut unbound_qc_b = wire::QuorumCertificate {
-            execution_commitment: execution_commitment(0x86),
-            ..unbound_qc_a.clone()
-        };
-        authenticate_qc(&mut unbound_qc_b, &keys);
-        let timeout_group = |highest_prepare_qc: wire::QuorumCertificate,
-                             signers: Vec<wire::ValidatorIndex>| {
-            let preimage = wire::TimeoutVote {
-                round: timeout_round,
-                highest_prepare_qc: Some(highest_prepare_qc.clone()),
-                signer: signers[0],
-                signature: Vec::new(),
-            }
-            .signature_preimage();
-            let shares = signers
-                .iter()
-                .map(|signer| {
-                    Signature::new(
-                        keys[usize::try_from(*signer).expect("small signer")].private_key(),
-                        &preimage,
-                    )
-                    .payload()
-                    .to_vec()
-                })
-                .collect::<Vec<_>>();
-            wire::TimeoutVoteGroup {
-                highest_prepare_qc: Some(highest_prepare_qc),
-                signers,
-                aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(
-                    &shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                )
-                .expect("aggregate valid disjoint timeout group"),
-            }
-        };
-        let mut conflicting_groups = vec![
-            timeout_group(unbound_qc_a, vec![0, 1]),
-            timeout_group(unbound_qc_b, vec![2, 3]),
-        ];
-        conflicting_groups.sort_by_key(|group| {
-            group
-                .highest_prepare_qc
-                .as_ref()
-                .map(wire::QuorumCertificate::as_ref)
-        });
-        let within_envelope_conflict = wire::TimeoutCertificate {
-            round: timeout_round,
-            groups: conflicting_groups,
-        };
-        assert!(matches!(
-            adapter.authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::TimeoutCertificate(within_envelope_conflict),
-            )),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        assert!(
-            !adapter
-                .registry
-                .execution_commitments
-                .keys()
-                .any(|(_, registered_subject)| *registered_subject
-                    == reducer::Subject::new(Hash::new(unbound_subject.encode()).into())),
-            "within-envelope checking cannot bind either attacker commitment"
-        );
-        assert!(adapter.ingress_ready());
-        assert!(!adapter.fail_closed);
-
-        // Transport adapters authenticate their outer request/response
-        // identities separately. The same read-only compatibility walk still
-        // covers every embedded certificate before a transport payload is
-        // unwrapped into reducer ingress.
-        let certified_request =
-            AuthenticatedConsensusMessage::for_test(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::CertifiedBodyRequest(wire::CertifiedBodyRequest {
-                    round,
-                    subject: bound_subject,
-                    certificate: conflicting_qc.clone(),
-                    requester: context.roster[0].validator.clone(),
-                    signature: vec![0x83; 96],
-                }),
-            ));
-        assert!(matches!(
-            adapter.ensure_authenticated_execution_commitments_compatible(&certified_request),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-        let commit_response =
-            AuthenticatedConsensusMessage::for_test(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::CommitCertificateResponse(
-                    wire::CommitCertificateResponse {
-                        request_hash: HashOf::from_untyped_unchecked(Hash::new(
-                            b"commitment-conflict-request",
-                        )),
-                        certificate: wire::QuorumCertificate {
-                            phase: wire::GlobalPhase::Commit,
-                            ..conflicting_qc
-                        },
-                        responder: context.roster[1].validator.clone(),
-                        signature: vec![0x84; 96],
-                    },
-                ),
-            ));
-        assert!(matches!(
-            adapter.ensure_authenticated_execution_commitments_compatible(&commit_response),
-            Err(AdapterError::ConflictingExecutionCommitment)
-        ));
-
-        assert_registry_eq(&adapter.registry, &retained_registry);
-        assert_eq!(adapter.ingress_equivocations, retained_equivocations);
-        assert_eq!(adapter.ingress_deliveries, retained_deliveries);
-        assert_eq!(
-            (
-                adapter.deferred_completions.len(),
-                adapter.deferred_progress_inputs.len(),
-                adapter.deferred_inputs.len(),
-            ),
-            retained_queue_lengths
-        );
-        assert!(adapter.ingress_ready());
-        assert!(!adapter.fail_closed);
-
-        let mut canonical_vote = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject: bound_subject,
-            execution_commitment: canonical_commitment,
-            signer: 0,
-            signature: Vec::new(),
-        };
-        canonical_vote.signature = Signature::new(
-            keys[usize::try_from(canonical_vote.signer).expect("small signer")].private_key(),
-            &canonical_vote.signature_preimage(),
-        )
-        .payload()
-        .to_vec();
-        adapter
-            .authenticate(wire::ConsensusMessageV2::new(
-                wire::ConsensusMessageV2Payload::Vote(canonical_vote),
-            ))
-            .expect("the exact canonical commitment remains authentically admissible");
-        assert!(adapter.ingress_ready());
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn authenticated_ingress_verifies_individual_and_aggregate_bls() {
-        let (context, keys, pops) = authenticated_context();
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let subject = subject(12);
-        let mut vote = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment: execution_commitment(12),
-            signer: 0,
-            signature: Vec::new(),
-        };
-        vote.signature = Signature::new(keys[0].private_key(), &vote.signature_preimage())
-            .payload()
-            .to_vec();
-        verify_authenticated_message(
-            &context,
-            None,
-            &wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(vote)),
-            &pops,
-        )
-        .expect("verify individual vote");
-
-        let preimage = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment: execution_commitment(12),
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let refs = shares.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let certificate = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment: execution_commitment(12),
-            signers: vec![0, 1, 2],
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&refs)
-                .expect("aggregate BLS votes"),
-        };
-        verify_authenticated_message(
-            &context,
-            None,
-            &wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::QuorumCertificate(
-                certificate,
-            )),
-            &pops,
-        )
-        .expect("verify aggregate QC");
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn timeout_vote_installs_embedded_qc_before_forming_tc() {
-        let directory = TempDir::new().expect("temporary directory");
-        let (context, keys, pops) = authenticated_context();
-        let verified_context =
-            VerifiedHeightContext::genesis(context.clone(), pops).expect("verify context");
-        let (mut adapter, startup) = SumeragiV2Adapter::open_with_aggregator(
-            directory.path().join("timeout-safety.wal"),
-            verified_context,
-            None,
-            reducer::Generation::new(1),
-            [0x33; 32],
-            fingerprints(),
-            Box::new(TestAggregator),
-            deferred_admission_ordinals(),
-        )
-        .expect("open observing adapter");
-        assert!(startup.is_empty());
-
-        let round = wire::ConsensusRound {
-            context_id: context.id(),
-            height: context.height,
-            view: 0,
-        };
-        let subject = subject(13);
-        let prepare_preimage = wire::Vote {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment: execution_commitment(13),
-            signer: 0,
-            signature: Vec::new(),
-        }
-        .signature_preimage();
-        let prepare_shares = keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::new(key.private_key(), &prepare_preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let prepare_refs = prepare_shares.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let prepare = wire::QuorumCertificate {
-            round,
-            proposal_round: round,
-            phase: wire::GlobalPhase::Prepare,
-            subject,
-            execution_commitment: execution_commitment(13),
-            signers: vec![0, 1, 2],
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&prepare_refs)
-                .expect("aggregate PrepareQC"),
-        };
-        let protected_payload = [13, 2];
-        let manifest = encode_payload(&context, round, subject, &protected_payload)
-            .expect("encode protected-body payload")
-            .manifest()
-            .clone();
-        let core_manifest = adapter
-            .registry
-            .manifest_to_core(&manifest, &context)
-            .expect("register protected-body manifest");
-        let core_round = reducer::Round::new(round.height, round.view);
-        let core_subject = core_manifest.subject();
-        let original_tag = adapter.current_tag();
-
-        let mut all_effects = Vec::new();
-        for signer in 0_u32..3 {
-            if signer == 2 {
-                adapter.deferred_completions.push_back(DeferredInput {
-                    admission_ordinal: 1,
-                    admission_capability: DeferredAdmissionCapability::for_test(1),
-                    event: reducer::Event::BodyAvailable {
-                        tag: original_tag,
-                        round: core_round,
-                        subject: core_subject,
-                    },
-                    completion_evidence: Some(BodyPipelineCompletionEvidence::BodyAvailable {
-                        manifest: manifest.clone(),
-                    }),
-                    retag_authenticated_ingress: false,
-                    priority: DeferredPriority::Completion,
-                    protected_progress: false,
-                    admission: None,
-                    authenticated_wire_identity: None,
-                    admitted_at: Instant::now(),
-                    eligible_skips: 0,
-                });
-            }
-            let mut timeout = wire::TimeoutVote {
-                round,
-                highest_prepare_qc: Some(prepare.clone()),
-                signer,
-                signature: Vec::new(),
-            };
-            timeout.signature = Signature::new(
-                keys[usize::try_from(signer).expect("small signer")].private_key(),
-                &timeout.signature_preimage(),
-            )
-            .payload()
-            .to_vec();
-            let authenticated = adapter
-                .authenticate(wire::ConsensusMessageV2::new(
-                    wire::ConsensusMessageV2Payload::TimeoutVote(timeout),
-                ))
-                .expect("authenticate self-contained timeout vote");
-            all_effects.push(
-                adapter
-                    .receive_authenticated(authenticated)
-                    .expect("ingest timeout vote")
-                    .into_effects(),
-            );
-        }
-        let final_effects = all_effects.pop().expect("three timeout outcomes");
-
-        assert_eq!(adapter.reducer.durable_state().current_view(), 1);
-        assert!(adapter.reducer.durable_state().highest_prepare().is_some());
-        assert!(final_effects.iter().any(|effect| matches!(
-            effect,
-            AdapterEffect::Broadcast(wire::ConsensusMessageV2 {
-                payload: wire::ConsensusMessageV2Payload::TimeoutCertificate(_),
-                ..
-            })
-        )));
-        assert!(
-            final_effects
-                .iter()
-                .any(|effect| matches!(effect, AdapterEffect::EnterView { .. }))
-        );
-        assert!(
-            !final_effects
-                .iter()
-                .any(|effect| matches!(effect, AdapterEffect::StoreBody { .. })),
-            "old-generation BodyAvailable must not cross EnterView before executor rebinding"
-        );
-        let (rebound_tag, protected_lock) = final_effects
-            .iter()
-            .find_map(|effect| match effect {
-                AdapterEffect::EnterView {
-                    tag,
-                    protected_lock,
-                    ..
-                } => Some((*tag, protected_lock.as_ref())),
-                _ => None,
-            })
-            .expect("view installation effect");
-        assert_eq!(protected_lock, Some(&prepare));
-        assert!(matches!(
-            adapter.deferred_completions.front(),
-            Some(DeferredInput {
-                event: reducer::Event::BodyAvailable { tag, round, subject },
-                ..
-            }) if *tag == original_tag && *round == core_round && *subject == core_subject
-        ));
-        assert_eq!(
-            adapter.rebind_deferred_body_available(original_tag, rebound_tag, &manifest),
-            1
-        );
-        assert!(matches!(
-            adapter.deferred_completions.front(),
-            Some(DeferredInput {
-                event: reducer::Event::BodyAvailable { tag, .. },
-                ..
-            }) if *tag == rebound_tag
-        ));
-        assert_eq!(
-            adapter
-                .retire_deferred_body_available(rebound_tag, &manifest)
-                .expect("persist rebound completion retirement"),
-            1
-        );
-        assert!(adapter.deferred_completions.is_empty());
-    }
+    include!("tests/v2_adapter_main_00.rs");
+    include!("tests/v2_adapter_main_01.rs");
+    include!("tests/v2_adapter_main_02.rs");
+    include!("tests/v2_adapter_main_03.rs");
+    include!("tests/v2_adapter_main_04.rs");
 }

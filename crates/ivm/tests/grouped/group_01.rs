@@ -2,8 +2,6 @@
 
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
-#[path = "../_debug_koto.rs"]
-mod _debug_koto;
 #[path = "../abi_hash_table.rs"]
 mod abi_hash_table;
 #[path = "../abi_hash_versions.rs"]

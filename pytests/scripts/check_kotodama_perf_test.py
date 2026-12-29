@@ -921,7 +921,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             "\n      - name:", 1
         )[0]
         self.assertIn(
-            "cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama",
+            "cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --features dev-tools",
             base_step,
         )
         self.assertTrue(
@@ -931,7 +931,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 if line.strip().startswith("cargo bench ")
             )
         )
-        self.assertIn("--bench queries -- typed_core_query_", base_step)
+        self.assertIn("--bench queries --features dev-tools -- typed_core_query_", base_step)
 
         candidate_marker = "      - name: Measure candidate revision\n"
         self.assertEqual(workflow.count(candidate_marker), 1)
@@ -948,7 +948,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
                 if line.strip().startswith("cargo bench ")
             )
         )
-        self.assertIn("--bench queries -- typed_core_query_", candidate_step)
+        self.assertIn("--bench queries --features dev-tools -- typed_core_query_", candidate_step)
         self.assertNotIn("KOTODAMA_BASE_FILTER", workflow)
 
         enforcement_marker = "      - name: Enforce five-percent ceiling\n"

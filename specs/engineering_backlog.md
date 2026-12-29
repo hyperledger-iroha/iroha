@@ -9736,8 +9736,8 @@ redistributable schemas, and official trust/revocation bundles.
     failure reporting for mixed batches. Focused crypto/Torii checks and the
     `ed25519_hotpaths` Criterion bench are recorded in `status.md`.
   - Remaining local benchmark baselines: `cargo bench -p iroha_data_model
-    --bench chain_wire`, `cargo bench -p iroha_data_model --bench
-    decode_registry`, and `cargo bench -p iroha_core --bench crypto_hotpaths`.
+    --bench chain_wire --features dev-tools`, `cargo bench -p iroha_data_model --bench
+    decode_registry`, and `cargo bench -p iroha_core --bench crypto_hotpaths --features dev-tools`.
   - The latest 120s release gate rerun exists at
     `dist/izanami-prebuilt-20k-rerun-release-ed25519-cache-120s-20260502-180614`
     and is recorded in `status.md`; the wrapper exited `0`, but it is not a

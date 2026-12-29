@@ -1,4 +1,17 @@
 #[cfg(test)]
+macro_rules! privacy_profiles_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
+#[cfg(test)]
 mod tests {
     use iroha_data_model::privacy::{
         AnonymousPgcActivationLimitsV1, PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
@@ -322,79 +335,34 @@ mod tests {
 
     #[test]
     fn semantic_parameter_labels_and_framed_note_profiles_cannot_drift() {
-        assert_eq!(
-            IVM_PRIVATE_NOTE_PARAMETER_SET_LABEL_V1,
-            b"goldilocks-sha256-proof-managed-note-stark+private-note-vm16x8-tree32-v1"
-        );
-        assert_eq!(
-            PQ_MASP_PARAMETER_SET_LABEL_V1,
-            b"goldilocks-sha256-proof-managed-note-stark+pq-masp+mldsa65+mlkem768-v1"
-        );
+        privacy_profiles_exact_check!(eq => IVM_PRIVATE_NOTE_PARAMETER_SET_LABEL_V1, b"goldilocks-sha256-proof-managed-note-stark+private-note-vm16x8-tree32-v1");
+        privacy_profiles_exact_check!(eq => PQ_MASP_PARAMETER_SET_LABEL_V1, b"goldilocks-sha256-proof-managed-note-stark+pq-masp+mldsa65+mlkem768-v1");
         #[cfg(feature = "zk-stark")]
-        assert_eq!(
-            ZK_ACE_PARAMETER_SET_LABEL_V1,
-            b"goldilocks-poseidon2-transparent-stark-v1"
-        );
+        privacy_profiles_exact_check!(eq => ZK_ACE_PARAMETER_SET_LABEL_V1, b"goldilocks-poseidon2-transparent-stark-v1");
         for stale_geometry in [
             b"mask255".as_slice(),
             b"mask111".as_slice(),
             b"three-lane".as_slice(),
             b"blowup32".as_slice(),
         ] {
-            assert!(
-                !IVM_PRIVATE_NOTE_PARAMETER_SET_LABEL_V1
-                    .windows(stale_geometry.len())
-                    .any(|window| window == stale_geometry)
-            );
-            assert!(
-                !PQ_MASP_PARAMETER_SET_LABEL_V1
-                    .windows(stale_geometry.len())
-                    .any(|window| window == stale_geometry)
-            );
+            privacy_profiles_exact_check!(bool => !IVM_PRIVATE_NOTE_PARAMETER_SET_LABEL_V1 .windows(stale_geometry.len()) .any(|window| window == stale_geometry));
+            privacy_profiles_exact_check!(bool => !PQ_MASP_PARAMETER_SET_LABEL_V1 .windows(stale_geometry.len()) .any(|window| window == stale_geometry));
             #[cfg(feature = "zk-stark")]
-            assert!(
-                !ZK_ACE_PARAMETER_SET_LABEL_V1
-                    .windows(stale_geometry.len())
-                    .any(|window| window == stale_geometry)
-            );
+            privacy_profiles_exact_check!(bool => !ZK_ACE_PARAMETER_SET_LABEL_V1 .windows(stale_geometry.len()) .any(|window| window == stale_geometry));
         }
         let shared_digest: [u8; 32] =
             Sha256::digest(PROOF_MANAGED_NOTE_STARK_GEOMETRY_DESCRIPTOR_V1).into();
         assert_eq!(shared_digest, PROOF_MANAGED_NOTE_STARK_GEOMETRY_DIGEST_V1);
-        assert_eq!(
-            proof_managed_note_stark_profile_digest_v1(
-                IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1
-            ),
-            IVM_PRIVATE_NOTE_STARK_PROFILE_DIGEST_V1
-        );
-        assert_eq!(
-            proof_managed_note_stark_profile_digest_v1(PQ_MASP_STARK_PROFILE_DESCRIPTOR_V1),
-            PQ_MASP_STARK_PROFILE_DIGEST_V1
-        );
-        assert!(
-            IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1
-                < usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-                    .expect("global proof cap fits usize"),
-            "the independent private-note proof cap must remain below the governed global cap"
-        );
-        assert_eq!(
-            PQ_MASP_MAX_AUTHORIZATION_PROOF_BYTES_V1,
-            usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-                .expect("global proof cap fits usize"),
-            "the complete PQ-MASP authorization wire consumes the governed global cap"
-        );
+        privacy_profiles_exact_check!(eq => proof_managed_note_stark_profile_digest_v1( IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1 ), IVM_PRIVATE_NOTE_STARK_PROFILE_DIGEST_V1);
+        privacy_profiles_exact_check!(eq => proof_managed_note_stark_profile_digest_v1(PQ_MASP_STARK_PROFILE_DESCRIPTOR_V1), PQ_MASP_STARK_PROFILE_DIGEST_V1);
+        privacy_profiles_exact_check!(bool => IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1 < usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) .expect("global proof cap fits usize"), "the independent private-note proof cap must remain below the governed global cap");
+        privacy_profiles_exact_check!(eq => PQ_MASP_MAX_AUTHORIZATION_PROOF_BYTES_V1, usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) .expect("global proof cap fits usize"), "the complete PQ-MASP authorization wire consumes the governed global cap");
     }
 
     #[test]
     fn pq_masp_profile_binds_the_exact_wallet_and_verified_effect_schemas() {
-        assert_eq!(
-            PQ_MASP_WALLET_CIPHERTEXT_SCHEMA_V1,
-            b"typed-output:recipient-id32+encapsulation-digest32+output-commitment32+ciphertext[PQE1+mlkem768-ciphertext1088+nonce24+xchacha20poly1305[PQN1+value-u128be+authorization-key-digest32+recipient-id32+nullifier-key-digest32+rho32+blinding32+memo-digest32]+tag16]|mlkem768-domain-kdf|aad:domain+asset-definition-id-u64be-length+norito+pool-id32+output-commitment32+recipient-id32+encapsulation-digest32"
-        );
-        assert_eq!(
-            PQ_MASP_VERIFIED_EFFECT_SCHEMA_V1,
-            b"namespace:norito|bootstrap-digest:32|asset-definition-id:norito|current-root:32|current-epoch:u64|next-root:32|next-epoch:u64|transition:pq-masp{ordered-nullifiers[32]+ordered-output-commitments[32]+validator-derived-successor-frontier}|value-balance:none"
-        );
+        privacy_profiles_exact_check!(eq => PQ_MASP_WALLET_CIPHERTEXT_SCHEMA_V1, b"typed-output:recipient-id32+encapsulation-digest32+output-commitment32+ciphertext[PQE1+mlkem768-ciphertext1088+nonce24+xchacha20poly1305[PQN1+value-u128be+authorization-key-digest32+recipient-id32+nullifier-key-digest32+rho32+blinding32+memo-digest32]+tag16]|mlkem768-domain-kdf|aad:domain+asset-definition-id-u64be-length+norito+pool-id32+output-commitment32+recipient-id32+encapsulation-digest32");
+        privacy_profiles_exact_check!(eq => PQ_MASP_VERIFIED_EFFECT_SCHEMA_V1, b"namespace:norito|bootstrap-digest:32|asset-definition-id:norito|current-root:32|current-epoch:u64|next-root:32|next-epoch:u64|transition:pq-masp{ordered-nullifiers[32]+ordered-output-commitments[32]+validator-derived-successor-frontier}|value-balance:none");
         for stale_field in [
             b"value-u128le".as_slice(),
             b"rseed32".as_slice(),
@@ -402,16 +370,7 @@ mod tests {
             b"ordered-encrypted-outputs".as_slice(),
             b"expiry-height".as_slice(),
         ] {
-            assert!(
-                !PQ_MASP_WALLET_CIPHERTEXT_SCHEMA_V1
-                    .windows(stale_field.len())
-                    .any(|window| window == stale_field)
-                    && !PQ_MASP_VERIFIED_EFFECT_SCHEMA_V1
-                        .windows(stale_field.len())
-                        .any(|window| window == stale_field),
-                "stale PQ-MASP profile field survived: {}",
-                String::from_utf8_lossy(stale_field)
-            );
+            privacy_profiles_exact_check!(bool => !PQ_MASP_WALLET_CIPHERTEXT_SCHEMA_V1 .windows(stale_field.len()) .any(|window| window == stale_field) && !PQ_MASP_VERIFIED_EFFECT_SCHEMA_V1 .windows(stale_field.len()) .any(|window| window == stale_field), "stale PQ-MASP profile field survived: {}", String::from_utf8_lossy(stale_field));
         }
 
         let exact = compiled_pq_masp_profile_v1().expect("compiled PQ-MASP profile");
@@ -430,10 +389,7 @@ mod tests {
             assert_eq!(changed.parameter_id, exact.parameter_id);
             assert_eq!(changed.parameter_digest, exact.parameter_digest);
             assert_ne!(changed.verifier_digest, exact.verifier_digest);
-            assert_eq!(
-                changed.statement_schema_digest,
-                exact.statement_schema_digest
-            );
+            privacy_profiles_exact_check!(eq => changed.statement_schema_digest, exact.statement_schema_digest);
             assert_ne!(changed.engine_manifest_digest, exact.engine_manifest_digest);
         }
     }
@@ -443,13 +399,7 @@ mod tests {
         let catalog = compiled_privacy_profile_catalog_v1().expect("compiled profile catalog");
         assert_eq!(catalog.version, PRIVACY_COMPILED_PROFILE_CATALOG_VERSION_V1);
         assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT);
-        assert!(
-            catalog
-                .protocols
-                .iter()
-                .map(|row| row.protocol_id)
-                .eq(PrivacyProtocolIdV1::ALL)
-        );
+        privacy_profiles_exact_check!(bool => catalog .protocols .iter() .map(|row| row.protocol_id) .eq(PrivacyProtocolIdV1::ALL));
 
         let json = norito::json::to_json(&catalog).expect("catalog JSON");
         for forbidden in [
@@ -458,10 +408,7 @@ mod tests {
             "activation",
             "lifecycle",
         ] {
-            assert!(
-                !json.contains(forbidden),
-                "local catalog must not expose governance field {forbidden}"
-            );
+            privacy_profiles_exact_check!(bool => !json.contains(forbidden), "local catalog must not expose governance field {forbidden}");
         }
     }
 
@@ -475,10 +422,7 @@ mod tests {
 
         let mut caller_owned = canonical;
         caller_owned.protocols.rotate_left(1);
-        assert!(
-            caller_owned.validate().is_err(),
-            "mutating one returned clone must make only that caller's copy noncanonical"
-        );
+        privacy_profiles_exact_check!(bool => caller_owned.validate().is_err(), "mutating one returned clone must make only that caller's copy noncanonical");
 
         let subsequent =
             compiled_privacy_profile_catalog_v1().expect("subsequent compiled profile catalog");
@@ -486,19 +430,8 @@ mod tests {
             .validate()
             .expect("the cached canonical catalog must remain valid");
         assert_eq!(subsequent.protocols.len(), PrivacyProtocolIdV1::COUNT);
-        assert!(
-            subsequent
-                .protocols
-                .iter()
-                .map(|row| row.protocol_id)
-                .eq(PrivacyProtocolIdV1::ALL)
-        );
-        assert_eq!(
-            norito::encode_canonical(&subsequent)
-                .expect("subsequent canonical compiled catalog archive"),
-            canonical_archive,
-            "a caller mutation must not alias or modify the immutable cache"
-        );
+        privacy_profiles_exact_check!(bool => subsequent .protocols .iter() .map(|row| row.protocol_id) .eq(PrivacyProtocolIdV1::ALL));
+        privacy_profiles_exact_check!(eq => norito::encode_canonical(&subsequent) .expect("subsequent canonical compiled catalog archive"), canonical_archive, "a caller mutation must not alias or modify the immutable cache");
     }
 
     #[test]
@@ -507,10 +440,7 @@ mod tests {
 
         let catalog = compiled_privacy_profile_catalog_v1().expect("compiled profile catalog");
         let archive = norito::encode_canonical(&catalog).expect("canonical catalog");
-        assert_eq!(
-            validate_local_privacy_compiled_profile_catalog_archive_v1(&archive),
-            Status::Valid
-        );
+        privacy_profiles_exact_check!(eq => validate_local_privacy_compiled_profile_catalog_archive_v1(&archive), Status::Valid);
 
         let mut substituted = catalog;
         let profile = substituted
@@ -529,16 +459,8 @@ mod tests {
             .expect("substituted profile remains structural");
         let substituted =
             norito::encode_canonical(&substituted).expect("canonical substituted catalog");
-        assert_eq!(
-            validate_privacy_compiled_profile_catalog_archive_v1(&substituted),
-            Status::Valid,
-            "the data-model validator establishes only canonical catalog structure"
-        );
-        assert_eq!(
-            validate_local_privacy_compiled_profile_catalog_archive_v1(&substituted),
-            Status::InvalidCatalog,
-            "the local validator must reject a canonical profile substitution"
-        );
+        privacy_profiles_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1(&substituted), Status::Valid, "the data-model validator establishes only canonical catalog structure");
+        privacy_profiles_exact_check!(eq => validate_local_privacy_compiled_profile_catalog_archive_v1(&substituted), Status::InvalidCatalog, "the local validator must reject a canonical profile substitution");
     }
 
     #[test]
@@ -563,25 +485,15 @@ mod tests {
         if require_activation_readiness_v1(zk_x509_activation_readiness_v1()).is_ok() {
             expected.push(PrivacyProtocolIdV1::IrohaZkX509StarkP256V0);
         }
-        assert!(
-            zk_x509_release_candidate_profile_material_v1().is_ok(),
-            "X.509 candidate material must derive independently of governance release"
-        );
+        privacy_profiles_exact_check!(bool => zk_x509_release_candidate_profile_material_v1().is_ok(), "X.509 candidate material must derive independently of governance release");
         assert_eq!(available, expected);
     }
 
     #[test]
     fn ivm_private_note_profile_binds_distinct_proof_and_wallet_randomness_policies() {
         let exact = compiled_ivm_private_note_profile_v1().expect("compiled IVM profile");
-        assert_ne!(
-            TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1,
-            CURVE_PROVER_RANDOMNESS_POLICY_V1
-        );
-        assert!(
-            IVM_PRIVATE_NOTE_ENGINE_DESCRIPTOR_V1
-                .windows(CURVE_PROVER_RANDOMNESS_POLICY_V1.len())
-                .any(|window| window == CURVE_PROVER_RANDOMNESS_POLICY_V1)
-        );
+        privacy_profiles_exact_check!(ne => TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1, CURVE_PROVER_RANDOMNESS_POLICY_V1);
+        privacy_profiles_exact_check!(bool => IVM_PRIVATE_NOTE_ENGINE_DESCRIPTOR_V1 .windows(CURVE_PROVER_RANDOMNESS_POLICY_V1.len()) .any(|window| window == CURVE_PROVER_RANDOMNESS_POLICY_V1));
 
         let mut changed_proof_policy = TRY_CRYPTO_PROVER_RANDOMNESS_POLICY_V1.to_vec();
         changed_proof_policy[0] ^= 1;
@@ -602,10 +514,7 @@ mod tests {
             assert_eq!(changed.parameter_id, exact.parameter_id);
             assert_ne!(changed.parameter_digest, exact.parameter_digest);
             assert_ne!(changed.verifier_digest, exact.verifier_digest);
-            assert_eq!(
-                changed.statement_schema_digest,
-                exact.statement_schema_digest
-            );
+            privacy_profiles_exact_check!(eq => changed.statement_schema_digest, exact.statement_schema_digest);
             assert_ne!(changed.engine_manifest_digest, exact.engine_manifest_digest);
         }
     }
@@ -637,10 +546,7 @@ mod tests {
             let first = compiled_privacy_profile_v1(protocol_id).expect("compiled native profile");
             let second = compiled_privacy_profile_v1(protocol_id).expect("deterministic profile");
             assert_eq!(first, second);
-            assert_eq!(
-                first.proof_system_id,
-                PrivacyProofSystemIdV1::StarkFriSha256Goldilocks
-            );
+            privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::StarkFriSha256Goldilocks);
             assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeGoldilocksStarkFri);
             assert_eq!(first.protocol_limits, expected_limits);
             for digest in [
@@ -669,18 +575,7 @@ mod tests {
                 ),
                 _ => unreachable!("the test covers only IVM private note and PQ-MASP"),
             };
-            assert_eq!(
-                (
-                    hex::encode(first.parameter_id.as_bytes()),
-                    hex::encode(first.parameter_digest.as_bytes()),
-                    hex::encode(first.verifier_digest.as_bytes()),
-                    hex::encode(first.statement_schema_digest.as_bytes()),
-                    hex::encode(first.engine_manifest_digest.as_bytes()),
-                ),
-                expected_bindings,
-                "every consensus-critical {} binding is a pinned KAT",
-                protocol_id.canonical_label(),
-            );
+            privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), expected_bindings, "every consensus-critical {} binding is a pinned KAT", protocol_id.canonical_label(),);
 
             validate_compiled_privacy_activation_v1(&valid)
                 .expect("exact compiled activation is accepted");
@@ -732,10 +627,7 @@ mod tests {
             for (expected, mutate) in mutations {
                 let mut changed = valid;
                 mutate(&mut changed);
-                assert_eq!(
-                    validate_compiled_privacy_activation_v1(&changed),
-                    Err(expected)
-                );
+                privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
             }
         }
     }
@@ -757,10 +649,7 @@ mod tests {
                 .iter()
                 .find(|row| row.protocol_id == protocol_id)
                 .expect("exact12 row");
-            assert!(matches!(
-                row.compiled_profile,
-                PrivacyCompiledProfileResultV1::Available(_)
-            ));
+            privacy_profiles_exact_check!(bool => matches!( row.compiled_profile, PrivacyCompiledProfileResultV1::Available(_) ));
             assert_eq!(row.activation, None);
         }
     }
@@ -772,32 +661,11 @@ mod tests {
         let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1)
             .expect("compiled FCMP++");
         assert_eq!(first, second);
-        assert_eq!(
-            first.proof_system_id,
-            PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs
-        );
+        privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::FcmpPlusPlusCurveTreeBulletproofs);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeFcmpPlusPlus);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::MoneroFcmpPlusPlusV1(FcmpActivationLimitsV1 {
-                max_input_count: FCMP_MAX_INPUTS_V1,
-                max_output_count: FCMP_MAX_OUTPUTS_V1,
-            })
-        );
-        assert_eq!(
-            fcmp_plus_plus_wire_size_v1(
-                FCMP_MAX_INPUTS_NATIVE_V1,
-                FCMP_MAX_TREE_LAYERS_V1,
-                FCMP_MAX_OUTPUTS_NATIVE_V1,
-            )
-            .expect("maximum FCMP++ wire"),
-            FCMP_MAX_PROOF_WIRE_BYTES_V1
-        );
-        assert!(
-            FCMP_MAX_PROOF_WIRE_BYTES_V1
-                <= usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-                    .expect("global proof cap fits usize")
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::MoneroFcmpPlusPlusV1(FcmpActivationLimitsV1 { max_input_count: FCMP_MAX_INPUTS_V1, max_output_count: FCMP_MAX_OUTPUTS_V1, }));
+        privacy_profiles_exact_check!(eq => fcmp_plus_plus_wire_size_v1( FCMP_MAX_INPUTS_NATIVE_V1, FCMP_MAX_TREE_LAYERS_V1, FCMP_MAX_OUTPUTS_NATIVE_V1, ) .expect("maximum FCMP++ wire"), FCMP_MAX_PROOF_WIRE_BYTES_V1);
+        privacy_profiles_exact_check!(bool => FCMP_MAX_PROOF_WIRE_BYTES_V1 <= usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) .expect("global proof cap fits usize"));
         for digest in [
             fcmp_compiled_profile_digest_v1(),
             *first.parameter_id.as_bytes(),
@@ -808,23 +676,7 @@ mod tests {
         ] {
             assert_ne!(digest, [0; 32]);
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "8a24198f13ce0dbe0f4747874def956dc15ca98f9308c29ed678afddbe989a04".to_owned(),
-                "92ee53970444330e37716b98a9eb1c04d8e52eb1ffe08103fb2745cc1abc9a89".to_owned(),
-                "5e83f32ed7edf764e50fc8cebf5b4d8b75cb9e42a296965514b033d49dae4ac4".to_owned(),
-                "c1577ce5a4a22e089a2fd7547f7fea32b7b35808967149d0e7f96a2ecb8c4ba7".to_owned(),
-                "fb5e94756f9f234641b27899b7fd63bb48f3b5f92c24266d76e6d4de16231b27".to_owned(),
-            ),
-            "every consensus-critical FCMP++ binding is a pinned KAT",
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "8a24198f13ce0dbe0f4747874def956dc15ca98f9308c29ed678afddbe989a04".to_owned(), "92ee53970444330e37716b98a9eb1c04d8e52eb1ffe08103fb2745cc1abc9a89".to_owned(), "5e83f32ed7edf764e50fc8cebf5b4d8b75cb9e42a296965514b033d49dae4ac4".to_owned(), "c1577ce5a4a22e089a2fd7547f7fea32b7b35808967149d0e7f96a2ecb8c4ba7".to_owned(), "fb5e94756f9f234641b27899b7fd63bb48f3b5f92c24266d76e6d4de16231b27".to_owned(), ), "every consensus-critical FCMP++ binding is a pinned KAT",);
         let mut mutated_randomness_policy = CURVE_PROVER_RANDOMNESS_POLICY_V1.to_vec();
         mutated_randomness_policy[0] ^= 1;
         let policy_mutation =
@@ -833,14 +685,8 @@ mod tests {
         assert_eq!(policy_mutation.parameter_id, first.parameter_id);
         assert_ne!(policy_mutation.parameter_digest, first.parameter_digest);
         assert_ne!(policy_mutation.verifier_digest, first.verifier_digest);
-        assert_eq!(
-            policy_mutation.statement_schema_digest,
-            first.statement_schema_digest
-        );
-        assert_ne!(
-            policy_mutation.engine_manifest_digest,
-            first.engine_manifest_digest
-        );
+        privacy_profiles_exact_check!(eq => policy_mutation.statement_schema_digest, first.statement_schema_digest);
+        privacy_profiles_exact_check!(ne => policy_mutation.engine_manifest_digest, first.engine_manifest_digest);
 
         let valid = fcmp_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact FCMP++ activation");
@@ -892,10 +738,7 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
@@ -904,42 +747,21 @@ mod tests {
         let first = compiled_bootle_lantern_profile_material_v1().expect("profile material");
         let second = compiled_bootle_lantern_profile_material_v1().expect("profile material");
         assert_eq!(first, second);
-        assert_eq!(
-            first.proof_system_id,
-            PrivacyProofSystemIdV1::LanternLnp22ModuleLinearNorm
-        );
+        privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::LanternLnp22ModuleLinearNorm);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeLanternLnp22);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::IrohaBootleLanternAnoncredV1
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::IrohaBootleLanternAnoncredV1);
         assert_eq!(APPLICATION_RING_DEGREE_V1, 64);
-        assert_eq!(
-            APPLICATION_RING_DEGREE_V1,
-            BOOTLE_LANTERN_MODEL_RING_DEGREE_V1
-        );
-        assert_eq!(
-            BOOTLE_LANTERN_APPLICATION_MODULUS_V1,
-            BOOTLE_LANTERN_MODEL_APPLICATION_MODULUS_V1
-        );
+        privacy_profiles_exact_check!(eq => APPLICATION_RING_DEGREE_V1, BOOTLE_LANTERN_MODEL_RING_DEGREE_V1);
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_APPLICATION_MODULUS_V1, BOOTLE_LANTERN_MODEL_APPLICATION_MODULUS_V1);
         assert_eq!(APPLICATION_ROWS_V1, 8);
         assert_eq!(APPLICATION_ROWS_V1, BOOTLE_LANTERN_MODEL_ATTRIBUTE_COUNT_V1);
         assert_eq!(APPLICATION_WITNESS_POLYNOMIALS_V1, 48);
-        assert_eq!(
-            BOOTLE_LANTERN_PARAMETER_SET_LABEL_V1,
-            b"falcon512-ntru-r512-as-r64-rank8-interleaved"
-        );
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_PARAMETER_SET_LABEL_V1, b"falcon512-ntru-r512-as-r64-rank8-interleaved");
         for required in [
             &b"BLNS-specialization-no-main-construction-reduction"[..],
             &b"rust-fn-dsa-workspace-0.3-daf14859b5aa3f8d75c42966ba7de83e6eb59997"[..],
         ] {
-            assert!(
-                BOOTLE_LANTERN_IMPLEMENTATION_PROVENANCE_V1
-                    .windows(required.len())
-                    .any(|window| window == required),
-                "implementation provenance omitted {}",
-                String::from_utf8_lossy(required)
-            );
+            privacy_profiles_exact_check!(bool => BOOTLE_LANTERN_IMPLEMENTATION_PROVENANCE_V1 .windows(required.len()) .any(|window| window == required), "implementation provenance omitted {}", String::from_utf8_lossy(required));
         }
         for (descriptor, required) in [
             (
@@ -1007,48 +829,24 @@ mod tests {
                 &b"sign-cache:issuance-local-persistent"[..],
             ),
         ] {
-            assert!(
-                descriptor
-                    .windows(required.len())
-                    .any(|window| window == required),
-                "compiled descriptor omitted {}",
-                String::from_utf8_lossy(required)
-            );
+            privacy_profiles_exact_check!(bool => descriptor .windows(required.len()) .any(|window| window == required), "compiled descriptor omitted {}", String::from_utf8_lossy(required));
         }
-        assert_eq!(
-            BOOTLE_LANTERN_SCOPE_APPLICATION_ACCEPTANCE_LIMIT_V1,
-            BOOTLE_LANTERN_APPLICATION_MODULUS_V1 * 5
-        );
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_SCOPE_APPLICATION_ACCEPTANCE_LIMIT_V1, BOOTLE_LANTERN_APPLICATION_MODULUS_V1 * 5);
         assert_eq!(BOOTLE_LANTERN_SCOPE_MAX_COEFFICIENT_ATTEMPTS_V1, 4_096);
         assert_eq!(CREDENTIAL_RANDOMNESS_POLYNOMIALS_V1, 16);
-        assert_eq!(
-            CREDENTIAL_RANDOMNESS_NORM_SQUARED_BOUND_V1,
-            RANDOMNESS_NORM_SQUARED_BOUND_V1
-        );
+        privacy_profiles_exact_check!(eq => CREDENTIAL_RANDOMNESS_NORM_SQUARED_BOUND_V1, RANDOMNESS_NORM_SQUARED_BOUND_V1);
         assert_eq!(MAX_CREDENTIAL_RANDOMNESS_VECTOR_ATTEMPTS_V1, 64);
         assert_eq!(MAX_CREDENTIAL_RANDOMNESS_COEFFICIENT_PROPOSALS_V1, 256);
-        assert_eq!(
-            MAX_BOOTLE_LANTERN_ISSUER_KEYGEN_CANDIDATES_V1,
-            BOOTLE_LANTERN_FALCON512_DEFAULT_KEYGEN_CANDIDATES_V1
-        );
+        privacy_profiles_exact_check!(eq => MAX_BOOTLE_LANTERN_ISSUER_KEYGEN_CANDIDATES_V1, BOOTLE_LANTERN_FALCON512_DEFAULT_KEYGEN_CANDIDATES_V1);
         assert_eq!(MAX_BOOTLE_LANTERN_AUTHORIZATION_ID_ATTEMPTS_V1, 4);
         assert_eq!(MAX_BOOTLE_LANTERN_AUTHORIZATION_LIFETIME_BLOCKS_V1, 4_096);
         assert_eq!(MAX_BOOTLE_LANTERN_PREIMAGE_ATTEMPTS_V1, 64);
         assert_eq!(BOOTLE_LANTERN_ISSUANCE_STORE_MAX_RECORD_BYTES_V1, 3_310);
         assert_eq!(BOOTLE_LANTERN_ISSUANCE_STORE_HARD_MAX_RECORDS_V1, 1_000_000);
-        assert_eq!(
-            BOOTLE_LANTERN_ISSUANCE_STORE_HARD_MAX_TOTAL_BYTES_V1,
-            3_310_000_000
-        );
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_ISSUANCE_STORE_HARD_MAX_TOTAL_BYTES_V1, 3_310_000_000);
         assert_eq!(BOOTLE_LANTERN_ISSUANCE_STORE_DEFAULT_MAX_RECORDS_V1, 4_096);
-        assert_eq!(
-            BOOTLE_LANTERN_ISSUANCE_STORE_DEFAULT_MAX_TOTAL_BYTES_V1,
-            13_557_760
-        );
-        assert_eq!(
-            BOOTLE_LANTERN_ISSUANCE_STORE_DEFAULT_RETENTION_BLOCKS_V1,
-            4_096
-        );
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_ISSUANCE_STORE_DEFAULT_MAX_TOTAL_BYTES_V1, 13_557_760);
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_ISSUANCE_STORE_DEFAULT_RETENTION_BLOCKS_V1, 4_096);
         assert_eq!(BLIND_ISSUANCE_AUTHORIZATION_BYTES_V1, 320);
         assert_eq!(BLIND_ISSUANCE_REQUEST_BYTES_V1, 71_576);
         assert_eq!(BLIND_ISSUANCE_REQUEST_HEADER_BYTES_V1, 16);
@@ -1060,16 +858,10 @@ mod tests {
         assert_eq!(BLIND_ISSUANCE_RESPONSE_BYTES_V1, 3_176);
         assert_eq!(BLIND_ISSUANCE_REQUEST_PROOF_MAGIC_V1, *b"ILB1");
         assert_eq!(BLIND_ISSUANCE_REQUEST_PROOF_PURPOSE_TAG_V1, 1);
-        assert_eq!(
-            BOOTLE_LANTERN_CREDENTIAL_SCOPE_DIGEST_DOMAIN_V1,
-            b"iroha.privacy.bootle-lantern.credential-scope-digest.v1"
-        );
+        privacy_profiles_exact_check!(eq => BOOTLE_LANTERN_CREDENTIAL_SCOPE_DIGEST_DOMAIN_V1, b"iroha.privacy.bootle-lantern.credential-scope-digest.v1");
         assert_ne!(bootle_lantern_issuer_profile_digest_v1(), [0; 32]);
         assert_eq!(BOOTLE_LANTERN_PROOF_BYTES_V1, 70_344);
-        assert!(
-            u64::try_from(BOOTLE_LANTERN_PROOF_BYTES_V1).expect("proof size fits u64")
-                <= u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-        );
+        privacy_profiles_exact_check!(bool => u64::try_from(BOOTLE_LANTERN_PROOF_BYTES_V1).expect("proof size fits u64") <= u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1));
         assert_ne!(public_parameter_seed_v1(), [0; 32]);
         for digest in [
             *first.parameter_id.as_bytes(),
@@ -1080,23 +872,7 @@ mod tests {
         ] {
             assert_ne!(digest, [0; 32]);
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "55bea016d0919cde8d24b54bb35eb01f7578a9a91189aececa34c7fc1b90e75c".to_owned(),
-                "6a0b33463d71f6aec27ad330ae4424e3ed317a841dc1a0d79c5389905072ffc9".to_owned(),
-                "7733ada1295556a13c3f626f270d1287324e28e987613d97e1e1605ff4d22ce8".to_owned(),
-                "9c7c4f65128a4d924955b8b0fb6bfcc56ec34d14224ddfefebe32771c19a9e54".to_owned(),
-                "e613fbbaf3e0470524a2924e72e5f8adc93c3950a26c5a4e9af8b7a74b88078b".to_owned(),
-            ),
-            "every consensus-critical Bootle/Lantern binding is a pinned KAT"
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "55bea016d0919cde8d24b54bb35eb01f7578a9a91189aececa34c7fc1b90e75c".to_owned(), "6a0b33463d71f6aec27ad330ae4424e3ed317a841dc1a0d79c5389905072ffc9".to_owned(), "7733ada1295556a13c3f626f270d1287324e28e987613d97e1e1605ff4d22ce8".to_owned(), "9c7c4f65128a4d924955b8b0fb6bfcc56ec34d14224ddfefebe32771c19a9e54".to_owned(), "e613fbbaf3e0470524a2924e72e5f8adc93c3950a26c5a4e9af8b7a74b88078b".to_owned(), ), "every consensus-critical Bootle/Lantern binding is a pinned KAT");
 
         if !BOOTLE_LANTERN_FULL_ENGINE_AVAILABLE_V1 {
             return;
@@ -1153,44 +929,24 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
     #[test]
     fn bootle_lantern_complete_sampling_profile_is_parameter_bound_and_kat_pinned() {
-        assert!(
-            BOOTLE_LANTERN_TRANSCRIPT_SCHEMA_V1
-                .windows(b"max-rejected-uniform-draws-per-coefficient=4096".len())
-                .any(|window| { window == b"max-rejected-uniform-draws-per-coefficient=4096" })
-        );
+        privacy_profiles_exact_check!(bool => BOOTLE_LANTERN_TRANSCRIPT_SCHEMA_V1 .windows(b"max-rejected-uniform-draws-per-coefficient=4096".len()) .any(|window| { window == b"max-rejected-uniform-draws-per-coefficient=4096" }));
 
         let public_parameter_seed = public_parameter_seed_v1();
         let sampling_profile_digest = bootle_sampling_profile_digest_v1();
-        assert_eq!(
-            hex::encode(sampling_profile_digest),
-            "6e037c7342b327b75df5621f999506799174254ca7a7846d7549a6526f6ef897"
-        );
+        privacy_profiles_exact_check!(eq => hex::encode(sampling_profile_digest), "6e037c7342b327b75df5621f999506799174254ca7a7846d7549a6526f6ef897");
         let governed =
             bootle_lantern_parameter_digest_v1(&public_parameter_seed, &sampling_profile_digest);
-        assert_eq!(
-            hex::encode(governed),
-            "6a0b33463d71f6aec27ad330ae4424e3ed317a841dc1a0d79c5389905072ffc9"
-        );
+        privacy_profiles_exact_check!(eq => hex::encode(governed), "6a0b33463d71f6aec27ad330ae4424e3ed317a841dc1a0d79c5389905072ffc9");
         for index in 0..sampling_profile_digest.len() {
             let mut mutated_sampling_profile_digest = sampling_profile_digest;
             mutated_sampling_profile_digest[index] ^= 1;
-            assert_ne!(
-                governed,
-                bootle_lantern_parameter_digest_v1(
-                    &public_parameter_seed,
-                    &mutated_sampling_profile_digest
-                ),
-                "sampling-profile digest byte {index} was not parameter-bound"
-            );
+            privacy_profiles_exact_check!(ne => governed, bootle_lantern_parameter_digest_v1( &public_parameter_seed, &mutated_sampling_profile_digest ), "sampling-profile digest byte {index} was not parameter-bound");
         }
     }
 
@@ -1203,19 +959,10 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.proof_system_id, PrivacyProofSystemIdV1::Halo2IpaPasta);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeHalo2Orchard);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 {
-                max_action_count: ORCHARD_MODEL_MAX_ACTIONS_V1,
-            })
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(OrchardActivationLimitsV1 { max_action_count: ORCHARD_MODEL_MAX_ACTIONS_V1, }));
         assert_eq!(ORCHARD_ENGINE_MAX_ACTIONS_V1, 2);
         assert_eq!(ORCHARD_MODEL_MAX_ACTIONS_V1, 2);
-        assert!(
-            orchard_authorization_wire_size_v1(2).expect("wire size")
-                <= usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1)
-                    .expect("global proof cap fits usize")
-        );
+        privacy_profiles_exact_check!(bool => orchard_authorization_wire_size_v1(2).expect("wire size") <= usize::try_from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) .expect("global proof cap fits usize"));
         assert_ne!(orchard_empty_root_v1(), [0; 32]);
         for digest in [
             *first.parameter_id.as_bytes(),
@@ -1245,44 +992,13 @@ mod tests {
             let policy_mutation =
                 compiled_orchard_profile_v1_with_randomness_policies(source_policy, bridge_policy)
                     .expect("structurally valid Orchard policy mutation");
-            assert_eq!(
-                policy_mutation.parameter_id, first.parameter_id,
-                "{label} policy changed the parameter family"
-            );
-            assert_ne!(
-                policy_mutation.parameter_digest, first.parameter_digest,
-                "{label} policy was not parameter-bound"
-            );
-            assert_ne!(
-                policy_mutation.verifier_digest, first.verifier_digest,
-                "{label} policy was not verifier-bound"
-            );
-            assert_eq!(
-                policy_mutation.statement_schema_digest, first.statement_schema_digest,
-                "{label} policy changed the statement schema"
-            );
-            assert_ne!(
-                policy_mutation.engine_manifest_digest, first.engine_manifest_digest,
-                "{label} policy was not engine-manifest-bound"
-            );
+            privacy_profiles_exact_check!(eq => policy_mutation.parameter_id, first.parameter_id, "{label} policy changed the parameter family");
+            privacy_profiles_exact_check!(ne => policy_mutation.parameter_digest, first.parameter_digest, "{label} policy was not parameter-bound");
+            privacy_profiles_exact_check!(ne => policy_mutation.verifier_digest, first.verifier_digest, "{label} policy was not verifier-bound");
+            privacy_profiles_exact_check!(eq => policy_mutation.statement_schema_digest, first.statement_schema_digest, "{label} policy changed the statement schema");
+            privacy_profiles_exact_check!(ne => policy_mutation.engine_manifest_digest, first.engine_manifest_digest, "{label} policy was not engine-manifest-bound");
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "8d5a2946c58314ac12d2968ffe9e8e0c672e3bbceefaaefad6a87420ea7dd212".to_owned(),
-                "b27b73d59151415e21b158c75ed9371cccd795655b604e4a6b53db621660b66e".to_owned(),
-                "c788016923d55e5455f3114735999f3c01f06aac8e7af2ce2bed4968b29800ea".to_owned(),
-                "0412d379f8cbf01109d994bc74f148a13e38fc64350308597c047a0e6ec95fd9".to_owned(),
-                "25f22d98c4f37d513361402fa5730caf214d097b624b2abd848dd932da39751e".to_owned(),
-            ),
-            "every consensus-critical Orchard profile binding is a pinned KAT"
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "8d5a2946c58314ac12d2968ffe9e8e0c672e3bbceefaaefad6a87420ea7dd212".to_owned(), "b27b73d59151415e21b158c75ed9371cccd795655b604e4a6b53db621660b66e".to_owned(), "c788016923d55e5455f3114735999f3c01f06aac8e7af2ce2bed4968b29800ea".to_owned(), "0412d379f8cbf01109d994bc74f148a13e38fc64350308597c047a0e6ec95fd9".to_owned(), "25f22d98c4f37d513361402fa5730caf214d097b624b2abd848dd932da39751e".to_owned(), ), "every consensus-critical Orchard profile binding is a pinned KAT");
 
         let valid = orchard_activation();
         validate_compiled_privacy_activation_v1(&valid).expect("exact profile");
@@ -1308,10 +1024,7 @@ mod tests {
     #[test]
     fn zk_ace_remains_fail_closed_without_a_sound_compiled_profile() {
         let protocol_id = PrivacyProtocolIdV1::ZkAcePqAuthorizationV0;
-        assert_eq!(
-            compiled_privacy_profile_v1(protocol_id),
-            Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id })
-        );
+        privacy_profiles_exact_check!(eq => compiled_privacy_profile_v1(protocol_id), Err(CompiledPrivacyProfileErrorV1::EngineUnavailable { protocol_id }));
     }
 
     #[cfg(feature = "zk-stark")]
@@ -1322,15 +1035,9 @@ mod tests {
         let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0)
             .expect("profile");
         assert_eq!(first, second);
-        assert_eq!(
-            first.proof_system_id,
-            PrivacyProofSystemIdV1::StarkFriSha256Goldilocks
-        );
+        privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::StarkFriSha256Goldilocks);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeGoldilocksStarkFri);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::ZkAcePqAuthorizationV0
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::ZkAcePqAuthorizationV0);
         assert!(ZK_ACE_PRIVACY_MAX_PROOF_BYTES_V1 <= TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1);
         assert_ne!(zk_ace_compiled_profile_digest_v1(), [0; 32]);
         for digest in [
@@ -1342,22 +1049,7 @@ mod tests {
         ] {
             assert_ne!(digest, [0; 32]);
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "7f6efa99b249c5a95d2828338ffd533bd3e2e3cb8748f9bef984d34783cd727c".to_owned(),
-                "eccf8e390650afa055dd617a18094f064eea06b1a9116fe9d6443d2f8ffb184f".to_owned(),
-                "c6862c2f31dd4121b92af8fb272580101cc79344aea739a1b90f6cf8501b7509".to_owned(),
-                "fc01374c09dc173e7c184f790fb959c495457ee8490eb3b18b48a802e5aa1d4e".to_owned(),
-                "a94a0f8cfa1762a38921c47777c1c8ce22a82f0e9bb8ebf0857f51347ed73531".to_owned(),
-            )
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "7f6efa99b249c5a95d2828338ffd533bd3e2e3cb8748f9bef984d34783cd727c".to_owned(), "eccf8e390650afa055dd617a18094f064eea06b1a9116fe9d6443d2f8ffb184f".to_owned(), "c6862c2f31dd4121b92af8fb272580101cc79344aea739a1b90f6cf8501b7509".to_owned(), "fc01374c09dc173e7c184f790fb959c495457ee8490eb3b18b48a802e5aa1d4e".to_owned(), "a94a0f8cfa1762a38921c47777c1c8ce22a82f0e9bb8ebf0857f51347ed73531".to_owned(), ));
     }
 
     #[cfg(feature = "zk-stark")]
@@ -1410,10 +1102,7 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
@@ -1422,15 +1111,8 @@ mod tests {
         let expected = CompiledPrivacyProfileErrorV1::EngineUnavailable {
             protocol_id: PrivacyProtocolIdV1::IrohaZkAmsV1,
         };
-        assert_eq!(
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1),
-            Err(expected)
-        );
-        assert_eq!(
-            compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1),
-            Err(expected),
-            "the unavailable result must be deterministic"
-        );
+        privacy_profiles_exact_check!(eq => compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1), Err(expected));
+        privacy_profiles_exact_check!(eq => compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaZkAmsV1), Err(expected), "the unavailable result must be deterministic");
 
         let candidate = zk_ams_release_candidate_profile_material_v1()
             .expect("release-candidate profile material derives independently of activation");
@@ -1451,11 +1133,7 @@ mod tests {
                 activate_at_height: 400,
             }),
         );
-        assert_eq!(
-            validate_compiled_privacy_activation_v1(&candidate_activation),
-            Err(CompiledPrivacyProfileValidationErrorV1::Profile(expected)),
-            "release-candidate material must never bypass the production readiness gate",
-        );
+        privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&candidate_activation), Err(CompiledPrivacyProfileValidationErrorV1::Profile(expected)), "release-candidate material must never bypass the production readiness gate",);
 
         let readiness =
             iroha_zkp_halo2::vega::zk_ams_mkhe_readiness_v1().expect("candidate readiness derives");
@@ -1480,10 +1158,7 @@ mod tests {
         assert_ne!(original, reordered);
         assert_ne!(original, retyped);
         assert_ne!(reordered, retyped);
-        assert_eq!(
-            original,
-            canonical_schema_digest_v1::<SchemaOrderAb>().expect("schema")
-        );
+        privacy_profiles_exact_check!(eq => original, canonical_schema_digest_v1::<SchemaOrderAb>().expect("schema"));
     }
 
     #[test]
@@ -1491,14 +1166,8 @@ mod tests {
         let equivalent =
             canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases");
         assert_ne!(equivalent, [0; 32]);
-        assert_eq!(
-            canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases"),
-            equivalent
-        );
-        assert_eq!(
-            canonical_schema_digest_v1::<SchemaConflictingAliases>(),
-            Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId)
-        );
+        privacy_profiles_exact_check!(eq => canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases"), equivalent);
+        privacy_profiles_exact_check!(eq => canonical_schema_digest_v1::<SchemaConflictingAliases>(), Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId));
     }
 
     #[test]
@@ -1508,14 +1177,7 @@ mod tests {
         let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VeRangeTransparentRangeV1)
             .expect("profile");
         assert_eq!(first, second);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-                VeRangeActivationLimitsV1 {
-                    max_aggregation_count: 8,
-                }
-            )
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1( VeRangeActivationLimitsV1 { max_aggregation_count: 8, } ));
         for digest in [
             *first.parameter_id.as_bytes(),
             *first.parameter_digest.as_bytes(),
@@ -1525,22 +1187,7 @@ mod tests {
         ] {
             assert_ne!(digest, [0; 32]);
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "97e8be40e495bb6723db0ca73c04d2441ff166cf2163ddd2662c7e6a083f2c32".to_owned(),
-                "3d79fe744741f956cb589f45774f922b849cf93833e6a9ebdedf1f815f1b7b44".to_owned(),
-                "9b1a285d43ddc306b4d9ca6eac525b49b073f7d281ecf94299730613f683aa13".to_owned(),
-                "32c038ab076bf2cab61bb15ffd07675e64b6849fce6e935252160b640d11b5c4".to_owned(),
-                "5464e209f243f68189a84fad74e435aa78653d2fdd3458601787daf5479a45b0".to_owned(),
-            )
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "97e8be40e495bb6723db0ca73c04d2441ff166cf2163ddd2662c7e6a083f2c32".to_owned(), "3d79fe744741f956cb589f45774f922b849cf93833e6a9ebdedf1f815f1b7b44".to_owned(), "9b1a285d43ddc306b4d9ca6eac525b49b073f7d281ecf94299730613f683aa13".to_owned(), "32c038ab076bf2cab61bb15ffd07675e64b6849fce6e935252160b640d11b5c4".to_owned(), "5464e209f243f68189a84fad74e435aa78653d2fdd3458601787daf5479a45b0".to_owned(), ));
     }
 
     #[test]
@@ -1550,35 +1197,9 @@ mod tests {
         let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
             .expect("profile");
         assert_eq!(first, second);
-        assert_eq!(
-            PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
-            PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1
-        );
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1(
-                AnonymousPgcActivationLimitsV1 {
-                    max_anonymity_set_size: 64,
-                    max_recipient_count: 8,
-                }
-            )
-        );
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "58c1a93d39f23727ae8b5bbb661414f3dcadf2479575282cd7e3b9ebbb5589fc".to_owned(),
-                "ca09d19ed5f3bb56ba7432a67b7ad14697c4874ab7870ea53441e4df0624bd7b".to_owned(),
-                "aa352369f2a1fd0c9377414a2721728c35a95a4bc72497118e75c765edacd99e".to_owned(),
-                "080aaf7d1f9d44c5dad6a5adc393034715fbf428d1dd1e5b59e33808c110aa96".to_owned(),
-                "a74d8f690da89d50b9950e6d3496179f98bc6e60b71ec11e408c908aad73a81b".to_owned(),
-            )
-        );
+        privacy_profiles_exact_check!(eq => PGC_BOOTSTRAP_INITIAL_EPOCH_V1, PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1);
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::AnonymousPgcKOutOfNV1( AnonymousPgcActivationLimitsV1 { max_anonymity_set_size: 64, max_recipient_count: 8, } ));
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "58c1a93d39f23727ae8b5bbb661414f3dcadf2479575282cd7e3b9ebbb5589fc".to_owned(), "ca09d19ed5f3bb56ba7432a67b7ad14697c4874ab7870ea53441e4df0624bd7b".to_owned(), "aa352369f2a1fd0c9377414a2721728c35a95a4bc72497118e75c765edacd99e".to_owned(), "080aaf7d1f9d44c5dad6a5adc393034715fbf428d1dd1e5b59e33808c110aa96".to_owned(), "a74d8f690da89d50b9950e6d3496179f98bc6e60b71ec11e408c908aad73a81b".to_owned(), ));
     }
 
     #[test]
@@ -1590,10 +1211,7 @@ mod tests {
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
                 .expect("profile");
         assert_eq!(first, second);
-        assert_eq!(
-            first.proof_system_id,
-            PrivacyProofSystemIdV1::JindoPolynomialCommitment
-        );
+        privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::JindoPolynomialCommitment);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeJindo);
         assert_eq!(JINDO_NATIVE_PROOF_BYTES_V1, 331_912);
         assert_ne!(jindo_crs_digest_v1(), [0; 32]);
@@ -1604,38 +1222,10 @@ mod tests {
         let wire = core::str::from_utf8(JINDO_PROOF_WIRE_LABEL_V1)
             .expect("Jindo proof wire label is ASCII");
         for required in ["IJP2", "7-outer", "12-inner", "644-field", "no-IJP1"] {
-            assert!(
-                wire.contains(required),
-                "Jindo wire descriptor lost {required}"
-            );
+            privacy_profiles_exact_check!(bool => wire.contains(required), "Jindo wire descriptor lost {required}");
         }
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0(
-                JindoActivationLimitsV1 {
-                    max_polynomial_count: u32::try_from(JINDO_MAX_BATCH_SIZE_V1)
-                        .expect("fixed Jindo batch size fits u32"),
-                }
-            )
-        );
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-                hex::encode(jindo_crs_digest_v1()),
-            ),
-            (
-                "48bdc194dcd85c416db5b1c00e58dba42357098dfb807d060497d7495911692c".to_owned(),
-                "56c9d07c283889a824768299b65dd69e2b6befbd123434be8571d21b32b0794b".to_owned(),
-                "89fe6e1c19c8b4851bf33b66479fba2d747943442009679c8618158165fad76e".to_owned(),
-                "7b87a8f64c9345e3ce13c2f4ce02a183e3806a8d2cea0faf7b6b0a00491aed28".to_owned(),
-                "ae3bf287b0c3c0f8c3163db10a06f037f79e3a5967ed6a84eadb054cc809d95a".to_owned(),
-                "424603d0ab5f57eed76aa365ec100cb4ac583e10dc801727363b6e188f5edd27".to_owned(),
-            )
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::IrohaJindoPolynomialCommitmentV0( JindoActivationLimitsV1 { max_polynomial_count: u32::try_from(JINDO_MAX_BATCH_SIZE_V1) .expect("fixed Jindo batch size fits u32"), } ));
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), hex::encode(jindo_crs_digest_v1()), ), ( "48bdc194dcd85c416db5b1c00e58dba42357098dfb807d060497d7495911692c".to_owned(), "56c9d07c283889a824768299b65dd69e2b6befbd123434be8571d21b32b0794b".to_owned(), "89fe6e1c19c8b4851bf33b66479fba2d747943442009679c8618158165fad76e".to_owned(), "7b87a8f64c9345e3ce13c2f4ce02a183e3806a8d2cea0faf7b6b0a00491aed28".to_owned(), "ae3bf287b0c3c0f8c3163db10a06f037f79e3a5967ed6a84eadb054cc809d95a".to_owned(), "424603d0ab5f57eed76aa365ec100cb4ac583e10dc801727363b6e188f5edd27".to_owned(), ));
     }
 
     #[test]
@@ -1645,22 +1235,13 @@ mod tests {
         let second = compiled_privacy_profile_v1(PrivacyProtocolIdV1::VegaExistingCredentialZkV0)
             .expect("profile");
         assert_eq!(first, second);
-        assert_eq!(
-            first.proof_system_id,
-            PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256
-        );
+        privacy_profiles_exact_check!(eq => first.proof_system_id, PrivacyProofSystemIdV1::VegaNeutronNovaSpartanHyraxT256);
         assert_eq!(first.engine_id, PrivacyEngineIdV1::NativeVega);
-        assert_eq!(
-            first.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::VegaExistingCredentialZkV0
-        );
+        privacy_profiles_exact_check!(eq => first.protocol_limits, PrivacyProtocolActivationLimitsV1::VegaExistingCredentialZkV0);
         assert!(MAX_VEGA_PROOF_BYTES_V1 <= TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1 as usize);
         assert_ne!(vega_mdl_canonical_relation_digest_v1(), [0; 32]);
         assert_ne!(vega_mdl_compiled_profile_digest_v1(), [0; 32]);
-        assert_eq!(
-            vega_mdl_verifier_digest_v1().expect("canonical Vega-MC verifier digest"),
-            VEGA_MDL_CANONICAL_VERIFIER_DIGEST_V1,
-        );
+        privacy_profiles_exact_check!(eq => vega_mdl_verifier_digest_v1().expect("canonical Vega-MC verifier digest"), VEGA_MDL_CANONICAL_VERIFIER_DIGEST_V1,);
         for digest in [
             *first.parameter_id.as_bytes(),
             *first.parameter_digest.as_bytes(),
@@ -1670,22 +1251,7 @@ mod tests {
         ] {
             assert_ne!(digest, [0; 32]);
         }
-        assert_eq!(
-            (
-                hex::encode(first.parameter_id.as_bytes()),
-                hex::encode(first.parameter_digest.as_bytes()),
-                hex::encode(first.verifier_digest.as_bytes()),
-                hex::encode(first.statement_schema_digest.as_bytes()),
-                hex::encode(first.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "9fa2a07d17989e07bb7ff804bb408e95e127b80ab5e01258b77af9b00c82607d".to_owned(),
-                "cf6bb53805e982444751db072c04d8b52dd9e14712cb90bbf23f68bbf2650c82".to_owned(),
-                "6056ad21ff647212dcc81ff5508e5348400ca734a230073ac6367fa9c7b5ba3f".to_owned(),
-                "f45032acceaf4b65e5afe114ca1f87fde477a73040e07c60a2c99e831f4cdc63".to_owned(),
-                "c701b59a7083969770841a85a784608543c61e5849fed0670bfd97c2aa845009".to_owned(),
-            )
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(first.parameter_id.as_bytes()), hex::encode(first.parameter_digest.as_bytes()), hex::encode(first.verifier_digest.as_bytes()), hex::encode(first.statement_schema_digest.as_bytes()), hex::encode(first.engine_manifest_digest.as_bytes()), ), ( "9fa2a07d17989e07bb7ff804bb408e95e127b80ab5e01258b77af9b00c82607d".to_owned(), "cf6bb53805e982444751db072c04d8b52dd9e14712cb90bbf23f68bbf2650c82".to_owned(), "6056ad21ff647212dcc81ff5508e5348400ca734a230073ac6367fa9c7b5ba3f".to_owned(), "f45032acceaf4b65e5afe114ca1f87fde477a73040e07c60a2c99e831f4cdc63".to_owned(), "c701b59a7083969770841a85a784608543c61e5849fed0670bfd97c2aa845009".to_owned(), ));
     }
 
     #[test]
@@ -1757,10 +1323,7 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
@@ -1817,10 +1380,7 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
@@ -1865,10 +1425,7 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&changed),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&changed), Err(expected));
         }
     }
 
@@ -1887,14 +1444,8 @@ mod tests {
         assert_eq!(verange.parameter_id, verange_compiled.parameter_id);
         assert_eq!(verange.parameter_digest, verange_compiled.parameter_digest);
         assert_eq!(verange.verifier_digest, verange_compiled.verifier_digest);
-        assert_eq!(
-            verange.statement_schema_digest,
-            verange_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            verange.engine_manifest_digest,
-            verange_compiled.engine_manifest_digest
-        );
+        privacy_profiles_exact_check!(eq => verange.statement_schema_digest, verange_compiled.statement_schema_digest);
+        privacy_profiles_exact_check!(eq => verange.engine_manifest_digest, verange_compiled.engine_manifest_digest);
 
         let pgc_compiled = compiled_privacy_profile_v1(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1)
             .expect("PGC profile");
@@ -1909,14 +1460,8 @@ mod tests {
         assert_eq!(pgc.parameter_id, pgc_compiled.parameter_id);
         assert_eq!(pgc.parameter_digest, pgc_compiled.parameter_digest);
         assert_eq!(pgc.verifier_digest, pgc_compiled.verifier_digest);
-        assert_eq!(
-            pgc.statement_schema_digest,
-            pgc_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            pgc.engine_manifest_digest,
-            pgc_compiled.engine_manifest_digest
-        );
+        privacy_profiles_exact_check!(eq => pgc.statement_schema_digest, pgc_compiled.statement_schema_digest);
+        privacy_profiles_exact_check!(eq => pgc.engine_manifest_digest, pgc_compiled.engine_manifest_digest);
 
         let jindo_compiled =
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0)
@@ -1931,14 +1476,8 @@ mod tests {
         assert_eq!(jindo.parameter_id, jindo_compiled.parameter_id);
         assert_eq!(jindo.parameter_digest, jindo_compiled.parameter_digest);
         assert_eq!(jindo.verifier_digest, jindo_compiled.verifier_digest);
-        assert_eq!(
-            jindo.statement_schema_digest,
-            jindo_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            jindo.engine_manifest_digest,
-            jindo_compiled.engine_manifest_digest
-        );
+        privacy_profiles_exact_check!(eq => jindo.statement_schema_digest, jindo_compiled.statement_schema_digest);
+        privacy_profiles_exact_check!(eq => jindo.engine_manifest_digest, jindo_compiled.engine_manifest_digest);
 
         let orchard_compiled =
             compiled_privacy_profile_v1(PrivacyProtocolIdV1::OrchardHalo2ActionsV1)
@@ -1952,14 +1491,8 @@ mod tests {
         assert_eq!(orchard.parameter_id, orchard_compiled.parameter_id);
         assert_eq!(orchard.parameter_digest, orchard_compiled.parameter_digest);
         assert_eq!(orchard.verifier_digest, orchard_compiled.verifier_digest);
-        assert_eq!(
-            orchard.statement_schema_digest,
-            orchard_compiled.statement_schema_digest
-        );
-        assert_eq!(
-            orchard.engine_manifest_digest,
-            orchard_compiled.engine_manifest_digest
-        );
+        privacy_profiles_exact_check!(eq => orchard.statement_schema_digest, orchard_compiled.statement_schema_digest);
+        privacy_profiles_exact_check!(eq => orchard.engine_manifest_digest, orchard_compiled.engine_manifest_digest);
     }
 
     #[test]
@@ -2052,10 +1585,7 @@ mod tests {
         invalid.push(wrong_variant);
 
         for activation in invalid {
-            assert_eq!(
-                validate_compiled_privacy_activation_v1(&activation),
-                Err(CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_v1(&activation), Err(CompiledPrivacyProfileValidationErrorV1::ProtocolLimitsMismatch));
         }
     }
 
@@ -2063,35 +1593,13 @@ mod tests {
     fn zk_x509_compiled_activation_is_complete_and_immutable() {
         let candidate = zk_x509_release_candidate_profile_material_v1()
             .expect("release candidate profile material");
-        assert_eq!(
-            (
-                hex::encode(candidate.parameter_id.as_bytes()),
-                hex::encode(candidate.parameter_digest.as_bytes()),
-                hex::encode(candidate.verifier_digest.as_bytes()),
-                hex::encode(candidate.statement_schema_digest.as_bytes()),
-                hex::encode(candidate.engine_manifest_digest.as_bytes()),
-            ),
-            (
-                "1ef8a47c6314a4a91e4446086b8c0c7110879e7770b441c663c1c398d5ea518b".to_owned(),
-                "19c064109579bf83809043cec4e1ea9744af3486251e5253911f4d87634999ff".to_owned(),
-                "4a7f1f34a569d9b5cedc137e12df012eee740dd32dbf2dff375b7f1b08766c0c".to_owned(),
-                "f228f0d842277d2df246a1e6aa66880726a617d669e176efa37ad5a106bc7f60".to_owned(),
-                "709883293be4fb2c89740490724394990c8f4d600c2b8e0a41a9539bd2211fdb".to_owned(),
-            ),
-            "every consensus-critical zk-X.509 binding is a pinned KAT",
-        );
+        privacy_profiles_exact_check!(eq => ( hex::encode(candidate.parameter_id.as_bytes()), hex::encode(candidate.parameter_digest.as_bytes()), hex::encode(candidate.verifier_digest.as_bytes()), hex::encode(candidate.statement_schema_digest.as_bytes()), hex::encode(candidate.engine_manifest_digest.as_bytes()), ), ( "1ef8a47c6314a4a91e4446086b8c0c7110879e7770b441c663c1c398d5ea518b".to_owned(), "19c064109579bf83809043cec4e1ea9744af3486251e5253911f4d87634999ff".to_owned(), "4a7f1f34a569d9b5cedc137e12df012eee740dd32dbf2dff375b7f1b08766c0c".to_owned(), "f228f0d842277d2df246a1e6aa66880726a617d669e176efa37ad5a106bc7f60".to_owned(), "709883293be4fb2c89740490724394990c8f4d600c2b8e0a41a9539bd2211fdb".to_owned(), ), "every consensus-critical zk-X.509 binding is a pinned KAT",);
         let valid = zk_x509_activation();
         validate_compiled_privacy_activation_against_profile_v1(&valid, &candidate)
             .expect("exact release-pinned zk-X.509 activation");
-        assert_eq!(
-            valid.proof_system_id,
-            PrivacyProofSystemIdV1::StarkFriSha256Goldilocks
-        );
+        privacy_profiles_exact_check!(eq => valid.proof_system_id, PrivacyProofSystemIdV1::StarkFriSha256Goldilocks);
         assert_eq!(valid.engine_id, PrivacyEngineIdV1::NativeGoldilocksStarkFri);
-        assert_eq!(
-            valid.protocol_limits,
-            PrivacyProtocolActivationLimitsV1::IrohaZkX509StarkP256V0
-        );
+        privacy_profiles_exact_check!(eq => valid.protocol_limits, PrivacyProtocolActivationLimitsV1::IrohaZkX509StarkP256V0);
 
         let mutations: [(
             CompiledPrivacyProfileValidationErrorV1,
@@ -2146,18 +1654,12 @@ mod tests {
         for (expected, mutate) in mutations {
             let mut changed = valid;
             mutate(&mut changed);
-            assert_eq!(
-                validate_compiled_privacy_activation_against_profile_v1(&changed, &candidate),
-                Err(expected)
-            );
+            privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_against_profile_v1(&changed, &candidate), Err(expected));
         }
 
         let mut wrong_protocol = valid;
         wrong_protocol.protocol_id = PrivacyProtocolIdV1::VeRangeTransparentRangeV1;
-        assert_eq!(
-            validate_compiled_privacy_activation_against_profile_v1(&wrong_protocol, &candidate),
-            Err(CompiledPrivacyProfileValidationErrorV1::ProtocolMismatch)
-        );
+        privacy_profiles_exact_check!(eq => validate_compiled_privacy_activation_against_profile_v1(&wrong_protocol, &candidate), Err(CompiledPrivacyProfileValidationErrorV1::ProtocolMismatch));
     }
 
     #[test]

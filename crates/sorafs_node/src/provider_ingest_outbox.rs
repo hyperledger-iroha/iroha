@@ -5,6 +5,19 @@
 //! binding, source-delivery crash state, and the exact signed completion
 //! transaction required for reconciliation.
 
+#[cfg(test)]
+macro_rules! provider_outbox_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::BTreeSet,
     fmt,
@@ -6991,10 +7004,7 @@ mod tests {
             {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "checkpoint worker did not finish the released operation"
-            );
+            provider_outbox_exact_check!(bool => Instant::now() < deadline, "checkpoint worker did not finish the released operation");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -7006,10 +7016,7 @@ mod tests {
     ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while runtime.operation_calls(operation) < minimum_calls {
-            assert!(
-                Instant::now() < deadline,
-                "checkpoint worker did not enter the expected operation"
-            );
+            provider_outbox_exact_check!(bool => Instant::now() < deadline, "checkpoint worker did not enter the expected operation");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -7026,28 +7033,16 @@ mod tests {
         let record = ProviderIngestSealedCheckpointRecordV1::new(1, None, None, checkpoint_bytes);
         let mut tampered_bytes = record.clone();
         tampered_bytes.checkpoint_bytes[0] ^= 0x80;
-        assert_eq!(
-            tampered_bytes.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => tampered_bytes.validate(policy().checkpoint_max_bytes), Err(ProviderIngestOutboxError::InvalidSealedCheckpoint));
         let mut tampered_digest = record.clone();
         tampered_digest.checkpoint_digest[0] ^= 0x80;
-        assert_eq!(
-            tampered_digest.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => tampered_digest.validate(policy().checkpoint_max_bytes), Err(ProviderIngestOutboxError::InvalidSealedCheckpoint));
         let mut tampered_revision = record.clone();
         tampered_revision.revision[0] ^= 0x80;
-        assert_eq!(
-            tampered_revision.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => tampered_revision.validate(policy().checkpoint_max_bytes), Err(ProviderIngestOutboxError::InvalidSealedCheckpoint));
         let mut tampered_lineage = record;
         tampered_lineage.predecessor_revision = Some([0xA5; 32]);
-        assert_eq!(
-            tampered_lineage.validate(policy().checkpoint_max_bytes),
-            Err(ProviderIngestOutboxError::InvalidSealedCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => tampered_lineage.validate(policy().checkpoint_max_bytes), Err(ProviderIngestOutboxError::InvalidSealedCheckpoint));
     }
 
     #[test]
@@ -7058,10 +7053,7 @@ mod tests {
         runtime.set_qualification(ProviderIngestCheckpointProviderQualificationV1::new(
             2, [0x76; 32],
         ));
-        assert_eq!(
-            outbox.finalized_cursor_high_water(),
-            Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch)
-        );
+        provider_outbox_exact_check!(eq => outbox.finalized_cursor_high_water(), Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch));
         drop(outbox);
 
         let substituted = Arc::new(TestCheckpointRuntime::new(0x77));
@@ -7070,15 +7062,7 @@ mod tests {
             revision: 1,
             policy_digest: [0x77; 32],
         };
-        assert!(matches!(
-            ProviderIngestOutbox::open_with_checkpoint_authority(
-                checkpoint_path(&directory),
-                policy(),
-                configured,
-                substituted,
-            ),
-            Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open_with_checkpoint_authority( checkpoint_path(&directory), policy(), configured, substituted, ), Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch) ));
 
         let stale = Arc::new(TestCheckpointRuntime::new(0x7B));
         let stale_binding = ProviderIngestCheckpointProviderBindingV1 {
@@ -7086,15 +7070,7 @@ mod tests {
             revision: 2,
             policy_digest: [0x7B; 32],
         };
-        assert!(matches!(
-            ProviderIngestOutbox::open_with_checkpoint_authority(
-                checkpoint_path(&directory),
-                policy(),
-                stale_binding,
-                stale,
-            ),
-            Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open_with_checkpoint_authority( checkpoint_path(&directory), policy(), stale_binding, stale, ), Err(ProviderIngestOutboxError::CheckpointProviderIdentityMismatch) ));
 
         let test_marked = Arc::new(TestCheckpointRuntime::new(0x78));
         let invalid_binding = ProviderIngestCheckpointProviderBindingV1 {
@@ -7102,15 +7078,7 @@ mod tests {
             revision: 1,
             policy_digest: [0x78; 32],
         };
-        assert!(matches!(
-            ProviderIngestOutbox::open_with_checkpoint_authority(
-                checkpoint_path(&directory),
-                policy(),
-                invalid_binding,
-                test_marked,
-            ),
-            Err(ProviderIngestOutboxError::InvalidCheckpointProviderBinding)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open_with_checkpoint_authority( checkpoint_path(&directory), policy(), invalid_binding, test_marked, ), Err(ProviderIngestOutboxError::InvalidCheckpointProviderBinding) ));
     }
 
     #[test]
@@ -7122,17 +7090,8 @@ mod tests {
             ProviderIngestCheckpointProviderQualificationV1::new(2, [0x7A; 32]),
         );
 
-        assert_eq!(
-            outbox.observe_finalized_snapshot(cursor(10), finalized_block_time_ms(cursor(10))),
-            Err(ProviderIngestOutboxError::CheckpointAuthorityAmbiguous)
-        );
-        assert_eq!(
-            runtime
-                .latest()
-                .expect("post-CAS authoritative record")
-                .checkpoint_sequence,
-            2
-        );
+        provider_outbox_exact_check!(eq => outbox.observe_finalized_snapshot(cursor(10), finalized_block_time_ms(cursor(10))), Err(ProviderIngestOutboxError::CheckpointAuthorityAmbiguous));
+        provider_outbox_exact_check!(eq => runtime .latest() .expect("post-CAS authoritative record") .checkpoint_sequence, 2);
     }
 
     fn signer_policy(revision: u64) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -7570,61 +7529,30 @@ mod tests {
     fn repeated_unchecked_authority_observation_is_idempotent() {
         let owner = completed_by(0xA0);
         let mut completion = StoredCompletionDeliveryV1::default();
-        assert_eq!(
-            observe_finalized_completion_authority(
-                &mut completion,
-                Some(&owner),
-                ProviderIngestSignerPolicyObservationV1::NotChecked,
-                cursor(8),
-            ),
-            Ok(true)
-        );
+        provider_outbox_exact_check!(eq => observe_finalized_completion_authority( &mut completion, Some(&owner), ProviderIngestSignerPolicyObservationV1::NotChecked, cursor(8), ), Ok(true));
 
         let retained = completion.clone();
-        assert_eq!(
-            observe_finalized_completion_authority(
-                &mut completion,
-                Some(&owner),
-                ProviderIngestSignerPolicyObservationV1::NotChecked,
-                cursor(8),
-            ),
-            Ok(false)
-        );
+        provider_outbox_exact_check!(eq => observe_finalized_completion_authority( &mut completion, Some(&owner), ProviderIngestSignerPolicyObservationV1::NotChecked, cursor(8), ), Ok(false));
         assert_eq!(completion, retained);
     }
 
     #[test]
     fn checkpoint_finalized_high_water_requires_a_complete_nonzero_time_pair() {
         let mut checkpoint = ProviderIngestOutboxCheckpointV1::default();
-        assert_eq!(
-            validate_checkpoint_finalized_high_water(&checkpoint),
-            Ok(())
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint_finalized_high_water(&checkpoint), Ok(()));
 
         checkpoint.finalized_cursor_high_water = Some(cursor(8));
-        assert_eq!(
-            validate_checkpoint_finalized_high_water(&checkpoint),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint_finalized_high_water(&checkpoint), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_block_time_ms_high_water = Some(8_000);
-        assert_eq!(
-            validate_checkpoint_finalized_high_water(&checkpoint),
-            Ok(())
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint_finalized_high_water(&checkpoint), Ok(()));
 
         checkpoint.finalized_block_time_ms_high_water = Some(0);
-        assert_eq!(
-            validate_checkpoint_finalized_high_water(&checkpoint),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint_finalized_high_water(&checkpoint), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_cursor_high_water = None;
         checkpoint.finalized_block_time_ms_high_water = Some(8_000);
-        assert_eq!(
-            validate_checkpoint_finalized_high_water(&checkpoint),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint_finalized_high_water(&checkpoint), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -7637,16 +7565,10 @@ mod tests {
 
         let mut invalid_checkpoint_deadline = policy();
         invalid_checkpoint_deadline.checkpoint_operation_timeout_ms = 0;
-        assert_eq!(
-            invalid_checkpoint_deadline.validate(),
-            Err(ProviderIngestOutboxError::InvalidPolicy)
-        );
+        provider_outbox_exact_check!(eq => invalid_checkpoint_deadline.validate(), Err(ProviderIngestOutboxError::InvalidPolicy));
         invalid_checkpoint_deadline.checkpoint_operation_timeout_ms =
             PROVIDER_INGEST_CHECKPOINT_OPERATION_TIMEOUT_MAX_MS_V1 + 1;
-        assert_eq!(
-            invalid_checkpoint_deadline.validate(),
-            Err(ProviderIngestOutboxError::InvalidPolicy)
-        );
+        provider_outbox_exact_check!(eq => invalid_checkpoint_deadline.validate(), Err(ProviderIngestOutboxError::InvalidPolicy));
 
         let mut exact = policy();
         exact.max_active_entries = 1;
@@ -7660,28 +7582,16 @@ mod tests {
                 exact.max_signed_transaction_bytes,
             )
             .expect("exact checked capacity");
-        assert_eq!(
-            exact.checkpoint_max_bytes,
-            provider_ingest_outbox_defaults::CHECKPOINT_CANONICAL_OVERHEAD_BYTES_V1
-                + 2 * exact.max_signed_transaction_bytes
-                + provider_ingest_outbox_defaults::ACTIVE_ENTRY_CANONICAL_OVERHEAD_BYTES_V1
-                + provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1
-        );
+        provider_outbox_exact_check!(eq => exact.checkpoint_max_bytes, provider_ingest_outbox_defaults::CHECKPOINT_CANONICAL_OVERHEAD_BYTES_V1 + 2 * exact.max_signed_transaction_bytes + provider_ingest_outbox_defaults::ACTIVE_ENTRY_CANONICAL_OVERHEAD_BYTES_V1 + provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1);
         exact.validate().expect("exact capacity boundary fits");
 
         exact.checkpoint_max_bytes -= 1;
-        assert_eq!(
-            exact.validate(),
-            Err(ProviderIngestOutboxError::InvalidPolicy)
-        );
+        provider_outbox_exact_check!(eq => exact.validate(), Err(ProviderIngestOutboxError::InvalidPolicy));
 
         let mut overflow = policy();
         overflow.max_active_entries = usize::MAX;
         overflow.checkpoint_max_bytes = u64::MAX;
-        assert_eq!(
-            overflow.validate(),
-            Err(ProviderIngestOutboxError::InvalidPolicy)
-        );
+        provider_outbox_exact_check!(eq => overflow.validate(), Err(ProviderIngestOutboxError::InvalidPolicy));
     }
 
     #[test]
@@ -7707,30 +7617,14 @@ mod tests {
             .len()
             .checked_add(signed_transaction_bytes.len())
             .expect("fixture retained payload bytes");
-        assert!(
-            active_bytes.len()
-                <= retained_payload_bytes
-                    + usize::try_from(
-                        provider_ingest_outbox_defaults::ACTIVE_ENTRY_CANONICAL_OVERHEAD_BYTES_V1,
-                    )
-                    .expect("active overhead fits usize")
-        );
+        provider_outbox_exact_check!(bool => active_bytes.len() <= retained_payload_bytes + usize::try_from( provider_ingest_outbox_defaults::ACTIVE_ENTRY_CANONICAL_OVERHEAD_BYTES_V1, ) .expect("active overhead fits usize"));
         encode_provider_ingest_checkpoint(&checkpoint, policy())
             .expect("canonical active fixture fits configured checkpoint");
     }
 
     #[test]
     fn canonical_terminal_fixture_fits_derived_structural_charge_and_capacity_boundary() {
-        assert!(
-            provider_ingest_outbox_defaults::TERMINAL_OUTCOME_FIXED_CANONICAL_RESERVE_BYTES_V1
-                >= u64::try_from(
-                    crate::provider_ingest_runtime::
-                        PROVIDER_INGEST_VERIFIED_MUSUBI_RECEIPT_MAX_CANONICAL_BYTES_V1,
-                )
-                .expect("Musubi receipt bound fits u64")
-                .saturating_add(4 * 1024),
-            "terminal outcome reserve must include the bounded Musubi receipt and fixed evidence",
-        );
+        provider_outbox_exact_check!(bool => provider_ingest_outbox_defaults::TERMINAL_OUTCOME_FIXED_CANONICAL_RESERVE_BYTES_V1 >= u64::try_from( crate::provider_ingest_runtime:: PROVIDER_INGEST_VERIFIED_MUSUBI_RECEIPT_MAX_CANONICAL_BYTES_V1, ) .expect("Musubi receipt bound fits u64") .saturating_add(4 * 1024), "terminal outcome reserve must include the bounded Musubi receipt and fixed evidence",);
         let authorization = FinalizedProviderIngestAuthorizationV1::from_finalized_state(
             7,
             cursor(7).block_hash,
@@ -7771,37 +7665,11 @@ mod tests {
             u64::try_from(completed_by_bytes.len()).expect("account length fits u64");
         let outcome_len = u64::try_from(outcome_bytes.len()).expect("outcome length fits u64");
         let terminal_len = u64::try_from(terminal_bytes.len()).expect("terminal length fits u64");
-        assert!(
-            authorization_len
-                <= provider_ingest_outbox_defaults::TERMINAL_AUTHORIZATION_CANONICAL_RESERVE_BYTES_V1
-        );
-        assert!(
-            completed_by_len
-                <= provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1
-        );
-        assert!(
-            outcome_len
-                <= completed_by_len
-                    .checked_add(
-                        provider_ingest_outbox_defaults::TERMINAL_OUTCOME_FIXED_CANONICAL_RESERVE_BYTES_V1,
-                    )
-                    .expect("outcome component budget")
-        );
-        assert!(
-            terminal_len
-                <= authorization_len
-                    .checked_add(outcome_len)
-                    .and_then(|bytes| {
-                        bytes.checked_add(
-                            provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_FRAMING_RESERVE_BYTES_V1,
-                        )
-                    })
-                    .expect("terminal component budget")
-        );
-        assert!(
-            terminal_len
-                <= provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1
-        );
+        provider_outbox_exact_check!(bool => authorization_len <= provider_ingest_outbox_defaults::TERMINAL_AUTHORIZATION_CANONICAL_RESERVE_BYTES_V1);
+        provider_outbox_exact_check!(bool => completed_by_len <= provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1);
+        provider_outbox_exact_check!(bool => outcome_len <= completed_by_len .checked_add( provider_ingest_outbox_defaults::TERMINAL_OUTCOME_FIXED_CANONICAL_RESERVE_BYTES_V1, ) .expect("outcome component budget"));
+        provider_outbox_exact_check!(bool => terminal_len <= authorization_len .checked_add(outcome_len) .and_then(|bytes| { bytes.checked_add( provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_FRAMING_RESERVE_BYTES_V1, ) }) .expect("terminal component budget"));
+        provider_outbox_exact_check!(bool => terminal_len <= provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1);
 
         let checkpoint = ProviderIngestOutboxCheckpointV1 {
             next_sequence: 2,
@@ -7812,11 +7680,7 @@ mod tests {
         };
         let checkpoint_bytes = encode_provider_ingest_checkpoint(&checkpoint, policy())
             .expect("canonical terminal fixture fits configured checkpoint");
-        assert!(
-            u64::try_from(checkpoint_bytes.len()).expect("checkpoint length fits u64")
-                <= provider_ingest_outbox_defaults::CHECKPOINT_CANONICAL_OVERHEAD_BYTES_V1
-                    + provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1
-        );
+        provider_outbox_exact_check!(bool => u64::try_from(checkpoint_bytes.len()).expect("checkpoint length fits u64") <= provider_ingest_outbox_defaults::CHECKPOINT_CANONICAL_OVERHEAD_BYTES_V1 + provider_ingest_outbox_defaults::TERMINAL_ENTRY_CANONICAL_OVERHEAD_BYTES_V1);
 
         let mut boundary = policy();
         boundary.max_active_entries = 1;
@@ -7837,10 +7701,7 @@ mod tests {
             .checkpoint_max_bytes
             .checked_sub(1)
             .expect("non-zero capacity boundary");
-        assert_eq!(
-            boundary.validate(),
-            Err(ProviderIngestOutboxError::InvalidPolicy)
-        );
+        provider_outbox_exact_check!(eq => boundary.validate(), Err(ProviderIngestOutboxError::InvalidPolicy));
     }
 
     #[test]
@@ -7849,32 +7710,13 @@ mod tests {
         let first = authorization(0x51, 7);
         let later = authorization(0x51, 8);
         assert_eq!(first.job_id(), later.job_id());
-        assert_eq!(
-            outbox.enqueue(first.clone()).expect("first enqueue"),
-            ProviderIngestEnqueueResultV1::Inserted {
-                job_id: first.job_id()
-            }
-        );
-        assert_eq!(
-            outbox.enqueue(later).expect("head-advance replay"),
-            ProviderIngestEnqueueResultV1::ExistingActive {
-                job_id: first.job_id()
-            }
-        );
-        assert_eq!(
-            outbox
-                .status(first.job_id())
-                .unwrap()
-                .admission_finalized_cursor,
-            cursor(7)
-        );
+        provider_outbox_exact_check!(eq => outbox.enqueue(first.clone()).expect("first enqueue"), ProviderIngestEnqueueResultV1::Inserted { job_id: first.job_id() });
+        provider_outbox_exact_check!(eq => outbox.enqueue(later).expect("head-advance replay"), ProviderIngestEnqueueResultV1::ExistingActive { job_id: first.job_id() });
+        provider_outbox_exact_check!(eq => outbox .status(first.job_id()) .unwrap() .admission_finalized_cursor, cursor(7));
 
         let mut same_height_fork = first.clone();
         same_height_fork.admission_finalized_cursor.block_hash = [0xEE; 32];
-        assert_eq!(
-            outbox.enqueue(same_height_fork),
-            Err(ProviderIngestOutboxError::AdmissionEvidenceConflict)
-        );
+        provider_outbox_exact_check!(eq => outbox.enqueue(same_height_fork), Err(ProviderIngestOutboxError::AdmissionEvidenceConflict));
     }
 
     #[test]
@@ -7886,27 +7728,14 @@ mod tests {
             .claim_source(authorization.job_id(), owner(1), 100, cursor(7))
             .unwrap();
         assert_eq!(first.lease_expires_at_ms(), 110);
-        assert_eq!(
-            outbox.claim_source(authorization.job_id(), owner(2), 109, cursor(7)),
-            Err(ProviderIngestOutboxError::LeaseAlreadyHeld)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_source(authorization.job_id(), owner(2), 109, cursor(7)), Err(ProviderIngestOutboxError::LeaseAlreadyHeld));
 
         let second = outbox
             .claim_source(authorization.job_id(), owner(2), 110, cursor(7))
             .expect("expired lease is reclaimable");
         assert_ne!(first.generation, second.generation);
-        assert_eq!(
-            outbox.mark_local_stored(&first, 111, manifest_id(&authorization)),
-            Err(ProviderIngestOutboxError::InvalidSourceClaim)
-        );
-        assert!(matches!(
-            outbox.status(authorization.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::SourceClaimed {
-                attempts: 1,
-                generation: 2,
-                lease_expires_at_ms: 120,
-            }
-        ));
+        provider_outbox_exact_check!(eq => outbox.mark_local_stored(&first, 111, manifest_id(&authorization)), Err(ProviderIngestOutboxError::InvalidSourceClaim));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(authorization.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::SourceClaimed { attempts: 1, generation: 2, lease_expires_at_ms: 120, } ));
         outbox
             .mark_local_stored(&second, 111, manifest_id(&authorization))
             .unwrap();
@@ -7930,12 +7759,7 @@ mod tests {
             .unwrap()
             .expect("second claim");
         assert_eq!(second_claim.job_id(), second.job_id());
-        assert!(
-            outbox
-                .claim_next_source(owner(3), 100, cursor(7))
-                .unwrap()
-                .is_none()
-        );
+        provider_outbox_exact_check!(bool => outbox .claim_next_source(owner(3), 100, cursor(7)) .unwrap() .is_none());
     }
 
     #[test]
@@ -7952,53 +7776,14 @@ mod tests {
         for (failure_at, expected_next, expected_attempts) in
             [(101, 111, 1), (112, 132, 2), (133, 158, 3), (159, 184, 4)]
         {
-            assert_eq!(
-                outbox
-                    .schedule_source_retry(
-                        &claim,
-                        failure_at,
-                        cursor(7),
-                        ProviderIngestFailureClassV1::SourceUnavailable,
-                    )
-                    .unwrap(),
-                ProviderIngestRetryOutcomeV1::RetryScheduled {
-                    attempts: expected_attempts,
-                    next_attempt_at_ms: expected_next,
-                }
-            );
-            assert_eq!(
-                outbox.claim_source(
-                    authorization.job_id(),
-                    owner(2),
-                    expected_next - 1,
-                    cursor(7),
-                ),
-                Err(ProviderIngestOutboxError::RetryNotDue)
-            );
+            provider_outbox_exact_check!(eq => outbox .schedule_source_retry( &claim, failure_at, cursor(7), ProviderIngestFailureClassV1::SourceUnavailable, ) .unwrap(), ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: expected_attempts, next_attempt_at_ms: expected_next, });
+            provider_outbox_exact_check!(eq => outbox.claim_source( authorization.job_id(), owner(2), expected_next - 1, cursor(7), ), Err(ProviderIngestOutboxError::RetryNotDue));
             claim = outbox
                 .claim_source(authorization.job_id(), owner(1), expected_next, cursor(7))
                 .unwrap();
         }
-        assert_eq!(
-            outbox
-                .schedule_source_retry(
-                    &claim,
-                    185,
-                    cursor(7),
-                    ProviderIngestFailureClassV1::SourceUnavailable,
-                )
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::DeadLettered
-        );
-        assert!(matches!(
-            outbox.status(authorization.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::DeadLetter {
-                attempts: 5,
-                reason: ProviderIngestDeadLetterReasonV1::RetryExhausted,
-                last_failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => outbox .schedule_source_retry( &claim, 185, cursor(7), ProviderIngestFailureClassV1::SourceUnavailable, ) .unwrap(), ProviderIngestRetryOutcomeV1::DeadLettered);
+        provider_outbox_exact_check!(bool => matches!( outbox.status(authorization.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::DeadLetter { attempts: 5, reason: ProviderIngestDeadLetterReasonV1::RetryExhausted, last_failure_class: ProviderIngestFailureClassV1::SourceUnavailable, .. } ));
     }
 
     #[test]
@@ -8012,20 +7797,14 @@ mod tests {
         outbox.enqueue(initial_authorization.clone()).unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("pending restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::PendingSource { attempts: 0 }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::PendingSource { attempts: 0 } ));
 
         let first_claim = outbox
             .claim_source(job_id, owner(1), 100, cursor(7))
             .unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("claim restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::SourceClaimed { generation: 1, .. }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::SourceClaimed { generation: 1, .. } ));
 
         let retry = outbox
             .schedule_source_retry(
@@ -8035,23 +7814,10 @@ mod tests {
                 ProviderIngestFailureClassV1::SourceUnavailable,
             )
             .unwrap();
-        assert_eq!(
-            retry,
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 1,
-                next_attempt_at_ms: 111,
-            }
-        );
+        provider_outbox_exact_check!(eq => retry, ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 111, });
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("retry restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::RetryScheduled {
-                attempts: 1,
-                next_attempt_at_ms: 111,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 111, .. } ));
 
         let second_claim = outbox
             .claim_source(job_id, owner(2), 111, cursor(8))
@@ -8061,42 +7827,17 @@ mod tests {
             .unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("local restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Ready { .. },
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { .. }, .. } ));
 
         let interrupted_transaction = signed_completion(&initial_authorization, 8, 8);
         let interrupted_claim =
             claim_for_transaction(&outbox, job_id, &interrupted_transaction, 8, 113, cursor(8));
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("signing restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Signing { .. },
-                ..
-            }
-        ));
-        assert_eq!(
-            outbox
-                .recover_expired_completion_signing(132, cursor(8))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            outbox
-                .recover_expired_completion_signing(133, cursor(8))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            outbox.store_completion_transaction(&interrupted_claim, interrupted_transaction),
-            Err(ProviderIngestOutboxError::InvalidSigningClaim)
-        );
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signing { .. }, .. } ));
+        provider_outbox_exact_check!(eq => outbox .recover_expired_completion_signing(132, cursor(8)) .unwrap(), 0);
+        provider_outbox_exact_check!(eq => outbox .recover_expired_completion_signing(133, cursor(8)) .unwrap(), 1);
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&interrupted_claim, interrupted_transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
 
         let transaction = signed_completion(&initial_authorization, 9, 8);
         let signing_claim = claim_for_transaction(&outbox, job_id, &transaction, 9, 143, cursor(9));
@@ -8105,54 +7846,26 @@ mod tests {
             .unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("signed restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Signed {
-                    transaction_hash: hash,
-                    ..
-                },
-                ..
-            } if hash == transaction_hash
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signed { transaction_hash: hash, .. }, .. } if hash == transaction_hash ));
 
         begin_submission(&outbox, job_id, transaction_hash, 144).unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("ambiguous restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Ambiguous { .. },
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ambiguous { .. }, .. } ));
 
         outbox
             .mark_completion_submitted(job_id, transaction_hash)
             .unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("submitted restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Submitted { .. },
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
 
         observe_finalized(&outbox, cursor(10));
         let evidence = finalized_evidence(&initial_authorization, 9, Some(transaction_hash), 10);
         outbox.mark_finalized_complete(job_id, evidence).unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("terminal restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                completion_epoch: 9,
-                committed_transaction_hash: Some(hash),
-                ..
-            } if hash == transaction_hash
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { completion_epoch: 9, committed_transaction_hash: Some(hash), .. } if hash == transaction_hash ));
 
         let cancelled = authorization(0x5D, 7);
         outbox.enqueue(cancelled.clone()).unwrap();
@@ -8182,20 +7895,8 @@ mod tests {
             .unwrap();
         drop(outbox);
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("terminal variants restart");
-        assert!(matches!(
-            outbox.status(cancelled.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::Cancelled {
-                reason: ProviderIngestCancellationReasonV1::ManifestRetired,
-                ..
-            }
-        ));
-        assert!(matches!(
-            outbox.status(dead.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::DeadLetter {
-                reason: ProviderIngestDeadLetterReasonV1::BindingMismatch,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(cancelled.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::Cancelled { reason: ProviderIngestCancellationReasonV1::ManifestRetired, .. } ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(dead.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::DeadLetter { reason: ProviderIngestDeadLetterReasonV1::BindingMismatch, .. } ));
     }
 
     #[test]
@@ -8209,106 +7910,52 @@ mod tests {
         outbox
             .observe_finalized_snapshot(cursor(8), 8_000)
             .expect("idempotent high-water");
-        assert_eq!(
-            outbox.observe_finalized_snapshot(cursor(7), 7_000),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            outbox.observe_finalized_snapshot(cursor(8), 8_001),
-            Err(ProviderIngestOutboxError::FinalizedSnapshotConflict)
-        );
+        provider_outbox_exact_check!(eq => outbox.observe_finalized_snapshot(cursor(7), 7_000), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => outbox.observe_finalized_snapshot(cursor(8), 8_001), Err(ProviderIngestOutboxError::FinalizedSnapshotConflict));
         let substituted = ProviderIngestFinalizedCursorV1 {
             height: 8,
             block_hash: [0xFE; 32],
         };
-        assert_eq!(
-            outbox.observe_finalized_snapshot(substituted, 8_000),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.observe_finalized_snapshot(substituted, 8_000), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         drop(outbox);
 
         let reopened = ProviderIngestOutbox::open(&path, policy()).expect("restart");
-        assert_eq!(
-            reopened.finalized_cursor_high_water().unwrap(),
-            Some(cursor(8))
-        );
-        assert_eq!(
-            reopened.finalized_snapshot_high_water().unwrap(),
-            Some((cursor(8), 8_000))
-        );
-        assert_eq!(
-            reopened.observe_finalized_snapshot(cursor(9), 8_000),
-            Err(ProviderIngestOutboxError::FinalizedSnapshotConflict)
-        );
-        assert_eq!(
-            reopened.observe_finalized_snapshot(cursor(9), 7_999),
-            Err(ProviderIngestOutboxError::FinalizedSnapshotConflict)
-        );
-        assert_eq!(
-            reopened.finalized_snapshot_high_water().unwrap(),
-            Some((cursor(8), 8_000))
-        );
+        provider_outbox_exact_check!(eq => reopened.finalized_cursor_high_water().unwrap(), Some(cursor(8)));
+        provider_outbox_exact_check!(eq => reopened.finalized_snapshot_high_water().unwrap(), Some((cursor(8), 8_000)));
+        provider_outbox_exact_check!(eq => reopened.observe_finalized_snapshot(cursor(9), 8_000), Err(ProviderIngestOutboxError::FinalizedSnapshotConflict));
+        provider_outbox_exact_check!(eq => reopened.observe_finalized_snapshot(cursor(9), 7_999), Err(ProviderIngestOutboxError::FinalizedSnapshotConflict));
+        provider_outbox_exact_check!(eq => reopened.finalized_snapshot_high_water().unwrap(), Some((cursor(8), 8_000)));
         reopened
             .observe_finalized_snapshot(cursor(9), 9_000)
             .expect("advance after restart");
         drop(reopened);
-        assert_eq!(
-            ProviderIngestOutbox::open(&path, policy())
-                .unwrap()
-                .finalized_cursor_high_water()
-                .unwrap(),
-            Some(cursor(9))
-        );
+        provider_outbox_exact_check!(eq => ProviderIngestOutbox::open(&path, policy()) .unwrap() .finalized_cursor_high_water() .unwrap(), Some(cursor(9)));
     }
 
     #[test]
     fn retained_finalized_snapshot_validation_fails_closed() {
         let mut checkpoint = ProviderIngestOutboxCheckpointV1::default();
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, None),
-            Ok(None)
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, None), Ok(None));
 
         checkpoint.finalized_cursor_high_water = Some(cursor(8));
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_cursor_high_water = None;
         checkpoint.finalized_block_time_ms_high_water = Some(8_000);
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_cursor_high_water = Some(cursor(8));
         checkpoint.finalized_block_time_ms_high_water = Some(0);
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_cursor_high_water = Some(cursor(0));
         checkpoint.finalized_block_time_ms_high_water = Some(8_000);
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         checkpoint.finalized_cursor_high_water = Some(cursor(8));
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(9))),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))),
-            Ok(Some((cursor(8), 8_000)))
-        );
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(9))), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => validate_retained_finalized_snapshot(&checkpoint, Some(cursor(8))), Ok(Some((cursor(8), 8_000))));
     }
 
     #[test]
@@ -8327,18 +7974,9 @@ mod tests {
                 state.checkpoint.finalized_block_time_ms_high_water = retained_block_time_ms;
             }
             let malformed = outbox.state.lock().unwrap().checkpoint.clone();
-            assert_eq!(
-                outbox.finalized_snapshot_high_water(),
-                Err(ProviderIngestOutboxError::InvalidCheckpoint)
-            );
-            assert_eq!(
-                outbox.observe_finalized_snapshot(cursor(9), 9_000),
-                Err(ProviderIngestOutboxError::InvalidCheckpoint)
-            );
-            assert_eq!(
-                outbox.mark_finalized_complete(authorization.job_id(), evidence.clone()),
-                Err(ProviderIngestOutboxError::InvalidCheckpoint)
-            );
+            provider_outbox_exact_check!(eq => outbox.finalized_snapshot_high_water(), Err(ProviderIngestOutboxError::InvalidCheckpoint));
+            provider_outbox_exact_check!(eq => outbox.observe_finalized_snapshot(cursor(9), 9_000), Err(ProviderIngestOutboxError::InvalidCheckpoint));
+            provider_outbox_exact_check!(eq => outbox.mark_finalized_complete(authorization.job_id(), evidence.clone()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
             assert_eq!(outbox.state.lock().unwrap().checkpoint, malformed);
         }
     }
@@ -8355,23 +7993,9 @@ mod tests {
         );
         let empty = outbox.state.lock().unwrap().checkpoint.clone();
 
-        assert_eq!(
-            outbox.mark_completion_transaction_rejected(
-                authorization.job_id(),
-                [0xA5; 32],
-                100,
-                cursor(8),
-            ),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            outbox.mark_finalized_complete(authorization.job_id(), finalized_completion),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            outbox.cancel(authorization.job_id(), finalized_cancellation),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_completion_transaction_rejected( authorization.job_id(), [0xA5; 32], 100, cursor(8), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => outbox.mark_finalized_complete(authorization.job_id(), finalized_completion), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => outbox.cancel(authorization.job_id(), finalized_cancellation), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, empty);
     }
 
@@ -8380,10 +8004,7 @@ mod tests {
         let directory = tempdir().expect("tempdir");
         let path = checkpoint_path(&directory);
         let first = ProviderIngestOutbox::open(&path, policy()).expect("first writer");
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::CheckpointBusy)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::CheckpointBusy) ));
         drop(first);
         let reopened = ProviderIngestOutbox::open(&path, policy()).expect("lock released");
         drop(reopened);
@@ -8395,19 +8016,13 @@ mod tests {
             let lock_path = provider_ingest_lock_path(&path).expect("lock path");
             fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))
                 .expect("weaken lock permissions");
-            assert!(matches!(
-                ProviderIngestOutbox::open(&path, policy()),
-                Err(ProviderIngestOutboxError::Checkpoint(_))
-            ));
+            provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::Checkpoint(_)) ));
             fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
                 .expect("restore lock permissions");
 
             let alias = directory.path().join("provider-ingest-lock-alias");
             fs::hard_link(&lock_path, &alias).expect("hard-link lock");
-            assert!(matches!(
-                ProviderIngestOutbox::open(&path, policy()),
-                Err(ProviderIngestOutboxError::Checkpoint(_))
-            ));
+            provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::Checkpoint(_)) ));
             fs::remove_file(&alias).expect("remove hard-link alias");
 
             fs::remove_file(&lock_path).expect("remove regular lock");
@@ -8416,10 +8031,7 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
                 .expect("protect lock target");
             symlink(&target, &lock_path).expect("symlink lock");
-            assert!(matches!(
-                ProviderIngestOutbox::open(&path, policy()),
-                Err(ProviderIngestOutboxError::Checkpoint(_))
-            ));
+            provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::Checkpoint(_)) ));
         }
     }
 
@@ -8438,10 +8050,7 @@ mod tests {
             .unwrap();
         begin_submission(&outbox, job_id, first_hash, 103).unwrap();
         let ambiguous = stored_completion(&outbox, job_id);
-        assert_eq!(
-            outbox.mark_completion_not_submitted(job_id, first_hash, 0, cursor(8)),
-            Err(ProviderIngestOutboxError::InvalidRuntimeTimestamp)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_completion_not_submitted(job_id, first_hash, 0, cursor(8)), Err(ProviderIngestOutboxError::InvalidRuntimeTimestamp));
         assert_eq!(stored_completion(&outbox, job_id), ambiguous);
         outbox
             .mark_completion_submitted(job_id, first_hash)
@@ -8451,33 +8060,12 @@ mod tests {
             .expect("duplicate submitted acknowledgement is idempotent");
 
         observe_finalized(&outbox, cursor(9));
-        assert_eq!(
-            outbox
-                .mark_completion_finalized_absent(job_id, first_hash, 200, cursor(9))
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 2,
-                next_attempt_at_ms: 220,
-            }
-        );
+        provider_outbox_exact_check!(eq => outbox .mark_completion_finalized_absent(job_id, first_hash, 200, cursor(9)) .unwrap(), ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 2, next_attempt_at_ms: 220, });
         let absence_retry = stored_completion(&outbox, job_id);
         assert_eq!(absence_retry.baseline_finalized_height, 9);
-        assert_eq!(
-            absence_retry.baseline_finalized_block_hash,
-            cursor(9).block_hash
-        );
-        assert_eq!(
-            absence_retry
-                .signing_context
-                .as_ref()
-                .expect("signed retry retains its immutable signing context")
-                .baseline_finalized_cursor,
-            cursor(8)
-        );
-        assert_eq!(
-            begin_submission(&outbox, job_id, first_hash, 219),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => absence_retry.baseline_finalized_block_hash, cursor(9).block_hash);
+        provider_outbox_exact_check!(eq => absence_retry .signing_context .as_ref() .expect("signed retry retains its immutable signing context") .baseline_finalized_cursor, cursor(8));
+        provider_outbox_exact_check!(eq => begin_submission(&outbox, job_id, first_hash, 219), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         outbox
             .invalidate_stale_completion_authority(
                 job_id,
@@ -8487,27 +8075,13 @@ mod tests {
                 cursor(9),
             )
             .expect("refresh finalized completion authority");
-        assert_eq!(
-            begin_submission(&outbox, job_id, first_hash, 219),
-            Err(ProviderIngestOutboxError::RetryNotDue)
-        );
+        provider_outbox_exact_check!(eq => begin_submission(&outbox, job_id, first_hash, 219), Err(ProviderIngestOutboxError::RetryNotDue));
         begin_submission(&outbox, job_id, first_hash, 220).unwrap();
         observe_finalized(&outbox, cursor(10));
-        assert_eq!(
-            outbox
-                .mark_completion_transaction_rejected(job_id, first_hash, 221, cursor(10),)
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 2,
-                next_attempt_at_ms: 241,
-            }
-        );
+        provider_outbox_exact_check!(eq => outbox .mark_completion_transaction_rejected(job_id, first_hash, 221, cursor(10),) .unwrap(), ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 2, next_attempt_at_ms: 241, });
         let second_transaction = signed_completion(&authorization, 10, 8);
         let second_context = completion_context(&second_transaction, 10, cursor(10));
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, second_context.clone(), 240),
-            Err(ProviderIngestOutboxError::RetryNotDue)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, second_context.clone(), 240), Err(ProviderIngestOutboxError::RetryNotDue));
 
         let second_claim = outbox
             .claim_completion_signing(job_id, second_context, 241)
@@ -8530,10 +8104,7 @@ mod tests {
             .expect("duplicate finalized reconciliation is idempotent");
         observe_finalized(&outbox, cursor(12));
         let finalized = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.mark_finalized_complete(job_id, evidence),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_finalized_complete(job_id, evidence), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, finalized);
     }
 
@@ -8547,21 +8118,12 @@ mod tests {
         let signing_claim = claim_for_transaction(&outbox, job_id, &expected, 8, 102, cursor(8));
 
         let wrong_provider = signed_completion_for([0x99; 32], authorization.order_id(), 8, 8);
-        assert_eq!(
-            outbox.store_completion_transaction(&signing_claim, wrong_provider),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&signing_claim, wrong_provider), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
         let wrong_order = signed_completion_for(authorization.provider_id(), [0x99; 32], 8, 8);
-        assert_eq!(
-            outbox.store_completion_transaction(&signing_claim, wrong_order),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&signing_claim, wrong_order), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
         let wrong_epoch =
             signed_completion_for(authorization.provider_id(), authorization.order_id(), 9, 8);
-        assert_eq!(
-            outbox.store_completion_transaction(&signing_claim, wrong_epoch),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&signing_claim, wrong_epoch), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
     }
 
     #[test]
@@ -8569,9 +8131,7 @@ mod tests {
         let authorization = authorization(0x57, 7);
         let expected = signed_completion(&authorization, 8, 8);
         let context = completion_context(&expected, 8, cursor(8));
-        assert!(
-            validate_completion_transaction(&authorization, &context, &expected, policy()).is_ok()
-        );
+        provider_outbox_exact_check!(bool => validate_completion_transaction(&authorization, &context, &expected, policy()).is_ok());
 
         let key = KeyPair::try_from_seed(vec![8; 32], Algorithm::Ed25519).expect("key");
         let attachments = ProofAttachmentList::try_from(vec![ProofAttachment::new_ref(
@@ -8585,17 +8145,11 @@ mod tests {
             .with_attachments(attachments)
             .try_sign(key.private_key())
             .expect("sign attached completion");
-        assert_eq!(
-            validate_completion_transaction(&authorization, &context, &attached, policy()),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => validate_completion_transaction(&authorization, &context, &attached, policy()), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
 
         let mut multisig = expected.clone();
         multisig.set_multisig_signatures(MultisigSignatures::new(Vec::new()));
-        assert_eq!(
-            validate_completion_transaction(&authorization, &context, &multisig, policy()),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => validate_completion_transaction(&authorization, &context, &multisig, policy()), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
     }
 
     #[test]
@@ -8614,27 +8168,11 @@ mod tests {
             .unwrap();
         begin_submission(&outbox, job_id, transaction_hash, 103).unwrap();
         let ambiguous = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.mark_completion_transaction_rejected(job_id, transaction_hash, 104, cursor(9),),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_completion_transaction_rejected(job_id, transaction_hash, 104, cursor(9),), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, ambiguous);
         observe_finalized(&outbox, cursor(9));
-        assert_eq!(
-            outbox
-                .mark_completion_transaction_rejected(job_id, transaction_hash, 104, cursor(9),)
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::DeadLettered
-        );
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::DeadLetter {
-                attempts: 1,
-                reason: ProviderIngestDeadLetterReasonV1::RetryExhausted,
-                last_failure_class: ProviderIngestFailureClassV1::TransactionRejected,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => outbox .mark_completion_transaction_rejected(job_id, transaction_hash, 104, cursor(9),) .unwrap(), ProviderIngestRetryOutcomeV1::DeadLettered);
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::DeadLetter { attempts: 1, reason: ProviderIngestDeadLetterReasonV1::RetryExhausted, last_failure_class: ProviderIngestFailureClassV1::TransactionRejected, .. } ));
     }
 
     #[test]
@@ -8650,10 +8188,7 @@ mod tests {
                 observed_finalized_cursor: cursor(8),
             },
         };
-        assert_eq!(
-            validate_terminal(&entry, configured_policy),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_terminal(&entry, configured_policy), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -8679,39 +8214,14 @@ mod tests {
         let protected = authorization(3, 7);
         outbox.enqueue(protected.clone()).unwrap();
         observe_finalized(&outbox, cursor(12));
-        assert_eq!(
-            outbox.cancel(
-                protected.job_id(),
-                cancellation_evidence(
-                    &protected,
-                    ProviderIngestCancellationReasonV1::OrderExpired,
-                    12,
-                ),
-            ),
-            Err(ProviderIngestOutboxError::CapacityExhausted)
-        );
+        provider_outbox_exact_check!(eq => outbox.cancel( protected.job_id(), cancellation_evidence( &protected, ProviderIngestCancellationReasonV1::OrderExpired, 12, ), ), Err(ProviderIngestOutboxError::CapacityExhausted));
         assert_eq!(outbox.state.lock().unwrap().checkpoint.terminal.len(), 2);
-        assert!(matches!(
-            outbox.status(authorization(1, 7).job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::Cancelled { .. }
-        ));
-        assert!(matches!(
-            outbox.status(protected.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::PendingSource { .. }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(authorization(1, 7).job_id()).unwrap().state, ProviderIngestDeliveryStateV1::Cancelled { .. } ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(protected.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::PendingSource { .. } ));
 
         let completed = authorization(5, 7);
-        assert_eq!(
-            outbox.reconcile_finalized_completion(
-                completed.clone(),
-                finalized_evidence(&completed, 8, None, 12),
-            ),
-            Err(ProviderIngestOutboxError::CapacityExhausted)
-        );
-        assert_eq!(
-            outbox.status(completed.job_id()),
-            Err(ProviderIngestOutboxError::UnknownJob)
-        );
+        provider_outbox_exact_check!(eq => outbox.reconcile_finalized_completion( completed.clone(), finalized_evidence(&completed, 8, None, 12), ), Err(ProviderIngestOutboxError::CapacityExhausted));
+        provider_outbox_exact_check!(eq => outbox.status(completed.job_id()), Err(ProviderIngestOutboxError::UnknownJob));
         assert_eq!(outbox.state.lock().unwrap().checkpoint.terminal.len(), 2);
 
         let active = authorization(4, 7);
@@ -8728,10 +8238,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert!(matches!(
-            outbox.status(active.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::PendingSource { .. }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(active.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::PendingSource { .. } ));
         assert_eq!(outbox.state.lock().unwrap().checkpoint.active.len(), 1);
     }
 
@@ -8749,10 +8256,7 @@ mod tests {
         let second = outbox.statuses_page(first.next_after_job_id, 2).unwrap();
         assert_eq!(second.rows.len(), 1);
         assert!(second.next_after_job_id.is_none());
-        assert_eq!(
-            outbox.statuses_page(None, 3),
-            Err(ProviderIngestOutboxError::InvalidPageLimit)
-        );
+        provider_outbox_exact_check!(eq => outbox.statuses_page(None, 3), Err(ProviderIngestOutboxError::InvalidPageLimit));
     }
 
     #[test]
@@ -8760,10 +8264,7 @@ mod tests {
         let directory = tempdir().expect("tempdir");
         let path = checkpoint_path(&directory);
         let mut outbox = ProviderIngestOutbox::open(&path, policy()).expect("outbox");
-        assert_eq!(
-            outbox.aggregate_counts().unwrap(),
-            ProviderIngestOutboxCountsV1::default()
-        );
+        provider_outbox_exact_check!(eq => outbox.aggregate_counts().unwrap(), ProviderIngestOutboxCountsV1::default());
 
         let active = authorization(0x31, 7);
         let cancelled = authorization(0x32, 7);
@@ -8806,10 +8307,7 @@ mod tests {
         assert_eq!(outbox.aggregate_counts().unwrap(), expected);
 
         outbox.state.lock().unwrap().aggregate_counts.active = 2;
-        assert_eq!(
-            outbox.aggregate_counts(),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => outbox.aggregate_counts(), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -8828,26 +8326,17 @@ mod tests {
         let valid = fs::read(&path).unwrap();
 
         fs::write(&path, &valid[..valid.len() / 2]).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         let mut corrupt = valid.clone();
         corrupt[0] ^= 0xFF;
         fs::write(&path, corrupt).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         let mut noncanonical = valid.clone();
         noncanonical.push(0);
         fs::write(&path, noncanonical).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         let retired = norito::to_bytes(&RetiredPreReleaseCheckpointV1 {
             version: 1,
@@ -8855,10 +8344,7 @@ mod tests {
         })
         .unwrap();
         fs::write(&path, retired).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         fs::write(&path, &valid).unwrap();
         let restored = ProviderIngestOutbox::open(&path, policy()).unwrap();
@@ -8867,10 +8353,7 @@ mod tests {
         retired_layout.version = 1;
         drop(restored);
         fs::write(&path, norito::to_bytes(&retired_layout).unwrap()).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         fs::write(&path, &valid).unwrap();
         let restored = ProviderIngestOutbox::open(&path, policy()).unwrap();
@@ -8878,10 +8361,7 @@ mod tests {
         malformed.active.push(malformed.active[0].clone());
         drop(restored);
         fs::write(&path, norito::to_bytes(&malformed).unwrap()).unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
 
         let mut tiny = policy();
         tiny.max_active_entries = 1;
@@ -8904,10 +8384,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, tiny),
-            Err(ProviderIngestOutboxError::Checkpoint(_))
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, tiny), Err(ProviderIngestOutboxError::Checkpoint(_)) ));
     }
 
     #[test]
@@ -8926,10 +8403,7 @@ mod tests {
             norito::to_bytes(&retired_v2).expect("encode retired V2 layout"),
         )
         .expect("write retired V2 layout");
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -8948,10 +8422,7 @@ mod tests {
             norito::to_bytes(&retired_v3).expect("encode retired V3 layout"),
         )
         .expect("write retired V3 layout");
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -8970,10 +8441,7 @@ mod tests {
             norito::to_bytes(&retired_v4).expect("encode retired V4 layout"),
         )
         .expect("write retired V4 layout");
-        assert!(matches!(
-            ProviderIngestOutbox::open(&path, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        ));
+        provider_outbox_exact_check!(bool => matches!( ProviderIngestOutbox::open(&path, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -9006,16 +8474,10 @@ mod tests {
         unmarked_network.network_id = NetworkId::from_genesis_hash(
             HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0; 32])),
         );
-        assert_eq!(
-            unmarked_network.validate(),
-            Err(ProviderIngestOutboxError::InvalidAuthorization)
-        );
+        provider_outbox_exact_check!(eq => unmarked_network.validate(), Err(ProviderIngestOutboxError::InvalidAuthorization));
         let mut zero_archive = first_context;
         zero_archive.archive_id = ArchiveId::new([0; 32]);
-        assert_eq!(
-            zero_archive.validate(),
-            Err(ProviderIngestOutboxError::InvalidAuthorization)
-        );
+        provider_outbox_exact_check!(eq => zero_archive.validate(), Err(ProviderIngestOutboxError::InvalidAuthorization));
     }
 
     #[test]
@@ -9030,15 +8492,7 @@ mod tests {
         let generic_claim = generic_outbox
             .claim_source(generic.job_id(), owner(1), 100, cursor(7))
             .expect("claim generic");
-        assert_eq!(
-            generic_outbox.mark_local_stored_verified(
-                &generic_claim,
-                101,
-                manifest_id(&generic),
-                Some(receipt.clone()),
-            ),
-            Err(ProviderIngestOutboxError::InvalidAuthorization)
-        );
+        provider_outbox_exact_check!(eq => generic_outbox.mark_local_stored_verified( &generic_claim, 101, manifest_id(&generic), Some(receipt.clone()), ), Err(ProviderIngestOutboxError::InvalidAuthorization));
         generic_outbox
             .mark_local_stored(&generic_claim, 101, manifest_id(&generic))
             .expect("store generic without receipt");
@@ -9051,51 +8505,19 @@ mod tests {
         let musubi_claim = musubi_outbox
             .claim_source(musubi.job_id(), owner(2), 100, cursor(7))
             .expect("claim Musubi");
-        assert_eq!(
-            musubi_outbox.mark_local_stored(&musubi_claim, 101, manifest_id(&musubi)),
-            Err(ProviderIngestOutboxError::InvalidAuthorization)
-        );
+        provider_outbox_exact_check!(eq => musubi_outbox.mark_local_stored(&musubi_claim, 101, manifest_id(&musubi)), Err(ProviderIngestOutboxError::InvalidAuthorization));
         musubi_outbox
             .mark_local_stored_verified(&musubi_claim, 101, manifest_id(&musubi), Some(receipt))
             .expect("store Musubi with exact receipt");
-        assert_eq!(
-            musubi_outbox
-                .authorization(musubi.job_id())
-                .expect("active authorization"),
-            musubi
-        );
-        assert!(matches!(
-            musubi_outbox
-                .status(musubi.job_id())
-                .expect("local Musubi status")
-                .state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                musubi_bundle: Some(_),
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => musubi_outbox .authorization(musubi.job_id()) .expect("active authorization"), musubi);
+        provider_outbox_exact_check!(bool => matches!( musubi_outbox .status(musubi.job_id()) .expect("local Musubi status") .state, ProviderIngestDeliveryStateV1::LocalStored { musubi_bundle: Some(_), .. } ));
 
         observe_finalized(&musubi_outbox, cursor(8));
         musubi_outbox
             .mark_finalized_complete(musubi.job_id(), finalized_evidence(&musubi, 8, None, 8))
             .expect("finalize locally stored Musubi");
-        assert_eq!(
-            musubi_outbox
-                .authorization(musubi.job_id())
-                .expect("terminal authorization"),
-            musubi
-        );
-        assert!(matches!(
-            musubi_outbox
-                .status(musubi.job_id())
-                .expect("terminal Musubi status")
-                .state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                manifest_id: Some(_),
-                musubi_bundle: Some(_),
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => musubi_outbox .authorization(musubi.job_id()) .expect("terminal authorization"), musubi);
+        provider_outbox_exact_check!(bool => matches!( musubi_outbox .status(musubi.job_id()) .expect("terminal Musubi status") .state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: Some(_), musubi_bundle: Some(_), .. } ));
     }
 
     #[test]
@@ -9175,10 +8597,7 @@ mod tests {
             panic!("fixture must retain a Musubi receipt");
         };
         receipt.set_observed_finalized_cursor_for_test(cursor(9));
-        assert_eq!(
-            validate_checkpoint(&future, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&future, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         outbox
             .mark_finalized_complete(job_id, finalized_evidence(&authorization, 8, None, 8))
@@ -9193,10 +8612,7 @@ mod tests {
             panic!("terminal fixture must retain a Musubi receipt");
         };
         receipt.set_observed_finalized_cursor_for_test(cursor(9));
-        assert_eq!(
-            validate_checkpoint(&postcompletion, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&postcompletion, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -9219,15 +8635,7 @@ mod tests {
         let claim = outbox
             .claim_source(substituted.job_id(), owner(3), 100, cursor(7))
             .expect("claim source");
-        assert_eq!(
-            outbox.mark_local_stored_verified(
-                &claim,
-                101,
-                manifest_id(&substituted),
-                Some(receipt),
-            ),
-            Err(ProviderIngestOutboxError::InvalidAuthorization)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_local_stored_verified( &claim, 101, manifest_id(&substituted), Some(receipt), ), Err(ProviderIngestOutboxError::InvalidAuthorization));
     }
 
     #[test]
@@ -9252,10 +8660,7 @@ mod tests {
             panic!("generic fixture must be locally stored");
         };
         *musubi_bundle = Some(Box::new(receipt.to_stored()));
-        assert_eq!(
-            validate_checkpoint(&generic_checkpoint, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&generic_checkpoint, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
 
         let musubi_outbox = ProviderIngestOutbox::in_memory(policy()).expect("Musubi outbox");
         observe_finalized(&musubi_outbox, cursor(7));
@@ -9275,10 +8680,7 @@ mod tests {
             panic!("Musubi fixture must be locally stored");
         };
         *musubi_bundle = None;
-        assert_eq!(
-            validate_checkpoint(&musubi_checkpoint, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&musubi_checkpoint, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -9290,17 +8692,7 @@ mod tests {
         outbox
             .mark_finalized_complete(musubi.job_id(), finalized_evidence(&musubi, 8, None, 8))
             .expect("observe another provider's completion");
-        assert!(matches!(
-            outbox
-                .status(musubi.job_id())
-                .expect("terminal status")
-                .state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                manifest_id: None,
-                musubi_bundle: None,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox .status(musubi.job_id()) .expect("terminal status") .state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: None, musubi_bundle: None, .. } ));
 
         let mut substituted = outbox.state.lock().unwrap().checkpoint.clone();
         let StoredProviderIngestTerminalOutcomeV1::FinalizedCompleted { musubi_bundle, .. } =
@@ -9309,10 +8701,7 @@ mod tests {
             panic!("fixture must be finalized completed");
         };
         *musubi_bundle = Some(Box::new(receipt.to_stored()));
-        assert_eq!(
-            validate_checkpoint(&substituted, policy()),
-            Err(ProviderIngestOutboxError::InvalidCheckpoint)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&substituted, policy()), Err(ProviderIngestOutboxError::InvalidCheckpoint));
     }
 
     #[test]
@@ -9327,25 +8716,13 @@ mod tests {
         outbox
             .mark_local_stored(&claim, 101, manifest_id(&authorization))
             .expect("store generic payload");
-        assert!(matches!(
-            outbox.status(job_id).expect("local status").state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                musubi_bundle: None,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).expect("local status").state, ProviderIngestDeliveryStateV1::LocalStored { musubi_bundle: None, .. } ));
 
         observe_finalized(&outbox, cursor(8));
         outbox
             .mark_finalized_complete(job_id, finalized_evidence(&authorization, 8, None, 8))
             .expect("finalize generic payload");
-        assert!(matches!(
-            outbox.status(job_id).expect("terminal status").state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                musubi_bundle: None,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).expect("terminal status").state, ProviderIngestDeliveryStateV1::FinalizedCompleted { musubi_bundle: None, .. } ));
     }
 
     #[test]
@@ -9356,30 +8733,15 @@ mod tests {
         outbox.enqueue(authorization.clone()).unwrap();
         let transaction = signed_completion(&authorization, 8, 8);
         let context = completion_context(&transaction, 8, cursor(8));
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, context, 100),
-            Err(ProviderIngestOutboxError::InvalidTransition)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, context, 100), Err(ProviderIngestOutboxError::InvalidTransition));
 
         let claim = outbox
             .claim_source(job_id, owner(1), 100, cursor(7))
             .unwrap();
         let mut stale_claim = claim.clone();
         stale_claim.generation += 1;
-        assert_eq!(
-            outbox.mark_local_stored(&stale_claim, 101, manifest_id(&authorization)),
-            Err(ProviderIngestOutboxError::InvalidSourceClaim)
-        );
-        assert_eq!(
-            outbox.dead_letter_source(
-                &claim,
-                101,
-                cursor(7),
-                ProviderIngestDeadLetterReasonV1::RetryExhausted,
-                ProviderIngestFailureClassV1::SourceRejected,
-            ),
-            Err(ProviderIngestOutboxError::InvalidTransition)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_local_stored(&stale_claim, 101, manifest_id(&authorization)), Err(ProviderIngestOutboxError::InvalidSourceClaim));
+        provider_outbox_exact_check!(eq => outbox.dead_letter_source( &claim, 101, cursor(7), ProviderIngestDeadLetterReasonV1::RetryExhausted, ProviderIngestFailureClassV1::SourceRejected, ), Err(ProviderIngestOutboxError::InvalidTransition));
         outbox
             .mark_local_stored(&claim, 101, manifest_id(&authorization))
             .unwrap();
@@ -9389,10 +8751,7 @@ mod tests {
             .store_completion_transaction(&signing_claim, transaction)
             .unwrap();
         begin_submission(&outbox, job_id, transaction_hash, 103).unwrap();
-        assert_eq!(
-            begin_submission(&outbox, job_id, transaction_hash, 103),
-            Err(ProviderIngestOutboxError::InvalidTransition)
-        );
+        provider_outbox_exact_check!(eq => begin_submission(&outbox, job_id, transaction_hash, 103), Err(ProviderIngestOutboxError::InvalidTransition));
         observe_finalized(&outbox, cursor(9));
         outbox
             .cancel(
@@ -9404,24 +8763,15 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(
-            outbox.mark_completion_submitted(job_id, transaction_hash),
-            Err(ProviderIngestOutboxError::UnknownJob)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_completion_submitted(job_id, transaction_hash), Err(ProviderIngestOutboxError::UnknownJob));
     }
 
     #[test]
     fn uncertain_durability_poison_is_fail_closed() {
         let outbox = ProviderIngestOutbox::in_memory(policy()).expect("outbox");
         outbox.state.lock().unwrap().durability_failure = Some("uncertain".to_owned());
-        assert_eq!(
-            outbox.statuses_page(None, 1),
-            Err(ProviderIngestOutboxError::DurabilityPoisoned)
-        );
-        assert_eq!(
-            outbox.enqueue(authorization(0x59, 7)),
-            Err(ProviderIngestOutboxError::DurabilityPoisoned)
-        );
+        provider_outbox_exact_check!(eq => outbox.statuses_page(None, 1), Err(ProviderIngestOutboxError::DurabilityPoisoned));
+        provider_outbox_exact_check!(eq => outbox.enqueue(authorization(0x59, 7)), Err(ProviderIngestOutboxError::DurabilityPoisoned));
     }
 
     #[test]
@@ -9442,10 +8792,7 @@ mod tests {
         let substituted = signed_completion_for([0x99; 32], authorization.order_id(), 8, 9);
         completion.transaction_hash = Some(*substituted.hash().as_ref());
         completion.signed_transaction = Some(substituted);
-        assert_eq!(
-            validate_checkpoint(&checkpoint, policy()),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&checkpoint, policy()), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
 
         let mut substituted_context = outbox.state.lock().unwrap().checkpoint.clone();
         let completion = local_completion_mut(&mut substituted_context.active[0]).unwrap();
@@ -9454,10 +8801,7 @@ mod tests {
             .as_mut()
             .expect("signed context")
             .network_id = network_id(0xF2);
-        assert_eq!(
-            validate_checkpoint(&substituted_context, policy()),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => validate_checkpoint(&substituted_context, policy()), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
     }
 
     #[test]
@@ -9479,17 +8823,8 @@ mod tests {
         observe_finalized(&outbox, cursor(9));
         let mut other_provider = finalized_evidence(&authorization, 8, Some(transaction_hash), 9);
         other_provider.provider_id = [0x99; 32];
-        assert_eq!(
-            outbox.mark_finalized_complete(job_id, other_provider),
-            Err(ProviderIngestOutboxError::InvalidCompletionEvidence)
-        );
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Submitted { .. },
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => outbox.mark_finalized_complete(job_id, other_provider), Err(ProviderIngestOutboxError::InvalidCompletionEvidence));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Submitted { .. }, .. } ));
     }
 
     #[test]
@@ -9507,10 +8842,7 @@ mod tests {
             .expect("renew lease");
         assert_eq!(renewed.generation, original.generation);
         assert!(renewed.lease_expires_at_ms() > original.lease_expires_at_ms());
-        assert_eq!(
-            outbox.mark_local_stored(&original, 106, manifest_id(&initial_authorization)),
-            Err(ProviderIngestOutboxError::InvalidSourceClaim)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_local_stored(&original, 106, manifest_id(&initial_authorization)), Err(ProviderIngestOutboxError::InvalidSourceClaim));
         drop(outbox);
 
         let reopened = ProviderIngestOutbox::open(&path, policy()).expect("reopen");
@@ -9523,10 +8855,7 @@ mod tests {
         let expired_claim = reopened
             .claim_source(expired.job_id(), owner(2), 200, cursor(7))
             .unwrap();
-        assert_eq!(
-            reopened.renew_source_claim(&expired_claim, 210, cursor(8)),
-            Err(ProviderIngestOutboxError::SourceClaimExpired)
-        );
+        provider_outbox_exact_check!(eq => reopened.renew_source_claim(&expired_claim, 210, cursor(8)), Err(ProviderIngestOutboxError::SourceClaimExpired));
     }
 
     #[test]
@@ -9541,22 +8870,13 @@ mod tests {
 
         let mut wrong_network = valid.clone();
         wrong_network.network_id = network_id(0xF3);
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, wrong_network, 102),
-            Err(ProviderIngestOutboxError::InvalidSigningContext)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, wrong_network, 102), Err(ProviderIngestOutboxError::InvalidSigningContext));
         let mut wrong_owner = valid.clone();
         wrong_owner.provider_owner = completed_by(0x77);
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, wrong_owner, 102),
-            Err(ProviderIngestOutboxError::InvalidSigningContext)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, wrong_owner, 102), Err(ProviderIngestOutboxError::InvalidSigningContext));
         let mut missing_ttl = valid.clone();
         missing_ttl.expected_payload.time_to_live_ms = None;
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, missing_ttl, 102),
-            Err(ProviderIngestOutboxError::InvalidSigningContext)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, missing_ttl, 102), Err(ProviderIngestOutboxError::InvalidSigningContext));
         for invalid_policy in [
             ProviderIngestCompletionSignerPolicyV1 {
                 policy_id: [0; 32],
@@ -9573,34 +8893,22 @@ mod tests {
         ] {
             let mut invalid = valid.clone();
             invalid.signer_policy = invalid_policy;
-            assert_eq!(
-                outbox.claim_completion_signing(job_id, invalid, 102),
-                Err(ProviderIngestOutboxError::InvalidSignerPolicy)
-            );
+            provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, invalid, 102), Err(ProviderIngestOutboxError::InvalidSignerPolicy));
         }
 
         let first_claim = outbox
             .claim_completion_signing(job_id, valid.clone(), 102)
             .unwrap();
         let substituted = signed_completion(&authorization, 8, 9);
-        assert_eq!(
-            outbox.store_completion_transaction(&first_claim, substituted),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&first_claim, substituted), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
         let mut bad_signature = transaction.clone();
         let other_signature = signed_completion(&authorization, 8, 9);
         bad_signature.set_signature(other_signature.signature().clone());
-        assert_eq!(
-            outbox.store_completion_transaction(&first_claim, bad_signature),
-            Err(ProviderIngestOutboxError::InvalidSignedTransaction)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&first_claim, bad_signature), Err(ProviderIngestOutboxError::InvalidSignedTransaction));
         outbox
             .release_completion_signing(&first_claim, 103, cursor(8))
             .unwrap();
-        assert_eq!(
-            outbox.store_completion_transaction(&first_claim, transaction.clone()),
-            Err(ProviderIngestOutboxError::InvalidSigningClaim)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&first_claim, transaction.clone()), Err(ProviderIngestOutboxError::InvalidSigningClaim));
         let second_claim = outbox
             .claim_completion_signing(job_id, valid, 113)
             .expect("reclaim after backoff");
@@ -9646,10 +8954,7 @@ mod tests {
                 signed_completion_with_policy_at(&authorization, 8, cursor(9), 8, invalid_policy);
             let mut invalid = completion_context(&transaction, 8, cursor(9));
             invalid.signer_policy = invalid_policy;
-            assert_eq!(
-                outbox.claim_completion_signing(job_id, invalid, 113),
-                Err(ProviderIngestOutboxError::SignerPolicyRollback)
-            );
+            provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, invalid, 113), Err(ProviderIngestOutboxError::SignerPolicyRollback));
         }
         let successor_policy = signer_policy(3);
         let successor_transaction =
@@ -9718,53 +9023,18 @@ mod tests {
             assert_eq!(prepared.state, prepared_state);
 
             observe_finalized(&outbox, cursor(9));
-            assert_eq!(
-                outbox
-                    .invalidate_stale_completion_authority(
-                        job_id,
-                        Some(&old_owner),
-                        ProviderIngestSignerPolicyObservationV1::NotChecked,
-                        104,
-                        cursor(9),
-                    )
-                    .unwrap(),
-                None,
-                "current owner must be idempotent for {prepared_state:?}"
-            );
+            provider_outbox_exact_check!(eq => outbox .invalidate_stale_completion_authority( job_id, Some(&old_owner), ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(9), ) .unwrap(), None, "current owner must be idempotent for {prepared_state:?}");
             let before_rotation = stored_completion(&outbox, job_id);
             assert_eq!(before_rotation.state, prepared.state);
             assert_eq!(before_rotation.signing_context, prepared.signing_context);
             assert_eq!(before_rotation.transaction_hash, prepared.transaction_hash);
-            assert_eq!(
-                before_rotation.signed_transaction,
-                prepared.signed_transaction
-            );
+            provider_outbox_exact_check!(eq => before_rotation.signed_transaction, prepared.signed_transaction);
 
             let replacement_seed = 0x40_u8.saturating_add(u8::try_from(index).unwrap());
             let replacement_owner = completed_by(replacement_seed);
-            assert_eq!(
-                outbox.invalidate_stale_completion_authority(
-                    job_id,
-                    Some(&replacement_owner),
-                    ProviderIngestSignerPolicyObservationV1::NotChecked,
-                    104,
-                    cursor(8),
-                ),
-                Err(ProviderIngestOutboxError::StaleFinalizedCursor),
-                "same-baseline owner substitution must fail for {prepared_state:?}"
-            );
+            provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, Some(&replacement_owner), ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(8), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor), "same-baseline owner substitution must fail for {prepared_state:?}");
             assert_eq!(stored_completion(&outbox, job_id), before_rotation);
-            assert_eq!(
-                outbox.invalidate_stale_completion_authority(
-                    job_id,
-                    Some(&replacement_owner),
-                    ProviderIngestSignerPolicyObservationV1::NotChecked,
-                    104,
-                    cursor(9),
-                ),
-                Err(ProviderIngestOutboxError::FinalizedAuthorityConflict),
-                "one finalized cursor cannot equivocate about provider ownership"
-            );
+            provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, Some(&replacement_owner), ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(9), ), Err(ProviderIngestOutboxError::FinalizedAuthorityConflict), "one finalized cursor cannot equivocate about provider ownership");
             assert_eq!(stored_completion(&outbox, job_id), before_rotation);
 
             observe_finalized(&outbox, cursor(10));
@@ -9781,46 +9051,20 @@ mod tests {
                 prepared_state,
                 StoredDeliveryStateV1::Ambiguous | StoredDeliveryStateV1::Submitted
             ) {
-                assert_eq!(
-                    invalidation, None,
-                    "exposed {prepared_state:?} bytes must remain quarantined"
-                );
+                provider_outbox_exact_check!(eq => invalidation, None, "exposed {prepared_state:?} bytes must remain quarantined");
                 let retained = stored_completion(&outbox, job_id);
                 assert_eq!(retained.state, prepared_state);
                 assert_eq!(retained.signing_context, before_rotation.signing_context);
                 assert_eq!(retained.transaction_hash, before_rotation.transaction_hash);
-                assert_eq!(
-                    retained.signed_transaction,
-                    before_rotation.signed_transaction
-                );
+                provider_outbox_exact_check!(eq => retained.signed_transaction, before_rotation.signed_transaction);
                 assert!(retained.ever_exposed);
-                assert_eq!(
-                    retained.finalized_authority_observation,
-                    Some(StoredFinalizedCompletionAuthorityObservationV1 {
-                        cursor: cursor(10),
-                        provider_owner: Some(replacement_owner.clone()),
-                        signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked,
-                    })
-                );
-                assert_eq!(
-                    retained.signer_policy_owner.as_ref(),
-                    Some(&replacement_owner)
-                );
+                provider_outbox_exact_check!(eq => retained.finalized_authority_observation, Some(StoredFinalizedCompletionAuthorityObservationV1 { cursor: cursor(10), provider_owner: Some(replacement_owner.clone()), signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked, }));
+                provider_outbox_exact_check!(eq => retained.signer_policy_owner.as_ref(), Some(&replacement_owner));
                 assert_eq!(retained.signer_policy_floor, None);
-                assert_eq!(
-                    outbox.store_completion_transaction(&old_claim, old_transaction),
-                    Err(ProviderIngestOutboxError::InvalidSigningClaim)
-                );
+                provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&old_claim, old_transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
                 continue;
             }
-            assert_eq!(
-                invalidation,
-                Some(ProviderIngestRetryOutcomeV1::RetryScheduled {
-                    attempts: 1,
-                    next_attempt_at_ms: 114,
-                }),
-                "new finalized owner must invalidate unexposed {prepared_state:?}"
-            );
+            provider_outbox_exact_check!(eq => invalidation, Some(ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 114, }), "new finalized owner must invalidate unexposed {prepared_state:?}");
             let cleared = stored_completion(&outbox, job_id);
             assert_eq!(cleared.state, StoredDeliveryStateV1::Ready);
             assert_eq!(cleared.attempts, 1);
@@ -9831,27 +9075,9 @@ mod tests {
             assert_eq!(cleared.transaction_hash, None);
             assert_eq!(cleared.signed_transaction, None);
             assert_eq!(cleared.next_attempt_at_ms, 114);
-            assert_eq!(
-                cleared.last_failure_class,
-                Some(ProviderIngestFailureClassV1::ProviderOwnerChanged)
-            );
-            assert_eq!(
-                outbox
-                    .invalidate_stale_completion_authority(
-                        job_id,
-                        Some(&replacement_owner),
-                        ProviderIngestSignerPolicyObservationV1::NotChecked,
-                        105,
-                        cursor(10),
-                    )
-                    .unwrap(),
-                None,
-                "already-cleared state must be idempotent"
-            );
-            assert_eq!(
-                outbox.store_completion_transaction(&old_claim, old_transaction),
-                Err(ProviderIngestOutboxError::InvalidSigningClaim)
-            );
+            provider_outbox_exact_check!(eq => cleared.last_failure_class, Some(ProviderIngestFailureClassV1::ProviderOwnerChanged));
+            provider_outbox_exact_check!(eq => outbox .invalidate_stale_completion_authority( job_id, Some(&replacement_owner), ProviderIngestSignerPolicyObservationV1::NotChecked, 105, cursor(10), ) .unwrap(), None, "already-cleared state must be idempotent");
+            provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&old_claim, old_transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
 
             let replacement_transaction = signed_completion(&authorization, 10, replacement_seed);
             assert_eq!(replacement_transaction.authority(), &replacement_owner);
@@ -9909,14 +9135,7 @@ mod tests {
                 .expect("restart after owner-only observation");
             let owner_checked = stored_completion(&outbox, job_id);
             assert_eq!(owner_checked.state, prepared_state);
-            assert_eq!(
-                owner_checked.finalized_authority_observation,
-                Some(StoredFinalizedCompletionAuthorityObservationV1 {
-                    cursor: cursor(9),
-                    provider_owner: Some(owner.clone()),
-                    signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked,
-                })
-            );
+            provider_outbox_exact_check!(eq => owner_checked.finalized_authority_observation, Some(StoredFinalizedCompletionAuthorityObservationV1 { cursor: cursor(9), provider_owner: Some(owner.clone()), signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked, }));
             outbox
                 .invalidate_stale_completion_authority(
                     job_id,
@@ -9932,16 +9151,7 @@ mod tests {
                 .expect("restart after exact active policy");
             let fully_checked = stored_completion(&outbox, job_id);
             assert_eq!(fully_checked.state, prepared_state);
-            assert_eq!(
-                fully_checked.finalized_authority_observation,
-                Some(StoredFinalizedCompletionAuthorityObservationV1 {
-                    cursor: cursor(9),
-                    provider_owner: Some(owner),
-                    signer_policy: ProviderIngestSignerPolicyObservationV1::Active(signer_policy(
-                        1
-                    ),),
-                })
-            );
+            provider_outbox_exact_check!(eq => fully_checked.finalized_authority_observation, Some(StoredFinalizedCompletionAuthorityObservationV1 { cursor: cursor(9), provider_owner: Some(owner), signer_policy: ProviderIngestSignerPolicyObservationV1::Active(signer_policy( 1 ),), }));
         }
     }
 
@@ -9984,59 +9194,17 @@ mod tests {
             let restored = stored_completion(&outbox, job_id);
             assert_eq!(restored.state, prepared_state);
             observe_finalized(&outbox, cursor(9));
-            assert_eq!(
-                outbox
-                    .invalidate_stale_completion_authority(
-                        job_id,
-                        Some(&owner),
-                        ProviderIngestSignerPolicyObservationV1::NotChecked,
-                        104,
-                        cursor(9),
-                    )
-                    .expect("owner-only reconciliation"),
-                None
-            );
-            assert_eq!(
-                outbox
-                    .invalidate_stale_completion_authority(
-                        job_id,
-                        Some(&owner),
-                        ProviderIngestSignerPolicyObservationV1::Active(signer_policy(1)),
-                        104,
-                        cursor(9),
-                    )
-                    .expect("same signer policy"),
-                None
-            );
+            provider_outbox_exact_check!(eq => outbox .invalidate_stale_completion_authority( job_id, Some(&owner), ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(9), ) .expect("owner-only reconciliation"), None);
+            provider_outbox_exact_check!(eq => outbox .invalidate_stale_completion_authority( job_id, Some(&owner), ProviderIngestSignerPolicyObservationV1::Active(signer_policy(1)), 104, cursor(9), ) .expect("same signer policy"), None);
             let before_policy_change = stored_completion(&outbox, job_id);
             let changed_policy = if index == 0 {
                 ProviderIngestSignerPolicyObservationV1::Missing
             } else {
                 ProviderIngestSignerPolicyObservationV1::Active(signer_policy(2))
             };
-            assert_eq!(
-                outbox.invalidate_stale_completion_authority(
-                    job_id,
-                    Some(&owner),
-                    changed_policy,
-                    104,
-                    cursor(8),
-                ),
-                Err(ProviderIngestOutboxError::StaleFinalizedCursor),
-                "same-baseline policy substitution must fail closed"
-            );
+            provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, Some(&owner), changed_policy, 104, cursor(8), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor), "same-baseline policy substitution must fail closed");
             assert_eq!(stored_completion(&outbox, job_id), before_policy_change);
-            assert_eq!(
-                outbox.invalidate_stale_completion_authority(
-                    job_id,
-                    Some(&owner),
-                    changed_policy,
-                    104,
-                    cursor(9),
-                ),
-                Err(ProviderIngestOutboxError::FinalizedAuthorityConflict),
-                "one finalized cursor cannot equivocate about signer policy"
-            );
+            provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, Some(&owner), changed_policy, 104, cursor(9), ), Err(ProviderIngestOutboxError::FinalizedAuthorityConflict), "one finalized cursor cannot equivocate about signer policy");
             assert_eq!(stored_completion(&outbox, job_id), before_policy_change);
             observe_finalized(&outbox, cursor(10));
             let invalidation = outbox
@@ -10055,28 +9223,12 @@ mod tests {
                 assert_eq!(invalidation, None);
                 let retained = stored_completion(&outbox, job_id);
                 assert_eq!(retained.state, prepared_state);
-                assert_eq!(
-                    retained.signing_context,
-                    before_policy_change.signing_context
-                );
-                assert_eq!(
-                    retained.transaction_hash,
-                    before_policy_change.transaction_hash
-                );
-                assert_eq!(
-                    retained.signed_transaction,
-                    before_policy_change.signed_transaction
-                );
+                provider_outbox_exact_check!(eq => retained.signing_context, before_policy_change.signing_context);
+                provider_outbox_exact_check!(eq => retained.transaction_hash, before_policy_change.transaction_hash);
+                provider_outbox_exact_check!(eq => retained.signed_transaction, before_policy_change.signed_transaction);
                 assert!(retained.ever_exposed);
                 assert_eq!(retained.signer_policy_owner.as_ref(), Some(&owner));
-                assert_eq!(
-                    retained.finalized_authority_observation,
-                    Some(StoredFinalizedCompletionAuthorityObservationV1 {
-                        cursor: cursor(10),
-                        provider_owner: Some(owner.clone()),
-                        signer_policy: changed_policy,
-                    })
-                );
+                provider_outbox_exact_check!(eq => retained.finalized_authority_observation, Some(StoredFinalizedCompletionAuthorityObservationV1 { cursor: cursor(10), provider_owner: Some(owner.clone()), signer_policy: changed_policy, }));
                 match changed_policy {
                     ProviderIngestSignerPolicyObservationV1::Missing => {
                         assert_eq!(retained.signer_policy_floor, Some(signer_policy(1)));
@@ -10088,37 +9240,21 @@ mod tests {
                     }
                     ProviderIngestSignerPolicyObservationV1::NotChecked => unreachable!(),
                 }
-                assert_eq!(
-                    outbox.store_completion_transaction(&claim, transaction),
-                    Err(ProviderIngestOutboxError::InvalidSigningClaim)
-                );
+                provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&claim, transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
                 continue;
             }
-            assert_eq!(
-                invalidation,
-                Some(ProviderIngestRetryOutcomeV1::RetryScheduled {
-                    attempts: 1,
-                    next_attempt_at_ms: 114,
-                })
-            );
+            provider_outbox_exact_check!(eq => invalidation, Some(ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 114, }));
             let cleared = stored_completion(&outbox, job_id);
             assert_eq!(cleared.state, StoredDeliveryStateV1::Ready);
             assert_eq!(cleared.signing_context, None);
             assert_eq!(cleared.transaction_hash, None);
             assert_eq!(cleared.signed_transaction, None);
-            assert_eq!(
-                cleared.last_failure_class,
-                Some(ProviderIngestFailureClassV1::SignerPolicyChanged)
-            );
+            provider_outbox_exact_check!(eq => cleared.last_failure_class, Some(ProviderIngestFailureClassV1::SignerPolicyChanged));
             if changed_policy == ProviderIngestSignerPolicyObservationV1::Missing {
                 observe_finalized(&outbox, cursor(11));
                 let same_policy_transaction = signed_completion(&authorization, 11, 8);
                 let same_policy = completion_context(&same_policy_transaction, 11, cursor(11));
-                assert_eq!(
-                    outbox.claim_completion_signing(job_id, same_policy.clone(), 114),
-                    Err(ProviderIngestOutboxError::SignerPolicyRollback),
-                    "revocation requires a strict policy successor"
-                );
+                provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, same_policy.clone(), 114), Err(ProviderIngestOutboxError::SignerPolicyRollback), "revocation requires a strict policy successor");
                 let successor_policy = signer_policy(2);
                 let successor_transaction = signed_completion_with_policy_at(
                     &authorization,
@@ -10134,10 +9270,7 @@ mod tests {
                     .claim_completion_signing(job_id, strict_successor, 114)
                     .expect("strict successor may resume after revocation");
             }
-            assert_eq!(
-                outbox.store_completion_transaction(&claim, transaction),
-                Err(ProviderIngestOutboxError::InvalidSigningClaim)
-            );
+            provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&claim, transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
         }
     }
 
@@ -10181,17 +9314,7 @@ mod tests {
             }
             let prepared = stored_completion(&outbox, job_id);
             assert_eq!(prepared.state, prepared_state);
-            assert_eq!(
-                outbox.invalidate_stale_completion_authority(
-                    job_id,
-                    None,
-                    ProviderIngestSignerPolicyObservationV1::NotChecked,
-                    104,
-                    cursor(8),
-                ),
-                Err(ProviderIngestOutboxError::FinalizedAuthorityConflict),
-                "one finalized cursor cannot remove the retained owner for {prepared_state:?}"
-            );
+            provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, None, ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(8), ), Err(ProviderIngestOutboxError::FinalizedAuthorityConflict), "one finalized cursor cannot remove the retained owner for {prepared_state:?}");
             assert_eq!(stored_completion(&outbox, job_id), prepared);
 
             observe_finalized(&outbox, cursor(9));
@@ -10216,14 +9339,7 @@ mod tests {
                 assert_eq!(reconciled.signed_transaction, prepared.signed_transaction);
                 assert!(reconciled.ever_exposed);
             } else {
-                assert_eq!(
-                    invalidation,
-                    Some(ProviderIngestRetryOutcomeV1::RetryScheduled {
-                        attempts: 1,
-                        next_attempt_at_ms: 114,
-                    }),
-                    "missing finalized owner must invalidate unexposed {prepared_state:?}"
-                );
+                provider_outbox_exact_check!(eq => invalidation, Some(ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 114, }), "missing finalized owner must invalidate unexposed {prepared_state:?}");
                 assert_eq!(reconciled.state, StoredDeliveryStateV1::Ready);
                 assert_eq!(reconciled.attempts, 1);
                 assert_eq!(reconciled.baseline_finalized_height, 0);
@@ -10233,30 +9349,16 @@ mod tests {
                 assert_eq!(reconciled.transaction_hash, None);
                 assert_eq!(reconciled.signed_transaction, None);
                 assert_eq!(reconciled.next_attempt_at_ms, 114);
-                assert_eq!(
-                    reconciled.last_failure_class,
-                    Some(ProviderIngestFailureClassV1::ProviderOwnerChanged)
-                );
+                provider_outbox_exact_check!(eq => reconciled.last_failure_class, Some(ProviderIngestFailureClassV1::ProviderOwnerChanged));
             }
             assert_eq!(reconciled.signer_policy_owner, None);
             assert_eq!(reconciled.signer_policy_floor, None);
             assert!(!reconciled.signer_policy_successor_required);
-            assert_eq!(
-                reconciled.finalized_authority_observation,
-                Some(StoredFinalizedCompletionAuthorityObservationV1 {
-                    cursor: cursor(9),
-                    provider_owner: None,
-                    signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked,
-                })
-            );
+            provider_outbox_exact_check!(eq => reconciled.finalized_authority_observation, Some(StoredFinalizedCompletionAuthorityObservationV1 { cursor: cursor(9), provider_owner: None, signer_policy: ProviderIngestSignerPolicyObservationV1::NotChecked, }));
             drop(outbox);
 
             outbox = ProviderIngestOutbox::open(&path, policy()).expect("restart");
-            assert_eq!(
-                stored_completion(&outbox, job_id),
-                reconciled,
-                "authority reconciliation and exact bytes must survive restart"
-            );
+            provider_outbox_exact_check!(eq => stored_completion(&outbox, job_id), reconciled, "authority reconciliation and exact bytes must survive restart");
         }
     }
 
@@ -10303,48 +9405,15 @@ mod tests {
 
         outbox = ProviderIngestOutbox::open(&path, policy()).expect("restart");
         assert_eq!(stored_completion(&outbox, job_id), quarantined);
-        assert_eq!(
-            outbox.expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 {
-                job_id,
-                expected_transaction_hash: transaction_hash,
-                current_provider_owner: Some(&owner),
-                current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing,
-                runtime_now_ms: 1_000_000,
-                finalized_block_time_ms: 40_000,
-                observed_finalized_cursor: cursor(10),
-            }),
-            Err(ProviderIngestOutboxError::FinalizedSnapshotConflict)
-        );
+        provider_outbox_exact_check!(eq => outbox.expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 { job_id, expected_transaction_hash: transaction_hash, current_provider_owner: Some(&owner), current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing, runtime_now_ms: 1_000_000, finalized_block_time_ms: 40_000, observed_finalized_cursor: cursor(10), }), Err(ProviderIngestOutboxError::FinalizedSnapshotConflict));
         assert_eq!(stored_completion(&outbox, job_id), quarantined);
-        assert_eq!(
-            outbox
-                .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 {
-                    job_id,
-                    expected_transaction_hash: transaction_hash,
-                    current_provider_owner: Some(&owner),
-                    current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing,
-                    runtime_now_ms: 1_000_000,
-                    finalized_block_time_ms: 20_000,
-                    observed_finalized_cursor: cursor(10),
-                })
-                .expect("runtime time alone cannot expire"),
-            None
-        );
+        provider_outbox_exact_check!(eq => outbox .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 { job_id, expected_transaction_hash: transaction_hash, current_provider_owner: Some(&owner), current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing, runtime_now_ms: 1_000_000, finalized_block_time_ms: 20_000, observed_finalized_cursor: cursor(10), }) .expect("runtime time alone cannot expire"), None);
         assert_eq!(stored_completion(&outbox, job_id), quarantined);
 
         outbox
             .observe_finalized_snapshot(cursor(11), 39_000)
             .expect("advance to exact transaction expiry");
-        assert_eq!(
-            outbox.invalidate_stale_completion_authority(
-                job_id,
-                Some(&owner),
-                ProviderIngestSignerPolicyObservationV1::Active(signer_policy(1)),
-                202,
-                cursor(11),
-            ),
-            Err(ProviderIngestOutboxError::SignerPolicyRollback)
-        );
+        provider_outbox_exact_check!(eq => outbox.invalidate_stale_completion_authority( job_id, Some(&owner), ProviderIngestSignerPolicyObservationV1::Active(signer_policy(1)), 202, cursor(11), ), Err(ProviderIngestOutboxError::SignerPolicyRollback));
         outbox
             .invalidate_stale_completion_authority(
                 job_id,
@@ -10354,20 +9423,7 @@ mod tests {
                 cursor(11),
             )
             .expect("retain revocation at exact expiry");
-        assert_eq!(
-            outbox
-                .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 {
-                    job_id,
-                    expected_transaction_hash: transaction_hash,
-                    current_provider_owner: Some(&owner),
-                    current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing,
-                    runtime_now_ms: 1_000_000,
-                    finalized_block_time_ms: 39_000,
-                    observed_finalized_cursor: cursor(11),
-                })
-                .expect("exact expiry remains live"),
-            None
-        );
+        provider_outbox_exact_check!(eq => outbox .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 { job_id, expected_transaction_hash: transaction_hash, current_provider_owner: Some(&owner), current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing, runtime_now_ms: 1_000_000, finalized_block_time_ms: 39_000, observed_finalized_cursor: cursor(11), }) .expect("exact expiry remains live"), None);
 
         outbox
             .observe_finalized_snapshot(cursor(12), 39_001)
@@ -10381,20 +9437,7 @@ mod tests {
                 cursor(12),
             )
             .expect("retain revocation beyond expiry");
-        assert!(matches!(
-            outbox
-                .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 {
-                    job_id,
-                    expected_transaction_hash: transaction_hash,
-                    current_provider_owner: Some(&owner),
-                    current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing,
-                    runtime_now_ms: 500,
-                    finalized_block_time_ms: 39_001,
-                    observed_finalized_cursor: cursor(12),
-                })
-                .expect("expire quarantined bytes"),
-            Some(ProviderIngestRetryOutcomeV1::RetryScheduled { .. })
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox .expire_absent_exposed_completion(ProviderIngestExposedCompletionExpiryV1 { job_id, expected_transaction_hash: transaction_hash, current_provider_owner: Some(&owner), current_signer_policy: ProviderIngestSignerPolicyObservationV1::Missing, runtime_now_ms: 500, finalized_block_time_ms: 39_001, observed_finalized_cursor: cursor(12), }) .expect("expire quarantined bytes"), Some(ProviderIngestRetryOutcomeV1::RetryScheduled { .. }) ));
         let expired = stored_completion(&outbox, job_id);
         assert_eq!(expired.state, StoredDeliveryStateV1::Ready);
         assert_eq!(expired.signing_context, None);
@@ -10412,10 +9455,7 @@ mod tests {
             .expect("advance after transaction expiry");
         let successor_transaction = signed_completion(&authorization, 13, 8);
         let same_policy = completion_context(&successor_transaction, 13, cursor(13));
-        assert_eq!(
-            outbox.claim_completion_signing(job_id, same_policy.clone(), 1_000_001),
-            Err(ProviderIngestOutboxError::SignerPolicyRollback)
-        );
+        provider_outbox_exact_check!(eq => outbox.claim_completion_signing(job_id, same_policy.clone(), 1_000_001), Err(ProviderIngestOutboxError::SignerPolicyRollback));
         let successor_policy = signer_policy(2);
         let successor_transaction =
             signed_completion_with_policy_at(&authorization, 13, cursor(13), 8, successor_policy);
@@ -10443,46 +9483,13 @@ mod tests {
             .unwrap();
 
         observe_finalized(&outbox, cursor(9));
-        assert_eq!(
-            outbox
-                .invalidate_stale_completion_authority(
-                    job_id,
-                    None,
-                    ProviderIngestSignerPolicyObservationV1::NotChecked,
-                    104,
-                    cursor(9),
-                )
-                .unwrap(),
-            Some(ProviderIngestRetryOutcomeV1::DeadLettered)
-        );
-        assert_eq!(
-            outbox.aggregate_counts().unwrap(),
-            ProviderIngestOutboxCountsV1 {
-                active: 0,
-                terminal: 1,
-                dead_letters: 1,
-            }
-        );
+        provider_outbox_exact_check!(eq => outbox .invalidate_stale_completion_authority( job_id, None, ProviderIngestSignerPolicyObservationV1::NotChecked, 104, cursor(9), ) .unwrap(), Some(ProviderIngestRetryOutcomeV1::DeadLettered));
+        provider_outbox_exact_check!(eq => outbox.aggregate_counts().unwrap(), ProviderIngestOutboxCountsV1 { active: 0, terminal: 1, dead_letters: 1, });
         drop(outbox);
 
         outbox = ProviderIngestOutbox::open(&path, one_attempt).expect("restart");
-        assert!(matches!(
-            outbox.status(job_id).unwrap().state,
-            ProviderIngestDeliveryStateV1::DeadLetter {
-                attempts: 1,
-                reason: ProviderIngestDeadLetterReasonV1::RetryExhausted,
-                last_failure_class: ProviderIngestFailureClassV1::ProviderOwnerChanged,
-                observed_finalized_cursor,
-            } if observed_finalized_cursor == cursor(9)
-        ));
-        assert_eq!(
-            outbox.aggregate_counts().unwrap(),
-            ProviderIngestOutboxCountsV1 {
-                active: 0,
-                terminal: 1,
-                dead_letters: 1,
-            }
-        );
+        provider_outbox_exact_check!(bool => matches!( outbox.status(job_id).unwrap().state, ProviderIngestDeliveryStateV1::DeadLetter { attempts: 1, reason: ProviderIngestDeadLetterReasonV1::RetryExhausted, last_failure_class: ProviderIngestFailureClassV1::ProviderOwnerChanged, observed_finalized_cursor, } if observed_finalized_cursor == cursor(9) ));
+        provider_outbox_exact_check!(eq => outbox.aggregate_counts().unwrap(), ProviderIngestOutboxCountsV1 { active: 0, terminal: 1, dead_letters: 1, });
     }
 
     #[test]
@@ -10492,28 +9499,8 @@ mod tests {
         let preparation = authorization(0x70, 7);
         enqueue_and_store_local(&outbox, &preparation, 100);
         observe_finalized(&outbox, cursor(8));
-        assert_eq!(
-            outbox
-                .record_completion_preparation_failure(preparation.job_id(), 102, cursor(8),)
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 1,
-                next_attempt_at_ms: 112,
-            }
-        );
-        assert!(matches!(
-            outbox.status(preparation.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Ready {
-                    attempts: 1,
-                    next_attempt_at_ms: 112,
-                    last_failure_class: Some(
-                        ProviderIngestFailureClassV1::PayloadPreparationFailed
-                    ),
-                },
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(eq => outbox .record_completion_preparation_failure(preparation.job_id(), 102, cursor(8),) .unwrap(), ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms: 112, });
+        provider_outbox_exact_check!(bool => matches!( outbox.status(preparation.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, next_attempt_at_ms: 112, last_failure_class: Some( ProviderIngestFailureClassV1::PayloadPreparationFailed ), }, .. } ));
 
         let preflight = authorization(0x71, 7);
         enqueue_and_store_local(&outbox, &preflight, 100);
@@ -10526,40 +9513,10 @@ mod tests {
             .store_completion_transaction(&claim, transaction)
             .unwrap();
         let signed = stored_completion(&outbox, preflight.job_id());
-        assert_eq!(
-            outbox.mark_completion_preflight_rejected(
-                preflight.job_id(),
-                transaction_hash,
-                0,
-                cursor(8),
-            ),
-            Err(ProviderIngestOutboxError::InvalidRuntimeTimestamp)
-        );
+        provider_outbox_exact_check!(eq => outbox.mark_completion_preflight_rejected( preflight.job_id(), transaction_hash, 0, cursor(8), ), Err(ProviderIngestOutboxError::InvalidRuntimeTimestamp));
         assert_eq!(stored_completion(&outbox, preflight.job_id()), signed);
-        assert_eq!(
-            outbox
-                .mark_completion_preflight_unavailable(
-                    preflight.job_id(),
-                    transaction_hash,
-                    103,
-                    cursor(8),
-                )
-                .unwrap(),
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 2,
-                next_attempt_at_ms: 123,
-            }
-        );
-        assert_eq!(
-            outbox.completion_transaction_for_authorized_preflight(
-                preflight.job_id(),
-                &provider_owner,
-                signer_policy,
-                cursor(8),
-                122,
-            ),
-            Err(ProviderIngestOutboxError::RetryNotDue)
-        );
+        provider_outbox_exact_check!(eq => outbox .mark_completion_preflight_unavailable( preflight.job_id(), transaction_hash, 103, cursor(8), ) .unwrap(), ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 2, next_attempt_at_ms: 123, });
+        provider_outbox_exact_check!(eq => outbox.completion_transaction_for_authorized_preflight( preflight.job_id(), &provider_owner, signer_policy, cursor(8), 122, ), Err(ProviderIngestOutboxError::RetryNotDue));
         outbox
             .completion_transaction_for_authorized_preflight(
                 preflight.job_id(),
@@ -10581,33 +9538,10 @@ mod tests {
             102,
             cursor(8),
         );
-        assert_eq!(
-            outbox
-                .recover_expired_completion_signing(121, cursor(8))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            outbox
-                .recover_expired_completion_signing(122, cursor(8))
-                .unwrap(),
-            1
-        );
-        assert!(matches!(
-            outbox.status(interrupted.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Ready {
-                    attempts: 1,
-                    next_attempt_at_ms: 132,
-                    last_failure_class: Some(ProviderIngestFailureClassV1::SignerUnavailable),
-                },
-                ..
-            }
-        ));
-        assert_eq!(
-            outbox.store_completion_transaction(&stale_claim, transaction),
-            Err(ProviderIngestOutboxError::InvalidSigningClaim)
-        );
+        provider_outbox_exact_check!(eq => outbox .recover_expired_completion_signing(121, cursor(8)) .unwrap(), 0);
+        provider_outbox_exact_check!(eq => outbox .recover_expired_completion_signing(122, cursor(8)) .unwrap(), 1);
+        provider_outbox_exact_check!(bool => matches!( outbox.status(interrupted.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, next_attempt_at_ms: 132, last_failure_class: Some(ProviderIngestFailureClassV1::SignerUnavailable), }, .. } ));
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&stale_claim, transaction), Err(ProviderIngestOutboxError::InvalidSigningClaim));
     }
 
     #[test]
@@ -10620,21 +9554,9 @@ mod tests {
 
         let completed = authorization(0x74, 7);
         let before_reconciliation = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.reconcile_finalized_completion(
-                completed.clone(),
-                finalized_evidence(&completed, 8, None, 8),
-            ),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            outbox.state.lock().unwrap().checkpoint,
-            before_reconciliation
-        );
-        assert_eq!(
-            outbox.status(completed.job_id()),
-            Err(ProviderIngestOutboxError::UnknownJob)
-        );
+        provider_outbox_exact_check!(eq => outbox.reconcile_finalized_completion( completed.clone(), finalized_evidence(&completed, 8, None, 8), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => outbox.state.lock().unwrap().checkpoint, before_reconciliation);
+        provider_outbox_exact_check!(eq => outbox.status(completed.job_id()), Err(ProviderIngestOutboxError::UnknownJob));
         observe_finalized(&outbox, cursor(8));
         outbox
             .reconcile_finalized_completion(
@@ -10642,25 +9564,12 @@ mod tests {
                 finalized_evidence(&completed, 8, None, 8),
             )
             .expect("direct finalized tombstone");
-        assert!(matches!(
-            outbox.status(completed.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                manifest_id: None,
-                completion_epoch: 8,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(completed.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: None, completion_epoch: 8, .. } ));
         assert_eq!(outbox.state.lock().unwrap().checkpoint.active.len(), 1);
 
         observe_finalized(&outbox, cursor(9));
         let finalized = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.reconcile_finalized_completion(
-                completed.clone(),
-                finalized_evidence(&completed, 8, None, 8),
-            ),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.reconcile_finalized_completion( completed.clone(), finalized_evidence(&completed, 8, None, 8), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, finalized);
     }
 
@@ -10669,25 +9578,9 @@ mod tests {
         let outbox = ProviderIngestOutbox::in_memory(policy()).expect("outbox");
         let absent = authorization(0x75, 7);
         let before_reconciliation = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.reconcile_finalized_cancellation(
-                absent.clone(),
-                cancellation_evidence(
-                    &absent,
-                    ProviderIngestCancellationReasonV1::OrderExpired,
-                    8,
-                ),
-            ),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
-        assert_eq!(
-            outbox.state.lock().unwrap().checkpoint,
-            before_reconciliation
-        );
-        assert_eq!(
-            outbox.status(absent.job_id()),
-            Err(ProviderIngestOutboxError::UnknownJob)
-        );
+        provider_outbox_exact_check!(eq => outbox.reconcile_finalized_cancellation( absent.clone(), cancellation_evidence( &absent, ProviderIngestCancellationReasonV1::OrderExpired, 8, ), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
+        provider_outbox_exact_check!(eq => outbox.state.lock().unwrap().checkpoint, before_reconciliation);
+        provider_outbox_exact_check!(eq => outbox.status(absent.job_id()), Err(ProviderIngestOutboxError::UnknownJob));
         observe_finalized(&outbox, cursor(8));
         outbox
             .reconcile_finalized_cancellation(
@@ -10695,13 +9588,7 @@ mod tests {
                 cancellation_evidence(&absent, ProviderIngestCancellationReasonV1::OrderExpired, 8),
             )
             .expect("absent cancellation tombstone");
-        assert!(matches!(
-            outbox.status(absent.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::Cancelled {
-                reason: ProviderIngestCancellationReasonV1::OrderExpired,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(absent.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::Cancelled { reason: ProviderIngestCancellationReasonV1::OrderExpired, .. } ));
 
         let dead = authorization(0x76, 7);
         outbox.enqueue(dead.clone()).unwrap();
@@ -10728,13 +9615,7 @@ mod tests {
                 ),
             )
             .expect("newer finalized cancellation overrides local failure");
-        assert!(matches!(
-            outbox.status(dead.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::Cancelled {
-                reason: ProviderIngestCancellationReasonV1::ManifestRetired,
-                observed_finalized_cursor,
-            } if observed_finalized_cursor == cursor(9)
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(dead.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::Cancelled { reason: ProviderIngestCancellationReasonV1::ManifestRetired, observed_finalized_cursor, } if observed_finalized_cursor == cursor(9) ));
     }
 
     #[test]
@@ -10749,14 +9630,7 @@ mod tests {
         outbox
             .mark_finalized_complete(pending.job_id(), finalized_evidence(&pending, 8, None, 8))
             .expect("semantic completion needs no local bytes");
-        assert!(matches!(
-            outbox.status(pending.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                manifest_id: None,
-                committed_transaction_hash: None,
-                ..
-            }
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(pending.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: None, committed_transaction_hash: None, .. } ));
 
         let signed = authorization(0x68, 7);
         enqueue_and_store_local(&outbox, &signed, 100);
@@ -10775,15 +9649,7 @@ mod tests {
                 finalized_evidence(&signed, 9, Some(other_hash), 9),
             )
             .expect("another replica may commit the same semantic completion");
-        assert!(matches!(
-            outbox.status(signed.job_id()).unwrap().state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted {
-                manifest_id: Some(_),
-                completion_epoch: 9,
-                committed_transaction_hash: Some(hash),
-                ..
-            } if hash == other_hash
-        ));
+        provider_outbox_exact_check!(bool => matches!( outbox.status(signed.job_id()).unwrap().state, ProviderIngestDeliveryStateV1::FinalizedCompleted { manifest_id: Some(_), completion_epoch: 9, committed_transaction_hash: Some(hash), .. } if hash == other_hash ));
 
         let signing = authorization(0x6C, 7);
         enqueue_and_store_local(&outbox, &signing, 120);
@@ -10794,10 +9660,7 @@ mod tests {
         outbox
             .mark_finalized_complete(signing.job_id(), finalized_evidence(&signing, 9, None, 10))
             .expect("semantic completion safely supersedes signer-only state");
-        assert_eq!(
-            outbox.store_completion_transaction(&signing_claim, transaction),
-            Err(ProviderIngestOutboxError::UnknownJob)
-        );
+        provider_outbox_exact_check!(eq => outbox.store_completion_transaction(&signing_claim, transaction), Err(ProviderIngestOutboxError::UnknownJob));
 
         let cancelled = authorization(0x69, 7);
         outbox.enqueue(cancelled.clone()).unwrap();
@@ -10849,17 +9712,7 @@ mod tests {
         let authorization = authorization(0x6B, 7);
         outbox.enqueue(authorization.clone()).unwrap();
         let before_cancellation = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.cancel(
-                authorization.job_id(),
-                cancellation_evidence(
-                    &authorization,
-                    ProviderIngestCancellationReasonV1::ManifestRetired,
-                    8,
-                ),
-            ),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.cancel( authorization.job_id(), cancellation_evidence( &authorization, ProviderIngestCancellationReasonV1::ManifestRetired, 8, ), ), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, before_cancellation);
         observe_finalized(&outbox, cursor(8));
         let mut wrong_provider = cancellation_evidence(
@@ -10868,19 +9721,13 @@ mod tests {
             8,
         );
         wrong_provider.provider_id = [0x99; 32];
-        assert_eq!(
-            outbox.cancel(authorization.job_id(), wrong_provider),
-            Err(ProviderIngestOutboxError::InvalidCancellationEvidence)
-        );
+        provider_outbox_exact_check!(eq => outbox.cancel(authorization.job_id(), wrong_provider), Err(ProviderIngestOutboxError::InvalidCancellationEvidence));
         let stale = cancellation_evidence(
             &authorization,
             ProviderIngestCancellationReasonV1::ManifestRetired,
             6,
         );
-        assert_eq!(
-            outbox.cancel(authorization.job_id(), stale),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.cancel(authorization.job_id(), stale), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         let evidence = cancellation_evidence(
             &authorization,
             ProviderIngestCancellationReasonV1::ManifestRetired,
@@ -10894,10 +9741,7 @@ mod tests {
             .expect("matching cancellation replay is idempotent");
         observe_finalized(&outbox, cursor(9));
         let cancelled = outbox.state.lock().unwrap().checkpoint.clone();
-        assert_eq!(
-            outbox.cancel(authorization.job_id(), evidence),
-            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
-        );
+        provider_outbox_exact_check!(eq => outbox.cancel(authorization.job_id(), evidence), Err(ProviderIngestOutboxError::StaleFinalizedCursor));
         assert_eq!(outbox.state.lock().unwrap().checkpoint, cancelled);
     }
 
@@ -10907,9 +9751,6 @@ mod tests {
         let authorization = authorization(0x5C, 7);
         outbox.enqueue(authorization.clone()).unwrap();
         let status = outbox.status(authorization.job_id()).unwrap();
-        assert_eq!(
-            ManifestDigest::new(status.manifest_digest),
-            ManifestDigest::new(authorization.manifest_digest())
-        );
+        provider_outbox_exact_check!(eq => ManifestDigest::new(status.manifest_digest), ManifestDigest::new(authorization.manifest_digest()));
     }
 }

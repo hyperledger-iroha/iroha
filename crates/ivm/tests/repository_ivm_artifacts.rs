@@ -4,7 +4,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 const INVENTORY: &str = include_str!("../../../scripts/ivm_artifacts.tsv");
@@ -81,27 +80,54 @@ fn inventory() -> Vec<Artifact<'static>> {
     artifacts
 }
 
-fn tracked_ivm_artifacts(root: &Path) -> BTreeSet<PathBuf> {
-    let output = Command::new("git")
-        .args(["-C", root.to_str().expect("UTF-8 repository root")])
-        .args(["ls-files", "-z", "--", "*.to"])
-        .output()
-        .expect("run git artifact inventory");
-    assert!(
-        output.status.success(),
-        "git artifact inventory failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .filter_map(|raw| {
-            let relative = PathBuf::from(std::str::from_utf8(raw).expect("tracked path is UTF-8"));
-            let bytes = fs::read(root.join(&relative)).expect("tracked artifact remains readable");
-            bytes.starts_with(ivm::METADATA_MAGIC).then_some(relative)
-        })
-        .collect()
+fn repository_ivm_artifacts(root: &Path) -> BTreeSet<PathBuf> {
+    let mut directories = vec![root.to_path_buf()];
+    let mut artifacts = BTreeSet::new();
+    while let Some(directory) = directories.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&directory)
+            .unwrap_or_else(|error| {
+                panic!("read artifact directory {}: {error}", directory.display())
+            })
+            .map(|entry| entry.expect("read artifact directory entry"))
+            .collect();
+        entries.sort_unstable_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("artifact traversal stays under the repository");
+            let metadata = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+                panic!("inspect artifact path {}: {error}", path.display())
+            });
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                if relative.components().count() == 1
+                    && matches!(
+                        relative.file_name().and_then(|name| name.to_str()),
+                        Some(".git" | "dist" | "target")
+                    )
+                {
+                    continue;
+                }
+                directories.push(path);
+                continue;
+            }
+            if metadata.is_file() && path.extension().is_some_and(|value| value == "to") {
+                let bytes = fs::read(&path)
+                    .unwrap_or_else(|error| panic!("read artifact {}: {error}", path.display()));
+                if bytes.starts_with(ivm::METADATA_MAGIC) {
+                    assert!(
+                        artifacts.insert(relative.to_path_buf()),
+                        "duplicate repository artifact {}",
+                        relative.display()
+                    );
+                }
+            }
+        }
+    }
+    artifacts
 }
 
 #[test]
@@ -113,9 +139,9 @@ fn every_checked_in_ivm_artifact_is_owned_authenticated_and_fresh() {
         .map(|artifact| safe_relative_path(artifact.path, "to"))
         .collect();
     assert_eq!(
-        tracked_ivm_artifacts(&root),
+        repository_ivm_artifacts(&root),
         declared,
-        "tracked IVM artifacts and scripts/ivm_artifacts.tsv must match exactly"
+        "repository IVM artifacts and scripts/ivm_artifacts.tsv must match exactly"
     );
 
     let expected_abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);

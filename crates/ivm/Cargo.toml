@@ -176,46 +176,55 @@ required-features = ["dev-tools"]
 
 [[bench]]
 name = "bench_vm"
+required-features = ["dev-tools"]
 path = "benches/bench_vm.rs"
 harness = false
 
 [[bench]]
 name = "bench_wsv"
+required-features = ["dev-tools"]
 path = "benches/bench_wsv.rs"
 harness = false
 
 [[bench]]
 name = "bench_parallel"
+required-features = ["dev-tools"]
 path = "benches/bench_parallel.rs"
 harness = false
 
 [[bench]]
 name = "bench_zk"
+required-features = ["dev-tools"]
 path = "benches/bench_zk.rs"
 harness = false
 
 [[bench]]
 name = "bench_poseidon"
+required-features = ["dev-tools"]
 path = "benches/bench_poseidon.rs"
 harness = false
 
 [[bench]]
 name = "bench_vector"
+required-features = ["dev-tools"]
 path = "benches/bench_vector.rs"
 harness = false
 
 [[bench]]
 name = "bench_memory"
+required-features = ["dev-tools"]
 path = "benches/bench_memory.rs"
 harness = false
 
 [[bench]]
 name = "bench_commit"
+required-features = ["dev-tools"]
 path = "benches/bench_commit.rs"
 harness = false
 
 [[bench]]
 name = "bench_kotodama"
+required-features = ["dev-tools"]
 path = "benches/bench_kotodama.rs"
 harness = false
 
@@ -223,40 +232,46 @@ harness = false
 name = "bench_field"
 path = "benches/bench_field.rs"
 harness = false
-required-features = ["bench"]
-
+required-features = ["dev-tools", "bench"]
 [[bench]]
 name = "bench_registers_merkle"
+required-features = ["dev-tools"]
 path = "benches/bench_registers_merkle.rs"
 harness = false
 
 [[bench]]
 name = "gas_calibration"
+required-features = ["dev-tools"]
 path = "benches/gas_calibration.rs"
 harness = false
 
 [[bench]]
 name = "bench_aes"
+required-features = ["dev-tools"]
 path = "benches/bench_aes.rs"
 harness = false
 
 [[bench]]
 name = "bench_vector_slices"
+required-features = ["dev-tools"]
 path = "benches/bench_vector_slices.rs"
 harness = false
 
 [[bench]]
 name = "bench_sha256"
+required-features = ["dev-tools"]
 path = "benches/bench_sha256.rs"
 harness = false
 
 [[bench]]
 name = "bench_merkle_crossover"
+required-features = ["dev-tools"]
 path = "benches/bench_merkle_crossover.rs"
 harness = false
 
 [[bench]]
 name = "bench_aes_cuda"
+required-features = ["dev-tools"]
 path = "benches/bench_aes_cuda.rs"
 harness = false
 
@@ -264,20 +279,22 @@ harness = false
 name = "bench_bn254_cuda"
 path = "benches/bench_bn254_cuda.rs"
 harness = false
-required-features = ["bench"]
-
+required-features = ["dev-tools", "bench"]
 [[bench]]
 name = "bench_vm_aes"
+required-features = ["dev-tools"]
 path = "benches/bench_vm_aes.rs"
 harness = false
 
 [[bench]]
 name = "bench_aes_stream"
+required-features = ["dev-tools"]
 path = "benches/bench_aes_stream.rs"
 harness = false
 
 [[bench]]
 name = "bench_aes128_stream"
+required-features = ["dev-tools"]
 path = "benches/bench_aes128_stream.rs"
 harness = false
 
@@ -322,3 +339,63 @@ path = "tests/grouped/group_09.rs"
 [[test]]
 name = "ivm_group_10"
 path = "tests/grouped/group_10.rs"
+
+[[example]]
+name = "add"
+path = "examples/add.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "conditional_transfer"
+path = "examples/conditional_transfer.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "dump_syscalls"
+path = "examples/dump_syscalls.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "entrypoint_argument_record_v1_fixture"
+path = "examples/entrypoint_argument_record_v1_fixture.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "koto_dex_demo"
+path = "examples/koto_dex_demo.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "koto_domain_demo"
+path = "examples/koto_domain_demo.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "koto_lending_demo"
+path = "examples/koto_lending_demo.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "koto_tuple_return_demo"
+path = "examples/koto_tuple_return_demo.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "merkle_threshold"
+path = "examples/merkle_threshold.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "mint_or_burn"
+path = "examples/mint_or_burn.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "numeric_v1_fixture"
+path = "examples/numeric_v1_fixture.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "sha256"
+path = "examples/sha256.rs"
+required-features = ["dev-tools"]

@@ -297,28 +297,10 @@ mod query {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanReadAllLedgerData {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -377,7 +359,9 @@ impl<T: Permission + PartialEq> ExecutorPermission for T {}
 pub(super) trait ValidateGrantRevoke {
     fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result;
 
-    fn validate_revoke(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result;
+    fn validate_revoke(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
+        self.validate_grant(authority, context, host)
+    }
 }
 
 /// Predicate-like trait used for pass conditions to identify if [`Grant`] or [`Revoke`] should be allowed.
@@ -420,15 +404,6 @@ macro_rules! impl_owned_permission {
             ) -> Result {
                 super::ensure_permission_owned(self, authority, host, stringify!($ty))
             }
-
-            fn validate_revoke(
-                &self,
-                authority: &AccountId,
-                _context: &Context,
-                host: &Iroha,
-            ) -> Result {
-                super::ensure_permission_owned(self, authority, host, stringify!($ty))
-            }
         }
     )+};
 }
@@ -440,14 +415,6 @@ mod executor {
 
     impl ValidateGrantRevoke for CanUpgradeExecutor {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -462,14 +429,6 @@ mod smart_contract {
 
     impl ValidateGrantRevoke for CanRegisterSmartContractCode {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -509,15 +468,6 @@ mod smart_contract {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             validate_contract_entrypoint_delegation(self, authority, context, host)
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            validate_contract_entrypoint_delegation(self, authority, context, host)
-        }
     }
 }
 
@@ -530,15 +480,6 @@ mod settlement {
 
     impl ValidateGrantRevoke for CanManageFxCorridors {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -567,15 +508,6 @@ mod settlement {
         ) -> Result {
             validate_bilateral_settlement_consent(self, authority, context)
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            _host: &Iroha,
-        ) -> Result {
-            validate_bilateral_settlement_consent(self, authority, context)
-        }
     }
 
     fn validate_corridor_delegation(
@@ -596,15 +528,6 @@ mod settlement {
         ($ty:ty) => {
             impl ValidateGrantRevoke for $ty {
                 fn validate_grant(
-                    &self,
-                    authority: &AccountId,
-                    context: &Context,
-                    host: &Iroha,
-                ) -> Result {
-                    validate_corridor_delegation(authority, context, host)
-                }
-
-                fn validate_revoke(
                     &self,
                     authority: &AccountId,
                     context: &Context,
@@ -664,19 +587,6 @@ mod nexus {
 
             ensure_publish_manifest_grant_authority(*self, authority, host)
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            if context.curr_block.is_genesis() {
-                return Ok(());
-            }
-
-            ensure_publish_manifest_grant_authority(*self, authority, host)
-        }
     }
 
     fn ensure_uaid_manifest_grant_authority(
@@ -701,19 +611,6 @@ mod nexus {
 
     impl ValidateGrantRevoke for CanPublishSpaceDirectoryManifestForUaid {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            if context.curr_block.is_genesis() {
-                return Ok(());
-            }
-
-            ensure_uaid_manifest_grant_authority(*self, authority, host)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             if context.curr_block.is_genesis() {
                 return Ok(());
             }
@@ -765,19 +662,6 @@ mod nexus {
 
     impl ValidateGrantRevoke for CanPublishSpaceDirectoryManifestForAccountDomain {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            if context.curr_block.is_genesis() {
-                return Ok(());
-            }
-
-            ensure_account_domain_manifest_grant_authority(self, authority, host)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             if context.curr_block.is_genesis() {
                 return Ok(());
             }
@@ -843,22 +727,6 @@ mod nexus {
         ($permission:ty) => {
             impl ValidateGrantRevoke for $permission {
                 fn validate_grant(
-                    &self,
-                    authority: &AccountId,
-                    context: &Context,
-                    host: &Iroha,
-                ) -> Result {
-                    if context.curr_block.is_genesis() {
-                        return Ok(());
-                    }
-                    ensure_sponsor_program_delegation_authority(
-                        &self.program_id.sponsor,
-                        authority,
-                        host,
-                    )
-                }
-
-                fn validate_revoke(
                     &self,
                     authority: &AccountId,
                     context: &Context,
@@ -979,26 +847,10 @@ mod peer {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanManageLaneRelayEmergency {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -1011,14 +863,6 @@ mod role {
 
     impl ValidateGrantRevoke for CanManageRoles {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
     }
@@ -1082,15 +926,6 @@ mod sccp {
         ) -> Result {
             ensure_permission_owned(self, authority, host, "CanManageSccpGovernance")
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            _context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            ensure_permission_owned(self, authority, host, "CanManageSccpGovernance")
-        }
     }
 
     impl ValidateGrantRevoke for CanProposeSccpRouteGovernance {
@@ -1138,15 +973,6 @@ mod offline {
             $(
                 impl ValidateGrantRevoke for $permission {
                     fn validate_grant(
-                        &self,
-                        authority: &AccountId,
-                        context: &Context,
-                        host: &Iroha,
-                    ) -> Result {
-                        OnlyGenesis::from(self).validate(authority, host, context)
-                    }
-
-                    fn validate_revoke(
                         &self,
                         authority: &AccountId,
                         context: &Context,
@@ -1211,26 +1037,10 @@ pub mod asset {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             super::asset_definition::Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            super::asset_definition::Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanBurnAssetWithDefinition {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            super::asset_definition::Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             super::asset_definition::Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1239,26 +1049,10 @@ pub mod asset {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             super::asset_definition::Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            super::asset_definition::Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanModifyAssetMetadataWithDefinition {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            super::asset_definition::Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             super::asset_definition::Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1267,15 +1061,6 @@ pub mod asset {
         ($ty:ty) => {
             impl ValidateGrantRevoke for $ty {
                 fn validate_grant(
-                    &self,
-                    authority: &AccountId,
-                    context: &Context,
-                    host: &Iroha,
-                ) -> Result {
-                    super::asset_definition::Owner::from(self).validate(authority, host, context)
-                }
-
-                fn validate_revoke(
                     &self,
                     authority: &AccountId,
                     context: &Context,
@@ -1315,26 +1100,10 @@ pub mod asset {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             validate_asset_or_definition_owner(&self.asset, authority, context, host)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            validate_asset_or_definition_owner(&self.asset, authority, context, host)
-        }
     }
 
     impl ValidateGrantRevoke for CanTransferAsset {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1353,14 +1122,6 @@ pub mod asset {
 
     impl ValidateGrantRevoke for CanModifyAssetMetadata {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            validate_asset_or_definition_owner(&self.asset, authority, context, host)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             validate_asset_or_definition_owner(&self.asset, authority, context, host)
         }
     }
@@ -1522,26 +1283,10 @@ pub mod asset_definition {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanModifyAssetDefinitionMetadata {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1726,14 +1471,6 @@ pub mod nft {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             super::domain::Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            super::domain::Owner::from(self).validate(authority, host, context)
-        }
     }
 
     macro_rules! impl_froms_and_validate_grant_revoke {
@@ -1746,14 +1483,6 @@ pub mod nft {
 
             impl ValidateGrantRevoke for $name {
                 fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-                    $owner::from(self).validate(authority, host, context)
-                }
-                fn validate_revoke(
-                    &self,
-                    authority: &AccountId,
-                    context: &Context,
-                    host: &Iroha,
-                ) -> Result {
                     $owner::from(self).validate(authority, host, context)
                 }
             }
@@ -1889,26 +1618,10 @@ pub mod account {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             super::domain::Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            super::domain::Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanUnregisterAccount {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1917,41 +1630,16 @@ pub mod account {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanReplaceAccountController {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanReadAccountData {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -1967,28 +1655,10 @@ pub mod account {
                     .to_owned(),
             ))
         }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            self.validate_grant(authority, context, host)
-        }
     }
 
     impl ValidateGrantRevoke for CanDelegateAccountAliasResolution {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            validate_account_alias_scope_owner(&self.scope, authority, context, host)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             validate_account_alias_scope_owner(&self.scope, authority, context, host)
         }
     }
@@ -1996,15 +1666,6 @@ pub mod account {
     impl ValidateGrantRevoke for CanManageAccountAlias {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             validate_account_alias_scope_owner(&self.scope, authority, context, host)
-        }
-
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            self.validate_grant(authority, context, host)
         }
     }
 
@@ -2097,26 +1758,10 @@ pub mod trigger {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             super::account::Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            super::account::Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanExecuteTrigger {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -2125,40 +1770,16 @@ pub mod trigger {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanModifyTrigger {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
     }
 
     impl ValidateGrantRevoke for CanModifyTriggerMetadata {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
@@ -2251,39 +1872,15 @@ pub mod domain {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
             OnlyGenesis::from(self).validate(authority, host, context)
         }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
-            OnlyGenesis::from(self).validate(authority, host, context)
-        }
     }
     impl ValidateGrantRevoke for CanUnregisterDomain {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }
 
     impl ValidateGrantRevoke for CanModifyDomainMetadata {
         fn validate_grant(&self, authority: &AccountId, context: &Context, host: &Iroha) -> Result {
-            Owner::from(self).validate(authority, host, context)
-        }
-        fn validate_revoke(
-            &self,
-            authority: &AccountId,
-            context: &Context,
-            host: &Iroha,
-        ) -> Result {
             Owner::from(self).validate(authority, host, context)
         }
     }

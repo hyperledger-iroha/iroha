@@ -239,6 +239,115 @@ fn decode_capability_manifest(value: &Value) -> Result<AssetPermissionManifest> 
     })
 }
 
+struct LoadedCapabilityManifest {
+    path: PathBuf,
+    value: Value,
+}
+
+fn load_whitelist_manifest(
+    entry: &Value,
+    profile_dir: &Path,
+    group_activation_epoch: Option<u64>,
+    mut seen_uaids: Option<&mut HashSet<String>>,
+) -> Result<LoadedCapabilityManifest> {
+    let entry_obj = entry
+        .as_object()
+        .ok_or_else(|| eyre!("whitelist entry must be a JSON object"))?;
+    let dataspace = entry_obj
+        .get("dataspace")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| eyre!("whitelist entry missing dataspace"))?;
+    if group_activation_epoch.is_some() {
+        ensure!(
+            dataspace > 0,
+            "dataspace must be positive (got {dataspace})"
+        );
+    }
+    let uaid = entry_obj
+        .get("uaid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("whitelist entry missing uaid"))?
+        .to_owned();
+    if let Some(seen) = seen_uaids.as_deref_mut() {
+        let uaid_hex = uaid
+            .strip_prefix("uaid:")
+            .ok_or_else(|| eyre!("UAID {uaid} must start with 'uaid:'"))?;
+        ensure!(
+            uaid_hex.len() == 64 && uaid_hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "UAID {uaid} must contain a 64-character hex suffix"
+        );
+        ensure!(
+            seen.insert(uaid.clone()),
+            "duplicate UAID {uaid} found in whitelist"
+        );
+    }
+    let manifest_rel = entry_obj
+        .get("capability_manifest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("whitelist entry missing capability_manifest path"))?;
+    let manifest_rel_path = Path::new(manifest_rel);
+    if group_activation_epoch.is_some() {
+        ensure!(
+            manifest_rel_path.is_relative(),
+            "capability manifest path {manifest_rel} must be relative"
+        );
+    }
+    let path = profile_dir.join(manifest_rel_path);
+    ensure!(
+        path.is_file(),
+        "capability manifest {} not found",
+        path.display()
+    );
+    let manifest_text = fs::read_to_string(&path)
+        .wrap_err_with(|| format!("failed to read capability manifest {}", path.display()))?;
+    let value: Value = norito::json::from_str(&manifest_text)
+        .wrap_err_with(|| format!("failed to parse capability manifest {}", path.display()))?;
+    let manifest_obj = value
+        .as_object()
+        .ok_or_else(|| eyre!("capability manifest must be a JSON object"))?;
+    let manifest_uaid = manifest_obj
+        .get("uaid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("capability manifest missing uaid field"))?;
+    ensure!(
+        manifest_uaid == uaid,
+        "capability manifest UAID {manifest_uaid} does not match whitelist entry {uaid}"
+    );
+    let manifest_dataspace = manifest_obj
+        .get("dataspace")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| eyre!("capability manifest missing dataspace"))?;
+    ensure!(
+        manifest_dataspace == dataspace,
+        "capability manifest dataspace {manifest_dataspace} does not match whitelist entry {dataspace}"
+    );
+    let manifest_activation_epoch = manifest_obj
+        .get("activation_epoch")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| eyre!("capability manifest missing activation_epoch"))?;
+    if let Some(group_activation_epoch) = group_activation_epoch {
+        ensure!(
+            manifest_activation_epoch >= group_activation_epoch,
+            "capability manifest activation_epoch {manifest_activation_epoch} must be >= group activation_epoch {group_activation_epoch}"
+        );
+    } else {
+        ensure!(
+            manifest_activation_epoch > 0,
+            "capability manifest activation_epoch must be positive"
+        );
+    }
+    let entries = manifest_obj
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eyre!("capability manifest missing entries array"))?;
+    ensure!(
+        !entries.is_empty(),
+        "capability manifest {} must contain at least one entry",
+        path.display()
+    );
+    Ok(LoadedCapabilityManifest { path, value })
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn cbdc_whitelist_entries_match_capability_manifests() -> Result<()> {
@@ -278,99 +387,12 @@ fn cbdc_whitelist_entries_match_capability_manifests() -> Result<()> {
 
     let mut seen_uaids = HashSet::new();
     for entry in whitelist {
-        let entry_obj = entry
-            .as_object()
-            .ok_or_else(|| eyre!("whitelist entry must be a JSON object"))?;
-        let dataspace = entry_obj
-            .get("dataspace")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("whitelist entry missing dataspace"))?;
-        ensure!(
-            dataspace > 0,
-            "dataspace must be positive (got {dataspace})"
-        );
-
-        let uaid = entry_obj
-            .get("uaid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("whitelist entry missing uaid"))?
-            .to_owned();
-        let uaid_hex = uaid
-            .strip_prefix("uaid:")
-            .ok_or_else(|| eyre!("UAID {uaid} must start with 'uaid:'"))?;
-        ensure!(
-            uaid_hex.len() == 64 && uaid_hex.chars().all(|c| c.is_ascii_hexdigit()),
-            "UAID {uaid} must contain a 64-character hex suffix"
-        );
-        ensure!(
-            seen_uaids.insert(uaid.clone()),
-            "duplicate UAID {uaid} found in whitelist"
-        );
-
-        let manifest_rel = entry_obj
-            .get("capability_manifest")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("whitelist entry missing capability_manifest path"))?;
-        let manifest_rel_path = Path::new(manifest_rel);
-        ensure!(
-            manifest_rel_path.is_relative(),
-            "capability manifest path {manifest_rel} must be relative"
-        );
-        let manifest_path = profile_dir.join(manifest_rel_path);
-        ensure!(
-            manifest_path.is_file(),
-            "capability manifest {} not found",
-            manifest_path.display()
-        );
-
-        let manifest_text = fs::read_to_string(&manifest_path).wrap_err_with(|| {
-            format!(
-                "failed to read capability manifest {}",
-                manifest_path.display()
-            )
-        })?;
-        let manifest: Value = norito::json::from_str(&manifest_text).wrap_err_with(|| {
-            format!(
-                "failed to parse capability manifest {}",
-                manifest_path.display()
-            )
-        })?;
-        let manifest_obj = manifest
-            .as_object()
-            .ok_or_else(|| eyre!("capability manifest must be a JSON object"))?;
-        let manifest_uaid = manifest_obj
-            .get("uaid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("capability manifest missing uaid field"))?;
-        ensure!(
-            manifest_uaid == uaid,
-            "capability manifest UAID {manifest_uaid} does not match whitelist entry {uaid}"
-        );
-        let manifest_dataspace = manifest_obj
-            .get("dataspace")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("capability manifest missing dataspace"))?;
-        ensure!(
-            manifest_dataspace == dataspace,
-            "capability manifest dataspace {manifest_dataspace} does not match whitelist entry {dataspace}"
-        );
-        let manifest_activation_epoch = manifest_obj
-            .get("activation_epoch")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("capability manifest missing activation_epoch"))?;
-        ensure!(
-            manifest_activation_epoch >= activation_epoch,
-            "capability manifest activation_epoch {manifest_activation_epoch} must be >= group activation_epoch {activation_epoch}"
-        );
-        let entries = manifest_obj
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| eyre!("capability manifest missing entries array"))?;
-        ensure!(
-            !entries.is_empty(),
-            "capability manifest {} must contain at least one entry",
-            manifest_path.display()
-        );
+        load_whitelist_manifest(
+            entry,
+            &profile_dir,
+            Some(activation_epoch),
+            Some(&mut seen_uaids),
+        )?;
     }
 
     Ok(())
@@ -438,78 +460,9 @@ fn cbdc_capability_manifests_enforce_policy_semantics() -> Result<()> {
     );
 
     for entry in whitelist {
-        let entry_obj = entry
-            .as_object()
-            .ok_or_else(|| eyre!("whitelist entry must be a JSON object"))?;
-        let dataspace = entry_obj
-            .get("dataspace")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("whitelist entry missing dataspace"))?;
-        let uaid = entry_obj
-            .get("uaid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("whitelist entry missing uaid"))?
-            .to_owned();
-        let manifest_rel = entry_obj
-            .get("capability_manifest")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("whitelist entry missing capability_manifest path"))?;
-        let manifest_path = profile_dir.join(Path::new(manifest_rel));
-        ensure!(
-            manifest_path.is_file(),
-            "capability manifest {} not found",
-            manifest_path.display()
-        );
-
-        let manifest_text = fs::read_to_string(&manifest_path).wrap_err_with(|| {
-            format!(
-                "failed to read capability manifest {}",
-                manifest_path.display()
-            )
-        })?;
-        let manifest_value: Value = norito::json::from_str(&manifest_text).wrap_err_with(|| {
-            format!(
-                "failed to parse capability manifest {}",
-                manifest_path.display()
-            )
-        })?;
-        let manifest_obj = manifest_value
-            .as_object()
-            .ok_or_else(|| eyre!("capability manifest must be a JSON object"))?;
-        let manifest_uaid = manifest_obj
-            .get("uaid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| eyre!("capability manifest missing uaid field"))?;
-        ensure!(
-            manifest_uaid == uaid,
-            "capability manifest UAID {manifest_uaid} does not match whitelist entry {uaid}"
-        );
-        let manifest_dataspace = manifest_obj
-            .get("dataspace")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("capability manifest missing dataspace"))?;
-        ensure!(
-            manifest_dataspace == dataspace,
-            "capability manifest dataspace {manifest_dataspace} does not match whitelist entry {dataspace}"
-        );
-        let manifest_activation_epoch = manifest_obj
-            .get("activation_epoch")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("capability manifest missing activation_epoch"))?;
-        ensure!(
-            manifest_activation_epoch > 0,
-            "capability manifest activation_epoch must be positive"
-        );
-        let entries = manifest_obj
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| eyre!("capability manifest missing entries array"))?;
-        ensure!(
-            !entries.is_empty(),
-            "capability manifest {} must contain at least one entry",
-            manifest_path.display()
-        );
-        let manifest = decode_capability_manifest(&manifest_value)?;
+        let loaded = load_whitelist_manifest(entry, &profile_dir, None, None)?;
+        let manifest_path = loaded.path;
+        let manifest = decode_capability_manifest(&loaded.value)?;
         let encoded_path = manifest_path.with_extension("to");
         ensure!(
             encoded_path.is_file(),

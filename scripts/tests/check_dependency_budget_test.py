@@ -148,6 +148,16 @@ def _config(limits: dict[str, int], denied: list[str] | None = None) -> dict:
         "schema_version": 1,
         "measurement": {"kind": MODULE.MEASUREMENT_KIND},
         "denied_required_packages": denied or [],
+        "required_graph_objective": {
+            "kind": MODULE.REQUIRED_GRAPH_OBJECTIVE_KIND,
+            "baseline_commit": "fixture-baseline",
+            "scopes": {
+                "model": {
+                    metric: limits.get(metric, 0) + 1
+                    for metric in MODULE.REQUIRED_METRIC_KEYS
+                }
+            },
+        },
         "scopes": {"model": _scope(limits)},
     }
 
@@ -223,6 +233,37 @@ def test_budget_is_an_exact_no_growth_ratchet(tmp_path: Path) -> None:
     ]
 
 
+def test_required_graph_objective_requires_no_growth_and_a_strict_reduction(
+    tmp_path: Path,
+) -> None:
+    _write_manifest_fixture(tmp_path)
+    graph = MODULE.load_manifest_graph(tmp_path / "Cargo.toml")
+    metrics, _required, _declared = MODULE.measure_scope(
+        graph,
+        roots=["model"],
+        include_root_dev_dependencies=False,
+    )
+
+    no_reduction = _config(metrics)
+    no_reduction["required_graph_objective"]["scopes"]["model"] = {
+        metric: metrics[metric] for metric in MODULE.REQUIRED_METRIC_KEYS
+    }
+    report, violations = MODULE.build_source_report(graph, no_reduction)
+    assert report["scopes"]["model"]["required_graph_objective_met"] is False
+    assert violations == [
+        "model: no strict required-graph reduction from fixture-baseline"
+    ]
+
+    growth = _config(metrics)
+    baseline = growth["required_graph_objective"]["scopes"]["model"]
+    baseline["required_external_packages"] = metrics["required_external_packages"] - 1
+    report, violations = MODULE.build_source_report(graph, growth)
+    assert report["scopes"]["model"]["required_graph_objective_met"] is False
+    assert violations == [
+        "model: required_external_packages 4 grows above required-graph baseline 3"
+    ]
+
+
 def test_denied_packages_apply_to_required_not_optional_closure(
     tmp_path: Path,
 ) -> None:
@@ -280,6 +321,10 @@ def test_refresh_sets_observed_metrics_and_content_fingerprint(tmp_path: Path) -
     ]
     assert refreshed["baseline"]["manifest_fingerprint"] == graph.manifest_fingerprint
     assert graph.manifest_fingerprint.startswith("sha256:")
+    assert (
+        refreshed["required_graph_objective"]
+        == config["required_graph_objective"]
+    )
 
 
 def test_config_rejects_incomplete_metric_limits(tmp_path: Path) -> None:
@@ -290,6 +335,19 @@ def test_config_rejects_incomplete_metric_limits(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="missing"):
+        MODULE.load_budget_config(config_path)
+
+
+def test_config_rejects_incomplete_required_graph_objective(tmp_path: Path) -> None:
+    zero_limits = {metric: 0 for metric in MODULE.METRIC_KEYS}
+    config = _config(zero_limits)
+    config["required_graph_objective"]["scopes"]["model"].pop(
+        "required_dependency_edges"
+    )
+    config_path = tmp_path / "budget.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="required graph objective.*missing"):
         MODULE.load_budget_config(config_path)
 
 

@@ -1,0 +1,1490 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "additivity": "selected independently audited tranches may overlap and must not be summed",
+    "authority": "ci/source_file_budget.json",
+    "coverage": "non_exhaustive",
+    "description": "This ledger records selected exact source-reduction audits; it is not the global aggregate source-line ledger."
+  },
+  "tranches": [
+    {
+      "closing_rust_lines": 31812,
+      "comparison": "current bytes equalled donor base before selective reimplementation",
+      "files": [
+        {
+          "closing_lines": 3027,
+          "closing_sha256": "f857ae74982d67f96ac061e6676b8239d7745df84ec1083f11c85c258550c07e",
+          "opening_lines": 3244,
+          "opening_sha256": "9cbe67be3bfc73ecb947f70ad63473f0a7f304032dbada82751048ad4725ed5b",
+          "path": "crates/sorafs_manifest/src/reference_ffi.rs",
+          "test_count": 35,
+          "test_inventory_sha256": "c448878abab043673c7d57409faaeadcec4f61eda11657addd765fec381ff88f"
+        },
+        {
+          "closing_lines": 3414,
+          "closing_sha256": "c7da9d58e1e1f8be0e969a006f0c69327192c844527ea50778df53c8b2a17777",
+          "opening_lines": 3545,
+          "opening_sha256": "af717722b9e010da6bc43c0bf8cf8ae10651287bd88d421dee6e11958fb152f0",
+          "path": "crates/sorafs_manifest/src/orderbook.rs",
+          "test_count": 53,
+          "test_inventory_sha256": "adf6496f64215ba3e2681c114c6d58e45214f3ebf8a896e97af3570ccbdba729"
+        },
+        {
+          "closing_lines": 2444,
+          "closing_sha256": "fb136d39ddbf3ba83c379401f8db7698e5bc695d33a18f7a9087fa30a6acab02",
+          "opening_lines": 2558,
+          "opening_sha256": "2a91fffefa065d6721aae206bcc838ed18af7875c5dc835f0844a079a1493ea4",
+          "path": "crates/iroha_data_model/src/nexus/mod.rs",
+          "test_count": 25,
+          "test_inventory_sha256": "5beddace591cc603910bad4c9f5f1c6b5f0602e7a608442226749f6ef5b0a0bd"
+        },
+        {
+          "closing_lines": 2206,
+          "closing_sha256": "9526726321da71635a3f9cddf1abff06c5542613019371f94db00d7ec5a9112d",
+          "opening_lines": 2302,
+          "opening_sha256": "52f0b1f6392bd1a82b9aa9bf92da5af0b7d2470232d1eae1036e550d05089000",
+          "path": "crates/sorafs_car/src/multi_fetch.rs",
+          "test_count": 17,
+          "test_inventory_sha256": "c263f39228e31c4e7e35b85a00d8c631a624e67f1e1c473166fd11d7a7524374"
+        },
+        {
+          "closing_lines": 3057,
+          "closing_sha256": "fa7b72d01b9c9af7ef34ad386475703c7176cdf7ba7c01d51515c2c15325b4d4",
+          "opening_lines": 3137,
+          "opening_sha256": "6eeb74520cc67b520e8582ce6ecc841b0aef5d031ad23db8a2fb47248b8869dc",
+          "path": "crates/fastpq_prover/src/backend.rs",
+          "test_count": 35,
+          "test_inventory_sha256": "e80a2e7193cd72eec56fa518c364105068a9e8f57873dd839c0af98a5edb0edd"
+        },
+        {
+          "closing_lines": 1647,
+          "closing_sha256": "951cf7edef97b724fffb7cb2a63db16e45757191bc897758df588e3d131c1958",
+          "opening_lines": 2108,
+          "opening_sha256": "e233528e5c6f6eac14c11ce5996074766bd1d617da472a04dfcfb0ae5786ce64",
+          "path": "crates/sorafs_manifest/tests/sorafs_validate_cli.rs",
+          "test_count": 37,
+          "test_inventory_sha256": "449978aee2a307326144ccbb178be0f860e7991f4868810d2985cc63721552d9"
+        },
+        {
+          "closing_lines": 783,
+          "closing_sha256": "7bae100eb783b3254bd2aee9447104f0f88c8ecda75c03353bc9cc86909f77b9",
+          "opening_lines": 1061,
+          "opening_sha256": "51a2e73a4a5932fac082f147c4efc5cfafb5c611d7bebe39538c15585849c0d7",
+          "path": "crates/norito/tests/ncb_views_neg.rs",
+          "test_count": 30,
+          "test_inventory_sha256": "fd04abc9f5ae94111dfd4d92ce4a7b99eda1301283eb0f01195c172e7ca2ac2b"
+        },
+        {
+          "closing_lines": 422,
+          "closing_sha256": "14994309b137df3ab5c8e9421c2489fd8b4557170c4b6fc1df6190388f045e76",
+          "opening_lines": 614,
+          "opening_sha256": "380d43ba8960d1d9cf819624662bf46863b5883d270139e7d6d00e01b51b8c52",
+          "path": "crates/iroha_config/tests/autoscale_config.rs",
+          "test_count": 21,
+          "test_inventory_sha256": "0df30791570085ad0485069dbe139919c449a63d67ecc9a9a4e577f5886310c7"
+        },
+        {
+          "closing_lines": 575,
+          "closing_sha256": "5722d915ff36ca84aa62762bc1007b9d08569381f3347a6e8430074756ae69ce",
+          "opening_lines": 765,
+          "opening_sha256": "133a1d1b762325a84cad484b7a50f9f98d88e1e41e68693396ba1b811b329ac7",
+          "path": "crates/norito/tests/goldens_hex.rs",
+          "test_count": 29,
+          "test_inventory_sha256": "dd92e9be45769c39607ebdc8c582248c08cb1b87471f0d1e0b844314cf4e53d6"
+        },
+        {
+          "closing_lines": 999,
+          "closing_sha256": "b219dd4a68b5951ba8306fece0eae093ab25d16817f3f7a02cd6defd69e4b834",
+          "opening_lines": 1180,
+          "opening_sha256": "a02f8ffd605cceaa6d2db867f6caec87975856e1144490dfc092b483d758ef58",
+          "path": "crates/norito/tests/ncb_enum_iter_samples.rs",
+          "test_count": 26,
+          "test_inventory_sha256": "e71b42d92559de0593687ae2245ee4ebc6455c2de54dbf35253ebe3c6203a85e"
+        },
+        {
+          "closing_lines": 2200,
+          "closing_sha256": "5a4e52296f45403c007aeab01d32cd9830a92a5c3cdd57f03037e4345a18b0fb",
+          "opening_lines": 2351,
+          "opening_sha256": "1a6bde549dfe13691255cd7faf28fdd6b9ed990ffc8ff0d35cc9c8c98c41b183",
+          "path": "integration_tests/tests/sumeragi_adversarial.rs",
+          "test_count": 23,
+          "test_inventory_sha256": "c9a851666252a72da4d53ab248eb1b3574a152c9a786f63b61cc41e49c93df1c"
+        },
+        {
+          "closing_lines": 493,
+          "closing_sha256": "32503b219ec4bbb044e2c8d86661d058d73f0e0796c9d09997ff9cda4fad7422",
+          "opening_lines": 607,
+          "opening_sha256": "b965f1b2ad56967142aedb4ec4c8e896b52b1260e9b522a0fb068c6c1be7aeb5",
+          "path": "crates/sorafs_car/tests/capacity_cli.rs",
+          "test_count": 8,
+          "test_inventory_sha256": "0ce48a4badbb61c8b60e3af691a0938d109a2f1d6d47d2606fb222c63df1a2a4"
+        },
+        {
+          "closing_lines": 250,
+          "closing_sha256": "9ec5eac286ad401bc17b2fec929b412ab891da584f8865ce442dd7d0aa991a69",
+          "opening_lines": 319,
+          "opening_sha256": "ab207c72b90d57f9612ef8bb7c28baeca3b3def62e9d1be391d88b58b1bf3301",
+          "path": "crates/norito/tests/json_map_key_reject.rs",
+          "test_count": 14,
+          "test_inventory_sha256": "e222e175d284ffd53e5183905b666e66a45341eff6ec134e63c9f2cb53efdb1f"
+        },
+        {
+          "closing_lines": 159,
+          "closing_sha256": "8e9d43160f6b77dc53f700b05eb8f4acfa95565dfd81da3cc72cb67e7b400174",
+          "opening_lines": 215,
+          "opening_sha256": "1aa1fb1eaf6d8a9927e7d816358dc250520e7cf5efef855d2e14284575c6f547",
+          "path": "crates/norito/tests/archive_length_limits.rs",
+          "test_count": 6,
+          "test_inventory_sha256": "17656dd369461d800df129dbd14a73ccde596180e7aa578fa0d10f2a68a7f835"
+        },
+        {
+          "closing_lines": 1932,
+          "closing_sha256": "286b272ca766a11b4371cdefedcb85d741e29e73662fd8105e88bdfcaf2979a5",
+          "opening_lines": 1984,
+          "opening_sha256": "1698470f2017b721838abe2754466ed050614f2cd24be03e13742d62fb9f30f2",
+          "path": "integration_tests/tests/multisig.rs",
+          "test_count": 18,
+          "test_inventory_sha256": "3e8a3d2791b7c6001bf80b47027bf4da089fb4e091a3feac2fae6e667edc09a6"
+        },
+        {
+          "closing_lines": 354,
+          "closing_sha256": "08680de560aa597eb081dab698d45308a802208196b463d24c06217c845237a5",
+          "opening_lines": 406,
+          "opening_sha256": "35ea79a319899fed7ca48664831cecfb36d85573c696a9c176f4f3ca06814b99",
+          "path": "crates/sorafs_car/tests/streaming_verifier_test.rs",
+          "test_count": 13,
+          "test_inventory_sha256": "7e1be852310537a08771f95f6167222255e3b2c0c7680c84b66887bfa7d01e08"
+        },
+        {
+          "closing_lines": 247,
+          "closing_sha256": "b0d66686c7e20dc6a159d48b8ef524bf3728d23f4a275f8869b548c5f00b72f9",
+          "opening_lines": 299,
+          "opening_sha256": "3507152c5656a8cf45676de6156148f3aad34576ed6ae1d80a23dc7330a914a8",
+          "path": "crates/sorafs_car/tests/trustless_verifier.rs",
+          "test_count": 7,
+          "test_inventory_sha256": "143198ce701c4d8509ed08ed663598fd9f8315b5ea48ff1cd85e79ffe0ed2b0e"
+        },
+        {
+          "closing_lines": 198,
+          "closing_sha256": "e7a41c66751493c6fac35cf095003e8e7c84b2766574b92fcc4efa2c9168fa9b",
+          "opening_lines": 249,
+          "opening_sha256": "c648fa80105bcf30bf99651e7582294391aa02daa8bfde707203d0f878b8e009",
+          "path": "crates/norito/tests/iroha_like_roundtrip.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "7af47629de8c3011fb7d20649a8f9f6eb1e9aada21d7f820a1056e84f93692c2"
+        },
+        {
+          "closing_lines": 181,
+          "closing_sha256": "90f89f0e75d34dd0d88a7674821e85343e9a589e2d76d3636b9f69d09390767e",
+          "opening_lines": 232,
+          "opening_sha256": "e38654c036e51fcf88e32a3f883592d4a2b7bdfa325175f8547348b477e6a755",
+          "path": "crates/norito/tests/tx_like.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "851532eef3a98543b1ee6e828341d702a5243ea0675a3c5d61ba29a1ae6997ae"
+        },
+        {
+          "closing_lines": 625,
+          "closing_sha256": "5eccb51f4033a17a00523ce50974f1d1a0c497b2fe39112782c1e0f43485ee71",
+          "opening_lines": 672,
+          "opening_sha256": "765b03852b96d3ecb9a2bdecc70fee8d86de8e7275d468c555654c1939af93da",
+          "path": "integration_tests/tests/nexus/cbdc_whitelist.rs",
+          "test_count": 3,
+          "test_inventory_sha256": "f90e93d0caef54a92eda4150eb76eaa32ae32340ac0bd6f55f9f52e7076b9071"
+        },
+        {
+          "closing_lines": 463,
+          "closing_sha256": "16910272a6b6c6e4df5761f80a568a0912a9594e07ba8d0af5fa06797a874a17",
+          "opening_lines": 510,
+          "opening_sha256": "a4e60a635b37834aefd9353a9142ccb376fac5479581fe0fac7386f611f28f5b",
+          "path": "crates/sorafs_car/tests/provider_advert_cli.rs",
+          "test_count": 8,
+          "test_inventory_sha256": "d7ae9d3cf3edc8313f46727b434f5384bae2960237106d7548399c0d8a61bd17"
+        },
+        {
+          "closing_lines": 270,
+          "closing_sha256": "eaa7368e5cf2ac8ba9c11312d42f779f82221ff67ef27b3bf9ddf8515b79f73f",
+          "opening_lines": 306,
+          "opening_sha256": "4408bab10a4fca58dfb5c404ec6d44dd23677efc7973f4da508e55294414ac95",
+          "path": "crates/norito/tests/aos_views_golden.rs",
+          "test_count": 16,
+          "test_inventory_sha256": "eda524537ac94991898b705987af308495397a4199f629f3511024f95de02888"
+        },
+        {
+          "closing_lines": 111,
+          "closing_sha256": "2d4181428e525109d43a3c69ae8c9c3318b56a3d2fb84a1e802691069c937604",
+          "opening_lines": 147,
+          "opening_sha256": "2ae7b5568c56088f82b8afceabbce6f304a9c3b24ae7f80c7fffa2bc63b7a6b5",
+          "path": "crates/norito/tests/fastjson_presence.rs",
+          "test_count": 3,
+          "test_inventory_sha256": "87a3224392e25591fb4cef3216b507d0dd32bec05da1dd952aa4858b2f4f6cdd"
+        },
+        {
+          "closing_lines": 138,
+          "closing_sha256": "41608285a3dd411a6c5db31be952463d4bbc9e8383699c8b3a559c649742c0b9",
+          "opening_lines": 171,
+          "opening_sha256": "adcae9164ac0f5a903321d2e155c9672500991491aed9ea0bb9ad26bb9134233",
+          "path": "integration_tests/tests/nexus/lane_registry.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "db5f013d98f5e7fc906cef72f9669bf9c7ccf915ec5f017c95c3cd089a5d7af8"
+        },
+        {
+          "closing_lines": 166,
+          "closing_sha256": "cd6a700695b892767cdaea6fc07cb7be86444392f2a67bc389cfcf011b1e96a0",
+          "opening_lines": 195,
+          "opening_sha256": "bbb2defef835a8a8892271978eb841ac47dbf2ba6f58b752f0188a725de13062",
+          "path": "integration_tests/tests/kotodama_examples.rs",
+          "test_count": 3,
+          "test_inventory_sha256": "9e348f4f3a0eb0d801ba30b915b217f3d3c5dff0667f8291e5e3bbcb9074eb06"
+        },
+        {
+          "closing_lines": 327,
+          "closing_sha256": "821ba867ff238ba2e76f8d886222d81bad73d5a96ad0470c170ae18bbb507b97",
+          "opening_lines": 355,
+          "opening_sha256": "a881220c1a58e8f8eed20dacd2d50a91e17544ab34a27980f89e66f6dbcfdade",
+          "path": "crates/norito/tests/adaptive_combo.rs",
+          "test_count": 12,
+          "test_inventory_sha256": "1f13d07bc7cf97b9b88ab717b4f2e437b99295cd910479218bf1f22b9cf8f601"
+        },
+        {
+          "closing_lines": 150,
+          "closing_sha256": "6d7b17a61013aa5c0371cab909c8937193959e38561c849c6c60bf30be7b201c",
+          "opening_lines": 175,
+          "opening_sha256": "7b9f721aa0fd0edc7db59ab362193eb93080e9e1501b931a1c8f10ed101119b4",
+          "path": "crates/norito/tests/combo_u32_delta_prop.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "92d32ef023263ffe52582918e6812a3354f2dbf5c11246ee83b91f35984ff26c"
+        },
+        {
+          "closing_lines": 75,
+          "closing_sha256": "e1553567ef5bf1a901f081e6f84fcdb3a3be6b890a6a7e092172fd3e411bdf4a",
+          "opening_lines": 98,
+          "opening_sha256": "454c8c04337627bb0f7fb72ceccbe4ad1311681dfcf43eddd7f42cdf20c6f903",
+          "path": "crates/norito/tests/aos_views.rs",
+          "test_count": 5,
+          "test_inventory_sha256": "df9e34dcea5153d94c93c21202c37d0ca1d0b3363bf09e2770fd062733fb27f3"
+        },
+        {
+          "closing_lines": 257,
+          "closing_sha256": "d23f83393959b6887db664499e4cef0dd89ef9aa06e722010adbd576c1f613f0",
+          "opening_lines": 279,
+          "opening_sha256": "96f1144803499017df6582cc1e86954cf8439d927b9fda212eb160513326133d",
+          "path": "crates/norito/tests/decode_slice_bounds.rs",
+          "test_count": 14,
+          "test_inventory_sha256": "4f0bfd1f419fbc703de0a4c9214fada242d5d03dc8f0e7ebd8d072feee8f71d1"
+        },
+        {
+          "closing_lines": 525,
+          "closing_sha256": "75720983e397fca03d090bec087a7b926bf72ba998931f063450417d63287481",
+          "opening_lines": 544,
+          "opening_sha256": "2800f22074209c43f3244944ea25a336b8fe70574065fc98b054b79f60ae18c3",
+          "path": "crates/norito/tests/streaming_roundtrip.rs",
+          "test_count": 9,
+          "test_inventory_sha256": "a055225540f5a286142c616b8b35700fde954685d5070e0b4c2715782f687d31"
+        },
+        {
+          "closing_lines": 1203,
+          "closing_sha256": "a223156a1652799cc0eafd8451fbe05b16a8f6686f63941be4414dc4a1d356ac",
+          "opening_lines": 1221,
+          "opening_sha256": "0e9774f08c2e610d64fd81e22b9d198fc975e7aea22343ac61c428cb49d3e43c",
+          "path": "tools/soranet-relay/tests/vpn_adapter.rs",
+          "test_count": 23,
+          "test_inventory_sha256": "130370defad6bacae412079b96bfd54dd1519149b2828aca4ac7f78b1c0e96b6"
+        },
+        {
+          "closing_lines": 112,
+          "closing_sha256": "d424e3aba148d44ea33a6d6e79bccfd974a469a52ea5ffcc7d8476d8dc525993",
+          "opening_lines": 130,
+          "opening_sha256": "991829d7e58278c024a056e86a74571e979e27eed783bcf7dbd67947efe303f9",
+          "path": "crates/iroha_config/tests/fastpq_queue_overrides.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "71e4a423ab2a54b4a1bd4dfc419db368b71feac68e14055f2525484cb4bac47f"
+        },
+        {
+          "closing_lines": 322,
+          "closing_sha256": "d81bd5f8848e7b7b8bbbad6daf154e4d8e7ee8b37678cabc5cb9bf2325ebd8c4",
+          "opening_lines": 339,
+          "opening_sha256": "99bc5330b8577dac8dcf7eb6381cbf4553861ee635caf398254605383eae1121",
+          "path": "crates/norito/tests/stream.rs",
+          "test_count": 16,
+          "test_inventory_sha256": "5ebca2adf912a8d7aa6295956ddad3d654d5590a27b5932ad3e7190baa91ce3d"
+        },
+        {
+          "closing_lines": 150,
+          "closing_sha256": "bd0f864a0e7d4a9d0b37e3b99ba5d03e132cfbc13b7b070bcb127209b29294d8",
+          "opening_lines": 167,
+          "opening_sha256": "5951574377158c0bfe279a923842e29706ce58da90b5c715970025a99b3d8ea1",
+          "path": "crates/sorafs_car/tests/taikai_car_cli.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "66860b0c4bd4f87f54611f437ad7ed9126094b7038596b578877b7f156395159"
+        },
+        {
+          "closing_lines": 25,
+          "closing_sha256": "10b74ffce1a7a0ec5ee12061486bec6307c3a9b445b50e82985cc89e7eb42c79",
+          "opening_lines": 42,
+          "opening_sha256": "82e220f7baf5fc957a57b78c51782a3eca2d6424cb3979da84d8d0cfc1758b76",
+          "path": "crates/norito/tests/aos_views_combo.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "61b5b31b7fb88e07135cb8a13d341d9dda2de7e0256f909209da3f277dc3d807"
+        },
+        {
+          "closing_lines": 580,
+          "closing_sha256": "fe2df1dde8cc120cae041447cdd3c4d693567dbb15f9addf53efdf9b9f63c6ad",
+          "opening_lines": 594,
+          "opening_sha256": "949676b00ce97382a6a6b5b3cef7703e552b8f6a1547f71d12c3d9550a1e763f",
+          "path": "xtask/tests/soranet_pop_template.rs",
+          "test_count": 7,
+          "test_inventory_sha256": "3c6ea005089ec91d3cce712ce0e02abf80e4bd4c3fe1b5977e36585b8662884f"
+        },
+        {
+          "closing_lines": 215,
+          "closing_sha256": "490005a17a2b709d435a1c07d644d27fe1a703f7f1eb3df12871dd090ee7f80e",
+          "opening_lines": 228,
+          "opening_sha256": "ad44918479a8c3bdf689c44a7f16e5979ad611ca16731c82b59d721994ad1c9a",
+          "path": "integration_tests/tests/nexus/global_commit.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "c63c10e6e47230128eb295d05b99416a9cf5c73b63fb00cd3c99b9390bdb0c3b"
+        },
+        {
+          "closing_lines": 93,
+          "closing_sha256": "9d8bfe0c799cb5d7c5461507f545fb0d2ac6a1ebdc55f780649047ee0e3eef76",
+          "opening_lines": 106,
+          "opening_sha256": "0c34543232990f55e9e46de5d539752754f6b86ea1f831e99ce8c87270714b2e",
+          "path": "crates/norito/tests/cross_language.rs",
+          "test_count": 4,
+          "test_inventory_sha256": "8a896bc39d2092c4ebbf3d9f78fbde67a7988e5ae7464d99d87e998b6a357fb1"
+        },
+        {
+          "closing_lines": 85,
+          "closing_sha256": "024e30f3e9756b193883eac6382574cb4a601f2658de65f9a292e3ee712e605b",
+          "opening_lines": 97,
+          "opening_sha256": "6a3028269c27f3f30e118570abd7ac2beadfb668c649fe61cf099bb61a16f1eb",
+          "path": "crates/iroha_config/tests/transaction_ingress_limits.rs",
+          "test_count": 4,
+          "test_inventory_sha256": "2c73ceb3613c5a504a39b2b5e256e58fe1050b4b1c2982223345b4606cebe510"
+        },
+        {
+          "closing_lines": 38,
+          "closing_sha256": "99724817314597aa45e37654c3fee5063e9e10a44932b772fe43a6f3cbb58b4f",
+          "opening_lines": 47,
+          "opening_sha256": "6c2153a64834a68fa87072143b3428d379322356a73c4ce919dde53d5ac67a16",
+          "path": "crates/norito/tests/adaptive_flags.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "a1f749ab727fb000741f4f5c9bc6506215eaec3f46a12fcc55cf935d87260537"
+        },
+        {
+          "closing_lines": 79,
+          "closing_sha256": "6d24f1421c2f4fd1d5ede03c2d9c33025f095100b698069f7dd2ad37c570384c",
+          "opening_lines": 80,
+          "opening_sha256": "7e178e410ab0ae7ae7dffe0d0d6bce9ddbbda71904d034f92fe2e87a29683e72",
+          "path": "xtask/tests/ministry_agenda.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "ee9298c0307651334a5b1a00f6131a0619136297b59c5bfc22bc58876037497e"
+        },
+        {
+          "closing_lines": 123,
+          "closing_sha256": "5e3f12ec0505849c68c0f4764e21723d39cdf07c26c217c4be596b7bc0f96ba4",
+          "opening_lines": 130,
+          "opening_sha256": "61592f5c85639d3ca752bf6719d408ce62920a86fe57104c011448234352f3a9",
+          "path": "crates/iroha_data_model/tests/kaigi_events_roundtrip.rs",
+          "test_count": 6,
+          "test_inventory_sha256": "7ac2a54f0fee42acd7c3b2b6bd721f1fc1c001effe5aaa8055082a06aed5bc5e"
+        },
+        {
+          "closing_lines": 47,
+          "closing_sha256": "763bc0a75671f8ddf3460d31912e40632b21a3bc751f93d82375218d56527b91",
+          "opening_lines": 54,
+          "opening_sha256": "32a8e4adc2287869beeb4a71e1e8d202aa22347af2145e3e5bf6bbaa168e7fb0",
+          "path": "crates/iroha_config/tests/governance_citizen_service_parse.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "9a28f17246d7d6f39f851b3f7e73cb5d5a3ee549fd3114890646642e2872b3bf"
+        },
+        {
+          "closing_lines": 248,
+          "closing_sha256": "cc16c11a25fce6754375c4e96928a22c7fbe5b83db0e18746e8ca800f9ec58f4",
+          "opening_lines": 254,
+          "opening_sha256": "5097d2a9cff2fe1b139ed0dd0c09f39a1d255da6b1bf2990f8065119eb1bb2e8",
+          "path": "crates/iroha_data_model/tests/streaming_events_roundtrip.rs",
+          "test_count": 7,
+          "test_inventory_sha256": "02e9369093852b1711ba40f2c4be52753ffdece56b70ae3932a920910202b00e"
+        },
+        {
+          "closing_lines": 24,
+          "closing_sha256": "77f564e465afbef6dfaa6510a15464ef1410c9da5752afe03d224129b9e9777b",
+          "opening_lines": 30,
+          "opening_sha256": "959970091e4ae225c1f598e9cd99ea831711dd3a7a42c1fd0ca3b0a3ca5e65dd",
+          "path": "crates/norito/tests/ncb_views_truncation.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "09fc4de744de54ab74de80803439585ab717bc8d78850af39efb5860bb909b3e"
+        },
+        {
+          "closing_lines": 146,
+          "closing_sha256": "22f46d0351031b043060586c6d37b4cc3132a2320cbe12cf2667a6f9a08ec57a",
+          "opening_lines": 150,
+          "opening_sha256": "a040af878a888cd82cb3df90180ada4d68a9400ef8d23589aee941aaeb4bebd7",
+          "path": "crates/iroha_config/tests/sumeragi_v2_merge_runtime_config.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "5402e75c02ba234fefd155f1c4f8fccd637c2370f411664642073456ce130b50"
+        },
+        {
+          "closing_lines": 178,
+          "closing_sha256": "2e05d1ca0f26f9a640f09360ef78bf63de1ed116b88a268257c5e1bb07e75e69",
+          "opening_lines": 181,
+          "opening_sha256": "ee634dad99a08e2f5b2d31a2ca59f56154f103ae1804a722564d77ba21361361",
+          "path": "crates/iroha_data_model/tests/consensus_state_roundtrip.rs",
+          "test_count": 4,
+          "test_inventory_sha256": "4a36bbf2f6b8951b8972d845f18ed6e0098ff39d02ef445e706a65d67d6101b1"
+        },
+        {
+          "closing_lines": 93,
+          "closing_sha256": "7a55bc6d6f73708a58df321e6a7d07a6f73b6e09261ae5b83f7b366bced11fc4",
+          "opening_lines": 96,
+          "opening_sha256": "bea105dbfca32238cd1951f9caf5ced2bd28c700dac0759f591e01da8b0149a3",
+          "path": "crates/iroha_data_model/tests/norito_pointer_abi_roundtrip.rs",
+          "test_count": 2,
+          "test_inventory_sha256": "e1c9abc7e7823bd67515b38a93c6a9ed49b8df0ca0889fce580381081529d21d"
+        },
+        {
+          "closing_lines": 27,
+          "closing_sha256": "7c12bb0093505e93ac1010fd715de7ca26f70e37e6baef270706884ed5b08242",
+          "opening_lines": 30,
+          "opening_sha256": "37be6f8d383b458e738a697f7dba609bb0537741daba6fba6ef4cecaeb415e57",
+          "path": "crates/norito/tests/ncb_enum_neg.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "6c14b58389ee58fe3e75f6cabdaa86cbbd92493f55654c8da9d1674e609991e0"
+        },
+        {
+          "closing_lines": 117,
+          "closing_sha256": "56b0ed4d0616e91bd700e22a92638756a086369cae40bf2d1892184b1a1aeb37",
+          "opening_lines": 119,
+          "opening_sha256": "d31586b1780f9b9b293c2c9f70879da3e80316e15ab1da98fdb712dc599ce210",
+          "path": "xtask/tests/soranet_gateway_billing.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "f988b87999434da96ab375432de9b0a4c0974e8dbe4d45359c38b1534a053880"
+        },
+        {
+          "closing_lines": 69,
+          "closing_sha256": "ac6fc90a66929890d59bd2beaf03c4bbe719ae4db43018da9831fbf298e2b9f2",
+          "opening_lines": 71,
+          "opening_sha256": "2632002715e3805910bde338cbb93dfd173a6252d038d50a655515e1bfec81b5",
+          "path": "xtask/tests/soranet_bug_bounty.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "3b9b2db8ffc712d9a344ed75dc2867674020974cedb5029a0b9562ac7958465c"
+        },
+        {
+          "closing_lines": 55,
+          "closing_sha256": "ea5023de6c94b2c603621bb23c6a24ada2762aa197df3c20d1025dc581bf751f",
+          "opening_lines": 57,
+          "opening_sha256": "aa709be3bec3377fa1e0ee18ac50ec4bc2d594fef2c74ea166c6dde178a0abca",
+          "path": "xtask/tests/sorafs_fetch_fixture.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "015e1262ac079a970c99d6953c83687d5507d9d934232161a74e2c4e15ef1fd1"
+        },
+        {
+          "closing_lines": 88,
+          "closing_sha256": "a8eb946e5a66c78ff5b5d2720a4703d4a0def249fd4118f1d250d9a0fba893b0",
+          "opening_lines": 89,
+          "opening_sha256": "0098cb117826363dcce8348a0e0820680ed7b6cd93ee29920a89e58aff7eff15",
+          "path": "xtask/tests/android_dashboard_parity_cli.rs",
+          "test_count": 1,
+          "test_inventory_sha256": "74004bae8909e15ce9720a7d8046bf7c1c6858a3f79ac7338e2236c0fbc80159"
+        }
+      ],
+      "gross_deletion": 6156,
+      "id": "clean-test-helper-consolidation-v1",
+      "logical_test_count": 570,
+      "net_reduction": 3128,
+      "opening_revision": "d130c985b46ff8beb99c20b25b36bbdeb506e4c9",
+      "opening_rust_lines": 34940,
+      "ordered_file_inventory_sha256": "0b36e9efada4c86ef3c74c1b4dc641888c55bbf2478a97058f89590ea872107b",
+      "replacement_rust_lines": 3028,
+      "validation": [
+        "exact ordered test name/attribute parity",
+        "all source-module hunks confined to cfg(test) modules",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "api_inventory": [
+        "SECURE_OPEN_FLAGS",
+        "set_no_follow",
+        "set_no_follow_nonblocking",
+        "metadata_has_one_hard_link",
+        "metadata_is_link_or_reparse",
+        "is_bidi_control",
+        "is_reserved_windows_component",
+        "normalize_portable_component",
+        "same_single_link_file_snapshot"
+      ],
+      "closing_rust_lines": 19484,
+      "closing_test_count": 103,
+      "closing_test_inventory_sha256": "300d37415064e053a73ba10d058ad2dbf4a9256aef9ad64bda8fa461f03d6679",
+      "comparison": "current-aware in-place production deduplication; no donor Rust split or stale behavior copied",
+      "files": [
+        {
+          "closing_lines": 30,
+          "closing_sha256": "357b74127242b5ad43028738639ab9bfb44c084767e1636e4b0066d0e1a4bc04",
+          "opening_lines": 29,
+          "opening_sha256": "daa8fe793354a79323be124745fd0860f1ec7d8cfb54b95e524da4b3f32f5424",
+          "path": "crates/musubi/src/lib.rs"
+        },
+        {
+          "closing_lines": 296,
+          "closing_sha256": "4a2cd65948a4b801e747edc0845bc9b21735bd079b9426501ea25c914731e713",
+          "opening_lines": 0,
+          "opening_sha256": null,
+          "path": "crates/musubi/src/platform_fs.rs"
+        },
+        {
+          "closing_lines": 2646,
+          "closing_sha256": "757b15ccd1a44af9cfd7ddb39efdb25d4d6ce1a4b548d8daa94a5b1608c78dbc",
+          "opening_lines": 2798,
+          "opening_sha256": "c6a3285253aa5a16a0096e0439291e54cc271a217ea6cca3a9c61bf1dee500f5",
+          "path": "crates/musubi/src/atomic_io.rs"
+        },
+        {
+          "closing_lines": 280,
+          "closing_sha256": "f1514f85825b3e04a4887d6a66ee1e26da620edde45bf3668256e21efdafdc00",
+          "opening_lines": 443,
+          "opening_sha256": "4d6a16a7ea66aae93541f28694382848f7d75d819ec18b3d571bfc7cd85c3f85",
+          "path": "crates/musubi/src/local_file.rs"
+        },
+        {
+          "closing_lines": 4760,
+          "closing_sha256": "7fe45c398e5f8daa4675a28b1c2f6a11e2ec9a9371097297b70ba2341a1cfde3",
+          "opening_lines": 4941,
+          "opening_sha256": "0e1cc630d7fac485ed5db6849c74cb1ad5f41e482547915b9d84fdbc0f2c4862",
+          "path": "crates/musubi/src/publish.rs"
+        },
+        {
+          "closing_lines": 3707,
+          "closing_sha256": "8f334cef62732a2003cf31bbd2c5a5217f367f75e45d79214b272951d9c22dc5",
+          "opening_lines": 3824,
+          "opening_sha256": "f899b5b50e3a4b2b3048a5f9fba99cb4d879c36e03ccaabc8d177d0088930029",
+          "path": "crates/musubi/src/cache.rs"
+        },
+        {
+          "closing_lines": 3750,
+          "closing_sha256": "90b7aa81a8ea51fd66b589de786af3466781d0cacfa5eb76875b4dfdd06e5edc",
+          "opening_lines": 3821,
+          "opening_sha256": "09043edbb048e6025dbcc34d09dd8049a9e6a61cf721f2dfb9dea72bcd53f287",
+          "path": "crates/musubi/src/package.rs"
+        },
+        {
+          "closing_lines": 2038,
+          "closing_sha256": "50457f500e4fbb677a558999c4921998c6f55d1e97a3e0e464baaffd8bd822b5",
+          "opening_lines": 2111,
+          "opening_sha256": "154924b52c1f3ec2765fd4891b61a6fc1d234b4eab6ff397d0b6f3118a3edeb8",
+          "path": "crates/musubi/src/manifest.rs"
+        },
+        {
+          "closing_lines": 1977,
+          "closing_sha256": "c56f247ba816c808469d8507d4a75d398a57da5d0033b5e39df9e7862b44cd64",
+          "opening_lines": 2012,
+          "opening_sha256": "63f06b29a5fbe1bcc549260f2327c8e2d7a9433ecf03ef4cb44a97c84d2016d0",
+          "path": "crates/musubi/src/test_runner.rs"
+        }
+      ],
+      "gross_deletion": 830,
+      "id": "musubi-platform-filesystem-policy-v1",
+      "net_reduction": 495,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 19979,
+      "opening_test_count": 101,
+      "opening_test_inventory_sha256": "badf3e9df2730386188fa7f10313a49bc37e96746cb6d324ce8508c17f5c7c76",
+      "replacement_rust_lines": 335,
+      "validation": [
+        "101/101 opening test names and attributes preserved in exact order",
+        "two focused platform-policy unit tests added",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "closing_rust_lines": 4411,
+      "closing_sha256": "dafae47e7831d10ed170c85478d4d4ecfd08edf1ad4c8ce7fecdc95b5b3b2aa6",
+      "comparison": "live current instruction-conversion inventory mechanically consolidated; donor macro shape used only as design evidence",
+      "conversion_count": 269,
+      "conversion_type_cfg_inventory_sha256": "b4e8da84d70d654fba45aed29c3e54e18dabfe7fba18ba048dcd1e029cd9a2ac",
+      "gross_deletion": 1388,
+      "id": "data-model-instruction-box-conversions-v1",
+      "logical_test_count": 44,
+      "net_reduction": 1064,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 5475,
+      "opening_sha256": "453dbce5834dd453bb25085d489494a44987b45a313fd6ca8941e34fcb243929",
+      "replacement_rust_lines": 324,
+      "test_inventory_sha256": "ba749e5e84cd6d3634b0434ec1cef0d73a4d3f30b0e326fa62addf4c7f0522db",
+      "validation": [
+        "269/269 ordered conversion type and cfg rows exact",
+        "44/44 test names and attributes exact",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "closing_logical_test_count": 4,
+      "closing_rust_lines": 4216,
+      "closing_shared_test_wrapper_count": 2,
+      "comparison": "seven byte-equivalent procedural-macro diagnostic helpers consolidated into one source owner without manifest changes",
+      "file_inventory_sha256": "7ac00a688819e390ab413de7e8e0cb894039b7c3bd73fb2b29af991aff56164d",
+      "gross_deletion": 725,
+      "id": "shared-proc-macro-emitter-extension-v1",
+      "implementation_token_sha256": "cc3cbd03d63f122ba25b7dbae93254ab9124d08fb2d53f29abd575d3c2ee1e57",
+      "net_reduction": 612,
+      "opening_logical_test_count": 4,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 4828,
+      "opening_test_wrapper_count": 28,
+      "replacement_rust_lines": 113,
+      "validation": [
+        "seven opening implementations token-identical to the shared result",
+        "four repeated logical test categories retained in the shared owner",
+        "all six path consumers and the existing FFI dependency resolve the one implementation",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "closing_rust_lines": 10706,
+      "comparison": "donor consolidation manually replayed over the live codec and derive sources; all current-only depth and allocation guards retained",
+      "files": [
+        {
+          "closing_lines": 5525,
+          "closing_sha256": "e9b6144599bb47f94b6ad93a4cda9c92b1c79833ae252984c6938642708ccc1a",
+          "opening_lines": 6819,
+          "path": "crates/norito/src/columnar.rs",
+          "test_count": 7,
+          "test_inventory_sha256": "a08a30f4e01d899ede839274889fb6f2b179fa8e535643971cff80f3907fa164"
+        },
+        {
+          "closing_lines": 5181,
+          "closing_sha256": "bcad89804cd4abf396693fa8ec06a343bf836805d571c118db7ad61bf2eb4fd6",
+          "opening_lines": 6107,
+          "path": "crates/norito_derive/src/lib.rs",
+          "test_count": 13,
+          "test_inventory_sha256": "4c88fb9e1c060340734b852e57c79db68d8fe46744759601acf587996a2264ca"
+        }
+      ],
+      "gross_deletion": 3918,
+      "id": "norito-columnar-and-derive-canonical-helpers-v1",
+      "net_reduction": 2220,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 12926,
+      "replacement_rust_lines": 1698,
+      "validation": [
+        "55/55 non-test public columnar functions retained; two unused cfg(test) force encoders retired",
+        "all 20 inline test names preserved in exact order",
+        "all four current-only FastFromJson document-depth guards retained",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "closing_rust_lines": 31709,
+      "comparison": "current-aware canonical helper consolidation across Norito core, JSON, and streaming; hardened skipped-subtree validation wins its sole three-way conflict",
+      "files": [
+        {
+          "closing_lines": 9170,
+          "closing_sha256": "691b364daee23ed307501895e6a121cb71384e18e39ddfaac4ecb8049a17820a",
+          "opening_lines": 9530,
+          "path": "crates/norito/src/core.rs",
+          "test_count": 12,
+          "test_inventory_sha256": "14427753f113d03d6f2fd952e65a32d11a626b7e9f74eb740b2d5d40d3b842ee"
+        },
+        {
+          "closing_lines": 11597,
+          "closing_sha256": "7ec1f37ee1b0315d3c2ead135871cbe7a1cf47dfb3668357dc724b9a20280d2d",
+          "opening_lines": 11980,
+          "path": "crates/norito/src/lib.rs",
+          "test_count": 57,
+          "test_inventory_sha256": "0ea87f3f94dad292e9b5020bbace575455a8f8b4e87278b0eab12f494b041018"
+        },
+        {
+          "closing_lines": 10942,
+          "closing_sha256": "d8785ff0c50f7b76b88deeddf52b40369c1b766177a29d08fa7d756c8b80501d",
+          "closing_test_count": 96,
+          "logical_test_count": 108,
+          "opening_lines": 11090,
+          "opening_test_inventory_sha256": "902b90c0e3ae04c033569a9779a50bf59c6c712cc745158a661c654f86e0",
+          "path": "crates/norito/src/streaming.rs"
+        }
+      ],
+      "gross_deletion": 2131,
+      "id": "norito-core-json-streaming-helpers-v1",
+      "logical_case_inventory": {
+        "bytes": 2145,
+        "consumer_count": 1,
+        "path": "crates/norito/src/streaming_test_case_inventory.v1.tsv",
+        "rows": 18,
+        "sha256": "de40ece7ac2b20ab79752d72f1503d28d57ba7007ae41bb022bf309696d75633"
+      },
+      "net_reduction": 891,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 32600,
+      "replacement_rust_lines": 1240,
+      "validation": [
+        "325/325 non-test public function paths retained across the three owners",
+        "all 69 unchanged core and JSON tests retain exact names and order",
+        "18 internal streaming wrappers map to 18 stable IDs and six concrete typed owners",
+        "the current iterative skipped-subtree grammar and depth hardening is retained",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "api_test_inventory_sha256": "b273520441b22eeb4fd6efd1f58053f8caf4811d5976fcae4f3280aa5ca9ee85",
+      "closing_rust_lines": 49272,
+      "comparison": "twenty selectively reviewed base-identical donor helper consolidations; no file split, manifest edit, public-symbol drift, or test-wrapper drift accepted",
+      "file_count": 20,
+      "file_inventory": {
+        "bytes": 3882,
+        "path": "ci/clean_base_helper_tranche.v1.tsv",
+        "rows": 20,
+        "sha256": "c007da2d58f62ee2e34b6ecc2d94a4cb08503c53cb4aa985c16b1eb9ed876bed"
+      },
+      "gross_deletion": 6406,
+      "id": "clean-base-local-helper-consolidation-v1",
+      "logical_test_count": 452,
+      "net_reduction": 3427,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 52699,
+      "public_symbol_count": 478,
+      "replacement_rust_lines": 2979,
+      "validation": [
+        "452/452 ordered test names and normalized attributes exact",
+        "478/478 ordered public functions, types, constants, and modules exact",
+        "every live opening file byte-equal to donor base before selective replay",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "api_test_inventory_sha256": "4696736a422edf599a6247070ab424e325d83118df4e5dac65ef568838af81e0",
+      "closing_rust_lines": 82023,
+      "comparison": "fifty-nine selectively reviewed base-identical donor helper consolidations; only in-place source changes with exact live donor bytes, public declarations, and test contracts were accepted",
+      "file_count": 59,
+      "file_inventory": {
+        "bytes": 11092,
+        "path": "ci/clean_base_helper_tranche.v2.tsv",
+        "rows": 59,
+        "sha256": "cc5936abff9edbd1676d8fa9f525cb857fd05ca92a0da8d9220cd09bb6abb76e"
+      },
+      "gross_deletion": 5497,
+      "id": "clean-base-local-helper-consolidation-v2",
+      "logical_test_count": 900,
+      "net_reduction": 2999,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 85022,
+      "public_symbol_count": 846,
+      "replacement_rust_lines": 2498,
+      "validation": [
+        "900/900 ordered test names and normalized attributes exact",
+        "846/846 ordered public functions, types, constants, and modules exact",
+        "every live opening file byte-equal to donor base and every closing file byte-equal to the reviewed donor result",
+        "all literal include targets resolve and no Rust companion split was introduced",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "candidate_test_count": 350,
+      "candidate_test_inventory_sha256": "2f6ba86d1beaf1a1e07a23afca6ee1a31b5e19ddc70d8fc09fe3bbc6c0ea5ffc",
+      "closing_rust_lines": 35389,
+      "closing_source_sha256": "0e718051a070b432fad2cc79766d1840d90ef6b9fe0e9cfd3c775bb6dcd8240e",
+      "comparison": "current-aware in-place typed client test registries; current-only production and five existing companion modules preserved; donor Rust splits rejected",
+      "gross_deletion": 1317,
+      "id": "iroha-client-current-aware-test-registry-v1",
+      "logical_case_inventory": {
+        "bytes": 5284,
+        "external_wrappers": 1,
+        "mapped_cases": 34,
+        "path": "crates/iroha/src/client/logical_case_inventory.v1.tsv",
+        "sha256": "dda6cffa46c55655167a021dcff738d12fc11799ffc75303a7ff6d157fce76df"
+      },
+      "logical_test_count": 371,
+      "net_reduction": 500,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 35889,
+      "opening_source_sha256": "2dc094c9ef79ac44466ed659223932b6b21b9f45425040a1228e72eb03b04c5c",
+      "replacement_rust_lines": 817,
+      "validation": [
+        "34 opening logical cases map to stable IDs and 13 concrete candidate targets",
+        "the sole externally selected transaction wrapper remains exact and selectable",
+        "350 unique ordered candidate test names and normalized attributes are hash-pinned",
+        "production client code and all five current-only companion modules are unchanged",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_iroha_client_test_registry.py",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "accepted_candidate": {
+        "assertion_inventory_sha256": "b485aaa8c391a388d566fe61d56454156a8356f06daaf02d2c7375d4b6c3bdfa",
+        "closing_rust_lines": 9157,
+        "closing_source_sha256": "11d2f04023ac188c033ad09cf0ae153abd38a6415ef70e4e61e08b79bff9323b",
+        "logical_test_count": 88,
+        "net_reduction": 1739,
+        "replacement_rust_lines": 810,
+        "test_inventory_sha256": "d1ec026100f364f13c37ad1d7014df7e002d89320b33de01a531a6d9662a9140"
+      },
+      "assertion_inventory_sha256": "9af5448483dbeeaa58ca5f3731e6d16b3322e8aa5c2130f915252bc1c245d85e",
+      "closing_rust_lines": 9184,
+      "closing_source_sha256": "f9cea7fb787b918bcd901bdb018019d97aa9ee8e8f6af95038c8ec9b11503230",
+      "comparison": "current-favoring three-way replay of donor helper consolidation plus an exact redirect-policy postimage; the accepted 88-test candidate remains independently authenticated",
+      "gross_deletion": 2549,
+      "id": "xtask-sorafs-current-aware-consolidation-v1",
+      "logical_test_count": 89,
+      "net_reduction": 1712,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 10896,
+      "opening_source_sha256": "87ac1f7d44816633bfea338de2680eb424b302a1b82a793deecafc0e24149f75",
+      "postimage": {
+        "added_rust_lines": 27,
+        "redirect_policy": "reqwest::redirect::Policy::none()",
+        "test": {
+          "assertion_macros": 2,
+          "attributes": "#[test]",
+          "expect_or_unwrap_calls": 9,
+          "name": "gateway_probe_rejects_cross_origin_head_and_get_redirects"
+        }
+      },
+      "replacement_rust_lines": 837,
+      "taikai_fixture": {
+        "bytes": 473,
+        "consumer_count": 1,
+        "lines": 20,
+        "path": "xtask/src/fixtures/v1/taikai-01.json",
+        "sha256": "4ee8a78c499dc236117c98f338092f83b1641d068739b082476fb8c8e548df7c"
+      },
+      "test_inventory_sha256": "710ba451478d8506f59ce3f15e506225233db21d0d1ef1d3f4fab30657f1c5ee",
+      "validation": [
+        "88/88 accepted ordered test names, normalized attributes, and assertion inventories exact; one redirect regression test added in the postimage",
+        "all 256 opening function definitions remain; 18 concrete shared helpers and one postimage test function added",
+        "the Taikai asset is byte-for-byte equal to its opening raw-string preimage",
+        "current-only three-way conflict regions remain current and the candidate has zero conflict markers",
+        "rustfmt --edition 2024 --check --config skip_children=true",
+        "git diff --check",
+        "scripts/check_xtask_sorafs_consolidation.py",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "api_test_inventory_sha256": "9f64c140b45c65b2a4c09528efe75a449b08d512cae0ce0e4ed988ea75721fbc",
+      "closing_rust_lines": 140754,
+      "comparison": "twenty-two current-favoring three-way helper consolidations; current bytes win every conflict and all live test wrappers plus public declarations are retained",
+      "file_count": 22,
+      "file_inventory": {
+        "bytes": 5618,
+        "path": "ci/current_aware_helper_tranche.v1.tsv",
+        "rows": 22,
+        "sha256": "25a4480dadaf5f6c2117609c1f590d8ac48dda829511fdfb6f0c454e5d30858a"
+      },
+      "gross_deletion": 32209,
+      "id": "current-aware-three-way-helper-consolidation-v1",
+      "logical_test_count": 1449,
+      "net_reduction": 23037,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 163791,
+      "public_declaration_count": 1573,
+      "replacement_rust_lines": 9172,
+      "static_assets": [
+        {
+            "bytes": 3219,
+          "path": "crates/sorafs_manifest/fixtures/generate_por/governance_sdk_inventory_specs_v1.json",
+            "sha256": "2cf0a3f1b4fedbb6ac22b90ee95dcd2645479016ffb17ff83a3c7511107f6ce1"
+        },
+        {
+            "bytes": 17770,
+          "path": "crates/sorafs_manifest/fixtures/generate_por/reference_sdk_inventory_specs_v1.json",
+            "sha256": "18405e3324b31f67d400b4b5e38cf01c4b8aef29c4b638a29eb12e4181fdfa21"
+        },
+        {
+          "bytes": 769,
+          "path": "crates/iroha_data_model/tests/fixtures/v1/soracloud-01.json",
+          "sha256": "500c42469db5754c5cca3c01d1ecdd9cd0ff9cfbae1dcb238da7c64a184d4a53"
+        },
+        {
+          "bytes": 693,
+          "path": "crates/iroha_data_model/tests/fixtures/v1/soracloud-02.json",
+          "sha256": "afdb5149cded38c8c5ad3aad2b5223a312bc7954d8bad54b1121c0e2b84e5f62"
+        },
+        {
+          "bytes": 74129,
+          "consumer_count": 1,
+          "inventory_sha256": "67c34f7ac51ac4faa55c3b7ac840cc054b369718f989f24d7bff08bfbc276574",
+          "lines": 209,
+          "logical_case_count": 191,
+          "path": "crates/sorafs_node/src/lib/sorafs_node_lib_logical_case_inventory.v1.tsv",
+          "sha256": "643e31b65fd54f3fd126e2467340a306a41fc4ef423df657fd8188827a1aadb3"
+        },
+        {
+          "bytes": 66092,
+          "consumer_count": 1,
+          "inventory_sha256": "68873025f403a11593e81642f2a54b55d63ce64d9fde86e0549f6ec00b4db686",
+          "lines": 192,
+          "logical_case_count": 176,
+          "path": "crates/iroha_js_host/src/iroha_js_host_logical_case_inventory.v1.tsv",
+          "sha256": "177ab675d1c11b8cee79073ff2750bce4a0b706268ad5408646ca13898944406"
+        }
+      ],
+      "validation": [
+        "1082 ordered test names and normalized attributes exact plus 367 catalog-backed logical cases with one authenticated consumer each",
+        "all opening public declaration names retained; one shared pub(super) JSON-alias helper added",
+        "all literal include targets resolve, four extracted assets match their opening preimages, and two logical-case catalogs are byte/SHA exact",
+        "all files parse without conflict markers and direct rustfmt checks pass",
+        "git diff --check",
+        "scripts/check_no_legacy_codec.sh"
+      ]
+    },
+    {
+      "closing_rust_lines": 7212,
+      "comparison": "current-derived canonical proof-managed-note constraint macro with an explicit profile-specific distinct-value scratch offset; both generated bodies are expansion-equal to the exact opening implementation",
+      "file_count": 3,
+      "files": [
+        {
+          "closing_lines": 4282,
+          "closing_sha256": "acfa7d186dfef0f50345f5f00ba99c07a33fc76730d95a778a36c4675386c8e2",
+          "opening_lines": 3216,
+          "opening_sha256": "cabfbd316c8d8b2bb831c3e35d9f0079934c5a55408215112aa62a7b59a1259b",
+          "path": "crates/iroha_core/src/privacy_engines/proof_managed_note_stark.rs"
+        },
+        {
+          "closing_lines": 1513,
+          "closing_sha256": "f657b16b91780e23ed74e4770c56b9a955e2e524046e67fabb3805108fe69c7c",
+          "opening_lines": 2532,
+          "opening_sha256": "b81b40dc0770e998574e04e46688b9f752807351665089c12f42d6410d7b891d",
+          "path": "crates/iroha_core/src/privacy_engines/ivm_private_note/stark.rs"
+        },
+        {
+          "closing_lines": 1417,
+          "closing_sha256": "df34647aee68f872b7767dd518a48ffadb964c80d1ecf02dd05589e9a9de2707",
+          "opening_lines": 2434,
+          "opening_sha256": "fa7ee15cbcd1d8a6c2e97020b90ffd5e95014f22722bc4d96da29ce69703cb1e",
+          "path": "crates/iroha_core/src/privacy_engines/pq_masp/stark.rs"
+        }
+      ],
+      "gross_deletion": 2060,
+      "id": "proof-managed-note-constraint-consolidation-v1",
+      "logical_test_count": 30,
+      "net_reduction": 970,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 8182,
+      "replacement_rust_lines": 1090,
+      "validation": [
+        "both macro expansions rustfmt-normalize byte-for-byte to their exact opening constraint bodies",
+        "PQ-MASP retains SCRATCH_DISTINCT_RIGHT_BITS_OFFSET while the IVM private-note profile retains SCRATCH_VM_DIFFERENCE_BITS_OFFSET",
+        "30/30 ordered test names and normalized attributes exact",
+        "all opening public declarations retained in order",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "scripts/check_note_stark_constraint_consolidation.py"
+      ]
+    },
+    {
+      "closing_rust_lines": 6659,
+      "closing_source_sha256": "796e99c9372b38887f92e0ff5818d050a35775fdb2643c667697251291ad7020",
+      "comparison": "current-favoring three-way replay of the donor v2-core reducer test helpers; every current-only consensus delta is retained and no opening function definition is removed",
+      "gross_deletion": 2368,
+      "helper_count": 29,
+      "id": "sumeragi-v2-core-current-aware-test-consolidation-v1",
+      "logical_test_count": 92,
+      "net_reduction": 1237,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 7896,
+      "opening_source_sha256": "aa835d4861bea9d522a3b757adbeb25d805a36a6aab096a11fbd2e7b15768a53",
+      "replacement_rust_lines": 1131,
+      "test_inventory_sha256": "a1d59304d62ccfc9ad7322d15e4e57651fbf97795ec4e5e08d88fbcaaf494128",
+      "validation": [
+        "92/92 ordered test names and normalized attributes exact",
+        "all 110 opening function definitions retained; 29 concrete helpers added and every helper has a consumer",
+        "the tracked 568-line committee fallback and retransmit companion remains byte-identical",
+        "NetworkId, equal-vote quorum, durable-timeout, and committee-fallback current-only markers are pinned",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "scripts/check_sumeragi_v2_core_test_consolidation.py"
+      ]
+    },
+    {
+      "assertion_count": 969,
+      "closing_rust_lines": 42729,
+      "comparison": "composite current-aware closure of the immutable 14-file broker family: the previously accepted alias/slot reconstruction remains exact while the current source-bound logical registry authenticates every case body, attribute, assertion, external wrapper, and residual production token",
+      "gross_deletion": 17140,
+      "id": "runtime-provider-broker-alias-consolidation-v1",
+      "logical_registry": {
+        "aggregate_sha256": {
+          "assertions": "bbe95d46fb6322185d2aa63e5afee4b9d3adc73615ac39ab6c232bc5fa069f0a",
+          "attrs": "beabfdefc6bd9b9ee66829736fb477746e67b9e8f061b9f74437d807ffd9268c",
+          "bodies": "bf07839864a6d3770f27fe01b5328091df0ba710e8f9566cfcd49542eb3a7935",
+          "external": "fd121ca9d4b0e25f26f9558b3b1ed428c18633841fb57cabb3eec14763406255",
+          "inventory": "7e252ed4c6d546c46a9032daf5e29ca5223a7d5aed5f0d6cb3b72f845c3cf1d2",
+          "names": "dc3b4dd30b671d9a5064b50181c593f6add7d2ec371f1f83198aa4aee0f6a17d"
+        },
+        "assertion_count": 969,
+        "closing_rust_lines": 42729,
+        "external_wrapper_count": 6,
+        "gross_deletion": 12324,
+        "inventory": {
+          "bytes": 56545,
+          "path": "crates/irohad/src/runtime_provider_broker/runtime_provider_broker_logical_case_inventory.v1.tsv",
+          "rows": 169,
+          "sha256": "b4d9651e7576e2aece7b545073261d6bd1df62975561b6bd4f9bb90d9e5cba7b"
+        },
+        "live_opening_rust_lines": 54822,
+        "net_reduction": 12093,
+        "registry_case_count": 163,
+        "replacement_rust_lines": 231,
+        "residual": {
+          "sha256": "0d1cb4184d08205993ca35c8fb860a2ce045dac825476c25fbe6f4bf47a5b80f",
+          "tokens": 146992
+        }
+      },
+      "logical_test_count": 169,
+      "net_reduction": 14138,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 56867,
+      "opening_source_manifest_sha256": "e1d3e81b700ec9dbf1e37f300a2caa7464a52184acff718ef0219da115af87a3",
+      "prior_alias_consolidation": {
+        "closing_main_rust_lines": 41876,
+        "closing_main_sha256": "f2b05f807d29aa8fc95a974e94a49220e3e6ac1c5a09e1dde0b8000d0ef8a44b",
+        "expanded_prefix_sha256": "af3efbebe58f5531b75755d3ef84d474149f2d508aa5952812bf140791e8a2fd",
+        "expanded_prefix_tokens": 156,
+        "gross_deletion": 4816,
+        "net_reduction": 2045,
+        "opening_main_rust_lines": 43921,
+        "opening_main_sha256": "a09e17260ce730db4521d6780dced9e7702ea7311de8f5337db57dcda4591b2f",
+        "replacement_rust_lines": 2771,
+        "slot_constant_count": 56,
+        "type_alias_count": 25,
+        "use_alias_count": 67
+      },
+      "replacement_rust_lines": 3002,
+      "source_file_count": 14,
+      "source_manifest_sha256": "deef1526c07c74d08a6cfea254be82e37a255d84b4860b8966c70bbf44519f6d",
+      "validation": [
+        "all 14 immutable 1db opening blobs and all 14 exact current source identities authenticated",
+        "all 92 audited module/type aliases and 56 provider-slot constants expand to the exact immutable opening semantic token stream",
+        "163 stable-ID broker_logical_case! rows retain exact normalized attributes, bodies, and 947 ordered assertions",
+        "six operational wrappers and their 22 assertions remain byte-identical and exactly selected by check_sorafs_release_automation.py",
+        "all 146992 residual production/non-case tokens remain exact across the 14-file family, including fail-closed Musubi archive/session network binding",
+        "logical family 54822-to-42729 and cumulative HEAD 56867-to-42729 Rust-line accounting exact",
+        "git diff --check",
+        "scripts/check_runtime_provider_broker_alias_consolidation.py"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "e09ebcb0ebc6709f4002214ca7744ef71f33cee2b7fc3715dd4419949e7bd05d",
+      "closing_rust_lines": 12319,
+      "closing_source_sha256": "94272cea83dfae66602ab5accd74b08e386426e0afafd52c9e389180b35df402",
+      "comparison": "current-favoring in-place donor replay with every post-base function and exact external test wrapper retained; concrete endpoint, network, config, and progress-result helpers replace only repeated current behavior",
+      "function_inventory_sha256": "c83ed587376d00c31f3aeacfc443ffa7ca2afc278d00ea92fcbf9e1a12630dba",
+      "gross_deletion": 1283,
+      "helper_count": 10,
+      "id": "izanami-chaos-current-aware-consolidation-v1",
+      "logical_test_count": 154,
+      "net_reduction": 696,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 13015,
+      "opening_source_sha256": "96c09b2f35b8d083f7d8f35ed9f6f3ba77db0fd86feb1fad5611b301f82da290",
+      "replacement_rust_lines": 587,
+      "test_inventory_sha256": "91573225ac72c5b6bce1b9c0921e0cb3e06c803e1c1905efd4d995def7f7f366",
+      "validation": [
+        "154/154 ordered test names and normalized attributes exact",
+        "all 467 per-test assertion macros remain in their opening logical owners",
+        "all 419 opening function definitions and all three public declarations retained",
+        "current SoraFS provider-owner, rate-limit bypass, universal-account derivation, and four-validator topology markers pinned",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "scripts/check_izanami_chaos_consolidation.py"
+      ]
+    },
+    {
+      "changed_function_count": 80,
+      "changed_function_inventory": {
+        "bytes": 26433,
+        "path": "ci/zk_current_aware_consolidation.v1.tsv",
+        "rows": 80,
+        "sha256": "dd3313ec3009d34e2018ae7f1bbd24540d2c4af603552b7d2f662eb0c14c1f31"
+      },
+      "changed_logical_test_count": 51,
+      "closing_rust_lines": 14710,
+      "closing_source_sha256": "880a75a686c1386dcf9079121d384bbc2e51199505cd3fdf8752d4d9a32d0e2a",
+      "comparison": "manual current-aware reimplementation of 80 donor bodies selected only where current bytes exactly equal donor base; every post-base function body and stable test wrapper remains current",
+      "function_inventory_sha256": "a973179eb8446e0c879426c12346a47b20edecfa6275062b12bedfde1ca4d1b3",
+      "gross_deletion": 2793,
+      "helper_function_count": 30,
+      "id": "core-zk-current-aware-consolidation-v1",
+      "logical_test_count": 115,
+      "net_reduction": 1397,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 16107,
+      "opening_source_sha256": "687c8d7a780becc9ff9e0eb2ec80562b5ff343c5f429e3542a260c6d2b201b23",
+      "public_declaration_count": 170,
+      "replacement_rust_lines": 1396,
+      "test_inventory_sha256": "97dc16761810e865873e223385f248fee1e5a12ac078a56ce351dca351b79639",
+      "validation": [
+        "all 80 selected opening function bodies are byte-identical to donor base and retain their exact signatures",
+        "115/115 ordered test names and normalized attributes exact; 51 changed logical tests retain stable wrapper IDs",
+        "all 431 opening function definitions and all 170 public declarations retained",
+        "four post-base verifying-key size and canonical-container tests plus preparation behavior markers pinned",
+        "rustfmt --edition 2024 --config skip_children=true --check",
+        "git diff --check",
+        "scripts/check_zk_current_aware_consolidation.py"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "483fe710d3944f6b7c4bbbd4952e0500a68bca2e63ea7c3812e19ee5e827b45c",
+      "closing_rust_lines": 895,
+      "closing_source_sha256": "1aedb00153f739c8651c66987335ef380f2f830dab9f5a52e3f0e10383bdac7c",
+      "comparison": "manual current-aware reconstruction of the donor transport harness; every stable test wrapper, proof/content assertion, protocol literal, route profile, attachment post, and request remains mapped to its opening logical case",
+      "gross_deletion": 828,
+      "id": "torii-zk-prover-integration-current-aware-v1",
+      "logical_test_count": 14,
+      "net_reduction": 523,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 1418,
+      "opening_source_sha256": "904e5367a34041922b8199d32dbb23f49751168829dd6ea7c41b7a3c3828ac40",
+      "replacement_rust_lines": 305,
+      "test_inventory_sha256": "a8863fa1c037dd5de59fb5496735bfdd0d27ea7c66baf37dd73a4eab129a0735",
+      "validation": [
+        "14/14 ordered test names and full attributes exact; all five external selectors retained",
+        "56 proof/content assertion arguments exact and 103 call-expanded logical assertions retained",
+        "78 protocol literals, 20 attachment posts, 28 requests, 11 ZK1 bodies, and 14 route profiles pinned",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "aee4d2f65062df4d56db48f85581ce56d8fabedfa73e7113656f1f0c964823b0",
+      "closing_rust_lines": 4886,
+      "closing_source_sha256": "3ba4e47284798f2b4f023c62bd78c2d335736a80c98ac3abaf251d2eb715ca25",
+      "comparison": "current-first concrete provider-advert fixture plus exact assertion rows; the production CLI prefix is byte-identical and all opening test cases remain stable wrappers",
+      "gross_deletion": 719,
+      "id": "sorafs-fetch-current-aware-test-consolidation-v1",
+      "logical_test_count": 49,
+      "net_reduction": 530,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 5416,
+      "opening_source_sha256": "1e4897077570f3136ebc470a1761d94d88ff11e4a66be90103d4142ae5a66381",
+      "replacement_rust_lines": 189,
+      "test_inventory_sha256": "5c030afccf8d9fa65b89d8a103f90ef02fb9d805f008e03c681b9b9f065cf700",
+      "validation": [
+        "49/49 ordered test names and full attributes exact; all three external selectors retained",
+        "143 opening assertion arguments expand exactly from 77 typed rows",
+        "all 11 provider-advert fixture consumers retain their ordered current field matrix",
+        "production prefix byte-identical",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "focused SoraFS integrity contract pytest"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "354180fd273dc799a4d826f3fd464bed7d8c0d5fad943b1ff90b09844c911670",
+      "closing_rust_lines": 6180,
+      "closing_source_sha256": "b114591c20d926fa58f000b34564493ec3d1a94386c04ba0cb1eb99fcdcdfba0",
+      "comparison": "current-aware in-place streaming test registries and concrete fixtures; the donor's Rust test split was rejected and the production prefix remains byte-identical",
+      "gross_deletion": 1482,
+      "id": "core-streaming-current-aware-test-registry-v1",
+      "logical_test_count": 72,
+      "net_reduction": 751,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 6931,
+      "opening_source_sha256": "35fea78bf9a43a4e2f9da0d1f93e4da93cb07e4f4945a215ab62ed3e69952e27",
+      "replacement_rust_lines": 731,
+      "test_inventory_sha256": "e237e5a1fc6b301d3f4d7583ead6139802aa1167d9ababe87384c21c430a8966",
+      "validation": [
+        "72/72 ordered test names and full attributes exact; all nine external selectors retained",
+        "179 assertion arguments expand exactly from the typed rows",
+        "production prefix byte-identical and all opening cfg rows retained",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "7e09bca7d5d691dd087bfdcd0cc40c330b1ad288374d1741924e6620f98a5eb8",
+      "body_inventory_sha256": "649f70b0af41af160737a3ad50e398dd24652d74a5481917053c90a8b1f52e8b",
+      "closing_rust_lines": 25786,
+      "comparison": "live-current in-place typed logical-case registry; only whole-repository external selectors remain literal wrappers, while every internal opening test maps to a stable world_case ID",
+      "external_wrapper_count": 39,
+      "files": [
+        {
+          "closing_lines": 25732,
+          "closing_sha256": "47e7867248a9b9851ff10f1cdfc56fc818995e2f54d852b44dfaa4763aa013b0",
+          "opening_lines": 38284,
+          "opening_sha256": "fd9dde2228623f330fda6e4bc5d9ae7a4b43d7d74255cda62e14229d870b2185",
+          "path": "crates/iroha_core/src/smartcontracts/isi/world.rs"
+        },
+        {
+          "closing_lines": 54,
+          "closing_sha256": "4cb81c25bfda64bbe04a90090d786952704e7ce076429940fb0d1b437c861cd7",
+          "opening_lines": 873,
+          "opening_sha256": "b7573499c566eb92dc12701097f9b016e8b38f1bf890841d586efca832116d90",
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_validation_fee_tests.rs"
+        }
+      ],
+      "gross_deletion": 16861,
+      "id": "core-world-logical-case-registry-v1",
+      "logical_inventory_sha256": "c2c264e0a44d469b0be4b74c99ec7422e6c3a61e97bf6db965767b2476e7c9b7",
+      "logical_test_count": 284,
+      "net_reduction": 13371,
+      "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 39157,
+      "replacement_rust_lines": 3490,
+      "stable_case_count": 242,
+      "test_attribute_inventory_sha256": "b8faf96fd9531d56bc6ec19d130ee42ed244897bd5f41b3fcf1429b220e20249",
+      "test_name_inventory_sha256": "03d8e1bd5f5ebcd3e02618de2def92efa7159ad4bd53dcf5b648643e31e9e6ee",
+      "validation": [
+        "284/284 opening logical tests and 921 assertion macros preserved",
+        "39 whole-repository external selectors retained as byte-identical literal wrappers",
+        "242 internal cases map bijectively to sequential stable typed IDs",
+        "production prefix and query suffix byte-identical",
+        "rustfmt --edition 2024 --check",
+        "git diff --check",
+        "static attribute, body, assertion, residual-token, and external-wrapper parity"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "03e44d49849ac5732506cc4cde58bee3d8add8128ca577486e1b6cb953eadcfc",
+      "body_inventory_sha256": "4ac03f0b118d6871b1e519f50748c20a62cadd64b89d582a501e10ac1c53e581",
+      "closing_rust_lines": 36118,
+      "comparison": "live-current in-place typed logical-case registry; whole-repository selectors remain literal wrappers and all other opening cases map bijectively to stable soracloud_case IDs",
+      "external_wrapper_count": 125,
+      "files": [
+        {
+          "closing_lines": 36113,
+          "closing_sha256": "f57bad34d5fb6a2d29beb181fbb628ca7e6aed3e0e0646dee9a20435146dcae7",
+          "opening_lines": 44094,
+          "opening_sha256": "3ff262fa8cfeb35b2da7a3eb61a984b24b66de5c496571e558b7e62d904c2a6e",
+          "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs"
+        },
+        {
+          "closing_lines": 5,
+          "closing_sha256": "0e569e7354632dba319b74d3efb9b17fc304e777d01a6d7a90c612c2253052d3",
+          "opening_lines": 141,
+          "opening_sha256": "ee2cd331009c4e0f32580a415f81f821210517f159fc53beefd51fd8e15d78f5",
+          "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_uploaded_model_finalize_tail_tests.rs"
+        }
+      ],
+      "gross_deletion": 14571,
+      "id": "core-soracloud-logical-case-registry-v1",
+      "inventory": {
+        "bytes": 77328,
+        "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_logical_case_inventory.v1.tsv",
+        "sha256": "496e530fa1cf66a8378797fb5ec6c18d031f91a33d4ea7f6f754f8db6dbb2cd0"
+      },
+      "logical_inventory_sha256": "5dd80d89cbe66d98b898f3a5e433ce3e6af1012dd0b5d3a16c6b4def72196c8b",
+      "logical_test_count": 261,
+      "net_reduction": 8117,
+      "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 44235,
+      "replacement_rust_lines": 6454,
+      "stable_case_count": 136,
+      "test_attribute_inventory_sha256": "2f93b45d604b1dac5b5b54ba66e63daf8b746844ad2332d53db2ee729b31c478",
+      "test_name_inventory_sha256": "42899f15d4cd3d749f022ddd88829c7a8f7da50599d746177e8040db1126e3df",
+      "validation": [
+        "261/261 opening logical cases retained with exact attribute, body-token, and assertion-token hashes",
+        "125 whole-repository external selectors retained as byte-identical literal wrappers",
+        "136 internal cases map bijectively to sequential stable typed IDs",
+        "674316-byte production prefix byte-identical with SHA-256 cce0552f60e34d2159b6b17422824f1a296a0f3f17484c364981c6af5b8fb052",
+        "versioned inventory has exactly one include_str consumer",
+        "scripts/check_core_soracloud_logical_registry.py",
+        "seven guard mutation tests and workspace release contract tests",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "assertion_inventory_sha256": "d73cbdbe5c3429dcaf1c77b3c368aacbf81af68de5e29ce545f25d47bd5eba2d",
+      "body_inventory_sha256": "7b7b2a5f39ebb89c3384a4d3acecdba1ac446954dcd5fea7bce22602b6faf414",
+      "closing_rust_lines": 58199,
+      "comparison": "live-current in-place v2 logical-case registry composed with the existing 529-case v1 inventory; no Rust split or production rewrite",
+      "external_wrapper_count": 37,
+      "files": [
+        {
+          "closing_lines": 57997,
+          "closing_sha256": "9ede2c61638452f56bcbb86ebcc6e440452bb78147e744ad8d29ea4bf261a573",
+          "opening_lines": 72531,
+          "opening_sha256": "07a5b7d0cb95a1d14124ad9fe0cb051b750bd5932602091c8b3b8e2cfd4bc3d8",
+          "path": "crates/iroha_torii/src/routing.rs"
+        },
+        {
+          "closing_lines": 102,
+          "closing_sha256": "953f958b17d542a4c6c71f0c1eb31679584ea73310911d1e763003cb04c25464",
+          "opening_lines": 271,
+          "opening_sha256": "ff479cc1fe57b48f43aeab8ab29717c5d4c6105e08f4310bf9a216df43b3d52d",
+          "path": "crates/iroha_torii/src/routing/adapter_filter_tests.rs"
+        },
+        {
+          "closing_lines": 16,
+          "closing_sha256": "23c61aba42992f9966a18b0d6ed7ad8c97b343b914cc00af091243e73eb28a91",
+          "opening_lines": 16,
+          "opening_sha256": "23c61aba42992f9966a18b0d6ed7ad8c97b343b914cc00af091243e73eb28a91",
+          "path": "crates/iroha_torii/src/routing/status_visibility.rs"
+        },
+        {
+          "closing_lines": 16,
+          "closing_sha256": "64172f4d1e3b987fd34f7c1b40af9d4f3b4414e3961afc32dbb9cb0a88be2047",
+          "opening_lines": 65,
+          "opening_sha256": "7d2bc69ac8fc960562b4ec7a484ba04b9a1745793167d83bb33b536fa51f09eb",
+          "path": "crates/iroha_torii/src/routing/transaction_admission_domain_source_tests.rs"
+        },
+        {
+          "closing_lines": 68,
+          "closing_sha256": "94b4c5cd2e050bb0e473e437a6c958564cd395216a15427204857ae5580f8fc4",
+          "opening_lines": 145,
+          "opening_sha256": "25ae5182a2284cb418fb540a92f28047f99125cbf227d81d37f14ad21a03088f",
+          "path": "crates/iroha_torii/src/routing/version_and_status_visibility.rs"
+        }
+      ],
+      "gross_deletion": 15324,
+      "id": "torii-routing-logical-case-registry-v2",
+      "inventory": {
+        "current_target_count": 499,
+        "path": "crates/iroha_torii/src/routing/logical_case_inventory.v2.tsv",
+        "sha256": "6a4df9606cf13709a1d4f3c21bd5166bc307766d0cb40da4c8f8bb6cd8126a9c"
+      },
+      "logical_test_count": 529,
+      "net_reduction": 14829,
+      "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 73028,
+      "replacement_rust_lines": 495,
+      "stable_case_count": 462,
+      "test_attribute_inventory_sha256": "2b619550cd21505a8930aeca4fdcab001eed75dae87be3dcba2fc97f728b4144",
+      "test_name_inventory_sha256": "281397f7b29a21915a74a30d99269c8f26ffb932be320b7f292251513baa0560",
+      "validation": [
+        "529/529 original logical cases compose through the authenticated v1 and v2 inventories",
+        "37 documented selectors remain byte-identical literal wrappers",
+        "462 internal current targets map bijectively to sequential stable IDs",
+        "removing only registry invocations and support reproduces every opening residual source byte-for-byte across all five files",
+        "scripts/check_torii_routing_logical_registry.py",
+        "five guard mutation tests and workspace release contract tests",
+        "rustfmt --edition 2024 --check",
+        "git diff --check"
+      ]
+    },
+    {
+      "closing_rust_lines": 101415,
+      "comparison": "name-driven replay of upstream Sumeragi v2 worker, runtime, and effects bodies into in-place stable-ID registries; opening evidence remains intact and current body tokens are independently sealed",
+      "external_wrapper_count": 321,
+      "file_count": 41,
+      "gross_deletion": 21323,
+      "id": "sumeragi-v2-logical-case-registries-v1",
+      "inventory": {
+        "manifest": "ci/sumeragi_v2_logical_registries.v1.json",
+        "manifest_sha256_excluding_field": "e2d7a582bb346786d238d0b26a4670fdcd88a835d04147266ba6dbf340aaf996",
+        "assets": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/worker_logical_case_inventory.v1.tsv",
+            "sha256": "1d2d31bcfa56c86191ac54d04949bccde20309bba7f296c16992087cacae797a"
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/runtime_logical_case_inventory.v1.tsv",
+            "sha256": "33aab8fa89cef6852109fa55547fb0336253c4253914fdb406ebf111bf38ee0a"
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/effects_logical_case_inventory.v1.tsv",
+            "sha256": "690b5b42eeffce7a82cab0da36854c0899b6709581e9fdebca625a410a60fd52"
+          }
+        ]
+      },
+      "logical_test_count": 618,
+      "net_reduction": 20984,
+      "opening_revision": "upstream replay c2599ce52c4f66162bbebfb99961e04c63b10410 over opening evidence derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 122399,
+      "replacement_rust_lines": 339,
+      "stable_case_count": 297,
+      "validation": [
+        "618/618 opening logical cases preserve exact provenance hashes and receive replay-current body-token seals",
+        "321 release, CI, formal, and source-contract selectors remain literal wrappers; five exact Serve/admission renames are authenticated",
+        "297 internal cases map bijectively to sequential stable family IDs while retaining all upstream bodies",
+        "all 41 closing source hashes and exact gross/replacement accounting are pinned by the versioned manifest",
+        "scripts/check_sumeragi_v2_logical_registries.py",
+        "five guard mutation tests and workspace release contract tests",
+        "rustfmt --edition 2024 --check on root owners; direct include fragments preserve parent formatting context",
+        "git diff --check"
+      ]
+    },
+    {
+      "closing_rust_lines": 271070,
+      "comparison": "exact current-aware assertion rows plus the separately audited SoraFS fetch fixture; every compact invocation expands to the immutable opening assertion kind and ordered token arguments",
+      "file_count": 64,
+      "gross_deletion": 62332,
+      "id": "exact-assertion-rows-v1",
+      "inventory": {
+        "path": "ci/exact_assertion_rows.v1.tsv",
+        "rows": 64
+      },
+      "net_reduction": 51130,
+      "opening_revision": "1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 322200,
+      "replacement_rust_lines": 11202,
+      "validation": [
+        "every ordered assert/assert_eq/assert_ne kind and argument token stream equals the immutable opening revision",
+        "one private macro definition per governed source and at least one typed assertion row per source",
+        "per-file opening/closing bytes, line counts, and gross/replacement/net accounting pinned",
+        "rustfmt --edition 2024 --check or include-parent formatting context",
+        "git diff --check",
+        "scripts/check_exact_assertion_rows.py",
+        "four superseded rows are retired only after their stronger source-bound logical registry guards authenticate the same opening behavior"
+      ]
+    },
+    {
+      "closing_rust_lines": 105793,
+      "comparison": "live-current in-place source-bound Kura registry with production and non-case replay preserved across the complete recursive source closure",
+      "external_wrapper_count": 5,
+      "file_count": 87,
+      "gross_deletion": 49702,
+      "id": "kura-logical-case-registry-v1",
+      "inventory": {
+        "path": "crates/iroha_core/src/kura/kura_logical_case_inventory.v1.tsv",
+        "sha256": "98c8202c74c7a2a99aea6762eea69b7360b70f9e654d56c9871fc5a15ff8d52f"
+      },
+      "logical_test_count": 868,
+      "net_reduction": 49483,
+      "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 155276,
+      "replacement_rust_lines": 219,
+      "selector_case_count": 223,
+      "stable_case_count": 640,
+      "validation": [
+        "868/868 opening logical cases preserve exact attributes, signatures, body tokens, and 4292 ordered assertions",
+        "223 operational Cargo and release selectors retain their exact generated libtest identifiers",
+        "five truly source-inspected or cross-case wrappers remain byte-identical literal functions",
+        "the 87-source, 86-edge closure and every production/non-case residual are authenticated",
+        "scripts/check_kura_logical_registry.py",
+        "nine mutation tests, rustfmt, Python compilation, and git diff --check"
+      ]
+    },
+    {
+      "closing_rust_lines": 10222,
+      "comparison": "live-current in-place source-bound SoraFS reputation-runtime registry with recursive companions and production residual preserved",
+      "external_wrapper_count": 1,
+      "file_count": 3,
+      "gross_deletion": 3788,
+      "id": "sorafs-reputation-runtime-logical-case-registry-v1",
+      "inventory": {
+        "path": "crates/sorafs_node/src/reputation/runtime/reputation_runtime_logical_case_inventory.v1.tsv",
+        "sha256": "55b8abd3e9836843e858be6c79eab002c671d5abc94693169e5cc8a65961ca9b"
+      },
+      "logical_test_count": 70,
+      "net_reduction": 3665,
+      "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+      "opening_rust_lines": 13887,
+      "replacement_rust_lines": 123,
+      "stable_case_count": 69,
+      "validation": [
+        "70/70 opening cases preserve exact attributes, signatures, body tokens, and 767 ordered outcomes",
+        "the publication-construction peer-qualification case remains a byte-identical source-inspected wrapper",
+        "all three recursive sources and 47877 production/non-case residual tokens are authenticated",
+        "scripts/check_sorafs_reputation_runtime_logical_registry.py",
+        "22 mutation tests, rustfmt, macro-shape smoke, Python compilation, and git diff --check"
+      ]
+    }
+  ]
+}

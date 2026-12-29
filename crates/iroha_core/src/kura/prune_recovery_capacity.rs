@@ -51,10 +51,8 @@ impl Kura {
             )?;
         }
         if directory.exists() {
-            for entry in
-                std::fs::read_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?
-            {
-                let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            for entry in std::fs::read_dir(&directory).map_err(io_error_at(&directory))? {
+                let entry = entry.map_err(io_error_at(&directory))?;
                 let path = entry.path();
                 let Some(height) = path
                     .file_name()
@@ -66,9 +64,7 @@ impl Kura {
                     continue;
                 };
                 if height > target_height {
-                    let file_type = entry
-                        .file_type()
-                        .map_err(|err| Error::IO(err, path.clone()))?;
+                    let file_type = entry.file_type().map_err(io_error_at(&path))?;
                     if !file_type.is_file() && !file_type.is_symlink() {
                         return Err(Error::PruneIntentConflict(format!(
                             "pipeline JSON suffix entry {} is not removable as a file",
@@ -117,10 +113,8 @@ impl Kura {
             )?;
         }
         if directory.exists() {
-            for entry in
-                std::fs::read_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?
-            {
-                let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            for entry in std::fs::read_dir(&directory).map_err(io_error_at(&directory))? {
+                let entry = entry.map_err(io_error_at(&directory))?;
                 let path = entry.path();
                 let future_json = path
                     .file_name()

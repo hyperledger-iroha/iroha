@@ -1,75 +1,8 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 
-#[test]
-fn xor_quantity_ratio_is_exact_checked_and_rounds_at_nano_boundaries() {
-    let zero = Quantity::zero();
-    let one_nano = xor_quantity_nanos(1);
-    let two_nanos = xor_quantity_nanos(2);
+core_sorafs_logical_case!(#[test] sync core_sorafs_case_0160, "xor_quantity_ratio_is_exact_checked_and_rounds_at_nano_boundaries", "core_ratio_and_repair_tests.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5516ecedaf061e097d55c033462e66c6f9ae4b83af97e3a0a6a48d244c3a2785", "68e4688dcd9aa05f0448fdbfe593e0626d369128612d8c91cb118d41c636e689", 9 => { let zero = Quantity::zero(); let one_nano = xor_quantity_nanos(1); let two_nanos = xor_quantity_nanos(2); assert_eq!( round_xor_quantity_ratio(&xor_quantity_nanos(8), 5_000, 10_000) .expect("bounded exact ratio"), xor_quantity_nanos(4) ); assert_eq!( round_xor_quantity_ratio(&one_nano, 1, 2).expect("half nano rounds away from zero"), one_nano ); assert_eq!( round_xor_quantity_ratio(&two_nanos, 1, 3) .expect("sub-nano result rounds to the XOR scale"), xor_quantity_nanos(1) ); assert_eq!( round_xor_quantity_ratio(&xor_quantity_nanos(1), 1, 3) .expect("sub-half-nano result rounds to zero"), zero ); assert_eq!( round_xor_quantity_ratio(&Quantity::zero(), u128::MAX, 1) .expect("zero remains zero for any bounded multiplier"), Quantity::zero() ); let fractional: Quantity = "1.234567891" .parse() .expect("canonical fractional Quantity"); assert_eq!( round_xor_quantity_ratio(&fractional, 1, 2).expect("bounded fractional ratio"), "0.617283946" .parse::<Quantity>() .expect("canonical rounded Quantity") ); assert_eq!( round_xor_quantity_ratio(&xor_quantity_nanos(1), 1, 0), Err(NumericOperationError::DivisionByZero) ); assert_eq!( xor_quantity_nanos(1).checked_sub(&xor_quantity_nanos(2)), Err(NumericOperationError::QuantityUnderflow) ); assert_eq!( round_xor_quantity_ratio(&max_positive_quantity(), 2, 1), Err(NumericOperationError::MantissaOverflow) ); });
 
-    assert_eq!(
-        round_xor_quantity_ratio(&xor_quantity_nanos(8), 5_000, 10_000)
-            .expect("bounded exact ratio"),
-        xor_quantity_nanos(4)
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&one_nano, 1, 2).expect("half nano rounds away from zero"),
-        one_nano
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&two_nanos, 1, 3)
-            .expect("sub-nano result rounds to the XOR scale"),
-        xor_quantity_nanos(1)
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&xor_quantity_nanos(1), 1, 3)
-            .expect("sub-half-nano result rounds to zero"),
-        zero
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&Quantity::zero(), u128::MAX, 1)
-            .expect("zero remains zero for any bounded multiplier"),
-        Quantity::zero()
-    );
-
-    let fractional: Quantity = "1.234567891"
-        .parse()
-        .expect("canonical fractional Quantity");
-    assert_eq!(
-        round_xor_quantity_ratio(&fractional, 1, 2).expect("bounded fractional ratio"),
-        "0.617283946"
-            .parse::<Quantity>()
-            .expect("canonical rounded Quantity")
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&xor_quantity_nanos(1), 1, 0),
-        Err(NumericOperationError::DivisionByZero)
-    );
-    assert_eq!(
-        xor_quantity_nanos(1).checked_sub(&xor_quantity_nanos(2)),
-        Err(NumericOperationError::QuantityUnderflow)
-    );
-    assert_eq!(
-        round_xor_quantity_ratio(&max_positive_quantity(), 2, 1),
-        Err(NumericOperationError::MantissaOverflow)
-    );
-}
-
-#[test]
-fn integer_ratio_helper_rejects_invalid_or_overflowing_economic_inputs() {
-    assert_eq!(checked_mul_div_round_u128(5, 1, 2), Ok(3));
-    assert_eq!(
-        checked_mul_div_round_u128(1, 1, 0),
-        Err(PricingComputationError::DivisionByZero(
-            "u128 multiply/divide"
-        ))
-    );
-    assert_eq!(
-        checked_mul_div_round_u128(u128::MAX, 2, 1),
-        Err(PricingComputationError::ArithmeticOverflow(
-            "u128 multiply/divide"
-        ))
-    );
-}
+core_sorafs_logical_case!(#[test] sync core_sorafs_case_0161, "integer_ratio_helper_rejects_invalid_or_overflowing_economic_inputs", "core_ratio_and_repair_tests.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "020bff37574e7cb71e1cdf7391947f71b6bbd0cbb68e0cc6c6666deedd3a0b20", "d4b7f33d85fd19ae59e1eb3d54fa8ade51868f9277719cf2d25e425a2cf7c822", 3 => { assert_eq!(checked_mul_div_round_u128(5, 1, 2), Ok(3)); assert_eq!( checked_mul_div_round_u128(1, 1, 0), Err(PricingComputationError::DivisionByZero( "u128 multiply/divide" )) ); assert_eq!( checked_mul_div_round_u128(u128::MAX, 2, 1), Err(PricingComputationError::ArithmeticOverflow( "u128 multiply/divide" )) ); });
 
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {

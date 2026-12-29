@@ -5,6 +5,19 @@
 //! executable blobs, prover packages, and deployment logs are deliberately not
 //! consensus state.
 
+#[cfg(test)]
+macro_rules! sccp_registry_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
@@ -3167,20 +3180,9 @@ mod tests {
         let second_route = route(2, SccpRouteActivationV1::Staged);
         let asset = first_route.settlement.asset_definition_id.clone();
         let first = sccp_route_escrow_account_id_v1(&network_id(0x31), &first_route.key(), &asset);
-        assert_eq!(
-            first,
-            sccp_route_escrow_account_id_v1(&network_id(0x31), &first_route.key(), &asset)
-        );
-        assert_ne!(
-            first,
-            sccp_route_escrow_account_id_v1(&network_id(0x32), &first_route.key(), &asset),
-            "the same display route on another genesis lineage needs distinct escrow"
-        );
-        assert_ne!(
-            first,
-            sccp_route_escrow_account_id_v1(&network_id(0x31), &second_route.key(), &asset),
-            "immutable route revisions must not share custody"
-        );
+        sccp_registry_exact_check!(eq => first, sccp_route_escrow_account_id_v1(&network_id(0x31), &first_route.key(), &asset));
+        sccp_registry_exact_check!(ne => first, sccp_route_escrow_account_id_v1(&network_id(0x32), &first_route.key(), &asset), "the same display route on another genesis lineage needs distinct escrow");
+        sccp_registry_exact_check!(ne => first, sccp_route_escrow_account_id_v1(&network_id(0x31), &second_route.key(), &asset), "immutable route revisions must not share custody");
     }
 
     fn retarget_evm_route_source(
@@ -3266,16 +3268,8 @@ mod tests {
     #[test]
     fn solidity_verifying_key_hash_vector_is_exact() {
         let key = verifying_key();
-        assert_eq!(
-            canonical_sccp_groth16_bn254_verifying_key_bytes_v1(key)
-                .expect("canonical key")
-                .len(),
-            38 * 32
-        );
-        assert_eq!(
-            sccp_groth16_bn254_verifying_key_hash_v1(key).expect("canonical key hash"),
-            hex32("6923e63427820ab42cc16c3c2bc0eb4097577919bb3911ea50cbb4f20cebfddb")
-        );
+        sccp_registry_exact_check!(eq => canonical_sccp_groth16_bn254_verifying_key_bytes_v1(key) .expect("canonical key") .len(), 38 * 32);
+        sccp_registry_exact_check!(eq => sccp_groth16_bn254_verifying_key_hash_v1(key).expect("canonical key hash"), hex32("6923e63427820ab42cc16c3c2bc0eb4097577919bb3911ea50cbb4f20cebfddb"));
     }
 
     #[test]
@@ -3292,18 +3286,11 @@ mod tests {
 
         let mut expected_solana_network = vec![0x01, 0x0d, 0x03, 0x00, 0x00, 0x00];
         expected_solana_network.extend_from_slice(&SCCP_SOLANA_TESTNET_GENESIS_HASH_V1);
-        assert_eq!(
-            canonical_sccp_network_bytes_v1(SccpNetworkV1::SolanaTestnet),
-            expected_solana_network,
-            "Solana network identity must contain the raw genesis bytes, never Base58 text"
-        );
+        sccp_registry_exact_check!(eq => canonical_sccp_network_bytes_v1(SccpNetworkV1::SolanaTestnet), expected_solana_network, "Solana network identity must contain the raw genesis bytes, never Base58 text");
 
         // Tags 0 and 6..=9 are permanently reserved. This exact byte vector is
         // consumed by SccpExactTransferCodec.tronNetwork in deployed contracts.
-        assert_eq!(
-            canonical_sccp_network_bytes_v1(SccpNetworkV1::TronNile),
-            vec![0x01, 0x0b, 0x05, 0x00, 0x00, 0x00, 0xdc, 0x90, 0x86, 0xcd]
-        );
+        sccp_registry_exact_check!(eq => canonical_sccp_network_bytes_v1(SccpNetworkV1::TronNile), vec![0x01, 0x0b, 0x05, 0x00, 0x00, 0x00, 0xdc, 0x90, 0x86, 0xcd]);
 
         let inbound_lane = SccpLaneIdV1 {
             source: SccpNetworkV1::TronNile,
@@ -3316,25 +3303,9 @@ mod tests {
         let source_lane_hash = sccp_lane_id_hash_v1(inbound_lane).expect("valid inbound lane");
         let destination_lane_hash =
             sccp_lane_id_hash_v1(outbound_lane).expect("valid outbound lane");
-        assert_eq!(
-            source_lane_hash,
-            hex32("d49004c91652644a316330b34b7cdda89264fc577096661a5d41dea31d59b95a")
-        );
-        assert_eq!(
-            destination_lane_hash,
-            hex32("7e68f921bbe63831f95498b695850630818a2a09c0215f4722199a38ec5f55f2")
-        );
-        assert_eq!(
-            sccp_exact_tron_xor_route_config_hash_v1(
-                SccpNetworkV1::TronNile,
-                source_lane_hash,
-                destination_lane_hash,
-                &tron_deployment(),
-                7,
-            )
-            .expect("valid exact TRON route"),
-            hex32("d6e06a169ace343b7cd3a3bcd0b1188f7b98ff3abe7def64ca230333babc39c9")
-        );
+        sccp_registry_exact_check!(eq => source_lane_hash, hex32("d49004c91652644a316330b34b7cdda89264fc577096661a5d41dea31d59b95a"));
+        sccp_registry_exact_check!(eq => destination_lane_hash, hex32("7e68f921bbe63831f95498b695850630818a2a09c0215f4722199a38ec5f55f2"));
+        sccp_registry_exact_check!(eq => sccp_exact_tron_xor_route_config_hash_v1( SccpNetworkV1::TronNile, source_lane_hash, destination_lane_hash, &tron_deployment(), 7, ) .expect("valid exact TRON route"), hex32("d6e06a169ace343b7cd3a3bcd0b1188f7b98ff3abe7def64ca230333babc39c9"));
     }
 
     #[test]
@@ -3349,10 +3320,7 @@ mod tests {
         destination
             .validate_for_lane(lane)
             .expect("complete Solana deployment validates");
-        assert_eq!(
-            destination.groth16_verifier_key_hash(),
-            deployment.verifier_key_hash
-        );
+        sccp_registry_exact_check!(eq => destination.groth16_verifier_key_hash(), deployment.verifier_key_hash);
         let native_config = sccp_solana_native_verifier_config_hash_v1(
             lane,
             "taira_sol_xor",
@@ -3362,11 +3330,7 @@ mod tests {
             &deployment,
         )
         .expect("exact native verifier config");
-        assert_eq!(
-            native_config,
-            hex32("81acbcf95363017aabb1cf1edbc0f3f85d3ddb0529666870e653894fee567d98"),
-            "native verifier config must match the independent JavaScript V1 vector"
-        );
+        sccp_registry_exact_check!(eq => native_config, hex32("81acbcf95363017aabb1cf1edbc0f3f85d3ddb0529666870e653894fee567d98"), "native verifier config must match the independent JavaScript V1 vector");
         for excluded in [
             SccpSolanaDestinationDeploymentV1 {
                 route_program_data_address: [0x41; 32],
@@ -3401,19 +3365,7 @@ mod tests {
                 ..deployment
             },
         ] {
-            assert_eq!(
-                sccp_solana_native_verifier_config_hash_v1(
-                    lane,
-                    "taira_sol_xor",
-                    "xor",
-                    1,
-                    [0x31; 32],
-                    &excluded,
-                )
-                .expect("excluded deployment identity remains structurally valid"),
-                native_config,
-                "Loader metadata, material PDA, code hashes, and the output itself must remain outside the one-way config preimage"
-            );
+            sccp_registry_exact_check!(eq => sccp_solana_native_verifier_config_hash_v1( lane, "taira_sol_xor", "xor", 1, [0x31; 32], &excluded, ) .expect("excluded deployment identity remains structurally valid"), native_config, "Loader metadata, material PDA, code hashes, and the output itself must remain outside the one-way config preimage");
         }
         for included in [
             SccpSolanaDestinationDeploymentV1 {
@@ -3433,32 +3385,9 @@ mod tests {
                 ..deployment
             },
         ] {
-            assert_ne!(
-                sccp_solana_native_verifier_config_hash_v1(
-                    lane,
-                    "taira_sol_xor",
-                    "xor",
-                    1,
-                    [0x31; 32],
-                    &included,
-                )
-                .expect("included deployment identity remains structurally valid"),
-                native_config,
-                "every value-moving program/state identity must be config-bound"
-            );
+            sccp_registry_exact_check!(ne => sccp_solana_native_verifier_config_hash_v1( lane, "taira_sol_xor", "xor", 1, [0x31; 32], &included, ) .expect("included deployment identity remains structurally valid"), native_config, "every value-moving program/state identity must be config-bound");
         }
-        assert_eq!(
-            sccp_solana_native_verifier_config_hash_v1(
-                lane,
-                "taira_sol_xor",
-                "xor",
-                2,
-                [0x31; 32],
-                &deployment,
-            ),
-            Err(SccpRouteValidationError::InvalidRouteRevision),
-            "the exact first-release Solana executable must reject revision two"
-        );
+        sccp_registry_exact_check!(eq => sccp_solana_native_verifier_config_hash_v1( lane, "taira_sol_xor", "xor", 2, [0x31; 32], &deployment, ), Err(SccpRouteValidationError::InvalidRouteRevision), "the exact first-release Solana executable must reject revision two");
 
         let source = solana_route(SccpRouteActivationV1::Staged)
             .source_identity
@@ -3472,54 +3401,23 @@ mod tests {
         assert_eq!(&source_bytes[..2], &[1, 2]);
         assert_eq!(&source_bytes[2..34], &source_fields.program_id);
         assert_eq!(&source_bytes[34..66], &source_fields.program_data_address);
-        assert_eq!(
-            &source_bytes[66..74],
-            &source_fields.program_data_slot.to_le_bytes()
-        );
+        sccp_registry_exact_check!(eq => &source_bytes[66..74], &source_fields.program_data_slot.to_le_bytes());
         assert_eq!(&source_bytes[74..106], &source_fields.state_account);
-        assert_eq!(
-            source_fields.route_config_hash,
-            hex32("72f9cc2bfa3bb4064777315ef6288e74052849f842fba0c84b4557d939fdc9d1"),
-            "Solana source emitter must pin the same exact route configuration as JavaScript"
-        );
-        assert_eq!(
-            sccp_source_emitter_identity_hash_v1(&source).expect("source emitter hash"),
-            hex32("714bd05afa96ae367e08d4daed9632b208f6c432660f106dd10a8d616d17929c"),
-            "Solana source emitter must match the independent JavaScript V1 vector"
-        );
+        sccp_registry_exact_check!(eq => source_fields.route_config_hash, hex32("72f9cc2bfa3bb4064777315ef6288e74052849f842fba0c84b4557d939fdc9d1"), "Solana source emitter must pin the same exact route configuration as JavaScript");
+        sccp_registry_exact_check!(eq => sccp_source_emitter_identity_hash_v1(&source).expect("source emitter hash"), hex32("714bd05afa96ae367e08d4daed9632b208f6c432660f106dd10a8d616d17929c"), "Solana source emitter must match the independent JavaScript V1 vector");
 
         let encoded = norito::to_bytes(&destination).expect("Solana destination encodes");
-        assert_eq!(
-            norito::decode_from_bytes::<SccpDestinationDeploymentV1>(&encoded)
-                .expect("Solana destination decodes"),
-            destination
-        );
+        sccp_registry_exact_check!(eq => norito::decode_from_bytes::<SccpDestinationDeploymentV1>(&encoded) .expect("Solana destination decodes"), destination);
         let encoded_deployment = norito::to_bytes(&deployment).expect("Solana deployment encodes");
-        assert_eq!(
-            norito::decode_from_bytes::<SccpSolanaDestinationDeploymentV1>(&encoded_deployment)
-                .expect("Solana deployment decodes"),
-            deployment
-        );
+        sccp_registry_exact_check!(eq => norito::decode_from_bytes::<SccpSolanaDestinationDeploymentV1>(&encoded_deployment) .expect("Solana deployment decodes"), deployment);
         let unknown_variant = 3_u32.encode();
-        assert!(
-            SccpDestinationDeploymentV1::decode_all(&mut unknown_variant.as_slice()).is_err(),
-            "unknown destination families must fail before interpreting payload bytes"
-        );
+        sccp_registry_exact_check!(bool => SccpDestinationDeploymentV1::decode_all(&mut unknown_variant.as_slice()).is_err(), "unknown destination families must fail before interpreting payload bytes");
 
         #[cfg(feature = "json")]
         {
             let json = norito::json::to_json(&destination).expect("Solana destination JSON");
-            assert_eq!(
-                norito::json::from_json::<SccpDestinationDeploymentV1>(&json)
-                    .expect("Solana destination JSON decodes"),
-                destination
-            );
-            assert!(
-                norito::json::from_json::<SccpDestinationDeploymentV1>(
-                    &json.replace("\"solana\"", "\"unknown\"")
-                )
-                .is_err()
-            );
+            sccp_registry_exact_check!(eq => norito::json::from_json::<SccpDestinationDeploymentV1>(&json) .expect("Solana destination JSON decodes"), destination);
+            sccp_registry_exact_check!(bool => norito::json::from_json::<SccpDestinationDeploymentV1>( &json.replace("\"solana\"", "\"unknown\"") ) .is_err());
         }
 
         for wrong_lane in [
@@ -3532,23 +3430,11 @@ mod tests {
                 target: SccpNetworkV1::SolanaTestnet,
             },
         ] {
-            assert!(
-                matches!(
-                    destination.validate_for_lane(wrong_lane),
-                    Err(SccpRouteValidationError::DestinationFamilyMismatch
-                        | SccpRouteValidationError::InvalidInboundLane)
-                ),
-                "cross-family/direction lane unexpectedly accepted: {wrong_lane:?}"
-            );
+            sccp_registry_exact_check!(bool => matches!( destination.validate_for_lane(wrong_lane), Err(SccpRouteValidationError::DestinationFamilyMismatch | SccpRouteValidationError::InvalidInboundLane) ), "cross-family/direction lane unexpectedly accepted: {wrong_lane:?}");
         }
 
         let assert_invalid = |hostile: SccpSolanaDestinationDeploymentV1| {
-            assert!(
-                SccpDestinationDeploymentV1::Solana(hostile)
-                    .validate_for_lane(lane)
-                    .is_err(),
-                "hostile deployment unexpectedly validated: {hostile:?}"
-            );
+            sccp_registry_exact_check!(bool => SccpDestinationDeploymentV1::Solana(hostile) .validate_for_lane(lane) .is_err(), "hostile deployment unexpectedly validated: {hostile:?}");
         };
         assert_invalid(SccpSolanaDestinationDeploymentV1 {
             token_mint_address: [0; 32],
@@ -3611,16 +3497,8 @@ mod tests {
                 SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
             )
             .expect("baseline route hash");
-        assert_eq!(
-            baseline_binding,
-            hex32("647aa3dfb00a102f4fbbac9f00c0b5828b4851212df46aaa302d416b43feaa18"),
-            "Solana destination binding must match the independent JavaScript V1 vector"
-        );
-        assert_eq!(
-            baseline_route,
-            hex32("72f9cc2bfa3bb4064777315ef6288e74052849f842fba0c84b4557d939fdc9d1"),
-            "Solana route configuration must match the independent JavaScript V1 vector"
-        );
+        sccp_registry_exact_check!(eq => baseline_binding, hex32("647aa3dfb00a102f4fbbac9f00c0b5828b4851212df46aaa302d416b43feaa18"), "Solana destination binding must match the independent JavaScript V1 vector");
+        sccp_registry_exact_check!(eq => baseline_route, hex32("72f9cc2bfa3bb4064777315ef6288e74052849f842fba0c84b4557d939fdc9d1"), "Solana route configuration must match the independent JavaScript V1 vector");
         let mut swapped_accounts = deployment;
         core::mem::swap(
             &mut swapped_accounts.route_program_data_address,
@@ -3630,26 +3508,8 @@ mod tests {
         swapped_destination
             .validate_for_lane(lane)
             .expect("distinct swapped values remain structurally decodable");
-        assert_ne!(
-            baseline_binding,
-            swapped_destination
-                .destination_binding_hash(lane)
-                .expect("swapped binding"),
-            "ProgramData and state roles must be position-bound"
-        );
-        assert_ne!(
-            baseline_route,
-            swapped_destination
-                .route_configuration_hash(
-                    lane,
-                    "taira_sol_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("swapped route hash"),
-            "approved route hash must reject a ProgramData/state substitution"
-        );
+        sccp_registry_exact_check!(ne => baseline_binding, swapped_destination .destination_binding_hash(lane) .expect("swapped binding"), "ProgramData and state roles must be position-bound");
+        sccp_registry_exact_check!(ne => baseline_route, swapped_destination .route_configuration_hash( lane, "taira_sol_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ) .expect("swapped route hash"), "approved route hash must reject a ProgramData/state substitution");
 
         let mut swapped_hashes = deployment;
         core::mem::swap(
@@ -3657,13 +3517,7 @@ mod tests {
             &mut swapped_hashes.native_verifier_config_hash,
         );
         let swapped_hash_destination = SccpDestinationDeploymentV1::Solana(swapped_hashes);
-        assert_ne!(
-            baseline_binding,
-            swapped_hash_destination
-                .destination_binding_hash(lane)
-                .expect("swapped hash binding"),
-            "code and configuration hashes must be position-bound"
-        );
+        sccp_registry_exact_check!(ne => baseline_binding, swapped_hash_destination .destination_binding_hash(lane) .expect("swapped hash binding"), "code and configuration hashes must be position-bound");
 
         let route = solana_route(SccpRouteActivationV1::Staged);
         let SccpSourceEmitterV1::Solana(source_deployment) = route.source_identity.emitter else {
@@ -3672,10 +3526,7 @@ mod tests {
         let SccpDestinationDeploymentV1::Solana(destination_deployment) = route.destination else {
             unreachable!("fixture uses Solana")
         };
-        assert_ne!(
-            source_deployment.program_id, destination_deployment.route_program_id,
-            "source and destination programs are independently governed roles"
-        );
+        sccp_registry_exact_check!(ne => source_deployment.program_id, destination_deployment.route_program_id, "source and destination programs are independently governed roles");
         route.validate().expect("baseline Solana route");
         let mut stale_native_config = route.clone();
         let SccpDestinationDeploymentV1::Solana(ref mut hostile_deployment) =
@@ -3684,11 +3535,7 @@ mod tests {
             unreachable!("fixture uses Solana")
         };
         hostile_deployment.native_verifier_config_hash = [0x46; 32];
-        assert_eq!(
-            stale_native_config.validate(),
-            Err(SccpRouteValidationError::SolanaNativeVerifierConfigMismatch),
-            "a structurally valid but noncanonical material config must fail before route use"
-        );
+        sccp_registry_exact_check!(eq => stale_native_config.validate(), Err(SccpRouteValidationError::SolanaNativeVerifierConfigMismatch), "a structurally valid but noncanonical material config must fail before route use");
         for (source_role, destination_role) in [
             (0usize, destination_deployment.route_program_id),
             (1, destination_deployment.route_program_data_address),
@@ -3712,19 +3559,11 @@ mod tests {
             } else {
                 SccpRouteValidationError::SourceDestinationMismatch
             };
-            assert_eq!(
-                aliased.validate(),
-                Err(expected_error),
-                "source and destination deployment roles must remain independently governed"
-            );
+            sccp_registry_exact_check!(eq => aliased.validate(), Err(expected_error), "source and destination deployment roles must remain independently governed");
         }
         let baseline_source_hash =
             sccp_source_identity_hash_v1(&route.source_identity).expect("source identity hash");
-        assert_eq!(
-            baseline_source_hash,
-            hex32("8577e67ddc7f0bb8f0058e23449a811dfb04ab0808b696af66cd2d75fa714771"),
-            "Solana source identity must match the independent JavaScript V1 vector"
-        );
+        sccp_registry_exact_check!(eq => baseline_source_hash, hex32("8577e67ddc7f0bb8f0058e23449a811dfb04ab0808b696af66cd2d75fa714771"), "Solana source identity must match the independent JavaScript V1 vector");
         let mut swapped_source = route.clone();
         let SccpSourceEmitterV1::Solana(ref mut emitter) = swapped_source.source_identity.emitter
         else {
@@ -3734,123 +3573,50 @@ mod tests {
             &mut emitter.program_data_address,
             &mut emitter.state_account,
         );
-        assert_ne!(
-            baseline_source_hash,
-            sccp_source_identity_hash_v1(&swapped_source.source_identity)
-                .expect("swapped source identity hash"),
-            "source ProgramData/state substitutions must change the governed identity"
-        );
+        sccp_registry_exact_check!(ne => baseline_source_hash, sccp_source_identity_hash_v1(&swapped_source.source_identity) .expect("swapped source identity hash"), "source ProgramData/state substitutions must change the governed identity");
         let SccpSourceEmitterV1::Solana(ref mut emitter) = swapped_source.source_identity.emitter
         else {
             unreachable!("fixture uses Solana")
         };
         emitter.route_config_hash[0] ^= 1;
-        assert_eq!(
-            swapped_source.validate(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
-        );
+        sccp_registry_exact_check!(eq => swapped_source.validate(), Err(SccpRouteValidationError::SourceDestinationMismatch));
 
-        assert_eq!(
-            destination.route_configuration_hash(
-                lane,
-                "taira_tron_xor",
-                "xor",
-                1,
-                SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-            ),
-            Err(SccpRouteValidationError::ConcreteRouteMismatch)
-        );
-        assert_eq!(
-            solana_route(SccpRouteActivationV1::Bidirectional)
-                .validate_with_anchor(Some(anchor(1))),
-            Err(SccpRouteValidationError::TrustAnchorFamilyMismatch)
-        );
+        sccp_registry_exact_check!(eq => destination.route_configuration_hash( lane, "taira_tron_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ), Err(SccpRouteValidationError::ConcreteRouteMismatch));
+        sccp_registry_exact_check!(eq => solana_route(SccpRouteActivationV1::Bidirectional) .validate_with_anchor(Some(anchor(1))), Err(SccpRouteValidationError::TrustAnchorFamilyMismatch));
     }
 
     #[test]
     fn verifying_key_structure_and_embedded_hash_fail_closed() {
         let mut invalid_version = verifying_key();
         invalid_version.version = 2;
-        assert_eq!(
-            invalid_version.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
+        sccp_registry_exact_check!(eq => invalid_version.validate_structure(), Err(SccpRouteValidationError::InvalidGroth16VerifyingKey));
 
         let mut infinity = verifying_key();
         infinity.alpha1 = SccpBn254G1PointV1 {
             x: [0; 32],
             y: [0; 32],
         };
-        assert_eq!(
-            infinity.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
+        sccp_registry_exact_check!(eq => infinity.validate_structure(), Err(SccpRouteValidationError::InvalidGroth16VerifyingKey));
 
         let mut out_of_field = verifying_key();
         out_of_field.alpha1.x = BN254_BASE_FIELD_MODULUS_BE;
-        assert_eq!(
-            out_of_field.validate_structure(),
-            Err(SccpRouteValidationError::InvalidGroth16VerifyingKey)
-        );
+        sccp_registry_exact_check!(eq => out_of_field.validate_structure(), Err(SccpRouteValidationError::InvalidGroth16VerifyingKey));
 
         let mut mismatch = route(1, SccpRouteActivationV1::Staged);
         let SccpDestinationDeploymentV1::Evm(deployment) = &mut mismatch.destination else {
             unreachable!("fixture uses EVM")
         };
         deployment.verifier_key_hash[0] ^= 1;
-        assert_eq!(
-            mismatch.validate(),
-            Err(SccpRouteValidationError::Groth16VerifyingKeyHashMismatch)
-        );
+        sccp_registry_exact_check!(eq => mismatch.validate(), Err(SccpRouteValidationError::Groth16VerifyingKeyHashMismatch));
     }
 
     #[test]
     fn route_revision_is_explicit_in_config_and_source_identity() {
         let first = route(1, SccpRouteActivationV1::Staged);
         let second = route(2, SccpRouteActivationV1::Staged);
-        assert_eq!(
-            first
-                .route_configuration_hash()
-                .expect("governed route hash"),
-            first
-                .destination
-                .route_configuration_hash(
-                    first.lane_id,
-                    &first.route_id,
-                    &first.asset_key,
-                    first.revision,
-                    first.settlement.payload_amount_scale,
-                )
-                .expect("destination contract route config")
-        );
-        assert_ne!(
-            first.route_configuration_hash().expect("revision one hash"),
-            second
-                .route_configuration_hash()
-                .expect("revision two hash")
-        );
-        assert_ne!(
-            first
-                .destination
-                .route_configuration_hash(
-                    first.lane_id,
-                    &first.route_id,
-                    &first.asset_key,
-                    1,
-                    first.settlement.payload_amount_scale,
-                )
-                .expect("revision one route config"),
-            first
-                .destination
-                .route_configuration_hash(
-                    first.lane_id,
-                    &first.route_id,
-                    &first.asset_key,
-                    2,
-                    first.settlement.payload_amount_scale,
-                )
-                .expect("revision two route config")
-        );
+        sccp_registry_exact_check!(eq => first .route_configuration_hash() .expect("governed route hash"), first .destination .route_configuration_hash( first.lane_id, &first.route_id, &first.asset_key, first.revision, first.settlement.payload_amount_scale, ) .expect("destination contract route config"));
+        sccp_registry_exact_check!(ne => first.route_configuration_hash().expect("revision one hash"), second .route_configuration_hash() .expect("revision two hash"));
+        sccp_registry_exact_check!(ne => first .destination .route_configuration_hash( first.lane_id, &first.route_id, &first.asset_key, 1, first.settlement.payload_amount_scale, ) .expect("revision one route config"), first .destination .route_configuration_hash( first.lane_id, &first.route_id, &first.asset_key, 2, first.settlement.payload_amount_scale, ) .expect("revision two route config"));
         assert!(first.validate().is_ok());
         assert!(second.validate().is_ok());
 
@@ -3860,32 +3626,18 @@ mod tests {
         };
         emitter.runtime_code_hash[0] ^= 1;
         invalid_source.source_identity.emitter = SccpSourceEmitterV1::Evm(emitter);
-        assert_eq!(
-            invalid_source.route_configuration_hash(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
-        );
+        sccp_registry_exact_check!(eq => invalid_source.route_configuration_hash(), Err(SccpRouteValidationError::SourceDestinationMismatch));
     }
 
     #[test]
     fn optional_anchor_and_draining_lifecycle_preserve_redemption() {
-        assert!(
-            registry(vec![route(1, SccpRouteActivationV1::Staged)], None)
-                .validate()
-                .is_ok()
-        );
-        assert_eq!(
-            registry(vec![route(1, SccpRouteActivationV1::Bidirectional)], None).validate(),
-            Err(SccpRouteValidationError::UnsupportedInboundActivation)
-        );
+        sccp_registry_exact_check!(bool => registry(vec![route(1, SccpRouteActivationV1::Staged)], None) .validate() .is_ok());
+        sccp_registry_exact_check!(eq => registry(vec![route(1, SccpRouteActivationV1::Bidirectional)], None).validate(), Err(SccpRouteValidationError::UnsupportedInboundActivation));
         let draining = route(1, SccpRouteActivationV1::InboundOnly);
         let live = route(2, SccpRouteActivationV1::Bidirectional);
         assert!(draining.activation.allows_inbound());
         assert!(!draining.activation.allows_outbound());
-        assert!(
-            registry(vec![draining, live], Some(anchor(100)))
-                .validate()
-                .is_ok()
-        );
+        sccp_registry_exact_check!(bool => registry(vec![draining, live], Some(anchor(100))) .validate() .is_ok());
     }
 
     #[test]
@@ -3908,15 +3660,8 @@ mod tests {
             let route = retarget_evm_route_source(route(1, activation), staging_lane.source);
             assert!(!route.source_identity.has_production_source());
             assert!(!route.source_identity.has_governance_activatable_source());
-            assert_eq!(
-                route.validate_with_anchor(Some(native_anchor)),
-                Err(SccpRouteValidationError::UnsupportedInboundActivation),
-                "existing staging profiles must preserve their fail-closed activation policy"
-            );
-            assert_eq!(
-                registry_for_lane(staging_lane, vec![route], Some(native_anchor)).validate(),
-                Err(SccpRouteValidationError::UnsupportedInboundActivation)
-            );
+            sccp_registry_exact_check!(eq => route.validate_with_anchor(Some(native_anchor)), Err(SccpRouteValidationError::UnsupportedInboundActivation), "existing staging profiles must preserve their fail-closed activation policy");
+            sccp_registry_exact_check!(eq => registry_for_lane(staging_lane, vec![route], Some(native_anchor)).validate(), Err(SccpRouteValidationError::UnsupportedInboundActivation));
         }
 
         let solana = solana_route(SccpRouteActivationV1::Bidirectional);
@@ -3945,25 +3690,13 @@ mod tests {
         governed.validate().expect("append-only anchor history");
         let lane = &governed.lanes[0];
         assert_eq!(lane.current_native_trust_anchor(), Some(second));
-        assert_eq!(
-            lane.native_trust_anchor_by_hash(first.anchor_hash),
-            Some(first)
-        );
-        assert_eq!(
-            lane.native_trust_anchor_interval(first.anchor_hash),
-            Some((first, Some(second.checkpoint_height)))
-        );
-        assert_eq!(
-            lane.native_trust_anchor_interval(second.anchor_hash),
-            Some((second, None))
-        );
+        sccp_registry_exact_check!(eq => lane.native_trust_anchor_by_hash(first.anchor_hash), Some(first));
+        sccp_registry_exact_check!(eq => lane.native_trust_anchor_interval(first.anchor_hash), Some((first, Some(second.checkpoint_height))));
+        sccp_registry_exact_check!(eq => lane.native_trust_anchor_interval(second.anchor_hash), Some((second, None)));
 
         let mut stale_pointer = governed.clone();
         stale_pointer.lanes[0].current_native_trust_anchor_hash = Some(first.anchor_hash);
-        assert_eq!(
-            stale_pointer.validate(),
-            Err(SccpRouteValidationError::InvalidCurrentTrustAnchor)
-        );
+        sccp_registry_exact_check!(eq => stale_pointer.validate(), Err(SccpRouteValidationError::InvalidCurrentTrustAnchor));
 
         let mut duplicate_hash = governed.clone();
         duplicate_hash.lanes[0]
@@ -3974,10 +3707,7 @@ mod tests {
                 ..first
             });
         duplicate_hash.lanes[0].current_native_trust_anchor_hash = Some(first.anchor_hash);
-        assert_eq!(
-            duplicate_hash.validate(),
-            Err(SccpRouteValidationError::InvalidTrustAnchorHistory)
-        );
+        sccp_registry_exact_check!(eq => duplicate_hash.validate(), Err(SccpRouteValidationError::InvalidTrustAnchorHistory));
 
         let mut rollback = governed;
         rollback.lanes[0]
@@ -3988,10 +3718,7 @@ mod tests {
                 ..first
             });
         rollback.lanes[0].current_native_trust_anchor_hash = Some([0x93; 32]);
-        assert_eq!(
-            rollback.validate(),
-            Err(SccpRouteValidationError::InvalidTrustAnchorHistory)
-        );
+        sccp_registry_exact_check!(eq => rollback.validate(), Err(SccpRouteValidationError::InvalidTrustAnchorHistory));
     }
 
     #[test]
@@ -4040,10 +3767,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            registry(live_routes, Some(anchor(100))).validate(),
-            Err(SccpRouteValidationError::InvalidLaneLiveRouteCount)
-        );
+        sccp_registry_exact_check!(eq => registry(live_routes, Some(anchor(100))).validate(), Err(SccpRouteValidationError::InvalidLaneLiveRouteCount));
     }
 
     #[test]
@@ -4079,10 +3803,7 @@ mod tests {
                 .expect("retained route overflow fixture fits u32"),
             SccpRouteActivationV1::Staged,
         ));
-        assert_eq!(
-            excess_routes.validate(),
-            Err(SccpRouteValidationError::TooManyRetainedRoutes)
-        );
+        sccp_registry_exact_check!(eq => excess_routes.validate(), Err(SccpRouteValidationError::TooManyRetainedRoutes));
 
         let retained_anchor = |height: usize| {
             let height = u64::try_from(height).expect("retained anchor bound fits u64");
@@ -4120,30 +3841,15 @@ mod tests {
             .native_trust_anchors
             .push(excess_anchor);
         excess_anchors.lanes[0].current_native_trust_anchor_hash = Some(excess_anchor.anchor_hash);
-        assert_eq!(
-            excess_anchors.validate(),
-            Err(SccpRouteValidationError::TooManyRetainedTrustAnchors)
-        );
+        sccp_registry_exact_check!(eq => excess_anchors.validate(), Err(SccpRouteValidationError::TooManyRetainedTrustAnchors));
 
         let maximum_route = route(1, SccpRouteActivationV1::Retired);
         maximum_route
             .validate()
             .expect("fixed-shape V1 route remains valid");
-        assert!(
-            maximum_route.encode().len() <= 4_096,
-            "retained-route envelope exceeded the cap-sizing assumption"
-        );
-        assert!(
-            retained_anchor(1).encode().len() <= 64,
-            "retained-anchor envelope exceeded the cap-sizing assumption"
-        );
-        assert_eq!(
-            SCCP_V1_MAX_GOVERNED_LANES
-                * (SCCP_V1_MAX_RETAINED_ROUTES_PER_LANE * 4_096
-                    + SCCP_V1_MAX_RETAINED_NATIVE_TRUST_ANCHORS_PER_LANE * 64),
-            8 * 1024 * 1024,
-            "conservative retained-entry envelope must remain eight MiB"
-        );
+        sccp_registry_exact_check!(bool => maximum_route.encode().len() <= 4_096, "retained-route envelope exceeded the cap-sizing assumption");
+        sccp_registry_exact_check!(bool => retained_anchor(1).encode().len() <= 64, "retained-anchor envelope exceeded the cap-sizing assumption");
+        sccp_registry_exact_check!(eq => SCCP_V1_MAX_GOVERNED_LANES * (SCCP_V1_MAX_RETAINED_ROUTES_PER_LANE * 4_096 + SCCP_V1_MAX_RETAINED_NATIVE_TRUST_ANCHORS_PER_LANE * 64), 8 * 1024 * 1024, "conservative retained-entry envelope must remain eight MiB");
     }
 
     #[test]
@@ -4166,11 +3872,7 @@ mod tests {
         ] {
             let mut live = route(1, SccpRouteActivationV1::Staged);
             live.inbound_finality_cutoff = Some(cutoff);
-            assert_eq!(
-                live.validate(),
-                Err(SccpRouteValidationError::InvalidInboundFinalityCutoff),
-                "nonterminal route carried cutoff {cutoff:?}"
-            );
+            sccp_registry_exact_check!(eq => live.validate(), Err(SccpRouteValidationError::InvalidInboundFinalityCutoff), "nonterminal route carried cutoff {cutoff:?}");
         }
         let mut governed = registry(vec![route(1, SccpRouteActivationV1::Retired)], Some(first));
         governed.lanes[0].native_trust_anchors.push(second);
@@ -4208,34 +3910,14 @@ mod tests {
         ] {
             let mut hostile = governed.clone();
             hostile.lanes[0].routes[0].inbound_finality_cutoff = cutoff;
-            assert_eq!(
-                hostile.validate(),
-                Err(SccpRouteValidationError::InvalidInboundFinalityCutoff)
-            );
+            sccp_registry_exact_check!(eq => hostile.validate(), Err(SccpRouteValidationError::InvalidInboundFinalityCutoff));
         }
     }
 
     #[test]
     fn multiple_outbound_revisions_and_revision_gaps_are_rejected() {
-        assert_eq!(
-            registry(
-                vec![
-                    route(1, SccpRouteActivationV1::Bidirectional),
-                    route(2, SccpRouteActivationV1::Bidirectional),
-                ],
-                Some(anchor(100)),
-            )
-            .validate(),
-            Err(SccpRouteValidationError::MultipleEnabledRevisions)
-        );
-        assert_eq!(
-            registry(
-                vec![route(2, SccpRouteActivationV1::Staged)],
-                Some(anchor(100))
-            )
-            .validate(),
-            Err(SccpRouteValidationError::InvalidRouteRevision)
-        );
+        sccp_registry_exact_check!(eq => registry( vec![ route(1, SccpRouteActivationV1::Bidirectional), route(2, SccpRouteActivationV1::Bidirectional), ], Some(anchor(100)), ) .validate(), Err(SccpRouteValidationError::MultipleEnabledRevisions));
+        sccp_registry_exact_check!(eq => registry( vec![route(2, SccpRouteActivationV1::Staged)], Some(anchor(100)) ) .validate(), Err(SccpRouteValidationError::InvalidRouteRevision));
     }
 
     #[test]
@@ -4254,27 +3936,18 @@ mod tests {
     fn settlement_asset_scale_and_canonical_keys_are_exact() {
         let mut wrong_scale = route(1, SccpRouteActivationV1::Staged);
         wrong_scale.settlement.payload_amount_scale = 8;
-        assert_eq!(
-            wrong_scale.validate(),
-            Err(SccpRouteValidationError::InvalidSettlementScale)
-        );
+        sccp_registry_exact_check!(eq => wrong_scale.validate(), Err(SccpRouteValidationError::InvalidSettlementScale));
 
         let mut wrong_asset = route(1, SccpRouteActivationV1::Staged);
         wrong_asset.settlement.asset_definition_id = AssetDefinitionId::derive_from_components(
             crate::domain::DomainId::try_new("wrong", "universal").expect("valid domain"),
             "xor".parse().expect("valid name"),
         );
-        assert_eq!(
-            wrong_asset.validate(),
-            Err(SccpRouteValidationError::SettlementAssetMismatch)
-        );
+        sccp_registry_exact_check!(eq => wrong_asset.validate(), Err(SccpRouteValidationError::SettlementAssetMismatch));
 
         let mut uppercase = route(1, SccpRouteActivationV1::Staged);
         uppercase.asset_key = "XOR".to_owned();
-        assert!(matches!(
-            uppercase.validate(),
-            Err(SccpRouteValidationError::NonCanonicalKey("asset_key"))
-        ));
+        sccp_registry_exact_check!(bool => matches!( uppercase.validate(), Err(SccpRouteValidationError::NonCanonicalKey("asset_key")) ));
     }
 
     #[test]
@@ -4284,10 +3957,7 @@ mod tests {
             unreachable!("fixture uses EVM")
         };
         emitter.address[0] ^= 1;
-        assert_eq!(
-            source_drift.validate(),
-            Err(SccpRouteValidationError::SourceDestinationMismatch)
-        );
+        sccp_registry_exact_check!(eq => source_drift.validate(), Err(SccpRouteValidationError::SourceDestinationMismatch));
 
         let mut alias = route(1, SccpRouteActivationV1::Staged);
         let SccpDestinationDeploymentV1::Evm(deployment) = &mut alias.destination else {
@@ -4308,32 +3978,17 @@ mod tests {
             .expect("fresh revision-4 checkpoint policy");
         let profile_hash = policy.semantic_profile_hash().expect("profile hash");
         let anchor_hash = policy.sora_finality_anchor_hash().expect("anchor hash");
-        assert_eq!(
-            sccp_groth16_bn254_public_signal_schema_hash_v1(),
-            hex32("7567439f41173d6745a3d51923cb70371acc7d66f23cefb4100d6d5d7a432cbb")
-        );
-        assert_eq!(
-            sccp_sora_taira_chain_id_hash_v1(),
-            hex32("cf1cfc0f57b0bfa4c21882a9870317a1f4812f86533897095e3944be34c5bba7")
-        );
-        assert_eq!(
-            profile_hash,
-            hex32("ce5a1e17aca3cafe47a403fd66479f0a36339eb56092dafa67c8d97bdeeb60ef")
-        );
-        assert_eq!(
-            anchor_hash,
-            hex32("94be7710f3064ff4936d24f51355ca037bf53e653b7712abcd798ba47be20727")
-        );
+        sccp_registry_exact_check!(eq => sccp_groth16_bn254_public_signal_schema_hash_v1(), hex32("7567439f41173d6745a3d51923cb70371acc7d66f23cefb4100d6d5d7a432cbb"));
+        sccp_registry_exact_check!(eq => sccp_sora_taira_chain_id_hash_v1(), hex32("cf1cfc0f57b0bfa4c21882a9870317a1f4812f86533897095e3944be34c5bba7"));
+        sccp_registry_exact_check!(eq => profile_hash, hex32("ce5a1e17aca3cafe47a403fd66479f0a36339eb56092dafa67c8d97bdeeb60ef"));
+        sccp_registry_exact_check!(eq => anchor_hash, hex32("94be7710f3064ff4936d24f51355ca037bf53e653b7712abcd798ba47be20727"));
         assert_ne!(profile_hash, [0; 32]);
         assert_ne!(anchor_hash, [0; 32]);
         assert_ne!(profile_hash, anchor_hash);
 
         let mut invalid = policy;
         invalid.version = 0;
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidOutboundProofPolicy)
-        );
+        sccp_registry_exact_check!(eq => invalid.validate(), Err(SccpRouteValidationError::InvalidOutboundProofPolicy));
 
         let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
             policy.semantic_profile;
@@ -4341,10 +3996,7 @@ mod tests {
         invalid = policy;
         invalid.semantic_profile =
             SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
+        sccp_registry_exact_check!(eq => invalid.validate(), Err(SccpRouteValidationError::InvalidSemanticProofProfile));
 
         let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
             policy.semantic_profile;
@@ -4352,10 +4004,7 @@ mod tests {
         invalid = policy;
         invalid.semantic_profile =
             SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
+        sccp_registry_exact_check!(eq => invalid.validate(), Err(SccpRouteValidationError::InvalidSemanticProofProfile));
 
         let SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(mut circuit) =
             policy.semantic_profile;
@@ -4363,10 +4012,7 @@ mod tests {
         invalid = policy;
         invalid.semantic_profile =
             SccpSemanticProofProfileV1::SoraTairaFinalityInclusionGroth16Bn254(circuit);
-        assert_eq!(
-            invalid.validate(),
-            Err(SccpRouteValidationError::InvalidSemanticProofProfile)
-        );
+        sccp_registry_exact_check!(eq => invalid.validate(), Err(SccpRouteValidationError::InvalidSemanticProofProfile));
 
         let anchor_mutations: [fn(&mut SccpSoraFinalityAnchorV1); 10] = [
             |anchor: &mut SccpSoraFinalityAnchorV1| anchor.version = 0,
@@ -4393,10 +4039,7 @@ mod tests {
         for mutate in anchor_mutations {
             invalid = policy;
             mutate(&mut invalid.sora_finality_anchor);
-            assert_eq!(
-                invalid.validate(),
-                Err(SccpRouteValidationError::InvalidSoraFinalityAnchor)
-            );
+            sccp_registry_exact_check!(eq => invalid.validate(), Err(SccpRouteValidationError::InvalidSoraFinalityAnchor));
         }
     }
 
@@ -4407,10 +4050,7 @@ mod tests {
         let decoded_evm = norito::decode_from_bytes::<SccpEvmDestinationDeploymentV1>(&evm_bytes)
             .expect("canonical EVM deployment decodes");
         assert_eq!(decoded_evm, evm);
-        assert_eq!(
-            norito::to_bytes(&decoded_evm).expect("decoded EVM deployment re-encodes"),
-            evm_bytes
-        );
+        sccp_registry_exact_check!(eq => norito::to_bytes(&decoded_evm).expect("decoded EVM deployment re-encodes"), evm_bytes);
         decoded_evm
             .outbound_proof_policy
             .validate()
@@ -4422,10 +4062,7 @@ mod tests {
             norito::decode_from_bytes::<SccpTronDestinationDeploymentV1>(&tron_bytes)
                 .expect("canonical TRON deployment decodes");
         assert_eq!(decoded_tron, tron);
-        assert_eq!(
-            norito::to_bytes(&decoded_tron).expect("decoded TRON deployment re-encodes"),
-            tron_bytes
-        );
+        sccp_registry_exact_check!(eq => norito::to_bytes(&decoded_tron).expect("decoded TRON deployment re-encodes"), tron_bytes);
         decoded_tron
             .outbound_proof_policy
             .validate()
@@ -4476,10 +4113,7 @@ mod tests {
         evm_bytes[6..22].copy_from_slice(
             &<SccpEvmDestinationDeploymentV1 as norito::NoritoSerialize>::schema_hash(),
         );
-        assert!(
-            norito::decode_from_bytes::<SccpEvmDestinationDeploymentV1>(&evm_bytes).is_err(),
-            "policy-less EVM deployment must not decode as the canonical V1 shape"
-        );
+        sccp_registry_exact_check!(bool => norito::decode_from_bytes::<SccpEvmDestinationDeploymentV1>(&evm_bytes).is_err(), "policy-less EVM deployment must not decode as the canonical V1 shape");
 
         let tron = tron_deployment();
         let mut tron_bytes = norito::to_bytes(&PolicylessTronDestinationDeploymentV1 {
@@ -4497,10 +4131,7 @@ mod tests {
         tron_bytes[6..22].copy_from_slice(
             &<SccpTronDestinationDeploymentV1 as norito::NoritoSerialize>::schema_hash(),
         );
-        assert!(
-            norito::decode_from_bytes::<SccpTronDestinationDeploymentV1>(&tron_bytes).is_err(),
-            "policy-less TRON deployment must not decode as the canonical V1 shape"
-        );
+        sccp_registry_exact_check!(bool => norito::decode_from_bytes::<SccpTronDestinationDeploymentV1>(&tron_bytes).is_err(), "policy-less TRON deployment must not decode as the canonical V1 shape");
     }
 
     #[cfg(feature = "json")]
@@ -4556,10 +4187,7 @@ mod tests {
             };
             vk_ref.remove(missing);
             let json = norito::json::to_json(&hostile).expect("serialize hostile route");
-            assert!(
-                norito::json::from_json::<SccpGovernedRouteV1>(&json).is_err(),
-                "missing governed verification-key {missing} must reject"
-            );
+            sccp_registry_exact_check!(bool => norito::json::from_json::<SccpGovernedRouteV1>(&json).is_err(), "missing governed verification-key {missing} must reject");
         }
 
         let exact = &route.sora_outbound_execution_policy.vk_ref;
@@ -4570,11 +4198,7 @@ mod tests {
 
         let mut zero_version = route.clone();
         zero_version.sora_outbound_execution_policy.vk_ref.version = 0;
-        assert_eq!(
-            zero_version.validate(),
-            Err(SccpRouteValidationError::InvalidSoraOutboundExecutionPolicy),
-            "governance must not pin the unversioned registry sentinel"
-        );
+        sccp_registry_exact_check!(eq => zero_version.validate(), Err(SccpRouteValidationError::InvalidSoraOutboundExecutionPolicy), "governance must not pin the unversioned registry sentinel");
     }
 
     #[test]
@@ -4604,23 +4228,8 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed profile remains valid");
-        assert_ne!(
-            baseline_binding,
-            sccp_evm_destination_binding_hash_v1(lane().source, &changed_profile)
-                .expect("changed binding")
-        );
-        assert_ne!(
-            baseline_route,
-            SccpDestinationDeploymentV1::Evm(changed_profile)
-                .route_configuration_hash(
-                    lane(),
-                    "taira_eth_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed route hash")
-        );
+        sccp_registry_exact_check!(ne => baseline_binding, sccp_evm_destination_binding_hash_v1(lane().source, &changed_profile) .expect("changed binding"));
+        sccp_registry_exact_check!(ne => baseline_route, SccpDestinationDeploymentV1::Evm(changed_profile) .route_configuration_hash( lane(), "taira_eth_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ) .expect("changed route hash"));
 
         let mut changed_anchor = baseline;
         changed_anchor
@@ -4631,23 +4240,8 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed anchor remains valid");
-        assert_ne!(
-            baseline_binding,
-            sccp_evm_destination_binding_hash_v1(lane().source, &changed_anchor)
-                .expect("changed anchor binding")
-        );
-        assert_ne!(
-            baseline_route,
-            SccpDestinationDeploymentV1::Evm(changed_anchor)
-                .route_configuration_hash(
-                    lane(),
-                    "taira_eth_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed anchor route hash")
-        );
+        sccp_registry_exact_check!(ne => baseline_binding, sccp_evm_destination_binding_hash_v1(lane().source, &changed_anchor) .expect("changed anchor binding"));
+        sccp_registry_exact_check!(ne => baseline_route, SccpDestinationDeploymentV1::Evm(changed_anchor) .route_configuration_hash( lane(), "taira_eth_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ) .expect("changed anchor route hash"));
 
         let tron_lane = SccpLaneIdV1 {
             source: SccpNetworkV1::TronMainnet,
@@ -4675,23 +4269,8 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed TRON profile remains valid");
-        assert_ne!(
-            baseline_tron_binding,
-            sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_profile)
-                .expect("changed TRON binding")
-        );
-        assert_ne!(
-            baseline_tron_route,
-            SccpDestinationDeploymentV1::Tron(changed_tron_profile)
-                .route_configuration_hash(
-                    tron_lane,
-                    "taira_tron_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed TRON route hash")
-        );
+        sccp_registry_exact_check!(ne => baseline_tron_binding, sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_profile) .expect("changed TRON binding"));
+        sccp_registry_exact_check!(ne => baseline_tron_route, SccpDestinationDeploymentV1::Tron(changed_tron_profile) .route_configuration_hash( tron_lane, "taira_tron_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ) .expect("changed TRON route hash"));
 
         let mut changed_tron_anchor = baseline_tron;
         changed_tron_anchor
@@ -4702,23 +4281,8 @@ mod tests {
             .outbound_proof_policy
             .validate()
             .expect("changed TRON anchor remains valid");
-        assert_ne!(
-            baseline_tron_binding,
-            sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_anchor)
-                .expect("changed TRON anchor binding")
-        );
-        assert_ne!(
-            baseline_tron_route,
-            SccpDestinationDeploymentV1::Tron(changed_tron_anchor)
-                .route_configuration_hash(
-                    tron_lane,
-                    "taira_tron_xor",
-                    "xor",
-                    1,
-                    SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE,
-                )
-                .expect("changed TRON anchor route hash")
-        );
+        sccp_registry_exact_check!(ne => baseline_tron_binding, sccp_tron_destination_binding_hash_v1(tron_lane.source, &changed_tron_anchor) .expect("changed TRON anchor binding"));
+        sccp_registry_exact_check!(ne => baseline_tron_route, SccpDestinationDeploymentV1::Tron(changed_tron_anchor) .route_configuration_hash( tron_lane, "taira_tron_xor", "xor", 1, SCCP_V1_XOR_PAYLOAD_AMOUNT_SCALE, ) .expect("changed TRON anchor route hash"));
     }
 
     #[cfg(feature = "json")]
@@ -4726,11 +4290,7 @@ mod tests {
     fn registry_json_rejects_unknown_fields_at_every_consensus_boundary() {
         let route = route(1, SccpRouteActivationV1::Staged);
         let valid_json = norito::json::to_json(&route).expect("route serializes");
-        assert_eq!(
-            norito::json::from_json::<SccpGovernedRouteV1>(&valid_json)
-                .expect("valid route decodes"),
-            route
-        );
+        sccp_registry_exact_check!(eq => norito::json::from_json::<SccpGovernedRouteV1>(&valid_json) .expect("valid route decodes"), route);
 
         for path in [
             &[][..],
@@ -4774,19 +4334,12 @@ mod tests {
             let hostile_json = norito::json::to_json(&hostile).expect("serialize hostile route");
             let error = norito::json::from_json::<SccpGovernedRouteV1>(&hostile_json)
                 .expect_err("unknown route field must fail");
-            assert!(
-                error.to_string().contains("adversarial_extension"),
-                "unexpected error for path {path:?}: {error}"
-            );
+            sccp_registry_exact_check!(bool => error.to_string().contains("adversarial_extension"), "unexpected error for path {path:?}: {error}");
         }
 
         let registry = registry(vec![route], None);
         let registry_json = norito::json::to_json(&registry).expect("registry serializes");
-        assert_eq!(
-            norito::json::from_json::<SccpRegistryV1>(&registry_json)
-                .expect("valid registry decodes"),
-            registry
-        );
+        sccp_registry_exact_check!(eq => norito::json::from_json::<SccpRegistryV1>(&registry_json) .expect("valid registry decodes"), registry);
         for path in [&[][..], &["lanes"][..]] {
             let mut hostile = norito::json::to_value(&registry).expect("serialize registry");
             if path == ["lanes"] {
@@ -4804,10 +4357,7 @@ mod tests {
                 insert_unknown_json_field(&mut hostile, path);
             }
             let hostile_json = norito::json::to_json(&hostile).expect("serialize hostile registry");
-            assert!(
-                norito::json::from_json::<SccpRegistryV1>(&hostile_json).is_err(),
-                "unknown registry field at {path:?} must fail"
-            );
+            sccp_registry_exact_check!(bool => norito::json::from_json::<SccpRegistryV1>(&hostile_json).is_err(), "unknown registry field at {path:?} must fail");
         }
     }
 }

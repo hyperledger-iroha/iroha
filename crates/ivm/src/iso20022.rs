@@ -166,6 +166,17 @@ struct AliasSpec {
     canonical: &'static str,
 }
 
+macro_rules! aliases {
+    ($( $alias:literal => $canonical:literal; )*) => {
+        &[
+            $(AliasSpec {
+                alias: $alias,
+                canonical: $canonical,
+            }),*
+        ]
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FieldSpec {
     pattern: &'static str,
@@ -304,40 +315,16 @@ const HEAD001_FIELDS: &[FieldSpec] = &[
     ),
 ];
 
-const HEAD001_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "DataPDU/AppHdr/BizMsgIdr",
-        canonical: "AppHdr/BizMsgIdr",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/MsgDefIdr",
-        canonical: "AppHdr/MsgDefIdr",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/CreDt",
-        canonical: "AppHdr/CreDt",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/Fr/FIId/FinInstnId/BICFI",
-        canonical: "AppHdr/Fr/FIId/FinInstnId/BICFI",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/To/FIId/FinInstnId/BICFI",
-        canonical: "AppHdr/To/FIId/FinInstnId/BICFI",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/BizSvc",
-        canonical: "AppHdr/BizSvc",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/Fr/FIId/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "AppHdr/Fr/FIId/FinInstnId/ClrSysMmbId/MmbId",
-    },
-    AliasSpec {
-        alias: "DataPDU/AppHdr/To/FIId/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "AppHdr/To/FIId/FinInstnId/ClrSysMmbId/MmbId",
-    },
-];
+const HEAD001_ALIASES: &[AliasSpec] = aliases! {
+    "DataPDU/AppHdr/BizMsgIdr" => "AppHdr/BizMsgIdr";
+    "DataPDU/AppHdr/MsgDefIdr" => "AppHdr/MsgDefIdr";
+    "DataPDU/AppHdr/CreDt" => "AppHdr/CreDt";
+    "DataPDU/AppHdr/Fr/FIId/FinInstnId/BICFI" => "AppHdr/Fr/FIId/FinInstnId/BICFI";
+    "DataPDU/AppHdr/To/FIId/FinInstnId/BICFI" => "AppHdr/To/FIId/FinInstnId/BICFI";
+    "DataPDU/AppHdr/BizSvc" => "AppHdr/BizSvc";
+    "DataPDU/AppHdr/Fr/FIId/FinInstnId/ClrSysMmbId/MmbId" => "AppHdr/Fr/FIId/FinInstnId/ClrSysMmbId/MmbId";
+    "DataPDU/AppHdr/To/FIId/FinInstnId/ClrSysMmbId/MmbId" => "AppHdr/To/FIId/FinInstnId/ClrSysMmbId/MmbId";
+};
 
 const HEAD001_SCHEMA: MessageSchema = MessageSchema {
     fields: HEAD001_FIELDS,
@@ -372,76 +359,25 @@ const PACS008_FIELDS: &[FieldSpec] = &[
     FieldSpec::optional("SplmtryData/AssetDefinitionId", FieldKind::Text),
 ];
 
-const PACS008_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/GrpHdr/MsgId",
-        canonical: "MsgId",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmAmt",
-        canonical: "IntrBkSttlmAmt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmAmt/@Ccy",
-        canonical: "IntrBkSttlmCcy",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmDt",
-        canonical: "IntrBkSttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Id/IBAN",
-        canonical: "DbtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Id/IBAN",
-        canonical: "CdtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "DbtrAgt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAgt/FinInstnId/BICFI",
-        canonical: "DbtrAgt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "CdtrAgt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAgt/FinInstnId/BICFI",
-        canonical: "CdtrAgt",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Id",
-        canonical: "DbtrAcct/Prxy/Id",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Tp/Cd",
-        canonical: "DbtrAcct/Prxy/Tp/Cd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Tp/Prtry",
-        canonical: "DbtrAcct/Prxy/Tp/Prtry",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Id",
-        canonical: "CdtrAcct/Prxy/Id",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Tp/Cd",
-        canonical: "CdtrAcct/Prxy/Tp/Cd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Tp/Prtry",
-        canonical: "CdtrAcct/Prxy/Tp/Prtry",
-    },
-    AliasSpec {
-        alias: "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/RmtInf/Ustrd[*]",
-        canonical: "RmtInf/Ustrd[*]",
-    },
-];
+const PACS008_ALIASES: &[AliasSpec] = aliases! {
+    "Document/FIToFICstmrCdtTrf/GrpHdr/MsgId" => "MsgId";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmAmt" => "IntrBkSttlmAmt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmAmt/@Ccy" => "IntrBkSttlmCcy";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/IntrBkSttlmDt" => "IntrBkSttlmDt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Id/IBAN" => "DbtrAcct";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Id/IBAN" => "CdtrAcct";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAgt/FinInstnId/ClrSysMmbId/MmbId" => "DbtrAgt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAgt/FinInstnId/BICFI" => "DbtrAgt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAgt/FinInstnId/ClrSysMmbId/MmbId" => "CdtrAgt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAgt/FinInstnId/BICFI" => "CdtrAgt";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Id" => "DbtrAcct/Prxy/Id";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Tp/Cd" => "DbtrAcct/Prxy/Tp/Cd";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/DbtrAcct/Prxy/Tp/Prtry" => "DbtrAcct/Prxy/Tp/Prtry";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Id" => "CdtrAcct/Prxy/Id";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Tp/Cd" => "CdtrAcct/Prxy/Tp/Cd";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/CdtrAcct/Prxy/Tp/Prtry" => "CdtrAcct/Prxy/Tp/Prtry";
+    "Document/FIToFICstmrCdtTrf/CdtTrfTxInf/RmtInf/Ustrd[*]" => "RmtInf/Ustrd[*]";
+};
 
 const PACS008_SCHEMA: MessageSchema = MessageSchema {
     fields: PACS008_FIELDS,
@@ -460,52 +396,19 @@ const PACS002_FIELDS: &[FieldSpec] = &[
     FieldSpec::limited("AddtlInf[*]", false, 8, FieldKind::Text),
 ];
 
-const PACS002_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/GrpHdr/MsgId",
-        canonical: "MsgId",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/StsId",
-        canonical: "StsId",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/OrgnlMsgId",
-        canonical: "OrgnlMsgId",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/TxSts",
-        canonical: "TxSts",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/Rsn/Cd",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/Rsn/Prtry",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/StsRsnInf/Rsn/Cd",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/StsRsnInf/Rsn/Prtry",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/GrpSts",
-        canonical: "TxSts",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/AddtlInf[*]",
-        canonical: "AddtlInf[*]",
-    },
-    AliasSpec {
-        alias: "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/AddtlInf[*]",
-        canonical: "AddtlInf[*]",
-    },
-];
+const PACS002_ALIASES: &[AliasSpec] = aliases! {
+    "Document/FIToFIPmtStsRpt/GrpHdr/MsgId" => "MsgId";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/StsId" => "StsId";
+    "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/OrgnlMsgId" => "OrgnlMsgId";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/TxSts" => "TxSts";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/Rsn/Cd" => "RsnCd";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/Rsn/Prtry" => "RsnCd";
+    "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/StsRsnInf/Rsn/Cd" => "RsnCd";
+    "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/StsRsnInf/Rsn/Prtry" => "RsnCd";
+    "Document/FIToFIPmtStsRpt/OrgnlGrpInfAndSts/GrpSts" => "TxSts";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/AddtlInf[*]" => "AddtlInf[*]";
+    "Document/FIToFIPmtStsRpt/TxInfAndSts/StsRsnInf/AddtlInf[*]" => "AddtlInf[*]";
+};
 
 const PACS002_SCHEMA: MessageSchema = MessageSchema {
     fields: PACS002_FIELDS,
@@ -972,104 +875,32 @@ const PACS009_FIELDS: &[FieldSpec] = &[
     FieldSpec::optional("Purp", FieldKind::Text),
 ];
 
-const PACS009_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "AppHdr/BizMsgIdr",
-        canonical: "BizMsgIdr",
-    },
-    AliasSpec {
-        alias: "AppHdr/MsgDefIdr",
-        canonical: "MsgDefIdr",
-    },
-    AliasSpec {
-        alias: "AppHdr/CreDt",
-        canonical: "CreDtTm",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/MsgId",
-        canonical: "BizMsgIdr",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/BizMsgIdr",
-        canonical: "BizMsgIdr",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/MsgDefIdr",
-        canonical: "MsgDefIdr",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/CreDtTm",
-        canonical: "CreDtTm",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/InstgAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "InstgAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/InstgAgt/FinInstnId/BICFI",
-        canonical: "InstgAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/InstdAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "InstdAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/GrpHdr/InstdAgt/FinInstnId/BICFI",
-        canonical: "InstdAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmAmt",
-        canonical: "IntrBkSttlmAmt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmAmt/@Ccy",
-        canonical: "IntrBkSttlmCcy",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmDt",
-        canonical: "IntrBkSttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/InstgAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "InstgAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/InstgAgt/FinInstnId/BICFI",
-        canonical: "InstgAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/InstdAgt/FinInstnId/ClrSysMmbId/MmbId",
-        canonical: "InstdAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/InstdAgt/FinInstnId/BICFI",
-        canonical: "InstdAgt",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/DbtrAcct/Id/IBAN",
-        canonical: "DbtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/DbtrAcct/Id/Othr/Id",
-        canonical: "DbtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/CdtrAcct/Id/IBAN",
-        canonical: "CdtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/CdtrAcct/Id/Othr/Id",
-        canonical: "CdtrAcct",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/Purp/Cd",
-        canonical: "Purp",
-    },
-    AliasSpec {
-        alias: "Document/FICdtTrf/CdtTrfTxInf/Purp/Prtry",
-        canonical: "Purp",
-    },
-];
+const PACS009_ALIASES: &[AliasSpec] = aliases! {
+    "AppHdr/BizMsgIdr" => "BizMsgIdr";
+    "AppHdr/MsgDefIdr" => "MsgDefIdr";
+    "AppHdr/CreDt" => "CreDtTm";
+    "Document/FICdtTrf/GrpHdr/MsgId" => "BizMsgIdr";
+    "Document/FICdtTrf/GrpHdr/BizMsgIdr" => "BizMsgIdr";
+    "Document/FICdtTrf/GrpHdr/MsgDefIdr" => "MsgDefIdr";
+    "Document/FICdtTrf/GrpHdr/CreDtTm" => "CreDtTm";
+    "Document/FICdtTrf/GrpHdr/InstgAgt/FinInstnId/ClrSysMmbId/MmbId" => "InstgAgt";
+    "Document/FICdtTrf/GrpHdr/InstgAgt/FinInstnId/BICFI" => "InstgAgt";
+    "Document/FICdtTrf/GrpHdr/InstdAgt/FinInstnId/ClrSysMmbId/MmbId" => "InstdAgt";
+    "Document/FICdtTrf/GrpHdr/InstdAgt/FinInstnId/BICFI" => "InstdAgt";
+    "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmAmt" => "IntrBkSttlmAmt";
+    "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmAmt/@Ccy" => "IntrBkSttlmCcy";
+    "Document/FICdtTrf/CdtTrfTxInf/IntrBkSttlmDt" => "IntrBkSttlmDt";
+    "Document/FICdtTrf/CdtTrfTxInf/InstgAgt/FinInstnId/ClrSysMmbId/MmbId" => "InstgAgt";
+    "Document/FICdtTrf/CdtTrfTxInf/InstgAgt/FinInstnId/BICFI" => "InstgAgt";
+    "Document/FICdtTrf/CdtTrfTxInf/InstdAgt/FinInstnId/ClrSysMmbId/MmbId" => "InstdAgt";
+    "Document/FICdtTrf/CdtTrfTxInf/InstdAgt/FinInstnId/BICFI" => "InstdAgt";
+    "Document/FICdtTrf/CdtTrfTxInf/DbtrAcct/Id/IBAN" => "DbtrAcct";
+    "Document/FICdtTrf/CdtTrfTxInf/DbtrAcct/Id/Othr/Id" => "DbtrAcct";
+    "Document/FICdtTrf/CdtTrfTxInf/CdtrAcct/Id/IBAN" => "CdtrAcct";
+    "Document/FICdtTrf/CdtTrfTxInf/CdtrAcct/Id/Othr/Id" => "CdtrAcct";
+    "Document/FICdtTrf/CdtTrfTxInf/Purp/Cd" => "Purp";
+    "Document/FICdtTrf/CdtTrfTxInf/Purp/Prtry" => "Purp";
+};
 
 const PACS009_SCHEMA: MessageSchema = MessageSchema {
     fields: PACS009_FIELDS,
@@ -1135,124 +966,37 @@ const SESE023_FIELDS: &[FieldSpec] = &[
     FieldSpec::optional("CashLeg/Metadata", FieldKind::Text),
 ];
 
-const SESE023_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/TxId",
-        canonical: "TxId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/FctvSttlmDt",
-        canonical: "SttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmDt",
-        canonical: "SttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmTpAndAddtlParams/SctiesMvmntTp",
-        canonical: "SttlmTpAndAddtlParams/SctiesMvmntTp",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmTpAndAddtlParams/Pmt",
-        canonical: "SttlmTpAndAddtlParams/Pmt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmParams/HldInd",
-        canonical: "SttlmParams/HldInd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmParams/PrtlSttlmInd",
-        canonical: "SttlmParams/PrtlSttlmInd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmParams/PlcOfSttlm/MktId",
-        canonical: "PlcOfSttlm/MktId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmParams/SttlmTxCond/Cd",
-        canonical: "SttlmParams/SttlmTxCond/Cd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmParams/SttlmTxCond/Prtry",
-        canonical: "SttlmParams/SttlmTxCond/Cd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/Lnkgs/Lnkg[*]/Tp/Cd",
-        canonical: "Lnkgs/Lnkg[*]/Tp/Cd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/Lnkgs/Lnkg[*]/Ref/Prtry",
-        canonical: "Lnkgs/Lnkg[*]/Ref/Prtry",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/SctiesId/ISIN",
-        canonical: "SctiesLeg/FinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/SctiesId/OthrId/Id",
-        canonical: "SctiesLeg/FinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/PlcOfSttlm/MktId",
-        canonical: "PlcOfSttlm/MktId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/PlcOfTrad/MktId",
-        canonical: "PlcOfSttlm/MktId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/Qty/QtyChc/Unit",
-        canonical: "SctiesLeg/Qty",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmAmt",
-        canonical: "CashLeg/Amt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmAmt/@Ccy",
-        canonical: "CashLeg/Ccy",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Pty/Id/AnyBIC",
-        canonical: "DlvrgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Pty/Id/OrgId/AnyBIC",
-        canonical: "DlvrgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Acct/Id/Othr/Id",
-        canonical: "DlvrgSttlmPties/Acct",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Pty/Id/AnyBIC",
-        canonical: "RcvgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Pty/Id/OrgId/AnyBIC",
-        canonical: "RcvgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Acct/Id/Othr/Id",
-        canonical: "RcvgSttlmPties/Acct",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SplmtryData/Plan/ExecutionOrder",
-        canonical: "Plan/ExecutionOrder",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SplmtryData/Plan/Atomicity",
-        canonical: "Plan/Atomicity",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SplmtryData/SctiesLeg/Metadata",
-        canonical: "SctiesLeg/Metadata",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxInstr/SplmtryData/CashLeg/Metadata",
-        canonical: "CashLeg/Metadata",
-    },
-];
+const SESE023_ALIASES: &[AliasSpec] = aliases! {
+    "Document/SctiesSttlmTxInstr/TxId" => "TxId";
+    "Document/SctiesSttlmTxInstr/FctvSttlmDt" => "SttlmDt";
+    "Document/SctiesSttlmTxInstr/SttlmDt" => "SttlmDt";
+    "Document/SctiesSttlmTxInstr/SttlmTpAndAddtlParams/SctiesMvmntTp" => "SttlmTpAndAddtlParams/SctiesMvmntTp";
+    "Document/SctiesSttlmTxInstr/SttlmTpAndAddtlParams/Pmt" => "SttlmTpAndAddtlParams/Pmt";
+    "Document/SctiesSttlmTxInstr/SttlmParams/HldInd" => "SttlmParams/HldInd";
+    "Document/SctiesSttlmTxInstr/SttlmParams/PrtlSttlmInd" => "SttlmParams/PrtlSttlmInd";
+    "Document/SctiesSttlmTxInstr/SttlmParams/PlcOfSttlm/MktId" => "PlcOfSttlm/MktId";
+    "Document/SctiesSttlmTxInstr/SttlmParams/SttlmTxCond/Cd" => "SttlmParams/SttlmTxCond/Cd";
+    "Document/SctiesSttlmTxInstr/SttlmParams/SttlmTxCond/Prtry" => "SttlmParams/SttlmTxCond/Cd";
+    "Document/SctiesSttlmTxInstr/Lnkgs/Lnkg[*]/Tp/Cd" => "Lnkgs/Lnkg[*]/Tp/Cd";
+    "Document/SctiesSttlmTxInstr/Lnkgs/Lnkg[*]/Ref/Prtry" => "Lnkgs/Lnkg[*]/Ref/Prtry";
+    "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/SctiesId/ISIN" => "SctiesLeg/FinInstrmId";
+    "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/SctiesId/OthrId/Id" => "SctiesLeg/FinInstrmId";
+    "Document/SctiesSttlmTxInstr/PlcOfSttlm/MktId" => "PlcOfSttlm/MktId";
+    "Document/SctiesSttlmTxInstr/PlcOfTrad/MktId" => "PlcOfSttlm/MktId";
+    "Document/SctiesSttlmTxInstr/SctiesMvmntDtls/Qty/QtyChc/Unit" => "SctiesLeg/Qty";
+    "Document/SctiesSttlmTxInstr/SttlmAmt" => "CashLeg/Amt";
+    "Document/SctiesSttlmTxInstr/SttlmAmt/@Ccy" => "CashLeg/Ccy";
+    "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Pty/Id/AnyBIC" => "DlvrgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Pty/Id/OrgId/AnyBIC" => "DlvrgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxInstr/SttlmPties/DlvrgSttlmPties/Acct/Id/Othr/Id" => "DlvrgSttlmPties/Acct";
+    "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Pty/Id/AnyBIC" => "RcvgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Pty/Id/OrgId/AnyBIC" => "RcvgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxInstr/SttlmPties/RcvgSttlmPties/Acct/Id/Othr/Id" => "RcvgSttlmPties/Acct";
+    "Document/SctiesSttlmTxInstr/SplmtryData/Plan/ExecutionOrder" => "Plan/ExecutionOrder";
+    "Document/SctiesSttlmTxInstr/SplmtryData/Plan/Atomicity" => "Plan/Atomicity";
+    "Document/SctiesSttlmTxInstr/SplmtryData/SctiesLeg/Metadata" => "SctiesLeg/Metadata";
+    "Document/SctiesSttlmTxInstr/SplmtryData/CashLeg/Metadata" => "CashLeg/Metadata";
+};
 
 const SESE023_SCHEMA: MessageSchema = MessageSchema {
     fields: SESE023_FIELDS,
@@ -1324,176 +1068,56 @@ const SESE024_FIELDS: &[FieldSpec] = &[
     FieldSpec::optional("AddtlInf", FieldKind::Text),
 ];
 
-const SESE024_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/TxId",
-        canonical: "TxId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxId",
-        canonical: "TxId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmDt",
-        canonical: "SttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Sts/Cd",
-        canonical: "SttlmSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Sts/Prtry",
-        canonical: "SttlmSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/TxSts/Sts/Cd",
-        canonical: "SttlmSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/TxSts/Sts/Prtry",
-        canonical: "SttlmSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Rsn/Cd",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Rsn/Prtry",
-        canonical: "RsnCd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/AddtlInf",
-        canonical: "AddtlInf",
-    },
-];
+const SESE024_ALIASES: &[AliasSpec] = aliases! {
+    "Document/SctiesSttlmTxStsAdvc/TxId" => "TxId";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxId" => "TxId";
+    "Document/SctiesSttlmTxStsAdvc/SttlmDt" => "SttlmDt";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Sts/Cd" => "SttlmSts";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Sts/Prtry" => "SttlmSts";
+    "Document/SctiesSttlmTxStsAdvc/TxSts/Sts/Cd" => "SttlmSts";
+    "Document/SctiesSttlmTxStsAdvc/TxSts/Sts/Prtry" => "SttlmSts";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Rsn/Cd" => "RsnCd";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/Rsn/Prtry" => "RsnCd";
+    "Document/SctiesSttlmTxStsAdvc/SttlmTxSts/AddtlInf" => "AddtlInf";
+};
 
 const SESE024_SCHEMA: MessageSchema = MessageSchema {
     fields: SESE024_FIELDS,
     aliases: SESE024_ALIASES,
 };
 
-const SESE025_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/TxId",
-        canonical: "TxId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmDt",
-        canonical: "SttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/FctvSttlmDt",
-        canonical: "SttlmDt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmTpAndAddtlParams/SctiesMvmntTp",
-        canonical: "SttlmTpAndAddtlParams/SctiesMvmntTp",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmTpAndAddtlParams/Pmt",
-        canonical: "SttlmTpAndAddtlParams/Pmt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmParams/HldInd",
-        canonical: "SttlmParams/HldInd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmParams/PrtlSttlmInd",
-        canonical: "SttlmParams/PrtlSttlmInd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmParams/PlcOfSttlm/MktId",
-        canonical: "PlcOfSttlm/MktId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/PlcOfSttlm/MktId",
-        canonical: "PlcOfSttlm/MktId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmParams/SttlmTxCond/Cd",
-        canonical: "SttlmParams/SttlmTxCond/Cd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmParams/SttlmTxCond/Prtry",
-        canonical: "SttlmParams/SttlmTxCond/Cd",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/TxSts/ConfSts",
-        canonical: "ConfSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/ConfSts",
-        canonical: "ConfSts",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmQty/Qty/Unit",
-        canonical: "SttlmQty",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/QtyAndAcctDtls/SctiesQty/QtyChc/Unit",
-        canonical: "SttlmQty",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmAmt",
-        canonical: "SttlmAmt",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmAmt/@Ccy",
-        canonical: "SttlmCcy",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SctiesMvmntDtls/SctiesId/ISIN",
-        canonical: "SctiesLeg/FinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SctiesMvmntDtls/SctiesId/OthrId/Id",
-        canonical: "SctiesLeg/FinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SctiesMvmntDtls/Qty/QtyChc/Unit",
-        canonical: "SctiesLeg/Qty",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Pty/Id/AnyBIC",
-        canonical: "DlvrgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Pty/Id/OrgId/AnyBIC",
-        canonical: "DlvrgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Acct/Id/Othr/Id",
-        canonical: "DlvrgSttlmPties/Acct",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Pty/Id/AnyBIC",
-        canonical: "RcvgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Pty/Id/OrgId/AnyBIC",
-        canonical: "RcvgSttlmPties/Pty/Bic",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Acct/Id/Othr/Id",
-        canonical: "RcvgSttlmPties/Acct",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SplmtryData/Plan/ExecutionOrder",
-        canonical: "Plan/ExecutionOrder",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/SplmtryData/Plan/Atomicity",
-        canonical: "Plan/Atomicity",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/AddtlInf",
-        canonical: "AddtlInf",
-    },
-    AliasSpec {
-        alias: "Document/SctiesSttlmTxConf/Rsn/Cd",
-        canonical: "RsnCd",
-    },
-];
+const SESE025_ALIASES: &[AliasSpec] = aliases! {
+    "Document/SctiesSttlmTxConf/TxId" => "TxId";
+    "Document/SctiesSttlmTxConf/SttlmDt" => "SttlmDt";
+    "Document/SctiesSttlmTxConf/FctvSttlmDt" => "SttlmDt";
+    "Document/SctiesSttlmTxConf/SttlmTpAndAddtlParams/SctiesMvmntTp" => "SttlmTpAndAddtlParams/SctiesMvmntTp";
+    "Document/SctiesSttlmTxConf/SttlmTpAndAddtlParams/Pmt" => "SttlmTpAndAddtlParams/Pmt";
+    "Document/SctiesSttlmTxConf/SttlmParams/HldInd" => "SttlmParams/HldInd";
+    "Document/SctiesSttlmTxConf/SttlmParams/PrtlSttlmInd" => "SttlmParams/PrtlSttlmInd";
+    "Document/SctiesSttlmTxConf/SttlmParams/PlcOfSttlm/MktId" => "PlcOfSttlm/MktId";
+    "Document/SctiesSttlmTxConf/PlcOfSttlm/MktId" => "PlcOfSttlm/MktId";
+    "Document/SctiesSttlmTxConf/SttlmParams/SttlmTxCond/Cd" => "SttlmParams/SttlmTxCond/Cd";
+    "Document/SctiesSttlmTxConf/SttlmParams/SttlmTxCond/Prtry" => "SttlmParams/SttlmTxCond/Cd";
+    "Document/SctiesSttlmTxConf/TxSts/ConfSts" => "ConfSts";
+    "Document/SctiesSttlmTxConf/ConfSts" => "ConfSts";
+    "Document/SctiesSttlmTxConf/SttlmQty/Qty/Unit" => "SttlmQty";
+    "Document/SctiesSttlmTxConf/QtyAndAcctDtls/SctiesQty/QtyChc/Unit" => "SttlmQty";
+    "Document/SctiesSttlmTxConf/SttlmAmt" => "SttlmAmt";
+    "Document/SctiesSttlmTxConf/SttlmAmt/@Ccy" => "SttlmCcy";
+    "Document/SctiesSttlmTxConf/SctiesMvmntDtls/SctiesId/ISIN" => "SctiesLeg/FinInstrmId";
+    "Document/SctiesSttlmTxConf/SctiesMvmntDtls/SctiesId/OthrId/Id" => "SctiesLeg/FinInstrmId";
+    "Document/SctiesSttlmTxConf/SctiesMvmntDtls/Qty/QtyChc/Unit" => "SctiesLeg/Qty";
+    "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Pty/Id/AnyBIC" => "DlvrgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Pty/Id/OrgId/AnyBIC" => "DlvrgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxConf/SttlmPties/DlvrgSttlmPties/Acct/Id/Othr/Id" => "DlvrgSttlmPties/Acct";
+    "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Pty/Id/AnyBIC" => "RcvgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Pty/Id/OrgId/AnyBIC" => "RcvgSttlmPties/Pty/Bic";
+    "Document/SctiesSttlmTxConf/SttlmPties/RcvgSttlmPties/Acct/Id/Othr/Id" => "RcvgSttlmPties/Acct";
+    "Document/SctiesSttlmTxConf/SplmtryData/Plan/ExecutionOrder" => "Plan/ExecutionOrder";
+    "Document/SctiesSttlmTxConf/SplmtryData/Plan/Atomicity" => "Plan/Atomicity";
+    "Document/SctiesSttlmTxConf/AddtlInf" => "AddtlInf";
+    "Document/SctiesSttlmTxConf/Rsn/Cd" => "RsnCd";
+};
 
 const SESE025_SCHEMA: MessageSchema = MessageSchema {
     fields: SESE025_FIELDS,
@@ -1521,64 +1145,22 @@ const COLR012_FIELDS: &[FieldSpec] = &[
     FieldSpec::optional("Substitution/ReasonCd", FieldKind::Text),
 ];
 
-const COLR012_ALIASES: &[AliasSpec] = &[
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/TxId",
-        canonical: "TxId",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/OblgtnId",
-        canonical: "OblgtnId",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/Amt",
-        canonical: "Substitution/OriginalAmt",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/Amt/@Ccy",
-        canonical: "Substitution/OriginalCcy",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/SubstnColl/Amt",
-        canonical: "Substitution/SubstituteAmt",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/SubstnColl/Amt/@Ccy",
-        canonical: "Substitution/SubstituteCcy",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/EffctvDt",
-        canonical: "Substitution/EffectiveDt",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/Tp",
-        canonical: "Substitution/Type",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/Rsn/Cd",
-        canonical: "Substitution/ReasonCd",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/Hrct",
-        canonical: "Substitution/Haircut",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/SctiesId/ISIN",
-        canonical: "Substitution/OriginalFinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/SctiesId/OthrId/Id",
-        canonical: "Substitution/OriginalFinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/SubstnColl/SctiesId/ISIN",
-        canonical: "Substitution/SubstituteFinInstrmId",
-    },
-    AliasSpec {
-        alias: "Document/CollSbstitnConf/CollSbstitn/SubstnColl/SctiesId/OthrId/Id",
-        canonical: "Substitution/SubstituteFinInstrmId",
-    },
-];
+const COLR012_ALIASES: &[AliasSpec] = aliases! {
+    "Document/CollSbstitnConf/TxId" => "TxId";
+    "Document/CollSbstitnConf/OblgtnId" => "OblgtnId";
+    "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/Amt" => "Substitution/OriginalAmt";
+    "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/Amt/@Ccy" => "Substitution/OriginalCcy";
+    "Document/CollSbstitnConf/CollSbstitn/SubstnColl/Amt" => "Substitution/SubstituteAmt";
+    "Document/CollSbstitnConf/CollSbstitn/SubstnColl/Amt/@Ccy" => "Substitution/SubstituteCcy";
+    "Document/CollSbstitnConf/CollSbstitn/EffctvDt" => "Substitution/EffectiveDt";
+    "Document/CollSbstitnConf/CollSbstitn/Tp" => "Substitution/Type";
+    "Document/CollSbstitnConf/CollSbstitn/Rsn/Cd" => "Substitution/ReasonCd";
+    "Document/CollSbstitnConf/CollSbstitn/Hrct" => "Substitution/Haircut";
+    "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/SctiesId/ISIN" => "Substitution/OriginalFinInstrmId";
+    "Document/CollSbstitnConf/CollSbstitn/OrgnlColl/SctiesId/OthrId/Id" => "Substitution/OriginalFinInstrmId";
+    "Document/CollSbstitnConf/CollSbstitn/SubstnColl/SctiesId/ISIN" => "Substitution/SubstituteFinInstrmId";
+    "Document/CollSbstitnConf/CollSbstitn/SubstnColl/SctiesId/OthrId/Id" => "Substitution/SubstituteFinInstrmId";
+};
 
 const COLR012_SCHEMA: MessageSchema = MessageSchema {
     fields: COLR012_FIELDS,

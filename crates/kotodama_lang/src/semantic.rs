@@ -15600,6 +15600,22 @@ mod tests {
     use super::*;
     use crate::parser::parse_test_fragment as parse;
 
+    /// Keep internal logical cases individually identified without expanding
+    /// each one into a separate libtest wrapper and compile unit.
+    macro_rules! internal_test_registry {
+        ($registry:ident { $(case $case_id:ident => $body:block),+ $(,)? }) => {
+            #[test]
+            fn $registry() {
+                $(
+                    {
+                        eprintln!("running internal case `{}`", stringify!($case_id));
+                        $body
+                    }
+                )+
+            }
+        };
+    }
+
     fn shared_struct_dag_source(levels: usize, repeated_reads: usize) -> String {
         let mut source = String::from("seiyaku SharedTypes {\n");
         for index in 0..levels {
@@ -15618,8 +15634,8 @@ mod tests {
         source
     }
 
-    #[test]
-    fn large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag() {
+    internal_test_registry!(semantic_internal_cases_01 {
+        case large_shared_struct_references_and_expression_checks_reuse_one_canonical_dag => {
         let source = shared_struct_dag_source(14, 128);
         let program = parse(&source).expect("parse repeated large-struct references");
         let context = SemanticContext::new();
@@ -15670,10 +15686,9 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 128);
-    }
+            },
 
-    #[test]
-    fn runtime_word_count_stops_at_the_fixed_register_window_for_shared_dags() {
+        case runtime_word_count_stops_at_the_fixed_register_window_for_shared_dags => {
         let source = shared_struct_dag_source(14, 0);
         let program = parse(&source).expect("parse shared word-count fixture");
         let context = SemanticContext::new();
@@ -15688,19 +15703,17 @@ mod tests {
             Some(crate::regalloc::MAX_ARGUMENT_VALUES + 1),
             "word accounting must stop immediately after crossing the ABI window"
         );
-    }
+            },
 
-    #[test]
-    fn modest_shared_struct_references_preserve_ordinary_semantics() {
+        case modest_shared_struct_references_preserve_ordinary_semantics => {
         let source = shared_struct_dag_source(8, 16);
         let program = parse(&source).expect("parse modest shared references");
         let typed = analyze(&program).expect("modest shared references must type-check");
         assert_eq!(typed.states.len(), 1);
         assert!(matches!(typed.states[0].ty, Type::StateMap(_, _)));
-    }
+            },
 
-    #[test]
-    fn compiler_owned_test_return_selector_is_reserved_for_functions() {
+        case compiler_owned_test_return_selector_is_reserved_for_functions => {
         assert!(is_reserved_source_declaration(
             crate::metadata::KOTO_TEST_RETURN_ENTRYPOINT,
             true
@@ -15709,10 +15722,9 @@ mod tests {
             crate::metadata::KOTO_TEST_RETURN_ENTRYPOINT,
             false
         ));
-    }
+            },
 
-    #[test]
-    fn exact_amount_is_globally_retired_while_other_numeric_names_are_contextual() {
+        case exact_amount_is_globally_retired_while_other_numeric_names_are_contextual => {
         const EXPECTED: &[&str] = &[
             "i8",
             "i16",
@@ -15760,23 +15772,9 @@ mod tests {
                 "unexpected function-namespace policy for retired numeric type `{name}`"
             );
         }
-    }
+            },
 
-    #[test]
-    fn retired_numeric_spellings_are_rejected_as_source_unit_identities() {
-        let program = parse("module i64 { fn run() {} }")
-            .expect("contextual retired source-unit identity parses");
-        let error = analyze(&program)
-            .expect_err("retired numeric spelling must not identify a source unit");
-        assert_eq!(error.code, "E_RESERVED_DECLARATION");
-        assert_eq!(
-            error.message,
-            "source unit `i64` uses a compiler-reserved name"
-        );
-    }
-
-    #[test]
-    fn production_projection_accepts_registered_intrinsics_and_rejects_fabricated_calls() {
+        case production_projection_accepts_registered_intrinsics_and_rejects_fabricated_calls => {
         let retained = HashSet::new();
         let removed = HashSet::new();
         let registered = [
@@ -15849,10 +15847,9 @@ mod tests {
         .expect_err("unregistered typed calls must fail closed");
         assert_eq!(error.code, "K2002");
         assert!(error.message.contains("__fabricated_projection_escape"));
-    }
+            },
 
-    #[test]
-    fn removed_test_function_cannot_hide_behind_an_intrinsic_name() {
+        case removed_test_function_cannot_hide_behind_an_intrinsic_name => {
         let retained = HashSet::new();
         let removed = HashSet::from(["is_some".to_owned()]);
         let expression = TypedExpr {
@@ -15871,10 +15868,9 @@ mod tests {
         )
         .expect_err("removed test calls must take precedence over intrinsic classification");
         assert_eq!(error.code, "E_TEST_ONLY_PRODUCTION");
-    }
+            },
 
-    #[test]
-    fn pending_diagnostic_fills_first_spanless_failure_without_masking_structured_failure() {
+        case pending_diagnostic_fills_first_spanless_failure_without_masking_structured_failure => {
         let source = crate::source::SourceId(9);
         let structured = crate::semantic_diagnostics::SemanticDiagnostic {
             primary: crate::source::SourceRange::new(source, crate::source::TextRange::new(1, 2)),
@@ -15907,7 +15903,8 @@ mod tests {
         assert_eq!(failures.failures[0].diagnostic, Some(structured));
         assert_eq!(failures.failures[1].diagnostic, Some(pending));
         assert!(failures.failures[2].diagnostic.is_none());
-    }
+            }
+    });
 
     fn sample_account_literal() -> String {
         iroha_data_model::account::AccountId::new(
@@ -15925,6 +15922,182 @@ mod tests {
     fn analyze_error(source: &str) -> SemanticError {
         let program = parse(source).expect("source should parse");
         analyze(&program).expect_err("semantic analysis should reject source")
+    }
+
+    #[derive(Clone, Copy)]
+    enum RejectionContext {
+        Default,
+        Test,
+        Zk,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MessageExpectation {
+        Ignore,
+        Exact(&'static str),
+        All(&'static [&'static str]),
+        Any(&'static [&'static str]),
+    }
+
+    #[derive(Clone, Copy)]
+    struct SemanticRejectionCase {
+        id: &'static str,
+        owner: &'static str,
+        source: &'static str,
+        context: RejectionContext,
+        code: &'static str,
+        message: MessageExpectation,
+    }
+
+    #[rustfmt::skip]
+    const SEMANTIC_REJECTION_CASES: &[SemanticRejectionCase] = &[
+        SemanticRejectionCase { id: "sem-reject-retired-unit-i64", owner: "retired_numeric_spellings_are_rejected_as_source_unit_identities", source: "module i64 { fn run() {} }", context: RejectionContext::Default, code: "E_RESERVED_DECLARATION", message: MessageExpectation::Exact("source unit `i64` uses a compiler-reserved name") },
+        SemanticRejectionCase { id: "sem-reject-zero-list-return", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} fn typed() -> List<Empty, 1> { [Empty {}] }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-inferred", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} fn inferred() { let values = [Empty {}]; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-contextual", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} fn contextual() { let List<Empty, 2> values = []; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-pair-parameter", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} struct Pair { Empty left, Empty right } fn parameter(List<Pair, 1> values) { let _values = values; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-nested-option", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} fn nested(Option<List<Empty, 1>> value) { let _value = value; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-struct-field", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} struct Holder { List<Empty, 1> invalid } fn unused() { return; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-zero-list-comprehension", owner: "zero_sized_list_elements_are_rejected_at_every_semantic_boundary", source: "struct Empty {} fn comprehension() { let source = [1]; let values = [Empty {} for item in source]; }", context: RejectionContext::Default, code: "E_LIST_ZERO_SIZED_ELEMENT", message: MessageExpectation::All(&["at least one word"]) },
+        SemanticRejectionCase { id: "sem-reject-json-parse-duplicate", owner: "json_parse_literals_fail_during_semantic_analysis", source: include_str!("semantic/case_sources/json_parse_literals_fail_during_semantic_analysis_1.ko"), context: RejectionContext::Default, code: "E_JSON_DUPLICATE_KEY", message: MessageExpectation::All(&["owner"]) },
+        SemanticRejectionCase { id: "sem-reject-json-parse-malformed", owner: "json_parse_literals_fail_during_semantic_analysis", source: include_str!("semantic/case_sources/json_parse_literals_fail_during_semantic_analysis_2.ko"), context: RejectionContext::Default, code: "E_JSON_LITERAL_INVALID", message: MessageExpectation::All(&["Json::parse"]) },
+        SemanticRejectionCase { id: "sem-reject-native-json-result", owner: "native_json_requires_explicit_result_and_struct_conversion", source: "fn invalid(Result<int, int> value) -> Json { json { value: value } }", context: RejectionContext::Default, code: "E_JSON_VALUE_TYPE", message: MessageExpectation::All(&["Result"]) },
+        SemanticRejectionCase { id: "sem-reject-native-json-struct", owner: "native_json_requires_explicit_result_and_struct_conversion", source: "struct Payload { int value } fn invalid(Payload value) -> Json { json { value: value } }", context: RejectionContext::Default, code: "E_JSON_VALUE_TYPE", message: MessageExpectation::All(&["arbitrary struct"]) },
+        SemanticRejectionCase { id: "sem-reject-list-index-read", owner: "unchecked_list_reads_and_writes_have_actionable_diagnostics", source: "fn read() { let values = [1]; let value = values[0]; }", context: RejectionContext::Default, code: "E_LIST_UNSAFE_INDEX", message: MessageExpectation::Any(&["values.get(index)", "list.get(index)"]) },
+        SemanticRejectionCase { id: "sem-reject-list-index-write", owner: "unchecked_list_reads_and_writes_have_actionable_diagnostics", source: "fn write() { var values = [1]; values[0] = 2; }", context: RejectionContext::Default, code: "E_LIST_UNSAFE_INDEX", message: MessageExpectation::All(&["try_set"]) },
+        SemanticRejectionCase { id: "sem-reject-struct-unknown-field", owner: "struct_literals_reject_unknown_missing_and_positional_fields", source: "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1, second: \"two\", third: 3 }; }", context: RejectionContext::Default, code: "E_UNKNOWN_STRUCT_FIELD", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-struct-missing-field", owner: "struct_literals_reject_unknown_missing_and_positional_fields", source: "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1 }; }", context: RejectionContext::Default, code: "E_MISSING_STRUCT_FIELD", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-struct-positional", owner: "struct_literals_reject_unknown_missing_and_positional_fields", source: "struct Pair { int first, string second } fn build() -> Pair { return Pair(1, \"two\"); }", context: RejectionContext::Default, code: "E_POSITIONAL_STRUCT", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-privileged-positional", owner: "privileged_and_effectful_calls_with_three_parameters_require_names", source: "kotoage fn publish(int first, string second, bool third) authorize(\"Publish\") {} fn main() { publish(1, \"two\", true); }", context: RejectionContext::Default, code: "E_NAMED_ARGUMENTS_REQUIRED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-effectful-positional", owner: "privileged_and_effectful_calls_with_three_parameters_require_names", source: "fn main(AccountId account, Name key, Json value) { ledger::account::set_detail(account, key, value); }", context: RejectionContext::Default, code: "E_NAMED_ARGUMENTS_REQUIRED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-transitive-effectful-positional", owner: "privileged_and_effectful_calls_with_three_parameters_require_names", source: "fn sink(AccountId account, Name key, Json value) { ledger::account::set_detail(account: account, key: key, value: value); } fn wrapper(AccountId account, Name key, Json value) { sink(account: account, key: key, value: value); } fn main(AccountId account, Name key, Json value) { wrapper(account, key, value); }", context: RejectionContext::Default, code: "E_NAMED_ARGUMENTS_REQUIRED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-path-string-receiver", owner: "state_path_method_rejects_wrong_receiver_and_segment_types", source: "fn invalid(string base) { let _path = base.path(1); }", context: RejectionContext::Default, code: "K2003", message: MessageExpectation::Exact("path expects (Name, int|bytes)") },
+        SemanticRejectionCase { id: "sem-reject-path-bool-segment", owner: "state_path_method_rejects_wrong_receiver_and_segment_types", source: "fn invalid(Name base) { let _path = base.path(true); }", context: RejectionContext::Default, code: "K2003", message: MessageExpectation::Exact("path expects (Name, int|bytes)") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-function", owner: "duplicate_top_level_declarations_are_rejected", source: "fn repeated() {} fn repeated() {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate function `repeated`") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-type", owner: "duplicate_top_level_declarations_are_rejected", source: "struct Repeated { int value; } struct Repeated { int value; }", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate type `Repeated`") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-state", owner: "duplicate_top_level_declarations_are_rejected", source: "state int repeated; state int repeated;", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate state `repeated`") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-const", owner: "duplicate_top_level_declarations_are_rejected", source: "const int repeated = 1; const int repeated = 2;", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate const `repeated`") },
+        SemanticRejectionCase { id: "sem-reject-cross-kind-type-function", owner: "cross_kind_declaration_collisions_are_rejected", source: "struct Shared { int value; } fn Shared() {}", context: RejectionContext::Default, code: "E_DUPLICATE_DECLARATION", message: MessageExpectation::Exact("declaration name `Shared` is already used by a type") },
+        SemanticRejectionCase { id: "sem-reject-reserved-account-id", owner: "compiler_owned_declaration_names_are_rejected", source: "fn account_id(string value) -> int { return 1; }", context: RejectionContext::Default, code: "E_RESERVED_DECLARATION", message: MessageExpectation::Exact("function `account_id` uses a compiler-reserved name") },
+        SemanticRejectionCase { id: "sem-reject-reserved-link-private", owner: "compiler_owned_declaration_names_are_rejected", source: "fn __kotodama_link_private() {}", context: RejectionContext::Default, code: "E_RESERVED_DECLARATION", message: MessageExpectation::Exact("function `__kotodama_link_private` uses a compiler-reserved name") },
+        SemanticRejectionCase { id: "sem-reject-reserved-option-type", owner: "compiler_owned_declaration_names_are_rejected", source: "struct Option { int value; }", context: RejectionContext::Default, code: "E_RESERVED_DECLARATION", message: MessageExpectation::Exact("type `Option` uses a compiler-reserved name") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-parameter", owner: "duplicate_function_parameters_are_rejected", source: "fn repeated(int value, bool value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate parameter `value` in function `repeated`") },
+        SemanticRejectionCase { id: "sem-reject-duplicate-struct-field", owner: "duplicate_struct_fields_are_rejected", source: "struct Repeated { int value; bool value; }", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("duplicate field `value` in type `Repeated`") },
+        SemanticRejectionCase { id: "sem-reject-unknown-path-type", owner: "unknown_path_and_generic_types_are_rejected", source: "fn use_missing(Missing value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `Missing`") },
+        SemanticRejectionCase { id: "sem-reject-unknown-generic-type", owner: "unknown_path_and_generic_types_are_rejected", source: "fn generic(Missing<int> value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown generic type `Missing`") },
+        SemanticRejectionCase { id: "sem-reject-opaque-axt-descriptor", owner: "opaque_host_capability_types_are_not_source_types", source: "fn f(AxtDescriptor value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `AxtDescriptor`") },
+        SemanticRejectionCase { id: "sem-reject-opaque-asset-handle", owner: "opaque_host_capability_types_are_not_source_types", source: "fn f(AssetHandle value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `AssetHandle`") },
+        SemanticRejectionCase { id: "sem-reject-opaque-proof-blob", owner: "opaque_host_capability_types_are_not_source_types", source: "fn f(ProofBlob value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `ProofBlob`") },
+        SemanticRejectionCase { id: "sem-reject-opaque-soracloud-request", owner: "opaque_host_capability_types_are_not_source_types", source: "fn f(SoracloudRequest value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `SoracloudRequest`") },
+        SemanticRejectionCase { id: "sem-reject-opaque-soracloud-response", owner: "opaque_host_capability_types_are_not_source_types", source: "fn f(SoracloudResponse value) {}", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown type `SoracloudResponse`") },
+        SemanticRejectionCase { id: "sem-reject-direct-value-cycle", owner: "cyclic_value_structs_are_rejected_before_resolution", source: "struct Node { Node next; } state Node root;", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("cyclic value struct definition: Node -> Node") },
+        SemanticRejectionCase { id: "sem-reject-indirect-value-cycle", owner: "cyclic_value_structs_are_rejected_before_resolution", source: "struct Left { Right right; } struct Right { Left left; } state Left root;", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("cyclic value struct definition: Left -> Right -> Left") },
+        SemanticRejectionCase { id: "sem-reject-dynamic-map-take", owner: "dynamic_map_take_rejects_non_literal_bounds", source: "state StateMap<int, int> M; fn main(int n) { for (k, v) in M.take(n) { let _x = v; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["requires a non-negative int literal"]) },
+        SemanticRejectionCase { id: "sem-reject-dynamic-map-range", owner: "dynamic_map_range_rejects_non_literal_bounds", source: "state StateMap<int, int> M; fn main(int start, int end) { for (k, v) in M.range(start, end) { let _x = v; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["requires non-negative int literals"]) },
+        SemanticRejectionCase { id: "sem-reject-state-map-alias", owner: "state_map_alias_is_rejected", source: "state StateMap<int, int> M; fn main() { let m = M; }", context: RejectionContext::Default, code: "E_STATE_MAP_ALIAS", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-state-map-reassignment", owner: "state_map_reassignment_is_rejected", source: "state StateMap<int, int> M; fn main() { M = StateMap::new(); }", context: RejectionContext::Default, code: "E_STATE_MAP_ALIAS", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-state-map-argument", owner: "state_map_cannot_be_passed_to_user_fn", source: "state StateMap<int, int> M; fn f(StateMap<int, int> m) { let _x = 0; } fn main() { f(M); }", context: RejectionContext::Default, code: "E_STATE_MAP_ALIAS", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-scalar-state-without-hajimari", owner: "scalar_state_requires_hajimari", source: "state int counter; fn read() -> int { return counter; }", context: RejectionContext::Default, code: "E_STATE_HAJIMARI_REQUIRED", message: MessageExpectation::Exact("seiyaku scalar state requires a `hajimari()`/`始まり()` declaration") },
+        SemanticRejectionCase { id: "sem-reject-hajimari-missing-write", owner: "scalar_state_hajimari_reports_every_missing_write", source: "state int first; state int second; hajimari() { first = 0; }", context: RejectionContext::Default, code: "E_STATE_HAJIMARI_INCOMPLETE", message: MessageExpectation::Exact("hajimari() must initialize every scalar state on every normal return or fallthrough path; missing: second") },
+        SemanticRejectionCase { id: "sem-reject-non-map-assignment", owner: "map_assignment_requires_map_target", source: "fn f() { let x = 1; x[0] = 2; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["map assignment expects StateMap<K,V>"]) },
+        SemanticRejectionCase { id: "sem-reject-immutable-local", owner: "immutable_local_reassignment_is_rejected", source: "fn f() { let value = 1; value = 2; }", context: RejectionContext::Default, code: "E_IMMUTABLE_ASSIGNMENT", message: MessageExpectation::Exact("cannot assign to immutable binding `value`; declare a mutable local with `var`") },
+        SemanticRejectionCase { id: "sem-reject-immutable-parameter", owner: "function_parameters_are_immutable", source: "fn f(int value) { value = 2; }", context: RejectionContext::Default, code: "E_IMMUTABLE_ASSIGNMENT", message: MessageExpectation::Exact("cannot assign to immutable binding `value`; declare a mutable local with `var`") },
+        SemanticRejectionCase { id: "sem-reject-break-outside-loop", owner: "break_requires_loop_context", source: "fn f() { break; }", context: RejectionContext::Default, code: "E_BREAK_OUTSIDE_LOOP", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-continue-outside-loop", owner: "continue_requires_loop_context", source: "fn f() { continue; }", context: RejectionContext::Default, code: "E_CONTINUE_OUTSIDE_LOOP", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-state-shadow-let", owner: "state_shadowing_is_rejected_in_let", source: "state int counter; fn f() { let counter = 1; }", context: RejectionContext::Default, code: "E_STATE_SHADOWED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-state-shadow-param", owner: "state_shadowing_is_rejected_in_params", source: "state int counter; fn f(int counter) {}", context: RejectionContext::Default, code: "E_STATE_SHADOWED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-state-shadow-loop", owner: "state_shadowing_is_rejected_in_map_loop_vars", source: "state int counter; state StateMap<int, int> M; fn f() { for (counter, v) in M.take(1) { let _x = v; } }", context: RejectionContext::Default, code: "E_STATE_SHADOWED", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-tuple-equality", owner: "equality_rejects_tuple_types", source: "fn f() { let a = (1, 2); let b = (1, 2); let _x = a == b; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["equality is not supported"]) },
+        SemanticRejectionCase { id: "sem-reject-loop-binding-escape", owner: "for_body_bindings_do_not_escape_loop", source: "fn f() { for i in range(1) { let x = 1; } let _y = x; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["undefined variable"]) },
+        SemanticRejectionCase { id: "sem-reject-pattern-non-tuple", owner: "tuple_pattern_requires_tuple_type", source: "fn f() { let (a, b) = 1; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["tuple destructuring expects a tuple"]) },
+        SemanticRejectionCase { id: "sem-reject-pattern-tuple-arity", owner: "tuple_pattern_requires_arity_match", source: "fn f() { let (a, b, c) = (1, 2); }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["tuple destructuring expects 2 bindings"]) },
+        SemanticRejectionCase { id: "sem-reject-pattern-struct-arity", owner: "struct_pattern_requires_arity_match", source: "struct Pair { int a, int b } fn f() { let (a) = Pair { a: 1, b: 2 }; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["struct destructuring expects 2 bindings"]) },
+        SemanticRejectionCase { id: "sem-reject-test-assert-extra-args", owner: "assert_rejects_extra_args", source: "fn f() { test::assert(true, false); }", context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["assert expects (bool) or (bool, string|int)"]) },
+        SemanticRejectionCase { id: "sem-reject-state-map-json-key", owner: "state_map_key_type_is_validated", source: "state StateMap<Json, int> M; fn f() {}", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["StateMap key type `Json` is not supported"]) },
+        SemanticRejectionCase { id: "sem-reject-field-assignment", owner: "field_assignment_is_rejected", source: "fn f() { let t = (1, 2); t.0 = 3; }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["assignment target must be"]) },
+        SemanticRejectionCase { id: "sem-reject-view-debug-log", owner: "view_entrypoints_reject_observable_debug_logging", source: "seiyaku Demo { view fn inspect() { debug::info(42); } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["view", "host side effects"]) },
+        SemanticRejectionCase { id: "sem-reject-source-vector-length", owner: "vector_length_control_is_not_a_source_builtin", source: "fn f() { runtime::set_vector_length(8); }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["unknown function or builtin `runtime::set_vector_length`"]) },
+        SemanticRejectionCase { id: "sem-reject-public-trigger-event", owner: "public_entrypoints_reject_trigger_event", source: "seiyaku Demo { kotoage fn f() authorize(\"InspectTrigger\") { let _ev = context::trigger_event(); } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["cannot use `context::trigger_event` here"]) },
+        SemanticRejectionCase { id: "sem-reject-view-ensure", owner: "view_entrypoints_reject_ensure", source: "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.ensure(key: 7, default: 9); } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["`view fn` functions cannot use mutating map helper `ensure`"]) },
+        SemanticRejectionCase { id: "sem-reject-view-map-remove", owner: "view_entrypoints_reject_state_map_remove", source: "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> Option<int> { return balances.remove(7); } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["view function `f` cannot perform durable state mutation"]) },
+        SemanticRejectionCase { id: "sem-reject-view-state-assignment", owner: "view_entrypoints_reject_direct_durable_state_assignment", source: "seiyaku Demo { state int counter; hajimari() { counter = 0; } view fn f() -> int { counter = 1; return counter; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["view function `f` cannot perform durable state mutation"]) },
+        SemanticRejectionCase { id: "sem-reject-view-map-assignment", owner: "view_entrypoints_reject_state_map_mutation", source: "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { balances[7] = 9; return 1; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["view function `f` cannot perform durable state mutation"]) },
+        SemanticRejectionCase { id: "sem-reject-view-transitive-mutation", owner: "view_entrypoints_reject_transitive_durable_state_mutation", source: "seiyaku Demo { state int counter; hajimari() { counter = 0; } fn helper() { counter = counter + 1; } view fn f() -> int { helper(); return counter; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["view function `f` cannot call `helper` because `helper` performs durable state mutation"]) },
+        SemanticRejectionCase { id: "sem-reject-invoke-outside-test", owner: "invoke_entrypoint_rejects_non_test_functions", source: include_str!("semantic/case_sources/invoke_entrypoint_rejects_non_test_functions_1.ko"), context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["only available inside #[test]"]) },
+        SemanticRejectionCase { id: "sem-reject-invoke-dynamic-target", owner: "invoke_entrypoint_rejects_non_literal_target", source: include_str!("semantic/case_sources/invoke_entrypoint_rejects_non_literal_target_1.ko"), context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["requires a literal public or lifecycle target"]) },
+        SemanticRejectionCase { id: "sem-reject-invoke-non-json-payload", owner: "invoke_entrypoint_rejects_non_json_payload", source: include_str!("semantic/case_sources/invoke_entrypoint_rejects_non_json_payload_1.ko"), context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["expects a Json payload"]) },
+        SemanticRejectionCase { id: "sem-reject-invoke-internal-target", owner: "invoke_entrypoint_rejects_internal_target", source: include_str!("semantic/case_sources/invoke_entrypoint_rejects_internal_target_1.ko"), context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["may only target kotoage/view/hajimari/kaizen"]) },
+        SemanticRejectionCase { id: "sem-reject-actor-helper-outside-test", owner: "actor_helpers_reject_non_test_functions", source: include_str!("semantic/case_sources/actor_helpers_reject_non_test_functions_1.ko"), context: RejectionContext::Test, code: "", message: MessageExpectation::All(&["only available inside #[test]"]) },
+        SemanticRejectionCase { id: "sem-reject-generic-execute-instruction", owner: "generic_execute_instruction_is_not_a_builtin", source: "fn f(bytes payload) { execute_instruction(payload); }", context: RejectionContext::Default, code: "", message: MessageExpectation::Exact("unknown function or builtin `execute_instruction`") },
+        SemanticRejectionCase { id: "sem-reject-public-valcom", owner: "public_valcom_operands_are_rejected_in_favour_of_typed_secrets", source: "fn f() -> int { return crypto::valcom(left: 7, right: 11); }", context: RejectionContext::Zk, code: "K2003", message: MessageExpectation::Exact("crypto::valcom expects two typed Secret<int|decimal|quantity> arguments") },
+        SemanticRejectionCase { id: "sem-reject-direct-recursion", owner: "recursive_functions_are_rejected", source: "fn recurse() { recurse(); }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["recursive function calls are not supported in Kotodama V1"]) },
+        SemanticRejectionCase { id: "sem-reject-mutual-recursion", owner: "recursive_functions_are_rejected", source: "fn first() { second(); } fn second() { first(); }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["recursive function calls are not supported in Kotodama V1"]) },
+        SemanticRejectionCase { id: "sem-reject-view-transitive-zk", owner: "view_entrypoints_reject_transitive_zk_verify", source: "seiyaku Demo { fn helper(bytes payload) { crypto::zk::verify_batch(payload); } view fn f(bytes payload) -> int { helper(payload); return 1; } }", context: RejectionContext::Zk, code: "", message: MessageExpectation::All(&["view function `f` cannot call `helper` because `helper` performs host side effects"]) },
+        SemanticRejectionCase { id: "sem-reject-quantity-plus-int", owner: "quantity_remains_nominal_in_mixed_numeric_operations", source: "seiyaku C { fn f(quantity a, int b) { let _x = a + b; } }", context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["not defined for quantity and int"]) },
+        SemanticRejectionCase { id: "sem-reject-quantity-remainder", owner: "quantity_rejects_remainder_and_negation_surfaces", source: "seiyaku C { fn f(quantity a, quantity b) { let _x = a % b; } }", context: RejectionContext::Default, code: "E_QUANTITY_REMAINDER", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-quantity-negation", owner: "quantity_rejects_remainder_and_negation_surfaces", source: "seiyaku C { fn f(quantity a) { let _x = -a; } }", context: RejectionContext::Default, code: "E_QUANTITY_NEGATION", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-trigger-json-duplicate", owner: "trigger_metadata_json_parse_uses_json_literal_diagnostics", source: include_str!("semantic/case_sources/trigger_metadata_json_parse_uses_json_literal_diagnostics_1.ko"), context: RejectionContext::Default, code: "E_JSON_DUPLICATE_KEY", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-trigger-json-malformed", owner: "trigger_metadata_json_parse_uses_json_literal_diagnostics", source: include_str!("semantic/case_sources/trigger_metadata_json_parse_uses_json_literal_diagnostics_2.ko"), context: RejectionContext::Default, code: "E_JSON_LITERAL_INVALID", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-trigger-data-matcher", owner: "trigger_decl_rejects_invalid_data_matcher_literal", source: include_str!("semantic/case_sources/trigger_decl_rejects_invalid_data_matcher_literal_1.ko"), context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["invalid `asset_definition` matcher literal"]) },
+        SemanticRejectionCase { id: "sem-reject-trigger-authority", owner: "trigger_decl_rejects_invalid_authority", source: include_str!("semantic/case_sources/trigger_decl_rejects_invalid_authority_1.ko"), context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["invalid trigger authority"]) },
+        SemanticRejectionCase { id: "sem-reject-trigger-non-kotoage", owner: "trigger_decl_requires_kotoage_entrypoint", source: include_str!("semantic/case_sources/trigger_decl_requires_kotoage_entrypoint_1.ko"), context: RejectionContext::Default, code: "", message: MessageExpectation::All(&["`kotoage`/`言挙げ` function"]) },
+        SemanticRejectionCase { id: "sem-reject-query-raw-bytes", owner: "typed_core_singular_queries_reject_raw_bytes", source: "fn account(bytes raw) { let _view = ledger::query::account(raw); }", context: RejectionContext::Default, code: "E_QUERY_KEY_TYPE", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-discarded-branch-tail", owner: "discarded_branch_tail_does_not_count_as_function_return_coverage", source: include_str!("semantic/case_sources/discarded_branch_tail_does_not_count_as_function_return_coverage_1.ko"), context: RejectionContext::Default, code: "E_MISSING_RETURN", message: MessageExpectation::Ignore },
+        SemanticRejectionCase { id: "sem-reject-context-free-divergence", owner: "wholly_divergent_expression_without_a_type_context_fails_closed", source: include_str!("semantic/case_sources/wholly_divergent_expression_without_a_type_context_fails_closed_1.ko"), context: RejectionContext::Default, code: "E_DIVERGING_EXPRESSION_CONTEXT", message: MessageExpectation::Ignore },
+    ];
+
+    #[test]
+    fn semantic_rejection_case_registry() {
+        let mut seen = std::collections::BTreeSet::new();
+        for case in SEMANTIC_REJECTION_CASES {
+            assert!(
+                seen.insert(case.id),
+                "duplicate semantic rejection case ID: {}",
+                case.id
+            );
+            let program = parse(case.source)
+                .unwrap_or_else(|error| panic!("{} ({}) must parse: {error}", case.id, case.owner));
+            let result = match case.context {
+                RejectionContext::Default => analyze(&program),
+                RejectionContext::Test => analyze_test(&program),
+                RejectionContext::Zk => SemanticContext::with_zk_enabled(true).analyze(&program),
+            };
+            let error = match result {
+                Ok(_) => panic!("{} ({}) must fail semantic analysis", case.id, case.owner),
+                Err(error) => error,
+            };
+            if !case.code.is_empty() {
+                assert_eq!(error.code, case.code, "{} ({})", case.id, case.owner);
+            }
+            match case.message {
+                MessageExpectation::Ignore => {}
+                MessageExpectation::Exact(expected) => {
+                    assert_eq!(error.message, expected, "{} ({})", case.id, case.owner);
+                }
+                MessageExpectation::All(parts) => {
+                    for part in parts {
+                        assert!(
+                            error.message.contains(*part),
+                            "{} ({}): expected message {:?} to contain {:?}",
+                            case.id,
+                            case.owner,
+                            error.message,
+                            part
+                        );
+                    }
+                }
+                MessageExpectation::Any(parts) => {
+                    assert!(
+                        parts.iter().any(|part| error.message.contains(*part)),
+                        "{} ({}): expected message {:?} to contain one of {:?}",
+                        case.id,
+                        case.owner,
+                        error.message,
+                        parts
+                    );
+                }
+            }
+        }
     }
 
     fn returned_expr(source: &str) -> TypedExpr {
@@ -15953,8 +16126,8 @@ mod tests {
         *function.body.tail.expect("function tail expression")
     }
 
-    #[test]
-    fn list_literals_infer_exact_or_contextual_capacity() {
+    internal_test_registry!(semantic_internal_cases_02 {
+        case list_literals_infer_exact_or_contextual_capacity => {
         let exact = function_tail("fn exact() -> List<int, 2> { [1, 2] }");
         assert_eq!(exact.ty, Type::List(Box::new(Type::Int), 2));
         assert!(matches!(exact.expr, ExprKind::List(ref items) if items.len() == 2));
@@ -15970,10 +16143,9 @@ mod tests {
             panic!("expected List binding");
         };
         assert_eq!(value.ty, Type::List(Box::new(Type::Int), 3));
-    }
+            },
 
-    #[test]
-    fn empty_and_oversized_list_literals_fail_closed() {
+        case empty_and_oversized_list_literals_fail_closed => {
         let empty = function_tail("fn empty() -> List<int, 4> { [] }");
         assert_eq!(empty.ty, Type::List(Box::new(Type::Int), 4));
 
@@ -15983,27 +16155,9 @@ mod tests {
         let values = std::iter::repeat_n("1", 65).collect::<Vec<_>>().join(", ");
         let error = analyze_error(&format!("fn oversized() {{ let values = [{values}]; }}"));
         assert_eq!(error.code, "E_LIST_CAPACITY");
-    }
+            },
 
-    #[test]
-    fn zero_sized_list_elements_are_rejected_at_every_semantic_boundary() {
-        for source in [
-            "struct Empty {} fn typed() -> List<Empty, 1> { [Empty {}] }",
-            "struct Empty {} fn inferred() { let values = [Empty {}]; }",
-            "struct Empty {} fn contextual() { let List<Empty, 2> values = []; }",
-            "struct Empty {} struct Pair { Empty left, Empty right } fn parameter(List<Pair, 1> values) { let _values = values; }",
-            "struct Empty {} fn nested(Option<List<Empty, 1>> value) { let _value = value; }",
-            "struct Empty {} struct Holder { List<Empty, 1> invalid } fn unused() { return; }",
-            "struct Empty {} fn comprehension() { let source = [1]; let values = [Empty {} for item in source]; }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "E_LIST_ZERO_SIZED_ELEMENT", "{source}");
-            assert!(error.message.contains("at least one word"));
-        }
-    }
-
-    #[test]
-    fn contextual_empty_lists_and_one_word_sum_handles_remain_valid() {
+        case contextual_empty_lists_and_one_word_sum_handles_remain_valid => {
         let ordinary = function_tail("fn empty() -> List<int, 4> { [] }");
         assert_eq!(ordinary.ty, Type::List(Box::new(Type::Int), 4));
 
@@ -16025,12 +16179,11 @@ mod tests {
             "struct Holder { List<Value, 1> values } struct Value { int item } fn values() -> List<Value, 1> { [Value { item: 1 }] }",
         );
         assert!(matches!(forward.ty, Type::List(_, 1)));
-    }
+            },
 
-    #[test]
-    fn native_json_rejects_decoded_duplicate_keys_and_oversized_nodes() {
+        case native_json_rejects_decoded_duplicate_keys_and_oversized_nodes => {
         let error = analyze_error(include_str!(
-            "semantic/test_sources/native_json_rejects_decoded_duplicate_keys_and_oversized_nodes_1.ko"
+            "semantic/case_sources/native_json_rejects_decoded_duplicate_keys_and_oversized_nodes_1.ko"
         ));
         assert_eq!(error.code, "E_JSON_DUPLICATE_KEY");
 
@@ -16051,38 +16204,18 @@ mod tests {
             "fn oversized_array() -> Json {{ json [{array_elements}] }}"
         ));
         assert_eq!(error.code, "E_JSON_CAPACITY");
-    }
+            },
 
-    #[test]
-    fn json_parse_literals_fail_during_semantic_analysis() {
-        let duplicate = analyze_error(include_str!(
-            "semantic/test_sources/json_parse_literals_fail_during_semantic_analysis_1.ko"
-        ));
-        assert_eq!(duplicate.code, "E_JSON_DUPLICATE_KEY");
-        assert!(duplicate.message.contains("owner"), "{}", duplicate.message);
-
-        let malformed = analyze_error(include_str!(
-            "semantic/test_sources/json_parse_literals_fail_during_semantic_analysis_2.ko"
-        ));
-        assert_eq!(malformed.code, "E_JSON_LITERAL_INVALID");
-        assert!(
-            malformed.message.contains("Json::parse"),
-            "{}",
-            malformed.message
-        );
-    }
-
-    #[test]
-    fn json_parse_requires_a_direct_literal_but_native_json_remains_typed() {
+        case json_parse_requires_a_direct_literal_but_native_json_remains_typed => {
         for source in [
             include_str!(
-                "semantic/test_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_1.ko"
+                "semantic/case_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_1.ko"
             ),
             include_str!(
-                "semantic/test_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_2.ko"
+                "semantic/case_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_2.ko"
             ),
             include_str!(
-                "semantic/test_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_3.ko"
+                "semantic/case_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_3.ko"
             ),
         ] {
             let dynamic = analyze_error(source);
@@ -16091,32 +16224,13 @@ mod tests {
         }
 
         let native = parse(
-            include_str!("semantic/test_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_4.ko"),
+            include_str!("semantic/case_sources/json_parse_requires_a_direct_literal_but_native_json_remains_typed_4.ko"),
         )
         .expect("lowercase typed native JSON source should parse");
         analyze(&native).expect("lowercase typed native JSON must remain available");
-    }
+            },
 
-    #[test]
-    fn native_json_requires_explicit_result_and_struct_conversion() {
-        let result =
-            analyze_error("fn invalid(Result<int, int> value) -> Json { json { value: value } }");
-        assert_eq!(result.code, "E_JSON_VALUE_TYPE");
-        assert!(result.message.contains("Result"), "{}", result.message);
-
-        let structure = analyze_error(
-            "struct Payload { int value } fn invalid(Payload value) -> Json { json { value: value } }",
-        );
-        assert_eq!(structure.code, "E_JSON_VALUE_TYPE");
-        assert!(
-            structure.message.contains("arbitrary struct"),
-            "{}",
-            structure.message
-        );
-    }
-
-    #[test]
-    fn native_json_rejects_recursive_schema_limits_during_semantic_checking() {
+        case native_json_rejects_recursive_schema_limits_during_semantic_checking => {
         let children = std::iter::repeat_n("json [1, 2, 3, 4]", 64)
             .collect::<Vec<_>>()
             .join(", ");
@@ -16136,10 +16250,9 @@ mod tests {
         ));
         assert_eq!(error.code, "E_JSON_SCHEMA_LIMIT", "{}", error.message);
         assert!(error.message.contains("byte limit"), "{}", error.message);
-    }
+            },
 
-    #[test]
-    fn list_comprehensions_preserve_the_proven_source_maximum() {
+        case list_comprehensions_preserve_the_proven_source_maximum => {
         let expression = function_tail(
             "fn doubled() -> List<int, 8> { let List<int, 8> source = [1, 2]; [value * 2 for value in source if value > 0] }",
         );
@@ -16154,10 +16267,9 @@ mod tests {
         );
         assert_eq!(error.code, "E_LIST_COMPREHENSION_CAPACITY");
         assert!(error.message.contains("filters do not reduce"));
-    }
+            },
 
-    #[test]
-    fn lists_allow_nested_structures_but_reject_resource_handles() {
+        case lists_allow_nested_structures_but_reject_resource_handles => {
         let nested = function_tail(
             "struct Pair { int left, bool right } fn nested() -> List<List<Pair, 2>, 2> { [[Pair { left: 1, right: true }]] }",
         );
@@ -16174,10 +16286,9 @@ mod tests {
             .analyze(&secret_program)
             .expect_err("nested Secret handles must not become List elements");
         assert_eq!(error.code, "E_LIST_RESOURCE_ELEMENT");
-    }
+            },
 
-    #[test]
-    fn every_list_method_has_a_typed_safe_surface() {
+        case every_list_method_has_a_typed_safe_surface => {
         let program = parse(
             "fn methods() -> List<(int, int), 4> {\
                  var List<int, 4> values = [1, 2];\
@@ -16218,10 +16329,9 @@ mod tests {
             .expect("parse distinct List.try_set types"),
         )
         .expect("distinct index/value types may remain positional");
-    }
+            },
 
-    #[test]
-    fn sourced_mutable_list_receiver_retains_its_binding_identity() {
+        case sourced_mutable_list_receiver_retains_its_binding_identity => {
         let source = crate::source::SourceFile::new(
             crate::source::SourceId(41),
             "mutable-list.ko",
@@ -16231,10 +16341,9 @@ mod tests {
             crate::parser::parse_source_spanned(&source, crate::source::FrontendBudget::v1())
                 .expect("parse sourced mutable List receiver");
         analyze(&spanned.program).expect("source provenance must not hide the mutable binding");
-    }
+            },
 
-    #[test]
-    fn list_mutability_does_not_leak_between_sibling_lexical_bindings() {
+        case list_mutability_does_not_leak_between_sibling_lexical_bindings => {
         for (index, body) in [
             "if flag { var List<int, 2> values = [1]; } else { let List<int, 2> values = [1]; values.try_push(2); }",
             "if flag { let List<int, 2> values = [1]; values.try_push(2); } else { var List<int, 2> values = [1]; }",
@@ -16270,10 +16379,9 @@ mod tests {
                 "{body}: {resolved_error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn list_take_accepts_zero_and_rejects_limits_above_source_capacity() {
+        case list_take_accepts_zero_and_rejects_limits_above_source_capacity => {
         let zero = function_tail(
             "fn zero() -> List<int, 1> { let List<int, 4> values = [1, 2]; values.take(0) }",
         );
@@ -16296,35 +16404,19 @@ mod tests {
             let error = analyze_error(source);
             assert_eq!(error.code, code, "{}", error.message);
         }
-    }
+            },
 
-    #[test]
-    fn list_contains_accepts_recursive_durable_aggregates() {
+        case list_contains_accepts_recursive_durable_aggregates => {
         let expression = function_tail(include_str!(
-            "semantic/test_sources/list_contains_accepts_recursive_durable_aggregates_1.ko"
+            "semantic/case_sources/list_contains_accepts_recursive_durable_aggregates_1.ko"
         ));
         assert_eq!(expression.ty, Type::Bool);
         assert!(
             matches!(expression.expr, ExprKind::Call { ref name, .. } if name == LIST_CONTAINS_INTRINSIC)
         );
-    }
+            },
 
-    #[test]
-    fn unchecked_list_reads_and_writes_have_actionable_diagnostics() {
-        let error = analyze_error("fn read() { let values = [1]; let value = values[0]; }");
-        assert_eq!(error.code, "E_LIST_UNSAFE_INDEX");
-        assert!(
-            error.message.contains("values.get(index)")
-                || error.message.contains("list.get(index)")
-        );
-
-        let error = analyze_error("fn write() { var values = [1]; values[0] = 2; }");
-        assert_eq!(error.code, "E_LIST_UNSAFE_INDEX");
-        assert!(error.message.contains("try_set"));
-    }
-
-    #[test]
-    fn decimal_literals_are_exact_canonical_and_preserve_source_spelling() {
+        case decimal_literals_are_exact_canonical_and_preserve_source_spelling => {
         for (spelling, canonical) in [
             ("0.0", "0"),
             ("1.250_0", "1.25"),
@@ -16344,10 +16436,9 @@ mod tests {
             assert_eq!(retained, spelling);
             assert_eq!(value.to_string(), canonical);
         }
-    }
+            },
 
-    #[test]
-    fn decimal_literal_normalizes_before_enforcing_scale_twenty_eight() {
+        case decimal_literal_normalizes_before_enforcing_scale_twenty_eight => {
         let removable = format!("0.{}10", "0".repeat(27));
         let expression = returned_expr(&format!("fn value() -> decimal {{ return {removable}; }}"));
         let ExprKind::DecimalLiteral { value, .. } = expression.expr else {
@@ -16369,10 +16460,9 @@ mod tests {
             "fn value() -> decimal {{ return {nonremovable}; }}"
         ));
         assert_eq!(error.code, "E_DECIMAL_SCALE_OVERFLOW");
-    }
+            },
 
-    #[test]
-    fn int_literal_accepts_both_signed_512_bit_endpoints_and_rejects_neighbors() {
+        case int_literal_accepts_both_signed_512_bit_endpoints_and_rejects_neighbors => {
         fn decimal_plus_one(value: &str) -> String {
             let mut digits = value.as_bytes().to_vec();
             let mut carry = true;
@@ -16416,10 +16506,9 @@ mod tests {
             let error = parse(&source).expect_err("neighbor outside signed 512-bit range");
             assert!(error.contains("E_INT_LITERAL_OVERFLOW"), "{error}");
         }
-    }
+            },
 
-    #[test]
-    fn decimal_literal_accepts_signed_minimum_after_combining_unary_minus() {
+        case decimal_literal_accepts_signed_minimum_after_combining_unary_minus => {
         let mut minimum_bytes = vec![0; MAX_MANTISSA_BYTES];
         minimum_bytes[MAX_MANTISSA_BYTES - 1] = 0x80;
         let minimum = BigInt::from_twos_bytes(&minimum_bytes).expect("signed 512-bit minimum");
@@ -16438,10 +16527,9 @@ mod tests {
             "fn value() -> decimal {{ return {magnitude}.0; }}"
         ));
         assert_eq!(error.code, "E_DECIMAL_MANTISSA_OVERFLOW");
-    }
+            },
 
-    #[test]
-    fn decimal_literal_ignores_leading_zeroes_before_width_checks() {
+        case decimal_literal_ignores_leading_zeroes_before_width_checks => {
         let expression = returned_expr(&format!(
             "fn value() -> decimal {{ return {}1e1; }}",
             "0".repeat(1_000)
@@ -16450,10 +16538,9 @@ mod tests {
             expression.expr,
             ExprKind::DecimalLiteral { ref value, .. } if value.to_string() == "10"
         ));
-    }
+            },
 
-    #[test]
-    fn exact_constant_numeric_arithmetic_uses_runtime_primitives() {
+        case exact_constant_numeric_arithmetic_uses_runtime_primitives => {
         for (source, expected) in [
             ("1.20 + 2.3", "3.5"),
             ("5.0 - 1.25", "3.75"),
@@ -16489,10 +16576,9 @@ mod tests {
             let error = analyze_error(source);
             assert_eq!(error.code, expected_code, "{}", error.message);
         }
-    }
+            },
 
-    #[test]
-    fn exact_literals_inherit_decimal_and_quantity_expression_context() {
+        case exact_literals_inherit_decimal_and_quantity_expression_context => {
         let program = parse(
             "const decimal EIGHTH = 1 / 8; \
              fn value(quantity balance) -> (bool, quantity, quantity) { \
@@ -16519,12 +16605,13 @@ mod tests {
         assert_eq!(scaled.ty, Type::Quantity);
         let ratio = returned_expr("fn ratio(quantity balance) -> decimal { return balance / 2; }");
         assert_eq!(ratio.ty, Type::Decimal);
-    }
+            }
+    });
 
     include!("semantic/tests/numeric_rounding_modes.rs");
 
-    #[test]
-    fn unknown_rounding_spellings_are_rejected() {
+    internal_test_registry!(semantic_internal_cases_03 {
+        case unknown_rounding_spellings_are_rejected => {
         for mode in ["nearest", "bankers", "nearest_toward"] {
             let error = analyze_error(&format!(
                 "fn value() -> decimal {{ 1.0.div_round(\
@@ -16540,10 +16627,9 @@ mod tests {
                 "mode={mode}",
             );
         }
-    }
+            },
 
-    #[test]
-    fn rounded_numeric_methods_reject_noncanonical_signatures() {
+        case rounded_numeric_methods_reject_noncanonical_signatures => {
         let positional = analyze_error(
             "fn value(decimal input) -> decimal { \
                 input.div_round(2.0, 2, Rounding::nearest_even) }",
@@ -16572,10 +16658,9 @@ mod tests {
             ));
             assert_eq!(error.code, "E_INVALID_SCALE", "scale={scale}");
         }
-    }
+            },
 
-    #[test]
-    fn named_numeric_conversions_preserve_failure_and_rounding_policy() {
+        case named_numeric_conversions_preserve_failure_and_rounding_policy => {
         let recoverable = returned_expr(
             "fn convert(decimal value) -> Result<quantity, int> { \
                 return quantity::try_from_decimal(value: value); }",
@@ -16598,10 +16683,9 @@ mod tests {
         assert!(
             matches!(rounded.expr, ExprKind::IntLiteral(ref value) if value.try_to_i64() == Some(2))
         );
-    }
+            },
 
-    #[test]
-    fn named_struct_fields_retain_source_evaluation_order() {
+        case named_struct_fields_retain_source_evaluation_order => {
         let expr = returned_expr(
             "struct Transfer { int source, string destination, quantity amount } fn build() -> Transfer { return Transfer { amount: 10, destination: \"sink\", source: 7 }; }",
         );
@@ -16622,31 +16706,9 @@ mod tests {
         assert!(
             matches!(fields[2].1.expr, ExprKind::IntLiteral(ref value) if value == &BigInt::from(7_i64))
         );
-    }
+            },
 
-    #[test]
-    fn struct_literals_reject_unknown_missing_and_positional_fields() {
-        for (source, code) in [
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1, second: \"two\", third: 3 }; }",
-                "E_UNKNOWN_STRUCT_FIELD",
-            ),
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair { first: 1 }; }",
-                "E_MISSING_STRUCT_FIELD",
-            ),
-            (
-                "struct Pair { int first, string second } fn build() -> Pair { return Pair(1, \"two\"); }",
-                "E_POSITIONAL_STRUCT",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, code, "{}", error.message);
-        }
-    }
-
-    #[test]
-    fn named_user_call_arguments_are_reordered_to_parameter_order() {
+        case named_user_call_arguments_are_reordered_to_parameter_order => {
         let program = parse(
             "fn target(int first, string second) -> int { return first; } fn main() -> int { return target(second: \"two\", first: 1); }",
         )
@@ -16674,10 +16736,9 @@ mod tests {
         assert!(matches!(args[0].expr, ExprKind::IntLiteral(ref value) if value == &BigInt::one()));
         assert!(matches!(args[1].expr, ExprKind::String(ref value) if value == "two"));
         assert_eq!(evaluation_order, &[1, 0]);
-    }
+            },
 
-    #[test]
-    fn named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments() {
+        case named_user_calls_reject_unknown_missing_and_ambiguous_positional_arguments => {
         for (source, code) in [
             (
                 "fn target(int first, string second) {} fn main() { target(first: 1, third: \"three\"); }",
@@ -16700,10 +16761,9 @@ mod tests {
             parse("fn target(int left, int right) {} fn main() { target(right: 2, left: 1); }")
                 .expect("parse repeated-type named call");
         analyze(&named).expect("named repeated-type call should type-check");
-    }
+            },
 
-    #[test]
-    fn named_argument_plans_reject_optional_holes_without_compacting_abi_slots() {
+        case named_argument_plans_reject_optional_holes_without_compacting_abi_slots => {
         let parameters = vec![
             "required".to_owned(),
             "first_optional".to_owned(),
@@ -16766,37 +16826,17 @@ mod tests {
         .expect("a required trailer unambiguously follows an omitted optional payload");
         assert_eq!(interior.ordered.len(), 2);
         assert_eq!(interior.evaluation_order, [0, 1]);
-    }
+            },
 
-    #[test]
-    fn privileged_and_effectful_calls_with_three_parameters_require_names() {
-        let privileged = analyze_error(
-            "kotoage fn publish(int first, string second, bool third) authorize(\"Publish\") {} fn main() { publish(1, \"two\", true); }",
-        );
-        assert_eq!(privileged.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let effectful = analyze_error(
-            "fn main(AccountId account, Name key, Json value) { ledger::account::set_detail(account, key, value); }",
-        );
-        assert_eq!(effectful.code, "E_NAMED_ARGUMENTS_REQUIRED");
-
-        let transitive = analyze_error(
-            "fn sink(AccountId account, Name key, Json value) { ledger::account::set_detail(account: account, key: key, value: value); } fn wrapper(AccountId account, Name key, Json value) { sink(account: account, key: key, value: value); } fn main(AccountId account, Name key, Json value) { wrapper(account, key, value); }",
-        );
-        assert_eq!(transitive.code, "E_NAMED_ARGUMENTS_REQUIRED");
-    }
-
-    #[test]
-    fn named_method_arguments_do_not_mix_with_the_receiver() {
+        case named_method_arguments_do_not_mix_with_the_receiver => {
         let program = parse(
             "fn lookup(Json object, Name key) -> Option<int> { return object.get_int(key: key); }",
         )
         .expect("parse named method call");
         analyze(&program).expect("implicit receiver must not count as a positional argument");
-    }
+            },
 
-    #[test]
-    fn pagination_calls_require_offset_and_limit_names() {
+        case pagination_calls_require_offset_and_limit_names => {
         let positional =
             analyze_error("fn page(bytes path) -> bytes { return state::keys(path, 0, 10); }");
         assert_eq!(positional.code, "E_NAMED_ARGUMENTS_REQUIRED");
@@ -16806,10 +16846,9 @@ mod tests {
         )
         .expect("parse named pagination call");
         analyze(&named).expect("named pagination call should type-check");
-    }
+            },
 
-    #[test]
-    fn durable_state_calls_reject_legacy_name_path_carriers() {
+        case durable_state_calls_reject_legacy_name_path_carriers => {
         for source in [
             "fn read() { let _value = state::get(Name::parse(\"legacy\")); }",
             "fn write(bytes value) { state::set(path: Name::parse(\"legacy\"), value: value); }",
@@ -16830,96 +16869,9 @@ mod tests {
         )
         .expect("parse StatePath-producing helper");
         analyze(&canonical).expect("base.path must produce a state-call-compatible bytes value");
-    }
+            },
 
-    #[test]
-    fn state_path_method_rejects_wrong_receiver_and_segment_types() {
-        for source in [
-            "fn invalid(string base) { let _path = base.path(1); }",
-            "fn invalid(Name base) { let _path = base.path(true); }",
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "K2003", "{source}");
-            assert_eq!(error.message, "path expects (Name, int|bytes)", "{source}");
-        }
-    }
-
-    #[test]
-    fn duplicate_top_level_declarations_are_rejected() {
-        let cases = [
-            (
-                "fn repeated() {} fn repeated() {}",
-                "duplicate function `repeated`",
-            ),
-            (
-                "struct Repeated { int value; } struct Repeated { int value; }",
-                "duplicate type `Repeated`",
-            ),
-            (
-                "state int repeated; state int repeated;",
-                "duplicate state `repeated`",
-            ),
-            (
-                "const int repeated = 1; const int repeated = 2;",
-                "duplicate const `repeated`",
-            ),
-        ];
-
-        for (source, expected) in cases {
-            let err = analyze_error(source);
-            assert_eq!(err.message, expected);
-        }
-    }
-
-    #[test]
-    fn cross_kind_declaration_collisions_are_rejected() {
-        let err = analyze_error("struct Shared { int value; } fn Shared() {}");
-        assert_eq!(err.code, "E_DUPLICATE_DECLARATION");
-        assert_eq!(
-            err.message,
-            "declaration name `Shared` is already used by a type"
-        );
-    }
-
-    #[test]
-    fn compiler_owned_declaration_names_are_rejected() {
-        for (source, expected) in [
-            (
-                "fn account_id(string value) -> int { return 1; }",
-                "function `account_id` uses a compiler-reserved name",
-            ),
-            (
-                "fn __kotodama_link_private() {}",
-                "function `__kotodama_link_private` uses a compiler-reserved name",
-            ),
-            (
-                "struct Option { int value; }",
-                "type `Option` uses a compiler-reserved name",
-            ),
-        ] {
-            let error = analyze_error(source);
-            assert_eq!(error.code, "E_RESERVED_DECLARATION");
-            assert_eq!(error.message, expected);
-        }
-    }
-
-    #[test]
-    fn duplicate_function_parameters_are_rejected() {
-        let err = analyze_error("fn repeated(int value, bool value) {}");
-        assert_eq!(
-            err.message,
-            "duplicate parameter `value` in function `repeated`"
-        );
-    }
-
-    #[test]
-    fn duplicate_struct_fields_are_rejected() {
-        let err = analyze_error("struct Repeated { int value; bool value; }");
-        assert_eq!(err.message, "duplicate field `value` in type `Repeated`");
-    }
-
-    #[test]
-    fn error_codes_are_contract_global_and_require_is_typed() {
+        case error_codes_are_contract_global_and_require_is_typed => {
         let duplicate = analyze_error(
             "error enum Payment { Unauthorized = 1001 } \
              error enum Settlement { Expired = 1001 }",
@@ -16956,10 +16908,9 @@ mod tests {
                 "unexpected error for `{invalid}`: {error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn semantic_analysis_rejects_ast_parameters_without_types() {
+        case semantic_analysis_rejects_ast_parameters_without_types => {
         let mut program = parse("fn f(int value) {}").expect("parse typed parameter");
         let Item::Function(function) = &mut program.items[0] else {
             panic!("expected function")
@@ -16967,10 +16918,9 @@ mod tests {
         function.params[0].ty = None;
         let err = analyze(&program).expect_err("typeless parameter AST must be rejected");
         assert_eq!(err.message, "parameter `value` requires an explicit type");
-    }
+            },
 
-    #[test]
-    fn semantic_analysis_rejects_ast_consts_without_types() {
+        case semantic_analysis_rejects_ast_consts_without_types => {
         let mut program = parse("const int VALUE = 1;").expect("parse typed const");
         let Item::Const(declaration) = &mut program.items[0] else {
             panic!("expected const")
@@ -16978,33 +16928,9 @@ mod tests {
         declaration.ty = None;
         let err = analyze(&program).expect_err("typeless const AST must be rejected");
         assert_eq!(err.message, "const `VALUE` requires an explicit type");
-    }
+            },
 
-    #[test]
-    fn unknown_path_and_generic_types_are_rejected() {
-        let path_err = analyze_error("fn use_missing(Missing value) {}");
-        assert_eq!(path_err.message, "unknown type `Missing`");
-
-        let generic_err = analyze_error("fn generic(Missing<int> value) {}");
-        assert_eq!(generic_err.message, "unknown generic type `Missing`");
-    }
-
-    #[test]
-    fn opaque_host_capability_types_are_not_source_types() {
-        for name in [
-            "AxtDescriptor",
-            "AssetHandle",
-            "ProofBlob",
-            "SoracloudRequest",
-            "SoracloudResponse",
-        ] {
-            let error = analyze_error(&format!("fn f({name} value) {{}}"));
-            assert_eq!(error.message, format!("unknown type `{name}`"));
-        }
-    }
-
-    #[test]
-    fn option_and_result_type_expressions_are_recognized() {
+        case option_and_result_type_expressions_are_recognized => {
         let context = SemanticContext::new();
         let option = TypeExpr::Generic {
             base: "Option".into(),
@@ -17047,10 +16973,9 @@ mod tests {
             "unexpected error: {}",
             unsupported.message
         );
-    }
+            },
 
-    #[test]
-    fn forward_declared_struct_types_are_accepted() {
+        case forward_declared_struct_types_are_accepted => {
         let program = parse(
             "struct First { Second second; } \
              struct Second { int value; } \
@@ -17058,10 +16983,9 @@ mod tests {
         )
         .expect("source should parse");
         analyze(&program).expect("forward-declared struct references should resolve");
-    }
+            },
 
-    #[test]
-    fn reusable_context_clears_all_declaration_registries() {
+        case reusable_context_clears_all_declaration_registries => {
         let context = SemanticContext::new();
         let declared = parse(
             "struct SessionOnly { int value; } \
@@ -17080,10 +17004,9 @@ mod tests {
         context
             .analyze(&declared)
             .expect("context remains reusable after a failed analysis");
-    }
+            },
 
-    #[test]
-    fn internal_named_struct_references_are_nominal() {
+        case internal_named_struct_references_are_nominal => {
         let alpha = Type::NamedStruct("Alpha".to_string());
         let another_alpha = Type::NamedStruct("Alpha".to_string());
         let beta = Type::NamedStruct("Beta".to_string());
@@ -17093,29 +17016,9 @@ mod tests {
         let err = ensure_assignable(&alpha, &beta)
             .expect_err("unrelated named struct references must not be assignable");
         assert!(err.message.contains("expected Alpha, got Beta"));
-    }
+            },
 
-    #[test]
-    fn cyclic_value_structs_are_rejected_before_resolution() {
-        let direct = analyze_error("struct Node { Node next; } state Node root;");
-        assert_eq!(
-            direct.message,
-            "cyclic value struct definition: Node -> Node"
-        );
-
-        let indirect = analyze_error(
-            "struct Left { Right right; } \
-             struct Right { Left left; } \
-             state Left root;",
-        );
-        assert_eq!(
-            indirect.message,
-            "cyclic value struct definition: Left -> Right -> Left"
-        );
-    }
-
-    #[test]
-    fn get_private_input_requires_build_configured_zk_mode() {
+        case get_private_input_requires_build_configured_zk_mode => {
         let err = analyze_error("fn read() -> int { return crypto::private_input(0); }");
         assert_eq!(
             err.message,
@@ -17127,45 +17030,40 @@ mod tests {
         SemanticContext::with_zk_enabled(true)
             .analyze(&program)
             .expect("build-configured ZK mode should permit private input access");
-    }
+            },
 
-    #[test]
-    fn return_type_match() {
+        case return_type_match => {
         let ok1 = analyze(&parse("fn f() -> bool { return true; } ").unwrap());
         assert!(ok1.is_ok());
         let ok2 = analyze(&parse("fn g() -> int { return 1; } ").unwrap());
         assert!(ok2.is_ok());
         let ok3 = analyze(&parse("fn h() { return; } ").unwrap());
         assert!(ok3.is_ok());
-    }
+            },
 
-    #[test]
-    fn return_type_mismatch() {
+        case return_type_mismatch => {
         let err = analyze(&parse("fn f() -> bool { return 1; } ").unwrap());
         assert!(err.is_err());
         let err2 = analyze(&parse("fn h() { return 1; } ").unwrap());
         assert!(err2.is_err());
-    }
+            },
 
-    #[test]
-    fn non_unit_must_return_all_paths() {
+        case non_unit_must_return_all_paths => {
         let err = analyze(&parse("fn f() -> int { if true { return 1; } } ").unwrap());
         assert!(err.is_err());
         let ok =
             analyze(&parse("fn g() -> int { if true { return 1; } else { return 2; } } ").unwrap());
         assert!(ok.is_ok());
-    }
+            },
 
-    #[test]
-    fn return_value_requires_declared_type() {
+        case return_value_requires_declared_type => {
         let err = analyze(&parse("fn f() { return 1; } ").unwrap());
         assert!(err.is_err());
         let ok = analyze(&parse("fn g() { return; } ").unwrap());
         assert!(ok.is_ok());
-    }
+            },
 
-    #[test]
-    fn param_type_enforcement_primitives() {
+        case param_type_enforcement_primitives => {
         // Boolean-to-integer coercion is intentionally absent from V1.
         let bool_arithmetic = analyze(&parse("fn f(bool x) { let y = x + 1; } ").unwrap());
         assert!(bool_arithmetic.is_err());
@@ -17175,10 +17073,9 @@ mod tests {
         // Canonical parameters always declare their type.
         let ok = analyze(&parse("fn h(int x, int y) -> int { return x + y; } ").unwrap());
         assert!(ok.is_ok());
-    }
+            },
 
-    #[test]
-    fn typed_id_parameters_reject_arithmetic() {
+        case typed_id_parameters_reject_arithmetic => {
         // Typed ledger identifiers are not numeric.
         let err = analyze(&parse("fn f(AccountId who) { let y = who + 1; } ").unwrap());
         assert!(err.is_err());
@@ -17186,10 +17083,9 @@ mod tests {
         let ok =
             analyze(&parse("fn g(AccountId a, AccountId b) -> bool { return a == b; } ").unwrap());
         assert!(ok.is_ok());
-    }
+            },
 
-    #[test]
-    fn tuple_bindings_flatten_members() {
+        case tuple_bindings_flatten_members => {
         let program = parse("fn f() { let pair = (1, 2); } ").unwrap();
         let typed = analyze(&program).expect("analysis ok");
         let TypedItem::Function(func) = &typed.items[0];
@@ -17207,10 +17103,9 @@ mod tests {
             .map(|name| name.rsplit("::").next().unwrap().to_string())
             .collect();
         assert_eq!(suffixes, vec!["pair", "pair#0", "pair#1"]);
-    }
+            },
 
-    #[test]
-    fn struct_destructuring_uses_declaration_order_for_out_of_order_literals() {
+        case struct_destructuring_uses_declaration_order_for_out_of_order_literals => {
         let program = parse(
             "struct Pair { int first, string second } \
              fn f() { \
@@ -17256,10 +17151,9 @@ mod tests {
         assert!(is_projection(binding("pair#1"), Some("pair"), "1"));
         assert!(is_projection(binding("left"), None, "0"));
         assert!(is_projection(binding("right"), None, "1"));
-    }
+            },
 
-    #[test]
-    fn state_map_iteration_accepts_pointer_keys() {
+        case state_map_iteration_accepts_pointer_keys => {
         let program = parse(
             "state StateMap<Name, int> Items; \
              fn main() { \
@@ -17270,10 +17164,9 @@ mod tests {
         )
         .expect("parse state map");
         analyze(&program).expect("canonical StateMap iteration supports typed pointer keys");
-    }
+            },
 
-    #[test]
-    fn static_state_map_iteration_limit_is_inclusive_and_fail_closed() {
+        case static_state_map_iteration_limit_is_inclusive_and_fail_closed => {
         for iteration in ["M.take(64)", "M.range(10, 74)"] {
             let program = parse(&format!(
                 "state StateMap<int, int> M; \
@@ -17301,102 +17194,9 @@ mod tests {
                 format!("`{expected_form}` span 65 exceeds the Kotodama V1 limit 64")
             );
         }
-    }
+            },
 
-    #[test]
-    fn dynamic_map_take_rejects_non_literal_bounds() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main(int n) { \
-                 for (k, v) in M.take(n) { \
-                     let _x = v; \
-                 } \
-             }",
-        )
-        .expect("parse dynamic take");
-        let error = analyze(&program).expect_err("dynamic take must fail closed in V1");
-        assert!(
-            error
-                .message
-                .contains("requires a non-negative int literal")
-        );
-    }
-
-    #[test]
-    fn dynamic_map_range_rejects_non_literal_bounds() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main(int start, int end) { \
-                 for (k, v) in M.range(start, end) { \
-                     let _x = v; \
-                 } \
-             }",
-        )
-        .expect("parse dynamic range");
-        let error = analyze(&program).expect_err("dynamic range must fail closed in V1");
-        assert!(error.message.contains("requires non-negative int literals"));
-    }
-
-    #[test]
-    fn state_map_alias_is_rejected() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main() { \
-                 let m = M; \
-             }",
-        )
-        .expect("parse state map alias");
-        let err = analyze(&program).expect_err("aliasing a state map should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn state_map_reassignment_is_rejected() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn main() { \
-                 M = StateMap::new(); \
-             }",
-        )
-        .expect("parse state map reassignment");
-        let err = analyze(&program).expect_err("reassigning a state map should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn state_map_cannot_be_passed_to_user_fn() {
-        let program = parse(
-            "state StateMap<int, int> M; \
-             fn f(StateMap<int, int> m) { let _x = 0; } \
-             fn main() { f(M); }",
-        )
-        .expect("parse state map arg");
-        let err = analyze(&program).expect_err("passing state map to user fn should error");
-        assert_eq!(err.code, "E_STATE_MAP_ALIAS");
-    }
-
-    #[test]
-    fn scalar_state_requires_hajimari() {
-        let err = analyze_error("state int counter; fn read() -> int { return counter; }");
-        assert_eq!(err.code, "E_STATE_HAJIMARI_REQUIRED");
-        assert_eq!(
-            err.message,
-            "seiyaku scalar state requires a `hajimari()`/`始まり()` declaration"
-        );
-    }
-
-    #[test]
-    fn scalar_state_hajimari_reports_every_missing_write() {
-        let err = analyze_error("state int first; state int second; hajimari() { first = 0; }");
-        assert_eq!(err.code, "E_STATE_HAJIMARI_INCOMPLETE");
-        assert_eq!(
-            err.message,
-            "hajimari() must initialize every scalar state on every normal return or fallthrough path; missing: second"
-        );
-    }
-
-    #[test]
-    fn scalar_state_initialization_intersects_conditional_paths() {
+        case scalar_state_initialization_intersects_conditional_paths => {
         let accepted = parse(
             "state int value; \
              hajimari() { if true { value = 1; } else { value = 2; } }",
@@ -17409,10 +17209,9 @@ mod tests {
              hajimari() { if true { value = 1; } }",
         );
         assert_eq!(err.code, "E_STATE_HAJIMARI_INCOMPLETE");
-    }
+            },
 
-    #[test]
-    fn scalar_state_initialization_checks_early_returns() {
+        case scalar_state_initialization_checks_early_returns => {
         let err = analyze_error(
             "state int value; \
              hajimari() { if true { return; } value = 1; }",
@@ -17425,10 +17224,9 @@ mod tests {
         )
         .expect("parse initialized early return");
         analyze(&accepted).expect("every normal exit initializes scalar state");
-    }
+            },
 
-    #[test]
-    fn scalar_state_initialization_does_not_trust_optional_execution() {
+        case scalar_state_initialization_does_not_trust_optional_execution => {
         let loop_error = analyze_error(
             "state int value; \
              hajimari() { for index in range(1) { value = index; } }",
@@ -17441,10 +17239,9 @@ mod tests {
              hajimari() { let ignored = false && seed(); }",
         );
         assert_eq!(short_circuit_error.code, "E_STATE_HAJIMARI_INCOMPLETE");
-    }
+            },
 
-    #[test]
-    fn scalar_state_hajimari_accepts_transitive_complete_initialization() {
+        case scalar_state_hajimari_accepts_transitive_complete_initialization => {
         let program = parse(
             "state int counter; \
              struct Ledger { int total; } \
@@ -17454,51 +17251,21 @@ mod tests {
         )
         .expect("parse transitive scalar hajimari");
         analyze(&program).expect("transitive hajimari writes should initialize every scalar state");
-    }
+            },
 
-    #[test]
-    fn map_assignment_requires_map_target() {
-        let program = parse("fn f() { let x = 1; x[0] = 2; }").expect("parse map assignment");
-        let err = analyze(&program).expect_err("non-map assignment should error");
-        assert!(err.message.contains("map assignment expects StateMap<K,V>"));
-    }
-
-    #[test]
-    fn assignment_rejects_bool_to_int() {
+        case assignment_rejects_bool_to_int => {
         let program =
             parse("fn f() { var int x = true; x = false; }").expect("parse bool assignment");
         analyze(&program).expect_err("bool assignment must not coerce to int");
-    }
+            },
 
-    #[test]
-    fn immutable_local_reassignment_is_rejected() {
-        let err = analyze_error("fn f() { let value = 1; value = 2; }");
-        assert_eq!(err.code, "E_IMMUTABLE_ASSIGNMENT");
-        assert_eq!(
-            err.message,
-            "cannot assign to immutable binding `value`; declare a mutable local with `var`"
-        );
-    }
-
-    #[test]
-    fn mutable_local_reassignment_is_accepted() {
+        case mutable_local_reassignment_is_accepted => {
         let program = parse("fn f() -> int { var value = 1; value += 2; return value; }")
             .expect("parse mutable binding");
         analyze(&program).expect("var bindings should permit reassignment");
-    }
+            },
 
-    #[test]
-    fn function_parameters_are_immutable() {
-        let err = analyze_error("fn f(int value) { value = 2; }");
-        assert_eq!(err.code, "E_IMMUTABLE_ASSIGNMENT");
-        assert_eq!(
-            err.message,
-            "cannot assign to immutable binding `value`; declare a mutable local with `var`"
-        );
-    }
-
-    #[test]
-    fn local_declarations_cannot_duplicate_or_shadow_bindings() {
+        case local_declarations_cannot_duplicate_or_shadow_bindings => {
         for source in [
             "fn f() { let value = 1; let value = 2; }",
             "fn f(int value) { let value = 2; }",
@@ -17506,10 +17273,9 @@ mod tests {
         ] {
             analyze_error(source);
         }
-    }
+            },
 
-    #[test]
-    fn parameters_and_locals_cannot_shadow_any_source_declaration() {
+        case parameters_and_locals_cannot_shadow_any_source_declaration => {
         for source in [
             "seiyaku App { fn helper() {} fn inspect(int helper) {} }",
             "seiyaku App { struct Receipt { int value; } fn inspect() { let Receipt = 1; } }",
@@ -17522,61 +17288,18 @@ mod tests {
                 "unexpected shadowing error for {source}: {error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn source_unit_identity_cannot_be_redeclared_inside_the_unit() {
+        case source_unit_identity_cannot_be_redeclared_inside_the_unit => {
         let program = parse("seiyaku App { fn App() {} }").expect("parse identity collision");
         let error = analyze(&program).expect_err("unit identity collision must be rejected");
         assert!(
             error.message.contains("already used by a source unit"),
             "{error:?}"
         );
-    }
+            },
 
-    #[test]
-    fn break_requires_loop_context() {
-        let program = parse("fn f() { break; }").expect("parse break");
-        let err = analyze(&program).expect_err("break outside loop should error");
-        assert_eq!(err.code, "E_BREAK_OUTSIDE_LOOP");
-    }
-
-    #[test]
-    fn continue_requires_loop_context() {
-        let program = parse("fn f() { continue; }").expect("parse continue");
-        let err = analyze(&program).expect_err("continue outside loop should error");
-        assert_eq!(err.code, "E_CONTINUE_OUTSIDE_LOOP");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_let() {
-        let program =
-            parse("state int counter; fn f() { let counter = 1; }").expect("parse shadowing let");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_params() {
-        let program =
-            parse("state int counter; fn f(int counter) {}").expect("parse shadowing param");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn state_shadowing_is_rejected_in_map_loop_vars() {
-        let program = parse(
-            "state int counter; state StateMap<int, int> M; \
-             fn f() { for (counter, v) in M.take(1) { let _x = v; } }",
-        )
-        .expect("parse shadowing loop vars");
-        let err = analyze(&program).expect_err("state shadowing should error");
-        assert_eq!(err.code, "E_STATE_SHADOWED");
-    }
-
-    #[test]
-    fn c_style_for_is_rejected_before_semantic_analysis() {
+        case c_style_for_is_rejected_before_semantic_analysis => {
         for source in [
             "fn f() { for let pair = (1, 2); pair.0 < 3; {} }",
             "fn f() { for let i = 0; i < 1; let pair = (1, 2) {} }",
@@ -17584,10 +17307,9 @@ mod tests {
             let err = parse(source).expect_err("C-style loops are outside the V1 surface");
             assert!(err.contains("only `for item in range(end)`"));
         }
-    }
+            },
 
-    #[test]
-    fn manually_constructed_while_ast_cannot_bypass_v1_frontend_rules() {
+        case manually_constructed_while_ast_cannot_bypass_v1_frontend_rules => {
         let mut program = parse("fn f() {}").expect("parse base program");
         let Item::Function(function) = &mut program.items[0] else {
             panic!("expected function item");
@@ -17601,10 +17323,9 @@ mod tests {
         });
         let error = analyze(&program).expect_err("while AST must fail closed");
         assert_eq!(error.code, "E_UNBOUNDED_LOOP");
-    }
+            },
 
-    #[test]
-    fn manually_constructed_dynamic_for_ast_cannot_bypass_v1_frontend_rules() {
+        case manually_constructed_dynamic_for_ast_cannot_bypass_v1_frontend_rules => {
         let mut program = parse("fn f() {}").expect("parse base program");
         let Item::Function(function) = &mut program.items[0] else {
             panic!("expected function item");
@@ -17637,25 +17358,15 @@ mod tests {
         });
         let error = analyze(&program).expect_err("dynamic for AST must fail closed");
         assert_eq!(error.code, "E_UNBOUNDED_LOOP");
-    }
+            },
 
-    #[test]
-    fn equality_rejects_tuple_types() {
-        let program = parse("fn f() { let a = (1, 2); let b = (1, 2); let _x = a == b; }")
-            .expect("parse tuple equality");
-        let err = analyze(&program).expect_err("tuple equality should error");
-        assert!(err.message.contains("equality is not supported"));
-    }
-
-    #[test]
-    fn pointer_constructor_accepts_string_binding() {
+        case pointer_constructor_accepts_string_binding => {
         let program = parse("fn f() { let s = \"wonderland\"; let _n = Name::parse(s); }")
             .expect("parse pointer constructor");
         analyze(&program).expect("string binding should be allowed");
-    }
+            },
 
-    #[test]
-    fn flat_pointer_constructor_spellings_are_rejected() {
+        case flat_pointer_constructor_spellings_are_rejected => {
         for (flat, canonical) in [
             ("account_id", "AccountId::parse"),
             ("asset_definition", "AssetDefinitionId::parse"),
@@ -17677,10 +17388,9 @@ mod tests {
             );
             assert!(error.message.contains(canonical), "{error:?}");
         }
-    }
+            },
 
-    #[test]
-    fn flat_builtin_spellings_are_rejected_in_favour_of_namespaces() {
+        case flat_builtin_spellings_are_rejected_in_favour_of_namespaces => {
         for (flat_call, canonical) in [
             ("wrapping_add(left: 1, right: 2)", "math::wrapping_add"),
             ("info(1)", "debug::info"),
@@ -17706,19 +17416,17 @@ mod tests {
             );
             assert!(error.message.contains(canonical), "{error:?}");
         }
-    }
+            },
 
-    #[test]
-    fn japanese_branded_capability_segments_normalize_to_the_canonical_registry() {
+        case japanese_branded_capability_segments_normalize_to_the_canonical_registry => {
         let program = parse(
-            include_str!("semantic/test_sources/japanese_branded_capability_segments_normalize_to_the_canonical_registry_1.ko"),
+            include_str!("semantic/case_sources/japanese_branded_capability_segments_normalize_to_the_canonical_registry_1.ko"),
         )
         .expect("parse Japanese branded capability path");
         analyze(&program).expect("Japanese capability segments must resolve canonically");
-    }
+            },
 
-    #[test]
-    fn canonical_builtin_diagnostics_replace_only_identifier_tokens() {
+        case canonical_builtin_diagnostics_replace_only_identifier_tokens => {
         assert_eq!(
             replace_identifier_token(
                 "info expects a value; compiler configuration is unchanged",
@@ -17735,68 +17443,9 @@ mod tests {
             ),
             "__invoke_entrypoint__run targets test::invoke_kotoage"
         );
-    }
+            },
 
-    #[test]
-    fn for_body_bindings_do_not_escape_loop() {
-        let program = parse(
-            "fn f() { \
-                for i in range(1) { \
-                    let x = 1; \
-                } \
-                let _y = x; \
-            }",
-        )
-        .expect("parse for loop");
-        let err = analyze(&program).expect_err("body bindings should not escape");
-        assert!(err.message.contains("undefined variable"));
-    }
-
-    #[test]
-    fn tuple_pattern_requires_tuple_type() {
-        let program = parse("fn f() { let (a, b) = 1; }").expect("parse tuple pattern");
-        let err = analyze(&program).expect_err("non-tuple destructuring should error");
-        assert!(err.message.contains("tuple destructuring expects a tuple"));
-    }
-
-    #[test]
-    fn tuple_pattern_requires_arity_match() {
-        let program = parse("fn f() { let (a, b, c) = (1, 2); }").expect("parse tuple pattern");
-        let err = analyze(&program).expect_err("tuple arity mismatch should error");
-        assert!(
-            err.message
-                .contains("tuple destructuring expects 2 bindings")
-        );
-    }
-
-    #[test]
-    fn struct_pattern_requires_arity_match() {
-        let program = parse(
-            "struct Pair { int a, int b } \
-             fn f() { let (a) = Pair { a: 1, b: 2 }; }",
-        )
-        .expect("parse struct pattern");
-        let err = analyze(&program).expect_err("struct arity mismatch should error");
-        assert!(
-            err.message
-                .contains("struct destructuring expects 2 bindings")
-        );
-    }
-
-    #[test]
-    fn assert_rejects_extra_args() {
-        let program = parse("fn f() { test::assert(true, false); }").expect("parse assert");
-        let err = SemanticContext::with_capabilities(false, true)
-            .analyze(&program)
-            .expect_err("assert message type should error");
-        assert!(
-            err.message
-                .contains("assert expects (bool) or (bool, string|int)")
-        );
-    }
-
-    #[test]
-    fn in_memory_map_constructor_is_rejected() {
+        case in_memory_map_constructor_is_rejected => {
         let program = parse("fn f() { let StateMap<Name, int> m = StateMap::new(); let _x = m; }")
             .expect("parse StateMap::new");
         let err = analyze(&program).expect_err("V1 StateMap values must be durable state");
@@ -17810,18 +17459,16 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
-    }
+            },
 
-    #[test]
-    fn bytes_equality_is_allowed() {
+        case bytes_equality_is_allowed => {
         let program =
             parse(r#"fn f() { let bytes b = b"hi"; let bytes c = b"hi"; let _x = b == c; }"#)
                 .expect("parse bytes equality");
         analyze(&program).expect("bytes equality should be allowed");
-    }
+            },
 
-    #[test]
-    fn bytes_literal_types_as_bytes() {
+        case bytes_literal_types_as_bytes => {
         let program = parse(r#"fn f() { let bytes b = b"ab"; }"#).expect("parse bytes literal");
         let typed = analyze(&program).expect("analyze bytes literal");
         let TypedItem::Function(f) = &typed.items[0];
@@ -17833,22 +17480,9 @@ mod tests {
             }
             other => panic!("expected let statement, got {other:?}"),
         }
-    }
+            },
 
-    #[test]
-    fn state_map_key_type_is_validated() {
-        let program = parse("state StateMap<Json, int> M; fn f() {}").expect("parse state map");
-        let err = analyze(&program).expect_err("state map key should be validated");
-        assert!(
-            err.message
-                .contains("StateMap key type `Json` is not supported"),
-            "unexpected error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn durable_state_map_key_domain_matches_generated_policy() {
+        case durable_state_map_key_domain_matches_generated_policy => {
         let supported = [
             Type::Int,
             Type::Decimal,
@@ -17888,91 +17522,41 @@ mod tests {
                 type_name(&unsupported)
             );
         }
-    }
+            },
 
-    #[test]
-    fn field_assignment_is_rejected() {
-        let program = parse("fn f() { let t = (1, 2); t.0 = 3; }").expect("parse field assignment");
-        let err = analyze(&program).expect_err("field assignment should error");
-        assert!(err.message.contains("assignment target must be"));
-    }
-
-    #[test]
-    fn info_accepts_int() {
+        case info_accepts_int => {
         let program = parse("fn f() { debug::info(42); }").expect("parse info");
         analyze(&program).expect("info should accept int");
-    }
+            },
 
-    #[test]
-    fn view_entrypoints_reject_observable_debug_logging() {
-        let program = parse("seiyaku Demo { view fn inspect() { debug::info(42); } }")
-            .expect("parse debug logging in a view");
-        let error = analyze(&program).expect_err("views must not emit observable logs");
-        assert!(
-            error.message.contains("view") && error.message.contains("host side effects"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn vector_length_control_is_not_a_source_builtin() {
-        let program = parse("fn f() { runtime::set_vector_length(8); }").expect("parse setvl");
-        let error = analyze(&program).expect_err("vector metadata is compiler-owned");
-        assert!(
-            error
-                .message
-                .contains("unknown function or builtin `runtime::set_vector_length`"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn trigger_event_accepts_no_args() {
+        case trigger_event_accepts_no_args => {
         let program = parse(
             "fn f() { let ev = context::trigger_event(); let _kind = ev.get_name(Name::parse(\"kind\")); }",
         )
         .expect("parse trigger_event");
         analyze(&program).expect("trigger_event should type-check");
-    }
+            },
 
-    #[test]
-    fn public_entrypoints_reject_trigger_event() {
-        let program = parse(
-            "seiyaku Demo { kotoage fn f() authorize(\"InspectTrigger\") { let _ev = context::trigger_event(); } }",
-        )
-            .expect("parse public trigger_event");
-        let err = analyze(&program).expect_err("public trigger_event should fail");
-        assert!(
-            err.message
-                .contains("cannot use `context::trigger_event` here"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn trigger_callbacks_accept_trigger_event_payload_helpers() {
+        case trigger_callbacks_accept_trigger_event_payload_helpers => {
         let program = parse(include_str!(
-            "semantic/test_sources/trigger_callbacks_accept_trigger_event_payload_helpers_1.ko"
+            "semantic/case_sources/trigger_callbacks_accept_trigger_event_payload_helpers_1.ko"
         ))
         .expect("parse trigger callback trigger_event");
         analyze(&program).expect("trigger callback trigger_event should type-check");
-    }
+            },
 
-    #[test]
-    fn namespaced_trigger_callback_does_not_require_local_entrypoint() {
+        case namespaced_trigger_callback_does_not_require_local_entrypoint => {
         let program = parse(
-            include_str!("semantic/test_sources/namespaced_trigger_callback_does_not_require_local_entrypoint_1.ko"),
+            include_str!("semantic/case_sources/namespaced_trigger_callback_does_not_require_local_entrypoint_1.ko"),
         )
         .expect("parse namespaced trigger callback");
 
         analyze(&program).expect("namespaced trigger callback target is resolved at activation");
-    }
+            },
 
-    #[test]
-    fn namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback() {
+        case namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback => {
         let program = parse(
-            include_str!("semantic/test_sources/namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback_1.ko"),
+            include_str!("semantic/case_sources/namespaced_trigger_callback_does_not_mark_local_function_as_trigger_callback_1.ko"),
         )
         .expect("parse namespaced trigger callback");
         let err = analyze(&program)
@@ -17984,94 +17568,43 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
-    }
+            },
 
-    #[test]
-    fn invoke_entrypoint_accepts_test_functions() {
+        case invoke_entrypoint_accepts_test_functions => {
         let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_accepts_test_functions_1.ko"
+            "semantic/case_sources/invoke_entrypoint_accepts_test_functions_1.ko"
         ))
         .expect("parse invoke_entrypoint");
         analyze_test(&program).expect("invoke_entrypoint in tests should type-check");
-    }
+            },
 
-    #[test]
-    fn invoke_entrypoint_rejects_non_test_functions() {
+        case invoke_entrypoint_accepts_name_literal_target => {
         let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_rejects_non_test_functions_1.ko"
-        ))
-        .expect("parse non-test invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("non-test invoke_entrypoint should fail");
-        assert!(err.message.contains("only available inside #[test]"));
-    }
-
-    #[test]
-    fn invoke_entrypoint_accepts_name_literal_target() {
-        let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_accepts_name_literal_target_1.ko"
+            "semantic/case_sources/invoke_entrypoint_accepts_name_literal_target_1.ko"
         ))
         .expect("parse name literal invoke_entrypoint");
         analyze_test(&program).expect("name literal invoke_entrypoint should type-check");
-    }
+            },
 
-    #[test]
-    fn invoke_entrypoint_rejects_non_literal_target() {
+        case invoke_entrypoint_as_and_actor_helpers_type_check_in_tests => {
         let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_rejects_non_literal_target_1.ko"
-        ))
-        .expect("parse dynamic target invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("dynamic target should fail");
-        assert!(
-            err.message
-                .contains("requires a literal public or lifecycle target")
-        );
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_non_json_payload() {
-        let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_rejects_non_json_payload_1.ko"
-        ))
-        .expect("parse non-json payload invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("non-json payload should fail");
-        assert!(err.message.contains("expects a Json payload"));
-    }
-
-    #[test]
-    fn invoke_entrypoint_rejects_internal_target() {
-        let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_rejects_internal_target_1.ko"
-        ))
-        .expect("parse internal target invoke_entrypoint");
-        let err = analyze_test(&program).expect_err("internal target should fail");
-        assert!(
-            err.message
-                .contains("may only target kotoage/view/hajimari/kaizen")
-        );
-    }
-
-    #[test]
-    fn invoke_entrypoint_as_and_actor_helpers_type_check_in_tests() {
-        let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_as_and_actor_helpers_type_check_in_tests_1.ko"
+            "semantic/case_sources/invoke_entrypoint_as_and_actor_helpers_type_check_in_tests_1.ko"
         ))
         .expect("parse invoke_entrypoint_as");
         analyze_test(&program).expect("test helpers should type-check");
-    }
+            },
 
-    #[test]
-    fn invoke_entrypoint_as_accepts_tuple_returning_targets() {
+        case invoke_entrypoint_as_accepts_tuple_returning_targets => {
         let program = parse(include_str!(
-            "semantic/test_sources/invoke_entrypoint_as_accepts_tuple_returning_targets_1.ko"
+            "semantic/case_sources/invoke_entrypoint_as_accepts_tuple_returning_targets_1.ko"
         ))
         .expect("parse tuple invoke_entrypoint_as");
         analyze_test(&program).expect("tuple-returning target should type-check");
-    }
+            },
 
-    #[test]
-    fn standalone_test_helpers_preserve_external_entrypoint_kind() {
+        case standalone_test_helpers_preserve_external_entrypoint_kind => {
         let target = parse(include_str!(
-            "semantic/test_sources/standalone_test_helpers_preserve_external_entrypoint_kind_1.ko"
+            "semantic/case_sources/standalone_test_helpers_preserve_external_entrypoint_kind_1.ko"
         ))
         .expect("parse target contract");
         let signatures = SemanticContext::with_capabilities(false, true)
@@ -18079,14 +17612,14 @@ mod tests {
             .expect("resolve target signatures");
 
         let accepted = parse(include_str!(
-            "semantic/test_sources/standalone_test_helpers_preserve_external_entrypoint_kind_2.ko"
+            "semantic/case_sources/standalone_test_helpers_preserve_external_entrypoint_kind_2.ko"
         ))
         .expect("parse standalone test module");
         SemanticContext::with_capabilities(false, true)
             .analyze_with_external_functions(&accepted, &signatures)
             .expect("external lifecycle entrypoint should retain its kind");
 
-        let rejected = parse(include_str!("semantic/test_sources/invokes_lifecycle_1.ko"))
+        let rejected = parse(include_str!("semantic/case_sources/invokes_lifecycle_1.ko"))
             .expect("parse private-helper test module");
         let error = SemanticContext::with_capabilities(false, true)
             .analyze_with_external_functions(&rejected, &signatures)
@@ -18094,60 +17627,32 @@ mod tests {
         assert_eq!(error.code(), "E_TEST_ENTRYPOINT_KIND");
 
         let direct_call = parse(include_str!(
-            "semantic/test_sources/invokes_private_helper_1.ko"
+            "semantic/case_sources/invokes_private_helper_1.ko"
         ))
         .expect("parse direct external-entrypoint call");
         let error = SemanticContext::with_capabilities(false, true)
             .analyze_with_external_functions(&direct_call, &signatures)
             .expect_err("external entrypoints must retain the contract-call boundary");
         assert_eq!(error.code(), "K2004");
-    }
+            },
 
-    #[test]
-    fn actor_helpers_reject_non_test_functions() {
-        let program = parse(include_str!(
-            "semantic/test_sources/actor_helpers_reject_non_test_functions_1.ko"
-        ))
-        .expect("parse non-test actor helper");
-        let err = analyze_test(&program).expect_err("actor helper outside test should fail");
-        assert!(err.message.contains("only available inside #[test]"));
-    }
-
-    #[test]
-    fn view_entrypoints_accept_explicit_json_getter_on_typed_json_parameter() {
+        case view_entrypoints_accept_explicit_json_getter_on_typed_json_parameter => {
         let program = parse(
             "seiyaku Demo { view fn f(Json ev) -> Option<int> { return ev.get_int(Name::parse(\"n\")); } }",
         )
         .expect("parse view get_int");
         analyze(&program).expect("typed Json parameters may use explicit JSON getters");
-    }
+            },
 
-    #[test]
-    fn view_entrypoints_reject_ensure() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.ensure(key: 7, default: 9); } }",
-        )
-        .expect("parse ensure");
-        let err = analyze(&program).expect_err("view ensure should fail");
-        assert!(
-            err.message
-                .contains("`view fn` functions cannot use mutating map helper `ensure`"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_accept_get_or() {
+        case view_entrypoints_accept_get_or => {
         let program = parse(
             "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { return balances.get_or(key: 7, default: 9); } }",
         )
         .expect("parse get_or");
         analyze(&program).expect("view get_or should type-check");
-    }
+            },
 
-    #[test]
-    fn state_map_get_returns_option_without_intercepting_user_get_function() {
+        case state_map_get_returns_option_without_intercepting_user_get_function => {
         let program = parse(
             "seiyaku Demo { \
                 state StateMap<int, int> balances; \
@@ -18170,10 +17675,9 @@ mod tests {
             Some(&Some(Type::Option(Box::new(Type::Int))))
         );
         assert_eq!(returns.get("echo"), Some(&Some(Type::Int)));
-    }
+            },
 
-    #[test]
-    fn state_map_reads_require_explicit_option_handling() {
+        case state_map_reads_require_explicit_option_handling => {
         for (source, expected) in [
             (
                 "seiyaku Demo { state StateMap<int, int> balances; view fn read() -> int { return balances[1]; } }",
@@ -18209,10 +17713,9 @@ mod tests {
         )
         .expect("parse indexed StateMap write");
         analyze(&write).expect("simple indexed StateMap assignment must remain valid");
-    }
+            },
 
-    #[test]
-    fn state_map_remove_returns_option_for_scalar_values() {
+        case state_map_remove_returns_option_for_scalar_values => {
         let program = parse(
             "seiyaku Demo { state StateMap<Name, int> balances; kotoage fn f(Name key) -> Option<int> authorize(\"WriteState\") { return balances.remove(key); } }",
         )
@@ -18229,71 +17732,9 @@ mod tests {
         let (reads, writes) = function_state_accesses(function, &typed.states);
         assert!(reads.contains("state:balances"));
         assert!(writes.contains("state:balances"));
-    }
+            },
 
-    #[test]
-    fn view_entrypoints_reject_state_map_remove() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> Option<int> { return balances.remove(7); } }",
-        )
-        .expect("parse StateMap.remove in view");
-        let err = analyze(&program).expect_err("view remove must fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_direct_durable_state_assignment() {
-        let program = parse(
-            "seiyaku Demo { state int counter; hajimari() { counter = 0; } view fn f() -> int { counter = 1; return counter; } }",
-        )
-        .expect("parse direct durable state assignment");
-        let err = analyze(&program).expect_err("view durable state assignment should fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_state_map_mutation() {
-        let program = parse(
-            "seiyaku Demo { state StateMap<int, int> balances; view fn f() -> int { balances[7] = 9; return 1; } }",
-        )
-        .expect("parse state map mutation");
-        let err = analyze(&program).expect_err("view state map mutation should fail");
-        assert!(
-            err.message
-                .contains("view function `f` cannot perform durable state mutation"),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn view_entrypoints_reject_transitive_durable_state_mutation() {
-        let program = parse(
-            "seiyaku Demo { state int counter; hajimari() { counter = 0; } fn helper() { counter = counter + 1; } view fn f() -> int { helper(); return counter; } }",
-        )
-        .expect("parse transitive durable state mutation");
-        let err = analyze(&program).expect_err("view transitive durable mutation should fail");
-        assert!(
-            err.message.contains(
-                "view function `f` cannot call `helper` because `helper` performs durable state mutation"
-            ),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn compiler_internal_builtins_are_rejected_from_source() {
+        case compiler_internal_builtins_are_rejected_from_source => {
         for name in [
             "alloc",
             "domain",
@@ -18350,21 +17791,9 @@ mod tests {
                 err.message
             );
         }
-    }
+            },
 
-    #[test]
-    fn generic_execute_instruction_is_not_a_builtin() {
-        let program = parse("fn f(bytes payload) { execute_instruction(payload); }")
-            .expect("unknown call should parse before semantic resolution");
-        let err = analyze(&program).expect_err("generic instruction execution must be unknown");
-        assert_eq!(
-            err.message,
-            "unknown function or builtin `execute_instruction`"
-        );
-    }
-
-    #[test]
-    fn raw_namespaced_host_bridges_are_not_builtins() {
+        case raw_namespaced_host_bridges_are_not_builtins => {
         for source_name in [
             "contract::call",
             "seiyaku::call",
@@ -18386,10 +17815,9 @@ mod tests {
                 "unexpected error for {source_name}: {error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn noncanonical_crypto_aliases_are_rejected() {
+        case noncanonical_crypto_aliases_are_rejected => {
         for alias in ["sm::hash", "sm::verify", "sm::seal_gcm", "sm::open_ccm"] {
             let args = match alias {
                 "sm::hash" => "b\"x\"",
@@ -18404,10 +17832,9 @@ mod tests {
                 format!("unknown function or builtin `{alias}`")
             );
         }
-    }
+            },
 
-    #[test]
-    fn truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source() {
+        case truncated_scalar_crypto_and_ephemeral_nullifier_calls_are_rejected_from_source => {
         for (name, args) in [
             ("crypto::poseidon2", "left: 1, right: 2"),
             ("crypto::poseidon6", "a: 1, b: 2, c: 3, d: 4, e: 5, f: 6"),
@@ -18423,10 +17850,9 @@ mod tests {
                 format!("unknown function or builtin `{name}`")
             );
         }
-    }
+            },
 
-    #[test]
-    fn branded_feature_diagnostics_never_leak_compiler_internal_english_names() {
+        case branded_feature_diagnostics_never_leak_compiler_internal_english_names => {
         for (source, branded, internal) in [
             (
                 "fn f() { ledger::query::seiyaku_manifest(true); }",
@@ -18493,10 +17919,9 @@ mod tests {
             assert!(error.message.contains(branded), "{error:?}");
             assert!(!error.message.contains(internal), "{error:?}");
         }
-    }
+            },
 
-    #[test]
-    fn language_feature_diagnostics_use_only_branded_terms() {
+        case language_feature_diagnostics_use_only_branded_terms => {
         fn assert_branded(message: &str) {
             let forbidden = ["contract", "entrypoint", "initialization", "upgrade"];
             for word in message
@@ -18533,24 +17958,9 @@ mod tests {
                 analyze(&program).expect_err("invalid program must produce a semantic diagnostic");
             assert_branded(&error.message);
         }
-    }
+            },
 
-    #[test]
-    fn public_valcom_operands_are_rejected_in_favour_of_typed_secrets() {
-        let program = parse("fn f() -> int { return crypto::valcom(left: 7, right: 11); }")
-            .expect("parse public valcom call");
-        let error = SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect_err("public scalar commitment must fail closed");
-        assert_eq!(error.code, "K2003");
-        assert_eq!(
-            error.message,
-            "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments"
-        );
-    }
-
-    #[test]
-    fn valcom_registry_rejects_non_zk_analysis_with_the_source_name() {
+        case valcom_registry_rejects_non_zk_analysis_with_the_source_name => {
         let result = analyze_surface_builtin_call(
             &SemanticContext::new(),
             Builtin::Valcom,
@@ -18564,10 +17974,9 @@ mod tests {
             error.message,
             "builtin `crypto::valcom` requires ZK mode in compiler build configuration"
         );
-    }
+            },
 
-    #[test]
-    fn public_entrypoints_reject_zk_verify_without_permission() {
+        case public_entrypoints_reject_zk_verify_without_permission => {
         let mut program = parse(
             "seiyaku Demo { kotoage fn verify(bytes payload) authorize(\"Verify\") { crypto::zk::verify_batch(payload); } }",
         )
@@ -18590,10 +17999,9 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
-    }
+            },
 
-    #[test]
-    fn runtime_entrypoints_cannot_be_direct_call_targets() {
+        case runtime_entrypoints_cannot_be_direct_call_targets => {
         for (target_declaration, target_name) in [
             ("kotoage fn admin() authorize(\"Admin\") {}", "admin"),
             ("view fn inspect() {}", "inspect"),
@@ -18609,10 +18017,9 @@ mod tests {
                 "unexpected direct-entrypoint diagnostic: {error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn privileged_effect_table_covers_release_mutators() {
+        case privileged_effect_table_covers_release_mutators => {
         for name in [
             "transfer_asset",
             "create_new_asset",
@@ -18629,27 +18036,25 @@ mod tests {
                 "privileged builtin `{name}` must be classified as effectful"
             );
         }
-    }
+            },
 
-    #[test]
-    fn canonical_context_and_ledger_namespaces_type_check() {
+        case canonical_context_and_ledger_namespaces_type_check => {
         let program = parse(include_str!(
-            "semantic/test_sources/canonical_context_and_ledger_namespaces_type_check_1.ko"
+            "semantic/case_sources/canonical_context_and_ledger_namespaces_type_check_1.ko"
         ))
         .expect("parse canonical namespaced calls");
         analyze(&program).expect("canonical context and ledger namespaces should type-check");
-    }
+            },
 
-    #[test]
-    fn escrow_open_offer_signature_matches_the_host_abi() {
+        case escrow_open_offer_signature_matches_the_host_abi => {
         let program = parse(include_str!(
-            "semantic/test_sources/escrow_open_offer_signature_matches_the_host_abi_1.ko"
+            "semantic/case_sources/escrow_open_offer_signature_matches_the_host_abi_1.ko"
         ))
         .expect("parse canonical escrow calls");
         analyze(&program).expect("three required arguments plus optional evidence must type-check");
 
         let invalid = parse(include_str!(
-            "semantic/test_sources/escrow_open_offer_signature_matches_the_host_abi_2.ko"
+            "semantic/case_sources/escrow_open_offer_signature_matches_the_host_abi_2.ko"
         ))
         .expect("parse invalid escrow call");
         let error = analyze(&invalid).expect_err("the retired five-argument shape must fail");
@@ -18659,10 +18064,9 @@ mod tests {
             "unexpected diagnostic: {}",
             error.message
         );
-    }
+            },
 
-    #[test]
-    fn public_entrypoints_reject_state_mutation_without_permission() {
+        case public_entrypoints_reject_state_mutation_without_permission => {
         let mut program = parse(
             "seiyaku Demo { state int counter; hajimari() { counter = 0; } kotoage fn set() authorize(\"Set\") { counter = 1; } }",
         )
@@ -18684,72 +18088,33 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
-    }
+            },
 
-    #[test]
-    fn recursive_functions_are_rejected() {
-        for source in [
-            "fn recurse() { recurse(); }",
-            "fn first() { second(); } fn second() { first(); }",
-        ] {
-            let program = parse(source).expect("parse recursive functions");
-            let err = analyze(&program).expect_err("function recursion must be rejected");
-            assert!(
-                err.message
-                    .contains("recursive function calls are not supported in Kotodama V1"),
-                "unexpected error: {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn view_entrypoints_reject_transitive_zk_verify() {
-        let program = parse(
-            "seiyaku Demo { fn helper(bytes payload) { crypto::zk::verify_batch(payload); } view fn f(bytes payload) -> int { helper(payload); return 1; } }",
-        )
-        .expect("parse transitive zk verify");
-        let err = SemanticContext::with_zk_enabled(true)
-            .analyze(&program)
-            .expect_err("view zk verify should fail");
-        assert!(
-            err.message.contains(
-                "view function `f` cannot call `helper` because `helper` performs host side effects"
-            ),
-            "unexpected error message: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn resolve_account_alias_accepts_canonical_string() {
+        case resolve_account_alias_accepts_canonical_string => {
         let program = parse(
             "fn f() { let _acct = ledger::account::resolve_alias(\"banking@centralbank\"); }",
         )
         .expect("parse resolve_account_alias");
         analyze(&program).expect("resolve_account_alias should type-check");
-    }
+            },
 
-    #[test]
-    fn resolve_account_alias_accepts_alias_bytes() {
+        case resolve_account_alias_accepts_alias_bytes => {
         let program = parse(
             r#"fn f() { let alias = b"banking@centralbank"; let _acct = ledger::account::resolve_alias(alias); }"#,
         )
         .expect("parse resolve_account_alias blob");
         analyze(&program).expect("resolve_account_alias blob should type-check");
-    }
+            },
 
-    #[test]
-    fn durable_state_maps_accept_forward_declared_struct_values() {
+        case durable_state_maps_accept_forward_declared_struct_values => {
         let program = parse(include_str!(
-            "semantic/test_sources/durable_state_maps_accept_forward_declared_struct_values_1.ko"
+            "semantic/case_sources/durable_state_maps_accept_forward_declared_struct_values_1.ko"
         ))
         .expect("parse durable struct map");
         analyze(&program).expect("durable struct-valued state map should type-check");
-    }
+            },
 
-    #[test]
-    fn equality_between_event_account_and_resolved_alias_type_checks() {
+        case equality_between_event_account_and_resolved_alias_type_checks => {
         let program = parse(
             "fn f() { \
                 let ev = context::trigger_event(); \
@@ -18761,46 +18126,41 @@ mod tests {
         )
         .expect("parse account equality");
         analyze(&program).expect("account-id equality should type-check");
-    }
+            },
 
-    #[test]
-    fn get_asset_definition_id_accepts_trigger_payloads() {
+        case get_asset_definition_id_accepts_trigger_payloads => {
         let program = parse(
             "fn f() { let ev = context::trigger_event(); let _asset = ev.get_asset_definition_id(Name::parse(\"asset_definition_id\")); }",
         )
         .expect("parse get_asset_definition_id");
         analyze(&program).expect("get_asset_definition_id should type-check");
-    }
+            },
 
-    #[test]
-    fn get_quantity_returns_an_optional_trigger_quantity() {
+        case get_quantity_returns_an_optional_trigger_quantity => {
         let program = parse(
             "fn f() { let ev = context::trigger_event(); let Option<quantity> value = ev.get_quantity(Name::parse(\"amount\")); }",
         )
         .expect("parse get_quantity");
         analyze(&program).expect("get_quantity should type-check as Option<quantity>");
-    }
+            },
 
-    #[test]
-    fn durable_string_state_is_supported() {
+        case durable_string_state_is_supported => {
         let program = parse(include_str!(
-            "semantic/test_sources/durable_string_state_is_supported_1.ko"
+            "semantic/case_sources/durable_string_state_is_supported_1.ko"
         ))
         .expect("parse string state");
         analyze(&program).expect("string state should be supported");
-    }
+            },
 
-    #[test]
-    fn durable_struct_string_field_is_supported() {
+        case durable_struct_string_field_is_supported => {
         let program = parse(include_str!(
-            "semantic/test_sources/durable_struct_string_field_is_supported_1.ko"
+            "semantic/case_sources/durable_struct_string_field_is_supported_1.ko"
         ))
         .expect("parse state struct");
         analyze(&program).expect("string state field should be supported");
-    }
+            },
 
-    #[test]
-    fn nested_state_map_is_rejected() {
+        case nested_state_map_is_rejected => {
         let ty = Type::Struct {
             name: "S".into(),
             fields: Arc::from(vec![(
@@ -18814,28 +18174,25 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
-    }
+            },
 
-    #[test]
-    fn durable_option_and_result_accept_aggregate_payloads() {
+        case durable_option_and_result_accept_aggregate_payloads => {
         let program = parse(include_str!(
-            "semantic/test_sources/durable_option_and_result_accept_aggregate_payloads_1.ko"
+            "semantic/case_sources/durable_option_and_result_accept_aggregate_payloads_1.ko"
         ))
         .expect("parse aggregate sum state");
         analyze(&program).expect("aggregate Option/Result state should type-check");
-    }
+            },
 
-    #[test]
-    fn local_sum_annotations_resolve_aggregate_payloads_contextually() {
+        case local_sum_annotations_resolve_aggregate_payloads_contextually => {
         let program = parse(
-            include_str!("semantic/test_sources/local_sum_annotations_resolve_aggregate_payloads_contextually_1.ko"),
+            include_str!("semantic/case_sources/local_sum_annotations_resolve_aggregate_payloads_contextually_1.ko"),
         )
         .expect("parse aggregate local sums");
         analyze(&program).expect("aggregate local sum annotations should resolve nominal payloads");
-    }
+            },
 
-    #[test]
-    fn explicit_numeric_conversions_preserve_nominal_types() {
+        case explicit_numeric_conversions_preserve_nominal_types => {
         let program = parse(
             "seiyaku C { fn f(int value) -> decimal { \
                 return decimal::from_int(value); \
@@ -18845,22 +18202,9 @@ mod tests {
         let typed = analyze(&program).expect("analyze explicit conversions");
         let TypedItem::Function(f) = &typed.items[0];
         assert_eq!(f.ret_ty, Some(Type::Decimal));
-    }
+            },
 
-    #[test]
-    fn quantity_remains_nominal_in_mixed_numeric_operations() {
-        let program = parse(
-            "seiyaku C { fn f(quantity a, int b) { \
-                let _x = a + b; \
-            } }",
-        )
-        .expect("parse nominal numeric types");
-        let err = analyze(&program).expect_err("mixed numeric types should error");
-        assert!(err.message.contains("not defined for quantity and int"));
-    }
-
-    #[test]
-    fn exact_literals_infer_decimal_without_runtime_conversion() {
+        case exact_literals_infer_decimal_without_runtime_conversion => {
         let constant = returned_expr("fn value() -> decimal { return 2 + 0.5; }");
         assert_eq!(constant.ty, Type::Decimal);
         assert!(matches!(
@@ -18890,10 +18234,9 @@ mod tests {
                 if matches!(left.kind(), ExprKind::DecimalLiteral { .. })
                     && matches!(right.kind(), ExprKind::Ident(_))
         ));
-    }
+            },
 
-    #[test]
-    fn mixed_runtime_int_decimal_operations_require_explicit_conversion() {
+        case mixed_runtime_int_decimal_operations_require_explicit_conversion => {
         for source in [
             "fn value(int whole, decimal fraction) -> decimal { return whole + fraction; }",
             "fn less(int whole, decimal fraction) -> bool { return whole < fraction; }",
@@ -18917,10 +18260,9 @@ mod tests {
             .expect("parse explicit conversion"),
         )
         .expect("an explicit int-to-decimal conversion must remain valid");
-    }
+            },
 
-    #[test]
-    fn decimal_compound_assignment_requires_explicit_runtime_conversion() {
+        case decimal_compound_assignment_requires_explicit_runtime_conversion => {
         let implicit = analyze_error(
             "fn accumulate(int delta) -> decimal { \
                 var decimal value = 1.5; \
@@ -18964,30 +18306,15 @@ mod tests {
             ExprKind::Binary { right, .. }
                 if matches!(right.kind(), ExprKind::DecimalLiteral { .. })
         ));
-    }
+            },
 
-    #[test]
-    fn quantity_rejects_remainder_and_negation_surfaces() {
-        let remainder = parse("seiyaku C { fn f(quantity a, quantity b) { let _x = a % b; } }")
-            .expect("parse quantity remainder");
-        let error = analyze(&remainder).expect_err("quantity remainder must fail");
-        assert_eq!(error.code, "E_QUANTITY_REMAINDER");
-
-        let negation = parse("seiyaku C { fn f(quantity a) { let _x = -a; } }")
-            .expect("parse numeric negation");
-        let error = analyze(&negation).expect_err("quantity negation must fail");
-        assert_eq!(error.code, "E_QUANTITY_NEGATION");
-    }
-
-    #[test]
-    fn unsuffixed_whole_literal_is_contextual_in_a_quantity_position() {
+        case unsuffixed_whole_literal_is_contextual_in_a_quantity_position => {
         let program = parse("seiyaku C { fn f() -> quantity { return 1; } }")
             .expect("parse unsuffixed literal");
         analyze(&program).expect("whole literal must coerce exactly in a quantity context");
-    }
+            },
 
-    #[test]
-    fn values_wider_than_u128_are_accepted_as_int() {
+        case values_wider_than_u128_are_accepted_as_int => {
         let program = parse(
             "seiyaku C { fn wide_value() -> int { \
                 return 340282366920938463463374607431768211456; \
@@ -18997,18 +18324,16 @@ mod tests {
         let typed = analyze(&program).expect("analyze adaptive-width int");
         let TypedItem::Function(function) = &typed.items[0];
         assert_eq!(function.ret_ty, Some(Type::Int));
-    }
+            },
 
-    #[test]
-    fn adaptive_int_values_use_width_independent_operators() {
+        case adaptive_int_values_use_width_independent_operators => {
         let program =
             parse("seiyaku C { fn f(int value) -> int { return value < 0 ? -value : value; } }")
                 .expect("parse width-independent int expression");
         analyze(&program).expect("ordinary int operators must accept the complete V1 domain");
-    }
+            },
 
-    #[test]
-    fn ledger_quantity_parameters_contextually_accept_whole_literals() {
+        case ledger_quantity_parameters_contextually_accept_whole_literals => {
         let program = parse(
             "seiyaku C { fn f(AccountId account, AssetDefinitionId asset) { \
                 ledger::asset::mint(account: account, asset_definition: asset, amount: 1); \
@@ -19016,10 +18341,9 @@ mod tests {
         )
         .expect("parse ledger amount call");
         analyze(&program).expect("whole literal must coerce exactly at a quantity boundary");
-    }
+            },
 
-    #[test]
-    fn canonical_trigger_operations_type_check() {
+        case canonical_trigger_operations_type_check => {
         let program = parse(
             "fn f() { \
                 ledger::trigger::register(Json::parse(\"{}\")); \
@@ -19028,10 +18352,9 @@ mod tests {
         )
         .expect("parse canonical trigger operations");
         analyze(&program).expect("analyze canonical trigger operations");
-    }
+            },
 
-    #[test]
-    fn trigger_decl_builds_typed_metadata() {
+        case trigger_decl_builds_typed_metadata => {
         use iroha_data_model::account::AccountId;
 
         let authority_literal = sample_account_literal();
@@ -19064,23 +18387,9 @@ mod tests {
             )
         );
         assert!(!trigger.metadata.is_empty());
-    }
+            },
 
-    #[test]
-    fn trigger_metadata_json_parse_uses_json_literal_diagnostics() {
-        let duplicate = analyze_error(include_str!(
-            "semantic/test_sources/trigger_metadata_json_parse_uses_json_literal_diagnostics_1.ko"
-        ));
-        assert_eq!(duplicate.code, "E_JSON_DUPLICATE_KEY");
-
-        let malformed = analyze_error(include_str!(
-            "semantic/test_sources/trigger_metadata_json_parse_uses_json_literal_diagnostics_2.ko"
-        ));
-        assert_eq!(malformed.code, "E_JSON_LITERAL_INVALID");
-    }
-
-    #[test]
-    fn trigger_metadata_json_parse_obeys_the_canonical_call_contract() {
+        case trigger_metadata_json_parse_obeys_the_canonical_call_contract => {
         let trigger_source = |value: &str| {
             format!(
                 r#"
@@ -19130,12 +18439,11 @@ mod tests {
             assert_eq!(error.code, code, "{value}: {error:?}");
             assert_eq!(error.message, message, "{value}: {error:?}");
         }
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_data_filter() {
+        case trigger_decl_supports_data_filter => {
         let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_supports_data_filter_1.ko"
+            "semantic/case_sources/trigger_decl_supports_data_filter_1.ko"
         ))
         .expect("parse trigger decl");
         let typed = analyze(&program).expect("analyze trigger decl");
@@ -19144,10 +18452,9 @@ mod tests {
             trigger.filter,
             EventFilterBox::Data(DataEventFilter::Any)
         ));
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_structured_asset_data_filter() {
+        case trigger_decl_supports_structured_asset_data_filter => {
         let asset_definition = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").expect("domain"),
             "rose".parse().expect("name"),
@@ -19176,10 +18483,9 @@ mod tests {
                     .for_asset_definition(asset_definition),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_transfer_specific_asset_filter() {
+        case trigger_decl_supports_transfer_specific_asset_filter => {
         use iroha_data_model::account::ParsedAccountId;
 
         let source_literal = sample_account_literal();
@@ -19223,10 +18529,9 @@ mod tests {
                     .for_transfer_destination_account(destination),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_structured_data_filters_for_core_families() {
+        case trigger_decl_supports_structured_data_filters_for_core_families => {
         use iroha_data_model::{
             account::{AccountId, ParsedAccountId},
             events::{
@@ -19448,14 +18753,14 @@ mod tests {
                 )),
             ),
             (
-                include_str!("semantic/test_sources/trigger_decl_supports_structured_data_filters_for_core_families_1.ko")
+                include_str!("semantic/case_sources/trigger_decl_supports_structured_data_filters_for_core_families_1.ko")
                 .to_string(),
                 EventFilterBox::Data(DataEventFilter::Configuration(
                     ConfigurationEventFilter::new().for_events(ConfigurationEventSet::Changed),
                 )),
             ),
             (
-                include_str!("semantic/test_sources/trigger_decl_supports_structured_data_filters_for_core_families_2.ko")
+                include_str!("semantic/case_sources/trigger_decl_supports_structured_data_filters_for_core_families_2.ko")
                 .to_string(),
                 EventFilterBox::Data(DataEventFilter::Executor(
                     ExecutorEventFilter::new().for_events(ExecutorEventSet::Upgraded),
@@ -19469,14 +18774,13 @@ mod tests {
             let trigger = &typed.triggers[0];
             assert_eq!(trigger.filter, expected_filter);
         }
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_pipeline_filter() {
+        case trigger_decl_supports_pipeline_filter => {
         use iroha_data_model::events::pipeline::{BlockEventFilter, BlockStatus};
 
         let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_supports_pipeline_filter_1.ko"
+            "semantic/case_sources/trigger_decl_supports_pipeline_filter_1.ko"
         ))
         .expect("parse trigger decl");
         let typed = analyze(&program).expect("analyze trigger decl");
@@ -19487,14 +18791,13 @@ mod tests {
                 BlockEventFilter::new().for_status(BlockStatus::Approved),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn trigger_decl_supports_pipeline_transaction_approved_filter() {
+        case trigger_decl_supports_pipeline_transaction_approved_filter => {
         use iroha_data_model::events::pipeline::{TransactionEventFilter, TransactionStatus};
 
         let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_supports_pipeline_transaction_approved_filter_1.ko"
+            "semantic/case_sources/trigger_decl_supports_pipeline_transaction_approved_filter_1.ko"
         ))
         .expect("parse trigger decl");
         let typed = analyze(&program).expect("analyze trigger decl");
@@ -19505,23 +18808,9 @@ mod tests {
                 TransactionEventFilter::new().for_status(TransactionStatus::Approved),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn trigger_decl_rejects_invalid_data_matcher_literal() {
-        let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_rejects_invalid_data_matcher_literal_1.ko"
-        ))
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("invalid matcher should error");
-        assert!(
-            err.message
-                .contains("invalid `asset_definition` matcher literal")
-        );
-    }
-
-    #[test]
-    fn trigger_decl_rejects_duplicate_data_matchers() {
+        case trigger_decl_rejects_duplicate_data_matchers => {
         let asset_definition_literal = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").expect("domain"),
             "rose".parse().expect("name"),
@@ -19543,20 +18832,9 @@ mod tests {
         .expect("parse trigger decl");
         let err = analyze(&program).expect_err("duplicate matcher should error");
         assert!(err.message.contains("duplicate `asset_definition` matcher"));
-    }
+            },
 
-    #[test]
-    fn trigger_decl_rejects_invalid_authority() {
-        let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_rejects_invalid_authority_1.ko"
-        ))
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("invalid authority should error");
-        assert!(err.message.contains("invalid trigger authority"));
-    }
-
-    #[test]
-    fn trigger_decl_accepts_canonical_domainless_authority() {
+        case trigger_decl_accepts_canonical_domainless_authority => {
         let authority = sample_account_literal();
         let program = parse(&format!(
             r#"
@@ -19580,23 +18858,12 @@ mod tests {
                 .to_string(),
             authority,
         );
-    }
+            },
 
-    #[test]
-    fn trigger_decl_requires_kotoage_entrypoint() {
-        let program = parse(include_str!(
-            "semantic/test_sources/trigger_decl_requires_kotoage_entrypoint_1.ko"
-        ))
-        .expect("parse trigger decl");
-        let err = analyze(&program).expect_err("non-kotoage target should error");
-        assert!(err.message.contains("`kotoage`/`言挙げ` function"));
-    }
-
-    #[test]
-    fn trigger_decl_cannot_target_lifecycle_entrypoints_through_constructed_ast() {
+        case trigger_decl_cannot_target_lifecycle_entrypoints_through_constructed_ast => {
         for lifecycle in ["hajimari", "kaizen"] {
             let mut program = parse(
-                include_str!("semantic/test_sources/trigger_decl_cannot_target_lifecycle_entrypoints_through_constructed_ast_1.ko"),
+                include_str!("semantic/case_sources/trigger_decl_cannot_target_lifecycle_entrypoints_through_constructed_ast_1.ko"),
             )
             .expect("parse valid trigger declaration");
             let trigger = program
@@ -19618,10 +18885,9 @@ mod tests {
                 "unexpected {lifecycle} callback error: {error:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn semantic_analysis_defends_against_lifecycle_permission_hints() {
+        case semantic_analysis_defends_against_lifecycle_permission_hints => {
         let mut program = parse("seiyaku Demo { hajimari() {} }").expect("parse hajimari");
         let Item::Function(hajimari) = &mut program.items[0] else {
             panic!("expected hajimari")
@@ -19634,12 +18900,11 @@ mod tests {
                 .message
                 .contains("lifecycle authorization is runtime-defined")
         );
-    }
+            },
 
-    #[test]
-    fn typed_core_queries_expose_declared_projection_and_page_types() {
+        case typed_core_queries_expose_declared_projection_and_page_types => {
         let program = parse(
-            include_str!("semantic/test_sources/typed_core_queries_expose_declared_projection_and_page_types_1.ko"),
+            include_str!("semantic/case_sources/typed_core_queries_expose_declared_projection_and_page_types_1.ko"),
         )
         .expect("parse typed core queries");
         let typed = analyze(&program).expect("typed core query surface should type-check");
@@ -19681,10 +18946,9 @@ mod tests {
                     && matches!(view.as_ref(), Type::Struct { name, .. } if name == "AccountView")
                     && offset.as_ref() == &Type::Int
         ));
-    }
+            },
 
-    #[test]
-    fn typed_core_query_pages_require_names_and_bounded_constants() {
+        case typed_core_query_pages_require_names_and_bounded_constants => {
         let positional = analyze(
             &parse("fn f() { let _page = ledger::query::accounts(0, 64); }")
                 .expect("parse positional page call"),
@@ -19738,55 +19002,24 @@ mod tests {
             .expect("parse maximum valid page window"),
         )
         .expect("an offset-plus-limit window ending at i64::MAX is valid");
-    }
+            },
 
-    #[test]
-    fn typed_core_singular_queries_reject_raw_bytes() {
-        let program = parse("fn account(bytes raw) { let _view = ledger::query::account(raw); }")
-            .expect("parse raw-byte core query");
-        let error = analyze(&program).expect_err("core queries require their declared typed ID");
-        assert_eq!(error.code, "E_QUERY_KEY_TYPE");
-    }
-
-    #[test]
-    fn tail_sums_matches_if_let_and_propagation_type_check_together() {
+        case tail_sums_matches_if_let_and_propagation_type_check_together => {
         let program = parse(
-            include_str!("semantic/test_sources/tail_sums_matches_if_let_and_propagation_type_check_together_1.ko"),
+            include_str!("semantic/case_sources/tail_sums_matches_if_let_and_propagation_type_check_together_1.ko"),
         )
         .expect("parse active-only sum program");
         analyze(&program).expect("active-only sums and expression control flow must type-check");
-    }
+            },
 
-    #[test]
-    fn divergent_expression_arms_inhabit_the_sibling_value_type() {
+        case divergent_expression_arms_inhabit_the_sibling_value_type => {
         let program = parse(include_str!(
-            "semantic/test_sources/divergent_expression_arms_inhabit_the_sibling_value_type_1.ko"
+            "semantic/case_sources/divergent_expression_arms_inhabit_the_sibling_value_type_1.ko"
         ))
         .expect("parse divergent expression arms");
         analyze(&program).expect("a returning arm must not synthesize a unit placeholder value");
-    }
-
-    #[test]
-    fn discarded_branch_tail_does_not_count_as_function_return_coverage() {
-        let program = parse(
-            include_str!("semantic/test_sources/discarded_branch_tail_does_not_count_as_function_return_coverage_1.ko"),
-        )
-        .expect("parse non-final mixed control flow");
-        let error = analyze(&program)
-            .expect_err("a discarded branch value cannot satisfy a declared return type");
-        assert_eq!(error.code, "E_MISSING_RETURN");
-    }
-
-    #[test]
-    fn wholly_divergent_expression_without_a_type_context_fails_closed() {
-        let program = parse(
-            include_str!("semantic/test_sources/wholly_divergent_expression_without_a_type_context_fails_closed_1.ko"),
-        )
-        .expect("parse context-free divergent expression");
-        let error =
-            analyze(&program).expect_err("bottom-like expressions require a concrete context");
-        assert_eq!(error.code, "E_DIVERGING_EXPRESSION_CONTEXT");
-    }
+            }
+    });
 
     include!("semantic_sum_tests.rs");
 }

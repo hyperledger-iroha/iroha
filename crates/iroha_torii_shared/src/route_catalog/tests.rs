@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! route_catalog_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 // Route-catalog validation and hard-cut surface regressions.
 
 #[cfg(test)]
@@ -9,10 +22,7 @@ mod tests {
         let route = mcp_transport::JSON_RPC;
         assert_eq!(route.effect(), RouteEffect::Mutation);
         assert_eq!(route.admission(), AdmissionPolicy::TargetRoute);
-        assert_eq!(
-            route.authentication(),
-            AuthenticationPolicy::NestedRouteAuthentication
-        );
+        route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::NestedRouteAuthentication);
         assert_eq!(RouteCatalog::new(mcp_transport::ROUTES).validate(), Ok(()));
     }
 
@@ -38,14 +48,8 @@ mod tests {
         )
         .with_authentication(AuthenticationPolicy::NestedRouteAuthentication);
         let errors = validate_catalog(&[missing_auth, wrong_surface]).expect_err("invalid pairs");
-        assert!(errors.iter().any(|error| {
-            error.kind
-                == CatalogValidationErrorKind::TargetRouteAdmissionRequiresNestedAuthentication
-        }));
-        assert!(errors.iter().any(|error| {
-            error.kind
-                == CatalogValidationErrorKind::NestedAuthenticationRequiresProtocolTargetRoute
-        }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::TargetRouteAdmissionRequiresNestedAuthentication }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::NestedAuthenticationRequiresProtocolTargetRoute }));
     }
 
     const FEATURED_ROUTES: &[RouteDescriptor] = &[
@@ -108,32 +112,13 @@ mod tests {
     #[test]
     fn offline_routes_are_universal_for_app_api_and_project_to_mcp() {
         let catalog = RouteCatalog::new(offline::ROUTES);
-        assert_eq!(
-            catalog
-                .project(
-                    CatalogProjection::Mounted,
-                    EnabledFeatures::new(&["app_api"]),
-                )
-                .len(),
-            offline::ROUTES.len(),
-            "every app-api node must expose the complete offline route family"
-        );
-        assert_eq!(
-            catalog
-                .project(CatalogProjection::Mcp, EnabledFeatures::new(&["app_api"]))
-                .len(),
-            offline::ROUTES.len(),
-            "the offline route family must be available to MCP clients"
-        );
+        route_catalog_exact_check!(eq => catalog .project( CatalogProjection::Mounted, EnabledFeatures::new(&["app_api"]), ) .len(), offline::ROUTES.len(), "every app-api node must expose the complete offline route family");
+        route_catalog_exact_check!(eq => catalog .project(CatalogProjection::Mcp, EnabledFeatures::new(&["app_api"])) .len(), offline::ROUTES.len(), "the offline route family must be available to MCP clients");
     }
 
     #[test]
     fn canonical_catalog_retires_global_sumeragi_rbc_and_collectors() {
-        assert!(
-            CATALOGED_ROUTES
-                .iter()
-                .any(|route| route.path() == "/v1/sumeragi/status")
-        );
+        route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .any(|route| route.path() == "/v1/sumeragi/status"));
         for retired in [
             "/v1/sumeragi/rbc",
             "/v1/sumeragi/rbc/delivered/{height}/{view}",
@@ -141,10 +126,7 @@ mod tests {
             "/v1/sumeragi/rbc/sample",
             "/v1/sumeragi/collectors",
         ] {
-            assert!(
-                CATALOGED_ROUTES.iter().all(|route| route.path() != retired),
-                "retired route {retired} leaked into the canonical catalog"
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES.iter().all(|route| route.path() != retired), "retired route {retired} leaked into the canonical catalog");
         }
     }
 
@@ -158,25 +140,12 @@ mod tests {
             ("operator.sumeragi.vrf.commit", "/v1/sumeragi/vrf/commit"),
             ("operator.sumeragi.vrf.reveal", "/v1/sumeragi/vrf/reveal"),
         ] {
-            assert!(
-                CATALOGED_ROUTES
-                    .iter()
-                    .all(|route| route.stable_route_id() != stable_route_id),
-                "retired Sumeragi route id remains cataloged: {stable_route_id}"
-            );
-            assert!(
-                CATALOGED_ROUTES
-                    .iter()
-                    .all(|route| route.method() != HttpMethod::Post || route.path() != path),
-                "retired Sumeragi mutation route remains cataloged: POST {path}"
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .all(|route| route.stable_route_id() != stable_route_id), "retired Sumeragi route id remains cataloged: {stable_route_id}");
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .all(|route| route.method() != HttpMethod::Post || route.path() != path), "retired Sumeragi mutation route remains cataloged: POST {path}");
         }
 
         for path in ["/v1/sumeragi/vrf/commit", "/v1/sumeragi/vrf/reveal"] {
-            assert!(
-                CATALOGED_ROUTES.iter().all(|route| route.path() != path),
-                "retired Sumeragi mutation path remains cataloged: {path}"
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES.iter().all(|route| route.path() != path), "retired Sumeragi mutation path remains cataloged: {path}");
         }
     }
 
@@ -186,26 +155,10 @@ mod tests {
             .iter()
             .filter(|route| route.path().starts_with("/v1/privacy/"))
             .collect::<Vec<_>>();
-        assert_eq!(
-            privacy_routes,
-            vec![
-                &runtime_governance::PRIVACY_CAPABILITIES,
-                &runtime_governance::PRIVACY_BOOTLE_LANTERN_ISSUANCE_AUTHORIZE,
-                &runtime_governance::PRIVACY_BOOTLE_LANTERN_ISSUANCE_ISSUE,
-            ]
-        );
-        assert_eq!(
-            runtime_governance::PRIVACY_CAPABILITIES.path(),
-            "/v1/privacy/capabilities"
-        );
-        assert_eq!(
-            runtime_governance::PRIVACY_CAPABILITIES.method(),
-            HttpMethod::Get
-        );
-        assert_eq!(
-            runtime_governance::PRIVACY_CAPABILITIES.stable_route_id(),
-            "privacy.capabilities"
-        );
+        route_catalog_exact_check!(eq => privacy_routes, vec![ &runtime_governance::PRIVACY_CAPABILITIES, &runtime_governance::PRIVACY_BOOTLE_LANTERN_ISSUANCE_AUTHORIZE, &runtime_governance::PRIVACY_BOOTLE_LANTERN_ISSUANCE_ISSUE, ]);
+        route_catalog_exact_check!(eq => runtime_governance::PRIVACY_CAPABILITIES.path(), "/v1/privacy/capabilities");
+        route_catalog_exact_check!(eq => runtime_governance::PRIVACY_CAPABILITIES.method(), HttpMethod::Get);
+        route_catalog_exact_check!(eq => runtime_governance::PRIVACY_CAPABILITIES.stable_route_id(), "privacy.capabilities");
 
         for (route, stable_route_id, path) in [
             (
@@ -224,10 +177,7 @@ mod tests {
             assert_eq!(route.method(), HttpMethod::Post);
             assert_eq!(route.surface(), ApiSurface::Public);
             assert_eq!(route.listener(), Listener::Torii);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::ProtocolHandshake
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::ProtocolHandshake);
             assert_eq!(route.feature_gate(), FeatureGate::Always);
             assert!(route.projections().openapi());
             assert!(route.projections().sdk());
@@ -273,27 +223,14 @@ mod tests {
 
     #[test]
     fn canonical_catalog_has_no_direct_storage_ingest_route() {
-        assert!(
-            CATALOGED_ROUTES
-                .iter()
-                .all(|route| route.path() != "/v1/sorafs/storage/pin"),
-            "storage ingest must remain provider-internal and finalized-ledger driven"
-        );
-        assert!(
-            CATALOGED_ROUTES
-                .iter()
-                .all(|route| route.stable_route_id() != "sorafs.storage.pin"),
-            "the retired direct storage-ingest route id must not be reusable"
-        );
+        route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .all(|route| route.path() != "/v1/sorafs/storage/pin"), "storage ingest must remain provider-internal and finalized-ledger driven");
+        route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .all(|route| route.stable_route_id() != "sorafs.storage.pin"), "the retired direct storage-ingest route id must not be reusable");
     }
 
     #[test]
     fn internal_torii_proxy_is_the_only_identity_bound_operator_route() {
         assert_eq!(core::INTERNAL_PROXY.surface(), ApiSurface::Operator);
-        assert_eq!(
-            core::INTERNAL_PROXY.authentication(),
-            AuthenticationPolicy::IdentityBoundSignature
-        );
+        route_catalog_exact_check!(eq => core::INTERNAL_PROXY.authentication(), AuthenticationPolicy::IdentityBoundSignature);
         assert_eq!(validate_catalog(&[core::INTERNAL_PROXY]), Ok(()));
 
         let generic_identity_bound_operator = RouteDescriptor::new(
@@ -308,27 +245,19 @@ mod tests {
         .with_authentication(AuthenticationPolicy::IdentityBoundSignature);
         let errors = validate_catalog(&[generic_identity_bound_operator])
             .expect_err("generic identity-bound keys must not receive operator privileges");
-        assert!(errors.iter().any(|error| {
-            error.kind == CatalogValidationErrorKind::OperatorSurfaceRequiresAuthentication
-        }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::OperatorSurfaceRequiresAuthentication }));
     }
 
     #[test]
     fn sccp_governance_descriptor_uses_the_canonical_uri() {
-        assert_eq!(
-            runtime_governance::GOV_PROPOSE_SCCP.path(),
-            crate::uri::GOV_PROPOSE_SCCP_ROUTE_GOVERNANCE
-        );
+        route_catalog_exact_check!(eq => runtime_governance::GOV_PROPOSE_SCCP.path(), crate::uri::GOV_PROPOSE_SCCP_ROUTE_GOVERNANCE);
     }
 
     #[test]
     fn protected_namespace_update_is_an_explicit_operator_mcp_route() {
         let route = runtime_governance::GOV_PROTECTED_POST;
         assert_eq!(route.surface(), ApiSurface::Operator);
-        assert_eq!(
-            route.authentication(),
-            AuthenticationPolicy::OperatorSignature
-        );
+        route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::OperatorSignature);
         assert!(route.projections().openapi());
         assert!(!route.projections().sdk());
         assert!(route.projections().mcp());
@@ -388,16 +317,8 @@ mod tests {
             assert!(projected.iter().any(|projected| **projected == route));
         }
 
-        assert!(
-            !application_api::TELEMETRY_PROPAGATION_GET
-                .projections()
-                .openapi()
-        );
-        assert!(
-            !projected
-                .iter()
-                .any(|route| **route == application_api::TELEMETRY_PROPAGATION_GET)
-        );
+        route_catalog_exact_check!(bool => !application_api::TELEMETRY_PROPAGATION_GET .projections() .openapi());
+        route_catalog_exact_check!(bool => !projected .iter() .any(|route| **route == application_api::TELEMETRY_PROPAGATION_GET));
     }
 
     #[test]
@@ -412,23 +333,12 @@ mod tests {
             (HttpMethod::Post, "/v1/sorafs/storage/por-proof"),
             (HttpMethod::Post, "/v1/sorafs/storage/por-verdict"),
         ] {
-            assert!(
-                CATALOGED_ROUTES
-                    .iter()
-                    .all(|route| route.method() != method || route.path() != path),
-                "unsupported route leaked into the first-release catalog: {method:?} {path}"
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES .iter() .all(|route| route.method() != method || route.path() != path), "unsupported route leaked into the first-release catalog: {method:?} {path}");
         }
 
         assert!(CATALOGED_ROUTES.contains(&core::NEXUS_LIFECYCLE_GET));
-        assert!(
-            CATALOGED_ROUTES
-                .contains(&contracts_and_verification_keys::SORAFS_CAPACITY_POR_PROOF_POST)
-        );
-        assert!(
-            CATALOGED_ROUTES
-                .contains(&contracts_and_verification_keys::SORAFS_CAPACITY_POR_VERDICT_POST)
-        );
+        route_catalog_exact_check!(bool => CATALOGED_ROUTES .contains(&contracts_and_verification_keys::SORAFS_CAPACITY_POR_PROOF_POST));
+        route_catalog_exact_check!(bool => CATALOGED_ROUTES .contains(&contracts_and_verification_keys::SORAFS_CAPACITY_POR_VERDICT_POST));
     }
 
     #[test]
@@ -440,19 +350,9 @@ mod tests {
             .iter()
             .chain(content_directory::ROUTES)
         {
-            assert!(
-                catalog.routes().iter().any(|route| route == expected),
-                "missing canonical route {}",
-                expected.stable_route_id()
-            );
+            route_catalog_exact_check!(bool => catalog.routes().iter().any(|route| route == expected), "missing canonical route {}", expected.stable_route_id());
         }
-        assert!(
-            catalog
-                .routes()
-                .iter()
-                .all(|route| route.path() != "/soradns/{fqdn}/"),
-            "the first-release gateway must not expose a trailing-slash alias"
-        );
+        route_catalog_exact_check!(bool => catalog .routes() .iter() .all(|route| route.path() != "/soradns/{fqdn}/"), "the first-release gateway must not expose a trailing-slash alias");
     }
 
     #[test]
@@ -467,10 +367,7 @@ mod tests {
         for route in soracloud_gateway::ROUTES {
             assert!(catalog_routes.iter().any(|catalog| **catalog == *route));
             assert_eq!(route.surface(), ApiSurface::Protocol);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::Unauthenticated
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::Unauthenticated);
             assert_eq!(route.projections(), RouteProjections::NONE);
         }
     }
@@ -482,21 +379,9 @@ mod tests {
             application_api::ACCOUNTS_ONBOARD_POST,
             application_api::ACCOUNTS_ONBOARDING_READINESS_GET,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::OnboardingToken,
-                "{} must advertise its dedicated credential",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::OnboardingToken, "{} must advertise its dedicated credential", route.stable_route_id());
         }
-        assert_eq!(
-            CATALOGED_ROUTES
-                .iter()
-                .filter(|route| { route.authentication() == AuthenticationPolicy::OnboardingToken })
-                .count(),
-            3,
-            "no unrelated route may inherit the onboarding credential policy"
-        );
+        route_catalog_exact_check!(eq => CATALOGED_ROUTES .iter() .filter(|route| { route.authentication() == AuthenticationPolicy::OnboardingToken }) .count(), 3, "no unrelated route may inherit the onboarding credential policy");
     }
 
     #[test]
@@ -508,33 +393,16 @@ mod tests {
             application_api::WEBHOOKS_BY_ID_DELETE,
         ];
         for route in &required_routes {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::RequiredApiToken,
-                "{} must advertise its unconditional API credential",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::RequiredApiToken, "{} must advertise its unconditional API credential", route.stable_route_id());
         }
-        assert_eq!(
-            CATALOGED_ROUTES
-                .iter()
-                .filter(|route| {
-                    route.authentication() == AuthenticationPolicy::RequiredApiToken
-                })
-                .count(),
-            required_routes.len(),
-            "no unrelated route may inherit the unconditional API-token policy"
-        );
+        route_catalog_exact_check!(eq => CATALOGED_ROUTES .iter() .filter(|route| { route.authentication() == AuthenticationPolicy::RequiredApiToken }) .count(), required_routes.len(), "no unrelated route may inherit the unconditional API-token policy");
     }
 
     #[test]
     fn iso20022_routes_require_fresh_operator_signatures() {
         for route in iso20022::ROUTES {
             assert_eq!(route.admission(), AdmissionPolicy::Operator);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::OperatorSignature
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::OperatorSignature);
         }
     }
 
@@ -550,12 +418,7 @@ mod tests {
             application_api::NOTIFY_DEVICES_POST,
             application_api::NOTIFY_DEVICES_DELETE,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature,
-                "{} must advertise its body-bound account signature",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature, "{} must advertise its body-bound account signature", route.stable_route_id());
         }
     }
 
@@ -573,11 +436,7 @@ mod tests {
             assert!(!route.cors_options());
         }
         let enabled = EnabledFeatures::new(&["app_api"]);
-        assert!(
-            catalog
-                .project(CatalogProjection::OpenApi, enabled)
-                .is_empty()
-        );
+        route_catalog_exact_check!(bool => catalog .project(CatalogProjection::OpenApi, enabled) .is_empty());
         assert!(catalog.project(CatalogProjection::Sdk, enabled).is_empty());
         assert!(catalog.project(CatalogProjection::Mcp, enabled).is_empty());
     }
@@ -589,12 +448,7 @@ mod tests {
             aliases::RESOLVE_INDEX,
             aliases::BY_ACCOUNT,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::ToriiDefault,
-                "{} conditionally authenticates restricted dataspace reads in its handler",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::ToriiDefault, "{} conditionally authenticates restricted dataspace reads in its handler", route.stable_route_id());
         }
 
         for route in [
@@ -606,31 +460,17 @@ mod tests {
             fees::QUOTE,
             fees::SPONSOR_PROGRAM_BY_ID,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature,
-                "{} must require canonical account authentication",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature, "{} must require canonical account authentication", route.stable_route_id());
         }
 
-        assert_eq!(
-            aliases::ASSET_RESOLVE.authentication(),
-            AuthenticationPolicy::ToriiDefault,
-            "public asset aliases do not expose an account binding"
-        );
+        route_catalog_exact_check!(eq => aliases::ASSET_RESOLVE.authentication(), AuthenticationPolicy::ToriiDefault, "public asset aliases do not expose an account binding");
 
         for route in [
             contracts_and_verification_keys::CONTRACTS_ALIASES_RESOLVE_POST,
             contracts_and_verification_keys::CONTRACTS_DEPLOYMENT_STATE_POST,
             runtime_governance::GOV_CONTRACT_GET,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature,
-                "{} exposes contract identity and must require a canonical account signature",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature, "{} exposes contract identity and must require a canonical account signature", route.stable_route_id());
         }
     }
 
@@ -640,17 +480,8 @@ mod tests {
         assert_eq!(catalog.validate(), Ok(()));
 
         for expected in sorafs::ROUTES {
-            assert!(
-                CATALOGED_ROUTES.iter().any(|route| route == expected),
-                "missing canonical SoraFS route {}",
-                expected.stable_route_id()
-            );
-            assert_eq!(
-                expected.path_normalization(),
-                PathNormalization::Strict,
-                "SoraFS route must reject normalization aliases: {}",
-                expected.stable_route_id()
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES.iter().any(|route| route == expected), "missing canonical SoraFS route {}", expected.stable_route_id());
+            route_catalog_exact_check!(eq => expected.path_normalization(), PathNormalization::Strict, "SoraFS route must reject normalization aliases: {}", expected.stable_route_id());
         }
 
         for unsupported_path in [
@@ -672,17 +503,9 @@ mod tests {
             "/v1/sorafs/economics/pricing/active",
             "/v1/sorafs/economics/hedging/reference",
         ] {
-            assert!(
-                sorafs::ROUTES
-                    .iter()
-                    .all(|route| route.path() != unsupported_path),
-                "unsupported SoraFS path leaked into the catalog: {unsupported_path}"
-            );
+            route_catalog_exact_check!(bool => sorafs::ROUTES .iter() .all(|route| route.path() != unsupported_path), "unsupported SoraFS path leaked into the catalog: {unsupported_path}");
         }
-        assert_eq!(
-            sorafs::REPUTATION_EVENTS_WEBSOCKET.path(),
-            "/v1/sorafs/reputation/events/ws"
-        );
+        route_catalog_exact_check!(eq => sorafs::REPUTATION_EVENTS_WEBSOCKET.path(), "/v1/sorafs/reputation/events/ws");
         assert_eq!(sorafs::CID_ROOT.path(), "/sorafs/cid/{cid}");
         assert_eq!(sorafs::CID_ROOT.route_match(), RouteMatch::Exact);
         assert_eq!(sorafs::CID_PATH.route_match(), RouteMatch::Wildcard);
@@ -702,10 +525,7 @@ mod tests {
                 AdmissionPolicy::Public,
             )
             .with_implicit_head(true);
-            assert!(
-                validate_catalog(&[descriptor]).is_err(),
-                "normalization alias must be rejected: {invalid_path}"
-            );
+            route_catalog_exact_check!(bool => validate_catalog(&[descriptor]).is_err(), "normalization alias must be rejected: {invalid_path}");
         }
 
         let trailing_root = RouteDescriptor::new(
@@ -735,23 +555,9 @@ mod tests {
             sorafs::HEDGING_EXPOSURE,
             sorafs::HEDGING_INTENTS,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature,
-                "{} must require canonical account authentication",
-                route.stable_route_id()
-            );
-            assert_eq!(
-                route.projections(),
-                RouteProjections::OPENAPI_AND_SDK,
-                "{} must remain projected to the OpenAPI and SDK inventories",
-                route.stable_route_id()
-            );
-            assert!(
-                route.cors_options(),
-                "{} must expose the cataloged CORS preflight",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature, "{} must require canonical account authentication", route.stable_route_id());
+            route_catalog_exact_check!(eq => route.projections(), RouteProjections::OPENAPI_AND_SDK, "{} must remain projected to the OpenAPI and SDK inventories", route.stable_route_id());
+            route_catalog_exact_check!(bool => route.cors_options(), "{} must expose the cataloged CORS preflight", route.stable_route_id());
         }
     }
 
@@ -775,18 +581,8 @@ mod tests {
         ];
         for (route, effect) in routes {
             assert_eq!(route.effect(), effect, "{} effect", route.stable_route_id());
-            assert_eq!(
-                route.admission(),
-                AdmissionPolicy::AuthenticatedProtocolPrincipal,
-                "{} admission",
-                route.stable_route_id()
-            );
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::ProtocolHandshake,
-                "{} authentication",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.admission(), AdmissionPolicy::AuthenticatedProtocolPrincipal, "{} admission", route.stable_route_id());
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::ProtocolHandshake, "{} authentication", route.stable_route_id());
         }
     }
 
@@ -812,17 +608,9 @@ mod tests {
             "/v1/da/pin_intents",
             "/v1/iso20022/status/{msg_id}",
         ] {
-            assert!(
-                routes.iter().all(|route| route.path() != unsupported_path),
-                "unsupported route must not enter the first-release catalog: {unsupported_path}"
-            );
+            route_catalog_exact_check!(bool => routes.iter().all(|route| route.path() != unsupported_path), "unsupported route must not enter the first-release catalog: {unsupported_path}");
         }
-        assert!(operator_authentication::ROUTES.iter().all(|route| {
-            route.surface() == ApiSurface::Operator
-                && route.authentication() == AuthenticationPolicy::OperatorCredentialExchange
-                && !route.projections().sdk()
-                && !route.projections().mcp()
-        }));
+        route_catalog_exact_check!(bool => operator_authentication::ROUTES.iter().all(|route| { route.surface() == ApiSurface::Operator && route.authentication() == AuthenticationPolicy::OperatorCredentialExchange && !route.projections().sdk() && !route.projections().mcp() }));
     }
 
     fn contract_and_application_routes() -> Vec<RouteDescriptor> {
@@ -839,11 +627,7 @@ mod tests {
         assert_eq!(validate_catalog(&routes), Ok(()));
 
         for expected in &routes {
-            assert!(
-                CATALOGED_ROUTES.iter().any(|route| route == expected),
-                "missing canonical route {}",
-                expected.stable_route_id()
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES.iter().any(|route| route == expected), "missing canonical route {}", expected.stable_route_id());
             assert_eq!(expected.path_normalization(), PathNormalization::Strict);
         }
     }
@@ -875,14 +659,8 @@ mod tests {
             "/v1/sorafs/por/trigger",
             "/v1/gov/ballots/zk",
         ] {
-            assert!(
-                routes.iter().all(|route| route.path() != unsupported_path),
-                "unsupported first-release spelling leaked into the catalog: {unsupported_path}"
-            );
-            assert!(
-                openapi.iter().all(|route| route.path() != unsupported_path),
-                "unsupported first-release spelling leaked into OpenAPI projection: {unsupported_path}"
-            );
+            route_catalog_exact_check!(bool => routes.iter().all(|route| route.path() != unsupported_path), "unsupported first-release spelling leaked into the catalog: {unsupported_path}");
+            route_catalog_exact_check!(bool => openapi.iter().all(|route| route.path() != unsupported_path), "unsupported first-release spelling leaked into OpenAPI projection: {unsupported_path}");
         }
     }
 
@@ -896,10 +674,7 @@ mod tests {
             "/v1/controls/asset-transfer/query",
             "/v1/nexus/public-lanes/{lane_id}/validators",
         ] {
-            assert!(
-                routes.iter().any(|route| route.path() == canonical_path),
-                "missing canonical first-release route: {canonical_path}"
-            );
+            route_catalog_exact_check!(bool => routes.iter().any(|route| route.path() == canonical_path), "missing canonical first-release route: {canonical_path}");
         }
     }
 
@@ -911,12 +686,7 @@ mod tests {
             contracts_and_verification_keys::MULTISIG_PROPOSALS_QUERY_POST,
             contracts_and_verification_keys::MULTISIG_PROPOSALS_RESOLVE_POST,
         ] {
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature,
-                "{}",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature, "{}", route.stable_route_id());
         }
 
         for route in [
@@ -925,10 +695,7 @@ mod tests {
             contracts_and_verification_keys::EVIDENCE_VIEWER_JS_GET,
         ] {
             assert_eq!(route.surface(), ApiSurface::Public);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::Unauthenticated
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::Unauthenticated);
             assert_eq!(route.projections(), RouteProjections::NONE);
             assert_eq!(route.feature_gate(), FeatureGate::Feature("app_api"));
         }
@@ -938,27 +705,15 @@ mod tests {
             contracts_and_verification_keys::SORAFS_CAPACITY_POR_VERDICT_POST,
         ] {
             assert_eq!(route.surface(), ApiSurface::Operator);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::OperatorSignature
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::OperatorSignature);
             assert!(route.projections().openapi());
             assert!(!route.projections().sdk());
             assert!(!route.projections().mcp());
         }
 
-        assert_eq!(
-            application_api::NOTIFY_DEVICES_POST.feature_gate(),
-            FeatureGate::All(&["app_api", "push"])
-        );
-        assert_eq!(
-            application_api::TELEMETRY_LIVE_GET.surface(),
-            ApiSurface::Diagnostic
-        );
-        assert_eq!(
-            application_api::APP_API_CID_BY_CID_BY_PATH_GET.route_match(),
-            RouteMatch::Wildcard
-        );
+        route_catalog_exact_check!(eq => application_api::NOTIFY_DEVICES_POST.feature_gate(), FeatureGate::All(&["app_api", "push"]));
+        route_catalog_exact_check!(eq => application_api::TELEMETRY_LIVE_GET.surface(), ApiSurface::Diagnostic);
+        route_catalog_exact_check!(eq => application_api::APP_API_CID_BY_CID_BY_PATH_GET.route_match(), RouteMatch::Wildcard);
     }
 
     #[test]
@@ -968,22 +723,8 @@ mod tests {
                 route.effect(),
                 RouteEffect::Mutation | RouteEffect::ExpensiveCompute
             ) {
-                assert_ne!(
-                    route.admission(),
-                    AdmissionPolicy::Public,
-                    "{} exposes protected work through public admission",
-                    route.stable_route_id()
-                );
-                assert!(
-                    !matches!(
-                        route.authentication(),
-                        AuthenticationPolicy::ToriiDefault
-                            | AuthenticationPolicy::RequiredApiToken
-                            | AuthenticationPolicy::Unauthenticated
-                    ),
-                    "{} relies on an open or API-token-only authentication policy",
-                    route.stable_route_id()
-                );
+                route_catalog_exact_check!(ne => route.admission(), AdmissionPolicy::Public, "{} exposes protected work through public admission", route.stable_route_id());
+                route_catalog_exact_check!(bool => !matches!( route.authentication(), AuthenticationPolicy::ToriiDefault | AuthenticationPolicy::RequiredApiToken | AuthenticationPolicy::Unauthenticated ), "{} relies on an open or API-token-only authentication policy", route.stable_route_id());
             }
         }
 
@@ -993,10 +734,7 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::Mutation);
             assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature);
         }
 
         for route in [
@@ -1005,10 +743,7 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::Mutation);
             assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalSignedBody
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalSignedBody);
         }
 
         for route in [
@@ -1017,10 +752,7 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::ExpensiveCompute);
             assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature);
         }
 
         let public_posts = contracts_and_verification_keys::ROUTES
@@ -1030,14 +762,7 @@ mod tests {
             })
             .map(RouteDescriptor::stable_route_id)
             .collect::<Vec<_>>();
-        assert_eq!(
-            public_posts,
-            vec![
-                "contracts.sorafs_appeals_pricing_quote_post",
-                "contracts.sorafs_appeals_finance_settle_post",
-                "contracts.sorafs_appeals_finance_disburse_post",
-            ]
-        );
+        route_catalog_exact_check!(eq => public_posts, vec![ "contracts.sorafs_appeals_pricing_quote_post", "contracts.sorafs_appeals_finance_settle_post", "contracts.sorafs_appeals_finance_disburse_post", ]);
         for route in [
             contracts_and_verification_keys::SORAFS_APPEALS_PRICING_QUOTE_POST,
             contracts_and_verification_keys::SORAFS_APPEALS_FINANCE_SETTLE_POST,
@@ -1051,14 +776,8 @@ mod tests {
     #[test]
     fn pin_registration_is_a_closed_signed_body_mutation() {
         assert_eq!(sorafs::PIN_REGISTER.effect(), RouteEffect::Mutation);
-        assert_eq!(
-            sorafs::PIN_REGISTER.admission(),
-            AdmissionPolicy::AuthenticatedAccount
-        );
-        assert_eq!(
-            sorafs::PIN_REGISTER.authentication(),
-            AuthenticationPolicy::CanonicalSignedBody
-        );
+        route_catalog_exact_check!(eq => sorafs::PIN_REGISTER.admission(), AdmissionPolicy::AuthenticatedAccount);
+        route_catalog_exact_check!(eq => sorafs::PIN_REGISTER.authentication(), AuthenticationPolicy::CanonicalSignedBody);
     }
 
     #[test]
@@ -1070,10 +789,7 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::ExpensiveCompute);
             assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature);
             assert_eq!(route.route_match(), RouteMatch::Wildcard);
         }
     }
@@ -1095,21 +811,9 @@ mod tests {
             assert!(route.projections().sdk(), "{}", route.stable_route_id());
         }
         assert!(application_api::SORACLOUD_DEPLOY_POST.projections().sdk());
-        assert!(
-            !application_api::SORACLOUD_DEPLOY_POST
-                .projections()
-                .openapi()
-        );
-        assert!(
-            application_api::APP_API_CID_BY_CID_BY_PATH_GET
-                .projections()
-                .sdk()
-        );
-        assert!(
-            !application_api::APP_API_CID_BY_CID_BY_PATH_GET
-                .projections()
-                .openapi()
-        );
+        route_catalog_exact_check!(bool => !application_api::SORACLOUD_DEPLOY_POST .projections() .openapi());
+        route_catalog_exact_check!(bool => application_api::APP_API_CID_BY_CID_BY_PATH_GET .projections() .sdk());
+        route_catalog_exact_check!(bool => !application_api::APP_API_CID_BY_CID_BY_PATH_GET .projections() .openapi());
     }
 
     #[test]
@@ -1127,37 +831,18 @@ mod tests {
             "/v1/sumeragi/bls_keys",
             "/v1/sumeragi/commit_qc/{hash}",
         ] {
-            assert!(
-                routes.iter().all(|route| route.path() != unsupported_path),
-                "unsupported route must not enter the first-release catalog: {unsupported_path}"
-            );
+            route_catalog_exact_check!(bool => routes.iter().all(|route| route.path() != unsupported_path), "unsupported route must not enter the first-release catalog: {unsupported_path}");
         }
         for canonical_path in [
             "/v1/sumeragi/bls-keys",
             "/v1/sumeragi/commit-qcs/{block_hash}",
             "/v1/sumeragi/diagnostics",
         ] {
-            assert!(
-                routes.iter().any(|route| route.path() == canonical_path),
-                "missing canonical first-release route: {canonical_path}"
-            );
+            route_catalog_exact_check!(bool => routes.iter().any(|route| route.path() == canonical_path), "missing canonical first-release route: {canonical_path}");
         }
 
-        assert!(
-            telemetry::ROUTES
-                .iter()
-                .filter(|route| route.surface() == ApiSurface::Operator)
-                .all(|route| route.authentication() == AuthenticationPolicy::OperatorSignature)
-        );
-        assert!(
-            [sumeragi::STATUS_SSE]
-                .into_iter()
-                .all(|route| route.surface() == ApiSurface::Protocol
-                    && route.authentication() == AuthenticationPolicy::ProtocolHandshake
-                    && route.projections().openapi()
-                    && !route.projections().sdk()
-                    && !route.projections().mcp())
-        );
+        route_catalog_exact_check!(bool => telemetry::ROUTES .iter() .filter(|route| route.surface() == ApiSurface::Operator) .all(|route| route.authentication() == AuthenticationPolicy::OperatorSignature));
+        route_catalog_exact_check!(bool => [sumeragi::STATUS_SSE] .into_iter() .all(|route| route.surface() == ApiSurface::Protocol && route.authentication() == AuthenticationPolicy::ProtocolHandshake && route.projections().openapi() && !route.projections().sdk() && !route.projections().mcp()));
         assert!(sumeragi::STATUS.projections().mcp());
         assert!(!sumeragi::SCCP_CAPABILITIES.projections().mcp());
         assert!(!telemetry::DEBUG_WITNESS.projections().openapi());
@@ -1167,23 +852,13 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::Mutation);
             assert_eq!(route.admission(), AdmissionPolicy::Operator);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::SoranetCollectorCredential
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::SoranetCollectorCredential);
         }
 
         let catalog = RouteCatalog::new(&routes);
         let without_features = catalog.project(CatalogProjection::Mounted, EnabledFeatures::none());
-        assert!(
-            without_features
-                .iter()
-                .any(|route| route.stable_route_id() == sumeragi::EVIDENCE_LIST.stable_route_id())
-        );
-        assert!(without_features.iter().all(|route| {
-            route.stable_route_id() != sumeragi::STATUS.stable_route_id()
-                && route.stable_route_id() != telemetry::ASSET_HOLDERS.stable_route_id()
-        }));
+        route_catalog_exact_check!(bool => without_features .iter() .any(|route| route.stable_route_id() == sumeragi::EVIDENCE_LIST.stable_route_id()));
+        route_catalog_exact_check!(bool => without_features.iter().all(|route| { route.stable_route_id() != sumeragi::STATUS.stable_route_id() && route.stable_route_id() != telemetry::ASSET_HOLDERS.stable_route_id() }));
         let all_features = catalog.project(
             CatalogProjection::Mounted,
             EnabledFeatures::new(&["telemetry", "app_api"]),
@@ -1197,34 +872,12 @@ mod tests {
         let no_features = EnabledFeatures::none();
         let app_api = EnabledFeatures::new(&["app_api"]);
 
-        assert_eq!(
-            catalog
-                .project(CatalogProjection::Mounted, no_features)
-                .len(),
-            2
-        );
-        assert_eq!(
-            catalog.project(CatalogProjection::Mounted, app_api).len(),
-            3
-        );
-        assert_eq!(
-            catalog
-                .project(CatalogProjection::OpenApi, no_features)
-                .len(),
-            1
-        );
-        assert_eq!(
-            catalog.project(CatalogProjection::OpenApi, app_api).len(),
-            2
-        );
-        assert_eq!(
-            catalog.project(CatalogProjection::Sdk, no_features).len(),
-            2
-        );
-        assert_eq!(
-            catalog.project(CatalogProjection::Mcp, no_features).len(),
-            1
-        );
+        route_catalog_exact_check!(eq => catalog .project(CatalogProjection::Mounted, no_features) .len(), 2);
+        route_catalog_exact_check!(eq => catalog.project(CatalogProjection::Mounted, app_api).len(), 3);
+        route_catalog_exact_check!(eq => catalog .project(CatalogProjection::OpenApi, no_features) .len(), 1);
+        route_catalog_exact_check!(eq => catalog.project(CatalogProjection::OpenApi, app_api).len(), 2);
+        route_catalog_exact_check!(eq => catalog.project(CatalogProjection::Sdk, no_features).len(), 2);
+        route_catalog_exact_check!(eq => catalog.project(CatalogProjection::Mcp, no_features).len(), 1);
         assert_eq!(catalog.project(CatalogProjection::Mcp, app_api).len(), 1);
 
         let route_ids = |projection| {
@@ -1283,20 +936,14 @@ mod tests {
         assert_eq!(descriptor.path(), "/content/{*tail}");
         assert_eq!(descriptor.surface(), ApiSurface::Protocol);
         assert_eq!(descriptor.listener(), Listener::Torii);
-        assert_eq!(
-            descriptor.authentication(),
-            AuthenticationPolicy::ProtocolHandshake
-        );
+        route_catalog_exact_check!(eq => descriptor.authentication(), AuthenticationPolicy::ProtocolHandshake);
         assert_eq!(descriptor.feature_gate(), FeatureGate::Feature("app_api"));
         assert_eq!(descriptor.projections(), projections);
         assert!(descriptor.projections().openapi());
         assert!(!descriptor.projections().sdk());
         assert!(!descriptor.projections().mcp());
         assert_eq!(descriptor.route_match(), RouteMatch::Wildcard);
-        assert!(matches!(
-            descriptor.path_policy(),
-            PathPolicy::ProtocolException { .. }
-        ));
+        route_catalog_exact_check!(bool => matches!( descriptor.path_policy(), PathPolicy::ProtocolException { .. } ));
         assert_eq!(descriptor.path_normalization(), PathNormalization::Strict);
         assert!(descriptor.implicit_head());
         assert!(descriptor.cors_options());
@@ -1306,10 +953,7 @@ mod tests {
     #[test]
     fn content_wildcard_declares_manifest_conditional_authentication() {
         let descriptor = content_directory::CONTENT;
-        assert_eq!(
-            descriptor.authentication(),
-            AuthenticationPolicy::ManifestConditionalContent
-        );
+        route_catalog_exact_check!(eq => descriptor.authentication(), AuthenticationPolicy::ManifestConditionalContent);
         assert_eq!(descriptor.route_match(), RouteMatch::Wildcard);
         assert!(descriptor.projections().openapi());
     }
@@ -1365,27 +1009,9 @@ mod tests {
         ];
 
         let errors = validate_catalog(&routes).expect_err("duplicates must fail validation");
-        assert!(
-            errors
-                .iter()
-                .any(|error| { error.kind == CatalogValidationErrorKind::DuplicateStableRouteId })
-        );
-        assert!(errors.iter().any(|error| {
-            matches!(
-                error.kind,
-                CatalogValidationErrorKind::DuplicateMethodAndPath {
-                    existing_route_id: "test.duplicate"
-                }
-            )
-        }));
-        assert!(errors.iter().any(|error| {
-            matches!(
-                error.kind,
-                CatalogValidationErrorKind::DuplicateMethodAndShape {
-                    existing_route_id: "test.same_shape_one"
-                }
-            )
-        }));
+        route_catalog_exact_check!(bool => errors .iter() .any(|error| { error.kind == CatalogValidationErrorKind::DuplicateStableRouteId }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { matches!( error.kind, CatalogValidationErrorKind::DuplicateMethodAndPath { existing_route_id: "test.duplicate" } ) }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { matches!( error.kind, CatalogValidationErrorKind::DuplicateMethodAndShape { existing_route_id: "test.same_shape_one" } ) }));
     }
 
     #[test]
@@ -1410,10 +1036,7 @@ mod tests {
                 RouteEffect::ReadOnly,
                 AdmissionPolicy::Public,
             );
-            assert!(
-                validate_catalog(&[descriptor]).is_err(),
-                "path should be rejected: {path}"
-            );
+            route_catalog_exact_check!(bool => validate_catalog(&[descriptor]).is_err(), "path should be rejected: {path}");
         }
     }
 
@@ -1466,10 +1089,7 @@ mod tests {
                 AdmissionPolicy::Public,
             ),
         ] {
-            assert_eq!(
-                validate_path(&descriptor),
-                Err("static path segment uses a forbidden transport or CRUD word")
-            );
+            route_catalog_exact_check!(eq => validate_path(&descriptor), Err("static path segment uses a forbidden transport or CRUD word"));
         }
 
         for descriptor in [
@@ -1492,10 +1112,7 @@ mod tests {
                 AdmissionPolicy::Public,
             ),
         ] {
-            assert_eq!(
-                validate_path(&descriptor),
-                Err("static path segment uses a forbidden transport or CRUD word")
-            );
+            route_catalog_exact_check!(eq => validate_path(&descriptor), Err("static path segment uses a forbidden transport or CRUD word"));
         }
     }
 
@@ -1596,24 +1213,11 @@ mod tests {
         ];
 
         let errors = validate_catalog(&routes).expect_err("invalid boundaries must be rejected");
-        assert!(errors.iter().any(|error| {
-            error.kind == CatalogValidationErrorKind::DiagnosticToolingProjection
-        }));
-        assert!(errors.iter().any(|error| {
-            error.kind == CatalogValidationErrorKind::ProtocolHandshakeMcpProjection
-        }));
-        assert!(errors.iter().any(|error| {
-            error.kind == CatalogValidationErrorKind::OperatorSurfaceRequiresAuthentication
-        }));
-        assert!(errors.iter().any(|error| {
-            error.kind
-                == CatalogValidationErrorKind::OperatorCredentialExchangeRequiresOperatorSurface
-        }));
-        assert!(
-            errors
-                .iter()
-                .any(|error| { error.kind == CatalogValidationErrorKind::ImplicitHeadRequiresGet })
-        );
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::DiagnosticToolingProjection }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::ProtocolHandshakeMcpProjection }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::OperatorSurfaceRequiresAuthentication }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::OperatorCredentialExchangeRequiresOperatorSurface }));
+        route_catalog_exact_check!(bool => errors .iter() .any(|error| { error.kind == CatalogValidationErrorKind::ImplicitHeadRequiresGet }));
     }
 
     #[test]
@@ -1688,10 +1292,7 @@ mod tests {
             CatalogValidationErrorKind::ValidatorAdmissionRequiresAuthentication,
             CatalogValidationErrorKind::LongLivedStreamRequiresGetOrAny,
         ] {
-            assert!(
-                errors.iter().any(|error| error.kind == expected),
-                "missing catalog validation error: {expected:?}"
-            );
+            route_catalog_exact_check!(bool => errors.iter().any(|error| error.kind == expected), "missing catalog validation error: {expected:?}");
         }
     }
 
@@ -1704,56 +1305,23 @@ mod tests {
         ] {
             assert_eq!(route.effect(), RouteEffect::Mutation);
             assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalSignedBody
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalSignedBody);
         }
         assert_eq!(pipeline::QUERY.effect(), RouteEffect::ExpensiveCompute);
-        assert_eq!(
-            pipeline::QUERY.admission(),
-            AdmissionPolicy::AuthenticatedAccount
-        );
-        assert_eq!(
-            pipeline::QUERY.authentication(),
-            AuthenticationPolicy::CanonicalSignedBody
-        );
+        route_catalog_exact_check!(eq => pipeline::QUERY.admission(), AdmissionPolicy::AuthenticatedAccount);
+        route_catalog_exact_check!(eq => pipeline::QUERY.authentication(), AuthenticationPolicy::CanonicalSignedBody);
         assert_eq!(pipeline::TRANSACTION_STATUS.effect(), RouteEffect::ReadOnly);
-        assert_eq!(
-            pipeline::TRANSACTION_STATUS.admission(),
-            AdmissionPolicy::Public
-        );
-        assert_eq!(
-            pipeline::TRANSACTION_DETAILS.effect(),
-            RouteEffect::ExpensiveCompute
-        );
-        assert_eq!(
-            pipeline::TRANSACTION_DETAILS.admission(),
-            AdmissionPolicy::AuthenticatedAccount
-        );
-        assert_eq!(
-            pipeline::TRANSACTION_DETAILS.authentication(),
-            AuthenticationPolicy::CanonicalSignedBody
-        );
+        route_catalog_exact_check!(eq => pipeline::TRANSACTION_STATUS.admission(), AdmissionPolicy::Public);
+        route_catalog_exact_check!(eq => pipeline::TRANSACTION_DETAILS.effect(), RouteEffect::ExpensiveCompute);
+        route_catalog_exact_check!(eq => pipeline::TRANSACTION_DETAILS.admission(), AdmissionPolicy::AuthenticatedAccount);
+        route_catalog_exact_check!(eq => pipeline::TRANSACTION_DETAILS.authentication(), AuthenticationPolicy::CanonicalSignedBody);
 
         assert_eq!(core::HEALTH.effect(), RouteEffect::ReadOnly);
         assert_eq!(core::HEALTH.admission(), AdmissionPolicy::Public);
-        assert_eq!(
-            runtime_governance::ZK_IVM_PROVE.effect(),
-            RouteEffect::ExpensiveCompute
-        );
-        assert_eq!(
-            runtime_governance::ZK_IVM_PROVE.admission(),
-            AdmissionPolicy::AuthenticatedAccount
-        );
-        assert_eq!(
-            streaming::SUBSCRIPTION_WS.effect(),
-            RouteEffect::LongLivedStream
-        );
-        assert_eq!(
-            streaming::P2P.admission(),
-            AdmissionPolicy::ValidatorRosterMember
-        );
+        route_catalog_exact_check!(eq => runtime_governance::ZK_IVM_PROVE.effect(), RouteEffect::ExpensiveCompute);
+        route_catalog_exact_check!(eq => runtime_governance::ZK_IVM_PROVE.admission(), AdmissionPolicy::AuthenticatedAccount);
+        route_catalog_exact_check!(eq => streaming::SUBSCRIPTION_WS.effect(), RouteEffect::LongLivedStream);
+        route_catalog_exact_check!(eq => streaming::P2P.admission(), AdmissionPolicy::ValidatorRosterMember);
     }
 
     #[test]
@@ -1785,21 +1353,9 @@ mod tests {
         let implicit = catalog.implicit_routes(EnabledFeatures::none());
 
         assert_eq!(implicit.len(), 2, "OPTIONS is emitted once per path");
-        assert!(implicit.iter().any(|route| {
-            route.kind() == ImplicitRouteKind::Head
-                && route.parent_route_id() == "test.read"
-                && route.path() == "/v1/tests/resource"
-        }));
-        assert!(implicit.iter().any(|route| {
-            route.kind() == ImplicitRouteKind::CorsOptions && route.path() == "/v1/tests/resource"
-        }));
-        assert_eq!(
-            catalog
-                .project(CatalogProjection::Mounted, EnabledFeatures::none())
-                .len(),
-            2,
-            "framework routes do not enter the application projection"
-        );
+        route_catalog_exact_check!(bool => implicit.iter().any(|route| { route.kind() == ImplicitRouteKind::Head && route.parent_route_id() == "test.read" && route.path() == "/v1/tests/resource" }));
+        route_catalog_exact_check!(bool => implicit.iter().any(|route| { route.kind() == ImplicitRouteKind::CorsOptions && route.path() == "/v1/tests/resource" }));
+        route_catalog_exact_check!(eq => catalog .project(CatalogProjection::Mounted, EnabledFeatures::none()) .len(), 2, "framework routes do not enter the application projection");
     }
 
     #[test]
@@ -1831,35 +1387,21 @@ mod tests {
         .with_route_match(RouteMatch::Wildcard)
         .with_projections(RouteProjections::OPENAPI);
         let errors = validate_catalog(&[invalid]).expect_err("unsafe ANY route must fail");
-        assert!(errors.iter().any(|error| {
-            error.kind == CatalogValidationErrorKind::AnyMethodRequiresProtocolSurface
-        }));
-        assert!(
-            errors.iter().any(|error| {
-                error.kind == CatalogValidationErrorKind::AnyMethodToolingProjection
-            })
-        );
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::AnyMethodRequiresProtocolSurface }));
+        route_catalog_exact_check!(bool => errors.iter().any(|error| { error.kind == CatalogValidationErrorKind::AnyMethodToolingProjection }));
     }
 
     #[test]
     fn musubi_v1_catalog_is_post_only_and_has_no_legacy_routes() {
         assert_eq!(musubi::ROUTES.len(), 31);
         assert_eq!(RouteCatalog::new(musubi::ROUTES).validate(), Ok(()));
-        assert!(musubi::ROUTES.iter().all(|route| {
-            route.method() == HttpMethod::Post
-                && (route.path().starts_with("/v1/musubi/queries/")
-                    || route.path().starts_with("/v1/musubi/instructions/"))
-        }));
+        route_catalog_exact_check!(bool => musubi::ROUTES.iter().all(|route| { route.method() == HttpMethod::Post && (route.path().starts_with("/v1/musubi/queries/") || route.path().starts_with("/v1/musubi/instructions/")) }));
         assert!(musubi::ARCHIVE_RETENTION.projections().openapi());
         assert!(musubi::ARCHIVE_RETENTION.projections().sdk());
         assert!(musubi::ARCHIVE_RETENTION.projections().mcp());
 
         for expected in musubi::ROUTES {
-            assert!(
-                CATALOGED_ROUTES.iter().any(|route| route == expected),
-                "missing canonical Musubi route {}",
-                expected.stable_route_id()
-            );
+            route_catalog_exact_check!(bool => CATALOGED_ROUTES.iter().any(|route| route == expected), "missing canonical Musubi route {}", expected.stable_route_id());
         }
 
         for legacy_path in [
@@ -1873,12 +1415,7 @@ mod tests {
             "/v1/musubi/instructions/set-alias",
             "/v1/musubi/instructions/assert-release-exists",
         ] {
-            assert!(
-                !CATALOGED_ROUTES
-                    .iter()
-                    .any(|route| route.path() == legacy_path),
-                "retired Musubi route remains cataloged: {legacy_path}"
-            );
+            route_catalog_exact_check!(bool => !CATALOGED_ROUTES .iter() .any(|route| route.path() == legacy_path), "retired Musubi route remains cataloged: {legacy_path}");
         }
     }
 
@@ -1893,47 +1430,15 @@ mod tests {
             sorafs::REPUTATION_EVENTS_STREAM,
             sorafs::REPUTATION_EVENTS_WEBSOCKET,
         ];
-        assert_eq!(
-            routes.map(RouteDescriptor::stable_route_id),
-            [
-                "sorafs.reputation_snapshot.latest",
-                "sorafs.reputation_snapshot.read",
-                "sorafs.reputation_provider.read",
-                "sorafs.reputation_weight.read",
-                "sorafs.reputation_event.list",
-                "protocol.sorafs.reputation_event_stream",
-                "protocol.sorafs.reputation_event_websocket",
-            ]
-        );
+        route_catalog_exact_check!(eq => routes.map(RouteDescriptor::stable_route_id), [ "sorafs.reputation_snapshot.latest", "sorafs.reputation_snapshot.read", "sorafs.reputation_provider.read", "sorafs.reputation_weight.read", "sorafs.reputation_event.list", "protocol.sorafs.reputation_event_stream", "protocol.sorafs.reputation_event_websocket", ]);
         assert_eq!(RouteCatalog::new(&routes).validate(), Ok(()));
         for route in routes {
             assert_eq!(route.method(), HttpMethod::Get);
-            assert_eq!(
-                route.authentication(),
-                AuthenticationPolicy::CanonicalAccountSignature
-            );
-            assert!(
-                route.implicit_head(),
-                "Axum GET routing provides authenticated framework HEAD handling"
-            );
-            assert_eq!(
-                CATALOGED_ROUTES
-                    .iter()
-                    .filter(|candidate| { candidate.stable_route_id() == route.stable_route_id() })
-                    .count(),
-                1,
-                "reputation route `{}` must appear exactly once",
-                route.stable_route_id()
-            );
+            route_catalog_exact_check!(eq => route.authentication(), AuthenticationPolicy::CanonicalAccountSignature);
+            route_catalog_exact_check!(bool => route.implicit_head(), "Axum GET routing provides authenticated framework HEAD handling");
+            route_catalog_exact_check!(eq => CATALOGED_ROUTES .iter() .filter(|candidate| { candidate.stable_route_id() == route.stable_route_id() }) .count(), 1, "reputation route `{}` must appear exactly once", route.stable_route_id());
         }
-        assert_eq!(
-            sorafs::REPUTATION_LATEST_GET.stable_route_id(),
-            "sorafs.reputation_snapshot.latest"
-        );
-        assert!(
-            !CATALOGED_ROUTES
-                .iter()
-                .any(|route| route.stable_route_id() == "sorafs.reputation_snapshot.publish")
-        );
+        route_catalog_exact_check!(eq => sorafs::REPUTATION_LATEST_GET.stable_route_id(), "sorafs.reputation_snapshot.latest");
+        route_catalog_exact_check!(bool => !CATALOGED_ROUTES .iter() .any(|route| route.stable_route_id() == "sorafs.reputation_snapshot.publish"));
     }
 }

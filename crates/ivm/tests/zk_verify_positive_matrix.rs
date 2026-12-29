@@ -1,6 +1,9 @@
 use iroha_data_model::zk::{BackendTag, OpenVerifyEnvelope};
 use ivm::{IVMHost, syscalls};
 
+mod common;
+use common::make_raw_tlv as make_tlv;
+
 fn build_env(public_input_len: usize) -> Vec<u8> {
     let envelope = OpenVerifyEnvelope::new(
         BackendTag::Halo2IpaPasta,
@@ -10,17 +13,6 @@ fn build_env(public_input_len: usize) -> Vec<u8> {
         vec![2, 3, 4],
     );
     norito::to_bytes(&envelope).expect("encode canonical envelope")
-}
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
 }
 
 #[test]

@@ -6108,12 +6108,8 @@ impl PrivacyNullifierKeyV1 {
     #[must_use]
     pub const fn zk_ams_namespace(self) -> Option<PrivacyNamespaceV1> {
         match self {
-            Self::ZkAceReplay { .. }
-            | Self::ZkX509CertificateNullifier { .. }
-            | Self::OrchardNullifier { .. }
-            | Self::FcmpKeyImage { .. }
-            | Self::ProofManagedNullifier { .. } => None,
             Self::ZkAmsKeyImage { namespace, .. } => Some(namespace),
+            _ => None,
         }
     }
 
@@ -6121,12 +6117,8 @@ impl PrivacyNullifierKeyV1 {
     #[must_use]
     pub const fn zk_ams_image(self) -> Option<PrivacyZkAmsKeyImageV1> {
         match self {
-            Self::ZkAceReplay { .. }
-            | Self::ZkX509CertificateNullifier { .. }
-            | Self::OrchardNullifier { .. }
-            | Self::FcmpKeyImage { .. }
-            | Self::ProofManagedNullifier { .. } => None,
             Self::ZkAmsKeyImage { key_image, .. } => Some(key_image),
+            _ => None,
         }
     }
 
@@ -6141,11 +6133,7 @@ impl PrivacyNullifierKeyV1 {
                 namespace,
                 nullifier,
             } => Some((namespace, nullifier)),
-            Self::ZkAceReplay { .. }
-            | Self::ZkAmsKeyImage { .. }
-            | Self::OrchardNullifier { .. }
-            | Self::FcmpKeyImage { .. }
-            | Self::ProofManagedNullifier { .. } => None,
+            _ => None,
         }
     }
 
@@ -6160,11 +6148,7 @@ impl PrivacyNullifierKeyV1 {
                 namespace,
                 nullifier,
             } => Some((namespace, nullifier)),
-            Self::ZkAceReplay { .. }
-            | Self::ZkAmsKeyImage { .. }
-            | Self::ZkX509CertificateNullifier { .. }
-            | Self::OrchardNullifier { .. }
-            | Self::FcmpKeyImage { .. } => None,
+            _ => None,
         }
     }
 
@@ -6177,11 +6161,7 @@ impl PrivacyNullifierKeyV1 {
                 namespace,
                 key_image,
             } => Some((namespace, key_image)),
-            Self::ZkAceReplay { .. }
-            | Self::ZkAmsKeyImage { .. }
-            | Self::ZkX509CertificateNullifier { .. }
-            | Self::OrchardNullifier { .. }
-            | Self::ProofManagedNullifier { .. } => None,
+            _ => None,
         }
     }
 
@@ -6431,18 +6411,7 @@ impl PrivacyCommitmentKeyV1 {
                 issuer_id,
                 policy_id,
             } => Some((issuer_id, policy_id)),
-            Self::ZkAcePolicy { .. }
-            | Self::VegaIssuerRevision { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::ProofManagedPoolConfig { .. }
-            | Self::ProofManagedPoolCommitment { .. }
-            | Self::FcmpOutput { .. }
-            | Self::ZkX509TrustAnchorRevision { .. }
-            | Self::ZkX509CertificatePolicyRevision { .. }
-            | Self::ZkX509CrlCurrent { .. }
-            | Self::ZkAmsIssuerPolicyRecord { .. }
-            | Self::ZkAmsPhc { .. }
-            | Self::ZkAmsSeedKey { .. } => None,
+            _ => None,
         }
     }
 
@@ -6609,18 +6578,7 @@ impl PrivacyCommitmentKeyV1 {
     pub(crate) const fn orchard_namespace(self) -> Option<PrivacyNamespaceV1> {
         match self {
             Self::OrchardPoolState { namespace } => Some(namespace),
-            Self::ZkAcePolicy { .. }
-            | Self::BootleLanternIssuerPolicy { .. }
-            | Self::VegaIssuerRevision { .. }
-            | Self::ProofManagedPoolConfig { .. }
-            | Self::ProofManagedPoolCommitment { .. }
-            | Self::FcmpOutput { .. }
-            | Self::ZkX509TrustAnchorRevision { .. }
-            | Self::ZkX509CertificatePolicyRevision { .. }
-            | Self::ZkX509CrlCurrent { .. }
-            | Self::ZkAmsIssuerPolicyRecord { .. }
-            | Self::ZkAmsPhc { .. }
-            | Self::ZkAmsSeedKey { .. } => None,
+            _ => None,
         }
     }
 
@@ -6632,16 +6590,7 @@ impl PrivacyCommitmentKeyV1 {
             Self::ProofManagedPoolConfig { namespace }
             | Self::ProofManagedPoolCommitment { namespace, .. }
             | Self::FcmpOutput { namespace, .. } => Some(namespace),
-            Self::ZkAcePolicy { .. }
-            | Self::BootleLanternIssuerPolicy { .. }
-            | Self::VegaIssuerRevision { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::ZkX509TrustAnchorRevision { .. }
-            | Self::ZkX509CertificatePolicyRevision { .. }
-            | Self::ZkX509CrlCurrent { .. }
-            | Self::ZkAmsIssuerPolicyRecord { .. }
-            | Self::ZkAmsPhc { .. }
-            | Self::ZkAmsSeedKey { .. } => None,
+            _ => None,
         }
     }
 
@@ -6819,19 +6768,10 @@ impl PrivacyCommitmentKeyV1 {
     #[must_use]
     pub const fn zk_ams_namespace(self) -> Option<PrivacyNamespaceV1> {
         match self {
-            Self::ZkAcePolicy { .. }
-            | Self::BootleLanternIssuerPolicy { .. }
-            | Self::VegaIssuerRevision { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::ProofManagedPoolConfig { .. }
-            | Self::ProofManagedPoolCommitment { .. }
-            | Self::FcmpOutput { .. }
-            | Self::ZkX509TrustAnchorRevision { .. }
-            | Self::ZkX509CertificatePolicyRevision { .. }
-            | Self::ZkX509CrlCurrent { .. } => None,
             Self::ZkAmsIssuerPolicyRecord { namespace, .. }
             | Self::ZkAmsPhc { namespace, .. }
             | Self::ZkAmsSeedKey { namespace, .. } => Some(namespace),
+            _ => None,
         }
     }
 
@@ -6863,18 +6803,8 @@ impl PrivacyCommitmentKeyV1 {
         self,
     ) -> Option<PrivacyZkAmsIssuerPolicyRecordDigestV1> {
         match self {
-            Self::ZkAcePolicy { .. }
-            | Self::BootleLanternIssuerPolicy { .. }
-            | Self::VegaIssuerRevision { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::ProofManagedPoolConfig { .. }
-            | Self::ProofManagedPoolCommitment { .. }
-            | Self::FcmpOutput { .. }
-            | Self::ZkX509TrustAnchorRevision { .. }
-            | Self::ZkX509CertificatePolicyRevision { .. }
-            | Self::ZkX509CrlCurrent { .. } => None,
             Self::ZkAmsIssuerPolicyRecord { record_digest, .. } => Some(record_digest),
-            Self::ZkAmsPhc { .. } | Self::ZkAmsSeedKey { .. } => None,
+            _ => None,
         }
     }
 
@@ -7714,12 +7644,7 @@ impl PrivacyRootProvenanceV1 {
                 parent_root,
                 ..
             } => Some((parent_epoch, parent_root)),
-            Self::Governance { .. }
-            | Self::ZkX509CaGovernance { .. }
-            | Self::ZkAmsRegistryBootstrap { .. }
-            | Self::OrchardPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::VerifiedBootstrap { .. } => None,
+            _ => None,
         }
     }
 
@@ -7736,15 +7661,7 @@ impl PrivacyRootProvenanceV1 {
             | Self::ZkAmsRegistrySuccessor {
                 bootstrap_digest, ..
             } => Some(bootstrap_digest),
-            Self::Governance { .. }
-            | Self::ZkX509CaGovernance { .. }
-            | Self::OrchardPoolBootstrap { .. }
-            | Self::OrchardPoolSuccessor { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolSuccessor { .. }
-            | Self::VerifiedBootstrap { .. }
-            | Self::VerifiedProof { .. }
-            | Self::VerifiedPgcSuccessor { .. } => None,
+            _ => None,
         }
     }
 
@@ -7760,15 +7677,7 @@ impl PrivacyRootProvenanceV1 {
             | Self::OrchardPoolSuccessor {
                 bootstrap_digest, ..
             } => Some(bootstrap_digest),
-            Self::Governance { .. }
-            | Self::ZkX509CaGovernance { .. }
-            | Self::ZkAmsRegistryBootstrap { .. }
-            | Self::ZkAmsRegistrySuccessor { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolSuccessor { .. }
-            | Self::VerifiedBootstrap { .. }
-            | Self::VerifiedProof { .. }
-            | Self::VerifiedPgcSuccessor { .. } => None,
+            _ => None,
         }
     }
 
@@ -7791,15 +7700,7 @@ impl PrivacyRootProvenanceV1 {
                 protocol_id,
                 ..
             } => Some((bootstrap_digest, protocol_id)),
-            Self::Governance { .. }
-            | Self::ZkX509CaGovernance { .. }
-            | Self::ZkAmsRegistryBootstrap { .. }
-            | Self::ZkAmsRegistrySuccessor { .. }
-            | Self::OrchardPoolBootstrap { .. }
-            | Self::OrchardPoolSuccessor { .. }
-            | Self::VerifiedBootstrap { .. }
-            | Self::VerifiedProof { .. }
-            | Self::VerifiedPgcSuccessor { .. } => None,
+            _ => None,
         }
     }
 
@@ -8966,28 +8867,13 @@ impl PrivacyStateItemRecordV1 {
     #[must_use]
     pub const fn zk_ams_bootstrap_digest(&self) -> Option<PrivacyZkAmsRegistryBootstrapDigestV1> {
         match self {
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. } => None,
             Self::ZkAmsGovernance {
                 bootstrap_digest, ..
             }
             | Self::ZkAmsVerifiedProof {
                 bootstrap_digest, ..
             } => Some(*bootstrap_digest),
+            _ => None,
         }
     }
 
@@ -9016,23 +8902,7 @@ impl PrivacyStateItemRecordV1 {
                 accumulator_state,
                 *admitted_at_height,
             )),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9060,18 +8930,7 @@ impl PrivacyStateItemRecordV1 {
             | Self::FcmpVerifiedOutput {
                 bootstrap_digest, ..
             } => Some(*bootstrap_digest),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9080,23 +8939,7 @@ impl PrivacyStateItemRecordV1 {
     pub const fn zk_ace_policy(&self) -> Option<&PrivacyZkAcePolicyRecordV1> {
         match self {
             Self::ZkAcePolicyGovernance { policy, .. } => Some(policy),
-            Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9105,23 +8948,7 @@ impl PrivacyStateItemRecordV1 {
     pub const fn bootle_lantern_issuer_policy(&self) -> Option<&BootleLanternIssuerPolicyV1> {
         match self {
             Self::BootleLanternIssuerPolicyGovernance { policy, .. } => Some(policy),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9130,23 +8957,7 @@ impl PrivacyStateItemRecordV1 {
     pub const fn vega_issuer(&self) -> Option<&PrivacyVegaIssuerRecordV1> {
         match self {
             Self::VegaIssuerGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9155,23 +8966,7 @@ impl PrivacyStateItemRecordV1 {
     pub(crate) const fn orchard_pool_state_ref(&self) -> Option<&PrivacyOrchardPoolStateV1> {
         match self {
             Self::OrchardPoolState { state } => Some(state),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9180,23 +8975,7 @@ impl PrivacyStateItemRecordV1 {
     pub const fn zk_x509_trust_anchor(&self) -> Option<&PrivacyZkX509TrustAnchorRecordV1> {
         match self {
             Self::ZkX509TrustAnchorGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9207,23 +8986,7 @@ impl PrivacyStateItemRecordV1 {
     ) -> Option<&PrivacyZkX509CertificatePolicyRecordV1> {
         match self {
             Self::ZkX509CertificatePolicyGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CrlGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 
@@ -9232,23 +8995,7 @@ impl PrivacyStateItemRecordV1 {
     pub const fn zk_x509_crl(&self) -> Option<&PrivacyZkX509CrlRecordV1> {
         match self {
             Self::ZkX509CrlGovernance { record, .. } => Some(record),
-            Self::ZkAcePolicyGovernance { .. }
-            | Self::BootleLanternIssuerPolicyGovernance { .. }
-            | Self::VegaIssuerGovernance { .. }
-            | Self::ZkX509TrustAnchorGovernance { .. }
-            | Self::ZkX509CertificatePolicyGovernance { .. }
-            | Self::ZkX509VerifiedCertificateNullifier { .. }
-            | Self::OrchardPoolState { .. }
-            | Self::OrchardVerifiedNullifier { .. }
-            | Self::ProofManagedPoolBootstrap { .. }
-            | Self::ProofManagedPoolBootstrapCommitment { .. }
-            | Self::FcmpBootstrapOutput { .. }
-            | Self::ProofManagedPoolVerifiedNullifier { .. }
-            | Self::ProofManagedPoolVerifiedCommitment { .. }
-            | Self::FcmpVerifiedOutput { .. }
-            | Self::ZkAceVerifiedAuthorization { .. }
-            | Self::ZkAmsGovernance { .. }
-            | Self::ZkAmsVerifiedProof { .. } => None,
+            _ => None,
         }
     }
 }
@@ -9802,6 +9549,18 @@ mod tests {
         )
     }
 
+    macro_rules! assert_error_contains {
+        ($context:literal, $result:expr => $expected:literal) => {{
+            let error = $result.expect_err($context);
+            assert!(
+                error.contains($expected),
+                "expected `{}` in `{}` rejection, got `{error}`",
+                $expected,
+                $context,
+            );
+        }};
+    }
+
     fn pgc_namespace(pool_byte: u8) -> PrivacyNamespaceV1 {
         PrivacyNamespaceV1::new(
             PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1,
@@ -9838,6 +9597,21 @@ mod tests {
                 pool_id: PrivacyPoolIdV1::new(nonzero(pool_byte)),
             }),
         )
+    }
+
+    fn append_orchard_fixture(
+        state: &PrivacyOrchardPoolStateV1,
+        output_commitments: &[[u8; 32]],
+        expectation: &str,
+    ) -> crate::privacy_engines::orchard::OrchardFrontierPartsV1 {
+        crate::privacy_engines::orchard::append_orchard_commitments_v1(
+            state.tree_size(),
+            state.leaf(),
+            state.ommers(),
+            state.root().into_bytes(),
+            output_commitments,
+        )
+        .expect(expectation)
     }
 
     fn fcmp_namespace(pool_byte: u8) -> PrivacyNamespaceV1 {
@@ -10101,15 +9875,40 @@ mod tests {
         .expect("valid root provenance")
     }
 
+    fn root_entries(
+        roots: &Storage<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
+    ) -> Vec<(PrivacyRootKeyV1, PrivacyRootProvenanceV1)> {
+        roots
+            .view()
+            .iter()
+            .map(|(key, provenance)| (*key, *provenance))
+            .collect()
+    }
+
+    fn first_root_entry(
+        roots: &Storage<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
+        expectation: &str,
+    ) -> (PrivacyRootKeyV1, PrivacyRootProvenanceV1) {
+        roots
+            .view()
+            .iter()
+            .next()
+            .map(|(key, provenance)| (*key, *provenance))
+            .expect(expectation)
+    }
+
+    fn remove_root(
+        roots: &mut Storage<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
+        removed_key: PrivacyRootKeyV1,
+    ) {
+        *roots = root_entries(roots)
+            .into_iter()
+            .filter(|(key, _)| *key != removed_key)
+            .collect();
+    }
+
     fn pgc_accounts(count: u8) -> Vec<PrivacyPgcAccountV1> {
-        let point = |multiple: u64| {
-            let compressed = crate::privacy_engines::p256::CompressedPointV1::from_projective(
-                ProjectivePoint::generator() * Scalar::from(multiple),
-            )
-            .expect("non-zero generator multiple");
-            PrivacyP256PointV1::new(*compressed.as_bytes())
-        };
-        let mut public_keys = (1..=u64::from(count)).map(point).collect::<Vec<_>>();
+        let mut public_keys = (1..=u64::from(count)).map(p256_point).collect::<Vec<_>>();
         public_keys.sort_unstable();
         public_keys
             .into_iter()
@@ -10119,8 +9918,8 @@ mod tests {
                 PrivacyPgcAccountV1 {
                     public_key,
                     encrypted_balance: PrivacyP256CiphertextV1 {
-                        left: point(multiple),
-                        right: point(multiple + 100),
+                        left: p256_point(multiple),
+                        right: p256_point(multiple + 100),
                     },
                 }
             })
@@ -10138,6 +9937,47 @@ mod tests {
                 activate_at_height: 1_300,
             },
         ))
+    }
+
+    fn active_protocol_activations(
+        protocol_id: PrivacyProtocolIdV1,
+        profile_expectation: &str,
+    ) -> Storage<PrivacyActivationKeyV1, PrivacyProtocolActivationRecordV1> {
+        let activation = crate::privacy_profiles::compiled_privacy_profile_v1(protocol_id)
+            .expect(profile_expectation)
+            .activation_record(PrivacyProtocolLifecycleV1::Active(
+                PrivacyActiveLifecycleV1 {
+                    proposed_at_height: 1,
+                    activated_at_height: 2,
+                    state_since_height: 2,
+                },
+            ));
+        let mut activations = Storage::new();
+        activations.insert(PrivacyActivationKeyV1::new(protocol_id), activation);
+        activations
+    }
+
+    fn activation_with_tighter_aggregation_limit() -> (
+        PrivacyProtocolActivationRecordV1,
+        iroha_data_model::privacy::PrivacyProtocolActivationLimitsV1,
+    ) {
+        let mut proposal = activation_proposal();
+        let mut next_limits = proposal.protocol_limits;
+        let iroha_data_model::privacy::PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
+            ref mut limits,
+        ) = next_limits
+        else {
+            unreachable!("VeRange fixture")
+        };
+        limits.max_aggregation_count -= 1;
+        proposal.pending_protocol_limits_tightening = Some(
+            iroha_data_model::privacy::PrivacyProtocolLimitsTighteningV1 {
+                scheduled_at_height: 1_000,
+                effective_at_height: 1_300,
+                next_limits,
+            },
+        );
+        (proposal, next_limits)
     }
 
     struct PgcPersistedFixture {
@@ -10213,6 +10053,25 @@ mod tests {
                     encrypted_balance: state.encrypted_balance(),
                 })
                 .collect()
+        }
+
+        fn replace_first_account(
+            &mut self,
+            epoch_delta: u64,
+            provenance: Option<PrivacyPgcAccountProvenanceV1>,
+            expectation: &str,
+        ) {
+            let key = self.account_keys[0];
+            let state = *self.pgc_accounts.view().get(&key).expect("first account");
+            self.pgc_accounts.insert(
+                key,
+                PrivacyPgcAccountStateV1::new(
+                    state.encrypted_balance,
+                    state.epoch + epoch_delta,
+                    provenance.unwrap_or(state.provenance),
+                )
+                .expect(expectation),
+            );
         }
 
         fn advance_with_retention(&mut self, retained_root_count: u32) {
@@ -10387,21 +10246,9 @@ mod tests {
         )
         .expect("bootstrap root provenance");
 
-        let profile = crate::privacy_profiles::compiled_privacy_profile_v1(
+        let activations = active_protocol_activations(
             PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1,
-        )
-        .expect("compiled Anonymous PGC profile");
-        let activation = profile.activation_record(PrivacyProtocolLifecycleV1::Active(
-            PrivacyActiveLifecycleV1 {
-                proposed_at_height: 1,
-                activated_at_height: 2,
-                state_since_height: 2,
-            },
-        ));
-        let mut activations = Storage::new();
-        activations.insert(
-            PrivacyActivationKeyV1::new(PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1),
-            activation,
+            "compiled Anonymous PGC profile",
         );
 
         let mut pgc_accounts = Storage::new();
@@ -10462,9 +10309,161 @@ mod tests {
         }
     }
 
-    fn expect_pgc_persisted_error(mutate: impl FnOnce(&mut PgcPersistedFixture), expected: &str) {
+    enum PgcPersistedDrift {
+        MissingActivation,
+        MissingInvariant,
+        MissingAccounts,
+        MissingRoots,
+        MissingHead,
+        Supply,
+        BootstrapRoot,
+        BootstrapDigest,
+        BootstrapProofDigest,
+        AccountEpoch,
+        AccountProvenance,
+        ReplacementRoot,
+        MismatchedHead,
+        GovernanceRoot,
+        NonPgcSuccessor { epoch: u64 },
+    }
+
+    impl PgcPersistedDrift {
+        fn apply(self, fixture: &mut PgcPersistedFixture) {
+            match self {
+                Self::MissingActivation => fixture.activations = Storage::new(),
+                Self::MissingInvariant => fixture.pgc_pool_invariants = Storage::new(),
+                Self::MissingAccounts => fixture.pgc_accounts = Storage::new(),
+                Self::MissingRoots => fixture.roots = Storage::new(),
+                Self::MissingHead => fixture.root_heads = Storage::new(),
+                Self::Supply => {
+                    fixture.pgc_pool_invariants.insert(
+                        fixture.invariant_key,
+                        PrivacyPgcPoolInvariantV1::new(
+                            161,
+                            fixture.root,
+                            fixture.bootstrap_digest,
+                            fixture.bootstrap_proof_digest,
+                        )
+                        .expect("altered supply remains locally valid"),
+                    );
+                }
+                Self::BootstrapRoot => {
+                    fixture.pgc_pool_invariants.insert(
+                        fixture.invariant_key,
+                        PrivacyPgcPoolInvariantV1::new(
+                            160,
+                            PrivacyRootV1::new(nonzero(0xC0)),
+                            fixture.bootstrap_digest,
+                            fixture.bootstrap_proof_digest,
+                        )
+                        .expect("altered bootstrap root remains locally valid"),
+                    );
+                }
+                Self::BootstrapDigest => {
+                    fixture.pgc_pool_invariants.insert(
+                        fixture.invariant_key,
+                        PrivacyPgcPoolInvariantV1::new(
+                            160,
+                            fixture.root,
+                            PrivacyPgcAccountBootstrapDigestV1::new(nonzero(0xC1)),
+                            fixture.bootstrap_proof_digest,
+                        )
+                        .expect("altered public digest remains locally valid"),
+                    );
+                }
+                Self::BootstrapProofDigest => {
+                    fixture.pgc_pool_invariants.insert(
+                        fixture.invariant_key,
+                        PrivacyPgcPoolInvariantV1::new(
+                            160,
+                            fixture.root,
+                            fixture.bootstrap_digest,
+                            PrivacyPgcBootstrapProofDigestV1::new(nonzero(0xC2)),
+                        )
+                        .expect("altered proof digest remains locally valid"),
+                    );
+                }
+                Self::AccountEpoch => {
+                    fixture.replace_first_account(1, None, "altered epoch remains locally valid");
+                }
+                Self::AccountProvenance => fixture.replace_first_account(
+                    0,
+                    Some(
+                        PrivacyPgcAccountProvenanceV1::verified_proof(
+                            PrivacyStatementDigestV1::new(nonzero(0xC3)),
+                            9,
+                            0,
+                        )
+                        .expect("alternate provenance"),
+                    ),
+                    "altered provenance remains locally valid",
+                ),
+                Self::ReplacementRoot => fixture.replace_root_and_head(
+                    PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
+                    PrivacyRootV1::new(nonzero(0xC4)),
+                    fixture.provenance,
+                ),
+                Self::MismatchedHead => {
+                    let wrong = PrivacyRootProvenanceV1::verified_bootstrap(
+                        fixture.bootstrap_digest,
+                        fixture.bootstrap_proof_digest,
+                        10,
+                    )
+                    .expect("different admitted height");
+                    fixture.root_heads.insert(
+                        fixture.head_key,
+                        PrivacyRootHeadRecordV1::new(
+                            PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
+                            fixture.root,
+                            wrong,
+                            None,
+                        )
+                        .expect("locally valid mismatched head"),
+                    );
+                }
+                Self::GovernanceRoot => {
+                    let governance = PrivacyRootProvenanceV1::governance(
+                        PrivacyRootPublicationDigestV1::new(nonzero(0xC5)),
+                        9,
+                    )
+                    .expect("governance provenance");
+                    fixture.replace_root_and_head(
+                        PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
+                        fixture.root,
+                        governance,
+                    );
+                }
+                Self::NonPgcSuccessor { epoch } => {
+                    let second_bootstrap = PrivacyRootProvenanceV1::verified_bootstrap(
+                        fixture.bootstrap_digest,
+                        fixture.bootstrap_proof_digest,
+                        10,
+                    )
+                    .expect("second bootstrap provenance");
+                    let second_root = PrivacyRootV1::new(nonzero(0xD2));
+                    fixture.roots.insert(
+                        PrivacyRootKeyV1::new(
+                            fixture.namespace,
+                            PrivacyRootRoleV1::PgcAccountState,
+                            epoch,
+                            second_root,
+                        )
+                        .expect("second root"),
+                        second_bootstrap,
+                    );
+                    fixture.root_heads.insert(
+                        fixture.head_key,
+                        PrivacyRootHeadRecordV1::new(epoch, second_root, second_bootstrap, None)
+                            .expect("second head"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn expect_pgc_persisted_error(drift: PgcPersistedDrift, expected: &str) {
         let mut fixture = pgc_persisted_fixture();
-        mutate(&mut fixture);
+        drift.apply(&mut fixture);
         let error = fixture
             .validate()
             .expect_err("adversarial persisted state must reject");
@@ -10472,6 +10471,12 @@ mod tests {
             error.contains(expected),
             "expected `{expected}` in persisted-state rejection, got `{error}`"
         );
+    }
+
+    macro_rules! pgc_rejects {
+        ($expected:literal => $drift:expr) => {
+            expect_pgc_persisted_error($drift, $expected)
+        };
     }
 
     struct OrchardPersistedFixture {
@@ -10640,21 +10645,9 @@ mod tests {
         let state_key =
             PrivacyCommitmentKeyV1::orchard_pool_state(namespace).expect("Orchard state key");
 
-        let profile = crate::privacy_profiles::compiled_privacy_profile_v1(
+        let activations = active_protocol_activations(
             PrivacyProtocolIdV1::OrchardHalo2ActionsV1,
-        )
-        .expect("compiled Orchard profile");
-        let activation = profile.activation_record(PrivacyProtocolLifecycleV1::Active(
-            PrivacyActiveLifecycleV1 {
-                proposed_at_height: 1,
-                activated_at_height: 2,
-                state_since_height: 2,
-            },
-        ));
-        let mut activations = Storage::new();
-        activations.insert(
-            PrivacyActivationKeyV1::new(PrivacyProtocolIdV1::OrchardHalo2ActionsV1),
-            activation,
+            "compiled Orchard profile",
         );
         let mut commitments = Storage::new();
         commitments.insert(
@@ -10690,12 +10683,90 @@ mod tests {
         }
     }
 
-    fn expect_orchard_persisted_error(
-        mutate: impl FnOnce(&mut OrchardPersistedFixture),
-        expected: &str,
-    ) {
+    enum OrchardPersistedDrift {
+        MissingActivation,
+        MissingFrontier,
+        MissingRoots,
+        MissingHead,
+        WrongRole,
+        BootstrapDigest,
+        UncommittedSuccessor,
+        MismatchedHead,
+        GovernanceRoot,
+    }
+
+    impl OrchardPersistedDrift {
+        fn apply(self, fixture: &mut OrchardPersistedFixture) {
+            match self {
+                Self::MissingActivation => fixture.activations = Storage::new(),
+                Self::MissingFrontier => fixture.commitments = Storage::new(),
+                Self::MissingRoots => fixture.roots = Storage::new(),
+                Self::MissingHead => fixture.root_heads = Storage::new(),
+                Self::WrongRole => {
+                    fixture.commitments.insert(
+                        fixture.state_key,
+                        PrivacyStateItemRecordV1::zk_ams_verified_proof(
+                            PrivacyZkAmsRegistryBootstrapDigestV1::new(nonzero(0x31)),
+                            PrivacyStatementDigestV1::new(nonzero(0x32)),
+                            3,
+                            0,
+                        )
+                        .expect("locally valid wrong-role record"),
+                    );
+                }
+                Self::BootstrapDigest => {
+                    let mut state = fixture.state();
+                    state.bootstrap_digest =
+                        PrivacyOrchardPoolBootstrapDigestV1::new(nonzero(0x33));
+                    fixture.set_state(state);
+                }
+                Self::UncommittedSuccessor => {
+                    let snapshot = fixture
+                        .load_with_retention(
+                            PrivacyConsensusPolicyV1::taira_default()
+                                .admission_retained_root_count(),
+                        )
+                        .expect("bootstrap snapshot");
+                    let successor = snapshot
+                        .derive_successor(&[[0; 32]])
+                        .expect("valid but uncommitted successor");
+                    fixture.set_state(successor);
+                }
+                Self::MismatchedHead => {
+                    let head = *fixture
+                        .root_heads
+                        .view()
+                        .get(&fixture.head_key)
+                        .expect("bootstrap head");
+                    fixture.root_heads.insert(
+                        fixture.head_key,
+                        PrivacyRootHeadRecordV1::new(
+                            head.epoch(),
+                            PrivacyRootV1::new(nonzero(0x34)),
+                            head.provenance(),
+                            None,
+                        )
+                        .expect("locally valid mismatched head"),
+                    );
+                }
+                Self::GovernanceRoot => {
+                    let key = first_root_entry(&fixture.roots, "bootstrap root").0;
+                    fixture.roots.insert(
+                        key,
+                        PrivacyRootProvenanceV1::governance(
+                            PrivacyRootPublicationDigestV1::new(nonzero(0x35)),
+                            9,
+                        )
+                        .expect("locally valid wrong origin"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn expect_orchard_persisted_error(drift: OrchardPersistedDrift, expected: &str) {
         let mut fixture = orchard_persisted_fixture();
-        mutate(&mut fixture);
+        drift.apply(&mut fixture);
         let error = fixture
             .validate()
             .expect_err("adversarial Orchard state must reject");
@@ -10703,6 +10774,12 @@ mod tests {
             error.contains(expected),
             "expected `{expected}` in Orchard persisted-state rejection, got `{error}`"
         );
+    }
+
+    macro_rules! orchard_rejects {
+        ($expected:literal => $drift:expr) => {
+            expect_orchard_persisted_error($drift, $expected)
+        };
     }
 
     struct ProofManagedPersistedFixture {
@@ -10725,6 +10802,19 @@ mod tests {
                 &self.commitments.view(),
                 &self.roots.view(),
                 &self.root_heads.view(),
+            )
+        }
+
+        fn validate_maps(
+            &self,
+            nullifiers: &Storage<PrivacyNullifierKeyV1, PrivacyStateItemRecordV1>,
+        ) -> Result<(), String> {
+            validate_proof_managed_fixture_maps(
+                self.namespace.protocol_id(),
+                nullifiers,
+                &self.commitments,
+                &self.roots,
+                &self.root_heads,
             )
         }
 
@@ -10811,6 +10901,58 @@ mod tests {
         }
     }
 
+    fn proof_managed_fixture_shell(
+        bootstrap: PrivacyProofManagedPoolBootstrapV1,
+    ) -> ProofManagedPersistedFixture {
+        bootstrap.validate().expect("canonical fixture bootstrap");
+        let namespace = bootstrap.namespace();
+        let bootstrap_digest = bootstrap.digest().expect("fixture bootstrap digest");
+        let initial_root = crate::privacy_engines::proof_managed_pool_initial_root_v1(&bootstrap)
+            .expect("native initial root");
+        let config_key =
+            PrivacyCommitmentKeyV1::proof_managed_pool_config(namespace).expect("config key");
+        let mut commitments = Storage::new();
+        commitments.insert(
+            config_key,
+            PrivacyStateItemRecordV1::proof_managed_pool_bootstrap(
+                bootstrap.clone(),
+                bootstrap_digest,
+                initial_root,
+                7,
+            )
+            .expect("bootstrap config"),
+        );
+        let provenance = PrivacyRootProvenanceV1::proof_managed_pool_bootstrap(
+            bootstrap_digest,
+            namespace.protocol_id(),
+            7,
+        )
+        .expect("bootstrap provenance");
+        let root_key = PrivacyRootKeyV1::new(namespace, bootstrap.root_role(), 1, initial_root)
+            .expect("bootstrap root key");
+        let head_key =
+            PrivacyRootHeadKeyV1::new(namespace, bootstrap.root_role()).expect("head key");
+        let mut roots = Storage::new();
+        roots.insert(root_key, provenance);
+        let mut root_heads = Storage::new();
+        root_heads.insert(
+            head_key,
+            PrivacyRootHeadRecordV1::new(1, initial_root, provenance, None)
+                .expect("bootstrap head"),
+        );
+        ProofManagedPersistedFixture {
+            commitments,
+            roots,
+            root_heads,
+            bootstrap,
+            bootstrap_digest,
+            namespace,
+            config_key,
+            head_key,
+            initial_root,
+        }
+    }
+
     fn proof_managed_note_persisted_fixture(
         protocol_id: PrivacyProtocolIdV1,
     ) -> ProofManagedPersistedFixture {
@@ -10848,70 +10990,30 @@ mod tests {
             }
             _ => panic!("note fixture accepts only private-IVM or PQ-MASP"),
         };
-        let namespace = bootstrap.namespace();
-        let bootstrap_digest = bootstrap.digest().expect("bootstrap digest");
-        let initial_root = crate::privacy_engines::proof_managed_pool_initial_root_v1(&bootstrap)
-            .expect("native initial root");
-        let config_key =
-            PrivacyCommitmentKeyV1::proof_managed_pool_config(namespace).expect("config key");
-        let mut commitments = Storage::new();
-        commitments.insert(
-            config_key,
-            PrivacyStateItemRecordV1::proof_managed_pool_bootstrap(
-                bootstrap.clone(),
-                bootstrap_digest,
-                initial_root,
-                7,
-            )
-            .expect("bootstrap config"),
-        );
-        for (position, commitment) in bootstrap
+        let mut fixture = proof_managed_fixture_shell(bootstrap);
+        for (position, commitment) in fixture
+            .bootstrap
             .initial_note_commitments()
             .expect("private-note bootstrap commitments")
             .iter()
             .enumerate()
         {
             let genesis_item = PrivacyStateItemRecordV1::proof_managed_pool_bootstrap_commitment(
-                bootstrap_digest,
+                fixture.bootstrap_digest,
                 u64::try_from(position).expect("genesis position"),
                 7,
             )
             .expect("genesis item");
-            commitments.insert(
-                PrivacyCommitmentKeyV1::proof_managed_pool_commitment(namespace, *commitment)
-                    .expect("genesis key"),
+            fixture.commitments.insert(
+                PrivacyCommitmentKeyV1::proof_managed_pool_commitment(
+                    fixture.namespace,
+                    *commitment,
+                )
+                .expect("genesis key"),
                 genesis_item,
             );
         }
-        let provenance = PrivacyRootProvenanceV1::proof_managed_pool_bootstrap(
-            bootstrap_digest,
-            namespace.protocol_id(),
-            7,
-        )
-        .expect("bootstrap provenance");
-        let root_key = PrivacyRootKeyV1::new(namespace, bootstrap.root_role(), 1, initial_root)
-            .expect("bootstrap root key");
-        let head_key =
-            PrivacyRootHeadKeyV1::new(namespace, bootstrap.root_role()).expect("head key");
-        let mut roots = Storage::new();
-        roots.insert(root_key, provenance);
-        let mut root_heads = Storage::new();
-        root_heads.insert(
-            head_key,
-            PrivacyRootHeadRecordV1::new(1, initial_root, provenance, None)
-                .expect("bootstrap head"),
-        );
-        ProofManagedPersistedFixture {
-            commitments,
-            roots,
-            root_heads,
-            bootstrap,
-            bootstrap_digest,
-            namespace,
-            config_key,
-            head_key,
-            initial_root,
-        }
+        fixture
     }
 
     fn proof_managed_persisted_fixture() -> ProofManagedPersistedFixture {
@@ -10922,42 +11024,14 @@ mod tests {
         proof_managed_note_persisted_fixture(PrivacyProtocolIdV1::PqMaspStarkV0)
     }
 
-    struct FcmpPersistedFixture {
-        commitments: Storage<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>,
-        roots: Storage<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
-        root_heads: Storage<PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1>,
-        bootstrap: PrivacyProofManagedPoolBootstrapV1,
-        bootstrap_digest: PrivacyProofManagedPoolBootstrapDigestV1,
-        namespace: PrivacyNamespaceV1,
-        config_key: PrivacyCommitmentKeyV1,
-        head_key: PrivacyRootHeadKeyV1,
-        initial_root: PrivacyRootV1,
-    }
-
-    impl FcmpPersistedFixture {
-        fn load(&self) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
-            load_privacy_proof_managed_pool_snapshot_v1(
-                self.namespace,
-                PrivacyConsensusPolicyV1::taira_default().admission_retained_root_count(),
-                &self.commitments.view(),
-                &self.roots.view(),
-                &self.root_heads.view(),
-            )
-        }
-
-        fn remove_output(&mut self, output: PrivacyFcmpOutputTupleV1) {
+    impl ProofManagedPersistedFixture {
+        fn remove_fcmp_output(&mut self, output: PrivacyFcmpOutputTupleV1) {
             let key = PrivacyCommitmentKeyV1::fcmp_output(self.namespace, output.output_id())
                 .expect("typed FCMP++ output key");
-            self.commitments = self
-                .commitments
-                .view()
-                .iter()
-                .filter(|(candidate, _)| **candidate != key)
-                .map(|(candidate, record)| (*candidate, record.clone()))
-                .collect();
+            self.remove_commitment(key);
         }
 
-        fn advance(&mut self, outputs: &[PrivacyFcmpOutputTupleV1]) {
+        fn advance_fcmp(&mut self, outputs: &[PrivacyFcmpOutputTupleV1]) {
             let snapshot = self.load().expect("coherent FCMP++ predecessor");
             let successor = snapshot
                 .derive_fcmp_successor(outputs)
@@ -11029,7 +11103,7 @@ mod tests {
         }
     }
 
-    fn fcmp_persisted_fixture() -> FcmpPersistedFixture {
+    fn fcmp_persisted_fixture() -> ProofManagedPersistedFixture {
         let asset_definition_id = AssetDefinitionId::derive_from_components(
             DomainId::try_new("privacy", "universal").expect("domain"),
             Name::from_str("fcmp_state").expect("asset name"),
@@ -11041,25 +11115,9 @@ mod tests {
                 initial_outputs: sorted_fcmp_output_tuples(&[11, 21]),
             },
         );
-        bootstrap.validate().expect("canonical FCMP++ bootstrap");
-        let namespace = bootstrap.namespace();
-        let bootstrap_digest = bootstrap.digest().expect("FCMP++ bootstrap digest");
-        let initial_root = crate::privacy_engines::proof_managed_pool_initial_root_v1(&bootstrap)
-            .expect("native FCMP++ initial root");
-        let config_key =
-            PrivacyCommitmentKeyV1::proof_managed_pool_config(namespace).expect("config key");
-        let mut commitments = Storage::new();
-        commitments.insert(
-            config_key,
-            PrivacyStateItemRecordV1::proof_managed_pool_bootstrap(
-                bootstrap.clone(),
-                bootstrap_digest,
-                initial_root,
-                7,
-            )
-            .expect("FCMP++ bootstrap config"),
-        );
-        for (position, output) in bootstrap
+        let mut fixture = proof_managed_fixture_shell(bootstrap);
+        for (position, output) in fixture
+            .bootstrap
             .initial_fcmp_outputs()
             .expect("FCMP++ genesis outputs")
             .iter()
@@ -11067,48 +11125,19 @@ mod tests {
             .enumerate()
         {
             let record = PrivacyStateItemRecordV1::fcmp_bootstrap_output(
-                bootstrap_digest,
+                fixture.bootstrap_digest,
                 output,
                 u64::try_from(position).expect("genesis position"),
                 7,
             )
             .expect("FCMP++ genesis provenance");
-            commitments.insert(
-                PrivacyCommitmentKeyV1::fcmp_output(namespace, output.output_id())
+            fixture.commitments.insert(
+                PrivacyCommitmentKeyV1::fcmp_output(fixture.namespace, output.output_id())
                     .expect("FCMP++ genesis key"),
                 record,
             );
         }
-        let provenance = PrivacyRootProvenanceV1::proof_managed_pool_bootstrap(
-            bootstrap_digest,
-            namespace.protocol_id(),
-            7,
-        )
-        .expect("FCMP++ bootstrap provenance");
-        let root_key =
-            PrivacyRootKeyV1::new(namespace, PrivacyRootRoleV1::OutputSet, 1, initial_root)
-                .expect("FCMP++ bootstrap root key");
-        let head_key = PrivacyRootHeadKeyV1::new(namespace, PrivacyRootRoleV1::OutputSet)
-            .expect("FCMP++ head key");
-        let mut roots = Storage::new();
-        roots.insert(root_key, provenance);
-        let mut root_heads = Storage::new();
-        root_heads.insert(
-            head_key,
-            PrivacyRootHeadRecordV1::new(1, initial_root, provenance, None)
-                .expect("FCMP++ bootstrap head"),
-        );
-        FcmpPersistedFixture {
-            commitments,
-            roots,
-            root_heads,
-            bootstrap,
-            bootstrap_digest,
-            namespace,
-            config_key,
-            head_key,
-            initial_root,
-        }
+        fixture
     }
 
     fn validate_proof_managed_fixture_maps(
@@ -11118,17 +11147,8 @@ mod tests {
         roots: &Storage<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
         root_heads: &Storage<PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1>,
     ) -> Result<(), String> {
-        let activation = crate::privacy_profiles::compiled_privacy_profile_v1(protocol_id)
-            .expect("compiled proof-managed profile")
-            .activation_record(PrivacyProtocolLifecycleV1::Active(
-                PrivacyActiveLifecycleV1 {
-                    proposed_at_height: 1,
-                    activated_at_height: 2,
-                    state_since_height: 2,
-                },
-            ));
-        let mut activations = Storage::new();
-        activations.insert(PrivacyActivationKeyV1::new(protocol_id), activation);
+        let activations =
+            active_protocol_activations(protocol_id, "compiled proof-managed profile");
         validate_privacy_persisted_state_v1(
             &PrivacyConsensusPolicyV1::taira_default(),
             &activations.view(),
@@ -11235,14 +11255,8 @@ mod tests {
         let state = fixture.state();
         state.validate().expect("canonical empty state");
 
-        let successor = crate::privacy_engines::orchard::append_orchard_commitments_v1(
-            state.tree_size(),
-            state.leaf(),
-            state.ommers(),
-            state.root().into_bytes(),
-            &[[0; 32], [1; 32]],
-        )
-        .expect("two canonical Orchard leaves");
+        let successor =
+            append_orchard_fixture(&state, &[[0; 32], [1; 32]], "two canonical Orchard leaves");
         let advanced = state
             .advance(successor.clone())
             .expect("one two-action transition");
@@ -11252,26 +11266,20 @@ mod tests {
         assert_eq!(advanced.reserve_account(), state.reserve_account());
         advanced.validate().expect("successor rehashes exactly");
 
-        let no_op = crate::privacy_engines::orchard::append_orchard_commitments_v1(
-            state.tree_size(),
-            state.leaf(),
-            state.ommers(),
-            state.root().into_bytes(),
+        let no_op = append_orchard_fixture(
+            &state,
             &[],
-        )
-        .expect("empty native append is representable but not a ledger transition");
+            "empty native append is representable but not a ledger transition",
+        );
         assert_eq!(
             state.advance(no_op),
             Err("Orchard successor must append one or two actions")
         );
-        let three = crate::privacy_engines::orchard::append_orchard_commitments_v1(
-            state.tree_size(),
-            state.leaf(),
-            state.ommers(),
-            state.root().into_bytes(),
+        let three = append_orchard_fixture(
+            &state,
             &[[0; 32], [1; 32], [2; 32]],
-        )
-        .expect("three leaves fit the tree but exceed the compiled action bound");
+            "three leaves fit the tree but exceed the compiled action bound",
+        );
         assert_eq!(
             state.advance(three),
             Err("Orchard successor must append one or two actions")
@@ -11317,99 +11325,15 @@ mod tests {
 
     #[test]
     fn orchard_persisted_state_rejects_orphans_wrong_roles_and_cross_origin_state() {
-        expect_orchard_persisted_error(
-            |fixture| fixture.activations = Storage::new(),
-            "unregistered protocol",
-        );
-        expect_orchard_persisted_error(
-            |fixture| fixture.commitments = Storage::new(),
-            "no authoritative compact frontier",
-        );
-        expect_orchard_persisted_error(
-            |fixture| fixture.roots = Storage::new(),
-            "has no retained history",
-        );
-        expect_orchard_persisted_error(
-            |fixture| fixture.root_heads = Storage::new(),
-            "has no current head",
-        );
-        expect_orchard_persisted_error(
-            |fixture| {
-                fixture.commitments.insert(
-                    fixture.state_key,
-                    PrivacyStateItemRecordV1::zk_ams_verified_proof(
-                        PrivacyZkAmsRegistryBootstrapDigestV1::new(nonzero(0x31)),
-                        PrivacyStatementDigestV1::new(nonzero(0x32)),
-                        3,
-                        0,
-                    )
-                    .expect("locally valid wrong-role record"),
-                );
-            },
-            "wrong-role provenance",
-        );
-        expect_orchard_persisted_error(
-            |fixture| {
-                let mut state = fixture.state();
-                state.bootstrap_digest = PrivacyOrchardPoolBootstrapDigestV1::new(nonzero(0x33));
-                fixture.set_state(state);
-            },
-            "origin differs from its pool state",
-        );
-        expect_orchard_persisted_error(
-            |fixture| {
-                let snapshot = fixture
-                    .load_with_retention(
-                        PrivacyConsensusPolicyV1::taira_default().admission_retained_root_count(),
-                    )
-                    .expect("bootstrap snapshot");
-                let successor = snapshot
-                    .derive_successor(&[[0; 32]])
-                    .expect("valid but uncommitted successor");
-                fixture.set_state(successor);
-            },
-            "compact frontier does not equal its current root head",
-        );
-        expect_orchard_persisted_error(
-            |fixture| {
-                let head = *fixture
-                    .root_heads
-                    .view()
-                    .get(&fixture.head_key)
-                    .expect("bootstrap head");
-                fixture.root_heads.insert(
-                    fixture.head_key,
-                    PrivacyRootHeadRecordV1::new(
-                        head.epoch(),
-                        PrivacyRootV1::new(nonzero(0x34)),
-                        head.provenance(),
-                        None,
-                    )
-                    .expect("locally valid mismatched head"),
-                );
-            },
-            "does not equal latest",
-        );
-        expect_orchard_persisted_error(
-            |fixture| {
-                let key = *fixture
-                    .roots
-                    .view()
-                    .iter()
-                    .next()
-                    .map(|(key, _)| key)
-                    .expect("bootstrap root");
-                fixture.roots.insert(
-                    key,
-                    PrivacyRootProvenanceV1::governance(
-                        PrivacyRootPublicationDigestV1::new(nonzero(0x35)),
-                        9,
-                    )
-                    .expect("locally valid wrong origin"),
-                );
-            },
-            "invalid provenance",
-        );
+        orchard_rejects!("unregistered protocol" => OrchardPersistedDrift::MissingActivation);
+        orchard_rejects!("no authoritative compact frontier" => OrchardPersistedDrift::MissingFrontier);
+        orchard_rejects!("has no retained history" => OrchardPersistedDrift::MissingRoots);
+        orchard_rejects!("has no current head" => OrchardPersistedDrift::MissingHead);
+        orchard_rejects!("wrong-role provenance" => OrchardPersistedDrift::WrongRole);
+        orchard_rejects!("origin differs from its pool state" => OrchardPersistedDrift::BootstrapDigest);
+        orchard_rejects!("compact frontier does not equal its current root head" => OrchardPersistedDrift::UncommittedSuccessor);
+        orchard_rejects!("does not equal latest" => OrchardPersistedDrift::MismatchedHead);
+        orchard_rejects!("invalid provenance" => OrchardPersistedDrift::GovernanceRoot);
     }
 
     #[test]
@@ -11453,12 +11377,7 @@ mod tests {
             )
             .expect("locally valid cross-origin record"),
         );
-        assert!(
-            cross_origin
-                .validate()
-                .expect_err("cross-origin nullifier")
-                .contains("wrong-role or cross-bootstrap")
-        );
+        assert_error_contains!("cross-origin nullifier", cross_origin.validate() => "wrong-role or cross-bootstrap");
 
         let mut wrong_role = orchard_persisted_fixture();
         wrong_role.nullifiers.insert(
@@ -11471,24 +11390,14 @@ mod tests {
             )
             .expect("locally valid wrong-role record"),
         );
-        assert!(
-            wrong_role
-                .validate()
-                .expect_err("wrong-role nullifier")
-                .contains("wrong-role or cross-bootstrap")
-        );
+        assert_error_contains!("wrong-role nullifier", wrong_role.validate() => "wrong-role or cross-bootstrap");
 
         let mut orphan = orchard_persisted_fixture();
         let orphan_namespace = orchard_namespace(0x46);
         let orphan_key = PrivacyNullifierKeyV1::orchard_nullifier(orphan_namespace, nullifier)
             .expect("canonical orphan key");
         orphan.nullifiers.insert(orphan_key, record);
-        assert!(
-            orphan
-                .validate()
-                .expect_err("orphan nullifier")
-                .contains("no authoritative note-commitment pool")
-        );
+        assert_error_contains!("orphan nullifier", orphan.validate() => "no authoritative note-commitment pool");
     }
 
     #[test]
@@ -11527,34 +11436,12 @@ mod tests {
             .expect("retained window survives exact restart");
 
         let mut fixture = rolled();
-        let keys = fixture
-            .roots
-            .view()
-            .iter()
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>();
-        fixture.roots = fixture
-            .roots
-            .view()
-            .iter()
-            .filter(|(key, _)| **key != keys[1])
-            .map(|(key, provenance)| (*key, *provenance))
-            .collect();
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("middle gap")
-                .contains("gap or forged parent")
-        );
+        let removed_key = root_entries(&fixture.roots)[1].0;
+        remove_root(&mut fixture.roots, removed_key);
+        assert_error_contains!("middle gap", fixture.load_with_retention(3) => "gap or forged parent");
 
         let mut fixture = rolled();
-        let (first_key, first_provenance) = fixture
-            .roots
-            .view()
-            .iter()
-            .next()
-            .map(|(key, provenance)| (*key, *provenance))
-            .expect("first retained root");
+        let (first_key, first_provenance) = first_root_entry(&fixture.roots, "first retained root");
         let duplicate_key = PrivacyRootKeyV1::new(
             fixture.namespace,
             PrivacyRootRoleV1::NoteCommitmentAnchor,
@@ -11563,20 +11450,10 @@ mod tests {
         )
         .expect("same-epoch alternate root");
         fixture.roots.insert(duplicate_key, first_provenance);
-        assert!(
-            fixture
-                .load_with_retention(4)
-                .expect_err("duplicate epoch")
-                .contains("duplicate epoch")
-        );
+        assert_error_contains!("duplicate epoch", fixture.load_with_retention(4) => "duplicate epoch");
 
         let mut fixture = rolled();
-        let retained = fixture
-            .roots
-            .view()
-            .iter()
-            .map(|(key, provenance)| (*key, *provenance))
-            .collect::<Vec<_>>();
+        let retained = root_entries(&fixture.roots);
         fixture.roots.insert(retained[0].0, retained[1].1);
         fixture.roots.insert(retained[1].0, retained[0].1);
         assert!(
@@ -11585,13 +11462,7 @@ mod tests {
         );
 
         let mut fixture = rolled();
-        let (first_key, first_provenance) = fixture
-            .roots
-            .view()
-            .iter()
-            .next()
-            .map(|(key, provenance)| (*key, *provenance))
-            .expect("first retained root");
+        let (first_key, first_provenance) = first_root_entry(&fixture.roots, "first retained root");
         let PrivacyRootProvenanceV1::OrchardPoolSuccessor {
             statement_digest,
             admitted_at_height,
@@ -11614,20 +11485,12 @@ mod tests {
             )
             .expect("locally valid forged parent"),
         );
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("forged pruned-prefix parent")
-                .contains("exact pruned-prefix anchor")
-        );
+        assert_error_contains!("forged pruned-prefix parent", fixture.load_with_retention(3) => "exact pruned-prefix anchor");
 
         let mut fixture = rolled();
-        let (last_key, last_provenance) = fixture
-            .roots
-            .view()
-            .iter()
+        let (last_key, last_provenance) = root_entries(&fixture.roots)
             .last()
-            .map(|(key, provenance)| (*key, *provenance))
+            .copied()
             .expect("latest retained root");
         let PrivacyRootProvenanceV1::OrchardPoolSuccessor {
             statement_digest,
@@ -11665,12 +11528,7 @@ mod tests {
             )
             .expect("cross-origin head"),
         );
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("cross-origin successor")
-                .contains("different pool bootstrap")
-        );
+        assert_error_contains!("cross-origin successor", fixture.load_with_retention(3) => "different pool bootstrap");
 
         for anchor in [
             None,
@@ -11705,13 +11563,7 @@ mod tests {
         }
 
         let mut fixture = orchard_persisted_fixture();
-        let bootstrap_key = *fixture
-            .roots
-            .view()
-            .iter()
-            .next()
-            .map(|(key, _)| key)
-            .expect("bootstrap key");
+        let bootstrap_key = first_root_entry(&fixture.roots, "bootstrap key").0;
         fixture.roots.insert(
             bootstrap_key,
             PrivacyRootProvenanceV1::governance(
@@ -11720,12 +11572,7 @@ mod tests {
             )
             .expect("wrong-role origin"),
         );
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("governance-forged Orchard origin")
-                .contains("invalid provenance")
-        );
+        assert_error_contains!("governance-forged Orchard origin", fixture.load_with_retention(3) => "invalid provenance");
     }
 
     #[test]
@@ -11792,22 +11639,7 @@ mod tests {
 
     #[test]
     fn promotion_rejects_a_missed_protocol_limit_schedule() {
-        let mut proposal = activation_proposal();
-        let mut next_limits = proposal.protocol_limits;
-        let iroha_data_model::privacy::PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-            ref mut limits,
-        ) = next_limits
-        else {
-            unreachable!("VeRange fixture")
-        };
-        limits.max_aggregation_count -= 1;
-        proposal.pending_protocol_limits_tightening = Some(
-            iroha_data_model::privacy::PrivacyProtocolLimitsTighteningV1 {
-                scheduled_at_height: 1_000,
-                effective_at_height: 1_300,
-                next_limits,
-            },
-        );
+        let (proposal, _) = activation_with_tighter_aggregation_limit();
         let key = PrivacyActivationKeyV1::new(proposal.protocol_id);
         let mut activations = Storage::new();
         activations.insert(key, proposal);
@@ -11823,22 +11655,7 @@ mod tests {
 
     #[test]
     fn protocol_limit_schedule_applies_with_lifecycle_only_at_exact_height() {
-        let mut proposal = activation_proposal();
-        let mut next_limits = proposal.protocol_limits;
-        let iroha_data_model::privacy::PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(
-            ref mut limits,
-        ) = next_limits
-        else {
-            unreachable!("VeRange fixture")
-        };
-        limits.max_aggregation_count -= 1;
-        proposal.pending_protocol_limits_tightening = Some(
-            iroha_data_model::privacy::PrivacyProtocolLimitsTighteningV1 {
-                scheduled_at_height: 1_000,
-                effective_at_height: 1_300,
-                next_limits,
-            },
-        );
+        let (proposal, next_limits) = activation_with_tighter_aggregation_limit();
         let key = PrivacyActivationKeyV1::new(proposal.protocol_id);
         let mut activations = Storage::new();
         activations.insert(key, proposal);
@@ -11865,18 +11682,10 @@ mod tests {
             )
         );
 
-        assert!(
-            validate_privacy_activations_at_committed_height_v1(&activations.view(), 999)
-                .expect_err("a snapshot cannot contain a future-admitted schedule")
-                .contains("scheduled-at")
-        );
+        assert_error_contains!("a snapshot cannot contain a future-admitted schedule", validate_privacy_activations_at_committed_height_v1(&activations.view(), 999) => "scheduled-at");
         validate_privacy_activations_at_committed_height_v1(&activations.view(), 1_299)
             .expect("effective E is valid in committed E-1");
-        assert!(
-            validate_privacy_activations_at_committed_height_v1(&activations.view(), 1_300)
-                .expect_err("effective E cannot remain pending in committed E")
-                .contains("not after committed height")
-        );
+        assert_error_contains!("effective E cannot remain pending in committed E", validate_privacy_activations_at_committed_height_v1(&activations.view(), 1_300) => "not after committed height");
     }
 
     #[test]
@@ -11892,17 +11701,9 @@ mod tests {
         };
 
         let proposal = activation_proposal();
-        assert!(
-            validate(proposal, 999)
-                .expect_err("future proposal admission must reject")
-                .contains("proposal height")
-        );
+        assert_error_contains!("future proposal admission must reject", validate(proposal, 999) => "proposal height");
         validate(proposal, 1_000).expect("proposal is durable at its admission height");
-        assert!(
-            validate(proposal, 1_300)
-                .expect_err("due proposal must already be promoted")
-                .contains("remains proposed")
-        );
+        assert_error_contains!("due proposal must already be promoted", validate(proposal, 1_300) => "remains proposed");
 
         let mut active = proposal;
         active.lifecycle = PrivacyProtocolLifecycleV1::Active(PrivacyActiveLifecycleV1 {
@@ -11910,11 +11711,7 @@ mod tests {
             activated_at_height: 1_300,
             state_since_height: 1_300,
         });
-        assert!(
-            validate(active, 1_299)
-                .expect_err("future active interval must reject")
-                .contains("activation height")
-        );
+        assert_error_contains!("future active interval must reject", validate(active, 1_299) => "activation height");
         validate(active, 1_300).expect("active E is durable in committed E");
 
         let mut suspended = active;
@@ -11923,11 +11720,7 @@ mod tests {
             activated_at_height: 1_300,
             state_since_height: 1_400,
         });
-        assert!(
-            validate(suspended, 1_399)
-                .expect_err("future suspension must reject")
-                .contains("lifecycle state height")
-        );
+        assert_error_contains!("future suspension must reject", validate(suspended, 1_399) => "lifecycle state height");
         validate(suspended, 1_400).expect("suspension is durable at its exact transition height");
 
         let mut retired = proposal;
@@ -11936,20 +11729,12 @@ mod tests {
             activated_at_height: None,
             state_since_height: 1_200,
         });
-        assert!(
-            validate(retired, 1_199)
-                .expect_err("future retirement must reject")
-                .contains("lifecycle state height")
-        );
+        assert_error_contains!("future retirement must reject", validate(retired, 1_199) => "lifecycle state height");
         validate(retired, 1_200).expect("retirement is durable at its exact transition height");
 
         let mut uncompiled = active;
         uncompiled.verifier_digest = PrivacyVerifierDigestV1::new(nonzero(0xD7));
-        assert!(
-            validate(uncompiled, 1_300)
-                .expect_err("uncompiled restored activation must reject")
-                .contains("not compiled")
-        );
+        assert_error_contains!("uncompiled restored activation must reject", validate(uncompiled, 1_300) => "not compiled");
     }
 
     #[test]
@@ -12144,179 +11929,24 @@ mod tests {
 
     #[test]
     fn persisted_pgc_state_rejects_every_orphan_class() {
-        expect_pgc_persisted_error(
-            |fixture| fixture.activations = Storage::new(),
-            "unregistered protocol",
-        );
-        expect_pgc_persisted_error(
-            |fixture| fixture.pgc_pool_invariants = Storage::new(),
-            "no pool invariant",
-        );
-        expect_pgc_persisted_error(
-            |fixture| fixture.pgc_accounts = Storage::new(),
-            "has no encrypted account table",
-        );
-        expect_pgc_persisted_error(
-            |fixture| fixture.roots = Storage::new(),
-            "has no retained history",
-        );
-        expect_pgc_persisted_error(
-            |fixture| fixture.root_heads = Storage::new(),
-            "has no current head",
-        );
+        pgc_rejects!("unregistered protocol" => PgcPersistedDrift::MissingActivation);
+        pgc_rejects!("no pool invariant" => PgcPersistedDrift::MissingInvariant);
+        pgc_rejects!("has no encrypted account table" => PgcPersistedDrift::MissingAccounts);
+        pgc_rejects!("has no retained history" => PgcPersistedDrift::MissingRoots);
+        pgc_rejects!("has no current head" => PgcPersistedDrift::MissingHead);
     }
 
     #[test]
     fn persisted_pgc_state_rejects_supply_digest_root_epoch_and_provenance_corruption() {
-        expect_pgc_persisted_error(
-            |fixture| {
-                fixture.pgc_pool_invariants.insert(
-                    fixture.invariant_key,
-                    PrivacyPgcPoolInvariantV1::new(
-                        161,
-                        fixture.root,
-                        fixture.bootstrap_digest,
-                        fixture.bootstrap_proof_digest,
-                    )
-                    .expect("altered supply remains locally valid"),
-                );
-            },
-            "does not match its root head",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                fixture.pgc_pool_invariants.insert(
-                    fixture.invariant_key,
-                    PrivacyPgcPoolInvariantV1::new(
-                        160,
-                        PrivacyRootV1::new(nonzero(0xC0)),
-                        fixture.bootstrap_digest,
-                        fixture.bootstrap_proof_digest,
-                    )
-                    .expect("altered bootstrap root remains locally valid"),
-                );
-            },
-            "bootstrap root provenance differs from its immutable invariant",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                fixture.pgc_pool_invariants.insert(
-                    fixture.invariant_key,
-                    PrivacyPgcPoolInvariantV1::new(
-                        160,
-                        fixture.root,
-                        PrivacyPgcAccountBootstrapDigestV1::new(nonzero(0xC1)),
-                        fixture.bootstrap_proof_digest,
-                    )
-                    .expect("altered public digest remains locally valid"),
-                );
-            },
-            "bootstrap root provenance differs from its immutable invariant",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                fixture.pgc_pool_invariants.insert(
-                    fixture.invariant_key,
-                    PrivacyPgcPoolInvariantV1::new(
-                        160,
-                        fixture.root,
-                        fixture.bootstrap_digest,
-                        PrivacyPgcBootstrapProofDigestV1::new(nonzero(0xC2)),
-                    )
-                    .expect("altered proof digest remains locally valid"),
-                );
-            },
-            "bootstrap root provenance differs from its immutable invariant",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                let state = *fixture
-                    .pgc_accounts
-                    .view()
-                    .get(&fixture.account_keys[0])
-                    .expect("first account");
-                fixture.pgc_accounts.insert(
-                    fixture.account_keys[0],
-                    PrivacyPgcAccountStateV1::new(
-                        state.encrypted_balance,
-                        state.epoch + 1,
-                        state.provenance,
-                    )
-                    .expect("altered epoch remains locally valid"),
-                );
-            },
-            "contains mixed epochs",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                let state = *fixture
-                    .pgc_accounts
-                    .view()
-                    .get(&fixture.account_keys[0])
-                    .expect("first account");
-                fixture.pgc_accounts.insert(
-                    fixture.account_keys[0],
-                    PrivacyPgcAccountStateV1::new(
-                        state.encrypted_balance,
-                        state.epoch,
-                        PrivacyPgcAccountProvenanceV1::verified_proof(
-                            PrivacyStatementDigestV1::new(nonzero(0xC3)),
-                            9,
-                            0,
-                        )
-                        .expect("alternate provenance"),
-                    )
-                    .expect("altered provenance remains locally valid"),
-                );
-            },
-            "contains mixed provenance",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                fixture.replace_root_and_head(
-                    PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
-                    PrivacyRootV1::new(nonzero(0xC4)),
-                    fixture.provenance,
-                );
-            },
-            "bootstrap root provenance differs from its immutable invariant",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                let wrong = PrivacyRootProvenanceV1::verified_bootstrap(
-                    fixture.bootstrap_digest,
-                    fixture.bootstrap_proof_digest,
-                    10,
-                )
-                .expect("different admitted height");
-                fixture.root_heads.insert(
-                    fixture.head_key,
-                    PrivacyRootHeadRecordV1::new(
-                        PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
-                        fixture.root,
-                        wrong,
-                        None,
-                    )
-                    .expect("locally valid mismatched head"),
-                );
-            },
-            "does not equal latest history entry",
-        );
-        expect_pgc_persisted_error(
-            |fixture| {
-                let governance = PrivacyRootProvenanceV1::governance(
-                    PrivacyRootPublicationDigestV1::new(nonzero(0xC5)),
-                    9,
-                )
-                .expect("governance provenance");
-                fixture.replace_root_and_head(
-                    PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1,
-                    fixture.root,
-                    governance,
-                );
-            },
-            "begins with invalid provenance",
-        );
+        pgc_rejects!("does not match its root head" => PgcPersistedDrift::Supply);
+        pgc_rejects!("bootstrap root provenance differs from its immutable invariant" => PgcPersistedDrift::BootstrapRoot);
+        pgc_rejects!("bootstrap root provenance differs from its immutable invariant" => PgcPersistedDrift::BootstrapDigest);
+        pgc_rejects!("bootstrap root provenance differs from its immutable invariant" => PgcPersistedDrift::BootstrapProofDigest);
+        pgc_rejects!("contains mixed epochs" => PgcPersistedDrift::AccountEpoch);
+        pgc_rejects!("contains mixed provenance" => PgcPersistedDrift::AccountProvenance);
+        pgc_rejects!("bootstrap root provenance differs from its immutable invariant" => PgcPersistedDrift::ReplacementRoot);
+        pgc_rejects!("does not equal latest history entry" => PgcPersistedDrift::MismatchedHead);
+        pgc_rejects!("begins with invalid provenance" => PgcPersistedDrift::GovernanceRoot);
     }
 
     #[test]
@@ -12393,38 +12023,7 @@ mod tests {
             .validate()
             .expect("one verified-proof successor is coherent");
 
-        expect_pgc_persisted_error(
-            |fixture| {
-                let second_bootstrap = PrivacyRootProvenanceV1::verified_bootstrap(
-                    fixture.bootstrap_digest,
-                    fixture.bootstrap_proof_digest,
-                    10,
-                )
-                .expect("second bootstrap provenance");
-                let second_root = PrivacyRootV1::new(nonzero(0xD2));
-                fixture.roots.insert(
-                    PrivacyRootKeyV1::new(
-                        fixture.namespace,
-                        PrivacyRootRoleV1::PgcAccountState,
-                        successor_epoch,
-                        second_root,
-                    )
-                    .expect("second root"),
-                    second_bootstrap,
-                );
-                fixture.root_heads.insert(
-                    fixture.head_key,
-                    PrivacyRootHeadRecordV1::new(
-                        successor_epoch,
-                        second_root,
-                        second_bootstrap,
-                        None,
-                    )
-                    .expect("second head"),
-                );
-            },
-            "contains a non-PGC successor",
-        );
+        pgc_rejects!("contains a non-PGC successor" => PgcPersistedDrift::NonPgcSuccessor { epoch: successor_epoch });
     }
 
     #[test]
@@ -12496,12 +12095,7 @@ mod tests {
         }
         assert_eq!(fixture.roots.view().iter().count(), 6);
 
-        let roots_before = fixture
-            .roots
-            .view()
-            .iter()
-            .map(|(key, provenance)| (*key, *provenance))
-            .collect::<Vec<_>>();
+        let roots_before = root_entries(&fixture.roots);
         assert!(matches!(
             plan_privacy_root_retention_reduction_v1(
                 &fixture.roots.view(),
@@ -12511,12 +12105,7 @@ mod tests {
             Err(PrivacyRootHistoryErrorV1::ZeroRetention)
         ));
         assert_eq!(
-            fixture
-                .roots
-                .view()
-                .iter()
-                .map(|(key, provenance)| (*key, *provenance))
-                .collect::<Vec<_>>(),
+            root_entries(&fixture.roots),
             roots_before,
             "invalid lowering plan must be read-only"
         );
@@ -12564,34 +12153,12 @@ mod tests {
         };
 
         let mut fixture = rolled();
-        let keys = fixture
-            .roots
-            .view()
-            .iter()
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>();
-        fixture.roots = fixture
-            .roots
-            .view()
-            .iter()
-            .filter(|(key, _)| **key != keys[1])
-            .map(|(key, provenance)| (*key, *provenance))
-            .collect();
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("orphan in retained middle")
-                .contains("gap or forged parent")
-        );
+        let removed_key = root_entries(&fixture.roots)[1].0;
+        remove_root(&mut fixture.roots, removed_key);
+        assert_error_contains!("orphan in retained middle", fixture.load_with_retention(3) => "gap or forged parent");
 
         let mut fixture = rolled();
-        let (first_key, first_provenance) = fixture
-            .roots
-            .view()
-            .iter()
-            .next()
-            .map(|(key, provenance)| (*key, *provenance))
-            .expect("first retained root");
+        let (first_key, first_provenance) = first_root_entry(&fixture.roots, "first retained root");
         let duplicate_key = PrivacyRootKeyV1::new(
             fixture.namespace,
             PrivacyRootRoleV1::PgcAccountState,
@@ -12600,20 +12167,10 @@ mod tests {
         )
         .expect("same-epoch alternate root");
         fixture.roots.insert(duplicate_key, first_provenance);
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("duplicate retained epoch")
-                .contains("duplicate epoch")
-        );
+        assert_error_contains!("duplicate retained epoch", fixture.load_with_retention(3) => "duplicate epoch");
 
         let mut fixture = rolled();
-        let retained = fixture
-            .roots
-            .view()
-            .iter()
-            .map(|(key, provenance)| (*key, *provenance))
-            .collect::<Vec<_>>();
+        let retained = root_entries(&fixture.roots);
         fixture.roots.insert(retained[0].0, retained[1].1);
         fixture.roots.insert(retained[1].0, retained[0].1);
         assert!(
@@ -12622,13 +12179,7 @@ mod tests {
         );
 
         let mut fixture = rolled();
-        let (first_key, first_provenance) = fixture
-            .roots
-            .view()
-            .iter()
-            .next()
-            .map(|(key, provenance)| (*key, *provenance))
-            .expect("first retained root");
+        let (first_key, first_provenance) = first_root_entry(&fixture.roots, "first retained root");
         let PrivacyRootProvenanceV1::VerifiedPgcSuccessor {
             statement_digest,
             admitted_at_height,
@@ -12650,12 +12201,7 @@ mod tests {
         )
         .expect("locally valid forged parent");
         fixture.roots.insert(first_key, forged_parent);
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("forged pruned-prefix parent")
-                .contains("exact pruned-prefix anchor")
-        );
+        assert_error_contains!("forged pruned-prefix parent", fixture.load_with_retention(3) => "exact pruned-prefix anchor");
 
         for (anchor_epoch, anchor_root) in [
             (1, PrivacyRootV1::new(nonzero(0xE3))),
@@ -12721,12 +12267,7 @@ mod tests {
         fixture
             .pgc_pool_invariants
             .insert(fixture.invariant_key, altered);
-        assert!(
-            fixture
-                .load_with_retention(3)
-                .expect_err("mutated immutable metadata after rollover")
-                .contains("different immutable pool invariant")
-        );
+        assert_error_contains!("mutated immutable metadata after rollover", fixture.load_with_retention(3) => "different immutable pool invariant");
     }
 
     #[test]
@@ -12760,11 +12301,7 @@ mod tests {
         }
         validate_unanchored_privacy_root_retention_v1(&non_pgc_roots.view(), 2)
             .expect("inclusive future cap");
-        assert!(
-            validate_unanchored_privacy_root_retention_v1(&non_pgc_roots.view(), 1)
-                .expect_err("unanchored histories cannot be implicitly pruned")
-                .contains("exceeding scheduled retention 1")
-        );
+        assert_error_contains!("unanchored histories cannot be implicitly pruned", validate_unanchored_privacy_root_retention_v1(&non_pgc_roots.view(), 1) => "exceeding scheduled retention 1");
         assert!(validate_unanchored_privacy_root_retention_v1(&non_pgc_roots.view(), 0).is_err());
 
         for (namespace, role, label) in [
@@ -12954,11 +12491,7 @@ mod tests {
                 .expect("Bootle/Lantern governance record");
 
         let mut commitments = Storage::new();
-        assert!(
-            load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &commitments.view())
-                .expect_err("missing policy must reject")
-                .contains("not registered")
-        );
+        assert_error_contains!("missing policy must reject", load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &commitments.view()) => "not registered");
         commitments.insert(key, record.clone());
         assert_eq!(
             privacy_bootle_lantern_issuer_policy_count_v1(&commitments.view())
@@ -12971,11 +12504,7 @@ mod tests {
             policy
         );
         assert_eq!(record.bootle_lantern_issuer_policy(), Some(&policy));
-        assert!(
-            validate_persisted_commitments(&commitments)
-                .expect_err("Bootle/Lantern state requires executable protocol activation")
-                .contains("unregistered protocol")
-        );
+        assert_error_contains!("Bootle/Lantern state requires executable protocol activation", validate_persisted_commitments(&commitments) => "unregistered protocol");
 
         let mut wrong_role = Storage::new();
         wrong_role.insert(
@@ -12986,11 +12515,7 @@ mod tests {
             )
             .expect("valid cross-role record"),
         );
-        assert!(
-            load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &wrong_role.view())
-                .expect_err("cross-role record must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("cross-role record must reject", load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &wrong_role.view()) => "wrong-role");
         let mismatched_policy = bootle_lantern_issuer_policy(
             0xB4,
             0xB2,
@@ -13003,11 +12528,7 @@ mod tests {
             PrivacyStateItemRecordV1::bootle_lantern_issuer_policy_governance(mismatched_policy, 7)
                 .expect("intrinsically valid mismatched policy"),
         );
-        assert!(
-            load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &mismatched.view())
-                .expect_err("key/record identity mismatch must reject")
-                .contains("does not match")
-        );
+        assert_error_contains!("key/record identity mismatch must reject", load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &mismatched.view()) => "does not match");
 
         let mut corrupted_policy = policy.clone();
         corrupted_policy.record_digest =
@@ -13057,11 +12578,7 @@ mod tests {
                 admitted_at_height: 0,
             },
         );
-        assert!(
-            load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &zero_height.view())
-                .expect_err("zero admission height must reject")
-                .contains("admission height must be non-zero")
-        );
+        assert_error_contains!("zero admission height must reject", load_privacy_bootle_lantern_issuer_policy_v1(issuer_id, policy_id, &zero_height.view()) => "admission height must be non-zero");
     }
 
     #[test]
@@ -13177,11 +12694,7 @@ mod tests {
         assert_eq!(state_record.vega_issuer(), Some(&record));
 
         let mut commitments = Storage::new();
-        assert!(
-            load_privacy_vega_issuer_v1(issuer_id, &commitments.view())
-                .expect_err("missing issuer must reject")
-                .contains("not registered")
-        );
+        assert_error_contains!("missing issuer must reject", load_privacy_vega_issuer_v1(issuer_id, &commitments.view()) => "not registered");
         commitments.insert(key, state_record);
         assert_eq!(
             privacy_vega_issuer_record_count_v1(&commitments.view())
@@ -13275,11 +12788,7 @@ mod tests {
             )
             .expect("valid wrong-role provenance"),
         );
-        assert!(
-            load_privacy_vega_issuer_v1(issuer_id, &wrong_role.view())
-                .expect_err("cross-role record must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("cross-role record must reject", load_privacy_vega_issuer_v1(issuer_id, &wrong_role.view()) => "wrong-role");
 
         let mismatched = vega_issuer_record(
             PrivacyIssuerIdV1::new(nonzero(0xC2)),
@@ -13294,11 +12803,7 @@ mod tests {
             PrivacyStateItemRecordV1::vega_issuer_governance(mismatched, 7)
                 .expect("intrinsically valid mismatched issuer"),
         );
-        assert!(
-            load_privacy_vega_issuer_v1(issuer_id, &mismatched_state.view())
-                .expect_err("key/record mismatch must reject")
-                .contains("differs from its record")
-        );
+        assert_error_contains!("key/record mismatch must reject", load_privacy_vega_issuer_v1(issuer_id, &mismatched_state.view()) => "differs from its record");
 
         let mut corrupt_digest = record;
         corrupt_digest.record_digest.0[0] ^= 1;
@@ -13310,11 +12815,7 @@ mod tests {
                 admitted_at_height: 7,
             },
         );
-        assert!(
-            load_privacy_vega_issuer_v1(issuer_id, &corrupted.view())
-                .expect_err("self-digest corruption must reject")
-                .contains("is invalid")
-        );
+        assert_error_contains!("self-digest corruption must reject", load_privacy_vega_issuer_v1(issuer_id, &corrupted.view()) => "is invalid");
 
         let mut invalid_key_bytes = [u8::MAX; 33];
         invalid_key_bytes[0] = 0x02;
@@ -13339,11 +12840,7 @@ mod tests {
                 admitted_at_height: 7,
             },
         );
-        assert!(
-            load_privacy_vega_issuer_v1(issuer_id, &corrupted_key.view())
-                .expect_err("off-curve snapshot key must reject")
-                .contains("invalid P-256 key")
-        );
+        assert_error_contains!("off-curve snapshot key must reject", load_privacy_vega_issuer_v1(issuer_id, &corrupted_key.view()) => "invalid P-256 key");
     }
 
     #[test]
@@ -13378,11 +12875,7 @@ mod tests {
                 PrivacyVegaIssuerRecordLifecycleV1::Active,
             ),
         );
-        assert!(
-            privacy_vega_issuer_record_count_v1(&gap.view())
-                .expect_err("skipped epoch must reject")
-                .contains("successor epoch")
-        );
+        assert_error_contains!("skipped epoch must reject", privacy_vega_issuer_record_count_v1(&gap.view()) => "successor epoch");
 
         let revoked = vega_issuer_record(
             issuer_id,
@@ -13404,11 +12897,7 @@ mod tests {
                 PrivacyVegaIssuerRecordLifecycleV1::Active,
             ),
         );
-        assert!(
-            privacy_vega_issuer_record_count_v1(&after_terminal.view())
-                .expect_err("terminal lineage cannot advance")
-                .contains("not active")
-        );
+        assert_error_contains!("terminal lineage cannot advance", privacy_vega_issuer_record_count_v1(&after_terminal.view()) => "not active");
 
         let mut wrong_predecessor = Storage::new();
         insert(&mut wrong_predecessor, origin);
@@ -13422,11 +12911,7 @@ mod tests {
                 PrivacyVegaIssuerRecordLifecycleV1::Active,
             ),
         );
-        assert!(
-            privacy_vega_issuer_record_count_v1(&wrong_predecessor.view())
-                .expect_err("substituted predecessor must reject")
-                .contains("predecessor digest")
-        );
+        assert_error_contains!("substituted predecessor must reject", privacy_vega_issuer_record_count_v1(&wrong_predecessor.view()) => "predecessor digest");
     }
 
     #[test]
@@ -13478,11 +12963,7 @@ mod tests {
             PrivacyStateItemRecordV1::vega_issuer_governance(over, 7)
                 .expect("over-cap Vega lineage record"),
         );
-        assert!(
-            privacy_vega_issuer_record_count_v1(&lineage.view())
-                .expect_err("per-lineage cap plus one must reject")
-                .contains("exceeds 64 revisions")
-        );
+        assert_error_contains!("per-lineage cap plus one must reject", privacy_vega_issuer_record_count_v1(&lineage.view()) => "exceeds 64 revisions");
 
         let mut global = Storage::new();
         for index in 1..=VEGA_MAX_ISSUER_RECORDS_V1 {
@@ -13522,11 +13003,7 @@ mod tests {
             PrivacyStateItemRecordV1::vega_issuer_governance(over_record, 7)
                 .expect("over-cap global Vega record"),
         );
-        assert!(
-            privacy_vega_issuer_record_count_v1(&global.view())
-                .expect_err("global Vega cap plus one must reject")
-                .contains("revision count exceeds 4096")
-        );
+        assert_error_contains!("global Vega cap plus one must reject", privacy_vega_issuer_record_count_v1(&global.view()) => "revision count exceeds 4096");
     }
 
     #[test]
@@ -14179,12 +13656,7 @@ mod tests {
         };
         state.leaf.as_mut().expect("non-empty frontier")[0] ^= 1;
         corrupted.commitments.insert(corrupted.config_key, config);
-        assert!(
-            corrupted
-                .load()
-                .expect_err("mutated compact frontier must reject")
-                .contains("compact frontier")
-        );
+        assert_error_contains!("mutated compact frontier must reject", corrupted.load() => "compact frontier");
     }
 
     #[test]
@@ -14195,11 +13667,7 @@ mod tests {
             ProofManagedCommitmentOriginV1::verified(statement_digest, 2, 0, 1, 1, 1, 10, 0),
             ProofManagedCommitmentOriginV1::verified(statement_digest, 3, 0, 2, 2, 1, 10, 0),
         ];
-        assert!(
-            validate_proof_managed_origin_sequence_v1(&origins, 1, 7, 2, 2)
-                .expect_err("same proof/action identity cannot replay with different arities")
-                .contains("replay verified provenance")
-        );
+        assert_error_contains!("same proof/action identity cannot replay with different arities", validate_proof_managed_origin_sequence_v1(&origins, 1, 7, 2, 2) => "replay verified provenance");
     }
 
     #[test]
@@ -14230,12 +13698,7 @@ mod tests {
         };
         *append_position = 2;
         duplicate_position.commitments.insert(key, record);
-        assert!(
-            duplicate_position
-                .load()
-                .expect_err("duplicate append position must reject")
-                .contains("duplicate position")
-        );
+        assert_error_contains!("duplicate append position must reject", duplicate_position.load() => "duplicate position");
 
         let mut duplicate_output_index = proof_managed_persisted_fixture();
         duplicate_output_index.advance(&outputs);
@@ -14253,12 +13716,7 @@ mod tests {
         };
         *output_index = 0;
         duplicate_output_index.commitments.insert(key, record);
-        assert!(
-            duplicate_output_index
-                .load()
-                .expect_err("duplicate output index must reject")
-                .contains("statement order")
-        );
+        assert_error_contains!("duplicate output index must reject", duplicate_output_index.load() => "statement order");
 
         let mut future_epoch = proof_managed_persisted_fixture();
         future_epoch.advance(&outputs);
@@ -14277,12 +13735,7 @@ mod tests {
         };
         *successor_epoch = 3;
         future_epoch.commitments.insert(key, record);
-        assert!(
-            future_epoch
-                .load()
-                .expect_err("future output epoch must reject")
-                .contains("epoch")
-        );
+        assert_error_contains!("future output epoch must reject", future_epoch.load() => "epoch");
 
         let mut wrong_role = proof_managed_persisted_fixture();
         wrong_role.advance(&outputs);
@@ -14299,12 +13752,7 @@ mod tests {
             )
             .expect("nullifier provenance"),
         );
-        assert!(
-            wrong_role
-                .load()
-                .expect_err("nullifier provenance under commitment key must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("nullifier provenance under commitment key must reject", wrong_role.load() => "wrong-role");
 
         let mut substituted_commitment = proof_managed_persisted_fixture();
         substituted_commitment.advance(&outputs);
@@ -14324,12 +13772,7 @@ mod tests {
         substituted_commitment
             .commitments
             .insert(replacement_key, record);
-        assert!(
-            substituted_commitment
-                .load()
-                .expect_err("position-preserving commitment substitution must reject")
-                .contains("differs from its compact frontier")
-        );
+        assert_error_contains!("position-preserving commitment substitution must reject", substituted_commitment.load() => "differs from its compact frontier");
 
         let mut reordered_genesis = proof_managed_persisted_fixture();
         let genesis_key = PrivacyCommitmentKeyV1::proof_managed_pool_commitment(
@@ -14353,12 +13796,7 @@ mod tests {
         };
         *position = 1;
         reordered_genesis.commitments.insert(genesis_key, record);
-        assert!(
-            reordered_genesis
-                .load()
-                .expect_err("reordered genesis prefix must reject")
-                .contains("duplicate position")
-        );
+        assert_error_contains!("reordered genesis prefix must reject", reordered_genesis.load() => "duplicate position");
     }
 
     #[test]
@@ -14490,14 +13928,9 @@ mod tests {
                 panic!("verified note output provenance");
             };
             let mut nullifiers = Storage::new();
-            let error = validate_proof_managed_fixture_maps(
-                fixture.namespace.protocol_id(),
-                &nullifiers,
-                &fixture.commitments,
-                &fixture.roots,
-                &fixture.root_heads,
-            )
-            .expect_err("missing replay marker must reject");
+            let error = fixture
+                .validate_maps(&nullifiers)
+                .expect_err("missing replay marker must reject");
             assert!(error.contains("declares 1 replay markers but restored 0"));
 
             let key = PrivacyNullifierKeyV1::proof_managed_nullifier(
@@ -14515,14 +13948,9 @@ mod tests {
             )
             .expect("exact replay provenance");
             nullifiers.insert(key, exact.clone());
-            validate_proof_managed_fixture_maps(
-                fixture.namespace.protocol_id(),
-                &nullifiers,
-                &fixture.commitments,
-                &fixture.roots,
-                &fixture.root_heads,
-            )
-            .expect("exact replay-marker batch restores");
+            fixture
+                .validate_maps(&nullifiers)
+                .expect("exact replay-marker batch restores");
 
             nullifiers.insert(
                 key,
@@ -14536,17 +13964,7 @@ mod tests {
                 )
                 .expect("locally valid mixed replay provenance"),
             );
-            assert!(
-                validate_proof_managed_fixture_maps(
-                    fixture.namespace.protocol_id(),
-                    &nullifiers,
-                    &fixture.commitments,
-                    &fixture.roots,
-                    &fixture.root_heads,
-                )
-                .expect_err("mixed replay-marker provenance must reject")
-                .contains("orphaned or mixed")
-            );
+            assert_error_contains!("mixed replay-marker provenance must reject", fixture.validate_maps(&nullifiers) => "orphaned or mixed");
 
             nullifiers.insert(key, exact.clone());
             nullifiers.insert(
@@ -14557,22 +13975,12 @@ mod tests {
                 .expect("second typed note nullifier"),
                 exact,
             );
-            assert!(
-                validate_proof_managed_fixture_maps(
-                    fixture.namespace.protocol_id(),
-                    &nullifiers,
-                    &fixture.commitments,
-                    &fixture.roots,
-                    &fixture.root_heads,
-                )
-                .expect_err("surplus replay marker must reject")
-                .contains("declares 1 replay markers but restored 2")
-            );
+            assert_error_contains!("surplus replay marker must reject", fixture.validate_maps(&nullifiers) => "declares 1 replay markers but restored 2");
         }
 
         let outputs = sorted_fcmp_output_tuples(&[51, 61]);
         let mut fixture = fcmp_persisted_fixture();
-        fixture.advance(&outputs);
+        fixture.advance_fcmp(&outputs);
         let output_key =
             PrivacyCommitmentKeyV1::fcmp_output(fixture.namespace, outputs[0].output_id())
                 .expect("verified FCMP++ output key");
@@ -14595,17 +14003,7 @@ mod tests {
             panic!("verified FCMP++ output provenance");
         };
         let mut nullifiers = Storage::new();
-        assert!(
-            validate_proof_managed_fixture_maps(
-                fixture.namespace.protocol_id(),
-                &nullifiers,
-                &fixture.commitments,
-                &fixture.roots,
-                &fixture.root_heads,
-            )
-            .expect_err("missing FCMP++ key image must reject")
-            .contains("declares 1 replay markers but restored 0")
-        );
+        assert_error_contains!("missing FCMP++ key image must reject", fixture.validate_maps(&nullifiers) => "declares 1 replay markers but restored 0");
         let exact = PrivacyStateItemRecordV1::proof_managed_pool_verified_nullifier(
             bootstrap_digest,
             statement_digest,
@@ -14623,14 +14021,9 @@ mod tests {
             .expect("typed FCMP++ key image"),
             exact,
         );
-        validate_proof_managed_fixture_maps(
-            fixture.namespace.protocol_id(),
-            &nullifiers,
-            &fixture.commitments,
-            &fixture.roots,
-            &fixture.root_heads,
-        )
-        .expect("exact FCMP++ replay-marker batch restores");
+        fixture
+            .validate_maps(&nullifiers)
+            .expect("exact FCMP++ replay-marker batch restores");
     }
 
     #[test]
@@ -14667,7 +14060,7 @@ mod tests {
             .expect("restored complete tuples rebuild the exact curve frontier");
 
         let outputs = sorted_fcmp_output_tuples(&[31, 41]);
-        fixture.advance(&outputs);
+        fixture.advance_fcmp(&outputs);
         let advanced = fixture.load().expect("coherent FCMP++ successor");
         assert_eq!(advanced.current_epoch(), 2);
         assert_eq!(advanced.output_count(), 4);
@@ -14702,12 +14095,7 @@ mod tests {
         output.amount_commitment = fcmp_output_tuple(91).amount_commitment;
         assert_ne!(output.output_id(), original.output_id());
         substituted_tuple.commitments.insert(key, record);
-        assert!(
-            substituted_tuple
-                .load()
-                .expect_err("tuple substitution under an old id must reject")
-                .contains("complete tuple")
-        );
+        assert_error_contains!("tuple substitution under an old id must reject", substituted_tuple.load() => "complete tuple");
 
         let mut reordered = fcmp_persisted_fixture();
         let second = reordered
@@ -14727,12 +14115,7 @@ mod tests {
         };
         *position = 2;
         reordered.commitments.insert(key, record);
-        assert!(
-            reordered
-                .load()
-                .expect_err("duplicate FCMP++ append position must reject")
-                .contains("duplicate position")
-        );
+        assert_error_contains!("duplicate FCMP++ append position must reject", reordered.load() => "duplicate position");
 
         let mut foreign_note = fcmp_persisted_fixture();
         foreign_note.commitments.insert(
@@ -14747,12 +14130,7 @@ mod tests {
             )
             .expect("syntactically valid foreign note provenance"),
         );
-        assert!(
-            foreign_note
-                .load()
-                .expect_err("FCMP++ must reject a generic note key")
-                .contains("foreign note-commitment")
-        );
+        assert_error_contains!("FCMP++ must reject a generic note key", foreign_note.load() => "foreign note-commitment");
 
         let mut wrong_role = fcmp_persisted_fixture();
         let output = wrong_role
@@ -14769,25 +14147,15 @@ mod tests {
             )
             .expect("generic provenance"),
         );
-        assert!(
-            wrong_role
-                .load()
-                .expect_err("FCMP++ output key cannot carry note provenance")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("FCMP++ output key cannot carry note provenance", wrong_role.load() => "wrong-role");
 
         let mut missing = fcmp_persisted_fixture();
         let output = missing
             .bootstrap
             .initial_fcmp_outputs()
             .expect("genesis outputs")[1];
-        missing.remove_output(output);
-        assert!(
-            missing
-                .load()
-                .expect_err("omitted FCMP++ genesis tuple must reject")
-                .contains("omits a canonical genesis output")
-        );
+        missing.remove_fcmp_output(output);
+        assert_error_contains!("omitted FCMP++ genesis tuple must reject", missing.load() => "omits a canonical genesis output");
 
         let mut corrupted_frontier = fcmp_persisted_fixture();
         let mut config = corrupted_frontier
@@ -14807,12 +14175,7 @@ mod tests {
         corrupted_frontier
             .commitments
             .insert(corrupted_frontier.config_key, config);
-        assert!(
-            corrupted_frontier
-                .load()
-                .expect_err("valid-point frontier substitution must reject")
-                .contains("frontier")
-        );
+        assert_error_contains!("valid-point frontier substitution must reject", corrupted_frontier.load() => "frontier");
 
         let note_fixture = proof_managed_persisted_fixture();
         let note_commitments = note_fixture.commitments.view();
@@ -14844,12 +14207,7 @@ mod tests {
         cross_protocol
             .commitments
             .insert(cross_protocol.config_key, config);
-        assert!(
-            cross_protocol
-                .load()
-                .expect_err("FCMP++ cannot decode as a private-note frontier")
-                .contains("foreign SHA-256")
-        );
+        assert_error_contains!("FCMP++ cannot decode as a private-note frontier", cross_protocol.load() => "foreign SHA-256");
     }
 
     #[test]
@@ -14857,7 +14215,7 @@ mod tests {
         let outputs = sorted_fcmp_output_tuples(&[31, 41]);
 
         let mut duplicate_position = fcmp_persisted_fixture();
-        duplicate_position.advance(&outputs);
+        duplicate_position.advance_fcmp(&outputs);
         let second_key = PrivacyCommitmentKeyV1::fcmp_output(
             duplicate_position.namespace,
             outputs[1].output_id(),
@@ -14877,15 +14235,10 @@ mod tests {
         };
         *append_position = 2;
         duplicate_position.commitments.insert(second_key, record);
-        assert!(
-            duplicate_position
-                .load()
-                .expect_err("duplicate verified append position must reject")
-                .contains("duplicate position")
-        );
+        assert_error_contains!("duplicate verified append position must reject", duplicate_position.load() => "duplicate position");
 
         let mut duplicate_output_index = fcmp_persisted_fixture();
-        duplicate_output_index.advance(&outputs);
+        duplicate_output_index.advance_fcmp(&outputs);
         let second_key = PrivacyCommitmentKeyV1::fcmp_output(
             duplicate_output_index.namespace,
             outputs[1].output_id(),
@@ -14904,15 +14257,10 @@ mod tests {
         duplicate_output_index
             .commitments
             .insert(second_key, record);
-        assert!(
-            duplicate_output_index
-                .load()
-                .expect_err("duplicate statement output index must reject")
-                .contains("statement order")
-        );
+        assert_error_contains!("duplicate statement output index must reject", duplicate_output_index.load() => "statement order");
 
         let mut substituted_output = fcmp_persisted_fixture();
-        substituted_output.advance(&outputs);
+        substituted_output.advance_fcmp(&outputs);
         let first_key = PrivacyCommitmentKeyV1::fcmp_output(
             substituted_output.namespace,
             outputs[0].output_id(),
@@ -14929,16 +14277,11 @@ mod tests {
         };
         *output = fcmp_output_tuple(111);
         substituted_output.commitments.insert(first_key, record);
-        assert!(
-            substituted_output
-                .load()
-                .expect_err("position-preserving complete tuple substitution must reject")
-                .contains("complete tuple")
-        );
+        assert_error_contains!("position-preserving complete tuple substitution must reject", substituted_output.load() => "complete tuple");
 
         let mut missing_output = fcmp_persisted_fixture();
-        missing_output.advance(&outputs);
-        missing_output.remove_output(outputs[1]);
+        missing_output.advance_fcmp(&outputs);
+        missing_output.remove_fcmp_output(outputs[1]);
         let error = missing_output
             .load()
             .expect_err("omitted verified FCMP++ output must reject");
@@ -14948,7 +14291,7 @@ mod tests {
         );
 
         let mut wrong_arity = fcmp_persisted_fixture();
-        wrong_arity.advance(&outputs);
+        wrong_arity.advance_fcmp(&outputs);
         for output in &outputs {
             let key =
                 PrivacyCommitmentKeyV1::fcmp_output(wrong_arity.namespace, output.output_id())
@@ -14966,15 +14309,10 @@ mod tests {
             *output_count = 1;
             wrong_arity.commitments.insert(key, record);
         }
-        assert!(
-            wrong_arity
-                .load()
-                .expect_err("coherently truncated FCMP++ output arity must reject")
-                .contains("declares 1 outputs but restored 2")
-        );
+        assert_error_contains!("coherently truncated FCMP++ output arity must reject", wrong_arity.load() => "declares 1 outputs but restored 2");
 
         let mut mixed_root = fcmp_persisted_fixture();
-        mixed_root.advance(&outputs);
+        mixed_root.advance_fcmp(&outputs);
         let (root_key, provenance) = mixed_root
             .roots
             .view()
@@ -15014,12 +14352,7 @@ mod tests {
             PrivacyRootHeadRecordV1::new(root_key.epoch(), root_key.root(), forged, None)
                 .expect("forged but internally consistent FCMP++ head"),
         );
-        assert!(
-            mixed_root
-                .load()
-                .expect_err("FCMP++ root/output batch substitution must reject")
-                .contains("canonical output-batch provenance")
-        );
+        assert_error_contains!("FCMP++ root/output batch substitution must reject", mixed_root.load() => "canonical output-batch provenance");
     }
 
     #[test]
@@ -15147,18 +14480,7 @@ mod tests {
             bootstrap_digest,
             protocol_id,
         );
-        assert!(
-            validate_proof_managed_pool_retained_root_chain_v1(
-                namespace,
-                bootstrap_digest,
-                roots[0],
-                4,
-                None,
-                &forged_parent,
-            )
-            .expect_err("forged parent")
-            .contains("gap or forged parent")
-        );
+        assert_error_contains!("forged parent", validate_proof_managed_pool_retained_root_chain_v1( namespace, bootstrap_digest, roots[0], 4, None, &forged_parent, ) => "gap or forged parent");
 
         let mut cross_origin = complete.clone();
         cross_origin[1].1 = successor(
@@ -15208,11 +14530,7 @@ mod tests {
             .expect("governance provenance");
 
         let mut commitments = Storage::<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>::new();
-        assert!(
-            load_privacy_zk_ace_policy_v1(policy_id, &commitments.view())
-                .expect_err("missing policy must reject")
-                .contains("not registered")
-        );
+        assert_error_contains!("missing policy must reject", load_privacy_zk_ace_policy_v1(policy_id, &commitments.view()) => "not registered");
         commitments.insert(key, record);
         assert_eq!(
             privacy_zk_ace_policy_count_v1(&commitments.view()).expect("bounded policy count"),
@@ -15252,11 +14570,7 @@ mod tests {
             )
             .expect("valid but wrong-role provenance"),
         );
-        assert!(
-            load_privacy_zk_ace_policy_v1(policy_id, &wrong_role.view())
-                .expect_err("wrong-role value must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("wrong-role value must reject", load_privacy_zk_ace_policy_v1(policy_id, &wrong_role.view()) => "wrong-role");
 
         let mismatched_policy_id = zk_ace_policy_id(2);
         let mut mismatched = Storage::<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>::new();
@@ -15268,11 +14582,7 @@ mod tests {
             )
             .expect("valid mismatched policy record"),
         );
-        assert!(
-            load_privacy_zk_ace_policy_v1(policy_id, &mismatched.view())
-                .expect_err("key/payload mismatch must reject")
-                .contains("does not match")
-        );
+        assert_error_contains!("key/payload mismatch must reject", load_privacy_zk_ace_policy_v1(policy_id, &mismatched.view()) => "does not match");
 
         let mut corrupted_policy = zk_ace_policy_record(policy_id);
         corrupted_policy.record_digest = PrivacyZkAcePolicyRecordDigestV1::new(nonzero(25));
@@ -15284,11 +14594,7 @@ mod tests {
                 admitted_at_height: 7,
             },
         );
-        assert!(
-            load_privacy_zk_ace_policy_v1(policy_id, &corrupted.view())
-                .expect_err("self-digest corruption must reject")
-                .contains("self-digest mismatch")
-        );
+        assert_error_contains!("self-digest corruption must reject", load_privacy_zk_ace_policy_v1(policy_id, &corrupted.view()) => "self-digest mismatch");
 
         let mut zero_height = Storage::<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>::new();
         zero_height.insert(
@@ -15298,11 +14604,7 @@ mod tests {
                 admitted_at_height: 0,
             },
         );
-        assert!(
-            load_privacy_zk_ace_policy_v1(policy_id, &zero_height.view())
-                .expect_err("zero policy admission height must reject")
-                .contains("zero admission height")
-        );
+        assert_error_contains!("zero policy admission height must reject", load_privacy_zk_ace_policy_v1(policy_id, &zero_height.view()) => "zero admission height");
     }
 
     #[test]
@@ -15408,23 +14710,11 @@ mod tests {
             admitted_at_height: 7,
             action_index: 0,
         };
-        assert!(
-            validate_privacy_zk_ace_replay_binding_v1(&registered, policy_id, &wrong_policy)
-                .expect_err("cross-policy provenance must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("cross-policy provenance must reject", validate_privacy_zk_ace_replay_binding_v1(&registered, policy_id, &wrong_policy) => "wrong-role");
         let wrong_role = PrivacyStateItemRecordV1::zk_ace_policy_governance(policy, 7)
             .expect("valid governance record");
-        assert!(
-            validate_privacy_zk_ace_replay_binding_v1(&registered, policy_id, &wrong_role)
-                .expect_err("governance record cannot serve as replay provenance")
-                .contains("wrong-role")
-        );
-        assert!(
-            validate_privacy_zk_ace_replay_binding_v1(&BTreeSet::new(), policy_id, &valid,)
-                .expect_err("orphan replay marker must reject")
-                .contains("missing policy")
-        );
+        assert_error_contains!("governance record cannot serve as replay provenance", validate_privacy_zk_ace_replay_binding_v1(&registered, policy_id, &wrong_role) => "wrong-role");
+        assert_error_contains!("orphan replay marker must reject", validate_privacy_zk_ace_replay_binding_v1(&BTreeSet::new(), policy_id, &valid) => "missing policy");
         assert_eq!(valid.zk_ace_policy(), None);
     }
 
@@ -15646,11 +14936,7 @@ mod tests {
             PrivacyZkX509RecordLifecycleV1::Active,
         );
         insert_x509_trust_anchor(&mut commitments, after_terminal, 16);
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&commitments.view())
-                .expect_err("terminal lineage cannot advance")
-                .contains("not active")
-        );
+        assert_error_contains!("terminal lineage cannot advance", privacy_zk_x509_governance_record_counts_v1(&commitments.view()) => "not active");
 
         let mut gap = Storage::new();
         insert_x509_trust_anchor(&mut gap, anchor_origin, 10);
@@ -15662,11 +14948,7 @@ mod tests {
             PrivacyZkX509RecordLifecycleV1::Active,
         );
         insert_x509_trust_anchor(&mut gap, skipped, 11);
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&gap.view())
-                .expect_err("skipped epoch must reject")
-                .contains("must be 2")
-        );
+        assert_error_contains!("skipped epoch must reject", privacy_zk_x509_governance_record_counts_v1(&gap.view()) => "must be 2");
 
         let mut wrong_role = Storage::new();
         let anchor_key = PrivacyCommitmentKeyV1::zk_x509_trust_anchor_revision(trust_anchor_id, 1)
@@ -15676,11 +14958,7 @@ mod tests {
             PrivacyStateItemRecordV1::zk_x509_certificate_policy_governance(policy_origin, 10)
                 .expect("policy state record"),
         );
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&wrong_role.view())
-                .expect_err("cross-role record must reject")
-                .contains("wrong-role")
-        );
+        assert_error_contains!("cross-role record must reject", privacy_zk_x509_governance_record_counts_v1(&wrong_role.view()) => "wrong-role");
     }
 
     #[test]
@@ -15723,11 +15001,7 @@ mod tests {
             PrivacyZkX509RecordLifecycleV1::Active,
         );
         insert_x509_trust_anchor(&mut lineage, over_cap, over_cap_epoch);
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&lineage.view())
-                .expect_err("lineage cap+1 must reject")
-                .contains("exceeds 64 revisions")
-        );
+        assert_error_contains!("lineage cap+1 must reject", privacy_zk_x509_governance_record_counts_v1(&lineage.view()) => "exceeds 64 revisions");
 
         let mut anchors = Storage::new();
         for index in 1..=ZK_X509_MAX_TRUST_ANCHOR_RECORDS_V1 {
@@ -15764,11 +15038,7 @@ mod tests {
         )
         .expect("cap+1 anchor");
         insert_x509_trust_anchor(&mut anchors, over_record, 1);
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&anchors.view())
-                .expect_err("global anchor cap+1 must reject")
-                .contains("exceeds 4096")
-        );
+        assert_error_contains!("global anchor cap+1 must reject", privacy_zk_x509_governance_record_counts_v1(&anchors.view()) => "exceeds 4096");
 
         let policy_anchor_id = PrivacyIssuerIdV1::new(nonzero(72));
         let mut policies = Storage::new();
@@ -15814,11 +15084,7 @@ mod tests {
             PrivacyZkX509RecordLifecycleV1::Active,
         );
         insert_x509_certificate_policy(&mut policies, over_policy, 1);
-        assert!(
-            privacy_zk_x509_governance_record_counts_v1(&policies.view())
-                .expect_err("global policy cap+1 must reject")
-                .contains("exceeds 4096")
-        );
+        assert_error_contains!("global policy cap+1 must reject", privacy_zk_x509_governance_record_counts_v1(&policies.view()) => "exceeds 4096");
     }
 
     #[test]
@@ -15940,16 +15206,7 @@ mod tests {
             .expect("both inclusive presentation-window boundaries are admitted");
         }
         for trusted_block_timestamp_ms in [1_749_999_999_999, 1_750_000_201_000] {
-            assert!(
-                validate_privacy_zk_x509_statement_state_v1(
-                    &statement,
-                    &snapshot,
-                    trusted_block_timestamp_ms,
-                    &limits,
-                )
-                .expect_err("a block outside the presentation window must reject")
-                .contains("block timestamp")
-            );
+            assert_error_contains!("a block outside the presentation window must reject", validate_privacy_zk_x509_statement_state_v1( &statement, &snapshot, trusted_block_timestamp_ms, &limits, ) => "block timestamp");
         }
 
         let assert_statement_rejected =
@@ -16041,20 +15298,17 @@ mod tests {
             PrivacyZkX509RecordLifecycleV1::Active,
         );
         insert_x509_trust_anchor(&mut commitments, anchor_rotation, 13);
-        assert!(
-            validate_privacy_persisted_state_v1(
-                &PrivacyConsensusPolicyV1::taira_default(),
-                &activations.view(),
-                &pgc_accounts.view(),
-                &pgc_pool_invariants.view(),
-                &nullifiers.view(),
-                &commitments.view(),
-                &roots.view(),
-                &root_heads.view(),
-            )
-            .expect_err("record/root updates must be atomic")
-            .contains("stale")
+        let stale = validate_privacy_persisted_state_v1(
+            &PrivacyConsensusPolicyV1::taira_default(),
+            &activations.view(),
+            &pgc_accounts.view(),
+            &pgc_pool_invariants.view(),
+            &nullifiers.view(),
+            &commitments.view(),
+            &roots.view(),
+            &root_heads.view(),
         );
+        assert_error_contains!("record/root updates must be atomic", stale => "stale");
         let ca_key = x509_root_key(PrivacyRootRoleV1::CertificateAuthorityMembership, 2, 86);
         let ca_provenance = x509_root_provenance(ca_key, anchor_rotation, 14);
         roots.insert(ca_key, ca_provenance);
@@ -16120,18 +15374,7 @@ mod tests {
             ca_head_key,
             PrivacyRootHeadRecordV1::new(2, ca_key.root(), generic, None).expect("generic head"),
         );
-        assert!(
-            load_privacy_zk_x509_authoritative_state_v1(
-                trust_anchor_id,
-                policy_id,
-                8,
-                &commitments.view(),
-                &roots.view(),
-                &root_heads.view(),
-            )
-            .expect_err("generic provenance cannot impersonate X.509 governance")
-            .contains("non-X.509 provenance")
-        );
+        assert_error_contains!("generic provenance cannot impersonate X.509 governance", load_privacy_zk_x509_authoritative_state_v1( trust_anchor_id, policy_id, 8, &commitments.view(), &roots.view(), &root_heads.view(), ) => "non-X.509 provenance");
     }
 
     include!("privacy_state_root_history_tests.rs");

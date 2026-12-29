@@ -7692,6 +7692,12 @@ mod tests {
 
     use super::*;
 
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     fn sample_transaction(
         authority: &AccountId,
         signer: &iroha_crypto::PrivateKey,
@@ -8305,11 +8311,7 @@ mod tests {
         let dataspace_catalog = DataSpaceCatalog::default();
         let expected = RoutingDecision::new(LaneId::new(9), DataSpaceId::UNIVERSAL);
 
-        assert_eq!(
-            canonical_dataspace_route(DataSpaceId::UNIVERSAL, &lane_catalog, &dataspace_catalog)
-                .expect("canonical universal route should use the non-autoscale base lane"),
-            expected
-        );
+        assertion_rows! { assert_eq!( canonical_dataspace_route(DataSpaceId::UNIVERSAL, &lane_catalog, &dataspace_catalog) .expect("canonical universal route should use the non-autoscale base lane"), expected ); }
 
         let router = ConfigLaneRouter::new(policy.clone(), dataspace_catalog, lane_catalog);
         let state = blank_state();
@@ -8323,18 +8325,8 @@ mod tests {
             )))],
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("catalog routing should ignore autoscale-owned canonical lanes"),
-            expected
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("live routing should ignore autoscale-owned canonical lanes"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("catalog routing should ignore autoscale-owned canonical lanes"), expected ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("live routing should ignore autoscale-owned canonical lanes"), expected ); }
     }
 
     #[test]
@@ -8350,16 +8342,7 @@ mod tests {
             malformed_autoscale_claim,
         ]);
 
-        assert_eq!(
-            canonical_dataspace_route(
-                DataSpaceId::UNIVERSAL,
-                &lane_catalog,
-                &DataSpaceCatalog::default()
-            ),
-            Err(RoutingResolveError::NoLaneForDataspace {
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            })
-        );
+        assertion_rows! { assert_eq!( canonical_dataspace_route( DataSpaceId::UNIVERSAL, &lane_catalog, &DataSpaceCatalog::default() ), Err(RoutingResolveError::NoLaneForDataspace { dataspace_id: DataSpaceId::UNIVERSAL, }) ); }
     }
 
     #[test]
@@ -8375,16 +8358,7 @@ mod tests {
             .insert(AUTOSCALE_META_CREATED_HEIGHT.to_string(), "42".to_string());
         let lane_catalog = lane_catalog_from_configs(vec![marker_only]);
 
-        assert_eq!(
-            canonical_dataspace_route(
-                DataSpaceId::UNIVERSAL,
-                &lane_catalog,
-                &DataSpaceCatalog::default()
-            ),
-            Err(RoutingResolveError::NoLaneForDataspace {
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            })
-        );
+        assertion_rows! { assert_eq!( canonical_dataspace_route( DataSpaceId::UNIVERSAL, &lane_catalog, &DataSpaceCatalog::default() ), Err(RoutingResolveError::NoLaneForDataspace { dataspace_id: DataSpaceId::UNIVERSAL, }) ); }
     }
 
     #[test]
@@ -8401,17 +8375,7 @@ mod tests {
                 .insert(marker.to_owned(), "malformed-but-reserved".to_owned());
             let lane_catalog = lane_catalog_from_configs(vec![marker_only]);
 
-            assert_eq!(
-                canonical_dataspace_route(
-                    DataSpaceId::UNIVERSAL,
-                    &lane_catalog,
-                    &DataSpaceCatalog::default()
-                ),
-                Err(RoutingResolveError::NoLaneForDataspace {
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                }),
-                "presence of reserved marker {marker} must never make a lane look operator-owned"
-            );
+            assertion_rows! { assert_eq!( canonical_dataspace_route( DataSpaceId::UNIVERSAL, &lane_catalog, &DataSpaceCatalog::default() ), Err(RoutingResolveError::NoLaneForDataspace { dataspace_id: DataSpaceId::UNIVERSAL, }), "presence of reserved marker {marker} must never make a lane look operator-owned" ); }
         }
     }
 
@@ -8457,29 +8421,10 @@ mod tests {
             )
             .expect("default route should resolve with configured catalog");
 
-            assert_eq!(
-                with_catalog,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                "catalog-only default routing must not shard over autoscale lanes without live state"
-            );
-            assert_eq!(
-                router
-                    .try_route(&tx)
-                    .expect("catalog-only route should resolve to base default lane"),
-                with_catalog
-            );
-            assert_eq!(
-                router
-                    .try_route_plan(&tx)
-                    .expect("catalog-only route plan should resolve to base default lane"),
-                RoutingPlan::single(with_catalog)
-            );
-            assert_eq!(
-                router
-                    .try_route_without_state(&tx)
-                    .expect("state-free default-route check should be deterministic"),
-                None
-            );
+            assertion_rows! { assert_eq!( with_catalog, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "catalog-only default routing must not shard over autoscale lanes without live state" ); }
+            assertion_rows! { assert_eq!( router .try_route(&tx) .expect("catalog-only route should resolve to base default lane"), with_catalog ); }
+            assertion_rows! { assert_eq!( router .try_route_plan(&tx) .expect("catalog-only route plan should resolve to base default lane"), RoutingPlan::single(with_catalog) ); }
+            assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("state-free default-route check should be deterministic"), None ); }
             assert_eq!(with_view.dataspace_id, DataSpaceId::UNIVERSAL);
             lanes_seen.insert(with_view.lane_id);
             if lanes_seen.len() == 2 {
@@ -8522,18 +8467,8 @@ mod tests {
                 metadata,
             );
 
-            assert_eq!(
-                router
-                    .try_route_without_state(&tx)
-                    .expect("state-free no-target IVM route should be deterministic"),
-                None,
-                "state-free no-target IVM routing must defer possible autoscale sharding"
-            );
-            assert_eq!(
-                router.route_without_state(&tx),
-                None,
-                "non-fallible state-free hint must not pin no-target IVM traffic to the base lane"
-            );
+            assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("state-free no-target IVM route should be deterministic"), None, "state-free no-target IVM routing must defer possible autoscale sharding" ); }
+            assertion_rows! { assert_eq!( router.route_without_state(&tx), None, "non-fallible state-free hint must not pin no-target IVM traffic to the base lane" ); }
 
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
@@ -8578,19 +8513,9 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("future-created elastic lane should fail closed to the default route");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                "future-created elastic lanes must not receive default-route traffic"
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "future-created elastic lanes must not receive default-route traffic" ); }
             assert_eq!(router.route_with_state(&tx, &state), with_view);
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("future-created elastic lane plan should resolve to the default route"),
-                RoutingPlan::single(with_view),
-                "future-created elastic lanes must not appear in default-route plans"
-            );
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("future-created elastic lane plan should resolve to the default route"), RoutingPlan::single(with_view), "future-created elastic lanes must not appear in default-route plans" ); }
         }
     }
 
@@ -8622,24 +8547,8 @@ mod tests {
                     &format!("heightawareelasticroute{idx}"),
                 )],
             );
-            assert_eq!(
-                evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                    &nexus,
-                    &tx,
-                    state.view().world(),
-                    0,
-                    6,
-                )
-                .expect("future-created lane should resolve to the default plan"),
-                RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)),
-                "future-created elastic lanes must not be selected before their creation height"
-            );
-            assert_eq!(
-                evaluate_policy_plan_with_nexus_and_world_at(&nexus, &tx, state.view().world(), 0,)
-                    .expect("heightless Nexus/world route should resolve to the default plan"),
-                RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)),
-                "heightless Nexus/world routing must not shard over autoscale lanes"
-            );
+            assertion_rows! { assert_eq!( evaluate_policy_plan_with_nexus_and_world_at_block_height( &nexus, &tx, state.view().world(), 0, 6, ) .expect("future-created lane should resolve to the default plan"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)), "future-created elastic lanes must not be selected before their creation height" ); }
+            assertion_rows! { assert_eq!( evaluate_policy_plan_with_nexus_and_world_at(&nexus, &tx, state.view().world(), 0,) .expect("heightless Nexus/world route should resolve to the default plan"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)), "heightless Nexus/world routing must not shard over autoscale lanes" ); }
             let active_plan = evaluate_policy_plan_with_nexus_and_world_at_block_height(
                 &nexus,
                 &tx,
@@ -8654,10 +8563,7 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_active_elastic,
-            "fixture should find a transaction assigned to the active elastic lane"
-        );
+        assertion_rows! { assert!( saw_active_elastic, "fixture should find a transaction assigned to the active elastic lane" ); }
     }
 
     #[test]
@@ -8699,33 +8605,10 @@ mod tests {
             )],
         );
         let expected = RoutingDecision::new(LaneId::new(9), DataSpaceId::UNIVERSAL);
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("state-free routing should be deterministic"),
-            None,
-            "state-free no-target routing must defer possible autoscale sharding to live state"
-        );
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("catalog-only route should resolve to the high default anchor"),
-            expected,
-            "catalog-only default routing must stay pinned to the configured default anchor"
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("default route should resolve with live Nexus state"),
-            expected,
-            "runtime high-side default route must fail closed instead of sharding onto elastic lanes"
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_state(&tx, &state)
-                .expect("default route plan should resolve with live Nexus state"),
-            RoutingPlan::single(expected)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("state-free routing should be deterministic"), None, "state-free no-target routing must defer possible autoscale sharding to live state" ); }
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("catalog-only route should resolve to the high default anchor"), expected, "catalog-only default routing must stay pinned to the configured default anchor" ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("default route should resolve with live Nexus state"), expected, "runtime high-side default route must fail closed instead of sharding onto elastic lanes" ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("default route plan should resolve with live Nexus state"), RoutingPlan::single(expected) ); }
     }
 
     #[test]
@@ -8771,54 +8654,23 @@ mod tests {
                     &format!("unmatchedruledefault{idx}"),
                 )],
             );
-            assert_eq!(
-                router
-                    .try_route_without_state(&tx)
-                    .expect("state-free routing should be deterministic"),
-                None,
-                "unmatched rules must not make no-target default routing catalog-only"
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_without_state(&tx)
-                    .expect("state-free plan routing should be deterministic"),
-                None,
-                "unmatched rules must not make no-target default plans catalog-only"
-            );
-            assert_eq!(
-                evaluate_policy_with_catalog(
-                    &policy,
-                    router.lane_catalog.as_ref(),
-                    router.dataspace_catalog.as_ref(),
-                    &tx,
-                )
-                .expect("catalog-only default route should resolve"),
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                "catalog-only routing remains pinned to the base default lane"
-            );
+            assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("state-free routing should be deterministic"), None, "unmatched rules must not make no-target default routing catalog-only" ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_without_state(&tx) .expect("state-free plan routing should be deterministic"), None, "unmatched rules must not make no-target default plans catalog-only" ); }
+            assertion_rows! { assert_eq!( evaluate_policy_with_catalog( &policy, router.lane_catalog.as_ref(), router.dataspace_catalog.as_ref(), &tx, ) .expect("catalog-only default route should resolve"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "catalog-only routing remains pinned to the base default lane" ); }
 
             let with_state = router
                 .try_route_with_state(&tx, &state)
                 .expect("default route should resolve with live Nexus state");
             assert_eq!(with_state.dataspace_id, DataSpaceId::UNIVERSAL);
             assert_eq!(router.route_with_state(&tx, &state), with_state);
-            assert_eq!(
-                router
-                    .try_route_plan_with_state(&tx, &state)
-                    .expect("default route plan should resolve with live Nexus state"),
-                RoutingPlan::single(with_state)
-            );
+            assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("default route plan should resolve with live Nexus state"), RoutingPlan::single(with_state) ); }
             lanes_seen.insert(with_state.lane_id);
             if lanes_seen.len() == 2 {
                 break;
             }
         }
 
-        assert_eq!(
-            lanes_seen,
-            BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]),
-            "live default-route sharding must use the elastic lane even when unrelated rules exist"
-        );
+        assertion_rows! { assert_eq!( lanes_seen, BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]), "live default-route sharding must use the elastic lane even when unrelated rules exist" ); }
     }
 
     #[test]
@@ -8856,12 +8708,7 @@ mod tests {
             assert_eq!(router.route_with_view(&tx, &state.view()), with_view);
             assert_eq!(router.route_with_state(&tx, &state), with_view);
             assert_ne!(with_view.lane_id, LaneId::new(8));
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("default route plan should resolve with live catalog"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("default route plan should resolve with live catalog"), RoutingPlan::single(with_view) ); }
             lanes_seen.insert(with_view.lane_id);
             if lanes_seen.len() == 2 {
                 break;
@@ -8933,25 +8780,10 @@ mod tests {
                     .unwrap_or_else(|err| {
                         panic!("{}: default route should resolve: {err}", case.name)
                     });
-                assert_eq!(
-                    with_view,
-                    RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    "{} corruption must keep default traffic on the base lane until repaired",
-                    case.name
-                );
+                assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "{} corruption must keep default traffic on the base lane until repaired", case.name ); }
                 assert_eq!(router.route_with_view(&tx, &state.view()), with_view);
                 assert_eq!(router.route_with_state(&tx, &state), with_view);
-                assert_eq!(
-                    router
-                        .try_route_plan_with_view(&tx, &state.view())
-                        .unwrap_or_else(|err| panic!(
-                            "{}: default route plan should resolve: {err}",
-                            case.name
-                        )),
-                    RoutingPlan::single(with_view),
-                    "{} corruption must not keep sharding route plans over elastic lanes",
-                    case.name
-                );
+                assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .unwrap_or_else(|err| panic!( "{}: default route plan should resolve: {err}", case.name )), RoutingPlan::single(with_view), "{} corruption must not keep sharding route plans over elastic lanes", case.name ); }
             }
         }
     }
@@ -8987,16 +8819,8 @@ mod tests {
                 .expect("default route should resolve with live catalog");
             assert_eq!(router.route_with_view(&tx, &state.view()), with_view);
             assert_eq!(router.route_with_state(&tx, &state), with_view);
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("default route plan should resolve with live catalog"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("default route plan should resolve with live catalog"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9030,16 +8854,8 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("default route should resolve when nexus is disabled");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("default route plan should resolve when nexus is disabled"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("default route plan should resolve when nexus is disabled"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9076,16 +8892,8 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("corrupt default route should still resolve to the default lane");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::new(1), DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("corrupt default route plan should still resolve"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::new(1), DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("corrupt default route plan should still resolve"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9123,16 +8931,8 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("default route should resolve when autoscale bounds are invalid");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_view(&tx, &state.view())
-                    .expect("default route plan should resolve when autoscale bounds are invalid"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("default route plan should resolve when autoscale bounds are invalid"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9165,16 +8965,8 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("default route should resolve when autoscale bounds are inverted");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_state(&tx, &state)
-                    .expect("default route plan should resolve when autoscale bounds are inverted"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("default route plan should resolve when autoscale bounds are inverted"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9207,17 +8999,8 @@ mod tests {
             let with_view = router
                 .try_route_with_view(&tx, &state.view())
                 .expect("default route should resolve when autoscale range is empty");
-            assert_eq!(
-                with_view,
-                RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                "empty autoscale elastic ranges must fail closed to the default lane"
-            );
-            assert_eq!(
-                router
-                    .try_route_plan_with_state(&tx, &state)
-                    .expect("default route plan should resolve when autoscale range is empty"),
-                RoutingPlan::single(with_view)
-            );
+            assertion_rows! { assert_eq!( with_view, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "empty autoscale elastic ranges must fail closed to the default lane" ); }
+            assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("default route plan should resolve when autoscale range is empty"), RoutingPlan::single(with_view) ); }
         }
     }
 
@@ -9243,34 +9026,11 @@ mod tests {
             vec![role_registration_instruction(&alice_id, "autoscaledefault")],
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_plan(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.route_with_view(&tx, &state.view()),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            "non-fallible live routing must not return the autoscale-owned default lane"
-        );
-        assert_eq!(
-            router.route_with_state(&tx, &state),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            "state-backed non-fallible routing must fail closed to a canonical base route"
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_plan(&tx), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.route_with_view(&tx, &state.view()), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "non-fallible live routing must not return the autoscale-owned default lane" ); }
+        assertion_rows! { assert_eq!( router.route_with_state(&tx, &state), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "state-backed non-fallible routing must fail closed to a canonical base route" ); }
         assert_eq!(router.try_route_without_state(&tx), Ok(None));
     }
 
@@ -9302,18 +9062,8 @@ mod tests {
             )],
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_plan(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            })
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_plan(&tx), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }) ); }
     }
 
     #[test]
@@ -9355,18 +9105,8 @@ mod tests {
                     &format!("manualroute{idx}"),
                 )],
             );
-            assert_eq!(
-                router
-                    .try_route_with_view(&tx, &state.view())
-                    .expect("explicit rule route should resolve"),
-                RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL)
-            );
-            assert_eq!(
-                router
-                    .route_without_state(&tx)
-                    .expect("explicit rule route should not need state"),
-                RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL)
-            );
+            assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("explicit rule route should resolve"), RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL) ); }
+            assertion_rows! { assert_eq!( router .route_without_state(&tx) .expect("explicit rule route should not need state"), RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL) ); }
         }
     }
 
@@ -9400,40 +9140,12 @@ mod tests {
             vec![role_registration_instruction(&alice_id, "autoscalerule")],
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_plan(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.route_with_view(&tx, &state.view()),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            "non-fallible live routing must not return the autoscale-owned rule lane"
-        );
-        assert_eq!(
-            router.route_with_state(&tx, &state),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            "state-backed non-fallible routing must fail closed to a canonical base route"
-        );
-        assert_eq!(
-            router.try_route_without_state(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_plan(&tx), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.route_with_view(&tx, &state.view()), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "non-fallible live routing must not return the autoscale-owned rule lane" ); }
+        assertion_rows! { assert_eq!( router.route_with_state(&tx, &state), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "state-backed non-fallible routing must fail closed to a canonical base route" ); }
+        assertion_rows! { assert_eq!( router.try_route_without_state(&tx), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
     }
 
     #[test]
@@ -9472,18 +9184,8 @@ mod tests {
             )],
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
-        assert_eq!(
-            router.try_route_without_state(&tx),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            })
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
+        assertion_rows! { assert_eq!( router.try_route_without_state(&tx), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }) ); }
     }
 
     #[test]
@@ -9519,23 +9221,7 @@ mod tests {
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (LaneId::new(5), DataSpaceId::new(7)),
         ]);
-        assert_eq!(
-            resolve_policy_routing_decision(
-                &policy,
-                Some(&policy.rules[0]),
-                Some(DataSpaceId::UNIVERSAL),
-                false,
-                &lane_catalog,
-                &dataspace_catalog,
-                None,
-                None,
-            ),
-            Err(RoutingResolveError::LaneDataspaceMismatch {
-                lane_id: LaneId::new(5),
-                lane_dataspace_id: DataSpaceId::new(7),
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            })
-        );
+        assertion_rows! { assert_eq!( resolve_policy_routing_decision( &policy, Some(&policy.rules[0]), Some(DataSpaceId::UNIVERSAL), false, &lane_catalog, &dataspace_catalog, None, None, ), Err(RoutingResolveError::LaneDataspaceMismatch { lane_id: LaneId::new(5), lane_dataspace_id: DataSpaceId::new(7), dataspace_id: DataSpaceId::UNIVERSAL, }) ); }
     }
 
     #[test]
@@ -9585,10 +9271,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router.try_route(&tx).expect("settlement route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx).expect("settlement route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -9642,10 +9325,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router.try_route(&tx).expect("settlement route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx).expect("settlement route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -9699,10 +9379,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router.try_route(&tx).expect("settlement route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx).expect("settlement route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -9758,18 +9435,12 @@ mod tests {
         );
 
         let decision = router.route_with_view(&tx, &state.view());
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
 
         let helper_err =
             evaluate_policy_with_catalog(router.policy.as_ref(), &lane_catalog, &catalog, &tx)
                 .expect_err("mismatched lane/dataspace must be rejected");
-        assert!(matches!(
-            helper_err,
-            RoutingResolveError::LaneDataspaceMismatch { .. }
-        ));
+        assertion_rows! { assert!(matches!( helper_err, RoutingResolveError::LaneDataspaceMismatch { .. } )); }
     }
 
     #[test]
@@ -9817,18 +9488,12 @@ mod tests {
         );
 
         let decision = router.route_with_view(&tx, &state.view());
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
 
         let helper_err =
             evaluate_policy_with_catalog(router.policy.as_ref(), &lane_catalog, &catalog, &tx)
                 .expect_err("unknown lane must be rejected");
-        assert!(matches!(
-            helper_err,
-            RoutingResolveError::UnknownLane { .. }
-        ));
+        assertion_rows! { assert!(matches!( helper_err, RoutingResolveError::UnknownLane { .. } )); }
     }
 
     #[test]
@@ -9884,18 +9549,12 @@ mod tests {
         );
 
         let decision = router.route_with_view(&tx, &state.view());
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
 
         let helper_err =
             evaluate_policy_with_catalog(router.policy.as_ref(), &lane_catalog, &catalog, &tx)
                 .expect_err("missing default lane must be rejected");
-        assert!(matches!(
-            helper_err,
-            RoutingResolveError::UnknownLane { .. }
-        ));
+        assertion_rows! { assert!(matches!( helper_err, RoutingResolveError::UnknownLane { .. } )); }
     }
 
     #[test]
@@ -9943,10 +9602,7 @@ mod tests {
         let helper_err =
             evaluate_policy_with_catalog(router.policy.as_ref(), &lane_catalog, &catalog, &tx)
                 .expect_err("missing default dataspace must be rejected");
-        assert!(matches!(
-            helper_err,
-            RoutingResolveError::UnknownDataspace { .. }
-        ));
+        assertion_rows! { assert!(matches!( helper_err, RoutingResolveError::UnknownDataspace { .. } )); }
     }
 
     #[test]
@@ -9957,10 +9613,7 @@ mod tests {
         let catalog = dataspace_catalog(&[]);
         let decision = RoutingDecision::new(LaneId::SINGLE, dynamic_dataspace);
 
-        assert_eq!(
-            resolve_routing_decision(decision, &lane_catalog, &catalog),
-            Ok(decision)
-        );
+        assertion_rows! { assert_eq!( resolve_routing_decision(decision, &lane_catalog, &catalog), Ok(decision) ); }
     }
 
     #[test]
@@ -9976,11 +9629,7 @@ mod tests {
         )
         .expect_err("non-default universal lanes must not accept unknown dataspaces");
 
-        assert!(matches!(
-            err,
-            RoutingResolveError::UnknownDataspace { dataspace_id }
-                if dataspace_id == dynamic_dataspace
-        ));
+        assertion_rows! { assert!(matches!( err, RoutingResolveError::UnknownDataspace { dataspace_id } if dataspace_id == dynamic_dataspace )); }
     }
 
     #[test]
@@ -9996,11 +9645,7 @@ mod tests {
         )
         .expect_err("dataspace-scoped lanes must not accept unknown dataspaces");
 
-        assert!(matches!(
-            err,
-            RoutingResolveError::UnknownDataspace { dataspace_id }
-                if dataspace_id == dynamic_dataspace
-        ));
+        assertion_rows! { assert!(matches!( err, RoutingResolveError::UnknownDataspace { dataspace_id } if dataspace_id == dynamic_dataspace )); }
     }
 
     #[test]
@@ -10021,11 +9666,7 @@ mod tests {
         )
         .expect_err("reserved universal dataspace still needs a catalog entry");
 
-        assert!(matches!(
-            err,
-            RoutingResolveError::UnknownDataspace { dataspace_id }
-                if dataspace_id == DataSpaceId::UNIVERSAL
-        ));
+        assertion_rows! { assert!(matches!( err, RoutingResolveError::UnknownDataspace { dataspace_id } if dataspace_id == DataSpaceId::UNIVERSAL )); }
     }
 
     #[test]
@@ -10036,18 +9677,9 @@ mod tests {
         let view = world.view();
         let expected = crate::sns::dataspace_id_for_sns_alias("alpha").expect("dynamic id");
 
-        assert_eq!(
-            dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(0)),
-            Some(expected)
-        );
-        assert_eq!(
-            dataspace_alias_target_with_world("missing", Some(&catalog), &view, Some(0)),
-            None
-        );
-        assert_eq!(
-            dataspace_alias_target_with_world("alpha", Some(&catalog), &view, None),
-            None
-        );
+        assertion_rows! { assert_eq!( dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(0)), Some(expected) ); }
+        assertion_rows! { assert_eq!( dataspace_alias_target_with_world("missing", Some(&catalog), &view, Some(0)), None ); }
+        assertion_rows! { assert_eq!( dataspace_alias_target_with_world("alpha", Some(&catalog), &view, None), None ); }
     }
 
     #[test]
@@ -10058,14 +9690,8 @@ mod tests {
         let view = world.view();
         let expected = crate::sns::dataspace_id_for_sns_alias("alpha").expect("dynamic id");
 
-        assert_eq!(
-            dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(9)),
-            Some(expected)
-        );
-        assert_eq!(
-            dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(10)),
-            None
-        );
+        assertion_rows! { assert_eq!( dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(9)), Some(expected) ); }
+        assertion_rows! { assert_eq!( dataspace_alias_target_with_world("alpha", Some(&catalog), &view, Some(10)), None ); }
     }
 
     #[test]
@@ -10090,11 +9716,7 @@ mod tests {
         let world = crate::state::World::default();
         let view = world.view();
 
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(&policy, &lane_catalog, &catalog, &tx, &view)
-                .expect("static alias should resolve without a ledger time"),
-            RoutingDecision::new(LaneId::SINGLE, static_dataspace)
-        );
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world(&policy, &lane_catalog, &catalog, &tx, &view) .expect("static alias should resolve without a ledger time"), RoutingDecision::new(LaneId::SINGLE, static_dataspace) ); }
     }
 
     #[test]
@@ -10119,35 +9741,9 @@ mod tests {
         let view = world.view();
         let expected = crate::sns::dataspace_id_for_sns_alias("alpha").expect("dynamic id");
 
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world_at(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                &view,
-                9,
-            )
-            .expect("active dynamic route should resolve"),
-            RoutingDecision::new(LaneId::SINGLE, expected)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world_at(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                &view,
-                10,
-            )
-            .expect("inactive dynamic route should fall back to default"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(&policy, &lane_catalog, &catalog, &tx, &view)
-                .expect("no-time world route should fall back to static catalog only"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world_at( &policy, &lane_catalog, &catalog, &tx, &view, 9, ) .expect("active dynamic route should resolve"), RoutingDecision::new(LaneId::SINGLE, expected) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world_at( &policy, &lane_catalog, &catalog, &tx, &view, 10, ) .expect("inactive dynamic route should fall back to default"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world(&policy, &lane_catalog, &catalog, &tx, &view) .expect("no-time world route should fall back to static catalog only"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10172,41 +9768,9 @@ mod tests {
         let view = world.view();
         let expected = crate::sns::dataspace_id_for_sns_alias("alpha").expect("dynamic id");
 
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world_at(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                &view,
-                9,
-            )
-            .expect("active dynamic plan should resolve"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, expected))
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world_at(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                &view,
-                10,
-            )
-            .expect("inactive dynamic plan should fall back to default"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL))
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                &view
-            )
-            .expect("no-time world plan should fall back to static catalog only"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL))
-        );
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world_at( &policy, &lane_catalog, &catalog, &tx, &view, 9, ) .expect("active dynamic plan should resolve"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, expected)) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world_at( &policy, &lane_catalog, &catalog, &tx, &view, 10, ) .expect("inactive dynamic plan should fall back to default"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, &lane_catalog, &catalog, &tx, &view ) .expect("no-time world plan should fall back to static catalog only"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)) ); }
     }
 
     #[test]
@@ -10326,12 +9890,7 @@ mod tests {
             iroha_data_model::transaction::Executable::ContractCall(invocation),
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("contract call route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("contract call route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -10359,12 +9918,7 @@ mod tests {
             )))]),
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("proved overlay domain route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("proved overlay domain route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -10398,12 +9952,7 @@ mod tests {
             ]),
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("mixed proved overlay domain targets should route to AMX coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("mixed proved overlay domain targets should route to AMX coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10436,12 +9985,7 @@ mod tests {
             ))]),
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("proved overlay dataspace permission route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("proved overlay dataspace permission route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -10485,12 +10029,7 @@ mod tests {
             ]),
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("mixed proved overlay permissions should route to AMX coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("mixed proved overlay permissions should route to AMX coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10540,29 +10079,9 @@ mod tests {
         bind_asset_definition_alias(&mut state, &asset_definition, "pkr#paynet");
         let state_view = state.view();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved overlay mint needs state for stored alias"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("proved overlay mint route must resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                router.policy.as_ref(),
-                router.lane_catalog.as_ref(),
-                router.dataspace_catalog.as_ref(),
-                &tx,
-                state_view.world(),
-            )
-            .expect("proved overlay mint route must resolve with world"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved overlay mint needs state for stored alias"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("proved overlay mint route must resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( router.policy.as_ref(), router.lane_catalog.as_ref(), router.dataspace_catalog.as_ref(), &tx, state_view.world(), ) .expect("proved overlay mint route must resolve with world"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10615,29 +10134,9 @@ mod tests {
         bind_asset_definition_alias(&mut state, &asset_definition, "pkr#paynet");
         let state_view = state.view();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved overlay permission needs state for stored alias"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("proved overlay permission route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                router.policy.as_ref(),
-                router.lane_catalog.as_ref(),
-                router.dataspace_catalog.as_ref(),
-                &tx,
-                state_view.world(),
-            )
-            .expect("proved overlay permission route must resolve with world"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved overlay permission needs state for stored alias"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("proved overlay permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( router.policy.as_ref(), router.lane_catalog.as_ref(), router.dataspace_catalog.as_ref(), &tx, state_view.world(), ) .expect("proved overlay permission route must resolve with world"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -10693,23 +10192,8 @@ mod tests {
         bind_asset_definition_alias(&mut state, &asset_definition, "pkr#paynet");
         let state_view = state.view();
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("state-resolved proved overlay targets should route to AMX coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                router.policy.as_ref(),
-                router.lane_catalog.as_ref(),
-                router.dataspace_catalog.as_ref(),
-                &tx,
-                state_view.world(),
-            )
-            .expect("state-resolved world overlay targets should route to AMX coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("state-resolved proved overlay targets should route to AMX coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( router.policy.as_ref(), router.lane_catalog.as_ref(), router.dataspace_catalog.as_ref(), &tx, state_view.world(), ) .expect("state-resolved world overlay targets should route to AMX coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10752,18 +10236,8 @@ mod tests {
             ))]),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved DVP route should be state-free"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("proved DVP route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved DVP route should be state-free"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("proved DVP route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -10807,18 +10281,8 @@ mod tests {
             ))]),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved cross-dataspace PVP route should be state-free"),
-            Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL))
-        );
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("proved cross-dataspace PVP route must resolve"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved cross-dataspace PVP route should be state-free"), Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)) ); }
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("proved cross-dataspace PVP route must resolve"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10892,29 +10356,9 @@ mod tests {
         bind_asset_definition_alias(&mut state, &payment_definition, "cash#paynet");
         let state_view = state.view();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved opaque DVP needs state for stored aliases"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("proved opaque DVP route must resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                router.policy.as_ref(),
-                router.lane_catalog.as_ref(),
-                router.dataspace_catalog.as_ref(),
-                &tx,
-                state_view.world(),
-            )
-            .expect("proved opaque DVP route must resolve with world"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved opaque DVP needs state for stored aliases"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("proved opaque DVP route must resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( router.policy.as_ref(), router.lane_catalog.as_ref(), router.dataspace_catalog.as_ref(), &tx, state_view.world(), ) .expect("proved opaque DVP route must resolve with world"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -10965,18 +10409,8 @@ mod tests {
             ))]),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("proved account permission route should be state-free"),
-            Some(RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)))
-        );
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("proved account permission route must resolve"),
-            RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("proved account permission route should be state-free"), Some(RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))) ); }
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("proved account permission route must resolve"), RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)) ); }
     }
 
     #[test]
@@ -11013,12 +10447,7 @@ mod tests {
             vec![InstructionBox::from(instruction)],
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("contract activation route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("contract activation route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -11059,12 +10488,7 @@ mod tests {
             vec![InstructionBox::from(instruction)],
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("atomic contract deployment route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("atomic contract deployment route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -11124,23 +10548,8 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("contract deploy should not collapse to a single mismatched route");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::new(2), zk_dataspace)
-        );
-        assert_eq!(
-            plan.participants,
-            vec![
-                RouteLeg::new(
-                    RoutingDecision::new(LaneId::new(2), zk_dataspace),
-                    RouteLegRole::Participant,
-                ),
-                RouteLeg::new(
-                    RoutingDecision::new(LaneId::new(3), contract_dataspace),
-                    RouteLegRole::Participant,
-                ),
-            ]
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::new(2), zk_dataspace) ); }
+        assertion_rows! { assert_eq!( plan.participants, vec![ RouteLeg::new( RoutingDecision::new(LaneId::new(2), zk_dataspace), RouteLegRole::Participant, ), RouteLeg::new( RoutingDecision::new(LaneId::new(3), contract_dataspace), RouteLegRole::Participant, ), ] ); }
     }
 
     #[test]
@@ -11198,17 +10607,8 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("universal contract deploy should not collapse to a mismatched single route");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            plan.participants,
-            vec![RouteLeg::new(
-                RoutingDecision::new(LaneId::new(3), is_dataspace),
-                RouteLegRole::Participant,
-            )]
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( plan.participants, vec![RouteLeg::new( RoutingDecision::new(LaneId::new(3), is_dataspace), RouteLegRole::Participant, )] ); }
     }
 
     #[test]
@@ -11252,17 +10652,8 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("Musubi alias registration must use Native AMX");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            plan.participants,
-            vec![RouteLeg::new(
-                RoutingDecision::new(lane_id, dataspace_id),
-                RouteLegRole::Participant,
-            )]
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( plan.participants, vec![RouteLeg::new( RoutingDecision::new(lane_id, dataspace_id), RouteLegRole::Participant, )] ); }
     }
 
     #[test]
@@ -11347,17 +10738,8 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("Musubi publication must use Native AMX");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            plan.participants,
-            vec![RouteLeg::new(
-                RoutingDecision::new(lane_id, dataspace_id),
-                RouteLegRole::Participant,
-            )]
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( plan.participants, vec![RouteLeg::new( RoutingDecision::new(lane_id, dataspace_id), RouteLegRole::Participant, )] ); }
     }
 
     #[test]
@@ -11394,18 +10776,8 @@ mod tests {
         let state = state_with_account_scope_entries(&[(alice_id, scope_entry)], catalog);
         state.nexus.write().lane_catalog = router.lane_catalog.as_ref().clone();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("untargeted authority transaction should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("authority single-scope route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("untargeted authority transaction should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("authority single-scope route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -11438,12 +10810,7 @@ mod tests {
         state.world.accounts.insert(account_id, account);
         install_router_nexus(&state, &router);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("universal-only account should use configured default lane"),
-            RoutingDecision::new(default_lane, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("universal-only account should use configured default lane"), RoutingDecision::new(default_lane, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -11656,10 +11023,7 @@ mod tests {
             )))],
         );
 
-        assert_eq!(
-            router.try_route(&tx).expect("domain route must resolve"),
-            RoutingDecision::new(LaneId::new(2), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx).expect("domain route must resolve"), RoutingDecision::new(LaneId::new(2), dataspace_id) ); }
     }
 
     #[test]
@@ -11711,19 +11075,9 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset transfer should defer to state"),
-            None
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset transfer should defer to state"), None ); }
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("asset transfer route must resolve from stored ownership"),
-            RoutingDecision::new(LaneId::new(2), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("asset transfer route must resolve from stored ownership"), RoutingDecision::new(LaneId::new(2), dataspace_id) ); }
     }
 
     #[test]
@@ -11777,19 +11131,9 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset transfer should defer to state"),
-            None
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset transfer should defer to state"), None ); }
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque asset transfer route must resolve with state"),
-            RoutingDecision::new(LaneId::new(2), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque asset transfer route must resolve with state"), RoutingDecision::new(LaneId::new(2), dataspace_id) ); }
     }
 
     #[test]
@@ -11860,12 +11204,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque asset transfer route must resolve with alias"),
-            RoutingDecision::new(LaneId::new(2), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque asset transfer route must resolve with alias"), RoutingDecision::new(LaneId::new(2), dataspace_id) ); }
     }
 
     #[test]
@@ -11934,23 +11273,10 @@ mod tests {
 
         let state_view = state.view();
         for account_id in [&sender_id, &receiver_id] {
-            assert_eq!(
-                state_view
-                    .world()
-                    .account_scope_hierarchy(account_id)
-                    .expect("account hierarchy")
-                    .into_keys()
-                    .collect::<Vec<_>>(),
-                vec![DataSpaceId::UNIVERSAL, dataspace_id]
-            );
+            assertion_rows! { assert_eq!( state_view .world() .account_scope_hierarchy(account_id) .expect("account hierarchy") .into_keys() .collect::<Vec<_>>(), vec![DataSpaceId::UNIVERSAL, dataspace_id] ); }
         }
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("dataspace-restricted transfer must route to the asset dataspace"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("dataspace-restricted transfer must route to the asset dataspace"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -12001,12 +11327,7 @@ mod tests {
             vec![InstructionBox::from(Register::asset_definition(definition))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("declared alias route should not need state"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("declared alias route should not need state"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
     }
 
     #[test]
@@ -12051,12 +11372,7 @@ mod tests {
             vec![InstructionBox::from(Register::asset_definition(definition))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque global definition without alias should route from policy"),
-            Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque global definition without alias should route from policy"), Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)) ); }
     }
 
     #[test]
@@ -12101,12 +11417,7 @@ mod tests {
             vec![InstructionBox::from(Register::asset_definition(definition))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("universal alias route should not need state"),
-            Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("universal alias route should not need state"), Some(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)) ); }
     }
 
     #[test]
@@ -12156,18 +11467,8 @@ mod tests {
         );
         let state = state_with_asset_definitions(Vec::new(), dataspace_catalog, lane_catalog);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque restricted definition should defer before fallback"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque restricted definition without home should fall back to default"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque restricted definition should defer before fallback"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque restricted definition without home should fall back to default"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12208,10 +11509,7 @@ mod tests {
             .try_route_without_state(&tx)
             .expect_err("alias home without lane should fail");
 
-        assert_eq!(
-            err,
-            RoutingResolveError::NoLaneForDataspace { dataspace_id }
-        );
+        assertion_rows! { assert_eq!( err, RoutingResolveError::NoLaneForDataspace { dataspace_id } ); }
     }
 
     #[test]
@@ -12285,10 +11583,7 @@ mod tests {
             .try_route(&tx)
             .expect("mixed declared aliases should route to AMX coordinator");
 
-        assert_eq!(
-            route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12355,18 +11650,8 @@ mod tests {
         );
         scope_account_to_dataspace(&mut state, &sender_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("stored alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias route must resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("stored alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias route must resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12430,18 +11715,8 @@ mod tests {
                 bound_at_ms: 0,
             },
         );
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("asset-definition permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias permission route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("asset-definition permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -12506,18 +11781,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("asset-definition permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias permission revoke route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("asset-definition permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias permission revoke route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -12579,18 +11844,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("mint alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias mint route must resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("mint alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias mint route must resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12653,18 +11908,8 @@ mod tests {
         );
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("mint alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("global asset mint route must ignore destination account scope"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("mint alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("global asset mint route must ignore destination account scope"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12714,18 +11959,8 @@ mod tests {
         bind_asset_definition_alias(&mut state, &asset_definition, "pkr#paynet");
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("burn alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("global asset burn route must ignore holder account scope"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("burn alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("global asset burn route must ignore holder account scope"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12775,12 +12010,7 @@ mod tests {
         );
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("projected private home must not override a global asset mint route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("projected private home must not override a global asset mint route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12830,12 +12060,7 @@ mod tests {
         );
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("projected private home must not override a global asset burn route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("projected private home must not override a global asset burn route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12887,12 +12112,7 @@ mod tests {
         );
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("projected private home must not override a global asset transfer route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("projected private home must not override a global asset transfer route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -12946,18 +12166,8 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("explicit scoped mint without state should defer for definition policy"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("explicit scoped mint must route to the asset balance bucket"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("explicit scoped mint without state should defer for definition policy"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("explicit scoped mint must route to the asset balance bucket"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -13013,18 +12223,8 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router.try_route_without_state(&tx).expect(
-                "explicit scoped transfer without state should defer for definition policy"
-            ),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("explicit transfer source scope must route to the asset balance bucket"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router.try_route_without_state(&tx).expect( "explicit scoped transfer without state should defer for definition policy" ), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("explicit transfer source scope must route to the asset balance bucket"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -13078,18 +12278,8 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router.try_route_without_state(&tx).expect(
-                "explicit global asset mint without state should defer for definition policy"
-            ),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "explicit scope must not override a global definition's authoritative route"
-            ),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router.try_route_without_state(&tx).expect( "explicit global asset mint without state should defer for definition policy" ), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "explicit scope must not override a global definition's authoritative route" ), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -13142,12 +12332,7 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("explicit burn scope must not override global asset route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("explicit burn scope must not override global asset route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -13202,12 +12387,7 @@ mod tests {
             lane_catalog,
         );
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("explicit transfer source scope must not override global asset route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("explicit transfer source scope must not override global asset route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -13251,20 +12431,8 @@ mod tests {
 
         let instruction = InstructionBox::from(RegisterZkAsset::new(asset_definition, None, None));
         let tx = sample_transaction(&alice_id, alice_keypair.private_key(), vec![instruction]);
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("ZK asset route should defer to state"),
-            None,
-            "registration should not route without the asset policy"
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("global ZK asset route must resolve"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-            "registration should route to universal"
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("ZK asset route should defer to state"), None, "registration should not route without the asset policy" ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("global ZK asset route must resolve"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL), "registration should route to universal" ); }
     }
 
     #[test]
@@ -13311,14 +12479,7 @@ mod tests {
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
         let view = state.view();
-        assert_eq!(
-            native_amx_participant_dataspaces_with_world(
-                &tx,
-                &view.nexus().dataspace_catalog,
-                view.world()
-            ),
-            Vec::<DataSpaceId>::new()
-        );
+        assertion_rows! { assert_eq!( native_amx_participant_dataspaces_with_world( &tx, &view.nexus().dataspace_catalog, view.world() ), Vec::<DataSpaceId>::new() ); }
     }
 
     #[test]
@@ -13364,14 +12525,7 @@ mod tests {
         scope_account_to_dataspace(&mut state, &alice_id, dataspace_id);
 
         let view = state.view();
-        assert_eq!(
-            native_amx_participant_dataspaces_with_world(
-                &tx,
-                &view.nexus().dataspace_catalog,
-                view.world()
-            ),
-            vec![dataspace_id]
-        );
+        assertion_rows! { assert_eq!( native_amx_participant_dataspaces_with_world( &tx, &view.nexus().dataspace_catalog, view.world() ), vec![dataspace_id] ); }
     }
 
     fn fx_corridor_fixture(
@@ -13581,20 +12735,8 @@ mod tests {
         let world = crate::state::World::default();
         {
             let view = world.view();
-            assert!(rule_matches_with_world(
-                &router.policy.rules[0],
-                &tx,
-                &router.dataspace_catalog,
-                &view,
-                Some(0),
-            ));
-            assert!(rule_matches_with_world(
-                &router.policy.rules[1],
-                &tx,
-                &router.dataspace_catalog,
-                &view,
-                Some(0),
-            ));
+            assertion_rows! { assert!(rule_matches_with_world( &router.policy.rules[0], &tx, &router.dataspace_catalog, &view, Some(0), )); }
+            assertion_rows! { assert!(rule_matches_with_world( &router.policy.rules[1], &tx, &router.dataspace_catalog, &view, Some(0), )); }
         }
         let expected = expected_fx_plan(
             source_lane,
@@ -13794,13 +12936,7 @@ mod tests {
 
         assert_eq!(queued_plan, Ok(expected.clone()));
         assert_eq!(block_plan, Ok(expected));
-        assert!(
-            !queued_plan
-                .expect("queued plan should resolve")
-                .legs()
-                .iter()
-                .any(|leg| leg.route.dataspace_id == expired_dataspace)
-        );
+        assertion_rows! { assert!( !queued_plan .expect("queued plan should resolve") .legs() .iter() .any(|leg| leg.route.dataspace_id == expired_dataspace) ); }
     }
 
     #[test]
@@ -13987,22 +13123,8 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &view)
-                .expect("state-view FX deployment plan should resolve"),
-            expected
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_nexus_and_world_at(
-                view.nexus(),
-                &tx,
-                view.world(),
-                state_view_ledger_time_ms(&view),
-            )
-            .expect("block-time FX deployment plan should resolve"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &view) .expect("state-view FX deployment plan should resolve"), expected ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_nexus_and_world_at( view.nexus(), &tx, view.world(), state_view_ledger_time_ms(&view), ) .expect("block-time FX deployment plan should resolve"), expected ); }
     }
 
     #[test]
@@ -14247,48 +13369,13 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("FX route state requirement should be deterministic"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("legacy FX coordinator route should resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_without_state(&tx)
-                .expect("FX route state requirement should be deterministic"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_state(&tx, &state)
-                .expect("state-backed FX plan should resolve"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("FX route state requirement should be deterministic"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("legacy FX coordinator route should resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_without_state(&tx) .expect("FX route state requirement should be deterministic"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("state-backed FX plan should resolve"), expected ); }
         let view = state.view();
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &view)
-                .expect("state-view FX plan should resolve"),
-            expected
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &routing_policy,
-                &lane_catalog,
-                &dataspace_catalog,
-                &tx,
-                view.world(),
-            )
-            .expect("world-backed FX plan should resolve"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &view) .expect("state-view FX plan should resolve"), expected ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &routing_policy, &lane_catalog, &dataspace_catalog, &tx, view.world(), ) .expect("world-backed FX plan should resolve"), expected ); }
 
         let mut strict_metadata = Metadata::default();
         strict_metadata.insert(
@@ -14301,15 +13388,7 @@ mod tests {
             vec![settlement_instruction],
             strict_metadata,
         );
-        assert_eq!(
-            router.try_route_plan_with_state(&strict_tx, &state),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: source_dataspace,
-                    second_dataspace_id: destination_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route_plan_with_state(&strict_tx, &state), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: source_dataspace, second_dataspace_id: destination_dataspace, } ) ); }
     }
 
     #[test]
@@ -14371,18 +13450,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("burn alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias burn route must resolve with state"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("burn alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias burn route must resolve with state"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -14447,18 +13516,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("asset metadata permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias metadata permission route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("asset metadata permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias metadata permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14523,18 +13582,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("unregister permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias unregister permission route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("unregister permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias unregister permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14607,18 +13656,8 @@ mod tests {
                     bob_id.clone(),
                 ))],
             );
-            assert_eq!(
-                router
-                    .try_route_without_state(&tx)
-                    .expect("mint permission alias lookup should defer to state"),
-                None
-            );
-            assert_eq!(
-                router
-                    .try_route_with_view(&tx, &state.view())
-                    .expect("stored alias mint permission route must resolve with state"),
-                RoutingDecision::new(lane_id, dataspace_id)
-            );
+            assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("mint permission alias lookup should defer to state"), None ); }
+            assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias mint permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
         }
     }
 
@@ -14684,18 +13723,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("burn permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias burn permission route must resolve with state"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("burn permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias burn permission route must resolve with state"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14761,18 +13790,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("definition metadata permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias definition metadata permission route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("definition metadata permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias definition metadata permission route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14837,18 +13856,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("confidential-policy permission alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("exact confidential-policy permission route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("confidential-policy permission alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("exact confidential-policy permission route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14913,18 +13922,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("definition metadata revoke alias lookup should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("stored alias definition metadata revoke route must resolve"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("definition metadata revoke alias lookup should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("stored alias definition metadata revoke route must resolve"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -14986,12 +13985,7 @@ mod tests {
             .account_scope_directory
             .insert(sender_id.clone(), scope_entry);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("known global asset route must resolve"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("known global asset route must resolve"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15050,12 +14044,7 @@ mod tests {
             .account_scope_directory
             .insert(sender_id.clone(), scope_entry);
 
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("known opaque global mint must use state-aware routing"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("known opaque global mint must use state-aware routing"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15122,18 +14111,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("known opaque global mint should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("global mint must ignore the stored private home alias"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("known opaque global mint should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("global mint must ignore the stored private home alias"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15200,25 +14179,9 @@ mod tests {
             .account_scope_directory
             .insert(sender_id.clone(), scope_entry);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("known opaque global mint should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("global mint must not route to the authority account dataspace"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("global mint plan must keep the universal coordinator")
-                .coordinator_route(),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("known opaque global mint should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("global mint must not route to the authority account dataspace"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("global mint plan must keep the universal coordinator") .coordinator_route(), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15287,25 +14250,9 @@ mod tests {
             .account_scope_directory
             .insert(sender_id.clone(), scope_entry);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("known opaque global transfer should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("global transfer must not route to the authority account dataspace"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("global transfer plan must keep the universal coordinator")
-                .coordinator_route(),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("known opaque global transfer should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("global transfer must not route to the authority account dataspace"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("global transfer plan must keep the universal coordinator") .coordinator_route(), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15372,25 +14319,9 @@ mod tests {
             .account_scope_directory
             .insert(sender_id.clone(), scope_entry);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("known opaque global burn should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_state(&tx, &state)
-                .expect("global burn must not route to the authority account dataspace"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("global burn plan must keep the universal coordinator")
-                .coordinator_route(),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("known opaque global burn should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_state(&tx, &state) .expect("global burn must not route to the authority account dataspace"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("global burn plan must keep the universal coordinator") .coordinator_route(), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15459,12 +14390,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("legacy single-lane route must preserve dataspace target"),
-            RoutingDecision::new(LaneId::SINGLE, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("legacy single-lane route must preserve dataspace target"), RoutingDecision::new(LaneId::SINGLE, dataspace_id) ); }
     }
 
     #[test]
@@ -15515,18 +14441,8 @@ mod tests {
         );
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset transfer should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque asset transfer should fall back to sender account scope"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset transfer should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque asset transfer should fall back to sender account scope"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -15592,18 +14508,8 @@ mod tests {
         bindings.bind_account(dataspace_id, account_id);
         state.world.uaid_dataspaces.insert(uaid, bindings);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset transfer should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("ambiguous account scope should use the default route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset transfer should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("ambiguous account scope should use the default route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15672,16 +14578,8 @@ mod tests {
         bindings.bind_account(second_dataspace, account_id.clone());
         state.world.uaid_dataspaces.insert(uaid, bindings);
 
-        assert_eq!(
-            state.view().world().dataspace_for_account(&account_id),
-            Some(first_dataspace)
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("multi-dataspace account should use the default route"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( state.view().world().dataspace_for_account(&account_id), Some(first_dataspace) ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("multi-dataspace account should use the default route"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -15716,10 +14614,7 @@ mod tests {
             )))],
         );
 
-        assert_eq!(
-            router.try_route(&tx).expect("domain route must resolve"),
-            RoutingDecision::new(LaneId::new(3), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx).expect("domain route must resolve"), RoutingDecision::new(LaneId::new(3), dataspace_id) ); }
     }
 
     #[test]
@@ -15759,23 +14654,8 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("mixed domain writes should not collapse to a single route");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::new(2), first_dataspace)
-        );
-        assert_eq!(
-            plan.participants,
-            vec![
-                RouteLeg::new(
-                    RoutingDecision::new(LaneId::new(2), first_dataspace),
-                    RouteLegRole::Participant,
-                ),
-                RouteLeg::new(
-                    RoutingDecision::new(LaneId::new(3), second_dataspace),
-                    RouteLegRole::Participant,
-                ),
-            ]
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::new(2), first_dataspace) ); }
+        assertion_rows! { assert_eq!( plan.participants, vec![ RouteLeg::new( RoutingDecision::new(LaneId::new(2), first_dataspace), RouteLegRole::Participant, ), RouteLeg::new( RoutingDecision::new(LaneId::new(3), second_dataspace), RouteLegRole::Participant, ), ] ); }
     }
 
     #[test]
@@ -15816,27 +14696,12 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            router
-                .try_route_plan(&tx)
-                .expect("mixed batch must retain native and contract targets"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&tx) .expect("mixed batch must retain native and contract targets"), expected ); }
 
         let state = blank_state();
         install_router_nexus(&state, &router);
         let state_view = state.view();
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                &lane_catalog,
-                &catalog,
-                &tx,
-                state_view.world(),
-            )
-            .expect("world-backed mixed-batch routing must retain every target"),
-            expected
-        );
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, &lane_catalog, &catalog, &tx, state_view.world(), ) .expect("world-backed mixed-batch routing must retain every target"), expected ); }
 
         let mut metadata = Metadata::default();
         metadata.insert(
@@ -15849,15 +14714,7 @@ mod tests {
             executable,
             metadata,
         );
-        assert_eq!(
-            router.try_route_plan(&strict_tx),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: native_dataspace,
-                    second_dataspace_id: contract_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route_plan(&strict_tx), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: native_dataspace, second_dataspace_id: contract_dataspace, } ) ); }
     }
 
     #[test]
@@ -15904,12 +14761,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(
-            router
-                .try_route_plan(&tx)
-                .expect("cross-dataspace primary alias change must route through native AMX"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&tx) .expect("cross-dataspace primary alias change must route through native AMX"), expected_plan ); }
 
         let reversed = CompareAndSetPrimaryAccountAlias::new(
             authority_id.clone(),
@@ -15921,33 +14773,18 @@ mod tests {
             authority_keypair.private_key(),
             vec![InstructionBox::from(reversed)],
         );
-        assert_eq!(
-            router
-                .try_route_plan(&reversed_tx)
-                .expect("alias ordering must not change the native AMX route"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&reversed_tx) .expect("alias ordering must not change the native AMX route"), expected_plan ); }
 
         let state = blank_state();
         install_router_nexus(&state, &router);
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("world-aware routing must preserve both alias dataspaces"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("world-aware routing must preserve both alias dataspaces"), expected_plan ); }
 
         let proved_tx = sample_executable_transaction(
             &authority_id,
             authority_keypair.private_key(),
             sample_proved_executable(vec![InstructionBox::from(instruction)]),
         );
-        assert_eq!(
-            router
-                .try_route_plan(&proved_tx)
-                .expect("proved overlays must preserve both alias dataspaces"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&proved_tx) .expect("proved overlays must preserve both alias dataspaces"), expected_plan ); }
     }
 
     #[test]
@@ -15977,12 +14814,7 @@ mod tests {
             vec![InstructionBox::from(instruction)],
         );
 
-        assert_eq!(
-            router
-                .try_route_plan(&tx)
-                .expect("same-dataspace alias change must remain local"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::new(2), dataspace))
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&tx) .expect("same-dataspace alias change must remain local"), RoutingPlan::single(RoutingDecision::new(LaneId::new(2), dataspace)) ); }
 
         let empty = CompareAndSetPrimaryAccountAlias::new(authority_id.clone(), None, None);
         let empty_tx = sample_transaction(
@@ -15990,12 +14822,7 @@ mod tests {
             authority_keypair.private_key(),
             vec![InstructionBox::from(empty)],
         );
-        assert_eq!(
-            router
-                .try_route_plan(&empty_tx)
-                .expect("empty compare-and-set must keep account fallback routing"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL,))
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan(&empty_tx) .expect("empty compare-and-set must keep account fallback routing"), RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL,)) ); }
     }
 
     #[test]
@@ -16033,15 +14860,7 @@ mod tests {
             metadata,
         );
 
-        assert_eq!(
-            router.try_route_plan(&tx),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: first_dataspace,
-                    second_dataspace_id: second_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route_plan(&tx), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: first_dataspace, second_dataspace_id: second_dataspace, } ) ); }
     }
 
     #[test]
@@ -16089,13 +14908,7 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("mixed domain writes should build a native AMX plan");
         };
-        assert_eq!(
-            plan.participants
-                .iter()
-                .map(|leg| leg.route.dataspace_id)
-                .collect::<Vec<_>>(),
-            vec![first_dataspace, second_dataspace]
-        );
+        assertion_rows! { assert_eq!( plan.participants .iter() .map(|leg| leg.route.dataspace_id) .collect::<Vec<_>>(), vec![first_dataspace, second_dataspace] ); }
     }
 
     #[test]
@@ -16135,15 +14948,7 @@ mod tests {
             metadata,
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: first_dataspace,
-                    second_dataspace_id: second_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: first_dataspace, second_dataspace_id: second_dataspace, } ) ); }
     }
 
     #[test]
@@ -16183,15 +14988,7 @@ mod tests {
             metadata,
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: first_dataspace,
-                    second_dataspace_id: second_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: first_dataspace, second_dataspace_id: second_dataspace, } ) ); }
     }
 
     #[test]
@@ -16231,15 +15028,7 @@ mod tests {
             metadata,
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: first_dataspace,
-                    second_dataspace_id: second_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: first_dataspace, second_dataspace_id: second_dataspace, } ) ); }
     }
 
     #[test]
@@ -16289,13 +15078,7 @@ mod tests {
             metadata,
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::ConflictingDataspaceScopedPermissions {
-                first_dataspace_id: first_dataspace,
-                second_dataspace_id: second_dataspace,
-            })
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::ConflictingDataspaceScopedPermissions { first_dataspace_id: first_dataspace, second_dataspace_id: second_dataspace, }) ); }
     }
 
     #[test]
@@ -16338,12 +15121,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            router.try_route(&tx),
-            Err(RoutingResolveError::NoLaneForDataspace {
-                dataspace_id: DataSpaceId::UNIVERSAL,
-            })
-        );
+        assertion_rows! { assert_eq!( router.try_route(&tx), Err(RoutingResolveError::NoLaneForDataspace { dataspace_id: DataSpaceId::UNIVERSAL, }) ); }
     }
 
     #[test]
@@ -16382,10 +15160,7 @@ mod tests {
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("mixed domain writes should build a native AMX plan");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::new(2), first_dataspace)
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::new(2), first_dataspace) ); }
         assert_eq!(plan.participants.len(), 2);
     }
 
@@ -16531,14 +15306,8 @@ mod tests {
         );
         install_router_nexus(&state, &router);
 
-        assert_eq!(
-            router.route_with_view(&dataspace_tx, &state.view()),
-            RoutingDecision::new(LaneId::new(1), DataSpaceId::new(10))
-        );
-        assert_eq!(
-            router.route_with_view(&domain_tx, &state.view()),
-            RoutingDecision::new(LaneId::new(1), DataSpaceId::new(10))
-        );
+        assertion_rows! { assert_eq!( router.route_with_view(&dataspace_tx, &state.view()), RoutingDecision::new(LaneId::new(1), DataSpaceId::new(10)) ); }
+        assertion_rows! { assert_eq!( router.route_with_view(&domain_tx, &state.view()), RoutingDecision::new(LaneId::new(1), DataSpaceId::new(10)) ); }
     }
 
     #[test]
@@ -16640,10 +15409,7 @@ mod tests {
             catalog,
         );
 
-        assert_eq!(
-            router.route_with_view(&tx, &state.view()),
-            RoutingDecision::default()
-        );
+        assertion_rows! { assert_eq!( router.route_with_view(&tx, &state.view()), RoutingDecision::default() ); }
     }
 
     #[test]
@@ -16689,10 +15455,7 @@ mod tests {
         )
         .expect("query route must resolve");
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)) ); }
     }
 
     #[test]
@@ -16738,10 +15501,7 @@ mod tests {
         )
         .expect("query route must resolve");
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::new(0), DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::new(0), DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -16757,19 +15517,7 @@ mod tests {
             autoscale_elastic_lane_config(LaneId::new(1), DataSpaceId::UNIVERSAL, 7),
         ]);
 
-        assert_eq!(
-            resolve_query_routing_decision(
-                &policy,
-                &lane_catalog,
-                &DataSpaceCatalog::default(),
-                &alice_id,
-                None,
-            ),
-            Err(RoutingResolveError::AutoscaleOwnedDefaultLane {
-                lane_id: LaneId::new(1),
-            }),
-            "state-free query routing must not accept autoscale-owned default lanes"
-        );
+        assertion_rows! { assert_eq!( resolve_query_routing_decision( &policy, &lane_catalog, &DataSpaceCatalog::default(), &alice_id, None, ), Err(RoutingResolveError::AutoscaleOwnedDefaultLane { lane_id: LaneId::new(1), }), "state-free query routing must not accept autoscale-owned default lanes" ); }
     }
 
     #[test]
@@ -16793,19 +15541,7 @@ mod tests {
             autoscale_elastic_lane_config(LaneId::new(1), DataSpaceId::UNIVERSAL, 7),
         ]);
 
-        assert_eq!(
-            resolve_query_routing_decision(
-                &policy,
-                &lane_catalog,
-                &DataSpaceCatalog::default(),
-                &alice_id,
-                None,
-            ),
-            Err(RoutingResolveError::AutoscaleOwnedRuleLane {
-                lane_id: LaneId::new(1),
-            }),
-            "state-free query routing must not accept autoscale-owned explicit rule lanes"
-        );
+        assertion_rows! { assert_eq!( resolve_query_routing_decision( &policy, &lane_catalog, &DataSpaceCatalog::default(), &alice_id, None, ), Err(RoutingResolveError::AutoscaleOwnedRuleLane { lane_id: LaneId::new(1), }), "state-free query routing must not accept autoscale-owned explicit rule lanes" ); }
     }
 
     #[test]
@@ -16869,12 +15605,7 @@ mod tests {
                 alice_id.clone(),
             ))],
         );
-        assert_eq!(
-            router
-                .try_route(&uaid_scoped_tx)
-                .expect("UAID-scoped permission should resolve"),
-            RoutingDecision::new(lane, dataspace),
-        );
+        assertion_rows! { assert_eq!( router .try_route(&uaid_scoped_tx) .expect("UAID-scoped permission should resolve"), RoutingDecision::new(lane, dataspace), ); }
 
         let domain_scoped_tx = sample_transaction(
             &alice_id,
@@ -16887,12 +15618,7 @@ mod tests {
                 alice_id.clone(),
             ))],
         );
-        assert_eq!(
-            router
-                .try_route(&domain_scoped_tx)
-                .expect("account-domain-scoped permission should resolve"),
-            RoutingDecision::new(lane, dataspace),
-        );
+        assertion_rows! { assert_eq!( router .try_route(&domain_scoped_tx) .expect("account-domain-scoped permission should resolve"), RoutingDecision::new(lane, dataspace), ); }
 
         let role_id: RoleId = "hbl_manifest_publishers".parse().expect("role id");
         let role_scoped_tx = sample_transaction(
@@ -16906,12 +15632,7 @@ mod tests {
                 role_id,
             ))],
         );
-        assert_eq!(
-            router
-                .try_route_without_state(&role_scoped_tx)
-                .expect("role permission routing should resolve from its dataspace payload"),
-            Some(RoutingDecision::new(lane, dataspace)),
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&role_scoped_tx) .expect("role permission routing should resolve from its dataspace payload"), Some(RoutingDecision::new(lane, dataspace)), ); }
     }
 
     #[test]
@@ -16948,29 +15669,9 @@ mod tests {
         );
         let expected = RoutingDecision::new(lane, dataspace);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("space-directory publish should route without WSV state"),
-            Some(expected)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_without_state(&tx)
-                .expect("space-directory publish plan should route without WSV state")
-                .map(|plan| plan.coordinator_route()),
-            Some(expected)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog(
-                &policy,
-                &lane_catalog,
-                router.dataspace_catalog.as_ref(),
-                &tx,
-            )
-            .expect("validation routing should match queue routing"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("space-directory publish should route without WSV state"), Some(expected) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_without_state(&tx) .expect("space-directory publish plan should route without WSV state") .map(|plan| plan.coordinator_route()), Some(expected) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog( &policy, &lane_catalog, router.dataspace_catalog.as_ref(), &tx, ) .expect("validation routing should match queue routing"), expected ); }
     }
 
     #[test]
@@ -17019,16 +15720,8 @@ mod tests {
             panic!("mixed universal and SBP follow-ups should build a native AMX plan");
         };
 
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert!(
-            plan.participants
-                .iter()
-                .any(|leg| leg.route == RoutingDecision::new(lane, dataspace)),
-            "SBP publish leg must be retained in the routing plan"
-        );
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert!( plan.participants .iter() .any(|leg| leg.route == RoutingDecision::new(lane, dataspace)), "SBP publish leg must be retained in the routing plan" ); }
     }
 
     #[test]
@@ -17096,10 +15789,7 @@ mod tests {
             .try_route(&tx)
             .expect("account permission should route to destination account lane");
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)) ); }
     }
 
     #[test]
@@ -17183,21 +15873,13 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset-definition permission should defer to state"),
-            None
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset-definition permission should defer to state"), None ); }
 
         let decision = router
             .try_route_with_view(&tx, &state.view())
             .expect("asset-definition permission should route to the asset-definition dataspace");
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -17281,21 +15963,13 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset-definition revoke should defer to state"),
-            None
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset-definition revoke should defer to state"), None ); }
 
         let decision = router.try_route_with_view(&tx, &state.view()).expect(
             "asset-definition permission revoke should route to the asset-definition dataspace",
         );
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -17379,21 +16053,13 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque named-dataspace permission should defer to state"),
-            None
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque named-dataspace permission should defer to state"), None ); }
 
         let decision = router
             .try_route_with_view(&tx, &state.view())
             .expect("named-dataspace asset permission should route to that dataspace");
 
-        assert_eq!(
-            decision,
-            RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))
-        );
+        assertion_rows! { assert_eq!( decision, RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)) ); }
     }
 
     #[test]
@@ -17451,12 +16117,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            router
-                .try_route(&tx)
-                .expect("mixed dataspace-scoped permissions should route to AMX coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route(&tx) .expect("mixed dataspace-scoped permissions should route to AMX coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
     }
 
     #[test]
@@ -17490,12 +16151,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("dataspace alias permission should route without world state"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("dataspace alias permission should route without world state"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
     }
 
     #[test]
@@ -17531,12 +16187,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("domain alias permission should route without world state"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("domain alias permission should route without world state"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
     }
 
     #[test]
@@ -17572,12 +16223,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("alias-resolution delegation should route by its exact scope"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("alias-resolution delegation should route by its exact scope"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
     }
 
     #[test]
@@ -17629,26 +16275,10 @@ mod tests {
         let state = state_with_account_scope_entries(&[(holder_id.clone(), scope_entry)], catalog);
         state.nexus.write().lane_catalog = router.lane_catalog.as_ref().clone();
         let state_view = state.view();
-        assert_eq!(
-            state_view
-                .world()
-                .account_scope_hierarchy(&holder_id)
-                .expect("scope hierarchy"),
-            BTreeMap::from([(
-                dataspace_id,
-                BTreeSet::from([DomainId::try_new("hbl", "paynet").expect("domain id")]),
-            )])
-        );
-        assert!(account_matches_alias_scope(
-            "hbl.paynet",
-            &holder_id,
-            &state_view
-        ));
+        assertion_rows! { assert_eq!( state_view .world() .account_scope_hierarchy(&holder_id) .expect("scope hierarchy"), BTreeMap::from([( dataspace_id, BTreeSet::from([DomainId::try_new("hbl", "paynet").expect("domain id")]), )]) ); }
+        assertion_rows! { assert!(account_matches_alias_scope( "hbl.paynet", &holder_id, &state_view )); }
 
-        assert_eq!(
-            router.route_with_view(&tx, &state_view),
-            RoutingDecision::new(LaneId::new(1), dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router.route_with_view(&tx, &state_view), RoutingDecision::new(LaneId::new(1), dataspace_id) ); }
     }
 
     #[test]
@@ -17694,23 +16324,8 @@ mod tests {
         let state_view = state.view();
         let expected = RoutingDecision::new(lane_id, dataspace_id);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state_view)
-                .expect("state-view routing should use account scope"),
-            expected
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                &lane_catalog,
-                &state_view.nexus().dataspace_catalog,
-                &tx,
-                state_view.world(),
-            )
-            .expect("validation routing should use account scope"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state_view) .expect("state-view routing should use account scope"), expected ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, &lane_catalog, &state_view.nexus().dataspace_catalog, &tx, state_view.world(), ) .expect("validation routing should use account scope"), expected ); }
     }
 
     #[test]
@@ -17763,26 +16378,9 @@ mod tests {
         }
         let state_view = state.view();
 
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state_view)
-                .expect("state-view routing should use committed nexus policy")
-                .coordinator_route(),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
-        assert_eq!(
-            router
-                .try_route_plan_without_state(&tx)
-                .expect("permission grant without a cached rule should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_state(&tx, &state)
-                .expect("state routing should use committed nexus policy")
-                .coordinator_route(),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state_view) .expect("state-view routing should use committed nexus policy") .coordinator_route(), RoutingDecision::new(lane_id, dataspace_id) ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_without_state(&tx) .expect("permission grant without a cached rule should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_state(&tx, &state) .expect("state routing should use committed nexus policy") .coordinator_route(), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -17819,18 +16417,8 @@ mod tests {
         let state = state_with_account_scope_entries(&[(target_id, scope_entry)], catalog);
         state.nexus.write().lane_catalog = router.lane_catalog.as_ref().clone();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("account metadata writes should defer until account scope is loaded"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("single-scope account metadata writes should route to that dataspace"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("account metadata writes should defer until account scope is loaded"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("single-scope account metadata writes should route to that dataspace"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -17862,12 +16450,7 @@ mod tests {
             ))],
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("account registration with a dataspace label should route without state"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("account registration with a dataspace label should route without state"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
     }
 
     #[test]
@@ -17907,37 +16490,10 @@ mod tests {
         let expected_route = RoutingDecision::new(LaneId::new(4), contract_dataspace);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("proposal must route by the immutable contract address"),
-            expected_route
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("proposal plan must route by the immutable contract address"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("world-backed proposal routing must match queue routing"),
-            expected_plan
-        );
-        assert_eq!(
-            native_amx_participant_dataspaces_with_world(
-                &tx,
-                &state.view().nexus().dataspace_catalog,
-                state.view().world(),
-            ),
-            vec![contract_dataspace]
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("proposal must route by the immutable contract address"), expected_route ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("proposal plan must route by the immutable contract address"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("world-backed proposal routing must match queue routing"), expected_plan ); }
+        assertion_rows! { assert_eq!( native_amx_participant_dataspaces_with_world( &tx, &state.view().nexus().dataspace_catalog, state.view().world(), ), vec![contract_dataspace] ); }
     }
 
     #[test]
@@ -17979,32 +16535,9 @@ mod tests {
         let expected =
             RoutingPlan::single(RoutingDecision::new(LaneId::new(4), contract_dataspace));
 
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("sibling approval must inherit the proposal contract route"),
-            expected
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("world-backed sibling approval must use the contract route"),
-            expected
-        );
-        assert_eq!(
-            native_amx_participant_dataspaces_with_world(
-                &tx,
-                &state.view().nexus().dataspace_catalog,
-                state.view().world(),
-            ),
-            vec![contract_dataspace],
-            "the sibling approval must not add the multisig account as a participant"
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("sibling approval must inherit the proposal contract route"), expected ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("world-backed sibling approval must use the contract route"), expected ); }
+        assertion_rows! { assert_eq!( native_amx_participant_dataspaces_with_world( &tx, &state.view().nexus().dataspace_catalog, state.view().world(), ), vec![contract_dataspace], "the sibling approval must not add the multisig account as a participant" ); }
     }
 
     #[test]
@@ -18060,23 +16593,8 @@ mod tests {
         let expected =
             RoutingPlan::single(RoutingDecision::new(LaneId::new(4), contract_dataspace));
 
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("persisted proposal must override the multisig account route"),
-            expected
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("world-backed approval must read the persisted contract route"),
-            expected
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("persisted proposal must override the multisig account route"), expected ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("world-backed approval must read the persisted contract route"), expected ); }
     }
 
     #[test]
@@ -18110,18 +16628,8 @@ mod tests {
         );
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("contract-only nested trigger routing must be state-free"),
-            Some(RoutingDecision::new(LaneId::new(4), contract_dataspace))
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("nested trigger executable must resolve recursively"),
-            RoutingDecision::new(LaneId::new(4), contract_dataspace)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("contract-only nested trigger routing must be state-free"), Some(RoutingDecision::new(LaneId::new(4), contract_dataspace)) ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("nested trigger executable must resolve recursively"), RoutingDecision::new(LaneId::new(4), contract_dataspace) ); }
     }
 
     #[test]
@@ -18163,47 +16671,17 @@ mod tests {
             vec![outer.clone()],
         );
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("mixed nested contract targets must use the universal coordinator"),
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("mixed nested contract targets must use the universal coordinator"), RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
         let plan = router
             .try_route_plan_with_view(&tx, &state.view())
             .expect("mixed nested contract targets must build an AMX plan");
         let RoutingPlan::NativeAmx(plan) = plan else {
             panic!("mixed nested contract targets must not collapse to a single route");
         };
-        assert_eq!(
-            plan.coordinator.route,
-            RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)
-        );
-        assert_eq!(
-            plan.participants
-                .iter()
-                .map(|participant| participant.route.dataspace_id)
-                .collect::<Vec<_>>(),
-            vec![multisig_dataspace, contract_dataspace]
-        );
-        assert_eq!(
-            native_amx_participant_dataspaces_with_world(
-                &tx,
-                &state.view().nexus().dataspace_catalog,
-                state.view().world(),
-            ),
-            vec![multisig_dataspace, contract_dataspace]
-        );
-        assert!(matches!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            ),
-            Ok(RoutingPlan::NativeAmx(_))
-        ));
+        assertion_rows! { assert_eq!( plan.coordinator.route, RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL) ); }
+        assertion_rows! { assert_eq!( plan.participants .iter() .map(|participant| participant.route.dataspace_id) .collect::<Vec<_>>(), vec![multisig_dataspace, contract_dataspace] ); }
+        assertion_rows! { assert_eq!( native_amx_participant_dataspaces_with_world( &tx, &state.view().nexus().dataspace_catalog, state.view().world(), ), vec![multisig_dataspace, contract_dataspace] ); }
+        assertion_rows! { assert!(matches!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ), Ok(RoutingPlan::NativeAmx(_)) )); }
 
         let mut strict_metadata = Metadata::default();
         strict_metadata.insert(
@@ -18216,15 +16694,7 @@ mod tests {
             vec![outer],
             strict_metadata,
         );
-        assert_eq!(
-            router.try_route_plan_with_view(&strict_tx, &state.view()),
-            Err(
-                RoutingResolveError::ConflictingTransactionDataspaceTargets {
-                    first_dataspace_id: multisig_dataspace,
-                    second_dataspace_id: contract_dataspace,
-                }
-            )
-        );
+        assertion_rows! { assert_eq!( router.try_route_plan_with_view(&strict_tx, &state.view()), Err( RoutingResolveError::ConflictingTransactionDataspaceTargets { first_dataspace_id: multisig_dataspace, second_dataspace_id: contract_dataspace, } ) ); }
     }
 
     #[test]
@@ -18260,12 +16730,7 @@ mod tests {
         );
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("targetless trigger must retain the multisig account fallback"),
-            RoutingDecision::new(LaneId::new(3), DataSpaceId::new(8))
-        );
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("targetless trigger must retain the multisig account fallback"), RoutingDecision::new(LaneId::new(3), DataSpaceId::new(8)) ); }
     }
 
     #[test]
@@ -18303,46 +16768,11 @@ mod tests {
         let expected_route = RoutingDecision::new(lane_id, dataspace_id);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig proposal should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("embedded proposal target should route to its dataspace"),
-            expected_route
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("embedded proposal plan should route to its dataspace"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should match proposal routing"),
-            expected_route
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing plan should match proposal routing plan"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig proposal should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("embedded proposal target should route to its dataspace"), expected_route ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("embedded proposal plan should route to its dataspace"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should match proposal routing"), expected_route ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing plan should match proposal routing plan"), expected_plan ); }
     }
 
     #[test]
@@ -18383,29 +16813,9 @@ mod tests {
         let expected_route = RoutingDecision::new(lane_id, dataspace_id);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig proposal should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("proposal plan should use the embedded write dataspace"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation plan should use the embedded write dataspace"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig proposal should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("proposal plan should use the embedded write dataspace"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation plan should use the embedded write dataspace"), expected_plan ); }
     }
 
     #[test]
@@ -18444,23 +16854,8 @@ mod tests {
         state.nexus.write().lane_catalog = lane_catalog;
         let expected_plan = RoutingPlan::single(RoutingDecision::new(lane_id, dataspace_id));
 
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("same-transaction approval should use the sibling proposal route"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation plan should use the sibling proposal route"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("same-transaction approval should use the sibling proposal route"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation plan should use the sibling proposal route"), expected_plan ); }
     }
 
     #[test]
@@ -18496,29 +16891,9 @@ mod tests {
         let state = state_with_account_scope_entries(&[], catalog);
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("custom multisig proposal should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("custom embedded proposal target should route to its dataspace"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should match custom proposal routing"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("custom multisig proposal should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("custom embedded proposal target should route to its dataspace"), RoutingDecision::new(lane_id, dataspace_id) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should match custom proposal routing"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -18556,29 +16931,9 @@ mod tests {
         let state = state_with_account_scope_entries(&[(multisig_id, scope_entry)], catalog);
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("approval should route by multisig account scope"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should match approval routing"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("approval should route by multisig account scope"), RoutingDecision::new(lane_id, dataspace_id) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should match approval routing"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -18617,29 +16972,9 @@ mod tests {
         let state = state_with_account_scope_entries(&[(multisig_id, scope_entry)], catalog);
         state.nexus.write().lane_catalog = lane_catalog;
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("custom multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("custom approval should route by multisig account scope"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should match custom approval routing"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("custom multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("custom approval should route by multisig account scope"), RoutingDecision::new(lane_id, dataspace_id) ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should match custom approval routing"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -18690,46 +17025,11 @@ mod tests {
         let expected_route = RoutingDecision::new(lane_id, dataspace_id);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "approval should route by embedded proposal target when account scope is absent"
-            ),
-            expected_route
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("approval plan should route by embedded proposal target"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should match proposal-state fallback routing"),
-            expected_route
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing plan should match proposal-state fallback routing"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "approval should route by embedded proposal target when account scope is absent" ), expected_route ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("approval plan should route by embedded proposal target"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should match proposal-state fallback routing"), expected_route ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing plan should match proposal-state fallback routing"), expected_plan ); }
     }
 
     #[test]
@@ -18774,36 +17074,10 @@ mod tests {
         let expected_route = RoutingDecision::new(lane_id, dataspace_id);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("corrupt proposal state should fall back to multisig account scope"),
-            expected_route
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("corrupt proposal state plan should fall back to multisig account scope"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should ignore corrupt proposal state")
-            .coordinator_route(),
-            expected_route
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("corrupt proposal state should fall back to multisig account scope"), expected_route ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("corrupt proposal state plan should fall back to multisig account scope"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should ignore corrupt proposal state") .coordinator_route(), expected_route ); }
     }
 
     #[test]
@@ -18870,36 +17144,10 @@ mod tests {
         let expected_route = RoutingDecision::new(account_lane, account_dataspace);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("unrelated proposal state should not route this approval"),
-            expected_route
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("unrelated proposal state plan should fall back to account scope"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation routing should ignore unrelated proposal state")
-            .coordinator_route(),
-            expected_route
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("unrelated proposal state should not route this approval"), expected_route ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("unrelated proposal state plan should fall back to account scope"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation routing should ignore unrelated proposal state") .coordinator_route(), expected_route ); }
     }
 
     #[test]
@@ -18954,29 +17202,9 @@ mod tests {
         let expected_route = RoutingDecision::new(lane_id, dataspace_id);
         let expected_plan = RoutingPlan::single(expected_route);
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multisig approval should defer to state-aware routing"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_plan_with_view(&tx, &state.view())
-                .expect("visible proposal should override multiscope account route"),
-            expected_plan
-        );
-        assert_eq!(
-            evaluate_policy_plan_with_catalog_and_world(
-                &policy,
-                router.lane_catalog.as_ref(),
-                &state.view().nexus().dataspace_catalog,
-                &tx,
-                state.view().world(),
-            )
-            .expect("validation plan should prefer visible proposal target"),
-            expected_plan
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multisig approval should defer to state-aware routing"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_plan_with_view(&tx, &state.view()) .expect("visible proposal should override multiscope account route"), expected_plan ); }
+        assertion_rows! { assert_eq!( evaluate_policy_plan_with_catalog_and_world( &policy, router.lane_catalog.as_ref(), &state.view().nexus().dataspace_catalog, &tx, state.view().world(), ) .expect("validation plan should prefer visible proposal target"), expected_plan ); }
     }
 
     #[test]
@@ -19018,18 +17246,8 @@ mod tests {
         let state = state_with_account_scope_entries(&[(target_id, scope_entry)], catalog);
         state.nexus.write().lane_catalog = router.lane_catalog.as_ref().clone();
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("multi-scope account metadata writes should defer until scope is loaded"),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "multi-scope account metadata writes should fall back to the default route"
-            ),
-            RoutingDecision::default()
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("multi-scope account metadata writes should defer until scope is loaded"), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "multi-scope account metadata writes should fall back to the default route" ), RoutingDecision::default() ); }
     }
 
     #[test]
@@ -19079,18 +17297,8 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset-definition unregisters should defer to state"),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "opaque asset-definition unregister should route to the resolved dataspace"
-            ),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset-definition unregisters should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "opaque asset-definition unregister should route to the resolved dataspace" ), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -19142,18 +17350,8 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset-definition metadata sets should defer to state"),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "opaque asset-definition metadata set should route to the resolved dataspace"
-            ),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset-definition metadata sets should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "opaque asset-definition metadata set should route to the resolved dataspace" ), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -19220,18 +17418,8 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque global metadata set should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque global metadata set should route through the stored alias home"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque global metadata set should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque global metadata set should route through the stored alias home"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -19282,18 +17470,8 @@ mod tests {
             router.lane_catalog.as_ref().clone(),
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque asset-definition metadata removes should defer to state"),
-            None
-        );
-        assert_eq!(
-            router.try_route_with_view(&tx, &state.view()).expect(
-                "opaque asset-definition metadata remove should route to the resolved dataspace"
-            ),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque asset-definition metadata removes should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router.try_route_with_view(&tx, &state.view()).expect( "opaque asset-definition metadata remove should route to the resolved dataspace" ), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 
     #[test]
@@ -19358,17 +17536,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            router
-                .try_route_without_state(&tx)
-                .expect("opaque global unregister should defer to state"),
-            None
-        );
-        assert_eq!(
-            router
-                .try_route_with_view(&tx, &state.view())
-                .expect("opaque global unregister should route through the stored alias home"),
-            RoutingDecision::new(lane_id, dataspace_id)
-        );
+        assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("opaque global unregister should defer to state"), None ); }
+        assertion_rows! { assert_eq!( router .try_route_with_view(&tx, &state.view()) .expect("opaque global unregister should route through the stored alias home"), RoutingDecision::new(lane_id, dataspace_id) ); }
     }
 }

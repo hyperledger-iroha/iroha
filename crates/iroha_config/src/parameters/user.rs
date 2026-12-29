@@ -19,6 +19,21 @@
 // This module's usage is documented in high detail in the Configuration Reference
 // (`specs/references/configuration.md`).
 #![allow(clippy::doc_markdown, clippy::doc_link_with_quotes)]
+#[cfg(test)]
+const IROHA_CONFIG_USER_LOGICAL_CASE_INVENTORY: &str =
+    include_str!("user/logical_case_inventory.v1.tsv");
+
+#[allow(unused_macros)]
+macro_rules! config_user_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $path:literal, $ordinal:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = ($opening_name, $path, $ordinal, "sync", $attr_sha, $body_sha, $assertion_sha, $assertion_count, "8a951ba421d838d2fa76f34d16eef753e9b4031f11ac491cc6c9145dab8622e8", "0b3f9b193e3cca07f49816d9c42403528cc1b7194c3684f9da83bff6bf2809f3", "0bb2265541dd0bd8ef9dae2f9ca50bf1673ef65b91ac000335190ccc70558784", "4385add279d04d53238e984e8438d666d219bba05f8ad875d189298e3d5f28fd", "7e8378175fc7636a2d72ae0ded50e81eb5b9be73beb779ae85933578d84c2143", "21c2356dece58f5bb6de6b4a16607aae1cacfc6c1ebf516caca062719291ac4d", $crate::parameters::user::IROHA_CONFIG_USER_LOGICAL_CASE_INVENTORY, "cc8a365b8b24d15891ce7812589546741fe4a64f6a535933b306f6f763392a7d");
+            $body
+        }
+    };
+}
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +68,8 @@ use iroha_data_model::{
 use iroha_primitives::numeric::Numeric;
 use nonzero_ext::nonzero;
 use thiserror::Error;
+
+mod app_routed_read_config;
 
 type Result<T, E> = core::result::Result<T, Report<[E]>>;
 type KyberKeyInputs = (Vec<u8>, ParameterOrigin, Vec<u8>, ParameterOrigin);
@@ -718,22 +735,9 @@ mod sm_intrinsics_policy_config_tests {
 
     use super::SmIntrinsicsPolicyConfig;
 
-    #[test]
-    fn parses_force_disable_and_enable() {
-        assert!(matches!(
-            SmIntrinsicsPolicyConfig::from_str("force-disable"),
-            Ok(SmIntrinsicsPolicyConfig::ForceDisable)
-        ));
-        assert!(matches!(
-            SmIntrinsicsPolicyConfig::from_str("force-enable"),
-            Ok(SmIntrinsicsPolicyConfig::ForceEnable)
-        ));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0001, "parses_force_disable_and_enable", "user.rs", 1, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d380ab0ef39a9a76e08bf3a1849dfa6534bcdf85df21812256390e1fd3cdc824", "9e7e3d2d3ee210bd14a1b2f7d682d0d4bcf250331b6da857d323e4b11fb4e655", 2 => { assert!(matches!( SmIntrinsicsPolicyConfig::from_str("force-disable"), Ok(SmIntrinsicsPolicyConfig::ForceDisable) )); assert!(matches!( SmIntrinsicsPolicyConfig::from_str("force-enable"), Ok(SmIntrinsicsPolicyConfig::ForceEnable) )); });
 
-    #[test]
-    fn rejects_unknown_policy() {
-        assert!(SmIntrinsicsPolicyConfig::from_str("neon-only").is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0002, "rejects_unknown_policy", "user.rs", 2, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b4ae26fa6ce0c52c0767a6d38bca077ed0254dd073c52c1bf796c1a4add3d44a", "8196e107c77c2c11bb3d134d3f5a3e3f2fb3abe773733ae59b134a91e02d75e8", 1 => { assert!(SmIntrinsicsPolicyConfig::from_str("neon-only").is_err()); });
 }
 
 impl From<CurveIdListConfig> for Vec<u8> {
@@ -903,21 +907,7 @@ impl FromEnvStr for ChainIdInConfig {
 mod chain_id_config_tests {
     use super::*;
 
-    #[test]
-    fn environment_chain_id_uses_the_canonical_data_model_parser() {
-        let valid = ChainIdInConfig::from_env_str(Cow::Borrowed("iroha.mainnet:v1-alpha_2"))
-            .expect("canonical chain id");
-        assert_eq!(valid.0.as_str(), "iroha.mainnet:v1-alpha_2");
-
-        for invalid in [
-            Cow::Borrowed(""),
-            Cow::Borrowed("-leading"),
-            Cow::Borrowed("contains space"),
-            Cow::Owned("x".repeat(iroha_data_model::id::MAX_CHAIN_ID_BYTES + 1)),
-        ] {
-            assert!(ChainIdInConfig::from_env_str(invalid).is_err());
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0003, "environment_chain_id_uses_the_canonical_data_model_parser", "user.rs", 3, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a9c65dd34aa692da54395bcf64a7ca879ab16d7bfd7f58c0adcb711b7e252adc", "e9a7740cc2fb83d0ba9b915ea7a56fcc75183fc92d639b5b9ad996aa3bd22b13", 2 => { let valid = ChainIdInConfig::from_env_str(Cow::Borrowed("iroha.mainnet:v1-alpha_2")) .expect("canonical chain id"); assert_eq!(valid.0.as_str(), "iroha.mainnet:v1-alpha_2"); for invalid in [ Cow::Borrowed(""), Cow::Borrowed("-leading"), Cow::Borrowed("contains space"), Cow::Owned("x".repeat(iroha_data_model::id::MAX_CHAIN_ID_BYTES + 1)), ] { assert!(ChainIdInConfig::from_env_str(invalid).is_err()); } });
 }
 
 /// User-level configuration container for `Root`.
@@ -2873,49 +2863,13 @@ impl Governance {
 mod governance_tests {
     use super::*;
 
-    #[test]
-    fn debug_trace_pipeline_defaults_false() {
-        let cfg = Governance::default();
-        assert!(!cfg.debug_trace_pipeline);
-        let parsed = cfg.parse();
-        assert!(!parsed.debug_trace_pipeline);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0004, "debug_trace_pipeline_defaults_false", "user.rs", 4, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c28ac7324b06b143023503d280dbd2736cbc9c0f5575995e4a0709bac05a68de", "ef0218002e970730baf1aef2022192be826ada655923344c4c67371c88b8f14b", 2 => { let cfg = Governance::default(); assert!(!cfg.debug_trace_pipeline); let parsed = cfg.parse(); assert!(!parsed.debug_trace_pipeline); });
 
-    #[test]
-    fn debug_trace_pipeline_roundtrips() {
-        let mut cfg = Governance::default();
-        cfg.debug_trace_pipeline = true;
-        let parsed = cfg.parse();
-        assert!(parsed.debug_trace_pipeline);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0005, "debug_trace_pipeline_roundtrips", "user.rs", 5, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2a294e84f05aba9c7024e36c9bc6680de7e000111aa9c0bce9d97e41ce7c887", "19471d77cd6fdd0d01afca1d9e345fe267af05776129d367d4663fbef72b130f", 1 => { let mut cfg = Governance::default(); cfg.debug_trace_pipeline = true; let parsed = cfg.parse(); assert!(parsed.debug_trace_pipeline); });
 
-    #[test]
-    fn jdg_signature_schemes_defaults_to_simple_threshold() {
-        let cfg = Governance::default();
-        let parsed = cfg.parse();
-        assert!(
-            parsed
-                .jdg_signature_schemes
-                .contains(&JdgSignatureScheme::SimpleThreshold)
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0006, "jdg_signature_schemes_defaults_to_simple_threshold", "user.rs", 6, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1f10c7be8b5ba8a0bab7b49e53ab8a4e31c673566d94e818f052f77936e43f4e", "abb52eb45463b67ad3b27f0af59fc023ab0db72da5cace68c19d1554e97e41e1", 1 => { let cfg = Governance::default(); let parsed = cfg.parse(); assert!( parsed .jdg_signature_schemes .contains(&JdgSignatureScheme::SimpleThreshold) ); });
 
-    #[test]
-    fn jdg_signature_schemes_accepts_aliases() {
-        let mut cfg = Governance::default();
-        cfg.jdg_signature_schemes = vec!["simple".to_string(), "bls-aggregate".to_string()];
-        let parsed = cfg.parse();
-        assert!(
-            parsed
-                .jdg_signature_schemes
-                .contains(&JdgSignatureScheme::SimpleThreshold)
-        );
-        assert!(
-            parsed
-                .jdg_signature_schemes
-                .contains(&JdgSignatureScheme::BlsNormalAggregate)
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0007, "jdg_signature_schemes_accepts_aliases", "user.rs", 7, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "487beda50ab5bb7a0b530da6d513ad7bbeb4c8c3aeea371bf9fa0db1479d1119", "2e8994f5d6e8b31b4a05cc5cb013cec36e8fe5b2cad90fcbd46c83f7d60e8e8a", 2 => { let mut cfg = Governance::default(); cfg.jdg_signature_schemes = vec!["simple".to_string(), "bls-aggregate".to_string()]; let parsed = cfg.parse(); assert!( parsed .jdg_signature_schemes .contains(&JdgSignatureScheme::SimpleThreshold) ); assert!( parsed .jdg_signature_schemes .contains(&JdgSignatureScheme::BlsNormalAggregate) ); });
 }
 
 /// User-level configuration container for `Concurrency`.
@@ -4207,16 +4161,7 @@ mod pipeline_tests {
         }
     }
 
-    #[test]
-    fn pipeline_parse_maps_debug_flags() {
-        let baseline = pipeline_with_debug(false, false).parse();
-        assert!(!baseline.debug_trace_scheduler_inputs);
-        assert!(!baseline.debug_trace_tx_eval);
-
-        let debug_enabled = pipeline_with_debug(true, true).parse();
-        assert!(debug_enabled.debug_trace_scheduler_inputs);
-        assert!(debug_enabled.debug_trace_tx_eval);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0008, "pipeline_parse_maps_debug_flags", "user.rs", 8, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "588c283530e8830f49045e6f3d687b7ea40a965a421e412093764dc8134187be", "47da29f733beb0b30dd13ef77d2d41d61444400590a163824c310ab63755fb02", 4 => { let baseline = pipeline_with_debug(false, false).parse(); assert!(!baseline.debug_trace_scheduler_inputs); assert!(!baseline.debug_trace_tx_eval); let debug_enabled = pipeline_with_debug(true, true).parse(); assert!(debug_enabled.debug_trace_scheduler_inputs); assert!(debug_enabled.debug_trace_tx_eval); });
 }
 
 /// Zero-knowledge configuration section.
@@ -4614,112 +4559,15 @@ mod sccp_limit_tests {
 
     use super::*;
 
-    #[test]
-    fn canonical_pending_outbound_key_is_required() {
-        let canonical: toml::Table =
-            toml::from_str("max_pending_outbound_messages = 17").expect("parse canonical SCCP key");
-        let decoded = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(canonical))
-            .read_and_complete::<Sccp>()
-            .expect("read canonical SCCP key");
-        assert_eq!(decoded.pending_outbound_messages.get(), 17);
+    config_user_logical_case!(#[test] sync config_user_case_0009, "canonical_pending_outbound_key_is_required", "user.rs", 9, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fa3aef0b991edb5fb3826b361c2ae91bc1d214fab7fc3e4213c3b07a0baf428b", "f3aee37752263286508146529d79549389da61c6bc45198cc4a309ac6e899fb3", 3 => { let canonical: toml::Table = toml::from_str("max_pending_outbound_messages = 17").expect("parse canonical SCCP key"); let decoded = ConfigReader::new() .with_toml_source(TomlSource::inline(canonical)) .read_and_complete::<Sccp>() .expect("read canonical SCCP key"); assert_eq!(decoded.pending_outbound_messages.get(), 17); let rust_field_name: toml::Table = toml::from_str("pending_outbound_messages = 17") .expect("parse noncanonical Rust field name"); let diagnostic = format!( "{:?}", ConfigReader::new() .with_toml_source(TomlSource::inline(rust_field_name)) .read_and_complete::<Sccp>() .expect_err("Rust field name must not become a configuration alias") ); assert!(diagnostic.contains("pending_outbound_messages")); assert!(diagnostic.contains("unknown parameter")); });
 
-        let rust_field_name: toml::Table = toml::from_str("pending_outbound_messages = 17")
-            .expect("parse noncanonical Rust field name");
-        let diagnostic = format!(
-            "{:?}",
-            ConfigReader::new()
-                .with_toml_source(TomlSource::inline(rust_field_name))
-                .read_and_complete::<Sccp>()
-                .expect_err("Rust field name must not become a configuration alias")
-        );
-        assert!(diagnostic.contains("pending_outbound_messages"));
-        assert!(diagnostic.contains("unknown parameter"));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0010, "defaults_are_nonzero_ordered_and_preserved", "user.rs", 10, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c130ac6a56afa7508111e3ab402a0899d0dc0d5453397d2301f74ddb9af2d23", "56b3097a1d8720231809c999f205c61f0ad05e74bd44aacf7c327fe92f083f8d", 7 => { let user = Sccp::default(); let actual = user.parse(); assert_eq!( actual.max_proof_bytes_per_proof, defaults::zk::sccp::MAX_PROOF_BYTES_PER_PROOF ); assert_eq!( actual.max_pending_outbound_messages, defaults::zk::sccp::MAX_PENDING_OUTBOUND_MESSAGES ); assert_eq!( actual.max_pending_outbound_payload_bytes, defaults::zk::sccp::MAX_PENDING_OUTBOUND_PAYLOAD_BYTES ); assert!(actual.max_proofs_per_transaction <= actual.max_proofs_per_block); assert!(actual.max_proof_bytes_per_proof <= actual.max_proof_bytes_per_transaction); assert!(actual.max_proof_bytes_per_transaction <= actual.max_proof_bytes_per_block); assert!( actual.max_bls_signer_contributions_per_transaction <= actual.max_bls_signer_contributions_per_block ); });
 
-    #[test]
-    fn defaults_are_nonzero_ordered_and_preserved() {
-        let user = Sccp::default();
-        let actual = user.parse();
+    config_user_logical_case!(#[test] sync config_user_case_0011, "rejects_byte_limits_outside_the_exact_json_integer_range", "user.rs", 11, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "50cc5741af853f4b169eac5be61168bb69c2ec3c8c78343a348ba6cbfad7ad5d", "8f6a135dcd0c8513bbaf2f1dad3c7884776644caf06b7b82bfeb059e6915eee9", 1 => { use std::panic::{AssertUnwindSafe, catch_unwind}; let maximum = iroha_data_model::bridge::SCCP_V1_JSON_SAFE_INTEGER_MAX; let exact = NonZeroU64::new(maximum).expect("JSON-safe maximum is nonzero"); let over = NonZeroU64::new(maximum + 1).expect("one above maximum is nonzero"); let mut boundary = Sccp::default(); boundary.pending_outbound_messages = exact; boundary.max_pending_outbound_payload_bytes = exact; boundary.max_proof_bytes_per_proof = exact; boundary.max_proof_bytes_per_transaction = exact; boundary.max_proof_bytes_per_block = exact; boundary.max_native_header_bytes_per_transaction = exact; boundary.max_native_header_bytes_per_block = exact; let _ = boundary.parse(); let mutations: [fn(&mut Sccp, NonZeroU64); 7] = [ |value, limit| value.pending_outbound_messages = limit, |value, limit| value.max_pending_outbound_payload_bytes = limit, |value, limit| value.max_proof_bytes_per_proof = limit, |value, limit| value.max_proof_bytes_per_transaction = limit, |value, limit| value.max_proof_bytes_per_block = limit, |value, limit| value.max_native_header_bytes_per_transaction = limit, |value, limit| value.max_native_header_bytes_per_block = limit, ]; for mutate in mutations { let mut hostile = boundary; mutate(&mut hostile, over); assert!( catch_unwind(AssertUnwindSafe(|| hostile.parse())).is_err(), "SCCP byte limit above the JSON-safe maximum must reject" ); } });
 
-        assert_eq!(
-            actual.max_proof_bytes_per_proof,
-            defaults::zk::sccp::MAX_PROOF_BYTES_PER_PROOF
-        );
-        assert_eq!(
-            actual.max_pending_outbound_messages,
-            defaults::zk::sccp::MAX_PENDING_OUTBOUND_MESSAGES
-        );
-        assert_eq!(
-            actual.max_pending_outbound_payload_bytes,
-            defaults::zk::sccp::MAX_PENDING_OUTBOUND_PAYLOAD_BYTES
-        );
-        assert!(actual.max_proofs_per_transaction <= actual.max_proofs_per_block);
-        assert!(actual.max_proof_bytes_per_proof <= actual.max_proof_bytes_per_transaction);
-        assert!(actual.max_proof_bytes_per_transaction <= actual.max_proof_bytes_per_block);
-        assert!(
-            actual.max_bls_signer_contributions_per_transaction
-                <= actual.max_bls_signer_contributions_per_block
-        );
-    }
+    config_user_logical_case!(#[test] #[should_panic( expected = "zk.sccp.max_proof_bytes_per_proof must not exceed zk.sccp.max_proof_bytes_per_transaction" )] sync config_user_case_0012, "rejects_per_proof_limit_above_transaction_limit", "user.rs", 12, "55deecd0b1658872e9a75c2d847279436e0259df5992f488c27cb4b42605700d", "e8fd5cc65fc71c5087b825c84e3caec17f659ba69a008ef5f6b03f5f838e3ce5", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut limits = Sccp::default(); limits.max_proof_bytes_per_transaction = NonZeroU64::new(1).expect("one is nonzero"); let _ = limits.parse(); });
 
-    #[test]
-    fn rejects_byte_limits_outside_the_exact_json_integer_range() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        let maximum = iroha_data_model::bridge::SCCP_V1_JSON_SAFE_INTEGER_MAX;
-        let exact = NonZeroU64::new(maximum).expect("JSON-safe maximum is nonzero");
-        let over = NonZeroU64::new(maximum + 1).expect("one above maximum is nonzero");
-        let mut boundary = Sccp::default();
-        boundary.pending_outbound_messages = exact;
-        boundary.max_pending_outbound_payload_bytes = exact;
-        boundary.max_proof_bytes_per_proof = exact;
-        boundary.max_proof_bytes_per_transaction = exact;
-        boundary.max_proof_bytes_per_block = exact;
-        boundary.max_native_header_bytes_per_transaction = exact;
-        boundary.max_native_header_bytes_per_block = exact;
-        let _ = boundary.parse();
-
-        let mutations: [fn(&mut Sccp, NonZeroU64); 7] = [
-            |value, limit| value.pending_outbound_messages = limit,
-            |value, limit| value.max_pending_outbound_payload_bytes = limit,
-            |value, limit| value.max_proof_bytes_per_proof = limit,
-            |value, limit| value.max_proof_bytes_per_transaction = limit,
-            |value, limit| value.max_proof_bytes_per_block = limit,
-            |value, limit| value.max_native_header_bytes_per_transaction = limit,
-            |value, limit| value.max_native_header_bytes_per_block = limit,
-        ];
-        for mutate in mutations {
-            let mut hostile = boundary;
-            mutate(&mut hostile, over);
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| hostile.parse())).is_err(),
-                "SCCP byte limit above the JSON-safe maximum must reject"
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "zk.sccp.max_proof_bytes_per_proof must not exceed zk.sccp.max_proof_bytes_per_transaction"
-    )]
-    fn rejects_per_proof_limit_above_transaction_limit() {
-        let mut limits = Sccp::default();
-        limits.max_proof_bytes_per_transaction = NonZeroU64::new(1).expect("one is nonzero");
-        let _ = limits.parse();
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "zk.sccp.max_secp256k1_recoveries_per_transaction must not exceed zk.sccp.max_secp256k1_recoveries_per_block"
-    )]
-    fn rejects_transaction_work_limit_above_block_limit() {
-        let mut limits = Sccp::default();
-        limits.max_secp256k1_recoveries_per_transaction =
-            NonZeroU32::new(2).expect("two is nonzero");
-        limits.max_secp256k1_recoveries_per_block = NonZeroU32::new(1).expect("one is nonzero");
-        let _ = limits.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic( expected = "zk.sccp.max_secp256k1_recoveries_per_transaction must not exceed zk.sccp.max_secp256k1_recoveries_per_block" )] sync config_user_case_0013, "rejects_transaction_work_limit_above_block_limit", "user.rs", 13, "47d46f5af998ebafa9407b891b195790d5622cd94317aad4f4e3f78d8ccf592e", "caaa43a57014101afcd7ddc68a50ea8f0f69352a761d45caa1fca77f729d5643", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut limits = Sccp::default(); limits.max_secp256k1_recoveries_per_transaction = NonZeroU32::new(2).expect("two is nonzero"); limits.max_secp256k1_recoveries_per_block = NonZeroU32::new(1).expect("one is nonzero"); let _ = limits.parse(); });
 }
 
 /// Execution mode override for the FASTPQ prover.
@@ -6256,18 +6104,7 @@ mod trusted_peers_pop_env_tests {
 
     const PUBLIC_KEY_HEX: &str = "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2";
 
-    #[test]
-    fn trusted_peers_pop_from_env_parses_json() {
-        let json = format!(r#"[{{"public_key":"{PUBLIC_KEY_HEX}","pop_hex":"deadbeef"}}]"#);
-        let parsed =
-            TrustedPeerPops::from_env_str(Cow::Owned(json)).expect("parse trusted_peers_pop env");
-        assert_eq!(parsed.0.len(), 1);
-        assert_eq!(
-            parsed.0[0].public_key,
-            iroha_crypto::PublicKey::from_str(PUBLIC_KEY_HEX).expect("public key")
-        );
-        assert_eq!(parsed.0[0].pop_hex, "deadbeef");
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0014, "trusted_peers_pop_from_env_parses_json", "user.rs", 14, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bb1cfd6d19e3e3499750ae199d441b2488f1fe8d33cdd4098f791365210f2ad3", "a952ab6a7353b8beabaa3c69914dc763507edc76dee65590732a963bd6756995", 3 => { let json = format!(r#"[{{"public_key":"{PUBLIC_KEY_HEX}","pop_hex":"deadbeef"}}]"#); let parsed = TrustedPeerPops::from_env_str(Cow::Owned(json)).expect("parse trusted_peers_pop env"); assert_eq!(parsed.0.len(), 1); assert_eq!( parsed.0[0].public_key, iroha_crypto::PublicKey::from_str(PUBLIC_KEY_HEX).expect("public key") ); assert_eq!(parsed.0[0].pop_hex, "deadbeef"); });
 }
 
 impl Sumeragi {
@@ -6572,29 +6409,7 @@ impl SoranetHandshake {
 mod accel_tests {
     use super::*;
 
-    #[test]
-    fn accel_parse_respects_enable_simd_flag() {
-        let user = Acceleration {
-            enable_simd: false,
-            enable_cuda: true,
-            enable_metal: true,
-            max_gpus: 0,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: 0,
-            merkle_min_leaves_cuda: 0,
-            prefer_cpu_sha2_max_leaves_aarch64: 0,
-            prefer_cpu_sha2_max_leaves_x86: 0,
-        };
-
-        let actual = user.parse();
-        assert!(!actual.enable_simd);
-        assert!(actual.enable_cuda);
-        assert_eq!(actual.max_gpus, None);
-        assert_eq!(
-            actual.merkle_min_leaves_gpu,
-            defaults::accel::MERKLE_MIN_LEAVES_GPU
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0015, "accel_parse_respects_enable_simd_flag", "user.rs", 15, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6fb3bbce1c4ee1095f192da9b6aac38f0659676607927e2851f35175455aa411", "656235c09dd9ded2d74ad14f1a1ea2f6c896b305c85df0f2f6d4415be59ef3de", 4 => { let user = Acceleration { enable_simd: false, enable_cuda: true, enable_metal: true, max_gpus: 0, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: 0, merkle_min_leaves_cuda: 0, prefer_cpu_sha2_max_leaves_aarch64: 0, prefer_cpu_sha2_max_leaves_x86: 0, }; let actual = user.parse(); assert!(!actual.enable_simd); assert!(actual.enable_cuda); assert_eq!(actual.max_gpus, None); assert_eq!( actual.merkle_min_leaves_gpu, defaults::accel::MERKLE_MIN_LEAVES_GPU ); });
 }
 
 /// PoW admission settings supplied at the user configuration layer.
@@ -6749,37 +6564,7 @@ impl SoranetHandshakePuzzle {
 mod soranet_handshake_puzzle_tests {
     use super::*;
 
-    #[test]
-    fn parse_bounds_argon2_resource_costs() {
-        let upper = SoranetHandshakePuzzle {
-            memory_kib: u32::MAX,
-            time_cost: u32::MAX,
-            lanes: u32::MAX,
-        }
-        .parse();
-        assert_eq!(
-            upper.memory_kib.get(),
-            iroha_crypto::soranet::puzzle::MAX_MEMORY_KIB
-        );
-        assert_eq!(
-            upper.time_cost.get(),
-            iroha_crypto::soranet::puzzle::MAX_TIME_COST
-        );
-        assert_eq!(upper.lanes.get(), iroha_crypto::soranet::puzzle::MAX_LANES);
-
-        let lower = SoranetHandshakePuzzle {
-            memory_kib: 0,
-            time_cost: 0,
-            lanes: 0,
-        }
-        .parse();
-        assert_eq!(
-            lower.memory_kib.get(),
-            iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB
-        );
-        assert_eq!(lower.time_cost.get(), 1);
-        assert_eq!(lower.lanes.get(), 1);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0016, "parse_bounds_argon2_resource_costs", "user.rs", 16, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "622d70a8efbec34ed30ef9d2e62a8b13c3c2dfd9affe1c72f40f298c0b0da54f", "3b1f5623adb056cce212536d4ee733b5007c2e342889f21dac0b22b550462c10", 6 => { let upper = SoranetHandshakePuzzle { memory_kib: u32::MAX, time_cost: u32::MAX, lanes: u32::MAX, } .parse(); assert_eq!( upper.memory_kib.get(), iroha_crypto::soranet::puzzle::MAX_MEMORY_KIB ); assert_eq!( upper.time_cost.get(), iroha_crypto::soranet::puzzle::MAX_TIME_COST ); assert_eq!(upper.lanes.get(), iroha_crypto::soranet::puzzle::MAX_LANES); let lower = SoranetHandshakePuzzle { memory_kib: 0, time_cost: 0, lanes: 0, } .parse(); assert_eq!( lower.memory_kib.get(), iroha_crypto::soranet::puzzle::MIN_MEMORY_KIB ); assert_eq!(lower.time_cost.get(), 1); assert_eq!(lower.lanes.get(), 1); });
 }
 
 /// User-level configuration container for SoraNet privacy telemetry.
@@ -7155,140 +6940,33 @@ mod soranet_vpn_tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "network.soranet_vpn.flow_label_bits must be 24")]
-    fn soranet_vpn_rejects_invalid_flow_label_bits() {
-        let cfg = SoranetVpn {
-            flow_label_bits: 23,
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "network.soranet_vpn.flow_label_bits must be 24")] sync config_user_case_0017, "soranet_vpn_rejects_invalid_flow_label_bits", "user.rs", 17, "4886607c96566e53a310f70e9852825d186e277d0f4528a2fd3f9dce0c4fbde3", "54f7db296a7f5ee1988d197e5df1b7d6e0e24f40502fed3d6007136e8eadce6e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { flow_label_bits: 23, ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "network.soranet_vpn.cell_size_bytes must equal")]
-    fn soranet_vpn_rejects_mismatched_cell_size_bytes() {
-        let cfg = SoranetVpn {
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES.saturating_add(1),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "network.soranet_vpn.cell_size_bytes must equal")] sync config_user_case_0018, "soranet_vpn_rejects_mismatched_cell_size_bytes", "user.rs", 18, "5dca215793fc3cad6a2f871101bd6b6951a538d35009eb834ca78588e78ec8e5", "10a40ebbb0eedac12130cd49e4fcd5dfcb8c4cfa2eee2257d45ac5eb7d66cc49", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES.saturating_add(1), ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    fn soranet_vpn_allows_zero_cover_ratio() {
-        let cfg = SoranetVpn {
-            cover_to_data_per_mille: 0,
-            ..SoranetVpn::default()
-        };
-        let parsed = cfg.parse();
-        assert_eq!(0, parsed.cover_to_data_per_mille);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0019, "soranet_vpn_allows_zero_cover_ratio", "user.rs", 19, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fef533720160e8ae0cfa7c998d08766310640583e886d9cb03c17f15257bb04c", "9a456750f0c200c3561eca8a3da44e847830f64c250c0c619ce115ec5f8b44cf", 1 => { let cfg = SoranetVpn { cover_to_data_per_mille: 0, ..SoranetVpn::default() }; let parsed = cfg.parse(); assert_eq!(0, parsed.cover_to_data_per_mille); });
 
-    #[test]
-    fn soranet_vpn_accepts_maximum_lease_secs() {
-        let cfg = SoranetVpn {
-            lease_secs: u64::from(u32::MAX),
-            exit_class: "HIGH_SECURITY".to_string(),
-            ..SoranetVpn::default()
-        };
-        let parsed = cfg.parse();
-        assert_eq!(u64::from(u32::MAX), parsed.lease.as_secs());
-        assert_eq!("high-security", parsed.exit_class);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0020, "soranet_vpn_accepts_maximum_lease_secs", "user.rs", 20, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "88004bfe9a1f97820e9abcd098f85d73af5849ad5bc704eb163934095de5fd5b", "d93144085354b439e3ac5bbb59ee3b59cc75fa66e2c12686ae1e709e903e560f", 2 => { let cfg = SoranetVpn { lease_secs: u64::from(u32::MAX), exit_class: "HIGH_SECURITY".to_string(), ..SoranetVpn::default() }; let parsed = cfg.parse(); assert_eq!(u64::from(u32::MAX), parsed.lease.as_secs()); assert_eq!("high-security", parsed.exit_class); });
 
-    #[test]
-    fn soranet_vpn_accepts_helper_ticket_secret_hex() {
-        let cfg = SoranetVpn {
-            helper_ticket_secret_hex: Some("ab".repeat(32)),
-            ..SoranetVpn::default()
-        };
-        let parsed = cfg.parse();
-        assert_eq!(Some([0xAB; 32]), parsed.helper_ticket_secret);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0021, "soranet_vpn_accepts_helper_ticket_secret_hex", "user.rs", 21, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f2f29e91453181fc64e6b4621e16c26dc2a779155accfc5e6760d989279b4ec0", "dd55f4f4a030c995f385898d5a62dc63f74cd58518f1a11e3a8ef8ba51ef055b", 1 => { let cfg = SoranetVpn { helper_ticket_secret_hex: Some("ab".repeat(32)), ..SoranetVpn::default() }; let parsed = cfg.parse(); assert_eq!(Some([0xAB; 32]), parsed.helper_ticket_secret); });
 
-    #[test]
-    fn soranet_vpn_defaults_to_disabled() {
-        let parsed = SoranetVpn::default().parse();
-        assert!(!parsed.enabled);
-        assert_eq!(parsed.route_pushes, defaults::soranet::vpn::route_pushes());
-        assert_eq!(parsed.dns_servers, defaults::soranet::vpn::dns_servers());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0022, "soranet_vpn_defaults_to_disabled", "user.rs", 22, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f99f70860f55de8da3c38d98eba986ad0e31602702fc1c7b110f8c67d215fd8", "03cb64721dfd1f8d6c380cbd15a5bbd00eeb383ff28bd9ca09e4d71f0763fde4", 3 => { let parsed = SoranetVpn::default().parse(); assert!(!parsed.enabled); assert_eq!(parsed.route_pushes, defaults::soranet::vpn::route_pushes()); assert_eq!(parsed.dns_servers, defaults::soranet::vpn::dns_servers()); });
 
-    #[test]
-    #[should_panic(expected = "helper_ticket_secret_hex must be set when VPN is enabled")]
-    fn soranet_vpn_enabled_requires_helper_ticket_secret() {
-        let cfg = SoranetVpn {
-            enabled: true,
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "helper_ticket_secret_hex must be set when VPN is enabled")] sync config_user_case_0023, "soranet_vpn_enabled_requires_helper_ticket_secret", "user.rs", 23, "063428a289d25ed35096e50a67ee8da315d1c28f59c39507d727fb4bc580f629", "15c4e6920acd6207fe370e7083fdf1dccc3bf0f47802a7c610714a3ad561e793", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { enabled: true, ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "relay_id_hex must be set when VPN is enabled")]
-    fn soranet_vpn_enabled_requires_relay_identity() {
-        let cfg = SoranetVpn {
-            enabled: true,
-            helper_ticket_secret_hex: Some("ab".repeat(32)),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "relay_id_hex must be set when VPN is enabled")] sync config_user_case_0024, "soranet_vpn_enabled_requires_relay_identity", "user.rs", 24, "4ecf6d72e671a7ffc8deee8a77501196640bd6f7a576dd031283e306498b8a79", "84a309800c4cb63f7007b47c0d8ac1810dc832152c01146854c80bba43e29b9f", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { enabled: true, helper_ticket_secret_hex: Some("ab".repeat(32)), ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "guard_directory_path must be set when VPN is enabled")]
-    fn soranet_vpn_enabled_requires_guard_directory_path() {
-        let mut cfg = enabled_vpn_config();
-        cfg.guard_directory_path = None;
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "guard_directory_path must be set when VPN is enabled")] sync config_user_case_0025, "soranet_vpn_enabled_requires_guard_directory_path", "user.rs", 25, "50995c446f13fc5a28a13a86777bcb40e54afc1c8469940d48c9bb68f7fa1fe8", "344af57677e3419e9894cd4b058339cc2836e161c2ffbd878f1dbe82c02ad340", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut cfg = enabled_vpn_config(); cfg.guard_directory_path = None; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "guard_directory_digest_hex must be set when VPN is enabled")]
-    fn soranet_vpn_enabled_requires_guard_directory_digest() {
-        let mut cfg = enabled_vpn_config();
-        cfg.guard_directory_digest_hex = None;
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "guard_directory_digest_hex must be set when VPN is enabled")] sync config_user_case_0026, "soranet_vpn_enabled_requires_guard_directory_digest", "user.rs", 26, "5c29414b52a99e6da5a599486447728326d6b688674a857fb0d91644529f7347", "40176167bf220bd3141ca593b0b9c2b93f9d059738e3f2d165bef2a1640e3541", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut cfg = enabled_vpn_config(); cfg.guard_directory_digest_hex = None; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "exactly 64 lowercase hexadecimal characters")]
-    fn soranet_vpn_rejects_noncanonical_trust_digest_hex() {
-        let mut cfg = enabled_vpn_config();
-        cfg.guard_directory_digest_hex = Some("CD".repeat(32));
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "exactly 64 lowercase hexadecimal characters")] sync config_user_case_0027, "soranet_vpn_rejects_noncanonical_trust_digest_hex", "user.rs", 27, "9a016d0c8d652390641d93c548a80ce2bb37cda34e6b163d3ea9906f98a619bc", "9a03a5eb80c6edf249b169d6d4e11f081be6cb7d551a9330ef3830db658ae467", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut cfg = enabled_vpn_config(); cfg.guard_directory_digest_hex = Some("CD".repeat(32)); let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "lease_secs exceeds u32")]
-    fn soranet_vpn_rejects_overflowing_lease_secs() {
-        let cfg = SoranetVpn {
-            lease_secs: u64::from(u32::MAX) + 1,
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "lease_secs exceeds u32")] sync config_user_case_0028, "soranet_vpn_rejects_overflowing_lease_secs", "user.rs", 28, "d53a3ec3eb7673c5f67964734b5158cac520c4685e8dded6a9efd4eb8f67fdff", "b10b51473f7318c8eb61b2c83592537d93f71194bcbf99a85b037e2b3565af2f", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { lease_secs: u64::from(u32::MAX) + 1, ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "helper_ticket_secret_hex must decode to 32 bytes")]
-    fn soranet_vpn_rejects_short_helper_ticket_secret_hex() {
-        let cfg = SoranetVpn {
-            helper_ticket_secret_hex: Some("ab".repeat(16)),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "helper_ticket_secret_hex must decode to 32 bytes")] sync config_user_case_0029, "soranet_vpn_rejects_short_helper_ticket_secret_hex", "user.rs", 29, "31cb4d3cd1fb1d3ed4fc779ea204e7777317f1918c99090aed5cd6690dcd3133", "d851f37a40b1efeedba2da45dfc06a426138422283b25bf3063fe7f37957eacb", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { helper_ticket_secret_hex: Some("ab".repeat(16)), ..SoranetVpn::default() }; let _ = cfg.parse(); });
 
-    #[test]
-    #[should_panic(expected = "exit_class must be standard|low-latency|high-security")]
-    fn soranet_vpn_rejects_unknown_exit_class() {
-        let cfg = SoranetVpn {
-            exit_class: "ultra".to_string(),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "exit_class must be standard|low-latency|high-security")] sync config_user_case_0030, "soranet_vpn_rejects_unknown_exit_class", "user.rs", 30, "1c6387a62d715ab3f14bc7696e1a8ab497448decc1a43776dd64d814391967aa", "07bd7aff33e77389ce0443d5ad54f1c61752b286ad8a9bcf685ace585d20b2bc", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cfg = SoranetVpn { exit_class: "ultra".to_string(), ..SoranetVpn::default() }; let _ = cfg.parse(); });
 }
 
 /// User-level configuration container for `Network`.
@@ -8125,52 +7803,13 @@ mod network_scion_route_tests {
             .expect("generate checked SCION route Ed25519 peer key fixture")
     }
 
-    #[test]
-    fn scion_route_fixture_uses_checked_ed25519_key_generation() {
-        let key_pair = checked_scion_route_ed25519_peer_key_fixture();
-        let algorithm = key_pair
-            .public_key()
-            .try_algorithm()
-            .expect("SCION route fixture peer key advertises a valid algorithm");
+    config_user_logical_case!(#[test] sync config_user_case_0031, "scion_route_fixture_uses_checked_ed25519_key_generation", "user.rs", 31, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "00e00e26b114f706f73d9610427f487043981ceb407ee879350468c96dc2978f", "0f2d8be7e2689c0a6311dbe9825dc4be46ff59cf4629c981bad26ea279bca8ac", 1 => { let key_pair = checked_scion_route_ed25519_peer_key_fixture(); let algorithm = key_pair .public_key() .try_algorithm() .expect("SCION route fixture peer key advertises a valid algorithm"); assert_eq!(algorithm, Algorithm::Ed25519); });
 
-        assert_eq!(algorithm, Algorithm::Ed25519);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0032, "parse_scion_routes_accepts_peer_key_map", "user.rs", 32, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e0ef4a31c8d249709c73ef41e89a86354270c96f1c5d812249ee9e0b1e035cba", "69b1663f34a30e231327ea7259b4d6305a295fcd01398b5e63916d95e1250449", 1 => { let peer_key = checked_scion_route_ed25519_peer_key_fixture() .public_key() .to_string(); let mut routes = BTreeMap::new(); routes.insert( peer_key.clone(), "scion-gateway.example.com:30257".to_owned(), ); let parsed = Network::parse_scion_routes(routes); let peer_id = peer_key.parse::<PeerId>().expect("peer id should parse"); let route = parsed.get(&peer_id).expect("route should exist"); assert_eq!("scion-gateway.example.com:30257", route.to_string()); });
 
-    #[test]
-    fn parse_scion_routes_accepts_peer_key_map() {
-        let peer_key = checked_scion_route_ed25519_peer_key_fixture()
-            .public_key()
-            .to_string();
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            peer_key.clone(),
-            "scion-gateway.example.com:30257".to_owned(),
-        );
+    config_user_logical_case!(#[test] #[should_panic(expected = "network.scion_routes key")] sync config_user_case_0033, "parse_scion_routes_rejects_invalid_peer_key", "user.rs", 33, "f8c287b45e5baad34241c300ca0bcef03adc1c159db526f7add3e2b1e94b00e2", "6c1b7c938cf7455f1040fe33bdb31c35601229818342e149b0bb7e968c722c3e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut routes = BTreeMap::new(); routes.insert("not-a-peer-key".to_owned(), "127.0.0.1:30257".to_owned()); let _ = Network::parse_scion_routes(routes); });
 
-        let parsed = Network::parse_scion_routes(routes);
-        let peer_id = peer_key.parse::<PeerId>().expect("peer id should parse");
-        let route = parsed.get(&peer_id).expect("route should exist");
-        assert_eq!("scion-gateway.example.com:30257", route.to_string());
-    }
-
-    #[test]
-    #[should_panic(expected = "network.scion_routes key")]
-    fn parse_scion_routes_rejects_invalid_peer_key() {
-        let mut routes = BTreeMap::new();
-        routes.insert("not-a-peer-key".to_owned(), "127.0.0.1:30257".to_owned());
-        let _ = Network::parse_scion_routes(routes);
-    }
-
-    #[test]
-    #[should_panic(expected = "network.scion_routes[")]
-    fn parse_scion_routes_rejects_invalid_route() {
-        let peer_key = checked_scion_route_ed25519_peer_key_fixture()
-            .public_key()
-            .to_string();
-        let mut routes = BTreeMap::new();
-        routes.insert(peer_key, "not-a-socket-address".to_owned());
-        let _ = Network::parse_scion_routes(routes);
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "network.scion_routes[")] sync config_user_case_0034, "parse_scion_routes_rejects_invalid_route", "user.rs", 34, "3e6cac1180b97f80728e8207e122b3d0e4c4e67984dd5923bfcbaccfe15d4b15", "9bf37d8e338ddfd818e49d763a44b0c987a314e0453d4d42beb06cad60c83144", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let peer_key = checked_scion_route_ed25519_peer_key_fixture() .public_key() .to_string(); let mut routes = BTreeMap::new(); routes.insert(peer_key, "not-a-socket-address".to_owned()); let _ = Network::parse_scion_routes(routes); });
 }
 
 /// User-level configuration container for `Queue`.
@@ -9304,97 +8943,16 @@ impl StreamingSoravpn {
 mod streaming_soranet_tests {
     use super::*;
 
-    #[test]
-    fn streaming_soranet_rejects_zero_window_segments() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let config = StreamingSoranet {
-            enabled: true,
-            exit_multiaddr: WithOrigin::inline(
-                defaults::streaming::soranet::EXIT_MULTIADDR.to_string(),
-            ),
-            padding_budget_ms: WithOrigin::inline(defaults::streaming::soranet::padding_budget_ms()),
-            access_kind: WithOrigin::inline(defaults::streaming::soranet::ACCESS_KIND.to_string()),
-            channel_salt: None,
-            provision_spool_dir: WithOrigin::inline(PathBuf::from(
-                defaults::streaming::soranet::PROVISION_SPOOL_DIR,
-            )),
-            provision_spool_max_bytes: WithOrigin::inline(
-                defaults::streaming::soranet::PROVISION_SPOOL_MAX_BYTES,
-            ),
-            provision_window_segments: WithOrigin::inline(0),
-            provision_queue_capacity: WithOrigin::inline(
-                defaults::streaming::soranet::PROVISION_QUEUE_CAPACITY,
-            ),
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0035, "streaming_soranet_rejects_zero_window_segments", "user.rs", 35, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c0f464cc9b37f1c110fab4693a1efe2a0e1c3112d61bd5c4195e6db9dc5dafd5", "b2f7a44ac3f9048569f5153bb21b8cf64d6d63eea6633a0ec470c8e049e314d4", 2 => { let mut emitter = Emitter::<ParseError>::new(); let config = StreamingSoranet { enabled: true, exit_multiaddr: WithOrigin::inline( defaults::streaming::soranet::EXIT_MULTIADDR.to_string(), ), padding_budget_ms: WithOrigin::inline(defaults::streaming::soranet::padding_budget_ms()), access_kind: WithOrigin::inline(defaults::streaming::soranet::ACCESS_KIND.to_string()), channel_salt: None, provision_spool_dir: WithOrigin::inline(PathBuf::from( defaults::streaming::soranet::PROVISION_SPOOL_DIR, )), provision_spool_max_bytes: WithOrigin::inline( defaults::streaming::soranet::PROVISION_SPOOL_MAX_BYTES, ), provision_window_segments: WithOrigin::inline(0), provision_queue_capacity: WithOrigin::inline( defaults::streaming::soranet::PROVISION_QUEUE_CAPACITY, ), }; assert!(config.parse(&mut emitter).is_none()); let err = emitter .into_result() .expect_err("zero window segments must be rejected"); let debug = format!("{err:?}"); assert!( debug.contains("streaming.soranet.provision_window_segments"), "unexpected error payload: {debug}" ); });
 
-        assert!(config.parse(&mut emitter).is_none());
-        let err = emitter
-            .into_result()
-            .expect_err("zero window segments must be rejected");
-        let debug = format!("{err:?}");
-        assert!(
-            debug.contains("streaming.soranet.provision_window_segments"),
-            "unexpected error payload: {debug}"
-        );
-    }
-
-    #[test]
-    fn streaming_soranet_rejects_zero_queue_capacity() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let config = StreamingSoranet {
-            enabled: true,
-            exit_multiaddr: WithOrigin::inline(
-                defaults::streaming::soranet::EXIT_MULTIADDR.to_string(),
-            ),
-            padding_budget_ms: WithOrigin::inline(defaults::streaming::soranet::padding_budget_ms()),
-            access_kind: WithOrigin::inline(defaults::streaming::soranet::ACCESS_KIND.to_string()),
-            channel_salt: None,
-            provision_spool_dir: WithOrigin::inline(PathBuf::from(
-                defaults::streaming::soranet::PROVISION_SPOOL_DIR,
-            )),
-            provision_spool_max_bytes: WithOrigin::inline(
-                defaults::streaming::soranet::PROVISION_SPOOL_MAX_BYTES,
-            ),
-            provision_window_segments: WithOrigin::inline(
-                defaults::streaming::soranet::PROVISION_WINDOW_SEGMENTS,
-            ),
-            provision_queue_capacity: WithOrigin::inline(0),
-        };
-
-        assert!(config.parse(&mut emitter).is_none());
-        let err = emitter
-            .into_result()
-            .expect_err("zero queue capacity must be rejected");
-        let debug = format!("{err:?}");
-        assert!(
-            debug.contains("streaming.soranet.provision_queue_capacity"),
-            "unexpected error payload: {debug}"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0036, "streaming_soranet_rejects_zero_queue_capacity", "user.rs", 36, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "aa1725425c9f0b1136a362d9bfb698868f7dfdf2bc7ef314af2bcab28f813563", "12668dc78b221a56155cb6b766afa7b9f153cd4a9e713f59026f4b267926270c", 2 => { let mut emitter = Emitter::<ParseError>::new(); let config = StreamingSoranet { enabled: true, exit_multiaddr: WithOrigin::inline( defaults::streaming::soranet::EXIT_MULTIADDR.to_string(), ), padding_budget_ms: WithOrigin::inline(defaults::streaming::soranet::padding_budget_ms()), access_kind: WithOrigin::inline(defaults::streaming::soranet::ACCESS_KIND.to_string()), channel_salt: None, provision_spool_dir: WithOrigin::inline(PathBuf::from( defaults::streaming::soranet::PROVISION_SPOOL_DIR, )), provision_spool_max_bytes: WithOrigin::inline( defaults::streaming::soranet::PROVISION_SPOOL_MAX_BYTES, ), provision_window_segments: WithOrigin::inline( defaults::streaming::soranet::PROVISION_WINDOW_SEGMENTS, ), provision_queue_capacity: WithOrigin::inline(0), }; assert!(config.parse(&mut emitter).is_none()); let err = emitter .into_result() .expect_err("zero queue capacity must be rejected"); let debug = format!("{err:?}"); assert!( debug.contains("streaming.soranet.provision_queue_capacity"), "unexpected error payload: {debug}" ); });
 }
 
 #[cfg(test)]
 mod streaming_soravpn_tests {
     use super::*;
 
-    #[test]
-    fn streaming_soravpn_rejects_empty_spool_dir() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let config = StreamingSoravpn {
-            provision_spool_dir: WithOrigin::inline(PathBuf::new()),
-            provision_spool_max_bytes: WithOrigin::inline(Bytes(0)),
-        };
-
-        assert!(config.parse(&mut emitter).is_none());
-        let err = emitter
-            .into_result()
-            .expect_err("empty spool dir must be rejected");
-        let debug = format!("{err:?}");
-        assert!(
-            debug.contains("streaming.soravpn.provision_spool_dir"),
-            "unexpected error payload: {debug}"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0037, "streaming_soravpn_rejects_empty_spool_dir", "user.rs", 37, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a76a5b26a1c95dc9b05adc4a660d28ff4f10f1b233251b33d51b29d8d9490afe", "5a7ae1ccc84c5140ad838ac42e1038120474db0640068dbc7dd243d971853b06", 2 => { let mut emitter = Emitter::<ParseError>::new(); let config = StreamingSoravpn { provision_spool_dir: WithOrigin::inline(PathBuf::new()), provision_spool_max_bytes: WithOrigin::inline(Bytes(0)), }; assert!(config.parse(&mut emitter).is_none()); let err = emitter .into_result() .expect_err("empty spool dir must be rejected"); let debug = format!("{err:?}"); assert!( debug.contains("streaming.soravpn.provision_spool_dir"), "unexpected error payload: {debug}" ); });
 }
 
 /// Cryptography configuration (user view).
@@ -9605,7 +9163,10 @@ pub struct Nexus {
     /// Optional explicit lane catalog entries.
     #[config(default)]
     pub lane_catalog: Vec<LaneDescriptor>,
-    /// Optional data-space catalog entries.
+    /// Optional physical data-space catalog entries.
+    ///
+    /// Lanes and namespaces reference these entries but never create them
+    /// implicitly.
     #[config(default)]
     pub dataspace_catalog: Vec<DataSpaceDescriptor>,
     /// Public-lane staking guardrails.
@@ -9852,7 +9413,7 @@ pub struct LaneDescriptor {
     pub alias: Option<String>,
     /// Optional description for documentation and dashboards.
     pub description: Option<String>,
-    /// Dataspace alias this lane belongs to.
+    /// Physical dataspace alias this logical lane belongs to.
     pub dataspace: Option<String>,
     /// Storage profile identifier (`full_replica`, `commitment_only`, `split_replica`).
     pub storage: Option<String>,
@@ -9875,10 +9436,10 @@ pub struct LaneDescriptor {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// User-level configuration container for `DataSpaceDescriptor`.
+/// User-level configuration for one physical execution, storage, and validator boundary.
 #[derive(Debug, Clone, ReadConfig, Default, norito::JsonDeserialize)]
 pub struct DataSpaceDescriptor {
-    /// Human-readable alias.
+    /// Human-readable dataspace alias, independent of lane and namespace aliases.
     pub alias: Option<String>,
     /// Explicit numerical identifier override.
     pub id: Option<u64>,
@@ -10461,116 +10022,21 @@ mod nexus_asset_selector_tests {
             .expect("generate checked Nexus contract Ed25519 account key fixture")
     }
 
-    #[test]
-    fn nexus_contract_fixture_uses_checked_ed25519_key_generation() {
-        let key_pair = checked_nexus_contract_ed25519_key_fixture();
-        let algorithm = key_pair
-            .public_key()
-            .try_algorithm()
-            .expect("Nexus contract fixture account key advertises a valid algorithm");
+    config_user_logical_case!(#[test] sync config_user_case_0038, "nexus_contract_fixture_uses_checked_ed25519_key_generation", "user.rs", 38, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c878fc01b10f9bed0d0beca5afb226b4bdb42d35998f5ef8511cf43a56585102", "0f2d8be7e2689c0a6311dbe9825dc4be46ff59cf4629c981bad26ea279bca8ac", 1 => { let key_pair = checked_nexus_contract_ed25519_key_fixture(); let algorithm = key_pair .public_key() .try_algorithm() .expect("Nexus contract fixture account key advertises a valid algorithm"); assert_eq!(algorithm, Algorithm::Ed25519); });
 
-        assert_eq!(algorithm, Algorithm::Ed25519);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0039, "nexus_staking_parse_accepts_asset_alias_selector", "user.rs", 39, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c78753c6e5eab75fe70c0d58a7244ab7ba7edaf5b2a5a490e6290aba3532825f", "294d501c29f708b2f6d1e67a1328096b4f941f65176d30a2b41b7fc9ebee0ecb", 2 => { let cfg = NexusStaking { stake_asset_id: "xor#universal".to_owned(), ..NexusStaking::default() }; let mut emitter = Emitter::new(); let parsed = cfg .parse(&mut emitter) .expect("staking config should parse"); assert_eq!(parsed.stake_asset_id, "xor#universal"); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn nexus_staking_parse_accepts_asset_alias_selector() {
-        let cfg = NexusStaking {
-            stake_asset_id: "xor#universal".to_owned(),
-            ..NexusStaking::default()
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0040, "nexus_fees_parse_rejects_invalid_asset_selector", "user.rs", 40, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ec30b94cc89283655d59921a1737f5a8daf867e03ce8a700f02e65074e72a636", "40c5f3d4fa4de929ac98638acd6897165bdfba9284ad597c4e666545868c7168", 2 => { let cfg = NexusFees { fee_asset_id: "invalid selector".to_owned(), ..NexusFees::default() }; let mut emitter = Emitter::new(); assert!(cfg.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut emitter = Emitter::new();
-        let parsed = cfg
-            .parse(&mut emitter)
-            .expect("staking config should parse");
+    config_user_logical_case!(#[test] sync config_user_case_0041, "nexus_fees_parse_accepts_xor_alias_selector", "user.rs", 41, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7547923c0de87c80740c1c31c3dc2668d34a9ddb89d30deefa7ef70602a42f31", "99c0a7098b11568544a1392d882a07a45ccbf7d755210814d810eb559cef9276", 2 => { let cfg = NexusFees { fee_asset_id: "xor#universal".to_owned(), ..NexusFees::default() }; let mut emitter = Emitter::new(); let parsed = cfg.parse(&mut emitter).expect("fees config should parse"); assert_eq!(parsed.fee_asset_id, "xor#universal"); assert!(emitter.into_result().is_ok()); });
 
-        assert_eq!(parsed.stake_asset_id, "xor#universal");
-        assert!(emitter.into_result().is_ok());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0042, "nexus_fees_parse_uses_typed_sponsor_vault_custody_account", "user.rs", 42, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "de12dce2cf78d6bf857511a2777f929269f6f95227f98aab52a1ba3399dab09b", "fcfb72281e8de7fddd36d84f68821ecb656125965c62c8c6755c1118849ae6d7", 2 => { let cfg = NexusFees::default(); let mut emitter = Emitter::new(); let parsed = cfg.parse(&mut emitter).expect("fees config should parse"); assert_eq!( parsed.sponsor_vault_custody_account_id, defaults::nexus::fees::sponsor_vault_custody_account_id() ); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn nexus_fees_parse_rejects_invalid_asset_selector() {
-        let cfg = NexusFees {
-            fee_asset_id: "invalid selector".to_owned(),
-            ..NexusFees::default()
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0043, "nexus_fees_parse_rejects_invalid_sponsor_vault_custody_account", "user.rs", 43, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9d4deb21017bc844364f07f44c6820956c6afe0b27dd4c99490d6208590b056f", "4379136319bb40c11c67d8134a904e7ec3fe5651d7bc2b43124c6559527e4b62", 1 => { let result = std::panic::catch_unwind(|| { let cfg = NexusFees { sponsor_vault_custody_account_id: "not-an-account".to_owned(), ..NexusFees::default() }; let mut emitter = Emitter::new(); let _ = cfg.parse(&mut emitter); }); assert!(result.is_err()); });
 
-        let mut emitter = Emitter::new();
-        assert!(cfg.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0044, "nexus_fees_parse_rejects_non_xor_asset_selector", "user.rs", 44, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6d8077382a4454f9e61e3ba369577bf9718442035f4e7b483223d4653cf16968", "40c5f3d4fa4de929ac98638acd6897165bdfba9284ad597c4e666545868c7168", 2 => { let cfg = NexusFees { fee_asset_id: "pkr#paynet".to_owned(), ..NexusFees::default() }; let mut emitter = Emitter::new(); assert!(cfg.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn nexus_fees_parse_accepts_xor_alias_selector() {
-        let cfg = NexusFees {
-            fee_asset_id: "xor#universal".to_owned(),
-            ..NexusFees::default()
-        };
-
-        let mut emitter = Emitter::new();
-        let parsed = cfg.parse(&mut emitter).expect("fees config should parse");
-
-        assert_eq!(parsed.fee_asset_id, "xor#universal");
-        assert!(emitter.into_result().is_ok());
-    }
-
-    #[test]
-    fn nexus_fees_parse_uses_typed_sponsor_vault_custody_account() {
-        let cfg = NexusFees::default();
-        let mut emitter = Emitter::new();
-        let parsed = cfg.parse(&mut emitter).expect("fees config should parse");
-
-        assert_eq!(
-            parsed.sponsor_vault_custody_account_id,
-            defaults::nexus::fees::sponsor_vault_custody_account_id()
-        );
-        assert!(emitter.into_result().is_ok());
-    }
-
-    #[test]
-    fn nexus_fees_parse_rejects_invalid_sponsor_vault_custody_account() {
-        let result = std::panic::catch_unwind(|| {
-            let cfg = NexusFees {
-                sponsor_vault_custody_account_id: "not-an-account".to_owned(),
-                ..NexusFees::default()
-            };
-            let mut emitter = Emitter::new();
-            let _ = cfg.parse(&mut emitter);
-        });
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn nexus_fees_parse_rejects_non_xor_asset_selector() {
-        let cfg = NexusFees {
-            fee_asset_id: "pkr#paynet".to_owned(),
-            ..NexusFees::default()
-        };
-
-        let mut emitter = Emitter::new();
-        assert!(cfg.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn nexus_fees_use_nominal_non_negative_quantities() {
-        let cfg = NexusFees::default();
-        for value in [
-            &cfg.base_fee,
-            &cfg.per_byte_fee,
-            &cfg.per_instruction_fee,
-            &cfg.per_gas_unit_fee,
-        ] {
-            value
-                .as_numeric()
-                .validate_decimal()
-                .expect("fee quantity is canonical");
-        }
-        assert!(
-            Quantity::try_from_numeric(iroha_primitives::numeric::Numeric::new(-1_i32, 0)).is_err()
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0045, "nexus_fees_use_nominal_non_negative_quantities", "user.rs", 45, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "37ac8e3f50bfb6aa242c335aae55cd8c7d1642788e34a6e88bb6b48e74b2b309", "eb669dfe0c9fc7fe65ccae756af8bad41f221c07056e5948f06fbf23b8c6cb3b", 1 => { let cfg = NexusFees::default(); for value in [ &cfg.base_fee, &cfg.per_byte_fee, &cfg.per_instruction_fee, &cfg.per_gas_unit_fee, ] { value .as_numeric() .validate_decimal() .expect("fee quantity is canonical"); } assert!( Quantity::try_from_numeric(iroha_primitives::numeric::Numeric::new(-1_i32, 0)).is_err() ); });
 }
 
 /// User-level configuration container for governance catalog.
@@ -12757,30 +12223,9 @@ impl JsonDeserialize for TelemetryMaxRetryDelayExponent {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn telemetry_json_defaults() {
-    let json = r#"{"name":"ops","url":"http://localhost:8180"}"#;
-    let telemetry = norito::json::from_json::<Telemetry>(json).expect("parse telemetry defaults");
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0046, "telemetry_json_defaults", "user.rs", 46, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "0e5c3dc3b08995262ea67585f6ef755351891a2532bd3a99e34751fc84ec5afa", "d1df081fa94533ac7190b0fd7cf416f2457f3f6fa054c8d6b256594d4b92a74b", 10 => { let json = r#"{"name":"ops","url":"http://localhost:8180"}"#; let telemetry = norito::json::from_json::<Telemetry>(json).expect("parse telemetry defaults"); assert_eq!(telemetry.name, "ops"); assert_eq!(telemetry.url.scheme(), "http"); assert_eq!(telemetry.url.host_str(), Some("localhost")); assert_eq!(telemetry.url.port_or_known_default(), Some(8180)); assert!(telemetry.url.path().is_empty() || telemetry.url.path() == "/"); let TelemetryMinRetryPeriod(duration) = telemetry.min_retry_period_ms; assert_eq!(duration.get(), defaults::telemetry::MIN_RETRY_PERIOD); let TelemetryMaxRetryDelayExponent(exponent) = telemetry.max_retry_delay_exponent; assert_eq!(exponent, defaults::telemetry::MAX_RETRY_DELAY_EXPONENT); assert!(telemetry.telegram_bot_key.is_none()); assert!(telemetry.telegram_chat_id.is_none()); assert!(telemetry.telegram_targets.is_none()); });
 
-    assert_eq!(telemetry.name, "ops");
-    assert_eq!(telemetry.url.scheme(), "http");
-    assert_eq!(telemetry.url.host_str(), Some("localhost"));
-    assert_eq!(telemetry.url.port_or_known_default(), Some(8180));
-    assert!(telemetry.url.path().is_empty() || telemetry.url.path() == "/");
-    let TelemetryMinRetryPeriod(duration) = telemetry.min_retry_period_ms;
-    assert_eq!(duration.get(), defaults::telemetry::MIN_RETRY_PERIOD);
-    let TelemetryMaxRetryDelayExponent(exponent) = telemetry.max_retry_delay_exponent;
-    assert_eq!(exponent, defaults::telemetry::MAX_RETRY_DELAY_EXPONENT);
-    assert!(telemetry.telegram_bot_key.is_none());
-    assert!(telemetry.telegram_chat_id.is_none());
-    assert!(telemetry.telegram_targets.is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn telemetry_json_optional_fields() {
-    let json = r#"{
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0047, "telemetry_json_optional_fields", "user.rs", 47, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "eb2c69fc6c312612929d7764e595cf518351c0a6c8398d859e58b108465bbf8c", "b5d6bb5bb9cc9cb79c985f3000b908cbf3e3b0e6a702dfd6bcb375b847234ef0", 9 => { let json = r#"{
         "name": "ops",
         "url": "https://example.com/metrics",
         "telegram_bot_key": "secret",
@@ -12790,112 +12235,17 @@ fn telemetry_json_optional_fields() {
         "telegram_include_metrics": true,
         "telegram_allow_kinds": ["warn"],
         "telegram_deny_kinds": ["debug"]
-    }"#;
+    }"#; let telemetry = norito::json::from_json::<Telemetry>(json).expect("parse telemetry with optional fields"); assert_eq!(telemetry.telegram_bot_key.as_deref(), Some("secret")); assert_eq!( telemetry .telegram_metrics_url .as_ref() .expect("metrics url") .as_str(), "https://example.com/metrics" ); assert_eq!(telemetry.telegram_include_metrics, Some(true)); assert_eq!( telemetry .telegram_rate_per_minute .map(std::num::NonZeroU32::get), Some(3) ); let TelemetryMinRetryPeriod(period_default) = telemetry.min_retry_period_ms; assert_eq!(period_default.get(), defaults::telemetry::MIN_RETRY_PERIOD); let TelemetryMaxRetryDelayExponent(exponent_default) = telemetry.max_retry_delay_exponent; assert_eq!( exponent_default, defaults::telemetry::MAX_RETRY_DELAY_EXPONENT ); let metrics_period = telemetry .telegram_metrics_period_ms .expect("metrics period") .get(); assert_eq!(metrics_period, std::time::Duration::from_millis(5000)); assert_eq!( telemetry.telegram_allow_kinds, Some(vec![String::from("warn")]) ); assert_eq!( telemetry.telegram_deny_kinds, Some(vec![String::from("debug")]) ); });
 
-    let telemetry =
-        norito::json::from_json::<Telemetry>(json).expect("parse telemetry with optional fields");
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0048, "telemetry_json_invalid_url", "user.rs", 48, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "d1aefc9de087c91114f5eef0d025ed7bafc00ddec4a8bf931d4ac187b496ce16", "f42703298283d3a49029f62d81d1d3b41654f1c58c64eff01ab8cd913ac0f044", 1 => { let json = r#"{"name":"ops","url":"not a url"}"#; let err = norito::json::from_json::<Telemetry>(json).expect_err("reject invalid url"); assert!(err.to_string().contains("invalid field `url`")); });
 
-    assert_eq!(telemetry.telegram_bot_key.as_deref(), Some("secret"));
-    assert_eq!(
-        telemetry
-            .telegram_metrics_url
-            .as_ref()
-            .expect("metrics url")
-            .as_str(),
-        "https://example.com/metrics"
-    );
-    assert_eq!(telemetry.telegram_include_metrics, Some(true));
-    assert_eq!(
-        telemetry
-            .telegram_rate_per_minute
-            .map(std::num::NonZeroU32::get),
-        Some(3)
-    );
-    let TelemetryMinRetryPeriod(period_default) = telemetry.min_retry_period_ms;
-    assert_eq!(period_default.get(), defaults::telemetry::MIN_RETRY_PERIOD);
-    let TelemetryMaxRetryDelayExponent(exponent_default) = telemetry.max_retry_delay_exponent;
-    assert_eq!(
-        exponent_default,
-        defaults::telemetry::MAX_RETRY_DELAY_EXPONENT
-    );
-    let metrics_period = telemetry
-        .telegram_metrics_period_ms
-        .expect("metrics period")
-        .get();
-    assert_eq!(metrics_period, std::time::Duration::from_millis(5000));
-    assert_eq!(
-        telemetry.telegram_allow_kinds,
-        Some(vec![String::from("warn")])
-    );
-    assert_eq!(
-        telemetry.telegram_deny_kinds,
-        Some(vec![String::from("debug")])
-    );
-}
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0049, "telemetry_redaction_mode_round_trips", "user.rs", 49, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "b00bafe018174be52caec0d9d480078df7cc3e7e85aabe0679acff87502e1f09", "053f7237e7579b0d24162b69bd09d9d333988ee01184973136fbc1045d9b78e8", 2 => { let json = r#""allowlist""#; let mode = norito::json::from_json::<TelemetryRedactionMode>(json).expect("parse redaction mode"); assert_eq!(mode, TelemetryRedactionMode::Allowlist); let mut out = String::new(); mode.json_serialize(&mut out); assert_eq!(out, "\"allowlist\""); });
 
-#[cfg(test)]
-#[test]
-fn telemetry_json_invalid_url() {
-    let json = r#"{"name":"ops","url":"not a url"}"#;
-    let err = norito::json::from_json::<Telemetry>(json).expect_err("reject invalid url");
-    assert!(err.to_string().contains("invalid field `url`"));
-}
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0050, "telemetry_signing_key_parses_hex", "user.rs", 50, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "d54da85954e02453b090e90692df19cd1081b3b60d5a0245d3a281029886fd5d", "7696162f8d1760f0af53f44357843ac7a3cffa1e828df51e1fd04634f8df7b7c", 2 => { let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"; let parsed = parse_telemetry_signing_key(key).expect("parse key"); assert_eq!(parsed[0], 0); assert_eq!(parsed[31], 0x1f); });
 
-#[cfg(test)]
-#[test]
-fn telemetry_redaction_mode_round_trips() {
-    let json = r#""allowlist""#;
-    let mode =
-        norito::json::from_json::<TelemetryRedactionMode>(json).expect("parse redaction mode");
-    assert_eq!(mode, TelemetryRedactionMode::Allowlist);
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0051, "telemetry_signing_key_rejects_wrong_length", "user.rs", 51, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "22d174f7fd62d7e01bb52d99739cdff3950c34332a60da44d4154c88e3770fe2", "daa7036215cc02370f11e61a8b6d7361e395a5fc857933410c662776483c901c", 1 => { let err = parse_telemetry_signing_key("deadbeef").expect_err("reject short key"); assert!(err.contains("must be 32 bytes")); });
 
-    let mut out = String::new();
-    mode.json_serialize(&mut out);
-    assert_eq!(out, "\"allowlist\"");
-}
-
-#[cfg(test)]
-#[test]
-fn telemetry_signing_key_parses_hex() {
-    let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-    let parsed = parse_telemetry_signing_key(key).expect("parse key");
-    assert_eq!(parsed[0], 0);
-    assert_eq!(parsed[31], 0x1f);
-}
-
-#[cfg(test)]
-#[test]
-fn telemetry_signing_key_rejects_wrong_length() {
-    let err = parse_telemetry_signing_key("deadbeef").expect_err("reject short key");
-    assert!(err.contains("must be 32 bytes"));
-}
-
-#[cfg(test)]
-#[test]
-fn telemetry_integrity_state_dir_resolves_relative_path() {
-    use std::path::Path;
-
-    let origin = ParameterOrigin::file(
-        ParameterId::from(["telemetry_integrity", "state_dir"]),
-        PathBuf::from("/config/root/config.toml"),
-    );
-    let state_dir = WithOrigin::new(PathBuf::from("telemetry-state"), origin);
-    let integrity = TelemetryIntegrity {
-        enabled: true,
-        state_dir: Some(state_dir),
-        signing_key_hex: None,
-        signing_key_id: None,
-    };
-
-    let mut emitter = Emitter::new();
-    let parsed = integrity.parse(&mut emitter);
-    emitter.into_result().expect("state dir parse error");
-
-    assert_eq!(
-        parsed.state_dir.as_deref(),
-        Some(Path::new("/config/root/telemetry-state"))
-    );
-}
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0052, "telemetry_integrity_state_dir_resolves_relative_path", "user.rs", 52, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "b5f6d9de019fdaaf7daee4371f02817882a94ac1a341461d93a6a3f5397c4473", "03e96b63770f75098fcca492284c9eb51343cc939b15143e8d29e0b832dd6fac", 1 => { use std::path::Path; let origin = ParameterOrigin::file( ParameterId::from(["telemetry_integrity", "state_dir"]), PathBuf::from("/config/root/config.toml"), ); let state_dir = WithOrigin::new(PathBuf::from("telemetry-state"), origin); let integrity = TelemetryIntegrity { enabled: true, state_dir: Some(state_dir), signing_key_hex: None, signing_key_id: None, }; let mut emitter = Emitter::new(); let parsed = integrity.parse(&mut emitter); emitter.into_result().expect("state dir parse error"); assert_eq!( parsed.state_dir.as_deref(), Some(Path::new("/config/root/telemetry-state")) ); });
 
 impl From<Telemetry> for actual::Telemetry {
     fn from(
@@ -14262,10 +13612,14 @@ pub struct Torii {
     /// Maximum concurrent heavy query executions admitted by Torii.
     #[config(default = "defaults::torii::QUERY_HEAVY_MAX_INFLIGHT")]
     pub query_heavy_max_inflight: NonZeroUsize,
+    /// Aggregate bytes for signed-query ingress and cross-dataspace fanout.
+    #[config(default = "defaults::torii::QUERY_FANOUT_MAX_RETAINED_BYTES")]
+    pub query_fanout_max_retained_bytes: Bytes<u64>,
+    /// Absolute deadline for reading one admitted App API routed-read body.
+    #[config(default = "app_routed_read_config::default_body_timeout()")]
+    pub app_api_routed_read_body_read_timeout_ms: DurationMs,
     /// Maximum time a query waits for execution capacity before Torii rejects it.
-    #[config(
-        default = "DurationMs(std::time::Duration::from_millis(defaults::torii::QUERY_QUEUE_TIMEOUT_MS))"
-    )]
+    #[config(default = "app_routed_read_config::default_query_timeout()")]
     pub query_queue_timeout_ms: DurationMs,
     /// Capacity of the broadcast channel used for Torii events/SSE/webhooks.
     #[config(default = "default_events_buffer_capacity()")]
@@ -14509,6 +13863,18 @@ pub struct Torii {
         default = "defaults::torii::ZK_PROVER_REPORTS_TTL_SECS"
     )]
     pub zk_prover_reports_ttl_secs: u64,
+    /// Maximum number of background ZK prover reports retained on disk.
+    #[config(
+        env = "TORII_ZK_PROVER_REPORTS_MAX_COUNT",
+        default = "defaults::torii::ZK_PROVER_REPORTS_MAX_COUNT"
+    )]
+    pub zk_prover_reports_max_count: u64,
+    /// Maximum aggregate bytes retained by prover reports and summary shards.
+    #[config(
+        env = "TORII_ZK_PROVER_REPORTS_MAX_BYTES",
+        default = "defaults::torii::ZK_PROVER_REPORTS_MAX_BYTES"
+    )]
+    pub zk_prover_reports_max_bytes: u64,
     /// Maximum number of attachments processed concurrently by the prover worker.
     #[config(
         env = "TORII_ZK_PROVER_MAX_INFLIGHT",
@@ -14672,30 +14038,9 @@ impl ToriiPeerGeo {
 mod torii_peer_geo_tests {
     use super::*;
 
-    #[test]
-    fn torii_peer_geo_parse_copies_enabled_and_endpoint() {
-        let endpoint = Url::parse("https://geo.example").expect("valid endpoint");
-        let parsed = ToriiPeerGeo {
-            enabled: true,
-            endpoint: Some(endpoint.clone()),
-        }
-        .parse();
-        assert!(parsed.enabled);
-        assert_eq!(
-            parsed.endpoint.as_ref().map(Url::as_str),
-            Some(endpoint.as_str())
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0053, "torii_peer_geo_parse_copies_enabled_and_endpoint", "user.rs", 53, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2b13281c59c56cf64ec07648d8bec9d01dbd47c97662b7916db7432da5609db1", "3a253374a3fb29aa3cc1b4563379544453c65a68b8ab91cc775788609ac15d02", 2 => { let endpoint = Url::parse("https://geo.example").expect("valid endpoint"); let parsed = ToriiPeerGeo { enabled: true, endpoint: Some(endpoint.clone()), } .parse(); assert!(parsed.enabled); assert_eq!( parsed.endpoint.as_ref().map(Url::as_str), Some(endpoint.as_str()) ); });
 
-    #[test]
-    fn torii_peer_geo_parse_preserves_missing_endpoint() {
-        let parsed = ToriiPeerGeo {
-            enabled: true,
-            endpoint: None,
-        }
-        .parse();
-        assert_eq!(parsed.endpoint, None);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0054, "torii_peer_geo_parse_preserves_missing_endpoint", "user.rs", 54, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "56cb525e9b5ca97e317211c658bd3dbbb2a930e78ec59595a0aed4c900a95607", "31339ad3481206bea5742d11fb27ea7af060df5169d3e146a610bc915aa98699", 1 => { let parsed = ToriiPeerGeo { enabled: true, endpoint: None, } .parse(); assert_eq!(parsed.endpoint, None); });
 }
 
 /// Guard rails for SoraNet privacy ingestion endpoints.
@@ -15008,74 +14353,15 @@ mod torii_bootle_lantern_issuer_tests {
         assert!(emitter.into_result().is_err());
     }
 
-    #[test]
-    fn exact_nonsecret_issuer_policy_parses() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let parsed = valid_config()
-            .parse(&mut emitter)
-            .expect("enabled Bootle/Lantern issuer policy");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(parsed.issuer_id, PrivacyIssuerIdV1::new([0x41; 32]));
-        assert_eq!(parsed.policy_id, PrivacyPolicyIdV1::new([0x42; 32]));
-        assert_eq!(parsed.max_inflight, NonZeroUsize::new(2).unwrap());
-        assert_eq!(parsed.runtime_provider_registry_revision, 7);
-        assert_eq!(parsed.runtime_provider_registry_policy_digest, [0x43; 32]);
-        assert_eq!(
-            parsed.max_total_bytes,
-            defaults::torii::privacy_bootle_lantern_issuer::MAX_TOTAL_BYTES.0
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0055, "exact_nonsecret_issuer_policy_parses", "user.rs", 55, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "075a6fe6540678244417cd901e5ac0706aa07be02f32cb3bf26529dc1d8715e9", "1be5854d39d703145beca17fd8ffbc9b2ea803b3a1104f5462d0c8e11c72a61d", 7 => { let mut emitter = Emitter::<ParseError>::new(); let parsed = valid_config() .parse(&mut emitter) .expect("enabled Bootle/Lantern issuer policy"); assert!(emitter.into_result().is_ok()); assert_eq!(parsed.issuer_id, PrivacyIssuerIdV1::new([0x41; 32])); assert_eq!(parsed.policy_id, PrivacyPolicyIdV1::new([0x42; 32])); assert_eq!(parsed.max_inflight, NonZeroUsize::new(2).unwrap()); assert_eq!(parsed.runtime_provider_registry_revision, 7); assert_eq!(parsed.runtime_provider_registry_policy_digest, [0x43; 32]); assert_eq!( parsed.max_total_bytes, defaults::torii::privacy_bootle_lantern_issuer::MAX_TOTAL_BYTES.0 ); });
 
-    #[test]
-    fn disabled_issuer_rejects_stale_provider_claims() {
-        let mut config = ToriiBootleLanternIssuer::default();
-        config.runtime_provider_registry_handle =
-            Some("runtime://privacy/bootle-lantern/primary".to_owned());
-        assert_rejected(config);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0056, "disabled_issuer_rejects_stale_provider_claims", "user.rs", 56, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e7fcd9acff6168f322c09cc085cd52c33fed3b712f696df248b59f9efcc383bc", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = ToriiBootleLanternIssuer::default(); config.runtime_provider_registry_handle = Some("runtime://privacy/bootle-lantern/primary".to_owned()); assert_rejected(config); });
 
-    #[test]
-    fn issuer_config_rejects_noncanonical_bindings_and_underreserved_store() {
-        let mut config = valid_config();
-        config.state_dir = PathBuf::from("relative/privacy-issuer");
-        config.issuer_id_hex = Some("AA".repeat(32));
-        config.policy_id_hex = Some("00".repeat(32));
-        config.runtime_provider_registry_handle =
-            Some("runtime://privacy/bootle-lantern/test".to_owned());
-        config.runtime_provider_registry_revision = Some(0);
-        config.runtime_provider_registry_policy_digest_hex = Some("00".repeat(32));
-        config.authorization_lifetime_blocks = 0;
-        config.max_total_bytes = Bytes(1);
-        config.terminal_retention_blocks = 0;
-        assert_rejected(config);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0057, "issuer_config_rejects_noncanonical_bindings_and_underreserved_store", "user.rs", 57, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e356caa3cfed3262ba976650dee0912e67c0eae608d1a409520c79758840c886", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = valid_config(); config.state_dir = PathBuf::from("relative/privacy-issuer"); config.issuer_id_hex = Some("AA".repeat(32)); config.policy_id_hex = Some("00".repeat(32)); config.runtime_provider_registry_handle = Some("runtime://privacy/bootle-lantern/test".to_owned()); config.runtime_provider_registry_revision = Some(0); config.runtime_provider_registry_policy_digest_hex = Some("00".repeat(32)); config.authorization_lifetime_blocks = 0; config.max_total_bytes = Bytes(1); config.terminal_retention_blocks = 0; assert_rejected(config); });
 
-    #[test]
-    fn enabled_issuer_requires_a_bounded_explicit_inflight_limit() {
-        let mut missing = valid_config();
-        missing.max_inflight = None;
-        let mut zero = valid_config();
-        zero.max_inflight = Some(0);
-        let mut excessive = valid_config();
-        excessive.max_inflight =
-            Some(defaults::torii::privacy_bootle_lantern_issuer::MAX_INFLIGHT_HARD + 1);
-        for config in [missing, zero, excessive] {
-            assert_rejected(config);
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0058, "enabled_issuer_requires_a_bounded_explicit_inflight_limit", "user.rs", 58, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ec20cd4db25dd7368a57ff6c9ca1bceb194356e1b6e5a2ad0406a8e17007118d", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut missing = valid_config(); missing.max_inflight = None; let mut zero = valid_config(); zero.max_inflight = Some(0); let mut excessive = valid_config(); excessive.max_inflight = Some(defaults::torii::privacy_bootle_lantern_issuer::MAX_INFLIGHT_HARD + 1); for config in [missing, zero, excessive] { assert_rejected(config); } });
 
-    #[test]
-    fn issuer_config_rejects_every_partial_provider_binding() {
-        let mut missing_handle = valid_config();
-        missing_handle.runtime_provider_registry_handle = None;
-        let mut missing_revision = valid_config();
-        missing_revision.runtime_provider_registry_revision = None;
-        let mut missing_digest = valid_config();
-        missing_digest.runtime_provider_registry_policy_digest_hex = None;
-        for config in [missing_handle, missing_revision, missing_digest] {
-            assert_rejected(config);
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0059, "issuer_config_rejects_every_partial_provider_binding", "user.rs", 59, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8032a2cc48738e5b97fe562ff3dd7e0e0e398989adda5f19f557a6322cef7a2b", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut missing_handle = valid_config(); missing_handle.runtime_provider_registry_handle = None; let mut missing_revision = valid_config(); missing_revision.runtime_provider_registry_revision = None; let mut missing_digest = valid_config(); missing_digest.runtime_provider_registry_policy_digest_hex = None; for config in [missing_handle, missing_revision, missing_digest] { assert_rejected(config); } });
 }
 
 /// Push-notification configuration (FCM/APNS bridge).
@@ -15200,91 +14486,9 @@ impl ToriiPush {
 mod torii_push_tests {
     use super::*;
 
-    #[test]
-    fn torii_push_parse_defaults_push_bridge_fields() {
-        let parsed = ToriiPush::default().parse();
+    config_user_logical_case!(#[test] sync config_user_case_0060, "torii_push_parse_defaults_push_bridge_fields", "user.rs", 60, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e7a34c30255f6e56a1f6251dd37b02330e13808d81107ce0ce1c151c083e7e4", "2a927c732d38d760f816740253cd6a7be4c9d644332bf02d6d2efcab59f182d1", 13 => { let parsed = ToriiPush::default().parse(); assert!(!parsed.enabled); assert_eq!( parsed.rate_per_minute.map(NonZeroU32::get), defaults::torii::PUSH_RATE_PER_MINUTE ); assert_eq!( parsed.burst.map(NonZeroU32::get), defaults::torii::PUSH_BURST ); assert_eq!( parsed.connect_timeout, Duration::from_millis(defaults::torii::PUSH_CONNECT_TIMEOUT_MS) ); assert_eq!( parsed.request_timeout, Duration::from_millis(defaults::torii::PUSH_REQUEST_TIMEOUT_MS) ); assert_eq!( parsed.max_topics_per_device.get(), defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE ); assert_eq!( parsed.apns_environment, defaults::torii::PUSH_APNS_ENVIRONMENT ); assert!(parsed.fcm_project_id.is_none()); assert!(parsed.fcm_service_account_path.is_none()); assert!(parsed.apns_topic.is_none()); assert!(parsed.apns_team_id.is_none()); assert!(parsed.apns_key_id.is_none()); assert!(parsed.apns_private_key_path.is_none()); });
 
-        assert!(!parsed.enabled);
-        assert_eq!(
-            parsed.rate_per_minute.map(NonZeroU32::get),
-            defaults::torii::PUSH_RATE_PER_MINUTE
-        );
-        assert_eq!(
-            parsed.burst.map(NonZeroU32::get),
-            defaults::torii::PUSH_BURST
-        );
-        assert_eq!(
-            parsed.connect_timeout,
-            Duration::from_millis(defaults::torii::PUSH_CONNECT_TIMEOUT_MS)
-        );
-        assert_eq!(
-            parsed.request_timeout,
-            Duration::from_millis(defaults::torii::PUSH_REQUEST_TIMEOUT_MS)
-        );
-        assert_eq!(
-            parsed.max_topics_per_device.get(),
-            defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE
-        );
-        assert_eq!(
-            parsed.apns_environment,
-            defaults::torii::PUSH_APNS_ENVIRONMENT
-        );
-        assert!(parsed.fcm_project_id.is_none());
-        assert!(parsed.fcm_service_account_path.is_none());
-        assert!(parsed.apns_topic.is_none());
-        assert!(parsed.apns_team_id.is_none());
-        assert!(parsed.apns_key_id.is_none());
-        assert!(parsed.apns_private_key_path.is_none());
-    }
-
-    #[test]
-    fn torii_push_parse_http_v1_apns_and_deprecated_fields() {
-        let parsed = ToriiPush {
-            enabled: true,
-            rate_per_minute: Some(0),
-            burst: Some(0),
-            connect_timeout_ms: DurationMs(Duration::from_millis(250)),
-            request_timeout_ms: DurationMs(Duration::from_millis(750)),
-            max_topics_per_device: 0,
-            fcm_project_id: Some("  taira-mobile  ".to_owned()),
-            fcm_service_account_path: Some(PathBuf::from("/run/secrets/fcm.json")),
-            fcm_api_key: Some("legacy-key".to_owned()),
-            apns_environment: "  PRODUCTION  ".to_owned(),
-            apns_topic: Some("  org.sora.wallet  ".to_owned()),
-            apns_team_id: Some("  TEAMID  ".to_owned()),
-            apns_key_id: Some("  KEYID  ".to_owned()),
-            apns_private_key_path: Some(PathBuf::from("/run/secrets/AuthKey_KEYID.p8")),
-            apns_endpoint: Some("https://apns.internal.example".to_owned()),
-            apns_auth_token: Some("legacy-apns-token".to_owned()),
-        }
-        .parse();
-
-        assert!(parsed.enabled);
-        assert!(parsed.rate_per_minute.is_none());
-        assert!(parsed.burst.is_none());
-        assert_eq!(parsed.connect_timeout, Duration::from_millis(250));
-        assert_eq!(parsed.request_timeout, Duration::from_millis(750));
-        assert_eq!(parsed.max_topics_per_device.get(), 1);
-        assert_eq!(parsed.fcm_project_id.as_deref(), Some("taira-mobile"));
-        assert_eq!(
-            parsed.fcm_service_account_path.as_deref(),
-            Some(Path::new("/run/secrets/fcm.json"))
-        );
-        assert_eq!(parsed.fcm_api_key.as_deref(), Some("legacy-key"));
-        assert_eq!(parsed.apns_environment, "production");
-        assert_eq!(parsed.apns_topic.as_deref(), Some("org.sora.wallet"));
-        assert_eq!(parsed.apns_team_id.as_deref(), Some("TEAMID"));
-        assert_eq!(parsed.apns_key_id.as_deref(), Some("KEYID"));
-        assert_eq!(
-            parsed.apns_private_key_path.as_deref(),
-            Some(Path::new("/run/secrets/AuthKey_KEYID.p8"))
-        );
-        assert_eq!(
-            parsed.apns_endpoint.as_deref(),
-            Some("https://apns.internal.example")
-        );
-        assert_eq!(parsed.apns_auth_token.as_deref(), Some("legacy-apns-token"));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0061, "torii_push_parse_http_v1_apns_and_deprecated_fields", "user.rs", 61, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4dc1837d8d5466b2c8f928249ca002c627584315a216a0e484e897baf2989c9e", "ce7b46b08ee4583eb17abf469927fe30e5c93e53ed500d6945fce002358510f7", 16 => { let parsed = ToriiPush { enabled: true, rate_per_minute: Some(0), burst: Some(0), connect_timeout_ms: DurationMs(Duration::from_millis(250)), request_timeout_ms: DurationMs(Duration::from_millis(750)), max_topics_per_device: 0, fcm_project_id: Some("  taira-mobile  ".to_owned()), fcm_service_account_path: Some(PathBuf::from("/run/secrets/fcm.json")), fcm_api_key: Some("legacy-key".to_owned()), apns_environment: "  PRODUCTION  ".to_owned(), apns_topic: Some("  org.sora.wallet  ".to_owned()), apns_team_id: Some("  TEAMID  ".to_owned()), apns_key_id: Some("  KEYID  ".to_owned()), apns_private_key_path: Some(PathBuf::from("/run/secrets/AuthKey_KEYID.p8")), apns_endpoint: Some("https://apns.internal.example".to_owned()), apns_auth_token: Some("legacy-apns-token".to_owned()), } .parse(); assert!(parsed.enabled); assert!(parsed.rate_per_minute.is_none()); assert!(parsed.burst.is_none()); assert_eq!(parsed.connect_timeout, Duration::from_millis(250)); assert_eq!(parsed.request_timeout, Duration::from_millis(750)); assert_eq!(parsed.max_topics_per_device.get(), 1); assert_eq!(parsed.fcm_project_id.as_deref(), Some("taira-mobile")); assert_eq!( parsed.fcm_service_account_path.as_deref(), Some(Path::new("/run/secrets/fcm.json")) ); assert_eq!(parsed.fcm_api_key.as_deref(), Some("legacy-key")); assert_eq!(parsed.apns_environment, "production"); assert_eq!(parsed.apns_topic.as_deref(), Some("org.sora.wallet")); assert_eq!(parsed.apns_team_id.as_deref(), Some("TEAMID")); assert_eq!(parsed.apns_key_id.as_deref(), Some("KEYID")); assert_eq!( parsed.apns_private_key_path.as_deref(), Some(Path::new("/run/secrets/AuthKey_KEYID.p8")) ); assert_eq!( parsed.apns_endpoint.as_deref(), Some("https://apns.internal.example") ); assert_eq!(parsed.apns_auth_token.as_deref(), Some("legacy-apns-token")); });
 }
 
 impl Torii {
@@ -15324,6 +14528,7 @@ impl Torii {
         emitter: &mut Emitter<ParseError>,
         parsed_sorafs: ParsedSorafs,
     ) -> (actual::Torii, actual::LiveQueryStore) {
+        let app_api_routed_read_body_read_timeout = app_routed_read_config::body_timeout(&self);
         validate_replay_window(
             emitter,
             "torii.app_auth_nonce_ttl_secs",
@@ -15407,6 +14612,88 @@ impl Torii {
                 "torii.zk_prover_max_scan_millis must be greater than zero so pending work can make progress",
             );
         }
+        if self.zk_prover_reports_max_count == 0 {
+            emit_torii_config_error(
+                emitter,
+                "torii.zk_prover_reports_max_count must be greater than zero",
+            );
+        }
+        if self.iso_bridge.store_max_records == 0 {
+            emit_torii_config_error(
+                emitter,
+                "torii.iso_bridge.store_max_records must be greater than zero",
+            );
+        }
+        if self.iso_bridge.store_max_records
+            > defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS_HARD_LIMIT_V1
+        {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.iso_bridge.store_max_records must not exceed the first-release hard maximum of {}",
+                    defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS_HARD_LIMIT_V1
+                ),
+            );
+        }
+        let minimum_report_store_bytes = defaults::torii::ZK_PROVER_REPORT_MAX_BYTES_V1
+            .saturating_add(defaults::torii::ZK_PROVER_REPORT_SUMMARY_MAX_BYTES_V1);
+        if self.zk_prover_reports_max_bytes < minimum_report_store_bytes {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.zk_prover_reports_max_bytes must be at least {minimum_report_store_bytes} so one maximum-size report and its summary can be retained"
+                ),
+            );
+        }
+        let max_content_len = self.max_content_len.get();
+        let query_fanout_max_retained_bytes = self.query_fanout_max_retained_bytes.get();
+        if max_content_len == 0 {
+            emit_torii_config_error(emitter, "torii.max_content_len must be greater than zero");
+        }
+        if max_content_len > defaults::torii::TORII_PROXY_MAX_INNER_BODY_BYTES_V1 {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.max_content_len must not exceed the first-release Torii proxy inner-body maximum of {} bytes",
+                    defaults::torii::TORII_PROXY_MAX_INNER_BODY_BYTES_V1
+                ),
+            );
+        }
+        if query_fanout_max_retained_bytes < defaults::torii::QUERY_FANOUT_MIN_POOL_BYTES_V1 {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.query_fanout_max_retained_bytes must be at least {} bytes for four bounded ingress slots and one fanout working set",
+                    defaults::torii::QUERY_FANOUT_MIN_POOL_BYTES_V1
+                ),
+            );
+        }
+        app_routed_read_config::validate(self, emitter);
+        if usize::try_from(max_content_len).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.max_content_len must fit the platform address space",
+            );
+        }
+        let proxy_http_memory_geometry_fits = usize::try_from(max_content_len)
+            .ok()
+            .zip(usize::try_from(defaults::torii::TORII_PROXY_HTTP_MEMORY_PHASE_UNITS_V1).ok())
+            .and_then(|(bytes, phase_units)| bytes.checked_mul(phase_units))
+            .zip(usize::try_from(defaults::torii::TORII_PROXY_HTTP_FIXED_MEMORY_HEADROOM_V1).ok())
+            .and_then(|(bytes, fixed_headroom)| bytes.checked_add(fixed_headroom))
+            .is_some();
+        if !proxy_http_memory_geometry_fits {
+            emit_torii_config_error(
+                emitter,
+                "torii.max_content_len is too large for the first-release internal proxy memory envelope on this platform",
+            );
+        }
+        if usize::try_from(query_fanout_max_retained_bytes).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.query_fanout_max_retained_bytes must fit the platform address space",
+            );
+        }
         if let Some(preauth_allow_cidrs) = self.preauth_allow_cidrs.as_ref() {
             validate_explicit_trust_cidrs(
                 emitter,
@@ -15465,6 +14752,8 @@ impl Torii {
                 .and_then(std::num::NonZeroU32::new),
             query_max_inflight: self.query_max_inflight,
             query_heavy_max_inflight: self.query_heavy_max_inflight,
+            query_fanout_max_retained_bytes: self.query_fanout_max_retained_bytes,
+            app_api_routed_read_body_read_timeout,
             query_queue_timeout: self.query_queue_timeout_ms.get(),
             tx_rate_per_authority_per_sec: self
                 .tx_rate_per_authority_per_sec
@@ -15592,6 +14881,8 @@ impl Torii {
             zk_prover_enabled: self.zk_prover_enabled,
             zk_prover_scan_period_secs: self.zk_prover_scan_period_secs,
             zk_prover_reports_ttl_secs: self.zk_prover_reports_ttl_secs,
+            zk_prover_reports_max_count: self.zk_prover_reports_max_count,
+            zk_prover_reports_max_bytes: self.zk_prover_reports_max_bytes,
             zk_prover_max_inflight: self.zk_prover_max_inflight,
             zk_prover_max_scan_bytes: self.zk_prover_max_scan_bytes,
             zk_prover_max_scan_millis: self.zk_prover_max_scan_millis,
@@ -15693,6 +14984,9 @@ mod torii_receipt_signer_tests {
 pub struct ToriiTxHistory {
     /// Optional dataspace-keyed mandatory-alias policy file.
     pub mandatory_aliases_path: Option<PathBuf>,
+    /// Maximum bytes accepted from the mandatory-alias policy file.
+    #[config(default = "defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES")]
+    pub mandatory_aliases_max_file_bytes: usize,
     /// Optional asset-definition restriction applied to visible-history endpoints.
     pub allowed_asset_definition_id: Option<String>,
     /// Optional JWT bearer verification configuration.
@@ -15701,6 +14995,26 @@ pub struct ToriiTxHistory {
 
 impl ToriiTxHistory {
     fn parse(self) -> actual::ToriiTxHistory {
+        if !(1..=defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES_V1)
+            .contains(&self.mandatory_aliases_max_file_bytes)
+        {
+            panic!(
+                "torii.tx_history.mandatory_aliases_max_file_bytes must be between 1 and {}",
+                defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES_V1
+            );
+        }
+        self.mandatory_aliases_max_file_bytes
+            .checked_mul(defaults::torii::tx_history::MANDATORY_ALIASES_MEMORY_PHASE_UNITS)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    defaults::torii::tx_history::MANDATORY_ALIASES_NORMALIZATION_TRANSIENT_BYTES,
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "torii.tx_history.mandatory_aliases_max_file_bytes does not fit the startup memory envelope"
+                )
+            });
         let allowed_asset_definition_id = self.allowed_asset_definition_id.map(|value| {
             parse_asset_definition_selector_literal(
                 "torii.tx_history.allowed_asset_definition_id",
@@ -15709,6 +15023,7 @@ impl ToriiTxHistory {
         });
         actual::ToriiTxHistory {
             mandatory_aliases_path: self.mandatory_aliases_path,
+            mandatory_aliases_max_file_bytes: self.mandatory_aliases_max_file_bytes,
             allowed_asset_definition_id,
             jwt: self.jwt.map(ToriiTxHistoryJwt::parse),
         }
@@ -15796,38 +15111,9 @@ impl ToriiRecipientLookupRoute {
 mod torii_recipient_lookup_tests {
     use super::*;
 
-    #[test]
-    fn torii_recipient_lookup_parse_accepts_canonical_fi_routes() {
-        let parsed = ToriiRecipientLookup {
-            policy_id: "cbuae_aed_sbp_pkr".to_owned(),
-            requests_per_minute: 30,
-            request_timeout_ms: DurationMs(Duration::from_millis(750)),
-            routes: vec![ToriiRecipientLookupRoute {
-                fi_id: " HBL.SBP ".to_owned(),
-                base_url: Url::parse("https://core-api.example/hbl.sbp").expect("valid URL"),
-                bearer_token: " service-token ".to_owned(),
-            }],
-        }
-        .parse();
+    config_user_logical_case!(#[test] sync config_user_case_0062, "torii_recipient_lookup_parse_accepts_canonical_fi_routes", "user.rs", 63, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e409b3e37c32cc4977bc0a7b983fcf51bc38338f7254a6b8cc63516c868ed837", "dad9eb5fa6a7030bde8699852901c19dd3753db303c35ee0e24369e720c46bb6", 5 => { let parsed = ToriiRecipientLookup { policy_id: "cbuae_aed_sbp_pkr".to_owned(), requests_per_minute: 30, request_timeout_ms: DurationMs(Duration::from_millis(750)), routes: vec![ToriiRecipientLookupRoute { fi_id: " HBL.SBP ".to_owned(), base_url: Url::parse("https://core-api.example/hbl.sbp").expect("valid URL"), bearer_token: " service-token ".to_owned(), }], } .parse(); assert_eq!(parsed.request_timeout, Duration::from_millis(750)); assert_eq!(parsed.policy_id.as_ref(), "cbuae_aed_sbp_pkr"); assert_eq!(parsed.requests_per_minute, 30); assert_eq!(parsed.routes[0].fi_id, "hbl.sbp"); assert_eq!(parsed.routes[0].bearer_token, "service-token"); });
 
-        assert_eq!(parsed.request_timeout, Duration::from_millis(750));
-        assert_eq!(parsed.policy_id.as_ref(), "cbuae_aed_sbp_pkr");
-        assert_eq!(parsed.requests_per_minute, 30);
-        assert_eq!(parsed.routes[0].fi_id, "hbl.sbp");
-        assert_eq!(parsed.routes[0].bearer_token, "service-token");
-    }
-
-    #[test]
-    fn torii_recipient_lookup_parse_rejects_short_fi_routes() {
-        let route = ToriiRecipientLookupRoute {
-            fi_id: "hbl".to_owned(),
-            base_url: Url::parse("https://core-api.example/hbl").expect("valid URL"),
-            bearer_token: "service-token".to_owned(),
-        };
-
-        let panic = std::panic::catch_unwind(|| route.parse(0));
-        assert!(panic.is_err(), "expected short FI id to panic");
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0063, "torii_recipient_lookup_parse_rejects_short_fi_routes", "user.rs", 64, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "18aab92f1b5cf283f4d1a5dd6dbdbf2590ec6345740a91d9cd83bcadee444c64", "43b876b2413eee7c979b42fd9e957dfa7b705649b9b1144e0e17f9e2125ab621", 1 => { let route = ToriiRecipientLookupRoute { fi_id: "hbl".to_owned(), base_url: Url::parse("https://core-api.example/hbl").expect("valid URL"), bearer_token: "service-token".to_owned(), }; let panic = std::panic::catch_unwind(|| route.parse(0)); assert!(panic.is_err(), "expected short FI id to panic"); });
 }
 
 /// JWT bearer verification inputs for transaction-history endpoints.
@@ -15892,33 +15178,31 @@ impl ToriiTxHistoryJwt {
 mod torii_tx_history_tests {
     use super::*;
 
+    config_user_logical_case!(#[test] sync config_user_case_0064, "torii_tx_history_parse_accepts_asset_alias_selector", "user.rs", 65, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7263611ea08bdcc7afc961232a0ca5ce502406f952d88de58bbdeedc70ea3cd5", "4d195a735ef8ea3ed86e0559976cce069f703b41b3d1bb46ddc575f265312ef8", 1 => { let parsed = ToriiTxHistory { mandatory_aliases_path: None, mandatory_aliases_max_file_bytes: defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES, allowed_asset_definition_id: Some("xor#universal".to_owned()), jwt: None, } .parse(); assert_eq!( parsed.allowed_asset_definition_id.as_deref(), Some("xor#universal") ); assert_eq!( parsed.mandatory_aliases_max_file_bytes, defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES ); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0065, "torii_tx_history_parse_rejects_invalid_asset_selector", "user.rs", 66, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "aa5b025181457b3c0c4458ef58dc294e9dfe4fd044d89eeaf36c820f9367c70d", "2ad6fa28faf4916170d40e9bfbcd385c246a9ca7f4745f85990afdc841734feb", 1 => { let panic = std::panic::catch_unwind(|| { ToriiTxHistory { mandatory_aliases_path: None, mandatory_aliases_max_file_bytes: defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES, allowed_asset_definition_id: Some("not a selector".to_owned()), jwt: None, } .parse(); }); assert!(panic.is_err(), "expected invalid selector to panic"); });
+
     #[test]
-    fn torii_tx_history_parse_accepts_asset_alias_selector() {
-        let parsed = ToriiTxHistory {
-            mandatory_aliases_path: None,
-            allowed_asset_definition_id: Some("xor#universal".to_owned()),
-            jwt: None,
+    fn torii_tx_history_parse_rejects_invalid_alias_policy_memory_geometry() {
+        for maximum in [
+            0,
+            defaults::torii::tx_history::MANDATORY_ALIASES_MAX_FILE_BYTES_V1 + 1,
+            usize::MAX,
+        ] {
+            let panic = std::panic::catch_unwind(|| {
+                ToriiTxHistory {
+                    mandatory_aliases_path: None,
+                    mandatory_aliases_max_file_bytes: maximum,
+                    allowed_asset_definition_id: None,
+                    jwt: None,
+                }
+                .parse();
+            });
+            assert!(
+                panic.is_err(),
+                "expected invalid maximum {maximum} to panic"
+            );
         }
-        .parse();
-
-        assert_eq!(
-            parsed.allowed_asset_definition_id.as_deref(),
-            Some("xor#universal")
-        );
-    }
-
-    #[test]
-    fn torii_tx_history_parse_rejects_invalid_asset_selector() {
-        let panic = std::panic::catch_unwind(|| {
-            ToriiTxHistory {
-                mandatory_aliases_path: None,
-                allowed_asset_definition_id: Some("not a selector".to_owned()),
-                jwt: None,
-            }
-            .parse();
-        });
-
-        assert!(panic.is_err(), "expected invalid selector to panic");
     }
 }
 
@@ -16162,54 +15446,9 @@ mod torii_operator_webauthn_tests {
         }
     }
 
-    #[test]
-    fn operator_webauthn_accepts_exact_rp_and_subdomain_origins() {
-        let parsed = valid_config().parse().expect("enabled WebAuthn policy");
-        assert_eq!(parsed.rp_id, "review.example");
-        assert_eq!(
-            parsed.origins.iter().map(Url::as_str).collect::<Vec<_>>(),
-            [
-                "https://review.example/",
-                "https://login.review.example:8443/"
-            ]
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0066, "operator_webauthn_accepts_exact_rp_and_subdomain_origins", "user.rs", 67, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "440cbfeaee7d9a8fa0b6cd5f4fdee605c4b48757025e72a32afd44fec5d53029", "20ed81feaa9c469f95774a508e7220812ab55ae3151f0d137d775448ed385a62", 2 => { let parsed = valid_config().parse().expect("enabled WebAuthn policy"); assert_eq!(parsed.rp_id, "review.example"); assert_eq!( parsed.origins.iter().map(Url::as_str).collect::<Vec<_>>(), [ "https://review.example/", "https://login.review.example:8443/" ] ); });
 
-    #[test]
-    fn operator_webauthn_rejects_noncanonical_rp_ids_and_origins() {
-        for rp_id in ["Review.example", "localhost", "127.0.0.1"] {
-            let mut config = valid_config();
-            config.rp_id = Some(rp_id.to_owned());
-            assert!(
-                std::panic::catch_unwind(|| config.parse()).is_err(),
-                "{rp_id:?} must fail closed"
-            );
-        }
-
-        for origin in [
-            "http://review.example",
-            "https://operator:secret@review.example",
-            "https://review.example/path",
-            "https://review.example?challenge=1",
-            "https://review.example#fragment",
-            "https://review.example:443",
-            "https://foreign.example",
-        ] {
-            let mut config = valid_config();
-            config.origins = vec![origin.to_owned()];
-            assert!(
-                std::panic::catch_unwind(|| config.parse()).is_err(),
-                "{origin:?} must fail closed"
-            );
-        }
-
-        let mut duplicate = valid_config();
-        duplicate.origins = vec![
-            "https://review.example".to_owned(),
-            "https://review.example".to_owned(),
-        ];
-        assert!(std::panic::catch_unwind(|| duplicate.parse()).is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0067, "operator_webauthn_rejects_noncanonical_rp_ids_and_origins", "user.rs", 68, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b7c624fc2aaed47aa9da4f664d7490d77064fb86712eaa2a91e9cccd49152a0c", "48eaeb225921eb0231c86b5e926b31339769085f40f96998cd0d43f10dcc5c89", 3 => { for rp_id in ["Review.example", "localhost", "127.0.0.1"] { let mut config = valid_config(); config.rp_id = Some(rp_id.to_owned()); assert!( std::panic::catch_unwind(|| config.parse()).is_err(), "{rp_id:?} must fail closed" ); } for origin in [ "http://review.example", "https://operator:secret@review.example", "https://review.example/path", "https://review.example?challenge=1", "https://review.example#fragment", "https://review.example:443", "https://foreign.example", ] { let mut config = valid_config(); config.origins = vec![origin.to_owned()]; assert!( std::panic::catch_unwind(|| config.parse()).is_err(), "{origin:?} must fail closed" ); } let mut duplicate = valid_config(); duplicate.origins = vec![ "https://review.example".to_owned(), "https://review.example".to_owned(), ]; assert!(std::panic::catch_unwind(|| duplicate.parse()).is_err()); });
 }
 
 fn parse_operator_token_fallback(value: &str) -> actual::OperatorTokenFallback {
@@ -16606,13 +15845,7 @@ fn validate_replay_window(
 mod replay_window_tests {
     use super::replay_window_is_covered;
 
-    #[test]
-    fn replay_window_requires_strictly_longer_nonce_retention() {
-        assert!(replay_window_is_covered(60, 121));
-        assert!(!replay_window_is_covered(60, 120));
-        assert!(!replay_window_is_covered(60, 1));
-        assert!(!replay_window_is_covered(u64::MAX, u64::MAX));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0068, "replay_window_requires_strictly_longer_nonce_retention", "user.rs", 69, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ffe2bd122e9d8ee5432311c02d92ac58a4c15ed34385d6d1088e174bab48c5f8", "8c87eaf06a8db94dcc62042659db83a4005d5b24f96b72881295afc1a0a48946", 4 => { assert!(replay_window_is_covered(60, 121)); assert!(!replay_window_is_covered(60, 120)); assert!(!replay_window_is_covered(60, 1)); assert!(!replay_window_is_covered(u64::MAX, u64::MAX)); });
 }
 
 fn validate_explicit_trust_cidrs(
@@ -16667,96 +15900,22 @@ fn is_explicit_trust_cidr(entry: &str, allow_ipv4_loopback_range: bool) -> bool 
 mod torii_trust_cidr_tests {
     use super::*;
 
-    #[test]
-    fn explicit_trust_cidrs_reject_network_ranges() {
-        for entry in ["0.0.0.0/0", "10.0.0.0/8", "2001:db8::/64", "bad"] {
-            assert!(!is_explicit_trust_cidr(entry, false), "{entry}");
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0069, "explicit_trust_cidrs_reject_network_ranges", "user.rs", 70, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "27f336896d996b2da11f06fc2fc20bd6117303e692ddf5c2f5d4baf18c7f32ea", "0997ef95d2a76e5f81c7d830e76034333150c3d618e378a6efcbeb23c7da28d7", 1 => { for entry in ["0.0.0.0/0", "10.0.0.0/8", "2001:db8::/64", "bad"] { assert!(!is_explicit_trust_cidr(entry, false), "{entry}"); } });
 
-    #[test]
-    fn explicit_trust_cidrs_accept_hosts_and_local_preauth_range() {
-        assert!(is_explicit_trust_cidr("192.0.2.10/32", false));
-        assert!(is_explicit_trust_cidr("2001:db8::10/128", false));
-        assert!(!is_explicit_trust_cidr("127.0.0.0/8", false));
-        assert!(is_explicit_trust_cidr("127.0.0.0/8", true));
-        assert!(!is_explicit_trust_cidr("127.1.0.0/8", true));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0070, "explicit_trust_cidrs_accept_hosts_and_local_preauth_range", "user.rs", 71, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4dd92dc8ee0c91cc239a51fad3ed1ea006723a24e2b80d76f93b581fa9b6d6b2", "3da4f5ae2ae8e0b8af3615d2b21c568b545a27fb8c843b07c78ec7f84ebe729d", 5 => { assert!(is_explicit_trust_cidr("192.0.2.10/32", false)); assert!(is_explicit_trust_cidr("2001:db8::10/128", false)); assert!(!is_explicit_trust_cidr("127.0.0.0/8", false)); assert!(is_explicit_trust_cidr("127.0.0.0/8", true)); assert!(!is_explicit_trust_cidr("127.1.0.0/8", true)); });
 
-    #[test]
-    fn explicit_trust_cidr_validation_fails_configuration_closed() {
-        let mut emitter = Emitter::<ParseError>::new();
-        validate_explicit_trust_cidrs(
-            &mut emitter,
-            "torii.transport.trusted_proxy_cidrs",
-            &["0.0.0.0/0".to_owned()],
-            false,
-        );
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0071, "explicit_trust_cidr_validation_fails_configuration_closed", "user.rs", 72, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca67831689d60f09be1373d03d27850a9fdffd9cbce857e10abd7a454da12ea2", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::<ParseError>::new(); validate_explicit_trust_cidrs( &mut emitter, "torii.transport.trusted_proxy_cidrs", &["0.0.0.0/0".to_owned()], false, ); assert!(emitter.into_result().is_err()); });
 }
 
 #[cfg(test)]
 mod torii_cors_tests {
     use super::*;
 
-    #[test]
-    fn torii_cors_parse_requires_explicit_lists_when_enabled() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let parsed = ToriiCors {
-            enabled: true,
-            ..ToriiCors::default()
-        }
-        .parse(&mut emitter);
+    config_user_logical_case!(#[test] sync config_user_case_0072, "torii_cors_parse_requires_explicit_lists_when_enabled", "user.rs", 73, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "97ccf11ae91e42a52fee9b1d751504936bde08459bcc7f18824c21de06c1eac8", "182611c32e2127c265c1615c99009788c93f58a2f58908a3bdf7c58c88bb4794", 2 => { let mut emitter = Emitter::<ParseError>::new(); let parsed = ToriiCors { enabled: true, ..ToriiCors::default() } .parse(&mut emitter); assert!(parsed.allowed_origins.is_empty()); assert!(emitter.into_result().is_err()); });
 
-        assert!(parsed.allowed_origins.is_empty());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0073, "torii_cors_parse_rejects_wildcards_and_invalid_headers", "user.rs", 74, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3b07e61a755b3e889cf492b440b3b28b69264e5742a4e4a7f949e77ec09a7f65", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut emitter = Emitter::<ParseError>::new(); let _parsed = ToriiCors { enabled: true, allowed_origins: vec!["*".to_owned()], allowed_methods: vec!["POST".to_owned()], allowed_headers: vec!["not a header".to_owned()], exposed_headers: Vec::new(), max_age_secs: 60, } .parse(&mut emitter); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn torii_cors_parse_rejects_wildcards_and_invalid_headers() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let _parsed = ToriiCors {
-            enabled: true,
-            allowed_origins: vec!["*".to_owned()],
-            allowed_methods: vec!["POST".to_owned()],
-            allowed_headers: vec!["not a header".to_owned()],
-            exposed_headers: Vec::new(),
-            max_age_secs: 60,
-        }
-        .parse(&mut emitter);
-
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn torii_cors_parse_normalizes_valid_explicit_config() {
-        let mut emitter = Emitter::<ParseError>::new();
-        let parsed = ToriiCors {
-            enabled: true,
-            allowed_origins: vec![" https://wallet.example ".to_owned()],
-            allowed_methods: vec!["post".to_owned(), "GET".to_owned()],
-            allowed_headers: vec!["Content-Type".to_owned(), "X-Iroha-Account".to_owned()],
-            exposed_headers: vec!["X-Iroha-Tx-Hash".to_owned()],
-            max_age_secs: 60,
-        }
-        .parse(&mut emitter);
-
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(
-            parsed.allowed_origins,
-            vec!["https://wallet.example".to_owned()]
-        );
-        assert_eq!(
-            parsed.allowed_methods,
-            vec!["POST".to_owned(), "GET".to_owned()]
-        );
-        assert_eq!(
-            parsed.allowed_headers,
-            vec!["content-type".to_owned(), "x-iroha-account".to_owned()]
-        );
-        assert_eq!(parsed.exposed_headers, vec!["x-iroha-tx-hash".to_owned()]);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0074, "torii_cors_parse_normalizes_valid_explicit_config", "user.rs", 75, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e46f2e4718bee6cb8243bc5bc59327574e7fbf15aed85721affff9b7ab872d68", "f931b308c5c00c311ac5f20b0a5bfe4c8fd608fa4f9195026d285eb180859db2", 5 => { let mut emitter = Emitter::<ParseError>::new(); let parsed = ToriiCors { enabled: true, allowed_origins: vec![" https://wallet.example ".to_owned()], allowed_methods: vec!["post".to_owned(), "GET".to_owned()], allowed_headers: vec!["Content-Type".to_owned(), "X-Iroha-Account".to_owned()], exposed_headers: vec!["X-Iroha-Tx-Hash".to_owned()], max_age_secs: 60, } .parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!( parsed.allowed_origins, vec!["https://wallet.example".to_owned()] ); assert_eq!( parsed.allowed_methods, vec!["POST".to_owned(), "GET".to_owned()] ); assert_eq!( parsed.allowed_headers, vec!["content-type".to_owned(), "x-iroha-account".to_owned()] ); assert_eq!(parsed.exposed_headers, vec!["x-iroha-tx-hash".to_owned()]); });
 }
 
 impl Default for ToriiMcp {
@@ -17857,65 +17016,17 @@ mod torii_kagemusha_commands_tests {
         }
     }
 
-    #[test]
-    fn parses_minimal_kagemusha_submission_authority() {
-        let parsed = sample().parse().expect("enabled configuration");
-        assert_eq!(
-            parsed.operation_registry_max_entries.get(),
-            defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_ENTRIES
-        );
-        assert_eq!(parsed.minimum_xor_balance, Quantity::from(25_u32));
-        assert!(!parsed.max_tx_value.is_zero());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0075, "parses_minimal_kagemusha_submission_authority", "user.rs", 76, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "237845672c8f94c701ad578868bdd4db2d800cd8ea29baf5996b90448f03aa16", "276e527455a200558f72b7777b6148b570255d391dc4b19388374c9c55bce6c4", 3 => { let parsed = sample().parse().expect("enabled configuration"); assert_eq!( parsed.operation_registry_max_entries.get(), defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_ENTRIES ); assert_eq!(parsed.minimum_xor_balance, Quantity::from(25_u32)); assert!(!parsed.max_tx_value.is_zero()); });
 
-    #[test]
-    fn parses_owner_held_kagemusha_submission_key() {
-        let key_pair = KeyPair::from_seed(vec![0x42; 32], Algorithm::Ed25519);
-        let key_file = TestKeyFile::create(&format!(
-            "{}\n",
-            ExposedPrivateKey(key_pair.private_key().clone())
-        ));
-        let mut config = sample();
-        config.private_key = None;
-        config.private_key_file = Some(WithOrigin::inline(key_file.path().to_path_buf()));
+    config_user_logical_case!(#[test] sync config_user_case_0076, "parses_owner_held_kagemusha_submission_key", "user.rs", 77, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8254cd526ee1b7af6a11bfbede248477745019ef9e82ea6cfa8cf5c07f48fa88", "41c8d3bc1d10d04bb7ce24834bcb0a2c0fb85f38f9a08b92a3e412027fbf0ce7", 1 => { let key_pair = KeyPair::from_seed(vec![0x42; 32], Algorithm::Ed25519); let key_file = TestKeyFile::create(&format!( "{}\n", ExposedPrivateKey(key_pair.private_key().clone()) )); let mut config = sample(); config.private_key = None; config.private_key_file = Some(WithOrigin::inline(key_file.path().to_path_buf())); let parsed = config.parse().expect("file-backed Kagemusha config"); assert_eq!( parsed.authority, AccountId::new(key_pair.public_key().clone()) ); });
 
-        let parsed = config.parse().expect("file-backed Kagemusha config");
+    config_user_logical_case!(#[test] sync config_user_case_0077, "rejects_duplicate_kagemusha_private_key_sources", "user.rs", 78, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f1dfb82e2e46558879c1ed64872f9029af7b4502155fa8d4a6d0c2439b8145a", "aceeffe073407343f777d74bfa0b931582544c57ef3b79cce0d5de6ae0b15d91", 1 => { let key_file = TestKeyFile::create(""); let mut config = sample(); config.private_key_file = Some(WithOrigin::inline(key_file.path().to_path_buf())); assert!(std::panic::catch_unwind(|| config.parse()).is_err()); });
 
-        assert_eq!(
-            parsed.authority,
-            AccountId::new(key_pair.public_key().clone())
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0078, "rejects_zero_minimum_xor_balance", "user.rs", 79, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "140bd48b398cf47a64e6ea4b1fd01cfb25503d3070ef6a185bb110061d27736e", "aceeffe073407343f777d74bfa0b931582544c57ef3b79cce0d5de6ae0b15d91", 1 => { let mut config = sample(); config.minimum_xor_balance = Quantity::zero(); assert!(std::panic::catch_unwind(|| config.parse()).is_err()); });
 
-    #[test]
-    fn rejects_duplicate_kagemusha_private_key_sources() {
-        let key_file = TestKeyFile::create("");
-        let mut config = sample();
-        config.private_key_file = Some(WithOrigin::inline(key_file.path().to_path_buf()));
+    config_user_logical_case!(#[test] sync config_user_case_0079, "rejects_zero_operation_registry_limits", "user.rs", 80, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2572f93f95e945a6110114886aedbf0466b594bc253fc13051e11d5b2682c8c7", "aceeffe073407343f777d74bfa0b931582544c57ef3b79cce0d5de6ae0b15d91", 1 => { let mut config = sample(); config.operation_registry_max_entries = 0; assert!(std::panic::catch_unwind(|| config.parse()).is_err()); });
 
-        assert!(std::panic::catch_unwind(|| config.parse()).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_minimum_xor_balance() {
-        let mut config = sample();
-        config.minimum_xor_balance = Quantity::zero();
-        assert!(std::panic::catch_unwind(|| config.parse()).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_operation_registry_limits() {
-        let mut config = sample();
-        config.operation_registry_max_entries = 0;
-        assert!(std::panic::catch_unwind(|| config.parse()).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_maximum_transaction_value() {
-        let mut config = sample();
-        config.max_tx_value = Quantity::zero();
-        assert!(std::panic::catch_unwind(|| config.parse()).is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0080, "rejects_zero_maximum_transaction_value", "user.rs", 81, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "413b3ca234c41fca20bdae25120848adbf3d21c2ff217f14c5482ccccf7297e2", "aceeffe073407343f777d74bfa0b931582544c57ef3b79cce0d5de6ae0b15d91", 1 => { let mut config = sample(); config.max_tx_value = Quantity::zero(); assert!(std::panic::catch_unwind(|| config.parse()).is_err()); });
 }
 
 #[cfg(test)]
@@ -17986,99 +17097,21 @@ mod torii_faucet_tests {
         )
     }
 
-    #[test]
-    fn torii_faucet_parse_maps_enabled_config() {
-        let (faucet, _key_file) = sample_faucet();
-        let expected_authority = faucet.authority.clone();
-        let expected_asset = faucet.asset_definition_id.clone();
-        let mut emitter = Emitter::new();
-        let parsed = faucet.parse(&mut emitter).expect("enabled faucet");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(parsed.authority.to_string(), expected_authority);
-        assert_eq!(parsed.asset_definition_id, expected_asset);
-        assert_eq!(parsed.amount.to_string(), "25000");
-        assert_eq!(parsed.pow_difficulty_bits, 18);
-        assert_eq!(parsed.pow_scrypt_log_n, 13);
-        assert_eq!(parsed.pow_scrypt_r, 8);
-        assert_eq!(parsed.pow_scrypt_p, 1);
-        assert_eq!(parsed.pow_max_anchor_age_blocks.get(), 4);
-        assert_eq!(parsed.pow_adaptive_lookback_blocks, 32);
-        assert_eq!(parsed.pow_adaptive_claims_per_extra_bit, 3);
-        assert_eq!(parsed.pow_adaptive_max_extra_bits, 5);
-        assert!(parsed.pow_vrf_seed_enabled);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0081, "torii_faucet_parse_maps_enabled_config", "user.rs", 82, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2df6d9ae34b2ad25dca5de316e90f9098be7bc0442e68e7e94d626b0f49a81ff", "3e9954da74e7048024d6bf3cde1963845331f4f7233aa321bf3c4ce275855492", 13 => { let (faucet, _key_file) = sample_faucet(); let expected_authority = faucet.authority.clone(); let expected_asset = faucet.asset_definition_id.clone(); let mut emitter = Emitter::new(); let parsed = faucet.parse(&mut emitter).expect("enabled faucet"); assert!(emitter.into_result().is_ok()); assert_eq!(parsed.authority.to_string(), expected_authority); assert_eq!(parsed.asset_definition_id, expected_asset); assert_eq!(parsed.amount.to_string(), "25000"); assert_eq!(parsed.pow_difficulty_bits, 18); assert_eq!(parsed.pow_scrypt_log_n, 13); assert_eq!(parsed.pow_scrypt_r, 8); assert_eq!(parsed.pow_scrypt_p, 1); assert_eq!(parsed.pow_max_anchor_age_blocks.get(), 4); assert_eq!(parsed.pow_adaptive_lookback_blocks, 32); assert_eq!(parsed.pow_adaptive_claims_per_extra_bit, 3); assert_eq!(parsed.pow_adaptive_max_extra_bits, 5); assert!(parsed.pow_vrf_seed_enabled); });
 
-    #[test]
-    fn torii_faucet_parse_returns_none_when_disabled() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.enabled = false;
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_ok());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0082, "torii_faucet_parse_returns_none_when_disabled", "user.rs", 83, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "92057e89d340cd01416b080bc3b98c78bedd232040a8e88da90ea5df5a3a8c6d", "a49d4cda45c1e8fc90c4dd4103275b95afe99ecbbb18b127418a9a85d85b7868", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.enabled = false; let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn torii_faucet_parse_rejects_zero_amount() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.amount = Quantity::zero();
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0083, "torii_faucet_parse_rejects_zero_amount", "user.rs", 84, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3bea8f433df9b7096661af679391bb5b465c3b98e926a01ce5f42bb5f11776f9", "5a2899315a0a59c25bdf81c1ace7636ccfe9990c94a55054329f30cbf3bafafd", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.amount = Quantity::zero(); let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn torii_faucet_parse_accepts_asset_alias_selector() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.asset_definition_id = "xor#universal".to_owned();
-        let mut emitter = Emitter::new();
-        let parsed = faucet
-            .parse(&mut emitter)
-            .expect("alias selector should parse");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(parsed.asset_definition_id, "xor#universal");
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0084, "torii_faucet_parse_accepts_asset_alias_selector", "user.rs", 85, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "95721baff236fac5ad2b63144941b6d6c172d9587cd52bedb6f916a2821d710a", "bde4b986add54e8bb0c345efe2c733f425afb577f8601cb0de7f20e6eb503223", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.asset_definition_id = "xor#universal".to_owned(); let mut emitter = Emitter::new(); let parsed = faucet .parse(&mut emitter) .expect("alias selector should parse"); assert!(emitter.into_result().is_ok()); assert_eq!(parsed.asset_definition_id, "xor#universal"); });
 
-    #[test]
-    fn torii_faucet_parse_rejects_invalid_asset_selector() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.asset_definition_id = "not a selector".to_owned();
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0085, "torii_faucet_parse_rejects_invalid_asset_selector", "user.rs", 86, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cd13a0916d0eeeb63ebcbddc6001fc21e3dff9fa4886839c608157a648d1cc1f", "5a2899315a0a59c25bdf81c1ace7636ccfe9990c94a55054329f30cbf3bafafd", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.asset_definition_id = "not a selector".to_owned(); let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn torii_faucet_parse_rejects_non_positive_pow_anchor_age() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.pow_max_anchor_age_blocks = 0;
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0086, "torii_faucet_parse_rejects_non_positive_pow_anchor_age", "user.rs", 87, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a21239c5f30e19a83e208fa7ea556767dec354de75813b7b0ad82524294e8687", "5a2899315a0a59c25bdf81c1ace7636ccfe9990c94a55054329f30cbf3bafafd", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.pow_max_anchor_age_blocks = 0; let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn torii_faucet_parse_rejects_non_positive_scrypt_log_n() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.pow_scrypt_log_n = 0;
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0087, "torii_faucet_parse_rejects_non_positive_scrypt_log_n", "user.rs", 88, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bf10b6dc8ba5e04e36249d1a184b035edd3448153a2ed71ac75e48617e03a410", "5a2899315a0a59c25bdf81c1ace7636ccfe9990c94a55054329f30cbf3bafafd", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.pow_scrypt_log_n = 0; let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn torii_faucet_parse_rejects_signer_authority_mismatch_without_panicking() {
-        let (mut faucet, _key_file) = sample_faucet();
-        faucet.authority = AccountId::new(
-            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-                .expect("different authority")
-                .public_key()
-                .clone(),
-        )
-        .to_string();
-        let mut emitter = Emitter::new();
-        assert!(faucet.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0088, "torii_faucet_parse_rejects_signer_authority_mismatch_without_panicking", "user.rs", 89, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0ff9ec715fea3018fb02cadd68684fe6c9697bb8d9736eea7307140a359959fd", "5a2899315a0a59c25bdf81c1ace7636ccfe9990c94a55054329f30cbf3bafafd", 2 => { let (mut faucet, _key_file) = sample_faucet(); faucet.authority = AccountId::new( KeyPair::try_random_with_algorithm(Algorithm::Ed25519) .expect("different authority") .public_key() .clone(), ) .to_string(); let mut emitter = Emitter::new(); assert!(faucet.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 }
 
 /// RAM-LFE runtime configuration.
@@ -19011,63 +18044,13 @@ mod da_rent_policy_tests {
         )
     }
 
-    #[test]
-    fn da_rent_defaults_are_nominal_xor_quantities() {
-        let defaults = DaRentPolicy::default();
-        assert_eq!(defaults.base_rate_per_gib_month.to_string(), "0.25");
-        assert_eq!(defaults.egress_credit_per_gib.to_string(), "0.0015");
-        assert!(defaults.base_rate_per_gib_month.as_quantity().scale() <= 6);
-        assert!(defaults.egress_credit_per_gib.as_quantity().scale() <= 6);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0089, "da_rent_defaults_are_nominal_xor_quantities", "user.rs", 90, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a0625795bfc6f5f4482ac828fac9530381fd44d13ea1cfc1dd4958ab7fcf2d92", "bab22079de8e614c92742e35a48c487adf01810921518e8c10aa88b3ab194c1e", 4 => { let defaults = DaRentPolicy::default(); assert_eq!(defaults.base_rate_per_gib_month.to_string(), "0.25"); assert_eq!(defaults.egress_credit_per_gib.to_string(), "0.0015"); assert!(defaults.base_rate_per_gib_month.as_quantity().scale() <= 6); assert!(defaults.egress_credit_per_gib.as_quantity().scale() <= 6); });
 
-    #[test]
-    fn da_rent_config_json_rejects_invalid_xor_quantities() {
-        for invalid in [
-            "1",
-            "true",
-            "\"-1\"",
-            "\"+1\"",
-            "\"01\"",
-            "\"1.0\"",
-            "\"0.0000000001\"",
-            &format!("\"{XOR_OVERFLOW}\""),
-        ] {
-            let json = policy_json(invalid, "\"0\"");
-            assert!(
-                norito::json::from_str::<DaRentPolicy>(&json).is_err(),
-                "invalid DA rent XOR config must fail: {invalid}"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0090, "da_rent_config_json_rejects_invalid_xor_quantities", "user.rs", 91, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5d46d71adda8ce46519f665a0c1bb8fb551f961b1365bc23aef24036b5018826", "d7da36c44b259db2b3a96c3d50ab2c11809f2f8f589aef940dfbdddc7d6690e0", 1 => { for invalid in [ "1", "true", "\"-1\"", "\"+1\"", "\"01\"", "\"1.0\"", "\"0.0000000001\"", &format!("\"{XOR_OVERFLOW}\""), ] { let json = policy_json(invalid, "\"0\""); assert!( norito::json::from_str::<DaRentPolicy>(&json).is_err(), "invalid DA rent XOR config must fail: {invalid}" ); } });
 
-    #[test]
-    fn da_rent_config_preserves_wide_values_but_enforces_rate_scale() {
-        let wide = "340282366920938463463374607431768211456";
-        let parsed =
-            norito::json::from_str::<DaRentPolicy>(&policy_json(&format!("\"{wide}\""), "\"0\""))
-                .expect("wide exact XOR config");
-        assert_eq!(
-            parsed.into_policy().base_rate_per_gib_month.to_string(),
-            wide
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0091, "da_rent_config_preserves_wide_values_but_enforces_rate_scale", "user.rs", 92, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "542546c7c89de9ea1d3d7ffaf9392e24047d6cf5ef3299ae653929b0e85cd663", "9ff78659c35e98d50af917d7384e39045f2065f24522ce9c996bcfaedd41d4cc", 2 => { let wide = "340282366920938463463374607431768211456"; let parsed = norito::json::from_str::<DaRentPolicy>(&policy_json(&format!("\"{wide}\""), "\"0\"")) .expect("wide exact XOR config"); assert_eq!( parsed.into_policy().base_rate_per_gib_month.to_string(), wide ); let scale_nine = norito::json::from_str::<DaRentPolicy>(&policy_json("\"0.000000001\"", "\"0\"")) .expect("scale-nine value satisfies the nominal XOR boundary"); assert!( std::panic::catch_unwind(|| scale_nine.into_policy()).is_err(), "DA rate policy must retain its stricter six-decimal accounting scale" ); });
 
-        let scale_nine =
-            norito::json::from_str::<DaRentPolicy>(&policy_json("\"0.000000001\"", "\"0\""))
-                .expect("scale-nine value satisfies the nominal XOR boundary");
-        assert!(
-            std::panic::catch_unwind(|| scale_nine.into_policy()).is_err(),
-            "DA rate policy must retain its stricter six-decimal accounting scale"
-        );
-    }
-
-    #[test]
-    fn da_rent_config_rejects_retired_micro_aliases() {
-        let legacy = r#"{"base_rate_per_gib_month_micro":250000,"protocol_reserve_bps":2000,"pdp_bonus_bps":500,"potr_bonus_bps":250,"egress_credit_per_gib_micro":1500}"#;
-        assert!(
-            norito::json::from_str::<DaRentPolicy>(legacy).is_err(),
-            "implicit micro-XOR compatibility aliases must stay retired"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0092, "da_rent_config_rejects_retired_micro_aliases", "user.rs", 93, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "441bfe384aa413d329e9135000f391a7a028ca5a88fc6b0aeb3ee3320f1fc111", "ee4318f3959e96eb48ec6c20cff61d07ab7d8046f5d9fd7440497d83ee0b9ca9", 1 => { let legacy = r#"{"base_rate_per_gib_month_micro":250000,"protocol_reserve_bps":2000,"pdp_bonus_bps":500,"potr_bonus_bps":250,"egress_credit_per_gib_micro":1500}"#; assert!( norito::json::from_str::<DaRentPolicy>(legacy).is_err(), "implicit micro-XOR compatibility aliases must stay retired" ); });
 }
 
 fn parse_blob_class(value: &str) -> BlobClass {
@@ -25025,221 +24008,25 @@ mod sorafs_moderation_orchestrator_tests {
         }
     }
 
-    #[test]
-    fn disabled_default_is_inert() {
-        let mut emitter = Emitter::new();
-        assert!(
-            SorafsModerationOrchestrator::default()
-                .parse(false, &mut emitter)
-                .is_none()
-        );
-        assert!(emitter.into_result().is_ok());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0093, "disabled_default_is_inert", "user.rs", 94, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "21a710ab9bbb58df018e2e59ffbf8080287ff885e3159734e1607d57c6a91127", "a9f33078da1cb6ce3fedd8e37b42461bf6d89402c78445fff3fe791b043302fa", 2 => { let mut emitter = Emitter::new(); assert!( SorafsModerationOrchestrator::default() .parse(false, &mut emitter) .is_none() ); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn enabled_policy_parses_without_runtime_secrets() {
-        let mut emitter = Emitter::new();
-        let parsed = valid_config()
-            .parse(true, &mut emitter)
-            .expect("enabled policy");
-        assert!(emitter.into_result().is_ok());
-        assert!(parsed.checkpoint_path.is_absolute());
-        assert_eq!(parsed.checkpoint_store_revision, 10);
-        assert_eq!(parsed.checkpoint_store_policy_digest, [0xa0; 32]);
-        assert_eq!(parsed.panel_notification_archive_revision, 16);
-        assert_eq!(parsed.panel_notification_archive_policy_digest, [0xa6; 32]);
-        assert_eq!(parsed.panel_notification_archive_id, [0xa7; 32]);
-        assert_eq!(
-            parsed.maintenance_authority.to_string(),
-            maintenance_authority()
-        );
-        assert_eq!(
-            parsed.transaction_signer_handle,
-            "software://sorafs/moderation/primary"
-        );
-        assert_eq!(parsed.transaction_signer_revision, 11);
-        assert_eq!(parsed.transaction_signer_policy_digest, [0xa1; 32]);
-        assert_eq!(parsed.strict_ingress_revision, 12);
-        assert_eq!(parsed.strict_ingress_policy_digest, [0xa2; 32]);
-        assert_eq!(parsed.settlement_handoff_revision, 13);
-        assert_eq!(parsed.settlement_handoff_policy_digest, [0xa3; 32]);
-        assert_eq!(parsed.publication_handoff_revision, 14);
-        assert_eq!(parsed.publication_handoff_policy_digest, [0xa4; 32]);
-        assert_eq!(parsed.panel_notification_revision, 15);
-        assert_eq!(parsed.panel_notification_policy_digest, [0xa5; 32]);
-        assert_eq!(
-            parsed.max_cases,
-            usize::try_from(defaults::sorafs::storage::moderation_orchestrator::MAX_CASES)
-                .expect("default fits usize")
-        );
-        assert_eq!(
-            parsed.checkpoint_max_bytes.0,
-            defaults::sorafs::storage::moderation_orchestrator::CHECKPOINT_MAX_BYTES.0
-        );
-        assert_eq!(parsed.worker_interval, Duration::from_secs(1));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0094, "enabled_policy_parses_without_runtime_secrets", "user.rs", 95, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "673bf2a3f02eb15d2001d342c774e3662330374420d32deb5b9c90535e3979a8", "1ff7d150d4be8f939c8ef16983be79b41d79ef4e97e44b8778677d28fd309471", 22 => { let mut emitter = Emitter::new(); let parsed = valid_config() .parse(true, &mut emitter) .expect("enabled policy"); assert!(emitter.into_result().is_ok()); assert!(parsed.checkpoint_path.is_absolute()); assert_eq!(parsed.checkpoint_store_revision, 10); assert_eq!(parsed.checkpoint_store_policy_digest, [0xa0; 32]); assert_eq!(parsed.panel_notification_archive_revision, 16); assert_eq!(parsed.panel_notification_archive_policy_digest, [0xa6; 32]); assert_eq!(parsed.panel_notification_archive_id, [0xa7; 32]); assert_eq!( parsed.maintenance_authority.to_string(), maintenance_authority() ); assert_eq!( parsed.transaction_signer_handle, "software://sorafs/moderation/primary" ); assert_eq!(parsed.transaction_signer_revision, 11); assert_eq!(parsed.transaction_signer_policy_digest, [0xa1; 32]); assert_eq!(parsed.strict_ingress_revision, 12); assert_eq!(parsed.strict_ingress_policy_digest, [0xa2; 32]); assert_eq!(parsed.settlement_handoff_revision, 13); assert_eq!(parsed.settlement_handoff_policy_digest, [0xa3; 32]); assert_eq!(parsed.publication_handoff_revision, 14); assert_eq!(parsed.publication_handoff_policy_digest, [0xa4; 32]); assert_eq!(parsed.panel_notification_revision, 15); assert_eq!(parsed.panel_notification_policy_digest, [0xa5; 32]); assert_eq!( parsed.max_cases, usize::try_from(defaults::sorafs::storage::moderation_orchestrator::MAX_CASES) .expect("default fits usize") ); assert_eq!( parsed.checkpoint_max_bytes.0, defaults::sorafs::storage::moderation_orchestrator::CHECKPOINT_MAX_BYTES.0 ); assert_eq!(parsed.worker_interval, Duration::from_secs(1)); });
 
-    #[test]
-    fn enabled_policy_accepts_distinct_checkpoint_and_archive_identities() {
-        let mut emitter = Emitter::new();
-        let parsed = valid_config()
-            .parse(true, &mut emitter)
-            .expect("distinct checkpoint and archive identities must parse");
-        emitter
-            .into_result()
-            .expect("distinct checkpoint and archive identities must not emit diagnostics");
+    config_user_logical_case!(#[test] sync config_user_case_0095, "enabled_policy_accepts_distinct_checkpoint_and_archive_identities", "user.rs", 96, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ef7f5c0bc26e9b2e2d30a540fbd8db5060aa0a5e71ea36d67d793d63b778e5d6", "d45dc8f887d7ed42ca73106e6bc71a03b3dbecda0cb1cdeb39f569a80e9a5bc8", 3 => { let mut emitter = Emitter::new(); let parsed = valid_config() .parse(true, &mut emitter) .expect("distinct checkpoint and archive identities must parse"); emitter .into_result() .expect("distinct checkpoint and archive identities must not emit diagnostics"); assert_ne!( parsed.checkpoint_store_handle, parsed.panel_notification_archive_handle ); assert_ne!( parsed.checkpoint_store_attestation_public_key, parsed.panel_notification_archive_bootstrap_public_key ); assert_ne!( parsed.checkpoint_store_attestation_public_key, parsed.panel_notification_archive_public_key ); });
 
-        assert_ne!(
-            parsed.checkpoint_store_handle,
-            parsed.panel_notification_archive_handle
-        );
-        assert_ne!(
-            parsed.checkpoint_store_attestation_public_key,
-            parsed.panel_notification_archive_bootstrap_public_key
-        );
-        assert_ne!(
-            parsed.checkpoint_store_attestation_public_key,
-            parsed.panel_notification_archive_public_key
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0096, "enabled_policy_rejects_checkpoint_archive_handle_collision", "user.rs", 97, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "343c356f038daa8646d53b1ed60ebc092ec7858500542d7c35d9ac99bd03ec20", "5ab255aa2e0db2419d8464d499bfd0d351af1506d1e49d727d8abad113ce9d5d", 3 => { let mut config = valid_config(); let colliding_handle = config .checkpoint_store_handle .clone() .expect("valid checkpoint store handle"); config.panel_notification_archive_handle = Some(colliding_handle.clone()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("colliding runtime handles must fail") ); assert!( diagnostic.contains( "checkpoint_store_handle must differ from panel_notification_archive_handle" ), "unexpected diagnostic: {diagnostic}" ); assert!( !diagnostic.contains(&colliding_handle), "runtime handles must not be echoed" ); });
 
-    #[test]
-    fn enabled_policy_rejects_checkpoint_archive_handle_collision() {
-        let mut config = valid_config();
-        let colliding_handle = config
-            .checkpoint_store_handle
-            .clone()
-            .expect("valid checkpoint store handle");
-        config.panel_notification_archive_handle = Some(colliding_handle.clone());
+    config_user_logical_case!(#[test] sync config_user_case_0097, "enabled_policy_rejects_checkpoint_archive_bootstrap_key_collision", "user.rs", 98, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "35a1f193cfd854be0324487b9ff9c84fcfd110b5f5273c100840a3d060ae3bfc", "b6062710c22dc564d93592c53f5247253e1b0b06f0430c8bd9e5bcb83445065f", 3 => { let mut config = valid_config(); let colliding_key = config .checkpoint_store_attestation_public_key_hex .clone() .expect("valid checkpoint attestation key"); config.panel_notification_archive_bootstrap_public_key_hex = Some(colliding_key.clone()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("colliding checkpoint and archive bootstrap keys must fail") ); assert!( diagnostic.contains( "checkpoint_store_attestation_public_key_hex must differ from panel_notification_archive_bootstrap_public_key_hex" ), "unexpected diagnostic: {diagnostic}" ); assert!( !diagnostic.contains(&colliding_key), "public-key values must not be echoed" ); });
 
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        let diagnostic = format!(
-            "{:?}",
-            emitter
-                .into_result()
-                .expect_err("colliding runtime handles must fail")
-        );
-        assert!(
-            diagnostic.contains(
-                "checkpoint_store_handle must differ from panel_notification_archive_handle"
-            ),
-            "unexpected diagnostic: {diagnostic}"
-        );
-        assert!(
-            !diagnostic.contains(&colliding_handle),
-            "runtime handles must not be echoed"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0098, "enabled_policy_rejects_checkpoint_archive_current_key_collision", "user.rs", 99, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5938eda2389cc2ef841b7a820ac9602481768177e843101885ba93ed3a8fd328", "e5835e423ac4bfaebe6db5887d138f09e5cc682f9e30eebd7428c59bd727f6ac", 3 => { let mut config = valid_config(); let colliding_key = config .checkpoint_store_attestation_public_key_hex .clone() .expect("valid checkpoint attestation key"); config.panel_notification_archive_public_key_hex = Some(colliding_key.clone()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("colliding checkpoint and current archive keys must fail") ); assert!( diagnostic.contains( "checkpoint_store_attestation_public_key_hex must differ from panel_notification_archive_public_key_hex" ), "unexpected diagnostic: {diagnostic}" ); assert!( !diagnostic.contains(&colliding_key), "public-key values must not be echoed" ); });
 
-    #[test]
-    fn enabled_policy_rejects_checkpoint_archive_bootstrap_key_collision() {
-        let mut config = valid_config();
-        let colliding_key = config
-            .checkpoint_store_attestation_public_key_hex
-            .clone()
-            .expect("valid checkpoint attestation key");
-        config.panel_notification_archive_bootstrap_public_key_hex = Some(colliding_key.clone());
+    config_user_logical_case!(#[test] sync config_user_case_0099, "enabled_policy_fails_closed_on_storage_path_and_bound_violations", "user.rs", 100, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f7d20256ac66ae860faf1c4aaa0353db25c3c9dd197c73ac9c9d16474885576f", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut config = valid_config(); config.checkpoint_path = PathBuf::from("relative/orchestrator.norito"); config.max_cases = 0; config.max_events = 1_000_001; config.max_outbox_entries = 0; config.max_idempotency_records = 0; config.max_handoffs = 0; config.max_submit_attempts = 0; config.checkpoint_max_bytes = Bytes(32 * 1024 * 1024 + 1); config.worker_interval_ms = 0; config.maintenance_batch_limit = 0; let mut emitter = Emitter::new(); let _ = config.parse(false, &mut emitter); assert!(emitter.into_result().is_err()); });
 
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        let diagnostic = format!(
-            "{:?}",
-            emitter
-                .into_result()
-                .expect_err("colliding checkpoint and archive bootstrap keys must fail")
-        );
-        assert!(
-            diagnostic.contains(
-                "checkpoint_store_attestation_public_key_hex must differ from panel_notification_archive_bootstrap_public_key_hex"
-            ),
-            "unexpected diagnostic: {diagnostic}"
-        );
-        assert!(
-            !diagnostic.contains(&colliding_key),
-            "public-key values must not be echoed"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0100, "disabled_policy_rejects_stale_authority_claims", "user.rs", 101, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bb23c4ff0a283fcae184c7b3bc0d28ec1d2a83b0c38bfee4255d2af54b1fb53d", "ec01c61ff5d8fa2a1ff022ddefbc364d044eba6d7db8ca4a3fd44a2ebf758b46", 2 => { let mut config = SorafsModerationOrchestrator::default(); config.maintenance_authority = Some(maintenance_authority()); let mut emitter = Emitter::new(); assert!(config.parse(false, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn enabled_policy_rejects_checkpoint_archive_current_key_collision() {
-        let mut config = valid_config();
-        let colliding_key = config
-            .checkpoint_store_attestation_public_key_hex
-            .clone()
-            .expect("valid checkpoint attestation key");
-        config.panel_notification_archive_public_key_hex = Some(colliding_key.clone());
+    config_user_logical_case!(#[test] sync config_user_case_0101, "enabled_policy_rejects_invalid_runtime_qualifications", "user.rs", 102, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7820ef8e93b8da95a3288fcdf779718f083e73b830eeffb421246259df5e5e56", "d9129d3c1ccb2e56f0ff24aeeb3bea1649549b575ada09875b2aa939145ea18b", 2 => { let mut config = valid_config(); config.checkpoint_store_revision = Some(0); config.transaction_signer_handle = Some("mock.moderation-signer".to_owned()); config.strict_ingress_revision = Some(0); config.settlement_handoff_policy_digest_hex = Some("00".repeat(32)); config.publication_handoff_policy_digest_hex = Some("A4".repeat(32)); config.panel_notification_revision = None; let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        let diagnostic = format!(
-            "{:?}",
-            emitter
-                .into_result()
-                .expect_err("colliding checkpoint and current archive keys must fail")
-        );
-        assert!(
-            diagnostic.contains(
-                "checkpoint_store_attestation_public_key_hex must differ from panel_notification_archive_public_key_hex"
-            ),
-            "unexpected diagnostic: {diagnostic}"
-        );
-        assert!(
-            !diagnostic.contains(&colliding_key),
-            "public-key values must not be echoed"
-        );
-    }
-
-    #[test]
-    fn enabled_policy_fails_closed_on_storage_path_and_bound_violations() {
-        let mut config = valid_config();
-        config.checkpoint_path = PathBuf::from("relative/orchestrator.norito");
-        config.max_cases = 0;
-        config.max_events = 1_000_001;
-        config.max_outbox_entries = 0;
-        config.max_idempotency_records = 0;
-        config.max_handoffs = 0;
-        config.max_submit_attempts = 0;
-        config.checkpoint_max_bytes = Bytes(32 * 1024 * 1024 + 1);
-        config.worker_interval_ms = 0;
-        config.maintenance_batch_limit = 0;
-
-        let mut emitter = Emitter::new();
-        let _ = config.parse(false, &mut emitter);
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn disabled_policy_rejects_stale_authority_claims() {
-        let mut config = SorafsModerationOrchestrator::default();
-        config.maintenance_authority = Some(maintenance_authority());
-        let mut emitter = Emitter::new();
-        assert!(config.parse(false, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn enabled_policy_rejects_invalid_runtime_qualifications() {
-        let mut config = valid_config();
-        config.checkpoint_store_revision = Some(0);
-        config.transaction_signer_handle = Some("mock.moderation-signer".to_owned());
-        config.strict_ingress_revision = Some(0);
-        config.settlement_handoff_policy_digest_hex = Some("00".repeat(32));
-        config.publication_handoff_policy_digest_hex = Some("A4".repeat(32));
-        config.panel_notification_revision = None;
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn enabled_policy_requires_canonical_authority() {
-        let mut config = valid_config();
-        config.maintenance_authority = Some("not-an-account".to_owned());
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0102, "enabled_policy_requires_canonical_authority", "user.rs", 103, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cd6fdd9ab27fe0db779b3c63767e75910f41c1c884b73e264ccabe5f1b9b8682", "d9129d3c1ccb2e56f0ff24aeeb3bea1649549b575ada09875b2aa939145ea18b", 2 => { let mut config = valid_config(); config.maintenance_authority = Some("not-an-account".to_owned()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 }
 
 #[cfg(test)]
@@ -25313,172 +24100,15 @@ mod sorafs_evidence_viewer_config_tests {
         }
     }
 
-    #[test]
-    fn enabled_policy_binds_exact_runtime_qualifications() {
-        let mut emitter = Emitter::new();
-        let parsed = valid_config()
-            .parse(true, &mut emitter)
-            .expect("enabled evidence-viewer policy");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(
-            parsed.checkpoint_store_handle,
-            "sealed.evidence-viewer.checkpoints.primary"
-        );
-        assert_eq!(parsed.checkpoint_store_revision, 15);
-        assert_eq!(parsed.checkpoint_store_policy_digest, [0xA5; 32]);
-        assert_eq!(parsed.webauthn_revision, 11);
-        assert_eq!(parsed.webauthn_policy_digest, [0xA1; 32]);
-        assert_eq!(parsed.grant_revision, 12);
-        assert_eq!(parsed.grant_policy_digest, [0xA2; 32]);
-        assert_eq!(parsed.erasure_revision, 13);
-        assert_eq!(parsed.erasure_policy_digest, [0xA3; 32]);
-        assert_eq!(
-            parsed.compaction_archive_handle,
-            "object-lock.evidence.compaction.primary"
-        );
-        assert_eq!(parsed.compaction_archive_id, [0xA6; 32]);
-        assert_eq!(parsed.compaction_archive_revision, 16);
-        assert_eq!(parsed.compaction_archive_policy_digest, [0xA7; 32]);
-        assert_eq!(parsed.compaction_interval, Duration::from_secs(60));
-        assert_eq!(parsed.compaction_max_records, 256);
-        assert_eq!(parsed.receipt_signer_revision, 14);
-        assert_eq!(parsed.receipt_signer_policy_digest, [0xA4; 32]);
-        assert_eq!(
-            parsed.transparency_publisher_handle,
-            "transparency.evidence.publisher.primary"
-        );
-        assert_eq!(parsed.transparency_publisher_revision, 17);
-        assert_eq!(parsed.transparency_publisher_policy_digest, [0xA8; 32]);
-        assert_eq!(
-            hex::encode(parsed.transparency_publisher_public_key),
-            transparency_publisher_public_key_hex()
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0103, "enabled_policy_binds_exact_runtime_qualifications", "user.rs", 104, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b14028afb7838e203d590b0db0a65f829f3cb5b7a345cc19c46d7eed5f958dc4", "e75a9d430e733aaee2d3d8ea361ee1daaef3ccdae0b6e615c397528c723b94a4", 22 => { let mut emitter = Emitter::new(); let parsed = valid_config() .parse(true, &mut emitter) .expect("enabled evidence-viewer policy"); assert!(emitter.into_result().is_ok()); assert_eq!( parsed.checkpoint_store_handle, "sealed.evidence-viewer.checkpoints.primary" ); assert_eq!(parsed.checkpoint_store_revision, 15); assert_eq!(parsed.checkpoint_store_policy_digest, [0xA5; 32]); assert_eq!(parsed.webauthn_revision, 11); assert_eq!(parsed.webauthn_policy_digest, [0xA1; 32]); assert_eq!(parsed.grant_revision, 12); assert_eq!(parsed.grant_policy_digest, [0xA2; 32]); assert_eq!(parsed.erasure_revision, 13); assert_eq!(parsed.erasure_policy_digest, [0xA3; 32]); assert_eq!( parsed.compaction_archive_handle, "object-lock.evidence.compaction.primary" ); assert_eq!(parsed.compaction_archive_id, [0xA6; 32]); assert_eq!(parsed.compaction_archive_revision, 16); assert_eq!(parsed.compaction_archive_policy_digest, [0xA7; 32]); assert_eq!(parsed.compaction_interval, Duration::from_secs(60)); assert_eq!(parsed.compaction_max_records, 256); assert_eq!(parsed.receipt_signer_revision, 14); assert_eq!(parsed.receipt_signer_policy_digest, [0xA4; 32]); assert_eq!( parsed.transparency_publisher_handle, "transparency.evidence.publisher.primary" ); assert_eq!(parsed.transparency_publisher_revision, 17); assert_eq!(parsed.transparency_publisher_policy_digest, [0xA8; 32]); assert_eq!( hex::encode(parsed.transparency_publisher_public_key), transparency_publisher_public_key_hex() ); });
 
-    #[test]
-    fn enabled_policy_rejects_noncanonical_webauthn_rp_ids_and_origins() {
-        for rp_id in ["Review.example", "localhost", "127.0.0.1"] {
-            let mut config = valid_config();
-            config.webauthn_rp_id = Some(rp_id.to_owned());
-            let mut emitter = Emitter::new();
-            assert!(
-                config.parse(true, &mut emitter).is_none(),
-                "{rp_id:?} must fail closed"
-            );
-            assert!(emitter.into_result().is_err());
-        }
+    config_user_logical_case!(#[test] sync config_user_case_0104, "enabled_policy_rejects_noncanonical_webauthn_rp_ids_and_origins", "user.rs", 105, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bc220092f38aab69a1ffb18ad5177473e645a9406777a1560233134afb70317d", "277caf88480595c4ba6b2927b70bc9bcb3d6654eebeefd14c10241841a896a07", 5 => { for rp_id in ["Review.example", "localhost", "127.0.0.1"] { let mut config = valid_config(); config.webauthn_rp_id = Some(rp_id.to_owned()); let mut emitter = Emitter::new(); assert!( config.parse(true, &mut emitter).is_none(), "{rp_id:?} must fail closed" ); assert!(emitter.into_result().is_err()); } for origin in [ "http://review.example", "https://operator:secret@review.example", "https://review.example/path", "https://review.example?challenge=1", "https://review.example#fragment", "https://review.example:443", "https://foreign.example", ] { let mut config = valid_config(); config.webauthn_allowed_origins = vec![origin.to_owned()]; let mut emitter = Emitter::new(); let _ = config.parse(true, &mut emitter); assert!( emitter.into_result().is_err(), "{origin:?} must fail closed" ); } let mut canonical = valid_config(); canonical.webauthn_allowed_origins = vec!["https://login.review.example:8443".to_owned()]; let mut emitter = Emitter::new(); assert!(canonical.parse(true, &mut emitter).is_some()); assert!(emitter.into_result().is_ok()); });
 
-        for origin in [
-            "http://review.example",
-            "https://operator:secret@review.example",
-            "https://review.example/path",
-            "https://review.example?challenge=1",
-            "https://review.example#fragment",
-            "https://review.example:443",
-            "https://foreign.example",
-        ] {
-            let mut config = valid_config();
-            config.webauthn_allowed_origins = vec![origin.to_owned()];
-            let mut emitter = Emitter::new();
-            let _ = config.parse(true, &mut emitter);
-            assert!(
-                emitter.into_result().is_err(),
-                "{origin:?} must fail closed"
-            );
-        }
+    config_user_logical_case!(#[test] sync config_user_case_0105, "enabled_policy_rejects_missing_stale_or_noncanonical_qualifications", "user.rs", 106, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3f77e6f1917723be91feae83fedc033c874091a3b0de3dbe3a18e240d29c995f", "78e1b27968d489262635ffb58c6ac4cb60e2d17f4894174552398ece343dfa17", 4 => { let mut missing = valid_config(); missing.checkpoint_store_handle = None; let mut emitter = Emitter::new(); assert!(missing.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); let mut config = valid_config(); config.webauthn_revision = Some(0); config.grant_policy_digest_hex = Some("A2".repeat(32)); config.erasure_policy_digest_hex = Some("00".repeat(32)); config.compaction_archive_id_hex = Some("00".repeat(32)); config.compaction_archive_revision = Some(0); config.compaction_archive_policy_digest_hex = Some("A7".repeat(32)); config.compaction_interval_ms = 999; config.compaction_max_records = 1_025; config.receipt_signer_revision = None; config.checkpoint_store_handle = Some("sealed.evidence-viewer.test".to_owned()); config.checkpoint_store_revision = Some(0); config.checkpoint_store_policy_digest_hex = Some("A5".repeat(32)); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut canonical = valid_config();
-        canonical.webauthn_allowed_origins = vec!["https://login.review.example:8443".to_owned()];
-        let mut emitter = Emitter::new();
-        assert!(canonical.parse(true, &mut emitter).is_some());
-        assert!(emitter.into_result().is_ok());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0106, "transparency_publisher_binding_is_required_and_canonical", "user.rs", 107, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0c2c6049507e24f54f13877bc2d5e9de4e6ade1d243502f2a7bf2868df76b122", "d9129d3c1ccb2e56f0ff24aeeb3bea1649549b575ada09875b2aa939145ea18b", 2 => { let mutations: [fn(&mut SorafsEvidenceViewerConfig); 11] = [ |config| config.transparency_publisher_handle = None, |config| config.transparency_publisher_revision = None, |config| config.transparency_publisher_revision = Some(0), |config| config.transparency_publisher_policy_digest_hex = None, |config| config.transparency_publisher_policy_digest_hex = Some("A8".repeat(32)), |config| config.transparency_publisher_policy_digest_hex = Some("00".repeat(32)), |config| config.transparency_publisher_public_key_hex = None, |config| config.transparency_publisher_public_key_hex = Some("AA".repeat(32)), |config| config.transparency_publisher_public_key_hex = Some("00".repeat(32)), |config| config.transparency_publisher_public_key_hex = Some("ff".repeat(32)), |config| { config.transparency_publisher_handle = Some("transparency.evidence.publisher.test".to_owned()); }, ]; for mutate in mutations { let mut config = valid_config(); mutate(&mut config); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); } });
 
-    #[test]
-    fn enabled_policy_rejects_missing_stale_or_noncanonical_qualifications() {
-        let mut missing = valid_config();
-        missing.checkpoint_store_handle = None;
-        let mut emitter = Emitter::new();
-        assert!(missing.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-
-        let mut config = valid_config();
-        config.webauthn_revision = Some(0);
-        config.grant_policy_digest_hex = Some("A2".repeat(32));
-        config.erasure_policy_digest_hex = Some("00".repeat(32));
-        config.compaction_archive_id_hex = Some("00".repeat(32));
-        config.compaction_archive_revision = Some(0);
-        config.compaction_archive_policy_digest_hex = Some("A7".repeat(32));
-        config.compaction_interval_ms = 999;
-        config.compaction_max_records = 1_025;
-        config.receipt_signer_revision = None;
-        config.checkpoint_store_handle = Some("sealed.evidence-viewer.test".to_owned());
-        config.checkpoint_store_revision = Some(0);
-        config.checkpoint_store_policy_digest_hex = Some("A5".repeat(32));
-
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn transparency_publisher_binding_is_required_and_canonical() {
-        let mutations: [fn(&mut SorafsEvidenceViewerConfig); 11] = [
-            |config| config.transparency_publisher_handle = None,
-            |config| config.transparency_publisher_revision = None,
-            |config| config.transparency_publisher_revision = Some(0),
-            |config| config.transparency_publisher_policy_digest_hex = None,
-            |config| config.transparency_publisher_policy_digest_hex = Some("A8".repeat(32)),
-            |config| config.transparency_publisher_policy_digest_hex = Some("00".repeat(32)),
-            |config| config.transparency_publisher_public_key_hex = None,
-            |config| config.transparency_publisher_public_key_hex = Some("AA".repeat(32)),
-            |config| config.transparency_publisher_public_key_hex = Some("00".repeat(32)),
-            |config| config.transparency_publisher_public_key_hex = Some("ff".repeat(32)),
-            |config| {
-                config.transparency_publisher_handle =
-                    Some("transparency.evidence.publisher.test".to_owned());
-            },
-        ];
-        for mutate in mutations {
-            let mut config = valid_config();
-            mutate(&mut config);
-            let mut emitter = Emitter::new();
-            assert!(config.parse(true, &mut emitter).is_none());
-            assert!(emitter.into_result().is_err());
-        }
-    }
-
-    #[test]
-    fn disabled_policy_requires_no_checkpoint_store_and_rejects_stray_binding() {
-        let mut emitter = Emitter::new();
-        assert!(
-            SorafsEvidenceViewerConfig::default()
-                .parse(true, &mut emitter)
-                .is_none()
-        );
-        assert!(emitter.into_result().is_ok());
-
-        let mut config = SorafsEvidenceViewerConfig::default();
-        config.checkpoint_store_handle =
-            Some("sealed.evidence-viewer.checkpoints.primary".to_owned());
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-
-        let mut config = SorafsEvidenceViewerConfig::default();
-        config.compaction_archive_handle =
-            Some("object-lock.evidence.compaction.primary".to_owned());
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-
-        let mut config = SorafsEvidenceViewerConfig::default();
-        config.transparency_publisher_handle =
-            Some("transparency.evidence.publisher.primary".to_owned());
-        let mut emitter = Emitter::new();
-        assert!(config.parse(true, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0107, "disabled_policy_requires_no_checkpoint_store_and_rejects_stray_binding", "user.rs", 108, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "43ba6a3071e33de622d31fb83b15e62286a42c2ecd00b8ba361e56fe5d7df65a", "dfa0d50fb619a7331d6eefee8d5b58aff63bde0d055d835b48ba4a3936d7c4bf", 8 => { let mut emitter = Emitter::new(); assert!( SorafsEvidenceViewerConfig::default() .parse(true, &mut emitter) .is_none() ); assert!(emitter.into_result().is_ok()); let mut config = SorafsEvidenceViewerConfig::default(); config.checkpoint_store_handle = Some("sealed.evidence-viewer.checkpoints.primary".to_owned()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); let mut config = SorafsEvidenceViewerConfig::default(); config.compaction_archive_handle = Some("object-lock.evidence.compaction.primary".to_owned()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); let mut config = SorafsEvidenceViewerConfig::default(); config.transparency_publisher_handle = Some("transparency.evidence.publisher.primary".to_owned()); let mut emitter = Emitter::new(); assert!(config.parse(true, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 }
 
 #[cfg(test)]
@@ -25546,74 +24176,13 @@ mod sorafs_hedging_billing_runtime_config_tests {
         }
     }
 
-    #[test]
-    fn disabled_default_is_inert() {
-        let mut emitter = Emitter::new();
-        assert!(
-            SorafsHedgingBillingRuntimeConfig::default()
-                .parse(false, None, &mut emitter)
-                .is_none()
-        );
-        assert!(emitter.into_result().is_ok());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0108, "disabled_default_is_inert", "user.rs", 109, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ada427c7b8257f614e658ab4068630740fc12fb6314ca1d6c268891217f616de", "c67df1a4804058f6e89ec07d7bfc16a4b4ffcd74b1e001a144a135ee007efb9e", 2 => { let mut emitter = Emitter::new(); assert!( SorafsHedgingBillingRuntimeConfig::default() .parse(false, None, &mut emitter) .is_none() ); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn disabled_policy_rejects_stale_provider_qualification_fields() {
-        let mut config = SorafsHedgingBillingRuntimeConfig::default();
-        config.finalized_query_revision = Some(1);
-        config.finalized_query_policy_digest_hex = Some("51".repeat(32));
+    config_user_logical_case!(#[test] sync config_user_case_0109, "disabled_policy_rejects_stale_provider_qualification_fields", "user.rs", 110, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a1e3346aa0c029e4ee3ca9eba01cd235883d0bc62a01d9be3e535773d11b9ec5", "fbddbd0fee1b5049d3978cceda5760ab8754014e5134a9ca61e28b3ca9091ed5", 2 => { let mut config = SorafsHedgingBillingRuntimeConfig::default(); config.finalized_query_revision = Some(1); config.finalized_query_policy_digest_hex = Some("51".repeat(32)); let mut emitter = Emitter::new(); assert!(config.parse(false, None, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut emitter = Emitter::new();
-        assert!(config.parse(false, None, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0110, "enabled_policy_parses_without_credentials_or_execution_adapter", "user.rs", 111, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8978c1cb8e6335e632edad3e5aff018e4e5f81a4c88f07ddba4a0109f19a2d82", "09f4f0a9e83ca1597d33e789e11d1b7db5af8edc6034c763c6f18892fda24149", 19 => { let mut emitter = Emitter::new(); let feed_path = absolute_feed_policy_path(); let parsed = valid_config() .parse(true, Some(feed_path.as_path()), &mut emitter) .expect("enabled runtime policy"); assert!(emitter.into_result().is_ok()); assert_eq!(parsed.service_policy_digest, [0x41; 32]); assert_eq!(parsed.poll_interval, Duration::from_secs(1)); assert_eq!(parsed.max_pages_per_tick, 256); assert_eq!(parsed.max_period_closes_per_tick, 32); assert_eq!(parsed.max_delivery_operations_per_tick, 256); assert_eq!(parsed.max_finalized_lag_blocks, 2); assert_eq!(parsed.finalized_query_revision, 11); assert_eq!(parsed.finalized_query_policy_digest, [0x51; 32]); assert_eq!(parsed.journal_verifier_revision, 12); assert_eq!(parsed.journal_verifier_policy_digest, [0x52; 32]); assert_eq!(parsed.statement_signer_revision, 13); assert_eq!(parsed.statement_signer_policy_digest, [0x53; 32]); assert_eq!(parsed.statement_publisher_revision, 14); assert_eq!(parsed.statement_publisher_policy_digest, [0x54; 32]); assert_eq!(parsed.acknowledgement_authority_revision, 15); assert_eq!(parsed.acknowledgement_authority_policy_digest, [0x55; 32]); assert_eq!(parsed.epoch_witness_store_revision, 16); assert_eq!(parsed.epoch_witness_store_policy_digest, [0x56; 32]); });
 
-    #[test]
-    fn enabled_policy_parses_without_credentials_or_execution_adapter() {
-        let mut emitter = Emitter::new();
-        let feed_path = absolute_feed_policy_path();
-        let parsed = valid_config()
-            .parse(true, Some(feed_path.as_path()), &mut emitter)
-            .expect("enabled runtime policy");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(parsed.service_policy_digest, [0x41; 32]);
-        assert_eq!(parsed.poll_interval, Duration::from_secs(1));
-        assert_eq!(parsed.max_pages_per_tick, 256);
-        assert_eq!(parsed.max_period_closes_per_tick, 32);
-        assert_eq!(parsed.max_delivery_operations_per_tick, 256);
-        assert_eq!(parsed.max_finalized_lag_blocks, 2);
-        assert_eq!(parsed.finalized_query_revision, 11);
-        assert_eq!(parsed.finalized_query_policy_digest, [0x51; 32]);
-        assert_eq!(parsed.journal_verifier_revision, 12);
-        assert_eq!(parsed.journal_verifier_policy_digest, [0x52; 32]);
-        assert_eq!(parsed.statement_signer_revision, 13);
-        assert_eq!(parsed.statement_signer_policy_digest, [0x53; 32]);
-        assert_eq!(parsed.statement_publisher_revision, 14);
-        assert_eq!(parsed.statement_publisher_policy_digest, [0x54; 32]);
-        assert_eq!(parsed.acknowledgement_authority_revision, 15);
-        assert_eq!(parsed.acknowledgement_authority_policy_digest, [0x55; 32]);
-        assert_eq!(parsed.epoch_witness_store_revision, 16);
-        assert_eq!(parsed.epoch_witness_store_policy_digest, [0x56; 32]);
-    }
-
-    #[test]
-    fn enabled_policy_rejects_missing_and_nonproduction_bindings() {
-        let mut config = valid_config();
-        config.state_dir = PathBuf::from("relative/state");
-        config.service_policy_digest_hex = Some("AA".repeat(32));
-        config.finalized_query_handle = Some("mock-query.test".to_owned());
-        config.finalized_query_revision = Some(0);
-        config.finalized_query_policy_digest_hex = Some("00".repeat(32));
-        config.journal_verifier_handle = None;
-        config.journal_verifier_policy_digest_hex = Some("AA".repeat(32));
-        config.poll_interval_ms = 0;
-        config.max_period_closes_per_tick = 0;
-        config.max_finalized_lag_blocks = 0;
-
-        let mut emitter = Emitter::new();
-        assert!(config.parse(false, None, &mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0111, "enabled_policy_rejects_missing_and_nonproduction_bindings", "user.rs", 112, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "79dbfde334b711913ca02bd4d9ebd50b68c8df34d3475c3871a9de0d4a537c85", "fbddbd0fee1b5049d3978cceda5760ab8754014e5134a9ca61e28b3ca9091ed5", 2 => { let mut config = valid_config(); config.state_dir = PathBuf::from("relative/state"); config.service_policy_digest_hex = Some("AA".repeat(32)); config.finalized_query_handle = Some("mock-query.test".to_owned()); config.finalized_query_revision = Some(0); config.finalized_query_policy_digest_hex = Some("00".repeat(32)); config.journal_verifier_handle = None; config.journal_verifier_policy_digest_hex = Some("AA".repeat(32)); config.poll_interval_ms = 0; config.max_period_closes_per_tick = 0; config.max_finalized_lag_blocks = 0; let mut emitter = Emitter::new(); assert!(config.parse(false, None, &mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 }
 
 #[cfg(test)]
@@ -26432,125 +25001,11 @@ fn parse_sorafs_gateway_runtime_provider_binding(
 mod sorafs_gateway_runtime_provider_binding_tests {
     use super::*;
     const ACME_HANDLE: &str = "runtime://sorafs/gateway-acme/primary";
-    #[test]
-    fn exact_production_binding_parses() {
-        let mut emitter = Emitter::new();
-        let binding = parse_sorafs_gateway_runtime_provider_binding(
-            &mut emitter,
-            "sorafs.gateway.acme",
-            "provider",
-            true,
-            Some(ACME_HANDLE),
-            Some(9),
-            Some(&"a7".repeat(32)),
-        )
-        .expect("valid production binding");
+    config_user_logical_case!(#[test] sync config_user_case_0112, "exact_production_binding_parses", "user.rs", 113, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e0421781cc08174c83508c0624b3a2f7104b5655928cd76c124263a93a8deef7", "666c16ad6004ca7580471ce0ba6a7a7c7fdfca4b8343b31d54d8c086d385caf7", 4 => { let mut emitter = Emitter::new(); let binding = parse_sorafs_gateway_runtime_provider_binding( &mut emitter, "sorafs.gateway.acme", "provider", true, Some(ACME_HANDLE), Some(9), Some(&"a7".repeat(32)), ) .expect("valid production binding"); assert!(emitter.into_result().is_ok()); assert_eq!(binding.provider_handle, ACME_HANDLE); assert_eq!(binding.revision, 9); assert_eq!(binding.policy_digest, [0xa7; 32]); });
 
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(binding.provider_handle, ACME_HANDLE);
-        assert_eq!(binding.revision, 9);
-        assert_eq!(binding.policy_digest, [0xa7; 32]);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0113, "incomplete_and_non_production_bindings_fail_without_echoing_values", "user.rs", 114, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b6af3e92e61b8b6cc349967eeab4fa0b51d5cd4a0d44954d047be5aa29f8edb4", "3b22dc72672bd70f1faa473de14f82e68dc566b861654c44fa8572d50ccc4cdd", 3 => { let valid_digest = "a7".repeat(32); let uppercase_digest = "A7".repeat(32); let zero_digest = "00".repeat(32); for (label, handle, revision, digest, expected) in [ ( "partial", Some(ACME_HANDLE), Some(9), None, "provider_policy_digest_hex is required", ), ( "test-marked handle", Some("runtime://sorafs/gateway-acme/test-client-secret"), Some(9), Some(valid_digest.as_str()), "must be one canonical production provider handle", ), ( "zero revision", Some(ACME_HANDLE), Some(0), Some(valid_digest.as_str()), "provider_revision must be nonzero", ), ( "uppercase digest", Some(ACME_HANDLE), Some(9), Some(uppercase_digest.as_str()), "exactly 64 lowercase hexadecimal characters", ), ( "zero digest", Some(ACME_HANDLE), Some(9), Some(zero_digest.as_str()), "provider_policy_digest_hex must be nonzero", ), ] { let mut emitter = Emitter::new(); assert!( parse_sorafs_gateway_runtime_provider_binding( &mut emitter, "sorafs.gateway.acme", "provider", true, handle, revision, digest, ) .is_none(), "{label}" ); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("invalid binding must emit a diagnostic") ); assert!( diagnostic.contains(expected), "{label} produced unexpected diagnostic: {diagnostic}" ); if label == "test-marked handle" { assert!( !diagnostic.contains("test-client-secret"), "provider values must not be echoed" ); } } });
 
-    #[test]
-    fn incomplete_and_non_production_bindings_fail_without_echoing_values() {
-        let valid_digest = "a7".repeat(32);
-        let uppercase_digest = "A7".repeat(32);
-        let zero_digest = "00".repeat(32);
-        for (label, handle, revision, digest, expected) in [
-            (
-                "partial",
-                Some(ACME_HANDLE),
-                Some(9),
-                None,
-                "provider_policy_digest_hex is required",
-            ),
-            (
-                "test-marked handle",
-                Some("runtime://sorafs/gateway-acme/test-client-secret"),
-                Some(9),
-                Some(valid_digest.as_str()),
-                "must be one canonical production provider handle",
-            ),
-            (
-                "zero revision",
-                Some(ACME_HANDLE),
-                Some(0),
-                Some(valid_digest.as_str()),
-                "provider_revision must be nonzero",
-            ),
-            (
-                "uppercase digest",
-                Some(ACME_HANDLE),
-                Some(9),
-                Some(uppercase_digest.as_str()),
-                "exactly 64 lowercase hexadecimal characters",
-            ),
-            (
-                "zero digest",
-                Some(ACME_HANDLE),
-                Some(9),
-                Some(zero_digest.as_str()),
-                "provider_policy_digest_hex must be nonzero",
-            ),
-        ] {
-            let mut emitter = Emitter::new();
-            assert!(
-                parse_sorafs_gateway_runtime_provider_binding(
-                    &mut emitter,
-                    "sorafs.gateway.acme",
-                    "provider",
-                    true,
-                    handle,
-                    revision,
-                    digest,
-                )
-                .is_none(),
-                "{label}"
-            );
-            let diagnostic = format!(
-                "{:?}",
-                emitter
-                    .into_result()
-                    .expect_err("invalid binding must emit a diagnostic")
-            );
-            assert!(
-                diagnostic.contains(expected),
-                "{label} produced unexpected diagnostic: {diagnostic}"
-            );
-            if label == "test-marked handle" {
-                assert!(
-                    !diagnostic.contains("test-client-secret"),
-                    "provider values must not be echoed"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn disabled_provider_rejects_dormant_binding() {
-        let mut emitter = Emitter::new();
-        assert!(
-            parse_sorafs_gateway_runtime_provider_binding(
-                &mut emitter,
-                "sorafs.gateway.compliance",
-                "feed_transport_provider",
-                false,
-                Some("https://gateway-feed/primary"),
-                Some(1),
-                Some(&"51".repeat(32)),
-            )
-            .is_none()
-        );
-        let diagnostic = format!(
-            "{:?}",
-            emitter
-                .into_result()
-                .expect_err("disabled provider binding must fail")
-        );
-        assert!(diagnostic.contains("binding fields must be absent when disabled"));
-        assert!(!diagnostic.contains("gateway-feed/primary"));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0114, "disabled_provider_rejects_dormant_binding", "user.rs", 115, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "91c7b679771e103dc1c4305cbb6c6795c9452f0f9f62c44be7d5bf5ba03c31c4", "5aea1a65e2811e29f478db342f7766236ef064ac1604454489871a805a51f35b", 3 => { let mut emitter = Emitter::new(); assert!( parse_sorafs_gateway_runtime_provider_binding( &mut emitter, "sorafs.gateway.compliance", "feed_transport_provider", false, Some("https://gateway-feed/primary"), Some(1), Some(&"51".repeat(32)), ) .is_none() ); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("disabled provider binding must fail") ); assert!(diagnostic.contains("binding fields must be absent when disabled")); assert!(!diagnostic.contains("gateway-feed/primary")); });
 }
 
 fn is_canonical_nonzero_ed25519_public_key_hex(value: &str) -> bool {
@@ -27719,100 +26174,13 @@ mod sorafs_governance_dag_service_tests {
         "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
     const GOVERNANCE_SIGNER_HANDLE: &str = "software://sorafs/governance-dag/primary";
 
-    #[test]
-    fn enabled_service_rejects_missing_endpoints_keys_and_source() {
-        let root = SorafsGovernanceDagServiceRoot {
-            sorafs: SorafsGovernanceDagServiceRootSorafs {
-                storage: SorafsGovernanceDagServiceRootStorage {
-                    governance_dag_dir: None,
-                    service: SorafsGovernanceDagService {
-                        enabled: true,
-                        ..SorafsGovernanceDagService::default()
-                    },
-                    ..SorafsGovernanceDagServiceRootStorage::default()
-                },
-            },
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0115, "enabled_service_rejects_missing_endpoints_keys_and_source", "user.rs", 116, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "34b81774d757109d5e3eaeebf193c7adcf4975fda316360c64b66bfcf437453e", "128d15644cc891fb10a6054d111b3a8b626753088387b26dcc7f863c8ce7ad21", 1 => { let root = SorafsGovernanceDagServiceRoot { sorafs: SorafsGovernanceDagServiceRootSorafs { storage: SorafsGovernanceDagServiceRootStorage { governance_dag_dir: None, service: SorafsGovernanceDagService { enabled: true, ..SorafsGovernanceDagService::default() }, ..SorafsGovernanceDagServiceRootStorage::default() }, }, }; assert!(root.parse().is_err()); });
 
-        assert!(root.parse().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0116, "service_rejects_zero_response_bound_and_bad_timeout_order", "user.rs", 117, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e4cb9ad7c31bae0b3053e05a02488e88a614a56041de7157f7ecc338cf730c88", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let mut service = SorafsGovernanceDagService::default(); service.poll_interval_secs = 0; service.connect_timeout_ms = 10; service.request_timeout_ms = 9; service.max_response_bytes = Bytes(0); service.listen_addr = "localhost:9094".to_owned(); let mut emitter = Emitter::new(); let _ = service.parse(false, &mut emitter); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn service_rejects_zero_response_bound_and_bad_timeout_order() {
-        let mut service = SorafsGovernanceDagService::default();
-        service.poll_interval_secs = 0;
-        service.connect_timeout_ms = 10;
-        service.request_timeout_ms = 9;
-        service.max_response_bytes = Bytes(0);
-        service.listen_addr = "localhost:9094".to_owned();
-        let mut emitter = Emitter::new();
+    config_user_logical_case!(#[test] sync config_user_case_0117, "service_request_bound_covers_the_governance_archive_envelope", "user.rs", 118, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "81d6edd30388a641fca5f5eae69f1ad78aa87831a61538ca4e3ff4fde2637ee4", "6a58f135910376346853fd29f6b502ad2c3ec072c4c755efe3d6b27fd56b42a4", 2 => { let minimum = defaults::sorafs::storage::governance_dag_service::MAX_REQUEST_BYTES.0; assert_eq!(minimum, 135_397_376); let mut exact = valid_governance_dag_service(); exact.max_request_bytes = Bytes(minimum); let mut exact_emitter = Emitter::new(); let _ = exact.parse(false, &mut exact_emitter); exact_emitter .into_result() .expect("the exact Governance DAG archive-envelope minimum must parse"); let mut undersized = valid_governance_dag_service(); undersized.max_request_bytes = Bytes(minimum - 1); let mut undersized_emitter = Emitter::new(); let _ = undersized.parse(false, &mut undersized_emitter); let diagnostic = format!( "{:?}", undersized_emitter .into_result() .expect_err("one byte below the archive-envelope minimum must fail") ); assert!(diagnostic.contains("canonical Governance DAG block, archive wrapper")); });
 
-        let _ = service.parse(false, &mut emitter);
-
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn service_request_bound_covers_the_governance_archive_envelope() {
-        let minimum = defaults::sorafs::storage::governance_dag_service::MAX_REQUEST_BYTES.0;
-        assert_eq!(minimum, 135_397_376);
-        let mut exact = valid_governance_dag_service();
-        exact.max_request_bytes = Bytes(minimum);
-        let mut exact_emitter = Emitter::new();
-        let _ = exact.parse(false, &mut exact_emitter);
-        exact_emitter
-            .into_result()
-            .expect("the exact Governance DAG archive-envelope minimum must parse");
-
-        let mut undersized = valid_governance_dag_service();
-        undersized.max_request_bytes = Bytes(minimum - 1);
-        let mut undersized_emitter = Emitter::new();
-        let _ = undersized.parse(false, &mut undersized_emitter);
-        let diagnostic = format!(
-            "{:?}",
-            undersized_emitter
-                .into_result()
-                .expect_err("one byte below the archive-envelope minimum must fail")
-        );
-        assert!(diagnostic.contains("canonical Governance DAG block, archive wrapper"));
-    }
-
-    #[test]
-    fn governance_runtime_bindings_reject_test_marked_handles() {
-        for marker in [
-            "null",
-            "mock",
-            "test",
-            "dev",
-            "fake",
-            "dummy",
-            "placeholder",
-        ] {
-            let mut service = valid_governance_dag_service();
-            service.ipfs_authenticator_handle = Some(format!("vault:governance:{marker}:ipfs"));
-            let mut emitter = Emitter::new();
-            let _ = service.parse(false, &mut emitter);
-            let diagnostic = format!(
-                "{:?}",
-                emitter
-                    .into_result()
-                    .expect_err("test-marked service handle must fail")
-            );
-            assert!(diagnostic.contains("must be a production runtime handle"));
-            assert!(!diagnostic.contains(&format!("vault:governance:{marker}:ipfs")));
-
-            let mut root = valid_dedicated_view_root();
-            root.sorafs.storage.governance_dag_signer_handle =
-                Some(format!("software://sorafs/governance-dag/{marker}"));
-            let diagnostic = format!(
-                "{:?}",
-                root.parse()
-                    .expect_err("test-marked producer handle must fail")
-            );
-            assert!(diagnostic.contains("must be a production runtime handle"));
-            assert!(!diagnostic.contains(&format!("software://sorafs/governance-dag/{marker}")));
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0118, "governance_runtime_bindings_reject_test_marked_handles", "user.rs", 119, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "23a6cebef03e8d8b443676581802f30705e2ba03d1711047323ccf87d06dc43a", "2ffa76f3a94b57557d081cf4abeb25c998222c2e45635266b3a35f81774ca3a1", 4 => { for marker in [ "null", "mock", "test", "dev", "fake", "dummy", "placeholder", ] { let mut service = valid_governance_dag_service(); service.ipfs_authenticator_handle = Some(format!("vault:governance:{marker}:ipfs")); let mut emitter = Emitter::new(); let _ = service.parse(false, &mut emitter); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("test-marked service handle must fail") ); assert!(diagnostic.contains("must be a production runtime handle")); assert!(!diagnostic.contains(&format!("vault:governance:{marker}:ipfs"))); let mut root = valid_dedicated_view_root(); root.sorafs.storage.governance_dag_signer_handle = Some(format!("software://sorafs/governance-dag/{marker}")); let diagnostic = format!( "{:?}", root.parse() .expect_err("test-marked producer handle must fail") ); assert!(diagnostic.contains("must be a production runtime handle")); assert!(!diagnostic.contains(&format!("software://sorafs/governance-dag/{marker}"))); } });
 
     fn valid_governance_dag_service() -> SorafsGovernanceDagService {
         SorafsGovernanceDagService {
@@ -27892,426 +26260,35 @@ allow_private_head_endpoint = false
         .expect("parse valid dedicated Governance DAG service TOML")
     }
 
-    #[test]
-    fn governance_runtime_bindings_require_complete_canonical_exact_qualifications() {
-        let mut valid_emitter = Emitter::new();
-        let _ = valid_governance_dag_service().parse(false, &mut valid_emitter);
-        valid_emitter
-            .into_result()
-            .expect("complete exact provider qualifications must parse");
+    config_user_logical_case!(#[test] sync config_user_case_0119, "governance_runtime_bindings_require_complete_canonical_exact_qualifications", "user.rs", 120, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "93284dd1b872f3102eea6c88d42a892270067520c22ba770e7e2f8449109f9c6", "9da36ba5fb3596ea10f8a9d29cc6e20f4a0128bf161bcdb7bd476fed50c935cd", 1 => { let mut valid_emitter = Emitter::new(); let _ = valid_governance_dag_service().parse(false, &mut valid_emitter); valid_emitter .into_result() .expect("complete exact provider qualifications must parse"); let mut cases = Vec::new(); let mut missing_digest = valid_governance_dag_service(); missing_digest.ipfs_authenticator_policy_digest_hex = None; cases.push(missing_digest); let mut missing_request_auth_key = valid_governance_dag_service(); missing_request_auth_key.ipfs_request_auth_public_key_hex = None; cases.push(missing_request_auth_key); let mut zero_revision = valid_governance_dag_service(); zero_revision.checkpoint_store_revision = Some(0); cases.push(zero_revision); let mut uppercase_digest = valid_governance_dag_service(); uppercase_digest.head_authenticator_policy_digest_hex = Some("AB".repeat(32)); cases.push(uppercase_digest); let mut uppercase_request_auth_key = valid_governance_dag_service(); uppercase_request_auth_key.head_request_auth_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_ascii_uppercase()); cases.push(uppercase_request_auth_key); let mut weak_request_auth_key = valid_governance_dag_service(); weak_request_auth_key.ipfs_request_auth_public_key_hex = Some("ff".repeat(32)); cases.push(weak_request_auth_key); let mut test_marked_checkpoint = valid_governance_dag_service(); test_marked_checkpoint.checkpoint_store_handle = Some("kms:governance:test:checkpoint".to_owned()); cases.push(test_marked_checkpoint); let mut zero_checkpoint_digest = valid_governance_dag_service(); zero_checkpoint_digest.checkpoint_store_policy_digest_hex = Some("00".repeat(32)); cases.push(zero_checkpoint_digest); let mut disabled_with_binding = valid_governance_dag_service(); disabled_with_binding.enabled = false; cases.push(disabled_with_binding); for service in cases { let mut emitter = Emitter::new(); let _ = service.parse(false, &mut emitter); assert!( emitter.into_result().is_err(), "partial, zero, non-canonical, or disabled provider binding must fail closed" ); } });
 
-        let mut cases = Vec::new();
-        let mut missing_digest = valid_governance_dag_service();
-        missing_digest.ipfs_authenticator_policy_digest_hex = None;
-        cases.push(missing_digest);
-
-        let mut missing_request_auth_key = valid_governance_dag_service();
-        missing_request_auth_key.ipfs_request_auth_public_key_hex = None;
-        cases.push(missing_request_auth_key);
-
-        let mut zero_revision = valid_governance_dag_service();
-        zero_revision.checkpoint_store_revision = Some(0);
-        cases.push(zero_revision);
-
-        let mut uppercase_digest = valid_governance_dag_service();
-        uppercase_digest.head_authenticator_policy_digest_hex = Some("AB".repeat(32));
-        cases.push(uppercase_digest);
-
-        let mut uppercase_request_auth_key = valid_governance_dag_service();
-        uppercase_request_auth_key.head_request_auth_public_key_hex =
-            Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_ascii_uppercase());
-        cases.push(uppercase_request_auth_key);
-
-        let mut weak_request_auth_key = valid_governance_dag_service();
-        weak_request_auth_key.ipfs_request_auth_public_key_hex = Some("ff".repeat(32));
-        cases.push(weak_request_auth_key);
-
-        let mut test_marked_checkpoint = valid_governance_dag_service();
-        test_marked_checkpoint.checkpoint_store_handle =
-            Some("kms:governance:test:checkpoint".to_owned());
-        cases.push(test_marked_checkpoint);
-
-        let mut zero_checkpoint_digest = valid_governance_dag_service();
-        zero_checkpoint_digest.checkpoint_store_policy_digest_hex = Some("00".repeat(32));
-        cases.push(zero_checkpoint_digest);
-
-        let mut disabled_with_binding = valid_governance_dag_service();
-        disabled_with_binding.enabled = false;
-        cases.push(disabled_with_binding);
-
-        for service in cases {
-            let mut emitter = Emitter::new();
-            let _ = service.parse(false, &mut emitter);
-            assert!(
-                emitter.into_result().is_err(),
-                "partial, zero, non-canonical, or disabled provider binding must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn request_auth_replay_windows_are_strictly_bounded() {
-        let mut cases = Vec::new();
-
-        let mut zero_lifetime = valid_governance_dag_service();
-        zero_lifetime.request_auth_max_envelope_lifetime_secs = 0;
-        cases.push(zero_lifetime);
-
-        let mut excessive_lifetime = valid_governance_dag_service();
-        excessive_lifetime.request_auth_max_envelope_lifetime_secs =
-            defaults::sorafs::storage::governance_dag_service::
-                REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_LIMIT_SECS
-                + 1;
-        cases.push(excessive_lifetime);
-
-        let mut excessive_skew = valid_governance_dag_service();
-        excessive_skew.request_auth_max_future_skew_secs =
-            defaults::sorafs::storage::governance_dag_service::
-                REQUEST_AUTH_MAX_FUTURE_SKEW_LIMIT_SECS
-                + 1;
-        cases.push(excessive_skew);
-
-        let mut whole_lifetime_skew = valid_governance_dag_service();
-        whole_lifetime_skew.request_auth_max_envelope_lifetime_secs = 30;
-        whole_lifetime_skew.request_auth_max_future_skew_secs = 30;
-        cases.push(whole_lifetime_skew);
-
-        for service in cases {
-            let mut emitter = Emitter::new();
-            let _ = service.parse(false, &mut emitter);
-            assert!(
-                emitter.into_result().is_err(),
-                "out-of-range or whole-lifetime future skew must fail closed"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0120, "request_auth_replay_windows_are_strictly_bounded", "user.rs", 121, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "da03e6beb3ae282d55a8ff5c243e68caf32c7d6b3e86e6de1f186e9b9ffd2719", "a0743c414ef31133fcde0c7ba00756d37bb1cd6c3ea2a338f9e7a603088217da", 1 => { let mut cases = Vec::new(); let mut zero_lifetime = valid_governance_dag_service(); zero_lifetime.request_auth_max_envelope_lifetime_secs = 0; cases.push(zero_lifetime); let mut excessive_lifetime = valid_governance_dag_service(); excessive_lifetime.request_auth_max_envelope_lifetime_secs = defaults::sorafs::storage::governance_dag_service:: REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_LIMIT_SECS + 1; cases.push(excessive_lifetime); let mut excessive_skew = valid_governance_dag_service(); excessive_skew.request_auth_max_future_skew_secs = defaults::sorafs::storage::governance_dag_service:: REQUEST_AUTH_MAX_FUTURE_SKEW_LIMIT_SECS + 1; cases.push(excessive_skew); let mut whole_lifetime_skew = valid_governance_dag_service(); whole_lifetime_skew.request_auth_max_envelope_lifetime_secs = 30; whole_lifetime_skew.request_auth_max_future_skew_secs = 30; cases.push(whole_lifetime_skew); for service in cases { let mut emitter = Emitter::new(); let _ = service.parse(false, &mut emitter); assert!( emitter.into_result().is_err(), "out-of-range or whole-lifetime future skew must fail closed" ); } });
 
     include!("user/governance_dag_head_mode_tests.rs");
 
-    #[test]
-    fn dedicated_view_rejects_incomplete_invalid_or_substituted_producer_binding() {
-        let mut cases = Vec::new();
+    config_user_logical_case!(#[test] sync config_user_case_0121, "dedicated_view_rejects_incomplete_invalid_or_substituted_producer_binding", "user.rs", 122, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "58fa33f33687a757886327c489a121c91ff22b659c99d1937d74c6544913984e", "eee51a7e9247f3ca32039a2143544bfa23df1d67e2759439075759453eda9527", 1 => { let mut cases = Vec::new(); let mut missing_revision = valid_dedicated_view_root(); missing_revision .sorafs .storage .governance_dag_signer_revision = None; cases.push(missing_revision); let mut zero_revision = valid_dedicated_view_root(); zero_revision.sorafs.storage.governance_dag_signer_revision = Some(0); cases.push(zero_revision); let mut zero_digest = valid_dedicated_view_root(); zero_digest .sorafs .storage .governance_dag_signer_policy_digest_hex = Some("00".repeat(32)); cases.push(zero_digest); let mut test_marked_handle = valid_dedicated_view_root(); let storage = &mut test_marked_handle.sorafs.storage; storage.governance_dag_signer_handle = Some(format!("{GOVERNANCE_SIGNER_HANDLE}-test")); cases.push(test_marked_handle); let mut whitespace_peer = valid_dedicated_view_root(); whitespace_peer .sorafs .storage .governance_dag_publisher_peer_id = Some("governance peer".to_owned()); cases.push(whitespace_peer); let mut substituted_service_key = valid_dedicated_view_root(); substituted_service_key .sorafs .storage .service .publisher_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned()); cases.push(substituted_service_key); let mut binding_without_source = valid_dedicated_view_root(); binding_without_source.sorafs.storage.governance_dag_dir = None; cases.push(binding_without_source); for root in cases { assert!( root.parse().is_err(), "incomplete, invalid, dormant, or substituted producer binding must fail closed" ); } });
 
-        let mut missing_revision = valid_dedicated_view_root();
-        missing_revision
-            .sorafs
-            .storage
-            .governance_dag_signer_revision = None;
-        cases.push(missing_revision);
+    config_user_logical_case!(#[test] sync config_user_case_0122, "dedicated_view_rejects_invalid_or_weak_ed25519_producer_keys", "user.rs", 123, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7edfd1f73f53646e6de3ba768264741651085d0c0a62302df096ebaecdfe0e88", "9948425e4125c1ebe9e6da9ffc19a470defe64d55a2c41363bf91dac824e60f3", 1 => { for public_key_hex in ["ff".repeat(32), format!("01{}", "00".repeat(31))] { let mut root = valid_dedicated_view_root(); root.sorafs.storage.governance_dag_publisher_public_key_hex = Some(public_key_hex.clone()); root.sorafs.storage.service.publisher_public_key_hex = Some(public_key_hex); let diagnostic = format!( "{:?}", root.parse() .expect_err("invalid or weak Ed25519 producer key must fail") ); assert!( diagnostic.contains("canonical lowercase strong Ed25519 public key"), "{diagnostic}" ); } });
 
-        let mut zero_revision = valid_dedicated_view_root();
-        zero_revision.sorafs.storage.governance_dag_signer_revision = Some(0);
-        cases.push(zero_revision);
+    config_user_logical_case!(#[test] sync config_user_case_0123, "disabled_service_rejects_substituted_dormant_publisher_key", "user.rs", 124, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "290bcc9d56320f36797c9cca5f5bc12b6c59f5a29900762dffd25253b914e4bd", "f72236fc5062c33706f112402b5a780120f92d4d3f73cbf77eb08ce8832c6714", 1 => { let mut root = valid_dedicated_view_root(); let service = &mut root.sorafs.storage.service; service.enabled = false; service.ipfs_api_url = None; service.signed_head_url = None; service.ipfs_authenticator_handle = None; service.ipfs_authenticator_revision = None; service.ipfs_authenticator_policy_digest_hex = None; service.ipfs_request_auth_public_key_hex = None; service.head_authenticator_handle = None; service.head_authenticator_revision = None; service.head_authenticator_policy_digest_hex = None; service.head_request_auth_public_key_hex = None; service.publisher_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned()); let diagnostic = format!( "{:?}", root.parse() .expect_err("substituted dormant service key must fail") ); assert!(diagnostic.contains( "governance_dag_service.publisher_public_key_hex must exactly match \
+             governance_dag_publisher_public_key_hex" )); });
 
-        let mut zero_digest = valid_dedicated_view_root();
-        zero_digest
-            .sorafs
-            .storage
-            .governance_dag_signer_policy_digest_hex = Some("00".repeat(32));
-        cases.push(zero_digest);
+    config_user_logical_case!(#[test] sync config_user_case_0124, "embedded_public_service_rejects_substituted_producer_key", "user.rs", 125, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "01d324f54caf1159d7c317cafd2fabcde4e1700733e8cfe5b2862abc818a096a", "f72236fc5062c33706f112402b5a780120f92d4d3f73cbf77eb08ce8832c6714", 1 => { let root = valid_dedicated_view_root(); let dedicated = root.sorafs.storage; let mut storage = SorafsStorage::default(); storage.enabled = true; storage.governance_dag_dir = dedicated.governance_dag_dir; storage.governance_dag_publisher_peer_id = dedicated.governance_dag_publisher_peer_id; storage.governance_dag_signer_handle = dedicated.governance_dag_signer_handle; storage.governance_dag_signer_revision = dedicated.governance_dag_signer_revision; storage.governance_dag_signer_policy_digest_hex = dedicated.governance_dag_signer_policy_digest_hex; storage.governance_dag_publisher_public_key_hex = dedicated.governance_dag_publisher_public_key_hex; storage.governance_dag_service = dedicated.service; storage.governance_dag_service.publisher_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned()); let mut emitter = Emitter::new(); let _ = storage.parse(false, &mut emitter); let diagnostic = format!( "{:?}", emitter .into_result() .expect_err("substituted producer key must fail") ); assert!(diagnostic.contains( "governance_dag_service.publisher_public_key_hex must exactly match \
+             governance_dag_publisher_public_key_hex" )); });
 
-        let mut test_marked_handle = valid_dedicated_view_root();
-        let storage = &mut test_marked_handle.sorafs.storage;
-        storage.governance_dag_signer_handle = Some(format!("{GOVERNANCE_SIGNER_HANDLE}-test"));
-        cases.push(test_marked_handle);
+    config_user_logical_case!(#[test] sync config_user_case_0125, "dedicated_view_reads_only_service_fields_without_node_identity", "user.rs", 126, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9a55d162e7f31e3f93d50d644bc622750fcfb428e222923d5b71f8f2c0faa0a2", "a55938e79d9237892a1812a454d63df5ffb3ec82c354275a528403dab4f39c17", 17 => { let table = valid_dedicated_view_toml("", ""); let view = actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect("read and validate dedicated view"); assert!(view.service.enabled); assert_eq!( view.source_dir.as_deref(), Some(Path::new("/var/lib/iroha/sorafs/governance")) ); assert_eq!( view.producer_publisher_peer_id.as_deref(), Some("sorafs-governance-primary") ); assert_eq!( view.producer_signer_handle.as_deref(), Some(GOVERNANCE_SIGNER_HANDLE) ); assert_eq!(view.producer_signer_revision, Some(17)); assert_eq!(view.producer_signer_policy_digest, Some([0x84; 32])); assert_eq!( view.producer_publisher_public_key_hex.as_deref(), Some(VALID_PUBLISHER_PUBLIC_KEY_HEX) ); assert_eq!( view.service.checkpoint_store_handle.as_deref(), Some("kms:governance/checkpoint") ); assert_eq!(view.service.ipfs_authenticator_revision, Some(11)); assert_eq!( view.service.ipfs_request_auth_public_key, Some( hex::decode(VALID_PUBLISHER_PUBLIC_KEY_HEX) .expect("valid IPFS request-auth key") .try_into() .expect("32-byte IPFS request-auth key") ) ); assert_eq!( view.service.head_authenticator_policy_digest, Some([0x83; 32]) ); assert_eq!( view.service.head_request_auth_public_key, Some( hex::decode(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX) .expect("valid head request-auth key") .try_into() .expect("32-byte head request-auth key") ) ); assert_eq!( view.service.request_auth_max_envelope_lifetime_secs, defaults::sorafs::storage::governance_dag_service:: REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS ); assert_eq!( view.service.request_auth_max_future_skew_secs, defaults::sorafs::storage::governance_dag_service::REQUEST_AUTH_MAX_FUTURE_SKEW_SECS ); assert_eq!(view.service.checkpoint_store_revision, Some(13)); assert!(view.service.allow_private_ipfs_endpoint); assert!(!view.service.allow_private_head_endpoint); });
 
-        let mut whitespace_peer = valid_dedicated_view_root();
-        whitespace_peer
-            .sorafs
-            .storage
-            .governance_dag_publisher_peer_id = Some("governance peer".to_owned());
-        cases.push(whitespace_peer);
+    config_user_logical_case!(#[test] sync config_user_case_0126, "dedicated_view_does_not_treat_rust_service_field_as_an_alias", "user.rs", 127, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2ef87177bcc1403f84e58ae37626681ccbe3926888c303e3a4e65717e929944", "620bcba22398504cd9f289e6732ad03ddfa8de8fe992ad3f97811b7d6706731f", 1 => { let table = valid_dedicated_view_toml("service = { enabled = false }", ""); let view = actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect("unrelated storage fields are filtered from the dedicated view"); assert!( view.service.enabled, "the Rust field name must not override the canonical governance_dag_service table" ); });
 
-        let mut substituted_service_key = valid_dedicated_view_root();
-        substituted_service_key
-            .sorafs
-            .storage
-            .service
-            .publisher_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned());
-        cases.push(substituted_service_key);
+    config_user_logical_case!(#[test] sync config_user_case_0127, "dedicated_view_rejects_removed_file_secret_paths", "user.rs", 128, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2a89af7b79d7767246a1f27612e9a843ef3694bd2e2f7bab2460e30739c31232", "18c83d02122295159b0620672d54412f8533f0d0e47132f84f25166723c77f67", 3 => { for field in [ "ipfs_bearer_token_path", "head_bearer_token_path", "checkpoint_key_path", ] { let table = valid_dedicated_view_toml("", &format!("{field} = \"/run/secrets/legacy\"")); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("retired service secret path must fail") ); assert!(diagnostic.contains(field)); assert!(diagnostic.contains("forbidden in V1")); } let table = valid_dedicated_view_toml( "governance_dag_signing_key_path = \"/run/secrets/legacy\"", "", ); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("retired signer key path must fail") ); assert!(diagnostic.contains("governance_dag_signing_key_path is forbidden in V1")); });
 
-        let mut binding_without_source = valid_dedicated_view_root();
-        binding_without_source.sorafs.storage.governance_dag_dir = None;
-        cases.push(binding_without_source);
+    config_user_logical_case!(#[test] sync config_user_case_0128, "dedicated_view_rejects_unknown_service_fields", "user.rs", 129, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7fa940d097c551bc10f1cf251dd588811294538ab2c6108044b59cbab3d83f32", "11e4fb0726880d2ef9fb88cb98402c2cd81c810fc05008e1610867bad0628d48", 1 => { let table = valid_dedicated_view_toml("", "unknown_service_field = true"); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("unknown service field must fail") ); assert!(diagnostic.contains("unknown_service_field"), "{diagnostic}"); });
 
-        for root in cases {
-            assert!(
-                root.parse().is_err(),
-                "incomplete, invalid, dormant, or substituted producer binding must fail closed"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0129, "dedicated_view_rejects_node_local_mirror_retention_knobs", "user.rs", 130, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7b65fb98f868d1dee31964cc6295f089ec0f02e36dda8c5ce16bf214df170dcb", "25070c9071ffddb5ef0fcae6e60b792245055b660dfb5a89dd8f55fcc1174267", 1 => { for (field, assignment) in [ ("mirror_max_entries", "mirror_max_entries = 1"), ("mirror_max_bytes", "mirror_max_bytes = 1"), ] { let table = valid_dedicated_view_toml("", assignment); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("node-local mirror retention policy must be rejected") ); assert!(diagnostic.contains(field), "{diagnostic}"); } });
 
-    #[test]
-    fn dedicated_view_rejects_invalid_or_weak_ed25519_producer_keys() {
-        for public_key_hex in ["ff".repeat(32), format!("01{}", "00".repeat(31))] {
-            let mut root = valid_dedicated_view_root();
-            root.sorafs.storage.governance_dag_publisher_public_key_hex =
-                Some(public_key_hex.clone());
-            root.sorafs.storage.service.publisher_public_key_hex = Some(public_key_hex);
+    config_user_logical_case!(#[test] sync config_user_case_0130, "dedicated_view_rejects_unknown_governance_storage_fields", "user.rs", 131, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1a4370756b83b055702a047a89004169853e32d7499ad0ca915c34b1f6d3a5cc", "af4674b4c17a835a05f338f00054503ac1771476b07a5bef24ce3a662bc631e1", 3 => { for (field, assignment) in [ ( "governance_dag_signer_revison", "governance_dag_signer_revison = 17", ), ( "governance_dag_signer_token", "governance_dag_signer_token = \"secret\"", ), ( "governance_dag_publisher_key", "governance_dag_publisher_key = \"alias\"", ), ] { let table = valid_dedicated_view_toml(assignment, ""); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("unknown Governance DAG storage field must fail") ); assert!(diagnostic.contains(field), "{diagnostic}"); assert!( diagnostic.contains("is not a supported Governance DAG V1 field"), "{diagnostic}" ); assert!( !diagnostic.contains("\"secret\""), "unknown credential values must remain redacted" ); } });
 
-            let diagnostic = format!(
-                "{:?}",
-                root.parse()
-                    .expect_err("invalid or weak Ed25519 producer key must fail")
-            );
-            assert!(
-                diagnostic.contains("canonical lowercase strong Ed25519 public key"),
-                "{diagnostic}"
-            );
-        }
-    }
-
-    #[test]
-    fn disabled_service_rejects_substituted_dormant_publisher_key() {
-        let mut root = valid_dedicated_view_root();
-        let service = &mut root.sorafs.storage.service;
-        service.enabled = false;
-        service.ipfs_api_url = None;
-        service.signed_head_url = None;
-        service.ipfs_authenticator_handle = None;
-        service.ipfs_authenticator_revision = None;
-        service.ipfs_authenticator_policy_digest_hex = None;
-        service.ipfs_request_auth_public_key_hex = None;
-        service.head_authenticator_handle = None;
-        service.head_authenticator_revision = None;
-        service.head_authenticator_policy_digest_hex = None;
-        service.head_request_auth_public_key_hex = None;
-        service.publisher_public_key_hex = Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned());
-
-        let diagnostic = format!(
-            "{:?}",
-            root.parse()
-                .expect_err("substituted dormant service key must fail")
-        );
-        assert!(diagnostic.contains(
-            "governance_dag_service.publisher_public_key_hex must exactly match \
-             governance_dag_publisher_public_key_hex"
-        ));
-    }
-
-    #[test]
-    fn embedded_public_service_rejects_substituted_producer_key() {
-        let root = valid_dedicated_view_root();
-        let dedicated = root.sorafs.storage;
-        let mut storage = SorafsStorage::default();
-        storage.enabled = true;
-        storage.governance_dag_dir = dedicated.governance_dag_dir;
-        storage.governance_dag_publisher_peer_id = dedicated.governance_dag_publisher_peer_id;
-        storage.governance_dag_signer_handle = dedicated.governance_dag_signer_handle;
-        storage.governance_dag_signer_revision = dedicated.governance_dag_signer_revision;
-        storage.governance_dag_signer_policy_digest_hex =
-            dedicated.governance_dag_signer_policy_digest_hex;
-        storage.governance_dag_publisher_public_key_hex =
-            dedicated.governance_dag_publisher_public_key_hex;
-        storage.governance_dag_service = dedicated.service;
-        storage.governance_dag_service.publisher_public_key_hex =
-            Some(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX.to_owned());
-        let mut emitter = Emitter::new();
-
-        let _ = storage.parse(false, &mut emitter);
-
-        let diagnostic = format!(
-            "{:?}",
-            emitter
-                .into_result()
-                .expect_err("substituted producer key must fail")
-        );
-        assert!(diagnostic.contains(
-            "governance_dag_service.publisher_public_key_hex must exactly match \
-             governance_dag_publisher_public_key_hex"
-        ));
-    }
-
-    #[test]
-    fn dedicated_view_reads_only_service_fields_without_node_identity() {
-        let table = valid_dedicated_view_toml("", "");
-
-        let view =
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect("read and validate dedicated view");
-
-        assert!(view.service.enabled);
-        assert_eq!(
-            view.source_dir.as_deref(),
-            Some(Path::new("/var/lib/iroha/sorafs/governance"))
-        );
-        assert_eq!(
-            view.producer_publisher_peer_id.as_deref(),
-            Some("sorafs-governance-primary")
-        );
-        assert_eq!(
-            view.producer_signer_handle.as_deref(),
-            Some(GOVERNANCE_SIGNER_HANDLE)
-        );
-        assert_eq!(view.producer_signer_revision, Some(17));
-        assert_eq!(view.producer_signer_policy_digest, Some([0x84; 32]));
-        assert_eq!(
-            view.producer_publisher_public_key_hex.as_deref(),
-            Some(VALID_PUBLISHER_PUBLIC_KEY_HEX)
-        );
-        assert_eq!(
-            view.service.checkpoint_store_handle.as_deref(),
-            Some("kms:governance/checkpoint")
-        );
-        assert_eq!(view.service.ipfs_authenticator_revision, Some(11));
-        assert_eq!(
-            view.service.ipfs_request_auth_public_key,
-            Some(
-                hex::decode(VALID_PUBLISHER_PUBLIC_KEY_HEX)
-                    .expect("valid IPFS request-auth key")
-                    .try_into()
-                    .expect("32-byte IPFS request-auth key")
-            )
-        );
-        assert_eq!(
-            view.service.head_authenticator_policy_digest,
-            Some([0x83; 32])
-        );
-        assert_eq!(
-            view.service.head_request_auth_public_key,
-            Some(
-                hex::decode(ALTERNATE_PUBLISHER_PUBLIC_KEY_HEX)
-                    .expect("valid head request-auth key")
-                    .try_into()
-                    .expect("32-byte head request-auth key")
-            )
-        );
-        assert_eq!(
-            view.service.request_auth_max_envelope_lifetime_secs,
-            defaults::sorafs::storage::governance_dag_service::
-                REQUEST_AUTH_MAX_ENVELOPE_LIFETIME_SECS
-        );
-        assert_eq!(
-            view.service.request_auth_max_future_skew_secs,
-            defaults::sorafs::storage::governance_dag_service::REQUEST_AUTH_MAX_FUTURE_SKEW_SECS
-        );
-        assert_eq!(view.service.checkpoint_store_revision, Some(13));
-        assert!(view.service.allow_private_ipfs_endpoint);
-        assert!(!view.service.allow_private_head_endpoint);
-    }
-
-    #[test]
-    fn dedicated_view_does_not_treat_rust_service_field_as_an_alias() {
-        let table = valid_dedicated_view_toml("service = { enabled = false }", "");
-        let view =
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect("unrelated storage fields are filtered from the dedicated view");
-
-        assert!(
-            view.service.enabled,
-            "the Rust field name must not override the canonical governance_dag_service table"
-        );
-    }
-
-    #[test]
-    fn dedicated_view_rejects_removed_file_secret_paths() {
-        for field in [
-            "ipfs_bearer_token_path",
-            "head_bearer_token_path",
-            "checkpoint_key_path",
-        ] {
-            let table =
-                valid_dedicated_view_toml("", &format!("{field} = \"/run/secrets/legacy\""));
-            let diagnostic = format!(
-                "{:?}",
-                actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                    .expect_err("retired service secret path must fail")
-            );
-            assert!(diagnostic.contains(field));
-            assert!(diagnostic.contains("forbidden in V1"));
-        }
-
-        let table = valid_dedicated_view_toml(
-            "governance_dag_signing_key_path = \"/run/secrets/legacy\"",
-            "",
-        );
-        let diagnostic = format!(
-            "{:?}",
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect_err("retired signer key path must fail")
-        );
-        assert!(diagnostic.contains("governance_dag_signing_key_path is forbidden in V1"));
-    }
-
-    #[test]
-    fn dedicated_view_rejects_unknown_service_fields() {
-        let table = valid_dedicated_view_toml("", "unknown_service_field = true");
-        let diagnostic = format!(
-            "{:?}",
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect_err("unknown service field must fail")
-        );
-
-        assert!(diagnostic.contains("unknown_service_field"), "{diagnostic}");
-    }
-
-    #[test]
-    fn dedicated_view_rejects_node_local_mirror_retention_knobs() {
-        for (field, assignment) in [
-            ("mirror_max_entries", "mirror_max_entries = 1"),
-            ("mirror_max_bytes", "mirror_max_bytes = 1"),
-        ] {
-            let table = valid_dedicated_view_toml("", assignment);
-            let diagnostic = format!(
-                "{:?}",
-                actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                    .expect_err("node-local mirror retention policy must be rejected")
-            );
-            assert!(diagnostic.contains(field), "{diagnostic}");
-        }
-    }
-
-    #[test]
-    fn dedicated_view_rejects_unknown_governance_storage_fields() {
-        for (field, assignment) in [
-            (
-                "governance_dag_signer_revison",
-                "governance_dag_signer_revison = 17",
-            ),
-            (
-                "governance_dag_signer_token",
-                "governance_dag_signer_token = \"secret\"",
-            ),
-            (
-                "governance_dag_publisher_key",
-                "governance_dag_publisher_key = \"alias\"",
-            ),
-        ] {
-            let table = valid_dedicated_view_toml(assignment, "");
-            let diagnostic = format!(
-                "{:?}",
-                actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                    .expect_err("unknown Governance DAG storage field must fail")
-            );
-            assert!(diagnostic.contains(field), "{diagnostic}");
-            assert!(
-                diagnostic.contains("is not a supported Governance DAG V1 field"),
-                "{diagnostic}"
-            );
-            assert!(
-                !diagnostic.contains("\"secret\""),
-                "unknown credential values must remain redacted"
-            );
-        }
-    }
-
-    #[test]
-    fn dedicated_view_rejects_unresolved_extends() {
-        let mut table = valid_dedicated_view_toml("", "");
-        table.insert(
-            "extends".to_owned(),
-            toml::Value::String("base-validator.toml".to_owned()),
-        );
-        let diagnostic = format!(
-            "{:?}",
-            actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table))
-                .expect_err("standalone unresolved extends must fail")
-        );
-
-        assert!(diagnostic.contains("requires a self-contained TOML file"));
-        assert!(diagnostic.contains("`extends` is not supported"));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0131, "dedicated_view_rejects_unresolved_extends", "user.rs", 132, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "03a645b9c46ca71489382dd9775856a397bbc7d39f91832184de321953937a61", "c8f0b61a864d43d558168154bd73b24a1d4b7a16254e599061bbb5db84a85b8b", 2 => { let mut table = valid_dedicated_view_toml("", ""); table.insert( "extends".to_owned(), toml::Value::String("base-validator.toml".to_owned()), ); let diagnostic = format!( "{:?}", actual::SorafsGovernanceDagServiceView::from_toml_source(TomlSource::inline(table)) .expect_err("standalone unresolved extends must fail") ); assert!(diagnostic.contains("requires a self-contained TOML file")); assert!(diagnostic.contains("`extends` is not supported")); });
 }
 
 /// Durable admission-bound PDP provider protocol policy.
@@ -29409,503 +27386,31 @@ mod sorafs_repair_gc_tests {
 
     use super::*;
 
-    #[test]
-    fn sorafs_repair_parse_rejects_unsafe_values_without_clamping() {
-        let invalid = SorafsRepair {
-            enabled: true,
-            claim_ttl_secs: 0,
-            heartbeat_interval_secs: 0,
-            max_attempts: 0,
-            worker_concurrency: 0,
-        };
-        let mut emitter = Emitter::new();
-        let actual = invalid.parse(&mut emitter);
-        assert!(emitter.into_result().is_err());
-        assert_eq!(actual.claim_ttl_secs, 0);
-        assert_eq!(actual.heartbeat_interval_secs, 0);
-        assert_eq!(actual.max_attempts, 0);
-        assert_eq!(actual.worker_concurrency, 0);
+    config_user_logical_case!(#[test] sync config_user_case_0132, "sorafs_repair_parse_rejects_unsafe_values_without_clamping", "user.rs", 133, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d3db6befdb55cdf7dac1036867d2f3a2aa0dca1342cae6decaf4ccf792e4dba3", "53d55b0d91cd2dce5c9f4f407180ae33d84af2f9b5d2603a91de6d3c2d0eeed9", 8 => { let invalid = SorafsRepair { enabled: true, claim_ttl_secs: 0, heartbeat_interval_secs: 0, max_attempts: 0, worker_concurrency: 0, }; let mut emitter = Emitter::new(); let actual = invalid.parse(&mut emitter); assert!(emitter.into_result().is_err()); assert_eq!(actual.claim_ttl_secs, 0); assert_eq!(actual.heartbeat_interval_secs, 0); assert_eq!(actual.max_attempts, 0); assert_eq!(actual.worker_concurrency, 0); for invalid in [ SorafsRepair { claim_ttl_secs: u64::MAX, ..SorafsRepair::default() }, SorafsRepair { claim_ttl_secs: REPAIR_LEDGER_MAX_LEASE_MS_V1 / 1_000 + 1, ..SorafsRepair::default() }, SorafsRepair { heartbeat_interval_secs: defaults::sorafs::repair::CLAIM_TTL_SECS, ..SorafsRepair::default() }, SorafsRepair { max_attempts: defaults::sorafs::repair::MAX_ATTEMPTS_LIMIT + 1, ..SorafsRepair::default() }, SorafsRepair { worker_concurrency: defaults::sorafs::repair::WORKER_CONCURRENCY_LIMIT + 1, ..SorafsRepair::default() }, ] { let mut emitter = Emitter::new(); invalid.parse(&mut emitter); assert!(emitter.into_result().is_err()); } let mut emitter = Emitter::new(); let valid = SorafsRepair::default().parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!( valid.claim_ttl_secs, defaults::sorafs::repair::CLAIM_TTL_SECS ); });
 
-        for invalid in [
-            SorafsRepair {
-                claim_ttl_secs: u64::MAX,
-                ..SorafsRepair::default()
-            },
-            SorafsRepair {
-                claim_ttl_secs: REPAIR_LEDGER_MAX_LEASE_MS_V1 / 1_000 + 1,
-                ..SorafsRepair::default()
-            },
-            SorafsRepair {
-                heartbeat_interval_secs: defaults::sorafs::repair::CLAIM_TTL_SECS,
-                ..SorafsRepair::default()
-            },
-            SorafsRepair {
-                max_attempts: defaults::sorafs::repair::MAX_ATTEMPTS_LIMIT + 1,
-                ..SorafsRepair::default()
-            },
-            SorafsRepair {
-                worker_concurrency: defaults::sorafs::repair::WORKER_CONCURRENCY_LIMIT + 1,
-                ..SorafsRepair::default()
-            },
-        ] {
-            let mut emitter = Emitter::new();
-            invalid.parse(&mut emitter);
-            assert!(emitter.into_result().is_err());
-        }
+    config_user_logical_case!(#[test] sync config_user_case_0133, "sorafs_gc_parse_clamps_legacy_zero_worker_values", "user.rs", 134, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c87ba9df1ae2cc141f58dd879e5784a19dbd58d1026bd9f82af5930e88630111", "671743814ffa8e8d6e8d2f506c120cb1e4e4529353b535837089fa602bb8a74e", 3 => { let gc = SorafsGc { enabled: true, state_dir: None, interval_secs: 0, max_deletions_per_run: 0, retention_grace_secs: 42, }; let actual_gc = gc.parse(); assert_eq!(actual_gc.interval_secs, 1); assert_eq!(actual_gc.max_deletions_per_run, 1); assert_eq!(actual_gc.retention_grace_secs, 42); });
 
-        let mut emitter = Emitter::new();
-        let valid = SorafsRepair::default().parse(&mut emitter);
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(
-            valid.claim_ttl_secs,
-            defaults::sorafs::repair::CLAIM_TTL_SECS
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0134, "sorafs_runtime_retention_enforces_shared_projection_ceiling", "user.rs", 135, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e535fa8fa625a3a06d9b543cb6d2e0a309e7f6f4a936f46238b98a8418f94cfb", "8ffc3bf896303c520f2ad88d4b77971ce480c49d9e703000b8ceb624314fce76", 9 => { let maximum = defaults::sorafs::storage::RUNTIME_STATE_ENTRY_LIMIT_MAX; let mut emitter = Emitter::new(); let actual = SorafsRuntimeRetentionConfig { state_entry_limit: maximum.saturating_add(1), event_history_limit: maximum.saturating_add(1), ..SorafsRuntimeRetentionConfig::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); assert_eq!(actual.state_entry_limit, maximum); assert_eq!(actual.event_history_limit, maximum); let mut emitter = Emitter::new(); let actual = SorafsRuntimeRetentionConfig { state_entry_limit: 8, event_history_limit: 9, ..SorafsRuntimeRetentionConfig::default() } .parse(&mut emitter); assert!(emitter.into_result().is_err()); assert_eq!(actual.state_entry_limit, 8); assert_eq!(actual.event_history_limit, 8); let mut emitter = Emitter::new(); let actual = SorafsRuntimeRetentionConfig { state_entry_limit: 8, event_history_limit: 4, ..SorafsRuntimeRetentionConfig::default() } .parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!(actual.state_entry_limit, 8); assert_eq!(actual.event_history_limit, 4); });
 
-    #[test]
-    fn sorafs_gc_parse_clamps_legacy_zero_worker_values() {
-        let gc = SorafsGc {
-            enabled: true,
-            state_dir: None,
-            interval_secs: 0,
-            max_deletions_per_run: 0,
-            retention_grace_secs: 42,
-        };
-        let actual_gc = gc.parse();
-        assert_eq!(actual_gc.interval_secs, 1);
-        assert_eq!(actual_gc.max_deletions_per_run, 1);
-        assert_eq!(actual_gc.retention_grace_secs, 42);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0135, "sorafs_appeal_finance_settlement_parse_binds_only_public_runtime_identity", "user.rs", 136, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "114e2e79a52b4f14028b011943f343fc8c9b86010fc0c0d4fe4b008976637af2", "73acb454673ec21630f7d345dd56a98e23ccb5a946d4202944ba67dbf183c570", 14 => { let key_pair = KeyPair::try_from_seed(vec![0xA7; 32], Algorithm::Ed25519) .expect("derive settlement submitter keypair"); let checkpoint_key = KeyPair::try_from_seed(vec![0xA6; 32], Algorithm::Ed25519) .expect("derive checkpoint provider keypair"); let authority = AccountId::new(key_pair.public_key().clone()); let config = SorafsAppealFinanceSettlement { submitter_signers: vec![SorafsAppealFinanceSignerBinding { handle: "software://sorafs/appeal-finance/a".to_owned(), authority: authority.clone(), public_key_hex: hex::encode(key_pair.public_key().to_bytes().1), revision: 7, policy_digest_hex: "a7".repeat(32), valid_from_block_height: 7, revoked_at_block_height: Some(11), }], checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-finance-checkpoint-a".to_owned(), public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1), revision: 3, policy_digest_hex: "a6".repeat(32), }), worker_scan_interval_ms: DurationMs(std::time::Duration::from_millis(30_000)), worker_max_retry_attempts: 3, worker_max_pending: 128, worker_max_completed: 256, worker_max_dead_letters: 32, worker_checkpoint_max_bytes: 8 * 1024 * 1024, ..SorafsAppealFinanceSettlement::default() }; let mut emitter = Emitter::new(); let actual = config.parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!(actual.submitter_signers.len(), 1); assert_eq!(actual.submitter_signers[0].authority, authority); assert_eq!( actual.submitter_signers[0].public_key, key_pair.public_key().clone() ); assert_eq!( actual.submitter_signers[0].handle, "software://sorafs/appeal-finance/a" ); assert_eq!(actual.submitter_signers[0].valid_from_block_height, 7); assert_eq!(actual.submitter_signers[0].revision, 7); assert_eq!(actual.submitter_signers[0].policy_digest, [0xA7; 32]); assert_eq!( actual.submitter_signers[0].revoked_at_block_height, Some(11) ); let checkpoint = actual .checkpoint_provider .expect("checkpoint provider binding"); assert_eq!(checkpoint.handle, "kms:appeal-finance-checkpoint-a"); assert_eq!(checkpoint.revision, 3); assert_eq!(checkpoint.policy_digest, [0xA6; 32]); assert_eq!( actual.worker_scan_interval, std::time::Duration::from_millis(30_000) ); assert_eq!(actual.worker_max_retry_attempts, 3); });
 
-    #[test]
-    fn sorafs_runtime_retention_enforces_shared_projection_ceiling() {
-        let maximum = defaults::sorafs::storage::RUNTIME_STATE_ENTRY_LIMIT_MAX;
-        let mut emitter = Emitter::new();
-        let actual = SorafsRuntimeRetentionConfig {
-            state_entry_limit: maximum.saturating_add(1),
-            event_history_limit: maximum.saturating_add(1),
-            ..SorafsRuntimeRetentionConfig::default()
-        }
-        .parse(&mut emitter);
-        assert!(emitter.into_result().is_err());
-        assert_eq!(actual.state_entry_limit, maximum);
-        assert_eq!(actual.event_history_limit, maximum);
+    config_user_logical_case!(#[test] sync config_user_case_0136, "sorafs_appeal_finance_settlement_rejects_test_marked_runtime_handles", "user.rs", 137, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2b960cdcfcf2035e6d29ab737ed52f08feff1c209620174efe5292a4b4e88f5e", "bae2dc08b692e2c321ee6862afe9723e8eea0edb64bce834c2e3f20b6d102fcb", 1 => { let key_pair = KeyPair::try_from_seed(vec![0xA8; 32], Algorithm::Ed25519) .expect("derive settlement submitter keypair"); let authority = AccountId::new(key_pair.public_key().clone()); let public_key_hex = hex::encode(key_pair.public_key().to_bytes().1); let checkpoint_key = KeyPair::try_from_seed(vec![0xA9; 32], Algorithm::Ed25519) .expect("derive checkpoint provider keypair"); for marker in [ "null", "mock", "test", "dev", "fake", "dummy", "placeholder", ] { let config = SorafsAppealFinanceSettlement { submitter_signers: vec![SorafsAppealFinanceSignerBinding { handle: format!("software://sorafs/appeal-finance/{marker}"), authority: authority.clone(), public_key_hex: public_key_hex.clone(), revision: 1, policy_digest_hex: "a8".repeat(32), valid_from_block_height: 1, revoked_at_block_height: None, }], checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-finance-checkpoint".to_owned(), public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1), revision: 1, policy_digest_hex: "a9".repeat(32), }), ..SorafsAppealFinanceSettlement::default() }; let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "test-marked runtime handle component `{marker}` must fail closed" ); } });
 
-        let mut emitter = Emitter::new();
-        let actual = SorafsRuntimeRetentionConfig {
-            state_entry_limit: 8,
-            event_history_limit: 9,
-            ..SorafsRuntimeRetentionConfig::default()
-        }
-        .parse(&mut emitter);
-        assert!(emitter.into_result().is_err());
-        assert_eq!(actual.state_entry_limit, 8);
-        assert_eq!(actual.event_history_limit, 8);
+    config_user_logical_case!(#[test] sync config_user_case_0137, "sorafs_appeal_finance_requires_distinct_qualified_checkpoint_provider", "user.rs", 138, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e55f5d91ddadf200c8a26bd71771fb0a3add166ad966bf26c06fc0ec9f5420f6", "3b4205873912dd27bfee9c7c0651e7a49c88b8639424a2f0b901463cddd402d5", 1 => { let signer_key = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519) .expect("derive settlement signer keypair"); let checkpoint_key = KeyPair::try_from_seed(vec![0xAC; 32], Algorithm::Ed25519) .expect("derive checkpoint provider keypair"); let signer_handle = "software://sorafs/appeal-finance/primary"; let mut valid = SorafsAppealFinanceSettlement { submitter_signers: vec![SorafsAppealFinanceSignerBinding { handle: signer_handle.to_owned(), authority: AccountId::new(signer_key.public_key().clone()), public_key_hex: hex::encode(signer_key.public_key().to_bytes().1), revision: 1, policy_digest_hex: "ab".repeat(32), valid_from_block_height: 1, revoked_at_block_height: None, }], checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-finance-checkpoint-primary".to_owned(), public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1), revision: 1, policy_digest_hex: "ac".repeat(32), }), ..SorafsAppealFinanceSettlement::default() }; let assert_invalid = |config: SorafsAppealFinanceSettlement| { let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!(emitter.into_result().is_err()); }; let mut missing_checkpoint = valid.clone(); missing_checkpoint.checkpoint_provider = None; assert_invalid(missing_checkpoint); let mut shared_handle = valid.clone(); shared_handle .checkpoint_provider .as_mut() .expect("checkpoint binding") .handle = signer_handle.to_owned(); assert_invalid(shared_handle); let mut shared_key = valid.clone(); shared_key .checkpoint_provider .as_mut() .expect("checkpoint binding") .public_key_hex = hex::encode(signer_key.public_key().to_bytes().1); assert_invalid(shared_key); valid.submitter_signers[0].revision = 0; valid.submitter_signers[0].policy_digest_hex = "00".repeat(32); let checkpoint = valid .checkpoint_provider .as_mut() .expect("checkpoint binding"); checkpoint.revision = 0; checkpoint.policy_digest_hex = "00".repeat(32); assert_invalid(valid); });
 
-        let mut emitter = Emitter::new();
-        let actual = SorafsRuntimeRetentionConfig {
-            state_entry_limit: 8,
-            event_history_limit: 4,
-            ..SorafsRuntimeRetentionConfig::default()
-        }
-        .parse(&mut emitter);
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(actual.state_entry_limit, 8);
-        assert_eq!(actual.event_history_limit, 4);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0138, "sorafs_appeal_finance_defaults_bind_exact_baseline_asset_and_policies", "user.rs", 139, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bd076260645adbde19c098a85a84c19649c78b115ac1ea8cff9d71ed583b07eb", "681f15df11e1c3875210e3e3d0baf3b8d1f197ba83773517f007eec56028cd01", 22 => { let mut emitter = Emitter::new(); let actual = SorafsAppealFinanceSettlement::default().parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!( actual.asset_definition_id.to_string(), "5PgFjEiWr1iqE2a7Wp1R2gB4eVEB" ); assert_eq!(actual.asset_scale, 9); assert_eq!(actual.pricing.version, "baseline-v1"); assert_eq!(actual.pricing.quote_ttl_secs, 900); assert_eq!(actual.pricing.default_panel_size, 7); assert_eq!(actual.pricing.urgency_multipliers.normal.to_string(), "1"); assert_eq!(actual.pricing.urgency_multipliers.high.to_string(), "1.2"); let classes = &actual.pricing.classes; for (class, expected) in [ ( &classes.content, ("150", 50, "1", "100", "2", "100", "2500"), ), (&classes.access, ("200", 30, "1", "50", "2", "100", "2500")), (&classes.fraud, ("500", 20, "1", "50", "2", "100", "5000")), (&classes.other, ("120", 40, "1", "100", "2", "100", "2500")), ] { assert_eq!(class.base_rate_xor.to_string(), expected.0); assert_eq!(class.backlog_target, expected.1); assert_eq!(class.backlog_cap.to_string(), expected.2); assert_eq!(class.size_divisor_mb.to_string(), expected.3); assert_eq!(class.size_cap.to_string(), expected.4); assert_eq!(class.min_deposit_xor.to_string(), expected.5); assert_eq!(class.max_deposit_xor.to_string(), expected.6); assert_eq!(class.surge_multiplier.to_string(), "1"); } assert_eq!(actual.settlement.version, "baseline-v1"); assert_eq!(actual.settlement.default_panel_size, 7); assert_eq!( actual .settlement .panel_rewards .stipend_per_juror_xor .to_string(), "25" ); assert_eq!( actual.settlement.panel_rewards.case_bonus_xor.to_string(), "10" ); let rules = &actual.settlement.rules; for (rule, expected) in [ (&rules.decisions.uphold, ("0", "1")), (&rules.decisions.overturn, ("1", "0")), (&rules.decisions.modify, ("1", "0")), (&rules.withdrawn_before_panel, ("0.9", "0")), (&rules.withdrawn_after_panel, ("0", "1")), (&rules.frivolous, ("0.5", "0.5")), (&rules.escalated, ("0", "0")), ] { assert_eq!(rule.refund_rate.to_string(), expected.0); assert_eq!(rule.treasury_rate.to_string(), expected.1); } });
 
-    #[test]
-    fn sorafs_appeal_finance_settlement_parse_binds_only_public_runtime_identity() {
-        let key_pair = KeyPair::try_from_seed(vec![0xA7; 32], Algorithm::Ed25519)
-            .expect("derive settlement submitter keypair");
-        let checkpoint_key = KeyPair::try_from_seed(vec![0xA6; 32], Algorithm::Ed25519)
-            .expect("derive checkpoint provider keypair");
-        let authority = AccountId::new(key_pair.public_key().clone());
-        let config = SorafsAppealFinanceSettlement {
-            submitter_signers: vec![SorafsAppealFinanceSignerBinding {
-                handle: "software://sorafs/appeal-finance/a".to_owned(),
-                authority: authority.clone(),
-                public_key_hex: hex::encode(key_pair.public_key().to_bytes().1),
-                revision: 7,
-                policy_digest_hex: "a7".repeat(32),
-                valid_from_block_height: 7,
-                revoked_at_block_height: Some(11),
-            }],
-            checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding {
-                handle: "kms:appeal-finance-checkpoint-a".to_owned(),
-                public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1),
-                revision: 3,
-                policy_digest_hex: "a6".repeat(32),
-            }),
-            worker_scan_interval_ms: DurationMs(std::time::Duration::from_millis(30_000)),
-            worker_max_retry_attempts: 3,
-            worker_max_pending: 128,
-            worker_max_completed: 256,
-            worker_max_dead_letters: 32,
-            worker_checkpoint_max_bytes: 8 * 1024 * 1024,
-            ..SorafsAppealFinanceSettlement::default()
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0139, "sorafs_appeal_finance_policy_overrides_reach_actual_config", "user.rs", 140, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7ece36f76a82504c3a95b8eb37d4fb177fb501c645e2885a56de41fddd98b04f", "1c88a13d615c2cec86a704a3f0bb3ff2a89b40e738d6a736db7fb8c9586613ba", 6 => { let mut config = SorafsAppealFinanceSettlement::default(); config.pricing.version = "pricing-v2".to_owned(); config.pricing.quote_ttl_secs = 1_200; config.pricing.classes.content.base_rate_xor = "175.25".parse().expect("canonical XOR quantity"); config.settlement.version = "settlement-v2".to_owned(); config.settlement.rules.decisions.overturn.refund_rate = "0.75".parse().expect("canonical rate"); config.settlement.rules.decisions.overturn.treasury_rate = "0.25".parse().expect("canonical rate"); let mut emitter = Emitter::new(); let actual = config.parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert_eq!(actual.pricing.version, "pricing-v2"); assert_eq!(actual.pricing.quote_ttl_secs, 1_200); assert_eq!( actual.pricing.classes.content.base_rate_xor.to_string(), "175.25" ); assert_eq!(actual.settlement.version, "settlement-v2"); assert_eq!( actual .settlement .rules .decisions .overturn .refund_rate .to_string(), "0.75" ); });
 
-        let mut emitter = Emitter::new();
-        let actual = config.parse(&mut emitter);
-        assert!(emitter.into_result().is_ok());
+    config_user_logical_case!(#[test] sync config_user_case_0140, "sorafs_appeal_finance_rejects_invalid_asset_and_policy_bounds", "user.rs", 141, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0ac0a2004a9c9fbf3208daf986fe9128d5628052128fa841f3afc93f69431a45", "c59b307f85d67685fd386533a0d687eb5a73dc2c2586303145063addd8e61fd6", 1 => { let mut config = SorafsAppealFinanceSettlement::default(); config.asset_definition_id = AssetDefinitionId::derive_from_components( DomainId::try_new("xor", "universal").expect("domain id"), "other".parse().expect("asset definition name"), ); config.asset_scale = 8; config.pricing.quote_ttl_secs = 0; config.pricing.classes.content.base_rate_xor = XorQuantity::zero(); config.settlement.rules.decisions.uphold.refund_rate = Numeric::one(); let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "wrong XOR asset/scale, unbounded pricing, and over-allocated settlement must fail closed" ); });
 
-        assert_eq!(actual.submitter_signers.len(), 1);
-        assert_eq!(actual.submitter_signers[0].authority, authority);
-        assert_eq!(
-            actual.submitter_signers[0].public_key,
-            key_pair.public_key().clone()
-        );
-        assert_eq!(
-            actual.submitter_signers[0].handle,
-            "software://sorafs/appeal-finance/a"
-        );
-        assert_eq!(actual.submitter_signers[0].valid_from_block_height, 7);
-        assert_eq!(actual.submitter_signers[0].revision, 7);
-        assert_eq!(actual.submitter_signers[0].policy_digest, [0xA7; 32]);
-        assert_eq!(
-            actual.submitter_signers[0].revoked_at_block_height,
-            Some(11)
-        );
-        let checkpoint = actual
-            .checkpoint_provider
-            .expect("checkpoint provider binding");
-        assert_eq!(checkpoint.handle, "kms:appeal-finance-checkpoint-a");
-        assert_eq!(checkpoint.revision, 3);
-        assert_eq!(checkpoint.policy_digest, [0xA6; 32]);
-        assert_eq!(
-            actual.worker_scan_interval,
-            std::time::Duration::from_millis(30_000)
-        );
-        assert_eq!(actual.worker_max_retry_attempts, 3);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0141, "sorafs_appeal_finance_rejects_mismatched_default_panel_sizes", "user.rs", 142, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "44138c088dc7d56ed8daaa59417c4a0042777518f0b73079318d11e78a983062", "fd33713b014c651e9c81f1bf4d9ffadd5da8b0d86383a7dbd916c198e30c1f80", 1 => { let mut config = SorafsAppealFinanceSettlement::default(); config.settlement.default_panel_size = config.pricing.default_panel_size + 1; let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "pricing and settlement must not derive different default panel sizes" ); });
 
-    #[test]
-    fn sorafs_appeal_finance_settlement_rejects_test_marked_runtime_handles() {
-        let key_pair = KeyPair::try_from_seed(vec![0xA8; 32], Algorithm::Ed25519)
-            .expect("derive settlement submitter keypair");
-        let authority = AccountId::new(key_pair.public_key().clone());
-        let public_key_hex = hex::encode(key_pair.public_key().to_bytes().1);
-        let checkpoint_key = KeyPair::try_from_seed(vec![0xA9; 32], Algorithm::Ed25519)
-            .expect("derive checkpoint provider keypair");
+    config_user_logical_case!(#[test] sync config_user_case_0142, "sorafs_appeal_finance_rejects_noncanonical_policy_versions", "user.rs", 143, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c44cfa62ca2500bfefef914eba8c02f887b89f142bfb82b81c666be284472b9a", "d7e6a40e765143d49e599101f168d7d1a42c1d76283072ec2f9763e6a847c8ef", 1 => { for version in [ "Baseline-v1", "baseline_v1", "baseline-v0", "baseline-v01", "baseline-v1-revision-2", ] { let mut config = SorafsAppealFinanceSettlement::default(); config.pricing.version = version.to_owned(); let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "noncanonical policy version `{version}` must fail closed" ); } });
 
-        for marker in [
-            "null",
-            "mock",
-            "test",
-            "dev",
-            "fake",
-            "dummy",
-            "placeholder",
-        ] {
-            let config = SorafsAppealFinanceSettlement {
-                submitter_signers: vec![SorafsAppealFinanceSignerBinding {
-                    handle: format!("software://sorafs/appeal-finance/{marker}"),
-                    authority: authority.clone(),
-                    public_key_hex: public_key_hex.clone(),
-                    revision: 1,
-                    policy_digest_hex: "a8".repeat(32),
-                    valid_from_block_height: 1,
-                    revoked_at_block_height: None,
-                }],
-                checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding {
-                    handle: "kms:appeal-finance-checkpoint".to_owned(),
-                    public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1),
-                    revision: 1,
-                    policy_digest_hex: "a9".repeat(32),
-                }),
-                ..SorafsAppealFinanceSettlement::default()
-            };
+    config_user_logical_case!(#[test] sync config_user_case_0143, "sorafs_appeal_finance_settlement_rejects_wrong_key_and_overlapping_rotation", "user.rs", 144, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b9a4b089d1e5f8b718394d21e551500fafdecbf50db6636e5bcadaea11b878ee", "6264f9f4084283015cbae5c13535de5aa5ca5cbcf0f8100b97888dd47a96fa9b", 1 => { let key_pair = KeyPair::try_from_seed(vec![0xA8; 32], Algorithm::Ed25519) .expect("derive settlement submitter keypair"); let wrong = KeyPair::try_from_seed(vec![0xA9; 32], Algorithm::Ed25519) .expect("derive wrong settlement submitter keypair"); let authority = AccountId::new(key_pair.public_key().clone()); let binding = |handle: &str, valid_from_block_height, revoked_at_block_height| { SorafsAppealFinanceSignerBinding { handle: handle.to_owned(), authority: authority.clone(), public_key_hex: hex::encode(wrong.public_key().to_bytes().1), revision: 1, policy_digest_hex: "a8".repeat(32), valid_from_block_height, revoked_at_block_height, } }; let checkpoint_key = KeyPair::try_from_seed(vec![0xAA; 32], Algorithm::Ed25519) .expect("derive checkpoint provider keypair"); let config = SorafsAppealFinanceSettlement { submitter_signers: vec![ binding("software://sorafs/appeal-finance/old", 1, Some(10)), binding("software://sorafs/appeal-finance/new", 9, None), ], checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-finance-checkpoint".to_owned(), public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1), revision: 1, policy_digest_hex: "aa".repeat(32), }), ..SorafsAppealFinanceSettlement::default() }; let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "wrong key identity and overlapping rotation must fail closed" ); });
 
-            let mut emitter = Emitter::new();
-            let _ = config.parse(&mut emitter);
-            assert!(
-                emitter.into_result().is_err(),
-                "test-marked runtime handle component `{marker}` must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_requires_distinct_qualified_checkpoint_provider() {
-        let signer_key = KeyPair::try_from_seed(vec![0xAB; 32], Algorithm::Ed25519)
-            .expect("derive settlement signer keypair");
-        let checkpoint_key = KeyPair::try_from_seed(vec![0xAC; 32], Algorithm::Ed25519)
-            .expect("derive checkpoint provider keypair");
-        let signer_handle = "software://sorafs/appeal-finance/primary";
-        let mut valid = SorafsAppealFinanceSettlement {
-            submitter_signers: vec![SorafsAppealFinanceSignerBinding {
-                handle: signer_handle.to_owned(),
-                authority: AccountId::new(signer_key.public_key().clone()),
-                public_key_hex: hex::encode(signer_key.public_key().to_bytes().1),
-                revision: 1,
-                policy_digest_hex: "ab".repeat(32),
-                valid_from_block_height: 1,
-                revoked_at_block_height: None,
-            }],
-            checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding {
-                handle: "kms:appeal-finance-checkpoint-primary".to_owned(),
-                public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1),
-                revision: 1,
-                policy_digest_hex: "ac".repeat(32),
-            }),
-            ..SorafsAppealFinanceSettlement::default()
-        };
-        let assert_invalid = |config: SorafsAppealFinanceSettlement| {
-            let mut emitter = Emitter::new();
-            let _ = config.parse(&mut emitter);
-            assert!(emitter.into_result().is_err());
-        };
-
-        let mut missing_checkpoint = valid.clone();
-        missing_checkpoint.checkpoint_provider = None;
-        assert_invalid(missing_checkpoint);
-
-        let mut shared_handle = valid.clone();
-        shared_handle
-            .checkpoint_provider
-            .as_mut()
-            .expect("checkpoint binding")
-            .handle = signer_handle.to_owned();
-        assert_invalid(shared_handle);
-
-        let mut shared_key = valid.clone();
-        shared_key
-            .checkpoint_provider
-            .as_mut()
-            .expect("checkpoint binding")
-            .public_key_hex = hex::encode(signer_key.public_key().to_bytes().1);
-        assert_invalid(shared_key);
-
-        valid.submitter_signers[0].revision = 0;
-        valid.submitter_signers[0].policy_digest_hex = "00".repeat(32);
-        let checkpoint = valid
-            .checkpoint_provider
-            .as_mut()
-            .expect("checkpoint binding");
-        checkpoint.revision = 0;
-        checkpoint.policy_digest_hex = "00".repeat(32);
-        assert_invalid(valid);
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_defaults_bind_exact_baseline_asset_and_policies() {
-        let mut emitter = Emitter::new();
-        let actual = SorafsAppealFinanceSettlement::default().parse(&mut emitter);
-        assert!(emitter.into_result().is_ok());
-
-        assert_eq!(
-            actual.asset_definition_id.to_string(),
-            "5PgFjEiWr1iqE2a7Wp1R2gB4eVEB"
-        );
-        assert_eq!(actual.asset_scale, 9);
-        assert_eq!(actual.pricing.version, "baseline-v1");
-        assert_eq!(actual.pricing.quote_ttl_secs, 900);
-        assert_eq!(actual.pricing.default_panel_size, 7);
-        assert_eq!(actual.pricing.urgency_multipliers.normal.to_string(), "1");
-        assert_eq!(actual.pricing.urgency_multipliers.high.to_string(), "1.2");
-
-        let classes = &actual.pricing.classes;
-        for (class, expected) in [
-            (
-                &classes.content,
-                ("150", 50, "1", "100", "2", "100", "2500"),
-            ),
-            (&classes.access, ("200", 30, "1", "50", "2", "100", "2500")),
-            (&classes.fraud, ("500", 20, "1", "50", "2", "100", "5000")),
-            (&classes.other, ("120", 40, "1", "100", "2", "100", "2500")),
-        ] {
-            assert_eq!(class.base_rate_xor.to_string(), expected.0);
-            assert_eq!(class.backlog_target, expected.1);
-            assert_eq!(class.backlog_cap.to_string(), expected.2);
-            assert_eq!(class.size_divisor_mb.to_string(), expected.3);
-            assert_eq!(class.size_cap.to_string(), expected.4);
-            assert_eq!(class.min_deposit_xor.to_string(), expected.5);
-            assert_eq!(class.max_deposit_xor.to_string(), expected.6);
-            assert_eq!(class.surge_multiplier.to_string(), "1");
-        }
-
-        assert_eq!(actual.settlement.version, "baseline-v1");
-        assert_eq!(actual.settlement.default_panel_size, 7);
-        assert_eq!(
-            actual
-                .settlement
-                .panel_rewards
-                .stipend_per_juror_xor
-                .to_string(),
-            "25"
-        );
-        assert_eq!(
-            actual.settlement.panel_rewards.case_bonus_xor.to_string(),
-            "10"
-        );
-        let rules = &actual.settlement.rules;
-        for (rule, expected) in [
-            (&rules.decisions.uphold, ("0", "1")),
-            (&rules.decisions.overturn, ("1", "0")),
-            (&rules.decisions.modify, ("1", "0")),
-            (&rules.withdrawn_before_panel, ("0.9", "0")),
-            (&rules.withdrawn_after_panel, ("0", "1")),
-            (&rules.frivolous, ("0.5", "0.5")),
-            (&rules.escalated, ("0", "0")),
-        ] {
-            assert_eq!(rule.refund_rate.to_string(), expected.0);
-            assert_eq!(rule.treasury_rate.to_string(), expected.1);
-        }
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_policy_overrides_reach_actual_config() {
-        let mut config = SorafsAppealFinanceSettlement::default();
-        config.pricing.version = "pricing-v2".to_owned();
-        config.pricing.quote_ttl_secs = 1_200;
-        config.pricing.classes.content.base_rate_xor =
-            "175.25".parse().expect("canonical XOR quantity");
-        config.settlement.version = "settlement-v2".to_owned();
-        config.settlement.rules.decisions.overturn.refund_rate =
-            "0.75".parse().expect("canonical rate");
-        config.settlement.rules.decisions.overturn.treasury_rate =
-            "0.25".parse().expect("canonical rate");
-
-        let mut emitter = Emitter::new();
-        let actual = config.parse(&mut emitter);
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(actual.pricing.version, "pricing-v2");
-        assert_eq!(actual.pricing.quote_ttl_secs, 1_200);
-        assert_eq!(
-            actual.pricing.classes.content.base_rate_xor.to_string(),
-            "175.25"
-        );
-        assert_eq!(actual.settlement.version, "settlement-v2");
-        assert_eq!(
-            actual
-                .settlement
-                .rules
-                .decisions
-                .overturn
-                .refund_rate
-                .to_string(),
-            "0.75"
-        );
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_rejects_invalid_asset_and_policy_bounds() {
-        let mut config = SorafsAppealFinanceSettlement::default();
-        config.asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("xor", "universal").expect("domain id"),
-            "other".parse().expect("asset definition name"),
-        );
-        config.asset_scale = 8;
-        config.pricing.quote_ttl_secs = 0;
-        config.pricing.classes.content.base_rate_xor = XorQuantity::zero();
-        config.settlement.rules.decisions.uphold.refund_rate = Numeric::one();
-
-        let mut emitter = Emitter::new();
-        let _ = config.parse(&mut emitter);
-        assert!(
-            emitter.into_result().is_err(),
-            "wrong XOR asset/scale, unbounded pricing, and over-allocated settlement must fail closed"
-        );
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_rejects_mismatched_default_panel_sizes() {
-        let mut config = SorafsAppealFinanceSettlement::default();
-        config.settlement.default_panel_size = config.pricing.default_panel_size + 1;
-
-        let mut emitter = Emitter::new();
-        let _ = config.parse(&mut emitter);
-        assert!(
-            emitter.into_result().is_err(),
-            "pricing and settlement must not derive different default panel sizes"
-        );
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_rejects_noncanonical_policy_versions() {
-        for version in [
-            "Baseline-v1",
-            "baseline_v1",
-            "baseline-v0",
-            "baseline-v01",
-            "baseline-v1-revision-2",
-        ] {
-            let mut config = SorafsAppealFinanceSettlement::default();
-            config.pricing.version = version.to_owned();
-
-            let mut emitter = Emitter::new();
-            let _ = config.parse(&mut emitter);
-            assert!(
-                emitter.into_result().is_err(),
-                "noncanonical policy version `{version}` must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_settlement_rejects_wrong_key_and_overlapping_rotation() {
-        let key_pair = KeyPair::try_from_seed(vec![0xA8; 32], Algorithm::Ed25519)
-            .expect("derive settlement submitter keypair");
-        let wrong = KeyPair::try_from_seed(vec![0xA9; 32], Algorithm::Ed25519)
-            .expect("derive wrong settlement submitter keypair");
-        let authority = AccountId::new(key_pair.public_key().clone());
-        let binding = |handle: &str, valid_from_block_height, revoked_at_block_height| {
-            SorafsAppealFinanceSignerBinding {
-                handle: handle.to_owned(),
-                authority: authority.clone(),
-                public_key_hex: hex::encode(wrong.public_key().to_bytes().1),
-                revision: 1,
-                policy_digest_hex: "a8".repeat(32),
-                valid_from_block_height,
-                revoked_at_block_height,
-            }
-        };
-        let checkpoint_key = KeyPair::try_from_seed(vec![0xAA; 32], Algorithm::Ed25519)
-            .expect("derive checkpoint provider keypair");
-        let config = SorafsAppealFinanceSettlement {
-            submitter_signers: vec![
-                binding("software://sorafs/appeal-finance/old", 1, Some(10)),
-                binding("software://sorafs/appeal-finance/new", 9, None),
-            ],
-            checkpoint_provider: Some(SorafsAppealFinanceCheckpointBinding {
-                handle: "kms:appeal-finance-checkpoint".to_owned(),
-                public_key_hex: hex::encode(checkpoint_key.public_key().to_bytes().1),
-                revision: 1,
-                policy_digest_hex: "aa".repeat(32),
-            }),
-            ..SorafsAppealFinanceSettlement::default()
-        };
-
-        let mut emitter = Emitter::new();
-        let _ = config.parse(&mut emitter);
-        assert!(
-            emitter.into_result().is_err(),
-            "wrong key identity and overlapping rotation must fail closed"
-        );
-    }
-
-    #[test]
-    fn sorafs_appeal_finance_settlement_rejects_retired_private_key_field() {
-        use iroha_config_base::toml::TomlSource;
-
-        let outer: toml::Table =
-            toml::from_str("submitter_private_keys = []").expect("parse retired outer field");
-        let outer_error = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(outer))
-            .read_and_complete::<SorafsAppealFinanceSettlement>()
-            .expect_err("retired configured private keys must be unknown");
-        assert!(
-            format!("{outer_error:?}").contains("submitter_private_keys"),
-            "unexpected outer-field error: {outer_error:?}"
-        );
-
-        let key_pair = KeyPair::try_from_seed(vec![0xAA; 32], Algorithm::Ed25519)
-            .expect("derive signer fixture");
-        let authority = AccountId::new(key_pair.public_key().clone());
-        let public_key_hex = hex::encode(key_pair.public_key().to_bytes().1);
-        let valid_without_height: toml::Table = toml::from_str(&format!(
-            r#"
+    config_user_logical_case!(#[test] sync config_user_case_0144, "sorafs_appeal_finance_settlement_rejects_retired_private_key_field", "user.rs", 145, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "40dbfcece5419954063828d1bd73d15f2fa958ad1ffc6c9660b400881dbd6da0", "d30129d525dc4dc922130871bb02df1e1cc3838f2c019bb26c32653a6c8d1e51", 3 => { use iroha_config_base::toml::TomlSource; let outer: toml::Table = toml::from_str("submitter_private_keys = []").expect("parse retired outer field"); let outer_error = ConfigReader::new() .with_toml_source(TomlSource::inline(outer)) .read_and_complete::<SorafsAppealFinanceSettlement>() .expect_err("retired configured private keys must be unknown"); assert!( format!("{outer_error:?}").contains("submitter_private_keys"), "unexpected outer-field error: {outer_error:?}" ); let key_pair = KeyPair::try_from_seed(vec![0xAA; 32], Algorithm::Ed25519) .expect("derive signer fixture"); let authority = AccountId::new(key_pair.public_key().clone()); let public_key_hex = hex::encode(key_pair.public_key().to_bytes().1); let valid_without_height: toml::Table = toml::from_str(&format!( r#"
 submitter_signers = [{{
     handle = "software://sorafs/appeal-finance/primary",
     authority = "{authority}",
@@ -29913,18 +27418,7 @@ submitter_signers = [{{
     revision = 1,
     policy_digest_hex = "{}"
 }}]
-"#,
-            "aa".repeat(32),
-        ))
-        .expect("parse signer with default activation height");
-        let decoded = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(valid_without_height))
-            .read_and_complete::<SorafsAppealFinanceSettlement>()
-            .expect("signer activation height defaults inside vector decoding");
-        assert_eq!(decoded.submitter_signers[0].valid_from_block_height, 1);
-
-        let nested: toml::Table = toml::from_str(&format!(
-            r#"
+"#, "aa".repeat(32), )) .expect("parse signer with default activation height"); let decoded = ConfigReader::new() .with_toml_source(TomlSource::inline(valid_without_height)) .read_and_complete::<SorafsAppealFinanceSettlement>() .expect("signer activation height defaults inside vector decoding"); assert_eq!(decoded.submitter_signers[0].valid_from_block_height, 1); let nested: toml::Table = toml::from_str(&format!( r#"
 submitter_signers = [{{
     handle = "software://sorafs/appeal-finance/primary",
     authority = "{authority}",
@@ -29934,38 +27428,9 @@ submitter_signers = [{{
     valid_from_block_height = 1,
     retired_private_key_hex = "{}"
 }}]
-"#,
-            public_key_hex,
-            "aa".repeat(32),
-            "11".repeat(32),
-        ))
-        .expect("parse retired signer field");
-        let nested_error = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(nested))
-            .read_and_complete::<SorafsAppealFinanceSettlement>()
-            .expect_err("retired signer private key must be unknown");
-        assert!(
-            format!("{nested_error:?}").contains("retired_private_key_hex"),
-            "unexpected signer-field error: {nested_error:?}"
-        );
-    }
+"#, public_key_hex, "aa".repeat(32), "11".repeat(32), )) .expect("parse retired signer field"); let nested_error = ConfigReader::new() .with_toml_source(TomlSource::inline(nested)) .read_and_complete::<SorafsAppealFinanceSettlement>() .expect_err("retired signer private key must be unknown"); assert!( format!("{nested_error:?}").contains("retired_private_key_hex"), "unexpected signer-field error: {nested_error:?}" ); });
 
-    #[test]
-    fn sorafs_appeal_finance_settlement_rejects_unbounded_worker_policy() {
-        let config = SorafsAppealFinanceSettlement {
-            worker_scan_interval_ms: DurationMs(std::time::Duration::ZERO),
-            worker_max_retry_attempts: 1_025,
-            worker_checkpoint_max_bytes: 4 * 1024 - 1,
-            ..SorafsAppealFinanceSettlement::default()
-        };
-
-        let mut emitter = Emitter::new();
-        let _ = config.parse(&mut emitter);
-        assert!(
-            emitter.into_result().is_err(),
-            "zero scan cadence, excessive retries, and undersized checkpoints must fail closed"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0145, "sorafs_appeal_finance_settlement_rejects_unbounded_worker_policy", "user.rs", 146, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "519b889182004dd8b79198eedd072ecb2ca1a8f714a5c32ad3486364299323e2", "67c9b3fa2165a918dc7a52f4fef1526073b3e6c6527d806d877458793a0b5521", 1 => { let config = SorafsAppealFinanceSettlement { worker_scan_interval_ms: DurationMs(std::time::Duration::ZERO), worker_max_retry_attempts: 1_025, worker_checkpoint_max_bytes: 4 * 1024 - 1, ..SorafsAppealFinanceSettlement::default() }; let mut emitter = Emitter::new(); let _ = config.parse(&mut emitter); assert!( emitter.into_result().is_err(), "zero scan cadence, excessive retries, and undersized checkpoints must fail closed" ); });
 }
 
 /// User-level configuration for the PoR coordinator runtime.
@@ -30507,174 +27972,18 @@ fn assert_sorafs_por_config_invalid(config: SorafsPor) {
     );
 }
 
-#[cfg(test)]
-#[test]
-fn sorafs_por_rejects_zero_auditor_signature_threshold() {
-    let mut config = SorafsPor::default();
-    config.auditor_signature_threshold = 0;
-    assert!(
-        std::panic::catch_unwind(|| {
-            let mut emitter = Emitter::new();
-            config.parse(&mut emitter)
-        })
-        .is_err(),
-        "zero auditor threshold must fail closed during config parsing"
-    );
-}
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0146, "sorafs_por_rejects_zero_auditor_signature_threshold", "user.rs", 147, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "93e2dab65346f4cce84870727fd9bd5c66bda9e768c8c435304c2e47074f877b", "2d6ed36425b2bb9f705f83588794a99361696c9f3158e2ffa88926e8d86c803f", 1 => { let mut config = SorafsPor::default(); config.auditor_signature_threshold = 0; assert!( std::panic::catch_unwind(|| { let mut emitter = Emitter::new(); config.parse(&mut emitter) }) .is_err(), "zero auditor threshold must fail closed during config parsing" ); });
 
-#[cfg(test)]
-#[test]
-fn sorafs_por_parses_file_configured_verified_feed_fields_without_env_fallbacks() {
-    let mut emitter = Emitter::new();
-    let disabled = SorafsPor::default().parse(&mut emitter);
-    assert!(emitter.into_result().is_ok());
-    assert!(!disabled.enabled);
-    assert!(disabled.drand.endpoints.is_empty());
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0147, "sorafs_por_parses_file_configured_verified_feed_fields_without_env_fallbacks", "user.rs", 148, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "119ba5aa9f4ad9faf8cbffd9c32e8b39c04478c3dff556ce0079bceb1bf28bec", "4fac2da6d4efad5667c8f9254e44540712f84bb58ae7036b5df345e596a1b51f", 17 => { let mut emitter = Emitter::new(); let disabled = SorafsPor::default().parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert!(!disabled.enabled); assert!(disabled.drand.endpoints.is_empty()); let mut config = SorafsPor { enabled: true, potr_runtime: Some(sorafs_potr_runtime_binding_fixture()), ..Default::default() }; config.state_dir = PathBuf::from("/var/lib/iroha/sorafs/por"); config.drand.scheme = "bls-unchained-g1-rfc9380".to_owned(); config.drand.chain_hash_hex = "11".repeat(32); config.drand.public_key_hex = "22".repeat(96); config.drand.genesis_time = 1_692_803_367; config.drand.period_secs = 3; config.drand.endpoints = vec![ "https://one.example/v2/chains/11".to_owned(), "https://two.example/v2/chains/11".to_owned(), "https://three.example/v2/chains/11".to_owned(), ]; let mut emitter = Emitter::new(); let parsed = config.parse(&mut emitter); assert!(emitter.into_result().is_ok()); assert!(parsed.enabled); let runtime = parsed .potr_runtime .as_ref() .expect("enabled PoTR retains the exact public runtime binding"); assert_eq!(runtime.gateway_signer.signer_id, [0x11; 32]); assert_eq!(runtime.provider_signer.revision, 7); assert_eq!( runtime.provider_signer.policy_digest, runtime.baseline_admission_policy.policy_digest ); assert_eq!(runtime.reader_id, [0x55; 32]); assert_eq!(runtime.source_id, [0x66; 32]); assert_eq!(runtime.resolver_id, [0x77; 32]); assert_eq!(parsed.drand.scheme, "bls-unchained-g1-rfc9380"); assert_eq!(parsed.drand.chain_hash, [0x11; 32]); assert_eq!(parsed.drand.public_key, [0x22; 96]); assert_eq!(parsed.drand.endpoints.len(), 3); assert_eq!( parsed.drand.state_path, parsed .state_dir .join(defaults::sorafs::por::DRAND_STATE_FILE) ); assert_eq!( parsed.vrf_state_path, parsed.state_dir.join(defaults::sorafs::por::VRF_STATE_FILE) ); });
 
-    let mut config = SorafsPor {
-        enabled: true,
-        potr_runtime: Some(sorafs_potr_runtime_binding_fixture()),
-        ..Default::default()
-    };
-    config.state_dir = PathBuf::from("/var/lib/iroha/sorafs/por");
-    config.drand.scheme = "bls-unchained-g1-rfc9380".to_owned();
-    config.drand.chain_hash_hex = "11".repeat(32);
-    config.drand.public_key_hex = "22".repeat(96);
-    config.drand.genesis_time = 1_692_803_367;
-    config.drand.period_secs = 3;
-    config.drand.endpoints = vec![
-        "https://one.example/v2/chains/11".to_owned(),
-        "https://two.example/v2/chains/11".to_owned(),
-        "https://three.example/v2/chains/11".to_owned(),
-    ];
-    let mut emitter = Emitter::new();
-    let parsed = config.parse(&mut emitter);
-    assert!(emitter.into_result().is_ok());
-    assert!(parsed.enabled);
-    let runtime = parsed
-        .potr_runtime
-        .as_ref()
-        .expect("enabled PoTR retains the exact public runtime binding");
-    assert_eq!(runtime.gateway_signer.signer_id, [0x11; 32]);
-    assert_eq!(runtime.provider_signer.revision, 7);
-    assert_eq!(
-        runtime.provider_signer.policy_digest,
-        runtime.baseline_admission_policy.policy_digest
-    );
-    assert_eq!(runtime.reader_id, [0x55; 32]);
-    assert_eq!(runtime.source_id, [0x66; 32]);
-    assert_eq!(runtime.resolver_id, [0x77; 32]);
-    assert_eq!(parsed.drand.scheme, "bls-unchained-g1-rfc9380");
-    assert_eq!(parsed.drand.chain_hash, [0x11; 32]);
-    assert_eq!(parsed.drand.public_key, [0x22; 96]);
-    assert_eq!(parsed.drand.endpoints.len(), 3);
-    assert_eq!(
-        parsed.drand.state_path,
-        parsed
-            .state_dir
-            .join(defaults::sorafs::por::DRAND_STATE_FILE)
-    );
-    assert_eq!(
-        parsed.vrf_state_path,
-        parsed.state_dir.join(defaults::sorafs::por::VRF_STATE_FILE)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn sorafs_potr_runtime_binding_is_complete_and_tracks_service_enablement() {
-    use iroha_config_base::toml::TomlSource;
-
-    assert_sorafs_por_config_invalid(SorafsPor {
-        enabled: true,
-        ..SorafsPor::default()
-    });
-    assert_sorafs_por_config_invalid(SorafsPor {
-        potr_runtime: Some(sorafs_potr_runtime_binding_fixture()),
-        ..SorafsPor::default()
-    });
-
-    let partial: toml::Table = toml::from_str(
-        r#"
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0148, "sorafs_potr_runtime_binding_is_complete_and_tracks_service_enablement", "user.rs", 149, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "8d3cf6b1789d684b50e1bdf8b60bec3d039ee9c8b77327809b339374de3abd95", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { use iroha_config_base::toml::TomlSource; assert_sorafs_por_config_invalid(SorafsPor { enabled: true, ..SorafsPor::default() }); assert_sorafs_por_config_invalid(SorafsPor { potr_runtime: Some(sorafs_potr_runtime_binding_fixture()), ..SorafsPor::default() }); let partial: toml::Table = toml::from_str( r#"
 enabled = true
 potr_runtime = { gateway_handle = "software://sorafs/potr/gateway-primary" }
-"#,
-    )
-    .expect("parse partial PoTR runtime table");
-    let _error = ConfigReader::new()
-        .with_toml_source(TomlSource::inline(partial))
-        .read_and_complete::<SorafsPor>()
-        .expect_err("partial PoTR runtime binding must fail configuration loading");
-}
+"#, ) .expect("parse partial PoTR runtime table"); let _error = ConfigReader::new() .with_toml_source(TomlSource::inline(partial)) .read_and_complete::<SorafsPor>() .expect_err("partial PoTR runtime binding must fail configuration loading"); });
 
-#[cfg(test)]
-#[test]
-fn sorafs_potr_runtime_binding_rejects_aliases_and_stale_qualification() {
-    let invalid = |binding| SorafsPor {
-        enabled: true,
-        potr_runtime: Some(binding),
-        ..SorafsPor::default()
-    };
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0149, "sorafs_potr_runtime_binding_rejects_aliases_and_stale_qualification", "user.rs", 150, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "7232ef1b559353083e5125ab042bee16de6f13e5cf4d813d9ed87c5effc16510", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let invalid = |binding| SorafsPor { enabled: true, potr_runtime: Some(binding), ..SorafsPor::default() }; let mut binding = sorafs_potr_runtime_binding_fixture(); binding.gateway_handle = "software://sorafs/potr/test".to_owned(); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.provider_handle = binding.gateway_handle.clone(); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.gateway_signer_id_hex = "00".repeat(32); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.gateway_signer_id_hex = "AA".repeat(32); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.gateway_policy_digest_hex = "AA".repeat(32); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.gateway_policy_digest_hex = "00".repeat(32); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.source_id_hex = binding.reader_id_hex.clone(); assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.provider_revision += 1; assert_sorafs_por_config_invalid(invalid(binding)); let mut binding = sorafs_potr_runtime_binding_fixture(); binding.provider_policy_digest_hex = "cc".repeat(32); assert_sorafs_por_config_invalid(invalid(binding)); });
 
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.gateway_handle = "software://sorafs/potr/test".to_owned();
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.provider_handle = binding.gateway_handle.clone();
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.gateway_signer_id_hex = "00".repeat(32);
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.gateway_signer_id_hex = "AA".repeat(32);
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.gateway_policy_digest_hex = "AA".repeat(32);
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.gateway_policy_digest_hex = "00".repeat(32);
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.source_id_hex = binding.reader_id_hex.clone();
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.provider_revision += 1;
-    assert_sorafs_por_config_invalid(invalid(binding));
-
-    let mut binding = sorafs_potr_runtime_binding_fixture();
-    binding.provider_policy_digest_hex = "cc".repeat(32);
-    assert_sorafs_por_config_invalid(invalid(binding));
-}
-
-#[cfg(test)]
-#[test]
-fn sorafs_por_rejects_obsolete_competing_state_paths() {
-    for retired in [
-        r#"{"governance_dir":"/tmp/retired"}"#,
-        r#"{"governance_dag_dir":"/tmp/retired"}"#,
-        r#"{"vrf_state_path":"/tmp/retired.to"}"#,
-    ] {
-        let error = norito::json::from_str::<SorafsPor>(retired)
-            .expect_err("retired PoR state field must be rejected");
-        assert!(
-            error.to_string().contains("unknown field"),
-            "unexpected retired-field diagnostic: {error}"
-        );
-    }
-    let error = norito::json::from_str::<SorafsPorDrand>(r#"{"state_path":"/tmp/retired.to"}"#)
-        .expect_err("retired drand state path must be rejected");
-    assert!(
-        error.to_string().contains("unknown field"),
-        "unexpected retired drand-field diagnostic: {error}"
-    );
-}
+config_user_logical_case!(#[cfg(test)] #[test] sync config_user_case_0150, "sorafs_por_rejects_obsolete_competing_state_paths", "user.rs", 151, "0d06aa9c9e0c93075a12ff26c0e43c6665912acc2448dcafde6e91ac17d6c528", "c339cd53f73bbcfd360d31d127ea80b2ebc74a76769098fbf36c39b4413ba090", "19e606b5e03b7b54fc107873bef1d69326f696e5c8f11f73494b0039ce1f1891", 2 => { for retired in [ r#"{"governance_dir":"/tmp/retired"}"#, r#"{"governance_dag_dir":"/tmp/retired"}"#, r#"{"vrf_state_path":"/tmp/retired.to"}"#, ] { let error = norito::json::from_str::<SorafsPor>(retired) .expect_err("retired PoR state field must be rejected"); assert!( error.to_string().contains("unknown field"), "unexpected retired-field diagnostic: {error}" ); } let error = norito::json::from_str::<SorafsPorDrand>(r#"{"state_path":"/tmp/retired.to"}"#) .expect_err("retired drand state path must be rejected"); assert!( error.to_string().contains("unknown field"), "unexpected retired drand-field diagnostic: {error}" ); });
 
 #[path = "user/stream_token_admission.rs"]
 mod stream_token_admission;
@@ -31899,65 +29208,11 @@ impl SorafsGatewayCompliance {
 mod sorafs_gateway_provider_config_tests {
     use super::*;
     const ACME_HANDLE: &str = "runtime://sorafs/gateway-acme/primary";
-    #[test]
-    fn enabled_acme_parses_one_exact_provider_binding() {
-        let mut emitter = Emitter::new();
-        let parsed = SorafsGatewayAcme {
-            enabled: true,
-            provider_handle: Some(ACME_HANDLE.to_owned()),
-            provider_revision: Some(11),
-            provider_policy_digest_hex: Some("71".repeat(32)),
-            ..SorafsGatewayAcme::default()
-        }
-        .parse(&mut emitter);
+    config_user_logical_case!(#[test] sync config_user_case_0151, "enabled_acme_parses_one_exact_provider_binding", "user.rs", 152, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "952d48c3ceec50e40ded3a000777c5be085effe0a43e433976091a480a613d7c", "8df9ed5cc3148fdfaea2fb5a4404ce10fad02b0dfa8f650e7b3b6c1df7bd2477", 4 => { let mut emitter = Emitter::new(); let parsed = SorafsGatewayAcme { enabled: true, provider_handle: Some(ACME_HANDLE.to_owned()), provider_revision: Some(11), provider_policy_digest_hex: Some("71".repeat(32)), ..SorafsGatewayAcme::default() } .parse(&mut emitter); assert!(emitter.into_result().is_ok()); let provider = parsed.provider.expect("enabled ACME provider binding"); assert_eq!(provider.provider_handle, ACME_HANDLE); assert_eq!(provider.revision, 11); assert_eq!(provider.policy_digest, [0x71; 32]); });
 
-        assert!(emitter.into_result().is_ok());
-        let provider = parsed.provider.expect("enabled ACME provider binding");
-        assert_eq!(provider.provider_handle, ACME_HANDLE);
-        assert_eq!(provider.revision, 11);
-        assert_eq!(provider.policy_digest, [0x71; 32]);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0152, "enabled_acme_rejects_partial_provider_binding", "user.rs", 153, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9a66c4a01e4703cfe7f03af9531374a902011a461c1eaf93a63c2257667caefd", "357c882bfb8d726e18c63f9b846a6a1123995b45a45597ec05c10a6bb81c5fc7", 2 => { let mut emitter = Emitter::new(); let parsed = SorafsGatewayAcme { enabled: true, provider_handle: Some(ACME_HANDLE.to_owned()), ..SorafsGatewayAcme::default() } .parse(&mut emitter); assert!(parsed.provider.is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn enabled_acme_rejects_partial_provider_binding() {
-        let mut emitter = Emitter::new();
-        let parsed = SorafsGatewayAcme {
-            enabled: true,
-            provider_handle: Some(ACME_HANDLE.to_owned()),
-            ..SorafsGatewayAcme::default()
-        }
-        .parse(&mut emitter);
-
-        assert!(parsed.provider.is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn disabled_acme_and_compliance_reject_dormant_provider_bindings() {
-        let mut acme_emitter = Emitter::new();
-        let parsed = SorafsGatewayAcme {
-            provider_handle: Some(ACME_HANDLE.to_owned()),
-            provider_revision: Some(1),
-            provider_policy_digest_hex: Some("71".repeat(32)),
-            ..SorafsGatewayAcme::default()
-        }
-        .parse(&mut acme_emitter);
-        assert!(parsed.provider.is_none());
-        assert!(acme_emitter.into_result().is_err());
-
-        let mut compliance_emitter = Emitter::new();
-        let parsed = SorafsGatewayCompliance {
-            feed_transport_provider_handle: Some(
-                "sorafs.gateway.compliance.feed-https.v1".to_owned(),
-            ),
-            feed_transport_provider_revision: Some(1),
-            feed_transport_provider_policy_digest_hex: Some("72".repeat(32)),
-            ..SorafsGatewayCompliance::default()
-        }
-        .parse(&mut compliance_emitter);
-        assert!(parsed.is_none());
-        assert!(compliance_emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0153, "disabled_acme_and_compliance_reject_dormant_provider_bindings", "user.rs", 154, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d6414f60825a1a49230643075ade0b6175aacad05727d5695991183487ab6b3d", "536fc8ff05dd71fa677c9a96583fce7e1b0d24534f334db246947d96a60fa495", 4 => { let mut acme_emitter = Emitter::new(); let parsed = SorafsGatewayAcme { provider_handle: Some(ACME_HANDLE.to_owned()), provider_revision: Some(1), provider_policy_digest_hex: Some("71".repeat(32)), ..SorafsGatewayAcme::default() } .parse(&mut acme_emitter); assert!(parsed.provider.is_none()); assert!(acme_emitter.into_result().is_err()); let mut compliance_emitter = Emitter::new(); let parsed = SorafsGatewayCompliance { feed_transport_provider_handle: Some( "sorafs.gateway.compliance.feed-https.v1".to_owned(), ), feed_transport_provider_revision: Some(1), feed_transport_provider_policy_digest_hex: Some("72".repeat(32)), ..SorafsGatewayCompliance::default() } .parse(&mut compliance_emitter); assert!(parsed.is_none()); assert!(compliance_emitter.into_result().is_err()); });
 }
 
 /// Direct-mode override configuration for gateway operation.
@@ -32262,75 +29517,13 @@ mod sorafs_admission_config_tests {
         }
     }
 
-    #[test]
-    fn conversion_accepts_explicit_ed25519_quorum() {
-        let mut emitter = Emitter::new();
-        let actual = valid_config()
-            .into_actual(&mut emitter)
-            .expect("admission config");
-        assert!(emitter.into_result().is_ok());
-        assert_eq!(actual.trusted_council_keys, vec![council_key()]);
-        assert_eq!(actual.signature_threshold.get(), 1);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0154, "conversion_accepts_explicit_ed25519_quorum", "user.rs", 155, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9f1f7b59ec7ad18dd11b7b093d2c54333249d786e3485548c1c3d193e9e63562", "004e6010809e3177d8eff587bb4adebfa4330849d98c5d8339f2dac5d1e7694f", 3 => { let mut emitter = Emitter::new(); let actual = valid_config() .into_actual(&mut emitter) .expect("admission config"); assert!(emitter.into_result().is_ok()); assert_eq!(actual.trusted_council_keys, vec![council_key()]); assert_eq!(actual.signature_threshold.get(), 1); });
 
-    #[test]
-    fn conversion_rejects_missing_trust_roots_or_threshold() {
-        let mut missing_keys = valid_config();
-        missing_keys.trusted_council_keys.clear();
-        let mut emitter = Emitter::new();
-        assert!(missing_keys.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
+    config_user_logical_case!(#[test] sync config_user_case_0155, "conversion_rejects_missing_trust_roots_or_threshold", "user.rs", 156, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4c0884a44f6fb2a0825aabac680f72bcfb991b626c7b1bf7fa1c759edae99baa", "6e72f1d4ac805745fe63ec4713db58b103bb888c0fc13cee9cc1e56569ba779d", 6 => { let mut missing_keys = valid_config(); missing_keys.trusted_council_keys.clear(); let mut emitter = Emitter::new(); assert!(missing_keys.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); let mut zero_threshold = valid_config(); zero_threshold.signature_threshold = 0; let mut emitter = Emitter::new(); assert!(zero_threshold.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); let mut excessive_threshold = valid_config(); excessive_threshold.signature_threshold = 2; let mut emitter = Emitter::new(); assert!(excessive_threshold.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut zero_threshold = valid_config();
-        zero_threshold.signature_threshold = 0;
-        let mut emitter = Emitter::new();
-        assert!(zero_threshold.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
+    config_user_logical_case!(#[test] sync config_user_case_0156, "conversion_rejects_duplicates_non_ed25519_and_policy_without_directory", "user.rs", 157, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "57e9ee6f9a6344e08c0ded04d62e8af5aa42d2b5bc041f340df62080980d043c", "661b2d4115ae553b1d8c63df0f4cc153b0066e21fd6f84bc5b0f3b763546860e", 6 => { let mut duplicate = valid_config(); duplicate.trusted_council_keys.push(council_key()); let mut emitter = Emitter::new(); assert!(duplicate.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); let secp = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Secp256k1) .expect("derive secp256k1 test key") .public_key() .clone(); let mut wrong_algorithm = valid_config(); wrong_algorithm.trusted_council_keys = vec![secp]; let mut emitter = Emitter::new(); assert!(wrong_algorithm.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); let without_directory = SorafsAdmissionConfig { envelopes_dir: None, trusted_council_keys: vec![council_key()], signature_threshold: 1, }; let mut emitter = Emitter::new(); assert!(without_directory.into_actual(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        let mut excessive_threshold = valid_config();
-        excessive_threshold.signature_threshold = 2;
-        let mut emitter = Emitter::new();
-        assert!(excessive_threshold.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn conversion_rejects_duplicates_non_ed25519_and_policy_without_directory() {
-        let mut duplicate = valid_config();
-        duplicate.trusted_council_keys.push(council_key());
-        let mut emitter = Emitter::new();
-        assert!(duplicate.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-
-        let secp = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Secp256k1)
-            .expect("derive secp256k1 test key")
-            .public_key()
-            .clone();
-        let mut wrong_algorithm = valid_config();
-        wrong_algorithm.trusted_council_keys = vec![secp];
-        let mut emitter = Emitter::new();
-        assert!(wrong_algorithm.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-
-        let without_directory = SorafsAdmissionConfig {
-            envelopes_dir: None,
-            trusted_council_keys: vec![council_key()],
-            signature_threshold: 1,
-        };
-        let mut emitter = Emitter::new();
-        assert!(without_directory.into_actual(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
-
-    #[test]
-    fn discovery_enabled_requires_admission_policy() {
-        let mut discovery = SorafsDiscovery::default();
-        discovery.discovery_enabled = true;
-        let mut emitter = Emitter::new();
-        let parsed = discovery.parse(&mut emitter);
-        assert!(parsed.admission.is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0157, "discovery_enabled_requires_admission_policy", "user.rs", 158, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5463c20db77512c412562025cdb02e46cc29949bfd3ce40772277b84a2177d54", "9ce1dd220d5454620dcc85a71e05b103013a6b14f968349883fafa5b7baccf41", 2 => { let mut discovery = SorafsDiscovery::default(); discovery.discovery_enabled = true; let mut emitter = Emitter::new(); let parsed = discovery.parse(&mut emitter); assert!(parsed.admission.is_none()); assert!(emitter.into_result().is_err()); });
 }
 
 impl IsoBridge {
@@ -32596,144 +29789,18 @@ mod offline_cfg_tests {
             .expect("deterministic bundled rANS tables must exist")
     }
 
-    #[test]
-    fn resolve_logger_filters() {
-        let mut cfg = Logger {
-            level: Level::INFO,
-            filter: None,
-            format: <_>::default(),
-            terminal_colors: false,
-        };
-        assert_eq!(format!("{}", cfg.resolve_filter()), "info");
+    config_user_logical_case!(#[test] sync config_user_case_0158, "resolve_logger_filters", "user.rs", 159, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "17705e4bf20a46f521049bc92ed7c0a4e137037a6319de5fb3de2d4e404cc74a", "fa9e675aafcc9837587c004a96d62d993fe7e737158b6beed71f012944242593", 3 => { let mut cfg = Logger { level: Level::INFO, filter: None, format: <_>::default(), terminal_colors: false, }; assert_eq!(format!("{}", cfg.resolve_filter()), "info"); cfg.filter = Some("iroha_core=debug".parse().unwrap()); assert_eq!(format!("{}", cfg.resolve_filter()), "info,iroha_core=debug"); cfg.level = Level::WARN; cfg.filter = Some("info".parse().unwrap()); assert_eq!(format!("{}", cfg.resolve_filter()), "warn,info"); });
+    config_user_logical_case!(#[test] sync config_user_case_0159, "codec_parse_requires_cabac_build_flag", "user.rs", 160, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8a473c61574a7093d2ed087b701a7f90c37196f67ba07052d3b9af85fc921426", "26ab388dc05ae57a682fe288c48dde0517fb054bd28dce5ce3585d605eb29fa2", 2 => { if norito::streaming::CABAC_BUILD_AVAILABLE { return; } let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Forced), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(bundled_tables_path()), entropy_mode: WithOrigin::inline(defaults::streaming::codec::entropy_mode()), bundle_width: WithOrigin::inline(defaults::streaming::codec::bundle_width()), bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()), }; let mut emitter = Emitter::new(); assert!(codec.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        cfg.filter = Some("iroha_core=debug".parse().unwrap());
-        assert_eq!(format!("{}", cfg.resolve_filter()), "info,iroha_core=debug");
+    config_user_logical_case!(#[test] sync config_user_case_0160, "codec_parse_rejects_missing_rans_tables", "user.rs", 161, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "84aea4d1dee46f0f861ae1fa12262dd7fb07933e842899e0bf17fbf5705153f6", "26ab388dc05ae57a682fe288c48dde0517fb054bd28dce5ce3585d605eb29fa2", 2 => { let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Disabled), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(PathBuf::from( "codec/rans/tables/does_not_exist.toml", )), entropy_mode: WithOrigin::inline(defaults::streaming::codec::entropy_mode()), bundle_width: WithOrigin::inline(defaults::streaming::codec::bundle_width()), bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()), }; let mut emitter = Emitter::new(); assert!(codec.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-        cfg.level = Level::WARN;
-        cfg.filter = Some("info".parse().unwrap());
-        assert_eq!(format!("{}", cfg.resolve_filter()), "warn,info");
-    }
-    #[test]
-    fn codec_parse_requires_cabac_build_flag() {
-        if norito::streaming::CABAC_BUILD_AVAILABLE {
-            // Nothing to assert when CABAC was compiled in for this test binary.
-            return;
-        }
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Forced),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(bundled_tables_path()),
-            entropy_mode: WithOrigin::inline(defaults::streaming::codec::entropy_mode()),
-            bundle_width: WithOrigin::inline(defaults::streaming::codec::bundle_width()),
-            bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()),
-        };
-        let mut emitter = Emitter::new();
-        assert!(codec.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0161, "codec_parse_rejects_unknown_entropy_mode", "user.rs", 162, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a4f6e381156bab1a9c1787d0219ab2518a4fd3b5b6e4988e9712f731e078c8e0", "26ab388dc05ae57a682fe288c48dde0517fb054bd28dce5ce3585d605eb29fa2", 2 => { let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Disabled), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(bundled_tables_path()), entropy_mode: WithOrigin::inline("invalid".to_string()), bundle_width: WithOrigin::inline(2), bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()), }; let mut emitter = Emitter::new(); assert!(codec.parse(&mut emitter).is_none()); assert!(emitter.into_result().is_err()); });
 
-    #[test]
-    fn codec_parse_rejects_missing_rans_tables() {
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Disabled),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(PathBuf::from(
-                "codec/rans/tables/does_not_exist.toml",
-            )),
-            entropy_mode: WithOrigin::inline(defaults::streaming::codec::entropy_mode()),
-            bundle_width: WithOrigin::inline(defaults::streaming::codec::bundle_width()),
-            bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()),
-        };
-        let mut emitter = Emitter::new();
-        assert!(codec.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0162, "codec_parse_enforces_bundled_build_support", "user.rs", 163, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fe7edb8a8c88427fed1bc7dc8e9e91acbc3a575da5b41368262bd2b1c574c543", "5307ee0ef6719ce5f4afb29f79415bee67df6b8d6af7d44fbe07e4f111e1afb9", 4 => { assert!( norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE, "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1" ); let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Disabled), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(bundled_tables_path()), entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()), bundle_width: WithOrigin::inline(2), bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()), }; let mut emitter = Emitter::new(); let parsed = codec .parse(&mut emitter) .expect("bundled builds should allow rans_bundled"); assert_eq!(parsed.entropy_mode, EntropyMode::RansBundled); assert_eq!(parsed.bundle_width, 2); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn codec_parse_rejects_unknown_entropy_mode() {
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Disabled),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(bundled_tables_path()),
-            entropy_mode: WithOrigin::inline("invalid".to_string()),
-            bundle_width: WithOrigin::inline(2),
-            bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()),
-        };
-        let mut emitter = Emitter::new();
-        assert!(codec.parse(&mut emitter).is_none());
-        assert!(emitter.into_result().is_err());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0163, "codec_parse_allows_bundle_accel_when_bundled_mode_is_available", "user.rs", 164, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0fd6345c883e40176835b61d109d8a1d342d71b9426bda23588984cbf6d0c7a6", "bbfb0f6f3318c7b4a1e9eda483037bf9746c98e068ee436e29a143c503dd180e", 4 => { assert!( norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE, "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1" ); let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Disabled), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(bundled_tables_path()), entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()), bundle_width: WithOrigin::inline(2), bundle_accel: WithOrigin::inline("cpu_simd".to_string()), }; let mut emitter = Emitter::new(); let parsed = codec .parse(&mut emitter) .expect("bundled mode should parse"); assert_eq!(parsed.entropy_mode, EntropyMode::RansBundled); assert_eq!(parsed.bundle_accel, actual::BundleAcceleration::CpuSimd); assert!(emitter.into_result().is_ok()); });
 
-    #[test]
-    fn codec_parse_enforces_bundled_build_support() {
-        assert!(
-            norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-            "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-        );
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Disabled),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(bundled_tables_path()),
-            entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()),
-            bundle_width: WithOrigin::inline(2),
-            bundle_accel: WithOrigin::inline(defaults::streaming::codec::bundle_accel()),
-        };
-        let mut emitter = Emitter::new();
-        let parsed = codec
-            .parse(&mut emitter)
-            .expect("bundled builds should allow rans_bundled");
-        assert_eq!(parsed.entropy_mode, EntropyMode::RansBundled);
-        assert_eq!(parsed.bundle_width, 2);
-        assert!(emitter.into_result().is_ok());
-    }
-
-    #[test]
-    fn codec_parse_allows_bundle_accel_when_bundled_mode_is_available() {
-        assert!(
-            norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-            "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-        );
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Disabled),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(bundled_tables_path()),
-            entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()),
-            bundle_width: WithOrigin::inline(2),
-            bundle_accel: WithOrigin::inline("cpu_simd".to_string()),
-        };
-        let mut emitter = Emitter::new();
-        let parsed = codec
-            .parse(&mut emitter)
-            .expect("bundled mode should parse");
-        assert_eq!(parsed.entropy_mode, EntropyMode::RansBundled);
-        assert_eq!(parsed.bundle_accel, actual::BundleAcceleration::CpuSimd);
-        assert!(emitter.into_result().is_ok());
-    }
-
-    #[test]
-    fn codec_parse_rejects_gpu_acceleration_on_cpu_only_builds() {
-        if norito::streaming::BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-            // Acceptance is covered by runtime gating when GPU support is compiled in.
-            return;
-        }
-        let codec = StreamingCodec {
-            cabac_mode: WithOrigin::inline(CabacMode::Disabled),
-            trellis_blocks: WithOrigin::inline(Vec::new()),
-            rans_tables_path: WithOrigin::inline(bundled_tables_path()),
-            entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()),
-            bundle_width: WithOrigin::inline(2),
-            bundle_accel: WithOrigin::inline("gpu".to_string()),
-        };
-        let mut emitter = Emitter::new();
-        assert!(
-            codec.parse(&mut emitter).is_none(),
-            "CPU-only builds must reject bundle_accel = \"gpu\" during parsing"
-        );
-        assert!(
-            emitter.into_result().is_err(),
-            "emitter should record the GPU gating failure"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0164, "codec_parse_rejects_gpu_acceleration_on_cpu_only_builds", "user.rs", 165, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "434e0c5796befdaeba3bed23ef73b20c389b74e10c4b6e2895f276c5c7c5b013", "4a8fa94c9517d6856647b9c2f4e090ef7cce80ca05c31153d7b650dc09a27c31", 2 => { if norito::streaming::BUNDLED_RANS_GPU_BUILD_AVAILABLE { return; } let codec = StreamingCodec { cabac_mode: WithOrigin::inline(CabacMode::Disabled), trellis_blocks: WithOrigin::inline(Vec::new()), rans_tables_path: WithOrigin::inline(bundled_tables_path()), entropy_mode: WithOrigin::inline(EntropyMode::RansBundled.to_string()), bundle_width: WithOrigin::inline(2), bundle_accel: WithOrigin::inline("gpu".to_string()), }; let mut emitter = Emitter::new(); assert!( codec.parse(&mut emitter).is_none(), "CPU-only builds must reject bundle_accel = \"gpu\" during parsing" ); assert!( emitter.into_result().is_err(), "emitter should record the GPU gating failure" ); });
 
     #[test]
     fn iso_bridge_json_deserializes() {
@@ -32742,72 +29809,11 @@ mod offline_cfg_tests {
             "usd".parse().expect("name"),
         )
         .to_string();
-        let json = r#"{
-            "enabled": true,
-            "dedupe_ttl_secs": 120,
-            "default_profile": "swift-cbpr-plus",
-            "profiles": [
-                {
-                    "id": "swift-cbpr-plus",
-                    "rail": "swift-cbpr-plus",
-                    "embedded_signature_policy": "reject-unsupported",
-                    "signature_public_key_sha256_pins": [
-                        "1111111111111111111111111111111111111111111111111111111111111111"
-                    ],
-                    "x509_trust_anchor_sha256_pins": [
-                        "2222222222222222222222222222222222222222222222222222222222222222"
-                    ],
-                    "revoked_certificate_sha256": [
-                        "3333333333333333333333333333333333333333333333333333333333333333"
-                    ],
-                    "required_reference_datasets": ["bic-lei"],
-                    "message_profiles": [
-                        {
-                            "message_type": "pacs.008",
-                            "direction": "inbound",
-                            "versions": ["pacs.008.001.08"],
-                            "business_services": ["swift.cbprplus.02"],
-                            "require_app_header": true,
-                            "require_business_service": true,
-                            "require_uetr": true,
-                            "structured_address_mode": "require-structured",
-                            "supplementary_data_max_bytes": 4096,
-                            "amount_minor_units": [
-                                {"currency": "USD", "minor_units": 2}
-                            ]
-                        }
-                    ]
-                }
-            ],
-            "store_dir": null,
-            "store_retention_secs": 86400,
-            "store_max_records": 1000,
-            "audit_export_dir": null,
-            "embedded_signature_policy": null,
-            "signer": {
-                "account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-                "private_key": "802620282ED9F3CF92811C3818DBC4AE594ED59DC1A2F78E4241E31924E101D6B1FB83"
-            },
-            "account_aliases": [
-                {"iban": "DE137017", "account_id": "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
-            ],
-            "currency_assets": [
-                {
-                    "currency": "USD",
-                    "asset_definition": "__ASSET_DEFINITION__",
-                    "max_amount": "1000000"
-                }
-            ],
-            "reference_data": {
-                "refresh_interval_secs": 3600,
-                "isin_crosswalk_path": null,
-                "bic_lei_path": null,
-                "mic_directory_path": null,
-                "csd_venue_path": null,
-                "securities_account_path": null,
-                "cash_leg_path": null
-            }
-        }"#
+        let json = include_str!(
+            "../../tests/fixtures/user_parameters/iso_bridge_json_deserializes_01.conf"
+        )
+        .strip_suffix('\n')
+        .expect("ISO bridge fixture must retain its pinned trailing newline")
         .replace("__ASSET_DEFINITION__", &asset_definition);
 
         let parsed: IsoBridge = norito::json::from_json(&json).expect("valid iso bridge JSON");
@@ -32850,11 +29856,7 @@ mod offline_cfg_tests {
         assert!(parsed.reference_data.cash_leg_path.is_none());
     }
 
-    #[test]
-    fn iso_bridge_json_rejects_legacy_xml_signature_pin_aliases() {
-        for legacy_field in ["trusted_public_key_sha256", "trusted_certificate_sha256"] {
-            let json = format!(
-                r#"{{
+    config_user_logical_case!(#[test] sync config_user_case_0165, "iso_bridge_json_rejects_legacy_xml_signature_pin_aliases", "user.rs", 167, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cf7bdd26d35fb82b51153ce44499064b4bdbeda87778f3807112d956b3d49979", "ea62265378c6d69c30b9304dd7960192c207a1ed8d76051d967b98367c546464", 1 => { for legacy_field in ["trusted_public_key_sha256", "trusted_certificate_sha256"] { let json = format!( r#"{{
                     "enabled": false,
                     "dedupe_ttl_secs": 120,
                     "default_profile": "generic-iso20022",
@@ -32900,71 +29902,34 @@ mod offline_cfg_tests {
                         "securities_account_path": null,
                         "cash_leg_path": null
                     }}
-                }}"#
-            );
+                }}"# ); let err = norito::json::from_json::<IsoBridge>(&json) .expect_err("legacy XML signature pin aliases must be rejected"); assert!( err.to_string().contains(legacy_field), "unexpected legacy alias error for {legacy_field}: {err}" ); } });
 
-            let err = norito::json::from_json::<IsoBridge>(&json)
-                .expect_err("legacy XML signature pin aliases must be rejected");
-            assert!(
-                err.to_string().contains(legacy_field),
-                "unexpected legacy alias error for {legacy_field}: {err}"
-            );
+    fn iso_bridge_with_asset(asset_definition: &str) -> IsoBridge {
+        IsoBridge {
+            enabled: true,
+            max_body_bytes: defaults::torii::ISO_BRIDGE_MAX_BODY_BYTES,
+            dedupe_ttl_secs: 120,
+            default_profile: "generic-iso20022".to_owned(),
+            profiles: Vec::new(),
+            store_dir: None,
+            store_retention_secs: defaults::torii::ISO_BRIDGE_STORE_RETENTION_SECS,
+            store_max_records: defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS,
+            audit_export_dir: None,
+            embedded_signature_policy: None,
+            signer: None,
+            account_aliases: Vec::new(),
+            currency_assets: vec![IsoCurrencyAsset {
+                currency: "USD".to_owned(),
+                asset_definition: asset_definition.to_owned(),
+                max_amount: Quantity::from(1_000_000_u64),
+            }],
+            reference_data: IsoReferenceData::default(),
         }
     }
 
-    #[test]
-    fn iso_bridge_parse_accepts_asset_alias_selector() {
-        let cfg = IsoBridge {
-            enabled: true,
-            max_body_bytes: defaults::torii::ISO_BRIDGE_MAX_BODY_BYTES,
-            dedupe_ttl_secs: 120,
-            default_profile: "generic-iso20022".to_owned(),
-            profiles: Vec::new(),
-            store_dir: None,
-            store_retention_secs: defaults::torii::ISO_BRIDGE_STORE_RETENTION_SECS,
-            store_max_records: defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS,
-            audit_export_dir: None,
-            embedded_signature_policy: None,
-            signer: None,
-            account_aliases: Vec::new(),
-            currency_assets: vec![IsoCurrencyAsset {
-                currency: "USD".to_owned(),
-                asset_definition: "usd#fin".to_owned(),
-                max_amount: Quantity::from(1_000_000_u64),
-            }],
-            reference_data: IsoReferenceData::default(),
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0166, "iso_bridge_parse_accepts_asset_alias_selector", "user.rs", 168, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c818aad9a7db5523281ad51293e0f63c1c6d99f1ca1470a6dfdbec2db095f696", "25126eee9523774baff7824630675cf828b6dfb06db02760b91480512892c7c3", 1 => { let cfg = iso_bridge_with_asset("usd#fin"); let parsed = cfg.parse(); assert_eq!(parsed.currency_assets[0].asset_definition, "usd#fin"); });
 
-        let parsed = cfg.parse();
-        assert_eq!(parsed.currency_assets[0].asset_definition, "usd#fin");
-    }
-
-    #[test]
-    fn iso_bridge_parse_rejects_invalid_asset_selector() {
-        let cfg = IsoBridge {
-            enabled: true,
-            max_body_bytes: defaults::torii::ISO_BRIDGE_MAX_BODY_BYTES,
-            dedupe_ttl_secs: 120,
-            default_profile: "generic-iso20022".to_owned(),
-            profiles: Vec::new(),
-            store_dir: None,
-            store_retention_secs: defaults::torii::ISO_BRIDGE_STORE_RETENTION_SECS,
-            store_max_records: defaults::torii::ISO_BRIDGE_STORE_MAX_RECORDS,
-            audit_export_dir: None,
-            embedded_signature_policy: None,
-            signer: None,
-            account_aliases: Vec::new(),
-            currency_assets: vec![IsoCurrencyAsset {
-                currency: "USD".to_owned(),
-                asset_definition: "invalid selector".to_owned(),
-                max_amount: Quantity::from(1_000_000_u64),
-            }],
-            reference_data: IsoReferenceData::default(),
-        };
-
-        let panic = std::panic::catch_unwind(|| cfg.parse());
-        assert!(panic.is_err(), "expected invalid asset definition to panic");
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0167, "iso_bridge_parse_rejects_invalid_asset_selector", "user.rs", 169, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0d618dfc263126a646c1faad2302b18189bcb10a67828f53b1c1dcdd0e5df96d", "0ad9e9a62dee34b34baeca88f3dfecce41c7dac60f36e869ff1a5256f72ede4f", 1 => { let cfg = iso_bridge_with_asset("invalid selector"); let panic = std::panic::catch_unwind(|| cfg.parse()); assert!(panic.is_err(), "expected invalid asset definition to panic"); });
 
     fn pin_approval_signer(
         signer_id: &str,
@@ -32984,315 +29949,30 @@ mod offline_cfg_tests {
         }
     }
 
-    #[test]
-    fn sorafs_pin_approval_roster_defaults_fail_closed_when_enabled() {
-        let defaults = SorafsPinPolicyConstraints::default();
-        assert!(!defaults.require_council_signatures);
-        assert_eq!(
-            defaults.approval_quorum,
-            crate::parameters::defaults::governance::sorafs_pin_policy::APPROVAL_QUORUM
-        );
-        assert!(defaults.approval_signers.is_empty());
+    config_user_logical_case!(#[test] sync config_user_case_0168, "sorafs_pin_approval_roster_defaults_fail_closed_when_enabled", "user.rs", 170, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "53015bc7c3b0112bac1f9d44b0496f6e4a60f941c7f427943dab2f97fe5fe205", "e362358f3b70ac2eaa12dea0beabb4cd2fd540ba8dc98cbfd99baf97fc3fd6bc", 4 => { let defaults = SorafsPinPolicyConstraints::default(); assert!(!defaults.require_council_signatures); assert_eq!( defaults.approval_quorum, crate::parameters::defaults::governance::sorafs_pin_policy::APPROVAL_QUORUM ); assert!(defaults.approval_signers.is_empty()); let enabled_without_roster = SorafsPinPolicyConstraints { require_council_signatures: true, ..SorafsPinPolicyConstraints::default() }; assert!( std::panic::catch_unwind(|| enabled_without_roster.parse()).is_err(), "council approval must not accept an empty trusted roster" ); });
 
-        let enabled_without_roster = SorafsPinPolicyConstraints {
-            require_council_signatures: true,
-            ..SorafsPinPolicyConstraints::default()
-        };
-        assert!(
-            std::panic::catch_unwind(|| enabled_without_roster.parse()).is_err(),
-            "council approval must not accept an empty trusted roster"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0169, "sorafs_pin_approval_roster_parses_canonical_rotation_windows", "user.rs", 171, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "58b1f6e2c4df6f179127cebc85eaafb9d03069af764d410d0ea48c5840dfdce7", "10609f8d2ef431a4a24240041613379719fc3a0dca728fa21f7a65cedd21f155", 6 => { let key_a = KeyPair::try_random_with_algorithm(Algorithm::Ed25519) .expect("test Ed25519 key generation"); let key_b = KeyPair::try_random_with_algorithm(Algorithm::Ed25519) .expect("test Ed25519 key generation"); let config = SorafsPinPolicyConstraints { require_council_signatures: true, approval_quorum: 2, approval_signers: vec![ pin_approval_signer("council-a-v1", &key_a, 1, Some(10)), pin_approval_signer("council-b-v2", &key_b, 8, None), ], ..SorafsPinPolicyConstraints::default() }; let parsed = config.parse(); assert_eq!(parsed.approval_quorum, 2); assert_eq!(parsed.approval_signers.len(), 2); assert!(parsed.approval_signers[0].is_active_at(1)); assert!(!parsed.approval_signers[0].is_active_at(10)); assert!(!parsed.approval_signers[1].is_active_at(7)); assert!(parsed.approval_signers[1].is_active_at(8)); });
 
-    #[test]
-    fn sorafs_pin_approval_roster_parses_canonical_rotation_windows() {
-        let key_a = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("test Ed25519 key generation");
-        let key_b = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("test Ed25519 key generation");
-        let config = SorafsPinPolicyConstraints {
-            require_council_signatures: true,
-            approval_quorum: 2,
-            approval_signers: vec![
-                pin_approval_signer("council-a-v1", &key_a, 1, Some(10)),
-                pin_approval_signer("council-b-v2", &key_b, 8, None),
-            ],
-            ..SorafsPinPolicyConstraints::default()
-        };
+    config_user_logical_case!(#[test] sync config_user_case_0170, "sorafs_pin_approval_roster_rejects_quorum_duplicate_and_invalid_window", "user.rs", 172, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "66c1216b79f0f5fab3c10a2cd99327dfd8a2700cc798ddc09ef361f01e320f19", "950dab717fd080df9efd6b0b96ba3ce301232db31fc9c25386ecfb71eb2247dd", 3 => { let key_a = KeyPair::try_random_with_algorithm(Algorithm::Ed25519) .expect("test Ed25519 key generation"); let key_b = KeyPair::try_random_with_algorithm(Algorithm::Ed25519) .expect("test Ed25519 key generation"); let excessive_quorum = SorafsPinPolicyConstraints { require_council_signatures: true, approval_quorum: 2, approval_signers: vec![pin_approval_signer("council-a", &key_a, 0, None)], ..SorafsPinPolicyConstraints::default() }; assert!( std::panic::catch_unwind(|| excessive_quorum.parse()).is_err(), "approval quorum must not exceed the trusted roster" ); let duplicate_key = SorafsPinPolicyConstraints { require_council_signatures: true, approval_signers: vec![ pin_approval_signer("council-a", &key_a, 0, None), pin_approval_signer("council-b", &key_a, 0, None), ], ..SorafsPinPolicyConstraints::default() }; assert!( std::panic::catch_unwind(|| duplicate_key.parse()).is_err(), "approval roster must reject duplicate public keys" ); let invalid_window = SorafsPinPolicyConstraints { require_council_signatures: true, approval_signers: vec![ pin_approval_signer("council-a", &key_a, 5, Some(5)), pin_approval_signer("council-b", &key_b, 0, None), ], ..SorafsPinPolicyConstraints::default() }; assert!( std::panic::catch_unwind(|| invalid_window.parse()).is_err(), "revocation must be strictly later than activation" ); });
 
-        let parsed = config.parse();
-        assert_eq!(parsed.approval_quorum, 2);
-        assert_eq!(parsed.approval_signers.len(), 2);
-        assert!(parsed.approval_signers[0].is_active_at(1));
-        assert!(!parsed.approval_signers[0].is_active_at(10));
-        assert!(!parsed.approval_signers[1].is_active_at(7));
-        assert!(parsed.approval_signers[1].is_active_at(8));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0171, "sorafs_pin_resource_policy_requires_finite_coherent_ceilings", "user.rs", 173, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bcf6833c613fafe80da6cf30438e211ca3a2df55ad42c65551cd4821b3deb72b", "d3827735fa08cede2916305e056098386b46983c86951e41f3e916aa2eab5e22", 5 => { let defaults = SorafsPinPolicyConstraints::default().parse(); assert!(defaults.max_global_manifests >= defaults.max_manifests_per_authority); assert!(defaults.max_global_bytes >= defaults.max_bytes_per_authority); assert_ne!(defaults.max_lineage_depth, 0); assert_ne!(defaults.max_successor_fanout, 0); for invalid in [ SorafsPinPolicyConstraints { max_global_manifests: 0, ..SorafsPinPolicyConstraints::default() }, SorafsPinPolicyConstraints { max_lineage_depth: 0, ..SorafsPinPolicyConstraints::default() }, SorafsPinPolicyConstraints { max_successor_fanout: 0, ..SorafsPinPolicyConstraints::default() }, SorafsPinPolicyConstraints { max_global_manifests: 1, max_manifests_per_authority: 2, ..SorafsPinPolicyConstraints::default() }, SorafsPinPolicyConstraints { max_global_bytes: 1, max_bytes_per_authority: 2, ..SorafsPinPolicyConstraints::default() }, ] { assert!( std::panic::catch_unwind(|| invalid.parse()).is_err(), "invalid SoraFS pin resource policy must fail closed" ); } });
 
-    #[test]
-    fn sorafs_pin_approval_roster_rejects_quorum_duplicate_and_invalid_window() {
-        let key_a = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("test Ed25519 key generation");
-        let key_b = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-            .expect("test Ed25519 key generation");
+    config_user_logical_case!(#[test] sync config_user_case_0172, "governance_parliament_fields_roundtrip", "user.rs", 174, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8e104b7735b1181e57f57bbcf84fe78279ee89b530e134efcf415627d4a8e668", "744dcfbf8fc9c37413a1c39bb2bb57799038c9ca0acecbc37dd8fed32ed54578", 19 => { let cfg = Governance { vk_ballot: None, vk_tally: None, voting_asset_id: defaults::governance::voting_asset_id(), citizenship_asset_id: defaults::governance::citizenship_asset_id(), citizenship_bond_amount: Quantity::from(99_u64), citizenship_escrow_account: defaults::governance::citizenship_escrow_account(), min_bond_amount: Quantity::from(42_u64), bond_escrow_account: defaults::governance::bond_escrow_account(), sorafs_pin_policy: SorafsPinPolicyConstraints::default(), sorafs_penalty: SorafsPenaltyPolicy::default(), conviction_step_blocks: 42, max_conviction: 7, min_enactment_delay: 10, window_span: 99, plain_voting_enabled: true, approval_threshold_q_num: 2, approval_threshold_q_den: 3, min_turnout: 123, parliament_committee_size: 11, parliament_term_blocks: 12_345, parliament_min_stake: 456_u64.into(), parliament_eligibility_asset_id: defaults::governance::parliament_eligibility_asset_id( ), parliament_alternate_size: Some(13), ..Governance::default() }; let parsed = cfg.parse(); assert_eq!(parsed.conviction_step_blocks, 42); assert_eq!(parsed.max_conviction, 7); assert_eq!(parsed.min_enactment_delay, 10); assert_eq!(parsed.window_span, 99); assert!(parsed.plain_voting_enabled); assert_eq!( parsed.voting_asset_id, iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components( DomainId::try_new("sora", "universal").unwrap(), "xor".parse().unwrap() ) ); assert_eq!( parsed.citizenship_asset_id, iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components( DomainId::try_new("sora", "universal").unwrap(), "xor".parse().unwrap() ) ); assert_eq!(parsed.citizenship_bond_amount, Quantity::from(99_u64)); assert_eq!( parsed.citizenship_escrow_account, iroha_data_model::account::AccountId::parse_encoded( &defaults::governance::citizenship_escrow_account() ) .map(iroha_data_model::account::ParsedAccountId::into_account_id) .unwrap() ); assert_eq!(parsed.min_bond_amount, Quantity::from(42_u64)); assert_eq!( parsed.bond_escrow_account, iroha_data_model::account::AccountId::parse_encoded( &defaults::governance::bond_escrow_account() ) .map(iroha_data_model::account::ParsedAccountId::into_account_id) .unwrap() ); assert_eq!(parsed.approval_threshold_q_num, 2); assert_eq!(parsed.approval_threshold_q_den, 3); assert_eq!(parsed.min_turnout, 123); assert_eq!(parsed.parliament_committee_size, 11); assert_eq!(parsed.parliament_term_blocks, 12_345); assert_eq!(parsed.parliament_min_stake, Quantity::from(456_u64)); assert_eq!( parsed.parliament_eligibility_asset_id, iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components( DomainId::try_new("stake", "universal").unwrap(), "SORA".parse().unwrap() ) ); assert_eq!(parsed.parliament_alternate_size, Some(13)); });
 
-        let excessive_quorum = SorafsPinPolicyConstraints {
-            require_council_signatures: true,
-            approval_quorum: 2,
-            approval_signers: vec![pin_approval_signer("council-a", &key_a, 0, None)],
-            ..SorafsPinPolicyConstraints::default()
-        };
-        assert!(
-            std::panic::catch_unwind(|| excessive_quorum.parse()).is_err(),
-            "approval quorum must not exceed the trusted roster"
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0173, "governance_default_account_literals_ignore_chain_override", "user.rs", 175, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cb6bd6ab28f7d67d2b7b09a99530e817c86c0d91f73bc429fe50d84d4374edb4", "31ff263b6f78b6aaac2e0c8ae1af2f16d84e9c37d410a068309dab5544635cb0", 5 => { let expected_bond = defaults::governance::bond_escrow_account(); let expected_citizenship = defaults::governance::citizenship_escrow_account(); let expected_slash = defaults::governance::slash_receiver_account(); let expected_viral_incentive = defaults::governance::viral_incentive_pool_account(); let expected_viral_escrow = defaults::governance::viral_escrow_account(); let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(777); assert_eq!(defaults::governance::bond_escrow_account(), expected_bond); assert_eq!( defaults::governance::citizenship_escrow_account(), expected_citizenship ); assert_eq!( defaults::governance::slash_receiver_account(), expected_slash ); assert_eq!( defaults::governance::viral_incentive_pool_account(), expected_viral_incentive ); assert_eq!( defaults::governance::viral_escrow_account(), expected_viral_escrow ); });
 
-        let duplicate_key = SorafsPinPolicyConstraints {
-            require_council_signatures: true,
-            approval_signers: vec![
-                pin_approval_signer("council-a", &key_a, 0, None),
-                pin_approval_signer("council-b", &key_a, 0, None),
-            ],
-            ..SorafsPinPolicyConstraints::default()
-        };
-        assert!(
-            std::panic::catch_unwind(|| duplicate_key.parse()).is_err(),
-            "approval roster must reject duplicate public keys"
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0174, "governance_default_account_literals_parse_under_chain_override", "user.rs", 176, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "11bfe4a210b101b254f57b8adbda0e7901575fa6eac5d03db83a5ad1259f64b5", "81fca2d432791b0bc7d3379bb2e4ed881107d58d92efbf011dd5409f35a4740b", 5 => { let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(777); let parsed = Governance::default().parse(); assert_eq!( parsed.citizenship_escrow_account, defaults::governance::citizenship_escrow_account_id() ); assert_eq!( parsed.bond_escrow_account, defaults::governance::bond_escrow_account_id() ); assert_eq!( parsed.slash_receiver_account, defaults::governance::slash_receiver_account_id() ); assert_eq!( parsed.viral_incentives.incentive_pool_account, defaults::governance::slash_receiver_account_id() ); assert_eq!( parsed.viral_incentives.escrow_account, defaults::governance::slash_receiver_account_id() ); });
 
-        let invalid_window = SorafsPinPolicyConstraints {
-            require_council_signatures: true,
-            approval_signers: vec![
-                pin_approval_signer("council-a", &key_a, 5, Some(5)),
-                pin_approval_signer("council-b", &key_b, 0, None),
-            ],
-            ..SorafsPinPolicyConstraints::default()
-        };
-        assert!(
-            std::panic::catch_unwind(|| invalid_window.parse()).is_err(),
-            "revocation must be strictly later than activation"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0175, "halo2_defaults_parse", "user.rs", 177, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f322f93585e95ff1cd742b30502d15dd974d5632537e249ea7f177d4ad762f2f", "cc251a3d96305d01db0c4155ee33e937fd039c9ac3bc04fb30564ccbf1961903", 5 => { let backend = ZkHalo2Backend::from_str(defaults::zk::halo2::BACKEND) .expect("default backend string should parse"); assert_eq!(backend, ZkHalo2Backend::Ipa); let curve = ZkCurve::from_str(defaults::zk::halo2::CURVE) .expect("default curve string should parse"); assert_eq!(curve, ZkCurve::Pallas); assert_eq!(curve.to_string(), defaults::zk::halo2::CURVE); assert_eq!(curve.into_actual(), actual::Halo2::default().curve); assert!( ZkCurve::from_str("toy_p61_additive").is_err(), "the retired toy-curve compatibility label must not be accepted" ); });
 
-    #[test]
-    fn sorafs_pin_resource_policy_requires_finite_coherent_ceilings() {
-        let defaults = SorafsPinPolicyConstraints::default().parse();
-        assert!(defaults.max_global_manifests >= defaults.max_manifests_per_authority);
-        assert!(defaults.max_global_bytes >= defaults.max_bytes_per_authority);
-        assert_ne!(defaults.max_lineage_depth, 0);
-        assert_ne!(defaults.max_successor_fanout, 0);
-
-        for invalid in [
-            SorafsPinPolicyConstraints {
-                max_global_manifests: 0,
-                ..SorafsPinPolicyConstraints::default()
-            },
-            SorafsPinPolicyConstraints {
-                max_lineage_depth: 0,
-                ..SorafsPinPolicyConstraints::default()
-            },
-            SorafsPinPolicyConstraints {
-                max_successor_fanout: 0,
-                ..SorafsPinPolicyConstraints::default()
-            },
-            SorafsPinPolicyConstraints {
-                max_global_manifests: 1,
-                max_manifests_per_authority: 2,
-                ..SorafsPinPolicyConstraints::default()
-            },
-            SorafsPinPolicyConstraints {
-                max_global_bytes: 1,
-                max_bytes_per_authority: 2,
-                ..SorafsPinPolicyConstraints::default()
-            },
-        ] {
-            assert!(
-                std::panic::catch_unwind(|| invalid.parse()).is_err(),
-                "invalid SoraFS pin resource policy must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn governance_parliament_fields_roundtrip() {
-        let cfg = Governance {
-            vk_ballot: None,
-            vk_tally: None,
-            voting_asset_id: defaults::governance::voting_asset_id(),
-            citizenship_asset_id: defaults::governance::citizenship_asset_id(),
-            citizenship_bond_amount: Quantity::from(99_u64),
-            citizenship_escrow_account: defaults::governance::citizenship_escrow_account(),
-            min_bond_amount: Quantity::from(42_u64),
-            bond_escrow_account: defaults::governance::bond_escrow_account(),
-            sorafs_pin_policy: SorafsPinPolicyConstraints::default(),
-            sorafs_penalty: SorafsPenaltyPolicy::default(),
-            conviction_step_blocks: 42,
-            max_conviction: 7,
-            min_enactment_delay: 10,
-            window_span: 99,
-            plain_voting_enabled: true,
-            approval_threshold_q_num: 2,
-            approval_threshold_q_den: 3,
-            min_turnout: 123,
-            parliament_committee_size: 11,
-            parliament_term_blocks: 12_345,
-            parliament_min_stake: 456_u64.into(),
-            parliament_eligibility_asset_id: defaults::governance::parliament_eligibility_asset_id(
-            ),
-            parliament_alternate_size: Some(13),
-            ..Governance::default()
-        };
-
-        let parsed = cfg.parse();
-
-        assert_eq!(parsed.conviction_step_blocks, 42);
-        assert_eq!(parsed.max_conviction, 7);
-        assert_eq!(parsed.min_enactment_delay, 10);
-        assert_eq!(parsed.window_span, 99);
-        assert!(parsed.plain_voting_enabled);
-        assert_eq!(
-            parsed.voting_asset_id,
-            iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("sora", "universal").unwrap(),
-                "xor".parse().unwrap()
-            )
-        );
-        assert_eq!(
-            parsed.citizenship_asset_id,
-            iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("sora", "universal").unwrap(),
-                "xor".parse().unwrap()
-            )
-        );
-        assert_eq!(parsed.citizenship_bond_amount, Quantity::from(99_u64));
-        assert_eq!(
-            parsed.citizenship_escrow_account,
-            iroha_data_model::account::AccountId::parse_encoded(
-                &defaults::governance::citizenship_escrow_account()
-            )
-            .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-            .unwrap()
-        );
-        assert_eq!(parsed.min_bond_amount, Quantity::from(42_u64));
-        assert_eq!(
-            parsed.bond_escrow_account,
-            iroha_data_model::account::AccountId::parse_encoded(
-                &defaults::governance::bond_escrow_account()
-            )
-            .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-            .unwrap()
-        );
-        assert_eq!(parsed.approval_threshold_q_num, 2);
-        assert_eq!(parsed.approval_threshold_q_den, 3);
-        assert_eq!(parsed.min_turnout, 123);
-        assert_eq!(parsed.parliament_committee_size, 11);
-        assert_eq!(parsed.parliament_term_blocks, 12_345);
-        assert_eq!(parsed.parliament_min_stake, Quantity::from(456_u64));
-        assert_eq!(
-            parsed.parliament_eligibility_asset_id,
-            iroha_data_model::asset::prelude::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("stake", "universal").unwrap(),
-                "SORA".parse().unwrap()
-            )
-        );
-        assert_eq!(parsed.parliament_alternate_size, Some(13));
-    }
-
-    #[test]
-    fn governance_default_account_literals_ignore_chain_override() {
-        let expected_bond = defaults::governance::bond_escrow_account();
-        let expected_citizenship = defaults::governance::citizenship_escrow_account();
-        let expected_slash = defaults::governance::slash_receiver_account();
-        let expected_viral_incentive = defaults::governance::viral_incentive_pool_account();
-        let expected_viral_escrow = defaults::governance::viral_escrow_account();
-
-        let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(777);
-
-        assert_eq!(defaults::governance::bond_escrow_account(), expected_bond);
-        assert_eq!(
-            defaults::governance::citizenship_escrow_account(),
-            expected_citizenship
-        );
-        assert_eq!(
-            defaults::governance::slash_receiver_account(),
-            expected_slash
-        );
-        assert_eq!(
-            defaults::governance::viral_incentive_pool_account(),
-            expected_viral_incentive
-        );
-        assert_eq!(
-            defaults::governance::viral_escrow_account(),
-            expected_viral_escrow
-        );
-    }
-
-    #[test]
-    fn governance_default_account_literals_parse_under_chain_override() {
-        let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(777);
-
-        let parsed = Governance::default().parse();
-
-        assert_eq!(
-            parsed.citizenship_escrow_account,
-            defaults::governance::citizenship_escrow_account_id()
-        );
-        assert_eq!(
-            parsed.bond_escrow_account,
-            defaults::governance::bond_escrow_account_id()
-        );
-        assert_eq!(
-            parsed.slash_receiver_account,
-            defaults::governance::slash_receiver_account_id()
-        );
-        assert_eq!(
-            parsed.viral_incentives.incentive_pool_account,
-            defaults::governance::slash_receiver_account_id()
-        );
-        assert_eq!(
-            parsed.viral_incentives.escrow_account,
-            defaults::governance::slash_receiver_account_id()
-        );
-    }
-
-    #[test]
-    fn halo2_defaults_parse() {
-        let backend = ZkHalo2Backend::from_str(defaults::zk::halo2::BACKEND)
-            .expect("default backend string should parse");
-        assert_eq!(backend, ZkHalo2Backend::Ipa);
-
-        let curve = ZkCurve::from_str(defaults::zk::halo2::CURVE)
-            .expect("default curve string should parse");
-        assert_eq!(curve, ZkCurve::Pallas);
-        assert_eq!(curve.to_string(), defaults::zk::halo2::CURVE);
-        assert_eq!(curve.into_actual(), actual::Halo2::default().curve);
-        assert!(
-            ZkCurve::from_str("toy_p61_additive").is_err(),
-            "the retired toy-curve compatibility label must not be accepted"
-        );
-    }
-
-    #[test]
-    fn telemetry_profile_round_trips_via_strings() {
-        for variant in [
-            TelemetryProfile::Disabled,
-            TelemetryProfile::Operator,
-            TelemetryProfile::Extended,
-            TelemetryProfile::Developer,
-            TelemetryProfile::Full,
-        ] {
-            let text = variant.to_string();
-            let parsed = TelemetryProfile::from_str(&text).expect("profile string should parse");
-            assert_eq!(parsed, variant);
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0176, "telemetry_profile_round_trips_via_strings", "user.rs", 178, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e80505035727f74f575d6ab49d0d2eb45769bb24ce2c618d3dc2019cc39d6942", "0d559d3e0d94c6dc37f1a0f92aad3c70a8e9d0d36f6e507864f9328119cdcfce", 1 => { for variant in [ TelemetryProfile::Disabled, TelemetryProfile::Operator, TelemetryProfile::Extended, TelemetryProfile::Developer, TelemetryProfile::Full, ] { let text = variant.to_string(); let parsed = TelemetryProfile::from_str(&text).expect("profile string should parse"); assert_eq!(parsed, variant); } });
 }
 
 #[cfg(test)]
 mod duration_clamp_tests {
     use std::{
         fs,
-        num::NonZeroUsize,
+        num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         path::{Path, PathBuf},
         str::FromStr,
         sync::atomic::{AtomicU64, Ordering},
@@ -33379,6 +30059,37 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         toml::from_str(MINIMAL_CONFIG).expect("parse minimal config")
     }
 
+    fn table_with(overlay: &str) -> Table {
+        fn merge(target: &mut Table, overlay: Table) {
+            for (key, value) in overlay {
+                match (target.get_mut(&key), value) {
+                    (Some(Value::Table(target)), Value::Table(overlay)) => merge(target, overlay),
+                    (_, value) => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+        }
+
+        let mut table = base_table();
+        merge(
+            &mut table,
+            toml::from_str(overlay).expect("parse test configuration overlay"),
+        );
+        table
+    }
+
+    fn assert_root_rejected(table: Table, reason: &str) {
+        assert!(
+            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
+            "{reason}"
+        );
+    }
+
+    fn assert_overlay_rejected(overlay: &str, reason: &str) {
+        assert_root_rejected(table_with(overlay), reason);
+    }
+
     fn load_root(table: Table) -> actual::Root {
         actual::Root::from_toml_source(TomlSource::inline(table)).expect("load minimal config")
     }
@@ -33418,155 +30129,15 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         assert!(report.contains(expected), "{report}");
     }
 
-    #[test]
-    fn torii_http_per_ip_connection_limit_must_not_exceed_global_limit() {
-        assert_torii_http_config_rejected(
-            &[("max_connections", 16), ("max_connections_per_ip", 17)],
-            "max_connections_per_ip must not exceed max_connections",
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0177, "torii_http_per_ip_connection_limit_must_not_exceed_global_limit", "user.rs", 179, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "317c86e30102dc3419e3b8c0de31a8f0df8ee3d55ffe2ef01a08c07a984070ab", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_torii_http_config_rejected( &[("max_connections", 16), ("max_connections_per_ip", 17)], "max_connections_per_ip must not exceed max_connections", ); });
 
-    #[test]
-    fn torii_http_timeouts_must_be_nonzero() {
-        for (field, expected) in [
-            (
-                "header_read_timeout_ms",
-                "header_read_timeout_ms must be greater than zero",
-            ),
-            (
-                "write_timeout_ms",
-                "write_timeout_ms must be greater than zero",
-            ),
-        ] {
-            assert_torii_http_config_rejected(&[(field, 0)], expected);
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0178, "torii_http_timeouts_must_be_nonzero", "user.rs", 180, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b916a77fd2524d5fa6c80f9031f3a6cb8a3b068227ef47a1fa67ff2d39c103e8", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { for (field, expected) in [ ( "header_read_timeout_ms", "header_read_timeout_ms must be greater than zero", ), ( "write_timeout_ms", "write_timeout_ms must be greater than zero", ), ] { assert_torii_http_config_rejected(&[(field, 0)], expected); } });
 
-    #[test]
-    fn torii_http_parser_limits_are_bounded() {
-        for max_header_bytes in [8 * 1024 - 1, 1024 * 1024 + 1] {
-            assert_torii_http_config_rejected(
-                &[("max_header_bytes", max_header_bytes)],
-                "max_header_bytes must be between 8192 and 1048576",
-            );
-        }
-        assert_torii_http_config_rejected(
-            &[("max_headers", 1025)],
-            "max_headers must not exceed 1024",
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0179, "torii_http_parser_limits_are_bounded", "user.rs", 181, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6a27ae683b54f6aef042aa89b22f78ed40cf6980be19c12f9b531c083c2d1e37", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { for max_header_bytes in [8 * 1024 - 1, 1024 * 1024 + 1] { assert_torii_http_config_rejected( &[("max_header_bytes", max_header_bytes)], "max_header_bytes must be between 8192 and 1048576", ); } assert_torii_http_config_rejected( &[("max_headers", 1025)], "max_headers must not exceed 1024", ); });
 
-    #[test]
-    fn torii_preauth_ban_capacity_is_configurable_and_nonzero() {
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert("preauth_ban_capacity".into(), Value::Integer(17));
-        let actual = load_root(table);
-        assert_eq!(actual.torii.preauth_ban_capacity.get(), 17);
+    config_user_logical_case!(#[test] sync config_user_case_0180, "torii_preauth_ban_capacity_is_configurable_and_nonzero", "user.rs", 182, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f580ceb5ac144280541d5ed52a0bc41e2a0b9b31b63fabdec45b5c63e4932a9e", "ce88d7aaf4fe0e1113a43d7717357845ddbd59286b21627510421add773cb58e", 2 => { let mut table = base_table(); table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table") .insert("preauth_ban_capacity".into(), Value::Integer(17)); let actual = load_root(table); assert_eq!(actual.torii.preauth_ban_capacity.get(), 17); let mut table = base_table(); table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table") .insert("preauth_ban_capacity".into(), Value::Integer(0)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "a zero ban capacity would disable retention and defeat temporary bans" ); });
 
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert("preauth_ban_capacity".into(), Value::Integer(0));
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "a zero ban capacity would disable retention and defeat temporary bans"
-        );
-    }
-
-    #[test]
-    fn config_secret_subtree_debug_output_redacts_private_keys() {
-        let key_pair = KeyPair::try_from_seed(
-            b"iroha:config:test:debug-redaction".to_vec(),
-            Algorithm::Ed25519,
-        )
-        .expect("deterministic private key");
-        let private_key = key_pair.private_key().clone();
-        let canonical_private_key = ExposedPrivateKey(private_key.clone()).to_string();
-        let mut config = load_user_root(base_table());
-
-        config.snapshot.signing_private_key = Some(private_key.clone());
-        config.torii.receipt_public_key = Some(key_pair.public_key().clone());
-        config.torii.receipt_private_key = Some(private_key.clone());
-        config.torii.kagemusha_commands = Some(super::ToriiKagemushaCommands {
-            enabled: true,
-            private_key: Some(private_key.clone()),
-            private_key_file: None,
-            minimum_xor_balance: Quantity::from(1_u64),
-            max_tx_value: defaults::torii::kagemusha_commands::max_tx_value(),
-            operation_registry_max_entries:
-                defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_ENTRIES,
-            operation_registry_max_bytes:
-                defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_BYTES,
-        });
-        config.torii.ram_lfe = Some(super::ToriiRamLfe {
-            enabled: true,
-            programs: vec![super::ToriiRamLfeProgram {
-                program_id: "phone_retail".to_owned(),
-                secret_hex: "01020304".parse().expect("valid RAM-LFE secret"),
-                hidden_program_hex: None,
-                signer_private_key: private_key,
-                receipt_ttl_ms: None,
-            }],
-        });
-
-        let debug_outputs = [
-            ("snapshot", format!("{:?}", config.snapshot)),
-            ("torii receipt", format!("{:?}", config.torii)),
-            (
-                "kagemusha commands",
-                format!(
-                    "{:?}",
-                    config
-                        .torii
-                        .kagemusha_commands
-                        .as_ref()
-                        .expect("configured commands")
-                ),
-            ),
-            (
-                "RAM-LFE program",
-                format!(
-                    "{:?}",
-                    &config
-                        .torii
-                        .ram_lfe
-                        .as_ref()
-                        .expect("configured RAM-LFE")
-                        .programs[0]
-                ),
-            ),
-        ];
-        for (subtree, debug) in debug_outputs {
-            assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
-            assert!(
-                !debug.contains(&canonical_private_key),
-                "{subtree} leaked canonical private-key material: {debug}"
-            );
-        }
-
-        let actual = config.parse().expect("valid secret-bearing configuration");
-        for (subtree, debug) in [
-            ("actual snapshot", format!("{:?}", actual.snapshot)),
-            ("actual Torii", format!("{:?}", actual.torii)),
-            (
-                "actual Kagemusha commands",
-                format!("{:?}", actual.torii.kagemusha_commands),
-            ),
-            ("actual RAM-LFE", format!("{:?}", actual.torii.ram_lfe)),
-        ] {
-            assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
-            assert!(
-                !debug.contains(&canonical_private_key),
-                "{subtree} leaked canonical private-key material: {debug}"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0181, "config_secret_subtree_debug_output_redacts_private_keys", "user.rs", 183, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1a00c933347203ee20515eba55a6807706beef3bb087d239b440b7be8a53fd6d", "54c0269d41ca736ad1115186763a6fcb48b2c99c6de41bdfa17c5aac3e613e5a", 4 => { let key_pair = KeyPair::try_from_seed( b"iroha:config:test:debug-redaction".to_vec(), Algorithm::Ed25519, ) .expect("deterministic private key"); let private_key = key_pair.private_key().clone(); let canonical_private_key = ExposedPrivateKey(private_key.clone()).to_string(); let mut config = load_user_root(base_table()); config.snapshot.signing_private_key = Some(private_key.clone()); config.torii.receipt_public_key = Some(key_pair.public_key().clone()); config.torii.receipt_private_key = Some(private_key.clone()); config.torii.kagemusha_commands = Some(super::ToriiKagemushaCommands { enabled: true, private_key: Some(private_key.clone()), private_key_file: None, minimum_xor_balance: Quantity::from(1_u64), max_tx_value: defaults::torii::kagemusha_commands::max_tx_value(), operation_registry_max_entries: defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_ENTRIES, operation_registry_max_bytes: defaults::torii::kagemusha_commands::OPERATION_REGISTRY_MAX_BYTES, }); config.torii.ram_lfe = Some(super::ToriiRamLfe { enabled: true, programs: vec![super::ToriiRamLfeProgram { program_id: "phone_retail".to_owned(), secret_hex: "01020304".parse().expect("valid RAM-LFE secret"), hidden_program_hex: None, signer_private_key: private_key, receipt_ttl_ms: None, }], }); let debug_outputs = [ ("snapshot", format!("{:?}", config.snapshot)), ("torii receipt", format!("{:?}", config.torii)), ( "kagemusha commands", format!( "{:?}", config .torii .kagemusha_commands .as_ref() .expect("configured commands") ), ), ( "RAM-LFE program", format!( "{:?}", &config .torii .ram_lfe .as_ref() .expect("configured RAM-LFE") .programs[0] ), ), ]; for (subtree, debug) in debug_outputs { assert!(debug.contains("REDACTED"), "{subtree}: {debug}"); assert!( !debug.contains(&canonical_private_key), "{subtree} leaked canonical private-key material: {debug}" ); } let actual = config.parse().expect("valid secret-bearing configuration"); for (subtree, debug) in [ ("actual snapshot", format!("{:?}", actual.snapshot)), ("actual Torii", format!("{:?}", actual.torii)), ( "actual Kagemusha commands", format!("{:?}", actual.torii.kagemusha_commands), ), ("actual RAM-LFE", format!("{:?}", actual.torii.ram_lfe)), ] { assert!(debug.contains("REDACTED"), "{subtree}: {debug}"); assert!( !debug.contains(&canonical_private_key), "{subtree} leaked canonical private-key material: {debug}" ); } });
 
     fn native_signer_binding_toml(
         role: &str,
@@ -33651,183 +30222,19 @@ policy_digest_hex = "{policy_digest_hex}"
         table
     }
 
-    #[test]
-    fn legacy_offline_enablement_and_catalog_keys_are_rejected() {
-        for (key, value) in [
-            ("enabled", Value::Boolean(false)),
-            ("escrow_required", Value::Boolean(true)),
-            ("escrow_accounts", Value::Table(Table::new())),
-        ] {
-            let mut table = base_table();
-            let settlement = table
-                .entry("settlement")
-                .or_insert_with(|| Value::Table(Table::new()))
-                .as_table_mut()
-                .expect("settlement table");
-            settlement.insert(
-                "offline".into(),
-                Value::Table(Table::from_iter([(key.into(), value)])),
-            );
+    config_user_logical_case!(#[test] sync config_user_case_0182, "legacy_offline_enablement_and_catalog_keys_are_rejected", "user.rs", 184, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ba3179f085143df8387a28a5fdec959c035fe042f69eebb387566bd819cb16ad", "56c5180f211ef28d0e70769ccb1ea26b6f50bd74f06783338f677cbd85a1f859", 1 => { for (key, value) in [ ("enabled", Value::Boolean(false)), ("escrow_required", Value::Boolean(true)), ("escrow_accounts", Value::Table(Table::new())), ] { let mut table = base_table(); let settlement = table .entry("settlement") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("settlement table"); settlement.insert( "offline".into(), Value::Table(Table::from_iter([(key.into(), value)])), ); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("retired offline enablement keys must be rejected"); assert!( format!("{error:?}").contains(key), "unexpected error: {error:?}" ); } });
 
-            let error = actual::Root::from_toml_source(TomlSource::inline(table))
-                .expect_err("retired offline enablement keys must be rejected");
-            assert!(
-                format!("{error:?}").contains(key),
-                "unexpected error: {error:?}"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0183, "absent_offline_switch_preserves_kagemusha_command_middleware", "user.rs", 185, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "91dc860eada52beb3ca4d814a3908589d0adb0f081789c1d63de501c93dad041", "1afeae92d644c7799e95f9b7e3b0a0ebc956fd09301b8cc759c98965f8935c1c", 1 => { let mut table = base_table(); let key_pair = KeyPair::try_from_seed( b"iroha:config:test:offline-independent-command-service".to_vec(), Algorithm::Ed25519, ) .expect("fixture seed derives command-service keypair"); let private_key = ExposedPrivateKey(key_pair.private_key().clone()) .try_to_multihash_string() .expect("encode command-service private key"); let torii = table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table"); torii.insert( "kagemusha_commands".into(), Value::Table(Table::from_iter([ ("enabled".into(), Value::Boolean(true)), ("private_key".into(), Value::String(private_key)), ("minimum_xor_balance".into(), Value::String("1".into())), ("max_tx_value".into(), Value::String("1000000000".into())), ( "operation_registry_max_entries".into(), Value::Integer(4096), ), ( "operation_registry_max_bytes".into(), Value::Integer(524288), ), ])), ); let actual = actual::Root::from_toml_source(TomlSource::inline(table)) .expect("offline-independent command middleware must remain configured"); assert!(actual.torii.kagemusha_commands.is_some()); });
 
-    #[test]
-    fn absent_offline_switch_preserves_kagemusha_command_middleware() {
-        let mut table = base_table();
-        let key_pair = KeyPair::try_from_seed(
-            b"iroha:config:test:offline-independent-command-service".to_vec(),
-            Algorithm::Ed25519,
-        )
-        .expect("fixture seed derives command-service keypair");
-        let private_key = ExposedPrivateKey(key_pair.private_key().clone())
-            .try_to_multihash_string()
-            .expect("encode command-service private key");
-        let torii = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table");
-        torii.insert(
-            "kagemusha_commands".into(),
-            Value::Table(Table::from_iter([
-                ("enabled".into(), Value::Boolean(true)),
-                ("private_key".into(), Value::String(private_key)),
-                ("minimum_xor_balance".into(), Value::String("1".into())),
-                ("max_tx_value".into(), Value::String("1000000000".into())),
-                (
-                    "operation_registry_max_entries".into(),
-                    Value::Integer(4096),
-                ),
-                (
-                    "operation_registry_max_bytes".into(),
-                    Value::Integer(524288),
-                ),
-            ])),
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0184, "zk_prover_scan_budget_must_fit_one_maximum_body", "user.rs", 186, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cdd0f818ff8d47cc32b1e4638dad31f3f1c7d81ac787d9dcdd3b0a602c50e2d6", "e311fe35851f1f86bf31a7e86b0d638d720f2b3e298142ff02b4ff995a47d326", 2 => { let mut table = base_table(); let torii = table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table"); let minimum = defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1; torii.insert( "zk_prover_max_scan_bytes".into(), Value::Integer(i64::try_from(minimum - 1).expect("minimum fits TOML integer")), ); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("sub-body scan budget must fail closed"); let report = format!("{error:?}"); assert!( report.contains("zk_prover_max_scan_bytes must be at least"), "{report}" ); let mut table = base_table(); table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table") .insert( "zk_prover_max_scan_bytes".into(), Value::Integer(i64::try_from(minimum).expect("minimum fits TOML integer")), ); assert_eq!( load_root(table).torii.zk_prover_max_scan_bytes, minimum, "the closed minimum scan budget must remain valid" ); });
 
-        let actual = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect("offline-independent command middleware must remain configured");
-        assert!(actual.torii.kagemusha_commands.is_some());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0185, "zk_prover_scan_time_budget_must_allow_progress", "user.rs", 187, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "933a3da597085bca0a2ccedba30fbb49a08c8f3c662857c36e8f81f22c58f31d", "5f0713e5f630f47cb36582ed0bbc2640fcdf7334376a75fe5da349bdc0d939fe", 1 => { let mut table = base_table(); table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table") .insert("zk_prover_max_scan_millis".into(), Value::Integer(0)); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("zero scan time budget must fail closed"); let report = format!("{error:?}"); assert!( report.contains("zk_prover_max_scan_millis must be greater than zero"), "{report}" ); });
 
-    #[test]
-    fn zk_prover_scan_budget_must_fit_one_maximum_body() {
-        let mut table = base_table();
-        let torii = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table");
-        let minimum = defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1;
-        torii.insert(
-            "zk_prover_max_scan_bytes".into(),
-            Value::Integer(i64::try_from(minimum - 1).expect("minimum fits TOML integer")),
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0186, "disabled_kagemusha_command_middleware_ignores_dormant_subordinates", "user.rs", 188, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c34d74f7d04fb15abc1637ea378f86b24dd7eb879b62b3d0d7cf72a0e6f25bdd", "3e7c746e5855e30a877ea00c1d9e72980846037bdbe2a358a182e853f8280eda", 1 => { let mut table = base_table(); let torii = table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table"); torii.insert( "kagemusha_commands".into(), Value::Table(Table::from_iter([ ("enabled".into(), Value::Boolean(false)), ("private_key".into(), Value::Integer(7)), ("minimum_xor_balance".into(), Value::Array(Vec::new())), ( "operation_registry_max_bytes".into(), Value::String("bad".into()), ), ])), ); let actual = actual::Root::from_toml_source(TomlSource::inline(table)) .expect("disabled command service must ignore dormant subordinate values"); assert!(actual.torii.kagemusha_commands.is_none()); });
 
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("sub-body scan budget must fail closed");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("zk_prover_max_scan_bytes must be at least"),
-            "{report}"
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0187, "enabled_kagemusha_commands_keep_malformed_subordinates_strict", "user.rs", 189, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8fdd2b5366f879de2f3f4c4bab0334f0d5a8aa6ffd1d96b02fba6fdf9bb38eaa", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { drop( actual::Root::from_toml_source(TomlSource::inline(table_with( include_str!("../../tests/fixtures/user_parameters/enabled_kagemusha_commands_keep_malformed_subordinates_strict_01.conf"), ))) .expect_err("enabled command service must validate subordinate types"), ); });
 
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert(
-                "zk_prover_max_scan_bytes".into(),
-                Value::Integer(i64::try_from(minimum).expect("minimum fits TOML integer")),
-            );
-        assert_eq!(
-            load_root(table).torii.zk_prover_max_scan_bytes,
-            minimum,
-            "the closed minimum scan budget must remain valid"
-        );
-    }
-
-    #[test]
-    fn zk_prover_scan_time_budget_must_allow_progress() {
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert("zk_prover_max_scan_millis".into(), Value::Integer(0));
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("zero scan time budget must fail closed");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("zk_prover_max_scan_millis must be greater than zero"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn disabled_kagemusha_command_middleware_ignores_dormant_subordinates() {
-        let mut table = base_table();
-        let torii = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table");
-        torii.insert(
-            "kagemusha_commands".into(),
-            Value::Table(Table::from_iter([
-                ("enabled".into(), Value::Boolean(false)),
-                ("private_key".into(), Value::Integer(7)),
-                ("minimum_xor_balance".into(), Value::Array(Vec::new())),
-                (
-                    "operation_registry_max_bytes".into(),
-                    Value::String("bad".into()),
-                ),
-            ])),
-        );
-
-        let actual = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect("disabled command service must ignore dormant subordinate values");
-        assert!(actual.torii.kagemusha_commands.is_none());
-    }
-
-    #[test]
-    fn enabled_kagemusha_commands_keep_malformed_subordinates_strict() {
-        let mut table = base_table();
-        let torii = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table");
-        torii.insert(
-            "kagemusha_commands".into(),
-            Value::Table(Table::from_iter([
-                ("enabled".into(), Value::Boolean(true)),
-                ("private_key".into(), Value::Integer(7)),
-                ("minimum_xor_balance".into(), Value::Array(Vec::new())),
-            ])),
-        );
-
-        let _ = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("enabled command service must validate subordinate types");
-    }
-
-    #[test]
-    fn absent_offline_switch_does_not_mask_malformed_settlement_parent() {
-        let mut table = base_table();
-        table.insert(
-            "settlement".into(),
-            Value::String("not-a-settlement-table".into()),
-        );
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("a malformed settlement namespace must remain strict");
-        assert!(format!("{error:?}").contains("settlement"));
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0188, "absent_offline_switch_does_not_mask_malformed_settlement_parent", "user.rs", 190, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d861453fdf3dbd559a0be227fb95bb99bc5fb8515f5af43ec3f0871dc4095219", "4141669c58fc89fd3ecfc2dc9cf4015ba1c92aead283a31574b73327028df88f", 1 => { let mut table = base_table(); table.insert( "settlement".into(), Value::String("not-a-settlement-table".into()), ); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("a malformed settlement namespace must remain strict"); assert!(format!("{error:?}").contains("settlement")); });
 
     fn sorafs_table_mut(table: &mut Table) -> &mut Table {
         table
@@ -33837,78 +30244,11 @@ policy_digest_hex = "{policy_digest_hex}"
             .expect("sorafs table")
     }
 
-    #[test]
-    fn top_level_sorafs_policy_override_reaches_actual_config() {
-        let mut table = base_table();
-        let sorafs = sorafs_table_mut(&mut table);
-        let appeal_finance = sorafs
-            .entry("appeal_finance_settlement")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("appeal finance table");
-        appeal_finance.insert("worker_max_retry_attempts".into(), Value::Integer(17));
+    config_user_logical_case!(#[test] sync config_user_case_0189, "top_level_sorafs_policy_override_reaches_actual_config", "user.rs", 191, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "85dbac90cb51444b4e3a4212aa5ace6c2e495d21b4888db4e1cc0a9daffdcc26", "a71a379a2ea3e9e127508a9dc4dd9a0d529ed1a2d7e1298cf3a22182d058ae88", 1 => { let mut table = base_table(); let sorafs = sorafs_table_mut(&mut table); let appeal_finance = sorafs .entry("appeal_finance_settlement") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("appeal finance table"); appeal_finance.insert("worker_max_retry_attempts".into(), Value::Integer(17)); let actual = load_root(table); assert_eq!( actual .torii .sorafs_appeal_finance_settlement .worker_max_retry_attempts, 17 ); });
 
-        let actual = load_root(table);
-        assert_eq!(
-            actual
-                .torii
-                .sorafs_appeal_finance_settlement
-                .worker_max_retry_attempts,
-            17
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0190, "legacy_torii_sorafs_config_path_is_rejected", "user.rs", 192, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "eceaf1ae5bb464eb589a1a2b8c45ce6de6684ed9da16219e0b93da4242ca0a4c", "4d0f0b9887c4f0074d93b4498183169e75da6ecb586f8f6c9dd5da98fc8d6e9c", 1 => { let mut table = base_table(); let torii = table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table"); let mut appeal_finance = Table::new(); appeal_finance.insert("worker_max_retry_attempts".into(), Value::Integer(17)); let mut legacy_sorafs = Table::new(); legacy_sorafs.insert( "appeal_finance_settlement".into(), Value::Table(appeal_finance), ); torii.insert("sorafs".into(), Value::Table(legacy_sorafs)); let error = ConfigReader::new() .with_toml_source(TomlSource::inline(table)) .read_and_complete::<super::Root>() .expect_err("legacy torii.sorafs path must be unknown"); assert!( format!("{error:?}").contains("sorafs"), "unexpected legacy-path error: {error:?}" ); });
 
-    #[test]
-    fn legacy_torii_sorafs_config_path_is_rejected() {
-        let mut table = base_table();
-        let torii = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table");
-        let mut appeal_finance = Table::new();
-        appeal_finance.insert("worker_max_retry_attempts".into(), Value::Integer(17));
-        let mut legacy_sorafs = Table::new();
-        legacy_sorafs.insert(
-            "appeal_finance_settlement".into(),
-            Value::Table(appeal_finance),
-        );
-        torii.insert("sorafs".into(), Value::Table(legacy_sorafs));
-
-        let error = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(table))
-            .read_and_complete::<super::Root>()
-            .expect_err("legacy torii.sorafs path must be unknown");
-        assert!(
-            format!("{error:?}").contains("sorafs"),
-            "unexpected legacy-path error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn retired_settlement_repo_config_is_rejected() {
-        let mut table = base_table();
-        let settlement = table
-            .entry("settlement")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("settlement table");
-        settlement.insert(
-            "repo".into(),
-            Value::Table(Table::from_iter([(
-                "default_haircut_bps".into(),
-                Value::Integer(1_500),
-            )])),
-        );
-
-        let error = ConfigReader::new()
-            .with_toml_source(TomlSource::inline(table))
-            .read_and_complete::<super::Root>()
-            .expect_err("retired settlement.repo configuration must be unknown");
-        assert!(
-            format!("{error:?}").contains("repo"),
-            "unexpected retired-config error: {error:?}"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0191, "retired_settlement_repo_config_is_rejected", "user.rs", 193, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4f49d6eacf592a8cb594e7c30810368333a4153e7bd8d3f6c29ecb1bd84d2969", "79c1e9ecadd971c425ab88cd0e44d5291600f60dfac79400ba4ffa9e844e15ed", 1 => { let mut table = base_table(); let settlement = table .entry("settlement") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("settlement table"); settlement.insert( "repo".into(), Value::Table(Table::from_iter([( "default_haircut_bps".into(), Value::Integer(1_500), )])), ); let error = ConfigReader::new() .with_toml_source(TomlSource::inline(table)) .read_and_complete::<super::Root>() .expect_err("retired settlement.repo configuration must be unknown"); assert!( format!("{error:?}").contains("repo"), "unexpected retired-config error: {error:?}" ); });
 
     fn nexus_table_mut(table: &mut Table) -> &mut Table {
         table
@@ -33959,144 +30299,77 @@ policy_digest_hex = "{policy_digest_hex}"
             .expect("generate checked onboarding authority Ed25519 key fixture")
     }
 
-    #[test]
-    fn nexus_lane_catalog_rejects_unimplemented_kzg_proof_scheme() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        let mut lane = lane_descriptor(0, "default");
-        lane.as_table_mut()
-            .expect("lane descriptor table")
-            .insert("proof_scheme".into(), Value::String("kzg_bls12_381".into()));
-        nexus.insert("lane_catalog".into(), Value::Array(vec![lane]));
+    config_user_logical_case!(#[test] sync config_user_case_0192, "nexus_lane_catalog_rejects_unimplemented_kzg_proof_scheme", "user.rs", 194, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c04f4b43fc410f75633b04797d50e2eb7c8f7242ad8d870602c5975880e2466f", "95b2593e9ff440065b1b6414cfca9ba90550a2bc7d9c3002264ba87f98749a4d", 1 => { let mut table = base_table(); let nexus = nexus_table_mut(&mut table); let mut lane = lane_descriptor(0, "default"); lane.as_table_mut() .expect("lane descriptor table") .insert("proof_scheme".into(), Value::String("kzg_bls12_381".into())); nexus.insert("lane_catalog".into(), Value::Array(vec![lane])); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("V1 configuration must reject KZG"); let report = format!("{error:?}"); assert!( report.contains("V1 supports only `merkle_sha256`") && report.contains("separately reviewed future protocol version"), "{report}" ); });
 
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("V1 configuration must reject KZG");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("V1 supports only `merkle_sha256`")
-                && report.contains("separately reviewed future protocol version"),
-            "{report}"
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0193, "onboarding_authority_fixture_uses_checked_ed25519_key_generation", "user.rs", 195, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c1d2abe7dbef52625fbd6ec1d98feb547e8f8203566ad3d97183aa8cea58012b", "159e9975ec211141b6e4f25aab5c86c279ea68dcea1b6bf296380320ecff0e7e", 1 => { let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let algorithm = key_pair .public_key() .try_algorithm() .expect("onboarding authority fixture key advertises a valid algorithm"); assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0194, "nexus_autoscale_parse_rejects_enabled_autoscale_when_nexus_disabled", "user.rs", 196, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "749a370cd64c9d9007d828dcb969153f3bd2c52a7401ba3b576605237bf5b962", "afabd16863f68c546d43dfbb5598b481b541e0b9498b18548e69321ec7d3ace2", 1 => { let mut table = base_table(); let nexus = nexus_table_mut(&mut table); nexus.insert("enabled".into(), Value::Boolean(false)); set_valid_autoscale_defaults(nexus); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("autoscale cannot be enabled while Nexus is disabled"); let report = format!("{error:?}"); assert!( report.contains("nexus.autoscale.enabled requires nexus.enabled = true"), "{report}" ); });
+
+    #[derive(Clone, Copy)]
+    enum AutoscaleLaneConflict {
+        DefaultLaneInsideRange,
+        DefaultLaneAboveRange,
+        ManualLaneInsideRange,
     }
 
-    #[test]
-    fn onboarding_authority_fixture_uses_checked_ed25519_key_generation() {
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let algorithm = key_pair
-            .public_key()
-            .try_algorithm()
-            .expect("onboarding authority fixture key advertises a valid algorithm");
-
-        assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
-    }
-
-    #[test]
-    fn nexus_autoscale_parse_rejects_enabled_autoscale_when_nexus_disabled() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(false));
-        set_valid_autoscale_defaults(nexus);
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("autoscale cannot be enabled while Nexus is disabled");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("nexus.autoscale.enabled requires nexus.enabled = true"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn nexus_autoscale_parse_rejects_default_lane_inside_elastic_range() {
+    fn assert_autoscale_lane_conflict_rejected(case: AutoscaleLaneConflict) {
         let mut table = base_table();
         let nexus = nexus_table_mut(&mut table);
         nexus.insert("enabled".into(), Value::Boolean(true));
         set_valid_autoscale_defaults(nexus);
         set_lane_count(nexus, 4);
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                lane_descriptor(0, "default"),
-                lane_descriptor(1, "manual-one"),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
-        nexus.insert("routing_policy".into(), routing_policy_table(1));
 
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("default lane must be below the autoscale elastic range");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("nexus.routing_policy.default_lane 1 must be below nexus.autoscale.min_lanes 1 when autoscale is enabled"),
-            "{report}"
-        );
-    }
+        let includes_manual_lane = !matches!(case, AutoscaleLaneConflict::DefaultLaneAboveRange);
+        let mut lanes = vec![lane_descriptor(0, "default")];
+        if includes_manual_lane {
+            lanes.push(lane_descriptor(1, "manual-one"));
+        }
+        lanes.push(lane_descriptor(3, "governance"));
+        nexus.insert("lane_catalog".into(), Value::Array(lanes));
 
-    #[test]
-    fn nexus_autoscale_parse_rejects_default_lane_above_elastic_range() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(true));
-        set_valid_autoscale_defaults(nexus);
-        set_lane_count(nexus, 4);
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                lane_descriptor(0, "default"),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
-        nexus.insert("routing_policy".into(), routing_policy_table(3));
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("high-side default lane must be rejected");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains("nexus.routing_policy.default_lane 3 must be below nexus.autoscale.min_lanes 1 when autoscale is enabled"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn nexus_autoscale_parse_rejects_manual_lane_inside_elastic_range() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(true));
-        set_valid_autoscale_defaults(nexus);
-        set_lane_count(nexus, 4);
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                lane_descriptor(0, "default"),
-                lane_descriptor(1, "manual-one"),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("manual lanes cannot occupy the autoscale elastic range");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "nexus.lane_catalog lane 1 is inside reserved autoscale elastic lane id range [1, 3)"
+        let (reason, expected) = match case {
+            AutoscaleLaneConflict::DefaultLaneInsideRange => {
+                nexus.insert("routing_policy".into(), routing_policy_table(1));
+                (
+                    "default lane must be below the autoscale elastic range",
+                    "nexus.routing_policy.default_lane 1 must be below nexus.autoscale.min_lanes 1 when autoscale is enabled",
+                )
+            }
+            AutoscaleLaneConflict::DefaultLaneAboveRange => {
+                nexus.insert("routing_policy".into(), routing_policy_table(3));
+                (
+                    "high-side default lane must be rejected",
+                    "nexus.routing_policy.default_lane 3 must be below nexus.autoscale.min_lanes 1 when autoscale is enabled",
+                )
+            }
+            AutoscaleLaneConflict::ManualLaneInsideRange => (
+                "manual lanes cannot occupy the autoscale elastic range",
+                "nexus.lane_catalog lane 1 is inside reserved autoscale elastic lane id range [1, 3)",
             ),
-            "{report}"
-        );
+        };
+
+        let error = actual::Root::from_toml_source(TomlSource::inline(table)).expect_err(reason);
+        let report = format!("{error:?}");
+        assert!(report.contains(expected), "{report}");
     }
 
-    #[test]
-    fn nexus_autoscale_parse_rejects_reserved_managed_metadata() {
+    fn assert_reserved_autoscale_metadata_rejected(key: &str, value: &str, reason: &str) {
         let mut table = base_table();
         let nexus = nexus_table_mut(&mut table);
         nexus.insert("enabled".into(), Value::Boolean(true));
         set_valid_autoscale_defaults(nexus);
         set_lane_count(nexus, 4);
+
         let mut default_lane = Table::new();
         default_lane.insert("index".into(), Value::Integer(0));
         default_lane.insert("alias".into(), Value::String("default".to_owned()));
-        let mut metadata = Table::new();
-        metadata.insert("autoscale.managed".into(), Value::String("true".to_owned()));
-        default_lane.insert("metadata".into(), Value::Table(metadata));
+        default_lane.insert(
+            "metadata".into(),
+            Value::Table(Table::from_iter([(
+                key.to_owned(),
+                Value::String(value.to_owned()),
+            )])),
+        );
         nexus.insert(
             "lane_catalog".into(),
             Value::Array(vec![
@@ -34105,121 +30378,36 @@ policy_digest_hex = "{policy_digest_hex}"
             ]),
         );
 
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("operators must not set reserved autoscale metadata");
+        let error = actual::Root::from_toml_source(TomlSource::inline(table)).expect_err(reason);
         let report = format!("{error:?}");
         assert!(
-            report.contains(
-                "metadata key `autoscale.managed` is reserved for the consensus autoscaler"
-            ),
+            report.contains(&format!(
+                "metadata key \x60{key}\x60 is reserved for the consensus autoscaler"
+            )),
             "{report}"
         );
     }
+
+    config_user_logical_case!(#[test] sync config_user_case_0195, "nexus_autoscale_parse_rejects_default_lane_inside_elastic_range", "user.rs", 197, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e728ccdd310f4f00a5252bd88ec8189eb8ca623fd62524a22e5331f68e928c59", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_autoscale_lane_conflict_rejected(AutoscaleLaneConflict::DefaultLaneInsideRange); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0196, "nexus_autoscale_parse_rejects_default_lane_above_elastic_range", "user.rs", 198, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ccaf058f8e439b39531ea4102736bcb90d152920dad25c14461b6f17a184b926", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_autoscale_lane_conflict_rejected(AutoscaleLaneConflict::DefaultLaneAboveRange); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0197, "nexus_autoscale_parse_rejects_manual_lane_inside_elastic_range", "user.rs", 199, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cd37990a783b04a4f16b25e98cf56d98d7493b0b25abbbf5b7adb2815773d734", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_autoscale_lane_conflict_rejected(AutoscaleLaneConflict::ManualLaneInsideRange); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0198, "nexus_autoscale_parse_rejects_reserved_managed_metadata", "user.rs", 200, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5d8ad8aa2364a202451973946e5b4522a40e5d4307afcd8956aab9617959a6b3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_reserved_autoscale_metadata_rejected( "autoscale.managed", "true", "operators must not set reserved autoscale metadata", ); });
 
     #[test]
     fn nexus_autoscale_parse_rejects_reserved_created_height_metadata() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(true));
-        set_valid_autoscale_defaults(nexus);
-        set_lane_count(nexus, 4);
-        let mut default_lane = Table::new();
-        default_lane.insert("index".into(), Value::Integer(0));
-        default_lane.insert("alias".into(), Value::String("default".to_owned()));
-        let mut metadata = Table::new();
-        metadata.insert(
-            "autoscale.created_height".into(),
-            Value::String("42".to_owned()),
-        );
-        default_lane.insert("metadata".into(), Value::Table(metadata));
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                Value::Table(default_lane),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("operators must not set reserved autoscale marker metadata");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "metadata key `autoscale.created_height` is reserved for the consensus autoscaler"
-            ),
-            "{report}"
+        assert_reserved_autoscale_metadata_rejected(
+            "autoscale.created_height",
+            "42",
+            "operators must not set reserved autoscale marker metadata",
         );
     }
 
-    #[test]
-    fn nexus_autoscale_parse_rejects_reserved_drain_state_metadata() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(true));
-        set_valid_autoscale_defaults(nexus);
-        set_lane_count(nexus, 4);
-        let mut default_lane = Table::new();
-        default_lane.insert("index".into(), Value::Integer(0));
-        default_lane.insert("alias".into(), Value::String("default".to_owned()));
-        let mut metadata = Table::new();
-        metadata.insert(
-            "autoscale.drain_state".into(),
-            Value::String("forged".to_owned()),
-        );
-        default_lane.insert("metadata".into(), Value::Table(metadata));
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                Value::Table(default_lane),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0199, "nexus_autoscale_parse_rejects_reserved_drain_state_metadata", "user.rs", 202, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bd36f6587181bd47ecd0a636430ea57398b73ce9e0e336472827454671c59433", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_reserved_autoscale_metadata_rejected( "autoscale.drain_state", "forged", "operators must not forge consensus lane drain state", ); });
 
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("operators must not forge consensus lane drain state");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "metadata key `autoscale.drain_state` is reserved for the consensus autoscaler"
-            ),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn nexus_autoscale_parse_rejects_reserved_committee_metadata() {
-        let mut table = base_table();
-        let nexus = nexus_table_mut(&mut table);
-        nexus.insert("enabled".into(), Value::Boolean(true));
-        set_valid_autoscale_defaults(nexus);
-        set_lane_count(nexus, 4);
-        let mut default_lane = Table::new();
-        default_lane.insert("index".into(), Value::Integer(0));
-        default_lane.insert("alias".into(), Value::String("default".to_owned()));
-        let mut metadata = Table::new();
-        metadata.insert(
-            "autoscale.committee_v1".into(),
-            Value::String("forged".to_owned()),
-        );
-        default_lane.insert("metadata".into(), Value::Table(metadata));
-        nexus.insert(
-            "lane_catalog".into(),
-            Value::Array(vec![
-                Value::Table(default_lane),
-                lane_descriptor(3, "governance"),
-            ]),
-        );
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("operators must not forge an elastic-lane committee pin");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "metadata key `autoscale.committee_v1` is reserved for the consensus autoscaler"
-            ),
-            "{report}"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0200, "nexus_autoscale_parse_rejects_reserved_committee_metadata", "user.rs", 203, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "070244662b6b54c5f13a88dab62a55c5a36d9679de2df18d4eae26e331139b53", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_reserved_autoscale_metadata_rejected( "autoscale.committee_v1", "forged", "operators must not forge an elastic-lane committee pin", ); });
 
     struct OnboardingKeyFile(PathBuf);
 
@@ -34268,292 +30456,29 @@ policy_digest_hex = "{policy_digest_hex}"
 
     fn table_with_account_onboarding(key_pair: &KeyPair, key_file: &Path) -> Table {
         let authority = AccountId::new(key_pair.public_key().clone());
-        let mut auto_renew = Table::new();
-        auto_renew.insert("term_years".into(), Value::Integer(2));
-        auto_renew.insert("max_amount".into(), Value::String("25".to_owned()));
-        auto_renew.insert("renew_before_expiry_ms".into(), Value::Integer(86_400_000));
-        auto_renew.insert("retry_backoff_ms".into(), Value::Integer(3_600_000));
-        auto_renew.insert("max_failures".into(), Value::Integer(5));
+        let mut table = table_with(&format!(
+            r#"
+    [torii.account_onboarding]
+    authority = "{authority}"
+    private_key_file = "__KEY_FILE__"
+    lease_term_years = 2
+    additional_permissions = ["CanManagePeers"]
+    fee_sponsor_program_id = "{authority}/retail"
+    credentials = [
+      {{ id = "local-domain", scope = {{ domain = "wonderland.universal" }}, token_hash = "blake3:{}" }},
+      {{ id = "local-dataspace", scope = {{ dataspace = "universal" }}, token_hash = "blake3:{}" }},
+    ]
 
-        let mut account_onboarding = Table::new();
-        account_onboarding.insert("authority".into(), Value::String(authority.to_string()));
-        account_onboarding.insert(
-            "private_key_file".into(),
-            Value::String(key_file.display().to_string()),
-        );
-        account_onboarding.insert("lease_term_years".into(), Value::Integer(2));
-        account_onboarding.insert(
-            "additional_permissions".into(),
-            Value::Array(vec![Value::String("CanManagePeers".to_owned())]),
-        );
-        account_onboarding.insert(
-            "fee_sponsor_program_id".into(),
-            Value::String(format!("{authority}/retail")),
-        );
-        account_onboarding.insert(
-            "credentials".into(),
-            Value::Array(vec![
-                onboarding_credential(
-                    "local-domain",
-                    "domain",
-                    "wonderland.universal",
-                    &format!("blake3:{}", "ab".repeat(32)),
-                ),
-                onboarding_credential(
-                    "local-dataspace",
-                    "dataspace",
-                    "universal",
-                    &format!("blake3:{}", "cd".repeat(32)),
-                ),
-            ]),
-        );
-        account_onboarding.insert("auto_renew".into(), Value::Table(auto_renew));
-
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert(
-                "account_onboarding".into(),
-                Value::Table(account_onboarding),
-            );
-        table
-    }
-
-    #[test]
-    fn account_onboarding_absence_disables_it() {
-        let actual = load_user_root(base_table())
-            .parse()
-            .expect("parse config without onboarding");
-        assert!(actual.torii.account_onboarding.is_none());
-    }
-
-    #[test]
-    fn account_onboarding_parses_structural_credentials_and_native_auto_renew() {
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&key_pair);
-        let actual = load_user_root(table_with_account_onboarding(&key_pair, key_file.path()))
-            .parse()
-            .expect("parse structural account onboarding");
-        let onboarding = actual
-            .torii
-            .account_onboarding
-            .expect("account onboarding configured");
-
-        assert_eq!(
-            onboarding.authority,
-            AccountId::new(key_pair.public_key().clone())
-        );
-        assert_eq!(onboarding.private_key_file, key_file.path());
-        assert_eq!(onboarding.signer, key_pair);
-        assert_eq!(onboarding.lease_term_years.get(), 2);
-        assert_eq!(
-            onboarding.additional_permissions,
-            vec![Name::from_str("CanManagePeers").expect("permission name")]
-        );
-        assert_eq!(onboarding.credentials.len(), 2);
-        assert!(matches!(
-            onboarding.credentials[0].scope,
-            actual::AccountOnboardingCredentialScope::Domain(ref domain)
-                if domain.to_string() == "wonderland.universal"
+    [torii.account_onboarding.auto_renew]
+    term_years = 2
+    max_amount = "25"
+    renew_before_expiry_ms = 86400000
+    retry_backoff_ms = 3600000
+    max_failures = 5
+    "#,
+            "ab".repeat(32),
+            "cd".repeat(32),
         ));
-        assert!(matches!(
-            onboarding.credentials[1].scope,
-            actual::AccountOnboardingCredentialScope::Dataspace(ref dataspace)
-                if dataspace.as_ref() == "universal"
-        ));
-        assert_eq!(onboarding.credentials[0].token_hash, [0xab; 32]);
-        assert_eq!(onboarding.credentials[1].token_hash, [0xcd; 32]);
-        let auto_renew = onboarding.auto_renew.expect("native auto-renew configured");
-        assert_eq!(auto_renew.term_years.get(), 2);
-        assert_eq!(auto_renew.max_amount, Quantity::from(25_u32));
-        assert_eq!(
-            auto_renew.renew_before_expiry,
-            Duration::from_millis(86_400_000)
-        );
-        assert_eq!(auto_renew.retry_backoff, Duration::from_millis(3_600_000));
-        assert_eq!(auto_renew.max_failures.get(), 5);
-    }
-
-    #[test]
-    fn account_onboarding_retains_distinct_credentials_for_the_same_scope() {
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&key_pair);
-        let mut table = table_with_account_onboarding(&key_pair, key_file.path());
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .and_then(|torii| torii.get_mut("account_onboarding"))
-            .and_then(Value::as_table_mut)
-            .and_then(|onboarding| onboarding.get_mut("credentials"))
-            .and_then(Value::as_array_mut)
-            .expect("onboarding credentials")
-            .push(onboarding_credential(
-                "backup-domain",
-                "domain",
-                "wonderland.universal",
-                &format!("blake3:{}", "ef".repeat(32)),
-            ));
-
-        let actual = load_user_root(table)
-            .parse()
-            .expect("same-scope credentials with distinct identities and digests are valid");
-        let credentials = actual
-            .torii
-            .account_onboarding
-            .expect("account onboarding configured")
-            .credentials;
-
-        assert_eq!(credentials.len(), 3);
-        assert_eq!(credentials[0].scope, credentials[2].scope);
-        assert_eq!(credentials[2].token_hash, [0xef; 32]);
-    }
-
-    #[test]
-    fn account_onboarding_rejects_auto_renew_window_as_long_as_term() {
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&key_pair);
-        let mut table = table_with_account_onboarding(&key_pair, key_file.path());
-        let auto_renew = table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .and_then(|torii| torii.get_mut("account_onboarding"))
-            .and_then(Value::as_table_mut)
-            .and_then(|onboarding| onboarding.get_mut("auto_renew"))
-            .and_then(Value::as_table_mut)
-            .expect("account onboarding auto-renew table");
-        auto_renew.insert("term_years".into(), Value::Integer(1));
-        auto_renew.insert(
-            "renew_before_expiry_ms".into(),
-            Value::Integer(
-                i64::try_from(iroha_data_model::alias_setup::ALIAS_LEASE_YEAR_MS)
-                    .expect("lease year fits TOML integer"),
-            ),
-        );
-
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("repeated-charge auto-renew timing must fail config validation");
-        assert!(
-            format!("{error:?}").contains(
-                "auto_renew.renew_before_expiry_ms must be shorter than the 31536000000ms renewal term"
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn account_onboarding_aggregates_independent_validation_failures() {
-        let mut first_scope = Table::new();
-        first_scope.insert("domain".into(), Value::String("HBL.sbp".to_owned()));
-        first_scope.insert("dataspace".into(), Value::String("universal".to_owned()));
-        let mut first = Table::new();
-        first.insert("id".into(), Value::String("duplicate".to_owned()));
-        first.insert("scope".into(), Value::Table(first_scope));
-        first.insert(
-            "token_hash".into(),
-            Value::String("not-a-digest".to_owned()),
-        );
-
-        let digest = format!("blake3:{}", "ab".repeat(32));
-        let mut missing_scope = Table::new();
-        let mut second = Table::new();
-        second.insert("id".into(), Value::String("duplicate".to_owned()));
-        second.insert("scope".into(), Value::Table(missing_scope.clone()));
-        second.insert("token_hash".into(), Value::String(digest.clone()));
-        missing_scope.insert("domain".into(), Value::String("HBL.sbp".to_owned()));
-        let mut third = Table::new();
-        third.insert("id".into(), Value::String("third".to_owned()));
-        third.insert("scope".into(), Value::Table(missing_scope));
-        third.insert("token_hash".into(), Value::String(digest));
-
-        let mut auto_renew = Table::new();
-        auto_renew.insert("term_years".into(), Value::Integer(0));
-        auto_renew.insert("max_amount".into(), Value::String("-1".to_owned()));
-        auto_renew.insert("renew_before_expiry_ms".into(), Value::Integer(0));
-        auto_renew.insert("retry_backoff_ms".into(), Value::Integer(0));
-        auto_renew.insert("max_failures".into(), Value::Integer(0));
-
-        let mut account_onboarding = Table::new();
-        account_onboarding.insert(
-            "authority".into(),
-            Value::String("not-an-account".to_owned()),
-        );
-        account_onboarding.insert(
-            "private_key_file".into(),
-            Value::String("/definitely/missing/onboarding.key".to_owned()),
-        );
-        account_onboarding.insert("lease_term_years".into(), Value::Integer(0));
-        account_onboarding.insert(
-            "additional_permissions".into(),
-            Value::Array(vec![
-                Value::String("CanDoThing".to_owned()),
-                Value::String("CanDoThing".to_owned()),
-                Value::String(String::new()),
-            ]),
-        );
-        account_onboarding.insert(
-            "fee_sponsor_program_id".into(),
-            Value::String("not-a-program".to_owned()),
-        );
-        account_onboarding.insert(
-            "credentials".into(),
-            Value::Array(vec![
-                Value::Table(first),
-                Value::Table(second),
-                Value::Table(third),
-            ]),
-        );
-        account_onboarding.insert("auto_renew".into(), Value::Table(auto_renew));
-
-        let mut table = base_table();
-        table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert(
-                "account_onboarding".into(),
-                Value::Table(account_onboarding),
-            );
-
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("all invalid onboarding fields must be reported");
-        let report = format!("{error:?}");
-        for expected in [
-            "authority must be a canonical domainless AccountId",
-            "failed to read torii.account_onboarding.private_key_file",
-            "lease_term_years must be greater than zero",
-            "credentials[0].scope must not set both",
-            "credentials[0].token_hash must use",
-            "credentials[1].id `duplicate` is duplicated",
-            "credentials[1].scope must set exactly one",
-            "credentials[2].scope.domain must use canonical form",
-            "credentials[2].token_hash reuses another credential digest",
-            "additional_permissions[0] `CanDoThing` is not a supported unscoped default permission",
-            "additional_permissions[1] `CanDoThing` is duplicated",
-            "additional_permissions[2] is not a valid permission name",
-            "fee_sponsor_program_id is invalid",
-            "auto_renew.term_years must be greater than zero",
-            "auto_renew.max_amount must be greater than zero",
-            "auto_renew.renew_before_expiry_ms must be greater than zero",
-            "auto_renew.retry_backoff_ms must be greater than zero",
-            "auto_renew.max_failures must be greater than zero",
-        ] {
-            assert!(
-                report.contains(expected),
-                "missing `{expected}` in {report}"
-            );
-        }
-    }
-
-    #[test]
-    fn account_onboarding_rejects_signer_authority_mismatch() {
-        let signer = checked_onboarding_authority_ed25519_key_fixture();
-        let other_authority = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&signer);
-        let mut table = table_with_account_onboarding(&signer, key_file.path());
         table
             .get_mut("torii")
             .and_then(Value::as_table_mut)
@@ -34561,80 +30486,46 @@ policy_digest_hex = "{policy_digest_hex}"
             .and_then(Value::as_table_mut)
             .expect("account onboarding table")
             .insert(
-                "authority".into(),
-                Value::String(AccountId::new(other_authority.public_key().clone()).to_string()),
+                "private_key_file".into(),
+                Value::String(key_file.display().to_string()),
             );
-
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("mismatched signer must fail closed");
-        assert!(
-            format!("{error:?}").contains("signer does not match authority"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn account_onboarding_requires_at_least_one_credential() {
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&key_pair);
-        let mut table = table_with_account_onboarding(&key_pair, key_file.path());
         table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .and_then(|torii| torii.get_mut("account_onboarding"))
-            .and_then(Value::as_table_mut)
-            .expect("account onboarding table")
-            .insert("credentials".into(), Value::Array(Vec::new()));
-
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("empty credentials must fail closed");
-        assert!(
-            format!("{error:?}").contains("credentials must contain at least one credential"),
-            "{error:?}"
-        );
     }
 
-    #[test]
-    fn account_onboarding_rejects_legacy_and_secret_bearing_fields() {
-        let mut legacy_table = base_table();
-        legacy_table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .expect("torii table")
-            .insert("onboarding".into(), Value::Table(Table::new()));
-        let legacy_error = actual::Root::from_toml_source(TomlSource::inline(legacy_table))
-            .expect_err("legacy onboarding table must be unknown");
-        assert!(format!("{legacy_error:?}").contains("onboarding"));
+    config_user_logical_case!(#[test] sync config_user_case_0201, "account_onboarding_absence_disables_it", "user.rs", 204, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "696cff04fa138b3852b14aa1a035c4de0dbc9d539fc6772d6562ee353a3d4de1", "a598f569c08ace4e20de853ed3696e262af69bd1f90e5f6efbe7a83de952879f", 1 => { let actual = load_user_root(base_table()) .parse() .expect("parse config without onboarding"); assert!(actual.torii.account_onboarding.is_none()); });
 
-        let key_pair = checked_onboarding_authority_ed25519_key_fixture();
-        let key_file = OnboardingKeyFile::new(&key_pair);
-        let mut secret_table = table_with_account_onboarding(&key_pair, key_file.path());
-        let onboarding = secret_table
-            .get_mut("torii")
-            .and_then(Value::as_table_mut)
-            .and_then(|torii| torii.get_mut("account_onboarding"))
-            .and_then(Value::as_table_mut)
-            .expect("account onboarding table");
-        onboarding.insert(
-            "private_key".into(),
-            Value::String("must-not-be-accepted".to_owned()),
-        );
-        onboarding
-            .get_mut("credentials")
-            .and_then(Value::as_array_mut)
-            .and_then(|credentials| credentials.first_mut())
-            .and_then(Value::as_table_mut)
-            .expect("first credential")
-            .insert("token".into(), Value::String("raw-secret".to_owned()));
-        let secret_error = actual::Root::from_toml_source(TomlSource::inline(secret_table))
-            .expect_err("inline private keys and raw tokens must be unknown");
-        let report = format!("{secret_error:?}");
-        assert!(report.contains("private_key"), "{report}");
-        assert!(report.contains("token"), "{report}");
-        assert!(!report.contains("raw-secret"), "secret leaked in {report}");
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0202, "account_onboarding_parses_structural_credentials_and_native_auto_renew", "user.rs", 205, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7077fed142bc6fa24abe2f2ef16c5d7f558ee5ee05f11804fdde3c31d488650c", "6c564794ab7c61dc3edcf267c3ad5ea459f5c2d2d9c8376d1fc4efc5f4b740a7", 15 => { let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&key_pair); let actual = load_user_root(table_with_account_onboarding(&key_pair, key_file.path())) .parse() .expect("parse structural account onboarding"); let onboarding = actual .torii .account_onboarding .expect("account onboarding configured"); assert_eq!( onboarding.authority, AccountId::new(key_pair.public_key().clone()) ); assert_eq!(onboarding.private_key_file, key_file.path()); assert_eq!(onboarding.signer, key_pair); assert_eq!(onboarding.lease_term_years.get(), 2); assert_eq!( onboarding.additional_permissions, vec![Name::from_str("CanManagePeers").expect("permission name")] ); assert_eq!(onboarding.credentials.len(), 2); assert!(matches!( onboarding.credentials[0].scope, actual::AccountOnboardingCredentialScope::Domain(ref domain) if domain.to_string() == "wonderland.universal" )); assert!(matches!( onboarding.credentials[1].scope, actual::AccountOnboardingCredentialScope::Dataspace(ref dataspace) if dataspace.as_ref() == "universal" )); assert_eq!(onboarding.credentials[0].token_hash, [0xab; 32]); assert_eq!(onboarding.credentials[1].token_hash, [0xcd; 32]); let auto_renew = onboarding.auto_renew.expect("native auto-renew configured"); assert_eq!(auto_renew.term_years.get(), 2); assert_eq!(auto_renew.max_amount, Quantity::from(25_u32)); assert_eq!( auto_renew.renew_before_expiry, Duration::from_millis(86_400_000) ); assert_eq!(auto_renew.retry_backoff, Duration::from_millis(3_600_000)); assert_eq!(auto_renew.max_failures.get(), 5); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0203, "account_onboarding_retains_distinct_credentials_for_the_same_scope", "user.rs", 206, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6100f2e7a7cac02c1d29e314b6d06b66c4f4d52c01f6c2def234e1f960e63f87", "db0b1c54c0db3da06124f13c66b56ae7abc159da195c3e6b170e8b0ea0b8b969", 3 => { let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&key_pair); let mut table = table_with_account_onboarding(&key_pair, key_file.path()); table .get_mut("torii") .and_then(Value::as_table_mut) .and_then(|torii| torii.get_mut("account_onboarding")) .and_then(Value::as_table_mut) .and_then(|onboarding| onboarding.get_mut("credentials")) .and_then(Value::as_array_mut) .expect("onboarding credentials") .push(onboarding_credential( "backup-domain", "domain", "wonderland.universal", &format!("blake3:{}", "ef".repeat(32)), )); let actual = load_user_root(table) .parse() .expect("same-scope credentials with distinct identities and digests are valid"); let credentials = actual .torii .account_onboarding .expect("account onboarding configured") .credentials; assert_eq!(credentials.len(), 3); assert_eq!(credentials[0].scope, credentials[2].scope); assert_eq!(credentials[2].token_hash, [0xef; 32]); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0204, "account_onboarding_rejects_auto_renew_window_as_long_as_term", "user.rs", 207, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b1a594b7fc0a5bee24d7d5d25611276cb62707696168d5393c29bc8334f8fe15", "7887bd7a133d24a9a6d30ec1dfe4dcddbd32dcc3931606e8e13a716a00681bd1", 1 => { let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&key_pair); let mut table = table_with_account_onboarding(&key_pair, key_file.path()); let auto_renew = table .get_mut("torii") .and_then(Value::as_table_mut) .and_then(|torii| torii.get_mut("account_onboarding")) .and_then(Value::as_table_mut) .and_then(|onboarding| onboarding.get_mut("auto_renew")) .and_then(Value::as_table_mut) .expect("account onboarding auto-renew table"); auto_renew.insert("term_years".into(), Value::Integer(1)); auto_renew.insert( "renew_before_expiry_ms".into(), Value::Integer( i64::try_from(iroha_data_model::alias_setup::ALIAS_LEASE_YEAR_MS) .expect("lease year fits TOML integer"), ), ); let error = load_user_root(table) .parse() .expect_err("repeated-charge auto-renew timing must fail config validation"); assert!( format!("{error:?}").contains( "auto_renew.renew_before_expiry_ms must be shorter than the 31536000000ms renewal term" ), "{error:?}" ); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0205, "account_onboarding_aggregates_independent_validation_failures", "user.rs", 208, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "744a0c7210d6c35c541b5ccad7666f40e3c4f2cdafed8a0d400a035872d4b8ea", "a33f5a98293f4e55ad8f1952bab8315829d40323210591277b55103678ca7f95", 1 => { let digest = format!("blake3:{}", "ab".repeat(32)); let error = load_user_root(table_with(&format!( r#"
+    [torii.account_onboarding]
+    authority = "not-an-account"
+    private_key_file = "/definitely/missing/onboarding.key"
+    lease_term_years = 0
+    additional_permissions = ["CanDoThing", "CanDoThing", ""]
+    fee_sponsor_program_id = "not-a-program"
+    credentials = [
+      {{ id = "duplicate", scope = {{ domain = "HBL.sbp", dataspace = "universal" }}, token_hash = "not-a-digest" }},
+      {{ id = "duplicate", scope = {{}}, token_hash = "{digest}" }},
+      {{ id = "third", scope = {{ domain = "HBL.sbp" }}, token_hash = "{digest}" }},
+    ]
+
+    [torii.account_onboarding.auto_renew]
+    term_years = 0
+    max_amount = "-1"
+    renew_before_expiry_ms = 0
+    retry_backoff_ms = 0
+    max_failures = 0
+    "# ))) .parse() .expect_err("all invalid onboarding fields must be reported"); let report = format!("{error:?}"); for expected in [ "authority must be a canonical domainless AccountId", "failed to read torii.account_onboarding.private_key_file", "lease_term_years must be greater than zero", "credentials[0].scope must not set both", "credentials[0].token_hash must use", "credentials[1].id `duplicate` is duplicated", "credentials[1].scope must set exactly one", "credentials[2].scope.domain must use canonical form", "credentials[2].token_hash reuses another credential digest", "additional_permissions[0] `CanDoThing` is not a supported unscoped default permission", "additional_permissions[1] `CanDoThing` is duplicated", "additional_permissions[2] is not a valid permission name", "fee_sponsor_program_id is invalid", "auto_renew.term_years must be greater than zero", "auto_renew.max_amount must be greater than zero", "auto_renew.renew_before_expiry_ms must be greater than zero", "auto_renew.retry_backoff_ms must be greater than zero", "auto_renew.max_failures must be greater than zero", ] { assert!( report.contains(expected), "missing `{expected}` in {report}" ); } });
+
+    config_user_logical_case!(#[test] sync config_user_case_0206, "account_onboarding_rejects_signer_authority_mismatch", "user.rs", 209, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2aea7e4f183568956b756bd36327b4f2c9b9f2cccd48fb5438069feb7fa55add", "ce5ab00ec6d7a78c8c91fefc4297d972095e73dd13ce809686c22c0a1a58c147", 1 => { let signer = checked_onboarding_authority_ed25519_key_fixture(); let other_authority = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&signer); let mut table = table_with_account_onboarding(&signer, key_file.path()); table .get_mut("torii") .and_then(Value::as_table_mut) .and_then(|torii| torii.get_mut("account_onboarding")) .and_then(Value::as_table_mut) .expect("account onboarding table") .insert( "authority".into(), Value::String(AccountId::new(other_authority.public_key().clone()).to_string()), ); let error = load_user_root(table) .parse() .expect_err("mismatched signer must fail closed"); assert!( format!("{error:?}").contains("signer does not match authority"), "{error:?}" ); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0207, "account_onboarding_requires_at_least_one_credential", "user.rs", 210, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "19a94a22f9e2829113302bd754b7acba207f5bec76d5434e3c4b4af916c72f74", "d8b100b745396df48e4889e49e24bbc16ecdc607b684f36a4f151901a7c51901", 1 => { let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&key_pair); let mut table = table_with_account_onboarding(&key_pair, key_file.path()); table .get_mut("torii") .and_then(Value::as_table_mut) .and_then(|torii| torii.get_mut("account_onboarding")) .and_then(Value::as_table_mut) .expect("account onboarding table") .insert("credentials".into(), Value::Array(Vec::new())); let error = load_user_root(table) .parse() .expect_err("empty credentials must fail closed"); assert!( format!("{error:?}").contains("credentials must contain at least one credential"), "{error:?}" ); });
+
+    config_user_logical_case!(#[test] sync config_user_case_0208, "account_onboarding_rejects_legacy_and_secret_bearing_fields", "user.rs", 211, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae23748dd37d4c97024ff76187fbfc26819220fbc344891073b3238df8a8fda6", "b0c9982c45b23fcc13e4984631fe3e187467639acae54c8528b0e22ea86c042e", 4 => { let mut legacy_table = base_table(); legacy_table .get_mut("torii") .and_then(Value::as_table_mut) .expect("torii table") .insert("onboarding".into(), Value::Table(Table::new())); let legacy_error = actual::Root::from_toml_source(TomlSource::inline(legacy_table)) .expect_err("legacy onboarding table must be unknown"); assert!(format!("{legacy_error:?}").contains("onboarding")); let key_pair = checked_onboarding_authority_ed25519_key_fixture(); let key_file = OnboardingKeyFile::new(&key_pair); let mut secret_table = table_with_account_onboarding(&key_pair, key_file.path()); let onboarding = secret_table .get_mut("torii") .and_then(Value::as_table_mut) .and_then(|torii| torii.get_mut("account_onboarding")) .and_then(Value::as_table_mut) .expect("account onboarding table"); onboarding.insert( "private_key".into(), Value::String("must-not-be-accepted".to_owned()), ); onboarding .get_mut("credentials") .and_then(Value::as_array_mut) .and_then(|credentials| credentials.first_mut()) .and_then(Value::as_table_mut) .expect("first credential") .insert("token".into(), Value::String("raw-secret".to_owned())); let secret_error = actual::Root::from_toml_source(TomlSource::inline(secret_table)) .expect_err("inline private keys and raw tokens must be unknown"); let report = format!("{secret_error:?}"); assert!(report.contains("private_key"), "{report}"); assert!(report.contains("token"), "{report}"); assert!(!report.contains("raw-secret"), "secret leaked in {report}"); });
 
     #[test]
     fn sorafs_publish_discovery_defaults_empty() {
@@ -34657,98 +30548,11 @@ policy_digest_hex = "{policy_digest_hex}"
         );
     }
 
-    #[test]
-    fn sorafs_publish_discovery_config_parses() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r#"
-[discovery.publish]
-gateway_base_url = "https://taira.sora.org/"
-pin_torii_urls = [
-  "https://taira-validator-1.sora.org/",
-  "https://taira-validator-2.sora.org",
-]
-"#,
-        )
-        .expect("parse sorafs publish discovery");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+    config_user_logical_case!(#[test] sync config_user_case_0209, "sorafs_publish_discovery_config_parses", "user.rs", 213, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8b4fb730a45013bf2fc2b0c959b0983b2d3930db3f17172358deffcb8fb15ff9", "6cbaf34ce3cac145724624456631959a6aa3686a90599d459a1e3e9a5498d3a4", 2 => { let mut table = base_table(); let sorafs: Table = toml::from_str(include_str!( "../../tests/fixtures/user_parameters/sorafs_publish_discovery_config_parses_01.conf" )) .expect("parse sorafs publish discovery"); table.insert("sorafs".into(), Value::Table(sorafs)); let actual = load_root(table); let publish = actual.torii.sorafs_discovery.publish; assert_eq!( publish.gateway_base_url.as_deref(), Some("https://taira.sora.org") ); assert_eq!( publish.pin_torii_urls, vec![ "https://taira-validator-1.sora.org".to_string(), "https://taira-validator-2.sora.org".to_string() ] ); });
 
-        let actual = load_root(table);
-        let publish = actual.torii.sorafs_discovery.publish;
-        assert_eq!(
-            publish.gateway_base_url.as_deref(),
-            Some("https://taira.sora.org")
-        );
-        assert_eq!(
-            publish.pin_torii_urls,
-            vec![
-                "https://taira-validator-1.sora.org".to_string(),
-                "https://taira-validator-2.sora.org".to_string()
-            ]
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0210, "sorafs_gateway_rejects_all_removed_local_denylist_keys", "user.rs", 214, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c13f6463799d4966b78b190e687b82f2eaa362387a3f7a33a3dd24912ea7399b", "5bf9db0b0c85a92776252e335a7a8fbd3ec23cef9e7773dfda320089d99f2440", 1 => { let removed_keys = [ ("path", Value::String("./denylist.json".to_owned())), ( "catalog_path", Value::String("./denylist-catalog.json".to_owned()), ), ( "opt_out_packs", Value::Array(vec![Value::String("regional-pack".to_owned())]), ), ( "extra_packs", Value::Array(vec![Value::String("local-pack".to_owned())]), ), ("jurisdiction", Value::String("ae".to_owned())), ("standard_ttl", Value::String("180d".to_owned())), ("emergency_ttl", Value::String("30d".to_owned())), ("emergency_review_window", Value::String("7d".to_owned())), ("require_governance_reference", Value::Boolean(true)), ]; for (removed_key, removed_value) in removed_keys { let mut table = base_table(); let mut denylist = Table::new(); denylist.insert(removed_key.to_owned(), removed_value); let mut gateway = Table::new(); gateway.insert("denylist".to_owned(), Value::Table(denylist)); let mut sorafs = Table::new(); sorafs.insert("gateway".to_owned(), Value::Table(gateway)); table.insert("sorafs".to_owned(), Value::Table(sorafs)); let error = actual::Root::from_toml_source(TomlSource::inline(table)) .expect_err("removed local gateway denylist key must not parse"); let report = format!("{error:?}"); assert!( report.contains("denylist"), "removed sorafs.gateway.denylist.{removed_key} produced an unrelated error: {report}" ); } });
 
-    #[test]
-    fn sorafs_gateway_rejects_all_removed_local_denylist_keys() {
-        let removed_keys = [
-            ("path", Value::String("./denylist.json".to_owned())),
-            (
-                "catalog_path",
-                Value::String("./denylist-catalog.json".to_owned()),
-            ),
-            (
-                "opt_out_packs",
-                Value::Array(vec![Value::String("regional-pack".to_owned())]),
-            ),
-            (
-                "extra_packs",
-                Value::Array(vec![Value::String("local-pack".to_owned())]),
-            ),
-            ("jurisdiction", Value::String("ae".to_owned())),
-            ("standard_ttl", Value::String("180d".to_owned())),
-            ("emergency_ttl", Value::String("30d".to_owned())),
-            ("emergency_review_window", Value::String("7d".to_owned())),
-            ("require_governance_reference", Value::Boolean(true)),
-        ];
-
-        for (removed_key, removed_value) in removed_keys {
-            let mut table = base_table();
-            let mut denylist = Table::new();
-            denylist.insert(removed_key.to_owned(), removed_value);
-            let mut gateway = Table::new();
-            gateway.insert("denylist".to_owned(), Value::Table(denylist));
-            let mut sorafs = Table::new();
-            sorafs.insert("gateway".to_owned(), Value::Table(gateway));
-            table.insert("sorafs".to_owned(), Value::Table(sorafs));
-
-            let error = actual::Root::from_toml_source(TomlSource::inline(table))
-                .expect_err("removed local gateway denylist key must not parse");
-            let report = format!("{error:?}");
-            assert!(
-                report.contains("denylist"),
-                "removed sorafs.gateway.denylist.{removed_key} produced an unrelated error: {report}"
-            );
-        }
-    }
-
-    #[test]
-    fn sorafs_storage_rejects_removed_local_orderbook_policy() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r#"
-[storage.orderbook]
-min_order_gib = 0
-price_tick = "0"
-"#,
-        )
-        .expect("parse sorafs orderbook policy");
-        table.insert("sorafs".into(), Value::Table(sorafs));
-
-        assert!(
-            std::panic::catch_unwind(|| load_root(table)).is_err(),
-            "removed process-local orderbook policy must not be accepted"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0211, "sorafs_storage_rejects_removed_local_orderbook_policy", "user.rs", 215, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "444704e20e9a0894c5662378097213bd08262b690f0711df0844405929ab07b7", "a1bb2e73ebed6e8830fa2fb7d4ee0a72c446c0e682d4a8b87a6517378d096423", 1 => { let mut table = base_table(); let sorafs: Table = toml::from_str( include_str!("../../tests/fixtures/user_parameters/sorafs_storage_rejects_removed_local_orderbook_policy_01.conf"), ) .expect("parse sorafs orderbook policy"); table.insert("sorafs".into(), Value::Table(sorafs)); assert!( std::panic::catch_unwind(|| load_root(table)).is_err(), "removed process-local orderbook policy must not be accepted" ); });
 
     fn assert_orderbook_workers_eq(
         actual: actual::SorafsOrderbookWorker,
@@ -34771,39 +30575,9 @@ price_tick = "0"
         );
     }
 
-    #[test]
-    fn sorafs_orderbook_worker_defaults_are_operational_only_and_bounded() {
-        use defaults::sorafs::storage::orderbook_worker as worker_defaults;
+    config_user_logical_case!(#[test] sync config_user_case_0212, "sorafs_orderbook_worker_defaults_are_operational_only_and_bounded", "user.rs", 216, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "227b365de94d4cbc3c6c5b644b2c8a66fc4b37506eecebb3b58ff27c42c99137", "a159e75a3e1a01b5b835816e0b3be7095d5e7583bda4a6bc7a65b974a5744965", 9 => { use defaults::sorafs::storage::orderbook_worker as worker_defaults; let worker = load_root(base_table()) .torii .sorafs_storage .orderbook_worker; assert_orderbook_workers_eq(worker, actual::SorafsOrderbookWorker::default()); assert!(!worker.enabled); assert_eq!( worker.scan_interval, Duration::from_millis(worker_defaults::SCAN_INTERVAL_MS.get()) ); assert!(worker.match_batch_limit <= ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1); assert!(worker.maintenance_batch_limit <= ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1); assert!(worker.max_pending <= worker_defaults::MAX_PENDING_LIMIT); assert!(worker.max_completed <= worker_defaults::MAX_COMPLETED_LIMIT); assert!(worker.max_dead_letters <= worker_defaults::MAX_DEAD_LETTERS_LIMIT); assert!(worker.max_attempts <= worker_defaults::MAX_ATTEMPTS_LIMIT); assert!( (worker_defaults::CHECKPOINT_MIN_BYTES..=worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT) .contains(&worker.checkpoint_max_bytes.0) ); });
 
-        let worker = load_root(base_table())
-            .torii
-            .sorafs_storage
-            .orderbook_worker;
-        assert_orderbook_workers_eq(worker, actual::SorafsOrderbookWorker::default());
-        assert!(!worker.enabled);
-        assert_eq!(
-            worker.scan_interval,
-            Duration::from_millis(worker_defaults::SCAN_INTERVAL_MS.get())
-        );
-        assert!(worker.match_batch_limit <= ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1);
-        assert!(worker.maintenance_batch_limit <= ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1);
-        assert!(worker.max_pending <= worker_defaults::MAX_PENDING_LIMIT);
-        assert!(worker.max_completed <= worker_defaults::MAX_COMPLETED_LIMIT);
-        assert!(worker.max_dead_letters <= worker_defaults::MAX_DEAD_LETTERS_LIMIT);
-        assert!(worker.max_attempts <= worker_defaults::MAX_ATTEMPTS_LIMIT);
-        assert!(
-            (worker_defaults::CHECKPOINT_MIN_BYTES..=worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT)
-                .contains(&worker.checkpoint_max_bytes.0)
-        );
-    }
-
-    #[test]
-    fn sorafs_orderbook_worker_accepts_exact_resource_boundaries_without_storage_provider() {
-        use defaults::sorafs::storage::orderbook_worker as worker_defaults;
-
-        let mut table = base_table();
-        let mut source = format!(
-            r"
+    config_user_logical_case!(#[test] sync config_user_case_0213, "sorafs_orderbook_worker_accepts_exact_resource_boundaries_without_storage_provider", "user.rs", 217, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cdb4d3294f0a1465e3d486914a6010866407e1ff9d9bf025b49ea3df07798102", "a9dc7ba6e8b13256c89c9f0e0e74a972ccb98a55220e41858ae156c4bcbb2f19", 1 => { use defaults::sorafs::storage::orderbook_worker as worker_defaults; let mut table = base_table(); let mut source = format!( r"
 [storage]
 enabled = false
 
@@ -34817,97 +30591,9 @@ max_completed = {}
 max_dead_letters = {}
 max_attempts = {}
 checkpoint_max_bytes = {}
-",
-            worker_defaults::SCAN_INTERVAL_MIN_MS,
-            ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1,
-            ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1,
-            worker_defaults::MAX_PENDING_LIMIT,
-            worker_defaults::MAX_COMPLETED_LIMIT,
-            worker_defaults::MAX_DEAD_LETTERS_LIMIT,
-            worker_defaults::MAX_ATTEMPTS_LIMIT,
-            worker_defaults::CHECKPOINT_MIN_BYTES,
-        );
-        source.push_str(&native_signer_binding_toml(
-            "orderbook",
-            "orderbook",
-            "resource-boundary",
-            0x71,
-        ));
-        let sorafs: Table = toml::from_str(&source).expect("parse bounded orderbook worker policy");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+", worker_defaults::SCAN_INTERVAL_MIN_MS, ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1, ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1, worker_defaults::MAX_PENDING_LIMIT, worker_defaults::MAX_COMPLETED_LIMIT, worker_defaults::MAX_DEAD_LETTERS_LIMIT, worker_defaults::MAX_ATTEMPTS_LIMIT, worker_defaults::CHECKPOINT_MIN_BYTES, ); source.push_str(&native_signer_binding_toml( "orderbook", "orderbook", "resource-boundary", 0x71, )); let sorafs: Table = toml::from_str(&source).expect("parse bounded orderbook worker policy"); table.insert("sorafs".into(), Value::Table(sorafs)); let storage = load_root(table).torii.sorafs_storage; assert!(!storage.enabled); assert_orderbook_workers_eq( storage.orderbook_worker, actual::SorafsOrderbookWorker { enabled: true, scan_interval: Duration::from_millis(worker_defaults::SCAN_INTERVAL_MIN_MS), match_batch_limit: ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1, maintenance_batch_limit: ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1, max_pending: worker_defaults::MAX_PENDING_LIMIT, max_completed: worker_defaults::MAX_COMPLETED_LIMIT, max_dead_letters: worker_defaults::MAX_DEAD_LETTERS_LIMIT, max_attempts: worker_defaults::MAX_ATTEMPTS_LIMIT, checkpoint_max_bytes: Bytes(worker_defaults::CHECKPOINT_MIN_BYTES), }, ); });
 
-        let storage = load_root(table).torii.sorafs_storage;
-        assert!(!storage.enabled);
-        assert_orderbook_workers_eq(
-            storage.orderbook_worker,
-            actual::SorafsOrderbookWorker {
-                enabled: true,
-                scan_interval: Duration::from_millis(worker_defaults::SCAN_INTERVAL_MIN_MS),
-                match_batch_limit: ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1,
-                maintenance_batch_limit: ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1,
-                max_pending: worker_defaults::MAX_PENDING_LIMIT,
-                max_completed: worker_defaults::MAX_COMPLETED_LIMIT,
-                max_dead_letters: worker_defaults::MAX_DEAD_LETTERS_LIMIT,
-                max_attempts: worker_defaults::MAX_ATTEMPTS_LIMIT,
-                checkpoint_max_bytes: Bytes(worker_defaults::CHECKPOINT_MIN_BYTES),
-            },
-        );
-    }
-
-    #[test]
-    fn sorafs_orderbook_worker_rejects_zero_and_excessive_resource_bounds() {
-        use defaults::sorafs::storage::orderbook_worker as worker_defaults;
-
-        let invalid_fields = [
-            "scan_interval_ms = 0".to_owned(),
-            format!(
-                "scan_interval_ms = {}",
-                worker_defaults::SCAN_INTERVAL_MIN_MS - 1
-            ),
-            format!(
-                "scan_interval_ms = {}",
-                worker_defaults::SCAN_INTERVAL_MAX_MS + 1
-            ),
-            format!(
-                "match_batch_limit = {}",
-                ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1 + 1
-            ),
-            format!(
-                "maintenance_batch_limit = {}",
-                ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1 + 1
-            ),
-            format!("max_pending = {}", worker_defaults::MAX_PENDING_LIMIT + 1),
-            format!(
-                "max_completed = {}",
-                worker_defaults::MAX_COMPLETED_LIMIT + 1
-            ),
-            format!(
-                "max_dead_letters = {}",
-                worker_defaults::MAX_DEAD_LETTERS_LIMIT + 1
-            ),
-            format!("max_attempts = {}", worker_defaults::MAX_ATTEMPTS_LIMIT + 1),
-            format!(
-                "checkpoint_max_bytes = {}",
-                worker_defaults::CHECKPOINT_MIN_BYTES - 1
-            ),
-            format!(
-                "checkpoint_max_bytes = {}",
-                worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT + 1
-            ),
-        ];
-
-        for invalid_field in invalid_fields {
-            let mut table = base_table();
-            let sorafs: Table =
-                toml::from_str(&format!("[storage.orderbook_worker]\n{invalid_field}\n"))
-                    .expect("parse invalid orderbook worker fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "accepted invalid orderbook worker field: {invalid_field}"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0214, "sorafs_orderbook_worker_rejects_zero_and_excessive_resource_bounds", "user.rs", 218, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "de823f2a7d2d35e416347266045c5b17c6c6974f6563b162e39b4b7e9425576d", "8e7c1e6e9b1657fd66c85ce454f1c8561dc5ab8b131051cfb806fc4cbe9f91d3", 1 => { use defaults::sorafs::storage::orderbook_worker as worker_defaults; let invalid_fields = [ "scan_interval_ms = 0".to_owned(), format!( "scan_interval_ms = {}", worker_defaults::SCAN_INTERVAL_MIN_MS - 1 ), format!( "scan_interval_ms = {}", worker_defaults::SCAN_INTERVAL_MAX_MS + 1 ), format!( "match_batch_limit = {}", ORDERBOOK_MAX_FILLS_PER_EXECUTION_V1 + 1 ), format!( "maintenance_batch_limit = {}", ORDERBOOK_MAX_MAINTENANCE_ITEMS_V1 + 1 ), format!("max_pending = {}", worker_defaults::MAX_PENDING_LIMIT + 1), format!( "max_completed = {}", worker_defaults::MAX_COMPLETED_LIMIT + 1 ), format!( "max_dead_letters = {}", worker_defaults::MAX_DEAD_LETTERS_LIMIT + 1 ), format!("max_attempts = {}", worker_defaults::MAX_ATTEMPTS_LIMIT + 1), format!( "checkpoint_max_bytes = {}", worker_defaults::CHECKPOINT_MIN_BYTES - 1 ), format!( "checkpoint_max_bytes = {}", worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT + 1 ), ]; for invalid_field in invalid_fields { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!("[storage.orderbook_worker]\n{invalid_field}\n")) .expect("parse invalid orderbook worker fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "accepted invalid orderbook worker field: {invalid_field}" ); } });
 
     fn assert_reserve_workers_eq(
         actual: actual::SorafsReserveWorker,
@@ -34926,35 +30612,9 @@ checkpoint_max_bytes = {}
         );
     }
 
-    #[test]
-    fn sorafs_reserve_worker_defaults_are_operational_only_and_bounded() {
-        use defaults::sorafs::storage::reserve_worker as worker_defaults;
+    config_user_logical_case!(#[test] sync config_user_case_0215, "sorafs_reserve_worker_defaults_are_operational_only_and_bounded", "user.rs", 219, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9d9dae9ecc4ddd6d2bab1e5c87169ae2ff3c4f1344bc7098e1860d16455ad98f", "9509911567c5f1381bfdcfc9636fe1984ff2f5fad36713d6d6f3718db72a2503", 8 => { use defaults::sorafs::storage::reserve_worker as worker_defaults; let worker = load_root(base_table()).torii.sorafs_storage.reserve_worker; assert_reserve_workers_eq(worker, actual::SorafsReserveWorker::default()); assert!(!worker.enabled); assert_eq!( worker.scan_interval, Duration::from_millis(worker_defaults::SCAN_INTERVAL_MS.get()) ); assert!(worker.scan_batch_limit <= worker_defaults::SCAN_BATCH_LIMIT_MAX); assert!(worker.max_pending <= worker_defaults::MAX_PENDING_LIMIT); assert!(worker.max_completed <= worker_defaults::MAX_COMPLETED_LIMIT); assert!(worker.max_dead_letters <= worker_defaults::MAX_DEAD_LETTERS_LIMIT); assert!(worker.max_attempts <= worker_defaults::MAX_ATTEMPTS_LIMIT); assert!( (worker_defaults::CHECKPOINT_MIN_BYTES..=worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT) .contains(&worker.checkpoint_max_bytes.0) ); });
 
-        let worker = load_root(base_table()).torii.sorafs_storage.reserve_worker;
-        assert_reserve_workers_eq(worker, actual::SorafsReserveWorker::default());
-        assert!(!worker.enabled);
-        assert_eq!(
-            worker.scan_interval,
-            Duration::from_millis(worker_defaults::SCAN_INTERVAL_MS.get())
-        );
-        assert!(worker.scan_batch_limit <= worker_defaults::SCAN_BATCH_LIMIT_MAX);
-        assert!(worker.max_pending <= worker_defaults::MAX_PENDING_LIMIT);
-        assert!(worker.max_completed <= worker_defaults::MAX_COMPLETED_LIMIT);
-        assert!(worker.max_dead_letters <= worker_defaults::MAX_DEAD_LETTERS_LIMIT);
-        assert!(worker.max_attempts <= worker_defaults::MAX_ATTEMPTS_LIMIT);
-        assert!(
-            (worker_defaults::CHECKPOINT_MIN_BYTES..=worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT)
-                .contains(&worker.checkpoint_max_bytes.0)
-        );
-    }
-
-    #[test]
-    fn sorafs_reserve_worker_accepts_exact_resource_boundaries_without_storage_provider() {
-        use defaults::sorafs::storage::reserve_worker as worker_defaults;
-
-        let mut table = base_table();
-        let mut source = format!(
-            r"
+    config_user_logical_case!(#[test] sync config_user_case_0216, "sorafs_reserve_worker_accepts_exact_resource_boundaries_without_storage_provider", "user.rs", 220, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c0bc1c9030bc1a8f987878346fcab49c6bd6e7ecae257a8155bb5594a6e525aa", "a9dc7ba6e8b13256c89c9f0e0e74a972ccb98a55220e41858ae156c4bcbb2f19", 1 => { use defaults::sorafs::storage::reserve_worker as worker_defaults; let mut table = base_table(); let mut source = format!( r"
 [storage]
 enabled = false
 
@@ -34967,123 +30627,13 @@ max_completed = {}
 max_dead_letters = {}
 max_attempts = {}
 checkpoint_max_bytes = {}
-",
-            worker_defaults::SCAN_INTERVAL_MIN_MS,
-            worker_defaults::SCAN_BATCH_LIMIT_MAX,
-            worker_defaults::MAX_PENDING_LIMIT,
-            worker_defaults::MAX_COMPLETED_LIMIT,
-            worker_defaults::MAX_DEAD_LETTERS_LIMIT,
-            worker_defaults::MAX_ATTEMPTS_LIMIT,
-            worker_defaults::CHECKPOINT_MIN_BYTES,
-        );
-        source.push_str(&native_signer_binding_toml(
-            "reserve",
-            "reserve",
-            "resource-boundary",
-            0x72,
-        ));
-        let sorafs: Table = toml::from_str(&source).expect("parse bounded reserve worker policy");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+", worker_defaults::SCAN_INTERVAL_MIN_MS, worker_defaults::SCAN_BATCH_LIMIT_MAX, worker_defaults::MAX_PENDING_LIMIT, worker_defaults::MAX_COMPLETED_LIMIT, worker_defaults::MAX_DEAD_LETTERS_LIMIT, worker_defaults::MAX_ATTEMPTS_LIMIT, worker_defaults::CHECKPOINT_MIN_BYTES, ); source.push_str(&native_signer_binding_toml( "reserve", "reserve", "resource-boundary", 0x72, )); let sorafs: Table = toml::from_str(&source).expect("parse bounded reserve worker policy"); table.insert("sorafs".into(), Value::Table(sorafs)); let storage = load_root(table).torii.sorafs_storage; assert!(!storage.enabled); assert_reserve_workers_eq( storage.reserve_worker, actual::SorafsReserveWorker { enabled: true, scan_interval: Duration::from_millis(worker_defaults::SCAN_INTERVAL_MIN_MS), scan_batch_limit: worker_defaults::SCAN_BATCH_LIMIT_MAX, max_pending: worker_defaults::MAX_PENDING_LIMIT, max_completed: worker_defaults::MAX_COMPLETED_LIMIT, max_dead_letters: worker_defaults::MAX_DEAD_LETTERS_LIMIT, max_attempts: worker_defaults::MAX_ATTEMPTS_LIMIT, checkpoint_max_bytes: Bytes(worker_defaults::CHECKPOINT_MIN_BYTES), }, ); });
 
-        let storage = load_root(table).torii.sorafs_storage;
-        assert!(!storage.enabled);
-        assert_reserve_workers_eq(
-            storage.reserve_worker,
-            actual::SorafsReserveWorker {
-                enabled: true,
-                scan_interval: Duration::from_millis(worker_defaults::SCAN_INTERVAL_MIN_MS),
-                scan_batch_limit: worker_defaults::SCAN_BATCH_LIMIT_MAX,
-                max_pending: worker_defaults::MAX_PENDING_LIMIT,
-                max_completed: worker_defaults::MAX_COMPLETED_LIMIT,
-                max_dead_letters: worker_defaults::MAX_DEAD_LETTERS_LIMIT,
-                max_attempts: worker_defaults::MAX_ATTEMPTS_LIMIT,
-                checkpoint_max_bytes: Bytes(worker_defaults::CHECKPOINT_MIN_BYTES),
-            },
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0217, "sorafs_reserve_worker_rejects_zero_and_excessive_resource_bounds", "user.rs", 221, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2194fdb56b95d775e8223e9a58586627031100e44fcbd6d2f403e97d3cf82824", "6474370b66a8415b112160324970e18d5621f8aa710f4767c2dfc01238219478", 1 => { use defaults::sorafs::storage::reserve_worker as worker_defaults; let invalid_fields = [ "scan_interval_ms = 0".to_owned(), format!( "scan_interval_ms = {}", worker_defaults::SCAN_INTERVAL_MIN_MS - 1 ), format!( "scan_interval_ms = {}", worker_defaults::SCAN_INTERVAL_MAX_MS + 1 ), "scan_batch_limit = 0".to_owned(), format!( "scan_batch_limit = {}", worker_defaults::SCAN_BATCH_LIMIT_MAX + 1 ), "max_pending = 0".to_owned(), format!("max_pending = {}", worker_defaults::MAX_PENDING_LIMIT + 1), "max_completed = 0".to_owned(), format!( "max_completed = {}", worker_defaults::MAX_COMPLETED_LIMIT + 1 ), "max_dead_letters = 0".to_owned(), format!( "max_dead_letters = {}", worker_defaults::MAX_DEAD_LETTERS_LIMIT + 1 ), "max_attempts = 0".to_owned(), format!("max_attempts = {}", worker_defaults::MAX_ATTEMPTS_LIMIT + 1), format!( "checkpoint_max_bytes = {}", worker_defaults::CHECKPOINT_MIN_BYTES - 1 ), format!( "checkpoint_max_bytes = {}", worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT + 1 ), ]; for invalid_field in invalid_fields { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!("[storage.reserve_worker]\n{invalid_field}\n")) .expect("parse invalid reserve worker fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "accepted invalid reserve worker field: {invalid_field}" ); } });
 
-    #[test]
-    fn sorafs_reserve_worker_rejects_zero_and_excessive_resource_bounds() {
-        use defaults::sorafs::storage::reserve_worker as worker_defaults;
+    config_user_logical_case!(#[test] sync config_user_case_0218, "sorafs_storage_hedging_billing_policy_path_parses", "user.rs", 222, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4c29506e9a691f5a0f54b81877b718d603dfbf5caf24ca04d7c6fce2b904f1ed", "b5956c0d67cefb1436944ee3358460488342362662ae3b7c9e40805ac4a0eabe", 1 => { let mut table = base_table(); let sorafs: Table = toml::from_str( include_str!("../../tests/fixtures/user_parameters/sorafs_storage_hedging_billing_policy_path_parses_01.conf"), ) .expect("parse SoraFS hedging/billing trust-policy path"); table.insert("sorafs".into(), Value::Table(sorafs)); let actual = load_root(table).torii.sorafs_storage; assert_eq!( actual.hedging_feed_trust_policy_path, Some(PathBuf::from("/run/iroha/sorafs-hedging-policy.to")) ); });
 
-        let invalid_fields = [
-            "scan_interval_ms = 0".to_owned(),
-            format!(
-                "scan_interval_ms = {}",
-                worker_defaults::SCAN_INTERVAL_MIN_MS - 1
-            ),
-            format!(
-                "scan_interval_ms = {}",
-                worker_defaults::SCAN_INTERVAL_MAX_MS + 1
-            ),
-            "scan_batch_limit = 0".to_owned(),
-            format!(
-                "scan_batch_limit = {}",
-                worker_defaults::SCAN_BATCH_LIMIT_MAX + 1
-            ),
-            "max_pending = 0".to_owned(),
-            format!("max_pending = {}", worker_defaults::MAX_PENDING_LIMIT + 1),
-            "max_completed = 0".to_owned(),
-            format!(
-                "max_completed = {}",
-                worker_defaults::MAX_COMPLETED_LIMIT + 1
-            ),
-            "max_dead_letters = 0".to_owned(),
-            format!(
-                "max_dead_letters = {}",
-                worker_defaults::MAX_DEAD_LETTERS_LIMIT + 1
-            ),
-            "max_attempts = 0".to_owned(),
-            format!("max_attempts = {}", worker_defaults::MAX_ATTEMPTS_LIMIT + 1),
-            format!(
-                "checkpoint_max_bytes = {}",
-                worker_defaults::CHECKPOINT_MIN_BYTES - 1
-            ),
-            format!(
-                "checkpoint_max_bytes = {}",
-                worker_defaults::CHECKPOINT_MAX_BYTES_LIMIT + 1
-            ),
-        ];
-
-        for invalid_field in invalid_fields {
-            let mut table = base_table();
-            let sorafs: Table =
-                toml::from_str(&format!("[storage.reserve_worker]\n{invalid_field}\n"))
-                    .expect("parse invalid reserve worker fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "accepted invalid reserve worker field: {invalid_field}"
-            );
-        }
-    }
-
-    #[test]
-    fn sorafs_storage_hedging_billing_policy_path_parses() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r#"
-[storage]
-hedging_feed_trust_policy_path = "/run/iroha/sorafs-hedging-policy.to"
-"#,
-        )
-        .expect("parse SoraFS hedging/billing trust-policy path");
-        table.insert("sorafs".into(), Value::Table(sorafs));
-
-        let actual = load_root(table).torii.sorafs_storage;
-        assert_eq!(
-            actual.hedging_feed_trust_policy_path,
-            Some(PathBuf::from("/run/iroha/sorafs-hedging-policy.to"))
-        );
-    }
-
-    #[test]
-    fn sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed() {
-        let mut table = base_table();
-        let native_signer_bindings =
-            native_signer_bindings_toml("moderation", [0x50, 0x51, 0x52, 0x53]);
-        let sorafs: Table = toml::from_str(&format!(
-            r#"
+    config_user_logical_case!(#[test] sync config_user_case_0219, "sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed", "user.rs", 223, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e88fe25740ecac18e7ee8dcc6e2bc211c38d0501164713462cda50924921ebf8", "ed7963d2b11c6835df2f7cad76b7f4312e13b4c708d14b916d7ea2034c3fc14b", 7 => { let mut table = base_table(); let native_signer_bindings = native_signer_bindings_toml("moderation", [0x50, 0x51, 0x52, 0x53]); let sorafs: Table = toml::from_str(&format!( r#"
 [storage]
 enabled = true
 moderation_screening_enabled = true
@@ -35094,83 +30644,29 @@ moderation_quarantine_key_provider_revision = 7
 moderation_quarantine_key_provider_policy_digest_hex = "{}"
 
 {native_signer_bindings}
-"#,
-            "11".repeat(32),
-            "51".repeat(32)
-        ))
-        .expect("parse moderation screening authority config");
-        table.insert("sorafs".into(), Value::Table(sorafs));
-        let storage = load_root(table).torii.sorafs_storage;
-        assert!(storage.moderation_screening_enabled);
-        assert_eq!(
-            storage.moderation_screening_authority_bundle_path,
-            Some(PathBuf::from("/etc/iroha/sorafs-screening-authority.to"))
-        );
-        assert_eq!(
-            storage.moderation_screening_authority_bundle_digest,
-            Some([0x11; 32])
-        );
-        assert_eq!(
-            storage
-                .moderation_quarantine_key_provider
-                .as_ref()
-                .map(|binding| binding.handle.as_str()),
-            Some("kms://moderation/quarantine/primary")
-        );
-        assert_eq!(
-            storage
-                .moderation_quarantine_key_provider
-                .as_ref()
-                .map(|binding| binding.revision),
-            Some(7)
-        );
-        assert_eq!(
-            storage
-                .moderation_quarantine_key_provider
-                .as_ref()
-                .map(|binding| binding.policy_digest),
-            Some([0x51; 32])
-        );
-
-        for invalid_storage in [
-            r"
+"#, "11".repeat(32), "51".repeat(32) )) .expect("parse moderation screening authority config"); table.insert("sorafs".into(), Value::Table(sorafs)); let storage = load_root(table).torii.sorafs_storage; assert!(storage.moderation_screening_enabled); assert_eq!( storage.moderation_screening_authority_bundle_path, Some(PathBuf::from("/etc/iroha/sorafs-screening-authority.to")) ); assert_eq!( storage.moderation_screening_authority_bundle_digest, Some([0x11; 32]) ); assert_eq!( storage .moderation_quarantine_key_provider .as_ref() .map(|binding| binding.handle.as_str()), Some("kms://moderation/quarantine/primary") ); assert_eq!( storage .moderation_quarantine_key_provider .as_ref() .map(|binding| binding.revision), Some(7) ); assert_eq!( storage .moderation_quarantine_key_provider .as_ref() .map(|binding| binding.policy_digest), Some([0x51; 32]) ); for invalid_storage in [ r"
 [storage]
 enabled = true
 moderation_screening_enabled = true
-"
-            .to_owned(),
-            format!(
-                r#"
+" .to_owned(), format!( r#"
 [storage]
 enabled = true
 moderation_screening_enabled = true
 moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
 moderation_screening_authority_bundle_digest_hex = "{}"
-"#,
-                "00".repeat(32)
-            ),
-            format!(
-                r#"
+"#, "00".repeat(32) ), format!( r#"
 [storage]
 enabled = false
 moderation_screening_enabled = true
 moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
 moderation_screening_authority_bundle_digest_hex = "{}"
-"#,
-                "11".repeat(32)
-            ),
-            format!(
-                r#"
+"#, "11".repeat(32) ), format!( r#"
 [storage]
 enabled = true
 moderation_screening_enabled = true
 moderation_screening_authority_bundle_path = "relative/sorafs-screening-authority.to"
 moderation_screening_authority_bundle_digest_hex = "{}"
-"#,
-                "11".repeat(32)
-            ),
-            format!(
-                r#"
+"#, "11".repeat(32) ), format!( r#"
 [storage]
 enabled = true
 moderation_screening_enabled = true
@@ -35179,33 +30675,13 @@ moderation_screening_authority_bundle_digest_hex = "{}"
 moderation_quarantine_key_provider_handle = "kms://moderation/quarantine/test"
 moderation_quarantine_key_provider_revision = 0
 moderation_quarantine_key_provider_policy_digest_hex = "{}"
-"#,
-                "11".repeat(32),
-                "AA".repeat(32)
-            ),
-            r#"
+"#, "11".repeat(32), "AA".repeat(32) ), r#"
 [storage]
 enabled = true
 moderation_quarantine_key_provider_handle = "kms://moderation/quarantine/primary"
-"#
-            .to_owned(),
-        ] {
-            let mut table = base_table();
-            let sorafs: Table =
-                toml::from_str(&invalid_storage).expect("parse invalid screening config fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "invalid screening authority config must fail closed"
-            );
-        }
-    }
+"# .to_owned(), ] { let mut table = base_table(); let sorafs: Table = toml::from_str(&invalid_storage).expect("parse invalid screening config fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "invalid screening authority config must fail closed" ); } });
 
-    #[test]
-    fn sorafs_storage_pdp_policy_parses_governed_bounds() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r"
+    config_user_logical_case!(#[test] sync config_user_case_0220, "sorafs_storage_pdp_policy_parses_governed_bounds", "user.rs", 224, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d66b93fe0ed9550ec74e4dcd90dd598a500c1f4c7255877174a12fd44b71fa6f", "87c1af3b1446fd281ff2f960bda1bceb3ab08f19d71ca6743c8b35dd3ec53d45", 11 => { let mut table = base_table(); let sorafs: Table = toml::from_str( r"
 [storage]
 pdp_sample_window = 37
 pdp_tree_memory_limit_bytes = 8388608
@@ -35220,618 +30696,70 @@ min_response_window_secs = 120
 max_response_window_secs = 480
 max_future_skew_secs = 3
 terminal_retention_secs = 7200
-",
-        )
-        .expect("parse SoraFS PDP policy");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+", ) .expect("parse SoraFS PDP policy"); table.insert("sorafs".into(), Value::Table(sorafs)); let actual = load_root(table); let storage = actual.torii.sorafs_storage; assert_eq!(storage.pdp_sample_window, 37); assert_eq!(storage.pdp_tree_memory_limit_bytes.0, 8_388_608); assert_eq!(storage.pdp_provider.max_pending_records, 31); assert_eq!(storage.pdp_provider.max_terminal_records, 47); assert_eq!(storage.pdp_provider.checkpoint_max_bytes.0, 33_554_432); assert_eq!(storage.pdp_provider.challenge_max_bytes.0, 262_144); assert_eq!(storage.pdp_provider.proof_max_bytes.0, 8_388_608); assert_eq!(storage.pdp_provider.min_response_window_secs, 120); assert_eq!(storage.pdp_provider.max_response_window_secs, 480); assert_eq!(storage.pdp_provider.max_future_skew_secs, 3); assert_eq!(storage.pdp_provider.terminal_retention_secs, 7_200); });
 
-        let actual = load_root(table);
-        let storage = actual.torii.sorafs_storage;
-        assert_eq!(storage.pdp_sample_window, 37);
-        assert_eq!(storage.pdp_tree_memory_limit_bytes.0, 8_388_608);
-        assert_eq!(storage.pdp_provider.max_pending_records, 31);
-        assert_eq!(storage.pdp_provider.max_terminal_records, 47);
-        assert_eq!(storage.pdp_provider.checkpoint_max_bytes.0, 33_554_432);
-        assert_eq!(storage.pdp_provider.challenge_max_bytes.0, 262_144);
-        assert_eq!(storage.pdp_provider.proof_max_bytes.0, 8_388_608);
-        assert_eq!(storage.pdp_provider.min_response_window_secs, 120);
-        assert_eq!(storage.pdp_provider.max_response_window_secs, 480);
-        assert_eq!(storage.pdp_provider.max_future_skew_secs, 3);
-        assert_eq!(storage.pdp_provider.terminal_retention_secs, 7_200);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0221, "sorafs_storage_pdp_policy_rejects_zero_and_over_protocol_window", "user.rs", 225, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "690518f6fad27b26ed1b4de6e56df9fe271620c61145de1d2a7de3e42be1927d", "d50facb26c43dceb30929c7f31e3e6aef0ba4f3d2c0780738c86d6b83d971742", 1 => { for (sample_window, memory_limit, expected) in [ (0, 8_388_608, "pdp_sample_window must be within"), (501, 8_388_608, "pdp_sample_window must be within"), ( 37, 0, "pdp_tree_memory_limit_bytes must be greater than zero", ), ] { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!( "[storage]\npdp_sample_window = {sample_window}\npdp_tree_memory_limit_bytes = {memory_limit}\n" )) .expect("parse invalid SoraFS PDP policy fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("invalid PDP policy must fail config parsing"); let report = format!("{error:?}"); assert!(report.contains(expected), "{report}"); } });
 
-    #[test]
-    fn sorafs_storage_pdp_policy_rejects_zero_and_over_protocol_window() {
-        for (sample_window, memory_limit, expected) in [
-            (0, 8_388_608, "pdp_sample_window must be within"),
-            (501, 8_388_608, "pdp_sample_window must be within"),
-            (
-                37,
-                0,
-                "pdp_tree_memory_limit_bytes must be greater than zero",
-            ),
-        ] {
-            let mut table = base_table();
-            let sorafs: Table = toml::from_str(&format!(
-                "[storage]\npdp_sample_window = {sample_window}\npdp_tree_memory_limit_bytes = {memory_limit}\n"
-            ))
-            .expect("parse invalid SoraFS PDP policy fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
+    config_user_logical_case!(#[test] sync config_user_case_0222, "sorafs_storage_pdp_provider_policy_rejects_adversarial_bounds", "user.rs", 226, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "aac0a422fd68611a36a2c5ddf4036568e33112a678278d9af64b5d976abc3164", "d50facb26c43dceb30929c7f31e3e6aef0ba4f3d2c0780738c86d6b83d971742", 1 => { for (policy, expected) in [ ( "max_pending_records = 0", "record limits must be greater than zero", ), ( "challenge_max_bytes = 524289", "challenge_max_bytes must be within", ), ( "proof_max_bytes = 16777217", "proof_max_bytes must be within", ), ( "checkpoint_max_bytes = 1024", "checkpoint_max_bytes must fit one maximum challenge and proof", ), ( "min_response_window_secs = 601\nmax_response_window_secs = 600", "response and terminal-retention windows are inconsistent", ), ( "max_response_window_secs = 90000", "response and terminal-retention windows are inconsistent", ), ] { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!("[storage.pdp_provider]\n{policy}\n")) .expect("parse invalid SoraFS PDP provider policy fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("invalid PDP provider policy must fail config parsing"); let report = format!("{error:?}"); assert!(report.contains(expected), "{report}"); } });
 
-            let error = load_user_root(table)
-                .parse()
-                .expect_err("invalid PDP policy must fail config parsing");
-            let report = format!("{error:?}");
-            assert!(report.contains(expected), "{report}");
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0223, "sorafs_storage_privacy_aggregate_policy_parses_canonical_query", "user.rs", 227, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7fd79a632902f53592b8b89af8e9e56feaa1ca7aa00ff5cd1d53cfcee57b9fe8", "6847ce59c33ba0bdb6df23d9d601563b17a78f2e0c43bad177d46613dbf67a03", 32 => { let mut table = base_table(); let native_signer_bindings = native_signer_bindings_toml("privacy", [0x60, 0x61, 0x62, 0x63]); let fixture = include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_aggregate_policy_parses_canonical_query_01.conf" ) .strip_suffix('\n') .expect("privacy fixture must retain its pinned trailing newline") .replace("{native_signer_bindings}", &native_signer_bindings); let sorafs: Table = toml::from_str(&fixture).expect("parse sorafs privacy aggregate policy"); table.insert("sorafs".into(), Value::Table(sorafs)); let actual = load_root(table); let storage = actual.torii.sorafs_storage; assert!(storage.enabled); assert_eq!( storage.governance_dag_dir.as_deref(), Some(Path::new("/var/lib/iroha/sorafs/governance")) ); assert_eq!( storage.governance_dag_publisher_peer_id.as_deref(), Some("sorafs-governance-primary") ); assert_eq!( storage.governance_dag_signer_handle.as_deref(), Some("software://sorafs/governance-dag/privacy-primary") ); assert_eq!(storage.governance_dag_signer_revision, Some(17)); assert_eq!( storage.governance_dag_signer_policy_digest, Some([0x71; 32]) ); assert_eq!( storage.governance_dag_publisher_public_key_hex.as_deref(), Some("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") ); let schedule = storage.privacy_aggregates; assert!(schedule.enabled); assert_eq!(schedule.cycle_seconds, 60); assert_eq!(schedule.first_cycle_start_unix, 120); assert_eq!(schedule.publish_delay_seconds, 17); assert_eq!(schedule.aggregate_id_prefix, "sfm4c-governed"); assert_eq!(schedule.query_id, Some([0xB0; 32])); assert_eq!(schedule.population_inventory.len(), 1); assert_eq!(schedule.population_inventory[0].label, "jurisdiction-a"); assert_eq!(schedule.population_inventory[0].digest, [0xA0; 32]); assert_eq!(schedule.metric_schema.len(), 1); assert_eq!(schedule.metric_schema[0].key, "moderation_actions"); assert_eq!(schedule.metric_schema[0].unit, "count"); assert_eq!( schedule.privacy_mode, "differential_privacy_with_suppression" ); assert_eq!(schedule.epsilon_numerator, 4); assert_eq!(schedule.epsilon_denominator, 5); assert_eq!(schedule.per_subject_metric_cap, 2); assert_eq!(schedule.suppression_threshold, 3); assert_eq!(schedule.policy_digest, Some([0xC0; 32])); assert_eq!( schedule.cycle_prf_provider, Some(actual::SorafsTransparencyRuntimeProviderBinding { handle: "threshold-prf:transparency:primary".to_owned(), revision: 7, policy_digest: [0xD1; 32], }) ); assert_eq!( schedule.release_anchor_provider, Some(actual::SorafsTransparencyRuntimeProviderBinding { handle: "governance-dag:transparency:primary".to_owned(), revision: 9, policy_digest: [0xE1; 32], }) ); assert_eq!( schedule.leader_lease_provider, Some(actual::SorafsTransparencyRuntimeProviderBinding { handle: "sealed-cas:transparency:leader-primary".to_owned(), revision: 11, policy_digest: [0xF1; 32], }) ); assert_eq!( schedule.fenced_privacy_publisher, Some(actual::SorafsTransparencyRuntimeProviderBinding { handle: "governance-cas:transparency:privacy-primary".to_owned(), revision: 13, policy_digest: [0x91; 32], }) ); assert_eq!(schedule.composition_budget_epsilon_numerator, 12); assert_eq!(schedule.composition_budget_epsilon_denominator, 1); assert_eq!(schedule.composition_budget_max_publications, 52); });
 
-    #[test]
-    fn sorafs_storage_pdp_provider_policy_rejects_adversarial_bounds() {
-        for (policy, expected) in [
-            (
-                "max_pending_records = 0",
-                "record limits must be greater than zero",
-            ),
-            (
-                "challenge_max_bytes = 524289",
-                "challenge_max_bytes must be within",
-            ),
-            (
-                "proof_max_bytes = 16777217",
-                "proof_max_bytes must be within",
-            ),
-            (
-                "checkpoint_max_bytes = 1024",
-                "checkpoint_max_bytes must fit one maximum challenge and proof",
-            ),
-            (
-                "min_response_window_secs = 601\nmax_response_window_secs = 600",
-                "response and terminal-retention windows are inconsistent",
-            ),
-            (
-                "max_response_window_secs = 90000",
-                "response and terminal-retention windows are inconsistent",
-            ),
-        ] {
-            let mut table = base_table();
-            let sorafs: Table = toml::from_str(&format!("[storage.pdp_provider]\n{policy}\n"))
-                .expect("parse invalid SoraFS PDP provider policy fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-
-            let error = load_user_root(table)
-                .parse()
-                .expect_err("invalid PDP provider policy must fail config parsing");
-            let report = format!("{error:?}");
-            assert!(report.contains(expected), "{report}");
-        }
-    }
-
-    #[test]
-    fn sorafs_storage_privacy_aggregate_policy_parses_canonical_query() {
-        let mut table = base_table();
-        let native_signer_bindings =
-            native_signer_bindings_toml("privacy", [0x60, 0x61, 0x62, 0x63]);
-        let sorafs: Table = toml::from_str(&format!(
-            r#"
-[storage]
-enabled = true
-governance_dag_dir = "/var/lib/iroha/sorafs/governance"
-governance_dag_publisher_peer_id = "sorafs-governance-primary"
-governance_dag_signer_handle = "software://sorafs/governance-dag/privacy-primary"
-governance_dag_signer_revision = 17
-governance_dag_signer_policy_digest_hex = "7171717171717171717171717171717171717171717171717171717171717171"
-governance_dag_publisher_public_key_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-
-[storage.governance_dag_service]
-enabled = false
-checkpoint_store_handle = "sealed://governance-dag/privacy-checkpoint-primary"
-checkpoint_store_revision = 31
-checkpoint_store_policy_digest_hex = "8181818181818181818181818181818181818181818181818181818181818181"
-
-{native_signer_bindings}
-
-[storage.privacy_aggregates]
-enabled = true
-cycle_seconds = 60
-first_cycle_start_unix = 120
-publish_delay_seconds = 17
-aggregate_id_prefix = "sfm4c-governed"
-query_id_hex = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
-privacy_mode = "differential_privacy_with_suppression"
-epsilon_numerator = 4
-epsilon_denominator = 5
-per_subject_metric_cap = 2
-suppression_threshold = 3
-policy_digest_hex = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
-cycle_prf_provider_handle = "threshold-prf:transparency:primary"
-cycle_prf_provider_revision = 7
-cycle_prf_provider_policy_digest_hex = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-leader_lease_provider_handle = "sealed-cas:transparency:leader-primary"
-leader_lease_provider_revision = 11
-leader_lease_provider_policy_digest_hex = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
-fenced_privacy_publisher_handle = "governance-cas:transparency:privacy-primary"
-fenced_privacy_publisher_revision = 13
-fenced_privacy_publisher_policy_digest_hex = "9191919191919191919191919191919191919191919191919191919191919191"
-composition_budget_epsilon_numerator = 12
-composition_budget_epsilon_denominator = 1
-composition_budget_max_publications = 52
-
-[[storage.privacy_aggregates.population_inventory]]
-label = "jurisdiction-a"
-digest_hex = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
-
-[[storage.privacy_aggregates.metric_schema]]
-key = "moderation_actions"
-unit = "count"
-"#
-        ))
-        .expect("parse sorafs privacy aggregate policy");
-        table.insert("sorafs".into(), Value::Table(sorafs));
-
-        let actual = load_root(table);
-        let storage = actual.torii.sorafs_storage;
-        assert!(storage.enabled);
-        assert_eq!(
-            storage.governance_dag_dir.as_deref(),
-            Some(Path::new("/var/lib/iroha/sorafs/governance"))
-        );
-        assert_eq!(
-            storage.governance_dag_publisher_peer_id.as_deref(),
-            Some("sorafs-governance-primary")
-        );
-        assert_eq!(
-            storage.governance_dag_signer_handle.as_deref(),
-            Some("software://sorafs/governance-dag/privacy-primary")
-        );
-        assert_eq!(storage.governance_dag_signer_revision, Some(17));
-        assert_eq!(
-            storage.governance_dag_signer_policy_digest,
-            Some([0x71; 32])
-        );
-        assert_eq!(
-            storage.governance_dag_publisher_public_key_hex.as_deref(),
-            Some("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-        );
-        let schedule = storage.privacy_aggregates;
-        assert!(schedule.enabled);
-        assert_eq!(schedule.cycle_seconds, 60);
-        assert_eq!(schedule.first_cycle_start_unix, 120);
-        assert_eq!(schedule.publish_delay_seconds, 17);
-        assert_eq!(schedule.aggregate_id_prefix, "sfm4c-governed");
-        assert_eq!(schedule.query_id, Some([0xB0; 32]));
-        assert_eq!(schedule.population_inventory.len(), 1);
-        assert_eq!(schedule.population_inventory[0].label, "jurisdiction-a");
-        assert_eq!(schedule.population_inventory[0].digest, [0xA0; 32]);
-        assert_eq!(schedule.metric_schema.len(), 1);
-        assert_eq!(schedule.metric_schema[0].key, "moderation_actions");
-        assert_eq!(schedule.metric_schema[0].unit, "count");
-        assert_eq!(
-            schedule.privacy_mode,
-            "differential_privacy_with_suppression"
-        );
-        assert_eq!(schedule.epsilon_numerator, 4);
-        assert_eq!(schedule.epsilon_denominator, 5);
-        assert_eq!(schedule.per_subject_metric_cap, 2);
-        assert_eq!(schedule.suppression_threshold, 3);
-        assert_eq!(schedule.policy_digest, Some([0xC0; 32]));
-        assert_eq!(
-            schedule.cycle_prf_provider,
-            Some(actual::SorafsTransparencyRuntimeProviderBinding {
-                handle: "threshold-prf:transparency:primary".to_owned(),
-                revision: 7,
-                policy_digest: [0xD1; 32],
-            })
-        );
-        assert_eq!(
-            schedule.release_anchor_provider,
-            Some(actual::SorafsTransparencyRuntimeProviderBinding {
-                handle: "governance-dag:transparency:primary".to_owned(),
-                revision: 9,
-                policy_digest: [0xE1; 32],
-            })
-        );
-        assert_eq!(
-            schedule.leader_lease_provider,
-            Some(actual::SorafsTransparencyRuntimeProviderBinding {
-                handle: "sealed-cas:transparency:leader-primary".to_owned(),
-                revision: 11,
-                policy_digest: [0xF1; 32],
-            })
-        );
-        assert_eq!(
-            schedule.fenced_privacy_publisher,
-            Some(actual::SorafsTransparencyRuntimeProviderBinding {
-                handle: "governance-cas:transparency:privacy-primary".to_owned(),
-                revision: 13,
-                policy_digest: [0x91; 32],
-            })
-        );
-        assert_eq!(schedule.composition_budget_epsilon_numerator, 12);
-        assert_eq!(schedule.composition_budget_epsilon_denominator, 1);
-        assert_eq!(schedule.composition_budget_max_publications, 52);
-    }
-
-    #[test]
-    fn sorafs_storage_enabled_privacy_rejects_missing_governance_dag_dir() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r"
+    config_user_logical_case!(#[test] sync config_user_case_0224, "sorafs_storage_enabled_privacy_rejects_missing_governance_dag_dir", "user.rs", 228, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5ca6511849ead885c22fb88ebe2050e1b66f86c653fb17237057833eed545344", "55f25619f132d9be587c40ee585427eda367d5ae15a1ac5c27f87d6a15dd5511", 1 => { let mut table = base_table(); let sorafs: Table = toml::from_str( r"
 [storage]
 enabled = true
 
 [storage.privacy_aggregates]
 enabled = true
-",
-        )
-        .expect("parse missing privacy Governance DAG fixture");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+", ) .expect("parse missing privacy Governance DAG fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("enabled privacy must reject a missing Governance DAG directory"); let report = format!("{error:?}"); assert!( report.contains( "sorafs.storage.privacy_aggregates.enabled requires an explicit governance_dag_dir" ), "{report}" ); });
 
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("enabled privacy must reject a missing Governance DAG directory");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "sorafs.storage.privacy_aggregates.enabled requires an explicit governance_dag_dir"
-            ),
-            "{report}"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0225, "sorafs_storage_enabled_privacy_rejects_partial_governance_signer_binding", "user.rs", 229, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e1a17b1bb78cb4b28d984ddc35b9a5eb2e63fac4795bc046616f0c219bb9c968", "994495c54939cb090799ab96a077661ee94da50d1a2e7ad79ea639611198feae", 1 => { let mut table = base_table(); let sorafs: Table = toml::from_str( include_str!("../../tests/fixtures/user_parameters/sorafs_storage_enabled_privacy_rejects_partial_governance_signer_binding_01.conf"), ) .expect("parse partial privacy Governance DAG fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("enabled privacy must reject a partial Governance DAG signer binding"); let report = format!("{error:?}"); assert!( report.contains( "sorafs.storage.privacy_aggregates.enabled requires the complete signed Governance DAG publisher binding" ), "{report}" ); });
 
-    #[test]
-    fn sorafs_storage_enabled_privacy_rejects_partial_governance_signer_binding() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
-            r#"
-[storage]
-enabled = true
-governance_dag_dir = "/var/lib/iroha/sorafs/governance"
-governance_dag_publisher_peer_id = "sorafs-governance-primary"
-governance_dag_signer_handle = "software://sorafs/governance-dag/privacy-primary"
+    config_user_logical_case!(#[test] sync config_user_case_0226, "sorafs_storage_privacy_aggregate_policy_rejects_unsafe_config", "user.rs", 230, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "209e3f0ec84a49cb238f7b8d13de7cea9b81f9f9f8bbcc669f05d15534c0103d", "d50facb26c43dceb30929c7f31e3e6aef0ba4f3d2c0780738c86d6b83d971742", 1 => { for (policy, expected) in [ ( "enabled = true", "policy_digest_hex is required when enabled", ), ("cycle_seconds = 0", "cycle_seconds must be positive"), ( "epsilon_numerator = 2\nepsilon_denominator = 4", "epsilon must be a reduced positive rational", ), ( "composition_budget_max_publications = 4097", "composition budget is invalid", ), ( "policy_digest_hex = \"C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0\"", "must be 64 lowercase hex characters", ), ] { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!("[storage.privacy_aggregates]\n{policy}\n")) .expect("parse invalid SoraFS privacy policy fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("invalid privacy aggregate policy must fail config parsing"); let report = format!("{error:?}"); assert!(report.contains(expected), "{report}"); } });
 
-[storage.privacy_aggregates]
-enabled = true
-"#,
-        )
-        .expect("parse partial privacy Governance DAG fixture");
-        table.insert("sorafs".into(), Value::Table(sorafs));
+    config_user_logical_case!(#[test] sync config_user_case_0227, "sorafs_storage_privacy_runtime_provider_bindings_fail_closed", "user.rs", 231, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "40e759a5186ea5749373775f1a4957ad0406f6a4a6683b90172786b14708adf6", "d50facb26c43dceb30929c7f31e3e6aef0ba4f3d2c0780738c86d6b83d971742", 1 => { let cases = [ ( true, "differential_privacy", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_01.conf" ), "cycle_prf_provider handle, revision, and policy digest are required together", ), ( true, "differential_privacy", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_02.conf" ), "cycle_prf_provider_handle must be a canonical non-test production handle", ), ( true, "differential_privacy", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_03.conf" ), "cycle_prf_provider_revision must be nonzero", ), ( true, "differential_privacy", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_04.conf" ), "cycle_prf_provider_policy_digest_hex must be 64 lowercase hex characters", ), ( true, "suppression", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_05.conf" ), "cycle_prf_provider binding fields must be absent when the provider is not required", ), ( false, "differential_privacy", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_06.conf" ), "release_anchor_provider binding fields must be absent when the provider is not required", ), ( true, "suppression", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_07.conf" ), "fenced_privacy_publisher handle, revision, and policy digest are required together", ), ( true, "suppression", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_08.conf" ), "fenced_privacy_publisher_handle must be a canonical non-test production handle", ), ( false, "suppression", include_str!( "../../tests/fixtures/user_parameters/sorafs_storage_privacy_runtime_provider_bindings_fail_closed_09.conf" ), "fenced_privacy_publisher binding fields must be absent when the provider is not required", ), ]; for (enabled, privacy_mode, bindings, expected) in cases { let mut table = base_table(); let sorafs: Table = toml::from_str(&format!( r#"
+    [storage.privacy_aggregates]
+    enabled = {enabled}
+    cycle_seconds = 60
+    first_cycle_start_unix = 120
+    query_id_hex = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+    privacy_mode = "{privacy_mode}"
+    policy_digest_hex = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+    {bindings}
 
-        let error = load_user_root(table)
-            .parse()
-            .expect_err("enabled privacy must reject a partial Governance DAG signer binding");
-        let report = format!("{error:?}");
-        assert!(
-            report.contains(
-                "sorafs.storage.privacy_aggregates.enabled requires the complete signed Governance DAG publisher binding"
-            ),
-            "{report}"
-        );
-    }
+    [[storage.privacy_aggregates.population_inventory]]
+    label = "jurisdiction-a"
+    digest_hex = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
 
-    #[test]
-    fn sorafs_storage_privacy_aggregate_policy_rejects_unsafe_config() {
-        for (policy, expected) in [
-            (
-                "enabled = true",
-                "policy_digest_hex is required when enabled",
-            ),
-            ("cycle_seconds = 0", "cycle_seconds must be positive"),
-            (
-                "epsilon_numerator = 2\nepsilon_denominator = 4",
-                "epsilon must be a reduced positive rational",
-            ),
-            (
-                "composition_budget_max_publications = 4097",
-                "composition budget is invalid",
-            ),
-            (
-                "policy_digest_hex = \"C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0\"",
-                "must be 64 lowercase hex characters",
-            ),
-        ] {
-            let mut table = base_table();
-            let sorafs: Table =
-                toml::from_str(&format!("[storage.privacy_aggregates]\n{policy}\n"))
-                    .expect("parse invalid SoraFS privacy policy fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-
-            let error = load_user_root(table)
-                .parse()
-                .expect_err("invalid privacy aggregate policy must fail config parsing");
-            let report = format!("{error:?}");
-            assert!(report.contains(expected), "{report}");
-        }
-    }
-
-    #[test]
-    fn sorafs_storage_privacy_runtime_provider_bindings_fail_closed() {
-        let cases = [
-            (
-                true,
-                "differential_privacy",
-                r#"
-cycle_prf_provider_handle = "threshold-prf:transparency:primary"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "cycle_prf_provider handle, revision, and policy digest are required together",
-            ),
-            (
-                true,
-                "differential_privacy",
-                r#"
-cycle_prf_provider_handle = "mock:threshold-prf:primary"
-cycle_prf_provider_revision = 7
-cycle_prf_provider_policy_digest_hex = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "cycle_prf_provider_handle must be a canonical non-test production handle",
-            ),
-            (
-                true,
-                "differential_privacy",
-                r#"
-cycle_prf_provider_handle = "threshold-prf:transparency:primary"
-cycle_prf_provider_revision = 0
-cycle_prf_provider_policy_digest_hex = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "cycle_prf_provider_revision must be nonzero",
-            ),
-            (
-                true,
-                "differential_privacy",
-                r#"
-cycle_prf_provider_handle = "threshold-prf:transparency:primary"
-cycle_prf_provider_revision = 7
-cycle_prf_provider_policy_digest_hex = "D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "cycle_prf_provider_policy_digest_hex must be 64 lowercase hex characters",
-            ),
-            (
-                true,
-                "suppression",
-                r#"
-cycle_prf_provider_handle = "threshold-prf:transparency:primary"
-cycle_prf_provider_revision = 7
-cycle_prf_provider_policy_digest_hex = "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "cycle_prf_provider binding fields must be absent when the provider is not required",
-            ),
-            (
-                false,
-                "differential_privacy",
-                r#"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-"#,
-                "release_anchor_provider binding fields must be absent when the provider is not required",
-            ),
-            (
-                true,
-                "suppression",
-                r#"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-leader_lease_provider_handle = "sealed-cas:transparency:leader-primary"
-leader_lease_provider_revision = 11
-leader_lease_provider_policy_digest_hex = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
-fenced_privacy_publisher_handle = "governance-cas:transparency:privacy-primary"
-fenced_privacy_publisher_revision = 13
-"#,
-                "fenced_privacy_publisher handle, revision, and policy digest are required together",
-            ),
-            (
-                true,
-                "suppression",
-                r#"
-release_anchor_provider_handle = "governance-dag:transparency:primary"
-release_anchor_provider_revision = 9
-release_anchor_provider_policy_digest_hex = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
-leader_lease_provider_handle = "sealed-cas:transparency:leader-primary"
-leader_lease_provider_revision = 11
-leader_lease_provider_policy_digest_hex = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
-fenced_privacy_publisher_handle = "governance-cas:transparency:test"
-fenced_privacy_publisher_revision = 13
-fenced_privacy_publisher_policy_digest_hex = "9191919191919191919191919191919191919191919191919191919191919191"
-"#,
-                "fenced_privacy_publisher_handle must be a canonical non-test production handle",
-            ),
-            (
-                false,
-                "suppression",
-                r#"
-fenced_privacy_publisher_handle = "governance-cas:transparency:privacy-primary"
-fenced_privacy_publisher_revision = 13
-fenced_privacy_publisher_policy_digest_hex = "9191919191919191919191919191919191919191919191919191919191919191"
-"#,
-                "fenced_privacy_publisher binding fields must be absent when the provider is not required",
-            ),
-        ];
-
-        for (enabled, privacy_mode, bindings, expected) in cases {
-            let mut table = base_table();
-            let sorafs: Table = toml::from_str(&format!(
-                r#"
-[storage.privacy_aggregates]
-enabled = {enabled}
-cycle_seconds = 60
-first_cycle_start_unix = 120
-query_id_hex = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
-privacy_mode = "{privacy_mode}"
-policy_digest_hex = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
-{bindings}
-
-[[storage.privacy_aggregates.population_inventory]]
-label = "jurisdiction-a"
-digest_hex = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
-
-[[storage.privacy_aggregates.metric_schema]]
-key = "moderation_actions"
-unit = "count"
-"#
-            ))
-            .expect("parse invalid transparency provider binding fixture");
-            table.insert("sorafs".into(), Value::Table(sorafs));
-
-            let error = load_user_root(table)
-                .parse()
-                .expect_err("invalid transparency provider binding must fail config parsing");
-            let report = format!("{error:?}");
-            assert!(report.contains(expected), "{report}");
-        }
-    }
+    [[storage.privacy_aggregates.metric_schema]]
+    key = "moderation_actions"
+    unit = "count"
+    "# )) .expect("parse invalid transparency provider binding fixture"); table.insert("sorafs".into(), Value::Table(sorafs)); let error = load_user_root(table) .parse() .expect_err("invalid transparency provider binding must fail config parsing"); let report = format!("{error:?}"); assert!(report.contains(expected), "{report}"); } });
 
     #[test]
     fn sorafs_storage_evidence_viewer_audit_schedule_parses_and_clamps_cycle() {
-        let mut table = base_table();
-        let sorafs: Table = toml::from_str(
+        let actual = load_root(table_with(
             r"
-[storage.evidence_viewer_audits]
-enabled = true
-cycle_seconds = 0
-publish_delay_seconds = 17
-",
-        )
-        .expect("parse sorafs evidence viewer audit schedule");
-        table.insert("sorafs".into(), Value::Table(sorafs));
-
-        let actual = load_root(table);
+    [sorafs.storage.evidence_viewer_audits]
+    enabled = true
+    cycle_seconds = 0
+    publish_delay_seconds = 17
+    ",
+        ));
         let schedule = actual.torii.sorafs_storage.evidence_viewer_audits;
         assert!(schedule.enabled);
         assert_eq!(schedule.cycle_seconds, 1);
         assert_eq!(schedule.publish_delay_seconds, 17);
     }
 
-    #[test]
-    fn network_parse_clamps_zero_periods() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("block_gossip_period_ms".into(), Value::Integer(0));
-        network.insert("block_gossip_max_period_ms".into(), Value::Integer(0));
-        network.insert("peer_gossip_period_ms".into(), Value::Integer(0));
-        network.insert("peer_gossip_max_period_ms".into(), Value::Integer(0));
-        network.insert("transaction_gossip_period_ms".into(), Value::Integer(0));
-        network.insert(
-            "transaction_gossip_public_target_reshuffle_ms".into(),
-            Value::Integer(0),
-        );
-        network.insert(
-            "transaction_gossip_restricted_target_reshuffle_ms".into(),
-            Value::Integer(0),
-        );
-        network.insert("idle_timeout_ms".into(), Value::Integer(0));
-        network.insert("reply_writer_flush_timeout_ms".into(), Value::Integer(0));
-        let actual = load_root(table);
-        let min = StdDuration::from_millis(100);
-        assert_eq!(actual.block_sync.gossip_period, min);
-        assert_eq!(actual.block_sync.gossip_max_period, min);
-        assert_eq!(actual.transaction_gossiper.gossip_period, min);
-        assert_eq!(
-            actual
-                .transaction_gossiper
-                .dataspace
-                .public_target_reshuffle,
-            min
-        );
-        assert_eq!(
-            actual
-                .transaction_gossiper
-                .dataspace
-                .restricted_target_reshuffle,
-            min
-        );
-        assert_eq!(actual.network.peer_gossip_period, min);
-        assert_eq!(actual.network.peer_gossip_max_period, min);
-        assert_eq!(actual.network.idle_timeout, min);
-        assert_eq!(actual.network.reply_writer_flush_timeout, min);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0228, "network_parse_clamps_zero_periods", "user.rs", 233, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0cf1526ae7c2cd357d9b1a2fe2d8703027707abfc7482c5a974f551e559644c6", "b7cd7aef1d5fc09efa6d4ff50537d0d2da22c7751735fe15b539e40ec890348b", 1 => { let actual = load_root(table_with(include_str!( "../../tests/fixtures/user_parameters/network_parse_clamps_zero_periods_01.conf" ))); let min = StdDuration::from_millis(100); assert_eq!( [ actual.block_sync.gossip_period, actual.block_sync.gossip_max_period, actual.transaction_gossiper.gossip_period, actual .transaction_gossiper .dataspace .public_target_reshuffle, actual .transaction_gossiper .dataspace .restricted_target_reshuffle, actual.network.peer_gossip_period, actual.network.peer_gossip_max_period, actual.network.idle_timeout, actual.network.reply_writer_flush_timeout, ], [min; 9], "every zero network period must clamp to the shared minimum" ); });
 
-    #[test]
-    fn network_reply_writer_flush_timeout_defaults_and_parses() {
-        let default = load_root(base_table());
-        assert_eq!(
-            default.network.reply_writer_flush_timeout,
-            defaults::network::REPLY_WRITER_FLUSH_TIMEOUT
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0229, "network_reply_writer_flush_timeout_defaults_and_parses", "user.rs", 234, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f628dffabdde55e24f670a4b7984d26fba5f3f47ec1a3b3848eb70f92689a345", "2f25a1ffbde1add7d25015ddeaa43dcc8aed7190e93c150869c17a2528d81fc5", 3 => { assert_eq!( load_root(base_table()).network.reply_writer_flush_timeout, defaults::network::REPLY_WRITER_FLUSH_TIMEOUT ); assert_eq!( load_root(table_with( "[network]\nreply_writer_flush_timeout_ms = 1234" )) .network .reply_writer_flush_timeout, StdDuration::from_millis(1_234) ); assert_eq!( load_root(table_with(&format!( "[network]\nreply_writer_flush_timeout_ms = {}", i64::MAX ))) .network .reply_writer_flush_timeout, StdDuration::from_millis( u64::try_from(i64::MAX).expect("positive i64 maximum fits u64"), ), "the largest TOML integer timeout must not overflow deadline construction" ); });
 
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert(
-            "reply_writer_flush_timeout_ms".into(),
-            Value::Integer(1_234),
-        );
-        let configured = load_root(table);
-        assert_eq!(
-            configured.network.reply_writer_flush_timeout,
-            StdDuration::from_millis(1_234)
-        );
-
-        let mut table = base_table();
-        table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table")
-            .insert(
-                "reply_writer_flush_timeout_ms".into(),
-                Value::Integer(i64::MAX),
-            );
-        let configured = load_root(table);
-        assert_eq!(
-            configured.network.reply_writer_flush_timeout,
-            StdDuration::from_millis(
-                u64::try_from(i64::MAX).expect("positive i64 maximum fits u64"),
-            ),
-            "the largest TOML integer timeout must not overflow deadline construction"
-        );
-    }
-
-    #[test]
-    fn network_defaults_apply_transaction_gossip_target_caps() {
-        let actual = load_root(base_table());
-        assert_eq!(
-            actual.transaction_gossiper.dataspace.public_target_cap,
-            defaults::network::TX_GOSSIP_PUBLIC_TARGET_CAP
-        );
-        assert_eq!(
-            actual.transaction_gossiper.dataspace.restricted_target_cap,
-            defaults::network::TX_GOSSIP_RESTRICTED_TARGET_CAP
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0230, "network_defaults_apply_transaction_gossip_target_caps", "user.rs", 235, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bbd3892cbb0aa2ee828a6dbb0daba360950ded40ccb694e623683c1ebfc9950a", "69a463daf691eccdc397f8af85a94ca750eb42a4d0924a955c84ee4078174ba9", 2 => { let actual = load_root(base_table()); assert_eq!( actual.transaction_gossiper.dataspace.public_target_cap, defaults::network::TX_GOSSIP_PUBLIC_TARGET_CAP ); assert_eq!( actual.transaction_gossiper.dataspace.restricted_target_cap, defaults::network::TX_GOSSIP_RESTRICTED_TARGET_CAP ); });
 
     #[test]
     fn sumeragi_v2_exact_output_geometry_accepts_network_source_boundary() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("max_total_connections".into(), Value::Integer(131));
-
-        let actual = load_root(table);
+        let actual = load_root(table_with("[network]\nmax_total_connections = 131"));
         assert_eq!(
             actual
                 .network
@@ -35843,25 +30771,9 @@ publish_delay_seconds = 17
 
     #[test]
     fn sumeragi_v2_exact_output_geometry_accepts_equal_capacity_boundary() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("max_total_connections".into(), Value::Integer(132));
-        let sumeragi = table
-            .entry("sumeragi")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi table");
-        let queues = sumeragi
-            .entry("queues")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi.queues table");
-        queues.insert("bodies".into(), Value::Integer(132));
-
-        let actual = load_root(table);
+        let actual = load_root(table_with(
+            "[network]\nmax_total_connections = 132\n[sumeragi.queues]\nbodies = 132",
+        ));
         let shared_capacity = actual::sumeragi_v2_exact_output_shared_ownership_capacity(
             (actual.sumeragi.queues.commands.get()
                 / defaults::sumeragi::V2_RUNTIME_COMPLETION_RESERVE_DIVISOR)
@@ -35882,784 +30794,96 @@ publish_delay_seconds = 17
 
     #[test]
     fn sumeragi_v2_exact_output_geometry_rejects_unreservable_network_sources() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("max_total_connections".into(), Value::Integer(132));
-        let sumeragi = table
-            .entry("sumeragi")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi table");
-        let queues = sumeragi
-            .entry("queues")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi.queues table");
-        queues.insert("bodies".into(), Value::Integer(130));
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("one maximum reply-source fanout must fit exact output");
+        let error = actual::Root::from_toml_source(TomlSource::inline(table_with(
+            "[network]\nmax_total_connections = 132\n[sumeragi.queues]\nbodies = 130",
+        )))
+        .expect_err("one maximum reply-source fanout must fit exact output");
         let report = format!("{error:?}");
         assert!(
-            report.contains(
-                "Sumeragi v2 outbound shared ownership capacity 394 is below one maximum fanout 396; configured network reply-source capacity is 132"
-            ),
-            "{report}",
-        );
+                report.contains(
+                    "Sumeragi v2 outbound shared ownership capacity 394 is below one maximum fanout 396; configured network reply-source capacity is 132"
+                ),
+                "{report}",
+            );
     }
 
     #[test]
     fn sumeragi_authenticated_non_validator_sources_must_fit_network_geometry() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("max_total_connections".into(), Value::Integer(1));
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect_err("two independent authenticated sources cannot fit one connection");
+        let error = actual::Root::from_toml_source(TomlSource::inline(table_with(
+            "[network]\nmax_total_connections = 1",
+        )))
+        .expect_err("two independent authenticated sources cannot fit one connection");
         let report = format!("{error:?}");
         assert!(
-            report.contains(
-                "sumeragi.queues.authenticated_non_validator_sources (2) exceeds configured network authenticated-source capacity 1"
-            ),
-            "{report}",
-        );
+                report.contains(
+                    "sumeragi.queues.authenticated_non_validator_sources (2) exceeds configured network authenticated-source capacity 1"
+                ),
+                "{report}",
+            );
     }
 
     #[test]
     fn sumeragi_authenticated_non_validator_sources_use_effective_lane_profile_geometry() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("lane_profile".into(), Value::String("home".into()));
-        network.remove("max_total_connections");
-
-        let sumeragi = table
-            .entry("sumeragi")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi table");
-        let queues = sumeragi
-            .entry("queues")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("sumeragi queues table");
-        queues.insert(
-            "authenticated_non_validator_sources".into(),
-            Value::Integer(33),
-        );
-        queues.insert("bodies".into(), Value::Integer(72));
-        queues.insert("body_bytes".into(), Value::Integer(35 * 33 * 1024 * 1024));
-
-        let error = actual::Root::from_toml_source(TomlSource::inline(table))
+        let error = actual::Root::from_toml_source(TomlSource::inline(table_with(
+                include_str!("../../tests/fixtures/user_parameters/sumeragi_authenticated_non_validator_sources_use_effective_lane_profile_geometry_01.conf"),
+            )))
             .expect_err("home profile admits at most 32 independent authenticated sources");
         let report = format!("{error:?}");
         assert!(
-            report.contains(
-                "sumeragi.queues.authenticated_non_validator_sources (33) exceeds configured network authenticated-source capacity 32"
-            ),
-            "{report}",
-        );
+                report.contains(
+                    "sumeragi.queues.authenticated_non_validator_sources (33) exceeds configured network authenticated-source capacity 32"
+                ),
+                "{report}",
+            );
     }
 
-    #[test]
-    fn network_defaults_apply_transaction_gossip_resend_ticks() {
-        let actual = load_root(base_table());
-        assert_eq!(
-            actual.transaction_gossiper.gossip_resend_ticks,
-            defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0231, "network_defaults_apply_transaction_gossip_resend_ticks", "user.rs", 241, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "836e222084ab944513f9634152880f2cb4d74d5db283e3587cb8f0c7ba8d4ba8", "fd74b74a26fb7e219570f5fb65d301732fc3a2a6556343a3e97706fa299787ad", 1 => { let actual = load_root(base_table()); assert_eq!( actual.transaction_gossiper.gossip_resend_ticks, defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS ); });
 
-    #[test]
-    fn network_accepts_canonical_transaction_gossip_size_boundary() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert(
-            "transaction_gossip_size".into(),
-            Value::Integer(i64::from(
-                defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get(),
-            )),
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0232, "network_accepts_canonical_transaction_gossip_size_boundary", "user.rs", 242, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b774e2232493ada56881b8821fc688affe0f112c18ffc5dc1d549c372829b571", "1bf1073936b169622d4f8d5b493d50d530b3f60e6404eb670483f08061a0948e", 1 => { let actual = load_root(table_with(&format!( "[network]\ntransaction_gossip_size = {}", defaults::network::TRANSACTION_GOSSIP_MAX_SIZE ))); assert_eq!( actual.transaction_gossiper.gossip_size, defaults::network::TRANSACTION_GOSSIP_MAX_SIZE ); });
 
-        let actual = load_root(table);
+    config_user_logical_case!(#[test] #[should_panic( expected = "network.transaction_gossip_size must not exceed the canonical per-message maximum" )] sync config_user_case_0233, "network_rejects_transaction_gossip_size_above_canonical_limit", "user.rs", 243, "9af4fba271e7d8f3c579de60956bc7ab301c5fd4a45d1c11110eaaba7b4f3225", "afdb97e30cf8e506ee4d9ba415f6fd9b0edf567540d8f1ea37a23e4e379af042", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _ = load_root(table_with(&format!( "[network]\ntransaction_gossip_size = {}", defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() + 1 ))); });
 
-        assert_eq!(
-            actual.transaction_gossiper.gossip_size,
-            defaults::network::TRANSACTION_GOSSIP_MAX_SIZE
-        );
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "network.transaction_gossip_size must not exceed the canonical per-message maximum"
-    )]
-    fn network_rejects_transaction_gossip_size_above_canonical_limit() {
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert(
-            "transaction_gossip_size".into(),
-            Value::Integer(i64::from(
-                defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() + 1,
-            )),
-        );
-
-        let _ = load_root(table);
-    }
-
-    #[test]
-    fn network_deferred_send_byte_caps_default_and_clamp_zero() {
-        let actual = load_root(base_table());
-        assert_eq!(
-            actual.network.deferred_send_max_bytes_per_peer,
-            defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER
-        );
-        assert_eq!(
-            actual.network.deferred_send_max_bytes_total,
-            defaults::network::DEFERRED_SEND_MAX_BYTES_TOTAL
-        );
-
-        let mut table = base_table();
-        let network = table
-            .get_mut("network")
-            .and_then(Value::as_table_mut)
-            .expect("network table");
-        network.insert("deferred_send_max_bytes_per_peer".into(), Value::Integer(0));
-        network.insert("deferred_send_max_bytes_total".into(), Value::Integer(0));
-        let actual = load_root(table);
-        assert_eq!(actual.network.deferred_send_max_bytes_per_peer, 1);
-        assert_eq!(actual.network.deferred_send_max_bytes_total, 1);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0234, "network_deferred_send_byte_caps_default_and_clamp_zero", "user.rs", 244, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "49ee45ecca7b9223936cfdb3d21016aaf72504c3153eb4a65bb5db8373ad6e45", "ecde18ac95e70c84b9a05a21c1c60a145110b6918c4d5958cd5e3a8c7a510f3c", 4 => { let actual = load_root(base_table()); assert_eq!( actual.network.deferred_send_max_bytes_per_peer, defaults::network::DEFERRED_SEND_MAX_BYTES_PER_PEER ); assert_eq!( actual.network.deferred_send_max_bytes_total, defaults::network::DEFERRED_SEND_MAX_BYTES_TOTAL ); let actual = load_root(table_with( "[network]\ndeferred_send_max_bytes_per_peer = 0\ndeferred_send_max_bytes_total = 0", )); assert_eq!(actual.network.deferred_send_max_bytes_per_peer, 1); assert_eq!(actual.network.deferred_send_max_bytes_total, 1); });
 
     include!("user/kura_and_snapshot_tests.rs");
 
-    #[test]
-    fn snapshot_resource_policy_rejects_incoherent_budgets() {
-        let invalid_resources = [
-            (
-                "max_decode_depth",
-                i64::try_from(norito::json::MAX_JSON_VALUE_NESTING_DEPTH + 1)
-                    .expect("Norito depth limit fits i64"),
-            ),
-            ("max_string_bytes", 65),
-            ("max_blob_bytes", 129),
-            ("max_transient_bytes", 63),
-        ];
+    config_user_logical_case!(#[test] sync config_user_case_0235, "snapshot_resource_policy_rejects_incoherent_budgets", "user.rs", 245, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b427a39bfe7d5dcb3c68b84f5911d96c35b8e9a10e7cf55a6535b37ac906b24", "61581428921488ba058a0c5649526b8ccb29f18ff4c010dc5f32722224567f45", 1 => { let invalid_resources = [ ( "max_decode_depth", i64::try_from(norito::json::MAX_JSON_VALUE_NESTING_DEPTH + 1) .expect("Norito depth limit fits i64"), ), ("max_string_bytes", 65), ("max_blob_bytes", 129), ("max_transient_bytes", 63), ]; for (field, value) in invalid_resources { let mut table = base_table(); let snapshot = table .entry("snapshot") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("snapshot table"); snapshot.insert("max_payload_bytes".into(), Value::Integer(128)); let mut resources = Table::new(); resources.insert("max_decode_depth".into(), Value::Integer(64)); resources.insert("max_decode_items".into(), Value::Integer(1_024)); resources.insert("max_string_bytes".into(), Value::Integer(32)); resources.insert("max_blob_bytes".into(), Value::Integer(64)); resources.insert("max_transient_bytes".into(), Value::Integer(128)); resources.insert(field.into(), Value::Integer(value)); snapshot.insert("resources".into(), Value::Table(resources)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "incoherent snapshot resource field {field} must fail configuration parsing" ); } });
 
-        for (field, value) in invalid_resources {
-            let mut table = base_table();
-            let snapshot = table
-                .entry("snapshot")
-                .or_insert_with(|| Value::Table(Table::new()))
-                .as_table_mut()
-                .expect("snapshot table");
-            snapshot.insert("max_payload_bytes".into(), Value::Integer(128));
-            let mut resources = Table::new();
-            resources.insert("max_decode_depth".into(), Value::Integer(64));
-            resources.insert("max_decode_items".into(), Value::Integer(1_024));
-            resources.insert("max_string_bytes".into(), Value::Integer(32));
-            resources.insert("max_blob_bytes".into(), Value::Integer(64));
-            resources.insert("max_transient_bytes".into(), Value::Integer(128));
-            resources.insert(field.into(), Value::Integer(value));
-            snapshot.insert("resources".into(), Value::Table(resources));
+    config_user_logical_case!(#[test] sync config_user_case_0236, "retired_peer_genesis_bootstrap_config_is_rejected", "user.rs", 246, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "97f4593f042258b92f38591ca731253edc9d13feeb9ec08df4c68fc3fd150b03", "e62ed03ea23c4c770f219a3cbd8512fa11f742489e2613e7a8db248a490b4f98", 1 => { for (field, value) in [ ("bootstrap_allowlist", Value::Array(Vec::new())), ("bootstrap_max_bytes", Value::Integer(1)), ("bootstrap_response_throttle_ms", Value::Integer(1)), ("bootstrap_request_timeout_ms", Value::Integer(1)), ("bootstrap_retry_interval_ms", Value::Integer(1)), ("bootstrap_max_attempts", Value::Integer(1)), ("bootstrap_enabled", Value::Boolean(true)), ] { let mut table = base_table(); let genesis = table .entry("genesis") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("genesis table"); genesis.insert(field.into(), value); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "retired genesis.{field} must not be accepted" ); } });
 
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "incoherent snapshot resource field {field} must fail configuration parsing"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0237, "genesis_expected_hash_is_required_during_configuration_normalization", "user.rs", 247, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c7d5c5ea410246b0c8b84fbe6c1110503d3fd0828895789f91f55f295cd1009e", "39df5f9448428186230fc3a284af81a9f34464ac08dfde2d721f38373f640573", 1 => { let mut table = base_table(); table .get_mut("genesis") .and_then(Value::as_table_mut) .expect("genesis table") .remove("expected_hash"); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "a signed artifact must not be allowed to select its own startup trust root" ); });
 
-    #[test]
-    fn retired_peer_genesis_bootstrap_config_is_rejected() {
-        for (field, value) in [
-            ("bootstrap_allowlist", Value::Array(Vec::new())),
-            ("bootstrap_max_bytes", Value::Integer(1)),
-            ("bootstrap_response_throttle_ms", Value::Integer(1)),
-            ("bootstrap_request_timeout_ms", Value::Integer(1)),
-            ("bootstrap_retry_interval_ms", Value::Integer(1)),
-            ("bootstrap_max_attempts", Value::Integer(1)),
-            ("bootstrap_enabled", Value::Boolean(true)),
-        ] {
-            let mut table = base_table();
-            let genesis = table
-                .entry("genesis")
-                .or_insert_with(|| Value::Table(Table::new()))
-                .as_table_mut()
-                .expect("genesis table");
-            genesis.insert(field.into(), value);
+    config_user_logical_case!(#[test] sync config_user_case_0238, "genesis_expected_hash_file_supplies_the_exact_trust_root", "user.rs", 248, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b6b4134847e88095b0e51e1b003dcc5d9ba6e48ffed3018464bd007c9bf69c51", "bcf7644c7ee043f395a6c3c9f59c386ec12b2df6445125975a64d39e98cbc39b", 1 => { let expected_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new( b"configuration file backed genesis identity", )); let identity_dir = TestDir::create("genesis-identity"); let identity_path = identity_dir.path().join("expected_hash"); fs::write(&identity_path, format!("{expected_hash}\n")).expect("write identity"); let mut table = base_table(); let genesis = table .get_mut("genesis") .and_then(Value::as_table_mut) .expect("genesis table"); genesis.remove("expected_hash"); genesis.insert( "expected_hash_file".into(), Value::String(identity_path.display().to_string()), ); let root = actual::Root::from_toml_source(TomlSource::inline(table)) .expect("canonical identity file must be accepted"); assert_eq!(root.genesis.expected_hash, expected_hash); });
 
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "retired genesis.{field} must not be accepted"
-            );
-        }
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0239, "genesis_rejects_ambiguous_inline_and_file_trust_roots", "user.rs", 249, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1cd379f9f7de927cdd59f8a243bfaf2742c5a3bee17ace9549eea9c92a87f88f", "51675cfa52f1c53582dfb3239703febb83734e47698f4ed1c09716b6b04f1b72", 1 => { let identity_dir = TestDir::create("ambiguous-genesis-identity"); let identity_path = identity_dir.path().join("expected_hash"); fs::write( &identity_path, "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E\n", ) .expect("write identity"); let mut table = base_table(); table .get_mut("genesis") .and_then(Value::as_table_mut) .expect("genesis table") .insert( "expected_hash_file".into(), Value::String(identity_path.display().to_string()), ); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "two trust-root sources must fail closed" ); });
 
-    #[test]
-    fn genesis_expected_hash_is_required_during_configuration_normalization() {
-        let mut table = base_table();
-        table
-            .get_mut("genesis")
-            .and_then(Value::as_table_mut)
-            .expect("genesis table")
-            .remove("expected_hash");
+    config_user_logical_case!(#[test] sync config_user_case_0240, "storage_legacy_budget_name_is_rejected", "user.rs", 250, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "11c407dee4a64b462009743d3d185b231a684637382929afef206c32c6563e7a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_overlay_rejected( "[nexus.storage]\nmax_disk_usage_bytes = 1000", "the pre-release max_disk_usage_bytes alias must not be silently accepted", ); });
 
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "a signed artifact must not be allowed to select its own startup trust root"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0241, "storage_local_budget_bytes_applies_after_parse", "user.rs", 251, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "455f30f7487f3f16a4d54a7aab715a9add21919150e6ace880c6026fbc26b552", "3641ddb2828c3f998ba1fc13fba7245f3c96542e14e987fd5c4981784353ee1b", 4 => { let actual = load_root(table_with(include_str!( "../../tests/fixtures/user_parameters/storage_local_budget_bytes_applies_after_parse_01.conf" ))); assert_eq!( actual.nexus.storage.local_budget_bytes.map(Bytes::get), Some(1_024) ); assert_eq!( actual .nexus .storage .effective_local_budget_bytes .map(Bytes::get), Some(1_024) ); assert_eq!(actual.kura.max_disk_usage_bytes.get(), 309); assert_eq!(actual.tiered_state.hot_retained_bytes.get(), 128); });
 
-    #[test]
-    fn genesis_expected_hash_file_supplies_the_exact_trust_root() {
-        let expected_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
-            b"configuration file backed genesis identity",
-        ));
-        let identity_dir = TestDir::create("genesis-identity");
-        let identity_path = identity_dir.path().join("expected_hash");
-        fs::write(&identity_path, format!("{expected_hash}\n")).expect("write identity");
+    config_user_logical_case!(#[test] sync config_user_case_0242, "storage_budget_requests_runtime_derivation_when_left_unset", "user.rs", 252, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a3fe915eb8fe2bed805b474f4a3729563c882fcc43bf4e6170f3d0e8efc1e116", "1a8e203b084fa4949207511b7cdf0ae811daa32522fdb0d99f8da11753931d90", 2 => { let actual = load_root(base_table()); assert!(actual.nexus.storage.local_budget_bytes.is_none()); assert!(actual.nexus.storage.effective_local_budget_bytes.is_none()); });
 
-        let mut table = base_table();
-        let genesis = table
-            .get_mut("genesis")
-            .and_then(Value::as_table_mut)
-            .expect("genesis table");
-        genesis.remove("expected_hash");
-        genesis.insert(
-            "expected_hash_file".into(),
-            Value::String(identity_path.display().to_string()),
-        );
+    config_user_logical_case!(#[test] sync config_user_case_0243, "storage_zero_local_budget_is_rejected", "user.rs", 253, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "95e351990c9701ca258ba45a6228c67f8d6af243f6ec159ce1328480e55fa618", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_overlay_rejected( "[nexus.storage]\nlocal_budget_bytes = 0", "zero would disable downstream enforcement and must fail parsing", ); });
 
-        let root = actual::Root::from_toml_source(TomlSource::inline(table))
-            .expect("canonical identity file must be accepted");
-        assert_eq!(root.genesis.expected_hash, expected_hash);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0244, "storage_local_budget_rejects_zero_weighted_component_caps", "user.rs", 254, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c6d9a0432eaf53756f9c4d8b28e1d2023febfeddfae1167f09dc780d63f50e36", "dc5d6e9b4af88603a83c85976129ec139e4c05c860e3b57d1e78390a777aa1ea", 1 => { let mut table = base_table(); let nexus = table .entry("nexus") .or_insert_with(|| Value::Table(Table::new())) .as_table_mut() .expect("nexus table"); let mut storage = Table::new(); storage.insert("local_budget_bytes".into(), Value::Integer(1)); nexus.insert("storage".into(), Value::Table(storage)); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "a zero component cap means unlimited downstream and must fail parsing" ); });
 
-    #[test]
-    fn genesis_rejects_ambiguous_inline_and_file_trust_roots() {
-        let identity_dir = TestDir::create("ambiguous-genesis-identity");
-        let identity_path = identity_dir.path().join("expected_hash");
-        fs::write(
-            &identity_path,
-            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E\n",
-        )
-        .expect("write identity");
+    config_user_logical_case!(#[test] sync config_user_case_0245, "soracloud_runtime_defaults_apply", "user.rs", 255, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "55d018fc15c8a3491d223261853bf85b4993884c27f63d18d36b18f58a562190", "e43e7baf9c49cee2e7cb602012cbdb9c5ff0bb96537fe6d0928fc6eadd45c399", 1 => { let mut expected = actual::SoracloudRuntime::default(); expected.hf.import_file_allowlist.sort(); expected.hf.import_file_allowlist.dedup(); assert_eq!( load_root(base_table()).soracloud_runtime, expected, "minimal TOML must project every Soracloud runtime default" ); });
 
-        let mut table = base_table();
-        table
-            .get_mut("genesis")
-            .and_then(Value::as_table_mut)
-            .expect("genesis table")
-            .insert(
-                "expected_hash_file".into(),
-                Value::String(identity_path.display().to_string()),
-            );
+    config_user_logical_case!(#[test] sync config_user_case_0246, "soracloud_runtime_inrou_bundle_archive_limits_allow_equal_file_total_and_decoded", "user.rs", 256, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1284240c533d42da5d973449a524a515a2b10e8c0426427ff57a7d97b6038191", "ecb85bb11ba5f57b967a8f1374cba000b4866cc0b31ca472b74c0490a664d8a6", 1 => { let table = table_with_soracloud_inrou_values(&[ ("bundle_archive_max_decoded_bytes", 4_096), ("bundle_archive_max_file_bytes", 4_096), ("bundle_archive_max_total_file_bytes", 4_096), ]); let mut expected = actual::SoracloudRuntimeInrou::default(); expected.bundle_archive_max_decoded_bytes = NonZeroU64::new(4_096).unwrap(); expected.bundle_archive_max_file_bytes = NonZeroU64::new(4_096).unwrap(); expected.bundle_archive_max_total_file_bytes = NonZeroU64::new(4_096).unwrap(); assert_eq!(load_root(table).soracloud_runtime.inrou, expected); });
 
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "two trust-root sources must fail closed"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0247, "soracloud_runtime_inrou_bundle_archive_limits_reject_invalid_ordering", "user.rs", 257, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "012487eb6a7d73e0dba1ec406bce4f01f5889cef9616eff6ae3ca64bb4772f27", "e702d3fad020387ca4da042ffeabeb8585c9fcf2486140e83e6b309fe44a5613", 1 => { for (values, description) in [ ( [ ("bundle_archive_max_file_bytes", 2), ("bundle_archive_max_total_file_bytes", 1), ("bundle_archive_max_decoded_bytes", 3), ], "per-file limit above aggregate file limit", ), ( [ ("bundle_archive_max_file_bytes", 1), ("bundle_archive_max_total_file_bytes", 2), ("bundle_archive_max_decoded_bytes", 1), ], "aggregate file limit above decoded archive limit", ), ] { let table = table_with_soracloud_inrou_values(&values); let result = actual::Root::from_toml_source(TomlSource::inline(table)); assert!(result.is_err(), "{description} must fail closed"); } });
 
-    #[test]
-    fn storage_legacy_budget_name_is_rejected() {
-        let mut table = base_table();
-        let nexus = table
-            .entry("nexus")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("nexus table");
-        let mut storage = Table::new();
-        storage.insert("max_disk_usage_bytes".into(), Value::Integer(1_000));
-        nexus.insert("storage".into(), Value::Table(storage));
+    config_user_logical_case!(#[test] sync config_user_case_0248, "soracloud_runtime_inrou_bundle_archive_limits_reject_entry_count_above_hard_ceiling", "user.rs", 258, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bcb9ade283f12ac13c1a5b6eab21958988ca8819bd4229b1efb3c8cc728fe0ca", "2246d86217fe713de6ecb709ba67e6b955ee1c4ded488d8f6f73fda37b7850d5", 1 => { let table = table_with_soracloud_inrou_values(&[( "bundle_archive_max_entries", i64::from(defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_ENTRIES_LIMIT) + 1, )]); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "entry count above the hard protocol ceiling must fail closed" ); });
 
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "the pre-release max_disk_usage_bytes alias must not be silently accepted"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0249, "soracloud_runtime_inrou_bundle_archive_byte_limits_accept_exact_hard_ceilings", "user.rs", 259, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "10e504188a771fd722c2f64af6515a311d107db486892ff34888ea9a836248ab", "5f6cf20257f46f9df5f18f885826e90eb2606fbe7288de6ee446834dd2c59705", 1 => { let values = [ ( "bundle_archive_max_compressed_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT, ), ( "bundle_archive_max_decoded_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT, ), ( "bundle_archive_max_file_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT, ), ( "bundle_archive_max_total_file_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT, ), ] .map(|(field, value)| { ( field, i64::try_from(value).expect("Inrou archive hard ceiling fits i64"), ) }); let mut expected = actual::SoracloudRuntimeInrou::default(); expected.bundle_archive_max_compressed_bytes = defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT .try_into() .unwrap(); expected.bundle_archive_max_decoded_bytes = defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT .try_into() .unwrap(); expected.bundle_archive_max_file_bytes = defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT .try_into() .unwrap(); expected.bundle_archive_max_total_file_bytes = defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT .try_into() .unwrap(); assert_eq!( load_root(table_with_soracloud_inrou_values(&values)) .soracloud_runtime .inrou, expected ); });
 
-    #[test]
-    fn storage_local_budget_bytes_applies_after_parse() {
-        let mut table = base_table();
-        let nexus = table
-            .entry("nexus")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("nexus table");
-        let mut storage = Table::new();
-        storage.insert("local_budget_bytes".into(), Value::Integer(1_024));
-        storage.insert("max_wsv_memory_bytes".into(), Value::Integer(128));
-        let mut weights = Table::new();
-        weights.insert("kura_blocks_bps".into(), Value::Integer(3_000));
-        weights.insert("wsv_snapshots_bps".into(), Value::Integer(2_000));
-        weights.insert("sorafs_bps".into(), Value::Integer(4_000));
-        weights.insert("soranet_spool_bps".into(), Value::Integer(500));
-        weights.insert("soravpn_spool_bps".into(), Value::Integer(500));
-        storage.insert("disk_budget_weights".into(), Value::Table(weights));
-        nexus.insert("storage".into(), Value::Table(storage));
+    config_user_logical_case!(#[test] sync config_user_case_0250, "soracloud_runtime_inrou_bundle_archive_byte_limits_reject_hard_ceiling_plus_one", "user.rs", 260, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cbf8df3d332444d8274eec313517d9b6cfd34df7dec530ad59e81d75909906f6", "990c5f2736f03396446d96245d98b5188ac9f4d370199c94acffedad5f9ee356", 1 => { for (field, hard_ceiling) in [ ( "bundle_archive_max_compressed_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT, ), ( "bundle_archive_max_decoded_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT, ), ( "bundle_archive_max_file_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT, ), ( "bundle_archive_max_total_file_bytes", defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT, ), ] { let value = i64::try_from(hard_ceiling + 1) .expect("Inrou archive hard ceiling plus one fits i64"); let table = table_with_soracloud_inrou_values(&[(field, value)]); assert!( actual::Root::from_toml_source(TomlSource::inline(table)).is_err(), "{field} above its hard ceiling must fail closed" ); } });
 
-        let actual = load_root(table);
-        assert_eq!(
-            actual.nexus.storage.local_budget_bytes.map(Bytes::get),
-            Some(1_024)
-        );
-        assert_eq!(
-            actual
-                .nexus
-                .storage
-                .effective_local_budget_bytes
-                .map(Bytes::get),
-            Some(1_024)
-        );
-        assert_eq!(actual.kura.max_disk_usage_bytes.get(), 309);
-        assert_eq!(actual.tiered_state.hot_retained_bytes.get(), 128);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0251, "soracloud_runtime_hf_limits_accept_exact_hard_maxima", "user.rs", 261, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "71131859934bb36d19c90422f2e4e2eab6991c72ce70e3b75513e70cb6de34cc", "c0f8986ea331ed3cf05bf9a864f561d6366fc9d3352ad362d2b2e4c3467f5073", 1 => { let table = table_with_soracloud_hf_values(&[ ( "import_max_files", i64::from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT), ), ( "import_max_file_bytes", i64::try_from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT) .expect("hard limit fits i64"), ), ( "import_max_total_bytes", i64::try_from(defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT) .expect("hard limit fits i64"), ), ( "model_info_max_response_bytes", i64::try_from(defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT) .expect("hard limit fits i64"), ), ( "inference_max_response_bytes", i64::try_from(defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT) .expect("hard limit fits i64"), ), ]); let mut expected = actual::SoracloudRuntimeHuggingFace::default(); expected.import_max_files = defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT; expected.import_max_file_bytes = defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT; expected.import_max_total_bytes = defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT; expected.model_info_max_response_bytes = defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT; expected.inference_max_response_bytes = defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT; expected.import_file_allowlist.sort(); expected.import_file_allowlist.dedup(); assert_eq!(load_root(table).soracloud_runtime.hf, expected); });
 
-    #[test]
-    fn storage_budget_requests_runtime_derivation_when_left_unset() {
-        let actual = load_root(base_table());
-        assert!(actual.nexus.storage.local_budget_bytes.is_none());
-        assert!(actual.nexus.storage.effective_local_budget_bytes.is_none());
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0252, "soracloud_runtime_hf_limits_reject_zero_and_max_plus_one", "user.rs", 262, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6fc941ef587f1da379cfa6dfa1a132e20b39ab31d17d62cb2926addbbf3cb39d", "61b631c334d4c6f4ee5313fe25e3edd550e17a5ec3a00f6087738b59e4181502", 1 => { let cases = [ ( "import_max_files", u64::from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT), ), ( "import_max_file_bytes", defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT, ), ( "import_max_total_bytes", defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT, ), ( "model_info_max_response_bytes", defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT, ), ( "inference_max_response_bytes", defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT, ), ]; for (field, maximum) in cases { for value in [0, maximum + 1] { let table = table_with_soracloud_hf_values(&[( field, i64::try_from(value).expect("test value fits i64"), )]); let result = actual::Root::from_toml_source(TomlSource::inline(table)); assert!( result.is_err(), "{field}={value} must fail outside the configured hard range" ); } } });
 
-    #[test]
-    fn storage_zero_local_budget_is_rejected() {
-        let mut table = base_table();
-        let nexus = table
-            .entry("nexus")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("nexus table");
-        let mut storage = Table::new();
-        storage.insert("local_budget_bytes".into(), Value::Integer(0));
-        nexus.insert("storage".into(), Value::Table(storage));
-
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "zero would disable downstream enforcement and must fail parsing"
-        );
-    }
-
-    #[test]
-    fn storage_local_budget_rejects_zero_weighted_component_caps() {
-        let mut table = base_table();
-        let nexus = table
-            .entry("nexus")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("nexus table");
-        let mut storage = Table::new();
-        storage.insert("local_budget_bytes".into(), Value::Integer(1));
-        nexus.insert("storage".into(), Value::Table(storage));
-
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "a zero component cap means unlimited downstream and must fail parsing"
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_defaults_apply() {
-        let actual = load_root(base_table());
-        assert_eq!(
-            actual.soracloud_runtime.production_mode,
-            defaults::soracloud_runtime::PRODUCTION_MODE
-        );
-        assert_eq!(
-            actual.soracloud_runtime.state_dir,
-            defaults::soracloud_runtime::state_dir()
-        );
-        assert_eq!(
-            actual.soracloud_runtime.reconcile_interval,
-            StdDuration::from_millis(defaults::soracloud_runtime::RECONCILE_INTERVAL_MS)
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hydration_concurrency,
-            defaults::soracloud_runtime::HYDRATION_CONCURRENCY
-        );
-        assert_eq!(
-            actual.soracloud_runtime.cache_budgets.bundle_bytes,
-            defaults::soracloud_runtime::BUNDLE_CACHE_BUDGET_BYTES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.max_concurrent_vms,
-            defaults::soracloud_runtime::INROU_MAX_CONCURRENT_VMS
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.enabled,
-            defaults::soracloud_runtime::INROU_ENABLED
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.proxy_only,
-            defaults::soracloud_runtime::INROU_PROXY_ONLY
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_compressed_bytes,
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_decoded_bytes,
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.bundle_archive_max_entries,
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_ENTRIES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.bundle_archive_max_file_bytes,
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_total_file_bytes,
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES
-        );
-        assert!(matches!(
-            actual.soracloud_runtime.submission.fee_payer,
-            actual::SoracloudRuntimeFeePayer::Authority
-        ));
-        assert_eq!(
-            actual.soracloud_runtime.inrou.start_grace,
-            StdDuration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS)
-        );
-        assert_eq!(
-            actual.soracloud_runtime.egress.default_allow,
-            defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.hub_base_url,
-            defaults::soracloud_runtime::hf::HUB_BASE_URL
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.local_execution_enabled,
-            defaults::soracloud_runtime::hf::LOCAL_EXECUTION_ENABLED
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.local_runner_program,
-            defaults::soracloud_runtime::hf::LOCAL_RUNNER_PROGRAM
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.model_host_heartbeat_ttl,
-            StdDuration::from_millis(defaults::soracloud_runtime::hf::MODEL_HOST_HEARTBEAT_TTL_MS)
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_max_files,
-            defaults::soracloud_runtime::hf::IMPORT_MAX_FILES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.model_info_max_response_bytes,
-            defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.inference_max_response_bytes,
-            defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.allow_inference_bridge_fallback,
-            defaults::soracloud_runtime::hf::ALLOW_INFERENCE_BRIDGE_FALLBACK
-        );
-        assert!(
-            actual
-                .soracloud_runtime
-                .hf
-                .inference_credential_provider
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_inrou_bundle_archive_limits_allow_equal_file_total_and_decoded() {
-        let table = table_with_soracloud_inrou_values(&[
-            ("bundle_archive_max_decoded_bytes", 4_096),
-            ("bundle_archive_max_file_bytes", 4_096),
-            ("bundle_archive_max_total_file_bytes", 4_096),
-        ]);
-
-        let actual = load_root(table);
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_decoded_bytes
-                .get(),
-            4_096
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_file_bytes
-                .get(),
-            4_096
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_total_file_bytes
-                .get(),
-            4_096
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_inrou_bundle_archive_limits_reject_invalid_ordering() {
-        for (values, description) in [
-            (
-                [
-                    ("bundle_archive_max_file_bytes", 2),
-                    ("bundle_archive_max_total_file_bytes", 1),
-                    ("bundle_archive_max_decoded_bytes", 3),
-                ],
-                "per-file limit above aggregate file limit",
-            ),
-            (
-                [
-                    ("bundle_archive_max_file_bytes", 1),
-                    ("bundle_archive_max_total_file_bytes", 2),
-                    ("bundle_archive_max_decoded_bytes", 1),
-                ],
-                "aggregate file limit above decoded archive limit",
-            ),
-        ] {
-            let table = table_with_soracloud_inrou_values(&values);
-            let result = actual::Root::from_toml_source(TomlSource::inline(table));
-            assert!(result.is_err(), "{description} must fail closed");
-        }
-    }
-
-    #[test]
-    fn soracloud_runtime_inrou_bundle_archive_limits_reject_entry_count_above_hard_ceiling() {
-        let table = table_with_soracloud_inrou_values(&[(
-            "bundle_archive_max_entries",
-            i64::from(defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_ENTRIES_LIMIT) + 1,
-        )]);
-
-        assert!(
-            actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-            "entry count above the hard protocol ceiling must fail closed"
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_inrou_bundle_archive_byte_limits_accept_exact_hard_ceilings() {
-        let values = [
-            (
-                "bundle_archive_max_compressed_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_decoded_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_file_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_total_file_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT,
-            ),
-        ]
-        .map(|(field, value)| {
-            (
-                field,
-                i64::try_from(value).expect("Inrou archive hard ceiling fits i64"),
-            )
-        });
-        let actual = load_root(table_with_soracloud_inrou_values(&values));
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_compressed_bytes
-                .get(),
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_decoded_bytes
-                .get(),
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_file_bytes
-                .get(),
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_total_file_bytes
-                .get(),
-            defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_inrou_bundle_archive_byte_limits_reject_hard_ceiling_plus_one() {
-        for (field, hard_ceiling) in [
-            (
-                "bundle_archive_max_compressed_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_COMPRESSED_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_decoded_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_DECODED_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_file_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES_LIMIT,
-            ),
-            (
-                "bundle_archive_max_total_file_bytes",
-                defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES_LIMIT,
-            ),
-        ] {
-            let value = i64::try_from(hard_ceiling + 1)
-                .expect("Inrou archive hard ceiling plus one fits i64");
-            let table = table_with_soracloud_inrou_values(&[(field, value)]);
-            assert!(
-                actual::Root::from_toml_source(TomlSource::inline(table)).is_err(),
-                "{field} above its hard ceiling must fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn soracloud_runtime_hf_limits_accept_exact_hard_maxima() {
-        let table = table_with_soracloud_hf_values(&[
-            (
-                "import_max_files",
-                i64::from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT),
-            ),
-            (
-                "import_max_file_bytes",
-                i64::try_from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT)
-                    .expect("hard limit fits i64"),
-            ),
-            (
-                "import_max_total_bytes",
-                i64::try_from(defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT)
-                    .expect("hard limit fits i64"),
-            ),
-            (
-                "model_info_max_response_bytes",
-                i64::try_from(defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT)
-                    .expect("hard limit fits i64"),
-            ),
-            (
-                "inference_max_response_bytes",
-                i64::try_from(defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT)
-                    .expect("hard limit fits i64"),
-            ),
-        ]);
-
-        let actual = load_root(table);
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_max_files,
-            defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_max_file_bytes,
-            defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_max_total_bytes,
-            defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.model_info_max_response_bytes,
-            defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.inference_max_response_bytes,
-            defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_hf_limits_reject_zero_and_max_plus_one() {
-        let cases = [
-            (
-                "import_max_files",
-                u64::from(defaults::soracloud_runtime::hf::IMPORT_MAX_FILES_LIMIT),
-            ),
-            (
-                "import_max_file_bytes",
-                defaults::soracloud_runtime::hf::IMPORT_MAX_FILE_BYTES_LIMIT,
-            ),
-            (
-                "import_max_total_bytes",
-                defaults::soracloud_runtime::hf::IMPORT_MAX_TOTAL_BYTES_LIMIT,
-            ),
-            (
-                "model_info_max_response_bytes",
-                defaults::soracloud_runtime::hf::MODEL_INFO_MAX_RESPONSE_BYTES_LIMIT,
-            ),
-            (
-                "inference_max_response_bytes",
-                defaults::soracloud_runtime::hf::INFERENCE_MAX_RESPONSE_BYTES_LIMIT,
-            ),
-        ];
-
-        for (field, maximum) in cases {
-            for value in [0, maximum + 1] {
-                let table = table_with_soracloud_hf_values(&[(
-                    field,
-                    i64::try_from(value).expect("test value fits i64"),
-                )]);
-                let result = actual::Root::from_toml_source(TomlSource::inline(table));
-                assert!(
-                    result.is_err(),
-                    "{field}={value} must fail outside the configured hard range"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn soracloud_runtime_hf_per_file_limit_must_fit_aggregate_limit() {
-        let table = table_with_soracloud_hf_values(&[
-            ("import_max_file_bytes", 2),
-            ("import_max_total_bytes", 1),
-        ]);
-
-        let result = actual::Root::from_toml_source(TomlSource::inline(table));
-        assert!(
-            result.is_err(),
-            "per-file import limit above the aggregate limit must fail closed"
-        );
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0253, "soracloud_runtime_hf_per_file_limit_must_fit_aggregate_limit", "user.rs", 263, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7bd3008407acaf70c90645ac8896e66dbc93af42e7421ab908935161736ff042", "a7b05d035153a7fff02d338a9ef7f009d5a2f8480144ad3767c0ab6de313b378", 1 => { let table = table_with_soracloud_hf_values(&[ ("import_max_file_bytes", 2), ("import_max_total_bytes", 1), ]); let result = actual::Root::from_toml_source(TomlSource::inline(table)); assert!( result.is_err(), "per-file import limit above the aggregate limit must fail closed" ); });
 
     fn production_soracloud_submission_table() -> Table {
         let key_pair = checked_onboarding_authority_ed25519_key_fixture();
@@ -36688,59 +30912,48 @@ publish_delay_seconds = 17
         submission
     }
 
-    #[test]
-    #[should_panic(expected = "egress.rate_per_minute")]
-    fn soracloud_runtime_production_mode_requires_fail_closed_egress_limits() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        runtime.insert("production_mode".into(), Value::Boolean(true));
-        let mut inrou = Table::new();
-        inrou.insert("enabled".into(), Value::Boolean(true));
-        inrou.insert("max_concurrent_vms".into(), Value::Integer(8));
-        inrou.insert("proxy_only".into(), Value::Boolean(false));
-        inrou.insert("start_grace_ms".into(), Value::Integer(30_000));
-        inrou.insert("stop_grace_ms".into(), Value::Integer(10_000));
-        runtime.insert("inrou".into(), Value::Table(inrou));
-        runtime.insert(
-            "submission".into(),
-            Value::Table(production_soracloud_submission_table()),
+    fn production_soracloud_table(proxy_only: Option<bool>, bounded_egress: bool) -> Table {
+        let inrou = proxy_only.map_or(String::new(), |proxy_only| {
+            format!(
+                r#"
+[soracloud_runtime.inrou]
+enabled = true
+max_concurrent_vms = 8
+proxy_only = {proxy_only}
+start_grace_ms = 30000
+stop_grace_ms = 10000
+"#
+            )
+        });
+        let egress = bounded_egress.then_some(
+            r#"
+[soracloud_runtime.egress]
+default_allow = false
+allowed_hosts = []
+rate_per_minute = 60
+max_bytes_per_minute = 1048576
+"#,
         );
-
-        let _ = load_root(table);
+        let mut table = table_with(&format!(
+            "[soracloud_runtime]\nproduction_mode = true\n{inrou}{}",
+            egress.unwrap_or_default()
+        ));
+        table
+            .get_mut("soracloud_runtime")
+            .and_then(Value::as_table_mut)
+            .expect("soracloud_runtime table")
+            .insert(
+                "submission".into(),
+                Value::Table(production_soracloud_submission_table()),
+            );
+        table
     }
+
+    config_user_logical_case!(#[test] #[should_panic(expected = "egress.rate_per_minute")] sync config_user_case_0254, "soracloud_runtime_production_mode_requires_fail_closed_egress_limits", "user.rs", 264, "2841443ebf16d485c8dec47d80faf6f216ed1fe26e916788d127cc98c109212a", "4314efa7ae1db573e974484e0aa9a417b86be40dadbb715d12cc279f89508afb", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _ = load_root(production_soracloud_table(Some(false), false)); });
 
     #[test]
     fn soracloud_runtime_production_mode_accepts_bounded_posture() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        runtime.insert("production_mode".into(), Value::Boolean(true));
-        let mut inrou = Table::new();
-        inrou.insert("enabled".into(), Value::Boolean(true));
-        inrou.insert("max_concurrent_vms".into(), Value::Integer(8));
-        inrou.insert("proxy_only".into(), Value::Boolean(false));
-        inrou.insert("start_grace_ms".into(), Value::Integer(30_000));
-        inrou.insert("stop_grace_ms".into(), Value::Integer(10_000));
-        runtime.insert("inrou".into(), Value::Table(inrou));
-        runtime.insert(
-            "submission".into(),
-            Value::Table(production_soracloud_submission_table()),
-        );
-        let mut egress = Table::new();
-        egress.insert("default_allow".into(), Value::Boolean(false));
-        egress.insert("allowed_hosts".into(), Value::Array(Vec::new()));
-        egress.insert("rate_per_minute".into(), Value::Integer(60));
-        egress.insert("max_bytes_per_minute".into(), Value::Integer(1_048_576));
-        runtime.insert("egress".into(), Value::Table(egress));
-
-        let actual = load_root(table);
+        let actual = load_root(production_soracloud_table(Some(false), true));
         assert!(actual.soracloud_runtime.production_mode);
         assert_eq!(
             actual
@@ -36763,469 +30976,47 @@ publish_delay_seconds = 17
         assert_eq!(signer.policy_digest, [0xA7; 32]);
     }
 
-    #[test]
-    #[should_panic(expected = "inrou.enabled")]
-    fn soracloud_runtime_production_mode_rejects_disabled_inrou() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        runtime.insert("production_mode".into(), Value::Boolean(true));
-        runtime.insert(
-            "submission".into(),
-            Value::Table(production_soracloud_submission_table()),
-        );
+    config_user_logical_case!(#[test] #[should_panic(expected = "inrou.enabled")] sync config_user_case_0255, "soracloud_runtime_production_mode_rejects_disabled_inrou", "user.rs", 266, "3048e5478c3047b8f24a4881ad90d4f8125c27e778fdc23bd7e3d3ff6f52bbcf", "84020e9b3c63adca43d875166b947e3880b9a8fc135e90d9e96829f4a45890e1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _ = load_root(production_soracloud_table(None, false)); });
 
-        let _ = load_root(table);
-    }
+    config_user_logical_case!(#[test] #[should_panic(expected = "sponsor payer requires fee_program_id")] sync config_user_case_0256, "soracloud_runtime_sponsor_payer_requires_exact_program", "user.rs", 267, "e9d09698313f2986638aab886a12d64051d5b6ac4f5233034b5e2fac38f5d395", "092fa29428d6bd387c1ee4cdcd64f6c9f36a9d62ed714fb5a05ca8857084ac30", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _ = load_root(table_with( "[soracloud_runtime.submission]\nfee_payer = \"sponsor\"", )); });
 
-    #[test]
-    #[should_panic(expected = "sponsor payer requires fee_program_id")]
-    fn soracloud_runtime_sponsor_payer_requires_exact_program() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        let mut submission = Table::new();
-        submission.insert("fee_payer".into(), Value::String("sponsor".into()));
-        runtime.insert("submission".into(), Value::Table(submission));
+    config_user_logical_case!(#[test] sync config_user_case_0257, "soracloud_runtime_sponsor_payer_parses_exact_program_revision", "user.rs", 268, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ec8db5e0ce545bcf4ffbaad18c2cad39cd4001ecc4efedc9ddb395693a751589", "177989a31e949043cff6c4fd63d45460ef4640777da2b0dcbd2e97860daa435d", 2 => { let sponsor = iroha_data_model::account::AccountId::new( checked_onboarding_authority_ed25519_key_fixture() .public_key() .clone(), ); let program_id = format!("{sponsor}/runtime"); let actual = load_root(table_with(&format!( r#"
+    [soracloud_runtime.submission]
+    fee_payer = "sponsor"
+    fee_program_id = "{program_id}"
+    fee_program_revision = 7
+    "# ))); let actual::SoracloudRuntimeFeePayer::Sponsor { program_id: parsed, program_revision, } = actual.soracloud_runtime.submission.fee_payer else { panic!("expected exact sponsor payer"); }; assert_eq!(parsed.to_string(), program_id); assert_eq!(program_revision, 7); });
 
-        let _ = load_root(table);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0258, "soracloud_runtime_sponsor_payer_rejects_noncanonical_program_literal", "user.rs", 269, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "39274793c10184088092c9930a01e6a2f17fda72d6becfbccd4f426aebf1b407", "5e07ee585cf55e8f5c30cc0978b94382fc61242426bdb806cb8ca14108ebcf3e", 1 => { let sponsor = iroha_data_model::account::AccountId::new( checked_onboarding_authority_ed25519_key_fixture() .public_key() .clone(), ); let table = table_with(&format!( r#"
+    [soracloud_runtime.submission]
+    fee_payer = "sponsor"
+    fee_program_id = " {sponsor}/runtime"
+    fee_program_revision = 7
+    "# )); let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_root(table))); assert!( result.is_err(), "noncanonical sponsor program literals must fail closed" ); });
 
-    #[test]
-    fn soracloud_runtime_sponsor_payer_parses_exact_program_revision() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        let sponsor = iroha_data_model::account::AccountId::new(
-            checked_onboarding_authority_ed25519_key_fixture()
-                .public_key()
-                .clone(),
-        );
-        let program_id = format!("{sponsor}/runtime");
-        let mut submission = Table::new();
-        submission.insert("fee_payer".into(), Value::String("sponsor".into()));
-        submission.insert("fee_program_id".into(), Value::String(program_id.clone()));
-        submission.insert("fee_program_revision".into(), Value::Integer(7));
-        runtime.insert("submission".into(), Value::Table(submission));
+    config_user_logical_case!(#[test] #[should_panic(expected = "inrou.proxy_only")] sync config_user_case_0259, "soracloud_runtime_production_mode_rejects_proxy_only_inrou", "user.rs", 270, "e3598057acb6fbf6b585c5dea5eb04c2b66d23c1583bb79036cc20bd4ef006d4", "66516e4327710472604003f68a930d2923e15a7e5c54df118443026fc34e859c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _ = load_root(production_soracloud_table(Some(true), true)); });
 
-        let actual = load_root(table);
-        let actual::SoracloudRuntimeFeePayer::Sponsor {
-            program_id: parsed,
-            program_revision,
-        } = actual.soracloud_runtime.submission.fee_payer
-        else {
-            panic!("expected exact sponsor payer");
-        };
-        assert_eq!(parsed.to_string(), program_id);
-        assert_eq!(program_revision, 7);
-    }
+    config_user_logical_case!(#[test] sync config_user_case_0260, "soracloud_runtime_partial_hf_overrides_keep_defaults", "user.rs", 271, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "81560bd5240ca807d6eaee87656450830db0d330da35f1200ceaf60dddc3c600", "d659728dccfcdbf57673b45df92e677f230e3effa800d05545e08786a304a937", 1 => { let parsed = load_root(table_with(include_str!( "../../tests/fixtures/user_parameters/soracloud_runtime_partial_hf_overrides_keep_defaults_01.conf" ))); let mut expected = actual::SoracloudRuntimeHuggingFace::default(); expected.hub_base_url = "http://127.0.0.1:52220".to_owned(); expected.api_base_url = "http://127.0.0.1:52220/api".to_owned(); expected.import_file_allowlist.sort(); expected.import_file_allowlist.dedup(); assert_eq!(parsed.soracloud_runtime.hf, expected); });
 
-    #[test]
-    fn soracloud_runtime_sponsor_payer_rejects_noncanonical_program_literal() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        let sponsor = iroha_data_model::account::AccountId::new(
-            checked_onboarding_authority_ed25519_key_fixture()
-                .public_key()
-                .clone(),
-        );
-        let mut submission = Table::new();
-        submission.insert("fee_payer".into(), Value::String("sponsor".into()));
-        submission.insert(
-            "fee_program_id".into(),
-            Value::String(format!(" {sponsor}/runtime")),
-        );
-        submission.insert("fee_program_revision".into(), Value::Integer(7));
-        runtime.insert("submission".into(), Value::Table(submission));
+    config_user_logical_case!(#[test] sync config_user_case_0261, "soracloud_runtime_parse_applies_explicit_overrides", "user.rs", 272, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a7639ce0cc08bdfc3dabc2d51e0edd12f25a4b6f6498391ccb543cc5b221cf73", "15b003bf40a7c26c0cf96d06a5e3d26b78c573c6afb3ff3eb33fb1e0ce8cc05c", 2 => { let parsed = load_root(table_with( include_str!("../../tests/fixtures/user_parameters/soracloud_runtime_parse_applies_explicit_overrides_01.conf"), )) .soracloud_runtime; assert!( parsed .state_dir .to_string_lossy() .ends_with("runtime/custom"), "resolved path should retain configured suffix: {}", parsed.state_dir.display() ); let mut expected = actual::SoracloudRuntime::default(); expected.state_dir = parsed.state_dir.clone(); expected.reconcile_interval = StdDuration::from_millis(2_500); expected.hydration_concurrency = NonZeroUsize::new(7).unwrap(); expected.cache_budgets = actual::SoracloudRuntimeCacheBudgets { bundle_bytes: NonZeroU64::new(1_024).unwrap(), static_asset_bytes: NonZeroU64::new(2_048).unwrap(), journal_bytes: NonZeroU64::new(3_072).unwrap(), checkpoint_bytes: NonZeroU64::new(4_096).unwrap(), model_artifact_bytes: NonZeroU64::new(5_120).unwrap(), model_weight_bytes: NonZeroU64::new(6_144).unwrap(), }; expected.inrou = actual::SoracloudRuntimeInrou { max_concurrent_vms: NonZeroUsize::new(5).unwrap(), enabled: true, proxy_only: true, bundle_archive_max_compressed_bytes: NonZeroU64::new(10_000).unwrap(), bundle_archive_max_decoded_bytes: NonZeroU64::new(40_000).unwrap(), bundle_archive_max_entries: NonZeroU32::new(123).unwrap(), bundle_archive_max_file_bytes: NonZeroU64::new(20_000).unwrap(), bundle_archive_max_total_file_bytes: NonZeroU64::new(30_000).unwrap(), start_grace: StdDuration::from_millis(7_500), stop_grace: StdDuration::from_millis(9_500), }; expected.egress = actual::SoracloudRuntimeEgress { default_allow: true, allowed_hosts: vec!["api.sora.test".to_owned(), "cdn.sora.test".to_owned()], rate_per_minute: NonZeroU32::new(120), max_bytes_per_minute: NonZeroU64::new(262_144), }; expected.hf = actual::SoracloudRuntimeHuggingFace { hub_base_url: "https://mirror.hf.test".to_owned(), api_base_url: "https://mirror.hf.test/api".to_owned(), inference_base_url: "https://router.hf.test/hf-inference/models".to_owned(), request_timeout: StdDuration::from_millis(21_000), local_execution_enabled: false, local_runner_program: "python3.12".to_owned(), local_runner_timeout: StdDuration::from_millis(45_000), model_host_heartbeat_ttl: StdDuration::from_millis(18_000), allow_inference_bridge_fallback: false, import_max_files: 48, import_max_file_bytes: 777_777, import_max_total_bytes: 9_999_999, model_info_max_response_bytes: 1_234_567, inference_max_response_bytes: 7_654_321, import_file_allowlist: vec!["*.safetensors".to_owned(), "config.json".to_owned()], inference_credential_provider: Some( actual::SoracloudRuntimeHfCredentialProviderBinding { handle: "kms://soracloud/hf-inference-primary".to_owned(), revision: 7, policy_digest: [0xA7; 32], }, ), }; assert_eq!( parsed, expected, "every explicit runtime override must project" ); });
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_root(table)));
-        assert!(
-            result.is_err(),
-            "noncanonical sponsor program literals must fail closed"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "inrou.proxy_only")]
-    fn soracloud_runtime_production_mode_rejects_proxy_only_inrou() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        runtime.insert("production_mode".into(), Value::Boolean(true));
-        let mut egress = Table::new();
-        egress.insert("default_allow".into(), Value::Boolean(false));
-        egress.insert("allowed_hosts".into(), Value::Array(Vec::new()));
-        egress.insert("rate_per_minute".into(), Value::Integer(60));
-        egress.insert("max_bytes_per_minute".into(), Value::Integer(1_048_576));
-        runtime.insert("egress".into(), Value::Table(egress));
-        runtime.insert(
-            "submission".into(),
-            Value::Table(production_soracloud_submission_table()),
-        );
-        let mut inrou = Table::new();
-        inrou.insert("enabled".into(), Value::Boolean(true));
-        inrou.insert("max_concurrent_vms".into(), Value::Integer(8));
-        inrou.insert("proxy_only".into(), Value::Boolean(true));
-        inrou.insert("start_grace_ms".into(), Value::Integer(30_000));
-        inrou.insert("stop_grace_ms".into(), Value::Integer(10_000));
-        runtime.insert("inrou".into(), Value::Table(inrou));
-
-        let _ = load_root(table);
-    }
-
-    #[test]
-    fn soracloud_runtime_partial_hf_overrides_keep_defaults() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        let mut hf = Table::new();
-        hf.insert(
-            "hub_base_url".into(),
-            Value::String("http://127.0.0.1:52220".to_owned()),
-        );
-        hf.insert(
-            "api_base_url".into(),
-            Value::String("http://127.0.0.1:52220/api".to_owned()),
-        );
-        runtime.insert("hf".into(), Value::Table(hf));
-
-        let actual = load_root(table);
-        assert_eq!(
-            actual.soracloud_runtime.hf.hub_base_url,
-            "http://127.0.0.1:52220"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.api_base_url,
-            "http://127.0.0.1:52220/api"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.inference_base_url,
-            defaults::soracloud_runtime::hf::INFERENCE_BASE_URL
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.request_timeout,
-            StdDuration::from_millis(defaults::soracloud_runtime::hf::REQUEST_TIMEOUT_MS)
-        );
-        let mut expected_allowlist = defaults::soracloud_runtime::hf::import_file_allowlist();
-        expected_allowlist.sort();
-        expected_allowlist.dedup();
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_file_allowlist,
-            expected_allowlist
-        );
-    }
-
-    #[test]
-    fn soracloud_runtime_parse_applies_explicit_overrides() {
-        let mut table = base_table();
-        let runtime = table
-            .entry("soracloud_runtime")
-            .or_insert_with(|| Value::Table(Table::new()))
-            .as_table_mut()
-            .expect("soracloud_runtime table");
-        runtime.insert(
-            "state_dir".into(),
-            Value::String("./runtime/custom".to_string()),
-        );
-        runtime.insert("reconcile_interval_ms".into(), Value::Integer(2_500));
-        runtime.insert("hydration_concurrency".into(), Value::Integer(7));
-
-        let mut cache_budgets = Table::new();
-        cache_budgets.insert("bundle_bytes".into(), Value::Integer(1_024));
-        cache_budgets.insert("static_asset_bytes".into(), Value::Integer(2_048));
-        cache_budgets.insert("journal_bytes".into(), Value::Integer(3_072));
-        cache_budgets.insert("checkpoint_bytes".into(), Value::Integer(4_096));
-        cache_budgets.insert("model_artifact_bytes".into(), Value::Integer(5_120));
-        cache_budgets.insert("model_weight_bytes".into(), Value::Integer(6_144));
-        runtime.insert("cache_budgets".into(), Value::Table(cache_budgets));
-
-        let mut inrou = Table::new();
-        inrou.insert("max_concurrent_vms".into(), Value::Integer(5));
-        inrou.insert("enabled".into(), Value::Boolean(true));
-        inrou.insert("proxy_only".into(), Value::Boolean(true));
-        inrou.insert(
-            "bundle_archive_max_compressed_bytes".into(),
-            Value::Integer(10_000),
-        );
-        inrou.insert(
-            "bundle_archive_max_decoded_bytes".into(),
-            Value::Integer(40_000),
-        );
-        inrou.insert("bundle_archive_max_entries".into(), Value::Integer(123));
-        inrou.insert(
-            "bundle_archive_max_file_bytes".into(),
-            Value::Integer(20_000),
-        );
-        inrou.insert(
-            "bundle_archive_max_total_file_bytes".into(),
-            Value::Integer(30_000),
-        );
-        inrou.insert("start_grace_ms".into(), Value::Integer(7_500));
-        inrou.insert("stop_grace_ms".into(), Value::Integer(9_500));
-        runtime.insert("inrou".into(), Value::Table(inrou));
-        let mut submission = Table::new();
-        submission.insert("fee_payer".into(), Value::String(" authority ".to_string()));
-        runtime.insert("submission".into(), Value::Table(submission));
-
-        let mut egress = Table::new();
-        egress.insert("default_allow".into(), Value::Boolean(true));
-        egress.insert(
-            "allowed_hosts".into(),
-            Value::Array(vec![
-                Value::String("cdn.sora.test".to_string()),
-                Value::String(" api.sora.test ".to_string()),
-                Value::String("cdn.sora.test".to_string()),
-            ]),
-        );
-        egress.insert("rate_per_minute".into(), Value::Integer(120));
-        egress.insert("max_bytes_per_minute".into(), Value::Integer(262_144));
-        runtime.insert("egress".into(), Value::Table(egress));
-
-        let mut hf = Table::new();
-        hf.insert(
-            "hub_base_url".into(),
-            Value::String(" https://mirror.hf.test/ ".to_string()),
-        );
-        hf.insert(
-            "api_base_url".into(),
-            Value::String("https://mirror.hf.test/api/".to_string()),
-        );
-        hf.insert(
-            "inference_base_url".into(),
-            Value::String("https://router.hf.test/hf-inference/models/".to_string()),
-        );
-        hf.insert("request_timeout_ms".into(), Value::Integer(21_000));
-        hf.insert("local_execution_enabled".into(), Value::Boolean(false));
-        hf.insert(
-            "local_runner_program".into(),
-            Value::String(" python3.12 ".to_string()),
-        );
-        hf.insert("local_runner_timeout_ms".into(), Value::Integer(45_000));
-        hf.insert("model_host_heartbeat_ttl_ms".into(), Value::Integer(18_000));
-        hf.insert(
-            "allow_inference_bridge_fallback".into(),
-            Value::Boolean(false),
-        );
-        hf.insert("import_max_files".into(), Value::Integer(48));
-        hf.insert("import_max_file_bytes".into(), Value::Integer(777_777));
-        hf.insert("import_max_total_bytes".into(), Value::Integer(9_999_999));
-        hf.insert(
-            "model_info_max_response_bytes".into(),
-            Value::Integer(1_234_567),
-        );
-        hf.insert(
-            "inference_max_response_bytes".into(),
-            Value::Integer(7_654_321),
-        );
-        hf.insert(
-            "import_file_allowlist".into(),
-            Value::Array(vec![
-                Value::String(" config.json ".to_string()),
-                Value::String("*.safetensors".to_string()),
-                Value::String("CONFIG.JSON".to_string()),
-            ]),
-        );
-        let mut credential_provider = Table::new();
-        credential_provider.insert(
-            "handle".into(),
-            Value::String("kms://soracloud/hf-inference-primary".to_owned()),
-        );
-        credential_provider.insert("revision".into(), Value::Integer(7));
-        credential_provider.insert("policy_digest_hex".into(), Value::String("a7".repeat(32)));
-        hf.insert(
-            "inference_credential_provider".into(),
-            Value::Table(credential_provider),
-        );
-        runtime.insert("hf".into(), Value::Table(hf));
-
-        let actual = load_root(table);
-        assert!(
-            actual
-                .soracloud_runtime
-                .state_dir
-                .to_string_lossy()
-                .ends_with("runtime/custom"),
-            "resolved path should retain configured suffix: {}",
-            actual.soracloud_runtime.state_dir.display()
-        );
-        assert_eq!(
-            actual.soracloud_runtime.reconcile_interval,
-            StdDuration::from_millis(2_500)
-        );
-        assert_eq!(actual.soracloud_runtime.hydration_concurrency.get(), 7);
-        assert_eq!(
-            actual.soracloud_runtime.cache_budgets.bundle_bytes.get(),
-            1_024
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .cache_budgets
-                .model_weight_bytes
-                .get(),
-            6_144
-        );
-        assert_eq!(actual.soracloud_runtime.inrou.max_concurrent_vms.get(), 5);
-        assert!(actual.soracloud_runtime.inrou.enabled);
-        assert!(actual.soracloud_runtime.inrou.proxy_only);
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_compressed_bytes
-                .get(),
-            10_000
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_decoded_bytes
-                .get(),
-            40_000
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_entries
-                .get(),
-            123
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_file_bytes
-                .get(),
-            20_000
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .inrou
-                .bundle_archive_max_total_file_bytes
-                .get(),
-            30_000
-        );
-        assert!(matches!(
-            actual.soracloud_runtime.submission.fee_payer,
-            actual::SoracloudRuntimeFeePayer::Authority
-        ));
-        assert_eq!(
-            actual.soracloud_runtime.inrou.start_grace,
-            StdDuration::from_millis(7_500)
-        );
-        assert_eq!(
-            actual.soracloud_runtime.inrou.stop_grace,
-            StdDuration::from_millis(9_500)
-        );
-        assert!(actual.soracloud_runtime.egress.default_allow);
-        assert_eq!(
-            actual.soracloud_runtime.egress.allowed_hosts,
-            vec!["api.sora.test".to_string(), "cdn.sora.test".to_string()]
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .egress
-                .rate_per_minute
-                .expect("rate cap")
-                .get(),
-            120
-        );
-        assert_eq!(
-            actual
-                .soracloud_runtime
-                .egress
-                .max_bytes_per_minute
-                .expect("byte cap")
-                .get(),
-            262_144
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.hub_base_url,
-            "https://mirror.hf.test"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.api_base_url,
-            "https://mirror.hf.test/api"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.inference_base_url,
-            "https://router.hf.test/hf-inference/models"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.request_timeout,
-            StdDuration::from_millis(21_000)
-        );
-        assert!(!actual.soracloud_runtime.hf.local_execution_enabled);
-        assert_eq!(
-            actual.soracloud_runtime.hf.local_runner_program,
-            "python3.12"
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.local_runner_timeout,
-            StdDuration::from_millis(45_000)
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.model_host_heartbeat_ttl,
-            StdDuration::from_millis(18_000)
-        );
-        assert!(!actual.soracloud_runtime.hf.allow_inference_bridge_fallback);
-        assert_eq!(actual.soracloud_runtime.hf.import_max_files, 48);
-        assert_eq!(actual.soracloud_runtime.hf.import_max_file_bytes, 777_777);
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_max_total_bytes,
-            9_999_999
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.model_info_max_response_bytes,
-            1_234_567
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.inference_max_response_bytes,
-            7_654_321
-        );
-        assert_eq!(
-            actual.soracloud_runtime.hf.import_file_allowlist,
-            vec!["*.safetensors".to_string(), "config.json".to_string()]
-        );
-        let credential_provider = actual
-            .soracloud_runtime
-            .hf
-            .inference_credential_provider
-            .as_ref()
-            .expect("credential-provider binding");
-        assert_eq!(
-            credential_provider.handle,
-            "kms://soracloud/hf-inference-primary"
-        );
-        assert_eq!(credential_provider.revision, 7);
-        assert_eq!(credential_provider.policy_digest, [0xA7; 32]);
-    }
-
+    include!("user/zk_prover_report_retention_tests.rs");
+    include!("user/query_fanout_memory_tests.rs");
+    include!("user/app_routed_read_body_timeout_tests.rs");
+    include!("user/operator_signature_body_timeout_tests.rs");
+    include!("user/verified_source_ingress_tests.rs");
+    include!("user/iso_bridge_store_memory_tests.rs");
+    include!("user/sorafs_moderation_query_bound_tests.rs");
     include!("user/runtime_tail_tests.rs");
 }
+
+#[cfg(test)]
+#[path = "user/torii_faucet_tests.rs"]
+mod torii_faucet_split_tests;
+
+#[cfg(test)]
+#[path = "user/sorafs_evidence_viewer_config_tests.rs"]
+mod sorafs_evidence_viewer_config_split_tests;
 
 #[cfg(test)]
 #[path = "user/settlement_offline_tests.rs"]

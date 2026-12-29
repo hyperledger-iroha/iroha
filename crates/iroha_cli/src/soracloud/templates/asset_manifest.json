@@ -1,0 +1,282 @@
+{
+  "schema": "iroha_cli.soracloud.template-assets.v1",
+  "asset_count": 27,
+  "assets": [
+    {
+      "order": 0,
+      "path": "hayahi_app_readme.md",
+      "bytes": 2290,
+      "sha256": "da786d80aeb67c2418f6b1cde6080a1042e934b9e339ade22fcec3b629371fd1",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 1,
+      "path": "hayahi_app_root_package_json.json",
+      "bytes": 189,
+      "sha256": "11b1a4377ace23ed83a77b7a115b90f19e4aa5fe226b8a010864cdfe8bede9e8",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 2,
+      "path": "http_service_build_and_sync_sh.sh",
+      "bytes": 437,
+      "sha256": "926e42407c5b6f4f5de268e3053ec7903cf011f1adaa11fb64d1e49171176877",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PRELUDE_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_BUNDLE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 3,
+      "path": "http_service_build_sh.sh",
+      "bytes": 456,
+      "sha256": "909608651d2cd550178958484950b175fa575339ccc96d942238fdcb32c59db6",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_BUNDLE_NAME_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_PRELUDE_DISPLAY__"
+      ]
+    },
+    {
+      "order": 4,
+      "path": "http_service_readme.md",
+      "bytes": 6858,
+      "sha256": "09c594db4ebd1ce1e747d76ce671716f00e13b1e93fc8c6032bf95baf4f96ab8",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 5,
+      "path": "http_service_server_mjs.mjs",
+      "bytes": 2598,
+      "sha256": "269151057c7f5b1aed419b7af021123453c69c16a1cb7c24bd42e2f21fc844ba",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DEBUG__"
+      ]
+    },
+    {
+      "order": 6,
+      "path": "pii_app_frontend_package_json.json",
+      "bytes": 388,
+      "sha256": "b68a807f8183150356a1f262a9a3c7f6b662f6f016829a2ef4da8aed01233932",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 7,
+      "path": "pii_app_readme.md",
+      "bytes": 2309,
+      "sha256": "82f6b1ae9fe97fe3a34e40289e8e603e7ac58fb6a66bb2062720685b7cdc3fd7",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 8,
+      "path": "pii_app_root_package_json.json",
+      "bytes": 303,
+      "sha256": "5e83aef7ed3b90cd9ff9a1dc3779fd3fbc88f4688d89726e5fcb4fb4bd57c087",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 9,
+      "path": "single_api_api_dev_server_mjs.mjs",
+      "bytes": 1007,
+      "sha256": "ec2063f689e199c6eed76f14651e8742e7cba14b90bd186415751564e470a19e",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DEBUG__"
+      ]
+    },
+    {
+      "order": 10,
+      "path": "single_api_api_readme.md",
+      "bytes": 1054,
+      "sha256": "3c30bdce7b6e05567ba4bdd74182f9932ec0aa97768b0c3f6b5987a70f7f89f5",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 11,
+      "path": "single_api_app_readme.md",
+      "bytes": 4523,
+      "sha256": "b409b7d7073c5ec0d2ed908e6887e0b40c3eff45d31b6c1e5cf6d978e65bd4bc",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 12,
+      "path": "site_app_vue.vue",
+      "bytes": 418,
+      "sha256": "a472e9612813ffa98096273e3c296eee71e0cad2465c82c0ba00635744f05e12",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 13,
+      "path": "site_package_json.json",
+      "bytes": 380,
+      "sha256": "f71daa2838ddd31afd558114648a02ef46dba24b5ce8bea3775d6e5ee4b39c24",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 14,
+      "path": "site_readme.md",
+      "bytes": 1023,
+      "sha256": "2a7a03858a2460684ec5bf4a3fce6467120d8bf425e42a86ed6ffbbac31136c9",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_DNS_HOST_DISPLAY__"
+      ]
+    },
+    {
+      "order": 15,
+      "path": "split_app_existing_repo_readme.md",
+      "bytes": 1408,
+      "sha256": "d9d63cd3b7872788062bc59a19f76e2ba2ef78d56d63eec02dde4e9f40e47362",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 16,
+      "path": "split_app_frontend_app_vue.vue",
+      "bytes": 5745,
+      "sha256": "638b47ed612e9ea160e853961c9b75c0217cb388b1c63854a3a0023084835447",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 17,
+      "path": "split_app_frontend_package_json.json",
+      "bytes": 431,
+      "sha256": "79583a7ce0c316005f42dbee7f8d12e2a39288f72c385048aafcda30a8cf8ac6",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 18,
+      "path": "split_app_live_readme.md",
+      "bytes": 1869,
+      "sha256": "43cda6d7cae6397ba63b0d7e0d20546badfa3e6a4799d9b7228354c39e098f94",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 19,
+      "path": "split_app_live_server_mjs.mjs",
+      "bytes": 8307,
+      "sha256": "ee6c989dbf502f4e0eecdb986b4f7c3fe5412b34698b03cf64869cbf0ad8d81e",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DEBUG__"
+      ]
+    },
+    {
+      "order": 20,
+      "path": "split_app_readme.md",
+      "bytes": 6936,
+      "sha256": "91848599abd1e9a3bd124e5a68c37918fda0ba66a8a6e55611e21d3eb11048cd",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__",
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 21,
+      "path": "split_app_vault_contract_ko.ko",
+      "bytes": 1977,
+      "sha256": "23942ae8db76a30027dd57eec312aac3d170dba9dfc003f96714ad267933c363",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SEIYAKU_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 22,
+      "path": "split_app_vault_dev_server_mjs.mjs",
+      "bytes": 5490,
+      "sha256": "b17d8c13fbb7a35bc91f6d7e4db2125addb8ed0f1b1f3eee361f653f35972127",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DEBUG__"
+      ]
+    },
+    {
+      "order": 23,
+      "path": "split_app_vault_readme.md",
+      "bytes": 878,
+      "sha256": "54ccc5f27bddb0960e54adde562d2e45c7381cb8186c20495f78492710cfa3c1",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 24,
+      "path": "webapp_frontend_package_json.json",
+      "bytes": 384,
+      "sha256": "11e38e5a49812fa17343977537072b8314fe867a5b1bc028a2d58aef3b870663",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 25,
+      "path": "webapp_readme.md",
+      "bytes": 1906,
+      "sha256": "e293dea1ca5ca2ec99498fa6e88181be7ee576ad3c3dd521a9ffc3975873c480",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__"
+      ]
+    },
+    {
+      "order": 26,
+      "path": "webapp_root_package_json.json",
+      "bytes": 302,
+      "sha256": "20a9dba27bc5545eab1b889a697ec754cef0c93b66323da7d11d29e6fbdea2b7",
+      "consumer_count": 1,
+      "markers": [
+        "__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__"
+      ]
+    }
+  ]
+}

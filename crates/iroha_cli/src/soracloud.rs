@@ -5,8 +5,9 @@
 //! locally and then call the authoritative Soracloud control plane through
 //! Torii. Model-training, Hugging Face shared-lease, and weight-lifecycle
 //! helpers also execute through live Torii endpoints. Outbound mutation DTOs
-//! carry signed provenance only; account identity is authenticated by the HTTP
-//! signature/witness headers and private keys never enter request JSON.
+//! carry signed provenance only; single-signature account headers use canonical
+//! lowercase hex while signed bodies and paths retain I105. Protected GETs
+//! require the exact NetworkId and local key.
 
 use std::{
     cell::RefCell,
@@ -19,10 +20,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use base64::Engine as _;
 use eyre::{Report, Result, WrapErr, eyre};
 use iroha::{
-    client::Client,
+    client::{
+        CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1, Client, canonical_network_request_hash,
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+        canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+        canonical_request_witness_header_value,
+    },
     config::Config as ClientConfig,
     data_model::{
         Encode,
@@ -88,10 +93,7 @@ use iroha_core::soracloud_runtime::{
 };
 use iroha_crypto::{Hash, KeyPair, Signature};
 use iroha_primitives::{json::Json, numeric::Quantity};
-use norito::{
-    json::{self, JsonDeserialize, JsonSerialize},
-    to_bytes,
-};
+use norito::json::{self, JsonDeserialize, JsonSerialize};
 use rand::{
     rand_core::{TryCryptoRng, TryRngCore as _},
     rngs::OsRng,
@@ -100,6 +102,7 @@ use reqwest::{
     blocking::Client as BlockingHttpClient,
     header::{self, HeaderValue},
 };
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 use sorafs_car::{
     CarBuildPlan, CarChunk, CarWriter,
@@ -159,6 +162,8 @@ const HEADER_IROHA_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const HEADER_IROHA_NONCE: &str = "X-Iroha-Nonce";
 const HEADER_IROHA_SIGNATURE: &str = "X-Iroha-Signature";
 const HEADER_IROHA_WITNESS: &str = "X-Iroha-Witness";
+const SORACLOUD_HTTP_WITNESS_FILE_MAX_BYTES_V1: u64 =
+    (CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1 * 2) as u64;
 
 thread_local! {
     static SORACLOUD_SUBMISSION_CONFIG: RefCell<Option<ClientConfig>> = const { RefCell::new(None) };
@@ -220,7 +225,7 @@ pub enum ServiceCommand {
     /// Recompute Soracloud manifest hashes after local edits or bundle rebuilds.
     SyncManifests(SyncManifestsArgs),
     /// Validate manifests and register a new service deployment.
-    Deploy(DeployArgs),
+    Deploy(ServiceMutationArgs),
     /// Show authoritative Soracloud service state (all services or one service).
     Status(StatusArgs),
     /// Record or replace an authoritative service config entry.
@@ -236,7 +241,7 @@ pub enum ServiceCommand {
     /// Query authoritative service secret state.
     SecretStatus(SecretStatusArgs),
     /// Validate manifests and upgrade an existing deployed service.
-    Upgrade(UpgradeArgs),
+    Upgrade(ServiceMutationArgs),
     /// Roll back a deployed service to a previous (or specified) version.
     Rollback(RollbackArgs),
     /// Advance or fail a rollout step using health-gated canary controls.
@@ -395,35 +400,21 @@ impl AppCommand {
     }
 
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let account = context.config().account.clone();
+        let key_pair = context.config().key_pair.clone();
         match self {
             Self::Init(args) => context.print_data(&args.run()?),
             Self::LocalPlan(args) => context.print_data(&args.run()?),
             Self::Doctor(args) => context.print_data(&args.run()?),
             Self::LocalDev(args) => context.print_data(&args.run()?),
             Self::BuildAndSync(args) => context.print_data(&args.run()?),
-            Self::Simulate(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::Release(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::Simulate(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::Release(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::Deploy(args) => {
-                let output = args.run(
-                    MutationMode::Deploy,
-                    &context.config().account,
-                    &context.config().key_pair,
-                )?;
-                context.print_data(&output)
+                context.print_data(&args.run(MutationMode::Deploy, &account, &key_pair)?)
             }
             Self::Upgrade(args) => {
-                let output = args.run(
-                    MutationMode::Upgrade,
-                    &context.config().account,
-                    &context.config().key_pair,
-                )?;
-                context.print_data(&output)
+                context.print_data(&args.run(MutationMode::Upgrade, &account, &key_pair)?)
             }
             Self::Status(args) => context.print_data(&args.run()?),
         }
@@ -471,6 +462,8 @@ impl ServiceCommand {
     }
 
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let account = context.config().account.clone();
+        let key_pair = context.config().key_pair.clone();
         match self {
             Self::Init(args) => context.print_data(&args.run()?),
             Self::BundlePack(args) => context.print_data(&args.run()?),
@@ -481,48 +474,20 @@ impl ServiceCommand {
             Self::UpgradeWorkspace(args) => context.print_data(&args.run(MutationMode::Upgrade)?),
             Self::SyncManifests(args) => context.print_data(&args.run()?),
             Self::Deploy(args) => {
-                let output = args.run(
-                    MutationMode::Deploy,
-                    &context.config().account,
-                    &context.config().key_pair,
-                )?;
-                context.print_data(&output)
+                context.print_data(&args.run(MutationMode::Deploy, &account, &key_pair)?)
             }
             Self::Status(args) => context.print_data(&args.run()?),
-            Self::ConfigSet(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::ConfigDelete(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::ConfigSet(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::ConfigDelete(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::ConfigStatus(args) => context.print_data(&args.run()?),
-            Self::SecretSet(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::SecretDelete(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::SecretSet(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::SecretDelete(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::SecretStatus(args) => context.print_data(&args.run()?),
             Self::Upgrade(args) => {
-                let output = args.run(
-                    MutationMode::Upgrade,
-                    &context.config().account,
-                    &context.config().key_pair,
-                )?;
-                context.print_data(&output)
+                context.print_data(&args.run(MutationMode::Upgrade, &account, &key_pair)?)
             }
-            Self::Rollback(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::Rollout(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::Rollback(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::Rollout(args) => context.print_data(&args.run(&account, &key_pair)?),
         }
     }
 }
@@ -536,49 +501,20 @@ impl AgentCommand {
     }
 
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let key_pair = context.config().key_pair.clone();
         match self {
-            Self::Deploy(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::LeaseRenew(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::Restart(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::Deploy(args) => context.print_data(&args.run(&key_pair)?),
+            Self::LeaseRenew(args) => context.print_data(&args.run(&key_pair)?),
+            Self::Restart(args) => context.print_data(&args.run(&key_pair)?),
             Self::Status(args) => context.print_data(&args.run()?),
-            Self::WalletSpend(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::WalletApprove(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::PolicyRevoke(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::MessageSend(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::MessageAck(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::WalletSpend(args) => context.print_data(&args.run(&key_pair)?),
+            Self::WalletApprove(args) => context.print_data(&args.run(&key_pair)?),
+            Self::PolicyRevoke(args) => context.print_data(&args.run(&key_pair)?),
+            Self::MessageSend(args) => context.print_data(&args.run(&key_pair)?),
+            Self::MessageAck(args) => context.print_data(&args.run(&key_pair)?),
             Self::MailboxStatus(args) => context.print_data(&args.run()?),
-            Self::ArtifactAllow(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::AutonomyRun(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::ArtifactAllow(args) => context.print_data(&args.run(&key_pair)?),
+            Self::AutonomyRun(args) => context.print_data(&args.run(&key_pair)?),
             Self::AutonomyStatus(args) => context.print_data(&args.run()?),
         }
     }
@@ -598,56 +534,25 @@ impl ModelCommand {
     }
 
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let account = context.config().account.clone();
+        let key_pair = context.config().key_pair.clone();
         match self {
-            Self::TrainingJobStart(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::TrainingJobCheckpoint(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::TrainingJobRetry(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::TrainingJobStart(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::TrainingJobCheckpoint(args) => context.print_data(&args.run(&key_pair)?),
+            Self::TrainingJobRetry(args) => context.print_data(&args.run(&key_pair)?),
             Self::TrainingJobStatus(args) => context.print_data(&args.run()?),
-            Self::ArtifactRegister(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::ArtifactRegister(args) => context.print_data(&args.run(&key_pair)?),
             Self::ArtifactStatus(args) => context.print_data(&args.run()?),
-            Self::WeightRegister(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::WeightPromote(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::WeightRollback(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::WeightRegister(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::WeightPromote(args) => context.print_data(&args.run(&key_pair)?),
+            Self::WeightRollback(args) => context.print_data(&args.run(&key_pair)?),
             Self::WeightStatus(args) => context.print_data(&args.run()?),
             Self::UploadEncryptionRecipient(args) => context.print_data(&args.run()?),
-            Self::UploadRegister(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::UploadRegister(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::UploadStatus(args) => context.print_data(&args.run()?),
-            Self::HostAdvertise(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::HostHeartbeat(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::HostWithdraw(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::HostAdvertise(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::HostHeartbeat(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::HostWithdraw(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::HostStatus(args) => context.print_data(&args.run()?),
         }
     }
@@ -659,20 +564,13 @@ impl HfCommand {
     }
 
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let account = context.config().account.clone();
+        let key_pair = context.config().key_pair.clone();
         match self {
-            Self::Deploy(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::Deploy(args) => context.print_data(&args.run(&account, &key_pair)?),
             Self::Status(args) => context.print_data(&args.run()?),
-            Self::LeaseLeave(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
-            Self::LeaseRenew(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
-            }
+            Self::LeaseLeave(args) => context.print_data(&args.run(&account, &key_pair)?),
+            Self::LeaseRenew(args) => context.print_data(&args.run(&account, &key_pair)?),
         }
     }
 }
@@ -740,9 +638,7 @@ impl InitArgs {
             .service_name
             .parse()
             .wrap_err("invalid --service-name for soracloud scaffold")?;
-        if self.service_version.trim().is_empty() {
-            return Err(eyre!("--service-version must not be empty"));
-        }
+        ensure_nonempty_arg("--service-version", &self.service_version)?;
 
         let mut container =
             load_json::<SoraContainerManifestV1>(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST))?;
@@ -952,132 +848,15 @@ pub struct LocalDevArgs {
 
 impl LocalDevArgs {
     fn run(self) -> Result<ServiceWorkspaceScriptOutput> {
-        let plan = build_service_workspace_plan(&self.container, &self.service)?;
-        let ServiceWorkspacePlan {
-            service_name,
-            execution_plane,
-            runtime,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
-            workspace_dir: _,
-            workspace_scripts,
-            notes,
-        } = plan;
-        let script_path =
-            resolve_service_workspace_script(&self.container, &self.service, "dev.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let command = vec!["./dev.sh".to_owned()];
-
-        if self.dry_run {
-            return Ok(ServiceWorkspaceScriptOutput {
-                service_name,
-                container_manifest_path: self.container.to_string_lossy().into_owned(),
-                service_manifest_path: self.service.to_string_lossy().into_owned(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "dev.sh".to_owned(),
-                mode: "dry_run".to_owned(),
-                execution_plane,
-                runtime,
-                workspace_scripts,
-                route_host,
-                route_path_prefix,
-                route_visibility,
-                replica_count,
-                state_binding_count,
-                lease_volume_count,
-                handler_count,
-                routes,
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-
-        let status = ProcessCommand::new(&script_path)
-            .current_dir(&working_dir)
-            .status()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to run local dev script `{}` resolved from `{}` and `{}`",
-                    script_path.display(),
-                    self.container.display(),
-                    self.service.display()
-                )
-            })?;
-        let exit_status = status.code();
-        if exit_status == Some(130) {
-            let mut notes = notes;
-            notes.push(
-                "local dev entrypoint exited with status 130; treating the session as an interactive interrupt"
-                    .to_owned(),
-            );
-            return Ok(ServiceWorkspaceScriptOutput {
-                service_name,
-                container_manifest_path: self.container.to_string_lossy().into_owned(),
-                service_manifest_path: self.service.to_string_lossy().into_owned(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "dev.sh".to_owned(),
-                mode: "interrupted".to_owned(),
-                execution_plane,
-                runtime,
-                workspace_scripts,
-                route_host,
-                route_path_prefix,
-                route_visibility,
-                replica_count,
-                state_binding_count,
-                lease_volume_count,
-                handler_count,
-                routes,
-                command,
-                exit_status,
-                notes,
-            });
-        }
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "local dev script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-
-        Ok(ServiceWorkspaceScriptOutput {
-            service_name,
-            container_manifest_path: self.container.to_string_lossy().into_owned(),
-            service_manifest_path: self.service.to_string_lossy().into_owned(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: "dev.sh".to_owned(),
-            mode: "completed".to_owned(),
-            execution_plane,
-            runtime,
-            workspace_scripts,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
-            command,
-            exit_status,
-            notes,
-        })
+        run_service_workspace_script(
+            &self.container,
+            &self.service,
+            "dev.sh",
+            "local dev",
+            self.dry_run,
+            true,
+            None,
+        )
     }
 }
 
@@ -1097,105 +876,154 @@ pub struct BuildAndSyncArgs {
 
 impl BuildAndSyncArgs {
     fn run(self) -> Result<ServiceWorkspaceScriptOutput> {
-        let plan = build_service_workspace_plan(&self.container, &self.service)?;
-        let ServiceWorkspacePlan {
-            service_name,
-            execution_plane,
-            runtime,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
-            workspace_dir: _,
-            workspace_scripts,
-            notes,
-        } = plan;
-        let script_path =
-            resolve_service_workspace_script(&self.container, &self.service, "build-and-sync.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let command = vec!["./build-and-sync.sh".to_owned()];
-
-        if self.dry_run {
-            return Ok(ServiceWorkspaceScriptOutput {
-                service_name,
-                container_manifest_path: self.container.to_string_lossy().into_owned(),
-                service_manifest_path: self.service.to_string_lossy().into_owned(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "build-and-sync.sh".to_owned(),
-                mode: "dry_run".to_owned(),
-                execution_plane,
-                runtime,
-                workspace_scripts,
-                route_host,
-                route_path_prefix,
-                route_visibility,
-                replica_count,
-                state_binding_count,
-                lease_volume_count,
-                handler_count,
-                routes,
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-
-        let status = ProcessCommand::new(&script_path)
-            .current_dir(&working_dir)
-            .status()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to run build-and-sync script `{}` resolved from `{}` and `{}`",
-                    script_path.display(),
-                    self.container.display(),
-                    self.service.display()
-                )
-            })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "build-and-sync script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-
-        let mut notes = notes;
-        notes.push("build-and-sync completed through the manifest-adjacent root script".to_owned());
-        Ok(ServiceWorkspaceScriptOutput {
-            service_name,
-            container_manifest_path: self.container.to_string_lossy().into_owned(),
-            service_manifest_path: self.service.to_string_lossy().into_owned(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: "build-and-sync.sh".to_owned(),
-            mode: "completed".to_owned(),
-            execution_plane,
-            runtime,
-            workspace_scripts,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
-            command,
-            exit_status,
-            notes,
-        })
+        run_service_workspace_script(
+            &self.container,
+            &self.service,
+            "build-and-sync.sh",
+            "build-and-sync",
+            self.dry_run,
+            false,
+            Some("build-and-sync completed through the manifest-adjacent root script"),
+        )
     }
+}
+
+struct WorkspaceProcess {
+    working_dir: PathBuf,
+    mode: &'static str,
+    exit_status: Option<i32>,
+    notes: Vec<String>,
+}
+
+fn run_workspace_process(
+    script_path: &Path,
+    script_label: &str,
+    source_context: &str,
+    dry_run: bool,
+    interrupted_is_success: bool,
+) -> Result<WorkspaceProcess> {
+    let working_dir = script_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if dry_run {
+        return Ok(WorkspaceProcess {
+            working_dir,
+            mode: "dry_run",
+            exit_status: None,
+            notes: Vec::new(),
+        });
+    }
+
+    let status = ProcessCommand::new(script_path)
+        .current_dir(&working_dir)
+        .status()
+        .wrap_err_with(|| {
+            format!(
+                "failed to run {script_label} script `{}` resolved from {source_context}",
+                script_path.display()
+            )
+        })?;
+    let exit_status = status.code();
+    if interrupted_is_success && exit_status == Some(130) {
+        return Ok(WorkspaceProcess {
+            working_dir,
+            mode: "interrupted",
+            exit_status,
+            notes: vec![
+                "local dev entrypoint exited with status 130; treating the session as an interactive interrupt"
+                    .to_owned(),
+            ],
+        });
+    }
+    if !status.success() {
+        let rendered_status = exit_status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "terminated by signal".to_owned());
+        return Err(eyre!(
+            "{script_label} script `{}` exited with status {rendered_status}",
+            script_path.display()
+        ));
+    }
+    Ok(WorkspaceProcess {
+        working_dir,
+        mode: "completed",
+        exit_status,
+        notes: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_service_workspace_script(
+    container: &Path,
+    service: &Path,
+    script_name: &'static str,
+    script_label: &'static str,
+    dry_run: bool,
+    interrupted_is_success: bool,
+    completion_note: Option<&'static str>,
+) -> Result<ServiceWorkspaceScriptOutput> {
+    let ServiceWorkspacePlan {
+        service_name,
+        execution_plane,
+        runtime,
+        route_host,
+        route_path_prefix,
+        route_visibility,
+        replica_count,
+        state_binding_count,
+        lease_volume_count,
+        handler_count,
+        routes,
+        workspace_dir: _,
+        workspace_scripts,
+        mut notes,
+    } = build_service_workspace_plan(container, service)?;
+    let script_path = resolve_service_workspace_script(container, service, script_name)?;
+    let command = vec![format!("./{script_name}")];
+    let source_context = format!("`{}` and `{}`", container.display(), service.display());
+    let WorkspaceProcess {
+        working_dir,
+        mode,
+        exit_status,
+        notes: process_notes,
+    } = run_workspace_process(
+        &script_path,
+        script_label,
+        &source_context,
+        dry_run,
+        interrupted_is_success,
+    )?;
+    notes.extend(process_notes);
+    if mode == "completed"
+        && let Some(completion_note) = completion_note
+    {
+        notes.push(completion_note.to_owned());
+    }
+
+    Ok(ServiceWorkspaceScriptOutput {
+        service_name,
+        container_manifest_path: container.to_string_lossy().into_owned(),
+        service_manifest_path: service.to_string_lossy().into_owned(),
+        working_dir: working_dir.to_string_lossy().into_owned(),
+        script_path: script_path.to_string_lossy().into_owned(),
+        script_name: script_name.to_owned(),
+        mode: mode.to_owned(),
+        execution_plane,
+        runtime,
+        workspace_scripts,
+        route_host,
+        route_path_prefix,
+        route_visibility,
+        replica_count,
+        state_binding_count,
+        lease_volume_count,
+        handler_count,
+        routes,
+        command,
+        exit_status,
+        notes,
+    })
 }
 
 /// Arguments for `soracloud service deploy` and `soracloud service upgrade`.
@@ -1213,15 +1041,8 @@ pub struct WorkspaceMutationArgs {
     /// Optional JSON file containing a map of inline secret envelopes committed atomically with deploy or upgrade.
     #[arg(long, value_name = "PATH")]
     initial_secrets: Option<PathBuf>,
-    /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token forwarded to the workspace entrypoint through `API_TOKEN`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout forwarded to the underlying deploy or upgrade command.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
     /// Print the resolved deploy or upgrade command plan without executing it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -1253,14 +1074,14 @@ impl WorkspaceMutationArgs {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
+        let torii_url = require_torii_url(self.control.torii_url.as_deref())?.to_owned();
         let initial_configs =
             canonicalize_cli_arg_path(self.initial_configs.as_deref(), "--initial-configs")?;
         let initial_secrets =
             canonicalize_cli_arg_path(self.initial_secrets.as_deref(), "--initial-secrets")?;
         let command = build_service_workspace_mutation_command(
             script_name,
-            self.timeout_secs,
+            self.control.timeout_secs,
             initial_configs.as_deref(),
             initial_secrets.as_deref(),
         );
@@ -1269,82 +1090,58 @@ impl WorkspaceMutationArgs {
             "{} will run through the manifest-adjacent root script after exporting TORII_URL",
             mode.label_lowercase()
         ));
-        if self.api_token.is_some() {
+        if self.control.api_token.is_some() {
             notes.push(
                 "API token will be forwarded through API_TOKEN instead of the command line"
                     .to_owned(),
             );
         }
 
-        if self.dry_run {
-            return Ok(ServiceWorkspaceMutationScriptOutput {
-                service_name,
-                container_manifest_path: self.container.to_string_lossy().into_owned(),
-                service_manifest_path: self.service.to_string_lossy().into_owned(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: script_name.to_owned(),
-                mode: "dry_run".to_owned(),
-                execution_plane,
-                runtime,
-                workspace_scripts,
-                route_host,
-                route_path_prefix,
-                route_visibility,
-                replica_count,
-                state_binding_count,
-                lease_volume_count,
-                handler_count,
-                routes,
-                torii_url,
-                uses_api_token: self.api_token.is_some(),
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-
-        let mut process = ProcessCommand::new(&script_path);
-        process
-            .current_dir(&working_dir)
-            .env("TORII_URL", &torii_url);
-        if let Some(api_token) = self.api_token.as_deref() {
-            process.env("API_TOKEN", api_token);
-        }
-        if let Some(path) = initial_configs.as_deref() {
-            process.arg("--initial-configs").arg(path);
-        }
-        if let Some(path) = initial_secrets.as_deref() {
-            process.arg("--initial-secrets").arg(path);
-        }
-        process
-            .arg("--timeout-secs")
-            .arg(self.timeout_secs.to_string());
-        let status = process.status().wrap_err_with(|| {
-            format!(
-                "failed to run {} script `{}` resolved from `{}` and `{}`",
-                mode.label_lowercase(),
-                script_path.display(),
-                self.container.display(),
-                self.service.display()
-            )
-        })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "{} script `{}` exited with status {rendered_status}",
-                mode.label_lowercase(),
-                script_path.display()
+        let (process_mode, exit_status) = if self.dry_run {
+            ("dry_run", None)
+        } else {
+            let mut process = ProcessCommand::new(&script_path);
+            process
+                .current_dir(&working_dir)
+                .env("TORII_URL", &torii_url);
+            if let Some(api_token) = self.control.api_token.as_deref() {
+                process.env("API_TOKEN", api_token);
+            }
+            if let Some(path) = initial_configs.as_deref() {
+                process.arg("--initial-configs").arg(path);
+            }
+            if let Some(path) = initial_secrets.as_deref() {
+                process.arg("--initial-secrets").arg(path);
+            }
+            process
+                .arg("--timeout-secs")
+                .arg(self.control.timeout_secs.to_string());
+            let status = process.status().wrap_err_with(|| {
+                format!(
+                    "failed to run {} script `{}` resolved from `{}` and `{}`",
+                    mode.label_lowercase(),
+                    script_path.display(),
+                    self.container.display(),
+                    self.service.display()
+                )
+            })?;
+            let exit_status = status.code();
+            if !status.success() {
+                let rendered_status = exit_status
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "terminated by signal".to_owned());
+                return Err(eyre!(
+                    "{} script `{}` exited with status {rendered_status}",
+                    mode.label_lowercase(),
+                    script_path.display()
+                ));
+            }
+            notes.push(format!(
+                "{} completed through the manifest-adjacent root script",
+                mode.label_lowercase()
             ));
-        }
-
-        notes.push(format!(
-            "{} completed through the manifest-adjacent root script",
-            mode.label_lowercase()
-        ));
+            ("completed", exit_status)
+        };
         Ok(ServiceWorkspaceMutationScriptOutput {
             service_name,
             container_manifest_path: self.container.to_string_lossy().into_owned(),
@@ -1352,7 +1149,7 @@ impl WorkspaceMutationArgs {
             working_dir: working_dir.to_string_lossy().into_owned(),
             script_path: script_path.to_string_lossy().into_owned(),
             script_name: script_name.to_owned(),
-            mode: "completed".to_owned(),
+            mode: process_mode.to_owned(),
             execution_plane,
             runtime,
             workspace_scripts,
@@ -1365,7 +1162,7 @@ impl WorkspaceMutationArgs {
             handler_count,
             routes,
             torii_url,
-            uses_api_token: self.api_token.is_some(),
+            uses_api_token: self.control.api_token.is_some(),
             command,
             exit_status,
             notes,
@@ -1428,6 +1225,12 @@ impl AppInitArgs {
                 "--existing-repo is only supported with --template split-app"
             ));
         }
+        fs::create_dir_all(&self.output_dir).wrap_err_with(|| {
+            format!(
+                "failed to create output directory {}",
+                self.output_dir.display()
+            )
+        })?;
         match self.template {
             AppInitTemplate::SingleApi => self.run_single_api(),
             AppInitTemplate::SplitApp => self.run_split_app(),
@@ -1435,13 +1238,6 @@ impl AppInitArgs {
     }
 
     fn run_single_api(self) -> Result<AppInitOutput> {
-        fs::create_dir_all(&self.output_dir).wrap_err_with(|| {
-            format!(
-                "failed to create output directory {}",
-                self.output_dir.display()
-            )
-        })?;
-
         let app_name = normalized_service_label(&self.app_name);
         let host = self.resolve_public_host(&app_name)?;
         let public_url = format!("https://{host}");
@@ -1476,23 +1272,10 @@ impl AppInitArgs {
 
         service.service_name = api_service_name.clone();
         service.service_version = self.app_version.clone();
-        service.route = Some(SoraRouteTargetV1 {
-            host: host.clone(),
-            path_prefix: "/api".to_owned(),
-            service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-            visibility: SoraRouteVisibilityV1::Public,
-            tls_mode: SoraTlsModeV1::Required,
-        });
+        service.route = Some(public_route(host.clone(), "/api", 8787));
         service.replicas = NonZeroU16::new(2).expect("nonzero literal");
         service.state_bindings.clear();
-        service.handlers = vec![service_handler(
-            "healthz",
-            SoraServiceHandlerClassV1::Query,
-            "serve_healthz",
-            Some("/healthz"),
-            SoraCertifiedResponsePolicyV1::AuditReceipt,
-            None,
-        )];
+        service.handlers = vec![query_handler("healthz", "serve_healthz", "/healthz")];
         service.artifacts.clear();
         let container_hash = Hash::new(Encode::encode(&container));
         service.container.manifest_hash = container_hash;
@@ -1546,13 +1329,6 @@ impl AppInitArgs {
     }
 
     fn run_split_app(self) -> Result<AppInitOutput> {
-        fs::create_dir_all(&self.output_dir).wrap_err_with(|| {
-            format!(
-                "failed to create output directory {}",
-                self.output_dir.display()
-            )
-        })?;
-
         let app_name = normalized_service_label(&self.app_name);
         let host = self.resolve_public_host(&app_name)?;
         let public_url = format!("https://{host}");
@@ -1649,9 +1425,7 @@ impl AppInitArgs {
             return Ok(format!("{default_host}.sora"));
         };
         let host = host.trim();
-        if host.is_empty() {
-            return Err(eyre!("--public-host must not be empty"));
-        }
+        ensure_nonempty_arg("--public-host", host)?;
         if host.contains("://") || host.contains('/') {
             return Err(eyre!("--public-host must be a hostname only, got `{host}`"));
         }
@@ -1663,9 +1437,7 @@ impl AppInitArgs {
             return Ok(default_dist_dir.to_owned());
         };
         let dist_dir = dist_dir.trim();
-        if dist_dir.is_empty() {
-            return Err(eyre!("--static-site-dist-dir must not be empty"));
-        }
+        ensure_nonempty_arg("--static-site-dist-dir", dist_dir)?;
         Ok(dist_dir.to_owned())
     }
 }
@@ -1676,15 +1448,8 @@ pub struct AppDeployArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
     manifest: PathBuf,
-    /// Torii base URL to execute deploy/upgrade against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AppDeployArgs {
@@ -1717,7 +1482,8 @@ impl AppDeployArgs {
             &manifest_path,
         )?;
         let routes = build_app_local_plan_output(&manifest_path)?.routes;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
+        let live = self.control.client()?;
+        let torii_url = live.torii_url.to_owned();
 
         let mode_label = match mode {
             MutationMode::Deploy => "deploy",
@@ -1735,7 +1501,7 @@ impl AppDeployArgs {
                     &torii_url,
                     authority,
                     key_pair,
-                    self.timeout_secs,
+                    live.timeout_secs,
                 )
             })
             .transpose()?;
@@ -1768,43 +1534,21 @@ impl AppDeployArgs {
                 service: service_manifest_payload,
             };
             bundle.validate_for_admission()?;
-            let is_hosted_http = bundle.service.execution_plane
-                == SoraServiceExecutionPlaneV1::HttpService
-                && bundle.container.runtime == SoraContainerRuntimeV1::Inrou;
-            let is_deterministic = bundle.service.execution_plane
-                == SoraServiceExecutionPlaneV1::DeterministicService
-                && bundle.container.runtime == SoraContainerRuntimeV1::Ivm;
+            let projection = project_app_service(
+                &container_manifest,
+                &service_manifest,
+                &manifest_dir,
+                &bundle.container,
+                &bundle.service,
+            );
+            let is_hosted_http = projection.is_hosted_http;
+            let is_deterministic = projection.is_deterministic;
             if is_hosted_http {
                 hosted_http_service_count += 1;
             }
             if is_deterministic {
                 deterministic_service_count += 1;
             }
-            let service_workspace_dir =
-                app_service_workspace_dir(&container_manifest, &service_manifest);
-            let workspace_dir = service_workspace_dir
-                .clone()
-                .unwrap_or_else(|| manifest_dir.clone())
-                .to_string_lossy()
-                .into_owned();
-            let workspace_scripts = app_service_workspace_scripts(service_workspace_dir.as_deref());
-            let execution_plane = format!("{:?}", bundle.service.execution_plane);
-            let runtime = format!("{:?}", bundle.container.runtime);
-            let route_host = bundle
-                .service
-                .route
-                .as_ref()
-                .map(|route| route.host.clone());
-            let route_path_prefix = bundle
-                .service
-                .route
-                .as_ref()
-                .map(|route| route.path_prefix.clone());
-            let route_visibility = bundle
-                .service
-                .route
-                .as_ref()
-                .map(|route| format!("{:?}", route.visibility));
             let mut initial_service_configs = load_initial_service_configs(
                 service
                     .initial_configs
@@ -1831,7 +1575,7 @@ impl AppDeployArgs {
                     &torii_url,
                     authority,
                     key_pair,
-                    self.timeout_secs,
+                    live.timeout_secs,
                 )?;
                 if published.payload_hash != bundle.container.bundle_hash {
                     return Err(eyre!(
@@ -1855,19 +1599,19 @@ impl AppDeployArgs {
                 None
             };
             let published_inrou_guest_images = publish_inrou_guest_image_artifacts(
-                service_workspace_dir.as_deref(),
+                projection.workspace_path.as_deref(),
                 &mut bundle,
                 &torii_url,
                 authority,
                 key_pair,
-                self.timeout_secs,
+                live.timeout_secs,
             )?;
             let published_public_discovery = attach_public_service_discovery_config(
                 &bundle,
                 &mut initial_service_configs,
                 &torii_url,
-                self.api_token.as_deref(),
-                self.timeout_secs,
+                live.api_token,
+                live.timeout_secs,
                 authority,
                 key_pair,
             )?;
@@ -1909,13 +1653,13 @@ impl AppDeployArgs {
                 service_name: service.service_name.clone(),
                 container_manifest: container_manifest.to_string_lossy().into_owned(),
                 service_manifest: service_manifest.to_string_lossy().into_owned(),
-                workspace_dir,
-                workspace_scripts,
-                execution_plane,
-                runtime,
-                route_host,
-                route_path_prefix,
-                route_visibility,
+                workspace_dir: projection.workspace_dir,
+                workspace_scripts: projection.workspace_scripts,
+                execution_plane: projection.execution_plane,
+                runtime: projection.runtime,
+                route_host: projection.route_host,
+                route_path_prefix: projection.route_path_prefix,
+                route_visibility: projection.route_visibility,
                 published_public_discovery,
                 published_bundle,
                 published_inrou_guest_images,
@@ -1949,8 +1693,8 @@ impl AppDeployArgs {
             mode,
             &app_infra_request,
             &torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         ) {
             Ok(response) => {
                 for service in &mut services {
@@ -1972,8 +1716,8 @@ impl AppDeployArgs {
                         mode,
                         request,
                         &torii_url,
-                        self.api_token.as_deref(),
-                        self.timeout_secs,
+                        live.api_token,
+                        live.timeout_secs,
                     )?;
                 }
                 None
@@ -2075,15 +1819,8 @@ pub struct AppStatusArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
     manifest: PathBuf,
-    /// Torii base URL for authoritative Soracloud status.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane status query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AppStatusArgs {
@@ -2111,21 +1848,21 @@ impl AppStatusArgs {
                 &service_manifest,
             )?;
         }
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let app_status_attempt = fetch_torii_soracloud_app_infra_status(
-            torii_url,
+            live.torii_url,
             Some(&manifest.app_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         );
         let (endpoint, app_infra_status, source, payload, service_status_note) =
             match app_status_attempt {
                 Ok((endpoint, app_payload)) => {
                     let service_status = fetch_torii_soracloud_status(
-                        torii_url,
+                        live.torii_url,
                         None,
-                        self.api_token.as_deref(),
-                        self.timeout_secs,
+                        live.api_token,
+                        live.timeout_secs,
                     );
                     match service_status {
                         Ok((_, service_payload)) => (
@@ -2148,10 +1885,10 @@ impl AppStatusArgs {
                 }
                 Err(error) if should_fallback_app_infra_to_service_level(&error) => {
                     let (endpoint, service_payload) = fetch_torii_soracloud_status(
-                        torii_url,
+                        live.torii_url,
                         None,
-                        self.api_token.as_deref(),
-                        self.timeout_secs,
+                        live.api_token,
+                        live.timeout_secs,
                     )?;
                     (
                         endpoint,
@@ -2198,62 +1935,50 @@ impl AppStatusArgs {
                 &service_path,
                 &service,
             )?;
-
-            let service_name = service.service_name.to_string();
-            let is_hosted_http = service.execution_plane
-                == SoraServiceExecutionPlaneV1::HttpService
-                && container.runtime == SoraContainerRuntimeV1::Inrou;
-            let is_deterministic = service.execution_plane
-                == SoraServiceExecutionPlaneV1::DeterministicService
-                && container.runtime == SoraContainerRuntimeV1::Ivm;
-            if is_hosted_http {
+            let projection = project_app_service(
+                &container_path,
+                &service_path,
+                &manifest_dir,
+                &container,
+                &service,
+            );
+            if projection.is_hosted_http {
                 hosted_http_service_count += 1;
             }
-            if is_deterministic {
+            if projection.is_deterministic {
                 deterministic_service_count += 1;
             }
 
-            let service_workspace_dir = app_service_workspace_dir(&container_path, &service_path);
             let mut notes = Vec::new();
-            if is_hosted_http {
+            if projection.is_hosted_http {
                 notes.push(
                     "app service targets the hosted HttpService + Inrou production plane"
                         .to_owned(),
                 );
             }
-            if is_deterministic {
+            if projection.is_deterministic {
                 notes.push("app service targets the deterministic IVM production plane".to_owned());
             }
-            let live_status = control_plane_services.get(service_name.as_str()).cloned();
+            let live_status = control_plane_services
+                .get(projection.service_name.as_str())
+                .cloned();
             if live_status.is_none() {
                 notes.push(
                     "service is declared in the app manifest but no matching Torii control-plane entry was returned"
                         .to_owned(),
                 );
             }
-
-            let workspace_scripts = app_service_workspace_scripts(service_workspace_dir.as_deref());
-
             services.push(AppServiceStatusOutput {
-                service_name,
+                service_name: projection.service_name,
                 container_manifest_path: container_path.to_string_lossy().into_owned(),
                 service_manifest_path: service_path.to_string_lossy().into_owned(),
-                workspace_dir: service_workspace_dir
-                    .unwrap_or_else(|| manifest_dir.clone())
-                    .to_string_lossy()
-                    .into_owned(),
-                workspace_scripts,
-                execution_plane: format!("{:?}", service.execution_plane),
-                runtime: format!("{:?}", container.runtime),
-                route_host: service.route.as_ref().map(|route| route.host.clone()),
-                route_path_prefix: service
-                    .route
-                    .as_ref()
-                    .map(|route| route.path_prefix.clone()),
-                route_visibility: service
-                    .route
-                    .as_ref()
-                    .map(|route| format!("{:?}", route.visibility)),
+                workspace_dir: projection.workspace_dir,
+                workspace_scripts: projection.workspace_scripts,
+                execution_plane: projection.execution_plane,
+                runtime: projection.runtime,
+                route_host: projection.route_host,
+                route_path_prefix: projection.route_path_prefix,
+                route_visibility: projection.route_visibility,
                 present_in_control_plane: live_status.is_some(),
                 status: live_status,
                 notes,
@@ -2730,15 +2455,8 @@ pub struct AppReleaseArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
     manifest: PathBuf,
-    /// Torii base URL to execute deploy/upgrade against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
     /// Skip the manifest-adjacent root build-and-sync step.
     #[arg(long, default_value_t = false)]
     skip_build: bool,
@@ -2749,8 +2467,8 @@ pub struct AppReleaseArgs {
 
 impl AppReleaseArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<AppReleaseOutput> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let uses_api_token = self.api_token.is_some();
+        let torii_url = require_torii_url(self.control.torii_url.as_deref())?.to_owned();
+        let uses_api_token = self.control.api_token.is_some();
         let mut notes = Vec::new();
         notes.push(
             "release composes the manifest-adjacent build-and-sync path with deploy-then-upgrade-on-conflict semantics"
@@ -2850,9 +2568,7 @@ impl AppReleaseArgs {
 
         let deploy_args = AppDeployArgs {
             manifest: self.manifest.clone(),
-            torii_url: Some(torii_url.clone()),
-            api_token: self.api_token.clone(),
-            timeout_secs: self.timeout_secs,
+            control: self.control.clone(),
         };
         let (release_mode, release_response) =
             match deploy_args.run(MutationMode::Deploy, authority, key_pair) {
@@ -2864,9 +2580,7 @@ impl AppReleaseArgs {
                     );
                     let output = AppDeployArgs {
                         manifest: self.manifest.clone(),
-                        torii_url: Some(torii_url.clone()),
-                        api_token: self.api_token.clone(),
-                        timeout_secs: self.timeout_secs,
+                        control: self.control.clone(),
                     }
                     .run(MutationMode::Upgrade, authority, key_pair)?;
                     ("Upgrade".to_owned(), output)
@@ -2877,9 +2591,7 @@ impl AppReleaseArgs {
         notes.extend(release_response.notes.iter().cloned());
         let status_response = AppStatusArgs {
             manifest: self.manifest.clone(),
-            torii_url: Some(torii_url.clone()),
-            api_token: self.api_token.clone(),
-            timeout_secs: self.timeout_secs,
+            control: self.control.clone(),
         }
         .run()?;
         notes.extend(status_response.notes.iter().cloned());
@@ -3078,103 +2790,22 @@ impl AppLocalDevArgs {
     fn run(self) -> Result<AppLocalDevOutput> {
         let plan = build_app_local_plan_output(self.manifest.as_path())?;
         let script_path = resolve_app_root_script(self.manifest.as_path(), "dev.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let command = vec!["./dev.sh".to_owned()];
-
-        if self.dry_run {
-            return Ok(AppLocalDevOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                mode: "dry_run".to_owned(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes: plan.notes.clone(),
-            });
-        }
-
-        let status = ProcessCommand::new(&script_path)
-            .current_dir(&working_dir)
-            .status()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to run local dev script `{}` resolved from `{}`",
-                    script_path.display(),
-                    self.manifest.display()
-                )
-            })?;
-        let exit_status = status.code();
-        if exit_status == Some(130) {
-            let mut notes = plan.notes;
-            notes.push(
-                "local dev entrypoint exited with status 130; treating the session as an interactive interrupt"
-                    .to_owned(),
-            );
-            return Ok(AppLocalDevOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                mode: "interrupted".to_owned(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status,
-                notes,
-            });
-        }
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "local dev script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-
-        Ok(AppLocalDevOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            mode: "completed".to_owned(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes: plan.notes,
-        })
+        let source_context = format!("`{}`", self.manifest.display());
+        let process = run_workspace_process(
+            &script_path,
+            "local dev",
+            &source_context,
+            self.dry_run,
+            true,
+        )?;
+        Ok(app_workspace_process_output(
+            plan,
+            &self.manifest,
+            &script_path,
+            "",
+            process,
+            vec!["./dev.sh".to_owned()],
+        ))
     }
 }
 
@@ -3192,80 +2823,28 @@ pub struct AppBuildAndSyncArgs {
 impl AppBuildAndSyncArgs {
     fn run(self) -> Result<AppBuildAndSyncOutput> {
         let script_path = resolve_app_root_script(self.manifest.as_path(), "build-and-sync.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let command = vec!["./build-and-sync.sh".to_owned()];
-
-        if self.dry_run {
-            let plan = build_app_local_plan_output(self.manifest.as_path())?;
-            return Ok(AppBuildAndSyncOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                mode: "dry_run".to_owned(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes: plan.notes.clone(),
-            });
+        let source_context = format!("`{}`", self.manifest.display());
+        let process = run_workspace_process(
+            &script_path,
+            "build-and-sync",
+            &source_context,
+            self.dry_run,
+            false,
+        )?;
+        let mut plan = build_app_local_plan_output(self.manifest.as_path())?;
+        if process.mode == "completed" {
+            plan.notes.push(
+                "build-and-sync completed through the manifest-adjacent root script".to_owned(),
+            );
         }
-
-        let status = ProcessCommand::new(&script_path)
-            .current_dir(&working_dir)
-            .status()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to run build-and-sync script `{}` resolved from `{}`",
-                    script_path.display(),
-                    self.manifest.display()
-                )
-            })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "build-and-sync script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
-        let mut notes = plan.notes;
-        notes.push("build-and-sync completed through the manifest-adjacent root script".to_owned());
-        Ok(AppBuildAndSyncOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            mode: "completed".to_owned(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes,
-        })
+        Ok(app_workspace_process_output(
+            plan,
+            &self.manifest,
+            &script_path,
+            "",
+            process,
+            vec!["./build-and-sync.sh".to_owned()],
+        ))
     }
 }
 
@@ -3284,84 +2863,26 @@ pub struct AppDoctorWorkspaceArgs {
 #[cfg(test)]
 impl AppDoctorWorkspaceArgs {
     fn run(self) -> Result<AppDoctorWorkspaceOutput> {
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
+        let mut plan = build_app_local_plan_output(self.manifest.as_path())?;
         let script_path = resolve_app_root_script(self.manifest.as_path(), "doctor.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let command = vec!["./doctor.sh".to_owned()];
-
-        if self.dry_run {
-            let mut notes = plan.notes.clone();
-            notes.push("doctor will run the manifest-adjacent root doctor script".to_owned());
-            return Ok(AppDoctorWorkspaceOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "doctor.sh".to_owned(),
-                mode: "dry_run".to_owned(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes,
-            });
+        let source_context = format!("`{}`", self.manifest.display());
+        let process =
+            run_workspace_process(&script_path, "doctor", &source_context, self.dry_run, false)?;
+        if process.mode == "dry_run" {
+            plan.notes
+                .push("doctor will run the manifest-adjacent root doctor script".to_owned());
+        } else {
+            plan.notes
+                .push("doctor completed through the manifest-adjacent root script".to_owned());
         }
-
-        let status = ProcessCommand::new(&script_path)
-            .current_dir(&working_dir)
-            .status()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to run doctor script `{}` resolved from `{}`",
-                    script_path.display(),
-                    self.manifest.display()
-                )
-            })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "doctor script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-
-        let mut notes = plan.notes;
-        notes.push("doctor completed through the manifest-adjacent root script".to_owned());
-        Ok(AppDoctorWorkspaceOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: "doctor.sh".to_owned(),
-            mode: "completed".to_owned(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes,
-        })
+        Ok(app_workspace_process_output(
+            plan,
+            &self.manifest,
+            &script_path,
+            "doctor.sh",
+            process,
+            vec!["./doctor.sh".to_owned()],
+        ))
     }
 }
 
@@ -3372,15 +2893,8 @@ pub struct AppWorkspaceMutationArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
     manifest: PathBuf,
-    /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token forwarded to the workspace entrypoint through `API_TOKEN`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout forwarded to the underlying deploy or upgrade command.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
     /// Print the resolved deploy or upgrade command plan without executing it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -3389,110 +2903,17 @@ pub struct AppWorkspaceMutationArgs {
 #[cfg(test)]
 impl AppWorkspaceMutationArgs {
     fn run(self, mode: MutationMode) -> Result<AppWorkspaceMutationScriptOutput> {
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
-        let script_name = mode.workspace_script_name();
-        let script_path = resolve_app_root_script(self.manifest.as_path(), script_name)?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let command = build_app_workspace_mutation_command(script_name, self.timeout_secs);
-        let mut notes = plan.notes;
-        notes.push(format!(
-            "{} will run through the manifest-adjacent root script after exporting TORII_URL",
-            mode.label_lowercase()
-        ));
-        if self.api_token.is_some() {
-            notes.push(
-                "API token will be forwarded through API_TOKEN instead of the command line"
-                    .to_owned(),
-            );
-        }
-
-        if self.dry_run {
-            return Ok(AppWorkspaceMutationScriptOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: script_name.to_owned(),
-                mode: "dry_run".to_owned(),
-                torii_url,
-                uses_api_token: self.api_token.is_some(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-
-        let mut process = ProcessCommand::new(&script_path);
-        process
-            .current_dir(&working_dir)
-            .env("TORII_URL", &torii_url);
-        if let Some(api_token) = self.api_token.as_deref() {
-            process.env("API_TOKEN", api_token);
-        }
-        process
-            .arg("--timeout-secs")
-            .arg(self.timeout_secs.to_string());
-        let status = process.status().wrap_err_with(|| {
-            format!(
-                "failed to run {} script `{}` resolved from `{}`",
-                mode.label_lowercase(),
-                script_path.display(),
-                self.manifest.display()
-            )
-        })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_owned());
-            return Err(eyre!(
-                "{} script `{}` exited with status {rendered_status}",
-                mode.label_lowercase(),
-                script_path.display()
-            ));
-        }
-
-        notes.push(format!(
-            "{} completed through the manifest-adjacent root script",
-            mode.label_lowercase()
-        ));
-        Ok(AppWorkspaceMutationScriptOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: script_name.to_owned(),
-            mode: "completed".to_owned(),
-            torii_url,
-            uses_api_token: self.api_token.is_some(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes,
-        })
+        run_app_workspace_mutation_script(
+            AppWorkspaceMutationScriptInput {
+                manifest: &self.manifest,
+                torii_url: self.control.torii_url.as_deref(),
+                api_token: self.control.api_token.as_deref(),
+                timeout_secs: self.control.timeout_secs,
+                dry_run: self.dry_run,
+            },
+            mode.workspace_script_name(),
+            mode.label_lowercase(),
+        )
     }
 }
 
@@ -3503,15 +2924,8 @@ pub struct AppReleaseWorkspaceArgs {
     /// Path to a `SoracloudAppManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
     manifest: PathBuf,
-    /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token forwarded to the workspace entrypoint through `API_TOKEN`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout forwarded to the underlying release command.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
     /// Print the resolved release command plan without executing it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
@@ -3520,67 +2934,71 @@ pub struct AppReleaseWorkspaceArgs {
 #[cfg(test)]
 impl AppReleaseWorkspaceArgs {
     fn run(self) -> Result<AppWorkspaceMutationScriptOutput> {
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
-        let script_path = resolve_app_root_script(self.manifest.as_path(), "release.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let command = build_app_workspace_mutation_command("release.sh", self.timeout_secs);
-        let mut notes = plan.notes;
+        run_app_workspace_mutation_script(
+            AppWorkspaceMutationScriptInput {
+                manifest: &self.manifest,
+                torii_url: self.control.torii_url.as_deref(),
+                api_token: self.control.api_token.as_deref(),
+                timeout_secs: self.control.timeout_secs,
+                dry_run: self.dry_run,
+            },
+            "release.sh",
+            "release",
+        )
+    }
+}
+
+#[cfg(test)]
+struct AppWorkspaceMutationScriptInput<'a> {
+    manifest: &'a Path,
+    torii_url: Option<&'a str>,
+    api_token: Option<&'a str>,
+    timeout_secs: u64,
+    dry_run: bool,
+}
+
+#[cfg(test)]
+fn run_app_workspace_mutation_script(
+    input: AppWorkspaceMutationScriptInput<'_>,
+    script_name: &'static str,
+    script_label: &'static str,
+) -> Result<AppWorkspaceMutationScriptOutput> {
+    let plan = build_app_local_plan_output(input.manifest)?;
+    let script_path = resolve_app_root_script(input.manifest, script_name)?;
+    let working_dir = script_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let torii_url = require_torii_url(input.torii_url)?.to_owned();
+    let command = build_app_workspace_mutation_command(script_name, input.timeout_secs);
+    let mut notes = plan.notes;
+    notes.push(format!(
+        "{script_label} will run through the manifest-adjacent root script after exporting TORII_URL"
+    ));
+    if input.api_token.is_some() {
         notes.push(
-            "release will run through the manifest-adjacent root script after exporting TORII_URL"
-                .to_owned(),
+            "API token will be forwarded through API_TOKEN instead of the command line".to_owned(),
         );
-        if self.api_token.is_some() {
-            notes.push(
-                "API token will be forwarded through API_TOKEN instead of the command line"
-                    .to_owned(),
-            );
-        }
+    }
 
-        if self.dry_run {
-            return Ok(AppWorkspaceMutationScriptOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "release.sh".to_owned(),
-                mode: "dry_run".to_owned(),
-                torii_url,
-                uses_api_token: self.api_token.is_some(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-
+    let (mode, exit_status) = if input.dry_run {
+        ("dry_run", None)
+    } else {
         let mut process = ProcessCommand::new(&script_path);
         process
             .current_dir(&working_dir)
             .env("TORII_URL", &torii_url);
-        if let Some(api_token) = self.api_token.as_deref() {
+        if let Some(api_token) = input.api_token {
             process.env("API_TOKEN", api_token);
         }
         process
             .arg("--timeout-secs")
-            .arg(self.timeout_secs.to_string());
+            .arg(input.timeout_secs.to_string());
         let status = process.status().wrap_err_with(|| {
             format!(
-                "failed to run release script `{}` resolved from `{}`",
+                "failed to run {script_label} script `{}` resolved from `{}`",
                 script_path.display(),
-                self.manifest.display()
+                input.manifest.display()
             )
         })?;
         let exit_status = status.code();
@@ -3589,36 +3007,39 @@ impl AppReleaseWorkspaceArgs {
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "terminated by signal".to_owned());
             return Err(eyre!(
-                "release script `{}` exited with status {rendered_status}",
+                "{script_label} script `{}` exited with status {rendered_status}",
                 script_path.display()
             ));
         }
+        notes.push(format!(
+            "{script_label} completed through the manifest-adjacent root script"
+        ));
+        ("completed", exit_status)
+    };
 
-        notes.push("release completed through the manifest-adjacent root script".to_owned());
-        Ok(AppWorkspaceMutationScriptOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: "release.sh".to_owned(),
-            mode: "completed".to_owned(),
-            torii_url,
-            uses_api_token: self.api_token.is_some(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes,
-        })
-    }
+    Ok(AppWorkspaceMutationScriptOutput {
+        app_name: plan.app_name,
+        public_url: plan.public_url,
+        hostname: plan.hostname.clone(),
+        manifest_path: input.manifest.to_string_lossy().into_owned(),
+        workspace_dir: plan.workspace_dir.clone(),
+        workspace_scripts: plan.workspace_scripts.clone(),
+        working_dir: working_dir.to_string_lossy().into_owned(),
+        script_path: script_path.to_string_lossy().into_owned(),
+        script_name: script_name.to_owned(),
+        mode: mode.to_owned(),
+        torii_url,
+        uses_api_token: input.api_token.is_some(),
+        has_mixed_planes: plan.has_mixed_planes,
+        hosted_http_service_count: plan.hosted_http_service_count,
+        deterministic_service_count: plan.deterministic_service_count,
+        frontend: plan.frontend.clone(),
+        services: plan.services.clone(),
+        routes: plan.routes.clone(),
+        command,
+        exit_status,
+        notes,
+    })
 }
 
 fn resolve_app_root_script(manifest_path: &Path, script_name: &str) -> Result<PathBuf> {
@@ -3756,6 +3177,56 @@ fn app_service_workspace_scripts(
             .and_then(|dir| workspace_script_path_if_exists(dir, "build.sh")),
         verify_build: service_workspace_dir
             .and_then(|dir| workspace_script_path_if_exists(dir, "verify-build.sh")),
+    }
+}
+
+struct AppServiceProjection {
+    service_name: String,
+    workspace_path: Option<PathBuf>,
+    workspace_dir: String,
+    workspace_scripts: AppLocalServiceWorkspaceScriptsOutput,
+    execution_plane: String,
+    runtime: String,
+    route_host: Option<String>,
+    route_path_prefix: Option<String>,
+    route_visibility: Option<String>,
+    is_hosted_http: bool,
+    is_deterministic: bool,
+}
+
+fn project_app_service(
+    container_path: &Path,
+    service_path: &Path,
+    manifest_dir: &Path,
+    container: &SoraContainerManifestV1,
+    service: &SoraServiceManifestV1,
+) -> AppServiceProjection {
+    let service_workspace_dir = app_service_workspace_dir(container_path, service_path);
+    AppServiceProjection {
+        service_name: service.service_name.to_string(),
+        workspace_dir: service_workspace_dir
+            .clone()
+            .unwrap_or_else(|| manifest_dir.to_path_buf())
+            .to_string_lossy()
+            .into_owned(),
+        workspace_scripts: app_service_workspace_scripts(service_workspace_dir.as_deref()),
+        workspace_path: service_workspace_dir,
+        execution_plane: format!("{:?}", service.execution_plane),
+        runtime: format!("{:?}", container.runtime),
+        route_host: service.route.as_ref().map(|route| route.host.clone()),
+        route_path_prefix: service
+            .route
+            .as_ref()
+            .map(|route| route.path_prefix.clone()),
+        route_visibility: service
+            .route
+            .as_ref()
+            .map(|route| format!("{:?}", route.visibility)),
+        is_hosted_http: service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
+            && container.runtime == SoraContainerRuntimeV1::Inrou,
+        is_deterministic: service.execution_plane
+            == SoraServiceExecutionPlaneV1::DeterministicService
+            && container.runtime == SoraContainerRuntimeV1::Ivm,
     }
 }
 
@@ -4027,6 +3498,14 @@ fn attach_service_plan_to_output(
     Ok(())
 }
 
+fn output_with_service_plan(
+    mut output: json::Value,
+    service_plan: Option<ServiceLocalPlanOutput>,
+) -> Result<json::Value> {
+    attach_service_plan_to_output(&mut output, service_plan)?;
+    Ok(output)
+}
+
 fn app_phase_report(
     name: &str,
     ok: bool,
@@ -4121,6 +3600,22 @@ fn maybe_service_local_plan(
         )),
         _ => Ok(None),
     }
+}
+
+fn resolve_service_command_context(
+    service_name: Option<String>,
+    container_manifest: Option<&Path>,
+    service_manifest: Option<&Path>,
+    command_label: &str,
+) -> Result<(Option<ServiceLocalPlanOutput>, String)> {
+    let service_plan = maybe_service_local_plan(container_manifest, service_manifest)?;
+    let service_name = resolve_required_workspace_service_name(
+        service_name,
+        container_manifest,
+        service_manifest,
+        command_label,
+    )?;
+    Ok((service_plan, service_name))
 }
 
 fn build_app_frontend_projection(
@@ -4225,12 +3720,15 @@ fn build_app_local_plan_output(manifest_path: &Path) -> Result<AppLocalPlanOutpu
         };
         let container = bundle.container;
         let service = bundle.service;
-
-        let is_hosted_http = service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
-            && container.runtime == SoraContainerRuntimeV1::Inrou;
-        let is_deterministic = service.execution_plane
-            == SoraServiceExecutionPlaneV1::DeterministicService
-            && container.runtime == SoraContainerRuntimeV1::Ivm;
+        let projection = project_app_service(
+            &container_path,
+            &service_path,
+            &manifest_dir,
+            &container,
+            &service,
+        );
+        let is_hosted_http = projection.is_hosted_http;
+        let is_deterministic = projection.is_deterministic;
         if is_hosted_http {
             hosted_http_service_count += 1;
         }
@@ -4238,33 +3736,17 @@ fn build_app_local_plan_output(manifest_path: &Path) -> Result<AppLocalPlanOutpu
             deterministic_service_count += 1;
         }
 
-        let route_host = service.route.as_ref().map(|route| route.host.clone());
-        let route_path_prefix = service
-            .route
-            .as_ref()
-            .map(|route| route.path_prefix.clone());
-        let route_visibility = service
-            .route
-            .as_ref()
-            .map(|route| format!("{:?}", route.visibility));
-        let service_workspace_dir = app_service_workspace_dir(&container_path, &service_path);
-        let service_workspace_scripts =
-            app_service_workspace_scripts(service_workspace_dir.as_deref());
-
         services.push(AppLocalServicePlanOutput {
-            service_name: service.service_name.to_string(),
+            service_name: projection.service_name,
             container_manifest_path: container_path.to_string_lossy().into_owned(),
             service_manifest_path: service_path.to_string_lossy().into_owned(),
-            workspace_dir: service_workspace_dir
-                .unwrap_or_else(|| manifest_dir.clone())
-                .to_string_lossy()
-                .into_owned(),
-            workspace_scripts: service_workspace_scripts,
-            execution_plane: format!("{:?}", service.execution_plane),
-            runtime: format!("{:?}", container.runtime),
-            route_host: route_host.clone(),
-            route_path_prefix: route_path_prefix.clone(),
-            route_visibility,
+            workspace_dir: projection.workspace_dir,
+            workspace_scripts: projection.workspace_scripts,
+            execution_plane: projection.execution_plane,
+            runtime: projection.runtime,
+            route_host: projection.route_host,
+            route_path_prefix: projection.route_path_prefix,
+            route_visibility: projection.route_visibility,
             replica_count: service.replicas.get(),
             state_binding_count: u32::try_from(service.state_bindings.len())
                 .expect("service state binding count fits in u32"),
@@ -4344,229 +3826,224 @@ fn build_app_local_plan_output(manifest_path: &Path) -> Result<AppLocalPlanOutpu
     })
 }
 
-/// Arguments for `soracloud service deploy`.
+/// Arguments for `soracloud service deploy` and `soracloud service upgrade`.
 #[derive(clap::Args, Debug)]
-pub struct DeployArgs {
+pub struct ServiceMutationArgs {
     /// Path to a `SoraContainerManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
     container: PathBuf,
     /// Path to a `SoraServiceManifestV1` JSON document.
     #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
     service: PathBuf,
-    /// Optional JSON file containing a map of inline config values committed atomically with deploy.
+    /// Optional JSON file containing inline config values committed with the mutation.
     #[arg(long, value_name = "PATH")]
     initial_configs: Option<PathBuf>,
-    /// Optional JSON file containing a map of inline secret envelopes committed atomically with deploy.
+    /// Optional JSON file containing inline secret envelopes committed with the mutation.
     #[arg(long, value_name = "PATH")]
     initial_secrets: Option<PathBuf>,
-    /// Torii base URL to execute deploy against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
-impl DeployArgs {
+impl ServiceMutationArgs {
     fn run(
         self,
         mode: MutationMode,
         authority: &AccountId,
         key_pair: &KeyPair,
     ) -> Result<ServiceMutationOutput> {
-        let plan = build_service_workspace_plan(&self.container, &self.service)?;
-        let container: SoraContainerManifestV1 = load_json(&self.container)?;
-        let service: SoraServiceManifestV1 = load_json(&self.service)?;
-        let bundle = SoraDeploymentBundleV1 {
-            schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-            container,
-            service,
-        };
-        bundle.validate_for_admission()?;
-        let mut initial_service_configs =
-            load_initial_service_configs(self.initial_configs.as_deref())?;
-        let initial_service_secrets =
-            load_initial_service_secrets(self.initial_secrets.as_deref())?;
-
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let published_public_discovery = attach_public_service_discovery_config(
-            &bundle,
-            &mut initial_service_configs,
-            &torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+        run_direct_service_mutation(
+            DirectServiceMutationInput {
+                container: &self.container,
+                service: &self.service,
+                initial_configs: self.initial_configs.as_deref(),
+                initial_secrets: self.initial_secrets.as_deref(),
+                torii_url: self.control.torii_url.as_deref(),
+                api_token: self.control.api_token.as_deref(),
+                timeout_secs: self.control.timeout_secs,
+            },
+            mode,
             authority,
             key_pair,
-        )?;
-        let response = run_service_bundle_mutation(
-            mode,
-            bundle,
-            initial_service_configs,
-            initial_service_secrets,
-            &torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-            authority,
-            key_pair,
-        )?;
-        Ok(build_direct_service_mutation_output(
-            &self.container,
-            &self.service,
-            plan,
-            mode,
-            &torii_url,
-            self.api_token.is_some(),
-            published_public_discovery,
-            response,
-        ))
+        )
     }
 }
 
-/// Arguments for `soracloud service upgrade`.
-#[derive(clap::Args, Debug)]
-pub struct UpgradeArgs {
-    /// Path to a `SoraContainerManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
-    container: PathBuf,
-    /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
-    service: PathBuf,
-    /// Optional JSON file containing a map of inline config values committed atomically with upgrade.
-    #[arg(long, value_name = "PATH")]
-    initial_configs: Option<PathBuf>,
-    /// Optional JSON file containing a map of inline secret envelopes committed atomically with upgrade.
-    #[arg(long, value_name = "PATH")]
-    initial_secrets: Option<PathBuf>,
-    /// Torii base URL to execute upgrade against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
+/// Upgrade uses the same manifest and transport arguments as deploy.
+struct DirectServiceMutationInput<'a> {
+    container: &'a Path,
+    service: &'a Path,
+    initial_configs: Option<&'a Path>,
+    initial_secrets: Option<&'a Path>,
+    torii_url: Option<&'a str>,
+    api_token: Option<&'a str>,
     timeout_secs: u64,
 }
 
-impl UpgradeArgs {
-    fn run(
-        self,
-        mode: MutationMode,
-        authority: &AccountId,
-        key_pair: &KeyPair,
-    ) -> Result<ServiceMutationOutput> {
-        let plan = build_service_workspace_plan(&self.container, &self.service)?;
-        let container: SoraContainerManifestV1 = load_json(&self.container)?;
-        let service: SoraServiceManifestV1 = load_json(&self.service)?;
-        let bundle = SoraDeploymentBundleV1 {
-            schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-            container,
-            service,
-        };
-        bundle.validate_for_admission()?;
-        let mut initial_service_configs =
-            load_initial_service_configs(self.initial_configs.as_deref())?;
-        let initial_service_secrets =
-            load_initial_service_secrets(self.initial_secrets.as_deref())?;
-
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let published_public_discovery = attach_public_service_discovery_config(
-            &bundle,
-            &mut initial_service_configs,
-            &torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-            authority,
-            key_pair,
-        )?;
-        let response = run_service_bundle_mutation(
-            mode,
-            bundle,
-            initial_service_configs,
-            initial_service_secrets,
-            &torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-            authority,
-            key_pair,
-        )?;
-        Ok(build_direct_service_mutation_output(
-            &self.container,
-            &self.service,
-            plan,
-            mode,
-            &torii_url,
-            self.api_token.is_some(),
-            published_public_discovery,
-            response,
-        ))
-    }
+fn run_direct_service_mutation(
+    input: DirectServiceMutationInput<'_>,
+    mode: MutationMode,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+) -> Result<ServiceMutationOutput> {
+    let plan = build_service_workspace_plan(input.container, input.service)?;
+    let bundle = SoraDeploymentBundleV1 {
+        schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
+        container: load_json(input.container)?,
+        service: load_json(input.service)?,
+    };
+    bundle.validate_for_admission()?;
+    let mut initial_service_configs = load_initial_service_configs(input.initial_configs)?;
+    let initial_service_secrets = load_initial_service_secrets(input.initial_secrets)?;
+    let torii_url = require_torii_url(input.torii_url)?.to_owned();
+    let published_public_discovery = attach_public_service_discovery_config(
+        &bundle,
+        &mut initial_service_configs,
+        &torii_url,
+        input.api_token,
+        input.timeout_secs,
+        authority,
+        key_pair,
+    )?;
+    let response = run_service_bundle_mutation(
+        mode,
+        bundle,
+        initial_service_configs,
+        initial_service_secrets,
+        &torii_url,
+        input.api_token,
+        input.timeout_secs,
+        authority,
+        key_pair,
+    )?;
+    Ok(build_direct_service_mutation_output(
+        input.container,
+        input.service,
+        plan,
+        mode,
+        &torii_url,
+        input.api_token.is_some(),
+        published_public_discovery,
+        response,
+    ))
 }
 
 /// Arguments for `soracloud service status`.
 #[derive(clap::Args, Debug)]
 pub struct StatusArgs {
-    /// Optional service name filter.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service filter.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service filter.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
-    /// Torii base URL (for example `http://127.0.0.1:8080/`) to query
-    /// `/v1/soracloud/status` from the authoritative control plane.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying Torii.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii status requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl StatusArgs {
     fn run(self) -> Result<StatusOutput> {
-        let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
-            (Some(container_manifest), Some(service_manifest)) => Some(
-                build_service_local_plan_output(container_manifest, service_manifest)?,
-            ),
-            _ => None,
-        };
-        let service_filter = resolve_optional_workspace_service_name(
+        let service_plan = self.context.maybe_plan()?;
+        let service_filter = self
+            .context
+            .resolve_optional("iroha soracloud service status")?;
+        let live = self.control.client()?;
+        let (endpoint, payload) = fetch_torii_soracloud_status(
+            live.torii_url,
+            service_filter.as_deref(),
+            live.api_token,
+            live.timeout_secs,
+        )?;
+        StatusOutput::from_network(endpoint, payload, service_plan)
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct ServiceCommandContextArgs {
+    /// Service name selected by the command.
+    #[arg(long, value_name = "NAME")]
+    service_name: Option<String>,
+    /// Optional path to the workspace container manifest.
+    #[arg(long, value_name = "PATH")]
+    container: Option<PathBuf>,
+    /// Optional path to the workspace service manifest.
+    #[arg(long, value_name = "PATH")]
+    service: Option<PathBuf>,
+}
+
+impl ServiceCommandContextArgs {
+    fn resolve(self, command_label: &str) -> Result<(Option<ServiceLocalPlanOutput>, String)> {
+        resolve_service_command_context(
             self.service_name,
             self.container.as_deref(),
             self.service.as_deref(),
-            "iroha soracloud service status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let (endpoint, payload) = fetch_torii_soracloud_status(
-            torii_url,
-            service_filter.as_deref(),
+            command_label,
+        )
+    }
+
+    fn maybe_plan(&self) -> Result<Option<ServiceLocalPlanOutput>> {
+        maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())
+    }
+
+    fn resolve_required(self, command_label: &str) -> Result<String> {
+        resolve_required_workspace_service_name(
+            self.service_name,
+            self.container.as_deref(),
+            self.service.as_deref(),
+            command_label,
+        )
+    }
+
+    fn resolve_optional(self, command_label: &str) -> Result<Option<String>> {
+        resolve_optional_workspace_service_name(
+            self.service_name,
+            self.container.as_deref(),
+            self.service.as_deref(),
+            command_label,
+        )
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct ServicePlanArgs {
+    /// Optional path to the workspace container manifest.
+    #[arg(long, value_name = "PATH")]
+    container: Option<PathBuf>,
+    /// Optional path to the workspace service manifest.
+    #[arg(long, value_name = "PATH")]
+    service: Option<PathBuf>,
+}
+
+impl ServicePlanArgs {
+    fn load(&self) -> Result<Option<ServiceLocalPlanOutput>> {
+        maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())
+    }
+}
+
+#[derive(clap::Args, Clone, Debug)]
+struct LiveControlPlaneArgs {
+    /// Torii base URL for authoritative Soracloud control-plane access.
+    #[arg(long, value_name = "URL")]
+    torii_url: Option<String>,
+    /// Optional API token sent as `x-api-token`.
+    #[arg(long, value_name = "TOKEN")]
+    api_token: Option<String>,
+    /// HTTP timeout for live control-plane access.
+    #[arg(long, value_name = "SECS", default_value_t = 10)]
+    timeout_secs: u64,
+}
+
+impl LiveControlPlaneArgs {
+    fn client(&self) -> Result<ControlPlane<'_>> {
+        Ok(ControlPlane::new(
+            require_torii_url(self.torii_url.as_deref())?,
             self.api_token.as_deref(),
             self.timeout_secs,
-        )?;
-        StatusOutput::from_network(endpoint, payload, service_plan)
+        ))
     }
 }
 
 /// Arguments for `iroha soracloud service config-set`.
 #[derive(clap::Args, Debug)]
 pub struct ConfigSetArgs {
-    /// Service name owning the config entry.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Stable service-scoped config name.
     #[arg(long, value_name = "NAME")]
     config_name: String,
@@ -4576,30 +4053,17 @@ pub struct ConfigSetArgs {
     /// Path to a JSON document used as the config value.
     #[arg(long, value_name = "PATH")]
     value_file: Option<PathBuf>,
-    /// Torii base URL for authoritative `service/config/set`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ConfigSetArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service config-set",
-        )?;
+        let (service_plan, service_name) =
+            self.context.resolve("iroha soracloud service config-set")?;
         let value_json =
             load_service_config_value(self.value_json.as_deref(), self.value_file.as_deref())?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request = signed_service_config_set_request(
             &service_name,
             &self.config_name,
@@ -4607,167 +4071,91 @@ impl ConfigSetArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/service/config/set",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        let payload = live.post("v1/soracloud/service/config/set", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud service config-delete`.
 #[derive(clap::Args, Debug)]
 pub struct ConfigDeleteArgs {
-    /// Service name owning the config entry.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Stable service-scoped config name.
     #[arg(long, value_name = "NAME")]
     config_name: String,
-    /// Torii base URL for authoritative `service/config/delete`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ConfigDeleteArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service config-delete",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud service config-delete")?;
+        let live = self.control.client()?;
         let request = signed_service_config_delete_request(
             &service_name,
             &self.config_name,
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/service/config/delete",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        let payload = live.post("v1/soracloud/service/config/delete", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `soracloud service config-status`.
 #[derive(clap::Args, Debug)]
 pub struct ConfigStatusArgs {
-    /// Service name owning the config entries.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional config name filter.
     #[arg(long, value_name = "NAME")]
     config_name: Option<String>,
-    /// Torii base URL for authoritative `service/config/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane queries.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ConfigStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service config-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud service config-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_service_config_status(
-            torii_url,
+            live.torii_url,
             &service_name,
             self.config_name.as_deref(),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud service secret-set`.
 #[derive(clap::Args, Debug)]
 pub struct SecretSetArgs {
-    /// Service name owning the secret entry.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Stable service-scoped secret name.
     #[arg(long, value_name = "NAME")]
     secret_name: String,
     /// Path to a `SecretEnvelopeV1` JSON document.
     #[arg(long, value_name = "PATH")]
     secret_file: PathBuf,
-    /// Torii base URL for authoritative `service/secret/set`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl SecretSetArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service secret-set",
-        )?;
+        let (service_plan, service_name) =
+            self.context.resolve("iroha soracloud service secret-set")?;
         let secret: SecretEnvelopeV1 = load_json(&self.secret_file)?;
         secret.validate().wrap_err("invalid secret envelope")?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request = signed_service_secret_set_request(
             &service_name,
             &self.secret_name,
@@ -4775,184 +4163,98 @@ impl SecretSetArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/service/secret/set",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        let payload = live.post("v1/soracloud/service/secret/set", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud service secret-delete`.
 #[derive(clap::Args, Debug)]
 pub struct SecretDeleteArgs {
-    /// Service name owning the secret entry.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Stable service-scoped secret name.
     #[arg(long, value_name = "NAME")]
     secret_name: String,
-    /// Torii base URL for authoritative `service/secret/delete`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl SecretDeleteArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service secret-delete",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud service secret-delete")?;
+        let live = self.control.client()?;
         let request = signed_service_secret_delete_request(
             &service_name,
             &self.secret_name,
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/service/secret/delete",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        let payload = live.post("v1/soracloud/service/secret/delete", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `soracloud service secret-status`.
 #[derive(clap::Args, Debug)]
 pub struct SecretStatusArgs {
-    /// Service name owning the secret entries.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional secret name filter.
     #[arg(long, value_name = "NAME")]
     secret_name: Option<String>,
-    /// Torii base URL for authoritative `service/secret/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane queries.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl SecretStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service secret-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud service secret-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_service_secret_status(
-            torii_url,
+            live.torii_url,
             &service_name,
             self.secret_name.as_deref(),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut payload = payload;
-        attach_service_plan_to_output(&mut payload, service_plan)?;
-        Ok(payload)
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `soracloud service rollback`.
 #[derive(clap::Args, Debug)]
 pub struct RollbackArgs {
-    /// Service name to roll back.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional target version. When omitted, rolls back to the previous version.
     #[arg(long, value_name = "VERSION")]
     target_version: Option<String>,
-    /// Torii base URL to execute rollback against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl RollbackArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
-            (Some(container_manifest), Some(service_manifest)) => Some(
-                build_service_local_plan_output(container_manifest, service_manifest)?,
-            ),
-            _ => None,
-        };
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service rollback",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) =
+            self.context.resolve("iroha soracloud service rollback")?;
+        let live = self.control.client()?;
         let request = signed_rollback_request(
             &service_name,
             self.target_version.as_deref(),
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/rollback",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/rollback", &request)?;
         let (_, status_payload) = fetch_torii_soracloud_status(
-            torii_url,
+            live.torii_url,
             Some(&service_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         let mut output =
             build_service_mutation_output(payload, &status_payload, &service_name, "Rollback")?;
@@ -4964,15 +4266,8 @@ impl RollbackArgs {
 /// Arguments for `soracloud service rollout`.
 #[derive(clap::Args, Debug)]
 pub struct RolloutArgs {
-    /// Service name with an active rollout.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Rollout handle emitted by `upgrade` output (`rollout_handle`).
     #[arg(long, value_name = "HANDLE")]
     rollout_handle: String,
@@ -4985,32 +4280,15 @@ pub struct RolloutArgs {
     /// Governance transaction hash linked to this rollout action.
     #[arg(long, value_name = "HASH")]
     governance_tx_hash: Hash,
-    /// Torii base URL to execute rollout against authoritative control-plane APIs.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for Torii mutation requests.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl RolloutArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
-            (Some(container_manifest), Some(service_manifest)) => Some(
-                build_service_local_plan_output(container_manifest, service_manifest)?,
-            ),
-            _ => None,
-        };
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud service rollout",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) =
+            self.context.resolve("iroha soracloud service rollout")?;
+        let live = self.control.client()?;
         let request = signed_rollout_request(
             &service_name,
             &self.rollout_handle,
@@ -5020,18 +4298,12 @@ impl RolloutArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/rollout",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/rollout", &request)?;
         let (_, status_payload) = fetch_torii_soracloud_status(
-            torii_url,
+            live.torii_url,
             Some(&service_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         let mut output =
             build_service_mutation_output(payload, &status_payload, &service_name, "Rollout")?;
@@ -5052,51 +4324,38 @@ pub struct AgentDeployArgs {
     /// Initial autonomy execution budget units.
     #[arg(long, value_name = "UNITS", default_value_t = AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS)]
     autonomy_budget_units: u64,
-    /// Torii base URL for authoritative `agent/deploy`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentDeployArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        if self.lease_ticks == 0 {
-            return Err(eyre!("--lease-ticks must be greater than zero"));
-        }
-        if self.autonomy_budget_units == 0 {
-            return Err(eyre!("--autonomy-budget-units must be greater than zero"));
-        }
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        ensure_positive_args(&[
+            PositiveArg::U64("--lease-ticks", self.lease_ticks),
+            PositiveArg::U64("--autonomy-budget-units", self.autonomy_budget_units),
+        ])?;
         let manifest: AgentApartmentManifestV1 = load_json(&self.manifest)?;
         manifest.validate()?;
         let apartment_name = manifest.apartment_name.to_string();
 
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request = signed_agent_deploy_request(
-            manifest,
-            self.lease_ticks,
-            self.autonomy_budget_units,
-            authority,
+            AgentDeployPayload {
+                manifest,
+                lease_ticks: self.lease_ticks,
+                autonomy_budget_units: Some(self.autonomy_budget_units),
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/deploy",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(payload, &status_payload, &apartment_name, "Deploy")
+        let payload = live.post("v1/soracloud/agent/deploy", &request)?;
+        fetch_and_build_agent_mutation_output(
+            payload,
+            live.torii_url,
+            &apartment_name,
+            live.api_token,
+            live.timeout_secs,
+            "Deploy",
+        )
     }
 }
 
@@ -5109,44 +4368,33 @@ pub struct AgentLeaseRenewArgs {
     /// Lease extension ticks.
     #[arg(long, value_name = "TICKS", default_value_t = 120)]
     lease_ticks: u64,
-    /// Torii base URL for authoritative `agent/lease/renew`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentLeaseRenewArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         if self.lease_ticks == 0 {
             return Err(eyre!("--lease-ticks must be greater than zero"));
         }
 
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request = signed_agent_lease_renew_request(
-            &self.apartment_name,
-            self.lease_ticks,
-            authority,
+            AgentLeaseRenewPayload {
+                apartment_name: self.apartment_name.clone(),
+                lease_ticks: self.lease_ticks,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/lease/renew",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(payload, &status_payload, &self.apartment_name, "LeaseRenew")
+        let payload = live.post("v1/soracloud/agent/lease/renew", &request)?;
+        fetch_and_build_agent_mutation_output(
+            payload,
+            live.torii_url,
+            &self.apartment_name,
+            live.api_token,
+            live.timeout_secs,
+            "LeaseRenew",
+        )
     }
 }
 
@@ -5159,36 +4407,29 @@ pub struct AgentRestartArgs {
     /// Human-readable reason captured in scheduler events.
     #[arg(long, value_name = "TEXT")]
     reason: String,
-    /// Torii base URL for authoritative `agent/restart`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentRestartArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request =
-            signed_agent_restart_request(&self.apartment_name, &self.reason, authority, key_pair)?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/restart",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
+        let request = signed_agent_restart_request(
+            AgentRestartPayload {
+                apartment_name: self.apartment_name.clone(),
+                reason: self.reason,
+            },
+            key_pair,
         )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(payload, &status_payload, &self.apartment_name, "Restart")
+        let payload = live.post("v1/soracloud/agent/restart", &request)?;
+        fetch_and_build_agent_mutation_output(
+            payload,
+            live.torii_url,
+            &self.apartment_name,
+            live.api_token,
+            live.timeout_secs,
+            "Restart",
+        )
     }
 }
 
@@ -5198,25 +4439,18 @@ pub struct AgentStatusArgs {
     /// Optional apartment name filter.
     #[arg(long, value_name = "NAME")]
     apartment_name: Option<String>,
-    /// Torii base URL for authoritative `agent/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane status query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
+            live.torii_url,
             self.apartment_name.as_deref(),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         Ok(payload)
     }
@@ -5234,39 +4468,27 @@ pub struct AgentWalletSpendArgs {
     /// Exact, positive spend amount.
     #[arg(long, value_name = "QUANTITY", value_parser = parse_positive_quantity)]
     amount: Quantity,
-    /// Torii base URL for authoritative `agent/wallet/spend`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentWalletSpendArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_wallet_spend_request(
-            &self.apartment_name,
-            &self.asset_definition,
-            &self.amount,
-            authority,
+            AgentWalletSpendPayload {
+                apartment_name: self.apartment_name.clone(),
+                asset_definition: self.asset_definition,
+                amount: self.amount,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/wallet/spend",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/agent/wallet/spend", &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
+            live.torii_url,
             Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         build_wallet_spend_output(payload, &status_payload, &self.apartment_name)
     }
@@ -5281,43 +4503,27 @@ pub struct AgentWalletApproveArgs {
     /// Wallet request identifier emitted by `agent wallet-spend`.
     #[arg(long, value_name = "REQUEST")]
     request_id: String,
-    /// Torii base URL for authoritative `agent/wallet/approve`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentWalletApproveArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_wallet_approve_request(
-            &self.apartment_name,
-            &self.request_id,
-            authority,
+            AgentWalletApprovePayload {
+                apartment_name: self.apartment_name.clone(),
+                request_id: self.request_id,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/wallet/approve",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(
+        let payload = live.post("v1/soracloud/agent/wallet/approve", &request)?;
+        fetch_and_build_agent_mutation_output(
             payload,
-            &status_payload,
+            live.torii_url,
             &self.apartment_name,
+            live.api_token,
+            live.timeout_secs,
             "WalletSpendApproved",
         )
     }
@@ -5335,44 +4541,28 @@ pub struct AgentPolicyRevokeArgs {
     /// Optional reason included in audit events.
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
-    /// Torii base URL for authoritative `agent/policy/revoke`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentPolicyRevokeArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_policy_revoke_request(
-            &self.apartment_name,
-            &self.capability,
-            self.reason.as_deref(),
-            authority,
+            AgentPolicyRevokePayload {
+                apartment_name: self.apartment_name.clone(),
+                capability: self.capability,
+                reason: self.reason,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/policy/revoke",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(
+        let payload = live.post("v1/soracloud/agent/policy/revoke", &request)?;
+        fetch_and_build_agent_mutation_output(
             payload,
-            &status_payload,
+            live.torii_url,
             &self.apartment_name,
+            live.api_token,
+            live.timeout_secs,
             "PolicyRevoked",
         )
     }
@@ -5393,40 +4583,28 @@ pub struct AgentMessageSendArgs {
     /// Message payload (UTF-8 text).
     #[arg(long, value_name = "TEXT")]
     payload: String,
-    /// Torii base URL for authoritative `agent/message/send`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentMessageSendArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_message_send_request(
-            &self.from_apartment,
-            &self.to_apartment,
-            &self.channel,
-            &self.payload,
-            authority,
+            AgentMessageSendPayload {
+                from_apartment: self.from_apartment.clone(),
+                to_apartment: self.to_apartment.clone(),
+                channel: self.channel.clone(),
+                payload: self.payload.clone(),
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/message/send",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/agent/message/send", &request)?;
         let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
-            torii_url,
+            live.torii_url,
             &self.to_apartment,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         build_message_send_output(
             payload,
@@ -5447,38 +4625,26 @@ pub struct AgentMessageAckArgs {
     /// Message identifier emitted by `agent message-send`.
     #[arg(long, value_name = "MESSAGE")]
     message_id: String,
-    /// Torii base URL for authoritative `agent/message/ack`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentMessageAckArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_message_ack_request(
-            &self.apartment_name,
-            &self.message_id,
-            authority,
+            AgentMessageAckPayload {
+                apartment_name: self.apartment_name.clone(),
+                message_id: self.message_id.clone(),
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/message/ack",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/agent/message/ack", &request)?;
         let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
-            torii_url,
+            live.torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         build_message_ack_output(payload, &mailbox_status_payload, &self.message_id)
     }
@@ -5490,25 +4656,18 @@ pub struct AgentMailboxStatusArgs {
     /// Apartment name to inspect.
     #[arg(long, value_name = "NAME")]
     apartment_name: String,
-    /// Torii base URL for authoritative `agent/mailbox/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane status query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentMailboxStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_agent_mailbox_status(
-            torii_url,
+            live.torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         Ok(payload)
     }
@@ -5526,44 +4685,28 @@ pub struct AgentArtifactAllowArgs {
     /// Optional provenance hash required for this artifact.
     #[arg(long, value_name = "HASH")]
     provenance_hash: Option<String>,
-    /// Torii base URL for authoritative `agent/autonomy/allow`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentArtifactAllowArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let live = self.control.client()?;
         let request = signed_agent_artifact_allow_request(
-            &self.apartment_name,
-            &self.artifact_hash,
-            self.provenance_hash.as_deref(),
-            authority,
+            AgentArtifactAllowPayload {
+                apartment_name: self.apartment_name.clone(),
+                artifact_hash: self.artifact_hash,
+                provenance_hash: self.provenance_hash,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/autonomy/allow",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let (_, status_payload) = fetch_torii_soracloud_agent_status(
-            torii_url,
-            Some(&self.apartment_name),
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        build_agent_mutation_output(
+        let payload = live.post("v1/soracloud/agent/autonomy/allow", &request)?;
+        fetch_and_build_agent_mutation_output(
             payload,
-            &status_payload,
+            live.torii_url,
             &self.apartment_name,
+            live.api_token,
+            live.timeout_secs,
             "ArtifactAllowed",
         )
     }
@@ -5593,30 +4736,21 @@ pub struct AgentAutonomyRunArgs {
     /// Optional path to a JSON file forwarded to the generated HF `/infer` handler.
     #[arg(long, value_name = "PATH", conflicts_with = "workflow_input_json")]
     workflow_input_json_file: Option<PathBuf>,
-    /// Torii base URL for authoritative `agent/autonomy/run`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentAutonomyRunArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         if self.budget_units == 0 {
             return Err(eyre!("--budget-units must be greater than zero"));
         }
 
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let apartment_name = self.apartment_name.clone();
         let artifact_hash = self.artifact_hash.clone();
         let provenance_hash = self.provenance_hash.clone();
         let run_label = self.run_label.clone();
-        let api_token = self.api_token.clone();
-        let timeout_secs = self.timeout_secs;
         let workflow_input_json = match (
             self.workflow_input_json.as_deref(),
             self.workflow_input_json_file.as_deref(),
@@ -5632,27 +4766,22 @@ impl AgentAutonomyRunArgs {
             (Some(_), Some(_)) => unreachable!("clap enforces workflow input exclusivity"),
         };
         let request = signed_agent_autonomy_run_request(
-            &self.apartment_name,
-            &self.artifact_hash,
-            self.provenance_hash.as_deref(),
-            self.budget_units,
-            &self.run_label,
-            workflow_input_json.as_deref(),
-            authority,
+            AgentAutonomyRunPayload {
+                apartment_name: self.apartment_name,
+                artifact_hash: self.artifact_hash,
+                provenance_hash: self.provenance_hash,
+                budget_units: self.budget_units,
+                run_label: self.run_label,
+                workflow_input_json,
+            },
             key_pair,
         )?;
-        let (_, initial_payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/agent/autonomy/run",
-            &request,
-            api_token.as_deref(),
-            timeout_secs,
-        )?;
+        let initial_payload = live.post("v1/soracloud/agent/autonomy/run", &request)?;
         let (_, status_after_approval) = fetch_torii_soracloud_agent_autonomy_status(
-            torii_url,
+            live.torii_url,
             &apartment_name,
-            api_token.as_deref(),
-            timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         let run_id = find_agent_autonomy_run_id(
             &status_after_approval,
@@ -5664,18 +4793,15 @@ impl AgentAutonomyRunArgs {
             apartment_name: apartment_name.clone(),
             run_id: run_id.clone(),
         };
-        let (_, finalize_payload) = post_torii_soracloud_mutation(
-            torii_url,
+        let finalize_payload = live.post(
             "v1/soracloud/agent/autonomy/run/finalize",
             &finalize_request,
-            api_token.as_deref(),
-            timeout_secs,
         )?;
         let (_, mut final_status) = fetch_torii_soracloud_agent_autonomy_status(
-            torii_url,
+            live.torii_url,
             &apartment_name,
-            api_token.as_deref(),
-            timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         if let Some(root) = final_status.as_object_mut() {
             root.insert("run_id".to_owned(), json::Value::String(run_id));
@@ -5700,25 +4826,18 @@ pub struct AgentAutonomyStatusArgs {
     /// Apartment name to inspect.
     #[arg(long, value_name = "NAME")]
     apartment_name: String,
-    /// Torii base URL for authoritative `agent/autonomy/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying Torii.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl AgentAutonomyStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_agent_autonomy_status(
-            torii_url,
+            live.torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         Ok(payload)
     }
@@ -5727,15 +4846,8 @@ impl AgentAutonomyStatusArgs {
 /// Arguments for `iroha soracloud model training-job-start`.
 #[derive(clap::Args, Debug)]
 pub struct TrainingJobStartArgs {
-    /// Service name that owns the training job.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name for the training job.
     #[arg(long, value_name = "NAME")]
     model_name: String,
@@ -5763,87 +4875,53 @@ pub struct TrainingJobStartArgs {
     /// Total storage budget bytes for checkpoints.
     #[arg(long, value_name = "BYTES")]
     storage_budget_bytes: u64,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl TrainingJobStartArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        if self.worker_group_size == 0 {
-            return Err(eyre!("--worker-group-size must be greater than zero"));
-        }
-        if self.target_steps == 0 {
-            return Err(eyre!("--target-steps must be greater than zero"));
-        }
-        if self.checkpoint_interval_steps == 0 {
-            return Err(eyre!(
-                "--checkpoint-interval-steps must be greater than zero"
-            ));
-        }
-        if self.step_compute_units == 0 {
-            return Err(eyre!("--step-compute-units must be greater than zero"));
-        }
-        if self.compute_budget_units == 0 {
-            return Err(eyre!("--compute-budget-units must be greater than zero"));
-        }
-        if self.storage_budget_bytes == 0 {
-            return Err(eyre!("--storage-budget-bytes must be greater than zero"));
-        }
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model training-job-start",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, _authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let service_plan = self.context.maybe_plan()?;
+        ensure_positive_args(&[
+            PositiveArg::U16("--worker-group-size", self.worker_group_size),
+            PositiveArg::U32("--target-steps", self.target_steps),
+            PositiveArg::U32(
+                "--checkpoint-interval-steps",
+                self.checkpoint_interval_steps,
+            ),
+            PositiveArg::U64("--step-compute-units", self.step_compute_units),
+            PositiveArg::U64("--compute-budget-units", self.compute_budget_units),
+            PositiveArg::U64("--storage-budget-bytes", self.storage_budget_bytes),
+        ])?;
+        let service_name = self
+            .context
+            .resolve_required("iroha soracloud model training-job-start")?;
+        let live = self.control.client()?;
         let request = signed_training_job_start_request(
-            &service_name,
-            &self.model_name,
-            &self.job_id,
-            self.worker_group_size,
-            self.target_steps,
-            self.checkpoint_interval_steps,
-            self.max_retries,
-            self.step_compute_units,
-            self.compute_budget_units,
-            self.storage_budget_bytes,
-            Some(authority),
+            TrainingJobStartPayload {
+                service_name,
+                model_name: self.model_name,
+                job_id: self.job_id,
+                worker_group_size: self.worker_group_size,
+                target_steps: self.target_steps,
+                checkpoint_interval_steps: self.checkpoint_interval_steps,
+                max_retries: self.max_retries,
+                step_compute_units: self.step_compute_units,
+                compute_budget_units: self.compute_budget_units,
+                storage_budget_bytes: self.storage_budget_bytes,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/training/job/start",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/training/job/start", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model training-job-checkpoint`.
 #[derive(clap::Args, Debug)]
 pub struct TrainingJobCheckpointArgs {
-    /// Service name that owns the training job.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Training job identifier.
     #[arg(long, value_name = "ID")]
     job_id: String,
@@ -5856,178 +4934,104 @@ pub struct TrainingJobCheckpointArgs {
     /// Hash of metrics/telemetry emitted for this checkpoint.
     #[arg(long, value_name = "HASH")]
     metrics_hash: Hash,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl TrainingJobCheckpointArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        if self.completed_step == 0 {
-            return Err(eyre!("--completed-step must be greater than zero"));
-        }
-        if self.checkpoint_size_bytes == 0 {
-            return Err(eyre!("--checkpoint-size-bytes must be greater than zero"));
-        }
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model training-job-checkpoint",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let service_plan = self.context.maybe_plan()?;
+        ensure_positive_args(&[
+            PositiveArg::U32("--completed-step", self.completed_step),
+            PositiveArg::U64("--checkpoint-size-bytes", self.checkpoint_size_bytes),
+        ])?;
+        let service_name = self
+            .context
+            .resolve_required("iroha soracloud model training-job-checkpoint")?;
+        let live = self.control.client()?;
         let request = signed_training_job_checkpoint_request(
-            &service_name,
-            &self.job_id,
-            self.completed_step,
-            self.checkpoint_size_bytes,
-            self.metrics_hash,
-            Some(authority),
+            TrainingJobCheckpointPayload {
+                service_name,
+                job_id: self.job_id,
+                completed_step: self.completed_step,
+                checkpoint_size_bytes: self.checkpoint_size_bytes,
+                metrics_hash: self.metrics_hash,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/training/job/checkpoint",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/training/job/checkpoint", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model training-job-retry`.
 #[derive(clap::Args, Debug)]
 pub struct TrainingJobRetryArgs {
-    /// Service name that owns the training job.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Training job identifier.
     #[arg(long, value_name = "ID")]
     job_id: String,
     /// Human-readable retry reason recorded in audit logs.
     #[arg(long, value_name = "TEXT")]
     reason: String,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl TrainingJobRetryArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model training-job-retry",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model training-job-retry")?;
+        let live = self.control.client()?;
         let request = signed_training_job_retry_request(
-            &service_name,
-            &self.job_id,
-            &self.reason,
-            Some(authority),
+            TrainingJobRetryPayload {
+                service_name,
+                job_id: self.job_id,
+                reason: self.reason,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/training/job/retry",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/training/job/retry", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model training-job-status`.
 #[derive(clap::Args, Debug)]
 pub struct TrainingJobStatusArgs {
-    /// Service name that owns the training job.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Training job identifier.
     #[arg(long, value_name = "ID")]
     job_id: String,
-    /// Torii base URL for live control-plane query.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl TrainingJobStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model training-job-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model training-job-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_training_job_status(
-            torii_url,
+            live.torii_url,
             &service_name,
             &self.job_id,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model artifact-register`.
 #[derive(clap::Args, Debug)]
 pub struct ModelArtifactRegisterArgs {
-    /// Service name that owns the model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name.
     #[arg(long, value_name = "NAME")]
     model_name: String,
@@ -6049,115 +5053,68 @@ pub struct ModelArtifactRegisterArgs {
     /// Provenance attestation hash.
     #[arg(long, value_name = "HASH")]
     provenance_attestation_hash: Hash,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelArtifactRegisterArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model artifact-register",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model artifact-register")?;
+        let live = self.control.client()?;
         let request = signed_model_artifact_register_request(
-            &service_name,
-            &self.model_name,
-            &self.training_job_id,
-            self.weight_artifact_hash,
-            &self.dataset_ref,
-            self.training_config_hash,
-            self.reproducibility_hash,
-            self.provenance_attestation_hash,
-            Some(authority),
+            ModelArtifactRegisterPayload {
+                service_name,
+                model_name: self.model_name,
+                training_job_id: self.training_job_id,
+                weight_artifact_hash: self.weight_artifact_hash,
+                dataset_ref: self.dataset_ref,
+                training_config_hash: self.training_config_hash,
+                reproducibility_hash: self.reproducibility_hash,
+                provenance_attestation_hash: self.provenance_attestation_hash,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model/artifact/register",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/model/artifact/register", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model artifact-status`.
 #[derive(clap::Args, Debug)]
 pub struct ModelArtifactStatusArgs {
-    /// Service name that owns the model artifact.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Training job identifier associated with the artifact.
     #[arg(long, value_name = "ID")]
     training_job_id: String,
-    /// Torii base URL for live control-plane query.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelArtifactStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model artifact-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model artifact-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_model_artifact_status(
-            torii_url,
+            live.torii_url,
             &service_name,
             &self.training_job_id,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model weight-register`.
 #[derive(clap::Args, Debug)]
 pub struct ModelWeightRegisterArgs {
-    /// Service name that owns the model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name.
     #[arg(long, value_name = "NAME")]
     model_name: String,
@@ -6185,67 +5142,41 @@ pub struct ModelWeightRegisterArgs {
     /// Provenance attestation hash.
     #[arg(long, value_name = "HASH")]
     provenance_attestation_hash: Hash,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelWeightRegisterArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model weight-register",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, _authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model weight-register")?;
+        let live = self.control.client()?;
         let request = signed_model_weight_register_request(
-            &service_name,
-            &self.model_name,
-            &self.weight_version,
-            &self.training_job_id,
-            self.parent_version.as_deref(),
-            self.weight_artifact_hash,
-            &self.dataset_ref,
-            self.training_config_hash,
-            self.reproducibility_hash,
-            self.provenance_attestation_hash,
-            Some(authority),
+            ModelWeightRegisterPayload {
+                service_name,
+                model_name: self.model_name,
+                weight_version: self.weight_version,
+                training_job_id: self.training_job_id,
+                parent_version: self.parent_version,
+                weight_artifact_hash: self.weight_artifact_hash,
+                dataset_ref: self.dataset_ref,
+                training_config_hash: self.training_config_hash,
+                reproducibility_hash: self.reproducibility_hash,
+                provenance_attestation_hash: self.provenance_attestation_hash,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model/weight/register",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/model/weight/register", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model weight-promote`.
 #[derive(clap::Args, Debug)]
 pub struct ModelWeightPromoteArgs {
-    /// Service name that owns the model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name.
     #[arg(long, value_name = "NAME")]
     model_name: String,
@@ -6258,62 +5189,36 @@ pub struct ModelWeightPromoteArgs {
     /// Hash of gate report/evidence for this promotion decision.
     #[arg(long, value_name = "HASH")]
     gate_report_hash: Hash,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelWeightPromoteArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model weight-promote",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model weight-promote")?;
+        let live = self.control.client()?;
         let request = signed_model_weight_promote_request(
-            &service_name,
-            &self.model_name,
-            &self.weight_version,
-            self.gate_approved,
-            self.gate_report_hash,
-            Some(authority),
+            ModelWeightPromotePayload {
+                service_name,
+                model_name: self.model_name,
+                weight_version: self.weight_version,
+                gate_approved: self.gate_approved,
+                gate_report_hash: self.gate_report_hash,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model/weight/promote",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/model/weight/promote", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model weight-rollback`.
 #[derive(clap::Args, Debug)]
 pub struct ModelWeightRollbackArgs {
-    /// Service name that owns the model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name.
     #[arg(long, value_name = "NAME")]
     model_name: String,
@@ -6323,128 +5228,76 @@ pub struct ModelWeightRollbackArgs {
     /// Human-readable rollback reason.
     #[arg(long, value_name = "TEXT")]
     reason: String,
-    /// Torii base URL for live control-plane mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelWeightRollbackArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model weight-rollback",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model weight-rollback")?;
+        let live = self.control.client()?;
         let request = signed_model_weight_rollback_request(
-            &service_name,
-            &self.model_name,
-            &self.target_version,
-            &self.reason,
-            Some(authority),
+            ModelWeightRollbackPayload {
+                service_name,
+                model_name: self.model_name,
+                target_version: self.target_version,
+                reason: self.reason,
+            },
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model/weight/rollback",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let payload = live.post("v1/soracloud/model/weight/rollback", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model weight-status`.
 #[derive(clap::Args, Debug)]
 pub struct ModelWeightStatusArgs {
-    /// Service name that owns the model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Model name.
     #[arg(long, value_name = "NAME")]
     model_name: String,
-    /// Torii base URL for live control-plane query.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelWeightStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model weight-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model weight-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_model_weight_status(
-            torii_url,
+            live.torii_url,
             &service_name,
             &self.model_name,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        output_with_service_plan(payload, service_plan)
     }
 }
 
 /// Arguments for `iroha soracloud model upload-encryption-recipient`.
 #[derive(clap::Args, Debug)]
 pub struct ModelUploadEncryptionRecipientArgs {
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to project the local service plan.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to project the local service plan.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
-    /// Torii base URL for authoritative `model/upload/encryption-recipient`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying Torii.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    service_plan: ServicePlanArgs,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelUploadEncryptionRecipientArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let service_plan = self.service_plan.load()?;
+        let live = self.control.client()?;
         let (_, mut payload) = fetch_torii_soracloud_uploaded_model_encryption_recipient(
-            torii_url,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.torii_url,
+            live.api_token,
+            live.timeout_secs,
         )?;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -6460,36 +5313,18 @@ pub struct ModelUploadRegisterArgs {
     /// Path to an `UploadedModelFinalizePayload` JSON document describing registry metadata.
     #[arg(long, value_name = "PATH")]
     request_file: PathBuf,
-    /// Service name that owns the uploaded model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
-    /// Torii base URL for authoritative `model/upload/register`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutation.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelUploadRegisterArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let resolved_service_name = resolve_optional_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model upload-register",
-        )?;
+        let service_plan = self.context.maybe_plan()?;
+        let resolved_service_name = self
+            .context
+            .resolve_optional("iroha soracloud model upload-register")?;
         let mut bundle: SoraUploadedModelBundleV1 = load_json(&self.bundle_file)?;
         let mut finalize: UploadedModelFinalizePayload = load_json(&self.request_file)?;
         apply_uploaded_model_register_service_name_override(
@@ -6499,17 +5334,9 @@ impl ModelUploadRegisterArgs {
         )?;
         let request =
             signed_uploaded_model_register_request(bundle, finalize, authority, key_pair)?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model/upload/register",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let live = self.control.client()?;
+        let payload = live.post("v1/soracloud/model/upload/register", &request)?;
+        output_with_service_plan(payload, service_plan)
     }
 }
 
@@ -6531,15 +5358,8 @@ fn apply_uploaded_model_register_service_name_override(
 /// Arguments for `iroha soracloud model upload-status`.
 #[derive(clap::Args, Debug)]
 pub struct ModelUploadStatusArgs {
-    /// Service name that owns the uploaded model.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Uploaded-model pinned weight version.
     #[arg(long, value_name = "VERSION")]
     weight_version: String,
@@ -6552,42 +5372,50 @@ pub struct ModelUploadStatusArgs {
     /// Optional bundle-root filter.
     #[arg(long, value_name = "HASH")]
     bundle_root: Option<Hash>,
-    /// Torii base URL for authoritative `model/upload/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane query.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelUploadStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud model upload-status",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let (service_plan, service_name) = self
+            .context
+            .resolve("iroha soracloud model upload-status")?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_uploaded_model_status(
-            torii_url,
+            live.torii_url,
             "v1/soracloud/model/upload/status",
             &service_name,
             &self.weight_version,
             self.model_id.as_deref(),
             self.model_name.as_deref(),
             self.bundle_root,
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut output = payload;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        output_with_service_plan(payload, service_plan)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HfLeaseJoinMode {
+    Deploy,
+    Renew,
+}
+
+impl HfLeaseJoinMode {
+    fn command_label(self) -> &'static str {
+        match self {
+            Self::Deploy => "iroha soracloud hf deploy",
+            Self::Renew => "iroha soracloud hf lease-renew",
+        }
+    }
+
+    fn endpoint_path(self) -> &'static str {
+        match self {
+            Self::Deploy => "v1/soracloud/hf/deploy",
+            Self::Renew => "v1/soracloud/hf/lease/renew",
+        }
     }
 }
 
@@ -6603,15 +5431,8 @@ pub struct HfDeployArgs {
     /// Optional local model label. Defaults to the repo slug.
     #[arg(long, value_name = "NAME")]
     model_name: Option<String>,
-    /// Soracloud service name bound to this lease membership.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional agent apartment name bound to this lease membership.
     #[arg(long, value_name = "NAME")]
     apartment_name: Option<String>,
@@ -6627,29 +5448,18 @@ pub struct HfDeployArgs {
     /// Exact, positive base lease fee in the settlement asset.
     #[arg(long, value_name = "QUANTITY", value_parser = parse_positive_quantity)]
     base_fee: Quantity,
-    /// Torii base URL for authoritative `hf/deploy`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl HfDeployArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud hf deploy",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_hf_deploy_request(
+        let (service_plan, service_name) = self
+            .context
+            .resolve(HfLeaseJoinMode::Deploy.command_label())?;
+        let live = self.control.client()?;
+        let request = signed_hf_lease_join_request(
+            HfLeaseJoinMode::Deploy,
             &self.repo_id,
             self.revision.as_deref(),
             self.model_name.as_deref(),
@@ -6659,26 +5469,19 @@ impl HfDeployArgs {
             self.lease_term_ms,
             &self.lease_asset_definition,
             &self.base_fee,
-            authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/hf/deploy",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post(HfLeaseJoinMode::Deploy.endpoint_path(), &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
-            torii_url,
+            live.torii_url,
             &self.repo_id,
             self.revision.as_deref(),
             self.storage_class.to_storage_class(),
             self.lease_term_ms,
             Some(account_id.as_str()),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         let mut output = build_hf_mutation_output(payload, &status_payload)?;
         attach_service_plan_to_output(&mut output, service_plan)?;
@@ -6704,37 +5507,25 @@ pub struct HfStatusArgs {
     /// Optional account filter for membership-specific status.
     #[arg(long, value_name = "ACCOUNT")]
     account_id: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to project the local service plan.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to project the local service plan.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
-    /// Torii base URL for authoritative `hf/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane queries.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    service_plan: ServicePlanArgs,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl HfStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let service_plan = self.service_plan.load()?;
+        let live = self.control.client()?;
         let (_, mut payload) = fetch_torii_soracloud_hf_status(
-            torii_url,
+            live.torii_url,
             &self.repo_id,
             self.revision.as_deref(),
             self.storage_class.to_storage_class(),
             self.lease_term_ms,
             self.account_id.as_deref(),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -6756,40 +5547,22 @@ pub struct HfLeaseLeaveArgs {
     /// Shared-lease window length in milliseconds.
     #[arg(long, value_name = "MS")]
     lease_term_ms: u64,
-    /// Optional service binding to include in the signed leave request.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional apartment binding to include in the signed leave request.
     #[arg(long, value_name = "NAME")]
     apartment_name: Option<String>,
-    /// Torii base URL for authoritative `hf/lease/leave`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl HfLeaseLeaveArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_optional_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud hf lease-leave",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let service_plan = self.context.maybe_plan()?;
+        let service_name = self
+            .context
+            .resolve_optional("iroha soracloud hf lease-leave")?;
+        let live = self.control.client()?;
         let request = signed_hf_lease_leave_request(
             &self.repo_id,
             self.revision.as_deref(),
@@ -6800,23 +5573,17 @@ impl HfLeaseLeaveArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/hf/lease/leave",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/hf/lease/leave", &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
-            torii_url,
+            live.torii_url,
             &self.repo_id,
             self.revision.as_deref(),
             self.storage_class.to_storage_class(),
             self.lease_term_ms,
             Some(account_id.as_str()),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         let mut output = build_hf_mutation_output(payload, &status_payload)?;
         attach_service_plan_to_output(&mut output, service_plan)?;
@@ -6836,15 +5603,8 @@ pub struct HfLeaseRenewArgs {
     /// Optional local model label. Defaults to the repo slug.
     #[arg(long, value_name = "NAME")]
     model_name: Option<String>,
-    /// Soracloud service name bound to the renewed lease membership.
-    #[arg(long, value_name = "NAME")]
-    service_name: Option<String>,
-    /// Optional path to a `SoraContainerManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    container: Option<PathBuf>,
-    /// Optional path to a `SoraServiceManifestV1` JSON document used to resolve the service name.
-    #[arg(long, value_name = "PATH")]
-    service: Option<PathBuf>,
+    #[command(flatten)]
+    context: ServiceCommandContextArgs,
     /// Optional agent apartment name bound to the renewed lease membership.
     #[arg(long, value_name = "NAME")]
     apartment_name: Option<String>,
@@ -6860,29 +5620,18 @@ pub struct HfLeaseRenewArgs {
     /// Exact, positive base lease fee in the settlement asset.
     #[arg(long, value_name = "QUANTITY", value_parser = parse_positive_quantity)]
     base_fee: Quantity,
-    /// Torii base URL for authoritative `hf/lease/renew`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl HfLeaseRenewArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let service_plan =
-            maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
-        let service_name = resolve_required_workspace_service_name(
-            self.service_name,
-            self.container.as_deref(),
-            self.service.as_deref(),
-            "iroha soracloud hf lease-renew",
-        )?;
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_hf_lease_renew_request(
+        let (service_plan, service_name) = self
+            .context
+            .resolve(HfLeaseJoinMode::Renew.command_label())?;
+        let live = self.control.client()?;
+        let request = signed_hf_lease_join_request(
+            HfLeaseJoinMode::Renew,
             &self.repo_id,
             self.revision.as_deref(),
             self.model_name.as_deref(),
@@ -6892,30 +5641,22 @@ impl HfLeaseRenewArgs {
             self.lease_term_ms,
             &self.lease_asset_definition,
             &self.base_fee,
-            authority,
             key_pair,
         )?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/hf/lease/renew",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post(HfLeaseJoinMode::Renew.endpoint_path(), &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
-            torii_url,
+            live.torii_url,
             &self.repo_id,
             self.revision.as_deref(),
             self.storage_class.to_storage_class(),
             self.lease_term_ms,
             Some(account_id.as_str()),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
-        let mut output = build_hf_mutation_output(payload, &status_payload)?;
-        attach_service_plan_to_output(&mut output, service_plan)?;
-        Ok(output)
+        let output = build_hf_mutation_output(payload, &status_payload)?;
+        output_with_service_plan(output, service_plan)
     }
 }
 
@@ -6952,31 +5693,15 @@ pub struct ModelHostAdvertiseArgs {
     /// Heartbeat expiry timestamp (unix ms) for this advert.
     #[arg(long, value_name = "UNIX_MS")]
     heartbeat_expires_at_ms: u64,
-    /// Torii base URL for authoritative `model-host/advertise`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelHostAdvertiseArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let api_token = self.api_token.clone();
-        let timeout_secs = self.timeout_secs;
-        let request = signed_model_host_advertise_request(self, authority, key_pair)?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url.as_str(),
-            "v1/soracloud/model-host/advertise",
-            &request,
-            api_token.as_deref(),
-            timeout_secs,
-        )?;
-        Ok(payload)
+        let live = self.control.client()?;
+        let request = signed_model_host_advertise_request(&self, authority, key_pair)?;
+        live.post("v1/soracloud/model-host/advertise", &request)
     }
 }
 
@@ -6986,29 +5711,16 @@ pub struct ModelHostHeartbeatArgs {
     /// Heartbeat expiry timestamp (unix ms) for this advert.
     #[arg(long, value_name = "UNIX_MS")]
     heartbeat_expires_at_ms: u64,
-    /// Torii base URL for authoritative `model-host/heartbeat`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelHostHeartbeatArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request =
             signed_model_host_heartbeat_request(self.heartbeat_expires_at_ms, authority, key_pair)?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model-host/heartbeat",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/model-host/heartbeat", &request)?;
         Ok(payload)
     }
 }
@@ -7016,28 +5728,15 @@ impl ModelHostHeartbeatArgs {
 /// Arguments for `iroha soracloud model host-withdraw`.
 #[derive(clap::Args, Debug)]
 pub struct ModelHostWithdrawArgs {
-    /// Torii base URL for authoritative `model-host/withdraw`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane mutations.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelHostWithdrawArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let request = signed_model_host_withdraw_request(authority, key_pair)?;
-        let (_, payload) = post_torii_soracloud_mutation(
-            torii_url,
-            "v1/soracloud/model-host/withdraw",
-            &request,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let payload = live.post("v1/soracloud/model-host/withdraw", &request)?;
         Ok(payload)
     }
 }
@@ -7048,25 +5747,18 @@ pub struct ModelHostStatusArgs {
     /// Optional validator account identifier filter.
     #[arg(long, value_name = "ACCOUNT")]
     validator_account_id: Option<String>,
-    /// Torii base URL for authoritative `model-host/status`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout for live control-plane queries.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
+    #[command(flatten)]
+    control: LiveControlPlaneArgs,
 }
 
 impl ModelHostStatusArgs {
     fn run(self) -> Result<norito::json::Value> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        let live = self.control.client()?;
         let (_, payload) = fetch_torii_soracloud_model_host_status(
-            torii_url,
+            live.torii_url,
             self.validator_account_id.as_deref(),
-            self.api_token.as_deref(),
-            self.timeout_secs,
+            live.api_token,
+            live.timeout_secs,
         )?;
         Ok(payload)
     }
@@ -7182,8 +5874,7 @@ enum RolloutStage {
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 struct RolloutRuntimeState {
     rollout_handle: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     baseline_version: Option<String>,
     candidate_version: String,
     canary_percent: u8,
@@ -7204,31 +5895,24 @@ struct ControlPlaneServiceRevision {
     service_manifest_hash: Hash,
     container_manifest_hash: Hash,
     replicas: u16,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     healthcheck_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_content_cid: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_cid_host_url: Option<String>,
     state_binding_count: u32,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct InitOutput {
     template: String,
     container_manifest_path: String,
@@ -7239,7 +5923,7 @@ struct InitOutput {
     template_artifacts: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct BundlePackOutput {
     source_file: String,
     source_size_bytes: u64,
@@ -7250,68 +5934,54 @@ struct BundlePackOutput {
     bundle_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SyncManifestsOutput {
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_manifest_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     container_manifest_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     service_manifest_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     container_manifest_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     service_manifest_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     bundle_file: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     bundle_hash: Option<Hash>,
     #[norito(default)]
     services: Vec<SyncManifestEntryOutput>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SyncManifestEntryOutput {
     service_name: String,
     container_manifest_path: String,
     service_manifest_path: String,
     container_manifest_hash: Hash,
     service_manifest_hash: Hash,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     bundle_file: Option<String>,
     bundle_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct StatusOutput {
     source: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     torii_endpoint: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     schema_version: Option<u16>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     service_count: Option<u32>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     audit_event_count: Option<u32>,
     #[norito(default)]
     services: Vec<ServiceStatusOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     network_status: Option<norito::json::Value>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     service_plan: Option<ServiceLocalPlanOutput>,
 }
 
@@ -7320,22 +5990,17 @@ struct ServiceStatusOutput {
     service_name: String,
     current_version: String,
     revision_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_content_cid: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_url: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     public_discovery_cid_host_url: Option<String>,
     #[norito(default)]
     latest_revision: Option<ControlPlaneServiceRevision>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     active_rollout: Option<RolloutRuntimeState>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     last_rollout: Option<RolloutRuntimeState>,
 }
 
@@ -7395,12 +6060,10 @@ impl StatusOutput {
 struct SoracloudAppManifestV1 {
     schema_version: u16,
     app_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_version: Option<String>,
     public_url: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     static_site: Option<SoracloudAppStaticSiteV1>,
     #[norito(default)]
     services: Vec<SoracloudAppServiceRefV1>,
@@ -7459,11 +6122,9 @@ struct SoracloudAppStaticSiteV1 {
     mount_path: String,
     #[norito(default = "default_app_static_site_publish_mode")]
     publish_mode: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     api_base_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     publish_label: Option<String>,
 }
 
@@ -7507,14 +6168,11 @@ struct SoracloudAppServiceRefV1 {
     service_name: String,
     container_manifest: String,
     service_manifest: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     bundle_file: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     initial_configs: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     initial_secrets: Option<String>,
 }
 
@@ -7547,7 +6205,7 @@ impl SoracloudAppServiceRefV1 {
     }
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppInitOutput {
     template: String,
     manifest_path: String,
@@ -7559,7 +6217,7 @@ struct AppInitOutput {
 
 const SORACLOUD_APP_REPORT_SCHEMA_VERSION: &str = "soracloud.app.report.v1";
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SoracloudAppPhaseReportV1 {
     name: String,
     ok: bool,
@@ -7568,36 +6226,34 @@ struct SoracloudAppPhaseReportV1 {
     diagnostics: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SoracloudAppReportServiceV1 {
     service_name: String,
     execution_plane: String,
     runtime: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SoracloudAppReportV1 {
     schema_version: String,
     app_name: String,
     manifest_path: String,
     ok: bool,
     phases: Vec<SoracloudAppPhaseReportV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_infra_manifest_hash: Option<Hash>,
     #[norito(default)]
     routes: Vec<AppLocalRoutePlanOutput>,
     #[norito(default)]
     services: Vec<SoracloudAppReportServiceV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     static_site: Option<SoracloudAppStaticSiteV1>,
     #[norito(default)]
     blockers: Vec<String>,
     next_action: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppMutationOutput {
     report: SoracloudAppReportV1,
     app_name: String,
@@ -7610,22 +6266,17 @@ struct AppMutationOutput {
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     static_site: Option<SoracloudAppStaticSiteV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     published_static_site: Option<AppStaticSitePublishOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     #[norito(default)]
     synced_manifests: Vec<SyncManifestEntryOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_infra_manifest_hash: Option<Hash>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_infra_response: Option<norito::json::Value>,
     services: Vec<AppServiceMutationOutput>,
     #[norito(default)]
@@ -7634,7 +6285,7 @@ struct AppMutationOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppServiceMutationOutput {
     service_name: String,
     container_manifest: String,
@@ -7643,30 +6294,24 @@ struct AppServiceMutationOutput {
     workspace_scripts: AppLocalServiceWorkspaceScriptsOutput,
     execution_plane: String,
     runtime: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     published_public_discovery: Option<PublicServiceDiscoveryPublishOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     published_bundle: Option<ServiceBundlePublishOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Vec::is_empty")]
+    #[norito(default, skip_serializing_if = "Vec::is_empty")]
     published_inrou_guest_images: Vec<InrouGuestImageArtifactPublishOutput>,
     response: norito::json::Value,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceWorkspaceScriptOutput {
     service_name: String,
     container_manifest_path: String,
@@ -7678,14 +6323,11 @@ struct ServiceWorkspaceScriptOutput {
     execution_plane: String,
     runtime: String,
     workspace_scripts: ServiceWorkspaceScriptsOutput,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     replica_count: u16,
     state_binding_count: u32,
@@ -7694,14 +6336,13 @@ struct ServiceWorkspaceScriptOutput {
     #[norito(default)]
     routes: Vec<ServiceLocalRouteOutput>,
     command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceWorkspaceMutationScriptOutput {
     service_name: String,
     container_manifest_path: String,
@@ -7713,14 +6354,11 @@ struct ServiceWorkspaceMutationScriptOutput {
     execution_plane: String,
     runtime: String,
     workspace_scripts: ServiceWorkspaceScriptsOutput,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     replica_count: u16,
     state_binding_count: u32,
@@ -7731,14 +6369,13 @@ struct ServiceWorkspaceMutationScriptOutput {
     torii_url: String,
     uses_api_token: bool,
     command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceMutationOutput {
     service_name: String,
     container_manifest_path: String,
@@ -7748,14 +6385,11 @@ struct ServiceMutationOutput {
     mode: String,
     execution_plane: String,
     runtime: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     replica_count: u16,
     state_binding_count: u32,
@@ -7764,30 +6398,24 @@ struct ServiceMutationOutput {
     torii_url: String,
     uses_api_token: bool,
     routes: Vec<ServiceLocalRouteOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     published_public_discovery: Option<PublicServiceDiscoveryPublishOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     current_version: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     rollout_handle: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     rollout_stage: Option<norito::json::Value>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     stage: Option<norito::json::Value>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     traffic_percent: Option<u8>,
     response: norito::json::Value,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceLocalPlanOutput {
     service_name: String,
     container_manifest_path: String,
@@ -7796,14 +6424,11 @@ struct ServiceLocalPlanOutput {
     workspace_scripts: ServiceWorkspaceScriptsOutput,
     execution_plane: String,
     runtime: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     replica_count: u16,
     state_binding_count: u32,
@@ -7814,48 +6439,38 @@ struct ServiceLocalPlanOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceWorkspaceScriptsOutput {
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     local_dev: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     build_and_sync: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     doctor: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     release: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     deploy: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     upgrade: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceLocalRouteOutput {
     route_kind: String,
     host: String,
     path: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     handler_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     handler_class: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     certified_response: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     mailbox_queue: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppStatusOutput {
     report: SoracloudAppReportV1,
     app_name: String,
@@ -7865,20 +6480,16 @@ struct AppStatusOutput {
     workspace_dir: String,
     workspace_scripts: AppLocalWorkspaceScriptsOutput,
     source: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     torii_endpoint: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     static_site: Option<SoracloudAppStaticSiteV1>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     app_infra_status: Option<norito::json::Value>,
     services: Vec<AppServiceStatusOutput>,
     #[norito(default)]
@@ -7887,14 +6498,14 @@ struct AppStatusOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppDoctorCheckOutput {
     name: String,
     status: String,
     detail: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppDoctorOutput {
     report: SoracloudAppReportV1,
     app_name: String,
@@ -7907,8 +6518,7 @@ struct AppDoctorOutput {
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     services: Vec<AppLocalServicePlanOutput>,
     #[norito(default)]
@@ -7918,7 +6528,7 @@ struct AppDoctorOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppReleaseOutput {
     report: SoracloudAppReportV1,
     mode: String,
@@ -7927,28 +6537,24 @@ struct AppReleaseOutput {
     uses_api_token: bool,
     skip_build: bool,
     plan: AppLocalPlanOutput,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     build_and_sync: Option<AppBuildAndSyncOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     release_response: Option<AppMutationOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     status_response: Option<AppStatusOutput>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppSimulateOutput {
     report: SoracloudAppReportV1,
     mode: String,
     plan: AppLocalPlanOutput,
     #[norito(default)]
     synced_manifests: Vec<SyncManifestEntryOutput>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     planned_static_site: Option<AppStaticSitePublishOutput>,
     #[norito(default)]
     app_infra_request: Option<norito::json::Value>,
@@ -7956,7 +6562,7 @@ struct AppSimulateOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppServiceStatusOutput {
     service_name: String,
     container_manifest_path: String,
@@ -7965,24 +6571,20 @@ struct AppServiceStatusOutput {
     workspace_scripts: AppLocalServiceWorkspaceScriptsOutput,
     execution_plane: String,
     runtime: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     present_in_control_plane: bool,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     status: Option<norito::json::Value>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalPlanOutput {
     app_name: String,
     manifest_path: String,
@@ -7991,8 +6593,7 @@ struct AppLocalPlanOutput {
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     workspace_dir: String,
     workspace_scripts: AppLocalWorkspaceScriptsOutput,
@@ -8002,29 +6603,9 @@ struct AppLocalPlanOutput {
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct AppLocalWorkspaceScriptsOutput {
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    local_dev: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    build_and_sync: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    doctor: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    release: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    deploy: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    upgrade: Option<String>,
-}
+type AppLocalWorkspaceScriptsOutput = ServiceWorkspaceScriptsOutput;
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalDevOutput {
     app_name: String,
     public_url: String,
@@ -8034,87 +6615,70 @@ struct AppLocalDevOutput {
     workspace_scripts: AppLocalWorkspaceScriptsOutput,
     working_dir: String,
     script_path: String,
-    mode: String,
-    has_mixed_planes: bool,
-    hosted_http_service_count: u32,
-    deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    frontend: Option<AppLocalFrontendPlanOutput>,
-    #[norito(default)]
-    services: Vec<AppLocalServicePlanOutput>,
-    #[norito(default)]
-    routes: Vec<AppLocalRoutePlanOutput>,
-    command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    exit_status: Option<i32>,
-    #[norito(default)]
-    notes: Vec<String>,
-}
-
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct AppBuildAndSyncOutput {
-    app_name: String,
-    public_url: String,
-    hostname: String,
-    manifest_path: String,
-    workspace_dir: String,
-    workspace_scripts: AppLocalWorkspaceScriptsOutput,
-    working_dir: String,
-    script_path: String,
-    mode: String,
-    has_mixed_planes: bool,
-    hosted_http_service_count: u32,
-    deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    frontend: Option<AppLocalFrontendPlanOutput>,
-    #[norito(default)]
-    services: Vec<AppLocalServicePlanOutput>,
-    #[norito(default)]
-    routes: Vec<AppLocalRoutePlanOutput>,
-    command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    exit_status: Option<i32>,
-    #[norito(default)]
-    notes: Vec<String>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct AppDoctorWorkspaceOutput {
-    app_name: String,
-    public_url: String,
-    hostname: String,
-    manifest_path: String,
-    workspace_dir: String,
-    workspace_scripts: AppLocalWorkspaceScriptsOutput,
-    working_dir: String,
-    script_path: String,
+    #[norito(default, skip_serializing_if = "String::is_empty")]
     script_name: String,
     mode: String,
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     #[norito(default)]
     services: Vec<AppLocalServicePlanOutput>,
     #[norito(default)]
     routes: Vec<AppLocalRoutePlanOutput>,
     command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
+type AppBuildAndSyncOutput = AppLocalDevOutput;
+
 #[cfg(test)]
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+type AppDoctorWorkspaceOutput = AppLocalDevOutput;
+
+fn app_workspace_process_output(
+    mut plan: AppLocalPlanOutput,
+    manifest: &Path,
+    script_path: &Path,
+    script_name: &str,
+    process: WorkspaceProcess,
+    command: Vec<String>,
+) -> AppLocalDevOutput {
+    let WorkspaceProcess {
+        working_dir,
+        mode,
+        exit_status,
+        notes,
+    } = process;
+    plan.notes.extend(notes);
+    AppLocalDevOutput {
+        app_name: plan.app_name,
+        public_url: plan.public_url,
+        hostname: plan.hostname,
+        manifest_path: manifest.to_string_lossy().into_owned(),
+        workspace_dir: plan.workspace_dir,
+        workspace_scripts: plan.workspace_scripts,
+        working_dir: working_dir.to_string_lossy().into_owned(),
+        script_path: script_path.to_string_lossy().into_owned(),
+        script_name: script_name.to_owned(),
+        mode: mode.to_owned(),
+        has_mixed_planes: plan.has_mixed_planes,
+        hosted_http_service_count: plan.hosted_http_service_count,
+        deterministic_service_count: plan.deterministic_service_count,
+        frontend: plan.frontend,
+        services: plan.services,
+        routes: plan.routes,
+        command,
+        exit_status,
+        notes: plan.notes,
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppWorkspaceMutationScriptOutput {
     app_name: String,
     public_url: String,
@@ -8131,38 +6695,33 @@ struct AppWorkspaceMutationScriptOutput {
     has_mixed_planes: bool,
     hosted_http_service_count: u32,
     deterministic_service_count: u32,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     frontend: Option<AppLocalFrontendPlanOutput>,
     #[norito(default)]
     services: Vec<AppLocalServicePlanOutput>,
     #[norito(default)]
     routes: Vec<AppLocalRoutePlanOutput>,
     command: Vec<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
     #[norito(default)]
     notes: Vec<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalFrontendPlanOutput {
     dist_dir: String,
     mount_path: String,
     publish_mode: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     api_base_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     cid_gateway_url_template: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     root_binding_url: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalServicePlanOutput {
     service_name: String,
     container_manifest_path: String,
@@ -8171,14 +6730,11 @@ struct AppLocalServicePlanOutput {
     workspace_scripts: AppLocalServiceWorkspaceScriptsOutput,
     execution_plane: String,
     runtime: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_host: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_path_prefix: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     route_visibility: Option<String>,
     replica_count: u16,
     state_binding_count: u32,
@@ -8186,40 +6742,33 @@ struct AppLocalServicePlanOutput {
     handler_count: u32,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalServiceWorkspaceScriptsOutput {
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     dev: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     build: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     verify_build: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppLocalRoutePlanOutput {
     service_name: String,
     route_kind: String,
     host: String,
     path: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     handler_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     handler_class: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     certified_response: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     mailbox_queue: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppStaticSiteBindingV1 {
     schema_version: u16,
     app_name: String,
@@ -8229,24 +6778,22 @@ struct AppStaticSiteBindingV1 {
     index_document: String,
     spa_fallback: bool,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     api_base_path: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AppStaticSitePublishOutput {
     hostname: String,
     public_url: String,
     cid_gateway_url: String,
     content_cid: String,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     manifest_id_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct InrouGuestImageArtifactPublishOutput {
     service_name: String,
     guest_isa: String,
@@ -8255,21 +6802,19 @@ struct InrouGuestImageArtifactPublishOutput {
     member_paths: Vec<String>,
     content_cid: String,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     manifest_id_hex: Option<String>,
     distribution: SoraArtifactDistributionPolicyV1,
     note: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceBundlePublishOutput {
     service_name: String,
     bundle_file: String,
     content_cid: String,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     manifest_id_hex: Option<String>,
     bundle_hash: String,
     note: String,
@@ -8306,11 +6851,9 @@ struct SoracloudPublicServiceDiscoveryV1 {
     route_host: String,
     path_prefix: String,
     base_url: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     healthcheck_path: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     healthcheck_url: Option<String>,
     service_manifest_hash: Hash,
     container_manifest_hash: Hash,
@@ -8319,8 +6862,7 @@ struct SoracloudPublicServiceDiscoveryV1 {
     public_discovery_url: String,
     public_discovery_cid_host_url: String,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     manifest_id_hex: Option<String>,
 }
 
@@ -8332,96 +6874,72 @@ struct SoracloudPublicServiceDiscoveryRegistryV1 {
     revisions: BTreeMap<String, SoracloudPublicServiceDiscoveryV1>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct PublicServiceDiscoveryPublishOutput {
     service_name: String,
     service_version: String,
     route_host: String,
     base_url: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     healthcheck_url: Option<String>,
     content_cid: String,
     public_discovery_url: String,
     public_discovery_cid_host_url: String,
     manifest_digest_hex: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     manifest_id_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceConfigSetPayload {
     service_name: String,
     config_name: String,
     value_json: Json,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedServiceConfigSetRequest {
-    payload: ServiceConfigSetPayload,
+#[derive(Clone, Debug, JsonSerialize)]
+struct SignedSoracloudRequest<T> {
+    payload: T,
     provenance: ManifestProvenance,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+impl<T> SignedSoracloudRequest<T> {
+    fn new(payload: T, encoded: &[u8], key_pair: &KeyPair) -> Result<Self> {
+        Ok(Self {
+            payload,
+            provenance: signed_manifest_provenance(key_pair, encoded)?,
+        })
+    }
+}
+
+type SignedServiceConfigSetRequest = SignedSoracloudRequest<ServiceConfigSetPayload>;
+
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceConfigDeletePayload {
     service_name: String,
     config_name: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedServiceConfigDeleteRequest {
-    payload: ServiceConfigDeletePayload,
-    provenance: ManifestProvenance,
-}
+type SignedServiceConfigDeleteRequest = SignedSoracloudRequest<ServiceConfigDeletePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceSecretSetPayload {
     service_name: String,
     secret_name: String,
     secret: SecretEnvelopeV1,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedServiceSecretSetRequest {
-    payload: ServiceSecretSetPayload,
-    provenance: ManifestProvenance,
-}
+type SignedServiceSecretSetRequest = SignedSoracloudRequest<ServiceSecretSetPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ServiceSecretDeletePayload {
     service_name: String,
     secret_name: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedServiceSecretDeleteRequest {
-    payload: ServiceSecretDeletePayload,
-    provenance: ManifestProvenance,
-}
+type SignedServiceSecretDeleteRequest = SignedSoracloudRequest<ServiceSecretDeletePayload>;
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SignedBundleRequest {
     bundle: SoraDeploymentBundleV1,
     #[norito(default)]
@@ -8431,7 +6949,7 @@ struct SignedBundleRequest {
     provenance: ManifestProvenance,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SignedAppInfraRequest {
     #[norito(default)]
     deploy_services: Vec<SignedBundleRequest>,
@@ -8441,34 +6959,16 @@ struct SignedAppInfraRequest {
     provenance: ManifestProvenance,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct RollbackPayload {
     service_name: String,
     #[norito(default)]
     target_version: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedRollbackRequest {
-    payload: RollbackPayload,
-    provenance: ManifestProvenance,
-}
+type SignedRollbackRequest = SignedSoracloudRequest<RollbackPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct RolloutAdvancePayload {
     service_name: String,
     rollout_handle: String,
@@ -8478,20 +6978,9 @@ struct RolloutAdvancePayload {
     governance_tx_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedRolloutAdvanceRequest {
-    payload: RolloutAdvancePayload,
-    provenance: ManifestProvenance,
-}
+type SignedRolloutAdvanceRequest = SignedSoracloudRequest<RolloutAdvancePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentDeployPayload {
     manifest: AgentApartmentManifestV1,
     lease_ticks: u64,
@@ -8499,48 +6988,24 @@ struct AgentDeployPayload {
     autonomy_budget_units: Option<u64>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentDeployRequest {
-    payload: AgentDeployPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentDeployRequest = SignedSoracloudRequest<AgentDeployPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentLeaseRenewPayload {
     apartment_name: String,
     lease_ticks: u64,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentLeaseRenewRequest {
-    payload: AgentLeaseRenewPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentLeaseRenewRequest = SignedSoracloudRequest<AgentLeaseRenewPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct HfDeployPayload {
     repo_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     model_name: String,
     service_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     apartment_name: Option<String>,
     storage_class: StorageClass,
     lease_term_ms: u64,
@@ -8548,7 +7013,7 @@ struct HfDeployPayload {
     base_fee: Quantity,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SignedHfDeployRequest {
     payload: HfDeployPayload,
     provenance: ManifestProvenance,
@@ -8558,62 +7023,24 @@ struct SignedHfDeployRequest {
     generated_apartment_provenance: Option<ManifestProvenance>,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct HfLeaseLeavePayload {
     repo_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     storage_class: StorageClass,
     lease_term_ms: u64,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     service_name: Option<String>,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     apartment_name: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedHfLeaseLeaveRequest {
-    payload: HfLeaseLeavePayload,
-    provenance: ManifestProvenance,
-}
-
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
-struct HfLeaseRenewPayload {
-    repo_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
-    model_name: String,
-    service_name: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    apartment_name: Option<String>,
-    storage_class: StorageClass,
-    lease_term_ms: u64,
-    lease_asset_definition_id: AssetDefinitionId,
-    base_fee: Quantity,
-}
+type SignedHfLeaseLeaveRequest = SignedSoracloudRequest<HfLeaseLeavePayload>;
 
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 struct SignedHfLeaseRenewRequest {
-    payload: HfLeaseRenewPayload,
+    payload: HfDeployPayload,
     provenance: ManifestProvenance,
     #[norito(default)]
     generated_service_provenance: Option<ManifestProvenance>,
@@ -8621,149 +7048,64 @@ struct SignedHfLeaseRenewRequest {
     generated_apartment_provenance: Option<ManifestProvenance>,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelHostAdvertisePayload {
     capability: SoraModelHostCapabilityRecordV1,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelHostAdvertiseRequest {
-    payload: ModelHostAdvertisePayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelHostAdvertiseRequest = SignedSoracloudRequest<ModelHostAdvertisePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelHostHeartbeatPayload {
     validator_account_id: AccountId,
     heartbeat_expires_at_ms: u64,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelHostHeartbeatRequest {
-    payload: ModelHostHeartbeatPayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelHostHeartbeatRequest = SignedSoracloudRequest<ModelHostHeartbeatPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelHostWithdrawPayload {
     validator_account_id: AccountId,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelHostWithdrawRequest {
-    payload: ModelHostWithdrawPayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelHostWithdrawRequest = SignedSoracloudRequest<ModelHostWithdrawPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentRestartPayload {
     apartment_name: String,
     reason: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentRestartRequest {
-    payload: AgentRestartPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentRestartRequest = SignedSoracloudRequest<AgentRestartPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentPolicyRevokePayload {
     apartment_name: String,
     capability: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentPolicyRevokeRequest {
-    payload: AgentPolicyRevokePayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentPolicyRevokeRequest = SignedSoracloudRequest<AgentPolicyRevokePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentWalletSpendPayload {
     apartment_name: String,
     asset_definition: String,
     amount: Quantity,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentWalletSpendRequest {
-    payload: AgentWalletSpendPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentWalletSpendRequest = SignedSoracloudRequest<AgentWalletSpendPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentWalletApprovePayload {
     apartment_name: String,
     request_id: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentWalletApproveRequest {
-    payload: AgentWalletApprovePayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentWalletApproveRequest = SignedSoracloudRequest<AgentWalletApprovePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentMessageSendPayload {
     from_apartment: String,
     to_apartment: String,
@@ -8771,94 +7113,47 @@ struct AgentMessageSendPayload {
     payload: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentMessageSendRequest {
-    payload: AgentMessageSendPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentMessageSendRequest = SignedSoracloudRequest<AgentMessageSendPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentMessageAckPayload {
     apartment_name: String,
     message_id: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentMessageAckRequest {
-    payload: AgentMessageAckPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentMessageAckRequest = SignedSoracloudRequest<AgentMessageAckPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentArtifactAllowPayload {
     apartment_name: String,
     artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     provenance_hash: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentArtifactAllowRequest {
-    payload: AgentArtifactAllowPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentArtifactAllowRequest = SignedSoracloudRequest<AgentArtifactAllowPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentAutonomyRunPayload {
     apartment_name: String,
     artifact_hash: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     provenance_hash: Option<String>,
     budget_units: u64,
     run_label: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     workflow_input_json: Option<String>,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedAgentAutonomyRunRequest {
-    payload: AgentAutonomyRunPayload,
-    provenance: ManifestProvenance,
-}
+type SignedAgentAutonomyRunRequest = SignedSoracloudRequest<AgentAutonomyRunPayload>;
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct AgentAutonomyFinalizeRequest {
     apartment_name: String,
     run_id: String,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct TrainingJobStartPayload {
     service_name: String,
     model_name: String,
@@ -8872,20 +7167,9 @@ struct TrainingJobStartPayload {
     storage_budget_bytes: u64,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedTrainingJobStartRequest {
-    payload: TrainingJobStartPayload,
-    provenance: ManifestProvenance,
-}
+type SignedTrainingJobStartRequest = SignedSoracloudRequest<TrainingJobStartPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct TrainingJobCheckpointPayload {
     service_name: String,
     job_id: String,
@@ -8894,40 +7178,18 @@ struct TrainingJobCheckpointPayload {
     metrics_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedTrainingJobCheckpointRequest {
-    payload: TrainingJobCheckpointPayload,
-    provenance: ManifestProvenance,
-}
+type SignedTrainingJobCheckpointRequest = SignedSoracloudRequest<TrainingJobCheckpointPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct TrainingJobRetryPayload {
     service_name: String,
     job_id: String,
     reason: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedTrainingJobRetryRequest {
-    payload: TrainingJobRetryPayload,
-    provenance: ManifestProvenance,
-}
+type SignedTrainingJobRetryRequest = SignedSoracloudRequest<TrainingJobRetryPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelArtifactRegisterPayload {
     service_name: String,
     model_name: String,
@@ -8939,27 +7201,15 @@ struct ModelArtifactRegisterPayload {
     provenance_attestation_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelArtifactRegisterRequest {
-    payload: ModelArtifactRegisterPayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelArtifactRegisterRequest = SignedSoracloudRequest<ModelArtifactRegisterPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelWeightRegisterPayload {
     service_name: String,
     model_name: String,
     weight_version: String,
     training_job_id: String,
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(default, skip_serializing_if = "Option::is_none")]
     parent_version: Option<String>,
     weight_artifact_hash: Hash,
     dataset_ref: String,
@@ -8968,20 +7218,9 @@ struct ModelWeightRegisterPayload {
     provenance_attestation_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelWeightRegisterRequest {
-    payload: ModelWeightRegisterPayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelWeightRegisterRequest = SignedSoracloudRequest<ModelWeightRegisterPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelWeightPromotePayload {
     service_name: String,
     model_name: String,
@@ -8990,20 +7229,9 @@ struct ModelWeightPromotePayload {
     gate_report_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelWeightPromoteRequest {
-    payload: ModelWeightPromotePayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelWeightPromoteRequest = SignedSoracloudRequest<ModelWeightPromotePayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct ModelWeightRollbackPayload {
     service_name: String,
     model_name: String,
@@ -9011,20 +7239,9 @@ struct ModelWeightRollbackPayload {
     reason: String,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-struct SignedModelWeightRollbackRequest {
-    payload: ModelWeightRollbackPayload,
-    provenance: ManifestProvenance,
-}
+type SignedModelWeightRollbackRequest = SignedSoracloudRequest<ModelWeightRollbackPayload>;
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 struct UploadedModelFinalizePayload {
     service_name: String,
     model_name: String,
@@ -9039,14 +7256,7 @@ struct UploadedModelFinalizePayload {
     provenance_attestation_hash: Hash,
 }
 
-#[derive(
-    Clone,
-    Debug,
-    JsonSerialize,
-    JsonDeserialize,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct UploadedModelRegisterPayload {
     bundle: SoraUploadedModelBundleV1,
     model_name: String,
@@ -9058,7 +7268,7 @@ struct UploadedModelRegisterPayload {
     provenance_attestation_hash: Hash,
 }
 
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[derive(Clone, Debug, JsonSerialize)]
 struct SignedUploadedModelRegisterRequest {
     payload: UploadedModelRegisterPayload,
     bundle_provenance: ManifestProvenance,
@@ -9139,8 +7349,8 @@ fn run_signed_service_bundle_mutation(
         MutationMode::Deploy => "v1/soracloud/deploy",
         MutationMode::Upgrade => "v1/soracloud/upgrade",
     };
-    let (_, payload) =
-        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs)?;
+    let payload =
+        ControlPlane::new(torii_url, api_token, timeout_secs).post(endpoint_path, request)?;
     let (_, status_payload) =
         fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)?;
     build_service_mutation_output(
@@ -9376,32 +7586,19 @@ fn fetch_existing_public_service_discovery_registry(
         .parse::<Name>()
         .map(|name| name.to_string())
         .wrap_err("invalid --service-name")?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/service/config/status")
-        .wrap_err("failed to derive /v1/soracloud/service/config/status URL from --torii-url")?;
+    let mut endpoint = torii_endpoint(torii_url, "v1/soracloud/service/config/status")?;
     {
         let mut query = endpoint.query_pairs_mut();
         query.append_pair("service_name", service_name.as_str());
         query.append_pair("config_name", PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME);
     }
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for public service discovery config status")?;
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii public discovery config status response body")?;
+    let (_, status, body) = send_torii_soracloud_authenticated_get(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for public service discovery config status",
+        "failed to read Torii public discovery config status response body",
+    )?;
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -9443,6 +7640,13 @@ fn encode_sorafs_manifest_for_storage(manifest: &ManifestV1) -> Result<(Vec<u8>,
 fn sign_soracloud_payload(key_pair: &KeyPair, payload: &[u8]) -> Result<Signature> {
     Signature::try_new(key_pair.private_key(), payload)
         .wrap_err("failed to sign Soracloud CLI payload")
+}
+
+fn signed_manifest_provenance(key_pair: &KeyPair, payload: &[u8]) -> Result<ManifestProvenance> {
+    Ok(ManifestProvenance {
+        signer: key_pair.public_key().clone(),
+        signature: sign_soracloud_payload(key_pair, payload)?,
+    })
 }
 
 fn attach_sorafs_release_governance(
@@ -9543,6 +7747,98 @@ fn sorafs_pin_retention_epoch() -> Result<u64> {
     current_epoch
         .checked_add(SORAFS_DEFAULT_PIN_RETENTION_EPOCHS)
         .ok_or_else(|| eyre!("SoraFS pin retention epoch overflow"))
+}
+
+struct PreparedSorafsArtifact {
+    content_cid: String,
+    manifest_bytes: Vec<u8>,
+    manifest_digest_hex: String,
+    submitted_epoch: u64,
+}
+
+fn prepare_sorafs_artifact(
+    plan: &CarBuildPlan,
+    payload: &[u8],
+    car_description: &str,
+    manifest_description: &str,
+    key_pair: &KeyPair,
+) -> Result<PreparedSorafsArtifact> {
+    let descriptor = chunker_registry::default_descriptor();
+    let writer = CarWriter::new(plan, payload)
+        .wrap_err_with(|| format!("failed to prepare {car_description} CAR writer"))?;
+    let mut sink = io::sink();
+    let car_stats = writer
+        .write_to(&mut sink)
+        .wrap_err_with(|| format!("failed to compute {car_description} CAR metadata"))?;
+    let root_cid = car_stats
+        .root_cids
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre!("{car_description} CAR planning produced no root CID"))?;
+    let chunk_digest_sha3_256 = compute_chunk_digest_sha3(&plan.chunks);
+    let (submitted_epoch, retention_epoch) = sorafs_pin_epoch_window()?;
+    let manifest = ManifestBuilder::new()
+        .root_cid(root_cid)
+        .dag_codec(DagCodecId(car_stats.dag_codec))
+        .chunking_profile(ChunkingProfileV1::from_descriptor(descriptor))
+        .chunk_digest_sha3_256(chunk_digest_sha3_256)
+        .por_root(
+            compute_por_root(payload, plan)
+                .wrap_err_with(|| format!("failed to compute {manifest_description} PoR root"))?,
+        )
+        .content_length(plan.content_length)
+        .car_digest(*car_stats.car_archive_digest.as_bytes())
+        .car_size(car_stats.car_size)
+        .pin_policy(PinPolicy {
+            min_replicas: 3,
+            storage_class: ManifestStorageClass::Hot,
+            retention_epoch,
+        })
+        .governance(GovernanceProofs::default())
+        .build()
+        .wrap_err_with(|| format!("failed to build {manifest_description} manifest"))?;
+    let manifest = attach_sorafs_release_governance(manifest, key_pair)
+        .wrap_err_with(|| format!("failed to attach {manifest_description} governance proof"))?;
+    let (manifest_bytes, _stored_manifest_digest) =
+        encode_sorafs_manifest_for_storage(&manifest)
+            .wrap_err_with(|| format!("failed to encode {manifest_description} manifest"))?;
+    let manifest_digest = manifest.digest().wrap_err_with(|| {
+        format!("failed to compute {manifest_description} canonical manifest digest")
+    })?;
+    Ok(PreparedSorafsArtifact {
+        content_cid: encode_content_cid(&manifest.root_cid),
+        manifest_bytes,
+        manifest_digest_hex: hex::encode(manifest_digest.as_bytes()),
+        submitted_epoch,
+    })
+}
+
+fn register_prepared_sorafs_artifact(
+    prepared: &PreparedSorafsArtifact,
+    description: &str,
+    torii_url: &str,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+    timeout_secs: u64,
+) -> Result<()> {
+    let mut client_config = soracloud_submission_config()?;
+    client_config.torii_api_url = url::Url::parse(torii_url)
+        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?;
+    client_config.torii_request_timeout = Duration::from_secs(timeout_secs.max(1));
+    client_config.account = authority.clone();
+    client_config.key_pair = key_pair.clone();
+    register_sorafs_pin_manifest_and_wait(
+        &Client::new(client_config),
+        iroha::client::SorafsPinRegisterArgs {
+            manifest_payload: &prepared.manifest_bytes,
+            submitted_epoch: prepared.submitted_epoch,
+            alias: None,
+            successor_of: None,
+        },
+        &prepared.manifest_digest_hex,
+        description,
+        timeout_secs,
+    )
 }
 
 fn publish_public_service_discovery(
@@ -9668,10 +7964,19 @@ fn publish_public_service_discovery(
         },
         &manifest_digest_hex,
         "public discovery",
+        key_pair,
+    )?;
+    register_prepared_sorafs_artifact(
+        &published,
+        "public discovery",
+        torii_url,
+        authority,
+        key_pair,
         timeout_secs,
     )?;
     let manifest_id_hex = None;
-    let content_cid = encode_content_cid(&manifest.root_cid);
+    let content_cid = published.content_cid;
+    let manifest_digest_hex = published.manifest_digest_hex;
     let mut public_discovery_url = base_url.clone();
     public_discovery_url.set_path(&format!(
         "/sorafs/cid/{content_cid}/{PUBLIC_SERVICE_DISCOVERY_INDEX_DOCUMENT}"
@@ -9830,12 +8135,14 @@ fn publish_app_static_site(
         },
         &manifest_digest_hex,
         "app static site",
+        torii_url,
+        authority,
+        key_pair,
         timeout_secs,
     )?;
-    let manifest_id_hex = None;
 
     Ok(AppStaticSitePublishOutput {
-        manifest_id_hex,
+        manifest_id_hex: None,
         ..planned
     })
 }
@@ -9901,59 +8208,47 @@ fn plan_app_static_site_publication(
                 dist_dir.display()
             )
         })?;
-    let writer = CarWriter::new(&plan, &payload).wrap_err("failed to prepare site CAR writer")?;
-    let mut sink = io::sink();
-    let car_stats = writer
-        .write_to(&mut sink)
-        .wrap_err("failed to compute site CAR metadata")?;
-    let root_cid = car_stats
-        .root_cids
-        .first()
-        .cloned()
-        .ok_or_else(|| eyre!("site CAR planning produced no root CID"))?;
-    let car_archive_digest = *car_stats.car_archive_digest.as_bytes();
-    let chunk_digest_sha3_256 = compute_chunk_digest_sha3(&plan.chunks);
-    let (_, retention_epoch) = sorafs_pin_epoch_window()?;
-    let manifest = ManifestBuilder::new()
-        .root_cid(root_cid)
-        .dag_codec(DagCodecId(car_stats.dag_codec))
-        .chunking_profile(ChunkingProfileV1::from_descriptor(descriptor))
-        .chunk_digest_sha3_256(chunk_digest_sha3_256)
-        .por_root(
-            compute_por_root(&payload, &plan)
-                .wrap_err("failed to compute app static site PoR root")?,
-        )
-        .content_length(plan.content_length)
-        .car_digest(car_archive_digest)
-        .car_size(car_stats.car_size)
-        .pin_policy(PinPolicy {
-            min_replicas: 3,
-            storage_class: ManifestStorageClass::Hot,
-            retention_epoch,
-        })
-        .governance(GovernanceProofs::default())
-        .build()
-        .wrap_err("failed to build app static site manifest")?;
-    let manifest = attach_sorafs_release_governance(manifest, key_pair)
-        .wrap_err("failed to attach app static site governance proof")?;
-    let (manifest_bytes, _stored_manifest_digest) =
-        encode_sorafs_manifest_for_storage(&manifest)
-            .wrap_err("failed to encode app static site manifest")?;
-    drop(manifest_bytes);
-    let manifest_digest = manifest
-        .digest()
-        .wrap_err("failed to compute app static site canonical manifest digest")?;
-    let manifest_digest_hex = hex::encode(manifest_digest.as_bytes());
-    let content_cid = encode_content_cid(&manifest.root_cid);
+    let published = prepare_sorafs_artifact(&plan, &payload, "site", "app static site", key_pair)?;
     let mut cid_gateway_url = public_url.clone();
-    cid_gateway_url.set_path(&format!("/sorafs/cid/{content_cid}"));
+    cid_gateway_url.set_path(&format!("/sorafs/cid/{}", published.content_cid));
 
     Ok(AppStaticSitePublishOutput {
         hostname,
         public_url: public_url.to_string(),
         cid_gateway_url: cid_gateway_url.to_string(),
-        content_cid,
-        manifest_digest_hex,
+        content_cid: published.content_cid,
+        manifest_digest_hex: published.manifest_digest_hex,
+        manifest_id_hex: None,
+    })
+}
+
+struct PublishedSorafsArtifact {
+    content_cid: String,
+    manifest_digest_hex: String,
+    manifest_id_hex: Option<String>,
+}
+
+fn publish_sorafs_artifact_plan(
+    plan: CarBuildPlan,
+    payload: Vec<u8>,
+    description: &str,
+    torii_url: &str,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+    timeout_secs: u64,
+) -> Result<PublishedSorafsArtifact> {
+    let prepared = prepare_sorafs_artifact(&plan, &payload, description, description, key_pair)?;
+    register_prepared_sorafs_artifact(
+        &prepared,
+        description,
+        torii_url,
+        authority,
+        key_pair,
+        timeout_secs,
+    )?;
+    Ok(PublishedSorafsArtifact {
+        content_cid: prepared.content_cid,
+        manifest_digest_hex: prepared.manifest_digest_hex,
         manifest_id_hex: None,
     })
 }
@@ -10042,15 +8337,15 @@ fn publish_sorafs_directory_artifact(
         },
         &manifest_digest_hex,
         description,
+        torii_url,
+        authority,
+        key_pair,
         timeout_secs,
     )?;
-    let manifest_id_hex = None;
-    let content_cid = encode_content_cid(&manifest.root_cid);
-
     Ok(PublishedSorafsDirectoryArtifact {
-        content_cid,
-        manifest_digest_hex,
-        manifest_id_hex,
+        content_cid: published.content_cid,
+        manifest_digest_hex: published.manifest_digest_hex,
+        manifest_id_hex: published.manifest_id_hex,
     })
 }
 
@@ -10141,15 +8436,15 @@ fn publish_sorafs_file_artifact(
         },
         &manifest_digest_hex,
         description,
+        torii_url,
+        authority,
+        key_pair,
         timeout_secs,
     )?;
-    let manifest_id_hex = None;
-    let content_cid = encode_content_cid(&manifest.root_cid);
-
     Ok(PublishedSorafsFileArtifact {
-        content_cid,
-        manifest_digest_hex,
-        manifest_id_hex,
+        content_cid: published.content_cid,
+        manifest_digest_hex: published.manifest_digest_hex,
+        manifest_id_hex: published.manifest_id_hex,
         payload_hash,
     })
 }
@@ -10378,15 +8673,11 @@ fn signed_bundle_request(
         &initial_service_secrets,
     )
     .wrap_err("failed to encode deployment bundle payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &payload)?;
     Ok(SignedBundleRequest {
         bundle,
         initial_service_configs,
         initial_service_secrets,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
+        provenance: signed_manifest_provenance(key_pair, &payload)?,
     })
 }
 
@@ -10398,7 +8689,6 @@ fn signed_app_infra_request(
 ) -> Result<SignedAppInfraRequest> {
     let payload = encode_app_infra_provenance_payload(&manifest)
         .wrap_err("failed to encode app infra manifest payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &payload)?;
     let (deploy_services, upgrade_services) = match mode {
         MutationMode::Deploy => (services, Vec::new()),
         MutationMode::Upgrade => (Vec::new(), services),
@@ -10407,10 +8697,7 @@ fn signed_app_infra_request(
         deploy_services,
         upgrade_services,
         manifest,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
+        provenance: signed_manifest_provenance(key_pair, &payload)?,
     })
 }
 
@@ -10562,6 +8849,50 @@ fn parse_service_material_name_arg(flag_name: &str, value: &str) -> Result<Strin
     Ok(normalized.to_owned())
 }
 
+fn ensure_nonempty_arg(flag_name: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        Err(eyre!("{flag_name} must not be empty"))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_nonempty_args(args: &[(&str, &str)]) -> Result<()> {
+    for &(flag_name, value) in args {
+        ensure_nonempty_arg(flag_name, value)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PositiveArg {
+    U16(&'static str, u16),
+    U32(&'static str, u32),
+    U64(&'static str, u64),
+}
+
+fn ensure_positive_args(args: &[PositiveArg]) -> Result<()> {
+    for &arg in args {
+        let (flag_name, is_positive) = match arg {
+            PositiveArg::U16(flag_name, value) => (flag_name, value > 0),
+            PositiveArg::U32(flag_name, value) => (flag_name, value > 0),
+            PositiveArg::U64(flag_name, value) => (flag_name, value > 0),
+        };
+        if !is_positive {
+            return Err(eyre!("{flag_name} must be greater than zero"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_service_name_arg(service_name: &str) -> Result<String> {
+    service_name
+        .trim()
+        .parse::<Name>()
+        .map(|name| name.to_string())
+        .wrap_err("invalid --service-name")
+}
+
 fn load_initial_service_configs(path: Option<&Path>) -> Result<BTreeMap<String, Json>> {
     let Some(path) = path else {
         return Ok(BTreeMap::new());
@@ -10621,11 +8952,7 @@ fn signed_service_config_set_request(
     key_pair: &KeyPair,
 ) -> Result<SignedServiceConfigSetRequest> {
     let payload = ServiceConfigSetPayload {
-        service_name: service_name
-            .trim()
-            .parse::<Name>()
-            .map(|name| name.to_string())
-            .wrap_err("invalid --service-name")?,
+        service_name: parse_service_name_arg(service_name)?,
         config_name: parse_service_material_name_arg("--config-name", config_name)?,
         value_json: Json::from(value_json),
     };
@@ -10635,14 +8962,7 @@ fn signed_service_config_set_request(
         &payload.value_json,
     )
     .wrap_err("failed to encode service config payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedServiceConfigSetRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_service_config_delete_request(
@@ -10652,11 +8972,7 @@ fn signed_service_config_delete_request(
     key_pair: &KeyPair,
 ) -> Result<SignedServiceConfigDeleteRequest> {
     let payload = ServiceConfigDeletePayload {
-        service_name: service_name
-            .trim()
-            .parse::<Name>()
-            .map(|name| name.to_string())
-            .wrap_err("invalid --service-name")?,
+        service_name: parse_service_name_arg(service_name)?,
         config_name: parse_service_material_name_arg("--config-name", config_name)?,
     };
     let encoded = encode_delete_service_config_provenance_payload(
@@ -10664,14 +8980,7 @@ fn signed_service_config_delete_request(
         payload.config_name.as_str(),
     )
     .wrap_err("failed to encode service config delete payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedServiceConfigDeleteRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_service_secret_set_request(
@@ -10682,11 +8991,7 @@ fn signed_service_secret_set_request(
     key_pair: &KeyPair,
 ) -> Result<SignedServiceSecretSetRequest> {
     let payload = ServiceSecretSetPayload {
-        service_name: service_name
-            .trim()
-            .parse::<Name>()
-            .map(|name| name.to_string())
-            .wrap_err("invalid --service-name")?,
+        service_name: parse_service_name_arg(service_name)?,
         secret_name: parse_service_material_name_arg("--secret-name", secret_name)?,
         secret,
     };
@@ -10696,14 +9001,7 @@ fn signed_service_secret_set_request(
         &payload.secret,
     )
     .wrap_err("failed to encode service secret payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedServiceSecretSetRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_service_secret_delete_request(
@@ -10713,11 +9011,7 @@ fn signed_service_secret_delete_request(
     key_pair: &KeyPair,
 ) -> Result<SignedServiceSecretDeleteRequest> {
     let payload = ServiceSecretDeletePayload {
-        service_name: service_name
-            .trim()
-            .parse::<Name>()
-            .map(|name| name.to_string())
-            .wrap_err("invalid --service-name")?,
+        service_name: parse_service_name_arg(service_name)?,
         secret_name: parse_service_material_name_arg("--secret-name", secret_name)?,
     };
     let encoded = encode_delete_service_secret_provenance_payload(
@@ -10725,14 +9019,7 @@ fn signed_service_secret_delete_request(
         payload.secret_name.as_str(),
     )
     .wrap_err("failed to encode service secret delete payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedServiceSecretDeleteRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_rollback_request(
@@ -10741,31 +9028,17 @@ fn signed_rollback_request(
     _authority: Option<&AccountId>,
     key_pair: &KeyPair,
 ) -> Result<SignedRollbackRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
+    ensure_nonempty_arg("--service-name", service_name)?;
     let payload = RollbackPayload {
         service_name: service_name.to_string(),
         target_version: target_version.map(ToOwned::to_owned),
     };
-    let encoded = encode_rollback_signature_payload(&payload)
-        .wrap_err("failed to encode rollback payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedRollbackRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
-}
-
-fn encode_rollback_signature_payload(payload: &RollbackPayload) -> Result<Vec<u8>> {
-    encode_rollback_provenance_payload(
+    let encoded = encode_rollback_provenance_payload(
         payload.service_name.as_str(),
         payload.target_version.as_deref(),
     )
-    .wrap_err("failed to encode rollback signature payload tuple")
+    .wrap_err("failed to encode rollback payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_rollout_request(
@@ -10777,12 +9050,10 @@ fn signed_rollout_request(
     _authority: Option<&AccountId>,
     key_pair: &KeyPair,
 ) -> Result<SignedRolloutAdvanceRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if rollout_handle.trim().is_empty() {
-        return Err(eyre!("--rollout-handle must not be empty"));
-    }
+    ensure_nonempty_args(&[
+        ("--service-name", service_name),
+        ("--rollout-handle", rollout_handle),
+    ])?;
     if promote_to_percent.is_some_and(|value| value > 100) {
         return Err(eyre!("--promote-to-percent must be within 0..=100"));
     }
@@ -10793,68 +9064,44 @@ fn signed_rollout_request(
         promote_to_percent,
         governance_tx_hash,
     };
-    let encoded = encode_rollout_signature_payload(&payload)
-        .wrap_err("failed to encode rollout payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedRolloutAdvanceRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_rollout_provenance_payload(
+        payload.service_name.as_str(),
+        payload.rollout_handle.as_str(),
+        payload.healthy,
+        payload.promote_to_percent,
+        payload.governance_tx_hash.clone(),
+    )
+    .wrap_err("failed to encode rollout payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_deploy_request(
-    manifest: AgentApartmentManifestV1,
-    lease_ticks: u64,
-    autonomy_budget_units: u64,
-    _authority: &AccountId,
+    payload: AgentDeployPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentDeployRequest> {
-    let payload = AgentDeployPayload {
-        manifest,
-        lease_ticks,
-        autonomy_budget_units: Some(autonomy_budget_units),
-    };
-    let encoded = encode_agent_deploy_signature_payload(&payload)
-        .wrap_err("failed to encode agent deploy payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentDeployRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_agent_deploy_provenance_payload(
+        payload.manifest.clone(),
+        payload.lease_ticks,
+        payload.autonomy_budget_units,
+    )
+    .wrap_err("failed to encode agent deploy payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_lease_renew_request(
-    apartment_name: &str,
-    lease_ticks: u64,
-    _authority: &AccountId,
+    payload: AgentLeaseRenewPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentLeaseRenewRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if lease_ticks == 0 {
+    ensure_nonempty_arg("--apartment-name", &payload.apartment_name)?;
+    if payload.lease_ticks == 0 {
         return Err(eyre!("--lease-ticks must be greater than zero"));
     }
-    let payload = AgentLeaseRenewPayload {
-        apartment_name: apartment_name.to_owned(),
-        lease_ticks,
-    };
-    let encoded = encode_agent_lease_renew_signature_payload(&payload)
-        .wrap_err("failed to encode agent lease renew payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentLeaseRenewRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_agent_lease_renew_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.lease_ticks,
+    )
+    .wrap_err("failed to encode agent lease renew payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn normalize_hf_token(flag_name: &str, value: &str, max_bytes: usize) -> Result<String> {
@@ -10902,11 +9149,7 @@ fn default_hf_model_name(repo_id: &str) -> Result<String> {
 }
 
 fn parse_hf_service_name_arg(service_name: &str) -> Result<String> {
-    service_name
-        .trim()
-        .parse::<Name>()
-        .map(|name| name.to_string())
-        .wrap_err("invalid --service-name")
+    parse_service_name_arg(service_name)
 }
 
 fn parse_hf_apartment_name_arg(apartment_name: Option<&str>) -> Result<Option<String>> {
@@ -10966,10 +9209,7 @@ fn sign_generated_hf_service_provenance(
     let payload =
         encode_bundle_with_materials_provenance_payload(bundle, &BTreeMap::new(), &BTreeMap::new())
             .wrap_err("failed to encode generated HF service bundle for signing")?;
-    Ok(ManifestProvenance {
-        signer: key_pair.public_key().clone(),
-        signature: sign_soracloud_payload(key_pair, &payload)?,
-    })
+    signed_manifest_provenance(key_pair, &payload)
 }
 
 fn sign_generated_hf_apartment_provenance(
@@ -10982,13 +9222,11 @@ fn sign_generated_hf_apartment_provenance(
         Some(HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS),
     )
     .wrap_err("failed to encode generated HF apartment manifest for signing")?;
-    Ok(ManifestProvenance {
-        signer: key_pair.public_key().clone(),
-        signature: sign_soracloud_payload(key_pair, &payload)?,
-    })
+    signed_manifest_provenance(key_pair, &payload)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn signed_hf_deploy_request(
     repo_id: &str,
     revision: Option<&str>,
@@ -11000,6 +9238,35 @@ fn signed_hf_deploy_request(
     lease_asset_definition: &str,
     base_fee: &Quantity,
     _authority: &AccountId,
+    key_pair: &KeyPair,
+) -> Result<SignedHfDeployRequest> {
+    signed_hf_lease_join_request(
+        HfLeaseJoinMode::Deploy,
+        repo_id,
+        revision,
+        model_name,
+        service_name,
+        apartment_name,
+        storage_class,
+        lease_term_ms,
+        lease_asset_definition,
+        base_fee,
+        key_pair,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signed_hf_lease_join_request(
+    mode: HfLeaseJoinMode,
+    repo_id: &str,
+    revision: Option<&str>,
+    model_name: Option<&str>,
+    service_name: &str,
+    apartment_name: Option<&str>,
+    storage_class: StorageClass,
+    lease_term_ms: u64,
+    lease_asset_definition: &str,
+    base_fee: &Quantity,
     key_pair: &KeyPair,
 ) -> Result<SignedHfDeployRequest> {
     if lease_term_ms == 0 {
@@ -11033,9 +9300,12 @@ fn signed_hf_deploy_request(
         )?,
         base_fee: base_fee.clone(),
     };
-    let encoded = encode_hf_deploy_signature_payload(&payload)
-        .wrap_err("failed to encode hf deploy payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
+    let encoded = match mode {
+        HfLeaseJoinMode::Deploy => encode_hf_deploy_signature_payload(&payload)
+            .wrap_err("failed to encode hf deploy payload for signing")?,
+        HfLeaseJoinMode::Renew => encode_hf_lease_renew_signature_payload(&payload)
+            .wrap_err("failed to encode hf lease renew payload for signing")?,
+    };
     let service_name = service_name
         .parse::<Name>()
         .expect("validated HF service name must parse");
@@ -11060,48 +9330,12 @@ fn signed_hf_deploy_request(
         .transpose()?;
     Ok(SignedHfDeployRequest {
         payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
+        provenance: signed_manifest_provenance(key_pair, &encoded)?,
         generated_service_provenance: Some(sign_generated_hf_service_provenance(
             &generated_bundle,
             key_pair,
         )?),
         generated_apartment_provenance,
-    })
-}
-
-fn signed_hf_lease_leave_request(
-    repo_id: &str,
-    revision: Option<&str>,
-    storage_class: StorageClass,
-    lease_term_ms: u64,
-    service_name: Option<&str>,
-    apartment_name: Option<&str>,
-    _authority: &AccountId,
-    key_pair: &KeyPair,
-) -> Result<SignedHfLeaseLeaveRequest> {
-    if lease_term_ms == 0 {
-        return Err(eyre!("--lease-term-ms must be greater than zero"));
-    }
-    let payload = HfLeaseLeavePayload {
-        repo_id: parse_hf_repo_id_arg(repo_id)?,
-        revision: revision.map(parse_hf_revision_arg).transpose()?,
-        storage_class,
-        lease_term_ms,
-        service_name: service_name.map(parse_hf_service_name_arg).transpose()?,
-        apartment_name: parse_hf_apartment_name_arg(apartment_name)?,
-    };
-    let encoded = encode_hf_lease_leave_signature_payload(&payload)
-        .wrap_err("failed to encode hf lease leave payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedHfLeaseLeaveRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
     })
 }
 
@@ -11136,7 +9370,7 @@ fn signed_hf_lease_renew_request(
     };
     let service_name = parse_hf_service_name_arg(service_name)?;
     let apartment_name = parse_hf_apartment_name_arg(apartment_name)?;
-    let payload = HfLeaseRenewPayload {
+    let payload = HfDeployPayload {
         repo_id: repo_id.clone(),
         revision: revision.clone(),
         model_name: model_name.clone(),
@@ -11189,14 +9423,38 @@ fn signed_hf_lease_renew_request(
     })
 }
 
+fn signed_hf_lease_leave_request(
+    repo_id: &str,
+    revision: Option<&str>,
+    storage_class: StorageClass,
+    lease_term_ms: u64,
+    service_name: Option<&str>,
+    apartment_name: Option<&str>,
+    _authority: &AccountId,
+    key_pair: &KeyPair,
+) -> Result<SignedHfLeaseLeaveRequest> {
+    if lease_term_ms == 0 {
+        return Err(eyre!("--lease-term-ms must be greater than zero"));
+    }
+    let payload = HfLeaseLeavePayload {
+        repo_id: parse_hf_repo_id_arg(repo_id)?,
+        revision: revision.map(parse_hf_revision_arg).transpose()?,
+        storage_class,
+        lease_term_ms,
+        service_name: service_name.map(parse_hf_service_name_arg).transpose()?,
+        apartment_name: parse_hf_apartment_name_arg(apartment_name)?,
+    };
+    let encoded = encode_hf_lease_leave_signature_payload(&payload)
+        .wrap_err("failed to encode hf lease leave payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
+}
+
 fn signed_model_host_advertise_request(
-    args: ModelHostAdvertiseArgs,
+    args: &ModelHostAdvertiseArgs,
     authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedModelHostAdvertiseRequest> {
-    if args.peer_id.trim().is_empty() {
-        return Err(eyre!("--peer-id must not be empty"));
-    }
+    ensure_nonempty_arg("--peer-id", &args.peer_id)?;
     if args.backends.is_empty() {
         return Err(eyre!("--backends must not be empty"));
     }
@@ -11229,12 +9487,14 @@ fn signed_model_host_advertise_request(
         peer_id: args.peer_id.trim().to_owned(),
         supported_backends: args
             .backends
-            .into_iter()
+            .iter()
+            .copied()
             .map(ModelHostBackendArg::to_backend_family)
             .collect(),
         supported_formats: args
             .formats
-            .into_iter()
+            .iter()
+            .copied()
             .map(ModelHostModelFormatArg::to_model_format)
             .collect(),
         max_model_bytes: args.max_model_bytes,
@@ -11247,16 +9507,9 @@ fn signed_model_host_advertise_request(
         heartbeat_expires_at_ms: args.heartbeat_expires_at_ms,
     };
     let payload = ModelHostAdvertisePayload { capability };
-    let encoded = encode_model_host_advertise_signature_payload(&payload)
+    let encoded = encode_model_host_advertise_provenance_payload(&payload.capability)
         .wrap_err("failed to encode model host advertise payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelHostAdvertiseRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_model_host_heartbeat_request(
@@ -11271,16 +9524,12 @@ fn signed_model_host_heartbeat_request(
         validator_account_id: authority.clone(),
         heartbeat_expires_at_ms,
     };
-    let encoded = encode_model_host_heartbeat_signature_payload(&payload)
-        .wrap_err("failed to encode model host heartbeat payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelHostHeartbeatRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_model_host_heartbeat_provenance_payload(
+        &payload.validator_account_id,
+        payload.heartbeat_expires_at_ms,
+    )
+    .wrap_err("failed to encode model host heartbeat payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_model_host_withdraw_request(
@@ -11290,201 +9539,114 @@ fn signed_model_host_withdraw_request(
     let payload = ModelHostWithdrawPayload {
         validator_account_id: authority.clone(),
     };
-    let encoded = encode_model_host_withdraw_signature_payload(&payload)
+    let encoded = encode_model_host_withdraw_provenance_payload(&payload.validator_account_id)
         .wrap_err("failed to encode model host withdraw payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelHostWithdrawRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_restart_request(
-    apartment_name: &str,
-    reason: &str,
-    _authority: &AccountId,
+    payload: AgentRestartPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentRestartRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if reason.trim().is_empty() {
-        return Err(eyre!("--reason must not be empty"));
-    }
-    let payload = AgentRestartPayload {
-        apartment_name: apartment_name.to_owned(),
-        reason: reason.to_owned(),
-    };
-    let encoded = encode_agent_restart_signature_payload(&payload)
-        .wrap_err("failed to encode agent restart payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentRestartRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--apartment-name", &payload.apartment_name),
+        ("--reason", &payload.reason),
+    ])?;
+    let encoded = encode_agent_restart_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.reason.as_str(),
+    )
+    .wrap_err("failed to encode agent restart payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_policy_revoke_request(
-    apartment_name: &str,
-    capability: &str,
-    reason: Option<&str>,
-    _authority: &AccountId,
+    payload: AgentPolicyRevokePayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentPolicyRevokeRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if capability.trim().is_empty() {
-        return Err(eyre!("--capability must not be empty"));
-    }
-    let payload = AgentPolicyRevokePayload {
-        apartment_name: apartment_name.to_owned(),
-        capability: capability.to_owned(),
-        reason: reason.map(ToOwned::to_owned),
-    };
-    let encoded = encode_agent_policy_revoke_signature_payload(&payload)
-        .wrap_err("failed to encode agent policy revoke payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentPolicyRevokeRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--apartment-name", &payload.apartment_name),
+        ("--capability", &payload.capability),
+    ])?;
+    let encoded = encode_agent_policy_revoke_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.capability.as_str(),
+        payload.reason.as_deref(),
+    )
+    .wrap_err("failed to encode agent policy revoke payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_wallet_spend_request(
-    apartment_name: &str,
-    asset_definition: &str,
-    amount: &Quantity,
-    _authority: &AccountId,
+    payload: AgentWalletSpendPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentWalletSpendRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if asset_definition.trim().is_empty() {
-        return Err(eyre!("--asset-definition must not be empty"));
-    }
-    if amount.is_zero() {
+    ensure_nonempty_args(&[
+        ("--apartment-name", &payload.apartment_name),
+        ("--asset-definition", &payload.asset_definition),
+    ])?;
+    if payload.amount.is_zero() {
         return Err(eyre!("--amount must be greater than zero"));
     }
-    let payload = AgentWalletSpendPayload {
-        apartment_name: apartment_name.to_owned(),
-        asset_definition: asset_definition.to_owned(),
-        amount: amount.clone(),
-    };
-    let encoded = encode_agent_wallet_spend_signature_payload(&payload)
-        .wrap_err("failed to encode agent wallet spend payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentWalletSpendRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_agent_wallet_spend_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.asset_definition.as_str(),
+        &payload.amount,
+    )
+    .wrap_err("failed to encode agent wallet spend payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_wallet_approve_request(
-    apartment_name: &str,
-    request_id: &str,
-    _authority: &AccountId,
+    payload: AgentWalletApprovePayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentWalletApproveRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if request_id.trim().is_empty() {
-        return Err(eyre!("--request-id must not be empty"));
-    }
-    let payload = AgentWalletApprovePayload {
-        apartment_name: apartment_name.to_owned(),
-        request_id: request_id.to_owned(),
-    };
-    let encoded = encode_agent_wallet_approve_signature_payload(&payload)
-        .wrap_err("failed to encode agent wallet approve payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentWalletApproveRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--apartment-name", &payload.apartment_name),
+        ("--request-id", &payload.request_id),
+    ])?;
+    let encoded = encode_agent_wallet_approve_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.request_id.as_str(),
+    )
+    .wrap_err("failed to encode agent wallet approve payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_message_send_request(
-    from_apartment: &str,
-    to_apartment: &str,
-    channel: &str,
-    payload: &str,
-    _authority: &AccountId,
+    payload: AgentMessageSendPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentMessageSendRequest> {
-    if from_apartment.trim().is_empty() {
-        return Err(eyre!("--from-apartment must not be empty"));
-    }
-    if to_apartment.trim().is_empty() {
-        return Err(eyre!("--to-apartment must not be empty"));
-    }
-    if channel.trim().is_empty() {
-        return Err(eyre!("--channel must not be empty"));
-    }
-    if payload.trim().is_empty() {
-        return Err(eyre!("--payload must not be empty"));
-    }
-    let payload = AgentMessageSendPayload {
-        from_apartment: from_apartment.to_owned(),
-        to_apartment: to_apartment.to_owned(),
-        channel: channel.to_owned(),
-        payload: payload.to_owned(),
-    };
-    let encoded = encode_agent_message_send_signature_payload(&payload)
-        .wrap_err("failed to encode agent message send payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentMessageSendRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--from-apartment", &payload.from_apartment),
+        ("--to-apartment", &payload.to_apartment),
+        ("--channel", &payload.channel),
+        ("--payload", &payload.payload),
+    ])?;
+    let encoded = encode_agent_message_send_provenance_payload(
+        payload.from_apartment.as_str(),
+        payload.to_apartment.as_str(),
+        payload.channel.as_str(),
+        payload.payload.as_str(),
+    )
+    .wrap_err("failed to encode agent message send payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_message_ack_request(
-    apartment_name: &str,
-    message_id: &str,
-    _authority: &AccountId,
+    payload: AgentMessageAckPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentMessageAckRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    if message_id.trim().is_empty() {
-        return Err(eyre!("--message-id must not be empty"));
-    }
-    let payload = AgentMessageAckPayload {
-        apartment_name: apartment_name.to_owned(),
-        message_id: message_id.to_owned(),
-    };
-    let encoded = encode_agent_message_ack_signature_payload(&payload)
-        .wrap_err("failed to encode agent message ack payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentMessageAckRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--apartment-name", &payload.apartment_name),
+        ("--message-id", &payload.message_id),
+    ])?;
+    let encoded = encode_agent_message_ack_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.message_id.as_str(),
+    )
+    .wrap_err("failed to encode agent message ack payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn validate_hash_like_value(flag_name: &str, value: &str) -> Result<()> {
@@ -11533,401 +9695,228 @@ fn canonicalize_agent_workflow_input_json(workflow_input_json: &str) -> Result<S
 }
 
 fn signed_agent_artifact_allow_request(
-    apartment_name: &str,
-    artifact_hash: &str,
-    provenance_hash: Option<&str>,
-    _authority: &AccountId,
+    payload: AgentArtifactAllowPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentArtifactAllowRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    validate_hash_like_value("--artifact-hash", artifact_hash.trim())?;
-    if let Some(provenance_hash) = provenance_hash {
+    ensure_nonempty_arg("--apartment-name", &payload.apartment_name)?;
+    validate_hash_like_value("--artifact-hash", payload.artifact_hash.trim())?;
+    if let Some(provenance_hash) = payload.provenance_hash.as_deref() {
         validate_hash_like_value("--provenance-hash", provenance_hash.trim())?;
     }
-    let payload = AgentArtifactAllowPayload {
-        apartment_name: apartment_name.to_owned(),
-        artifact_hash: artifact_hash.to_owned(),
-        provenance_hash: provenance_hash.map(ToOwned::to_owned),
-    };
-    let encoded = encode_agent_artifact_allow_signature_payload(&payload)
-        .wrap_err("failed to encode agent autonomy allow payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentArtifactAllowRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_agent_artifact_allow_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.artifact_hash.as_str(),
+        payload.provenance_hash.as_deref(),
+    )
+    .wrap_err("failed to encode agent autonomy allow payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_agent_autonomy_run_request(
-    apartment_name: &str,
-    artifact_hash: &str,
-    provenance_hash: Option<&str>,
-    budget_units: u64,
-    run_label: &str,
-    workflow_input_json: Option<&str>,
-    _authority: &AccountId,
+    mut payload: AgentAutonomyRunPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedAgentAutonomyRunRequest> {
-    if apartment_name.trim().is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-    validate_hash_like_value("--artifact-hash", artifact_hash.trim())?;
-    if let Some(provenance_hash) = provenance_hash {
+    ensure_nonempty_arg("--apartment-name", &payload.apartment_name)?;
+    validate_hash_like_value("--artifact-hash", payload.artifact_hash.trim())?;
+    if let Some(provenance_hash) = payload.provenance_hash.as_deref() {
         validate_hash_like_value("--provenance-hash", provenance_hash.trim())?;
     }
-    if budget_units == 0 {
+    if payload.budget_units == 0 {
         return Err(eyre!("--budget-units must be greater than zero"));
     }
-    let run_label = run_label.trim();
-    if run_label.is_empty() {
-        return Err(eyre!("--run-label must not be empty"));
-    }
-    let workflow_input_json = workflow_input_json
+    let run_label = payload.run_label.trim().to_owned();
+    ensure_nonempty_arg("--run-label", &run_label)?;
+    payload.run_label = run_label;
+    payload.workflow_input_json = payload
+        .workflow_input_json
+        .as_deref()
         .map(canonicalize_agent_workflow_input_json)
         .transpose()?;
-    let payload = AgentAutonomyRunPayload {
-        apartment_name: apartment_name.to_owned(),
-        artifact_hash: artifact_hash.to_owned(),
-        provenance_hash: provenance_hash.map(ToOwned::to_owned),
-        budget_units,
-        run_label: run_label.to_owned(),
-        workflow_input_json,
-    };
-    let encoded = encode_agent_autonomy_run_signature_payload(&payload)
-        .wrap_err("failed to encode agent autonomy run payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedAgentAutonomyRunRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    let encoded = encode_agent_autonomy_run_provenance_payload(
+        payload.apartment_name.as_str(),
+        payload.artifact_hash.as_str(),
+        payload.provenance_hash.as_deref(),
+        payload.budget_units,
+        payload.run_label.as_str(),
+        payload.workflow_input_json.as_deref(),
+    )
+    .wrap_err("failed to encode agent autonomy run payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn signed_training_job_start_request(
-    service_name: &str,
-    model_name: &str,
-    job_id: &str,
-    worker_group_size: u16,
-    target_steps: u32,
-    checkpoint_interval_steps: u32,
-    max_retries: u8,
-    step_compute_units: u64,
-    compute_budget_units: u64,
-    storage_budget_bytes: u64,
-    _authority: Option<&AccountId>,
+    payload: TrainingJobStartPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedTrainingJobStartRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.trim().is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-    if job_id.trim().is_empty() {
-        return Err(eyre!("--job-id must not be empty"));
-    }
-    if worker_group_size == 0 {
-        return Err(eyre!("--worker-group-size must be greater than zero"));
-    }
-    if target_steps == 0 {
-        return Err(eyre!("--target-steps must be greater than zero"));
-    }
-    if checkpoint_interval_steps == 0 {
-        return Err(eyre!(
-            "--checkpoint-interval-steps must be greater than zero"
-        ));
-    }
-    if step_compute_units == 0 {
-        return Err(eyre!("--step-compute-units must be greater than zero"));
-    }
-    if compute_budget_units == 0 {
-        return Err(eyre!("--compute-budget-units must be greater than zero"));
-    }
-    if storage_budget_bytes == 0 {
-        return Err(eyre!("--storage-budget-bytes must be greater than zero"));
-    }
-    let payload = TrainingJobStartPayload {
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        job_id: job_id.to_owned(),
-        worker_group_size,
-        target_steps,
-        checkpoint_interval_steps,
-        max_retries,
-        step_compute_units,
-        compute_budget_units,
-        storage_budget_bytes,
-    };
-    let encoded = encode_training_job_start_signature_payload(&payload)
-        .wrap_err("failed to encode training job start payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedTrainingJobStartRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--model-name", &payload.model_name),
+        ("--job-id", &payload.job_id),
+    ])?;
+    ensure_positive_args(&[
+        PositiveArg::U16("--worker-group-size", payload.worker_group_size),
+        PositiveArg::U32("--target-steps", payload.target_steps),
+        PositiveArg::U32(
+            "--checkpoint-interval-steps",
+            payload.checkpoint_interval_steps,
+        ),
+        PositiveArg::U64("--step-compute-units", payload.step_compute_units),
+        PositiveArg::U64("--compute-budget-units", payload.compute_budget_units),
+        PositiveArg::U64("--storage-budget-bytes", payload.storage_budget_bytes),
+    ])?;
+    let encoded = encode_training_job_start_provenance_payload(
+        payload.service_name.as_str(),
+        payload.model_name.as_str(),
+        payload.job_id.as_str(),
+        payload.worker_group_size,
+        payload.target_steps,
+        payload.checkpoint_interval_steps,
+        payload.max_retries,
+        payload.step_compute_units,
+        payload.compute_budget_units,
+        payload.storage_budget_bytes,
+    )
+    .wrap_err("failed to encode training job start payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_training_job_checkpoint_request(
-    service_name: &str,
-    job_id: &str,
-    completed_step: u32,
-    checkpoint_size_bytes: u64,
-    metrics_hash: Hash,
-    _authority: Option<&AccountId>,
+    payload: TrainingJobCheckpointPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedTrainingJobCheckpointRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if job_id.trim().is_empty() {
-        return Err(eyre!("--job-id must not be empty"));
-    }
-    if completed_step == 0 {
-        return Err(eyre!("--completed-step must be greater than zero"));
-    }
-    if checkpoint_size_bytes == 0 {
-        return Err(eyre!("--checkpoint-size-bytes must be greater than zero"));
-    }
-    let payload = TrainingJobCheckpointPayload {
-        service_name: service_name.to_owned(),
-        job_id: job_id.to_owned(),
-        completed_step,
-        checkpoint_size_bytes,
-        metrics_hash,
-    };
-    let encoded = encode_training_job_checkpoint_signature_payload(&payload)
-        .wrap_err("failed to encode training job checkpoint payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedTrainingJobCheckpointRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--job-id", &payload.job_id),
+    ])?;
+    ensure_positive_args(&[
+        PositiveArg::U32("--completed-step", payload.completed_step),
+        PositiveArg::U64("--checkpoint-size-bytes", payload.checkpoint_size_bytes),
+    ])?;
+    let encoded = encode_training_job_checkpoint_provenance_payload(
+        payload.service_name.as_str(),
+        payload.job_id.as_str(),
+        payload.completed_step,
+        payload.checkpoint_size_bytes,
+        payload.metrics_hash,
+    )
+    .wrap_err("failed to encode training job checkpoint payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_training_job_retry_request(
-    service_name: &str,
-    job_id: &str,
-    reason: &str,
-    _authority: Option<&AccountId>,
+    payload: TrainingJobRetryPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedTrainingJobRetryRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if job_id.trim().is_empty() {
-        return Err(eyre!("--job-id must not be empty"));
-    }
-    if reason.trim().is_empty() {
-        return Err(eyre!("--reason must not be empty"));
-    }
-    let payload = TrainingJobRetryPayload {
-        service_name: service_name.to_owned(),
-        job_id: job_id.to_owned(),
-        reason: reason.to_owned(),
-    };
-    let encoded = encode_training_job_retry_signature_payload(&payload)
-        .wrap_err("failed to encode training job retry payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedTrainingJobRetryRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--job-id", &payload.job_id),
+        ("--reason", &payload.reason),
+    ])?;
+    let encoded = encode_training_job_retry_provenance_payload(
+        payload.service_name.as_str(),
+        payload.job_id.as_str(),
+        payload.reason.as_str(),
+    )
+    .wrap_err("failed to encode training job retry payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn signed_model_artifact_register_request(
-    service_name: &str,
-    model_name: &str,
-    training_job_id: &str,
-    weight_artifact_hash: Hash,
-    dataset_ref: &str,
-    training_config_hash: Hash,
-    reproducibility_hash: Hash,
-    provenance_attestation_hash: Hash,
-    _authority: Option<&AccountId>,
+    payload: ModelArtifactRegisterPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedModelArtifactRegisterRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.trim().is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-    if training_job_id.trim().is_empty() {
-        return Err(eyre!("--training-job-id must not be empty"));
-    }
-    if dataset_ref.trim().is_empty() {
-        return Err(eyre!("--dataset-ref must not be empty"));
-    }
-    let payload = ModelArtifactRegisterPayload {
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        training_job_id: training_job_id.to_owned(),
-        weight_artifact_hash,
-        dataset_ref: dataset_ref.to_owned(),
-        training_config_hash,
-        reproducibility_hash,
-        provenance_attestation_hash,
-    };
-    let encoded = encode_model_artifact_register_signature_payload(&payload)
-        .wrap_err("failed to encode model artifact register payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelArtifactRegisterRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--model-name", &payload.model_name),
+        ("--training-job-id", &payload.training_job_id),
+        ("--dataset-ref", &payload.dataset_ref),
+    ])?;
+    let encoded = encode_model_artifact_register_provenance_payload(
+        payload.service_name.as_str(),
+        payload.model_name.as_str(),
+        payload.training_job_id.as_str(),
+        payload.weight_artifact_hash,
+        payload.dataset_ref.as_str(),
+        payload.training_config_hash,
+        payload.reproducibility_hash,
+        payload.provenance_attestation_hash,
+    )
+    .wrap_err("failed to encode model artifact register payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn signed_model_weight_register_request(
-    service_name: &str,
-    model_name: &str,
-    weight_version: &str,
-    training_job_id: &str,
-    parent_version: Option<&str>,
-    weight_artifact_hash: Hash,
-    dataset_ref: &str,
-    training_config_hash: Hash,
-    reproducibility_hash: Hash,
-    provenance_attestation_hash: Hash,
-    _authority: Option<&AccountId>,
+    payload: ModelWeightRegisterPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedModelWeightRegisterRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.trim().is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-    if weight_version.trim().is_empty() {
-        return Err(eyre!("--weight-version must not be empty"));
-    }
-    if training_job_id.trim().is_empty() {
-        return Err(eyre!("--training-job-id must not be empty"));
-    }
-    if parent_version.is_some_and(|value| value.trim().is_empty()) {
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--model-name", &payload.model_name),
+        ("--weight-version", &payload.weight_version),
+        ("--training-job-id", &payload.training_job_id),
+    ])?;
+    if payload
+        .parent_version
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
         return Err(eyre!("--parent-version must not be empty when provided"));
     }
-    if dataset_ref.trim().is_empty() {
-        return Err(eyre!("--dataset-ref must not be empty"));
-    }
-    let payload = ModelWeightRegisterPayload {
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        weight_version: weight_version.to_owned(),
-        training_job_id: training_job_id.to_owned(),
-        parent_version: parent_version.map(ToOwned::to_owned),
-        weight_artifact_hash,
-        dataset_ref: dataset_ref.to_owned(),
-        training_config_hash,
-        reproducibility_hash,
-        provenance_attestation_hash,
-    };
-    let encoded = encode_model_weight_register_signature_payload(&payload)
-        .wrap_err("failed to encode model weight register payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelWeightRegisterRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_arg("--dataset-ref", &payload.dataset_ref)?;
+    let encoded = encode_model_weight_register_provenance_payload(
+        payload.service_name.as_str(),
+        payload.model_name.as_str(),
+        payload.weight_version.as_str(),
+        payload.training_job_id.as_str(),
+        payload.parent_version.as_deref(),
+        payload.weight_artifact_hash,
+        payload.dataset_ref.as_str(),
+        payload.training_config_hash,
+        payload.reproducibility_hash,
+        payload.provenance_attestation_hash,
+    )
+    .wrap_err("failed to encode model weight register payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_model_weight_promote_request(
-    service_name: &str,
-    model_name: &str,
-    weight_version: &str,
-    gate_approved: bool,
-    gate_report_hash: Hash,
-    _authority: Option<&AccountId>,
+    payload: ModelWeightPromotePayload,
     key_pair: &KeyPair,
 ) -> Result<SignedModelWeightPromoteRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.trim().is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-    if weight_version.trim().is_empty() {
-        return Err(eyre!("--weight-version must not be empty"));
-    }
-    let payload = ModelWeightPromotePayload {
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        weight_version: weight_version.to_owned(),
-        gate_approved,
-        gate_report_hash,
-    };
-    let encoded = encode_model_weight_promote_signature_payload(&payload)
-        .wrap_err("failed to encode model weight promote payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelWeightPromoteRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--model-name", &payload.model_name),
+        ("--weight-version", &payload.weight_version),
+    ])?;
+    let encoded = encode_model_weight_promote_provenance_payload(
+        payload.service_name.as_str(),
+        payload.model_name.as_str(),
+        payload.weight_version.as_str(),
+        payload.gate_approved,
+        payload.gate_report_hash,
+    )
+    .wrap_err("failed to encode model weight promote payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_model_weight_rollback_request(
-    service_name: &str,
-    model_name: &str,
-    target_version: &str,
-    reason: &str,
-    _authority: Option<&AccountId>,
+    payload: ModelWeightRollbackPayload,
     key_pair: &KeyPair,
 ) -> Result<SignedModelWeightRollbackRequest> {
-    if service_name.trim().is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.trim().is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-    if target_version.trim().is_empty() {
-        return Err(eyre!("--target-version must not be empty"));
-    }
-    if reason.trim().is_empty() {
-        return Err(eyre!("--reason must not be empty"));
-    }
-    let payload = ModelWeightRollbackPayload {
-        service_name: service_name.to_owned(),
-        model_name: model_name.to_owned(),
-        target_version: target_version.to_owned(),
-        reason: reason.to_owned(),
-    };
-    let encoded = encode_model_weight_rollback_signature_payload(&payload)
-        .wrap_err("failed to encode model weight rollback payload for signing")?;
-    let signature = sign_soracloud_payload(key_pair, &encoded)?;
-    Ok(SignedModelWeightRollbackRequest {
-        payload,
-        provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature,
-        },
-    })
+    ensure_nonempty_args(&[
+        ("--service-name", &payload.service_name),
+        ("--model-name", &payload.model_name),
+        ("--target-version", &payload.target_version),
+        ("--reason", &payload.reason),
+    ])?;
+    let encoded = encode_model_weight_rollback_provenance_payload(
+        payload.service_name.as_str(),
+        payload.model_name.as_str(),
+        payload.target_version.as_str(),
+        payload.reason.as_str(),
+    )
+    .wrap_err("failed to encode model weight rollback payload for signing")?;
+    SignedSoracloudRequest::new(payload, &encoded, key_pair)
 }
 
 fn signed_uploaded_model_register_request(
@@ -12004,15 +9993,17 @@ fn signed_uploaded_model_register_request(
     .wrap_err("failed to encode uploaded model register finalize signature payload")?;
     Ok(SignedUploadedModelRegisterRequest {
         payload,
-        bundle_provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature: sign_soracloud_payload(key_pair, &bundle_encoded)?,
-        },
-        finalize_provenance: ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature: sign_soracloud_payload(key_pair, &finalize_encoded)?,
-        },
+        bundle_provenance: signed_manifest_provenance(key_pair, &bundle_encoded)?,
+        finalize_provenance: signed_manifest_provenance(key_pair, &finalize_encoded)?,
     })
+}
+
+fn encode_rollback_signature_payload(payload: &RollbackPayload) -> Result<Vec<u8>> {
+    encode_rollback_provenance_payload(
+        payload.service_name.as_str(),
+        payload.target_version.as_deref(),
+    )
+    .wrap_err("failed to encode rollback signature payload tuple")
 }
 
 fn encode_rollout_signature_payload(payload: &RolloutAdvancePayload) -> Result<Vec<u8>> {
@@ -12128,73 +10119,11 @@ fn encode_agent_autonomy_run_signature_payload(
     .wrap_err("failed to encode agent autonomy run signature payload tuple")
 }
 
-fn encode_hf_deploy_signature_payload(payload: &HfDeployPayload) -> Result<Vec<u8>> {
-    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
-    encode_hf_shared_lease_join_provenance_payload(
-        payload.repo_id.as_str(),
-        resolved_revision.as_str(),
-        payload.model_name.as_str(),
-        payload.service_name.as_str(),
-        payload.apartment_name.as_deref(),
-        payload.storage_class,
-        payload.lease_term_ms,
-        &payload.lease_asset_definition_id,
-        &payload.base_fee,
-    )
-    .wrap_err("failed to encode hf deploy signature payload tuple")
-}
-
-fn encode_hf_lease_leave_signature_payload(payload: &HfLeaseLeavePayload) -> Result<Vec<u8>> {
-    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
-    encode_hf_shared_lease_leave_provenance_payload(
-        payload.repo_id.as_str(),
-        resolved_revision.as_str(),
-        payload.storage_class,
-        payload.lease_term_ms,
-        payload.service_name.as_deref(),
-        payload.apartment_name.as_deref(),
-    )
-    .wrap_err("failed to encode hf lease leave signature payload tuple")
-}
-
-fn encode_hf_lease_renew_signature_payload(payload: &HfLeaseRenewPayload) -> Result<Vec<u8>> {
-    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
-    encode_hf_shared_lease_renew_provenance_payload(
-        payload.repo_id.as_str(),
-        resolved_revision.as_str(),
-        payload.model_name.as_str(),
-        payload.service_name.as_str(),
-        payload.apartment_name.as_deref(),
-        payload.storage_class,
-        payload.lease_term_ms,
-        &payload.lease_asset_definition_id,
-        &payload.base_fee,
-    )
-    .wrap_err("failed to encode hf lease renew signature payload tuple")
-}
-
 fn encode_model_host_advertise_signature_payload(
     payload: &ModelHostAdvertisePayload,
 ) -> Result<Vec<u8>> {
     encode_model_host_advertise_provenance_payload(&payload.capability)
         .wrap_err("failed to encode model host advertise signature payload tuple")
-}
-
-fn encode_model_host_heartbeat_signature_payload(
-    payload: &ModelHostHeartbeatPayload,
-) -> Result<Vec<u8>> {
-    encode_model_host_heartbeat_provenance_payload(
-        &payload.validator_account_id,
-        payload.heartbeat_expires_at_ms,
-    )
-    .wrap_err("failed to encode model host heartbeat signature payload tuple")
-}
-
-fn encode_model_host_withdraw_signature_payload(
-    payload: &ModelHostWithdrawPayload,
-) -> Result<Vec<u8>> {
-    encode_model_host_withdraw_provenance_payload(&payload.validator_account_id)
-        .wrap_err("failed to encode model host withdraw signature payload tuple")
 }
 
 fn encode_training_job_start_signature_payload(
@@ -12298,6 +10227,51 @@ fn encode_model_weight_rollback_signature_payload(
     .wrap_err("failed to encode model weight rollback signature payload tuple")
 }
 
+fn encode_hf_deploy_signature_payload(payload: &HfDeployPayload) -> Result<Vec<u8>> {
+    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
+    encode_hf_shared_lease_join_provenance_payload(
+        payload.repo_id.as_str(),
+        resolved_revision.as_str(),
+        payload.model_name.as_str(),
+        payload.service_name.as_str(),
+        payload.apartment_name.as_deref(),
+        payload.storage_class,
+        payload.lease_term_ms,
+        &payload.lease_asset_definition_id,
+        &payload.base_fee,
+    )
+    .wrap_err("failed to encode hf deploy signature payload tuple")
+}
+
+fn encode_hf_lease_leave_signature_payload(payload: &HfLeaseLeavePayload) -> Result<Vec<u8>> {
+    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
+    encode_hf_shared_lease_leave_provenance_payload(
+        payload.repo_id.as_str(),
+        resolved_revision.as_str(),
+        payload.storage_class,
+        payload.lease_term_ms,
+        payload.service_name.as_deref(),
+        payload.apartment_name.as_deref(),
+    )
+    .wrap_err("failed to encode hf lease leave signature payload tuple")
+}
+
+fn encode_hf_lease_renew_signature_payload(payload: &HfDeployPayload) -> Result<Vec<u8>> {
+    let resolved_revision = resolve_hf_revision_arg(payload.revision.as_deref())?;
+    encode_hf_shared_lease_renew_provenance_payload(
+        payload.repo_id.as_str(),
+        resolved_revision.as_str(),
+        payload.model_name.as_str(),
+        payload.service_name.as_str(),
+        payload.apartment_name.as_deref(),
+        payload.storage_class,
+        payload.lease_term_ms,
+        &payload.lease_asset_definition_id,
+        &payload.base_fee,
+    )
+    .wrap_err("failed to encode hf lease renew signature payload tuple")
+}
+
 fn soracloud_submission_config() -> Result<ClientConfig> {
     SORACLOUD_SUBMISSION_CONFIG.with(|slot| {
         slot.borrow()
@@ -12316,83 +10290,46 @@ fn soracloud_fee_payment() -> Result<FeePaymentIntent> {
     })
 }
 
-fn canonical_query_string(raw: Option<&str>) -> String {
-    let Some(raw) = raw else {
-        return String::new();
-    };
-    if raw.is_empty() {
-        return String::new();
-    }
-    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(raw.as_bytes())
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    pairs.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in pairs {
-        serializer.append_pair(&key, &value);
-    }
-    serializer.finish()
-}
-
-fn canonical_request_message(method: &str, endpoint: &reqwest::Url, body: &[u8]) -> Vec<u8> {
-    let body_hash = Sha256::digest(body);
-    format!(
-        "{}\n{}\n{}\n{}",
-        method.to_ascii_uppercase(),
-        endpoint.path(),
-        canonical_query_string(endpoint.query()),
-        hex::encode(body_hash)
-    )
-    .into_bytes()
-}
-
-fn canonical_network_request_message(
-    network_id: &iroha::data_model::NetworkId,
-    method: &str,
-    endpoint: &reqwest::Url,
-    body: &[u8],
-) -> Vec<u8> {
-    const DOMAIN: &[u8] = b"iroha.app.request.network.v1\0";
-    let request = canonical_request_message(method, endpoint, body);
-    let mut message =
-        Vec::with_capacity(DOMAIN.len() + network_id.as_bytes().len() + request.len());
-    message.extend_from_slice(DOMAIN);
-    message.extend_from_slice(network_id.as_bytes());
-    message.extend_from_slice(&request);
-    message
-}
-
-fn canonical_network_request_hash(
-    network_id: &iroha::data_model::NetworkId,
-    method: &str,
-    endpoint: &reqwest::Url,
-    body: &[u8],
-) -> Hash {
-    Hash::new(canonical_network_request_message(
-        network_id, method, endpoint, body,
-    ))
-}
-
-fn canonical_network_request_signature_message(
-    network_id: &iroha::data_model::NetworkId,
-    method: &str,
-    endpoint: &reqwest::Url,
-    body: &[u8],
-    timestamp_ms: u64,
-    nonce: &str,
-) -> Vec<u8> {
-    let mut message = canonical_network_request_message(network_id, method, endpoint, body);
-    message.push(b'\n');
-    message.extend_from_slice(timestamp_ms.to_string().as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(nonce.as_bytes());
-    message
-}
-
 fn load_soracloud_http_witness(path: &Path) -> Result<CanonicalRequestWitnessV1> {
-    let bytes = fs::read(path)
+    let mut file = fs::File::open(path)
+        .wrap_err_with(|| format!("failed to open Soracloud witness file `{}`", path.display()))?;
+    let file_bytes = file
+        .metadata()
+        .wrap_err_with(|| {
+            format!(
+                "failed to inspect Soracloud witness file `{}`",
+                path.display()
+            )
+        })?
+        .len();
+    if file_bytes > SORACLOUD_HTTP_WITNESS_FILE_MAX_BYTES_V1 {
+        return Err(eyre!(
+            "Soracloud witness file `{}` exceeds the V1 limit of {SORACLOUD_HTTP_WITNESS_FILE_MAX_BYTES_V1} bytes",
+            path.display()
+        ));
+    }
+    let file_bytes = usize::try_from(file_bytes)
+        .wrap_err("Soracloud witness file length exceeds platform capacity")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(file_bytes)
+        .wrap_err_with(|| format!("failed to reserve {file_bytes} Soracloud witness bytes"))?;
+    bytes.resize(file_bytes, 0);
+    file.read_exact(&mut bytes)
         .wrap_err_with(|| format!("failed to read Soracloud witness file `{}`", path.display()))?;
+    let mut trailing = [0_u8; 1];
+    if file.read(&mut trailing).wrap_err_with(|| {
+        format!(
+            "failed to finish Soracloud witness file `{}`",
+            path.display()
+        )
+    })? != 0
+    {
+        return Err(eyre!(
+            "Soracloud witness file `{}` changed while it was being read",
+            path.display()
+        ));
+    }
     let witness: CanonicalRequestWitnessV1 = json::from_slice(&bytes).wrap_err_with(|| {
         format!(
             "failed to decode Soracloud witness file `{}`",
@@ -12432,24 +10369,51 @@ fn build_soracloud_mutation_auth_headers_with_rng<R: TryCryptoRng>(
                 submission_config.account
             ));
         }
-        let expected_hash =
-            canonical_network_request_hash(&submission_config.network_id, "POST", endpoint, body);
+        let expected_hash = canonical_network_request_hash(
+            &submission_config.network_id,
+            &reqwest::Method::POST,
+            endpoint,
+            body,
+        )?;
         if witness.canonical_request_hash != expected_hash {
             return Err(eyre!(
                 "Soracloud witness canonical_request_hash does not match the POST {} request",
                 endpoint.path()
             ));
         }
-        return Ok(vec![
-            (HEADER_IROHA_ACCOUNT, submission_config.account.to_string()),
-            (
-                HEADER_IROHA_WITNESS,
-                base64::engine::general_purpose::STANDARD
-                    .encode(to_bytes(&witness).wrap_err("failed to encode Soracloud witness")?),
-            ),
-        ]);
+        let witness_header = canonical_request_witness_header_value(&witness)
+            .wrap_err("failed to encode Soracloud witness header")?;
+        let mut headers = Vec::new();
+        headers
+            .try_reserve_exact(1)
+            .wrap_err("failed to reserve Soracloud witness header")?;
+        headers.push((HEADER_IROHA_WITNESS, witness_header));
+        return Ok(headers);
     }
 
+    build_soracloud_signature_auth_headers_with_rng(submission_config, "POST", endpoint, body, rng)
+}
+
+fn build_soracloud_read_auth_headers(
+    submission_config: &ClientConfig,
+    endpoint: &reqwest::Url,
+) -> Result<Vec<(&'static str, String)>> {
+    build_soracloud_signature_auth_headers_with_rng(
+        submission_config,
+        "GET",
+        endpoint,
+        &[],
+        &mut OsRng,
+    )
+}
+
+fn build_soracloud_signature_auth_headers_with_rng<R: TryCryptoRng>(
+    submission_config: &ClientConfig,
+    method: &str,
+    endpoint: &reqwest::Url,
+    body: &[u8],
+    rng: &mut R,
+) -> Result<Vec<(&'static str, String)>> {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -12458,27 +10422,43 @@ fn build_soracloud_mutation_auth_headers_with_rng<R: TryCryptoRng>(
         .unwrap_or(u64::MAX);
     let mut nonce_bytes = [0_u8; 16];
     rng.try_fill_bytes(&mut nonce_bytes)
-        .map_err(|error| eyre!("Soracloud mutation signature nonce OS RNG failed: {error}"))?;
-    let nonce = hex::encode(nonce_bytes);
+        .map_err(|error| eyre!("Soracloud request signature nonce OS RNG failed: {error}"))?;
+    let nonce_encoded_bytes = nonce_bytes
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| eyre!("Soracloud request signature nonce length exceeds capacity"))?;
+    let mut nonce_encoded = Vec::new();
+    nonce_encoded
+        .try_reserve_exact(nonce_encoded_bytes)
+        .wrap_err("failed to reserve Soracloud request signature nonce")?;
+    nonce_encoded.resize(nonce_encoded_bytes, 0);
+    hex::encode_to_slice(nonce_bytes, &mut nonce_encoded)
+        .wrap_err("failed to encode Soracloud request signature nonce")?;
+    let nonce = String::from_utf8(nonce_encoded)
+        .wrap_err("Soracloud request signature nonce is not UTF-8")?;
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .wrap_err("invalid Soracloud canonical request method")?;
     let message = canonical_network_request_signature_message(
         &submission_config.network_id,
-        "POST",
+        &method,
         endpoint,
         body,
         timestamp_ms,
         &nonce,
-    );
+    )?;
     let signature = sign_soracloud_payload(&submission_config.key_pair, &message)?;
-
-    Ok(vec![
-        (HEADER_IROHA_ACCOUNT, submission_config.account.to_string()),
-        (
-            HEADER_IROHA_SIGNATURE,
-            base64::engine::general_purpose::STANDARD.encode(signature.payload()),
-        ),
-        (HEADER_IROHA_TIMESTAMP_MS, timestamp_ms.to_string()),
-        (HEADER_IROHA_NONCE, nonce),
-    ])
+    let account = canonical_request_account_header_value(&submission_config.account)?;
+    let signature = canonical_request_signature_header_value(&signature)?;
+    let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
+    let mut headers = Vec::new();
+    headers
+        .try_reserve_exact(4)
+        .wrap_err("failed to reserve Soracloud canonical auth headers")?;
+    headers.push((HEADER_IROHA_ACCOUNT, account));
+    headers.push((HEADER_IROHA_SIGNATURE, signature));
+    headers.push((HEADER_IROHA_TIMESTAMP_MS, timestamp));
+    headers.push((HEADER_IROHA_NONCE, nonce));
+    Ok(headers)
 }
 
 fn decode_soracloud_tx_instructions(payload: &json::Value) -> Result<Vec<InstructionBox>> {
@@ -12557,6 +10537,38 @@ fn extract_json_field(payload: &json::Value, field: &str) -> Result<Option<json:
         .flatten())
 }
 
+#[derive(Clone, Copy)]
+struct ControlPlane<'a> {
+    torii_url: &'a str,
+    api_token: Option<&'a str>,
+    timeout_secs: u64,
+}
+
+impl<'a> ControlPlane<'a> {
+    const fn new(torii_url: &'a str, api_token: Option<&'a str>, timeout_secs: u64) -> Self {
+        Self {
+            torii_url,
+            api_token,
+            timeout_secs,
+        }
+    }
+
+    fn post<T: JsonSerialize + ?Sized>(
+        self,
+        endpoint_path: &str,
+        request_payload: &T,
+    ) -> Result<json::Value> {
+        post_torii_soracloud_mutation(
+            self.torii_url,
+            endpoint_path,
+            request_payload,
+            self.api_token,
+            self.timeout_secs,
+        )
+        .map(|(_, payload)| payload)
+    }
+}
+
 fn post_torii_soracloud_mutation<T>(
     torii_url: &str,
     endpoint_path: &str,
@@ -12567,18 +10579,35 @@ fn post_torii_soracloud_mutation<T>(
 where
     T: JsonSerialize + ?Sized,
 {
-    let endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join(endpoint_path)
-        .wrap_err_with(|| format!("failed to derive /{endpoint_path} URL from --torii-url"))?;
+    let endpoint = torii_endpoint(torii_url, endpoint_path)?;
     let body = json::to_vec(request_payload)
         .wrap_err("failed to encode soracloud mutation request payload")?;
+    post_torii_soracloud_mutation_body(
+        torii_url,
+        endpoint_path,
+        endpoint,
+        body,
+        api_token,
+        timeout_secs,
+    )
+}
+
+fn post_torii_soracloud_mutation_body(
+    torii_url: &str,
+    endpoint_path: &str,
+    endpoint: reqwest::Url,
+    body: Vec<u8>,
+    api_token: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(String, norito::json::Value)> {
     let submission_config = soracloud_submission_config()?;
     let auth_headers = build_soracloud_mutation_auth_headers(&submission_config, &endpoint, &body)?;
 
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let client = BlockingHttpClient::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
         .wrap_err("failed to build HTTP client for soracloud mutation")?;
 
@@ -12801,6 +10830,28 @@ fn build_agent_mutation_output(
     Ok(output)
 }
 
+fn fetch_and_build_agent_mutation_output(
+    mutation_payload: json::Value,
+    torii_url: &str,
+    apartment_name: &str,
+    api_token: Option<&str>,
+    timeout_secs: u64,
+    action_label: &str,
+) -> Result<json::Value> {
+    let (_, status_payload) = fetch_torii_soracloud_agent_status(
+        torii_url,
+        Some(apartment_name),
+        api_token,
+        timeout_secs,
+    )?;
+    build_agent_mutation_output(
+        mutation_payload,
+        &status_payload,
+        apartment_name,
+        action_label,
+    )
+}
+
 fn build_hf_mutation_output(
     mutation_payload: json::Value,
     status_payload: &json::Value,
@@ -12925,47 +10976,83 @@ fn find_agent_autonomy_run_id(
         .ok_or_else(|| eyre!("agent autonomy status entry is missing `run_id`"))
 }
 
+fn send_torii_soracloud_authenticated_get(
+    endpoint: reqwest::Url,
+    api_token: Option<&str>,
+    timeout_secs: u64,
+    client_error: &'static str,
+    body_error: &'static str,
+) -> Result<(reqwest::Url, reqwest::StatusCode, Vec<u8>)> {
+    let submission_config = soracloud_submission_config()
+        .wrap_err("Soracloud protected GET requires an initialized local account signer")?;
+    let auth_headers = build_soracloud_read_auth_headers(&submission_config, &endpoint)?;
+    let client = BlockingHttpClient::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .wrap_err(client_error)?;
+    let mut request = client
+        .get(endpoint.clone())
+        .header(header::ACCEPT, HeaderValue::from_static("application/json"));
+    for (name, value) in auth_headers {
+        request = request.header(name, value);
+    }
+    if let Some(token) = api_token {
+        request = request.header("x-api-token", token);
+    }
+    let response = request
+        .send()
+        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
+    let status = response.status();
+    let body = response.bytes().wrap_err(body_error)?.to_vec();
+    Ok((endpoint, status, body))
+}
+
+fn fetch_torii_soracloud_json(
+    endpoint: reqwest::Url,
+    api_token: Option<&str>,
+    timeout_secs: u64,
+    client_error: &'static str,
+    body_error: &'static str,
+    route_label: &str,
+    decode_error: &'static str,
+) -> Result<(String, norito::json::Value)> {
+    let (endpoint, status, body) = send_torii_soracloud_authenticated_get(
+        endpoint,
+        api_token,
+        timeout_secs,
+        client_error,
+        body_error,
+    )?;
+    if !status.is_success() {
+        return Err(eyre!(
+            "Torii {route_label} returned {}: {}",
+            status,
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    let payload = json::from_slice(&body).wrap_err(decode_error)?;
+    Ok((endpoint.to_string(), payload))
+}
+
 fn fetch_torii_soracloud_status(
     torii_url: &str,
     service_name: Option<&str>,
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/status")
-        .wrap_err("failed to derive /v1/soracloud/status URL from --torii-url")?;
+    let endpoint = torii_endpoint(torii_url, "v1/soracloud/status")?;
 
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let mut payload: norito::json::Value =
-        json::from_slice(&body).wrap_err("failed to decode Torii soracloud status JSON payload")?;
+    let (_, mut payload) = fetch_torii_soracloud_json(
+        endpoint.clone(),
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud status",
+        "failed to read Torii status response body",
+        "/v1/soracloud/status",
+        "failed to decode Torii soracloud status JSON payload",
+    )?;
     filter_soracloud_status_payload(&mut payload, service_name);
     Ok((endpoint.to_string(), payload))
 }
@@ -12994,37 +11081,15 @@ fn fetch_torii_soracloud_app_infra_status(
             .wrap_err("failed to derive /v1/soracloud/apps/status URL from --torii-url")?;
     }
 
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud app infra status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii app infra status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/apps/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii soracloud app infra status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud app infra status",
+        "failed to read Torii app infra status response body",
+        "/v1/soracloud/apps/status",
+        "failed to decode Torii soracloud app infra status JSON payload",
+    )
 }
 
 fn filter_soracloud_status_payload(payload: &mut norito::json::Value, service_name: Option<&str>) {
@@ -13078,6 +11143,48 @@ fn filter_soracloud_status_payload(payload: &mut norito::json::Value, service_na
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fetch_torii_soracloud_service_material_status(
+    torii_url: &str,
+    service_name: &str,
+    material_name: Option<&str>,
+    material_flag: &str,
+    query_key: &str,
+    endpoint_path: &str,
+    api_token: Option<&str>,
+    timeout_secs: u64,
+    client_error: &'static str,
+    body_error: &'static str,
+    decode_error: &'static str,
+) -> Result<(String, norito::json::Value)> {
+    let service_name = service_name
+        .trim()
+        .parse::<Name>()
+        .map(|name| name.to_string())
+        .wrap_err("invalid --service-name")?;
+    let material_name = material_name
+        .map(|value| parse_service_material_name_arg(material_flag, value))
+        .transpose()?;
+    let mut endpoint = torii_endpoint(torii_url, endpoint_path)?;
+    {
+        let mut query = endpoint.query_pairs_mut();
+        query.append_pair("service_name", service_name.as_str());
+        if let Some(material_name) = material_name.as_deref() {
+            query.append_pair(query_key, material_name);
+        }
+    }
+    let route_label = format!("/{endpoint_path}");
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        client_error,
+        body_error,
+        &route_label,
+        decode_error,
+    )
+}
+
 fn fetch_torii_soracloud_service_config_status(
     torii_url: &str,
     service_name: &str,
@@ -13085,53 +11192,19 @@ fn fetch_torii_soracloud_service_config_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let service_name = service_name
-        .trim()
-        .parse::<Name>()
-        .map(|name| name.to_string())
-        .wrap_err("invalid --service-name")?;
-    let config_name = config_name
-        .map(|value| parse_service_material_name_arg("--config-name", value))
-        .transpose()?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/service/config/status")
-        .wrap_err("failed to derive /v1/soracloud/service/config/status URL from --torii-url")?;
-    {
-        let mut query = endpoint.query_pairs_mut();
-        query.append_pair("service_name", service_name.as_str());
-        if let Some(config_name) = config_name.as_deref() {
-            query.append_pair("config_name", config_name);
-        }
-    }
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud service config status")?;
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii service config status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/service/config/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii service config status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_service_material_status(
+        torii_url,
+        service_name,
+        config_name,
+        "--config-name",
+        "config_name",
+        "v1/soracloud/service/config/status",
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud service config status",
+        "failed to read Torii service config status response body",
+        "failed to decode Torii service config status JSON payload",
+    )
 }
 
 fn fetch_torii_soracloud_service_secret_status(
@@ -13141,53 +11214,19 @@ fn fetch_torii_soracloud_service_secret_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let service_name = service_name
-        .trim()
-        .parse::<Name>()
-        .map(|name| name.to_string())
-        .wrap_err("invalid --service-name")?;
-    let secret_name = secret_name
-        .map(|value| parse_service_material_name_arg("--secret-name", value))
-        .transpose()?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/service/secret/status")
-        .wrap_err("failed to derive /v1/soracloud/service/secret/status URL from --torii-url")?;
-    {
-        let mut query = endpoint.query_pairs_mut();
-        query.append_pair("service_name", service_name.as_str());
-        if let Some(secret_name) = secret_name.as_deref() {
-            query.append_pair("secret_name", secret_name);
-        }
-    }
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud service secret status")?;
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii service secret status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/service/secret/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii service secret status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_service_material_status(
+        torii_url,
+        service_name,
+        secret_name,
+        "--secret-name",
+        "secret_name",
+        "v1/soracloud/service/secret/status",
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud service secret status",
+        "failed to read Torii service secret status response body",
+        "failed to decode Torii service secret status JSON payload",
+    )
 }
 
 fn fetch_torii_soracloud_agent_status(
@@ -13196,10 +11235,7 @@ fn fetch_torii_soracloud_agent_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/agent/status")
-        .wrap_err("failed to derive /v1/soracloud/agent/status URL from --torii-url")?;
+    let mut endpoint = torii_endpoint(torii_url, "v1/soracloud/agent/status")?;
     if let Some(apartment_name) = apartment_name
         && !apartment_name.trim().is_empty()
     {
@@ -13208,37 +11244,47 @@ fn fetch_torii_soracloud_agent_status(
             .append_pair("apartment_name", apartment_name.trim());
     }
 
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud agent status")?;
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud agent status",
+        "failed to read Torii agent status response body",
+        "/v1/soracloud/agent/status",
+        "failed to decode Torii soracloud agent status JSON payload",
+    )
+}
 
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
+type StatusFetchErrors = (&'static str, &'static str, &'static str);
+
+fn fetch_torii_soracloud_required_status(
+    torii_url: &str,
+    endpoint_path: &str,
+    query_args: &[(&str, &str, &str)],
+    api_token: Option<&str>,
+    timeout_secs: u64,
+    (client_error, body_error, decode_error): StatusFetchErrors,
+) -> Result<(String, norito::json::Value)> {
+    for &(flag, _, value) in query_args {
+        ensure_nonempty_arg(flag, value.trim())?;
     }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii agent status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/agent/status returned {}: {}",
-            status,
-            body_text
-        ));
+    let mut endpoint = torii_endpoint(torii_url, endpoint_path)?;
+    {
+        let mut query = endpoint.query_pairs_mut();
+        for &(_, key, value) in query_args {
+            query.append_pair(key, value.trim());
+        }
     }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii soracloud agent status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    let route_label = format!("/{endpoint_path}");
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        client_error,
+        body_error,
+        &route_label,
+        decode_error,
+    )
 }
 
 fn fetch_torii_soracloud_agent_mailbox_status(
@@ -13247,50 +11293,18 @@ fn fetch_torii_soracloud_agent_mailbox_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let apartment_name = apartment_name.trim();
-    if apartment_name.is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/agent/mailbox/status")
-        .wrap_err("failed to derive /v1/soracloud/agent/mailbox/status URL from --torii-url")?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("apartment_name", apartment_name);
-
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud agent mailbox status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii agent mailbox status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/agent/mailbox/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii soracloud agent mailbox status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_required_status(
+        torii_url,
+        "v1/soracloud/agent/mailbox/status",
+        &[("--apartment-name", "apartment_name", apartment_name)],
+        api_token,
+        timeout_secs,
+        (
+            "failed to build HTTP client for soracloud agent mailbox status",
+            "failed to read Torii agent mailbox status response body",
+            "failed to decode Torii soracloud agent mailbox status JSON payload",
+        ),
+    )
 }
 
 fn fetch_torii_soracloud_agent_autonomy_status(
@@ -13299,50 +11313,18 @@ fn fetch_torii_soracloud_agent_autonomy_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let apartment_name = apartment_name.trim();
-    if apartment_name.is_empty() {
-        return Err(eyre!("--apartment-name must not be empty"));
-    }
-
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/agent/autonomy/status")
-        .wrap_err("failed to derive /v1/soracloud/agent/autonomy/status URL from --torii-url")?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("apartment_name", apartment_name);
-
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud agent autonomy status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii agent autonomy status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/agent/autonomy/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii soracloud agent autonomy status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_required_status(
+        torii_url,
+        "v1/soracloud/agent/autonomy/status",
+        &[("--apartment-name", "apartment_name", apartment_name)],
+        api_token,
+        timeout_secs,
+        (
+            "failed to build HTTP client for soracloud agent autonomy status",
+            "failed to read Torii agent autonomy status response body",
+            "failed to decode Torii soracloud agent autonomy status JSON payload",
+        ),
+    )
 }
 
 fn fetch_torii_soracloud_training_job_status(
@@ -13352,55 +11334,21 @@ fn fetch_torii_soracloud_training_job_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let service_name = service_name.trim();
-    let job_id = job_id.trim();
-    if service_name.is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if job_id.is_empty() {
-        return Err(eyre!("--job-id must not be empty"));
-    }
-
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/training/job/status")
-        .wrap_err("failed to derive /v1/soracloud/training/job/status URL from --torii-url")?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("service_name", service_name)
-        .append_pair("job_id", job_id);
-
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud training job status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii training job status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/training/job/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii training job status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_required_status(
+        torii_url,
+        "v1/soracloud/training/job/status",
+        &[
+            ("--service-name", "service_name", service_name),
+            ("--job-id", "job_id", job_id),
+        ],
+        api_token,
+        timeout_secs,
+        (
+            "failed to build HTTP client for soracloud training job status",
+            "failed to read Torii training job status response body",
+            "failed to decode Torii training job status JSON payload",
+        ),
+    )
 }
 
 fn fetch_torii_soracloud_model_artifact_status(
@@ -13410,55 +11358,21 @@ fn fetch_torii_soracloud_model_artifact_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let service_name = service_name.trim();
-    let training_job_id = training_job_id.trim();
-    if service_name.is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if training_job_id.is_empty() {
-        return Err(eyre!("--training-job-id must not be empty"));
-    }
-
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/model/artifact/status")
-        .wrap_err("failed to derive /v1/soracloud/model/artifact/status URL from --torii-url")?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("service_name", service_name)
-        .append_pair("training_job_id", training_job_id);
-
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud model artifact status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii model artifact status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/model/artifact/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii model artifact status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_required_status(
+        torii_url,
+        "v1/soracloud/model/artifact/status",
+        &[
+            ("--service-name", "service_name", service_name),
+            ("--training-job-id", "training_job_id", training_job_id),
+        ],
+        api_token,
+        timeout_secs,
+        (
+            "failed to build HTTP client for soracloud model artifact status",
+            "failed to read Torii model artifact status response body",
+            "failed to decode Torii model artifact status JSON payload",
+        ),
+    )
 }
 
 fn fetch_torii_soracloud_model_weight_status(
@@ -13468,55 +11382,21 @@ fn fetch_torii_soracloud_model_weight_status(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let service_name = service_name.trim();
-    let model_name = model_name.trim();
-    if service_name.is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if model_name.is_empty() {
-        return Err(eyre!("--model-name must not be empty"));
-    }
-
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/model/weight/status")
-        .wrap_err("failed to derive /v1/soracloud/model/weight/status URL from --torii-url")?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("service_name", service_name)
-        .append_pair("model_name", model_name);
-
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud model weight status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii model weight status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/model/weight/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii model weight status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_required_status(
+        torii_url,
+        "v1/soracloud/model/weight/status",
+        &[
+            ("--service-name", "service_name", service_name),
+            ("--model-name", "model_name", model_name),
+        ],
+        api_token,
+        timeout_secs,
+        (
+            "failed to build HTTP client for soracloud model weight status",
+            "failed to read Torii model weight status response body",
+            "failed to decode Torii model weight status JSON payload",
+        ),
+    )
 }
 
 fn fetch_torii_soracloud_uploaded_model_encryption_recipient(
@@ -13524,40 +11404,16 @@ fn fetch_torii_soracloud_uploaded_model_encryption_recipient(
     api_token: Option<&str>,
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
-    let endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/model/upload/encryption-recipient")
-        .wrap_err(
-            "failed to derive /v1/soracloud/model/upload/encryption-recipient URL from --torii-url",
-        )?;
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for uploaded-model encryption recipient")?;
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii uploaded-model encryption recipient response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/model/upload/encryption-recipient returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii uploaded-model encryption recipient JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    let endpoint = torii_endpoint(torii_url, "v1/soracloud/model/upload/encryption-recipient")?;
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for uploaded-model encryption recipient",
+        "failed to read Torii uploaded-model encryption recipient response body",
+        "/v1/soracloud/model/upload/encryption-recipient",
+        "failed to decode Torii uploaded-model encryption recipient JSON payload",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13574,22 +11430,15 @@ fn fetch_torii_soracloud_uploaded_model_status(
 ) -> Result<(String, norito::json::Value)> {
     let service_name = service_name.trim();
     let weight_version = weight_version.trim();
-    if service_name.is_empty() {
-        return Err(eyre!("--service-name must not be empty"));
-    }
-    if weight_version.is_empty() {
-        return Err(eyre!("--weight-version must not be empty"));
-    }
+    ensure_nonempty_arg("--service-name", service_name)?;
+    ensure_nonempty_arg("--weight-version", weight_version)?;
     let model_id = model_id.map(str::trim).filter(|value| !value.is_empty());
     let model_name = model_name.map(str::trim).filter(|value| !value.is_empty());
     if model_id.is_none() && model_name.is_none() {
         return Err(eyre!("--model-id or --model-name is required"));
     }
 
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join(endpoint_path)
-        .wrap_err_with(|| format!("failed to derive /{endpoint_path} URL from --torii-url"))?;
+    let mut endpoint = torii_endpoint(torii_url, endpoint_path)?;
     {
         let mut query = endpoint.query_pairs_mut();
         query.append_pair("service_name", service_name);
@@ -13604,34 +11453,15 @@ fn fetch_torii_soracloud_uploaded_model_status(
             query.append_pair("bundle_root", &json::to_json(&bundle_root)?);
         }
     }
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for uploaded-model status")?;
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii uploaded-model status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /{endpoint_path} returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii uploaded-model status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for uploaded-model status",
+        "failed to read Torii uploaded-model status response body",
+        &format!("/{endpoint_path}"),
+        "failed to decode Torii uploaded-model status JSON payload",
+    )
 }
 
 const fn storage_class_query_label(storage_class: StorageClass) -> &'static str {
@@ -13660,10 +11490,7 @@ fn fetch_torii_soracloud_hf_status(
     let account_id = parse_hf_account_id_arg(account_id)?;
     let storage_class = storage_class_query_label(storage_class);
 
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/hf/status")
-        .wrap_err("failed to derive /v1/soracloud/hf/status URL from --torii-url")?;
+    let mut endpoint = torii_endpoint(torii_url, "v1/soracloud/hf/status")?;
     {
         let mut query = endpoint.query_pairs_mut();
         query
@@ -13678,37 +11505,15 @@ fn fetch_torii_soracloud_hf_status(
         }
     }
 
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud hf status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii hf status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/hf/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value =
-        json::from_slice(&body).wrap_err("failed to decode Torii hf status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud hf status",
+        "failed to read Torii hf status response body",
+        "/v1/soracloud/hf/status",
+        "failed to decode Torii hf status JSON payload",
+    )
 }
 
 fn fetch_torii_soracloud_model_host_status(
@@ -13718,52 +11523,34 @@ fn fetch_torii_soracloud_model_host_status(
     timeout_secs: u64,
 ) -> Result<(String, norito::json::Value)> {
     let validator_account_id = parse_hf_account_id_arg(validator_account_id)?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/model-host/status")
-        .wrap_err("failed to derive /v1/soracloud/model-host/status URL from --torii-url")?;
+    let mut endpoint = torii_endpoint(torii_url, "v1/soracloud/model-host/status")?;
     if let Some(validator_account_id) = validator_account_id.as_deref() {
         endpoint
             .query_pairs_mut()
             .append_pair("account_id", validator_account_id);
     }
 
-    let timeout = Duration::from_secs(timeout_secs.max(1));
-    let client = BlockingHttpClient::builder()
-        .timeout(timeout)
-        .build()
-        .wrap_err("failed to build HTTP client for soracloud model host status")?;
-
-    let mut request = client.get(endpoint.clone());
-    request = request.header(header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Some(token) = api_token {
-        request = request.header("x-api-token", token);
-    }
-
-    let response = request
-        .send()
-        .wrap_err_with(|| format!("failed to fetch `{}`", endpoint.as_str()))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .wrap_err("failed to read Torii model host status response body")?;
-    if !status.is_success() {
-        let body_text = String::from_utf8_lossy(&body);
-        return Err(eyre!(
-            "Torii /v1/soracloud/model-host/status returned {}: {}",
-            status,
-            body_text
-        ));
-    }
-
-    let payload: norito::json::Value = json::from_slice(&body)
-        .wrap_err("failed to decode Torii model host status JSON payload")?;
-    Ok((endpoint.to_string(), payload))
+    fetch_torii_soracloud_json(
+        endpoint,
+        api_token,
+        timeout_secs,
+        "failed to build HTTP client for soracloud model host status",
+        "failed to read Torii model host status response body",
+        "/v1/soracloud/model-host/status",
+        "failed to decode Torii model host status JSON payload",
+    )
 }
 
 fn require_torii_url<'a>(torii_url: Option<&'a str>) -> Result<&'a str> {
     torii_url
         .ok_or_else(|| eyre!("--torii-url is required for Soracloud live control-plane access"))
+}
+
+fn torii_endpoint(torii_url: &str, endpoint_path: &str) -> Result<reqwest::Url> {
+    reqwest::Url::parse(torii_url)
+        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
+        .join(endpoint_path)
+        .wrap_err_with(|| format!("failed to derive /{endpoint_path} URL from --torii-url"))
 }
 
 fn resolve_manifest_path(base_dir: &Path, path: &str) -> PathBuf {
@@ -14936,6 +12723,76 @@ fn workspace_fixture(path: &str) -> PathBuf {
         .join(path)
 }
 
+type StateBindingProfile = (
+    SoraStateScopeV1,
+    SoraStateMutabilityV1,
+    SoraStateEncryptionV1,
+);
+const SERVICE_RW: StateBindingProfile = (
+    SoraStateScopeV1::ServiceState,
+    SoraStateMutabilityV1::ReadWrite,
+    SoraStateEncryptionV1::ClientCiphertext,
+);
+const SERVICE_APPEND: StateBindingProfile = (
+    SoraStateScopeV1::ServiceState,
+    SoraStateMutabilityV1::AppendOnly,
+    SoraStateEncryptionV1::ClientCiphertext,
+);
+const CONFIDENTIAL_RW: StateBindingProfile = (
+    SoraStateScopeV1::ConfidentialState,
+    SoraStateMutabilityV1::ReadWrite,
+    SoraStateEncryptionV1::FheCiphertext,
+);
+const CONFIDENTIAL_APPEND: StateBindingProfile = (
+    SoraStateScopeV1::ConfidentialState,
+    SoraStateMutabilityV1::AppendOnly,
+    SoraStateEncryptionV1::FheCiphertext,
+);
+
+fn state_binding(
+    (scope, mutability, encryption): StateBindingProfile,
+    binding_name: &str,
+    key_prefix: &str,
+    max_item_bytes: u64,
+    max_total_bytes: u64,
+) -> SoraStateBindingV1 {
+    SoraStateBindingV1 {
+        schema_version: SORA_STATE_BINDING_VERSION_V1,
+        binding_name: binding_name.parse().expect("literal binding name is valid"),
+        scope,
+        mutability,
+        encryption,
+        key_prefix: key_prefix.to_owned(),
+        max_item_bytes: NonZeroU64::new(max_item_bytes).expect("nonzero literal"),
+        max_total_bytes: NonZeroU64::new(max_total_bytes).expect("nonzero literal"),
+    }
+}
+
+fn public_route(host: String, path_prefix: &str, service_port: u16) -> SoraRouteTargetV1 {
+    SoraRouteTargetV1 {
+        host,
+        path_prefix: path_prefix.to_owned(),
+        service_port: NonZeroU16::new(service_port).expect("nonzero literal"),
+        visibility: SoraRouteVisibilityV1::Public,
+        tls_mode: SoraTlsModeV1::Required,
+    }
+}
+
+fn configure_strict_auth(container: &mut SoraContainerManifestV1, template: &str, host: &str) {
+    for (key, value) in [
+        ("SORACLOUD_TEMPLATE", template),
+        ("AUTH_MODE", "strict"),
+        ("AUTH_SESSION_TTL_SECS", "900"),
+        ("AUTH_CHALLENGE_TTL_SECS", "120"),
+        ("AUTH_CAPABILITY_MAP_JSON", "{}"),
+    ] {
+        container.env.insert(key.to_owned(), value.to_owned());
+    }
+    container
+        .env
+        .insert("PUBLIC_BASE_URL".to_owned(), format!("https://{host}"));
+}
+
 fn service_handler(
     handler_name: &str,
     class: SoraServiceHandlerClassV1,
@@ -14962,6 +12819,60 @@ fn service_handler(
             },
         ),
     }
+}
+
+fn query_handler(name: &str, entrypoint: &str, route: &str) -> SoraServiceHandlerV1 {
+    service_handler(
+        name,
+        SoraServiceHandlerClassV1::Query,
+        entrypoint,
+        Some(route),
+        SoraCertifiedResponsePolicyV1::AuditReceipt,
+        None,
+    )
+}
+
+fn asset_handler(name: &str, entrypoint: &str, route: &str) -> SoraServiceHandlerV1 {
+    service_handler(
+        name,
+        SoraServiceHandlerClassV1::Asset,
+        entrypoint,
+        Some(route),
+        SoraCertifiedResponsePolicyV1::StateCommitment,
+        None,
+    )
+}
+
+fn update_handler(
+    name: &str,
+    entrypoint: &str,
+    route: &str,
+    mailbox: (&str, u32, u64, u32),
+) -> SoraServiceHandlerV1 {
+    service_handler(
+        name,
+        SoraServiceHandlerClassV1::Update,
+        entrypoint,
+        Some(route),
+        SoraCertifiedResponsePolicyV1::None,
+        Some(mailbox),
+    )
+}
+
+fn private_update_handler(
+    name: &str,
+    entrypoint: &str,
+    route: &str,
+    mailbox: (&str, u32, u64, u32),
+) -> SoraServiceHandlerV1 {
+    service_handler(
+        name,
+        SoraServiceHandlerClassV1::PrivateUpdate,
+        entrypoint,
+        Some(route),
+        SoraCertifiedResponsePolicyV1::None,
+        Some(mailbox),
+    )
 }
 
 fn service_artifact(
@@ -15111,13 +13022,7 @@ fn build_split_app_live_service_bundle(
     service.service_name = service_name;
     service.service_version = app_version.to_owned();
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
-    service.route = Some(SoraRouteTargetV1 {
-        host: host.to_owned(),
-        path_prefix: "/api/v1".to_owned(),
-        service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-        visibility: SoraRouteVisibilityV1::Public,
-        tls_mode: SoraTlsModeV1::Required,
-    });
+    service.route = Some(public_route(host.to_owned(), "/api/v1", 8787));
     service.replicas = NonZeroU16::new(1).expect("nonzero literal");
     service.state_bindings.clear();
     service.lease_volumes = default_split_app_live_lease_volumes();
@@ -15152,25 +13057,7 @@ fn build_split_app_vault_service_bundle(
     container.bundle_path = "/bundles/vault-api.to".to_owned();
     container.entrypoint = "main".to_owned();
     container.args = vec!["--http".to_owned(), "--port=8788".to_owned()];
-    container.env.insert(
-        "SORACLOUD_TEMPLATE".to_owned(),
-        "split-app-vault".to_owned(),
-    );
-    container
-        .env
-        .insert("AUTH_MODE".to_owned(), "strict".to_owned());
-    container
-        .env
-        .insert("AUTH_SESSION_TTL_SECS".to_owned(), "900".to_owned());
-    container
-        .env
-        .insert("AUTH_CHALLENGE_TTL_SECS".to_owned(), "120".to_owned());
-    container
-        .env
-        .insert("AUTH_CAPABILITY_MAP_JSON".to_owned(), "{}".to_owned());
-    container
-        .env
-        .insert("PUBLIC_BASE_URL".to_owned(), format!("https://{host}"));
+    configure_strict_auth(&mut container, "split-app-vault", host);
     container.capabilities.network = SoraNetworkPolicyV1::Allowlist(vec![
         SoraNetworkAllowlistEntryV1::new("torii.sora.internal", [443]),
         SoraNetworkAllowlistEntryV1::new("wallet.sora.internal", [443]),
@@ -15184,129 +13071,80 @@ fn build_split_app_vault_service_bundle(
     service.service_name = service_name;
     service.service_version = app_version.to_owned();
     service.execution_plane = SoraServiceExecutionPlaneV1::DeterministicService;
-    service.route = Some(SoraRouteTargetV1 {
-        host: host.to_owned(),
-        path_prefix: "/api".to_owned(),
-        service_port: NonZeroU16::new(8788).expect("nonzero literal"),
-        visibility: SoraRouteVisibilityV1::Public,
-        tls_mode: SoraTlsModeV1::Required,
-    });
+    service.route = Some(public_route(host.to_owned(), "/api", 8788));
     service.replicas = NonZeroU16::new(2).expect("nonzero literal");
     service.state_bindings = vec![
-        SoraStateBindingV1 {
-            schema_version: SORA_STATE_BINDING_VERSION_V1,
-            binding_name: "auth_challenges"
-                .parse()
-                .expect("literal binding name is valid"),
-            scope: SoraStateScopeV1::ServiceState,
-            mutability: SoraStateMutabilityV1::ReadWrite,
-            encryption: SoraStateEncryptionV1::ClientCiphertext,
-            key_prefix: "/state/auth/challenges".to_owned(),
-            max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-            max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-        },
-        SoraStateBindingV1 {
-            schema_version: SORA_STATE_BINDING_VERSION_V1,
-            binding_name: "auth_sessions"
-                .parse()
-                .expect("literal binding name is valid"),
-            scope: SoraStateScopeV1::ServiceState,
-            mutability: SoraStateMutabilityV1::ReadWrite,
-            encryption: SoraStateEncryptionV1::ClientCiphertext,
-            key_prefix: "/state/auth/sessions".to_owned(),
-            max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-            max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-        },
-        SoraStateBindingV1 {
-            schema_version: SORA_STATE_BINDING_VERSION_V1,
-            binding_name: "user_preferences"
-                .parse()
-                .expect("literal binding name is valid"),
-            scope: SoraStateScopeV1::ConfidentialState,
-            mutability: SoraStateMutabilityV1::ReadWrite,
-            encryption: SoraStateEncryptionV1::FheCiphertext,
-            key_prefix: "/state/users/preferences".to_owned(),
-            max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-            max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-        },
-        SoraStateBindingV1 {
-            schema_version: SORA_STATE_BINDING_VERSION_V1,
-            binding_name: "user_saved_searches"
-                .parse()
-                .expect("literal binding name is valid"),
-            scope: SoraStateScopeV1::ConfidentialState,
-            mutability: SoraStateMutabilityV1::ReadWrite,
-            encryption: SoraStateEncryptionV1::FheCiphertext,
-            key_prefix: "/state/users/saved_searches".to_owned(),
-            max_item_bytes: NonZeroU64::new(32_768).expect("nonzero literal"),
-            max_total_bytes: NonZeroU64::new(8_388_608).expect("nonzero literal"),
-        },
+        state_binding(
+            SERVICE_RW,
+            "auth_challenges",
+            "/state/auth/challenges",
+            8_192,
+            4_194_304,
+        ),
+        state_binding(
+            SERVICE_RW,
+            "auth_sessions",
+            "/state/auth/sessions",
+            8_192,
+            4_194_304,
+        ),
+        state_binding(
+            CONFIDENTIAL_RW,
+            "user_preferences",
+            "/state/users/preferences",
+            8_192,
+            4_194_304,
+        ),
+        state_binding(
+            CONFIDENTIAL_RW,
+            "user_saved_searches",
+            "/state/users/saved_searches",
+            32_768,
+            8_388_608,
+        ),
     ];
     service.lease_volumes.clear();
     service.handlers = vec![
-        service_handler(
-            "auth_me",
-            SoraServiceHandlerClassV1::Query,
-            "serve_auth_me",
-            Some("/auth/me"),
-            SoraCertifiedResponsePolicyV1::AuditReceipt,
-            None,
-        ),
-        service_handler(
+        query_handler("auth_me", "serve_auth_me", "/auth/me"),
+        query_handler(
             "user_preferences_get",
-            SoraServiceHandlerClassV1::Query,
             "serve_user_preferences",
-            Some("/v1/user/preferences"),
-            SoraCertifiedResponsePolicyV1::AuditReceipt,
-            None,
+            "/v1/user/preferences",
         ),
-        service_handler(
+        query_handler(
             "saved_searches_list",
-            SoraServiceHandlerClassV1::Query,
             "serve_saved_searches",
-            Some("/v1/user/saved-searches"),
-            SoraCertifiedResponsePolicyV1::AuditReceipt,
-            None,
+            "/v1/user/saved-searches",
         ),
-        service_handler(
+        update_handler(
             "auth_challenge",
-            SoraServiceHandlerClassV1::Update,
             "issue_auth_challenge",
-            Some("/auth/challenge"),
-            SoraCertifiedResponsePolicyV1::None,
-            Some(("auth_updates", 512, 32_768, 1_440)),
+            "/auth/challenge",
+            ("auth_updates", 512, 32_768, 1_440),
         ),
-        service_handler(
+        private_update_handler(
             "auth_login",
-            SoraServiceHandlerClassV1::PrivateUpdate,
             "complete_auth_login",
-            Some("/auth/login"),
-            SoraCertifiedResponsePolicyV1::None,
-            Some(("private_updates", 256, 131_072, 2_880)),
+            "/auth/login",
+            ("private_updates", 256, 131_072, 2_880),
         ),
-        service_handler(
+        private_update_handler(
             "auth_logout",
-            SoraServiceHandlerClassV1::PrivateUpdate,
             "close_auth_session",
-            Some("/auth/logout"),
-            SoraCertifiedResponsePolicyV1::None,
-            Some(("private_updates", 256, 131_072, 2_880)),
+            "/auth/logout",
+            ("private_updates", 256, 131_072, 2_880),
         ),
-        service_handler(
+        private_update_handler(
             "user_preferences_put",
-            SoraServiceHandlerClassV1::PrivateUpdate,
             "store_user_preferences",
-            Some("/v1/user/preferences"),
-            SoraCertifiedResponsePolicyV1::None,
-            Some(("private_updates", 256, 131_072, 2_880)),
+            "/v1/user/preferences",
+            ("private_updates", 256, 131_072, 2_880),
         ),
-        service_handler(
+        private_update_handler(
             "saved_searches_post",
-            SoraServiceHandlerClassV1::PrivateUpdate,
             "store_saved_search",
-            Some("/v1/user/saved-searches"),
-            SoraCertifiedResponsePolicyV1::None,
-            Some(("private_updates", 256, 131_072, 2_880)),
+            "/v1/user/saved-searches",
+            ("private_updates", 256, 131_072, 2_880),
         ),
     ];
     service.artifacts = vec![
@@ -15367,13 +13205,7 @@ fn apply_init_template_defaults(
             container.lifecycle.healthcheck_path = Some("/health".to_owned());
 
             service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
-            service.route = Some(SoraRouteTargetV1 {
-                host,
-                path_prefix: "/api/v1".to_owned(),
-                service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-                visibility: SoraRouteVisibilityV1::Public,
-                tls_mode: SoraTlsModeV1::Required,
-            });
+            service.route = Some(public_route(host, "/api/v1", 8787));
             service.replicas = NonZeroU16::new(1).expect("nonzero literal");
             service.state_bindings.clear();
             service.lease_volumes = default_generic_http_service_lease_volumes();
@@ -15399,23 +13231,10 @@ fn apply_init_template_defaults(
             container.capabilities.allow_model_training = false;
             container.lifecycle.healthcheck_path = Some("/healthz".to_owned());
 
-            service.route = Some(SoraRouteTargetV1 {
-                host,
-                path_prefix: "/".to_owned(),
-                service_port: NonZeroU16::new(8080).expect("nonzero literal"),
-                visibility: SoraRouteVisibilityV1::Public,
-                tls_mode: SoraTlsModeV1::Required,
-            });
+            service.route = Some(public_route(host, "/", 8080));
             service.replicas = NonZeroU16::new(2).expect("nonzero literal");
             service.state_bindings.clear();
-            service.handlers = vec![service_handler(
-                "assets",
-                SoraServiceHandlerClassV1::Asset,
-                "serve_assets",
-                Some("/"),
-                SoraCertifiedResponsePolicyV1::StateCommitment,
-                None,
-            )];
+            service.handlers = vec![asset_handler("assets", "serve_assets", "/")];
             service.artifacts = vec![service_artifact(
                 SoraArtifactKindV1::StaticAsset,
                 "/app/dist/index.html",
@@ -15428,24 +13247,7 @@ fn apply_init_template_defaults(
             container.bundle_path = "/bundles/webapp-api.to".to_owned();
             container.entrypoint = "main".to_owned();
             container.args = vec!["--http".to_owned(), "--port=8787".to_owned()];
-            container
-                .env
-                .insert("SORACLOUD_TEMPLATE".to_owned(), "webapp".to_owned());
-            container
-                .env
-                .insert("AUTH_MODE".to_owned(), "strict".to_owned());
-            container
-                .env
-                .insert("AUTH_SESSION_TTL_SECS".to_owned(), "900".to_owned());
-            container
-                .env
-                .insert("AUTH_CHALLENGE_TTL_SECS".to_owned(), "120".to_owned());
-            container
-                .env
-                .insert("AUTH_CAPABILITY_MAP_JSON".to_owned(), "{}".to_owned());
-            container
-                .env
-                .insert("PUBLIC_BASE_URL".to_owned(), format!("https://{host}"));
+            configure_strict_auth(container, "webapp", &host);
             container.capabilities.network = SoraNetworkPolicyV1::Allowlist(vec![
                 SoraNetworkAllowlistEntryV1::new("torii.sora.internal", [443]),
                 SoraNetworkAllowlistEntryV1::new("wallet.sora.internal", [443]),
@@ -15456,55 +13258,30 @@ fn apply_init_template_defaults(
             container.capabilities.allow_model_training = false;
             container.lifecycle.healthcheck_path = Some("/api/v1/health".to_owned());
 
-            service.route = Some(SoraRouteTargetV1 {
-                host,
-                path_prefix: "/api".to_owned(),
-                service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-                visibility: SoraRouteVisibilityV1::Public,
-                tls_mode: SoraTlsModeV1::Required,
-            });
+            service.route = Some(public_route(host, "/api", 8787));
             service.state_bindings = vec![
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_challenges"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/challenges".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_sessions"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/sessions".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
+                state_binding(
+                    SERVICE_RW,
+                    "auth_challenges",
+                    "/state/auth/challenges",
+                    8_192,
+                    4_194_304,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "auth_sessions",
+                    "/state/auth/sessions",
+                    8_192,
+                    4_194_304,
+                ),
             ];
             service.handlers = vec![
-                service_handler(
-                    "query",
-                    SoraServiceHandlerClassV1::Query,
-                    "serve_query",
-                    Some("/query"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
-                ),
-                service_handler(
+                query_handler("query", "serve_query", "/query"),
+                update_handler(
                     "update",
-                    SoraServiceHandlerClassV1::Update,
                     "apply_update",
-                    Some("/update"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("updates", 1024, 65_536, 1_440)),
+                    "/update",
+                    ("updates", 1024, 65_536, 1_440),
                 ),
             ];
             service.artifacts = vec![service_artifact(
@@ -15519,24 +13296,7 @@ fn apply_init_template_defaults(
             container.bundle_path = "/bundles/pii-app-api.to".to_owned();
             container.entrypoint = "main".to_owned();
             container.args = vec!["--http".to_owned(), "--port=8788".to_owned()];
-            container
-                .env
-                .insert("SORACLOUD_TEMPLATE".to_owned(), "pii-app".to_owned());
-            container
-                .env
-                .insert("AUTH_MODE".to_owned(), "strict".to_owned());
-            container
-                .env
-                .insert("AUTH_SESSION_TTL_SECS".to_owned(), "900".to_owned());
-            container
-                .env
-                .insert("AUTH_CHALLENGE_TTL_SECS".to_owned(), "120".to_owned());
-            container
-                .env
-                .insert("AUTH_CAPABILITY_MAP_JSON".to_owned(), "{}".to_owned());
-            container
-                .env
-                .insert("PUBLIC_BASE_URL".to_owned(), format!("https://{host}"));
+            configure_strict_auth(container, "pii-app", &host);
             container
                 .env
                 .insert("PII_DATA_CATEGORY_EXAMPLE".to_owned(), "health".to_owned());
@@ -15554,100 +13314,58 @@ fn apply_init_template_defaults(
             container.capabilities.allow_model_training = false;
             container.lifecycle.healthcheck_path = Some("/pii/api/healthz".to_owned());
 
-            service.route = Some(SoraRouteTargetV1 {
-                host,
-                path_prefix: "/pii/api".to_owned(),
-                service_port: NonZeroU16::new(8788).expect("nonzero literal"),
-                visibility: SoraRouteVisibilityV1::Public,
-                tls_mode: SoraTlsModeV1::Required,
-            });
+            service.route = Some(public_route(host, "/pii/api", 8788));
             service.replicas = NonZeroU16::new(3).expect("nonzero literal");
             service.state_bindings = vec![
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "pii_records"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ConfidentialState,
-                    mutability: SoraStateMutabilityV1::AppendOnly,
-                    encryption: SoraStateEncryptionV1::FheCiphertext,
-                    key_prefix: "/state/pii/records".to_owned(),
-                    max_item_bytes: NonZeroU64::new(65_536).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(33_554_432).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "pii_consent_events"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::AppendOnly,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/pii/consent".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(8_388_608).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "pii_retention_jobs"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/pii/retention".to_owned(),
-                    max_item_bytes: NonZeroU64::new(4_096).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(2_097_152).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_challenges"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/challenges".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_sessions"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/sessions".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
+                state_binding(
+                    CONFIDENTIAL_APPEND,
+                    "pii_records",
+                    "/state/pii/records",
+                    65_536,
+                    33_554_432,
+                ),
+                state_binding(
+                    SERVICE_APPEND,
+                    "pii_consent_events",
+                    "/state/pii/consent",
+                    8_192,
+                    8_388_608,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "pii_retention_jobs",
+                    "/state/pii/retention",
+                    4_096,
+                    2_097_152,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "auth_challenges",
+                    "/state/auth/challenges",
+                    8_192,
+                    4_194_304,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "auth_sessions",
+                    "/state/auth/sessions",
+                    8_192,
+                    4_194_304,
+                ),
             ];
             service.handlers = vec![
-                service_handler(
-                    "query",
-                    SoraServiceHandlerClassV1::Query,
-                    "serve_query",
-                    Some("/query"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
-                ),
-                service_handler(
+                query_handler("query", "serve_query", "/query"),
+                update_handler(
                     "update",
-                    SoraServiceHandlerClassV1::Update,
                     "apply_update",
-                    Some("/update"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("updates", 512, 65_536, 1_440)),
+                    "/update",
+                    ("updates", 512, 65_536, 1_440),
                 ),
-                service_handler(
+                private_update_handler(
                     "private_update",
-                    SoraServiceHandlerClassV1::PrivateUpdate,
                     "apply_private_update",
-                    Some("/private/update"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("private_updates", 256, 131_072, 2_880)),
+                    "/private/update",
+                    ("private_updates", 256, 131_072, 2_880),
                 ),
             ];
             service.artifacts = vec![
@@ -15669,24 +13387,7 @@ fn apply_init_template_defaults(
             container.bundle_path = "/bundles/hayahi-app-api.to".to_owned();
             container.entrypoint = "main".to_owned();
             container.args = vec!["--http".to_owned(), "--port=8787".to_owned()];
-            container
-                .env
-                .insert("SORACLOUD_TEMPLATE".to_owned(), "hayahi-app".to_owned());
-            container
-                .env
-                .insert("AUTH_MODE".to_owned(), "strict".to_owned());
-            container
-                .env
-                .insert("AUTH_SESSION_TTL_SECS".to_owned(), "900".to_owned());
-            container
-                .env
-                .insert("AUTH_CHALLENGE_TTL_SECS".to_owned(), "120".to_owned());
-            container
-                .env
-                .insert("AUTH_CAPABILITY_MAP_JSON".to_owned(), "{}".to_owned());
-            container
-                .env
-                .insert("PUBLIC_BASE_URL".to_owned(), format!("https://{host}"));
+            configure_strict_auth(container, "hayahi-app", &host);
             container.env.insert(
                 "HAYAHI_SHARED_STATE_NAMESPACE".to_owned(),
                 "hayahi.v1".to_owned(),
@@ -15704,208 +13405,124 @@ fn apply_init_template_defaults(
             container.capabilities.allow_model_training = false;
             container.lifecycle.healthcheck_path = Some("/api/healthz".to_owned());
 
-            service.route = Some(SoraRouteTargetV1 {
-                host,
-                path_prefix: "/api".to_owned(),
-                service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-                visibility: SoraRouteVisibilityV1::Public,
-                tls_mode: SoraTlsModeV1::Required,
-            });
+            service.route = Some(public_route(host, "/api", 8787));
             service.replicas = NonZeroU16::new(3).expect("nonzero literal");
             service.state_bindings = vec![
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "search_sessions"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/hayahi/search/sessions".to_owned(),
-                    max_item_bytes: NonZeroU64::new(131_072).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(67_108_864).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "search_cache"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/hayahi/search/cache".to_owned(),
-                    max_item_bytes: NonZeroU64::new(524_288).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(134_217_728).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "collector_jobs"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::AppendOnly,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/hayahi/collectors/jobs".to_owned(),
-                    max_item_bytes: NonZeroU64::new(65_536).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(33_554_432).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "collector_results"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::AppendOnly,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/hayahi/collectors/results".to_owned(),
-                    max_item_bytes: NonZeroU64::new(262_144).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(134_217_728).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_challenges"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/challenges".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "auth_sessions"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::ClientCiphertext,
-                    key_prefix: "/state/auth/sessions".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "user_saved_searches"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ConfidentialState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::FheCiphertext,
-                    key_prefix: "/state/hayahi/users/saved_searches".to_owned(),
-                    max_item_bytes: NonZeroU64::new(32_768).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(8_388_608).expect("nonzero literal"),
-                },
-                SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: "user_preferences"
-                        .parse()
-                        .expect("literal binding name is valid"),
-                    scope: SoraStateScopeV1::ConfidentialState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::FheCiphertext,
-                    key_prefix: "/state/hayahi/users/preferences".to_owned(),
-                    max_item_bytes: NonZeroU64::new(8_192).expect("nonzero literal"),
-                    max_total_bytes: NonZeroU64::new(4_194_304).expect("nonzero literal"),
-                },
+                state_binding(
+                    SERVICE_RW,
+                    "search_sessions",
+                    "/state/hayahi/search/sessions",
+                    131_072,
+                    67_108_864,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "search_cache",
+                    "/state/hayahi/search/cache",
+                    524_288,
+                    134_217_728,
+                ),
+                state_binding(
+                    SERVICE_APPEND,
+                    "collector_jobs",
+                    "/state/hayahi/collectors/jobs",
+                    65_536,
+                    33_554_432,
+                ),
+                state_binding(
+                    SERVICE_APPEND,
+                    "collector_results",
+                    "/state/hayahi/collectors/results",
+                    262_144,
+                    134_217_728,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "auth_challenges",
+                    "/state/auth/challenges",
+                    8_192,
+                    4_194_304,
+                ),
+                state_binding(
+                    SERVICE_RW,
+                    "auth_sessions",
+                    "/state/auth/sessions",
+                    8_192,
+                    4_194_304,
+                ),
+                state_binding(
+                    CONFIDENTIAL_RW,
+                    "user_saved_searches",
+                    "/state/hayahi/users/saved_searches",
+                    32_768,
+                    8_388_608,
+                ),
+                state_binding(
+                    CONFIDENTIAL_RW,
+                    "user_preferences",
+                    "/state/hayahi/users/preferences",
+                    8_192,
+                    4_194_304,
+                ),
             ];
             service.handlers = vec![
-                service_handler(
-                    "health",
-                    SoraServiceHandlerClassV1::Query,
-                    "serve_health",
-                    Some("/v1/health"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
-                ),
-                service_handler(
+                query_handler("health", "serve_health", "/v1/health"),
+                query_handler(
                     "state_overview",
-                    SoraServiceHandlerClassV1::Query,
                     "serve_state_overview",
-                    Some("/v1/state/overview"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
+                    "/v1/state/overview",
                 ),
-                service_handler(
+                query_handler(
                     "collector_status",
-                    SoraServiceHandlerClassV1::Query,
                     "serve_collector_status",
-                    Some("/v1/collector/status"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
+                    "/v1/collector/status",
                 ),
-                service_handler(
-                    "auth_me",
-                    SoraServiceHandlerClassV1::Query,
-                    "serve_auth_me",
-                    Some("/auth/me"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
-                ),
-                service_handler(
+                query_handler("auth_me", "serve_auth_me", "/auth/me"),
+                query_handler(
                     "user_preferences_get",
-                    SoraServiceHandlerClassV1::Query,
                     "serve_user_preferences",
-                    Some("/v1/user/preferences"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
+                    "/v1/user/preferences",
                 ),
-                service_handler(
+                query_handler(
                     "saved_searches_list",
-                    SoraServiceHandlerClassV1::Query,
                     "serve_saved_searches",
-                    Some("/v1/user/saved-searches"),
-                    SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    None,
+                    "/v1/user/saved-searches",
                 ),
-                service_handler(
+                update_handler(
                     "auth_challenge",
-                    SoraServiceHandlerClassV1::Update,
                     "issue_auth_challenge",
-                    Some("/auth/challenge"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("auth_updates", 512, 32_768, 1_440)),
+                    "/auth/challenge",
+                    ("auth_updates", 512, 32_768, 1_440),
                 ),
-                service_handler(
+                update_handler(
                     "search_create",
-                    SoraServiceHandlerClassV1::Update,
                     "enqueue_search_request",
-                    Some("/v1/search"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("search_updates", 1024, 131_072, 1_440)),
+                    "/v1/search",
+                    ("search_updates", 1024, 131_072, 1_440),
                 ),
-                service_handler(
+                private_update_handler(
                     "auth_login",
-                    SoraServiceHandlerClassV1::PrivateUpdate,
                     "complete_auth_login",
-                    Some("/auth/login"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("private_updates", 256, 131_072, 2_880)),
+                    "/auth/login",
+                    ("private_updates", 256, 131_072, 2_880),
                 ),
-                service_handler(
+                private_update_handler(
                     "auth_logout",
-                    SoraServiceHandlerClassV1::PrivateUpdate,
                     "close_auth_session",
-                    Some("/auth/logout"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("private_updates", 256, 131_072, 2_880)),
+                    "/auth/logout",
+                    ("private_updates", 256, 131_072, 2_880),
                 ),
-                service_handler(
+                private_update_handler(
                     "user_preferences_put",
-                    SoraServiceHandlerClassV1::PrivateUpdate,
                     "store_user_preferences",
-                    Some("/v1/user/preferences"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("private_updates", 256, 131_072, 2_880)),
+                    "/v1/user/preferences",
+                    ("private_updates", 256, 131_072, 2_880),
                 ),
-                service_handler(
+                private_update_handler(
                     "saved_searches_create",
-                    SoraServiceHandlerClassV1::PrivateUpdate,
                     "store_saved_search",
-                    Some("/v1/user/saved-searches"),
-                    SoraCertifiedResponsePolicyV1::None,
-                    Some(("private_updates", 256, 131_072, 2_880)),
+                    "/v1/user/saved-searches",
+                    ("private_updates", 256, 131_072, 2_880),
                 ),
             ];
             service.artifacts = vec![
@@ -15953,31 +13570,19 @@ fn scaffold_site_template(
     let project_dir = output_dir.join("site");
     let package_name = normalized_service_label(service_name);
     let dns_host = format!("{package_name}.sora");
-    let files = vec![
-        (
-            project_dir.join("package.json"),
-            site_package_json(&package_name),
-        ),
-        (
-            project_dir.join("tsconfig.json"),
-            site_tsconfig_json().to_owned(),
-        ),
-        (
-            project_dir.join("vite.config.ts"),
-            site_vite_config().to_owned(),
-        ),
-        (project_dir.join("index.html"), site_index_html().to_owned()),
-        (project_dir.join("src/main.ts"), site_main_ts().to_owned()),
-        (project_dir.join("src/App.vue"), site_app_vue(service_name)),
-        (
-            project_dir.join(".gitignore"),
-            "node_modules/\ndist/\n".to_owned(),
-        ),
-        (
-            project_dir.join("README.md"),
-            site_readme(service_name, &dns_host),
-        ),
-    ];
+    let files = rooted_template_files(
+        &project_dir,
+        vec![
+            ("package.json", site_package_json(&package_name)),
+            ("tsconfig.json", SITE_TSCONFIG_JSON.to_owned()),
+            ("vite.config.ts", SITE_VITE_CONFIG.to_owned()),
+            ("index.html", SITE_INDEX_HTML.to_owned()),
+            ("src/main.ts", SITE_MAIN_TS.to_owned()),
+            ("src/App.vue", site_app_vue(service_name)),
+            (".gitignore", "node_modules/\ndist/\n".to_owned()),
+            ("README.md", site_readme(service_name, &dns_host)),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -15986,69 +13591,49 @@ fn scaffold_single_api_app_template(
     app_name: &str,
     overwrite: bool,
 ) -> Result<Vec<String>> {
-    let web_dir = output_dir.join("web");
-    let api_dir = output_dir.join("services").join("api");
     let package_name = normalized_service_label(app_name);
-    let files = vec![
-        (
-            web_dir.join("package.json"),
-            site_package_json(&package_name),
-        ),
-        (
-            web_dir.join("tsconfig.json"),
-            site_tsconfig_json().to_owned(),
-        ),
-        (
-            web_dir.join("vite.config.ts"),
-            single_api_frontend_vite_config().to_owned(),
-        ),
-        (web_dir.join("index.html"), site_index_html().to_owned()),
-        (web_dir.join("src/main.ts"), site_main_ts().to_owned()),
-        (
-            web_dir.join("src/App.vue"),
-            single_api_frontend_app_vue(app_name),
-        ),
-        (
-            web_dir.join(".gitignore"),
-            "node_modules/\ndist/\n".to_owned(),
-        ),
-        (
-            api_dir.join("contract/api_service.ko"),
-            single_api_contract_ko(app_name),
-        ),
-        (
-            api_dir.join("dev-server.mjs"),
-            single_api_api_dev_server_mjs(app_name),
-        ),
-        (api_dir.join("dev.sh"), single_api_api_dev_sh().to_owned()),
-        (api_dir.join("build.sh"), single_api_api_build_sh()),
-        (
-            api_dir.join("verify-build.sh"),
-            single_api_api_verify_build_sh(),
-        ),
-        (api_dir.join(".gitignore"), "build/\ntmp/\n".to_owned()),
-        (api_dir.join("README.md"), single_api_api_readme(app_name)),
-        (
-            output_dir.join("dev.sh"),
-            single_api_local_dev_sh().to_owned(),
-        ),
-        (
-            output_dir.join("build-and-sync.sh"),
-            single_api_build_and_sync_sh(),
-        ),
-        (output_dir.join("doctor.sh"), single_api_doctor_sh()),
-        (output_dir.join("release.sh"), single_api_release_sh()),
-        (output_dir.join("deploy.sh"), single_api_deploy_sh()),
-        (output_dir.join("upgrade.sh"), single_api_upgrade_sh()),
-        (
-            output_dir.join(".gitignore"),
-            "web/node_modules/\nweb/dist/\nservices/api/build/\nservices/api/tmp/\n".to_owned(),
-        ),
-        (
-            output_dir.join("README.md"),
-            single_api_app_readme(app_name, &package_name),
-        ),
-    ];
+    let files = rooted_template_files(
+        output_dir,
+        vec![
+            ("web/package.json", site_package_json(&package_name)),
+            ("web/tsconfig.json", SITE_TSCONFIG_JSON.to_owned()),
+            (
+                "web/vite.config.ts",
+                SINGLE_API_FRONTEND_VITE_CONFIG.to_owned(),
+            ),
+            ("web/index.html", SITE_INDEX_HTML.to_owned()),
+            ("web/src/main.ts", SITE_MAIN_TS.to_owned()),
+            ("web/src/App.vue", single_api_frontend_app_vue(app_name)),
+            ("web/.gitignore", "node_modules/\ndist/\n".to_owned()),
+            (
+                "services/api/contract/api_service.ko",
+                single_api_contract_ko(app_name),
+            ),
+            (
+                "services/api/dev-server.mjs",
+                single_api_api_dev_server_mjs(app_name),
+            ),
+            ("services/api/dev.sh", SINGLE_API_API_DEV_SH.to_owned()),
+            ("services/api/build.sh", single_api_api_build_sh()),
+            (
+                "services/api/verify-build.sh",
+                single_api_api_verify_build_sh(),
+            ),
+            ("services/api/.gitignore", "build/\ntmp/\n".to_owned()),
+            ("services/api/README.md", single_api_api_readme(app_name)),
+            ("dev.sh", SINGLE_API_LOCAL_DEV_SH.to_owned()),
+            ("build-and-sync.sh", single_api_build_and_sync_sh()),
+            ("doctor.sh", single_api_doctor_sh()),
+            ("release.sh", single_api_release_sh()),
+            ("deploy.sh", single_api_deploy_sh()),
+            ("upgrade.sh", single_api_upgrade_sh()),
+            (
+                ".gitignore",
+                "web/node_modules/\nweb/dist/\nservices/api/build/\nservices/api/tmp/\n".to_owned(),
+            ),
+            ("README.md", single_api_app_readme(app_name, &package_name)),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16057,40 +13642,39 @@ fn scaffold_http_service_template(
     service_name: &str,
     overwrite: bool,
 ) -> Result<Vec<String>> {
-    let project_dir = output_dir.join("http-service");
     let package_name = normalized_service_label(service_name);
-    let files = vec![
-        (
-            project_dir.join("app/server.mjs"),
-            http_service_server_mjs(service_name),
-        ),
-        (
-            project_dir.join("inrou/README.md"),
-            http_service_inrou_assets_readme(),
-        ),
-        (project_dir.join("dev.sh"), http_service_dev_sh().to_owned()),
-        (
-            project_dir.join("build.sh"),
-            http_service_build_sh("http-service.tgz"),
-        ),
-        (project_dir.join(".gitignore"), "build/\ntmp/\n".to_owned()),
-        (
-            project_dir.join("README.md"),
-            http_service_readme(service_name, &package_name),
-        ),
-        (
-            output_dir.join("dev.sh"),
-            http_service_local_dev_sh().to_owned(),
-        ),
-        (
-            output_dir.join("build-and-sync.sh"),
-            http_service_build_and_sync_sh("http-service.tgz"),
-        ),
-        (output_dir.join("doctor.sh"), http_service_doctor_sh()),
-        (output_dir.join("release.sh"), http_service_release_sh()),
-        (output_dir.join("deploy.sh"), http_service_deploy_sh()),
-        (output_dir.join("upgrade.sh"), http_service_upgrade_sh()),
-    ];
+    let files = rooted_template_files(
+        output_dir,
+        vec![
+            (
+                "http-service/app/server.mjs",
+                http_service_server_mjs(service_name),
+            ),
+            (
+                "http-service/inrou/README.md",
+                http_service_inrou_assets_readme(),
+            ),
+            ("http-service/dev.sh", HTTP_SERVICE_DEV_SH.to_owned()),
+            (
+                "http-service/build.sh",
+                http_service_build_sh("http-service.tgz"),
+            ),
+            ("http-service/.gitignore", "build/\ntmp/\n".to_owned()),
+            (
+                "http-service/README.md",
+                http_service_readme(service_name, &package_name),
+            ),
+            ("dev.sh", HTTP_SERVICE_LOCAL_DEV_SH.to_owned()),
+            (
+                "build-and-sync.sh",
+                http_service_build_and_sync_sh("http-service.tgz"),
+            ),
+            ("doctor.sh", http_service_doctor_sh()),
+            ("release.sh", http_service_release_sh()),
+            ("deploy.sh", http_service_deploy_sh()),
+            ("upgrade.sh", http_service_upgrade_sh()),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16101,42 +13685,33 @@ fn scaffold_webapp_template(
 ) -> Result<Vec<String>> {
     let project_dir = output_dir.join("webapp");
     let package_name = normalized_service_label(service_name);
-    let files = vec![
-        (
-            project_dir.join("package.json"),
-            webapp_root_package_json(&package_name),
-        ),
-        (
-            project_dir.join("frontend/package.json"),
-            webapp_frontend_package_json(&package_name),
-        ),
-        (
-            project_dir.join("frontend/tsconfig.json"),
-            site_tsconfig_json().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/vite.config.ts"),
-            webapp_frontend_vite_config().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/index.html"),
-            site_index_html().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/src/main.ts"),
-            site_main_ts().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/src/App.vue"),
-            webapp_frontend_app_vue(service_name),
-        ),
-        (project_dir.join("api/server.mjs"), webapp_api_server_mjs()),
-        (project_dir.join("README.md"), webapp_readme(service_name)),
-        (
-            project_dir.join(".gitignore"),
-            "node_modules/\nfrontend/node_modules/\nfrontend/dist/\n".to_owned(),
-        ),
-    ];
+    let files = rooted_template_files(
+        &project_dir,
+        vec![
+            ("package.json", webapp_root_package_json(&package_name)),
+            (
+                "frontend/package.json",
+                webapp_frontend_package_json(&package_name),
+            ),
+            ("frontend/tsconfig.json", SITE_TSCONFIG_JSON.to_owned()),
+            (
+                "frontend/vite.config.ts",
+                WEBAPP_FRONTEND_VITE_CONFIG.to_owned(),
+            ),
+            ("frontend/index.html", SITE_INDEX_HTML.to_owned()),
+            ("frontend/src/main.ts", SITE_MAIN_TS.to_owned()),
+            (
+                "frontend/src/App.vue",
+                webapp_frontend_app_vue(service_name),
+            ),
+            ("api/server.mjs", webapp_api_server_mjs()),
+            ("README.md", webapp_readme(service_name)),
+            (
+                ".gitignore",
+                "node_modules/\nfrontend/node_modules/\nfrontend/dist/\n".to_owned(),
+            ),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16147,54 +13722,45 @@ fn scaffold_pii_app_template(
 ) -> Result<Vec<String>> {
     let project_dir = output_dir.join("pii-app");
     let package_name = normalized_service_label(service_name);
-    let files = vec![
-        (
-            project_dir.join("package.json"),
-            pii_app_root_package_json(&package_name),
-        ),
-        (
-            project_dir.join("frontend/package.json"),
-            pii_app_frontend_package_json(&package_name),
-        ),
-        (
-            project_dir.join("frontend/tsconfig.json"),
-            site_tsconfig_json().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/vite.config.ts"),
-            pii_app_frontend_vite_config().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/index.html"),
-            site_index_html().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/src/main.ts"),
-            site_main_ts().to_owned(),
-        ),
-        (
-            project_dir.join("frontend/src/App.vue"),
-            pii_app_frontend_app_vue(service_name),
-        ),
-        (project_dir.join("api/server.mjs"), pii_app_api_server_mjs()),
-        (
-            project_dir.join("policy/consent_policy_template.json"),
-            pii_app_consent_policy_template(),
-        ),
-        (
-            project_dir.join("policy/retention_policy_template.json"),
-            pii_app_retention_policy_template(),
-        ),
-        (
-            project_dir.join("policy/deletion_workflow_template.json"),
-            pii_app_deletion_workflow_template(),
-        ),
-        (
-            project_dir.join(".gitignore"),
-            "node_modules/\nfrontend/node_modules/\nfrontend/dist/\n".to_owned(),
-        ),
-        (project_dir.join("README.md"), pii_app_readme(service_name)),
-    ];
+    let files = rooted_template_files(
+        &project_dir,
+        vec![
+            ("package.json", pii_app_root_package_json(&package_name)),
+            (
+                "frontend/package.json",
+                pii_app_frontend_package_json(&package_name),
+            ),
+            ("frontend/tsconfig.json", SITE_TSCONFIG_JSON.to_owned()),
+            (
+                "frontend/vite.config.ts",
+                PII_APP_FRONTEND_VITE_CONFIG.to_owned(),
+            ),
+            ("frontend/index.html", SITE_INDEX_HTML.to_owned()),
+            ("frontend/src/main.ts", SITE_MAIN_TS.to_owned()),
+            (
+                "frontend/src/App.vue",
+                pii_app_frontend_app_vue(service_name),
+            ),
+            ("api/server.mjs", pii_app_api_server_mjs()),
+            (
+                "policy/consent_policy_template.json",
+                pii_app_consent_policy_template(),
+            ),
+            (
+                "policy/retention_policy_template.json",
+                pii_app_retention_policy_template(),
+            ),
+            (
+                "policy/deletion_workflow_template.json",
+                pii_app_deletion_workflow_template(),
+            ),
+            (
+                ".gitignore",
+                "node_modules/\nfrontend/node_modules/\nfrontend/dist/\n".to_owned(),
+            ),
+            ("README.md", pii_app_readme(service_name)),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16205,22 +13771,19 @@ fn scaffold_hayahi_app_template(
 ) -> Result<Vec<String>> {
     let project_dir = output_dir.join("hayahi-app");
     let package_name = normalized_service_label(service_name);
-    let files = vec![
-        (
-            project_dir.join("package.json"),
-            hayahi_app_root_package_json(&package_name),
-        ),
-        (
-            project_dir.join("contract/hayahi_api.ko"),
-            hayahi_app_contract_ko(service_name),
-        ),
-        (project_dir.join("build.sh"), hayahi_app_build_sh()),
-        (project_dir.join(".gitignore"), "build/\n".to_owned()),
-        (
-            project_dir.join("README.md"),
-            hayahi_app_readme(service_name),
-        ),
-    ];
+    let files = rooted_template_files(
+        &project_dir,
+        vec![
+            ("package.json", hayahi_app_root_package_json(&package_name)),
+            (
+                "contract/hayahi_api.ko",
+                hayahi_app_contract_ko(service_name),
+            ),
+            ("build.sh", hayahi_app_build_sh()),
+            (".gitignore", "build/\n".to_owned()),
+            ("README.md", hayahi_app_readme(service_name)),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16234,94 +13797,82 @@ fn scaffold_split_app_template(
         return scaffold_split_app_existing_repo_template(output_dir, app_name, overwrite);
     }
 
-    let frontend_dir = output_dir.join("frontend");
-    let live_dir = output_dir.join("services").join("live");
-    let vault_dir = output_dir.join("services").join("vault");
     let package_name = normalized_service_label(app_name);
-    let files = vec![
-        (
-            frontend_dir.join("package.json"),
-            split_app_frontend_package_json(&package_name),
-        ),
-        (
-            frontend_dir.join("tsconfig.json"),
-            site_tsconfig_json().to_owned(),
-        ),
-        (
-            frontend_dir.join("vite.config.ts"),
-            split_app_frontend_vite_config().to_owned(),
-        ),
-        (
-            frontend_dir.join("scripts/validate-production-env.mjs"),
-            split_app_frontend_validate_production_env_mjs().to_owned(),
-        ),
-        (
-            frontend_dir.join("index.html"),
-            site_index_html().to_owned(),
-        ),
-        (frontend_dir.join("src/main.ts"), site_main_ts().to_owned()),
-        (
-            frontend_dir.join("src/App.vue"),
-            split_app_frontend_app_vue(app_name),
-        ),
-        (
-            live_dir.join("app/server.mjs"),
-            split_app_live_server_mjs(&format!("{app_name} live")),
-        ),
-        (
-            live_dir.join("inrou/README.md"),
-            http_service_inrou_assets_readme(),
-        ),
-        (live_dir.join("inrou/x86_64/.gitkeep"), String::new()),
-        (live_dir.join("inrou/aarch64/.gitkeep"), String::new()),
-        (live_dir.join("dev.sh"), http_service_dev_sh().to_owned()),
-        (
-            live_dir.join("build.sh"),
-            http_service_build_sh("live-api.tgz"),
-        ),
-        (live_dir.join(".gitignore"), "build/\ntmp/\n".to_owned()),
-        (live_dir.join("README.md"), split_app_live_readme(app_name)),
-        (
-            vault_dir.join("contract/vault_api.ko"),
-            split_app_vault_contract_ko(app_name),
-        ),
-        (
-            vault_dir.join("dev-server.mjs"),
-            split_app_vault_dev_server_mjs(app_name),
-        ),
-        (vault_dir.join("dev.sh"), split_app_vault_dev_sh().to_owned()),
-        (vault_dir.join("build.sh"), split_app_vault_build_sh()),
-        (
-            vault_dir.join("verify-build.sh"),
-            split_app_vault_verify_build_sh(),
-        ),
-        (vault_dir.join(".gitignore"), "build/\ntmp/\n".to_owned()),
-        (
-            vault_dir.join("README.md"),
-            split_app_vault_readme(app_name),
-        ),
-        (
-            output_dir.join("dev.sh"),
-            split_app_local_dev_sh().to_owned(),
-        ),
-        (
-            output_dir.join("build-and-sync.sh"),
-            split_app_build_and_sync_sh(),
-        ),
-        (output_dir.join("doctor.sh"), split_app_doctor_sh()),
-        (output_dir.join("release.sh"), split_app_release_sh()),
-        (output_dir.join("deploy.sh"), split_app_deploy_sh()),
-        (output_dir.join("upgrade.sh"), split_app_upgrade_sh()),
-        (
-            output_dir.join(".gitignore"),
-            "frontend/node_modules/\nfrontend/dist/\nservices/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
-                .to_owned(),
-        ),
-        (
-            output_dir.join("README.md"),
-            split_app_readme(app_name, &package_name),
-        ),
-    ];
+    let files = rooted_template_files(
+        output_dir,
+        vec![
+            (
+                "frontend/package.json",
+                split_app_frontend_package_json(&package_name),
+            ),
+            ("frontend/tsconfig.json", SITE_TSCONFIG_JSON.to_owned()),
+            (
+                "frontend/vite.config.ts",
+                SPLIT_APP_FRONTEND_VITE_CONFIG.to_owned(),
+            ),
+            (
+                "frontend/scripts/validate-production-env.mjs",
+                SPLIT_APP_FRONTEND_VALIDATE_PRODUCTION_ENV_MJS.to_owned(),
+            ),
+            ("frontend/index.html", SITE_INDEX_HTML.to_owned()),
+            ("frontend/src/main.ts", SITE_MAIN_TS.to_owned()),
+            (
+                "frontend/src/App.vue",
+                split_app_frontend_app_vue(app_name),
+            ),
+            (
+                "services/live/app/server.mjs",
+                split_app_live_server_mjs(&format!("{app_name} live")),
+            ),
+            (
+                "services/live/inrou/README.md",
+                http_service_inrou_assets_readme(),
+            ),
+            ("services/live/inrou/x86_64/.gitkeep", String::new()),
+            ("services/live/inrou/aarch64/.gitkeep", String::new()),
+            ("services/live/dev.sh", HTTP_SERVICE_DEV_SH.to_owned()),
+            (
+                "services/live/build.sh",
+                http_service_build_sh("live-api.tgz"),
+            ),
+            ("services/live/.gitignore", "build/\ntmp/\n".to_owned()),
+            ("services/live/README.md", split_app_live_readme(app_name)),
+            (
+                "services/vault/contract/vault_api.ko",
+                split_app_vault_contract_ko(app_name),
+            ),
+            (
+                "services/vault/dev-server.mjs",
+                split_app_vault_dev_server_mjs(app_name),
+            ),
+            (
+                "services/vault/dev.sh",
+                SPLIT_APP_VAULT_DEV_SH.to_owned(),
+            ),
+            ("services/vault/build.sh", split_app_vault_build_sh()),
+            (
+                "services/vault/verify-build.sh",
+                split_app_vault_verify_build_sh(),
+            ),
+            ("services/vault/.gitignore", "build/\ntmp/\n".to_owned()),
+            (
+                "services/vault/README.md",
+                split_app_vault_readme(app_name),
+            ),
+            ("dev.sh", SPLIT_APP_LOCAL_DEV_SH.to_owned()),
+            ("build-and-sync.sh", split_app_build_and_sync_sh()),
+            ("doctor.sh", split_app_doctor_sh()),
+            ("release.sh", split_app_release_sh()),
+            ("deploy.sh", split_app_deploy_sh()),
+            ("upgrade.sh", split_app_upgrade_sh()),
+            (
+                ".gitignore",
+                "frontend/node_modules/\nfrontend/dist/\nservices/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
+                    .to_owned(),
+            ),
+            ("README.md", split_app_readme(app_name, &package_name)),
+        ],
+    );
     write_template_files(files, overwrite)
 }
 
@@ -16330,26 +13881,33 @@ fn scaffold_split_app_existing_repo_template(
     app_name: &str,
     overwrite: bool,
 ) -> Result<Vec<String>> {
-    let files = vec![
-        (
-            output_dir.join("build-and-sync.sh"),
-            split_app_existing_repo_build_and_sync_sh(),
-        ),
-        (output_dir.join("doctor.sh"), split_app_doctor_sh()),
-        (output_dir.join("release.sh"), split_app_release_sh()),
-        (output_dir.join("deploy.sh"), split_app_deploy_sh()),
-        (output_dir.join("upgrade.sh"), split_app_upgrade_sh()),
-        (
-            output_dir.join(".gitignore"),
-            "services/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
-                .to_owned(),
-        ),
-        (
-            output_dir.join("README.md"),
-            split_app_existing_repo_readme(app_name),
-        ),
-    ];
+    let files = rooted_template_files(
+        output_dir,
+        vec![
+            (
+                "build-and-sync.sh",
+                split_app_existing_repo_build_and_sync_sh(),
+            ),
+            ("doctor.sh", split_app_doctor_sh()),
+            ("release.sh", split_app_release_sh()),
+            ("deploy.sh", split_app_deploy_sh()),
+            ("upgrade.sh", split_app_upgrade_sh()),
+            (
+                ".gitignore",
+                "services/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
+                    .to_owned(),
+            ),
+            ("README.md", split_app_existing_repo_readme(app_name)),
+        ],
+    );
     write_template_files(files, overwrite)
+}
+
+fn rooted_template_files(root: &Path, files: Vec<(&str, String)>) -> Vec<(PathBuf, String)> {
+    files
+        .into_iter()
+        .map(|(path, body)| (root.join(path), body))
+        .collect()
 }
 
 fn write_template_files(files: Vec<(PathBuf, String)>, overwrite: bool) -> Result<Vec<String>> {
@@ -16448,127 +14006,64 @@ fn normalized_contract_identifier(name: &str) -> String {
     }
 }
 
+const SORACLOUD_TEMPLATE_MARKER_PREFIX: &str = "__SORACLOUD_TEMPLATE_";
+
+fn render_soracloud_template(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut rendered = String::with_capacity(template.len());
+    let mut remainder = template;
+    while let Some(offset) = remainder.find(SORACLOUD_TEMPLATE_MARKER_PREFIX) {
+        rendered.push_str(&remainder[..offset]);
+        let marker_and_tail = &remainder[offset..];
+        let (marker, value) = replacements
+            .iter()
+            .find(|(marker, _)| marker_and_tail.starts_with(marker))
+            .unwrap_or_else(|| panic!("unknown Soracloud scaffold marker in `{marker_and_tail}`"));
+        rendered.push_str(value);
+        remainder = &marker_and_tail[marker.len()..];
+    }
+    rendered.push_str(remainder);
+    rendered
+}
+
 fn site_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-site",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {{
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  }},
-  "dependencies": {{
-    "vue": "^3.5.0"
-  }},
-  "devDependencies": {{
-    "@vitejs/plugin-vue": "^5.2.0",
-    "typescript": "^5.6.0",
-    "vite": "^5.4.0"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/site_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
 fn webapp_root_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-webapp",
-  "private": true,
-  "version": "0.1.0",
-  "scripts": {{
-    "dev:frontend": "npm --prefix frontend run dev",
-    "dev:api": "node api/server.mjs",
-    "build": "npm --prefix frontend run build",
-    "start": "node api/server.mjs"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/webapp_root_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
 fn webapp_frontend_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-frontend",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {{
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  }},
-  "dependencies": {{
-    "vue": "^3.5.0"
-  }},
-  "devDependencies": {{
-    "@vitejs/plugin-vue": "^5.2.0",
-    "typescript": "^5.6.0",
-    "vite": "^5.4.0"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/webapp_frontend_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
 fn pii_app_root_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-pii-app",
-  "private": true,
-  "version": "0.1.0",
-  "scripts": {{
-    "dev:frontend": "npm --prefix frontend run dev",
-    "dev:api": "node api/server.mjs",
-    "build": "npm --prefix frontend run build",
-    "start": "node api/server.mjs"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/pii_app_root_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
 fn pii_app_frontend_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-pii-frontend",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {{
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  }},
-  "dependencies": {{
-    "vue": "^3.5.0"
-  }},
-  "devDependencies": {{
-    "@vitejs/plugin-vue": "^5.2.0",
-    "typescript": "^5.6.0",
-    "vite": "^5.4.0"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/pii_app_frontend_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
 fn hayahi_app_root_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-hayahi-app",
-  "private": true,
-  "version": "0.1.0",
-  "scripts": {{
-    "build": "./build.sh",
-    "build:api": "./build.sh"
-  }}
-}}
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/hayahi_app_root_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
     )
 }
 
@@ -16601,29 +14096,9 @@ fn site_main_ts() -> &'static str {
 }
 
 fn site_app_vue(service_name: &str) -> String {
-    format!(
-        r#"<template>
-  <main class="shell">
-    <h1>{service_name}</h1>
-    <p>This Vue3 static site is ready for SoraFS packaging and SoraDNS binding.</p>
-  </main>
-</template>
-
-<style scoped>
-.shell {{
-  font-family: "Avenir Next", "Segoe UI", sans-serif;
-  max-width: 720px;
-  margin: 4rem auto;
-  padding: 0 1.25rem;
-  color: #16324f;
-}}
-
-h1 {{
-  font-size: 2.25rem;
-  margin: 0 0 1rem;
-}}
-</style>
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/site_app_vue.vue"),
+        &[("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name)],
     )
 }
 
@@ -16683,41 +14158,13 @@ fn single_api_api_dev_sh() -> &'static str {
 }
 
 fn single_api_api_dev_server_mjs(app_name: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env node
-import http from "node:http";
-
-const APP_NAME = {app_name:?};
-const PORT = Number.parseInt(process.env.PORT ?? process.env.SORACLOUD_HTTP_PORT ?? "8787", 10);
-
-function sendJson(res, status, payload) {{
-  const body = JSON.stringify(payload, null, 2);
-  res.writeHead(status, {{
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body)
-  }});
-  res.end(body);
-}}
-
-const server = http.createServer((req, res) => {{
-  const url = new URL(req.url ?? "/", `http://${{req.headers.host ?? "127.0.0.1"}}`);
-  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/api/healthz") {{
-    sendJson(res, 200, {{
-      app: APP_NAME,
-      route: "/api/healthz",
-      status: "ready",
-      runtime: "local_dev_shim"
-    }});
-    return;
-  }}
-
-  sendJson(res, 404, {{ error: "not found", path: url.pathname }});
-}});
-
-server.listen(PORT, "0.0.0.0", () => {{
-  console.log(`${{APP_NAME}} api dev shim listening on ${{PORT}}`);
-}});
-"#
+    let app_name_template_debug = format!("{app_name:?}");
+    render_soracloud_template(
+        include_str!("soracloud/templates/single_api_api_dev_server_mjs.mjs"),
+        &[(
+            "__SORACLOUD_TEMPLATE_APP_NAME_DEBUG__",
+            app_name_template_debug.as_str(),
+        )],
     )
 }
 
@@ -16731,25 +14178,12 @@ fn hayahi_app_build_sh() -> String {
 
 fn http_service_build_sh(bundle_name: &str) -> String {
     let prelude = iroha_shell_command_prelude();
-    format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-BUILD_DIR="$SCRIPT_DIR/build"
-BUNDLE_PATH="$BUILD_DIR/{bundle_name}"
-{prelude}
-
-mkdir -p "$BUILD_DIR"
-"${{IROHA_CMD[@]}}" soracloud service bundle-pack \
-  --source "$SCRIPT_DIR/app/server.mjs" \
-  --archive-path "app/server.mjs" \
-  --output "$BUNDLE_PATH" \
-  --executable
-
-echo "built $BUNDLE_PATH"
-"#,
-        prelude = prelude,
+    render_soracloud_template(
+        include_str!("soracloud/templates/http_service_build_sh.sh"),
+        &[
+            ("__SORACLOUD_TEMPLATE_BUNDLE_NAME_DISPLAY__", bundle_name),
+            ("__SORACLOUD_TEMPLATE_PRELUDE_DISPLAY__", prelude),
+        ],
     )
 }
 
@@ -16767,24 +14201,12 @@ fn iroha_shell_command_prelude() -> &'static str {
 
 fn http_service_build_and_sync_sh(bundle_name: &str) -> String {
     let prelude = iroha_shell_command_prelude();
-    format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-{prelude}
-
-(
-  cd "$SCRIPT_DIR/http-service"
-  ./build.sh
-)
-
-"${{IROHA_CMD[@]}}" soracloud service sync-manifests \
-  --container "$SCRIPT_DIR/container_manifest.json" \
-  --service "$SCRIPT_DIR/service_manifest.json" \
-  --bundle-file "$SCRIPT_DIR/http-service/build/{bundle_name}"
-"#,
-        prelude = prelude,
+    render_soracloud_template(
+        include_str!("soracloud/templates/http_service_build_and_sync_sh.sh"),
+        &[
+            ("__SORACLOUD_TEMPLATE_BUNDLE_NAME_DISPLAY__", bundle_name),
+            ("__SORACLOUD_TEMPLATE_PRELUDE_DISPLAY__", prelude),
+        ],
     )
 }
 
@@ -16813,584 +14235,89 @@ fn http_service_upgrade_sh() -> String {
 }
 
 fn http_service_server_mjs(service_name: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env node
-import http from "node:http";
-import fs from "node:fs";
-import path from "node:path";
-
-const SERVICE_NAME = {service_name:?};
-const PORT = Number.parseInt(process.env.PORT ?? process.env.SORACLOUD_HTTP_PORT ?? "8787", 10);
-const APP_DATA_DIR = process.env.SORACLOUD_LEASE_VOLUME_APP_DATA_DIR ?? path.join(process.cwd(), "tmp", "app-data");
-
-fs.mkdirSync(APP_DATA_DIR, {{ recursive: true }});
-
-function sendJson(res, status, payload) {{
-  const body = JSON.stringify(payload, null, 2);
-  res.writeHead(status, {{
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body)
-  }});
-  res.end(body);
-}}
-
-function readJsonBody(req) {{
-  return new Promise((resolve, reject) => {{
-    let raw = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {{
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {{
-        reject(new Error("request body exceeds 1 MiB"));
-      }}
-    }});
-    req.on("end", () => {{
-      if (raw.trim().length === 0) {{
-        resolve({{}});
-        return;
-      }}
-      try {{
-        resolve(JSON.parse(raw));
-      }} catch (error) {{
-        reject(error);
-      }}
-    }});
-    req.on("error", reject);
-  }});
-}}
-
-function writeJsonFile(file, payload) {{
-  fs.writeFileSync(file, JSON.stringify(payload, null, 2));
-}}
-
-function readJsonFile(file) {{
-  if (!fs.existsSync(file)) {{
-    return null;
-  }}
-  return JSON.parse(fs.readFileSync(file, "utf8"));
-}}
-
-function writeLastEcho(payload) {{
-  writeJsonFile(path.join(APP_DATA_DIR, "last-echo.json"), payload);
-}}
-
-const server = http.createServer(async (req, res) => {{
-  const url = new URL(req.url ?? "/", `http://${{req.headers.host ?? "127.0.0.1"}}`);
-  const pathname = url.pathname;
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {{
-    sendJson(res, 200, {{
-      service: SERVICE_NAME,
-      runtime: "Inrou",
-      routes: ["/health", "/echo"],
-      lease_volumes: {{
-        app_data: APP_DATA_DIR
-      }}
-    }});
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/echo") {{
-    try {{
-      const body = await readJsonBody(req);
-      const payload = {{
-        service: SERVICE_NAME,
-        received_at: new Date().toISOString(),
-        body
-      }};
-      writeLastEcho(payload);
-      sendJson(res, 200, payload);
-    }} catch (error) {{
-      sendJson(res, 400, {{ error: error?.message ?? String(error) }});
-    }}
-    return;
-  }}
-
-  sendJson(res, 404, {{ error: "not found", path: pathname }});
-}});
-
-server.listen(PORT, "0.0.0.0", () => {{
-  console.log(`${{SERVICE_NAME}} listening on ${{PORT}}`);
-}});
-"#
+    let service_name_template_debug = format!("{service_name:?}");
+    render_soracloud_template(
+        include_str!("soracloud/templates/http_service_server_mjs.mjs"),
+        &[(
+            "__SORACLOUD_TEMPLATE_SERVICE_NAME_DEBUG__",
+            service_name_template_debug.as_str(),
+        )],
     )
 }
 
 fn split_app_live_server_mjs(service_name: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env node
-import http from "node:http";
-import fs from "node:fs";
-import path from "node:path";
-import {{ randomUUID }} from "node:crypto";
-
-const SERVICE_NAME = {service_name:?};
-const PORT = Number.parseInt(process.env.PORT ?? process.env.SORACLOUD_HTTP_PORT ?? "8787", 10);
-const SHARED_CACHE_DIR = process.env.SORACLOUD_LEASE_VOLUME_SHARED_CACHE_DIR ?? path.join(process.cwd(), "tmp", "shared-cache");
-const SEARCH_SESSIONS_DIR = process.env.SORACLOUD_LEASE_VOLUME_SEARCH_SESSIONS_DIR ?? path.join(process.cwd(), "tmp", "search-sessions");
-const COLLECTOR_STATE_DIR = process.env.SORACLOUD_LEASE_VOLUME_COLLECTOR_STATE_DIR ?? path.join(process.cwd(), "tmp", "collector-state");
-const RUNTIME_CACHE_DIR = process.env.SORACLOUD_LEASE_VOLUME_RUNTIME_CACHE_DIR ?? path.join(process.cwd(), "tmp", "runtime-cache");
-
-for (const dir of [SHARED_CACHE_DIR, SEARCH_SESSIONS_DIR, COLLECTOR_STATE_DIR, RUNTIME_CACHE_DIR]) {{
-  fs.mkdirSync(dir, {{ recursive: true }});
-}}
-
-function sendJson(res, status, payload) {{
-  const body = JSON.stringify(payload, null, 2);
-  res.writeHead(status, {{
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body)
-  }});
-  res.end(body);
-}}
-
-function readJsonBody(req) {{
-  return new Promise((resolve, reject) => {{
-    let raw = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {{
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {{
-        reject(new Error("request body exceeds 1 MiB"));
-      }}
-    }});
-    req.on("end", () => {{
-      if (raw.trim().length === 0) {{
-        resolve({{}});
-        return;
-      }}
-      try {{
-        resolve(JSON.parse(raw));
-      }} catch (error) {{
-        reject(error);
-      }}
-    }});
-    req.on("error", reject);
-  }});
-}}
-
-function writeJsonFile(file, payload) {{
-  fs.writeFileSync(file, JSON.stringify(payload, null, 2));
-}}
-
-function readJsonFile(file) {{
-  if (!fs.existsSync(file)) {{
-    return null;
-  }}
-  return JSON.parse(fs.readFileSync(file, "utf8"));
-}}
-
-function writeSession(sessionId, payload) {{
-  writeJsonFile(path.join(SEARCH_SESSIONS_DIR, `${{sessionId}}.json`), payload);
-}}
-
-function readSession(sessionId) {{
-  return readJsonFile(path.join(SEARCH_SESSIONS_DIR, `${{sessionId}}.json`));
-}}
-
-function cacheSearch(sessionId, payload) {{
-  writeJsonFile(path.join(SHARED_CACHE_DIR, `${{sessionId}}.json`), payload);
-}}
-
-function appendCollectorCheckpoint(sessionId, payload) {{
-  const file = path.join(COLLECTOR_STATE_DIR, `${{sessionId}}.log`);
-  fs.appendFileSync(file, `${{new Date().toISOString()}} ${{JSON.stringify(payload)}}\n`);
-}}
-
-function writeRuntimeSnapshot(sessionId, payload) {{
-  writeJsonFile(path.join(RUNTIME_CACHE_DIR, `${{sessionId}}.json`), payload);
-}}
-
-function trustedStringField(field, value) {{
-  if (typeof value === "string" && value.trim().length > 0) {{
-    return {{
-      value: value.trim(),
-      status: "trusted_request",
-      provenance: [{{ source: "request", field }}]
-    }};
-  }}
-  return {{ value: null, status: "unknown", provenance: [] }};
-}}
-
-function trustedNumberField(field, value) {{
-  if (typeof value === "number" && Number.isFinite(value)) {{
-    return {{
-      value,
-      status: "trusted_request",
-      provenance: [{{ source: "request", field }}]
-    }};
-  }}
-  return {{ value: null, status: "unknown", provenance: [] }};
-}}
-
-function buildSearchRecord(sessionId, request) {{
-  const now = new Date().toISOString();
-  return {{
-    id: sessionId,
-    service: SERVICE_NAME,
-    status: "complete",
-    mode: "starter_scaffold",
-    generated_at: now,
-    source: "hosted_http",
-    query: {{
-      origin: trustedStringField("origin", request.origin),
-      destination: trustedStringField("destination", request.destination),
-      departure_date: trustedStringField("departure_date", request.departure_date),
-      return_date: trustedStringField("return_date", request.return_date),
-      cabin: trustedStringField("cabin", request.cabin),
-      passengers: trustedNumberField("passengers", request.passengers)
-    }},
-    itineraries: [],
-    unresolved_fields: ["aircraft", "luxury_labels", "collector_results"],
-    collector_status: {{
-      status: "not_configured",
-      detail: "starter scaffold does not ship production collectors"
-    }},
-    provenance: [
-      {{ source: "request", detail: "caller supplied query fields" }},
-      {{ source: "starter_scaffold", detail: "no trusted upstream search sources configured" }}
-    ]
-  }};
-}}
-
-function buildSearchEvents(sessionId, record) {{
-  return [
-    {{
-      event: "queued",
-      data: {{
-        search_id: sessionId,
-        status: "accepted",
-        source: "starter_scaffold"
-      }}
-    }},
-    {{
-      event: "snapshot",
-      data: record
-    }},
-    {{
-      event: "done",
-      data: {{
-        search_id: sessionId,
-        status: record.status
-      }}
-    }}
-  ];
-}}
-
-const server = http.createServer(async (req, res) => {{
-  const url = new URL(req.url ?? "/", `http://${{req.headers.host ?? "127.0.0.1"}}`);
-  const pathname = url.pathname;
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {{
-    sendJson(res, 200, {{
-      service: SERVICE_NAME,
-      runtime: "Inrou",
-      lease_volumes: {{
-        shared_cache: SHARED_CACHE_DIR,
-        search_sessions: SEARCH_SESSIONS_DIR,
-        collector_state: COLLECTOR_STATE_DIR,
-        runtime_cache: RUNTIME_CACHE_DIR
-      }}
-    }});
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/airports/search") {{
-    sendJson(res, 200, {{
-      query: url.searchParams.get("q") ?? "",
-      airports: [],
-      status: "not_configured",
-      provenance: []
-    }});
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/filters/metadata") {{
-    sendJson(res, 200, {{
-      filters: {{}},
-      status: "not_configured",
-      provenance: []
-    }});
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/luxury/catalog") {{
-    sendJson(res, 200, {{
-      items: [],
-      status: "not_configured",
-      provenance: []
-    }});
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/links/resolve") {{
-    try {{
-      const body = await readJsonBody(req);
-      sendJson(res, 200, {{
-        links: [],
-        input: body,
-        status: "not_configured",
-        provenance: []
-      }});
-    }} catch (error) {{
-      sendJson(res, 400, {{ error: error?.message ?? String(error) }});
-    }}
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/search") {{
-    try {{
-      const body = await readJsonBody(req);
-      const sessionId = randomUUID();
-      const result = buildSearchRecord(sessionId, body);
-      const events = buildSearchEvents(sessionId, result);
-      const session = {{ request: body, result, events }};
-      writeSession(sessionId, session);
-      cacheSearch(sessionId, result);
-      writeRuntimeSnapshot(sessionId, {{
-        search_id: sessionId,
-        status: result.status,
-        updated_at: result.generated_at
-      }});
-      appendCollectorCheckpoint(sessionId, {{ stage: "queued", request: body }});
-      appendCollectorCheckpoint(sessionId, {{ stage: "complete", result }});
-      sendJson(res, 202, {{
-        search_id: sessionId,
-        status: "accepted",
-        result
-      }});
-    }} catch (error) {{
-      sendJson(res, 400, {{ error: error?.message ?? String(error) }});
-    }}
-    return;
-  }}
-
-  const eventMatch = pathname.match(/^\/search\/([^/]+)\/events$/);
-  if ((req.method === "GET" || req.method === "HEAD") && eventMatch) {{
-    const session = readSession(eventMatch[1]);
-    if (!session) {{
-      sendJson(res, 404, {{ error: "search session not found" }});
-      return;
-    }}
-    res.writeHead(200, {{
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache, no-transform",
-      connection: "keep-alive"
-    }});
-    for (const event of session.events ?? []) {{
-      res.write(`event: ${{event.event}}\n`);
-      res.write(`data: ${{JSON.stringify(event.data)}}\n\n`);
-    }}
-    res.end();
-    return;
-  }}
-
-  sendJson(res, 404, {{ error: "not found", path: pathname }});
-}});
-
-server.listen(PORT, "0.0.0.0", () => {{
-  const address = server.address();
-  const boundPort = typeof address === "object" && address ? address.port : PORT;
-  console.log(`${{SERVICE_NAME}} listening on ${{boundPort}}`);
-}});
-"#
+    let service_name_template_debug = format!("{service_name:?}");
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_live_server_mjs.mjs"),
+        &[(
+            "__SORACLOUD_TEMPLATE_SERVICE_NAME_DEBUG__",
+            service_name_template_debug.as_str(),
+        )],
     )
 }
 
 fn http_service_readme(service_name: &str, package_name: &str) -> String {
-    format!(
-        r#"# {service_name} HTTP Service Template
+    render_soracloud_template(
+        include_str!("soracloud/templates/http_service_readme.md"),
+        &[
+            ("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name),
+            ("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name),
+        ],
+    )
+}
 
-This template is generated by:
+fn split_app_frontend_package_json(package_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_frontend_package_json.json"),
+        &[("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name)],
+    )
+}
 
-```bash
-iroha soracloud service init --template http-service --service-name {service_name}
-```
+fn split_app_frontend_app_vue(app_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_frontend_app_vue.vue"),
+        &[("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name)],
+    )
+}
 
-It targets the Soracloud hosted HTTP plane directly:
+fn split_app_vault_dev_server_mjs(app_name: &str) -> String {
+    let app_name_template_debug = format!("{app_name:?}");
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_vault_dev_server_mjs.mjs"),
+        &[(
+            "__SORACLOUD_TEMPLATE_APP_NAME_DEBUG__",
+            app_name_template_debug.as_str(),
+        )],
+    )
+}
 
-- `execution_plane = HttpService`
-- `runtime = Inrou`
-- public route prefix `/api/v1`
-- starter routes `/health` and `/echo`
-- lease-backed storage exposed via `SORACLOUD_LEASE_VOLUME_*_DIR` and
-  `SORACLOUD_LEASE_VOLUME_*_MOUNT_PATH`
-- root scripts:
-  - `./dev.sh`
-  - `./build-and-sync.sh`
-  - `./doctor.sh`
-  - `./release.sh`
-  - `./deploy.sh`
-  - `./upgrade.sh`
+fn split_app_vault_contract_ko(app_name: &str) -> String {
+    let seiyaku_name = format!("{}_vault_api", normalized_contract_identifier(app_name));
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_vault_contract_ko.ko"),
+        &[(
+            "__SORACLOUD_TEMPLATE_SEIYAKU_NAME_DISPLAY__",
+            seiyaku_name.as_str(),
+        )],
+    )
+}
 
-## Local dev
+fn split_app_live_readme(app_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_live_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name)],
+    )
+}
 
-```bash
-iroha soracloud service plan --container ./container_manifest.json --service ./service_manifest.json
-./dev.sh
-iroha soracloud service dev --container ./container_manifest.json --service ./service_manifest.json --dry-run
-iroha soracloud service dev --container ./container_manifest.json --service ./service_manifest.json
-```
-
-The starter server falls back to local `tmp/` lease directories when
-`SORACLOUD_LEASE_VOLUME_*` env vars are not set, so it can be run directly
-without a live control plane.
-
-The `iroha soracloud service dev`, `build`, `deploy`, and `upgrade` wrappers return the same route, handler-count, replica, and
-workspace-script projection that `iroha soracloud service plan` prints.
-
-## Local build
-
-```bash
-cd http-service
-./build.sh
-```
-
-The build emits `build/http-service.tgz`, a deterministic canonical gzip/USTAR
-bundle containing only `app/server.mjs` with mode 0755. Guest images under
-`http-service/inrou/` are not copied into this bundle; `app release` publishes
-them as immutable SoraFS artifacts and records the artifact refs in the Inrou
-manifest submitted to the control plane.
-
-Before deploy, replace the placeholder `ssh_authorized_keys` entry in
-`container_manifest.json` and stage dual-ISA guest assets at:
-
-- `http-service/inrou/x86_64/vmlinux`
-- `http-service/inrou/x86_64/rootfs.ext4`
-- `http-service/inrou/aarch64/vmlinux`
-- `http-service/inrou/aarch64/rootfs.ext4`
-
-Optional initrd images live at:
-
-- `http-service/inrou/x86_64/initrd.img`
-- `http-service/inrou/aarch64/initrd.img`
-
-## Build + sync manifests
-
-```bash
-iroha soracloud service plan --container ./container_manifest.json --service ./service_manifest.json
-./build-and-sync.sh
-iroha soracloud service build --container ./container_manifest.json --service ./service_manifest.json --dry-run
-iroha soracloud service build --container ./container_manifest.json --service ./service_manifest.json
-```
-
-The root scripts resolve `IROHA_BIN`, then `iroha` from `PATH`, then explicit source checkout settings (`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`), so hosted-service
-workspaces can target a local `iroha_cli` checkout without requiring a
-globally installed source wrapper. If you are driving the fallback through
-`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`, set `IROHA_CARGO_HOME` and `IROHA_CARGO_TARGET_DIR` to
-keep Cargo package and artifact state isolated from other local builds.
-
-## Doctor the service workspace
-
-```bash
-./doctor.sh
-```
-
-`doctor.sh` rebuilds the hosted service bundle, refreshes the manifest hashes,
-and then runs `iroha soracloud service plan` against the adjacent
-`container_manifest.json` and `service_manifest.json`.
-
-## Lease volume contract
-
-The generated service expects these runtime environment variables:
-
-- `SORACLOUD_LEASE_VOLUME_APP_DATA_DIR`
-- `SORACLOUD_LEASE_VOLUME_APP_DATA_MOUNT_PATH`
-
-The generic runtime contract is `SORACLOUD_LEASE_VOLUME_<NAME>_DIR` and
-`SORACLOUD_LEASE_VOLUME_<NAME>_MOUNT_PATH`, where `<NAME>` is the uppercased
-volume name with punctuation normalized to underscores.
-
-The manifest also declares a `PersistentRootLeaseVolume` mounted at `/` so the
-Inrou guest keeps its mutable root disk on lease-backed storage.
-
-## Deploy
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./release.sh
-TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-iroha soracloud service deploy --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud service deploy --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service deploy --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-`release.sh` runs `doctor.sh` first and then submits the deploy mutation using
-the same manifest pair.
-
-The direct `iroha soracloud service deploy` and `upgrade` commands also keep the
-same local route and workspace-script projection in their output while
-returning the live mutation response.
-
-## Upgrade
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-iroha soracloud service upgrade --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud service upgrade --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service upgrade --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-## Status
-
-```bash
-iroha soracloud service status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-When `status` is driven from `--container` plus `--service`, the output also
-keeps the same local route and workspace-script projection that `plan`
-prints alongside the live Torii payload.
-
-## Service control-plane commands
-
-```bash
-iroha soracloud service config-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service secret-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service rollback --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service rollout --container ./container_manifest.json --service ./service_manifest.json --rollout-handle <handle> --governance-tx-hash <hash> --torii-url http://127.0.0.1:8080
-```
-
-Other service-bound Soracloud commands, including `hf deploy`,
-`hf status`, `hf lease-renew`, `hf lease-leave`, `training-job-*`,
-`model artifact-*`, `model weight-*`,
-`model upload-encryption-recipient`, `model upload-register`, and
-`model upload-status`, also accept the same `--container` plus
-`--service` manifest pair instead of a manual `--service-name` where a
-service name applies. The manifest-pair forms of those commands, plus
-`config-*`, `secret-*`, `rollback`, and `rollout`, also attach the same
-`service_plan` projection that `plan` reports.
-
-The generated service name will resolve under `https://{package_name}.sora/api/v1`.
-"#
+fn split_app_vault_readme(app_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_vault_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name)],
     )
 }
 
 fn http_service_inrou_assets_readme() -> String {
     include_str!("soracloud/templates/v1/http_service_inrou_assets_readme.md").to_owned()
-}
-
-fn split_app_frontend_package_json(package_name: &str) -> String {
-    format!(
-        r#"{{
-  "name": "{package_name}-frontend",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": {{
-    "dev": "vite",
-    "build": "node ./scripts/validate-production-env.mjs && vite build",
-    "preview": "vite preview"
-  }},
-  "dependencies": {{
-    "vue": "^3.5.13"
-  }},
-  "devDependencies": {{
-    "@vitejs/plugin-vue": "^5.2.1",
-    "typescript": "^5.8.2",
-    "vite": "^6.2.0"
-  }}
-}}
-"#
-    )
 }
 
 fn split_app_frontend_validate_production_env_mjs() -> &'static str {
@@ -17399,248 +14326,6 @@ fn split_app_frontend_validate_production_env_mjs() -> &'static str {
 
 fn split_app_frontend_vite_config() -> &'static str {
     include_str!("soracloud/templates/v1/split_app_frontend_vite.config.ts")
-}
-
-fn split_app_frontend_app_vue(app_name: &str) -> String {
-    format!(
-        r#"<script setup lang="ts">
-import {{ onMounted, ref }} from "vue";
-
-const apiBase = import.meta.env.VITE_PUBLIC_API_BASE ?? "/api";
-const dataMode = import.meta.env.VITE_DATA_MODE ?? "local";
-const me = ref("loading");
-const searchStatus = ref("idle");
-const lastSearch = ref<any>(null);
-const preferences = ref({{ home_airport: "", cabin_preference: "" }});
-const searchForm = ref({{ origin: "", destination: "", cabin: "" }});
-
-function withApiBase(path: string) {{
-  return `${{apiBase}}${{path}}`;
-}}
-
-function compactRecord(input: Record<string, unknown>) {{
-  return Object.fromEntries(
-    Object.entries(input).filter(([, value]) => {{
-      if (typeof value === "string") {{
-        return value.trim().length > 0;
-      }}
-      return value !== null && value !== undefined;
-    }})
-  );
-}}
-
-async function requestJson(path: string, init?: RequestInit) {{
-  const response = await fetch(withApiBase(path), {{
-    ...init,
-    headers: {{
-      "content-type": "application/json",
-      ...(init?.headers ?? {{}})
-    }}
-  }});
-  if (!response.ok) {{
-    throw new Error(`${{path}} returned ${{response.status}}`);
-  }}
-  return response.json();
-}}
-
-async function refreshMe() {{
-  try {{
-    const payload = await requestJson("/auth/me");
-    me.value = JSON.stringify(payload, null, 2);
-  }} catch (error: any) {{
-    me.value = error?.message ?? String(error);
-  }}
-}}
-
-async function runSearch() {{
-  searchStatus.value = "requesting";
-  lastSearch.value = null;
-  try {{
-    const payload = await requestJson("/v1/search", {{
-      method: "POST",
-      body: JSON.stringify(compactRecord(searchForm.value))
-    }});
-    searchStatus.value = payload.status ?? "accepted";
-    lastSearch.value = payload;
-  }} catch (error: any) {{
-    searchStatus.value = error?.message ?? String(error);
-  }}
-}}
-
-async function savePreferences() {{
-  await requestJson("/v1/user/preferences", {{
-    method: "PUT",
-    body: JSON.stringify({{ preferences: compactRecord(preferences.value) }})
-  }});
-  await refreshMe();
-}}
-
-onMounted(async () => {{
-  await refreshMe();
-}});
-</script>
-
-<template>
-  <main class="app-shell">
-    <section class="hero">
-      <p class="eyebrow">Soracloud Split App</p>
-      <h1>{app_name}</h1>
-      <p class="lede">
-        Static frontend on SoraFS, a hosted live API on Inrou, and a deterministic
-        wallet vault on IVM, all sharing the same `/api` surface.
-      </p>
-      <p class="eyebrow">Build mode: {{{{ dataMode }}}} | API base: {{{{ apiBase }}}}</p>
-      <div class="actions">
-        <button @click="runSearch">Run Live Search</button>
-        <button class="secondary" @click="savePreferences">Save Preferences</button>
-      </div>
-    </section>
-
-    <section class="panel-grid">
-      <article class="panel">
-        <h2>Vault</h2>
-        <label>
-          Home airport
-          <input v-model="preferences.home_airport" placeholder="e.g. BNE" />
-        </label>
-        <label>
-          Cabin
-          <select v-model="preferences.cabin_preference">
-            <option value="">Unknown</option>
-            <option value="business">Business</option>
-            <option value="first">First</option>
-            <option value="premium-economy">Premium Economy</option>
-          </select>
-        </label>
-      </article>
-
-      <article class="panel">
-        <h2>Live Search</h2>
-        <label>
-          Origin
-          <input v-model="searchForm.origin" placeholder="e.g. BNE" />
-        </label>
-        <label>
-          Destination
-          <input v-model="searchForm.destination" placeholder="e.g. HND" />
-        </label>
-        <label>
-          Requested cabin
-          <select v-model="searchForm.cabin">
-            <option value="">Unknown</option>
-            <option value="business">Business</option>
-            <option value="first">First</option>
-            <option value="premium-economy">Premium Economy</option>
-          </select>
-        </label>
-        <p>Status: <strong>{{ searchStatus }}</strong></p>
-        <pre>{{ lastSearch ? JSON.stringify(lastSearch, null, 2) : "No search submitted yet." }}</pre>
-      </article>
-    </section>
-
-    <section class="panel">
-      <h2>Auth / Me</h2>
-      <pre>{{ me }}</pre>
-    </section>
-  </main>
-</template>
-
-<style scoped>
-:global(body) {{
-  margin: 0;
-  background: radial-gradient(circle at top, #1f3d52 0%, #0b1720 55%, #05080a 100%);
-  color: #f5f3ec;
-  font-family: "Iowan Old Style", "Palatino Linotype", serif;
-}}
-
-.app-shell {{
-  min-height: 100vh;
-  padding: 3rem 1.5rem 4rem;
-  max-width: 1100px;
-  margin: 0 auto;
-}}
-
-.hero {{
-  padding: 2rem 0 3rem;
-}}
-
-.eyebrow {{
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: #b7d7e8;
-  font-size: 0.8rem;
-}}
-
-h1 {{
-  margin: 0.25rem 0 1rem;
-  font-size: clamp(2.5rem, 8vw, 5rem);
-}}
-
-.lede {{
-  max-width: 48rem;
-  color: #d7e6ef;
-  line-height: 1.6;
-}}
-
-.actions {{
-  display: flex;
-  gap: 1rem;
-  margin-top: 1.5rem;
-  flex-wrap: wrap;
-}}
-
-button {{
-  border: 0;
-  background: #e6b05c;
-  color: #091018;
-  padding: 0.85rem 1.25rem;
-  font: inherit;
-  cursor: pointer;
-}}
-
-button.secondary {{
-  background: rgba(255, 255, 255, 0.12);
-  color: #f5f3ec;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-}}
-
-.panel-grid {{
-  display: grid;
-  gap: 1rem;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-}}
-
-.panel {{
-  background: rgba(5, 12, 18, 0.74);
-  border: 1px solid rgba(183, 215, 232, 0.18);
-  padding: 1.25rem;
-  backdrop-filter: blur(20px);
-}}
-
-label {{
-  display: grid;
-  gap: 0.4rem;
-  margin-bottom: 1rem;
-}}
-
-input,
-select {{
-  padding: 0.7rem 0.85rem;
-  font: inherit;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(255, 255, 255, 0.08);
-  color: inherit;
-}}
-
-pre {{
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: #b7d7e8;
-}}
-</style>
-"#
-    )
 }
 
 fn split_app_vault_build_sh() -> String {
@@ -17655,389 +14340,20 @@ fn split_app_vault_verify_build_sh() -> String {
     include_str!("soracloud/templates/v1/split_app_vault_verify_build.sh").to_owned()
 }
 
-fn split_app_vault_dev_server_mjs(app_name: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env node
-import http from "node:http";
-import fs from "node:fs";
-import path from "node:path";
-import {{ randomUUID }} from "node:crypto";
-
-const SERVICE_NAME = {app_name:?} + " vault dev";
-const PORT = Number.parseInt(process.env.PORT ?? process.env.SORACLOUD_HTTP_PORT ?? "8788", 10);
-const STATE_FILE = process.env.SORACLOUD_VAULT_DEV_STATE_FILE
-  ?? path.join(process.cwd(), "tmp", "vault-dev-state.json");
-const DEV_WALLET = process.env.SORACLOUD_VAULT_DEV_WALLET ?? "dev-wallet";
-
-fs.mkdirSync(path.dirname(STATE_FILE), {{ recursive: true }});
-
-function loadState() {{
-  if (!fs.existsSync(STATE_FILE)) {{
-    return {{
-      authenticated: true,
-      wallet: DEV_WALLET,
-      preferences: {{}},
-      saved_searches: [],
-      challenges: {{}}
-    }};
-  }}
-  const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  return {{
-    authenticated: parsed.authenticated ?? true,
-    wallet: parsed.wallet ?? DEV_WALLET,
-    preferences: typeof parsed.preferences === "object" && parsed.preferences ? parsed.preferences : {{}},
-    saved_searches: Array.isArray(parsed.saved_searches) ? parsed.saved_searches : [],
-    challenges: typeof parsed.challenges === "object" && parsed.challenges ? parsed.challenges : {{}}
-  }};
-}}
-
-function saveState(state) {{
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-}}
-
-function sendJson(res, status, payload) {{
-  const body = JSON.stringify(payload, null, 2);
-  res.writeHead(status, {{
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body)
-  }});
-  res.end(body);
-}}
-
-function readJsonBody(req) {{
-  return new Promise((resolve, reject) => {{
-    let raw = "";
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {{
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {{
-        reject(new Error("request body exceeds 1 MiB"));
-      }}
-    }});
-    req.on("end", () => {{
-      if (raw.trim().length === 0) {{
-        resolve({{}});
-        return;
-      }}
-      try {{
-        resolve(JSON.parse(raw));
-      }} catch (error) {{
-        reject(error);
-      }}
-    }});
-    req.on("error", reject);
-  }});
-}}
-
-function authEnvelope(state) {{
-  return {{
-    authenticated: state.authenticated,
-    wallet: state.wallet,
-    preferences: state.preferences,
-    saved_search_count: state.saved_searches.length,
-    mode: "local_dev_shim"
-  }};
-}}
-
-const server = http.createServer(async (req, res) => {{
-  const url = new URL(req.url ?? "/", `http://${{req.headers.host ?? "127.0.0.1"}}`);
-  const pathname = url.pathname;
-  const state = loadState();
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {{
-    sendJson(res, 200, {{
-      service: SERVICE_NAME,
-      runtime: "local_dev_shim",
-      state_file: STATE_FILE,
-      wallet: state.wallet
-    }});
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/auth/challenge") {{
-    const challengeId = randomUUID();
-    const challenge = {{
-      challenge_id: challengeId,
-      wallet: state.wallet,
-      issued_at: new Date().toISOString(),
-      mode: "local_dev_shim"
-    }};
-    state.challenges[challengeId] = challenge;
-    saveState(state);
-    sendJson(res, 200, challenge);
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/auth/login") {{
-    state.authenticated = true;
-    saveState(state);
-    sendJson(res, 200, authEnvelope(state));
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/auth/logout") {{
-    state.authenticated = false;
-    saveState(state);
-    sendJson(res, 200, authEnvelope(state));
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/auth/me") {{
-    sendJson(res, 200, authEnvelope(state));
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/v1/user/preferences") {{
-    sendJson(res, 200, {{
-      wallet: state.wallet,
-      preferences: state.preferences
-    }});
-    return;
-  }}
-
-  if (req.method === "PUT" && pathname === "/v1/user/preferences") {{
-    try {{
-      const body = await readJsonBody(req);
-      state.preferences = typeof body.preferences === "object" && body.preferences
-        ? body.preferences
-        : {{}};
-      state.authenticated = true;
-      saveState(state);
-      sendJson(res, 200, {{
-        accepted: true,
-        wallet: state.wallet,
-        preferences: state.preferences
-      }});
-    }} catch (error) {{
-      sendJson(res, 400, {{ error: error?.message ?? String(error) }});
-    }}
-    return;
-  }}
-
-  if ((req.method === "GET" || req.method === "HEAD") && pathname === "/v1/user/saved-searches") {{
-    sendJson(res, 200, {{
-      wallet: state.wallet,
-      saved_searches: state.saved_searches
-    }});
-    return;
-  }}
-
-  if (req.method === "POST" && pathname === "/v1/user/saved-searches") {{
-    try {{
-      const body = await readJsonBody(req);
-      const entry = {{
-        id: randomUUID(),
-        created_at: new Date().toISOString(),
-        query: body.query ?? body
-      }};
-      state.saved_searches = [...state.saved_searches, entry];
-      state.authenticated = true;
-      saveState(state);
-      sendJson(res, 200, {{
-        accepted: true,
-        saved_search: entry,
-        saved_searches: state.saved_searches
-      }});
-    }} catch (error) {{
-      sendJson(res, 400, {{ error: error?.message ?? String(error) }});
-    }}
-    return;
-  }}
-
-  sendJson(res, 404, {{ error: "not found", path: pathname }});
-}});
-
-server.listen(PORT, "0.0.0.0", () => {{
-  console.log(`${{SERVICE_NAME}} listening on ${{PORT}}`);
-}});
-"#
+fn single_api_app_readme(app_name: &str, package_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/single_api_app_readme.md"),
+        &[
+            ("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name),
+            ("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name),
+        ],
     )
 }
 
-fn split_app_vault_contract_ko(app_name: &str) -> String {
-    let seiyaku_name = format!("{}_vault_api", normalized_contract_identifier(app_name));
-    format!(
-        r#"seiyaku {seiyaku_name} {{
-  view fn serve_auth_me(bytes _request_body, Json _request_meta, int observed_height) -> Json {{
-    return json {{
-      authenticated: false,
-      observed_height: observed_height,
-      wallet: Json::parse("null")
-    }};
-  }}
-
-  view fn serve_user_preferences(bytes _request_body, Json _request_meta, int observed_height) -> Json {{
-    return json {{
-      observed_height: observed_height,
-      preferences: json {{}}
-    }};
-  }}
-
-  view fn serve_saved_searches(bytes _request_body, Json _request_meta, int observed_height) -> Json {{
-    return json {{
-      observed_height: observed_height,
-      saved_searches: json []
-    }};
-  }}
-
-  view fn issue_auth_challenge(bytes _request_body, int execution_sequence, int observed_height) -> Json {{
-    return json {{
-      accepted: true,
-      challenge_id: execution_sequence,
-      observed_height: observed_height
-    }};
-  }}
-
-  view fn complete_auth_login(bytes _request_body, int execution_sequence, int observed_height) -> Json {{
-    return json {{
-      accepted: true,
-      action: "login",
-      observed_height: observed_height,
-      sequence: execution_sequence
-    }};
-  }}
-
-  view fn close_auth_session(bytes _request_body, int execution_sequence, int observed_height) -> Json {{
-    return json {{
-      accepted: true,
-      action: "logout",
-      observed_height: observed_height,
-      sequence: execution_sequence
-    }};
-  }}
-
-  view fn store_user_preferences(bytes _request_body, int execution_sequence, int observed_height) -> Json {{
-    return json {{
-      accepted: true,
-      action: "store_preferences",
-      observed_height: observed_height,
-      sequence: execution_sequence
-    }};
-  }}
-
-  view fn store_saved_search(bytes _request_body, int execution_sequence, int observed_height) -> Json {{
-    return json {{
-      accepted: true,
-      action: "store_saved_search",
-      observed_height: observed_height,
-      sequence: execution_sequence
-    }};
-  }}
-}}
-"#
-    )
-}
-
-fn split_app_live_readme(app_name: &str) -> String {
-    format!(
-        r#"# {app_name} Live API
-
-This service is the hosted HTTP plane for the split app.
-
-The starter server owns:
-
-- `GET /api/v1/health`
-- `POST /api/v1/search`
-- `GET /api/v1/search/:id/events`
-- `GET /api/v1/airports/search`
-- `GET /api/v1/filters/metadata`
-- `GET /api/v1/luxury/catalog`
-- `POST /api/v1/links/resolve`
-
-Mutable live-search state is written to lease-backed directories exposed through
-`SORACLOUD_LEASE_VOLUME_*`.
-
-## Local dev
-
-```bash
-./dev.sh
-```
-
-The starter server falls back to local `tmp/` lease directories, so you can run
-the hosted live plane directly without Soracloud while wiring the frontend to
-`http://127.0.0.1:8787/api`.
-
-Build:
-
-```bash
-./build.sh
-```
-
-The build emits `build/live-api.tgz` as a deterministic canonical gzip/USTAR
-bundle containing only `app/server.mjs` with mode 0755.
-
-Stage these guest assets under `services/live/inrou/` before deploy:
-
-- `x86_64/vmlinux`
-- `x86_64/rootfs.ext4`
-- `aarch64/vmlinux`
-- `aarch64/rootfs.ext4`
-
-Optional initrd images live at `x86_64/initrd.img` and `aarch64/initrd.img`.
-
-The live container manifest references these runtime member paths:
-
-- `/inrou/x86_64/vmlinux`
-- `/inrou/x86_64/rootfs.ext4`
-- `/inrou/aarch64/vmlinux`
-- `/inrou/aarch64/rootfs.ext4`
-
-`app release` publishes the staged guest-image directory into SoraFS, records
-immutable artifact refs in the submitted Inrou manifest, and hydrates hosts
-according to the guest-image distribution policy: global by default, or
-explicit geography tags with latency fallback when geography is unknown.
-
-Replace the placeholder SSH key in `services/live/container_manifest.json`.
-
-The generated app manifest references that tarball through `bundle_file`, so:
-
-```bash
-iroha soracloud service sync-manifests --app-manifest ../../app_manifest.json
-```
-
-will refresh the live service `bundle_hash` automatically.
-"#
-    )
-}
-
-fn split_app_vault_readme(app_name: &str) -> String {
-    format!(
-        r#"# {app_name} Vault API
-
-This service is the deterministic IVM plane for wallet auth and private user
-state.
-
-## Local dev shim
-
-```bash
-./dev.sh
-```
-
-`dev.sh` starts a local HTTP shim for `/api/auth*` and `/api/v1/user*` routes so
-the split app can be exercised without a live deterministic runtime. Build and
-deploy still use the IVM bytecode emitted by `./build.sh`.
-
-## Local verification
-
-```bash
-./build.sh
-./verify-build.sh
-```
-
-`verify-build.sh` recompiles `contract/vault_api.ko` with `koto build` and
-checks that both the bytecode and emitted contract manifest match the committed
-build outputs.
-
-Build:
-
-```bash
-./build.sh
-```
-
-The build emits `build/vault-api.to`, and the generated app manifest references
-that bytecode through `bundle_file` so the app-wide `sync-manifests` command can
-refresh the admitted manifest hashes in one pass.
-"#
+fn webapp_readme(service_name: &str) -> String {
+    render_soracloud_template(
+        include_str!("soracloud/templates/webapp_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name)],
     )
 }
 
@@ -18077,210 +14393,19 @@ fn split_app_upgrade_sh() -> String {
 }
 
 fn split_app_readme(app_name: &str, package_name: &str) -> String {
-    format!(
-        r#"# {app_name} Split App Template
-
-This template provides:
-
-- `frontend/` static SPA intended for SoraFS publication
-- `services/live/` hosted HTTP live API targeting `Inrou`
-- `services/vault/` deterministic IVM vault API plus a local dev shim
-- `app_manifest.json` wiring the frontend plus both services together
-- `dev.sh` to boot the frontend plus both local API processes
-- `build-and-sync.sh` to rebuild every artifact and refresh manifest hashes
-- `doctor.sh` to rebuild every artifact and fail-close on the split-app release contract
-- `release.sh` to rebuild, validate, and then deploy-or-upgrade the full app
-- `deploy.sh` as a compatibility wrapper around `release.sh`
-- `upgrade.sh` to rebuild, resync, and submit the app-wide upgrade flow
-
-## Local dev
-
-```bash
-./dev.sh
-```
-
-This starts the frontend dev server on `http://127.0.0.1:5173`, the live API on
-`http://127.0.0.1:8787`, and the vault dev shim on `http://127.0.0.1:8788`.
-
-The generated Vite config keeps `VITE_PUBLIC_API_BASE=/api` and proxies:
-
-- `/api/v1/search*`, `/api/v1/health`, `/api/v1/airports*`,
-  `/api/v1/filters*`, `/api/v1/luxury*`, and `/api/v1/links*` to the live API
-- `/api/auth*` and `/api/v1/user*` to the vault dev shim
-
-Those local proxies strip the shared `/api` prefix before forwarding, matching
-the same hosted longest-prefix route behavior Torii applies in production.
-
-The CLI can resolve and run the same manifest-adjacent entrypoint:
-
-```bash
-iroha soracloud app dev --manifest ./app_manifest.json --dry-run
-iroha soracloud app dev --manifest ./app_manifest.json
-```
-
-Then inspect the mixed route split from the app manifest:
-
-```bash
-iroha soracloud app plan --manifest ./app_manifest.json
-```
-
-`app plan` prints the root `manifest_path`, root `hostname`, then each
-service's resolved `container_manifest_path`, `service_manifest_path`, child
-`workspace_dir`, and child service scripts, which you can feed directly into
-service-scoped Soracloud commands.
-
-## Build everything
-
-```bash
-./build-and-sync.sh
-iroha soracloud app build --manifest ./app_manifest.json --dry-run
-iroha soracloud app build --manifest ./app_manifest.json
-```
-
-The root scripts resolve `IROHA_BIN`, then `iroha` from `PATH`, then explicit source checkout settings (`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`), so split-app workspaces can
-target a local `iroha_cli` checkout without requiring a globally installed
-wrapper. If you are driving the fallback through `IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`, set
-`IROHA_CARGO_HOME` and `IROHA_CARGO_TARGET_DIR` to keep Cargo package and
-artifact state isolated from other local builds.
-
-## Doctor the release contract
-
-```bash
-./doctor.sh
-iroha soracloud app doctor --manifest ./app_manifest.json
-iroha soracloud app doctor --manifest ./app_manifest.json --dry-run
-iroha soracloud app doctor --manifest ./app_manifest.json
-```
-
-`app doctor` fail-closes on the split-plane production contract before you ship:
-CID-only frontend publication, same-origin `/api`, a hosted `Inrou` live plane,
-a deterministic `Ivm` vault plane, lease-backed live storage, vault-only
-auth/user bindings, and no cross-service route collisions.
-
-## Inspect the local split-plane plan
-
-```bash
-iroha soracloud app plan --manifest ./app_manifest.json
-```
-
-This validates every referenced service pair locally and prints the mixed-app
-route ownership, including the hosted `/api/v1/*` live plane, the
-deterministic `/api/auth*` and `/api/v1/user*` vault plane, and the expected
-CID gateway URL template for the frontend.
-
-## Publish + deploy the mixed app
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./release.sh
-TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-`doctor.sh` rebuilds the frontend and both services, verifies the vault
-bytecode, refreshes every manifest hash with `sync-manifests --app-manifest`,
-and then runs `iroha soracloud app doctor`.
-
-`release.sh` runs `doctor.sh` first and then executes
-`iroha soracloud app release` with deploy-or-upgrade semantics so one
-documented command handles the full mixed-app upsert path without manual pin
-registration or SSH-only steps. `deploy.sh` is kept as the compatibility
-wrapper for operators that already call `./deploy.sh`. The manifest-driven
-Each service entry in the app manifest carries a `bundle_file`, so the sync
-step refreshes both `container.bundle_hash` and the referenced service
-container hash before deploy.
-
-Direct `iroha soracloud app release` responses keep the root
-`manifest_path`, root `hostname`, root `workspace_dir`, root
-`workspace_scripts`, the frontend publish projection, one manifest-derived
-child service entry per app service, and the top-level mixed `routes` split
-that `app plan` reports.
-
-## Upgrade the mixed app
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-iroha soracloud app upgrade --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app upgrade --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-`upgrade.sh` runs `doctor.sh` first so the same rebuild and validation path
-applies before `iroha soracloud app upgrade`.
-
-Direct `iroha soracloud app upgrade` responses keep the same root
-manifest/hostname/workspace metadata, frontend, service, and top-level
-`routes` projection as app deploy.
-
-## Inspect deployed status
-
-```bash
-iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-`app status` keeps one entry per child service manifest and reports the child
-manifest paths, the root `manifest_path`, root `hostname`, root
-`workspace_dir`, root `workspace_scripts`, plane/runtime, route prefix, the
-top-level `routes` split, the frontend publish projection, and the matched
-Torii control-plane status when present.
-
-Service-scoped Soracloud commands still operate on the child service manifests:
-
-- use `services/live/container_manifest.json` plus
-  `services/live/service_manifest.json` for live-plane commands
-- use `services/vault/container_manifest.json` plus
-  `services/vault/service_manifest.json` for vault-plane commands
-
-When those commands are driven by `--container` plus `--service`, their
-responses also attach the same local `service_plan` projection that
-`iroha soracloud service plan` reports.
-
-The generated API origin is `https://{package_name}.sora`, and the frontend is
-served from the published `cid_gateway_url` under
-`https://{package_name}.sora/sorafs/cid/...` while both services continue to
-share `/api` on the host origin.
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_readme.md"),
+        &[
+            ("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name),
+            ("__SORACLOUD_TEMPLATE_PACKAGE_NAME_DISPLAY__", package_name),
+        ],
     )
 }
 
 fn split_app_existing_repo_readme(app_name: &str) -> String {
-    format!(
-        r#"# {app_name} Split App Existing-Repo Template
-
-This template is for app repos that already own their frontend and service
-source trees.
-
-It provides:
-
-- `app_manifest.json` wiring the static site, live service, and vault service
-- `services/live/*.json` and `services/vault/*.json` control-plane manifests
-- `build-and-sync.sh`, `doctor.sh`, `release.sh`, `deploy.sh`, and `upgrade.sh`
-- `.gitignore` entries for the expected service build outputs
-
-It intentionally does not generate starter source under `frontend/`,
-`services/live/app/`, or `services/vault/contract/`.
-
-## What you need to replace
-
-- point `app_manifest.json` at your real static-site dist directory if it is not
-  already correct
-- replace `build-and-sync.sh` with the commands that build your frontend, live
-  bundle, and vault bytecode before calling `iroha soracloud service sync-manifests`
-- add your own dev scripts if you want a one-command development entrypoint
-
-## Release flow
-
-```bash
-./doctor.sh
-TORII_URL=http://127.0.0.1:8080 ./release.sh
-TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-```
-
-The root scripts resolve `IROHA_BIN`, then `iroha` from `PATH`, then explicit source checkout settings (`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`), so the workspace can target
-a local `iroha_cli` checkout without requiring a globally installed source wrapper.
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/split_app_existing_repo_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name)],
     )
 }
 
@@ -18297,99 +14422,19 @@ fn pii_app_deletion_workflow_template() -> String {
 }
 
 fn site_readme(service_name: &str, dns_host: &str) -> String {
-    format!(
-        r#"# {service_name} Static Site Template
-
-This template is generated by:
-
-```bash
-iroha soracloud service init --template site --service-name {service_name}
-```
-
-## Local dev
-
-```bash
-npm install
-npm run dev
-```
-
-## Build and package for SoraFS
-
-```bash
-npm run build
-iroha app sorafs toolkit pack ./dist \
-  --car-out ../sorafs/site_payload.car \
-  --manifest-out ../sorafs/site_manifest.to \
-  --json-out ../sorafs/site_pack_report.json
-```
-
-## Register and bind on SoraDNS
-
-Use the pack report to recover the chunk digest and then register the pin
-alongside the public alias binding.
-
-```bash
-export CHUNK_DIGEST=$(jq -r '.chunk_digest_sha3_256' ../sorafs/site_pack_report.json)
-iroha app sorafs pin register \
-  --manifest ../sorafs/site_manifest.to \
-  --chunk-digest "$CHUNK_DIGEST" \
-  --alias-namespace soradns \
-  --alias-name {dns_host} \
-  --alias-proof ../sorafs/{service_name}_alias_proof.bin
-```
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/site_readme.md"),
+        &[
+            ("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name),
+            ("__SORACLOUD_TEMPLATE_DNS_HOST_DISPLAY__", dns_host),
+        ],
     )
 }
 
 fn single_api_api_readme(app_name: &str) -> String {
-    format!(
-        r#"# {app_name} API Service
-
-This deterministic IVM service owns the root-bound app API.
-
-The starter contract exposes:
-
-- `GET /api/healthz`
-
-## Local dev shim
-
-```bash
-./dev.sh
-```
-
-`dev.sh` starts a local HTTP shim for `/api/healthz` so the root-bound frontend
-can be exercised without a live deterministic runtime. Build and deploy still
-use the IVM bytecode emitted by `./build.sh`.
-
-## Build
-
-```bash
-./build.sh
-```
-
-The build emits `build/api-service.to` plus
-`build/api-service.contract_manifest.json`.
-
-## Offline verification
-
-```bash
-./verify-build.sh
-```
-
-`verify-build.sh` recompiles `contract/api_service.ko` with `koto build` and
-checks that both the bytecode and emitted contract manifest still match the
-committed build outputs.
-
-The generated app manifest already
-points at that bytecode through `bundle_file`, so:
-
-```bash
-iroha soracloud service sync-manifests --app-manifest ../../app_manifest.json
-```
-
-refreshes the container bundle hash and the service container manifest hash in
-one pass before deploy.
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/single_api_api_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_APP_NAME_DISPLAY__", app_name)],
     )
 }
 
@@ -18425,325 +14470,17 @@ fn single_api_upgrade_sh() -> String {
         .replace("{prelude}", prelude)
 }
 
-fn single_api_app_readme(app_name: &str, package_name: &str) -> String {
-    format!(
-        r#"# {app_name} Single-API App Template
-
-This template provides:
-
-- `web/` root-bound Vue frontend intended for publication on the app hostname
-- `services/api/` deterministic IVM API bundle plus a local dev shim
-- `app_manifest.json` wiring both surfaces together
-- `dev.sh` to boot the frontend plus the local API shim
-- `build-and-sync.sh` to rebuild every artifact and refresh manifest hashes
-- `deploy.sh` to run the full publish + deploy flow from one command
-- `upgrade.sh` to rebuild, resync, and submit the app-wide upgrade flow
-
-## Local dev
-
-```bash
-./dev.sh
-```
-
-This starts the frontend dev server on `http://127.0.0.1:5173` and the API dev
-shim on `http://127.0.0.1:8787`. The generated Vite config keeps `/api`
-same-host and proxies it to the local API shim.
-
-The CLI can resolve and run the same manifest-adjacent entrypoint:
-
-```bash
-iroha soracloud app dev --manifest ./app_manifest.json --dry-run
-iroha soracloud app dev --manifest ./app_manifest.json
-```
-
-`iroha soracloud app plan --manifest ./app_manifest.json` also prints
-the root `manifest_path`, root `hostname`, the resolved child manifest paths,
-child `workspace_dir`, and child service scripts for service-scoped Soracloud
-commands.
-
-## Build everything
-
-```bash
-./build-and-sync.sh
-iroha soracloud app build --manifest ./app_manifest.json --dry-run
-iroha soracloud app build --manifest ./app_manifest.json
-```
-
-`build-and-sync.sh` runs the frontend build, `services/api/./build.sh`, and
-`services/api/./verify-build.sh` before refreshing manifest hashes.
-
-The root scripts resolve `IROHA_BIN`, then `iroha` from `PATH`, then explicit source checkout settings (`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`), so single-API app
-workspaces can target a local `iroha_cli` checkout without requiring a
-globally installed source wrapper. If you are driving the fallback through
-`IROHA_SOURCE_DIR` or `IROHA_MANIFEST_PATH`, set `IROHA_CARGO_HOME` and `IROHA_CARGO_TARGET_DIR` to
-keep Cargo package and artifact state isolated from other local builds.
-
-The app manifest references `services/api/build/api-service.to`, so the app-wide
-sync path updates the bundle hash automatically.
-
-## Publish + deploy
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-iroha soracloud app doctor --manifest ./app_manifest.json --dry-run
-iroha soracloud app doctor --manifest ./app_manifest.json
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud app deploy --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app deploy --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-Direct `iroha soracloud app deploy` responses keep the root
-`manifest_path`, root `hostname`, root `workspace_dir`, root
-`workspace_scripts`, the frontend publish projection, one manifest-derived
-child service entry per app service, and the top-level `routes` split that
-`app plan` reports.
-
-## Upgrade
-
-```bash
-TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-iroha soracloud app upgrade --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --dry-run
-iroha soracloud app upgrade --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-Direct `iroha soracloud app upgrade` responses keep the same root
-manifest/hostname/workspace metadata, frontend, service, and top-level
-`routes` projection as app deploy.
-
-## Inspect deployed status
-
-```bash
-iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
-```
-
-`app status` keeps one entry per child service manifest and reports the child
-manifest paths, the root `manifest_path`, root `hostname`, root
-`workspace_dir`, root `workspace_scripts`, plane/runtime, route prefix, the
-top-level mixed `routes` split, the frontend publish projection, and the
-matched Torii control-plane status when present.
-
-Service-scoped Soracloud commands still operate on the child API manifests at
-`services/api/container_manifest.json` plus `services/api/service_manifest.json`.
-
-When those commands are driven by `--container` plus `--service`, their
-responses also attach the same local `service_plan` projection that
-`iroha soracloud service plan` reports.
-
-The frontend stays bound at `https://{package_name}.sora/`, and the API stays on
-the same host under `https://{package_name}.sora/api/healthz`.
-"#
-    )
-}
-
-fn webapp_readme(service_name: &str) -> String {
-    format!(
-        r#"# {service_name} Webapp Template
-
-This template provides:
-
-- `frontend/` Vue3 SPA (Vite).
-- `api/server.mjs` deterministic challenge-signature auth (`/api/auth/challenge|login|logout|me`).
-- Replay protection with single-use challenges persisted under `/state/auth/challenges`.
-- Shared session handles persisted under `/state/auth/sessions` with signed `session` cookies.
-- Soracloud manifests at the parent init directory (`container_manifest.json`, `service_manifest.json`).
-
-## Local dev
-
-```bash
-npm install
-npm --prefix frontend install
-export AUTH_MODE=dev
-export SESSION_HMAC_KEY='replace-with-at-least-32-random-characters'
-export AUTH_SESSION_TTL_SECS=900
-export AUTH_CHALLENGE_TTL_SECS=120
-export AUTH_CAPABILITY_MAP_JSON='{{}}'
-export AUTH_REQUIRE_EXTERNAL_SHARED_STATE=0
-export PUBLIC_BASE_URL='http://127.0.0.1:8787'
-npm run dev:api
-npm run dev:frontend
-```
-
-## Production required config
-
-- `SESSION_HMAC_KEY` must be set with at least 32 characters (`AUTH_MODE=strict` is default).
-- `AUTH_CAPABILITY_MAP_JSON` maps `public_key_hex -> capability[]` and is used at login.
-- `PUBLIC_BASE_URL` controls cookie `Secure` and origin binding.
-- `AUTH_REQUIRE_EXTERNAL_SHARED_STATE` defaults to enabled in strict/production
-  mode and fails closed unless `globalThis.__soracloudSharedStateAdapter` is
-  provided by the host runtime. Set `AUTH_REQUIRE_EXTERNAL_SHARED_STATE=0` only
-  for local single-replica development.
-
-## Deploy API service on Soracloud
-
-```bash
-iroha soracloud service deploy \
-  --container ../container_manifest.json \
-  --service ../service_manifest.json \
-  --torii-url http://127.0.0.1:8080
-```
-
-## Publish frontend to SoraFS
-
-```bash
-npm run build
-iroha app sorafs toolkit pack ./frontend/dist \
-  --manifest-out ../sorafs/frontend_manifest.to \
-  --car-out ../sorafs/frontend_payload.car \
-  --json-out ../sorafs/frontend_pack_report.json
-```
-"#
-    )
-}
-
 fn pii_app_readme(service_name: &str) -> String {
-    format!(
-        r#"# {service_name} PII-App Template
-
-This template provides a private workload starter for regulated PII data:
-
-- `frontend/` Vue3 control panel for challenge-signature auth + policy actions.
-- `api/server.mjs` PII API starter under `/pii/api/*` with strict authn/authz.
-- `policy/*.json` governance templates for consent, retention, and deletion workflows.
-- Soracloud manifests in the parent init directory (`container_manifest.json`, `service_manifest.json`).
-
-## Local dev
-
-```bash
-npm install
-npm --prefix frontend install
-export AUTH_MODE=dev
-export SESSION_HMAC_KEY='replace-with-at-least-32-random-characters'
-export AUTH_SESSION_TTL_SECS=900
-export AUTH_CHALLENGE_TTL_SECS=120
-export AUTH_CAPABILITY_MAP_JSON='{{"replace-with-ed25519-public-key-hex":["pii.records.read","pii.consent.grant","pii.consent.revoke","pii.records.retention.sweep","pii.records.delete"]}}'
-export AUTH_REQUIRE_EXTERNAL_SHARED_STATE=0
-export PUBLIC_BASE_URL='http://127.0.0.1:8788'
-npm run dev:api
-npm run dev:frontend
-```
-
-## Production required config
-
-- `SESSION_HMAC_KEY` (>= 32 characters) is mandatory in strict/production mode.
-- `AUTH_CAPABILITY_MAP_JSON` is mandatory and must map principals to capabilities.
-- Private routes fail closed with deterministic `401`/`403` JSON responses.
-- `AUTH_REQUIRE_EXTERNAL_SHARED_STATE` defaults to enabled in strict/production
-  mode and requires host-provided shared state adapter
-  (`globalThis.__soracloudSharedStateAdapter`). Set
-  `AUTH_REQUIRE_EXTERNAL_SHARED_STATE=0` only for local single-replica
-  development.
-
-## Policy templates
-
-- `policy/consent_policy_template.json`
-- `policy/retention_policy_template.json`
-- `policy/deletion_workflow_template.json`
-
-Populate these templates with jurisdiction-specific values and submit through
-your governance flow before production rollout.
-
-## Deploy API service on Soracloud
-
-```bash
-iroha soracloud service deploy \
-  --container ../container_manifest.json \
-  --service ../service_manifest.json \
-  --torii-url http://127.0.0.1:8080
-```
-
-## Publish frontend bundle
-
-```bash
-npm run build
-iroha app sorafs toolkit pack ./frontend/dist \
-  --manifest-out ../sorafs/pii_frontend_manifest.to \
-  --car-out ../sorafs/pii_frontend_payload.car \
-  --json-out ../sorafs/pii_frontend_pack_report.json
-```
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/pii_app_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name)],
     )
 }
 
 fn hayahi_app_readme(service_name: &str) -> String {
-    format!(
-        r#"# {service_name} Hayahi-App Template
-
-This template provides a real Soracloud/IVM Hayahi API scaffold:
-
-- `contract/hayahi_api.ko` with concrete Soracloud query/update/private-update entrypoints.
-- `build.sh` that compiles the contract into `build/hayahi-app-api.to`.
-- Shared Soracloud state bindings for search sessions, shared cache, and collector job/result ledgers.
-- Confidential Soracloud state bindings for wallet-bound preferences and saved searches.
-- Soracloud manifests in the parent init directory (`container_manifest.json`, `service_manifest.json`).
-
-## Build the IVM bundle
-
-```bash
-./build.sh
-```
-
-`build.sh` will use a local `koto` binary when available and otherwise
-falls back to:
-
-```bash
-cargo run --manifest-path ../../../Cargo.toml -p ivm --bin koto -- build \
-  ./contract/hayahi_api.ko \
-  --out ./build/hayahi-app-api.to \
-  --manifest-out ./build/hayahi-app-api.contract_manifest.json \
-  --max-cycles 1000000
-```
-
-## Exposed routes
-
-- `GET /api/v1/health`
-- `GET /api/v1/state/overview`
-- `GET /api/v1/collector/status`
-- `GET /api/auth/me`
-- `GET /api/v1/user/preferences`
-- `GET /api/v1/user/saved-searches`
-- `POST /api/auth/challenge`
-- `POST /api/v1/search`
-- `POST /api/auth/login`
-- `POST /api/auth/logout`
-- `PUT /api/v1/user/preferences`
-- `POST /api/v1/user/saved-searches`
-
-Method-aware public route matching in Torii is required for the shared REST
-paths such as `GET|PUT /api/v1/user/preferences` and
-`GET|POST /api/v1/user/saved-searches`.
-
-## Keep manifest hashes aligned
-
-After local edits or a fresh bytecode build, refresh the Soracloud manifest
-hashes before deploy:
-
-```bash
-iroha soracloud service sync-manifests \
-  --container ../container_manifest.json \
-  --service ../service_manifest.json \
-  --bundle-file ./build/hayahi-app-api.to
-```
-
-## Deploy API service on Soracloud
-
-```bash
-iroha soracloud service deploy \
-  --container ../container_manifest.json \
-  --service ../service_manifest.json \
-  --torii-url http://127.0.0.1:8080
-```
-
-## Publish frontend bundle
-
-```bash
-npm run build
-iroha app sorafs toolkit pack ./frontend/dist \
-  --manifest-out ../sorafs/hayahi_frontend_manifest.to \
-  --car-out ../sorafs/hayahi_frontend_payload.car \
-  --json-out ../sorafs/hayahi_frontend_pack_report.json
-```
-"#
+    render_soracloud_template(
+        include_str!("soracloud/templates/hayahi_app_readme.md"),
+        &[("__SORACLOUD_TEMPLATE_SERVICE_NAME_DISPLAY__", service_name)],
     )
 }
 
@@ -20400,6 +16137,12 @@ mod tests {
         });
     }
 
+    fn install_mock_protected_read_signer() {
+        let key_pair = soracloud_fixture_key_pair(0x2f);
+        let authority = AccountId::new(key_pair.public_key().clone());
+        install_mock_submission_config(&authority, &key_pair);
+    }
+
     fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Value {
         norito::json!({
             "schema_version": 1,
@@ -20733,6 +16476,7 @@ mod tests {
 
     #[test]
     fn status_args_can_resolve_service_filter_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("status_service_filter_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -20849,6 +16593,7 @@ mod tests {
 
     #[test]
     fn config_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("config_status_service_filter_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -20927,6 +16672,7 @@ mod tests {
 
     #[test]
     fn secret_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("secret_status_service_filter_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -21306,6 +17052,7 @@ mod tests {
 
     #[test]
     fn hf_status_args_can_attach_service_plan_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("hf_status_service_plan_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -21745,6 +17492,7 @@ mod tests {
 
     #[test]
     fn training_job_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("training_job_status_service_name_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -21863,6 +17611,7 @@ mod tests {
 
     #[test]
     fn model_artifact_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("model_artifact_status_service_name_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -22101,6 +17850,7 @@ mod tests {
 
     #[test]
     fn model_weight_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("model_weight_status_service_name_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -22158,6 +17908,7 @@ mod tests {
 
     #[test]
     fn model_upload_status_args_can_resolve_service_name_from_manifest_pair() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("model_upload_status_service_name_from_manifest_pair");
         InitArgs {
             output_dir: dir.clone(),
@@ -23470,7 +19221,7 @@ mod tests {
     #[test]
     fn hf_lease_renew_signature_payload_layout_is_canonical_tuple() {
         let asset_definition = hf_shared_lease_asset_definition();
-        let payload = HfLeaseRenewPayload {
+        let payload = HfDeployPayload {
             repo_id: "openai/gpt-oss".to_owned(),
             revision: None,
             model_name: "gpt-oss".to_owned(),
@@ -23865,10 +19616,11 @@ mod tests {
             nonce: "fixture-witness".to_owned(),
             canonical_request_hash: canonical_network_request_hash(
                 &config.network_id,
-                "POST",
+                &reqwest::Method::POST,
                 &endpoint,
                 body,
-            ),
+            )
+            .expect("bounded canonical witness request hash"),
             signatures: Vec::new(),
         };
         let dir = temp_dir("witness_account_mismatch");
@@ -23926,7 +19678,7 @@ mod tests {
 
         let key_pair = soracloud_fixture_key_pair(0x3E);
         let authority = AccountId::new(key_pair.public_key().clone());
-        let err = DeployArgs {
+        let err = ServiceMutationArgs {
             container: container_path,
             service: service_path,
             initial_configs: None,
@@ -23983,7 +19735,7 @@ mod tests {
         let key_pair = soracloud_fixture_key_pair(0x20);
         let authority = AccountId::new(key_pair.public_key().clone());
         install_mock_submission_config(&authority, &key_pair);
-        let output = DeployArgs {
+        let output = ServiceMutationArgs {
             container: dir.join("container_manifest.json"),
             service: dir.join("service_manifest.json"),
             initial_configs: None,
@@ -24082,7 +19834,7 @@ mod tests {
         let key_pair = soracloud_fixture_key_pair(0x3F);
         let authority = AccountId::new(key_pair.public_key().clone());
         install_mock_submission_config(&authority, &key_pair);
-        let output = UpgradeArgs {
+        let output = ServiceMutationArgs {
             container: dir.join("container_manifest.json"),
             service: dir.join("service_manifest.json"),
             initial_configs: None,
@@ -28196,6 +23948,7 @@ mod tests {
 
     #[test]
     fn app_status_filters_control_plane_status_to_split_app_services() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("split_app_status");
         AppInitArgs {
             output_dir: dir.clone(),
@@ -28418,6 +24171,7 @@ mod tests {
 
     #[test]
     fn app_status_keeps_missing_manifest_services_visible() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("split_app_status_missing_service");
         AppInitArgs {
             output_dir: dir.clone(),
@@ -28519,6 +24273,7 @@ mod tests {
 
     #[test]
     fn app_status_projects_single_api_frontend_root_binding_url() {
+        install_mock_protected_read_signer();
         let dir = temp_dir("single_api_status_root_binding");
         AppInitArgs {
             output_dir: dir.clone(),

@@ -389,7 +389,7 @@ For ad-hoc experiments (different paths/formats) the example binary is still
 available:
 
 ```
-cargo run -p iroha_data_model --example account_address_vectors > fixtures/account/address_vectors.json
+cargo run -p iroha_data_model --example account_address_vectors --features dev-tools > fixtures/account/address_vectors.json
 ```
 
 The canonical Rust host verifier in

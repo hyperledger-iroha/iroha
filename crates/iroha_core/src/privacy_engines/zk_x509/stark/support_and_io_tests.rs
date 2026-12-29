@@ -1593,7 +1593,7 @@ fn p256_main_terminal_claims_fixture_v1() -> ZkX509P256TerminalClaimsV1 {
         }
     });
     let mut wallet = zero_p256_terminal_fixture(P256EcdsaRoleV1::WalletOwnership);
-    wallet.buses = scalar_buses(P256_SIGNATURE_COUNT_V1 - 1);
+    wallet.buses = scalar_buses(P256_SIGNATURES - 1);
     ZkX509P256TerminalClaimsV1 {
         certificate_or_crl,
         wallet: ZkX509P256WalletTerminalClaimsV1 {

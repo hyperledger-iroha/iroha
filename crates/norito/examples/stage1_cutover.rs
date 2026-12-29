@@ -3,7 +3,7 @@
 //! Enable the `bench-internal` feature to compare the public entry point
 //! (`build_struct_index`) against the scalar reference implementation and gather
 //! per-byte timings across representative input sizes. Intended usage:
-//! `cargo run -p norito --example stage1_cutover --release --features bench-internal`
+//! `cargo run -p norito --example stage1_cutover --features dev-tools --release --features bench-internal`
 
 use norito::core::read_len_dyn_slice;
 #[cfg(feature = "bench-internal")]

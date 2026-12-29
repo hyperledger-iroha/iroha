@@ -1,6 +1,43 @@
 //! Aggregated CLI entry point for SoraFS packaging helpers.
 #![allow(unexpected_cfgs)]
 
+mod pdp;
+
+#[cfg(test)]
+const _: (
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    usize,
+) = (
+    include_str!("sorafs_cli/sorafs_orchestrator_cli_logical_case_inventory.v1.tsv"),
+    "1ce444259e1984097f3a66cc06f1c026c13b405e2d005fdfee44625625a33da9",
+    "346182cc8a9f4b06c359031e99ed4c8bc484fd00c27024be7434228a3e2aaa55",
+    "cb9638fa38dc2097f346eeff0a4d71fe48007eb28fd373e4b060df8cad1fe536",
+    "a56f654798125ffc2cae15bd5958c21ec4f1a8734f17156e133dbc44f5a9041c",
+    "c145af99b058db390968c13e625dae4836587a70cf1eb39715a388b6000b61ab",
+    "f061b9d08248ec6cf426207f8140251a9a05f50eb9c9d4645c34a156a546745f",
+    "2e34c7dd585cf1346ff9b7afcb58e2e16873b6f82e598431db4c2c0dc24909e8",
+    "d0150c36f22640c71bcbce1ddc467e9e3149d4fccee8c9b4b93b25266ed7dbdc",
+    "3b96c9426ab2705e34f7f8b92d2512807ac5dd46ecb2b74d2b4cf6ba93a04b0e",
+    101,
+);
+
+#[cfg(test)]
+macro_rules! sorafs_orchestrator_cli_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $path:literal, $ordinal:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() $body
+    };
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::TryInto,
@@ -412,6 +449,7 @@ fn run() -> Result<(), String> {
         }
         "deploy" => deploy(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
+        "pdp" => pdp::run(args.collect()),
         "proof" => {
             let Some(sub) = args.next() else {
                 return Err(usage());
@@ -2622,6 +2660,7 @@ fn por_export(raw_args: Vec<String>) -> Result<(), String> {
     }
 
     let client = HttpClient::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to construct HTTP client: {err}"))?;
     let response = client
@@ -2736,6 +2775,7 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
         .map_err(|err| format!("failed to resolve PoR report endpoint: {err}"))?;
 
     let client = HttpClient::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to construct HTTP client: {err}"))?;
     let response = client
@@ -2779,9 +2819,9 @@ fn por_report(raw_args: Vec<String>) -> Result<(), String> {
     }
     let report: PorWeeklyReportV1 = decode_por_weekly_report_v1(&body)
         .map_err(|err| format!("failed to decode PoR weekly report: {err}"))?;
-    report
-        .validate()
-        .map_err(|err| format!("weekly report failed validation: {err}"))?;
+    if report.cycle != iso_week {
+        return Err("PoR weekly report cycle does not match the requested week".into());
+    }
 
     match output_format {
         ReportOutputFormat::Markdown => {
@@ -3143,9 +3183,10 @@ fn usage() -> String {
   sorafs_cli fetch --plan=PATH --manifest-id=HEX [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=hot|warm|cold] [--orchestrator-config=PATH] [--taikai-cache-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [...]
   sorafs_cli proof stream --manifest=PATH (--torii-url=HTTPS_ORIGIN | --gateway-url=HTTPS_URL) --provider-id-hex=HEX32 --bearer-token-env=VAR [--proof-kind=por|pdp|potr] [--challenge-id-hex=HEX32] [--samples=N] [--sample-seed=SEED] [--deadline-ms=N] [--tier=hot|warm|archive] [--nonce-b64=BASE64] [--orchestrator-job-id-hex=HEX16] [--summary-out=PATH] [--governance-evidence-dir=DIR] [--emit-events=true|false]
   sorafs_cli proof verify --manifest=PATH --car=PATH [--chunk-plan=PATH] [--summary-out=PATH]
-  sorafs_cli reputation snapshot --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
-  sorafs_cli reputation fetch --torii-url=URL --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
-  sorafs_cli reputation watch --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
+  sorafs_cli pdp enqueue|next|submit|status|export --torii-url=HTTPS_ORIGIN --network-id=GENESIS_HASH --operator-private-key-file=PATH [operation options; run `sorafs_cli pdp` for details]
+  sorafs_cli reputation snapshot --torii-url=URL --network-id=GENESIS_HASH --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
+  sorafs_cli reputation fetch --torii-url=URL --network-id=GENESIS_HASH --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
+  sorafs_cli reputation watch --torii-url=URL --network-id=GENESIS_HASH --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
   sorafs_cli reputation verify --snapshot=PATH [--provider-id=ID --proof=PATH] [--summary-out=PATH]
   sorafs_cli por status --torii-url=URL [--manifest=HEX32] [--provider=HEX32] [--epoch=N] [--status=awaiting_proof|proof_submitted|verified|failed|repaired] [--limit=N] [--max-bytes=N] [--cursor=OPAQUE] [--format=table|json]
   sorafs_cli por export --torii-url=URL --out=PATH [--start-epoch=N --end-epoch=N] [--limit=N] [--max-bytes=N] [--cursor=OPAQUE]
@@ -3187,9 +3228,9 @@ fn usage() -> String {
 
 fn reputation_usage() -> String {
     "Usage:
-  sorafs_cli reputation snapshot --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
-  sorafs_cli reputation fetch --torii-url=URL --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
-  sorafs_cli reputation watch --torii-url=URL --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
+  sorafs_cli reputation snapshot --torii-url=URL --network-id=GENESIS_HASH --auth-account=I105 --auth-private-key-file=PATH [--output=PATH] [--summary-out=PATH]
+  sorafs_cli reputation fetch --torii-url=URL --network-id=GENESIS_HASH --provider-id=ID --auth-account=I105 --auth-private-key-file=PATH [--format=table|json] [--summary-out=PATH]
+  sorafs_cli reputation watch --torii-url=URL --network-id=GENESIS_HASH --auth-account=I105 --auth-private-key-file=PATH [--since=N] [--limit=N] [--max-polls=N] [--poll-interval-ms=N] [--summary-out=PATH]
   sorafs_cli reputation verify --snapshot=PATH [--provider-id=ID --proof=PATH] [--summary-out=PATH]"
         .to_string()
 }
@@ -6979,6 +7020,7 @@ fn moderation_runner_canary(raw_args: Vec<String>) -> Result<(), String> {
 
     let client = HttpClient::builder()
         .timeout(Duration::from_millis(timeout_ms))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to construct runner canary HTTP client: {err}"))?;
     let base_url = Url::parse(&runner_url)
@@ -9137,6 +9179,7 @@ fn moderation_committee_canary(raw_args: Vec<String>) -> Result<(), String> {
 
     let client = HttpClient::builder()
         .timeout(Duration::from_millis(timeout_ms))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to construct committee canary HTTP client: {err}"))?;
     let base_url = Url::parse(&committee_url)
@@ -12748,142 +12791,17 @@ mod manifest_tests {
         temp.path().canonicalize().expect("canonical tempdir")
     }
 
-    #[test]
-    fn write_text_creates_parent_and_writes_bytes() {
-        let temp = TempDir::new().expect("tempdir");
-        let temp_path = temp.path().canonicalize().expect("canonical tempdir");
-        let output_path = temp_path.join("nested").join("summary.json");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0001, "write_text_creates_parent_and_writes_bytes", "sorafs_cli.rs", 1, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b915e3f6609d9c1a7ca199de3c74fd77e675969b8e7a43b9d07b8d310133a56d", "7110f72d451e2285c1ff87753b65959440d45f9595a4f1d681f7104d2aa85e15", 1 => { let temp = TempDir::new().expect("tempdir"); let temp_path = temp.path().canonicalize().expect("canonical tempdir"); let output_path = temp_path.join("nested").join("summary.json"); write_text(&output_path, br#"{"ok":true}"#).expect("write text"); assert_eq!( fs::read(&output_path).expect("read output"), br#"{"ok":true}"# ); });
 
-        write_text(&output_path, br#"{"ok":true}"#).expect("write text");
+    sorafs_orchestrator_cli_logical_case!(#[cfg(unix)] #[test] sync sorafs_orchestrator_cli_case_0002, "write_text_rejects_symlink_output", "sorafs_cli.rs", 2, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c472fa8485260520341afd36e44c098c90b960e6c123a36ea963f7ad7c47f756", "3005f05c46bc5760d51be79f83196628ae7a34fa61cb1b9473594e8e18f156b0", 2 => { let temp = TempDir::new().expect("tempdir"); let temp_path = temp.path().canonicalize().expect("canonical tempdir"); let target_path = temp_path.join("target.txt"); fs::write(&target_path, b"unchanged").expect("write target"); let output_path = temp_path.join("output.txt"); std::os::unix::fs::symlink(&target_path, &output_path).expect("create symlink"); let err = write_text(&output_path, b"changed").expect_err("reject symlink output"); assert!( err.contains("must not be a symlink"), "unexpected error: {err}" ); assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged"); });
 
-        assert_eq!(
-            fs::read(&output_path).expect("read output"),
-            br#"{"ok":true}"#
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[cfg(unix)] #[test] sync sorafs_orchestrator_cli_case_0003, "write_text_rejects_symlink_parent", "sorafs_cli.rs", 3, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "abe9095a811c2ea2c740879f9babcd259e00e3061d1f327e2cb37447e369b233", "0786d73df949af8c33d1fa27f970e16e482946ef3750583f37545974a7bb95b0", 2 => { let temp = TempDir::new().expect("tempdir"); let temp_path = temp.path().canonicalize().expect("canonical tempdir"); let real_dir = temp_path.join("real"); fs::create_dir(&real_dir).expect("create real dir"); let linked_dir = temp_path.join("linked"); std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("create symlink"); let output_path = linked_dir.join("output.txt"); let err = write_text(&output_path, b"changed").expect_err("reject symlink parent"); assert!( err.contains("parent") && err.contains("must not be a symlink"), "unexpected error: {err}" ); assert!( !real_dir.join("output.txt").exists(), "symlink parent should not receive output" ); });
 
-    #[cfg(unix)]
-    #[test]
-    fn write_text_rejects_symlink_output() {
-        let temp = TempDir::new().expect("tempdir");
-        let temp_path = temp.path().canonicalize().expect("canonical tempdir");
-        let target_path = temp_path.join("target.txt");
-        fs::write(&target_path, b"unchanged").expect("write target");
-        let output_path = temp_path.join("output.txt");
-        std::os::unix::fs::symlink(&target_path, &output_path).expect("create symlink");
+    sorafs_orchestrator_cli_logical_case!(#[cfg(unix)] #[test] sync sorafs_orchestrator_cli_case_0004, "moderation_bounded_reader_rejects_symlink_input", "sorafs_cli.rs", 4, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bea4a6633c689e6e22f36f3567e59a8ff99e138239ee8ef3f35250f5e83d603f", "bf6db47539b22405805a8288cdf74ded10c2ab1cf36caa1685ed7a9409552645", 1 => { let temp = TempDir::new().expect("tempdir"); let target = temp.path().join("target"); let linked = temp.path().join("linked"); fs::write(&target, b"manifest").expect("write target"); std::os::unix::fs::symlink(&target, &linked).expect("create symlink"); let error = read_file_bounded(&linked, 1024, "test input") .expect_err("symlink input must be rejected"); assert!(error.contains("non-symlink"), "unexpected error: {error}"); });
 
-        let err = write_text(&output_path, b"changed").expect_err("reject symlink output");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0005, "proxy_set_mode_updates_config_file", "sorafs_cli.rs", 5, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7981f094fc7c26b3a0676309ad287c3bb04e13dcd24d322b8c83dfec564eff10", "abb6b2d15386bd785b2084cf4e9f9627a7f8585402b2afa7a884b21a357f5f6e", 3 => { let temp = TempDir::new().expect("tempdir"); let root = canonical_temp_path(&temp); let config_path = root.join("orchestrator.json"); let json_out_path = root.join("summary.json"); let config = OrchestratorConfig { local_proxy: Some(LocalQuicProxyConfig { bind_addr: "127.0.0.1:0".into(), telemetry_label: Some("test-proxy".into()), proxy_mode: ProxyMode::Bridge, ..LocalQuicProxyConfig::default() }), ..OrchestratorConfig::default() }; let config_value = orchestrator_config_to_json(&config); let config_json = norito::json::to_json_pretty(&config_value).expect("render config json"); fs::write(&config_path, config_json).expect("write config"); proxy_set_mode(vec![ format!("--orchestrator-config={}", config_path.display()), "--mode=metadata-only".into(), format!("--json-out={}", json_out_path.display()), ]) .expect("proxy set mode succeeds"); let updated_json = fs::read_to_string(&config_path).expect("read updated config file"); let updated_value: Value = norito::json::from_str(&updated_json).expect("parse updated config"); let updated_config = orchestrator_config_from_json(&updated_value).expect("decode updated config"); assert_eq!( updated_config .local_proxy .as_ref() .expect("local proxy") .proxy_mode, ProxyMode::MetadataOnly ); let summary_json = fs::read_to_string(&json_out_path).expect("read summary json"); let summary_value: Value = norito::json::from_str(&summary_json).expect("parse summary json"); let summary_map = summary_value.as_object().expect("summary to be an object"); assert_eq!( summary_map.get("mode_effective").and_then(Value::as_str), Some("metadata-only") ); assert_eq!( summary_map.get("mode_previous").and_then(Value::as_str), Some("bridge") ); });
 
-        assert!(
-            err.contains("must not be a symlink"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_text_rejects_symlink_parent() {
-        let temp = TempDir::new().expect("tempdir");
-        let temp_path = temp.path().canonicalize().expect("canonical tempdir");
-        let real_dir = temp_path.join("real");
-        fs::create_dir(&real_dir).expect("create real dir");
-        let linked_dir = temp_path.join("linked");
-        std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("create symlink");
-        let output_path = linked_dir.join("output.txt");
-
-        let err = write_text(&output_path, b"changed").expect_err("reject symlink parent");
-
-        assert!(
-            err.contains("parent") && err.contains("must not be a symlink"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            !real_dir.join("output.txt").exists(),
-            "symlink parent should not receive output"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn moderation_bounded_reader_rejects_symlink_input() {
-        let temp = TempDir::new().expect("tempdir");
-        let target = temp.path().join("target");
-        let linked = temp.path().join("linked");
-        fs::write(&target, b"manifest").expect("write target");
-        std::os::unix::fs::symlink(&target, &linked).expect("create symlink");
-
-        let error = read_file_bounded(&linked, 1024, "test input")
-            .expect_err("symlink input must be rejected");
-        assert!(error.contains("non-symlink"), "unexpected error: {error}");
-    }
-
-    #[test]
-    fn proxy_set_mode_updates_config_file() {
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let config_path = root.join("orchestrator.json");
-        let json_out_path = root.join("summary.json");
-
-        let config = OrchestratorConfig {
-            local_proxy: Some(LocalQuicProxyConfig {
-                bind_addr: "127.0.0.1:0".into(),
-                telemetry_label: Some("test-proxy".into()),
-                proxy_mode: ProxyMode::Bridge,
-                ..LocalQuicProxyConfig::default()
-            }),
-            ..OrchestratorConfig::default()
-        };
-        let config_value = orchestrator_config_to_json(&config);
-        let config_json = norito::json::to_json_pretty(&config_value).expect("render config json");
-        fs::write(&config_path, config_json).expect("write config");
-
-        proxy_set_mode(vec![
-            format!("--orchestrator-config={}", config_path.display()),
-            "--mode=metadata-only".into(),
-            format!("--json-out={}", json_out_path.display()),
-        ])
-        .expect("proxy set mode succeeds");
-
-        let updated_json = fs::read_to_string(&config_path).expect("read updated config file");
-        let updated_value: Value =
-            norito::json::from_str(&updated_json).expect("parse updated config");
-        let updated_config =
-            orchestrator_config_from_json(&updated_value).expect("decode updated config");
-        assert_eq!(
-            updated_config
-                .local_proxy
-                .as_ref()
-                .expect("local proxy")
-                .proxy_mode,
-            ProxyMode::MetadataOnly
-        );
-
-        let summary_json = fs::read_to_string(&json_out_path).expect("read summary json");
-        let summary_value: Value =
-            norito::json::from_str(&summary_json).expect("parse summary json");
-        let summary_map = summary_value.as_object().expect("summary to be an object");
-        assert_eq!(
-            summary_map.get("mode_effective").and_then(Value::as_str),
-            Some("metadata-only")
-        );
-        assert_eq!(
-            summary_map.get("mode_previous").and_then(Value::as_str),
-            Some("bridge")
-        );
-    }
-
-    #[test]
-    fn moderation_validate_corpus_accepts_valid_manifest() {
-        let manifest = adversarial_corpus_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("corpus.json");
-        let manifest_json = norito::json::to_json_pretty(&manifest).expect("render manifest json");
-        fs::write(&manifest_path, manifest_json).expect("write manifest json");
-
-        moderation_validate_corpus(vec![format!("--manifest={}", manifest_path.display())])
-            .expect("corpus manifest validated");
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0006, "moderation_validate_corpus_accepts_valid_manifest", "sorafs_cli.rs", 6, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a25c1107a1a49b9542f17b46d5c9cb30333f14cd7768a8ce3faaac8038a4afac", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let manifest = adversarial_corpus_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("corpus.json"); let manifest_json = norito::json::to_json_pretty(&manifest).expect("render manifest json"); fs::write(&manifest_path, manifest_json).expect("write manifest json"); moderation_validate_corpus(vec![format!("--manifest={}", manifest_path.display())]) .expect("corpus manifest validated"); });
 
     fn adversarial_corpus_manifest_fixture() -> AdversarialCorpusManifestV1 {
         use iroha_data_model::sorafs::moderation::{
@@ -13043,97 +12961,7 @@ mod manifest_tests {
         .expect("registry request JSON")
     }
 
-    #[test]
-    fn moderation_run_local_emits_torii_screening_request_json() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let payload_path = root.join("payload.bin");
-        let out_path = root.join("screening.json");
-        let artifact_root = root.join("artifacts");
-        write_moderation_model_artifacts_fixture(&artifact_root);
-        let payload = b"moderation payload bytes";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        fs::write(&payload_path, payload).expect("write payload");
-
-        moderation_run_local(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!("--artifact-root={}", artifact_root.display()),
-            format!("--payload={}", payload_path.display()),
-            "--subject=cid:bafy-local-runner".to_string(),
-            "--screened-at=1800001234".to_string(),
-            "--notes=local deterministic run".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("local runner succeeds");
-
-        let rendered = fs::read_to_string(&out_path).expect("read runner output");
-        let value: Value = norito::json::from_str(&rendered).expect("parse runner output");
-        let expected_runner = LoadedModerationRunnerV1::load_verified(
-            manifest.clone(),
-            &artifact_root,
-            manifest.body.runner_hash,
-        )
-        .expect("load expected fixture runner");
-        let expected = moderation_local_runner_screening_json(
-            &expected_runner,
-            payload,
-            "cid:bafy-local-runner",
-            1_800_001_234,
-            Some("local deterministic run"),
-            MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES,
-        )
-        .expect("direct local runner output");
-        assert_eq!(value, expected);
-
-        let object = value.as_object().expect("runner output object");
-        assert_eq!(
-            object.get("subject").and_then(Value::as_str),
-            Some("cid:bafy-local-runner")
-        );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
-        );
-        let score = object
-            .get("combined_score_bps")
-            .and_then(Value::as_u64)
-            .expect("score present");
-        assert!(score <= 10_000);
-        assert!(matches!(
-            object.get("verdict").and_then(Value::as_str),
-            Some("pass" | "quarantine" | "escalate")
-        ));
-        assert_eq!(
-            object
-                .get("policy_digest_hex")
-                .and_then(Value::as_str)
-                .expect("policy digest")
-                .len(),
-            64
-        );
-        assert_eq!(
-            object
-                .get("evidence_digest_hex")
-                .and_then(Value::as_str)
-                .expect("evidence digest")
-                .len(),
-            64
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0007, "moderation_run_local_emits_torii_screening_request_json", "sorafs_cli.rs", 7, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a43e6a9be007a77bfafeb74ff700fe2a70260cd2b4f36420c6a84097ea2d3b77", "3160748e3f11a75cc2ec7fa9df3990ec7c63bfcba1f208853e247f6139870eef", 9 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let root = canonical_temp_path(&temp); let manifest_path = root.join("repro.json"); let payload_path = root.join("payload.bin"); let out_path = root.join("screening.json"); let artifact_root = root.join("artifacts"); write_moderation_model_artifacts_fixture(&artifact_root); let payload = b"moderation payload bytes"; fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); fs::write(&payload_path, payload).expect("write payload"); moderation_run_local(vec![ format!("--manifest={}", manifest_path.display()), format!("--artifact-root={}", artifact_root.display()), format!("--payload={}", payload_path.display()), "--subject=cid:bafy-local-runner".to_string(), "--screened-at=1800001234".to_string(), "--notes=local deterministic run".to_string(), format!("--json-out={}", out_path.display()), ]) .expect("local runner succeeds"); let rendered = fs::read_to_string(&out_path).expect("read runner output"); let value: Value = norito::json::from_str(&rendered).expect("parse runner output"); let expected_runner = LoadedModerationRunnerV1::load_verified( manifest.clone(), &artifact_root, manifest.body.runner_hash, ) .expect("load expected fixture runner"); let expected = moderation_local_runner_screening_json( &expected_runner, payload, "cid:bafy-local-runner", 1_800_001_234, Some("local deterministic run"), MODERATION_RUNNER_DEFAULT_MAX_PAYLOAD_BYTES, ) .expect("direct local runner output"); assert_eq!(value, expected); let object = value.as_object().expect("runner output object"); assert_eq!( object.get("subject").and_then(Value::as_str), Some("cid:bafy-local-runner") ); assert_eq!( object.get("subject_digest_hex").and_then(Value::as_str), Some(hex_encode(blake3_hash(payload).as_bytes()).as_str()) ); assert_eq!( object.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!( object.get("runner_hash_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.runner_hash).as_str()) ); let score = object .get("combined_score_bps") .and_then(Value::as_u64) .expect("score present"); assert!(score <= 10_000); assert!(matches!( object.get("verdict").and_then(Value::as_str), Some("pass" | "quarantine" | "escalate") )); assert_eq!( object .get("policy_digest_hex") .and_then(Value::as_str) .expect("policy digest") .len(), 64 ); assert_eq!( object .get("evidence_digest_hex") .and_then(Value::as_str) .expect("evidence digest") .len(), 64 ); });
 
     fn moderation_runner_fixture_service(
         manifest: ModerationReproManifestV1,
@@ -13264,136 +13092,9 @@ mod manifest_tests {
         (header, json)
     }
 
-    #[test]
-    fn moderation_registry_service_admits_and_persists_manifests() {
-        let repro_manifest = signed_moderation_repro_manifest_fixture();
-        let corpus_manifest = adversarial_corpus_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let state_path = temp.path().join("registry-state.to");
-        let service = moderation_registry_fixture_service(&state_path);
-        moderation_registry_save_state(
-            &state_path,
-            &service.state.lock().expect("registry lock").clone(),
-        )
-        .expect("write empty registry state");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0008, "moderation_registry_service_admits_and_persists_manifests", "sorafs_cli.rs", 8, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "afabf0b9807e0d45ee455d2f9b32076220972e93886d3fab2d58b931783bfcb3", "27b5299b09f6c1cfe5b001df0941690bc18975ebe85cd0de880d85379ad192d5", 13 => { let repro_manifest = signed_moderation_repro_manifest_fixture(); let corpus_manifest = adversarial_corpus_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let state_path = temp.path().join("registry-state.to"); let service = moderation_registry_fixture_service(&state_path); moderation_registry_save_state( &state_path, &service.state.lock().expect("registry lock").clone(), ) .expect("write empty registry state"); let repro_body = moderation_registry_manifest_request(&repro_manifest); let repro_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/model-registry/repro-manifests", &repro_body, ); let repro_response = moderation_registry_http_response(&service, &repro_request, service.max_body_bytes); let (header, repro_json) = moderation_runner_response_parts(&repro_response); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!( repro_json.get("schema").and_then(Value::as_str), Some("sorafs.moderation.model_registry.repro_manifest_admission.v1") ); assert_eq!( repro_json.get("created").and_then(Value::as_bool), Some(true) ); let corpus_body = moderation_registry_manifest_request(&corpus_manifest); let corpus_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/model-registry/corpora", &corpus_body, ); let corpus_response = moderation_registry_http_response(&service, &corpus_request, service.max_body_bytes); let (header, corpus_json) = moderation_runner_response_parts(&corpus_response); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!( corpus_json.get("schema").and_then(Value::as_str), Some("sorafs.moderation.model_registry.corpus_manifest_admission.v1") ); assert_eq!( corpus_json.get("created").and_then(Value::as_bool), Some(true) ); let snapshot_request = moderation_runner_http_request("GET", "/v1/sorafs/moderation/model-registry", &[]); let snapshot_response = moderation_registry_http_response(&service, &snapshot_request, service.max_body_bytes); let (header, snapshot) = moderation_runner_response_parts(&snapshot_response); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!( snapshot.get("schema").and_then(Value::as_str), Some("sorafs.moderation.model_registry.snapshot.v1") ); assert_eq!( snapshot.get("repro_manifest_count").and_then(Value::as_u64), Some(1) ); assert_eq!( snapshot.get("corpus_count").and_then(Value::as_u64), Some(1) ); assert!(state_path.exists(), "registry service should persist state"); let reloaded = moderation_registry_fixture_service(&state_path); let reloaded_response = moderation_registry_http_response( &reloaded, &snapshot_request, reloaded.max_body_bytes, ); let (_, reloaded_snapshot) = moderation_runner_response_parts(&reloaded_response); assert_eq!( reloaded_snapshot .get("repro_manifest_count") .and_then(Value::as_u64), Some(1) ); assert_eq!( reloaded_snapshot .get("corpus_count") .and_then(Value::as_u64), Some(1) ); });
 
-        let repro_body = moderation_registry_manifest_request(&repro_manifest);
-        let repro_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/model-registry/repro-manifests",
-            &repro_body,
-        );
-        let repro_response =
-            moderation_registry_http_response(&service, &repro_request, service.max_body_bytes);
-        let (header, repro_json) = moderation_runner_response_parts(&repro_response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            repro_json.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.repro_manifest_admission.v1")
-        );
-        assert_eq!(
-            repro_json.get("created").and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let corpus_body = moderation_registry_manifest_request(&corpus_manifest);
-        let corpus_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/model-registry/corpora",
-            &corpus_body,
-        );
-        let corpus_response =
-            moderation_registry_http_response(&service, &corpus_request, service.max_body_bytes);
-        let (header, corpus_json) = moderation_runner_response_parts(&corpus_response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            corpus_json.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.corpus_manifest_admission.v1")
-        );
-        assert_eq!(
-            corpus_json.get("created").and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let snapshot_request =
-            moderation_runner_http_request("GET", "/v1/sorafs/moderation/model-registry", &[]);
-        let snapshot_response =
-            moderation_registry_http_response(&service, &snapshot_request, service.max_body_bytes);
-        let (header, snapshot) = moderation_runner_response_parts(&snapshot_response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            snapshot.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.model_registry.snapshot.v1")
-        );
-        assert_eq!(
-            snapshot.get("repro_manifest_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            snapshot.get("corpus_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert!(state_path.exists(), "registry service should persist state");
-
-        let reloaded = moderation_registry_fixture_service(&state_path);
-        let reloaded_response = moderation_registry_http_response(
-            &reloaded,
-            &snapshot_request,
-            reloaded.max_body_bytes,
-        );
-        let (_, reloaded_snapshot) = moderation_runner_response_parts(&reloaded_response);
-        assert_eq!(
-            reloaded_snapshot
-                .get("repro_manifest_count")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            reloaded_snapshot
-                .get("corpus_count")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn moderation_registry_service_rejects_conflicting_manifest_id() {
-        let repro_manifest = signed_moderation_repro_manifest_fixture();
-        let mut conflicting_manifest = repro_manifest.clone();
-        conflicting_manifest.body.notes = Some("conflicting release metadata".to_string());
-        resign_moderation_repro_manifest(&mut conflicting_manifest);
-        let temp = TempDir::new().expect("tempdir");
-        let state_path = temp.path().join("registry-state.to");
-        let service = moderation_registry_fixture_service(&state_path);
-
-        let original_body = moderation_registry_manifest_request(&repro_manifest);
-        let original_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/model-registry/repro-manifests",
-            &original_body,
-        );
-        let original_response =
-            moderation_registry_http_response(&service, &original_request, service.max_body_bytes);
-        let (header, _) = moderation_runner_response_parts(&original_response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-
-        let conflict_body = moderation_registry_manifest_request(&conflicting_manifest);
-        let conflict_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/model-registry/repro-manifests",
-            &conflict_body,
-        );
-        let conflict_response =
-            moderation_registry_http_response(&service, &conflict_request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&conflict_response);
-        assert!(header.starts_with("HTTP/1.1 400 Bad Request"));
-        assert!(
-            body.get("message")
-                .and_then(Value::as_str)
-                .expect("error message")
-                .contains("conflicts with registry")
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0009, "moderation_registry_service_rejects_conflicting_manifest_id", "sorafs_cli.rs", 9, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "107d9a33a5d21aa17f82fa246bceae376be2a12900579a8737917f62c6cf5203", "b2f14b6b2fa2a07c816ee5144524a5f896bdacd681005c378eac3f2bbc672956", 3 => { let repro_manifest = signed_moderation_repro_manifest_fixture(); let mut conflicting_manifest = repro_manifest.clone(); conflicting_manifest.body.notes = Some("conflicting release metadata".to_string()); resign_moderation_repro_manifest(&mut conflicting_manifest); let temp = TempDir::new().expect("tempdir"); let state_path = temp.path().join("registry-state.to"); let service = moderation_registry_fixture_service(&state_path); let original_body = moderation_registry_manifest_request(&repro_manifest); let original_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/model-registry/repro-manifests", &original_body, ); let original_response = moderation_registry_http_response(&service, &original_request, service.max_body_bytes); let (header, _) = moderation_runner_response_parts(&original_response); assert!(header.starts_with("HTTP/1.1 200 OK")); let conflict_body = moderation_registry_manifest_request(&conflicting_manifest); let conflict_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/model-registry/repro-manifests", &conflict_body, ); let conflict_response = moderation_registry_http_response(&service, &conflict_request, service.max_body_bytes); let (header, body) = moderation_runner_response_parts(&conflict_response); assert!(header.starts_with("HTTP/1.1 400 Bad Request")); assert!( body.get("message") .and_then(Value::as_str) .expect("error message") .contains("conflicts with registry") ); });
 
     fn moderation_committee_fixture_service(
         manifest: ModerationReproManifestV1,
@@ -13408,133 +13109,11 @@ mod manifest_tests {
         }
     }
 
-    #[test]
-    fn signed_runner_endpoint_uses_server_time_and_persists_verified_result() {
-        let (service, _provenance_root, manifest) = moderation_signed_runner_fixture_service();
-        let request_body = to_vec(&Value::Object(Map::from_iter([
-            ("subject".into(), Value::from("cid:production-subject")),
-            (
-                "payload_b64".into(),
-                Value::from(BASE64_STANDARD.encode(b"signed payload")),
-            ),
-            ("notes".into(), Value::from("operator-reviewed")),
-        ])))
-        .expect("request JSON");
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/runner/screen-signed",
-            &request_body,
-        );
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        let (header, output) = moderation_runner_response_parts(&response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}");
-        assert_eq!(
-            output
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        let encoded = output
-            .get("signed_result_norito_b64")
-            .and_then(Value::as_str)
-            .expect("signed result bytes");
-        let bytes = BASE64_STANDARD.decode(encoded).expect("base64 result");
-        let result = decode_moderation_signed_result(&bytes, "test response")
-            .expect("canonical signed result");
-        assert_eq!(result.body.subject, "cid:production-subject");
-        assert_eq!(
-            result.body.subject_digest,
-            *blake3_hash(b"signed payload").as_bytes()
-        );
-        let state = service.signed.as_ref().expect("signed state");
-        result
-            .validate(
-                &manifest,
-                state.signing_runner.trust_policy(),
-                moderation_trusted_now_unix().expect("trusted time"),
-            )
-            .expect("independent signed result validation");
-        let provenance = state.provenance.snapshot().expect("provenance snapshot");
-        assert_eq!(provenance.entries.len(), 1);
-        provenance.validate_chain().expect("valid provenance chain");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0010, "signed_runner_endpoint_uses_server_time_and_persists_verified_result", "sorafs_cli.rs", 10, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "4a871fcfd0eee3570d841b81a83789eec7948b3f763965ba08e72c5542885ed6", "9b68e0d6360d19792a97539d2d4e974458ee2416f95a221c3d8e0dca30ecd876", 7 => { let (service, _provenance_root, manifest) = moderation_signed_runner_fixture_service(); let request_body = to_vec(&Value::Object(Map::from_iter([ ("subject".into(), Value::from("cid:production-subject")), ( "payload_b64".into(), Value::from(BASE64_STANDARD.encode(b"signed payload")), ), ("notes".into(), Value::from("operator-reviewed")), ]))) .expect("request JSON"); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/runner/screen-signed", &request_body, ); let response = moderation_runner_http_response(&service, &request, service.max_body_bytes); let (header, output) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}"); assert_eq!( output .get("payload_bytes_included") .and_then(Value::as_bool), Some(false) ); let encoded = output .get("signed_result_norito_b64") .and_then(Value::as_str) .expect("signed result bytes"); let bytes = BASE64_STANDARD.decode(encoded).expect("base64 result"); let result = decode_moderation_signed_result(&bytes, "test response") .expect("canonical signed result"); assert_eq!(result.body.subject, "cid:production-subject"); assert_eq!( result.body.subject_digest, *blake3_hash(b"signed payload").as_bytes() ); let state = service.signed.as_ref().expect("signed state"); result .validate( &manifest, state.signing_runner.trust_policy(), moderation_trusted_now_unix().expect("trusted time"), ) .expect("independent signed result validation"); let provenance = state.provenance.snapshot().expect("provenance snapshot"); assert_eq!(provenance.entries.len(), 1); provenance.validate_chain().expect("valid provenance chain"); let status = moderation_runner_status_json(&service, "ready", None); assert_eq!( status.get("signed_results").and_then(Value::as_bool), Some(true) ); assert_eq!( status.get("provenance_entry_count").and_then(Value::as_u64), Some(1) ); });
 
-        let status = moderation_runner_status_json(&service, "ready", None);
-        assert_eq!(
-            status.get("signed_results").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            status.get("provenance_entry_count").and_then(Value::as_u64),
-            Some(1)
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0011, "signed_runner_rejects_client_time_unsigned_route_and_unknown_fields", "sorafs_cli.rs", 11, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "69e3e1e475026c17365f088e77b2aae32226f5e982b1749ed0938e32cbad251a", "36702dea3106e94e3a753c1c6138d65112b43fd494eeef44f34ad7de3d16bc6d", 3 => { let (service, _provenance_root, _) = moderation_signed_runner_fixture_service(); let with_client_time = to_vec(&Value::Object(Map::from_iter([ ("subject".into(), Value::from("cid:subject")), ( "payload_b64".into(), Value::from(BASE64_STANDARD.encode(b"payload")), ), ("screened_at_unix".into(), Value::from(1_u64)), ]))) .expect("request JSON"); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/runner/screen-signed", &with_client_time, ); let response = moderation_runner_http_response(&service, &request, service.max_body_bytes); assert!( moderation_runner_response_parts(&response) .0 .starts_with("HTTP/1.1 400 Bad Request") ); let unsigned_request = moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", b"{}"); let unsigned_response = moderation_runner_http_response(&service, &unsigned_request, service.max_body_bytes); assert!( moderation_runner_response_parts(&unsigned_response) .0 .starts_with("HTTP/1.1 409 Conflict") ); assert_eq!( service .signed .as_ref() .expect("signed state") .provenance .snapshot() .expect("snapshot") .entries .len(), 0 ); });
 
-    #[test]
-    fn signed_runner_rejects_client_time_unsigned_route_and_unknown_fields() {
-        let (service, _provenance_root, _) = moderation_signed_runner_fixture_service();
-        let with_client_time = to_vec(&Value::Object(Map::from_iter([
-            ("subject".into(), Value::from("cid:subject")),
-            (
-                "payload_b64".into(),
-                Value::from(BASE64_STANDARD.encode(b"payload")),
-            ),
-            ("screened_at_unix".into(), Value::from(1_u64)),
-        ])))
-        .expect("request JSON");
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/runner/screen-signed",
-            &with_client_time,
-        );
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        assert!(
-            moderation_runner_response_parts(&response)
-                .0
-                .starts_with("HTTP/1.1 400 Bad Request")
-        );
-
-        let unsigned_request =
-            moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", b"{}");
-        let unsigned_response =
-            moderation_runner_http_response(&service, &unsigned_request, service.max_body_bytes);
-        assert!(
-            moderation_runner_response_parts(&unsigned_response)
-                .0
-                .starts_with("HTTP/1.1 409 Conflict")
-        );
-        assert_eq!(
-            service
-                .signed
-                .as_ref()
-                .expect("signed state")
-                .provenance
-                .snapshot()
-                .expect("snapshot")
-                .entries
-                .len(),
-            0
-        );
-    }
-
-    #[test]
-    fn signed_runner_fails_fast_when_signing_transaction_is_busy() {
-        let (service, _provenance_root, _) = moderation_signed_runner_fixture_service();
-        let state = service.signed.as_ref().expect("signed state");
-        let _held = state.transaction_guard.lock().expect("hold transaction");
-        let request_body = to_vec(&Value::Object(Map::from_iter([
-            ("subject".into(), Value::from("cid:subject")),
-            (
-                "payload_b64".into(),
-                Value::from(BASE64_STANDARD.encode(b"payload")),
-            ),
-        ])))
-        .expect("request JSON");
-        assert!(matches!(
-            moderation_runner_signed_screen_request_json(&service, &request_body)
-                .expect_err("busy signer fails fast"),
-            ModerationSignedRunnerRequestError::Unavailable(_)
-        ));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0012, "signed_runner_fails_fast_when_signing_transaction_is_busy", "sorafs_cli.rs", 12, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "565217f8d76d22a2bd2bc73021ec2dc6e9b79035630d0e4d3733d926e06a2b4b", "05fd0a0e6b19933f343e2e648a0b662ce1dea9f386c7fbeab9384911c32749e0", 1 => { let (service, _provenance_root, _) = moderation_signed_runner_fixture_service(); let state = service.signed.as_ref().expect("signed state"); let _held = state.transaction_guard.lock().expect("hold transaction"); let request_body = to_vec(&Value::Object(Map::from_iter([ ("subject".into(), Value::from("cid:subject")), ( "payload_b64".into(), Value::from(BASE64_STANDARD.encode(b"payload")), ), ]))) .expect("request JSON"); assert!(matches!( moderation_runner_signed_screen_request_json(&service, &request_body) .expect_err("busy signer fails fast"), ModerationSignedRunnerRequestError::Unavailable(_) )); });
 
     fn moderation_authenticated_committee_fixture_service() -> (
         ModerationCommitteeService,
@@ -13622,112 +13201,9 @@ mod manifest_tests {
         .expect("committee request JSON")
     }
 
-    #[test]
-    fn authenticated_committee_endpoint_verifies_quorum_and_persists_full_provenance() {
-        let (service, _provenance_root, results) =
-            moderation_authenticated_committee_fixture_service();
-        let body = authenticated_committee_request(&results);
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/committee/aggregate-authenticated",
-            &body,
-        );
-        let response =
-            moderation_committee_http_response(&service, &request, service.max_body_bytes);
-        let (header, output) = moderation_runner_response_parts(&response);
-        assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}");
-        assert_eq!(
-            output.get("distinct_signer_count").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            output
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        let encoded = output
-            .get("aggregate_norito_b64")
-            .and_then(Value::as_str)
-            .expect("aggregate bytes");
-        let bytes = BASE64_STANDARD.decode(encoded).expect("base64 aggregate");
-        let aggregate: ModerationCommitteeAggregateV1 =
-            decode_from_bytes(&bytes).expect("decode aggregate");
-        assert_eq!(aggregate.members.len(), 2);
-        assert_eq!(
-            aggregate.computed_aggregate_digest().unwrap(),
-            aggregate.aggregate_digest
-        );
-        let state = service.authenticated.as_ref().expect("authenticated state");
-        let provenance = state.provenance.snapshot().expect("snapshot");
-        assert_eq!(provenance.entries.len(), 3);
-        provenance.validate_chain().expect("valid chain");
-        assert!(matches!(
-            &provenance.entries[2].payload,
-            iroha_data_model::sorafs::moderation::ModerationProvenancePayloadV1::CommitteeAggregate(
-                _
-            )
-        ));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0013, "authenticated_committee_endpoint_verifies_quorum_and_persists_full_provenance", "sorafs_cli.rs", 13, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7548bbd6695b4b08e100249b8892f2d1c0e40ef6bda654354676d31a5360ba21", "d5b17139294f00a9ea95894054b01e8c187ce1487e63c05712d79080556a3478", 7 => { let (service, _provenance_root, results) = moderation_authenticated_committee_fixture_service(); let body = authenticated_committee_request(&results); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/committee/aggregate-authenticated", &body, ); let response = moderation_committee_http_response(&service, &request, service.max_body_bytes); let (header, output) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 200 OK"), "{header}"); assert_eq!( output.get("distinct_signer_count").and_then(Value::as_u64), Some(2) ); assert_eq!( output .get("payload_bytes_included") .and_then(Value::as_bool), Some(false) ); let encoded = output .get("aggregate_norito_b64") .and_then(Value::as_str) .expect("aggregate bytes"); let bytes = BASE64_STANDARD.decode(encoded).expect("base64 aggregate"); let aggregate: ModerationCommitteeAggregateV1 = decode_from_bytes(&bytes).expect("decode aggregate"); assert_eq!(aggregate.members.len(), 2); assert_eq!( aggregate.computed_aggregate_digest().unwrap(), aggregate.aggregate_digest ); let state = service.authenticated.as_ref().expect("authenticated state"); let provenance = state.provenance.snapshot().expect("snapshot"); assert_eq!(provenance.entries.len(), 3); provenance.validate_chain().expect("valid chain"); assert!(matches!( &provenance.entries[2].payload, iroha_data_model::sorafs::moderation::ModerationProvenancePayloadV1::CommitteeAggregate( _ ) )); });
 
-    #[test]
-    fn authenticated_committee_rejects_duplicate_signer_payload_bytes_and_legacy_route() {
-        let (service, _provenance_root, results) =
-            moderation_authenticated_committee_fixture_service();
-        let duplicate_body =
-            authenticated_committee_request(&[results[0].clone(), results[0].clone()]);
-        let duplicate_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/committee/aggregate-authenticated",
-            &duplicate_body,
-        );
-        let duplicate_response = moderation_committee_http_response(
-            &service,
-            &duplicate_request,
-            service.max_body_bytes,
-        );
-        assert!(
-            moderation_runner_response_parts(&duplicate_response)
-                .0
-                .starts_with("HTTP/1.1 400 Bad Request")
-        );
-
-        let payload_body = to_vec(&Value::Object(Map::from_iter([
-            ("signed_results_norito_b64".into(), Value::Array(Vec::new())),
-            ("payload_b64".into(), Value::from("c2VjcmV0")),
-        ])))
-        .expect("payload request");
-        assert!(matches!(
-            moderation_committee_authenticated_request_json(&service, &payload_body)
-                .expect_err("payload bytes forbidden"),
-            ModerationAuthenticatedCommitteeRequestError::BadRequest(_)
-        ));
-
-        let legacy_request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/committee/aggregate",
-            b"{}",
-        );
-        let legacy_response =
-            moderation_committee_http_response(&service, &legacy_request, service.max_body_bytes);
-        assert!(
-            moderation_runner_response_parts(&legacy_response)
-                .0
-                .starts_with("HTTP/1.1 409 Conflict")
-        );
-        assert_eq!(
-            service
-                .authenticated
-                .as_ref()
-                .expect("authenticated state")
-                .provenance
-                .snapshot()
-                .expect("snapshot")
-                .entries
-                .len(),
-            0
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0014, "authenticated_committee_rejects_duplicate_signer_payload_bytes_and_legacy_route", "sorafs_cli.rs", 14, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "62257b024a6e365dc15739728221c7d344f6391fdeb9816fe0d30183bdc5ee49", "20d1643bbeb4e2c5312c3e91d1be8054f221f4f15639d754f8b889c8767ba567", 4 => { let (service, _provenance_root, results) = moderation_authenticated_committee_fixture_service(); let duplicate_body = authenticated_committee_request(&[results[0].clone(), results[0].clone()]); let duplicate_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/committee/aggregate-authenticated", &duplicate_body, ); let duplicate_response = moderation_committee_http_response( &service, &duplicate_request, service.max_body_bytes, ); assert!( moderation_runner_response_parts(&duplicate_response) .0 .starts_with("HTTP/1.1 400 Bad Request") ); let payload_body = to_vec(&Value::Object(Map::from_iter([ ("signed_results_norito_b64".into(), Value::Array(Vec::new())), ("payload_b64".into(), Value::from("c2VjcmV0")), ]))) .expect("payload request"); assert!(matches!( moderation_committee_authenticated_request_json(&service, &payload_body) .expect_err("payload bytes forbidden"), ModerationAuthenticatedCommitteeRequestError::BadRequest(_) )); let legacy_request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/committee/aggregate", b"{}", ); let legacy_response = moderation_committee_http_response(&service, &legacy_request, service.max_body_bytes); assert!( moderation_runner_response_parts(&legacy_response) .0 .starts_with("HTTP/1.1 409 Conflict") ); assert_eq!( service .authenticated .as_ref() .expect("authenticated state") .provenance .snapshot() .expect("snapshot") .entries .len(), 0 ); });
 
     fn moderation_runner_canary_fixture_server(
         manifest: ModerationReproManifestV1,
@@ -13859,664 +13335,37 @@ mod manifest_tests {
         fs::write(path, format!("{rendered}\n")).expect("write moderation JSON");
     }
 
-    #[test]
-    fn moderation_runner_status_endpoint_reports_locked_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
-        let request =
-            moderation_runner_http_request("GET", "/v1/sorafs/moderation/runner/status", &[]);
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0015, "moderation_runner_status_endpoint_reports_locked_manifest", "sorafs_cli.rs", 15, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "43ba1978d879c182eacbfc822b43124222738349358a78c893829713a9cd0b95", "344a0fea1654f07e457e255606d58e4a231fdc503514a6235d1a21bfec234b85", 4 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest.clone()); let request = moderation_runner_http_request("GET", "/v1/sorafs/moderation/runner/status", &[]); let response = moderation_runner_http_response(&service, &request, service.max_body_bytes); let (header, body) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!( body.get("schema").and_then(Value::as_str), Some("sorafs.moderation.runner.status.v1") ); assert_eq!( body.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!( body.get("outbound_network").and_then(Value::as_str), Some("model_engine_none_process_policy_required") ); });
 
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&response);
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0016, "moderation_runner_screen_endpoint_matches_local_runner", "sorafs_cli.rs", 16, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "453272c5aadba926b953bd9da30b0e06e2c63da60a84245d208fb54953ca65d7", "5c69428483d0c0bbe6d712e1e725e0564679406cd3a349189f4508d52cbbf713", 3 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest.clone()); let payload = b"runner service moderation payload"; let body = norito::json::to_vec(&norito::json!({ "subject": "cid:bafy-runner-service", "payload_b64": (BASE64_STANDARD.encode(payload)), "screened_at_unix": 1_800_002_000_u64, "notes": "service fixture" })) .expect("screen request JSON"); let request = moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", &body); let response = moderation_runner_http_response(&service, &request, service.max_body_bytes); let (header, actual) = moderation_runner_response_parts(&response); let expected = moderation_local_runner_screening_json( &service.runner, payload, "cid:bafy-runner-service", 1_800_002_000, Some("service fixture"), service.max_payload_bytes, ) .expect("expected runner output"); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!(actual, expected); assert_eq!( actual.get("subject_digest_hex").and_then(Value::as_str), Some(hex_encode(blake3_hash(payload).as_bytes()).as_str()) ); });
 
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            body.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.status.v1")
-        );
-        assert_eq!(
-            body.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            body.get("outbound_network").and_then(Value::as_str),
-            Some("model_engine_none_process_policy_required")
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0017, "moderation_runner_grpc_status_reports_locked_manifest", "sorafs_cli.rs", 17, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "9bd9a4044666a85e45d33262f710ef34ae00957807d66ed2472757d24602fb89", "db85446f42b25db9c31f51c799e56e3380ad8ec23c3e06e8aa2c600f99d510cb", 8 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest.clone()); let response = moderation_runner_status_proto(&service, "ready", Some("127.0.0.1:9199")); assert_eq!(response.schema, "sorafs.moderation.runner.status.v1"); assert_eq!(response.status, "ready"); assert_eq!( response.manifest_id_hex, hex_encode(manifest.body.manifest_id) ); assert_eq!( response.runner_hash_hex, hex_encode(manifest.body.runner_hash) ); assert_eq!( response.outbound_network, "model_engine_none_process_policy_required" ); assert_eq!(response.listen, "127.0.0.1:9199"); assert_eq!( response.max_grpc_in_flight, u64::try_from(MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT).expect("limit fits u64") ); assert_eq!( response.max_grpc_response_bytes, u64::try_from(MODERATION_RUNNER_MAX_GRPC_RESPONSE_BYTES).expect("limit fits u64") ); });
 
-    #[test]
-    fn moderation_runner_screen_endpoint_matches_local_runner() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
-        let payload = b"runner service moderation payload";
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "cid:bafy-runner-service",
-            "payload_b64": (BASE64_STANDARD.encode(payload)),
-            "screened_at_unix": 1_800_002_000_u64,
-            "notes": "service fixture"
-        }))
-        .expect("screen request JSON");
-        let request =
-            moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", &body);
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0018, "moderation_runner_grpc_screen_matches_local_runner", "sorafs_cli.rs", 18, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8a41cde257bdf3df69a4e2770d188c8694304f3951fdd10a0cddf14940074dfa", "4ad9e7089eb9dfdc26d4c3f3d2adc460cace5f51b5ecf164feabd88ae8d22d91", 13 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest.clone()); let payload = b"runner grpc moderation payload".to_vec(); let response = moderation_runner_screen_request_proto( &service, ModerationRunnerScreenRequest { subject: "cid:bafy-runner-grpc".to_string(), payload: payload.clone(), screened_at_unix: 1_800_002_100, notes: Some("grpc fixture".to_string()), }, ) .expect("gRPC screen succeeds"); let expected = moderation_runner_screen_proto_from_json( &moderation_local_runner_screening_json( &service.runner, &payload, "cid:bafy-runner-grpc", 1_800_002_100, Some("grpc fixture"), service.max_payload_bytes, ) .expect("local runner output"), ) .expect("expected proto output"); assert_eq!(response.subject, expected.subject); assert_eq!(response.subject_digest_hex, expected.subject_digest_hex); assert_eq!(response.manifest_id_hex, expected.manifest_id_hex); assert_eq!(response.runner_hash_hex, expected.runner_hash_hex); assert_eq!(response.combined_score_bps, expected.combined_score_bps); assert_eq!(response.verdict, expected.verdict); assert_eq!(response.screened_at_unix, expected.screened_at_unix); assert_eq!(response.evidence_digest_hex, expected.evidence_digest_hex); assert_eq!(response.policy_digest_hex, expected.policy_digest_hex); assert_eq!(response.notes, expected.notes); assert_eq!(response.model_scores, expected.model_scores); assert_eq!( response.subject_digest_hex, hex_encode(blake3_hash(&payload).as_bytes()) ); assert_eq!(response.notes.as_deref(), Some("grpc fixture")); });
 
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        let (header, actual) = moderation_runner_response_parts(&response);
-        let expected = moderation_local_runner_screening_json(
-            &service.runner,
-            payload,
-            "cid:bafy-runner-service",
-            1_800_002_000,
-            Some("service fixture"),
-            service.max_payload_bytes,
-        )
-        .expect("expected runner output");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0019, "moderation_runner_grpc_screen_rejects_payload_over_limit", "sorafs_cli.rs", 19, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "829768ffd5e066e717cf088190fda355207e7fe1afe6580f27f44ac79149eb0e", "061f710555fec43d95984809ceadbe57cc6d3ee4c931ead5d5f5817575527786", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let mut service = moderation_runner_fixture_service(manifest); service.max_body_bytes = 4; let error = match moderation_runner_screen_request_proto( &service, ModerationRunnerScreenRequest { subject: "cid:bafy-runner-grpc".to_string(), payload: b"oversized".to_vec(), screened_at_unix: 1_800_002_101, notes: None, }, ) { Ok(_) => panic!("oversized payload should fail"), Err(error) => error, }; assert!(error.contains("payload exceeds configured maximum")); });
 
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(actual, expected);
-        assert_eq!(
-            actual.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0020, "moderation_runner_grpc_maximum_text_response_fits_the_transport_cap", "sorafs_cli.rs", 20, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d1c8436b28b49ddda2d3f466626f142c2d2003511d8496b94c4bfbde2af9d7d7", "461bbd5b652b796d85a3f60ad315de35777ad754c7aa83a483706f2cdb617548", 1 => { let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture()); let response = moderation_runner_screen_request_proto( &service, ModerationRunnerScreenRequest { subject: "s".repeat(MODERATION_RUNNER_MAX_SUBJECT_BYTES), payload: b"payload".to_vec(), screened_at_unix: 1, notes: Some("n".repeat(MODERATION_RUNNER_MAX_NOTES_BYTES)), }, ) .expect("maximum bounded text response"); assert!( <ModerationRunnerScreenResponse as prost::Message>::encoded_len(&response) < MODERATION_RUNNER_MAX_GRPC_RESPONSE_BYTES ); });
 
-    #[test]
-    fn moderation_runner_grpc_status_reports_locked_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0021, "moderation_runner_screen_requires_explicit_timestamp", "sorafs_cli.rs", 21, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cf28a51fdc59cb8d3b8f47335262eddf1c8bde110403e1bc8a56b2c87c2e3b49", "b7f7e686f248a148e052e4709aa0baca0519fe3211edf27013fdac51b345abb0", 2 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest); let body = norito::json::to_vec(&norito::json!({ "subject": "cid:bafy-runner-service", "payload_b64": (BASE64_STANDARD.encode(b"payload")), })) .expect("screen request JSON"); let request = moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", &body); let response = moderation_runner_http_response(&service, &request, service.max_body_bytes); let (header, body) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 400 Bad Request")); assert!( body.get("message") .and_then(Value::as_str) .expect("error message") .contains("screened_at_unix") ); });
 
-        let response = moderation_runner_status_proto(&service, "ready", Some("127.0.0.1:9199"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0022, "moderation_runner_rejects_body_over_limit", "sorafs_cli.rs", 22, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "78a59f03086a899ed1b0512a748e31db2da35bc26fd34944f3828fb604a1d617", "b75a17dbd539da96c5ce1922b93df55c5d1a04b4afaaa0bdcf443d4025e7a518", 2 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_runner_fixture_service(manifest); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/runner/screen", b"0123456789", ); let response = moderation_runner_http_response(&service, &request, 4); let (header, body) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 413 Payload Too Large")); assert_eq!(body.get("status").and_then(Value::as_str), Some("error")); });
 
-        assert_eq!(response.schema, "sorafs.moderation.runner.status.v1");
-        assert_eq!(response.status, "ready");
-        assert_eq!(
-            response.manifest_id_hex,
-            hex_encode(manifest.body.manifest_id)
-        );
-        assert_eq!(
-            response.runner_hash_hex,
-            hex_encode(manifest.body.runner_hash)
-        );
-        assert_eq!(
-            response.outbound_network,
-            "model_engine_none_process_policy_required"
-        );
-        assert_eq!(response.listen, "127.0.0.1:9199");
-        assert_eq!(
-            response.max_grpc_in_flight,
-            u64::try_from(MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT).expect("limit fits u64")
-        );
-        assert_eq!(
-            response.max_grpc_response_bytes,
-            u64::try_from(MODERATION_RUNNER_MAX_GRPC_RESPONSE_BYTES).expect("limit fits u64")
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0023, "moderation_http_limits_are_exact_bounded_and_overflow_safe", "sorafs_cli.rs", 23, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e6bebb4e3913d753fca7fd929e0299df38cb7c824a189c47d85d6ea27a05cf5f", "08b9b6cbfd3dee41c3f139d1748c3c4482794783109071d938d4e1fa34c938cf", 5 => { assert_eq!( moderation_http_hard_limit(4, "test").expect("small hard limit"), 4 + MODERATION_RUNNER_MAX_HEADER_BYTES + 4 ); assert!(moderation_http_hard_limit(usize::MAX, "test").is_err()); assert_eq!( parse_moderation_max_body_bytes( &MODERATION_RUNNER_HARD_MAX_BODY_BYTES.to_string(), "test", ) .expect("exact hard maximum"), MODERATION_RUNNER_HARD_MAX_BODY_BYTES ); assert!(parse_moderation_max_body_bytes("0", "test").is_err()); assert!( parse_moderation_max_body_bytes( &(MODERATION_RUNNER_HARD_MAX_BODY_BYTES + 1).to_string(), "test", ) .is_err() ); });
 
-    #[test]
-    fn moderation_runner_grpc_screen_matches_local_runner() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest.clone());
-        let payload = b"runner grpc moderation payload".to_vec();
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0024, "moderation_runner_http_parser_rejects_smuggling_and_malformed_frames", "sorafs_cli.rs", 24, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "aa7e9efcae584c6c9f088213551897f6f3fddfd2564f59ce7da006211b82f99c", "e242da77785d27923ccbbc842e971e2b814c65c04650570068bcc499171bd824", 2 => { let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture()); let malformed = [ b"GET /healthz HTTP/1.1\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nHost: second.local\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: \r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 00\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: +0\r\n\r\n".as_slice(), b"POST /v1/sorafs/moderation/runner/screen HTTP/1.1\r\nHost: runner.local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nMalformed\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\n folded: value\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1 extra\r\nHost: runner.local\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.0\r\nHost: runner.local\r\n\r\n".as_slice(), b"GE\tT /healthz HTTP/1.1\r\nHost: runner.local\r\n\r\n".as_slice(), b"GET /healthz?ignored=true HTTP/1.1\r\nHost: runner.local\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 0\r\n\r\nX".as_slice(), b"GET /healthz HTTP/1.1\r\nBad Header: value\r\nHost: runner.local\r\n\r\n".as_slice(), b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nX-Null: bad\0value\r\n\r\n".as_slice(), ]; for request in malformed { let response = moderation_runner_http_response(&service, request, 4096); assert!( response.starts_with(b"HTTP/1.1 400 Bad Request"), "malformed request was not rejected: {}", String::from_utf8_lossy(request) ); } let mut oversized_header = b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nX-Fill: ".to_vec(); oversized_header.extend(vec![b'a'; MODERATION_RUNNER_MAX_HEADER_BYTES]); oversized_header.extend_from_slice(b"\r\n\r\n"); let response = moderation_runner_http_response(&service, &oversized_header, 4096); assert!(response.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large")); });
 
-        let response = moderation_runner_screen_request_proto(
-            &service,
-            ModerationRunnerScreenRequest {
-                subject: "cid:bafy-runner-grpc".to_string(),
-                payload: payload.clone(),
-                screened_at_unix: 1_800_002_100,
-                notes: Some("grpc fixture".to_string()),
-            },
-        )
-        .expect("gRPC screen succeeds");
-        let expected = moderation_runner_screen_proto_from_json(
-            &moderation_local_runner_screening_json(
-                &service.runner,
-                &payload,
-                "cid:bafy-runner-grpc",
-                1_800_002_100,
-                Some("grpc fixture"),
-                service.max_payload_bytes,
-            )
-            .expect("local runner output"),
-        )
-        .expect("expected proto output");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0025, "moderation_runner_rejects_noncanonical_request_text", "sorafs_cli.rs", 25, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5062cb65780964c85df2a03bfbe03b3a100d9e95d9efacc13c476741a8a88a03", "fad07158d9f12bad78119ca10d8eb31cc4fb11e3b2ffde4339b04fdce2cd156e", 7 => { let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture()); for (subject, notes) in [ (" padded", Some("notes")), ("subject", Some("notes\nwith-control")), ] { let body = norito::json::to_vec(&norito::json!({ "subject": subject, "payload_b64": (BASE64_STANDARD.encode(b"payload")), "screened_at_unix": 1_u64, "notes": notes, })) .expect("request JSON"); assert!(moderation_runner_screen_request_json(&service, &body).is_err()); } let oversized_subject = "x".repeat(MODERATION_RUNNER_MAX_SUBJECT_BYTES + 1); let body = norito::json::to_vec(&norito::json!({ "subject": oversized_subject, "payload_b64": (BASE64_STANDARD.encode(b"payload")), "screened_at_unix": 1_u64, })) .expect("request JSON"); assert!(moderation_runner_screen_request_json(&service, &body).is_err()); let body = norito::json::to_vec(&norito::json!({ "subject": "subject", "payload_b64": (BASE64_STANDARD.encode(b"payload")), "screened_at_unix": 1_u64, "unexpected": true, })) .expect("request JSON"); assert!(moderation_runner_screen_request_json(&service, &body).is_err()); let body = norito::json::to_vec(&norito::json!({ "subject": "subject", "payload_b64": ("A".repeat(8192)), "screened_at_unix": 1_u64, })) .expect("request JSON"); let error = moderation_runner_screen_request_json(&service, &body) .expect_err("oversized decoded payload estimate must fail before allocation"); assert!(error.contains("can decode beyond")); let body = norito::json::to_vec(&norito::json!({ "subject": "subject", "payload_b64": (BASE64_STANDARD.encode(b"payload")), "screened_at_unix": 0_u64, })) .expect("request JSON"); assert!(moderation_runner_screen_request_json(&service, &body).is_err()); let body = norito::json::to_vec(&norito::json!({ "subject": "subject", "payload_b64": (BASE64_STANDARD.encode(b"payload")), "screened_at_unix": 1_u64, "notes": ("x".repeat(MODERATION_RUNNER_MAX_NOTES_BYTES + 1)), })) .expect("request JSON"); assert!(moderation_runner_screen_request_json(&service, &body).is_err()); assert!( moderation_runner_screen_request_proto( &service, ModerationRunnerScreenRequest { subject: " padded".to_owned(), payload: b"payload".to_vec(), screened_at_unix: 1, notes: None, }, ) .is_err() ); });
 
-        assert_eq!(response.subject, expected.subject);
-        assert_eq!(response.subject_digest_hex, expected.subject_digest_hex);
-        assert_eq!(response.manifest_id_hex, expected.manifest_id_hex);
-        assert_eq!(response.runner_hash_hex, expected.runner_hash_hex);
-        assert_eq!(response.combined_score_bps, expected.combined_score_bps);
-        assert_eq!(response.verdict, expected.verdict);
-        assert_eq!(response.screened_at_unix, expected.screened_at_unix);
-        assert_eq!(response.evidence_digest_hex, expected.evidence_digest_hex);
-        assert_eq!(response.policy_digest_hex, expected.policy_digest_hex);
-        assert_eq!(response.notes, expected.notes);
-        assert_eq!(response.model_scores, expected.model_scores);
-        assert_eq!(
-            response.subject_digest_hex,
-            hex_encode(blake3_hash(&payload).as_bytes())
-        );
-        assert_eq!(response.notes.as_deref(), Some("grpc fixture"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0026, "moderation_runner_connection_admission_is_bounded", "sorafs_cli.rs", 26, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8207fefb0743045dea351a6c9b5da846ef8d388317009ba515a2bc3f92c22ef2", "094b637017b7b4c315549262386432c7fb96865792558f8ffece8fd15f0a9757", 4 => { let active = Arc::new(AtomicUsize::new(0)); let mut permits = Vec::new(); for _ in 0..MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS { permits.push( moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS) .expect("connection within the hard limit must be admitted"), ); } assert!( moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS) .is_none() ); assert_eq!( active.load(AtomicOrdering::Acquire), MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS ); permits.pop(); assert_eq!( active.load(AtomicOrdering::Acquire), MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS - 1 ); let replacement = moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS) .expect("dropping a permit must release capacity"); drop(replacement); drop(permits); assert_eq!(active.load(AtomicOrdering::Acquire), 0); });
 
-    #[test]
-    fn moderation_runner_grpc_screen_rejects_payload_over_limit() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let mut service = moderation_runner_fixture_service(manifest);
-        service.max_body_bytes = 4;
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0027, "moderation_runner_grpc_rejects_work_above_the_in_flight_limit", "sorafs_cli.rs", 27, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "27c5537be4741d18f0b08291c5fbe8eb0606689e96f90b54cd42706edcd574db", "badff8f97a3ac75570e078ae96f07bf649291c6561915eb93ccf18e1a28b8c4b", 2 => { let in_flight = Arc::new(AtomicUsize::new(MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT)); let handler = ModerationRunnerGrpcHandler { service: Arc::new(moderation_runner_fixture_service( signed_moderation_repro_manifest_fixture(), )), listen: MODERATION_RUNNER_GRPC_DEFAULT_LISTEN.to_owned(), in_flight: Arc::clone(&in_flight), }; let request = tonic::Request::new(ModerationRunnerScreenRequest { subject: "cid:bafy-overload".to_owned(), payload: b"must not be evaluated".to_vec(), screened_at_unix: 1, notes: None, }); let result = Runtime::new().expect("Tokio runtime").block_on( moderation_runner_grpc::runner_server::Runner::screen(&handler, request), ); let error = match result { Ok(_) => panic!("saturated gRPC runner must fail closed"), Err(error) => error, }; assert_eq!(error.code(), tonic::Code::ResourceExhausted); assert_eq!( in_flight.load(AtomicOrdering::Acquire), MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT, "a rejected call must not perturb the active-work counter" ); });
 
-        let error = match moderation_runner_screen_request_proto(
-            &service,
-            ModerationRunnerScreenRequest {
-                subject: "cid:bafy-runner-grpc".to_string(),
-                payload: b"oversized".to_vec(),
-                screened_at_unix: 1_800_002_101,
-                notes: None,
-            },
-        ) {
-            Ok(_) => panic!("oversized payload should fail"),
-            Err(error) => error,
-        };
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0028, "moderation_runner_bundle_emits_supervised_artifacts", "sorafs_cli.rs", 28, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0783fbf8c0eb7f4a218d93a6c0ddb0b32706fdc4dde41089f43ccc5fcaae5ed9", "37f443068cf39da262223936d5acaf1df2f8e18d9fd7fc3b015f893d9bd0fc92", 21 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("repro.json"); let bundle_dir = temp.path().join("runner-bundle"); let artifact_root = temp.path().join("source-artifacts"); write_moderation_model_artifacts_fixture(&artifact_root); fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); moderation_runner_bundle(vec![ format!("--manifest={}", manifest_path.display()), format!("--artifact-root={}", artifact_root.display()), format!("--bundle-out={}", bundle_dir.display()), "--listen=127.0.0.1:9195".to_string(), "--max-body-bytes=8192".to_string(), "--binary=/opt/sora/bin/sorafs_cli".to_string(), "--service-name=org.sora.sorafs.runner-test".to_string(), "--service-user=sorafs-runner".to_string(), "--service-group=sorafs-runner".to_string(), ]) .expect("runner bundle succeeds"); let manifest_copy = bundle_dir.join("manifest.json"); let env = fs::read_to_string(bundle_dir.join("runner.env")).expect("runner env"); let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script"); let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.service")) .expect("systemd unit"); let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.plist")) .expect("launchd plist"); let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme"); let metadata: Value = norito::json::from_str( &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"), ) .expect("parse bundle metadata"); assert!(manifest_copy.exists()); assert!(bundle_dir.join("artifacts/model-11.norito").exists()); assert!(bundle_dir.join("artifacts/model-44.norito").exists()); assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'")); assert!(env.contains("SORAFS_RUNNER_LISTEN='127.0.0.1:9195'")); assert!(run_script.contains("moderation runner-serve")); assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\"")); assert!(run_script.contains("--format=json")); assert!(systemd.contains("NoNewPrivileges=true")); assert!(systemd.contains("IPAddressDeny=any")); assert!(systemd.contains("IPAddressAllow=localhost")); assert!(systemd.contains("EnvironmentFile=")); assert!(systemd.contains("User=sorafs-runner")); assert!(launchd.contains("<key>KeepAlive</key>")); assert!(readme.contains("SoraFS Moderation Runner Bundle")); let object = metadata.as_object().expect("metadata object"); assert_eq!( object.get("schema").and_then(Value::as_str), Some("sorafs.moderation.runner.bundle.v1") ); assert_eq!( object.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!( object.get("listen").and_then(Value::as_str), Some("127.0.0.1:9195") ); let files = match object.get("files") { Some(Value::Array(values)) => values, other => panic!("expected files array, got {other:?}"), }; assert!( files .iter() .any(|value| value.as_str() == Some("manifest.json")) ); assert!(files.iter().any(|value| value.as_str() == Some("run.sh"))); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; let mode = fs::metadata(bundle_dir.join("run.sh")) .expect("run script metadata") .permissions() .mode(); assert_ne!(mode & 0o111, 0, "run.sh should be executable"); } });
 
-        assert!(error.contains("payload exceeds configured maximum"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0029, "moderation_runner_bundle_rejects_invalid_service_name", "sorafs_cli.rs", 29, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0765c01dd32faa47828b61839bfa673a65026d986f2e8fbb52a810a4336e8b69", "cc4a116501dcf75ce875e7c739ad0ba8f9ad7a375ae4af287ed7b46bfd66c2da", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("repro.json"); fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); let err = moderation_runner_bundle(vec![ format!("--manifest={}", manifest_path.display()), format!( "--bundle-out={}", temp.path().join("runner-bundle").display() ), "--service-name=bad/name".to_string(), ]) .expect_err("invalid service name rejected"); assert!(err.contains("--service-name"), "unexpected error: {err}"); });
 
-    #[test]
-    fn moderation_runner_grpc_maximum_text_response_fits_the_transport_cap() {
-        let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture());
-        let response = moderation_runner_screen_request_proto(
-            &service,
-            ModerationRunnerScreenRequest {
-                subject: "s".repeat(MODERATION_RUNNER_MAX_SUBJECT_BYTES),
-                payload: b"payload".to_vec(),
-                screened_at_unix: 1,
-                notes: Some("n".repeat(MODERATION_RUNNER_MAX_NOTES_BYTES)),
-            },
-        )
-        .expect("maximum bounded text response");
-
-        assert!(
-            <ModerationRunnerScreenResponse as prost::Message>::encoded_len(&response)
-                < MODERATION_RUNNER_MAX_GRPC_RESPONSE_BYTES
-        );
-    }
-
-    #[test]
-    fn moderation_runner_screen_requires_explicit_timestamp() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest);
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "cid:bafy-runner-service",
-            "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-        }))
-        .expect("screen request JSON");
-        let request =
-            moderation_runner_http_request("POST", "/v1/sorafs/moderation/runner/screen", &body);
-
-        let response = moderation_runner_http_response(&service, &request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 400 Bad Request"));
-        assert!(
-            body.get("message")
-                .and_then(Value::as_str)
-                .expect("error message")
-                .contains("screened_at_unix")
-        );
-    }
-
-    #[test]
-    fn moderation_runner_rejects_body_over_limit() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_runner_fixture_service(manifest);
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/runner/screen",
-            b"0123456789",
-        );
-
-        let response = moderation_runner_http_response(&service, &request, 4);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 413 Payload Too Large"));
-        assert_eq!(body.get("status").and_then(Value::as_str), Some("error"));
-    }
-
-    #[test]
-    fn moderation_http_limits_are_exact_bounded_and_overflow_safe() {
-        assert_eq!(
-            moderation_http_hard_limit(4, "test").expect("small hard limit"),
-            4 + MODERATION_RUNNER_MAX_HEADER_BYTES + 4
-        );
-        assert!(moderation_http_hard_limit(usize::MAX, "test").is_err());
-        assert_eq!(
-            parse_moderation_max_body_bytes(
-                &MODERATION_RUNNER_HARD_MAX_BODY_BYTES.to_string(),
-                "test",
-            )
-            .expect("exact hard maximum"),
-            MODERATION_RUNNER_HARD_MAX_BODY_BYTES
-        );
-        assert!(parse_moderation_max_body_bytes("0", "test").is_err());
-        assert!(
-            parse_moderation_max_body_bytes(
-                &(MODERATION_RUNNER_HARD_MAX_BODY_BYTES + 1).to_string(),
-                "test",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn moderation_runner_http_parser_rejects_smuggling_and_malformed_frames() {
-        let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture());
-        let malformed = [
-            b"GET /healthz HTTP/1.1\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nHost: second.local\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: \r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 00\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: +0\r\n\r\n".as_slice(),
-            b"POST /v1/sorafs/moderation/runner/screen HTTP/1.1\r\nHost: runner.local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nMalformed\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\n folded: value\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1 extra\r\nHost: runner.local\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.0\r\nHost: runner.local\r\n\r\n".as_slice(),
-            b"GE\tT /healthz HTTP/1.1\r\nHost: runner.local\r\n\r\n".as_slice(),
-            b"GET /healthz?ignored=true HTTP/1.1\r\nHost: runner.local\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nContent-Length: 0\r\n\r\nX".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nBad Header: value\r\nHost: runner.local\r\n\r\n".as_slice(),
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nX-Null: bad\0value\r\n\r\n".as_slice(),
-        ];
-        for request in malformed {
-            let response = moderation_runner_http_response(&service, request, 4096);
-            assert!(
-                response.starts_with(b"HTTP/1.1 400 Bad Request"),
-                "malformed request was not rejected: {}",
-                String::from_utf8_lossy(request)
-            );
-        }
-
-        let mut oversized_header =
-            b"GET /healthz HTTP/1.1\r\nHost: runner.local\r\nX-Fill: ".to_vec();
-        oversized_header.extend(vec![b'a'; MODERATION_RUNNER_MAX_HEADER_BYTES]);
-        oversized_header.extend_from_slice(b"\r\n\r\n");
-        let response = moderation_runner_http_response(&service, &oversized_header, 4096);
-        assert!(response.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large"));
-    }
-
-    #[test]
-    fn moderation_runner_rejects_noncanonical_request_text() {
-        let service = moderation_runner_fixture_service(signed_moderation_repro_manifest_fixture());
-        for (subject, notes) in [
-            (" padded", Some("notes")),
-            ("subject", Some("notes\nwith-control")),
-        ] {
-            let body = norito::json::to_vec(&norito::json!({
-                "subject": subject,
-                "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-                "screened_at_unix": 1_u64,
-                "notes": notes,
-            }))
-            .expect("request JSON");
-            assert!(moderation_runner_screen_request_json(&service, &body).is_err());
-        }
-
-        let oversized_subject = "x".repeat(MODERATION_RUNNER_MAX_SUBJECT_BYTES + 1);
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": oversized_subject,
-            "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-            "screened_at_unix": 1_u64,
-        }))
-        .expect("request JSON");
-        assert!(moderation_runner_screen_request_json(&service, &body).is_err());
-
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "subject",
-            "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-            "screened_at_unix": 1_u64,
-            "unexpected": true,
-        }))
-        .expect("request JSON");
-        assert!(moderation_runner_screen_request_json(&service, &body).is_err());
-
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "subject",
-            "payload_b64": ("A".repeat(8192)),
-            "screened_at_unix": 1_u64,
-        }))
-        .expect("request JSON");
-        let error = moderation_runner_screen_request_json(&service, &body)
-            .expect_err("oversized decoded payload estimate must fail before allocation");
-        assert!(error.contains("can decode beyond"));
-
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "subject",
-            "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-            "screened_at_unix": 0_u64,
-        }))
-        .expect("request JSON");
-        assert!(moderation_runner_screen_request_json(&service, &body).is_err());
-
-        let body = norito::json::to_vec(&norito::json!({
-            "subject": "subject",
-            "payload_b64": (BASE64_STANDARD.encode(b"payload")),
-            "screened_at_unix": 1_u64,
-            "notes": ("x".repeat(MODERATION_RUNNER_MAX_NOTES_BYTES + 1)),
-        }))
-        .expect("request JSON");
-        assert!(moderation_runner_screen_request_json(&service, &body).is_err());
-
-        assert!(
-            moderation_runner_screen_request_proto(
-                &service,
-                ModerationRunnerScreenRequest {
-                    subject: " padded".to_owned(),
-                    payload: b"payload".to_vec(),
-                    screened_at_unix: 1,
-                    notes: None,
-                },
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn moderation_runner_connection_admission_is_bounded() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let mut permits = Vec::new();
-        for _ in 0..MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS {
-            permits.push(
-                moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS)
-                    .expect("connection within the hard limit must be admitted"),
-            );
-        }
-        assert!(
-            moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS)
-                .is_none()
-        );
-        assert_eq!(
-            active.load(AtomicOrdering::Acquire),
-            MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS
-        );
-        permits.pop();
-        assert_eq!(
-            active.load(AtomicOrdering::Acquire),
-            MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS - 1
-        );
-        let replacement =
-            moderation_try_acquire_permit(&active, MODERATION_RUNNER_MAX_ACTIVE_CONNECTIONS)
-                .expect("dropping a permit must release capacity");
-        drop(replacement);
-        drop(permits);
-        assert_eq!(active.load(AtomicOrdering::Acquire), 0);
-    }
-
-    #[test]
-    fn moderation_runner_grpc_rejects_work_above_the_in_flight_limit() {
-        let in_flight = Arc::new(AtomicUsize::new(MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT));
-        let handler = ModerationRunnerGrpcHandler {
-            service: Arc::new(moderation_runner_fixture_service(
-                signed_moderation_repro_manifest_fixture(),
-            )),
-            listen: MODERATION_RUNNER_GRPC_DEFAULT_LISTEN.to_owned(),
-            in_flight: Arc::clone(&in_flight),
-        };
-        let request = tonic::Request::new(ModerationRunnerScreenRequest {
-            subject: "cid:bafy-overload".to_owned(),
-            payload: b"must not be evaluated".to_vec(),
-            screened_at_unix: 1,
-            notes: None,
-        });
-
-        let result = Runtime::new().expect("Tokio runtime").block_on(
-            moderation_runner_grpc::runner_server::Runner::screen(&handler, request),
-        );
-        let error = match result {
-            Ok(_) => panic!("saturated gRPC runner must fail closed"),
-            Err(error) => error,
-        };
-
-        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(
-            in_flight.load(AtomicOrdering::Acquire),
-            MODERATION_RUNNER_MAX_GRPC_IN_FLIGHT,
-            "a rejected call must not perturb the active-work counter"
-        );
-    }
-
-    #[test]
-    fn moderation_runner_bundle_emits_supervised_artifacts() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("repro.json");
-        let bundle_dir = temp.path().join("runner-bundle");
-        let artifact_root = temp.path().join("source-artifacts");
-        write_moderation_model_artifacts_fixture(&artifact_root);
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-
-        moderation_runner_bundle(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!("--artifact-root={}", artifact_root.display()),
-            format!("--bundle-out={}", bundle_dir.display()),
-            "--listen=127.0.0.1:9195".to_string(),
-            "--max-body-bytes=8192".to_string(),
-            "--binary=/opt/sora/bin/sorafs_cli".to_string(),
-            "--service-name=org.sora.sorafs.runner-test".to_string(),
-            "--service-user=sorafs-runner".to_string(),
-            "--service-group=sorafs-runner".to_string(),
-        ])
-        .expect("runner bundle succeeds");
-
-        let manifest_copy = bundle_dir.join("manifest.json");
-        let env = fs::read_to_string(bundle_dir.join("runner.env")).expect("runner env");
-        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script");
-        let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.service"))
-            .expect("systemd unit");
-        let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.runner-test.plist"))
-            .expect("launchd plist");
-        let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme");
-        let metadata: Value = norito::json::from_str(
-            &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"),
-        )
-        .expect("parse bundle metadata");
-
-        assert!(manifest_copy.exists());
-        assert!(bundle_dir.join("artifacts/model-11.norito").exists());
-        assert!(bundle_dir.join("artifacts/model-44.norito").exists());
-        assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'"));
-        assert!(env.contains("SORAFS_RUNNER_LISTEN='127.0.0.1:9195'"));
-        assert!(run_script.contains("moderation runner-serve"));
-        assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\""));
-        assert!(run_script.contains("--format=json"));
-        assert!(systemd.contains("NoNewPrivileges=true"));
-        assert!(systemd.contains("IPAddressDeny=any"));
-        assert!(systemd.contains("IPAddressAllow=localhost"));
-        assert!(systemd.contains("EnvironmentFile="));
-        assert!(systemd.contains("User=sorafs-runner"));
-        assert!(launchd.contains("<key>KeepAlive</key>"));
-        assert!(readme.contains("SoraFS Moderation Runner Bundle"));
-        let object = metadata.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.bundle.v1")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("listen").and_then(Value::as_str),
-            Some("127.0.0.1:9195")
-        );
-        let files = match object.get("files") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected files array, got {other:?}"),
-        };
-        assert!(
-            files
-                .iter()
-                .any(|value| value.as_str() == Some("manifest.json"))
-        );
-        assert!(files.iter().any(|value| value.as_str() == Some("run.sh")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(bundle_dir.join("run.sh"))
-                .expect("run script metadata")
-                .permissions()
-                .mode();
-            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
-        }
-    }
-
-    #[test]
-    fn moderation_runner_bundle_rejects_invalid_service_name() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("repro.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-
-        let err = moderation_runner_bundle(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!(
-                "--bundle-out={}",
-                temp.path().join("runner-bundle").display()
-            ),
-            "--service-name=bad/name".to_string(),
-        ])
-        .expect_err("invalid service name rejected");
-
-        assert!(err.contains("--service-name"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn moderation_runner_canary_emits_payload_free_rollout_evidence() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let payload_path = root.join("payload.bin");
-        let out_path = root.join("runner-canary.json");
-        let payload = b"runner canary payload bytes";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        fs::write(&payload_path, payload).expect("write payload");
-        let (runner_url, handle) = moderation_runner_canary_fixture_server(manifest.clone());
-
-        moderation_runner_canary(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!("--runner-url={runner_url}"),
-            format!("--payload={}", payload_path.display()),
-            "--subject=cid:bafy-runner-canary".to_string(),
-            "--screened-at=1800004000".to_string(),
-            "--generated-at-unix=1800004999".to_string(),
-            "--deployment-id=ai-prescreen-production-20260701".to_string(),
-            "--environment=production".to_string(),
-            "--deployment-context-reviewed=true".to_string(),
-            "--process-isolation-enforcement=systemd_ip_filter".to_string(),
-            "--process-isolation-attestation-digest=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string(),
-            "--process-isolation-verified-at=1800004998".to_string(),
-            "--process-isolation-reviewed=true".to_string(),
-            "--checked-at=1800004999".to_string(),
-            "--notes=fixture rollout canary".to_string(),
-            "--timeout-ms=5000".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("runner canary succeeds");
-        handle.join().expect("runner canary fixture exits");
-
-        let rendered = fs::read_to_string(&out_path).expect("read canary output");
-        assert!(!rendered.contains("payload_b64"));
-        let value: Value = norito::json::from_str(&rendered).expect("parse canary output");
-        let object = value.as_object().expect("canary output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.runner.rollout_evidence.v1")
-        );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("verified")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
-        );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-        assert_eq!(
-            object.get("checked_at_unix").and_then(Value::as_u64),
-            Some(1_800_004_999)
-        );
-        assert_eq!(
-            object.get("generated_at_unix").and_then(Value::as_u64),
-            Some(1_800_004_999)
-        );
-        assert_eq!(
-            object.get("deployment_id").and_then(Value::as_str),
-            Some("ai-prescreen-production-20260701")
-        );
-        assert_eq!(
-            object.get("environment").and_then(Value::as_str),
-            Some("production")
-        );
-        assert_eq!(
-            object.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        let isolation = object
-            .get("process_isolation_evidence")
-            .and_then(Value::as_object)
-            .expect("runner isolation evidence");
-        assert_eq!(
-            isolation.get("status").and_then(Value::as_str),
-            Some("runtime_verified")
-        );
-        assert_eq!(
-            isolation.get("enforcement").and_then(Value::as_str),
-            Some("systemd_ip_filter")
-        );
-        assert_eq!(
-            isolation.get("reviewed").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            isolation.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2));
-        let probes = object
-            .get("probes")
-            .and_then(Value::as_array)
-            .expect("runner canary probes");
-        assert_eq!(probes.len(), 2);
-        assert_eq!(
-            probes[0].get("name").and_then(Value::as_str),
-            Some("status")
-        );
-        assert_eq!(
-            probes[1].get("name").and_then(Value::as_str),
-            Some("screen")
-        );
-        assert!(object.get("runner_status").is_some());
-        assert!(object.get("screening_result").is_some());
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0030, "moderation_runner_canary_emits_payload_free_rollout_evidence", "sorafs_cli.rs", 30, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1a5fdc1df098325d72fdc278869c43d9d3f2178fdadbc286f28031e84322cce2", "e231586cb873440130095b7e927ae9903317f80dc3ef2d20e341f1ea83d60ff8", 21 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let root = canonical_temp_path(&temp); let manifest_path = root.join("repro.json"); let payload_path = root.join("payload.bin"); let out_path = root.join("runner-canary.json"); let payload = b"runner canary payload bytes"; fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); fs::write(&payload_path, payload).expect("write payload"); let (runner_url, handle) = moderation_runner_canary_fixture_server(manifest.clone()); moderation_runner_canary(vec![ format!("--manifest={}", manifest_path.display()), format!("--runner-url={runner_url}"), format!("--payload={}", payload_path.display()), "--subject=cid:bafy-runner-canary".to_string(), "--screened-at=1800004000".to_string(), "--generated-at-unix=1800004999".to_string(), "--deployment-id=ai-prescreen-production-20260701".to_string(), "--environment=production".to_string(), "--deployment-context-reviewed=true".to_string(), "--process-isolation-enforcement=systemd_ip_filter".to_string(), "--process-isolation-attestation-digest=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string(), "--process-isolation-verified-at=1800004998".to_string(), "--process-isolation-reviewed=true".to_string(), "--checked-at=1800004999".to_string(), "--notes=fixture rollout canary".to_string(), "--timeout-ms=5000".to_string(), format!("--json-out={}", out_path.display()), ]) .expect("runner canary succeeds"); handle.join().expect("runner canary fixture exits"); let rendered = fs::read_to_string(&out_path).expect("read canary output"); assert!(!rendered.contains("payload_b64")); let value: Value = norito::json::from_str(&rendered).expect("parse canary output"); let object = value.as_object().expect("canary output object"); assert_eq!( object.get("schema").and_then(Value::as_str), Some("sorafs.moderation.runner.rollout_evidence.v1") ); assert_eq!( object.get("status").and_then(Value::as_str), Some("verified") ); assert_eq!( object.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!( object.get("runner_hash_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.runner_hash).as_str()) ); assert_eq!( object.get("subject_digest_hex").and_then(Value::as_str), Some(hex_encode(blake3_hash(payload).as_bytes()).as_str()) ); assert_eq!( object.get("checked_at_unix").and_then(Value::as_u64), Some(1_800_004_999) ); assert_eq!( object.get("generated_at_unix").and_then(Value::as_u64), Some(1_800_004_999) ); assert_eq!( object.get("deployment_id").and_then(Value::as_str), Some("ai-prescreen-production-20260701") ); assert_eq!( object.get("environment").and_then(Value::as_str), Some("production") ); assert_eq!( object.get("synthetic").and_then(Value::as_bool), Some(false) ); let isolation = object .get("process_isolation_evidence") .and_then(Value::as_object) .expect("runner isolation evidence"); assert_eq!( isolation.get("status").and_then(Value::as_str), Some("runtime_verified") ); assert_eq!( isolation.get("enforcement").and_then(Value::as_str), Some("systemd_ip_filter") ); assert_eq!( isolation.get("reviewed").and_then(Value::as_bool), Some(true) ); assert_eq!( isolation.get("synthetic").and_then(Value::as_bool), Some(false) ); assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2)); let probes = object .get("probes") .and_then(Value::as_array) .expect("runner canary probes"); assert_eq!(probes.len(), 2); assert_eq!( probes[0].get("name").and_then(Value::as_str), Some("status") ); assert_eq!( probes[1].get("name").and_then(Value::as_str), Some("screen") ); assert!(object.get("runner_status").is_some()); assert!(object.get("screening_result").is_some()); });
 
     fn runner_canary_args_without_process_isolation() -> Vec<String> {
         vec![
@@ -14532,531 +13381,23 @@ mod manifest_tests {
         ]
     }
 
-    #[test]
-    fn moderation_runner_canary_rejects_missing_or_forged_isolation_evidence() {
-        let error = moderation_runner_canary(runner_canary_args_without_process_isolation())
-            .expect_err("missing isolation enforcement must fail before I/O");
-        assert!(error.contains("--process-isolation-enforcement"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0031, "moderation_runner_canary_rejects_missing_or_forged_isolation_evidence", "sorafs_cli.rs", 31, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "dcdac874da6a70538d2be7b2e95834d74689ecfbeaae9a88f6f2467e4d963425", "598700ab60f8d9cc55fa2eeda21e9fb3b6d202a2218d3914bd0ef8f748684868", 4 => { let error = moderation_runner_canary(runner_canary_args_without_process_isolation()) .expect_err("missing isolation enforcement must fail before I/O"); assert!(error.contains("--process-isolation-enforcement")); let error = moderation_runner_canary(vec![ "--process-isolation-enforcement=application_claim".to_owned(), ]) .expect_err("unsupported isolation enforcement must fail"); assert!(error.contains("must be one of")); let error = moderation_runner_canary(vec![ "--process-isolation-attestation-digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), ]) .expect_err("repeated placeholder attestation must fail"); assert!(error.contains("placeholder")); let mut args = runner_canary_args_without_process_isolation(); args.extend([ "--process-isolation-enforcement=systemd_ip_filter".to_owned(), "--process-isolation-attestation-digest=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(), "--process-isolation-verified-at=101".to_owned(), "--process-isolation-reviewed=true".to_owned(), ]); let error = moderation_runner_canary(args) .expect_err("future-dated isolation attestation must fail before I/O"); assert!(error.contains("must not be after")); });
 
-        let error = moderation_runner_canary(vec![
-            "--process-isolation-enforcement=application_claim".to_owned(),
-        ])
-        .expect_err("unsupported isolation enforcement must fail");
-        assert!(error.contains("must be one of"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0032, "moderation_canary_response_reader_enforces_declared_and_streamed_caps", "sorafs_cli.rs", 32, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8283f7f1db2267e1714cd30c6723b15f457a99725db4a661d668fec7d6e4f4ae", "919d6ce1215650c5217573138f949ab9abcde9e04d471822933aaa0d04fdf17f", 2 => { fn response_with_body( content_length: Option<u64>, body_len: usize, ) -> (reqwest::blocking::Response, thread::JoinHandle<()>) { let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server"); let address = listener.local_addr().expect("fixture address"); let handle = thread::spawn(move || { let (mut stream, _) = listener.accept().expect("accept fixture request"); let mut request = [0_u8; 4096]; let _ = stream.read(&mut request).expect("read fixture request"); let length_header = content_length .map(|length| format!("Content-Length: {length}\r\n")) .unwrap_or_default(); write!( stream, "HTTP/1.1 200 OK\r\n{length_header}Connection: close\r\n\r\n" ) .expect("write fixture headers"); if body_len > 0 { stream .write_all(&vec![b'x'; body_len]) .expect("write fixture body"); } }); let response = HttpClient::new() .get(format!("http://{address}/")) .send() .expect("fixture response"); (response, handle) } let (response, handle) = response_with_body(Some(MODERATION_CANARY_MAX_RESPONSE_BYTES + 1), 0); let error = read_moderation_canary_response_bounded(response, "declared oversized") .expect_err("oversized Content-Length must fail before body allocation"); handle.join().expect("fixture server exits"); assert!(error.contains("declared a response larger")); let streamed_len = usize::try_from(MODERATION_CANARY_MAX_RESPONSE_BYTES + 1) .expect("fixture cap fits usize"); let (response, handle) = response_with_body(None, streamed_len); let error = read_moderation_canary_response_bounded(response, "streamed oversized") .expect_err("connection-close response above the cap must fail"); handle.join().expect("fixture server exits"); assert!(error.contains("response exceeded")); });
 
-        let error = moderation_runner_canary(vec![
-            "--process-isolation-attestation-digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        ])
-        .expect_err("repeated placeholder attestation must fail");
-        assert!(error.contains("placeholder"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0033, "moderation_runner_canary_rejects_manifest_mismatch", "sorafs_cli.rs", 33, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3893698a48b83d1687757e55b777cd23405785ac437ee227c963b3d25ebdd88c", "5c1291898ad4fd4123a5dc5e36c72c3a46f40fd49eea802535fbb583e9ffa1a7", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let mut expected_manifest = manifest.clone(); expected_manifest.body.runner_hash = [0xDD; 32]; let payload = b"runner canary mismatch payload"; let subject = "cid:bafy-runner-canary"; let service = moderation_runner_fixture_service(manifest.clone()); let status_response = moderation_runner_status_json(&service, "ready", None); let screen_request = moderation_runner_canary_screen_request_json(payload, subject, 1_800_004_000, None); let screen_request_body = to_vec(&screen_request).expect("screen request JSON"); let screening_response = moderation_runner_screen_request_json(&service, &screen_request_body) .expect("screening response"); let status_probe = moderation_canary_test_probe( "GET", "http://127.0.0.1:9194/v1/sorafs/moderation/runner/status", status_response, ); let screening_probe = moderation_canary_test_probe( "POST", "http://127.0.0.1:9194/v1/sorafs/moderation/runner/screen", screening_response, ); let err = moderation_runner_canary_evidence_json(ModerationRunnerCanaryEvidenceInput { manifest: &expected_manifest, runner_url: "http://127.0.0.1:9194", status_url: "http://127.0.0.1:9194/v1/sorafs/moderation/runner/status", screen_url: "http://127.0.0.1:9194/v1/sorafs/moderation/runner/screen", subject, payload, screened_at_unix: 1_800_004_000, checked_at_unix: 1_800_004_999, deployment_context: moderation_canary_test_context(1_800_004_999), process_isolation: ModerationProcessIsolationEvidence { enforcement: "systemd_ip_filter", attestation_digest: core::array::from_fn(|index| { u8::try_from(index).expect("fixture digest index fits u8") }), verified_at_unix: 1_800_004_998, }, notes: None, status_probe, screening_probe, }) .expect_err("runner hash mismatch rejected"); assert!(err.contains("runner hash"), "unexpected error: {err}"); });
 
-        let mut args = runner_canary_args_without_process_isolation();
-        args.extend([
-            "--process-isolation-enforcement=systemd_ip_filter".to_owned(),
-            "--process-isolation-attestation-digest=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
-            "--process-isolation-verified-at=101".to_owned(),
-            "--process-isolation-reviewed=true".to_owned(),
-        ]);
-        let error = moderation_runner_canary(args)
-            .expect_err("future-dated isolation attestation must fail before I/O");
-        assert!(error.contains("must not be after"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0034, "moderation_committee_status_endpoint_reports_locked_manifest", "sorafs_cli.rs", 34, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fa241f08c4b5fee611c471490a98f847d9fe0ed4e207cfbdb497d5da35486d1b", "05a3d0facc2279c20e242ebe12886626cbc45f49e6488a72f23fb73dbae280ad", 6 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_committee_fixture_service(manifest.clone(), 2); let request = moderation_runner_http_request("GET", "/v1/sorafs/moderation/committee/status", &[]); let response = moderation_committee_http_response(&service, &request, service.max_body_bytes); let (header, body) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!( body.get("schema").and_then(Value::as_str), Some("sorafs.moderation.committee.status.v1") ); assert_eq!( body.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!(body.get("quorum").and_then(Value::as_u64), Some(2)); assert_eq!( body.get("aggregation").and_then(Value::as_str), Some("median_score_bps") ); assert_eq!( body.get("outbound_network").and_then(Value::as_str), Some("network_capable_process_policy_required") ); });
 
-    #[test]
-    fn moderation_canary_response_reader_enforces_declared_and_streamed_caps() {
-        fn response_with_body(
-            content_length: Option<u64>,
-            body_len: usize,
-        ) -> (reqwest::blocking::Response, thread::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
-            let address = listener.local_addr().expect("fixture address");
-            let handle = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept fixture request");
-                let mut request = [0_u8; 4096];
-                let _ = stream.read(&mut request).expect("read fixture request");
-                let length_header = content_length
-                    .map(|length| format!("Content-Length: {length}\r\n"))
-                    .unwrap_or_default();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\n{length_header}Connection: close\r\n\r\n"
-                )
-                .expect("write fixture headers");
-                if body_len > 0 {
-                    stream
-                        .write_all(&vec![b'x'; body_len])
-                        .expect("write fixture body");
-                }
-            });
-            let response = HttpClient::new()
-                .get(format!("http://{address}/"))
-                .send()
-                .expect("fixture response");
-            (response, handle)
-        }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0035, "moderation_committee_aggregate_endpoint_matches_local_aggregation", "sorafs_cli.rs", 35, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b3d5e2509e867823b0b5d62da73b7c3dfdd82cb4265901e8c57770df05839610", "c6bce2f9f0fa6bc34d13b1c92e674f88927c242ba6bc4b9576c0d8f20ffbd274", 4 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_committee_fixture_service(manifest.clone(), 2); let payload = b"committee service payload bytes"; let subject = "cid:bafy-committee-service"; let result_a = moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_005_001); let result_b = moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_005_002); let result_c = moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_005_003); let mut body = Map::new(); body.insert( "results".into(), Value::Array(vec![result_b.clone(), result_a.clone(), result_c.clone()]), ); body.insert("notes".into(), Value::from("service aggregate")); let body = to_vec(&Value::Object(body)).expect("committee request JSON"); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/committee/aggregate", &body, ); let response = moderation_committee_http_response(&service, &request, service.max_body_bytes); let (header, actual) = moderation_runner_response_parts(&response); let expected_inputs = vec![ parse_moderation_committee_input_value("request.results[0]", &result_b, &manifest) .expect("result b"), parse_moderation_committee_input_value("request.results[1]", &result_a, &manifest) .expect("result a"), parse_moderation_committee_input_value("request.results[2]", &result_c, &manifest) .expect("result c"), ]; let expected = moderation_committee_aggregate_json( &manifest, &expected_inputs, 2, Some("service aggregate"), ) .expect("expected aggregate"); assert!(header.starts_with("HTTP/1.1 200 OK")); assert_eq!(actual, expected); assert_eq!( actual.get("aggregated_score_bps").and_then(Value::as_u64), Some(6_100) ); assert_eq!( actual.get("verdict").and_then(Value::as_str), Some("quarantine") ); });
 
-        let (response, handle) =
-            response_with_body(Some(MODERATION_CANARY_MAX_RESPONSE_BYTES + 1), 0);
-        let error = read_moderation_canary_response_bounded(response, "declared oversized")
-            .expect_err("oversized Content-Length must fail before body allocation");
-        handle.join().expect("fixture server exits");
-        assert!(error.contains("declared a response larger"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0036, "moderation_committee_aggregate_endpoint_rejects_payload_bytes", "sorafs_cli.rs", 36, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "81fe04c8861df17a64babdf76f5e76441865038a714e1a8aa4bd82db9e934d49", "eb97fa269639ddeec65b58ccd4046707742b992e436ef4972245d268c1596893", 2 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_committee_fixture_service(manifest.clone(), 1); let result = moderation_committee_result_fixture( &manifest, b"committee service payload bytes", "cid:bafy-committee-service", 6_100, 1_800_005_010, ); let mut body = Map::new(); body.insert("results".into(), Value::Array(vec![result])); body.insert( "payload_b64".into(), Value::from(BASE64_STANDARD.encode(b"payload")), ); let body = to_vec(&Value::Object(body)).expect("committee request JSON"); let request = moderation_runner_http_request( "POST", "/v1/sorafs/moderation/committee/aggregate", &body, ); let response = moderation_committee_http_response(&service, &request, service.max_body_bytes); let (header, body) = moderation_runner_response_parts(&response); assert!(header.starts_with("HTTP/1.1 400 Bad Request")); assert!( body.get("message") .and_then(Value::as_str) .expect("error message") .contains("payload-free") ); });
 
-        let streamed_len = usize::try_from(MODERATION_CANARY_MAX_RESPONSE_BYTES + 1)
-            .expect("fixture cap fits usize");
-        let (response, handle) = response_with_body(None, streamed_len);
-        let error = read_moderation_canary_response_bounded(response, "streamed oversized")
-            .expect_err("connection-close response above the cap must fail");
-        handle.join().expect("fixture server exits");
-        assert!(error.contains("response exceeded"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0037, "moderation_committee_bundle_emits_supervised_artifacts", "sorafs_cli.rs", 37, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d3f9ac2b1b779cec78b5489f7ae8c86672a4b8eddf8b2a6ab7535971cbca85fc", "1d99115ef0bf025bc5802f5ccac466294f946821315ab1978002c2be22ac8cf0", 23 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("repro.json"); let bundle_dir = temp.path().join("committee-bundle"); fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); moderation_committee_bundle(vec![ format!("--manifest={}", manifest_path.display()), "--quorum=2".to_string(), format!("--bundle-out={}", bundle_dir.display()), "--listen=127.0.0.1:9197".to_string(), "--max-body-bytes=8192".to_string(), "--binary=/opt/sora/bin/sorafs_cli".to_string(), "--service-name=org.sora.sorafs.committee-test".to_string(), "--service-user=sorafs-committee".to_string(), "--service-group=sorafs-committee".to_string(), ]) .expect("committee bundle succeeds"); let manifest_copy = bundle_dir.join("manifest.json"); let env = fs::read_to_string(bundle_dir.join("committee.env")).expect("committee env"); let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script"); let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.service")) .expect("systemd unit"); let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.plist")) .expect("launchd plist"); let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme"); let metadata: Value = norito::json::from_str( &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"), ) .expect("parse bundle metadata"); assert!(manifest_copy.exists()); assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'")); assert!(env.contains("SORAFS_COMMITTEE_LISTEN='127.0.0.1:9197'")); assert!(env.contains("SORAFS_COMMITTEE_QUORUM='2'")); assert!(run_script.contains("moderation committee-serve")); assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\"")); assert!(run_script.contains("--quorum=\"$SORAFS_COMMITTEE_QUORUM\"")); assert!(systemd.contains("NoNewPrivileges=true")); assert!(systemd.contains("IPAddressDeny=any")); assert!(systemd.contains("IPAddressAllow=localhost")); assert!(systemd.contains("EnvironmentFile=")); assert!(systemd.contains("User=sorafs-committee")); assert!(launchd.contains("<key>KeepAlive</key>")); assert!(readme.contains("SoraFS Moderation Committee Bundle")); let object = metadata.as_object().expect("metadata object"); assert_eq!( object.get("schema").and_then(Value::as_str), Some("sorafs.moderation.committee.bundle.v1") ); assert_eq!( object.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2)); assert_eq!( object.get("aggregation").and_then(Value::as_str), Some("median_score_bps") ); assert_eq!( object.get("listen").and_then(Value::as_str), Some("127.0.0.1:9197") ); let files = match object.get("files") { Some(Value::Array(values)) => values, other => panic!("expected files array, got {other:?}"), }; assert!( files .iter() .any(|value| value.as_str() == Some("manifest.json")) ); assert!( files .iter() .any(|value| value.as_str() == Some("committee.env")) ); assert!(files.iter().any(|value| value.as_str() == Some("run.sh"))); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; let mode = fs::metadata(bundle_dir.join("run.sh")) .expect("run script metadata") .permissions() .mode(); assert_ne!(mode & 0o111, 0, "run.sh should be executable"); } });
 
-    #[test]
-    fn moderation_runner_canary_rejects_manifest_mismatch() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let mut expected_manifest = manifest.clone();
-        expected_manifest.body.runner_hash = [0xDD; 32];
-        let payload = b"runner canary mismatch payload";
-        let subject = "cid:bafy-runner-canary";
-        let service = moderation_runner_fixture_service(manifest.clone());
-        let status_response = moderation_runner_status_json(&service, "ready", None);
-        let screen_request =
-            moderation_runner_canary_screen_request_json(payload, subject, 1_800_004_000, None);
-        let screen_request_body = to_vec(&screen_request).expect("screen request JSON");
-        let screening_response =
-            moderation_runner_screen_request_json(&service, &screen_request_body)
-                .expect("screening response");
-        let status_probe = moderation_canary_test_probe(
-            "GET",
-            "http://127.0.0.1:9194/v1/sorafs/moderation/runner/status",
-            status_response,
-        );
-        let screening_probe = moderation_canary_test_probe(
-            "POST",
-            "http://127.0.0.1:9194/v1/sorafs/moderation/runner/screen",
-            screening_response,
-        );
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0038, "moderation_committee_canary_emits_payload_free_rollout_evidence", "sorafs_cli.rs", 38, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "62029e99af605ecf9339ce7ef3bbef1f0684a3bd9c6e1202d84411b6498401af", "bcb8c327254797a612c3db464ac83ce9335b956735c37e68df7bb915293a12b6", 23 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let root = canonical_temp_path(&temp); let manifest_path = root.join("repro.json"); let out_path = root.join("committee-canary.json"); let result_a = root.join("a.json"); let result_b = root.join("b.json"); let result_c = root.join("c.json"); let payload = b"committee canary payload bytes"; let subject = "cid:bafy-committee-canary"; fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); write_moderation_json( &result_a, &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_006_001), ); write_moderation_json( &result_b, &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_006_002), ); write_moderation_json( &result_c, &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_006_003), ); let (committee_url, handle) = moderation_committee_canary_fixture_server(manifest.clone(), 2); moderation_committee_canary(vec![ format!("--manifest={}", manifest_path.display()), format!("--committee-url={committee_url}"), "--quorum=2".to_string(), format!("--result={}", result_b.display()), format!("--result={}", result_a.display()), format!("--result={}", result_c.display()), "--generated-at-unix=1800006999".to_string(), "--deployment-id=ai-prescreen-production-20260701".to_string(), "--environment=production".to_string(), "--deployment-context-reviewed=true".to_string(), "--process-isolation-enforcement=systemd_ip_filter".to_string(), "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_string(), "--process-isolation-verified-at=1800006998".to_string(), "--process-isolation-reviewed=true".to_string(), "--checked-at=1800006999".to_string(), "--notes=fixture committee rollout canary".to_string(), "--timeout-ms=5000".to_string(), format!("--json-out={}", out_path.display()), ]) .expect("committee canary succeeds"); handle.join().expect("committee canary fixture exits"); let rendered = fs::read_to_string(&out_path).expect("read canary output"); assert!(!rendered.contains("payload_b64")); let value: Value = norito::json::from_str(&rendered).expect("parse canary output"); let object = value.as_object().expect("canary output object"); assert_eq!( object.get("schema").and_then(Value::as_str), Some("sorafs.moderation.committee.rollout_evidence.v1") ); assert_eq!( object.get("status").and_then(Value::as_str), Some("verified") ); assert_eq!( object.get("manifest_id_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.manifest_id).as_str()) ); assert_eq!( object.get("runner_hash_hex").and_then(Value::as_str), Some(hex_encode(manifest.body.runner_hash).as_str()) ); assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2)); assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3)); let results = object .get("results") .and_then(Value::as_array) .expect("results array"); assert_eq!(results.len(), 3); let first_result = results .first() .and_then(Value::as_object) .expect("first result fingerprint"); assert!( first_result .get("name") .and_then(Value::as_str) .is_some_and(|name| name.starts_with("ai-prescreen-committee-result-")) ); assert!( first_result .get("body_blake3_hex") .and_then(Value::as_str) .is_some_and(|digest| digest.len() == 64) ); assert_eq!( object.get("subject_digest_hex").and_then(Value::as_str), Some(hex_encode(blake3_hash(payload).as_bytes()).as_str()) ); assert_eq!( object.get("aggregated_score_bps").and_then(Value::as_u64), Some(6_100) ); assert_eq!( object.get("verdict").and_then(Value::as_str), Some("quarantine") ); assert_eq!( object.get("checked_at_unix").and_then(Value::as_u64), Some(1_800_006_999) ); assert_eq!( object.get("generated_at_unix").and_then(Value::as_u64), Some(1_800_006_999) ); assert_eq!( object.get("synthetic").and_then(Value::as_bool), Some(false) ); let isolation = object .get("process_isolation_evidence") .and_then(Value::as_object) .expect("committee isolation evidence"); assert_eq!( isolation.get("status").and_then(Value::as_str), Some("runtime_verified") ); assert_eq!( isolation.get("enforcement").and_then(Value::as_str), Some("systemd_ip_filter") ); assert_eq!( isolation.get("reviewed").and_then(Value::as_bool), Some(true) ); assert_eq!( isolation.get("synthetic").and_then(Value::as_bool), Some(false) ); assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2)); assert!(object.get("committee_status").is_some()); assert!(object.get("committee_aggregate").is_some()); });
 
-        let err = moderation_runner_canary_evidence_json(ModerationRunnerCanaryEvidenceInput {
-            manifest: &expected_manifest,
-            runner_url: "http://127.0.0.1:9194",
-            status_url: "http://127.0.0.1:9194/v1/sorafs/moderation/runner/status",
-            screen_url: "http://127.0.0.1:9194/v1/sorafs/moderation/runner/screen",
-            subject,
-            payload,
-            screened_at_unix: 1_800_004_000,
-            checked_at_unix: 1_800_004_999,
-            deployment_context: moderation_canary_test_context(1_800_004_999),
-            process_isolation: ModerationProcessIsolationEvidence {
-                enforcement: "systemd_ip_filter",
-                attestation_digest: core::array::from_fn(|index| {
-                    u8::try_from(index).expect("fixture digest index fits u8")
-                }),
-                verified_at_unix: 1_800_004_998,
-            },
-            notes: None,
-            status_probe,
-            screening_probe,
-        })
-        .expect_err("runner hash mismatch rejected");
-
-        assert!(err.contains("runner hash"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn moderation_committee_status_endpoint_reports_locked_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_committee_fixture_service(manifest.clone(), 2);
-        let request =
-            moderation_runner_http_request("GET", "/v1/sorafs/moderation/committee/status", &[]);
-
-        let response =
-            moderation_committee_http_response(&service, &request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(
-            body.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.status.v1")
-        );
-        assert_eq!(
-            body.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(body.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            body.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            body.get("outbound_network").and_then(Value::as_str),
-            Some("network_capable_process_policy_required")
-        );
-    }
-
-    #[test]
-    fn moderation_committee_aggregate_endpoint_matches_local_aggregation() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_committee_fixture_service(manifest.clone(), 2);
-        let payload = b"committee service payload bytes";
-        let subject = "cid:bafy-committee-service";
-        let result_a =
-            moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_005_001);
-        let result_b =
-            moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_005_002);
-        let result_c =
-            moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_005_003);
-        let mut body = Map::new();
-        body.insert(
-            "results".into(),
-            Value::Array(vec![result_b.clone(), result_a.clone(), result_c.clone()]),
-        );
-        body.insert("notes".into(), Value::from("service aggregate"));
-        let body = to_vec(&Value::Object(body)).expect("committee request JSON");
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/committee/aggregate",
-            &body,
-        );
-
-        let response =
-            moderation_committee_http_response(&service, &request, service.max_body_bytes);
-        let (header, actual) = moderation_runner_response_parts(&response);
-        let expected_inputs = vec![
-            parse_moderation_committee_input_value("request.results[0]", &result_b, &manifest)
-                .expect("result b"),
-            parse_moderation_committee_input_value("request.results[1]", &result_a, &manifest)
-                .expect("result a"),
-            parse_moderation_committee_input_value("request.results[2]", &result_c, &manifest)
-                .expect("result c"),
-        ];
-        let expected = moderation_committee_aggregate_json(
-            &manifest,
-            &expected_inputs,
-            2,
-            Some("service aggregate"),
-        )
-        .expect("expected aggregate");
-
-        assert!(header.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(actual, expected);
-        assert_eq!(
-            actual.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            actual.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
-    }
-
-    #[test]
-    fn moderation_committee_aggregate_endpoint_rejects_payload_bytes() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_committee_fixture_service(manifest.clone(), 1);
-        let result = moderation_committee_result_fixture(
-            &manifest,
-            b"committee service payload bytes",
-            "cid:bafy-committee-service",
-            6_100,
-            1_800_005_010,
-        );
-        let mut body = Map::new();
-        body.insert("results".into(), Value::Array(vec![result]));
-        body.insert(
-            "payload_b64".into(),
-            Value::from(BASE64_STANDARD.encode(b"payload")),
-        );
-        let body = to_vec(&Value::Object(body)).expect("committee request JSON");
-        let request = moderation_runner_http_request(
-            "POST",
-            "/v1/sorafs/moderation/committee/aggregate",
-            &body,
-        );
-
-        let response =
-            moderation_committee_http_response(&service, &request, service.max_body_bytes);
-        let (header, body) = moderation_runner_response_parts(&response);
-
-        assert!(header.starts_with("HTTP/1.1 400 Bad Request"));
-        assert!(
-            body.get("message")
-                .and_then(Value::as_str)
-                .expect("error message")
-                .contains("payload-free")
-        );
-    }
-
-    #[test]
-    fn moderation_committee_bundle_emits_supervised_artifacts() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("repro.json");
-        let bundle_dir = temp.path().join("committee-bundle");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-
-        moderation_committee_bundle(vec![
-            format!("--manifest={}", manifest_path.display()),
-            "--quorum=2".to_string(),
-            format!("--bundle-out={}", bundle_dir.display()),
-            "--listen=127.0.0.1:9197".to_string(),
-            "--max-body-bytes=8192".to_string(),
-            "--binary=/opt/sora/bin/sorafs_cli".to_string(),
-            "--service-name=org.sora.sorafs.committee-test".to_string(),
-            "--service-user=sorafs-committee".to_string(),
-            "--service-group=sorafs-committee".to_string(),
-        ])
-        .expect("committee bundle succeeds");
-
-        let manifest_copy = bundle_dir.join("manifest.json");
-        let env = fs::read_to_string(bundle_dir.join("committee.env")).expect("committee env");
-        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("run script");
-        let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.service"))
-            .expect("systemd unit");
-        let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.committee-test.plist"))
-            .expect("launchd plist");
-        let readme = fs::read_to_string(bundle_dir.join("README.md")).expect("readme");
-        let metadata: Value = norito::json::from_str(
-            &fs::read_to_string(bundle_dir.join("bundle.json")).expect("bundle metadata"),
-        )
-        .expect("parse bundle metadata");
-
-        assert!(manifest_copy.exists());
-        assert!(env.contains("SORAFS_CLI='/opt/sora/bin/sorafs_cli'"));
-        assert!(env.contains("SORAFS_COMMITTEE_LISTEN='127.0.0.1:9197'"));
-        assert!(env.contains("SORAFS_COMMITTEE_QUORUM='2'"));
-        assert!(run_script.contains("moderation committee-serve"));
-        assert!(run_script.contains("--manifest=\"$SCRIPT_DIR/manifest.json\""));
-        assert!(run_script.contains("--quorum=\"$SORAFS_COMMITTEE_QUORUM\""));
-        assert!(systemd.contains("NoNewPrivileges=true"));
-        assert!(systemd.contains("IPAddressDeny=any"));
-        assert!(systemd.contains("IPAddressAllow=localhost"));
-        assert!(systemd.contains("EnvironmentFile="));
-        assert!(systemd.contains("User=sorafs-committee"));
-        assert!(launchd.contains("<key>KeepAlive</key>"));
-        assert!(readme.contains("SoraFS Moderation Committee Bundle"));
-        let object = metadata.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.bundle.v1")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            object.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            object.get("listen").and_then(Value::as_str),
-            Some("127.0.0.1:9197")
-        );
-        let files = match object.get("files") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected files array, got {other:?}"),
-        };
-        assert!(
-            files
-                .iter()
-                .any(|value| value.as_str() == Some("manifest.json"))
-        );
-        assert!(
-            files
-                .iter()
-                .any(|value| value.as_str() == Some("committee.env"))
-        );
-        assert!(files.iter().any(|value| value.as_str() == Some("run.sh")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(bundle_dir.join("run.sh"))
-                .expect("run script metadata")
-                .permissions()
-                .mode();
-            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
-        }
-    }
-
-    #[test]
-    fn moderation_committee_canary_emits_payload_free_rollout_evidence() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let out_path = root.join("committee-canary.json");
-        let result_a = root.join("a.json");
-        let result_b = root.join("b.json");
-        let result_c = root.join("c.json");
-        let payload = b"committee canary payload bytes";
-        let subject = "cid:bafy-committee-canary";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        write_moderation_json(
-            &result_a,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_006_001),
-        );
-        write_moderation_json(
-            &result_b,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_006_002),
-        );
-        write_moderation_json(
-            &result_c,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_006_003),
-        );
-        let (committee_url, handle) =
-            moderation_committee_canary_fixture_server(manifest.clone(), 2);
-
-        moderation_committee_canary(vec![
-            format!("--manifest={}", manifest_path.display()),
-            format!("--committee-url={committee_url}"),
-            "--quorum=2".to_string(),
-            format!("--result={}", result_b.display()),
-            format!("--result={}", result_a.display()),
-            format!("--result={}", result_c.display()),
-            "--generated-at-unix=1800006999".to_string(),
-            "--deployment-id=ai-prescreen-production-20260701".to_string(),
-            "--environment=production".to_string(),
-            "--deployment-context-reviewed=true".to_string(),
-            "--process-isolation-enforcement=systemd_ip_filter".to_string(),
-            "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_string(),
-            "--process-isolation-verified-at=1800006998".to_string(),
-            "--process-isolation-reviewed=true".to_string(),
-            "--checked-at=1800006999".to_string(),
-            "--notes=fixture committee rollout canary".to_string(),
-            "--timeout-ms=5000".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("committee canary succeeds");
-        handle.join().expect("committee canary fixture exits");
-
-        let rendered = fs::read_to_string(&out_path).expect("read canary output");
-        assert!(!rendered.contains("payload_b64"));
-        let value: Value = norito::json::from_str(&rendered).expect("parse canary output");
-        let object = value.as_object().expect("canary output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.rollout_evidence.v1")
-        );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("verified")
-        );
-        assert_eq!(
-            object.get("manifest_id_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.manifest_id).as_str())
-        );
-        assert_eq!(
-            object.get("runner_hash_hex").and_then(Value::as_str),
-            Some(hex_encode(manifest.body.runner_hash).as_str())
-        );
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3));
-        let results = object
-            .get("results")
-            .and_then(Value::as_array)
-            .expect("results array");
-        assert_eq!(results.len(), 3);
-        let first_result = results
-            .first()
-            .and_then(Value::as_object)
-            .expect("first result fingerprint");
-        assert!(
-            first_result
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name.starts_with("ai-prescreen-committee-result-"))
-        );
-        assert!(
-            first_result
-                .get("body_blake3_hex")
-                .and_then(Value::as_str)
-                .is_some_and(|digest| digest.len() == 64)
-        );
-        assert_eq!(
-            object.get("subject_digest_hex").and_then(Value::as_str),
-            Some(hex_encode(blake3_hash(payload).as_bytes()).as_str())
-        );
-        assert_eq!(
-            object.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            object.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
-        assert_eq!(
-            object.get("checked_at_unix").and_then(Value::as_u64),
-            Some(1_800_006_999)
-        );
-        assert_eq!(
-            object.get("generated_at_unix").and_then(Value::as_u64),
-            Some(1_800_006_999)
-        );
-        assert_eq!(
-            object.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        let isolation = object
-            .get("process_isolation_evidence")
-            .and_then(Value::as_object)
-            .expect("committee isolation evidence");
-        assert_eq!(
-            isolation.get("status").and_then(Value::as_str),
-            Some("runtime_verified")
-        );
-        assert_eq!(
-            isolation.get("enforcement").and_then(Value::as_str),
-            Some("systemd_ip_filter")
-        );
-        assert_eq!(
-            isolation.get("reviewed").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            isolation.get("synthetic").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(object.get("probe_count").and_then(Value::as_u64), Some(2));
-        assert!(object.get("committee_status").is_some());
-        assert!(object.get("committee_aggregate").is_some());
-    }
-
-    #[test]
-    fn moderation_committee_rejects_excessive_result_count_and_file_size() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let service = moderation_committee_fixture_service(manifest.clone(), 1);
-        let body = norito::json::to_vec(&norito::json!({
-            "results": (vec![Value::Null; MODERATION_COMMITTEE_MAX_RESULTS + 1]),
-        }))
-        .expect("oversized result inventory JSON");
-        let error = moderation_committee_aggregate_request_json(&service, &body)
-            .expect_err("committee result inventory above the cap must fail");
-        assert!(error.contains("accepts at most"));
-
-        let temp = TempDir::new().expect("tempdir");
-        let oversized = temp.path().join("oversized-result.json");
-        fs::write(
-            &oversized,
-            vec![
-                b'x';
-                usize::try_from(MODERATION_COMMITTEE_MAX_RESULT_BYTES + 1)
-                    .expect("fixture cap fits usize")
-            ],
-        )
-        .expect("write oversized result");
-        let error = load_moderation_committee_input(&oversized, &manifest)
-            .expect_err("oversized committee result file must fail before parsing");
-        assert!(error.contains("maximum"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0039, "moderation_committee_rejects_excessive_result_count_and_file_size", "sorafs_cli.rs", 39, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "366d2048645448dcba293ab66dc1de993988b87218bbccaa76523c74a4e3291c", "266197272cd0f4e5c8e0e8db82f18735db5a938bc5cb88a58b7193c42489e323", 2 => { let manifest = signed_moderation_repro_manifest_fixture(); let service = moderation_committee_fixture_service(manifest.clone(), 1); let body = norito::json::to_vec(&norito::json!({ "results": (vec![Value::Null; MODERATION_COMMITTEE_MAX_RESULTS + 1]), })) .expect("oversized result inventory JSON"); let error = moderation_committee_aggregate_request_json(&service, &body) .expect_err("committee result inventory above the cap must fail"); assert!(error.contains("accepts at most")); let temp = TempDir::new().expect("tempdir"); let oversized = temp.path().join("oversized-result.json"); fs::write( &oversized, vec![ b'x'; usize::try_from(MODERATION_COMMITTEE_MAX_RESULT_BYTES + 1) .expect("fixture cap fits usize") ], ) .expect("write oversized result"); let error = load_moderation_committee_input(&oversized, &manifest) .expect_err("oversized committee result file must fail before parsing"); assert!(error.contains("maximum")); });
 
     fn committee_canary_args_without_process_isolation() -> Vec<String> {
         vec![
@@ -15071,310 +13412,25 @@ mod manifest_tests {
         ]
     }
 
-    #[test]
-    fn moderation_committee_canary_rejects_missing_or_forged_isolation_evidence() {
-        let error = moderation_committee_canary(committee_canary_args_without_process_isolation())
-            .expect_err("missing isolation enforcement must fail before I/O");
-        assert!(error.contains("--process-isolation-enforcement"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0040, "moderation_committee_canary_rejects_missing_or_forged_isolation_evidence", "sorafs_cli.rs", 40, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1238ff479bce6a334881c3a74b6625e6ff6b09f27df62a22e47d5057c82fffe6", "598700ab60f8d9cc55fa2eeda21e9fb3b6d202a2218d3914bd0ef8f748684868", 4 => { let error = moderation_committee_canary(committee_canary_args_without_process_isolation()) .expect_err("missing isolation enforcement must fail before I/O"); assert!(error.contains("--process-isolation-enforcement")); let error = moderation_committee_canary(vec![ "--process-isolation-enforcement=application_claim".to_owned(), ]) .expect_err("unsupported isolation enforcement must fail"); assert!(error.contains("must be one of")); let error = moderation_committee_canary(vec![ "--process-isolation-attestation-digest=abababababababababababababababababababababababababababababababab".to_owned(), ]) .expect_err("repeated-half placeholder attestation must fail"); assert!(error.contains("placeholder")); let mut args = committee_canary_args_without_process_isolation(); args.extend([ "--process-isolation-enforcement=host_firewall".to_owned(), "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_owned(), "--process-isolation-verified-at=101".to_owned(), "--process-isolation-reviewed=true".to_owned(), ]); let error = moderation_committee_canary(args) .expect_err("future-dated isolation attestation must fail before I/O"); assert!(error.contains("must not be after")); });
 
-        let error = moderation_committee_canary(vec![
-            "--process-isolation-enforcement=application_claim".to_owned(),
-        ])
-        .expect_err("unsupported isolation enforcement must fail");
-        assert!(error.contains("must be one of"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0041, "moderation_committee_canary_rejects_manifest_mismatch", "sorafs_cli.rs", 41, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c55b523ef9fa360861593cd7ec845d308bba13f1ad3ff5bb3d4090657a36ff4d", "5c1291898ad4fd4123a5dc5e36c72c3a46f40fd49eea802535fbb583e9ffa1a7", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let mut expected_manifest = manifest.clone(); expected_manifest.body.runner_hash = [0xCC; 32]; let payload = b"committee canary mismatch payload"; let subject = "cid:bafy-committee-canary"; let service = moderation_committee_fixture_service(manifest.clone(), 2); let status_response = moderation_committee_status_json(&service, "ready", None); let result_a = moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_006_001); let result_b = moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_006_002); let expected_aggregate = moderation_committee_expected_aggregate_from_values( &manifest, &[result_a.clone(), result_b.clone()], 2, None, ) .expect("expected aggregate"); let aggregate_response = expected_aggregate.clone(); let status_probe = moderation_canary_test_probe( "GET", "http://127.0.0.1:9196/v1/sorafs/moderation/committee/status", status_response, ); let aggregate_probe = moderation_canary_test_probe( "POST", "http://127.0.0.1:9196/v1/sorafs/moderation/committee/aggregate", aggregate_response, ); let err = moderation_committee_canary_evidence_json(ModerationCommitteeCanaryEvidenceInput { manifest: &expected_manifest, committee_url: "http://127.0.0.1:9196", status_url: "http://127.0.0.1:9196/v1/sorafs/moderation/committee/status", aggregate_url: "http://127.0.0.1:9196/v1/sorafs/moderation/committee/aggregate", quorum: 2, checked_at_unix: 1_800_006_999, deployment_context: moderation_canary_test_context(1_800_006_999), process_isolation: ModerationProcessIsolationEvidence { enforcement: "systemd_ip_filter", attestation_digest: core::array::from_fn(|index| { u8::try_from(index + 32).expect("fixture digest index fits u8") }), verified_at_unix: 1_800_006_998, }, notes: None, result_fingerprints: vec![ moderation_canary_test_result_fingerprint(1), moderation_canary_test_result_fingerprint(2), ], expected_aggregate, status_probe, aggregate_probe, }) .expect_err("runner hash mismatch rejected"); assert!(err.contains("runner hash"), "unexpected error: {err}"); });
 
-        let error = moderation_committee_canary(vec![
-            "--process-isolation-attestation-digest=abababababababababababababababababababababababababababababababab".to_owned(),
-        ])
-        .expect_err("repeated-half placeholder attestation must fail");
-        assert!(error.contains("placeholder"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0042, "moderation_committee_run_aggregates_runner_results", "sorafs_cli.rs", 42, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b609199407de13a461e8147f4d490b19f4891f519b85ba069c1193c035853da8", "bec27c8d5451052dac7e2c772affd036b3464bc8609b38ce3e0aa37371212432", 11 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let root = canonical_temp_path(&temp); let manifest_path = root.join("repro.json"); let out_path = root.join("committee.json"); let result_a = root.join("a.json"); let result_b = root.join("b.json"); let result_c = root.join("c.json"); let payload = b"committee payload bytes"; let subject = "cid:bafy-committee"; fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); write_moderation_json( &result_a, &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_003_001), ); write_moderation_json( &result_b, &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_003_002), ); write_moderation_json( &result_c, &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_003_003), ); moderation_committee_run(vec![ format!("--manifest={}", manifest_path.display()), "--quorum=2".to_string(), format!("--result={}", result_b.display()), format!("--result={}", result_a.display()), format!("--result={}", result_c.display()), "--notes=fixture committee aggregate".to_string(), format!("--json-out={}", out_path.display()), ]) .expect("committee aggregate succeeds"); let rendered = fs::read_to_string(&out_path).expect("read committee output"); assert!(!rendered.contains("payload_b64")); let value: Value = norito::json::from_str(&rendered).expect("parse committee output"); let object = value.as_object().expect("committee output object"); assert_eq!( object.get("schema").and_then(Value::as_str), Some("sorafs.moderation.committee.aggregate.v1") ); assert_eq!( object.get("status").and_then(Value::as_str), Some("quorum_satisfied") ); assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3)); assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2)); assert_eq!( object.get("aggregation").and_then(Value::as_str), Some("median_score_bps") ); assert_eq!( object.get("aggregated_score_bps").and_then(Value::as_u64), Some(6_100) ); assert_eq!( object.get("verdict").and_then(Value::as_str), Some("quarantine") ); assert_eq!( object.get("screened_at_unix_min").and_then(Value::as_u64), Some(1_800_003_001) ); assert_eq!( object.get("screened_at_unix_max").and_then(Value::as_u64), Some(1_800_003_003) ); let member_results = match object.get("member_results") { Some(Value::Array(values)) => values, other => panic!("expected member_results array, got {other:?}"), }; assert_eq!(member_results.len(), 3); });
 
-        let mut args = committee_canary_args_without_process_isolation();
-        args.extend([
-            "--process-isolation-enforcement=host_firewall".to_owned(),
-            "--process-isolation-attestation-digest=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f".to_owned(),
-            "--process-isolation-verified-at=101".to_owned(),
-            "--process-isolation-reviewed=true".to_owned(),
-        ]);
-        let error = moderation_committee_canary(args)
-            .expect_err("future-dated isolation attestation must fail before I/O");
-        assert!(error.contains("must not be after"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0043, "moderation_committee_run_rejects_manifest_mismatch", "sorafs_cli.rs", 43, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cccf2313346792c68e719af0e9af644b273e824fc05888a4a4453058ff2428ed", "cfbb4b6ba3128473a1ca8c106306ae6c3443d48309281c7035683b498215cf74", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("repro.json"); let result_path = temp.path().join("result.json"); let out_path = temp.path().join("committee.json"); fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); let mut result = moderation_committee_result_fixture( &manifest, b"committee mismatch payload", "cid:bafy-committee", 6_100, 1_800_003_010, ); result.as_object_mut().expect("result object").insert( "manifest_id_hex".into(), Value::from(hex_encode([0xFF; 16])), ); write_moderation_json(&result_path, &result); let err = moderation_committee_run(vec![ format!("--manifest={}", manifest_path.display()), "--quorum=1".to_string(), format!("--result={}", result_path.display()), format!("--json-out={}", out_path.display()), ]) .expect_err("manifest mismatch rejected"); assert!(err.contains("manifest_id_hex"), "unexpected error: {err}"); });
 
-    #[test]
-    fn moderation_committee_canary_rejects_manifest_mismatch() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let mut expected_manifest = manifest.clone();
-        expected_manifest.body.runner_hash = [0xCC; 32];
-        let payload = b"committee canary mismatch payload";
-        let subject = "cid:bafy-committee-canary";
-        let service = moderation_committee_fixture_service(manifest.clone(), 2);
-        let status_response = moderation_committee_status_json(&service, "ready", None);
-        let result_a =
-            moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_006_001);
-        let result_b =
-            moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_006_002);
-        let expected_aggregate = moderation_committee_expected_aggregate_from_values(
-            &manifest,
-            &[result_a.clone(), result_b.clone()],
-            2,
-            None,
-        )
-        .expect("expected aggregate");
-        let aggregate_response = expected_aggregate.clone();
-        let status_probe = moderation_canary_test_probe(
-            "GET",
-            "http://127.0.0.1:9196/v1/sorafs/moderation/committee/status",
-            status_response,
-        );
-        let aggregate_probe = moderation_canary_test_probe(
-            "POST",
-            "http://127.0.0.1:9196/v1/sorafs/moderation/committee/aggregate",
-            aggregate_response,
-        );
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0044, "moderation_committee_run_rejects_insufficient_quorum", "sorafs_cli.rs", 44, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ac23fa5c832c9b796e6b1345119a6c9715af0ddafe92f863db6fa45e78f225a0", "7162b21a9629cf6304b6c43ecdbbe591ca503aed00364c4fa023fdaed234754c", 1 => { let manifest = signed_moderation_repro_manifest_fixture(); let temp = TempDir::new().expect("tempdir"); let manifest_path = temp.path().join("repro.json"); let result_a = temp.path().join("a.json"); let result_b = temp.path().join("b.json"); fs::write( &manifest_path, norito::json::to_json_pretty(&manifest).expect("render manifest json"), ) .expect("write manifest"); write_moderation_json( &result_a, &moderation_committee_result_fixture( &manifest, b"committee quorum payload", "cid:bafy-committee", 5_900, 1_800_003_020, ), ); write_moderation_json( &result_b, &moderation_committee_result_fixture( &manifest, b"committee quorum payload", "cid:bafy-committee", 6_100, 1_800_003_021, ), ); let err = moderation_committee_run(vec![ format!("--manifest={}", manifest_path.display()), "--quorum=3".to_string(), format!("--result={}", result_a.display()), format!("--result={}", result_b.display()), ]) .expect_err("insufficient quorum rejected"); assert!(err.contains("quorum 3"), "unexpected error: {err}"); });
 
-        let err =
-            moderation_committee_canary_evidence_json(ModerationCommitteeCanaryEvidenceInput {
-                manifest: &expected_manifest,
-                committee_url: "http://127.0.0.1:9196",
-                status_url: "http://127.0.0.1:9196/v1/sorafs/moderation/committee/status",
-                aggregate_url: "http://127.0.0.1:9196/v1/sorafs/moderation/committee/aggregate",
-                quorum: 2,
-                checked_at_unix: 1_800_006_999,
-                deployment_context: moderation_canary_test_context(1_800_006_999),
-                process_isolation: ModerationProcessIsolationEvidence {
-                    enforcement: "systemd_ip_filter",
-                    attestation_digest: core::array::from_fn(|index| {
-                        u8::try_from(index + 32).expect("fixture digest index fits u8")
-                    }),
-                    verified_at_unix: 1_800_006_998,
-                },
-                notes: None,
-                result_fingerprints: vec![
-                    moderation_canary_test_result_fingerprint(1),
-                    moderation_canary_test_result_fingerprint(2),
-                ],
-                expected_aggregate,
-                status_probe,
-                aggregate_probe,
-            })
-            .expect_err("runner hash mismatch rejected");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0045, "moderation_local_runner_rejects_inverted_thresholds", "sorafs_cli.rs", 45, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "541d1d95ecedf2df0adacd169e7c0bc4a710670480a3752497ca96c99f5fe0d2", "9a94f8dc1517df1dbc8f4f2812fbac85f4bb0fe5c06ab50c4acb2476c64cdf68", 1 => { let mut manifest = signed_moderation_repro_manifest_fixture(); manifest.body.thresholds = ModerationThresholdsV1 { quarantine: 9_000, escalate: 8_000, }; let err = validate_moderation_local_runner_manifest(&manifest) .expect_err("inverted thresholds rejected"); assert!( err.contains("quarantine threshold 9000 exceeds escalate threshold 8000"), "unexpected error: {err}" ); });
 
-        assert!(err.contains("runner hash"), "unexpected error: {err}");
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0046, "taikai_cache_override_accepts_raw_object", "sorafs_cli.rs", 46, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "14c8f1f0d4969ba6645324d52ca1ed809ff4c110a6c489c5409f7b95465cabe5", "8d2ace7a3c19642224913eb6f37e12e2398d1632c4c988862cb38a5532e004b2", 2 => { let value = sample_taikai_cache_value(); let parsed = parse_taikai_cache_override(value).expect("parse succeeds"); let config = parsed.expect("cache config present"); assert_eq!(config.hot_capacity_bytes, 8_388_608); assert_eq!(config.qos.priority_rate_bps, 83_886_080); });
 
-    #[test]
-    fn moderation_committee_run_aggregates_runner_results() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let root = canonical_temp_path(&temp);
-        let manifest_path = root.join("repro.json");
-        let out_path = root.join("committee.json");
-        let result_a = root.join("a.json");
-        let result_b = root.join("b.json");
-        let result_c = root.join("c.json");
-        let payload = b"committee payload bytes";
-        let subject = "cid:bafy-committee";
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        write_moderation_json(
-            &result_a,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 5_900, 1_800_003_001),
-        );
-        write_moderation_json(
-            &result_b,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 6_100, 1_800_003_002),
-        );
-        write_moderation_json(
-            &result_c,
-            &moderation_committee_result_fixture(&manifest, payload, subject, 8_700, 1_800_003_003),
-        );
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0047, "taikai_cache_override_accepts_wrapped_object", "sorafs_cli.rs", 47, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "9b1dcddbb30f5f201d20ded687d6301767f0cb48fff1d2157403eee60a36eac7", "e04137f9278a05782fc7f5cc8b29400102ad7cf4bfef6358036084b4899549de", 1 => { let raw = sample_taikai_cache_value(); let mut map = Map::new(); map.insert("taikai_cache".into(), raw); let parsed = parse_taikai_cache_override(Value::Object(map)).expect("wrapped cache parses"); assert!(parsed.is_some()); });
 
-        moderation_committee_run(vec![
-            format!("--manifest={}", manifest_path.display()),
-            "--quorum=2".to_string(),
-            format!("--result={}", result_b.display()),
-            format!("--result={}", result_a.display()),
-            format!("--result={}", result_c.display()),
-            "--notes=fixture committee aggregate".to_string(),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect("committee aggregate succeeds");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0048, "taikai_cache_override_allows_null", "sorafs_cli.rs", 48, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "88823cce7f3e217ac889af957ff8793961b535d4ed90077ac96d885f7e48bb3c", "e36826fa9e75f9cbb9293f947f6388b60329de8aba93dd8da82d551743000b23", 1 => { let parsed = parse_taikai_cache_override(Value::Null).expect("null parses"); assert!(parsed.is_none()); });
 
-        let rendered = fs::read_to_string(&out_path).expect("read committee output");
-        assert!(!rendered.contains("payload_b64"));
-        let value: Value = norito::json::from_str(&rendered).expect("parse committee output");
-        let object = value.as_object().expect("committee output object");
-        assert_eq!(
-            object.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.committee.aggregate.v1")
-        );
-        assert_eq!(
-            object.get("status").and_then(Value::as_str),
-            Some("quorum_satisfied")
-        );
-        assert_eq!(object.get("result_count").and_then(Value::as_u64), Some(3));
-        assert_eq!(object.get("quorum").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            object.get("aggregation").and_then(Value::as_str),
-            Some("median_score_bps")
-        );
-        assert_eq!(
-            object.get("aggregated_score_bps").and_then(Value::as_u64),
-            Some(6_100)
-        );
-        assert_eq!(
-            object.get("verdict").and_then(Value::as_str),
-            Some("quarantine")
-        );
-        assert_eq!(
-            object.get("screened_at_unix_min").and_then(Value::as_u64),
-            Some(1_800_003_001)
-        );
-        assert_eq!(
-            object.get("screened_at_unix_max").and_then(Value::as_u64),
-            Some(1_800_003_003)
-        );
-        let member_results = match object.get("member_results") {
-            Some(Value::Array(values)) => values,
-            other => panic!("expected member_results array, got {other:?}"),
-        };
-        assert_eq!(member_results.len(), 3);
-    }
-
-    #[test]
-    fn moderation_committee_run_rejects_manifest_mismatch() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("repro.json");
-        let result_path = temp.path().join("result.json");
-        let out_path = temp.path().join("committee.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        let mut result = moderation_committee_result_fixture(
-            &manifest,
-            b"committee mismatch payload",
-            "cid:bafy-committee",
-            6_100,
-            1_800_003_010,
-        );
-        result.as_object_mut().expect("result object").insert(
-            "manifest_id_hex".into(),
-            Value::from(hex_encode([0xFF; 16])),
-        );
-        write_moderation_json(&result_path, &result);
-
-        let err = moderation_committee_run(vec![
-            format!("--manifest={}", manifest_path.display()),
-            "--quorum=1".to_string(),
-            format!("--result={}", result_path.display()),
-            format!("--json-out={}", out_path.display()),
-        ])
-        .expect_err("manifest mismatch rejected");
-
-        assert!(err.contains("manifest_id_hex"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn moderation_committee_run_rejects_insufficient_quorum() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let temp = TempDir::new().expect("tempdir");
-        let manifest_path = temp.path().join("repro.json");
-        let result_a = temp.path().join("a.json");
-        let result_b = temp.path().join("b.json");
-        fs::write(
-            &manifest_path,
-            norito::json::to_json_pretty(&manifest).expect("render manifest json"),
-        )
-        .expect("write manifest");
-        write_moderation_json(
-            &result_a,
-            &moderation_committee_result_fixture(
-                &manifest,
-                b"committee quorum payload",
-                "cid:bafy-committee",
-                5_900,
-                1_800_003_020,
-            ),
-        );
-        write_moderation_json(
-            &result_b,
-            &moderation_committee_result_fixture(
-                &manifest,
-                b"committee quorum payload",
-                "cid:bafy-committee",
-                6_100,
-                1_800_003_021,
-            ),
-        );
-
-        let err = moderation_committee_run(vec![
-            format!("--manifest={}", manifest_path.display()),
-            "--quorum=3".to_string(),
-            format!("--result={}", result_a.display()),
-            format!("--result={}", result_b.display()),
-        ])
-        .expect_err("insufficient quorum rejected");
-
-        assert!(err.contains("quorum 3"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn moderation_local_runner_rejects_inverted_thresholds() {
-        let mut manifest = signed_moderation_repro_manifest_fixture();
-        manifest.body.thresholds = ModerationThresholdsV1 {
-            quarantine: 9_000,
-            escalate: 8_000,
-        };
-
-        let err = validate_moderation_local_runner_manifest(&manifest)
-            .expect_err("inverted thresholds rejected");
-
-        assert!(
-            err.contains("quarantine threshold 9000 exceeds escalate threshold 8000"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn taikai_cache_override_accepts_raw_object() {
-        let value = sample_taikai_cache_value();
-        let parsed = parse_taikai_cache_override(value).expect("parse succeeds");
-        let config = parsed.expect("cache config present");
-        assert_eq!(config.hot_capacity_bytes, 8_388_608);
-        assert_eq!(config.qos.priority_rate_bps, 83_886_080);
-    }
-
-    #[test]
-    fn taikai_cache_override_accepts_wrapped_object() {
-        let raw = sample_taikai_cache_value();
-        let mut map = Map::new();
-        map.insert("taikai_cache".into(), raw);
-        let parsed = parse_taikai_cache_override(Value::Object(map)).expect("wrapped cache parses");
-        assert!(parsed.is_some());
-    }
-
-    #[test]
-    fn taikai_cache_override_allows_null() {
-        let parsed = parse_taikai_cache_override(Value::Null).expect("null parses");
-        assert!(parsed.is_none());
-    }
-
-    #[test]
-    fn taikai_cache_override_rejects_invalid_payload() {
-        let invalid = norito::json::from_str(r#"{"hot_capacity_bytes": 1}"#).expect("parse");
-        let err = parse_taikai_cache_override(invalid).expect_err("invalid config rejected");
-        assert!(
-            err.contains("failed to parse Taikai cache config"),
-            "unexpected error: {err}"
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0049, "taikai_cache_override_rejects_invalid_payload", "sorafs_cli.rs", 49, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "54e2cb8421faff1be146ee485c26e4b5e2b1172e581f8932fbd15e5bba5b675b", "a2e41f87e3c793183260bda60a3e436da9a89ab3fdbfa4ba977973d021430b03", 1 => { let invalid = norito::json::from_str(r#"{"hot_capacity_bytes": 1}"#).expect("parse"); let err = parse_taikai_cache_override(invalid).expect_err("invalid config rejected"); assert!( err.contains("failed to parse Taikai cache config"), "unexpected error: {err}" ); });
 
     #[test]
     fn appeal_disburse_requires_juror_list() {
@@ -15917,6 +13973,7 @@ fn manifest_submit(raw_args: Vec<String>) -> Result<(), String> {
     };
 
     let client = HttpClient::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to construct HTTP client: {err}"))?;
 
@@ -16513,12 +14570,13 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
 }
 
 struct ReputationRequestAuth {
-    account_literal: String,
+    account_header_value: String,
+    network_id: NetworkId,
     key_pair: KeyPair,
 }
 
-struct ReputationRequestHeaders {
-    account_literal: String,
+struct ReputationRequestHeaders<'a> {
+    account_header_value: &'a str,
     signature_base64: String,
     timestamp_ms: u64,
     nonce: String,
@@ -16530,6 +14588,7 @@ fn parse_reputation_auth_option(
     context: &str,
     account_literal: &mut Option<String>,
     private_key_path: &mut Option<PathBuf>,
+    network_id: &mut Option<NetworkId>,
 ) -> Result<bool, String> {
     match key {
         "--auth-account" => {
@@ -16546,6 +14605,12 @@ fn parse_reputation_auth_option(
             }
             Ok(true)
         }
+        "--network-id" => {
+            *network_id = Some(value.parse().map_err(|_| {
+                format!("`--network-id` must be a canonical genesis hash for `{context}`")
+            })?);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -16553,6 +14618,7 @@ fn parse_reputation_auth_option(
 fn load_reputation_request_auth(
     account_literal: Option<String>,
     private_key_path: Option<PathBuf>,
+    network_id: Option<NetworkId>,
     context: &str,
 ) -> Result<ReputationRequestAuth, String> {
     let account_literal = account_literal
@@ -16567,6 +14633,8 @@ fn load_reputation_request_auth(
     }
 
     let account = parse_reputation_auth_account(&account_literal, context)?;
+    let network_id = network_id
+        .ok_or_else(|| format!("missing required `--network-id=GENESIS_HASH` for `{context}`"))?;
     let private_key = load_reputation_auth_private_key(&private_key_path, context)?;
     let key_pair = KeyPair::from_private_key(private_key).map_err(|_| {
         format!("failed to derive the reputation authentication key for `{context}`")
@@ -16580,8 +14648,12 @@ fn load_reputation_request_auth(
         ));
     }
 
+    let account_header_value = account
+        .to_canonical_hex()
+        .map_err(|_| format!("failed to encode `--auth-account` for `{context}`"))?;
     Ok(ReputationRequestAuth {
-        account_literal,
+        account_header_value,
+        network_id,
         key_pair,
     })
 }
@@ -16767,7 +14839,8 @@ fn open_reputation_auth_private_key(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(0x0000_0001);
     options
         .open(path)
         .map_err(|_| "failed to securely open reputation authentication private key".to_owned())
@@ -16868,37 +14941,7 @@ fn load_reputation_auth_private_key(path: &Path, context: &str) -> Result<Privat
     parsed
 }
 
-fn canonical_reputation_query(raw: Option<&str>) -> String {
-    let Some(raw) = raw else {
-        return String::new();
-    };
-    if raw.is_empty() {
-        return String::new();
-    }
-    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(raw.as_bytes())
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    pairs.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    let mut serializer = Serializer::new(String::new());
-    for (key, value) in pairs {
-        serializer.append_pair(&key, &value);
-    }
-    serializer.finish()
-}
-
-fn canonical_reputation_request_message(endpoint: &Url, timestamp_ms: u64, nonce: &str) -> Vec<u8> {
-    let query = canonical_reputation_query(endpoint.query());
-    let body_hash = Sha256::digest([]);
-    format!(
-        "GET\n{}\n{}\n{}\n{}\n{}",
-        endpoint.path(),
-        query,
-        hex_encode(body_hash),
-        timestamp_ms,
-        nonce
-    )
-    .into_bytes()
-}
+include!("sorafs_cli/reputation_canonical_request.rs");
 
 fn reputation_request_timestamp_ms_at(now: SystemTime) -> Result<u64, String> {
     let elapsed = now.duration_since(UNIX_EPOCH).map_err(|_| {
@@ -16920,32 +14963,33 @@ where
     Ok(BASE64_URL_SAFE_NO_PAD.encode(nonce))
 }
 
-fn reputation_request_headers_with_rng_at<R>(
-    auth: &ReputationRequestAuth,
+fn reputation_request_headers_with_rng_at<'a, R>(
+    auth: &'a ReputationRequestAuth,
     endpoint: &Url,
     now: SystemTime,
     rng: &mut R,
-) -> Result<ReputationRequestHeaders, String>
+) -> Result<ReputationRequestHeaders<'a>, String>
 where
     R: rand::rand_core::TryCryptoRng + ?Sized,
 {
     let timestamp_ms = reputation_request_timestamp_ms_at(now)?;
     let nonce = reputation_request_nonce_with_rng(rng)?;
-    let message = canonical_reputation_request_message(endpoint, timestamp_ms, &nonce);
+    let message =
+        canonical_reputation_request_message(&auth.network_id, endpoint, timestamp_ms, &nonce)?;
     let signature = Signature::try_new(auth.key_pair.private_key(), &message)
         .map_err(|_| "failed to sign reputation request".to_owned())?;
     Ok(ReputationRequestHeaders {
-        account_literal: auth.account_literal.clone(),
+        account_header_value: &auth.account_header_value,
         signature_base64: BASE64_STANDARD.encode(signature.payload()),
         timestamp_ms,
         nonce,
     })
 }
 
-fn reputation_request_headers(
-    auth: &ReputationRequestAuth,
+fn reputation_request_headers<'a>(
+    auth: &'a ReputationRequestAuth,
     endpoint: &Url,
-) -> Result<ReputationRequestHeaders, String> {
+) -> Result<ReputationRequestHeaders<'a>, String> {
     reputation_request_headers_with_rng_at(
         auth,
         endpoint,
@@ -16979,7 +15023,7 @@ fn send_reputation_request(
         .get(endpoint.clone())
         .header("Accept", "application/json")
         .header(ACCEPT_ENCODING, "identity")
-        .header(REPUTATION_HEADER_ACCOUNT, headers.account_literal)
+        .header(REPUTATION_HEADER_ACCOUNT, headers.account_header_value)
         .header(REPUTATION_HEADER_SIGNATURE, headers.signature_base64)
         .header(
             REPUTATION_HEADER_TIMESTAMP_MS,
@@ -17027,6 +15071,7 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
     let mut auth_account: Option<String> = None;
     let mut auth_private_key_path: Option<PathBuf> = None;
+    let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
@@ -17040,6 +15085,7 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
             CONTEXT,
             &mut auth_account,
             &mut auth_private_key_path,
+            &mut network_id,
         )? {
             continue;
         }
@@ -17058,7 +15104,8 @@ fn reputation_snapshot(raw_args: Vec<String>) -> Result<(), String> {
     let torii_url = torii_url.ok_or_else(|| {
         "missing required `--torii-url=URL` for `sorafs_cli reputation snapshot`".to_string()
     })?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let auth =
+        load_reputation_request_auth(auth_account, auth_private_key_path, network_id, CONTEXT)?;
     let client = reputation_http_client()?;
     let endpoint = reputation_endpoint(&torii_url, "v1/sorafs/reputation/latest")?;
     let response = send_reputation_request(&client, &endpoint, &auth)
@@ -17077,6 +15124,7 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
     let mut auth_account: Option<String> = None;
     let mut auth_private_key_path: Option<PathBuf> = None;
+    let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
@@ -17090,6 +15138,7 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
             CONTEXT,
             &mut auth_account,
             &mut auth_private_key_path,
+            &mut network_id,
         )? {
             continue;
         }
@@ -17114,7 +15163,8 @@ fn reputation_fetch(raw_args: Vec<String>) -> Result<(), String> {
             "missing required `--provider-id=ID` for `sorafs_cli reputation fetch`".to_string()
         })
         .and_then(|value| parse_reputation_provider_id(&value))?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let auth =
+        load_reputation_request_auth(auth_account, auth_private_key_path, network_id, CONTEXT)?;
     let client = reputation_http_client()?;
     let route = format!("v1/sorafs/reputation/providers/{provider_id}");
     let endpoint = reputation_endpoint(&torii_url, &route)?;
@@ -17148,6 +15198,7 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
     let mut summary_out: Option<PathBuf> = None;
     let mut auth_account: Option<String> = None;
     let mut auth_private_key_path: Option<PathBuf> = None;
+    let mut network_id: Option<NetworkId> = None;
     let mut seen_options = BTreeSet::new();
 
     for arg in raw_args {
@@ -17161,6 +15212,7 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
             CONTEXT,
             &mut auth_account,
             &mut auth_private_key_path,
+            &mut network_id,
         )? {
             continue;
         }
@@ -17200,7 +15252,8 @@ fn reputation_watch(raw_args: Vec<String>) -> Result<(), String> {
     let torii_url = torii_url.ok_or_else(|| {
         "missing required `--torii-url=URL` for `sorafs_cli reputation watch`".to_string()
     })?;
-    let auth = load_reputation_request_auth(auth_account, auth_private_key_path, CONTEXT)?;
+    let auth =
+        load_reputation_request_auth(auth_account, auth_private_key_path, network_id, CONTEXT)?;
     let client = reputation_http_client()?;
     let final_value = run_reputation_watch(
         &torii_url,
@@ -22185,170 +20238,31 @@ mod tests {
         AccountId::new(fixture_keypair(seed).public_key().clone())
     }
 
-    #[test]
-    fn sorafs_por_cursor_validation_is_strictly_canonical() {
-        let cursor = PorStatusCursorV1 {
-            version: sorafs_manifest::por::POR_STATUS_CURSOR_VERSION_V1,
-            snapshot_generation: 7,
-            selection_digest: [0x41; 32],
-            last_epoch_id: 11,
-            last_issued_at: 1_700_000_000,
-            last_challenge_id: [0x42; 32],
-        };
-        let canonical = cursor.encode_opaque().expect("canonical cursor fixture");
-        assert_eq!(
-            validate_sorafs_por_cursor(&canonical, "cursor").expect("canonical bounded cursor"),
-            cursor
-        );
-        for malformed in ["", "A", "AB", "AA=", "AA!", "AA\n"] {
-            assert!(
-                validate_sorafs_por_cursor(malformed, "cursor").is_err(),
-                "cursor {malformed:?} must fail closed"
-            );
-        }
-        assert!(
-            validate_sorafs_por_cursor(
-                &"A".repeat(POR_STATUS_CURSOR_MAX_ENCODED_BYTES_V1 + 1),
-                "cursor",
-            )
-            .is_err()
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0050, "sorafs_por_cursor_validation_is_strictly_canonical", "sorafs_cli.rs", 51, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "84a4f1528bca75fc17ed9466705b512c6c1b36c7b111d76d3123ac279c00f43e", "886c175608791ac3eb6e69ca466f1e1186ff69561e797fc739058df1d0706080", 3 => { let cursor = PorStatusCursorV1 { version: sorafs_manifest::por::POR_STATUS_CURSOR_VERSION_V1, snapshot_generation: 7, selection_digest: [0x41; 32], last_epoch_id: 11, last_issued_at: 1_700_000_000, last_challenge_id: [0x42; 32], }; let canonical = cursor.encode_opaque().expect("canonical cursor fixture"); assert_eq!( validate_sorafs_por_cursor(&canonical, "cursor").expect("canonical bounded cursor"), cursor ); for malformed in ["", "A", "AB", "AA=", "AA!", "AA\n"] { assert!( validate_sorafs_por_cursor(malformed, "cursor").is_err(), "cursor {malformed:?} must fail closed" ); } assert!( validate_sorafs_por_cursor( &"A".repeat(POR_STATUS_CURSOR_MAX_ENCODED_BYTES_V1 + 1), "cursor", ) .is_err() ); });
 
-    #[test]
-    fn sorafs_por_response_decode_field_bound_is_exact() {
-        assert!(por_status_response_bounds(0).is_none());
-        assert!(
-            por_status_response_bounds(POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 1).is_none()
-        );
-        let response_bounds =
-            por_status_response_bounds(POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1)
-                .expect("protocol response bound");
-        let response_max_bytes = response_bounds.response_max_bytes;
-        let limits = response_bounds.decode_limits;
-        assert_eq!(
-            response_bounds.response_max_bytes_u64,
-            u64::try_from(response_max_bytes).expect("response bound fits u64")
-        );
-        assert_eq!(
-            response_bounds.response_read_limit,
-            response_bounds.response_max_bytes_u64 + 1
-        );
-        assert_eq!(limits.max_field_bytes(), response_max_bytes);
-        assert_eq!(
-            limits.max_sequence_elements(),
-            POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1
-        );
-        assert_eq!(
-            limits.max_total_elements(),
-            POR_STATUS_DECODE_MAX_TOTAL_ELEMENTS_V1
-        );
-        assert_eq!(
-            limits.max_total_allocated_bytes(),
-            response_max_bytes * POR_STATUS_DECODE_ALLOCATION_MULTIPLIER_V1
-        );
-        assert_eq!(
-            limits.max_nesting_depth(),
-            POR_STATUS_DECODE_MAX_NESTING_DEPTH_V1
-        );
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0051, "sorafs_por_response_decode_field_bound_is_exact", "sorafs_cli.rs", 52, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "09a35396af676a3bc98fb6128fa9a38aaf187aeb70f399bb7d9500fbd3220902", "00f5eddd7d22374cbc679cb7e42475f0a7fe88a087b48cd6c5bcf7dc0bdc9045", 10 => { assert!(por_status_response_bounds(0).is_none()); assert!( por_status_response_bounds(POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1 + 1).is_none() ); let response_bounds = por_status_response_bounds(POR_CHALLENGE_STATUS_PAGE_MAX_RECORD_BYTES_V1) .expect("protocol response bound"); let response_max_bytes = response_bounds.response_max_bytes; let limits = response_bounds.decode_limits; assert_eq!( response_bounds.response_max_bytes_u64, u64::try_from(response_max_bytes).expect("response bound fits u64") ); assert_eq!( response_bounds.response_read_limit, response_bounds.response_max_bytes_u64 + 1 ); assert_eq!(limits.max_field_bytes(), response_max_bytes); assert_eq!( limits.max_sequence_elements(), POR_CHALLENGE_STATUS_PAGE_MAX_RECORDS_V1 ); assert_eq!( limits.max_total_elements(), POR_STATUS_DECODE_MAX_TOTAL_ELEMENTS_V1 ); assert_eq!( limits.max_total_allocated_bytes(), response_max_bytes * POR_STATUS_DECODE_ALLOCATION_MULTIPLIER_V1 ); assert_eq!( limits.max_nesting_depth(), POR_STATUS_DECODE_MAX_NESTING_DEPTH_V1 ); let exact = u64::try_from(response_max_bytes) .expect("response bound fits u64") .to_le_bytes(); norito::with_decode_limits(limits, || { norito::core::read_len_from_slice_with_flags(&exact, 0).map(|_| ()) }) .expect("the exact protocol field bound is accepted"); let above = u64::try_from(response_max_bytes + 1) .expect("response bound plus one fits u64") .to_le_bytes(); let error = norito::with_decode_limits(limits, || { norito::core::read_len_from_slice_with_flags(&above, 0).map(|_| ()) }) .expect_err("one byte above the protocol field bound is rejected"); assert!(matches!( error, norito::Error::FieldLengthExceeded { length, limit } if length == u64::try_from(response_max_bytes + 1).expect("bound fits u64") && limit == u64::try_from(response_max_bytes).expect("bound fits u64") )); });
 
-        let exact = u64::try_from(response_max_bytes)
-            .expect("response bound fits u64")
-            .to_le_bytes();
-        norito::with_decode_limits(limits, || {
-            norito::core::read_len_from_slice_with_flags(&exact, 0).map(|_| ())
-        })
-        .expect("the exact protocol field bound is accepted");
-
-        let above = u64::try_from(response_max_bytes + 1)
-            .expect("response bound plus one fits u64")
-            .to_le_bytes();
-        let error = norito::with_decode_limits(limits, || {
-            norito::core::read_len_from_slice_with_flags(&above, 0).map(|_| ())
-        })
-        .expect_err("one byte above the protocol field bound is rejected");
-        assert!(matches!(
-            error,
-            norito::Error::FieldLengthExceeded { length, limit }
-                if length == u64::try_from(response_max_bytes + 1).expect("bound fits u64")
-                    && limit == u64::try_from(response_max_bytes).expect("bound fits u64")
-        ));
-    }
-
-    #[test]
-    fn sorafs_por_status_filter_membership_is_exact() {
-        let status = PorChallengeStatusV1 {
-            version: 1,
-            challenge_id: [0x11; 32],
-            manifest_digest: [0x22; 32],
-            provider_id: [0x33; 32],
-            epoch_id: 42,
-            drand_round: 100,
-            status: PorChallengeOutcome::AwaitingProof,
-            sample_count: 64,
-            forced: false,
-            issued_at: 1_700_000_000,
-            responded_at: None,
-            proof_digest: None,
-            repair_task_id: None,
-            failure_reason: None,
-            verifier_latency_ms: None,
-        };
-        let exact = RequestedPorStatusFilter {
-            manifest_digest: Some(status.manifest_digest),
-            provider_id: Some(status.provider_id),
-            epoch_id: Some(status.epoch_id),
-            outcome: Some(status.status),
-        };
-        validate_por_status_filter_membership(std::slice::from_ref(&status), exact)
-            .expect("exact status selection");
-
-        for (filter, expected_field) in [
-            (
-                RequestedPorStatusFilter {
-                    manifest_digest: Some([0x44; 32]),
-                    ..exact
-                },
-                "manifest",
-            ),
-            (
-                RequestedPorStatusFilter {
-                    provider_id: Some([0x44; 32]),
-                    ..exact
-                },
-                "provider",
-            ),
-            (
-                RequestedPorStatusFilter {
-                    epoch_id: Some(43),
-                    ..exact
-                },
-                "epoch",
-            ),
-            (
-                RequestedPorStatusFilter {
-                    outcome: Some(PorChallengeOutcome::Verified),
-                    ..exact
-                },
-                "outcome",
-            ),
-        ] {
-            let error =
-                validate_por_status_filter_membership(std::slice::from_ref(&status), filter)
-                    .expect_err("substituted selection must fail closed");
-            assert!(error.contains(expected_field), "unexpected error: {error}");
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0052, "sorafs_por_status_filter_membership_is_exact", "sorafs_cli.rs", 53, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3a6fb282a638fed13af6adbfc4a896b711792fc386f973552400bc8d4a91a9dc", "1955e61dc2b733e835d4bd23cef4ddcc6a2b814d72c28789013d4867e3313317", 1 => { let status = PorChallengeStatusV1 { version: 1, challenge_id: [0x11; 32], manifest_digest: [0x22; 32], provider_id: [0x33; 32], epoch_id: 42, drand_round: 100, status: PorChallengeOutcome::AwaitingProof, sample_count: 64, forced: false, issued_at: 1_700_000_000, responded_at: None, proof_digest: None, repair_task_id: None, failure_reason: None, verifier_latency_ms: None, }; let exact = RequestedPorStatusFilter { manifest_digest: Some(status.manifest_digest), provider_id: Some(status.provider_id), epoch_id: Some(status.epoch_id), outcome: Some(status.status), }; validate_por_status_filter_membership(std::slice::from_ref(&status), exact) .expect("exact status selection"); for (filter, expected_field) in [ ( RequestedPorStatusFilter { manifest_digest: Some([0x44; 32]), ..exact }, "manifest", ), ( RequestedPorStatusFilter { provider_id: Some([0x44; 32]), ..exact }, "provider", ), ( RequestedPorStatusFilter { epoch_id: Some(43), ..exact }, "epoch", ), ( RequestedPorStatusFilter { outcome: Some(PorChallengeOutcome::Verified), ..exact }, "outcome", ), ] { let error = validate_por_status_filter_membership(std::slice::from_ref(&status), filter) .expect_err("substituted selection must fail closed"); assert!(error.contains(expected_field), "unexpected error: {error}"); } });
 
     fn fixture_reputation_auth(seed: u8, discriminant: u16) -> ReputationRequestAuth {
         let key_pair = fixture_keypair(seed);
-        let account_literal = AccountId::new(key_pair.public_key().clone())
+        let account = AccountId::new(key_pair.public_key().clone());
+        account
             .to_i105_for_discriminant(discriminant)
             .expect("encode reputation authentication account");
         ReputationRequestAuth {
-            account_literal,
+            account_header_value: account
+                .to_canonical_hex()
+                .expect("encode reputation authentication header"),
+            network_id: fixture_reputation_network_id(),
             key_pair,
         }
+    }
+
+    fn fixture_reputation_network_id() -> NetworkId {
+        "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+            .parse()
+            .expect("canonical reputation network identity")
     }
 
     fn write_reputation_private_key(path: &Path, key_pair: &KeyPair) {
@@ -22473,8 +20387,9 @@ mod tests {
 
     impl rand::rand_core::TryCryptoRng for FailingReputationRng {}
 
-    #[test]
-    fn reputation_auth_headers_match_the_exact_canonical_preimage() {
+    include!("sorafs_cli/reputation_canonical_request_tests.rs");
+
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0053, "reputation_auth_headers_match_the_exact_canonical_preimage", "sorafs_cli.rs", 54, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c900a1e5ea2c468ba1ea30efab8dcd9b5dafb96268ce5780ea33764a3ab1557b", "3b1984b5b1d96b3aab1aaf107c0b61076279cafae5eab9b61eaadef325ea355a", 7 => {
         let auth = fixture_reputation_auth(0x31, 369);
         let endpoint = Url::parse(
             "http://127.0.0.1/v1/sorafs/reputation/events?z=%2B&b=two+words&a=%7E&a=first",
@@ -22482,21 +20397,28 @@ mod tests {
         .expect("endpoint");
         let now = UNIX_EPOCH + Duration::from_millis(1_725_000_000_123);
         let mut rng = IncrementingReputationRng { next: 0x11 };
-
         let headers = reputation_request_headers_with_rng_at(&auth, &endpoint, now, &mut rng)
             .expect("signed headers");
         let expected_nonce = BASE64_URL_SAFE_NO_PAD.encode([0x11_u8; 12]);
-        let expected_message = format!(
+        let expected_request = format!(
             "GET\n/v1/sorafs/reputation/events\na=first&a=%7E&b=two+words&z=%2B\n{}\n1725000000123\n{expected_nonce}",
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        )
-        .into_bytes();
-
-        assert_eq!(headers.account_literal, auth.account_literal);
+        );
+        let mut expected_message = b"iroha.app.request.network.v1\0".to_vec();
+        expected_message.extend_from_slice(auth.network_id.as_bytes());
+        expected_message.extend_from_slice(expected_request.as_bytes());
+        assert_eq!(headers.account_header_value, auth.account_header_value);
+        assert!(headers.account_header_value.is_ascii());
         assert_eq!(headers.timestamp_ms, 1_725_000_000_123);
         assert_eq!(headers.nonce, expected_nonce);
         assert_eq!(
-            canonical_reputation_request_message(&endpoint, headers.timestamp_ms, &headers.nonce),
+            canonical_reputation_request_message(
+                &auth.network_id,
+                &endpoint,
+                headers.timestamp_ms,
+                &headers.nonce,
+            )
+            .expect("canonical reputation request"),
             expected_message
         );
         let signature_bytes = BASE64_STANDARD
@@ -22511,28 +20433,51 @@ mod tests {
         signature
             .verify(auth.key_pair.public_key(), &expected_message)
             .expect("signature verifies exact canonical request");
-
         let mutated_path =
             Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("mutated path");
-        let mutated_query = Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?limit=2")
-            .expect("mutated query");
+        let mutated_query =
+            Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?limit=2")
+                .expect("mutated query");
+        let foreign_network =
+            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("foreign canonical network identity");
         for mutated in [
             canonical_reputation_request_message(
+                &auth.network_id,
                 &mutated_path,
                 headers.timestamp_ms,
                 &headers.nonce,
-            ),
+            )
+            .expect("mutated path request"),
             canonical_reputation_request_message(
+                &auth.network_id,
                 &mutated_query,
                 headers.timestamp_ms,
                 &headers.nonce,
-            ),
+            )
+            .expect("mutated query request"),
             canonical_reputation_request_message(
+                &auth.network_id,
                 &endpoint,
                 headers.timestamp_ms + 1,
                 &headers.nonce,
-            ),
-            canonical_reputation_request_message(&endpoint, headers.timestamp_ms, "mutated-nonce"),
+            )
+            .expect("mutated timestamp request"),
+            canonical_reputation_request_message(
+                &auth.network_id,
+                &endpoint,
+                headers.timestamp_ms,
+                "mutated-nonce",
+            )
+            .expect("mutated nonce request"),
+            canonical_reputation_request_message(
+                &foreign_network,
+                &endpoint,
+                headers.timestamp_ms,
+                &headers.nonce,
+            )
+            .expect("foreign network request"),
         ] {
             assert!(
                 signature
@@ -22541,637 +20486,43 @@ mod tests {
                 "signature must bind every canonical request component"
             );
         }
-    }
+    });
 
-    #[test]
-    fn reputation_provider_id_parser_matches_the_exact_route_contract() {
-        let valid = [
-            "a".to_owned(),
-            "provider-a".to_owned(),
-            "provider_a".to_owned(),
-            "provider.a".to_owned(),
-            "provider:a".to_owned(),
-            "provider..a".to_owned(),
-            "A0".to_owned(),
-            "p".repeat(REPUTATION_PROVIDER_ID_MAX_BYTES),
-        ];
-        for provider_id in valid {
-            assert_eq!(
-                parse_reputation_provider_id(&provider_id).expect("canonical provider id"),
-                provider_id
-            );
-        }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0054, "reputation_provider_id_parser_matches_the_exact_route_contract", "sorafs_cli.rs", 55, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1a73daa66540a03b81a6927481cb8e56c611ae2c27f7279bf3b445c23a66a90f", "7e8d0659cd1400a5ee72fa5533e2dea7185a485a8688a23af87135fe0ce356d3", 3 => { let valid = [ "a".to_owned(), "provider-a".to_owned(), "provider_a".to_owned(), "provider.a".to_owned(), "provider:a".to_owned(), "provider..a".to_owned(), "A0".to_owned(), "p".repeat(REPUTATION_PROVIDER_ID_MAX_BYTES), ]; for provider_id in valid { assert_eq!( parse_reputation_provider_id(&provider_id).expect("canonical provider id"), provider_id ); } let secret_marker = "provider-private-key-marker"; let invalid = [ String::new(), ".".to_owned(), "..".to_owned(), " provider-a".to_owned(), "provider-a ".to_owned(), "provider/a".to_owned(), "provider%2Fa".to_owned(), "provider?query".to_owned(), "provider#fragment".to_owned(), "provider=alias".to_owned(), "provideré".to_owned(), "p".repeat(REPUTATION_PROVIDER_ID_MAX_BYTES + 1), secret_marker.to_owned() + "/", ]; for provider_id in invalid { let error = parse_reputation_provider_id(&provider_id) .expect_err("noncanonical provider id must fail"); assert_eq!( error, "`--provider-id` must be canonical 1..=256 byte ASCII [A-Za-z0-9_.:-] and must not be a dot-segment" ); assert!(!error.contains(secret_marker)); } });
 
-        let secret_marker = "provider-private-key-marker";
-        let invalid = [
-            String::new(),
-            ".".to_owned(),
-            "..".to_owned(),
-            " provider-a".to_owned(),
-            "provider-a ".to_owned(),
-            "provider/a".to_owned(),
-            "provider%2Fa".to_owned(),
-            "provider?query".to_owned(),
-            "provider#fragment".to_owned(),
-            "provider=alias".to_owned(),
-            "provideré".to_owned(),
-            "p".repeat(REPUTATION_PROVIDER_ID_MAX_BYTES + 1),
-            secret_marker.to_owned() + "/",
-        ];
-        for provider_id in invalid {
-            let error = parse_reputation_provider_id(&provider_id)
-                .expect_err("noncanonical provider id must fail");
-            assert_eq!(
-                error,
-                "`--provider-id` must be canonical 1..=256 byte ASCII [A-Za-z0-9_.:-] and must not be a dot-segment"
-            );
-            assert!(!error.contains(secret_marker));
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0055, "reputation_commands_reject_duplicate_scalar_options_without_values", "sorafs_cli.rs", 56, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "679e83389d0ad7fc555177dd8aec4b344b8e0b2cbfb749f000f885e58375e4cf", "945800ab80657b014d47dd5aee7297fbfb4856a78a9623e9ae4edef353ebd133", 3 => { let secret_first = "provider-private-key-first"; let secret_second = "provider-private-key-second"; let errors = [ reputation_snapshot(vec![ "--torii-url=http://first.invalid".to_owned(), "--torii-url=http://second.invalid".to_owned(), ]) .expect_err("snapshot duplicate must fail"), reputation_fetch(vec![ format!("--provider-id={secret_first}"), format!("--provider-id={secret_second}"), ]) .expect_err("fetch duplicate must fail"), reputation_watch(vec!["--limit=1".to_owned(), "--limit=2".to_owned()]) .expect_err("watch duplicate must fail"), reputation_verify(vec![ format!("--provider-id={secret_first}"), format!("--provider-id={secret_second}"), ]) .expect_err("verify duplicate must fail"), ]; for error in errors { assert!(error.contains("duplicate `--")); assert!(!error.contains(secret_first)); assert!(!error.contains(secret_second)); } });
 
-    #[test]
-    fn reputation_commands_reject_duplicate_scalar_options_without_values() {
-        let secret_first = "provider-private-key-first";
-        let secret_second = "provider-private-key-second";
-        let errors = [
-            reputation_snapshot(vec![
-                "--torii-url=http://first.invalid".to_owned(),
-                "--torii-url=http://second.invalid".to_owned(),
-            ])
-            .expect_err("snapshot duplicate must fail"),
-            reputation_fetch(vec![
-                format!("--provider-id={secret_first}"),
-                format!("--provider-id={secret_second}"),
-            ])
-            .expect_err("fetch duplicate must fail"),
-            reputation_watch(vec!["--limit=1".to_owned(), "--limit=2".to_owned()])
-                .expect_err("watch duplicate must fail"),
-            reputation_verify(vec![
-                format!("--provider-id={secret_first}"),
-                format!("--provider-id={secret_second}"),
-            ])
-            .expect_err("verify duplicate must fail"),
-        ];
-        for error in errors {
-            assert!(error.contains("duplicate `--"));
-            assert!(!error.contains(secret_first));
-            assert!(!error.contains(secret_second));
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0056, "reputation_response_reader_enforces_identity_and_exact_size_cap", "sorafs_cli.rs", 57, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fcf36d5e65e0a12eccc204a69ed53a1f54a0d6d016a14e8799aeb06e80b82d72", "962da27ce8b9cc6a684057ad15485e26041faaebd6318c8ad08847734973a85c", 6 => { let client = reputation_http_client().expect("hardened reputation client"); let (address, handle) = reputation_response_fixture( "200 OK", Some("application/json"), Some(REPUTATION_RESPONSE_MAX_BYTES + 1), None, "", Vec::new(), ); let response = client .get(format!("http://{address}/declared-oversize")) .send() .expect("declared-size fixture response"); let error = read_reputation_response_bounded(response, "reputation test") .expect_err("oversized declared response must fail"); handle.join().expect("declared-size fixture exits"); assert!(error.contains("declared more than")); let streamed_size = usize::try_from(REPUTATION_RESPONSE_MAX_BYTES + 1) .expect("reputation response cap fits usize"); let (address, handle) = reputation_response_fixture( "200 OK", Some("application/json"), None, None, "", vec![b' '; streamed_size], ); let response = client .get(format!("http://{address}/streamed-oversize")) .send() .expect("streamed-size fixture response"); let error = read_reputation_response_bounded(response, "reputation test") .expect_err("oversized streamed response must fail"); handle.join().expect("streamed-size fixture exits"); assert!(error.contains("response exceeded")); let exact_size = usize::try_from(REPUTATION_RESPONSE_MAX_BYTES) .expect("reputation response cap fits usize"); let mut exact_success = vec![b' '; exact_size]; exact_success[..2].copy_from_slice(b"{}"); let (address, handle) = reputation_response_fixture( "200 OK", Some("application/json"), Some(REPUTATION_RESPONSE_MAX_BYTES), Some("identity"), "", exact_success, ); let response = client .get(format!("http://{address}/exact-success")) .send() .expect("exact-size success response"); let value = read_json_response(response, "reputation test").expect("exact cap must be accepted"); handle.join().expect("exact success fixture exits"); assert!(value.as_object().is_some()); let secret_provider = "provider-private-key-error-body"; let mut exact_error = vec![b'x'; exact_size]; exact_error[..secret_provider.len()].copy_from_slice(secret_provider.as_bytes()); let (address, handle) = reputation_response_fixture( "500 Internal Server Error", None, Some(REPUTATION_RESPONSE_MAX_BYTES), None, "", exact_error, ); let response = client .get(format!("http://{address}/exact-error")) .send() .expect("exact-size error response"); let error = read_json_response(response, "reputation test") .expect_err("error status must remain an error"); handle.join().expect("exact error fixture exits"); assert!(error.contains("500 Internal Server Error")); assert!(!error.contains(secret_provider)); let (address, handle) = reputation_response_fixture( "200 OK", Some("application/json"), Some(2), Some("gzip"), "", b"{}".to_vec(), ); let response = client .get(format!("http://{address}/encoded")) .send() .expect("encoded fixture response"); let error = read_json_response(response, "reputation test") .expect_err("non-identity response must fail"); handle.join().expect("encoded fixture exits"); assert!(error.contains("identity content encoding")); });
 
-    #[test]
-    fn reputation_response_reader_enforces_identity_and_exact_size_cap() {
-        let client = reputation_http_client().expect("hardened reputation client");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0057, "reputation_response_reader_requires_canonical_http_metadata", "sorafs_cli.rs", 58, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b4309550b7484305c22d6d9df5386de97bcb10347049047bf81a5b52b6a04fc9", "bfcc6788b5afa31a28366e07453b9e1133f310988ebeea857531082aaafd5384", 1 => { let client = reputation_http_client().expect("hardened reputation client"); let fixtures = [ (None, Some(2), "", "canonical Content-Type application/json"), ( Some("application/json; charset=utf-8"), Some(2), "", "canonical Content-Type application/json", ), ( Some("application/json"), None, "Content-Length: 02\r\n", "canonical unsigned decimal", ), ( Some("application/json"), Some(2), "Content-Length: 2\r\n", "duplicate Content-Length", ), ]; for (content_type, content_length, extra_headers, expected_error) in fixtures { let (address, handle) = reputation_response_fixture( "200 OK", content_type, content_length, None, extra_headers, b"{}".to_vec(), ); let response = client .get(format!("http://{address}/malformed-metadata")) .send() .expect("malformed-metadata fixture response"); let error = read_json_response(response, "reputation test") .expect_err("noncanonical response metadata must fail"); handle.join().expect("malformed-metadata fixture exits"); assert!( error.contains(expected_error), "unexpected error for malformed metadata: {error}" ); } });
 
-        let (address, handle) = reputation_response_fixture(
-            "200 OK",
-            Some("application/json"),
-            Some(REPUTATION_RESPONSE_MAX_BYTES + 1),
-            None,
-            "",
-            Vec::new(),
-        );
-        let response = client
-            .get(format!("http://{address}/declared-oversize"))
-            .send()
-            .expect("declared-size fixture response");
-        let error = read_reputation_response_bounded(response, "reputation test")
-            .expect_err("oversized declared response must fail");
-        handle.join().expect("declared-size fixture exits");
-        assert!(error.contains("declared more than"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0058, "reputation_endpoint_requires_a_canonical_secure_origin", "sorafs_cli.rs", 59, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "23bde2ab6b3eea4883d65de6083c698df15eb5d995f2a1d088ee368abbc26a1a", "b44eeb89cb5a2bb7e1116a0b691223fb66531c24cd516e63d6d24c2460eb5fc6", 4 => { let secure = reputation_endpoint("https://torii.example/", "v1/sorafs/reputation/latest") .expect("canonical HTTPS origin"); assert_eq!( secure.as_str(), "https://torii.example/v1/sorafs/reputation/latest" ); let loopback = reputation_endpoint("http://127.0.0.1:8080", "v1/sorafs/reputation/latest") .expect("loopback HTTP fixture origin"); assert_eq!( loopback.as_str(), "http://127.0.0.1:8080/v1/sorafs/reputation/latest" ); let secret_marker = "runtime-private-marker"; for invalid in [ "http://torii.example", "https://torii.example/path", "https://torii.example/?query=1", "https://torii.example/#fragment", "https://runtime-private-marker@torii.example", " https://torii.example", "https://torii.example:0", "HTTPS://torii.example", ] { let error = reputation_endpoint(invalid, "v1/sorafs/reputation/latest") .expect_err("noncanonical reputation origin must fail"); assert!(!error.contains(invalid)); assert!(!error.contains(secret_marker)); } });
 
-        let streamed_size = usize::try_from(REPUTATION_RESPONSE_MAX_BYTES + 1)
-            .expect("reputation response cap fits usize");
-        let (address, handle) = reputation_response_fixture(
-            "200 OK",
-            Some("application/json"),
-            None,
-            None,
-            "",
-            vec![b' '; streamed_size],
-        );
-        let response = client
-            .get(format!("http://{address}/streamed-oversize"))
-            .send()
-            .expect("streamed-size fixture response");
-        let error = read_reputation_response_bounded(response, "reputation test")
-            .expect_err("oversized streamed response must fail");
-        handle.join().expect("streamed-size fixture exits");
-        assert!(error.contains("response exceeded"));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0059, "reputation_requests_advertise_identity_encoding_only", "sorafs_cli.rs", 60, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5ccf2fadec4e5cb14f6264107b59a4802c8d91b74ff889049db6aa441c1c799a", "1bf1dee5a9556b4bde31e84220f5a090b0084b98ab70b7857156493e84ede45e", 1 => { let (address, handle) = reputation_response_fixture( "200 OK", Some("application/json"), Some(2), None, "", b"{}".to_vec(), ); let endpoint = Url::parse(&format!("http://{address}/v1/sorafs/reputation/latest")) .expect("fixture endpoint"); let client = reputation_http_client().expect("hardened reputation client"); let auth = fixture_reputation_auth(0x36, 369); let response = send_reputation_request(&client, &endpoint, &auth).expect("signed fixture request"); read_json_response(response, "reputation test").expect("fixture JSON"); let request = handle.join().expect("identity fixture exits"); assert!( request .to_ascii_lowercase() .contains("\r\naccept-encoding: identity\r\n") ); });
 
-        let exact_size = usize::try_from(REPUTATION_RESPONSE_MAX_BYTES)
-            .expect("reputation response cap fits usize");
-        let mut exact_success = vec![b' '; exact_size];
-        exact_success[..2].copy_from_slice(b"{}");
-        let (address, handle) = reputation_response_fixture(
-            "200 OK",
-            Some("application/json"),
-            Some(REPUTATION_RESPONSE_MAX_BYTES),
-            Some("identity"),
-            "",
-            exact_success,
-        );
-        let response = client
-            .get(format!("http://{address}/exact-success"))
-            .send()
-            .expect("exact-size success response");
-        let value =
-            read_json_response(response, "reputation test").expect("exact cap must be accepted");
-        handle.join().expect("exact success fixture exits");
-        assert!(value.as_object().is_some());
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0060, "reputation_reqwest_header_preserves_kana_i105_utf8_bytes", "sorafs_cli.rs", 61, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "452eceb0f46777d07067a7e0598733731a814d1917bbfbb63adc79a3bd5624b9", "69b537a3ea65fb5317aa7976d596d460207f61ff14d63c366275f8871dd69843", 3 => { let literal = fixture_account(0x34) .to_i105_for_discriminant(753) .expect("Kana-bearing canonical I105"); assert!( !literal.is_ascii(), "fixture must exercise I105 Kana bytes: {literal}" ); let client = reputation_http_client().expect("hardened reputation client"); let request = client .get("http://127.0.0.1/v1/sorafs/reputation/latest") .header(REPUTATION_HEADER_ACCOUNT, literal.clone()) .build() .expect("reqwest accepts the canonical I105 header"); let header = request .headers() .get(REPUTATION_HEADER_ACCOUNT) .expect("account header"); assert_eq!(header.as_bytes(), literal.as_bytes()); assert_eq!( std::str::from_utf8(header.as_bytes()).expect("header remains exact UTF-8"), literal ); });
 
-        let secret_provider = "provider-private-key-error-body";
-        let mut exact_error = vec![b'x'; exact_size];
-        exact_error[..secret_provider.len()].copy_from_slice(secret_provider.as_bytes());
-        let (address, handle) = reputation_response_fixture(
-            "500 Internal Server Error",
-            None,
-            Some(REPUTATION_RESPONSE_MAX_BYTES),
-            None,
-            "",
-            exact_error,
-        );
-        let response = client
-            .get(format!("http://{address}/exact-error"))
-            .send()
-            .expect("exact-size error response");
-        let error = read_json_response(response, "reputation test")
-            .expect_err("error status must remain an error");
-        handle.join().expect("exact error fixture exits");
-        assert!(error.contains("500 Internal Server Error"));
-        assert!(!error.contains(secret_provider));
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0061, "reputation_auth_uses_fresh_nonce_and_signature_for_each_poll", "sorafs_cli.rs", 62, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b97ef6b7da2864c4e135932937fe2275524e280b48ea146459aeaa400ac40fcd", "ccd2d4db6806b11c214346ad30f0a384f06089cd06b7ca47db45d6657bb8b7a1", 4 => { let auth = fixture_reputation_auth(0x32, 369); let first_endpoint = Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?since=1&limit=10") .expect("first endpoint"); let second_endpoint = Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?since=2&limit=10") .expect("second endpoint"); let now = UNIX_EPOCH + Duration::from_millis(1_725_000_000_123); let mut rng = IncrementingReputationRng { next: 0x21 }; let first = reputation_request_headers_with_rng_at(&auth, &first_endpoint, now, &mut rng) .expect("first signed poll"); let second = reputation_request_headers_with_rng_at(&auth, &second_endpoint, now, &mut rng) .expect("second signed poll"); assert_ne!(first.nonce, second.nonce); assert_ne!(first.signature_base64, second.signature_base64); assert_eq!(first.account_header_value, auth.account_header_value); assert_eq!(second.account_header_value, auth.account_header_value); });
 
-        let (address, handle) = reputation_response_fixture(
-            "200 OK",
-            Some("application/json"),
-            Some(2),
-            Some("gzip"),
-            "",
-            b"{}".to_vec(),
-        );
-        let response = client
-            .get(format!("http://{address}/encoded"))
-            .send()
-            .expect("encoded fixture response");
-        let error = read_json_response(response, "reputation test")
-            .expect_err("non-identity response must fail");
-        handle.join().expect("encoded fixture exits");
-        assert!(error.contains("identity content encoding"));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0062, "reputation_auth_fails_closed_on_rng_and_clock_failures", "sorafs_cli.rs", 63, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ecb736b92ae48d44a5db1ae69941c85a0fea2ede64dfe94d5fa5cddab052783a", "dda2a0edaefd91a94f9f575e9a553163c4dd4a470681a8186baefa8ea3a6dda9", 2 => { let auth = fixture_reputation_auth(0x33, 369); let endpoint = Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint"); let rng_error = reputation_request_headers_with_rng_at( &auth, &endpoint, UNIX_EPOCH, &mut FailingReputationRng, ) .err() .expect("RNG failure must abort signing"); assert!(rng_error.contains("OS RNG failed")); let clock_error = reputation_request_timestamp_ms_at( UNIX_EPOCH .checked_sub(Duration::from_millis(1)) .expect("pre-epoch fixture"), ) .expect_err("pre-epoch time must fail"); assert!(clock_error.contains("before the Unix epoch")); });
 
-    #[test]
-    fn reputation_response_reader_requires_canonical_http_metadata() {
-        let client = reputation_http_client().expect("hardened reputation client");
-        let fixtures = [
-            (None, Some(2), "", "canonical Content-Type application/json"),
-            (
-                Some("application/json; charset=utf-8"),
-                Some(2),
-                "",
-                "canonical Content-Type application/json",
-            ),
-            (
-                Some("application/json"),
-                None,
-                "Content-Length: 02\r\n",
-                "canonical unsigned decimal",
-            ),
-            (
-                Some("application/json"),
-                Some(2),
-                "Content-Length: 2\r\n",
-                "duplicate Content-Length",
-            ),
-        ];
-        for (content_type, content_length, extra_headers, expected_error) in fixtures {
-            let (address, handle) = reputation_response_fixture(
-                "200 OK",
-                content_type,
-                content_length,
-                None,
-                extra_headers,
-                b"{}".to_vec(),
-            );
-            let response = client
-                .get(format!("http://{address}/malformed-metadata"))
-                .send()
-                .expect("malformed-metadata fixture response");
-            let error = read_json_response(response, "reputation test")
-                .expect_err("noncanonical response metadata must fail");
-            handle.join().expect("malformed-metadata fixture exits");
-            assert!(
-                error.contains(expected_error),
-                "unexpected error for malformed metadata: {error}"
-            );
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0063, "reputation_watch_issues_exactly_one_fetch_per_poll", "sorafs_cli.rs", 64, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "65270edaa969c771ca63eb105a5ed7d156fd1334d91bba218179506931171061", "5b98ff93eb2d6f39ae7f155a5284a5e33bb5e8277d7e5e08e2bd01090ee543a7", 5 => { let mut endpoints = Vec::new(); let mut next_cursor = 8_u64; let final_value = run_reputation_watch( "http://127.0.0.1:9/", Some(7), Some(12), Some(3), 0, |endpoint| { endpoints.push(endpoint.clone()); let mut response = Map::new(); response.insert("events".to_owned(), Value::Array(Vec::new())); response.insert("next_since".to_owned(), Value::from(next_cursor)); next_cursor += 1; Ok(Value::Object(response)) }, ) .expect("bounded watch"); assert_eq!(endpoints.len(), 3); assert_eq!(endpoints[0].query(), Some("since=7&limit=12")); assert_eq!(endpoints[1].query(), Some("since=8&limit=12")); assert_eq!(endpoints[2].query(), Some("since=9&limit=12")); assert_eq!( final_value.get("next_since").and_then(Value::as_u64), Some(10) ); });
 
-    #[test]
-    fn reputation_endpoint_requires_a_canonical_secure_origin() {
-        let secure = reputation_endpoint("https://torii.example/", "v1/sorafs/reputation/latest")
-            .expect("canonical HTTPS origin");
-        assert_eq!(
-            secure.as_str(),
-            "https://torii.example/v1/sorafs/reputation/latest"
-        );
-        let loopback = reputation_endpoint("http://127.0.0.1:8080", "v1/sorafs/reputation/latest")
-            .expect("loopback HTTP fixture origin");
-        assert_eq!(
-            loopback.as_str(),
-            "http://127.0.0.1:8080/v1/sorafs/reputation/latest"
-        );
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0064, "reputation_http_client_never_follows_redirects", "sorafs_cli.rs", 65, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bd9999f4c64b9ee0f36a61bad8d5110b750322b2216cbe76eef845660cc2cfa1", "9c47b76a76a279da10899a2092e235548bc7b64c2eac1a7e3c8f92f2779a1d78", 2 => { let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener"); let redirect_address = redirect_listener.local_addr().expect("redirect address"); let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target"); let target_address = target_listener.local_addr().expect("target address"); let server = thread::spawn(move || { let (mut stream, _) = redirect_listener.accept().expect("accept one request"); write!( stream, "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" ) .expect("write redirect"); }); let client = reputation_http_client().expect("hardened reputation client"); let response = client .get(format!("http://{redirect_address}/initial")) .send() .expect("receive redirect without following it"); assert_eq!(response.status(), StatusCode::FOUND); server.join().expect("redirect server"); target_listener .set_nonblocking(true) .expect("nonblocking target listener"); let target_error = target_listener .accept() .expect_err("redirect target must not receive a request"); assert_eq!(target_error.kind(), io::ErrorKind::WouldBlock); });
 
-        let secret_marker = "runtime-private-marker";
-        for invalid in [
-            "http://torii.example",
-            "https://torii.example/path",
-            "https://torii.example/?query=1",
-            "https://torii.example/#fragment",
-            "https://runtime-private-marker@torii.example",
-            " https://torii.example",
-            "https://torii.example:0",
-            "HTTPS://torii.example",
-        ] {
-            let error = reputation_endpoint(invalid, "v1/sorafs/reputation/latest")
-                .expect_err("noncanonical reputation origin must fail");
-            assert!(!error.contains(invalid));
-            assert!(!error.contains(secret_marker));
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0065, "reputation_live_reads_require_only_the_hard_cut_auth_flags", "sorafs_cli.rs", 66, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3b29e80b078db55be89cbbd49c1e15f887a8825f2fa6473e423941cc49a3d0da", "9c5613d35f7621a309bc8f142dd7bc3df059d3b7414826dbb30b033472133590", 7 => { for error in [ reputation_snapshot(vec!["--torii-url=http://127.0.0.1:9/".to_owned()]) .expect_err("snapshot auth is mandatory"), reputation_fetch(vec![ "--torii-url=http://127.0.0.1:9/".to_owned(), "--provider-id=provider-a".to_owned(), ]) .expect_err("fetch auth is mandatory"), reputation_watch(vec!["--torii-url=http://127.0.0.1:9/".to_owned()]) .expect_err("watch auth is mandatory"), ] { assert!(error.contains("missing required `--auth-account=I105`")); } let account_literal = fixture_account(0x35) .to_i105_for_discriminant(369) .expect("canonical auth account"); let error = reputation_snapshot(vec![ "--torii-url=http://127.0.0.1:9/".to_owned(), format!("--auth-account={account_literal}"), ]) .expect_err("private key file is mandatory"); assert!(error.contains("missing required `--auth-private-key-file=PATH`")); let inline_secret = "secret-inline-value"; let error = reputation_snapshot(vec![ "--torii-url=http://127.0.0.1:9/".to_owned(), format!("--auth-private-key={inline_secret}"), ]) .expect_err("inline authentication secrets are retired"); assert!(error.contains("unrecognised option `--auth-private-key`")); assert!(!error.contains(inline_secret)); let witness_secret = "secret-witness-value"; let error = reputation_snapshot(vec![ "--torii-url=http://127.0.0.1:9/".to_owned(), format!("--auth-witness={witness_secret}"), ]) .expect_err("witness compatibility is retired"); assert!(error.contains("unrecognised option `--auth-witness`")); assert!(!error.contains(witness_secret)); let error = reputation_snapshot(vec![ "--torii-url=http://127.0.0.1:9/".to_owned(), "--auth-account=merchant@paynet".to_owned(), "--auth-private-key-file=/does/not/matter".to_owned(), ]) .expect_err("account aliases are retired"); assert!(error.contains("exact canonical I105 literal")); });
 
-    #[test]
-    fn reputation_requests_advertise_identity_encoding_only() {
-        let (address, handle) = reputation_response_fixture(
-            "200 OK",
-            Some("application/json"),
-            Some(2),
-            None,
-            "",
-            b"{}".to_vec(),
-        );
-        let endpoint = Url::parse(&format!("http://{address}/v1/sorafs/reputation/latest"))
-            .expect("fixture endpoint");
-        let client = reputation_http_client().expect("hardened reputation client");
-        let auth = fixture_reputation_auth(0x36, 369);
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0066, "reputation_auth_private_key_must_match_the_account", "sorafs_cli.rs", 67, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "02ac64fe77bbf449f2575ad04843a8c6ed395ee55e743f672f6fba966ba65bbf", "7271293ec39fe767f6a0b4d4155f8086322d5653c694ad8351a8c4b63d500ea2", 1 => { let directory = tempdir().expect("tempdir"); let path = directory.path().join("reputation.key"); let account_key = fixture_keypair(0x41); let wrong_key = fixture_keypair(0x42); write_reputation_private_key(&path, &wrong_key); let account_literal = AccountId::new(account_key.public_key().clone()) .to_i105_for_discriminant(369) .expect("account literal"); let error = load_reputation_request_auth( Some(account_literal), Some(path), Some(fixture_reputation_network_id()), "sorafs_cli reputation snapshot", ) .err() .expect("mismatched private key must fail"); assert!(error.contains("does not control")); });
 
-        let response =
-            send_reputation_request(&client, &endpoint, &auth).expect("signed fixture request");
-        read_json_response(response, "reputation test").expect("fixture JSON");
-        let request = handle.join().expect("identity fixture exits");
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("\r\naccept-encoding: identity\r\n")
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0067, "reputation_auth_private_key_rejects_malformed_oversize_and_leaking_errors", "sorafs_cli.rs", 68, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6266fd361b411bb74edb54556e7619f0c596c3a415cfcd54d12b09cac3abd31e", "80a3ffd96abd2d75539568465baeb2d0458245c4d5c6cbd3e9e1e4b7c618d61e", 4 => { let directory = tempdir().expect("tempdir"); let malformed_path = directory.path().join("malformed.key"); let secret = "secret-material-that-must-not-appear"; fs::write(&malformed_path, secret).expect("write malformed key"); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; fs::set_permissions(&malformed_path, fs::Permissions::from_mode(0o600)) .expect("secure malformed fixture"); } let error = load_reputation_auth_private_key(&malformed_path, "test").expect_err("malformed key"); assert!(error.contains("malformed")); assert!(!error.contains(secret)); let utf8_path = directory.path().join("invalid-utf8.key"); fs::write(&utf8_path, [0xff_u8]).expect("write invalid UTF-8 key"); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; fs::set_permissions(&utf8_path, fs::Permissions::from_mode(0o600)) .expect("secure UTF-8 fixture"); } let error = load_reputation_auth_private_key(&utf8_path, "test").expect_err("invalid UTF-8 key"); assert!(error.contains("not valid UTF-8")); let oversize_path = directory.path().join("oversize.key"); fs::write( &oversize_path, vec![b'a'; REPUTATION_AUTH_PRIVATE_KEY_MAX_BYTES as usize + 1], ) .expect("write oversize key"); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; fs::set_permissions(&oversize_path, fs::Permissions::from_mode(0o600)) .expect("secure oversize fixture"); } let error = load_reputation_auth_private_key(&oversize_path, "test").expect_err("oversize key"); assert!(error.contains("between 1 and")); });
 
-    #[test]
-    fn reputation_reqwest_header_preserves_kana_i105_utf8_bytes() {
-        let literal = fixture_account(0x34)
-            .to_i105_for_discriminant(753)
-            .expect("Kana-bearing canonical I105");
-        assert!(
-            !literal.is_ascii(),
-            "fixture must exercise I105 Kana bytes: {literal}"
-        );
+    sorafs_orchestrator_cli_logical_case!(#[cfg(unix)] #[test] sync sorafs_orchestrator_cli_case_0068, "reputation_auth_private_key_rejects_symlinks_hardlinks_and_open_permissions", "sorafs_cli.rs", 69, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b59ef906ea561eb050ac3a50171821b25feb1994f97134fa7418f139d2cbf83f", "fee60c3e1c8ccb3a5aeeeb456a09965409b30e188f1eb4450c4096022e2f00ad", 3 => { use std::os::unix::fs::{PermissionsExt as _, symlink}; let directory = tempdir().expect("tempdir"); let key_pair = fixture_keypair(0x43); let target = directory.path().join("target.key"); write_reputation_private_key(&target, &key_pair); let symlink_path = directory.path().join("symlink.key"); symlink(&target, &symlink_path).expect("create symlink fixture"); let error = load_reputation_auth_private_key(&symlink_path, "test").expect_err("symlink key"); assert!(error.contains("non-symlink")); let hardlink = directory.path().join("hardlink.key"); fs::hard_link(&target, &hardlink).expect("create hardlink fixture"); let error = load_reputation_auth_private_key(&target, "test").expect_err("hardlinked key"); assert!(error.contains("exactly one hard link")); fs::remove_file(hardlink).expect("remove hardlink fixture"); fs::set_permissions(&target, fs::Permissions::from_mode(0o640)) .expect("make key group-readable"); let error = load_reputation_auth_private_key(&target, "test").expect_err("insecure key mode"); assert!(error.contains("group or world permissions")); });
 
-        let client = reputation_http_client().expect("hardened reputation client");
-        let request = client
-            .get("http://127.0.0.1/v1/sorafs/reputation/latest")
-            .header(REPUTATION_HEADER_ACCOUNT, literal.clone())
-            .build()
-            .expect("reqwest accepts the canonical I105 header");
-        let header = request
-            .headers()
-            .get(REPUTATION_HEADER_ACCOUNT)
-            .expect("account header");
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0069, "gateway_cli_usage_exposes_only_canonical_denial_audit_inputs", "sorafs_cli.rs", 70, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1b8a7085383dc0889eeef7546359ebc0842dcdff4fa13dea9b62faed554693d6", "1147fc0f541095c67a2c6d25a6d3fcfe9e93a3f741dcabc60d59223f0cef5e5e", 4 => { let fetch = fetch_usage(); assert!(fetch.contains("--expected-cache-version=VERSION")); assert!(!fetch.contains("--moderation-key-b64")); let moderation = moderation_usage(); assert!(moderation.contains("--expected-catalog-digest=HEX")); for retired in [ "--expected-cache-version", "--moderation-key-b64", "--require-proof", ] { assert!( !moderation.contains(retired), "retired honey-audit flag remains advertised: {retired}" ); } });
 
-        assert_eq!(header.as_bytes(), literal.as_bytes());
-        assert_eq!(
-            std::str::from_utf8(header.as_bytes()).expect("header remains exact UTF-8"),
-            literal
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0070, "honey_audit_rejects_retired_local_denial_proof_flags", "sorafs_cli.rs", 71, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cfe4816121286d1caf78ba790b30f5c58558b6ea2c91d52419eea2dba420eddc", "748da9e3eff94b40dadf212ee80094e9439facf79515829523341d5aaf27233a", 1 => { for retired in [ "--expected-cache-version=cache-v1", "--moderation-key-b64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--require-proof", ] { let error = moderation_honey_audit(vec![retired.to_owned()]).expect_err("retired flag"); assert_eq!(error, moderation_usage()); } });
 
-    #[test]
-    fn reputation_auth_uses_fresh_nonce_and_signature_for_each_poll() {
-        let auth = fixture_reputation_auth(0x32, 369);
-        let first_endpoint =
-            Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?since=1&limit=10")
-                .expect("first endpoint");
-        let second_endpoint =
-            Url::parse("http://127.0.0.1/v1/sorafs/reputation/events?since=2&limit=10")
-                .expect("second endpoint");
-        let now = UNIX_EPOCH + Duration::from_millis(1_725_000_000_123);
-        let mut rng = IncrementingReputationRng { next: 0x21 };
-
-        let first = reputation_request_headers_with_rng_at(&auth, &first_endpoint, now, &mut rng)
-            .expect("first signed poll");
-        let second = reputation_request_headers_with_rng_at(&auth, &second_endpoint, now, &mut rng)
-            .expect("second signed poll");
-
-        assert_ne!(first.nonce, second.nonce);
-        assert_ne!(first.signature_base64, second.signature_base64);
-        assert_eq!(first.account_literal, auth.account_literal);
-        assert_eq!(second.account_literal, auth.account_literal);
-    }
-
-    #[test]
-    fn reputation_auth_fails_closed_on_rng_and_clock_failures() {
-        let auth = fixture_reputation_auth(0x33, 369);
-        let endpoint =
-            Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint");
-        let rng_error = reputation_request_headers_with_rng_at(
-            &auth,
-            &endpoint,
-            UNIX_EPOCH,
-            &mut FailingReputationRng,
-        )
-        .err()
-        .expect("RNG failure must abort signing");
-        assert!(rng_error.contains("OS RNG failed"));
-
-        let clock_error = reputation_request_timestamp_ms_at(
-            UNIX_EPOCH
-                .checked_sub(Duration::from_millis(1))
-                .expect("pre-epoch fixture"),
-        )
-        .expect_err("pre-epoch time must fail");
-        assert!(clock_error.contains("before the Unix epoch"));
-    }
-
-    #[test]
-    fn reputation_watch_issues_exactly_one_fetch_per_poll() {
-        let mut endpoints = Vec::new();
-        let mut next_cursor = 8_u64;
-        let final_value = run_reputation_watch(
-            "http://127.0.0.1:9/",
-            Some(7),
-            Some(12),
-            Some(3),
-            0,
-            |endpoint| {
-                endpoints.push(endpoint.clone());
-                let mut response = Map::new();
-                response.insert("events".to_owned(), Value::Array(Vec::new()));
-                response.insert("next_since".to_owned(), Value::from(next_cursor));
-                next_cursor += 1;
-                Ok(Value::Object(response))
-            },
-        )
-        .expect("bounded watch");
-
-        assert_eq!(endpoints.len(), 3);
-        assert_eq!(endpoints[0].query(), Some("since=7&limit=12"));
-        assert_eq!(endpoints[1].query(), Some("since=8&limit=12"));
-        assert_eq!(endpoints[2].query(), Some("since=9&limit=12"));
-        assert_eq!(
-            final_value.get("next_since").and_then(Value::as_u64),
-            Some(10)
-        );
-    }
-
-    #[test]
-    fn reputation_http_client_never_follows_redirects() {
-        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
-        let redirect_address = redirect_listener.local_addr().expect("redirect address");
-        let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
-        let target_address = target_listener.local_addr().expect("target address");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = redirect_listener.accept().expect("accept one request");
-            write!(
-                stream,
-                "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .expect("write redirect");
-        });
-
-        let client = reputation_http_client().expect("hardened reputation client");
-        let response = client
-            .get(format!("http://{redirect_address}/initial"))
-            .send()
-            .expect("receive redirect without following it");
-        assert_eq!(response.status(), StatusCode::FOUND);
-        server.join().expect("redirect server");
-
-        target_listener
-            .set_nonblocking(true)
-            .expect("nonblocking target listener");
-        let target_error = target_listener
-            .accept()
-            .expect_err("redirect target must not receive a request");
-        assert_eq!(target_error.kind(), io::ErrorKind::WouldBlock);
-    }
-
-    #[test]
-    fn reputation_live_reads_require_only_the_hard_cut_auth_flags() {
-        for error in [
-            reputation_snapshot(vec!["--torii-url=http://127.0.0.1:9/".to_owned()])
-                .expect_err("snapshot auth is mandatory"),
-            reputation_fetch(vec![
-                "--torii-url=http://127.0.0.1:9/".to_owned(),
-                "--provider-id=provider-a".to_owned(),
-            ])
-            .expect_err("fetch auth is mandatory"),
-            reputation_watch(vec!["--torii-url=http://127.0.0.1:9/".to_owned()])
-                .expect_err("watch auth is mandatory"),
-        ] {
-            assert!(error.contains("missing required `--auth-account=I105`"));
-        }
-
-        let account_literal = fixture_account(0x35)
-            .to_i105_for_discriminant(369)
-            .expect("canonical auth account");
-        let error = reputation_snapshot(vec![
-            "--torii-url=http://127.0.0.1:9/".to_owned(),
-            format!("--auth-account={account_literal}"),
-        ])
-        .expect_err("private key file is mandatory");
-        assert!(error.contains("missing required `--auth-private-key-file=PATH`"));
-
-        let inline_secret = "secret-inline-value";
-        let error = reputation_snapshot(vec![
-            "--torii-url=http://127.0.0.1:9/".to_owned(),
-            format!("--auth-private-key={inline_secret}"),
-        ])
-        .expect_err("inline authentication secrets are retired");
-        assert!(error.contains("unrecognised option `--auth-private-key`"));
-        assert!(!error.contains(inline_secret));
-
-        let witness_secret = "secret-witness-value";
-        let error = reputation_snapshot(vec![
-            "--torii-url=http://127.0.0.1:9/".to_owned(),
-            format!("--auth-witness={witness_secret}"),
-        ])
-        .expect_err("witness compatibility is retired");
-        assert!(error.contains("unrecognised option `--auth-witness`"));
-        assert!(!error.contains(witness_secret));
-
-        let error = reputation_snapshot(vec![
-            "--torii-url=http://127.0.0.1:9/".to_owned(),
-            "--auth-account=merchant@paynet".to_owned(),
-            "--auth-private-key-file=/does/not/matter".to_owned(),
-        ])
-        .expect_err("account aliases are retired");
-        assert!(error.contains("exact canonical I105 literal"));
-    }
-
-    #[test]
-    fn reputation_auth_private_key_must_match_the_account() {
-        let directory = tempdir().expect("tempdir");
-        let path = directory.path().join("reputation.key");
-        let account_key = fixture_keypair(0x41);
-        let wrong_key = fixture_keypair(0x42);
-        write_reputation_private_key(&path, &wrong_key);
-        let account_literal = AccountId::new(account_key.public_key().clone())
-            .to_i105_for_discriminant(369)
-            .expect("account literal");
-
-        let error = load_reputation_request_auth(
-            Some(account_literal),
-            Some(path),
-            "sorafs_cli reputation snapshot",
-        )
-        .err()
-        .expect("mismatched private key must fail");
-
-        assert!(error.contains("does not control"));
-    }
-
-    #[test]
-    fn reputation_auth_private_key_rejects_malformed_oversize_and_leaking_errors() {
-        let directory = tempdir().expect("tempdir");
-        let malformed_path = directory.path().join("malformed.key");
-        let secret = "secret-material-that-must-not-appear";
-        fs::write(&malformed_path, secret).expect("write malformed key");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            fs::set_permissions(&malformed_path, fs::Permissions::from_mode(0o600))
-                .expect("secure malformed fixture");
-        }
-        let error =
-            load_reputation_auth_private_key(&malformed_path, "test").expect_err("malformed key");
-        assert!(error.contains("malformed"));
-        assert!(!error.contains(secret));
-
-        let utf8_path = directory.path().join("invalid-utf8.key");
-        fs::write(&utf8_path, [0xff_u8]).expect("write invalid UTF-8 key");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            fs::set_permissions(&utf8_path, fs::Permissions::from_mode(0o600))
-                .expect("secure UTF-8 fixture");
-        }
-        let error =
-            load_reputation_auth_private_key(&utf8_path, "test").expect_err("invalid UTF-8 key");
-        assert!(error.contains("not valid UTF-8"));
-
-        let oversize_path = directory.path().join("oversize.key");
-        fs::write(
-            &oversize_path,
-            vec![b'a'; REPUTATION_AUTH_PRIVATE_KEY_MAX_BYTES as usize + 1],
-        )
-        .expect("write oversize key");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            fs::set_permissions(&oversize_path, fs::Permissions::from_mode(0o600))
-                .expect("secure oversize fixture");
-        }
-        let error =
-            load_reputation_auth_private_key(&oversize_path, "test").expect_err("oversize key");
-        assert!(error.contains("between 1 and"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reputation_auth_private_key_rejects_symlinks_hardlinks_and_open_permissions() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-        let directory = tempdir().expect("tempdir");
-        let key_pair = fixture_keypair(0x43);
-        let target = directory.path().join("target.key");
-        write_reputation_private_key(&target, &key_pair);
-
-        let symlink_path = directory.path().join("symlink.key");
-        symlink(&target, &symlink_path).expect("create symlink fixture");
-        let error =
-            load_reputation_auth_private_key(&symlink_path, "test").expect_err("symlink key");
-        assert!(error.contains("non-symlink"));
-
-        let hardlink = directory.path().join("hardlink.key");
-        fs::hard_link(&target, &hardlink).expect("create hardlink fixture");
-        let error = load_reputation_auth_private_key(&target, "test").expect_err("hardlinked key");
-        assert!(error.contains("exactly one hard link"));
-        fs::remove_file(hardlink).expect("remove hardlink fixture");
-
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640))
-            .expect("make key group-readable");
-        let error =
-            load_reputation_auth_private_key(&target, "test").expect_err("insecure key mode");
-        assert!(error.contains("group or world permissions"));
-    }
-
-    #[test]
-    fn gateway_cli_usage_exposes_only_canonical_denial_audit_inputs() {
-        let fetch = fetch_usage();
-        assert!(fetch.contains("--expected-cache-version=VERSION"));
-        assert!(!fetch.contains("--moderation-key-b64"));
-
-        let moderation = moderation_usage();
-        assert!(moderation.contains("--expected-catalog-digest=HEX"));
-        for retired in [
-            "--expected-cache-version",
-            "--moderation-key-b64",
-            "--require-proof",
-        ] {
-            assert!(
-                !moderation.contains(retired),
-                "retired honey-audit flag remains advertised: {retired}"
-            );
-        }
-    }
-
-    #[test]
-    fn honey_audit_rejects_retired_local_denial_proof_flags() {
-        for retired in [
-            "--expected-cache-version=cache-v1",
-            "--moderation-key-b64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            "--require-proof",
-        ] {
-            let error = moderation_honey_audit(vec![retired.to_owned()]).expect_err("retired flag");
-            assert_eq!(error, moderation_usage());
-        }
-    }
-
-    #[test]
-    fn honey_audit_expected_catalog_digest_is_exact_lowercase_hex() {
-        let valid = "ab".repeat(32);
-        let accepted = moderation_honey_audit(vec![format!("--expected-catalog-digest={valid}")])
-            .expect_err("manifest is still required");
-        assert!(accepted.contains("missing required `--manifest-id`"));
-
-        for invalid in [
-            String::new(),
-            "01".repeat(31),
-            "01".repeat(33),
-            valid.to_ascii_uppercase(),
-            format!("{}g", &valid[..63]),
-            format!(" {valid}"),
-        ] {
-            let error =
-                moderation_honey_audit(vec![format!("--expected-catalog-digest={invalid}")])
-                    .expect_err("non-canonical digest");
-            assert_eq!(
-                error,
-                "`--expected-catalog-digest` must be lowercase 32-byte hex"
-            );
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0071, "honey_audit_expected_catalog_digest_is_exact_lowercase_hex", "sorafs_cli.rs", 72, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "371a58d8080b8d276216db1c2eee5bed28bc753376b9ddc043ec376bbe0cc230", "bc0948af262b36f996789d022f11b7f3cd8a1d30d925963a0f4dbe0a5a4ce31a", 2 => { let valid = "ab".repeat(32); let accepted = moderation_honey_audit(vec![format!("--expected-catalog-digest={valid}")]) .expect_err("manifest is still required"); assert!(accepted.contains("missing required `--manifest-id`")); for invalid in [ String::new(), "01".repeat(31), "01".repeat(33), valid.to_ascii_uppercase(), format!("{}g", &valid[..63]), format!(" {valid}"), ] { let error = moderation_honey_audit(vec![format!("--expected-catalog-digest={invalid}")]) .expect_err("non-canonical digest"); assert_eq!( error, "`--expected-catalog-digest` must be lowercase 32-byte hex" ); } });
 
     fn finalized_pin_for_manifest(manifest: &ManifestV1) -> PinManifestFinalizedRecordV1 {
         let digest = manifest.digest().expect("manifest digest");
@@ -23200,63 +20551,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proof_stream_endpoint_policy_requires_one_exact_https_origin() {
-        let endpoint = proof_stream_endpoint(Some("https://torii.sora.example"), None)
-            .expect("bare HTTPS Torii origin");
-        assert_eq!(
-            endpoint.as_str(),
-            "https://torii.sora.example/v1/sorafs/proof/stream"
-        );
-        assert_eq!(
-            redacted_endpoint(&endpoint),
-            "https://torii.sora.example/v1/sorafs/proof/stream"
-        );
-        let pin = proof_stream_pin_manifest_endpoint(&endpoint, &"ab".repeat(32));
-        assert_eq!(
-            pin.as_str(),
-            format!(
-                "https://torii.sora.example/v1/sorafs/pin/{}",
-                "ab".repeat(32)
-            )
-        );
-
-        let direct = proof_stream_endpoint(
-            None,
-            Some("https://regional.sora.example/v1/sorafs/proof/stream"),
-        )
-        .expect("exact HTTPS gateway route");
-        assert_eq!(
-            direct,
-            endpoint_with_host(&endpoint, "regional.sora.example")
-        );
-
-        for (torii, gateway) in [
-            (Some("http://torii.sora.example"), None),
-            (Some("https://user@torii.sora.example"), None),
-            (Some("https://torii.sora.example?token=secret"), None),
-            (Some("https://torii.sora.example#fragment"), None),
-            (Some("https://torii.sora.example/prefix"), None),
-            (Some("https://torii.sora.example/."), None),
-            (None, Some("https://regional.sora.example/v1/proof/stream")),
-            (
-                None,
-                Some("https://regional.sora.example/v1/sorafs/tmp/../proof/stream"),
-            ),
-        ] {
-            assert!(
-                proof_stream_endpoint(torii, gateway).is_err(),
-                "unsafe endpoint must fail: torii={torii:?} gateway={gateway:?}"
-            );
-        }
-        assert!(
-            proof_stream_endpoint(
-                Some("https://torii.sora.example"),
-                Some("https://regional.sora.example/v1/sorafs/proof/stream")
-            )
-            .is_err()
-        );
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0072, "proof_stream_endpoint_policy_requires_one_exact_https_origin", "sorafs_cli.rs", 73, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f80d27889db7d179d51252dd575b08bf37dbc20a6cd2b2edff5397c55c880d96", "2bf15e89c15a2c3682f6f1b1cd33a3f02659fd339b1a6624070791f47a40ee78", 6 => { let endpoint = proof_stream_endpoint(Some("https://torii.sora.example"), None) .expect("bare HTTPS Torii origin"); assert_eq!( endpoint.as_str(), "https://torii.sora.example/v1/sorafs/proof/stream" ); assert_eq!( redacted_endpoint(&endpoint), "https://torii.sora.example/v1/sorafs/proof/stream" ); let pin = proof_stream_pin_manifest_endpoint(&endpoint, &"ab".repeat(32)); assert_eq!( pin.as_str(), format!( "https://torii.sora.example/v1/sorafs/pin/{}", "ab".repeat(32) ) ); let direct = proof_stream_endpoint( None, Some("https://regional.sora.example/v1/sorafs/proof/stream"), ) .expect("exact HTTPS gateway route"); assert_eq!( direct, endpoint_with_host(&endpoint, "regional.sora.example") ); for (torii, gateway) in [ (Some("http://torii.sora.example"), None), (Some("https://user@torii.sora.example"), None), (Some("https://torii.sora.example?token=secret"), None), (Some("https://torii.sora.example#fragment"), None), (Some("https://torii.sora.example/prefix"), None), (Some("https://torii.sora.example/."), None), (None, Some("https://regional.sora.example/v1/proof/stream")), ( None, Some("https://regional.sora.example/v1/sorafs/tmp/../proof/stream"), ), ] { assert!( proof_stream_endpoint(torii, gateway).is_err(), "unsafe endpoint must fail: torii={torii:?} gateway={gateway:?}" ); } assert!( proof_stream_endpoint( Some("https://torii.sora.example"), Some("https://regional.sora.example/v1/sorafs/proof/stream") ) .is_err() ); });
 
     fn endpoint_with_host(endpoint: &Url, host: &str) -> Url {
         let mut expected = endpoint.clone();
@@ -23264,196 +20559,11 @@ mod tests {
         expected
     }
 
-    #[test]
-    fn proof_stream_bearer_token_syntax_is_bounded_and_header_safe() {
-        for valid in [
-            "opaque-token_1",
-            "eyJhbGciOiJFZERTQSJ9.payload.signature",
-            "YWJjZA==",
-        ] {
-            assert!(is_canonical_proof_stream_bearer_token(valid));
-        }
-        for invalid in [
-            "",
-            "=",
-            " token",
-            "token ",
-            "to ken",
-            "token\nsecret",
-            "YW=Jj",
-            "token:secret",
-        ] {
-            assert!(!is_canonical_proof_stream_bearer_token(invalid));
-        }
-        assert!(!is_canonical_proof_stream_bearer_token(
-            &"a".repeat(PROOF_STREAM_BEARER_TOKEN_MAX_BYTES + 1)
-        ));
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0073, "proof_stream_bearer_token_syntax_is_bounded_and_header_safe", "sorafs_cli.rs", 74, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "2b1544a3cf97f7ea15b176f066d403bf7795776209ecbb838e41a8fa13a9e513", "01f7d80862be39c1c5b6f2f3abc8edbb330d0569edb452b8a8064e66329ac022", 3 => { for valid in [ "opaque-token_1", "eyJhbGciOiJFZERTQSJ9.payload.signature", "YWJjZA==", ] { assert!(is_canonical_proof_stream_bearer_token(valid)); } for invalid in [ "", "=", " token", "token ", "to ken", "token\nsecret", "YW=Jj", "token:secret", ] { assert!(!is_canonical_proof_stream_bearer_token(invalid)); } assert!(!is_canonical_proof_stream_bearer_token( &"a".repeat(PROOF_STREAM_BEARER_TOKEN_MAX_BYTES + 1) )); });
 
-    #[test]
-    fn finalized_pin_validation_binds_every_manifest_commitment_and_cursor() {
-        let manifest = sample_manifest();
-        let digest = manifest.digest().expect("manifest digest");
-        let finalized = finalized_pin_for_manifest(&manifest);
-        let validated = validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &finalized)
-            .expect("matching approved finalized pin");
-        assert_eq!(validated.finalized_height, 17);
-        assert_eq!(validated.finalized_block_hash, [0x66; 32]);
-        assert_eq!(validated.por_root, manifest.por_root);
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0074, "finalized_pin_validation_binds_every_manifest_commitment_and_cursor", "sorafs_cli.rs", 75, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e74130fada2d775ed66590e9e391c7bd2efa371946f862d6507f3a6a1901a1d6", "a3e715409c1f9363b515ee0b97fc703c3d0cbdde7c856158ace2a2000477febf", 13 => { let manifest = sample_manifest(); let digest = manifest.digest().expect("manifest digest"); let finalized = finalized_pin_for_manifest(&manifest); let validated = validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &finalized) .expect("matching approved finalized pin"); assert_eq!(validated.finalized_height, 17); assert_eq!(validated.finalized_block_hash, [0x66; 32]); assert_eq!(validated.por_root, manifest.por_root); let mut pending = finalized.clone(); pending.manifest.status = PinStatus::Pending; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &pending) .err() .expect("pending record must fail") .contains("Approved") ); let mut wrong_digest = finalized.clone(); wrong_digest.manifest.digest = ManifestDigest::new([0xA1; 32]); assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_digest).is_err() ); let mut wrong_cid = finalized.clone(); wrong_cid.manifest.root_cid = ManifestRootCid::from_blake3_digest([0xA2; 32]).expect("alternate canonical CID"); assert!(validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_cid).is_err()); let mut wrong_chunker = finalized.clone(); wrong_chunker.manifest.chunker.semver = "9.9.9".to_string(); assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_chunker).is_err() ); let mut wrong_chunk_plan = finalized.clone(); wrong_chunk_plan.manifest.chunk_digest_sha3_256 = [0xA4; 32]; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_chunk_plan) .is_err() ); let mut wrong_root = finalized.clone(); wrong_root.manifest.por_root = [0xA3; 32]; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_root).is_err() ); let mut wrong_length = finalized.clone(); wrong_length.manifest.content_length += 1; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_length).is_err() ); let mut wrong_policy = finalized.clone(); wrong_policy.manifest.policy.min_replicas += 1; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_policy).is_err() ); let mut zero_height = finalized.clone(); zero_height.finalized_cursor.height = 0; assert!( validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &zero_height).is_err() ); let mut zero_hash = finalized; zero_hash.finalized_cursor.block_hash = [0; 32]; assert!(validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &zero_hash).is_err()); });
 
-        let mut pending = finalized.clone();
-        pending.manifest.status = PinStatus::Pending;
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &pending)
-                .err()
-                .expect("pending record must fail")
-                .contains("Approved")
-        );
-
-        let mut wrong_digest = finalized.clone();
-        wrong_digest.manifest.digest = ManifestDigest::new([0xA1; 32]);
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_digest).is_err()
-        );
-        let mut wrong_cid = finalized.clone();
-        wrong_cid.manifest.root_cid =
-            ManifestRootCid::from_blake3_digest([0xA2; 32]).expect("alternate canonical CID");
-        assert!(validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_cid).is_err());
-        let mut wrong_chunker = finalized.clone();
-        wrong_chunker.manifest.chunker.semver = "9.9.9".to_string();
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_chunker).is_err()
-        );
-        let mut wrong_chunk_plan = finalized.clone();
-        wrong_chunk_plan.manifest.chunk_digest_sha3_256 = [0xA4; 32];
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_chunk_plan)
-                .is_err()
-        );
-        let mut wrong_root = finalized.clone();
-        wrong_root.manifest.por_root = [0xA3; 32];
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_root).is_err()
-        );
-        let mut wrong_length = finalized.clone();
-        wrong_length.manifest.content_length += 1;
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_length).is_err()
-        );
-        let mut wrong_policy = finalized.clone();
-        wrong_policy.manifest.policy.min_replicas += 1;
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &wrong_policy).is_err()
-        );
-        let mut zero_height = finalized.clone();
-        zero_height.finalized_cursor.height = 0;
-        assert!(
-            validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &zero_height).is_err()
-        );
-        let mut zero_hash = finalized;
-        zero_hash.finalized_cursor.block_hash = [0; 32];
-        assert!(validate_finalized_pin_manifest(&manifest, digest.as_bytes(), &zero_hash).is_err());
-    }
-
-    #[test]
-    fn proof_stream_events_are_request_bound_and_payload_free_after_eof() {
-        let payload = (0_u16..512)
-            .map(|value| u8::try_from(value % 251).expect("fixture byte"))
-            .collect::<Vec<_>>();
-        let mut store = ChunkStore::new();
-        store.ingest_bytes(&payload).expect("ingest PoR fixture");
-        let root = *store.por_tree().root();
-        let request = ProofStreamRequestV1 {
-            manifest_digest: [0x11; 32],
-            provider_id: [0x22; 32],
-            proof_kind: ProofKind::Por,
-            challenge_id: None,
-            sample_count: Some(1),
-            deadline_ms: None,
-            sample_seed: Some(7),
-            expected_finalized_height: Some(17),
-            expected_finalized_block_hash: Some([0x66; 32]),
-            nonce: [0x33; 16],
-            orchestrator_job_id: None,
-            tier: None,
-        };
-        let context =
-            ProofStreamVerificationContext::new(request, Some(root)).expect("verification context");
-        let (flat_index, proof) = store
-            .sample_leaves(
-                1,
-                context
-                    .por_sample_seed()
-                    .expect("request-bound PoR sample seed"),
-                &payload,
-            )
-            .expect("sample PoR fixture")
-            .into_iter()
-            .next()
-            .expect("one sample");
-        let mut item = sample_to_map(flat_index, &proof);
-        item.insert(
-            "request_digest_hex".into(),
-            Value::from(hex_encode(context.request_digest())),
-        );
-        item.insert(
-            "manifest_digest_hex".into(),
-            Value::from(hex_encode(request.manifest_digest)),
-        );
-        item.insert(
-            "provider_id_hex".into(),
-            Value::from(hex_encode(request.provider_id)),
-        );
-        item.insert(
-            "finalized_block_height".into(),
-            Value::from(request.expected_finalized_height.expect("finalized height")),
-        );
-        item.insert(
-            "finalized_block_hash_hex".into(),
-            Value::from(hex_encode(
-                request
-                    .expected_finalized_block_hash
-                    .expect("finalized hash"),
-            )),
-        );
-        item.insert("proof_kind".into(), Value::from("por"));
-        item.insert("result".into(), Value::from("success"));
-        item.insert("latency_ms".into(), Value::from(40_u64));
-        let ndjson = format!(
-            "{}\n",
-            norito::json::to_string(&Value::Object(item)).expect("encode PoR item")
-        );
-        let items = ProofStreamNdjsonReader::new(Cursor::new(ndjson.as_bytes()), &context)
-            .collect::<Result<Vec<_>, _>>()
-            .expect("request-bound stream verifies through EOF");
-        assert_eq!(items.len(), 1);
-        assert!(items[0].to_json().get("proof").is_some());
-
-        let projection = payload_free_proof_stream_event(&items[0]);
-        let object = projection.as_object().expect("event projection object");
-        let expected_request_digest = hex_encode(context.request_digest());
-        assert_eq!(
-            object.get("request_digest_hex").and_then(Value::as_str),
-            Some(expected_request_digest.as_str())
-        );
-        for forbidden in [
-            "proof",
-            "leaf_bytes_hex",
-            "segment_leaves_hex",
-            "chunk_segments_hex",
-            "chunk_merkle_path_hex",
-            "receipt_b64",
-            "trace_id",
-            "nonce_b64",
-            "authorization",
-            "credential",
-        ] {
-            assert!(
-                !object.contains_key(forbidden),
-                "payload-free event leaked `{forbidden}`"
-            );
-        }
-    }
+    sorafs_orchestrator_cli_logical_case!(#[test] sync sorafs_orchestrator_cli_case_0075, "proof_stream_events_are_request_bound_and_payload_free_after_eof", "sorafs_cli.rs", 76, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ffe85f9212791e352e87cafd97c35d801c173786fb6295896d6f973c9bd330ce", "25f28269bd71fd2c279f08ef29bd22a3863383be9e58853d40a31290fc3443e0", 4 => { let payload = (0_u16..512) .map(|value| u8::try_from(value % 251).expect("fixture byte")) .collect::<Vec<_>>(); let mut store = ChunkStore::new(); store.ingest_bytes(&payload).expect("ingest PoR fixture"); let root = *store.por_tree().root(); let request = ProofStreamRequestV1 { manifest_digest: [0x11; 32], provider_id: [0x22; 32], proof_kind: ProofKind::Por, challenge_id: None, sample_count: Some(1), deadline_ms: None, sample_seed: Some(7), expected_finalized_height: Some(17), expected_finalized_block_hash: Some([0x66; 32]), nonce: [0x33; 16], orchestrator_job_id: None, tier: None, }; let context = ProofStreamVerificationContext::new(request, Some(root)).expect("verification context"); let (flat_index, proof) = store .sample_leaves( 1, context .por_sample_seed() .expect("request-bound PoR sample seed"), &payload, ) .expect("sample PoR fixture") .into_iter() .next() .expect("one sample"); let mut item = sample_to_map(flat_index, &proof); item.insert( "request_digest_hex".into(), Value::from(hex_encode(context.request_digest())), ); item.insert( "manifest_digest_hex".into(), Value::from(hex_encode(request.manifest_digest)), ); item.insert( "provider_id_hex".into(), Value::from(hex_encode(request.provider_id)), ); item.insert( "finalized_block_height".into(), Value::from(request.expected_finalized_height.expect("finalized height")), ); item.insert( "finalized_block_hash_hex".into(), Value::from(hex_encode( request .expected_finalized_block_hash .expect("finalized hash"), )), ); item.insert("proof_kind".into(), Value::from("por")); item.insert("result".into(), Value::from("success")); item.insert("latency_ms".into(), Value::from(40_u64)); let ndjson = format!( "{}\n", norito::json::to_string(&Value::Object(item)).expect("encode PoR item") ); let items = ProofStreamNdjsonReader::new(Cursor::new(ndjson.as_bytes()), &context) .collect::<Result<Vec<_>, _>>() .expect("request-bound stream verifies through EOF"); assert_eq!(items.len(), 1); assert!(items[0].to_json().get("proof").is_some()); let projection = payload_free_proof_stream_event(&items[0]); let object = projection.as_object().expect("event projection object"); let expected_request_digest = hex_encode(context.request_digest()); assert_eq!( object.get("request_digest_hex").and_then(Value::as_str), Some(expected_request_digest.as_str()) ); for forbidden in [ "proof", "leaf_bytes_hex", "segment_leaves_hex", "chunk_segments_hex", "chunk_merkle_path_hex", "receipt_b64", "trace_id", "nonce_b64", "authorization", "credential", ] { assert!( !object.contains_key(forbidden), "payload-free event leaked `{forbidden}`" ); } });
 
     include!("sorafs_cli/canonical_argument_tests.rs");
 }

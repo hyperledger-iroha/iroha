@@ -223,10 +223,7 @@ impl Kura {
         let Some(mut build) = self.open_optional_bound_progress_file(namespace, build_path)? else {
             return Ok(());
         };
-        let build_len = build
-            .metadata()
-            .map_err(|error| Error::IO(error, build_path.to_path_buf()))?
-            .len();
+        let build_len = build.metadata().map_err(io_error_at(&build_path))?.len();
         if build_len == 0 || build_len > STRICT_INIT_MAX_BLOCK_BYTES {
             return Err(Self::invalid_lane_artifact_error(
                 build_path.to_path_buf(),
@@ -237,7 +234,7 @@ impl Kura {
         build
             .seek(SeekFrom::Start(0))
             .and_then(|_| build.read_to_end(&mut bytes))
-            .map_err(|error| Error::IO(error, build_path.to_path_buf()))?;
+            .map_err(io_error_at(&build_path))?;
         if u64::try_from(bytes.len())? != build_len {
             return Err(Self::invalid_lane_artifact_error(
                 build_path.to_path_buf(),
@@ -273,16 +270,14 @@ impl Kura {
             }
             let accounting_mutation = self.begin_total_disk_usage_mutation();
             Self::remove_bound_progress_temp_if_present(namespace, build_path)
-                .map_err(|error| Error::IO(error, build_path.to_path_buf()))?;
+                .map_err(io_error_at(&build_path))?;
             Self::sync_bound_progress_intent_directories(namespace)
-                .map_err(|error| Error::IO(error, build_path.to_path_buf()))?;
+                .map_err(io_error_at(&build_path))?;
             self.update_disk_usage_delta(build_len, 0);
             accounting_mutation.finish();
             return Ok(());
         }
-        build
-            .sync_all()
-            .map_err(|error| Error::IO(error, build_path.to_path_buf()))?;
+        build.sync_all().map_err(io_error_at(&build_path))?;
         if let Err(error) =
             Self::promote_bound_progress_temp(namespace, build_path, frontier_path, &build)
         {
@@ -464,12 +459,12 @@ impl Kura {
                     bound
                         .data
                         .metadata()
-                        .map_err(|error| Error::IO(error, data_path.to_path_buf()))?
+                        .map_err(io_error_at(&data_path))?
                         .len(),
                     bound
                         .index
                         .metadata()
-                        .map_err(|error| Error::IO(error, index_path.to_path_buf()))?
+                        .map_err(io_error_at(&index_path))?
                         .len(),
                     true,
                 ),
@@ -567,12 +562,12 @@ impl Kura {
                     let old_data_len = bound
                         .data
                         .metadata()
-                        .map_err(|error| Error::IO(error, data_path.to_path_buf()))?
+                        .map_err(io_error_at(&data_path))?
                         .len();
                     let old_index_len = bound
                         .index
                         .metadata()
-                        .map_err(|error| Error::IO(error, index_path.to_path_buf()))?
+                        .map_err(io_error_at(&index_path))?
                         .len();
                     let layout = SidecarIndexLayout::read_from(&mut bound.index, old_index_len)
                         .map_err(|message| {
@@ -610,7 +605,7 @@ impl Kura {
                 index_file
                     .seek(SeekFrom::Start(entry_pos))
                     .and_then(|_| index_file.read_exact(&mut encoded))
-                    .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+                    .map_err(io_error_at(&index_path))?;
                 let entry = SidecarIndexEntry::from_bytes(encoded);
                 if entry.len > 0 {
                     let end = entry.offset.checked_add(entry.len).ok_or_else(|| {
@@ -635,7 +630,7 @@ impl Kura {
                     data_file
                         .seek(SeekFrom::Start(entry.offset))
                         .and_then(|_| data_file.read_exact(&mut existing))
-                        .map_err(|error| Error::IO(error, data_path.to_path_buf()))?;
+                        .map_err(io_error_at(&data_path))?;
                     if existing == payload {
                         drop(index);
                         drop(data);
@@ -1011,17 +1006,11 @@ impl Kura {
             self.open_optional_bound_progress_file(&namespace, &append_intent_path)?;
         let append_build_metadata = append_build
             .as_ref()
-            .map(|file| {
-                file.metadata()
-                    .map_err(|error| Error::IO(error, append_build_path.clone()))
-            })
+            .map(|file| file.metadata().map_err(io_error_at(&append_build_path)))
             .transpose()?;
         let append_intent_metadata = append_intent
             .as_ref()
-            .map(|file| {
-                file.metadata()
-                    .map_err(|error| Error::IO(error, append_intent_path.clone()))
-            })
+            .map(|file| file.metadata().map_err(io_error_at(&append_intent_path)))
             .transpose()?;
         if append_build_metadata.as_ref().is_some_and(|metadata| {
             metadata.len()
@@ -1105,11 +1094,8 @@ impl Kura {
         }
         let file_unchanged =
             |file: &std::fs::File, path: &Path, before: &std::fs::Metadata| -> Result<bool> {
-                let opened_after = file
-                    .metadata()
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-                let path_after = std::fs::symlink_metadata(path)
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                let opened_after = file.metadata().map_err(io_error_at(&path))?;
+                let path_after = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
                 Ok(Self::sidecar_file_metadata_unchanged(before, &opened_after)
                     && Self::sidecar_file_metadata_unchanged(&opened_after, &path_after))
             };
@@ -1177,12 +1163,12 @@ impl Kura {
         let data_len = bound
             .data
             .metadata()
-            .map_err(|error| Error::IO(error, data_path.to_path_buf()))?
+            .map_err(io_error_at(&data_path))?
             .len();
         let index_len = bound
             .index
             .metadata()
-            .map_err(|error| Error::IO(error, index_path.to_path_buf()))?
+            .map_err(io_error_at(&index_path))?
             .len();
         if data_len < intent.old_data_len || index_len < intent.old_index_len {
             return Err(Self::invalid_lane_artifact_error(
@@ -1195,7 +1181,7 @@ impl Kura {
             .index
             .seek(SeekFrom::Start(0))
             .and_then(|_| bound.index.read_exact(&mut index))
-            .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+            .map_err(io_error_at(&index_path))?;
         let old_window_start = usize::try_from(intent.index_write_offset)?;
         let old_window_end = old_window_start
             .checked_add(intent.old_index_bytes.len())
@@ -1340,7 +1326,7 @@ impl Kura {
                 .data
                 .seek(SeekFrom::Start(entry.offset))
                 .and_then(|_| bound.data.read_exact(&mut payload))
-                .map_err(|error| Error::IO(error, data_path.to_path_buf()))?;
+                .map_err(io_error_at(&data_path))?;
             payloads.insert(height, payload);
         }
         ranges.sort_unstable();

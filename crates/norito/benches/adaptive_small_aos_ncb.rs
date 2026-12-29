@@ -7,7 +7,7 @@
 //!
 //! We then benchmark view-iterate and materialize for each chosen layout.
 //!
-//! Run: cargo bench -p norito --bench adaptive_small_aos_ncb
+//! Run: cargo bench -p norito --bench adaptive_small_aos_ncb --features dev-tools
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 

@@ -3,7 +3,7 @@
 //! Can be useful to profile using flamegraph.
 //!
 //! ```bash
-//! CARGO_PROFILE_RELEASE_DEBUG=true cargo flamegraph --root --release --example apply_blocks
+//! CARGO_PROFILE_RELEASE_DEBUG=true cargo flamegraph --root --release --example apply_blocks --features dev-tools
 //! ```
 
 mod apply_blocks;

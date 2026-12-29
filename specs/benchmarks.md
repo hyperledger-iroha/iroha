@@ -11,9 +11,9 @@ targets are available to plain `cargo bench`. Use package and bench selectors
 when isolating a target, for example:
 
 ```bash
-cargo bench -p iroha_core --bench queries
-cargo bench -p ivm --bench bench_poseidon
-cargo bench -p norito --bench crc64
+cargo bench -p iroha_core --bench queries --features dev-tools
+cargo bench -p ivm --bench bench_poseidon --features dev-tools
+cargo bench -p norito --bench crc64 --features dev-tools
 ```
 
 ## Acceleration evidence bundle
@@ -59,7 +59,7 @@ These measurements come from a microbenchmark comparing an enum-based dispatch a
 The Poseidon benchmark (`crates/ivm/benches/bench_poseidon.rs`) now includes workloads that exercise both single-hash permutations and the new batched helpers. Run the suite with:
 
 ```bash
-cargo bench -p ivm --bench bench_poseidon -- --save-baseline poseidon_cuda
+cargo bench -p ivm --bench bench_poseidon --features dev-tools -- --save-baseline poseidon_cuda
 ```
 
 Criterion will record results under `target/criterion/poseidon*_many`. When a GPU worker is available, export the JSON summaries (e.g., copy `target/criterion/**/new/benchmark.json` into `benchmarks/poseidon/criterion_poseidon2_many_cuda.json`) (e.g., copy `target/criterion/**/new/benchmark.json` into `benchmarks/poseidon/`) so downstream teams can compare CPU vs CUDA throughput for each batch size. Until the dedicated GPU lane goes live, the benchmark falls back to the SIMD/CPU implementation and still provides useful regression data for batch performance.
@@ -240,7 +240,7 @@ Both captures hashed 262,144 states per run (trace log2 = 12) with a single warm
 
 ## Merkle threshold sweeps
 
-The `merkle_threshold` example (`cargo run --release -p ivm --features metal --example merkle_threshold -- --json`) stresses the Metal-vs-CPU Merkle hashing paths. The latest Apple Silicon capture (Darwin 25.0.0 arm64, `ivm::metal_available()=true`) lives in `benchmarks/merkle_threshold/takemiyacStudio.lan_25.0.0_arm64.json` with a matching CSV export. CPU-only macOS 14 baselines remain under `benchmarks/merkle_threshold/macos14_arm64_{cpu,metal}.json` for hosts without Metal.
+The `merkle_threshold` example (`cargo run --release -p ivm --features metal --example merkle_threshold --features dev-tools -- --json`) stresses the Metal-vs-CPU Merkle hashing paths. The latest Apple Silicon capture (Darwin 25.0.0 arm64, `ivm::metal_available()=true`) lives in `benchmarks/merkle_threshold/takemiyacStudio.lan_25.0.0_arm64.json` with a matching CSV export. CPU-only macOS 14 baselines remain under `benchmarks/merkle_threshold/macos14_arm64_{cpu,metal}.json` for hosts without Metal.
 
 | Leaves | CPU best (ms) | Metal best (ms) | Speedup |
 |--------|---------------|-----------------|---------|
@@ -256,7 +256,7 @@ Larger leaf counts benefit from Metal (1.09–1.29×); smaller buckets still run
 Reproduction steps:
 
 ```bash
-cargo run --release -p ivm --features metal --example merkle_threshold -- --json \
+cargo run --release -p ivm --features metal --example merkle_threshold --features dev-tools -- --json \
   > benchmarks/merkle_threshold/<hostname>_$(uname -r)_$(uname -m).json
 ```
 

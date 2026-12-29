@@ -219,10 +219,13 @@ def copy_kura_retention_fixture(tmp_path: Path, module) -> dict:
     relatives.update(
         Path(check["path"]) for check in contract["ordered_source_checks"]
     )
-    for relative in relatives:
-        destination = tmp_path / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT_DIR / relative, destination)
+    relatives.update(
+        Path(relative)
+        for relative, _kind, _symbol, _tokens in (
+            module.KURA_RETENTION_REQUIRED_BINDINGS
+        )
+    )
+    copy_reviewed_source_fixture_with_includes(tmp_path, module, relatives)
     return contract
 
 
@@ -653,10 +656,7 @@ def copy_native_exact_object_prune_fixture(
         Path(relative)
         for relative, _, _, _ in module.NATIVE_EXACT_OBJECT_PRUNE_BINDINGS
     }
-    for relative in relatives:
-        destination = tmp_path / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT_DIR / relative, destination)
+    copy_reviewed_source_fixture_with_includes(tmp_path, module, relatives)
     return models
 
 
@@ -682,10 +682,7 @@ def copy_native_participant_classifier_fixture(
             module.NATIVE_PARTICIPANT_APPLICATION_CLASSIFIER_BINDINGS
         )
     }
-    for relative in relatives:
-        destination = tmp_path / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT_DIR / relative, destination)
+    copy_reviewed_source_fixture_with_includes(tmp_path, module, relatives)
     return models
 
 
@@ -714,10 +711,14 @@ def copy_queue_plan_pending_membership_fixture(
         Path(relative)
         for relative, _, _ in module.QUEUE_PLAN_PENDING_MEMBERSHIP_TEST_BINDINGS
     )
-    for relative in relatives:
-        destination = tmp_path / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT_DIR / relative, destination)
+    relatives.update(
+        Path(relative)
+        for relative, _, _, _ in (
+            module.QUEUE_PLAN_PENDING_MEMBERSHIP_ORDERED_SOURCE_CHECKS
+        )
+    )
+    relatives.add(Path(module.QUEUE_PLAN_PENDING_QUEUE_OWNERSHIP_FREE_FN[0]))
+    copy_reviewed_source_fixture_with_includes(tmp_path, module, relatives)
     return models
 
 

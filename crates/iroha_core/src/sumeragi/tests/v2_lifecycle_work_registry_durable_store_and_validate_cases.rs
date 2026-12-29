@@ -1,15 +1,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_store_prepare_seal_and_drop_preserve_the_closed_row() {
-        let DurableStoreFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            expected_manifest_hash,
-        } = durable_store_fixture(0x41);
+        let (mut registry, verified, address, lease, slot, effect, expected_manifest_hash) =
+            durable_store_fixture(0x41).into_parts();
         let AdapterEffect::StoreBody {
             tag,
             round,
@@ -87,14 +80,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_store_prepare_rejects_foreign_retained_origin_without_mutation() {
-        let DurableStoreFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            ..
-        } = durable_store_fixture(0x43);
+        let (mut registry, verified, address, lease, slot, _, _) =
+            durable_store_fixture(0x43).into_parts();
         {
             let work = registry
                 .entries
@@ -124,15 +111,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_store_prepare_rejects_wrong_lease_projection_and_context_without_mutation() {
-        let DurableStoreFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            ..
-        } = durable_store_fixture(0x51);
+        let (mut registry, verified, address, lease, slot, effect, _) =
+            durable_store_fixture(0x51).into_parts();
         let before = format!("{registry:?}");
 
         let mut wrong_class = lease.clone();
@@ -196,15 +176,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_store_seal_rejects_wrong_kind_or_tag_and_wrong_row_kind() {
-        let DurableStoreFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            ..
-        } = durable_store_fixture(0x61);
+        let (mut registry, verified, address, lease, slot, effect, _) =
+            durable_store_fixture(0x61).into_parts();
         let before = format!("{registry:?}");
 
         let prepared = registry
@@ -247,10 +220,9 @@
         let DurableStoreBody {
             effect, pending, ..
         } = store;
-        let pending_work = ConcreteLifecycleWork {
-            digest,
-            kind: ConcreteLifecycleWorkKind::PendingAdapter { effect, pending },
-        };
+        let pending_work = ConcreteLifecycleWork::from_inert_fixture_for_test(effect, pending)
+            .expect("construct inert pending Store fixture");
+        assert_eq!(pending_work.digest, digest);
         assert!(pending_work.validate_exact());
         assert!(registry.entries.insert(address, pending_work).is_none());
         assert!(matches!(
@@ -264,14 +236,8 @@
         marker: u8,
         corrupt: impl FnOnce(&mut ConcreteLifecycleWork),
     ) {
-        let DurableStoreFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            ..
-        } = durable_store_fixture(marker);
+        let (mut registry, verified, address, lease, slot, _, _) =
+            durable_store_fixture(marker).into_parts();
         let work = registry
             .entries
             .get_mut(&address)
@@ -307,9 +273,7 @@
             let foreign_owner = owner(0xF2, store.address.ordinal);
             assert_ne!(
                 foreign_owner.causal_root(),
-                super::super::CausalRoot::new(digest_from_hash(
-                    store.pending.causal_lifecycle_key()
-                ))
+                super::super::CausalRoot::new(digest_from_hash(store.pending.causal_lifecycle_key()))
             );
             store.address.owner = foreign_owner;
         });
@@ -376,9 +340,7 @@
                 unreachable!("corruption fixture retains one Store effect")
             };
             let wrong_subject = wire::BlockSubject {
-                block_hash: HashOf::from_untyped_unchecked(Hash::new(
-                    b"foreign durable Store subject",
-                )),
+                block_hash: HashOf::from_untyped_unchecked(Hash::new(b"foreign durable Store subject")),
                 ..*subject
             };
             store.durable_receipt = DurableBodyReceipt::for_test(
@@ -414,16 +376,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_prepare_and_drop_preserve_the_closed_row() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            expected_manifest_hash,
-            ..
-        } = durable_validate_fixture(0x81);
+        let (mut registry, verified, address, lease, slot, effect, expected_manifest_hash, _, _, _) =
+            durable_validate_fixture(0x81).into_parts();
         let AdapterEffect::ValidateBody {
             tag,
             round,
@@ -479,14 +433,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_prepare_rejects_foreign_retained_origin_without_mutation() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            ..
-        } = durable_validate_fixture(0x86);
+        let (mut registry, verified, address, lease, slot, _, _, _, _, _) =
+            durable_validate_fixture(0x86).into_parts();
         {
             let work = registry
                 .entries
@@ -521,15 +469,8 @@
     #[test]
     #[allow(clippy::too_many_lines)]
     fn durable_validate_prepare_rejects_wrong_lease_projection_and_context_without_mutation() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            ..
-        } = durable_validate_fixture(0x83);
+        let (mut registry, verified, address, lease, slot, effect, _, _, _, _) =
+            durable_validate_fixture(0x83).into_parts();
         let before = format!("{registry:?}");
 
         let mut wrong_class = lease.clone();
@@ -629,14 +570,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_prepare_rejects_an_executable_adapter_at_the_exact_address() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            ..
-        } = durable_validate_fixture(0x85);
+        let (mut registry, verified, address, lease, slot, _, _, _, _, _) =
+            durable_validate_fixture(0x85).into_parts();
         let closed = registry
             .entries
             .remove(&address)
@@ -651,10 +586,9 @@
         let DurableValidateBody {
             effect, pending, ..
         } = validate;
-        let pending_work = ConcreteLifecycleWork {
-            digest,
-            kind: ConcreteLifecycleWorkKind::PendingAdapter { effect, pending },
-        };
+        let pending_work = ConcreteLifecycleWork::from_inert_fixture_for_test(effect, pending)
+            .expect("construct inert pending Validate fixture");
+        assert_eq!(pending_work.digest, digest);
         assert!(pending_work.validate_exact());
         assert!(registry.entries.insert(address, pending_work).is_none());
         assert!(matches!(
@@ -666,15 +600,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_binds_exact_success_receipt_without_registry_mutation() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            ..
-        } = durable_validate_fixture(0x95);
+        let (mut registry, verified, address, lease, slot, effect, _, _, _, _) =
+            durable_validate_fixture(0x95).into_parts();
         let before = format!("{registry:?}");
         let prepared = registry
             .prepare_durable_validate_execution(&lease, slot, &verified)
@@ -704,8 +631,7 @@
         let repeated = registry
             .prepare_durable_validate_execution(&lease, slot, &verified)
             .expect("repeat exact closed Validate preflight");
-        let repeated_receipt =
-            ValidatedBodyReceipt::for_test(repeated.durable_body_receipt().clone());
+        let repeated_receipt = ValidatedBodyReceipt::for_test(repeated.durable_body_receipt().clone());
         let repeated = repeated
             .bind_validated_receipt(repeated_receipt)
             .expect("repeat deterministic validation binding");
@@ -718,13 +644,8 @@
     #[test]
     #[allow(clippy::too_many_lines)]
     fn live_wal_apply_join_rejects_foreign_receipt_and_root_before_exact_retry() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            lease,
-            slot,
-            ..
-        } = durable_validate_fixture(0x97);
+        let (mut registry, verified, _, lease, slot, _, _, _, _, _) =
+            durable_validate_fixture(0x97).into_parts();
         let before = format!("{registry:?}");
         let prepared = registry
             .prepare_durable_validate_execution(&lease, slot, &verified)
@@ -870,16 +791,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_rejects_foreign_success_receipt_without_registry_mutation() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            expected_manifest_hash,
-            ..
-        } = durable_validate_fixture(0x96);
+        let (mut registry, verified, address, lease, slot, effect, expected_manifest_hash, _, _, _) =
+            durable_validate_fixture(0x96).into_parts();
         let before = format!("{registry:?}");
         let prepared = registry
             .prepare_durable_validate_execution(&lease, slot, &verified)
@@ -910,15 +823,8 @@
     #[cfg(feature = "bls")]
     #[test]
     fn durable_validate_detach_and_drop_release_the_registry_without_mutation() {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            effect,
-            ..
-        } = durable_validate_fixture(0xA0);
+        let (mut registry, verified, address, lease, slot, effect, _, _, _, _) =
+            durable_validate_fixture(0xA0).into_parts();
         let before = format!("{registry:?}");
         let detached = registry
             .prepare_durable_validate_execution(&lease, slot, &verified)
@@ -1055,8 +961,7 @@
             .expect("execute exact detached validation");
 
         let mut foreign_registry = ConcreteLifecycleWorkRegistry::default();
-        let Err((error, mut executed)) =
-            foreign_registry.reattach_durable_validate_execution(executed)
+        let Err((error, mut executed)) = foreign_registry.reattach_durable_validate_execution(executed)
         else {
             panic!("foreign empty registry must reject reattachment")
         };
@@ -1099,10 +1004,9 @@
         let DurableValidateBody {
             effect, pending, ..
         } = validate;
-        let pending = ConcreteLifecycleWork {
-            digest,
-            kind: ConcreteLifecycleWorkKind::PendingAdapter { effect, pending },
-        };
+        let pending = ConcreteLifecycleWork::from_inert_fixture_for_test(effect, pending)
+            .expect("construct inert pending Validate fixture");
+        assert_eq!(pending.digest, digest);
         assert!(pending.validates_at(fixture.address));
         assert!(
             fixture
@@ -1290,14 +1194,8 @@
         marker: u8,
         corrupt: impl FnOnce(&mut ConcreteLifecycleWork),
     ) {
-        let DurableValidateFixture {
-            mut registry,
-            verified,
-            address,
-            lease,
-            slot,
-            ..
-        } = durable_validate_fixture(marker);
+        let (mut registry, verified, address, lease, slot, _, _, _, _, _) =
+            durable_validate_fixture(marker).into_parts();
         let work = registry
             .entries
             .get_mut(&address)
@@ -1346,8 +1244,7 @@
             .entries
             .remove(&foreign.address)
             .expect("take foreign pending only inside private fixture");
-        let ConcreteLifecycleWorkKind::DurableValidateBody(foreign_validate) = foreign_work.kind
-        else {
+        let ConcreteLifecycleWorkKind::DurableValidateBody(foreign_validate) = foreign_work.kind else {
             unreachable!("foreign fixture retains one closed Validate")
         };
         let foreign_pending = foreign_validate.pending;

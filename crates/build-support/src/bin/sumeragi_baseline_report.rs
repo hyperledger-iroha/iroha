@@ -13,9 +13,11 @@ use std::{
     process::ExitCode,
 };
 
+use build_support::report::{
+    ReportError, Result, require_f64, require_object, require_string, require_u64, summary_paths,
+    value_type,
+};
 use norito::json::{self, Map, Value, native::Number};
-
-type Result<T> = std::result::Result<T, ReportError>;
 
 fn main() -> ExitCode {
     match emit_report(io::stdout().lock()) {
@@ -38,16 +40,15 @@ fn emit_report(mut writer: impl Write) -> Result<()> {
 
 fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
     let root = match args {
-        [] => {
-            let env = std::env::var("SUMERAGI_BASELINE_ARTIFACT_DIR").map_err(|_| {
+        [] => PathBuf::from(
+            std::env::var("SUMERAGI_BASELINE_ARTIFACT_DIR").map_err(|_| {
                 ReportError::Input(
                     "provide an artifact directory argument or set SUMERAGI_BASELINE_ARTIFACT_DIR"
                         .into(),
                 )
-            })?;
-            PathBuf::from(env)
-        }
-        [dir] => PathBuf::from(dir),
+            })?,
+        ),
+        [directory] => PathBuf::from(directory),
         _ => {
             return Err(ReportError::Input(
                 "expected at most one argument (artifact directory)".into(),
@@ -61,38 +62,7 @@ fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
 }
 
 fn generate_report(root: &Path) -> Result<String> {
-    if !root.exists() {
-        return Err(ReportError::Input(format!(
-            "artifact directory {} does not exist",
-            root.display()
-        )));
-    }
-    if !root.is_dir() {
-        return Err(ReportError::Input(format!(
-            "artifact path {} is not a directory",
-            root.display()
-        )));
-    }
-
-    let mut summary_paths = Vec::new();
-    for entry in root.read_dir()? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".summary.json"))
-            {
-                summary_paths.push(path);
-            }
-        }
-    }
-
-    summary_paths.sort();
-    if summary_paths.is_empty() {
-        return Err(ReportError::EmptyDataset(root.to_path_buf()));
-    }
+    let summary_paths = summary_paths(root)?;
 
     let mut samples = Vec::with_capacity(summary_paths.len());
     for path in summary_paths {
@@ -561,177 +531,10 @@ impl ScenarioSummary {
     }
 }
 
-#[derive(Debug)]
-enum ReportError {
-    Io(std::io::Error),
-    Fmt(std::fmt::Error),
-    Json {
-        path: PathBuf,
-        message: String,
-    },
-    MissingField {
-        path: PathBuf,
-        field: String,
-    },
-    InvalidType {
-        path: PathBuf,
-        field: String,
-        expected: &'static str,
-        actual: &'static str,
-    },
-    EmptyDataset(PathBuf),
-    Inconsistent {
-        scenario: String,
-        detail: String,
-    },
-    Aggregate(String),
-    Input(String),
-}
-
-impl std::fmt::Display for ReportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::Fmt(err) => write!(f, "formatting error: {err}"),
-            Self::Json { path, message } => write!(
-                f,
-                "failed to parse JSON summary {}: {message}",
-                path.display()
-            ),
-            Self::MissingField { path, field } => {
-                write!(f, "summary {} missing field `{field}`", path.display())
-            }
-            Self::InvalidType {
-                path,
-                field,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "field `{field}` in {} expected {expected} but found {actual}",
-                    path.display()
-                )
-            }
-            Self::EmptyDataset(root) => {
-                write!(f, "no *.summary.json files found in {}", root.display())
-            }
-            Self::Inconsistent { scenario, detail } => {
-                write!(f, "scenario `{scenario}` has inconsistent data: {detail}")
-            }
-            Self::Aggregate(detail) => write!(f, "{detail}"),
-            Self::Input(message) => write!(f, "{message}"),
-        }
-    }
-}
-
-impl std::error::Error for ReportError {}
-
-impl From<std::io::Error> for ReportError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<std::fmt::Error> for ReportError {
-    fn from(err: std::fmt::Error) -> Self {
-        Self::Fmt(err)
-    }
-}
-
 const USAGE: &str = "Usage: sumeragi_baseline_report [ARTIFACT_DIR]\n\n\
 Generate a Markdown report from Sumeragi NPoS baseline summaries.\n\
 Pass the directory containing *.summary.json artifacts as the first argument,\n\
 or set SUMERAGI_BASELINE_ARTIFACT_DIR. Use --help to display this message.\n";
-
-fn require_object<'a>(map: &'a Map, key: &str, path: &Path) -> Result<&'a Map> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| match value {
-            Value::Object(obj) => Ok(obj),
-            other => Err(ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "object",
-                actual: value_type(other),
-            }),
-        },
-    )
-}
-
-fn require_u64(map: &Map, key: &str, path: &Path) -> Result<u64> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| {
-            value.as_u64().ok_or_else(|| ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "u64",
-                actual: value_type(value),
-            })
-        },
-    )
-}
-
-fn require_f64(map: &Map, key: &str, path: &Path) -> Result<f64> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| {
-            value.as_f64().ok_or_else(|| ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "f64",
-                actual: value_type(value),
-            })
-        },
-    )
-}
-
-fn require_string(map: &Map, key: &str, path: &Path) -> Result<String> {
-    map.get(key).map_or_else(
-        || {
-            Err(ReportError::MissingField {
-                path: path.to_path_buf(),
-                field: key.into(),
-            })
-        },
-        |value| match value {
-            Value::String(s) => Ok(s.clone()),
-            other => Err(ReportError::InvalidType {
-                path: path.to_path_buf(),
-                field: key.into(),
-                expected: "string",
-                actual: value_type(other),
-            }),
-        },
-    )
-}
-
-fn value_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
 
 fn approx_equal(lhs: f64, rhs: f64) -> bool {
     const TOLERANCE: f64 = 1.0e-9;

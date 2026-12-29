@@ -13,7 +13,7 @@ ivm/                         # → Cargo workspace root (a single Rust library c
 │   Tuple return demo
 │   - Example: `koto_tuple_return_demo.rs` compiles an inline Kotodama function
 │     that returns a tuple and prints r10/r11.
-│   - Run: `cargo run -p ivm --example koto_tuple_return_demo`
+│   - Run: `cargo run -p ivm --example koto_tuple_return_demo --features dev-tools`
 │   - Related source sample: `crates/kotodama_lang/src/samples/tuple_return_demo.ko` shows
 │     tuple creation and destructuring with `.0`/`.1`.
 ├── src/
@@ -215,8 +215,8 @@ guidelines, including a rollout plan for clusters with eight A100 GPUs.
 Several small examples are provided. They can be executed with `cargo run`:
 
 ```bash
-cargo run --example add       # simple ADD/HALT demo
-cargo run --example sha256    # SHA256BLOCK vector instruction
+cargo run --example add --features dev-tools       # simple ADD/HALT demo
+cargo run --example sha256 --features dev-tools    # SHA256BLOCK vector instruction
 ```
 
 ### Kotodama toolchain

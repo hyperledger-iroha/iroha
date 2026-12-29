@@ -1,6 +1,6 @@
 //! Print canonical oracle kits as Norito JSON for CLI/SDK scaffolding.
 //!
-//! Run with `cargo run -p iroha_data_model --example oracle_kits` to emit the
+//! Run with `cargo run -p iroha_data_model --example oracle_kits --features dev-tools` to emit the
 //! price and social-follow kits in JSON form.
 
 use iroha_data_model::oracle::kits;

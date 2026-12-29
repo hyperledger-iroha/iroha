@@ -715,6 +715,12 @@ async fn verify_handshake_challenge_with_gate(
 
 #[cfg(test)]
 mod handshake_config_tests {
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     include!("peer_handshake_config_tests.rs");
 }
 
@@ -2235,6 +2241,12 @@ mod shared_byte_budget_tests {
 
     use super::*;
 
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     #[test]
     fn ordinary_cannot_consume_the_safety_reserve() {
         let budget = SharedByteBudget::new(10, 3).expect("valid budget geometry");
@@ -2247,13 +2259,7 @@ mod shared_byte_budget_tests {
             .try_reserve(3, true)
             .expect("safety exact reserve boundary");
         assert!(budget.try_reserve(1, true).is_none());
-        assert_eq!(
-            budget.retained(),
-            SharedRetainedBytes {
-                total: 13,
-                ordinary: 10,
-            }
-        );
+        assertion_rows! { assert_eq!( budget.retained(), SharedRetainedBytes { total: 13, ordinary: 10, } ); }
 
         drop(ordinary);
         assert!(budget.try_reserve(10, false).is_some());
@@ -2277,16 +2283,7 @@ mod shared_byte_budget_tests {
                 .expect("aggregate release must admit the queued waiter")
         });
         tokio::task::yield_now().await;
-        assert_eq!(
-            shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ordinary_waiters
-                .len(),
-            1,
-            "the replacement owner must be queued before leases coalesce"
-        );
+        assertion_rows! { assert_eq!( shared .state .lock() .unwrap_or_else(std::sync::PoisonError::into_inner) .ordinary_waiters .len(), 1, "the replacement owner must be queued before leases coalesce" ); }
         let released = shared.released.notified();
         tokio::pin!(released);
         released.as_mut().enable();
@@ -2300,10 +2297,7 @@ mod shared_byte_budget_tests {
             () = released.as_mut() => panic!("coalescing must not signal a capacity release"),
             () = std::future::ready(()) => {}
         }
-        assert!(
-            !waiter.is_finished(),
-            "a defused lease cannot advance a waiter before aggregate ownership drops"
-        );
+        assertion_rows! { assert!( !waiter.is_finished(), "a defused lease cannot advance a waiter before aggregate ownership drops" ); }
         retention
             .extend(first_peer)
             .expect("second owner is retained");
@@ -2333,10 +2327,7 @@ mod shared_byte_budget_tests {
         let waiting_budget = Arc::clone(&budget);
         let waiter = tokio::spawn(async move { waiting_budget.reserve(1, false).await });
         tokio::task::yield_now().await;
-        assert!(
-            budget.try_reserve(0, false).is_none(),
-            "a fresh producer must not barge ahead of the queued waiter"
-        );
+        assertion_rows! { assert!( budget.try_reserve(0, false).is_none(), "a fresh producer must not barge ahead of the queued waiter" ); }
 
         waiter.abort();
         let _ = waiter.await;
@@ -2374,10 +2365,7 @@ mod shared_byte_budget_tests {
 
         drop(held);
         first_ready_rx.await.expect("first waiter served");
-        assert!(
-            second_ready_rx.try_recv().is_err(),
-            "second waiter must remain behind the first"
-        );
+        assertion_rows! { assert!( second_ready_rx.try_recv().is_err(), "second waiter must remain behind the first" ); }
         first_release_tx.send(()).expect("release first lease");
         second_ready_rx.await.expect("second waiter served");
         drop(second.await.expect("second waiter task"));
@@ -2408,10 +2396,7 @@ mod shared_byte_budget_tests {
             assert_eq!(state.ordinary_waiters, VecDeque::from([u64::MAX - 1]));
         }
 
-        assert!(
-            budget.reserve(0, false).await.is_none(),
-            "ticket exhaustion must not wrap into a live FIFO"
-        );
+        assertion_rows! { assert!( budget.reserve(0, false).await.is_none(), "ticket exhaustion must not wrap into a live FIFO" ); }
         drop(held);
         drop(
             waiter
@@ -2462,22 +2447,10 @@ mod shared_byte_budget_tests {
                 .expect("ordinary waiter must eventually acquire its class capacity")
         });
         tokio::task::yield_now().await;
-        assert_eq!(
-            budget
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ordinary_waiters
-                .len(),
-            1,
-            "ordinary waiter must be registered before the adversarial reacquisition"
-        );
+        assertion_rows! { assert_eq!( budget .state .lock() .unwrap_or_else(std::sync::PoisonError::into_inner) .ordinary_waiters .len(), 1, "ordinary waiter must be registered before the adversarial reacquisition" ); }
 
         drop(borrowed);
-        assert!(
-            budget.try_reserve(2, true).is_none(),
-            "sustained safety traffic must not immediately re-borrow capacity owed to an ordinary waiter"
-        );
+        assertion_rows! { assert!( budget.try_reserve(2, true).is_none(), "sustained safety traffic must not immediately re-borrow capacity owed to an ordinary waiter" ); }
         let safety_reserve = budget
             .try_reserve(1, true)
             .expect("the additive safety reserve remains available");
@@ -2485,13 +2458,7 @@ mod shared_byte_budget_tests {
             .await
             .expect("safety reserve use must not starve the ordinary waiter")
             .expect("ordinary waiter task must not panic");
-        assert_eq!(
-            budget.retained(),
-            SharedRetainedBytes {
-                total: 2,
-                ordinary: 1,
-            }
-        );
+        assertion_rows! { assert_eq!( budget.retained(), SharedRetainedBytes { total: 2, ordinary: 1, } ); }
         drop((ordinary_lease, safety_reserve));
     }
 
@@ -2513,20 +2480,10 @@ mod shared_byte_budget_tests {
         let _peer = first
             .try_reserve(2)
             .expect("exact peer reserve remains available");
-        assert!(
-            second.try_reserve(1).is_none(),
-            "a replacement session must not multiply one peer's reserve"
-        );
+        assertion_rows! { assert!( second.try_reserve(1).is_none(), "a replacement session must not multiply one peer's reserve" ); }
 
         let other_peer = PeerId::from(KeyPair::random().public_key().clone());
-        assert!(
-            budgets
-                .high(&other_peer)
-                .expect("second distinct reserve remains within the cap")
-                .try_reserve(2)
-                .is_some(),
-            "a distinct authenticated peer has an independent progress reserve"
-        );
+        assertion_rows! { assert!( budgets .high(&other_peer) .expect("second distinct reserve remains within the cap") .try_reserve(2) .is_some(), "a distinct authenticated peer has an independent progress reserve" ); }
     }
 
     #[test]
@@ -2536,20 +2493,11 @@ mod shared_byte_budget_tests {
         let first_peer = PeerId::from(KeyPair::random().public_key().clone());
         let second_peer = PeerId::from(KeyPair::random().public_key().clone());
         let first = budgets.high(&first_peer).expect("first reserve");
-        assert!(
-            budgets.high(&first_peer).is_some(),
-            "a duplicate session must reuse the existing bounded reserve"
-        );
-        assert!(
-            budgets.high(&second_peer).is_none(),
-            "a distinct authenticated peer must fail closed while every reserve slot is live"
-        );
+        assertion_rows! { assert!( budgets.high(&first_peer).is_some(), "a duplicate session must reuse the existing bounded reserve" ); }
+        assertion_rows! { assert!( budgets.high(&second_peer).is_none(), "a distinct authenticated peer must fail closed while every reserve slot is live" ); }
 
         drop(first);
-        assert!(
-            budgets.high(&second_peer).is_some(),
-            "dropping the last strong owner must recycle its weak-registry slot"
-        );
+        assertion_rows! { assert!( budgets.high(&second_peer).is_some(), "dropping the last strong owner must recycle its weak-registry slot" ); }
     }
 
     #[test]
@@ -2567,37 +2515,22 @@ mod shared_byte_budget_tests {
         let duplicate = budgets
             .source_credits(&first_peer, 1)
             .expect("duplicate connection reuses the existing owner");
-        assert!(
-            duplicate.try_acquire_high_for_test().is_none(),
-            "a duplicate connection must observe the already-consumed credit"
-        );
-        assert!(
-            budgets.source_credits(&second_peer, 1).is_none(),
-            "a distinct identity must fail closed while the sole registry slot is live"
-        );
-        assert!(
-            budgets.source_credits(&first_peer, 2).is_none(),
-            "a capacity mismatch must not replace a live identity owner"
-        );
+        assertion_rows! { assert!( duplicate.try_acquire_high_for_test().is_none(), "a duplicate connection must observe the already-consumed credit" ); }
+        assertion_rows! { assert!( budgets.source_credits(&second_peer, 1).is_none(), "a distinct identity must fail closed while the sole registry slot is live" ); }
+        assertion_rows! { assert!( budgets.source_credits(&first_peer, 2).is_none(), "a capacity mismatch must not replace a live identity owner" ); }
         let after_mismatch = budgets
             .source_credits(&first_peer, 1)
             .expect("the original owner survives a rejected capacity mismatch");
         assert!(after_mismatch.try_acquire_high_for_test().is_none());
 
         drop((first, duplicate, after_mismatch));
-        assert!(
-            budgets.source_credits(&second_peer, 1).is_none(),
-            "the permit itself must keep the first identity's weak entry live"
-        );
+        assertion_rows! { assert!( budgets.source_credits(&second_peer, 1).is_none(), "the permit itself must keep the first identity's weak entry live" ); }
         drop(permit);
 
         let recycled = budgets
             .source_credits(&second_peer, 1)
             .expect("terminal ownership release lets weak-entry pruning recycle the slot");
-        assert!(
-            recycled.try_acquire_high_for_test().is_some(),
-            "the recycled owner exposes its configured lane capacity"
-        );
+        assertion_rows! { assert!( recycled.try_acquire_high_for_test().is_some(), "the recycled owner exposes its configured lane capacity" ); }
     }
 
     #[test]
@@ -2612,19 +2545,10 @@ mod shared_byte_budget_tests {
             .expect("old source owns the sole live slot");
 
         assert!(budgets.install_protected_sources(HashSet::from([desired_source.clone()])));
-        assert!(
-            !budgets.protected_source_geometry_fits(),
-            "the desired projection waits for the obsolete live owner"
-        );
-        assert!(
-            budgets.source_credits(&old_source, 1).is_some(),
-            "an existing owner reconnect is reused before cardinality checks"
-        );
+        assertion_rows! { assert!( !budgets.protected_source_geometry_fits(), "the desired projection waits for the obsolete live owner" ); }
+        assertion_rows! { assert!( budgets.source_credits(&old_source, 1).is_some(), "an existing owner reconnect is reused before cardinality checks" ); }
         assert!(budgets.source_credits(&desired_source, 1).is_none());
-        assert!(
-            budgets.source_credits(&observer, 1).is_none(),
-            "observer churn cannot steal the virtually reserved slot"
-        );
+        assertion_rows! { assert!( budgets.source_credits(&observer, 1).is_none(), "observer churn cannot steal the virtually reserved slot" ); }
 
         drop(old_owner);
         assert!(budgets.protected_source_geometry_fits());
@@ -2639,10 +2563,7 @@ mod shared_byte_budget_tests {
         let observer = PeerId::from(KeyPair::random().public_key().clone());
         assert!(budgets.install_protected_sources(HashSet::from([protected.clone()])));
         assert!(!budgets.install_protected_sources(HashSet::from([protected.clone(), overflow,])));
-        assert!(
-            budgets.source_credits(&observer, 1).is_none(),
-            "a rejected projection cannot erase the prior reservation"
-        );
+        assertion_rows! { assert!( budgets.source_credits(&observer, 1).is_none(), "a rejected projection cannot erase the prior reservation" ); }
         assert!(budgets.source_credits(&protected, 1).is_some());
     }
 
@@ -2748,23 +2669,13 @@ mod shared_byte_budget_tests {
     fn outbound_duplicate_sessions_share_one_peer_reserve_without_blocking_another_peer() {
         let budgets =
             OutboundPostByteBudgets::new(1, 1, 2, 2).expect("valid connected-outbound geometry");
-        assert!(
-            budgets
-                .source_geometry
-                .install_protected_sources(HashSet::new())
-        );
+        assertion_rows! { assert!( budgets .source_geometry .install_protected_sources(HashSet::new()) ); }
         let first_peer = PeerId::from(KeyPair::random().public_key().clone());
         let other_peer = PeerId::from(KeyPair::random().public_key().clone());
         let first = budgets.high(&first_peer).expect("first peer reserve");
         let replacement = budgets.high(&first_peer).expect("replacement peer reserve");
         let other = budgets.high(&other_peer).expect("other peer reserve");
-        assert!(Arc::ptr_eq(
-            first.peer_reserve.as_ref().expect("first reserve"),
-            replacement
-                .peer_reserve
-                .as_ref()
-                .expect("replacement reserve")
-        ));
+        assertion_rows! { assert!(Arc::ptr_eq( first.peer_reserve.as_ref().expect("first reserve"), replacement .peer_reserve .as_ref() .expect("replacement reserve") )); }
 
         let _ordinary = first
             .try_reserve(1, false)
@@ -2772,18 +2683,9 @@ mod shared_byte_budget_tests {
         let _stalled_peer = first
             .try_reserve(2, true)
             .expect("first peer may fill exactly its R");
-        assert!(
-            replacement.try_reserve(1, true).is_none(),
-            "a replacement must not multiply the stalled peer's reserve"
-        );
-        assert!(
-            other.try_reserve(2, true).is_some(),
-            "a stalled peer must not consume another authenticated peer's R"
-        );
-        assert!(
-            other.try_reserve(1, false).is_none(),
-            "ordinary traffic must never consume any peer reserve"
-        );
+        assertion_rows! { assert!( replacement.try_reserve(1, true).is_none(), "a replacement must not multiply the stalled peer's reserve" ); }
+        assertion_rows! { assert!( other.try_reserve(2, true).is_some(), "a stalled peer must not consume another authenticated peer's R" ); }
+        assertion_rows! { assert!( other.try_reserve(1, false).is_none(), "ordinary traffic must never consume any peer reserve" ); }
     }
 
     #[test]
@@ -2793,11 +2695,7 @@ mod shared_byte_budget_tests {
 
         let budgets = OutboundPostByteBudgets::new(1, 1, 1, 1)
             .expect("valid one-peer connected-outbound geometry");
-        assert!(
-            budgets
-                .source_geometry
-                .install_protected_sources(HashSet::new())
-        );
+        assertion_rows! { assert!( budgets .source_geometry .install_protected_sources(HashSet::new()) ); }
         let first_peer = PeerId::from(KeyPair::random().public_key().clone());
         let second_peer = PeerId::from(KeyPair::random().public_key().clone());
         let first = budgets.high(&first_peer).expect("first reserve");
@@ -2821,12 +2719,7 @@ mod shared_byte_budget_tests {
         };
 
         let mut waiting = Box::pin(budget.reserve(2));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
-                .await
-                .is_err(),
-            "an undersized peer reserve must not turn temporary shared saturation into rejection"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), waiting.as_mut()) .await .is_err(), "an undersized peer reserve must not turn temporary shared saturation into rejection" ); }
         drop(held);
         assert!(waiting.await.is_some());
     }
@@ -2845,12 +2738,7 @@ mod shared_byte_budget_tests {
         };
 
         let mut waiting = Box::pin(budget.reserve(2));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
-                .await
-                .is_err(),
-            "an undersized shared owner must not turn temporary peer saturation into rejection"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), waiting.as_mut()) .await .is_err(), "an undersized shared owner must not turn temporary peer saturation into rejection" ); }
         drop(held);
         assert!(waiting.await.is_some());
     }
@@ -2859,11 +2747,7 @@ mod shared_byte_budget_tests {
     async fn inbound_decode_scratch_is_process_wide_and_priority_separated() {
         let budgets =
             InboundFrameByteBudgets::new(4, 3, 0, 2).expect("valid inbound byte geometry");
-        assert!(
-            budgets
-                .source_geometry
-                .install_protected_sources(HashSet::new())
-        );
+        assertion_rows! { assert!( budgets .source_geometry .install_protected_sources(HashSet::new()) ); }
         let first_peer = PeerId::from(KeyPair::random().public_key().clone());
         let second_peer = PeerId::from(KeyPair::random().public_key().clone());
         let first = budgets.high(&first_peer).expect("first high source");
@@ -2874,16 +2758,8 @@ mod shared_byte_budget_tests {
             .expect("reserve entire high scratch pool");
 
         let mut waiting = Box::pin(second.reserve_decode_scratch(1));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), waiting.as_mut())
-                .await
-                .is_err(),
-            "a second reader must not multiply the process-wide high scratch pool"
-        );
-        assert!(
-            budgets.low().reserve_decode_scratch(3).await.is_some(),
-            "low-priority decode scratch must have an independent bounded pool"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), waiting.as_mut()) .await .is_err(), "a second reader must not multiply the process-wide high scratch pool" ); }
+        assertion_rows! { assert!( budgets.low().reserve_decode_scratch(3).await.is_some(), "low-priority decode scratch must have an independent bounded pool" ); }
         drop(held);
         assert!(waiting.await.is_some());
     }
@@ -3556,6 +3432,12 @@ pub mod handles {
             network::message::{ClassifyTopic, Topic},
         };
 
+        macro_rules! assertion_rows {
+            ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+                $($assertion!($($arguments)*);)+
+            };
+        }
+
         #[derive(Clone, Debug, Decode, Encode)]
         struct ConsensusSafetyMsg;
 
@@ -3657,14 +3539,8 @@ pub mod handles {
                 .post(ConsensusSafetyMsg)
                 .expect("first safety message must enter its dedicated queue");
             assert_eq!(handle.post(ConsensusSafetyMsg), Err(PostError::Full));
-            assert!(matches!(
-                receivers.try_recv_high_control(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                receivers.try_recv_consensus_safety(),
-                Ok(ConsensusSafetyMsg)
-            ));
+            assertion_rows! { assert!(matches!( receivers.try_recv_high_control(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( receivers.try_recv_consensus_safety(), Ok(ConsensusSafetyMsg) )); }
         }
 
         #[test]
@@ -3711,37 +3587,14 @@ pub mod handles {
                 .post(ConsensusChunkMsg)
                 .expect("consensus chunk post should succeed");
 
-            assert!(matches!(
-                hi_consensus_chunk_rx
-                    .try_recv()
-                    .map(RetainedPost::into_inner),
-                Ok(ConsensusChunkMsg)
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_payload_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
+            assertion_rows! { assert!(matches!( hi_consensus_chunk_rx .try_recv() .map(RetainedPost::into_inner), Ok(ConsensusChunkMsg) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_safety_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_payload_rx.try_recv(), Err(TryRecvError::Empty) )); }
             assert!(matches!(hi_control_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
+            assertion_rows! { assert!(matches!( lo_block_sync_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_tx_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_peer_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
             assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
         }
@@ -3790,37 +3643,14 @@ pub mod handles {
                 .post(ConsensusPayloadMsg)
                 .expect("consensus payload post should succeed");
 
-            assert!(matches!(
-                hi_consensus_payload_rx
-                    .try_recv()
-                    .map(RetainedPost::into_inner),
-                Ok(ConsensusPayloadMsg)
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_chunk_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
+            assertion_rows! { assert!(matches!( hi_consensus_payload_rx .try_recv() .map(RetainedPost::into_inner), Ok(ConsensusPayloadMsg) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_safety_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_chunk_rx.try_recv(), Err(TryRecvError::Empty) )); }
             assert!(matches!(hi_control_rx.try_recv(), Err(TryRecvError::Empty)));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
+            assertion_rows! { assert!(matches!( lo_block_sync_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_tx_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_peer_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
             assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
         }
@@ -3872,40 +3702,14 @@ pub mod handles {
                 .post(msg)
                 .expect("high-priority transaction gossip post should succeed");
 
-            assert!(matches!(
-                hi_control_rx.try_recv().map(RetainedPost::into_inner),
-                Ok(PriorityMsg {
-                    priority: Priority::High
-                })
-            ));
-            assert!(matches!(
-                hi_consensus_safety_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_payload_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                hi_consensus_chunk_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_block_sync_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_tx_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                lo_peer_gossip_rx.try_recv(),
-                Err(TryRecvError::Empty)
-            ));
+            assertion_rows! { assert!(matches!( hi_control_rx.try_recv().map(RetainedPost::into_inner), Ok(PriorityMsg { priority: Priority::High }) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_safety_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_payload_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( hi_consensus_chunk_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_block_sync_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_tx_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
+            assertion_rows! { assert!(matches!( lo_peer_gossip_rx.try_recv(), Err(TryRecvError::Empty) )); }
             assert!(matches!(lo_health_rx.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(lo_other_rx.try_recv(), Err(TryRecvError::Empty)));
         }
@@ -3934,11 +3738,7 @@ pub mod handles {
                 peer_reserve: Some(peer_reserve),
             };
 
-            assert_eq!(
-                handle.post(gossip),
-                Err(PostError::Full),
-                "caller-selected high priority must not turn gossip into reliable progress"
-            );
+            assertion_rows! { assert_eq!( handle.post(gossip), Err(PostError::Full), "caller-selected high priority must not turn gossip into reliable progress" ); }
             handle
                 .post(BudgetRouteMsg::Chunk)
                 .expect("semantic progress must use the disjoint peer reserve");
@@ -8678,6 +8478,12 @@ mod run {
 
         use super::*;
 
+        macro_rules! assertion_rows {
+            ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+                $($assertion!($($arguments)*);)+
+            };
+        }
+
         #[derive(Encode, Decode, Clone, Debug)]
         struct Dummy;
 
@@ -8738,11 +8544,7 @@ mod run {
             let dispatch_budgets =
                 InboundDispatchByteBudgets::new(1, 1, 0).expect("dispatch geometry");
             let high_budget = Arc::clone(&dispatch_budgets.high);
-            assert!(
-                message
-                    .transfer_to_dispatch_budget(&dispatch_budgets, true, false, false)
-                    .await
-            );
+            assertion_rows! { assert!( message .transfer_to_dispatch_budget(&dispatch_budgets, true, false, false) .await ); }
             assert_eq!(source_budget.retained_total(), 0);
             assert_eq!(high_budget.retained_total(), 1);
 
@@ -8757,15 +8559,8 @@ mod run {
                 .try_acquire_owned()
                 .expect("redundant downstream credit");
             message.retain_authenticated_source_credit(redundant);
-            assert_eq!(
-                redundant_credits.available_permits(),
-                1,
-                "a redundant count owner must be released immediately"
-            );
-            assert!(
-                message.try_clone_retained().is_none(),
-                "one exact source credit must never be cloned"
-            );
+            assertion_rows! { assert_eq!( redundant_credits.available_permits(), 1, "a redundant count owner must be released immediately" ); }
+            assertion_rows! { assert!( message.try_clone_retained().is_none(), "one exact source credit must never be cloned" ); }
 
             let mapped = message.map_payload(semantic_origin, |payload| payload);
             let (_origin, split_via, Dummy, _payload_bytes, guard) = mapped.into_parts();
@@ -8798,36 +8593,16 @@ mod run {
                 KeyPair::random().public_key().clone(),
             );
             let mut v2 = PeerMessage::new(peer.clone(), Dummy, 1);
-            assert!(matches!(
-                senders
-                    .transfer_before_send(&mut v2, Topic::Consensus, Priority::High, false)
-                    .await,
-                InboundDispatchAdmission::Admitted
-            ));
+            assertion_rows! { assert!(matches!( senders .transfer_before_send(&mut v2, Topic::Consensus, Priority::High, false) .await, InboundDispatchAdmission::Admitted )); }
 
             for topic in [Topic::ConsensusPayload, Topic::ConsensusChunk] {
                 let mut lane = PeerMessage::new(peer.clone(), Dummy, 1);
-                assert!(matches!(
-                    senders
-                        .transfer_before_send(&mut lane, topic, Priority::High, false)
-                        .await,
-                    InboundDispatchAdmission::ByteBudgetFull
-                ));
+                assertion_rows! { assert!(matches!( senders .transfer_before_send(&mut lane, topic, Priority::High, false) .await, InboundDispatchAdmission::ByteBudgetFull )); }
             }
 
             drop(v2);
             let mut lane = PeerMessage::new(peer, Dummy, 1);
-            assert!(matches!(
-                senders
-                    .transfer_before_send(
-                        &mut lane,
-                        Topic::ConsensusPayload,
-                        Priority::High,
-                        false,
-                    )
-                    .await,
-                InboundDispatchAdmission::Admitted
-            ));
+            assertion_rows! { assert!(matches!( senders .transfer_before_send( &mut lane, Topic::ConsensusPayload, Priority::High, false, ) .await, InboundDispatchAdmission::Admitted )); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -9033,14 +8808,8 @@ mod run {
                 .expect_err("isolated peer task must observe the requested abort");
             assert!(cancellation.is_cancelled());
             tokio::task::yield_now().await;
-            assert!(
-                service_rx.try_recv().is_err(),
-                "termination cannot overtake a queued reliable delivery"
-            );
-            assert!(
-                !delivery_drain.is_complete(),
-                "producer fence stays open while the queued worker is blocked"
-            );
+            assertion_rows! { assert!( service_rx.try_recv().is_err(), "termination cannot overtake a queued reliable delivery" ); }
+            assertion_rows! { assert!( !delivery_drain.is_complete(), "producer fence stays open while the queued worker is blocked" ); }
 
             let blocker = safety_rx.recv().await.expect("remove actor-lane blocker");
             assert_eq!(blocker.payload, RoutedMsg::ConsensusSafety(0));
@@ -9066,21 +8835,12 @@ mod run {
                 }
                 _ => panic!("cleanup must publish the exact connection termination"),
             }
-            assert!(
-                !delivery_drain.is_complete(),
-                "the actor-held delivery guard remains charged after producer close"
-            );
+            assertion_rows! { assert!( !delivery_drain.is_complete(), "the actor-held delivery guard remains charged after producer close" ); }
             drop(delivered);
             tokio::time::timeout(Duration::from_secs(1), delivery_drain.wait_complete())
                 .await
                 .expect("terminal receiver drop must complete the delivery fence");
-            assert!(
-                !matches!(
-                    tokio::time::timeout(Duration::from_millis(25), service_rx.recv()).await,
-                    Ok(Some(_))
-                ),
-                "one aborted peer task publishes exactly one termination notice"
-            );
+            assertion_rows! { assert!( !matches!( tokio::time::timeout(Duration::from_millis(25), service_rx.recv()).await, Ok(Some(_)) ), "one aborted peer task publishes exactly one termination notice" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -9120,13 +8880,7 @@ mod run {
                 _ => panic!("unwind cleanup must publish the exact connection termination"),
             }
             assert!(delivery_drain.is_complete());
-            assert!(
-                !matches!(
-                    tokio::time::timeout(Duration::from_millis(25), service_rx.recv()).await,
-                    Ok(Some(_))
-                ),
-                "one unwinding peer task publishes exactly one termination notice"
-            );
+            assertion_rows! { assert!( !matches!( tokio::time::timeout(Duration::from_millis(25), service_rx.recv()).await, Ok(Some(_)) ), "one unwinding peer task publishes exactly one termination notice" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -9195,11 +8949,7 @@ mod run {
                 .expect("closed target must stop the worker")
                 .expect("dispatch worker must not panic");
             assert_eq!(source_budget.retained_total(), 0);
-            assert_eq!(
-                high_budget.retained_total(),
-                0,
-                "failed channel send must drop the transferred dispatch lease"
-            );
+            assertion_rows! { assert_eq!( high_budget.retained_total(), 0, "failed channel send must drop the transferred dispatch lease" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -9257,17 +9007,10 @@ mod run {
 
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
-            assert_eq!(
-                high_rx.len(),
-                1,
-                "a source cannot fill an otherwise roomy network-actor channel"
-            );
+            assertion_rows! { assert_eq!( high_rx.len(), 1, "a source cannot fill an otherwise roomy network-actor channel" ); }
             assert_eq!(high_budget.retained_total(), 1);
             let first = high_rx.recv().await.expect("first item reaches the actor");
-            assert!(
-                first.try_clone_retained().is_none(),
-                "the authenticated-source credit must already precede subscriber fan-out"
-            );
+            assertion_rows! { assert!( first.try_clone_retained().is_none(), "the authenticated-source credit must already precede subscriber fan-out" ); }
             drop(first);
 
             let second = tokio::time::timeout(Duration::from_secs(1), high_rx.recv())
@@ -9831,11 +9574,7 @@ mod run {
                 .expect("exact-boundary post must be admitted");
             assert_eq!(budgets.retained_high_total(), charge);
             assert_eq!(budgets.retained_high_ordinary(), charge);
-            assert_eq!(
-                handle.post(RoutedMsg::Consensus(8)),
-                Err(handles::PostError::Full),
-                "the process owner, not a peer-local channel, must reject the next byte"
-            );
+            assertion_rows! { assert_eq!( handle.post(RoutedMsg::Consensus(8)), Err(handles::PostError::Full), "the process owner, not a peer-local channel, must reject the next byte" ); }
 
             let retained = receivers
                 .hi_consensus
@@ -9883,17 +9622,8 @@ mod run {
                 .prepare_owned_or_defer(&Message::Data(message), Priority::High, lease)
                 .expect("owned message must enter the sender");
 
-            assert!(
-                tokio::time::timeout(Duration::from_millis(1), sender.send())
-                    .await
-                    .is_err(),
-                "pending socket service must be cancellable"
-            );
-            assert_eq!(
-                budgets.retained_high_total(),
-                charge,
-                "cancelling the write future must not orphan or release its owner"
-            );
+            assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(1), sender.send()) .await .is_err(), "pending socket service must be cancellable" ); }
+            assertion_rows! { assert_eq!( budgets.retained_high_total(), charge, "cancelling the write future must not orphan or release its owner" ); }
             drop(sender);
             assert_eq!(budgets.retained_high_total(), 0);
         }
@@ -9914,11 +9644,7 @@ mod run {
                         error.kind()
                     )
                 });
-            assert_eq!(
-                flush.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty),
-                "mailbox admission is not a socket completion"
-            );
+            assertion_rows! { assert_eq!( flush.try_recv(), Err(oneshot::error::TryRecvError::Empty), "mailbox admission is not a socket completion" ); }
 
             let retained = receivers
                 .hi_consensus
@@ -9980,16 +9706,9 @@ mod run {
                 .send()
                 .await
                 .expect_err("second write injects a connection error");
-            assert_eq!(
-                flush.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty),
-                "an I/O error cannot masquerade as a flush while the writer still owns retry state"
-            );
+            assertion_rows! { assert_eq!( flush.try_recv(), Err(oneshot::error::TryRecvError::Empty), "an I/O error cannot masquerade as a flush while the writer still owns retry state" ); }
             drop(sender);
-            assert!(
-                flush.await.is_err(),
-                "teardown must close the acknowledgement so the actor retries"
-            );
+            assertion_rows! { assert!( flush.await.is_err(), "teardown must close the acknowledgement so the actor retries" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10178,29 +9897,16 @@ mod run {
                 () = std::future::ready(()) => {}
             }
             let written_once = buffer.lock().expect("buffer lock").clone();
-            assert!(
-                !written_once.is_empty(),
-                "the complete batch must be written"
-            );
+            assertion_rows! { assert!( !written_once.is_empty(), "the complete batch must be written" ); }
             assert!(sender.ready(), "the pending flush remains serviceable work");
-            assert_eq!(
-                first_rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            );
-            assert_eq!(
-                second_rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            );
+            assertion_rows! { assert_eq!( first_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty) ); }
+            assertion_rows! { assert_eq!( second_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty) ); }
 
             sender
                 .send()
                 .await
                 .expect("the pending flush resumes without rewriting the batch");
-            assert_eq!(
-                *buffer.lock().expect("buffer lock"),
-                written_once,
-                "resuming a cancelled coalesced flush must not rewrite any frame"
-            );
+            assertion_rows! { assert_eq!( *buffer.lock().expect("buffer lock"), written_once, "resuming a cancelled coalesced flush must not rewrite any frame" ); }
             assert_eq!(*flushes.lock().expect("flush count lock"), 2);
             first_rx
                 .await
@@ -10257,37 +9963,22 @@ mod run {
             handles[ORDINARY_PEERS]
                 .post(high_other.clone())
                 .expect("high block-sync work must use this peer's progress reserve");
-            assert_eq!(
-                handles[ORDINARY_PEERS].post(ordinary.clone()),
-                Err(handles::PostError::Full),
-                "one peer cannot multiply its exact progress reserve"
-            );
+            assertion_rows! { assert_eq!( handles[ORDINARY_PEERS].post(ordinary.clone()), Err(handles::PostError::Full), "one peer cannot multiply its exact progress reserve" ); }
 
             handles[0]
                 .post(safety.clone())
                 .expect("a non-reader may pin only its own protected reserve");
-            assert_eq!(
-                budgets.retained_high_total(),
-                ordinary_max + high_other_charge + safety_charge
-            );
+            assertion_rows! { assert_eq!( budgets.retained_high_total(), ordinary_max + high_other_charge + safety_charge ); }
 
             handles[ORDINARY_PEERS]
                 .post(low.clone())
                 .expect("low traffic has an independent process-wide owner");
             assert_eq!(budgets.retained_low_total(), low_charge);
-            assert_eq!(
-                handles[0].post(low),
-                Err(handles::PostError::Full),
-                "low ownership must also be aggregate across peers"
-            );
+            assertion_rows! { assert_eq!( handles[0].post(low), Err(handles::PostError::Full), "low ownership must also be aggregate across peers" ); }
 
             let (replacement, _replacement_receivers) =
                 test_outbound_mailbox_for_peer::<RoutedMsg>(2, &budgets, &peer_ids[ORDINARY_PEERS]);
-            assert_eq!(
-                replacement.post(high_other.clone()),
-                Err(handles::PostError::Full),
-                "a replacement session must share ownership with the draining predecessor"
-            );
+            assertion_rows! { assert_eq!( replacement.post(high_other.clone()), Err(handles::PostError::Full), "a replacement session must share ownership with the draining predecessor" ); }
             let predecessor_handle = handles
                 .pop()
                 .expect("the predecessor handle is the final test connection");
@@ -10307,10 +9998,7 @@ mod run {
 
             let extra_key_pair = iroha_crypto::KeyPair::random();
             let extra_peer = PeerId::from(extra_key_pair.public_key().clone());
-            assert!(
-                budgets.high(&extra_peer).is_none(),
-                "the peer-reserve registry must fail closed at the configured connection bound"
-            );
+            assertion_rows! { assert!( budgets.high(&extra_peer).is_none(), "the peer-reserve registry must fail closed at the configured connection bound" ); }
         }
 
         fn encrypted_wire_frame_count(bytes: &[u8]) -> usize {
@@ -10359,13 +10047,7 @@ mod run {
             )
             .expect_err("nested sequence above the policy must be rejected");
 
-            assert!(matches!(
-                error,
-                InboundDecodeError::Codec(ncore::Error::SequenceLengthExceeded {
-                    length: 64,
-                    limit: 8
-                })
-            ));
+            assertion_rows! { assert!(matches!( error, InboundDecodeError::Codec(ncore::Error::SequenceLengthExceeded { length: 64, limit: 8 }) )); }
         }
 
         #[test]
@@ -10389,25 +10071,11 @@ mod run {
         #[test]
         fn raw_message_wrapper_rejects_unknown_and_trailing_unit_layouts() {
             let flags = ncore::default_encode_flags();
-            assert!(
-                <Message<PredecodeGuardedBlob> as ClassifyTopic>::inbound_topic(
-                    &99_u32.to_le_bytes(),
-                    flags,
-                )
-                .is_err(),
-                "an unknown outer message discriminant must fail closed"
-            );
+            assertion_rows! { assert!( <Message<PredecodeGuardedBlob> as ClassifyTopic>::inbound_topic( &99_u32.to_le_bytes(), flags, ) .is_err(), "an unknown outer message discriminant must fail closed" ); }
 
             let mut trailing_ping = 1_u32.to_le_bytes().to_vec();
             trailing_ping.push(0);
-            assert!(
-                <Message<PredecodeGuardedBlob> as ClassifyTopic>::inbound_topic(
-                    &trailing_ping,
-                    flags,
-                )
-                .is_err(),
-                "unit variants must not hide trailing attacker bytes"
-            );
+            assertion_rows! { assert!( <Message<PredecodeGuardedBlob> as ClassifyTopic>::inbound_topic( &trailing_ping, flags, ) .is_err(), "unit variants must not hide trailing attacker bytes" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10468,15 +10136,7 @@ mod run {
                 .prepare_message(&Message::Data(RoutedMsg::Consensus(2)), Priority::High)
                 .expect_err("second high-priority frame must hit frame-count cap");
 
-            assert!(matches!(
-                err,
-                Error::OutboundFrameQueueFull {
-                    priority: "high",
-                    queued_frames: 1,
-                    max_frames: 1,
-                    ..
-                }
-            ));
+            assertion_rows! { assert!(matches!( err, Error::OutboundFrameQueueFull { priority: "high", queued_frames: 1, max_frames: 1, .. } )); }
             assert_eq!(sender.queued_high_frames, 1);
             assert!(sender.queued_high_bytes > 0);
         }
@@ -10556,15 +10216,8 @@ mod run {
                     Priority::High,
                 )
                 .expect("dedicated safety ownership remains admissible");
-            assert_eq!(
-                sender.queue_high_consensus_safety.len(),
-                0,
-                "the aggregate encrypted-frame cap must not double for safety"
-            );
-            assert!(
-                sender.deferred_safety.is_some(),
-                "safety retains its independent plaintext retry witness"
-            );
+            assertion_rows! { assert_eq!( sender.queue_high_consensus_safety.len(), 0, "the aggregate encrypted-frame cap must not double for safety" ); }
+            assertion_rows! { assert!( sender.deferred_safety.is_some(), "safety retains its independent plaintext retry witness" ); }
             assert_eq!(sender.queued_high_frames + sender.queued_safety_frames, 1);
 
             while sender.ready() {
@@ -10585,15 +10238,7 @@ mod run {
                     other => panic!("expected data message, got {other:?}"),
                 }
             }
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::ConsensusSafety(9),
-                    RoutedMsg::TxGossip(7),
-                    RoutedMsg::Consensus(2),
-                ]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![ RoutedMsg::Consensus(1), RoutedMsg::ConsensusSafety(9), RoutedMsg::TxGossip(7), RoutedMsg::Consensus(2), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10638,10 +10283,7 @@ mod run {
                     other => panic!("expected data message, got {other:?}"),
                 }
             }
-            assert_eq!(
-                delivered,
-                vec![RoutedMsg::Consensus(1), RoutedMsg::TxGossip(2)]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![RoutedMsg::Consensus(1), RoutedMsg::TxGossip(2)] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10676,10 +10318,7 @@ mod run {
             result.expect("high write succeeds");
 
             assert!(!sent_low, "the writable high stream must win");
-            assert!(
-                !high_buffer.lock().expect("buffer lock").is_empty(),
-                "the admitted safety frame must reach the high writer"
-            );
+            assertion_rows! { assert!( !high_buffer.lock().expect("buffer lock").is_empty(), "the admitted safety frame must reach the high writer" ); }
             assert!(low.ready(), "the cancelled low send must retain its batch");
         }
 
@@ -10738,10 +10377,7 @@ mod run {
                 ))))) => {}
                 _ => panic!("expected the ready inbound safety frame"),
             }
-            assert!(
-                stalled_sender.ready(),
-                "cancelling the pending write must retain its batch"
-            );
+            assertion_rows! { assert!( stalled_sender.ready(), "cancelling the pending write must retain its batch" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10819,18 +10455,8 @@ mod run {
                 }
             };
 
-            assert_eq!(
-                direct_posts, DIRECT_POST_BURST_MAX,
-                "continuously ready direct posts must receive only one finite burst"
-            );
-            assert!(matches!(
-                selected,
-                PeerStreamIo::Read(PeerStreamRead::High(Ok(Some((
-                    Message::Data(RoutedMsg::ConsensusSafety(11)),
-                    _,
-                    _
-                )))))
-            ));
+            assertion_rows! { assert_eq!( direct_posts, DIRECT_POST_BURST_MAX, "continuously ready direct posts must receive only one finite burst" ); }
+            assertion_rows! { assert!(matches!( selected, PeerStreamIo::Read(PeerStreamRead::High(Ok(Some(( Message::Data(RoutedMsg::ConsensusSafety(11)), _, _ ))))) )); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -10963,14 +10589,7 @@ mod run {
                 false,
             )
             .await;
-            assert!(matches!(
-                first,
-                PeerStreamIo::Read(PeerStreamRead::Low(Ok(Some((
-                    Message::Data(RoutedMsg::TxGossip(2)),
-                    _,
-                    _
-                )))))
-            ));
+            assertion_rows! { assert!(matches!( first, PeerStreamIo::Read(PeerStreamRead::Low(Ok(Some(( Message::Data(RoutedMsg::TxGossip(2)), _, _ ))))) )); }
 
             let second = next_peer_stream_io(
                 &mut high_reader,
@@ -10982,14 +10601,7 @@ mod run {
                 false,
             )
             .await;
-            assert!(matches!(
-                second,
-                PeerStreamIo::Read(PeerStreamRead::High(Ok(Some((
-                    Message::Data(RoutedMsg::ConsensusSafety(1)),
-                    _,
-                    _
-                )))))
-            ));
+            assertion_rows! { assert!(matches!( second, PeerStreamIo::Read(PeerStreamRead::High(Ok(Some(( Message::Data(RoutedMsg::ConsensusSafety(1)), _, _ ))))) )); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11021,11 +10633,7 @@ mod run {
             assert!(sender.ready(), "a pending flush remains serviceable work");
 
             sender.send().await.expect("resume pending flush");
-            assert_eq!(
-                *buffer.lock().expect("buffer lock"),
-                written_once,
-                "resuming a cancelled flush must not write the batch twice"
-            );
+            assertion_rows! { assert_eq!( *buffer.lock().expect("buffer lock"), written_once, "resuming a cancelled flush must not write the batch twice" ); }
             assert_eq!(*flushes.lock().expect("flush count lock"), 2);
             assert!(!sender.ready(), "the completed flush drains the sender");
         }
@@ -11045,15 +10653,7 @@ mod run {
                 .prepare_or_defer(&Message::Data(RoutedMsg::Consensus(1)), Priority::High)
                 .expect_err("an impossible configured byte cap must remain fatal");
 
-            assert!(matches!(
-                error,
-                Error::OutboundFrameQueueFull {
-                    priority: "high",
-                    queued_bytes: 0,
-                    max_bytes: 1,
-                    ..
-                }
-            ));
+            assertion_rows! { assert!(matches!( error, Error::OutboundFrameQueueFull { priority: "high", queued_bytes: 0, max_bytes: 1, .. } )); }
             assert!(sender.deferred_high.is_none());
         }
 
@@ -11063,56 +10663,21 @@ mod run {
             sender.queue_limits =
                 OutboundFrameQueueLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
             sender.queued_high_bytes = usize::MAX - 2;
-            assert!(
-                sender.check_queue_limit(Priority::High, None, 2).is_ok(),
-                "the exact configured byte boundary must remain admissible"
-            );
+            assertion_rows! { assert!( sender.check_queue_limit(Priority::High, None, 2).is_ok(), "the exact configured byte boundary must remain admissible" ); }
             sender.queued_high_bytes = usize::MAX - 1;
-            assert!(matches!(
-                sender.check_queue_limit(Priority::High, None, 2),
-                Err(Error::OutboundFrameQueueFull {
-                    priority: "high",
-                    queued_bytes,
-                    max_bytes,
-                    ..
-                }) if queued_bytes == usize::MAX - 1 && max_bytes == usize::MAX
-            ));
+            assertion_rows! { assert!(matches!( sender.check_queue_limit(Priority::High, None, 2), Err(Error::OutboundFrameQueueFull { priority: "high", queued_bytes, max_bytes, .. }) if queued_bytes == usize::MAX - 1 && max_bytes == usize::MAX )); }
 
             sender.queued_high_bytes = usize::MAX;
             sender.queued_safety_bytes = 1;
-            assert!(matches!(
-                sender.check_queue_limit(Priority::High, Some(HighBatchClass::ConsensusSafety), 0,),
-                Err(Error::OutboundFrameQueueFull {
-                    priority: "consensus_safety",
-                    queued_bytes: usize::MAX,
-                    max_bytes: usize::MAX,
-                    ..
-                })
-            ));
+            assertion_rows! { assert!(matches!( sender.check_queue_limit(Priority::High, Some(HighBatchClass::ConsensusSafety), 0,), Err(Error::OutboundFrameQueueFull { priority: "consensus_safety", queued_bytes: usize::MAX, max_bytes: usize::MAX, .. }) )); }
 
             sender.queued_high_bytes = 0;
             sender.queued_safety_bytes = 0;
             sender.queued_high_frames = usize::MAX;
-            assert!(matches!(
-                sender.check_queue_limit(Priority::High, None, 1),
-                Err(Error::OutboundFrameQueueFull {
-                    priority: "high",
-                    queued_frames: usize::MAX,
-                    max_frames: usize::MAX,
-                    ..
-                })
-            ));
+            assertion_rows! { assert!(matches!( sender.check_queue_limit(Priority::High, None, 1), Err(Error::OutboundFrameQueueFull { priority: "high", queued_frames: usize::MAX, max_frames: usize::MAX, .. }) )); }
 
             sender.queued_safety_frames = 1;
-            assert!(matches!(
-                sender.check_queue_limit(Priority::High, None, 0),
-                Err(Error::OutboundFrameQueueFull {
-                    priority: "high",
-                    queued_frames: usize::MAX,
-                    max_frames: usize::MAX,
-                    ..
-                })
-            ));
+            assertion_rows! { assert!(matches!( sender.check_queue_limit(Priority::High, None, 0), Err(Error::OutboundFrameQueueFull { priority: "high", queued_frames: usize::MAX, max_frames: usize::MAX, .. }) )); }
         }
 
         #[test]
@@ -11148,14 +10713,7 @@ mod run {
                 1024,
                 limits,
             );
-            assert!(matches!(
-                undersized.prepare_message(&message, Priority::High),
-                Err(Error::OutboundFrameQueueFull {
-                    queued_bytes: 0,
-                    max_bytes,
-                    ..
-                }) if max_bytes == charge - 1
-            ));
+            assertion_rows! { assert!(matches!( undersized.prepare_message(&message, Priority::High), Err(Error::OutboundFrameQueueFull { queued_bytes: 0, max_bytes, .. }) if max_bytes == charge - 1 )); }
         }
 
         #[test]
@@ -11185,23 +10743,11 @@ mod run {
                 )
                 .expect_err("a second safety frame cannot consume the same deferred owner");
 
-            assert!(matches!(
-                error,
-                Error::OutboundFrameQueueFull {
-                    priority: "consensus_safety",
-                    queued_frames: 1,
-                    max_frames: 1,
-                    ..
-                }
-            ));
+            assertion_rows! { assert!(matches!( error, Error::OutboundFrameQueueFull { priority: "consensus_safety", queued_frames: 1, max_frames: 1, .. } )); }
             assert_eq!(sender.queued_high_frames, 1);
             assert_eq!(sender.queued_safety_frames, 0);
             assert!(sender.deferred_safety.is_some());
-            assert_eq!(
-                sender.queued_high_frames + sender.queued_safety_frames,
-                limits.high_max_frames,
-                "ordinary and safety encrypted frames share one configured cap"
-            );
+            assertion_rows! { assert_eq!( sender.queued_high_frames + sender.queued_safety_frames, limits.high_max_frames, "ordinary and safety encrypted frames share one configured cap" ); }
         }
 
         #[test]
@@ -11239,16 +10785,8 @@ mod run {
                 served.push(class);
             }
 
-            assert_eq!(
-                &served[..MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST],
-                &[HighBatchClass::ConsensusSafety;
-                    MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST]
-            );
-            assert_eq!(
-                served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST],
-                HighBatchClass::Other,
-                "the bounded safety burst must give high other traffic a turn"
-            );
+            assertion_rows! { assert_eq!( &served[..MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST], &[HighBatchClass::ConsensusSafety; MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST] ); }
+            assertion_rows! { assert_eq!( served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_SAFETY_BURST], HighBatchClass::Other, "the bounded safety burst must give high other traffic a turn" ); }
             assert_eq!(served.last(), Some(&HighBatchClass::ConsensusSafety));
         }
 
@@ -11286,11 +10824,7 @@ mod run {
                 served.push(class);
             }
 
-            assert_eq!(
-                served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_NON_OTHER_BURST],
-                HighBatchClass::Other,
-                "every admitted high class must have a finite service rank"
-            );
+            assertion_rows! { assert_eq!( served[MessageSender::<ChaCha20Poly1305>::MAX_BATCH_NON_OTHER_BURST], HighBatchClass::Other, "every admitted high class must have a finite service rank" ); }
             assert_eq!(served.last(), Some(&HighBatchClass::Consensus));
         }
 
@@ -11340,11 +10874,7 @@ mod run {
                 delivered.push(bytes[0]);
             }
 
-            assert_eq!(
-                delivered,
-                vec![1, 2, 3, 4, 0xF0, 5],
-                "the high/low rank must not reset merely because the batch byte cap was reached"
-            );
+            assertion_rows! { assert_eq!( delivered, vec![1, 2, 3, 4, 0xF0, 5], "the high/low rank must not reset merely because the batch byte cap was reached" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11393,11 +10923,7 @@ mod run {
             let actual: usize = sender.frame_pool.iter().map(BytesMut::capacity).sum();
             assert_eq!(sender.frame_pool_bytes, actual);
             assert!(actual <= aggregate_cap);
-            assert_eq!(
-                sender.frame_pool.len(),
-                1,
-                "count-only pooling would retain many half-capacity frames"
-            );
+            assertion_rows! { assert_eq!( sender.frame_pool.len(), 1, "count-only pooling would retain many half-capacity frames" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11421,22 +10947,10 @@ mod run {
                 sender.send().await.expect("send");
             }
 
-            assert!(
-                sender.frame_pool.is_empty(),
-                "oversized frame buffers should not remain pooled"
-            );
-            assert!(
-                sender.buffer.capacity() <= sender.retained_message_buffer_cap(),
-                "encoded message buffer retained oversized capacity"
-            );
-            assert!(
-                sender.encrypted.capacity() <= sender.retained_message_buffer_cap(),
-                "encrypted buffer retained oversized capacity"
-            );
-            assert!(
-                sender.batch.capacity() <= sender.retained_frame_buffer_cap(),
-                "batch buffer retained oversized capacity"
-            );
+            assertion_rows! { assert!( sender.frame_pool.is_empty(), "oversized frame buffers should not remain pooled" ); }
+            assertion_rows! { assert!( sender.buffer.capacity() <= sender.retained_message_buffer_cap(), "encoded message buffer retained oversized capacity" ); }
+            assertion_rows! { assert!( sender.encrypted.capacity() <= sender.retained_message_buffer_cap(), "encrypted buffer retained oversized capacity" ); }
+            assertion_rows! { assert!( sender.batch.capacity() <= sender.retained_frame_buffer_cap(), "batch buffer retained oversized capacity" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11533,10 +11047,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                MessageSender::<ChaCha20Poly1305>::MAX_PLAINTEXT_MSGS_HI + 1
-            );
+            assertion_rows! { assert_eq!( delivered, MessageSender::<ChaCha20Poly1305>::MAX_PLAINTEXT_MSGS_HI + 1 ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11584,16 +11095,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::ConsensusSafety(5),
-                    RoutedMsg::Control(4),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::ConsensusPayload(1),
-                    RoutedMsg::ConsensusChunk(2),
-                ]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![ RoutedMsg::ConsensusSafety(5), RoutedMsg::Control(4), RoutedMsg::Consensus(3), RoutedMsg::ConsensusPayload(1), RoutedMsg::ConsensusChunk(2), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11624,11 +11126,7 @@ mod run {
 
             let data = {
                 let buffer = buffer.lock().expect("buffer lock");
-                assert_eq!(
-                    encrypted_wire_frame_count(&buffer),
-                    3,
-                    "availability-repair messages should use one encrypted frame each"
-                );
+                assertion_rows! { assert_eq!( encrypted_wire_frame_count(&buffer), 3, "availability-repair messages should use one encrypted frame each" ); }
                 Bytes::from(buffer.clone())
             };
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
@@ -11643,14 +11141,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::ConsensusPayload(1),
-                    RoutedMsg::ConsensusChunk(3),
-                    RoutedMsg::ConsensusPayload(2),
-                ]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![ RoutedMsg::ConsensusPayload(1), RoutedMsg::ConsensusChunk(3), RoutedMsg::ConsensusPayload(2), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11677,11 +11168,7 @@ mod run {
 
             let data = {
                 let buffer = buffer.lock().expect("buffer lock");
-                assert_eq!(
-                    encrypted_wire_frame_count(&buffer),
-                    2,
-                    "consensus messages should use one encrypted frame each"
-                );
+                assertion_rows! { assert_eq!( encrypted_wire_frame_count(&buffer), 2, "consensus messages should use one encrypted frame each" ); }
                 Bytes::from(buffer.clone())
             };
             let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(FakeRead { data, pos: 0 });
@@ -11696,10 +11183,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                vec![RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![RoutedMsg::Consensus(1), RoutedMsg::Consensus(2)] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11755,22 +11239,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::Consensus(4),
-                    RoutedMsg::ConsensusPayload(10),
-                    RoutedMsg::ConsensusChunk(11),
-                    RoutedMsg::Consensus(5),
-                    RoutedMsg::Consensus(6),
-                    RoutedMsg::Consensus(7),
-                    RoutedMsg::Consensus(8),
-                    RoutedMsg::Consensus(9),
-                ]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![ RoutedMsg::Consensus(1), RoutedMsg::Consensus(2), RoutedMsg::Consensus(3), RoutedMsg::Consensus(4), RoutedMsg::ConsensusPayload(10), RoutedMsg::ConsensusChunk(11), RoutedMsg::Consensus(5), RoutedMsg::Consensus(6), RoutedMsg::Consensus(7), RoutedMsg::Consensus(8), RoutedMsg::Consensus(9), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11821,14 +11290,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                &delivered[..3],
-                [
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::ConsensusChunk(1),
-                ]
-            );
+            assertion_rows! { assert_eq!( &delivered[..3], [ RoutedMsg::Consensus(1), RoutedMsg::Consensus(2), RoutedMsg::ConsensusChunk(1), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11885,18 +11347,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                vec![
-                    RoutedMsg::Consensus(1),
-                    RoutedMsg::Consensus(2),
-                    RoutedMsg::Consensus(3),
-                    RoutedMsg::Consensus(4),
-                    RoutedMsg::TxGossip(90),
-                    RoutedMsg::ConsensusPayload(10),
-                    RoutedMsg::ConsensusChunk(11),
-                ]
-            );
+            assertion_rows! { assert_eq!( delivered, vec![ RoutedMsg::Consensus(1), RoutedMsg::Consensus(2), RoutedMsg::Consensus(3), RoutedMsg::Consensus(4), RoutedMsg::TxGossip(90), RoutedMsg::ConsensusPayload(10), RoutedMsg::ConsensusChunk(11), ] ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11940,10 +11391,7 @@ mod run {
                 }
             }
 
-            assert_eq!(
-                delivered,
-                (1..=max_msgs_hi.saturating_add(1)).collect::<Vec<_>>()
-            );
+            assertion_rows! { assert_eq!( delivered, (1..=max_msgs_hi.saturating_add(1)).collect::<Vec<_>>() ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -11958,10 +11406,7 @@ mod run {
             sender
                 .prepare_message(&Message::Data(Dummy), Priority::High)
                 .expect("prepare high message");
-            assert!(
-                !sender.plain_high.is_empty(),
-                "test must start with an accumulated high-priority plaintext batch"
-            );
+            assertion_rows! { assert!( !sender.plain_high.is_empty(), "test must start with an accumulated high-priority plaintext batch" ); }
             sender.plain_high_class = None;
 
             sender
@@ -11990,10 +11435,7 @@ mod run {
                 HighBatchClass::ConsensusChunk,
                 HighBatchClass::Other,
             ] {
-                assert!(
-                    sender.pop_high_frame(class).is_none(),
-                    "empty selected {class:?} queue should not panic"
-                );
+                assertion_rows! { assert!( sender.pop_high_frame(class).is_none(), "empty selected {class:?} queue should not panic" ); }
             }
         }
 
@@ -12103,25 +11545,16 @@ mod run {
         fn live_empty_outbound_receiver_remains_selectable() {
             let (sender, mut receiver) = post_channel::channel(1);
 
-            assert!(
-                outbound_receiver_can_yield(&receiver),
-                "an open empty queue must remain eligible for future posts"
-            );
+            assertion_rows! { assert!( outbound_receiver_can_yield(&receiver), "an open empty queue must remain eligible for future posts" ); }
             sender.try_send(Dummy).expect("queue live post");
             assert!(outbound_receiver_can_yield(&receiver));
             assert!(receiver.try_recv_now().is_some());
-            assert!(
-                outbound_receiver_can_yield(&receiver),
-                "draining a live queue must not disable it"
-            );
+            assertion_rows! { assert!( outbound_receiver_can_yield(&receiver), "draining a live queue must not disable it" ); }
 
             drop(sender);
             assert!(receiver.is_closed());
             assert!(receiver.is_empty());
-            assert!(
-                !outbound_receiver_can_yield(&receiver),
-                "only a closed and drained queue must be disabled"
-            );
+            assertion_rows! { assert!( !outbound_receiver_can_yield(&receiver), "only a closed and drained queue must be disabled" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -12140,14 +11573,8 @@ mod run {
 
             drop(handle);
             assert!(receivers.all_closed());
-            assert!(
-                !outbound_receiver_can_yield(&receivers.hi_consensus_safety),
-                "the first biased branch starts closed and drained in this adversarial case"
-            );
-            assert!(
-                receivers.can_yield(),
-                "later per-topic queues still contain buffered posts"
-            );
+            assertion_rows! { assert!( !outbound_receiver_can_yield(&receivers.hi_consensus_safety), "the first biased branch starts closed and drained in this adversarial case" ); }
+            assertion_rows! { assert!( receivers.can_yield(), "later per-topic queues still contain buffered posts" ); }
 
             let drained = tokio::time::timeout(
                 Duration::from_millis(100),
@@ -12174,10 +11601,7 @@ mod run {
 
             drop(handle);
             assert!(receivers.all_closed());
-            assert!(
-                outbound_receiver_can_yield(&receivers.hi_consensus_safety),
-                "closed safety queue must remain eligible while buffered"
-            );
+            assertion_rows! { assert!( outbound_receiver_can_yield(&receivers.hi_consensus_safety), "closed safety queue must remain eligible while buffered" ); }
 
             let drained = tokio::time::timeout(
                 Duration::from_millis(100),
@@ -12307,22 +11731,13 @@ mod run {
                 Duration::from_millis(100),
             );
             let receive = async {
-                assert!(matches!(
-                    rx.recv().await,
-                    Some(ServiceMessage::InboundCancelled(7))
-                ));
+                assertion_rows! { assert!(matches!( rx.recv().await, Some(ServiceMessage::InboundCancelled(7)) )); }
                 rx.recv().await
             };
             let (accepted, delivered) = tokio::join!(notify, receive);
 
-            assert!(
-                accepted,
-                "capacity reopening must preserve termination delivery"
-            );
-            assert!(matches!(
-                delivered,
-                Some(ServiceMessage::Terminated(Terminated { conn_id: 42, .. }))
-            ));
+            assertion_rows! { assert!( accepted, "capacity reopening must preserve termination delivery" ); }
+            assertion_rows! { assert!(matches!( delivered, Some(ServiceMessage::Terminated(Terminated { conn_id: 42, .. })) )); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -12345,25 +11760,10 @@ mod run {
             .await
             .expect("termination notifier must obey its internal deadline");
 
-            assert!(
-                !accepted,
-                "full service queue must fail closed at the deadline"
-            );
+            assertion_rows! { assert!( !accepted, "full service queue must fail closed at the deadline" ); }
 
-            assert!(matches!(
-                rx.recv().await,
-                Some(ServiceMessage::InboundCancelled(7))
-            ));
-            assert!(
-                matches!(
-                    tokio::time::timeout(Duration::from_secs(1), rx.recv()).await,
-                    Ok(Some(ServiceMessage::Terminated(Terminated {
-                        conn_id: 43,
-                        ..
-                    })))
-                ),
-                "the bounded return must leave an eventual exact-connection delivery retry"
-            );
+            assertion_rows! { assert!(matches!( rx.recv().await, Some(ServiceMessage::InboundCancelled(7)) )); }
+            assertion_rows! { assert!( matches!( tokio::time::timeout(Duration::from_secs(1), rx.recv()).await, Ok(Some(ServiceMessage::Terminated(Terminated { conn_id: 43, .. }))) ), "the bounded return must leave an eventual exact-connection delivery retry" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -12396,19 +11796,7 @@ mod run {
             let mut served = Vec::new();
 
             while served.len() < 40 {
-                assert!(
-                    maybe_take_low_after_hi(
-                        &mut hi_budget,
-                        &mut low_rr,
-                        &mut lo_block_sync_rx,
-                        &mut lo_tx_gossip_rx,
-                        &mut lo_peer_gossip_rx,
-                        &mut lo_health_rx,
-                        &mut lo_other_rx,
-                    )
-                    .is_none(),
-                    "empty low queues must reopen high traffic without fabricating work"
-                );
+                assertion_rows! { assert!( maybe_take_low_after_hi( &mut hi_budget, &mut low_rr, &mut lo_block_sync_rx, &mut lo_tx_gossip_rx, &mut lo_peer_gossip_rx, &mut lo_health_rx, &mut lo_other_rx, ) .is_none(), "empty low queues must reopen high traffic without fabricating work" ); }
                 let available_budget = hi_budget;
                 let mut drained = 0usize;
                 while drained < OUTBOUND_DRAIN_HI_MAX && hi_budget > 0 {
@@ -12433,10 +11821,7 @@ mod run {
                     drained = drained.saturating_add(1);
                 }
                 assert!(drained > 0, "safety-only traffic must keep making progress");
-                assert!(
-                    drained <= usize::from(available_budget),
-                    "opportunistic draining must not exceed the remaining fairness budget"
-                );
+                assertion_rows! { assert!( drained <= usize::from(available_budget), "opportunistic draining must not exceed the remaining fairness budget" ); }
             }
 
             assert_eq!(served.len(), 40);
@@ -12623,22 +12008,8 @@ mod run {
                 served.push(item);
             }
 
-            assert_eq!(
-                &served[..6],
-                [
-                    (HighTopic::Consensus, String::from("c1")),
-                    (HighTopic::Consensus, String::from("c2")),
-                    (HighTopic::Consensus, String::from("c3")),
-                    (HighTopic::Consensus, String::from("c4")),
-                    (HighTopic::ConsensusChunk, String::from("chunk1")),
-                    (HighTopic::ConsensusChunk, String::from("chunk2")),
-                ]
-            );
-            assert!(
-                served
-                    .iter()
-                    .any(|item| item == &(HighTopic::Consensus, String::from("c2")))
-            );
+            assertion_rows! { assert_eq!( &served[..6], [ (HighTopic::Consensus, String::from("c1")), (HighTopic::Consensus, String::from("c2")), (HighTopic::Consensus, String::from("c3")), (HighTopic::Consensus, String::from("c4")), (HighTopic::ConsensusChunk, String::from("chunk1")), (HighTopic::ConsensusChunk, String::from("chunk2")), ] ); }
+            assertion_rows! { assert!( served .iter() .any(|item| item == &(HighTopic::Consensus, String::from("c2"))) ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -12721,10 +12092,7 @@ mod run {
             )
             .expect("one high message");
 
-            assert_eq!(
-                first,
-                (HighTopic::ConsensusSafety, String::from("valid-vote"))
-            );
+            assertion_rows! { assert_eq!( first, (HighTopic::ConsensusSafety, String::from("valid-vote")) ); }
             assert_eq!(control_rx.len(), 16, "control flood must remain untouched");
         }
 
@@ -12776,32 +12144,12 @@ mod run {
 
         #[test]
         fn inbound_priority_marks_control_planes_high() {
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusSafety),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::Consensus),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(
-                    crate::network::message::Topic::ConsensusPayload
-                ),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::Control),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusChunk),
-                Priority::High
-            );
-            assert_eq!(
-                super::inbound_priority_from_topic(crate::network::message::Topic::TxGossip),
-                Priority::Low
-            );
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusSafety), Priority::High ); }
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic(crate::network::message::Topic::Consensus), Priority::High ); }
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic( crate::network::message::Topic::ConsensusPayload ), Priority::High ); }
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic(crate::network::message::Topic::Control), Priority::High ); }
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic(crate::network::message::Topic::ConsensusChunk), Priority::High ); }
+            assertion_rows! { assert_eq!( super::inbound_priority_from_topic(crate::network::message::Topic::TxGossip), Priority::Low ); }
         }
 
         fn framed_message<T: Encode>(value: &T) -> Vec<u8> {
@@ -12863,19 +12211,8 @@ mod run {
                 crate::network::TopicFrameCaps::uniform(boundary_frame.len() - 1),
             )
             .expect_err("one byte over the selected raw topic cap must fail");
-            assert!(matches!(
-                error,
-                InboundDecodeError::TopicCap(InboundTopicCapViolation {
-                    topic: Topic::ConsensusSafety,
-                    framed_len,
-                    cap,
-                }) if framed_len == boundary_frame.len() && cap == boundary_frame.len() - 1
-            ));
-            assert_eq!(
-                PREDECODE_POLICY_CALLS.load(Ordering::SeqCst),
-                0,
-                "topic admission must run before nested decode policy or allocation"
-            );
+            assertion_rows! { assert!(matches!( error, InboundDecodeError::TopicCap(InboundTopicCapViolation { topic: Topic::ConsensusSafety, framed_len, cap, }) if framed_len == boundary_frame.len() && cap == boundary_frame.len() - 1 )); }
+            assertion_rows! { assert_eq!( PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 0, "topic admission must run before nested decode policy or allocation" ); }
             let decoded = decode_inbound_frame::<Message<PredecodeGuardedBlob>>(
                 &boundary_frame,
                 framed_padding::<Message<PredecodeGuardedBlob>>(),
@@ -12915,32 +12252,11 @@ mod run {
                     InboundSourceByteBudget::shared_only(source_budget),
                 );
 
-            assert!(matches!(
-                reader.read_message().await,
-                Err(Error::InboundTopicCapExceeded)
-            ));
-            assert!(
-                reader.pending.is_empty(),
-                "an honest batch prefix must not escape a connection-fatal cap violation"
-            );
-            assert_eq!(
-                reader.decode_scratch.capacity(),
-                0,
-                "raw cap admission must run before a misaligned frame allocates scratch space"
-            );
-            assert_eq!(
-                PREDECODE_POLICY_CALLS.load(Ordering::SeqCst),
-                1,
-                "only the honest prefix may reach decode policy; the oversized item must not"
-            );
-            assert_eq!(
-                reader.take_topic_cap_violation(),
-                Some(InboundTopicCapViolation {
-                    topic: Topic::ConsensusSafety,
-                    framed_len: large.len(),
-                    cap: small.len(),
-                })
-            );
+            assertion_rows! { assert!(matches!( reader.read_message().await, Err(Error::InboundTopicCapExceeded) )); }
+            assertion_rows! { assert!( reader.pending.is_empty(), "an honest batch prefix must not escape a connection-fatal cap violation" ); }
+            assertion_rows! { assert_eq!( reader.decode_scratch.capacity(), 0, "raw cap admission must run before a misaligned frame allocates scratch space" ); }
+            assertion_rows! { assert_eq!( PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 1, "only the honest prefix may reach decode policy; the oversized item must not" ); }
+            assertion_rows! { assert_eq!( reader.take_topic_cap_violation(), Some(InboundTopicCapViolation { topic: Topic::ConsensusSafety, framed_len: large.len(), cap: small.len(), }) ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -12976,13 +12292,7 @@ mod run {
                     other => panic!("expected data frame, got {other:?}"),
                 }
             }
-            assert!(
-                reader
-                    .read_message()
-                    .await
-                    .expect("stream ends cleanly")
-                    .is_none()
-            );
+            assertion_rows! { assert!( reader .read_message() .await .expect("stream ends cleanly") .is_none() ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -13033,24 +12343,11 @@ mod run {
             let context = reader
                 .take_malformed_payload_context()
                 .expect("above-cap context");
-            assert_eq!(
-                context.reason,
-                MalformedPayloadFrameReason::TooManyInnerMessages
-            );
-            assert_eq!(
-                context.decoded_messages,
-                super::MAX_INNER_MESSAGES_PER_ENCRYPTED_FRAME
-            );
+            assertion_rows! { assert_eq!( context.reason, MalformedPayloadFrameReason::TooManyInnerMessages ); }
+            assertion_rows! { assert_eq!( context.decoded_messages, super::MAX_INNER_MESSAGES_PER_ENCRYPTED_FRAME ); }
             assert_eq!(context.decode_offset, accepted_bytes);
             assert_eq!(context.remaining_bytes, plaintext.len() - accepted_bytes);
-            assert!(
-                reader
-                    .read_message()
-                    .await
-                    .expect("malformed encrypted frame was consumed")
-                    .is_none(),
-                "the 33rd inner object must never be decoded or queued"
-            );
+            assertion_rows! { assert!( reader .read_message() .await .expect("malformed encrypted frame was consumed") .is_none(), "the 33rd inner object must never be decoded or queued" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -13097,10 +12394,7 @@ mod run {
             let context = reader
                 .take_malformed_payload_context()
                 .expect("malformed frame context");
-            assert_eq!(
-                context.reason,
-                MalformedPayloadFrameReason::InnerFrameTruncated
-            );
+            assertion_rows! { assert_eq!( context.reason, MalformedPayloadFrameReason::InnerFrameTruncated ); }
             assert_eq!(context.encrypted_frame_bytes, expected_encrypted_len);
             assert_eq!(context.decrypted_payload_bytes, Some(malformed_plain.len()));
             assert_eq!(context.decoded_messages, 1);
@@ -13151,13 +12445,8 @@ mod run {
                 .await
                 .expect_err("first malformed frame should not decode");
             assert!(matches!(err, Error::MalformedPayloadFrame));
-            assert!(
-                !super::note_malformed_payload_frame(&mut streak),
-                "one malformed decrypted frame must not disconnect the session"
-            );
-            assert!(
-                super::super::malformed_payload_frame_count() >= counter_before.saturating_add(1)
-            );
+            assertion_rows! { assert!( !super::note_malformed_payload_frame(&mut streak), "one malformed decrypted frame must not disconnect the session" ); }
+            assertion_rows! { assert!( super::super::malformed_payload_frame_count() >= counter_before.saturating_add(1) ); }
 
             let (message, _, _frame_retention) = reader
                 .read_message()
@@ -13175,14 +12464,9 @@ mod run {
                 .await
                 .expect_err("second malformed frame should not decode");
             assert!(matches!(err, Error::MalformedPayloadFrame));
-            assert!(
-                !super::note_malformed_payload_frame(&mut streak),
-                "streak should restart after a successfully decoded frame"
-            );
+            assertion_rows! { assert!( !super::note_malformed_payload_frame(&mut streak), "streak should restart after a successfully decoded frame" ); }
             assert_eq!(streak, 1);
-            assert!(
-                super::super::malformed_payload_frame_count() >= counter_before.saturating_add(2)
-            );
+            assertion_rows! { assert!( super::super::malformed_payload_frame_count() >= counter_before.saturating_add(2) ); }
 
             let (message, _, _frame_retention) = reader
                 .read_message()
@@ -13225,18 +12509,11 @@ mod run {
                     .expect_err("malformed decrypted frame should be reported");
                 assert!(matches!(err, Error::MalformedPayloadFrame));
                 let disconnect = super::note_malformed_payload_frame(&mut streak);
-                assert_eq!(
-                    disconnect,
-                    attempt == super::MALFORMED_PAYLOAD_FRAME_THRESHOLD
-                );
+                assertion_rows! { assert_eq!( disconnect, attempt == super::MALFORMED_PAYLOAD_FRAME_THRESHOLD ); }
             }
 
             assert_eq!(streak, super::MALFORMED_PAYLOAD_FRAME_THRESHOLD);
-            assert!(
-                super::super::malformed_payload_frame_count()
-                    >= counter_before
-                        .saturating_add(u64::from(super::MALFORMED_PAYLOAD_FRAME_THRESHOLD))
-            );
+            assertion_rows! { assert!( super::super::malformed_payload_frame_count() >= counter_before .saturating_add(u64::from(super::MALFORMED_PAYLOAD_FRAME_THRESHOLD)) ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -13342,19 +12619,8 @@ mod run {
             let complete_frame_bytes = crate::MAX_ENCRYPTED_FRAME_BYTES
                 + MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE;
             assert!(reader.buffer.capacity() < complete_frame_bytes);
-            assert!(
-                reader.buffer.capacity()
-                    <= SOURCE_ADMISSION_CHUNK_BYTES
-                        .saturating_mul(2)
-                        .saturating_add(MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE),
-                "an unauthenticated length prefix must not trigger a full-frame allocation"
-            );
-            assert!(
-                reader.source_byte_budget.shared.retained().total
-                    <= SOURCE_ADMISSION_CHUNK_BYTES
-                        + MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE,
-                "an unauthenticated prefix must reserve only one assembly chunk"
-            );
+            assertion_rows! { assert!( reader.buffer.capacity() <= SOURCE_ADMISSION_CHUNK_BYTES .saturating_mul(2) .saturating_add(MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE), "an unauthenticated length prefix must not trigger a full-frame allocation" ); }
+            assertion_rows! { assert!( reader.source_byte_budget.shared.retained().total <= SOURCE_ADMISSION_CHUNK_BYTES + MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE, "an unauthenticated prefix must reserve only one assembly chunk" ); }
 
             reader.max_frame_bytes = usize::MAX;
             reader.buffer = bytes::BytesMut::with_capacity(core::mem::size_of::<u32>());
@@ -13365,10 +12631,7 @@ mod run {
                 .buffer
                 .extend_from_slice(&first_unsupported.to_be_bytes());
             let before_rejection = reader.buffer.capacity();
-            assert!(matches!(
-                reader.reserve_for_frame().await,
-                Err(Error::FrameTooLarge)
-            ));
+            assertion_rows! { assert!(matches!( reader.reserve_for_frame().await, Err(Error::FrameTooLarge) )); }
             assert_eq!(reader.buffer.capacity(), before_rejection);
         }
 
@@ -13393,14 +12656,7 @@ mod run {
             assert_eq!(first_read_limit, SOURCE_ADMISSION_CHUNK_BYTES);
             let initial_retained =
                 MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE + SOURCE_ADMISSION_CHUNK_BYTES;
-            assert_eq!(
-                reader
-                    .current_frame_retention
-                    .as_ref()
-                    .expect("the real prefix path establishes source ownership")
-                    .retained_bytes(),
-                initial_retained
-            );
+            assertion_rows! { assert_eq!( reader .current_frame_retention .as_ref() .expect("the real prefix path establishes source ownership") .retained_bytes(), initial_retained ); }
 
             // Exercise the remaining production reservation/coalescence geometry
             // directly. Materializing the declared payload would need roughly
@@ -13433,18 +12689,8 @@ mod run {
                 final_chunk = chunk;
             }
             assert_eq!(final_chunk, expected_final_chunk);
-            assert_eq!(
-                reader.buffer.len(),
-                MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE,
-                "the ownership proof must not synthesize a giant payload"
-            );
-            assert!(
-                reader.buffer.capacity()
-                    <= SOURCE_ADMISSION_CHUNK_BYTES
-                        .saturating_mul(2)
-                        .saturating_add(MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE),
-                "the real prefix path may allocate only bounded read-ahead capacity"
-            );
+            assertion_rows! { assert_eq!( reader.buffer.len(), MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE, "the ownership proof must not synthesize a giant payload" ); }
+            assertion_rows! { assert!( reader.buffer.capacity() <= SOURCE_ADMISSION_CHUNK_BYTES .saturating_mul(2) .saturating_add(MessageReader::<ChaCha20Poly1305, Dummy>::U32_SIZE), "the real prefix path may allocate only bounded read-ahead capacity" ); }
 
             let reservations = reader
                 .current_frame_retention
@@ -13453,29 +12699,12 @@ mod run {
                 .source
                 .leases
                 .len();
-            assert_eq!(
-                reservations, 1,
-                "the shared-only fixture must retain one aggregate owner"
-            );
-            assert!(
-                reservations <= SOURCE_RETENTION_MAX_LEASES,
-                "incremental 64 KiB reservations must coalesce by source owner"
-            );
-            assert_eq!(
-                reader
-                    .current_frame_retention
-                    .as_ref()
-                    .expect("complete synthetic frame retention")
-                    .retained_bytes(),
-                needed
-            );
+            assertion_rows! { assert_eq!( reservations, 1, "the shared-only fixture must retain one aggregate owner" ); }
+            assertion_rows! { assert!( reservations <= SOURCE_RETENTION_MAX_LEASES, "incremental 64 KiB reservations must coalesce by source owner" ); }
+            assertion_rows! { assert_eq!( reader .current_frame_retention .as_ref() .expect("complete synthetic frame retention") .retained_bytes(), needed ); }
             assert_eq!(reader.source_byte_budget.shared.retained_total(), needed);
             drop(reader.current_frame_retention.take());
-            assert_eq!(
-                reader.source_byte_budget.shared.retained_total(),
-                0,
-                "dropping a coalesced lease must release every accounted byte"
-            );
+            assertion_rows! { assert_eq!( reader.source_byte_budget.shared.retained_total(), 0, "dropping a coalesced lease must release every accounted byte" ); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -13584,21 +12813,10 @@ mod run {
                         .high(&peer_id)
                         .expect("duplicate session must share the peer source reserve"),
                 );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(10), replacement.read_message())
-                    .await
-                    .is_err(),
-                "a duplicate session must wait rather than multiply the peer reserve"
-            );
+            assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), replacement.read_message()) .await .is_err(), "a duplicate session must wait rather than multiply the peer reserve" ); }
 
             drop(first_retention);
-            assert!(
-                replacement
-                    .read_message()
-                    .await
-                    .expect("cancelled waiter must release its rank")
-                    .is_some()
-            );
+            assertion_rows! { assert!( replacement .read_message() .await .expect("cancelled waiter must release its rank") .is_some() ); }
             drop(shared_ordinary);
         }
 
@@ -13628,17 +12846,8 @@ mod run {
                 Message::Data(Blob(payload)) => assert_eq!(payload.len(), payload_len),
                 Message::Ping | Message::Pong => panic!("expected blob data message"),
             }
-            assert!(
-                reader.buffer.capacity()
-                    <= retained_message_buffer_cap(reader.max_frame_bytes)
-                        + MessageReader::<ChaCha20Poly1305, Message<Blob>>::U32_SIZE,
-                "read buffer retained oversized capacity"
-            );
-            assert!(
-                reader.decode_scratch.capacity()
-                    <= retained_message_buffer_cap(reader.max_frame_bytes),
-                "decode scratch retained oversized capacity"
-            );
+            assertion_rows! { assert!( reader.buffer.capacity() <= retained_message_buffer_cap(reader.max_frame_bytes) + MessageReader::<ChaCha20Poly1305, Message<Blob>>::U32_SIZE, "read buffer retained oversized capacity" ); }
+            assertion_rows! { assert!( reader.decode_scratch.capacity() <= retained_message_buffer_cap(reader.max_frame_bytes), "decode scratch retained oversized capacity" ); }
         }
 
         #[test]
@@ -13671,10 +12880,7 @@ mod run {
                     .expect("the exact u32 encrypted-frame limit is representable");
             assert_eq!(encrypted, crate::MAX_WIRE_ENCRYPTED_FRAME_BYTES);
             assert_eq!(wire_len, u32::MAX);
-            assert_eq!(
-                queued,
-                crate::MAX_WIRE_ENCRYPTED_FRAME_BYTES + core::mem::size_of::<u32>()
-            );
+            assertion_rows! { assert_eq!( queued, crate::MAX_WIRE_ENCRYPTED_FRAME_BYTES + core::mem::size_of::<u32>() ); }
 
             let err =
                 MessageSender::<ChaCha20Poly1305>::encrypted_frame_geometry(largest_plaintext + 1)
@@ -14824,6 +14030,12 @@ mod state {
 
         use super::*;
 
+        macro_rules! assertion_rows {
+            ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+                $($assertion!($($arguments)*);)+
+            };
+        }
+
         fn connecting_to(
             peer_addr: std::net::SocketAddr,
             tls_enabled: bool,
@@ -14875,10 +14087,7 @@ mod state {
                 io_error(std::io::ErrorKind::TimedOut, "quic timeout"),
             )
             .expect("first failure should be recorded");
-            assert!(matches!(
-                first_error,
-                Some(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut
-            ));
+            assertion_rows! { assert!(matches!( first_error, Some(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut )); }
 
             let mut second_slot = None;
             let err = Connecting::record_raced_dial_error(
@@ -14888,10 +14097,7 @@ mod state {
             )
             .expect_err("second failure should be returned");
             assert!(second_slot.is_none());
-            assert!(matches!(
-                err,
-                crate::Error::Io(err) if err.kind() == std::io::ErrorKind::ConnectionRefused
-            ));
+            assertion_rows! { assert!(matches!( err, crate::Error::Io(err) if err.kind() == std::io::ErrorKind::ConnectionRefused )); }
         }
 
         #[tokio::test(flavor = "current_thread")]
@@ -14902,12 +14108,7 @@ mod state {
             connecting.prefer_scion = true;
 
             let res = Connecting::connect_to(connecting).await;
-            assert!(matches!(
-                res,
-                Err(crate::Error::Io(e))
-                    if e.kind() != std::io::ErrorKind::InvalidInput
-                        && e.kind() != std::io::ErrorKind::NotFound
-            ));
+            assertion_rows! { assert!(matches!( res, Err(crate::Error::Io(e)) if e.kind() != std::io::ErrorKind::InvalidInput && e.kind() != std::io::ErrorKind::NotFound )); }
         }
 
         #[cfg(not(feature = "p2p_tls"))]
@@ -14917,10 +14118,7 @@ mod state {
             let connecting =
                 connecting_to(addr, /*tls_enabled=*/ true, /*fallback=*/ false);
             let res = Connecting::connect_to(connecting).await;
-            assert!(matches!(
-                res,
-                Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
-            ));
+            assertion_rows! { assert!(matches!( res, Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput )); }
         }
 
         #[cfg(feature = "p2p_tls")]
@@ -15605,6 +14803,12 @@ mod state {
 
     #[cfg(test)]
     mod tests {
+        macro_rules! assertion_rows {
+            ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+                $($assertion!($($arguments)*);)+
+            };
+        }
+
         // Keep handshake-state tests at their stable libtest paths outside this production file.
         include!("peer_state_tests.rs");
 

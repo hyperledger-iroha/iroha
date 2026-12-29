@@ -1,0 +1,55 @@
+{
+  "bootstrap": {
+    "artifact_id": null,
+    "build_command_sha256": null,
+    "builder_image_digest": null,
+    "compiler_tree_sha256": null,
+    "provenance_sha256": null,
+    "source_commit": null,
+    "source_sha256": null
+  },
+  "helper": {
+    "artifact_id": null,
+    "bytes": null,
+    "dt_needed": null,
+    "elf_machine": null,
+    "pt_interp": null,
+    "sha256": null,
+    "source_sha256": null,
+    "static": null,
+    "writable_executable_segments": null
+  },
+  "integration": {
+    "architecture": null,
+    "artifact_id": null,
+    "kernel_release": null,
+    "landlock_abi": null,
+    "passed": null,
+    "suite_sha256": null
+  },
+  "policy": {
+    "landlock_abi_maximum": null,
+    "landlock_abi_minimum": null,
+    "profiles": null,
+    "seccomp_bpf_sha256": null,
+    "source_sha256": null
+  },
+  "qualification": "pending",
+  "reason": "profile_evidence.kernel_write_isolation_unavailable",
+  "review": {
+    "artifact_id": null,
+    "reviewed_by": null,
+    "signer_fingerprint": null
+  },
+  "rootfs": {
+    "artifact_id": null,
+    "manifest_bytes": null,
+    "manifest_records": null,
+    "manifest_sha256": null,
+    "platform": null,
+    "readonly_provisioning": null,
+    "tree_sha256": null
+  },
+  "schema": "iroha.linux-isolation.qualification.v1",
+  "schema_version": 1
+}

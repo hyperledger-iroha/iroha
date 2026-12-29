@@ -12,22 +12,10 @@
         let after_peer = subscriber_unrouted_peer_gossip_count();
         let after_chunks = subscriber_unrouted_consensus_chunk_count();
 
-        assert!(
-            after >= before + 5,
-            "increment helper should increase subscriber unrouted count"
-        );
-        assert!(
-            after_safety >= before_safety + 1,
-            "unrouted safety traffic must have a distinct counter"
-        );
-        assert!(
-            after_peer >= before_peer + 3,
-            "trust-gossip should be grouped under peer gossip counters"
-        );
-        assert!(
-            after_chunks >= before_chunks + 1,
-            "consensus chunk drops should be tracked separately"
-        );
+        assertion_rows! { assert!( after >= before + 5, "increment helper should increase subscriber unrouted count" ); }
+        assertion_rows! { assert!( after_safety >= before_safety + 1, "unrouted safety traffic must have a distinct counter" ); }
+        assertion_rows! { assert!( after_peer >= before_peer + 3, "trust-gossip should be grouped under peer gossip counters" ); }
+        assertion_rows! { assert!( after_chunks >= before_chunks + 1, "consensus chunk drops should be tracked separately" ); }
     }
 
     #[test]

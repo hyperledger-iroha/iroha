@@ -1,193 +1,8 @@
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-#[tokio::test]
-async fn signed_query_proxy_does_not_resend_after_complete_rejection() {
-    let first_peer_id = PeerId::from(
-        checked_torii_test_ed25519_keypair(0x95, "derive retryable first proxy peer fixture key")
-            .public_key()
-            .clone(),
-    );
-    let second_peer_id = PeerId::from(
-        checked_torii_test_ed25519_keypair(0x96, "derive retryable second proxy peer fixture key")
-            .public_key()
-            .clone(),
-    );
-    let route = RoutingDecision::new(LaneId::new(3), DataSpaceId::new(3));
-    let request = ToriiProxyRequestV5 {
-        schema_version: TORII_PROXY_REQUEST_VERSION_V5,
-        request_id: Hash::new(b"signed-query-complete-rejection"),
-        hop_count: 1,
-        max_hops: 3,
-        visited_peer_ids: Vec::new(),
-        request: ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes: Vec::new(),
-            expected_route: ToriiRouteHintV1::from(route),
-            response_format: ToriiProxyResponseFormatV1::Norito,
-        },
-    };
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let attempts_ref = attempts.clone();
+torii_logical_case!(#[cfg(any(feature = "p2p_ws", feature = "connect"))] #[tokio::test] async torii_case_0211, "signed_query_proxy_does_not_resend_after_complete_rejection", "42e816194f7ee842733bdff303cc95270ed276cc0830a2319136970b490ee7b5", "50d154f6176ca43486470845d9007f4beb0b3f784784c4213ab9b8a93aa3cfb9", "38263500514bdf38146425d21361701214c7efee737a380cd48b603ae37c24e8", 3 => { let first_peer_id = PeerId::from( checked_torii_test_ed25519_keypair(0x95, "derive retryable first proxy peer fixture key") .public_key() .clone(), ); let second_peer_id = PeerId::from( checked_torii_test_ed25519_keypair(0x96, "derive retryable second proxy peer fixture key") .public_key() .clone(), ); let route = RoutingDecision::new(LaneId::new(3), DataSpaceId::new(3)); let request = ToriiProxyRequestV5 { schema_version: TORII_PROXY_REQUEST_VERSION_V5, request_id: Hash::new(b"signed-query-complete-rejection"), hop_count: 1, max_hops: 3, visited_peer_ids: Vec::new(), request: ToriiProxyRequestKindV4::SignedQueryRouteScan { query_bytes: Vec::new(), expected_route: ToriiRouteHintV1::from(route), response_format: ToriiProxyResponseFormatV1::Norito, }, }; let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)); let attempts_ref = attempts.clone(); let response = super::execute_torii_proxy_request_across_candidates( vec![ ToriiProxyCandidate::P2p(first_peer_id.clone()), ToriiProxyCandidate::P2p(second_peer_id.clone()), ], route, request, Duration::from_millis(20), move |candidate, _request| { let first_peer_id = first_peer_id.clone(); let attempts = attempts_ref.clone(); async move { attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst); let peer_id = candidate.peer_id().clone(); if peer_id == first_peer_id { tokio::time::sleep(Duration::from_millis(10)).await; return Ok(ToriiProxyHttpResponseV1 { status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(), headers: vec![iroha_core::torii_proxy::ToriiProxyHeaderV1 { name: "x-iroha-reject-code".to_owned(), value: b"route_unavailable".to_vec(), }], body: b"retry".to_vec(), }); } tokio::time::sleep(Duration::from_millis(30)).await; Ok(ToriiProxyHttpResponseV1 { status_code: StatusCode::OK.as_u16(), headers: Vec::new(), body: b"retry-then-ok".to_vec(), }) } }, |_request_id| async move {}, ) .await; assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1); assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); let body = response_bytes(response, "response body should be readable").await; assert_eq!(body.as_ref(), b"retry"); });
 
-    let response = super::execute_torii_proxy_request_across_candidates(
-        vec![
-            ToriiProxyCandidate::P2p(first_peer_id.clone()),
-            ToriiProxyCandidate::P2p(second_peer_id.clone()),
-        ],
-        route,
-        request,
-        Duration::from_millis(20),
-        move |candidate, _request| {
-            let first_peer_id = first_peer_id.clone();
-            let attempts = attempts_ref.clone();
-            async move {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let peer_id = candidate.peer_id().clone();
-                if peer_id == first_peer_id {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    return Ok(ToriiProxyHttpResponseV1 {
-                        status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                        headers: vec![iroha_core::torii_proxy::ToriiProxyHeaderV1 {
-                            name: "x-iroha-reject-code".to_owned(),
-                            value: b"route_unavailable".to_vec(),
-                        }],
-                        body: b"retry".to_vec(),
-                    });
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                Ok(ToriiProxyHttpResponseV1 {
-                    status_code: StatusCode::OK.as_u16(),
-                    headers: Vec::new(),
-                    body: b"retry-then-ok".to_vec(),
-                })
-            }
-        },
-        |_request_id| async move {},
-    )
-    .await;
+torii_logical_case!(#[cfg(any(feature = "p2p_ws", feature = "connect"))] #[tokio::test] async torii_case_0212, "execute_torii_proxy_request_across_candidates_returns_route_unavailable_without_candidates", "42e816194f7ee842733bdff303cc95270ed276cc0830a2319136970b490ee7b5", "e948783733bf12c5af240419db9742b4ebf5f56a72ad4aaa55434099c5a43c92", "f81fa3b0ae99247a7819bd43bd7534d922820fc4cff1a0e846cd59bae2ca343b", 3 => { let route = RoutingDecision::new(LaneId::new(4), DataSpaceId::new(5)); let request_id = Hash::new(b"torii-proxy-no-candidates"); let request = ToriiProxyRequestV5 { schema_version: TORII_PROXY_REQUEST_VERSION_V5, request_id: request_id.clone(), hop_count: 1, max_hops: 3, visited_peer_ids: Vec::new(), request: ToriiProxyRequestKindV4::SignedQueryRouteScan { query_bytes: Vec::new(), expected_route: ToriiRouteHintV1::from(route), response_format: ToriiProxyResponseFormatV1::Norito, }, }; let completed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new())); let completed_ref = completed.clone(); let response = super::execute_torii_proxy_request_across_candidates( Vec::new(), route, request, Duration::from_millis(20), |_candidate, _request| async move { Err::<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>( ToriiProxyAttemptError::before_dispatch( "execute should not be called without candidates", ), ) }, move |completed_request_id| { let completed = completed_ref.clone(); async move { completed .lock() .expect("completion tracker should lock") .push(completed_request_id); } }, ) .await; assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); assert_eq!( header_text(response.headers(), "x-iroha-reject-code"), Some("route_unavailable") ); assert_eq!( completed .lock() .expect("completion tracker should lock") .as_slice(), &[request_id] ); });
 
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body should be readable");
-    assert_eq!(body.as_ref(), b"retry");
-}
-
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-#[tokio::test]
-async fn execute_torii_proxy_request_across_candidates_returns_route_unavailable_without_candidates()
- {
-    let route = RoutingDecision::new(LaneId::new(4), DataSpaceId::new(5));
-    let request_id = Hash::new(b"torii-proxy-no-candidates");
-    let request = ToriiProxyRequestV5 {
-        schema_version: TORII_PROXY_REQUEST_VERSION_V5,
-        request_id: request_id.clone(),
-        hop_count: 1,
-        max_hops: 3,
-        visited_peer_ids: Vec::new(),
-        request: ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes: Vec::new(),
-            expected_route: ToriiRouteHintV1::from(route),
-            response_format: ToriiProxyResponseFormatV1::Norito,
-        },
-    };
-    let completed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let completed_ref = completed.clone();
-
-    let response = super::execute_torii_proxy_request_across_candidates(
-        Vec::new(),
-        route,
-        request,
-        Duration::from_millis(20),
-        |_candidate, _request| async move {
-            Err::<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>(
-                ToriiProxyAttemptError::before_dispatch(
-                    "execute should not be called without candidates",
-                ),
-            )
-        },
-        move |completed_request_id| {
-            let completed = completed_ref.clone();
-            async move {
-                completed
-                    .lock()
-                    .expect("completion tracker should lock")
-                    .push(completed_request_id);
-            }
-        },
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
-        Some("route_unavailable")
-    );
-    assert_eq!(
-        completed
-            .lock()
-            .expect("completion tracker should lock")
-            .as_slice(),
-        &[request_id]
-    );
-}
-
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-#[tokio::test]
-async fn execute_torii_proxy_request_across_candidates_returns_last_retryable_response() {
-    let peer_id = PeerId::from(
-        checked_torii_test_ed25519_keypair(0x97, "derive last retryable proxy peer fixture key")
-            .public_key()
-            .clone(),
-    );
-    let route = RoutingDecision::new(LaneId::new(6), DataSpaceId::new(7));
-    let request = ToriiProxyRequestV5 {
-        schema_version: TORII_PROXY_REQUEST_VERSION_V5,
-        request_id: Hash::new(b"torii-proxy-last-retryable"),
-        hop_count: 1,
-        max_hops: 3,
-        visited_peer_ids: Vec::new(),
-        request: ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes: Vec::new(),
-            expected_route: ToriiRouteHintV1::from(route),
-            response_format: ToriiProxyResponseFormatV1::Norito,
-        },
-    };
-
-    let response = super::execute_torii_proxy_request_across_candidates(
-        vec![ToriiProxyCandidate::P2p(peer_id)],
-        route,
-        request,
-        Duration::from_millis(20),
-        |_candidate, _request| async move {
-            Ok(ToriiProxyHttpResponseV1 {
-                status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                headers: vec![iroha_core::torii_proxy::ToriiProxyHeaderV1 {
-                    name: "x-iroha-reject-code".to_owned(),
-                    value: b"route_unavailable".to_vec(),
-                }],
-                body: b"retry-later".to_vec(),
-            })
-        },
-        |_request_id| async move {},
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-route-transport")
-            .and_then(|value| value.to_str().ok()),
-        Some("p2p_proxy")
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body should be readable");
-    assert_eq!(body.as_ref(), b"retry-later");
-}
+torii_logical_case!(#[cfg(any(feature = "p2p_ws", feature = "connect"))] #[tokio::test] async torii_case_0213, "execute_torii_proxy_request_across_candidates_returns_last_retryable_response", "42e816194f7ee842733bdff303cc95270ed276cc0830a2319136970b490ee7b5", "2790365131b959c6fe5d55d1215b6d7fb5fcf2284b04cf113f628008acf3294f", "798fbd78cddc80a986d8df6d03e75f9cc630b0acd496d8b8ce3ad29fcf551de5", 3 => { let peer_id = PeerId::from( checked_torii_test_ed25519_keypair(0x97, "derive last retryable proxy peer fixture key") .public_key() .clone(), ); let route = RoutingDecision::new(LaneId::new(6), DataSpaceId::new(7)); let request = ToriiProxyRequestV5 { schema_version: TORII_PROXY_REQUEST_VERSION_V5, request_id: Hash::new(b"torii-proxy-last-retryable"), hop_count: 1, max_hops: 3, visited_peer_ids: Vec::new(), request: ToriiProxyRequestKindV4::SignedQueryRouteScan { query_bytes: Vec::new(), expected_route: ToriiRouteHintV1::from(route), response_format: ToriiProxyResponseFormatV1::Norito, }, }; let response = super::execute_torii_proxy_request_across_candidates( vec![ToriiProxyCandidate::P2p(peer_id)], route, request, Duration::from_millis(20), |_candidate, _request| async move { Ok(ToriiProxyHttpResponseV1 { status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(), headers: vec![iroha_core::torii_proxy::ToriiProxyHeaderV1 { name: "x-iroha-reject-code".to_owned(), value: b"route_unavailable".to_vec(), }], body: b"retry-later".to_vec(), }) }, |_request_id| async move {}, ) .await; assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); assert_eq!( header_text(response.headers(), "x-iroha-route-transport"), Some("p2p_proxy") ); let body = response_bytes(response, "response body should be readable").await; assert_eq!(body.as_ref(), b"retry-later"); });
 
 #[cfg(any(feature = "p2p_ws", feature = "connect"))]
 #[tokio::test]
@@ -221,16 +36,11 @@ async fn queue_plan_outcome_unknown_survives_both_retryable_completion_orders() 
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN"),
             "ordinary retryable failures must never overwrite an indeterminate admission"
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read preserved outcome-unknown response");
+        let body = response_bytes(response, "read preserved outcome-unknown response").await;
         let envelope: ErrorEnvelope =
             norito::decode_from_bytes(&body).expect("decode outcome-unknown error envelope");
         assert_eq!(envelope.code(), "queue_plan_journal_outcome_unknown");
@@ -276,16 +86,11 @@ async fn queue_plan_outcome_unknown_dominates_nonretryable_failure_in_both_compl
         let response = strongest.expect("one reducer candidate must remain").2;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN"),
             "a definite failure from one authority cannot mask another dispatched authority"
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read strict proxy outcome-unknown response");
+        let body = response_bytes(response, "read strict proxy outcome-unknown response").await;
         let envelope: ErrorEnvelope =
             norito::decode_from_bytes(&body).expect("decode outcome-unknown envelope");
         assert_eq!(
@@ -324,10 +129,7 @@ async fn queue_plan_outcome_unknown_dominates_nonretryable_failure_in_both_compl
         assert_eq!(priority, 1);
         assert_eq!(candidate_index, 0);
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("candidate_zero"),
             "candidate index must break equal-priority ties independent of arrival order"
         );
@@ -379,15 +181,10 @@ async fn queue_plan_outcome_unknown_rejects_forged_reconciliation_hash() {
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
+        header_text(response.headers(), "x-iroha-reject-code"),
         Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN")
     );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read rebuilt outcome-unknown response");
+    let body = response_bytes(response, "read rebuilt outcome-unknown response").await;
     let envelope: ErrorEnvelope =
         norito::decode_from_bytes(&body).expect("decode rebuilt outcome-unknown envelope");
     assert_eq!(envelope.code(), "queue_plan_journal_outcome_unknown");
@@ -455,9 +252,7 @@ async fn queue_plan_synced_accepts_a_reforwarded_certificate_from_an_authoritati
         StatusCode::ACCEPTED,
         "a forwarding peer must not invalidate an exact receipt signed by another authoritative candidate"
     );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read reforwarded strict receipt");
+    let body = response_bytes(response, "read reforwarded strict receipt").await;
     let certificate: QueuePlanAdmissionCertificateV2 =
         norito::decode_from_bytes(&body).expect("decode reforwarded strict certificate");
     let attestation = certificate
@@ -541,26 +336,16 @@ async fn proxied_transaction_submission_preserves_public_accept_and_prefer_contr
             );
         }
         assert_eq!(
-            proxied
-                .headers()
-                .get("x-iroha-route-transport")
-                .and_then(|value| value.to_str().ok()),
+            header_text(proxied.headers(), "x-iroha-route-transport"),
             Some("p2p_proxy")
         );
         assert_eq!(
-            proxied
-                .headers()
-                .get("x-iroha-routed-by")
-                .and_then(|value| value.to_str().ok()),
+            header_text(proxied.headers(), "x-iroha-routed-by"),
             Some("proxy")
         );
 
-        let local_body = axum::body::to_bytes(local.into_body(), usize::MAX)
-            .await
-            .expect("read local public submission response");
-        let proxied_body = axum::body::to_bytes(proxied.into_body(), usize::MAX)
-            .await
-            .expect("read proxied public submission response");
+        let local_body = response_bytes(local, "read local public submission response").await;
+        let proxied_body = response_bytes(proxied, "read proxied public submission response").await;
         if minimal_response {
             assert!(local_body.is_empty());
             assert!(proxied_body.is_empty());
@@ -737,16 +522,11 @@ async fn queue_plan_synced_accepts_only_exact_durable_acceptance_evidence() {
             "{label} must be classified as indeterminate after dispatch"
         );
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN"),
             "{label} must fail with the stable outcome-unknown code"
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read indeterminate strict acceptance response");
+        let body = response_bytes(response, "read indeterminate strict acceptance response").await;
         let envelope: ErrorEnvelope =
             norito::decode_from_bytes(&body).expect("decode outcome-unknown response envelope");
         assert_eq!(
@@ -819,16 +599,11 @@ async fn queue_plan_synced_post_admission_or_malformed_500_is_indeterminate() {
             "{label}"
         );
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN"),
             "{label}"
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read post-admission outcome-unknown response");
+        let body = response_bytes(response, "read post-admission outcome-unknown response").await;
         let envelope: ErrorEnvelope =
             norito::decode_from_bytes(&body).expect("decode post-admission outcome envelope");
         assert_eq!(
@@ -898,22 +673,14 @@ async fn queue_plan_synced_post_dispatch_loss_is_exactly_indeterminate_for_each_
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-reject-code")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-reject-code"),
             Some("PRTRY:QUEUE_PLAN_JOURNAL_OUTCOME_UNKNOWN")
         );
         assert_eq!(
-            response
-                .headers()
-                .get("x-iroha-route-transport")
-                .and_then(|value| value.to_str().ok()),
+            header_text(response.headers(), "x-iroha-route-transport"),
             Some(expected_transport)
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read post-dispatch outcome-unknown response");
+        let body = response_bytes(response, "read post-dispatch outcome-unknown response").await;
         let envelope: ErrorEnvelope = norito::decode_from_bytes(&body)
             .expect("decode post-dispatch outcome-unknown envelope");
         assert_eq!(envelope.code(), "queue_plan_journal_outcome_unknown");
@@ -1148,15 +915,10 @@ async fn queue_plan_synced_before_dispatch_failure_remains_definitely_unavailabl
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
+        header_text(response.headers(), "x-iroha-reject-code"),
         Some("route_unavailable")
     );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read definite pre-dispatch failure");
+    let body = response_bytes(response, "read definite pre-dispatch failure").await;
     let envelope: ErrorEnvelope =
         norito::decode_from_bytes(&body).expect("decode route-unavailable envelope");
     assert_eq!(envelope.code(), "route_unavailable");
@@ -1168,70 +930,7 @@ async fn queue_plan_synced_before_dispatch_failure_remains_definitely_unavailabl
     );
 }
 
-#[cfg(any(feature = "p2p_ws", feature = "connect"))]
-#[tokio::test]
-async fn execute_torii_proxy_request_across_candidates_returns_route_unavailable_after_transport_errors()
- {
-    let peer_id = PeerId::from(
-        checked_torii_test_ed25519_keypair(0x98, "derive transport error proxy peer fixture key")
-            .public_key()
-            .clone(),
-    );
-    let route = RoutingDecision::new(LaneId::new(8), DataSpaceId::new(9));
-    let request_id = Hash::new(b"torii-proxy-all-transport-errors");
-    let request = ToriiProxyRequestV5 {
-        schema_version: TORII_PROXY_REQUEST_VERSION_V5,
-        request_id: request_id.clone(),
-        hop_count: 1,
-        max_hops: 3,
-        visited_peer_ids: Vec::new(),
-        request: ToriiProxyRequestKindV4::SignedQueryRouteScan {
-            query_bytes: Vec::new(),
-            expected_route: ToriiRouteHintV1::from(route),
-            response_format: ToriiProxyResponseFormatV1::Norito,
-        },
-    };
-    let completed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let completed_ref = completed.clone();
-
-    let response = super::execute_torii_proxy_request_across_candidates(
-        vec![ToriiProxyCandidate::P2p(peer_id)],
-        route,
-        request,
-        Duration::from_millis(20),
-        |_candidate, _request| async move {
-            Err::<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>(
-                ToriiProxyAttemptError::before_dispatch("transport unavailable"),
-            )
-        },
-        move |completed_request_id| {
-            let completed = completed_ref.clone();
-            async move {
-                completed
-                    .lock()
-                    .expect("completion tracker should lock")
-                    .push(completed_request_id);
-            }
-        },
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
-        Some("route_unavailable")
-    );
-    assert_eq!(
-        completed
-            .lock()
-            .expect("completion tracker should lock")
-            .as_slice(),
-        &[request_id]
-    );
-}
+torii_logical_case!(#[cfg(any(feature = "p2p_ws", feature = "connect"))] #[tokio::test] async torii_case_0214, "execute_torii_proxy_request_across_candidates_returns_route_unavailable_after_transport_errors", "42e816194f7ee842733bdff303cc95270ed276cc0830a2319136970b490ee7b5", "7e04ab0de91a2cda143e7816bceadcb0c5ab78fd8d5184cf2efd9add43256bb7", "f81fa3b0ae99247a7819bd43bd7534d922820fc4cff1a0e846cd59bae2ca343b", 3 => { let peer_id = PeerId::from( checked_torii_test_ed25519_keypair(0x98, "derive transport error proxy peer fixture key") .public_key() .clone(), ); let route = RoutingDecision::new(LaneId::new(8), DataSpaceId::new(9)); let request_id = Hash::new(b"torii-proxy-all-transport-errors"); let request = ToriiProxyRequestV5 { schema_version: TORII_PROXY_REQUEST_VERSION_V5, request_id: request_id.clone(), hop_count: 1, max_hops: 3, visited_peer_ids: Vec::new(), request: ToriiProxyRequestKindV4::SignedQueryRouteScan { query_bytes: Vec::new(), expected_route: ToriiRouteHintV1::from(route), response_format: ToriiProxyResponseFormatV1::Norito, }, }; let completed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new())); let completed_ref = completed.clone(); let response = super::execute_torii_proxy_request_across_candidates( vec![ToriiProxyCandidate::P2p(peer_id)], route, request, Duration::from_millis(20), |_candidate, _request| async move { Err::<ToriiProxyHttpResponseV1, ToriiProxyAttemptError>( ToriiProxyAttemptError::before_dispatch("transport unavailable"), ) }, move |completed_request_id| { let completed = completed_ref.clone(); async move { completed .lock() .expect("completion tracker should lock") .push(completed_request_id); } }, ) .await; assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); assert_eq!( header_text(response.headers(), "x-iroha-reject-code"), Some("route_unavailable") ); assert_eq!( completed .lock() .expect("completion tracker should lock") .as_slice(), &[request_id] ); });
 
 #[cfg(feature = "telemetry")]
 fn sample_privacy_event_dto() -> RecordSoranetPrivacyEventDto {
@@ -1265,590 +964,23 @@ fn sample_privacy_share_dto() -> RecordSoranetPrivacyShareDto {
     }
 }
 
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_rejects_when_disabled() {
-    let app = mk_app_state_for_tests();
-    let dto = sample_privacy_event_dto();
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0215, "privacy_ingest_rejects_when_disabled", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "4d6cb43541c6c8e6fc53640bfdc193f33dd3485a1f655112b091a2a5e24b43c6", "3944c0f6b1ca6ebfadf262e1ad5a5d78ada362e22a053b206d32e56ecc9e6357", 2 => { let app = mk_app_state_for_tests(); let dto = sample_privacy_event_dto(); let response = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), HeaderMap::new(), axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))), NoritoJson(dto), ) .await .expect("handler executes"); assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE); let metrics = app.telemetry.metrics().await; let disabled = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["event", "disabled"]) .unwrap() .get(); assert!(disabled >= 1, "disabled counter should increment"); });
 
-    let response = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        HeaderMap::new(),
-        axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))),
-        NoritoJson(dto),
-    )
-    .await
-    .expect("handler executes");
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0216, "privacy_ingest_denies_without_allowlist", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "000cd052c105dc41b4d8e1af67cc2046682c68a588a39ba31108e9c78c2d64e3", "005596570e76bfe38445f836f5d6fbeaba2fe165142c190147990348f98c87b9", 2 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = true; app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()]; app_mut.soranet_privacy_tokens = Arc::new(vec!["secret-token".to_string()].into_iter().collect()); app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new()); } let mut headers = HeaderMap::new(); headers.insert( super::SORANET_PRIVACY_TOKEN_HEADER, HeaderValue::from_static("secret-token"), ); let response = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), headers, axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(sample_privacy_event_dto()), ) .await .expect("handler executes"); assert_eq!(response.status(), StatusCode::FORBIDDEN); let metrics = app.telemetry.metrics().await; let blocked = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["event", "namespace_blocked"]) .unwrap() .get(); assert!(blocked >= 1, "namespace block counter should increment"); });
 
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let metrics = app.telemetry.metrics().await;
-    let disabled = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["event", "disabled"])
-        .unwrap()
-        .get();
-    assert!(disabled >= 1, "disabled counter should increment");
-}
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0217, "privacy_ingest_enforces_token_namespace_and_rate", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "2d4d22e13a19f82c3b5802ae95ab55d3707cc16c4aa5713142d782c5de237c3f", "91d07586d1267e7cec3aec18d2bb4a89541486a091088071261977a7ac1d5b9e", 5 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = true; app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()]; app_mut.soranet_privacy_ingest.allow_cidrs = vec!["127.0.0.1/32".to_string(), "::1/128".to_string()]; app_mut.soranet_privacy_ingest.rate_per_sec = Some(std::num::NonZeroU32::new(1).expect("nonzero")); app_mut.soranet_privacy_ingest.burst = Some(std::num::NonZeroU32::new(1).expect("nonzero")); app_mut.soranet_privacy_tokens = Arc::new(vec!["secret-token".to_string()].into_iter().collect()); app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs( &app_mut.soranet_privacy_ingest.allow_cidrs, )); app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new( app_mut .soranet_privacy_ingest .rate_per_sec .map(std::num::NonZeroU32::get), app_mut .soranet_privacy_ingest .burst .map(std::num::NonZeroU32::get), ); } let dto = sample_privacy_event_dto(); let resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), HeaderMap::new(), axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(dto.clone()), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::UNAUTHORIZED); let metrics = app.telemetry.metrics().await; let missing = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["event", "missing_token"]) .unwrap() .get(); assert!(missing >= 1); let mut headers = HeaderMap::new(); headers.insert( super::SORANET_PRIVACY_TOKEN_HEADER, HeaderValue::from_static("secret-token"), ); let resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), headers.clone(), axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))), NoritoJson(dto.clone()), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::FORBIDDEN); let ok_resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), headers.clone(), axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(dto.clone()), ) .await .expect("handler executes"); assert_eq!(ok_resp.status(), StatusCode::ACCEPTED); let limited_resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), headers, axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(dto), ) .await .expect("handler executes"); assert_eq!(limited_resp.status(), StatusCode::TOO_MANY_REQUESTS); });
 
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_denies_without_allowlist() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = true;
-        app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()];
-        app_mut.soranet_privacy_tokens =
-            Arc::new(vec!["secret-token".to_string()].into_iter().collect());
-        app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new());
-    }
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0218, "privacy_ingest_denies_without_namespace_allowlist", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "1e40c4693b159eb3cba8acf43b36b62b3bfedbfc4dcedfde28659bd9b142c898", "0e04dc558b083ff5cc31cc6d1085ff0520186dd44e2d6ab774021b9bf496152a", 2 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = false; app_mut.soranet_privacy_ingest.allow_cidrs.clear(); app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new()); } let dto = sample_privacy_event_dto(); let resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), HeaderMap::new(), axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(dto), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::FORBIDDEN); let metrics = app.telemetry.metrics().await; let blocked = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["event", "namespace_blocked"]) .unwrap() .get(); assert!( blocked >= 1, "namespace rejection counter should increment for missing allow-list" ); });
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        super::SORANET_PRIVACY_TOKEN_HEADER,
-        HeaderValue::from_static("secret-token"),
-    );
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0219, "privacy_ingest_authenticates_before_body_decode", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "1f22ecf221b7adebee4510b1efd7144628f8064f5fb65f78c0fc924cd550bc3d", "be976c4414c695dccf02a90d57320619ed702078ff19ca6e003d44980d2a3403", 1 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = true; app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()]; app_mut.soranet_privacy_ingest.allow_cidrs = vec!["127.0.0.1/32".to_owned()]; app_mut.soranet_privacy_tokens = Arc::new(vec!["secret-token".to_owned()].into_iter().collect()); app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs( &app_mut.soranet_privacy_ingest.allow_cidrs, )); } let descriptor = route_catalog::telemetry::SORANET_PRIVACY_EVENT; let routes = [descriptor]; let mut builder = RouterBuilder::new( app.clone(), RouteCatalog::new(&routes), compiled_route_features(), ) .expect("privacy route catalog is valid"); builder.route( &descriptor, catalog_post(super::handler_post_soranet_privacy_event) .layer(DefaultBodyLimit::max( super::SORANET_PRIVACY_INGEST_MAX_BODY_BYTES, )) .authenticated_soranet_privacy_collector(app, "event"), ); let (router, _) = builder.finish().expect("privacy route mounts exactly once"); let mut request = Request::builder() .method(HttpMethod::POST) .uri(descriptor.path()) .header("content-type", "application/json") .body(Body::from("{")) .expect("malformed request"); request .extensions_mut() .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(( [127, 0, 0, 1], 0, )))); let response = router .oneshot(request) .await .expect("privacy route response"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED); });
 
-    let response = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        headers,
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(sample_privacy_event_dto()),
-    )
-    .await
-    .expect("handler executes");
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0220, "privacy_ingest_blocks_without_allowlist", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "6e3a462d8dd849177717781e7adcc2a535f1b64f7e8d075467b9e095f4cb2dce", "45e8232873bc76140c2bdfa86f366c08126eee1cfe46e2e05a20ebff2d712958", 2 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = true; app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()]; app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new()); app_mut.soranet_privacy_tokens = Arc::new(vec!["secret-token".to_string()].into_iter().collect()); app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new(None, None); } let mut headers = HeaderMap::new(); headers.insert( super::SORANET_PRIVACY_TOKEN_HEADER, HeaderValue::from_static("secret-token"), ); let resp = super::test_handler_post_soranet_privacy_event_with_ingress( State(app.clone()), headers, axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(sample_privacy_event_dto()), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::FORBIDDEN); let metrics = app.telemetry.metrics().await; let namespace_blocked = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["event", "namespace_blocked"]) .unwrap() .get(); assert!( namespace_blocked >= 1, "namespace reject counter must increment" ); });
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let metrics = app.telemetry.metrics().await;
-    let blocked = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["event", "namespace_blocked"])
-        .unwrap()
-        .get();
-    assert!(blocked >= 1, "namespace block counter should increment");
-}
+torii_logical_case!(#[tokio::test] #[cfg(feature = "telemetry")] async torii_case_0221, "privacy_share_ingest_enforces_policy", "87a3ca69a1b6699c1ad80032e82d2389a002699247ba4cc190888ee593061c44", "4d56859860d3ea4da2079c8b050eb5186cab94235c849872d920c861fbece16f", "6376df8f43f526a9fa1ed18270eb83fa5bb18d581d2d0f5f3c97d46839b6109f", 6 => { let mut app = mk_app_state_for_tests(); { let app_mut = std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration"); app_mut.soranet_privacy_ingest.enabled = true; app_mut.soranet_privacy_ingest.require_token = true; app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()]; app_mut.soranet_privacy_ingest.allow_cidrs = vec!["127.0.0.1/32".to_string(), "::1/128".to_string()]; app_mut.soranet_privacy_ingest.rate_per_sec = Some(std::num::NonZeroU32::new(1).expect("nonzero")); app_mut.soranet_privacy_ingest.burst = Some(std::num::NonZeroU32::new(1).expect("nonzero")); app_mut.soranet_privacy_tokens = Arc::new(vec!["secret-token".to_string()].into_iter().collect()); app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs( &app_mut.soranet_privacy_ingest.allow_cidrs, )); app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new( app_mut .soranet_privacy_ingest .rate_per_sec .map(std::num::NonZeroU32::get), app_mut .soranet_privacy_ingest .burst .map(std::num::NonZeroU32::get), ); } let share_dto = sample_privacy_share_dto(); let resp = super::test_handler_post_soranet_privacy_share_with_ingress( State(app.clone()), HeaderMap::new(), axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(share_dto.clone()), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::UNAUTHORIZED); let mut headers = HeaderMap::new(); headers.insert( super::SORANET_PRIVACY_TOKEN_HEADER, HeaderValue::from_static("secret-token"), ); let resp = super::test_handler_post_soranet_privacy_share_with_ingress( State(app.clone()), headers.clone(), axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))), NoritoJson(share_dto.clone()), ) .await .expect("handler executes"); assert_eq!(resp.status(), StatusCode::FORBIDDEN); let ok = super::test_handler_post_soranet_privacy_share_with_ingress( State(app.clone()), headers.clone(), axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(share_dto.clone()), ) .await .expect("handler executes"); assert_eq!(ok.status(), StatusCode::ACCEPTED); let limited = super::test_handler_post_soranet_privacy_share_with_ingress( State(app.clone()), headers, axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))), NoritoJson(share_dto), ) .await .expect("handler executes"); assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS); let metrics = app.telemetry.metrics().await; let missing = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["share", "missing_token"]) .unwrap() .get(); assert!(missing >= 1); let namespace = metrics .soranet_privacy_ingest_reject_total .get_metric_with_label_values(&["share", "namespace_blocked"]) .unwrap() .get(); assert!(namespace >= 1); });
 
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_enforces_token_namespace_and_rate() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = true;
-        app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()];
-        app_mut.soranet_privacy_ingest.allow_cidrs =
-            vec!["127.0.0.1/32".to_string(), "::1/128".to_string()];
-        app_mut.soranet_privacy_ingest.rate_per_sec =
-            Some(std::num::NonZeroU32::new(1).expect("nonzero"));
-        app_mut.soranet_privacy_ingest.burst = Some(std::num::NonZeroU32::new(1).expect("nonzero"));
-        app_mut.soranet_privacy_tokens =
-            Arc::new(vec!["secret-token".to_string()].into_iter().collect());
-        app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs(
-            &app_mut.soranet_privacy_ingest.allow_cidrs,
-        ));
-        app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new(
-            app_mut
-                .soranet_privacy_ingest
-                .rate_per_sec
-                .map(std::num::NonZeroU32::get),
-            app_mut
-                .soranet_privacy_ingest
-                .burst
-                .map(std::num::NonZeroU32::get),
-        );
-    }
+torii_logical_case!(#[tokio::test] async torii_case_0222, "runtime_metrics_and_node_capabilities_ok", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "e29d13e358bc582f8b49b28e8829e377a0c86e0abdf205c971b575a24689313a", "d3c46a4408c216488ad07a7b8b085a7b5849b953ee2b2418be114022f7ee61fc", 32 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let metrics_resp = super::handler_runtime_metrics( State(app.clone()), headers.clone(), crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!(metrics_resp.status(), axum::http::StatusCode::OK); let metrics_bytes = response_bytes(metrics_resp, "body").await; let metrics: crate::runtime::RuntimeMetricsResponse = norito::json::from_slice(&metrics_bytes).expect("decode json"); assert_eq!(metrics.abi_version, 1); let caps_resp = super::handler_node_capabilities( State(app.clone()), headers, crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!(caps_resp.status(), axum::http::StatusCode::OK); let caps_bytes = response_bytes(caps_resp, "body").await; let caps: crate::runtime::NodeCapabilitiesResponse = norito::json::from_slice(&caps_bytes).expect("decode json"); assert_eq!(caps.abi_version, 1); assert_eq!( caps.data_model_version, iroha_data_model::DATA_MODEL_VERSION ); assert_eq!(caps.signed_transaction_schema_hash_hex.len(), 32); assert_eq!( caps.signed_transaction_schema_hash_hex, hex::encode(<iroha_data_model::transaction::SignedTransaction as norito::core::NoritoSerialize>::schema_hash()) ); assert!(caps.crypto.sm.acceleration.scalar); assert!(caps.query.aggregate.v1); assert!(caps.query.aggregate.exact_results); assert_eq!( caps.query.aggregate.supported_resources, if cfg!(feature = "app_api") { crate::generic_query::aggregate_supported_resources() .iter() .map(|resource| (*resource).to_owned()) .collect::<Vec<_>>() } else { Vec::new() } ); assert!(caps.query.indexed_snapshot_marker); assert!( caps.query .row_enrichment_fields .contains(&"primary_alias_domain".to_string()) ); assert!(caps.query.projection.checkpoint_contract_v1); assert!(!caps.query.projection.da_v1_enabled); assert_eq!( caps.query.projection.checkpoint_plan_v1, cfg!(feature = "app_api") ); assert_eq!( caps.query.projection.checkpoint_publish_v1, cfg!(feature = "app_api") ); assert_eq!( caps.query.projection.shard_catalog_v1, cfg!(feature = "app_api") ); assert_eq!( caps.query.projection.archive_export_v1, cfg!(feature = "app_api") ); assert_eq!(caps.query.projection.archive_version, 1); assert_eq!(caps.query.projection.blob_class_custom_id, 1001); assert_eq!( caps.query.projection.codec, "application/x-iroha-query-shard+norito+zstd" ); assert_eq!( caps.query.projection.rowset_codec, "application/x-iroha-query-shard-rowset+norito" ); assert_eq!(caps.query.projection.compression, "zstd"); assert_eq!(caps.query.projection.default_partition_count, 4096); assert!( caps.query .projection .metadata_keys .contains(&"query_projection.locator".to_string()) ); if cfg!(feature = "app_api") { assert_eq!( caps.query.projection.export_supported_resources, crate::generic_query::projection_export_supported_resources() .iter() .map(|resource| (*resource).to_owned()) .collect::<Vec<_>>() ); } else { assert!(caps.query.projection.export_supported_resources.is_empty()); } assert!( caps.query .projection .latest_checkpoint_indexed_height .is_none() ); assert!( caps.query .projection .latest_checkpoint_block_hash_hex .is_none() ); assert!( !caps.crypto.sm.allowed_signing.is_empty(), "allowed_signing must advertise at least one algorithm" ); let checkpoint_absent = super::handler_node_query_projection_checkpoint( State(app), HeaderMap::new(), crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!( checkpoint_absent.status(), axum::http::StatusCode::NOT_FOUND ); });
 
-    let dto = sample_privacy_event_dto();
-    // Missing token
-    let resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        HeaderMap::new(),
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let metrics = app.telemetry.metrics().await;
-    let missing = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["event", "missing_token"])
-        .unwrap()
-        .get();
-    assert!(missing >= 1);
-
-    // Wrong namespace
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        super::SORANET_PRIVACY_TOKEN_HEADER,
-        HeaderValue::from_static("secret-token"),
-    );
-    let resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        headers.clone(),
-        axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))),
-        NoritoJson(dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    // Happy path
-    let ok_resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        headers.clone(),
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
-
-    // Rate limit on second immediate call
-    let limited_resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        headers,
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(dto),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(limited_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_denies_without_namespace_allowlist() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = false;
-        app_mut.soranet_privacy_ingest.allow_cidrs.clear();
-        app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new());
-    }
-
-    let dto = sample_privacy_event_dto();
-    let resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        HeaderMap::new(),
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(dto),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    let metrics = app.telemetry.metrics().await;
-    let blocked = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["event", "namespace_blocked"])
-        .unwrap()
-        .get();
-    assert!(
-        blocked >= 1,
-        "namespace rejection counter should increment for missing allow-list"
-    );
-}
-
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_authenticates_before_body_decode() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = true;
-        app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()];
-        app_mut.soranet_privacy_ingest.allow_cidrs = vec!["127.0.0.1/32".to_owned()];
-        app_mut.soranet_privacy_tokens =
-            Arc::new(vec!["secret-token".to_owned()].into_iter().collect());
-        app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs(
-            &app_mut.soranet_privacy_ingest.allow_cidrs,
-        ));
-    }
-
-    let descriptor = route_catalog::telemetry::SORANET_PRIVACY_EVENT;
-    let routes = [descriptor];
-    let mut builder = RouterBuilder::new(
-        app.clone(),
-        RouteCatalog::new(&routes),
-        compiled_route_features(),
-    )
-    .expect("privacy route catalog is valid");
-    builder.route(
-        &descriptor,
-        catalog_post(super::handler_post_soranet_privacy_event)
-            .layer(DefaultBodyLimit::max(
-                super::SORANET_PRIVACY_INGEST_MAX_BODY_BYTES,
-            ))
-            .authenticated_soranet_privacy_collector(app, "event"),
-    );
-    let (router, _) = builder.finish().expect("privacy route mounts exactly once");
-
-    let mut request = Request::builder()
-        .method(HttpMethod::POST)
-        .uri(descriptor.path())
-        .header("content-type", "application/json")
-        .body(Body::from("{"))
-        .expect("malformed request");
-    request
-        .extensions_mut()
-        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            [127, 0, 0, 1],
-            0,
-        ))));
-    let response = router
-        .oneshot(request)
-        .await
-        .expect("privacy route response");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_ingest_blocks_without_allowlist() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = true;
-        app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()];
-        app_mut.soranet_privacy_allow_nets = Arc::new(Vec::new());
-        app_mut.soranet_privacy_tokens =
-            Arc::new(vec!["secret-token".to_string()].into_iter().collect());
-        app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new(None, None);
-    }
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        super::SORANET_PRIVACY_TOKEN_HEADER,
-        HeaderValue::from_static("secret-token"),
-    );
-    let resp = super::test_handler_post_soranet_privacy_event_with_ingress(
-        State(app.clone()),
-        headers,
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(sample_privacy_event_dto()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    let metrics = app.telemetry.metrics().await;
-    let namespace_blocked = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["event", "namespace_blocked"])
-        .unwrap()
-        .get();
-    assert!(
-        namespace_blocked >= 1,
-        "namespace reject counter must increment"
-    );
-}
-
-#[tokio::test]
-#[cfg(feature = "telemetry")]
-async fn privacy_share_ingest_enforces_policy() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut =
-            std::sync::Arc::get_mut(&mut app).expect("unique Arc for privacy configuration");
-        app_mut.soranet_privacy_ingest.enabled = true;
-        app_mut.soranet_privacy_ingest.require_token = true;
-        app_mut.soranet_privacy_ingest.tokens = vec!["secret-token".into()];
-        app_mut.soranet_privacy_ingest.allow_cidrs =
-            vec!["127.0.0.1/32".to_string(), "::1/128".to_string()];
-        app_mut.soranet_privacy_ingest.rate_per_sec =
-            Some(std::num::NonZeroU32::new(1).expect("nonzero"));
-        app_mut.soranet_privacy_ingest.burst = Some(std::num::NonZeroU32::new(1).expect("nonzero"));
-        app_mut.soranet_privacy_tokens =
-            Arc::new(vec!["secret-token".to_string()].into_iter().collect());
-        app_mut.soranet_privacy_allow_nets = Arc::new(crate::limits::parse_cidrs(
-            &app_mut.soranet_privacy_ingest.allow_cidrs,
-        ));
-        app_mut.soranet_privacy_rate_limiter = crate::limits::RateLimiter::new(
-            app_mut
-                .soranet_privacy_ingest
-                .rate_per_sec
-                .map(std::num::NonZeroU32::get),
-            app_mut
-                .soranet_privacy_ingest
-                .burst
-                .map(std::num::NonZeroU32::get),
-        );
-    }
-
-    let share_dto = sample_privacy_share_dto();
-
-    // Missing token -> 401
-    let resp = super::test_handler_post_soranet_privacy_share_with_ingress(
-        State(app.clone()),
-        HeaderMap::new(),
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(share_dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-
-    // Wrong namespace -> 403
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        super::SORANET_PRIVACY_TOKEN_HEADER,
-        HeaderValue::from_static("secret-token"),
-    );
-    let resp = super::test_handler_post_soranet_privacy_share_with_ingress(
-        State(app.clone()),
-        headers.clone(),
-        axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 0))),
-        NoritoJson(share_dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
-    // Happy path -> 202
-    let ok = super::test_handler_post_soranet_privacy_share_with_ingress(
-        State(app.clone()),
-        headers.clone(),
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(share_dto.clone()),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(ok.status(), StatusCode::ACCEPTED);
-
-    // Rate limit -> 429
-    let limited = super::test_handler_post_soranet_privacy_share_with_ingress(
-        State(app.clone()),
-        headers,
-        axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))),
-        NoritoJson(share_dto),
-    )
-    .await
-    .expect("handler executes");
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    let metrics = app.telemetry.metrics().await;
-    let missing = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["share", "missing_token"])
-        .unwrap()
-        .get();
-    assert!(missing >= 1);
-    let namespace = metrics
-        .soranet_privacy_ingest_reject_total
-        .get_metric_with_label_values(&["share", "namespace_blocked"])
-        .unwrap()
-        .get();
-    assert!(namespace >= 1);
-}
-
-#[tokio::test]
-async fn runtime_metrics_and_node_capabilities_ok() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-
-    let metrics_resp = super::handler_runtime_metrics(
-        State(app.clone()),
-        headers.clone(),
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(metrics_resp.status(), axum::http::StatusCode::OK);
-    let metrics_bytes = axum::body::to_bytes(metrics_resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let metrics: crate::runtime::RuntimeMetricsResponse =
-        norito::json::from_slice(&metrics_bytes).expect("decode json");
-    assert_eq!(metrics.abi_version, 1);
-
-    let caps_resp = super::handler_node_capabilities(
-        State(app.clone()),
-        headers,
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(caps_resp.status(), axum::http::StatusCode::OK);
-    let caps_bytes = axum::body::to_bytes(caps_resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let caps: crate::runtime::NodeCapabilitiesResponse =
-        norito::json::from_slice(&caps_bytes).expect("decode json");
-    assert_eq!(caps.abi_version, 1);
-    assert_eq!(
-        caps.data_model_version,
-        iroha_data_model::DATA_MODEL_VERSION
-    );
-    assert_eq!(caps.signed_transaction_schema_hash_hex.len(), 32);
-    assert_eq!(
-            caps.signed_transaction_schema_hash_hex,
-            hex::encode(<iroha_data_model::transaction::SignedTransaction as norito::core::NoritoSerialize>::schema_hash())
-        );
-    assert!(caps.crypto.sm.acceleration.scalar);
-    assert!(caps.query.aggregate.v1);
-    assert!(caps.query.aggregate.exact_results);
-    assert_eq!(
-        caps.query.aggregate.supported_resources,
-        if cfg!(feature = "app_api") {
-            crate::generic_query::aggregate_supported_resources()
-                .iter()
-                .map(|resource| (*resource).to_owned())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        }
-    );
-    assert!(caps.query.indexed_snapshot_marker);
-    assert!(
-        caps.query
-            .row_enrichment_fields
-            .contains(&"primary_alias_domain".to_string())
-    );
-    assert!(caps.query.projection.checkpoint_contract_v1);
-    assert!(!caps.query.projection.da_v1_enabled);
-    assert_eq!(
-        caps.query.projection.checkpoint_plan_v1,
-        cfg!(feature = "app_api")
-    );
-    assert_eq!(
-        caps.query.projection.checkpoint_publish_v1,
-        cfg!(feature = "app_api")
-    );
-    assert_eq!(
-        caps.query.projection.shard_catalog_v1,
-        cfg!(feature = "app_api")
-    );
-    assert_eq!(
-        caps.query.projection.archive_export_v1,
-        cfg!(feature = "app_api")
-    );
-    assert_eq!(caps.query.projection.archive_version, 1);
-    assert_eq!(caps.query.projection.blob_class_custom_id, 1001);
-    assert_eq!(
-        caps.query.projection.codec,
-        "application/x-iroha-query-shard+norito+zstd"
-    );
-    assert_eq!(
-        caps.query.projection.rowset_codec,
-        "application/x-iroha-query-shard-rowset+norito"
-    );
-    assert_eq!(caps.query.projection.compression, "zstd");
-    assert_eq!(caps.query.projection.default_partition_count, 4096);
-    assert!(
-        caps.query
-            .projection
-            .metadata_keys
-            .contains(&"query_projection.locator".to_string())
-    );
-    if cfg!(feature = "app_api") {
-        assert_eq!(
-            caps.query.projection.export_supported_resources,
-            crate::generic_query::projection_export_supported_resources()
-                .iter()
-                .map(|resource| (*resource).to_owned())
-                .collect::<Vec<_>>()
-        );
-    } else {
-        assert!(caps.query.projection.export_supported_resources.is_empty());
-    }
-    assert!(
-        caps.query
-            .projection
-            .latest_checkpoint_indexed_height
-            .is_none()
-    );
-    assert!(
-        caps.query
-            .projection
-            .latest_checkpoint_block_hash_hex
-            .is_none()
-    );
-    assert!(
-        !caps.crypto.sm.allowed_signing.is_empty(),
-        "allowed_signing must advertise at least one algorithm"
-    );
-
-    let checkpoint_absent = super::handler_node_query_projection_checkpoint(
-        State(app),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(
-        checkpoint_absent.status(),
-        axum::http::StatusCode::NOT_FOUND
-    );
-}
-
-#[tokio::test]
-async fn node_query_projection_checkpoint_handler_returns_persisted_payload() {
-    let app = mk_app_state_for_tests();
-    let expected_hash =
-        iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
-            iroha_crypto::Hash::new([0x6A; iroha_crypto::Hash::LENGTH]),
-        );
-    app.state.persist_query_projection_checkpoint(Some(
-            iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint::from_index_status(
-                iroha_core::query::index_status::QueryIndexStatus {
-                    indexed_height: 55,
-                    indexed_block_hash: Some(expected_hash),
-                },
-                1_714_000_555,
-                vec![iroha_core::query::projection_checkpoint::QueryProjectionCheckpointShard {
-                    resource:
-                        iroha_core::query::projection_checkpoint::QueryProjectionResourceKind::Accounts,
-                    partition_id: 3,
-                    asset_definition_id: None,
-                    manifest_digest: iroha_data_model::da::types::BlobDigest::new([0x11; 32]),
-                    storage_ticket: iroha_data_model::da::types::StorageTicketId::new([0x22; 32]),
-                    blob_hash: iroha_data_model::da::types::BlobDigest::new([0x33; 32]),
-                }],
-            ),
-        ));
-
-    let response = super::handler_node_query_projection_checkpoint(
-        State(app),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response.headers().get(axum::http::header::CONTENT_TYPE),
-        Some(&axum::http::HeaderValue::from_static(
-            crate::utils::NORITO_MIME_TYPE,
-        ))
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let checkpoint: crate::runtime::NodeProjectionCheckpointResponse =
-        norito::decode_from_bytes(&body).expect("decode default Norito response");
-    assert_eq!(checkpoint.indexed_height, 55);
-    assert_eq!(
-        checkpoint.indexed_block_hash_hex,
-        Some(hex::encode(expected_hash.as_ref()))
-    );
-    assert_eq!(checkpoint.shards.len(), 1);
-    assert_eq!(checkpoint.shards[0].resource, "accounts");
-}
+torii_logical_case!(#[tokio::test] async torii_case_0223, "node_query_projection_checkpoint_handler_returns_persisted_payload", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "ee4672de334a26079f5f7af06db48e0b83a9a540fd0bd2189e72553bfe98e817", "ead8fc330de85650707be8b0d93de16491ddc21f9d0f15622b810f46273d97f0", 6 => { let app = mk_app_state_for_tests(); let expected_hash = iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked( iroha_crypto::Hash::new([0x6A; iroha_crypto::Hash::LENGTH]), ); app.state.persist_query_projection_checkpoint(Some( iroha_core::query::projection_checkpoint::QueryProjectionCheckpoint::from_index_status( iroha_core::query::index_status::QueryIndexStatus { indexed_height: 55, indexed_block_hash: Some(expected_hash), }, 1_714_000_555, vec![iroha_core::query::projection_checkpoint::QueryProjectionCheckpointShard { resource: iroha_core::query::projection_checkpoint::QueryProjectionResourceKind::Accounts, partition_id: 3, asset_definition_id: None, manifest_digest: iroha_data_model::da::types::BlobDigest::new([0x11; 32]), storage_ticket: iroha_data_model::da::types::StorageTicketId::new([0x22; 32]), blob_hash: iroha_data_model::da::types::BlobDigest::new([0x33; 32]), }], ), )); let response = super::handler_node_query_projection_checkpoint( State(app), HeaderMap::new(), crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response.headers().get(axum::http::header::CONTENT_TYPE), Some(&axum::http::HeaderValue::from_static( crate::utils::NORITO_MIME_TYPE, )) ); let body = response_bytes(response, "body").await; let checkpoint: crate::runtime::NodeProjectionCheckpointResponse = norito::decode_from_bytes(&body).expect("decode default Norito response"); assert_eq!(checkpoint.indexed_height, 55); assert_eq!( checkpoint.indexed_block_hash_hex, Some(hex::encode(expected_hash.as_ref())) ); assert_eq!(checkpoint.shards.len(), 1); assert_eq!(checkpoint.shards[0].resource, "accounts"); });
 
 #[cfg(feature = "app_api")]
 async fn projection_checkpoint_request_for_app(
@@ -1975,395 +1107,19 @@ async fn projection_checkpoint_request_for_app_with_real_manifests(
     }
 }
 
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn node_query_projection_checkpoint_plan_handler_returns_preview_payload() {
-    use iroha_data_model::Registrable;
-    use iroha_data_model::prelude::{Account, Domain, DomainId};
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0224, "node_query_projection_checkpoint_plan_handler_returns_preview_payload", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "1d49e238d22f4383990bc0bf0fa06d495a7a5a7f027c67d2c78c0359b8d609ed", "0f0054966e8346b6e5b1374ced33e5bce0d04b9ae6b63f4634bf8865e85c908e", 5 => { use iroha_data_model::Registrable; use iroha_data_model::prelude::{Account, Domain, DomainId}; let authority = checked_torii_test_ed25519_keypair(0x99, "derive projection plan authority fixture key"); let alice = checked_torii_test_ed25519_keypair(0x9a, "derive projection plan alice fixture key"); let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone()); let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone()); let domain_id = DomainId::try_new("projection-plan-handler", "universal").expect("domain"); let world = iroha_core::state::World::with( [Domain::new(domain_id).build(&authority_id)], [ Account::new(authority_id.clone()).build(&authority_id), Account::new(alice_id.clone()).build(&authority_id), ], [], ); let app = mk_app_state_for_tests_with_world(world); let request = projection_checkpoint_request_for_app(&app, 1_714_002_111, 1_714_002_000, 0x21, 0x31).await; let response = super::handler_node_query_projection_checkpoint_plan( State(app.clone()), HeaderMap::new(), crate::loopback_connect_info(), None, crate::utils::extractors::NoritoJson(request), ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response.headers().get(axum::http::header::CONTENT_TYPE), Some(&axum::http::HeaderValue::from_static( crate::utils::NORITO_MIME_TYPE, )) ); let body = response_bytes(response, "body").await; let checkpoint: crate::runtime::NodeProjectionCheckpointResponse = norito::decode_from_bytes(&body).expect("decode default Norito response"); assert_eq!(checkpoint.emitted_at_unix, 1_714_002_111); assert!( !checkpoint.shards.is_empty(), "checkpoint preview must include the canonical live shard set" ); assert!( app.state.query_projection_checkpoint_snapshot().is_none(), "plan route must not persist checkpoint state" ); });
 
-    let authority =
-        checked_torii_test_ed25519_keypair(0x99, "derive projection plan authority fixture key");
-    let alice =
-        checked_torii_test_ed25519_keypair(0x9a, "derive projection plan alice fixture key");
-    let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone());
-    let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-    let domain_id = DomainId::try_new("projection-plan-handler", "universal").expect("domain");
-    let world = iroha_core::state::World::with(
-        [Domain::new(domain_id).build(&authority_id)],
-        [
-            Account::new(authority_id.clone()).build(&authority_id),
-            Account::new(alice_id.clone()).build(&authority_id),
-        ],
-        [],
-    );
-    let app = mk_app_state_for_tests_with_world(world);
-    let request =
-        projection_checkpoint_request_for_app(&app, 1_714_002_111, 1_714_002_000, 0x21, 0x31).await;
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0225, "node_query_projection_checkpoint_publish_handler_persists_payload", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "d67a2b1be12198ef1b53e50450beb80b0381f5db8058c2b8cfd76cb6975481e8", "a5c5319fb32e60889cf6183711868082ce6d02ffb5f5f40b7957ff9a3e6b5d4f", 5 => { use iroha_data_model::Registrable; use iroha_data_model::prelude::{Account, Domain, DomainId}; let authority = checked_torii_test_ed25519_keypair(0x9b, "derive projection publish authority fixture key"); let alice = checked_torii_test_ed25519_keypair(0x9c, "derive projection publish alice fixture key"); let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone()); let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone()); let domain_id = DomainId::try_new("projection-publish-handler", "universal").expect("domain"); let world = iroha_core::state::World::with( [Domain::new(domain_id).build(&authority_id)], [ Account::new(authority_id.clone()).build(&authority_id), Account::new(alice_id.clone()).build(&authority_id), ], [], ); let app = mk_app_state_for_tests_with_world(world); let request = projection_checkpoint_request_for_app(&app, 1_714_002_333, 1_714_002_222, 0x41, 0x51).await; let response = super::handler_node_query_projection_checkpoint_publish( State(app.clone()), HeaderMap::new(), crate::loopback_connect_info(), None, crate::utils::extractors::NoritoJson(request), ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response.headers().get(axum::http::header::CONTENT_TYPE), Some(&axum::http::HeaderValue::from_static( crate::utils::NORITO_MIME_TYPE, )) ); let body = response_bytes(response, "body").await; let checkpoint: crate::runtime::NodeProjectionCheckpointResponse = norito::decode_from_bytes(&body).expect("decode default Norito response"); assert_eq!(checkpoint.emitted_at_unix, 1_714_002_333); assert!( !checkpoint.shards.is_empty(), "checkpoint publish must persist the canonical live shard set" ); assert_eq!( app.state .query_projection_checkpoint_snapshot() .expect("persisted") .emitted_at_unix, 1_714_002_333 ); });
 
-    let response = super::handler_node_query_projection_checkpoint_plan(
-        State(app.clone()),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-        crate::utils::extractors::NoritoJson(request),
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response.headers().get(axum::http::header::CONTENT_TYPE),
-        Some(&axum::http::HeaderValue::from_static(
-            crate::utils::NORITO_MIME_TYPE,
-        ))
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let checkpoint: crate::runtime::NodeProjectionCheckpointResponse =
-        norito::decode_from_bytes(&body).expect("decode default Norito response");
-    assert_eq!(checkpoint.emitted_at_unix, 1_714_002_111);
-    assert!(
-        !checkpoint.shards.is_empty(),
-        "checkpoint preview must include the canonical live shard set"
-    );
-    assert!(
-        app.state.query_projection_checkpoint_snapshot().is_none(),
-        "plan route must not persist checkpoint state"
-    );
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0226, "node_query_projection_checkpoint_publish_handler_seeds_local_projection_store", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "85e1378134a86fb06a241c97590b8d5970e53a391ebd9e3c3989a6eaa05afa68", "fe50d75e68813356285cfe9aa9cda093db3ec95b17820fae78fc6dce61c88f00", 3 => { use iroha_data_model::Registrable; use iroha_data_model::prelude::{Account, Domain, DomainId}; let authority = checked_torii_test_ed25519_keypair( 0x9d, "derive durable projection publish authority fixture key", ); let alice = checked_torii_test_ed25519_keypair( 0x9e, "derive durable projection publish alice fixture key", ); let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone()); let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone()); let domain_id = DomainId::try_new("projection-publish-durable", "universal").expect("domain"); let world = iroha_core::state::World::with( [Domain::new(domain_id).build(&authority_id)], [ Account::new(authority_id.clone()).build(&authority_id), Account::new(alice_id.clone()).build(&authority_id), ], [], ); let app = mk_app_state_for_tests_with_world(world); let mut inner = Arc::try_unwrap(app).unwrap_or_else(|_| panic!("unique app state")); let storage_dir = tempfile::tempdir().expect("temp storage dir"); let canonical_storage_root = storage_dir .path() .canonicalize() .expect("canonical temp storage root"); inner.sorafs_node = sorafs_node::NodeHandle::new( sorafs_node::config::StorageConfig::builder() .enabled(true) .data_dir(canonical_storage_root.join("storage")) .build(), ); let app = Arc::new(inner); let request = projection_checkpoint_request_for_app_with_real_manifests( &app, 1_714_002_555, 1_714_002_444, 0x61, ) .await; let response = super::handler_node_query_projection_checkpoint_publish( State(app.clone()), HeaderMap::new(), crate::loopback_connect_info(), None, crate::utils::extractors::NoritoJson(request), ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response.headers().get(axum::http::header::CONTENT_TYPE), Some(&axum::http::HeaderValue::from_static( crate::utils::NORITO_MIME_TYPE, )) ); let body = response_bytes(response, "body").await; let checkpoint: crate::runtime::NodeProjectionCheckpointResponse = norito::decode_from_bytes(&body).expect("decode default Norito response"); for shard in &checkpoint.shards { let manifest_digest_bytes = hex::decode(&shard.manifest_digest_hex).expect("decode manifest digest"); let manifest_digest = <[u8; 32]>::try_from(manifest_digest_bytes.as_slice()).expect("manifest digest length"); assert!( app.sorafs_node .manifest_metadata_by_digest(&manifest_digest) .is_ok(), "published checkpoint shard should seed local SoraFS storage" ); } });
 
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn node_query_projection_checkpoint_publish_handler_persists_payload() {
-    use iroha_data_model::Registrable;
-    use iroha_data_model::prelude::{Account, Domain, DomainId};
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0227, "node_query_projection_shard_catalog_handler_returns_catalog_payload", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "50688129819223f9055c8ca24123635700e4765547ab61928e9daa1458525302", "8016fbe2d45168db203e77df15b8f03ccaa2f1510e784447cb8b25358a0cfd2d", 6 => { let app = mk_app_state_for_tests(); let response = super::handler_node_query_projection_shard_catalog( State(app), AxPath("accounts".to_owned()), AxQuery(crate::runtime::NodeProjectionShardCatalogQuery { asset_definition_id: None, offset: Some(0), limit: Some(32), }), HeaderMap::new(), crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response.headers().get(axum::http::header::CONTENT_TYPE), Some(&axum::http::HeaderValue::from_static( crate::utils::NORITO_MIME_TYPE, )) ); let body = response_bytes(response, "body").await; let catalog: crate::runtime::NodeProjectionShardCatalogResponse = norito::decode_from_bytes(&body).expect("decode default Norito response"); assert_eq!(catalog.resource, "accounts"); assert_eq!(catalog.limit, 32); assert_eq!(catalog.offset, 0); assert!(catalog.total_entries >= catalog.entries.len() as u64); });
 
-    let authority =
-        checked_torii_test_ed25519_keypair(0x9b, "derive projection publish authority fixture key");
-    let alice =
-        checked_torii_test_ed25519_keypair(0x9c, "derive projection publish alice fixture key");
-    let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone());
-    let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-    let domain_id = DomainId::try_new("projection-publish-handler", "universal").expect("domain");
-    let world = iroha_core::state::World::with(
-        [Domain::new(domain_id).build(&authority_id)],
-        [
-            Account::new(authority_id.clone()).build(&authority_id),
-            Account::new(alice_id.clone()).build(&authority_id),
-        ],
-        [],
-    );
-    let app = mk_app_state_for_tests_with_world(world);
-    let request =
-        projection_checkpoint_request_for_app(&app, 1_714_002_333, 1_714_002_222, 0x41, 0x51).await;
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0228, "node_query_projection_shard_export_handler_returns_binary_archive", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "900858311d86e5091ef46d23a21f3486c3b4e05cadcd79aa9afeba1d507ed229", "f33360ca956a3635017d90895f4ffa13beb68344b3018faf703ca06e1ee2613d", 4 => { let app = mk_app_state_for_tests(); let response = super::handler_node_query_projection_shard_export( State(app), AxPath(("accounts".to_owned(), 0)), AxQuery(crate::runtime::NodeProjectionShardExportQuery { asset_definition_id: None, }), HeaderMap::new(), crate::loopback_connect_info(), ) .await .expect("ok"); assert_eq!(response.status(), axum::http::StatusCode::OK); assert_eq!( response .headers() .get(axum::http::header::CONTENT_TYPE) .map(axum::http::HeaderValue::as_bytes), Some(b"application/octet-stream".as_slice()) ); let bytes = response_bytes(response, "body").await; let archive: iroha_core::query::projection_shard::QueryProjectionShardArchive = norito::decode_from_bytes(&bytes).expect("decode archive"); assert_eq!( archive.resource, iroha_core::query::projection_checkpoint::QueryProjectionResourceKind::Accounts ); assert_eq!(archive.partition_id, 0); });
 
-    let response = super::handler_node_query_projection_checkpoint_publish(
-        State(app.clone()),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-        crate::utils::extractors::NoritoJson(request),
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response.headers().get(axum::http::header::CONTENT_TYPE),
-        Some(&axum::http::HeaderValue::from_static(
-            crate::utils::NORITO_MIME_TYPE,
-        ))
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let checkpoint: crate::runtime::NodeProjectionCheckpointResponse =
-        norito::decode_from_bytes(&body).expect("decode default Norito response");
-    assert_eq!(checkpoint.emitted_at_unix, 1_714_002_333);
-    assert!(
-        !checkpoint.shards.is_empty(),
-        "checkpoint publish must persist the canonical live shard set"
-    );
-    assert_eq!(
-        app.state
-            .query_projection_checkpoint_snapshot()
-            .expect("persisted")
-            .emitted_at_unix,
-        1_714_002_333
-    );
-}
+torii_logical_case!(#[tokio::test] async torii_case_0229, "core_info_handlers_ok", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "f0043d5ca95bb1668d3c54e34bbada077151e2bea451c1cefe9bb8fcd83dc605", "e62c6a40f50bb64a7fb610a30667f02ed4575336e4538d686d98e3f87e47aa75", 10 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let resp = super::handler_get_configuration( State(app.clone()), headers.clone(), crate::loopback_connect_info(), ) .await .expect("ok") .into_response(); assert_eq!(resp.status(), axum::http::StatusCode::OK); let config_bytes = response_bytes(resp, "config body").await; let config: ConfigGetDTO = norito::json::from_slice(&config_bytes).expect("decode config payload"); assert!( !config .network .soranet_handshake .descriptor_commit_hex .is_empty(), "handshake descriptor should be present in config payload" ); assert!( config.network.soranet_handshake.pow.puzzle.is_some(), "puzzle gate should be advertised in configuration payload" ); let mut peer_headers = headers.clone(); peer_headers.insert( axum::http::header::ACCEPT, axum::http::HeaderValue::from_static("application/json"), ); let resp = super::handler_peers( State(app.clone()), peer_headers, crate::loopback_connect_info(), ) .await .expect("ok") .into_response(); assert_eq!(resp.status(), axum::http::StatusCode::OK); assert_eq!( header_text(resp.headers(), axum::http::header::CONTENT_TYPE), Some("application/json") ); let peer_bytes = response_bytes(resp, "peers body").await; let peers: HashSet<Peer> = norito::json::from_slice(&peer_bytes).expect("peers JSON"); assert!(peers.is_empty()); let resp = super::handler_health( State(app), headers, axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))), ) .await .expect("ok") .into_response(); assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE); let health_bytes = response_bytes(resp, "health body").await; let health: norito::json::Value = norito::json::from_slice(&health_bytes).expect("decode health payload"); assert_eq!( health .get("cash_handoff_capability") .and_then(norito::json::Value::as_str), Some("cash_handoff_v1") ); assert_eq!( health .get("required_bridge_abi_version") .and_then(norito::json::Value::as_u64), Some(22) ); assert_eq!( health.get("ready").and_then(norito::json::Value::as_bool), Some(false) ); });
 
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn node_query_projection_checkpoint_publish_handler_seeds_local_projection_store() {
-    use iroha_data_model::Registrable;
-    use iroha_data_model::prelude::{Account, Domain, DomainId};
-
-    let authority = checked_torii_test_ed25519_keypair(
-        0x9d,
-        "derive durable projection publish authority fixture key",
-    );
-    let alice = checked_torii_test_ed25519_keypair(
-        0x9e,
-        "derive durable projection publish alice fixture key",
-    );
-    let authority_id = iroha_data_model::account::AccountId::new(authority.public_key().clone());
-    let alice_id = iroha_data_model::account::AccountId::new(alice.public_key().clone());
-    let domain_id = DomainId::try_new("projection-publish-durable", "universal").expect("domain");
-    let world = iroha_core::state::World::with(
-        [Domain::new(domain_id).build(&authority_id)],
-        [
-            Account::new(authority_id.clone()).build(&authority_id),
-            Account::new(alice_id.clone()).build(&authority_id),
-        ],
-        [],
-    );
-    let app = mk_app_state_for_tests_with_world(world);
-    let mut inner = Arc::try_unwrap(app).unwrap_or_else(|_| panic!("unique app state"));
-    let storage_dir = tempfile::tempdir().expect("temp storage dir");
-    let canonical_storage_root = storage_dir
-        .path()
-        .canonicalize()
-        .expect("canonical temp storage root");
-    inner.sorafs_node = sorafs_node::NodeHandle::new(
-        sorafs_node::config::StorageConfig::builder()
-            .enabled(true)
-            .data_dir(canonical_storage_root.join("storage"))
-            .build(),
-    );
-    let app = Arc::new(inner);
-    let request = projection_checkpoint_request_for_app_with_real_manifests(
-        &app,
-        1_714_002_555,
-        1_714_002_444,
-        0x61,
-    )
-    .await;
-
-    let response = super::handler_node_query_projection_checkpoint_publish(
-        State(app.clone()),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-        crate::utils::extractors::NoritoJson(request),
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response.headers().get(axum::http::header::CONTENT_TYPE),
-        Some(&axum::http::HeaderValue::from_static(
-            crate::utils::NORITO_MIME_TYPE,
-        ))
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let checkpoint: crate::runtime::NodeProjectionCheckpointResponse =
-        norito::decode_from_bytes(&body).expect("decode default Norito response");
-
-    for shard in &checkpoint.shards {
-        let manifest_digest_bytes =
-            hex::decode(&shard.manifest_digest_hex).expect("decode manifest digest");
-        let manifest_digest =
-            <[u8; 32]>::try_from(manifest_digest_bytes.as_slice()).expect("manifest digest length");
-        assert!(
-            app.sorafs_node
-                .manifest_metadata_by_digest(&manifest_digest)
-                .is_ok(),
-            "published checkpoint shard should seed local SoraFS storage"
-        );
-    }
-}
-
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn node_query_projection_shard_catalog_handler_returns_catalog_payload() {
-    let app = mk_app_state_for_tests();
-    let response = super::handler_node_query_projection_shard_catalog(
-        State(app),
-        AxPath("accounts".to_owned()),
-        AxQuery(crate::runtime::NodeProjectionShardCatalogQuery {
-            asset_definition_id: None,
-            offset: Some(0),
-            limit: Some(32),
-        }),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response.headers().get(axum::http::header::CONTENT_TYPE),
-        Some(&axum::http::HeaderValue::from_static(
-            crate::utils::NORITO_MIME_TYPE,
-        ))
-    );
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let catalog: crate::runtime::NodeProjectionShardCatalogResponse =
-        norito::decode_from_bytes(&body).expect("decode default Norito response");
-    assert_eq!(catalog.resource, "accounts");
-    assert_eq!(catalog.limit, 32);
-    assert_eq!(catalog.offset, 0);
-    assert!(catalog.total_entries >= catalog.entries.len() as u64);
-}
-
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn node_query_projection_shard_export_handler_returns_binary_archive() {
-    let app = mk_app_state_for_tests();
-    let response = super::handler_node_query_projection_shard_export(
-        State(app),
-        AxPath(("accounts".to_owned(), 0)),
-        AxQuery(crate::runtime::NodeProjectionShardExportQuery {
-            asset_definition_id: None,
-        }),
-        HeaderMap::new(),
-        crate::loopback_connect_info(),
-    )
-    .await
-    .expect("ok");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .map(axum::http::HeaderValue::as_bytes),
-        Some(b"application/octet-stream".as_slice())
-    );
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let archive: iroha_core::query::projection_shard::QueryProjectionShardArchive =
-        norito::decode_from_bytes(&bytes).expect("decode archive");
-    assert_eq!(
-        archive.resource,
-        iroha_core::query::projection_checkpoint::QueryProjectionResourceKind::Accounts
-    );
-    assert_eq!(archive.partition_id, 0);
-}
-
-#[tokio::test]
-async fn core_info_handlers_ok() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-
-    // configuration
-    let resp = super::handler_get_configuration(
-        State(app.clone()),
-        headers.clone(),
-        crate::loopback_connect_info(),
-    )
-    .await
-    .expect("ok")
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let config_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("config body");
-    let config: ConfigGetDTO =
-        norito::json::from_slice(&config_bytes).expect("decode config payload");
-    assert!(
-        !config
-            .network
-            .soranet_handshake
-            .descriptor_commit_hex
-            .is_empty(),
-        "handshake descriptor should be present in config payload"
-    );
-    assert!(
-        config.network.soranet_handshake.pow.puzzle.is_some(),
-        "puzzle gate should be advertised in configuration payload"
-    );
-
-    // peers
-    let mut peer_headers = headers.clone();
-    peer_headers.insert(
-        axum::http::header::ACCEPT,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-    let resp = super::handler_peers(
-        State(app.clone()),
-        peer_headers,
-        crate::loopback_connect_info(),
-    )
-    .await
-    .expect("ok")
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/json")
-    );
-    let peer_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("peers body");
-    let peers: HashSet<Peer> = norito::json::from_slice(&peer_bytes).expect("peers JSON");
-    assert!(peers.is_empty());
-
-    // A generic test state intentionally has no authenticated ABI-21/V4
-    // release, issuer, or escrow catalog. `/health` is readiness (not
-    // liveness), so it must fail closed for this fixture.
-    // For ConnectInfo we can pass a dummy loopback address by constructing the extractor arg manually is not possible here.
-    // Instead, rely on non-allowlist path (headers don't carry the internal x-iroha-remote-addr), which doesn't need ConnectInfo IP.
-    let resp = super::handler_health(
-        State(app),
-        headers,
-        axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
-    )
-    .await
-    .expect("ok")
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    let health_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("health body");
-    let health: norito::json::Value =
-        norito::json::from_slice(&health_bytes).expect("decode health payload");
-    assert_eq!(
-        health
-            .get("cash_handoff_capability")
-            .and_then(norito::json::Value::as_str),
-        Some("cash_handoff_v1")
-    );
-    assert_eq!(
-        health
-            .get("required_bridge_abi_version")
-            .and_then(norito::json::Value::as_u64),
-        Some(22)
-    );
-    assert_eq!(
-        health.get("ready").and_then(norito::json::Value::as_bool),
-        Some(false)
-    );
-}
-
-#[tokio::test]
-async fn time_handlers_ok() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-
-    let resp = super::handler_time_now(
-        State(app.clone()),
-        headers.clone(),
-        crate::loopback_connect_info(),
-    )
-    .await
-    .expect("ok")
-    .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-
-    let resp = super::handler_time_status(State(app), headers, crate::loopback_connect_info())
-        .await
-        .expect("ok")
-        .into_response();
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-}
+torii_logical_case!(#[tokio::test] async torii_case_0230, "time_handlers_ok", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "5dae56b3ca6c7121b62a31af1d8a0197df92cc8a051405e296be66af98130e93", "98561a25cbb691dca8f216edbe4da661d2ec13a949d1047fcba49e3dbe72403b", 2 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let resp = super::handler_time_now( State(app.clone()), headers.clone(), crate::loopback_connect_info(), ) .await .expect("ok") .into_response(); assert_eq!(resp.status(), axum::http::StatusCode::OK); let resp = super::handler_time_status(State(app), headers, crate::loopback_connect_info()) .await .expect("ok") .into_response(); assert_eq!(resp.status(), axum::http::StatusCode::OK); });
 
 #[cfg(all(feature = "app_api", feature = "push"))]
 fn push_test_identity(seed: u8) -> (KeyPair, AccountId) {
@@ -2418,212 +1174,23 @@ where
 
 #[cfg(all(feature = "app_api", feature = "push"))]
 async fn extract_error(resp: AxResponse) -> ErrorEnvelope {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("error body");
+    let bytes = response_bytes(resp, "error body").await;
     norito::decode_from_bytes(&bytes).expect("decode error envelope")
 }
 
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_registration_rejected_when_disabled() {
-    let (key_pair, account_id) = push_test_identity(1);
-    let app = mk_app_state_for_tests_with_world(world_with_account(&account_id));
-    let req = mk_push_request(&account_id, "t-disabled");
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let (method, uri, headers, body) =
-        signed_push_json(&account_id, &key_pair, Method::POST, uri, req);
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0231, "push_registration_rejected_when_disabled", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "f4fc6475ec63a0e5872c5a90eda72d18a80892b7a7c642b91e3768ca3459dda0", "fcbc8147389059900084be9e53f68a90a661c8f32426c12d68b22d66bdc88d12", 3 => { let (key_pair, account_id) = push_test_identity(1); let app = mk_app_state_for_tests_with_world(world_with_account(&account_id)); let req = mk_push_request(&account_id, "t-disabled"); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let (method, uri, headers, body) = signed_push_json(&account_id, &key_pair, Method::POST, uri, req); let resp = super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await; assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE); let err = extract_error(resp).await; assert_eq!(err.code(), "push_disabled"); assert!( app.push.is_none(), "push bridge should be absent by default" ); });
 
-    let resp =
-        super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let err = extract_error(resp).await;
-    assert_eq!(err.code(), "push_disabled");
-    assert!(
-        app.push.is_none(),
-        "push bridge should be absent by default"
-    );
-}
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0232, "push_registration_requires_credentials", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "28ca80929f68043072a8fa70698980a8e2b5c6ea48a9f3c8da562221c562c9bf", "7ab019ee14b4fcb5b6f0a19b533dedf59f78acf69aca22e006d12b3877a243f4", 3 => { let (key_pair, account_id) = push_test_identity(2); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let app = mk_app_state_for_tests_with_world_and_push( world_with_account(&account_id), iroha_config::parameters::actual::Push { enabled: true, ..Default::default() }, ); let req = mk_push_request(&account_id, "t-missing-creds"); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let (method, uri, headers, body) = signed_push_json(&account_id, &key_pair, Method::POST, uri, req); let resp = super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await; assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE); let err = extract_error(resp).await; assert_eq!(err.code(), "push_missing_credentials"); let bridge = app.push.as_ref().expect("push bridge configured"); assert_eq!(bridge.device_count(), 0); });
 
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_registration_requires_credentials() {
-    let (key_pair, account_id) = push_test_identity(2);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let app = mk_app_state_for_tests_with_world_and_push(
-        world_with_account(&account_id),
-        iroha_config::parameters::actual::Push {
-            enabled: true,
-            ..Default::default()
-        },
-    );
-    let req = mk_push_request(&account_id, "t-missing-creds");
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let (method, uri, headers, body) =
-        signed_push_json(&account_id, &key_pair, Method::POST, uri, req);
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0233, "push_registration_succeeds_with_credentials", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "cb0654e90a01600e376a4e6509761a6b92fdf78dcdeb7cbeeac9b6067ad22062", "bf4221aca37267e9a9b991fff0ab0af3cf39cac15fac9a98e4e5ce5dad1e9a18", 2 => { let (key_pair, account_id) = push_test_identity(3); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let app = mk_app_state_for_tests_with_world_and_push( world_with_account(&account_id), push_test_config(), ); let req = mk_push_request(&account_id, "t-success"); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let (method, uri, headers, body) = signed_push_json(&account_id, &key_pair, Method::POST, uri, req); let resp = super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await; assert_eq!(resp.status(), StatusCode::ACCEPTED); let bridge = app.push.as_ref().expect("push bridge configured"); assert_eq!(bridge.device_count(), 1); });
 
-    let resp =
-        super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let err = extract_error(resp).await;
-    assert_eq!(err.code(), "push_missing_credentials");
-    let bridge = app.push.as_ref().expect("push bridge configured");
-    assert_eq!(bridge.device_count(), 0);
-}
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0234, "push_registration_accepts_account_alias_and_stores_canonical_i105", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "dab16f0d0581a258b02575ae949c9b88e63eb1e9d251f9fab7863639e6084301", "1259eae890c113eddec219e5189bbb484d319aac8dbef9b23b6d66a6a85ce2c2", 2 => { let (key_pair, canonical_account) = push_test_identity(4); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let app = mk_app_state_for_tests_with_world_and_push( world_with_account(&canonical_account), push_test_config(), ); let mut req = mk_push_request(&canonical_account, "t-alias"); bind_account_alias_for_test(&app, &canonical_account, "wallet@universal"); req.account_id = "wallet@universal".to_string(); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let (method, uri, headers, body) = signed_push_json(&canonical_account, &key_pair, Method::POST, uri, req); let resp = super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await; assert_eq!(resp.status(), StatusCode::ACCEPTED); let bridge = app.push.as_ref().expect("push bridge configured"); let device = bridge .registered_device("t-alias") .expect("registered device should exist"); assert_eq!(device.account_id, canonical_account.to_string()); });
 
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_registration_succeeds_with_credentials() {
-    let (key_pair, account_id) = push_test_identity(3);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let app = mk_app_state_for_tests_with_world_and_push(
-        world_with_account(&account_id),
-        push_test_config(),
-    );
-    let req = mk_push_request(&account_id, "t-success");
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let (method, uri, headers, body) =
-        signed_push_json(&account_id, &key_pair, Method::POST, uri, req);
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0235, "push_device_writes_authenticate_before_media_and_body_decode", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "42664cc97fb8d2b3665eba3441a515252f9378c2d6630ee7a3f9c4c92002685d", "7ac52a94f76b6b2bcf209b3b888378ba124da87e79473ed79f320a5b837c6280", 2 => { let (_key_pair, account_id) = push_test_identity(5); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let app = mk_app_state_for_tests_with_world_and_push( world_with_account(&account_id), push_test_config(), ); let register = super::handler_push_register_device( State(app.clone()), Method::POST, "/v1/notify/devices".parse().expect("uri"), HeaderMap::new(), axum::body::Bytes::from_static(b"{malformed"), ) .await; let unregister = super::handler_push_unregister_device( State(app), Method::DELETE, "/v1/notify/devices".parse().expect("uri"), HeaderMap::new(), axum::body::Bytes::from_static(b"{malformed"), ) .await; for response in [register, unregister] { assert_eq!(response.status(), StatusCode::UNAUTHORIZED); let error = extract_error(response).await; assert_eq!(error.code(), "push_auth_required"); } });
 
-    let resp =
-        super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let bridge = app.push.as_ref().expect("push bridge configured");
-    assert_eq!(bridge.device_count(), 1);
-}
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0236, "push_registration_rejects_body_account_mismatch_without_mutation", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "809edad03beab9ccb75e150be8e09aa30e82e6e9b86ce8f5543caa37e8c1b98e", "711906caab8ab22cff2e815718df9f91895be7cab5a744805bf8c56c18538c28", 3 => { let (signer_keys, signer) = push_test_identity(0x51); let (_other_keys, other) = push_test_identity(0x52); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id"); let domain = Domain::new(domain_id).build(&signer); let world = World::with( [domain], [ Account::new(signer.clone()).build(&signer), Account::new(other.clone()).build(&signer), ], [], ); let app = mk_app_state_for_tests_with_world_and_push(world, push_test_config()); let request = mk_push_request(&other, "t-mismatch"); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let (method, uri, headers, body) = signed_push_json(&signer, &signer_keys, Method::POST, uri, request); let response = super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await; assert_eq!(response.status(), StatusCode::FORBIDDEN); let error = extract_error(response).await; assert_eq!(error.code(), "push_account_mismatch"); assert_eq!( app.push .as_ref() .expect("push bridge configured") .device_count(), 0 ); });
 
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_registration_accepts_account_alias_and_stores_canonical_i105() {
-    let (key_pair, canonical_account) = push_test_identity(4);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let app = mk_app_state_for_tests_with_world_and_push(
-        world_with_account(&canonical_account),
-        push_test_config(),
-    );
-    let mut req = mk_push_request(&canonical_account, "t-alias");
-    bind_account_alias_for_test(&app, &canonical_account, "wallet@universal");
-    req.account_id = "wallet@universal".to_string();
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let (method, uri, headers, body) =
-        signed_push_json(&canonical_account, &key_pair, Method::POST, uri, req);
-
-    let resp =
-        super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-
-    let bridge = app.push.as_ref().expect("push bridge configured");
-    let device = bridge
-        .registered_device("t-alias")
-        .expect("registered device should exist");
-    assert_eq!(device.account_id, canonical_account.to_string());
-}
-
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_device_writes_authenticate_before_media_and_body_decode() {
-    let (_key_pair, account_id) = push_test_identity(5);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let app = mk_app_state_for_tests_with_world_and_push(
-        world_with_account(&account_id),
-        push_test_config(),
-    );
-    let register = super::handler_push_register_device(
-        State(app.clone()),
-        Method::POST,
-        "/v1/notify/devices".parse().expect("uri"),
-        HeaderMap::new(),
-        axum::body::Bytes::from_static(b"{malformed"),
-    )
-    .await;
-    let unregister = super::handler_push_unregister_device(
-        State(app),
-        Method::DELETE,
-        "/v1/notify/devices".parse().expect("uri"),
-        HeaderMap::new(),
-        axum::body::Bytes::from_static(b"{malformed"),
-    )
-    .await;
-    for response in [register, unregister] {
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let error = extract_error(response).await;
-        assert_eq!(error.code(), "push_auth_required");
-    }
-}
-
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_registration_rejects_body_account_mismatch_without_mutation() {
-    let (signer_keys, signer) = push_test_identity(0x51);
-    let (_other_keys, other) = push_test_identity(0x52);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-    let domain = Domain::new(domain_id).build(&signer);
-    let world = World::with(
-        [domain],
-        [
-            Account::new(signer.clone()).build(&signer),
-            Account::new(other.clone()).build(&signer),
-        ],
-        [],
-    );
-    let app = mk_app_state_for_tests_with_world_and_push(world, push_test_config());
-    let request = mk_push_request(&other, "t-mismatch");
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let (method, uri, headers, body) =
-        signed_push_json(&signer, &signer_keys, Method::POST, uri, request);
-
-    let response =
-        super::handler_push_register_device(State(app.clone()), method, uri, headers, body).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let error = extract_error(response).await;
-    assert_eq!(error.code(), "push_account_mismatch");
-    assert_eq!(
-        app.push
-            .as_ref()
-            .expect("push bridge configured")
-            .device_count(),
-        0
-    );
-}
-
-#[cfg(all(feature = "app_api", feature = "push"))]
-#[tokio::test]
-async fn push_unregister_removes_device() {
-    let (key_pair, account_id) = push_test_identity(6);
-    let _data_dir = crate::test_utils::TestDataDirGuard::new();
-    let app = mk_app_state_for_tests_with_world_and_push(
-        world_with_account(&account_id),
-        push_test_config(),
-    );
-    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
-    let req = mk_push_request(&account_id, "t-remove");
-    let (method, signed_uri, headers, body) = signed_push_json(
-        &account_id,
-        &key_pair,
-        Method::POST,
-        uri.clone(),
-        req.clone(),
-    );
-    let resp =
-        super::handler_push_register_device(State(app.clone()), method, signed_uri, headers, body)
-            .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-
-    let (method, signed_uri, headers, body) =
-        signed_push_json(&account_id, &key_pair, Method::DELETE, uri, req);
-    let resp = super::handler_push_unregister_device(
-        State(app.clone()),
-        method,
-        signed_uri,
-        headers,
-        body,
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let bridge = app.push.as_ref().expect("push bridge configured");
-    assert_eq!(bridge.device_count(), 0);
-}
+torii_logical_case!(#[cfg(all(feature = "app_api", feature = "push"))] #[tokio::test] async torii_case_0237, "push_unregister_removes_device", "93cfd7269eb5a9f36cc5a772c62afeb0f063d3a4c5a9c719a0c417a55905e1f4", "f36f5d1095a04921beeda6a26f3cf95b59896718dae47a644f59da77435f0bd0", "bceecc97c75dd1bc43700bd5de27d56da596aa5c1770d544099798517f8e57a6", 3 => { let (key_pair, account_id) = push_test_identity(6); let _data_dir = crate::test_utils::TestDataDirGuard::new(); let app = mk_app_state_for_tests_with_world_and_push( world_with_account(&account_id), push_test_config(), ); let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri"); let req = mk_push_request(&account_id, "t-remove"); let (method, signed_uri, headers, body) = signed_push_json( &account_id, &key_pair, Method::POST, uri.clone(), req.clone(), ); let resp = super::handler_push_register_device(State(app.clone()), method, signed_uri, headers, body) .await; assert_eq!(resp.status(), StatusCode::ACCEPTED); let (method, signed_uri, headers, body) = signed_push_json(&account_id, &key_pair, Method::DELETE, uri, req); let resp = super::handler_push_unregister_device( State(app.clone()), method, signed_uri, headers, body, ) .await; assert_eq!(resp.status(), StatusCode::ACCEPTED); let bridge = app.push.as_ref().expect("push bridge configured"); assert_eq!(bridge.device_count(), 0); });
 
 fn make_signed_block(
     height: u64,

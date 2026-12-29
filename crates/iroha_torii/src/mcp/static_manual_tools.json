@@ -1,0 +1,4742 @@
+[
+  {
+    "description": "Build Connect WebSocket join metadata (URL + auth headers/protocol token).",
+    "input_schema": {
+      "additionalProperties": false,
+      "description": "Provide `role` plus one of `sid` or `session_id`.",
+      "properties": {
+        "node_url": {
+          "description": "Optional node URL; defaults to Host/X-Forwarded-Proto from the MCP request.",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "app",
+            "wallet"
+          ],
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Alias for `sid`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "token": {
+          "description": "Explicit token for the selected role.",
+          "type": "string"
+        },
+        "token_app": {
+          "description": "Token alias used when `role=app` and `token` is omitted.",
+          "type": "string"
+        },
+        "token_wallet": {
+          "description": "Token alias used when `role=wallet` and `token` is omitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "type": "object"
+    },
+    "method": "get",
+    "name": "connect.ws.ticket",
+    "path_template": "/v1/connect/ws"
+  },
+  {
+    "description": "Delete/purge an Iroha Connect session by SID using the management token or an Authorization header.",
+    "input_schema": {
+      "additionalProperties": false,
+      "description": "Provide `sid` or `session_id`. The dispatcher still accepts `path.sid` and `path.session_id` for backward compatibility, but the published tool parameters stay flat for OpenAI-compatible clients.",
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "session_id": {
+          "description": "Alias for `sid`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "token_management": {
+          "description": "Management bearer token returned by `connect.session.create`; the dispatcher maps this to `Authorization: Bearer ...`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "delete",
+    "name": "connect.session.delete",
+    "path_template": "/v1/connect/session/{sid}"
+  },
+  {
+    "description": "Alias for connect.ws.ticket.",
+    "input_schema": {
+      "additionalProperties": false,
+      "description": "Provide `role` plus one of `sid` or `session_id`.",
+      "properties": {
+        "node_url": {
+          "description": "Optional node URL; defaults to Host/X-Forwarded-Proto from the MCP request.",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "app",
+            "wallet"
+          ],
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Alias for `sid`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "token": {
+          "description": "Explicit token for the selected role.",
+          "type": "string"
+        },
+        "token_app": {
+          "description": "Token alias used when `role=app` and `token` is omitted.",
+          "type": "string"
+        },
+        "token_wallet": {
+          "description": "Token alias used when `role=wallet` and `token` is omitted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role"
+      ],
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.connect.ws.ticket",
+    "path_template": "/v1/connect/ws"
+  },
+  {
+    "description": "Alias for connect.session.delete.",
+    "input_schema": {
+      "additionalProperties": false,
+      "description": "Provide `sid` or `session_id`. The dispatcher still accepts `path.sid` and `path.session_id` for backward compatibility, but the published tool parameters stay flat for OpenAI-compatible clients.",
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "session_id": {
+          "description": "Alias for `sid`.",
+          "type": "string"
+        },
+        "sid": {
+          "type": "string"
+        },
+        "token_management": {
+          "description": "Management bearer token returned by `connect.session.create`; the dispatcher maps this to `Authorization: Bearer ...`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "delete",
+    "name": "iroha.connect.session.delete",
+    "path_template": "/v1/connect/session/{sid}"
+  },
+  {
+    "description": "Fetch the public Sora VPN profile advertised by Torii.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.vpn.profile",
+    "path_template": "/v1/vpn/profile"
+  },
+  {
+    "description": "Get node liveness status (`/health`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.health",
+    "path_template": "/health"
+  },
+  {
+    "description": "Get node status snapshot (`/status`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.status",
+    "path_template": "/status"
+  },
+  {
+    "description": "Get node parameters snapshot (`/v1/parameters`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.parameters.get",
+    "path_template": "/v1/parameters"
+  },
+  {
+    "description": "Get node capability metadata (`/v1/node/capabilities`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.node.capabilities",
+    "path_template": "/v1/node/capabilities"
+  },
+  {
+    "description": "Validate that uploaded shard refs exactly cover the canonical live query projection shard set and preview the rebuilt checkpoint (`/v1/node/query/projection/checkpoint/plan`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "type": "object"
+        },
+        "emitted_at_unix": {
+          "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "shards": {
+          "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "archive_emitted_at_unix": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "asset_definition_id": {
+                "type": "string"
+              },
+              "manifest_digest_hex": {
+                "type": "string"
+              },
+              "partition_id": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resource": {
+                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`).",
+                "type": "string"
+              },
+              "storage_ticket_hex": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "resource",
+              "partition_id",
+              "archive_emitted_at_unix",
+              "manifest_digest_hex",
+              "storage_ticket_hex"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.node.query_projection_checkpoint_plan",
+    "path_template": "/v1/node/query/projection/checkpoint/plan"
+  },
+  {
+    "description": "Rebuild uploaded shard refs that exactly cover the canonical live shard set and persist the query projection checkpoint (`/v1/node/query/projection/checkpoint/publish`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "type": "object"
+        },
+        "emitted_at_unix": {
+          "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "shards": {
+          "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot before the checkpoint is persisted.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "archive_emitted_at_unix": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "asset_definition_id": {
+                "type": "string"
+              },
+              "manifest_digest_hex": {
+                "type": "string"
+              },
+              "partition_id": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resource": {
+                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`).",
+                "type": "string"
+              },
+              "storage_ticket_hex": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "resource",
+              "partition_id",
+              "archive_emitted_at_unix",
+              "manifest_digest_hex",
+              "storage_ticket_hex"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.node.query_projection_checkpoint_publish",
+    "path_template": "/v1/node/query/projection/checkpoint/publish"
+  },
+  {
+    "description": "Enumerate the live query projection shard catalog for one resource family (`/v1/node/query/projection/catalog/{resource}`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_definition_id": {
+          "description": "Optional canonical or alias asset-definition selector used to narrow `asset_holders` entries.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "description": "Maximum number of entries to return.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Stable entry offset within the canonical ordered catalog.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resource": {
+          "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "resource"
+      ],
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.node.query_projection_shard_catalog",
+    "path_template": "/v1/node/query/projection/catalog/{resource}"
+  },
+  {
+    "description": "Fetch the latest query projection checkpoint descriptor (`/v1/node/query/projection/checkpoint`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.node.query_projection_checkpoint",
+    "path_template": "/v1/node/query/projection/checkpoint"
+  },
+  {
+    "description": "Get node wall-clock snapshot (`/v1/time/now`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.time.now",
+    "path_template": "/v1/time/now"
+  },
+  {
+    "description": "Get time synchronization status (`/v1/time/status`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.time.status",
+    "path_template": "/v1/time/status"
+  },
+  {
+    "description": "List recent commit certificates (`/v1/sumeragi/commit-certificates`) with optional `from`/`limit` query shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.commit_certificates",
+    "path_template": "/v1/sumeragi/commit-certificates"
+  },
+  {
+    "description": "List validator set snapshots (`/v1/sumeragi/validator-sets`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.validator_sets.list",
+    "path_template": "/v1/sumeragi/validator-sets"
+  },
+  {
+    "description": "Fetch validator set snapshot by height (`/v1/sumeragi/validator-sets/{height}`; `height`/`block_height` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.validator_sets.get",
+    "path_template": "/v1/sumeragi/validator-sets/{height}"
+  },
+  {
+    "description": "Fetch pacemaker status (`/v1/sumeragi/pacemaker`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.pacemaker",
+    "path_template": "/v1/sumeragi/pacemaker"
+  },
+  {
+    "description": "Fetch phase status (`/v1/sumeragi/phases`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.phases",
+    "path_template": "/v1/sumeragi/phases"
+  },
+  {
+    "description": "Fetch Sumeragi parameters (`/v1/sumeragi/params`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.params",
+    "path_template": "/v1/sumeragi/params"
+  },
+  {
+    "description": "Fetch the exact reducer-owned Sumeragi v2 status (`/v1/sumeragi/status`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.status",
+    "path_template": "/v1/sumeragi/status"
+  },
+  {
+    "description": "Fetch current Sumeragi leader info (`/v1/sumeragi/leader`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.leader",
+    "path_template": "/v1/sumeragi/leader"
+  },
+  {
+    "description": "Fetch latest Sumeragi quorum-certificate summary (`/v1/sumeragi/qc`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.qc",
+    "path_template": "/v1/sumeragi/qc"
+  },
+  {
+    "description": "Fetch Sumeragi checkpoint summary (`/v1/sumeragi/checkpoints`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.checkpoints",
+    "path_template": "/v1/sumeragi/checkpoints"
+  },
+  {
+    "description": "Fetch active Sumeragi consensus keys (`/v1/sumeragi/consensus-keys`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.consensus_keys",
+    "path_template": "/v1/sumeragi/consensus-keys"
+  },
+  {
+    "description": "Fetch Sumeragi BLS key roster (`/v1/sumeragi/bls-keys`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.bls_keys",
+    "path_template": "/v1/sumeragi/bls-keys"
+  },
+  {
+    "description": "Fetch Sumeragi key lifecycle snapshots (`/v1/sumeragi/key-lifecycle`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.key_lifecycle",
+    "path_template": "/v1/sumeragi/key-lifecycle"
+  },
+  {
+    "description": "Fetch Sumeragi telemetry snapshot (`/v1/sumeragi/telemetry`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.telemetry",
+    "path_template": "/v1/sumeragi/telemetry"
+  },
+  {
+    "description": "Fetch Sumeragi commit QC by block hash (`/v1/sumeragi/commit-qcs/{block_hash}`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_hash": {
+          "description": "Block hash identifying the commit quorum certificate.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "block_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "block_hash"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.commit_qc.get",
+    "path_template": "/v1/sumeragi/commit-qcs/{block_hash}"
+  },
+  {
+    "description": "Fetch Sumeragi evidence count (`/v1/sumeragi/evidence/count`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.evidence.count",
+    "path_template": "/v1/sumeragi/evidence/count"
+  },
+  {
+    "description": "List Sumeragi evidence entries (`/v1/sumeragi/evidence`) with optional query shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.evidence.list",
+    "path_template": "/v1/sumeragi/evidence"
+  },
+  {
+    "description": "Fetch VRF penalties for an epoch (`/v1/sumeragi/vrf/penalties/{epoch}`; `epoch` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "epoch": {
+          "description": "Convenience shortcut for `path.epoch`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "epoch": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "epoch"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.vrf.penalties",
+    "path_template": "/v1/sumeragi/vrf/penalties/{epoch}"
+  },
+  {
+    "description": "Fetch VRF epoch snapshot (`/v1/sumeragi/vrf/epoch/{epoch}`; `epoch` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "epoch": {
+          "description": "Convenience shortcut for `path.epoch`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "epoch": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "epoch"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.sumeragi.vrf.epoch",
+    "path_template": "/v1/sumeragi/vrf/epoch/{epoch}"
+  },
+  {
+    "description": "Ingest DA payload (`/v1/da/ingest`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA ingest request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.ingest",
+    "path_template": "/v1/da/ingest"
+  },
+  {
+    "description": "Fetch DA proof policies (`/v1/da/proof-policies`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.da.proof_policies",
+    "path_template": "/v1/da/proof-policies"
+  },
+  {
+    "description": "Fetch DA proof policy snapshot (`/v1/da/proof-policies/snapshot`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.da.proof_policy_snapshot",
+    "path_template": "/v1/da/proof-policies/snapshot"
+  },
+  {
+    "description": "Fetch DA manifest payload (`/v1/da/manifests/{ticket}`; `ticket`/`manifest_ticket`/`id` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `ticket`.",
+          "type": "string"
+        },
+        "manifest_ticket": {
+          "description": "Alias for `ticket`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "ticket": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ticket"
+          ],
+          "type": "object"
+        },
+        "ticket": {
+          "description": "Convenience shortcut for `path.ticket`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.da.manifests.get",
+    "path_template": "/v1/da/manifests/{ticket}"
+  },
+  {
+    "description": "List DA commitments (`/v1/da/commitments`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA commitment list request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.commitments.list",
+    "path_template": "/v1/da/commitments"
+  },
+  {
+    "description": "Compute a DA commitment Merkle proof (`/v1/da/commitments/prove`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA commitment proof request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.commitments.prove",
+    "path_template": "/v1/da/commitments/prove"
+  },
+  {
+    "description": "Verify DA commitment payload (`/v1/da/commitments/verify`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA commitment verification request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.commitments.verify",
+    "path_template": "/v1/da/commitments/verify"
+  },
+  {
+    "description": "List DA pin intents (`/v1/da/pin-intents`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA pin-intents listing request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.pin_intents.list",
+    "path_template": "/v1/da/pin-intents"
+  },
+  {
+    "description": "Build a DA pin-intent Merkle membership proof bound to the exact committed block bundle (`/v1/da/pin-intents/prove`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA pin-intents prove request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.pin_intents.prove",
+    "path_template": "/v1/da/pin-intents/prove"
+  },
+  {
+    "description": "Verify a DA pin-intent Merkle membership proof against its committed block header (`/v1/da/pin-intents/verify`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw DA pin-intents verification request payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.da.pin_intents.verify",
+    "path_template": "/v1/da/pin-intents/verify"
+  },
+  {
+    "description": "Fetch the active runtime ABI version (`/v1/runtime/abi/active`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.runtime.abi.active",
+    "path_template": "/v1/runtime/abi/active"
+  },
+  {
+    "description": "Fetch active runtime ABI hash (`/v1/runtime/abi/hash`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.runtime.abi.hash",
+    "path_template": "/v1/runtime/abi/hash"
+  },
+  {
+    "description": "Fetch runtime metrics (`/v1/runtime/metrics`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.runtime.metrics",
+    "path_template": "/v1/runtime/metrics"
+  },
+  {
+    "description": "List runtime upgrades (`/v1/runtime/upgrades`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.runtime.upgrades.list",
+    "path_template": "/v1/runtime/upgrades"
+  },
+  {
+    "description": "Propose a runtime upgrade (`/v1/runtime/upgrades/propose`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw runtime-upgrade proposal payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.runtime.upgrades.propose",
+    "path_template": "/v1/runtime/upgrades/propose"
+  },
+  {
+    "description": "Activate a runtime upgrade (`/v1/runtime/upgrades/activate/{id}`; `id`/`upgrade_id` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Optional activation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Convenience shortcut for `path.id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "upgrade_id": {
+          "description": "Alias for `id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.runtime.upgrades.activate",
+    "path_template": "/v1/runtime/upgrades/activate/{id}"
+  },
+  {
+    "description": "Cancel a runtime upgrade (`/v1/runtime/upgrades/cancel/{id}`; `id`/`upgrade_id` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Optional cancellation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Convenience shortcut for `path.id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "upgrade_id": {
+          "description": "Alias for `id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.runtime.upgrades.cancel",
+    "path_template": "/v1/runtime/upgrades/cancel/{id}"
+  },
+  {
+    "description": "Fetch recent block headers (`/v1/ledger/headers`) with optional `from`/`limit` query shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "from": {
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.ledger.headers",
+    "path_template": "/v1/ledger/headers"
+  },
+  {
+    "description": "Fetch execution state root by height (`/v1/ledger/state/{height}`; `height`/`block_height` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.ledger.state_root",
+    "path_template": "/v1/ledger/state/{height}"
+  },
+  {
+    "description": "Fetch execution state proof (QC) by height (`/v1/ledger/state-proof/{height}`; `height`/`block_height` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.ledger.state_proof",
+    "path_template": "/v1/ledger/state-proof/{height}"
+  },
+  {
+    "description": "Fetch block-entry Merkle proofs (`/v1/ledger/block/{height}/proof/{entry_hash}`; `height`/`block_height` and `entry_hash`/`tx_hash`/`hash` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "entry_hash": {
+          "description": "Convenience shortcut for `path.entry_hash`.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Alias for `entry_hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "entry_hash": {
+              "type": "string"
+            },
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height",
+            "entry_hash"
+          ],
+          "type": "object"
+        },
+        "tx_hash": {
+          "description": "Alias for `entry_hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.ledger.block_proof",
+    "path_template": "/v1/ledger/block/{height}/proof/{entry_hash}"
+  },
+  {
+    "description": "Fetch bridge finality proof by height (`/v1/bridge/finality/{height}`; `height`/`block_height` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.bridge.finality.proof",
+    "path_template": "/v1/bridge/finality/{height}"
+  },
+  {
+    "description": "Fetch bridge finality commitment+justification bundle by height (`/v1/bridge/finality/bundle/{height}`; `height`/`block_height` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `height`.",
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "height": {
+          "description": "Convenience shortcut for `path.height`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.bridge.finality.bundle",
+    "path_template": "/v1/bridge/finality/bundle/{height}"
+  },
+  {
+    "description": "Fetch a proof record by id (`/v1/proofs/{id}`; `id`/`proof_id` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Convenience shortcut for `path.id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "proof_id": {
+          "description": "Alias for `id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.proofs.get",
+    "path_template": "/v1/proofs/{id}"
+  },
+  {
+    "description": "Query proof records (`/v1/proofs/query`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw proof query payload.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.proofs.query",
+    "path_template": "/v1/proofs/query"
+  },
+  {
+    "description": "Fetch proof retention status (`/v1/proofs/retention`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.proofs.retention",
+    "path_template": "/v1/proofs/retention"
+  },
+  {
+    "description": "Read the governance binding for one contract address (`/v1/gov/contracts/{contract_address}`; `contract_address` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "contract_address": {
+          "description": "Convenience shortcut for `path.contract_address`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "contract_address": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "contract_address"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.gov.contract.get",
+    "path_template": "/v1/gov/contracts/{contract_address}"
+  },
+  {
+    "description": "Propose contract deployment (`/v1/gov/proposals/deploy-contract`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw governance request payload. If omitted, flat top-level fields are forwarded as the request body.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.gov.proposals.deploy_contract",
+    "path_template": "/v1/gov/proposals/deploy-contract"
+  },
+  {
+    "description": "List protected governance namespaces (`/v1/gov/protected-namespaces`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.gov.protected_namespaces.list",
+    "path_template": "/v1/gov/protected-namespaces"
+  },
+  {
+    "description": "Update protected governance namespaces (`/v1/gov/protected-namespaces`); accepts raw `body` or flat top-level body shortcuts.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw governance request payload. If omitted, flat top-level fields are forwarded as the request body.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.gov.protected_namespaces.update",
+    "path_template": "/v1/gov/protected-namespaces"
+  },
+  {
+    "description": "Fetch governance unlock statistics (`/v1/gov/unlocks/stats`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.gov.unlocks.stats",
+    "path_template": "/v1/gov/unlocks/stats"
+  },
+  {
+    "description": "Fetch current governance council set (`/v1/gov/council/current`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.gov.council.current",
+    "path_template": "/v1/gov/council/current"
+  },
+  {
+    "description": "Fetch exact governance citizenship registry count (`/v1/gov/citizens`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.gov.citizens.count",
+    "path_template": "/v1/gov/citizens"
+  },
+  {
+    "description": "Resolve an alias to its account binding (`/v1/aliases/resolve`).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "alias": {
+          "description": "Convenience shortcut for `body.alias`.",
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw alias resolve payload. If omitted, flat top-level fields are forwarded as body.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.aliases.resolve",
+    "path_template": "/v1/aliases/resolve"
+  },
+  {
+    "description": "Resolve an alias index to its account binding (`/v1/aliases/resolve-index`).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw alias-index resolve payload. If omitted, flat top-level fields are forwarded as body.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "index": {
+          "description": "Convenience shortcut for `body.index`.",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.aliases.resolve_index",
+    "path_template": "/v1/aliases/resolve-index"
+  },
+  {
+    "description": "List aliases bound to an account (`/v1/aliases/by-account`).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `body.account_id`.",
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw alias-by-account payload. If omitted, flat top-level fields are forwarded as body.",
+          "type": "object"
+        },
+        "dataspace": {
+          "description": "Optional convenience shortcut for `body.dataspace`.",
+          "type": "string"
+        },
+        "domain": {
+          "description": "Optional convenience shortcut for `body.domain`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.aliases.by_account",
+    "path_template": "/v1/aliases/by-account"
+  },
+  {
+    "description": "Fetch contract code metadata (`code_hash` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "code_hash": {
+          "description": "Convenience shortcut for `path.code_hash`.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Alias for `code_hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "code_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code_hash"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.contracts.code.get",
+    "path_template": "/v1/contracts/code/{code_hash}"
+  },
+  {
+    "description": "Fetch contract code bytes (`/v1/contracts/code-bytes/{code_hash}`; `code_hash` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "code_hash": {
+          "description": "Convenience shortcut for `path.code_hash`.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Alias for `code_hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "code_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code_hash"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.contracts.code.bytes.get",
+    "path_template": "/v1/contracts/code-bytes/{code_hash}"
+  },
+  {
+    "description": "Call a deployed contract instance (`/v1/contracts/call`).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.contracts.call",
+    "path_template": "/v1/contracts/call"
+  },
+  {
+    "description": "Call a deployed contract instance and poll pipeline status until a terminal state.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body.",
+          "type": "object"
+        },
+        "hash": {
+          "description": "Optional known transaction hash override.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "poll_interval_ms": {
+          "description": "Polling interval in milliseconds (default 500, minimum 50).",
+          "type": "integer"
+        },
+        "status_accept": {
+          "description": "Optional Accept header for status polling calls (defaults to application/json).",
+          "type": "string"
+        },
+        "terminal_statuses": {
+          "description": "Optional terminal status override (default: Committed, Applied, Rejected, Expired).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "description": "Polling timeout in milliseconds (default 30000, max 600000).",
+          "type": "integer"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.contracts.call_and_wait",
+    "path_template": "/v1/contracts/call"
+  },
+  {
+    "description": "Read contract state (`/v1/contracts/state`) using path/paths/prefix query modes.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "include_value": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.contracts.state.get",
+    "path_template": "/v1/contracts/state"
+  },
+  {
+    "description": "List accounts with optional query filters/pagination (supports flat top-level query args).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.list",
+    "path_template": "/v1/accounts"
+  },
+  {
+    "description": "Fetch canonical account detail from the same-route account read (`account_id` shortcut supported). Defaults to JSON; set accept=application/x-norito for typed Norito.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.get",
+    "path_template": "/v1/accounts/{account_id}"
+  },
+  {
+    "description": "Fetch explorer account QR code (`account_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.qr",
+    "path_template": "/v1/explorer/accounts/{account_id}/qr"
+  },
+  {
+    "description": "Query accounts with filter/select/sort/pagination envelope (flat shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.query",
+    "path_template": "/v1/accounts/query"
+  },
+  {
+    "description": "Plan sponsored onboarding without mutating state. Send the dedicated token only as the outer MCP X-Iroha-Onboarding-Token header.",
+    "input_schema": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "version",
+            "alias",
+            "account_id"
+          ]
+        }
+      ],
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "type": "string"
+        },
+        "alias": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "alias": {
+              "type": "string"
+            },
+            "permissions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "version": {
+              "const": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "alias",
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request.",
+          "type": "object"
+        },
+        "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "const": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.onboard.plan",
+    "path_template": "/v1/accounts/onboard/plan"
+  },
+  {
+    "description": "Apply a stateless receipt returned by iroha.accounts.onboard.plan. The dedicated onboarding token is accepted only from the outer MCP request.",
+    "input_schema": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "receipt"
+          ]
+        }
+      ],
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "properties": {
+            "receipt": {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          },
+          "required": [
+            "receipt"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request.",
+          "type": "object"
+        },
+        "receipt": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.onboard",
+    "path_template": "/v1/accounts/onboard"
+  },
+  {
+    "description": "Request starter testnet funds for an existing account (`account_id` shortcut supported when `body` is omitted).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `body.account_id`.",
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw faucet request body. If provided, it takes precedence over shortcuts.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.faucet",
+    "path_template": "/v1/accounts/faucet"
+  },
+  {
+    "description": "List transactions authored by a specific account (`account_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.transactions",
+    "path_template": "/v1/accounts/{account_id}/transactions"
+  },
+  {
+    "description": "List indexed account activity, including incoming and outgoing account history.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.history",
+    "path_template": "/v1/accounts/{account_id}/history"
+  },
+  {
+    "description": "Query transactions authored by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.transactions.query",
+    "path_template": "/v1/accounts/{account_id}/transactions/query"
+  },
+  {
+    "description": "Query committed transactions with QueryEnvelope shortcuts. Intended for privileged operator and developer use.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.transactions.query",
+    "path_template": "/v1/transactions/query"
+  },
+  {
+    "description": "Query committed transactions visible to the authenticated viewer with QueryEnvelope shortcuts.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.transactions.visible.query",
+    "path_template": "/v1/transactions/visible/query"
+  },
+  {
+    "description": "List assets held by a specific account (`account_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.assets",
+    "path_template": "/v1/accounts/{account_id}/assets"
+  },
+  {
+    "description": "Query assets held by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.accounts.assets.query",
+    "path_template": "/v1/accounts/{account_id}/assets/query"
+  },
+  {
+    "description": "List permissions granted to a specific account (`account_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Convenience shortcut for `path.account_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.permissions",
+    "path_template": "/v1/accounts/{account_id}/permissions"
+  },
+  {
+    "description": "Fetch a UAID portfolio snapshot (`uaid` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_id": {
+          "description": "Optional asset-id filter.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "uaid": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "uaid"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "uaid": {
+          "description": "Convenience shortcut for `path.uaid`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.accounts.portfolio",
+    "path_template": "/v1/accounts/{uaid}/portfolio"
+  },
+  {
+    "description": "List domains with optional flat pagination/query fields.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.domains.list",
+    "path_template": "/v1/domains"
+  },
+  {
+    "description": "Fetch explorer domain detail (`domain_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "domain": {
+          "description": "Alias for `domain_id`.",
+          "type": "string"
+        },
+        "domain_id": {
+          "description": "Convenience shortcut for `path.domain_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "domain_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "domain_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.domains.get",
+    "path_template": "/v1/explorer/domains/{domain_id}"
+  },
+  {
+    "description": "Query domains with filter/select/sort/pagination envelope (flat shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.domains.query",
+    "path_template": "/v1/domains/query"
+  },
+  {
+    "description": "List subscription plans with optional flat query filters.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.subscriptions.plans.list",
+    "path_template": "/v1/subscriptions/plans"
+  },
+  {
+    "description": "Create a subscription plan (`body` payload).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Subscription plan payload. When omitted, `{}` is submitted.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.plans.create",
+    "path_template": "/v1/subscriptions/plans"
+  },
+  {
+    "description": "List subscriptions with optional flat query filters.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "owned_by": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.subscriptions.list",
+    "path_template": "/v1/subscriptions"
+  },
+  {
+    "description": "Build an unsigned subscription creation draft for local signing (`body` required).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription creation draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "billing_trigger_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "first_charge_ms": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "grant_usage_to_provider": {
+              "type": "boolean"
+            },
+            "plan_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "subscription_id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "usage_trigger_id": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "authority",
+            "subscription_id",
+            "plan_id"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.create",
+    "path_template": "/v1/subscriptions"
+  },
+  {
+    "description": "Fetch subscription detail (`subscription_id`/`id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `subscription_id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "subscription_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "subscription_id"
+          ],
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Convenience shortcut for `path.subscription_id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.subscriptions.get",
+    "path_template": "/v1/subscriptions/{subscription_id}"
+  },
+  {
+    "description": "Build an unsigned subscription pause draft for local signing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription action draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "authority"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Exact subscription NFT identifier.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.pause",
+    "path_template": "/v1/subscriptions/{subscription_id}/pause"
+  },
+  {
+    "description": "Build an unsigned subscription resume draft for local signing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription action draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "charge_at_ms": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "authority"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Exact subscription NFT identifier.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.resume",
+    "path_template": "/v1/subscriptions/{subscription_id}/resume"
+  },
+  {
+    "description": "Build an unsigned subscription cancellation draft for local signing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription action draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "cancel_mode": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "const": "immediate"
+                    },
+                    "value": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "mode",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "mode": {
+                      "const": "period_end"
+                    },
+                    "value": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "mode",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "required": [
+            "authority",
+            "cancel_mode"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Exact subscription NFT identifier.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.cancel",
+    "path_template": "/v1/subscriptions/{subscription_id}/cancel"
+  },
+  {
+    "description": "Build an unsigned subscription keep-active draft for local signing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription action draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "authority"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Exact subscription NFT identifier.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.keep",
+    "path_template": "/v1/subscriptions/{subscription_id}/keep"
+  },
+  {
+    "description": "Record subscription usage (`subscription_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Optional usage payload. When omitted, `{}` is submitted.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `subscription_id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "subscription_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "subscription_id"
+          ],
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Convenience shortcut for `path.subscription_id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.usage",
+    "path_template": "/v1/subscriptions/{subscription_id}/usage"
+  },
+  {
+    "description": "Build an unsigned subscription charge-now draft for local signing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body": {
+          "additionalProperties": false,
+          "description": "Exact first-release subscription action draft request. Private keys are forbidden.",
+          "properties": {
+            "authority": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "charge_at_ms": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "authority"
+          ],
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "subscription_id": {
+          "description": "Exact subscription NFT identifier.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subscription_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.subscriptions.charge_now",
+    "path_template": "/v1/subscriptions/{subscription_id}/charge-now"
+  },
+  {
+    "description": "List asset definitions with optional flat pagination/sort/filter query fields.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "filter": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "sort": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.assets.definitions",
+    "path_template": "/v1/assets/definitions"
+  },
+  {
+    "description": "Fetch explorer asset definition detail (`definition_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "definition_id": {
+          "description": "Convenience shortcut for `path.definition_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "definition_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "definition_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.assets.definitions.get",
+    "path_template": "/v1/explorer/asset-definitions/{definition_id}"
+  },
+  {
+    "description": "Query asset definitions with QueryEnvelope shortcuts when `body` is omitted.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.assets.definitions.query",
+    "path_template": "/v1/assets/definitions/query"
+  },
+  {
+    "description": "List asset holders for one definition (`definition_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "definition_id": {
+          "description": "Convenience shortcut for `path.definition_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "definition_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "definition_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.assets.holders",
+    "path_template": "/v1/assets/{definition_id}/holders"
+  },
+  {
+    "description": "Query asset holders for one definition (flat `definition_id` + QueryEnvelope shortcuts supported). Supports exact aggregate DSL queries, for example PAYNET PKR alias users grouped by `primary_alias_domain` with `distinct_count(account_id)` and `sum(quantity)`. Production aggregate reads serve local DA projection shards as `query_source=projection_da_cache` and hydrate missing shards from approved SoraFS providers as `query_source=projection_da_hydrated`; incomplete projections return `projection_archive_unavailable` instead of scanning live holders. `live_debug` requires an explicit debug opt-in.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "definition_id": {
+          "description": "Convenience shortcut for `path.definition_id`.",
+          "type": "string"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "definition_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "definition_id"
+          ],
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.assets.holders.query",
+    "path_template": "/v1/assets/{definition_id}/holders/query"
+  },
+  {
+    "description": "Fetch explorer asset detail (`asset_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_id": {
+          "description": "Convenience shortcut for `path.asset_id`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `asset_id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "asset_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "asset_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.assets.get",
+    "path_template": "/v1/explorer/assets/{asset_id}"
+  },
+  {
+    "description": "List NFTs from chain state (`/v1/nfts`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.nfts.chain.list",
+    "path_template": "/v1/nfts"
+  },
+  {
+    "description": "Fetch explorer NFT detail (`nft_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `nft_id`.",
+          "type": "string"
+        },
+        "nft_id": {
+          "description": "Convenience shortcut for `path.nft_id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "nft_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "nft_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.nfts.get",
+    "path_template": "/v1/explorer/nfts/{nft_id}"
+  },
+  {
+    "description": "Query NFTs with filter/select/sort/pagination envelope (flat shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.nfts.query",
+    "path_template": "/v1/nfts/query"
+  },
+  {
+    "description": "List RWA lots from chain state (`/v1/rwas`).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.rwas.chain.list",
+    "path_template": "/v1/rwas"
+  },
+  {
+    "description": "Fetch explorer RWA detail (`rwa_id` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "id": {
+          "description": "Alias for `rwa_id`.",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "rwa_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "rwa_id"
+          ],
+          "type": "object"
+        },
+        "rwa_id": {
+          "description": "Convenience shortcut for `path.rwa_id`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.rwas.get",
+    "path_template": "/v1/explorer/rwas/{rwa_id}"
+  },
+  {
+    "description": "Query RWA lots with filter/select/sort/pagination envelope (flat shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "aggregate": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "body": {
+          "additionalProperties": true,
+          "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields.",
+          "type": "object"
+        },
+        "fetch_size": {
+          "type": "integer"
+        },
+        "filter": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "pagination": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "query": {
+          "type": "string"
+        },
+        "select": {},
+        "sort": {
+          "items": {},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.rwas.query",
+    "path_template": "/v1/rwas/query"
+  },
+  {
+    "description": "Submit a versioned SignedQuery encoded as canonical Norito bytes in `body_base64`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body_base64": {
+          "description": "Base64/base64url encoded versioned SignedQuery bytes.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "body_base64"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.queries.submit",
+    "path_template": "/v1/query"
+  },
+  {
+    "description": "List explorer transactions with optional flat query filters.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "authority": {
+          "type": "string"
+        },
+        "block": {
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.transactions.list",
+    "path_template": "/v1/explorer/transactions"
+  },
+  {
+    "description": "Fetch explorer transaction detail (`hash` shortcut supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "hash": {
+          "description": "Convenience shortcut for `path.hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "hash"
+              ]
+            },
+            {
+              "required": [
+                "transaction_hash"
+              ]
+            }
+          ],
+          "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "transaction_hash": {
+              "description": "Alias for `path.hash`.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.transactions.get",
+    "path_template": "/v1/explorer/transactions/{hash}"
+  },
+  {
+    "description": "List explorer instructions with optional flat query filters.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "asset_id": {
+          "type": "string"
+        },
+        "authority": {
+          "type": "string"
+        },
+        "block": {
+          "type": "integer"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer"
+        },
+        "per_page": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "transaction_hash": {
+          "type": "string"
+        },
+        "transaction_status": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.instructions.list",
+    "path_template": "/v1/explorer/instructions"
+  },
+  {
+    "description": "Fetch explorer instruction detail (`hash` + `index` shortcuts supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "hash": {
+          "description": "Convenience shortcut for `path.hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "index": {
+          "description": "Convenience shortcut for `path.index`.",
+          "type": "integer"
+        },
+        "instruction_index": {
+          "description": "Alias for `index`.",
+          "type": "integer"
+        },
+        "path": {
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "hash",
+                "index"
+              ]
+            },
+            {
+              "required": [
+                "transaction_hash",
+                "index"
+              ]
+            }
+          ],
+          "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "transaction_hash": {
+              "description": "Alias for `path.hash`.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.instructions.get",
+    "path_template": "/v1/explorer/instructions/{hash}/{index}"
+  },
+  {
+    "description": "List explorer blocks with optional flat query filters.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "page": {
+          "type": "integer"
+        },
+        "per_page": {
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.blocks.list",
+    "path_template": "/v1/explorer/blocks"
+  },
+  {
+    "description": "Fetch explorer block detail (`identifier` shortcut and block aliases supported).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "block_hash": {
+          "description": "Alias for `identifier` using a block hash.",
+          "type": "string"
+        },
+        "block_height": {
+          "description": "Alias for `identifier` using numeric block height.",
+          "type": "integer"
+        },
+        "block_identifier": {
+          "description": "Alias for `identifier`."
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "identifier": {
+          "description": "Convenience shortcut for `path.identifier` (hash or height)."
+        },
+        "path": {
+          "additionalProperties": false,
+          "properties": {
+            "identifier": {}
+          },
+          "required": [
+            "identifier"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.blocks.get",
+    "path_template": "/v1/explorer/blocks/{identifier}"
+  },
+  {
+    "description": "Submit a versioned SignedTransaction encoded as canonical Norito bytes in `body_base64`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body_base64": {
+          "description": "Base64/base64url encoded versioned SignedTransaction bytes.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "body_base64"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.transactions.submit",
+    "path_template": "/v1/pipeline/transactions"
+  },
+  {
+    "description": "Submit a versioned SignedTransaction from canonical `body_base64` bytes and poll pipeline status until a configured terminal status (`Applied` by default).",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "body_base64": {
+          "description": "Base64/base64url encoded versioned SignedTransaction bytes.",
+          "type": "string"
+        },
+        "hash": {
+          "description": "Optional known transaction hash; if omitted the tool attempts to decode it from the submission receipt.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "poll_interval_ms": {
+          "description": "Polling interval in milliseconds (default 500, minimum 50).",
+          "type": "integer"
+        },
+        "status_accept": {
+          "description": "Optional Accept header for status polling calls (defaults to application/json).",
+          "type": "string"
+        },
+        "terminal_statuses": {
+          "description": "Optional terminal status override (default: Applied). Include Rejected or Expired to inspect those failure outcomes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "description": "Polling timeout in milliseconds (default 30000, max 600000).",
+          "type": "integer"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "body_base64"
+      ],
+      "type": "object"
+    },
+    "method": "post",
+    "name": "iroha.transactions.submit_and_wait",
+    "path_template": "/v1/pipeline/transactions"
+  },
+  {
+    "description": "Poll typed pipeline status for an existing transaction hash until a terminal state. Defaults to JSON; set status_accept=application/x-norito for typed Norito.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "hash": {
+          "description": "Convenience shortcut for `query.hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "poll_interval_ms": {
+          "description": "Polling interval in milliseconds (default 500, minimum 50).",
+          "type": "integer"
+        },
+        "query": {
+          "additionalProperties": false,
+          "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "transaction_hash": {
+              "description": "Alias for `query.hash`.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "status_accept": {
+          "description": "Optional Accept header for status polling calls (defaults to application/json).",
+          "type": "string"
+        },
+        "terminal_statuses": {
+          "description": "Optional terminal status override (default: Applied). Include Rejected or Expired to inspect those failure outcomes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "description": "Polling timeout in milliseconds (default 30000, max 600000).",
+          "type": "integer"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.transactions.wait",
+    "path_template": "/v1/pipeline/transactions/status"
+  },
+  {
+    "description": "Get the latest typed pipeline status for a submitted transaction hash (`hash`/`transaction_hash` shortcuts supported). Defaults to JSON; set accept=application/x-norito for typed Norito.",
+    "input_schema": {
+      "additionalProperties": true,
+      "properties": {
+        "accept": {
+          "type": "string"
+        },
+        "hash": {
+          "description": "Convenience shortcut for `query.hash`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": false,
+          "properties": {
+            "hash": {
+              "type": "string"
+            },
+            "transaction_hash": {
+              "description": "Alias for `query.hash`.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "transaction_hash": {
+          "description": "Alias for `hash`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "method": "get",
+    "name": "iroha.transactions.status",
+    "path_template": "/v1/pipeline/transactions/status"
+  }
+]

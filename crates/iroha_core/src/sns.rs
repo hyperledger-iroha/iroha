@@ -3055,6 +3055,70 @@ mod tests {
         }
     }
 
+    fn state_with_catalog() -> State {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        state
+    }
+
+    fn register_test_name(
+        state: &State,
+        suffix_id: u16,
+        label: &str,
+        owner: &AccountId,
+    ) -> Result<NameRecordV1, SnsError> {
+        apply_with_state_block(state, |tx| {
+            register_name(
+                tx,
+                RegisterNameInput {
+                    selector: NameSelectorV1 {
+                        version: NameSelectorV1::VERSION,
+                        suffix_id,
+                        label: label.to_owned(),
+                    },
+                    owner: owner.clone(),
+                    controllers: vec![controller(owner)],
+                    term_years: 1,
+                    pricing_class_hint: None,
+                    payment: default_payment(owner),
+                    metadata: Metadata::default(),
+                },
+            )
+        })
+    }
+
+    fn assert_error_contains(error: &SnsError, expected: &str) {
+        assert!(
+            error.to_string().contains(expected),
+            "unexpected error: {error}"
+        );
+    }
+
+    fn name_record(
+        selector: NameSelectorV1,
+        owner: &AccountId,
+        pricing_class: u8,
+        expires_at_ms: u64,
+        grace_expires_at_ms: u64,
+        redemption_expires_at_ms: u64,
+    ) -> NameRecordV1 {
+        NameRecordV1::new(
+            selector,
+            owner.clone(),
+            vec![controller(owner)],
+            pricing_class,
+            0,
+            expires_at_ms,
+            grace_expires_at_ms,
+            redemption_expires_at_ms,
+            Metadata::default(),
+        )
+    }
+
     fn dataspace_record(
         alias: &str,
         owner: &AccountId,
@@ -3063,17 +3127,13 @@ mod tests {
         redemption_expires_at_ms: u64,
     ) -> (NameSelectorV1, NameRecordV1) {
         let selector = selector_for_dataspace_alias(alias).expect("selector");
-        let address = AccountAddress::from_account_id(owner).expect("account address");
-        let record = NameRecordV1::new(
+        let record = name_record(
             selector.clone(),
-            owner.clone(),
-            vec![NameControllerV1::account(&address)],
-            0,
+            owner,
             10,
             expires_at_ms,
             grace_expires_at_ms,
             redemption_expires_at_ms,
-            Metadata::default(),
         );
         (selector, record)
     }
@@ -3110,17 +3170,7 @@ mod tests {
         let owner = owner();
         let account = Account::new(owner.clone()).build(&owner);
         let mut world = World::with([], [account], []);
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
-            0,
-            100,
-            200,
-            300,
-            Metadata::default(),
-        );
+        let record = name_record(selector.clone(), &owner, 0, 100, 200, 300);
         world
             .smart_contract_state_mut_for_testing()
             .insert(record_storage_key(&selector), record.encode());
@@ -3162,17 +3212,9 @@ mod tests {
                 .expect("dataspace id metadata key"),
             iroha_primitives::json::Json::new(dataspace.as_u64()),
         );
-        let dataspace_record = NameRecordV1::new(
-            dataspace_selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
-            0,
-            100,
-            200,
-            300,
-            metadata,
-        );
+        let mut dataspace_record =
+            name_record(dataspace_selector.clone(), &owner, 0, 100, 200, 300);
+        dataspace_record.metadata = metadata;
         let mut world = World::default();
         world.smart_contract_state_mut_for_testing().insert(
             record_storage_key(&dataspace_selector),
@@ -3213,17 +3255,7 @@ mod tests {
         let account = Account::new(owner.clone()).build(&owner);
         let other_account = Account::new(other.clone()).build(&owner);
         let mut world = World::with([], [account, other_account], []);
-        let mut record = NameRecordV1::new(
-            selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
-            0,
-            100,
-            200,
-            300,
-            Metadata::default(),
-        );
+        let mut record = name_record(selector.clone(), &owner, 0, 100, 200, 300);
         let key = record_storage_key(&selector);
         world
             .smart_contract_state_mut_for_testing()
@@ -3313,17 +3345,7 @@ mod tests {
             ],
             [],
         );
-        let mut lease = NameRecordV1::new(
-            selector.clone(),
-            active.clone(),
-            vec![controller(&active)],
-            0,
-            0,
-            100,
-            200,
-            300,
-            Metadata::default(),
-        );
+        let mut lease = name_record(selector.clone(), &active, 0, 100, 200, 300);
         let storage_key = record_storage_key(&selector);
         world
             .smart_contract_state_mut_for_testing()
@@ -3434,17 +3456,7 @@ mod tests {
             AccountAlias::domainless("ambiguous".parse().expect("label"), DataSpaceId::UNIVERSAL);
         let second_selector =
             selector_for_account_alias(&second_alias, &catalog).expect("selector");
-        let second_lease = NameRecordV1::new(
-            second_selector.clone(),
-            unrelated.clone(),
-            vec![controller(&unrelated)],
-            0,
-            0,
-            100,
-            200,
-            300,
-            Metadata::default(),
-        );
+        let second_lease = name_record(second_selector.clone(), &unrelated, 0, 100, 200, 300);
         world
             .smart_contract_state_mut_for_testing()
             .insert(record_storage_key(&second_selector), second_lease.encode());
@@ -3479,38 +3491,20 @@ mod tests {
     #[test]
     fn sns_namespace_from_path_rejects_unknown_value() {
         let err = SnsNamespace::from_path("mystery").expect_err("unknown path must fail");
-        assert!(
-            err.to_string().contains("unknown SNS namespace"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "unknown SNS namespace");
     }
 
     #[test]
     fn sns_namespace_from_suffix_id_rejects_unknown_value() {
         let err = SnsNamespace::from_suffix_id(0xFFFF).expect_err("unknown suffix id must fail");
-        assert!(
-            err.to_string().contains("unsupported SNS suffix id"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "unsupported SNS suffix id");
     }
 
     #[test]
     fn active_dataspace_owner_reads_from_world_storage() {
         let catalog = dataspace_catalog();
-        let selector = selector_for_dataspace_alias("banking").expect("selector");
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
-        let mut record = NameRecordV1::new(
-            selector.clone(),
-            owner.clone(),
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
+        let (selector, mut record) = dataspace_record("banking", &owner, 110, 210, 310);
         record.metadata.insert(
             SNS_DATASPACE_ID_METADATA_KEY
                 .parse()
@@ -3533,20 +3527,8 @@ mod tests {
     #[test]
     fn active_dataspace_id_rejects_conflicting_static_and_dynamic_mappings() {
         let catalog = dataspace_catalog();
-        let selector = selector_for_dataspace_alias("banking").expect("selector");
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner,
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
+        let (selector, record) = dataspace_record("banking", &owner, 110, 210, 310);
         let mut world = World::default();
         world
             .smart_contract_state_mut_for_testing()
@@ -3554,12 +3536,7 @@ mod tests {
 
         let error = resolve_active_dataspace_id_by_alias(&world.view(), &catalog, "banking", 50);
         let error = error.expect_err("conflicting directories must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains(ALIAS_CATALOG_MAPPING_CONFLICT_CODE),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, ALIAS_CATALOG_MAPPING_CONFLICT_CODE);
         assert_eq!(
             active_dataspace_id_by_alias(&world.view(), &catalog, "banking", 50),
             None
@@ -3568,7 +3545,8 @@ mod tests {
 
     #[test]
     fn active_dataspace_id_accepts_matching_static_and_dynamic_mappings() {
-        let selector = selector_for_dataspace_alias("banking").expect("selector");
+        let owner = another_owner();
+        let (selector, record) = dataspace_record("banking", &owner, 110, 210, 310);
         let expected_id = DataSpaceId::from_hash(&selector.name_hash());
         let catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
             id: expected_id,
@@ -3577,19 +3555,6 @@ mod tests {
             fault_tolerance: 1,
         }])
         .expect("matching dataspace catalog");
-        let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner,
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
         let mut world = World::default();
         world
             .smart_contract_state_mut_for_testing()
@@ -3605,20 +3570,8 @@ mod tests {
     #[test]
     fn active_dataspace_id_accepts_explicit_dynamic_id_matching_static_catalog() {
         let catalog = dataspace_catalog();
-        let selector = selector_for_dataspace_alias("banking").expect("selector");
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
-        let mut record = NameRecordV1::new(
-            selector.clone(),
-            owner,
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
+        let (selector, mut record) = dataspace_record("banking", &owner, 110, 210, 310);
         record.metadata.insert(
             SNS_DATASPACE_ID_METADATA_KEY
                 .parse()
@@ -3652,21 +3605,9 @@ mod tests {
     #[test]
     fn active_dataspace_id_derives_from_dynamic_sns_alias() {
         let catalog = dataspace_catalog();
-        let selector = selector_for_dataspace_alias("alpha").expect("selector");
-        let expected_id = DataSpaceId::from_hash(&selector.name_hash());
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner,
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
+        let (selector, record) = dataspace_record("alpha", &owner, 110, 210, 310);
+        let expected_id = DataSpaceId::from_hash(&selector.name_hash());
         let mut world = World::default();
         world
             .smart_contract_state_mut_for_testing()
@@ -3692,22 +3633,10 @@ mod tests {
     fn active_dataspace_alias_by_id_rejects_multiple_dynamic_names() {
         let catalog = dataspace_catalog();
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
         let shared_id = DataSpaceId::new(42);
         let mut world = World::default();
         for alias in ["alpha", "beta"] {
-            let selector = selector_for_dataspace_alias(alias).expect("selector");
-            let mut record = NameRecordV1::new(
-                selector.clone(),
-                owner.clone(),
-                vec![NameControllerV1::account(&address)],
-                0,
-                10,
-                110,
-                210,
-                310,
-                Metadata::default(),
-            );
+            let (selector, mut record) = dataspace_record(alias, &owner, 110, 210, 310);
             record.metadata.insert(
                 SNS_DATASPACE_ID_METADATA_KEY
                     .parse()
@@ -3721,32 +3650,15 @@ mod tests {
 
         let error = resolve_active_dataspace_alias_by_id(&world.view(), &catalog, shared_id, 50)
             .expect_err("one id must not select between multiple active names");
-        assert!(
-            error
-                .to_string()
-                .contains(ALIAS_CATALOG_MAPPING_CONFLICT_CODE),
-            "unexpected error: {error}"
-        );
+        assert_error_contains(&error, ALIAS_CATALOG_MAPPING_CONFLICT_CODE);
     }
 
     #[test]
     fn active_dataspace_alias_by_id_rejects_static_dynamic_name_collision() {
         let catalog = dataspace_catalog();
-        let selector = selector_for_dataspace_alias("banking").expect("selector");
         let owner = another_owner();
-        let address = AccountAddress::from_account_id(&owner).expect("account address");
         let conflicting_id = DataSpaceId::new(8);
-        let mut record = NameRecordV1::new(
-            selector.clone(),
-            owner,
-            vec![NameControllerV1::account(&address)],
-            0,
-            10,
-            110,
-            210,
-            310,
-            Metadata::default(),
-        );
+        let (selector, mut record) = dataspace_record("banking", &owner, 110, 210, 310);
         record.metadata.insert(
             SNS_DATASPACE_ID_METADATA_KEY
                 .parse()
@@ -3932,11 +3844,7 @@ mod tests {
             &payment_asset_literal,
         )
         .expect_err("read-only quote must not virtually retarget a stale policy");
-        assert!(
-            err.to_string()
-                .contains("does not match configured Nexus fee asset"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "does not match configured Nexus fee asset");
 
         let stored_policy =
             policy_by_id(&world.view(), ACCOUNT_ALIAS_SUFFIX_ID).expect("stored policy");
@@ -3974,16 +3882,13 @@ mod tests {
             AccountAlias::domainless("treasury".parse().expect("label"), DataSpaceId::new(7));
         let owner = owner();
         let selector = selector_for_account_alias(&alias, &catalog).expect("selector");
-        let record = NameRecordV1::new(
+        let record = name_record(
             selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
+            &owner,
             1,
             5_000,
             5_000 + (30 * MS_PER_DAY),
             5_000 + (90 * MS_PER_DAY),
-            Metadata::default(),
         );
         let mut world = World::default();
         seed_default_namespace_policies(&mut world);
@@ -3995,10 +3900,7 @@ mod tests {
         let err = quote_account_alias_registration(&view, &catalog, &alias, &owner, 1, None, 100)
             .expect_err("existing registration must be rejected");
 
-        assert!(
-            err.to_string().contains("already registered"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "already registered");
     }
 
     #[test]
@@ -4008,16 +3910,13 @@ mod tests {
             AccountAlias::domainless("merchant".parse().expect("label"), DataSpaceId::new(7));
         let owner = owner();
         let selector = selector_for_account_alias(&alias, &catalog).expect("selector");
-        let record = NameRecordV1::new(
+        let record = name_record(
             selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
+            &owner,
             1,
             5_000,
             5_000 + (30 * MS_PER_DAY),
             5_000 + (90 * MS_PER_DAY),
-            Metadata::default(),
         );
         let mut world = World::default();
         seed_default_namespace_policies(&mut world);
@@ -4044,16 +3943,13 @@ mod tests {
             AccountAlias::domainless("merchant".parse().expect("label"), DataSpaceId::new(7));
         let owner = owner();
         let selector = selector_for_account_alias(&alias, &catalog).expect("selector");
-        let mut record = NameRecordV1::new(
+        let mut record = name_record(
             selector.clone(),
-            owner.clone(),
-            vec![controller(&owner)],
-            0,
+            &owner,
             1,
             5_000,
             5_000 + (30 * MS_PER_DAY),
             5_000 + (90 * MS_PER_DAY),
-            Metadata::default(),
         );
         record.status = NameStatus::Tombstoned(NameTombstoneStateV1 {
             reason: "retired".to_owned(),
@@ -4068,10 +3964,7 @@ mod tests {
         let err = quote_account_alias_renewal(&view, &catalog, &alias, 1, 4_000)
             .expect_err("tombstoned registration must not renew");
 
-        assert!(
-            err.to_string().contains("tombstoned"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "tombstoned");
     }
 
     #[test]
@@ -4372,33 +4265,12 @@ mod tests {
 
     #[test]
     fn register_name_persists_account_alias_record_in_state() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = another_owner();
 
-        let record = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
-                        label: "treasury@banking".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("register name");
+        let record =
+            register_test_name(&state, ACCOUNT_ALIAS_SUFFIX_ID, "treasury@banking", &owner)
+                .expect("register name");
 
         let view = state.view();
         let fetched = record_by_selector(view.world(), &record.selector).expect("stored record");
@@ -4409,88 +4281,29 @@ mod tests {
 
     #[test]
     fn register_name_rejects_duplicate_domain_registration() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
-        apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "duplicate.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("first registration");
+        register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "duplicate.universal", &owner)
+            .expect("first registration");
 
-        let err = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "duplicate.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect_err("duplicate registration must fail");
+        let err = register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "duplicate.universal", &owner)
+            .expect_err("duplicate registration must fail");
 
-        assert!(
-            err.to_string().contains("already registered"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "already registered");
     }
 
     #[test]
     fn register_name_accepts_underscore_account_alias_labels() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
-        let record = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
-                        label: "pk_gov_pharmacy@paynet".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
+        let record = register_test_name(
+            &state,
+            ACCOUNT_ALIAS_SUFFIX_ID,
+            "pk_gov_pharmacy@paynet",
+            &owner,
+        )
         .expect("register underscore account alias name");
 
         assert_eq!(record.selector.label, "pk_gov_pharmacy@paynet");
@@ -4504,35 +4317,13 @@ mod tests {
         use iroha_data_model::block::BlockHeader;
         use nonzero_ext::nonzero;
 
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
         assert_eq!(state.transactions_latest_height_for_testing(), 0);
 
-        apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: ACCOUNT_ALIAS_SUFFIX_ID,
-                        label: "ops@banking".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("register name");
+        register_test_name(&state, ACCOUNT_ALIAS_SUFFIX_ID, "ops@banking", &owner)
+            .expect("register name");
 
         assert_eq!(
             state.transactions_latest_height_for_testing(),
@@ -4560,37 +4351,16 @@ mod tests {
     fn sns_state_block_uses_wall_clock_lifecycle_time() {
         use std::time::SystemTime;
 
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
         let before_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("system clock after unix epoch")
             .as_millis() as u64;
 
-        let record = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "soraswap.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("register name");
+        let record =
+            register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "soraswap.universal", &owner)
+                .expect("register name");
 
         assert!(
             record.registered_at_ms >= before_ms.saturating_sub(1_000),
@@ -4604,93 +4374,31 @@ mod tests {
 
     #[test]
     fn register_domain_name_rejects_bare_domain_literal() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
-        let err = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "soraswap".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect_err("bare domain labels must be rejected");
+        let err = register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "soraswap", &owner)
+            .expect_err("bare domain labels must be rejected");
 
-        assert!(
-            err.to_string().contains("domain.dataspace"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "domain.dataspace");
     }
 
     #[test]
     fn register_domain_name_reserved_label_requires_steward() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = another_owner();
         let steward = fixtures::steward_account();
 
-        let err = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "treasury.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect_err("non-steward should not claim reserved domain label");
-        assert!(
-            err.to_string().contains("reserved"),
-            "unexpected error: {err}"
-        );
+        let err = register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "treasury.universal", &owner)
+            .expect_err("non-steward should not claim reserved domain label");
+        assert_error_contains(&err, "reserved");
 
-        let record = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "treasury.universal".to_owned(),
-                    },
-                    owner: steward.clone(),
-                    controllers: vec![controller(&steward)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&steward),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
+        let record = register_test_name(
+            &state,
+            DOMAIN_NAME_SUFFIX_ID,
+            "treasury.universal",
+            &steward,
+        )
         .expect("steward should keep reserved domain label");
         assert_eq!(record.owner, steward);
     }
@@ -4784,10 +4492,7 @@ mod tests {
             enforce_reserved_label_assignment(SnsNamespace::Domain, &policy, &selector, &owner, 0)
                 .expect_err("unassigned reserved labels must reject registration");
 
-        assert!(
-            err.to_string().contains("label `custody` is reserved"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "label `custody` is reserved");
     }
 
     #[test]
@@ -4807,12 +4512,7 @@ mod tests {
 
     #[test]
     fn register_domain_name_allows_released_reserved_label() {
-        let mut state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let mut state = state_with_catalog();
         let steward = fixtures::steward_account();
         let mut policy = {
             let view = state.view();
@@ -4830,25 +4530,9 @@ mod tests {
             .insert(policy_storage_key(DOMAIN_NAME_SUFFIX_ID), policy.encode());
 
         let owner = another_owner();
-        let record = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "treasury.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("released reserved labels should allow registration");
+        let record =
+            register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "treasury.universal", &owner)
+                .expect("released reserved labels should allow registration");
 
         assert_eq!(record.owner, owner);
     }
@@ -4895,10 +4579,7 @@ mod tests {
             selector_for_namespace_literal(SnsNamespace::Domain, "treasury", &dataspace_catalog())
                 .expect_err("bare domain literal must fail");
 
-        assert!(
-            err.to_string().contains("domain.dataspace"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "domain.dataspace");
     }
 
     #[test]
@@ -4934,101 +4615,39 @@ mod tests {
         );
         let owner = owner();
 
-        let err = apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: 0xFFFF,
-                        label: "mystery".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect_err("unknown suffix ids must be rejected");
+        let err = register_test_name(&state, 0xFFFF, "mystery", &owner)
+            .expect_err("unknown suffix ids must be rejected");
 
-        assert!(
-            err.to_string().contains("unsupported SNS suffix id"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "unsupported SNS suffix id");
     }
 
     #[test]
     fn set_name_lease_expiry_rejects_past_timestamp() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
-        apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "leasepast.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
-        .expect("register name");
+        register_test_name(&state, DOMAIN_NAME_SUFFIX_ID, "leasepast.universal", &owner)
+            .expect("register name");
 
         let err = apply_with_state_block(&state, |tx| {
             set_name_lease_expiry(tx, SnsNamespace::Domain, "leasepast.universal", 0)
         })
         .expect_err("past expiry must fail");
 
-        assert!(
-            err.to_string().contains("lease_expiry_ms must be greater"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "lease_expiry_ms must be greater");
     }
 
     #[test]
     fn set_name_lease_expiry_updates_lifecycle_windows() {
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = dataspace_catalog();
+        let state = state_with_catalog();
         let owner = owner();
 
-        apply_with_state_block(&state, |tx| {
-            register_name(
-                tx,
-                RegisterNameInput {
-                    selector: NameSelectorV1 {
-                        version: NameSelectorV1::VERSION,
-                        suffix_id: DOMAIN_NAME_SUFFIX_ID,
-                        label: "leasefuture.universal".to_owned(),
-                    },
-                    owner: owner.clone(),
-                    controllers: vec![controller(&owner)],
-                    term_years: 1,
-                    pricing_class_hint: None,
-                    payment: default_payment(&owner),
-                    metadata: Metadata::default(),
-                },
-            )
-        })
+        register_test_name(
+            &state,
+            DOMAIN_NAME_SUFFIX_ID,
+            "leasefuture.universal",
+            &owner,
+        )
         .expect("register name");
 
         let future_expiry_ms = SystemTime::now()
@@ -5063,10 +4682,7 @@ mod tests {
             selector_for_dataspace_alias(RESERVED_UNIVERSAL_DATASPACE_ALIAS).expect("selector");
         let err = ensure_selector_is_mutable(&selector)
             .expect_err("reserved universal selector must reject every mutation path");
-        assert!(
-            err.to_string().contains("immutable"),
-            "unexpected error: {err}"
-        );
+        assert_error_contains(&err, "immutable");
     }
 
     #[test]
@@ -5102,5 +4718,9 @@ mod tests {
         .expect("fetch record");
 
         assert!(matches!(fetched.status, NameStatus::Redemption));
+    }
+
+    mod active_dataspace_alias_tests {
+        include!("sns/active_dataspace_alias_tests.rs");
     }
 }

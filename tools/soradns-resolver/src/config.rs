@@ -747,48 +747,7 @@ mod tests {
         let temp_bundle = NamedTempFile::new().expect("bundle file");
         let temp_rad = NamedTempFile::new().expect("rad file");
         let config_json = format!(
-            r#"{{
-  "resolver_id": "resolver.sora.test",
-  "region": "global",
-  "bundle_sources": [
-    {{
-      "kind": "file",
-      "value": {{
-        "path": "{}"
-      }}
-    }}
-  ],
-  "rad_sources": [
-    {{
-      "kind": "file",
-      "value": {{
-        "path": "{}"
-      }}
-    }}
-  ],
-  "doh_listen": ["127.0.0.1:8443"],
-  "dot_listen": ["127.0.0.1:853"],
-  "event_listen": "127.0.0.1:9000",
-  "static_zones": [
-    {{
-      "domain": "example.sora",
-      "records": [
-        {{
-          "type": "A",
-          "value": {{"ttl": 300, "address": "192.0.2.1"}}
-        }}
-      ],
-      "freeze": {{
-        "state": "soft",
-        "ticket": "SNS-DF-123",
-        "expires_at": "2026-03-01T00:00:00Z",
-        "notes": ["guardian review"]
-      }}
-    }}
-  ],
-  "event_log_path": "resolver.log",
-  "sync_interval_secs": 45
-}}"#,
+            concat!(include_str!("fixtures/v1/resolver-01.json.in"), r#"}}"#),
             temp_bundle.path().display(),
             temp_rad.path().display()
         );
@@ -812,14 +771,10 @@ mod tests {
 
     #[test]
     fn empty_bundle_sources_rejected() {
-        let file = write_config(
-            r#"{
-  "resolver_id": "resolver.sora.test",
-  "region": "global",
-  "bundle_sources": [],
-  "rad_sources": []
-}"#,
-        );
+        let file = write_config(concat!(
+            include_str!("fixtures/v1/resolver-02.json.in"),
+            r#"}"#
+        ));
         let config = ResolverConfig::load_from_path(file.path()).expect("config loads");
         let err = config.validate().expect_err("validation should fail");
         expect!["at least one bundle source is required"].assert_eq(&err.to_string());
@@ -830,12 +785,7 @@ mod tests {
         let temp_bundle = NamedTempFile::new().expect("bundle file");
         let temp_rad = NamedTempFile::new().expect("rad file");
         let config_json = format!(
-            r#"{{
-  "resolver_id": "resolver.default",
-  "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}"}}}}]
-}}"#,
+            concat!(include_str!("fixtures/v1/resolver-03.json.in"), r#"}}"#),
             temp_bundle.path().display(),
             temp_rad.path().display()
         );
@@ -852,13 +802,7 @@ mod tests {
         let temp_bundle = NamedTempFile::new().expect("bundle file");
         let temp_rad = NamedTempFile::new().expect("rad file");
         let config_json = format!(
-            r#"{{
-  "resolver_id": "resolver.zero",
-  "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
-  "sync_interval_secs": 0
-}}"#,
+            concat!(include_str!("fixtures/v1/resolver-04.json.in"), r#"}}"#),
             temp_bundle.path().display(),
             temp_rad.path().display()
         );
@@ -872,12 +816,7 @@ mod tests {
         let temp_bundle = NamedTempFile::new().expect("bundle file");
         let temp_rad = NamedTempFile::new().expect("rad file");
         let config_json = format!(
-            r#"{{
-  "resolver_id": "resolver.override",
-  "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}"}}}}]
-}}"#,
+            concat!(include_str!("fixtures/v1/resolver-05.json.in"), r#"}}"#),
             temp_bundle.path().display(),
             temp_rad.path().display()
         );
@@ -894,12 +833,7 @@ mod tests {
         let temp_bundle = NamedTempFile::new().expect("bundle file");
         let temp_rad = NamedTempFile::new().expect("rad file");
         let config_json = format!(
-            r#"{{
-  "resolver_id": "resolver.override.zero",
-  "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}"}}}}]
-}}"#,
+            concat!(include_str!("fixtures/v1/resolver-06.json.in"), r#"}}"#),
             temp_bundle.path().display(),
             temp_rad.path().display()
         );

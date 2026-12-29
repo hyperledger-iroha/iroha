@@ -68,6 +68,7 @@ pub use core::{
         select_layout_flags_for_size_with as select_layout_flags_with,
     },
     to_bytes, to_bytes_auto, to_bytes_in, to_compressed_bytes, with_decode_limits,
+    with_decode_limits_scope,
 };
 
 #[cfg(feature = "parallel-decode")]
@@ -493,7 +494,7 @@ pub mod codec {
         {
             let _fg = core::DecodeFlagsGuard::enter(flags);
             let mut encoder = core::Encoder::new(&mut counting);
-            NoritoSerialize::serialize(value, &mut encoder).expect("encode pass 1");
+            NoritoSerialize::serialize(value, &mut encoder)?;
         }
         #[cfg(feature = "adaptive-telemetry")]
         let __pass1_ns = __t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -579,6 +580,19 @@ pub mod codec {
             }
         }
 
+        struct AlwaysFails;
+
+        impl NoritoSerialize for AlwaysFails {
+            fn serialize(
+                &self,
+                _encoder: &mut crate::core::Encoder<'_>,
+            ) -> Result<(), crate::Error> {
+                Err(crate::Error::Message(
+                    "intentional serializer failure".into(),
+                ))
+            }
+        }
+
         #[derive(Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
         struct AdaptiveFixedFields {
             tag: u8,
@@ -610,11 +624,22 @@ pub mod codec {
         }
 
         #[test]
-        fn seq_encodes_with_len_hints() {
+        fn seq_encoding_does_not_trust_len_hints() {
             HINT_CALLS.store(0, Ordering::Relaxed);
             let items = vec![Hinted(1), Hinted(2), Hinted(3)];
-            let _ = items.encode();
-            assert!(HINT_CALLS.load(Ordering::Relaxed) > 0);
+            assert_eq!(items.encode().last(), Some(&3));
+            assert_eq!(HINT_CALLS.load(Ordering::Relaxed), 0);
+        }
+
+        #[test]
+        fn adaptive_writer_propagates_serializer_errors() {
+            let mut out = Vec::new();
+            let error = super::encode_adaptive_into(&AlwaysFails, &mut out)
+                .expect_err("fallible writer API must propagate serializer errors");
+            assert!(
+                matches!(error, crate::Error::Message(message) if message == "intentional serializer failure")
+            );
+            assert!(out.is_empty());
         }
 
         #[test]
@@ -1020,6 +1045,8 @@ pub mod json {
 
     use url::Url;
 
+    mod exact_string;
+
     pub use super::{
         JsonDeserialize as Deserialize, JsonDeserialize, JsonSerialize as Serialize, JsonSerialize,
     };
@@ -1284,6 +1311,12 @@ pub mod json {
             limit: usize,
             context: &'static str,
         },
+        /// An active decode scope rejected allocation or structural work.
+        #[error("JSON decode resource limit exceeded")]
+        DecodeResourceLimit,
+        /// A fallible allocation needed by the JSON decoder failed.
+        #[error("JSON decode allocation failed")]
+        AllocationFailed,
         #[error("invalid utf8")]
         InvalidUtf8,
         #[error("{0}")]
@@ -1310,7 +1343,55 @@ pub mod json {
                 field: field.into(),
             }
         }
+
+        /// Return whether decoding stopped at a caller-provided resource bound.
+        #[doc(hidden)]
+        #[must_use]
+        pub const fn is_decode_resource_limit(&self) -> bool {
+            matches!(
+                self,
+                Self::DecodeResourceLimit
+                    | Self::AllocationFailed
+                    | Self::NestingDepthExceeded { .. }
+            )
+        }
+
+        /// Convert a core decode-budget failure without copying its diagnostics.
+        #[doc(hidden)]
+        pub fn from_decode_resource(error: crate::core::Error) -> Self {
+            if error.is_decode_resource_limit() {
+                Self::DecodeResourceLimit
+            } else {
+                Self::AllocationFailed
+            }
+        }
     }
+
+    mod bounded;
+    mod canonical_base64;
+    mod validated;
+    pub use bounded::{
+        BoundedJsonError, FastJsonWrite, JsonWriteSink, to_json_bounded, to_json_bounded_boxed,
+        write_json_display_to, write_json_string_to, write_json_unbounded,
+    };
+    #[doc(hidden)]
+    pub use canonical_base64::{
+        write_bare_norito_base64_json, write_bare_norito_base64_json_to, write_base64_json,
+        write_base64_json_to, write_canonical_base64_json, write_canonical_base64_json_to,
+        write_with_unbounded_sink,
+    };
+    #[doc(hidden)]
+    pub use validated::write_validated_json_to;
+
+    /// Stream bytes as one uppercase-hex JSON string through a checked sink.
+    #[doc(hidden)]
+    pub fn write_upper_hex_json_string_to(
+        bytes: &[u8],
+        output: &mut dyn JsonWriteSink,
+    ) -> Result<(), BoundedJsonError> {
+        bounded::write_hex_to(bytes, output)
+    }
+
     impl From<String> for Error {
         fn from(s: String) -> Self {
             Error::Message(s)
@@ -2418,7 +2499,7 @@ pub mod json {
     /// Convert a native JSON `Value` into `T` using `JsonDeserialize`.
     pub fn from_value<T: JsonDeserialize>(v: Value) -> Result<T, Error> {
         let result = T::json_from_value(&v);
-        drop_json_values_iteratively(vec![v]);
+        drop_json_value_iteratively(v);
         result
     }
 
@@ -2484,90 +2565,26 @@ pub mod json {
         Ok(())
     }
 
-    fn drop_json_values_iteratively(mut pending: Vec<Value>) {
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Array(mut values) => pending.append(&mut values),
-                Value::Object(values) => pending.extend(values.into_values()),
-                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-            }
-        }
+    fn try_decode_vec_with_capacity<T>(entries: usize) -> Result<Vec<T>, Error> {
+        let requested_bytes = entries
+            .checked_mul(core::mem::size_of::<T>())
+            .ok_or(Error::DecodeResourceLimit)?;
+        crate::core::reserve_decode_allocation(requested_bytes)
+            .map_err(Error::from_decode_resource)?;
+        exact_string::allocate(entries)
     }
 
-    struct IterativeValueDropGuard(Option<Value>);
-
-    impl IterativeValueDropGuard {
-        fn new(value: Value) -> Self {
-            Self(Some(value))
-        }
-
-        fn take(&mut self) -> Value {
-            self.0.take().expect("iterative JSON value guard is empty")
-        }
+    fn try_decode_string_copy(value: &str) -> Result<String, Error> {
+        crate::core::reserve_decode_allocation(value.len()).map_err(Error::from_decode_resource)?;
+        let mut decoded = exact_string::allocate(value.len())?;
+        decoded.extend_from_slice(value.as_bytes());
+        // SAFETY: `value` is UTF-8 and was copied without modification.
+        Ok(unsafe { String::from_utf8_unchecked(decoded) })
     }
 
-    impl Drop for IterativeValueDropGuard {
-        fn drop(&mut self) {
-            if let Some(value) = self.0.take() {
-                drop_json_values_iteratively(vec![value]);
-            }
-        }
-    }
-
-    enum ValueParseFrame {
-        Array {
-            values: Vec<Value>,
-            child_depth: usize,
-        },
-        Object {
-            values: Map,
-            key: Option<String>,
-            child_depth: usize,
-        },
-    }
-
-    impl ValueParseFrame {
-        fn append_values_to(self, pending: &mut Vec<Value>) {
-            match self {
-                Self::Array { mut values, .. } => pending.append(&mut values),
-                Self::Object { values, .. } => pending.extend(values.into_values()),
-            }
-        }
-
-        fn finish(self) -> Value {
-            match self {
-                Self::Array { values, .. } => Value::Array(values),
-                Self::Object { values, .. } => Value::Object(values),
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct ValueParseState {
-        frames: Vec<ValueParseFrame>,
-        completed: Option<Value>,
-    }
-
-    impl ValueParseState {
-        fn take_completed(&mut self) -> Value {
-            self.completed
-                .take()
-                .expect("iterative JSON parser has no completed value")
-        }
-    }
-
-    impl Drop for ValueParseState {
-        fn drop(&mut self) {
-            let mut pending = Vec::new();
-            if let Some(value) = self.completed.take() {
-                pending.push(value);
-            }
-            for frame in self.frames.drain(..) {
-                frame.append_values_to(&mut pending);
-            }
-            drop_json_values_iteratively(pending);
-        }
-    }
+    mod value_drop;
+    pub use value_drop::drop_json_value_iteratively;
+    use value_drop::{IterativeValueDropGuard, ValueParseFrame, ValueParseState};
 
     fn parse_object_key(p: &mut Parser<'_>) -> Result<String, Error> {
         let key = p.parse_string()?;
@@ -2587,7 +2604,11 @@ pub mod json {
             Close,
         }
 
-        let mut state = ValueParseState::default();
+        p.skip_ws();
+        let (profile, _) = preflight::value_profile_at_depth(p.input(), p.position(), depth)
+            .map_err(|error| p.lexical_preflight_error(error))?;
+        let frame_capacity = profile.max_nesting_depth().saturating_sub(depth);
+        let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
         let mut next_depth = depth;
         'parse: loop {
             ensure_json_value_depth(next_depth)?;
@@ -2600,15 +2621,17 @@ pub mod json {
                 }
                 Some(b't') | Some(b'f') => Some(Value::Bool(p.parse_bool()?)),
                 Some(b'[') => {
+                    let entries = p.preflight_container_entries(b'[')?;
+                    let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
                     p.skip_ws();
                     if p.peek() == Some(b']') {
                         p.bump();
-                        Some(Value::Array(Vec::new()))
+                        Some(Value::Array(values))
                     } else {
                         let child_depth = next_depth.saturating_add(1);
                         state.frames.push(ValueParseFrame::Array {
-                            values: Vec::new(),
+                            values,
                             child_depth,
                         });
                         next_depth = child_depth;
@@ -2616,6 +2639,9 @@ pub mod json {
                     }
                 }
                 Some(b'{') => {
+                    let entries = p.preflight_container_entries(b'{')?;
+                    crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
+                        .map_err(Error::from_decode_resource)?;
                     p.bump();
                     p.skip_ws();
                     if p.peek() == Some(b'}') {
@@ -2859,6 +2885,10 @@ pub mod json {
         use super::*;
         use crate::json;
 
+        fn nested_null(wrappers: usize) -> String {
+            format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers))
+        }
+
         #[test]
         fn owned_value_decode_depth_guard_is_bounded_and_restores() {
             let guards = (0..crate::core::MAX_OWNED_VALUE_DECODE_DEPTH)
@@ -2879,19 +2909,11 @@ pub mod json {
 
         #[test]
         fn value_parser_enforces_structural_nesting_limit() {
-            let at_limit = format!(
-                "{}null{}",
-                "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH - 1),
-                "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH - 1)
-            );
+            let at_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH - 1);
             let value = parse_value(&at_limit).expect("JSON nesting at the limit must decode");
-            drop_json_values_iteratively(vec![value]);
+            drop_json_value_iteratively(value);
 
-            let over_limit = format!(
-                "{}null{}",
-                "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH),
-                "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH)
-            );
+            let over_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH);
             match parse_value(&over_limit) {
                 Err(Error::NestingDepthExceeded {
                     depth,
@@ -2899,7 +2921,7 @@ pub mod json {
                     context: "JSON value",
                 }) if depth == MAX_JSON_VALUE_NESTING_DEPTH + 1 => {}
                 Ok(value) => {
-                    drop_json_values_iteratively(vec![value]);
+                    drop_json_value_iteratively(value);
                     panic!("owned parser accepted over-limit nesting");
                 }
                 Err(error) => panic!("owned parser returned wrong over-limit error: {error}"),
@@ -3048,7 +3070,7 @@ pub mod json {
         fn strict_validator_accounts_for_an_enclosing_document_depth() {
             let root_depth = 4;
             let wrappers = MAX_JSON_VALUE_NESTING_DEPTH - root_depth;
-            let at_limit = format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers));
+            let at_limit = nested_null(wrappers);
             validate_json_at_depth(&at_limit, root_depth)
                 .expect("fragment at the enclosing-document depth boundary must pass");
 
@@ -3085,7 +3107,7 @@ pub mod json {
                 let value = parse_value(valid).unwrap_or_else(|error| {
                     panic!("owned parser rejected valid JSON {valid:?}: {error}")
                 });
-                drop_json_values_iteratively(vec![value]);
+                drop_json_value_iteratively(value);
             }
 
             for invalid in [
@@ -3132,7 +3154,7 @@ pub mod json {
                 .stack_size(128 * 1024)
                 .spawn(|| -> Result<(), String> {
                     let wrappers = crate::core::MAX_OWNED_VALUE_DECODE_DEPTH - 1;
-                    let at_255 = format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers));
+                    let at_255 = nested_null(wrappers);
                     validate_json(&at_255).map_err(|error| error.to_string())?;
                     let value = parse_value(&at_255).map_err(|error| error.to_string())?;
                     let mut cursor = &value;
@@ -3152,7 +3174,7 @@ pub mod json {
                     if rendered != at_255 {
                         return Err("iterative JSON writer changed the boundary value".to_owned());
                     }
-                    drop_json_values_iteratively(vec![value]);
+                    drop_json_value_iteratively(value);
 
                     let value = from_json::<Value>(&at_255).map_err(|error| error.to_string())?;
                     let raw = from_value::<RawValue>(value).map_err(|error| error.to_string())?;
@@ -3164,7 +3186,7 @@ pub mod json {
                     match from_json::<Value>(&trailing) {
                         Err(Error::TrailingCharacters { .. }) => {}
                         Ok(value) => {
-                            drop_json_values_iteratively(vec![value]);
+                            drop_json_value_iteratively(value);
                             return Err(
                                 "typed Value parser accepted trailing characters".to_owned()
                             );
@@ -3181,19 +3203,15 @@ pub mod json {
                         return Err("validator accepted a trailing comma".to_owned());
                     }
                     if let Ok(value) = parse_value(&invalid_256th_wrapper) {
-                        drop_json_values_iteratively(vec![value]);
+                        drop_json_value_iteratively(value);
                         return Err("owned parser accepted a trailing comma".to_owned());
                     }
 
-                    let over_limit = format!(
-                        "{}null{}",
-                        "[".repeat(MAX_JSON_VALUE_NESTING_DEPTH),
-                        "]".repeat(MAX_JSON_VALUE_NESTING_DEPTH)
-                    );
+                    let over_limit = nested_null(MAX_JSON_VALUE_NESTING_DEPTH);
                     match parse_value(&over_limit) {
                         Err(Error::NestingDepthExceeded { .. }) => {}
                         Ok(value) => {
-                            drop_json_values_iteratively(vec![value]);
+                            drop_json_value_iteratively(value);
                             return Err("owned parser accepted over-limit nesting".to_owned());
                         }
                         Err(error) => {
@@ -3502,6 +3520,67 @@ pub mod json {
         out.push('"');
     }
 
+    #[inline]
+    fn write_json_ascii_escape(byte: u8, out: &mut String, short_controls: bool) {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 if short_controls => out.push_str("\\b"),
+            0x0C if short_controls => out.push_str("\\f"),
+            byte if byte < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+            _ => out.push(byte as char),
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", feature = "simd-accel")
+    ))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_json_string_avx2(s: &str, out: &mut String) {
+        use core::arch::x86_64::*;
+        unsafe {
+            out.reserve(s.len() + 2);
+            out.push('"');
+            let bytes = s.as_bytes();
+            let mut i = 0usize;
+            let v_quote = _mm256_set1_epi8(b'"' as i8);
+            let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+            while i < bytes.len() {
+                let remaining = bytes.len() - i;
+                if remaining >= 32 {
+                    let value = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
+                    let quote = _mm256_cmpeq_epi8(value, v_quote);
+                    let backslash = _mm256_cmpeq_epi8(value, v_bslash);
+                    let control = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), value);
+                    let specials = _mm256_or_si256(_mm256_or_si256(quote, backslash), control);
+                    let mask = _mm256_movemask_epi8(specials) as u32;
+                    if mask == 0 {
+                        out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
+                        i += 32;
+                        continue;
+                    }
+                    let plain = mask.trailing_zeros() as usize;
+                    if plain > 0 {
+                        out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + plain]));
+                        i += plain;
+                    }
+                }
+                write_json_ascii_escape(bytes[i], out, false);
+                i += 1;
+            }
+            out.push('"');
+        }
+    }
+
     pub fn write_json_string(s: &str, out: &mut String) {
         if !s.is_ascii() {
             write_json_string_charwise(s, out);
@@ -3554,24 +3633,7 @@ pub mod json {
                             }
                         }
                         // Scalar escape for the special
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => {
-                                // Should not happen; caught by NEON mask as non-special
-                                out.push(b as char);
-                            }
-                        }
+                        write_json_ascii_escape(bytes[i], out, false);
                         i += 1;
                     }
                     out.push('"');
@@ -3584,59 +3646,8 @@ pub mod json {
         // x86_64 AVX2 fast path using vector compares + movemask
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
-            unsafe fn write_avx2(s: &str, out: &mut String) {
-                use core::arch::x86_64::*;
-                unsafe {
-                    out.reserve(s.len() + 2);
-                    out.push('"');
-                    let bytes = s.as_bytes();
-                    let mut i = 0usize;
-                    let v_quote = _mm256_set1_epi8(b'"' as i8);
-                    let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                    while i < bytes.len() {
-                        let rem = bytes.len() - i;
-                        if rem >= 32 {
-                            let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                            let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                            let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                            // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                            let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                            let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                            let mask = _mm256_movemask_epi8(specials) as u32;
-                            if mask == 0 {
-                                out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                i += 32;
-                                continue;
-                            } else {
-                                let tz = mask.trailing_zeros() as usize;
-                                if tz > 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + tz]));
-                                    i += tz;
-                                }
-                            }
-                        }
-                        let b = bytes[i];
-                        match b {
-                            b'"' => out.push_str("\\\""),
-                            b'\\' => out.push_str("\\\\"),
-                            b'\n' => out.push_str("\\n"),
-                            b'\r' => out.push_str("\\r"),
-                            b'\t' => out.push_str("\\t"),
-                            c if c < 0x20 => {
-                                out.push_str("\\u00");
-                                const HEX: &[u8; 16] = b"0123456789abcdef";
-                                out.push(HEX[(c >> 4) as usize] as char);
-                                out.push(HEX[(c & 0x0F) as usize] as char);
-                            }
-                            _ => out.push(b as char),
-                        }
-                        i += 1;
-                    }
-                    out.push('"');
-                }
-            }
             unsafe {
-                write_avx2(s, out);
+                write_json_string_avx2(s, out);
             }
             return;
         }
@@ -3648,62 +3659,8 @@ pub mod json {
         ))]
         {
             if std::is_x86_feature_detected!("avx2") {
-                #[target_feature(enable = "avx2")]
-                unsafe fn write_avx2_rt(s: &str, out: &mut String) {
-                    use core::arch::x86_64::*;
-                    unsafe {
-                        out.reserve(s.len() + 2);
-                        out.push('"');
-                        let bytes = s.as_bytes();
-                        let mut i = 0usize;
-                        let v_quote = _mm256_set1_epi8(b'"' as i8);
-                        let v_bslash = _mm256_set1_epi8(b'\\' as i8);
-                        while i < bytes.len() {
-                            let rem = bytes.len() - i;
-                            if rem >= 32 {
-                                let v = _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i);
-                                let is_q = _mm256_cmpeq_epi8(v, v_quote);
-                                let is_b = _mm256_cmpeq_epi8(v, v_bslash);
-                                // ctrl < 0x20: compare signed; emulate by subtracting 0x20 and test negative
-                                let ctrl = _mm256_cmpgt_epi8(_mm256_set1_epi8(0x20i8), v);
-                                let specials = _mm256_or_si256(_mm256_or_si256(is_q, is_b), ctrl);
-                                let mask = _mm256_movemask_epi8(specials) as u32;
-                                if mask == 0 {
-                                    out.push_str(std::str::from_utf8_unchecked(&bytes[i..i + 32]));
-                                    i += 32;
-                                    continue;
-                                } else {
-                                    let tz = mask.trailing_zeros() as usize;
-                                    if tz > 0 {
-                                        out.push_str(std::str::from_utf8_unchecked(
-                                            &bytes[i..i + tz],
-                                        ));
-                                        i += tz;
-                                    }
-                                }
-                            }
-                            let b = bytes[i];
-                            match b {
-                                b'"' => out.push_str("\\\""),
-                                b'\\' => out.push_str("\\\\"),
-                                b'\n' => out.push_str("\\n"),
-                                b'\r' => out.push_str("\\r"),
-                                b'\t' => out.push_str("\\t"),
-                                c if c < 0x20 => {
-                                    out.push_str("\\u00");
-                                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                                    out.push(HEX[(c >> 4) as usize] as char);
-                                    out.push(HEX[(c & 0x0F) as usize] as char);
-                                }
-                                _ => out.push(b as char),
-                            }
-                            i += 1;
-                        }
-                        out.push('"');
-                    }
-                }
                 unsafe {
-                    write_avx2_rt(s, out);
+                    write_json_string_avx2(s, out);
                 }
                 return;
             }
@@ -3741,22 +3698,7 @@ pub mod json {
                 if j == bytes.len() {
                     break;
                 }
-                match bytes[j] {
-                    b'"' => out.push_str("\\\""),
-                    b'\\' => out.push_str("\\\\"),
-                    b'\n' => out.push_str("\\n"),
-                    b'\r' => out.push_str("\\r"),
-                    b'\t' => out.push_str("\\t"),
-                    0x08 => out.push_str("\\b"),
-                    0x0C => out.push_str("\\f"),
-                    c if c < 0x20 => {
-                        out.push_str("\\u00");
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        out.push(HEX[(c >> 4) as usize] as char);
-                        out.push(HEX[(c & 0x0F) as usize] as char);
-                    }
-                    _ => unreachable!(),
-                }
+                write_json_ascii_escape(bytes[j], out, true);
                 i = j + 1;
             }
             out.push('"');
@@ -3767,11 +3709,17 @@ pub mod json {
     pub trait JsonSerialize {
         /// Serialize `self` into `out` as JSON.
         fn json_serialize(&self, out: &mut String);
-    }
 
-    impl JsonSerialize for bool {
-        fn json_serialize(&self, out: &mut String) {
-            out.push_str(if *self { "true" } else { "false" });
+        /// Serialize `self` into a checked JSON sink.
+        ///
+        /// Manual serializers retain their ordinary behaviour but fail closed
+        /// for bounded sinks until they explicitly implement this method.
+        fn json_serialize_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+            let Some(unbounded) = out.unbounded_output() else {
+                return Err(BoundedJsonError::Unsupported);
+            };
+            self.json_serialize(unbounded);
+            Ok(())
         }
     }
 
@@ -3849,11 +3797,6 @@ pub mod json {
         write_u128_json(out, v as u128)
     }
     #[inline]
-    fn write_u32_json(out: &mut String, v: u32) {
-        write_u64_json(out, v as u64)
-    }
-
-    #[inline]
     fn write_i64_json(out: &mut String, v: i64) {
         if v >= 0 {
             write_u64_json(out, v as u64);
@@ -3863,90 +3806,19 @@ pub mod json {
         }
     }
 
-    impl JsonSerialize for core::num::NonZeroU128 {
-        fn json_serialize(&self, out: &mut String) {
-            write_u128_json(out, self.get());
-        }
-    }
-    impl JsonSerialize for core::num::NonZeroU64 {
-        fn json_serialize(&self, out: &mut String) {
-            write_u64_json(out, self.get());
-        }
-    }
-    impl JsonSerialize for core::num::NonZeroU32 {
-        fn json_serialize(&self, out: &mut String) {
-            write_u32_json(out, self.get());
-        }
-    }
-    impl JsonSerialize for core::num::NonZeroU16 {
-        fn json_serialize(&self, out: &mut String) {
-            write_u32_json(out, self.get() as u32);
-        }
-    }
-    impl JsonSerialize for core::num::NonZeroUsize {
-        fn json_serialize(&self, out: &mut String) {
-            write_u64_json(out, self.get() as u64);
-        }
-    }
-    impl JsonSerialize for str {
-        fn json_serialize(&self, out: &mut String) {
-            write_json_string(self, out);
-        }
-    }
-
-    impl JsonSerialize for std::time::Duration {
-        fn json_serialize(&self, out: &mut String) {
-            out.push('{');
-            out.push_str("\"secs\":");
-            JsonSerialize::json_serialize(&self.as_secs(), out);
-            out.push(',');
-            out.push_str("\"nanos\":");
-            JsonSerialize::json_serialize(&self.subsec_nanos(), out);
-            out.push('}');
-        }
-    }
-    impl<T: JsonSerialize> JsonSerialize for Option<T> {
-        fn json_serialize(&self, out: &mut String) {
-            match self {
-                Some(v) => v.json_serialize(out),
-                None => out.push_str("null"),
-            }
-        }
-    }
-    impl JsonSerialize for () {
-        fn json_serialize(&self, out: &mut String) {
-            out.push_str("null");
-        }
-    }
-    impl<T: JsonSerialize> JsonSerialize for Vec<T> {
-        fn json_serialize(&self, out: &mut String) {
-            out.push('[');
-            let mut first = true;
-            for v in self {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                v.json_serialize(out);
-            }
-            out.push(']');
-        }
-    }
-
-    impl FastJsonWrite for Value {
-        fn write_json(&self, out: &mut String) {
-            write_value_to_string(self, out, false, 0);
-        }
-    }
-
     impl<T: JsonDeserialize> JsonDeserialize for Box<T> {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
-            T::json_deserialize(parser).map(Box::new)
+            crate::core::reserve_decode_box_allocation::<T>()
+                .map_err(Error::from_decode_resource)?;
+            let value = T::json_deserialize(parser)?;
+            Ok(Box::new(value))
         }
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             let _depth_guard = OwnedValueDecodeDepthGuard::enter()?;
+            crate::core::reserve_decode_box_allocation::<T>()
+                .map_err(Error::from_decode_resource)?;
             T::json_from_value(value).map(Box::new)
         }
     }
@@ -3959,26 +3831,13 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
-                return Ok(s.to_owned().into_boxed_str());
+                return try_decode_string_copy(s).map(String::into_boxed_str);
             }
             String::json_from_value(value).map(String::into_boxed_str)
         }
 
         fn json_from_map_key(key: &str) -> Result<Self, Error> {
-            Ok(key.to_owned().into_boxed_str())
-        }
-    }
-
-    impl<T: JsonSerialize + ?Sized> FastJsonWrite for Box<T> {
-        fn write_json(&self, out: &mut String) {
-            (**self).json_serialize(out);
-        }
-    }
-
-    /// Bridge: any type with a typed writer can serve as a JSON serializer.
-    impl<T: FastJsonWrite> JsonSerialize for T {
-        fn json_serialize(&self, out: &mut String) {
-            self.write_json(out)
+            try_decode_string_copy(key).map(String::into_boxed_str)
         }
     }
 
@@ -4254,6 +4113,138 @@ pub mod json {
         String::from_utf8(out).map_err(|_| Error::InvalidUtf8)
     }
 
+    fn read_json_hex_quad(
+        input: &str,
+        index: &mut usize,
+        end: usize,
+        require_within_end: bool,
+    ) -> Result<u32, Error> {
+        if require_within_end && *index + 4 > end {
+            let (byte, line, col) = pos_from_offset(input, *index);
+            return Err(Error::EofHex { byte, line, col });
+        }
+        let bytes = input.as_bytes();
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let offset = *index;
+            let hex = bytes.get(offset).copied().ok_or_else(|| {
+                let (byte, line, col) = pos_from_offset(input, offset);
+                Error::EofHex { byte, line, col }
+            })?;
+            let digit = match hex {
+                b'0'..=b'9' => (hex - b'0') as u32,
+                b'a'..=b'f' => (hex - b'a' + 10) as u32,
+                b'A'..=b'F' => (hex - b'A' + 10) as u32,
+                _ => {
+                    let (byte, line, col) = pos_from_offset(input, offset);
+                    return Err(Error::InvalidHex { byte, line, col });
+                }
+            };
+            value = (value << 4) | digit;
+            *index += 1;
+        }
+        Ok(value)
+    }
+
+    fn unescape_json_segment(
+        input: &str,
+        start: usize,
+        end: usize,
+        require_hex_within_end: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(end - start);
+        let mut index = start;
+        while index < end {
+            let byte = bytes[index];
+            if byte != b'\\' {
+                if byte < 0x20 {
+                    let (byte, line, col) = pos_from_offset(input, index);
+                    return Err(Error::ControlInString { byte, line, col });
+                }
+                out.push(byte);
+                index += 1;
+                continue;
+            }
+
+            index += 1;
+            let escape = bytes.get(index).copied().ok_or_else(|| {
+                let (byte, line, col) = pos_from_offset(input, index);
+                Error::EofEscape { byte, line, col }
+            })?;
+            index += 1;
+            match escape {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let hi = read_json_hex_quad(input, &mut index, end, require_hex_within_end)?;
+                    let codepoint = if (0xd800..=0xdbff).contains(&hi) {
+                        if index + 6 > end || bytes[index] != b'\\' || bytes[index + 1] != b'u' {
+                            let (byte, line, col) = pos_from_offset(input, index.min(end));
+                            return Err(Error::WithPos {
+                                msg: "expected low surrogate",
+                                byte,
+                                line,
+                                col,
+                            });
+                        }
+                        index += 2;
+                        let lo =
+                            read_json_hex_quad(input, &mut index, end, require_hex_within_end)?;
+                        if !(0xdc00..=0xdfff).contains(&lo) {
+                            let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                            return Err(Error::WithPos {
+                                msg: "invalid low surrogate",
+                                byte,
+                                line,
+                                col,
+                            });
+                        }
+                        0x10000 + (((hi - 0xd800) << 10) | (lo - 0xdc00))
+                    } else if (0xdc00..=0xdfff).contains(&hi) {
+                        let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                        return Err(Error::WithPos {
+                            msg: "unexpected low surrogate",
+                            byte,
+                            line,
+                            col,
+                        });
+                    } else {
+                        hi
+                    };
+                    let character = char::from_u32(codepoint).ok_or_else(|| {
+                        let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                        Error::WithPos {
+                            msg: "invalid codepoint",
+                            byte,
+                            line,
+                            col,
+                        }
+                    })?;
+                    let mut encoded = [0u8; 4];
+                    let len = character.encode_utf8(&mut encoded).len();
+                    out.extend_from_slice(&encoded[..len]);
+                }
+                _ => {
+                    let (byte, line, col) = pos_from_offset(input, index.saturating_sub(1));
+                    return Err(Error::WithPos {
+                        msg: "bad escape",
+                        byte,
+                        line,
+                        col,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// A minimal JSON parser over `&str`.
     #[derive(Clone, Copy)]
     pub struct Parser<'a> {
@@ -4488,6 +4479,7 @@ pub mod json {
         /// Parse a JSON string with escaping support.
         pub fn parse_string(&mut self) -> Result<String, Error> {
             self.skip_ws();
+            let token_start = self.i;
             self.expect(b'"')?;
             // Fast path: scan for closing quote without encountering escapes or controls.
             let start = self.i;
@@ -4500,15 +4492,27 @@ pub mod json {
                     self.i = i + 1;
                     let st = std::str::from_utf8(slice)
                         .map_err(|_| self.err_at(start, "invalid utf8"))?;
-                    return Ok(st.to_string());
+                    crate::core::reserve_decode_allocation(st.len())
+                        .map_err(Error::from_decode_resource)?;
+                    let mut value = exact_string::allocate(st.len())?;
+                    value.extend_from_slice(st.as_bytes());
+                    // SAFETY: `st` was validated as UTF-8 and copied exactly.
+                    return Ok(unsafe { String::from_utf8_unchecked(value) });
                 }
                 if b == b'\\' || b < 0x20 {
                     break;
                 }
                 i += 1;
             }
-            // Slow path: build into a UTF-8 byte buffer, handling escapes
-            let mut out: Vec<u8> = Vec::with_capacity(16);
+            // Slow path: first determine the exact decoded length without
+            // allocating, then reserve and decode into that admitted buffer.
+            let decoded_bytes = {
+                let mut preflight = Parser::new_at(self.input(), token_start);
+                preflight.skip_string_bounded(usize::MAX)?
+            };
+            crate::core::reserve_decode_allocation(decoded_bytes)
+                .map_err(Error::from_decode_resource)?;
+            let mut out = exact_string::allocate(decoded_bytes)?;
             loop {
                 let b = self.bump().ok_or_else(|| {
                     let (byte, line, col) = self.pos_meta(self.i);
@@ -4654,14 +4658,14 @@ pub mod json {
                     b => out.push(b),
                 }
             }
-            let s = std::str::from_utf8(&out).map_err(|_| self.err_here("invalid utf8"))?;
-            Ok(s.to_string())
+            String::from_utf8(out).map_err(|_| self.err_here("invalid utf8"))
         }
         /// Parse a JSON array into `Vec<T>` using `JsonDeserialize` for elements.
         pub fn parse_array<T: JsonDeserialize>(&mut self) -> Result<Vec<T>, Error> {
+            let entries = self.preflight_container_entries(b'[')?;
+            let mut out = try_decode_vec_with_capacity(entries)?;
             self.skip_ws();
             self.expect(b'[')?;
-            let mut out = Vec::new();
             self.skip_ws();
             if matches!(self.peek(), Some(b']')) {
                 self.bump(); // consume ']'
@@ -4865,6 +4869,100 @@ pub mod json {
             } else {
                 let (byte, line, col) = self.pos_meta(self.i);
                 Err(Error::ExpectedColon { byte, line, col })
+            }
+        }
+
+        fn preflight_container_entries(&mut self, opening: u8) -> Result<usize, Error> {
+            self.skip_ws();
+            if self.peek() != Some(opening) {
+                let (byte, line, col) = self.pos_meta(self.i);
+                return Err(if opening == b'[' {
+                    Error::ExpectedArrayStart { byte, line, col }
+                } else {
+                    Error::ExpectedObjectStart { byte, line, col }
+                });
+            }
+            let (profile, _) = preflight::value_profile_at_depth(self.input(), self.i, 1)
+                .map_err(|error| self.lexical_preflight_error(error))?;
+            let entries = profile.root_container_entries();
+            crate::core::enforce_decode_sequence_length(
+                u64::try_from(entries).map_err(|_| Error::DecodeResourceLimit)?,
+            )
+            .map_err(Error::from_decode_resource)?;
+            Ok(entries)
+        }
+
+        /// Count and charge the entries in the next object without allocating.
+        #[doc(hidden)]
+        pub fn preflight_object_entries(&mut self) -> Result<usize, Error> {
+            self.preflight_container_entries(b'{')
+        }
+
+        /// Count and charge the entries in the next array without allocating.
+        #[doc(hidden)]
+        pub fn preflight_array_entries(&mut self) -> Result<usize, Error> {
+            self.preflight_container_entries(b'[')
+        }
+
+        /// Borrow the exact source spelling of the next JSON value.
+        ///
+        /// The value boundary is found with the allocation-free bounded
+        /// lexical scanner. This is intended for typed dispatch (notably
+        /// tagged enums) that immediately parses the borrowed fragment and
+        /// therefore must not copy an attacker-sized `content` subtree first.
+        pub fn raw_value_slice(&mut self) -> Result<&'a str, Error> {
+            self.skip_ws();
+            let start = self.i;
+            let end = preflight::value_end_at_depth(self.input(), start, 1)
+                .map_err(|error| self.lexical_preflight_error(error))?;
+            self.i = end;
+            Ok(&self.input()[start..end])
+        }
+
+        /// Skip the next JSON value with bounded stack and no owned value tree.
+        ///
+        /// Duplicate object names remain the responsibility of a typed object
+        /// decoder. The lexical walk validates the complete value grammar,
+        /// including strings, numbers, delimiters, and nesting depth.
+        pub fn skip_value_lexical(&mut self) -> Result<(), Error> {
+            self.skip_ws();
+            let start = self.i;
+            self.i = preflight::value_end_at_depth(self.input(), start, 1)
+                .map_err(|error| self.lexical_preflight_error(error))?;
+            Ok(())
+        }
+
+        fn lexical_preflight_error(&self, error: preflight::JsonPreflightError) -> Error {
+            if error.resource_kind() == Some(preflight::JsonPreflightResource::NestingDepth) {
+                return Error::NestingDepthExceeded {
+                    depth: error.attempted(),
+                    limit: error.limit(),
+                    context: "JSON value",
+                };
+            }
+            let (byte, line, col) = self.pos_meta(error.offset());
+            if error.syntax_kind() == Some(preflight::JsonPreflightSyntax::UnexpectedToken) {
+                let found = self
+                    .s
+                    .get(error.offset())
+                    .map_or(UnexpectedToken::Eof, |byte| {
+                        UnexpectedToken::Char(char::from(*byte))
+                    });
+                return Error::UnexpectedCharacter {
+                    found,
+                    byte,
+                    line,
+                    col,
+                };
+            }
+            Error::WithPos {
+                msg: error.syntax_kind().map_or(
+                    "JSON lexical counter overflow",
+                    preflight::JsonPreflightSyntax::message,
+                ),
+                byte,
+                line,
+                col,
             }
         }
 
@@ -5719,13 +5817,13 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
-                return Ok(s.to_owned());
+                return try_decode_string_copy(s);
             }
             json_from_value_via_string(value)
         }
 
         fn json_from_map_key(key: &str) -> Result<Self, Error> {
-            Ok(key.to_owned())
+            try_decode_string_copy(key)
         }
     }
 
@@ -5841,7 +5939,7 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Value::Array(items) = value {
-                let mut out = Vec::with_capacity(items.len());
+                let mut out = try_decode_vec_with_capacity(items.len())?;
                 for item in items {
                     out.push(T::json_from_value(item)?);
                 }
@@ -5857,18 +5955,35 @@ pub mod json {
         T: JsonDeserialize + Ord,
     {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let values: Vec<T> = p.parse_array()?;
+            let entries = p.preflight_container_entries(b'[')?;
+            crate::core::reserve_decode_btree_allocation::<T, ()>(entries)
+                .map_err(Error::from_decode_resource)?;
             let mut set = std::collections::BTreeSet::new();
-            for value in values {
+            p.skip_ws();
+            p.expect(b'[')?;
+            p.skip_ws();
+            if p.try_consume_char(b']')? {
+                return Ok(set);
+            }
+            loop {
+                let value = T::json_deserialize(p)?;
                 if !set.insert(value) {
                     return Err(Error::Message("duplicate element in set".into()));
                 }
+                p.skip_ws();
+                if p.try_consume_char(b',')? {
+                    continue;
+                }
+                p.expect(b']')?;
+                break;
             }
             Ok(set)
         }
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Value::Array(items) = value {
+                crate::core::reserve_decode_btree_allocation::<T, ()>(items.len())
+                    .map_err(Error::from_decode_resource)?;
                 let mut set = std::collections::BTreeSet::new();
                 for item in items {
                     let v = T::json_from_value(item)?;
@@ -5889,7 +6004,7 @@ pub mod json {
         }
 
         fn json_drop_after_error(self) {
-            drop_json_values_iteratively(vec![self]);
+            drop_json_value_iteratively(self);
         }
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
@@ -6062,9 +6177,13 @@ pub mod json {
         #[cfg(feature = "parallel-stage1")]
         use super::build_struct_index_parallel;
         use super::{
-            StructIndex, build_struct_index_scalar, extend_struct_index_scalar,
+            Stage1HelperFn, StructIndex, build_struct_index_scalar, extend_struct_index_scalar,
             stage1_helper_self_test, try_build_struct_index_with_helper, validate_accel,
         };
+
+        fn helper_passes_self_test(helper: Stage1HelperFn) -> bool {
+            stage1_helper_self_test(|input| try_build_struct_index_with_helper(input, helper))
+        }
 
         #[test]
         fn validate_accel_rejects_out_of_bounds_offsets() {
@@ -6109,22 +6228,14 @@ pub mod json {
             out_capacity: usize,
             out_len: *mut usize,
         ) -> i32 {
-            let input =
-                unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(in_ptr, len)) };
-            let mut tape = build_struct_index_scalar(input);
-            if let Some(first) = tape.offsets.first_mut() {
-                *first = first.saturating_add(1);
+            let status =
+                unsafe { stage1_helper_match(in_ptr, len, out_offsets, out_capacity, out_len) };
+            if status == 0 && unsafe { *out_len } != 0 {
+                unsafe {
+                    *out_offsets = (*out_offsets).saturating_add(1);
+                }
             }
-            unsafe {
-                *out_len = tape.offsets.len();
-            }
-            if tape.offsets.len() > out_capacity {
-                return 2;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(tape.offsets.as_ptr(), out_offsets, tape.offsets.len());
-            }
-            0
+            status
         }
 
         unsafe extern "C" fn stage1_helper_error(
@@ -6152,23 +6263,17 @@ pub mod json {
 
         #[test]
         fn stage1_helper_self_test_accepts_matching_offsets() {
-            assert!(stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_match)
-            }));
+            assert!(helper_passes_self_test(stage1_helper_match));
         }
 
         #[test]
         fn stage1_helper_self_test_rejects_mismatched_offsets() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_mismatch)
-            }));
+            assert!(!helper_passes_self_test(stage1_helper_mismatch));
         }
 
         #[test]
         fn stage1_helper_self_test_rejects_helper_errors() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_error)
-            }));
+            assert!(!helper_passes_self_test(stage1_helper_error));
         }
 
         #[test]
@@ -6258,31 +6363,31 @@ pub mod json {
             assert_eq!(parallel.offsets, scalar.offsets);
         }
 
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(feature = "simd-accel", target_arch = "aarch64")
+        ))]
+        fn pad_substring_to_lane(doc: &str, target: &str, lane: usize, width: usize) -> String {
+            let pos = doc
+                .as_bytes()
+                .windows(target.len())
+                .position(|window| window == target.as_bytes())
+                .expect("substring present");
+            let pad = (width + lane % width - pos % width) % width;
+            let mut padded = String::with_capacity(pad + doc.len());
+            padded.extend(std::iter::repeat_n(' ', pad));
+            padded.push_str(doc);
+            padded
+        }
+
         #[cfg(target_arch = "x86_64")]
         #[test]
         fn avx2_tail_resume_matches_scalar_at_string_boundary() {
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwxyz"}"#;
-                let target_sub = r#""}"#;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc =
+                pad_substring_to_lane(r#"{"s":"abcdefghijklmnopqrstuvwxyz"}"#, r#""}"#, 0, 32);
             let scalar = build_struct_index_scalar(&doc);
             let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
             assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
@@ -6294,27 +6399,12 @@ pub mod json {
             if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwx\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 29;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(
+                r#"{"s":"abcdefghijklmnopqrstuvwx\\\\"}"#,
+                r#"\\\\"}"#,
+                29,
+                32,
+            );
             let scalar = build_struct_index_scalar(&doc);
             let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
             assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
@@ -6323,25 +6413,7 @@ pub mod json {
         #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
         #[test]
         fn neon_tail_resume_matches_scalar_at_string_boundary() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnop"}"#;
-                let target_sub = r#""}"#;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(r#"{"s":"abcdefghijklmnop"}"#, r#""}"#, 0, 16);
             let scalar = build_struct_index_scalar(&doc);
             let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
             assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
@@ -6350,27 +6422,7 @@ pub mod json {
         #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
         #[test]
         fn neon_tail_resume_matches_scalar_with_backslash_carry() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklm\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 13;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
+            let doc = pad_substring_to_lane(r#"{"s":"abcdefghijklm\\\\"}"#, r#"\\\\"}"#, 13, 16);
             let scalar = build_struct_index_scalar(&doc);
             let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
             assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
@@ -6785,6 +6837,77 @@ pub mod json {
         StructIndex { offsets }
     }
 
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    const STAGE1_STRUCT_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12, 1, 12, 0, 0];
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    const STAGE1_HI_GROUP: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    fn append_stage1_mask_offsets(
+        base: usize,
+        mut quote_mask: u32,
+        structural_mask: u32,
+        backslash_mask: u32,
+        carry_bs_run_len: usize,
+        in_string: &mut bool,
+        offsets: &mut Vec<u32>,
+    ) {
+        let mut unescaped = 0u32;
+        while quote_mask != 0 {
+            let lane = quote_mask.trailing_zeros() as usize;
+            let mut run = 0usize;
+            let mut preceding = lane as isize - 1;
+            while preceding >= 0 && ((backslash_mask >> preceding as usize) & 1) == 1 {
+                run += 1;
+                preceding -= 1;
+            }
+            if preceding < 0 {
+                run += carry_bs_run_len;
+            }
+            if (run & 1) == 0 {
+                unescaped |= 1u32 << lane;
+            }
+            quote_mask &= quote_mask - 1;
+        }
+
+        let mut union = unescaped | structural_mask;
+        while union != 0 {
+            let lane = union.trailing_zeros() as usize;
+            let bit = 1u32 << lane;
+            if (unescaped & bit) != 0 {
+                *in_string = !*in_string;
+                offsets.push((base + lane) as u32);
+            } else if !*in_string {
+                offsets.push((base + lane) as u32);
+            }
+            union &= union - 1;
+        }
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(feature = "simd-accel", target_arch = "aarch64")
+    ))]
+    fn trailing_backslash_run(block: &[u8]) -> usize {
+        let mut run = 0;
+        for &byte in block.iter().rev() {
+            if byte != b'\\' {
+                break;
+            }
+            run += 1;
+        }
+        run
+    }
+
     #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
     /// NEON-accelerated structural indexer with bitboard iteration.
     ///
@@ -6827,20 +6950,10 @@ pub mod json {
 
                 // Nibble-LUT classification for structurals { } [ ] : ,
                 // Map low-nibble -> allowed high-nibble groups (bits: 1=>0x2, 2=>0x3, 4=>0x5, 8=>0x7)
-                const STRUCT_LO: [u8; 16] = [
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,  /*0xA ':' -> hi=0x3*/
-                    12, /*0xB '{' or '[' -> hi=0x7 or 0x5*/
-                    1,  /*0xC ',' -> hi=0x2*/
-                    12, /*0xD '}' or ']' -> hi=0x7 or 0x5*/
-                    0,  /*0xE */
-                    0,  /*0xF */
-                ];
-                // Map high-nibble -> group bitmask as above
-                const HI_GROUP: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
                 let lo = vandq_u8(v, vdupq_n_u8(0x0f));
                 let hi = vshrq_n_u8(v, 4);
-                let struct_lo_tbl = vld1q_u8(STRUCT_LO.as_ptr());
-                let hi_group_tbl = vld1q_u8(HI_GROUP.as_ptr());
+                let struct_lo_tbl = vld1q_u8(STAGE1_STRUCT_LO.as_ptr());
+                let hi_group_tbl = vld1q_u8(STAGE1_HI_GROUP.as_ptr());
                 let lo_map = vqtbl1q_u8(struct_lo_tbl, lo);
                 let hi_map = vqtbl1q_u8(hi_group_tbl, hi);
                 // Test for nonzero intersection per lane -> 0xFF where true
@@ -6850,56 +6963,21 @@ pub mod json {
                 // Compute mask of unescaped quotes using quote and backslash bitboards.
                 let bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
                 let bmask = to_mask(bslash);
-                let mut unescaped: u16 = 0;
-                let mut qm: u16 = qmask;
-                while qm != 0 {
-                    let tz = qm.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes via bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u16 << tz;
-                    }
-                    qm &= qm - 1; // clear lowest set bit
-                }
-
-                // Iterate union of unescaped quotes and structurals; toggle in_string on quotes
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u16 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        // structural outside string
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
+                append_stage1_mask_offsets(
+                    i,
+                    qmask.into(),
+                    smask.into(),
+                    bmask.into(),
+                    carry_bs_run_len,
+                    &mut in_string,
+                    &mut offsets,
+                );
 
                 // Trailing backslash run length becomes carry for next block
                 // We still examine the block tail directly (cheaper than reconstructing a rank prefix)
                 let mut arr = [0u8; 16];
                 vst1q_u8(arr.as_mut_ptr(), v);
-                let mut t = 0usize;
-                let mut p = 15isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
+                carry_bs_run_len = trailing_backslash_run(&arr);
                 i += 16;
             }
 
@@ -6943,15 +7021,13 @@ pub mod json {
             let mut carry_bs_run_len: usize = 0;
 
             // Prepare 32-byte lookup tables (lo/hi replicated)
-            let lo_tbl_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12, 1, 12, 0, 0];
-            let hi_tbl_16: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
             let lo_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_STRUCT_LO.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_STRUCT_LO.as_ptr() as *const __m128i),
             );
             let hi_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_HI_GROUP.as_ptr() as *const __m128i),
+                _mm_loadu_si128(STAGE1_HI_GROUP.as_ptr() as *const __m128i),
             );
             let mask_0f = _mm256_set1_epi8(0x0f_i8);
             let zero = _mm256_setzero_si256();
@@ -6961,7 +7037,7 @@ pub mod json {
                 let v = _mm256_loadu_si256(ptr);
                 // Quotes
                 let quote = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'"' as i8));
-                let mut qmask = _mm256_movemask_epi8(quote) as u32;
+                let qmask = _mm256_movemask_epi8(quote) as u32;
                 // Structurals via LUT
                 let lo = _mm256_and_si256(v, mask_0f);
                 let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
@@ -6976,54 +7052,20 @@ pub mod json {
                 let bslash = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\\' as i8));
                 let bmask = _mm256_movemask_epi8(bslash) as u32;
 
-                // Unescaped quotes: iterate only quote bits
-                let mut unescaped: u32 = 0;
-                while qmask != 0 {
-                    let tz = qmask.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes using the bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u32 << tz;
-                    }
-                    qmask &= qmask - 1;
-                }
-
-                // Iterate union and push offsets
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u32 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
+                append_stage1_mask_offsets(
+                    i,
+                    qmask,
+                    smask,
+                    bmask,
+                    carry_bs_run_len,
+                    &mut in_string,
+                    &mut offsets,
+                );
 
                 // Trailing backslash run carry: examine bytes directly for the tail
                 let mut arr = [0u8; 32];
                 _mm256_storeu_si256(arr.as_mut_ptr() as *mut __m256i, v);
-                let mut t = 0usize;
-                let mut p = 31isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
+                carry_bs_run_len = trailing_backslash_run(&arr);
                 i += 32;
             }
 
@@ -7199,7 +7241,7 @@ pub mod json {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         unsafe fn load_cuda_library() -> Option<CudaLib> {
             use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
 
@@ -7208,51 +7250,10 @@ pub mod json {
             if let Ok(exe) = env::current_exe()
                 && let Some(dir) = exe.parent()
             {
-                candidates.push(dir.join("libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("libjsonstage1_cuda.so"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
-            }
-            for path in candidates {
-                let bytes = path.as_os_str().as_bytes();
-                if bytes.contains(&0) {
-                    continue;
+                if cfg!(target_os = "macos") {
+                    candidates.push(dir.join("libjsonstage1_cuda.dylib"));
+                    candidates.push(dir.join("../lib/libjsonstage1_cuda.dylib"));
                 }
-                if let Ok(cpath) = CString::new(bytes) {
-                    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY) };
-                    if !handle.is_null() {
-                        h = handle;
-                        break;
-                    }
-                }
-            }
-            if h.is_null() {
-                return None;
-            }
-            let sym = unsafe { dlsym(h, c"json_stage1_build_tape".as_ptr()) };
-            if sym.is_null() {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            let func: super::Stage1HelperFn = unsafe { std::mem::transmute(sym) };
-            if !super::stage1_helper_self_test(|input| {
-                super::try_build_struct_index_with_helper(input, func)
-            }) {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            Some(CudaLib { _handle: h, func })
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-
-            let mut h = std::ptr::null_mut();
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
                 candidates.push(dir.join("libjsonstage1_cuda.so"));
                 candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
             }
@@ -7346,7 +7347,7 @@ pub mod json {
             None
         }
 
-        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos")), windows)))]
+        #[cfg(not(any(unix, windows)))]
         unsafe fn load_cuda_library() -> Option<CudaLib> {
             None
         }
@@ -7704,11 +7705,6 @@ pub mod json {
             let mut h_crc: u32 = 0xFFFF_FFFF;
             #[cfg(not(feature = "crc-key-hash"))]
             let _ = &mut h_crc;
-            #[inline]
-            fn fnv_add(h: &mut u64, b: u8) {
-                *h ^= b as u64;
-                *h = h.wrapping_mul(0x100000001b3);
-            }
             #[cfg(feature = "crc-key-hash")]
             #[inline]
             fn crc32c_sw(crc: u32, b: u8) -> u32 {
@@ -7745,6 +7741,36 @@ pub mod json {
                     crc
                 }
             }
+            #[inline]
+            fn hash_add(fnv: &mut u64, crc: &mut u32, b: u8) {
+                *fnv ^= b as u64;
+                *fnv = fnv.wrapping_mul(0x100000001b3);
+                #[cfg(feature = "crc-key-hash")]
+                {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        *crc = if std::is_x86_feature_detected!("sse4.2") {
+                            unsafe { crc32c_u8_sse(*crc, b) }
+                        } else {
+                            crc32c_sw(*crc, b)
+                        };
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        *crc = if std::arch::is_aarch64_feature_detected!("crc") {
+                            unsafe { crc32c_u8_arm(*crc, b) }
+                        } else {
+                            crc32c_sw(*crc, b)
+                        };
+                    }
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    {
+                        *crc = crc32c_sw(*crc, b);
+                    }
+                }
+                #[cfg(not(feature = "crc-key-hash"))]
+                let _ = crc;
+            }
             let mut i = open_off + 1;
             while i < close_off {
                 let b = bytes[i];
@@ -7758,165 +7784,22 @@ pub mod json {
                     i += 1;
                     match esc {
                         b'"' | b'\\' | b'/' => {
-                            fnv_add(&mut h_fnv, esc);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, esc) }
-                                    } else {
-                                        crc32c_sw(h_crc, esc)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, esc) }
-                                    } else {
-                                        crc32c_sw(h_crc, esc)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, esc);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, esc);
                         }
                         b'b' => {
-                            fnv_add(&mut h_fnv, 0x08);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = 0x08u8;
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, 0x08);
                         }
                         b'f' => {
-                            fnv_add(&mut h_fnv, 0x0C);
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = 0x0Cu8;
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, 0x0C);
                         }
                         b'n' => {
-                            fnv_add(&mut h_fnv, b'\n');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\n';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\n');
                         }
                         b'r' => {
-                            fnv_add(&mut h_fnv, b'\r');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\r';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\r');
                         }
                         b't' => {
-                            fnv_add(&mut h_fnv, b'\t');
-                            #[cfg(feature = "crc-key-hash")]
-                            {
-                                let bb = b'\t';
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                        unsafe { crc32c_u8_sse(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                        unsafe { crc32c_u8_arm(h_crc, bb) }
-                                    } else {
-                                        crc32c_sw(h_crc, bb)
-                                    };
-                                }
-                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                                {
-                                    h_crc = crc32c_sw(h_crc, bb);
-                                }
-                            }
+                            hash_add(&mut h_fnv, &mut h_crc, b'\t');
                         }
                         b'u' => {
                             // Parse 4 hex digits, handle surrogate pair, hash UTF‑8
@@ -7991,34 +7874,7 @@ pub mod json {
                                 let mut buf = [0u8; 4];
                                 let s = ch.encode_utf8(&mut buf);
                                 for &bb in s.as_bytes() {
-                                    fnv_add(&mut h_fnv, bb);
-                                    #[cfg(feature = "crc-key-hash")]
-                                    {
-                                        #[cfg(target_arch = "x86_64")]
-                                        {
-                                            h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                                unsafe { crc32c_u8_sse(h_crc, bb) }
-                                            } else {
-                                                crc32c_sw(h_crc, bb)
-                                            };
-                                        }
-                                        #[cfg(target_arch = "aarch64")]
-                                        {
-                                            h_crc =
-                                                if std::arch::is_aarch64_feature_detected!("crc") {
-                                                    unsafe { crc32c_u8_arm(h_crc, bb) }
-                                                } else {
-                                                    crc32c_sw(h_crc, bb)
-                                                };
-                                        }
-                                        #[cfg(not(any(
-                                            target_arch = "x86_64",
-                                            target_arch = "aarch64"
-                                        )))]
-                                        {
-                                            h_crc = crc32c_sw(h_crc, bb);
-                                        }
-                                    }
+                                    hash_add(&mut h_fnv, &mut h_crc, bb);
                                 }
                             } else {
                                 let (byte, line, col) =
@@ -8043,30 +7899,7 @@ pub mod json {
                         }
                     }
                 } else {
-                    fnv_add(&mut h_fnv, b);
-                    #[cfg(feature = "crc-key-hash")]
-                    {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            h_crc = if std::is_x86_feature_detected!("sse4.2") {
-                                unsafe { crc32c_u8_sse(h_crc, b) }
-                            } else {
-                                crc32c_sw(h_crc, b)
-                            };
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            h_crc = if std::arch::is_aarch64_feature_detected!("crc") {
-                                unsafe { crc32c_u8_arm(h_crc, b) }
-                            } else {
-                                crc32c_sw(h_crc, b)
-                            };
-                        }
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                        {
-                            h_crc = crc32c_sw(h_crc, b);
-                        }
-                    }
+                    hash_add(&mut h_fnv, &mut h_crc, b);
                     i += 1;
                 }
             }
@@ -8468,147 +8301,7 @@ pub mod json {
                         return Ok(StrRef::Borrowed(s));
                     }
                     // slow path: unescape into arena (supports surrogate pairs)
-                    let mut out = Vec::with_capacity(i - start);
-                    let mut j = start;
-                    while j < i {
-                        match b[j] {
-                            b'\\' => {
-                                j += 1;
-                                if j >= i {
-                                    let (byte, line, col) = pos_from_offset(self.input, j);
-                                    return Err(Error::EofEscape { byte, line, col });
-                                }
-                                let esc = b[j];
-                                j += 1;
-                                match esc {
-                                    b'"' => out.push(b'"'),
-                                    b'\\' => out.push(b'\\'),
-                                    b'/' => out.push(b'/'),
-                                    b'b' => out.push(0x08),
-                                    b'f' => out.push(0x0C),
-                                    b'n' => out.push(b'\n'),
-                                    b'r' => out.push(b'\r'),
-                                    b't' => out.push(b'\t'),
-                                    b'u' => {
-                                        if j + 4 > i {
-                                            let (byte, line, col) = pos_from_offset(self.input, j);
-                                            return Err(Error::EofHex { byte, line, col });
-                                        }
-                                        // Read high 16-bit code unit
-                                        let mut hi: u32 = 0;
-                                        for _ in 0..4 {
-                                            let h = b[j];
-                                            hi = (hi << 4)
-                                                | match h {
-                                                    b'0'..=b'9' => (h - b'0') as u32,
-                                                    b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                    b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                    _ => {
-                                                        let (byte, line, col) =
-                                                            pos_from_offset(self.input, j);
-                                                        return Err(Error::InvalidHex {
-                                                            byte,
-                                                            line,
-                                                            col,
-                                                        });
-                                                    }
-                                                };
-                                            j += 1;
-                                        }
-                                        let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                                            // High surrogate: require a following \uDC00..\uDFFF
-                                            if j + 6 > i || b[j] != b'\\' || b[j + 1] != b'u' {
-                                                let (byte, line, col) =
-                                                    pos_from_offset(self.input, j.min(i));
-                                                return Err(Error::WithPos {
-                                                    msg: "expected low surrogate",
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                });
-                                            }
-                                            j += 2; // skip \\u
-                                            let mut lo: u32 = 0;
-                                            for _ in 0..4 {
-                                                let h = b[j];
-                                                lo = (lo << 4)
-                                                    | match h {
-                                                        b'0'..=b'9' => (h - b'0') as u32,
-                                                        b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                        b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                        _ => {
-                                                            let (byte, line, col) =
-                                                                pos_from_offset(self.input, j);
-                                                            return Err(Error::InvalidHex {
-                                                                byte,
-                                                                line,
-                                                                col,
-                                                            });
-                                                        }
-                                                    };
-                                                j += 1;
-                                            }
-                                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                                let (byte, line, col) = pos_from_offset(
-                                                    self.input,
-                                                    j.saturating_sub(1),
-                                                );
-                                                return Err(Error::WithPos {
-                                                    msg: "invalid low surrogate",
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                });
-                                            }
-                                            0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
-                                        } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                            let (byte, line, col) =
-                                                pos_from_offset(self.input, j.saturating_sub(1));
-                                            return Err(Error::WithPos {
-                                                msg: "unexpected low surrogate",
-                                                byte,
-                                                line,
-                                                col,
-                                            });
-                                        } else {
-                                            hi
-                                        };
-                                        let ch = char::from_u32(cp).ok_or_else(|| {
-                                            let (byte, line, col) =
-                                                pos_from_offset(self.input, j.saturating_sub(1));
-                                            Error::WithPos {
-                                                msg: "invalid codepoint",
-                                                byte,
-                                                line,
-                                                col,
-                                            }
-                                        })?;
-                                        let mut buf = [0u8; 4];
-                                        let n = ch.encode_utf8(&mut buf).len();
-                                        out.extend_from_slice(&buf[..n]);
-                                    }
-                                    _ => {
-                                        let (byte, line, col) =
-                                            pos_from_offset(self.input, j.saturating_sub(1));
-                                        return Err(Error::WithPos {
-                                            msg: "bad escape",
-                                            byte,
-                                            line,
-                                            col,
-                                        });
-                                    }
-                                }
-                            }
-                            x if x < 0x20 => {
-                                let (byte, line, col) = pos_from_offset(self.input, j);
-                                return Err(Error::ControlInString { byte, line, col });
-                            }
-                            x => {
-                                out.push(x);
-                                j += 1;
-                            }
-                        }
-                    }
+                    let out = unescape_json_segment(self.input, start, i, true)?;
                     let st = std::str::from_utf8(&out).map_err(|_| Error::InvalidUtf8)?;
                     let intern = arena.alloc_str(st.as_bytes());
                     self.raw = i + 1;
@@ -9287,136 +8980,6 @@ pub mod json {
     pub trait FastFromJson<'a>: Sized {
         fn parse<'b>(w: &mut TapeWalker<'a>, arena: &'b mut Arena) -> Result<Self, FastPathError>;
     }
-    /// Typed, straight-line JSON writer.
-    pub trait FastJsonWrite {
-        fn write_json(&self, out: &mut String);
-    }
-
-    impl FastJsonWrite for u16 {
-        fn write_json(&self, out: &mut String) {
-            write_u64_json(out, u64::from(*self));
-        }
-    }
-    impl FastJsonWrite for u8 {
-        fn write_json(&self, out: &mut String) {
-            write_u64_json(out, u64::from(*self));
-        }
-    }
-    impl FastJsonWrite for usize {
-        fn write_json(&self, out: &mut String) {
-            write_u64_json(out, *self as u64);
-        }
-    }
-    impl FastJsonWrite for u32 {
-        fn write_json(&self, out: &mut String) {
-            write_u32_json(out, *self);
-        }
-    }
-    impl FastJsonWrite for u64 {
-        fn write_json(&self, out: &mut String) {
-            write_u64_json(out, *self);
-        }
-    }
-    impl FastJsonWrite for u128 {
-        fn write_json(&self, out: &mut String) {
-            write_u128_json(out, *self);
-        }
-    }
-    impl FastJsonWrite for i64 {
-        fn write_json(&self, out: &mut String) {
-            write_i64_json(out, *self);
-        }
-    }
-    impl FastJsonWrite for i32 {
-        fn write_json(&self, out: &mut String) {
-            write_i64_json(out, *self as i64);
-        }
-    }
-    impl FastJsonWrite for i16 {
-        fn write_json(&self, out: &mut String) {
-            write_i64_json(out, i64::from(*self));
-        }
-    }
-    impl FastJsonWrite for i8 {
-        fn write_json(&self, out: &mut String) {
-            write_i64_json(out, i64::from(*self));
-        }
-    }
-    impl FastJsonWrite for isize {
-        fn write_json(&self, out: &mut String) {
-            write_i64_json(out, *self as i64);
-        }
-    }
-
-    impl<T: JsonSerialize + Ord> FastJsonWrite for std::collections::BTreeSet<T> {
-        fn write_json(&self, out: &mut String) {
-            out.push('[');
-            let mut iter = self.iter();
-            if let Some(first) = iter.next() {
-                first.json_serialize(out);
-                for value in iter {
-                    out.push(',');
-                    value.json_serialize(out);
-                }
-            }
-            out.push(']');
-        }
-    }
-
-    impl<K, V> FastJsonWrite for std::collections::BTreeMap<K, V>
-    where
-        K: JsonSerialize + Ord,
-        V: JsonSerialize,
-    {
-        fn write_json(&self, out: &mut String) {
-            out.push('{');
-            let mut iter = self.iter();
-            if let Some((key, value)) = iter.next() {
-                key.json_serialize(out);
-                out.push(':');
-                value.json_serialize(out);
-                for (key, value) in iter {
-                    out.push(',');
-                    key.json_serialize(out);
-                    out.push(':');
-                    value.json_serialize(out);
-                }
-            }
-            out.push('}');
-        }
-    }
-
-    // Minimal writer for f64 used by derives. Non-finite values are encoded as null.
-    impl FastJsonWrite for f64 {
-        fn write_json(&self, out: &mut String) {
-            write_f64_json(*self, out);
-        }
-    }
-
-    impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &T {
-        fn write_json(&self, out: &mut String) {
-            (**self).write_json(out);
-        }
-    }
-
-    impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &mut T {
-        fn write_json(&self, out: &mut String) {
-            (**self).write_json(out);
-        }
-    }
-
-    impl FastJsonWrite for str {
-        fn write_json(&self, out: &mut String) {
-            write_json_string(self, out);
-        }
-    }
-
-    impl FastJsonWrite for String {
-        fn write_json(&self, out: &mut String) {
-            write_json_string(self, out);
-        }
-    }
-
     impl<const N: usize> JsonDeserialize for [u8; N] {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let raw = parser.parse_string()?;
@@ -9440,6 +9003,10 @@ pub mod json {
         fn write_json(&self, out: &mut String) {
             encode_hex(self, out);
         }
+
+        fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+            bounded::write_hex_to(self, out)
+        }
     }
 
     impl<K, V> JsonDeserialize for std::collections::HashMap<K, V>
@@ -9449,7 +9016,12 @@ pub mod json {
     {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let mut visitor = MapVisitor::new(parser)?;
+            let entries = visitor.total_entries();
+            crate::core::reserve_decode_hash_table_allocation::<(K, V)>(entries)
+                .map_err(Error::from_decode_resource)?;
             let mut map = std::collections::HashMap::new();
+            map.try_reserve(entries)
+                .map_err(|_| Error::AllocationFailed)?;
             while let Some(key) = visitor.next_key()? {
                 let key_ref = match &key {
                     KeyRef::Borrowed(s) => *s,
@@ -9467,7 +9039,11 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Value::Object(obj) = value {
-                let mut map = std::collections::HashMap::with_capacity(obj.len());
+                crate::core::reserve_decode_hash_table_allocation::<(K, V)>(obj.len())
+                    .map_err(Error::from_decode_resource)?;
+                let mut map = std::collections::HashMap::new();
+                map.try_reserve(obj.len())
+                    .map_err(|_| Error::AllocationFailed)?;
                 for (k, v) in obj.iter() {
                     let parsed_key = K::json_from_map_key(k)?;
                     if map.insert(parsed_key, V::json_from_value(v)?).is_some() {
@@ -9488,6 +9064,9 @@ pub mod json {
     {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let mut visitor = MapVisitor::new(parser)?;
+            let entries = visitor.total_entries();
+            crate::core::reserve_decode_btree_allocation::<K, V>(entries)
+                .map_err(Error::from_decode_resource)?;
             let mut map = std::collections::BTreeMap::new();
             while let Some(key) = visitor.next_key()? {
                 let key_ref = match &key {
@@ -9506,6 +9085,8 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Value::Object(obj) = value {
+                crate::core::reserve_decode_btree_allocation::<K, V>(obj.len())
+                    .map_err(Error::from_decode_resource)?;
                 let mut map = std::collections::BTreeMap::new();
                 for (k, v) in obj.iter() {
                     let parsed_key = K::json_from_map_key(k)?;
@@ -9525,9 +9106,14 @@ pub mod json {
         T: JsonDeserialize + Eq + core::hash::Hash,
     {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let entries = parser.preflight_array_entries()?;
+            crate::core::reserve_decode_hash_table_allocation::<T>(entries)
+                .map_err(Error::from_decode_resource)?;
             parser.skip_ws();
             parser.expect(b'[')?;
             let mut set = std::collections::HashSet::new();
+            set.try_reserve(entries)
+                .map_err(|_| Error::AllocationFailed)?;
             parser.skip_ws();
             if parser.try_consume_char(b']')? {
                 return Ok(set);
@@ -9549,7 +9135,11 @@ pub mod json {
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Value::Array(items) = value {
-                let mut set = std::collections::HashSet::with_capacity(items.len());
+                crate::core::reserve_decode_hash_table_allocation::<T>(items.len())
+                    .map_err(Error::from_decode_resource)?;
+                let mut set = std::collections::HashSet::new();
+                set.try_reserve(items.len())
+                    .map_err(|_| Error::AllocationFailed)?;
                 for item in items {
                     let v = T::json_from_value(item)?;
                     if !set.insert(v) {
@@ -9581,11 +9171,43 @@ pub mod json {
             }
             out.push(']');
         }
+
+        fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+            out.begin_container()?;
+            out.push('[')?;
+            let mut previous: Option<&T> = None;
+            for index in 0..self.len() {
+                let mut next: Option<&T> = None;
+                for candidate in self {
+                    if previous.is_some_and(|value| candidate <= value) {
+                        continue;
+                    }
+                    if next.is_none_or(|value| candidate < value) {
+                        next = Some(candidate);
+                    }
+                }
+                let Some(value) = next else {
+                    return Err(BoundedJsonError::LengthMismatch);
+                };
+                if index != 0 {
+                    out.push(',')?;
+                }
+                value.json_serialize_to(out)?;
+                previous = Some(value);
+            }
+            out.push(']')?;
+            out.end_container();
+            Ok(())
+        }
     }
 
     impl FastJsonWrite for Url {
         fn write_json(&self, out: &mut String) {
             write_json_string(self.as_str(), out);
+        }
+
+        fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+            write_json_string_to(self.as_str(), out)
         }
     }
 
@@ -9649,61 +9271,14 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone)]
-    pub struct RawValue {
-        inner: Box<str>,
-    }
+    mod raw_value;
+    pub use raw_value::RawValue;
 
-    impl RawValue {
-        #[inline]
-        pub fn from_boxed(inner: Box<str>) -> Self {
-            Self { inner }
-        }
-
-        #[inline]
-        pub fn from_string(s: String) -> Self {
-            Self {
-                inner: s.into_boxed_str(),
-            }
-        }
-
-        #[inline]
-        pub fn get(&self) -> &str {
-            &self.inner
-        }
-
-        #[inline]
-        pub fn as_str(&self) -> &str {
-            &self.inner
-        }
-
-        #[inline]
-        pub fn into_boxed_str(self) -> Box<str> {
-            self.inner
-        }
-
-        #[inline]
-        pub fn into_string(self) -> String {
-            self.inner.into()
-        }
-    }
-
-    impl JsonSerialize for RawValue {
-        fn json_serialize(&self, out: &mut String) {
-            out.push_str(self.get());
-        }
-    }
-
-    impl JsonDeserialize for RawValue {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.skip_ws();
-            let start = p.position();
-            p.skip_value()?;
-            let end = p.position();
-            let slice = &p.input()[start..end];
-            Ok(RawValue::from_string(slice.to_owned()))
-        }
-    }
+    mod preflight;
+    pub use preflight::{
+        JsonPreflightError, JsonPreflightLimits, JsonPreflightProfile, JsonPreflightResource,
+        JsonPreflightSyntax, preflight_slice,
+    };
 
     mod visitors;
     pub use visitors::{MapVisitor, SeqVisitor};
@@ -10239,6 +9814,89 @@ where
     decode_canonical_with_limits(bytes, canonical_decode_limits(bytes.len()))
 }
 
+/// Allocation-free writer that verifies a streamed frame against one exact
+/// byte slice.
+///
+/// Mismatches are sticky while writes continue to report full consumption, so
+/// a later serializer error cannot hide bytes that already diverged. Callers
+/// must separately require [`Self::is_complete`] after a successful stream.
+struct ExactSliceWriter<'a> {
+    expected: &'a [u8],
+    offset: usize,
+    mismatched: bool,
+}
+
+impl<'a> ExactSliceWriter<'a> {
+    const fn new(expected: &'a [u8]) -> Self {
+        Self {
+            expected,
+            offset: 0,
+            mismatched: false,
+        }
+    }
+
+    const fn mismatched(&self) -> bool {
+        self.mismatched
+    }
+
+    const fn is_complete(&self) -> bool {
+        !self.mismatched && self.offset == self.expected.len()
+    }
+}
+
+impl Write for ExactSliceWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(end) = self.offset.checked_add(bytes.len()) else {
+            self.mismatched = true;
+            return Ok(bytes.len());
+        };
+        let Some(expected) = self.expected.get(self.offset..end) else {
+            self.mismatched = true;
+            self.offset = self.expected.len();
+            return Ok(bytes.len());
+        };
+        if expected != bytes {
+            self.mismatched = true;
+        }
+        self.offset = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Verify that `value` encodes to exactly `expected` under the active layout.
+///
+/// The comparison streams the complete header, alignment padding, and payload
+/// directly over `expected`; it does not allocate a second frame-sized buffer.
+/// This preserves the ambient layout behavior of [`core::to_bytes`]. Callers
+/// that require the fixed canonical V1 layout should use
+/// [`decode_canonical_with_limits`] instead.
+///
+/// # Errors
+///
+/// Returns [`Error::NonCanonicalEncoding`] when any byte differs, the streamed
+/// frame overruns `expected`, or `expected` has an unconsumed suffix. Serializer
+/// and framing errors are returned unchanged when no mismatch was observed.
+#[doc(hidden)]
+pub fn verify_exact_frame<T>(value: &T, expected: &[u8]) -> Result<(), Error>
+where
+    T: NoritoSerialize,
+{
+    let mut exact = ExactSliceWriter::new(expected);
+    let encode_result = core::write_frame_to_writer(value, &mut exact);
+    if exact.mismatched() {
+        return Err(Error::NonCanonicalEncoding);
+    }
+    encode_result?;
+    if !exact.is_complete() {
+        return Err(Error::NonCanonicalEncoding);
+    }
+    Ok(())
+}
+
 /// Decode one exact canonical V1 frame under default and schema-specific limits.
 ///
 /// Nested Norito limit scopes compose by taking the stricter value in every
@@ -10278,8 +9936,13 @@ where
             }
             Err(error) => return Err(error),
         };
-        let canonical = encode_canonical(&value)?;
-        if canonical.as_slice() != bytes {
+        let mut exact = ExactSliceWriter::new(bytes);
+        let canonical_result = core::write_canonical_to_writer(&value, &mut exact);
+        if exact.mismatched() {
+            return Err(Error::NonCanonicalEncoding);
+        }
+        canonical_result?;
+        if !exact.is_complete() {
             return Err(Error::NonCanonicalEncoding);
         }
         Ok(value)
@@ -10326,6 +9989,47 @@ where
 ///
 /// Validates header and CRC64 incrementally and feeds each element `T` to the folder `f`,
 /// returning the final accumulator. Works for both compressed and uncompressed payloads.
+#[cfg(feature = "strict-safe")]
+struct DecodePanicDepthGuard;
+
+#[cfg(feature = "strict-safe")]
+impl DecodePanicDepthGuard {
+    fn enter() -> Self {
+        install_decode_panic_hook();
+        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+#[cfg(feature = "strict-safe")]
+impl Drop for DecodePanicDepthGuard {
+    fn drop(&mut self) {
+        DECODE_PANIC_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current > 0 {
+                depth.set(current - 1);
+            }
+        });
+    }
+}
+
+#[cfg(feature = "strict-safe")]
+#[cold]
+fn decode_panic_error(type_name: &'static str, payload: &(dyn std::any::Any + Send)) -> Error {
+    if crate::debug_trace_enabled() {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        eprintln!(
+            "norito.decode suppressed panic while decoding {}: {}",
+            type_name, msg
+        );
+    }
+    Error::decode_panic(type_name)
+}
+
 #[inline]
 pub(crate) fn guarded_try_deserialize<T, F>(f: F) -> Result<T, Error>
 where
@@ -10338,37 +10042,13 @@ where
 
     #[cfg(feature = "strict-safe")]
     {
-        install_decode_panic_hook();
-        struct PanicDepthGuard;
-        impl Drop for PanicDepthGuard {
-            fn drop(&mut self) {
-                DECODE_PANIC_DEPTH.with(|depth| {
-                    let current = depth.get();
-                    if current > 0 {
-                        depth.set(current - 1);
-                    }
-                });
-            }
-        }
-        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        let _guard = PanicDepthGuard;
+        let _guard = DecodePanicDepthGuard::enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
             Ok(res) => res,
-            Err(payload) => {
-                if crate::debug_trace_enabled() {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
-                        .unwrap_or("<non-string panic>");
-                    eprintln!(
-                        "norito.decode suppressed panic while decoding {}: {}",
-                        std::any::type_name::<T>(),
-                        msg
-                    );
-                }
-                Err(Error::decode_panic(std::any::type_name::<T>()))
-            }
+            Err(payload) => Err(decode_panic_error(
+                std::any::type_name::<T>(),
+                payload.as_ref(),
+            )),
         }
     }
 }
@@ -10391,36 +10071,10 @@ pub(crate) fn guarded_try_deserialize_erased(
 
     #[cfg(feature = "strict-safe")]
     {
-        install_decode_panic_hook();
-        struct PanicDepthGuard;
-        impl Drop for PanicDepthGuard {
-            fn drop(&mut self) {
-                DECODE_PANIC_DEPTH.with(|depth| {
-                    let current = depth.get();
-                    if current > 0 {
-                        depth.set(current - 1);
-                    }
-                });
-            }
-        }
-        DECODE_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        let _guard = PanicDepthGuard;
+        let _guard = DecodePanicDepthGuard::enter();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
             Ok(result) => result,
-            Err(payload) => {
-                if crate::debug_trace_enabled() {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
-                        .unwrap_or("<non-string panic>");
-                    eprintln!(
-                        "norito.decode suppressed panic while decoding {}: {}",
-                        type_name, msg
-                    );
-                }
-                Err(Error::decode_panic(type_name))
-            }
+            Err(payload) => Err(decode_panic_error(type_name, payload.as_ref())),
         }
     }
 }
@@ -11890,91 +11544,4 @@ where
 include!("stream_map_iterator.rs");
 
 #[cfg(test)]
-mod archive_slice_tests {
-    use super::{ArchiveSlice, core};
-
-    #[test]
-    fn misaligned_slice_is_realigned() {
-        let align = core::archived_payload_align::<[u64; 2]>();
-        assert!(align > 1);
-
-        let backing = vec![0u8; align * 2 + 1];
-        let misaligned = &backing[1..1 + align * 2];
-        let slice = ArchiveSlice::new(misaligned, align).expect("allocate slice");
-
-        assert_eq!(slice.as_slice(), misaligned);
-        assert_eq!(slice.as_slice().as_ptr() as usize % align, 0);
-        assert!(slice.layout.is_some());
-    }
-
-    #[test]
-    fn unit_alignment_is_noop() {
-        let data = vec![1u8, 2, 3];
-        let slice = ArchiveSlice::new(&data, 1).expect("allocate slice");
-
-        assert_eq!(slice.as_slice(), &data[..]);
-        assert!(slice.layout.is_none());
-        assert_eq!(slice.ptr as *const u8, data.as_ptr());
-    }
-}
-
-#[cfg(test)]
-mod guarded_try_tests {
-    use super::{Error, guarded_try_deserialize};
-
-    #[test]
-    fn panic_is_mapped_to_decode_error() {
-        let result = guarded_try_deserialize::<(), _>(|| -> Result<(), Error> {
-            panic!("forced panic for decode guard test");
-        });
-
-        assert!(matches!(result, Err(Error::DecodePanic { .. })));
-    }
-}
-
-#[cfg(test)]
-mod stream_map_iter_tests {
-    use super::{Error, StreamMapIter, core};
-    use std::{collections::HashMap, io::Cursor};
-
-    fn frame_hashmap_payload(payload: &[u8], flags: u8) -> Vec<u8> {
-        core::frame_bare_with_header_flags::<HashMap<u8, u8>>(payload, flags)
-            .expect("frame payload")
-    }
-
-    #[test]
-    fn stream_map_nonpacked_rejects_key_len_overflow() {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&9u64.to_le_bytes());
-        payload.extend_from_slice(&0u64.to_le_bytes());
-
-        let bytes = frame_hashmap_payload(&payload, 0);
-        let mut iter = StreamMapIter::<u8, u8>::new_hash(Cursor::new(bytes)).expect("iter");
-        let item = iter.next().expect("item");
-        assert!(matches!(item, Err(Error::LengthMismatch)));
-    }
-
-    #[test]
-    fn stream_map_finish_empty_ok() {
-        let payload = 0u64.to_le_bytes().to_vec();
-        let bytes = frame_hashmap_payload(&payload, 0);
-        let iter = StreamMapIter::<u8, u8>::new_hash(Cursor::new(bytes)).expect("iter");
-        iter.finish().expect("finish");
-    }
-
-    #[test]
-    fn stream_map_packed_rejects_nonzero_first_offset() {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.extend_from_slice(&0u64.to_le_bytes());
-        payload.push(0u8);
-
-        let bytes = frame_hashmap_payload(&payload, core::header_flags::PACKED_SEQ);
-        let result = StreamMapIter::<u8, u8>::new_hash(Cursor::new(bytes));
-        assert!(matches!(result, Err(Error::LengthMismatch)));
-    }
-}
+include!("lib_tail_tests.rs");

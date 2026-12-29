@@ -47,6 +47,27 @@ use norito::{
     to_bytes,
 };
 use sorafs_orchestrator::treasury::{LedgerTransferRecord, TransferKind};
+
+/// Preserve a boolean smoke-test assertion as one declarative case row.
+macro_rules! smoke_assert {
+    ($condition:expr =>) => {
+        assert!($condition);
+    };
+    ($condition:expr => $($message:tt)+) => {
+        assert!($condition, $($message)+);
+    };
+}
+
+/// Preserve an equality smoke-test assertion as one declarative case row.
+macro_rules! smoke_assert_eq {
+    ($actual:expr => $expected:expr $(,)?) => {
+        assert_eq!($actual, $expected);
+    };
+    ($actual:expr => $expected:expr, $($message:tt)+) => {
+        assert_eq!($actual, $expected, $($message)+);
+    };
+}
+
 fn cli_binary() -> &'static str {
     env!("CARGO_BIN_EXE_iroha")
 }
@@ -74,11 +95,7 @@ fn xor_asset_id() -> AssetDefinitionId {
 fn xor_quantity_from_value(value: &Value) -> XorQuantity {
     let raw = value.as_str().expect("XOR quantity must be a JSON string");
     let quantity = raw.parse::<XorQuantity>().expect("canonical XOR quantity");
-    assert_eq!(
-        quantity.to_string(),
-        raw,
-        "XOR quantity must use its canonical exact decimal spelling"
-    );
+    smoke_assert_eq!(quantity.to_string() => raw, "XOR quantity must use its canonical exact decimal spelling");
     quantity
 }
 
@@ -87,10 +104,7 @@ fn assert_quantity_xor(amount: &Quantity, expected: &str) {
         .parse::<XorQuantity>()
         .expect("expected canonical XOR quantity")
         .into_quantity();
-    assert_eq!(
-        amount, &expected,
-        "XOR quantity mismatch for amount {amount}"
-    );
+    smoke_assert_eq!(amount => &expected, "XOR quantity mismatch for amount {amount}");
 }
 
 fn sample_reward_config_json() -> Value {
@@ -166,10 +180,7 @@ fn account_id_for_domain(_label: &str, seed: u8) -> AccountId {
 #[test]
 fn fixture_key_pair_uses_checked_seed_derivation() {
     assert_eq!(fixture_key_pair(0x11).algorithm(), Algorithm::Ed25519);
-    assert!(
-        KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-        "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
-    );
+    smoke_assert!(KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err() => "checked Ed25519 seed derivation must reject weak all-zero fixture seeds");
 }
 
 fn workspace_root() -> PathBuf {
@@ -277,15 +288,9 @@ fn incentives_init_fails_without_budget_id() {
         ])
         .output()
         .expect("execute incentives service init");
-    assert!(
-        !output.status.success(),
-        "init should fail when budget_approval_id is missing"
-    );
+    smoke_assert!(!output.status.success() => "init should fail when budget_approval_id is missing");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("budget_approval_id"),
-        "stderr should mention missing budget_approval_id, got: {stderr}"
-    );
+    smoke_assert!(stderr.contains("budget_approval_id") => "stderr should mention missing budget_approval_id, got: {stderr}");
 }
 
 fn write_metrics_file(
@@ -537,11 +542,7 @@ fn soracles_aggregate_output_emits_instruction_payload() {
         ])
         .output()
         .expect("execute soracles aggregate output command");
-    assert!(
-        output.status.success(),
-        "soracles aggregate --output failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "soracles aggregate --output failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let instructions = parse_instruction_stdout(&stdout);
@@ -564,22 +565,11 @@ fn help_displays_top_level_usage() {
         .output()
         .expect("failed to execute iroha --help");
 
-    assert!(
-        output.status.success(),
-        "expected --help to succeed, got status {:?} with stderr {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected --help to succeed, got status {:?} with stderr {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("USAGE") || stdout.contains("Usage"),
-        "help output did not contain a usage section: {stdout}"
-    );
-    assert!(
-        stdout.contains("iroha [OPTIONS] <COMMAND>"),
-        "unexpected help synopsis: {stdout}"
-    );
+    smoke_assert!(stdout.contains("USAGE") || stdout.contains("Usage") => "help output did not contain a usage section: {stdout}");
+    smoke_assert!(stdout.contains("iroha [OPTIONS] <COMMAND>") => "unexpected help synopsis: {stdout}");
 }
 
 #[test]
@@ -589,19 +579,11 @@ fn version_matches_package_metadata() {
         .output()
         .expect("failed to execute iroha --version");
 
-    assert!(
-        output.status.success(),
-        "expected --version to succeed, got status {:?} with stderr {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected --version to succeed, got status {:?} with stderr {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let expected_version = env!("CARGO_PKG_VERSION");
-    assert!(
-        stdout.contains(expected_version),
-        "version output `{stdout}` did not contain crate version {expected_version}"
-    );
+    smoke_assert!(stdout.contains(expected_version) => "version output `{stdout}` did not contain crate version {expected_version}");
 }
 
 fn expect_subcommand_help(args: &[&str], expected_snippet: &str) {
@@ -610,19 +592,10 @@ fn expect_subcommand_help(args: &[&str], expected_snippet: &str) {
         .output()
         .unwrap_or_else(|err| panic!("failed to execute iroha {args:?}: {err}"));
 
-    assert!(
-        output.status.success(),
-        "expected iroha {:?} to succeed, got status {:?} with stderr {}",
-        args,
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected iroha {:?} to succeed, got status {:?} with stderr {}", args, output.status.code(), String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(expected_snippet),
-        "help output for {args:?} missing `{expected_snippet}`\nstdout:{stdout}"
-    );
+    smoke_assert!(stdout.contains(expected_snippet) => "help output for {args:?} missing `{expected_snippet}`\nstdout:{stdout}");
 }
 
 #[test]
@@ -683,11 +656,7 @@ fn sorafs_reserve_quote_outputs_breakdown() {
         ])
         .output()
         .expect("failed to execute sorafs reserve quote");
-    assert!(
-        output.status.success(),
-        "reserve quote failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "reserve quote failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: Value =
         norito::json::from_str(stdout.trim()).expect("reserve quote should return JSON");
@@ -701,10 +670,7 @@ fn sorafs_reserve_quote_outputs_breakdown() {
         .and_then(Value::as_object)
         .expect("quote object");
     let rent_raw = quote.get("monthly_rent").expect("monthly_rent present");
-    assert_eq!(
-        xor_quantity_from_value(rent_raw),
-        "120".parse::<XorQuantity>().expect("canonical quantity")
-    );
+    smoke_assert_eq!(xor_quantity_from_value(rent_raw) => "120".parse::<XorQuantity>().expect("canonical quantity"));
 }
 
 #[test]
@@ -762,11 +728,7 @@ fn sorafs_reserve_ledger_emits_instructions() {
         ])
         .output()
         .expect("execute sorafs reserve ledger");
-    assert!(
-        output.status.success(),
-        "reserve ledger failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "reserve ledger failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let plan: Value =
         norito::json::from_str(stdout.trim()).expect("reserve ledger output should be JSON");
@@ -774,23 +736,13 @@ fn sorafs_reserve_ledger_emits_instructions() {
         .get("rent_due")
         .map(xor_quantity_from_value)
         .expect("rent due present");
-    assert_eq!(
-        rent_due,
-        "120".parse::<XorQuantity>().expect("canonical quantity")
-    );
+    smoke_assert_eq!(rent_due => "120".parse::<XorQuantity>().expect("canonical quantity"));
     let reserve_shortfall = plan
         .get("reserve_shortfall")
         .map(xor_quantity_from_value)
         .expect("reserve shortfall present");
-    assert_eq!(
-        reserve_shortfall,
-        "240".parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert!(
-        plan.get("rent_due_micro_xor").is_none()
-            && plan.get("reserve_shortfall_micro_xor").is_none(),
-        "retired implicit-unit aliases must not be emitted"
-    );
+    smoke_assert_eq!(reserve_shortfall => "240".parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert!(plan.get("rent_due_micro_xor").is_none() && plan.get("reserve_shortfall_micro_xor").is_none() => "retired implicit-unit aliases must not be emitted");
     let instructions_value = plan
         .get("instructions")
         .and_then(Value::as_array)
@@ -802,19 +754,13 @@ fn sorafs_reserve_ledger_emits_instructions() {
         norito::json::from_slice(&instruction_bytes).expect("decode instruction array");
     assert_eq!(instructions.len(), 2);
     let (rent_source, rent_amount_numeric, rent_destination) = transfer_parts(&instructions[0]);
-    assert_eq!(
-        rent_source,
-        &AssetId::new(xor_asset_id(), provider_account.clone())
-    );
+    smoke_assert_eq!(rent_source => &AssetId::new(xor_asset_id(), provider_account.clone()));
     assert_eq!(rent_destination, &treasury_account);
     assert_quantity_xor(rent_amount_numeric, "120");
 
     let (reserve_source, reserve_amount_numeric, reserve_destination) =
         transfer_parts(&instructions[1]);
-    assert_eq!(
-        reserve_source,
-        &AssetId::new(xor_asset_id(), provider_account.clone())
-    );
+    smoke_assert_eq!(reserve_source => &AssetId::new(xor_asset_id(), provider_account.clone()));
     assert_eq!(reserve_destination, &reserve_account);
     assert_quantity_xor(reserve_amount_numeric, "240");
 }
@@ -861,41 +807,15 @@ fn sorafs_reserve_lifecycle_projects_credit_draw() {
         ])
         .output()
         .expect("execute sorafs reserve lifecycle");
-    assert!(
-        output.status.success(),
-        "reserve lifecycle failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "reserve lifecycle failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lifecycle: Value =
         norito::json::from_str(stdout.trim()).expect("reserve lifecycle output should be JSON");
-    assert_eq!(
-        lifecycle.get("stage").and_then(Value::as_str),
-        Some("grace")
-    );
-    assert_eq!(
-        lifecycle
-            .get("credit_draw")
-            .map(xor_quantity_from_value)
-            .expect("credit draw present"),
-        "120".parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert_eq!(
-        lifecycle
-            .get("credit_shortfall")
-            .map(xor_quantity_from_value)
-            .expect("credit shortfall present"),
-        XorQuantity::zero()
-    );
-    assert!(
-        lifecycle.get("credit_draw_micro_xor").is_none()
-            && lifecycle.get("credit_shortfall_micro_xor").is_none(),
-        "retired implicit-unit aliases must not be emitted"
-    );
-    assert_eq!(
-        lifecycle.get("disable_adverts").and_then(Value::as_bool),
-        Some(false)
-    );
+    smoke_assert_eq!(lifecycle.get("stage").and_then(Value::as_str) => Some("grace"));
+    smoke_assert_eq!(lifecycle .get("credit_draw") .map(xor_quantity_from_value) .expect("credit draw present") => "120".parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert_eq!(lifecycle .get("credit_shortfall") .map(xor_quantity_from_value) .expect("credit shortfall present") => XorQuantity::zero());
+    smoke_assert!(lifecycle.get("credit_draw_micro_xor").is_none() && lifecycle.get("credit_shortfall_micro_xor").is_none() => "retired implicit-unit aliases must not be emitted");
+    smoke_assert_eq!(lifecycle.get("disable_adverts").and_then(Value::as_bool) => Some(false));
 }
 
 #[test]
@@ -904,17 +824,10 @@ fn sorafs_reserve_help_lists_local_projection_commands() {
         .args(["app", "sorafs", "reserve", "--help"])
         .output()
         .expect("execute sorafs reserve help");
-    assert!(
-        output.status.success(),
-        "reserve help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "reserve help failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     for expected in ["quote", "ledger", "lifecycle"] {
-        assert!(
-            stdout.contains(expected),
-            "reserve help did not include `{expected}`:\n{stdout}"
-        );
+        smoke_assert!(stdout.contains(expected) => "reserve help did not include `{expected}`:\n{stdout}");
     }
 }
 
@@ -940,11 +853,7 @@ fn gov_protected_set_produces_instruction_skeleton() {
         .args(["app", "gov", "protected", "set", "--namespaces", "apps"])
         .output()
         .expect("failed to execute iroha app gov protected set");
-    assert!(
-        output.status.success(),
-        "protected set failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "protected set failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse protected set output");
@@ -952,11 +861,7 @@ fn gov_protected_set_produces_instruction_skeleton() {
         .get("tx_instructions")
         .and_then(|v| v.as_array())
         .expect("tx_instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
+    smoke_assert_eq!(instructions.len() => 1, "expected single instruction skeleton");
     let entry = &instructions[0];
     assert!(entry.get("wire_id").is_some(), "wire_id missing");
     assert!(entry.get("payload_hex").is_some(), "payload_hex missing");
@@ -983,22 +888,12 @@ fn gov_deploy_meta_outputs_metadata_stub() {
         ])
         .output()
         .expect("failed to execute iroha app gov deploy meta");
-    assert!(
-        output.status.success(),
-        "deploy meta failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "deploy meta failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse deploy meta output");
-    assert_eq!(
-        value.get("gov_contract_address").and_then(|v| v.as_str()),
-        Some("irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw")
-    );
-    assert!(
-        value.get("gov_manifest_approvers").is_none(),
-        "unexpected manifest approvers: {value:?}"
-    );
+    smoke_assert_eq!(value.get("gov_contract_address").and_then(|v| v.as_str()) => Some("irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"));
+    smoke_assert!(value.get("gov_manifest_approvers").is_none() => "unexpected manifest approvers: {value:?}");
 }
 
 #[test]
@@ -1025,11 +920,7 @@ fn gov_deploy_meta_accepts_manifest_approvers() {
         .args(["--approver", validator.as_str(), "--approver", bob.as_str()])
         .output()
         .expect("failed to execute iroha app gov deploy meta");
-    assert!(
-        output.status.success(),
-        "deploy meta failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "deploy meta failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: norito::json::Value =
         norito::json::from_str(stdout.trim()).expect("parse deploy meta output");
@@ -1103,16 +994,9 @@ fn gov_propose_deploy_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy propose --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected deploy propose summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected deploy propose summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_out = String::from_utf8_lossy(&summary.stdout);
-    assert_eq!(
-        summary_out.trim_end(),
-        format!("deploy propose: ok=true proposal_id={proposal_id}")
-    );
+    smoke_assert_eq!(summary_out.trim_end() => format!("deploy propose: ok=true proposal_id={proposal_id}"));
 
     let json_output = command()
         .arg("--config")
@@ -1131,23 +1015,11 @@ fn gov_propose_deploy_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy propose");
-    assert!(
-        json_output.status.success(),
-        "expected deploy propose JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    smoke_assert!(json_output.status.success() => "expected deploy propose JSON to succeed, stderr: {}", String::from_utf8_lossy(&json_output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse deploy propose JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        value
-            .get("proposal_id")
-            .and_then(norito::json::Value::as_str),
-        Some(proposal_id.as_str())
-    );
+    smoke_assert_eq!(value.get("ok").and_then(norito::json::Value::as_bool) => Some(true));
+    smoke_assert_eq!(value .get("proposal_id") .and_then(norito::json::Value::as_str) => Some(proposal_id.as_str()));
 }
 
 #[test]
@@ -1202,16 +1074,9 @@ fn gov_finalize_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov finalize --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected finalize summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected finalize summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_out = String::from_utf8_lossy(&summary.stdout);
-    assert_eq!(
-        summary_out.trim_end(),
-        format!("finalize: referendum_id={referendum_id} ok=true tx_instrs=1")
-    );
+    smoke_assert_eq!(summary_out.trim_end() => format!("finalize: referendum_id={referendum_id} ok=true tx_instrs=1"));
 
     let json_output = command()
         .arg("--config")
@@ -1227,11 +1092,7 @@ fn gov_finalize_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov finalize");
-    assert!(
-        json_output.status.success(),
-        "expected finalize JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    smoke_assert!(json_output.status.success() => "expected finalize JSON to succeed, stderr: {}", String::from_utf8_lossy(&json_output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse finalize JSON");
     let instructions = value
@@ -1239,12 +1100,7 @@ fn gov_finalize_against_mock() {
         .and_then(norito::json::Value::as_array)
         .expect("tx_instructions array");
     assert_eq!(instructions.len(), 1);
-    assert_eq!(
-        instructions[0]
-            .get("wire_id")
-            .and_then(norito::json::Value::as_str),
-        Some("FinalizeReferendum")
-    );
+    smoke_assert_eq!(instructions[0] .get("wire_id") .and_then(norito::json::Value::as_str) => Some("FinalizeReferendum"));
 }
 
 #[test]
@@ -1290,16 +1146,9 @@ fn gov_enact_against_mock() {
         .args(["app", "gov", "enact", "--proposal-id", proposal_id.as_str()])
         .output()
         .expect("invoke iroha app gov enact --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected enact summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected enact summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_out = String::from_utf8_lossy(&summary.stdout);
-    assert_eq!(
-        summary_out.trim_end(),
-        format!("enact: proposal_id={proposal_id} ok=true tx_instrs=1")
-    );
+    smoke_assert_eq!(summary_out.trim_end() => format!("enact: proposal_id={proposal_id} ok=true tx_instrs=1"));
 
     let json_output = command()
         .arg("--config")
@@ -1307,11 +1156,7 @@ fn gov_enact_against_mock() {
         .args(["app", "gov", "enact", "--proposal-id", proposal_id.as_str()])
         .output()
         .expect("invoke iroha app gov enact");
-    assert!(
-        json_output.status.success(),
-        "expected enact JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    smoke_assert!(json_output.status.success() => "expected enact JSON to succeed, stderr: {}", String::from_utf8_lossy(&json_output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse enact JSON");
     let instructions = value
@@ -1319,12 +1164,7 @@ fn gov_enact_against_mock() {
         .and_then(norito::json::Value::as_array)
         .expect("tx_instructions array");
     assert_eq!(instructions.len(), 1);
-    assert_eq!(
-        instructions[0]
-            .get("wire_id")
-            .and_then(norito::json::Value::as_str),
-        Some("EnactProposal")
-    );
+    smoke_assert_eq!(instructions[0] .get("wire_id") .and_then(norito::json::Value::as_str) => Some("EnactProposal"));
 }
 
 #[test]
@@ -1362,20 +1202,10 @@ fn gov_protected_namespaces_flow_against_mock() {
         .args(["app", "gov", "protected", "get"])
         .output()
         .expect("invoke iroha app gov protected get");
-    assert!(
-        initial.status.success(),
-        "expected protected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&initial.stderr)
-    );
+    smoke_assert!(initial.status.success() => "expected protected get to succeed, stderr: {}", String::from_utf8_lossy(&initial.stderr));
     let initial_value: norito::json::Value =
         norito::json::from_slice(&initial.stdout).expect("parse protected get");
-    assert_eq!(
-        initial_value
-            .get("namespaces")
-            .and_then(norito::json::Value::as_array)
-            .map(Vec::len),
-        Some(1)
-    );
+    smoke_assert_eq!(initial_value .get("namespaces") .and_then(norito::json::Value::as_array) .map(Vec::len) => Some(1));
 
     let apply = command()
         .arg("--config")
@@ -1390,19 +1220,10 @@ fn gov_protected_namespaces_flow_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov protected apply");
-    assert!(
-        apply.status.success(),
-        "expected protected apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
+    smoke_assert!(apply.status.success() => "expected protected apply to succeed, stderr: {}", String::from_utf8_lossy(&apply.stderr));
     let apply_value: norito::json::Value =
         norito::json::from_slice(&apply.stdout).expect("parse protected apply JSON");
-    assert_eq!(
-        apply_value
-            .get("applied")
-            .and_then(norito::json::Value::as_u64),
-        Some(2)
-    );
+    smoke_assert_eq!(apply_value .get("applied") .and_then(norito::json::Value::as_u64) => Some(2));
 
     let after = command()
         .arg("--config")
@@ -1410,11 +1231,7 @@ fn gov_protected_namespaces_flow_against_mock() {
         .args(["app", "gov", "protected", "get"])
         .output()
         .expect("invoke iroha app gov protected get after apply");
-    assert!(
-        after.status.success(),
-        "expected protected get after apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&after.stderr)
-    );
+    smoke_assert!(after.status.success() => "expected protected get after apply to succeed, stderr: {}", String::from_utf8_lossy(&after.stderr));
     let after_value: norito::json::Value =
         norito::json::from_slice(&after.stdout).expect("parse protected get JSON");
     let namespaces = after_value
@@ -1443,15 +1260,8 @@ fn retired_server_contract_deployment_commands_are_absent() {
             .args(&args)
             .output()
             .expect("invoke retired contract deployment command");
-        assert!(
-            !output.status.success(),
-            "retired contract deployment command remained available: {args:?}"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
-            "retired command failed for an unexpected reason: {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        smoke_assert!(!output.status.success() => "retired contract deployment command remained available: {args:?}");
+        smoke_assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand") => "retired command failed for an unexpected reason: {args:?}: {}", String::from_utf8_lossy(&output.stderr));
     }
 }
 
@@ -1552,19 +1362,10 @@ fn gov_governance_queries_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov proposal get");
-    assert!(
-        proposal.status.success(),
-        "expected proposal get to succeed, stderr: {}",
-        String::from_utf8_lossy(&proposal.stderr)
-    );
+    smoke_assert!(proposal.status.success() => "expected proposal get to succeed, stderr: {}", String::from_utf8_lossy(&proposal.stderr));
     let proposal_value: norito::json::Value =
         norito::json::from_slice(&proposal.stdout).expect("parse proposal get JSON");
-    assert_eq!(
-        proposal_value
-            .get("found")
-            .and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    smoke_assert_eq!(proposal_value .get("found") .and_then(norito::json::Value::as_bool) => Some(true));
 
     let locks = command()
         .arg("--config")
@@ -1572,19 +1373,10 @@ fn gov_governance_queries_against_mock() {
         .args(["app", "gov", "locks", "get", "--referendum-id", "ref-plain"])
         .output()
         .expect("invoke iroha app gov locks get");
-    assert!(
-        locks.status.success(),
-        "expected locks get to succeed, stderr: {}",
-        String::from_utf8_lossy(&locks.stderr)
-    );
+    smoke_assert!(locks.status.success() => "expected locks get to succeed, stderr: {}", String::from_utf8_lossy(&locks.stderr));
     let locks_value: norito::json::Value =
         norito::json::from_slice(&locks.stdout).expect("parse locks get JSON");
-    assert_eq!(
-        locks_value
-            .get("referendum_id")
-            .and_then(norito::json::Value::as_str),
-        Some("ref-plain")
-    );
+    smoke_assert_eq!(locks_value .get("referendum_id") .and_then(norito::json::Value::as_str) => Some("ref-plain"));
 
     let referendum = command()
         .arg("--config")
@@ -1599,11 +1391,7 @@ fn gov_governance_queries_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov referendum get");
-    assert!(
-        referendum.status.success(),
-        "expected referendum get to succeed, stderr: {}",
-        String::from_utf8_lossy(&referendum.stderr)
-    );
+    smoke_assert!(referendum.status.success() => "expected referendum get to succeed, stderr: {}", String::from_utf8_lossy(&referendum.stderr));
 
     let tally = command()
         .arg("--config")
@@ -1611,19 +1399,10 @@ fn gov_governance_queries_against_mock() {
         .args(["app", "gov", "tally", "get", "--referendum-id", "ref-plain"])
         .output()
         .expect("invoke iroha app gov tally get");
-    assert!(
-        tally.status.success(),
-        "expected tally get to succeed, stderr: {}",
-        String::from_utf8_lossy(&tally.stderr)
-    );
+    smoke_assert!(tally.status.success() => "expected tally get to succeed, stderr: {}", String::from_utf8_lossy(&tally.stderr));
     let tally_value: norito::json::Value =
         norito::json::from_slice(&tally.stdout).expect("parse tally get JSON");
-    assert_eq!(
-        tally_value
-            .get("approve")
-            .and_then(norito::json::Value::as_u64),
-        Some(5)
-    );
+    smoke_assert_eq!(tally_value .get("approve") .and_then(norito::json::Value::as_u64) => Some(5));
 
     let unlocks = command()
         .arg("--config")
@@ -1631,19 +1410,10 @@ fn gov_governance_queries_against_mock() {
         .args(["app", "gov", "unlock", "stats"])
         .output()
         .expect("invoke iroha app gov unlock stats");
-    assert!(
-        unlocks.status.success(),
-        "expected unlock stats to succeed, stderr: {}",
-        String::from_utf8_lossy(&unlocks.stderr)
-    );
+    smoke_assert!(unlocks.status.success() => "expected unlock stats to succeed, stderr: {}", String::from_utf8_lossy(&unlocks.stderr));
     let unlock_value: norito::json::Value =
         norito::json::from_slice(&unlocks.stdout).expect("parse unlock stats JSON");
-    assert_eq!(
-        unlock_value
-            .get("height_current")
-            .and_then(norito::json::Value::as_u64),
-        Some(100)
-    );
+    smoke_assert_eq!(unlock_value .get("height_current") .and_then(norito::json::Value::as_u64) => Some(100));
 }
 
 #[test]
@@ -1724,43 +1494,23 @@ fn gov_vote_plain_against_mock() {
         .output()
         .expect("failed to execute iroha app gov vote (plain)");
 
-    assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected gov vote plain to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
 
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    smoke_assert_eq!(value.get("ok").and_then(norito::json::Value::as_bool) => Some(true));
 
     let instructions = value
         .get("tx_instructions")
         .and_then(norito::json::Value::as_array)
         .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
+    smoke_assert_eq!(instructions.len() => 1, "expected single instruction skeleton");
     let entry = instructions[0]
         .as_object()
         .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
-    );
-    assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
-    );
+    smoke_assert_eq!(entry.get("owner").and_then(norito::json::Value::as_str) => Some(owner_str.as_str()));
+    smoke_assert_eq!(entry.get("direction").and_then(norito::json::Value::as_str) => Some("Aye"));
+    smoke_assert!(entry.contains_key("payload_fingerprint_hex") => "payload fingerprint annotation missing");
 }
 
 #[test]
@@ -1844,11 +1594,7 @@ fn gov_vote_plain_emits_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha app gov vote --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov vote plain summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected gov vote plain summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_text = String::from_utf8_lossy(&summary.stdout);
     let expected_summary = format!(
         "vote plain: referendum_id=ref-plain ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount=500 duration_blocks=128 direction=Aye"
@@ -1877,47 +1623,22 @@ fn gov_vote_plain_emits_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected gov vote plain to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    smoke_assert_eq!(value.get("ok").and_then(norito::json::Value::as_bool) => Some(true));
     let instructions = value
         .get("tx_instructions")
         .and_then(norito::json::Value::as_array)
         .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
+    smoke_assert_eq!(instructions.len() => 1, "expected single instruction skeleton");
     let entry = instructions[0]
         .as_object()
         .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastPlainBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
-    );
+    smoke_assert_eq!(entry.get("wire_id").and_then(norito::json::Value::as_str) => Some("CastPlainBallot"));
+    smoke_assert_eq!(entry .get("payload_fingerprint_hex") .and_then(norito::json::Value::as_str) => Some(fingerprint.as_str()));
+    smoke_assert_eq!(entry.get("owner").and_then(norito::json::Value::as_str) => Some(owner_str.as_str()));
+    smoke_assert_eq!(entry.get("direction").and_then(norito::json::Value::as_str) => Some("Aye"));
 }
 
 #[test]
@@ -1949,20 +1670,13 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute incentives service init");
-    assert!(
-        output.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "init failed: {}", String::from_utf8_lossy(&output.stderr));
     assert!(state_path.exists(), "state file not created");
 
     let state_json = read_state(&state_path);
     assert_eq!(state_json["version"].as_u64(), Some(1));
     let treasury_json_literal = treasury.canonical_i105().expect("treasury i105");
-    assert_eq!(
-        state_json["treasury_account"].as_str(),
-        Some(treasury_json_literal.as_str())
-    );
+    smoke_assert_eq!(state_json["treasury_account"].as_str() => Some(treasury_json_literal.as_str()));
 
     let metrics = sample_metrics();
     let metrics_path = write_metrics_file(&temp_dir, &metrics);
@@ -1992,11 +1706,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute incentives service process");
-    assert!(
-        output.status.success(),
-        "process failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "process failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse process summary");
     assert_eq!(summary["epoch"].as_u64(), Some(u64::from(metrics.epoch)));
@@ -2040,11 +1750,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dispute file");
-    assert!(
-        output.status.success(),
-        "dispute file failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "dispute file failed: {}", String::from_utf8_lossy(&output.stderr));
     let dispute_json: Value = norito::json::from_slice(&output.stdout).expect("parse file output");
     let dispute_id = dispute_json["id"].as_u64().expect("dispute id");
 
@@ -2078,11 +1784,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dispute resolve");
-    assert!(
-        output.status.success(),
-        "dispute resolve failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "dispute resolve failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let transfer_bytes = fs::read(&transfer_path).expect("read transfer");
     let transfer_instr: InstructionBox =
@@ -2123,11 +1825,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         ])
         .output()
         .expect("execute dashboard");
-    assert!(
-        output.status.success(),
-        "dashboard failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "dashboard failed: {}", String::from_utf8_lossy(&output.stderr));
     let dashboard: Value = norito::json::from_slice(&output.stdout).expect("parse dashboard");
     assert_eq!(dashboard["total_relays"].as_u64(), Some(1));
     assert_eq!(dashboard["total_open_disputes"].as_u64(), Some(0));
@@ -2162,11 +1860,7 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
         ])
         .output()
         .expect("execute incentives service init");
-    assert!(
-        output.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "init failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let metrics_a = sample_metrics();
     let mut metrics_b = metrics_a.clone();
@@ -2202,33 +1896,18 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
         ])
         .output()
         .expect("execute incentives service process batch");
-    assert!(
-        output.status.success(),
-        "batch process failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "batch process failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse batch summary");
     let payouts = summary.as_array().expect("batch summary must be an array");
     assert_eq!(payouts.len(), 2);
 
     let state_json = read_state(&state_path);
-    assert_eq!(
-        state_json["payouts"]
-            .as_array()
-            .expect("payouts array")
-            .len(),
-        2
-    );
+    smoke_assert_eq!(state_json["payouts"] .as_array() .expect("payouts array") .len() => 2);
 
     let treasury_account = treasury.clone();
     let treasury_json_literal = treasury.canonical_i105().expect("treasury i105");
-    assert_eq!(
-        state_json["treasury_account"]
-            .as_str()
-            .expect("treasury account string"),
-        treasury_json_literal.as_str()
-    );
+    smoke_assert_eq!(state_json["treasury_account"] .as_str() .expect("treasury account string") => treasury_json_literal.as_str());
     let payout_values = state_json["payouts"].as_array().expect("payouts array");
     let mut expected_transfers = Vec::new();
     for payout in payout_values {
@@ -2273,23 +1952,13 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
         ])
         .output()
         .expect("execute incentives service reconcile");
-    assert!(
-        output.status.success(),
-        "reconcile failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "reconcile failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let reconcile_summary: Value =
         norito::json::from_slice(&output.stdout).expect("parse reconcile summary");
     assert_eq!(reconcile_summary["clean"].as_bool(), Some(true));
-    assert_eq!(
-        reconcile_summary["matched_transfers"].as_u64(),
-        Some(expected_transfers.len() as u64)
-    );
-    assert_eq!(
-        reconcile_summary["total_expected_transfers"].as_u64(),
-        Some(expected_transfers.len() as u64)
-    );
+    smoke_assert_eq!(reconcile_summary["matched_transfers"].as_u64() => Some(expected_transfers.len() as u64));
+    smoke_assert_eq!(reconcile_summary["total_expected_transfers"].as_u64() => Some(expected_transfers.len() as u64));
 }
 
 #[test]
@@ -2385,11 +2054,7 @@ fn gov_vote_zk_against_mock() {
         .output()
         .expect("failed to execute iroha app gov vote (zk)");
 
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected gov vote zk to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
 
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
@@ -2397,36 +2062,15 @@ fn gov_vote_zk_against_mock() {
         .get("tx_instructions")
         .and_then(norito::json::Value::as_array)
         .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
+    smoke_assert_eq!(instructions.len() => 1, "expected single instruction skeleton");
     let entry = instructions[0]
         .as_object()
         .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry
-            .get("duration_blocks")
-            .and_then(norito::json::Value::as_str),
-        Some("256")
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Nay")
-    );
-    assert_eq!(
-        entry.get("nullifier").and_then(norito::json::Value::as_str),
-        Some(nullifier.as_str())
-    );
-    assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
-    );
+    smoke_assert_eq!(entry.get("owner").and_then(norito::json::Value::as_str) => Some(owner_str.as_str()));
+    smoke_assert_eq!(entry .get("duration_blocks") .and_then(norito::json::Value::as_str) => Some("256"));
+    smoke_assert_eq!(entry.get("direction").and_then(norito::json::Value::as_str) => Some("Nay"));
+    smoke_assert_eq!(entry.get("nullifier").and_then(norito::json::Value::as_str) => Some(nullifier.as_str()));
+    smoke_assert!(entry.contains_key("payload_fingerprint_hex") => "payload fingerprint annotation missing");
 }
 
 #[test]
@@ -2529,11 +2173,7 @@ fn gov_vote_zk_emits_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha app gov vote --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov vote zk summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected gov vote zk summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_text = String::from_utf8_lossy(&summary.stdout);
     let expected_summary = format!(
         "vote zk: election_id=ref-zk ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount={amount} duration_blocks={duration_blocks} direction={direction} nullifier={nullifier}"
@@ -2568,57 +2208,24 @@ fn gov_vote_zk_emits_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected gov vote zk to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    smoke_assert_eq!(value.get("ok").and_then(norito::json::Value::as_bool) => Some(true));
     let instructions = value
         .get("tx_instructions")
         .and_then(norito::json::Value::as_array)
         .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
+    smoke_assert_eq!(instructions.len() => 1, "expected single instruction skeleton");
     let entry = instructions[0]
         .as_object()
         .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastZkBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry
-            .get("duration_blocks")
-            .and_then(norito::json::Value::as_str),
-        Some(duration_blocks_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some(direction)
-    );
-    assert_eq!(
-        entry.get("nullifier").and_then(norito::json::Value::as_str),
-        Some(nullifier.as_str())
-    );
+    smoke_assert_eq!(entry.get("wire_id").and_then(norito::json::Value::as_str) => Some("CastZkBallot"));
+    smoke_assert_eq!(entry .get("payload_fingerprint_hex") .and_then(norito::json::Value::as_str) => Some(fingerprint.as_str()));
+    smoke_assert_eq!(entry.get("owner").and_then(norito::json::Value::as_str) => Some(owner_str.as_str()));
+    smoke_assert_eq!(entry .get("duration_blocks") .and_then(norito::json::Value::as_str) => Some(duration_blocks_str.as_str()));
+    smoke_assert_eq!(entry.get("direction").and_then(norito::json::Value::as_str) => Some(direction));
+    smoke_assert_eq!(entry.get("nullifier").and_then(norito::json::Value::as_str) => Some(nullifier.as_str()));
 }
 
 #[test]
@@ -2648,10 +2255,7 @@ fn gov_vote_rejects_retired_zk_flag_aliases() {
             .expect("run CLI with a retired ZK flag");
         assert!(!output.status.success(), "{flag} must be absent");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("unexpected argument") && stderr.contains(flag),
-            "unexpected diagnostic for {flag}: {stderr}"
-        );
+        smoke_assert!(stderr.contains("unexpected argument") && stderr.contains(flag) => "unexpected diagnostic for {flag}: {stderr}");
     }
 }
 
@@ -2668,10 +2272,7 @@ fn gov_queries_reject_retired_id_alias() {
             .expect("run governance query with retired --id alias");
         assert!(!output.status.success(), "{label} must reject --id");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("unexpected argument") && stderr.contains("--id"),
-            "unexpected {label} diagnostic: {stderr}"
-        );
+        smoke_assert!(stderr.contains("unexpected argument") && stderr.contains("--id") => "unexpected {label} diagnostic: {stderr}");
     }
 }
 
@@ -2738,11 +2339,7 @@ fn gov_council_summary_against_mock() {
         .args(["app", "gov", "council"])
         .output()
         .expect("invoke iroha app gov council --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov council summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
+    smoke_assert!(summary.status.success() => "expected gov council summary to succeed, stderr: {}", String::from_utf8_lossy(&summary.stderr));
     let summary_line = String::from_utf8(summary.stdout).expect("summary output utf8");
     let expected_summary = format!(
         "council: epoch=64 members_count=2 alternates_count=0 candidate_count=2 derived_by=Manual members=[{}, {}] alternates=[]",
@@ -2756,17 +2353,10 @@ fn gov_council_summary_against_mock() {
         .args(["app", "gov", "council"])
         .output()
         .expect("invoke iroha app gov council");
-    assert!(
-        json_output.status.success(),
-        "expected gov council JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    smoke_assert!(json_output.status.success() => "expected gov council JSON to succeed, stderr: {}", String::from_utf8_lossy(&json_output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&json_output.stdout).expect("parse council JSON");
-    assert_eq!(
-        value.get("epoch").and_then(norito::json::Value::as_u64),
-        Some(64)
-    );
+    smoke_assert_eq!(value.get("epoch").and_then(norito::json::Value::as_u64) => Some(64));
     let members = value
         .get("members")
         .and_then(norito::json::Value::as_array)
@@ -2914,35 +2504,13 @@ fn gov_audit_deploy_reports_results_against_mock() {
         ])
         .output()
         .expect("invoke iroha app gov deploy audit");
-    assert!(
-        output.status.success(),
-        "expected deploy audit to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected deploy audit to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
     let value: norito::json::Value =
         norito::json::from_slice(&output.stdout).expect("parse deploy audit JSON");
-    assert_eq!(
-        value
-            .get("contract_address")
-            .and_then(norito::json::Value::as_str),
-        Some(contract_address)
-    );
-    assert_eq!(
-        value.get("found").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        value
-            .get("issue_count")
-            .and_then(norito::json::Value::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        value
-            .get("has_issues")
-            .and_then(norito::json::Value::as_bool),
-        Some(false)
-    );
+    smoke_assert_eq!(value .get("contract_address") .and_then(norito::json::Value::as_str) => Some(contract_address));
+    smoke_assert_eq!(value.get("found").and_then(norito::json::Value::as_bool) => Some(true));
+    smoke_assert_eq!(value .get("issue_count") .and_then(norito::json::Value::as_u64) => Some(0));
+    smoke_assert_eq!(value .get("has_issues") .and_then(norito::json::Value::as_bool) => Some(false));
     let issues = value
         .get("issues")
         .and_then(norito::json::Value::as_array)
@@ -2953,32 +2521,14 @@ fn gov_audit_deploy_reports_results_against_mock() {
         .get("manifest")
         .and_then(norito::json::Value::as_object)
         .expect("manifest section");
-    assert_eq!(
-        manifest
-            .get("code_hash_matches")
-            .and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        manifest
-            .get("abi_hash")
-            .and_then(norito::json::Value::as_str),
-        Some(abi_hash_hex.as_str())
-    );
+    smoke_assert_eq!(manifest .get("code_hash_matches") .and_then(norito::json::Value::as_bool) => Some(true));
+    smoke_assert_eq!(manifest .get("abi_hash") .and_then(norito::json::Value::as_str) => Some(abi_hash_hex.as_str()));
     let proposal = value
         .get("proposal")
         .and_then(norito::json::Value::as_object)
         .expect("proposal section");
-    assert_eq!(
-        proposal.get("status").and_then(norito::json::Value::as_str),
-        Some("Enacted")
-    );
-    assert_eq!(
-        proposal
-            .get("code_hash_matches")
-            .and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
+    smoke_assert_eq!(proposal.get("status").and_then(norito::json::Value::as_str) => Some("Enacted"));
+    smoke_assert_eq!(proposal .get("code_hash_matches") .and_then(norito::json::Value::as_bool) => Some(true));
 }
 
 #[test]
@@ -3023,11 +2573,7 @@ fn repo_initiate_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha repo initiate");
 
-    assert!(
-        output.status.success(),
-        "repo initiate failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "repo initiate failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     println!("repo initiate stdout: {stdout}");
@@ -3116,11 +2662,7 @@ fn da_submit_no_submit_emits_request_artifacts() {
         .arg("--no-submit");
 
     let output = cmd.output().expect("failed to execute iroha app da submit");
-    assert!(
-        output.status.success(),
-        "iroha app da submit failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "iroha app da submit failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let request_path = artifact_dir.join("da_request.norito");
     assert!(request_path.exists(), "expected {request_path:?} to exist");
@@ -3130,24 +2672,15 @@ fn da_submit_no_submit_emits_request_artifacts() {
     let request_value: Value =
         norito::json::from_str(&request_json).expect("parse da_request.json");
 
-    assert_eq!(
-        request_value.get("lane_id").and_then(Value::as_u64),
-        Some(42)
-    );
+    smoke_assert_eq!(request_value.get("lane_id").and_then(Value::as_u64) => Some(42));
     assert_eq!(request_value.get("epoch").and_then(Value::as_u64), Some(7));
-    assert_eq!(
-        request_value.get("sequence").and_then(Value::as_u64),
-        Some(17)
-    );
+    smoke_assert_eq!(request_value.get("sequence").and_then(Value::as_u64) => Some(17));
 
     let blob_class = request_value
         .get("blob_class")
         .and_then(Value::as_object)
         .expect("blob_class object");
-    assert_eq!(
-        blob_class.get("class").and_then(Value::as_str),
-        Some("GovernanceArtifact")
-    );
+    smoke_assert_eq!(blob_class.get("class").and_then(Value::as_str) => Some("GovernanceArtifact"));
 
     let payload_base64 = request_value
         .get("payload")
@@ -3171,30 +2704,18 @@ fn da_submit_no_submit_emits_request_artifacts() {
         .get("retention_policy")
         .and_then(Value::as_object)
         .expect("retention policy");
-    assert_eq!(
-        retention.get("required_replicas").and_then(Value::as_u64),
-        Some(1)
-    );
+    smoke_assert_eq!(retention.get("required_replicas").and_then(Value::as_u64) => Some(1));
     let storage_class = retention
         .get("storage_class")
         .and_then(Value::as_object)
         .expect("storage class");
-    assert_eq!(
-        storage_class.get("type").and_then(Value::as_str),
-        Some("Hot")
-    );
+    smoke_assert_eq!(storage_class.get("type").and_then(Value::as_str) => Some("Hot"));
     let governance_tag = retention
         .get("governance_tag")
         .and_then(Value::as_array)
         .expect("governance tag tuple");
-    assert_eq!(
-        governance_tag.first().and_then(Value::as_str),
-        Some("da.test")
-    );
-    assert_eq!(
-        retention.get("hot_retention_secs").and_then(Value::as_u64),
-        Some(3_600)
-    );
+    smoke_assert_eq!(governance_tag.first().and_then(Value::as_str) => Some("da.test"));
+    smoke_assert_eq!(retention.get("hot_retention_secs").and_then(Value::as_u64) => Some(3_600));
 
     let metadata_items = request_value
         .get("metadata")
@@ -3211,19 +2732,13 @@ fn da_submit_no_submit_emits_request_artifacts() {
         .iter()
         .find(|entry| entry.get("key").and_then(Value::as_str) == Some("purpose"))
         .expect("purpose metadata entry");
-    assert_eq!(
-        purpose_entry.get("value").and_then(Value::as_str),
-        Some(expected_purpose.as_str())
-    );
+    smoke_assert_eq!(purpose_entry.get("value").and_then(Value::as_str) => Some(expected_purpose.as_str()));
 
     let owner_entry = metadata_items
         .iter()
         .find(|entry| entry.get("key").and_then(Value::as_str) == Some("owner"))
         .expect("owner metadata entry");
-    assert_eq!(
-        owner_entry.get("value").and_then(Value::as_str),
-        Some(expected_owner.as_str())
-    );
+    smoke_assert_eq!(owner_entry.get("value").and_then(Value::as_str) => Some(expected_owner.as_str()));
 }
 
 #[test]
@@ -3358,11 +2873,7 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
         .arg(fixture_path.to_str().expect("fixture path"))
         .output()
         .expect("invoke iroha da submit");
-    assert!(
-        output.status.success(),
-        "expected da submit to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected da submit to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
 
     let receipt_json_path = artifact_dir.join("da_receipt.json");
     let receipt_json =
@@ -3378,10 +2889,7 @@ fn iroha_da_submit_records_pdp_commitment_receipt() {
     let receipt_bytes = fs::read(&receipt_norito_path).expect("read da_receipt.norito contents");
     let archived = norito::from_bytes::<DaIngestReceipt>(&receipt_bytes).expect("decode receipt");
     let decoded = DaIngestReceipt::deserialize(archived);
-    assert_eq!(
-        decoded.pdp_commitment.as_deref(),
-        Some(pdp_bytes.as_slice())
-    );
+    smoke_assert_eq!(decoded.pdp_commitment.as_deref() => Some(pdp_bytes.as_slice()));
     let headers_path = artifact_dir.join("da_response_headers.json");
     let headers_json = fs::read_to_string(&headers_path).expect("read header json");
     let headers_value: Value = norito::json::from_str(&headers_json).expect("parse header json");
@@ -3417,31 +2925,15 @@ fn da_rent_quote_outputs_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote --output-format text");
-    assert!(
-        summary_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&summary_output.stderr)
-    );
+    smoke_assert!(summary_output.status.success() => "rent-quote failed: {}", String::from_utf8_lossy(&summary_output.stderr));
 
     let stdout = String::from_utf8_lossy(&summary_output.stdout);
     let mut lines = stdout.lines();
     let summary_line = lines.next().expect("rent-quote should emit a summary line");
-    assert!(
-        summary_line.contains("rent_quote base=9 XOR"),
-        "unexpected summary line: {summary_line}"
-    );
-    assert!(
-        summary_line.contains("reserve=1.8 XOR"),
-        "unexpected summary line: {summary_line}"
-    );
-    assert!(
-        summary_line.contains("egress_credit_per_gib=0.0015 XOR/GiB"),
-        "unexpected summary line: {summary_line}"
-    );
-    assert!(
-        lines.any(|line| line.starts_with("policy_source: ")),
-        "rent-quote summary should include policy source: {stdout}"
-    );
+    smoke_assert!(summary_line.contains("rent_quote base=9 XOR") => "unexpected summary line: {summary_line}");
+    smoke_assert!(summary_line.contains("reserve=1.8 XOR") => "unexpected summary line: {summary_line}");
+    smoke_assert!(summary_line.contains("egress_credit_per_gib=0.0015 XOR/GiB") => "unexpected summary line: {summary_line}");
+    smoke_assert!(lines.any(|line| line.starts_with("policy_source: ")) => "rent-quote summary should include policy source: {stdout}");
 
     let json_output = command()
         .args([
@@ -3455,22 +2947,12 @@ fn da_rent_quote_outputs_summary_and_json() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote");
-    assert!(
-        json_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&json_output.stderr)
-    );
+    smoke_assert!(json_output.status.success() => "rent-quote failed: {}", String::from_utf8_lossy(&json_output.stderr));
     let value: Value =
         norito::json::from_slice(&json_output.stdout).expect("rent-quote JSON output");
-    assert_eq!(
-        value.get("policy_source").and_then(Value::as_str),
-        Some("embedded default policy")
-    );
+    smoke_assert_eq!(value.get("policy_source").and_then(Value::as_str) => Some("embedded default policy"));
     assert_eq!(value.get("gib").and_then(Value::as_u64), Some(GIB));
-    assert_eq!(
-        value.get("months").and_then(Value::as_u64),
-        Some(u64::from(MONTHS))
-    );
+    smoke_assert_eq!(value.get("months").and_then(Value::as_u64) => Some(u64::from(MONTHS)));
 
     let quote = value
         .get("quote")
@@ -3488,30 +2970,18 @@ fn da_rent_quote_outputs_summary_and_json() {
     assert_eq!(read_quantity(quote, "provider_reward"), expected(PROVIDER));
     assert_eq!(read_quantity(quote, "pdp_bonus"), expected(PDP));
     assert_eq!(read_quantity(quote, "potr_bonus"), expected(POTR));
-    assert_eq!(
-        read_quantity(quote, "egress_credit_per_gib"),
-        expected(EGRESS_CREDIT)
-    );
+    smoke_assert_eq!(read_quantity(quote, "egress_credit_per_gib") => expected(EGRESS_CREDIT));
 
     let projection = value
         .get("ledger_projection")
         .and_then(Value::as_object)
         .expect("ledger projection object");
     assert_eq!(read_quantity(projection, "rent_due"), expected(BASE));
-    assert_eq!(
-        read_quantity(projection, "protocol_reserve_due"),
-        expected(RESERVE)
-    );
-    assert_eq!(
-        read_quantity(projection, "provider_reward_due"),
-        expected(PROVIDER)
-    );
+    smoke_assert_eq!(read_quantity(projection, "protocol_reserve_due") => expected(RESERVE));
+    smoke_assert_eq!(read_quantity(projection, "provider_reward_due") => expected(PROVIDER));
     assert_eq!(read_quantity(projection, "pdp_bonus_pool"), expected(PDP));
     assert_eq!(read_quantity(projection, "potr_bonus_pool"), expected(POTR));
-    assert_eq!(
-        read_quantity(projection, "egress_credit_per_gib"),
-        expected(EGRESS_CREDIT)
-    );
+    smoke_assert_eq!(read_quantity(projection, "egress_credit_per_gib") => expected(EGRESS_CREDIT));
 }
 
 #[test]
@@ -3547,11 +3017,7 @@ fn da_rent_ledger_emits_transfer_plan() {
         ])
         .output()
         .expect("failed to execute iroha da rent-quote --quote-out");
-    assert!(
-        quote_output.status.success(),
-        "rent-quote failed: {}",
-        String::from_utf8_lossy(&quote_output.stderr)
-    );
+    smoke_assert!(quote_output.status.success() => "rent-quote failed: {}", String::from_utf8_lossy(&quote_output.stderr));
 
     let payer_account = parse_account_literal(alice_account_literal());
     let treasury_account = parse_account_literal(bob_account_literal());
@@ -3592,53 +3058,16 @@ fn da_rent_ledger_emits_transfer_plan() {
         ])
         .output()
         .expect("failed to execute iroha da rent-ledger");
-    assert!(
-        ledger_output.status.success(),
-        "rent-ledger failed: {}",
-        String::from_utf8_lossy(&ledger_output.stderr)
-    );
+    smoke_assert!(ledger_output.status.success() => "rent-ledger failed: {}", String::from_utf8_lossy(&ledger_output.stderr));
 
     let stdout = String::from_utf8_lossy(&ledger_output.stdout);
     let value: Value = norito::json::from_str(stdout.trim()).expect("rent-ledger output JSON");
-    assert_eq!(
-        value.get("quote_path").and_then(Value::as_str),
-        Some(quote_path_str.as_str())
-    );
-    assert_eq!(
-        value
-            .get("rent_due")
-            .map(xor_quantity_from_value)
-            .expect("rent_due field"),
-        BASE.parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert_eq!(
-        value
-            .get("protocol_reserve_due")
-            .map(xor_quantity_from_value)
-            .expect("protocol_reserve_due field"),
-        RESERVE.parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert_eq!(
-        value
-            .get("provider_reward_due")
-            .map(xor_quantity_from_value)
-            .expect("provider_reward_due field"),
-        PROVIDER.parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert_eq!(
-        value
-            .get("pdp_bonus_pool")
-            .map(xor_quantity_from_value)
-            .expect("pdp_bonus_pool field"),
-        PDP.parse::<XorQuantity>().expect("canonical quantity")
-    );
-    assert_eq!(
-        value
-            .get("potr_bonus_pool")
-            .map(xor_quantity_from_value)
-            .expect("potr_bonus_pool field"),
-        POTR.parse::<XorQuantity>().expect("canonical quantity")
-    );
+    smoke_assert_eq!(value.get("quote_path").and_then(Value::as_str) => Some(quote_path_str.as_str()));
+    smoke_assert_eq!(value .get("rent_due") .map(xor_quantity_from_value) .expect("rent_due field") => BASE.parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert_eq!(value .get("protocol_reserve_due") .map(xor_quantity_from_value) .expect("protocol_reserve_due field") => RESERVE.parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert_eq!(value .get("provider_reward_due") .map(xor_quantity_from_value) .expect("provider_reward_due field") => PROVIDER.parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert_eq!(value .get("pdp_bonus_pool") .map(xor_quantity_from_value) .expect("pdp_bonus_pool field") => PDP.parse::<XorQuantity>().expect("canonical quantity"));
+    smoke_assert_eq!(value .get("potr_bonus_pool") .map(xor_quantity_from_value) .expect("potr_bonus_pool field") => POTR.parse::<XorQuantity>().expect("canonical quantity"));
     for retired in [
         "rent_due_micro_xor",
         "protocol_reserve_due_micro_xor",
@@ -3646,10 +3075,7 @@ fn da_rent_ledger_emits_transfer_plan() {
         "pdp_bonus_pool_micro_xor",
         "potr_bonus_pool_micro_xor",
     ] {
-        assert!(
-            value.get(retired).is_none(),
-            "retired implicit-unit alias `{retired}` must not be emitted"
-        );
+        smoke_assert!(value.get(retired).is_none() => "retired implicit-unit alias `{retired}` must not be emitted");
     }
 
     let instructions_value = value
@@ -3660,11 +3086,7 @@ fn da_rent_ledger_emits_transfer_plan() {
         norito::json::to_vec(instructions_value).expect("serialize instructions array");
     let instructions: Vec<InstructionBox> =
         norito::json::from_slice(&instruction_bytes).expect("decode rent ledger instructions");
-    assert_eq!(
-        instructions.len(),
-        5,
-        "expected rent ledger to emit five transfer instructions"
-    );
+    smoke_assert_eq!(instructions.len() => 5, "expected rent ledger to emit five transfer instructions");
 
     let payer_asset = AssetId::new(xor_asset_id(), payer_account.clone());
     let treasury_asset = AssetId::new(xor_asset_id(), treasury_account.clone());
@@ -3711,11 +3133,7 @@ fn repo_unwind_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha repo unwind");
 
-    assert!(
-        output.status.success(),
-        "repo unwind failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "repo unwind failed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let instructions = parse_instruction_stdout(&stdout);
     assert_eq!(instructions.len(), 1, "expected a single instruction");
@@ -3770,11 +3188,7 @@ fn settlement_dvp_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha settlement dvp");
 
-    assert!(
-        output.status.success(),
-        "settlement dvp failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "settlement dvp failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let instructions = parse_instruction_stdout(&stdout);
@@ -3830,11 +3244,7 @@ fn settlement_pvp_emits_instruction_payload() {
         .output()
         .expect("failed to execute iroha settlement pvp");
 
-    assert!(
-        output.status.success(),
-        "settlement pvp failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "settlement pvp failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let instructions = parse_instruction_stdout(&stdout);
@@ -3897,11 +3307,7 @@ fn settlement_accepts_commit_atomicity() {
         .output()
         .expect("failed to execute iroha settlement dvp with atomicity flag");
 
-    assert!(
-        output.status.success(),
-        "expected commit-first-leg atomicity to succeed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected commit-first-leg atomicity to succeed: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let instructions = parse_instruction_stdout(&stdout);
     assert_eq!(instructions.len(), 1, "expected a single instruction");
@@ -3910,18 +3316,10 @@ fn settlement_accepts_commit_atomicity() {
         SettlementInstructionBox::Dvp(isi) => *isi.plan(),
         other => panic!("unexpected instruction variant: {other:?}"),
     };
-    assert_eq!(
-        plan.atomicity(),
-        SettlementAtomicity::CommitFirstLeg,
-        "unexpected atomicity payload: {:?}",
-        plan.atomicity()
-    );
+    smoke_assert_eq!(plan.atomicity() => SettlementAtomicity::CommitFirstLeg, "unexpected atomicity payload: {:?}", plan.atomicity());
 
     let iso_xml = fs::read_to_string(&iso_path).expect("read iso preview");
-    assert!(
-        iso_xml.contains("COMMIT_FIRST_LEG"),
-        "ISO preview should reflect atomicity"
-    );
+    smoke_assert!(iso_xml.contains("COMMIT_FIRST_LEG") => "ISO preview should reflect atomicity");
 }
 
 #[test]
@@ -3987,18 +3385,11 @@ fn crypto_sm2_import_accepts_pem_files() {
         .output()
         .expect("invoke iroha crypto sm2 import --private-key-pem-file");
 
-    assert!(
-        output.status.success(),
-        "crypto sm2 import failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "crypto sm2 import failed: {}", String::from_utf8_lossy(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value: json::Value = json::from_str(stdout.trim()).expect("parse SM2 import JSON output");
-    assert_eq!(
-        value.get("distid").and_then(|v| v.as_str()),
-        Some("pem-distid")
-    );
+    smoke_assert_eq!(value.get("distid").and_then(|v| v.as_str()) => Some("pem-distid"));
 
     let output_public_pem = value
         .get("public_key_pem")
@@ -4056,11 +3447,7 @@ fn incentives_daemon_processes_metrics_spool() {
         ])
         .output()
         .expect("run incentives init");
-    assert!(
-        init_output.status.success(),
-        "incentives init failed: {}",
-        String::from_utf8_lossy(&init_output.stderr)
-    );
+    smoke_assert!(init_output.status.success() => "incentives init failed: {}", String::from_utf8_lossy(&init_output.stderr));
 
     let mut metrics_a = sample_metrics();
     metrics_a.epoch = 42;
@@ -4096,48 +3483,18 @@ fn incentives_daemon_processes_metrics_spool() {
         ])
         .output()
         .expect("run incentives daemon");
-    assert!(
-        daemon_output.status.success(),
-        "incentives daemon failed: {}",
-        String::from_utf8_lossy(&daemon_output.stderr)
-    );
+    smoke_assert!(daemon_output.status.success() => "incentives daemon failed: {}", String::from_utf8_lossy(&daemon_output.stderr));
 
     let summary: Value =
         norito::json::from_slice(&daemon_output.stdout).expect("daemon summary json");
-    assert_eq!(
-        summary["processed"]
-            .as_array()
-            .expect("processed array")
-            .len(),
-        2,
-        "expected two processed payouts"
-    );
+    smoke_assert_eq!(summary["processed"] .as_array() .expect("processed array") .len() => 2, "expected two processed payouts");
     for entry in summary["processed"].as_array().expect("processed array") {
-        assert_eq!(
-            entry
-                .get("budget_approval_id")
-                .and_then(|value| value.as_str()),
-            Some(SAMPLE_BUDGET_APPROVAL_ID),
-            "budget approval id should be present on each processed payout"
-        );
+        smoke_assert_eq!(entry .get("budget_approval_id") .and_then(|value| value.as_str()) => Some(SAMPLE_BUDGET_APPROVAL_ID), "budget approval id should be present on each processed payout");
     }
-    assert!(
-        summary["errors"]
-            .as_array()
-            .expect("errors array")
-            .is_empty(),
-        "daemon reported errors: {summary:?}"
-    );
+    smoke_assert!(summary["errors"] .as_array() .expect("errors array") .is_empty() => "daemon reported errors: {summary:?}");
 
     let state_json = read_state(&state_path);
-    assert_eq!(
-        state_json["payouts"]
-            .as_array()
-            .expect("payouts array")
-            .len(),
-        2,
-        "state should record two payouts"
-    );
+    smoke_assert_eq!(state_json["payouts"] .as_array() .expect("payouts array") .len() => 2, "state should record two payouts");
 
     let mut instruction_files: Vec<PathBuf> = fs::read_dir(&instruction_dir)
         .expect("read instruction dir")
@@ -4206,30 +3563,13 @@ fn incentives_daemon_processes_metrics_spool() {
         ])
         .output()
         .expect("run incentives reconcile");
-    assert!(
-        reconcile_output.status.success(),
-        "reconcile failed: {}",
-        String::from_utf8_lossy(&reconcile_output.stderr)
-    );
+    smoke_assert!(reconcile_output.status.success() => "reconcile failed: {}", String::from_utf8_lossy(&reconcile_output.stderr));
 
     let reconcile_summary: Value =
         norito::json::from_slice(&reconcile_output.stdout).expect("reconcile summary json");
-    assert!(
-        reconcile_summary["clean"].as_bool().unwrap_or(false),
-        "expected clean reconciliation, summary: {reconcile_summary:?}"
-    );
-    assert_eq!(
-        reconcile_summary["total_expected_transfers"]
-            .as_u64()
-            .unwrap_or_default(),
-        2
-    );
-    assert!(
-        reconcile_summary["missing_transfers"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    smoke_assert!(reconcile_summary["clean"].as_bool().unwrap_or(false) => "expected clean reconciliation, summary: {reconcile_summary:?}");
+    smoke_assert_eq!(reconcile_summary["total_expected_transfers"] .as_u64() .unwrap_or_default() => 2);
+    smoke_assert!(reconcile_summary["missing_transfers"] .as_array() .unwrap() .is_empty() =>);
 }
 
 #[test]
@@ -4320,17 +3660,9 @@ fn sumeragi_summary_commands_against_torii_mock() {
             .args(args)
             .output()
             .unwrap_or_else(|err| panic!("failed to execute iroha {args:?}: {err}"));
-        assert!(
-            output.status.success(),
-            "expected iroha {args:?} to succeed, stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        smoke_assert!(output.status.success() => "expected iroha {args:?} to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(
-            stdout.trim_end(),
-            expected,
-            "unexpected summary for {args:?}, stdout: {stdout}"
-        );
+        smoke_assert_eq!(stdout.trim_end() => expected, "unexpected summary for {args:?}, stdout: {stdout}");
     };
 
     assert_summary(
@@ -4390,11 +3722,7 @@ fn tx_status_command_against_torii_mock() {
         .args(["tx", "status", "--hash", hash, "--scope", "local"])
         .output()
         .expect("failed to run iroha tx status");
-    assert!(
-        output.status.success(),
-        "expected tx status to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected tx status to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
     let payload: json::Value = json::from_slice(&output.stdout).expect("tx status JSON");
     assert_eq!(payload["hash"].as_str(), Some(hash));
     assert_eq!(payload["status"]["kind"].as_str(), Some("Committed"));
@@ -4409,16 +3737,8 @@ fn tx_status_command_against_torii_mock() {
         .args(["tx", "status", "--hash", missing_hash])
         .output()
         .expect("failed to run iroha tx status for missing hash");
-    assert!(
-        !missing.status.success(),
-        "expected missing tx status to fail, stdout: {}",
-        String::from_utf8_lossy(&missing.stdout)
-    );
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("Transaction status not found"),
-        "missing tx status stderr mismatch: {}",
-        String::from_utf8_lossy(&missing.stderr)
-    );
+    smoke_assert!(!missing.status.success() => "expected missing tx status to fail, stdout: {}", String::from_utf8_lossy(&missing.stdout));
+    smoke_assert!(String::from_utf8_lossy(&missing.stderr).contains("Transaction status not found") => "missing tx status stderr mismatch: {}", String::from_utf8_lossy(&missing.stderr));
 }
 
 #[test]
@@ -4462,21 +3782,10 @@ fn account_get_command_against_torii_mock() {
         .args(["account", "get", "--id", account_id])
         .output()
         .expect("failed to run iroha account get");
-    assert!(
-        output.status.success(),
-        "expected account get to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "expected account get to succeed, stderr: {}", String::from_utf8_lossy(&output.stderr));
     let payload: json::Value = json::from_slice(&output.stdout).expect("account get JSON");
-    assert_eq!(
-        payload["account_id"].as_str(),
-        Some(account_id),
-        "canonical account id mismatch"
-    );
-    assert!(
-        payload.get("linked_domains").is_none(),
-        "account get should not expose linked_domains"
-    );
+    smoke_assert_eq!(payload["account_id"].as_str() => Some(account_id), "canonical account id mismatch");
+    smoke_assert!(payload.get("linked_domains").is_none() => "account get should not expose linked_domains");
 
     let missing = command()
         .arg("--config")
@@ -4484,16 +3793,8 @@ fn account_get_command_against_torii_mock() {
         .args(["account", "get", "--id", bob_account_literal()])
         .output()
         .expect("failed to run iroha account get for missing account");
-    assert!(
-        !missing.status.success(),
-        "expected missing account get to fail, stdout: {}",
-        String::from_utf8_lossy(&missing.stdout)
-    );
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("Failed to get account"),
-        "missing account stderr mismatch: {}",
-        String::from_utf8_lossy(&missing.stderr)
-    );
+    smoke_assert!(!missing.status.success() => "expected missing account get to fail, stdout: {}", String::from_utf8_lossy(&missing.stdout));
+    smoke_assert!(String::from_utf8_lossy(&missing.stderr).contains("Failed to get account") => "missing account stderr mismatch: {}", String::from_utf8_lossy(&missing.stderr));
 }
 
 // Coverage: The `zk_attachments_flow_against_torii_mock` test below exercises the
@@ -4528,11 +3829,7 @@ fn zk_attachments_flow_against_torii_mock() {
         .args(["--content-type", "application/json"])
         .output()
         .expect("failed to run iroha zk attachments upload");
-    assert!(
-        upload.status.success(),
-        "expected upload to succeed, stderr: {}",
-        String::from_utf8_lossy(&upload.stderr)
-    );
+    smoke_assert!(upload.status.success() => "expected upload to succeed, stderr: {}", String::from_utf8_lossy(&upload.stderr));
 
     let upload_meta: json::Value =
         json::from_slice(&upload.stdout).expect("upload returned JSON metadata");
@@ -4541,12 +3838,7 @@ fn zk_attachments_flow_against_torii_mock() {
         .and_then(json::Value::as_str)
         .map(str::to_owned)
         .expect("attachment id present");
-    assert_eq!(
-        upload_meta
-            .get("content_type")
-            .and_then(json::Value::as_str),
-        Some("application/json")
-    );
+    smoke_assert_eq!(upload_meta .get("content_type") .and_then(json::Value::as_str) => Some("application/json"));
 
     let list = command()
         .arg("--config")
@@ -4554,11 +3846,7 @@ fn zk_attachments_flow_against_torii_mock() {
         .args(["app", "zk", "attachments", "list"])
         .output()
         .expect("failed to run iroha zk attachments list");
-    assert!(
-        list.status.success(),
-        "expected list to succeed, stderr: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
+    smoke_assert!(list.status.success() => "expected list to succeed, stderr: {}", String::from_utf8_lossy(&list.stderr));
     let list_json: json::Value = json::from_slice(&list.stdout).expect("list JSON");
     let mut listed_ids = list_json
         .as_array()
@@ -4571,10 +3859,7 @@ fn zk_attachments_flow_against_torii_mock() {
                 .map(str::to_owned)
         })
         .collect::<Vec<_>>();
-    assert!(
-        listed_ids.contains(&attachment_id),
-        "attachment id not found in list"
-    );
+    smoke_assert!(listed_ids.contains(&attachment_id) => "attachment id not found in list");
 
     let download_path = temp_dir.path().join("download.bin");
     let get = command()
@@ -4592,11 +3877,7 @@ fn zk_attachments_flow_against_torii_mock() {
         .arg(&download_path)
         .output()
         .expect("failed to run iroha zk attachments get");
-    assert!(
-        get.status.success(),
-        "expected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&get.stderr)
-    );
+    smoke_assert!(get.status.success() => "expected get to succeed, stderr: {}", String::from_utf8_lossy(&get.stderr));
     let downloaded = fs::read(&download_path).expect("downloaded file readable");
     assert_eq!(downloaded, b"{\"hello\":\"world\"}");
 
@@ -4613,11 +3894,7 @@ fn zk_attachments_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk attachments delete");
-    assert!(
-        delete.status.success(),
-        "expected delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&delete.stderr)
-    );
+    smoke_assert!(delete.status.success() => "expected delete to succeed, stderr: {}", String::from_utf8_lossy(&delete.stderr));
 
     let list_after = command()
         .arg("--config")
@@ -4625,11 +3902,7 @@ fn zk_attachments_flow_against_torii_mock() {
         .args(["app", "zk", "attachments", "list"])
         .output()
         .expect("failed to run iroha zk attachments list after delete");
-    assert!(
-        list_after.status.success(),
-        "expected list after delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&list_after.stderr)
-    );
+    smoke_assert!(list_after.status.success() => "expected list after delete to succeed, stderr: {}", String::from_utf8_lossy(&list_after.stderr));
     let after_json: json::Value = json::from_slice(&list_after.stdout).expect("list JSON");
     listed_ids = after_json
         .as_array()
@@ -4642,10 +3915,7 @@ fn zk_attachments_flow_against_torii_mock() {
                 .map(str::to_owned)
         })
         .collect();
-    assert!(
-        !listed_ids.contains(&attachment_id),
-        "attachment id still present after deletion"
-    );
+    smoke_assert!(!listed_ids.contains(&attachment_id) => "attachment id still present after deletion");
 }
 
 #[test]
@@ -4674,17 +3944,10 @@ fn zk_prover_reports_flow_against_torii_mock() {
         .args(["app", "zk", "prover", "reports", "list"])
         .output()
         .expect("failed to run iroha zk prover reports list");
-    assert!(
-        list.status.success(),
-        "expected list to succeed, stderr: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
+    smoke_assert!(list.status.success() => "expected list to succeed, stderr: {}", String::from_utf8_lossy(&list.stderr));
     let list_json: json::Value = json::from_slice(&list.stdout).expect("list JSON");
     let reports = list_json.as_array().cloned().unwrap_or_default();
-    assert!(
-        !reports.is_empty(),
-        "expected seeded prover reports from mock server"
-    );
+    smoke_assert!(!reports.is_empty() => "expected seeded prover reports from mock server");
     let first_id = reports[0]
         .get("id")
         .and_then(json::Value::as_str)
@@ -4697,11 +3960,7 @@ fn zk_prover_reports_flow_against_torii_mock() {
         .args(["app", "zk", "prover", "reports", "count"])
         .output()
         .expect("failed to run iroha zk prover reports count");
-    assert!(
-        count_before.status.success(),
-        "expected count before delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&count_before.stderr)
-    );
+    smoke_assert!(count_before.status.success() => "expected count before delete to succeed, stderr: {}", String::from_utf8_lossy(&count_before.stderr));
     let count_before_value: u64 = String::from_utf8(count_before.stdout)
         .expect("count utf8")
         .trim()
@@ -4722,16 +3981,9 @@ fn zk_prover_reports_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk prover reports get");
-    assert!(
-        get.status.success(),
-        "expected get to succeed, stderr: {}",
-        String::from_utf8_lossy(&get.stderr)
-    );
+    smoke_assert!(get.status.success() => "expected get to succeed, stderr: {}", String::from_utf8_lossy(&get.stderr));
     let report_json: json::Value = json::from_slice(&get.stdout).expect("report JSON");
-    assert_eq!(
-        report_json.get("id").and_then(json::Value::as_str),
-        Some(first_id.as_str())
-    );
+    smoke_assert_eq!(report_json.get("id").and_then(json::Value::as_str) => Some(first_id.as_str()));
 
     let delete = command()
         .arg("--config")
@@ -4747,11 +3999,7 @@ fn zk_prover_reports_flow_against_torii_mock() {
         ])
         .output()
         .expect("failed to run iroha zk prover reports delete");
-    assert!(
-        delete.status.success(),
-        "expected delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&delete.stderr)
-    );
+    smoke_assert!(delete.status.success() => "expected delete to succeed, stderr: {}", String::from_utf8_lossy(&delete.stderr));
 
     let count_after = command()
         .arg("--config")
@@ -4759,20 +4007,13 @@ fn zk_prover_reports_flow_against_torii_mock() {
         .args(["app", "zk", "prover", "reports", "count"])
         .output()
         .expect("failed to run iroha zk prover reports count after delete");
-    assert!(
-        count_after.status.success(),
-        "expected count after delete to succeed, stderr: {}",
-        String::from_utf8_lossy(&count_after.stderr)
-    );
+    smoke_assert!(count_after.status.success() => "expected count after delete to succeed, stderr: {}", String::from_utf8_lossy(&count_after.stderr));
     let count_after_value: u64 = String::from_utf8(count_after.stdout)
         .expect("count utf8")
         .trim()
         .parse()
         .expect("numeric count");
-    assert!(
-        count_before_value > count_after_value,
-        "deletion should reduce report count"
-    );
+    smoke_assert!(count_before_value > count_after_value => "deletion should reduce report count");
 }
 
 #[test]
@@ -4787,12 +4028,7 @@ fn address_convert_outputs_i105_by_default() {
         .args(["tools", "address", "convert", &expected_i105])
         .output()
         .expect("run address convert");
-    assert!(
-        output.status.success(),
-        "cli exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "cli exited with {:?}: {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let rendered = if stdout.trim().is_empty() {
@@ -4830,50 +4066,15 @@ fn address_convert_json_summary_contains_i105_and_canonical_hex() {
         ])
         .output()
         .expect("run address convert json");
-    assert!(
-        output.status.success(),
-        "cli exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "cli exited with {:?}: {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
 
     let summary: Value = norito::json::from_slice(&output.stdout).expect("parse summary");
-    assert_eq!(
-        summary
-            .get("detected_format")
-            .and_then(|value| value.get("kind"))
-            .and_then(Value::as_str),
-        Some("i105")
-    );
-    assert_eq!(
-        summary
-            .get("detected_format")
-            .and_then(|value| value.get("network_prefix"))
-            .and_then(Value::as_u64),
-        None
-    );
-    assert_eq!(
-        summary
-            .get("i105")
-            .and_then(|value| value.get("value"))
-            .and_then(Value::as_str),
-        Some(i105.as_str())
-    );
-    assert_eq!(
-        summary
-            .get("i105")
-            .and_then(|value| value.get("network_prefix"))
-            .and_then(Value::as_u64),
-        Some(753)
-    );
-    assert_eq!(
-        summary.get("canonical_hex").and_then(Value::as_str),
-        Some(canonical.as_str())
-    );
-    assert!(
-        summary.get("input_domain").is_none_or(Value::is_null),
-        "input_domain should be null when no domain literal was provided"
-    );
+    smoke_assert_eq!(summary .get("detected_format") .and_then(|value| value.get("kind")) .and_then(Value::as_str) => Some("i105"));
+    smoke_assert_eq!(summary .get("detected_format") .and_then(|value| value.get("network_prefix")) .and_then(Value::as_u64) => None);
+    smoke_assert_eq!(summary .get("i105") .and_then(|value| value.get("value")) .and_then(Value::as_str) => Some(i105.as_str()));
+    smoke_assert_eq!(summary .get("i105") .and_then(|value| value.get("network_prefix")) .and_then(Value::as_u64) => Some(753));
+    smoke_assert_eq!(summary.get("canonical_hex").and_then(Value::as_str) => Some(canonical.as_str()));
+    smoke_assert!(summary.get("input_domain").is_none_or(Value::is_null) => "input_domain should be null when no domain literal was provided");
 }
 
 #[test]
@@ -4899,17 +4100,9 @@ fn address_convert_rejects_domain_suffix() {
         ])
         .output()
         .expect("run address convert");
-    assert!(
-        !output.status.success(),
-        "convert should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(!output.status.success() => "convert should reject domain suffix: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'") || stderr.contains("parse error"),
-        "unexpected stderr: {stderr}"
-    );
+    smoke_assert!(stderr.contains("must not include '@domain'") || stderr.contains("parse error") => "unexpected stderr: {stderr}");
 }
 
 #[test]
@@ -4935,18 +4128,9 @@ fn address_convert_json_rejects_domain_suffix() {
         ])
         .output()
         .expect("run address convert json");
-    assert!(
-        !output.status.success(),
-        "convert json should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(!output.status.success() => "convert json should reject domain suffix: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'")
-            || stderr.contains("address audit encountered 1 parse error(s)"),
-        "unexpected stderr: {stderr}"
-    );
+    smoke_assert!(stderr.contains("must not include '@domain'") || stderr.contains("address audit encountered 1 parse error(s)") => "unexpected stderr: {stderr}");
 }
 
 #[test]
@@ -4971,18 +4155,8 @@ fn address_convert_json_summary_is_domainless() {
         ])
         .output()
         .expect("run address convert json");
-    assert!(
-        output.status.success(),
-        "convert exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        norito::json::from_slice::<Value>(&output.stdout)
-            .expect("summary json")
-            .get("input_domain"),
-        None
-    );
+    smoke_assert!(output.status.success() => "convert exited with {:?}: {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
+    smoke_assert_eq!(norito::json::from_slice::<Value>(&output.stdout) .expect("summary json") .get("input_domain") => None);
 }
 
 #[test]
@@ -5019,12 +4193,7 @@ fn address_audit_reports_parsed_and_errors() {
         ])
         .output()
         .expect("run address audit");
-    assert!(
-        output.status.success(),
-        "audit exited with {:?}: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(output.status.success() => "audit exited with {:?}: {}", output.status.code(), String::from_utf8_lossy(&output.stderr));
 
     let report: Value = norito::json::from_slice(&output.stdout).expect("report json");
     let stats = report.get("stats").expect("stats field");
@@ -5068,17 +4237,9 @@ fn address_audit_rejects_domain_suffix() {
         ])
         .output()
         .expect("run address audit");
-    assert!(
-        !output.status.success(),
-        "audit should reject domain suffix: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    smoke_assert!(!output.status.success() => "audit should reject domain suffix: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("must not include '@domain'") || stderr.contains("parse error"),
-        "unexpected stderr: {stderr}"
-    );
+    smoke_assert!(stderr.contains("must not include '@domain'") || stderr.contains("parse error") => "unexpected stderr: {stderr}");
 }
 
 include!("cli_smoke_address_audit_csv_test.rs");
@@ -5087,59 +4248,20 @@ fn assert_address_audit_stats(stats_value: &Value) {
     let stats = stats_value
         .as_object()
         .expect("stats should be a JSON object");
-    assert_eq!(
-        stats
-            .get("total")
-            .and_then(Value::as_u64)
-            .expect("total count"),
-        3
-    );
-    assert_eq!(
-        stats
-            .get("parsed")
-            .and_then(Value::as_u64)
-            .expect("parsed count"),
-        2
-    );
-    assert_eq!(
-        stats
-            .get("errors")
-            .and_then(Value::as_u64)
-            .expect("error count"),
-        1
-    );
+    smoke_assert_eq!(stats .get("total") .and_then(Value::as_u64) .expect("total count") => 3);
+    smoke_assert_eq!(stats .get("parsed") .and_then(Value::as_u64) .expect("parsed count") => 2);
+    smoke_assert_eq!(stats .get("errors") .and_then(Value::as_u64) .expect("error count") => 1);
 }
 
 fn assert_parsed_entry_kind(entries: &[Value], expected_input: &str, expected_kind: &str) {
     let parsed_entry = entry_by_input(entries, expected_input);
-    assert_eq!(
-        parsed_entry
-            .get("status")
-            .and_then(Value::as_str)
-            .expect("status"),
-        "parsed"
-    );
-    assert_eq!(
-        parsed_entry
-            .get("summary")
-            .and_then(|summary| summary.get("domain"))
-            .and_then(|domain| domain.get("kind"))
-            .and_then(Value::as_str)
-            .expect("domain kind"),
-        expected_kind
-    );
+    smoke_assert_eq!(parsed_entry .get("status") .and_then(Value::as_str) .expect("status") => "parsed");
+    smoke_assert_eq!(parsed_entry .get("summary") .and_then(|summary| summary.get("domain")) .and_then(|domain| domain.get("kind")) .and_then(Value::as_str) .expect("domain kind") => expected_kind);
 }
 
 fn assert_error_entry(entries: &[Value]) {
     let entry = entry_by_status(entries, "error");
-    assert_eq!(
-        entry
-            .get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_str)
-            .expect("error code"),
-        "ERR_UNSUPPORTED_ADDRESS_FORMAT"
-    );
+    smoke_assert_eq!(entry .get("error") .and_then(|value| value.get("code")) .and_then(Value::as_str) .expect("error code") => "ERR_UNSUPPORTED_ADDRESS_FORMAT");
 }
 
 fn entry_by_input<'a>(entries: &'a [Value], expected_input: &str) -> &'a Value {
@@ -5231,34 +4353,11 @@ fn space_directory_manifest_audit_bundle_cli() {
 
     let bundle_json: Value =
         json::from_slice(&fs::read(&bundle_path).expect("read bundle")).expect("parse bundle json");
-    assert_eq!(
-        bundle_json.get("uaid").and_then(Value::as_str),
-        Some(expected_uaid.as_str()),
-        "bundle UAID mismatch"
-    );
-    assert_eq!(
-        bundle_json.get("dataspace_id").and_then(Value::as_u64),
-        Some(expected_dataspace),
-        "bundle dataspace mismatch"
-    );
-    assert_eq!(
-        bundle_json.get("manifest_hash").and_then(Value::as_str),
-        Some(expected_hash_hex.as_str()),
-        "bundle hash mismatch"
-    );
-    assert_eq!(
-        bundle_json.get("notes").and_then(Value::as_str),
-        Some("cli-smoke"),
-        "notes field missing"
-    );
-    assert_eq!(
-        bundle_json
-            .get("artifacts")
-            .and_then(|value| value.get("manifest_json"))
-            .and_then(Value::as_str),
-        Some("manifest.json"),
-        "artifact manifest reference mismatch"
-    );
+    smoke_assert_eq!(bundle_json.get("uaid").and_then(Value::as_str) => Some(expected_uaid.as_str()), "bundle UAID mismatch");
+    smoke_assert_eq!(bundle_json.get("dataspace_id").and_then(Value::as_u64) => Some(expected_dataspace), "bundle dataspace mismatch");
+    smoke_assert_eq!(bundle_json.get("manifest_hash").and_then(Value::as_str) => Some(expected_hash_hex.as_str()), "bundle hash mismatch");
+    smoke_assert_eq!(bundle_json.get("notes").and_then(Value::as_str) => Some("cli-smoke"), "notes field missing");
+    smoke_assert_eq!(bundle_json .get("artifacts") .and_then(|value| value.get("manifest_json")) .and_then(Value::as_str) => Some("manifest.json"), "artifact manifest reference mismatch");
 }
 
 mod torii_mock_support {

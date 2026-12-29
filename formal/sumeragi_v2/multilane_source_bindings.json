@@ -471,7 +471,8 @@
           "path": "ci/check_sumeragi_v2_multilane_release_inventory.sh",
           "required_tokens": [
             "native-amx-rust-fixture-check command 0",
-            "sumeragi_v2_wire_fixtures -- --check"
+            "regenerate_native_amx_rust_fixtures_twice",
+            "--check-regeneration rust-fixtures"
           ]
         }
       ]
@@ -535,7 +536,8 @@
             "source-sealed-legacy-codec-guard command 0",
             "bash scripts/check_no_legacy_codec.sh",
             "native-amx-rust-fixture-check command 0",
-            "sumeragi_v2_wire_fixtures -- --check"
+            "regenerate_native_amx_rust_fixtures_twice",
+            "--check-regeneration rust-fixtures"
           ]
         }
       ]
@@ -1347,7 +1349,7 @@
         "symbol": "check_production_in_flight_reservation_transition",
         "required_tokens": [
           "production_in_flight_reservation_transition_kernel(projection)",
-          "Some(CheckedProductionTransition { projection })",
+          "Some(CheckedProductionTransition::unwitnessed(projection))",
           "None"
         ]
       },
@@ -1493,7 +1495,7 @@
         "symbol": "check_production_in_flight_first_release_transition",
         "required_tokens": [
           "production_in_flight_first_release_transition_kernel(projection)",
-          "Some(CheckedProductionTransition { projection })",
+          "Some(CheckedProductionTransition::unwitnessed(projection))",
           "None"
         ]
       },
@@ -2901,7 +2903,7 @@
       {
         "path": "crates/iroha_core/src/sumeragi/v2_apply.rs",
         "kind": "method",
-        "symbol": "V2ApplyService::execute",
+        "symbol": "V2ApplyService::execute_exact_apply",
         "required_tokens": [
           "store_v2_finality_artifact",
           "persist_post_apply_metadata",
@@ -3471,7 +3473,7 @@
         "symbol": "check_production_in_flight_reservation_transition",
         "tokens": [
           "production_in_flight_reservation_transition_kernel(projection)",
-          "Some(CheckedProductionTransition { projection })",
+          "Some(CheckedProductionTransition::unwitnessed(projection))",
           "None"
         ]
       },
@@ -3930,7 +3932,7 @@
           ".sync_all()",
           "Self::sidecar_metadata_same_object(&directory_before, &directory_before_persist)",
           ".persist(path)",
-          "persisted\n            .sync_all()",
+          "persisted.sync_all()",
           "std::fs::symlink_metadata(path)",
           "path_metadata.file_type().is_symlink()",
           "Self::sidecar_file_metadata_unchanged(&persisted_metadata, &path_metadata)",
@@ -4053,7 +4055,7 @@
       {
         "path": "crates/iroha_core/src/sumeragi/v2_apply.rs",
         "kind": "method",
-        "symbol": "V2ApplyService::execute",
+        "symbol": "V2ApplyService::execute_exact_apply",
         "tokens": [
           "store_v2_finality_artifact",
           "persist_post_apply_metadata",
@@ -4888,7 +4890,7 @@
       },
       {
         "path": "crates/iroha_core/src/kura/tests/04_merge_log_and_associations.rs",
-        "kind": "fn",
+        "kind": "logical_case",
         "symbol": "kura_start_rejects_unbound_local_peer_identity",
         "required_tokens": [
           "let kura = Kura::blank_kura_for_testing()",
@@ -8142,7 +8144,7 @@
         {
           "path": "crates/iroha_core/src/sumeragi/v2_apply.rs",
           "kind": "method",
-          "symbol": "V2ApplyService::execute",
+          "symbol": "V2ApplyService::execute_exact_apply",
           "required_tokens": [
             "validate_and_apply",
             "store_v2_finality_artifact",

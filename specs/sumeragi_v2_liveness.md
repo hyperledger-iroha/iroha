@@ -1310,7 +1310,7 @@ test, 41-module checkpoint. The production-adapter activation guard and two
 deferred-canonical-carrier completion regressions produced the historical
 864-test, 41-module checkpoint. Retiring the duplicate inline network-simulation
 rows brings the current
-source-bound inventory to 854 exact tests across 40 modules and 88 pre-network
+source-bound inventory to 856 exact tests across 40 modules and 90 pre-network
 legs.
 The exact Apply regression also drains the typed Kura completion and verifies
 that its immutable finality artifact and original reducer tag absorb a later
@@ -1319,7 +1319,7 @@ without allocating a new work ID; tag drift or a conflicting post-completion
 certificate still fails closed. This extends an existing named regression and
 therefore does not change the inventory cardinality.
 Its canonical module/test TSV inventory SHA-256 is
-`07da36398f20bccca0d535ebad55cf21c1239e1773369ba063af7bed643eb9bf`.
+`327e13cc5b9853ec8a36d3c0e8b1805bb3c33ebe0dc923be87ffd502859b3a21`.
 Nine of those legs execute the separate 525-test G-UNIT focus inventory. Its
 canonical source-derived inventory contains 526 TSV lines and has SHA-256
 `dc428b5bb9054495ef88aacd5b07a0f932ba2ada9da0c015dc45f36edbdf1352`.
@@ -1566,7 +1566,7 @@ authenticated-non-validator, and two-anonymous owners (`5N+3H+2` total)
 capacity-negative boundary and the exact
 PrepareQC equal-vote quorum regressions. Its four integration tests run
 together under their module filter; the complete pre-network corridor now has
-88 legs, including the governance-unlock audit module, the autonomous
+90 legs, including the governance-unlock audit module, the autonomous
 lifecycle-recovery module, separate exact
 status and atomic lane-certificate decode
 contracts, nine G-UNIT execution-receipt legs, the source-attested Native AMX
@@ -1579,7 +1579,7 @@ data-model module legs. Immediately before completion publication, the runner
 also revalidates the source-bound localnet binary bundle. The data-model modules are
 discovered and executed against `iroha_data_model`; they cannot fall through to
 the `iroha_core` runner.
-The current 854-test inventory is a mechanically checked
+The current 856-test inventory is a mechanically checked
 source contract, not execution evidence; the
 complete inventory must still run as one clean committed, detached,
 source-sealed release leg before it becomes release evidence.
@@ -1769,7 +1769,7 @@ and real-network execution before it reduces release debt:
 bash scripts/run_sumeragi_v2_release_gates.sh --pr
 ```
 
-Before those longer scenarios, the PR gate inventories 854 exact production
+Before those longer scenarios, the PR gate inventories 856 exact production
 liveness tests and executes all 40 owning Rust modules serially. The release
 profile additionally records nine G-UNIT legs executing a separate 525-test
 focus inventory. The
@@ -1936,7 +1936,7 @@ legs. Three Kura recovery regressions and the governance-unlock audit bring the
 activation guard and two deferred-canonical-carrier completion regressions
 produced the historical 864-test, 41-module, 89-leg checkpoint. After retirement
 of the duplicate inline network-simulation rows, the current inventory contains
-854 tests across 40 modules and 88 legs.
+856 tests across 40 modules and 90 legs.
 The rollover slice covers
 historical Kura CommitQC, body, and lane-certificate rereads; current global
 V2; lane proof/supersession; Native AMX; merge-share, certified-sidecar, and
@@ -1968,7 +1968,7 @@ unbounded broadcast admission. The integration filter remains a five-test
 module leg, while separate P2P, daemon, status, Nexus lane-relay, and atomic
 lane-certificate contracts brought that historical aggregate pre-network
 corridor to 61 legs. The current source-bound inventory is the separately
-audited 88-leg, 854-production-test corridor plus 525 G-UNIT tests; execution
+audited 90-leg, 856-production-test corridor plus 525 G-UNIT tests; execution
 against a signed clean candidate remains required before release promotion.
 
 The current reconnect changes supersede older mutable-tree diagnostics that
@@ -2177,15 +2177,61 @@ status snapshots. A checkout-manifest checkpoint immediately after the
 checkout-manifest and proof-evidence check rejects any later source change
 during the long corridor.
 
+### Protected release approvals
+
+Production promotion requires four independent operator decisions with the
+exact class IDs `offline-toolchain-sdk`, `formal-proof-tools`,
+`network-scale-soak`, and `final-bootstrap-publication`. Each decision is one
+canonical JSON v1 file whose exact top-level fields are `approval_id`,
+`approved_at`, `candidate_oid`, `candidate_tree`, `class_id`,
+`evidence_root_id`, `expected_duration_seconds`, `format`, `operations`,
+`profile`, `protected_tool_manifest_sha256`, and `schema_version`. Each ordered
+operation has exactly `arguments`, `operation_id`, `ordinal`, and `tool_id`.
+The four immutable inventories contain 23, 38, 8, and 8 operations,
+respectively; the canonical ordered IDs are recorded in the
+[multilane rehearsal runbook](runbooks/nexus_multilane_rehearsal.md#protected-release-approval-contract)
+and source-bound by `sumeragi_v2_release_approval_contract.py`. The canonical
+ordered operation-record SHA-256 values, in the same class order, are
+`4124c633d52744528f04a732149adce9d4e94b83437a6b121bf7087b03c95262`,
+`eb9f0283898f09d23970f1d6511d250b17107a0ad80fc65e1adbe1ef0b1b19bb`,
+`e922b8afbfe4848e8b2b5f858654477a28d710c3afcf7698a77276a8294681cf`,
+and `76be51f1583e2d49c8b9ac85f9218a0a0b5a3334f1923dad39aa13ec8e7768fd`.
+
+An approval file must be owner-held, mode `0400`, single-link, bounded,
+canonical, and below trusted non-writable ancestry. Its command records use
+relative arguments and stable archive/evidence IDs, never caller checkout,
+tool, cache, or evidence paths. These files record filesystem-protected
+operator decisions; they are not signatures and do not claim cryptographic
+approver identity. Bootstrap authenticates and privately archives all four raw
+records, validates their exact candidate/tree/tool/evidence/duration bindings,
+and publishes only path-free sanitized attestations. The standalone validator
+and receipt writer independently replay the four records before acknowledgment
+or publication, and bootstrap authenticates the retained path-free result after
+private-state pruning. This machinery does not claim that an operator has
+granted an approval and does not by itself close a release gate.
+
+
 A production run cannot be started by invoking the candidate runner directly.
 The release operator first authenticates an out-of-tree copy of
 `bootstrap_sumeragi_v2_release.py`, the protected Python, Git, OpenSSH
 `ssh-keygen`, and Bash executables, the manifest and identity helpers, the SSH
 allowed-signers and revocation policies, the receipt validator's localnet
-manifest support module, and every expected SHA-256 digest and signer
-fingerprint. The bootstrap archives that support module as the receipt
+manifest support module, the private-runtime helper, the tool-probe helper, the
+approval contract and four approval records, the SDK dependency bundle
+manifest, and every expected SHA-256 digest and signer fingerprint. The
+bootstrap archives that support module as the receipt
 validator's exact sibling so the validator can load it without consulting the
-working directory or `PYTHONPATH`. The protected interpreter must start in
+working directory or `PYTHONPATH`. The protected `--receipt-validator` must
+also have the four reviewed regular-file components
+`write_sumeragi_v2_release_receipt_formal_artifacts.py`,
+`write_sumeragi_v2_release_receipt_corridor_log.py`,
+`write_sumeragi_v2_release_receipt_gate_evidence.py`, and
+`write_sumeragi_v2_release_receipt_publication.py` beside it under those exact
+names. Their inventory and SHA-256 digests are compile-time fixed; bootstrap
+copies them beside the archived validator at the evidence root with mode
+`0400`, records only path-free component metadata, and prunes private source
+provenance before publishing the completion marker. They require no separate
+CLI options. The protected interpreter must start in
 isolated, no-site mode; the evidence parent must already be owner-owned mode
 `0700`, and the requested evidence child must not exist. The complete
 invocation passes those protected paths and digests explicitly, for example:
@@ -2203,10 +2249,27 @@ invocation passes those protected paths and digests explicitly, for example:
   --expected-manifest-helper-sha256 <sha256> \
   --identity-verifier /protected/verify_sumeragi_v2_release_identity.py \
   --expected-identity-verifier-sha256 <sha256> \
-  --receipt-validator /protected/write_sumeragi_v2_release_receipt.py \
+  --receipt-validator /protected/validate-receipt.py \
   --expected-receipt-validator-sha256 <sha256> \
   --receipt-validator-support /protected/sumeragi_v2_localnet_manifest.py \
   --expected-receipt-validator-support-sha256 <sha256> \
+  --runtime-helper /protected/copy_sumeragi_v2_release_cargo_cache.py \
+  --expected-runtime-helper-sha256 <sha256> \
+  --tool-probe-helper /protected/probe_sumeragi_v2_release_tool_closure.py \
+  --expected-tool-probe-helper-sha256 <sha256> \
+  --approval-contract /protected/sumeragi_v2_release_approval_contract.py \
+  --expected-approval-contract-sha256 <sha256> \
+  --offline-toolchain-sdk-approval /protected/offline-toolchain-sdk.approval.v1.json \
+  --formal-proof-tools-approval /protected/formal-proof-tools.approval.v1.json \
+  --network-scale-soak-approval /protected/network-scale-soak.approval.v1.json \
+  --final-bootstrap-publication-approval /protected/final-bootstrap-publication.approval.v1.json \
+  --approval-evidence-root-id release-evidence-root-2026-08-immutable \
+  --offline-toolchain-sdk-duration-seconds <positive-seconds> \
+  --formal-proof-tools-duration-seconds <positive-seconds> \
+  --network-scale-soak-duration-seconds <positive-seconds> \
+  --final-bootstrap-publication-duration-seconds <positive-seconds> \
+  --sdk-dependency-bundle-manifest /protected/sdk-dependency-bundle-manifest.json \
+  --expected-sdk-dependency-bundle-manifest-sha256 <sha256> \
   --runner-tool-manifest /protected/runner-tools.json \
   --expected-runner-tool-manifest-sha256 <sha256> \
   --bash-bin /protected/bash --expected-bash-sha256 <sha256> \
@@ -2255,8 +2318,8 @@ runner and preserves the active logs and evidence directory for diagnosis;
 without terminal validation it cannot publish external completion.
 
 On success, the private invocation publishes its exact aggregate receipt. That
-receipt binds the 88 pre-network corridor legs and
-their exact 854-test production inventory, the separate 525-test G-UNIT
+receipt binds the 90 pre-network corridor legs and
+their exact 856-test production inventory, the separate 525-test G-UNIT
 inventory, semantic test names/counts, commands, logs, the exact source-bound
 prebuilt localnet binary bundle and attestation, and resolved tool identities.
 Formal evidence includes the completion, pinned harness lock and toolchain,

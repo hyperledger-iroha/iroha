@@ -47,7 +47,7 @@ execution, use one of the Rust examples or a small harness built against the
 `ivm` crate. For example:
 
 ```bash
-cargo run -p ivm --example koto_tuple_return_demo
+cargo run -p ivm --example koto_tuple_return_demo --features dev-tools
 ```
 
 That path is useful for verifying contract logic before shipping bytecode to a

@@ -844,18 +844,9 @@ where
     };
 
     match subcommand.as_str() {
-        "tls" => {
-            let remaining: Vec<String> = iter.collect();
-            parse_gateway_tls_cli(remaining)
-        }
-        "route" => {
-            let remaining: Vec<String> = iter.collect();
-            parse_gateway_route_cli(remaining)
-        }
-        "key" => {
-            let remaining: Vec<String> = iter.collect();
-            parse_gateway_key_cli(remaining)
-        }
+        "tls" => parse_gateway_tls_cli(iter.collect()),
+        "route" => parse_gateway_route_cli(iter.collect()),
+        "key" => parse_gateway_key_cli(iter.collect()),
         "-h" | "--help" => {
             gateway_cli_usage();
             Err("sorafs-gateway usage displayed".into())
@@ -909,10 +900,13 @@ pub fn run_gateway_cli(command: GatewayCliCommand) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-fn parse_gateway_tls_cli<I>(args: I) -> Result<GatewayCliCommand, Box<dyn Error>>
-where
-    I: IntoIterator<Item = String>,
-{
+type GatewayArgs = std::iter::Peekable<std::vec::IntoIter<String>>;
+
+fn next_gateway_arg(args: &mut GatewayArgs, missing: &'static str) -> Result<String, &'static str> {
+    args.next().ok_or(missing)
+}
+
+fn parse_gateway_tls_cli(args: Vec<String>) -> Result<GatewayCliCommand, Box<dyn Error>> {
     let mut iter = args.into_iter();
     let Some(action) = iter.next() else {
         gateway_cli_usage();
@@ -932,41 +926,34 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--host" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--host requires a value".into());
-                        };
+                        let value = next_gateway_arg(&mut pending, "--host requires a value")?;
                         let normalized = normalize_tls_host(&value)
                             .map_err(|err| format!("invalid --host value: {err}"))?;
                         hostnames.push(normalized);
                     }
                     "--hosts-from" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--hosts-from requires a JSON path".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--hosts-from requires a JSON path")?;
                         host_files.push(crate::normalize_path(Path::new(&value))?);
                     }
                     "--out" | "--output" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--out requires a directory path".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--out requires a directory path")?;
                         output_dir = Some(crate::normalize_path(Path::new(&value))?);
                     }
                     "--account-email" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--account-email requires an address".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--account-email requires an address")?;
                         account_email = Some(value);
                     }
                     "--directory-url" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--directory-url requires a value".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--directory-url requires a value")?;
                         directory_url = Some(value);
                     }
                     "--dns-provider-id" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--dns-provider-id requires a value".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--dns-provider-id requires a value")?;
                         dns_provider_id = Some(value);
                     }
                     "--force" => force = true,
@@ -1030,21 +1017,19 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--out" | "--bundle" | "--bundle-dir" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--out requires a directory path".into());
-                        };
+                        let value =
+                            next_gateway_arg(&mut pending, "--out requires a directory path")?;
                         bundle_dir = Some(crate::normalize_path(Path::new(&value))?);
                     }
                     "--archive-dir" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--archive-dir requires a directory path".into());
-                        };
+                        let value = next_gateway_arg(
+                            &mut pending,
+                            "--archive-dir requires a directory path",
+                        )?;
                         archive_dir = Some(crate::normalize_path(Path::new(&value))?);
                     }
                     "--reason" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--reason requires a value".into());
-                        };
+                        let value = next_gateway_arg(&mut pending, "--reason requires a value")?;
                         reason = Some(value);
                     }
                     "--force" => force = true,
@@ -1080,10 +1065,7 @@ where
     }
 }
 
-fn parse_gateway_route_cli<I>(args: I) -> Result<GatewayCliCommand, Box<dyn Error>>
-where
-    I: IntoIterator<Item = String>,
-{
+fn parse_gateway_route_cli(args: Vec<String>) -> Result<GatewayCliCommand, Box<dyn Error>> {
     let mut iter = args.into_iter();
     let Some(action) = iter.next() else {
         gateway_cli_usage();
@@ -1472,10 +1454,7 @@ fn write_optional_output(path: &Option<PathBuf>, contents: &str) -> Result<(), B
     Ok(())
 }
 
-fn parse_gateway_key_cli<I>(args: I) -> Result<GatewayCliCommand, Box<dyn Error>>
-where
-    I: IntoIterator<Item = String>,
-{
+fn parse_gateway_key_cli(args: Vec<String>) -> Result<GatewayCliCommand, Box<dyn Error>> {
     let mut iter = args.into_iter();
     let Some(action) = iter.next() else {
         gateway_cli_usage();
@@ -1492,21 +1471,15 @@ where
             while let Some(arg) = pending.next() {
                 match arg.as_str() {
                     "--kind" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--kind requires a value".into());
-                        };
+                        let value = next_gateway_arg(&mut pending, "--kind requires a value")?;
                         kind = Some(value);
                     }
                     "--out" | "--output" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--out requires a path".into());
-                        };
+                        let value = next_gateway_arg(&mut pending, "--out requires a path")?;
                         output_path = Some(crate::normalize_path(Path::new(&value))?);
                     }
                     "--public-out" => {
-                        let Some(value) = pending.next() else {
-                            return Err("--public-out requires a path".into());
-                        };
+                        let value = next_gateway_arg(&mut pending, "--public-out requires a path")?;
                         public_out = Some(crate::normalize_path(Path::new(&value))?);
                     }
                     "--force" => force = true,
@@ -1837,6 +1810,14 @@ mod reserve_matrix_tests {
         serde_json::from_str(&rendered).expect("matrix payload parses")
     }
 
+    fn json_xor_quantity(value: &SerdeJsonValue) -> XorQuantity {
+        value
+            .as_str()
+            .expect("XOR quantity uses canonical decimal JSON")
+            .parse()
+            .expect("valid canonical XOR quantity")
+    }
+
     #[test]
     fn reserve_matrix_includes_ledger_projection() {
         let options = ReserveMatrixOptions {
@@ -1869,11 +1850,13 @@ mod reserve_matrix_tests {
         assert_eq!(entry["tier"].as_str().unwrap(), "tier-a");
         assert_eq!(entry["inputs"]["storage_class"].as_str().unwrap(), "hot");
         assert_eq!(
-            entry["inputs"]["reserve_balance"].as_u64().unwrap(),
-            json["reserve_balance_micro_xor"].as_u64().unwrap()
+            json_xor_quantity(&entry["inputs"]["reserve_balance"])
+                .try_to_micro()
+                .expect("reserve balance has exact micro-XOR projection"),
+            u128::from(json["reserve_balance_micro_xor"].as_u64().unwrap())
         );
-        let rent_due = entry["ledger_projection"]["rent_due"].as_u64().unwrap();
-        let effective_rent = entry["quote"]["effective_rent"].as_u64().unwrap();
+        let rent_due = json_xor_quantity(&entry["ledger_projection"]["rent_due"]);
+        let effective_rent = json_xor_quantity(&entry["quote"]["effective_rent"]);
         assert_eq!(rent_due, effective_rent);
     }
 
@@ -2796,7 +2779,7 @@ fn probe_headers_via_http(request: &GatewayProbeRequest) -> Result<ProbeResponse
         .map_err(|err| format!("invalid gateway URL `{}`: {err}", request.url))?;
     let host = url.host_str().map(|h| h.to_ascii_lowercase());
 
-    let mut builder = Client::builder();
+    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = request.timeout_secs {
         builder = builder.timeout(Duration::from_secs(timeout));
     }
@@ -6901,7 +6884,12 @@ impl BurnInAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, fs, path::Path, time::Duration};
+    use std::{
+        collections::HashSet,
+        fs,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     use sorafs_manifest::pin_registry::verify_alias_proof_bundle_untrusted_signers;
     use tempfile::tempdir;
@@ -6910,6 +6898,39 @@ mod tests {
 
     const TEST_MANIFEST_ID: &str = "fixture-manifest";
     const TEST_MANIFEST_CID: &str = "fixture-cid";
+
+    fn write_json_fixture(path: &Path, value: &Value) {
+        fs::write(path, to_string_pretty(value).expect("render fixture JSON"))
+            .expect("write fixture JSON");
+    }
+
+    fn rewrite_json_fields(path: &Path, updates: &[(&str, Option<Value>)]) {
+        let mut value: Value = json::from_slice(&fs::read(path).expect("read fixture JSON"))
+            .expect("parse fixture JSON");
+        let object = value.as_object_mut().expect("fixture JSON object");
+        for (field, replacement) in updates {
+            if let Some(replacement) = replacement {
+                object.insert((*field).into(), replacement.clone());
+            } else {
+                object.remove(*field);
+            }
+        }
+        write_json_fixture(path, &value);
+    }
+
+    fn mark_summary_direct_only(path: &Path) {
+        rewrite_json_fields(
+            path,
+            &[
+                ("transport_policy", Some(Value::from("direct-only"))),
+                ("transport_policy_override", Some(Value::from(true))),
+                (
+                    "transport_policy_override_label",
+                    Some(Value::from("direct-only")),
+                ),
+            ],
+        );
+    }
 
     fn summary_with_providers_value(providers: &[(&str, u64)]) -> Value {
         let mut receipts: Vec<Value> = Vec::new();
@@ -6971,8 +6992,7 @@ mod tests {
 
     fn write_summary_with_providers(path: &Path, providers: &[(&str, u64)]) {
         let summary = summary_with_providers_value(providers);
-        fs::write(path, to_string_pretty(&summary).expect("render summary"))
-            .expect("write summary");
+        write_json_fixture(path, &summary);
     }
 
     fn write_summary_with_telemetry(
@@ -6992,8 +7012,7 @@ mod tests {
                 .expect("summary object")
                 .insert("telemetry_region".into(), Value::from(region));
         }
-        fs::write(path, to_string_pretty(&summary).expect("render summary"))
-            .expect("write summary");
+        write_json_fixture(path, &summary);
     }
 
     fn write_scoreboard_with_weights(path: &Path, entries: &[(&str, f64)]) {
@@ -7008,11 +7027,182 @@ mod tests {
             })
             .collect();
         let scoreboard = norito::json!({ "entries": rows });
-        fs::write(
-            path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
+        write_json_fixture(path, &scoreboard);
+    }
+
+    fn eligible_entries(entries: &[(&str, f64)]) -> Vec<Value> {
+        entries
+            .iter()
+            .map(|(provider, weight)| {
+                let mut entry = json::Map::new();
+                entry.insert("provider_id".into(), Value::from(*provider));
+                entry.insert("normalised_weight".into(), Value::from(*weight));
+                entry.insert("raw_score".into(), Value::from(*weight));
+                entry.insert("eligibility".into(), Value::from("eligible"));
+                Value::Object(entry)
+            })
+            .collect()
+    }
+
+    fn canonical_adoption_metadata(
+        (provider_count, gateway_provider_count, provider_mix): (u64, u64, &str),
+        telemetry: Option<(&str, Option<&str>)>,
+    ) -> Value {
+        let mut metadata = json::Map::new();
+        metadata.insert("use_scoreboard".into(), Value::from(true));
+        metadata.insert("provider_count".into(), Value::from(provider_count));
+        metadata.insert(
+            "gateway_provider_count".into(),
+            Value::from(gateway_provider_count),
+        );
+        metadata.insert("provider_mix".into(), Value::from(provider_mix));
+        metadata.insert("transport_policy".into(), Value::from("soranet-first"));
+        metadata.insert("transport_policy_override".into(), Value::from(false));
+        metadata.insert("transport_policy_override_label".into(), Value::Null);
+        if let Some((source, region)) = telemetry {
+            metadata.insert("telemetry_source".into(), Value::from(source));
+            if let Some(region) = region {
+                metadata.insert("telemetry_region".into(), Value::from(region));
+            }
+        }
+        Value::Object(metadata)
+    }
+
+    fn gateway_adoption_metadata(
+        provider_count: u64,
+        gateway_provider_count: u64,
+        manifest_provided: bool,
+        include_manifest_ids: bool,
+    ) -> Value {
+        let mut metadata = canonical_adoption_metadata(
+            (
+                provider_count,
+                gateway_provider_count,
+                provider_mix_label_from_counts(provider_count, gateway_provider_count),
+            ),
+            None,
+        );
+        let object = metadata.as_object_mut().expect("fixture JSON object");
+        object.insert(
+            "gateway_manifest_provided".into(),
+            Value::Bool(manifest_provided),
+        );
+        if include_manifest_ids {
+            object.insert("gateway_manifest_id".into(), Value::from(TEST_MANIFEST_ID));
+            object.insert(
+                "gateway_manifest_cid".into(),
+                Value::from(TEST_MANIFEST_CID),
+            );
+        }
+        metadata
+    }
+
+    fn direct_only_override_metadata(max_parallel: Option<u64>) -> Value {
+        let mut metadata = canonical_adoption_metadata((2, 0, "direct-only"), None);
+        let object = metadata.as_object_mut().expect("fixture JSON object");
+        object.insert("transport_policy".into(), Value::from("direct-only"));
+        object.insert("transport_policy_override".into(), Value::Bool(true));
+        object.insert(
+            "transport_policy_override_label".into(),
+            Value::from("direct-only"),
+        );
+        if let Some(max_parallel) = max_parallel {
+            object.insert("max_parallel".into(), Value::from(max_parallel));
+        }
+        metadata
+    }
+
+    fn implicit_adoption_metadata() -> Value {
+        let mut metadata = canonical_adoption_metadata((2, 0, "direct-only"), None);
+        metadata
+            .as_object_mut()
+            .expect("fixture JSON object")
+            .insert("allow_implicit_metadata".into(), Value::Bool(true));
+        metadata
+    }
+
+    const BALANCED_ENTRIES: &[(&str, f64)] = &[("alpha", 0.5), ("beta", 0.5)];
+    const BALANCED_PROVIDERS: &[(&str, u64)] = &[("alpha", 2), ("beta", 2)];
+
+    struct AdoptionFixture {
+        _temp: TempDir,
+        scoreboard_path: PathBuf,
+        summary_path: PathBuf,
+    }
+
+    impl AdoptionFixture {
+        fn new(
+            stem: &str,
+            entries: &[(&str, f64)],
+            metadata: Option<Value>,
+            providers: &[(&str, u64)],
+        ) -> Self {
+            let temp = tempdir().expect("tempdir");
+            let scoreboard_path = temp.path().join(format!("{stem}_scoreboard.json"));
+            let summary_path = temp.path().join(format!("{stem}_summary.json"));
+            let mut scoreboard = json::Map::new();
+            scoreboard.insert("entries".into(), Value::Array(eligible_entries(entries)));
+            if let Some(metadata) = metadata {
+                scoreboard.insert("metadata".into(), metadata);
+            }
+            write_json_fixture(&scoreboard_path, &Value::Object(scoreboard));
+            write_summary_with_providers(&summary_path, providers);
+            Self {
+                _temp: temp,
+                scoreboard_path,
+                summary_path,
+            }
+        }
+
+        fn balanced(stem: &str, metadata: Option<Value>) -> Self {
+            Self::new(stem, BALANCED_ENTRIES, metadata, BALANCED_PROVIDERS)
+        }
+
+        fn options(&self, min_eligible_providers: usize) -> AdoptionCheckOptions {
+            AdoptionCheckOptions {
+                scoreboard_paths: vec![self.scoreboard_path.clone()],
+                summary_paths: vec![self.summary_path.clone()],
+                min_eligible_providers,
+                require_positive_weight: true,
+                allow_single_source_fallback: false,
+                require_telemetry_source: false,
+                allow_implicit_metadata: false,
+                require_direct_only: false,
+                require_telemetry_region: false,
+            }
+        }
+
+        fn write_telemetry_summary(
+            &self,
+            providers: &[(&str, u64)],
+            telemetry: &str,
+            telemetry_region: Option<&str>,
+        ) {
+            write_summary_with_telemetry(
+                &self.summary_path,
+                providers,
+                telemetry,
+                telemetry_region,
+            );
+        }
+
+        fn rewrite_summary(&self, updates: &[(&str, Option<Value>)]) {
+            rewrite_json_fields(&self.summary_path, updates);
+        }
+
+        fn mark_summary_direct_only(&self) {
+            mark_summary_direct_only(&self.summary_path);
+        }
+    }
+
+    fn expect_adoption_failure(fixture: &AdoptionFixture, minimum: usize, context: &str) {
+        run_adoption_check(fixture.options(minimum)).expect_err(context);
+    }
+
+    fn adoption_error_text(fixture: &AdoptionFixture, minimum: usize, context: &str) -> String {
+        run_adoption_check(fixture.options(minimum))
+            .expect_err(context)
+            .to_string()
     }
 
     #[test]
@@ -7573,52 +7763,14 @@ mod tests {
 
     #[test]
     fn adoption_check_accepts_multi_provider_scoreboard() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "fixture-a",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "fixture-b",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(
-            &path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("fixture-a", 2), ("fixture-b", 3)]);
-        let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect("scoreboard should pass adoption check");
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("fixture-a", 0.6), ("fixture-b", 0.4)],
+            Some(canonical_adoption_metadata((2, 0, "direct-only"), None)),
+            &[("fixture-a", 2), ("fixture-b", 3)],
+        );
+        let report =
+            run_adoption_check(fixture.options(2)).expect("scoreboard should pass adoption check");
         assert_eq!(report.total_evaluated, 1);
         assert_eq!(
             report
@@ -7632,122 +7784,51 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_missing_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("missing_metadata_scoreboard.json");
-        let summary_path = temp.path().join("missing_metadata_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "metadata must be present even when not explicitly required"
+        let fixture = AdoptionFixture::balanced("missing_metadata", None);
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "metadata must be present even when not explicitly required",
         );
     }
 
     #[test]
     fn adoption_check_rejects_null_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("null_metadata_scoreboard.json");
-        let summary_path = temp.path().join("null_metadata_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [{
-                "provider_id": "solo",
-                "normalised_weight": 1.0,
-                "raw_score": 1.0,
-                "eligibility": "eligible"
-            }],
-            "metadata": null
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("solo", 1)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 1,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "null metadata block should fail the adoption gate"
+        let fixture = AdoptionFixture::new(
+            "null_metadata",
+            &[("solo", 1.0)],
+            Some(Value::Null),
+            &[("solo", 1)],
+        );
+        expect_adoption_failure(
+            &fixture,
+            1,
+            "null metadata block should fail the adoption gate",
         );
     }
 
     #[test]
     fn adoption_check_rejects_missing_provider_totals() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("missing_counts_scoreboard.json");
-        let summary_path = temp.path().join("missing_counts_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "missing_counts",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "telemetry_source": "file:///tmp/missing_counts.json",
                 "provider_mix": "direct-only",
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 1)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing provider totals should fail adoption check");
+            })),
+            &[("alpha", 2), ("beta", 1)],
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "missing provider totals should fail adoption check",
+        );
         assert!(
-            err.to_string().contains("provider_count"),
+            err.contains("provider_count"),
             "error should mention missing provider_count: {}",
             err
         );
@@ -7755,162 +7836,56 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_missing_provider_mix_metadata_without_counts() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("missing_mix_scoreboard.json");
-        let summary_path = temp.path().join("missing_mix_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.7,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.3,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "missing_mix",
+            &[("alpha", 0.7), ("beta", 0.3)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "telemetry_source": "file:///tmp/missing_mix.json",
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing provider metadata should fail adoption check");
+            })),
+            BALANCED_PROVIDERS,
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "missing provider metadata should fail adoption check",
+        );
         assert!(
-            err.to_string().contains("provider_count"),
+            err.contains("provider_count"),
             "error should mention missing provider totals: {err}"
         );
     }
 
     #[test]
     fn adoption_check_rejects_provider_count_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("provider_count_mismatch_scoreboard.json");
-        let summary_path = temp.path().join("provider_count_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "telemetry_source": "file:///tmp/fixture.json",
-                "provider_count": 3u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "metadata/provider count mismatch should fail the adoption gate"
+        let fixture = AdoptionFixture::balanced(
+            "provider_count_mismatch",
+            Some(canonical_adoption_metadata(
+                (3, 0, "direct-only"),
+                Some(("file:///tmp/fixture.json", None)),
+            )),
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "metadata/provider count mismatch should fail the adoption gate",
         );
     }
 
     #[test]
     fn adoption_check_rejects_summary_provider_count_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("summary_provider_count_mismatch_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("summary_provider_count_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "telemetry_source": "file:///tmp/fixture.json",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_value: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for mismatch"))
-                .expect("parse summary");
-        summary_value
-            .as_object_mut()
-            .expect("summary object")
-            .insert("provider_count".into(), Value::from(1u64));
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_value).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
+        let fixture = AdoptionFixture::balanced(
+            "summary_provider_count_mismatch",
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("file:///tmp/fixture.json", None)),
+            )),
+        );
+        fixture.rewrite_summary(&[("provider_count", Some(Value::from(1u64)))]);
+        let result = run_adoption_check(fixture.options(2));
         assert!(
             result.unwrap_err().to_string().contains("provider_count"),
             "mismatched summary provider_count should fail the adoption gate",
@@ -7919,29 +7894,10 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_summary_gateway_count_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("summary_gateway_count_mismatch_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("summary_gateway_count_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "summary_gateway_count_mismatch",
+            &[("alpha", 0.5), ("gateway-a", 0.5)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "telemetry_source": "file:///tmp/fixture.json",
                 "provider_count": 1u64,
@@ -7953,37 +7909,17 @@ mod tests {
                 "gateway_manifest_id": "feedface",
                 "gateway_manifest_cid": "c0ffee",
                 "gateway_manifest_provided": true
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 1), ("gateway-a", 1)]);
-        let mut summary_value: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for mismatch"))
-                .expect("parse summary");
-        let summary_obj = summary_value
-            .as_object_mut()
-            .expect("summary object for mismatch");
-        summary_obj.insert("gateway_provider_count".into(), Value::from(2u64));
-        summary_obj.insert(
-            "provider_mix".into(),
-            Value::from(provider_mix_label_from_counts(1, 2)),
+            })),
+            &[("alpha", 1), ("gateway-a", 1)],
         );
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_value).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
+        fixture.rewrite_summary(&[
+            ("gateway_provider_count", Some(Value::from(2u64))),
+            (
+                "provider_mix",
+                Some(Value::from(provider_mix_label_from_counts(1, 2))),
+            ),
+        ]);
+        let result = run_adoption_check(fixture.options(2));
         assert!(
             result
                 .unwrap_err()
@@ -7995,62 +7931,15 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_missing_summary_provider_mix() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("summary_missing_provider_mix_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("summary_missing_provider_mix_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "telemetry_source": "file:///tmp/fixture.json",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_value: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary"))
-                .expect("parse summary");
-        summary_value
-            .as_object_mut()
-            .expect("summary object")
-            .remove("provider_mix");
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_value).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
+        let fixture = AdoptionFixture::balanced(
+            "summary_missing_provider_mix",
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("file:///tmp/fixture.json", None)),
+            )),
+        );
+        fixture.rewrite_summary(&[("provider_mix", None)]);
+        let result = run_adoption_check(fixture.options(2));
         assert!(
             result.unwrap_err().to_string().contains("provider_mix"),
             "missing summary provider_mix should fail the adoption gate",
@@ -8059,33 +7948,14 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_gateway_runs_without_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("gateway_missing_metadata_scoreboard.json");
-        let summary_path = temp.path().join("gateway_missing_metadata_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 1,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("gateway captures without metadata must fail");
-        let err_text = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_missing_metadata",
+            &[("gateway-a", 1.0)],
+            None,
+            &[("gateway-a", 2)],
+        );
+        let err_text =
+            adoption_error_text(&fixture, 1, "gateway captures without metadata must fail");
         assert!(
             err_text.contains("metadata"),
             "error should mention missing metadata for gateway captures: {err_text}"
@@ -8094,69 +7964,23 @@ mod tests {
 
     #[test]
     fn adoption_check_accepts_matching_provider_counts() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("provider_count_match_scoreboard.json");
-        let summary_path = temp.path().join("provider_count_match_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "telemetry_source": "file:///tmp/fixture.json",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect("matching counts should pass the adoption gate");
+        let fixture = AdoptionFixture::balanced(
+            "provider_count_match",
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("file:///tmp/fixture.json", None)),
+            )),
+        );
+        let report = run_adoption_check(fixture.options(2))
+            .expect("matching counts should pass the adoption gate");
         assert_eq!(report.total_evaluated, 1);
     }
 
     #[test]
     fn adoption_check_rejects_missing_provider_mix_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("missing_provider_mix_scoreboard.json");
-        let summary_path = temp.path().join("missing_provider_mix_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::balanced(
+            "missing_provider_mix",
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "telemetry_source": "file:///tmp/missing_mix.json",
                 "provider_count": 1u64,
@@ -8164,96 +7988,50 @@ mod tests {
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing provider_mix metadata must fail the adoption gate");
+            })),
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "missing provider_mix metadata must fail the adoption gate",
+        );
         assert!(
-            err.to_string().contains("provider_mix"),
+            err.contains("provider_mix"),
             "error should mention provider_mix requirement"
         );
     }
 
     #[test]
     fn adoption_check_rejects_metadata_missing_transport_policy() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("missing_transport_policy_scoreboard.json");
-        let summary_path = temp.path().join("missing_transport_policy_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "missing_transport_policy",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "provider_count": 2u64,
                 "gateway_provider_count": 0u64,
                 "provider_mix": "direct-only",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing transport_policy should fail the adoption gate");
+            })),
+            BALANCED_PROVIDERS,
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "missing transport_policy should fail the adoption gate",
+        );
         assert!(
-            err.to_string().contains("transport_policy"),
+            err.contains("transport_policy"),
             "error should mention missing transport policy metadata: {err}"
         );
     }
 
     #[test]
     fn adoption_check_rejects_metadata_transport_policy_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("transport_policy_mismatch_scoreboard.json");
-        let summary_path = temp.path().join("transport_policy_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::balanced(
+            "transport_policy_mismatch",
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "provider_count": 2u64,
                 "gateway_provider_count": 0u64,
@@ -8261,49 +8039,21 @@ mod tests {
                 "transport_policy": "soranet-strict",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("transport policy mismatch must fail");
+            })),
+        );
+        let err = adoption_error_text(&fixture, 2, "transport policy mismatch must fail");
         assert!(
-            err.to_string().contains("metadata.transport_policy"),
+            err.contains("metadata.transport_policy"),
             "error should highlight transport policy mismatch: {err}"
         );
     }
 
     #[test]
     fn adoption_check_rejects_metadata_transport_override_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("transport_override_mismatch_scoreboard.json");
-        let summary_path = temp.path().join("transport_override_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "transport_override_mismatch",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "provider_count": 2u64,
                 "gateway_provider_count": 0u64,
@@ -8311,188 +8061,78 @@ mod tests {
                 "transport_policy": "soranet-first",
                 "transport_policy_override": true,
                 "transport_policy_override_label": "soranet-strict"
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("unexpected override should fail");
+            })),
+            BALANCED_PROVIDERS,
+        );
+        let err = adoption_error_text(&fixture, 2, "unexpected override should fail");
         assert!(
-            err.to_string().contains("transport_policy_override"),
+            err.contains("transport_policy_override"),
             "error should mention override mismatch: {err}"
         );
     }
 
     #[test]
     fn adoption_check_rejects_metadata_missing_override_label() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("transport_override_missing_label_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("transport_override_missing_label_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "transport_override_missing_label",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "provider_count": 2u64,
                 "gateway_provider_count": 0u64,
                 "provider_mix": "direct-only",
                 "transport_policy": "soranet-first",
                 "transport_policy_override": true
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        let mut summary = summary_with_providers_value(&[("alpha", 2), ("beta", 2)]);
-        if let Some(obj) = summary.as_object_mut() {
-            obj.insert("transport_policy_override".into(), Value::Bool(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary).expect("render summary"),
-        )
-        .expect("write summary");
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing override label must fail");
+            })),
+            BALANCED_PROVIDERS,
+        );
+        fixture.rewrite_summary(&[
+            ("transport_policy_override", Some(Value::Bool(true))),
+            (
+                "transport_policy_override_label",
+                Some(Value::from("direct-only")),
+            ),
+        ]);
+        let err = adoption_error_text(&fixture, 2, "missing override label must fail");
         assert!(
-            err.to_string().contains("transport_policy_override_label"),
+            err.contains("transport_policy_override_label"),
             "error should mention missing override label: {err}"
         );
     }
 
     #[test]
     fn adoption_check_rejects_provider_mix_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("provider_mix_mismatch_scoreboard.json");
-        let summary_path = temp.path().join("provider_mix_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "telemetry_source": "file:///tmp/mix_mismatch.json",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "mixed",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("provider_mix mismatch must fail the adoption gate");
+        let fixture = AdoptionFixture::balanced(
+            "provider_mix_mismatch",
+            Some(canonical_adoption_metadata(
+                (2, 0, "mixed"),
+                Some(("file:///tmp/mix_mismatch.json", None)),
+            )),
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "provider_mix mismatch must fail the adoption gate",
+        );
         assert!(
-            err.to_string().contains("metadata.provider_mix"),
+            err.contains("metadata.provider_mix"),
             "error should flag the provider_mix mismatch"
         );
     }
 
     #[test]
     fn adoption_check_rejects_gateway_runs_without_manifest_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("gateway_missing_manifest_scoreboard.json");
-        let summary_path = temp.path().join("gateway_missing_manifest_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-b",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 0u64,
-                "gateway_provider_count": 2u64,
-                "gateway_manifest_provided": false,
-                "use_scoreboard": true,
-                "provider_mix": "gateway-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(
-            &path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 2), ("gateway-b", 2)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing gateway manifest metadata should fail adoption check");
-        let err_msg = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_missing_manifest",
+            &[("gateway-a", 0.5), ("gateway-b", 0.5)],
+            Some(gateway_adoption_metadata(0, 2, false, false)),
+            &[("gateway-a", 2), ("gateway-b", 2)],
+        );
+        let err_msg = adoption_error_text(
+            &fixture,
+            2,
+            "missing gateway manifest metadata should fail adoption check",
+        );
         assert!(
             err_msg.contains("gateway provider(s)"),
             "expected error mentioning gateway manifest requirement, got: {err_msg}"
@@ -8501,164 +8141,50 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_gateway_manifest_metadata_without_gateways() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("gateway_manifest_without_gateways_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("gateway_manifest_without_gateways_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "direct-a",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "direct-b",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "gateway_manifest_provided": true,
-                "gateway_manifest_id": TEST_MANIFEST_ID,
-                "gateway_manifest_cid": TEST_MANIFEST_CID,
-                "use_scoreboard": true,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(
-            &path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("direct-a", 2), ("direct-b", 3)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("direct-only runs should not carry gateway manifest metadata");
+        let fixture = AdoptionFixture::new(
+            "gateway_manifest_without_gateways",
+            &[("direct-a", 0.6), ("direct-b", 0.4)],
+            Some(gateway_adoption_metadata(2, 0, true, true)),
+            &[("direct-a", 2), ("direct-b", 3)],
+        );
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "direct-only runs should not carry gateway manifest metadata",
+        );
         assert!(
-            err.to_string().contains("no gateway providers"),
+            err.contains("no gateway providers"),
             "error should mention gateway manifest metadata mismatch"
         );
     }
 
     #[test]
     fn adoption_check_accepts_gateway_runs_with_manifest_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("gateway_manifest_scoreboard.json");
-        let summary_path = temp.path().join("gateway_manifest_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.55,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-b",
-                    "normalised_weight": 0.45,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 0u64,
-                "gateway_provider_count": 2u64,
-                "gateway_manifest_id": TEST_MANIFEST_ID,
-                "gateway_manifest_cid": TEST_MANIFEST_CID,
-                "gateway_manifest_provided": true,
-                "use_scoreboard": true,
-                "provider_mix": "gateway-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(
-            &path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 3), ("gateway-b", 2)]);
-        let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect("gateway scoreboard with manifest metadata should pass");
+        let fixture = AdoptionFixture::new(
+            "gateway_manifest",
+            &[("gateway-a", 0.55), ("gateway-b", 0.45)],
+            Some(gateway_adoption_metadata(0, 2, true, true)),
+            &[("gateway-a", 3), ("gateway-b", 2)],
+        );
+        let report = run_adoption_check(fixture.options(2))
+            .expect("gateway scoreboard with manifest metadata should pass");
         assert_eq!(report.total_evaluated, 1);
         assert!(!report.single_source_override_used);
     }
 
     #[test]
     fn adoption_check_rejects_gateway_runs_without_manifest_identifiers() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("gateway_missing_manifest_identifiers_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("gateway_missing_manifest_identifiers_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-b",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 0u64,
-                "gateway_provider_count": 2u64,
-                "gateway_manifest_provided": true,
-                "use_scoreboard": true,
-                "provider_mix": "gateway-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 1), ("gateway-b", 1)]);
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing manifest identifiers must fail adoption check");
-        let err_msg = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_missing_manifest_identifiers",
+            &[("gateway-a", 0.5), ("gateway-b", 0.5)],
+            Some(gateway_adoption_metadata(0, 2, true, false)),
+            &[("gateway-a", 1), ("gateway-b", 1)],
+        );
+        let err_msg = adoption_error_text(
+            &fixture,
+            2,
+            "missing manifest identifiers must fail adoption check",
+        );
         assert!(
             err_msg.contains("gateway_manifest_id"),
             "error should mention missing manifest id: {err_msg}"
@@ -8667,64 +8193,18 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_summary_manifest_flag_without_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("gateway_manifest_summary_flag_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("gateway_manifest_summary_flag_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "direct-a",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "direct-b",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "gateway_manifest_provided": false,
-                "use_scoreboard": true,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("direct-a", 2), ("direct-b", 1)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for manifest flag"))
-                .expect("parse summary json");
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert("gateway_manifest_provided".into(), Value::Bool(true));
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render mutated summary"),
-        )
-        .expect("rewrite summary");
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("summary manifest flag without gateway metadata must fail");
-        let err_msg = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_manifest_summary_flag",
+            &[("direct-a", 0.6), ("direct-b", 0.4)],
+            Some(gateway_adoption_metadata(2, 0, false, false)),
+            &[("direct-a", 2), ("direct-b", 1)],
+        );
+        fixture.rewrite_summary(&[("gateway_manifest_provided", Some(Value::Bool(true)))]);
+        let err_msg = adoption_error_text(
+            &fixture,
+            2,
+            "summary manifest flag without gateway metadata must fail",
+        );
         assert!(
             err_msg.contains("gateway_manifest_provided"),
             "error should mention stray summary manifest flag: {err_msg}"
@@ -8733,66 +8213,18 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_gateway_runs_with_summary_manifest_gap() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("gateway_summary_manifest_gap_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("gateway_summary_manifest_gap_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-b",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 0u64,
-                "gateway_provider_count": 2u64,
-                "gateway_manifest_id": TEST_MANIFEST_ID,
-                "gateway_manifest_cid": TEST_MANIFEST_CID,
-                "gateway_manifest_provided": true,
-                "use_scoreboard": true,
-                "provider_mix": "gateway-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 2), ("gateway-b", 1)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for manifest gap"))
-                .expect("parse summary json");
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .remove("manifest_id");
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render mutated summary"),
-        )
-        .expect("rewrite summary");
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing summary manifest should fail adoption check");
-        let err_msg = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_summary_manifest_gap",
+            &[("gateway-a", 0.6), ("gateway-b", 0.4)],
+            Some(gateway_adoption_metadata(0, 2, true, true)),
+            &[("gateway-a", 2), ("gateway-b", 1)],
+        );
+        fixture.rewrite_summary(&[("manifest_id", None)]);
+        let err_msg = adoption_error_text(
+            &fixture,
+            2,
+            "missing summary manifest should fail adoption check",
+        );
         assert!(
             err_msg.contains("manifest_id"),
             "error should mention missing summary manifest field: {err_msg}"
@@ -8801,64 +8233,15 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_gateway_runs_with_manifest_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("gateway_manifest_mismatch_scoreboard.json");
-        let summary_path = temp.path().join("gateway_manifest_mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "gateway-a",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "gateway-b",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "provider_count": 0u64,
-                "gateway_provider_count": 2u64,
-                "gateway_manifest_id": TEST_MANIFEST_ID,
-                "gateway_manifest_cid": TEST_MANIFEST_CID,
-                "gateway_manifest_provided": true,
-                "use_scoreboard": true,
-                "provider_mix": "gateway-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("gateway-a", 2), ("gateway-b", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for mismatch"))
-                .expect("parse summary json");
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert("manifest_cid".into(), Value::from("different-cid"));
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render mutated summary"),
-        )
-        .expect("rewrite summary");
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("manifest mismatch should fail adoption check");
-        let err_msg = err.to_string();
+        let fixture = AdoptionFixture::new(
+            "gateway_manifest_mismatch",
+            &[("gateway-a", 0.6), ("gateway-b", 0.4)],
+            Some(gateway_adoption_metadata(0, 2, true, true)),
+            &[("gateway-a", 2), ("gateway-b", 2)],
+        );
+        fixture.rewrite_summary(&[("manifest_cid", Some(Value::from("different-cid")))]);
+        let err_msg =
+            adoption_error_text(&fixture, 2, "manifest mismatch should fail adoption check");
         assert!(
             err_msg.contains("manifest_cid"),
             "error should mention manifest mismatch: {err_msg}"
@@ -8867,72 +8250,20 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_single_provider_scoreboard() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("single_scoreboard.json");
-        let summary_path = temp.path().join("single_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "solo",
-                    "normalised_weight": 1.0,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 1u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("solo", 5), ("backup", 1)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(result.is_err(), "single-provider scoreboard should fail");
+        let fixture = AdoptionFixture::new(
+            "single",
+            &[("solo", 1.0)],
+            Some(canonical_adoption_metadata((1, 0, "direct-only"), None)),
+            &[("solo", 5), ("backup", 1)],
+        );
+        expect_adoption_failure(&fixture, 2, "single-provider scoreboard should fail");
     }
 
     #[test]
     fn adoption_check_rejects_metadata_single_source_max_parallel() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_single_source.json");
-        let summary_path = temp.path().join("metadata_single_source_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "max_parallel": 1,
-                "use_scoreboard": true,
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::balanced(
+            "metadata_single_source",
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "provider_count": 2u64,
                 "gateway_provider_count": 0u64,
@@ -8941,88 +8272,25 @@ mod tests {
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "metadata with max_parallel=1 should be rejected without override"
+            })),
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "metadata with max_parallel=1 should be rejected without override",
         );
     }
 
     #[test]
     fn adoption_check_allows_metadata_single_source_with_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_single_source_override.json");
-        let summary_path = temp
-            .path()
-            .join("metadata_single_source_override_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "max_parallel": 1,
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only"
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for policy edit"))
-                .expect("parse summary json");
-        if let Some(obj) = summary_json.as_object_mut() {
-            obj.insert("transport_policy".into(), Value::from("direct-only"));
-            obj.insert("transport_policy_override".into(), Value::from(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
+        let fixture = AdoptionFixture::balanced(
+            "metadata_single_source_override",
+            Some(direct_only_override_metadata(Some(1))),
+        );
+        fixture.mark_summary_direct_only();
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should allow single-source metadata");
         assert!(
@@ -9033,111 +8301,31 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_direct_only_transport_policy_without_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("direct_only_policy.json");
-        let summary_path = temp.path().join("direct_only_policy_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 0.9,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "direct-only transport policy should be rejected without override"
+        let fixture = AdoptionFixture::new(
+            "direct_only_policy",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(direct_only_override_metadata(None)),
+            BALANCED_PROVIDERS,
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "direct-only transport policy should be rejected without override",
         );
     }
 
     #[test]
     fn adoption_check_reports_override_for_direct_only_transport_policy() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("direct_only_policy_override.json");
-        let summary_path = temp.path().join("direct_only_policy_override_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 0.9,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for override edit"))
-                .expect("parse summary json");
-        if let Some(obj) = summary_json.as_object_mut() {
-            obj.insert("transport_policy".into(), Value::from("direct-only"));
-            obj.insert("transport_policy_override".into(), Value::from(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
+        let fixture = AdoptionFixture::new(
+            "direct_only_policy_override",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(direct_only_override_metadata(None)),
+            BALANCED_PROVIDERS,
+        );
+        fixture.mark_summary_direct_only();
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should allow direct-only metadata");
         assert!(
@@ -9148,46 +8336,13 @@ mod tests {
 
     #[test]
     fn adoption_check_requires_direct_only_when_flag_is_set() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("require_direct_only_scoreboard.json");
-        let summary_path = temp.path().join("require_direct_only_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
+        let fixture = AdoptionFixture::balanced(
+            "require_direct_only",
+            Some(canonical_adoption_metadata((2, 0, "direct-only"), None)),
+        );
         let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
             require_direct_only: true,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         });
         assert!(
             result.is_err(),
@@ -9197,63 +8352,17 @@ mod tests {
 
     #[test]
     fn adoption_check_accepts_direct_only_when_required_flag_is_set() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("require_direct_only_success_scoreboard.json");
-        let summary_path = temp.path().join("require_direct_only_success_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only",
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.55,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.45,
-                    "raw_score": 0.9,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("summary")).expect("parse summary");
-        if let Some(obj) = summary_json.as_object_mut() {
-            obj.insert("transport_policy".into(), Value::from("direct-only"));
-            obj.insert("transport_policy_override".into(), Value::from(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
+        let fixture = AdoptionFixture::new(
+            "require_direct_only_success",
+            &[("alpha", 0.55), ("beta", 0.45)],
+            Some(direct_only_override_metadata(None)),
+            BALANCED_PROVIDERS,
+        );
+        fixture.mark_summary_direct_only();
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
             require_direct_only: true,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("direct-only runs must pass when the flag is supplied");
         assert!(
@@ -9264,146 +8373,33 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_direct_only_summary_transport_without_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("direct_only_summary_scoreboard.json");
-        let summary_path = temp.path().join("direct_only_summary_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
+        let fixture = AdoptionFixture::balanced(
+            "direct_only_summary",
+            Some(norito::json!({
                 "use_scoreboard": true,
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for transport edit"))
-                .expect("parse summary json");
-        if let Some(obj) = summary_json.as_object_mut() {
-            obj.insert("transport_policy".into(), Value::from("direct-only"));
-            obj.insert("transport_policy_override".into(), Value::from(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert("transport_policy_override".into(), Value::from(true));
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "summary transport policy downgrades should be rejected without an override"
+            })),
+        );
+        fixture.mark_summary_direct_only();
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "summary transport policy downgrades should be rejected without an override",
         );
     }
 
     #[test]
     fn adoption_check_reports_override_for_direct_only_summary_transport() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp
-            .path()
-            .join("direct_only_summary_override_scoreboard.json");
-        let summary_path = temp
-            .path()
-            .join("direct_only_summary_override_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary for override edit"))
-                .expect("parse summary json");
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert("transport_policy".into(), Value::from("direct-only"));
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert("transport_policy_override".into(), Value::from(true));
-        summary_json
-            .as_object_mut()
-            .expect("summary object")
-            .insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
+        let fixture = AdoptionFixture::balanced(
+            "direct_only_summary_override",
+            Some(direct_only_override_metadata(None)),
+        );
+        fixture.mark_summary_direct_only();
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should permit direct-only summary captures");
         assert!(
@@ -9414,40 +8410,15 @@ mod tests {
 
     #[test]
     fn adoption_check_allows_single_provider_with_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("single_scoreboard_override.json");
-        let summary_path = temp.path().join("single_summary_override.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "solo",
-                    "normalised_weight": 1.0,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 1u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("solo", 4)]);
+        let fixture = AdoptionFixture::new(
+            "single_scoreboard_override",
+            &[("solo", 1.0)],
+            Some(canonical_adoption_metadata((1, 0, "direct-only"), None)),
+            &[("solo", 4)],
+        );
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("explicit override should allow single-provider fallback");
         assert!(report.single_source_override_used);
@@ -9455,151 +8426,56 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_scoreboard_metadata_opt_out() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_scoreboard.json");
-        let summary_path = temp.path().join("metadata_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "fixture-provider",
-                    "normalised_weight": 1.0,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "metadata",
+            &[("fixture-provider", 1.0)],
+            Some(norito::json!({
                 "version": "test",
                 "use_scoreboard": false,
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("fixture-provider", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 1,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "metadata that disables scoreboard mode should fail the adoption gate"
+            })),
+            &[("fixture-provider", 2)],
+        );
+        expect_adoption_failure(
+            &fixture,
+            1,
+            "metadata that disables scoreboard mode should fail the adoption gate",
         );
     }
 
     #[test]
     fn adoption_check_rejects_single_source_metadata_without_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_single_source_scoreboard.json");
-        let summary_path = temp.path().join("metadata_single_source_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "metadata_single_source",
+            BALANCED_ENTRIES,
+            Some(norito::json!({
                 "max_peers": 1,
                 "gateway_provider_count": 2,
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 3)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "single-source metadata must fail when overrides are not allowed"
+            })),
+            &[("alpha", 2), ("beta", 3)],
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "single-source metadata must fail when overrides are not allowed",
         );
     }
 
     #[test]
     fn adoption_check_reports_override_for_single_source_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_override_scoreboard.json");
-        let summary_path = temp.path().join("metadata_override_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "max_parallel": 1,
-                "transport_policy": "direct-only",
-                "transport_policy_override": true,
-                "transport_policy_override_label": "direct-only"
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let mut summary_json: Value =
-            json::from_slice(&fs::read(&summary_path).expect("summary json"))
-                .expect("parse summary");
-        if let Some(obj) = summary_json.as_object_mut() {
-            obj.insert("transport_policy".into(), Value::from("direct-only"));
-            obj.insert("transport_policy_override".into(), Value::from(true));
-            obj.insert(
-                "transport_policy_override_label".into(),
-                Value::from("direct-only"),
-            );
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary_json).expect("render updated summary"),
-        )
-        .expect("rewrite summary");
+        let fixture = AdoptionFixture::balanced(
+            "metadata_override",
+            Some(direct_only_override_metadata(Some(1))),
+        );
+        fixture.mark_summary_direct_only();
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should allow single-source metadata hints");
         assert!(
@@ -9610,105 +8486,30 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_implicit_metadata_without_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("implicit_scoreboard.json");
-        let summary_path = temp.path().join("implicit_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "allow_implicit_metadata": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 1), ("beta", 1)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "implicit metadata should fail without an explicit override"
+        let fixture = AdoptionFixture::new(
+            "implicit",
+            BALANCED_ENTRIES,
+            Some(implicit_adoption_metadata()),
+            &[("alpha", 1), ("beta", 1)],
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "implicit metadata should fail without an explicit override",
         );
     }
 
     #[test]
     fn adoption_check_reports_override_for_implicit_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("implicit_override_scoreboard.json");
-        let summary_path = temp.path().join("implicit_override_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "allow_implicit_metadata": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 1), ("beta", 1)]);
+        let fixture = AdoptionFixture::new(
+            "implicit_override",
+            BALANCED_ENTRIES,
+            Some(implicit_adoption_metadata()),
+            &[("alpha", 1), ("beta", 1)],
+        );
         let report = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
             allow_implicit_metadata: true,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should permit implicit metadata fixtures");
         assert!(
@@ -9719,49 +8520,26 @@ mod tests {
 
     #[test]
     fn adoption_check_requires_telemetry_source_when_requested() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_missing_telemetry.json");
-        let summary_path = temp.path().join("metadata_missing_telemetry_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "metadata_missing_telemetry",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "max_parallel": 4,
                 "use_scoreboard": true,
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.3,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
+            })),
+            &[("alpha", 3), ("beta", 2)],
+        );
+        fixture.write_telemetry_summary(
             &[("alpha", 3), ("beta", 2)],
             "file:/tmp/telemetry.json",
             None,
         );
         let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
             require_telemetry_source: true,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         });
         assert!(
             result.is_err(),
@@ -9771,11 +8549,10 @@ mod tests {
 
     #[test]
     fn adoption_check_accepts_present_telemetry_source() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("metadata_with_telemetry.json");
-        let summary_path = temp.path().join("metadata_with_telemetry_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
+        let fixture = AdoptionFixture::new(
+            "metadata_with_telemetry",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(norito::json!({
                 "max_parallel": 4,
                 "use_scoreboard": true,
                 "telemetry_source": "file:/tmp/telemetry.json",
@@ -9785,88 +8562,35 @@ mod tests {
                 "transport_policy": "soranet-first",
                 "transport_policy_override": false,
                 "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.3,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
+            })),
+            &[("alpha", 3), ("beta", 2)],
+        );
+        fixture.write_telemetry_summary(
             &[("alpha", 3), ("beta", 2)],
             "file:/tmp/telemetry.json",
             None,
         );
         run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
             require_telemetry_source: true,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("telemetry metadata should satisfy the new requirement");
     }
 
     #[test]
     fn adoption_check_requires_summary_telemetry_label() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "telemetry_source": "otel::ci"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", None)),
+            )),
+            BALANCED_PROVIDERS,
+        );
         let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 1,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
             require_telemetry_source: true,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(1)
         })
         .expect_err("missing summary telemetry label should fail the adoption gate");
         assert!(
@@ -9877,340 +8601,118 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_mismatched_summary_telemetry() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "telemetry_source": "otel::primary"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
-            &[("alpha", 2), ("beta", 2)],
-            "otel::other",
-            None,
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::primary", None)),
+            )),
+            BALANCED_PROVIDERS,
         );
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("telemetry mismatch should fail the adoption gate");
+        fixture.write_telemetry_summary(&[("alpha", 2), ("beta", 2)], "otel::other", None);
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "telemetry mismatch should fail the adoption gate",
+        );
         assert!(
-            err.to_string().contains("telemetry_source=`otel::other`"),
+            err.contains("telemetry_source=`otel::other`"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
     fn adoption_check_requires_summary_telemetry_region_when_metadata_present() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "telemetry_source": "otel::ci",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "telemetry_region": "iad-prod"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", Some("iad-prod"))),
+            )),
+            BALANCED_PROVIDERS,
+        );
         // Summary lacks telemetry_region.
-        write_summary_with_telemetry(
-            &summary_path,
-            &[("alpha", 2), ("beta", 2)],
-            "otel::ci",
-            None,
+        fixture.write_telemetry_summary(&[("alpha", 2), ("beta", 2)], "otel::ci", None);
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "missing summary telemetry_region should fail when metadata is present",
         );
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("missing summary telemetry_region should fail when metadata is present");
-        assert!(
-            err.to_string().contains("telemetry_region"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("telemetry_region"), "unexpected error: {err}");
     }
 
     #[test]
     fn adoption_check_rejects_mismatched_telemetry_region() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "telemetry_source": "otel::ci",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "telemetry_region": "iad-prod"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", Some("iad-prod"))),
+            )),
+            &[("alpha", 3), ("beta", 1)],
+        );
+        fixture.write_telemetry_summary(
             &[("alpha", 3), ("beta", 1)],
             "otel::ci",
             Some("sea-primary"),
         );
-        let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        })
-        .expect_err("telemetry_region mismatch should fail adoption gate");
+        let err = adoption_error_text(
+            &fixture,
+            2,
+            "telemetry_region mismatch should fail adoption gate",
+        );
         assert!(
-            err.to_string().contains("telemetry_region=`sea-primary`"),
+            err.contains("telemetry_region=`sea-primary`"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
     fn adoption_check_accepts_matching_telemetry_region() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("scoreboard.json");
-        let summary_path = temp.path().join("summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "telemetry_source": "otel::ci",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null,
-                "telemetry_region": "iad-prod"
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
-            &[("alpha", 2), ("beta", 2)],
-            "otel::ci",
-            Some("iad-prod"),
+        let fixture = AdoptionFixture::new(
+            "scoreboard",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", Some("iad-prod"))),
+            )),
+            BALANCED_PROVIDERS,
         );
-        run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            require_telemetry_region: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-        })
-        .expect("matching telemetry_region labels should pass");
+        fixture.write_telemetry_summary(&[("alpha", 2), ("beta", 2)], "otel::ci", Some("iad-prod"));
+        run_adoption_check(fixture.options(2))
+            .expect("matching telemetry_region labels should pass");
     }
 
     #[test]
     fn adoption_check_allows_missing_telemetry_region_without_flag() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("no_region_scoreboard.json");
-        let summary_path = temp.path().join("no_region_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "telemetry_source": "otel::ci",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
-            &[("alpha", 2), ("beta", 2)],
-            "otel::ci",
-            None,
+        let fixture = AdoptionFixture::balanced(
+            "no_region",
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", None)),
+            )),
         );
-        run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            require_telemetry_region: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-        })
-        .expect("missing telemetry_region should be allowed without the flag");
+        fixture.write_telemetry_summary(&[("alpha", 2), ("beta", 2)], "otel::ci", None);
+        run_adoption_check(fixture.options(2))
+            .expect("missing telemetry_region should be allowed without the flag");
     }
 
     #[test]
     fn adoption_check_requires_telemetry_region_when_requested() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("require_region_scoreboard.json");
-        let summary_path = temp.path().join("require_region_summary.json");
-        let scoreboard = norito::json!({
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "telemetry_source": "otel::ci",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            },
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_telemetry(
-            &summary_path,
-            &[("alpha", 2), ("beta", 2)],
-            "otel::ci",
-            None,
+        let fixture = AdoptionFixture::balanced(
+            "require_region",
+            Some(canonical_adoption_metadata(
+                (2, 0, "direct-only"),
+                Some(("otel::ci", None)),
+            )),
         );
+        fixture.write_telemetry_summary(&[("alpha", 2), ("beta", 2)], "otel::ci", None);
         let err = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
             require_telemetry_region: true,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
+            ..fixture.options(2)
         })
         .expect_err("requiring telemetry_region should fail when metadata is missing");
         assert!(
@@ -10221,309 +8723,102 @@ mod tests {
 
     #[test]
     fn adoption_check_rejects_zero_weight_provider_when_required() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("zero_weight_scoreboard.json");
-        let summary_path = temp.path().join("zero_weight_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "zero-weight",
-                    "normalised_weight": 0.0,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "healthy",
-                    "normalised_weight": 1.0,
-                    "raw_score": 1.4,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("zero-weight", 1), ("healthy", 3)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "zero-weight provider should fail strict check"
+        let fixture = AdoptionFixture::new(
+            "zero_weight",
+            &[("zero-weight", 0.0), ("healthy", 1.0)],
+            None,
+            &[("zero-weight", 1), ("healthy", 3)],
         );
+        expect_adoption_failure(&fixture, 2, "zero-weight provider should fail strict check");
     }
 
     #[test]
     fn adoption_check_allows_zero_weight_when_override_enabled() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("zero_weight_allowed.json");
-        let summary_path = temp.path().join("zero_weight_allowed_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "zero-weight",
-                    "normalised_weight": 0.0,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "backup",
-                    "normalised_weight": 1.0,
-                    "raw_score": 1.3,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("zero-weight", 1), ("backup", 2)]);
+        let fixture = AdoptionFixture::new(
+            "zero_weight_allowed",
+            &[("zero-weight", 0.0), ("backup", 1.0)],
+            Some(canonical_adoption_metadata((2, 0, "direct-only"), None)),
+            &[("zero-weight", 1), ("backup", 2)],
+        );
         run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
             require_positive_weight: false,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should allow zero-weight entries");
     }
 
     #[test]
     fn adoption_check_rejects_weight_sum_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("weight_sum_bad.json");
-        let summary_path = temp.path().join("weight_sum_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 0.9,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(&path, to_string_pretty(&scoreboard).expect("render")).expect("write");
-        write_summary_with_providers(&summary_path, &[("alpha", 2), ("beta", 2)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "weights that do not sum to unity should fail adoption check"
+        let fixture = AdoptionFixture::new(
+            "weight_sum_bad",
+            &[("alpha", 0.4), ("beta", 0.4)],
+            None,
+            BALANCED_PROVIDERS,
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "weights that do not sum to unity should fail adoption check",
         );
     }
 
     #[test]
     fn adoption_check_rejects_single_active_provider_in_summary() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("summary_single_provider_scoreboard.json");
-        let summary_path = temp.path().join("summary_single_provider.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.2,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 5), ("beta", 0)]);
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "single active provider in summary should fail adoption check"
+        let fixture = AdoptionFixture::new(
+            "summary_single_provider",
+            BALANCED_ENTRIES,
+            None,
+            &[("alpha", 5), ("beta", 0)],
+        );
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "single active provider in summary should fail adoption check",
         );
     }
 
     #[test]
     fn adoption_check_allows_single_active_provider_in_summary_with_override() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp
-            .path()
-            .join("summary_single_provider_override_scoreboard.json");
-        let summary_path = temp.path().join("summary_single_provider_override.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.3,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ],
-            "metadata": {
-                "use_scoreboard": true,
-                "provider_count": 2u64,
-                "gateway_provider_count": 0u64,
-                "provider_mix": "direct-only",
-                "transport_policy": "soranet-first",
-                "transport_policy_override": false,
-                "transport_policy_override_label": null
-            }
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 4), ("beta", 0)]);
+        let fixture = AdoptionFixture::new(
+            "summary_single_provider_override",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            Some(canonical_adoption_metadata((2, 0, "direct-only"), None)),
+            &[("alpha", 4), ("beta", 0)],
+        );
         run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
             allow_single_source_fallback: true,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
+            ..fixture.options(2)
         })
         .expect("override should allow single active provider when downgrade is intentional");
     }
 
     #[test]
     fn adoption_check_rejects_chunk_count_mismatch() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("mismatch_scoreboard.json");
-        let summary_path = temp.path().join("mismatch_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.1,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.5,
-                    "raw_score": 1.0,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 1), ("beta", 1)]);
-        let mut summary: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary")).expect("parse");
-        if let Some(map) = summary.as_object_mut() {
-            map.insert("chunk_count".into(), norito::json!(999u64));
-        }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary).expect("render summary"),
-        )
-        .expect("write summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "chunk_count mismatch should fail adoption check"
+        let fixture = AdoptionFixture::new(
+            "mismatch",
+            BALANCED_ENTRIES,
+            None,
+            &[("alpha", 1), ("beta", 1)],
+        );
+        fixture.rewrite_summary(&[("chunk_count", Some(Value::from(999u64)))]);
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "chunk_count mismatch should fail adoption check",
         );
     }
 
     #[test]
     fn adoption_check_rejects_unknown_provider_in_summary() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let scoreboard_path = temp.path().join("unknown_scoreboard.json");
-        let summary_path = temp.path().join("unknown_summary.json");
-        let scoreboard = norito::json!({
-            "entries": [
-                {
-                    "provider_id": "alpha",
-                    "normalised_weight": 0.6,
-                    "raw_score": 1.25,
-                    "eligibility": "eligible"
-                },
-                {
-                    "provider_id": "beta",
-                    "normalised_weight": 0.4,
-                    "raw_score": 0.95,
-                    "eligibility": "eligible"
-                }
-            ]
-        });
-        fs::write(
-            &scoreboard_path,
-            to_string_pretty(&scoreboard).expect("render scoreboard"),
-        )
-        .expect("write scoreboard");
-        write_summary_with_providers(&summary_path, &[("alpha", 1), ("beta", 1)]);
+        let fixture = AdoptionFixture::new(
+            "unknown",
+            &[("alpha", 0.6), ("beta", 0.4)],
+            None,
+            &[("alpha", 1), ("beta", 1)],
+        );
         let mut summary: Value =
-            json::from_slice(&fs::read(&summary_path).expect("read summary")).expect("parse");
+            json::from_slice(&fs::read(&fixture.summary_path).expect("read summary"))
+                .expect("parse");
         if let Some(obj) = summary
             .get_mut("chunk_receipts")
             .and_then(Value::as_array_mut)
@@ -10540,25 +8835,11 @@ mod tests {
         {
             obj.insert("provider".into(), norito::json!("intruder"));
         }
-        fs::write(
-            &summary_path,
-            to_string_pretty(&summary).expect("render summary"),
-        )
-        .expect("write modified summary");
-        let result = run_adoption_check(AdoptionCheckOptions {
-            scoreboard_paths: vec![scoreboard_path],
-            summary_paths: vec![summary_path],
-            min_eligible_providers: 2,
-            require_positive_weight: true,
-            allow_single_source_fallback: false,
-            require_telemetry_source: false,
-            allow_implicit_metadata: false,
-            require_direct_only: false,
-            require_telemetry_region: false,
-        });
-        assert!(
-            result.is_err(),
-            "summary referencing providers outside scoreboard should fail"
+        write_json_fixture(&fixture.summary_path, &summary);
+        expect_adoption_failure(
+            &fixture,
+            2,
+            "summary referencing providers outside scoreboard should fail",
         );
     }
 
@@ -10747,6 +9028,33 @@ mod tests {
     }
 
     #[test]
+    fn gateway_probe_rejects_cross_origin_head_and_get_redirects() {
+        for (method, status) in [("HEAD", 302_u16), ("GET", 307_u16)] {
+            let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+            target.set_nonblocking(true).expect("nonblocking target");
+            let location = format!("http://{}/substituted", target.local_addr().unwrap());
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe origin");
+            let origin_addr = origin.local_addr().expect("probe origin address");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = origin.accept().expect("accept probe request");
+                let response = format!("HTTP/1.1 {status} X\r\nLocation: {location}\r\n\r\n");
+                std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+            });
+            let response = probe_headers_via_http(&GatewayProbeRequest {
+                url: format!("http://{origin_addr}/probe"),
+                method: method.into(),
+                timeout_secs: Some(1),
+                extra_headers: Vec::new(),
+            })
+            .expect("receive the original redirect response");
+            server.join().expect("redirect origin finished");
+            assert_eq!(response.status, status, "{method} redirect must surface");
+            let error = target.accept().expect_err("redirect target contacted");
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
     fn drill_log_helper_appends_rows() {
         let temp = tempfile::tempdir().expect("tempdir");
         let log_path = temp.path().join("drill-log.md");
@@ -10843,27 +9151,7 @@ mod tests {
     fn taikai_cache_bundle_writes_artifacts() {
         let temp_profiles = tempfile::tempdir().expect("tempdir");
         let profile_path = temp_profiles.path().join("bundle.json");
-        let profile_json = r#"
-{
-  "profile_id": "bundle",
-  "rollout_stage": "canary",
-  "description": "fixture profile",
-  "taikai_cache": {
-    "hot_capacity_bytes": 1048576,
-    "hot_retention_secs": 30,
-    "warm_capacity_bytes": 2097152,
-    "warm_retention_secs": 120,
-    "cold_capacity_bytes": 4194304,
-    "cold_retention_secs": 600,
-    "qos": {
-      "priority_rate_bps": 10485760,
-      "standard_rate_bps": 5242880,
-      "bulk_rate_bps": 1048576,
-      "burst_multiplier": 2
-    }
-  }
-}
-"#;
+        let profile_json = include_str!("fixtures/v1/taikai-01.json");
         fs::write(&profile_path, profile_json).expect("write profile");
         let output_dir = tempfile::tempdir().expect("tempdir");
         run_taikai_cache_bundle(TaikaiCacheBundleOptions {

@@ -13,8 +13,5 @@ fn torii_transport_trusted_proxy_cidrs_default_to_empty() {
         .parse()
         .expect("actual config");
 
-    assert!(
-        cfg.torii.transport.trusted_proxy_cidrs.is_empty(),
-        "trusted proxy CIDRs should default to empty until operators opt in"
-    );
+    config_fixture_exact_check!(bool => cfg.torii.transport.trusted_proxy_cidrs.is_empty(),"trusted proxy CIDRs should default to empty until operators opt in");
 }

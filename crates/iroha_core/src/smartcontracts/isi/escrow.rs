@@ -1,5 +1,18 @@
 //! Native asset escrow instruction handlers.
 
+#[cfg(test)]
+macro_rules! escrow_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use eyre::Result;
@@ -2701,14 +2714,7 @@ mod tests {
         asset: &AssetId,
         amount: &Quantity,
     ) {
-        assert!(
-            events
-                .iter()
-                .any(|(event_kind, event_asset, event_amount)| {
-                    *event_kind == kind && event_asset == asset && event_amount == amount
-                }),
-            "missing {kind} event for {asset} amount {amount}; events: {events:?}"
-        );
+        escrow_exact_check!(bool => events .iter() .any(|(event_kind, event_asset, event_amount)| { *event_kind == kind && event_asset == asset && event_amount == amount }), "missing {kind} event for {asset} amount {amount}; events: {events:?}");
     }
 
     fn assert_transfer_delta(
@@ -2830,10 +2836,7 @@ mod tests {
 
     #[test]
     fn court_permission_constant_matches_typed_permission() {
-        assert_eq!(
-            CanResolveEscrowDispute::name().as_str(),
-            CAN_RESOLVE_ESCROW_DISPUTE
-        );
+        escrow_exact_check!(eq => CanResolveEscrowDispute::name().as_str(), CAN_RESOLVE_ESCROW_DISPUTE);
     }
 
     #[test]
@@ -2844,17 +2847,8 @@ mod tests {
         let escrow_id = EscrowId::new(Hash::new("escrow"));
         let custody = escrow_custody_account_id(&network_id, &escrow_id, &asset_definition)
             .expect("custody account derivation succeeds");
-        assert_eq!(
-            custody,
-            escrow_custody_account_id(&network_id, &escrow_id, &asset_definition)
-                .expect("custody account derivation is repeatable")
-        );
-        assert_ne!(
-            custody,
-            escrow_custody_account_id(&escrow_test_network_id(2), &escrow_id, &asset_definition,)
-                .expect("different exact network custody derivation succeeds"),
-            "same-label deployments with different genesis hashes need disjoint custody",
-        );
+        escrow_exact_check!(eq => custody, escrow_custody_account_id(&network_id, &escrow_id, &asset_definition) .expect("custody account derivation is repeatable"));
+        escrow_exact_check!(ne => custody, escrow_custody_account_id(&escrow_test_network_id(2), &escrow_id, &asset_definition,) .expect("different exact network custody derivation succeeds"), "same-label deployments with different genesis hashes need disjoint custody",);
 
         let mut public_seed_material = Vec::new();
         public_seed_material.extend_from_slice(ESCROW_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
@@ -2864,11 +2858,7 @@ mod tests {
         let public_seed: [u8; Hash::LENGTH] = Hash::new(public_seed_material).into();
         let public_seed_keypair = KeyPair::try_from_seed(public_seed.to_vec(), Algorithm::Ed25519)
             .expect("public seed derives");
-        assert_ne!(
-            custody,
-            AccountId::new(public_seed_keypair.public_key().clone()),
-            "protocol custody must not expose a signing key through public seed derivation"
-        );
+        escrow_exact_check!(ne => custody, AccountId::new(public_seed_keypair.public_key().clone()), "protocol custody must not expose a signing key through public seed derivation");
     }
 
     #[test]
@@ -2879,32 +2869,17 @@ mod tests {
         for reserved in [order_lock, channel_lock] {
             let err = reject_reserved_orderbook_escrow_id(&reserved)
                 .expect_err("reserved namespace must be native-only");
-            assert!(
-                err.to_string().contains("reserved SoraFS orderbook"),
-                "unexpected error: {err}"
-            );
+            escrow_exact_check!(bool => err.to_string().contains("reserved SoraFS orderbook"), "unexpected error: {err}");
         }
-        assert!(
-            reject_reserved_orderbook_escrow_id(&fixture_escrow_id("ordinary-public-escrow"))
-                .is_ok()
-        );
+        escrow_exact_check!(bool => reject_reserved_orderbook_escrow_id(&fixture_escrow_id("ordinary-public-escrow")) .is_ok());
     }
 
     #[test]
     fn resolution_split_must_equal_escrow_amount() {
         let total = Quantity::from(100_u32);
-        assert!(
-            ensure_resolution_split(&total, &Quantity::from(40_u32), &Quantity::from(60_u32))
-                .is_ok()
-        );
-        assert!(
-            ensure_resolution_split(&total, &Quantity::from(40_u32), &Quantity::from(59_u32))
-                .is_err()
-        );
-        assert!(
-            Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err(),
-            "negative escrow splits must fail at the nominal quantity boundary"
-        );
+        escrow_exact_check!(bool => ensure_resolution_split(&total, &Quantity::from(40_u32), &Quantity::from(60_u32)) .is_ok());
+        escrow_exact_check!(bool => ensure_resolution_split(&total, &Quantity::from(40_u32), &Quantity::from(59_u32)) .is_err());
+        escrow_exact_check!(bool => Quantity::try_from_numeric(Numeric::new(-1_i32, 0)).is_err(), "negative escrow splits must fail at the nominal quantity boundary");
     }
 
     #[test]
@@ -2942,16 +2917,9 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect_err("shielded-only assets cannot enter transparent escrow custody");
 
-        assert!(
-            err.to_string()
-                .contains("transparent transfer not permitted by policy"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("transparent transfer not permitted by policy"), "unexpected error: {err}");
         assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(100_u32));
         let custody = escrow_custody_account_id(tx.network_id(), &escrow_id, &asset_definition)
             .expect("custody account derivation succeeds");
         assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
@@ -3001,16 +2969,9 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect_err("issuer policy must apply to escrow custody account");
 
-        assert!(
-            err.to_string()
-                .contains("requires explicit subject binding"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("requires explicit subject binding"), "unexpected error: {err}");
         assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(100_u32));
     }
 
     #[test]
@@ -3050,16 +3011,9 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect_err("outbound transfer controls must apply to escrow opening");
 
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
         assert!(tx.world.asset_escrows.get(&escrow_id).is_none());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(100_u32));
     }
 
     #[test]
@@ -3092,10 +3046,7 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Open);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(60_u32));
         assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
 
         AcceptAssetEscrow { escrow_id }
@@ -3110,14 +3061,8 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Released);
-        assert_eq!(
-            balance(&tx, &buyer, &asset_definition),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => balance(&tx, &buyer, &asset_definition), Quantity::from(40_u32));
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::zero());
     }
 
     #[test]
@@ -3157,19 +3102,13 @@ mod tests {
         assert_eq!(record.remaining_amount, amount);
         assert_eq!(record.buyer, Some(destination.clone()));
         assert_eq!(record.release_authority, Some(release_authority.clone()));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(60_u32));
         assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
 
         let err = DrawdownAssetLock::new(escrow_id, Quantity::from(15_u32), Quantity::from(40_u32))
             .execute(&destination, &mut tx)
             .expect_err("destination cannot draw down when release authority is set");
-        assert!(
-            err.to_string().contains("release authority"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("release authority"), "unexpected error: {err}");
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(15_u32), Quantity::from(40_u32))
             .execute(&release_authority, &mut tx)
@@ -3177,14 +3116,8 @@ mod tests {
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Locked);
         assert_eq!(record.remaining_amount, Quantity::from(25_u32));
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(15_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::from(25_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::from(15_u32));
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::from(25_u32));
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(25_u32), Quantity::from(25_u32))
             .execute(&release_authority, &mut tx)
@@ -3193,14 +3126,8 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::DrawnDown);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(1_000));
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::from(40_u32));
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::zero());
     }
 
     #[test]
@@ -3288,24 +3215,8 @@ mod tests {
             record.custody.clone(),
             iroha_data_model::asset::AssetBalanceScope::Dataspace(home_dataspace),
         );
-        assert_eq!(
-            tx.world
-                .asset(&source_asset_id)
-                .expect("source balance remains in definition home dataspace")
-                .value()
-                .clone()
-                .into_inner(),
-            Quantity::from(60_u32)
-        );
-        assert_eq!(
-            tx.world
-                .asset(&custody_asset_id)
-                .expect("custody balance is created in definition home dataspace")
-                .value()
-                .clone()
-                .into_inner(),
-            Quantity::from(40_u32)
-        );
+        escrow_exact_check!(eq => tx.world .asset(&source_asset_id) .expect("source balance remains in definition home dataspace") .value() .clone() .into_inner(), Quantity::from(60_u32));
+        escrow_exact_check!(eq => tx.world .asset(&custody_asset_id) .expect("custody balance is created in definition home dataspace") .value() .clone() .into_inner(), Quantity::from(40_u32));
         let universal_custody_asset_id = AssetId::with_scope(
             asset_definition.clone(),
             record.custody.clone(),
@@ -3313,10 +3224,7 @@ mod tests {
                 iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
             ),
         );
-        assert!(
-            tx.world.asset(&universal_custody_asset_id).is_err(),
-            "native lock custody must not fall back to universal dataspace"
-        );
+        escrow_exact_check!(bool => tx.world.asset(&universal_custody_asset_id).is_err(), "native lock custody must not fall back to universal dataspace");
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(40_u32), Quantity::from(40_u32))
             .execute(&destination, &mut tx)
@@ -3327,22 +3235,8 @@ mod tests {
             destination,
             iroha_data_model::asset::AssetBalanceScope::Dataspace(home_dataspace),
         );
-        assert_eq!(
-            tx.world
-                .asset(&destination_asset_id)
-                .expect("destination balance is settled in definition home dataspace")
-                .value()
-                .clone()
-                .into_inner(),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            tx.world
-                .asset(&custody_asset_id)
-                .map(|asset| asset.as_ref().clone())
-                .unwrap_or_else(|_| Quantity::zero()),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => tx.world .asset(&destination_asset_id) .expect("destination balance is settled in definition home dataspace") .value() .clone() .into_inner(), Quantity::from(40_u32));
+        escrow_exact_check!(eq => tx.world .asset(&custody_asset_id) .map(|asset| asset.as_ref().clone()) .unwrap_or_else(|_| Quantity::zero()), Quantity::zero());
     }
 
     #[test]
@@ -3379,31 +3273,17 @@ mod tests {
         let err = stale_cancel
             .execute(&source, &mut tx)
             .expect_err("stale cancellation must not refund a changed amount");
-        assert!(
-            err.to_string().contains("remaining amount changed"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("remaining amount changed"), "unexpected error: {err}");
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Locked);
         assert_eq!(record.remaining_amount, Quantity::from(25_u32));
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::from(25_u32),
-            "rejected stale cancellation must preserve custody"
-        );
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(60_u32),
-            "rejected stale cancellation must not credit the opener"
-        );
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::from(25_u32), "rejected stale cancellation must preserve custody");
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(60_u32), "rejected stale cancellation must not credit the opener");
 
         let err = CancelAssetLock::new(escrow_id, Quantity::from(25_u32))
             .execute(&destination, &mut tx)
             .expect_err("destination cannot cancel source-opened lock");
-        assert!(
-            err.to_string().contains("lock opener"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("lock opener"), "unexpected error: {err}");
 
         CancelAssetLock::new(escrow_id, Quantity::from(25_u32))
             .execute(&source, &mut tx)
@@ -3412,18 +3292,9 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(2_000));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(85_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(15_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(85_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::from(15_u32));
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::zero());
     }
 
     #[test]
@@ -3480,17 +3351,11 @@ mod tests {
         let err = ExpireAssetLock::new(no_deadline_id)
             .execute(&observer, &mut tx)
             .expect_err("lock without deadline cannot expire");
-        assert!(
-            err.to_string().contains("no expiry"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("no expiry"), "unexpected error: {err}");
         let err = ExpireAssetLock::new(future_id)
             .execute(&observer, &mut tx)
             .expect_err("future deadline cannot expire");
-        assert!(
-            err.to_string().contains("has not been reached"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("has not been reached"), "unexpected error: {err}");
 
         ExpireAssetLock::new(expired_id)
             .execute(&observer, &mut tx)
@@ -3499,26 +3364,11 @@ mod tests {
         assert_eq!(record.status, AssetEscrowStatus::Expired);
         assert_eq!(record.remaining_amount, Quantity::zero());
         assert_eq!(record.closed_at_ms, Some(3_000));
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(70_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
-        assert_eq!(
-            escrow_record(&tx, &no_deadline_id).status,
-            AssetEscrowStatus::Locked
-        );
-        assert_eq!(
-            escrow_record(&tx, &future_id).status,
-            AssetEscrowStatus::Locked
-        );
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(70_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::zero());
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::zero());
+        escrow_exact_check!(eq => escrow_record(&tx, &no_deadline_id).status, AssetEscrowStatus::Locked);
+        escrow_exact_check!(eq => escrow_record(&tx, &future_id).status, AssetEscrowStatus::Locked);
     }
 
     #[test]
@@ -3547,85 +3397,35 @@ mod tests {
         )
         .execute(&source, &mut tx)
         .expect_err("zero lock amount must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("non-zero"), "unexpected error: {err}");
         assert!(tx.world.asset_escrows.get(&zero_id).is_none());
 
         let negative_id = fixture_escrow_id("lock-open-negative");
         let err = Quantity::try_from_numeric(Numeric::new(-1_i32, 0))
             .expect_err("negative lock amount must not construct a quantity");
-        assert!(
-            err.to_string().contains("negative"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("negative"), "unexpected error: {err}");
         assert!(tx.world.asset_escrows.get(&negative_id).is_none());
 
         let missing_destination_id = fixture_escrow_id("lock-open-missing-destination");
         let missing_destination = fixture_account("lock-open-missing-destination-account");
-        assert!(
-            OpenAssetLock::new(
-                missing_destination_id,
-                asset_definition.clone(),
-                missing_destination,
-                Quantity::from(5_u32),
-            )
-            .execute(&source, &mut tx)
-            .is_err(),
-            "missing destination account must be rejected"
-        );
-        assert!(
-            tx.world
-                .asset_escrows
-                .get(&missing_destination_id)
-                .is_none()
-        );
+        escrow_exact_check!(bool => OpenAssetLock::new( missing_destination_id, asset_definition.clone(), missing_destination, Quantity::from(5_u32), ) .execute(&source, &mut tx) .is_err(), "missing destination account must be rejected");
+        escrow_exact_check!(bool => tx.world .asset_escrows .get(&missing_destination_id) .is_none());
 
         let missing_authority_id = fixture_escrow_id("lock-open-missing-authority");
         let missing_authority = fixture_account("lock-open-missing-authority-account");
-        assert!(
-            OpenAssetLock::with_options(
-                missing_authority_id,
-                asset_definition.clone(),
-                destination.clone(),
-                Quantity::from(5_u32),
-                Some(missing_authority),
-                None,
-                Vec::new(),
-            )
-            .execute(&source, &mut tx)
-            .is_err(),
-            "missing release authority account must be rejected"
-        );
+        escrow_exact_check!(bool => OpenAssetLock::with_options( missing_authority_id, asset_definition.clone(), destination.clone(), Quantity::from(5_u32), Some(missing_authority), None, Vec::new(), ) .execute(&source, &mut tx) .is_err(), "missing release authority account must be rejected");
         assert!(tx.world.asset_escrows.get(&missing_authority_id).is_none());
 
         let over_balance_id = fixture_escrow_id("lock-open-over-balance");
-        assert!(
-            OpenAssetLock::new(
-                over_balance_id,
-                asset_definition.clone(),
-                destination.clone(),
-                Quantity::from(41_u32),
-            )
-            .execute(&source, &mut tx)
-            .is_err(),
-            "insufficient source balance must be rejected"
-        );
+        escrow_exact_check!(bool => OpenAssetLock::new( over_balance_id, asset_definition.clone(), destination.clone(), Quantity::from(41_u32), ) .execute(&source, &mut tx) .is_err(), "insufficient source balance must be rejected");
         let custody =
             escrow_custody_account_id(tx.network_id(), &over_balance_id, &asset_definition)
                 .expect("custody account derivation succeeds");
         assert!(tx.world.asset_escrows.get(&over_balance_id).is_none());
         assert!(tx.world.account(&custody).is_err());
 
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(40_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(40_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::zero());
     }
 
     #[test]
@@ -3657,19 +3457,13 @@ mod tests {
         let err = DrawdownAssetLock::new(marketplace_id, Quantity::one(), Quantity::from(10_u32))
             .execute(&destination, &mut tx)
             .expect_err("marketplace escrow cannot be drawn down as a lock");
-        assert!(
-            err.to_string().contains("generic asset lock"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("generic asset lock"), "unexpected error: {err}");
 
         let missing_id = fixture_escrow_id("lock-drawdown-missing");
         let err = DrawdownAssetLock::new(missing_id, Quantity::one(), Quantity::one())
             .execute(&destination, &mut tx)
             .expect_err("missing lock cannot be drawn down");
-        assert!(
-            err.to_string().contains("not found"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("not found"), "unexpected error: {err}");
 
         let lock_id = fixture_escrow_id("lock-drawdown-negative");
         OpenAssetLock::new(
@@ -3685,85 +3479,37 @@ mod tests {
         let err = DrawdownAssetLock::new(lock_id, Quantity::zero(), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("zero drawdown must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("non-zero"), "unexpected error: {err}");
         let err = Quantity::try_from_numeric(Numeric::new(-1_i32, 0))
             .expect_err("negative drawdown must not construct a quantity");
-        assert!(
-            err.to_string().contains("negative"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("negative"), "unexpected error: {err}");
         let err = DrawdownAssetLock::new(lock_id, Quantity::from(31_u32), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("overdraw must be rejected");
-        assert!(
-            err.to_string().contains("exceeds remaining"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("exceeds remaining"), "unexpected error: {err}");
         let err = DrawdownAssetLock::new(lock_id, Quantity::one(), Quantity::from(30_u32))
             .execute(&observer, &mut tx)
             .expect_err("observer cannot draw down destination-controlled lock");
-        assert!(
-            err.to_string().contains("destination"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("destination"), "unexpected error: {err}");
 
-        assert_eq!(
-            escrow_record(&tx, &lock_id).status,
-            AssetEscrowStatus::Locked
-        );
-        assert_eq!(
-            escrow_record(&tx, &lock_id).remaining_amount,
-            Quantity::from(30_u32)
-        );
-        assert_eq!(
-            balance(&tx, &custody, &asset_definition),
-            Quantity::from(30_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => escrow_record(&tx, &lock_id).status, AssetEscrowStatus::Locked);
+        escrow_exact_check!(eq => escrow_record(&tx, &lock_id).remaining_amount, Quantity::from(30_u32));
+        escrow_exact_check!(eq => balance(&tx, &custody, &asset_definition), Quantity::from(30_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::zero());
 
         let err = CancelAssetLock::new(lock_id, Quantity::zero())
             .execute(&source, &mut tx)
             .expect_err("zero cancellation precondition must be rejected");
-        assert!(
-            err.to_string().contains("non-zero"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string().contains("non-zero"), "unexpected error: {err}");
 
         DrawdownAssetLock::new(lock_id, Quantity::from(30_u32), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect("draw down all funds");
-        assert_eq!(
-            escrow_record(&tx, &lock_id).status,
-            AssetEscrowStatus::DrawnDown
-        );
-        assert!(
-            DrawdownAssetLock::new(lock_id, Quantity::one(), Quantity::zero())
-                .execute(&destination, &mut tx)
-                .is_err(),
-            "closed lock cannot be drawn down again"
-        );
-        assert!(
-            CancelAssetLock::new(lock_id, Quantity::from(30_u32))
-                .execute(&source, &mut tx)
-                .is_err(),
-            "closed lock cannot be cancelled"
-        );
-        assert!(
-            ExpireAssetLock::new(lock_id)
-                .execute(&observer, &mut tx)
-                .is_err(),
-            "closed lock cannot expire"
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(30_u32)
-        );
+        escrow_exact_check!(eq => escrow_record(&tx, &lock_id).status, AssetEscrowStatus::DrawnDown);
+        escrow_exact_check!(bool => DrawdownAssetLock::new(lock_id, Quantity::one(), Quantity::zero()) .execute(&destination, &mut tx) .is_err(), "closed lock cannot be drawn down again");
+        escrow_exact_check!(bool => CancelAssetLock::new(lock_id, Quantity::from(30_u32)) .execute(&source, &mut tx) .is_err(), "closed lock cannot be cancelled");
+        escrow_exact_check!(bool => ExpireAssetLock::new(lock_id) .execute(&observer, &mut tx) .is_err(), "closed lock cannot expire");
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::from(30_u32));
         assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
     }
 
@@ -3821,66 +3567,30 @@ mod tests {
             DrawdownAssetLock::new(drawdown_id, Quantity::from(5_u32), Quantity::from(10_u32))
                 .execute(&destination, &mut tx)
                 .expect_err("disabled custody outbound must block drawdown");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
         let cancel_custody = escrow_record(&tx, &cancel_id).custody;
         disable_outbound_asset_transfers(&mut tx, &source, &cancel_custody, &asset_definition);
         let err = CancelAssetLock::new(cancel_id, Quantity::from(20_u32))
             .execute(&source, &mut tx)
             .expect_err("disabled custody outbound must block cancellation refund");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
         let expire_custody = escrow_record(&tx, &expire_id).custody;
         disable_outbound_asset_transfers(&mut tx, &source, &expire_custody, &asset_definition);
         let err = ExpireAssetLock::new(expire_id)
             .execute(&observer, &mut tx)
             .expect_err("disabled custody outbound must block expiry refund");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
-        assert_eq!(
-            escrow_record(&tx, &drawdown_id).status,
-            AssetEscrowStatus::Locked
-        );
-        assert_eq!(
-            escrow_record(&tx, &cancel_id).status,
-            AssetEscrowStatus::Locked
-        );
-        assert_eq!(
-            escrow_record(&tx, &expire_id).status,
-            AssetEscrowStatus::Locked
-        );
-        assert_eq!(
-            balance(&tx, &drawdown_custody, &asset_definition),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            balance(&tx, &cancel_custody, &asset_definition),
-            Quantity::from(20_u32)
-        );
-        assert_eq!(
-            balance(&tx, &expire_custody, &asset_definition),
-            Quantity::from(30_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::zero()
-        );
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(40_u32)
-        );
+        escrow_exact_check!(eq => escrow_record(&tx, &drawdown_id).status, AssetEscrowStatus::Locked);
+        escrow_exact_check!(eq => escrow_record(&tx, &cancel_id).status, AssetEscrowStatus::Locked);
+        escrow_exact_check!(eq => escrow_record(&tx, &expire_id).status, AssetEscrowStatus::Locked);
+        escrow_exact_check!(eq => balance(&tx, &drawdown_custody, &asset_definition), Quantity::from(10_u32));
+        escrow_exact_check!(eq => balance(&tx, &cancel_custody, &asset_definition), Quantity::from(20_u32));
+        escrow_exact_check!(eq => balance(&tx, &expire_custody, &asset_definition), Quantity::from(30_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::zero());
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(40_u32));
     }
 
     #[test]
@@ -3911,68 +3621,29 @@ mod tests {
         .expect("open lock");
         let custody = escrow_record(&tx, &escrow_id).custody;
 
-        assert!(
-            CancelAssetLock::new(escrow_id, Quantity::from(30_u32))
-                .execute(&destination, &mut tx)
-                .is_err(),
-            "destination cannot cancel source-opened lock"
-        );
+        escrow_exact_check!(bool => CancelAssetLock::new(escrow_id, Quantity::from(30_u32)) .execute(&destination, &mut tx) .is_err(), "destination cannot cancel source-opened lock");
         DrawdownAssetLock::new(escrow_id, Quantity::from(10_u32), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect("destination draws down partial amount");
         let stale = DrawdownAssetLock::new(escrow_id, Quantity::one(), Quantity::from(30_u32))
             .execute(&destination, &mut tx)
             .expect_err("stale drawdown precondition must fail");
-        assert!(
-            stale.to_string().contains("remaining amount changed"),
-            "unexpected error: {stale}"
-        );
-        assert!(
-            ExpireAssetLock::new(escrow_id)
-                .execute(&observer, &mut tx)
-                .is_err(),
-            "lock without deadline cannot expire"
-        );
-        assert!(
-            DrawdownAssetLock::new(escrow_id, Quantity::from(25_u32), Quantity::from(20_u32),)
-                .execute(&destination, &mut tx)
-                .is_err(),
-            "cannot draw down more than remaining amount"
-        );
+        escrow_exact_check!(bool => stale.to_string().contains("remaining amount changed"), "unexpected error: {stale}");
+        escrow_exact_check!(bool => ExpireAssetLock::new(escrow_id) .execute(&observer, &mut tx) .is_err(), "lock without deadline cannot expire");
+        escrow_exact_check!(bool => DrawdownAssetLock::new(escrow_id, Quantity::from(25_u32), Quantity::from(20_u32),) .execute(&destination, &mut tx) .is_err(), "cannot draw down more than remaining amount");
         CancelAssetLock::new(escrow_id, Quantity::from(20_u32))
             .execute(&source, &mut tx)
             .expect("source cancels remaining funds");
 
-        assert!(
-            DrawdownAssetLock::new(escrow_id, Quantity::one(), Quantity::zero())
-                .execute(&destination, &mut tx)
-                .is_err(),
-            "closed lock must reject drawdown"
-        );
-        assert!(
-            CancelAssetLock::new(escrow_id, Quantity::from(20_u32))
-                .execute(&source, &mut tx)
-                .is_err(),
-            "closed lock must reject cancellation"
-        );
-        assert!(
-            ExpireAssetLock::new(escrow_id)
-                .execute(&observer, &mut tx)
-                .is_err(),
-            "closed lock must reject expiry"
-        );
+        escrow_exact_check!(bool => DrawdownAssetLock::new(escrow_id, Quantity::one(), Quantity::zero()) .execute(&destination, &mut tx) .is_err(), "closed lock must reject drawdown");
+        escrow_exact_check!(bool => CancelAssetLock::new(escrow_id, Quantity::from(20_u32)) .execute(&source, &mut tx) .is_err(), "closed lock must reject cancellation");
+        escrow_exact_check!(bool => ExpireAssetLock::new(escrow_id) .execute(&observer, &mut tx) .is_err(), "closed lock must reject expiry");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
         assert_eq!(record.remaining_amount, Quantity::zero());
-        assert_eq!(
-            balance(&tx, &source, &asset_definition),
-            Quantity::from(90_u32)
-        );
-        assert_eq!(
-            balance(&tx, &destination, &asset_definition),
-            Quantity::from(10_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &source, &asset_definition), Quantity::from(90_u32));
+        escrow_exact_check!(eq => balance(&tx, &destination, &asset_definition), Quantity::from(10_u32));
         assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
     }
 
@@ -4010,45 +3681,21 @@ mod tests {
             .execute(&buyer, &mut tx)
             .expect("mark payment sent");
 
-        assert!(
-            tx.world
-                .asset_escrows_by_seller
-                .get(&seller)
-                .expect("seller index entry")
-                .contains(&escrow_id)
-        );
-        assert!(
-            tx.world
-                .asset_escrows_by_buyer
-                .get(&buyer)
-                .expect("buyer index entry")
-                .contains(&escrow_id)
-        );
-        assert!(
-            tx.world
-                .asset_escrows_by_status
-                .get(&AssetEscrowStatus::PaymentSent)
-                .expect("payment-sent index entry")
-                .contains(&escrow_id)
-        );
+        escrow_exact_check!(bool => tx.world .asset_escrows_by_seller .get(&seller) .expect("seller index entry") .contains(&escrow_id));
+        escrow_exact_check!(bool => tx.world .asset_escrows_by_buyer .get(&buyer) .expect("buyer index entry") .contains(&escrow_id));
+        escrow_exact_check!(bool => tx.world .asset_escrows_by_status .get(&AssetEscrowStatus::PaymentSent) .expect("payment-sent index entry") .contains(&escrow_id));
         let stale_open_entry = tx
             .world
             .asset_escrows_by_status
             .get(&AssetEscrowStatus::Open)
             .is_some_and(|escrows| escrows.contains(&escrow_id));
-        assert!(
-            !stale_open_entry,
-            "status update should remove stale open index entry"
-        );
+        escrow_exact_check!(bool => !stale_open_entry, "status update should remove stale open index entry");
         let stale_accepted_entry = tx
             .world
             .asset_escrows_by_status
             .get(&AssetEscrowStatus::Accepted)
             .is_some_and(|escrows| escrows.contains(&escrow_id));
-        assert!(
-            !stale_accepted_entry,
-            "status update should remove stale accepted index entry"
-        );
+        escrow_exact_check!(bool => !stale_accepted_entry, "status update should remove stale accepted index entry");
 
         let by_seller = FindAssetEscrowsBySeller {
             seller: seller.clone(),
@@ -4299,11 +3946,7 @@ mod tests {
         let err = ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("release must obey current transparent transfer policy");
-        assert!(
-            err.to_string()
-                .contains("transparent transfer not permitted by policy"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("transparent transfer not permitted by policy"), "unexpected error: {err}");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::PaymentSent);
@@ -4350,11 +3993,7 @@ mod tests {
         let err = ReleaseAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("disabled custody outbound must block release");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::PaymentSent);
@@ -4397,10 +4036,7 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Cancelled);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(100_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(100_u32));
         assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
     }
 
@@ -4437,19 +4073,12 @@ mod tests {
         let err = CancelAssetEscrow { escrow_id }
             .execute(&seller, &mut tx)
             .expect_err("disabled custody outbound must block cancellation");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Open);
         assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(60_u32));
     }
 
     #[test]
@@ -4488,30 +4117,10 @@ mod tests {
         .execute(&buyer, &mut tx)
         .expect("open dispute");
 
-        assert!(
-            ResolveEscrowDispute {
-                escrow_id,
-                buyer_amount: Quantity::from(20_u32),
-                seller_amount: Quantity::from(20_u32),
-                evidence_hashes: Vec::new(),
-            }
-            .execute(&seller, &mut tx)
-            .is_err(),
-            "seller cannot resolve dispute without court permission"
-        );
+        escrow_exact_check!(bool => ResolveEscrowDispute { escrow_id, buyer_amount: Quantity::from(20_u32), seller_amount: Quantity::from(20_u32), evidence_hashes: Vec::new(), } .execute(&seller, &mut tx) .is_err(), "seller cannot resolve dispute without court permission");
 
         grant_court_permission(&mut tx, &court);
-        assert!(
-            ResolveEscrowDispute {
-                escrow_id,
-                buyer_amount: Quantity::from(20_u32),
-                seller_amount: Quantity::from(19_u32),
-                evidence_hashes: Vec::new(),
-            }
-            .execute(&court, &mut tx)
-            .is_err(),
-            "court split must exactly match held amount"
-        );
+        escrow_exact_check!(bool => ResolveEscrowDispute { escrow_id, buyer_amount: Quantity::from(20_u32), seller_amount: Quantity::from(19_u32), evidence_hashes: Vec::new(), } .execute(&court, &mut tx) .is_err(), "court split must exactly match held amount");
 
         ResolveEscrowDispute {
             escrow_id,
@@ -4524,18 +4133,9 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Resolved);
-        assert_eq!(
-            balance(&tx, &buyer, &asset_definition),
-            Quantity::from(25_u32)
-        );
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(75_u32)
-        );
-        assert_eq!(
-            balance(&tx, &record.custody, &asset_definition),
-            Quantity::zero()
-        );
+        escrow_exact_check!(eq => balance(&tx, &buyer, &asset_definition), Quantity::from(25_u32));
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(75_u32));
+        escrow_exact_check!(eq => balance(&tx, &record.custody, &asset_definition), Quantity::zero());
     }
 
     #[test]
@@ -4664,20 +4264,13 @@ mod tests {
         }
         .execute(&court, &mut tx)
         .expect_err("disabled custody outbound must block resolution");
-        assert!(
-            err.to_string()
-                .contains("Outgoing asset movement is disabled"),
-            "unexpected error: {err}"
-        );
+        escrow_exact_check!(bool => err.to_string() .contains("Outgoing asset movement is disabled"), "unexpected error: {err}");
 
         let record = escrow_record(&tx, &escrow_id);
         assert_eq!(record.status, AssetEscrowStatus::Disputed);
         assert_eq!(balance(&tx, &record.custody, &asset_definition), amount);
         assert_eq!(balance(&tx, &buyer, &asset_definition), Quantity::zero());
-        assert_eq!(
-            balance(&tx, &seller, &asset_definition),
-            Quantity::from(60_u32)
-        );
+        escrow_exact_check!(eq => balance(&tx, &seller, &asset_definition), Quantity::from(60_u32));
     }
 
     #[test]
@@ -4717,37 +4310,14 @@ mod tests {
         }
         .execute(&custody, &mut tx)
         .expect_err("protocol custody account must not be rekeyed");
-        assert!(
-            rekey_error
-                .to_string()
-                .contains("native escrow or VPN lease custody"),
-            "unexpected error: {rekey_error}"
-        );
+        escrow_exact_check!(bool => rekey_error .to_string() .contains("native escrow or VPN lease custody"), "unexpected error: {rekey_error}");
         let unregister_error = Unregister::account(custody.clone())
             .execute(&custody, &mut tx)
             .expect_err("protocol custody account must not be unregistered");
-        assert!(
-            unregister_error
-                .to_string()
-                .contains("native escrow or VPN lease custody"),
-            "unexpected error: {unregister_error}"
-        );
-        assert!(
-            tx.world.accounts.get(&custody).is_some(),
-            "rejected unregister must retain the custody account"
-        );
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain active native escrow custody"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain active native escrow custody"
-        );
+        escrow_exact_check!(bool => unregister_error .to_string() .contains("native escrow or VPN lease custody"), "unexpected error: {unregister_error}");
+        escrow_exact_check!(bool => tx.world.accounts.get(&custody).is_some(), "rejected unregister must retain the custody account");
+        escrow_exact_check!(bool => Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer.clone()) .execute(&seller, &mut tx) .is_err(), "generic asset transfer must not drain active native escrow custody");
+        escrow_exact_check!(bool => Burn::asset_quantity(1_u32, custody_asset.clone()) .execute(&seller, &mut tx) .is_err(), "generic asset burn must not drain active native escrow custody");
 
         AcceptAssetEscrow { escrow_id }
             .execute(&buyer, &mut tx)
@@ -4764,18 +4334,8 @@ mod tests {
             Quantity::from(1_u32),
         );
 
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer)
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain recorded native escrow custody after close"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&seller, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain recorded native escrow custody after close"
-        );
+        escrow_exact_check!(bool => Transfer::asset_quantity(custody_asset.clone(), 1_u32, buyer) .execute(&seller, &mut tx) .is_err(), "generic asset transfer must not drain recorded native escrow custody after close");
+        escrow_exact_check!(bool => Burn::asset_quantity(1_u32, custody_asset.clone()) .execute(&seller, &mut tx) .is_err(), "generic asset burn must not drain recorded native escrow custody after close");
     }
 
     #[test]
@@ -4807,18 +4367,8 @@ mod tests {
 
         let record = escrow_record(&tx, &escrow_id);
         let custody_asset = AssetId::of(asset_definition.clone(), record.custody.clone());
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain active native lock custody"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain active native lock custody"
-        );
+        escrow_exact_check!(bool => Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone()) .execute(&source, &mut tx) .is_err(), "generic asset transfer must not drain active native lock custody");
+        escrow_exact_check!(bool => Burn::asset_quantity(1_u32, custody_asset.clone()) .execute(&source, &mut tx) .is_err(), "generic asset burn must not drain active native lock custody");
 
         DrawdownAssetLock::new(escrow_id, Quantity::from(40_u32), Quantity::from(40_u32))
             .execute(&destination, &mut tx)
@@ -4829,17 +4379,7 @@ mod tests {
             Quantity::from(1_u32),
         );
 
-        assert!(
-            Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset transfer must not drain recorded native lock custody after close"
-        );
-        assert!(
-            Burn::asset_quantity(1_u32, custody_asset.clone())
-                .execute(&source, &mut tx)
-                .is_err(),
-            "generic asset burn must not drain recorded native lock custody after close"
-        );
+        escrow_exact_check!(bool => Transfer::asset_quantity(custody_asset.clone(), 1_u32, destination.clone()) .execute(&source, &mut tx) .is_err(), "generic asset transfer must not drain recorded native lock custody after close");
+        escrow_exact_check!(bool => Burn::asset_quantity(1_u32, custody_asset.clone()) .execute(&source, &mut tx) .is_err(), "generic asset burn must not drain recorded native lock custody after close");
     }
 }

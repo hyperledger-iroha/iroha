@@ -12,7 +12,7 @@ use ivm::{ExecutionProof, IVM, PointerType, VMError, encoding, instruction, sysc
 use sha2::Digest as Sha2Digest;
 use sha3_hash::{Digest as Sha3Digest, Keccak256, Sha3_256};
 mod common;
-use common::assemble;
+use common::{assemble, make_tlv, sample_account};
 
 const HALT: [u8; 4] = encoding::wide::encode_halt().to_le_bytes();
 
@@ -22,28 +22,6 @@ fn assemble_syscall(syscall: u8) -> Vec<u8> {
     code.extend_from_slice(&word.to_le_bytes());
     code.extend_from_slice(&HALT);
     assemble(&code)
-}
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let payload = PointerType::from_u16(type_id)
-        .map(|pty| common::payload_for_type(pty, payload))
-        .unwrap_or_else(|| payload.to_vec());
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn sample_account() -> AccountId {
-    AccountId::new(
-        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
-            .parse()
-            .expect("public key"),
-    )
 }
 
 fn raw_blake2b256(payload: &[u8]) -> [u8; 32] {

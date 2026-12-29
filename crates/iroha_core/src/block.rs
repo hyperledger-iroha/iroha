@@ -139,6 +139,41 @@ fn validate_external_entrypoint_count(
     }
 }
 
+// These test-only call sites can contain their own `#[cfg]` attributes, so the
+// macro definitions must remain visible while the root module is parsed.
+#[allow(unused_macros)]
+macro_rules! block_test_check {
+    (bool => $($tokens:tt)*) => { assert!($($tokens)*) };
+    (eq => $($tokens:tt)*) => { assert_eq!($($tokens)*) };
+    (ne => $($tokens:tt)*) => { assert_ne!($($tokens)*) };
+}
+
+#[allow(unused_macros)]
+macro_rules! block_test_result {
+    (ok => $value:expr; $message:expr) => {
+        $value.expect($message)
+    };
+    (err => $value:expr; $message:expr) => {
+        $value.expect_err($message)
+    };
+    (unwrap => $value:expr) => {
+        $value.unwrap()
+    };
+    (unwrap_err => $value:expr) => {
+        $value.unwrap_err()
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! block_test_expr {
+    (value => $value:expr) => {
+        $value
+    };
+}
+
+#[cfg(test)]
+const _: &str = include_str!("block/logical_case_inventory.v1.tsv");
+
 #[cfg(test)]
 mod external_entrypoint_count_tests {
     use super::*;
@@ -147,10 +182,7 @@ mod external_entrypoint_count_tests {
     fn configured_block_limit_is_enforced_before_expensive_validation() {
         let max = NonZeroU64::new(1).expect("one is non-zero");
         assert_eq!(validate_external_entrypoint_count(1, max), Ok(()));
-        assert_eq!(
-            validate_external_entrypoint_count(2, max),
-            Err(BlockValidationError::TooManyTransactions { actual: 2, max: 1 })
-        );
+        block_test_check!(eq => validate_external_entrypoint_count(2, max), Err(BlockValidationError::TooManyTransactions { actual: 2, max: 1 }));
     }
 }
 
@@ -189,26 +221,19 @@ fn deterministic_test_network_id(seed: u8) -> NetworkId {
 
 #[cfg(test)]
 fn checked_keypair_with_algorithm(algorithm: iroha_crypto::Algorithm) -> KeyPair {
-    KeyPair::try_random_with_algorithm(algorithm)
-        .expect("block fixture key generation for requested algorithm should succeed")
+    block_test_result!(ok => KeyPair::try_random_with_algorithm(algorithm); "block fixture key generation for requested algorithm should succeed")
 }
 
 #[cfg(test)]
 mod checked_keypair_tests {
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithms() {
-        assert_eq!(
-            super::checked_keypair().algorithm(),
-            iroha_crypto::Algorithm::default()
-        );
+        block_test_check!(eq => super::checked_keypair().algorithm(), iroha_crypto::Algorithm::default());
         for algorithm in [
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::BlsNormal,
         ] {
-            assert_eq!(
-                super::checked_keypair_with_algorithm(algorithm).algorithm(),
-                algorithm
-            );
+            block_test_check!(eq => super::checked_keypair_with_algorithm(algorithm).algorithm(), algorithm);
         }
     }
 }
@@ -342,18 +367,8 @@ mod overlay_error_tests {
 
     #[test]
     fn map_overlay_error_preserves_axt_context() {
-        let ctx = AxtRejectContext {
-            reason: AxtRejectReason::Manifest,
-            dataspace: Some(DataSpaceId::new(7)),
-            lane: Some(LaneId::new(3)),
-            snapshot_version: Some(42),
-            detail: "manifest mismatch".to_string(),
-            active_handle_era: None,
-            next_handle_counter: None,
-        };
-        let mapped = map_overlay_error(&crate::pipeline::overlay::OverlayBuildError::AxtReject(
-            ctx.clone(),
-        ));
+        let ctx = block_test_expr!(value => AxtRejectContext { reason: AxtRejectReason::Manifest, dataspace: Some(DataSpaceId::new(7)), lane: Some(LaneId::new(3)), snapshot_version: Some(42), detail: "manifest mismatch".to_string(), active_handle_era: None, next_handle_counter: None, });
+        let mapped = block_test_expr!(value => map_overlay_error(&crate::pipeline::overlay::OverlayBuildError::AxtReject( ctx.clone(), )));
         match mapped {
             TransactionRejectionReason::Validation(ValidationFail::AxtReject(seen)) => {
                 assert_eq!(seen.reason, ctx.reason);
@@ -368,30 +383,14 @@ mod overlay_error_tests {
 
     #[test]
     fn map_overlay_error_classifies_invalid_axt_snapshot_as_internal() {
-        let mapped = map_overlay_error(
-            &crate::pipeline::overlay::OverlayBuildError::InvalidAxtPolicySnapshot(
-                AxtPolicySnapshotValidationError::VersionMismatch {
-                    expected: 7,
-                    actual: 8,
-                },
-            ),
-        );
+        let mapped = block_test_expr!(value => map_overlay_error( &crate::pipeline::overlay::OverlayBuildError::InvalidAxtPolicySnapshot( AxtPolicySnapshotValidationError::VersionMismatch { expected: 7, actual: 8, }, ), ));
 
-        assert!(matches!(
-            mapped,
-            TransactionRejectionReason::Validation(ValidationFail::InternalError(message))
-                if message == "invalid AXT policy snapshot: policy snapshot version mismatch: expected 7, found 8"
-        ));
+        block_test_check!(bool => matches!( mapped, TransactionRejectionReason::Validation(ValidationFail::InternalError(message)) if message == "invalid AXT policy snapshot: policy snapshot version mismatch: expected 7, found 8" ));
     }
 
     #[test]
     fn ivm_proved_uses_live_overlay_scheduler_path() {
-        let proved = Executable::IvmProved(IvmProved {
-            bytecode: IvmBytecode::from_compiled(Vec::new()),
-            overlay: Vec::<InstructionBox>::new().into(),
-            events_commitment: Hash::new(b"events"),
-            gas_policy_commitment: Hash::new(b"gas-policy"),
-        });
+        let proved = block_test_expr!(value => Executable::IvmProved(IvmProved { bytecode: IvmBytecode::from_compiled(Vec::new()), overlay: Vec::<InstructionBox>::new().into(), events_commitment: Hash::new(b"events"), gas_policy_commitment: Hash::new(b"gas-policy"), }));
         assert!(uses_live_vm_overlay_scheduler(&proved));
 
         let instructions = Executable::Instructions(Vec::<InstructionBox>::new().into());
@@ -400,15 +399,7 @@ mod overlay_error_tests {
 
     #[test]
     fn mixed_batch_uses_live_scheduler_barrier_path() {
-        let batch = Executable::Batch(
-            vec![ExecutableBatchItem::Instruction(InstructionBox::from(
-                iroha_data_model::isi::Log::new(
-                    iroha_data_model::level::Level::INFO,
-                    "live batch".to_owned(),
-                ),
-            ))]
-            .into(),
-        );
+        let batch = block_test_expr!(value => Executable::Batch( vec![ExecutableBatchItem::Instruction(InstructionBox::from( iroha_data_model::isi::Log::new( iroha_data_model::level::Level::INFO, "live batch".to_owned(), ), ))] .into(), ));
         assert!(uses_live_batch_scheduler(&batch));
 
         let instructions = Executable::Instructions(Vec::<InstructionBox>::new().into());
@@ -2257,34 +2248,10 @@ mod prefetch_tests {
         let detail_key = format!("account.detail:{alice}:quota");
         let expected = alice.clone();
 
-        assert_eq!(
-            parse_account_from_access_key(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                &format!("account:{alice}"),
-                0,
-            ),
-            Some(expected.clone())
-        );
-        assert_eq!(
-            parse_account_from_access_key(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                &detail_key,
-                0,
-            ),
-            Some(expected.clone())
-        );
+        block_test_check!(eq => parse_account_from_access_key( &world_view, &DataSpaceCatalog::default(), &format!("account:{alice}"), 0, ), Some(expected.clone()));
+        block_test_check!(eq => parse_account_from_access_key( &world_view, &DataSpaceCatalog::default(), &detail_key, 0, ), Some(expected.clone()));
         assert_eq!(expected.subject_id(), alice.subject_id());
-        assert!(
-            parse_account_from_access_key(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                "asset:coin#wonderland",
-                0,
-            )
-            .is_none()
-        );
+        block_test_check!(bool => parse_account_from_access_key( &world_view, &DataSpaceCatalog::default(), "asset:coin#wonderland", 0, ) .is_none());
     }
 
     #[test]
@@ -2299,15 +2266,7 @@ mod prefetch_tests {
 
         let i105 = alice.canonical_i105().expect("i105 encoding");
         let literal = format!("{i105}@{wonderland}");
-        assert_eq!(
-            parse_account_literal_with_world(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                &literal,
-                0,
-            ),
-            None
-        );
+        block_test_check!(eq => parse_account_literal_with_world( &world_view, &DataSpaceCatalog::default(), &literal, 0, ), None);
     }
 
     #[test]
@@ -2321,67 +2280,30 @@ mod prefetch_tests {
         let world_view = world.view();
 
         let i105 = alice.canonical_i105().expect("i105 encoding");
-        assert_eq!(
-            parse_account_literal_with_world(&world_view, &DataSpaceCatalog::default(), &i105, 0,),
-            Some(alice)
-        );
+        block_test_check!(eq => parse_account_literal_with_world(&world_view, &DataSpaceCatalog::default(), &i105, 0,), Some(alice));
     }
 
     #[test]
     fn parse_account_literal_accepts_canonical_i105_without_domain_materialization() {
         let account = (*ALICE_ID).clone();
         let alpha: DomainId = DomainId::try_new("alpha", "universal").expect("alpha domain");
-        let world = World::with(
-            [Domain::new(alpha).build(&account)],
-            [Account::new(account.clone()).build(&account)],
-            [],
-        );
+        let world = block_test_expr!(value => World::with( [Domain::new(alpha).build(&account)], [Account::new(account.clone()).build(&account)], [], ));
         let world_view = world.view();
 
-        let encoded = account
-            .canonical_i105()
-            .expect("canonical I105 account literal");
-        assert_eq!(
-            parse_account_literal_with_world(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                &encoded,
-                0,
-            ),
-            Some(account),
-            "canonical I105 account ids must remain valid without domain-linked account materialization"
-        );
+        let encoded =
+            block_test_result!(ok => account .canonical_i105(); "canonical I105 account literal");
+        block_test_check!(eq => parse_account_literal_with_world( &world_view, &DataSpaceCatalog::default(), &encoded, 0, ), Some(account), "canonical I105 account ids must remain valid without domain-linked account materialization");
     }
 
     #[test]
     fn parse_account_literal_resolves_on_chain_alias_literals() {
         let domain_id: DomainId = DomainId::try_new("ivm", "universal").expect("domain");
         let account_id = (*ALICE_ID).clone();
-        let alias = AccountAlias::new(
-            Name::from_str("gas").expect("alias name"),
-            Some(AccountAliasDomain::new(domain_id.name().clone())),
-            DataSpaceId::UNIVERSAL,
-        );
-        let mut world = World::with(
-            [Domain::new(domain_id.clone()).build(&account_id)],
-            [Account::new(account_id.clone()).build(&account_id)],
-            [],
-        );
-        let selector = crate::sns::selector_for_account_alias(&alias, &DataSpaceCatalog::default())
-            .expect("SNS selector");
-        let address = iroha_data_model::account::AccountAddress::from_account_id(&account_id)
-            .expect("account address");
-        let lease = iroha_data_model::sns::NameRecordV1::new(
-            selector.clone(),
-            account_id.clone(),
-            vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-            iroha_data_model::metadata::Metadata::default(),
-        );
+        let alias = block_test_expr!(value => AccountAlias::new( Name::from_str("gas").expect("alias name"), Some(AccountAliasDomain::new(domain_id.name().clone())), DataSpaceId::UNIVERSAL, ));
+        let mut world = block_test_expr!(value => World::with( [Domain::new(domain_id.clone()).build(&account_id)], [Account::new(account_id.clone()).build(&account_id)], [], ));
+        let selector = block_test_result!(ok => crate::sns::selector_for_account_alias(&alias, &DataSpaceCatalog::default()); "SNS selector");
+        let address = block_test_result!(ok => iroha_data_model::account::AccountAddress::from_account_id(&account_id); "account address");
+        let lease = block_test_expr!(value => iroha_data_model::sns::NameRecordV1::new( selector.clone(), account_id.clone(), vec![iroha_data_model::sns::NameControllerV1::account(&address)], 0, 0, u64::MAX, u64::MAX, u64::MAX, iroha_data_model::metadata::Metadata::default(), ));
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&selector),
             norito::codec::Encode::encode(&lease),
@@ -2395,55 +2317,19 @@ mod prefetch_tests {
         );
         let world_view = world.view();
 
-        assert_eq!(
-            parse_account_literal_with_world(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                "gas@ivm.universal",
-                0,
-            ),
-            Some(account_id),
-            "account selectors must resolve active on-chain aliases to canonical account ids"
-        );
+        block_test_check!(eq => parse_account_literal_with_world( &world_view, &DataSpaceCatalog::default(), "gas@ivm.universal", 0, ), Some(account_id), "account selectors must resolve active on-chain aliases to canonical account ids");
     }
 
     #[test]
     fn parse_account_literal_resolves_aliases_in_non_default_dataspaces() {
         let account_id = (*ALICE_ID).clone();
-        let alias = AccountAlias::domainless(
-            Name::from_str("treasury").expect("alias name"),
-            DataSpaceId::new(7),
-        );
-        let catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata::default(),
-            DataSpaceMetadata {
-                id: DataSpaceId::new(7),
-                alias: "retail".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("dataspace catalog");
-        let mut world = World::with(
-            [],
-            [Account::new(account_id.clone()).build(&account_id)],
-            [],
-        );
+        let alias = block_test_expr!(value => AccountAlias::domainless( Name::from_str("treasury").expect("alias name"), DataSpaceId::new(7), ));
+        let catalog = block_test_result!(ok => DataSpaceCatalog::new(vec![ DataSpaceMetadata::default(), DataSpaceMetadata { id: DataSpaceId::new(7), alias: "retail".to_owned(), description: None, fault_tolerance: 1, }, ]); "dataspace catalog");
+        let mut world = block_test_expr!(value => World::with( [], [Account::new(account_id.clone()).build(&account_id)], [], ));
         let selector =
             crate::sns::selector_for_account_alias(&alias, &catalog).expect("SNS selector");
-        let address = iroha_data_model::account::AccountAddress::from_account_id(&account_id)
-            .expect("account address");
-        let lease = iroha_data_model::sns::NameRecordV1::new(
-            selector.clone(),
-            account_id.clone(),
-            vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
-            iroha_data_model::metadata::Metadata::default(),
-        );
+        let address = block_test_result!(ok => iroha_data_model::account::AccountAddress::from_account_id(&account_id); "account address");
+        let lease = block_test_expr!(value => iroha_data_model::sns::NameRecordV1::new( selector.clone(), account_id.clone(), vec![iroha_data_model::sns::NameControllerV1::account(&address)], 0, 0, u64::MAX, u64::MAX, u64::MAX, iroha_data_model::metadata::Metadata::default(), ));
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&selector),
             norito::codec::Encode::encode(&lease),
@@ -2462,16 +2348,7 @@ mod prefetch_tests {
         let state_view = state.view();
         let world_view = state_view.world();
 
-        assert_eq!(
-            parse_account_literal_with_world(
-                world_view,
-                &state_view.nexus.dataspace_catalog,
-                "treasury@retail",
-                0,
-            ),
-            Some(account_id.clone()),
-            "account selectors must resolve aliases in non-default dataspaces"
-        );
+        block_test_check!(eq => parse_account_literal_with_world( world_view, &state_view.nexus.dataspace_catalog, "treasury@retail", 0, ), Some(account_id.clone()), "account selectors must resolve aliases in non-default dataspaces");
     }
 
     #[test]
@@ -2482,10 +2359,7 @@ mod prefetch_tests {
         let mut lane = LaneConfig::default();
         lane.metadata
             .insert("settlement.buffer_account".to_owned(), alice.to_string());
-        let expected_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "xor".parse().expect("asset name"),
-        );
+        let expected_asset_definition_id = block_test_expr!(value => AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").expect("domain"), "xor".parse().expect("asset name"), ));
         lane.metadata.insert(
             "settlement.buffer_asset".to_owned(),
             expected_asset_definition_id.to_string(),
@@ -2493,39 +2367,22 @@ mod prefetch_tests {
         lane.metadata
             .insert("settlement.buffer_capacity".to_owned(), "1000".to_owned());
 
-        let parsed = parse_lane_settlement_buffer_config(
-            &world_view,
-            &DataSpaceCatalog::default(),
-            &lane,
-            0,
-        )
-        .expect("valid config")
-        .expect("config present");
+        let parsed = block_test_result!(ok => parse_lane_settlement_buffer_config( &world_view, &DataSpaceCatalog::default(), &lane, 0, ) .expect("valid config"); "config present");
         let expected = alice.clone();
         assert_eq!(parsed.account_id, expected);
         assert_eq!(parsed.account_id.subject_id(), alice.subject_id());
         assert_eq!(parsed.asset_definition_id, expected_asset_definition_id);
         assert_eq!(parsed.capacity, "1000".parse().expect("XOR quantity"));
 
-        lane.metadata
-            .remove("settlement.buffer_capacity")
-            .expect("capacity present");
+        block_test_result!(ok => lane.metadata .remove("settlement.buffer_capacity"); "capacity present");
         lane.metadata.insert(
             "settlement.buffer_capacity_micro".to_owned(),
             "1000000000".to_owned(),
         );
-        let retired = parse_lane_settlement_buffer_config(
-            &world_view,
-            &DataSpaceCatalog::default(),
-            &lane,
-            0,
-        )
-        .expect_err("retired fixed-unit key must not be accepted");
+        let retired = block_test_result!(err => parse_lane_settlement_buffer_config( &world_view, &DataSpaceCatalog::default(), &lane, 0, ); "retired fixed-unit key must not be accepted");
         assert!(retired.contains("must define"));
 
-        lane.metadata
-            .remove("settlement.buffer_capacity_micro")
-            .expect("retired key present");
+        block_test_result!(ok => lane.metadata .remove("settlement.buffer_capacity_micro"); "retired key present");
         for (value, expected) in [
             ("1000.0", "not canonical"),
             ("0", "must be positive"),
@@ -2534,27 +2391,14 @@ mod prefetch_tests {
         ] {
             lane.metadata
                 .insert("settlement.buffer_capacity".to_owned(), value.to_owned());
-            let error = parse_lane_settlement_buffer_config(
-                &world_view,
-                &DataSpaceCatalog::default(),
-                &lane,
-                0,
-            )
-            .expect_err("invalid capacity must fail closed");
-            assert!(
-                error.contains(expected),
-                "expected `{expected}` in `{error}` for `{value}`"
-            );
+            let error = block_test_result!(err => parse_lane_settlement_buffer_config( &world_view, &DataSpaceCatalog::default(), &lane, 0, ); "invalid capacity must fail closed");
+            block_test_check!(bool => error.contains(expected), "expected `{expected}` in `{error}` for `{value}`");
         }
     }
 
     #[test]
     fn warm_overlay_chunk_respectschunk_size() {
-        let instrs = vec![
-            InstructionBox::from(Log::new(Level::INFO, "a".to_owned())),
-            InstructionBox::from(Log::new(Level::INFO, "b".to_owned())),
-            InstructionBox::from(Log::new(Level::INFO, "c".to_owned())),
-        ];
+        let instrs = block_test_expr!(value => vec![ InstructionBox::from(Log::new(Level::INFO, "a".to_owned())), InstructionBox::from(Log::new(Level::INFO, "b".to_owned())), InstructionBox::from(Log::new(Level::INFO, "c".to_owned())), ]);
         let overlay = TxOverlay::from_instructions(instrs);
         assert_eq!(warm_overlay_chunk(&overlay, 2), 2);
         assert_eq!(warm_overlay_chunk(&overlay, 10), 3);
@@ -2568,9 +2412,7 @@ mod prefetch_tests {
             .accounts
             .insert(alice.clone(), AccountValue::new(AccountDetails::default()));
         world.tx_sequences.insert(alice.clone(), 7);
-        let role_id = RoleId {
-            name: Name::from_str("auditor").expect("valid name"),
-        };
+        let role_id = block_test_expr!(value => RoleId { name: Name::from_str("auditor").expect("valid name"), });
         world
             .account_roles
             .insert(RoleIdWithOwner::new(alice.clone(), role_id), ());
@@ -2600,25 +2442,14 @@ mod pipeline_recovery_tests {
         let other_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x22; 32]));
         let call_hash =
             HashOf::<TransactionEntrypoint>::from_untyped_unchecked(Hash::prehashed([0x33; 32]));
-        let dag = PipelineDagSnapshot {
-            fingerprint: [0x44; 32],
-            key_count: 1,
-        };
+        let dag = block_test_expr!(value => PipelineDagSnapshot { fingerprint: [0x44; 32], key_count: 1, });
         let txs = vec![PipelineTxSnapshot::compact(call_hash, 0, 0)];
 
         let sidecar_mismatch = PipelineRecoverySidecar::new(height, other_hash, dag, txs.clone());
-        assert!(
-            expected_pipeline_dag_fingerprint(height, block_hash, &[call_hash], &sidecar_mismatch)
-                .is_none(),
-            "sidecars anchored to a different block hash should be ignored"
-        );
+        block_test_check!(bool => expected_pipeline_dag_fingerprint(height, block_hash, &[call_hash], &sidecar_mismatch) .is_none(), "sidecars anchored to a different block hash should be ignored");
 
         let sidecar_match = PipelineRecoverySidecar::new(height, block_hash, dag, txs);
-        assert_eq!(
-            expected_pipeline_dag_fingerprint(height, block_hash, &[call_hash], &sidecar_match),
-            Some(dag.fingerprint),
-            "matching v1 sidecars should provide expected fingerprint"
-        );
+        block_test_check!(eq => expected_pipeline_dag_fingerprint(height, block_hash, &[call_hash], &sidecar_match), Some(dag.fingerprint), "matching v1 sidecars should provide expected fingerprint");
     }
 }
 
@@ -4184,11 +4015,7 @@ mod new {
         #[cfg(test)]
         #[allow(dead_code)]
         pub(crate) fn update_header(self, header: &BlockHeader, private_key: &PrivateKey) -> Self {
-            let signature = BlockSignature::new(
-                0,
-                iroha_crypto::SignatureOf::try_from_hash(private_key, header.hash())
-                    .expect("test block signing should succeed"),
-            );
+            let signature = block_test_expr!(value => BlockSignature::new( 0, block_test_result!(ok => iroha_crypto::SignatureOf::try_from_hash(private_key, header.hash()); "test block signing should succeed"), ));
 
             Self {
                 signature,
@@ -4246,71 +4073,37 @@ mod new {
             let network_id = deterministic_test_network_id(0x01);
             let (authority, keypair) = gen_account_in("wonderland");
 
-            let tx1 = TransactionBuilder::new(
-                network_id,
-                authority.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "first".to_owned())])
-            .sign(keypair.private_key());
-            let tx2 = TransactionBuilder::new(
-                network_id,
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "second".to_owned())])
-            .sign(keypair.private_key());
+            let tx1 = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "first".to_owned())]) .sign(keypair.private_key()));
+            let tx2 = block_test_expr!(value => TransactionBuilder::new( network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "second".to_owned())]) .sign(keypair.private_key()));
 
             let mut submitted = vec![tx1, tx2];
             submitted.sort_by_key(|tx| core::cmp::Reverse(tx.hash_as_entrypoint()));
             assert!(submitted[0].hash_as_entrypoint() > submitted[1].hash_as_entrypoint());
             let expected = submitted.clone();
-            let accepted = submitted
-                .into_iter()
-                .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx)))
-                .collect();
+            let accepted = block_test_expr!(value => submitted .into_iter() .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx))) .collect());
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_secs(1));
             let builder = BlockBuilder::new_with_time_source(accepted, time_source);
             let block_signer = crate::block::checked_keypair();
 
-            let new_block = builder
-                .chain(0, None)
-                .sign(block_signer.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => builder .chain(0, None) .sign(block_signer.private_key()) .unpack(|_| {}));
 
             let signed_block: SignedBlock = new_block.into();
-            assert!(
-                signed_block.transactions_vec().is_empty(),
-                "new blocks should not retain the skipped legacy transaction cache"
-            );
-            assert_eq!(
-                signed_block.external_transactions().collect::<Vec<_>>(),
-                expected.iter().collect::<Vec<_>>(),
-                "block construction must not replace FIFO order with grindable hash priority"
-            );
+            block_test_check!(bool => signed_block.transactions_vec().is_empty(), "new blocks should not retain the skipped legacy transaction cache");
+            block_test_check!(eq => signed_block.external_transactions().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>(), "block construction must not replace FIFO order with grindable hash priority");
         }
 
         #[test]
         fn block_builder_sign_with_index_sets_signature_index() {
             let (authority, keypair) = gen_account_in("wonderland");
-            let tx = TransactionBuilder::new(
-                deterministic_test_network_id(0x02),
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "signed".to_owned())])
-            .sign(keypair.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x02), authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "signed".to_owned())]) .sign(keypair.private_key()));
 
             let accepted = vec![AcceptedTransaction::new_unchecked(Cow::Owned(tx))];
             let builder = BlockBuilder::new(accepted);
             let signer = crate::block::checked_keypair();
             let signatory_idx = 7_u64;
 
-            let new_block = builder
-                .chain(0, None)
-                .sign_with_index(signer.private_key(), signatory_idx)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => builder .chain(0, None) .sign_with_index(signer.private_key(), signatory_idx) .unpack(|_| {}));
 
             assert_eq!(new_block.signature().index(), signatory_idx);
         }
@@ -4318,31 +4111,18 @@ mod new {
         #[test]
         fn block_builder_try_sign_with_index_sets_verifiable_signature() {
             let (authority, keypair) = gen_account_in("wonderland");
-            let tx = TransactionBuilder::new(
-                deterministic_test_network_id(0x03),
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "try-signed".to_owned())])
-            .sign(keypair.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x03), authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "try-signed".to_owned())]) .sign(keypair.private_key()));
 
             let accepted = vec![AcceptedTransaction::new_unchecked(Cow::Owned(tx))];
             let builder = BlockBuilder::new(accepted);
             let signer = crate::block::checked_keypair();
             let signatory_idx = 11_u64;
 
-            let new_block = builder
-                .chain(0, None)
-                .try_sign_with_index(signer.private_key(), signatory_idx)
-                .expect("fallible block signing succeeds")
+            let new_block = block_test_result!(ok => builder .chain(0, None) .try_sign_with_index(signer.private_key(), signatory_idx); "fallible block signing succeeds")
                 .unpack(|_| {});
 
             assert_eq!(new_block.signature().index(), signatory_idx);
-            new_block
-                .signature()
-                .signature()
-                .verify_hash(signer.public_key(), new_block.header().hash())
-                .expect("fallibly signed block signature verifies");
+            block_test_result!(ok => new_block .signature() .signature() .verify_hash(signer.public_key(), new_block.header().hash()); "fallibly signed block signature verifies");
         }
     }
 }
@@ -4351,6 +4131,8 @@ pub(crate) mod valid {
     use std::{num::NonZeroUsize, time::Instant};
 
     use commit::CommittedBlock;
+    #[cfg(test)]
+    use iroha_data_model::ChainId;
     use iroha_data_model::nexus::AxtPolicySnapshot;
     #[cfg(test)]
     use iroha_data_model::soracloud::{
@@ -4358,7 +4140,6 @@ pub(crate) mod valid {
         SoraServiceMailboxMessageV1, SoraServiceRuntimeStateV1,
     };
     use iroha_data_model::{
-        ChainId,
         events::pipeline::PipelineEventBox,
         nexus::{GroupBinding, HandleBudget, HandleSubject},
     };
@@ -4583,31 +4364,8 @@ pub(crate) mod valid {
     ) -> Vec<SoraServiceMailboxMessageV1> {
         let execution_sequence =
             crate::smartcontracts::isi::soracloud::next_soracloud_audit_sequence(state_transaction);
-        let consumed: BTreeSet<Hash> = state_transaction
-            .world
-            .soracloud_runtime_receipts
-            .iter()
-            .filter_map(|(_receipt_id, receipt)| receipt.mailbox_message_id)
-            .collect();
-        let mut messages: Vec<_> = state_transaction
-            .world
-            .soracloud_mailbox_messages
-            .iter()
-            .filter_map(|(message_id, message)| {
-                if consumed.contains(message_id) {
-                    return None;
-                }
-                if message.available_after_sequence > execution_sequence {
-                    return None;
-                }
-                if let Some(expires_at) = message.expires_at_sequence
-                    && expires_at <= execution_sequence
-                {
-                    return None;
-                }
-                Some(message.clone())
-            })
-            .collect();
+        let consumed: BTreeSet<Hash> = block_test_expr!(value => state_transaction .world .soracloud_runtime_receipts .iter() .filter_map(|(_receipt_id, receipt)| receipt.mailbox_message_id) .collect());
+        let mut messages: Vec<_> = block_test_expr!(value => state_transaction .world .soracloud_mailbox_messages .iter() .filter_map(|(message_id, message)| { if consumed.contains(message_id) { return None; } if message.available_after_sequence > execution_sequence { return None; } if let Some(expires_at) = message.expires_at_sequence && expires_at <= execution_sequence { return None; } Some(message.clone()) }) .collect());
         messages.sort_unstable_by(|left, right| {
             left.available_after_sequence
                 .cmp(&right.available_after_sequence)
@@ -4622,12 +4380,7 @@ pub(crate) mod valid {
         state_transaction: &StateTransaction<'_, '_>,
         service_name: &iroha_data_model::name::Name,
     ) -> u32 {
-        let consumed: BTreeSet<Hash> = state_transaction
-            .world
-            .soracloud_runtime_receipts
-            .iter()
-            .filter_map(|(_receipt_id, receipt)| receipt.mailbox_message_id)
-            .collect();
+        let consumed: BTreeSet<Hash> = block_test_expr!(value => state_transaction .world .soracloud_runtime_receipts .iter() .filter_map(|(_receipt_id, receipt)| receipt.mailbox_message_id) .collect());
         u32::try_from(
             state_transaction
                 .world
@@ -4647,43 +4400,9 @@ pub(crate) mod valid {
         error: SoracloudRuntimeExecutionError,
     ) -> SoracloudOrderedMailboxExecutionResult {
         let outcome_label = error.kind.label();
-        let result_commitment = Hash::new(
-            format!(
-                "soracloud:runtime-failure:{}:{}:{}:{}:{}",
-                request.mailbox_message.message_id,
-                request.deployment.service_name,
-                request.deployment.current_service_version,
-                request.mailbox_message.to_handler,
-                outcome_label,
-            )
-            .as_bytes(),
-        );
-        let receipt_id = Hash::new(
-            format!(
-                "soracloud:runtime-failure-receipt:{}:{}:{}:{}:{}",
-                request.mailbox_message.message_id,
-                request.deployment.service_name,
-                request.deployment.current_service_version,
-                request.execution_sequence,
-                outcome_label,
-            )
-            .as_bytes(),
-        );
-        let mut runtime_state = request.runtime_state.unwrap_or(SoraServiceRuntimeStateV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-            service_name: request.deployment.service_name.clone(),
-            active_service_version: request.deployment.current_service_version.clone(),
-            health_status: SoraServiceHealthStatusV1::Degraded,
-            load_factor_bps: 0,
-            materialized_bundle_hash: request.bundle.container.bundle_hash,
-            rollout_handle: request
-                .deployment
-                .active_rollout
-                .as_ref()
-                .map(|rollout| rollout.rollout_handle.clone()),
-            pending_mailbox_message_count: request.authoritative_pending_mailbox_messages,
-            last_receipt_id: None,
-        });
+        let result_commitment = block_test_expr!(value => Hash::new( format!( "soracloud:runtime-failure:{}:{}:{}:{}:{}", request.mailbox_message.message_id, request.deployment.service_name, request.deployment.current_service_version, request.mailbox_message.to_handler, outcome_label, ) .as_bytes(), ));
+        let receipt_id = block_test_expr!(value => Hash::new( format!( "soracloud:runtime-failure-receipt:{}:{}:{}:{}:{}", request.mailbox_message.message_id, request.deployment.service_name, request.deployment.current_service_version, request.execution_sequence, outcome_label, ) .as_bytes(), ));
+        let mut runtime_state = block_test_expr!(value => request.runtime_state.unwrap_or(SoraServiceRuntimeStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1, service_name: request.deployment.service_name.clone(), active_service_version: request.deployment.current_service_version.clone(), health_status: SoraServiceHealthStatusV1::Degraded, load_factor_bps: 0, materialized_bundle_hash: request.bundle.container.bundle_hash, rollout_handle: request .deployment .active_rollout .as_ref() .map(|rollout| rollout.rollout_handle.clone()), pending_mailbox_message_count: request.authoritative_pending_mailbox_messages, last_receipt_id: None, }));
         runtime_state.health_status = SoraServiceHealthStatusV1::Degraded;
         runtime_state.pending_mailbox_message_count = request
             .authoritative_pending_mailbox_messages
@@ -4727,11 +4446,7 @@ pub(crate) mod valid {
     ) -> Result<(), String> {
         let deployment = &request.deployment;
         let mailbox_message = &request.mailbox_message;
-        let expected_handler_class = request
-            .handler
-            .as_ref()
-            .map(|handler| handler.class)
-            .unwrap_or(SoraServiceHandlerClassV1::Update);
+        let expected_handler_class = block_test_expr!(value => request .handler .as_ref() .map(|handler| handler.class) .unwrap_or(SoraServiceHandlerClassV1::Update));
         if receipt.service_name.as_ref() != deployment.service_name.as_ref() {
             return Err(format!(
                 "receipt service `{}` does not match request service `{}`",
@@ -4798,54 +4513,10 @@ pub(crate) mod valid {
 
         let mut failed = false;
         for message in ready_messages {
-            let (deployment, bundle) =
-                match crate::smartcontracts::isi::soracloud::load_active_bundle(
-                    &state_transaction,
-                    &message.to_service,
-                ) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        warn!(
-                            ?error,
-                            message_id = %message.message_id,
-                            service = %message.to_service,
-                            "skipping Soracloud mailbox execution because the active bundle context is missing"
-                        );
-                        continue;
-                    }
-                };
-            let handler = bundle
-                .service
-                .handlers
-                .iter()
-                .find(|handler| handler.handler_name == message.to_handler)
-                .cloned();
-            let request = SoracloudOrderedMailboxExecutionRequest {
-                observed_height: state_transaction.block_height(),
-                observed_block_hash: StateReadOnly::latest_block_hash(&state_transaction)
-                    .map(Hash::from),
-                execution_sequence:
-                    crate::smartcontracts::isi::soracloud::next_soracloud_audit_sequence(
-                        &state_transaction,
-                    ),
-                deployment,
-                bundle,
-                handler,
-                mailbox_message: message.clone(),
-                runtime_state: state_transaction
-                    .world
-                    .soracloud_service_runtime
-                    .get(&message.to_service)
-                    .cloned(),
-                authoritative_pending_mailbox_messages: authoritative_pending_mailbox_messages(
-                    &state_transaction,
-                    &message.to_service,
-                ),
-            };
-            let result = match runtime.execute_ordered_mailbox(request.clone()) {
-                Ok(result) => result,
-                Err(error) => synthetic_mailbox_runtime_failure(request.clone(), error),
-            };
+            let (deployment, bundle) = block_test_expr!(value => match crate::smartcontracts::isi::soracloud::load_active_bundle( &state_transaction, &message.to_service, ) { Ok(context) => context, Err(error) => { warn!( ?error, message_id = %message.message_id, service = %message.to_service, "skipping Soracloud mailbox execution because the active bundle context is missing" ); continue; } });
+            let handler = block_test_expr!(value => bundle .service .handlers .iter() .find(|handler| handler.handler_name == message.to_handler) .cloned());
+            let request = block_test_expr!(value => SoracloudOrderedMailboxExecutionRequest { observed_height: state_transaction.block_height(), observed_block_hash: StateReadOnly::latest_block_hash(&state_transaction) .map(Hash::from), execution_sequence: crate::smartcontracts::isi::soracloud::next_soracloud_audit_sequence( &state_transaction, ), deployment, bundle, handler, mailbox_message: message.clone(), runtime_state: state_transaction .world .soracloud_service_runtime .get(&message.to_service) .cloned(), authoritative_pending_mailbox_messages: authoritative_pending_mailbox_messages( &state_transaction, &message.to_service, ), });
+            let result = block_test_expr!(value => match runtime.execute_ordered_mailbox(request.clone()) { Ok(result) => result, Err(error) => synthetic_mailbox_runtime_failure(request.clone(), error), });
             let SoracloudOrderedMailboxExecutionResult {
                 state_mutations,
                 outbound_mailbox_messages,
@@ -4865,20 +4536,7 @@ pub(crate) mod valid {
             }
 
             for mutation in state_mutations {
-                let binding_name: iroha_data_model::name::Name = match mutation.binding_name.parse()
-                {
-                    Ok(binding_name) => binding_name,
-                    Err(error) => {
-                        warn!(
-                            ?error,
-                            message_id = %message.message_id,
-                            binding_name = %mutation.binding_name,
-                            "Soracloud mailbox execution returned an invalid binding name"
-                        );
-                        failed = true;
-                        break;
-                    }
-                };
+                let binding_name: iroha_data_model::name::Name = block_test_expr!(value => match mutation.binding_name.parse() { Ok(binding_name) => binding_name, Err(error) => { warn!( ?error, message_id = %message.message_id, binding_name = %mutation.binding_name, "Soracloud mailbox execution returned an invalid binding name" ); failed = true; break; } });
                 if let Err(error) =
                     crate::smartcontracts::isi::soracloud::apply_soracloud_state_mutation(
                         &mut state_transaction,
@@ -6600,21 +6258,15 @@ pub(crate) mod valid {
             let mut bls_normal_public_keys: Vec<&PublicKey> = Vec::new();
             let mut bls_normal_pops: Vec<&[u8]> = Vec::new();
             for signature in block.signatures() {
-                let signatory = usize::try_from(signature.index())
-                    .map_err(|_| SignatureVerificationError::UnknownSignatory)?;
-                let peer = topology
-                    .as_ref()
-                    .get(signatory)
-                    .ok_or(SignatureVerificationError::UnknownSignatory)?;
+                let signatory = block_test_expr!(value => usize::try_from(signature.index()) .map_err(|_| SignatureVerificationError::UnknownSignatory)?);
+                let peer = block_test_expr!(value => topology .as_ref() .get(signatory) .ok_or(SignatureVerificationError::UnknownSignatory)?);
                 let role = topology.role(peer);
                 match role {
                     Role::Leader | Role::ValidatingPeer | Role::ProxyTail | Role::SetBValidator => {
                         if !Self::is_bls_normal_public_key(peer.public_key()) {
                             return Err(SignatureVerificationError::UnknownSignature);
                         }
-                        let pop = pops
-                            .get(peer.public_key())
-                            .ok_or(SignatureVerificationError::MissingPop)?;
+                        let pop = block_test_expr!(value => pops .get(peer.public_key()) .ok_or(SignatureVerificationError::MissingPop)?);
                         let signature_payload = signature.signature().payload();
                         iroha_crypto::Signature::try_from_bytes(signature_payload)
                             .map_err(|_| SignatureVerificationError::UnknownSignature)?;
@@ -6672,12 +6324,7 @@ pub(crate) mod valid {
                 Self::verify_signatures_against_topology(block, topology)?;
                 return Self::enforce_consensus_key_lifecycle_world(block, topology, world);
             }
-            let pops = Self::collect_validator_pops(
-                world,
-                height,
-                sumeragi.key_overlap_grace_blocks,
-                sumeragi.key_expiry_grace_blocks,
-            )?;
+            let pops = block_test_expr!(value => Self::collect_validator_pops( world, height, sumeragi.key_overlap_grace_blocks, sumeragi.key_expiry_grace_blocks, )?);
             Self::verify_signatures_against_topology_with_pops(block, topology, &pops)?;
             Self::enforce_consensus_key_lifecycle_world(block, topology, world)
         }
@@ -7215,8 +6862,7 @@ pub(crate) mod valid {
             state_block: &mut StateBlock<'_>,
         ) -> Result<Option<[u8; 32]>, BlockValidationError> {
             Self::validate_staged_merge_reference(&block, state_block)?;
-            let exec_witness_guard = (!state_block.replay_compatibility)
-                .then(crate::sumeragi::witness::exec_witness_guard);
+            let exec_witness_guard = block_test_expr!(value => (!state_block.replay_compatibility) .then(crate::sumeragi::witness::exec_witness_guard));
             Self::validate_and_record_transactions_with_prepared(
                 &mut block,
                 state_block,
@@ -16134,23 +15780,9 @@ pub(crate) mod valid {
             if header.confidential_features().is_none() {
                 header.set_confidential_features(Some(EMPTY_CONFIDENTIAL_FEATURE_DIGEST));
             }
-            let builder = BlockBuilder(Chained {
-                header,
-                transactions: Vec::new(),
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-                npos_consensus_effects: None,
-                execution_context: None,
-            });
-            let default_policies = crate::da::proof_policy_bundle(
-                &iroha_config::parameters::actual::LaneConfig::default(),
-            );
-            let unverified_block = builder
-                .with_da_proof_policies(Some(default_policies))
-                .sign(leader_private_key)
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder(Chained { header, transactions: Vec::new(), da_commitments: None, da_proof_policies: None, da_pin_intents: None, previous_roster_evidence: None, npos_consensus_effects: None, execution_context: None, }));
+            let default_policies = block_test_expr!(value => crate::da::proof_policy_bundle( &iroha_config::parameters::actual::LaneConfig::default(), ));
+            let unverified_block = block_test_expr!(value => builder .with_da_proof_policies(Some(default_policies)) .sign(leader_private_key) .unpack(|_| {}));
 
             Self::new_unverified(SignedBlock::presigned(
                 unverified_block.signature,
@@ -16273,6 +15905,88 @@ pub(crate) mod valid {
             tx::AcceptedTransaction,
         };
 
+        fn bls_keypairs(count: usize) -> Vec<KeyPair> {
+            (0..count)
+                .map(|_| crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal))
+                .collect()
+        }
+
+        fn bls_topology(count: usize) -> (Vec<KeyPair>, Topology) {
+            let key_pairs = bls_keypairs(count);
+            let topology = test_topology_with_keys(key_pairs.iter());
+            (key_pairs, topology)
+        }
+
+        fn single_validator_state_fixture(key_name: &str) -> (State, Arc<Kura>, Topology, KeyPair) {
+            let kura = Arc::new(Kura::blank_kura_for_testing());
+            let query = LiveQueryStore::start_test();
+            let (key_pairs, topology) = bls_topology(1);
+            let leader = key_pairs.into_iter().next().expect("fixture leader");
+            let mut world = World::new();
+            insert_consensus_key(
+                &mut world,
+                key_name,
+                &leader,
+                0,
+                None,
+                ConsensusKeyStatus::Active,
+            );
+            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            (state, kura, topology, leader)
+        }
+
+        fn keep_voting_single_validator_fixture() -> (State, Topology, KeyPair) {
+            let kura = Arc::new(Kura::blank_kura_for_testing());
+            let query = LiveQueryStore::start_test();
+            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
+            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
+            let mut world = World::new();
+            insert_consensus_key(
+                &mut world,
+                "validator",
+                &leader,
+                0,
+                None,
+                ConsensusKeyStatus::Active,
+            );
+            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            (state, topology, leader)
+        }
+
+        fn legacy_static_validation(
+            signed: &SignedBlock,
+            topology: &Topology,
+            state: &impl StateReadOnly,
+            time_source: &TimeSource,
+        ) -> Result<StaticValidationData, BlockValidationError> {
+            ValidBlock::validate_static_state_dependent(
+                signed,
+                topology,
+                &ALICE_ID,
+                state,
+                false,
+                time_source,
+                false,
+                ConsensusValidationProfile::LegacyLive,
+            )
+        }
+
+        fn reject_keep_voting_at_block_time(
+            signed: SignedBlock,
+            topology: &Topology,
+            state: &State,
+            context: &str,
+        ) -> Box<BlockValidationError> {
+            let mut voting_block = None;
+            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed, topology, &ALICE_ID, &time_source, state, &mut voting_block, false, ) .unpack(|_| {}));
+            let Err((_, error)) = result else {
+                panic!("{context}");
+            };
+            error
+        }
+
         #[test]
         fn autonomous_merge_carrier_content_gate_accepts_only_exact_empty_carrier() {
             let policy_only_block = raw_block_with_da_sidecars(None, None);
@@ -16380,18 +16094,37 @@ pub(crate) mod valid {
             private_key: &PrivateKey,
             block_hash: HashOf<BlockHeader>,
         ) -> SignatureOf<BlockHeader> {
-            SignatureOf::try_from_hash(private_key, block_hash)
-                .expect("test block signing should succeed")
+            block_test_result!(ok => SignatureOf::try_from_hash(private_key, block_hash); "test block signing should succeed")
         }
 
         fn checked_seeded_keypair(seed: &[u8], algorithm: Algorithm) -> KeyPair {
-            KeyPair::try_from_seed(seed.to_vec(), algorithm)
-                .expect("test block seeded keypair should be valid")
+            block_test_result!(ok => KeyPair::try_from_seed(seed.to_vec(), algorithm); "test block seeded keypair should be valid")
         }
 
         fn checked_da_ack_signature(byte: u8) -> Signature {
-            Signature::try_from_bytes(&[byte; 64])
-                .expect("checked core block DA acknowledgement signature fixture")
+            block_test_result!(ok => Signature::try_from_bytes(&[byte; 64]); "checked core block DA acknowledgement signature fixture")
+        }
+
+        fn test_da_commitment_record(
+            lane_id: LaneId,
+            epoch: u64,
+            sequence: u64,
+            tags: [u8; 5],
+        ) -> DaCommitmentRecord {
+            let [blob, manifest, proof, ticket, acknowledgement] = tags;
+            DaCommitmentRecord::new(
+                lane_id,
+                epoch,
+                sequence,
+                BlobDigest::new([blob; 32]),
+                ManifestDigest::new([manifest; 32]),
+                DaProofScheme::MerkleSha256,
+                Hash::prehashed([proof; 32]),
+                None,
+                RetentionClass::default(),
+                StorageTicketId::new([ticket; 32]),
+                checked_da_ack_signature(acknowledgement),
+            )
         }
 
         fn test_da_network_id() -> iroha_data_model::NetworkId {
@@ -16441,16 +16174,7 @@ pub(crate) mod valid {
         }
 
         fn axt_post_snapshot(sub_nonce: u64) -> AxtPolicySnapshot {
-            let entries = vec![AxtPolicyBinding {
-                dsid: DataSpaceId::new(7),
-                policy: AxtPolicyEntry {
-                    manifest_root: [0xA7; 32],
-                    target_lane: LaneId::new(2),
-                    active_handle_era: 3,
-                    next_handle_counter: sub_nonce,
-                    current_slot: 11,
-                },
-            }];
+            let entries = block_test_expr!(value => vec![AxtPolicyBinding { dsid: DataSpaceId::new(7), policy: AxtPolicyEntry { manifest_root: [0xA7; 32], target_lane: LaneId::new(2), active_handle_era: 3, next_handle_counter: sub_nonce, current_slot: 11, }, }]);
             AxtPolicySnapshot {
                 version: AxtPolicySnapshot::compute_version(&entries),
                 entries,
@@ -16462,15 +16186,9 @@ pub(crate) mod valid {
             let computed = axt_post_snapshot(4);
             let forged = axt_post_snapshot(400);
 
-            ValidBlock::validate_advertised_axt_post_state(None, &computed)
-                .expect("locally produced blocks have no advertised pre-result snapshot");
-            ValidBlock::validate_advertised_axt_post_state(Some(&computed), &computed)
-                .expect("the exact deterministic post-state is accepted");
-            assert!(matches!(
-                ValidBlock::validate_advertised_axt_post_state(Some(&forged), &computed),
-                Err(BlockValidationError::AxtEnvelopeValidationFailed(details))
-                    if details.reason == AxtRejectReason::PolicyDenied
-            ));
+            block_test_result!(ok => ValidBlock::validate_advertised_axt_post_state(None, &computed); "locally produced blocks have no advertised pre-result snapshot");
+            block_test_result!(ok => ValidBlock::validate_advertised_axt_post_state(Some(&computed), &computed); "the exact deterministic post-state is accepted");
+            block_test_check!(bool => matches!( ValidBlock::validate_advertised_axt_post_state(Some(&forged), &computed), Err(BlockValidationError::AxtEnvelopeValidationFailed(details)) if details.reason == AxtRejectReason::PolicyDenied ));
         }
 
         fn raw_block_with_da_sidecars(
@@ -16481,24 +16199,8 @@ pub(crate) mod valid {
             let policies = iroha_data_model::da::commitment::DaProofPolicyBundle::new(Vec::new());
             let mut header = BlockHeader::new(nonzero!(2_u64), None, None, None, 1, 0);
             header.set_da_proof_policies_hash(Some(HashOf::new(&policies)));
-            let signature = BlockSignature::new(
-                0,
-                checked_block_signature(signer.private_key(), header.hash()),
-            );
-            let mut block = SignedBlock::presigned_with_payload(
-                signature,
-                BlockPayload {
-                    header,
-                    transactions: Vec::new(),
-                    external_entrypoints: Vec::new(),
-                    execution_context: None,
-                    da_commitments: None,
-                    da_proof_policies: Some(policies),
-                    da_pin_intents: None,
-                    previous_roster_evidence: None,
-                    npos_consensus_effects: None,
-                },
-            );
+            let signature = block_test_expr!(value => BlockSignature::new( 0, checked_block_signature(signer.private_key(), header.hash()), ));
+            let mut block = block_test_expr!(value => SignedBlock::presigned_with_payload( signature, BlockPayload { header, transactions: Vec::new(), external_entrypoints: Vec::new(), execution_context: None, da_commitments: None, da_proof_policies: Some(policies), da_pin_intents: None, previous_roster_evidence: None, npos_consensus_effects: None, }, ));
             block.replace_da_sidecars_for_testing(da_commitments, da_pin_intents);
             block
         }
@@ -16506,16 +16208,10 @@ pub(crate) mod valid {
         #[test]
         fn da_sidecar_validation_rejects_noncanonical_empty_bundles() {
             let commitments = raw_block_with_da_sidecars(Some(DaCommitmentBundle::default()), None);
-            assert_eq!(
-                ValidBlock::validate_da_sidecar_hashes(&commitments),
-                Err(BlockValidationError::NonCanonicalEmptyDaCommitmentBundle)
-            );
+            block_test_check!(eq => ValidBlock::validate_da_sidecar_hashes(&commitments), Err(BlockValidationError::NonCanonicalEmptyDaCommitmentBundle));
 
             let pin_intents = raw_block_with_da_sidecars(None, Some(DaPinIntentBundle::default()));
-            assert_eq!(
-                ValidBlock::validate_da_sidecar_hashes(&pin_intents),
-                Err(BlockValidationError::NonCanonicalEmptyDaPinIntentBundle)
-            );
+            block_test_check!(eq => ValidBlock::validate_da_sidecar_hashes(&pin_intents), Err(BlockValidationError::NonCanonicalEmptyDaPinIntentBundle));
         }
 
         fn settlement_merge_reference_fixture() -> CertifiedMergeLedgerReference {
@@ -16557,8 +16253,7 @@ pub(crate) mod valid {
         #[test]
         fn merge_reference_admission_rejects_partial_and_accepts_full_execution_projection() {
             let settlement = settlement_merge_reference_fixture();
-            ValidBlock::validate_merge_reference_execution_projection(&settlement)
-                .expect("settlement-only reference is admissible at the projection boundary");
+            block_test_result!(ok => ValidBlock::validate_merge_reference_execution_projection(&settlement); "settlement-only reference is admissible at the projection boundary");
 
             let mut partial = settlement.clone();
             partial.entrypoint_count = Some(1);
@@ -16576,22 +16271,13 @@ pub(crate) mod valid {
             full.base_state_hash =
                 Some(HashOf::from_untyped_unchecked(Hash::new(b"execution-base")));
 
-            assert!(matches!(
-                ValidBlock::validate_merge_reference_execution_projection(&partial),
-                Err(BlockValidationError::ExecutionContextInvalid(reason))
-                    if reason == "certified merge reference has a partial execution-batch binding"
-            ));
-            ValidBlock::validate_merge_reference_execution_projection(&full)
-                .expect("complete execution projection is admissible");
+            block_test_check!(bool => matches!( ValidBlock::validate_merge_reference_execution_projection(&partial), Err(BlockValidationError::ExecutionContextInvalid(reason)) if reason == "certified merge reference has a partial execution-batch binding" ));
+            block_test_result!(ok => ValidBlock::validate_merge_reference_execution_projection(&full); "complete execution projection is admissible");
 
             for invalid_count in [0, MAX_MERGE_EXECUTION_ENTRYPOINTS as u64 + 1] {
                 let mut invalid = full.clone();
                 invalid.entrypoint_count = Some(invalid_count);
-                assert!(matches!(
-                    ValidBlock::validate_merge_reference_execution_projection(&invalid),
-                    Err(BlockValidationError::ExecutionContextInvalid(reason))
-                        if reason.contains("entrypoint count")
-                ));
+                block_test_check!(bool => matches!( ValidBlock::validate_merge_reference_execution_projection(&invalid), Err(BlockValidationError::ExecutionContextInvalid(reason)) if reason.contains("entrypoint count") ));
             }
         }
 
@@ -16610,79 +16296,20 @@ pub(crate) mod valid {
             let network_id = state.network_id;
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let parent_hash = HashOf::from_untyped_unchecked(Hash::new(b"equal-vote-merge-parent"));
-            let block = SignedBlock::from(ValidBlock::new_dummy_and_modify_header(
-                leader.private_key(),
-                |header| {
-                    header.set_prev_block_hash(Some(parent_hash));
-                },
-            ));
+            let block = block_test_expr!(value => SignedBlock::from(ValidBlock::new_dummy_and_modify_header( leader.private_key(), |header| { header.set_prev_block_hash(Some(parent_hash)); }, )));
 
-            let mut validators = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
+            let mut validators = block_test_expr!(value => core::iter::repeat_with(|| { crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal) }) .take(4) .map(|key| PeerId::new(key.public_key().clone())) .collect::<Vec<_>>());
             validators.sort();
-            let roster = validators
-                .iter()
-                .cloned()
-                .map(
-                    |validator| iroha_data_model::block::consensus_v2::ValidatorPower {
-                        validator,
-                        power: 1,
-                    },
-                )
-                .collect::<Vec<_>>();
-            let height_context = iroha_data_model::block::consensus_v2::HeightContext {
-                network_id,
-                protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION,
-                height: block.header().height().get(),
-                epoch: 7,
-                epoch_end_height: u64::MAX,
-                next_epoch_snapshot: None,
-                mode: iroha_data_model::block::consensus_v2::ConsensusMode::Npos,
-                parent_commit_qc: None,
-                snapshot_bootstrap: Some(
-                    iroha_data_model::block::consensus_v2::SnapshotBootstrapAnchor {
-                        snapshot_height: 1,
-                        snapshot_block_hash: parent_hash,
-                        snapshot_block_creation_time_ms: 1,
-                        snapshot_state_hash: Hash::new(b"equal-vote-merge-snapshot-state"),
-                    },
-                ),
-                quorum: iroha_data_model::block::consensus_v2::DualQuorum::from_roster(&roster)
-                    .expect("equal-vote fixture has a canonical quorum"),
-                roster,
-                nexus_amx_context_hash: Hash::new(b"equal-vote-merge-nexus-context"),
-                execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-                da_layout: iroha_data_model::block::consensus_v2::DataAvailabilityLayout {
-                    encoding: iroha_data_model::block::consensus_v2::PayloadEncoding::ReedSolomon16,
-                    chunk_size_bytes: 1_024,
-                    data_shards: 1,
-                    parity_shards: 1,
-                    max_payload_size_bytes: 4_096,
-                    max_chunk_count: 8,
-                },
-                leader_seed: [0x42; 32],
-            };
-            height_context
-                .validate()
-                .expect("equal-vote fixture height context is valid");
+            let roster = block_test_expr!(value => validators .iter() .cloned() .map( |validator| iroha_data_model::block::consensus_v2::ValidatorPower { validator, power: 1, }, ) .collect::<Vec<_>>());
+            let height_context = block_test_expr!(value => iroha_data_model::block::consensus_v2::HeightContext { network_id, protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION, height: block.header().height().get(), epoch: 7, epoch_end_height: u64::MAX, next_epoch_snapshot: None, mode: iroha_data_model::block::consensus_v2::ConsensusMode::Npos, parent_commit_qc: None, snapshot_bootstrap: Some( iroha_data_model::block::consensus_v2::SnapshotBootstrapAnchor { snapshot_height: 1, snapshot_block_hash: parent_hash, snapshot_block_creation_time_ms: 1, snapshot_state_hash: Hash::new(b"equal-vote-merge-snapshot-state"), }, ), quorum: block_test_result!(ok => iroha_data_model::block::consensus_v2::DualQuorum::from_roster(&roster); "equal-vote fixture has a canonical quorum"), roster, nexus_amx_context_hash: Hash::new(b"equal-vote-merge-nexus-context"), execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"), da_layout: iroha_data_model::block::consensus_v2::DataAvailabilityLayout { encoding: iroha_data_model::block::consensus_v2::PayloadEncoding::ReedSolomon16, chunk_size_bytes: 1_024, data_shards: 1, parity_shards: 1, max_payload_size_bytes: 4_096, max_chunk_count: 8, }, leader_seed: [0x42; 32], });
+            block_test_result!(ok => height_context .validate(); "equal-vote fixture height context is valid");
 
             let mut signers_bitmap = vec![0_u8; validators.len().div_ceil(8)];
             for signer in signers {
                 signers_bitmap[usize::try_from(*signer).expect("fixture signer fits usize") / 8] |=
                     1_u8 << (*signer % 8);
             }
-            let signer_proofs = signers
-                .iter()
-                .copied()
-                .map(|signer| iroha_data_model::merge::MergeSignerProof {
-                    signer,
-                    proof_of_possession: vec![0xA5; 96],
-                })
-                .collect();
+            let signer_proofs = block_test_expr!(value => signers .iter() .copied() .map(|signer| iroha_data_model::merge::MergeSignerProof { signer, proof_of_possession: vec![0xA5; 96], }) .collect());
             let validator_set_hash = HashOf::new(&validators);
             let reference = CertifiedMergeLedgerReference {
                 version: 1,
@@ -16712,10 +16339,7 @@ pub(crate) mod valid {
                     message_digest: Hash::new(b"equal-vote-merge-qc"),
                 },
             };
-            let profile = ConsensusValidationProfile::SumeragiV2 {
-                block_cadence: Duration::from_millis(1),
-                context: SumeragiV2ValidationContext::from_height_context(&height_context),
-            };
+            let profile = block_test_expr!(value => ConsensusValidationProfile::SumeragiV2 { block_cadence: Duration::from_millis(1), context: SumeragiV2ValidationContext::from_height_context(&height_context), });
             (
                 state,
                 block,
@@ -16727,32 +16351,15 @@ pub(crate) mod valid {
         #[test]
         fn merge_reference_rejects_equal_vote_subquorum() {
             let (state, block, bundle, profile) = equal_vote_merge_reference_fixture(&[1, 2]);
-            let error = ValidBlock::validate_execution_context_merge_reference(
-                &block,
-                state.network_id_ref(),
-                &bundle,
-                &profile,
-            )
-            .expect_err("two signers do not satisfy the three-vote quorum");
+            let error = block_test_result!(err => ValidBlock::validate_execution_context_merge_reference( &block, state.network_id_ref(), &bundle, &profile, ); "two signers do not satisfy the three-vote quorum");
 
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(reason)
-                    if reason.contains("dual quorum")
-                        && reason.contains("insufficient signer count")
-            ));
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(reason) if reason.contains("dual quorum") && reason.contains("insufficient signer count") ));
         }
 
         #[test]
         fn merge_reference_accepts_distinct_merge_epoch_with_equal_vote_quorum() {
             let (state, block, bundle, profile) = equal_vote_merge_reference_fixture(&[0, 1, 3]);
-            ValidBlock::validate_execution_context_merge_reference(
-                &block,
-                state.network_id_ref(),
-                &bundle,
-                &profile,
-            )
-            .expect("an independently contiguous merge epoch with three signers satisfies quorum");
+            block_test_result!(ok => ValidBlock::validate_execution_context_merge_reference( &block, state.network_id_ref(), &bundle, &profile, ); "an independently contiguous merge epoch with three signers satisfies quorum");
         }
 
         struct AutonomousAnchorFixture {
@@ -16770,11 +16377,7 @@ pub(crate) mod valid {
         ) -> AutonomousAnchorFixture {
             let kura = Kura::blank_kura_for_testing();
             let query = LiveQueryStore::start_test();
-            let validator_keys = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
+            let validator_keys = block_test_expr!(value => core::iter::repeat_with(|| { crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal) }) .take(2) .collect::<Vec<_>>());
             let topology = test_topology_with_keys(&validator_keys);
             let mut world = World::new();
             for (index, key) in validator_keys.iter().enumerate() {
@@ -16794,177 +16397,37 @@ pub(crate) mod valid {
             let (_, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             let proposal_height = 2;
             let epoch = 4;
-            let context_id = iroha_data_model::block::consensus_v2::HeightContextId(
-                HashOf::from_untyped_unchecked(Hash::new(b"block-autonomous-anchor-context")),
-            );
-            let profile = ConsensusValidationProfile::SumeragiV2 {
-                block_cadence: Duration::from_millis(1),
-                context: SumeragiV2ValidationContext {
-                    context_id,
-                    height: proposal_height,
-                    epoch,
-                    consensus_mode:
-                        iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-                    view_zero_leader: 0,
-                    snapshot_bootstrap: None,
-                    authenticated_height_context: None,
-                },
-            };
-            let context_mode_tag = format!(
-                "{}::height-context:{}::epoch:{epoch}",
-                iroha_data_model::block::consensus_v2::PERMISSIONED_TAG,
-                hex::encode(context_id.0.as_ref()),
-            );
+            let context_id = block_test_expr!(value => iroha_data_model::block::consensus_v2::HeightContextId( HashOf::from_untyped_unchecked(Hash::new(b"block-autonomous-anchor-context")), ));
+            let profile = block_test_expr!(value => ConsensusValidationProfile::SumeragiV2 { block_cadence: Duration::from_millis(1), context: SumeragiV2ValidationContext { context_id, height: proposal_height, epoch, consensus_mode: iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, view_zero_leader: 0, snapshot_bootstrap: None, authenticated_height_context: None, }, });
+            let context_mode_tag = block_test_expr!(value => format!( "{}::height-context:{}::epoch:{epoch}", iroha_data_model::block::consensus_v2::PERMISSIONED_TAG, hex::encode(context_id.0.as_ref()), ));
             let lane_id = LaneId::SINGLE;
             let dataspace_id = DataSpaceId::UNIVERSAL;
-            let lane_incarnation = lane_incarnation_override.unwrap_or_else(|| {
-                state
-                    .lane_incarnation_at_height(lane_id, proposal_height)
-                    .expect("default lane has an active incarnation")
-            });
+            let lane_incarnation = block_test_expr!(value => lane_incarnation_override.unwrap_or_else(|| { block_test_result!(ok => state .lane_incarnation_at_height(lane_id, proposal_height); "default lane has an active incarnation") }));
             let (authority, signer) = gen_account_in("autonomous-anchor-control-only");
-            let signed = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
-                "autonomous anchor control-only".to_owned(),
-            )])
-            .sign(signer.private_key());
+            let signed = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new( Level::INFO, "autonomous anchor control-only".to_owned(), )]) .sign(signer.private_key()));
             let entrypoint = TransactionEntrypoint::External(signed);
             let entrypoint_hash = Hash::from(entrypoint.hash());
             let mut validator_set = topology.as_ref().to_vec();
             validator_set.sort();
             let validator_count =
                 u32::try_from(validator_set.len()).expect("validator count fits u32");
-            let min_quorum = u32::try_from(
-                crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len()),
-            )
-            .expect("quorum fits u32");
-            let mut descriptor = iroha_data_model::block::consensus::LaneBlockDescriptorV1 {
-                lane_id,
-                dataspace_id,
-                lane_incarnation,
-                proposal_height,
-                previous_lane_block_height: 0,
-                previous_lane_block_descriptor_hash: None,
-                lane_block_height: 1,
-                lane_block_view,
-                subject_hash: Hash::new(b"block-autonomous-anchor-subject"),
-                payload_ownership_hash: Hash::new(b"block-autonomous-anchor-ownership"),
-                rbc_instance_hash: Hash::new(b"block-autonomous-anchor-rbc"),
-                accepted_candidate_indices: vec![0],
-                accepted_transaction_hashes: vec![entrypoint_hash],
-                validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-                validator_set_hash: HashOf::new(&validator_set),
-                validator_set: validator_set.clone(),
-                validator_count,
-                min_quorum,
-                qc_mode_tag: LaneRelayEnvelope::lane_qc_mode_tag_for(
-                    lane_id,
-                    dataspace_id,
-                    &context_mode_tag,
-                ),
-                descriptor_hash: Hash::prehashed([0; Hash::LENGTH]),
-            };
+            let min_quorum = block_test_result!(ok => u32::try_from( crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len()), ); "quorum fits u32");
+            let mut descriptor = block_test_expr!(value => iroha_data_model::block::consensus::LaneBlockDescriptorV1 { lane_id, dataspace_id, lane_incarnation, proposal_height, previous_lane_block_height: 0, previous_lane_block_descriptor_hash: None, lane_block_height: 1, lane_block_view, subject_hash: Hash::new(b"block-autonomous-anchor-subject"), payload_ownership_hash: Hash::new(b"block-autonomous-anchor-ownership"), rbc_instance_hash: Hash::new(b"block-autonomous-anchor-rbc"), accepted_candidate_indices: vec![0], accepted_transaction_hashes: vec![entrypoint_hash], validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1, validator_set_hash: HashOf::new(&validator_set), validator_set: validator_set.clone(), validator_count, min_quorum, qc_mode_tag: LaneRelayEnvelope::lane_qc_mode_tag_for( lane_id, dataspace_id, &context_mode_tag, ), descriptor_hash: Hash::prehashed([0; Hash::LENGTH]), });
             descriptor.descriptor_hash = descriptor.computed_descriptor_hash();
-            let mut proposal = LaneBlockProposalV1 {
-                descriptor,
-                proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
-                payload_block_hint: None,
-            };
+            let mut proposal = block_test_expr!(value => LaneBlockProposalV1 { descriptor, proposal_hash: Hash::prehashed([0; Hash::LENGTH]), payload_block_hint: None, });
             proposal.proposal_hash = proposal.computed_proposal_hash();
-            let producer = crate::lane_consensus::deterministic_lane_author(
-                &validator_set,
-                proposal.descriptor.lane_block_height,
-            )
-            .cloned()
-            .expect("fixture has a deterministic autonomous producer");
-            let producer_key = validator_keys
-                .iter()
-                .find(|key| key.public_key() == producer.public_key())
-                .expect("fixture retains the deterministic autonomous producer key");
-            let routing_plan = crate::queue::RoutingPlan::single(
-                crate::queue::RoutingDecision::new(lane_id, dataspace_id),
-            );
+            let producer = block_test_result!(ok => crate::lane_consensus::deterministic_lane_author( &validator_set, proposal.descriptor.lane_block_height, ) .cloned(); "fixture has a deterministic autonomous producer");
+            let producer_key = block_test_result!(ok => validator_keys .iter() .find(|key| key.public_key() == producer.public_key()); "fixture retains the deterministic autonomous producer key");
+            let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::single( crate::queue::RoutingDecision::new(lane_id, dataspace_id), ));
             let accepted =
                 AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entrypoint.clone()));
             let network_id = state.network_id;
-            let (reservation_owner_hash, proposal_identity_hash) =
-                crate::sumeragi::lane_planner::autonomous_lane_reservation_identity_hashes_for_proposal(
-                    network_id,
-                    context_id,
-                    epoch,
-                    &proposal,
-                    &producer,
-                )
-                .expect("derive canonical autonomous reservation identity");
-            let reservation = crate::queue::LaneQueueReservationKeyV2 {
-                version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-                signed_transaction_hash: accepted.hash(),
-                entrypoint_hash: entrypoint.hash(),
-                queue_plan_admission_binding_hash: Hash::new(
-                    b"block-native-amx-queue-plan-admission-binding",
-                ),
-                routing_plan_digest: routing_plan.digest(),
-                coordinator_leg: routing_plan.coordinator_leg(),
-                lane_id,
-                dataspace_id,
-                lane_incarnation,
-                proposal_height,
-                lane_block_height: 1,
-                lane_block_view,
-                reservation_owner_hash,
-                proposal_identity_hash,
-            };
-            let payload =
-                crate::lane_consensus::LaneExecutablePayloadV1::new_signed_with_reservations(
-                    network_id,
-                    epoch,
-                    proposal,
-                    vec![entrypoint.clone()],
-                    vec![reservation],
-                    vec![routing_plan],
-                    vec![None],
-                    producer,
-                    producer_key.private_key(),
-                )
-                .expect("construct valid autonomous anchor payload");
-            let envelope = if lane_block_view == 0 {
-                crate::lane_consensus::autonomous_lane_payload_envelope(&payload, network_id, epoch)
-                    .expect("encode valid autonomous anchor envelope")
-            } else {
-                let descriptor = &payload.origin_proposal.descriptor;
-                AutonomousLanePayloadEnvelopeV1 {
-                    version: AUTONOMOUS_LANE_PAYLOAD_ENVELOPE_VERSION_V1,
-                    network_id,
-                    epoch,
-                    lane_id: descriptor.lane_id,
-                    dataspace_id: descriptor.dataspace_id,
-                    lane_incarnation: descriptor.lane_incarnation,
-                    proposal_height: descriptor.proposal_height,
-                    lane_block_height: descriptor.lane_block_height,
-                    lane_block_view: descriptor.lane_block_view,
-                    proposal_hash: payload.origin_proposal.proposal_hash,
-                    descriptor_hash: descriptor.descriptor_hash,
-                    payload_hash: payload.payload_hash,
-                    producer: payload.producer.clone(),
-                    canonical_payload: norito::to_bytes(&payload)
-                        .expect("encode negative non-origin-view payload"),
-                }
-            };
-            let bundle = BlockExecutionContextBundle::new(Vec::new())
-                .with_autonomous_lane_payloads(vec![envelope]);
-            let block: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_execution_context(Some(bundle.clone()))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let (reservation_owner_hash, proposal_identity_hash) = block_test_result!(ok => crate::sumeragi::lane_planner::autonomous_lane_reservation_identity_hashes_for_proposal( network_id, context_id, epoch, &proposal, &producer, ); "derive canonical autonomous reservation identity");
+            let reservation = block_test_expr!(value => crate::queue::LaneQueueReservationKeyV2 { version: crate::queue::LaneQueueReservationKeyV2::VERSION, signed_transaction_hash: accepted.hash(), entrypoint_hash: entrypoint.hash(), queue_plan_admission_binding_hash: Hash::new( b"block-native-amx-queue-plan-admission-binding", ), routing_plan_digest: routing_plan.digest(), coordinator_leg: routing_plan.coordinator_leg(), lane_id, dataspace_id, lane_incarnation, proposal_height, lane_block_height: 1, lane_block_view, reservation_owner_hash, proposal_identity_hash, });
+            let payload = block_test_result!(ok => crate::lane_consensus::LaneExecutablePayloadV1::new_signed_with_reservations( network_id, epoch, proposal, vec![entrypoint.clone()], vec![reservation], vec![routing_plan], vec![None], producer, producer_key.private_key(), ); "construct valid autonomous anchor payload");
+            let envelope = block_test_expr!(value => if lane_block_view == 0 { block_test_result!(ok => crate::lane_consensus::autonomous_lane_payload_envelope(&payload, network_id, epoch); "encode valid autonomous anchor envelope") } else { let descriptor = &payload.origin_proposal.descriptor; AutonomousLanePayloadEnvelopeV1 { version: AUTONOMOUS_LANE_PAYLOAD_ENVELOPE_VERSION_V1, network_id, epoch, lane_id: descriptor.lane_id, dataspace_id: descriptor.dataspace_id, lane_incarnation: descriptor.lane_incarnation, proposal_height: descriptor.proposal_height, lane_block_height: descriptor.lane_block_height, lane_block_view: descriptor.lane_block_view, proposal_hash: payload.origin_proposal.proposal_hash, descriptor_hash: descriptor.descriptor_hash, payload_hash: payload.payload_hash, producer: payload.producer.clone(), canonical_payload: block_test_result!(ok => norito::to_bytes(&payload); "encode negative non-origin-view payload"), } });
+            let bundle = block_test_expr!(value => BlockExecutionContextBundle::new(Vec::new()) .with_autonomous_lane_payloads(vec![envelope]));
+            let block: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(bundle.clone())) .sign(leader.private_key()) .unpack(|_| {}) .into());
             AutonomousAnchorFixture {
                 state,
                 topology,
@@ -16994,14 +16457,10 @@ pub(crate) mod valid {
         fn autonomous_anchor_admission_accepts_exact_control_only_payload() {
             let fixture = autonomous_anchor_fixture(None, 0);
             let view = fixture.state.query_view();
-            ValidBlock::validate_execution_context_with_state(
-                &fixture.block,
-                &fixture.topology,
-                &view,
-                fixture.profile.clone(),
-            )
-            .expect("exact control-only autonomous anchor must validate");
+            block_test_result!(ok => ValidBlock::validate_execution_context_with_state( &fixture.block, &fixture.topology, &view, fixture.profile.clone(), ); "exact control-only autonomous anchor must validate");
         }
+
+        include!("block/autonomous_anchor_network_test.rs");
 
         #[test]
         fn autonomous_anchor_admission_uses_lane_slot_author_not_global_leader() {
@@ -17051,103 +16510,42 @@ pub(crate) mod valid {
         #[test]
         fn autonomous_anchor_admission_accepts_exact_durable_slot_retry() {
             let fixture = autonomous_anchor_fixture(None, 0);
-            let epoch = fixture
-                .profile
-                .v2_context()
-                .expect("fixture v2 context")
-                .epoch;
+            let epoch =
+                block_test_result!(ok => fixture .profile .v2_context(); "fixture v2 context")
+                    .epoch;
             let network_id = fixture.state.network_id;
-            let payload = crate::lane_consensus::decode_autonomous_lane_payload_envelope(
-                &fixture.bundle.autonomous_lane_payloads[0],
-                network_id,
-                epoch,
-            )
-            .expect("fixture autonomous payload decodes");
-            fixture
-                .state
-                .kura()
-                .persist_lane_executable_payload(&payload, network_id, epoch)
-                .expect("persist exact autonomous slot before retry");
+            let payload = block_test_result!(ok => crate::lane_consensus::decode_autonomous_lane_payload_envelope( &fixture.bundle.autonomous_lane_payloads[0], network_id, epoch, ); "fixture autonomous payload decodes");
+            block_test_result!(ok => fixture .state .kura() .persist_lane_executable_payload(&payload, network_id, epoch); "persist exact autonomous slot before retry");
 
-            validate_autonomous_anchor_fixture(&fixture, &fixture.block, &fixture.bundle)
-                .expect("an exact retry of the durable autonomous slot must remain admissible");
+            block_test_result!(ok => validate_autonomous_anchor_fixture(&fixture, &fixture.block, &fixture.bundle); "an exact retry of the durable autonomous slot must remain admissible");
         }
 
         #[test]
         fn autonomous_anchor_replay_requires_authenticated_v2_finality() {
             let fixture = autonomous_anchor_fixture(None, 0);
             let view = fixture.state.query_view();
-            let error = ValidBlock::validate_execution_context_autonomous_lane_payloads(
-                &fixture.block,
-                &fixture.topology,
-                &view,
-                &fixture.bundle,
-                ConsensusValidationProfile::Replay,
-            )
-            .expect_err("replay must not infer an autonomous anchor context from mutable state");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("authenticate v2 finality")
-                        || message.contains("authenticated v2 finality")
-            ));
+            let error = block_test_result!(err => ValidBlock::validate_execution_context_autonomous_lane_payloads( &fixture.block, &fixture.topology, &view, &fixture.bundle, ConsensusValidationProfile::Replay, ); "replay must not infer an autonomous anchor context from mutable state");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("authenticate v2 finality") || message.contains("authenticated v2 finality") ));
         }
 
         #[test]
         fn autonomous_anchor_predecessor_accepts_exact_hash_only_snapshot_artifact() {
             let (state, kura, topology, time_source, leader) = lane_payload_context_fixture();
-            let predecessor = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "autonomous-anchor-snapshot-predecessor",
-                1,
-                None,
-            );
-            let predecessor_descriptor_hash = predecessor
-                .execution_context()
-                .and_then(|bundle| bundle.lane_payload_ownerships.first())
-                .and_then(|ownership| ownership.lane_block_descriptor_hash)
-                .expect("snapshot predecessor descriptor hash");
-            let committed = ValidBlock::new_unverified_for_tests(predecessor.clone())
-                .commit_unchecked()
-                .unpack(|_| {});
+            let predecessor = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "autonomous-anchor-snapshot-predecessor", 1, None, ));
+            let predecessor_descriptor_hash = block_test_result!(ok => predecessor .execution_context() .and_then(|bundle| bundle.lane_payload_ownerships.first()) .and_then(|ownership| ownership.lane_block_descriptor_hash); "snapshot predecessor descriptor hash");
+            let committed = block_test_expr!(value => ValidBlock::new_unverified_for_tests(predecessor.clone()) .commit_unchecked() .unpack(|_| {}));
             {
                 let mut state_block = state.block(committed.as_ref().header());
                 let _ = state_block.apply_without_execution(&committed, topology.as_ref().to_vec());
-                state_block
-                    .commit()
-                    .expect("commit snapshot predecessor state");
+                block_test_result!(ok => state_block .commit(); "commit snapshot predecessor state");
             }
-            kura.store_block(Arc::new(predecessor))
-                .expect("store snapshot predecessor block");
-            let successor = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "autonomous-anchor-snapshot-successor",
-                2,
-                Some(predecessor_descriptor_hash),
-            );
-            kura.force_hash_only_block_for_testing(nonzero!(2_usize))
-                .expect("evict snapshot predecessor body");
-            let successor_ownership = successor
-                .execution_context()
-                .and_then(|bundle| bundle.lane_payload_ownerships.first())
-                .expect("snapshot successor ownership");
-            let successor_proposal =
-                native_amx_coordinator_proposal_from_ownership(successor_ownership)
-                    .expect("snapshot successor proposal reconstructs");
+            block_test_result!(ok => kura.store_block(Arc::new(predecessor)); "store snapshot predecessor block");
+            let successor = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "autonomous-anchor-snapshot-successor", 2, Some(predecessor_descriptor_hash), ));
+            block_test_result!(ok => kura.force_hash_only_block_for_testing(nonzero!(2_usize)); "evict snapshot predecessor body");
+            let successor_ownership = block_test_result!(ok => successor .execution_context() .and_then(|bundle| bundle.lane_payload_ownerships.first()); "snapshot successor ownership");
+            let successor_proposal = block_test_result!(ok => native_amx_coordinator_proposal_from_ownership(successor_ownership); "snapshot successor proposal reconstructs");
             let view = state.query_view();
-            assert!(
-                ValidBlock::autonomous_lane_predecessor_is_current_or_snapshot_anchored(
-                    &view,
-                    &successor_proposal,
-                ),
-                "the exact canonical hash-only predecessor must remain admissible"
-            );
+            block_test_check!(bool => ValidBlock::autonomous_lane_predecessor_is_current_or_snapshot_anchored( &view, &successor_proposal, ), "the exact canonical hash-only predecessor must remain admissible");
         }
 
         #[test]
@@ -17156,38 +16554,23 @@ pub(crate) mod valid {
                 let fixture = autonomous_anchor_fixture(None, 0);
                 let mut bundle = fixture.bundle.clone();
                 bundle.autonomous_lane_payloads[0].version = version;
-                let error = validate_autonomous_anchor_fixture(&fixture, &fixture.block, &bundle)
-                    .expect_err("unsupported envelope version must fail closed");
-                assert!(matches!(
-                    error,
-                    BlockValidationError::ExecutionContextInvalid(message)
-                        if message.contains("unsupported autonomous lane artifact version")
-                ));
+                let error = block_test_result!(err => validate_autonomous_anchor_fixture(&fixture, &fixture.block, &bundle); "unsupported envelope version must fail closed");
+                block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("unsupported autonomous lane artifact version") ));
             }
 
             let fixture = autonomous_anchor_fixture(None, 0);
             let mut tampered = fixture.bundle.clone();
             tampered.autonomous_lane_payloads[0].payload_hash =
                 Hash::new(b"tampered autonomous payload identity");
-            let error = validate_autonomous_anchor_fixture(&fixture, &fixture.block, &tampered)
-                .expect_err("tampered envelope identity must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("envelope identity mismatch")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture(&fixture, &fixture.block, &tampered); "tampered envelope identity must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("envelope identity mismatch") ));
 
             let mut duplicated = fixture.bundle.clone();
             duplicated
                 .autonomous_lane_payloads
                 .push(duplicated.autonomous_lane_payloads[0].clone());
-            let error = validate_autonomous_anchor_fixture(&fixture, &fixture.block, &duplicated)
-                .expect_err("duplicate autonomous anchor must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("strict canonical")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture(&fixture, &fixture.block, &duplicated); "duplicate autonomous anchor must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("strict canonical") ));
         }
 
         #[test]
@@ -17196,35 +16579,16 @@ pub(crate) mod valid {
             let mut oversized = fixture.bundle.clone();
             oversized.autonomous_lane_payloads[0].canonical_payload =
                 vec![0; iroha_data_model::merge::MAX_MERGE_EXECUTION_AUTONOMOUS_SOURCE_BYTES + 1];
-            let error = validate_autonomous_anchor_fixture(&fixture, &fixture.block, &oversized)
-                .expect_err("oversized autonomous payload must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("envelope byte limit exceeded")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture(&fixture, &fixture.block, &oversized); "oversized autonomous payload must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("envelope byte limit exceeded") ));
 
             let stale = autonomous_anchor_fixture(Some(Hash::new(b"retired lane incarnation")), 0);
-            let error = validate_autonomous_anchor_fixture(&stale, &stale.block, &stale.bundle)
-                .expect_err("stale lane incarnation must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("active proposal-height lane incarnation")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture(&stale, &stale.block, &stale.bundle); "stale lane incarnation must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("active proposal-height lane incarnation") ));
 
             let non_origin_view = autonomous_anchor_fixture(None, 1);
-            let error = validate_autonomous_anchor_fixture(
-                &non_origin_view,
-                &non_origin_view.block,
-                &non_origin_view.bundle,
-            )
-            .expect_err("non-zero origin lane view must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("global anchor hint is invalid")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture( &non_origin_view, &non_origin_view.block, &non_origin_view.bundle, ); "non-zero origin lane view must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("global anchor hint is invalid") ));
         }
 
         #[test]
@@ -17232,36 +16596,20 @@ pub(crate) mod valid {
             let fixture = autonomous_anchor_fixture(None, 0);
             let envelope = fixture.bundle.autonomous_lane_payloads[0].clone();
             let too_many = vec![envelope.clone(); MAX_MERGE_EXECUTION_ENTRYPOINTS + 1];
-            let error = ValidBlock::validate_autonomous_lane_payload_envelope_budget(&too_many)
-                .expect_err("envelope count beyond the hard bound must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("envelope count")
-            ));
+            let error = block_test_result!(err => ValidBlock::validate_autonomous_lane_payload_envelope_budget(&too_many); "envelope count beyond the hard bound must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("envelope count") ));
 
             let mut aggregate_member = envelope;
             aggregate_member.canonical_payload =
                 vec![0; iroha_data_model::merge::MAX_MERGE_EXECUTION_AUTONOMOUS_SOURCE_BYTES];
             let aggregate_oversized = vec![aggregate_member; 4];
-            let error =
-                ValidBlock::validate_autonomous_lane_payload_envelope_budget(&aggregate_oversized)
-                    .expect_err("aggregate autonomous envelope bytes must be bounded");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("aggregate byte limit")
-            ));
+            let error = block_test_result!(err => ValidBlock::validate_autonomous_lane_payload_envelope_budget(&aggregate_oversized); "aggregate autonomous envelope bytes must be bounded");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("aggregate byte limit") ));
 
             let mut carrier = fixture.block.clone();
             carrier.set_external_entrypoints(vec![fixture.entrypoint.clone()]);
-            let error = validate_autonomous_anchor_fixture(&fixture, &carrier, &fixture.bundle)
-                .expect_err("carrier execution must not repeat an autonomous entrypoint");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(message)
-                    if message.contains("anchors must be control-only")
-            ));
+            let error = block_test_result!(err => validate_autonomous_anchor_fixture(&fixture, &carrier, &fixture.bundle); "carrier execution must not repeat an autonomous entrypoint");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(message) if message.contains("anchors must be control-only") ));
         }
 
         #[test]
@@ -17271,41 +16619,19 @@ pub(crate) mod valid {
             exact_limit
                 .canonical_payload
                 .resize(MAX_MERGE_EXECUTION_BATCH_BYTES, 0);
-            let initial_len = norito::encode_canonical(&exact_limit)
-                .expect("encode exact-limit autonomous envelope")
+            let initial_len = block_test_result!(ok => norito::encode_canonical(&exact_limit); "encode exact-limit autonomous envelope")
                 .len();
-            let envelope_overhead = initial_len
-                .checked_sub(exact_limit.canonical_payload.len())
-                .expect("framed envelope contains its canonical payload");
+            let envelope_overhead = block_test_result!(ok => initial_len .checked_sub(exact_limit.canonical_payload.len()); "framed envelope contains its canonical payload");
             exact_limit.canonical_payload.resize(
-                MAX_MERGE_EXECUTION_BATCH_BYTES
-                    .checked_sub(envelope_overhead)
-                    .expect("autonomous envelope overhead fits the aggregate budget"),
+                block_test_result!(ok => MAX_MERGE_EXECUTION_BATCH_BYTES .checked_sub(envelope_overhead); "autonomous envelope overhead fits the aggregate budget"),
                 0,
             );
-            assert_eq!(
-                norito::encode_canonical(&exact_limit)
-                    .expect("re-encode exact-limit autonomous envelope")
-                    .len(),
-                MAX_MERGE_EXECUTION_BATCH_BYTES
-            );
+            block_test_check!(eq => norito::encode_canonical(&exact_limit) .expect("re-encode exact-limit autonomous envelope") .len(), MAX_MERGE_EXECUTION_BATCH_BYTES);
 
-            let baseline = ValidBlock::validate_autonomous_lane_payload_envelope_budget(
-                core::slice::from_ref(&exact_limit),
-            );
+            let baseline = block_test_expr!(value => ValidBlock::validate_autonomous_lane_payload_envelope_budget( core::slice::from_ref(&exact_limit), ));
             assert_eq!(baseline, Ok(()));
-            let alternate = {
-                let alternate_flags =
-                    norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-                let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-                ValidBlock::validate_autonomous_lane_payload_envelope_budget(core::slice::from_ref(
-                    &exact_limit,
-                ))
-            };
-            assert_eq!(
-                alternate, baseline,
-                "block admission must account exact canonical envelope bytes"
-            );
+            let alternate = block_test_expr!(value => { let alternate_flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN; let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags); ValidBlock::validate_autonomous_lane_payload_envelope_budget(core::slice::from_ref( &exact_limit, )) });
+            block_test_check!(eq => alternate, baseline, "block admission must account exact canonical envelope bytes");
         }
 
         fn state_confidential_features_at_height(
@@ -17313,12 +16639,7 @@ pub(crate) mod valid {
             height: u64,
         ) -> Option<ConfidentialFeatureDigest> {
             let view = state.query_view();
-            let digest = compute_confidential_feature_digest(
-                view.world(),
-                view.zk(),
-                view.sccp_registry(),
-                height,
-            );
+            let digest = block_test_expr!(value => compute_confidential_feature_digest( view.world(), view.zk(), view.sccp_registry(), height, ));
             (!digest.is_empty()).then_some(digest)
         }
 
@@ -17346,62 +16667,15 @@ pub(crate) mod valid {
             ));
             block.replace_header_for_testing(header);
             let block_hash = block.hash();
-            let signatures = signers
-                .iter()
-                .map(|(index, private_key)| {
-                    BlockSignature::new(*index, checked_block_signature(private_key, block_hash))
-                })
-                .collect();
-            block
-                .replace_signatures(signatures)
-                .expect("replace signatures after refreshing confidential test sidecar");
+            let signatures = block_test_expr!(value => signers .iter() .map(|(index, private_key)| { BlockSignature::new(*index, checked_block_signature(private_key, block_hash)) }) .collect());
+            block_test_result!(ok => block .replace_signatures(signatures); "replace signatures after refreshing confidential test sidecar");
             block
         }
 
         fn install_test_lane_manifests_for_keypairs(state: &State, keypairs: &[KeyPair]) {
-            let validators = keypairs
-                .iter()
-                .map(|keypair| AccountId::new(keypair.public_key().clone()))
-                .collect::<Vec<_>>();
-            let validator_bindings = validators
-                .iter()
-                .map(
-                    |validator| crate::governance::manifest::ManifestValidatorBinding {
-                        validator: validator.clone(),
-                        peer_id: PeerId::from(
-                            validator
-                                .try_signatory()
-                                .expect("manifest test validators must be single-signatory")
-                                .clone(),
-                        ),
-                        torii_url: None,
-                    },
-                )
-                .collect::<Vec<_>>();
-            let statuses = state
-                .nexus_snapshot()
-                .lane_catalog
-                .lanes()
-                .iter()
-                .map(|lane| {
-                    let status = crate::governance::manifest::LaneManifestStatus {
-                        lane: lane.id,
-                        alias: lane.alias.clone(),
-                        dataspace: lane.dataspace_id,
-                        visibility: lane.visibility,
-                        storage: lane.storage,
-                        governance: Some("test-governance".to_owned()),
-                        manifest_path: Some(PathBuf::from("/tmp/block-test-lane-manifest.json")),
-                        governance_rules: Some(crate::governance::manifest::GovernanceRules {
-                            validators: validators.clone(),
-                            validator_bindings: validator_bindings.clone(),
-                            ..crate::governance::manifest::GovernanceRules::default()
-                        }),
-                        privacy_commitments: Vec::new(),
-                    };
-                    (lane.id, status)
-                })
-                .collect();
+            let validators = block_test_expr!(value => keypairs .iter() .map(|keypair| AccountId::new(keypair.public_key().clone())) .collect::<Vec<_>>());
+            let validator_bindings = block_test_expr!(value => validators .iter() .map( |validator| crate::governance::manifest::ManifestValidatorBinding { validator: validator.clone(), peer_id: PeerId::from( block_test_result!(ok => validator .try_signatory(); "manifest test validators must be single-signatory") .clone(), ), torii_url: None, }, ) .collect::<Vec<_>>());
+            let statuses = block_test_expr!(value => state .nexus_snapshot() .lane_catalog .lanes() .iter() .map(|lane| { let status = crate::governance::manifest::LaneManifestStatus { lane: lane.id, alias: lane.alias.clone(), dataspace: lane.dataspace_id, visibility: lane.visibility, storage: lane.storage, governance: Some("test-governance".to_owned()), manifest_path: Some(PathBuf::from("/tmp/block-test-lane-manifest.json")), governance_rules: Some(crate::governance::manifest::GovernanceRules { validators: validators.clone(), validator_bindings: validator_bindings.clone(), ..crate::governance::manifest::GovernanceRules::default() }), privacy_commitments: Vec::new(), }; (lane.id, status) }) .collect());
             state.install_lane_manifests(&Arc::new(
                 crate::governance::manifest::LaneManifestRegistry::from_statuses(statuses),
             ));
@@ -17413,11 +16687,7 @@ pub(crate) mod valid {
             lane_id: LaneId,
         ) -> Hash {
             const DOMAIN: &[u8] = b"iroha:nexus:lane-incarnation:static:v1\0";
-            let lane = catalog
-                .lanes()
-                .iter()
-                .find(|lane| lane.id == lane_id)
-                .expect("test lane exists in catalog");
+            let lane = block_test_result!(ok => catalog .lanes() .iter() .find(|lane| lane.id == lane_id); "test lane exists in catalog");
             let catalog_hash =
                 iroha_data_model::nexus::LaneLifecycleParameterV1::catalog_hash(catalog);
             let preimage = (*network_id, catalog_hash, lane.id, lane.clone()).encode();
@@ -17436,35 +16706,9 @@ pub(crate) mod valid {
             let mut peers = world.peers.block();
             let _ = peers.get_mut().push(peer_id);
             peers.commit();
-            let id = ConsensusKeyId::new(
-                ConsensusKeyRole::Validator,
-                Ident::from_str(name).expect("consensus key name parses"),
-            );
-            let pop = match keypair
-                .public_key()
-                .try_algorithm()
-                .expect("fixture public key must be valid")
-            {
-                Algorithm::BlsNormal => Some(
-                    iroha_crypto::bls_normal_pop_prove(keypair.private_key())
-                        .expect("pop for consensus key"),
-                ),
-                Algorithm::BlsSmall => Some(
-                    iroha_crypto::bls_small_pop_prove(keypair.private_key())
-                        .expect("pop for consensus key"),
-                ),
-                _ => None,
-            };
-            let record = ConsensusKeyRecord {
-                id: id.clone(),
-                public_key: keypair.public_key().clone(),
-                pop,
-                activation_height,
-                expiry_height,
-                hsm: None,
-                replaces: None,
-                status,
-            };
+            let id = block_test_expr!(value => ConsensusKeyId::new( ConsensusKeyRole::Validator, Ident::from_str(name).expect("consensus key name parses"), ));
+            let pop = block_test_expr!(value => match block_test_result!(ok => keypair .public_key() .try_algorithm(); "fixture public key must be valid") { Algorithm::BlsNormal => Some( block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(keypair.private_key()); "pop for consensus key"), ), Algorithm::BlsSmall => Some( block_test_result!(ok => iroha_crypto::bls_small_pop_prove(keypair.private_key()); "pop for consensus key"), ), _ => None, });
+            let record = block_test_expr!(value => ConsensusKeyRecord { id: id.clone(), public_key: keypair.public_key().clone(), pop, activation_height, expiry_height, hsm: None, replaces: None, status, });
             world.consensus_keys.insert(id.clone(), record.clone());
             let pk_label = record.public_key.to_string();
             world
@@ -17493,9 +16737,7 @@ pub(crate) mod valid {
             let ed25519_key = checked_seeded_keypair(b"checked-ed25519-key", Algorithm::Ed25519);
 
             assert!(ValidBlock::is_bls_normal_public_key(bls_key.public_key()));
-            assert!(!ValidBlock::is_bls_normal_public_key(
-                ed25519_key.public_key()
-            ));
+            block_test_check!(bool => !ValidBlock::is_bls_normal_public_key( ed25519_key.public_key() ));
         }
 
         #[derive(Clone, Default)]
@@ -17627,81 +16869,7 @@ pub(crate) mod valid {
                 "portal".parse().expect("valid service name");
             let service_version = "2026.1".to_string();
             let bundle_hash = Hash::new(b"bundle:portal:2026.1");
-            let bundle = SoraDeploymentBundleV1 {
-                schema_version: iroha_data_model::soracloud::SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-                container: SoraContainerManifestV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1,
-                    runtime: SoraContainerRuntimeV1::Ivm,
-                    bundle_hash,
-                    bundle_path: "/bundles/portal.ivm".to_string(),
-                    entrypoint: "main".to_string(),
-                    args: Vec::new(),
-                    env: std::collections::BTreeMap::new(),
-                    inrou: None,
-                    required_config_names: Vec::new(),
-                    required_secret_names: Vec::new(),
-                    config_exports: Vec::new(),
-                    capabilities: SoraCapabilityPolicyV1 {
-                        network: SoraNetworkPolicyV1::Isolated,
-                        allow_wallet_signing: false,
-                        allow_state_writes: false,
-                        allow_model_inference: false,
-                        allow_model_training: false,
-                    },
-                    resources: SoraResourceLimitsV1 {
-                        cpu_millis: NonZeroU32::new(500).expect("nonzero cpu"),
-                        memory_bytes: NonZeroU64::new(16 * 1024 * 1024).expect("nonzero memory"),
-                        ephemeral_storage_bytes: NonZeroU64::new(16 * 1024 * 1024)
-                            .expect("nonzero storage"),
-                        max_open_files: NonZeroU32::new(256).expect("nonzero files"),
-                        max_tasks: NonZeroU16::new(16).expect("nonzero tasks"),
-                    },
-                    lifecycle: SoraLifecycleHooksV1 {
-                        start_grace_secs: NonZeroU32::new(5).expect("nonzero start grace"),
-                        stop_grace_secs: NonZeroU32::new(5).expect("nonzero stop grace"),
-                        healthcheck_path: Some("/health".to_string()),
-                    },
-                },
-                service: SoraServiceManifestV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_SERVICE_MANIFEST_VERSION_V1,
-                    service_name: service_name.clone(),
-                    service_version: service_version.clone(),
-                    execution_plane:
-                        iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
-                    container: SoraContainerManifestRefV1 {
-                        manifest_hash: Hash::new(b"container-manifest:portal"),
-                        expected_schema_version:
-                            iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1,
-                    },
-                    replicas: NonZeroU16::new(1).expect("nonzero replicas"),
-                    route: None,
-                    rollout: SoraRolloutPolicyV1 {
-                        canary_percent: 0,
-                        max_unavailable_replicas: 0,
-                        health_window_secs: NonZeroU32::new(30).expect("nonzero health window"),
-                        automatic_rollback_failures: NonZeroU32::new(1).expect("nonzero rollback"),
-                    },
-                    economics: iroha_data_model::soracloud::SoraHttpServiceEconomicsV1::default(),
-                    state_bindings,
-                    lease_volumes: Vec::new(),
-                    handlers: vec![SoraServiceHandlerV1 {
-                        handler_name: "update".parse().expect("valid handler name"),
-                        class: SoraServiceHandlerClassV1::Update,
-                        entrypoint: "apply_update".to_string(),
-                        route_path: Some("/update".to_string()),
-                        certified_response: SoraCertifiedResponsePolicyV1::None,
-                        mailbox: Some(SoraMailboxContractV1 {
-                            queue_name: "updates".parse().expect("valid queue name"),
-                            max_pending_messages: NonZeroU32::new(1_024)
-                                .expect("nonzero pending limit"),
-                            max_message_bytes: NonZeroU64::new(65_536)
-                                .expect("nonzero message limit"),
-                            retention_blocks: NonZeroU32::new(1_440).expect("nonzero retention"),
-                        }),
-                    }],
-                    artifacts: Vec::new(),
-                },
-            };
+            let bundle = block_test_expr!(value => SoraDeploymentBundleV1 { schema_version: iroha_data_model::soracloud::SORA_DEPLOYMENT_BUNDLE_VERSION_V1, container: SoraContainerManifestV1 { schema_version: iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1, runtime: SoraContainerRuntimeV1::Ivm, bundle_hash, bundle_path: "/bundles/portal.ivm".to_string(), entrypoint: "main".to_string(), args: Vec::new(), env: std::collections::BTreeMap::new(), inrou: None, required_config_names: Vec::new(), required_secret_names: Vec::new(), config_exports: Vec::new(), capabilities: SoraCapabilityPolicyV1 { network: SoraNetworkPolicyV1::Isolated, allow_wallet_signing: false, allow_state_writes: false, allow_model_inference: false, allow_model_training: false, }, resources: SoraResourceLimitsV1 { cpu_millis: NonZeroU32::new(500).expect("nonzero cpu"), memory_bytes: NonZeroU64::new(16 * 1024 * 1024).expect("nonzero memory"), ephemeral_storage_bytes: block_test_result!(ok => NonZeroU64::new(16 * 1024 * 1024); "nonzero storage"), max_open_files: NonZeroU32::new(256).expect("nonzero files"), max_tasks: NonZeroU16::new(16).expect("nonzero tasks"), }, lifecycle: SoraLifecycleHooksV1 { start_grace_secs: NonZeroU32::new(5).expect("nonzero start grace"), stop_grace_secs: NonZeroU32::new(5).expect("nonzero stop grace"), healthcheck_path: Some("/health".to_string()), }, }, service: SoraServiceManifestV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_MANIFEST_VERSION_V1, service_name: service_name.clone(), service_version: service_version.clone(), execution_plane: iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService, container: SoraContainerManifestRefV1 { manifest_hash: Hash::new(b"container-manifest:portal"), expected_schema_version: iroha_data_model::soracloud::SORA_CONTAINER_MANIFEST_VERSION_V1, }, replicas: NonZeroU16::new(1).expect("nonzero replicas"), route: None, rollout: SoraRolloutPolicyV1 { canary_percent: 0, max_unavailable_replicas: 0, health_window_secs: NonZeroU32::new(30).expect("nonzero health window"), automatic_rollback_failures: NonZeroU32::new(1).expect("nonzero rollback"), }, economics: iroha_data_model::soracloud::SoraHttpServiceEconomicsV1::default(), state_bindings, lease_volumes: Vec::new(), handlers: vec![SoraServiceHandlerV1 { handler_name: "update".parse().expect("valid handler name"), class: SoraServiceHandlerClassV1::Update, entrypoint: "apply_update".to_string(), route_path: Some("/update".to_string()), certified_response: SoraCertifiedResponsePolicyV1::None, mailbox: Some(SoraMailboxContractV1 { queue_name: "updates".parse().expect("valid queue name"), max_pending_messages: NonZeroU32::new(1_024) .expect("nonzero pending limit"), max_message_bytes: NonZeroU64::new(65_536) .expect("nonzero message limit"), retention_blocks: NonZeroU32::new(1_440).expect("nonzero retention"), }), }], artifacts: Vec::new(), }, });
             world.soracloud_service_revisions_mut_for_testing().insert(
                 (service_name.as_ref().to_owned(), service_version.clone()),
                 bundle.clone(),
@@ -17769,30 +16937,16 @@ pub(crate) mod valid {
 
         #[test]
         fn try_sign_adds_verifiable_signature_and_clears_verified_flag() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
 
             block.mark_signatures_verified();
             assert!(block.signatures_verified_for_tests());
 
-            block
-                .try_sign(&key_pairs[1], &topology)
-                .expect("checked valid-block signing succeeds");
+            block_test_result!(ok => block .try_sign(&key_pairs[1], &topology); "checked valid-block signing succeeds");
 
-            let signature = block
-                .as_ref()
-                .signatures()
-                .find(|signature| signature.index() == 1)
-                .expect("signature for requested validator is present");
-            signature
-                .signature()
-                .verify_hash(key_pairs[1].public_key(), block.as_ref().hash())
-                .expect("checked valid-block signature verifies");
+            let signature = block_test_result!(ok => block .as_ref() .signatures() .find(|signature| signature.index() == 1); "signature for requested validator is present");
+            block_test_result!(ok => signature .signature() .verify_hash(key_pairs[1].public_key(), block.as_ref().hash()); "checked valid-block signature verifies");
             assert!(!block.signatures_verified_for_tests());
         }
 
@@ -17817,9 +16971,7 @@ pub(crate) mod valid {
         }
 
         fn sccp_chain_id() -> ChainId {
-            "00000000-0000-0000-0000-000000000000"
-                .parse()
-                .expect("valid chain id")
+            block_test_result!(ok => "00000000-0000-0000-0000-000000000000" .parse(); "valid chain id")
         }
 
         fn sccp_state_with_account(account_id: &AccountId) -> State {
@@ -17837,15 +16989,8 @@ pub(crate) mod valid {
             keypair: &KeyPair,
             record_count: usize,
         ) -> AcceptedTransaction<'static> {
-            let payload_bytes = iroha_sccp::canonical_sccp_payload_bytes(&sccp_transfer_payload())
-                .expect("valid SCCP block fixture payload encodes");
-            let overlay = core::iter::repeat_with(|| {
-                InstructionBox::from(crate::bridge::test_record_sccp_message(
-                    payload_bytes.clone(),
-                ))
-            })
-            .take(record_count)
-            .collect::<Vec<_>>();
+            let payload_bytes = block_test_result!(ok => iroha_sccp::canonical_sccp_payload_bytes(&sccp_transfer_payload()); "valid SCCP block fixture payload encodes");
+            let overlay = block_test_expr!(value => core::iter::repeat_with(|| { InstructionBox::from(crate::bridge::test_record_sccp_message( payload_bytes.clone(), )) }) .take(record_count) .collect::<Vec<_>>());
             sccp_accepted_transaction_with_overlay(account_id, keypair, overlay)
         }
 
@@ -17854,28 +16999,9 @@ pub(crate) mod valid {
             keypair: &KeyPair,
             overlay: Vec<InstructionBox>,
         ) -> AcceptedTransaction<'static> {
-            let mut bytecode = ivm::ProgramMetadata {
-                version_major: 1,
-                version_minor: 0,
-                mode: ivm::ivm_mode::ZK,
-                vector_length: 0,
-                max_cycles: 1,
-                abi_version: 1,
-            }
-            .encode();
+            let mut bytecode = block_test_expr!(value => ivm::ProgramMetadata { version_major: 1, version_minor: 0, mode: ivm::ivm_mode::ZK, vector_length: 0, max_cycles: 1, abi_version: 1, } .encode());
             bytecode.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-            let tx = TransactionBuilder::new(
-                deterministic_test_network_id(0x04),
-                account_id,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_executable(Executable::IvmProved(IvmProved {
-                bytecode: IvmBytecode::from_compiled(bytecode),
-                overlay: overlay.into(),
-                events_commitment: Hash::new(b"events"),
-                gas_policy_commitment: Hash::new(b"gas"),
-            }))
-            .sign(keypair.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x04), account_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_executable(Executable::IvmProved(IvmProved { bytecode: IvmBytecode::from_compiled(bytecode), overlay: overlay.into(), events_commitment: Hash::new(b"events"), gas_policy_commitment: Hash::new(b"gas"), })) .sign(keypair.private_key()));
             AcceptedTransaction::new_unchecked(Cow::Owned(tx))
         }
 
@@ -17898,20 +17024,8 @@ pub(crate) mod valid {
             block: &mut SignedBlock,
             result: iroha_data_model::transaction::TransactionResultInner,
         ) {
-            let hashes = block
-                .external_transactions()
-                .map(|transaction| transaction.hash_as_entrypoint())
-                .collect::<Vec<_>>();
-            block
-                .set_transaction_results_with_transcripts(
-                    Vec::new(),
-                    &hashes,
-                    vec![result],
-                    std::collections::BTreeMap::new(),
-                    Vec::new(),
-                    AxtPolicySnapshot::default(),
-                )
-                .expect("SCCP test block entrypoint hashes should match");
+            let hashes = block_test_expr!(value => block .external_transactions() .map(|transaction| transaction.hash_as_entrypoint()) .collect::<Vec<_>>());
+            block_test_result!(ok => block .set_transaction_results_with_transcripts( Vec::new(), &hashes, vec![result], std::collections::BTreeMap::new(), Vec::new(), AxtPolicySnapshot::default(), ); "SCCP test block entrypoint hashes should match");
         }
 
         #[test]
@@ -17925,8 +17039,7 @@ pub(crate) mod valid {
             let root = crate::bridge::sccp_commitment_root_from_messages(&messages);
             block.set_sccp_commitment_root(root);
 
-            ValidBlock::validate_sccp_commitment_root(&block)
-                .expect("matching SCCP commitment root should validate");
+            block_test_result!(ok => ValidBlock::validate_sccp_commitment_root(&block); "matching SCCP commitment root should validate");
         }
 
         #[test]
@@ -17937,135 +17050,60 @@ pub(crate) mod valid {
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block)
-                .expect_err("wrong SCCP commitment root should reject");
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    actual: Some(_),
-                    ..
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "wrong SCCP commitment root should reject");
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { actual: Some(_), .. } ));
         }
 
         #[test]
         fn sccp_commitment_root_validation_rejects_resultless_root() {
             let block = signed_sccp_block(Some([0xAA; 32]));
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block)
-                .expect_err("SCCP commitment root without committed results should reject");
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: None,
-                    actual: Some(_),
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "SCCP commitment root without committed results should reject");
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: None, actual: Some(_), } ));
         }
 
         #[test]
         fn sccp_commitment_root_validation_rejects_short_result_vector() {
             let (plain_account, plain_keypair) = gen_account_in("sccp");
-            let plain_tx = TransactionBuilder::new(
-                deterministic_test_network_id(0x04),
-                plain_account,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .sign(plain_keypair.private_key());
+            let plain_tx = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x04), plain_account, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .sign(plain_keypair.private_key()));
             let plain_hash = plain_tx.hash_as_entrypoint();
             let sccp_entrypoint = sccp_accepted_transaction().entrypoint().clone();
             let accepted_plain = AcceptedTransaction::new_unchecked(Cow::Owned(plain_tx.clone()));
             let leader = crate::block::checked_keypair();
-            let mut block: SignedBlock = BlockBuilder::new(vec![accepted_plain])
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
-            block
-                .set_transaction_results(
-                    Vec::new(),
-                    &[plain_hash],
-                    vec![Ok(
-                        iroha_data_model::transaction::DataTriggerSequence::default(),
-                    )],
-                )
-                .expect("single plain transaction result should attach");
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(vec![accepted_plain]) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}) .into());
+            block_test_result!(ok => block .set_transaction_results( Vec::new(), &[plain_hash], vec![Ok( iroha_data_model::transaction::DataTriggerSequence::default(), )], ); "single plain transaction result should attach");
             block.set_external_entrypoints(vec![
                 iroha_data_model::transaction::TransactionEntrypoint::External(plain_tx),
                 sccp_entrypoint,
             ]);
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block).expect_err(
-                "SCCP validation must reject external SCCP entrypoints without committed results",
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpTransactionResultCountMismatch {
-                    external_entrypoints: 2,
-                    results: 1,
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "SCCP validation must reject external SCCP entrypoints without committed results",);
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpTransactionResultCountMismatch { external_entrypoints: 2, results: 1, } ));
         }
 
         #[test]
         fn sccp_commitment_root_validation_rejects_invalid_successful_record_payload() {
             let (account_id, keypair) = gen_account_in("sccp");
-            let accepted = sccp_accepted_transaction_with_overlay(
-                account_id,
-                &keypair,
-                vec![InstructionBox::from(
-                    crate::bridge::test_record_sccp_message(
-                        b"not a canonical SCCP payload".to_vec(),
-                    ),
-                )],
-            );
+            let accepted = block_test_expr!(value => sccp_accepted_transaction_with_overlay( account_id, &keypair, vec![InstructionBox::from( crate::bridge::test_record_sccp_message( b"not a canonical SCCP payload".to_vec(), ), )], ));
             let leader = crate::block::checked_keypair();
-            let mut block: SignedBlock = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}) .into());
             set_single_sccp_transaction_result(
                 &mut block,
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block).expect_err(
-                "successful invalid SCCP record payload must not be hidden by an empty root",
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpInvalidOutboundRecord {
-                    tx_index: 0,
-                    instruction_index: 0,
-                    reason
-                } if reason.contains("payload is invalid")
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "successful invalid SCCP record payload must not be hidden by an empty root",);
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpInvalidOutboundRecord { tx_index: 0, instruction_index: 0, reason } if reason.contains("payload is invalid") ));
         }
 
         #[test]
         fn sccp_commitment_root_validation_rejects_root_without_messages() {
             let leader = crate::block::checked_keypair();
-            let mut block: SignedBlock =
-                BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new())
-                    .chain(0, None)
-                    .with_sccp_commitment_root(Some([0xBB; 32]))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
-            block
-                .set_transaction_results(Vec::new(), &[], Vec::new())
-                .expect("empty block result fixture should be valid");
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new()) .chain(0, None) .with_sccp_commitment_root(Some([0xBB; 32])) .sign(leader.private_key()) .unpack(|_| {}) .into());
+            block_test_result!(ok => block .set_transaction_results(Vec::new(), &[], Vec::new()); "empty block result fixture should be valid");
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block)
-                .expect_err("root without SCCP messages should reject");
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: None,
-                    actual: Some(_),
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "root without SCCP messages should reject");
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: None, actual: Some(_), } ));
         }
 
         #[test]
@@ -18076,59 +17114,28 @@ pub(crate) mod valid {
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block)
-                .expect_err("successful SCCP result must be signed with the matching root");
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: Some(_),
-                    actual: None,
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "successful SCCP result must be signed with the matching root");
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: Some(_), actual: None, } ));
         }
 
         #[test]
         fn sccp_commitment_root_change_invalidates_block_signature() {
             let leader = crate::block::checked_keypair();
-            let mut block: SignedBlock = BlockBuilder::new(vec![sccp_accepted_transaction()])
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(vec![sccp_accepted_transaction()]) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}) .into());
             let signed_hash = block.hash();
-            block
-                .signatures()
-                .next()
-                .expect("signed SCCP test block should have a leader signature")
-                .signature()
-                .verify_hash(leader.public_key(), signed_hash)
-                .expect("leader signature should verify before SCCP root change");
+            block_test_result!(ok => block .signatures() .next() .expect("signed SCCP test block should have a leader signature") .signature() .verify_hash(leader.public_key(), signed_hash); "leader signature should verify before SCCP root change");
 
             set_single_sccp_transaction_result(
                 &mut block,
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
             let messages = crate::bridge::collect_sccp_messages_from_signed_block(&block);
-            let root = crate::bridge::sccp_commitment_root_from_messages(&messages)
-                .expect("successful SCCP result should have a commitment root");
+            let root = block_test_result!(ok => crate::bridge::sccp_commitment_root_from_messages(&messages); "successful SCCP result should have a commitment root");
             block.set_sccp_commitment_root(Some(root));
 
             assert!(block.header().sccp_commitment_root().is_some());
-            assert_ne!(
-                signed_hash,
-                block.hash(),
-                "SCCP root changes must change the signed block hash"
-            );
-            assert!(
-                block
-                    .signatures()
-                    .next()
-                    .expect("signed SCCP test block should retain its leader signature")
-                    .signature()
-                    .verify_hash(leader.public_key(), block.hash())
-                    .is_err(),
-                "leader signature must not verify after the SCCP root changes"
-            );
+            block_test_check!(ne => signed_hash, block.hash(), "SCCP root changes must change the signed block hash");
+            block_test_check!(bool => block .signatures() .next() .expect("signed SCCP test block should retain its leader signature") .signature() .verify_hash(leader.public_key(), block.hash()) .is_err(), "leader signature must not verify after the SCCP root changes");
         }
 
         #[test]
@@ -18145,52 +17152,26 @@ pub(crate) mod valid {
                 ),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block)
-                .expect_err("failed SCCP result must not keep a signed commitment root");
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: None,
-                    actual: Some(_),
-                }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "failed SCCP result must not keep a signed commitment root");
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: None, actual: Some(_), } ));
         }
 
         #[test]
         fn sccp_commitment_root_validation_rejects_deduped_root_for_successful_duplicates() {
             let (account_id, keypair) = gen_account_in("sccp");
             let accepted = sccp_accepted_transaction_with_record_count(account_id, &keypair, 2);
-            let candidate_messages =
-                crate::bridge::collect_sccp_messages_from_accepted_transactions(
-                    &[accepted.clone()],
-                );
-            assert_eq!(
-                candidate_messages.len(),
-                1,
-                "proposal SCCP collection deduplicates outbound replay keys"
-            );
-            let deduplicated_root =
-                crate::bridge::sccp_commitment_root_from_messages(&candidate_messages)
-                    .expect("deduplicated candidate root");
+            let candidate_messages = block_test_expr!(value => crate::bridge::collect_sccp_messages_from_accepted_transactions( &[accepted.clone()], ));
+            block_test_check!(eq => candidate_messages.len(), 1, "proposal SCCP collection deduplicates outbound replay keys");
+            let deduplicated_root = block_test_result!(ok => crate::bridge::sccp_commitment_root_from_messages(&candidate_messages); "deduplicated candidate root");
             let leader = crate::block::checked_keypair();
-            let mut block: SignedBlock = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .with_sccp_commitment_root(Some(deduplicated_root))
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .with_sccp_commitment_root(Some(deduplicated_root)) .sign(leader.private_key()) .unpack(|_| {}) .into());
             set_single_sccp_transaction_result(
                 &mut block,
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block).expect_err(
-                "successful duplicate SCCP records must not validate with a deduplicated root",
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpDuplicateOutboundMessage { .. }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "successful duplicate SCCP records must not validate with a deduplicated root",);
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpDuplicateOutboundMessage { .. } ));
         }
 
         #[test]
@@ -18200,29 +17181,15 @@ pub(crate) mod valid {
             let leader = crate::block::checked_keypair();
             let duplicate_commitment =
                 crate::bridge::test_sccp_hub_commitment(&sccp_transfer_payload());
-            let duplicate_inclusive_root = iroha_sccp::commitment_merkle_root(&[
-                duplicate_commitment.clone(),
-                duplicate_commitment,
-            ])
-            .expect("duplicate-inclusive candidate root");
-            let mut block: SignedBlock = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .with_sccp_commitment_root(Some(duplicate_inclusive_root))
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let duplicate_inclusive_root = block_test_result!(ok => iroha_sccp::commitment_merkle_root(&[ duplicate_commitment.clone(), duplicate_commitment, ]); "duplicate-inclusive candidate root");
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .with_sccp_commitment_root(Some(duplicate_inclusive_root)) .sign(leader.private_key()) .unpack(|_| {}) .into());
             set_single_sccp_transaction_result(
                 &mut block,
                 Ok(iroha_data_model::transaction::DataTriggerSequence::default()),
             );
 
-            let err = ValidBlock::validate_sccp_commitment_root(&block).expect_err(
-                "successful duplicate SCCP records must not validate with a duplicate-inclusive root",
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpDuplicateOutboundMessage { .. }
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_sccp_commitment_root(&block); "successful duplicate SCCP records must not validate with a duplicate-inclusive root",);
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpDuplicateOutboundMessage { .. } ));
         }
 
         #[test]
@@ -18230,57 +17197,21 @@ pub(crate) mod valid {
             let (account_id, keypair) = gen_account_in("sccp");
             let state = sccp_state_with_account(&account_id);
             let accepted = sccp_accepted_transaction_with_record_count(account_id, &keypair, 1);
-            let candidate_messages =
-                crate::bridge::collect_sccp_messages_from_accepted_transactions(
-                    &[accepted.clone()],
-                );
-            let candidate_root =
-                crate::bridge::sccp_commitment_root_from_messages(&candidate_messages)
-                    .expect("candidate SCCP root");
+            let candidate_messages = block_test_expr!(value => crate::bridge::collect_sccp_messages_from_accepted_transactions( &[accepted.clone()], ));
+            let candidate_root = block_test_result!(ok => crate::bridge::sccp_commitment_root_from_messages(&candidate_messages); "candidate SCCP root");
             let key = crate::bridge::test_sccp_outbound_message_key(&sccp_transfer_payload());
             let leader = crate::block::checked_keypair();
-            let new_block = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .with_sccp_commitment_root(Some(candidate_root))
-                .sign(leader.private_key())
-                .unpack(|_| {});
-            assert_eq!(
-                new_block.header().sccp_commitment_root(),
-                Some(candidate_root)
-            );
+            let new_block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .with_sccp_commitment_root(Some(candidate_root)) .sign(leader.private_key()) .unpack(|_| {}));
+            block_test_check!(eq => new_block.header().sccp_commitment_root(), Some(candidate_root));
 
             let mut state_block = state.block(new_block.header());
             let mut signed_block: SignedBlock = new_block.into();
-            let err = ValidBlock::validate_and_record_transactions(
-                &mut signed_block,
-                &mut state_block,
-                None,
-                false,
-            )
-            .expect_err("failed SCCP record must reject the signed root instead of rewriting it");
+            let err = block_test_result!(err => ValidBlock::validate_and_record_transactions( &mut signed_block, &mut state_block, None, false, ); "failed SCCP record must reject the signed root instead of rewriting it");
 
-            assert!(
-                signed_block.error(0).is_some(),
-                "invalid SCCP proved record should reject the transaction"
-            );
-            assert_eq!(
-                signed_block.header().sccp_commitment_root(),
-                Some(candidate_root)
-            );
-            assert!(
-                state_block
-                    .world
-                    .sccp_outbound_pending_messages
-                    .get(&key)
-                    .is_none()
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: None,
-                    actual: Some(_),
-                }
-            ));
+            block_test_check!(bool => signed_block.error(0).is_some(), "invalid SCCP proved record should reject the transaction");
+            block_test_check!(eq => signed_block.header().sccp_commitment_root(), Some(candidate_root));
+            block_test_check!(bool => state_block .world .sccp_outbound_pending_messages .get(&key) .is_none());
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: None, actual: Some(_), } ));
         }
 
         #[test]
@@ -18288,39 +17219,18 @@ pub(crate) mod valid {
             let (account_id, keypair) = gen_account_in("sccp");
             let state = sccp_state_with_account(&account_id);
             let accepted = sccp_accepted_transaction_with_record_count(account_id, &keypair, 1);
-            let candidate_messages =
-                crate::bridge::collect_sccp_messages_from_accepted_transactions(
-                    &[accepted.clone()],
-                );
-            assert!(
-                crate::bridge::sccp_commitment_root_from_messages(&candidate_messages).is_some(),
-                "the pre-execution candidate includes the SCCP record"
-            );
+            let candidate_messages = block_test_expr!(value => crate::bridge::collect_sccp_messages_from_accepted_transactions( &[accepted.clone()], ));
+            block_test_check!(bool => crate::bridge::sccp_commitment_root_from_messages(&candidate_messages).is_some(), "the pre-execution candidate includes the SCCP record");
             let key = crate::bridge::test_sccp_outbound_message_key(&sccp_transfer_payload());
             let leader = crate::block::checked_keypair();
-            let new_block = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}));
             let mut state_block = state.block(new_block.header());
             let signed_block: SignedBlock = new_block.into();
 
-            let root =
-                ValidBlock::sccp_commitment_root_after_execution(signed_block, &mut state_block)
-                    .expect("failed SCCP record should still derive a post-execution root");
+            let root = block_test_result!(ok => ValidBlock::sccp_commitment_root_after_execution(signed_block, &mut state_block); "failed SCCP record should still derive a post-execution root");
 
-            assert_eq!(
-                root, None,
-                "rejected SCCP records must be omitted from the signed root"
-            );
-            assert!(
-                state_block
-                    .world
-                    .sccp_outbound_pending_messages
-                    .get(&key)
-                    .is_none(),
-                "rejected SCCP records must not persist outbound messages"
-            );
+            block_test_check!(eq => root, None, "rejected SCCP records must be omitted from the signed root");
+            block_test_check!(bool => state_block .world .sccp_outbound_pending_messages .get(&key) .is_none(), "rejected SCCP records must not persist outbound messages");
         }
 
         #[test]
@@ -18328,60 +17238,21 @@ pub(crate) mod valid {
             let (account_id, keypair) = gen_account_in("sccp");
             let state = sccp_state_with_account(&account_id);
             let accepted = sccp_accepted_transaction_with_record_count(account_id, &keypair, 2);
-            let candidate_messages =
-                crate::bridge::collect_sccp_messages_from_accepted_transactions(
-                    &[accepted.clone()],
-                );
-            assert_eq!(
-                candidate_messages.len(),
-                1,
-                "pre-execution SCCP root collection deduplicates outbound keys"
-            );
-            let candidate_root =
-                crate::bridge::sccp_commitment_root_from_messages(&candidate_messages)
-                    .expect("candidate SCCP root");
+            let candidate_messages = block_test_expr!(value => crate::bridge::collect_sccp_messages_from_accepted_transactions( &[accepted.clone()], ));
+            block_test_check!(eq => candidate_messages.len(), 1, "pre-execution SCCP root collection deduplicates outbound keys");
+            let candidate_root = block_test_result!(ok => crate::bridge::sccp_commitment_root_from_messages(&candidate_messages); "candidate SCCP root");
             let key = crate::bridge::test_sccp_outbound_message_key(&sccp_transfer_payload());
             let leader = crate::block::checked_keypair();
-            let new_block = BlockBuilder::new(vec![accepted])
-                .chain(0, None)
-                .with_sccp_commitment_root(Some(candidate_root))
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, None) .with_sccp_commitment_root(Some(candidate_root)) .sign(leader.private_key()) .unpack(|_| {}));
 
             let mut state_block = state.block(new_block.header());
             let mut signed_block: SignedBlock = new_block.into();
-            let err = ValidBlock::validate_and_record_transactions(
-                &mut signed_block,
-                &mut state_block,
-                None,
-                false,
-            )
-            .expect_err(
-                "duplicate SCCP overlay records must reject the transaction and signed root",
-            );
+            let err = block_test_result!(err => ValidBlock::validate_and_record_transactions( &mut signed_block, &mut state_block, None, false, ); "duplicate SCCP overlay records must reject the transaction and signed root",);
 
-            assert!(
-                signed_block.error(0).is_some(),
-                "duplicate SCCP proved records should reject the transaction"
-            );
-            assert_eq!(
-                signed_block.header().sccp_commitment_root(),
-                Some(candidate_root)
-            );
-            assert!(
-                state_block
-                    .world
-                    .sccp_outbound_pending_messages
-                    .get(&key)
-                    .is_none()
-            );
-            assert!(matches!(
-                err,
-                BlockValidationError::SccpCommitmentRootMismatch {
-                    expected: None,
-                    actual: Some(_),
-                }
-            ));
+            block_test_check!(bool => signed_block.error(0).is_some(), "duplicate SCCP proved records should reject the transaction");
+            block_test_check!(eq => signed_block.header().sccp_commitment_root(), Some(candidate_root));
+            block_test_check!(bool => state_block .world .sccp_outbound_pending_messages .get(&key) .is_none());
+            block_test_check!(bool => matches!( err, BlockValidationError::SccpCommitmentRootMismatch { expected: None, actual: Some(_), } ));
         }
 
         #[test]
@@ -18395,10 +17266,7 @@ pub(crate) mod valid {
             state.set_soracloud_runtime(Some(Arc::new(runtime.clone())));
             let leader = crate::block::checked_keypair();
 
-            let block = BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new())
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let block = block_test_expr!(value => BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new()) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}));
             let mut state_block = state.block(block.header);
             let _valid = block.validate_and_record_transactions(&mut state_block);
             state_block.commit().expect("commit first mailbox block");
@@ -18406,16 +17274,8 @@ pub(crate) mod valid {
             {
                 let view = state.view();
                 let world = view.world();
-                let runtime_state = world
-                    .soracloud_service_runtime()
-                    .get(&service_name)
-                    .expect("runtime state after execution");
-                let receipt = world
-                    .soracloud_runtime_receipts()
-                    .iter()
-                    .next()
-                    .map(|(_receipt_id, receipt)| receipt.clone())
-                    .expect("runtime receipt recorded");
+                let runtime_state = block_test_result!(ok => world .soracloud_service_runtime() .get(&service_name); "runtime state after execution");
+                let receipt = block_test_result!(ok => world .soracloud_runtime_receipts() .iter() .next() .map(|(_receipt_id, receipt)| receipt.clone()); "runtime receipt recorded");
 
                 assert_eq!(runtime.ordered_mailbox_call_count(), 1);
                 assert_eq!(runtime_state.pending_mailbox_message_count, 0);
@@ -18426,10 +17286,7 @@ pub(crate) mod valid {
             let follow_up_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
             let mut follow_up_state_block = state.block(follow_up_header);
             let follow_up_transaction = follow_up_state_block.transaction();
-            assert!(
-                collect_ready_soracloud_mailbox_messages(&follow_up_transaction).is_empty(),
-                "mailbox receipts must suppress re-delivery on later blocks"
-            );
+            block_test_check!(bool => collect_ready_soracloud_mailbox_messages(&follow_up_transaction).is_empty(), "mailbox receipts must suppress re-delivery on later blocks");
 
             let view = state.view();
             let world = view.world();
@@ -18445,96 +17302,26 @@ pub(crate) mod valid {
             let state_key = "/state/private/patient-1".to_string();
             let payload = b"portal-runtime-state-payload".to_vec();
             let payload_commitment = Hash::new(&payload);
-            let (service_name, message_id) = seed_soracloud_mailbox_fixture(
-                &mut world,
-                vec![SoraStateBindingV1 {
-                    schema_version: SORA_STATE_BINDING_VERSION_V1,
-                    binding_name: binding_name.clone(),
-                    scope: iroha_data_model::soracloud::SoraStateScopeV1::ServiceState,
-                    mutability: SoraStateMutabilityV1::ReadWrite,
-                    encryption: SoraStateEncryptionV1::Plaintext,
-                    key_prefix: "/state/private".to_string(),
-                    max_item_bytes: NonZeroU64::new(512).expect("nonzero item bytes"),
-                    max_total_bytes: NonZeroU64::new(2_048).expect("nonzero total bytes"),
-                }],
-            );
+            let (service_name, message_id) = block_test_expr!(value => seed_soracloud_mailbox_fixture( &mut world, vec![SoraStateBindingV1 { schema_version: SORA_STATE_BINDING_VERSION_V1, binding_name: binding_name.clone(), scope: iroha_data_model::soracloud::SoraStateScopeV1::ServiceState, mutability: SoraStateMutabilityV1::ReadWrite, encryption: SoraStateEncryptionV1::Plaintext, key_prefix: "/state/private".to_string(), max_item_bytes: NonZeroU64::new(512).expect("nonzero item bytes"), max_total_bytes: NonZeroU64::new(2_048).expect("nonzero total bytes"), }], ));
             let kura = Kura::blank_kura_for_testing();
             let query_handle = LiveQueryStore::start_test();
             let state = State::new_for_testing(world, kura, query_handle);
-            let runtime = CountingSoracloudRuntime::with_state_mutations(vec![
-                SoracloudDeterministicStateMutation {
-                    binding_name: binding_name.to_string(),
-                    state_key: state_key.clone(),
-                    operation: SoraStateMutationOperationV1::Upsert,
-                    encryption: SoraStateEncryptionV1::Plaintext,
-                    payload_bytes: Some(u64::try_from(payload.len()).expect("payload length")),
-                    payload: Some(payload),
-                    payload_commitment: Some(payload_commitment),
-                },
-            ]);
+            let runtime = block_test_expr!(value => CountingSoracloudRuntime::with_state_mutations(vec![ SoracloudDeterministicStateMutation { binding_name: binding_name.to_string(), state_key: state_key.clone(), operation: SoraStateMutationOperationV1::Upsert, encryption: SoraStateEncryptionV1::Plaintext, payload_bytes: Some(u64::try_from(payload.len()).expect("payload length")), payload: Some(payload), payload_commitment: Some(payload_commitment), }, ]));
             state.set_soracloud_runtime(Some(Arc::new(runtime.clone())));
             let leader = crate::block::checked_keypair();
 
-            let block = BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new())
-                .chain(0, None)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let block = block_test_expr!(value => BlockBuilder::new(Vec::<AcceptedTransaction<'static>>::new()) .chain(0, None) .sign(leader.private_key()) .unpack(|_| {}));
             let mut state_block = state.block(block.header);
             let _valid = block.validate_and_record_transactions(&mut state_block);
             state_block.commit().expect("commit mailbox state block");
 
-            let receipt = {
-                let view = state.view();
-                let world = view.world();
-                let runtime_state = world
-                    .soracloud_service_runtime()
-                    .get(&service_name)
-                    .expect("runtime state after state mutation execution");
-                let receipt = world
-                    .soracloud_runtime_receipts()
-                    .iter()
-                    .next()
-                    .map(|(_receipt_id, receipt)| receipt.clone())
-                    .expect("runtime receipt recorded");
-                let entry = world
-                    .soracloud_service_state_entries()
-                    .get(&(
-                        service_name.as_ref().to_owned(),
-                        binding_name.as_ref().to_owned(),
-                        state_key.clone(),
-                    ))
-                    .expect("mailbox-driven service state entry");
-
-                assert_eq!(runtime.ordered_mailbox_call_count(), 1);
-                assert_eq!(runtime_state.pending_mailbox_message_count, 0);
-                assert_eq!(runtime_state.last_receipt_id, Some(receipt.receipt_id));
-                assert_eq!(receipt.mailbox_message_id, Some(message_id));
-                assert_eq!(entry.encryption, SoraStateEncryptionV1::Plaintext);
-                assert_eq!(entry.payload_bytes.get(), 28);
-                assert_eq!(entry.payload_commitment, payload_commitment);
-                assert_eq!(entry.governance_tx_hash, receipt.receipt_id);
-                assert_eq!(entry.last_update_sequence, receipt.emitted_sequence);
-                assert_eq!(
-                    entry.source_action,
-                    SoraServiceLifecycleActionV1::StateMutation
-                );
-                receipt
-            };
+            let receipt = block_test_expr!(value => { let view = state.view(); let world = view.world(); let runtime_state = block_test_result!(ok => world .soracloud_service_runtime() .get(&service_name); "runtime state after state mutation execution"); let receipt = block_test_result!(ok => world .soracloud_runtime_receipts() .iter() .next() .map(|(_receipt_id, receipt)| receipt.clone()); "runtime receipt recorded"); let entry = block_test_result!(ok => world .soracloud_service_state_entries() .get(&( service_name.as_ref().to_owned(), binding_name.as_ref().to_owned(), state_key.clone(), )); "mailbox-driven service state entry"); assert_eq!(runtime.ordered_mailbox_call_count(), 1); assert_eq!(runtime_state.pending_mailbox_message_count, 0); assert_eq!(runtime_state.last_receipt_id, Some(receipt.receipt_id)); assert_eq!(receipt.mailbox_message_id, Some(message_id)); assert_eq!(entry.encryption, SoraStateEncryptionV1::Plaintext); assert_eq!(entry.payload_bytes.get(), 28); assert_eq!(entry.payload_commitment, payload_commitment); assert_eq!(entry.governance_tx_hash, receipt.receipt_id); assert_eq!(entry.last_update_sequence, receipt.emitted_sequence); block_test_check!(eq => entry.source_action, SoraServiceLifecycleActionV1::StateMutation); receipt });
 
             let follow_up_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
             let mut follow_up_state_block = state.block(follow_up_header);
             let follow_up_transaction = follow_up_state_block.transaction();
-            assert_eq!(
-                crate::smartcontracts::isi::soracloud::next_soracloud_audit_sequence(
-                    &follow_up_transaction
-                ),
-                receipt.emitted_sequence.saturating_add(1),
-                "runtime receipts must advance the shared Soracloud execution sequence"
-            );
-            assert!(
-                collect_ready_soracloud_mailbox_messages(&follow_up_transaction).is_empty(),
-                "mailbox receipts must suppress re-delivery after state mutation write-back"
-            );
+            block_test_check!(eq => crate::smartcontracts::isi::soracloud::next_soracloud_audit_sequence( &follow_up_transaction ), receipt.emitted_sequence.saturating_add(1), "runtime receipts must advance the shared Soracloud execution sequence");
+            block_test_check!(bool => collect_ready_soracloud_mailbox_messages(&follow_up_transaction).is_empty(), "mailbox receipts must suppress re-delivery after state mutation write-back");
         }
 
         fn commit_block_at_height(
@@ -18546,12 +17333,7 @@ pub(crate) mod valid {
             prev_hash: Option<HashOf<BlockHeader>>,
             creation_time_ms: u64,
         ) -> HashOf<BlockHeader> {
-            let valid = ValidBlock::new_dummy_and_modify_header(leader_private, |header| {
-                header
-                    .set_height(NonZeroU64::new(height).expect("non-zero height in commit helper"));
-                header.set_prev_block_hash(prev_hash);
-                header.creation_time_ms = creation_time_ms;
-            });
+            let valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(leader_private, |header| { header .set_height(NonZeroU64::new(height).expect("non-zero height in commit helper")); header.set_prev_block_hash(prev_hash); header.creation_time_ms = creation_time_ms; }));
             let committed = valid.commit_unchecked().unpack(|_| {});
             {
                 let mut state_block = state.block(committed.as_ref().header());
@@ -18559,8 +17341,7 @@ pub(crate) mod valid {
                     state_block.apply_without_execution(&committed, topology.as_ref().to_owned());
                 state_block.commit().unwrap();
             }
-            kura.store_block(committed.clone())
-                .expect("store committed block");
+            block_test_result!(ok => kura.store_block(committed.clone()); "store committed block");
             committed.as_ref().hash()
         }
 
@@ -18590,86 +17371,25 @@ pub(crate) mod valid {
                 );
                 time_handle.advance(Duration::from_millis(1));
             }
-            let accepted = transactions
-                .iter()
-                .cloned()
-                .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx)))
-                .collect::<Vec<_>>();
-            let ownerships = lanes
-                .iter()
-                .zip(&transactions)
-                .enumerate()
-                .map(|(index, (&(lane_id, dataspace_id), transaction))| {
-                    sample_lane_payload_ownership_for_context_at_slot(
-                        1,
-                        0,
-                        lane_id,
-                        dataspace_id,
-                        state
-                            .lane_incarnation_at_height(lane_id, 1)
-                            .expect("predecessor lane incarnation at genesis height"),
-                        1,
-                        0,
-                        vec![u64::try_from(index).expect("predecessor index fits u64")],
-                        vec![Hash::from(transaction.hash_as_entrypoint())],
-                        topology.as_ref(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let proposals = ownerships
-                .iter()
-                .map(|ownership| {
-                    native_amx_coordinator_proposal_from_ownership(ownership)
-                        .expect("applied predecessor proposal reconstructs")
-                })
-                .collect::<Vec<_>>();
-            let external = transactions
-                .iter()
-                .zip(lanes)
-                .map(|(transaction, &(lane_id, dataspace_id))| {
-                    ExternalExecutionContext::new(
-                        transaction.hash_as_entrypoint(),
-                        lane_id,
-                        dataspace_id,
-                    )
-                })
-                .collect();
+            let accepted = block_test_expr!(value => transactions .iter() .cloned() .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx))) .collect::<Vec<_>>());
+            let ownerships = block_test_expr!(value => lanes .iter() .zip(&transactions) .enumerate() .map(|(index, (&(lane_id, dataspace_id), transaction))| { sample_lane_payload_ownership_for_context_at_slot( 1, 0, lane_id, dataspace_id, block_test_result!(ok => state .lane_incarnation_at_height(lane_id, 1); "predecessor lane incarnation at genesis height"), 1, 0, vec![u64::try_from(index).expect("predecessor index fits u64")], vec![Hash::from(transaction.hash_as_entrypoint())], topology.as_ref(), ) }) .collect::<Vec<_>>());
+            let proposals = block_test_expr!(value => ownerships .iter() .map(|ownership| { block_test_result!(ok => native_amx_coordinator_proposal_from_ownership(ownership); "applied predecessor proposal reconstructs") }) .collect::<Vec<_>>());
+            let external = block_test_expr!(value => transactions .iter() .zip(lanes) .map(|(transaction, &(lane_id, dataspace_id))| { ExternalExecutionContext::new( transaction.hash_as_entrypoint(), lane_id, dataspace_id, ) }) .collect());
             let execution_context =
                 BlockExecutionContextBundle::new(external).with_lane_payload_ownerships(ownerships);
-            let mut signed: SignedBlock = with_current_state_da_sidecars(
-                BlockBuilder::new_with_time_source(accepted, time_source)
-                    .chain(0, None)
-                    .with_execution_context(Some(execution_context)),
-                state,
-            )
-            .sign(leader_private)
-            .unpack(|_| {})
-            .into();
-            let entrypoint_hashes = signed
-                .external_entrypoints_cloned()
-                .map(|entrypoint| entrypoint.hash())
-                .collect::<Vec<_>>();
-            signed
-                .set_transaction_results(
-                    Vec::new(),
-                    &entrypoint_hashes,
-                    vec![Ok(DataTriggerSequence::default()); lanes.len()],
-                )
-                .expect("attach canonical predecessor results");
-            let committed = ValidBlock::new_unverified_for_tests(signed.clone())
-                .commit_unchecked()
-                .unpack(|_| {});
+            let mut signed: SignedBlock = block_test_expr!(value => with_current_state_da_sidecars( BlockBuilder::new_with_time_source(accepted, time_source) .chain(0, None) .with_execution_context(Some(execution_context)), state, ) .sign(leader_private) .unpack(|_| {}) .into());
+            let entrypoint_hashes = block_test_expr!(value => signed .external_entrypoints_cloned() .map(|entrypoint| entrypoint.hash()) .collect::<Vec<_>>());
+            block_test_result!(ok => signed .set_transaction_results( Vec::new(), &entrypoint_hashes, vec![Ok(DataTriggerSequence::default()); lanes.len()], ); "attach canonical predecessor results");
+            let committed = block_test_expr!(value => ValidBlock::new_unverified_for_tests(signed.clone()) .commit_unchecked() .unpack(|_| {}));
             {
                 let mut state_block = state.block(committed.as_ref().header());
                 let _ =
                     state_block.apply_without_execution(&committed, topology.as_ref().to_owned());
                 state_block.commit().unwrap();
             }
-            kura.store_block(Arc::new(signed))
-                .expect("store applied lane predecessor block");
+            block_test_result!(ok => kura.store_block(Arc::new(signed)); "store applied lane predecessor block");
             for proposal in proposals {
-                kura.persist_lane_block_application_receipt(&proposal)
-                    .expect("persist applied lane predecessor receipt");
+                block_test_result!(ok => kura.persist_lane_block_application_receipt(&proposal); "persist applied lane predecessor receipt");
             }
             committed.as_ref().hash()
         }
@@ -18678,18 +17398,11 @@ pub(crate) mod valid {
             kura: &Kura,
             ownership: &mut SumeragiLanePayloadOwnership,
         ) {
-            let previous_height = ownership
-                .lane_block_height
-                .checked_sub(1)
-                .expect("candidate lane block height is non-zero");
-            let receipt = kura
-                .read_lane_block_application_receipt(ownership.lane_id, previous_height)
-                .expect("applied canonical lane predecessor receipt");
+            let previous_height = block_test_result!(ok => ownership .lane_block_height .checked_sub(1); "candidate lane block height is non-zero");
+            let receipt = block_test_result!(ok => kura .read_lane_block_application_receipt(ownership.lane_id, previous_height); "applied canonical lane predecessor receipt");
             ownership.previous_lane_block_descriptor_hash =
                 Some(receipt.proposal.descriptor.descriptor_hash);
-            let replay_hashes = ownership
-                .compute_replay_hashes()
-                .expect("candidate ownership replay hashes recompute");
+            let replay_hashes = block_test_result!(ok => ownership .compute_replay_hashes(); "candidate ownership replay hashes recompute");
             ownership.subject_hash = replay_hashes.subject_hash;
             ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
             ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
@@ -18737,46 +17450,11 @@ pub(crate) mod valid {
             let mut descriptor_validator_set = validator_set.to_vec();
             descriptor_validator_set.sort();
             descriptor_validator_set.dedup();
-            let validator_count = u32::try_from(descriptor_validator_set.len())
-                .expect("test validator count fits u32");
-            let min_quorum =
-                u32::try_from(crate::sumeragi::network_topology::commit_quorum_from_len(
-                    descriptor_validator_set.len(),
-                ))
-                .expect("test quorum fits u32");
-            let previous_lane_block_height = lane_block_height
-                .checked_sub(1)
-                .expect("test lane block height is non-zero");
-            let mut ownership = SumeragiLanePayloadOwnership {
-                proposal_height,
-                proposal_view,
-                lane_id,
-                dataspace_id,
-                lane_incarnation,
-                lane_block_height,
-                lane_block_view,
-                subject_hash: Hash::new(b"block-test lane subject placeholder"),
-                qc_mode_tag,
-                accepted_candidate_indices,
-                accepted_transaction_hashes: candidate_hashes,
-                previous_lane_block_height,
-                previous_lane_block_descriptor_hash: (previous_lane_block_height > 0).then(|| {
-                    Hash::new(
-                        format!("{}:{}:prev", lane_id.as_u32(), dataspace_id.as_u64()).into_bytes(),
-                    )
-                }),
-                lane_block_descriptor_hash: Some(Hash::new(
-                    b"block-test lane descriptor placeholder",
-                )),
-                lane_block_descriptor_validator_set: descriptor_validator_set,
-                lane_block_descriptor_validator_count: validator_count,
-                lane_block_descriptor_min_quorum: min_quorum,
-                payload_ownership_hash: Hash::new(b"block-test lane payload placeholder"),
-                rbc_instance_hash: Hash::new(b"block-test lane rbc placeholder"),
-            };
-            let replay_hashes = ownership
-                .compute_replay_hashes()
-                .expect("lane payload ownership replay hashes compute");
+            let validator_count = block_test_result!(ok => u32::try_from(descriptor_validator_set.len()); "test validator count fits u32");
+            let min_quorum = block_test_result!(ok => u32::try_from(crate::sumeragi::network_topology::commit_quorum_from_len( descriptor_validator_set.len(), )); "test quorum fits u32");
+            let previous_lane_block_height = block_test_result!(ok => lane_block_height .checked_sub(1); "test lane block height is non-zero");
+            let mut ownership = block_test_expr!(value => SumeragiLanePayloadOwnership { proposal_height, proposal_view, lane_id, dataspace_id, lane_incarnation, lane_block_height, lane_block_view, subject_hash: Hash::new(b"block-test lane subject placeholder"), qc_mode_tag, accepted_candidate_indices, accepted_transaction_hashes: candidate_hashes, previous_lane_block_height, previous_lane_block_descriptor_hash: (previous_lane_block_height > 0).then(|| { Hash::new( format!("{}:{}:prev", lane_id.as_u32(), dataspace_id.as_u64()).into_bytes(), ) }), lane_block_descriptor_hash: Some(Hash::new( b"block-test lane descriptor placeholder", )), lane_block_descriptor_validator_set: descriptor_validator_set, lane_block_descriptor_validator_count: validator_count, lane_block_descriptor_min_quorum: min_quorum, payload_ownership_hash: Hash::new(b"block-test lane payload placeholder"), rbc_instance_hash: Hash::new(b"block-test lane rbc placeholder"), });
+            let replay_hashes = block_test_result!(ok => ownership .compute_replay_hashes(); "lane payload ownership replay hashes compute");
             ownership.subject_hash = replay_hashes.subject_hash;
             ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
             ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
@@ -18786,53 +17464,24 @@ pub(crate) mod valid {
 
         #[test]
         fn native_amx_coordinator_ownership_index_is_unique_and_exact() {
-            let validator = PeerId::new(
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-                    .public_key()
-                    .clone(),
-            );
+            let validator = block_test_expr!(value => PeerId::new( crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal) .public_key() .clone(), ));
             let entrypoint_hash = Hash::new(b"native-amx-index-entrypoint");
-            let ownership = sample_lane_payload_ownership_for_context(
-                7,
-                0,
-                LaneId::new(1),
-                DataSpaceId::new(2),
-                Hash::new(b"native-amx-index-incarnation"),
-                vec![0],
-                vec![entrypoint_hash],
-                &[validator],
-            );
-            let bundle = BlockExecutionContextBundle::new(Vec::new())
-                .with_lane_payload_ownerships(vec![ownership.clone()]);
-            let index = ValidBlock::index_native_amx_coordinator_ownerships(&bundle)
-                .expect("one ownership must produce one exact index entry");
-            assert_eq!(
-                index.get(&(LaneId::new(1), DataSpaceId::new(2), 7, entrypoint_hash)),
-                Some(&0)
-            );
+            let ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 7, 0, LaneId::new(1), DataSpaceId::new(2), Hash::new(b"native-amx-index-incarnation"), vec![0], vec![entrypoint_hash], &[validator], ));
+            let bundle = block_test_expr!(value => BlockExecutionContextBundle::new(Vec::new()) .with_lane_payload_ownerships(vec![ownership.clone()]));
+            let index = block_test_result!(ok => ValidBlock::index_native_amx_coordinator_ownerships(&bundle); "one ownership must produce one exact index entry");
+            block_test_check!(eq => index.get(&(LaneId::new(1), DataSpaceId::new(2), 7, entrypoint_hash)), Some(&0));
 
-            let duplicate_bundle = BlockExecutionContextBundle::new(Vec::new())
-                .with_lane_payload_ownerships(vec![ownership.clone(), ownership]);
-            assert!(matches!(
-                ValidBlock::index_native_amx_coordinator_ownerships(&duplicate_bundle),
-                Err(BlockValidationError::ExecutionContextInvalid(message))
-                    if message.contains("repeats entrypoint hash")
-            ));
+            let duplicate_bundle = block_test_expr!(value => BlockExecutionContextBundle::new(Vec::new()) .with_lane_payload_ownerships(vec![ownership.clone(), ownership]));
+            block_test_check!(bool => matches!( ValidBlock::index_native_amx_coordinator_ownerships(&duplicate_bundle), Err(BlockValidationError::ExecutionContextInvalid(message)) if message.contains("repeats entrypoint hash") ));
         }
 
         #[test]
         fn settlement_finalization_rejects_unbound_evidence() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let block = ValidBlock::new_dummy(leader.private_key());
             let mut state_block = state.block(block.as_ref().header());
-            let tx_hash = HashOf::<SignedTransaction>::from_untyped_unchecked(Hash::new(
-                b"unbound sequential settlement transaction",
-            ));
+            let tx_hash = block_test_expr!(value => HashOf::<SignedTransaction>::from_untyped_unchecked(Hash::new( b"unbound sequential settlement transaction", )));
             let mut source_id = [0; Hash::LENGTH];
             source_id.copy_from_slice(tx_hash.as_ref());
             state_block.record_settlement_receipt(
@@ -18858,22 +17507,8 @@ pub(crate) mod valid {
                 },
             );
 
-            let error = ValidBlock::finalize_lane_settlement_evidence(
-                block.as_ref(),
-                &mut state_block,
-                &[],
-                &BTreeMap::new(),
-            )
-            .expect_err("settlement evidence without a routed transaction must fail closed");
-            assert!(
-                matches!(
-                    error,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("unbound settlement evidence")
-                            && message.contains("settlement=1")
-                ),
-                "unexpected unbound settlement rejection: {error}"
-            );
+            let error = block_test_result!(err => ValidBlock::finalize_lane_settlement_evidence( block.as_ref(), &mut state_block, &[], &BTreeMap::new(), ); "settlement evidence without a routed transaction must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("unbound settlement evidence") && message.contains("settlement=1") ), "unexpected unbound settlement rejection: {error}");
         }
 
         fn lane_payload_context_fixture() -> (State, Arc<Kura>, Topology, TimeSource, KeyPair) {
@@ -18908,77 +17543,26 @@ pub(crate) mod valid {
             predecessor_descriptor_hash: Option<Hash>,
         ) -> SignedBlock {
             let (authority, signer) = gen_account_in(label);
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, label.to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, label.to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-            let proposal_height = u64::try_from(state.block_hashes.view().len().saturating_add(1))
-                .expect("test block height fits u64");
-            let mut ownership = sample_lane_payload_ownership_for_context_at_slot(
-                proposal_height,
-                0,
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-                state
-                    .lane_incarnation(LaneId::SINGLE)
-                    .expect("default lane incarnation"),
-                lane_block_height,
-                0,
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
+            let proposal_height = block_test_result!(ok => u64::try_from(state.block_hashes.view().len().saturating_add(1)); "test block height fits u64");
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context_at_slot( proposal_height, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, block_test_result!(ok => state .lane_incarnation(LaneId::SINGLE); "default lane incarnation"), lane_block_height, 0, vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
             if let Some(predecessor_descriptor_hash) = predecessor_descriptor_hash {
                 ownership.previous_lane_block_descriptor_hash = Some(predecessor_descriptor_hash);
-                let replay_hashes = ownership
-                    .compute_replay_hashes()
-                    .expect("exact predecessor fixture replay hashes compute");
+                let replay_hashes = block_test_result!(ok => ownership .compute_replay_hashes(); "exact predecessor fixture replay hashes compute");
                 ownership.subject_hash = replay_hashes.subject_hash;
                 ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
                 ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
                 ownership.lane_block_descriptor_hash =
                     Some(replay_hashes.lane_block_descriptor_hash);
             }
-            let execution_context =
-                BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                    tx.hash_as_entrypoint(),
-                    LaneId::SINGLE,
-                    DataSpaceId::UNIVERSAL,
-                )])
-                .with_lane_payload_ownerships(vec![ownership]);
-            let mut builder =
-                BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_execution_context(Some(execution_context));
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( tx.hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]));
+            let mut builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)));
             if proposal_height > 2 {
-                let latest = state
-                    .view()
-                    .latest_block()
-                    .expect("height > 2 fixture must have a previous block");
+                let latest = block_test_result!(ok => state .view() .latest_block(); "height > 2 fixture must have a previous block");
                 let latest_hash = latest.hash();
                 let validator_set = topology.as_ref().to_owned();
-                let evidence = PreviousRosterEvidence {
-                    height: latest.header().height().get(),
-                    block_hash: latest_hash,
-                    validator_checkpoint: ValidatorSetCheckpoint::new(
-                        latest.header().height().get(),
-                        latest.header().view_change_index(),
-                        latest_hash,
-                        Hash::new(b"lane-payload-artifact-prev-parent"),
-                        Hash::new(b"lane-payload-artifact-prev-post"),
-                        validator_set,
-                        vec![0b0000_0001],
-                        vec![0xCC; 96],
-                        VALIDATOR_SET_HASH_VERSION_V1,
-                        None,
-                    ),
-                    stake_snapshot: None,
-                };
+                let evidence = block_test_expr!(value => PreviousRosterEvidence { height: latest.header().height().get(), block_hash: latest_hash, validator_checkpoint: ValidatorSetCheckpoint::new( latest.header().height().get(), latest.header().view_change_index(), latest_hash, Hash::new(b"lane-payload-artifact-prev-parent"), Hash::new(b"lane-payload-artifact-prev-post"), validator_set, vec![0b0000_0001], vec![0xCC; 96], VALIDATOR_SET_HASH_VERSION_V1, None, ), stake_snapshot: None, });
                 builder = builder.with_previous_roster_evidence(Some(evidence));
             }
             with_current_state_da_sidecars(builder, state)
@@ -18996,24 +17580,7 @@ pub(crate) mod valid {
                 Hash,
             ) -> BlockExecutionContextBundle,
         ) -> (State, Topology, TimeSource, SignedBlock) {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
@@ -19021,33 +17588,16 @@ pub(crate) mod valid {
             let mut transactions = Vec::with_capacity(transaction_count);
             for idx in 0..transaction_count {
                 let (authority, signer) = gen_account_in(&format!("{label}-{idx}"));
-                let tx = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &time_source,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(Level::INFO, format!("{label}-{idx}"))])
-                .sign(signer.private_key());
+                let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, format!("{label}-{idx}"))]) .sign(signer.private_key()));
                 transactions.push(tx);
                 time_handle.advance(Duration::from_millis(1));
             }
 
-            let accepted = transactions
-                .iter()
-                .cloned()
-                .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx)))
-                .collect::<Vec<_>>();
-            let lane_incarnation = state
-                .lane_incarnation(LaneId::SINGLE)
-                .expect("default lane incarnation");
+            let accepted = block_test_expr!(value => transactions .iter() .cloned() .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx))) .collect::<Vec<_>>());
+            let lane_incarnation = block_test_result!(ok => state .lane_incarnation(LaneId::SINGLE); "default lane incarnation");
             let execution_context = context_for(&transactions, topology.as_ref(), lane_incarnation);
-            let builder = BlockBuilder::new_with_time_source(accepted, time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(accepted, time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             (state, topology, time_source, new_block.into())
         }
 
@@ -19056,11 +17606,7 @@ pub(crate) mod valid {
             lane_id: LaneId,
             created_height: u64,
         ) {
-            let mut elastic_lane = LaneConfig {
-                id: lane_id,
-                alias: format!("elastic-lane-{}", lane_id.as_u32()),
-                ..LaneConfig::default()
-            };
+            let mut elastic_lane = block_test_expr!(value => LaneConfig { id: lane_id, alias: format!("elastic-lane-{}", lane_id.as_u32()), ..LaneConfig::default() });
             elastic_lane
                 .metadata
                 .insert("autoscale.managed".to_owned(), "true".to_owned());
@@ -19069,9 +17615,7 @@ pub(crate) mod valid {
                 created_height.to_string(),
             );
             crate::state::attach_synthetic_autoscale_committee_for_test(&mut elastic_lane);
-            let lane_catalog =
-                LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane])
-                    .expect("future-created autoscale lane catalog");
+            let lane_catalog = block_test_result!(ok => LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane]); "future-created autoscale lane catalog");
             let mut nexus = state.nexus.write();
             nexus.enabled = true;
             nexus.autoscale.enabled = true;
@@ -19083,11 +17627,7 @@ pub(crate) mod valid {
         }
 
         fn install_live_test_elastic_lane(state: &State) {
-            let mut elastic_lane = LaneConfig {
-                id: LaneId::new(1),
-                alias: "elastic-lane-1".to_owned(),
-                ..LaneConfig::default()
-            };
+            let mut elastic_lane = block_test_expr!(value => LaneConfig { id: LaneId::new(1), alias: "elastic-lane-1".to_owned(), ..LaneConfig::default() });
             elastic_lane
                 .metadata
                 .insert("autoscale.managed".to_owned(), "true".to_owned());
@@ -19102,24 +17642,12 @@ pub(crate) mod valid {
                 nexus.autoscale.min_lanes = nonzero!(1_u32);
                 nexus.autoscale.max_lanes = nonzero!(8_u32);
             }
-            state
-                .apply_autoscale_lane_lifecycle_for_tests(
-                    &iroha_data_model::nexus::LaneLifecyclePlan {
-                        additions: vec![elastic_lane],
-                        retire: Vec::new(),
-                    },
-                )
-                .expect("apply live elastic lane through the autoscale lifecycle");
+            block_test_result!(ok => state .apply_autoscale_lane_lifecycle_for_tests( &iroha_data_model::nexus::LaneLifecyclePlan { additions: vec![elastic_lane], retire: Vec::new(), }, ); "apply live elastic lane through the autoscale lifecycle");
         }
 
         #[test]
         fn signature_verification_ok() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(7)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(7);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
@@ -19148,12 +17676,7 @@ pub(crate) mod valid {
 
         #[test]
         fn signature_verification_consensus_not_required_ok() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(1)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(1);
 
             let block = ValidBlock::new_dummy(key_pairs[0].private_key());
 
@@ -19163,36 +17686,18 @@ pub(crate) mod valid {
         /// Check requirement of having at least $2f + 1$ signatures in $3f + 1$ network
         #[test]
         fn signature_verification_not_enough_signatures() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(7)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(7);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             block.sign(&key_pairs[4], &topology);
 
             let err = block.commit(&topology).unpack(|_| {}).unwrap_err().1;
-            assert_eq!(
-                err.as_ref(),
-                &BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::NotEnoughSignatures {
-                        votes_count: 2,
-                        min_votes_for_commit: topology.min_votes_for_commit(),
-                    }
-                )
-            );
+            block_test_check!(eq => err.as_ref(), &BlockValidationError::SignatureVerification( SignatureVerificationError::NotEnoughSignatures { votes_count: 2, min_votes_for_commit: topology.min_votes_for_commit(), } ));
         }
 
         #[test]
         fn four_node_quorum_rejects_two_commit_signers() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             assert_eq!(topology.min_votes_for_commit(), 3);
 
             // Leader is signed by constructor; add only the proxy tail.
@@ -19204,25 +17709,12 @@ pub(crate) mod valid {
             assert_eq!(tally.present, 2);
 
             let err = block.commit(&topology).unpack(|_| {}).unwrap_err().1;
-            assert_eq!(
-                err.as_ref(),
-                &BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::NotEnoughSignatures {
-                        votes_count: 2,
-                        min_votes_for_commit: 3
-                    }
-                )
-            );
+            block_test_check!(eq => err.as_ref(), &BlockValidationError::SignatureVerification( SignatureVerificationError::NotEnoughSignatures { votes_count: 2, min_votes_for_commit: 3 } ));
         }
 
         #[test]
         fn four_node_quorum_accepts_three_commit_signers() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             assert_eq!(topology.min_votes_for_commit(), 3);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
@@ -19240,152 +17732,39 @@ pub(crate) mod valid {
         #[cfg(feature = "bls")]
         #[test]
         fn v2_certificate_commit_requires_exact_cryptographic_artifact() {
-            let mut key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
+            let mut key_pairs = block_test_expr!(value => core::iter::repeat_with(|| { crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal) }) .take(4) .collect::<Vec<_>>());
             key_pairs.sort_by(|left, right| left.public_key().cmp(right.public_key()));
 
-            let block =
-                ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| {
-                    header.set_height(nonzero!(1_u64));
-                });
+            let block = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| { header.set_height(nonzero!(1_u64)); }));
             let signed = block.as_ref();
-            let roster = key_pairs
-                .iter()
-                .map(
-                    |key| iroha_data_model::block::consensus_v2::ValidatorPower {
-                        validator: PeerId::new(key.public_key().clone()),
-                        power: 1,
-                    },
-                )
-                .collect::<Vec<_>>();
-            let context = iroha_data_model::block::consensus_v2::HeightContext {
-                network_id: crate::sumeragi::synthetic_network_id("v2-artifact-bound-commit"),
-                protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION,
-                height: signed.header().height().get(),
-                epoch: 0,
-                epoch_end_height: u64::MAX,
-                next_epoch_snapshot: None,
-                mode: iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-                parent_commit_qc: None,
-                snapshot_bootstrap: None,
-                quorum: iroha_data_model::block::consensus_v2::DualQuorum::from_roster(&roster)
-                    .expect("fixture quorum"),
-                roster,
-                nexus_amx_context_hash: Hash::new(b"v2 artifact-bound commit context"),
-                execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-                da_layout: iroha_data_model::block::consensus_v2::DataAvailabilityLayout {
-                    encoding: iroha_data_model::block::consensus_v2::PayloadEncoding::ReedSolomon16,
-                    chunk_size_bytes: 1024,
-                    data_shards: 1,
-                    parity_shards: 1,
-                    max_payload_size_bytes: 4096,
-                    max_chunk_count: 8,
-                },
-                leader_seed: [0x41; 32],
-            };
-            let subject = iroha_data_model::block::consensus_v2::BlockSubject {
-                parent_block_hash: signed.header().prev_block_hash(),
-                block_hash: signed.hash(),
-                payload_hash: signed
-                    .canonical_proposal_wire_hash()
-                    .expect("canonical proposal block wire"),
-            };
-            let round = iroha_data_model::block::consensus_v2::ConsensusRound {
-                context_id: context.id(),
-                height: context.height,
-                view: signed.header().view_change_index(),
-            };
-            let execution =
-                iroha_data_model::block::consensus_v2::ExecutionCommitment::without_topups_or_merge_carrier(
-                    Hash::new(b"artifact-bound parent state"),
-                    Hash::new(b"artifact-bound post state"),
-                    Hash::new(b"artifact-bound ordinary writes"),
-                    u64::try_from(
-                        signed
-                            .encode_wire()
-                            .expect("artifact-bound block wire")
-                            .len(),
-                    )
-                    .expect("artifact-bound block wire length fits u64"),
-                    signed
-                        .executed_block_wire_hash()
-                        .expect("canonical executed block wire"),
-                );
-            let vote = iroha_data_model::block::consensus_v2::Vote {
-                round,
-                proposal_round: round,
-                phase: iroha_data_model::block::consensus_v2::GlobalPhase::Commit,
-                subject,
-                execution_commitment: execution,
-                signer: 0,
-                signature: Vec::new(),
-            };
+            let roster = block_test_expr!(value => key_pairs .iter() .map( |key| iroha_data_model::block::consensus_v2::ValidatorPower { validator: PeerId::new(key.public_key().clone()), power: 1, }, ) .collect::<Vec<_>>());
+            let context = block_test_expr!(value => iroha_data_model::block::consensus_v2::HeightContext { network_id: crate::sumeragi::synthetic_network_id("v2-artifact-bound-commit"), protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION, height: signed.header().height().get(), epoch: 0, epoch_end_height: u64::MAX, next_epoch_snapshot: None, mode: iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, parent_commit_qc: None, snapshot_bootstrap: None, quorum: block_test_result!(ok => iroha_data_model::block::consensus_v2::DualQuorum::from_roster(&roster); "fixture quorum"), roster, nexus_amx_context_hash: Hash::new(b"v2 artifact-bound commit context"), execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"), da_layout: iroha_data_model::block::consensus_v2::DataAvailabilityLayout { encoding: iroha_data_model::block::consensus_v2::PayloadEncoding::ReedSolomon16, chunk_size_bytes: 1024, data_shards: 1, parity_shards: 1, max_payload_size_bytes: 4096, max_chunk_count: 8, }, leader_seed: [0x41; 32], });
+            let subject = block_test_expr!(value => iroha_data_model::block::consensus_v2::BlockSubject { parent_block_hash: signed.header().prev_block_hash(), block_hash: signed.hash(), payload_hash: block_test_result!(ok => signed .canonical_proposal_wire_hash(); "canonical proposal block wire"), });
+            let round = block_test_expr!(value => iroha_data_model::block::consensus_v2::ConsensusRound { context_id: context.id(), height: context.height, view: signed.header().view_change_index(), });
+            let execution = block_test_expr!(value => iroha_data_model::block::consensus_v2::ExecutionCommitment::without_topups_or_merge_carrier( Hash::new(b"artifact-bound parent state"), Hash::new(b"artifact-bound post state"), Hash::new(b"artifact-bound ordinary writes"), block_test_result!(ok => u64::try_from( signed .encode_wire() .expect("artifact-bound block wire") .len(), ); "artifact-bound block wire length fits u64"), block_test_result!(ok => signed .executed_block_wire_hash(); "canonical executed block wire"), ));
+            let vote = block_test_expr!(value => iroha_data_model::block::consensus_v2::Vote { round, proposal_round: round, phase: iroha_data_model::block::consensus_v2::GlobalPhase::Commit, subject, execution_commitment: execution, signer: 0, signature: Vec::new(), });
             let preimage = vote.signature_preimage();
-            let shares = key_pairs[..3]
-                .iter()
-                .map(|key| {
-                    iroha_crypto::Signature::new(key.private_key(), &preimage)
-                        .payload()
-                        .to_vec()
-                })
-                .collect::<Vec<_>>();
-            let qc = iroha_data_model::block::consensus_v2::QuorumCertificate {
-                round,
-                proposal_round: round,
-                phase: iroha_data_model::block::consensus_v2::GlobalPhase::Commit,
-                subject,
-                execution_commitment: execution,
-                signers: vec![0, 1, 2],
-                aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(
-                    &shares.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                )
-                .expect("aggregate fixture CommitQC"),
-            };
-            let pops = key_pairs
-                .iter()
-                .map(|key| {
-                    iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("fixture PoP")
-                })
-                .collect();
-            let artifact = iroha_data_model::block::consensus_v2::finality::V2FinalityArtifact::new(
-                context, subject, qc, pops,
-            );
+            let shares = block_test_expr!(value => key_pairs[..3] .iter() .map(|key| { iroha_crypto::Signature::new(key.private_key(), &preimage) .payload() .to_vec() }) .collect::<Vec<_>>());
+            let qc = block_test_expr!(value => iroha_data_model::block::consensus_v2::QuorumCertificate { round, proposal_round: round, phase: iroha_data_model::block::consensus_v2::GlobalPhase::Commit, subject, execution_commitment: execution, signers: vec![0, 1, 2], aggregate_signature: block_test_result!(ok => iroha_crypto::bls_normal_aggregate_signatures( &shares.iter().map(Vec::as_slice).collect::<Vec<_>>(), ); "aggregate fixture CommitQC"), });
+            let pops = block_test_expr!(value => key_pairs .iter() .map(|key| { iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("fixture PoP") }) .collect());
+            let artifact = block_test_expr!(value => iroha_data_model::block::consensus_v2::finality::V2FinalityArtifact::new( context, subject, qc, pops, ));
             let forged_block = block.clone();
-            let commit_result = block
-                .commit_with_verified_v2_artifact(&artifact, execution)
-                .unpack(|_| {});
+            let commit_result = block_test_expr!(value => block .commit_with_verified_v2_artifact(&artifact, execution) .unpack(|_| {}));
 
-            assert!(
-                commit_result.is_ok(),
-                "an exact cryptographic artifact authorizes the v2 quorum conversion: \
-                 {commit_result:?}"
-            );
+            block_test_check!(bool => commit_result.is_ok(), "an exact cryptographic artifact authorizes the v2 quorum conversion: \
+                 {commit_result:?}");
 
             let mut forged = artifact;
             forged.commit_qc.aggregate_signature[0] ^= 0x80;
-            let rejected = forged_block
-                .commit_with_verified_v2_artifact(&forged, execution)
-                .unpack(|_| {});
-            assert!(matches!(
-                rejected,
-                Err((_, error))
-                    if matches!(error.as_ref(), BlockValidationError::V2FinalityAuthorityInvalid(_))
-            ));
+            let rejected = block_test_expr!(value => forged_block .commit_with_verified_v2_artifact(&forged, execution) .unpack(|_| {}));
+            block_test_check!(bool => matches!( rejected, Err((_, error)) if matches!(error.as_ref(), BlockValidationError::V2FinalityAuthorityInvalid(_)) ));
         }
 
         #[test]
         fn commit_with_signers_accepts_full_roster_quorum() {
             // Six-node topology (min_votes_for_commit = 5). Provide a quorum that excludes the
             // leader (0) but still spans the full roster beyond the first commit set.
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(6)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(6);
             assert_eq!(topology.min_votes_for_commit(), 5);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
@@ -19398,23 +17777,13 @@ pub(crate) mod valid {
             block.sign(&key_pairs[5], &topology);
             let signers: BTreeSet<_> = [1_u32, 2_u32, 3_u32, 4_u32, 5_u32].into_iter().collect();
 
-            let result = block
-                .commit_with_signers(&topology, &signers, false)
-                .unpack(|_| {});
-            assert!(
-                result.is_ok(),
-                "quorum signers outside the first commit set should still be accepted: {result:?}"
-            );
+            let result = block_test_expr!(value => block .commit_with_signers(&topology, &signers, false) .unpack(|_| {}));
+            block_test_check!(bool => result.is_ok(), "quorum signers outside the first commit set should still be accepted: {result:?}");
         }
 
         #[test]
         fn duplicate_signatures_rejected() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
 
@@ -19434,30 +17803,15 @@ pub(crate) mod valid {
                 checked_block_signature(spoofing_key.private_key(), block_hash),
             ));
 
-            let err = block
-                .replace_signatures(signatures, &topology)
-                .unpack(|_| {})
-                .unwrap_err();
-            assert_eq!(
-                err,
-                SignatureVerificationError::DuplicateSignature { signer: 1 }
-            );
+            let err = block_test_result!(unwrap_err => block .replace_signatures(signatures, &topology) .unpack(|_| {}));
+            block_test_check!(eq => err, SignatureVerificationError::DuplicateSignature { signer: 1 });
             // Original signature set should remain intact after the failed replacement.
-            assert_eq!(
-                block.as_ref().signatures().count(),
-                1,
-                "failed replacement must roll back"
-            );
+            block_test_check!(eq => block.as_ref().signatures().count(), 1, "failed replacement must roll back");
         }
 
         #[test]
         fn proxy_tail_signature_mismatch_rejected() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
 
@@ -19473,10 +17827,7 @@ pub(crate) mod valid {
                 checked_block_signature(wrong.private_key(), block_hash),
             ));
 
-            let err = block
-                .replace_signatures(signatures, &topology)
-                .unpack(|_| {})
-                .unwrap_err();
+            let err = block_test_result!(unwrap_err => block .replace_signatures(signatures, &topology) .unpack(|_| {}));
             assert_eq!(err, SignatureVerificationError::UnknownSignature);
             // Original leader-only signature remains after rollback.
             assert_eq!(block.as_ref().signatures().count(), 1);
@@ -19484,12 +17835,7 @@ pub(crate) mod valid {
 
         #[test]
         fn leader_signature_mismatch_rejected() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(3);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
 
@@ -19508,42 +17854,26 @@ pub(crate) mod valid {
                 checked_block_signature(key_pairs[2].private_key(), block_hash),
             ));
 
-            let err = block
-                .replace_signatures(signatures, &topology)
-                .unpack(|_| {})
-                .unwrap_err();
+            let err = block_test_result!(unwrap_err => block .replace_signatures(signatures, &topology) .unpack(|_| {}));
             assert_eq!(err, SignatureVerificationError::UnknownSignature);
             assert_eq!(block.as_ref().signatures().count(), 1);
         }
 
         #[test]
         fn set_b_signatures_contribute_to_quorum() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
 
             // Leader signature is included by constructor
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             block.sign(&key_pairs[1], &topology); // validator
             block.sign(&key_pairs[3], &topology); // set B
 
-            assert!(
-                block.commit(&topology).unpack(|_| {}).is_ok(),
-                "set B signatures should count toward quorum without requiring proxy tail"
-            );
+            block_test_check!(bool => block.commit(&topology).unpack(|_| {}).is_ok(), "set B signatures should count toward quorum without requiring proxy tail");
         }
 
         #[test]
         fn set_b_signature_mismatch_rejected() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(5)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(5);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
 
@@ -19567,10 +17897,7 @@ pub(crate) mod valid {
                 checked_block_signature(bogus_set_b.private_key(), block_hash),
             ));
 
-            let err = block
-                .replace_signatures(signatures, &topology)
-                .unpack(|_| {})
-                .unwrap_err();
+            let err = block_test_result!(unwrap_err => block .replace_signatures(signatures, &topology) .unpack(|_| {}));
             assert_eq!(err, SignatureVerificationError::UnknownSignature);
             // Replacement should fail and leave the original leader-only signature set.
             assert_eq!(block.as_ref().signatures().count(), 1);
@@ -19578,25 +17905,12 @@ pub(crate) mod valid {
 
         #[test]
         fn commit_signature_tally_tracks_present_and_counted_roles() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
             // Proxy tail signature should count toward quorum.
-            block
-                .add_signature(
-                    BlockSignature::new(
-                        2,
-                        checked_block_signature(key_pairs[2].private_key(), block_hash),
-                    ),
-                    &topology,
-                )
-                .expect("proxy tail signature");
+            block_test_result!(ok => block .add_signature( BlockSignature::new( 2, checked_block_signature(key_pairs[2].private_key(), block_hash), ), &topology, ); "proxy tail signature");
             // Set B signature counts toward quorum.
             block.sign(&key_pairs[3], &topology);
 
@@ -19608,46 +17922,22 @@ pub(crate) mod valid {
 
         #[test]
         fn add_signature_rejects_leader_slot_without_panicking() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(3);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
-            let leader_signature = BlockSignature::new(
-                0,
-                checked_block_signature(key_pairs[0].private_key(), block_hash),
-            );
+            let leader_signature = block_test_expr!(value => BlockSignature::new( 0, checked_block_signature(key_pairs[0].private_key(), block_hash), ));
 
-            assert_eq!(
-                block.add_signature(leader_signature, &topology),
-                Err(SignatureVerificationError::UnknownSignatory)
-            );
+            block_test_check!(eq => block.add_signature(leader_signature, &topology), Err(SignatureVerificationError::UnknownSignatory));
         }
 
         #[test]
         fn replace_signatures_rolls_back_on_failure() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(3);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
 
             // Start from a valid quorum.
-            block
-                .add_signature(
-                    BlockSignature::new(
-                        1,
-                        checked_block_signature(key_pairs[1].private_key(), block_hash),
-                    ),
-                    &topology,
-                )
-                .expect("validator signature");
+            block_test_result!(ok => block .add_signature( BlockSignature::new( 1, checked_block_signature(key_pairs[1].private_key(), block_hash), ), &topology, ); "validator signature");
             block.sign(&key_pairs[2], &topology);
             assert!(block.clone().commit(&topology).unpack(|_| {}).is_ok());
             let original = block.as_ref().signatures().cloned().collect::<Vec<_>>();
@@ -19663,33 +17953,16 @@ pub(crate) mod valid {
                 checked_block_signature(key_pairs[1].private_key(), block_hash),
             ));
 
-            let err = block
-                .replace_signatures(replacement, &topology)
-                .unpack(|_| {})
-                .unwrap_err();
-            assert_eq!(
-                err,
-                SignatureVerificationError::NotEnoughSignatures {
-                    votes_count: 2,
-                    min_votes_for_commit: 3
-                }
-            );
+            let err = block_test_result!(unwrap_err => block .replace_signatures(replacement, &topology) .unpack(|_| {}));
+            block_test_check!(eq => err, SignatureVerificationError::NotEnoughSignatures { votes_count: 2, min_votes_for_commit: 3 });
             let restored: Vec<_> = block.as_ref().signatures().cloned().collect();
             assert_eq!(restored, original);
         }
 
         #[test]
         fn consensus_key_lifecycle_requires_proxy_tail_entry() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
-            let mut block =
-                ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| {
-                    header.set_height(nonzero!(5_u64));
-                });
+            let (key_pairs, topology) = bls_topology(3);
+            let mut block = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| { header.set_height(nonzero!(5_u64)); }));
             block.sign(&key_pairs[1], &topology);
             block.sign(&key_pairs[2], &topology);
 
@@ -19715,36 +17988,18 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, kura, query);
             let view = state.view();
 
-            let err = ValidBlock::enforce_consensus_key_lifecycle(block.as_ref(), &topology, &view)
-                .expect_err("missing proxy tail consensus key should be rejected");
+            let err = block_test_result!(err => ValidBlock::enforce_consensus_key_lifecycle(block.as_ref(), &topology, &view); "missing proxy tail consensus key should be rejected");
             assert_eq!(err, SignatureVerificationError::InactiveConsensusKey);
         }
 
         #[test]
         fn validate_signatures_subset_rejects_missing_pop() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let block = ValidBlock::new_dummy(key_pairs[0].private_key());
 
             let mut world = World::new();
-            let id = ConsensusKeyId::new(
-                ConsensusKeyRole::Validator,
-                Ident::from_str("leader").expect("consensus key name parses"),
-            );
-            let record = ConsensusKeyRecord {
-                id: id.clone(),
-                public_key: key_pairs[0].public_key().clone(),
-                pop: None,
-                activation_height: 1,
-                expiry_height: None,
-                hsm: None,
-                replaces: None,
-                status: ConsensusKeyStatus::Active,
-            };
+            let id = block_test_expr!(value => ConsensusKeyId::new( ConsensusKeyRole::Validator, Ident::from_str("leader").expect("consensus key name parses"), ));
+            let record = block_test_expr!(value => ConsensusKeyRecord { id: id.clone(), public_key: key_pairs[0].public_key().clone(), pop: None, activation_height: 1, expiry_height: None, hsm: None, replaces: None, status: ConsensusKeyStatus::Active, });
             world.consensus_keys.insert(id.clone(), record.clone());
             world
                 .consensus_keys_by_pk
@@ -19754,27 +18009,15 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, kura, query);
             let view = state.view();
 
-            let err = ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view)
-                .expect_err("missing pop should be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view); "missing pop should be rejected");
             assert_eq!(err, SignatureVerificationError::MissingPop);
         }
 
         #[test]
         fn validate_signatures_subset_rejects_all_zero_signature_material_before_aggregate() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
-            block
-                .block
-                .replace_signatures(BTreeSet::from([BlockSignature::new(
-                    0,
-                    SignatureOf::from_signature(iroha_crypto::Signature::from_bytes(&[0_u8; 96])),
-                )]))
-                .expect("replace block signature fixture");
+            block_test_result!(ok => block .block .replace_signatures(BTreeSet::from([BlockSignature::new( 0, SignatureOf::from_signature(iroha_crypto::Signature::from_bytes(&[0_u8; 96])), )])); "replace block signature fixture");
 
             let mut world = World::new();
             insert_consensus_key(
@@ -19790,38 +18033,24 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, kura, query);
             let view = state.view();
 
-            let err = ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view)
-                .expect_err("all-zero block signature payload must reject before aggregation");
+            let err = block_test_result!(err => ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view); "all-zero block signature payload must reject before aggregation");
             assert_eq!(err, SignatureVerificationError::UnknownSignature);
         }
 
         #[test]
         fn validate_signatures_subset_accepts_without_consensus_registry() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(2);
             let block = ValidBlock::new_dummy(key_pairs[0].private_key());
 
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
+            let state = blank_axt_state();
             let view = state.view();
 
-            ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view)
-                .expect("empty consensus key registry should use direct signature checks");
+            block_test_result!(ok => ValidBlock::validate_signatures_subset(block.as_ref(), &topology, &view); "empty consensus key registry should use direct signature checks");
         }
 
         #[test]
         fn consensus_key_lifecycle_honours_grace_windows() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(3);
             let mut params = iroha_data_model::parameter::Parameters::default();
             params.sumeragi.key_overlap_grace_blocks = 2;
             params.sumeragi.key_expiry_grace_blocks = 1;
@@ -19857,44 +18086,21 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, kura, query);
             let view = state.view();
 
-            let mut within_grace =
-                ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| {
-                    header.set_height(nonzero!(6_u64));
-                });
+            let mut within_grace = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| { header.set_height(nonzero!(6_u64)); }));
             within_grace.sign(&key_pairs[1], &topology);
             within_grace.sign(&key_pairs[2], &topology);
-            assert!(
-                ValidBlock::enforce_consensus_key_lifecycle(
-                    within_grace.as_ref(),
-                    &topology,
-                    &view
-                )
-                .is_ok()
-            );
+            block_test_check!(bool => ValidBlock::enforce_consensus_key_lifecycle( within_grace.as_ref(), &topology, &view ) .is_ok());
 
-            let mut beyond_grace =
-                ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| {
-                    header.set_height(nonzero!(7_u64));
-                });
+            let mut beyond_grace = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| { header.set_height(nonzero!(7_u64)); }));
             beyond_grace.sign(&key_pairs[1], &topology);
             beyond_grace.sign(&key_pairs[2], &topology);
-            let err = ValidBlock::enforce_consensus_key_lifecycle(
-                beyond_grace.as_ref(),
-                &topology,
-                &view,
-            )
-            .expect_err("expired consensus keys should be rejected after grace");
+            let err = block_test_result!(err => ValidBlock::enforce_consensus_key_lifecycle( beyond_grace.as_ref(), &topology, &view, ); "expired consensus keys should be rejected after grace");
             assert_eq!(err, SignatureVerificationError::InactiveConsensusKey);
         }
 
         #[test]
         fn consensus_key_lifecycle_falls_back_for_stale_pk_index() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(3)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(3);
             let mut world = World::new();
             insert_consensus_key(
                 &mut world,
@@ -19921,10 +18127,7 @@ pub(crate) mod valid {
                 ConsensusKeyStatus::Active,
             );
             // Simulate a stale pk → id index entry that omits the active record.
-            let stale_id = ConsensusKeyId::new(
-                ConsensusKeyRole::Validator,
-                Ident::from_str("stale").expect("ident parses"),
-            );
+            let stale_id = block_test_expr!(value => ConsensusKeyId::new( ConsensusKeyRole::Validator, Ident::from_str("stale").expect("ident parses"), ));
             world
                 .consensus_keys_by_pk
                 .insert(key_pairs[0].public_key().to_string(), vec![stale_id]);
@@ -19935,91 +18138,31 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, kura, query);
             let view = state.view();
 
-            let mut block =
-                ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| {
-                    header.set_height(nonzero!(3_u64));
-                });
+            let mut block = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(key_pairs[0].private_key(), |header| { header.set_height(nonzero!(3_u64)); }));
             block.sign(&key_pairs[1], &topology);
             block.sign(&key_pairs[2], &topology);
-            assert!(
-                ValidBlock::enforce_consensus_key_lifecycle(block.as_ref(), &topology, &view)
-                    .is_ok()
-            );
+            block_test_check!(bool => ValidBlock::enforce_consensus_key_lifecycle(block.as_ref(), &topology, &view) .is_ok());
         }
 
         #[test]
         fn validate_static_snapshot_accepts_valid_block() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
 
             let prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
-            let candidate =
-                ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| {
-                    header.set_height(nonzero!(2_u64));
-                    header.set_prev_block_hash(Some(prev_hash));
-                    header.creation_time_ms = 2;
-                });
-            let signed = with_current_state_confidential_features(
-                candidate.into(),
-                &state,
-                &[(0, leader.private_key())],
-            );
+            let candidate = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| { header.set_height(nonzero!(2_u64)); header.set_prev_block_hash(Some(prev_hash)); header.creation_time_ms = 2; }));
+            let signed = block_test_expr!(value => with_current_state_confidential_features( candidate.into(), &state, &[(0, leader.private_key())], ));
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
-            let static_data = {
-                let view = state.query_view();
-                ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                )
-                .expect("static state-dependent validation should succeed")
-            };
+            let static_data = block_test_expr!(value => { let view = state.query_view(); block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "static state-dependent validation should succeed") });
             let prepared_txs = ValidBlock::prepare_external_transactions(&signed);
-            let committed_heights = {
-                let transactions_view = state.transactions.view();
-                ValidBlock::committed_heights_for_prepared_transactions(
-                    &prepared_txs,
-                    &transactions_view,
-                )
-            };
+            let committed_heights = block_test_expr!(value => { let transactions_view = state.transactions.view(); ValidBlock::committed_heights_for_prepared_transactions( &prepared_txs, &transactions_view, ) });
             #[cfg(feature = "telemetry")]
             let metrics = Some(&state.telemetry);
             #[cfg(not(feature = "telemetry"))]
             let metrics = ();
-            ValidBlock::validate_static_with_snapshot(
-                &signed,
-                state.network_id_ref(),
-                &ALICE_ID,
-                &static_data,
-                &committed_heights,
-                &prepared_txs,
-                metrics,
-            )
-            .expect("static snapshot validation should succeed");
+            block_test_result!(ok => ValidBlock::validate_static_with_snapshot( &signed, state.network_id_ref(), &ALICE_ID, &static_data, &committed_heights, &prepared_txs, metrics, ); "static snapshot validation should succeed");
         }
 
         fn npos_marker(epoch: u64, height: u64) -> NposPenaltyAction {
@@ -20075,9 +18218,7 @@ pub(crate) mod valid {
             height: u64,
             effects: Option<NposConsensusEffects>,
         ) -> SignedBlock {
-            let valid = ValidBlock::new_dummy_and_modify_header(leader_private_key, |header| {
-                header.set_height(NonZeroU64::new(height).expect("non-zero height"));
-            });
+            let valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(leader_private_key, |header| { header.set_height(NonZeroU64::new(height).expect("non-zero height")); }));
             let mut block: SignedBlock = valid.into();
             block.set_npos_consensus_effects(effects);
             block
@@ -20090,89 +18231,37 @@ pub(crate) mod valid {
             // World/Parameters defaults do not contain signed NPoS parameters,
             // and the legacy entrypoint has no authenticated height context.
             assert!(World::new().view().sumeragi_npos_parameters().is_none());
-            assert_eq!(
-                ConsensusValidationProfile::LegacyLive.authoritative_consensus_mode(),
-                Some(ConsensusMode::Permissioned)
-            );
-            assert_eq!(
-                ConsensusValidationProfile::SignedGenesis {
-                    consensus_mode: ConsensusMode::Npos,
-                }
-                .authoritative_consensus_mode(),
-                Some(ConsensusMode::Npos),
-                "an explicitly authenticated NPoS mode must not be downgraded",
-            );
+            block_test_check!(eq => ConsensusValidationProfile::LegacyLive.authoritative_consensus_mode(), Some(ConsensusMode::Permissioned));
+            block_test_check!(eq => ConsensusValidationProfile::SignedGenesis { consensus_mode: ConsensusMode::Npos, } .authoritative_consensus_mode(), Some(ConsensusMode::Npos), "an explicitly authenticated NPoS mode must not be downgraded",);
         }
 
         #[test]
         fn consensus_mode_effects_permissioned_skips_npos_derivation_without_signed_parameters() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let block = npos_effects_block(leader.private_key(), 2, None);
 
-            ValidBlock::validate_npos_effects_with_state(
-                &block,
-                &state,
-                Some(iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned),
-                None,
-            )
-            .expect("permissioned validation must not derive NPoS-only penalties");
+            block_test_result!(ok => ValidBlock::validate_npos_effects_with_state( &block, &state, Some(iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned), None, ); "permissioned validation must not derive NPoS-only penalties");
         }
 
         #[test]
         fn consensus_mode_effects_permissioned_rejects_npos_attachment() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let block = npos_effects_block(
-                leader.private_key(),
-                2,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: vec![vrf_epoch_record_for_test(0, 2)],
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: Vec::new(),
-                }),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 2, Some(NposConsensusEffects { vrf_epoch_seals: vec![vrf_epoch_record_for_test(0, 2)], v2_evidence_admissions: Vec::new(), penalty_actions: Vec::new(), }), ));
 
-            let err = ValidBlock::validate_npos_effects_with_state(
-                &block,
-                &state,
-                Some(iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned),
-                None,
-            )
-            .expect_err("permissioned validation must reject NPoS-only effects");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state( &block, &state, Some(iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned), None, ); "permissioned validation must reject NPoS-only effects");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
         }
 
         #[test]
         fn consensus_mode_effects_npos_still_requires_signed_parameters() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let block = npos_effects_block(leader.private_key(), 2, None);
 
-            let err = ValidBlock::validate_npos_effects_with_state(
-                &block,
-                &state,
-                Some(iroha_data_model::block::consensus_v2::ConsensusMode::Npos),
-                None,
-            )
-            .expect_err("NPoS validation must require an authenticated height context");
-            assert!(matches!(
-                err,
-                BlockValidationError::NposEffectsInvalid(message)
-                    if message.contains("authenticated height context")
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state( &block, &state, Some(iroha_data_model::block::consensus_v2::ConsensusMode::Npos), None, ); "NPoS validation must require an authenticated height context");
+            block_test_check!(bool => matches!( err, BlockValidationError::NposEffectsInvalid(message) if message.contains("authenticated height context") ));
         }
 
         #[test]
@@ -20182,19 +18271,9 @@ pub(crate) mod valid {
                 SnapshotBootstrapAnchor, ValidatorPower,
             };
 
-            let mut keys = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
+            let mut keys = block_test_expr!(value => core::iter::repeat_with(|| { crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal) }) .take(4) .collect::<Vec<_>>());
             keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-            let roster = keys
-                .iter()
-                .map(|key| ValidatorPower {
-                    validator: PeerId::new(key.public_key().clone()),
-                    power: 1,
-                })
-                .collect::<Vec<_>>();
+            let roster = block_test_expr!(value => keys .iter() .map(|key| ValidatorPower { validator: PeerId::new(key.public_key().clone()), power: 1, }) .collect::<Vec<_>>());
 
             let mut world = World::new();
             let mut parameters = Parameters::default();
@@ -20204,42 +18283,10 @@ pub(crate) mod valid {
             npos.vrf_reveal_window_blocks = 3;
             parameters.set_parameter(Parameter::Custom(npos.into_custom_parameter()));
             world.parameters = Cell::new(parameters);
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let parent_hash =
                 HashOf::from_untyped_unchecked(Hash::new(b"forged-first-seal-parent"));
-            let context = HeightContext {
-                network_id: state.network_id.clone(),
-                protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION,
-                height: 2,
-                epoch: 0,
-                epoch_end_height: 10,
-                next_epoch_snapshot: None,
-                mode: ConsensusMode::Npos,
-                parent_commit_qc: None,
-                snapshot_bootstrap: Some(SnapshotBootstrapAnchor {
-                    snapshot_height: 1,
-                    snapshot_block_hash: parent_hash,
-                    snapshot_block_creation_time_ms: 1,
-                    snapshot_state_hash: Hash::new(b"forged-first-seal-state"),
-                }),
-                quorum: DualQuorum::from_roster(&roster).expect("fixture quorum"),
-                roster,
-                nexus_amx_context_hash: Hash::new(b"forged-first-seal-nexus"),
-                execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-                da_layout: DataAvailabilityLayout {
-                    encoding: PayloadEncoding::ReedSolomon16,
-                    chunk_size_bytes: 1_024,
-                    data_shards: 1,
-                    parity_shards: 1,
-                    max_payload_size_bytes: 4_096,
-                    max_chunk_count: 8,
-                },
-                leader_seed: [0x42; 32],
-            };
+            let context = block_test_expr!(value => HeightContext { network_id: state.network_id.clone(), protocol_version: iroha_data_model::block::consensus_v2::PROTOCOL_VERSION, height: 2, epoch: 0, epoch_end_height: 10, next_epoch_snapshot: None, mode: ConsensusMode::Npos, parent_commit_qc: None, snapshot_bootstrap: Some(SnapshotBootstrapAnchor { snapshot_height: 1, snapshot_block_hash: parent_hash, snapshot_block_creation_time_ms: 1, snapshot_state_hash: Hash::new(b"forged-first-seal-state"), }), quorum: DualQuorum::from_roster(&roster).expect("fixture quorum"), roster, nexus_amx_context_hash: Hash::new(b"forged-first-seal-nexus"), execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"), da_layout: DataAvailabilityLayout { encoding: PayloadEncoding::ReedSolomon16, chunk_size_bytes: 1_024, data_shards: 1, parity_shards: 1, max_payload_size_bytes: 4_096, max_chunk_count: 8, }, leader_seed: [0x42; 32], });
             context.validate().expect("valid NPoS fixture context");
 
             let block = npos_effects_block(
@@ -20253,18 +18300,8 @@ pub(crate) mod valid {
                     penalty_actions: Vec::new(),
                 }),
             );
-            let err = ValidBlock::validate_npos_effects_with_state(
-                &block,
-                &state,
-                Some(ConsensusMode::Npos),
-                Some(&context),
-            )
-            .expect_err("an unsigned first epoch seal must fail closed");
-            assert!(matches!(
-                err,
-                BlockValidationError::NposEffectsInvalid(message)
-                    if message.contains("invalid authenticated NPoS VRF effects")
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state( &block, &state, Some(ConsensusMode::Npos), Some(&context), ); "an unsigned first epoch seal must fail closed");
+            block_test_check!(bool => matches!( err, BlockValidationError::NposEffectsInvalid(message) if message.contains("invalid authenticated NPoS VRF effects") ));
         }
 
         fn vrf_epoch_record_for_test(epoch: u64, height: u64) -> VrfEpochRecord {
@@ -20305,11 +18342,7 @@ pub(crate) mod valid {
             world.parameters = Cell::new(parameters);
             let existing = vrf_epoch_record_for_test(1, 12);
             world.vrf_epochs.insert(existing.epoch, existing.clone());
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
 
             let mut proposed = existing;
             proposed.updated_at_height = 14;
@@ -20330,18 +18363,9 @@ pub(crate) mod valid {
                 noted_at_height: 14,
             });
 
-            let block = npos_effects_block(
-                leader.private_key(),
-                15,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: vec![proposed],
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: Vec::new(),
-                }),
-            );
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 15, Some(NposConsensusEffects { vrf_epoch_seals: vec![proposed], v2_evidence_admissions: Vec::new(), penalty_actions: Vec::new(), }), ));
 
-            ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect("monotonic VRF epoch record extension should validate");
+            block_test_result!(ok => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "monotonic VRF epoch record extension should validate");
         }
 
         #[test]
@@ -20350,28 +18374,15 @@ pub(crate) mod valid {
             let mut world = World::new();
             let existing = vrf_epoch_record_for_test(1, 12);
             world.vrf_epochs.insert(existing.epoch, existing.clone());
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
 
             let mut proposed = existing;
             proposed.seed = [0x99; 32];
             proposed.updated_at_height = 14;
 
-            let block = npos_effects_block(
-                leader.private_key(),
-                15,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: vec![proposed],
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: Vec::new(),
-                }),
-            );
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 15, Some(NposConsensusEffects { vrf_epoch_seals: vec![proposed], v2_evidence_admissions: Vec::new(), penalty_actions: Vec::new(), }), ));
 
-            let err = ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect_err("VRF epoch record rewrite should be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "VRF epoch record rewrite should be rejected");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
         }
 
@@ -20388,31 +18399,10 @@ pub(crate) mod valid {
                 0,
                 npos_vrf_record(0, 2, false, vec![npos_vrf_participant(0, 0xAA, None, 2)]),
             );
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let block = npos_effects_block(
-                leader.private_key(),
-                4,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: vec![npos_vrf_record(
-                        0,
-                        4,
-                        false,
-                        vec![
-                            npos_vrf_participant(0, 0xAA, Some(0xBB), 4),
-                            npos_vrf_participant(1, 0xCC, None, 4),
-                        ],
-                    )],
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: Vec::new(),
-                }),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 4, Some(NposConsensusEffects { vrf_epoch_seals: vec![npos_vrf_record( 0, 4, false, vec![ npos_vrf_participant(0, 0xAA, Some(0xBB), 4), npos_vrf_participant(1, 0xCC, None, 4), ], )], v2_evidence_admissions: Vec::new(), penalty_actions: Vec::new(), }), ));
 
-            ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect("monotonic VRF epoch record extension should validate");
+            block_test_result!(ok => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "monotonic VRF epoch record extension should validate");
         }
 
         #[test]
@@ -20423,28 +18413,10 @@ pub(crate) mod valid {
                 0,
                 npos_vrf_record(0, 2, false, vec![npos_vrf_participant(0, 0xAA, None, 2)]),
             );
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let block = npos_effects_block(
-                leader.private_key(),
-                4,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: vec![npos_vrf_record(
-                        0,
-                        4,
-                        false,
-                        vec![npos_vrf_participant(0, 0xCC, None, 4)],
-                    )],
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: Vec::new(),
-                }),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 4, Some(NposConsensusEffects { vrf_epoch_seals: vec![npos_vrf_record( 0, 4, false, vec![npos_vrf_participant(0, 0xCC, None, 4)], )], v2_evidence_admissions: Vec::new(), penalty_actions: Vec::new(), }), ));
 
-            let err = ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect_err("VRF epoch record rewrite must be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "VRF epoch record rewrite must be rejected");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
         }
 
@@ -20477,97 +18449,40 @@ pub(crate) mod valid {
                     validator_election: None,
                 },
             );
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let block = npos_effects_block(leader.private_key(), 20, None);
 
-            let err = ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect_err("missing deterministic NPoS marker must be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "missing deterministic NPoS marker must be rejected");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
 
-            let exact = npos_effects_block(
-                leader.private_key(),
-                20,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: Vec::new(),
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: vec![npos_marker(7, 20)],
-                }),
-            );
-            ValidBlock::validate_npos_effects_with_state(&exact, &state, None, None)
-                .expect("the exact deterministic NPoS action set must validate");
+            let exact = block_test_expr!(value => npos_effects_block( leader.private_key(), 20, Some(NposConsensusEffects { vrf_epoch_seals: Vec::new(), v2_evidence_admissions: Vec::new(), penalty_actions: vec![npos_marker(7, 20)], }), ));
+            block_test_result!(ok => ValidBlock::validate_npos_effects_with_state(&exact, &state, None, None); "the exact deterministic NPoS action set must validate");
         }
 
         #[test]
         fn validate_npos_effects_rejects_extra_actions() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let block = npos_effects_block(
-                leader.private_key(),
-                2,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: Vec::new(),
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: vec![npos_marker(99, 2)],
-                }),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 2, Some(NposConsensusEffects { vrf_epoch_seals: Vec::new(), v2_evidence_admissions: Vec::new(), penalty_actions: vec![npos_marker(99, 2)], }), ));
 
-            let err = ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect_err("extra deterministic NPoS action must be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "extra deterministic NPoS action must be rejected");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
         }
 
         #[test]
         fn validate_npos_effects_rejects_malformed_actions() {
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
+            let state = block_test_expr!(value => State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ));
             let action = npos_marker(1, 2);
-            let block = npos_effects_block(
-                leader.private_key(),
-                2,
-                Some(NposConsensusEffects {
-                    vrf_epoch_seals: Vec::new(),
-                    v2_evidence_admissions: Vec::new(),
-                    penalty_actions: vec![action.clone(), action],
-                }),
-            );
+            let block = block_test_expr!(value => npos_effects_block( leader.private_key(), 2, Some(NposConsensusEffects { vrf_epoch_seals: Vec::new(), v2_evidence_admissions: Vec::new(), penalty_actions: vec![action.clone(), action], }), ));
 
-            let err = ValidBlock::validate_npos_effects_with_state(&block, &state, None, None)
-                .expect_err("duplicate NPoS actions must be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_npos_effects_with_state(&block, &state, None, None); "duplicate NPoS actions must be rejected");
             assert!(matches!(err, BlockValidationError::NposEffectsInvalid(_)));
         }
 
         #[test]
         fn validate_static_snapshot_rejects_invalid_signature() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
 
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
@@ -20575,383 +18490,112 @@ pub(crate) mod valid {
             let (alice_id, alice_keypair) = gen_account_in("wonderland");
             let (bob_id, _) = gen_account_in("wonderland");
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                alice_id,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "test".to_string())])
-            .sign(alice_keypair.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, alice_id, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "test".to_string())]) .sign(alice_keypair.private_key()));
             let tx = tx.with_authority(bob_id);
             let tx = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             time_handle.advance(Duration::from_millis(1));
-            let builder = BlockBuilder::new_with_time_source(vec![tx], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![tx], time_source.clone()) .chain(0, state.view().latest_block().as_deref()));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let static_data = {
-                let view = state.query_view();
-                ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                )
-                .expect("static state-dependent validation should succeed")
-            };
+            let static_data = block_test_expr!(value => { let view = state.query_view(); block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "static state-dependent validation should succeed") });
             let prepared_txs = ValidBlock::prepare_external_transactions(&signed);
-            let committed_heights = {
-                let transactions_view = state.transactions.view();
-                ValidBlock::committed_heights_for_prepared_transactions(
-                    &prepared_txs,
-                    &transactions_view,
-                )
-            };
+            let committed_heights = block_test_expr!(value => { let transactions_view = state.transactions.view(); ValidBlock::committed_heights_for_prepared_transactions( &prepared_txs, &transactions_view, ) });
             #[cfg(feature = "telemetry")]
             let metrics = Some(&state.telemetry);
             #[cfg(not(feature = "telemetry"))]
             let metrics = ();
 
-            let err = ValidBlock::validate_static_with_snapshot(
-                &signed,
-                state.network_id_ref(),
-                &ALICE_ID,
-                &static_data,
-                &committed_heights,
-                &prepared_txs,
-                metrics,
-            )
-            .expect_err("invalid tx signature should be rejected");
-            assert!(matches!(
-                err,
-                BlockValidationError::TransactionAccept(
-                    AcceptTransactionFail::SignatureVerification(_)
-                )
-            ));
+            let err = block_test_result!(err => ValidBlock::validate_static_with_snapshot( &signed, state.network_id_ref(), &ALICE_ID, &static_data, &committed_heights, &prepared_txs, metrics, ); "invalid tx signature should be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::TransactionAccept( AcceptTransactionFail::SignatureVerification(_) ) ));
         }
 
         #[test]
         fn validate_static_snapshot_rejects_duplicate_signed_transaction_hashes() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
 
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
             let (authority, signer) = gen_account_in("duplicate-check");
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "duplicate".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "duplicate".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             time_handle.advance(Duration::from_millis(1));
-            let builder = BlockBuilder::new_with_time_source(
-                vec![accepted.clone(), accepted],
-                time_source.clone(),
-            )
-            .chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source( vec![accepted.clone(), accepted], time_source.clone(), ) .chain(0, state.view().latest_block().as_deref()));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let static_data = {
-                let view = state.query_view();
-                ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                )
-                .expect("static state-dependent validation should succeed")
-            };
+            let static_data = block_test_expr!(value => { let view = state.query_view(); block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "static state-dependent validation should succeed") });
             let prepared_txs = ValidBlock::prepare_external_transactions(&signed);
-            let committed_heights = {
-                let transactions_view = state.transactions.view();
-                ValidBlock::committed_heights_for_prepared_transactions(
-                    &prepared_txs,
-                    &transactions_view,
-                )
-            };
+            let committed_heights = block_test_expr!(value => { let transactions_view = state.transactions.view(); ValidBlock::committed_heights_for_prepared_transactions( &prepared_txs, &transactions_view, ) });
             #[cfg(feature = "telemetry")]
             let metrics = Some(&state.telemetry);
             #[cfg(not(feature = "telemetry"))]
             let metrics = ();
 
-            let err = ValidBlock::validate_static_with_snapshot(
-                &signed,
-                state.network_id_ref(),
-                &ALICE_ID,
-                &static_data,
-                &committed_heights,
-                &prepared_txs,
-                metrics,
-            )
-            .expect_err("duplicate signed transaction hash should be rejected");
+            let err = block_test_result!(err => ValidBlock::validate_static_with_snapshot( &signed, state.network_id_ref(), &ALICE_ID, &static_data, &committed_heights, &prepared_txs, metrics, ); "duplicate signed transaction hash should be rejected");
             assert!(matches!(err, BlockValidationError::DuplicateTransactions));
         }
 
         #[test]
         fn execution_context_header_rejects_unsupported_bundle_version() {
-            let (_, _, _, block) = signed_default_lane_block_with_execution_context(
-                "execution-context-version",
-                1,
-                |transactions, _, _| {
-                    let external = transactions
-                        .iter()
-                        .map(|transaction| {
-                            ExternalExecutionContext::new(
-                                transaction.hash_as_entrypoint(),
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                            )
-                        })
-                        .collect();
-                    let mut bundle = BlockExecutionContextBundle::new(external);
-                    bundle.version = BLOCK_EXECUTION_CONTEXT_BUNDLE_VERSION_V1 + 1;
-                    bundle
-                },
-            );
+            let (_, _, _, block) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "execution-context-version", 1, |transactions, _, _| { let external = transactions .iter() .map(|transaction| { ExternalExecutionContext::new( transaction.hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, ) }) .collect(); let mut bundle = BlockExecutionContextBundle::new(external); bundle.version = BLOCK_EXECUTION_CONTEXT_BUNDLE_VERSION_V1 + 1; bundle }, ));
 
-            let error = ValidBlock::validate_execution_context_header(&block)
-                .expect_err("unsupported execution-context bundle version must fail closed");
-            assert!(matches!(
-                error,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("unsupported block execution-context bundle version")
-            ));
+            let error = block_test_result!(err => ValidBlock::validate_execution_context_header(&block); "unsupported execution-context bundle version must fail closed");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("unsupported block execution-context bundle version") ));
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_missing_execution_context() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
             let (authority, signer) = gen_account_in("context-check");
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "context".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "context".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
             time_handle.advance(Duration::from_millis(1));
 
-            let new_block = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .sign(leader.private_key()) .unpack(|_| {}));
             let mut signed: SignedBlock = new_block.into();
             signed.set_execution_context(None);
 
-            let err = {
-                let view = state.query_view();
-                match ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                ) {
-                    Ok(_) => panic!("live block without execution context must be rejected"),
-                    Err(err) => err,
-                }
-            };
-            assert!(matches!(
-                err,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("missing execution context")
-            ));
+            let err = block_test_expr!(value => { let view = state.query_view(); match legacy_static_validation(&signed, &topology, &view, &time_source) { Ok(_) => panic!("live block without execution context must be rejected"), Err(err) => err, } });
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("missing execution context") ));
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_execution_context_route_mismatch() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
             let (authority, signer) = gen_account_in("context-check");
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "context".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "context".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             time_handle.advance(Duration::from_millis(1));
 
-            let ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-                state
-                    .lane_incarnation_at_height(LaneId::SINGLE, 2)
-                    .expect("default lane incarnation at candidate height"),
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
-            let wrong_context =
-                BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                    tx.hash_as_entrypoint(),
-                    LaneId::new(7),
-                    DataSpaceId::UNIVERSAL,
-                )])
-                .with_lane_payload_ownerships(vec![ownership]);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(wrong_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, block_test_result!(ok => state .lane_incarnation_at_height(LaneId::SINGLE, 2); "default lane incarnation at candidate height"), vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
+            let wrong_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( tx.hash_as_entrypoint(), LaneId::new(7), DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]));
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(wrong_context)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let err = {
-                let view = state.query_view();
-                match ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                ) {
-                    Ok(_) => {
-                        panic!("live block with mismatched execution context must be rejected")
-                    }
-                    Err(err) => err,
-                }
-            };
-            assert!(matches!(
-                err,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("route mismatch")
-            ));
+            let err = block_test_expr!(value => { let view = state.query_view(); match legacy_static_validation(&signed, &topology, &view, &time_source) { Ok(_) => { panic!("live block with mismatched execution context must be rejected") } Err(err) => err, } });
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("route mismatch") ));
         }
 
         #[test]
         fn validate_static_state_dependent_accepts_lane_payload_ownership_context() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-valid",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context_at_slot(
-                                2,
-                                0,
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                1,
-                                0,
-                                vec![0],
-                                vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                                validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-valid", 1, |transactions, validators, lane_incarnation| { BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context_at_slot( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, 1, 0, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ), ]) }, ));
 
             let view = state.query_view();
-            ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect("matching lane payload ownership must validate");
+            block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "matching lane payload ownership must validate");
         }
 
         #[test]
@@ -20961,340 +18605,90 @@ pub(crate) mod valid {
                 let mut nexus = state.nexus.write();
                 nexus.enabled = false;
             }
-            assert_eq!(
-                crate::state::consensus_lane_dataspace_at_height(
-                    LaneId::SINGLE,
-                    &state.nexus_snapshot(),
-                    2,
-                ),
-                Some(DataSpaceId::UNIVERSAL)
-            );
-            let signed = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "single-lane-payload-context-with-nexus-disabled",
-                1,
-                None,
-            );
+            block_test_check!(eq => crate::state::consensus_lane_dataspace_at_height( LaneId::SINGLE, &state.nexus_snapshot(), 2, ), Some(DataSpaceId::UNIVERSAL));
+            let signed = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "single-lane-payload-context-with-nexus-disabled", 1, None, ));
 
             let view = state.query_view();
-            ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect("disabled Nexus must retain the canonical single-lane route");
+            block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "disabled Nexus must retain the canonical single-lane route");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_nonzero_planner_origin_lane_view() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-nonzero-origin-view",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        let ownership = sample_lane_payload_ownership_for_context_at_slot(
-                            2,
-                            0,
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                            lane_incarnation,
-                            1,
-                            1,
-                            vec![0],
-                            vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                            validators,
-                        );
-                        ownership
-                            .validate_replay_material()
-                            .expect("nonzero lane-view fixture must carry fresh replay hashes");
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![ownership])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-nonzero-origin-view", 1, |transactions, validators, lane_incarnation| { let ownership = sample_lane_payload_ownership_for_context_at_slot( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, 1, 1, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ); block_test_result!(ok => ownership .validate_replay_material(); "nonzero lane-view fixture must carry fresh replay hashes"); BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]) }, ));
 
             let view = state.query_view();
-            let error = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("planner-origin lane payloads must start at lane view zero");
-            assert!(
-                matches!(
-                    error,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("must originate at lane-local view zero")
-                ),
-                "unexpected nonzero lane-view rejection: {error}"
-            );
+            let error = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "planner-origin lane payloads must start at lane view zero");
+            block_test_check!(bool => matches!( error, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("must originate at lane-local view zero") ), "unexpected nonzero lane-view rejection: {error}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_reused_lane_payload_artifact_height() {
             let (state, kura, topology, time_source, leader) = lane_payload_context_fixture();
-            let first = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-artifact-first",
-                2,
-                None,
-            );
-            let committed_first = ValidBlock::new_unverified_for_tests(first.clone())
-                .commit_unchecked()
-                .unpack(|_| {});
+            let first = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-artifact-first", 2, None, ));
+            let committed_first = block_test_expr!(value => ValidBlock::new_unverified_for_tests(first.clone()) .commit_unchecked() .unpack(|_| {}));
             {
                 let mut state_block = state.block(committed_first.as_ref().header());
-                let _ = state_block
-                    .apply_without_execution(&committed_first, topology.as_ref().to_owned());
-                state_block
-                    .commit()
-                    .expect("commit first lane artifact block");
+                let _ = block_test_expr!(value => state_block .apply_without_execution(&committed_first, topology.as_ref().to_owned()));
+                block_test_result!(ok => state_block .commit(); "commit first lane artifact block");
             }
-            kura.store_block(Arc::new(first))
-                .expect("store first lane artifact block");
-            assert!(
-                kura.read_lane_block_artifact(LaneId::SINGLE, 2).is_some(),
-                "test setup should persist the first lane-local artifact"
-            );
+            block_test_result!(ok => kura.store_block(Arc::new(first)); "store first lane artifact block");
+            block_test_check!(bool => kura.read_lane_block_artifact(LaneId::SINGLE, 2).is_some(), "test setup should persist the first lane-local artifact");
 
-            let second = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-artifact-reuse",
-                2,
-                None,
-            );
+            let second = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-artifact-reuse", 2, None, ));
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &second,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("reused lane-local artifact height must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("reuses committed lane artifact")
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&second, &topology, &view, &time_source); "reused lane-local artifact height must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("reuses committed lane artifact") ), "unexpected validation error: {err:?}");
         }
 
         #[test]
         fn validate_execution_context_requires_exact_canonical_lane_predecessor() {
             let (state, kura, topology, time_source, leader) = lane_payload_context_fixture();
-            let mut first = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-predecessor-first",
-                1,
-                None,
-            );
-            let predecessor_descriptor_hash = first
-                .execution_context()
-                .expect("first execution context")
-                .lane_payload_ownerships
-                .first()
-                .and_then(|ownership| ownership.lane_block_descriptor_hash)
-                .expect("first lane descriptor hash");
-            let predecessor_ownership = first
-                .execution_context()
-                .expect("first execution context")
-                .lane_payload_ownerships[0]
-                .clone();
-            let predecessor_proposal =
-                native_amx_coordinator_proposal_from_ownership(&predecessor_ownership)
-                    .expect("first lane proposal reconstructs");
-            let entrypoint_hashes = first
-                .external_entrypoints_cloned()
-                .map(|entrypoint| entrypoint.hash())
-                .collect::<Vec<_>>();
-            first
-                .set_transaction_results(
-                    Vec::new(),
-                    &entrypoint_hashes,
-                    vec![Ok(DataTriggerSequence::default())],
-                )
-                .expect("attach canonical predecessor results");
-            let committed_first = ValidBlock::new_unverified_for_tests(first.clone())
-                .commit_unchecked()
-                .unpack(|_| {});
+            let mut first = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-predecessor-first", 1, None, ));
+            let predecessor_descriptor_hash = block_test_result!(ok => first .execution_context() .expect("first execution context") .lane_payload_ownerships .first() .and_then(|ownership| ownership.lane_block_descriptor_hash); "first lane descriptor hash");
+            let predecessor_ownership =
+                block_test_result!(ok => first .execution_context(); "first execution context")
+                    .lane_payload_ownerships[0]
+                    .clone();
+            let predecessor_proposal = block_test_result!(ok => native_amx_coordinator_proposal_from_ownership(&predecessor_ownership); "first lane proposal reconstructs");
+            let entrypoint_hashes = block_test_expr!(value => first .external_entrypoints_cloned() .map(|entrypoint| entrypoint.hash()) .collect::<Vec<_>>());
+            block_test_result!(ok => first .set_transaction_results( Vec::new(), &entrypoint_hashes, vec![Ok(DataTriggerSequence::default())], ); "attach canonical predecessor results");
+            let committed_first = block_test_expr!(value => ValidBlock::new_unverified_for_tests(first.clone()) .commit_unchecked() .unpack(|_| {}));
             {
                 let mut state_block = state.block(committed_first.as_ref().header());
-                let _ = state_block
-                    .apply_without_execution(&committed_first, topology.as_ref().to_owned());
-                state_block
-                    .commit()
-                    .expect("commit first lane predecessor block");
+                let _ = block_test_expr!(value => state_block .apply_without_execution(&committed_first, topology.as_ref().to_owned()));
+                block_test_result!(ok => state_block .commit(); "commit first lane predecessor block");
             }
-            kura.store_block(Arc::new(first))
-                .expect("store first lane predecessor artifact");
+            block_test_result!(ok => kura.store_block(Arc::new(first)); "store first lane predecessor artifact");
 
-            let exact_predecessor = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-predecessor-exact",
-                2,
-                Some(predecessor_descriptor_hash),
-            );
+            let exact_predecessor = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-predecessor-exact", 2, Some(predecessor_descriptor_hash), ));
             let view = state.query_view();
-            let err = ValidBlock::validate_execution_context_with_state(
-                &exact_predecessor,
-                &topology,
-                &view,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("a predecessor ownership artifact without application must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("has no canonical predecessor application receipt")
-                ),
-                "unexpected unapplied-predecessor validation error: {err:?}"
-            );
+            let err = block_test_result!(err => ValidBlock::validate_execution_context_with_state( &exact_predecessor, &topology, &view, ConsensusValidationProfile::LegacyLive, ); "a predecessor ownership artifact without application must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("has no canonical predecessor application receipt") ), "unexpected unapplied-predecessor validation error: {err:?}");
 
-            let v2_profile = ConsensusValidationProfile::SumeragiV2 {
-                block_cadence: Duration::from_millis(1),
-                context: SumeragiV2ValidationContext::for_body_without_context_bound_attachments(
-                    &exact_predecessor,
-                ),
-            };
-            ValidBlock::validate_execution_context_with_state(
-                &exact_predecessor,
-                &topology,
-                &view,
-                v2_profile.clone(),
-            )
-            .expect(
-                "Sumeragi v2 accepts the exact canonical raw predecessor while its receipt catches up",
-            );
+            let v2_profile = block_test_expr!(value => ConsensusValidationProfile::SumeragiV2 { block_cadence: Duration::from_millis(1), context: SumeragiV2ValidationContext::for_body_without_context_bound_attachments( &exact_predecessor, ), });
+            block_test_result!(ok => ValidBlock::validate_execution_context_with_state( &exact_predecessor, &topology, &view, v2_profile.clone(), ); "Sumeragi v2 accepts the exact canonical raw predecessor while its receipt catches up",);
 
-            let wrong_raw_predecessor = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-predecessor-wrong-raw",
-                2,
-                None,
-            );
-            let err = ValidBlock::validate_execution_context_with_state(
-                &wrong_raw_predecessor,
-                &topology,
-                &view,
-                v2_profile,
-            )
-            .expect_err("Sumeragi v2 must not accept a differently bound raw predecessor");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("has no canonical predecessor application receipt")
-                ),
-                "unexpected wrong raw-predecessor validation error: {err:?}"
-            );
+            let wrong_raw_predecessor = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-predecessor-wrong-raw", 2, None, ));
+            let err = block_test_result!(err => ValidBlock::validate_execution_context_with_state( &wrong_raw_predecessor, &topology, &view, v2_profile, ); "Sumeragi v2 must not accept a differently bound raw predecessor");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("has no canonical predecessor application receipt") ), "unexpected wrong raw-predecessor validation error: {err:?}");
 
-            kura.persist_lane_block_application_receipt(&predecessor_proposal)
-                .expect("persist first lane predecessor application receipt");
-            assert!(
-                kura.lane_block_application_receipt_available(&predecessor_proposal),
-                "test setup must expose an applied canonical predecessor"
-            );
+            block_test_result!(ok => kura.persist_lane_block_application_receipt(&predecessor_proposal); "persist first lane predecessor application receipt");
+            block_test_check!(bool => kura.lane_block_application_receipt_available(&predecessor_proposal), "test setup must expose an applied canonical predecessor");
 
-            let wrong_predecessor = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-predecessor-wrong",
-                2,
-                None,
-            );
-            let err = ValidBlock::validate_execution_context_with_state(
-                &wrong_predecessor,
-                &topology,
-                &view,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("a self-consistent but wrong predecessor hash must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("does not extend the exact applied canonical predecessor")
-                ),
-                "unexpected wrong-predecessor validation error: {err:?}"
-            );
+            let wrong_predecessor = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-predecessor-wrong", 2, None, ));
+            let err = block_test_result!(err => ValidBlock::validate_execution_context_with_state( &wrong_predecessor, &topology, &view, ConsensusValidationProfile::LegacyLive, ); "a self-consistent but wrong predecessor hash must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("does not extend the exact applied canonical predecessor") ), "unexpected wrong-predecessor validation error: {err:?}");
 
-            ValidBlock::validate_execution_context_with_state(
-                &exact_predecessor,
-                &topology,
-                &view,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect("the exact same-incarnation canonical predecessor must validate");
+            block_test_result!(ok => ValidBlock::validate_execution_context_with_state( &exact_predecessor, &topology, &view, ConsensusValidationProfile::LegacyLive, ); "the exact same-incarnation canonical predecessor must validate");
         }
 
         #[test]
         fn validate_execution_context_rejects_missing_canonical_lane_predecessor() {
             let (state, _kura, topology, time_source, leader) = lane_payload_context_fixture();
-            let signed = signed_lane_payload_context_block(
-                &state,
-                &topology,
-                &leader,
-                &time_source,
-                "lane-payload-predecessor-missing",
-                2,
-                None,
-            );
+            let signed = block_test_expr!(value => signed_lane_payload_context_block( &state, &topology, &leader, &time_source, "lane-payload-predecessor-missing", 2, None, ));
             let view = state.query_view();
-            let err = ValidBlock::validate_execution_context_with_state(
-                &signed,
-                &topology,
-                &view,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("lane-local height two without height one must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("has no canonical predecessor application receipt")
-                ),
-                "unexpected missing-predecessor validation error: {err:?}"
-            );
+            let err = block_test_result!(err => ValidBlock::validate_execution_context_with_state( &signed, &topology, &view, ConsensusValidationProfile::LegacyLive, ); "lane-local height two without height one must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("has no canonical predecessor application receipt") ), "unexpected missing-predecessor validation error: {err:?}");
         }
 
         fn assert_lane_payload_ownership_context_rejected(
@@ -21302,51 +18696,11 @@ pub(crate) mod valid {
             mutate: impl FnOnce(&mut SumeragiLanePayloadOwnership),
             expected_message: &str,
         ) {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    label,
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        let mut ownership = sample_lane_payload_ownership_for_context(
-                            2,
-                            0,
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                            lane_incarnation,
-                            vec![0],
-                            vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                            validators,
-                        );
-                        mutate(&mut ownership);
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![ownership])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( label, 1, |transactions, validators, lane_incarnation| { let mut ownership = sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ); mutate(&mut ownership); BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("tampered lane payload ownership must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains(expected_message)
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "tampered lane payload ownership must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains(expected_message) ), "unexpected validation error: {err:?}");
         }
 
         #[test]
@@ -21399,55 +18753,11 @@ pub(crate) mod valid {
 
         #[test]
         fn validate_static_state_dependent_rejects_lane_block_descriptor_validator_set_drift() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-descriptor-validator-drift",
-                    1,
-                    |transactions, _validators, lane_incarnation| {
-                        let wrong_validator =
-                            crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-                        let wrong_validators =
-                            vec![PeerId::new(wrong_validator.public_key().clone())];
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context(
-                                2,
-                                0,
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                vec![0],
-                                vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                                &wrong_validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-descriptor-validator-drift", 1, |transactions, _validators, lane_incarnation| { let wrong_validator = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal); let wrong_validators = vec![PeerId::new(wrong_validator.public_key().clone())]; BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], &wrong_validators, ), ]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("validator-set drift in lane descriptor must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("lane block descriptor validator set mismatch")
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "validator-set drift in lane descriptor must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("lane block descriptor validator set mismatch") ), "unexpected validation error: {err:?}");
         }
 
         #[test]
@@ -21465,9 +18775,7 @@ pub(crate) mod valid {
                 "lane-payload-context-stale-incarnation",
                 |ownership| {
                     ownership.lane_incarnation = Hash::new(b"retired lane incarnation");
-                    let replay_hashes = ownership
-                        .compute_replay_hashes()
-                        .expect("stale-incarnation replay material remains internally consistent");
+                    let replay_hashes = block_test_result!(ok => ownership .compute_replay_hashes(); "stale-incarnation replay material remains internally consistent");
                     ownership.subject_hash = replay_hashes.subject_hash;
                     ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
                     ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
@@ -21480,98 +18788,20 @@ pub(crate) mod valid {
 
         #[test]
         fn validate_execution_context_rejects_pk2_chain_subject_hash_exception() {
-            let (state, topology, _time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-pk2-subject-reject",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        let mut ownership = sample_lane_payload_ownership_for_context_at_slot(
-                            2,
-                            0,
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                            lane_incarnation,
-                            1,
-                            0,
-                            vec![0],
-                            vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                            validators,
-                        );
-                        ownership.subject_hash = Hash::new(b"pk2-chain-subject-tamper");
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![ownership])
-                    },
-                );
+            let (state, topology, _time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-pk2-subject-reject", 1, |transactions, validators, lane_incarnation| { let mut ownership = sample_lane_payload_ownership_for_context_at_slot( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, 1, 0, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ); ownership.subject_hash = Hash::new(b"pk2-chain-subject-tamper"); BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]) }, ));
             let view = state.query_view();
 
-            let err = ValidBlock::validate_execution_context_with_state(
-                &signed,
-                &topology,
-                &view,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("network identity must never weaken current lane replay validation");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("subject hash mismatch")
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => ValidBlock::validate_execution_context_with_state( &signed, &topology, &view, ConsensusValidationProfile::LegacyLive, ); "network identity must never weaken current lane replay validation");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("subject hash mismatch") ), "unexpected validation error: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_lane_payload_ownership_candidate_hash_drift() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-candidate-hash-drift",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context(
-                                2,
-                                0,
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                vec![0],
-                                vec![Hash::new(b"wrong lane candidate hash")],
-                                validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-candidate-hash-drift", 1, |transactions, validators, lane_incarnation| { BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, vec![0], vec![Hash::new(b"wrong lane candidate hash")], validators, ), ]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("candidate-hash drift must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("accepted transaction hashes mismatch")
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "candidate-hash drift must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("accepted transaction hashes mismatch") ), "unexpected validation error: {err:?}");
         }
 
         #[test]
@@ -21594,163 +18824,36 @@ pub(crate) mod valid {
 
         #[test]
         fn validate_static_state_dependent_rejects_lane_payload_ownership_route_mismatch() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-route-mismatch",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context(
-                                2,
-                                0,
-                                LaneId::new(3),
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                vec![0],
-                                vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                                validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-route-mismatch", 1, |transactions, validators, lane_incarnation| { BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context( 2, 0, LaneId::new(3), DataSpaceId::UNIVERSAL, lane_incarnation, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ), ]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("ownership lane/dataspace drift must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("lane payload ownership")
-                            && message.contains("does not target the active proposal-height lane route")
-                ),
-                "unexpected ownership-route rejection: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "ownership lane/dataspace drift must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("lane payload ownership") && message.contains("does not target the active proposal-height lane route") ), "unexpected ownership-route rejection: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_partial_lane_payload_ownership_coverage() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-partial",
-                    2,
-                    |transactions, validators, lane_incarnation| {
-                        BlockExecutionContextBundle::new(vec![
-                            ExternalExecutionContext::new(
-                                transactions[0].hash_as_entrypoint(),
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                            ),
-                            ExternalExecutionContext::new(
-                                transactions[1].hash_as_entrypoint(),
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                            ),
-                        ])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context(
-                                2,
-                                0,
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                vec![0],
-                                vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                                validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-partial", 2, |transactions, validators, lane_incarnation| { BlockExecutionContextBundle::new(vec![ ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, ), ExternalExecutionContext::new( transactions[1].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, ), ]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, vec![0], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ), ]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("partial lane payload ownership coverage must be rejected");
-            assert!(
-                matches!(
-                err,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("lane payload ownerships do not cover execution context index")
-                ),
-                "unexpected validation error: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "partial lane payload ownership coverage must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("lane payload ownerships do not cover execution context index") ), "unexpected validation error: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_out_of_range_lane_payload_ownership_index() {
-            let (state, topology, time_source, signed) =
-                signed_default_lane_block_with_execution_context(
-                    "lane-payload-context-out-of-range",
-                    1,
-                    |transactions, validators, lane_incarnation| {
-                        BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                            transactions[0].hash_as_entrypoint(),
-                            LaneId::SINGLE,
-                            DataSpaceId::UNIVERSAL,
-                        )])
-                        .with_lane_payload_ownerships(vec![
-                            sample_lane_payload_ownership_for_context(
-                                2,
-                                0,
-                                LaneId::SINGLE,
-                                DataSpaceId::UNIVERSAL,
-                                lane_incarnation,
-                                vec![1],
-                                vec![Hash::from(transactions[0].hash_as_entrypoint())],
-                                validators,
-                            ),
-                        ])
-                    },
-                );
+            let (state, topology, time_source, signed) = block_test_expr!(value => signed_default_lane_block_with_execution_context( "lane-payload-context-out-of-range", 1, |transactions, validators, lane_incarnation| { BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( transactions[0].hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, lane_incarnation, vec![1], vec![Hash::from(transactions[0].hash_as_entrypoint())], validators, ), ]) }, ));
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("out-of-range lane ownership indices must be rejected");
-            assert!(matches!(
-                err,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("entrypoint index 1 is out of bounds")
-            ));
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "out-of-range lane ownership indices must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("entrypoint index 1 is out of bounds") ));
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_committed_context_when_policy_derives_default() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
+            let key_pairs = block_test_expr!(value => vec![crate::block::checked_keypair_with_algorithm( Algorithm::BlsNormal, )]);
             let topology = test_topology_with_keys(&key_pairs);
             let leader = &key_pairs[0];
 
@@ -21772,109 +18875,34 @@ pub(crate) mod valid {
             let paynet_dataspace = DataSpaceId::new(10);
             {
                 let mut nexus = state.nexus.write();
-                nexus.lane_catalog = LaneCatalog::new(
-                    nonzero!(4_u32),
-                    vec![
-                        LaneConfig::default(),
-                        LaneConfig {
-                            id: paynet_lane,
-                            dataspace_id: paynet_dataspace,
-                            alias: "paynet".to_owned(),
-                            ..LaneConfig::default()
-                        },
-                    ],
-                )
-                .expect("lane catalog");
-                nexus.dataspace_catalog = DataSpaceCatalog::new(vec![
-                    DataSpaceMetadata::default(),
-                    DataSpaceMetadata {
-                        id: paynet_dataspace,
-                        alias: "paynet".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("dataspace catalog");
+                nexus.lane_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(4_u32), vec![ LaneConfig::default(), LaneConfig { id: paynet_lane, dataspace_id: paynet_dataspace, alias: "paynet".to_owned(), ..LaneConfig::default() }, ], ); "lane catalog");
+                nexus.dataspace_catalog = block_test_result!(ok => DataSpaceCatalog::new(vec![ DataSpaceMetadata::default(), DataSpaceMetadata { id: paynet_dataspace, alias: "paynet".to_owned(), description: None, fault_tolerance: 1, }, ]); "dataspace catalog");
             }
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "context".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "context".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             time_handle.advance(Duration::from_millis(1));
 
-            let ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                paynet_lane,
-                paynet_dataspace,
-                static_test_lane_incarnation(
-                    state.network_id_ref(),
-                    &state.nexus_snapshot().lane_catalog,
-                    paynet_lane,
-                ),
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
-            let execution_context =
-                BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                    tx.hash_as_entrypoint(),
-                    paynet_lane,
-                    paynet_dataspace,
-                )])
-                .with_lane_payload_ownerships(vec![ownership]);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, paynet_lane, paynet_dataspace, static_test_lane_incarnation( state.network_id_ref(), &state.nexus_snapshot().lane_catalog, paynet_lane, ), vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( tx.hash_as_entrypoint(), paynet_lane, paynet_dataspace, )]) .with_lane_payload_ownerships(vec![ownership]));
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("default-routed transactions must not accept arbitrary durable routing");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains(
-                            "does not target the active proposal-height lane route"
-                        )
-                ),
-                "unexpected committed-route rejection: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "default-routed transactions must not accept arbitrary durable routing",);
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains( "does not target the active proposal-height lane route" ) ), "unexpected committed-route rejection: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_native_amx_participant_leg_mismatch() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             let leader = &key_pairs[0];
 
             let first_dataspace = DataSpaceId::new(7);
@@ -21885,158 +18913,47 @@ pub(crate) mod valid {
             {
                 let mut nexus = state.nexus_snapshot();
                 nexus.enabled = true;
-                nexus.lane_catalog = LaneCatalog::new(
-                    nonzero!(4_u32),
-                    vec![
-                        LaneConfig::default(),
-                        LaneConfig {
-                            id: LaneId::new(2),
-                            dataspace_id: first_dataspace,
-                            alias: "first".to_owned(),
-                            ..LaneConfig::default()
-                        },
-                        LaneConfig {
-                            id: LaneId::new(3),
-                            dataspace_id: second_dataspace,
-                            alias: "second".to_owned(),
-                            ..LaneConfig::default()
-                        },
-                    ],
-                )
-                .expect("lane catalog");
+                nexus.lane_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(4_u32), vec![ LaneConfig::default(), LaneConfig { id: LaneId::new(2), dataspace_id: first_dataspace, alias: "first".to_owned(), ..LaneConfig::default() }, LaneConfig { id: LaneId::new(3), dataspace_id: second_dataspace, alias: "second".to_owned(), ..LaneConfig::default() }, ], ); "lane catalog");
                 nexus.lane_config =
                     iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
-                nexus.dataspace_catalog = DataSpaceCatalog::new(vec![
-                    DataSpaceMetadata::default(),
-                    DataSpaceMetadata {
-                        id: first_dataspace,
-                        alias: "acme".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                    DataSpaceMetadata {
-                        id: second_dataspace,
-                        alias: "bank".to_owned(),
-                        description: None,
-                        fault_tolerance: 1,
-                    },
-                ])
-                .expect("dataspace catalog");
-                state
-                    .set_nexus(nexus)
-                    .expect("pre-genesis native AMX test catalog must install atomically");
+                nexus.dataspace_catalog = block_test_result!(ok => DataSpaceCatalog::new(vec![ DataSpaceMetadata::default(), DataSpaceMetadata { id: first_dataspace, alias: "acme".to_owned(), description: None, fault_tolerance: 1, }, DataSpaceMetadata { id: second_dataspace, alias: "bank".to_owned(), description: None, fault_tolerance: 1, }, ]); "dataspace catalog");
+                block_test_result!(ok => state .set_nexus(nexus); "pre-genesis native AMX test catalog must install atomically");
             }
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
-            let _prev_hash = commit_block_with_applied_lane_predecessors(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                &[
-                    (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    (LaneId::new(2), first_dataspace),
-                    (LaneId::new(3), second_dataspace),
-                ],
-            );
+            let _prev_hash = block_test_expr!(value => commit_block_with_applied_lane_predecessors( &state, &kura, &topology, leader.private_key(), &[ (LaneId::SINGLE, DataSpaceId::UNIVERSAL), (LaneId::new(2), first_dataspace), (LaneId::new(3), second_dataspace), ], ));
 
             let (authority, signer) = gen_account_in("context-check");
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([
-                InstructionBox::from(Register::domain(Domain::new(
-                    DomainId::try_new("merchant", "acme").expect("domain id"),
-                ))),
-                InstructionBox::from(Register::domain(Domain::new(
-                    DomainId::try_new("treasury", "bank").expect("domain id"),
-                ))),
-            ])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([ InstructionBox::from(Register::domain(Domain::new( DomainId::try_new("merchant", "acme").expect("domain id"), ))), InstructionBox::from(Register::domain(Domain::new( DomainId::try_new("treasury", "bank").expect("domain id"), ))), ]) .sign(signer.private_key()));
             let accepted_for_plan = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-            let plan = {
-                let view = state.view();
-                crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                    &view.nexus,
-                    &accepted_for_plan,
-                    view.world(),
-                    u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX),
-                    2,
-                )
-                .expect("mixed dataspace write targets should build a native AMX plan")
-            };
+            let plan = block_test_expr!(value => { let view = state.view(); block_test_result!(ok => crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height( &view.nexus, &accepted_for_plan, view.world(), u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX), 2, ); "mixed dataspace write targets should build a native AMX plan") });
             assert!(matches!(plan, crate::queue::RoutingPlan::NativeAmx(_)));
             let mut context =
                 crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan);
             let coordinator_lane = context.lane_id;
             let coordinator_dataspace = context.dataspace_id;
-            let stale_participant = context
-                .routing_plan_legs
-                .iter_mut()
-                .find(|leg| {
-                    leg.role == ExternalExecutionRouteRole::Participant
-                        && leg.dataspace_id == second_dataspace
-                })
-                .expect("native AMX context should include second dataspace participant");
+            let stale_participant = block_test_result!(ok => context .routing_plan_legs .iter_mut() .find(|leg| { leg.role == ExternalExecutionRouteRole::Participant && leg.dataspace_id == second_dataspace }); "native AMX context should include second dataspace participant");
             stale_participant.lane_id = LaneId::new(99);
-            let mut ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                coordinator_lane,
-                coordinator_dataspace,
-                state
-                    .lane_incarnation_at_height(coordinator_lane, 2)
-                    .expect("native AMX coordinator incarnation at candidate height"),
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, coordinator_lane, coordinator_dataspace, block_test_result!(ok => state .lane_incarnation_at_height(coordinator_lane, 2); "native AMX coordinator incarnation at candidate height"), vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
             bind_applied_lane_predecessor(&kura, &mut ownership);
-            let execution_context = BlockExecutionContextBundle::new(vec![context])
-                .with_lane_payload_ownerships(vec![ownership]);
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![context]) .with_lane_payload_ownerships(vec![ownership]));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
             time_handle.advance(Duration::from_millis(1));
 
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("stale Native AMX participant leg must be rejected");
-            assert!(matches!(
-                err,
-                BlockValidationError::ExecutionContextInvalid(ref message)
-                    if message.contains("routing plan legs mismatch")
-            ));
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "stale Native AMX participant leg must be rejected");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("routing plan legs mismatch") ));
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_stale_default_context_for_elastic_route() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             let leader = &key_pairs[0];
 
             let mut world = World::new();
@@ -22044,41 +18961,15 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             install_live_test_elastic_lane(&state);
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
-            let _prev_hash = commit_block_with_applied_lane_predecessors(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                &[
-                    (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    (LaneId::new(1), DataSpaceId::UNIVERSAL),
-                ],
-            );
+            let _prev_hash = block_test_expr!(value => commit_block_with_applied_lane_predecessors( &state, &kura, &topology, leader.private_key(), &[ (LaneId::SINGLE, DataSpaceId::UNIVERSAL), (LaneId::new(1), DataSpaceId::UNIVERSAL), ], ));
 
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             let mut selected = None;
             for attempt in 0..128 {
                 let (authority, signer) = gen_account_in(&format!("elastic-context-{attempt}"));
-                let tx = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &time_source,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(Level::INFO, format!("elastic-context-{attempt}"))])
-                .sign(signer.private_key());
+                let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, format!("elastic-context-{attempt}"))]) .sign(signer.private_key()));
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-                let plan = {
-                    let view = state.view();
-                    crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                        &view.nexus,
-                        &accepted,
-                        view.world(),
-                        u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX),
-                        2,
-                    )
-                    .expect("default elastic route resolves")
-                };
+                let plan = block_test_expr!(value => { let view = state.view(); block_test_result!(ok => crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height( &view.nexus, &accepted, view.world(), u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX), 2, ); "default elastic route resolves") });
                 if plan.coordinator_route().lane_id == LaneId::new(1) {
                     selected = Some(tx);
                     break;
@@ -22089,68 +18980,23 @@ pub(crate) mod valid {
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             time_handle.advance(Duration::from_millis(1));
 
-            let mut ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-                state
-                    .lane_incarnation_at_height(LaneId::SINGLE, 2)
-                    .expect("default lane incarnation at candidate height"),
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, LaneId::SINGLE, DataSpaceId::UNIVERSAL, block_test_result!(ok => state .lane_incarnation_at_height(LaneId::SINGLE, 2); "default lane incarnation at candidate height"), vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
             bind_applied_lane_predecessor(&kura, &mut ownership);
-            let stale_default_context =
-                BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new(
-                    tx.hash_as_entrypoint(),
-                    LaneId::SINGLE,
-                    DataSpaceId::UNIVERSAL,
-                )])
-                .with_lane_payload_ownerships(vec![ownership]);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(stale_default_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let stale_default_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ExternalExecutionContext::new( tx.hash_as_entrypoint(), LaneId::SINGLE, DataSpaceId::UNIVERSAL, )]) .with_lane_payload_ownerships(vec![ownership]));
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(stale_default_context)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("elastic-routed transactions must reject stale default-lane context");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("execution context routing mismatch at index 0")
-                            && message.contains("expected lane 1 dataspace 0")
-                            && message.contains("got lane 0 dataspace 0")
-                ),
-                "unexpected stale-default-route rejection: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "elastic-routed transactions must reject stale default-lane context");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("execution context routing mismatch at index 0") && message.contains("expected lane 1 dataspace 0") && message.contains("got lane 0 dataspace 0") ), "unexpected stale-default-route rejection: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_accepts_live_autoscale_elastic_context() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             let leader = &key_pairs[0];
 
             let mut world = World::new();
@@ -22158,45 +19004,16 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             install_live_test_elastic_lane(&state);
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
-            let _prev_hash = commit_block_with_applied_lane_predecessors(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                &[
-                    (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    (LaneId::new(1), DataSpaceId::UNIVERSAL),
-                ],
-            );
+            let _prev_hash = block_test_expr!(value => commit_block_with_applied_lane_predecessors( &state, &kura, &topology, leader.private_key(), &[ (LaneId::SINGLE, DataSpaceId::UNIVERSAL), (LaneId::new(1), DataSpaceId::UNIVERSAL), ], ));
 
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             let mut selected = None;
             for attempt in 0..128 {
                 let (authority, signer) =
                     gen_account_in(&format!("elastic-context-valid-{attempt}"));
-                let tx = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &time_source,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
-                    format!("elastic-context-valid-{attempt}"),
-                )])
-                .sign(signer.private_key());
+                let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new( Level::INFO, format!("elastic-context-valid-{attempt}"), )]) .sign(signer.private_key()));
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-                let plan = {
-                    let view = state.view();
-                    crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                        &view.nexus,
-                        &accepted,
-                        view.world(),
-                        u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX),
-                        2,
-                    )
-                    .expect("default elastic route resolves")
-                };
+                let plan = block_test_expr!(value => { let view = state.view(); block_test_result!(ok => crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height( &view.nexus, &accepted, view.world(), u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX), 2, ); "default elastic route resolves") });
                 if plan.coordinator_route().lane_id == LaneId::new(1) {
                     selected = Some((tx, plan));
                     break;
@@ -22209,87 +19026,30 @@ pub(crate) mod valid {
             time_handle.advance(Duration::from_millis(1));
 
             let coordinator = plan.coordinator_route();
-            let lane_incarnation = state
-                .lane_incarnation_at_height(coordinator.lane_id, 2)
-                .expect("elastic lane incarnation at candidate height");
+            let lane_incarnation = block_test_result!(ok => state .lane_incarnation_at_height(coordinator.lane_id, 2); "elastic lane incarnation at candidate height");
             let descriptor_validators =
                 state.authoritative_lane_peer_ids_at_height(coordinator.lane_id, 2);
-            let mut ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                coordinator.lane_id,
-                coordinator.dataspace_id,
-                lane_incarnation,
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                &descriptor_validators,
-            );
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, coordinator.lane_id, coordinator.dataspace_id, lane_incarnation, vec![0], vec![Hash::from(tx.hash_as_entrypoint())], &descriptor_validators, ));
             bind_applied_lane_predecessor(&kura, &mut ownership);
-            let execution_context = BlockExecutionContextBundle::new(vec![
-                crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan),
-            ])
-            .with_lane_payload_ownerships(vec![ownership]);
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan), ]) .with_lane_payload_ownerships(vec![ownership]));
             let proof_policies =
                 crate::da::proof_policy_bundle(&state.nexus_snapshot().lane_config);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context))
-                .with_da_proof_policies(Some(proof_policies));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)) .with_da_proof_policies(Some(proof_policies)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect("live autoscale elastic execution context must validate");
+            block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "live autoscale elastic execution context must validate");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_stale_geometry_da_proof_policy_hash() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
             let stale_lane = LaneId::new(1);
-            let stale_geometry_catalog = LaneCatalog::new(
-                nonzero!(2_u32),
-                vec![
-                    LaneConfig::default(),
-                    LaneConfig {
-                        id: stale_lane,
-                        alias: "stale-proof-policy".to_owned(),
-                        ..LaneConfig::default()
-                    },
-                ],
-            )
-            .expect("stale derived geometry catalog");
+            let stale_geometry_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(2_u32), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-proof-policy".to_owned(), ..LaneConfig::default() }, ], ); "stale derived geometry catalog");
             {
                 let mut nexus = state.nexus.write();
                 nexus.enabled = true;
@@ -22304,108 +19064,47 @@ pub(crate) mod valid {
             let expected_policy_hash =
                 crate::da::active_proof_policy_bundle_hash(&state.nexus_snapshot());
             let stale_policy_hash = Some(HashOf::new(&stale_policies));
-            assert_ne!(
-                stale_policy_hash,
-                Some(expected_policy_hash),
-                "stale derived geometry must produce a distinct DA proof-policy hash"
-            );
+            block_test_check!(ne => stale_policy_hash, Some(expected_policy_hash), "stale derived geometry must produce a distinct DA proof-policy hash");
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let new_block = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_proof_policies(Some(stale_policies))
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_proof_policies(Some(stale_policies)) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("stale derived geometry must not satisfy DA proof-policy hash validation");
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "stale derived geometry must not satisfy DA proof-policy hash validation",);
 
-            assert!(matches!(
-                err,
-                BlockValidationError::ProofPolicyHashMismatch { expected, actual }
-                    if expected == expected_policy_hash && actual == stale_policy_hash
-            ));
+            block_test_check!(bool => matches!( err, BlockValidationError::ProofPolicyHashMismatch { expected, actual } if expected == expected_policy_hash && actual == stale_policy_hash ));
         }
 
         #[test]
         fn validate_da_sidecars_rejects_missing_policy_body_under_signed_hash() {
             let signer = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let mut block: SignedBlock = BlockBuilder::new(Vec::new())
-                .chain(0, None)
-                .sign(signer.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(Vec::new()) .chain(0, None) .sign(signer.private_key()) .unpack(|_| {}) .into());
             let signed_header = block.header();
             assert!(block.da_proof_policies().is_some());
             block.set_da_proof_policies(None);
             block.replace_header_for_testing(signed_header);
 
-            assert!(matches!(
-                ValidBlock::validate_da_sidecar_hashes(&block),
-                Err(BlockValidationError::DaProofPolicySidecarHashMismatch {
-                    expected: None,
-                    actual: Some(_),
-                })
-            ));
+            block_test_check!(bool => matches!( ValidBlock::validate_da_sidecar_hashes(&block), Err(BlockValidationError::DaProofPolicySidecarHashMismatch { expected: None, actual: Some(_), }) ));
         }
 
         #[test]
         fn validate_da_sidecars_rejects_policy_body_substitution() {
             let signer = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let mut block: SignedBlock = BlockBuilder::new(Vec::new())
-                .chain(0, None)
-                .sign(signer.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => BlockBuilder::new(Vec::new()) .chain(0, None) .sign(signer.private_key()) .unpack(|_| {}) .into());
             let signed_header = block.header();
-            let mut substituted = block
-                .da_proof_policies()
-                .expect("builder must attach default policies")
+            let mut substituted = block_test_result!(ok => block .da_proof_policies(); "builder must attach default policies")
                 .clone();
             substituted.policies[0].alias.push_str("-substituted");
             block.set_da_proof_policies(Some(substituted));
             block.replace_header_for_testing(signed_header);
 
-            assert!(matches!(
-                ValidBlock::validate_da_sidecar_hashes(&block),
-                Err(BlockValidationError::DaProofPolicySidecarHashMismatch {
-                    expected: Some(_),
-                    actual: Some(_),
-                })
-            ));
+            block_test_check!(bool => matches!( ValidBlock::validate_da_sidecar_hashes(&block), Err(BlockValidationError::DaProofPolicySidecarHashMismatch { expected: Some(_), actual: Some(_), }) ));
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_future_created_autoscale_da_policy_hash() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
@@ -22416,69 +19115,24 @@ pub(crate) mod valid {
             let expected_policy_hash =
                 crate::da::active_proof_policy_bundle_hash_at_height(&nexus, candidate_height);
             let heightless_policies = crate::da::active_proof_policy_bundle(&nexus);
-            assert!(
-                heightless_policies
-                    .policies
-                    .iter()
-                    .any(|policy| policy.lane_id == future_created_lane),
-                "fixture requires the heightless policy snapshot to include the future-created lane"
-            );
+            block_test_check!(bool => heightless_policies .policies .iter() .any(|policy| policy.lane_id == future_created_lane), "fixture requires the heightless policy snapshot to include the future-created lane");
             let heightless_policy_hash = Some(HashOf::new(&heightless_policies));
-            assert_ne!(
-                heightless_policy_hash,
-                Some(expected_policy_hash),
-                "height-aware block policy hash must exclude the not-yet-created autoscale lane"
-            );
+            block_test_check!(ne => heightless_policy_hash, Some(expected_policy_hash), "height-aware block policy hash must exclude the not-yet-created autoscale lane");
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
-            let new_block = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_proof_policies(Some(heightless_policies))
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_proof_policies(Some(heightless_policies)) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
             assert_eq!(signed.header().height().get(), candidate_height);
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("heightless future-created autoscale policy hash must be rejected");
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "heightless future-created autoscale policy hash must be rejected");
 
-            assert!(matches!(
-                err,
-                BlockValidationError::ProofPolicyHashMismatch { expected, actual }
-                    if expected == expected_policy_hash && actual == heightless_policy_hash
-            ));
+            block_test_check!(bool => matches!( err, BlockValidationError::ProofPolicyHashMismatch { expected, actual } if expected == expected_policy_hash && actual == heightless_policy_hash ));
         }
 
         #[test]
         fn validate_static_state_dependent_accepts_height_aware_da_policy_hash() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
 
@@ -22488,53 +19142,25 @@ pub(crate) mod valid {
             let nexus = state.nexus_snapshot();
             let height_aware_policies =
                 crate::da::active_proof_policy_bundle_at_height(&nexus, candidate_height);
-            assert!(
-                height_aware_policies
-                    .policies
-                    .iter()
-                    .all(|policy| policy.lane_id != future_created_lane),
-                "policy snapshot before creation height must exclude the autoscale lane"
-            );
+            block_test_check!(bool => height_aware_policies .policies .iter() .all(|policy| policy.lane_id != future_created_lane), "policy snapshot before creation height must exclude the autoscale lane");
             let expected_policy_hash = Some(HashOf::new(&height_aware_policies));
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_proof_policies(Some(height_aware_policies));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_proof_policies(Some(height_aware_policies)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
             assert_eq!(signed.header().height().get(), candidate_height);
-            assert_eq!(
-                signed.header().da_proof_policies_hash(),
-                expected_policy_hash
-            );
+            block_test_check!(eq => signed.header().da_proof_policies_hash(), expected_policy_hash);
 
             let view = state.query_view();
-            ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect("height-aware DA policy hash must validate before autoscale lane creation");
+            block_test_result!(ok => legacy_static_validation(&signed, &topology, &view, &time_source); "height-aware DA policy hash must validate before autoscale lane creation");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_elastic_context_when_nexus_disabled() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             let leader = &key_pairs[0];
 
             let mut world = World::new();
@@ -22542,45 +19168,16 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             install_live_test_elastic_lane(&state);
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
-            let _prev_hash = commit_block_with_applied_lane_predecessors(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                &[
-                    (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    (LaneId::new(1), DataSpaceId::UNIVERSAL),
-                ],
-            );
+            let _prev_hash = block_test_expr!(value => commit_block_with_applied_lane_predecessors( &state, &kura, &topology, leader.private_key(), &[ (LaneId::SINGLE, DataSpaceId::UNIVERSAL), (LaneId::new(1), DataSpaceId::UNIVERSAL), ], ));
 
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             let mut selected = None;
             for attempt in 0..128 {
                 let (authority, signer) =
                     gen_account_in(&format!("elastic-context-disabled-{attempt}"));
-                let tx = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &time_source,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
-                    format!("elastic-context-disabled-{attempt}"),
-                )])
-                .sign(signer.private_key());
+                let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new( Level::INFO, format!("elastic-context-disabled-{attempt}"), )]) .sign(signer.private_key()));
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-                let plan = {
-                    let view = state.view();
-                    crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                        &view.nexus,
-                        &accepted,
-                        view.world(),
-                        u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX),
-                        2,
-                    )
-                    .expect("enabled Nexus should resolve default elastic route")
-                };
+                let plan = block_test_expr!(value => { let view = state.view(); block_test_result!(ok => crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height( &view.nexus, &accepted, view.world(), u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX), 2, ); "enabled Nexus should resolve default elastic route") });
                 if plan.coordinator_route().lane_id == LaneId::new(1) {
                     selected = Some((tx, plan));
                     break;
@@ -22591,9 +19188,7 @@ pub(crate) mod valid {
                 selected.expect("fixture should find a transaction routed to elastic lane");
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             let coordinator = plan.coordinator_route();
-            let lane_incarnation = state
-                .lane_incarnation_at_height(coordinator.lane_id, 2)
-                .expect("elastic lane incarnation before disabling Nexus");
+            let lane_incarnation = block_test_result!(ok => state .lane_incarnation_at_height(coordinator.lane_id, 2); "elastic lane incarnation before disabling Nexus");
             let descriptor_validators =
                 state.authoritative_lane_peer_ids_at_height(coordinator.lane_id, 2);
 
@@ -22601,77 +19196,28 @@ pub(crate) mod valid {
                 let mut nexus = state.nexus.write();
                 nexus.enabled = false;
             }
-            assert_eq!(
-                crate::state::consensus_lane_dataspace_at_height(
-                    plan.coordinator_route().lane_id,
-                    &state.nexus_snapshot(),
-                    2,
-                ),
-                None,
-                "disabled Nexus must not retain a catalogued elastic route"
-            );
+            block_test_check!(eq => crate::state::consensus_lane_dataspace_at_height( plan.coordinator_route().lane_id, &state.nexus_snapshot(), 2, ), None, "disabled Nexus must not retain a catalogued elastic route");
             time_handle.advance(Duration::from_millis(1));
 
-            let mut ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                coordinator.lane_id,
-                coordinator.dataspace_id,
-                lane_incarnation,
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                &descriptor_validators,
-            );
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, coordinator.lane_id, coordinator.dataspace_id, lane_incarnation, vec![0], vec![Hash::from(tx.hash_as_entrypoint())], &descriptor_validators, ));
             bind_applied_lane_predecessor(&kura, &mut ownership);
-            let execution_context = BlockExecutionContextBundle::new(vec![
-                crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan),
-            ])
-            .with_lane_payload_ownerships(vec![ownership]);
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan), ]) .with_lane_payload_ownerships(vec![ownership]));
             let proof_policies =
                 crate::da::proof_policy_bundle(&state.nexus_snapshot().lane_config);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context))
-                .with_da_proof_policies(Some(proof_policies));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)) .with_da_proof_policies(Some(proof_policies)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err("disabled Nexus must reject stale elastic execution context");
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains(
-                            "lane payload ownership 0 does not target the active proposal-height lane route"
-                        )
-                ),
-                "unexpected disabled-Nexus rejection: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "disabled Nexus must reject stale elastic execution context");
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains( "lane payload ownership 0 does not target the active proposal-height lane route" ) ), "unexpected disabled-Nexus rejection: {err:?}");
         }
 
         #[test]
         fn validate_static_state_dependent_rejects_elastic_context_when_range_corrupt() {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(4);
             let leader = &key_pairs[0];
 
             let mut world = World::new();
@@ -22679,45 +19225,16 @@ pub(crate) mod valid {
             let state = State::new_for_testing(world, Arc::clone(&kura), query);
             install_live_test_elastic_lane(&state);
             install_test_lane_manifests_for_keypairs(&state, &key_pairs);
-            let _prev_hash = commit_block_with_applied_lane_predecessors(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                &[
-                    (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                    (LaneId::new(1), DataSpaceId::UNIVERSAL),
-                ],
-            );
+            let _prev_hash = block_test_expr!(value => commit_block_with_applied_lane_predecessors( &state, &kura, &topology, leader.private_key(), &[ (LaneId::SINGLE, DataSpaceId::UNIVERSAL), (LaneId::new(1), DataSpaceId::UNIVERSAL), ], ));
 
             let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             let mut selected = None;
             for attempt in 0..128 {
                 let (authority, signer) =
                     gen_account_in(&format!("elastic-context-corrupt-{attempt}"));
-                let tx = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &time_source,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(
-                    Level::INFO,
-                    format!("elastic-context-corrupt-{attempt}"),
-                )])
-                .sign(signer.private_key());
+                let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new( Level::INFO, format!("elastic-context-corrupt-{attempt}"), )]) .sign(signer.private_key()));
                 let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
-                let plan = {
-                    let view = state.view();
-                    crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height(
-                        &view.nexus,
-                        &accepted,
-                        view.world(),
-                        u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX),
-                        2,
-                    )
-                    .expect("enabled Nexus should resolve default elastic route")
-                };
+                let plan = block_test_expr!(value => { let view = state.view(); block_test_result!(ok => crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height( &view.nexus, &accepted, view.world(), u64::try_from(time_source.get_unix_time().as_millis()).unwrap_or(u64::MAX), 2, ); "enabled Nexus should resolve default elastic route") });
                 if plan.coordinator_route().lane_id == LaneId::new(1) {
                     selected = Some((tx, plan));
                     break;
@@ -22728,9 +19245,7 @@ pub(crate) mod valid {
                 selected.expect("fixture should find a transaction routed to elastic lane");
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx.clone()));
             let coordinator = plan.coordinator_route();
-            let lane_incarnation = state
-                .lane_incarnation_at_height(coordinator.lane_id, 2)
-                .expect("elastic lane incarnation before corrupting the active range");
+            let lane_incarnation = block_test_result!(ok => state .lane_incarnation_at_height(coordinator.lane_id, 2); "elastic lane incarnation before corrupting the active range");
 
             {
                 let mut nexus = state.nexus.write();
@@ -22747,123 +19262,35 @@ pub(crate) mod valid {
             }
             time_handle.advance(Duration::from_millis(1));
 
-            let mut ownership = sample_lane_payload_ownership_for_context(
-                2,
-                0,
-                coordinator.lane_id,
-                coordinator.dataspace_id,
-                lane_incarnation,
-                vec![0],
-                vec![Hash::from(tx.hash_as_entrypoint())],
-                topology.as_ref(),
-            );
+            let mut ownership = block_test_expr!(value => sample_lane_payload_ownership_for_context( 2, 0, coordinator.lane_id, coordinator.dataspace_id, lane_incarnation, vec![0], vec![Hash::from(tx.hash_as_entrypoint())], topology.as_ref(), ));
             bind_applied_lane_predecessor(&kura, &mut ownership);
-            let execution_context = BlockExecutionContextBundle::new(vec![
-                crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan),
-            ])
-            .with_lane_payload_ownerships(vec![ownership]);
+            let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ crate::queue::execution_context_for_routing_plan(tx.hash_as_entrypoint(), &plan), ]) .with_lane_payload_ownerships(vec![ownership]));
             let proof_policies =
                 crate::da::proof_policy_bundle(&state.nexus_snapshot().lane_config);
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_execution_context(Some(execution_context))
-                .with_da_proof_policies(Some(proof_policies));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)) .with_da_proof_policies(Some(proof_policies)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
             let view = state.query_view();
-            let err = ValidBlock::validate_static_state_dependent(
-                &signed,
-                &topology,
-                &ALICE_ID,
-                &view,
-                false,
-                &time_source,
-                false,
-                ConsensusValidationProfile::LegacyLive,
-            )
-            .expect_err(
-                "corrupted active elastic range must reject stale elastic execution context",
-            );
-            assert!(
-                matches!(
-                    err,
-                    BlockValidationError::ExecutionContextInvalid(ref message)
-                        if message.contains("routing mismatch")
-                            && message.contains("expected lane 0")
-                            && message.contains("got lane 1")
-                ),
-                "unexpected corrupt-range rejection: {err:?}"
-            );
+            let err = block_test_result!(err => legacy_static_validation(&signed, &topology, &view, &time_source); "corrupted active elastic range must reject stale elastic execution context",);
+            block_test_check!(bool => matches!( err, BlockValidationError::ExecutionContextInvalid(ref message) if message.contains("routing mismatch") && message.contains("expected lane 0") && message.contains("got lane 1") ), "unexpected corrupt-range rejection: {err:?}");
         }
 
         #[test]
         fn validate_static_snapshot_rejects_missing_previous_roster_evidence_after_height_two() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let key_pairs = vec![crate::block::checked_keypair_with_algorithm(
-                Algorithm::BlsNormal,
-            )];
-            let topology = test_topology_with_keys(&key_pairs);
-            let leader = &key_pairs[0];
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "leader",
-                leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
+            let (state, kura, topology, leader) = single_validator_state_fixture("leader");
 
             let genesis_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
-            let prev_hash = commit_block_at_height(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                2,
-                Some(genesis_hash),
-                2,
-            );
+            let prev_hash = block_test_expr!(value => commit_block_at_height( &state, &kura, &topology, leader.private_key(), 2, Some(genesis_hash), 2, ));
 
-            let candidate =
-                ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| {
-                    header.set_height(nonzero!(3_u64));
-                    header.set_prev_block_hash(Some(prev_hash));
-                    header.creation_time_ms = 3;
-                });
+            let candidate = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| { header.set_height(nonzero!(3_u64)); header.set_prev_block_hash(Some(prev_hash)); header.creation_time_ms = 3; }));
             let signed: SignedBlock = candidate.into();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(3));
-            let err = {
-                let view = state.query_view();
-                match ValidBlock::validate_static_state_dependent(
-                    &signed,
-                    &topology,
-                    &ALICE_ID,
-                    &view,
-                    false,
-                    &time_source,
-                    false,
-                    ConsensusValidationProfile::LegacyLive,
-                ) {
-                    Ok(_) => panic!("height > 2 blocks must carry previous-roster evidence"),
-                    Err(err) => err,
-                }
-            };
-            assert!(matches!(
-                err,
-                BlockValidationError::PreviousRosterEvidenceInvalid(ref message)
-                    if message.contains("missing required previous-roster evidence")
-            ));
+            let err = block_test_expr!(value => { let view = state.query_view(); match legacy_static_validation(&signed, &topology, &view, &time_source) { Ok(_) => panic!("height > 2 blocks must carry previous-roster evidence"), Err(err) => err, } });
+            block_test_check!(bool => matches!( err, BlockValidationError::PreviousRosterEvidenceInvalid(ref message) if message.contains("missing required previous-roster evidence") ));
 
-            ValidBlock::validate_previous_roster_evidence(&signed, 3, Some(prev_hash), false)
-                .expect("v2 height context supersedes missing legacy in-block roster evidence");
+            block_test_result!(ok => ValidBlock::validate_previous_roster_evidence(&signed, 3, Some(prev_hash), false); "v2 height context supersedes missing legacy in-block roster evidence");
         }
 
         #[test]
@@ -22877,171 +19304,50 @@ pub(crate) mod valid {
             let kura = Kura::blank_kura_for_testing();
             let query_handle = LiveQueryStore::start_test();
             let state = State::new(world, kura, query_handle);
-            let (max_clock_drift, tx_limits) = {
-                let state_view = state.world.view();
-                let params = state_view.parameters();
-                (params.sumeragi().max_clock_drift(), params.transaction())
-            };
+            let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
 
-            let tx = TransactionBuilder::new(
-                state.network_id,
-                alice_id,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "test".to_string())])
-            .sign(alice_keypair.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "test".to_string())]) .sign(alice_keypair.private_key()));
             let crypto_cfg = state.crypto();
-            let tx = AcceptedTransaction::accept(
-                tx,
-                &state.network_id,
-                max_clock_drift,
-                tx_limits,
-                crypto_cfg.as_ref(),
-            )
-            .expect("valid tx");
+            let tx = block_test_result!(ok => AcceptedTransaction::accept( tx, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "valid tx");
 
-            let new_block = BlockBuilder::new(vec![tx.clone()])
-                .chain(0, state.view().latest_block().as_deref())
-                .sign(alice_keypair.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => BlockBuilder::new(vec![tx.clone()]) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
 
             let mut full_block: SignedBlock = new_block.clone().into();
             let mut state_block = state.block(full_block.header());
-            ValidBlock::validate_and_record_transactions(
-                &mut full_block,
-                &mut state_block,
-                None,
-                false,
-            )
-            .expect("full validation should attach transaction results");
-            let full_results: Vec<_> = full_block
-                .results()
-                .map(|result| result.as_ref().is_ok())
-                .collect();
+            block_test_result!(ok => ValidBlock::validate_and_record_transactions( &mut full_block, &mut state_block, None, false, ); "full validation should attach transaction results");
+            let full_results: Vec<_> = block_test_expr!(value => full_block .results() .map(|result| result.as_ref().is_ok()) .collect());
             drop(state_block);
 
             let mut skip_block: SignedBlock = new_block.into();
             let mut state_block = state.block(skip_block.header());
-            ValidBlock::validate_and_record_transactions(
-                &mut skip_block,
-                &mut state_block,
-                None,
-                true,
-            )
-            .expect("skip-stateless validation should attach transaction results");
-            let skip_results: Vec<_> = skip_block
-                .results()
-                .map(|result| result.as_ref().is_ok())
-                .collect();
+            block_test_result!(ok => ValidBlock::validate_and_record_transactions( &mut skip_block, &mut state_block, None, true, ); "skip-stateless validation should attach transaction results");
+            let skip_results: Vec<_> = block_test_expr!(value => skip_block .results() .map(|result| result.as_ref().is_ok()) .collect());
 
             assert_eq!(full_results, skip_results);
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_unknown_da_lane() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let record = DaCommitmentRecord::new(
-                LaneId::new(7),
-                1,
-                1,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xEE; 32]),
-                checked_da_ack_signature(0x11),
-            );
+            let record =
+                test_da_commitment_record(LaneId::new(7), 1, 1, [0xAA, 0xBB, 0xCC, 0xEE, 0x11]);
             let bundle = DaCommitmentBundle::new(vec![record]);
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA commitment bundle rejection");
-            };
-            assert!(
-                matches!(
-                    err.as_ref(),
-                    BlockValidationError::DaCommitmentBundle(
-                        DaCommitmentValidationError::ProofPolicy(
-                            crate::da::DaProofPolicyError::UnknownLane { .. }
-                        )
-                    )
-                ),
-                "expected unknown DA lane rejection, got {err:?}"
-            );
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA commitment bundle rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaCommitmentBundle( DaCommitmentValidationError::ProofPolicy( crate::da::DaProofPolicyError::UnknownLane { .. } ) ) ), "expected unknown DA lane rejection, got {err:?}");
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_stale_geometry_da_commitment_lane() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
 
             let stale_lane = LaneId::new(1);
-            let stale_geometry_catalog = LaneCatalog::new(
-                nonzero!(2_u32),
-                vec![
-                    LaneConfig::default(),
-                    LaneConfig {
-                        id: stale_lane,
-                        alias: "stale-da-commitment".to_owned(),
-                        ..LaneConfig::default()
-                    },
-                ],
-            )
-            .expect("stale derived geometry catalog");
+            let stale_geometry_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(2_u32), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-da-commitment".to_owned(), ..LaneConfig::default() }, ], ); "stale derived geometry catalog");
             {
                 let mut nexus = state.nexus.write();
                 nexus.enabled = true;
@@ -23052,84 +19358,21 @@ pub(crate) mod valid {
             }
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let record = DaCommitmentRecord::new(
-                stale_lane,
-                1,
-                1,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xEE; 32]),
-                checked_da_ack_signature(0x11),
-            );
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(DaCommitmentBundle::new(vec![record])));
-            let signed: SignedBlock = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let record =
+                test_da_commitment_record(stale_lane, 1, 1, [0xAA, 0xBB, 0xCC, 0xEE, 0x11]);
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(DaCommitmentBundle::new(vec![record]))));
+            let signed: SignedBlock = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}) .into());
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected stale-geometry DA commitment rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaCommitmentBundle(DaCommitmentValidationError::ProofPolicy(
-                    crate::da::DaProofPolicyError::UnknownLane { lane }
-                )) if *lane == stale_lane
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected stale-geometry DA commitment rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaCommitmentBundle(DaCommitmentValidationError::ProofPolicy( crate::da::DaProofPolicyError::UnknownLane { lane } )) if *lane == stale_lane ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_stale_geometry_da_pin_intent_lane() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
 
             let stale_lane = LaneId::new(1);
-            let stale_geometry_catalog = LaneCatalog::new(
-                nonzero!(2_u32),
-                vec![
-                    LaneConfig::default(),
-                    LaneConfig {
-                        id: stale_lane,
-                        alias: "stale-da-pin-intent".to_owned(),
-                        ..LaneConfig::default()
-                    },
-                ],
-            )
-            .expect("stale derived geometry catalog");
+            let stale_geometry_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(2_u32), vec![ LaneConfig::default(), LaneConfig { id: stale_lane, alias: "stale-da-pin-intent".to_owned(), ..LaneConfig::default() }, ], ); "stale derived geometry catalog");
             {
                 let mut nexus = state.nexus.write();
                 nexus.enabled = true;
@@ -23140,71 +19383,19 @@ pub(crate) mod valid {
             }
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let intent = test_da_pin_intent(
-                stale_lane,
-                1,
-                1,
-                StorageTicketId::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-            );
-            let signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let intent = block_test_expr!(value => test_da_pin_intent( stale_lane, 1, 1, StorageTicketId::new([0xAA; 32]), ManifestDigest::new([0xBB; 32]), ));
+            let signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent]))) .sign(leader.private_key()) .unpack(|_| {}) .into());
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected stale-geometry DA pin-intent rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaPinIntentBundle(DaPinIntentValidationError::UnknownLane {
-                    lane
-                }) if *lane == stale_lane
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected stale-geometry DA pin-intent rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle(DaPinIntentValidationError::UnknownLane { lane }) if *lane == stale_lane ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_future_created_autoscale_da_pin_intent_lane() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
 
             let future_created_lane = LaneId::new(1);
-            let mut elastic_lane = LaneConfig {
-                id: future_created_lane,
-                alias: "elastic-lane-1".to_owned(),
-                ..LaneConfig::default()
-            };
+            let mut elastic_lane = block_test_expr!(value => LaneConfig { id: future_created_lane, alias: "elastic-lane-1".to_owned(), ..LaneConfig::default() });
             elastic_lane
                 .metadata
                 .insert("autoscale.managed".to_owned(), "true".to_owned());
@@ -23218,337 +19409,85 @@ pub(crate) mod valid {
                 nexus.autoscale.enabled = true;
                 nexus.autoscale.min_lanes = nonzero!(1_u32);
                 nexus.autoscale.max_lanes = nonzero!(3_u32);
-                nexus.lane_catalog =
-                    LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane])
-                        .expect("future-created autoscale lane catalog");
+                nexus.lane_catalog = block_test_result!(ok => LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane]); "future-created autoscale lane catalog");
                 nexus.lane_config =
                     iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
             }
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let intent = test_da_pin_intent(
-                future_created_lane,
-                1,
-                1,
-                StorageTicketId::new([0xBC; 32]),
-                ManifestDigest::new([0xBD; 32]),
-            );
-            let signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
-            assert!(
-                signed.header().height().get() < 7,
-                "fixture block must precede the autoscale lane creation height"
-            );
+            let intent = block_test_expr!(value => test_da_pin_intent( future_created_lane, 1, 1, StorageTicketId::new([0xBC; 32]), ManifestDigest::new([0xBD; 32]), ));
+            let signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent]))) .sign(leader.private_key()) .unpack(|_| {}) .into());
+            block_test_check!(bool => signed.header().height().get() < 7, "fixture block must precede the autoscale lane creation height");
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected future-created autoscale DA pin-intent rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaPinIntentBundle(DaPinIntentValidationError::UnknownLane {
-                    lane
-                }) if *lane == future_created_lane
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected future-created autoscale DA pin-intent rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle(DaPinIntentValidationError::UnknownLane { lane }) if *lane == future_created_lane ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_duplicate_da_manifest() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let make_record = |sequence: u64, tag: u8| {
-                DaCommitmentRecord::new(
-                    LaneId::new(0),
-                    1,
-                    sequence,
-                    BlobDigest::new([tag; 32]),
-                    ManifestDigest::new([0xBB; 32]),
-                    DaProofScheme::MerkleSha256,
-                    Hash::prehashed([tag; 32]),
-                    None,
-                    RetentionClass::default(),
-                    StorageTicketId::new([tag; 32]),
-                    checked_da_ack_signature(tag),
-                )
-            };
+            let make_record = block_test_expr!(value => |sequence, tag| { test_da_commitment_record(LaneId::new(0), 1, sequence, [tag, 0xBB, tag, tag, tag]) });
             let bundle = DaCommitmentBundle::new(vec![make_record(1, 0xC1), make_record(2, 0xC2)]);
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA commitment duplicate-manifest rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaCommitmentBundle(
-                    DaCommitmentValidationError::DuplicateManifest { lane }
-                ) if *lane == LaneId::new(0)
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA commitment duplicate-manifest rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaCommitmentBundle( DaCommitmentValidationError::DuplicateManifest { lane } ) if *lane == LaneId::new(0) ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_duplicate_da_storage_ticket() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let make_record = |sequence: u64, tag: u8| {
-                DaCommitmentRecord::new(
-                    LaneId::new(0),
-                    1,
-                    sequence,
-                    BlobDigest::new([tag; 32]),
-                    ManifestDigest::new([tag; 32]),
-                    DaProofScheme::MerkleSha256,
-                    Hash::prehashed([tag; 32]),
-                    None,
-                    RetentionClass::default(),
-                    StorageTicketId::new([0xDD; 32]),
-                    checked_da_ack_signature(tag),
-                )
-            };
+            let make_record = block_test_expr!(value => |sequence, tag| { test_da_commitment_record(LaneId::new(0), 1, sequence, [tag, tag, tag, 0xDD, tag]) });
             let bundle = DaCommitmentBundle::new(vec![make_record(1, 0xC1), make_record(2, 0xC2)]);
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA commitment duplicate-storage-ticket rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaCommitmentBundle(
-                    DaCommitmentValidationError::DuplicateStorageTicket { lane, epoch, sequence }
-                ) if *lane == LaneId::new(0) && *epoch == 1 && *sequence == 2
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA commitment duplicate-storage-ticket rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaCommitmentBundle( DaCommitmentValidationError::DuplicateStorageTicket { lane, epoch, sequence } ) if *lane == LaneId::new(0) && *epoch == 1 && *sequence == 2 ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_da_commitment_hash_mismatch() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let record = DaCommitmentRecord::new(
-                LaneId::new(0),
-                1,
-                1,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xDD; 32]),
-                checked_da_ack_signature(0xEE),
-            );
+            let record =
+                test_da_commitment_record(LaneId::new(0), 1, 1, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
             let bundle = DaCommitmentBundle::new(vec![record]);
             let expected = bundle.merkle_commitment();
-            let forged = Some(HashOf::<DaCommitmentBundle>::from_untyped_unchecked(
-                Hash::prehashed([0xFA; 32]),
-            ));
-            let chained = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
+            let forged = block_test_expr!(value => Some(HashOf::<DaCommitmentBundle>::from_untyped_unchecked( Hash::prehashed([0xFA; 32]), )));
+            let chained = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
             let mut chained = with_current_state_da_sidecars(chained, &state);
             chained.0.header.set_da_commitments_hash(forged);
             let signed: SignedBlock = chained.sign(leader.private_key()).unpack(|_| {}).into();
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA commitment hash mismatch rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaCommitmentHashMismatch { expected: seen_expected, actual }
-                    if *seen_expected == expected && *actual == forged
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA commitment hash mismatch rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaCommitmentHashMismatch { expected: seen_expected, actual } if *seen_expected == expected && *actual == forged ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_da_pin_intent_hash_mismatch() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let intent = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                1,
-                StorageTicketId::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-            );
+            let intent = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 1, StorageTicketId::new([0xAA; 32]), ManifestDigest::new([0xBB; 32]), ));
             let bundle = DaPinIntentBundle::new(vec![intent]);
             let expected = bundle.merkle_commitment();
-            let forged = Some(HashOf::<DaPinIntentBundle>::from_untyped_unchecked(
-                Hash::prehashed([0xFB; 32]),
-            ));
-            let mut chained = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_pin_intents(Some(bundle));
+            let forged = block_test_expr!(value => Some(HashOf::<DaPinIntentBundle>::from_untyped_unchecked( Hash::prehashed([0xFB; 32]), )));
+            let mut chained = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(bundle)));
             chained.0.header.set_da_pin_intents_hash(forged);
             assert_ne!(expected, forged, "fixture forged hash must differ");
-            let signature = BlockSignature::new(
-                0,
-                checked_block_signature(leader.private_key(), chained.0.header.hash()),
-            );
-            let signed = SignedBlock::presigned_with_payload(
-                signature,
-                BlockPayload {
-                    header: chained.0.header,
-                    transactions: Vec::new(),
-                    external_entrypoints: Vec::new(),
-                    execution_context: chained.0.execution_context,
-                    da_commitments: chained.0.da_commitments,
-                    da_proof_policies: chained.0.da_proof_policies,
-                    da_pin_intents: chained.0.da_pin_intents,
-                    previous_roster_evidence: chained.0.previous_roster_evidence,
-                    npos_consensus_effects: chained.0.npos_consensus_effects,
-                },
-            );
+            let signature = block_test_expr!(value => BlockSignature::new( 0, checked_block_signature(leader.private_key(), chained.0.header.hash()), ));
+            let signed = block_test_expr!(value => SignedBlock::presigned_with_payload( signature, BlockPayload { header: chained.0.header, transactions: Vec::new(), external_entrypoints: Vec::new(), execution_context: chained.0.execution_context, da_commitments: chained.0.da_commitments, da_proof_policies: chained.0.da_proof_policies, da_pin_intents: chained.0.da_pin_intents, previous_roster_evidence: chained.0.previous_roster_evidence, npos_consensus_effects: chained.0.npos_consensus_effects, }, ));
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA pin-intent hash mismatch rejection");
-            };
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA pin-intent hash mismatch rejection", ));
             match err.as_ref() {
                 BlockValidationError::DaPinIntentHashMismatch {
                     expected: seen_expected,
@@ -23575,69 +19514,18 @@ pub(crate) mod valid {
                 ConsensusKeyStatus::Active,
             );
             insert_test_da_owner(&mut world);
-            let state = State::new_with_chain_and_network_id_for_testing(
-                world,
-                Arc::clone(&kura),
-                query,
-                iroha_data_model::ChainId::from("da-duplicate-ticket-test"),
-                test_da_network_id(),
-            );
+            let state = block_test_expr!(value => State::new_with_chain_and_network_id_for_testing( world, Arc::clone(&kura), query, iroha_data_model::ChainId::from("da-duplicate-ticket-test"), test_da_network_id(), ));
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let first = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                1,
-                StorageTicketId::new([0xAA; 32]),
-                ManifestDigest::new([0xB1; 32]),
-            );
-            let duplicate_ticket = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                2,
-                StorageTicketId::new([0xAA; 32]),
-                ManifestDigest::new([0xB2; 32]),
-            );
+            let first = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 1, StorageTicketId::new([0xAA; 32]), ManifestDigest::new([0xB1; 32]), ));
+            let duplicate_ticket = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 2, StorageTicketId::new([0xAA; 32]), ManifestDigest::new([0xB2; 32]), ));
             let bundle = DaPinIntentBundle::new(vec![first, duplicate_ticket]);
-            let signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_da_pin_intents(Some(bundle))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(bundle)) .sign(leader.private_key()) .unpack(|_| {}) .into());
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA pin-intent duplicate-ticket rejection");
-            };
-            assert!(
-                matches!(
-                    err.as_ref(),
-                    BlockValidationError::DaPinIntentBundle(
-                        DaPinIntentValidationError::DuplicateStorageTicket {
-                            lane,
-                            epoch: 1,
-                            sequence: 2
-                        }
-                    ) if *lane == LaneId::new(0)
-                ),
-                "unexpected duplicate-ticket error: {err:?}"
-            );
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA pin-intent duplicate-ticket rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle( DaPinIntentValidationError::DuplicateStorageTicket { lane, epoch: 1, sequence: 2 } ) if *lane == LaneId::new(0) ), "unexpected duplicate-ticket error: {err:?}");
         }
 
         #[test]
@@ -23657,69 +19545,18 @@ pub(crate) mod valid {
                 ConsensusKeyStatus::Active,
             );
             insert_test_da_owner(&mut world);
-            let state = State::new_with_chain_and_network_id_for_testing(
-                world,
-                Arc::clone(&kura),
-                query,
-                iroha_data_model::ChainId::from("da-consensus-quota-test"),
-                test_da_network_id(),
-            );
+            let state = block_test_expr!(value => State::new_with_chain_and_network_id_for_testing( world, Arc::clone(&kura), query, iroha_data_model::ChainId::from("da-consensus-quota-test"), test_da_network_id(), ));
             state.nexus.write().da.ingest_quota_max_count_per_account =
                 std::num::NonZeroU64::new(1).expect("non-zero quota fixture");
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let bundle = DaPinIntentBundle::new(vec![
-                test_da_pin_intent(
-                    LaneId::new(0),
-                    1,
-                    1,
-                    StorageTicketId::new([0xC1; 32]),
-                    ManifestDigest::new([0xD1; 32]),
-                ),
-                test_da_pin_intent(
-                    LaneId::new(0),
-                    1,
-                    2,
-                    StorageTicketId::new([0xC2; 32]),
-                    ManifestDigest::new([0xD2; 32]),
-                ),
-            ]);
-            let signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_da_pin_intents(Some(bundle))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let bundle = block_test_expr!(value => DaPinIntentBundle::new(vec![ test_da_pin_intent( LaneId::new(0), 1, 1, StorageTicketId::new([0xC1; 32]), ManifestDigest::new([0xD1; 32]), ), test_da_pin_intent( LaneId::new(0), 1, 2, StorageTicketId::new([0xC2; 32]), ManifestDigest::new([0xD2; 32]), ), ]));
+            let signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(bundle)) .sign(leader.private_key()) .unpack(|_| {}) .into());
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected consensus DA ingest quota rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaPinIntentBundle(
-                    DaPinIntentValidationError::QuotaExceeded {
-                        count: 2,
-                        max_count: 1,
-                        ..
-                    }
-                )
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected consensus DA ingest quota rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle( DaPinIntentValidationError::QuotaExceeded { count: 2, max_count: 1, .. } ) ));
         }
 
         #[test]
@@ -23738,30 +19575,15 @@ pub(crate) mod valid {
                 None,
                 ConsensusKeyStatus::Active,
             );
-            let da_owner = iroha_data_model::account::AccountId::new(
-                test_da_owner_keypair().public_key().clone(),
-            );
+            let da_owner = block_test_expr!(value => iroha_data_model::account::AccountId::new( test_da_owner_keypair().public_key().clone(), ));
             world.accounts.insert(
                 da_owner.clone(),
                 iroha_data_model::account::AccountValue::new(
                     iroha_data_model::account::AccountDetails::default(),
                 ),
             );
-            let committed_intent = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                1,
-                StorageTicketId::new([0xA1; 32]),
-                ManifestDigest::new([0xB1; 32]),
-            );
-            let committed_with_location =
-                iroha_data_model::da::pin_intent::DaPinIntentWithLocation {
-                    intent: committed_intent.clone(),
-                    location: iroha_data_model::da::commitment::DaCommitmentLocation {
-                        block_height: 1,
-                        index_in_bundle: 0,
-                    },
-                };
+            let committed_intent = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 1, StorageTicketId::new([0xA1; 32]), ManifestDigest::new([0xB1; 32]), ));
+            let committed_with_location = block_test_expr!(value => iroha_data_model::da::pin_intent::DaPinIntentWithLocation { intent: committed_intent.clone(), location: iroha_data_model::da::commitment::DaCommitmentLocation { block_height: 1, index_in_bundle: 0, }, });
             world
                 .da_pin_intents_by_ticket
                 .insert(committed_intent.storage_ticket, committed_with_location);
@@ -23777,196 +19599,46 @@ pub(crate) mod valid {
                 ),
                 committed_intent.storage_ticket,
             );
-            let state = State::new_with_chain_and_network_id_for_testing(
-                world,
-                Arc::clone(&kura),
-                query,
-                iroha_data_model::ChainId::from("da-replay-test"),
-                test_da_network_id(),
-            );
+            let state = block_test_expr!(value => State::new_with_chain_and_network_id_for_testing( world, Arc::clone(&kura), query, iroha_data_model::ChainId::from("da-replay-test"), test_da_network_id(), ));
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
 
-            let validate_candidate = |intent: DaPinIntent,
-                                      now: Duration|
-             -> Box<BlockValidationError> {
-                let (_handle, time_source) = TimeSource::new_mock(now);
-                let signed: SignedBlock =
-                    BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                        .chain(0, state.view().latest_block().as_deref())
-                        .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])))
-                        .sign(leader.private_key())
-                        .unpack(|_| {})
-                        .into();
-                let mut voting_block = None;
-                let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-                let result = ValidBlock::validate_keep_voting_block(
-                    signed,
-                    &topology,
-                    &ALICE_ID,
-                    &time_source,
-                    &state,
-                    &mut voting_block,
-                    false,
-                )
-                .unpack(|_| {});
-                let Err((_, err)) = result else {
-                    panic!("expected DA pin-intent committed identity rejection");
-                };
-                err
-            };
+            let validate_candidate = block_test_expr!(value => |intent: DaPinIntent, now: Duration| -> Box<BlockValidationError> { let (_handle, time_source) = TimeSource::new_mock(now); let signed: SignedBlock = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent]))) .sign(leader.private_key()) .unpack(|_| {}) .into(); let mut voting_block = None; let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time()); let result = ValidBlock::validate_keep_voting_block( signed, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}); let Err((_, err)) = result else { panic!("expected DA pin-intent committed identity rejection"); }; err });
 
-            let duplicate_ticket = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                2,
-                committed_intent.storage_ticket,
-                ManifestDigest::new([0xB2; 32]),
-            );
+            let duplicate_ticket = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 2, committed_intent.storage_ticket, ManifestDigest::new([0xB2; 32]), ));
             let err = validate_candidate(duplicate_ticket, Duration::from_millis(2));
-            assert!(
-                matches!(
-                    err.as_ref(),
-                    BlockValidationError::DaPinIntentBundle(
-                        DaPinIntentValidationError::DuplicateStorageTicket {
-                            lane,
-                            epoch: 1,
-                            sequence: 2
-                        }
-                    ) if *lane == LaneId::new(0)
-                ),
-                "unexpected committed ticket reuse error: {err:?}"
-            );
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle( DaPinIntentValidationError::DuplicateStorageTicket { lane, epoch: 1, sequence: 2 } ) if *lane == LaneId::new(0) ), "unexpected committed ticket reuse error: {err:?}");
 
-            let duplicate_manifest = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                3,
-                StorageTicketId::new([0xA3; 32]),
-                committed_intent.manifest_hash,
-            );
+            let duplicate_manifest = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 3, StorageTicketId::new([0xA3; 32]), committed_intent.manifest_hash, ));
             let err = validate_candidate(duplicate_manifest, Duration::from_millis(3));
-            assert!(
-                matches!(
-                    err.as_ref(),
-                    BlockValidationError::DaPinIntentBundle(
-                        DaPinIntentValidationError::DuplicateManifest {
-                            lane,
-                            epoch: 1,
-                            sequence: 3
-                        }
-                    ) if *lane == LaneId::new(0)
-                ),
-                "unexpected committed manifest reuse error: {err:?}"
-            );
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle( DaPinIntentValidationError::DuplicateManifest { lane, epoch: 1, sequence: 3 } ) if *lane == LaneId::new(0) ), "unexpected committed manifest reuse error: {err:?}");
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_unsupported_da_pin_intent_version() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
 
-            let intent = test_da_pin_intent(
-                LaneId::new(0),
-                1,
-                1,
-                StorageTicketId::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-            );
+            let intent = block_test_expr!(value => test_da_pin_intent( LaneId::new(0), 1, 1, StorageTicketId::new([0xAA; 32]), ManifestDigest::new([0xBB; 32]), ));
             let mut bundle = DaPinIntentBundle::new(vec![intent]);
             bundle.version = DaPinIntentBundle::VERSION_V1 + 1;
-            let signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, state.view().latest_block().as_deref())
-                    .with_da_pin_intents(Some(bundle))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_pin_intents(Some(bundle)) .sign(leader.private_key()) .unpack(|_| {}) .into());
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA pin-intent version rejection");
-            };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::DaPinIntentBundle(
-                    DaPinIntentValidationError::UnsupportedVersion { version }
-                ) if *version == DaPinIntentBundle::VERSION_V1 + 1
-            ));
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA pin-intent version rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaPinIntentBundle( DaPinIntentValidationError::UnsupportedVersion { version } ) if *version == DaPinIntentBundle::VERSION_V1 + 1 ));
         }
 
         #[test]
         fn validate_keep_voting_block_rejects_da_cursor_regression() {
-            let kura = Arc::new(Kura::blank_kura_for_testing());
-            let query = LiveQueryStore::start_test();
-            let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![PeerId::new(leader.public_key().clone())]);
-
-            let mut world = World::new();
-            insert_consensus_key(
-                &mut world,
-                "validator",
-                &leader,
-                0,
-                None,
-                ConsensusKeyStatus::Active,
-            );
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let _prev_hash =
-                commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
+            let (state, topology, leader) = keep_voting_single_validator_fixture();
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
 
-            let advance = DaCommitmentRecord::new(
-                LaneId::new(0),
-                2,
-                3,
-                BlobDigest::new([0xAB; 32]),
-                ManifestDigest::new([0xBC; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCD; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xEF; 32]),
-                checked_da_ack_signature(0x12),
-            );
-            state
-                .ensure_da_indexes_hydrated()
-                .expect("DA indexes hydrate for cursor regression test");
+            let advance =
+                test_da_commitment_record(LaneId::new(0), 2, 3, [0xAB, 0xBC, 0xCD, 0xEF, 0x12]);
+            block_test_result!(ok => state .ensure_da_indexes_hydrated(); "DA indexes hydrate for cursor regression test");
             {
                 let shard_id = state.nexus_snapshot().lane_config.shard_id(advance.lane_id);
-                state
-                    .da_shard_cursors
-                    .write()
-                    .advance(shard_id, &advance, 1)
-                    .expect("initial cursor advance");
+                block_test_result!(ok => state .da_shard_cursors .write() .advance(shard_id, &advance, 1); "initial cursor advance");
             }
             {
                 let cursors = state.da_shard_cursor_index();
@@ -23974,52 +19646,16 @@ pub(crate) mod valid {
                 assert_eq!((cursor.epoch, cursor.sequence), (2, 3));
             }
 
-            let regression = DaCommitmentRecord::new(
-                LaneId::new(0),
-                2,
-                2,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xEE; 32]),
-                checked_da_ack_signature(0x13),
-            );
+            let regression =
+                test_da_commitment_record(LaneId::new(0), 2, 2, [0xAA, 0xBB, 0xCC, 0xEE, 0x13]);
             let bundle = DaCommitmentBundle::new(vec![regression]);
 
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed: SignedBlock = new_block.into();
 
-            let mut voting_block = None;
-            let (_handle, time_source) = TimeSource::new_mock(signed.header().creation_time());
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            let Err((_, err)) = result else {
-                panic!("expected DA shard cursor regression rejection");
-            };
-            assert!(
-                matches!(
-                    err.as_ref(),
-                    BlockValidationError::DaShardCursor(DaShardCursorError::Regression { .. })
-                ),
-                "unexpected error: {err:?}"
-            );
+            let err = block_test_expr!(value => reject_keep_voting_at_block_time( signed, &topology, &state, "expected DA shard cursor regression rejection", ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::DaShardCursor(DaShardCursorError::Regression { .. }) ), "unexpected error: {err:?}");
         }
 
         #[test]
@@ -24028,10 +19664,7 @@ pub(crate) mod valid {
             let query = LiveQueryStore::start_test();
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let proxy_tail = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![
-                PeerId::new(leader.public_key().clone()),
-                PeerId::new(proxy_tail.public_key().clone()),
-            ]);
+            let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(leader.public_key().clone()), PeerId::new(proxy_tail.public_key().clone()), ]));
 
             let mut params = Parameters::default();
             params.sumeragi.key_overlap_grace_blocks = 0;
@@ -24062,44 +19695,18 @@ pub(crate) mod valid {
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
             let prev_block = state.view().latest_block().expect("previous block");
-            let mut signed: SignedBlock =
-                BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                    .chain(0, Some(prev_block.as_ref()))
-                    .sign(leader.private_key())
-                    .unpack(|_| {})
-                    .into();
+            let mut signed: SignedBlock = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, Some(prev_block.as_ref())) .sign(leader.private_key()) .unpack(|_| {}) .into());
             let block_hash = signed.hash();
-            let proxy_idx = topology
-                .position(proxy_tail.public_key())
-                .expect("proxy tail in topology");
-            signed
-                .add_signature(BlockSignature::new(
-                    proxy_idx as u64,
-                    checked_block_signature(proxy_tail.private_key(), block_hash),
-                ))
-                .expect("proxy tail signature");
+            let proxy_idx = block_test_result!(ok => topology .position(proxy_tail.public_key()); "proxy tail in topology");
+            block_test_result!(ok => signed .add_signature(BlockSignature::new( proxy_idx as u64, checked_block_signature(proxy_tail.private_key(), block_hash), )); "proxy tail signature");
             assert_eq!(signed.external_transactions().count(), 0);
             let mut voting_block = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
             let Err((_, err)) = result else {
                 panic!("expected expired consensus key rejection");
             };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::InactiveConsensusKey
-                )
-            ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::SignatureVerification( SignatureVerificationError::InactiveConsensusKey ) ));
         }
 
         #[test]
@@ -24108,10 +19715,7 @@ pub(crate) mod valid {
             let query = LiveQueryStore::start_test();
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let proxy_tail = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![
-                PeerId::new(leader.public_key().clone()),
-                PeerId::new(proxy_tail.public_key().clone()),
-            ]);
+            let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(leader.public_key().clone()), PeerId::new(proxy_tail.public_key().clone()), ]));
 
             let mut params = Parameters::default();
             params.sumeragi.key_overlap_grace_blocks = 1;
@@ -24141,44 +19745,17 @@ pub(crate) mod valid {
             let _prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
             let (authority, signer) = gen_account_in("overlap-grace");
-            let transaction = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "overlap-grace".to_owned())])
-            .sign(signer.private_key());
+            let transaction = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "overlap-grace".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
             let prev_block = state.view().latest_block().expect("previous block");
-            let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone())
-                .chain(0, Some(prev_block.as_ref()));
-            let mut signed: SignedBlock = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into();
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source.clone()) .chain(0, Some(prev_block.as_ref())));
+            let mut signed: SignedBlock = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}) .into());
             let block_hash = signed.hash();
-            let proxy_idx = topology
-                .position(proxy_tail.public_key())
-                .expect("proxy tail in topology");
-            signed
-                .add_signature(BlockSignature::new(
-                    proxy_idx as u64,
-                    checked_block_signature(proxy_tail.private_key(), block_hash),
-                ))
-                .expect("proxy tail signature");
+            let proxy_idx = block_test_result!(ok => topology .position(proxy_tail.public_key()); "proxy tail in topology");
+            block_test_result!(ok => signed .add_signature(BlockSignature::new( proxy_idx as u64, checked_block_signature(proxy_tail.private_key(), block_hash), )); "proxy tail signature");
             assert_eq!(signed.external_transactions().count(), 1);
             let mut voting_block = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
             if let Err((_, err)) = result {
                 panic!("overlap grace should permit signatures at expiry height, got {err:?}");
@@ -24191,10 +19768,7 @@ pub(crate) mod valid {
             let query = LiveQueryStore::start_test();
             let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let proxy_tail = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let topology = Topology::new(vec![
-                PeerId::new(leader.public_key().clone()),
-                PeerId::new(proxy_tail.public_key().clone()),
-            ]);
+            let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(leader.public_key().clone()), PeerId::new(proxy_tail.public_key().clone()), ]));
 
             let mut params = Parameters::default();
             params.sumeragi.key_overlap_grace_blocks = 0;
@@ -24216,93 +19790,36 @@ pub(crate) mod valid {
             let prev_hash =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
 
-            let mut candidate =
-                ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| {
-                    header.set_height(nonzero!(2_u64));
-                    header.set_prev_block_hash(Some(prev_hash));
-                    header.creation_time_ms = 1;
-                });
+            let mut candidate = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(leader.private_key(), |header| { header.set_height(nonzero!(2_u64)); header.set_prev_block_hash(Some(prev_hash)); header.creation_time_ms = 1; }));
             candidate.sign(&proxy_tail, &topology);
-            let signed = with_current_state_confidential_features(
-                candidate.into(),
-                &state,
-                &[(0, leader.private_key()), (1, proxy_tail.private_key())],
-            );
+            let signed = block_test_expr!(value => with_current_state_confidential_features( candidate.into(), &state, &[(0, leader.private_key()), (1, proxy_tail.private_key())], ));
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(2));
             let mut voting_block = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
             let Err((_, err)) = result else {
                 panic!("expected missing proxy-tail consensus key rejection");
             };
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::InactiveConsensusKey
-                )
-            ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::SignatureVerification( SignatureVerificationError::InactiveConsensusKey ) ));
         }
 
         #[test]
         fn maps_signature_verification_errors() {
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::NotEnoughSignatures {
-                    votes_count: 1,
-                    min_votes_for_commit: 2
-                }),
-                Reason::InsufficientBlockSignatures
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::UnknownSignatory),
-                Reason::UnknownBlockSignatory
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::DuplicateSignature {
-                    signer: 0
-                }),
-                Reason::InvalidBlockSignature
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::UnknownSignature),
-                Reason::InvalidBlockSignature
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::MissingPop),
-                Reason::InvalidBlockSignature
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::ProxyTailMissing),
-                Reason::ProxyTailSignatureMissing
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::LeaderMissing),
-                Reason::LeaderSignatureMissing
-            );
-            assert_eq!(
-                map_sig_err_to_reason(&SignatureVerificationError::Other),
-                Reason::OtherSignatureError
-            );
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::NotEnoughSignatures { votes_count: 1, min_votes_for_commit: 2 }), Reason::InsufficientBlockSignatures);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::UnknownSignatory), Reason::UnknownBlockSignatory);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::DuplicateSignature { signer: 0 }), Reason::InvalidBlockSignature);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::UnknownSignature), Reason::InvalidBlockSignature);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::MissingPop), Reason::InvalidBlockSignature);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::ProxyTailMissing), Reason::ProxyTailSignatureMissing);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::LeaderMissing), Reason::LeaderSignatureMissing);
+            block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::Other), Reason::OtherSignatureError);
         }
 
         /// Check quorum requirement when proxy tail is missing.
         #[test]
         fn signature_verification_rejects_insufficient_quorum_without_proxy_tail() {
-            let key_pairs = core::iter::repeat_with(|| {
-                crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal)
-            })
-            .take(7)
-            .collect::<Vec<_>>();
-            let topology = test_topology_with_keys(&key_pairs);
+            let (key_pairs, topology) = bls_topology(7);
 
             let mut block = ValidBlock::new_dummy(key_pairs[0].private_key());
             let block_hash = block.as_ref().hash();
@@ -24324,114 +19841,33 @@ pub(crate) mod valid {
                 .expect("Failed to add signatures");
 
             let err = block.commit(&topology).unpack(|_| {}).unwrap_err().1;
-            assert_eq!(
-                err.as_ref(),
-                &BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::NotEnoughSignatures {
-                        votes_count: topology.min_votes_for_commit() - 1,
-                        min_votes_for_commit: topology.min_votes_for_commit(),
-                    }
-                )
-            );
+            block_test_check!(eq => err.as_ref(), &BlockValidationError::SignatureVerification( SignatureVerificationError::NotEnoughSignatures { votes_count: topology.min_votes_for_commit() - 1, min_votes_for_commit: topology.min_votes_for_commit(), } ));
         }
 
         #[test]
         fn maps_block_validation_errors() {
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::MerkleRootMismatch),
-                Reason::MerkleRootMismatch
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::EmptyBlock),
-                Reason::EmptyBlock
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::DuplicateTransactions),
-                Reason::TransactionValidationFailed
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::TooManyTransactions {
-                    actual: 2,
-                    max: 1,
-                }),
-                Reason::TransactionValidationFailed
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::SignatureVerification(
-                    SignatureVerificationError::LeaderMissing
-                )),
-                Reason::LeaderSignatureMissing
-            );
-            let network_id = |seed| {
-                NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-                    Hash::prehashed([seed; Hash::LENGTH]),
-                ))
-            };
-            let chain_mismatch = BlockValidationError::TransactionAccept(
-                AcceptTransactionFail::TransactionDomainMismatch(Mismatch {
-                    expected: iroha_data_model::transaction::TransactionDomain::Network(
-                        network_id(0xA1),
-                    ),
-                    actual: iroha_data_model::transaction::TransactionDomain::Network(network_id(
-                        0xB2,
-                    )),
-                }),
-            );
-            assert_eq!(
-                map_block_err_to_reason(&chain_mismatch),
-                Reason::TransactionValidationFailed
-            );
-            let tx_limit = BlockValidationError::TransactionAccept(
-                AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                    reason: "too big".into(),
-                }),
-            );
-            assert_eq!(
-                map_block_err_to_reason(&tx_limit),
-                Reason::TransactionValidationFailed
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::InvalidGenesis(
-                    InvalidGenesisError::ContainsErrors
-                )),
-                Reason::InvalidGenesis
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::ConfidentialFeaturesMismatch {
-                    expected: None,
-                    actual: None
-                }),
-                Reason::ConfidentialFeatureDigestMismatch
-            );
-            let policy_err = BlockValidationError::ProofPolicyHashMismatch {
-                expected: HashOf::from_untyped_unchecked(Hash::prehashed([1; Hash::LENGTH])),
-                actual: None,
-            };
-            assert_eq!(
-                map_block_err_to_reason(&policy_err),
-                Reason::DaProofPolicyMismatch
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::V2FinalityAuthorityInvalid(
-                    "certificate does not bind the canonical execution".to_owned(),
-                )),
-                Reason::ConsensusBlockRejection
-            );
-            assert_eq!(
-                map_block_err_to_reason(&BlockValidationError::SnapshotBootstrapParentInvalid(
-                    "snapshot parent body is unexpectedly available".to_owned(),
-                )),
-                Reason::ConsensusBlockRejection
-            );
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::MerkleRootMismatch), Reason::MerkleRootMismatch);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::EmptyBlock), Reason::EmptyBlock);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::DuplicateTransactions), Reason::TransactionValidationFailed);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::TooManyTransactions { actual: 2, max: 1, }), Reason::TransactionValidationFailed);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::SignatureVerification( SignatureVerificationError::LeaderMissing )), Reason::LeaderSignatureMissing);
+            let network_id = block_test_expr!(value => |seed| { NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked( Hash::prehashed([seed; Hash::LENGTH]), )) });
+            let chain_mismatch = block_test_expr!(value => BlockValidationError::TransactionAccept( AcceptTransactionFail::TransactionDomainMismatch(Mismatch { expected: iroha_data_model::transaction::TransactionDomain::Network( network_id(0xA1), ), actual: iroha_data_model::transaction::TransactionDomain::Network(network_id( 0xB2, )), }), ));
+            block_test_check!(eq => map_block_err_to_reason(&chain_mismatch), Reason::TransactionValidationFailed);
+            let tx_limit = block_test_expr!(value => BlockValidationError::TransactionAccept( AcceptTransactionFail::TransactionLimit(TransactionLimitError { reason: "too big".into(), }), ));
+            block_test_check!(eq => map_block_err_to_reason(&tx_limit), Reason::TransactionValidationFailed);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::InvalidGenesis( InvalidGenesisError::ContainsErrors )), Reason::InvalidGenesis);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::ConfidentialFeaturesMismatch { expected: None, actual: None }), Reason::ConfidentialFeatureDigestMismatch);
+            let policy_err = block_test_expr!(value => BlockValidationError::ProofPolicyHashMismatch { expected: HashOf::from_untyped_unchecked(Hash::prehashed([1; Hash::LENGTH])), actual: None, });
+            block_test_check!(eq => map_block_err_to_reason(&policy_err), Reason::DaProofPolicyMismatch);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::V2FinalityAuthorityInvalid( "certificate does not bind the canonical execution".to_owned(), )), Reason::ConsensusBlockRejection);
+            block_test_check!(eq => map_block_err_to_reason(&BlockValidationError::SnapshotBootstrapParentInvalid( "snapshot parent body is unexpectedly available".to_owned(), )), Reason::ConsensusBlockRejection);
         }
 
         #[test]
         fn maps_transaction_future_error() {
             let err = BlockValidationError::TransactionInTheFuture;
-            assert_eq!(
-                map_block_err_to_reason(&err),
-                Reason::TransactionInTheFuture
-            );
+            block_test_check!(eq => map_block_err_to_reason(&err), Reason::TransactionInTheFuture);
         }
 
         #[test]
@@ -24453,139 +19889,50 @@ pub(crate) mod valid {
             let topology = Topology::new(vec![PeerId::new(leader_public.clone())]);
 
             // Commit a dummy previous block so the state has height == 1.
-            let prev_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-                header.set_height(nonzero!(1_u64));
-                header.creation_time_ms = 0;
-            });
+            let prev_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); header.creation_time_ms = 0; }));
             let prev_committed = prev_valid.commit_unchecked().unpack(|_| {});
             {
                 let mut prev_state_block = state.block(prev_committed.as_ref().header());
-                let _ = prev_state_block
-                    .apply_without_execution(&prev_committed, topology.as_ref().to_owned());
+                let _ = block_test_expr!(value => prev_state_block .apply_without_execution(&prev_committed, topology.as_ref().to_owned()));
                 prev_state_block.commit().unwrap();
             }
-            kura.store_block(prev_committed.clone())
-                .expect("store previous block");
+            block_test_result!(ok => kura.store_block(prev_committed.clone()); "store previous block");
             let prev_hash = prev_committed.as_ref().hash();
 
             // Candidate block with no overlays (should be rejected).
-            let candidate_block = {
-                let valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-                    header.set_height(nonzero!(2_u64));
-                    header.set_prev_block_hash(Some(prev_hash));
-                    header.creation_time_ms = 1;
-                    header.merkle_root = None;
-                });
-                let mut signed = SignedBlock::from(valid);
-                signed.set_da_proof_policies(Some(
-                    crate::da::active_proof_policy_bundle_at_height(
-                        &state.nexus_snapshot(),
-                        signed.header().height().get(),
-                    ),
-                ));
-                with_current_state_confidential_features(signed, &state, &[(0, &leader_private)])
-            };
+            let candidate_block = block_test_expr!(value => { let valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(2_u64)); header.set_prev_block_hash(Some(prev_hash)); header.creation_time_ms = 1; header.merkle_root = None; }); let mut signed = SignedBlock::from(valid); signed.set_da_proof_policies(Some( crate::da::active_proof_policy_bundle_at_height( &state.nexus_snapshot(), signed.header().height().get(), ), )); with_current_state_confidential_features(signed, &state, &[(0, &leader_private)]) });
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
             {
                 let mut state_block = state.block(candidate_block.header());
-                let validate_result = ValidBlock::validate(
-                    candidate_block.clone(),
-                    &topology,
-                    &ALICE_ID,
-                    &time_source,
-                    &mut state_block,
-                )
-                .unpack(|_| {});
-                let err = match validate_result {
-                    Ok(_) => panic!("empty block should be rejected"),
-                    Err(err) => err,
-                };
-                assert!(
-                    matches!(err.1.as_ref(), BlockValidationError::EmptyBlock),
-                    "expected empty-block rejection, got {:?}",
-                    err.1
-                );
+                let validate_result = block_test_expr!(value => ValidBlock::validate( candidate_block.clone(), &topology, &ALICE_ID, &time_source, &mut state_block, ) .unpack(|_| {}));
+                let err = block_test_expr!(value => match validate_result { Ok(_) => panic!("empty block should be rejected"), Err(err) => err, });
+                block_test_check!(bool => matches!(err.1.as_ref(), BlockValidationError::EmptyBlock), "expected empty-block rejection, got {:?}", err.1);
             }
 
             {
                 let mut state_block = state.block(candidate_block.header());
                 let events = std::cell::RefCell::new(Vec::new());
-                let validate_result = ValidBlock::validate_with_events(
-                    candidate_block.clone(),
-                    &topology,
-                    &ALICE_ID,
-                    &time_source,
-                    &mut state_block,
-                    |event| {
-                        events.borrow_mut().push(event);
-                    },
-                )
-                .unpack(|_| {});
-                let err = match validate_result {
-                    Ok(_) => panic!("empty block should be rejected"),
-                    Err(err) => err,
-                };
-                assert!(
-                    matches!(err.1.as_ref(), BlockValidationError::EmptyBlock),
-                    "expected empty-block rejection with events, got {:?}",
-                    err.1
-                );
-                assert!(events.borrow().iter().any(|event| {
-                    matches!(
-                        event,
-                        PipelineEventBox::Block(block_event)
-                            if matches!(block_event.status, BlockStatus::Rejected(Reason::EmptyBlock))
-                    )
-                }));
+                let validate_result = block_test_expr!(value => ValidBlock::validate_with_events( candidate_block.clone(), &topology, &ALICE_ID, &time_source, &mut state_block, |event| { events.borrow_mut().push(event); }, ) .unpack(|_| {}));
+                let err = block_test_expr!(value => match validate_result { Ok(_) => panic!("empty block should be rejected"), Err(err) => err, });
+                block_test_check!(bool => matches!(err.1.as_ref(), BlockValidationError::EmptyBlock), "expected empty-block rejection with events, got {:?}", err.1);
+                block_test_check!(bool => events.borrow().iter().any(|event| { matches!( event, PipelineEventBox::Block(block_event) if matches!(block_event.status, BlockStatus::Rejected(Reason::EmptyBlock)) ) }));
             }
 
             let mut v2_voting_block: Option<super::super::VotingBlock> = None;
-            let parent_time = state
-                .view()
-                .latest_block()
-                .expect("heartbeat fixture parent")
-                .header()
-                .creation_time();
-            let v2_cadence = candidate_block
-                .header()
-                .creation_time()
-                .saturating_sub(parent_time);
-            let v2_result = ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                candidate_block.clone(),
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                v2_cadence,
-                SumeragiV2ValidationContext::for_body_without_context_bound_attachments(
-                    &candidate_block,
-                ),
-                &state,
-                &mut v2_voting_block,
-            )
-            .unpack(|_| {});
-            let error = match v2_result {
-                Ok(_) => panic!("Sumeragi v2 must reject a truly idle body"),
-                Err(error) => error,
-            };
+            let parent_time =
+                block_test_result!(ok => state .view() .latest_block(); "heartbeat fixture parent")
+                    .header()
+                    .creation_time();
+            let v2_cadence = block_test_expr!(value => candidate_block .header() .creation_time() .saturating_sub(parent_time));
+            let v2_result = block_test_expr!(value => ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( candidate_block.clone(), &topology, &ALICE_ID, &time_source, v2_cadence, SumeragiV2ValidationContext::for_body_without_context_bound_attachments( &candidate_block, ), &state, &mut v2_voting_block, ) .unpack(|_| {}));
+            let error = block_test_expr!(value => match v2_result { Ok(_) => panic!("Sumeragi v2 must reject a truly idle body"), Err(error) => error, });
             assert!(matches!(error.1.as_ref(), BlockValidationError::EmptyBlock));
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                candidate_block,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( candidate_block, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
-            let err = match result {
-                Ok(_) => panic!("empty block should be rejected"),
-                Err(err) => err,
-            };
+            let err = block_test_expr!(value => match result { Ok(_) => panic!("empty block should be rejected"), Err(err) => err, });
             assert!(matches!(err.1.as_ref(), BlockValidationError::EmptyBlock));
         }
 
@@ -24609,108 +19956,28 @@ pub(crate) mod valid {
 
             let first =
                 commit_block_at_height(&state, &kura, &topology, &leader_private, 1, None, 1);
-            let _second = commit_block_at_height(
-                &state,
-                &kura,
-                &topology,
-                &leader_private,
-                2,
-                Some(first),
-                2,
-            );
-            let candidate_at = |creation_time_ms: u64, label: &str| {
-                let (_clock, candidate_time) =
-                    TimeSource::new_mock(Duration::from_millis(creation_time_ms));
-                let transaction_time = TimeSource::new_fixed(Duration::from_millis(999_999));
-                let (authority, signer) = gen_account_in(label);
-                let transaction = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &transaction_time,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(Level::INFO, label.to_owned())])
-                .sign(signer.private_key());
-                let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
-                let parent = state.view().latest_block().expect("audited v2 parent");
-                with_current_state_da_sidecars(
-                    BlockBuilder::new_with_time_source(vec![accepted], candidate_time)
-                        .chain(0, Some(parent.as_ref())),
-                    &state,
-                )
-                .sign(&leader_private)
-                .unpack(|_| {})
-                .into()
-            };
+            let _second = block_test_expr!(value => commit_block_at_height( &state, &kura, &topology, &leader_private, 2, Some(first), 2, ));
+            let candidate_at = block_test_expr!(value => |creation_time_ms: u64, label: &str| { let (_clock, candidate_time) = TimeSource::new_mock(Duration::from_millis(creation_time_ms)); let transaction_time = TimeSource::new_fixed(Duration::from_millis(999_999)); let (authority, signer) = gen_account_in(label); let transaction = TransactionBuilder::new_with_time_source( state.network_id, authority, &transaction_time, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, label.to_owned())]) .sign(signer.private_key()); let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction)); let parent = state.view().latest_block().expect("audited v2 parent"); with_current_state_da_sidecars( BlockBuilder::new_with_time_source(vec![accepted], candidate_time) .chain(0, Some(parent.as_ref())), &state, ) .sign(&leader_private) .unpack(|_| {}) .into() });
             let candidate: SignedBlock = candidate_at(1_000_000, "v2-wall-clock-work");
             assert!(candidate.previous_roster_evidence().is_none());
             let (_clock, local_time) = TimeSource::new_mock(Duration::ZERO);
 
             let mut legacy_voting_block = None;
-            let legacy = ValidBlock::validate_keep_voting_block(
-                candidate.clone(),
-                &topology,
-                &ALICE_ID,
-                &local_time,
-                &state,
-                &mut legacy_voting_block,
-                false,
-            )
-            .unpack(|_| {});
-            assert!(matches!(
-                legacy,
-                Err(error) if matches!(*error.1, BlockValidationError::BlockInTheFuture)
-            ));
+            let legacy = block_test_expr!(value => ValidBlock::validate_keep_voting_block( candidate.clone(), &topology, &ALICE_ID, &local_time, &state, &mut legacy_voting_block, false, ) .unpack(|_| {}));
+            block_test_check!(bool => matches!( legacy, Err(error) if matches!(*error.1, BlockValidationError::BlockInTheFuture) ));
 
             let mut v2_voting_block = None;
-            let v2 = ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                candidate.clone(),
-                &topology,
-                &ALICE_ID,
-                &local_time,
-                Duration::from_millis(999_998),
-                SumeragiV2ValidationContext::for_body_without_context_bound_attachments(&candidate),
-                &state,
-                &mut v2_voting_block,
-            )
-            .unpack(|_| {});
-            let (valid, staged) = v2.expect(
-                "v2 validation must depend on parent time/context, not a validator's wall clock or legacy roster sidecar",
-            );
+            let v2 = block_test_expr!(value => ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( candidate.clone(), &topology, &ALICE_ID, &local_time, Duration::from_millis(999_998), SumeragiV2ValidationContext::for_body_without_context_bound_attachments(&candidate), &state, &mut v2_voting_block, ) .unpack(|_| {}));
+            let (valid, staged) = block_test_result!(ok => v2; "v2 validation must depend on parent time/context, not a validator's wall clock or legacy roster sidecar",);
             assert_eq!(valid.as_ref().external_transactions().count(), 1);
             assert!(valid.as_ref().error(0).is_some());
             drop(staged);
 
             let noncanonical: SignedBlock = candidate_at(1_000_001, "v2-noncanonical-time-work");
             let mut noncanonical_voting_block = None;
-            let rejected = ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                noncanonical.clone(),
-                &topology,
-                &ALICE_ID,
-                &local_time,
-                Duration::from_millis(999_998),
-                SumeragiV2ValidationContext::for_body_without_context_bound_attachments(
-                    &noncanonical,
-                ),
-                &state,
-                &mut noncanonical_voting_block,
-            )
-            .unpack(|_| {});
-            let error = match rejected {
-                Err(error) => error,
-                Ok(_) => panic!("non-canonical V2 block time must be rejected"),
-            };
-            assert!(
-                matches!(
-                    *error.1,
-                    BlockValidationError::NonCanonicalV2BlockTime {
-                        expected_ms: 1_000_000,
-                        actual_ms: 1_000_001,
-                    }
-                ),
-                "expected non-canonical V2 block time rejection, got {:?}",
-                error.1
-            );
+            let rejected = block_test_expr!(value => ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( noncanonical.clone(), &topology, &ALICE_ID, &local_time, Duration::from_millis(999_998), SumeragiV2ValidationContext::for_body_without_context_bound_attachments( &noncanonical, ), &state, &mut noncanonical_voting_block, ) .unpack(|_| {}));
+            let error = block_test_expr!(value => match rejected { Err(error) => error, Ok(_) => panic!("non-canonical V2 block time must be rejected"), });
+            block_test_check!(bool => matches!( *error.1, BlockValidationError::NonCanonicalV2BlockTime { expected_ms: 1_000_000, actual_ms: 1_000_001, } ), "expected non-canonical V2 block time rejection, got {:?}", error.1);
         }
 
         #[test]
@@ -24732,30 +19999,13 @@ pub(crate) mod valid {
             let topology = Topology::new(vec![peer.clone()]);
             let first =
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 1);
-            let second = commit_block_at_height(
-                &state,
-                &kura,
-                &topology,
-                leader.private_key(),
-                2,
-                Some(first),
-                2,
-            );
-            let audited_parent = state
-                .view()
-                .latest_block()
-                .expect("snapshot parent is available before hash-only conversion");
+            let second = block_test_expr!(value => commit_block_at_height( &state, &kura, &topology, leader.private_key(), 2, Some(first), 2, ));
+            let audited_parent = block_test_result!(ok => state .view() .latest_block(); "snapshot parent is available before hash-only conversion");
             assert_eq!(audited_parent.hash(), second);
-            kura.force_hash_only_block_for_testing(nonzero!(2_usize))
-                .expect("remove audited parent body");
+            block_test_result!(ok => kura.force_hash_only_block_for_testing(nonzero!(2_usize)); "remove audited parent body");
             assert!(state.view().latest_block().is_none());
 
-            let anchor = consensus_v2::SnapshotBootstrapAnchor {
-                snapshot_height: 2,
-                snapshot_block_hash: second,
-                snapshot_block_creation_time_ms: 2,
-                snapshot_state_hash: crate::snapshot::canonical_state_snapshot_hash(&state),
-            };
+            let anchor = block_test_expr!(value => consensus_v2::SnapshotBootstrapAnchor { snapshot_height: 2, snapshot_block_hash: second, snapshot_block_creation_time_ms: 2, snapshot_state_hash: crate::snapshot::canonical_state_snapshot_hash(&state), });
             let mut roster_peers = vec![peer];
             roster_peers.extend(
                 core::iter::repeat_with(|| {
@@ -24768,107 +20018,22 @@ pub(crate) mod valid {
                 .take(3),
             );
             roster_peers.sort();
-            let roster = roster_peers
-                .into_iter()
-                .map(|validator| consensus_v2::ValidatorPower {
-                    validator,
-                    power: 1,
-                })
-                .collect::<Vec<_>>();
-            let context = consensus_v2::HeightContext {
-                network_id: state.network_id_ref().clone(),
-                protocol_version: consensus_v2::PROTOCOL_VERSION,
-                height: 3,
-                epoch: 0,
-                epoch_end_height: u64::MAX,
-                next_epoch_snapshot: None,
-                mode: consensus_v2::ConsensusMode::Permissioned,
-                parent_commit_qc: None,
-                snapshot_bootstrap: Some(anchor),
-                quorum: consensus_v2::DualQuorum::from_roster(&roster).expect("fixture quorum"),
-                roster,
-                nexus_amx_context_hash: Hash::new(b"snapshot validation Nexus/AMX"),
-                execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"),
-                da_layout: consensus_v2::DataAvailabilityLayout {
-                    encoding: consensus_v2::PayloadEncoding::ReedSolomon16,
-                    chunk_size_bytes: 1024,
-                    data_shards: 1,
-                    parity_shards: 1,
-                    max_payload_size_bytes: 4096,
-                    max_chunk_count: 8,
-                },
-                leader_seed: [0x51; 32],
-            };
+            let roster = block_test_expr!(value => roster_peers .into_iter() .map(|validator| consensus_v2::ValidatorPower { validator, power: 1, }) .collect::<Vec<_>>());
+            let context = block_test_expr!(value => consensus_v2::HeightContext { network_id: state.network_id_ref().clone(), protocol_version: consensus_v2::PROTOCOL_VERSION, height: 3, epoch: 0, epoch_end_height: u64::MAX, next_epoch_snapshot: None, mode: consensus_v2::ConsensusMode::Permissioned, parent_commit_qc: None, snapshot_bootstrap: Some(anchor), quorum: consensus_v2::DualQuorum::from_roster(&roster).expect("fixture quorum"), roster, nexus_amx_context_hash: Hash::new(b"snapshot validation Nexus/AMX"), execution_policy_hash: iroha_crypto::Hash::new(b"test execution policy"), da_layout: consensus_v2::DataAvailabilityLayout { encoding: consensus_v2::PayloadEncoding::ReedSolomon16, chunk_size_bytes: 1024, data_shards: 1, parity_shards: 1, max_payload_size_bytes: 4096, max_chunk_count: 8, }, leader_seed: [0x51; 32], });
             context.validate().expect("valid snapshot context");
-            let candidate_at = |creation_time_ms: u64| {
-                let (_clock, candidate_time) =
-                    TimeSource::new_mock(Duration::from_millis(creation_time_ms));
-                let transaction_time = TimeSource::new_fixed(Duration::from_millis(11));
-                let (authority, signer) = gen_account_in("v2-snapshot-parent-work");
-                let transaction = TransactionBuilder::new_with_time_source(
-                    state.network_id,
-                    authority,
-                    &transaction_time,
-                    iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-                )
-                .with_instructions([Log::new(Level::INFO, "v2-snapshot-parent-work".to_owned())])
-                .sign(signer.private_key());
-                let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction));
-                with_current_state_da_sidecars(
-                    BlockBuilder::new_with_time_source(vec![accepted], candidate_time)
-                        .chain(0, Some(audited_parent.as_ref())),
-                    &state,
-                )
-                .sign(leader.private_key())
-                .unpack(|_| {})
-                .into()
-            };
-            let validate = |candidate: SignedBlock, context: &consensus_v2::HeightContext| {
-                let mut voting_block = None;
-                ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                    candidate,
-                    &topology,
-                    &ALICE_ID,
-                    &TimeSource::new_system(),
-                    Duration::from_millis(10),
-                    SumeragiV2ValidationContext::from_height_context(context),
-                    &state,
-                    &mut voting_block,
-                )
-                .unpack(|_| {})
-            };
+            let candidate_at = block_test_expr!(value => |creation_time_ms: u64| { let (_clock, candidate_time) = TimeSource::new_mock(Duration::from_millis(creation_time_ms)); let transaction_time = TimeSource::new_fixed(Duration::from_millis(11)); let (authority, signer) = gen_account_in("v2-snapshot-parent-work"); let transaction = TransactionBuilder::new_with_time_source( state.network_id, authority, &transaction_time, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "v2-snapshot-parent-work".to_owned())]) .sign(signer.private_key()); let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(transaction)); with_current_state_da_sidecars( BlockBuilder::new_with_time_source(vec![accepted], candidate_time) .chain(0, Some(audited_parent.as_ref())), &state, ) .sign(leader.private_key()) .unpack(|_| {}) .into() });
+            let validate = block_test_expr!(value => |candidate: SignedBlock, context: &consensus_v2::HeightContext| { let mut voting_block = None; ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( candidate, &topology, &ALICE_ID, &TimeSource::new_system(), Duration::from_millis(10), SumeragiV2ValidationContext::from_height_context(context), &state, &mut voting_block, ) .unpack(|_| {}) });
 
-            let (valid, staged) = validate(candidate_at(12), &context)
-                .expect("exact anchor time plus cadence is accepted");
+            let (valid, staged) = block_test_result!(ok => validate(candidate_at(12), &context); "exact anchor time plus cadence is accepted");
             assert_eq!(valid.as_ref().external_transactions().count(), 1);
             assert!(valid.as_ref().error(0).is_some());
             drop(staged);
-            assert!(matches!(
-                validate(candidate_at(13), &context),
-                Err(error)
-                    if matches!(
-                        *error.1,
-                        BlockValidationError::NonCanonicalV2BlockTime {
-                            expected_ms: 12,
-                            actual_ms: 13,
-                        }
-                    )
-            ));
+            block_test_check!(bool => matches!( validate(candidate_at(13), &context), Err(error) if matches!( *error.1, BlockValidationError::NonCanonicalV2BlockTime { expected_ms: 12, actual_ms: 13, } ) ));
             let mut wrong_hash_context = context;
-            wrong_hash_context
-                .snapshot_bootstrap
-                .as_mut()
-                .expect("fixture anchor")
+            block_test_result!(ok => wrong_hash_context .snapshot_bootstrap .as_mut(); "fixture anchor")
                 .snapshot_block_hash =
                 HashOf::from_untyped_unchecked(Hash::new(b"wrong snapshot parent"));
-            assert!(matches!(
-                validate(candidate_at(12), &wrong_hash_context),
-                Err(error)
-                    if matches!(
-                        *error.1,
-                        BlockValidationError::SnapshotBootstrapParentInvalid(_)
-                    )
-            ));
+            block_test_check!(bool => matches!( validate(candidate_at(12), &wrong_hash_context), Err(error) if matches!( *error.1, BlockValidationError::SnapshotBootstrapParentInvalid(_) ) ));
         }
 
         #[test]
@@ -24893,26 +20058,11 @@ pub(crate) mod valid {
                 commit_block_at_height(&state, &kura, &topology, leader.private_key(), 1, None, 0);
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1));
-            let record = DaCommitmentRecord::new(
-                LaneId::new(0),
-                1,
-                1,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xEE; 32]),
-                checked_da_ack_signature(0x11),
-            );
+            let record =
+                test_da_commitment_record(LaneId::new(0), 1, 1, [0xAA, 0xBB, 0xCC, 0xEE, 0x11]);
             let bundle = DaCommitmentBundle::new(vec![record]);
-            let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source.clone())
-                .chain(0, state.view().latest_block().as_deref())
-                .with_da_commitments(Some(bundle));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(leader.private_key())
-                .unpack(|_| {});
+            let builder = block_test_expr!(value => BlockBuilder::new_with_time_source(Vec::new(), time_source.clone()) .chain(0, state.view().latest_block().as_deref()) .with_da_commitments(Some(bundle)));
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(leader.private_key()) .unpack(|_| {}));
             let signed_block: SignedBlock = new_block.into();
 
             let (_validation_handle, validation_time_source) =
@@ -24920,64 +20070,24 @@ pub(crate) mod valid {
 
             {
                 let mut state_block = state.block(signed_block.header());
-                ValidBlock::validate(
-                    signed_block.clone(),
-                    &topology,
-                    &ALICE_ID,
-                    &validation_time_source,
-                    &mut state_block,
-                )
-                .unpack(|_| {})
-                .expect("DA-only block should be accepted");
+                block_test_result!(ok => ValidBlock::validate( signed_block.clone(), &topology, &ALICE_ID, &validation_time_source, &mut state_block, ) .unpack(|_| {}); "DA-only block should be accepted");
             }
 
             {
                 let mut state_block = state.block(signed_block.header());
                 let events = std::cell::RefCell::new(Vec::new());
-                ValidBlock::validate_with_events(
-                    signed_block.clone(),
-                    &topology,
-                    &ALICE_ID,
-                    &validation_time_source,
-                    &mut state_block,
-                    |event| {
-                        events.borrow_mut().push(event);
-                    },
-                )
-                .unpack(|_| {})
-                .expect("DA-only block should be accepted");
+                block_test_result!(ok => ValidBlock::validate_with_events( signed_block.clone(), &topology, &ALICE_ID, &validation_time_source, &mut state_block, |event| { events.borrow_mut().push(event); }, ) .unpack(|_| {}); "DA-only block should be accepted");
                 assert!(events.borrow().is_empty(), "no rejection events expected");
             }
 
             {
                 let mut voting_block: Option<super::super::VotingBlock> = None;
-                ValidBlock::validate_keep_voting_block(
-                    signed_block.clone(),
-                    &topology,
-                    &ALICE_ID,
-                    &validation_time_source,
-                    &state,
-                    &mut voting_block,
-                    false,
-                )
-                .unpack(|_| {})
-                .expect("DA-only block should be accepted");
+                block_test_result!(ok => ValidBlock::validate_keep_voting_block( signed_block.clone(), &topology, &ALICE_ID, &validation_time_source, &state, &mut voting_block, false, ) .unpack(|_| {}); "DA-only block should be accepted");
             }
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
             let mut events = Vec::new();
-            ValidBlock::validate_keep_voting_block_with_events(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &validation_time_source,
-                &state,
-                &mut voting_block,
-                false,
-                |event| events.push(event),
-            )
-            .unpack(|_| {})
-            .expect("DA-only block should be accepted");
+            block_test_result!(ok => ValidBlock::validate_keep_voting_block_with_events( signed_block, &topology, &ALICE_ID, &validation_time_source, &state, &mut voting_block, false, |event| events.push(event), ) .unpack(|_| {}); "DA-only block should be accepted");
             assert!(events.is_empty(), "no rejection events expected");
         }
 
@@ -24992,63 +20102,36 @@ pub(crate) mod valid {
             let topology = Topology::new(vec![PeerId::new(leader_public.clone())]);
 
             // Commit a dummy previous block so the state has height == 1.
-            let prev_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-                header.set_height(nonzero!(1_u64));
-                header.creation_time_ms = 0;
-            });
+            let prev_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); header.creation_time_ms = 0; }));
             let prev_committed = prev_valid.commit_unchecked().unpack(|_| {});
             {
                 let mut prev_state_block = state.block(prev_committed.as_ref().header());
-                let _ = prev_state_block
-                    .apply_without_execution(&prev_committed, topology.as_ref().to_owned());
+                let _ = block_test_expr!(value => prev_state_block .apply_without_execution(&prev_committed, topology.as_ref().to_owned()));
                 prev_state_block.commit().unwrap();
             }
-            kura.store_block(prev_committed.clone())
-                .expect("store previous block");
+            block_test_result!(ok => kura.store_block(prev_committed.clone()); "store previous block");
 
             // Build a transaction that will be rejected (authority account is absent).
             let (authority, signer) = gen_account_in("wonderland");
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(10));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "reject-only".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "reject-only".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             // Assemble and validate a block that contains the rejected transaction.
             let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone());
             let builder = builder.chain(0, Some(prev_committed.as_ref()));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
             let mut voting_block: Option<super::super::VotingBlock> = None;
 
-            let result = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
             let (valid_block, state_block) =
                 result.expect("rejection-only block should not be treated as empty");
             assert_eq!(valid_block.as_ref().external_transactions().count(), 1);
             assert!(valid_block.as_ref().error(0).is_some());
             assert_eq!(valid_block.as_ref().committed_fragment_count(), Some(1));
-            assert_eq!(
-                state_block.committed_fragment_count(),
-                1,
-                "accepted blocks still commit the deterministic pipeline-event fragment"
-            );
+            block_test_check!(eq => state_block.committed_fragment_count(), 1, "accepted blocks still commit the deterministic pipeline-event fragment");
         }
 
         #[test]
@@ -25061,77 +20144,35 @@ pub(crate) mod valid {
             let (leader_public, leader_private) = leader.into_parts();
             let topology = Topology::new(vec![PeerId::new(leader_public.clone())]);
 
-            let prev_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-                header.set_height(nonzero!(1_u64));
-                header.creation_time_ms = 0;
-            });
+            let prev_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); header.creation_time_ms = 0; }));
             let prev_committed = prev_valid.commit_unchecked().unpack(|_| {});
             {
                 let mut prev_state_block = state.block(prev_committed.as_ref().header());
-                let _ = prev_state_block
-                    .apply_without_execution(&prev_committed, topology.as_ref().to_owned());
+                let _ = block_test_expr!(value => prev_state_block .apply_without_execution(&prev_committed, topology.as_ref().to_owned()));
                 prev_state_block.commit().unwrap();
             }
-            kura.store_block(prev_committed.clone())
-                .expect("store previous block");
+            block_test_result!(ok => kura.store_block(prev_committed.clone()); "store previous block");
 
             let (authority, signer) = gen_account_in("wonderland");
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(10));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "forged-fragment-count".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "forged-fragment-count".to_owned())]) .sign(signer.private_key()));
             let entry_hash = tx.hash_as_entrypoint();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone());
             let builder = builder.chain(0, Some(prev_committed.as_ref()));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let mut signed_block: SignedBlock = SignedBlock::from(new_block);
-            signed_block
-                .set_transaction_results_with_transcripts(
-                    Vec::new(),
-                    &[entry_hash],
-                    vec![
-                        iroha_data_model::transaction::signed::TransactionResultInner::Ok(
-                            iroha_data_model::trigger::DataTriggerSequence::default(),
-                        ),
-                    ],
-                    BTreeMap::new(),
-                    Vec::new(),
-                    AxtPolicySnapshot::default(),
-                )
-                .expect("fixture result roots match external entrypoint");
+            block_test_result!(ok => signed_block .set_transaction_results_with_transcripts( Vec::new(), &[entry_hash], vec![ iroha_data_model::transaction::signed::TransactionResultInner::Ok( iroha_data_model::trigger::DataTriggerSequence::default(), ), ], BTreeMap::new(), Vec::new(), AxtPolicySnapshot::default(), ); "fixture result roots match external entrypoint");
             signed_block.set_committed_fragment_count(99);
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
             let Err((_, err)) = result else {
                 panic!("forged committed fragment counts must be rejected");
             };
 
-            assert!(matches!(
-                err.as_ref(),
-                BlockValidationError::CommittedFragmentCountMismatch {
-                    expected: 1,
-                    actual: 99,
-                }
-            ));
+            block_test_check!(bool => matches!( err.as_ref(), BlockValidationError::CommittedFragmentCountMismatch { expected: 1, actual: 99, } ));
         }
 
         #[test]
@@ -25144,79 +20185,36 @@ pub(crate) mod valid {
             let (leader_public, leader_private) = leader.into_parts();
             let topology = Topology::new(vec![PeerId::new(leader_public.clone())]);
 
-            let prev_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-                header.set_height(nonzero!(1_u64));
-                header.creation_time_ms = 0;
-            });
+            let prev_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); header.creation_time_ms = 0; }));
             let prev_committed = prev_valid.commit_unchecked().unpack(|_| {});
             {
                 let mut prev_state_block = state.block(prev_committed.as_ref().header());
-                let _ = prev_state_block
-                    .apply_without_execution(&prev_committed, topology.as_ref().to_owned());
+                let _ = block_test_expr!(value => prev_state_block .apply_without_execution(&prev_committed, topology.as_ref().to_owned()));
                 prev_state_block.commit().unwrap();
             }
-            kura.store_block(prev_committed.clone())
-                .expect("store previous block");
+            block_test_result!(ok => kura.store_block(prev_committed.clone()); "store previous block");
 
             let (authority, signer) = gen_account_in("wonderland");
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(10));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(
-                Level::INFO,
-                "legacy-zero-fragment-count".to_owned(),
-            )])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new( Level::INFO, "legacy-zero-fragment-count".to_owned(), )]) .sign(signer.private_key()));
             let entry_hash = tx.hash_as_entrypoint();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             let builder = BlockBuilder::new_with_time_source(vec![accepted], time_source.clone());
             let builder = builder.chain(0, Some(prev_committed.as_ref()));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let mut signed_block: SignedBlock = SignedBlock::from(new_block);
-            signed_block
-                .set_transaction_results_with_transcripts(
-                    Vec::new(),
-                    &[entry_hash],
-                    vec![
-                        iroha_data_model::transaction::signed::TransactionResultInner::Ok(
-                            iroha_data_model::trigger::DataTriggerSequence::default(),
-                        ),
-                    ],
-                    BTreeMap::new(),
-                    Vec::new(),
-                    AxtPolicySnapshot::default(),
-                )
-                .expect("fixture result roots match external entrypoint");
+            block_test_result!(ok => signed_block .set_transaction_results_with_transcripts( Vec::new(), &[entry_hash], vec![ iroha_data_model::transaction::signed::TransactionResultInner::Ok( iroha_data_model::trigger::DataTriggerSequence::default(), ), ], BTreeMap::new(), Vec::new(), AxtPolicySnapshot::default(), ); "fixture result roots match external entrypoint");
             signed_block.set_committed_fragment_count(0);
             assert_eq!(signed_block.committed_fragment_count(), Some(0));
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
             let (valid_block, state_block) =
                 result.expect("legacy zero fragment counts should be normalized");
             assert_eq!(valid_block.as_ref().committed_fragment_count(), Some(1));
-            assert_eq!(
-                state_block.committed_fragment_count(),
-                1,
-                "accepted blocks must expose the locally executed fragment count"
-            );
+            block_test_check!(eq => state_block.committed_fragment_count(), 1, "accepted blocks must expose the locally executed fragment count");
         }
 
         #[test]
@@ -25235,16 +20233,9 @@ pub(crate) mod valid {
             // Build a transaction that is valid at block time but would be expired against wall-clock now.
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("ttl-synced-block");
-            let mut builder = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            );
+            let mut builder = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
             builder.set_ttl(Duration::from_millis(100));
-            let tx = builder
-                .with_instructions([Log::new(Level::INFO, "ttl-valid-at-block-time".to_owned())])
-                .sign(signer.private_key());
+            let tx = block_test_expr!(value => builder .with_instructions([Log::new(Level::INFO, "ttl-valid-at-block-time".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             let (_block_handle, block_time_source) =
@@ -25252,29 +20243,15 @@ pub(crate) mod valid {
             let builder =
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             // Validate using a clock far in the future; TTL should be evaluated at block time.
             let (_handle, validation_time_source) = TimeSource::new_mock(Duration::from_secs(10));
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &validation_time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &validation_time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
 
-            assert!(
-                result.is_ok(),
-                "block validation should use block timestamp for TTL checks"
-            );
+            block_test_check!(bool => result.is_ok(), "block validation should use block timestamp for TTL checks");
         }
 
         #[test]
@@ -25294,14 +20271,7 @@ pub(crate) mod valid {
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("cache-test");
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())]) .sign(signer.private_key()));
             let tx_hash = tx.hash();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
@@ -25310,32 +20280,15 @@ pub(crate) mod valid {
             let builder =
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-            assert!(
-                result.is_ok(),
-                "validation should succeed and warm stateless cache"
-            );
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &block_time_source, &state, &mut voting_block, false, ) .unpack(|_| {}));
+            block_test_check!(bool => result.is_ok(), "validation should succeed and warm stateless cache");
 
             let cache = state.stateless_validation_cache().lock();
-            assert!(
-                cache.contains_key(&tx_hash),
-                "successful static validation should populate stateless cache",
-            );
+            block_test_check!(bool => cache.contains_key(&tx_hash), "successful static validation should populate stateless cache",);
         }
 
         #[test]
@@ -25356,129 +20309,57 @@ pub(crate) mod valid {
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("cache-signature-test");
             let (other_authority, _) = gen_account_in("cache-signature-test");
-            let valid_tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())])
-            .sign(signer.private_key());
+            let valid_tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())]) .sign(signer.private_key()));
 
             let valid_accepted = AcceptedTransaction::new_unchecked(Cow::Owned(valid_tx.clone()));
             let (_valid_block_handle, valid_block_time_source) =
                 TimeSource::new_mock(Duration::from_millis(10));
-            let valid_builder =
-                BlockBuilder::new_with_time_source(vec![valid_accepted], valid_block_time_source)
-                    .chain(0, state.view().latest_block().as_deref());
-            let valid_block = with_current_state_da_sidecars(valid_builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let valid_builder = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![valid_accepted], valid_block_time_source) .chain(0, state.view().latest_block().as_deref()));
+            let valid_block = block_test_expr!(value => with_current_state_da_sidecars(valid_builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let valid_signed_block: SignedBlock = valid_block.into();
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            ValidBlock::validate_keep_voting_block(
-                valid_signed_block,
-                &topology,
-                &ALICE_ID,
-                &TimeSource::new_system(),
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {})
-            .expect("valid block should warm stateless cache");
+            block_test_result!(ok => ValidBlock::validate_keep_voting_block( valid_signed_block, &topology, &ALICE_ID, &TimeSource::new_system(), &state, &mut voting_block, false, ) .unpack(|_| {}); "valid block should warm stateless cache");
 
             let invalid_tx = valid_tx.with_authority(other_authority);
             let invalid_hash = invalid_tx.hash();
             let invalid_accepted = AcceptedTransaction::new_unchecked(Cow::Owned(invalid_tx));
             let (_invalid_block_handle, invalid_block_time_source) =
                 TimeSource::new_mock(Duration::from_millis(20));
-            let invalid_builder = BlockBuilder::new_with_time_source(
-                vec![invalid_accepted],
-                invalid_block_time_source,
-            )
-            .chain(0, state.view().latest_block().as_deref());
-            let invalid_block = with_current_state_da_sidecars(invalid_builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let invalid_builder = block_test_expr!(value => BlockBuilder::new_with_time_source( vec![invalid_accepted], invalid_block_time_source, ) .chain(0, state.view().latest_block().as_deref()));
+            let invalid_block = block_test_expr!(value => with_current_state_da_sidecars(invalid_builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let invalid_signed_block: SignedBlock = invalid_block.into();
 
             {
                 let mut cache = state.stateless_validation_cache().lock();
                 cache.insert_ok(invalid_hash.clone(), None, 0);
-                assert!(
-                    cache.contains_key(&invalid_hash),
-                    "test setup should present the invalid transaction as cache-warmed",
-                );
+                block_test_check!(bool => cache.contains_key(&invalid_hash), "test setup should present the invalid transaction as cache-warmed",);
             }
 
             let mut v2_voting_block: Option<super::super::VotingBlock> = None;
-            let parent_time = state
-                .view()
-                .latest_block()
-                .expect("signature fixture parent")
-                .header()
-                .creation_time();
-            let v2_cadence = invalid_signed_block
-                .header()
-                .creation_time()
-                .saturating_sub(parent_time);
-            let v2_result = ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                invalid_signed_block.clone(),
-                &topology,
-                &ALICE_ID,
-                &TimeSource::new_system(),
-                v2_cadence,
-                SumeragiV2ValidationContext::for_body_without_context_bound_attachments(
-                    &invalid_signed_block,
-                ),
-                &state,
-                &mut v2_voting_block,
-            )
-            .unpack(|_| {});
+            let parent_time =
+                block_test_result!(ok => state .view() .latest_block(); "signature fixture parent")
+                    .header()
+                    .creation_time();
+            let v2_cadence = block_test_expr!(value => invalid_signed_block .header() .creation_time() .saturating_sub(parent_time));
+            let v2_result = block_test_expr!(value => ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( invalid_signed_block.clone(), &topology, &ALICE_ID, &TimeSource::new_system(), v2_cadence, SumeragiV2ValidationContext::for_body_without_context_bound_attachments( &invalid_signed_block, ), &state, &mut v2_voting_block, ) .unpack(|_| {}));
             let Err(v2_error) = v2_result else {
                 panic!("v2 candidate validation must still reject invalid transaction signatures");
             };
-            assert!(matches!(
-                *v2_error.1,
-                BlockValidationError::TransactionAccept(
-                    AcceptTransactionFail::SignatureVerification(_)
-                )
-            ));
+            block_test_check!(bool => matches!( *v2_error.1, BlockValidationError::TransactionAccept( AcceptTransactionFail::SignatureVerification(_) ) ));
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                invalid_signed_block,
-                &topology,
-                &ALICE_ID,
-                &TimeSource::new_system(),
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( invalid_signed_block, &topology, &ALICE_ID, &TimeSource::new_system(), &state, &mut voting_block, false, ) .unpack(|_| {}));
             let Err(err) = result else {
                 panic!("invalid transaction signature must reject the block");
             };
 
-            assert!(matches!(
-                *err.1,
-                BlockValidationError::TransactionAccept(
-                    AcceptTransactionFail::SignatureVerification(_)
-                )
-            ));
+            block_test_check!(bool => matches!( *err.1, BlockValidationError::TransactionAccept( AcceptTransactionFail::SignatureVerification(_) ) ));
         }
 
         #[test]
         fn transaction_signature_validation_has_no_bypass_terms() {
-            let needles = [
-                ["signature", "_", "override"].concat(),
-                ["signature", "_", "overrides"].concat(),
-                ["skip", "_tx", "_signature", "_validation"].concat(),
-                ["trust", "_replay", "_tx", "_signatures"].concat(),
-                ["cached", "_stateless", "_ok"].concat(),
-            ];
+            let needles = block_test_expr!(value => [ ["signature", "_", "override"].concat(), ["signature", "_", "overrides"].concat(), ["skip", "_tx", "_signature", "_validation"].concat(), ["trust", "_replay", "_tx", "_signatures"].concat(), ["cached", "_stateless", "_ok"].concat(), ]);
             let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
             let mut pending = vec![src.clone()];
             let mut hits = Vec::new();
@@ -25504,11 +20385,7 @@ pub(crate) mod valid {
                 }
             }
 
-            assert!(
-                hits.is_empty(),
-                "forbidden source terms:\n{}",
-                hits.join("\n")
-            );
+            block_test_check!(bool => hits.is_empty(), "forbidden source terms:\n{}", hits.join("\n"));
         }
 
         #[test]
@@ -25528,14 +20405,7 @@ pub(crate) mod valid {
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("cache-test");
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())]) .sign(signer.private_key()));
             let tx_hash = tx.hash();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
@@ -25544,41 +20414,19 @@ pub(crate) mod valid {
             let builder =
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
             let mut events = Vec::new();
             let mut timings = ValidationTimings::new();
-            let result = ValidBlock::validate_keep_voting_block_with_events_and_timing(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                &state,
-                &mut voting_block,
-                false,
-                &mut timings,
-                |event| events.push(event),
-            )
-            .unpack(|_| {});
-            assert!(
-                result.is_ok(),
-                "validation with events should succeed and warm stateless cache"
-            );
+            let result = block_test_expr!(value => ValidBlock::validate_keep_voting_block_with_events_and_timing( signed_block, &topology, &ALICE_ID, &block_time_source, &state, &mut voting_block, false, &mut timings, |event| events.push(event), ) .unpack(|_| {}));
+            block_test_check!(bool => result.is_ok(), "validation with events should succeed and warm stateless cache");
             assert!(events.is_empty(), "no rejection events expected");
-            assert!(
-                timings.total_ms >= timings.stateless_ms,
-                "total validation timing should cover stateless timing"
-            );
+            block_test_check!(bool => timings.total_ms >= timings.stateless_ms, "total validation timing should cover stateless timing");
 
             let cache = state.stateless_validation_cache().lock();
-            assert!(
-                cache.contains_key(&tx_hash),
-                "successful static validation with events should populate stateless cache",
-            );
+            block_test_check!(bool => cache.contains_key(&tx_hash), "successful static validation with events should populate stateless cache",);
         }
 
         #[test]
@@ -25595,14 +20443,7 @@ pub(crate) mod valid {
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("prevalidated-commit");
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "prevalidated".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "prevalidated".to_owned())]) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             let (_block_handle, block_time_source) =
@@ -25611,145 +20452,49 @@ pub(crate) mod valid {
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let wrong_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let execution_context = default_test_execution_context(
-                &builder.0.transactions,
-                &builder.0.header,
-                PeerId::new(leader_public),
-            );
+            let execution_context = block_test_expr!(value => default_test_execution_context( &builder.0.transactions, &builder.0.header, PeerId::new(leader_public), ));
             let builder = builder.with_execution_context(Some(execution_context));
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(wrong_leader.private_key())
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(wrong_leader.private_key()) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             let mut full_voting_block: Option<super::super::VotingBlock> = None;
-            let full_result = ValidBlock::validate_keep_voting_block(
-                signed_block.clone(),
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                &state,
-                &mut full_voting_block,
-                false,
-            )
-            .unpack(|_| {});
-            assert!(
-                full_result.is_err(),
-                "ordinary validation should reject the intentionally wrong leader signature"
-            );
+            let full_result = block_test_expr!(value => ValidBlock::validate_keep_voting_block( signed_block.clone(), &topology, &ALICE_ID, &block_time_source, &state, &mut full_voting_block, false, ) .unpack(|_| {}));
+            block_test_check!(bool => full_result.is_err(), "ordinary validation should reject the intentionally wrong leader signature");
 
             let mut v2_voting_block: Option<super::super::VotingBlock> = None;
-            let parent_time = state
-                .view()
-                .latest_block()
-                .expect("leader-signature fixture parent")
+            let parent_time = block_test_result!(ok => state .view() .latest_block(); "leader-signature fixture parent")
                 .header()
                 .creation_time();
-            let v2_cadence = signed_block
-                .header()
-                .creation_time()
-                .saturating_sub(parent_time);
-            let v2_result = ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block(
-                signed_block.clone(),
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                v2_cadence,
-                SumeragiV2ValidationContext::for_body_without_context_bound_attachments(
-                    &signed_block,
-                ),
-                &state,
-                &mut v2_voting_block,
-            )
-            .unpack(|_| {});
-            let (_validated, staged_state) = v2_result.expect(
-                "v2 candidate validation trusts only the separately checked origin block signature",
-            );
+            let v2_cadence = block_test_expr!(value => signed_block .header() .creation_time() .saturating_sub(parent_time));
+            let v2_result = block_test_expr!(value => ValidBlock::validate_sumeragi_v2_candidate_keep_voting_block( signed_block.clone(), &topology, &ALICE_ID, &block_time_source, v2_cadence, SumeragiV2ValidationContext::for_body_without_context_bound_attachments( &signed_block, ), &state, &mut v2_voting_block, ) .unpack(|_| {}));
+            let (_validated, staged_state) = block_test_result!(ok => v2_result; "v2 candidate validation trusts only the separately checked origin block signature",);
             drop(staged_state);
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
             let mut events = Vec::new();
             let mut timings = ValidationTimings::new();
-            let result =
-                ValidBlock::validate_prevalidated_commit_keep_voting_block_with_events_and_timing(
-                    signed_block,
-                    &topology,
-                    &ALICE_ID,
-                    &block_time_source,
-                    &state,
-                    &mut voting_block,
-                    &mut timings,
-                    |event| events.push(event),
-                )
-                .unpack(|_| {});
-            assert!(
-                result.is_ok(),
-                "prevalidated commit execution may skip only the authenticated block signature"
-            );
+            let result = block_test_expr!(value => ValidBlock::validate_prevalidated_commit_keep_voting_block_with_events_and_timing( signed_block, &topology, &ALICE_ID, &block_time_source, &state, &mut voting_block, &mut timings, |event| events.push(event), ) .unpack(|_| {}));
+            block_test_check!(bool => result.is_ok(), "prevalidated commit execution may skip only the authenticated block signature");
             assert!(events.is_empty(), "no rejection events expected");
-            assert!(
-                timings.total_ms >= timings.execution_ms,
-                "prevalidated timing should still include execution"
-            );
+            block_test_check!(bool => timings.total_ms >= timings.execution_ms, "prevalidated timing should still include execution");
             drop(result);
 
             let (invalid_authority, invalid_signer) =
                 gen_account_in("prevalidated-invalid-signature");
             let (forged_authority, _) = gen_account_in("prevalidated-forged-authority");
-            let invalid_tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                invalid_authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "invalid-prevalidated".to_owned())])
-            .sign(invalid_signer.private_key())
-            .with_authority(forged_authority);
-            let invalid_builder = BlockBuilder::new_with_time_source(
-                vec![AcceptedTransaction::new_unchecked(Cow::Owned(invalid_tx))],
-                block_time_source.clone(),
-            )
-            .chain(0, state.view().latest_block().as_deref());
-            let invalid_execution_context = default_test_execution_context(
-                &invalid_builder.0.transactions,
-                &invalid_builder.0.header,
-                topology.as_ref()[0].clone(),
-            );
-            let invalid_block = with_current_state_da_sidecars(
-                invalid_builder.with_execution_context(Some(invalid_execution_context)),
-                &state,
-            )
-            .sign(wrong_leader.private_key())
-            .unpack(|_| {});
+            let invalid_tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, invalid_authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "invalid-prevalidated".to_owned())]) .sign(invalid_signer.private_key()) .with_authority(forged_authority));
+            let invalid_builder = block_test_expr!(value => BlockBuilder::new_with_time_source( vec![AcceptedTransaction::new_unchecked(Cow::Owned(invalid_tx))], block_time_source.clone(), ) .chain(0, state.view().latest_block().as_deref()));
+            let invalid_execution_context = block_test_expr!(value => default_test_execution_context( &invalid_builder.0.transactions, &invalid_builder.0.header, topology.as_ref()[0].clone(), ));
+            let invalid_block = block_test_expr!(value => with_current_state_da_sidecars( invalid_builder.with_execution_context(Some(invalid_execution_context)), &state, ) .sign(wrong_leader.private_key()) .unpack(|_| {}));
             let mut invalid_voting_block: Option<super::super::VotingBlock> = None;
             let mut invalid_events = Vec::new();
             let mut invalid_timings = ValidationTimings::new();
-            let invalid_result =
-                ValidBlock::validate_prevalidated_commit_keep_voting_block_with_events_and_timing(
-                    invalid_block.into(),
-                    &topology,
-                    &ALICE_ID,
-                    &block_time_source,
-                    &state,
-                    &mut invalid_voting_block,
-                    &mut invalid_timings,
-                    |event| invalid_events.push(event),
-                )
-                .unpack(|_| {});
+            let invalid_result = block_test_expr!(value => ValidBlock::validate_prevalidated_commit_keep_voting_block_with_events_and_timing( invalid_block.into(), &topology, &ALICE_ID, &block_time_source, &state, &mut invalid_voting_block, &mut invalid_timings, |event| invalid_events.push(event), ) .unpack(|_| {}));
             let Err(error) = invalid_result else {
                 panic!("prevalidated commit must still verify every transaction signature");
             };
-            assert!(matches!(
-                *error.1,
-                BlockValidationError::TransactionAccept(
-                    AcceptTransactionFail::SignatureVerification(_)
-                )
-            ));
-            assert_eq!(
-                invalid_events.len(),
-                1,
-                "signature rejection should emit exactly one block event"
-            );
+            block_test_check!(bool => matches!( *error.1, BlockValidationError::TransactionAccept( AcceptTransactionFail::SignatureVerification(_) ) ));
+            block_test_check!(eq => invalid_events.len(), 1, "signature rejection should emit exactly one block event");
         }
 
         #[test]
@@ -25769,14 +20514,7 @@ pub(crate) mod valid {
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("cache-test");
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())]) .sign(signer.private_key()));
             let tx_hash = tx.hash();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
@@ -25785,28 +20523,16 @@ pub(crate) mod valid {
             let builder =
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             let mut state_block = state.block(signed_block.header());
-            let result = ValidBlock::validate(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                &mut state_block,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate( signed_block, &topology, &ALICE_ID, &block_time_source, &mut state_block, ) .unpack(|_| {}));
             assert!(result.is_ok(), "validation should warm stateless cache");
             drop(state_block);
 
             let cache = state.stateless_validation_cache().lock();
-            assert!(
-                cache.contains_key(&tx_hash),
-                "successful static validation should populate stateless cache",
-            );
+            block_test_check!(bool => cache.contains_key(&tx_hash), "successful static validation should populate stateless cache",);
         }
 
         #[test]
@@ -25826,14 +20552,7 @@ pub(crate) mod valid {
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let (authority, signer) = gen_account_in("cache-test");
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())])
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "cacheable".to_owned())]) .sign(signer.private_key()));
             let tx_hash = tx.hash();
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
@@ -25842,34 +20561,18 @@ pub(crate) mod valid {
             let builder =
                 BlockBuilder::new_with_time_source(vec![accepted], block_time_source.clone());
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block: SignedBlock = SignedBlock::from(new_block);
 
             let mut state_block = state.block(signed_block.header());
             let events = std::cell::RefCell::new(Vec::new());
-            let result = ValidBlock::validate_with_events(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &block_time_source,
-                &mut state_block,
-                |event| events.borrow_mut().push(event),
-            )
-            .unpack(|_| {});
-            assert!(
-                result.is_ok(),
-                "validation with events should warm stateless cache"
-            );
+            let result = block_test_expr!(value => ValidBlock::validate_with_events( signed_block, &topology, &ALICE_ID, &block_time_source, &mut state_block, |event| events.borrow_mut().push(event), ) .unpack(|_| {}));
+            block_test_check!(bool => result.is_ok(), "validation with events should warm stateless cache");
             assert!(events.borrow().is_empty(), "no rejection events expected");
             drop(state_block);
 
             let cache = state.stateless_validation_cache().lock();
-            assert!(
-                cache.contains_key(&tx_hash),
-                "successful static validation with events should populate stateless cache",
-            );
+            block_test_check!(bool => cache.contains_key(&tx_hash), "successful static validation with events should populate stateless cache",);
         }
 
         #[test]
@@ -25885,8 +20588,7 @@ pub(crate) mod valid {
             let kura = Arc::new(Kura::blank_kura_for_testing());
             let query = LiveQueryStore::start_test();
             let (authority, signer) = gen_account_in("fraud-cache-test");
-            let domain_id: DomainId = DomainId::try_new("fraud-cache-test", "universal")
-                .expect("fraud-cache-test domain");
+            let domain_id: DomainId = block_test_result!(ok => DomainId::try_new("fraud-cache-test", "universal"); "fraud-cache-test domain");
             let domain = Domain::new(domain_id.clone()).build(&authority);
             let account = Account::new(authority.clone()).build(&authority);
             let world = World::with([domain], [account], iter::empty::<AssetDefinition>());
@@ -25908,49 +20610,24 @@ pub(crate) mod valid {
             let _ = commit_block_at_height(&state, &kura, &topology, &leader_private, 1, None, 0);
 
             let (_tx_handle, tx_time_source) = TimeSource::new_mock(Duration::from_millis(0));
-            let tx = TransactionBuilder::new_with_time_source(
-                state.network_id,
-                authority,
-                &tx_time_source,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "fraud-check".to_owned())])
-            .with_metadata(Metadata::default())
-            .sign(signer.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_with_time_source( state.network_id, authority, &tx_time_source, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "fraud-check".to_owned())]) .with_metadata(Metadata::default()) .sign(signer.private_key()));
             let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
 
             let (_block_handle, block_time_source) =
                 TimeSource::new_mock(Duration::from_millis(10));
             let builder = BlockBuilder::new_with_time_source(vec![accepted], block_time_source);
             let builder = builder.chain(0, state.view().latest_block().as_deref());
-            let new_block = with_current_state_da_sidecars(builder, &state)
-                .sign(&leader_private)
-                .unpack(|_| {});
+            let new_block = block_test_expr!(value => with_current_state_da_sidecars(builder, &state) .sign(&leader_private) .unpack(|_| {}));
             let signed_block = SignedBlock::from(new_block);
 
             let mut voting_block: Option<super::super::VotingBlock> = None;
-            let (valid_block, _) = ValidBlock::validate_keep_voting_block(
-                signed_block,
-                &topology,
-                &ALICE_ID,
-                &TimeSource::new_system(),
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {})
-            .expect("block validation should complete and record transaction result");
+            let (valid_block, _) = block_test_result!(ok => ValidBlock::validate_keep_voting_block( signed_block, &topology, &ALICE_ID, &TimeSource::new_system(), &state, &mut voting_block, false, ) .unpack(|_| {}); "block validation should complete and record transaction result");
 
             let committed_block: SignedBlock = valid_block.into();
-            let rejection = committed_block
-                .error(0)
-                .expect("fraud policy rejection should be recorded for missing assessment");
+            let rejection = block_test_result!(ok => committed_block .error(0); "fraud policy rejection should be recorded for missing assessment");
             match rejection {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
-                    assert!(
-                        msg.contains("fraud monitoring requires an attached assessment"),
-                        "unexpected rejection message: {msg}"
-                    );
+                    block_test_check!(bool => msg.contains("fraud monitoring requires an attached assessment"), "unexpected rejection message: {msg}");
                 }
                 other => panic!("unexpected rejection reason: {other:?}"),
             }
@@ -25964,19 +20641,9 @@ pub(crate) mod valid {
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
 
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
 
-            let block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
 
             assert!(check_genesis_block(&block, &genesis_account).is_ok());
         }
@@ -25987,18 +20654,8 @@ pub(crate) mod valid {
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let mut block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let mut block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
             let signed_header = block.header();
 
             block.set_da_proof_policies(Some(
@@ -26006,10 +20663,7 @@ pub(crate) mod valid {
             ));
             block.replace_header_for_testing(signed_header);
 
-            assert_eq!(
-                check_genesis_block(&block, &genesis_account),
-                Err(InvalidGenesisError::DaProofPolicyMismatch)
-            );
+            block_test_check!(eq => check_genesis_block(&block, &genesis_account), Err(InvalidGenesisError::DaProofPolicyMismatch));
         }
 
         #[test]
@@ -26018,33 +20672,15 @@ pub(crate) mod valid {
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let mut block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let mut block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
             let mut header = block.header();
             header.set_height(nonzero!(2_u64));
             block.replace_header_for_testing(header);
-            let signature = BlockSignature::new(
-                0,
-                checked_block_signature(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), block.hash()),
-            );
-            block
-                .replace_signatures([signature].into_iter().collect())
-                .expect("replace signature after changing test header");
+            let signature = block_test_expr!(value => BlockSignature::new( 0, checked_block_signature(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), block.hash()), ));
+            block_test_result!(ok => block .replace_signatures([signature].into_iter().collect()); "replace signature after changing test header");
 
-            assert_eq!(
-                check_genesis_block(&block, &genesis_account),
-                Err(InvalidGenesisError::InvalidHeader)
-            );
+            block_test_check!(eq => check_genesis_block(&block, &genesis_account), Err(InvalidGenesisError::InvalidHeader));
         }
 
         #[test]
@@ -26053,35 +20689,17 @@ pub(crate) mod valid {
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let mut block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let mut block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
             let mut header = block.header();
             header.set_prev_block_hash(Some(HashOf::from_untyped_unchecked(Hash::new(
                 b"not-a-genesis-parent",
             ))));
             block.replace_header_for_testing(header);
-            let signature = BlockSignature::new(
-                0,
-                checked_block_signature(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), block.hash()),
-            );
-            block
-                .replace_signatures([signature].into_iter().collect())
-                .expect("replace signature after changing test header");
+            let signature = block_test_expr!(value => BlockSignature::new( 0, checked_block_signature(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), block.hash()), ));
+            block_test_result!(ok => block .replace_signatures([signature].into_iter().collect()); "replace signature after changing test header");
 
-            assert_eq!(
-                check_genesis_block(&block, &genesis_account),
-                Err(InvalidGenesisError::InvalidHeader)
-            );
+            block_test_check!(eq => check_genesis_block(&block, &genesis_account), Err(InvalidGenesisError::InvalidHeader));
         }
 
         #[test]
@@ -26090,60 +20708,22 @@ pub(crate) mod valid {
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let transaction = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let block = SignedBlock::genesis(
-                vec![transaction],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let transaction = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let block = block_test_expr!(value => SignedBlock::genesis( vec![transaction], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
             let proposal = block.canonical_resultless_proposal();
 
             assert!(proposal.is_resultless_proposal());
-            authenticate_genesis_block_intents(&proposal, &genesis_account)
-                .expect("the configured genesis key must authenticate a resultless proposal");
+            block_test_result!(ok => authenticate_genesis_block_intents(&proposal, &genesis_account); "the configured genesis key must authenticate a resultless proposal");
 
             let mut noncanonical_index = proposal.clone();
-            noncanonical_index
-                .replace_signatures(
-                    [BlockSignature::new(
-                        1,
-                        checked_block_signature(
-                            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                            noncanonical_index.hash(),
-                        ),
-                    )]
-                    .into_iter()
-                    .collect(),
-                )
-                .expect("replace the proposal signature index for the adversarial fixture");
-            assert_eq!(
-                authenticate_genesis_block_intents(&noncanonical_index, &genesis_account),
-                Err(InvalidGenesisError::InvalidSignature)
-            );
+            block_test_result!(ok => noncanonical_index .replace_signatures( [BlockSignature::new( 1, checked_block_signature( SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), noncanonical_index.hash(), ), )] .into_iter() .collect(), ); "replace the proposal signature index for the adversarial fixture");
+            block_test_check!(eq => authenticate_genesis_block_intents(&noncanonical_index, &genesis_account), Err(InvalidGenesisError::InvalidSignature));
 
             let unrelated = crate::block::checked_keypair();
             let mut forged = proposal;
             let forged_hash = forged.hash();
-            forged
-                .replace_signatures(
-                    [BlockSignature::new(
-                        0,
-                        checked_block_signature(unrelated.private_key(), forged_hash),
-                    )]
-                    .into_iter()
-                    .collect(),
-                )
-                .expect("replace the proposal signature for the adversarial fixture");
-            assert_eq!(
-                authenticate_genesis_block_intents(&forged, &genesis_account),
-                Err(InvalidGenesisError::InvalidSignature)
-            );
+            block_test_result!(ok => forged .replace_signatures( [BlockSignature::new( 0, checked_block_signature(unrelated.private_key(), forged_hash), )] .into_iter() .collect(), ); "replace the proposal signature for the adversarial fixture");
+            block_test_check!(eq => authenticate_genesis_block_intents(&forged, &genesis_account), Err(InvalidGenesisError::InvalidSignature));
         }
 
         #[test]
@@ -26153,23 +20733,14 @@ pub(crate) mod valid {
             let genesis_keypair = crate::block::checked_keypair();
             let unrelated = crate::block::checked_keypair();
             let genesis_account = AccountId::new(genesis_keypair.public_key().clone());
-            let mut transaction = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(genesis_keypair.private_key());
+            let mut transaction = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(genesis_keypair.private_key()));
             transaction.set_signature(iroha_data_model::transaction::TransactionSignature(
-                SignatureOf::try_new(unrelated.private_key(), transaction.payload())
-                    .expect("unrelated key can sign the adversarial fixture payload"),
+                block_test_result!(ok => SignatureOf::try_new(unrelated.private_key(), transaction.payload()); "unrelated key can sign the adversarial fixture payload"),
             ));
             let block =
                 SignedBlock::genesis(vec![transaction], genesis_keypair.private_key(), None, None);
 
-            assert_eq!(
-                check_genesis_block(&block, &genesis_account),
-                Err(InvalidGenesisError::InvalidTransactionSignature)
-            );
+            block_test_check!(eq => check_genesis_block(&block, &genesis_account), Err(InvalidGenesisError::InvalidTransactionSignature));
         }
 
         #[cfg(feature = "bls")]
@@ -26184,42 +20755,23 @@ pub(crate) mod valid {
                 crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let genesis_account = AccountId::new(genesis_keypair.public_key().clone());
 
-            let pop = iroha_crypto::bls_normal_pop_prove(genesis_keypair.private_key())
-                .expect("valid BLS proof of possession");
+            let pop = block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(genesis_keypair.private_key()); "valid BLS proof of possession");
             let mut metadata = Metadata::default();
             metadata.insert(
                 "bls_pop".parse().expect("valid BLS PoP metadata key"),
                 iroha_primitives::json::Json::new(hex::encode_upper(pop)),
             );
-            let mut transaction = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .with_metadata(metadata)
-            .sign(genesis_keypair.private_key());
+            let mut transaction = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .with_metadata(metadata) .sign(genesis_keypair.private_key()));
             transaction.set_signature(iroha_data_model::transaction::TransactionSignature(
-                SignatureOf::try_new(unrelated_keypair.private_key(), transaction.payload())
-                    .expect("unrelated BLS key can sign the fixture payload"),
+                block_test_result!(ok => SignatureOf::try_new(unrelated_keypair.private_key(), transaction.payload()); "unrelated BLS key can sign the fixture payload"),
             ));
-            transaction
-                .verify_signature()
-                .expect_err("fixture transaction proof must not authorize the genesis account");
+            block_test_result!(err => transaction .verify_signature(); "fixture transaction proof must not authorize the genesis account");
 
             let block =
                 SignedBlock::genesis(vec![transaction], genesis_keypair.private_key(), None, None);
-            let world = World::with(
-                [Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&genesis_account)],
-                [Account::new(genesis_account.clone()).build(&genesis_account)],
-                [],
-            );
+            let world = block_test_expr!(value => World::with( [Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&genesis_account)], [Account::new(genesis_account.clone()).build(&genesis_account)], [], ));
             let kura = Kura::blank_kura_for_testing();
-            let state = State::new_with_chain_for_testing(
-                world,
-                Arc::clone(&kura),
-                LiveQueryStore::start_test(),
-                chain_id.clone(),
-            );
+            let state = block_test_expr!(value => State::new_with_chain_for_testing( world, Arc::clone(&kura), LiveQueryStore::start_test(), chain_id.clone(), ));
             install_test_lane_manifests_for_keypairs(
                 &state,
                 std::slice::from_ref(&genesis_keypair),
@@ -26229,36 +20781,18 @@ pub(crate) mod valid {
                 crypto.allowed_signing.push(Algorithm::BlsNormal);
             }
             state.set_crypto(crypto);
-            let block = with_current_state_confidential_features(
-                block,
-                &state,
-                &[(0, genesis_keypair.private_key())],
-            );
+            let block = block_test_expr!(value => with_current_state_confidential_features( block, &state, &[(0, genesis_keypair.private_key())], ));
             let topology = Topology::new(vec![PeerId::new(genesis_keypair.public_key().clone())]);
             let mut voting_block = None;
 
-            let result = ValidBlock::validate_signed_genesis_keep_voting_block(
-                block,
-                &topology,
-                &genesis_account,
-                &TimeSource::new_system(),
-                &state,
-                &mut voting_block,
-                iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_signed_genesis_keep_voting_block( block, &topology, &genesis_account, &TimeSource::new_system(), &state, &mut voting_block, iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, ) .unpack(|_| {}));
 
             let Err(error) = result else {
                 panic!(
                     "a valid genesis block signature must not replace each transaction's authorization proof"
                 );
             };
-            assert!(matches!(
-                *error.1,
-                BlockValidationError::InvalidGenesis(
-                    InvalidGenesisError::InvalidTransactionSignature
-                )
-            ));
+            block_test_check!(bool => matches!( *error.1, BlockValidationError::InvalidGenesis( InvalidGenesisError::InvalidTransactionSignature ) ));
         }
 
         #[test]
@@ -26269,29 +20803,12 @@ pub(crate) mod valid {
             };
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
-            let transaction = TransactionBuilder::new_genesis(
-                SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let block = SignedBlock::genesis(
-                vec![transaction],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
-            let member =
-                MultisigMember::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), 1)
-                    .expect("valid member");
-            let multisig_genesis = AccountId::new_multisig(
-                MultisigPolicy::new(1, vec![member]).expect("valid policy"),
-            );
+            let transaction = block_test_expr!(value => TransactionBuilder::new_genesis( SAMPLE_GENESIS_ACCOUNT_ID.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let block = block_test_expr!(value => SignedBlock::genesis( vec![transaction], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
+            let member = block_test_result!(ok => MultisigMember::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), 1); "valid member");
+            let multisig_genesis = block_test_expr!(value => AccountId::new_multisig( MultisigPolicy::new(1, vec![member]).expect("valid policy"), ));
 
-            assert_eq!(
-                check_genesis_block(&block, &multisig_genesis),
-                Err(InvalidGenesisError::GenesisAuthorityNotSingleKey)
-            );
+            block_test_check!(eq => check_genesis_block(&block, &multisig_genesis), Err(InvalidGenesisError::GenesisAuthorityNotSingleKey));
         }
 
         #[test]
@@ -26301,36 +20818,13 @@ pub(crate) mod valid {
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
 
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let record = DaCommitmentRecord::new(
-                LaneId::new(0),
-                1,
-                1,
-                BlobDigest::new([0xAA; 32]),
-                ManifestDigest::new([0xBB; 32]),
-                DaProofScheme::MerkleSha256,
-                Hash::prehashed([0xCC; 32]),
-                None,
-                RetentionClass::default(),
-                StorageTicketId::new([0xDD; 32]),
-                checked_da_ack_signature(0xEE),
-            );
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "genesis".to_owned())]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
+            let record =
+                test_da_commitment_record(LaneId::new(0), 1, 1, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
             let bundle = DaCommitmentBundle::new(vec![record]);
-            let tree_commitment = bundle
-                .merkle_commitment()
-                .expect("non-empty bundle must have a tree commitment");
+            let tree_commitment = block_test_result!(ok => bundle .merkle_commitment(); "non-empty bundle must have a tree commitment");
 
-            let block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                Some(bundle),
-            );
+            let block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, Some(bundle), ));
 
             assert_eq!(block.header().da_commitments_hash(), Some(tree_commitment));
             assert!(check_genesis_block(&block, &genesis_account).is_ok());
@@ -26342,30 +20836,12 @@ pub(crate) mod valid {
             use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
 
             let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let asset_definition_id = AssetDefinitionId::derive_from_components(
-                DomainId::try_new("genesis", "universal").expect("valid domain id"),
-                "xor".parse().expect("valid asset name"),
-            );
+            let asset_definition_id = block_test_expr!(value => AssetDefinitionId::derive_from_components( DomainId::try_new("genesis", "universal").expect("valid domain id"), "xor".parse().expect("valid asset name"), ));
             let asset_name = "xor".to_owned();
 
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([Register::asset_definition(AssetDefinition::numeric(
-                asset_definition_id,
-                asset_name,
-                iroha_data_model::asset::AssetBalancePolicy::Global,
-                None,
-            ))])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
+            let tx = block_test_expr!(value => TransactionBuilder::new_genesis( genesis_account.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Register::asset_definition(AssetDefinition::numeric( asset_definition_id, asset_name, iroha_data_model::asset::AssetBalancePolicy::Global, None, ))]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()));
 
-            let block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
+            let block = block_test_expr!(value => SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ));
 
             assert!(check_genesis_block(&block, &genesis_account).is_ok());
         }
@@ -26390,15 +20866,9 @@ pub(crate) mod valid {
             let genesis_keypair = crate::block::checked_keypair();
             let genesis_account = AccountId::new(genesis_keypair.public_key().clone());
 
-            let manifest = GenesisBuilder::new_without_executor(chain_id.clone(), ".")
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(100)))
-                .next_transaction()
-                .append_parameter(Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(333)))
-                .build_raw();
+            let manifest = block_test_expr!(value => GenesisBuilder::new_without_executor(chain_id.clone(), ".") .append_parameter(Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(100))) .next_transaction() .append_parameter(Parameter::Sumeragi(SumeragiParameter::MaxClockDriftMs(333))) .build_raw());
 
-            let genesis = manifest
-                .build_and_sign(&genesis_keypair)
-                .expect("ordered genesis parameters should build");
+            let genesis = block_test_result!(ok => manifest .build_and_sign(&genesis_keypair); "ordered genesis parameters should build");
 
             let genesis_domain =
                 Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&genesis_account);
@@ -26406,49 +20876,25 @@ pub(crate) mod valid {
                 Account::new(genesis_account.clone()).build(&genesis_account);
             let kura = Kura::blank_kura_for_testing();
             let query_handle = LiveQueryStore::start_test();
-            let state = State::new(
-                World::with([genesis_domain], [genesis_account_model], []),
-                Arc::clone(&kura),
-                query_handle,
-            );
+            let state = block_test_expr!(value => State::new( World::with([genesis_domain], [genesis_account_model], []), Arc::clone(&kura), query_handle, ));
             install_test_lane_manifests_for_keypairs(
                 &state,
                 std::slice::from_ref(&genesis_keypair),
             );
             let topology = Topology::new(vec![PeerId::new(genesis_keypair.public_key().clone())]);
-            let genesis_block = with_current_state_confidential_features(
-                genesis.0,
-                &state,
-                &[(0, genesis_keypair.private_key())],
-            );
+            let genesis_block = block_test_expr!(value => with_current_state_confidential_features( genesis.0, &state, &[(0, genesis_keypair.private_key())], ));
             let time_source = TimeSource::new_system();
             let mut voting_block = None;
 
-            let result = ValidBlock::validate_signed_genesis_keep_voting_block(
-                genesis_block,
-                &topology,
-                &genesis_account,
-                &time_source,
-                &state,
-                &mut voting_block,
-                ConsensusMode::Permissioned,
-            )
-            .unpack(|_| {});
+            let result = block_test_expr!(value => ValidBlock::validate_signed_genesis_keep_voting_block( genesis_block, &topology, &genesis_account, &time_source, &state, &mut voting_block, ConsensusMode::Permissioned, ) .unpack(|_| {}));
 
             if let Err((failed_block, err)) = result {
-                let results = failed_block
-                    .results()
-                    .map(|result| format!("{result:?}"))
-                    .collect::<Vec<_>>();
+                let results = block_test_expr!(value => failed_block .results() .map(|result| format!("{result:?}")) .collect::<Vec<_>>());
                 panic!(
                     "ordered genesis parameter transactions should validate: {err}; results={results:?}"
                 );
             }
-            assert_eq!(
-                kura.pipeline_sidecar_queue_len_for_testing(),
-                0,
-                "disposable signed-genesis validation must not publish pipeline recovery metadata"
-            );
+            block_test_check!(eq => kura.pipeline_sidecar_queue_len_for_testing(), 0, "disposable signed-genesis validation must not publish pipeline recovery metadata");
         }
     }
 
@@ -26477,27 +20923,13 @@ pub(crate) mod valid {
         let peer1 = PeerId::new(kp1.public_key().clone());
         let peer2 = PeerId::new(kp2.public_key().clone());
         let topology = Topology::new(vec![peer1, peer2]);
-        let chain_id: ChainId = "chain".parse().unwrap();
-
         // Create a signed block with only leader signature
         let (account_id, keypair) = gen_account_in("dummy");
-        let mut builder = TransactionBuilder::new(
-            state.network_id,
-            account_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
+        let mut builder = block_test_expr!(value => TransactionBuilder::new( state.network_id, account_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
         builder.set_creation_time(Duration::from_millis(0));
-        let tx = builder
-            .with_instructions([Log::new(Level::INFO, "dummy".to_owned())])
-            .sign(keypair.private_key());
+        let tx = block_test_expr!(value => builder .with_instructions([Log::new(Level::INFO, "dummy".to_owned())]) .sign(keypair.private_key()));
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-        let unverified_block = BlockBuilder::new(vec![accepted])
-            .chain(
-                topology.view_change_index(),
-                state.view().latest_block().as_deref(),
-            )
-            .sign(kp1.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain( topology.view_change_index(), state.view().latest_block().as_deref(), ) .sign(kp1.private_key()) .unpack(|_| {}));
 
         // Attempt commit_keep_voting_block: should reject due to insufficient signatures
         let genesis_account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
@@ -26505,27 +20937,11 @@ pub(crate) mod valid {
         let mut voting_block = None;
 
         let events = std::cell::RefCell::new(Vec::new());
-        let result = ValidBlock::commit_keep_voting_block(
-            unverified_block.into(),
-            &topology,
-            &genesis_account,
-            &time_source,
-            &state,
-            &mut voting_block,
-            false,
-            |e| events.borrow_mut().push(e),
-        )
-        .unpack(|_| {});
+        let result = block_test_expr!(value => ValidBlock::commit_keep_voting_block( unverified_block.into(), &topology, &genesis_account, &time_source, &state, &mut voting_block, false, |e| events.borrow_mut().push(e), ) .unpack(|_| {}));
 
-        assert!(
-            result.is_err(),
-            "commit should fail with insufficient signatures"
-        );
+        block_test_check!(bool => result.is_err(), "commit should fail with insufficient signatures");
         // Ensure we emitted a rejection Block event
-        assert!(events.borrow().iter().any(|ev| match ev {
-            PipelineEventBox::Block(be) => matches!(be.status, BlockStatus::Rejected(_)),
-            _ => false,
-        }));
+        block_test_check!(bool => events.borrow().iter().any(|ev| match ev { PipelineEventBox::Block(be) => matches!(be.status, BlockStatus::Rejected(_)), _ => false, }));
     }
 }
 
@@ -26657,40 +21073,11 @@ mod commit {
             let claim_digest = test_digest(b"axt-block-test:claim", &[proof_seed]);
             let witness_commitment = test_digest(b"axt-block-test:witness", &[proof_seed]);
             let policy_commitment = test_digest(b"axt-block-test:policy", &[&manifest_root[..]]);
-            let binding = iroha_data_model::nexus::AxtFastpqBinding {
-                parameter: fastpq_prover::AXT_DEFAULT_PARAMETER.to_owned(),
-                source_dsid: dsid.as_u64(),
-                source_dataspace: format!("test-dataspace-{}", dsid.as_u64()),
-                source_receipt_id: format!(
-                    "receipt-{}",
-                    hex::encode(source_tx_commitment.as_ref())
-                ),
-                source_tx_commitment: hex::encode(source_tx_commitment.as_ref()),
-                claim_type: "authorization".to_owned(),
-                claim_digest: hex::encode(claim_digest.as_ref()),
-                witness_commitment: hex::encode(witness_commitment.as_ref()),
-                policy_commitment: hex::encode(policy_commitment.as_ref()),
-                verified_effect_type: "test_effect".to_owned(),
-                corridor: "test-corridor".to_owned(),
-                verifier_id: "fastpq".to_owned(),
-                verifier_version: "v1".to_owned(),
-                target_dsids: vec![dsid.as_u64()],
-                effect_binding: None,
-            };
+            let binding = block_test_expr!(value => iroha_data_model::nexus::AxtFastpqBinding { parameter: fastpq_prover::AXT_DEFAULT_PARAMETER.to_owned(), source_dsid: dsid.as_u64(), source_dataspace: format!("test-dataspace-{}", dsid.as_u64()), source_receipt_id: format!( "receipt-{}", hex::encode(source_tx_commitment.as_ref()) ), source_tx_commitment: hex::encode(source_tx_commitment.as_ref()), claim_type: "authorization".to_owned(), claim_digest: hex::encode(claim_digest.as_ref()), witness_commitment: hex::encode(witness_commitment.as_ref()), policy_commitment: hex::encode(policy_commitment.as_ref()), verified_effect_type: "test_effect".to_owned(), corridor: "test-corridor".to_owned(), verifier_id: "fastpq".to_owned(), verifier_version: "v1".to_owned(), target_dsids: vec![dsid.as_u64()], effect_binding: None, });
 
             let mut dsid_bytes = [0_u8; 16];
             dsid_bytes[..8].copy_from_slice(&dsid.as_u64().to_le_bytes());
-            let mut batch = fastpq_prover::TransitionBatch::new(
-                fastpq_prover::AXT_DEFAULT_PARAMETER,
-                fastpq_prover::PublicInputs {
-                    dsid: dsid_bytes,
-                    slot: expiry_slot,
-                    old_root: test_digest(b"axt-block-test:old-root", &[proof_seed]).into(),
-                    new_root: manifest_root,
-                    perm_root: test_digest(b"axt-block-test:perm-root", &[proof_seed]).into(),
-                    tx_set_hash: test_digest(b"axt-block-test:tx-set", &[proof_seed]).into(),
-                },
-            );
+            let mut batch = block_test_expr!(value => fastpq_prover::TransitionBatch::new( fastpq_prover::AXT_DEFAULT_PARAMETER, fastpq_prover::PublicInputs { dsid: dsid_bytes, slot: expiry_slot, old_root: test_digest(b"axt-block-test:old-root", &[proof_seed]).into(), new_root: manifest_root, perm_root: test_digest(b"axt-block-test:perm-root", &[proof_seed]).into(), tx_set_hash: test_digest(b"axt-block-test:tx-set", &[proof_seed]).into(), }, ));
             batch.push(fastpq_prover::StateTransition::new(
                 b"axt/block/proof".to_vec(),
                 proof_seed.to_vec(),
@@ -26703,21 +21090,9 @@ mod commit {
                 source_tx_commitment.as_ref().to_vec(),
             );
             fastpq_prover::bind_axt_batch(&mut batch, &binding).expect("bind AXT test batch");
-            let proof = fastpq_prover::Prover::canonical(fastpq_prover::AXT_DEFAULT_PARAMETER)
-                .expect("FASTPQ prover")
-                .prove(&batch)
-                .expect("FASTPQ proof");
-            let fastpq_payload = fastpq_prover::encode_axt_fastpq_payload(&batch, proof)
-                .expect("AXT FASTPQ payload");
-            let envelope = AxtProofEnvelope {
-                dsid,
-                manifest_root,
-                da_commitment: None,
-                proof: fastpq_payload,
-                fastpq_binding: Some(binding),
-                committed_amount,
-                amount_commitment,
-            };
+            let proof = block_test_result!(ok => fastpq_prover::Prover::canonical(fastpq_prover::AXT_DEFAULT_PARAMETER) .expect("FASTPQ prover") .prove(&batch); "FASTPQ proof");
+            let fastpq_payload = block_test_result!(ok => fastpq_prover::encode_axt_fastpq_payload(&batch, proof); "AXT FASTPQ payload");
+            let envelope = block_test_expr!(value => AxtProofEnvelope { dsid, manifest_root, da_commitment: None, proof: fastpq_payload, fastpq_binding: Some(binding), committed_amount, amount_commitment, });
             ProofBlob {
                 payload: norito::to_bytes(&envelope).expect("encode proof envelope"),
                 expiry_slot: Some(expiry_slot),
@@ -26731,22 +21106,11 @@ mod commit {
             expiry_slot: u64,
             committed_amount: u128,
         ) -> (ProofBlob, [u8; 32]) {
-            let mut proof = proof_blob_for_with_amount(
-                dsid,
-                manifest_root,
-                proof_seed,
-                expiry_slot,
-                Some(committed_amount),
-                None,
-            );
-            let amount = committed_amount
-                .to_string()
-                .parse()
-                .expect("u128 is a canonical proof quantity");
+            let mut proof = block_test_expr!(value => proof_blob_for_with_amount( dsid, manifest_root, proof_seed, expiry_slot, Some(committed_amount), None, ));
+            let amount = block_test_result!(ok => committed_amount .to_string() .parse(); "u128 is a canonical proof quantity");
             let commitment =
                 ivm::axt::derive_amount_commitment(dsid, &amount, Some(proof.payload.as_slice()));
-            let mut envelope = norito::decode_from_bytes::<AxtProofEnvelope>(&proof.payload)
-                .expect("decode proof envelope for commitment binding");
+            let mut envelope = block_test_result!(ok => norito::decode_from_bytes::<AxtProofEnvelope>(&proof.payload); "decode proof envelope for commitment binding");
             envelope.amount_commitment = Some(commitment);
             proof.payload =
                 norito::to_bytes(&envelope).expect("encode commitment-bound proof envelope");
@@ -26769,42 +21133,60 @@ mod commit {
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source);
             let signer = crate::block::checked_keypair();
-            let mut block: SignedBlock = builder
-                .chain(0, None)
-                .sign(signer.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => builder .chain(0, None) .sign(signer.private_key()) .unpack(|_| {}) .into());
             let entry_hashes: Vec<HashOf<TransactionEntrypoint>> = Vec::new();
             let results: Vec<TransactionResultInner> = Vec::new();
-            block
-                .set_transaction_results_with_transcripts(
-                    Vec::new(),
-                    &entry_hashes,
-                    results,
-                    BTreeMap::new(),
-                    vec![envelope],
-                    snapshot,
-                )
-                .expect("empty test block should attach AXT envelope results");
+            block_test_result!(ok => block .set_transaction_results_with_transcripts( Vec::new(), &entry_hashes, results, BTreeMap::new(), vec![envelope], snapshot, ); "empty test block should attach AXT envelope results");
             block
         }
 
         fn axt_policy_snapshot_for_validation_test(state: &State) -> AxtPolicySnapshot {
-            let mut entries: Vec<_> = state
-                .world
-                .axt_policies
-                .view()
-                .iter()
-                .map(|(dsid, policy)| AxtPolicyBinding {
-                    dsid: *dsid,
-                    policy: *policy,
-                })
-                .collect();
+            let mut entries: Vec<_> = block_test_expr!(value => state .world .axt_policies .view() .iter() .map(|(dsid, policy)| AxtPolicyBinding { dsid: *dsid, policy: *policy, }) .collect());
             entries.sort_by_key(|binding| binding.dsid);
             AxtPolicySnapshot {
                 version: AxtPolicySnapshot::compute_version(&entries),
                 entries,
             }
+        }
+
+        fn blank_axt_state() -> State {
+            State::new_for_testing(
+                World::new(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            )
+        }
+
+        fn test_axt_policy(
+            manifest_root: [u8; 32],
+            target_lane: LaneId,
+            current_slot: u64,
+        ) -> AxtPolicyEntry {
+            AxtPolicyEntry {
+                manifest_root,
+                target_lane,
+                active_handle_era: 1,
+                next_handle_counter: 1,
+                current_slot,
+            }
+        }
+
+        fn test_axt_descriptor(dsid: DataSpaceId, include_touch: bool) -> AxtDescriptor {
+            AxtDescriptor {
+                dsids: vec![dsid],
+                touches: include_touch
+                    .then(|| AxtTouchSpec {
+                        dsid,
+                        read: Vec::new(),
+                        write: Vec::new(),
+                    })
+                    .into_iter()
+                    .collect(),
+            }
+        }
+
+        fn empty_axt_touch(dsid: DataSpaceId) -> AxtTouchFragment {
+            empty_axt_touch(dsid)
         }
 
         fn expect_axt_error(
@@ -26815,12 +21197,7 @@ mod commit {
             match err {
                 BlockValidationError::AxtEnvelopeValidationFailed(details) => {
                     assert_eq!(details.reason, reason);
-                    assert!(
-                        details.message.contains(needle),
-                        "expected `{}` in `{}`",
-                        needle,
-                        details.message
-                    );
+                    block_test_check!(bool => details.message.contains(needle), "expected `{}` in `{}`", needle, details.message);
                     details
                 }
                 other => panic!("unexpected error: {other:?}"),
@@ -26829,23 +21206,10 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_mismatched_commit_heights() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
+            let state = blank_axt_state();
             for commit_height in [0, 2] {
-                let descriptor = AxtDescriptor {
-                    dsids: vec![DataSpaceId::new(1)],
-                    touches: Vec::new(),
-                };
-                let envelope = AxtEnvelopeRecord {
-                    binding: binding_for_descriptor(&descriptor),
-                    lane: LaneId::new(0),
-                    descriptor,
-                    touches: Vec::new(),
-                    proofs: Vec::new(),
-                    handles: Vec::new(),
-                    commit_height,
-                };
+                let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![DataSpaceId::new(1)], touches: Vec::new(), });
+                let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding: binding_for_descriptor(&descriptor), lane: LaneId::new(0), descriptor, touches: Vec::new(), proofs: Vec::new(), handles: Vec::new(), commit_height, });
                 let block = build_block_with_envelopes(envelope, AxtPolicySnapshot::default());
                 let state_block = state.block(block.header());
 
@@ -26860,95 +21224,36 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_resultless_block_without_policy_snapshot() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
-            let descriptor = AxtDescriptor {
-                dsids: vec![DataSpaceId::new(1)],
-                touches: Vec::new(),
-            };
-            let envelope = AxtEnvelopeRecord {
-                binding: binding_for_descriptor(&descriptor),
-                lane: LaneId::new(0),
-                descriptor,
-                touches: Vec::new(),
-                proofs: Vec::new(),
-                handles: Vec::new(),
-                commit_height: 1,
-            };
-            let block = build_block_with_envelopes(envelope, AxtPolicySnapshot::default())
-                .canonical_resultless_proposal();
+            let state = blank_axt_state();
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![DataSpaceId::new(1)], touches: Vec::new(), });
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding: binding_for_descriptor(&descriptor), lane: LaneId::new(0), descriptor, touches: Vec::new(), proofs: Vec::new(), handles: Vec::new(), commit_height: 1, });
+            let block = block_test_expr!(value => build_block_with_envelopes(envelope, AxtPolicySnapshot::default()) .canonical_resultless_proposal());
             let state_block = state.block(block.header());
 
             let err = validate_axt_envelopes(&block, &state_block).unwrap_err();
-            let details = expect_axt_error(
-                err,
-                AxtRejectReason::MissingPolicy,
-                "block result is missing its required AXT policy snapshot",
-            );
-            assert_eq!(
-                details.snapshot_version, None,
-                "a resultless block must not borrow the live state's snapshot version"
-            );
+            let details = block_test_expr!(value => expect_axt_error( err, AxtRejectReason::MissingPolicy, "block result is missing its required AXT policy snapshot", ));
+            block_test_check!(eq => details.snapshot_version, None, "a resultless block must not borrow the live state's snapshot version");
         }
 
         #[test]
         fn axt_validation_rejects_noncanonical_embedded_policy_snapshots() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
-            let descriptor = AxtDescriptor {
-                dsids: vec![DataSpaceId::new(1)],
-                touches: Vec::new(),
-            };
-            let envelope = AxtEnvelopeRecord {
-                binding: binding_for_descriptor(&descriptor),
-                lane: LaneId::new(0),
-                descriptor,
-                touches: Vec::new(),
-                proofs: Vec::new(),
-                handles: Vec::new(),
-                commit_height: 1,
-            };
+            let state = blank_axt_state();
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![DataSpaceId::new(1)], touches: Vec::new(), });
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding: binding_for_descriptor(&descriptor), lane: LaneId::new(0), descriptor, touches: Vec::new(), proofs: Vec::new(), handles: Vec::new(), commit_height: 1, });
             let base = build_block_with_envelopes(envelope, AxtPolicySnapshot::default());
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x42; 32],
-                target_lane: LaneId::new(0),
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 1,
-            };
-            let first = AxtPolicyBinding {
-                dsid: DataSpaceId::new(1),
-                policy,
-            };
-            let second = AxtPolicyBinding {
-                dsid: DataSpaceId::new(2),
-                policy,
-            };
+            let policy = test_axt_policy([0x42; 32], LaneId::new(0), 1);
+            let first =
+                block_test_expr!(value => AxtPolicyBinding { dsid: DataSpaceId::new(1), policy, });
+            let second =
+                block_test_expr!(value => AxtPolicyBinding { dsid: DataSpaceId::new(2), policy, });
             let duplicate_entries = vec![first, first];
             let reversed_entries = vec![second, first];
             let canonical_entries = vec![first, second];
-            let invalid_snapshots = [
-                AxtPolicySnapshot {
-                    version: AxtPolicySnapshot::compute_version(&duplicate_entries),
-                    entries: duplicate_entries,
-                },
-                AxtPolicySnapshot {
-                    version: AxtPolicySnapshot::compute_version(&reversed_entries),
-                    entries: reversed_entries,
-                },
-                AxtPolicySnapshot {
-                    version: AxtPolicySnapshot::compute_version(&canonical_entries).wrapping_add(1),
-                    entries: canonical_entries,
-                },
-            ];
+            let invalid_snapshots = block_test_expr!(value => [ AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&duplicate_entries), entries: duplicate_entries, }, AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&reversed_entries), entries: reversed_entries, }, AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&canonical_entries).wrapping_add(1), entries: canonical_entries, }, ]);
 
             for invalid_snapshot in invalid_snapshots {
                 let mut block = base.clone();
-                block
-                    .replace_axt_policy_snapshot_for_testing(invalid_snapshot)
-                    .expect("test block has execution results");
+                block_test_result!(ok => block .replace_axt_policy_snapshot_for_testing(invalid_snapshot); "test block has execution results");
                 let state_block = state.block(block.header());
                 let err = validate_axt_envelopes(&block, &state_block).unwrap_err();
                 expect_axt_error(
@@ -26961,81 +21266,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_handle_clock_skew_above_config() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(99);
             let lane = LaneId::new(0);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x42; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 10,
-            };
+            let policy = test_axt_policy([0x42; 32], lane, 10);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
-            let handle = AxtHandleFragment {
-                handle: AssetHandle {
-                    scope: vec!["transfer".to_owned()],
-                    subject: HandleSubject {
-                        account: ACCOUNT_FROM_LITERAL.to_owned(),
-                        origin_dsid: Some(dsid),
-                    },
-                    budget: HandleBudget {
-                        remaining: "10".parse().expect("canonical handle quantity"),
-                        per_use: Some("10".parse().expect("canonical handle quantity")),
-                    },
-                    handle_era: 1,
-                    sub_nonce: 1,
-                    group_binding: GroupBinding {
-                        composability_group_id: vec![0; 32],
-                        epoch_id: 1,
-                    },
-                    target_lane: lane,
-                    axt_binding: binding,
-                    manifest_view_root: policy.manifest_root,
-                    expiry_slot: 50,
-                    max_clock_skew_ms: Some(1_000),
-                    issuer_context: Default::default(),
-                    issuer_signature: iroha_crypto::Signature::from_bytes(&[1_u8; 64]),
-                },
-                intent: RemoteSpendIntent {
-                    asset_dsid: dsid,
-                    op: SpendOp {
-                        kind: "transfer".to_owned(),
-                        from: ACCOUNT_FROM_LITERAL.to_owned(),
-                        to: ACCOUNT_TO_LITERAL.to_owned(),
-                        amount: Some("5".parse().expect("canonical spend quantity")),
-                    },
-                },
-                proof: Some(proof_blob_for(
-                    dsid,
-                    policy.manifest_root,
-                    b"handle-clock-skew",
-                    50,
-                )),
-                amount: Some("5".parse().expect("canonical fragment quantity")),
-                amount_commitment: None,
-            };
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let handle = block_test_expr!(value => AxtHandleFragment { handle: AssetHandle { scope: vec!["transfer".to_owned()], subject: HandleSubject { account: ACCOUNT_FROM_LITERAL.to_owned(), origin_dsid: Some(dsid), }, budget: HandleBudget { remaining: "10".parse().expect("canonical handle quantity"), per_use: Some("10".parse().expect("canonical handle quantity")), }, handle_era: 1, sub_nonce: 1, group_binding: GroupBinding { composability_group_id: vec![0; 32], epoch_id: 1, }, target_lane: lane, axt_binding: binding, manifest_view_root: policy.manifest_root, expiry_slot: 50, max_clock_skew_ms: Some(1_000), issuer_context: Default::default(), issuer_signature: iroha_crypto::Signature::from_bytes(&[1_u8; 64]), }, intent: RemoteSpendIntent { asset_dsid: dsid, op: SpendOp { kind: "transfer".to_owned(), from: ACCOUNT_FROM_LITERAL.to_owned(), to: ACCOUNT_TO_LITERAL.to_owned(), amount: Some("5".parse().expect("canonical spend quantity")), }, }, proof: Some(proof_blob_for( dsid, policy.manifest_root, b"handle-clock-skew", 50, )), amount: Some("5".parse().expect("canonical fragment quantity")), amount_commitment: None, });
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27049,48 +21289,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_duplicate_handle_fragment_key() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(7);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"duplicate-handle", 12),
-                }],
-                handles: vec![handle.clone(), handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"duplicate-handle", 12), }], handles: vec![handle.clone(), handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27104,56 +21312,19 @@ mod commit {
 
         #[test]
         fn axt_validation_accepts_cross_lane_handles() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid_a = DataSpaceId::new(7);
             let dsid_b = DataSpaceId::new(8);
             let lane_a = LaneId::new(1);
             let lane_b = LaneId::new(2);
-            let policy_a = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane_a,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
-            let policy_b = AxtPolicyEntry {
-                manifest_root: [0x22; 32],
-                target_lane: lane_b,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy_a = test_axt_policy([0x11; 32], lane_a, 0);
+            let policy_b = test_axt_policy([0x22; 32], lane_b, 0);
             state.set_axt_policy(dsid_a, policy_a);
             state.set_axt_policy(dsid_b, policy_b);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid_a, dsid_b],
-                touches: Vec::new(),
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid_a, dsid_b], touches: Vec::new(), });
             let binding = binding_for_descriptor(&descriptor);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane: lane_a,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![
-                    AxtProofFragment {
-                        dsid: dsid_a,
-                        proof: proof_blob_for(dsid_a, policy_a.manifest_root, b"cross-lane-a", 25),
-                    },
-                    AxtProofFragment {
-                        dsid: dsid_b,
-                        proof: proof_blob_for(dsid_b, policy_b.manifest_root, b"cross-lane-b", 25),
-                    },
-                ],
-                handles: vec![
-                    sample_handle(binding, lane_a, dsid_a, 20, policy_a.manifest_root),
-                    sample_handle(binding, lane_b, dsid_b, 20, policy_b.manifest_root),
-                ],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane: lane_a, descriptor, touches: Vec::new(), proofs: vec![ AxtProofFragment { dsid: dsid_a, proof: proof_blob_for(dsid_a, policy_a.manifest_root, b"cross-lane-a", 25), }, AxtProofFragment { dsid: dsid_b, proof: proof_blob_for(dsid_b, policy_b.manifest_root, b"cross-lane-b", 25), }, ], handles: vec![ sample_handle(binding, lane_a, dsid_a, 20, policy_a.manifest_root), sample_handle(binding, lane_b, dsid_b, 20, policy_b.manifest_root), ], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let mut reversed_envelope = envelope.clone();
             reversed_envelope.handles.reverse();
@@ -27174,50 +21345,18 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_handle_amount_mismatch() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(7);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.amount = Some("4".parse().expect("canonical fragment quantity"));
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"amount-mismatch", 12),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"amount-mismatch", 12), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27228,115 +21367,43 @@ mod commit {
 
         #[test]
         fn axt_validation_accepts_authenticated_hidden_amount() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(17);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x31; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x31; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
-            let (proof, commitment) = proof_blob_for_with_authenticated_amount(
-                dsid,
-                policy.manifest_root,
-                b"authenticated-hidden-amount",
-                12,
-                5,
-            );
+            let (proof, commitment) = block_test_expr!(value => proof_blob_for_with_authenticated_amount( dsid, policy.manifest_root, b"authenticated-hidden-amount", 12, 5, ));
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.intent.op.amount = None;
             handle.amount = None;
             handle.amount_commitment = Some(commitment);
             handle.proof = Some(proof);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
-            validate_axt_envelopes(&block, &state_block)
-                .expect("authenticated hidden amount must pass block admission");
+            block_test_result!(ok => validate_axt_envelopes(&block, &state_block); "authenticated hidden amount must pass block admission");
         }
 
         #[test]
         fn axt_validation_rejects_two_copy_attacker_amount_commitment() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(18);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x32; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x32; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
             let forged_commitment = [0xA5; 32];
-            let proof = proof_blob_for_with_amount(
-                dsid,
-                policy.manifest_root,
-                b"forged-hidden-amount",
-                12,
-                Some(5),
-                Some(forged_commitment),
-            );
+            let proof = block_test_expr!(value => proof_blob_for_with_amount( dsid, policy.manifest_root, b"forged-hidden-amount", 12, Some(5), Some(forged_commitment), ));
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.intent.op.amount = None;
             handle.amount = None;
             handle.amount_commitment = Some(forged_commitment);
             handle.proof = Some(proof);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27350,56 +21417,21 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_stale_fragment_commitment() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(19);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x33; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x33; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
-            let (proof, mut commitment) = proof_blob_for_with_authenticated_amount(
-                dsid,
-                policy.manifest_root,
-                b"stale-fragment-commitment",
-                12,
-                5,
-            );
+            let (proof, mut commitment) = block_test_expr!(value => proof_blob_for_with_authenticated_amount( dsid, policy.manifest_root, b"stale-fragment-commitment", 12, 5, ));
             commitment[0] ^= 0x01;
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.intent.op.amount = None;
             handle.amount = None;
             handle.amount_commitment = Some(commitment);
             handle.proof = Some(proof);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27413,49 +21445,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_missing_touch_manifest() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(7);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: vec!["orders/".to_owned()],
-                    write: vec!["ledger/".to_owned()],
-                }],
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid], touches: vec![AxtTouchSpec { dsid, read: vec!["orders/".to_owned()], write: vec!["ledger/".to_owned()], }], });
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"missing-touch", 12),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"missing-touch", 12), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27466,43 +21466,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_handle_without_touch_manifest() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(9);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x23; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x23; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: vec!["orders/".to_owned()],
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid], touches: vec![AxtTouchSpec { dsid, read: vec!["orders/".to_owned()], write: Vec::new(), }], });
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"handle-without-touch", 12),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"handle-without-touch", 12), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27513,49 +21487,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_touch_manifest_prefix_violation() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(7);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: vec!["orders/".to_owned()],
-                    write: vec!["ledger/".to_owned()],
-                }],
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid], touches: vec![AxtTouchSpec { dsid, read: vec!["orders/".to_owned()], write: vec!["ledger/".to_owned()], }], });
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: vec!["payments/123".to_owned()],
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"touch-prefix", 12),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![AxtTouchFragment { dsid, manifest: TouchManifest { read: vec!["payments/123".to_owned()], write: Vec::new(), }, }], proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"touch-prefix", 12), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27570,42 +21512,20 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_descriptor_binding_mismatch() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(7);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut wrong_bytes = *binding.as_bytes();
             wrong_bytes[0] ^= 0xFF;
             let wrong_binding = AxtBinding::new(wrong_bytes);
             let handle = sample_handle(wrong_binding, lane, dsid, 5, policy.manifest_root);
 
-            let envelope = AxtEnvelopeRecord {
-                binding: wrong_binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"descriptor-binding", 12),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding: wrong_binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"descriptor-binding", 12), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27620,51 +21540,23 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_duplicate_handle_use_across_dataspaces() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid_a = DataSpaceId::new(7);
             let dsid_b = DataSpaceId::new(8);
             let lane = LaneId::new(1);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid_a, policy);
             state.set_axt_policy(dsid_b, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid_a, dsid_b],
-                touches: Vec::new(),
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid_a, dsid_b], touches: Vec::new(), });
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid_a, 5, policy.manifest_root);
             let mut other = handle.clone();
             other.intent.asset_dsid = dsid_b;
 
-            let proofs = vec![
-                AxtProofFragment {
-                    dsid: dsid_a,
-                    proof: proof_blob_for(dsid_a, policy.manifest_root, b"cross-dsid-a", 12),
-                },
-                AxtProofFragment {
-                    dsid: dsid_b,
-                    proof: proof_blob_for(dsid_b, policy.manifest_root, b"cross-dsid-b", 12),
-                },
-            ];
+            let proofs = block_test_expr!(value => vec![ AxtProofFragment { dsid: dsid_a, proof: proof_blob_for(dsid_a, policy.manifest_root, b"cross-dsid-a", 12), }, AxtProofFragment { dsid: dsid_b, proof: proof_blob_for(dsid_b, policy.manifest_root, b"cross-dsid-b", 12), }, ]);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs,
-                handles: vec![handle, other],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs, handles: vec![handle, other], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27679,24 +21571,13 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_budget_overspend_across_sub_nonces() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(20);
             let lane = LaneId::new(5);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut first = sample_handle(binding, lane, dsid, 10, policy.manifest_root);
             first.handle.sub_nonce = 3;
@@ -27708,20 +21589,9 @@ mod commit {
             second.handle.sub_nonce = 4;
             second.amount = Some("7".parse().expect("canonical fragment quantity"));
 
-            let proof = AxtProofFragment {
-                dsid,
-                proof: proof_blob_for(dsid, policy.manifest_root, b"overspend-subnonce", 15),
-            };
+            let proof = block_test_expr!(value => AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"overspend-subnonce", 15), });
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![proof],
-                handles: vec![first, second],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![proof], handles: vec![first, second], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27732,35 +21602,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_missing_proof_for_dataspace() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(21);
             let lane = LaneId::new(8);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x44; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 2,
-            };
+            let policy = test_axt_policy([0x44; 32], lane, 2);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27771,40 +21622,15 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_raw_manifest_root_proof() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(21);
             let lane = LaneId::new(8);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x44; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 2,
-            };
+            let policy = test_axt_policy([0x44; 32], lane, 2);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload: policy.manifest_root.to_vec(),
-                        expiry_slot: Some(12),
-                    },
-                }],
-                handles: Vec::new(),
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload: policy.manifest_root.to_vec(), expiry_slot: Some(12), }, }], handles: Vec::new(), commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27815,43 +21641,18 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_expired_proof() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             state.nexus.get_mut().axt.max_clock_skew_ms = 0;
             let dsid = DataSpaceId::new(22);
             let lane = LaneId::new(9);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x45; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 70_000,
-            };
+            let policy = test_axt_policy([0x45; 32], lane, 70_000);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"expired-proof", 4),
-                }],
-                handles: Vec::new(),
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"expired-proof", 4), }], handles: Vec::new(), commit_height: 1, });
             let entries = vec![AxtPolicyBinding { dsid, policy }];
-            let snapshot = AxtPolicySnapshot {
-                version: AxtPolicySnapshot::compute_version(&entries),
-                entries,
-            };
+            let snapshot = block_test_expr!(value => AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&entries), entries, });
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
             let err = validate_axt_envelopes(&block, &state_block).unwrap_err();
@@ -27860,38 +21661,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_proof_expiry_slot() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(23);
             let lane = LaneId::new(10);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x46; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 1,
-            };
+            let policy = test_axt_policy([0x46; 32], lane, 1);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"zero-proof-expiry", 0),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"zero-proof-expiry", 0), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27902,25 +21681,14 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_proof_expiry_before_handle_with_skew() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             state.nexus.get_mut().axt.max_clock_skew_ms = 1;
             let dsid = DataSpaceId::new(23);
             let lane = LaneId::new(10);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x55; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 1,
-            };
+            let policy = test_axt_policy([0x55; 32], lane, 1);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 9, policy.manifest_root);
             handle.proof = Some(proof_blob_for(
@@ -27929,15 +21697,7 @@ mod commit {
                 b"proof-before-handle",
                 8,
             ));
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: Vec::new(),
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: Vec::new(), handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -27948,51 +21708,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_manifest_mismatch_in_proof() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(23);
             let lane = LaneId::new(10);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x77; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 3,
-            };
+            let policy = test_axt_policy([0x77; 32], lane, 3);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 8, policy.manifest_root);
-            let mismatched_envelope = AxtProofEnvelope {
-                dsid,
-                manifest_root: [0x99; 32],
-                da_commitment: None,
-                proof: vec![0xAA],
-                fastpq_binding: None,
-                committed_amount: None,
-                amount_commitment: None,
-            };
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload: norito::to_bytes(&mismatched_envelope)
-                            .expect("encode mismatched envelope"),
-                        expiry_slot: Some(12),
-                    },
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let mismatched_envelope = block_test_expr!(value => AxtProofEnvelope { dsid, manifest_root: [0x99; 32], da_commitment: None, proof: vec![0xAA], fastpq_binding: None, committed_amount: None, amount_commitment: None, });
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload: norito::to_bytes(&mismatched_envelope) .expect("encode mismatched envelope"), expiry_slot: Some(12), }, }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28003,51 +21729,18 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_proof_dsid_mismatch() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(24);
             let lane = LaneId::new(11);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x78; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 4,
-            };
+            let policy = test_axt_policy([0x78; 32], lane, 4);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 9, policy.manifest_root);
-            let wrong_envelope = iroha_data_model::nexus::AxtProofEnvelope {
-                dsid: DataSpaceId::new(dsid.as_u64() + 1),
-                manifest_root: policy.manifest_root,
-                da_commitment: None,
-                proof: vec![0xAA],
-                fastpq_binding: None,
-                committed_amount: None,
-                amount_commitment: None,
-            };
+            let wrong_envelope = block_test_expr!(value => iroha_data_model::nexus::AxtProofEnvelope { dsid: DataSpaceId::new(dsid.as_u64() + 1), manifest_root: policy.manifest_root, da_commitment: None, proof: vec![0xAA], fastpq_binding: None, committed_amount: None, amount_commitment: None, });
             let payload = norito::to_bytes(&wrong_envelope).expect("encode proof envelope");
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload,
-                        expiry_slot: Some(13),
-                    },
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload, expiry_slot: Some(13), }, }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28058,24 +21751,13 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_budget_overspend_in_block() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(23);
             let lane = LaneId::new(10);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x46; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 1,
-            };
+            let policy = test_axt_policy([0x46; 32], lane, 1);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle_one = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle_one.intent.op.amount = Some("7".parse().expect("canonical spend quantity"));
@@ -28083,18 +21765,7 @@ mod commit {
             let mut handle_two = handle_one.clone();
             handle_two.amount = Some("7".parse().expect("canonical fragment quantity"));
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"budget-block", 10),
-                }],
-                handles: vec![handle_one, handle_two],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"budget-block", 10), }], handles: vec![handle_one, handle_two], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28105,38 +21776,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_handle_era_below_policy() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(9);
             let lane = LaneId::new(2);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x22; 32],
-                target_lane: lane,
-                active_handle_era: 2,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = block_test_expr!(value => AxtPolicyEntry { manifest_root: [0x22; 32], target_lane: lane, active_handle_era: 2, next_handle_counter: 1, current_slot: 0, });
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"handle-era", 10),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"handle-era", 10), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28151,38 +21800,16 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_handle_expiry_slot() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(9);
             let lane = LaneId::new(2);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x22; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x22; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 0, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"zero-handle-expiry", 10),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"zero-handle-expiry", 10), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28193,42 +21820,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_manifest_root() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(10);
             let lane = LaneId::new(3);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 1,
-            };
+            let policy = test_axt_policy([0; 32], lane, 1);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.handle.manifest_view_root = [0; 32];
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload: vec![0; 32],
-                        expiry_slot: Some(10),
-                    },
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload: vec![0; 32], expiry_slot: Some(10), }, }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28239,42 +21841,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_manifest_root_in_policy() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(10);
             let lane = LaneId::new(3);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.handle.manifest_view_root = [0x55; 32];
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload: vec![0; 32],
-                        expiry_slot: Some(9),
-                    },
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload: vec![0; 32], expiry_slot: Some(9), }, }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28285,39 +21862,17 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_manifest_root_in_handle() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(11);
             let lane = LaneId::new(4);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x33; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 0,
-            };
+            let policy = test_axt_policy([0x33; 32], lane, 0);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
             handle.handle.manifest_view_root = [0; 32];
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"zero-root-handle", 8),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"zero-root-handle", 8), }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28328,96 +21883,41 @@ mod commit {
 
         #[test]
         fn axt_validation_accepts_block_snapshot_when_state_cache_empty() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
+            let state = blank_axt_state();
             let dsid = DataSpaceId::new(12);
             let lane = LaneId::new(5);
 
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x11; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 3,
-            };
+            let policy = test_axt_policy([0x11; 32], lane, 3);
             let entries = vec![AxtPolicyBinding { dsid, policy }];
-            let snapshot = AxtPolicySnapshot {
-                version: AxtPolicySnapshot::compute_version(&entries),
-                entries,
-            };
+            let snapshot = block_test_expr!(value => AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&entries), entries, });
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 5, policy.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, policy.manifest_root, b"snapshot-fallback", 9),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, policy.manifest_root, b"snapshot-fallback", 9), }], handles: vec![handle], commit_height: 1, });
 
             let block = build_block_with_envelopes(envelope, snapshot.clone());
             let mut state_block = state.block(block.header());
-            state_block
-                .install_axt_policy_snapshot(&snapshot)
-                .expect("test policy snapshot must be canonical");
+            block_test_result!(ok => state_block .install_axt_policy_snapshot(&snapshot); "test policy snapshot must be canonical");
 
             assert!(validate_axt_envelopes(&block, &state_block).is_ok());
         }
 
         #[test]
         fn axt_validation_uses_policy_slot_per_dataspace() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid_a = DataSpaceId::new(50);
             let dsid_b = DataSpaceId::new(51);
             let lane = LaneId::new(6);
-            let policy_a = AxtPolicyEntry {
-                manifest_root: [0x21; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 100,
-            };
-            let policy_b = AxtPolicyEntry {
-                manifest_root: [0x22; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 5,
-            };
+            let policy_a = test_axt_policy([0x21; 32], lane, 100);
+            let policy_b = test_axt_policy([0x22; 32], lane, 5);
             state.set_axt_policy(dsid_a, policy_a);
             state.set_axt_policy(dsid_b, policy_b);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid_b],
-                touches: Vec::new(),
-            };
+            let descriptor = block_test_expr!(value => AxtDescriptor { dsids: vec![dsid_b], touches: Vec::new(), });
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid_b, 10, policy_b.manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid: dsid_b,
-                    proof: proof_blob_for(dsid_b, policy_b.manifest_root, b"policy-slot-dsid", 10),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid: dsid_b, proof: proof_blob_for(dsid_b, policy_b.manifest_root, b"policy-slot-dsid", 10), }], handles: vec![handle], commit_height: 1, });
 
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
@@ -28429,62 +21929,23 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_empty_policy_snapshot() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
+            let state = blank_axt_state();
             let dsid = DataSpaceId::new(13);
             let lane = LaneId::new(6);
             let manifest_root = [0x12; 32];
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
             let handle = sample_handle(binding, lane, dsid, 9, manifest_root);
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: proof_blob_for(dsid, manifest_root, b"missing-policy-snapshot", 15),
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof: proof_blob_for(dsid, manifest_root, b"missing-policy-snapshot", 15), }], handles: vec![handle], commit_height: 1, });
 
             let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(0));
             let builder = BlockBuilder::new_with_time_source(Vec::new(), time_source);
             let signer = crate::block::checked_keypair();
-            let mut block: SignedBlock = builder
-                .chain(0, None)
-                .sign(signer.private_key())
-                .unpack(|_| {})
-                .into();
+            let mut block: SignedBlock = block_test_expr!(value => builder .chain(0, None) .sign(signer.private_key()) .unpack(|_| {}) .into());
             let entry_hashes: Vec<HashOf<TransactionEntrypoint>> = Vec::new();
             let results: Vec<TransactionResultInner> = Vec::new();
-            block
-                .set_transaction_results_with_transcripts(
-                    Vec::new(),
-                    &entry_hashes,
-                    results,
-                    BTreeMap::new(),
-                    vec![envelope],
-                    AxtPolicySnapshot::default(),
-                )
-                .expect("empty test block should attach AXT envelope results");
+            block_test_result!(ok => block .set_transaction_results_with_transcripts( Vec::new(), &entry_hashes, results, BTreeMap::new(), vec![envelope], AxtPolicySnapshot::default(), ); "empty test block should attach AXT envelope results");
 
             let state_block = state.block(block.header());
             let err = validate_axt_envelopes(&block, &state_block).unwrap_err();
@@ -28497,53 +21958,23 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_zero_manifest_root_from_snapshot() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
+            let state = blank_axt_state();
             let dsid = DataSpaceId::new(14);
             let lane = LaneId::new(7);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 2,
-            };
+            let policy = test_axt_policy([0; 32], lane, 2);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: Vec::new(),
-            };
+            let descriptor = test_axt_descriptor(dsid, false);
             let binding = binding_for_descriptor(&descriptor);
             let mut handle = sample_handle(binding, lane, dsid, 11, policy.manifest_root);
             handle.handle.manifest_view_root = [0xFF; 32];
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: Vec::new(),
-                proofs: vec![AxtProofFragment {
-                    dsid,
-                    proof: ProofBlob {
-                        payload: vec![0; 32],
-                        expiry_slot: Some(12),
-                    },
-                }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: Vec::new(), proofs: vec![AxtProofFragment { dsid, proof: ProofBlob { payload: vec![0; 32], expiry_slot: Some(12), }, }], handles: vec![handle], commit_height: 1, });
 
             let entries = vec![AxtPolicyBinding { dsid, policy }];
-            let snapshot = AxtPolicySnapshot {
-                version: AxtPolicySnapshot::compute_version(&entries),
-                entries,
-            };
+            let snapshot = block_test_expr!(value => AxtPolicySnapshot { version: AxtPolicySnapshot::compute_version(&entries), entries, });
 
             let block = build_block_with_envelopes(envelope, snapshot.clone());
             let mut state_block = state.block(block.header());
-            state_block
-                .install_axt_policy_snapshot(&snapshot)
-                .expect("test policy snapshot must be canonical");
+            block_test_result!(ok => state_block .install_axt_policy_snapshot(&snapshot); "test policy snapshot must be canonical");
 
             let err = validate_axt_envelopes(&block, &state_block).unwrap_err();
             expect_axt_error(
@@ -28555,64 +21986,24 @@ mod commit {
 
         #[test]
         fn axt_validation_accepts_hidden_amount_commitment() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(61);
             let lane = LaneId::new(8);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x61; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 2,
-            };
+            let policy = test_axt_policy([0x61; 32], lane, 2);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
-            let proof = proof_blob_for_with_amount(
-                dsid,
-                policy.manifest_root,
-                b"hidden-amount",
-                9,
-                Some(5),
-                None,
-            );
+            let proof = block_test_expr!(value => proof_blob_for_with_amount( dsid, policy.manifest_root, b"hidden-amount", 9, Some(5), None, ));
             let hidden_amount = Quantity::from(5_u64);
-            let expected_commitment = ivm::axt::derive_amount_commitment(
-                dsid,
-                &hidden_amount,
-                Some(proof.payload.as_slice()),
-            );
+            let expected_commitment = block_test_expr!(value => ivm::axt::derive_amount_commitment( dsid, &hidden_amount, Some(proof.payload.as_slice()), ));
 
             let mut handle = sample_handle(binding, lane, dsid, 9, policy.manifest_root);
             handle.intent.op.amount = None;
             handle.amount = None;
             handle.amount_commitment = Some(expected_commitment);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment { dsid, proof }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28622,58 +22013,22 @@ mod commit {
 
         #[test]
         fn axt_validation_rejects_hidden_amount_commitment_mismatch() {
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
+            let mut state = blank_axt_state();
             let dsid = DataSpaceId::new(62);
             let lane = LaneId::new(9);
-            let policy = AxtPolicyEntry {
-                manifest_root: [0x62; 32],
-                target_lane: lane,
-                active_handle_era: 1,
-                next_handle_counter: 1,
-                current_slot: 2,
-            };
+            let policy = test_axt_policy([0x62; 32], lane, 2);
             state.set_axt_policy(dsid, policy);
 
-            let descriptor = AxtDescriptor {
-                dsids: vec![dsid],
-                touches: vec![AxtTouchSpec {
-                    dsid,
-                    read: Vec::new(),
-                    write: Vec::new(),
-                }],
-            };
+            let descriptor = test_axt_descriptor(dsid, true);
             let binding = binding_for_descriptor(&descriptor);
-            let proof = proof_blob_for_with_amount(
-                dsid,
-                policy.manifest_root,
-                b"hidden-amount-mismatch",
-                9,
-                Some(5),
-                None,
-            );
+            let proof = block_test_expr!(value => proof_blob_for_with_amount( dsid, policy.manifest_root, b"hidden-amount-mismatch", 9, Some(5), None, ));
 
             let mut handle = sample_handle(binding, lane, dsid, 9, policy.manifest_root);
             handle.intent.op.amount = None;
             handle.amount = None;
             handle.amount_commitment = Some([0xFF; 32]);
 
-            let envelope = AxtEnvelopeRecord {
-                binding,
-                lane,
-                descriptor,
-                touches: vec![AxtTouchFragment {
-                    dsid,
-                    manifest: TouchManifest {
-                        read: Vec::new(),
-                        write: Vec::new(),
-                    },
-                }],
-                proofs: vec![AxtProofFragment { dsid, proof }],
-                handles: vec![handle],
-                commit_height: 1,
-            };
+            let envelope = block_test_expr!(value => AxtEnvelopeRecord { binding, lane, descriptor, touches: vec![empty_axt_touch(dsid)], proofs: vec![AxtProofFragment { dsid, proof }], handles: vec![handle], commit_height: 1, });
             let snapshot = axt_policy_snapshot_for_validation_test(&state);
             let block = build_block_with_envelopes(envelope, snapshot);
             let state_block = state.block(block.header());
@@ -28971,115 +22326,37 @@ mod event {
 
         #[test]
         fn valid_block_transaction_events_use_entrypoint_index_after_sealed_commitment() {
-            let keypair = iroha_crypto::KeyPair::try_random()
-                .expect("test keypair generation should succeed");
+            let keypair = block_test_result!(ok => iroha_crypto::KeyPair::try_random(); "test keypair generation should succeed");
             let network_id = deterministic_test_network_id(0x05);
             let authority = iroha_data_model::account::AccountId::new(keypair.public_key().clone());
-            let inner_tx = iroha_data_model::prelude::TransactionBuilder::new(
-                network_id,
-                authority.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .sign(keypair.private_key());
-            let commitment =
-                iroha_data_model::transaction::signed::compute_sealed_transaction_commitment(
-                    &network_id,
-                    &inner_tx,
-                    [0x59; 32],
-                    5,
-                );
-            let sealed_payload =
-                iroha_data_model::transaction::signed::SealedTransactionCommitmentPayload {
-                    network_id,
-                    authority: authority.clone(),
-                    commitment,
-                    reveal_after_height: 2,
-                    reveal_deadline_height: 5,
-                    nonce: None,
-                };
-            let sealed_entrypoint =
-                iroha_data_model::transaction::signed::TransactionEntrypoint::SealedCommitment(
-                    iroha_data_model::transaction::signed::SignedSealedTransactionCommitment::sign(
-                        sealed_payload,
-                        keypair.private_key(),
-                    ),
-                );
+            let inner_tx = block_test_expr!(value => iroha_data_model::prelude::TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .sign(keypair.private_key()));
+            let commitment = block_test_expr!(value => iroha_data_model::transaction::signed::compute_sealed_transaction_commitment( &network_id, &inner_tx, [0x59; 32], 5, ));
+            let sealed_payload = block_test_expr!(value => iroha_data_model::transaction::signed::SealedTransactionCommitmentPayload { network_id, authority: authority.clone(), commitment, reveal_after_height: 2, reveal_deadline_height: 5, nonce: None, });
+            let sealed_entrypoint = block_test_expr!(value => iroha_data_model::transaction::signed::TransactionEntrypoint::SealedCommitment( iroha_data_model::transaction::signed::SignedSealedTransactionCommitment::sign( sealed_payload, keypair.private_key(), ), ));
             let sealed_hash = sealed_entrypoint.hash();
-            let rejected_tx = iroha_data_model::prelude::TransactionBuilder::new(
-                network_id,
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .sign(keypair.private_key());
+            let rejected_tx = block_test_expr!(value => iroha_data_model::prelude::TransactionBuilder::new( network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .sign(keypair.private_key()));
             let rejected_hash = rejected_tx.hash_as_entrypoint();
-            let header = iroha_data_model::block::BlockHeader::new(
-                nonzero_ext::nonzero!(1_u64),
-                None,
-                None,
-                None,
-                0,
-                0,
-            );
-            let signature = iroha_data_model::block::BlockSignature::new(
-                0,
-                iroha_crypto::SignatureOf::try_from_hash(keypair.private_key(), header.hash())
-                    .expect("test block signing should succeed"),
-            );
-            let mut block = iroha_data_model::block::SignedBlock::presigned(
-                signature,
-                header,
-                vec![rejected_tx.clone()],
-            );
+            let header = block_test_expr!(value => iroha_data_model::block::BlockHeader::new( nonzero_ext::nonzero!(1_u64), None, None, None, 0, 0, ));
+            let signature = block_test_expr!(value => iroha_data_model::block::BlockSignature::new( 0, block_test_result!(ok => iroha_crypto::SignatureOf::try_from_hash(keypair.private_key(), header.hash()); "test block signing should succeed"), ));
+            let mut block = block_test_expr!(value => iroha_data_model::block::SignedBlock::presigned( signature, header, vec![rejected_tx.clone()], ));
             block.set_external_entrypoints(vec![
                 sealed_entrypoint,
                 iroha_data_model::transaction::signed::TransactionEntrypoint::External(rejected_tx),
             ]);
-            block
-                .set_transaction_results(
-                    Vec::new(),
-                    &[sealed_hash, rejected_hash],
-                    vec![
-                        iroha_data_model::transaction::TransactionResultInner::Ok(
-                            iroha_data_model::trigger::DataTriggerSequence::default(),
-                        ),
-                        iroha_data_model::transaction::TransactionResultInner::Err(
-                            iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                                iroha_data_model::ValidationFail::NotPermitted(
-                                    "failed event fixture".to_owned(),
-                                ),
-                            ),
-                        ),
-                    ],
-                )
-                .expect("test block entrypoint hashes should match payload");
+            block_test_result!(ok => block .set_transaction_results( Vec::new(), &[sealed_hash, rejected_hash], vec![ iroha_data_model::transaction::TransactionResultInner::Ok( iroha_data_model::trigger::DataTriggerSequence::default(), ), iroha_data_model::transaction::TransactionResultInner::Err( iroha_data_model::transaction::error::TransactionRejectionReason::Validation( iroha_data_model::ValidationFail::NotPermitted( "failed event fixture".to_owned(), ), ), ), ], ); "test block entrypoint hashes should match payload");
 
             let valid = ValidBlock::new_unverified_for_tests(block);
             let events = valid.produce_events().collect::<Vec<_>>();
-            let transaction_event = events
-                .iter()
-                .find_map(|event| match event {
-                    PipelineEventBox::Transaction(event) => Some(event),
-                    _ => None,
-                })
-                .expect("transaction event should be produced");
+            let transaction_event = block_test_result!(ok => events .iter() .find_map(|event| match event { PipelineEventBox::Transaction(event) => Some(event), _ => None, }); "transaction event should be produced");
 
-            assert!(matches!(
-                transaction_event.status,
-                TransactionStatus::Rejected(_)
-            ));
+            block_test_check!(bool => matches!( transaction_event.status, TransactionStatus::Rejected(_) ));
         }
 
         #[test]
         fn valid_block_transaction_events_prefer_full_routing_plan_over_legacy_decision() {
-            let keypair = iroha_crypto::KeyPair::try_random()
-                .expect("test keypair generation should succeed");
+            let keypair = block_test_result!(ok => iroha_crypto::KeyPair::try_random(); "test keypair generation should succeed");
             let authority = iroha_data_model::account::AccountId::new(keypair.public_key().clone());
-            let tx = iroha_data_model::prelude::TransactionBuilder::new(
-                deterministic_test_network_id(0x06),
-                authority.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .sign(keypair.private_key());
+            let tx = block_test_expr!(value => iroha_data_model::prelude::TransactionBuilder::new( deterministic_test_network_id(0x06), authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .sign(keypair.private_key()));
             let hash = tx.hash();
             let plan_route =
                 crate::queue::RoutingDecision::new(LaneId::new(7), DataSpaceId::new(70));
@@ -29092,31 +22369,14 @@ mod event {
                 iroha_config::parameters::defaults::queue::CAPACITY.get(),
             );
             routing_ledger::record(hash, stale_route);
-            let header = iroha_data_model::block::BlockHeader::new(
-                nonzero_ext::nonzero!(1_u64),
-                None,
-                None,
-                None,
-                0,
-                0,
-            );
-            let signature = iroha_data_model::block::BlockSignature::new(
-                0,
-                iroha_crypto::SignatureOf::try_from_hash(keypair.private_key(), header.hash())
-                    .expect("test block signing should succeed"),
-            );
+            let header = block_test_expr!(value => iroha_data_model::block::BlockHeader::new( nonzero_ext::nonzero!(1_u64), None, None, None, 0, 0, ));
+            let signature = block_test_expr!(value => iroha_data_model::block::BlockSignature::new( 0, block_test_result!(ok => iroha_crypto::SignatureOf::try_from_hash(keypair.private_key(), header.hash()); "test block signing should succeed"), ));
             let block =
                 iroha_data_model::block::SignedBlock::presigned(signature, header, vec![tx]);
 
             let valid = ValidBlock::new_unverified_for_tests(block);
             let events = valid.produce_events().collect::<Vec<_>>();
-            let transaction_event = events
-                .iter()
-                .find_map(|event| match event {
-                    PipelineEventBox::Transaction(event) => Some(event),
-                    _ => None,
-                })
-                .expect("transaction event should be produced");
+            let transaction_event = block_test_result!(ok => events .iter() .find_map(|event| match event { PipelineEventBox::Transaction(event) => Some(event), _ => None, }); "transaction event should be produced");
 
             assert_eq!(transaction_event.lane_id, plan_route.lane_id);
             assert_eq!(transaction_event.dataspace_id, plan_route.dataspace_id);
@@ -29536,12 +22796,8 @@ mod tests {
 
     #[test]
     fn da_proof_policy_sidecar_hash_mismatch_reports_both_hashes() {
-        let expected = Some(HashOf::<DaProofPolicyBundle>::from_untyped_unchecked(
-            Hash::prehashed([0x11; Hash::LENGTH]),
-        ));
-        let actual = Some(HashOf::<DaProofPolicyBundle>::from_untyped_unchecked(
-            Hash::prehashed([0x22; Hash::LENGTH]),
-        ));
+        let expected = block_test_expr!(value => Some(HashOf::<DaProofPolicyBundle>::from_untyped_unchecked( Hash::prehashed([0x11; Hash::LENGTH]), )));
+        let actual = block_test_expr!(value => Some(HashOf::<DaProofPolicyBundle>::from_untyped_unchecked( Hash::prehashed([0x22; Hash::LENGTH]), )));
         let message =
             BlockValidationError::DaProofPolicySidecarHashMismatch { expected, actual }.to_string();
 
@@ -29550,37 +22806,13 @@ mod tests {
     }
 
     fn install_test_lane_manifests(state: &State) {
-        let statuses = state
-            .nexus_snapshot()
-            .lane_catalog
-            .lanes()
-            .iter()
-            .map(|lane| {
-                let status = LaneManifestStatus {
-                    lane: lane.id,
-                    alias: lane.alias.clone(),
-                    dataspace: lane.dataspace_id,
-                    visibility: lane.visibility,
-                    storage: lane.storage,
-                    governance: None,
-                    manifest_path: None,
-                    governance_rules: None,
-                    privacy_commitments: Vec::new(),
-                };
-                (lane.id, status)
-            })
-            .collect();
+        let statuses = block_test_expr!(value => state .nexus_snapshot() .lane_catalog .lanes() .iter() .map(|lane| { let status = LaneManifestStatus { lane: lane.id, alias: lane.alias.clone(), dataspace: lane.dataspace_id, visibility: lane.visibility, storage: lane.storage, governance: None, manifest_path: None, governance_rules: None, privacy_commitments: Vec::new(), }; (lane.id, status) }) .collect());
         state.install_lane_manifests(&Arc::new(LaneManifestRegistry::from_statuses(statuses)));
     }
 
     fn test_confidential_features(state: &State, height: u64) -> Option<ConfidentialFeatureDigest> {
         let view = state.query_view();
-        let digest = compute_confidential_feature_digest(
-            view.world(),
-            view.zk(),
-            view.sccp_registry(),
-            height,
-        );
+        let digest = block_test_expr!(value => compute_confidential_feature_digest( view.world(), view.zk(), view.sccp_registry(), height, ));
         (!digest.is_empty()).then_some(digest)
     }
 
@@ -29602,12 +22834,8 @@ mod tests {
         let assets = assets.into_iter().collect::<Vec<_>>();
         let mut totals = BTreeMap::<AssetDefinitionId, Quantity>::new();
         for asset in &assets {
-            let total = totals
-                .entry(asset.id.definition().clone())
-                .or_insert_with(Quantity::zero);
-            *total = total
-                .checked_add(&asset.value)
-                .expect("test asset total must remain in the quantity domain");
+            let total = block_test_expr!(value => totals .entry(asset.id.definition().clone()) .or_insert_with(Quantity::zero));
+            *total = block_test_result!(ok => total .checked_add(&asset.value); "test asset total must remain in the quantity domain");
         }
         for definition in &mut asset_definitions {
             definition.total_quantity = totals
@@ -29639,36 +22867,21 @@ mod tests {
     fn decode_stored_state_int(stored: &[u8]) -> i64 {
         let record: ivm::state_value::StateValueRecordV1 =
             norito::decode_from_bytes(stored).expect("decode canonical durable-state record");
-        assert_eq!(
-            norito::to_bytes(&record).expect("re-encode durable-state record"),
-            stored,
-            "durable-state records must use canonical Norito encoding"
-        );
+        block_test_check!(eq => norito::to_bytes(&record).expect("re-encode durable-state record"), stored, "durable-state records must use canonical Norito encoding");
         let [ivm::state_value::StateValueAtomV1::Pointer(envelope)] = record.atoms.as_slice()
         else {
             panic!("stored Int state must contain one pointer atom");
         };
-        let tlv = ivm::pointer_abi::validate_tlv_bytes(envelope)
-            .expect("stored Int atom uses a canonical pointer-ABI envelope");
+        let tlv = block_test_result!(ok => ivm::pointer_abi::validate_tlv_bytes(envelope); "stored Int atom uses a canonical pointer-ABI envelope");
         assert_eq!(tlv.type_id, ivm::PointerType::Int);
-        iroha_primitives::numeric_abi::IntValueV1::decode_frame(tlv.payload)
-            .expect("decode persisted Int atom")
-            .into_int()
-            .try_to_i64()
-            .expect("stored Int fits i64")
+        block_test_result!(ok => iroha_primitives::numeric_abi::IntValueV1::decode_frame(tlv.payload) .expect("decode persisted Int atom") .into_int() .try_to_i64(); "stored Int fits i64")
     }
 
     fn dummy_accepted_transaction() -> AcceptedTransaction<'static> {
         let (account_id, keypair) = gen_account_in("dummy");
-        let mut builder = TransactionBuilder::new(
-            deterministic_test_network_id(0x07),
-            account_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
+        let mut builder = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x07), account_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
         builder.set_creation_time(Duration::from_millis(0));
-        let tx = builder
-            .with_instructions([Log::new(Level::INFO, "dummy".to_owned())])
-            .sign(keypair.private_key());
+        let tx = block_test_expr!(value => builder .with_instructions([Log::new(Level::INFO, "dummy".to_owned())]) .sign(keypair.private_key()));
         AcceptedTransaction::new_unchecked(Cow::Owned(tx))
     }
 
@@ -29676,9 +22889,7 @@ mod tests {
         let (account_id, keypair) = gen_account_in("quarantine");
         let mut metadata = Metadata::default();
         metadata.insert(
-            QUARANTINE_METADATA_KEY
-                .parse()
-                .expect("canonical quarantine metadata key"),
+            block_test_result!(ok => QUARANTINE_METADATA_KEY .parse(); "canonical quarantine metadata key"),
             marker,
         );
         TransactionBuilder::new(
@@ -29693,48 +22904,19 @@ mod tests {
 
     #[test]
     fn quarantine_classifier_accepts_only_exact_signed_boolean_true() {
-        assert!(is_quarantine_transaction(
-            &signed_transaction_with_quarantine_marker(Json::new(true))
-        ));
-        assert!(!is_quarantine_transaction(
-            &signed_transaction_with_quarantine_marker(Json::new(false))
-        ));
-        assert!(!is_quarantine_transaction(
-            &signed_transaction_with_quarantine_marker(Json::new("true"))
-        ));
-        assert!(!is_quarantine_transaction(
-            &signed_transaction_with_quarantine_marker(Json::new(1_u64))
-        ));
+        block_test_check!(bool => is_quarantine_transaction( &signed_transaction_with_quarantine_marker(Json::new(true)) ));
+        block_test_check!(bool => !is_quarantine_transaction( &signed_transaction_with_quarantine_marker(Json::new(false)) ));
+        block_test_check!(bool => !is_quarantine_transaction( &signed_transaction_with_quarantine_marker(Json::new("true")) ));
+        block_test_check!(bool => !is_quarantine_transaction( &signed_transaction_with_quarantine_marker(Json::new(1_u64)) ));
     }
 
     #[test]
     fn legacy_taira_confidential_policy_hash_is_rejected() {
-        let historical_policy_hash = [
-            6, 56, 47, 173, 129, 176, 103, 189, 91, 113, 130, 211, 80, 254, 226, 208, 22, 148, 210,
-            194, 47, 87, 152, 25, 162, 34, 156, 2, 45, 189, 111, 213,
-        ];
-        let expected = ConfidentialFeatureDigest::new(
-            Some([0x3A; 32]),
-            Some(1),
-            Some(2),
-            Some(1),
-            Some([0x7F; 32]),
-        );
-        let actual = ConfidentialFeatureDigest::new(
-            expected.vk_set_hash,
-            expected.poseidon_params_id,
-            expected.pedersen_params_id,
-            expected.conf_rules_version,
-            Some(historical_policy_hash),
-        );
+        let historical_policy_hash = block_test_expr!(value => [ 6, 56, 47, 173, 129, 176, 103, 189, 91, 113, 130, 211, 80, 254, 226, 208, 22, 148, 210, 194, 47, 87, 152, 25, 162, 34, 156, 2, 45, 189, 111, 213, ]);
+        let expected = block_test_expr!(value => ConfidentialFeatureDigest::new( Some([0x3A; 32]), Some(1), Some(2), Some(1), Some([0x7F; 32]), ));
+        let actual = block_test_expr!(value => ConfidentialFeatureDigest::new( expected.vk_set_hash, expected.poseidon_params_id, expected.pedersen_params_id, expected.conf_rules_version, Some(historical_policy_hash), ));
 
-        assert!(matches!(
-            ensure_confidential_features_match(Some(expected), Some(actual)),
-            Err(BlockValidationError::ConfidentialFeaturesMismatch {
-                expected: Some(reported_expected),
-                actual: Some(reported_actual),
-            }) if reported_expected == expected && reported_actual == actual
-        ));
+        block_test_check!(bool => matches!( ensure_confidential_features_match(Some(expected), Some(actual)), Err(BlockValidationError::ConfidentialFeaturesMismatch { expected: Some(reported_expected), actual: Some(reported_actual), }) if reported_expected == expected && reported_actual == actual ));
         assert!(ensure_confidential_features_match(Some(expected), Some(expected)).is_ok());
     }
 
@@ -29744,51 +22926,24 @@ mod tests {
             ConfidentialFeatureDigest::new(Some([0x01; 32]), None, None, Some(1), Some([0x02; 32]));
 
         assert!(ensure_confidential_features_match(None, None).is_ok());
-        assert!(matches!(
-            ensure_confidential_features_match(Some(digest), None),
-            Err(BlockValidationError::ConfidentialFeaturesMismatch {
-                expected: Some(reported),
-                actual: None,
-            }) if reported == digest
-        ));
-        assert!(matches!(
-            ensure_confidential_features_match(None, Some(digest)),
-            Err(BlockValidationError::ConfidentialFeaturesMismatch {
-                expected: None,
-                actual: Some(reported),
-            }) if reported == digest
-        ));
+        block_test_check!(bool => matches!( ensure_confidential_features_match(Some(digest), None), Err(BlockValidationError::ConfidentialFeaturesMismatch { expected: Some(reported), actual: None, }) if reported == digest ));
+        block_test_check!(bool => matches!( ensure_confidential_features_match(None, Some(digest)), Err(BlockValidationError::ConfidentialFeaturesMismatch { expected: None, actual: Some(reported), }) if reported == digest ));
     }
 
     fn native_amx_test_catalog(
         paynet: DataSpaceId,
         cbuae: DataSpaceId,
     ) -> iroha_data_model::nexus::DataSpaceCatalog {
-        iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-            iroha_data_model::nexus::DataSpaceMetadata::default(),
-            iroha_data_model::nexus::DataSpaceMetadata {
-                id: paynet,
-                alias: "paynet".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-            iroha_data_model::nexus::DataSpaceMetadata {
-                id: cbuae,
-                alias: "cbuae".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("dataspace catalog")
+        block_test_result!(ok => iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: paynet, alias: "paynet".to_owned(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: cbuae, alias: "cbuae".to_owned(), description: None, fault_tolerance: 1, }, ]); "dataspace catalog")
+    }
+
+    fn native_amx_test_network_id() -> iroha_data_model::NetworkId {
+        crate::sumeragi::synthetic_network_id("native-amx-test-genesis")
     }
 
     fn native_amx_test_world_with_keys() -> (World, Vec<KeyPair>) {
         let world = World::new();
-        let keypairs = (0..4)
-            .map(|_| {
-                crate::block::checked_keypair_with_algorithm(iroha_crypto::Algorithm::BlsNormal)
-            })
-            .collect::<Vec<_>>();
+        let keypairs = block_test_expr!(value => (0..4) .map(|_| { crate::block::checked_keypair_with_algorithm(iroha_crypto::Algorithm::BlsNormal) }) .collect::<Vec<_>>());
         let mut world_block = world.block();
         {
             let mut peers = world_block.peers_mut_for_testing().transaction();
@@ -29798,28 +22953,14 @@ mod tests {
             peers.apply();
         }
         for keypair in &keypairs {
-            let pop = iroha_crypto::bls_normal_pop_prove(keypair.private_key())
-                .expect("generate BLS proof-of-possession");
+            let pop = block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(keypair.private_key()); "generate BLS proof-of-possession");
             let id = crate::state::derive_validator_key_id(keypair.public_key());
-            let record = iroha_data_model::consensus::ConsensusKeyRecord {
-                id: id.clone(),
-                public_key: keypair.public_key().clone(),
-                pop: Some(pop),
-                activation_height: 0,
-                expiry_height: None,
-                hsm: None,
-                replaces: None,
-                status: iroha_data_model::consensus::ConsensusKeyStatus::Active,
-            };
+            let record = block_test_expr!(value => iroha_data_model::consensus::ConsensusKeyRecord { id: id.clone(), public_key: keypair.public_key().clone(), pop: Some(pop), activation_height: 0, expiry_height: None, hsm: None, replaces: None, status: iroha_data_model::consensus::ConsensusKeyStatus::Active, });
             world_block
                 .consensus_keys
                 .insert(id.clone(), record.clone());
             let pk = record.public_key.to_string();
-            let mut by_pk = world_block
-                .consensus_keys_by_pk
-                .get(&pk)
-                .cloned()
-                .unwrap_or_default();
+            let mut by_pk = block_test_expr!(value => world_block .consensus_keys_by_pk .get(&pk) .cloned() .unwrap_or_default());
             if !by_pk.contains(&id) {
                 by_pk.push(id);
             }
@@ -30000,10 +23141,7 @@ mod tests {
     }
 
     fn native_amx_test_authority(world: World, keypairs: &[KeyPair]) -> NativeAmxTestAuthority {
-        let mut committee = keypairs
-            .iter()
-            .map(|keypair| PeerId::new(keypair.public_key().clone()))
-            .collect::<Vec<_>>();
+        let mut committee = block_test_expr!(value => keypairs .iter() .map(|keypair| PeerId::new(keypair.public_key().clone())) .collect::<Vec<_>>());
         committee.sort();
         committee.dedup();
         NativeAmxTestAuthority { world, committee }
@@ -30068,10 +23206,7 @@ mod tests {
     }
 
     fn native_amx_test_validator_set(keypairs: &[KeyPair]) -> Vec<PeerId> {
-        let mut validators = keypairs
-            .iter()
-            .map(|keypair| PeerId::new(keypair.public_key().clone()))
-            .collect::<Vec<_>>();
+        let mut validators = block_test_expr!(value => keypairs .iter() .map(|keypair| PeerId::new(keypair.public_key().clone())) .collect::<Vec<_>>());
         validators.sort();
         validators
     }
@@ -30099,38 +23234,9 @@ mod tests {
         keypairs: &[KeyPair],
     ) -> iroha_data_model::block::consensus::LaneBlockProposalV1 {
         let validator_set = native_amx_test_validator_set(keypairs);
-        let mut descriptor = iroha_data_model::block::consensus::LaneBlockDescriptorV1 {
-            lane_id: coordinator.lane_id,
-            dataspace_id: coordinator.dataspace_id,
-            lane_incarnation: Hash::new(coordinator.lane_id.as_u32().to_be_bytes()),
-            proposal_height: authority_context_height,
-            previous_lane_block_height: 6,
-            previous_lane_block_descriptor_hash: Some(Hash::new(b"native-amx-test-previous")),
-            lane_block_height: 7,
-            lane_block_view,
-            subject_hash: Hash::new(b"native-amx-test-subject"),
-            payload_ownership_hash: Hash::new(b"native-amx-test-ownership"),
-            rbc_instance_hash: Hash::new(b"native-amx-test-rbc"),
-            accepted_candidate_indices: vec![0],
-            accepted_transaction_hashes: vec![Hash::from(tx_entrypoint_hash)],
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_count: u32::try_from(validator_set.len()).expect("fixture validator count"),
-            min_quorum: u32::try_from(
-                crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len())
-                    .max(1),
-            )
-            .expect("fixture quorum"),
-            validator_set,
-            qc_mode_tag: "native-amx:test-coordinator".to_owned(),
-            descriptor_hash: Hash::prehashed([0; Hash::LENGTH]),
-        };
+        let mut descriptor = block_test_expr!(value => iroha_data_model::block::consensus::LaneBlockDescriptorV1 { lane_id: coordinator.lane_id, dataspace_id: coordinator.dataspace_id, lane_incarnation: Hash::new(coordinator.lane_id.as_u32().to_be_bytes()), proposal_height: authority_context_height, previous_lane_block_height: 6, previous_lane_block_descriptor_hash: Some(Hash::new(b"native-amx-test-previous")), lane_block_height: 7, lane_block_view, subject_hash: Hash::new(b"native-amx-test-subject"), payload_ownership_hash: Hash::new(b"native-amx-test-ownership"), rbc_instance_hash: Hash::new(b"native-amx-test-rbc"), accepted_candidate_indices: vec![0], accepted_transaction_hashes: vec![Hash::from(tx_entrypoint_hash)], validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1, validator_set_hash: HashOf::new(&validator_set), validator_count: u32::try_from(validator_set.len()).expect("fixture validator count"), min_quorum: block_test_result!(ok => u32::try_from( crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len()) .max(1), ); "fixture quorum"), validator_set, qc_mode_tag: "native-amx:test-coordinator".to_owned(), descriptor_hash: Hash::prehashed([0; Hash::LENGTH]), });
         descriptor.descriptor_hash = descriptor.computed_descriptor_hash();
-        let mut proposal = iroha_data_model::block::consensus::LaneBlockProposalV1 {
-            descriptor,
-            proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
-            payload_block_hint: None,
-        };
+        let mut proposal = block_test_expr!(value => iroha_data_model::block::consensus::LaneBlockProposalV1 { descriptor, proposal_hash: Hash::prehashed([0; Hash::LENGTH]), payload_block_hint: None, });
         proposal.proposal_hash = proposal.computed_proposal_hash();
         proposal
     }
@@ -30146,34 +23252,9 @@ mod tests {
         {
             return coordinator_proposal.clone();
         }
-        let mut descriptor = iroha_data_model::block::consensus::LaneBlockDescriptorV1 {
-            lane_id: body.participant_lane_id,
-            dataspace_id: body.participant_dataspace_id,
-            lane_incarnation: body.participant_lane_incarnation,
-            proposal_height: body.authority_context_height,
-            previous_lane_block_height: body.participant_previous_block_height,
-            previous_lane_block_descriptor_hash: body.participant_previous_block_descriptor_hash,
-            lane_block_height: body.participant_lane_block_height,
-            lane_block_view: body.participant_lane_block_view,
-            subject_hash: Hash::new(b"native-amx-test-participant-subject"),
-            payload_ownership_hash: Hash::new(b"native-amx-test-participant-ownership"),
-            rbc_instance_hash: Hash::new(b"native-amx-test-participant-rbc"),
-            accepted_candidate_indices: vec![0],
-            accepted_transaction_hashes: vec![Hash::from(body.tx_entrypoint_hash)],
-            validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set_hash: HashOf::new(&validator_set),
-            validator_count: body.participant_validator_count,
-            min_quorum: body.participant_min_quorum,
-            validator_set,
-            qc_mode_tag: "native-amx:test-participant".to_owned(),
-            descriptor_hash: Hash::prehashed([0; Hash::LENGTH]),
-        };
+        let mut descriptor = block_test_expr!(value => iroha_data_model::block::consensus::LaneBlockDescriptorV1 { lane_id: body.participant_lane_id, dataspace_id: body.participant_dataspace_id, lane_incarnation: body.participant_lane_incarnation, proposal_height: body.authority_context_height, previous_lane_block_height: body.participant_previous_block_height, previous_lane_block_descriptor_hash: body.participant_previous_block_descriptor_hash, lane_block_height: body.participant_lane_block_height, lane_block_view: body.participant_lane_block_view, subject_hash: Hash::new(b"native-amx-test-participant-subject"), payload_ownership_hash: Hash::new(b"native-amx-test-participant-ownership"), rbc_instance_hash: Hash::new(b"native-amx-test-participant-rbc"), accepted_candidate_indices: vec![0], accepted_transaction_hashes: vec![Hash::from(body.tx_entrypoint_hash)], validator_set_hash_version: VALIDATOR_SET_HASH_VERSION_V1, validator_set_hash: HashOf::new(&validator_set), validator_count: body.participant_validator_count, min_quorum: body.participant_min_quorum, validator_set, qc_mode_tag: "native-amx:test-participant".to_owned(), descriptor_hash: Hash::prehashed([0; Hash::LENGTH]), });
         descriptor.descriptor_hash = descriptor.computed_descriptor_hash();
-        let mut proposal = iroha_data_model::block::consensus::LaneBlockProposalV1 {
-            descriptor,
-            proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
-            payload_block_hint: None,
-        };
+        let mut proposal = block_test_expr!(value => iroha_data_model::block::consensus::LaneBlockProposalV1 { descriptor, proposal_hash: Hash::prehashed([0; Hash::LENGTH]), payload_block_hint: None, });
         proposal.proposal_hash = proposal.computed_proposal_hash();
         proposal
     }
@@ -30190,20 +23271,10 @@ mod tests {
     ) -> NativeAmxAttestationQcV2 {
         let mut ordered_keypairs = keypairs.iter().collect::<Vec<_>>();
         ordered_keypairs.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let validator_set = ordered_keypairs
-            .iter()
-            .map(|keypair| PeerId::new(keypair.public_key().clone()))
-            .collect::<Vec<_>>();
-        let validator_set_pops = ordered_keypairs
-            .iter()
-            .map(|keypair| {
-                iroha_crypto::bls_normal_pop_prove(keypair.private_key())
-                    .expect("generate fixture BLS proof-of-possession")
-            })
-            .collect::<Vec<_>>();
+        let validator_set = block_test_expr!(value => ordered_keypairs .iter() .map(|keypair| PeerId::new(keypair.public_key().clone())) .collect::<Vec<_>>());
+        let validator_set_pops = block_test_expr!(value => ordered_keypairs .iter() .map(|keypair| { block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(keypair.private_key()); "generate fixture BLS proof-of-possession") }) .collect::<Vec<_>>());
         let descriptor = &coordinator_proposal.descriptor;
-        let participant_is_coordinator = participant.lane_id == descriptor.lane_id
-            && participant.dataspace_id == descriptor.dataspace_id;
+        let participant_is_coordinator = block_test_expr!(value => participant.lane_id == descriptor.lane_id && participant.dataspace_id == descriptor.dataspace_id);
         let participant_min_quorum =
             crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len()).max(1);
         let (
@@ -30212,85 +23283,13 @@ mod tests {
             participant_previous_block_descriptor_hash,
             participant_lane_block_height,
             participant_lane_block_view,
-        ) = if participant_is_coordinator {
-            (
-                descriptor.lane_incarnation,
-                descriptor.previous_lane_block_height,
-                descriptor.previous_lane_block_descriptor_hash,
-                descriptor.lane_block_height,
-                descriptor.lane_block_view,
-            )
-        } else {
-            (
-                Hash::new(participant.lane_id.as_u32().to_be_bytes()),
-                0,
-                None,
-                1,
-                0,
-            )
-        };
-        let mut body = NativeAmxAttestationBodyV2 {
-            round: iroha_data_model::block::consensus_v2::ConsensusRound {
-                context_id:
-                    iroha_data_model::block::consensus_v2::HeightContextId(HashOf::<
-                        iroha_data_model::block::consensus_v2::HeightContext,
-                    >::from_untyped_unchecked(
-                        Hash::new(b"native-amx-block-test-context"),
-                    )),
-                height: descriptor.proposal_height,
-                view: 0,
-            },
-            epoch: 0,
-            network_id: iroha_data_model::NetworkId::from_genesis_hash(HashOf::<
-                iroha_data_model::block::BlockHeader,
-            >::from_untyped_unchecked(
-                Hash::new(b"native-amx-test-genesis"),
-            )),
-            source_id,
-            tx_entrypoint_hash,
-            plan_digest,
-            phase,
-            coordinator_lane_id: descriptor.lane_id,
-            coordinator_dataspace_id: descriptor.dataspace_id,
-            coordinator_lane_incarnation: descriptor.lane_incarnation,
-            participant_lane_id: participant.lane_id,
-            participant_dataspace_id: participant.dataspace_id,
-            participant_lane_incarnation,
-            participant_previous_block_height,
-            participant_previous_block_descriptor_hash,
-            participant_lane_block_height,
-            participant_lane_block_view,
-            participant_proposal_hash: Hash::prehashed([0; Hash::LENGTH]),
-            participant_settlement_commitment: Hash::prehashed([0; Hash::LENGTH]),
-            participant_validator_set_hash: HashOf::new(&validator_set),
-            participant_validator_count: u32::try_from(validator_set.len())
-                .expect("fixture validator count"),
-            participant_min_quorum: u32::try_from(participant_min_quorum)
-                .expect("fixture participant quorum"),
-            authority_context_height: descriptor.proposal_height,
-            planned_coordinator_block_height: descriptor.lane_block_height,
-            coordinator_lane_block_view: descriptor.lane_block_view,
-            coordinator_proposal_hash: coordinator_proposal.proposal_hash,
-        };
-        let participant_proposal = native_amx_test_participant_proposal(
-            &body,
-            validator_set.clone(),
-            coordinator_proposal,
-        );
+        ) = block_test_expr!(value => if participant_is_coordinator { ( descriptor.lane_incarnation, descriptor.previous_lane_block_height, descriptor.previous_lane_block_descriptor_hash, descriptor.lane_block_height, descriptor.lane_block_view, ) } else { ( Hash::new(participant.lane_id.as_u32().to_be_bytes()), 0, None, 1, 0, ) });
+        let mut body = block_test_expr!(value => NativeAmxAttestationBodyV2 { round: iroha_data_model::block::consensus_v2::ConsensusRound { context_id: iroha_data_model::block::consensus_v2::HeightContextId(HashOf::< iroha_data_model::block::consensus_v2::HeightContext, >::from_untyped_unchecked( Hash::new(b"native-amx-block-test-context"), )), height: descriptor.proposal_height, view: 0, }, epoch: 0, network_id: native_amx_test_network_id(), source_id, tx_entrypoint_hash, plan_digest, phase, coordinator_lane_id: descriptor.lane_id, coordinator_dataspace_id: descriptor.dataspace_id, coordinator_lane_incarnation: descriptor.lane_incarnation, participant_lane_id: participant.lane_id, participant_dataspace_id: participant.dataspace_id, participant_lane_incarnation, participant_previous_block_height, participant_previous_block_descriptor_hash, participant_lane_block_height, participant_lane_block_view, participant_proposal_hash: Hash::prehashed([0; Hash::LENGTH]), participant_settlement_commitment: Hash::prehashed([0; Hash::LENGTH]), participant_validator_set_hash: HashOf::new(&validator_set), participant_validator_count: block_test_result!(ok => u32::try_from(validator_set.len()); "fixture validator count"), participant_min_quorum: block_test_result!(ok => u32::try_from(participant_min_quorum); "fixture participant quorum"), authority_context_height: descriptor.proposal_height, planned_coordinator_block_height: descriptor.lane_block_height, coordinator_lane_block_view: descriptor.lane_block_view, coordinator_proposal_hash: coordinator_proposal.proposal_hash, });
+        let participant_proposal = block_test_expr!(value => native_amx_test_participant_proposal( &body, validator_set.clone(), coordinator_proposal, ));
         body.participant_proposal_hash = participant_proposal.proposal_hash;
-        body.participant_settlement_commitment = body
-            .computed_grouped_participant_settlement_commitment(&[body.source_id])
-            .expect("single-source test fixture settlement is valid");
+        body.participant_settlement_commitment = block_test_result!(ok => body .computed_grouped_participant_settlement_commitment(&[body.source_id]); "single-source test fixture settlement is valid");
         let preimage = body.signature_preimage();
-        let signatures = ordered_keypairs
-            .iter()
-            .take(signer_count)
-            .map(|keypair| {
-                checked_signature(keypair.private_key(), &preimage)
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
+        let signatures = block_test_expr!(value => ordered_keypairs .iter() .take(signer_count) .map(|keypair| { checked_signature(keypair.private_key(), &preimage) .payload() .to_vec() }) .collect::<Vec<_>>());
         let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let bls_aggregate_signature =
             bls_normal_aggregate_signatures(&signature_refs).expect("aggregate AMX signatures");
@@ -30299,16 +23298,7 @@ mod tests {
             signers_bitmap[idx / 8] |= 1_u8 << (idx % 8);
         }
         let validator_set_hash = HashOf::new(&validator_set);
-        NativeAmxAttestationQcV2::try_new(
-            body,
-            VALIDATOR_SET_HASH_VERSION_V1,
-            validator_set_hash,
-            validator_set,
-            validator_set_pops,
-            signers_bitmap,
-            bls_aggregate_signature,
-        )
-        .expect("fixture validator set and proofs must align")
+        block_test_result!(ok => NativeAmxAttestationQcV2::try_new( body, VALIDATOR_SET_HASH_VERSION_V1, validator_set_hash, validator_set, validator_set_pops, signers_bitmap, bls_aggregate_signature, ); "fixture validator set and proofs must align")
     }
 
     fn signed_native_amx_receipt(
@@ -30340,12 +23330,7 @@ mod tests {
             panic!("test expects native AMX plan");
         };
         let coordinator = plan.coordinator.route;
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            coordinator,
-            tx_entrypoint_hash,
-            block_height,
-            keypairs,
-        );
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( coordinator, tx_entrypoint_hash, block_height, keypairs, ));
         signed_native_amx_receipt_for_coordinator(
             source_id,
             tx_entrypoint_hash,
@@ -30368,61 +23353,11 @@ mod tests {
             panic!("test expects native AMX plan");
         };
         let coordinator = plan.coordinator.route;
-        let legs = plan
-            .participants
-            .iter()
-            .map(|leg| {
-                let prepare_qc = signed_native_amx_attestation_qc_with_signer_count(
-                    NativeAmxPhase::Prepare,
-                    source_id,
-                    tx_entrypoint_hash,
-                    routing_plan.digest(),
-                    &coordinator_proposal,
-                    leg.route,
-                    keypairs,
-                    signer_count,
-                );
-                let commit_qc = signed_native_amx_attestation_qc_with_signer_count(
-                    NativeAmxPhase::Commit,
-                    source_id,
-                    tx_entrypoint_hash,
-                    routing_plan.digest(),
-                    &coordinator_proposal,
-                    leg.route,
-                    keypairs,
-                    signer_count,
-                );
-                let participant_proposal = native_amx_test_participant_proposal(
-                    &prepare_qc.body,
-                    prepare_qc.validator_set().to_vec(),
-                    &coordinator_proposal,
-                );
-                let participant_settlement = prepare_qc
-                    .body
-                    .computed_grouped_participant_settlement(&[prepare_qc.body.source_id])
-                    .expect("single-source test fixture settlement is valid");
-                let participant_settlement_hash =
-                    iroha_data_model::nexus::compute_settlement_hash(&participant_settlement)
-                        .expect("fixture participant settlement hashes");
-                NativeAmxLegRecordV2 {
-                    lane_id: leg.route.lane_id,
-                    dataspace_id: leg.route.dataspace_id,
-                    participant_proposal,
-                    participant_settlement,
-                    participant_settlement_hash,
-                    prepare_qc,
-                    commit_qc,
-                }
-            })
-            .collect();
+        let legs = block_test_expr!(value => plan .participants .iter() .map(|leg| { let prepare_qc = signed_native_amx_attestation_qc_with_signer_count( NativeAmxPhase::Prepare, source_id, tx_entrypoint_hash, routing_plan.digest(), &coordinator_proposal, leg.route, keypairs, signer_count, ); let commit_qc = signed_native_amx_attestation_qc_with_signer_count( NativeAmxPhase::Commit, source_id, tx_entrypoint_hash, routing_plan.digest(), &coordinator_proposal, leg.route, keypairs, signer_count, ); let participant_proposal = native_amx_test_participant_proposal( &prepare_qc.body, prepare_qc.validator_set().to_vec(), &coordinator_proposal, ); let participant_settlement = block_test_result!(ok => prepare_qc .body .computed_grouped_participant_settlement(&[prepare_qc.body.source_id]); "single-source test fixture settlement is valid"); let participant_settlement_hash = block_test_result!(ok => iroha_data_model::nexus::compute_settlement_hash(&participant_settlement); "fixture participant settlement hashes"); NativeAmxLegRecordV2 { lane_id: leg.route.lane_id, dataspace_id: leg.route.dataspace_id, participant_proposal, participant_settlement, participant_settlement_hash, prepare_qc, commit_qc, } }) .collect());
         NativeAmxReceipt {
             version: 2,
             source_id,
-            network_id: iroha_data_model::NetworkId::from_genesis_hash(HashOf::<
-                iroha_data_model::block::BlockHeader,
-            >::from_untyped_unchecked(
-                Hash::new(b"native-amx-test-genesis"),
-            )),
+            network_id: native_amx_test_network_id(),
             plan_digest: routing_plan.digest(),
             lane_id: coordinator.lane_id,
             dataspace_id: coordinator.dataspace_id,
@@ -30455,199 +23390,40 @@ mod tests {
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let entrypoint = TransactionEntrypoint::External(tx);
         let entrypoint_hash = entrypoint.hash();
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
-        let coordinator_proposal = native_amx_test_coordinator_proposal_at_view(
-            routing_plan.coordinator_route(),
-            entrypoint_hash,
-            42,
-            0,
-            &keypairs,
-        );
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal_at_view( routing_plan.coordinator_route(), entrypoint_hash, 42, 0, &keypairs, ));
         let mut source_id = [0_u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
-        let receipt = signed_native_amx_receipt_for_coordinator(
-            source_id,
-            entrypoint_hash,
-            &routing_plan,
-            coordinator_proposal.clone(),
-            &keypairs,
-            keypairs.len(),
-        );
+        let receipt = block_test_expr!(value => signed_native_amx_receipt_for_coordinator( source_id, entrypoint_hash, &routing_plan, coordinator_proposal.clone(), &keypairs, keypairs.len(), ));
         let accepted =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(entrypoint.clone()));
         let descriptor = &coordinator_proposal.descriptor;
-        let reservation = crate::queue::LaneQueueReservationKeyV2 {
-            version: crate::queue::LaneQueueReservationKeyV2::VERSION,
-            signed_transaction_hash: accepted.hash(),
-            entrypoint_hash,
-            queue_plan_admission_binding_hash: Hash::new(
-                b"historical-native-amx-queue-plan-admission",
-            ),
-            routing_plan_digest: routing_plan.digest(),
-            coordinator_leg: routing_plan.coordinator_leg(),
-            lane_id: descriptor.lane_id,
-            dataspace_id: descriptor.dataspace_id,
-            lane_incarnation: descriptor.lane_incarnation,
-            proposal_height: descriptor.proposal_height,
-            lane_block_height: descriptor.lane_block_height,
-            lane_block_view: descriptor.lane_block_view,
-            reservation_owner_hash: Hash::new(b"historical-native-amx-reservation-owner"),
-            proposal_identity_hash: coordinator_proposal.proposal_hash,
-        };
-        let producer = crate::lane_consensus::deterministic_lane_author(
-            &descriptor.validator_set,
-            descriptor.lane_block_height,
-        )
-        .cloned()
-        .expect("fixture has a deterministic producer");
-        let producer_keypair = keypairs
-            .iter()
-            .find(|keypair| keypair.public_key() == producer.public_key())
-            .expect("fixture retains its producer key");
-        let network_id = iroha_data_model::NetworkId::from_genesis_hash(HashOf::<
-            iroha_data_model::block::BlockHeader,
-        >::from_untyped_unchecked(
-            Hash::new(b"native-amx-test-genesis"),
-        ));
+        let reservation = block_test_expr!(value => crate::queue::LaneQueueReservationKeyV2 { version: crate::queue::LaneQueueReservationKeyV2::VERSION, signed_transaction_hash: accepted.hash(), entrypoint_hash, queue_plan_admission_binding_hash: Hash::new( b"historical-native-amx-queue-plan-admission", ), routing_plan_digest: routing_plan.digest(), coordinator_leg: routing_plan.coordinator_leg(), lane_id: descriptor.lane_id, dataspace_id: descriptor.dataspace_id, lane_incarnation: descriptor.lane_incarnation, proposal_height: descriptor.proposal_height, lane_block_height: descriptor.lane_block_height, lane_block_view: descriptor.lane_block_view, reservation_owner_hash: Hash::new(b"historical-native-amx-reservation-owner"), proposal_identity_hash: coordinator_proposal.proposal_hash, });
+        let producer = block_test_result!(ok => crate::lane_consensus::deterministic_lane_author( &descriptor.validator_set, descriptor.lane_block_height, ) .cloned(); "fixture has a deterministic producer");
+        let producer_keypair = block_test_result!(ok => keypairs .iter() .find(|keypair| keypair.public_key() == producer.public_key()); "fixture retains its producer key");
+        let network_id = native_amx_test_network_id();
         let epoch = 0;
-        let payload = crate::lane_consensus::LaneExecutablePayloadV1::new_signed_with_reservations(
-            network_id,
-            epoch,
-            coordinator_proposal.clone(),
-            vec![entrypoint],
-            vec![reservation],
-            vec![routing_plan],
-            vec![Some(receipt.clone())],
-            producer,
-            producer_keypair.private_key(),
-        )
-        .expect("fixture autonomous Native AMX payload");
+        let payload = block_test_result!(ok => crate::lane_consensus::LaneExecutablePayloadV1::new_signed_with_reservations( network_id, epoch, coordinator_proposal.clone(), vec![entrypoint], vec![reservation], vec![routing_plan], vec![Some(receipt.clone())], producer, producer_keypair.private_key(), ); "fixture autonomous Native AMX payload");
 
         let mut ordered_keypairs = keypairs.iter().collect::<Vec<_>>();
         ordered_keypairs.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let validator_pops = ordered_keypairs
-            .iter()
-            .map(|keypair| {
-                iroha_crypto::bls_normal_pop_prove(keypair.private_key())
-                    .expect("fixture lane-validator PoP")
-            })
-            .collect::<Vec<_>>();
-        let quorum = crate::sumeragi::network_topology::commit_quorum_from_len(
-            descriptor.validator_set.len(),
-        );
-        let selected_keypairs = ordered_keypairs
-            .into_iter()
-            .take(quorum)
-            .collect::<Vec<_>>();
-        let availability_body = crate::lane_consensus::lane_payload_availability_body(
-            &payload,
-            &coordinator_proposal,
-            network_id,
-            epoch,
-        )
-        .expect("fixture availability body");
+        let validator_pops = block_test_expr!(value => ordered_keypairs .iter() .map(|keypair| { block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(keypair.private_key()); "fixture lane-validator PoP") }) .collect::<Vec<_>>());
+        let quorum = block_test_expr!(value => crate::sumeragi::network_topology::commit_quorum_from_len( descriptor.validator_set.len(), ));
+        let selected_keypairs = block_test_expr!(value => ordered_keypairs .into_iter() .take(quorum) .collect::<Vec<_>>());
+        let availability_body = block_test_result!(ok => crate::lane_consensus::lane_payload_availability_body( &payload, &coordinator_proposal, network_id, epoch, ); "fixture availability body");
         let prepare_body = coordinator_proposal.vote_body(CertPhase::Prepare);
-        let prepare_votes = selected_keypairs
-            .iter()
-            .map(|keypair| {
-                let availability_vote =
-                    crate::lane_consensus::LanePayloadAvailabilityVoteV1::new_signed(
-                        availability_body.clone(),
-                        PeerId::new(keypair.public_key().clone()),
-                        validator_pops.clone(),
-                        keypair.private_key(),
-                    )
-                    .expect("fixture availability vote");
-                crate::lane_consensus::LaneBlockVoteV1 {
-                    body: prepare_body.clone(),
-                    signer: PeerId::new(keypair.public_key().clone()),
-                    bls_signature: checked_signature(
-                        keypair.private_key(),
-                        &prepare_body.signature_preimage(),
-                    )
-                    .payload()
-                    .to_vec(),
-                    payload_availability_vote: Some(availability_vote),
-                }
-            })
-            .collect::<Vec<_>>();
-        let prepare_qc = crate::lane_consensus::aggregate_lane_block_votes_to_qc(
-            prepare_body,
-            descriptor.validator_set.clone(),
-            &prepare_votes,
-        )
-        .expect("fixture lane PrepareQC");
+        let prepare_votes = block_test_expr!(value => selected_keypairs .iter() .map(|keypair| { let availability_vote = block_test_result!(ok => crate::lane_consensus::LanePayloadAvailabilityVoteV1::new_signed( availability_body.clone(), PeerId::new(keypair.public_key().clone()), validator_pops.clone(), keypair.private_key(), ); "fixture availability vote"); crate::lane_consensus::LaneBlockVoteV1 { body: prepare_body.clone(), signer: PeerId::new(keypair.public_key().clone()), bls_signature: checked_signature( keypair.private_key(), &prepare_body.signature_preimage(), ) .payload() .to_vec(), payload_availability_vote: Some(availability_vote), } }) .collect::<Vec<_>>());
+        let prepare_qc = block_test_result!(ok => crate::lane_consensus::aggregate_lane_block_votes_to_qc( prepare_body, descriptor.validator_set.clone(), &prepare_votes, ); "fixture lane PrepareQC");
         let commit_body = coordinator_proposal.vote_body(CertPhase::Commit);
-        let commit_votes = selected_keypairs
-            .iter()
-            .map(|keypair| crate::lane_consensus::LaneBlockVoteV1 {
-                body: commit_body.clone(),
-                signer: PeerId::new(keypair.public_key().clone()),
-                bls_signature: checked_signature(
-                    keypair.private_key(),
-                    &commit_body.signature_preimage(),
-                )
-                .payload()
-                .to_vec(),
-                payload_availability_vote: None,
-            })
-            .collect::<Vec<_>>();
-        let commit_qc = crate::lane_consensus::aggregate_lane_block_votes_to_qc(
-            commit_body,
-            descriptor.validator_set.clone(),
-            &commit_votes,
-        )
-        .expect("fixture lane CommitQC");
-        let signer_pops = selected_keypairs
-            .iter()
-            .map(|keypair| {
-                (
-                    keypair.public_key().clone(),
-                    iroha_crypto::bls_normal_pop_prove(keypair.private_key())
-                        .expect("fixture selected lane-validator PoP"),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let certified = crate::kura::CertifiedLaneBlockArtifact::new(
-            crate::lane_consensus::CommittedLaneBlockSession {
-                proposal: coordinator_proposal.clone(),
-                prepare_qc: prepare_qc.clone(),
-                commit_qc,
-            },
-            signer_pops,
-        );
-        let autonomous = crate::kura::AutonomousLaneBlockArtifact {
-            format: crate::kura::AutonomousLaneBlockArtifactFormat::Current,
-            executable_payload: payload,
-            availability_certificate: Some(
-                crate::lane_consensus::DurableLanePayloadAvailabilityCertificateV1 {
-                    certificate: prepare_qc,
-                },
-            ),
-            view_checkpoint: None,
-            new_view_certificates: Vec::new(),
-        };
-        let bundle = crate::kura::AutonomousLaneMergeBundleV1 {
-            version: crate::kura::AutonomousLaneMergeBundleV1::VERSION,
-            autonomous,
-            certified,
-        };
-        let source_bundle = bundle
-            .encode_framed()
-            .expect("fixture historical source bundle");
+        let commit_votes = block_test_expr!(value => selected_keypairs .iter() .map(|keypair| crate::lane_consensus::LaneBlockVoteV1 { body: commit_body.clone(), signer: PeerId::new(keypair.public_key().clone()), bls_signature: checked_signature( keypair.private_key(), &commit_body.signature_preimage(), ) .payload() .to_vec(), payload_availability_vote: None, }) .collect::<Vec<_>>());
+        let commit_qc = block_test_result!(ok => crate::lane_consensus::aggregate_lane_block_votes_to_qc( commit_body, descriptor.validator_set.clone(), &commit_votes, ); "fixture lane CommitQC");
+        let signer_pops = block_test_expr!(value => selected_keypairs .iter() .map(|keypair| { ( keypair.public_key().clone(), block_test_result!(ok => iroha_crypto::bls_normal_pop_prove(keypair.private_key()); "fixture selected lane-validator PoP"), ) }) .collect::<BTreeMap<_, _>>());
+        let certified = block_test_expr!(value => crate::kura::CertifiedLaneBlockArtifact::new( crate::lane_consensus::CommittedLaneBlockSession { proposal: coordinator_proposal.clone(), prepare_qc: prepare_qc.clone(), commit_qc, }, signer_pops, ));
+        let autonomous = block_test_expr!(value => crate::kura::AutonomousLaneBlockArtifact { format: crate::kura::AutonomousLaneBlockArtifactFormat::Current, executable_payload: payload, availability_certificate: Some( crate::lane_consensus::DurableLanePayloadAvailabilityCertificateV1 { certificate: prepare_qc, }, ), view_checkpoint: None, new_view_certificates: Vec::new(), });
+        let bundle = block_test_expr!(value => crate::kura::AutonomousLaneMergeBundleV1 { version: crate::kura::AutonomousLaneMergeBundleV1::VERSION, autonomous, certified, });
+        let source_bundle =
+            block_test_result!(ok => bundle .encode_framed(); "fixture historical source bundle");
         let active_lanes = historical_native_amx_test_active_lanes(&coordinator_proposal, &receipt);
         let authority = native_amx_test_authority(world, &keypairs);
         HistoricalNativeAmxSourceBundleFixture {
@@ -30664,21 +23440,8 @@ mod tests {
         domains: &[(&str, &str)],
     ) -> (SignedTransaction, HashOf<SignedTransaction>) {
         let (authority_id, keypair) = gen_account_in("wonderland");
-        let instructions = domains
-            .iter()
-            .map(|(name, dataspace_alias)| {
-                InstructionBox::from(Register::domain(Domain::new(
-                    DomainId::try_new(*name, *dataspace_alias).expect("domain id"),
-                )))
-            })
-            .collect::<Vec<_>>();
-        let tx = TransactionBuilder::new(
-            deterministic_test_network_id(0x09),
-            authority_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions(instructions)
-        .sign(keypair.private_key());
+        let instructions = block_test_expr!(value => domains .iter() .map(|(name, dataspace_alias)| { InstructionBox::from(Register::domain(Domain::new( DomainId::try_new(*name, *dataspace_alias).expect("domain id"), ))) }) .collect::<Vec<_>>());
+        let tx = block_test_expr!(value => TransactionBuilder::new( deterministic_test_network_id(0x09), authority_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions(instructions) .sign(keypair.private_key()));
         let tx_hash = AcceptedTransaction::prepare_signed_metadata(&tx).signed_hash;
         (tx, tx_hash)
     }
@@ -30688,13 +23451,7 @@ mod tests {
         let cbuae = DataSpaceId::new(8);
         let coordinator = crate::queue::RoutingDecision::new(LaneId::new(1), paynet);
         let participant = crate::queue::RoutingDecision::new(LaneId::new(2), cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            coordinator,
-            vec![
-                crate::queue::RouteLeg::new(coordinator, crate::queue::RouteLegRole::Participant),
-                crate::queue::RouteLeg::new(participant, crate::queue::RouteLegRole::Participant),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( coordinator, vec![ crate::queue::RouteLeg::new(coordinator, crate::queue::RouteLegRole::Participant), crate::queue::RouteLeg::new(participant, crate::queue::RouteLegRole::Participant), ], ));
         let (first_tx, first_hash) = signed_domain_registration_tx(&[("merchant", "paynet")]);
         let (second_tx, second_hash) = signed_domain_registration_tx(&[("treasury", "cbuae")]);
         let first_entrypoint_hash = first_tx.hash_as_entrypoint();
@@ -30704,26 +23461,10 @@ mod tests {
         let mut second_source = [0_u8; Hash::LENGTH];
         second_source.copy_from_slice(second_hash.as_ref());
         let (_, keypairs) = native_amx_test_world_with_keys();
-        let mut first_receipt = signed_native_amx_receipt(
-            first_source,
-            first_entrypoint_hash,
-            &routing_plan,
-            42,
-            &keypairs,
-        );
-        let mut second_receipt = signed_native_amx_receipt(
-            second_source,
-            second_entrypoint_hash,
-            &routing_plan,
-            42,
-            &keypairs,
-        );
+        let mut first_receipt = block_test_expr!(value => signed_native_amx_receipt( first_source, first_entrypoint_hash, &routing_plan, 42, &keypairs, ));
+        let mut second_receipt = block_test_expr!(value => signed_native_amx_receipt( second_source, second_entrypoint_hash, &routing_plan, 42, &keypairs, ));
 
-        let mut participant_proposal = first_receipt
-            .legs
-            .iter()
-            .find(|leg| leg.lane_id == participant.lane_id)
-            .expect("participant leg")
+        let mut participant_proposal = block_test_result!(ok => first_receipt .legs .iter() .find(|leg| leg.lane_id == participant.lane_id); "participant leg")
             .participant_proposal
             .clone();
         participant_proposal.descriptor.accepted_candidate_indices = vec![0, 1];
@@ -30734,47 +23475,10 @@ mod tests {
         participant_proposal.descriptor.descriptor_hash =
             participant_proposal.descriptor.computed_descriptor_hash();
         participant_proposal.proposal_hash = participant_proposal.computed_proposal_hash();
-        let participant_settlement = LaneBlockCommitment {
-            block_height: participant_proposal.descriptor.lane_block_height,
-            lane_id: participant.lane_id,
-            lane_incarnation: participant_proposal.descriptor.lane_incarnation,
-            dataspace_id: participant.dataspace_id,
-            tx_count: 2,
-            total_local_amount: Quantity::zero(),
-            total_xor_due: Quantity::zero(),
-            total_xor_after_haircut: Quantity::zero(),
-            total_xor_variance: Quantity::zero(),
-            swap_metadata: None,
-            receipts: vec![
-                LaneSettlementReceipt {
-                    source_id: first_source,
-                    local_amount: Quantity::zero(),
-                    xor_due: Quantity::zero(),
-                    xor_after_haircut: Quantity::zero(),
-                    xor_variance: Quantity::zero(),
-                    timestamp_ms: 42,
-                },
-                LaneSettlementReceipt {
-                    source_id: second_source,
-                    local_amount: Quantity::zero(),
-                    xor_due: Quantity::zero(),
-                    xor_after_haircut: Quantity::zero(),
-                    xor_variance: Quantity::zero(),
-                    timestamp_ms: 42,
-                },
-            ],
-            nexus_fee_receipts: Vec::new(),
-            native_amx_receipts: Vec::new(),
-        };
-        let participant_settlement_hash =
-            iroha_data_model::nexus::compute_settlement_hash(&participant_settlement)
-                .expect("shared participant settlement hash");
+        let participant_settlement = block_test_expr!(value => LaneBlockCommitment { block_height: participant_proposal.descriptor.lane_block_height, lane_id: participant.lane_id, lane_incarnation: participant_proposal.descriptor.lane_incarnation, dataspace_id: participant.dataspace_id, tx_count: 2, total_local_amount: Quantity::zero(), total_xor_due: Quantity::zero(), total_xor_after_haircut: Quantity::zero(), total_xor_variance: Quantity::zero(), swap_metadata: None, receipts: vec![ LaneSettlementReceipt { source_id: first_source, local_amount: Quantity::zero(), xor_due: Quantity::zero(), xor_after_haircut: Quantity::zero(), xor_variance: Quantity::zero(), timestamp_ms: 42, }, LaneSettlementReceipt { source_id: second_source, local_amount: Quantity::zero(), xor_due: Quantity::zero(), xor_after_haircut: Quantity::zero(), xor_variance: Quantity::zero(), timestamp_ms: 42, }, ], nexus_fee_receipts: Vec::new(), native_amx_receipts: Vec::new(), });
+        let participant_settlement_hash = block_test_result!(ok => iroha_data_model::nexus::compute_settlement_hash(&participant_settlement); "shared participant settlement hash");
         for receipt in [&mut first_receipt, &mut second_receipt] {
-            let leg = receipt
-                .legs
-                .iter_mut()
-                .find(|leg| leg.lane_id == participant.lane_id)
-                .expect("participant leg");
+            let leg = block_test_result!(ok => receipt .legs .iter_mut() .find(|leg| leg.lane_id == participant.lane_id); "participant leg");
             leg.participant_proposal = participant_proposal.clone();
             leg.participant_settlement = participant_settlement.clone();
             leg.participant_settlement_hash = participant_settlement_hash;
@@ -30795,44 +23499,19 @@ mod tests {
     #[test]
     fn native_amx_group_validation_accepts_shared_members_and_skips_coordinator() {
         let bundle = native_amx_shared_participant_group_bundle();
-        let receipt = bundle.external[0]
-            .native_amx_receipt
-            .as_ref()
-            .expect("native AMX receipt");
-        let coordinator_leg = receipt
-            .legs
-            .iter()
-            .find(|leg| leg.lane_id == receipt.lane_id && leg.dataspace_id == receipt.dataspace_id)
-            .expect("coordinator-route leg");
-        let participant_leg = receipt
-            .legs
-            .iter()
-            .find(|leg| leg.lane_id != receipt.lane_id || leg.dataspace_id != receipt.dataspace_id)
-            .expect("separate participant leg");
-        assert!(
-            crate::native_amx::native_amx_participant_application_role(receipt, coordinator_leg,)
-                == Ok(crate::native_amx::NativeAmxParticipantApplicationRole::Coordinator)
-        );
-        assert!(
-            crate::native_amx::native_amx_participant_application_role(receipt, participant_leg,)
-                == Ok(crate::native_amx::NativeAmxParticipantApplicationRole::SeparateParticipant)
-        );
-        ValidBlock::validate_native_amx_participant_groups(&bundle)
-            .expect("one exact two-member participant control should validate");
+        let receipt = block_test_result!(ok => bundle.external[0] .native_amx_receipt .as_ref(); "native AMX receipt");
+        let coordinator_leg = block_test_result!(ok => receipt .legs .iter() .find(|leg| leg.lane_id == receipt.lane_id && leg.dataspace_id == receipt.dataspace_id); "coordinator-route leg");
+        let participant_leg = block_test_result!(ok => receipt .legs .iter() .find(|leg| leg.lane_id != receipt.lane_id || leg.dataspace_id != receipt.dataspace_id); "separate participant leg");
+        block_test_check!(bool => crate::native_amx::native_amx_participant_application_role(receipt, coordinator_leg,) == Ok(crate::native_amx::NativeAmxParticipantApplicationRole::Coordinator));
+        block_test_check!(bool => crate::native_amx::native_amx_participant_application_role(receipt, participant_leg,) == Ok(crate::native_amx::NativeAmxParticipantApplicationRole::SeparateParticipant));
+        block_test_result!(ok => ValidBlock::validate_native_amx_participant_groups(&bundle); "one exact two-member participant control should validate");
     }
 
     #[test]
     fn native_amx_group_validation_rejects_stale_same_route_identity() {
         let mut bundle = native_amx_shared_participant_group_bundle();
-        let receipt = bundle.external[0]
-            .native_amx_receipt
-            .as_mut()
-            .expect("native AMX receipt");
-        let coordinator_leg = receipt
-            .legs
-            .iter_mut()
-            .find(|leg| leg.lane_id == receipt.lane_id && leg.dataspace_id == receipt.dataspace_id)
-            .expect("coordinator-route leg");
+        let receipt = block_test_result!(ok => bundle.external[0] .native_amx_receipt .as_mut(); "native AMX receipt");
+        let coordinator_leg = block_test_result!(ok => receipt .legs .iter_mut() .find(|leg| leg.lane_id == receipt.lane_id && leg.dataspace_id == receipt.dataspace_id); "coordinator-route leg");
         coordinator_leg
             .participant_proposal
             .descriptor
@@ -30851,11 +23530,7 @@ mod tests {
             .participant_proposal
             .descriptor
             .lane_incarnation;
-        coordinator_leg.participant_settlement_hash =
-            iroha_data_model::nexus::compute_settlement_hash(
-                &coordinator_leg.participant_settlement,
-            )
-            .expect("stale same-route settlement hashes");
+        coordinator_leg.participant_settlement_hash = block_test_result!(ok => iroha_data_model::nexus::compute_settlement_hash( &coordinator_leg.participant_settlement, ); "stale same-route settlement hashes");
         for body in [
             &mut coordinator_leg.prepare_qc.body,
             &mut coordinator_leg.commit_qc.body,
@@ -30868,36 +23543,21 @@ mod tests {
             body.participant_settlement_commitment =
                 Hash::from(coordinator_leg.participant_settlement_hash);
         }
-        assert!(matches!(
-            ValidBlock::validate_native_amx_participant_groups(&bundle),
-            Err(BlockValidationError::ExecutionContextInvalid(message))
-                if message.contains("same-route leg differs from the coordinator identity")
-        ));
+        block_test_check!(bool => matches!( ValidBlock::validate_native_amx_participant_groups(&bundle), Err(BlockValidationError::ExecutionContextInvalid(message)) if message.contains("same-route leg differs from the coordinator identity") ));
     }
 
     #[test]
     fn native_amx_group_validation_rejects_partial_membership() {
         let mut bundle = native_amx_shared_participant_group_bundle();
         bundle.external.pop();
-        assert!(matches!(
-            ValidBlock::validate_native_amx_participant_groups(&bundle),
-            Err(BlockValidationError::ExecutionContextInvalid(message))
-                if message.contains("does not exactly cover its grouped block members")
-        ));
+        block_test_check!(bool => matches!( ValidBlock::validate_native_amx_participant_groups(&bundle), Err(BlockValidationError::ExecutionContextInvalid(message)) if message.contains("does not exactly cover its grouped block members") ));
     }
 
     #[test]
     fn native_amx_group_validation_rejects_conflicting_control() {
         let mut bundle = native_amx_shared_participant_group_bundle();
-        let receipt = bundle.external[1]
-            .native_amx_receipt
-            .as_mut()
-            .expect("native AMX receipt");
-        let leg = receipt
-            .legs
-            .iter_mut()
-            .find(|leg| leg.lane_id == LaneId::new(2))
-            .expect("participant leg");
+        let receipt = block_test_result!(ok => bundle.external[1] .native_amx_receipt .as_mut(); "native AMX receipt");
+        let leg = block_test_result!(ok => receipt .legs .iter_mut() .find(|leg| leg.lane_id == LaneId::new(2)); "participant leg");
         leg.participant_proposal
             .descriptor
             .qc_mode_tag
@@ -30910,21 +23570,13 @@ mod tests {
         for body in [&mut leg.prepare_qc.body, &mut leg.commit_qc.body] {
             body.participant_proposal_hash = leg.participant_proposal.proposal_hash;
         }
-        assert!(matches!(
-            ValidBlock::validate_native_amx_participant_groups(&bundle),
-            Err(BlockValidationError::ExecutionContextInvalid(message))
-                if message.contains("conflicting grouped control evidence")
-        ));
+        block_test_check!(bool => matches!( ValidBlock::validate_native_amx_participant_groups(&bundle), Err(BlockValidationError::ExecutionContextInvalid(message)) if message.contains("conflicting grouped control evidence") ));
     }
 
     #[test]
     fn native_amx_autoscale_pop_policy_requires_the_exact_incarnation_pin() {
         let lane_id = LaneId::new(1);
-        let mut elastic_lane = LaneConfig {
-            id: lane_id,
-            alias: "elastic-lane-1".to_owned(),
-            ..LaneConfig::default()
-        };
+        let mut elastic_lane = block_test_expr!(value => LaneConfig { id: lane_id, alias: "elastic-lane-1".to_owned(), ..LaneConfig::default() });
         elastic_lane
             .metadata
             .insert("autoscale.managed".to_owned(), "true".to_owned());
@@ -30932,51 +23584,20 @@ mod tests {
             .metadata
             .insert("autoscale.created_height".to_owned(), "1".to_owned());
         crate::state::attach_synthetic_autoscale_committee_for_test(&mut elastic_lane);
-        let pinned = crate::state::autoscale_lane_pinned_committee_with_pops(&elastic_lane)
-            .expect("synthetic autoscale lane carries a pin");
+        let pinned = block_test_result!(ok => crate::state::autoscale_lane_pinned_committee_with_pops(&elastic_lane); "synthetic autoscale lane carries a pin");
         let (peer, exact_pop) = pinned[0].clone();
 
         let mut nexus = iroha_config::parameters::actual::Nexus::default();
-        nexus.lane_catalog = LaneCatalog::new(
-            nonzero!(2_u32),
-            vec![LaneConfig::default(), elastic_lane.clone()],
-        )
-        .expect("autoscale Native AMX policy fixture catalog");
+        nexus.lane_catalog = block_test_result!(ok => LaneCatalog::new( nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane.clone()], ); "autoscale Native AMX policy fixture catalog");
         let world = World::new();
-        assert!(consensus_pop_matches_lane_authority(
-            &nexus,
-            &world.view(),
-            lane_id,
-            &peer,
-            42,
-            &exact_pop,
-        ));
+        block_test_check!(bool => consensus_pop_matches_lane_authority( &nexus, &world.view(), lane_id, &peer, 42, &exact_pop, ));
 
         let wrong_pop = &pinned[1].1;
-        assert!(!consensus_pop_matches_lane_authority(
-            &nexus,
-            &world.view(),
-            lane_id,
-            &peer,
-            42,
-            wrong_pop,
-        ));
+        block_test_check!(bool => !consensus_pop_matches_lane_authority( &nexus, &world.view(), lane_id, &peer, 42, wrong_pop, ));
 
         elastic_lane.metadata.remove("autoscale.committee_v1");
-        nexus.lane_catalog =
-            LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane])
-                .expect("missing-pin Native AMX policy fixture catalog");
-        assert!(
-            !consensus_pop_matches_lane_authority(
-                &nexus,
-                &world.view(),
-                lane_id,
-                &peer,
-                42,
-                &exact_pop,
-            ),
-            "an autoscale lane must never fall back to an absent live-key record"
-        );
+        nexus.lane_catalog = block_test_result!(ok => LaneCatalog::new(nonzero!(2_u32), vec![LaneConfig::default(), elastic_lane]); "missing-pin Native AMX policy fixture catalog");
+        block_test_check!(bool => !consensus_pop_matches_lane_authority( &nexus, &world.view(), lane_id, &peer, 42, &exact_pop, ), "an autoscale lane must never fall back to an absent live-key record");
     }
 
     #[test]
@@ -30986,49 +23607,15 @@ mod tests {
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let dataspace_catalog = native_amx_test_catalog(paynet, cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
         let mut source_id = [0u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
-        let receipt = signed_native_amx_receipt(
-            source_id,
-            tx.hash_as_entrypoint(),
-            &routing_plan,
-            42,
-            &keypairs,
-        );
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            tx.hash_as_entrypoint(),
-            42,
-            &keypairs,
-        );
+        let receipt = block_test_expr!(value => signed_native_amx_receipt( source_id, tx.hash_as_entrypoint(), &routing_plan, 42, &keypairs, ));
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), tx.hash_as_entrypoint(), 42, &keypairs, ));
         let authority = native_amx_test_authority(world, &keypairs);
 
-        validate_native_amx_receipt_against_plan(
-            &receipt,
-            &coordinator_proposal,
-            tx.hash_as_entrypoint(),
-            &routing_plan,
-            source_id,
-            Hash::new(b"native-amx-test-chain"),
-            &dataspace_catalog,
-            &authority,
-            Some(expected_native_amx_test_context(42)),
-        )
-        .expect("signed AMX QCs should validate");
+        block_test_result!(ok => validate_native_amx_receipt_against_plan( &receipt, &coordinator_proposal, tx.hash_as_entrypoint(), &routing_plan, source_id, native_amx_test_network_id(), &dataspace_catalog, &authority, Some(expected_native_amx_test_context(42)), ); "signed AMX QCs should validate");
 
         assert_eq!(receipt.version, 2);
         assert_eq!(receipt.source_id.as_slice(), tx_hash.as_ref());
@@ -31037,23 +23624,7 @@ mod tests {
         assert_eq!(receipt.plan_digest, routing_plan.digest());
         assert_eq!(receipt.authority_context_height, 42);
         assert_eq!(receipt.lane_block_height, 7);
-        assert_eq!(
-            receipt
-                .legs
-                .iter()
-                .map(|leg| {
-                    (
-                        leg.dataspace_id,
-                        leg.prepare_qc.body.phase,
-                        leg.commit_qc.body.phase,
-                    )
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                (paynet, NativeAmxPhase::Prepare, NativeAmxPhase::Commit),
-                (cbuae, NativeAmxPhase::Prepare, NativeAmxPhase::Commit)
-            ]
-        );
+        block_test_check!(eq => receipt .legs .iter() .map(|leg| { ( leg.dataspace_id, leg.prepare_qc.body.phase, leg.commit_qc.body.phase, ) }) .collect::<Vec<_>>(), vec![ (paynet, NativeAmxPhase::Prepare, NativeAmxPhase::Commit), (cbuae, NativeAmxPhase::Prepare, NativeAmxPhase::Commit) ]);
     }
 
     #[test]
@@ -31063,85 +23634,29 @@ mod tests {
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let dataspace_catalog = native_amx_test_catalog(paynet, cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
         let entrypoint_hash = tx.hash_as_entrypoint();
         let mut source_id = [0_u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
         let receipt =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            entrypoint_hash,
-            42,
-            &keypairs,
-        );
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), entrypoint_hash, 42, &keypairs, ));
         let authority = native_amx_test_authority(world, &keypairs);
-        let stale_first_predecessor = NativeAmxStalePredecessorTestAuthority {
-            inner: &authority,
-            stale_lane_id: receipt.legs[0].lane_id,
-        };
-        let validate_current = |candidate: &NativeAmxReceipt| {
-            validate_native_amx_receipt_against_plan(
-                candidate,
-                &coordinator_proposal,
-                entrypoint_hash,
-                &routing_plan,
-                source_id,
-                Hash::new(b"native-amx-test-chain"),
-                &dataspace_catalog,
-                &stale_first_predecessor,
-                Some(expected_native_amx_test_context(42)),
-            )
-        };
-        let validate_historical = |candidate: &NativeAmxReceipt| {
-            validate_historical_native_amx_receipt_against_plan(
-                candidate,
-                &coordinator_proposal,
-                entrypoint_hash,
-                &routing_plan,
-                source_id,
-                Hash::new(b"native-amx-test-chain"),
-                None,
-                Some(expected_native_amx_test_context(42)),
-            )
-        };
+        let stale_first_predecessor = block_test_expr!(value => NativeAmxStalePredecessorTestAuthority { inner: &authority, stale_lane_id: receipt.legs[0].lane_id, });
+        let validate_current = block_test_expr!(value => |candidate: &NativeAmxReceipt| { validate_native_amx_receipt_against_plan( candidate, &coordinator_proposal, entrypoint_hash, &routing_plan, source_id, native_amx_test_network_id(), &dataspace_catalog, &stale_first_predecessor, Some(expected_native_amx_test_context(42)), ) });
+        let validate_historical = block_test_expr!(value => |candidate: &NativeAmxReceipt| { validate_historical_native_amx_receipt_against_plan( candidate, &coordinator_proposal, entrypoint_hash, &routing_plan, source_id, native_amx_test_network_id(), None, Some(expected_native_amx_test_context(42)), ) });
 
-        let current_error = validate_current(&receipt)
-            .expect_err("admission must reject the stale first participant predecessor");
-        assert!(
-            current_error.contains("does not extend the exact durable predecessor"),
-            "unexpected stale-predecessor rejection: {current_error}"
-        );
-        validate_historical(&receipt)
-            .expect("historical validation should relax only current-predecessor freshness");
+        let current_error = block_test_result!(err => validate_current(&receipt); "admission must reject the stale first participant predecessor");
+        block_test_check!(bool => current_error.contains("does not extend the exact durable predecessor"), "unexpected stale-predecessor rejection: {current_error}");
+        block_test_result!(ok => validate_historical(&receipt); "historical validation should relax only current-predecessor freshness");
 
         let mut forged_later_leg = receipt;
         forged_later_leg.legs[1].commit_qc.bls_aggregate_signature[0] ^= 0x80;
-        let current_error = validate_current(&forged_later_leg)
-            .expect_err("admission still stops at the stale first participant predecessor");
-        assert!(
-            current_error.contains("does not extend the exact durable predecessor"),
-            "unexpected admission rejection for the forged receipt: {current_error}"
-        );
-        let historical_error = validate_historical(&forged_later_leg)
-            .expect_err("historical validation must authenticate the later participant leg");
-        assert!(
-            historical_error.contains("aggregate signature invalid"),
-            "unexpected historical rejection for the forged later leg: {historical_error}"
-        );
+        let current_error = block_test_result!(err => validate_current(&forged_later_leg); "admission still stops at the stale first participant predecessor");
+        block_test_check!(bool => current_error.contains("does not extend the exact durable predecessor"), "unexpected admission rejection for the forged receipt: {current_error}");
+        let historical_error = block_test_result!(err => validate_historical(&forged_later_leg); "historical validation must authenticate the later participant leg");
+        block_test_check!(bool => historical_error.contains("aggregate signature invalid"), "unexpected historical rejection for the forged later leg: {historical_error}");
     }
 
     #[test]
@@ -31183,7 +23698,7 @@ mod tests {
                 entrypoint_hash,
                 &routing_plan,
                 source_id,
-                Hash::new(b"native-amx-test-chain"),
+                native_amx_test_network_id(),
                 Some(bindings),
                 Some(expected_native_amx_test_context(42)),
             )
@@ -31215,7 +23730,7 @@ mod tests {
                     entrypoint_hash,
                     &routing_plan,
                     source_id,
-                    Hash::new(b"native-amx-test-chain"),
+                    native_amx_test_network_id(),
                     &native_amx_test_catalog(paynet, cbuae),
                     &drifted,
                     Some(expected_native_amx_test_context(42)),
@@ -31370,69 +23885,25 @@ mod tests {
         let cbuae = DataSpaceId::new(8);
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (_, keypairs) = native_amx_test_world_with_keys();
         let entrypoint_hash = tx.hash_as_entrypoint();
         let mut source_id = [0_u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
         let receipt =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            entrypoint_hash,
-            42,
-            &keypairs,
-        );
-        let historical_authority = NativeAmxTestAuthority {
-            world: World::new(),
-            committee: receipt.legs[0].prepare_qc.validator_set().to_vec(),
-        };
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), entrypoint_hash, 42, &keypairs, ));
+        let historical_authority = block_test_expr!(value => NativeAmxTestAuthority { world: World::new(), committee: receipt.legs[0].prepare_qc.validator_set().to_vec(), });
 
-        let validate = |candidate: &NativeAmxReceipt| {
-            validate_native_amx_receipt_against_plan(
-                candidate,
-                &coordinator_proposal,
-                entrypoint_hash,
-                &routing_plan,
-                source_id,
-                Hash::new(b"native-amx-test-chain"),
-                &native_amx_test_catalog(paynet, cbuae),
-                &historical_authority,
-                Some(expected_native_amx_test_context(42)),
-            )
-        };
+        let validate = block_test_expr!(value => |candidate: &NativeAmxReceipt| { validate_native_amx_receipt_against_plan( candidate, &coordinator_proposal, entrypoint_hash, &routing_plan, source_id, native_amx_test_network_id(), &native_amx_test_catalog(paynet, cbuae), &historical_authority, Some(expected_native_amx_test_context(42)), ) });
         validate(&receipt).expect("embedded historical PoPs survive live-key retirement");
 
         let mut tampered = receipt;
         let qc = &mut tampered.legs[0].prepare_qc;
         let mut validator_set_pops = qc.validator_set_pops().to_vec();
         validator_set_pops[0][0] ^= 0x80;
-        *qc = NativeAmxAttestationQcV2::try_new(
-            qc.body,
-            qc.validator_set_hash_version,
-            qc.validator_set_hash,
-            qc.validator_set().to_vec(),
-            validator_set_pops,
-            qc.signers_bitmap.clone(),
-            qc.bls_aggregate_signature.clone(),
-        )
-        .expect("tampered fixture validator set and proofs remain aligned");
-        assert!(
-            validate(&tampered).is_err(),
-            "tampered historical PoP must fail closed"
-        );
+        *qc = block_test_result!(ok => NativeAmxAttestationQcV2::try_new( qc.body, qc.validator_set_hash_version, qc.validator_set_hash, qc.validator_set().to_vec(), validator_set_pops, qc.signers_bitmap.clone(), qc.bls_aggregate_signature.clone(), ); "tampered fixture validator set and proofs remain aligned");
+        block_test_check!(bool => validate(&tampered).is_err(), "tampered historical PoP must fail closed");
     }
 
     #[test]
@@ -31442,50 +23913,15 @@ mod tests {
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let dataspace_catalog = native_amx_test_catalog(paynet, cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
         let mut source_id = [0u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
-        let receipt = signed_native_amx_receipt_with_signer_count(
-            source_id,
-            tx.hash_as_entrypoint(),
-            &routing_plan,
-            42,
-            &keypairs,
-            3,
-        );
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            tx.hash_as_entrypoint(),
-            42,
-            &keypairs,
-        );
+        let receipt = block_test_expr!(value => signed_native_amx_receipt_with_signer_count( source_id, tx.hash_as_entrypoint(), &routing_plan, 42, &keypairs, 3, ));
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), tx.hash_as_entrypoint(), 42, &keypairs, ));
         let authority = native_amx_test_authority(world, &keypairs);
 
-        validate_native_amx_receipt_against_plan(
-            &receipt,
-            &coordinator_proposal,
-            tx.hash_as_entrypoint(),
-            &routing_plan,
-            source_id,
-            Hash::new(b"native-amx-test-chain"),
-            &dataspace_catalog,
-            &authority,
-            Some(expected_native_amx_test_context(42)),
-        )
-        .expect("3-of-4 AMX QCs should validate");
+        block_test_result!(ok => validate_native_amx_receipt_against_plan( &receipt, &coordinator_proposal, tx.hash_as_entrypoint(), &routing_plan, source_id, native_amx_test_network_id(), &dataspace_catalog, &authority, Some(expected_native_amx_test_context(42)), ); "3-of-4 AMX QCs should validate");
 
         assert_eq!(receipt.legs[0].prepare_qc.validator_set().len(), 4);
         assert_eq!(receipt.legs[0].prepare_qc.signers_bitmap, vec![0b0000_0111]);
@@ -31498,61 +23934,25 @@ mod tests {
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let dataspace_catalog = native_amx_test_catalog(paynet, cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
         let entrypoint_hash = tx.hash_as_entrypoint();
         let mut source_id = [0u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
         let receipt =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            entrypoint_hash,
-            42,
-            &keypairs,
-        );
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), entrypoint_hash, 42, &keypairs, ));
         let authority = native_amx_test_authority(world, &keypairs);
-        let validate = |receipt: &NativeAmxReceipt| {
-            validate_native_amx_receipt_against_plan(
-                receipt,
-                &coordinator_proposal,
-                entrypoint_hash,
-                &routing_plan,
-                source_id,
-                Hash::new(b"native-amx-test-chain"),
-                &dataspace_catalog,
-                &authority,
-                Some(expected_native_amx_test_context(42)),
-            )
-        };
+        let validate = block_test_expr!(value => |receipt: &NativeAmxReceipt| { validate_native_amx_receipt_against_plan( receipt, &coordinator_proposal, entrypoint_hash, &routing_plan, source_id, native_amx_test_network_id(), &dataspace_catalog, &authority, Some(expected_native_amx_test_context(42)), ) });
 
         let mut missing_leg = receipt.clone();
         missing_leg.legs.pop();
-        assert!(
-            validate(&missing_leg)
-                .expect_err("missing leg must fail")
-                .contains("missing or extra")
-        );
+        block_test_check!(bool => validate(&missing_leg) .expect_err("missing leg must fail") .contains("missing or extra"));
 
         let mut wrong_phase = receipt.clone();
         wrong_phase.legs[0].prepare_qc = wrong_phase.legs[0].commit_qc.clone();
         let error = validate(&wrong_phase).expect_err("wrong phase must fail");
-        assert!(
-            error.contains("attestation phase mismatch"),
-            "unexpected wrong-phase rejection: {error}"
-        );
+        block_test_check!(bool => error.contains("attestation phase mismatch"), "unexpected wrong-phase rejection: {error}");
 
         let mut wrong_digest = receipt.clone();
         let mut digest = [0_u8; iroha_crypto::Hash::LENGTH];
@@ -31562,35 +23962,18 @@ mod tests {
         wrong_digest.legs[0].prepare_qc.body.plan_digest = wrong_plan_digest;
         wrong_digest.legs[0].commit_qc.body.plan_digest = wrong_plan_digest;
         let error = validate(&wrong_digest).expect_err("wrong digest must fail");
-        assert!(
-            error.contains("plan digest mismatch"),
-            "unexpected wrong-digest rejection: {error}"
-        );
+        block_test_check!(bool => error.contains("plan digest mismatch"), "unexpected wrong-digest rejection: {error}");
 
         let mut excessive_participants = receipt.clone();
         excessive_participants.legs =
             vec![receipt.legs[0].clone(); crate::native_amx::MAX_NATIVE_AMX_PLAN_LEGS];
-        assert!(
-            validate(&excessive_participants)
-                .expect_err("coordinator-inclusive leg cap must reject 256 participants")
-                .contains("participant-leg cap")
-        );
+        block_test_check!(bool => validate(&excessive_participants) .expect_err("coordinator-inclusive leg cap must reject 256 participants") .contains("participant-leg cap"));
 
         let mut bad_bitmap = receipt;
         bad_bitmap.legs[0].prepare_qc.signers_bitmap.push(0);
-        assert!(
-            validate(&bad_bitmap)
-                .expect_err("bad signer bitmap must fail")
-                .contains("signer bitmap length mismatch")
-        );
+        block_test_check!(bool => validate(&bad_bitmap) .expect_err("bad signer bitmap must fail") .contains("signer bitmap length mismatch"));
 
-        let assert_context_replay_rejected = |replayed: NativeAmxReceipt, label: &str| {
-            let error = validate(&replayed).expect_err(label);
-            assert!(
-                error.contains("attestation context mismatch"),
-                "unexpected {label} rejection: {error}"
-            );
-        };
+        let assert_context_replay_rejected = block_test_expr!(value => |replayed: NativeAmxReceipt, label: &str| { let error = validate(&replayed).expect_err(label); block_test_check!(bool => error.contains("attestation context mismatch"), "unexpected {label} rejection: {error}"); });
 
         let mut foreign_context =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
@@ -31639,9 +24022,7 @@ mod tests {
         stale_leg.participant_proposal.proposal_hash =
             stale_leg.participant_proposal.computed_proposal_hash();
         stale_leg.participant_settlement.lane_incarnation = stale_incarnation;
-        stale_leg.participant_settlement_hash =
-            iroha_data_model::nexus::compute_settlement_hash(&stale_leg.participant_settlement)
-                .expect("stale participant settlement hashes");
+        stale_leg.participant_settlement_hash = block_test_result!(ok => iroha_data_model::nexus::compute_settlement_hash(&stale_leg.participant_settlement); "stale participant settlement hashes");
         for body in [
             &mut stale_leg.prepare_qc.body,
             &mut stale_leg.commit_qc.body,
@@ -31651,12 +24032,8 @@ mod tests {
             body.participant_settlement_commitment =
                 Hash::from(stale_leg.participant_settlement_hash);
         }
-        let error = validate(&stale_participant_incarnation)
-            .expect_err("retired participant incarnation must fail");
-        assert!(
-            error.contains("unexpected participant lane 2 dataspace 8"),
-            "unexpected participant-incarnation rejection: {error}"
-        );
+        let error = block_test_result!(err => validate(&stale_participant_incarnation); "retired participant incarnation must fail");
+        block_test_check!(bool => error.contains("unexpected participant lane 2 dataspace 8"), "unexpected participant-incarnation rejection: {error}");
 
         let mut foreign_committee =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
@@ -31671,33 +24048,16 @@ mod tests {
                 body.participant_validator_set_hash = validator_set_hash;
                 body.participant_validator_count =
                     u32::try_from(validator_set.len()).expect("fixture validator count");
-                body.participant_min_quorum = u32::try_from(
-                    crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len())
-                        .max(1),
-                )
-                .expect("fixture participant quorum");
-                *qc = NativeAmxAttestationQcV2::try_new(
-                    body,
-                    qc.validator_set_hash_version,
-                    validator_set_hash,
-                    validator_set,
-                    validator_set_pops,
-                    qc.signers_bitmap.clone(),
-                    qc.bls_aggregate_signature.clone(),
-                )
-                .expect("foreign committee fixture validator set and proofs remain aligned");
+                body.participant_min_quorum = block_test_result!(ok => u32::try_from( crate::sumeragi::network_topology::commit_quorum_from_len(validator_set.len()) .max(1), ); "fixture participant quorum");
+                *qc = block_test_result!(ok => NativeAmxAttestationQcV2::try_new( body, qc.validator_set_hash_version, validator_set_hash, validator_set, validator_set_pops, qc.signers_bitmap.clone(), qc.bls_aggregate_signature.clone(), ); "foreign committee fixture validator set and proofs remain aligned");
             }
         }
         let error = validate(&foreign_committee).expect_err("foreign committee must fail");
-        assert!(
-            error.contains("not the authoritative height committee"),
-            "unexpected committee rejection: {error}"
-        );
+        block_test_check!(bool => error.contains("not the authoritative height committee"), "unexpected committee rejection: {error}");
 
         let old_origin_receipt =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
-        validate(&old_origin_receipt)
-            .expect("the receipt must validate against the immutable block-origin view");
+        block_test_result!(ok => validate(&old_origin_receipt); "the receipt must validate against the immutable block-origin view");
         // This helper deliberately receives only the immutable body-origin
         // round. Later proposal-view admission is exercised separately by the
         // body-store locked-reproposal tests; it must not be threaded into this
@@ -31711,63 +24071,24 @@ mod tests {
         let (tx, tx_hash) =
             signed_domain_registration_tx(&[("merchant", "paynet"), ("treasury", "cbuae")]);
         let dataspace_catalog = native_amx_test_catalog(paynet, cbuae);
-        let routing_plan = crate::queue::RoutingPlan::native_amx(
-            crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-            vec![
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(1), paynet),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-                crate::queue::RouteLeg::new(
-                    crate::queue::RoutingDecision::new(LaneId::new(2), cbuae),
-                    crate::queue::RouteLegRole::Participant,
-                ),
-            ],
-        );
+        let routing_plan = block_test_expr!(value => crate::queue::RoutingPlan::native_amx( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), vec![ crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(1), paynet), crate::queue::RouteLegRole::Participant, ), crate::queue::RouteLeg::new( crate::queue::RoutingDecision::new(LaneId::new(2), cbuae), crate::queue::RouteLegRole::Participant, ), ], ));
         let (world, keypairs) = native_amx_test_world_with_keys();
         let entrypoint_hash = tx.hash_as_entrypoint();
         let mut source_id = [0u8; iroha_crypto::Hash::LENGTH];
         source_id.copy_from_slice(tx_hash.as_ref());
         let receipt =
             signed_native_amx_receipt(source_id, entrypoint_hash, &routing_plan, 42, &keypairs);
-        let coordinator_proposal = native_amx_test_coordinator_proposal(
-            routing_plan.coordinator_route(),
-            entrypoint_hash,
-            42,
-            &keypairs,
-        );
+        let coordinator_proposal = block_test_expr!(value => native_amx_test_coordinator_proposal( routing_plan.coordinator_route(), entrypoint_hash, 42, &keypairs, ));
         let authority = native_amx_test_authority(world, &keypairs);
-        let validate = |receipt: &NativeAmxReceipt| {
-            validate_native_amx_receipt_against_plan(
-                receipt,
-                &coordinator_proposal,
-                entrypoint_hash,
-                &routing_plan,
-                source_id,
-                Hash::new(b"native-amx-test-chain"),
-                &dataspace_catalog,
-                &authority,
-                Some(expected_native_amx_test_context(42)),
-            )
-        };
+        let validate = block_test_expr!(value => |receipt: &NativeAmxReceipt| { validate_native_amx_receipt_against_plan( receipt, &coordinator_proposal, entrypoint_hash, &routing_plan, source_id, native_amx_test_network_id(), &dataspace_catalog, &authority, Some(expected_native_amx_test_context(42)), ) });
 
         let mut duplicate_participant = receipt.clone();
         duplicate_participant.legs[1] = duplicate_participant.legs[0].clone();
-        assert!(
-            validate(&duplicate_participant)
-                .expect_err("duplicate participant leg must fail")
-                .contains("duplicates participant"),
-            "duplicate native AMX participant legs must fail before QC material can be reused"
-        );
+        block_test_check!(bool => validate(&duplicate_participant) .expect_err("duplicate participant leg must fail") .contains("duplicates participant"), "duplicate native AMX participant legs must fail before QC material can be reused");
 
         let mut reordered_participants = receipt.clone();
         reordered_participants.legs.swap(0, 1);
-        assert!(
-            validate(&reordered_participants)
-                .expect_err("reordered participant legs must fail")
-                .contains("reordered"),
-            "native AMX participant legs must retain canonical routing-plan order"
-        );
+        block_test_check!(bool => validate(&reordered_participants) .expect_err("reordered participant legs must fail") .contains("reordered"), "native AMX participant legs must retain canonical routing-plan order");
 
         let mut unexpected_participant = receipt;
         let unexpected_leg = &mut unexpected_participant.legs[1];
@@ -31786,11 +24107,7 @@ mod tests {
             unexpected_leg.participant_proposal.computed_proposal_hash();
         unexpected_leg.participant_settlement.lane_id = unexpected_leg.lane_id;
         unexpected_leg.participant_settlement.dataspace_id = unexpected_leg.dataspace_id;
-        unexpected_leg.participant_settlement_hash =
-            iroha_data_model::nexus::compute_settlement_hash(
-                &unexpected_leg.participant_settlement,
-            )
-            .expect("unexpected participant settlement hashes");
+        unexpected_leg.participant_settlement_hash = block_test_result!(ok => iroha_data_model::nexus::compute_settlement_hash( &unexpected_leg.participant_settlement, ); "unexpected participant settlement hashes");
         for body in [
             &mut unexpected_leg.prepare_qc.body,
             &mut unexpected_leg.commit_qc.body,
@@ -31801,12 +24118,7 @@ mod tests {
             body.participant_settlement_commitment =
                 Hash::from(unexpected_leg.participant_settlement_hash);
         }
-        assert!(
-            validate(&unexpected_participant)
-                .expect_err("unexpected participant leg must fail")
-                .contains("unexpected participant lane 99 dataspace 99"),
-            "native AMX receipts must not add participant legs outside the canonical routing plan"
-        );
+        block_test_check!(bool => validate(&unexpected_participant) .expect_err("unexpected participant leg must fail") .contains("unexpected participant lane 99 dataspace 99"), "native AMX receipts must not add participant legs outside the canonical routing plan");
     }
 
     include!("block/native_amx_and_dag_tests.rs");
@@ -31828,14 +24140,7 @@ mod tests {
         world.parameters = mv::cell::Cell::new(params);
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
-        let state = State::try_new_with_chain_and_network_id_with_default_telemetry(
-            world,
-            kura,
-            query_handle,
-            chain_id.clone(),
-            deterministic_test_network_id(0x0B),
-        )
-        .expect("test state must accept its explicit network id");
+        let state = block_test_result!(ok => State::try_new_with_chain_and_network_id_with_default_telemetry( world, kura, query_handle, chain_id.clone(), deterministic_test_network_id(0x0B), ); "test state must accept its explicit network id");
         install_test_lane_manifests(&state);
         state
     }
@@ -31847,27 +24152,10 @@ mod tests {
         key: Name,
         filter: PipelineEventFilterBox,
     ) {
-        let action = crate::smartcontracts::triggers::specialized::SpecializedAction::new(
-            vec![InstructionBox::from(SetKeyValue::account(
-                authority.clone(),
-                key,
-                Json::new("ok"),
-            ))],
-            Repeats::Exactly(1),
-            authority.clone(),
-            filter,
-        )
-        .expect("test pipeline-trigger action satisfies its authority invariant");
+        let action = block_test_result!(ok => crate::smartcontracts::triggers::specialized::SpecializedAction::new( vec![InstructionBox::from(SetKeyValue::account( authority.clone(), key, Json::new("ok"), ))], Repeats::Exactly(1), authority.clone(), filter, ); "test pipeline-trigger action satisfies its authority invariant");
         let mut trigger_block = world.triggers.block();
         let mut trigger_transaction = trigger_block.transaction();
-        trigger_transaction
-            .add_pipeline_trigger(
-                crate::smartcontracts::triggers::specialized::SpecializedTrigger::new(
-                    trigger_id.parse().expect("trigger id"),
-                    action,
-                ),
-            )
-            .expect("add pipeline trigger");
+        block_test_result!(ok => trigger_transaction .add_pipeline_trigger( crate::smartcontracts::triggers::specialized::SpecializedTrigger::new( trigger_id.parse().expect("trigger id"), action, ), ); "add pipeline trigger");
         trigger_transaction.apply();
         trigger_block.commit();
     }
@@ -31875,18 +24163,12 @@ mod tests {
     fn previous_block_at_height(height: u64) -> SignedBlock {
         let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
         let (_leader_public, leader_private) = leader.into_parts();
-        let latest_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-            header.set_height(NonZeroU64::new(height).expect("non-zero height"));
-        });
+        let latest_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(NonZeroU64::new(height).expect("non-zero height")); }));
         latest_valid.into()
     }
 
     fn validation_error_message(block: &SignedBlock) -> String {
-        block
-            .errors()
-            .next()
-            .map(|(_, err)| format!("{err:?}"))
-            .expect("block must contain a transaction error")
+        block_test_result!(ok => block .errors() .next() .map(|(_, err)| format!("{err:?}")); "block must contain a transaction error")
     }
 
     fn sealed_set_key_entrypoints(
@@ -31897,34 +24179,12 @@ mod tests {
         reveal_deadline_height: u64,
         metadata_key: Name,
     ) -> (TransactionEntrypoint, TransactionEntrypoint) {
-        let mut builder = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
+        let mut builder = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
         builder.set_creation_time(Duration::ZERO);
-        let signed = builder
-            .with_instructions([SetKeyValue::account(
-                authority.clone(),
-                metadata_key,
-                Json::new("revealed"),
-            )])
-            .sign(keypair.private_key());
+        let signed = block_test_expr!(value => builder .with_instructions([SetKeyValue::account( authority.clone(), metadata_key, Json::new("revealed"), )]) .sign(keypair.private_key()));
         let salt = [0x5A; 32];
-        let commitment = compute_sealed_transaction_commitment(
-            &network_id,
-            &signed,
-            salt,
-            reveal_deadline_height,
-        );
-        let payload = SealedTransactionCommitmentPayload::new(
-            network_id,
-            authority.clone(),
-            commitment,
-            reveal_after_height,
-            reveal_deadline_height,
-            None,
-        );
+        let commitment = block_test_expr!(value => compute_sealed_transaction_commitment( &network_id, &signed, salt, reveal_deadline_height, ));
+        let payload = block_test_expr!(value => SealedTransactionCommitmentPayload::new( network_id, authority.clone(), commitment, reveal_after_height, reveal_deadline_height, None, ));
         let signed_commitment =
             SignedSealedTransactionCommitment::sign(payload, keypair.private_key());
         let reveal = SealedTransactionReveal::new(commitment, signed, salt);
@@ -31940,130 +24200,53 @@ mod tests {
         let chain_id = ChainId::from("external-only-borrowed-validation");
         let (authority, keypair) = gen_account_in("wonderland");
         let state = state_with_transaction_policy(&chain_id, &authority, false, false);
-        let signed = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "external-only".to_owned())])
-        .sign(keypair.private_key());
+        let signed = block_test_expr!(value => TransactionBuilder::new( state.network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "external-only".to_owned())]) .sign(keypair.private_key()));
         let entrypoint_hash = TransactionEntrypoint::External(signed.clone()).hash();
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(signed));
-        let block = BlockBuilder::new(vec![accepted])
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
 
-        let valid_block = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         let results: Vec<_> = valid_block.as_ref().entrypoint_results().collect();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.hash(), entrypoint_hash);
-        assert!(
-            results[0].2.0.is_ok(),
-            "external-only transaction must execute successfully: {:?}",
-            results[0].2
-        );
+        block_test_check!(bool => results[0].2.0.is_ok(), "external-only transaction must execute successfully: {:?}", results[0].2);
     }
 
     #[test]
     fn block_validation_external_vm_entrypoints_use_overlay_scheduler() {
         let network_id = deterministic_test_network_id(0x0C);
         let (authority, keypair) = gen_account_in("wonderland");
-        let make_block = |tx: SignedTransaction| {
-            BlockBuilder::new(vec![AcceptedTransaction::new_unchecked(Cow::Owned(tx))])
-                .chain(0, None)
-                .sign(keypair.private_key())
-                .unpack(|_| {})
-                .into()
-        };
+        let make_block = block_test_expr!(value => |tx: SignedTransaction| { BlockBuilder::new(vec![AcceptedTransaction::new_unchecked(Cow::Owned(tx))]) .chain(0, None) .sign(keypair.private_key()) .unpack(|_| {}) .into() });
 
-        let instructions_tx = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "plain".to_owned())])
-        .sign(keypair.private_key());
+        let instructions_tx = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "plain".to_owned())]) .sign(keypair.private_key()));
         let instructions_block: SignedBlock = make_block(instructions_tx);
-        assert!(
-            ValidBlock::sequential_entrypoints_for_live_execution(&instructions_block).is_none(),
-            "plain instruction batches should remain eligible for overlay scheduling"
-        );
+        block_test_check!(bool => ValidBlock::sequential_entrypoints_for_live_execution(&instructions_block).is_none(), "plain instruction batches should remain eligible for overlay scheduling");
 
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &network_id,
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-        let contract_tx = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::ContractCall(
-            iroha_data_model::transaction::executable::ContractInvocation {
-                contract_address,
-                expected_code_hash: Hash::new(b"overlay-routing-contract-code"),
-                entrypoint: "increment".to_owned(),
-                arguments: None,
-            },
-        ))
-        .sign(keypair.private_key());
+        let contract_address = block_test_result!(ok => iroha_data_model::smart_contract::ContractAddress::derive( &network_id, &authority, 0, DataSpaceId::UNIVERSAL, ); "contract address");
+        let contract_tx = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_executable(Executable::ContractCall( iroha_data_model::transaction::executable::ContractInvocation { contract_address, expected_code_hash: Hash::new(b"overlay-routing-contract-code"), entrypoint: "increment".to_owned(), arguments: None, }, )) .sign(keypair.private_key()));
         let contract_block: SignedBlock = make_block(contract_tx);
-        assert!(
-            ValidBlock::sequential_entrypoints_for_live_execution(&contract_block).is_none(),
-            "contract calls use the overlay scheduler; durable reads are validated before merge"
-        );
+        block_test_check!(bool => ValidBlock::sequential_entrypoints_for_live_execution(&contract_block).is_none(), "contract calls use the overlay scheduler; durable reads are validated before merge");
 
-        let ivm_tx = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(vec![0x01])))
-        .sign(keypair.private_key());
+        let ivm_tx = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_executable(Executable::Ivm(IvmBytecode::from_compiled(vec![0x01]))) .sign(keypair.private_key()));
         let ivm_block: SignedBlock = make_block(ivm_tx);
-        assert!(
-            ValidBlock::sequential_entrypoints_for_live_execution(&ivm_block).is_none(),
-            "raw IVM calls use the same durable-read validation as deployed contracts"
-        );
+        block_test_check!(bool => ValidBlock::sequential_entrypoints_for_live_execution(&ivm_block).is_none(), "raw IVM calls use the same durable-read validation as deployed contracts");
 
-        let proved_tx = TransactionBuilder::new(
-            network_id,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::IvmProved(IvmProved {
-            bytecode: IvmBytecode::from_compiled(vec![0x01, 0x02, 0x03]),
-            overlay: Vec::<InstructionBox>::new().into(),
-            events_commitment: Hash::new(b"events"),
-            gas_policy_commitment: Hash::new(b"gas"),
-        }))
-        .sign(keypair.private_key());
+        let proved_tx = block_test_expr!(value => TransactionBuilder::new( network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_executable(Executable::IvmProved(IvmProved { bytecode: IvmBytecode::from_compiled(vec![0x01, 0x02, 0x03]), overlay: Vec::<InstructionBox>::new().into(), events_commitment: Hash::new(b"events"), gas_policy_commitment: Hash::new(b"gas"), })) .sign(keypair.private_key()));
         let proved_block: SignedBlock = make_block(proved_tx);
-        assert!(
-            ValidBlock::sequential_entrypoints_for_live_execution(&proved_block).is_none(),
-            "proved overlays are transaction-supplied and should keep their existing path"
-        );
+        block_test_check!(bool => ValidBlock::sequential_entrypoints_for_live_execution(&proved_block).is_none(), "proved overlays are transaction-supplied and should keep their existing path");
     }
 
     #[test]
     fn block_overlay_rejects_protected_contract_call_without_persisting_state() {
         let chain_id = ChainId::from("protected-contract-overlay");
         let (authority, keypair) = gen_account_in("wonderland");
-        let domain =
-            Domain::new(DomainId::try_new("wonderland", "universal").expect("valid domain"))
-                .build(&authority);
+        let domain = block_test_expr!(value => Domain::new(DomainId::try_new("wonderland", "universal").expect("valid domain")) .build(&authority));
         let account = Account::new(authority.clone()).build(&authority);
         let mut world = World::with([domain], [account], []);
 
-        let source = r#"
+        let source = block_test_expr!(value => r#"
 seiyaku GuardedOverlay {
   state StateMap<int, int> Values;
 
@@ -32071,24 +24254,11 @@ seiyaku GuardedOverlay {
     Values[0] = value;
   }
 }
-"#;
-        let (program, manifest) = ivm::KotodamaCompiler::new()
-            .compile_source_with_manifest(source)
-            .expect("compile protected overlay contract");
-        let interface = ivm::ProgramMetadata::parse(&program)
-            .expect("parse protected contract")
-            .contract_interface
-            .expect("compiled contract interface");
+"#);
+        let (program, manifest) = block_test_result!(ok => ivm::KotodamaCompiler::new() .compile_source_with_manifest(source); "compile protected overlay contract");
+        let interface = block_test_result!(ok => ivm::ProgramMetadata::parse(&program) .expect("parse protected contract") .contract_interface; "compiled contract interface");
         let code_hash = ivm::contract_code_hash(&program);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &authority,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let contract_address = block_test_result!(ok => iroha_data_model::smart_contract::ContractAddress::derive( &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" .parse() .expect("canonical test network id"), &authority, 0, DataSpaceId::UNIVERSAL, ); "derive contract address");
         world.contract_code.insert(code_hash, program);
         world
             .contract_manifests
@@ -32097,82 +24267,22 @@ seiyaku GuardedOverlay {
             .contract_instances
             .insert(contract_address.clone(), code_hash);
 
-        let state = State::new_with_chain_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            chain_id.clone(),
-        );
+        let state = block_test_expr!(value => State::new_with_chain_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), chain_id.clone(), ));
         install_test_lane_manifests(&state);
         let payload = Json::new(norito::json!({ "value": "9" }));
-        let schema = interface
-            .entrypoints
-            .iter()
-            .find(|descriptor| descriptor.name == "write")
-            .and_then(|descriptor| descriptor.argument_schema.as_ref());
-        let arguments = crate::executor::encode_contract_argument_record(schema, Some(&payload))
-            .expect("encode guarded arguments")
-            .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new)
-            .transpose()
-            .expect("bounded guarded arguments");
-        let transaction = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(
-                Vec::new(),
-                core::num::NonZeroU64::new(100_000),
-            ),
-        )
-        .with_executable(Executable::ContractCall(
-            iroha_data_model::transaction::executable::ContractInvocation {
-                contract_address,
-                expected_code_hash: code_hash,
-                entrypoint: "write".to_owned(),
-                arguments,
-            },
-        ))
-        .sign(keypair.private_key());
-        let block = BlockBuilder::new(vec![AcceptedTransaction::new_unchecked(Cow::Owned(
-            transaction,
-        ))])
-        .chain(0, state.view().latest_block().as_deref())
-        .sign(keypair.private_key())
-        .unpack(|_| {});
+        let schema = block_test_expr!(value => interface .entrypoints .iter() .find(|descriptor| descriptor.name == "write") .and_then(|descriptor| descriptor.argument_schema.as_ref()));
+        let arguments = block_test_result!(ok => crate::executor::encode_contract_argument_record(schema, Some(&payload)) .expect("encode guarded arguments") .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new) .transpose(); "bounded guarded arguments");
+        let transaction = block_test_expr!(value => TransactionBuilder::new( state.network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority( Vec::new(), core::num::NonZeroU64::new(100_000), ), ) .with_executable(Executable::ContractCall( iroha_data_model::transaction::executable::ContractInvocation { contract_address, expected_code_hash: code_hash, entrypoint: "write".to_owned(), arguments, }, )) .sign(keypair.private_key()));
+        let block = block_test_expr!(value => BlockBuilder::new(vec![AcceptedTransaction::new_unchecked(Cow::Owned( transaction, ))]) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
-        let initial_smart_contract_state = state_block
-            .world
-            .smart_contract_state
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let valid = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        let results = valid
-            .as_ref()
-            .entrypoint_results()
-            .map(|(_, _, result)| result.0.clone())
-            .collect::<Vec<_>>();
+        let initial_smart_contract_state = block_test_expr!(value => state_block .world .smart_contract_state .iter() .map(|(key, value)| (key.clone(), value.clone())) .collect::<BTreeMap<_, _>>());
+        let valid = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        let results = block_test_expr!(value => valid .as_ref() .entrypoint_results() .map(|(_, _, result)| result.0.clone()) .collect::<Vec<_>>());
 
         assert_eq!(results.len(), 1);
-        assert!(
-            results[0].as_ref().is_err_and(|error| matches!(
-                error,
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message))
-                    if message.contains("CanWriteGuardedOverlay")
-            )),
-            "protected overlay call must be rejected with its stable permission name: {results:?}"
-        );
-        let final_smart_contract_state = state_block
-            .world
-            .smart_contract_state
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(
-            final_smart_contract_state, initial_smart_contract_state,
-            "a denied overlay must not persist any contract state"
-        );
+        block_test_check!(bool => results[0].as_ref().is_err_and(|error| matches!( error, TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) if message.contains("CanWriteGuardedOverlay") )), "protected overlay call must be rejected with its stable permission name: {results:?}");
+        let final_smart_contract_state = block_test_expr!(value => state_block .world .smart_contract_state .iter() .map(|(key, value)| (key.clone(), value.clone())) .collect::<BTreeMap<_, _>>());
+        block_test_check!(eq => final_smart_contract_state, initial_smart_contract_state, "a denied overlay must not persist any contract state");
     }
 
     #[test]
@@ -32188,18 +24298,13 @@ seiyaku GuardedOverlay {
 
         for authority in [&alice, &bob] {
             let mut permissions = iroha_data_model::permission::Permissions::new();
-            assert!(
-                permissions.insert(iroha_data_model::permission::Permission::new(
-                    "CanEnactGovernance".to_owned(),
-                    Json::new(()),
-                ))
-            );
+            block_test_check!(bool => permissions.insert(iroha_data_model::permission::Permission::new( "CanEnactGovernance".to_owned(), Json::new(()), )));
             world
                 .account_permissions_mut_for_testing()
                 .insert(authority.clone(), permissions);
         }
 
-        let source = r#"
+        let source = block_test_expr!(value => r#"
 seiyaku DynamicAccessCounter {
   state StateMap<int, int> Counters;
 
@@ -32217,24 +24322,11 @@ seiyaku DynamicAccessCounter {
     bump_hidden(key: key, delta: delta);
   }
 }
-"#;
-        let (program, manifest) = ivm::KotodamaCompiler::new()
-            .compile_source_with_manifest(source)
-            .expect("compile dynamic StateMap counter");
-        let contract_interface = ivm::ProgramMetadata::parse(&program)
-            .expect("parse compiled contract")
-            .contract_interface
-            .expect("compiled contract interface");
+"#);
+        let (program, manifest) = block_test_result!(ok => ivm::KotodamaCompiler::new() .compile_source_with_manifest(source); "compile dynamic StateMap counter");
+        let contract_interface = block_test_result!(ok => ivm::ProgramMetadata::parse(&program) .expect("parse compiled contract") .contract_interface; "compiled contract interface");
         let code_hash = ivm::contract_code_hash(&program);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &alice,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let contract_address = block_test_result!(ok => iroha_data_model::smart_contract::ContractAddress::derive( &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" .parse() .expect("canonical test network id"), &alice, 0, DataSpaceId::UNIVERSAL, ); "derive contract address");
         world.contract_code.insert(code_hash, program);
         world
             .contract_manifests
@@ -32254,83 +24346,24 @@ seiyaku DynamicAccessCounter {
         pipeline.workers = 2;
         state.set_pipeline(pipeline);
 
-        let make_call = |authority: AccountId, keypair: &KeyPair, entrypoint: &str, delta: i64| {
-            let payload = Json::new(norito::json!({
-                "key": "7",
-                "delta": (delta.to_string()),
-            }));
-            let schema = contract_interface
-                .entrypoints
-                .iter()
-                .find(|descriptor| descriptor.name == entrypoint)
-                .and_then(|descriptor| descriptor.argument_schema.as_ref());
-            let arguments =
-                crate::executor::encode_contract_argument_record(schema, Some(&payload))
-                    .expect("encode contract arguments")
-                    .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new)
-                    .transpose()
-                    .expect("bounded contract arguments");
-            TransactionBuilder::new(
-                state.network_id,
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    core::num::NonZeroU64::new(1_000_000),
-                ),
-            )
-            .with_executable(Executable::ContractCall(
-                iroha_data_model::transaction::executable::ContractInvocation {
-                    contract_address: contract_address.clone(),
-                    expected_code_hash: code_hash,
-                    entrypoint: entrypoint.to_owned(),
-                    arguments,
-                },
-            ))
-            .sign(keypair.private_key())
-        };
+        let make_call = block_test_expr!(value => |authority: AccountId, keypair: &KeyPair, entrypoint: &str, delta: i64| { let payload = Json::new(norito::json!({ "key": "7", "delta": (delta.to_string()), })); let schema = contract_interface .entrypoints .iter() .find(|descriptor| descriptor.name == entrypoint) .and_then(|descriptor| descriptor.argument_schema.as_ref()); let arguments = block_test_result!(ok => crate::executor::encode_contract_argument_record(schema, Some(&payload)) .expect("encode contract arguments") .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new) .transpose(); "bounded contract arguments"); TransactionBuilder::new( state.network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority( Vec::new(), core::num::NonZeroU64::new(1_000_000), ), ) .with_executable(Executable::ContractCall( iroha_data_model::transaction::executable::ContractInvocation { contract_address: contract_address.clone(), expected_code_hash: code_hash, entrypoint: entrypoint.to_owned(), arguments, }, )) .sign(keypair.private_key()) });
         let direct = make_call(alice.clone(), &alice_keypair, "bump_direct", 3);
         let helper = make_call(bob, &bob_keypair, "bump_via_helper", 5);
-        let accepted = [direct, helper]
-            .into_iter()
-            .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx)))
-            .collect();
-        let block = BlockBuilder::new(accepted)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(alice_keypair.private_key())
-            .unpack(|_| {});
+        let accepted = block_test_expr!(value => [direct, helper] .into_iter() .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx))) .collect());
+        let block = block_test_expr!(value => BlockBuilder::new(accepted) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
-        let valid = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        let results = valid
-            .as_ref()
-            .entrypoint_results()
-            .map(|(_, _, result)| result.0.clone())
-            .collect::<Vec<_>>();
-        assert!(
-            results.iter().all(Result::is_ok),
-            "both co-batched contract calls must succeed: {results:?}"
-        );
+        let valid = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        let results = block_test_expr!(value => valid .as_ref() .entrypoint_results() .map(|(_, _, result)| result.0.clone()) .collect::<Vec<_>>());
+        block_test_check!(bool => results.iter().all(Result::is_ok), "both co-batched contract calls must succeed: {results:?}");
 
-        let encoded_key =
-            ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(7))
-                .expect("encode canonical StateMap int key");
+        let encoded_key = block_test_result!(ok => ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(7)); "encode canonical StateMap int key");
         let logical_path = format!("Counters/{}", hex::encode(encoded_key));
         let scope_id = contract_address.to_string();
         let scope_digest = hex::encode(Hash::new(scope_id.as_bytes()).as_ref());
-        let scoped_path: StatePath = format!("sc/{scope_digest}/{logical_path}")
-            .parse()
-            .expect("valid scoped StateMap path");
-        let stored = state_block
-            .world
-            .smart_contract_state
-            .get(&scoped_path)
-            .expect("counter state must be persisted");
+        let scoped_path: StatePath = block_test_result!(ok => format!("sc/{scope_digest}/{logical_path}") .parse(); "valid scoped StateMap path");
+        let stored = block_test_result!(ok => state_block .world .smart_contract_state .get(&scoped_path); "counter state must be persisted");
         let counter = decode_stored_state_int(stored);
-        assert_eq!(
-            counter, 8,
-            "the second overlay must be recomputed from the first call's committed value"
-        );
+        block_test_check!(eq => counter, 8, "the second overlay must be recomputed from the first call's committed value");
     }
 
     #[test]
@@ -32342,27 +24375,17 @@ seiyaku DynamicAccessCounter {
         let (dave, dave_keypair) = gen_account_in("wonderland");
         let domain_id = DomainId::try_new("wonderland", "universal").expect("valid domain");
         let domain = Domain::new(domain_id).build(&alice);
-        let accounts = [
-            Account::new(alice.clone()).build(&alice),
-            Account::new(bob.clone()).build(&alice),
-            Account::new(charlie.clone()).build(&alice),
-            Account::new(dave.clone()).build(&alice),
-        ];
+        let accounts = block_test_expr!(value => [ Account::new(alice.clone()).build(&alice), Account::new(bob.clone()).build(&alice), Account::new(charlie.clone()).build(&alice), Account::new(dave.clone()).build(&alice), ]);
         let mut world = World::with([domain], accounts, []);
         for authority in [&alice, &bob, &charlie, &dave] {
             let mut permissions = iroha_data_model::permission::Permissions::new();
-            assert!(
-                permissions.insert(iroha_data_model::permission::Permission::new(
-                    "CanEnactGovernance".to_owned(),
-                    Json::new(()),
-                ))
-            );
+            block_test_check!(bool => permissions.insert(iroha_data_model::permission::Permission::new( "CanEnactGovernance".to_owned(), Json::new(()), )));
             world
                 .account_permissions_mut_for_testing()
                 .insert(authority.clone(), permissions);
         }
 
-        let source = r#"
+        let source = block_test_expr!(value => r#"
 seiyaku DynamicTarget {
   error enum DynamicTargetError {
     SelectorClosed = 1,
@@ -32389,24 +24412,11 @@ seiyaku DynamicTarget {
     Counters[3] = value;
   }
 }
-"#;
-        let (program, manifest) = ivm::KotodamaCompiler::new()
-            .compile_source_with_manifest(source)
-            .expect("compile dynamic-target contract");
-        let contract_interface = ivm::ProgramMetadata::parse(&program)
-            .expect("parse compiled contract")
-            .contract_interface
-            .expect("compiled contract interface");
+"#);
+        let (program, manifest) = block_test_result!(ok => ivm::KotodamaCompiler::new() .compile_source_with_manifest(source); "compile dynamic-target contract");
+        let contract_interface = block_test_result!(ok => ivm::ProgramMetadata::parse(&program) .expect("parse compiled contract") .contract_interface; "compiled contract interface");
         let code_hash = ivm::contract_code_hash(&program);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &alice,
-            0,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let contract_address = block_test_result!(ok => iroha_data_model::smart_contract::ContractAddress::derive( &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" .parse() .expect("canonical test network id"), &alice, 0, DataSpaceId::UNIVERSAL, ); "derive contract address");
         world.contract_code.insert(code_hash, program);
         world
             .contract_manifests
@@ -32426,153 +24436,29 @@ seiyaku DynamicTarget {
         pipeline.workers = 4;
         state.set_pipeline(pipeline);
 
-        let make_call = |authority: AccountId,
-                         keypair: &KeyPair,
-                         entrypoint: &str,
-                         payload: Json,
-                         fixture_nonce: u64| {
-            let mut metadata = Metadata::default();
-            metadata.insert(
-                "dynamic_target_fixture_nonce"
-                    .parse()
-                    .expect("fixture nonce name"),
-                Json::new(fixture_nonce),
-            );
-            let schema = contract_interface
-                .entrypoints
-                .iter()
-                .find(|descriptor| descriptor.name == entrypoint)
-                .and_then(|descriptor| descriptor.argument_schema.as_ref());
-            let arguments =
-                crate::executor::encode_contract_argument_record(schema, Some(&payload))
-                    .expect("encode contract arguments")
-                    .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new)
-                    .transpose()
-                    .expect("bounded contract arguments");
-            TransactionBuilder::new(
-                state.network_id,
-                authority,
-                iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    core::num::NonZeroU64::new(1_000_000),
-                ),
-            )
-            .with_metadata(metadata)
-            .with_executable(Executable::ContractCall(
-                iroha_data_model::transaction::executable::ContractInvocation {
-                    contract_address: contract_address.clone(),
-                    expected_code_hash: code_hash,
-                    entrypoint: entrypoint.to_owned(),
-                    arguments,
-                },
-            ))
-            .sign(keypair.private_key())
-        };
-        let choose = (0_u64..)
-            .find_map(|nonce| {
-                let tx = make_call(
-                    alice.clone(),
-                    &alice_keypair,
-                    "choose",
-                    Json::new(norito::json!({ "key": "2" })),
-                    nonce,
-                );
-                (tx.hash_as_entrypoint().as_ref()[0] < 0x10).then_some(tx)
-            })
-            .expect("find selector update in the first canonical hash band");
-        let selected = (0_u64..)
-            .find_map(|nonce| {
-                let tx = make_call(
-                    bob.clone(),
-                    &bob_keypair,
-                    "set_selected",
-                    Json::new(norito::json!({ "value": "5" })),
-                    nonce,
-                );
-                (0x40..0x50)
-                    .contains(&tx.hash_as_entrypoint().as_ref()[0])
-                    .then_some(tx)
-            })
-            .expect("find selected write in the second canonical hash band");
-        let direct = (0_u64..)
-            .find_map(|nonce| {
-                let tx = make_call(
-                    charlie.clone(),
-                    &charlie_keypair,
-                    "set_direct",
-                    Json::new(norito::json!({ "key": "2", "value": "7" })),
-                    nonce,
-                );
-                (0x80..0x90)
-                    .contains(&tx.hash_as_entrypoint().as_ref()[0])
-                    .then_some(tx)
-            })
-            .expect("find direct write in the third canonical hash band");
-        let guarded = (0_u64..)
-            .find_map(|nonce| {
-                let tx = make_call(
-                    dave.clone(),
-                    &dave_keypair,
-                    "guarded_set",
-                    Json::new(norito::json!({ "value": "11" })),
-                    nonce,
-                );
-                (tx.hash_as_entrypoint().as_ref()[0] >= 0xF0).then_some(tx)
-            })
-            .expect("find guarded write in the final canonical hash band");
-        let accepted = [choose, selected, direct, guarded]
-            .into_iter()
-            .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx)))
-            .collect();
-        let block = BlockBuilder::new(accepted)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(alice_keypair.private_key())
-            .unpack(|_| {});
+        let make_call = block_test_expr!(value => |authority: AccountId, keypair: &KeyPair, entrypoint: &str, payload: Json, fixture_nonce: u64| { let mut metadata = Metadata::default(); metadata.insert( block_test_result!(ok => "dynamic_target_fixture_nonce" .parse(); "fixture nonce name"), Json::new(fixture_nonce), ); let schema = contract_interface .entrypoints .iter() .find(|descriptor| descriptor.name == entrypoint) .and_then(|descriptor| descriptor.argument_schema.as_ref()); let arguments = block_test_result!(ok => crate::executor::encode_contract_argument_record(schema, Some(&payload)) .expect("encode contract arguments") .map(iroha_data_model::transaction::executable::ContractArgumentRecord::try_new) .transpose(); "bounded contract arguments"); TransactionBuilder::new( state.network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority( Vec::new(), core::num::NonZeroU64::new(1_000_000), ), ) .with_metadata(metadata) .with_executable(Executable::ContractCall( iroha_data_model::transaction::executable::ContractInvocation { contract_address: contract_address.clone(), expected_code_hash: code_hash, entrypoint: entrypoint.to_owned(), arguments, }, )) .sign(keypair.private_key()) });
+        let choose = block_test_result!(ok => (0_u64..) .find_map(|nonce| { let tx = make_call( alice.clone(), &alice_keypair, "choose", Json::new(norito::json!({ "key": "2" })), nonce, ); (tx.hash_as_entrypoint().as_ref()[0] < 0x10).then_some(tx) }); "find selector update in the first canonical hash band");
+        let selected = block_test_result!(ok => (0_u64..) .find_map(|nonce| { let tx = make_call( bob.clone(), &bob_keypair, "set_selected", Json::new(norito::json!({ "value": "5" })), nonce, ); (0x40..0x50) .contains(&tx.hash_as_entrypoint().as_ref()[0]) .then_some(tx) }); "find selected write in the second canonical hash band");
+        let direct = block_test_result!(ok => (0_u64..) .find_map(|nonce| { let tx = make_call( charlie.clone(), &charlie_keypair, "set_direct", Json::new(norito::json!({ "key": "2", "value": "7" })), nonce, ); (0x80..0x90) .contains(&tx.hash_as_entrypoint().as_ref()[0]) .then_some(tx) }); "find direct write in the third canonical hash band");
+        let guarded = block_test_result!(ok => (0_u64..) .find_map(|nonce| { let tx = make_call( dave.clone(), &dave_keypair, "guarded_set", Json::new(norito::json!({ "value": "11" })), nonce, ); (tx.hash_as_entrypoint().as_ref()[0] >= 0xF0).then_some(tx) }); "find guarded write in the final canonical hash band");
+        let accepted = block_test_expr!(value => [choose, selected, direct, guarded] .into_iter() .map(|tx| AcceptedTransaction::new_unchecked(Cow::Owned(tx))) .collect());
+        let block = block_test_expr!(value => BlockBuilder::new(accepted) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
-        let valid = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        let results = valid
-            .as_ref()
-            .entrypoint_results()
-            .map(|(_, _, result)| result.0.clone())
-            .collect::<Vec<_>>();
-        assert!(
-            results.iter().all(Result::is_ok),
-            "all dynamic-target calls must succeed: {results:?}"
-        );
+        let valid = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        let results = block_test_expr!(value => valid .as_ref() .entrypoint_results() .map(|(_, _, result)| result.0.clone()) .collect::<Vec<_>>());
+        block_test_check!(bool => results.iter().all(Result::is_ok), "all dynamic-target calls must succeed: {results:?}");
 
-        let encoded_key =
-            ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(2))
-                .expect("encode canonical StateMap int key");
+        let encoded_key = block_test_result!(ok => ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(2)); "encode canonical StateMap int key");
         let logical_path = format!("Counters/{}", hex::encode(encoded_key));
         let scope_digest = hex::encode(Hash::new(contract_address.to_string().as_bytes()).as_ref());
-        let scoped_path: StatePath = format!("sc/{scope_digest}/{logical_path}")
-            .parse()
-            .expect("valid scoped StateMap path");
-        let stored = state_block
-            .world
-            .smart_contract_state
-            .get(&scoped_path)
-            .expect("selected counter must be persisted");
+        let scoped_path: StatePath = block_test_result!(ok => format!("sc/{scope_digest}/{logical_path}") .parse(); "valid scoped StateMap path");
+        let stored = block_test_result!(ok => state_block .world .smart_contract_state .get(&scoped_path); "selected counter must be persisted");
         let counter = decode_stored_state_int(stored);
-        assert_eq!(
-            counter, 7,
-            "a key selected during live re-execution must retain source-order conflict semantics"
-        );
+        block_test_check!(eq => counter, 7, "a key selected during live re-execution must retain source-order conflict semantics");
 
-        let guarded_key =
-            ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(3))
-                .expect("encode canonical guarded StateMap int key");
-        let guarded_path: StatePath =
-            format!("sc/{scope_digest}/Counters/{}", hex::encode(guarded_key))
-                .parse()
-                .expect("valid guarded StateMap path");
-        let guarded_stored = state_block
-            .world
-            .smart_contract_state
-            .get(&guarded_path)
-            .expect("an initially failing VM overlay must be retried against live state");
+        let guarded_key = block_test_result!(ok => ivm::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from_i128(3)); "encode canonical guarded StateMap int key");
+        let guarded_path: StatePath = block_test_result!(ok => format!("sc/{scope_digest}/Counters/{}", hex::encode(guarded_key)) .parse(); "valid guarded StateMap path");
+        let guarded_stored = block_test_result!(ok => state_block .world .smart_contract_state .get(&guarded_path); "an initially failing VM overlay must be retried against live state");
         let guarded_value = decode_stored_state_int(guarded_stored);
         assert_eq!(guarded_value, 11);
     }
@@ -32588,31 +24474,20 @@ seiyaku DynamicTarget {
         let commitment_entrypoint_hash = commitment_entrypoint.hash();
         let accepted =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
-        let block = BlockBuilder::new(vec![accepted])
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new(vec![accepted]) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
 
-        let valid_block = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         let results: Vec<_> = valid_block.as_ref().entrypoint_results().collect();
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.hash(), commitment_entrypoint_hash);
-        assert!(
-            results[0].2.0.is_ok(),
-            "non-external entrypoint fallback must preserve execution: {:?}",
-            results[0].2
-        );
+        block_test_check!(bool => results[0].2.0.is_ok(), "non-external entrypoint fallback must preserve execution: {:?}", results[0].2);
     }
 
     #[test]
     fn block_validation_sequential_entrypoints_execute_pipeline_triggers() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus status test lock");
+        let _guard = block_test_result!(ok => crate::sumeragi::status::nexus_fee_test_lock() .lock(); "nexus status test lock");
         crate::sumeragi::status::set_lane_settlement_commitments(Vec::new());
         crate::sumeragi::status::set_lane_relay_envelopes(Vec::new());
 
@@ -32625,13 +24500,7 @@ seiyaku DynamicTarget {
         let mut world = World::with([domain], [account], []);
         let block_key = Name::from_str("sequential_block_pipeline_trigger").expect("metadata key");
         let tx_key = Name::from_str("sequential_tx_pipeline_trigger").expect("metadata key");
-        let external_signed = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "external".to_owned())])
-        .sign(keypair.private_key());
+        let external_signed = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "external".to_owned())]) .sign(keypair.private_key()));
         let external_hash = external_signed.hash();
         add_pipeline_metadata_trigger(
             &mut world,
@@ -32653,14 +24522,7 @@ seiyaku DynamicTarget {
         );
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
-        let state = State::try_new_with_chain_and_network_id_with_default_telemetry(
-            world,
-            kura,
-            query_handle,
-            chain_id.clone(),
-            network_id,
-        )
-        .expect("test state must accept its explicit network id");
+        let state = block_test_result!(ok => State::try_new_with_chain_and_network_id_with_default_telemetry( world, kura, query_handle, chain_id.clone(), network_id, ); "test state must accept its explicit network id");
         install_test_lane_manifests(&state);
         let metadata_key = Name::from_str("sequential_commitment_marker").expect("metadata key");
         let (commitment_entrypoint, _reveal_entrypoint) =
@@ -32670,65 +24532,18 @@ seiyaku DynamicTarget {
 
         let lane_incarnation = Hash::new(b"sequential-settlement-lane-incarnation");
         let validator_set = vec![PeerId::new(keypair.public_key().clone())];
-        let mut ownership = iroha_data_model::block::consensus::SumeragiLanePayloadOwnership {
-            proposal_height: 1,
-            proposal_view: 0,
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-            lane_incarnation,
-            lane_block_height: 1,
-            lane_block_view: 0,
-            subject_hash: Hash::new(b"sequential settlement subject placeholder"),
-            qc_mode_tag: LaneRelayEnvelope::lane_qc_mode_tag_for(
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-                chain_id.as_str(),
-            ),
-            accepted_candidate_indices: vec![0, 1],
-            accepted_transaction_hashes: vec![
-                Hash::from(external_entrypoint_hash),
-                Hash::from(commitment_entrypoint_hash),
-            ],
-            previous_lane_block_height: 0,
-            previous_lane_block_descriptor_hash: None,
-            lane_block_descriptor_hash: Some(Hash::new(
-                b"sequential settlement descriptor placeholder",
-            )),
-            lane_block_descriptor_validator_set: validator_set,
-            lane_block_descriptor_validator_count: 1,
-            lane_block_descriptor_min_quorum: 1,
-            payload_ownership_hash: Hash::new(b"sequential settlement ownership placeholder"),
-            rbc_instance_hash: Hash::new(b"sequential settlement rbc placeholder"),
-        };
-        let replay_hashes = ownership
-            .compute_replay_hashes()
-            .expect("sequential settlement ownership replay hashes");
+        let mut ownership = block_test_expr!(value => iroha_data_model::block::consensus::SumeragiLanePayloadOwnership { proposal_height: 1, proposal_view: 0, lane_id: LaneId::SINGLE, dataspace_id: DataSpaceId::UNIVERSAL, lane_incarnation, lane_block_height: 1, lane_block_view: 0, subject_hash: Hash::new(b"sequential settlement subject placeholder"), qc_mode_tag: LaneRelayEnvelope::lane_qc_mode_tag_for( LaneId::SINGLE, DataSpaceId::UNIVERSAL, chain_id.as_str(), ), accepted_candidate_indices: vec![0, 1], accepted_transaction_hashes: vec![ Hash::from(external_entrypoint_hash), Hash::from(commitment_entrypoint_hash), ], previous_lane_block_height: 0, previous_lane_block_descriptor_hash: None, lane_block_descriptor_hash: Some(Hash::new( b"sequential settlement descriptor placeholder", )), lane_block_descriptor_validator_set: validator_set, lane_block_descriptor_validator_count: 1, lane_block_descriptor_min_quorum: 1, payload_ownership_hash: Hash::new(b"sequential settlement ownership placeholder"), rbc_instance_hash: Hash::new(b"sequential settlement rbc placeholder"), });
+        let replay_hashes = block_test_result!(ok => ownership .compute_replay_hashes(); "sequential settlement ownership replay hashes");
         ownership.subject_hash = replay_hashes.subject_hash;
         ownership.payload_ownership_hash = replay_hashes.payload_ownership_hash;
         ownership.rbc_instance_hash = replay_hashes.rbc_instance_hash;
         ownership.lane_block_descriptor_hash = Some(replay_hashes.lane_block_descriptor_hash);
-        let execution_context = BlockExecutionContextBundle::new(vec![
-            ExternalExecutionContext::new(
-                external_entrypoint_hash,
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-            ),
-            ExternalExecutionContext::new(
-                commitment_entrypoint_hash,
-                LaneId::SINGLE,
-                DataSpaceId::UNIVERSAL,
-            ),
-        ])
-        .with_lane_payload_ownerships(vec![ownership]);
+        let execution_context = block_test_expr!(value => BlockExecutionContextBundle::new(vec![ ExternalExecutionContext::new( external_entrypoint_hash, LaneId::SINGLE, DataSpaceId::UNIVERSAL, ), ExternalExecutionContext::new( commitment_entrypoint_hash, LaneId::SINGLE, DataSpaceId::UNIVERSAL, ), ]) .with_lane_payload_ownerships(vec![ownership]));
 
         let accepted_external = AcceptedTransaction::new_unchecked(Cow::Owned(external_signed));
         let accepted_commitment =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
-        let block = BlockBuilder::new(vec![accepted_external, accepted_commitment])
-            .chain(0, state.view().latest_block().as_deref())
-            .with_execution_context(Some(execution_context))
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new(vec![accepted_external, accepted_commitment]) .chain(0, state.view().latest_block().as_deref()) .with_execution_context(Some(execution_context)) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
         let mut source_id = [0; Hash::LENGTH];
         source_id.copy_from_slice(external_hash.as_ref());
@@ -32754,36 +24569,16 @@ seiyaku DynamicTarget {
             },
         );
 
-        let valid_block = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        assert!(
-            valid_block
-                .as_ref()
-                .entrypoint_results()
-                .all(|(_, _, result)| result.0.is_ok()),
-            "mixed sequential block should validate successfully"
-        );
-        let (block_value, tx_value) = state_block
-            .world
-            .map_account(&authority, |account| {
-                (
-                    account.value().metadata().get(&block_key).cloned(),
-                    account.value().metadata().get(&tx_key).cloned(),
-                )
-            })
-            .expect("authority account exists");
+        let valid_block = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        block_test_check!(bool => valid_block .as_ref() .entrypoint_results() .all(|(_, _, result)| result.0.is_ok()), "mixed sequential block should validate successfully");
+        let (block_value, tx_value) = block_test_result!(ok => state_block .world .map_account(&authority, |account| { ( account.value().metadata().get(&block_key).cloned(), account.value().metadata().get(&tx_key).cloned(), ) }); "authority account exists");
         assert_eq!(block_value, Some(Json::new("ok")));
         assert_eq!(tx_value, Some(Json::new("ok")));
 
         let statements = valid_block.as_ref().lane_finality_statements();
         assert_eq!(statements.len(), 1);
         let statement = &statements[0];
-        assert_eq!(
-            statement.block_header_hash,
-            valid_block.as_ref().hash(),
-            "lane finality must bind the header after result and trigger finalization"
-        );
+        block_test_check!(eq => statement.block_header_hash, valid_block.as_ref().hash(), "lane finality must bind the header after result and trigger finalization");
         let settlement = &statement.settlement_commitment;
         assert_eq!(settlement.lane_id, LaneId::SINGLE);
         assert_eq!(settlement.dataspace_id, DataSpaceId::UNIVERSAL);
@@ -32794,11 +24589,7 @@ seiyaku DynamicTarget {
         assert_eq!(settlement.receipts[0].source_id, source_id);
 
         let snapshot = crate::sumeragi::status::snapshot();
-        assert!(
-            snapshot.lane_settlement_commitments.is_empty()
-                && snapshot.lane_relay_envelopes.is_empty(),
-            "successful execution is still only a candidate and must not publish relay evidence"
-        );
+        block_test_check!(bool => snapshot.lane_settlement_commitments.is_empty() && snapshot.lane_relay_envelopes.is_empty(), "successful execution is still only a candidate and must not publish relay evidence");
 
         crate::sumeragi::status::set_lane_settlement_commitments(Vec::new());
         crate::sumeragi::status::set_lane_relay_envelopes(Vec::new());
@@ -32814,19 +24605,11 @@ seiyaku DynamicTarget {
         let account = Account::new(authority.clone()).build(&authority);
         let mut world = World::with([domain], [account], []);
         let block_key = Name::from_str("sealed_only_block_pipeline_trigger").expect("metadata key");
-        let wrong_block_height_key =
-            Name::from_str("sealed_only_wrong_height_block_pipeline_trigger")
-                .expect("metadata key");
+        let wrong_block_height_key = block_test_result!(ok => Name::from_str("sealed_only_wrong_height_block_pipeline_trigger"); "metadata key");
         let tx_key = Name::from_str("sealed_only_tx_pipeline_trigger").expect("metadata key");
         let any_tx_key =
             Name::from_str("sealed_only_any_tx_pipeline_trigger").expect("metadata key");
-        let dummy_signed = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "dummy".to_owned())])
-        .sign(keypair.private_key());
+        let dummy_signed = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Log::new(Level::INFO, "dummy".to_owned())]) .sign(keypair.private_key()));
         add_pipeline_metadata_trigger(
             &mut world,
             &authority,
@@ -32867,65 +24650,24 @@ seiyaku DynamicTarget {
         );
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
-        let state = State::try_new_with_chain_and_network_id_with_default_telemetry(
-            world,
-            kura,
-            query_handle,
-            chain_id.clone(),
-            network_id,
-        )
-        .expect("test state must accept its explicit network id");
+        let state = block_test_result!(ok => State::try_new_with_chain_and_network_id_with_default_telemetry( world, kura, query_handle, chain_id.clone(), network_id, ); "test state must accept its explicit network id");
         install_test_lane_manifests(&state);
         let metadata_key = Name::from_str("sealed_only_commitment_marker").expect("metadata key");
         let (commitment_entrypoint, _reveal_entrypoint) =
             sealed_set_key_entrypoints(state.network_id, &authority, &keypair, 2, 4, metadata_key);
         let accepted_commitment =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
-        let block = BlockBuilder::new(vec![accepted_commitment])
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new(vec![accepted_commitment]) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         assert_ne!(block.header().height(), nonzero!(9999_u64));
         let mut state_block = state.block(block.header());
 
-        let valid_block = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        assert!(
-            valid_block
-                .as_ref()
-                .entrypoint_results()
-                .all(|(_, _, result)| result.0.is_ok()),
-            "sealed-only block should validate successfully"
-        );
-        let (block_value, wrong_block_height_value, tx_value, any_tx_value) = state_block
-            .world
-            .map_account(&authority, |account| {
-                (
-                    account.value().metadata().get(&block_key).cloned(),
-                    account
-                        .value()
-                        .metadata()
-                        .get(&wrong_block_height_key)
-                        .cloned(),
-                    account.value().metadata().get(&tx_key).cloned(),
-                    account.value().metadata().get(&any_tx_key).cloned(),
-                )
-            })
-            .expect("authority account exists");
+        let valid_block = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        block_test_check!(bool => valid_block .as_ref() .entrypoint_results() .all(|(_, _, result)| result.0.is_ok()), "sealed-only block should validate successfully");
+        let (block_value, wrong_block_height_value, tx_value, any_tx_value) = block_test_result!(ok => state_block .world .map_account(&authority, |account| { ( account.value().metadata().get(&block_key).cloned(), account .value() .metadata() .get(&wrong_block_height_key) .cloned(), account.value().metadata().get(&tx_key).cloned(), account.value().metadata().get(&any_tx_key).cloned(), ) }); "authority account exists");
         assert_eq!(block_value, Some(Json::new("ok")));
-        assert_eq!(
-            wrong_block_height_value, None,
-            "approved block trigger must not match a different block height"
-        );
-        assert_eq!(
-            tx_value, None,
-            "sealed-only entrypoints must not synthesize transaction pipeline events for arbitrary hashes"
-        );
-        assert_eq!(
-            any_tx_value, None,
-            "sealed-only entrypoints must not synthesize broad transaction pipeline events"
-        );
+        block_test_check!(eq => wrong_block_height_value, None, "approved block trigger must not match a different block height");
+        block_test_check!(eq => tx_value, None, "sealed-only entrypoints must not synthesize transaction pipeline events for arbitrary hashes");
+        block_test_check!(eq => any_tx_value, None, "sealed-only entrypoints must not synthesize broad transaction pipeline events");
     }
 
     #[test]
@@ -32939,70 +24681,22 @@ seiyaku DynamicTarget {
         let mut world = World::with([domain], [account], []);
         let block_key =
             Name::from_str("sequential_rejected_block_pipeline_trigger").expect("metadata key");
-        let wrong_block_status_key =
-            Name::from_str("sequential_wrong_committed_block_pipeline_trigger")
-                .expect("metadata key");
+        let wrong_block_status_key = block_test_result!(ok => Name::from_str("sequential_wrong_committed_block_pipeline_trigger"); "metadata key");
         let rejected_key =
             Name::from_str("sequential_rejected_tx_pipeline_trigger").expect("metadata key");
         let approved_key =
             Name::from_str("sequential_wrong_approved_tx_pipeline_trigger").expect("metadata key");
         let wrong_rejected_key =
             Name::from_str("sequential_wrong_rejected_tx_pipeline_trigger").expect("metadata key");
-        let wrong_hash_key = Name::from_str("sequential_wrong_hash_rejected_tx_pipeline_trigger")
-            .expect("metadata key");
-        let wrong_height_key =
-            Name::from_str("sequential_wrong_height_rejected_tx_pipeline_trigger")
-                .expect("metadata key");
-        let wrong_lane_key = Name::from_str("sequential_wrong_lane_rejected_tx_pipeline_trigger")
-            .expect("metadata key");
-        let wrong_dataspace_key =
-            Name::from_str("sequential_wrong_dataspace_rejected_tx_pipeline_trigger")
-                .expect("metadata key");
-        let external_signed = TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Unregister::domain(
-            DomainId::try_new("missing-domain", "universal").expect("valid domain id"),
-        )])
-        .sign(keypair.private_key());
+        let wrong_hash_key = block_test_result!(ok => Name::from_str("sequential_wrong_hash_rejected_tx_pipeline_trigger"); "metadata key");
+        let wrong_height_key = block_test_result!(ok => Name::from_str("sequential_wrong_height_rejected_tx_pipeline_trigger"); "metadata key");
+        let wrong_lane_key = block_test_result!(ok => Name::from_str("sequential_wrong_lane_rejected_tx_pipeline_trigger"); "metadata key");
+        let wrong_dataspace_key = block_test_result!(ok => Name::from_str("sequential_wrong_dataspace_rejected_tx_pipeline_trigger"); "metadata key");
+        let external_signed = block_test_expr!(value => TransactionBuilder::new( network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([Unregister::domain( DomainId::try_new("missing-domain", "universal").expect("valid domain id"), )]) .sign(keypair.private_key()));
         let external_hash = external_signed.hash();
         let wrong_hash: HashOf<SignedTransaction> =
             HashOf::from_untyped_unchecked(Hash::prehashed([0xE7; Hash::LENGTH]));
-        let rejection = {
-            let probe_domain = Domain::new(domain_id.clone()).build(&authority);
-            let probe_account = Account::new(authority.clone()).build(&authority);
-            let probe_state = State::try_new_with_chain_and_network_id_with_default_telemetry(
-                World::with([probe_domain], [probe_account], []),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-                chain_id.clone(),
-                network_id,
-            )
-            .expect("probe state must accept its explicit network id");
-            install_test_lane_manifests(&probe_state);
-            let probe_block = BlockBuilder::new(vec![AcceptedTransaction::new_unchecked(
-                Cow::Owned(external_signed.clone()),
-            )])
-            .chain(0, probe_state.view().latest_block().as_deref())
-            .sign(keypair.private_key())
-            .unpack(|_| {});
-            let mut probe_state_block = probe_state.block(probe_block.header());
-            let valid_probe = probe_block
-                .validate_and_record_transactions(&mut probe_state_block)
-                .unpack(|_| {});
-            valid_probe
-                .as_ref()
-                .entrypoint_results()
-                .next()
-                .expect("probe result")
-                .2
-                .0
-                .as_ref()
-                .expect_err("probe transaction must reject")
-                .clone()
-        };
+        let rejection = block_test_expr!(value => { let probe_domain = Domain::new(domain_id.clone()).build(&authority); let probe_account = Account::new(authority.clone()).build(&authority); let probe_state = block_test_result!(ok => State::try_new_with_chain_and_network_id_with_default_telemetry( World::with([probe_domain], [probe_account], []), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), chain_id.clone(), network_id, ); "probe state must accept its explicit network id"); install_test_lane_manifests(&probe_state); let probe_block = BlockBuilder::new(vec![AcceptedTransaction::new_unchecked( Cow::Owned(external_signed.clone()), )]) .chain(0, probe_state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}); let mut probe_state_block = probe_state.block(probe_block.header()); let valid_probe = probe_block .validate_and_record_transactions(&mut probe_state_block) .unpack(|_| {}); block_test_result!(err => valid_probe .as_ref() .entrypoint_results() .next() .expect("probe result") .2 .0 .as_ref(); "probe transaction must reject") .clone() });
         add_pipeline_metadata_trigger(
             &mut world,
             &authority,
@@ -33103,14 +24797,7 @@ seiyaku DynamicTarget {
         );
         let kura = Kura::blank_kura_for_testing();
         let query_handle = LiveQueryStore::start_test();
-        let state = State::try_new_with_chain_and_network_id_with_default_telemetry(
-            world,
-            kura,
-            query_handle,
-            chain_id.clone(),
-            network_id,
-        )
-        .expect("test state must accept its explicit network id");
+        let state = block_test_result!(ok => State::try_new_with_chain_and_network_id_with_default_telemetry( world, kura, query_handle, chain_id.clone(), network_id, ); "test state must accept its explicit network id");
         install_test_lane_manifests(&state);
         let metadata_key =
             Name::from_str("sequential_rejected_commitment_marker").expect("metadata key");
@@ -33119,21 +24806,13 @@ seiyaku DynamicTarget {
         let accepted_external = AcceptedTransaction::new_unchecked(Cow::Owned(external_signed));
         let accepted_commitment =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
-        let block = BlockBuilder::new(vec![accepted_external, accepted_commitment])
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new(vec![accepted_external, accepted_commitment]) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         assert_ne!(block.header().height(), nonzero!(9999_u64));
         let mut state_block = state.block(block.header());
 
-        let valid_block = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         let results: Vec<_> = valid_block.as_ref().entrypoint_results().collect();
-        assert!(
-            results.iter().any(|(_, _, result)| result.0.is_err()),
-            "mixed sequential block should record the failing external transaction"
-        );
+        block_test_check!(bool => results.iter().any(|(_, _, result)| result.0.is_err()), "mixed sequential block should record the failing external transaction");
         let (
             block_value,
             wrong_block_status_value,
@@ -33144,60 +24823,16 @@ seiyaku DynamicTarget {
             wrong_height_value,
             wrong_lane_value,
             wrong_dataspace_value,
-        ) = state_block
-            .world
-            .map_account(&authority, |account| {
-                (
-                    account.value().metadata().get(&block_key).cloned(),
-                    account
-                        .value()
-                        .metadata()
-                        .get(&wrong_block_status_key)
-                        .cloned(),
-                    account.value().metadata().get(&rejected_key).cloned(),
-                    account.value().metadata().get(&approved_key).cloned(),
-                    account.value().metadata().get(&wrong_rejected_key).cloned(),
-                    account.value().metadata().get(&wrong_hash_key).cloned(),
-                    account.value().metadata().get(&wrong_height_key).cloned(),
-                    account.value().metadata().get(&wrong_lane_key).cloned(),
-                    account
-                        .value()
-                        .metadata()
-                        .get(&wrong_dataspace_key)
-                        .cloned(),
-                )
-            })
-            .expect("authority account exists");
+        ) = block_test_result!(ok => state_block .world .map_account(&authority, |account| { ( account.value().metadata().get(&block_key).cloned(), account .value() .metadata() .get(&wrong_block_status_key) .cloned(), account.value().metadata().get(&rejected_key).cloned(), account.value().metadata().get(&approved_key).cloned(), account.value().metadata().get(&wrong_rejected_key).cloned(), account.value().metadata().get(&wrong_hash_key).cloned(), account.value().metadata().get(&wrong_height_key).cloned(), account.value().metadata().get(&wrong_lane_key).cloned(), account .value() .metadata() .get(&wrong_dataspace_key) .cloned(), ) }); "authority account exists");
         assert_eq!(block_value, Some(Json::new("ok")));
-        assert_eq!(
-            wrong_block_status_value, None,
-            "approved sequential block must not match a committed block filter"
-        );
+        block_test_check!(eq => wrong_block_status_value, None, "approved sequential block must not match a committed block filter");
         assert_eq!(rejected_value, Some(Json::new("ok")));
-        assert_eq!(
-            approved_value, None,
-            "rejected transaction must not match approved transaction filters"
-        );
-        assert_eq!(
-            wrong_rejected_value, None,
-            "rejected transaction must not match a different rejection reason"
-        );
-        assert_eq!(
-            wrong_hash_value, None,
-            "rejected transaction must not match a different hash"
-        );
-        assert_eq!(
-            wrong_height_value, None,
-            "rejected transaction must not match a different block height"
-        );
-        assert_eq!(
-            wrong_lane_value, None,
-            "rejected transaction must not match a different lane"
-        );
-        assert_eq!(
-            wrong_dataspace_value, None,
-            "rejected transaction must not match a different dataspace"
-        );
+        block_test_check!(eq => approved_value, None, "rejected transaction must not match approved transaction filters");
+        block_test_check!(eq => wrong_rejected_value, None, "rejected transaction must not match a different rejection reason");
+        block_test_check!(eq => wrong_hash_value, None, "rejected transaction must not match a different hash");
+        block_test_check!(eq => wrong_height_value, None, "rejected transaction must not match a different block height");
+        block_test_check!(eq => wrong_lane_value, None, "rejected transaction must not match a different lane");
+        block_test_check!(eq => wrong_dataspace_value, None, "rejected transaction must not match a different dataspace");
     }
 
     #[test]
@@ -33206,86 +24841,38 @@ seiyaku DynamicTarget {
         let (authority, keypair) = gen_account_in("wonderland");
         let state = state_with_transaction_policy(&chain_id, &authority, false, false);
         let metadata_key = Name::from_str("sealed_reveal_executed").expect("metadata key");
-        let (commitment_entrypoint, reveal_entrypoint) = sealed_set_key_entrypoints(
-            state.network_id,
-            &authority,
-            &keypair,
-            2,
-            4,
-            metadata_key.clone(),
-        );
+        let (commitment_entrypoint, reveal_entrypoint) = block_test_expr!(value => sealed_set_key_entrypoints( state.network_id, &authority, &keypair, 2, 4, metadata_key.clone(), ));
         let commitment_entrypoint_hash = commitment_entrypoint.hash();
         let reveal_entrypoint_hash = reveal_entrypoint.hash();
 
         let accepted_commitment =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
         let (_commit_clock, commit_time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let commitment_block =
-            BlockBuilder::new_with_time_source(vec![accepted_commitment], commit_time_source)
-                .chain(0, state.view().latest_block().as_deref())
-                .sign(keypair.private_key())
-                .unpack(|_| {});
+        let commitment_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted_commitment], commit_time_source) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut commitment_state_block = state.block(commitment_block.header);
         let initial_smart_contract_state_len =
             commitment_state_block.world.smart_contract_state.len();
-        let valid_commitment_block = commitment_block
-            .validate_and_record_transactions(&mut commitment_state_block)
-            .unpack(|_| {});
+        let valid_commitment_block = block_test_expr!(value => commitment_block .validate_and_record_transactions(&mut commitment_state_block) .unpack(|_| {}));
 
-        let commitment_result = valid_commitment_block
-            .as_ref()
-            .entrypoint_results()
-            .next()
-            .expect("commitment result");
+        let commitment_result = block_test_result!(ok => valid_commitment_block .as_ref() .entrypoint_results() .next(); "commitment result");
         assert_eq!(commitment_result.1.hash(), commitment_entrypoint_hash);
-        assert!(
-            commitment_result.2.0.is_ok(),
-            "sealed commitment must execute successfully: {:?}",
-            commitment_result.2
-        );
-        assert_eq!(
-            commitment_state_block.world.smart_contract_state.len(),
-            initial_smart_contract_state_len + 1,
-            "commitment block should leave one pending sealed commitment"
-        );
+        block_test_check!(bool => commitment_result.2.0.is_ok(), "sealed commitment must execute successfully: {:?}", commitment_result.2);
+        block_test_check!(eq => commitment_state_block.world.smart_contract_state.len(), initial_smart_contract_state_len + 1, "commitment block should leave one pending sealed commitment");
         commitment_state_block.commit().expect("commitment commit");
         let commitment_signed_block: SignedBlock = valid_commitment_block.into();
 
         let accepted_reveal =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(reveal_entrypoint));
         let (_reveal_clock, reveal_time_source) = TimeSource::new_mock(Duration::from_millis(2));
-        let reveal_block =
-            BlockBuilder::new_with_time_source(vec![accepted_reveal], reveal_time_source)
-                .chain(0, Some(&commitment_signed_block))
-                .sign(keypair.private_key())
-                .unpack(|_| {});
+        let reveal_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted_reveal], reveal_time_source) .chain(0, Some(&commitment_signed_block)) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut reveal_state_block = state.block(reveal_block.header);
-        let valid_reveal_block = reveal_block
-            .validate_and_record_transactions(&mut reveal_state_block)
-            .unpack(|_| {});
+        let valid_reveal_block = block_test_expr!(value => reveal_block .validate_and_record_transactions(&mut reveal_state_block) .unpack(|_| {}));
 
-        let reveal_result = valid_reveal_block
-            .as_ref()
-            .entrypoint_results()
-            .next()
-            .expect("reveal result");
+        let reveal_result = block_test_result!(ok => valid_reveal_block .as_ref() .entrypoint_results() .next(); "reveal result");
         assert_eq!(reveal_result.1.hash(), reveal_entrypoint_hash);
-        assert!(
-            reveal_result.2.0.is_ok(),
-            "sealed reveal must execute the inner transaction: {:?}",
-            reveal_result.2
-        );
-        assert_eq!(
-            reveal_state_block.world.smart_contract_state.len(),
-            initial_smart_contract_state_len,
-            "successful reveal should consume the pending commitment"
-        );
-        let metadata_value = reveal_state_block
-            .world
-            .map_account(&authority, |account| {
-                account.value().metadata().get(&metadata_key).cloned()
-            })
-            .expect("authority account exists");
+        block_test_check!(bool => reveal_result.2.0.is_ok(), "sealed reveal must execute the inner transaction: {:?}", reveal_result.2);
+        block_test_check!(eq => reveal_state_block.world.smart_contract_state.len(), initial_smart_contract_state_len, "successful reveal should consume the pending commitment");
+        let metadata_value = block_test_result!(ok => reveal_state_block .world .map_account(&authority, |account| { account.value().metadata().get(&metadata_key).cloned() }); "authority account exists");
         assert_eq!(metadata_value, Some(Json::new("revealed")));
     }
 
@@ -33301,46 +24888,23 @@ seiyaku DynamicTarget {
         let accepted_commitment =
             AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(commitment_entrypoint));
         let (_commit_clock, commit_time_source) = TimeSource::new_mock(Duration::from_millis(1));
-        let commitment_block =
-            BlockBuilder::new_with_time_source(vec![accepted_commitment], commit_time_source)
-                .chain(0, state.view().latest_block().as_deref())
-                .sign(keypair.private_key())
-                .unpack(|_| {});
+        let commitment_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted_commitment], commit_time_source) .chain(0, state.view().latest_block().as_deref()) .sign(keypair.private_key()) .unpack(|_| {}));
         let mut commitment_state_block = state.block(commitment_block.header);
         let initial_smart_contract_state_len =
             commitment_state_block.world.smart_contract_state.len();
-        let valid_commitment_block = commitment_block
-            .validate_and_record_transactions(&mut commitment_state_block)
-            .unpack(|_| {});
-        assert!(
-            valid_commitment_block
-                .as_ref()
-                .entrypoint_results()
-                .all(|(_, _, result)| result.0.is_ok()),
-            "commitment block should not reject the sealed commitment"
-        );
-        assert_eq!(
-            commitment_state_block.world.smart_contract_state.len(),
-            initial_smart_contract_state_len + 1
-        );
+        let valid_commitment_block = block_test_expr!(value => commitment_block .validate_and_record_transactions(&mut commitment_state_block) .unpack(|_| {}));
+        block_test_check!(bool => valid_commitment_block .as_ref() .entrypoint_results() .all(|(_, _, result)| result.0.is_ok()), "commitment block should not reject the sealed commitment");
+        block_test_check!(eq => commitment_state_block.world.smart_contract_state.len(), initial_smart_contract_state_len + 1);
         commitment_state_block.commit().expect("commitment commit");
 
         let prune_header = BlockHeader::new(nonzero!(3_u64), None, None, None, 3, 0);
         let mut prune_state_block = state.block(prune_header);
-        assert_eq!(
-            prune_state_block.world.smart_contract_state.len(),
-            initial_smart_contract_state_len + 1,
-            "pending commitment should still be visible before pruning"
-        );
+        block_test_check!(eq => prune_state_block.world.smart_contract_state.len(), initial_smart_contract_state_len + 1, "pending commitment should still be visible before pruning");
 
         let pruned = crate::tx::prune_expired_sealed_commitments(&mut prune_state_block);
 
         assert_eq!(pruned, 1);
-        assert_eq!(
-            prune_state_block.world.smart_contract_state.len(),
-            initial_smart_contract_state_len,
-            "expired sealed commitment should be removed after its deadline"
-        );
+        block_test_check!(eq => prune_state_block.world.smart_contract_state.len(), initial_smart_contract_state_len, "expired sealed commitment should be removed after its deadline");
     }
 
     #[test]
@@ -33354,28 +24918,16 @@ seiyaku DynamicTarget {
             Json::from(2_u64),
         );
 
-        let mut builder = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
+        let mut builder = block_test_expr!(value => TransactionBuilder::new( state.network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
         builder.set_creation_time(Duration::ZERO);
-        let tx = builder
-            .with_instructions([Log::new(Level::INFO, "expired".to_owned())])
-            .with_metadata(metadata)
-            .sign(keypair.private_key());
+        let tx = block_test_expr!(value => builder .with_instructions([Log::new(Level::INFO, "expired".to_owned())]) .with_metadata(metadata) .sign(keypair.private_key()));
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(10));
         let previous = previous_block_at_height(1);
-        let unverified_block = BlockBuilder::new_with_time_source(vec![accepted], time_source)
-            .chain(0, Some(&previous))
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source) .chain(0, Some(&previous)) .sign(keypair.private_key()) .unpack(|_| {}));
 
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
 
         let error = validation_error_message(valid_block.as_ref());
         assert!(error.contains("expired"), "unexpected rejection: {error}");
@@ -33397,28 +24949,16 @@ seiyaku DynamicTarget {
             Json::from(5_u64),
         );
 
-        let mut builder = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
+        let mut builder = block_test_expr!(value => TransactionBuilder::new( state.network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ));
         builder.set_creation_time(Duration::ZERO);
-        let tx = builder
-            .with_instructions([Log::new(Level::INFO, "sequence".to_owned())])
-            .with_metadata(metadata)
-            .sign(keypair.private_key());
+        let tx = block_test_expr!(value => builder .with_instructions([Log::new(Level::INFO, "sequence".to_owned())]) .with_metadata(metadata) .sign(keypair.private_key()));
         let accepted = AcceptedTransaction::new_unchecked(Cow::Owned(tx));
         let (_handle, time_source) = TimeSource::new_mock(Duration::from_millis(10));
         let previous = previous_block_at_height(1);
-        let unverified_block = BlockBuilder::new_with_time_source(vec![accepted], time_source)
-            .chain(0, Some(&previous))
-            .sign(keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![accepted], time_source) .chain(0, Some(&previous)) .sign(keypair.private_key()) .unpack(|_| {}));
 
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
 
         let error = validation_error_message(valid_block.as_ref());
         assert!(error.contains("sequence"), "unexpected rejection: {error}");
@@ -33436,66 +24976,25 @@ seiyaku DynamicTarget {
         let query_handle = LiveQueryStore::start_test();
         let state = State::new(world, kura, query_handle);
         install_test_lane_manifests(&state);
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.world.view();
-            let params = state_view.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
+        let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
         // Creating an instruction
-        let asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain id"),
-            "xor".parse().expect("asset name"),
-        );
+        let asset_definition_id = block_test_expr!(value => AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").expect("domain id"), "xor".parse().expect("asset name"), ));
         // Make two distinct signed transactions that attempt the same state
         // transition. Exact duplicate signed hashes are rejected by the block
         // execution-context boundary before instruction evaluation.
-        let make_transaction = |creation_time_ms| {
-            let mut builder = TransactionBuilder::new(
-                state.network_id,
-                alice_id.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            );
-            builder.set_creation_time(Duration::from_millis(creation_time_ms));
-            builder
-                .with_instructions([Register::asset_definition(AssetDefinition::numeric(
-                    asset_definition_id.clone(),
-                    "xor",
-                    iroha_data_model::asset::AssetBalancePolicy::Global,
-                    None,
-                ))])
-                .sign(alice_keypair.private_key())
-        };
+        let make_transaction = block_test_expr!(value => |creation_time_ms| { let mut builder = TransactionBuilder::new( state.network_id, alice_id.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ); builder.set_creation_time(Duration::from_millis(creation_time_ms)); builder .with_instructions([Register::asset_definition(AssetDefinition::numeric( asset_definition_id.clone(), "xor", iroha_data_model::asset::AssetBalancePolicy::Global, None, ))]) .sign(alice_keypair.private_key()) });
         let first_tx = make_transaction(0);
         let second_tx = make_transaction(1);
         let crypto_cfg = state.crypto();
-        let first_tx = AcceptedTransaction::accept(
-            first_tx,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
-        let second_tx = AcceptedTransaction::accept(
-            second_tx,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
+        let first_tx = block_test_result!(ok => AcceptedTransaction::accept( first_tx, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
+        let second_tx = block_test_result!(ok => AcceptedTransaction::accept( second_tx, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
 
         // Creating a block of two semantically repetitive transactions and validating it
         let transactions = vec![first_tx, second_tx];
-        let unverified_block = BlockBuilder::new(transactions)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(alice_keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new(transactions) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
 
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         state_block.commit().unwrap();
 
         // The 1st transaction should be confirmed and the 2nd rejected
@@ -33518,67 +25017,24 @@ seiyaku DynamicTarget {
         let query_handle = LiveQueryStore::start_test();
         let state = State::new(world, kura, query_handle);
         install_test_lane_manifests(&state);
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.world.view();
-            let params = state_view.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
+        let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
         // Two independent register instructions (no ordering dependencies)
         let domain_a = Register::domain(Domain::new(domain_a_id));
         let domain_b = Register::domain(Domain::new(domain_b_id));
 
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            alice_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions::<InstructionBox>([domain_a.into()])
-        .sign(alice_keypair.private_key());
+        let tx = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions::<InstructionBox>([domain_a.into()]) .sign(alice_keypair.private_key()));
         let crypto_cfg = state.crypto();
-        let tx = AcceptedTransaction::accept(
-            tx,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
+        let tx = block_test_result!(ok => AcceptedTransaction::accept( tx, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
 
         let fail_domain_id = DomainId::try_new("missing-domain", "universal").expect("valid id");
         let fail_instruction = Unregister::domain(fail_domain_id);
         let succeed_instruction = domain_b;
 
-        let tx0 = TransactionBuilder::new(
-            state.network_id,
-            alice_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions::<InstructionBox>([fail_instruction.into()])
-        .sign(alice_keypair.private_key());
-        let tx0 = AcceptedTransaction::accept(
-            tx0,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
+        let tx0 = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions::<InstructionBox>([fail_instruction.into()]) .sign(alice_keypair.private_key()));
+        let tx0 = block_test_result!(ok => AcceptedTransaction::accept( tx0, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
 
-        let tx2 = TransactionBuilder::new(
-            state.network_id,
-            alice_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions::<InstructionBox>([succeed_instruction.into()])
-        .sign(alice_keypair.private_key());
-        let tx2 = AcceptedTransaction::accept(
-            tx2,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
+        let tx2 = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions::<InstructionBox>([succeed_instruction.into()]) .sign(alice_keypair.private_key()));
+        let tx2 = block_test_result!(ok => AcceptedTransaction::accept( tx2, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
 
         let fail_hash = tx0.as_ref().hash_as_entrypoint();
         let register_hash = tx.as_ref().hash_as_entrypoint();
@@ -33586,44 +25042,23 @@ seiyaku DynamicTarget {
 
         // Creating a block of two identical transactions and validating it
         let transactions = vec![tx0, tx, tx2];
-        let unverified_block = BlockBuilder::new(transactions)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(alice_keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new(transactions) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         state_block.commit().unwrap();
 
         // The 1st transaction should fail and 2nd succeed
         let block_ref = valid_block.as_ref();
-        let outcomes: Vec<_> = block_ref
-            .entrypoint_hashes()
-            .zip(block_ref.results())
-            .collect();
+        let outcomes: Vec<_> = block_test_expr!(value => block_ref .entrypoint_hashes() .zip(block_ref.results()) .collect());
 
-        let lookup = |hash: &_, label: &str| {
-            outcomes
-                .iter()
-                .find(|(entry_hash, _)| entry_hash == hash)
-                .unwrap_or_else(|| panic!("missing result for {label}"))
-                .1
-                .as_ref()
-        };
+        let lookup = block_test_expr!(value => |hash: &_, label: &str| { outcomes .iter() .find(|(entry_hash, _)| entry_hash == hash) .unwrap_or_else(|| panic!("missing result for {label}")) .1 .as_ref() });
 
         let fail_result = lookup(&fail_hash, "fail tx");
         assert!(fail_result.is_err(), "fail tx must be rejected");
         let register_result = lookup(&register_hash, "register tx");
-        assert!(
-            register_result.is_ok(),
-            "register tx must succeed, got {register_result:?}"
-        );
+        block_test_check!(bool => register_result.is_ok(), "register tx must succeed, got {register_result:?}");
         let succeed_result = lookup(&succeed_hash, "succeed tx");
-        assert!(
-            succeed_result.is_ok(),
-            "succeed tx must succeed, got {succeed_result:?}"
-        );
+        block_test_check!(bool => succeed_result.is_ok(), "succeed tx must succeed, got {succeed_result:?}");
     }
 
     #[tokio::test]
@@ -33640,101 +25075,42 @@ seiyaku DynamicTarget {
         let query_handle = LiveQueryStore::start_test();
         let state = State::new(world, kura, query_handle);
         install_test_lane_manifests(&state);
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.world.view();
-            let params = state_view.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
+        let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
         let create_domain = Register::domain(Domain::new(created_domain_id));
-        let asset_definition_id =
-            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
-                DomainId::try_new("domain", "universal").unwrap(),
-                "coin".parse().unwrap(),
-            );
-        let create_asset = Register::asset_definition(AssetDefinition::numeric(
-            asset_definition_id,
-            "coin",
-            iroha_data_model::asset::AssetBalancePolicy::Global,
-            None,
-        ));
+        let asset_definition_id = block_test_expr!(value => iroha_data_model::asset::AssetDefinitionId::derive_from_components( DomainId::try_new("domain", "universal").unwrap(), "coin".parse().unwrap(), ));
+        let create_asset = block_test_expr!(value => Register::asset_definition(AssetDefinition::numeric( asset_definition_id, "coin", iroha_data_model::asset::AssetBalancePolicy::Global, None, )));
         let fail_isi = Unregister::domain(DomainId::try_new("dummy", "universal").unwrap());
-        let tx_fail = TransactionBuilder::new(
-            state.network_id,
-            alice_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions::<InstructionBox>([create_domain.clone().into(), fail_isi.into()])
-        .sign(alice_keypair.private_key());
+        let tx_fail = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions::<InstructionBox>([create_domain.clone().into(), fail_isi.into()]) .sign(alice_keypair.private_key()));
         let crypto_cfg = state.crypto();
-        let tx_fail = AcceptedTransaction::accept(
-            tx_fail,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
-        let tx_accept = TransactionBuilder::new(
-            state.network_id,
-            alice_id,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions::<InstructionBox>([create_domain.into(), create_asset.into()])
-        .sign(alice_keypair.private_key());
-        let tx_accept = AcceptedTransaction::accept(
-            tx_accept,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            crypto_cfg.as_ref(),
-        )
-        .expect("Valid");
+        let tx_fail = block_test_result!(ok => AcceptedTransaction::accept( tx_fail, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
+        let tx_accept = block_test_expr!(value => TransactionBuilder::new( state.network_id, alice_id, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions::<InstructionBox>([create_domain.into(), create_asset.into()]) .sign(alice_keypair.private_key()));
+        let tx_accept = block_test_result!(ok => AcceptedTransaction::accept( tx_accept, &state.network_id, max_clock_drift, tx_limits, crypto_cfg.as_ref(), ); "Valid");
 
         let fail_hash = tx_fail.as_ref().hash_as_entrypoint();
         let accept_hash = tx_accept.as_ref().hash_as_entrypoint();
 
         // Creating a block of where first transaction must fail and second one fully executed
         let transactions = vec![tx_fail, tx_accept];
-        let unverified_block = BlockBuilder::new(transactions)
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(alice_keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new(transactions) .chain(0, state.view().latest_block().as_deref()) .sign(alice_keypair.private_key()) .unpack(|_| {}));
 
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
         state_block.commit().unwrap();
 
         let block_ref = valid_block.as_ref();
-        let outcomes: Vec<_> = block_ref
-            .entrypoint_hashes()
-            .zip(block_ref.results())
-            .collect();
+        let outcomes: Vec<_> = block_test_expr!(value => block_ref .entrypoint_hashes() .zip(block_ref.results()) .collect());
 
-        let lookup = |target: &_, msg: &str| {
-            outcomes
-                .iter()
-                .find(|(hash, _)| hash == target)
-                .unwrap_or_else(|| panic!("missing result for {msg}"))
-                .1
-                .as_ref()
-        };
+        let lookup = block_test_expr!(value => |target: &_, msg: &str| { outcomes .iter() .find(|(hash, _)| hash == target) .unwrap_or_else(|| panic!("missing result for {msg}")) .1 .as_ref() });
 
         let fail_result = lookup(&fail_hash, "fail tx");
         assert!(fail_result.is_err(), "Failing tx must be rejected");
         let accept_result = lookup(&accept_hash, "accept tx");
-        assert!(
-            accept_result.is_ok(),
-            "Second tx must succeed, got {accept_result:?}"
-        );
+        block_test_check!(bool => accept_result.is_ok(), "Second tx must succeed, got {accept_result:?}");
     }
 
     #[test]
     fn rejected_live_batch_business_execution_still_charges_nexus_fee() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
+        let _guard = block_test_result!(ok => crate::sumeragi::status::nexus_fee_test_lock() .lock(); "nexus fee test lock");
         crate::sumeragi::status::reset_nexus_economics_for_tests();
 
         let chain_id = ChainId::from("rejected-live-batch-fee-test");
@@ -33744,32 +25120,11 @@ seiyaku DynamicTarget {
         let domain = Domain::new(domain_id.clone()).build(&payer_id);
         let payer = Account::new(payer_id.clone()).build(&payer_id);
         let sink = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_definition_id = AssetDefinitionId::derive_from_components(
-            domain_id,
-            "xor".parse().expect("asset name"),
-        );
-        let asset_definition = AssetDefinition::numeric(
-            asset_definition_id.clone(),
-            "xor".to_owned(),
-            iroha_data_model::asset::AssetBalancePolicy::Global,
-            None,
-        )
-        .build(&payer_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_definition_id.clone(), payer_id.clone()),
-            Quantity::from(10_u32),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_definition_id.clone(), sink_id.clone()),
-            Quantity::zero(),
-        );
-        let world = test_world_with_assets(
-            [domain],
-            [payer, sink],
-            [asset_definition],
-            [payer_asset, sink_asset],
-            [],
-        );
+        let asset_definition_id = block_test_expr!(value => AssetDefinitionId::derive_from_components( domain_id, "xor".parse().expect("asset name"), ));
+        let asset_definition = block_test_expr!(value => AssetDefinition::numeric( asset_definition_id.clone(), "xor".to_owned(), iroha_data_model::asset::AssetBalancePolicy::Global, None, ) .build(&payer_id));
+        let payer_asset = block_test_expr!(value => Asset::new( AssetId::of(asset_definition_id.clone(), payer_id.clone()), Quantity::from(10_u32), ));
+        let sink_asset = block_test_expr!(value => Asset::new( AssetId::of(asset_definition_id.clone(), sink_id.clone()), Quantity::zero(), ));
+        let world = block_test_expr!(value => test_world_with_assets( [domain], [payer, sink], [asset_definition], [payer_asset, sink_asset], [], ));
         let kura = Arc::new(Kura::blank_kura_for_testing());
         let query_handle = LiveQueryStore::start_test();
         let mut state =
@@ -33785,98 +25140,45 @@ seiyaku DynamicTarget {
             nexus.fees.fee_asset_id = asset_definition_id.to_string();
             nexus.fees.fee_sink_account_id = sink_id.to_string();
         }
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.world.view();
-            let params = state_view.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
+        let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
         let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
         let (_leader_public, leader_private) = leader.into_parts();
-        let latest_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-            header.set_height(nonzero!(1_u64));
-        });
+        let latest_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); }));
         let latest_signed: SignedBlock = latest_valid.into();
 
         let created_domain_id = DomainId::try_new("fee-created", "universal").unwrap();
         let create_domain = Register::domain(Domain::new(created_domain_id.clone()));
         let fail_instruction =
             Unregister::domain(DomainId::try_new("missing-domain", "universal").unwrap());
-        let fee_payment = iroha_data_model::transaction::FeePaymentIntent::authority(
-            vec![iroha_data_model::transaction::FeeChargeLimit::new(
-                iroha_data_model::transaction::FeeChargeKind::Nexus,
-                asset_definition_id.clone(),
-                Quantity::from(1_u32),
-            )],
-            None,
-        );
+        let fee_payment = block_test_expr!(value => iroha_data_model::transaction::FeePaymentIntent::authority( vec![iroha_data_model::transaction::FeeChargeLimit::new( iroha_data_model::transaction::FeeChargeKind::Nexus, asset_definition_id.clone(), Quantity::from(1_u32), )], None, ));
         let mut builder = TransactionBuilder::new(state.network_id, payer_id.clone(), fee_payment);
         builder.set_creation_time(Duration::from_millis(0));
-        let tx = builder
-            .with_executable(Executable::Batch(
-                vec![
-                    ExecutableBatchItem::Instruction(create_domain.into()),
-                    ExecutableBatchItem::Instruction(fail_instruction.into()),
-                ]
-                .into(),
-            ))
-            .sign(payer_keypair.private_key());
-        let tx = accept_transaction_at_mock_time(
-            tx,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            state.crypto().as_ref(),
-            Duration::from_millis(10),
-        )
-        .expect("transaction should pass stateless admission");
+        let tx = block_test_expr!(value => builder .with_executable(Executable::Batch( vec![ ExecutableBatchItem::Instruction(create_domain.into()), ExecutableBatchItem::Instruction(fail_instruction.into()), ] .into(), )) .sign(payer_keypair.private_key()));
+        let tx = block_test_result!(ok => accept_transaction_at_mock_time( tx, &state.network_id, max_clock_drift, tx_limits, state.crypto().as_ref(), Duration::from_millis(10), ); "transaction should pass stateless admission");
 
         let (_block_handle, block_time_source) = TimeSource::new_mock(Duration::from_millis(10));
-        let unverified_block = BlockBuilder::new_with_time_source(vec![tx], block_time_source)
-            .chain(1, Some(&latest_signed))
-            .sign(payer_keypair.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![tx], block_time_source) .chain(1, Some(&latest_signed)) .sign(payer_keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(unverified_block.header);
-        let valid_block = unverified_block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
+        let valid_block = block_test_expr!(value => unverified_block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
 
-        assert_eq!(
-            valid_block.as_ref().errors().next().map(|(idx, _)| idx),
-            Some(0)
-        );
-        let first_error = valid_block
-            .as_ref()
-            .errors()
-            .next()
-            .map(|(_, err)| format!("{err:?}"));
+        block_test_check!(eq => valid_block.as_ref().errors().next().map(|(idx, _)| idx), Some(0));
+        let first_error = block_test_expr!(value => valid_block .as_ref() .errors() .next() .map(|(_, err)| format!("{err:?}")));
         let assets = state_block.world.assets();
-        let payer_balance = assets
-            .get(&AssetId::of(asset_definition_id.clone(), payer_id))
-            .expect("payer balance exists")
+        let payer_balance = block_test_result!(ok => assets .get(&AssetId::of(asset_definition_id.clone(), payer_id)); "payer balance exists")
             .0
             .to_string();
-        let sink_balance = assets
-            .get(&AssetId::of(asset_definition_id, sink_id))
-            .expect("sink balance exists")
+        let sink_balance = block_test_result!(ok => assets .get(&AssetId::of(asset_definition_id, sink_id)); "sink balance exists")
             .0
             .to_string();
 
-        assert_eq!(
-            payer_balance, "9",
-            "rejected mixed batch must still pay its Nexus fee; tx error: {first_error:?}"
-        );
+        block_test_check!(eq => payer_balance, "9", "rejected mixed batch must still pay its Nexus fee; tx error: {first_error:?}");
         assert_eq!(sink_balance, "0");
-        assert!(
-            state_block.world.domain(&created_domain_id).is_err(),
-            "failed transaction state changes must still be rolled back"
-        );
+        block_test_check!(bool => state_block.world.domain(&created_domain_id).is_err(), "failed transaction state changes must still be rolled back");
     }
 
     #[test]
     fn rejected_contract_only_batch_vm_error_still_charges_nexus_fee() {
-        let _guard = crate::sumeragi::status::nexus_fee_test_lock()
-            .lock()
-            .expect("nexus fee test lock");
+        let _guard = block_test_result!(ok => crate::sumeragi::status::nexus_fee_test_lock() .lock(); "nexus fee test lock");
         crate::sumeragi::status::reset_nexus_economics_for_tests();
 
         let chain_id = ChainId::from("rejected-contract-batch-fee-test");
@@ -33886,28 +25188,11 @@ seiyaku DynamicTarget {
         let domain = Domain::new(domain_id.clone()).build(&payer_id);
         let payer = Account::new(payer_id.clone()).build(&payer_id);
         let sink = Account::new(sink_id.clone()).build(&sink_id);
-        let asset_definition_id = AssetDefinitionId::derive_from_components(
-            domain_id,
-            "xor".parse().expect("asset name"),
-        );
-        let asset_definition = AssetDefinition::numeric(
-            asset_definition_id.clone(),
-            "xor".to_owned(),
-            iroha_data_model::asset::AssetBalancePolicy::Global,
-            None,
-        )
-        .build(&payer_id);
-        let payer_asset = Asset::new(
-            AssetId::of(asset_definition_id.clone(), payer_id.clone()),
-            Quantity::from(10_u32),
-        );
-        let sink_asset = Asset::new(
-            AssetId::of(asset_definition_id.clone(), sink_id.clone()),
-            Quantity::zero(),
-        );
-        let (program, manifest) = ivm::KotodamaCompiler::new()
-            .compile_source_with_manifest(
-                r#"
+        let asset_definition_id = block_test_expr!(value => AssetDefinitionId::derive_from_components( domain_id, "xor".parse().expect("asset name"), ));
+        let asset_definition = block_test_expr!(value => AssetDefinition::numeric( asset_definition_id.clone(), "xor".to_owned(), iroha_data_model::asset::AssetBalancePolicy::Global, None, ) .build(&payer_id));
+        let payer_asset = block_test_expr!(value => Asset::new( AssetId::of(asset_definition_id.clone(), payer_id.clone()), Quantity::from(10_u32), ));
+        let sink_asset = block_test_expr!(value => Asset::new( AssetId::of(asset_definition_id.clone(), sink_id.clone()), Quantity::zero(), ));
+        let (program, manifest) = block_test_result!(ok => ivm::KotodamaCompiler::new() .compile_source_with_manifest( r#"
 seiyaku MeteredFailure {
   kotoage fn run() authorize("CanInvokeContractEntrypoint") {
     ledger::account::set_detail(
@@ -33917,27 +25202,11 @@ seiyaku MeteredFailure {
     );
   }
 }
-"#,
-            )
-            .expect("compile metered failure contract");
+"#, ); "compile metered failure contract");
         let code_hash = ivm::contract_code_hash(&program);
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &payer_id,
-            95,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive contract address");
+        let contract_address = block_test_result!(ok => iroha_data_model::smart_contract::ContractAddress::derive( &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" .parse() .expect("canonical test network id"), &payer_id, 95, DataSpaceId::UNIVERSAL, ); "derive contract address");
         let contract_subject = Account::new(contract_address.subject_id()).build(&payer_id);
-        let mut world = test_world_with_assets(
-            [domain],
-            [payer, sink, contract_subject],
-            [asset_definition],
-            [payer_asset, sink_asset],
-            [],
-        );
+        let mut world = block_test_expr!(value => test_world_with_assets( [domain], [payer, sink, contract_subject], [asset_definition], [payer_asset, sink_asset], [], ));
         world.contract_code.insert(code_hash, program);
         world
             .contract_manifests
@@ -33945,12 +25214,7 @@ seiyaku MeteredFailure {
         world
             .contract_instances
             .insert(contract_address.clone(), code_hash);
-        let entrypoint_permission: Permission =
-            iroha_executor_data_model::permission::smart_contract::CanInvokeContractEntrypoint {
-                contract: contract_address.clone(),
-                entrypoint: "run".to_owned(),
-            }
-            .into();
+        let entrypoint_permission: Permission = block_test_expr!(value => iroha_executor_data_model::permission::smart_contract::CanInvokeContractEntrypoint { contract: contract_address.clone(), entrypoint: "run".to_owned(), } .into());
         let mut permissions = iroha_data_model::permission::Permissions::new();
         assert!(permissions.insert(entrypoint_permission));
         world
@@ -33972,118 +25236,43 @@ seiyaku MeteredFailure {
             nexus.fees.fee_asset_id = asset_definition_id.to_string();
             nexus.fees.fee_sink_account_id = sink_id.to_string();
         }
-        let (max_clock_drift, tx_limits) = {
-            let state_view = state.world.view();
-            let params = state_view.parameters();
-            (params.sumeragi().max_clock_drift(), params.transaction())
-        };
+        let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
         let leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
         let (_leader_public, leader_private) = leader.into_parts();
-        let latest_valid = ValidBlock::new_dummy_and_modify_header(&leader_private, |header| {
-            header.set_height(nonzero!(1_u64));
-        });
+        let latest_valid = block_test_expr!(value => ValidBlock::new_dummy_and_modify_header(&leader_private, |header| { header.set_height(nonzero!(1_u64)); }));
         let latest_signed: SignedBlock = latest_valid.into();
-        let invocation = iroha_data_model::transaction::executable::ContractInvocation {
-            contract_address,
-            expected_code_hash: code_hash,
-            entrypoint: "run".to_owned(),
-            arguments: None,
-        };
-        let fee_payment = iroha_data_model::transaction::FeePaymentIntent::authority(
-            vec![iroha_data_model::transaction::FeeChargeLimit::new(
-                iroha_data_model::transaction::FeeChargeKind::Nexus,
-                asset_definition_id.clone(),
-                Quantity::from(1_u32),
-            )],
-            core::num::NonZeroU64::new(10),
-        );
+        let invocation = block_test_expr!(value => iroha_data_model::transaction::executable::ContractInvocation { contract_address, expected_code_hash: code_hash, entrypoint: "run".to_owned(), arguments: None, });
+        let fee_payment = block_test_expr!(value => iroha_data_model::transaction::FeePaymentIntent::authority( vec![iroha_data_model::transaction::FeeChargeLimit::new( iroha_data_model::transaction::FeeChargeKind::Nexus, asset_definition_id.clone(), Quantity::from(1_u32), )], core::num::NonZeroU64::new(10), ));
         let mut builder = TransactionBuilder::new(state.network_id, payer_id.clone(), fee_payment);
         builder.set_creation_time(Duration::from_millis(0));
-        let tx = builder
-            .with_executable(Executable::Batch(
-                vec![ExecutableBatchItem::ContractCall(invocation)].into(),
-            ))
-            .sign(payer_keypair.private_key());
-        let tx = accept_transaction_at_mock_time(
-            tx,
-            &state.network_id,
-            max_clock_drift,
-            tx_limits,
-            state.crypto().as_ref(),
-            Duration::from_millis(10),
-        )
-        .expect("transaction should pass stateless admission");
+        let tx = block_test_expr!(value => builder .with_executable(Executable::Batch( vec![ExecutableBatchItem::ContractCall(invocation)].into(), )) .sign(payer_keypair.private_key()));
+        let tx = block_test_result!(ok => accept_transaction_at_mock_time( tx, &state.network_id, max_clock_drift, tx_limits, state.crypto().as_ref(), Duration::from_millis(10), ); "transaction should pass stateless admission");
 
         let (_block_handle, block_time_source) = TimeSource::new_mock(Duration::from_millis(10));
-        let block = BlockBuilder::new_with_time_source(vec![tx], block_time_source)
-            .chain(1, Some(&latest_signed))
-            .sign(payer_keypair.private_key())
-            .unpack(|_| {});
+        let block = block_test_expr!(value => BlockBuilder::new_with_time_source(vec![tx], block_time_source) .chain(1, Some(&latest_signed)) .sign(payer_keypair.private_key()) .unpack(|_| {}));
         let mut state_block = state.block(block.header());
-        let valid = block
-            .validate_and_record_transactions(&mut state_block)
-            .unpack(|_| {});
-        let error = valid
-            .as_ref()
-            .errors()
-            .next()
-            .map(|(_, error)| error)
-            .expect("the gas-capped contract call must fail");
-        assert!(
-            matches!(
-                error,
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message))
-                    if message.contains("gas")
-            ),
-            "unexpected VM rejection: {error:?}"
-        );
+        let valid = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+        let error = block_test_result!(ok => valid .as_ref() .errors() .next() .map(|(_, error)| error); "the gas-capped contract call must fail");
+        block_test_check!(bool => matches!( error, TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) if message.contains("gas") ), "unexpected VM rejection: {error:?}");
 
         let assets = state_block.world.assets();
-        let payer_balance = assets
-            .get(&AssetId::of(asset_definition_id, payer_id.clone()))
-            .expect("payer balance exists")
+        let payer_balance = block_test_result!(ok => assets .get(&AssetId::of(asset_definition_id, payer_id.clone())); "payer balance exists")
             .0
             .to_string();
-        assert_eq!(
-            payer_balance, "9",
-            "failed contract VM work must remain chargeable"
-        );
-        assert!(
-            (1..=10).contains(&state_block.gas_used_in_block),
-            "failed contract VM work must retain its deterministic metered consumption, observed {}",
-            state_block.gas_used_in_block
-        );
+        block_test_check!(eq => payer_balance, "9", "failed contract VM work must remain chargeable");
+        block_test_check!(bool => (1..=10).contains(&state_block.gas_used_in_block), "failed contract VM work must retain its deterministic metered consumption, observed {}", state_block.gas_used_in_block);
         let marker: Name = "must_not_be_written".parse().expect("marker name");
-        assert!(
-            state_block
-                .world
-                .account(&payer_id)
-                .expect("payer account")
-                .metadata()
-                .get(&marker)
-                .is_none(),
-            "contract business effects must roll back on VM failure"
-        );
+        block_test_check!(bool => state_block .world .account(&payer_id) .expect("payer account") .metadata() .get(&marker) .is_none(), "contract business effects must roll back on VM failure");
     }
 
     #[test]
     fn successful_live_batches_accumulate_parent_block_gas() {
         for parallel_apply in [false, true] {
-            let chain_id = ChainId::try_from(format!("live-batch-parent-gas-{parallel_apply}"))
-                .expect("canonical live-batch test chain id");
+            let chain_id = block_test_result!(ok => ChainId::try_from(format!("live-batch-parent-gas-{parallel_apply}")); "canonical live-batch test chain id");
             let (authority, keypair) = gen_account_in("wonderland");
             let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
-            let world = World::with(
-                [Domain::new(domain_id).build(&authority)],
-                [Account::new(authority.clone()).build(&authority)],
-                [],
-            );
-            let mut state = State::new_with_chain_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-                chain_id.clone(),
-            );
+            let world = block_test_expr!(value => World::with( [Domain::new(domain_id).build(&authority)], [Account::new(authority.clone()).build(&authority)], [], ));
+            let mut state = block_test_expr!(value => State::new_with_chain_for_testing( world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), chain_id.clone(), ));
             install_test_lane_manifests(&state);
             let mut pipeline = state.pipeline.clone();
             pipeline.parallel_apply = parallel_apply;
@@ -34097,79 +25286,20 @@ seiyaku MeteredFailure {
                 crate::gas::meter_instructions(core::slice::from_ref(&log_instruction));
             assert!(expected_gas > 0, "the fixture must consume gas");
 
-            let (max_clock_drift, tx_limits) = {
-                let state_view = state.world.view();
-                let params = state_view.parameters();
-                (params.sumeragi().max_clock_drift(), params.transaction())
-            };
-            let transactions = [0_u64, 1_u64]
-                .into_iter()
-                .map(|creation_time_ms| {
-                    let mut builder = TransactionBuilder::new(
-                        state.network_id,
-                        authority.clone(),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    );
-                    builder.set_creation_time(Duration::from_millis(creation_time_ms));
-                    let transaction = builder
-                        .with_executable(Executable::Batch(
-                            vec![ExecutableBatchItem::Instruction(log_instruction.clone())].into(),
-                        ))
-                        .sign(keypair.private_key());
-                    accept_transaction_at_mock_time(
-                        transaction,
-                        &state.network_id,
-                        max_clock_drift,
-                        tx_limits,
-                        state.crypto().as_ref(),
-                        Duration::from_millis(10),
-                    )
-                    .expect("batch must pass stateless admission")
-                })
-                .collect::<Vec<_>>();
+            let (max_clock_drift, tx_limits) = block_test_expr!(value => { let state_view = state.world.view(); let params = state_view.parameters(); (params.sumeragi().max_clock_drift(), params.transaction()) });
+            let transactions = block_test_expr!(value => [0_u64, 1_u64] .into_iter() .map(|creation_time_ms| { let mut builder = TransactionBuilder::new( state.network_id, authority.clone(), iroha_data_model::transaction::FeePaymentIntent::authority( Vec::new(), None, ), ); builder.set_creation_time(Duration::from_millis(creation_time_ms)); let transaction = builder .with_executable(Executable::Batch( vec![ExecutableBatchItem::Instruction(log_instruction.clone())].into(), )) .sign(keypair.private_key()); block_test_result!(ok => accept_transaction_at_mock_time( transaction, &state.network_id, max_clock_drift, tx_limits, state.crypto().as_ref(), Duration::from_millis(10), ); "batch must pass stateless admission") }) .collect::<Vec<_>>());
 
-            let block = BlockBuilder::new(transactions)
-                .chain(0, None)
-                .sign(keypair.private_key())
-                .unpack(|_| {});
+            let block = block_test_expr!(value => BlockBuilder::new(transactions) .chain(0, None) .sign(keypair.private_key()) .unpack(|_| {}));
             let mut state_block = state.block(block.header());
             state_block.gas_limit_per_block = expected_gas;
-            let valid = block
-                .validate_and_record_transactions(&mut state_block)
-                .unpack(|_| {});
-            let results = valid
-                .as_ref()
-                .results()
-                .map(|result| result.0.clone())
-                .collect::<Vec<_>>();
+            let valid = block_test_expr!(value => block .validate_and_record_transactions(&mut state_block) .unpack(|_| {}));
+            let results = block_test_expr!(value => valid .as_ref() .results() .map(|result| result.0.clone()) .collect::<Vec<_>>());
             let successes = results.iter().filter(|result| result.is_ok()).count();
-            let gas_limit_rejections = results
-                .iter()
-                .filter(|result| {
-                    matches!(
-                        result,
-                        Err(TransactionRejectionReason::Validation(
-                            ValidationFail::NotPermitted(message)
-                        )) if message.contains("block gas limit exceeded")
-                    )
-                })
-                .count();
+            let gas_limit_rejections = block_test_expr!(value => results .iter() .filter(|result| { matches!( result, Err(TransactionRejectionReason::Validation( ValidationFail::NotPermitted(message) )) if message.contains("block gas limit exceeded") ) }) .count());
 
-            assert_eq!(
-                successes, 1,
-                "only one live batch may fit with parallel_apply={parallel_apply}: {results:?}"
-            );
-            assert_eq!(
-                gas_limit_rejections, 1,
-                "the second live batch must observe parent gas with parallel_apply={parallel_apply}: {results:?}"
-            );
-            assert_eq!(
-                state_block.gas_used_in_block, expected_gas,
-                "successful live-batch gas must be retained by the parent block"
-            );
+            block_test_check!(eq => successes, 1, "only one live batch may fit with parallel_apply={parallel_apply}: {results:?}");
+            block_test_check!(eq => gas_limit_rejections, 1, "the second live batch must observe parent gas with parallel_apply={parallel_apply}: {results:?}");
+            block_test_check!(eq => state_block.gas_used_in_block, expected_gas, "successful live-batch gas must be retained by the parent block");
         }
     }
 
@@ -34191,24 +25321,14 @@ seiyaku MeteredFailure {
         use crate::sumeragi::network_topology::Topology;
 
         // 3 BLS peers
-        let kp0 = KeyPair::try_from_seed(b"seed0".to_vec(), Algorithm::BlsNormal)
-            .expect("test BLS validator keypair should be valid");
-        let kp1 = KeyPair::try_from_seed(b"seed1".to_vec(), Algorithm::BlsNormal)
-            .expect("test BLS validator keypair should be valid");
-        let kp2 = KeyPair::try_from_seed(b"seed2".to_vec(), Algorithm::BlsNormal)
-            .expect("test BLS validator keypair should be valid");
-        let peers = vec![
-            PeerId::new(kp0.public_key().clone()),
-            PeerId::new(kp1.public_key().clone()),
-            PeerId::new(kp2.public_key().clone()),
-        ];
+        let kp0 = block_test_result!(ok => KeyPair::try_from_seed(b"seed0".to_vec(), Algorithm::BlsNormal); "test BLS validator keypair should be valid");
+        let kp1 = block_test_result!(ok => KeyPair::try_from_seed(b"seed1".to_vec(), Algorithm::BlsNormal); "test BLS validator keypair should be valid");
+        let kp2 = block_test_result!(ok => KeyPair::try_from_seed(b"seed2".to_vec(), Algorithm::BlsNormal); "test BLS validator keypair should be valid");
+        let peers = block_test_expr!(value => vec![ PeerId::new(kp0.public_key().clone()), PeerId::new(kp1.public_key().clone()), PeerId::new(kp2.public_key().clone()), ]);
         let topology = Topology::new(peers);
 
         // Build SignedBlock signed by all
-        let unverified_block = BlockBuilder::new(vec![dummy_accepted_transaction()])
-            .chain(0, None)
-            .sign(kp0.private_key())
-            .unpack(|_| {});
+        let unverified_block = block_test_expr!(value => BlockBuilder::new(vec![dummy_accepted_transaction()]) .chain(0, None) .sign(kp0.private_key()) .unpack(|_| {}));
         let mut vb = ValidBlock::new_unverified_for_tests(unverified_block.into());
         vb.sign(&kp1, &topology);
         vb.sign(&kp2, &topology);
@@ -34218,10 +25338,7 @@ seiyaku MeteredFailure {
 
     #[test]
     fn signature_error_maps_inactive_consensus_key_reason() {
-        assert_eq!(
-            map_sig_err_to_reason(&SignatureVerificationError::InactiveConsensusKey),
-            error::BlockRejectionReason::InactiveConsensusKey
-        );
+        block_test_check!(eq => map_sig_err_to_reason(&SignatureVerificationError::InactiveConsensusKey), error::BlockRejectionReason::InactiveConsensusKey);
     }
 }
 
@@ -34257,30 +25374,19 @@ mod committed_teu_tests {
     fn committed_teu_attribution_uses_supplied_routes_not_cached_hints() {
         let stale_hint_lane = LaneId::new(99);
         let fresh_lane = LaneId::new(1);
-        let routes = [
-            crate::queue::RoutingDecision::new(fresh_lane, DataSpaceId::UNIVERSAL),
-            crate::queue::RoutingDecision::new(fresh_lane, DataSpaceId::UNIVERSAL),
-            crate::queue::RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL),
-        ];
+        let routes = block_test_expr!(value => [ crate::queue::RoutingDecision::new(fresh_lane, DataSpaceId::UNIVERSAL), crate::queue::RoutingDecision::new(fresh_lane, DataSpaceId::UNIVERSAL), crate::queue::RoutingDecision::new(LaneId::new(2), DataSpaceId::UNIVERSAL), ]);
 
         let committed = committed_teu_by_lane_from_routes(routes.iter(), [7, 11, 5]);
 
         assert_eq!(committed.get(&fresh_lane), Some(&18));
         assert_eq!(committed.get(&LaneId::new(2)), Some(&5));
-        assert_eq!(
-            committed.get(&stale_hint_lane),
-            None,
-            "committed telemetry must be derived from validated block routes"
-        );
+        block_test_check!(eq => committed.get(&stale_hint_lane), None, "committed telemetry must be derived from validated block routes");
     }
 
     #[test]
     fn committed_teu_attribution_saturates_instead_of_wrapping() {
         let lane = LaneId::new(7);
-        let routes = [
-            crate::queue::RoutingDecision::new(lane, DataSpaceId::UNIVERSAL),
-            crate::queue::RoutingDecision::new(lane, DataSpaceId::UNIVERSAL),
-        ];
+        let routes = block_test_expr!(value => [ crate::queue::RoutingDecision::new(lane, DataSpaceId::UNIVERSAL), crate::queue::RoutingDecision::new(lane, DataSpaceId::UNIVERSAL), ]);
 
         let committed = committed_teu_by_lane_from_routes(routes.iter(), [u64::MAX, 1]);
 

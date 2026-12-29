@@ -59,19 +59,29 @@ fn assert_capacity_failure(output: std::process::Output, expected: &str, output_
     );
 }
 
-#[test]
-fn capacity_declaration_cli_produces_canonical_outputs() {
-    let temp = tempdir().expect("tempdir");
-    let spec_path = temp.path().join("declaration_spec.json");
-    fs::write(&spec_path, SPEC_JSON.trim_start().as_bytes()).expect("write spec");
+struct CapacityOutputs {
+    bytes: Vec<u8>,
+    base64: String,
+    summary: Value,
+}
 
-    let json_out = temp.path().join("summary.json");
-    let b64_out = temp.path().join("declaration.b64");
-    let norito_out = temp.path().join("declaration.to");
+fn run_capacity_fixture(
+    temp: &TempDir,
+    subcommand: &str,
+    spec_name: &str,
+    spec: &str,
+    base64_name: &str,
+    norito_name: &str,
+    summary_name: &str,
+) -> CapacityOutputs {
+    let spec_path = write_spec(temp, spec_name, spec);
+    let json_out = temp.path().join(summary_name);
+    let b64_out = temp.path().join(base64_name);
+    let norito_out = temp.path().join(norito_name);
 
     let mut cmd = cargo_bin_cmd!("sorafs_manifest_builder");
     cmd.arg("capacity")
-        .arg("declaration")
+        .arg(subcommand)
         .arg(format!("--spec={}", spec_path.display()))
         .arg(format!("--json-out={}", json_out.display()))
         .arg(format!("--base64-out={}", b64_out.display()))
@@ -79,16 +89,39 @@ fn capacity_declaration_cli_produces_canonical_outputs() {
         .arg("--quiet");
     cmd.assert().success();
 
-    let base64_text = fs::read_to_string(&b64_out).expect("read base64");
-    let base64_trimmed = base64_text.trim();
-    let norito_bytes = fs::read(&norito_out).expect("read norito bytes");
-    let decoded_bytes = BASE64_STD
-        .decode(base64_trimmed.as_bytes())
-        .expect("decode base64");
-    assert_eq!(decoded_bytes, norito_bytes);
+    let base64 = fs::read_to_string(&b64_out)
+        .expect("read base64")
+        .trim()
+        .to_owned();
+    let bytes = fs::read(&norito_out).expect("read norito bytes");
+    assert_eq!(
+        BASE64_STD.decode(base64.as_bytes()).expect("decode base64"),
+        bytes
+    );
+    let summary =
+        json::from_slice(&fs::read(json_out).expect("read summary")).expect("parse summary json");
+    CapacityOutputs {
+        bytes,
+        base64,
+        summary,
+    }
+}
+
+#[test]
+fn capacity_declaration_cli_produces_canonical_outputs() {
+    let temp = tempdir().expect("tempdir");
+    let outputs = run_capacity_fixture(
+        &temp,
+        "declaration",
+        "declaration_spec.json",
+        SPEC_JSON,
+        "declaration.b64",
+        "declaration.to",
+        "summary.json",
+    );
 
     let declaration: CapacityDeclarationV1 =
-        decode_from_bytes(&norito_bytes).expect("decode capacity declaration");
+        decode_from_bytes(&outputs.bytes).expect("decode capacity declaration");
     assert_eq!(declaration.provider_id, [0x11; 32]);
     assert_eq!(declaration.stake.stake_amount.to_string(), "5000");
     assert_eq!(declaration.committed_capacity_gib, 500);
@@ -96,9 +129,8 @@ fn capacity_declaration_cli_produces_canonical_outputs() {
     assert_eq!(declaration.lane_commitments.len(), 1);
     assert_eq!(declaration.metadata.len(), 1);
 
-    let summary_bytes = fs::read(&json_out).expect("read summary");
-    let summary_value: Value = json::from_slice(&summary_bytes).expect("parse summary json");
-    let summary_obj = summary_value
+    let summary_obj = outputs
+        .summary
         .as_object()
         .expect("summary must be an object");
     assert_eq!(
@@ -120,7 +152,7 @@ fn capacity_declaration_cli_produces_canonical_outputs() {
             .get("declaration_b64")
             .and_then(Value::as_str)
             .unwrap(),
-        base64_trimmed
+        outputs.base64
     );
 }
 
@@ -266,74 +298,23 @@ fn capacity_specs_reject_noncanonical_public_fields() {
     }
 }
 
-const SPEC_JSON: &str = r#"
-{
-  "provider_id_hex": "1111111111111111111111111111111111111111111111111111111111111111",
-  "stake": {
-    "pool_id_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "stake_amount": "5000"
-  },
-  "committed_capacity_gib": 500,
-  "chunker_commitments": [
-    {
-      "profile_handle": "sorafs.sf1@1.0.0",
-      "profile_aliases": ["sorafs.sf1@1.0.0", "sorafs-sf1"],
-      "committed_gib": 500,
-      "capability_refs": ["torii_gateway", "chunk_range_fetch"]
-    }
-  ],
-  "lane_commitments": [
-    { "lane_id": "global", "max_gib": 500 }
-  ],
-  "pricing": {
-    "currency": "xor",
-    "rate_per_gib_hour_milliu": 12,
-    "min_commitment_hours": 24,
-    "notes": "primary capacity tranche"
-  },
-  "valid_from": 1700000000,
-  "valid_until": 1700086400,
-  "metadata": {
-    "region": "global"
-  },
-  "record_window": {
-    "registered_epoch": 1700000000,
-    "valid_from_epoch": 1700000000,
-    "valid_until_epoch": 1700086400
-  }
-}
-"#;
+const SPEC_JSON: &str = include_str!("fixtures/v1/capacity-01.json");
 
 #[test]
 fn capacity_telemetry_cli_produces_canonical_outputs() {
     let temp = tempdir().expect("tempdir");
-    let spec_path = temp.path().join("telemetry_spec.json");
-    fs::write(&spec_path, TELEMETRY_JSON.trim_start().as_bytes()).expect("write spec");
-
-    let json_out = temp.path().join("telemetry_summary.json");
-    let b64_out = temp.path().join("telemetry.b64");
-    let norito_out = temp.path().join("telemetry.to");
-
-    let mut cmd = cargo_bin_cmd!("sorafs_manifest_builder");
-    cmd.arg("capacity")
-        .arg("telemetry")
-        .arg(format!("--spec={}", spec_path.display()))
-        .arg(format!("--json-out={}", json_out.display()))
-        .arg(format!("--base64-out={}", b64_out.display()))
-        .arg(format!("--norito-out={}", norito_out.display()))
-        .arg("--quiet");
-    cmd.assert().success();
-
-    let base64_text = fs::read_to_string(&b64_out).expect("read base64");
-    let base64_trimmed = base64_text.trim();
-    let norito_bytes = fs::read(&norito_out).expect("read norito bytes");
-    let decoded_bytes = BASE64_STD
-        .decode(base64_trimmed.as_bytes())
-        .expect("decode base64");
-    assert_eq!(decoded_bytes, norito_bytes);
+    let outputs = run_capacity_fixture(
+        &temp,
+        "telemetry",
+        "telemetry_spec.json",
+        TELEMETRY_JSON,
+        "telemetry.b64",
+        "telemetry.to",
+        "telemetry_summary.json",
+    );
 
     let telemetry: CapacityTelemetryV1 =
-        decode_from_bytes(&decoded_bytes).expect("decode capacity telemetry");
+        decode_from_bytes(&outputs.bytes).expect("decode capacity telemetry");
     assert_eq!(telemetry.provider_id, [0x33; 32]);
     assert_eq!(telemetry.epoch_start, 1_700_000_000);
     assert_eq!(telemetry.epoch_end, 1_700_000_360);
@@ -345,9 +326,7 @@ fn capacity_telemetry_cli_produces_canonical_outputs() {
     assert_eq!(telemetry.por_success_percent_milli, 99_000);
     assert_eq!(telemetry.notes.as_deref(), Some("weekly snapshot"));
 
-    let summary_bytes = fs::read(&json_out).expect("read summary");
-    let summary_value: Value = json::from_slice(&summary_bytes).expect("parse summary json");
-    let summary_obj = summary_value.as_object().expect("summary must be object");
+    let summary_obj = outputs.summary.as_object().expect("summary must be object");
     assert_eq!(
         summary_obj
             .get("provider_id_hex")
@@ -367,7 +346,7 @@ fn capacity_telemetry_cli_produces_canonical_outputs() {
             .get("telemetry_b64")
             .and_then(Value::as_str)
             .unwrap(),
-        base64_trimmed
+        outputs.base64
     );
     assert_eq!(
         summary_obj.get("notes").and_then(Value::as_str).unwrap(),
@@ -378,33 +357,18 @@ fn capacity_telemetry_cli_produces_canonical_outputs() {
 #[test]
 fn capacity_replication_order_cli_produces_canonical_outputs() {
     let temp = tempdir().expect("tempdir");
-    let spec_path = temp.path().join("replication_spec.json");
-    fs::write(&spec_path, REPLICATION_JSON.trim_start().as_bytes()).expect("write spec");
-
-    let json_out = temp.path().join("replication_summary.json");
-    let b64_out = temp.path().join("replication.b64");
-    let norito_out = temp.path().join("replication.to");
-
-    let mut cmd = cargo_bin_cmd!("sorafs_manifest_builder");
-    cmd.arg("capacity")
-        .arg("replication-order")
-        .arg(format!("--spec={}", spec_path.display()))
-        .arg(format!("--json-out={}", json_out.display()))
-        .arg(format!("--base64-out={}", b64_out.display()))
-        .arg(format!("--norito-out={}", norito_out.display()))
-        .arg("--quiet");
-    cmd.assert().success();
-
-    let base64_text = fs::read_to_string(&b64_out).expect("read base64");
-    let base64_trimmed = base64_text.trim();
-    let norito_bytes = fs::read(&norito_out).expect("read norito bytes");
-    let decoded_bytes = BASE64_STD
-        .decode(base64_trimmed.as_bytes())
-        .expect("decode base64");
-    assert_eq!(decoded_bytes, norito_bytes);
+    let outputs = run_capacity_fixture(
+        &temp,
+        "replication-order",
+        "replication_spec.json",
+        REPLICATION_JSON,
+        "replication.b64",
+        "replication.to",
+        "replication_summary.json",
+    );
 
     let order: ReplicationOrderV1 =
-        decode_from_bytes(&decoded_bytes).expect("decode replication order");
+        decode_from_bytes(&outputs.bytes).expect("decode replication order");
     assert_eq!(order.order_id, [0x44; 32]);
     assert_eq!(order.chunking_profile, "sorafs.sf1@1.0.0");
     assert_eq!(order.target_replicas, 2);
@@ -415,9 +379,7 @@ fn capacity_replication_order_cli_produces_canonical_outputs() {
     assert_eq!(order.metadata[0].key, "priority");
     assert_eq!(order.metadata[0].value, "standard");
 
-    let summary_bytes = fs::read(&json_out).expect("read summary");
-    let summary_value: Value = json::from_slice(&summary_bytes).expect("parse summary json");
-    let summary_obj = summary_value.as_object().expect("summary must be object");
+    let summary_obj = outputs.summary.as_object().expect("summary must be object");
     assert_eq!(
         summary_obj
             .get("order_id_hex")
@@ -430,7 +392,7 @@ fn capacity_replication_order_cli_produces_canonical_outputs() {
             .get("replication_order_b64")
             .and_then(Value::as_str)
             .unwrap(),
-        base64_trimmed
+        outputs.base64
     );
     let assignments = summary_obj
         .get("assignments")
@@ -468,33 +430,18 @@ fn capacity_cli_rejects_retired_request_output_and_complete_subcommand() {
 #[test]
 fn capacity_dispute_cli_produces_canonical_outputs() {
     let temp = tempdir().expect("tempdir");
-    let spec_path = temp.path().join("dispute_spec.json");
-    fs::write(&spec_path, DISPUTE_JSON.trim_start().as_bytes()).expect("write spec");
-
-    let json_out = temp.path().join("dispute_summary.json");
-    let b64_out = temp.path().join("dispute.b64");
-    let norito_out = temp.path().join("dispute.to");
-
-    let mut cmd = cargo_bin_cmd!("sorafs_manifest_builder");
-    cmd.arg("capacity")
-        .arg("dispute")
-        .arg(format!("--spec={}", spec_path.display()))
-        .arg(format!("--json-out={}", json_out.display()))
-        .arg(format!("--base64-out={}", b64_out.display()))
-        .arg(format!("--norito-out={}", norito_out.display()))
-        .arg("--quiet");
-    cmd.assert().success();
-
-    let base64_text = fs::read_to_string(&b64_out).expect("read base64");
-    let base64_trimmed = base64_text.trim();
-    let norito_bytes = fs::read(&norito_out).expect("read norito bytes");
-    let decoded_bytes = BASE64_STD
-        .decode(base64_trimmed.as_bytes())
-        .expect("decode base64");
-    assert_eq!(decoded_bytes, norito_bytes);
+    let outputs = run_capacity_fixture(
+        &temp,
+        "dispute",
+        "dispute_spec.json",
+        DISPUTE_JSON,
+        "dispute.b64",
+        "dispute.to",
+        "dispute_summary.json",
+    );
 
     let dispute: CapacityDisputeV1 =
-        decode_from_bytes(&decoded_bytes).expect("decode capacity dispute");
+        decode_from_bytes(&outputs.bytes).expect("decode capacity dispute");
     assert_eq!(dispute.provider_id, [0x22; 32]);
     assert_eq!(dispute.complainant_id, [0xEE; 32]);
     assert_eq!(dispute.replication_order_id, Some([0xAB; 32]));
@@ -515,9 +462,8 @@ fn capacity_dispute_cli_produces_canonical_outputs() {
         "Provider failed to ingest replication order within SLA."
     );
 
-    let summary_bytes = fs::read(&json_out).expect("read summary");
-    let summary_value: Value = json::from_slice(&summary_bytes).expect("parse summary json");
-    let summary_obj = summary_value
+    let summary_obj = outputs
+        .summary
         .as_object()
         .expect("summary must be an object");
     assert_eq!(
@@ -536,72 +482,12 @@ fn capacity_dispute_cli_produces_canonical_outputs() {
             .get("dispute_b64")
             .and_then(Value::as_str)
             .unwrap(),
-        base64_trimmed
+        outputs.base64
     );
 }
 
-const TELEMETRY_JSON: &str = r#"
-{
-  "provider_id_hex": "3333333333333333333333333333333333333333333333333333333333333333",
-  "epoch_start": 1700000000,
-  "epoch_end": 1700000360,
-  "declared_capacity_gib": 400,
-  "effective_capacity_gib": 380,
-  "utilised_capacity_gib": 360,
-  "successful_replications": 10,
-  "failed_replications": 1,
-  "uptime_percent_milli": 99500,
-  "por_success_percent_milli": 99000,
-  "notes": "weekly snapshot"
-}
-"#;
+const TELEMETRY_JSON: &str = include_str!("fixtures/v1/capacity-02.json");
 
-const REPLICATION_JSON: &str = r#"
-{
-  "order_id_hex": "4444444444444444444444444444444444444444444444444444444444444444",
-  "manifest_cid_hex": "aabbccdd",
-  "manifest_digest_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "chunking_profile": "sorafs.sf1@1.0.0",
-  "target_replicas": 2,
-  "assignments": [
-    {
-      "provider_id_hex": "5555555555555555555555555555555555555555555555555555555555555555",
-      "slice_gib": 100,
-      "lane": "global"
-    },
-    {
-      "provider_id_hex": "6666666666666666666666666666666666666666666666666666666666666666",
-      "slice_gib": 100,
-      "lane": "archive"
-    }
-  ],
-  "issued_at": 1700000500,
-  "deadline_at": 1700000800,
-  "sla": {
-    "ingest_deadline_secs": 900,
-    "min_availability_percent_milli": 99000,
-    "min_por_success_percent_milli": 98000
-  },
-  "metadata": {
-    "priority": "standard"
-  }
-}
-"#;
+const REPLICATION_JSON: &str = include_str!("fixtures/v1/capacity-03.json");
 
-const DISPUTE_JSON: &str = r#"
-{
-  "provider_id_hex": "2222222222222222222222222222222222222222222222222222222222222222",
-  "complainant_id_hex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-  "replication_order_id_hex": "abababababababababababababababababababababababababababababababab",
-  "kind": "replication_shortfall",
-  "submitted_epoch": 1700100000,
-  "description": "Provider failed to ingest replication order within SLA.",
-  "requested_remedy": "Slash 10% of committed stake",
-  "evidence": {
-    "digest_hex": "5555555555555555555555555555555555555555555555555555555555555555",
-    "media_type": "application/zip",
-    "uri": "https://evidence.example.com/bundle.zip",
-    "size_bytes": 1024
-  }
-}
-"#;
+const DISPUTE_JSON: &str = include_str!("fixtures/v1/capacity-04.json");

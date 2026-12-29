@@ -1,4 +1,16 @@
 #[test]
+fn aggregate_genesis_ivm_bytecode_budget_accepts_exact_limit() {
+    assert_eq!(
+        checked_genesis_ivm_bytecode_total(GENESIS_IVM_BYTECODE_MAX_TOTAL_BYTES_V1 - 1, 1)
+            .expect("exact aggregate bytecode limit must be accepted"),
+        GENESIS_IVM_BYTECODE_MAX_TOTAL_BYTES_V1
+    );
+    assert!(
+        checked_genesis_ivm_bytecode_total(GENESIS_IVM_BYTECODE_MAX_TOTAL_BYTES_V1, 1).is_err()
+    );
+}
+
+#[test]
 fn roundtrip_raw_genesis_serialization() -> Result<()> {
     let (_tmp_dir, builder) = test_builder();
     let raw = builder

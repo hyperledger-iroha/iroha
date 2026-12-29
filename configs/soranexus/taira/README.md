@@ -2009,7 +2009,7 @@ Torii. Without that overlay, `/v1/kaigi/relays` will stay empty.
 For the local `dist/taira-localnet` deployment, use:
 
 1. Build the helper used to re-sign the localnet genesis overlay:
-   - `cargo build -p iroha_kagami --example taira_kaigi_localnet --release`
+   - `cargo build -p iroha_kagami --example taira_kaigi_localnet --features dev-tools --release`
 2. Run the local bootstrap:
    - `bash configs/soranexus/taira/bootstrap_kaigi_localnet.sh`
    - the script reads the owner-held `genesis.private_key` emitted by

@@ -59,86 +59,9 @@
         }
     }
 
-    #[test]
-    fn production_equivocation_bridge_validates_persists_and_deduplicates_restart_replay() {
-        let (mut service, keys) = fixture();
-        let evidence = exact_vote_equivocation(&service, &keys);
-        service
-            .report_equivocation(evidence.clone())
-            .expect("persist valid exact equivocation evidence");
-        let shared_state = Arc::clone(&service.state);
-        assert_eq!(
-            shared_state.world.consensus_evidence.view().iter().count(),
-            1
-        );
+    sumeragi_worker_logical_case!(#[test] sumeragi_worker_case_0102, "production_equivocation_bridge_validates_persists_and_deduplicates_restart_replay", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3e27c296dce8d392b0d3eb39aad8ac09704c23f9c39ada4fbebf808a92edf8fd", "061bbe2e41255256764bd90913f9f5e7b30bba8703d0839adbb67ce117dcbbe5" => { let (mut service, keys) = fixture(); let evidence = exact_vote_equivocation(&service, &keys); service .report_equivocation(evidence.clone()) .expect("persist valid exact equivocation evidence"); let shared_state = Arc::clone(&service.state); assert_eq!( shared_state.world.consensus_evidence.view().iter().count(), 1 ); let wire::SumeragiV2Equivocation::PhaseVote { first, second } = evidence.clone() else { unreachable!("phase-vote fixture") }; service .report_equivocation(wire::SumeragiV2Equivocation::PhaseVote { first: second, second: first, }) .expect("swapped replay is an idempotent duplicate"); let (mut restarted_service, _) = fixture(); restarted_service.context = service.context.clone(); restarted_service.validator_set_pops = service.validator_set_pops.clone(); restarted_service.state = Arc::clone(&shared_state); restarted_service .report_equivocation(evidence) .expect("restart replay observes the canonical persisted key"); assert_eq!( shared_state.world.consensus_evidence.view().iter().count(), 1 ); });
 
-        let wire::SumeragiV2Equivocation::PhaseVote { first, second } = evidence.clone() else {
-            unreachable!("phase-vote fixture")
-        };
-        service
-            .report_equivocation(wire::SumeragiV2Equivocation::PhaseVote {
-                first: second,
-                second: first,
-            })
-            .expect("swapped replay is an idempotent duplicate");
-
-        let (mut restarted_service, _) = fixture();
-        restarted_service.context = service.context.clone();
-        restarted_service.validator_set_pops = service.validator_set_pops.clone();
-        restarted_service.state = Arc::clone(&shared_state);
-        restarted_service
-            .report_equivocation(evidence)
-            .expect("restart replay observes the canonical persisted key");
-        assert_eq!(
-            shared_state.world.consensus_evidence.view().iter().count(),
-            1
-        );
-    }
-
-    #[test]
-    fn production_equivocation_bridge_rejects_invalid_or_unanchored_evidence() {
-        let (mut invalid_service, invalid_keys) = fixture();
-        let mut forged = exact_vote_equivocation(&invalid_service, &invalid_keys);
-        let wire::SumeragiV2Equivocation::PhaseVote { second, .. } = &mut forged else {
-            unreachable!("phase-vote fixture")
-        };
-        second.signature[0] ^= 0x80;
-        assert!(
-            invalid_service.report_equivocation(forged).is_err(),
-            "invalid evidence must fail before persistence or reporting"
-        );
-        assert_eq!(
-            invalid_service
-                .state
-                .world
-                .consensus_evidence
-                .view()
-                .iter()
-                .count(),
-            0
-        );
-
-        let (mut foreign_context_service, foreign_keys) = fixture();
-        foreign_context_service.context.network_id =
-            crate::sumeragi::synthetic_network_id("foreign-evidence-chain");
-        let foreign_evidence = exact_vote_equivocation(&foreign_context_service, &foreign_keys);
-        assert!(
-            foreign_context_service
-                .report_equivocation(foreign_evidence)
-                .is_err(),
-            "a valid pair from an unanchored context must fail closed"
-        );
-        assert_eq!(
-            foreign_context_service
-                .state
-                .world
-                .consensus_evidence
-                .view()
-                .iter()
-                .count(),
-            0
-        );
-    }
+    sumeragi_worker_logical_case!(#[test] sumeragi_worker_case_0103, "production_equivocation_bridge_rejects_invalid_or_unanchored_evidence", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "72ca6dac3942311e3e3f45d921555a015ba5ff0a8f47fffc21463af487f43d98", "2e2a711b169f76a5f706d2178099fe780c62997e2d13be0057c45281fffa5217" => { let (mut invalid_service, invalid_keys) = fixture(); let mut forged = exact_vote_equivocation(&invalid_service, &invalid_keys); let wire::SumeragiV2Equivocation::PhaseVote { second, .. } = &mut forged else { unreachable!("phase-vote fixture") }; second.signature[0] ^= 0x80; assert!( invalid_service.report_equivocation(forged).is_err(), "invalid evidence must fail before persistence or reporting" ); assert_eq!( invalid_service .state .world .consensus_evidence .view() .iter() .count(), 0 ); let (mut foreign_context_service, foreign_keys) = fixture(); foreign_context_service.context.network_id = crate::sumeragi::synthetic_network_id("foreign-evidence-chain"); let foreign_evidence = exact_vote_equivocation(&foreign_context_service, &foreign_keys); assert!( foreign_context_service .report_equivocation(foreign_evidence) .is_err(), "a valid pair from an unanchored context must fail closed" ); assert_eq!( foreign_context_service .state .world .consensus_evidence .view() .iter() .count(), 0 ); });
 
     /// Production-shaped selected-Serve recovery shared with the runner regression.
     #[cfg(feature = "bls")]

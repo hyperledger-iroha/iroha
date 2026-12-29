@@ -150,9 +150,7 @@ fn contract_entrypoint_permission_accepts_direct_and_role_grants() {
     let authority = ALICE_ID.clone();
     let account = Account::new(authority.clone()).build(&authority);
     let world = World::with([], [account], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = state_with_blank_stores(world);
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
     let mut tx = block.transaction();
@@ -297,9 +295,7 @@ fn execute_instruction_with_ivm() {
     let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
     let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let world = World::with([domain], [alice_account], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();
@@ -474,21 +470,12 @@ fn execute_transaction_rejects_authority_argument_mismatch() {
         [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
         [],
     );
-    let state = State::new_with_chain(
-        world,
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        ChainId::from("authority-binding"),
-    );
+    let state = test_state_with_chain(world, ChainId::from("authority-binding"));
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
     let mut state_transaction = block.transaction();
-    let transaction = TransactionBuilder::new(
-        state.network_id,
-        ALICE_ID.clone(),
-        FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(Vec::new().into()))
-    .sign(ALICE_KEYPAIR.private_key());
+    let transaction = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+        .with_executable(Executable::Instructions(Vec::new().into()))
+        .sign(ALICE_KEYPAIR.private_key());
     let mut ivm_cache = IvmCache::new();
 
     let error = super::Executor::Initial
@@ -519,9 +506,7 @@ fn transaction_metadata_cannot_change_governed_executor_fuel_budget() {
         let domain: Domain = Domain::new(wonderland_domain_id).build(&ALICE_ID);
         let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
         let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+        let state = test_chain_state(world);
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(block_header);
         let mut state_tx = block.transaction();
@@ -537,14 +522,10 @@ fn transaction_metadata_cannot_change_governed_executor_fuel_budget() {
             Name::from_str("additional_fuel").expect("static name"),
             Json::new(u64::MAX),
         );
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_metadata(metadata)
-        .with_executable(Executable::Instructions(Vec::new().into()))
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+            .with_metadata(metadata)
+            .with_executable(Executable::Instructions(Vec::new().into()))
+            .sign(ALICE_KEYPAIR.private_key());
         let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
         let executor = state_tx.world.executor.clone();
 
@@ -570,9 +551,7 @@ fn executor_validation_consumes_fuel_budget() {
     let domain: Domain = Domain::new(wonderland_domain_id.clone()).build(&ALICE_ID);
     let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let world = World::with([domain], [alice_account], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();
@@ -596,9 +575,7 @@ fn executor_validation_rejects_when_budget_exhausted() {
     let executor = super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
 
     let world = World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();
@@ -869,9 +846,7 @@ fn validate_query_with_ivm() {
     let executor = super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
 
     let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let state_tx = block.transaction();
@@ -895,11 +870,7 @@ fn initial_executor_mirrors_default_private_query_permissions() {
     let bob_account = Account::new(BOB_ID.clone()).build(&BOB_ID);
     let world = World::with([], [alice_account, bob_account], []);
     let latest_block = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-    let state = State::new_for_testing(
-        world,
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-    );
+    let state = state_for_executor_testing(world);
     let mut block = state.block(latest_block.clone());
     let mut state_transaction = block.transaction();
     let executor = super::Executor::Initial;
@@ -1106,9 +1077,7 @@ fn validate_start_query_with_ivm() {
     let executor = super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
 
     let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let state_tx = block.transaction();
@@ -1137,9 +1106,7 @@ fn validate_query_rejected_by_executor() {
     let executor = super::Executor::UserProvided(super::LoadedExecutor::load(raw).expect("load"));
 
     let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let state_tx = block.transaction();
@@ -1172,9 +1139,7 @@ fn migrate_invokes_entrypoint_and_swaps_executor() {
 
     // Minimal state scaffolding
     let world = World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();
@@ -1195,12 +1160,7 @@ fn migrate_invokes_entrypoint_and_swaps_executor() {
 fn migrate_rejects_unauthorized_non_genesis_callers_before_loading_bytecode() {
     let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(Vec::new()));
     let mut executor = super::Executor::Initial;
-    let state = State::new_with_chain(
-        World::new(),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        ChainId::from("executor-mutation-boundary"),
-    );
+    let state = test_state_with_chain(World::new(), ChainId::from("executor-mutation-boundary"));
     let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_transaction = block.transaction();
@@ -1280,9 +1240,7 @@ fn migrate_applies_data_model_from_entrypoint() {
     world
         .account_permissions
         .insert(ALICE_ID.clone(), stored_permissions);
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();
@@ -1334,9 +1292,7 @@ fn migrate_fails_on_invalid_bytecode() {
     let mut executor = super::Executor::Initial;
 
     let world = World::new();
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+    let state = test_chain_state(world);
     let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(block_header);
     let mut state_tx = block.transaction();

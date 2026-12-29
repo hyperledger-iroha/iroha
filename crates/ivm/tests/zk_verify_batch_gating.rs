@@ -7,16 +7,8 @@ use ivm::{
     syscalls,
 };
 
-fn make_tlv(payload: &[u8]) -> Vec<u8> {
-    let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
-    tlv.extend_from_slice(&(PointerType::NoritoBytes as u16).to_be_bytes());
-    tlv.push(1);
-    tlv.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    tlv.extend_from_slice(payload);
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    tlv.extend_from_slice(&h);
-    tlv
-}
+mod common;
+use common::make_raw_pointer_tlv;
 
 fn decode_statuses(vm: &ivm::IVM) -> Vec<u8> {
     let output = vm
@@ -41,7 +33,7 @@ fn canonical_envelope(seed: u8) -> OpenVerifyEnvelope {
 fn verify_batch_enforces_batch_size_before_per_item_gates() {
     let payload = norito::to_bytes(&vec![canonical_envelope(1), canonical_envelope(5)])
         .expect("encode batch");
-    let tlv = make_tlv(&payload);
+    let tlv = make_raw_pointer_tlv(PointerType::NoritoBytes, &payload);
 
     let cfg = ZkHalo2Config {
         enabled: true,
@@ -66,7 +58,7 @@ fn verify_batch_enforces_batch_size_before_per_item_gates() {
 #[test]
 fn verify_batch_returns_fail_closed_status_without_verifier_registry() {
     let payload = norito::to_bytes(&vec![canonical_envelope(9)]).expect("encode batch");
-    let tlv = make_tlv(&payload);
+    let tlv = make_raw_pointer_tlv(PointerType::NoritoBytes, &payload);
 
     let cfg = ZkHalo2Config {
         enabled: true,

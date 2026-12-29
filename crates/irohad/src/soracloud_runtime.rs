@@ -37,6 +37,7 @@ use std::{
 
 use eyre::WrapErr;
 use iroha_core::soracloud_runtime::{
+    SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1,
     SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1,
     SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_FILE_V1, SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_VERSION_V1,
     SoracloudApartmentAutonomyExecutionSummaryV1, SoracloudApartmentAutonomyWorkflowStepSummaryV1,
@@ -134,9 +135,12 @@ use sorafs_car::{
     },
     compute_chunk_plan_digest_sha3, compute_por_root,
 };
+#[cfg(test)]
 use sorafs_node::store::StoredManifest;
 use tokio::{sync::RwLock as AsyncRwLock, task::JoinHandle};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+
+mod remote_stream_token_auth;
 
 const SORACLOUD_UPLOADED_MODEL_UPLOAD_KEY_VERSION_V1: u32 = 1;
 const SORACLOUD_UPLOADED_MODEL_UPLOAD_KEY_DIR: &str = "uploaded_model_keys";
@@ -170,12 +174,37 @@ const SORACLOUD_REMOTE_HYDRATION_PLAN_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
 const SORACLOUD_REMOTE_STREAM_TOKEN_MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const SORACLOUD_REMOTE_CHUNK_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const SORACLOUD_REMOTE_HYDRATION_PAGE_LIMIT: usize = 500;
+const SORACLOUD_REMOTE_HYDRATION_MAX_SOURCES: usize = 4_096;
+const SORACLOUD_REMOTE_HYDRATION_MAX_PROVIDERS_PER_SOURCE: usize = 128;
+const SORACLOUD_REMOTE_HYDRATION_MAX_IN_MEMORY_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const SORACLOUD_LOCAL_HYDRATION_STREAM_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const SORACLOUD_HF_IMPORT_MANIFEST_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_REPLICAS: usize = 4_096;
+const SORACLOUD_RUNTIME_STATE_MAX_STRING_BYTES: usize = 4 * 1024;
+const SORACLOUD_INROU_BOOTSTRAP_USER_DATA_MAX_BYTES: u64 = 1024 * 1024;
+const SORACLOUD_RUNTIME_STDERR_TAIL_BYTES: u64 = 64 * 1024;
+const SORACLOUD_HF_RUNNER_RESPONSE_OVERHEAD_BYTES: u64 = 64 * 1024;
+const SORACLOUD_HF_RUNNER_SCRIPT_MAX_BYTES: u64 = 1024 * 1024;
+const SORACLOUD_HF_MODEL_INFO_MAX_TAGS: usize = 1_024;
+const SORACLOUD_HF_MODEL_INFO_MAX_SIBLINGS: usize = 4_096;
+const SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES: usize = 4 * 1024;
+const SORACLOUD_HF_IMPORT_MAX_RECORDED_SKIPS: usize = 512;
+const SORACLOUD_HF_IMPORT_MANIFEST_MAX_FILES: usize = 128;
+const SORACLOUD_HF_IMPORT_MANIFEST_MAX_TOTAL_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const SORACLOUD_HF_IMPORT_MANIFEST_MAX_ERROR_BYTES: usize = 64 * 1024;
+const SORACLOUD_HF_IMPORT_MANIFEST_MAX_TEXT_BYTES: usize = 8 * 1024;
+const SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES: usize = 65_536;
+const SORACLOUD_HYDRATION_MAX_REQUIRED_ARTIFACTS: usize = 65_536;
+const SORACLOUD_RUNTIME_ARTIFACT_PATH_MAX_BYTES: usize = 4 * 1024;
 
 fn build_remote_hydration_http_client() -> eyre::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
         .wrap_err("build Soracloud remote hydration HTTP client")
 }
@@ -292,6 +321,147 @@ fn read_soracloud_http_response_bounded(
     let declared_length = response.content_length();
     read_soracloud_http_response_body_bounded(&mut response, declared_length, maximum_bytes)
         .wrap_err_with(|| format!("read bounded {label} response"))
+}
+
+fn open_soracloud_regular_file_no_follow(
+    path: &Path,
+    label: &str,
+) -> io::Result<(fs::File, fs::Metadata)> {
+    let named = fs::symlink_metadata(path)?;
+    if named.file_type().is_symlink() || !named.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} {} must be a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if named.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} {} must have exactly one hard link, found {}",
+                path.display(),
+                named.nlink()
+            ),
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !same_soracloud_regular_file(&named, &opened) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} {} changed while it was opened", path.display()),
+        ));
+    }
+    Ok((file, opened))
+}
+
+fn same_soracloud_regular_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    if !left.is_file() || !right.is_file() || left.len() != right.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        left.dev() == right.dev()
+            && left.ino() == right.ino()
+            && left.nlink() == right.nlink()
+            && left.mtime() == right.mtime()
+            && left.mtime_nsec() == right.mtime_nsec()
+            && left.ctime() == right.ctime()
+            && left.ctime_nsec() == right.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        left.modified().ok() == right.modified().ok()
+    }
+}
+
+fn read_soracloud_regular_file_bounded(
+    path: &Path,
+    maximum_bytes: u64,
+    label: &str,
+) -> io::Result<Vec<u8>> {
+    if maximum_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} byte limit must be positive"),
+        ));
+    }
+    let (mut file, fingerprint) = open_soracloud_regular_file_no_follow(path, label)?;
+    if fingerprint.len() > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} {} requires {} bytes, exceeding the {maximum_bytes}-byte limit",
+                path.display(),
+                fingerprint.len()
+            ),
+        ));
+    }
+    let capacity = usize::try_from(fingerprint.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} {} is too large to address", path.display()),
+        )
+    })?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(capacity).map_err(|error| {
+        io::Error::other(format!(
+            "reserve {label} {} bounded buffer: {error}",
+            path.display()
+        ))
+    })?;
+    file.by_ref()
+        .take(maximum_bytes.saturating_add(1))
+        .read_to_end(&mut payload)?;
+    let observed = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+    if observed > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} {} exceeds the {maximum_bytes}-byte limit",
+                path.display()
+            ),
+        ));
+    }
+    let opened_after = file.metadata()?;
+    let named_after = fs::symlink_metadata(path)?;
+    if observed != fingerprint.len()
+        || !same_soracloud_regular_file(&fingerprint, &opened_after)
+        || !same_soracloud_regular_file(&opened_after, &named_after)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} {} changed while it was read", path.display()),
+        ));
+    }
+    Ok(payload)
+}
+
+fn read_soracloud_regular_text_bounded(
+    path: &Path,
+    maximum_bytes: u64,
+    label: &str,
+) -> io::Result<String> {
+    String::from_utf8(read_soracloud_regular_file_bounded(
+        path,
+        maximum_bytes,
+        label,
+    )?)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Runtime-manager configuration derived from the explicit Soracloud runtime settings.
@@ -1179,17 +1349,7 @@ fn open_verified_cached_soracloud_artifact(
             )
         })?;
     validate_opened_soracloud_artifact_after_read(&file, cache_path, &fingerprint, observed_bytes)?;
-    if actual_hash != expected_hash {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "hydrated Soracloud artifact cache {} failed hash verification: expected {}, found {}",
-                cache_path.display(),
-                expected_hash,
-                actual_hash
-            ),
-        ));
-    }
+    verify_hydrated_artifact_hash(cache_path, expected_hash, actual_hash)?;
     file.rewind().map_err(|error| {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
@@ -1416,17 +1576,7 @@ impl SoracloudPreparedRuntimeCache {
 
         SoracloudPreparedRuntimeCounters::increment(&self.counters.artifact_hashes);
         let actual_hash = Hash::new(&artifact);
-        if actual_hash != expected_hash {
-            return Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Internal,
-                format!(
-                    "hydrated Soracloud artifact cache {} failed hash verification: expected {}, found {}",
-                    cache_path.display(),
-                    expected_hash,
-                    actual_hash
-                ),
-            ));
-        }
+        verify_hydrated_artifact_hash(cache_path, expected_hash, actual_hash)?;
         let artifact_bytes = fingerprint.bytes;
 
         let prepared =
@@ -1690,6 +1840,27 @@ pub struct SoracloudRuntimeManagerHandle {
     ivm_runtime_cache: Arc<SoracloudPreparedRuntimeCache>,
 }
 
+struct ResolvedGeneratedHfRequestPlacement {
+    source_id: String,
+    placement: SoraHfPlacementRecordV1,
+}
+
+fn hf_assignment_violation_kind(
+    status: SoraHfPlacementHostStatusV1,
+    unavailable_is_miss: bool,
+) -> Option<SoraModelHostViolationKindV1> {
+    match status {
+        SoraHfPlacementHostStatusV1::Warm => {
+            Some(SoraModelHostViolationKindV1::AssignedHeartbeatMiss)
+        }
+        SoraHfPlacementHostStatusV1::Warming => Some(SoraModelHostViolationKindV1::WarmupNoShow),
+        SoraHfPlacementHostStatusV1::Unavailable => {
+            unavailable_is_miss.then_some(SoraModelHostViolationKindV1::AssignedHeartbeatMiss)
+        }
+        SoraHfPlacementHostStatusV1::Retired => None,
+    }
+}
+
 impl SoracloudRuntimeManagerHandle {
     /// Return the latest materialization snapshot.
     #[must_use]
@@ -1708,6 +1879,29 @@ impl SoracloudRuntimeManagerHandle {
         self.ivm_runtime_cache.stats()
     }
 
+    fn resolve_generated_hf_request_placement(
+        &self,
+        view: &StateView<'_>,
+        request: &SoracloudLocalReadRequest,
+    ) -> Option<ResolvedGeneratedHfRequestPlacement> {
+        let bundle = view.world().soracloud_service_revisions().get(&(
+            request.service_name.clone(),
+            request.service_version.clone(),
+        ))?;
+        let binding = soracloud_hf_generated_source_binding(bundle)?;
+        let placement = resolve_active_hf_placement_for_service(
+            view,
+            request.service_name.as_str(),
+            &binding.source_id,
+        )
+        .ok()
+        .flatten()?;
+        Some(ResolvedGeneratedHfRequestPlacement {
+            source_id: binding.source_id,
+            placement,
+        })
+    }
+
     fn report_generated_hf_proxy_failure(
         &self,
         request: &SoracloudLocalReadRequest,
@@ -1720,34 +1914,23 @@ impl SoracloudRuntimeManagerHandle {
             return;
         }
         let view = self.state.view();
-        let Some(bundle) = view.world().soracloud_service_revisions().get(&(
-            request.service_name.clone(),
-            request.service_version.clone(),
-        )) else {
+        let Some(resolved) = self.resolve_generated_hf_request_placement(&view, request) else {
             return;
         };
-        let Some(binding) = soracloud_hf_generated_source_binding(bundle) else {
-            return;
-        };
-        let Ok(Some(placement)) = resolve_active_hf_placement_for_service(
-            &view,
-            request.service_name.as_str(),
-            &binding.source_id,
-        ) else {
-            return;
-        };
-        let Some(primary_assignment) = placement.assigned_hosts.iter().find(|assignment| {
-            assignment.role == SoraHfPlacementHostRoleV1::Primary
-                && assignment.status == SoraHfPlacementHostStatusV1::Warm
-                && assignment.peer_id == target_peer_id
-        }) else {
+        let Some(primary_assignment) =
+            resolved.placement.assigned_hosts.iter().find(|assignment| {
+                assignment.role == SoraHfPlacementHostRoleV1::Primary
+                    && assignment.status == SoraHfPlacementHostStatusV1::Warm
+                    && assignment.peer_id == target_peer_id
+            })
+        else {
             return;
         };
         self.host_violation_reporter.report(
             &view,
             &primary_assignment.validator_account_id,
             SoraModelHostViolationKindV1::AssignedHeartbeatMiss,
-            Some(placement.placement_id),
+            Some(resolved.placement.placement_id),
             Some(format!(
                 "proxied HF inference for service `{}` targeting primary peer `{target_peer_id}` failed: {}",
                 request.service_name, error.message
@@ -1766,43 +1949,25 @@ impl SoracloudRuntimeManagerHandle {
             return;
         }
         let view = self.state.view();
-        let Some(bundle) = view.world().soracloud_service_revisions().get(&(
-            request.service_name.clone(),
-            request.service_version.clone(),
-        )) else {
+        let Some(resolved) = self.resolve_generated_hf_request_placement(&view, request) else {
             return;
         };
-        let Some(binding) = soracloud_hf_generated_source_binding(bundle) else {
-            return;
-        };
-        let Ok(Some(placement)) = resolve_active_hf_placement_for_service(
-            &view,
-            request.service_name.as_str(),
-            &binding.source_id,
-        ) else {
-            return;
-        };
-        let Some(local_assignment) = placement
+        let Some(local_assignment) = resolved
+            .placement
             .assigned_hosts
             .iter()
             .find(|assignment| hf_assignment_matches_local_host(&self.config, assignment))
         else {
             return;
         };
-        let kind = match local_assignment.status {
-            SoraHfPlacementHostStatusV1::Warm => {
-                SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-            }
-            SoraHfPlacementHostStatusV1::Warming => SoraModelHostViolationKindV1::WarmupNoShow,
-            SoraHfPlacementHostStatusV1::Unavailable | SoraHfPlacementHostStatusV1::Retired => {
-                return;
-            }
+        let Some(kind) = hf_assignment_violation_kind(local_assignment.status, false) else {
+            return;
         };
         self.host_violation_reporter.report(
             &view,
             &local_assignment.validator_account_id,
             kind,
-            Some(placement.placement_id),
+            Some(resolved.placement.placement_id),
             Some(format!(
                 "local assigned {} peer `{}` failed to forward generated-HF proxy traffic for service `{}` before reaching the authoritative primary: {}",
                 match local_assignment.role {
@@ -1834,14 +1999,8 @@ impl SoracloudRuntimeManagerHandle {
             return false;
         }
 
-        let kind = match local_assignment.status {
-            SoraHfPlacementHostStatusV1::Warm => {
-                SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-            }
-            SoraHfPlacementHostStatusV1::Warming => SoraModelHostViolationKindV1::WarmupNoShow,
-            SoraHfPlacementHostStatusV1::Unavailable | SoraHfPlacementHostStatusV1::Retired => {
-                return false;
-            }
+        let Some(kind) = hf_assignment_violation_kind(local_assignment.status, false) else {
+            return false;
         };
         self.host_violation_reporter.report(
             view,
@@ -1870,42 +2029,35 @@ impl SoracloudRuntimeManagerHandle {
             return;
         };
         let view = self.state.view();
-        let Some(bundle) = view.world().soracloud_service_revisions().get(&(
-            request.service_name.clone(),
-            request.service_version.clone(),
-        )) else {
+        let Some(resolved) = self.resolve_generated_hf_request_placement(&view, request) else {
             return;
         };
-        let Some(binding) = soracloud_hf_generated_source_binding(bundle) else {
-            return;
-        };
-        let Ok(Some(placement)) = resolve_active_hf_placement_for_service(
+        if self.report_local_generated_hf_authority_failure(
             &view,
-            request.service_name.as_str(),
-            &binding.source_id,
-        ) else {
-            return;
-        };
-        if self.report_local_generated_hf_authority_failure(&view, &placement, request, error) {
+            &resolved.placement,
+            request,
+            error,
+        ) {
             return;
         }
         let has_warm_primary =
             iroha_core::soracloud_runtime::resolve_generated_hf_primary_assignment(
                 view.world(),
                 request.service_name.as_str(),
-                &binding.source_id,
+                &resolved.source_id,
             )
             .ok()
             .flatten()
             .is_some();
-        let local_assignment_present = placement
+        let local_assignment_present = resolved
+            .placement
             .assigned_hosts
             .iter()
             .any(|assignment| hf_assignment_matches_local_host(&self.config, assignment));
         if has_warm_primary && !local_assignment_present {
             return;
         }
-        if !self.generated_hf_reconcile_attempt_allowed(placement.placement_id) {
+        if !self.generated_hf_reconcile_attempt_allowed(resolved.placement.placement_id) {
             return;
         }
         if let Err(submit_error) = mutation_sink.submit_instruction(
@@ -1914,7 +2066,7 @@ impl SoracloudRuntimeManagerHandle {
         ) {
             iroha_logger::warn!(
                 ?submit_error,
-                placement_id = %placement.placement_id,
+                placement_id = %resolved.placement.placement_id,
                 service_name = %request.service_name,
                 service_version = %request.service_version,
                 "failed to enqueue Soracloud model-host reconcile after generated-HF routing failure"
@@ -1935,40 +2087,25 @@ impl SoracloudRuntimeManagerHandle {
             return;
         }
         let view = self.state.view();
-        let Some(bundle) = view.world().soracloud_service_revisions().get(&(
-            request.service_name.clone(),
-            request.service_version.clone(),
-        )) else {
+        let Some(resolved) = self.resolve_generated_hf_request_placement(&view, request) else {
             return;
         };
-        let Some(binding) = soracloud_hf_generated_source_binding(bundle) else {
+        let Some(unexpected_assignment) =
+            resolved.placement.assigned_hosts.iter().find(|assignment| {
+                assignment.peer_id == responder_peer_id
+                    && assignment.status != SoraHfPlacementHostStatusV1::Retired
+            })
+        else {
             return;
         };
-        let Ok(Some(placement)) = resolve_active_hf_placement_for_service(
-            &view,
-            request.service_name.as_str(),
-            &binding.source_id,
-        ) else {
+        let Some(kind) = hf_assignment_violation_kind(unexpected_assignment.status, true) else {
             return;
-        };
-        let Some(unexpected_assignment) = placement.assigned_hosts.iter().find(|assignment| {
-            assignment.peer_id == responder_peer_id
-                && assignment.status != SoraHfPlacementHostStatusV1::Retired
-        }) else {
-            return;
-        };
-        let kind = match unexpected_assignment.status {
-            SoraHfPlacementHostStatusV1::Warm | SoraHfPlacementHostStatusV1::Unavailable => {
-                SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-            }
-            SoraHfPlacementHostStatusV1::Warming => SoraModelHostViolationKindV1::WarmupNoShow,
-            SoraHfPlacementHostStatusV1::Retired => return,
         };
         self.host_violation_reporter.report(
             &view,
             &unexpected_assignment.validator_account_id,
             kind,
-            Some(placement.placement_id),
+            Some(resolved.placement.placement_id),
             Some(format!(
                 "assigned {} peer `{}` answered a generated-HF proxy response for service `{}` even though authoritative primary peer is `{expected_peer_id}`",
                 match unexpected_assignment.role {
@@ -2018,7 +2155,7 @@ fn load_or_create_uploaded_model_encryption_secret(state_dir: &Path) -> io::Resu
     let key_dir = uploaded_model_encryption_key_dir(state_dir);
     fs::create_dir_all(&key_dir)?;
     let key_path = uploaded_model_encryption_key_path(state_dir);
-    match fs::read(&key_path) {
+    match read_soracloud_regular_file_bounded(&key_path, 32, "uploaded model encryption key") {
         Ok(bytes) => bytes.try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2716,6 +2853,17 @@ impl SoracloudIvmHost {
         Ok(available)
     }
 
+    fn metered_request_error(request_bytes: usize, error: VMError) -> VMError {
+        VMError::metered(
+            ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
+            error,
+        )
+    }
+
+    fn invalid_request_payload(request_bytes: usize) -> VMError {
+        Self::metered_request_error(request_bytes, VMError::NoritoInvalid)
+    }
+
     fn preflight_response_shape(
         vm: &IVM,
         request_bytes: usize,
@@ -3328,10 +3476,7 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::ReadCommittedState(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 self.record_metering_query();
                 let entry = self
@@ -3369,10 +3514,7 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::EmitStateMutation(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 Self::preflight_response_shape(
                     vm,
@@ -3381,10 +3523,7 @@ impl IVMHost for SoracloudIvmHost {
                     SoracloudResponseShape::SingleHash,
                 )?;
                 let response = self.stage_state_mutation(request).map_err(|err| {
-                    VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        err.into_unmetered(),
-                    )
+                    Self::metered_request_error(request_bytes, err.into_unmetered())
                 })?;
                 self.write_response(
                     vm,
@@ -3400,10 +3539,7 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::EmitMailboxMessage(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 Self::preflight_response_shape(
                     vm,
@@ -3414,10 +3550,7 @@ impl IVMHost for SoracloudIvmHost {
                 let response = self
                     .stage_outbound_mailbox_message(request)
                     .map_err(|err| {
-                        VMError::metered(
-                            ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                            err.into_unmetered(),
-                        )
+                        Self::metered_request_error(request_bytes, err.into_unmetered())
                     })?;
                 self.write_response(
                     vm,
@@ -3430,17 +3563,10 @@ impl IVMHost for SoracloudIvmHost {
                 let (payload, request_bytes) =
                     self.read_request_payload(vm, SoracloudHostOperationV1::AppendJournal, number)?;
                 let SoracloudHostRequestPayloadV1::AppendJournal(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
-                self.require_mutating_runtime(number).map_err(|err| {
-                    VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        err,
-                    )
-                })?;
+                self.require_mutating_runtime(number)
+                    .map_err(|err| Self::metered_request_error(request_bytes, err))?;
                 Self::preflight_response_shape(
                     vm,
                     request_bytes,
@@ -3468,17 +3594,10 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::PublishCheckpoint(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
-                self.require_mutating_runtime(number).map_err(|err| {
-                    VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        err,
-                    )
-                })?;
+                self.require_mutating_runtime(number)
+                    .map_err(|err| Self::metered_request_error(request_bytes, err))?;
                 Self::preflight_response_shape(
                     vm,
                     request_bytes,
@@ -3503,19 +3622,11 @@ impl IVMHost for SoracloudIvmHost {
                 let (payload, request_bytes) =
                     self.read_request_payload(vm, SoracloudHostOperationV1::ReadConfig, number)?;
                 let SoracloudHostRequestPayloadV1::ReadConfig(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 let response = self
                     .read_service_config(&request.config_name)
-                    .map_err(|err| {
-                        VMError::metered(
-                            ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                            err,
-                        )
-                    })?;
+                    .map_err(|err| Self::metered_request_error(request_bytes, err))?;
                 Self::preflight_response_shape(
                     vm,
                     request_bytes,
@@ -3538,10 +3649,7 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::ReadSecretEnvelope(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 let response = self.read_service_secret_envelope(&request.secret_name);
                 Self::preflight_response_shape(
@@ -3562,19 +3670,11 @@ impl IVMHost for SoracloudIvmHost {
                 let (payload, request_bytes) =
                     self.read_request_payload(vm, SoracloudHostOperationV1::ReadSecret, number)?;
                 let SoracloudHostRequestPayloadV1::ReadSecret(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 let payload_bytes = self
                     .read_material("secrets", &request.secret_name)
-                    .map_err(|err| {
-                        VMError::metered(
-                            ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                            err,
-                        )
-                    })?;
+                    .map_err(|err| Self::metered_request_error(request_bytes, err))?;
                 Self::preflight_response_shape(
                     vm,
                     request_bytes,
@@ -3601,19 +3701,11 @@ impl IVMHost for SoracloudIvmHost {
                     number,
                 )?;
                 let SoracloudHostRequestPayloadV1::ReadCredential(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 let payload_bytes = self
                     .read_material("credentials", &request.credential_name)
-                    .map_err(|err| {
-                        VMError::metered(
-                            ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                            err,
-                        )
-                    })?;
+                    .map_err(|err| Self::metered_request_error(request_bytes, err))?;
                 Self::preflight_response_shape(
                     vm,
                     request_bytes,
@@ -3638,10 +3730,7 @@ impl IVMHost for SoracloudIvmHost {
                 let (payload, request_bytes) =
                     self.read_request_payload(vm, SoracloudHostOperationV1::EgressFetch, number)?;
                 let SoracloudHostRequestPayloadV1::EgressFetch(request) = payload else {
-                    return Err(VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        VMError::NoritoInvalid,
-                    ));
+                    return Err(Self::invalid_request_payload(request_bytes));
                 };
                 Self::preflight_response_shape(
                     vm,
@@ -3653,10 +3742,7 @@ impl IVMHost for SoracloudIvmHost {
                     },
                 )?;
                 let response = self.egress_fetch(request).map_err(|err| {
-                    VMError::metered(
-                        ivm::gas::syscall_byte_gas(ivm::gas::G_SORACLOUD, request_bytes, 0),
-                        err.into_unmetered(),
-                    )
+                    Self::metered_request_error(request_bytes, err.into_unmetered())
                 })?;
                 self.write_response(
                     vm,
@@ -3777,6 +3863,20 @@ struct HfLocalRunnerWorkerCacheKey {
     runner_program: String,
     runner_script_path: PathBuf,
     runner_script_revision: String,
+    maximum_response_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct HfLocalRunnerSource<'a> {
+    source_id: &'a str,
+    repo_id: &'a str,
+    resolved_revision: &'a str,
+    model_name: &'a str,
+}
+
+struct PreparedHfLocalRunner {
+    request_fields: norito::json::Map,
+    worker_cache_key: HfLocalRunnerWorkerCacheKey,
 }
 
 struct HfLocalRunnerWorker {
@@ -3813,6 +3913,19 @@ struct HostedHttpWorker {
     egress_accounting_offset_bytes: u64,
     attachment: Option<HostedHttpWorkerAttachment>,
     stderr_log_path: PathBuf,
+}
+
+struct PreparedInrouWorker {
+    materialization_dir: PathBuf,
+    archive_limits: BundleArchiveLimits,
+    kernel_image_path: PathBuf,
+    base_rootfs_image_path: PathBuf,
+    initrd_image_path: Option<PathBuf>,
+    bootstrap_user_data: Option<String>,
+    guest_port: u16,
+    stderr_log_path: PathBuf,
+    stdout: fs::File,
+    stderr: fs::File,
 }
 
 enum HostedHttpWorkerAttachment {
@@ -3923,6 +4036,7 @@ pub(crate) struct SoracloudRuntimeManager {
     last_service_lease_usage_submission_bytes: Mutex<BTreeMap<(String, String), u64>>,
     sorafs_node: Option<sorafs_node::NodeHandle>,
     sorafs_provider_cache: Option<Arc<AsyncRwLock<ProviderAdvertCache>>>,
+    remote_stream_token_operator: Option<remote_stream_token_auth::RemoteStreamTokenOperator>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4044,6 +4158,7 @@ impl SoracloudRuntimeManager {
             last_service_lease_usage_submission_bytes: Mutex::new(BTreeMap::new()),
             sorafs_node: None,
             sorafs_provider_cache: None,
+            remote_stream_token_operator: None,
         }
     }
 
@@ -4091,13 +4206,18 @@ impl SoracloudRuntimeManager {
     /// # Errors
     ///
     /// Returns an error before producing a runtime handle or background child
-    /// when a production signer boundary is absent or no longer qualified,
-    /// persisted state cannot be restored, or the initial authoritative
-    /// reconciliation does not complete.
+    /// when a production signer boundary is absent or no longer qualified, an
+    /// enabled remote-hydration cache lacks an exact-network operator identity,
+    /// persisted state cannot be restored, or initial reconciliation fails.
     pub fn start(
         mut self,
         shutdown_signal: ShutdownSignal,
     ) -> eyre::Result<(SoracloudRuntimeManagerHandle, Child)> {
+        remote_stream_token_auth::ensure_startup_binding(
+            self.remote_stream_token_operator.as_ref(),
+            self.state.network_id_ref(),
+            self.sorafs_provider_cache.is_some(),
+        )?;
         if self.config.production_mode {
             self.mutation_sink
                 .as_ref()
@@ -4335,9 +4455,11 @@ impl SoracloudRuntimeManager {
             let view = self.state.view();
             self.submit_http_service_runtime_state_updates(&view, &snapshot, &bundle_registry);
         }
-        write_json_atomic(
+        write_json_atomic_bounded(
             &self.config.state_dir.join("runtime_snapshot.json"),
             &snapshot,
+            SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+            "Soracloud runtime snapshot",
         )?;
         *self.snapshot.write() = snapshot;
         Ok(())
@@ -4357,22 +4479,20 @@ impl SoracloudRuntimeManager {
             .services
             .iter()
             .flat_map(|(service_name, versions)| {
-                versions.iter().flat_map(move |(service_version, plan)| {
-                    (plan.runtime == SoraContainerRuntimeV1::Inrou)
-                        .then_some(
-                            plan.local_replicas
-                                .iter()
-                                .map(|replica| {
-                                    (
-                                        service_name.clone(),
-                                        service_version.clone(),
-                                        replica.replica_slot,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap_or_default()
-                })
+                versions
+                    .iter()
+                    .filter(|(_service_version, plan)| {
+                        plan.runtime == SoraContainerRuntimeV1::Inrou
+                    })
+                    .flat_map(move |(service_version, plan)| {
+                        plan.local_replicas.iter().map(move |replica| {
+                            (
+                                service_name.clone(),
+                                service_version.clone(),
+                                replica.replica_slot,
+                            )
+                        })
+                    })
             })
             .collect::<BTreeSet<_>>();
 
@@ -4942,8 +5062,12 @@ impl SoracloudRuntimeManager {
 
     fn restore_persisted_snapshot(&self) -> eyre::Result<bool> {
         let path = self.runtime_snapshot_path();
-        let Some(snapshot) = read_json_optional::<SoracloudRuntimeSnapshot>(&path)
-            .wrap_err_with(|| format!("read {}", path.display()))?
+        let Some(snapshot) = read_json_optional_bounded::<SoracloudRuntimeSnapshot>(
+            &path,
+            SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+            "Soracloud runtime snapshot",
+        )
+        .wrap_err_with(|| format!("read {}", path.display()))?
         else {
             return Ok(false);
         };
@@ -4973,27 +5097,18 @@ impl SoracloudRuntimeManager {
     fn desired_hosted_http_worker_keys(
         &self,
         snapshot: &SoracloudRuntimeSnapshot,
-        _bundle_registry: &BTreeMap<(String, String), SoraDeploymentBundleV1>,
     ) -> BTreeSet<(String, String, u16)> {
         snapshot
             .services
             .iter()
             .flat_map(|(service_name, versions)| {
-                versions.iter().filter_map(|(service_version, plan)| {
-                    (plan.runtime == SoraContainerRuntimeV1::Inrou
-                        && plan.process_generation.is_some())
-                    .then_some((service_name.clone(), service_version.clone()))
-                })
-            })
-            .flat_map(|(service_name, service_version)| {
-                snapshot
-                    .services
-                    .get(&service_name)
-                    .and_then(|versions| versions.get(&service_version))
-                    .into_iter()
-                    .flat_map(move |plan| {
-                        let service_name = service_name.clone();
-                        let service_version = service_version.clone();
+                versions
+                    .iter()
+                    .filter(|(_service_version, plan)| {
+                        plan.runtime == SoraContainerRuntimeV1::Inrou
+                            && plan.process_generation.is_some()
+                    })
+                    .flat_map(move |(service_version, plan)| {
                         plan.local_replica_slots
                             .iter()
                             .copied()
@@ -5011,7 +5126,7 @@ impl SoracloudRuntimeManager {
         snapshot: &SoracloudRuntimeSnapshot,
         bundle_registry: &BTreeMap<(String, String), SoraDeploymentBundleV1>,
     ) -> eyre::Result<()> {
-        let desired_keys = self.desired_hosted_http_worker_keys(snapshot, bundle_registry);
+        let desired_keys = self.desired_hosted_http_worker_keys(snapshot);
         let desired_revision_keys = desired_keys
             .iter()
             .map(|(service_name, service_version, _replica_slot)| {
@@ -5098,6 +5213,27 @@ impl SoracloudRuntimeManager {
                         healthcheck_path: bundle.container.lifecycle.healthcheck_path.clone(),
                         service_data_dir: service_data_dir.clone(),
                     };
+                    let mut persist_replica =
+                        |health_status,
+                         listen_base_url,
+                         pid,
+                         accounted_egress_bytes,
+                         last_error| {
+                            replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
+                                Path::new(&replica_plan.materialization_dir),
+                                service_name,
+                                service_version,
+                                process_generation,
+                                replica_slot,
+                                health_status,
+                                listen_base_url,
+                                pid,
+                                accounted_egress_bytes,
+                                last_error,
+                            )?);
+                            replica_accounted_egress_bytes.push(accounted_egress_bytes);
+                            Ok::<_, eyre::Report>(())
+                        };
                     let key = (service_name.clone(), service_version.clone(), replica_slot);
                     let existing_worker = {
                         let workers = self.hosted_http_workers.lock();
@@ -5131,19 +5267,13 @@ impl SoracloudRuntimeManager {
                             };
                             let accounted_egress_bytes = current_accounted_egress_bytes
                                 .unwrap_or(revision_lease_accounting_offset_bytes);
-                            replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
-                                &PathBuf::from(&replica_plan.materialization_dir),
-                                service_name,
-                                service_version,
-                                process_generation,
-                                replica_slot,
+                            persist_replica(
                                 health_status,
                                 Some(&guard.listen_base_url),
                                 guard.pid(),
                                 accounted_egress_bytes,
                                 last_error,
-                            )?);
-                            replica_accounted_egress_bytes.push(accounted_egress_bytes);
+                            )?;
                             continue;
                         }
                         let accounted_egress_bytes = current_accounted_egress_bytes
@@ -5155,63 +5285,38 @@ impl SoracloudRuntimeManager {
                             running_processes = running_processes.saturating_sub(1);
                         }
                         if !replica_plan.bundle_available_locally {
-                            replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
-                                &PathBuf::from(&replica_plan.materialization_dir),
-                                service_name,
-                                service_version,
-                                process_generation,
-                                replica_slot,
+                            persist_replica(
                                 SoraServiceHealthStatusV1::Hydrating,
                                 None,
                                 None,
                                 accounted_egress_bytes,
                                 Some(format!("{runtime_label} bundle is still hydrating")),
-                            )?);
-                            replica_accounted_egress_bytes.push(accounted_egress_bytes);
+                            )?;
                             continue;
                         }
                         if running_processes >= max_inrou_instances {
-                            replica_runtime_states.push(
-                                persist_hosted_http_replica_runtime_state(
-                                    &PathBuf::from(&replica_plan.materialization_dir),
-                                    service_name,
-                                    service_version,
-                                    process_generation,
-                                    replica_slot,
-                                    SoraServiceHealthStatusV1::Degraded,
-                                    None,
-                                    None,
-                                    accounted_egress_bytes,
-                                    Some(format!(
-                                        "{runtime_label} concurrency limit {max_inrou_instances} is already exhausted"
-                                    )),
-                                )?,
-                            );
-                            replica_accounted_egress_bytes.push(accounted_egress_bytes);
+                            persist_replica(
+                                SoraServiceHealthStatusV1::Degraded,
+                                None,
+                                None,
+                                accounted_egress_bytes,
+                                Some(format!(
+                                    "{runtime_label} concurrency limit {max_inrou_instances} is already exhausted"
+                                )),
+                            )?;
                             continue;
                         }
                     } else if !replica_plan.bundle_available_locally {
-                        replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
-                            &PathBuf::from(&replica_plan.materialization_dir),
-                            service_name,
-                            service_version,
-                            process_generation,
-                            replica_slot,
+                        persist_replica(
                             SoraServiceHealthStatusV1::Hydrating,
                             None,
                             None,
                             revision_lease_accounting_offset_bytes,
                             Some(format!("{runtime_label} bundle is still hydrating")),
-                        )?);
-                        replica_accounted_egress_bytes.push(revision_lease_accounting_offset_bytes);
+                        )?;
                         continue;
                     } else if running_processes >= max_inrou_instances {
-                        replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
-                            &PathBuf::from(&replica_plan.materialization_dir),
-                            service_name,
-                            service_version,
-                            process_generation,
-                            replica_slot,
+                        persist_replica(
                             SoraServiceHealthStatusV1::Degraded,
                             None,
                             None,
@@ -5219,8 +5324,7 @@ impl SoracloudRuntimeManager {
                             Some(format!(
                                 "{runtime_label} concurrency limit {max_inrou_instances} is already exhausted"
                             )),
-                        )?);
-                        replica_accounted_egress_bytes.push(revision_lease_accounting_offset_bytes);
+                        )?;
                         continue;
                     }
 
@@ -5246,41 +5350,26 @@ impl SoracloudRuntimeManager {
                                 runtime = runtime_label,
                                 "failed to start hosted Soracloud HTTP service replica"
                             );
-                            replica_runtime_states.push(
-                                persist_hosted_http_replica_runtime_state(
-                                    &PathBuf::from(&replica_plan.materialization_dir),
-                                    service_name,
-                                    service_version,
-                                    process_generation,
-                                    replica_slot,
-                                    SoraServiceHealthStatusV1::Degraded,
-                                    None,
-                                    None,
-                                    revision_lease_accounting_offset_bytes,
-                                    Some(runtime_error_summary(&error)),
-                                )?,
-                            );
-                            replica_accounted_egress_bytes
-                                .push(revision_lease_accounting_offset_bytes);
+                            persist_replica(
+                                SoraServiceHealthStatusV1::Degraded,
+                                None,
+                                None,
+                                revision_lease_accounting_offset_bytes,
+                                Some(runtime_error_summary(&error)),
+                            )?;
                             continue;
                         }
                     };
                     let accounted_egress_bytes = worker
                         .accounted_egress_bytes()
                         .unwrap_or(revision_lease_accounting_offset_bytes);
-                    replica_runtime_states.push(persist_hosted_http_replica_runtime_state(
-                        &PathBuf::from(&replica_plan.materialization_dir),
-                        service_name,
-                        service_version,
-                        process_generation,
-                        replica_slot,
+                    persist_replica(
                         SoraServiceHealthStatusV1::Healthy,
                         Some(&worker.listen_base_url),
                         worker.pid(),
                         accounted_egress_bytes,
                         None,
-                    )?);
-                    replica_accounted_egress_bytes.push(accounted_egress_bytes);
+                    )?;
                     self.hosted_http_workers
                         .lock()
                         .insert(key, Arc::new(Mutex::new(worker)));
@@ -5375,28 +5464,12 @@ impl SoracloudRuntimeManager {
         }
     }
 
-    fn start_inrou_worker_portable(
+    fn prepare_inrou_worker(
         &self,
         plan: &SoracloudRuntimeServicePlan,
         bundle: &SoraDeploymentBundleV1,
-        cache_key: HostedHttpWorkerCacheKey,
-        egress_accounting_offset_bytes: u64,
-    ) -> eyre::Result<HostedHttpWorker> {
-        let firewall_plan = inrou_tap_firewall_plan(&bundle.container.capabilities.network)?;
-        let inrou = plan
-            .inrou
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("Inrou runtime requires a local runtime Inrou plan"))?;
-        let profile = portable_vm_guest_machine_profile(inrou.selected_guest_isa);
-        let qemu = resolve_executable_candidates(profile.emulator_candidates).ok_or_else(|| {
-            eyre::eyre!(
-                "Inrou PortableVm execution requires one of {:?} on PATH",
-                profile.emulator_candidates
-            )
-        })?;
-        let qemu_img = resolve_inrou_qemu_img_executable()
-            .ok_or_else(|| eyre::eyre!("Inrou PortableVm execution requires `qemu-img` on PATH"))?;
-
+        inrou: &SoracloudRuntimeInrouPlan,
+    ) -> eyre::Result<PreparedInrouWorker> {
         let materialization_dir = PathBuf::from(&plan.materialization_dir);
         fs::create_dir_all(&materialization_dir)
             .wrap_err_with(|| format!("create {}", materialization_dir.display()))?;
@@ -5431,12 +5504,15 @@ impl SoracloudRuntimeManager {
             .transpose()?;
         let bootstrap_user_data = match inrou.bootstrap_user_data_path.as_ref() {
             Some(path) => Some(
-                fs::read_to_string(resolve_inrou_bundle_member_path(&bundle_root, path)?)
-                    .wrap_err("read Inrou bootstrap user-data overlay")?,
+                read_soracloud_regular_text_bounded(
+                    &resolve_inrou_bundle_member_path(&bundle_root, path)?,
+                    SORACLOUD_INROU_BOOTSTRAP_USER_DATA_MAX_BYTES,
+                    "Inrou bootstrap user-data overlay",
+                )
+                .wrap_err("read bounded Inrou bootstrap user-data overlay")?,
             ),
             None => None,
         };
-
         let guest_port = bundle
             .service
             .route
@@ -5446,19 +5522,51 @@ impl SoracloudRuntimeManager {
             .get();
         let stdout_log_path = materialization_dir.join("inrou.stdout.log");
         let stderr_log_path = materialization_dir.join("inrou.stderr.log");
-        let console_log_path = materialization_dir.join("inrou.console.log");
-        let stdout = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&stdout_log_path)
-            .wrap_err_with(|| format!("open {}", stdout_log_path.display()))?;
-        let stderr = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&stderr_log_path)
-            .wrap_err_with(|| format!("open {}", stderr_log_path.display()))?;
+        let open_log = |path: &Path| {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(path)
+                .wrap_err_with(|| format!("open {}", path.display()))
+        };
+        Ok(PreparedInrouWorker {
+            stdout: open_log(&stdout_log_path)?,
+            stderr: open_log(&stderr_log_path)?,
+            materialization_dir,
+            archive_limits,
+            kernel_image_path,
+            base_rootfs_image_path,
+            initrd_image_path,
+            bootstrap_user_data,
+            guest_port,
+            stderr_log_path,
+        })
+    }
+
+    fn start_inrou_worker_portable(
+        &self,
+        plan: &SoracloudRuntimeServicePlan,
+        bundle: &SoraDeploymentBundleV1,
+        cache_key: HostedHttpWorkerCacheKey,
+        egress_accounting_offset_bytes: u64,
+    ) -> eyre::Result<HostedHttpWorker> {
+        let firewall_plan = inrou_tap_firewall_plan(&bundle.container.capabilities.network)?;
+        let inrou = plan
+            .inrou
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("Inrou runtime requires a local runtime Inrou plan"))?;
+        let profile = portable_vm_guest_machine_profile(inrou.selected_guest_isa);
+        let qemu = resolve_executable_candidates(profile.emulator_candidates).ok_or_else(|| {
+            eyre::eyre!(
+                "Inrou PortableVm execution requires one of {:?} on PATH",
+                profile.emulator_candidates
+            )
+        })?;
+        let qemu_img = resolve_inrou_qemu_img_executable()
+            .ok_or_else(|| eyre::eyre!("Inrou PortableVm execution requires `qemu-img` on PATH"))?;
+        let prepared = self.prepare_inrou_worker(plan, bundle, inrou)?;
+        let console_log_path = prepared.materialization_dir.join("inrou.console.log");
 
         let (root_disk_path, root_disk_format) = match plan
             .lease_volumes
@@ -5466,8 +5574,12 @@ impl SoracloudRuntimeManager {
             .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
         {
             Some(root_volume) => (
-                ensure_inrou_portable_root_disk(&qemu_img, &base_rootfs_image_path, root_volume)
-                    .wrap_err("prepare Inrou mutable PortableVm root disk")?,
+                ensure_inrou_portable_root_disk(
+                    &qemu_img,
+                    &prepared.base_rootfs_image_path,
+                    root_volume,
+                )
+                .wrap_err("prepare Inrou mutable PortableVm root disk")?,
                 "qcow2",
             ),
             None => eyre::bail!("Inrou runtime requires one PersistentRootLeaseVolume"),
@@ -5475,15 +5587,15 @@ impl SoracloudRuntimeManager {
         let lease_disks = ensure_inrou_portable_lease_disks(&qemu_img, plan)
             .wrap_err("prepare PortableVm lease disks")?;
         let shared_filesystem_mounts = build_inrou_portable_shared_filesystem_mounts(&lease_disks);
-        let network_plan = build_portable_vm_network_plan(guest_port, &firewall_plan)
+        let network_plan = build_portable_vm_network_plan(prepared.guest_port, &firewall_plan)
             .wrap_err("prepare PortableVm user-mode networking")?;
         let hosts_overlay =
             build_portable_vm_allowlist_hosts_overlay(&network_plan.allowlist_hosts);
         let network_config = build_inrou_portable_network_config();
-        let portable_bundle_max_bytes = archive_limits.max_compressed_bytes;
+        let portable_bundle_max_bytes = prepared.archive_limits.max_compressed_bytes;
         let (portable_bundle_path, portable_bundle_exact_bytes) =
             stage_portable_vm_bundle_block_device(
-                &materialization_dir,
+                &prepared.materialization_dir,
                 &PathBuf::from(&plan.bundle_cache_path),
                 bundle.container.bundle_hash,
                 portable_bundle_max_bytes,
@@ -5497,14 +5609,14 @@ impl SoracloudRuntimeManager {
         let user_data = build_inrou_user_data(
             plan,
             &cache_key,
-            guest_port,
+            prepared.guest_port,
             &shared_filesystem_mounts,
-            bootstrap_user_data.as_deref(),
+            prepared.bootstrap_user_data.as_deref(),
             hosts_overlay.as_deref(),
             Some(portable_bundle),
         )?;
         let cloud_init_root = write_inrou_cloud_init_documents(
-            &materialization_dir,
+            &prepared.materialization_dir,
             &cache_key,
             &network_config,
             &user_data,
@@ -5531,8 +5643,8 @@ impl SoracloudRuntimeManager {
             .arg("-smp")
             .arg(portable_vm_vcpu_count(&bundle.container.resources).to_string())
             .arg("-kernel")
-            .arg(&kernel_image_path);
-        if let Some(initrd_image_path) = initrd_image_path.as_ref() {
+            .arg(&prepared.kernel_image_path);
+        if let Some(initrd_image_path) = prepared.initrd_image_path.as_ref() {
             command.arg("-initrd").arg(initrd_image_path);
         }
         command
@@ -5550,8 +5662,8 @@ impl SoracloudRuntimeManager {
             .arg(&network_plan.netdev)
             .arg("-device")
             .arg(format!("{},netdev=net0", profile.net_device))
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
+            .stdout(Stdio::from(prepared.stdout))
+            .stderr(Stdio::from(prepared.stderr));
 
         append_portable_vm_drive(
             &mut command,
@@ -5611,7 +5723,7 @@ impl SoracloudRuntimeManager {
                 .try_wait()
                 .wrap_err("poll Inrou PortableVm process during startup")?
             {
-                let stderr = stderr_log_excerpt(&stderr_log_path);
+                let stderr = stderr_log_excerpt(&prepared.stderr_log_path);
                 let console = stderr_log_excerpt(&console_log_path);
                 eyre::bail!(
                     "Inrou PortableVm process exited during startup with status {status}{}{}",
@@ -5638,7 +5750,7 @@ impl SoracloudRuntimeManager {
                         network_plan.listen_base_url,
                         egress_accounting_offset_bytes,
                         None,
-                        stderr_log_path,
+                        prepared.stderr_log_path,
                     ));
                 }
                 Err(error) if started_at.elapsed() < startup_grace => {
@@ -5648,7 +5760,7 @@ impl SoracloudRuntimeManager {
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let stderr = stderr_log_excerpt(&stderr_log_path);
+                    let stderr = stderr_log_excerpt(&prepared.stderr_log_path);
                     eyre::bail!(
                         "Inrou PortableVm failed healthcheck during startup: {}{}",
                         error,
@@ -5676,72 +5788,13 @@ impl SoracloudRuntimeManager {
             .inrou
             .as_ref()
             .ok_or_else(|| eyre::eyre!("Inrou runtime requires a local runtime Inrou plan"))?;
-        let materialization_dir = PathBuf::from(&plan.materialization_dir);
-        fs::create_dir_all(&materialization_dir)
-            .wrap_err_with(|| format!("create {}", materialization_dir.display()))?;
-        for volume in &plan.lease_volumes {
-            let volume_dir = PathBuf::from(&volume.local_materialization_dir);
-            fs::create_dir_all(&volume_dir)
-                .wrap_err_with(|| format!("create {}", volume_dir.display()))?;
-        }
-
-        let archive_limits = inrou_bundle_archive_limits(
-            &self.config.inrou,
-            self.config.cache_budgets.bundle_bytes.get(),
-        );
-        let bundle_root = materialization_dir.join("inrou_bundle");
-        ensure_native_bundle_extracted(
-            &PathBuf::from(&plan.bundle_cache_path),
-            bundle.container.bundle_hash,
-            &bundle_root,
-            &bundle.container.entrypoint,
-            archive_limits,
-        )?;
-        self.hydrate_published_inrou_guest_image_artifact(&bundle_root, bundle, inrou)?;
-        ensure_inrou_entrypoint_present(&bundle_root, &bundle.container.entrypoint)?;
+        let prepared = self.prepare_inrou_worker(plan, bundle, inrou)?;
         let firecracker = resolve_executable_on_path("firecracker")
             .ok_or_else(|| eyre::eyre!("Inrou runtime requires `firecracker` on PATH"))?;
         let mke2fs = resolve_inrou_mke2fs_executable()
             .ok_or_else(|| eyre::eyre!("Inrou runtime requires `mke2fs` or `mkfs.ext4` on PATH"))?;
-        let kernel_image_path =
-            resolve_inrou_bundle_member_path(&bundle_root, &inrou.kernel_image_path)?;
-        let base_rootfs_image_path =
-            resolve_inrou_bundle_member_path(&bundle_root, &inrou.rootfs_image_path)?;
-        let initrd_image_path = inrou
-            .initrd_image_path
-            .as_ref()
-            .map(|path| resolve_inrou_bundle_member_path(&bundle_root, path))
-            .transpose()?;
-        let bootstrap_user_data = match inrou.bootstrap_user_data_path.as_ref() {
-            Some(path) => Some(
-                fs::read_to_string(resolve_inrou_bundle_member_path(&bundle_root, path)?)
-                    .wrap_err("read Inrou bootstrap user-data overlay")?,
-            ),
-            None => None,
-        };
-        let guest_port = bundle
-            .service
-            .route
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("Inrou service requires a route"))?
-            .service_port
-            .get();
-        let stdout_log_path = materialization_dir.join("inrou.stdout.log");
-        let stderr_log_path = materialization_dir.join("inrou.stderr.log");
-        let stdout = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&stdout_log_path)
-            .wrap_err_with(|| format!("open {}", stdout_log_path.display()))?;
-        let stderr = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&stderr_log_path)
-            .wrap_err_with(|| format!("open {}", stderr_log_path.display()))?;
         let mut network_attachment =
-            setup_inrou_tap_network(&cache_key, &materialization_dir, firewall_plan)
+            setup_inrou_tap_network(&cache_key, &prepared.materialization_dir, firewall_plan)
                 .wrap_err("setup Inrou tap network")?;
         let startup_paths = (|| -> eyre::Result<(PathBuf, PathBuf)> {
             let root_disk_path = match plan
@@ -5749,8 +5802,10 @@ impl SoracloudRuntimeManager {
                 .iter()
                 .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
             {
-                Some(root_volume) => ensure_inrou_root_disk(&base_rootfs_image_path, root_volume)
-                    .wrap_err("prepare Inrou mutable root disk")?,
+                Some(root_volume) => {
+                    ensure_inrou_root_disk(&prepared.base_rootfs_image_path, root_volume)
+                        .wrap_err("prepare Inrou mutable root disk")?
+                }
                 None => eyre::bail!("Inrou runtime requires one PersistentRootLeaseVolume"),
             };
             let leasefs_exports =
@@ -5760,26 +5815,26 @@ impl SoracloudRuntimeManager {
                     .wrap_err("prepare Inrou shared lease exports")?;
             let seed_image_path = build_inrou_bootstrap_seed(
                 &mke2fs,
-                &materialization_dir,
+                &prepared.materialization_dir,
                 plan,
                 &cache_key,
-                guest_port,
+                prepared.guest_port,
                 &network_attachment,
                 &shared_filesystem_mounts,
-                bootstrap_user_data.as_deref(),
+                prepared.bootstrap_user_data.as_deref(),
             )
             .wrap_err("build Inrou bootstrap seed image")?;
             let firecracker_config_path = write_inrou_firecracker_config(
-                &materialization_dir,
-                &kernel_image_path,
-                initrd_image_path.as_deref(),
+                &prepared.materialization_dir,
+                &prepared.kernel_image_path,
+                prepared.initrd_image_path.as_deref(),
                 &root_disk_path,
                 &seed_image_path,
                 &network_attachment,
                 bundle.container.resources,
             )
             .wrap_err("write Inrou Firecracker config")?;
-            let api_socket_path = materialization_dir.join("firecracker.sock");
+            let api_socket_path = prepared.materialization_dir.join("firecracker.sock");
             if api_socket_path.exists() {
                 fs::remove_file(&api_socket_path)
                     .wrap_err_with(|| format!("remove stale {}", api_socket_path.display()))?;
@@ -5800,19 +5855,22 @@ impl SoracloudRuntimeManager {
             .arg(&api_socket_path)
             .arg("--config-file")
             .arg(&firecracker_config_path)
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
+            .stdout(Stdio::from(prepared.stdout))
+            .stderr(Stdio::from(prepared.stderr));
         let mut child = command
             .spawn()
             .wrap_err_with(|| format!("spawn Inrou microVM via {}", firecracker.display()))?;
-        let listen_base_url = format!("http://{}:{guest_port}", network_attachment.guest_ip);
+        let listen_base_url = format!(
+            "http://{}:{}",
+            network_attachment.guest_ip, prepared.guest_port
+        );
         let started_at = std::time::Instant::now();
         loop {
             if let Some(status) = child
                 .try_wait()
                 .wrap_err("poll Inrou Firecracker process during startup")?
             {
-                let stderr = stderr_log_excerpt(&stderr_log_path);
+                let stderr = stderr_log_excerpt(&prepared.stderr_log_path);
                 network_attachment.cleanup();
                 eyre::bail!(
                     "Inrou Firecracker process exited during startup with status {status}{}",
@@ -5836,7 +5894,7 @@ impl SoracloudRuntimeManager {
                         Some(HostedHttpWorkerAttachment::FirecrackerKvm(
                             network_attachment,
                         )),
-                        stderr_log_path,
+                        prepared.stderr_log_path,
                     ));
                 }
                 Err(error)
@@ -5856,7 +5914,7 @@ impl SoracloudRuntimeManager {
                     let _ = child.kill();
                     let _ = child.wait();
                     network_attachment.cleanup();
-                    let stderr = stderr_log_excerpt(&stderr_log_path);
+                    let stderr = stderr_log_excerpt(&prepared.stderr_log_path);
                     eyre::bail!(
                         "Inrou microVM failed healthcheck during startup: {}{}",
                         error,
@@ -6291,7 +6349,7 @@ impl SoracloudRuntimeManager {
     ) -> eyre::Result<()> {
         let source_root = self.hf_source_root(source_id);
         let manifest_path = source_root.join("import_manifest.json");
-        if let Some(existing) = read_json_optional::<HfLocalImportManifestV1>(&manifest_path)
+        if let Some(existing) = read_hf_import_manifest(&self.config.state_dir, source_id)
             .wrap_err_with(|| format!("read {}", manifest_path.display()))?
             && existing.source_id == source_id
             && existing.repo_id == source.repo_id
@@ -6334,41 +6392,19 @@ impl SoracloudRuntimeManager {
         let raw_model_info_path = source_root.join("model_info.json");
         write_bytes_atomic(&raw_model_info_path, &model_info_bytes)
             .wrap_err_with(|| format!("write {}", raw_model_info_path.display()))?;
+        drop(model_info_bytes);
 
-        let resolved_commit = model_info
-            .get("sha")
-            .and_then(norito::json::Value::as_str)
-            .map(ToOwned::to_owned);
-        let pipeline_tag = model_info
-            .get("pipeline_tag")
-            .and_then(norito::json::Value::as_str)
-            .map(ToOwned::to_owned);
-        let library_name = model_info
-            .get("library_name")
-            .and_then(norito::json::Value::as_str)
-            .map(ToOwned::to_owned);
-        let tags = model_info
-            .get("tags")
-            .and_then(norito::json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(norito::json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
+        let resolved_commit = bounded_hf_model_info_string(&model_info, "sha")?;
+        let pipeline_tag = bounded_hf_model_info_string(&model_info, "pipeline_tag")?;
+        let library_name = bounded_hf_model_info_string(&model_info, "library_name")?;
+        let tags =
+            bounded_hf_model_info_strings(&model_info, "tags", SORACLOUD_HF_MODEL_INFO_MAX_TAGS)?;
 
         let mut imported_files = Vec::new();
         let mut skipped_files = Vec::new();
         let mut imported_total_bytes = 0_u64;
-        let mut sibling_paths = model_info
-            .get("siblings")
-            .and_then(norito::json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.get("rfilename").and_then(norito::json::Value::as_str))
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        sibling_paths.sort();
-        sibling_paths.dedup();
+        let sibling_paths = bounded_hf_model_info_sibling_paths(&model_info)?;
+        drop(model_info);
 
         for path in sibling_paths {
             if !hf_import_file_selected(&path, &self.config.hf.import_file_allowlist) {
@@ -6377,8 +6413,12 @@ impl SoracloudRuntimeManager {
             if imported_files.len()
                 >= usize::try_from(self.config.hf.import_max_files).unwrap_or(usize::MAX)
             {
-                skipped_files.push(format!("{path} (skipped: file limit reached)"));
-                continue;
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    "remaining selected files omitted after the configured file limit was reached"
+                        .to_owned(),
+                );
+                break;
             }
 
             let file_url = hf_repo_file_url(
@@ -6392,7 +6432,10 @@ impl SoracloudRuntimeManager {
                 .send()
                 .wrap_err_with(|| format!("query HF file headers from {file_url}"))?;
             if !head.status().is_success() {
-                skipped_files.push(format!("{path} (skipped: HEAD returned {})", head.status()));
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!("{path} (skipped: HEAD returned {})", head.status()),
+                );
                 continue;
             }
             let Some(content_length) = head
@@ -6401,22 +6444,31 @@ impl SoracloudRuntimeManager {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
             else {
-                skipped_files.push(format!("{path} (skipped: missing Content-Length)"));
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!("{path} (skipped: missing Content-Length)"),
+                );
                 continue;
             };
             if content_length > self.config.hf.import_max_file_bytes {
-                skipped_files.push(format!(
-                    "{path} (skipped: {content_length} bytes exceeds per-file cap {})",
-                    self.config.hf.import_max_file_bytes
-                ));
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!(
+                        "{path} (skipped: {content_length} bytes exceeds per-file cap {})",
+                        self.config.hf.import_max_file_bytes
+                    ),
+                );
                 continue;
             }
             let next_total = imported_total_bytes.saturating_add(content_length);
             if next_total > self.config.hf.import_max_total_bytes {
-                skipped_files.push(format!(
-                    "{path} (skipped: aggregate import cap {} bytes reached)",
-                    self.config.hf.import_max_total_bytes
-                ));
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!(
+                        "{path} (skipped: aggregate import cap {} bytes reached)",
+                        self.config.hf.import_max_total_bytes
+                    ),
+                );
                 continue;
             }
 
@@ -6425,23 +6477,22 @@ impl SoracloudRuntimeManager {
                 .send()
                 .wrap_err_with(|| format!("download HF file from {file_url}"))?;
             if !response.status().is_success() {
-                skipped_files.push(format!(
-                    "{path} (skipped: GET returned {})",
-                    response.status()
-                ));
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!("{path} (skipped: GET returned {})", response.status()),
+                );
                 continue;
             }
-            let body = read_soracloud_http_response_bounded(
-                response,
-                content_length.max(1),
-                "Hugging Face file",
-            )
-            .wrap_err_with(|| format!("read HF file response from {file_url}"))?;
-            let actual_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            if actual_len != content_length {
-                skipped_files.push(format!(
-                    "{path} (skipped: body length {actual_len} bytes did not match HEAD length {content_length})"
-                ));
+            if response
+                .content_length()
+                .is_some_and(|declared| declared != content_length)
+            {
+                record_hf_import_skip(
+                    &mut skipped_files,
+                    format!(
+                        "{path} (skipped: GET Content-Length did not match HEAD length {content_length})"
+                    ),
+                );
                 continue;
             }
 
@@ -6452,13 +6503,18 @@ impl SoracloudRuntimeManager {
                 fs::create_dir_all(parent)
                     .wrap_err_with(|| format!("create {}", parent.display()))?;
             }
-            write_bytes_atomic(&local_path, &body)
-                .wrap_err_with(|| format!("write {}", local_path.display()))?;
+            let payload_hash = write_reader_atomic_bounded(
+                &local_path,
+                response,
+                content_length,
+                self.config.hf.import_max_file_bytes,
+            )
+            .wrap_err_with(|| format!("stream HF file response from {file_url}"))?;
             imported_total_bytes = next_total;
             imported_files.push(HfImportedFileV1 {
                 path,
-                content_length: actual_len,
-                payload_hash: Hash::new(&body).to_string(),
+                content_length,
+                payload_hash: payload_hash.to_string(),
                 local_path: local_path.display().to_string(),
             });
         }
@@ -6480,8 +6536,15 @@ impl SoracloudRuntimeManager {
             raw_model_info_path: Some(raw_model_info_path.display().to_string()),
             import_error: None,
         };
-        write_json_atomic(&manifest_path, &manifest)
-            .wrap_err_with(|| format!("write {}", manifest_path.display()))?;
+        validate_hf_import_manifest_bounds(&manifest)
+            .wrap_err("validate bounded Hugging Face import manifest")?;
+        write_json_atomic_bounded(
+            &manifest_path,
+            &manifest,
+            SORACLOUD_HF_IMPORT_MANIFEST_MAX_BYTES,
+            "Hugging Face import manifest",
+        )
+        .wrap_err_with(|| format!("write {}", manifest_path.display()))?;
         Ok(())
     }
 
@@ -6511,9 +6574,16 @@ impl SoracloudRuntimeManager {
             raw_model_info_path: None,
             import_error: Some(error.to_owned()),
         };
+        validate_hf_import_manifest_bounds(&manifest)
+            .wrap_err("validate bounded Hugging Face import error manifest")?;
         let manifest_path = source_root.join("import_manifest.json");
-        write_json_atomic(&manifest_path, &manifest)
-            .wrap_err_with(|| format!("write {}", manifest_path.display()))?;
+        write_json_atomic_bounded(
+            &manifest_path,
+            &manifest,
+            SORACLOUD_HF_IMPORT_MANIFEST_MAX_BYTES,
+            "Hugging Face import manifest",
+        )
+        .wrap_err_with(|| format!("write {}", manifest_path.display()))?;
         Ok(())
     }
 
@@ -6523,32 +6593,19 @@ impl SoracloudRuntimeManager {
         snapshot: &SoracloudRuntimeSnapshot,
         bundle_registry: &BTreeMap<(String, String), SoraDeploymentBundleV1>,
     ) -> eyre::Result<()> {
-        let stored_manifests = if let Some(sorafs_node) = self.sorafs_node.as_ref() {
-            if sorafs_node.is_enabled() {
-                sorafs_node
-                    .stored_manifests()
-                    .wrap_err("list stored SoraFS manifests for Soracloud hydration")?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
         let remote_sources = collect_remote_hydration_sources(view, &self.state);
         let mut required = BTreeMap::<String, (Hash, String, u64)>::new();
-        let mut hydrated_payloads = BTreeMap::<Hash, Option<Vec<u8>>>::new();
-        for (service_name, versions) in &snapshot.services {
-            for (service_version, plan) in versions {
-                if let Some(bundle) =
-                    bundle_registry.get(&(service_name.clone(), service_version.clone()))
-                    && let Some(payload) =
-                        soracloud_hf_generated_bundle_payload_if_applicable(bundle)
-                {
-                    hydrated_payloads
-                        .entry(bundle.container.bundle_hash)
-                        .or_insert(Some(payload));
-                }
+        for versions in snapshot.services.values() {
+            for plan in versions.values() {
                 for artifact in &plan.artifacts {
+                    if artifact.local_cache_path.len() > SORACLOUD_RUNTIME_ARTIFACT_PATH_MAX_BYTES
+                        || artifact.artifact_path.len() > SORACLOUD_RUNTIME_ARTIFACT_PATH_MAX_BYTES
+                    {
+                        eyre::bail!(
+                            "Soracloud runtime artifact path exceeds the {}-byte hydration limit",
+                            SORACLOUD_RUNTIME_ARTIFACT_PATH_MAX_BYTES
+                        );
+                    }
                     let artifact_hash =
                         Hash::from_str(&artifact.artifact_hash).wrap_err_with(|| {
                             format!("parse Soracloud artifact hash `{}`", artifact.artifact_hash)
@@ -6561,6 +6618,12 @@ impl SoracloudRuntimeManager {
                             entry.2 = entry.2.min(maximum_bytes);
                         })
                         .or_insert((artifact_hash, artifact.artifact_path.clone(), maximum_bytes));
+                    if required.len() > SORACLOUD_HYDRATION_MAX_REQUIRED_ARTIFACTS {
+                        eyre::bail!(
+                            "Soracloud runtime snapshot requires more than {} distinct hydrated artifacts",
+                            SORACLOUD_HYDRATION_MAX_REQUIRED_ARTIFACTS
+                        );
+                    }
                 }
             }
         }
@@ -6570,17 +6633,35 @@ impl SoracloudRuntimeManager {
             if verify_cached_soracloud_artifact(&cache_path, artifact_hash, maximum_bytes).is_ok() {
                 continue;
             }
-            let payload = if let Some(cached) = hydrated_payloads.get(&artifact_hash) {
-                cached.clone()
-            } else {
-                let resolved = self.read_committed_sorafs_payload(
-                    view,
-                    &stored_manifests,
-                    &remote_sources,
-                    artifact_hash,
-                )?;
-                hydrated_payloads.insert(artifact_hash, resolved.clone());
-                resolved
+            let generated_payload = bundle_registry
+                .values()
+                .find(|bundle| bundle.container.bundle_hash == artifact_hash)
+                .and_then(soracloud_hf_generated_bundle_payload_if_applicable);
+            let payload = match generated_payload {
+                Some(payload) => Some(payload),
+                None => {
+                    if self.hydrate_local_sorafs_payload_to_cache(
+                        &remote_sources,
+                        artifact_hash,
+                        &cache_path,
+                        maximum_bytes,
+                    )? {
+                        verify_cached_soracloud_artifact(
+                            &cache_path,
+                            artifact_hash,
+                            maximum_bytes,
+                        )
+                        .map_err(|error| {
+                            eyre::eyre!(
+                                "verify streamed local Soracloud artifact `{artifact_path}` at {}: {}",
+                                cache_path.display(),
+                                error.message
+                            )
+                        })?;
+                        continue;
+                    }
+                    self.read_committed_remote_sorafs_payload(&remote_sources, artifact_hash)?
+                }
             };
             let Some(payload) = payload else {
                 continue;
@@ -6611,68 +6692,111 @@ impl SoracloudRuntimeManager {
         Ok(())
     }
 
-    fn read_committed_sorafs_payload(
+    fn hydrate_local_sorafs_payload_to_cache(
         &self,
-        _view: &StateView<'_>,
-        stored_manifests: &[StoredManifest],
         remote_sources: &[RemoteHydrationSource],
         expected_hash: Hash,
-    ) -> eyre::Result<Option<Vec<u8>>> {
-        let maximum_payload_bytes = self.remote_hydration_payload_limit();
-        if let Some(sorafs_node) = self.sorafs_node.as_ref() {
-            for manifest in stored_manifests {
-                if manifest.content_length() == 0
-                    || manifest.content_length() > maximum_payload_bytes
-                {
-                    iroha_logger::warn!(
-                        manifest_id = %manifest.manifest_id(),
-                        content_length = manifest.content_length(),
-                        maximum_payload_bytes,
-                        "skipping Soracloud hydration candidate outside the configured payload limit"
-                    );
-                    continue;
+        cache_path: &Path,
+        maximum_bytes: u64,
+    ) -> eyre::Result<bool> {
+        let Some(sorafs_node) = self.sorafs_node.as_ref() else {
+            return Ok(false);
+        };
+        if !sorafs_node.is_enabled() {
+            return Ok(false);
+        }
+        for source in remote_sources {
+            let Ok(manifest_digest) = parse_sorafs_manifest_digest_hex(&source.manifest_digest_hex)
+            else {
+                continue;
+            };
+            let Ok(manifest) = sorafs_node.manifest_metadata_by_digest(&manifest_digest) else {
+                continue;
+            };
+            let Ok(manifest_cid) = hex::decode(&source.manifest_cid_hex) else {
+                continue;
+            };
+            if manifest.manifest_cid() != manifest_cid.as_slice()
+                || manifest.content_length() == 0
+                || manifest.content_length() > maximum_bytes
+            {
+                continue;
+            }
+            let content_length = manifest.content_length();
+            let manifest_id = manifest.manifest_id().to_owned();
+            let expected_payload_digest = *manifest.payload_digest();
+            let write_result = write_atomic_file(cache_path, |file| {
+                let mut payload_hasher = blake3::Hasher::new();
+                let mut cursor = 0_u64;
+                while cursor < content_length {
+                    let remaining = content_length - cursor;
+                    let read_len = usize::try_from(
+                        remaining.min(SORACLOUD_LOCAL_HYDRATION_STREAM_CHUNK_BYTES),
+                    )
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "local SoraFS hydration chunk length does not fit this host",
+                        )
+                    })?;
+                    let chunk = sorafs_node
+                        .read_payload_range(&manifest_id, cursor, read_len)
+                        .map_err(|error| {
+                            io::Error::other(format!(
+                                "read local SoraFS hydration chunk at {cursor}: {error}"
+                            ))
+                        })?;
+                    if chunk.len() != read_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "local SoraFS hydration chunk was truncated",
+                        ));
+                    }
+                    payload_hasher.update(&chunk);
+                    file.write_all(&chunk)?;
+                    cursor = cursor
+                        .checked_add(u64::try_from(chunk.len()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "local SoraFS hydration byte count does not fit u64",
+                            )
+                        })?)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "local SoraFS hydration byte count overflow",
+                            )
+                        })?;
                 }
-                let Ok(content_length) = usize::try_from(manifest.content_length()) else {
-                    iroha_logger::warn!(
-                        manifest_id = %manifest.manifest_id(),
-                        content_length = manifest.content_length(),
-                        "skipping Soracloud hydration candidate with oversized SoraFS payload"
-                    );
-                    continue;
-                };
-                let payload =
-                    match sorafs_node.read_payload_range(manifest.manifest_id(), 0, content_length)
-                    {
-                        Ok(payload) => payload,
-                        Err(error) => {
-                            iroha_logger::warn!(
-                                ?error,
-                                manifest_id = %manifest.manifest_id(),
-                                "failed to read committed SoraFS payload during Soracloud hydration"
-                            );
-                            continue;
-                        }
-                    };
-                if payload.len() != content_length
-                    || blake3::hash(&payload).as_bytes() != manifest.payload_digest()
-                {
-                    iroha_logger::warn!(
-                        manifest_id = %manifest.manifest_id(),
-                        "skipping corrupt local SoraFS hydration payload"
-                    );
-                    continue;
+                if payload_hasher.finalize().as_bytes() != &expected_payload_digest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "local SoraFS hydration payload digest mismatch",
+                    ));
                 }
-                if Hash::new(&payload) == expected_hash {
-                    return Ok(Some(payload));
+                file.rewind()?;
+                let (actual_hash, hashed_bytes) =
+                    Hash::new_from_reader_bounded(&mut *file, maximum_bytes)?;
+                if hashed_bytes != content_length || actual_hash != expected_hash {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "local SoraFS hydration artifact hash mismatch",
+                    ));
+                }
+                Ok(((), content_length))
+            });
+            match write_result {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    iroha_logger::debug!(
+                        ?error,
+                        manifest_id = %manifest_id,
+                        "local committed SoraFS payload did not match the requested Soracloud artifact"
+                    );
                 }
             }
         }
-        if let Some(payload) =
-            self.read_committed_remote_sorafs_payload(remote_sources, expected_hash)?
-        {
-            return Ok(Some(payload));
-        }
-        Ok(None)
+        Ok(false)
     }
 
     fn read_committed_remote_sorafs_payload(
@@ -6744,54 +6868,18 @@ impl SoracloudRuntimeManager {
                     continue;
                 };
 
-                let mut payload = Vec::new();
-                if payload.try_reserve_exact(capacity).is_err() {
+                let Some(payload) = self.fetch_verified_remote_payload(
+                    &client,
+                    &base_url,
+                    &plan,
+                    &manifest,
+                    &stream_token,
+                    client_id,
+                    &nonce,
+                    capacity,
+                ) else {
                     continue;
-                }
-                let mut cursor = 0_u64;
-                let mut fetch_failed = false;
-                for chunk in &plan.chunks {
-                    if chunk.offset != cursor {
-                        fetch_failed = true;
-                        break;
-                    }
-                    let Some(bytes) = self.fetch_remote_chunk(
-                        &client,
-                        &base_url,
-                        &plan,
-                        chunk,
-                        &stream_token,
-                        client_id,
-                        &nonce,
-                    ) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    if bytes.len() != usize::try_from(chunk.length).unwrap_or(usize::MAX) {
-                        fetch_failed = true;
-                        break;
-                    }
-                    if blake3::hash(&bytes).as_bytes() != &chunk.digest {
-                        fetch_failed = true;
-                        break;
-                    }
-                    let Ok(bytes_len) = u64::try_from(bytes.len()) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    let Some(next_cursor) = cursor.checked_add(bytes_len) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    cursor = next_cursor;
-                    payload.extend_from_slice(&bytes);
-                }
-                if fetch_failed || cursor != plan.content_length {
-                    continue;
-                }
-                if verify_remote_hydration_payload(&payload, &plan, &manifest).is_err() {
-                    continue;
-                }
+                };
                 if Hash::new(&payload) == expected_hash {
                     return Ok(Some(payload));
                 }
@@ -6818,7 +6906,7 @@ impl SoracloudRuntimeManager {
                 );
             }
             if manifest.content_length() == 0
-                || manifest.content_length() > self.remote_hydration_payload_limit()
+                || manifest.content_length() > self.in_memory_hydration_payload_limit()
             {
                 eyre::bail!(
                     "local SoraFS guest-image payload is empty or exceeds the configured hydration limit"
@@ -6950,54 +7038,18 @@ impl SoracloudRuntimeManager {
                 let Ok(capacity) = usize::try_from(plan.content_length) else {
                     continue;
                 };
-                let mut payload = Vec::new();
-                if payload.try_reserve_exact(capacity).is_err() {
+                let Some(payload) = self.fetch_verified_remote_payload(
+                    &client,
+                    &base_url,
+                    &plan,
+                    &manifest,
+                    &stream_token,
+                    client_id,
+                    &nonce,
+                    capacity,
+                ) else {
                     continue;
-                }
-                let mut cursor = 0_u64;
-                let mut fetch_failed = false;
-                for chunk in &plan.chunks {
-                    if chunk.offset != cursor {
-                        fetch_failed = true;
-                        break;
-                    }
-                    let Some(bytes) = self.fetch_remote_chunk(
-                        &client,
-                        &base_url,
-                        &plan,
-                        chunk,
-                        &stream_token,
-                        client_id,
-                        &nonce,
-                    ) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    if bytes.len() != usize::try_from(chunk.length).unwrap_or(usize::MAX) {
-                        fetch_failed = true;
-                        break;
-                    }
-                    if blake3::hash(&bytes).as_bytes() != &chunk.digest {
-                        fetch_failed = true;
-                        break;
-                    }
-                    let Ok(bytes_len) = u64::try_from(bytes.len()) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    let Some(next_cursor) = cursor.checked_add(bytes_len) else {
-                        fetch_failed = true;
-                        break;
-                    };
-                    cursor = next_cursor;
-                    payload.extend_from_slice(&bytes);
-                }
-                if fetch_failed || cursor != plan.content_length {
-                    continue;
-                }
-                if verify_remote_hydration_payload(&payload, &plan, &manifest).is_err() {
-                    continue;
-                }
+                };
                 let car_plan = remote_hydration_car_plan(&plan, &manifest)?;
                 let files = canonical_remote_hydration_file_layouts(&plan, &car_plan)?;
                 return Ok(Some((payload, files)));
@@ -7058,8 +7110,8 @@ impl SoracloudRuntimeManager {
                 &files,
                 &inrou_root,
                 self.config.hf.import_max_files,
-                self.remote_hydration_payload_limit(),
-                self.remote_hydration_payload_limit(),
+                self.in_memory_hydration_payload_limit(),
+                self.in_memory_hydration_payload_limit(),
             )
             .wrap_err_with(|| {
                 format!(
@@ -7119,6 +7171,11 @@ impl SoracloudRuntimeManager {
         .expect("Soracloud runtime cache budgets are nonempty")
     }
 
+    fn in_memory_hydration_payload_limit(&self) -> u64 {
+        self.remote_hydration_payload_limit()
+            .min(SORACLOUD_REMOTE_HYDRATION_MAX_IN_MEMORY_PAYLOAD_BYTES)
+    }
+
     fn fetch_remote_manifest_metadata(
         &self,
         client: &reqwest::blocking::Client,
@@ -7174,7 +7231,7 @@ impl SoracloudRuntimeManager {
             Ok(dto) => validate_remote_manifest_response(
                 source,
                 dto,
-                self.remote_hydration_payload_limit(),
+                self.in_memory_hydration_payload_limit(),
             )
             .inspect_err(|error| {
                 iroha_logger::debug!(
@@ -7245,47 +7302,28 @@ impl SoracloudRuntimeManager {
             .map(|chunk| u64::from(chunk.length))
             .max()
             .unwrap_or(0);
-        let mut request_body = norito::json::native::Map::new();
-        request_body.insert(
-            "manifest_id_hex".into(),
-            norito::json::Value::from(manifest_id_hex),
-        );
-        request_body.insert(
-            "provider_id_hex".into(),
-            norito::json::Value::from(hex::encode(provider_id)),
-        );
-        request_body.insert("ttl_secs".into(), norito::json::Value::from(60_u64));
-        request_body.insert("max_streams".into(), norito::json::Value::from(1_u16));
-        request_body.insert(
-            "rate_limit_bytes".into(),
-            norito::json::Value::from(max_chunk_len.max(1)),
-        );
-        request_body.insert(
-            "requests_per_minute".into(),
-            norito::json::Value::from(
-                u32::try_from(plan.chunks.len().saturating_add(8)).unwrap_or(u32::MAX),
-            ),
-        );
-        let request_body = norito::json::Value::Object(request_body);
-        let request_body = match norito::json::to_vec(&request_body) {
-            Ok(body) => body,
+        let request = match remote_stream_token_auth::build_request(
+            client,
+            self.remote_stream_token_operator.as_ref(),
+            url.clone(),
+            manifest_id_hex,
+            provider_id,
+            max_chunk_len,
+            plan.chunks.len(),
+            client_id,
+            nonce,
+        ) {
+            Ok(request) => request,
             Err(error) => {
                 iroha_logger::debug!(
                     ?error,
                     url = %url,
-                    "failed to encode remote Soracloud hydration token request"
+                    "failed to build authenticated remote Soracloud hydration token request"
                 );
                 return None;
             }
         };
-        let response = match client
-            .post(url.clone())
-            .header("X-SoraFS-Client", client_id)
-            .header("X-SoraFS-Nonce", nonce)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(request_body)
-            .send()
-        {
+        let response = match client.execute(request) {
             Ok(response) => response,
             Err(error) => {
                 iroha_logger::debug!(
@@ -7405,22 +7443,62 @@ impl SoracloudRuntimeManager {
         }
     }
 
+    fn fetch_verified_remote_payload(
+        &self,
+        client: &reqwest::blocking::Client,
+        base_url: &reqwest::Url,
+        plan: &RemoteHydrationPlan,
+        manifest: &VerifiedRemoteManifest,
+        stream_token: &str,
+        client_id: &str,
+        nonce: &str,
+        capacity: usize,
+    ) -> Option<Vec<u8>> {
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(capacity).ok()?;
+        let mut cursor = 0_u64;
+        for chunk in &plan.chunks {
+            if chunk.offset != cursor {
+                return None;
+            }
+            let bytes = self.fetch_remote_chunk(
+                client,
+                base_url,
+                plan,
+                chunk,
+                stream_token,
+                client_id,
+                nonce,
+            )?;
+            if bytes.len() != usize::try_from(chunk.length).unwrap_or(usize::MAX)
+                || blake3::hash(&bytes).as_bytes() != &chunk.digest
+            {
+                return None;
+            }
+            cursor = cursor.checked_add(u64::try_from(bytes.len()).ok()?)?;
+            payload.extend_from_slice(&bytes);
+        }
+        (cursor == plan.content_length
+            && verify_remote_hydration_payload(&payload, plan, manifest).is_ok())
+        .then_some(payload)
+    }
+
     fn enforce_cache_budgets(
         &self,
         view: &StateView<'_>,
         snapshot: &SoracloudRuntimeSnapshot,
     ) -> eyre::Result<()> {
-        let artifact_observations = collect_artifact_cache_observations(view, snapshot);
+        let artifact_observations = collect_artifact_cache_observations(view, snapshot)?;
         let artifact_candidates = collect_artifact_cache_candidates(
             self.artifacts_root().as_path(),
             &artifact_observations,
         )?;
         let journal_sequences = collect_runtime_receipt_artifact_sequences(view, |receipt| {
             receipt.journal_artifact_hash
-        });
+        })?;
         let checkpoint_sequences = collect_runtime_receipt_artifact_sequences(view, |receipt| {
             receipt.checkpoint_artifact_hash
-        });
+        })?;
 
         prune_cache_bucket(
             artifact_candidates.bundle,
@@ -7525,7 +7603,7 @@ impl ArtifactCacheCandidates {
 fn collect_artifact_cache_observations(
     view: &StateView<'_>,
     snapshot: &SoracloudRuntimeSnapshot,
-) -> BTreeMap<String, CacheObservationMetadata> {
+) -> eyre::Result<BTreeMap<String, CacheObservationMetadata>> {
     let world = view.world();
     let mut observations = BTreeMap::new();
 
@@ -7550,7 +7628,7 @@ fn collect_artifact_cache_observations(
                     sanitize_path_component(&artifact.artifact_hash),
                     runtime_cache_bucket_for_kind(artifact.kind),
                     observation_sequence,
-                );
+                )?;
             }
         }
     }
@@ -7563,7 +7641,7 @@ fn collect_artifact_cache_observations(
             record
                 .promoted_sequence
                 .unwrap_or(record.registered_sequence),
-        );
+        )?;
     }
 
     for (_, record) in world.soracloud_model_artifacts().iter() {
@@ -7572,10 +7650,10 @@ fn collect_artifact_cache_observations(
             hash_cache_name(record.weight_artifact_hash),
             RuntimeCacheBucket::ModelArtifact,
             record.registered_sequence,
-        );
+        )?;
     }
 
-    observations
+    Ok(observations)
 }
 
 fn runtime_cache_bucket_for_kind(kind: SoraArtifactKindV1) -> RuntimeCacheBucket {
@@ -7594,7 +7672,15 @@ fn upsert_cache_observation(
     key: String,
     bucket: RuntimeCacheBucket,
     observation_sequence: u64,
-) {
+) -> eyre::Result<()> {
+    if !observations.contains_key(&key)
+        && observations.len() >= SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+    {
+        eyre::bail!(
+            "Soracloud artifact observations exceed the {}-entry reconciliation limit",
+            SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+        );
+    }
     match observations.entry(key) {
         std::collections::btree_map::Entry::Occupied(mut entry) => {
             let existing = entry.get_mut();
@@ -7610,6 +7696,7 @@ fn upsert_cache_observation(
             });
         }
     }
+    Ok(())
 }
 
 fn collect_artifact_cache_candidates(
@@ -7621,8 +7708,17 @@ fn collect_artifact_cache_candidates(
         return Ok(candidates);
     }
 
+    let mut scanned_entries = 0_usize;
     for entry in fs::read_dir(root).wrap_err_with(|| format!("read {}", root.display()))? {
         let entry = entry?;
+        scanned_entries = scanned_entries.saturating_add(1);
+        if scanned_entries > SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES {
+            eyre::bail!(
+                "Soracloud artifact cache {} exceeds the {}-entry reconciliation limit",
+                root.display(),
+                SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+            );
+        }
         if !entry.file_type()?.is_file() {
             continue;
         }
@@ -7651,13 +7747,21 @@ fn collect_artifact_cache_candidates(
 fn collect_runtime_receipt_artifact_sequences(
     view: &StateView<'_>,
     select_hash: impl Fn(&SoraRuntimeReceiptV1) -> Option<Hash>,
-) -> BTreeMap<String, u64> {
+) -> eyre::Result<BTreeMap<String, u64>> {
     let mut sequences = BTreeMap::new();
     for (_, receipt) in view.world().soracloud_runtime_receipts().iter() {
         let Some(hash) = select_hash(receipt) else {
             continue;
         };
         let key = hash_cache_name(hash);
+        if !sequences.contains_key(&key)
+            && sequences.len() >= SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+        {
+            eyre::bail!(
+                "Soracloud runtime receipt artifact observations exceed the {}-entry reconciliation limit",
+                SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+            );
+        }
         sequences
             .entry(key)
             .and_modify(|sequence: &mut u64| {
@@ -7665,7 +7769,7 @@ fn collect_runtime_receipt_artifact_sequences(
             })
             .or_insert(receipt.emitted_sequence);
     }
-    sequences
+    Ok(sequences)
 }
 
 fn collect_fixed_bucket_candidates(
@@ -7678,7 +7782,17 @@ fn collect_fixed_bucket_candidates(
         return Ok(candidates);
     }
 
-    for entry in fs::read_dir(root).wrap_err_with(|| format!("read {}", root.display()))? {
+    for (index, entry) in fs::read_dir(root)
+        .wrap_err_with(|| format!("read {}", root.display()))?
+        .enumerate()
+    {
+        if index >= SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES {
+            eyre::bail!(
+                "Soracloud {bucket_name} cache {} exceeds the {}-entry reconciliation limit",
+                root.display(),
+                SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES
+            );
+        }
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
@@ -7752,14 +7866,10 @@ fn execute_asset_local_read(
     )?;
     let result_commitment = asset_result_commitment(artifact.artifact_hash, &response_bytes);
     let runtime_receipt = match context.handler.certified_response {
-        SoraCertifiedResponsePolicyV1::AuditReceipt => Some(local_read_receipt(
+        SoraCertifiedResponsePolicyV1::AuditReceipt => Some(context_local_read_receipt(
             request,
-            &context.deployment,
-            &context.handler,
+            context,
             result_commitment,
-            context.handler.certified_response,
-            None,
-            context.hf_execution_host.as_ref(),
         )),
         SoraCertifiedResponsePolicyV1::StateCommitment => None,
         SoraCertifiedResponsePolicyV1::None => {
@@ -7975,14 +8085,10 @@ fn execute_query_local_read(
     let bindings = host.local_read_bindings();
     let result_commitment = Hash::new(&response_bytes);
     let runtime_receipt = match context.handler.certified_response {
-        SoraCertifiedResponsePolicyV1::AuditReceipt => Some(local_read_receipt(
+        SoraCertifiedResponsePolicyV1::AuditReceipt => Some(context_local_read_receipt(
             request,
-            &context.deployment,
-            &context.handler,
+            context,
             result_commitment,
-            context.handler.certified_response,
-            None,
-            context.hf_execution_host.as_ref(),
         )),
         SoraCertifiedResponsePolicyV1::StateCommitment => None,
         SoraCertifiedResponsePolicyV1::None => {
@@ -8530,14 +8636,10 @@ fn execute_generated_hf_metadata_local_read(
         bindings: Vec::new(),
         result_commitment,
         certified_by: context.handler.certified_response,
-        runtime_receipt: Some(local_read_receipt(
+        runtime_receipt: Some(context_local_read_receipt(
             request,
-            &context.deployment,
-            &context.handler,
+            context,
             result_commitment,
-            context.handler.certified_response,
-            None,
-            context.hf_execution_host.as_ref(),
         )),
     })
 }
@@ -8633,28 +8735,48 @@ fn execute_generated_hf_infer_local_read(
     }
 }
 
-fn execute_generated_hf_local_runner(
-    request: &SoracloudLocalReadRequest,
-    context: &ResolvedLocalReadContext,
-    state_dir: &Path,
+fn hf_local_runner_maximum_frame_bytes(
     hf_config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
-    hf_local_workers: &SharedHfLocalRunnerWorkers,
-    binding: &iroha_core::soracloud_runtime::SoracloudHfGeneratedSourceBinding,
-) -> Result<SoracloudLocalReadResponse, SoracloudRuntimeExecutionError> {
-    let Some(import_manifest) = read_hf_import_manifest(state_dir, &binding.source_id).map_err(|error| {
+) -> Result<usize, SoracloudRuntimeExecutionError> {
+    let maximum = hf_config
+        .inference_max_response_bytes
+        .checked_add(SORACLOUD_HF_RUNNER_RESPONSE_OVERHEAD_BYTES)
+        .ok_or_else(|| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                "local HF runner response limit overflow",
+            )
+        })?;
+    usize::try_from(maximum).map_err(|_| {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "read generated HF import manifest for source `{}` before local execution: {error}",
-                binding.source_id
-            ),
+            "local HF runner response limit does not fit this host",
         )
-    })? else {
+    })
+}
+
+fn prepare_hf_local_runner(
+    state_dir: &Path,
+    hf_config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
+    source: HfLocalRunnerSource<'_>,
+    operation: &str,
+) -> Result<PreparedHfLocalRunner, SoracloudRuntimeExecutionError> {
+    let Some(import_manifest) =
+        read_hf_import_manifest(state_dir, source.source_id).map_err(|error| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                format!(
+                    "read generated HF import manifest for source `{}` before {operation}: {error}",
+                    source.source_id
+                ),
+            )
+        })?
+    else {
         return Err(SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
                 "generated HF source `{}` is not imported into the local cache yet",
-                binding.source_id
+                source.source_id
             ),
         ));
     };
@@ -8663,10 +8785,104 @@ fn execute_generated_hf_local_runner(
             SoracloudRuntimeExecutionErrorKind::Unavailable,
             format!(
                 "generated HF source `{}` is blocked by a local import error: {import_error}",
-                binding.source_id
+                source.source_id
             ),
         ));
     }
+
+    let runner_script_path = ensure_hf_local_runner_script(state_dir).map_err(|error| {
+        SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Internal,
+            format!(
+                "materialize embedded HF local runner for source `{}`: {error}",
+                source.source_id
+            ),
+        )
+    })?;
+    let source_files_dir = hf_local_source_files_root(state_dir, source.source_id);
+    let nullable_string = |value: Option<String>| {
+        value
+            .map(norito::json::Value::from)
+            .unwrap_or(norito::json::Value::Null)
+    };
+    let request_fields = norito::json::Map::from_iter([
+        (
+            "schema_version".to_owned(),
+            norito::json::Value::from(HF_LOCAL_RUNNER_REQUEST_SCHEMA_VERSION_V1),
+        ),
+        (
+            "source_id".to_owned(),
+            norito::json::Value::from(source.source_id.to_owned()),
+        ),
+        (
+            "repo_id".to_owned(),
+            norito::json::Value::from(source.repo_id.to_owned()),
+        ),
+        (
+            "resolved_revision".to_owned(),
+            norito::json::Value::from(source.resolved_revision.to_owned()),
+        ),
+        (
+            "model_name".to_owned(),
+            norito::json::Value::from(source.model_name.to_owned()),
+        ),
+        (
+            "adapter_id".to_owned(),
+            norito::json::Value::from(import_manifest.adapter_id.clone()),
+        ),
+        (
+            "pipeline_tag".to_owned(),
+            nullable_string(import_manifest.pipeline_tag.clone()),
+        ),
+        (
+            "library_name".to_owned(),
+            nullable_string(import_manifest.library_name.clone()),
+        ),
+        (
+            "source_files_dir".to_owned(),
+            norito::json::Value::from(source_files_dir.display().to_string()),
+        ),
+    ]);
+    let worker_cache_key = HfLocalRunnerWorkerCacheKey {
+        source_id: source.source_id.to_owned(),
+        repo_id: source.repo_id.to_owned(),
+        resolved_revision: source.resolved_revision.to_owned(),
+        model_name: source.model_name.to_owned(),
+        adapter_id: import_manifest.adapter_id,
+        pipeline_tag: import_manifest.pipeline_tag,
+        library_name: import_manifest.library_name,
+        imported_at_ms: import_manifest.imported_at_ms,
+        source_files_dir,
+        runner_program: hf_config.local_runner_program.trim().to_owned(),
+        runner_script_path,
+        runner_script_revision: Hash::new(HF_LOCAL_RUNNER_SCRIPT_V1.as_bytes()).to_string(),
+        maximum_response_bytes: hf_local_runner_maximum_frame_bytes(hf_config)?,
+    };
+    Ok(PreparedHfLocalRunner {
+        request_fields,
+        worker_cache_key,
+    })
+}
+
+fn execute_generated_hf_local_runner(
+    request: &SoracloudLocalReadRequest,
+    context: &ResolvedLocalReadContext,
+    state_dir: &Path,
+    hf_config: &iroha_config::parameters::actual::SoracloudRuntimeHuggingFace,
+    hf_local_workers: &SharedHfLocalRunnerWorkers,
+    binding: &iroha_core::soracloud_runtime::SoracloudHfGeneratedSourceBinding,
+) -> Result<SoracloudLocalReadResponse, SoracloudRuntimeExecutionError> {
+    let mut prepared = prepare_hf_local_runner(
+        state_dir,
+        hf_config,
+        HfLocalRunnerSource {
+            source_id: &binding.source_id,
+            repo_id: &binding.repo_id,
+            resolved_revision: &binding.resolved_revision,
+            model_name: &binding.model_name,
+        },
+        "local execution",
+    )?;
 
     let request_body = if request.request_body.is_empty() {
         norito::json::Value::Object(norito::json::Map::new())
@@ -8679,70 +8895,15 @@ fn execute_generated_hf_local_runner(
         })?
     };
 
-    let runner_script_path = ensure_hf_local_runner_script(state_dir).map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "materialize embedded HF local runner for source `{}`: {error}",
-                binding.source_id
-            ),
-        )
-    })?;
-    let source_files_dir = hf_local_source_files_root(state_dir, &binding.source_id);
-    let mut runner_request = norito::json::Map::new();
-    runner_request.insert(
-        "schema_version".to_owned(),
-        norito::json::Value::from(HF_LOCAL_RUNNER_REQUEST_SCHEMA_VERSION_V1),
-    );
-    runner_request.insert(
-        "source_id".to_owned(),
-        norito::json::Value::from(binding.source_id.clone()),
-    );
-    runner_request.insert(
-        "repo_id".to_owned(),
-        norito::json::Value::from(binding.repo_id.clone()),
-    );
-    runner_request.insert(
-        "resolved_revision".to_owned(),
-        norito::json::Value::from(binding.resolved_revision.clone()),
-    );
-    runner_request.insert(
-        "model_name".to_owned(),
-        norito::json::Value::from(binding.model_name.clone()),
-    );
-    runner_request.insert(
-        "adapter_id".to_owned(),
-        norito::json::Value::from(import_manifest.adapter_id.clone()),
-    );
-    runner_request.insert(
-        "pipeline_tag".to_owned(),
-        import_manifest
-            .pipeline_tag
-            .clone()
-            .map(norito::json::Value::from)
-            .unwrap_or(norito::json::Value::Null),
-    );
-    runner_request.insert(
-        "library_name".to_owned(),
-        import_manifest
-            .library_name
-            .clone()
-            .map(norito::json::Value::from)
-            .unwrap_or(norito::json::Value::Null),
-    );
-    runner_request.insert(
-        "source_files_dir".to_owned(),
-        norito::json::Value::from(source_files_dir.display().to_string()),
-    );
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_method".to_owned(),
         norito::json::Value::from(request.request_method.clone()),
     );
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_path".to_owned(),
         norito::json::Value::from(request.request_path.clone()),
     );
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_query".to_owned(),
         request
             .request_query
@@ -8755,12 +8916,14 @@ fn execute_generated_hf_local_runner(
         .iter()
         .map(|(key, value)| (key.clone(), norito::json::Value::from(value.clone())))
         .collect::<norito::json::Map>();
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_headers".to_owned(),
         norito::json::Value::Object(request_headers),
     );
-    runner_request.insert("request_body".to_owned(), request_body);
-    let runner_request = norito::json::Value::Object(runner_request);
+    prepared
+        .request_fields
+        .insert("request_body".to_owned(), request_body);
+    let runner_request = norito::json::Value::Object(prepared.request_fields);
     let runner_request_bytes = norito::json::to_vec(&runner_request).map_err(|error| {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Internal,
@@ -8770,23 +8933,9 @@ fn execute_generated_hf_local_runner(
             ),
         )
     })?;
-    let worker_cache_key = HfLocalRunnerWorkerCacheKey {
-        source_id: binding.source_id.clone(),
-        repo_id: binding.repo_id.clone(),
-        resolved_revision: binding.resolved_revision.clone(),
-        model_name: binding.model_name.clone(),
-        adapter_id: import_manifest.adapter_id.clone(),
-        pipeline_tag: import_manifest.pipeline_tag.clone(),
-        library_name: import_manifest.library_name.clone(),
-        imported_at_ms: import_manifest.imported_at_ms,
-        source_files_dir: source_files_dir.clone(),
-        runner_program: hf_config.local_runner_program.trim().to_owned(),
-        runner_script_path,
-        runner_script_revision: Hash::new(HF_LOCAL_RUNNER_SCRIPT_V1.as_bytes()).to_string(),
-    };
     let output = execute_hf_local_runner_request(
         hf_local_workers,
-        worker_cache_key,
+        prepared.worker_cache_key,
         hf_config.local_runner_timeout,
         &runner_request_bytes,
     )?;
@@ -8853,14 +9002,10 @@ fn execute_generated_hf_local_runner(
         bindings: Vec::new(),
         result_commitment,
         certified_by: context.handler.certified_response,
-        runtime_receipt: Some(local_read_receipt(
+        runtime_receipt: Some(context_local_read_receipt(
             request,
-            &context.deployment,
-            &context.handler,
+            context,
             result_commitment,
-            context.handler.certified_response,
-            None,
-            context.hf_execution_host.as_ref(),
         )),
     })
 }
@@ -8880,124 +9025,49 @@ fn probe_hf_local_runner_for_source(
             ),
         ));
     }
-    let Some(import_manifest) = read_hf_import_manifest(state_dir, source_id).map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "read generated HF import manifest for source `{source_id}` before local worker probe: {error}"
-            ),
-        )
-    })? else {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "generated HF source `{source_id}` is not imported into the local cache yet"
-            ),
-        ));
-    };
-    if let Some(import_error) = import_manifest.import_error.as_ref() {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "generated HF source `{source_id}` is blocked by a local import error: {import_error}"
-            ),
-        ));
-    }
-
-    let runner_script_path = ensure_hf_local_runner_script(state_dir).map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!("materialize embedded HF local runner for source `{source_id}`: {error}"),
-        )
-    })?;
-    let source_files_dir = hf_local_source_files_root(state_dir, source_id);
-    let mut runner_request = norito::json::Map::new();
-    runner_request.insert(
-        "schema_version".to_owned(),
-        norito::json::Value::from(HF_LOCAL_RUNNER_REQUEST_SCHEMA_VERSION_V1),
-    );
-    runner_request.insert(
-        "source_id".to_owned(),
-        norito::json::Value::from(source_id.to_owned()),
-    );
-    runner_request.insert(
-        "repo_id".to_owned(),
-        norito::json::Value::from(source.repo_id.clone()),
-    );
-    runner_request.insert(
-        "resolved_revision".to_owned(),
-        norito::json::Value::from(source.resolved_revision.clone()),
-    );
-    runner_request.insert(
-        "model_name".to_owned(),
-        norito::json::Value::from(source.model_name.clone()),
-    );
-    runner_request.insert(
-        "adapter_id".to_owned(),
-        norito::json::Value::from(import_manifest.adapter_id.clone()),
-    );
-    runner_request.insert(
-        "pipeline_tag".to_owned(),
-        import_manifest
-            .pipeline_tag
-            .clone()
-            .map(norito::json::Value::from)
-            .unwrap_or(norito::json::Value::Null),
-    );
-    runner_request.insert(
-        "library_name".to_owned(),
-        import_manifest
-            .library_name
-            .clone()
-            .map(norito::json::Value::from)
-            .unwrap_or(norito::json::Value::Null),
-    );
-    runner_request.insert(
-        "source_files_dir".to_owned(),
-        norito::json::Value::from(source_files_dir.display().to_string()),
-    );
-    runner_request.insert(
+    let mut prepared = prepare_hf_local_runner(
+        state_dir,
+        hf_config,
+        HfLocalRunnerSource {
+            source_id,
+            repo_id: &source.repo_id,
+            resolved_revision: &source.resolved_revision,
+            model_name: &source.model_name,
+        },
+        "local worker probe",
+    )?;
+    prepared.request_fields.insert(
         "request_method".to_owned(),
         norito::json::Value::from("GET"),
     );
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_path".to_owned(),
         norito::json::Value::from("/health"),
     );
-    runner_request.insert("request_query".to_owned(), norito::json::Value::Null);
-    runner_request.insert(
+    prepared
+        .request_fields
+        .insert("request_query".to_owned(), norito::json::Value::Null);
+    prepared.request_fields.insert(
         "request_headers".to_owned(),
         norito::json::Value::Object(norito::json::Map::new()),
     );
-    runner_request.insert(
+    prepared.request_fields.insert(
         "request_body".to_owned(),
         norito::json::Value::Object(norito::json::Map::new()),
     );
-    runner_request.insert("probe_only".to_owned(), norito::json::Value::Bool(true));
-    let runner_request = norito::json::Value::Object(runner_request);
+    prepared
+        .request_fields
+        .insert("probe_only".to_owned(), norito::json::Value::Bool(true));
+    let runner_request = norito::json::Value::Object(prepared.request_fields);
     let runner_request_bytes = norito::json::to_vec(&runner_request).map_err(|error| {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Internal,
             format!("serialize local HF worker probe request for source `{source_id}`: {error}"),
         )
     })?;
-    let worker_cache_key = HfLocalRunnerWorkerCacheKey {
-        source_id: source_id.to_owned(),
-        repo_id: source.repo_id.clone(),
-        resolved_revision: source.resolved_revision.clone(),
-        model_name: source.model_name.clone(),
-        adapter_id: import_manifest.adapter_id.clone(),
-        pipeline_tag: import_manifest.pipeline_tag.clone(),
-        library_name: import_manifest.library_name.clone(),
-        imported_at_ms: import_manifest.imported_at_ms,
-        source_files_dir,
-        runner_program: hf_config.local_runner_program.trim().to_owned(),
-        runner_script_path,
-        runner_script_revision: Hash::new(HF_LOCAL_RUNNER_SCRIPT_V1.as_bytes()).to_string(),
-    };
     let output = execute_hf_local_runner_request(
         hf_local_workers,
-        worker_cache_key,
+        prepared.worker_cache_key,
         hf_config.local_runner_timeout,
         &runner_request_bytes,
     )?;
@@ -9115,14 +9185,10 @@ fn execute_generated_hf_inference_bridge_local_read(
         bindings: Vec::new(),
         result_commitment,
         certified_by: context.handler.certified_response,
-        runtime_receipt: Some(local_read_receipt(
+        runtime_receipt: Some(context_local_read_receipt(
             request,
-            &context.deployment,
-            &context.handler,
+            context,
             result_commitment,
-            context.handler.certified_response,
-            None,
-            context.hf_execution_host.as_ref(),
         )),
     })
 }
@@ -10129,12 +10195,26 @@ fn read_apartment_autonomy_execution_summary(
     SoracloudRuntimeExecutionError,
 > {
     let summary_path = apartment_autonomy_summary_path(state_dir, apartment_name, run_id);
-    let Some(summary_bytes) = fs::read(&summary_path)
-        .ok()
-        .filter(|bytes| !bytes.is_empty())
-    else {
-        return Ok(None);
+    let summary_bytes = match read_soracloud_regular_file_bounded(
+        &summary_path,
+        SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1,
+        "Soracloud apartment autonomy execution summary",
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Internal,
+                format!(
+                    "failed to read autonomy execution summary at {}: {error}",
+                    summary_path.display()
+                ),
+            ));
+        }
     };
+    if summary_bytes.is_empty() {
+        return Ok(None);
+    }
     let summary =
         norito::json::from_slice::<SoracloudApartmentAutonomyExecutionSummaryV1>(&summary_bytes)
             .map_err(|error| {
@@ -10232,6 +10312,19 @@ fn persist_apartment_autonomy_execution_summary(
             ),
         )
     })?;
+    if u64::try_from(summary_bytes.len()).unwrap_or(u64::MAX)
+        > SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1
+    {
+        return Err(SoracloudRuntimeExecutionError::new(
+            SoracloudRuntimeExecutionErrorKind::Internal,
+            format!(
+                "autonomy execution summary for apartment `{}` run `{}` exceeds the {}-byte persisted-state limit",
+                summary.apartment_name,
+                summary.run_id,
+                SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1
+            ),
+        ));
+    }
     write_bytes_atomic(&summary_path, &summary_bytes).map_err(|error| {
         SoracloudRuntimeExecutionError::new(
             SoracloudRuntimeExecutionErrorKind::Internal,
@@ -10658,18 +10751,27 @@ fn read_and_verify_cached_artifact(
     let response_bytes =
         read_opened_soracloud_artifact_bounded(file, cache_path, &fingerprint, maximum_bytes)?;
     let actual_hash = Hash::new(&response_bytes);
-    if actual_hash != expected_hash {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "hydrated Soracloud artifact cache {} failed hash verification: expected {}, found {}",
-                cache_path.display(),
-                expected_hash,
-                actual_hash
-            ),
-        ));
-    }
+    verify_hydrated_artifact_hash(cache_path, expected_hash, actual_hash)?;
     Ok(response_bytes)
+}
+
+fn verify_hydrated_artifact_hash(
+    cache_path: &Path,
+    expected_hash: Hash,
+    actual_hash: Hash,
+) -> Result<(), SoracloudRuntimeExecutionError> {
+    if actual_hash == expected_hash {
+        return Ok(());
+    }
+    Err(SoracloudRuntimeExecutionError::new(
+        SoracloudRuntimeExecutionErrorKind::Internal,
+        format!(
+            "hydrated Soracloud artifact cache {} failed hash verification: expected {}, found {}",
+            cache_path.display(),
+            expected_hash,
+            actual_hash
+        ),
+    ))
 }
 
 fn asset_result_commitment(artifact_hash: Hash, response_bytes: &[u8]) -> Hash {
@@ -10688,6 +10790,22 @@ fn state_entry_binding(
         payload_commitment: Some(entry.payload_commitment),
         artifact_hash: None,
     }
+}
+
+fn context_local_read_receipt(
+    request: &SoracloudLocalReadRequest,
+    context: &ResolvedLocalReadContext,
+    result_commitment: Hash,
+) -> SoraRuntimeReceiptV1 {
+    local_read_receipt(
+        request,
+        &context.deployment,
+        &context.handler,
+        result_commitment,
+        context.handler.certified_response,
+        None,
+        context.hf_execution_host.as_ref(),
+    )
 }
 
 fn local_read_receipt(
@@ -11017,17 +11135,16 @@ fn build_runtime_snapshot(
     let mut services = BTreeMap::new();
     let world = view.world();
     let current_sequence = current_soracloud_service_sequence(world);
+    let authoritative_pending = authoritative_mailbox_counts(
+        world.soracloud_mailbox_messages(),
+        world.soracloud_runtime_receipts(),
+    );
 
     for (service_name, deployment) in world.soracloud_service_deployments().iter() {
         let service_name_key = service_name.clone();
         let service_name = service_name_key.to_string();
         let versions = collect_active_versions(deployment);
         let runtime_state = world.soracloud_service_runtime().get(&service_name_key);
-        let authoritative_pending = authoritative_mailbox_counts(
-            world.soracloud_mailbox_messages(),
-            world.soracloud_runtime_receipts(),
-        );
-
         let mut version_plans = BTreeMap::new();
         for (service_version, role, traffic_percent) in versions {
             let bundle = bundle_registry
@@ -12242,12 +12359,197 @@ fn hf_import_file_selected(path: &str, allowlist: &[String]) -> bool {
     })
 }
 
+fn bounded_hf_model_info_string(
+    model_info: &norito::json::Value,
+    field: &str,
+) -> eyre::Result<Option<String>> {
+    let Some(value) = model_info.get(field).and_then(norito::json::Value::as_str) else {
+        return Ok(None);
+    };
+    if value.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES {
+        eyre::bail!(
+            "Hugging Face model-info field `{field}` exceeds the {}-byte string limit",
+            SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+        );
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn bounded_hf_model_info_strings(
+    model_info: &norito::json::Value,
+    field: &str,
+    maximum_items: usize,
+) -> eyre::Result<Vec<String>> {
+    let Some(values) = model_info
+        .get(field)
+        .and_then(norito::json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    if values.len() > maximum_items {
+        eyre::bail!(
+            "Hugging Face model-info field `{field}` contains {} items, exceeding the {maximum_items}-item limit",
+            values.len()
+        );
+    }
+    let mut strings = Vec::new();
+    strings
+        .try_reserve_exact(values.len())
+        .wrap_err_with(|| format!("reserve bounded Hugging Face model-info `{field}` values"))?;
+    for value in values {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        if value.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES {
+            eyre::bail!(
+                "Hugging Face model-info field `{field}` contains a string exceeding the {}-byte limit",
+                SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+            );
+        }
+        strings.push(value.to_owned());
+    }
+    Ok(strings)
+}
+
+fn bounded_hf_model_info_sibling_paths(
+    model_info: &norito::json::Value,
+) -> eyre::Result<Vec<String>> {
+    let Some(siblings) = model_info
+        .get("siblings")
+        .and_then(norito::json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    if siblings.len() > SORACLOUD_HF_MODEL_INFO_MAX_SIBLINGS {
+        eyre::bail!(
+            "Hugging Face model-info contains {} sibling entries, exceeding the {}-entry limit",
+            siblings.len(),
+            SORACLOUD_HF_MODEL_INFO_MAX_SIBLINGS
+        );
+    }
+    let mut paths = Vec::new();
+    paths
+        .try_reserve_exact(siblings.len())
+        .wrap_err("reserve bounded Hugging Face sibling paths")?;
+    for entry in siblings {
+        let Some(path) = entry.get("rfilename").and_then(norito::json::Value::as_str) else {
+            continue;
+        };
+        if path.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES {
+            eyre::bail!(
+                "Hugging Face sibling path exceeds the {}-byte limit",
+                SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+            );
+        }
+        paths.push(path.to_owned());
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn record_hf_import_skip(skipped_files: &mut Vec<String>, message: String) {
+    if skipped_files.len() < SORACLOUD_HF_IMPORT_MAX_RECORDED_SKIPS {
+        skipped_files.push(message);
+    }
+}
+
 fn read_hf_import_manifest(
     state_dir: &Path,
     source_id: &str,
 ) -> io::Result<Option<HfLocalImportManifestV1>> {
     let path = hf_local_import_manifest_path(state_dir, source_id);
-    read_json_optional(&path)
+    let manifest = read_json_optional_bounded(
+        &path,
+        SORACLOUD_HF_IMPORT_MANIFEST_MAX_BYTES,
+        "Hugging Face import manifest",
+    )?;
+    manifest
+        .map(|manifest| {
+            validate_hf_import_manifest_bounds(&manifest)?;
+            Ok(manifest)
+        })
+        .transpose()
+}
+
+fn validate_hf_import_manifest_bounds(manifest: &HfLocalImportManifestV1) -> io::Result<()> {
+    if manifest.tags.len() > SORACLOUD_HF_MODEL_INFO_MAX_TAGS
+        || manifest.imported_files.len() > SORACLOUD_HF_IMPORT_MANIFEST_MAX_FILES
+        || manifest.skipped_files.len() > SORACLOUD_HF_IMPORT_MAX_RECORDED_SKIPS
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hugging Face import manifest collection count exceeds its fixed limit",
+        ));
+    }
+    let fixed_text = [
+        manifest.source_id.as_str(),
+        manifest.repo_id.as_str(),
+        manifest.requested_revision.as_str(),
+        manifest.model_name.as_str(),
+        manifest.adapter_id.as_str(),
+    ];
+    if fixed_text
+        .into_iter()
+        .chain(manifest.resolved_commit.as_deref())
+        .chain(manifest.pipeline_tag.as_deref())
+        .chain(manifest.library_name.as_deref())
+        .chain(manifest.raw_model_info_path.as_deref())
+        .chain(manifest.tags.iter().map(String::as_str))
+        .any(|value| value.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hugging Face import manifest contains an oversized string",
+        ));
+    }
+    if manifest
+        .skipped_files
+        .iter()
+        .any(|value| value.len() > SORACLOUD_HF_IMPORT_MANIFEST_MAX_TEXT_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hugging Face import manifest skip record contains an oversized string",
+        ));
+    }
+    if manifest
+        .import_error
+        .as_ref()
+        .is_some_and(|error| error.len() > SORACLOUD_HF_IMPORT_MANIFEST_MAX_ERROR_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hugging Face import manifest error exceeds its fixed byte limit",
+        ));
+    }
+    let mut total_file_bytes = 0_u64;
+    for file in &manifest.imported_files {
+        if file.path.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+            || file.payload_hash.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+            || file.local_path.len() > SORACLOUD_HF_MODEL_INFO_MAX_STRING_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hugging Face import manifest file record contains an oversized string",
+            ));
+        }
+        total_file_bytes = total_file_bytes
+            .checked_add(file.content_length)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Hugging Face import manifest file byte count overflow",
+                )
+            })?;
+        if total_file_bytes > SORACLOUD_HF_IMPORT_MANIFEST_MAX_TOTAL_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Hugging Face import manifest file bytes exceed the fixed aggregate limit",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn hf_local_source_root(state_dir: &Path, source_id: &str) -> PathBuf {
@@ -12279,7 +12581,11 @@ fn hf_local_runner_stderr_log_path(state_dir: &Path, source_id: &str) -> PathBuf
 
 fn ensure_hf_local_runner_script(state_dir: &Path) -> io::Result<PathBuf> {
     let path = hf_local_runner_script_path(state_dir);
-    match fs::read_to_string(&path) {
+    match read_soracloud_regular_text_bounded(
+        &path,
+        SORACLOUD_HF_RUNNER_SCRIPT_MAX_BYTES,
+        "Hugging Face local runner script",
+    ) {
         Ok(current) if current == HF_LOCAL_RUNNER_SCRIPT_V1 => Ok(path),
         Ok(_) | Err(_) => {
             write_bytes_atomic(&path, HF_LOCAL_RUNNER_SCRIPT_V1.as_bytes())?;
@@ -12375,9 +12681,34 @@ fn remove_hf_local_runner_worker_if_same(
 }
 
 fn stderr_log_excerpt(path: &Path) -> String {
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Ok((mut file, metadata)) =
+        open_soracloud_regular_file_no_follow(path, "runtime stderr log")
+    else {
         return String::new();
     };
+    let start = metadata
+        .len()
+        .saturating_sub(SORACLOUD_RUNTIME_STDERR_TAIL_BYTES);
+    if file.seek(io::SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(SORACLOUD_RUNTIME_STDERR_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    let tail_start = if start == 0 {
+        0
+    } else {
+        bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |index| index.saturating_add(1))
+    };
+    let contents = String::from_utf8_lossy(&bytes[tail_start..]);
     let mut tail = contents
         .lines()
         .rev()
@@ -12391,6 +12722,48 @@ fn stderr_log_excerpt(path: &Path) -> String {
     }
     tail.reverse();
     tail.join(" | ")
+}
+
+fn read_hf_local_runner_line_bounded(
+    reader: &mut impl io::BufRead,
+    maximum_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    if maximum_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "resident HF runner response limit must be positive",
+        ));
+    }
+    let framed_limit = maximum_bytes.checked_add(2).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "resident HF runner response limit overflow",
+        )
+    })?;
+    let mut frame = Vec::new();
+    let observed = reader
+        .take(u64::try_from(framed_limit).unwrap_or(u64::MAX))
+        .read_until(b'\n', &mut frame)?;
+    if observed == 0 {
+        return Ok(None);
+    }
+    if !frame.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "resident HF runner response exceeded its byte limit before newline",
+        ));
+    }
+    frame.pop();
+    if frame.ends_with(b"\r") {
+        frame.pop();
+    }
+    if frame.len() > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "resident HF runner response exceeds its byte limit",
+        ));
+    }
+    Ok(Some(frame))
 }
 
 impl HfLocalRunnerWorker {
@@ -12474,19 +12847,15 @@ impl HfLocalRunnerWorker {
         })?;
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let source_id = cache_key.source_id.clone();
+        let maximum_response_bytes = cache_key.maximum_response_bytes;
         let stdout_reader = thread::Builder::new()
             .name(format!("hf-runner-{}", sanitize_path_component(&source_id)))
             .spawn(move || {
-                use io::BufRead as _;
-
                 let mut reader = io::BufReader::new(stdout);
-                let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let payload = line.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
+                    match read_hf_local_runner_line_bounded(&mut reader, maximum_response_bytes) {
+                        Ok(None) => break,
+                        Ok(Some(payload)) => {
                             if stdout_tx.send(Ok(payload)).is_err() {
                                 break;
                             }
@@ -12738,7 +13107,17 @@ fn write_hosted_http_runtime_state(
 fn read_hosted_http_runtime_state(
     materialization_dir: &Path,
 ) -> io::Result<Option<SoracloudHostedHttpRuntimeStateV1>> {
-    read_json_optional(&hosted_http_runtime_state_path(materialization_dir))
+    let state = read_json_optional_bounded(
+        &hosted_http_runtime_state_path(materialization_dir),
+        SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_BYTES,
+        "Soracloud hosted HTTP runtime state",
+    )?;
+    state
+        .map(|state| {
+            validate_hosted_http_runtime_state_bounds(&state)?;
+            Ok(state)
+        })
+        .transpose()
 }
 
 fn build_native_service_data_dir(state_dir: &Path, service_name: &str) -> PathBuf {
@@ -12751,11 +13130,49 @@ fn write_hosted_http_runtime_state_document(
     materialization_dir: &Path,
     runtime_state: &SoracloudHostedHttpRuntimeStateV1,
 ) -> eyre::Result<()> {
-    write_json_atomic(
+    validate_hosted_http_runtime_state_bounds(runtime_state)?;
+    write_json_atomic_bounded(
         &hosted_http_runtime_state_path(materialization_dir),
         runtime_state,
+        SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_BYTES,
+        "Soracloud hosted HTTP runtime state",
     )
     .map_err(eyre::Report::from)
+}
+
+fn validate_hosted_http_runtime_state_bounds(
+    runtime_state: &SoracloudHostedHttpRuntimeStateV1,
+) -> io::Result<()> {
+    if runtime_state.replicas.len() > SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_REPLICAS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud hosted HTTP runtime state exceeds its replica count limit",
+        ));
+    }
+    if [
+        Some(runtime_state.service_name.as_str()),
+        Some(runtime_state.service_version.as_str()),
+        runtime_state.listen_base_url.as_deref(),
+        runtime_state.last_error.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(runtime_state.replicas.iter().flat_map(|replica| {
+        [
+            replica.listen_base_url.as_deref(),
+            replica.last_error.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }))
+    .any(|value| value.len() > SORACLOUD_RUNTIME_STATE_MAX_STRING_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud hosted HTTP runtime state contains an oversized string",
+        ));
+    }
+    Ok(())
 }
 
 fn runtime_error_summary(error: &eyre::Report) -> String {
@@ -13144,11 +13561,6 @@ fn resolve_inrou_mke2fs_executable() -> Option<PathBuf> {
 
 fn resolve_inrou_qemu_img_executable() -> Option<PathBuf> {
     resolve_executable_candidates(&["qemu-img"])
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_inrou_exportfs_executable() -> Option<PathBuf> {
-    resolve_executable_on_path("exportfs")
 }
 
 #[cfg(target_os = "linux")]
@@ -13746,8 +14158,8 @@ fn build_inrou_bootstrap_seed_from_documents(
 }
 
 #[cfg(target_os = "linux")]
-fn json_string_literal(value: impl AsRef<str>) -> String {
-    norito::json::to_string(&norito::json!(value.as_ref())).expect("valid json string")
+fn json_string_literal(value: &str) -> String {
+    norito::json::to_string(&norito::json!(value)).expect("valid json string")
 }
 
 #[cfg(target_os = "linux")]
@@ -13765,16 +14177,16 @@ fn write_inrou_firecracker_config(
     let mut drives = Vec::new();
     drives.push(format!(
         "{{\"drive_id\":\"rootfs\",\"path_on_host\":{},\"is_root_device\":true,\"is_read_only\":false}}",
-        json_string_literal(root_disk_path.display().to_string()),
+        json_string_literal(&root_disk_path.display().to_string()),
     ));
     drives.push(format!(
         "{{\"drive_id\":\"seed\",\"path_on_host\":{},\"is_root_device\":false,\"is_read_only\":true}}",
-        json_string_literal(seed_image_path.display().to_string()),
+        json_string_literal(&seed_image_path.display().to_string()),
     ));
     let initrd_fragment = initrd_image_path.map_or_else(String::new, |initrd| {
         format!(
             ",\"initrd_path\":{}",
-            json_string_literal(initrd.display().to_string())
+            json_string_literal(&initrd.display().to_string())
         )
     });
     let config = format!(
@@ -13786,7 +14198,7 @@ fn write_inrou_firecracker_config(
             "\"network-interfaces\":[{{\"iface_id\":\"eth0\",\"host_dev_name\":{},\"guest_mac\":{}}}]",
             "}}"
         ),
-        json_string_literal(kernel_image_path.display().to_string()),
+        json_string_literal(&kernel_image_path.display().to_string()),
         initrd_fragment,
         drives.join(","),
         vcpu_count,
@@ -15422,15 +15834,6 @@ fn is_resolved_executable(candidate: &Path) -> bool {
     }
 }
 
-#[allow(dead_code)]
-fn append_ro_bind_try(command: &mut Command, host_path: &str) {
-    if Path::new(host_path).exists() {
-        command.arg("--ro-bind");
-        command.arg(host_path);
-        command.arg(host_path);
-    }
-}
-
 fn probe_hosted_http_health(
     listen_base_url: &str,
     healthcheck_path: Option<&str>,
@@ -16566,12 +16969,39 @@ fn sorafs_materialization_matches(
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Ok(false);
         }
-        let bytes = fs::read(&target).wrap_err_with(|| format!("read {}", target.display()))?;
-        if bytes.as_slice() != &payload[file.start..file.end] {
+        if !soracloud_file_matches_bytes(&target, &payload[file.start..file.end])
+            .wrap_err_with(|| format!("compare {}", target.display()))?
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn soracloud_file_matches_bytes(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    let (mut file, fingerprint) =
+        open_soracloud_regular_file_no_follow(path, "existing SoraFS materialization member")?;
+    if fingerprint.len() != u64::try_from(expected.len()).unwrap_or(u64::MAX) {
+        return Ok(false);
+    }
+    let mut compared = 0_usize;
+    let mut buffer = [0_u8; 64 * 1024];
+    while compared < expected.len() {
+        let read_capacity = buffer.len().min(expected.len() - compared);
+        let read = file.read(&mut buffer[..read_capacity])?;
+        if read == 0 || buffer[..read] != expected[compared..compared + read] {
+            return Ok(false);
+        }
+        compared += read;
+    }
+    let mut trailing = [0_u8; 1];
+    if file.read(&mut trailing)? != 0 {
+        return Ok(false);
+    }
+    let opened_after = file.metadata()?;
+    let named_after = fs::symlink_metadata(path)?;
+    Ok(same_soracloud_regular_file(&fingerprint, &opened_after)
+        && same_soracloud_regular_file(&opened_after, &named_after))
 }
 
 fn copy_sorafs_materialization_tree(
@@ -16764,23 +17194,23 @@ fn collect_remote_hydration_sources(
             );
             continue;
         }
-        let mut provider_ids = record
-            .provider_completions
-            .iter()
-            .filter(|completion| {
-                completion.assignment_revision == record.assignment_revision
-                    && completion.completion_epoch >= record.issued_epoch
-                    && completion.completion_epoch <= completed_epoch
-                    && completion.completion_authority.is_valid()
-                    && completion.finalized_anchor.is_valid()
-                    && order.assignments.iter().any(|assignment| {
-                        assignment.provider_id == *completion.provider_id.as_bytes()
-                    })
-            })
-            .map(|completion| *completion.provider_id.as_bytes())
-            .collect::<Vec<_>>();
-        provider_ids.sort();
-        provider_ids.dedup();
+        let mut provider_ids = BTreeSet::new();
+        for completion in record.provider_completions.iter().filter(|completion| {
+            completion.assignment_revision == record.assignment_revision
+                && completion.completion_epoch >= record.issued_epoch
+                && completion.completion_epoch <= completed_epoch
+                && completion.completion_authority.is_valid()
+                && completion.finalized_anchor.is_valid()
+                && order
+                    .assignments
+                    .iter()
+                    .any(|assignment| assignment.provider_id == *completion.provider_id.as_bytes())
+        }) {
+            provider_ids.insert(*completion.provider_id.as_bytes());
+            if provider_ids.len() > SORACLOUD_REMOTE_HYDRATION_MAX_PROVIDERS_PER_SOURCE {
+                let _ = provider_ids.pop_last();
+            }
+        }
         if provider_ids.is_empty() {
             continue;
         }
@@ -16794,18 +17224,27 @@ fn collect_remote_hydration_sources(
             manifest_digest_hex.clone(),
             manifest_cid_hex.clone(),
         );
-        let entry = sources.entry(key).or_insert_with(|| RemoteHydrationSource {
-            manifest_digest_hex,
-            manifest_cid_hex,
-            chunker_handle,
-            provider_ids: Vec::new(),
-        });
-        for provider_id in provider_ids {
-            if !entry.provider_ids.contains(&provider_id) {
-                entry.provider_ids.push(provider_id);
+        {
+            let entry = sources.entry(key).or_insert_with(|| RemoteHydrationSource {
+                manifest_digest_hex,
+                manifest_cid_hex,
+                chunker_handle,
+                provider_ids: Vec::new(),
+            });
+            for provider_id in provider_ids {
+                if let Err(index) = entry.provider_ids.binary_search(&provider_id) {
+                    entry.provider_ids.insert(index, provider_id);
+                    if entry.provider_ids.len()
+                        > SORACLOUD_REMOTE_HYDRATION_MAX_PROVIDERS_PER_SOURCE
+                    {
+                        let _ = entry.provider_ids.pop();
+                    }
+                }
             }
         }
-        entry.provider_ids.sort();
+        if sources.len() > SORACLOUD_REMOTE_HYDRATION_MAX_SOURCES {
+            let _ = sources.pop_last();
+        }
     }
 
     sources.into_values().collect()
@@ -17002,7 +17441,80 @@ where
     write_bytes_atomic(path, payload.as_bytes())
 }
 
+fn write_json_atomic_bounded<T>(
+    path: &Path,
+    value: &T,
+    maximum_bytes: u64,
+    label: &str,
+) -> io::Result<()>
+where
+    T: norito::json::JsonSerialize + ?Sized,
+{
+    let payload = norito::json::to_json(value)
+        .map_err(|error| io::Error::other(format!("serialize {label}: {error}")))?;
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "serialized {label} requires {} bytes, exceeding the {maximum_bytes}-byte limit",
+                payload.len()
+            ),
+        ));
+    }
+    write_bytes_atomic(path, payload.as_bytes())
+}
+
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_file(path, |file| {
+        file.write_all(bytes)?;
+        Ok(((), u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+    })
+}
+
+fn write_reader_atomic_bounded(
+    path: &Path,
+    mut reader: impl io::Read,
+    exact_bytes: u64,
+    maximum_bytes: u64,
+) -> io::Result<Hash> {
+    if maximum_bytes == 0 || exact_bytes > maximum_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "atomic Soracloud stream length {exact_bytes} is outside the 0..={maximum_bytes} byte limit"
+            ),
+        ));
+    }
+    write_atomic_file(path, |file| {
+        let read_limit = exact_bytes
+            .saturating_add(1)
+            .min(maximum_bytes.saturating_add(1));
+        let observed = io::copy(&mut reader.by_ref().take(read_limit), &mut *file)?;
+        if observed != exact_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "atomic Soracloud stream yielded {observed} bytes instead of the declared {exact_bytes}"
+                ),
+            ));
+        }
+        file.rewind()?;
+        let (payload_hash, hashed_bytes) = Hash::new_from_reader_bounded(&mut *file, maximum_bytes)
+            .map_err(|error| io::Error::other(format!("hash atomic Soracloud stream: {error}")))?;
+        if hashed_bytes != exact_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "atomic Soracloud stream changed while it was hashed",
+            ));
+        }
+        Ok((payload_hash, observed))
+    })
+}
+
+fn write_atomic_file<T>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<(T, u64)>,
+) -> io::Result<T> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path must have a parent"))?;
@@ -17033,7 +17545,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             sequence
         ));
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -17061,11 +17573,11 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let created_identity =
         SoracloudAtomicFileIdentity::from_metadata(&file.metadata()?, &tmp_path)?;
     let result = (|| {
-        file.write_all(bytes)?;
+        let (value, expected_bytes) = write(&mut file)?;
         file.sync_all()?;
         let written_identity =
             SoracloudAtomicFileIdentity::from_metadata(&file.metadata()?, &tmp_path)?;
-        if written_identity.bytes != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+        if written_identity.bytes != expected_bytes
             || !written_identity.same_file_as(&created_identity)
         {
             return Err(io::Error::new(
@@ -17105,7 +17617,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             }
             fs::File::open(parent)?.sync_all()?;
         }
-        Ok(())
+        Ok(value)
     })();
     if result.is_err()
         && let Ok(metadata) = fs::symlink_metadata(&tmp_path)
@@ -17263,6 +17775,27 @@ where
     norito::json::from_slice(&payload)
         .map(Some)
         .map_err(|error| io::Error::other(format!("deserialize json: {error}")))
+}
+
+fn read_json_optional_bounded<T>(
+    path: &Path,
+    maximum_bytes: u64,
+    label: &str,
+) -> io::Result<Option<T>>
+where
+    T: norito::json::JsonDeserialize,
+{
+    let payload = match read_soracloud_regular_file_bounded(path, maximum_bytes, label) {
+        Ok(payload) => payload,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    norito::json::from_slice(&payload)
+        .map(Some)
+        .map_err(|error| io::Error::other(format!("deserialize {label}: {error}")))
 }
 
 #[cfg(test)]
@@ -24117,563 +24650,307 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn report_generated_hf_proxy_failure_reports_primary_host_violation() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_proxy_primary_failure_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWLocalProxyIngressHost";
-        let placement_id = insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-
-        handle.report_generated_hf_proxy_failure(
-            &SoracloudLocalReadRequest {
-                observed_height: 0,
-                observed_block_hash: None,
-                service_name: fixture.bundle.service.service_name.to_string(),
-                service_version: fixture.bundle.service.service_version.clone(),
-                handler_name: "infer".to_owned(),
-                handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-                request_method: "POST".to_owned(),
-                request_path: "/infer".to_owned(),
-                handler_path: "/infer".to_owned(),
-                request_query: None,
-                request_headers: BTreeMap::new(),
-                request_body: br#"{"inputs":"hello"}"#.to_vec(),
-                request_commitment: Hash::new(b"hf-proxy-primary-failure"),
-            },
-            "12D3KooWGeneratedHfFixturePrimary",
-            &SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "proxy request timed out",
-            ),
-        );
-
-        let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *BOB_ID);
-        assert_eq!(
-            reports[0].kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-        );
-        assert_eq!(reports[0].placement_id, Some(placement_id));
-        assert!(
-            reports[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("targeting primary peer"))
-        );
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
+    struct GeneratedHfRoutingFixture {
+        service: GeneratedHfServiceFixture,
+        placement_id: Hash,
+        mutation_sink: Arc<RecordingRuntimeMutationSink>,
+        handle: SoracloudRuntimeManagerHandle,
     }
 
-    #[test]
-    fn report_generated_hf_local_proxy_failure_reports_local_replica_violation() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_local_proxy_replica_failure_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWLocalReplicaForwardingFailure";
-        let placement_id = insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
+    impl GeneratedHfRoutingFixture {
+        fn new(
+            service_name: &str,
+            local_peer_id: &str,
+            role: SoraHfPlacementHostRoleV1,
+            status: SoraHfPlacementHostStatusV1,
+            primary_status: Option<SoraHfPlacementHostStatusV1>,
+        ) -> Result<Self> {
+            let mut state = test_state()?;
+            let service = insert_generated_hf_service_fixture(
+                &mut state,
+                service_name,
+                "openai-community/gpt2",
+                "main",
+                "gpt2",
+            )?;
+            let placement_id = insert_generated_hf_placement_fixture(
+                &mut state,
+                &service,
+                role,
+                status,
+                local_peer_id,
+            );
+            if let Some(primary_status) = primary_status {
+                set_generated_hf_primary_assignment_status(&mut state, &service, primary_status);
+            }
+            let (mutation_sink, manager) = mutation_test_manager(&state, local_peer_id);
+            let handle = test_runtime_handle(&manager, Arc::clone(&state));
+            Ok(Self {
+                service,
+                placement_id,
+                mutation_sink,
+                handle,
+            })
+        }
 
-        handle.report_generated_hf_local_proxy_failure(
-            &SoracloudLocalReadRequest {
-                observed_height: 0,
-                observed_block_hash: None,
-                service_name: fixture.bundle.service.service_name.to_string(),
-                service_version: fixture.bundle.service.service_version.clone(),
-                handler_name: "infer".to_owned(),
-                handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-                request_method: "POST".to_owned(),
-                request_path: "/infer".to_owned(),
-                handler_path: "/infer".to_owned(),
-                request_query: None,
-                request_headers: BTreeMap::new(),
-                request_body: br#"{"inputs":"hello"}"#.to_vec(),
-                request_commitment: Hash::new(b"hf-local-replica-forwarding-failure"),
-            },
-            &SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                "Soracloud proxy routing requires an attached P2P network",
-            ),
-        );
-
-        let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *ALICE_ID);
-        assert_eq!(
-            reports[0].kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-        );
-        assert_eq!(reports[0].placement_id, Some(placement_id));
-        assert!(
-            reports[0].detail.as_deref().is_some_and(
-                |detail| detail.contains("failed to forward generated-HF proxy traffic")
+        fn infer_request(&self, commitment_preimage: &[u8]) -> SoracloudLocalReadRequest {
+            generated_hf_infer_request(
+                &self.service,
+                br#"{"inputs":"hello"}"#.to_vec(),
+                commitment_preimage,
             )
-        );
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
+        }
+
+        fn request_reconcile_twice(&self, commitment_preimage: &[u8], error_message: &str) {
+            let request = self.infer_request(commitment_preimage);
+            let error = SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Unavailable,
+                error_message,
+            );
+            self.handle.request_generated_hf_reconcile(&request, &error);
+            self.handle.request_generated_hf_reconcile(&request, &error);
+        }
+
+        fn request_responder_reconcile(
+            &self,
+            commitment_preimage: &[u8],
+            responder_peer_id: &str,
+            repeat: bool,
+        ) {
+            let request = self.infer_request(commitment_preimage);
+            self.handle.request_generated_hf_proxy_responder_reconcile(
+                &request,
+                responder_peer_id,
+                "12D3KooWGeneratedHfFixturePrimary",
+            );
+            if repeat {
+                self.handle.request_generated_hf_proxy_responder_reconcile(
+                    &request,
+                    responder_peer_id,
+                    "12D3KooWGeneratedHfFixturePrimary",
+                );
+            }
+        }
     }
 
-    #[test]
-    fn request_generated_hf_reconcile_submits_reconcile_when_no_warm_primary() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_missing_primary_reconcile_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWMissingWarmPrimaryReplica";
-        insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
+    fn assert_single_hf_violation(
+        fixture: &GeneratedHfRoutingFixture,
+        validator_account_id: &AccountId,
+        kind: SoraModelHostViolationKindV1,
+        detail_contains: Option<&str>,
+        label: &str,
+    ) {
+        assert_single_violation_report(
+            &fixture.mutation_sink,
+            validator_account_id,
+            Some(fixture.placement_id),
+            kind,
+            detail_contains,
+            label,
         );
-        set_generated_hf_primary_assignment_status(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostStatusV1::Warming,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-missing-primary-reconcile"),
-        };
-        let error = SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "generated HF service has no warm authoritative primary host",
-        );
-
-        handle.request_generated_hf_reconcile(&request, &error);
-        handle.request_generated_hf_reconcile(&request, &error);
-
-        assert!(mutation_sink.submitted_violation_reports().is_empty());
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
     }
 
-    #[test]
-    fn request_generated_hf_reconcile_reports_warm_primary_authority_failure() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_primary_authority_failure_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWPrimaryAuthorityFailureHost";
-        let placement_id = insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Primary,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-primary-authority-failure-reconcile"),
-        };
-        let error = SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "authoritative primary rejected proxy execution",
-        );
-
-        handle.request_generated_hf_reconcile(&request, &error);
-        handle.request_generated_hf_reconcile(&request, &error);
-
+    fn assert_single_violation_report(
+        mutation_sink: &RecordingRuntimeMutationSink,
+        validator_account_id: &AccountId,
+        placement_id: Option<Hash>,
+        kind: SoraModelHostViolationKindV1,
+        detail_contains: Option<&str>,
+        label: &str,
+    ) {
         let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *ALICE_ID);
+        assert_eq!(reports.len(), 1, "{label}");
         assert_eq!(
-            reports[0].kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
+            reports[0].validator_account_id, *validator_account_id,
+            "{label}"
         );
-        assert_eq!(reports[0].placement_id, Some(placement_id));
-        assert!(
-            reports[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("local authoritative primary peer"))
-        );
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn request_generated_hf_reconcile_reports_warming_primary_authority_failure() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_warming_primary_authority_failure_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWWarmingPrimaryAuthorityFailureHost";
-        let placement_id = insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Primary,
-            SoraHfPlacementHostStatusV1::Warming,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-warming-primary-authority-failure-reconcile"),
-        };
-        let error = SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "warming primary rejected proxy execution",
-        );
-
-        handle.request_generated_hf_reconcile(&request, &error);
-        handle.request_generated_hf_reconcile(&request, &error);
-
-        let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *ALICE_ID);
-        assert_eq!(reports[0].kind, SoraModelHostViolationKindV1::WarmupNoShow);
-        assert_eq!(reports[0].placement_id, Some(placement_id));
-        assert!(
-            reports[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("local authoritative primary peer"))
-        );
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn request_generated_hf_reconcile_submits_reconcile_for_assigned_replica_authority_failure()
-    -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_replica_authority_failure_reconcile_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWReplicaAuthorityFailureHost";
-        insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-replica-authority-failure-reconcile"),
-        };
-        let error = SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "local peer rejected generated-HF proxy execution because it is not the authoritative warm primary",
-        );
-
-        handle.request_generated_hf_reconcile(&request, &error);
-        handle.request_generated_hf_reconcile(&request, &error);
-
-        assert!(mutation_sink.submitted_violation_reports().is_empty());
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn request_generated_hf_proxy_responder_reconcile_submits_for_assigned_replica() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_unexpected_responder_reconcile_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWGeneratedHfFixtureReplica";
-        insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-unexpected-responder-reconcile"),
-        };
-
-        handle.request_generated_hf_proxy_responder_reconcile(
-            &request,
-            "12D3KooWGeneratedHfFixtureReplica",
-            "12D3KooWGeneratedHfFixturePrimary",
-        );
-        handle.request_generated_hf_proxy_responder_reconcile(
-            &request,
-            "12D3KooWGeneratedHfFixtureReplica",
-            "12D3KooWGeneratedHfFixturePrimary",
-        );
-
-        let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *ALICE_ID);
+        assert_eq!(reports[0].kind, kind, "{label}");
+        assert_eq!(reports[0].placement_id, placement_id, "{label}");
+        if let Some(detail_contains) = detail_contains {
+            assert!(
+                reports[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(detail_contains)),
+                "{label}"
+            );
+        }
         assert_eq!(
-            reports[0].kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
+            mutation_sink.submitted_model_host_reconciles(),
+            1,
+            "{label}"
         );
-        assert!(
-            reports[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("answered a generated-HF proxy response"))
-        );
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum HfRoutingAction {
+        ProxyFailure(&'static str, &'static str),
+        LocalProxyFailure(&'static str),
+        Reconcile(&'static str),
+        Responder(&'static str, bool),
+    }
+
+    #[derive(Clone, Copy)]
+    enum HfRoutingExpected {
+        NoViolation(usize),
+        Violation(bool, SoraModelHostViolationKindV1, Option<&'static str>),
     }
 
     #[test]
-    fn request_generated_hf_proxy_responder_reconcile_reports_warming_responder_no_show()
-    -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_unexpected_warming_responder_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWGeneratedHfFixtureReplica";
-        let placement_id = insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warming,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-unexpected-warming-responder-reconcile"),
-        };
+    fn generated_hf_routing_failure_scenarios() -> Result<()> {
+        use HfRoutingAction::{LocalProxyFailure, ProxyFailure, Reconcile, Responder};
+        use HfRoutingExpected::{NoViolation, Violation};
+        use SoraModelHostViolationKindV1::{AssignedHeartbeatMiss, WarmupNoShow};
+        let cases = [
+            (
+                "report_generated_hf_proxy_failure_reports_primary_host_violation",
+                HF_REPLICA,
+                HF_WARM,
+                None,
+                ProxyFailure(
+                    "12D3KooWGeneratedHfFixturePrimary",
+                    "proxy request timed out",
+                ),
+                Violation(true, AssignedHeartbeatMiss, Some("targeting primary peer")),
+            ),
+            (
+                "report_generated_hf_local_proxy_failure_reports_local_replica_violation",
+                HF_REPLICA,
+                HF_WARM,
+                None,
+                LocalProxyFailure("Soracloud proxy routing requires an attached P2P network"),
+                Violation(
+                    false,
+                    AssignedHeartbeatMiss,
+                    Some("failed to forward generated-HF proxy traffic"),
+                ),
+            ),
+            (
+                "request_generated_hf_reconcile_submits_reconcile_when_no_warm_primary",
+                HF_REPLICA,
+                HF_WARM,
+                Some(HF_WARMING),
+                Reconcile("generated HF service has no warm authoritative primary host"),
+                NoViolation(1),
+            ),
+            (
+                "request_generated_hf_reconcile_reports_warm_primary_authority_failure",
+                HF_PRIMARY,
+                HF_WARM,
+                None,
+                Reconcile("authoritative primary rejected proxy execution"),
+                Violation(
+                    false,
+                    AssignedHeartbeatMiss,
+                    Some("local authoritative primary peer"),
+                ),
+            ),
+            (
+                "request_generated_hf_reconcile_reports_warming_primary_authority_failure",
+                HF_PRIMARY,
+                HF_WARMING,
+                None,
+                Reconcile("warming primary rejected proxy execution"),
+                Violation(
+                    false,
+                    WarmupNoShow,
+                    Some("local authoritative primary peer"),
+                ),
+            ),
+            (
+                "request_generated_hf_reconcile_submits_reconcile_for_assigned_replica_authority_failure",
+                HF_REPLICA,
+                HF_WARM,
+                None,
+                Reconcile(
+                    "local peer rejected generated-HF proxy execution because it is not the authoritative warm primary",
+                ),
+                NoViolation(1),
+            ),
+            (
+                "request_generated_hf_proxy_responder_reconcile_submits_for_assigned_replica",
+                HF_REPLICA,
+                HF_WARM,
+                None,
+                Responder("assigned", true),
+                Violation(
+                    false,
+                    AssignedHeartbeatMiss,
+                    Some("answered a generated-HF proxy response"),
+                ),
+            ),
+            (
+                "request_generated_hf_proxy_responder_reconcile_reports_warming_responder_no_show",
+                HF_REPLICA,
+                HF_WARMING,
+                None,
+                Responder("assigned", false),
+                Violation(false, WarmupNoShow, None),
+            ),
+            (
+                "request_generated_hf_proxy_responder_reconcile_ignores_unassigned_responder",
+                HF_REPLICA,
+                HF_WARM,
+                None,
+                Responder("12D3KooWUnexpectedUnassignedResponder", false),
+                NoViolation(0),
+            ),
+        ];
 
-        handle.request_generated_hf_proxy_responder_reconcile(
-            &request,
-            "12D3KooWGeneratedHfFixtureReplica",
-            "12D3KooWGeneratedHfFixturePrimary",
-        );
-
-        let reports = mutation_sink.submitted_violation_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].validator_account_id, *ALICE_ID);
-        assert_eq!(reports[0].placement_id, Some(placement_id));
-        assert_eq!(reports[0].kind, SoraModelHostViolationKindV1::WarmupNoShow);
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn request_generated_hf_proxy_responder_reconcile_ignores_unassigned_responder() -> Result<()> {
-        let mut state = test_state()?;
-        let fixture = insert_generated_hf_service_fixture(
-            &mut state,
-            "hf_unexpected_unassigned_responder_service",
-            "openai-community/gpt2",
-            "main",
-            "gpt2",
-        )?;
-        let local_peer_id = "12D3KooWGeneratedHfFixtureReplica";
-        insert_generated_hf_placement_fixture(
-            &mut state,
-            &fixture,
-            SoraHfPlacementHostRoleV1::Replica,
-            SoraHfPlacementHostStatusV1::Warm,
-            local_peer_id,
-        );
-        let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime"))
-                .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
-            Arc::clone(&state),
-        )
-        .with_mutation_sink(mutation_sink.clone());
-        let handle = test_runtime_handle(&manager, Arc::clone(&state));
-        let request = SoracloudLocalReadRequest {
-            observed_height: 0,
-            observed_block_hash: None,
-            service_name: fixture.bundle.service.service_name.to_string(),
-            service_version: fixture.bundle.service.service_version.clone(),
-            handler_name: "infer".to_owned(),
-            handler_class: iroha_core::soracloud_runtime::SoracloudLocalReadKind::Query,
-            request_method: "POST".to_owned(),
-            request_path: "/infer".to_owned(),
-            handler_path: "/infer".to_owned(),
-            request_query: None,
-            request_headers: BTreeMap::new(),
-            request_body: br#"{"inputs":"hello"}"#.to_vec(),
-            request_commitment: Hash::new(b"hf-unexpected-unassigned-responder-reconcile"),
-        };
-
-        handle.request_generated_hf_proxy_responder_reconcile(
-            &request,
-            "12D3KooWUnexpectedUnassignedResponder",
-            "12D3KooWGeneratedHfFixturePrimary",
-        );
-
-        assert!(mutation_sink.submitted_violation_reports().is_empty());
-        assert_eq!(mutation_sink.submitted_model_host_reconciles(), 0);
+        for (label, role, status, primary_status, action, expected) in cases {
+            let fixture =
+                GeneratedHfRoutingFixture::new(label, label, role, status, primary_status)?;
+            match action {
+                ProxyFailure(target_peer, error) => {
+                    fixture.handle.report_generated_hf_proxy_failure(
+                        &fixture.infer_request(label.as_bytes()),
+                        target_peer,
+                        &SoracloudRuntimeExecutionError::new(
+                            SoracloudRuntimeExecutionErrorKind::Unavailable,
+                            error,
+                        ),
+                    )
+                }
+                LocalProxyFailure(error) => fixture.handle.report_generated_hf_local_proxy_failure(
+                    &fixture.infer_request(label.as_bytes()),
+                    &SoracloudRuntimeExecutionError::new(
+                        SoracloudRuntimeExecutionErrorKind::Unavailable,
+                        error,
+                    ),
+                ),
+                Reconcile(error) => fixture.request_reconcile_twice(label.as_bytes(), error),
+                Responder(peer, repeat) => {
+                    fixture.request_responder_reconcile(
+                        label.as_bytes(),
+                        if peer == "assigned" { label } else { peer },
+                        repeat,
+                    );
+                }
+            }
+            match expected {
+                Violation(bob, kind, detail) => assert_single_hf_violation(
+                    &fixture,
+                    if bob { &BOB_ID } else { &ALICE_ID },
+                    kind,
+                    detail,
+                    label,
+                ),
+                NoViolation(reconcile_count) => {
+                    assert!(
+                        fixture
+                            .mutation_sink
+                            .submitted_violation_reports()
+                            .is_empty(),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        fixture.mutation_sink.submitted_model_host_reconciles(),
+                        reconcile_count,
+                        "{label}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -26110,55 +26387,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store() -> Result<()> {
-        let mut state = test_state()?;
-        let mut bundle = load_deployment_bundle_fixture()?;
-        let bundle_bytes = simple_soracloud_contract_artifact(&["update", "private_update"]);
-        let artifact_payloads =
-            assign_fixture_artifact_hashes(&mut bundle, &bundle_bytes, "hydrated-from-sorafs");
-        {
-            let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    bundle.service.service_name.clone(),
-                    sample_deployment_state(&bundle),
-                );
-            world.soracloud_service_runtime_mut_for_testing().insert(
-                bundle.service.service_name.clone(),
-                sample_runtime_state(&bundle),
-            );
-        }
-
-        let temp_dir = tempfile::tempdir()?;
-        let sorafs_node = test_sorafs_node(&temp_dir);
-        let mut committed_manifests = vec![ingest_sorafs_payload(&sorafs_node, &bundle_bytes)?];
-        for payload in &artifact_payloads {
-            committed_manifests.push(ingest_sorafs_payload(&sorafs_node, payload)?);
-        }
-        approve_sorafs_manifests(&state, &committed_manifests)?;
-
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(temp_dir.path().to_path_buf()),
-            Arc::clone(&state),
-        )
-        .with_sorafs_node(sorafs_node);
-        manager.reconcile_once()?;
-
+    fn assert_hydrated_service_artifacts(
+        manager: &SoracloudRuntimeManager,
+        temp_dir: &tempfile::TempDir,
+        bundle: &SoraDeploymentBundleV1,
+        bundle_bytes: &[u8],
+        artifact_payloads: &[Vec<u8>],
+    ) -> Result<()> {
         let snapshot = manager.snapshot.read().clone();
-        let plan = snapshot
-            .services
-            .get("web_portal")
-            .and_then(|versions| versions.get("2026.02.0"))
-            .expect("hydrated service plan");
+        let plan = web_portal_plan(&snapshot, "2026.02.0", "hydrated service plan");
         assert!(plan.bundle_available_locally);
         assert_eq!(plan.health_status, SoraServiceHealthStatusV1::Healthy);
         assert!(
@@ -26166,25 +26403,67 @@ mod tests {
                 .iter()
                 .all(|artifact| artifact.available_locally)
         );
+        let artifacts_root = temp_dir.path().join("artifacts");
         assert_eq!(
-            fs::read(
-                temp_dir
-                    .path()
-                    .join("artifacts")
-                    .join(hash_cache_name(bundle.container.bundle_hash))
-            )?,
+            fs::read(artifacts_root.join(hash_cache_name(bundle.container.bundle_hash)))?
+                .as_slice(),
             bundle_bytes
         );
         for (artifact, payload) in bundle.service.artifacts.iter().zip(artifact_payloads) {
             assert_eq!(
-                fs::read(
-                    temp_dir
-                        .path()
-                        .join("artifacts")
-                        .join(hash_cache_name(artifact.artifact_hash))
-                )?,
-                payload
+                fs::read(artifacts_root.join(hash_cache_name(artifact.artifact_hash)))?.as_slice(),
+                payload.as_slice()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_once_hydrates_hash_matched_local_sorafs_artifacts() -> Result<()> {
+        for (label, handlers, fixture_label, approve) in [
+            (
+                "reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store",
+                &["update", "private_update"][..],
+                "hydrated-from-sorafs",
+                true,
+            ),
+            (
+                "reconcile_once_hydrates_hash_matched_local_sorafs_artifacts_without_pin_registry",
+                &["update"][..],
+                "uncommitted-sorafs",
+                false,
+            ),
+        ] {
+            let mut state = test_state()?;
+            let mut bundle = load_deployment_bundle_fixture()?;
+            let bundle_bytes = simple_soracloud_contract_artifact(handlers);
+            let artifact_payloads =
+                assign_fixture_artifact_hashes(&mut bundle, &bundle_bytes, fixture_label);
+            insert_service_runtime_fixture(test_world(&mut state), &bundle);
+
+            let temp_dir = tempfile::tempdir()?;
+            let sorafs_node = test_sorafs_node(&temp_dir);
+            let mut manifests = vec![ingest_sorafs_payload(&sorafs_node, &bundle_bytes)?];
+            for payload in &artifact_payloads {
+                manifests.push(ingest_sorafs_payload(&sorafs_node, payload)?);
+            }
+            if approve {
+                approve_sorafs_manifests(&state, &manifests)?;
+            }
+            let manager = SoracloudRuntimeManager::new(
+                test_runtime_manager_config(temp_dir.path().to_path_buf()),
+                Arc::clone(&state),
+            )
+            .with_sorafs_node(sorafs_node);
+            manager.reconcile_once()?;
+            assert_hydrated_service_artifacts(
+                &manager,
+                &temp_dir,
+                &bundle,
+                &bundle_bytes,
+                &artifact_payloads,
+            )
+            .wrap_err(label)?;
         }
         Ok(())
     }
@@ -26244,6 +26523,7 @@ mod tests {
             test_runtime_manager_config(temp_dir.path().to_path_buf()),
             Arc::clone(&state),
         )
+        .with_test_remote_stream_token_operator(*state.network_id_ref())
         .with_sorafs_provider_cache(provider_cache);
         manager.reconcile_once()?;
 
@@ -26323,6 +26603,7 @@ mod tests {
             test_runtime_manager_config(temp_dir.path().to_path_buf()),
             Arc::clone(&state),
         )
+        .with_test_remote_stream_token_operator(*state.network_id_ref())
         .with_sorafs_provider_cache(provider_cache);
         manager.reconcile_once()?;
 
@@ -26341,85 +26622,6 @@ mod tests {
                 .join(hash_cache_name(bundle.container.bundle_hash))
                 .exists()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn reconcile_once_hydrates_hash_matched_local_sorafs_artifacts_without_pin_registry()
-    -> Result<()> {
-        let mut state = test_state()?;
-        let mut bundle = load_deployment_bundle_fixture()?;
-        let bundle_bytes = simple_soracloud_contract_artifact(&["update"]);
-        let artifact_payloads =
-            assign_fixture_artifact_hashes(&mut bundle, &bundle_bytes, "uncommitted-sorafs");
-        {
-            let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    bundle.service.service_name.clone(),
-                    sample_deployment_state(&bundle),
-                );
-            world.soracloud_service_runtime_mut_for_testing().insert(
-                bundle.service.service_name.clone(),
-                sample_runtime_state(&bundle),
-            );
-        }
-
-        let temp_dir = tempfile::tempdir()?;
-        let sorafs_node = test_sorafs_node(&temp_dir);
-        let _bundle_manifest = ingest_sorafs_payload(&sorafs_node, &bundle_bytes)?;
-        for payload in &artifact_payloads {
-            let _stored = ingest_sorafs_payload(&sorafs_node, payload)?;
-        }
-
-        let manager = SoracloudRuntimeManager::new(
-            test_runtime_manager_config(temp_dir.path().to_path_buf()),
-            Arc::clone(&state),
-        )
-        .with_sorafs_node(sorafs_node);
-        manager.reconcile_once()?;
-
-        let snapshot = manager.snapshot.read().clone();
-        let plan = snapshot
-            .services
-            .get("web_portal")
-            .and_then(|versions| versions.get("2026.02.0"))
-            .expect("service plan");
-        assert!(plan.bundle_available_locally);
-        assert_eq!(plan.health_status, SoraServiceHealthStatusV1::Healthy);
-        assert!(
-            plan.artifacts
-                .iter()
-                .all(|artifact| artifact.available_locally)
-        );
-        assert_eq!(
-            fs::read(
-                temp_dir
-                    .path()
-                    .join("artifacts")
-                    .join(hash_cache_name(bundle.container.bundle_hash))
-            )?,
-            bundle_bytes
-        );
-        for (artifact, payload) in bundle.service.artifacts.iter().zip(artifact_payloads) {
-            assert_eq!(
-                fs::read(
-                    temp_dir
-                        .path()
-                        .join("artifacts")
-                        .join(hash_cache_name(artifact.artifact_hash))
-                )?,
-                payload
-            );
-        }
         Ok(())
     }
 

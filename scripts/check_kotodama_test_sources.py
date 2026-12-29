@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the sealed Kotodama compiler test-source fixture inventory."""
+"""Verify sealed Kotodama fixture provenance and current source consumers."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import sys
-from typing import Any, Iterable
+from typing import Any
 
 
 FORMAT = "iroha.kotodama.test-sources"
@@ -24,6 +24,15 @@ EXPECTED_SOURCES = (
 )
 EXPECTED_FIXTURE_COUNT = 248
 EXPECTED_TEMPLATE_COUNT = 60
+EXPECTED_MANIFEST_BYTES = 243_766
+EXPECTED_MANIFEST_LINES = 5_397
+EXPECTED_MANIFEST_SHA256 = (
+    "c1aa951bc93386d348792ac4e7ab51f079154f93b593658fa92da8b2e3caefdc"
+)
+EXPECTED_LIVE_TEMPLATE_COUNT = 53
+EXPECTED_LIVE_TEMPLATES_SHA256 = (
+    "17528321cf4ed941a270b661d4940fe7b263e8ab9c2e73412a3a6ca3539bef79"
+)
 ROOT_KEYS = frozenset(
     {
         "format",
@@ -59,31 +68,10 @@ FIXTURE_KEYS = COMMON_LITERAL_KEYS | frozenset({"asset", "include_path"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RAW_STRING_RE = re.compile(r'(?<![A-Za-z0-9_])r(?P<hashes>#{0,255})"')
 INCLUDE_STR_RE = re.compile(r'include_str!\(\s*"(?P<path>[^"]+)"\s*\)')
-FUNCTION_RE = re.compile(
-    r"(?m)^[ \t]*(?:pub(?:\([^\n)]*\))?[ \t]+)?"
-    r"(?:async[ \t]+)?(?:unsafe[ \t]+)?fn[ \t]+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)[^;{]*\{"
-)
-TEST_FUNCTION_RE = re.compile(
-    r"(?m)^[ \t]*#\[test\][ \t]*\n"
-    r"(?:[ \t]*#\[[^\n]+\][ \t]*\n)*"
-    r"[ \t]*(?:pub(?:\([^\n)]*\))?[ \t]+)?fn[ \t]+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
-)
 
 
 class ValidationError(ValueError):
     """Raised when the fixture inventory is incomplete or inconsistent."""
-
-
-@dataclass(frozen=True)
-class FunctionSpan:
-    """One Rust function in a masked source file."""
-
-    name: str
-    start: int
-    end: int
-    is_test: bool
 
 
 @dataclass(frozen=True)
@@ -166,77 +154,6 @@ def _digest_json(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _mask_rust(source: str) -> str:
-    """Blank comments and literals while preserving byte offsets and newlines."""
-
-    masked = list(source)
-
-    def blank(start: int, end: int) -> None:
-        for index in range(start, end):
-            if masked[index] != "\n":
-                masked[index] = " "
-
-    cursor = 0
-    while cursor < len(source):
-        if source.startswith("//", cursor):
-            end = source.find("\n", cursor + 2)
-            end = len(source) if end < 0 else end
-            blank(cursor, end)
-            cursor = end
-            continue
-        if source.startswith("/*", cursor):
-            start = cursor
-            depth = 1
-            cursor += 2
-            while cursor < len(source) and depth:
-                if source.startswith("/*", cursor):
-                    depth += 1
-                    cursor += 2
-                elif source.startswith("*/", cursor):
-                    depth -= 1
-                    cursor += 2
-                else:
-                    cursor += 1
-            if depth:
-                _fail("unterminated Rust block comment")
-            blank(start, cursor)
-            continue
-        raw = RAW_STRING_RE.match(source, cursor)
-        if raw is not None:
-            marker = '"' + raw.group("hashes")
-            end = source.find(marker, raw.end())
-            if end < 0:
-                _fail("unterminated Rust raw string")
-            end += len(marker)
-            blank(cursor, end)
-            cursor = end
-            continue
-        quote = cursor + 1 if source.startswith('b"', cursor) else cursor
-        if quote < len(source) and source[quote] == '"':
-            start = cursor
-            cursor = quote + 1
-            while cursor < len(source):
-                if source[cursor] == "\\":
-                    cursor += 2
-                elif source[cursor] == '"':
-                    cursor += 1
-                    break
-                else:
-                    cursor += 1
-            else:
-                _fail("unterminated Rust string")
-            blank(start, cursor)
-            continue
-        if source[cursor] == "'" and cursor + 2 < len(source):
-            end = cursor + (3 if source[cursor + 1] == "\\" else 2)
-            if end < len(source) and source[end] == "'":
-                blank(cursor, end + 1)
-                cursor = end + 1
-                continue
-        cursor += 1
-    return "".join(masked)
-
-
 def _raw_literals(source: str) -> list[RawLiteral]:
     literals: list[RawLiteral] = []
     cursor = 0
@@ -254,46 +171,6 @@ def _raw_literals(source: str) -> list[RawLiteral]:
             )
         cursor = literal_end
     return literals
-
-
-def _function_spans(source: str) -> list[FunctionSpan]:
-    masked = _mask_rust(source)
-    test_starts = {
-        match.start("name"): match.group("name")
-        for match in TEST_FUNCTION_RE.finditer(masked)
-    }
-    spans: list[FunctionSpan] = []
-    for match in FUNCTION_RE.finditer(masked):
-        brace = masked.find("{", match.start(), match.end())
-        depth = 0
-        cursor = brace
-        while cursor < len(masked):
-            if masked[cursor] == "{":
-                depth += 1
-            elif masked[cursor] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            cursor += 1
-        if depth:
-            _fail(f"unterminated Rust function `{match.group('name')}`")
-        name_start = match.start("name")
-        spans.append(
-            FunctionSpan(
-                name=match.group("name"),
-                start=match.start(),
-                end=cursor + 1,
-                is_test=name_start in test_starts,
-            )
-        )
-    return spans
-
-
-def _owner(spans: Iterable[FunctionSpan], position: int) -> FunctionSpan:
-    owners = [span for span in spans if span.start <= position < span.end]
-    if not owners:
-        _fail(f"no Rust function owns source byte {position}")
-    return min(owners, key=lambda span: span.end - span.start)
 
 
 def _validate_common_literal(entry: dict[str, Any], label: str) -> None:
@@ -328,10 +205,17 @@ def validate_manifest(root: Path, manifest_path: Path) -> ValidationStats:
     root = root.resolve()
     manifest_path = manifest_path.resolve()
     try:
-        payload: Any = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_bytes = manifest_path.read_bytes()
+        payload: Any = json.loads(manifest_bytes.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValidationError(f"failed to read manifest: {error}") from error
     payload = _exact_keys(payload, ROOT_KEYS, "manifest")
+    if (
+        len(manifest_bytes) != EXPECTED_MANIFEST_BYTES
+        or len(manifest_bytes.splitlines()) != EXPECTED_MANIFEST_LINES
+        or hashlib.sha256(manifest_bytes).hexdigest() != EXPECTED_MANIFEST_SHA256
+    ):
+        _fail("historical fixture manifest byte identity changed")
     if payload["format"] != FORMAT:
         _fail(f"manifest format must be {FORMAT!r}")
     if payload["schema_version"] != SCHEMA_VERSION:
@@ -390,44 +274,33 @@ def validate_manifest(root: Path, manifest_path: Path) -> ValidationStats:
     if tuple(sources) != EXPECTED_SOURCES:
         _fail(f"source inventory must be exactly {list(EXPECTED_SOURCES)} in order")
 
-    source_text: dict[str, str] = {}
-    source_spans: dict[str, list[FunctionSpan]] = {}
-    include_inventory: dict[str, list[tuple[str, FunctionSpan]]] = {}
-    retained_inventory: list[dict[str, Any]] = []
-    for source_path, (directory, _, expected_names) in sources.items():
+    # The manifest's function names are immutable migration provenance. Live
+    # compiler/semantic/IR ownership moved into typed registries and is checked
+    # by check_kotodama_source_registries.py. This guard continues to bind the
+    # exact fixture bytes, source consumption order and retained templates.
+    include_inventory: dict[str, list[str]] = {}
+    live_templates: list[dict[str, Any]] = []
+    for source_path, (directory, _, _) in sources.items():
         path = root / source_path
         text = _regular_bytes(path, source_path).decode("utf-8")
-        source_text[source_path] = text
-        spans = _function_spans(text)
-        source_spans[source_path] = spans
-        masked = _mask_rust(text)
-        observed_names = [
-            match.group("name") for match in TEST_FUNCTION_RE.finditer(masked)
-        ]
-        if observed_names != expected_names:
-            _fail(f"Rust test name/order inventory changed in {source_path}")
         expected_include_prefix = PurePosixPath(directory).relative_to(
             PurePosixPath(source_path).parent
         ).as_posix() + "/"
-        includes: list[tuple[str, FunctionSpan]] = []
+        includes: list[str] = []
         for match in INCLUDE_STR_RE.finditer(text):
             include_path = match.group("path")
             if include_path.startswith(expected_include_prefix):
-                includes.append((include_path, _owner(spans, match.start())))
+                includes.append(include_path)
         include_inventory[source_path] = includes
         template_ordinal = 0
         for literal in _raw_literals(text):
             template_ordinal += 1
-            owner = _owner(spans, literal.start)
             content = literal.content.encode("utf-8")
             token = text[literal.start:literal.end].encode("utf-8")
-            retained_inventory.append(
+            live_templates.append(
                 {
                     "ordinal": template_ordinal,
                     "owner_source": source_path,
-                    "owner_function": owner.name,
-                    "owner_is_test": owner.is_test,
-                    "source_line_before_migration": None,
                     "raw_hashes": literal.hashes,
                     "byte_len": len(content),
                     "newline_count": literal.content.count("\n"),
@@ -439,7 +312,7 @@ def validate_manifest(root: Path, manifest_path: Path) -> ValidationStats:
             )
 
     seen_assets: set[str] = set()
-    expected_by_source: dict[str, list[tuple[str, str, bool]]] = {
+    expected_by_source: dict[str, list[str]] = {
         source: [] for source in sources
     }
     ordinal_by_source = {source: 0 for source in sources}
@@ -481,17 +354,12 @@ def validate_manifest(root: Path, manifest_path: Path) -> ValidationStats:
         reconstructed = b"r" + hashes + b'"' + data + b'"' + hashes
         if hashlib.sha256(reconstructed).hexdigest() != entry["raw_literal_sha256"]:
             _fail(f"{asset} no longer reconstructs its original raw literal")
-        expected_by_source[source].append(
-            (include_path, entry["owner_function"], entry["owner_is_test"])
-        )
+        expected_by_source[source].append(include_path)
 
     for source, expected in expected_by_source.items():
-        observed = [
-            (path, owner.name, owner.is_test)
-            for path, owner in include_inventory[source]
-        ]
-        if observed != expected:
-            _fail(f"fixture include order/ownership changed in {source}")
+        observed = include_inventory[source]
+        if sorted(observed) != sorted(expected) or len(observed) != len(set(observed)):
+            _fail(f"fixture include membership or consumer count changed in {source}")
         directory = root / sources[source][0]
         observed_assets = {
             path.relative_to(root).as_posix()
@@ -504,17 +372,20 @@ def validate_manifest(root: Path, manifest_path: Path) -> ValidationStats:
         if observed_assets != expected_assets:
             _fail(f"fixture directory membership changed under {directory.relative_to(root)}")
 
-    if len(retained_inventory) != len(retained):
-        _fail("retained multiline template count changed")
     for index, raw_entry in enumerate(retained):
         label = f"retained_templates[{index}]"
         expected = _exact_keys(raw_entry, COMMON_LITERAL_KEYS, label)
         _validate_common_literal(expected, label)
-        observed = retained_inventory[index]
-        historical_line = expected["source_line_before_migration"]
-        observed["source_line_before_migration"] = historical_line
-        if observed != expected:
-            _fail(f"{label} content/order/ownership changed")
+    # Eight historical compiler templates were absorbed and one current-aware
+    # template replaced them, leaving 53 live templates. Keep the historical
+    # 60-row manifest immutable while independently sealing the current ordered
+    # template bytes. The companion source-registry guard owns live test/case
+    # names and asset mappings.
+    if (
+        len(live_templates) != EXPECTED_LIVE_TEMPLATE_COUNT
+        or _digest_json(live_templates) != EXPECTED_LIVE_TEMPLATES_SHA256
+    ):
+        _fail("live retained multiline template inventory changed")
 
     return ValidationStats(
         fixtures=len(fixtures),

@@ -11,6 +11,35 @@ const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃa
 const TEST_ASSET_ID: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 
 #[test]
+fn static_manual_tool_catalog_is_pinned_and_unique() {
+    assert_eq!(
+        STATIC_MANUAL_TOOL_CATALOG_JSON.len(),
+        STATIC_MANUAL_TOOL_CATALOG_BYTES
+    );
+    assert_eq!(
+        blake3::hash(STATIC_MANUAL_TOOL_CATALOG_JSON.as_bytes())
+            .to_hex()
+            .as_str(),
+        "7f1cd225fcd5b3fad5d512a7bc8c523aca5247dd7465a71814c8a1350d9ab02d"
+    );
+
+    let tools = LazyLock::force(&STATIC_MANUAL_TOOL_SPECS);
+    assert_eq!(tools.len(), STATIC_MANUAL_TOOL_COUNT);
+    let mut unique_names = BTreeSet::new();
+    let mut ordered_names = Blake3Hasher::new();
+    for tool in tools {
+        assert!(unique_names.insert(tool.name.as_str()));
+        ordered_names.update(tool.name.as_bytes());
+        ordered_names.update(b"\n");
+    }
+    assert_eq!(unique_names.len(), STATIC_MANUAL_TOOL_COUNT);
+    assert_eq!(
+        ordered_names.finalize().to_hex().as_str(),
+        "0e88ba115f85908cd1fae0595947e187db8fd9ced148b5412e04c9cc77543e90"
+    );
+}
+
+#[test]
 fn catalog_dispatch_matching_handles_exact_parameters_and_wildcards() {
     assert!(route_template_matches(
         "/v1/gov/proposals/{id}",
@@ -768,8 +797,8 @@ fn telemetry_operator_get_tools_are_operator_only_when_feature_enabled() {
     cfg.profile = ToriiMcpProfile::Operator;
     cfg.expose_operator_routes = true;
     let mut tools = vec![
-        iroha_sumeragi_pacemaker_tool(),
-        iroha_sumeragi_phases_tool(),
+        static_manual_tool_for_test("iroha.sumeragi.pacemaker"),
+        static_manual_tool_for_test("iroha.sumeragi.phases"),
     ];
     retain_catalog_mcp_tools(&mut tools, TELEMETRY_GROUPS);
     assert_eq!(tools.len(), 2, "telemetry feature keeps both exact routes");
@@ -817,10 +846,10 @@ fn retained_sumeragi_snapshot_tools_are_read_only_and_mutation_tools_are_absent(
     cfg.profile = ToriiMcpProfile::ReadOnly;
 
     for tool in [
-        iroha_sumeragi_evidence_count_tool(),
-        iroha_sumeragi_evidence_list_tool(),
-        iroha_sumeragi_vrf_penalties_tool(),
-        iroha_sumeragi_vrf_epoch_tool(),
+        static_manual_tool_for_test("iroha.sumeragi.evidence.count"),
+        static_manual_tool_for_test("iroha.sumeragi.evidence.list"),
+        static_manual_tool_for_test("iroha.sumeragi.vrf.penalties"),
+        static_manual_tool_for_test("iroha.sumeragi.vrf.epoch"),
     ] {
         assert_eq!(tool.effect, ToolEffect::Read, "{}", tool.name);
         assert!(is_tool_allowed_by_policy(&cfg, &tool), "{}", tool.name);
@@ -852,10 +881,10 @@ fn retained_sumeragi_snapshot_tools_are_read_only_and_mutation_tools_are_absent(
 
 #[test]
 fn canonical_account_and_pipeline_tools_use_first_class_routes() {
-    let account_tool = iroha_accounts_get_tool();
+    let account_tool = static_manual_tool_for_test("iroha.accounts.get");
     assert_eq!(account_tool.path_template, "/v1/accounts/{account_id}");
 
-    let status_tool = iroha_transactions_status_tool();
+    let status_tool = static_manual_tool_for_test("iroha.transactions.status");
     assert_eq!(
         status_tool.path_template,
         "/v1/pipeline/transactions/status"
@@ -1074,8 +1103,12 @@ fn vpn_canonical_auth_bridge_replaces_outer_proof_with_exact_signature_tuple() {
     )
     .expect("exact inner-target proof installed");
 
+    let canonical_account = AccountAddress::parse_encoded(TEST_ACCOUNT_I105, None)
+        .expect("canonical I105 fixture")
+        .canonical_hex()
+        .expect("canonical account hex");
     for (name, expected) in [
-        (crate::HEADER_ACCOUNT, TEST_ACCOUNT_I105),
+        (crate::HEADER_ACCOUNT, canonical_account.as_str()),
         (crate::HEADER_SIGNATURE, "inner-target-signature"),
         (crate::HEADER_TIMESTAMP_MS, "1725000000123"),
         (crate::HEADER_NONCE, "inner-target-nonce"),

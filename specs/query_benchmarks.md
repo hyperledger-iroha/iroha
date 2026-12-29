@@ -117,10 +117,10 @@ Run specific benches:
 
 ```
 # All query benches in iroha_core
-cargo bench -p iroha_core --bench queries
+cargo bench -p iroha_core --bench queries --features dev-tools
 
 # Client-path builder benches (mock executor)
-cargo bench -p iroha_core --bench queries_client
+cargo bench -p iroha_core --bench queries_client --features dev-tools
 
 # Torii signed/app handler-path benches
 cargo bench -p iroha_torii --bench torii_hot_paths --features app_api

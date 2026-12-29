@@ -1,11 +1,3 @@
 // Default storage-class coverage for declaration metadata without an override.
 
-#[test]
-fn storage_class_metadata_defaults_when_missing() {
-    let metadata = Metadata::default();
-    let provider = ProviderId::new([0x11; 32]);
-    let class =
-        super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Warm)
-            .expect("fallback must succeed");
-    assert_eq!(class, StorageClass::Warm);
-}
+core_sorafs_logical_case!(#[test] sync core_sorafs_case_0163, "storage_class_metadata_defaults_when_missing", "storage_class_default_test.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "95cfcc4266ca7a3c7b1702a1c88895489521f835b766b84b09ee72b86f112a49", "685ac72849542e217d854c110f0ecdb383059a160584497de1eeca5e3161136c", 1 => { let metadata = Metadata::default(); let provider = ProviderId::new([0x11; 32]); let class = super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Warm) .expect("fallback must succeed"); assert_eq!(class, StorageClass::Warm); });

@@ -1,0 +1,83 @@
+{
+  "schema": "sorafs-chunk-store-cli-consolidation-v1",
+  "base_commit": "d130c985b46ff8beb99c20b25b36bbdeb506e4c9",
+  "opening_rust_lines": 12910,
+  "closing_rust_lines": 12287,
+  "net_rust_line_reduction": 623,
+  "test_count": 44,
+  "ordered_test_names_sha256": "36d4abd03d4c6b9a0650dadae7f91c378bbd6c2ef31c44af9bce6b93e965c41c",
+  "shared_module": "crates/sorafs_car/src/chunk_store_cli.rs",
+  "library": "crates/sorafs_car/src/lib.rs",
+  "unit_test_sources": [
+    "crates/sorafs_car/src/chunk_store_cli.rs",
+    "crates/sorafs_car/tests/chunk_store_cli.rs"
+  ],
+  "binaries": [
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_chunk_store.rs",
+      "entrypoint": "run_chunk_store"
+    },
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_manifest_chunk_store.rs",
+      "entrypoint": "run_manifest_chunk_store"
+    }
+  ],
+  "opening_sources": [
+    {
+      "path": "crates/sorafs_car/src/lib.rs",
+      "bytes": 371110,
+      "rust_lines": 10132,
+      "sha256": "9a1099d47a1f7eef00ee45c11f069f939973883f8241035168dc87e7b3a0c69d"
+    },
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_chunk_store.rs",
+      "bytes": 32146,
+      "rust_lines": 903,
+      "sha256": "809f8a76965e992d0896688fb748a128a64a2bcb15b802ca3a9d7bdf1db89f5b"
+    },
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_manifest_chunk_store.rs",
+      "bytes": 36763,
+      "rust_lines": 1028,
+      "sha256": "01abc024992b9e96c679c7ccf7ec1f490b0aa7b6a138a2355d870c61526801ac"
+    },
+    {
+      "path": "crates/sorafs_car/tests/chunk_store_cli.rs",
+      "bytes": 28909,
+      "rust_lines": 847,
+      "sha256": "af8b9832f5bbdba18a31481925521c2b9c0aa53362f492ccf20df315ab21564e"
+    }
+  ],
+  "closing_sources": [
+    {
+      "path": "crates/sorafs_car/src/lib.rs",
+      "bytes": 370749,
+      "rust_lines": 10128,
+      "sha256": "1d2519d0196bd7ba198622b897f8118b2aef45faf61ddf602966bf9d81529f0b"
+    },
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_chunk_store.rs",
+      "bytes": 239,
+      "rust_lines": 8,
+      "sha256": "69de14335b8cd978253543290d8605d3a921082bfcf44a6ce683cd18e0658c47"
+    },
+    {
+      "path": "crates/sorafs_car/src/bin/sorafs_manifest_chunk_store.rs",
+      "bytes": 248,
+      "rust_lines": 8,
+      "sha256": "0e44c290c7f2cf4924bef82566f556a56876a59332c1b992b7fd226faef2cb27"
+    },
+    {
+      "path": "crates/sorafs_car/src/chunk_store_cli.rs",
+      "bytes": 47572,
+      "rust_lines": 1347,
+      "sha256": "192342ff2de6ff9c2a3221a3c2a3ab4c2c05b9b5d3231dc1ce0d8ff3d45c92d2"
+    },
+    {
+      "path": "crates/sorafs_car/tests/chunk_store_cli.rs",
+      "bytes": 26903,
+      "rust_lines": 796,
+      "sha256": "8b88d28d308e66370c27e6ba013f700beababb91ec06da0e01958f09c801ab0f"
+    }
+  ]
+}

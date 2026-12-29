@@ -1,69 +1,16 @@
 use std::collections::HashMap;
 
-use iroha_crypto::{Hash, PublicKey};
-use iroha_primitives::numeric::Quantity;
+use iroha_crypto::PublicKey;
 use ivm::{
     IVM, Memory, PointerType,
-    mock_wsv::{
-        AccountId, AssetDefinitionId, DomainId, MockWorldStateView, PermissionToken, WsvHost,
-    },
+    mock_wsv::{AssetDefinitionId, DomainId, MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
-use norito::to_bytes;
-
 mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let payload = PointerType::from_u16(type_id)
-        .map(|pty| common::payload_for_type(pty, payload))
-        .unwrap_or_else(|| payload.to_vec());
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn make_quantity_tlv(amount: impl Into<Quantity>) -> Vec<u8> {
-    ivm::numeric_tlv::encode_quantity(&amount.into()).expect("encode quantity pointer envelope")
-}
-
-fn make_account_tlv(account: &AccountId) -> Vec<u8> {
-    let account = account.to_string();
-    make_tlv(PointerType::AccountId as u16, account.as_bytes())
-}
-
-fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
-    let payload = to_bytes(account).expect("encode account into Norito");
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&(PointerType::AccountId as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(&payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn make_asset_definition_norito_tlv(asset_definition: &AssetDefinitionId) -> Vec<u8> {
-    let payload = to_bytes(asset_definition).expect("encode asset definition into Norito");
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&(PointerType::AssetDefinitionId as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(&payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn test_account(_domain: DomainId, public_key: PublicKey) -> AccountId {
-    AccountId::new(public_key)
-}
+use common::{
+    assemble_syscalls, make_account_norito_tlv, make_account_tlv, make_asset_definition_norito_tlv,
+    make_quantity_tlv, make_tlv, test_account,
+};
 
 #[test]
 fn unregister_flow_with_opaque_asset_definition_dependencies() {

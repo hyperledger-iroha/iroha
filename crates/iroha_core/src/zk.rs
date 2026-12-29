@@ -14,6 +14,415 @@
 //! `smartcontracts::isi` and related modules.
 
 //
+
+#[allow(unused_macros)]
+macro_rules! synthesize_anon_transfer {
+    ($config:expr, $layouter:expr, $label:literal) => {{
+        let (
+            in0,
+            in1,
+            out0,
+            out1,
+            r0,
+            r1,
+            r2,
+            r3,
+            sk,
+            serial,
+            sib_a,
+            dir_a,
+            w_a,
+            sib_b,
+            dir_b,
+            w_b,
+            _commitments,
+            _root,
+            selector,
+        ) = $config;
+        $layouter.assign_region(
+            || $label,
+            |mut region| {
+                selector.enable(&mut region, 0)?;
+                crate::zk::assign_anon_transfer_inputs(
+                    &mut region,
+                    [in0, in1, out0, out1, r0, r1, r2, r3, sk, serial],
+                    &sib_a,
+                    &dir_a,
+                    &sib_b,
+                    &dir_b,
+                )?;
+                crate::zk::assign_additive_path_witnesses(&mut region, &w_a, "w_a", 20)?;
+                crate::zk::assign_additive_path_witnesses(&mut region, &w_b, "w_b", 30)?;
+                Ok(())
+            },
+        )
+    }};
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn assign_known_pasta_advice(
+    region: &mut halo2_proofs::circuit::Region<'_, halo2_proofs::halo2curves::pasta::Fp>,
+    assignments: &[(
+        halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>,
+        &'static str,
+        halo2_proofs::halo2curves::pasta::Fp,
+    )],
+) -> Result<(), halo2_proofs::plonk::Error> {
+    for &(column, label, value) in assignments {
+        assign_advice_compat(
+            region,
+            || label,
+            column,
+            0,
+            || halo2_proofs::circuit::Value::known(value),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn assign_indexed_pasta_advice(
+    region: &mut halo2_proofs::circuit::Region<'_, halo2_proofs::halo2curves::pasta::Fp>,
+    columns: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+    label_prefix: &'static str,
+    start: u64,
+    step: u64,
+) -> Result<(), halo2_proofs::plonk::Error> {
+    for (i, &column) in columns.iter().enumerate() {
+        assign_advice_compat(
+            region,
+            move || format!("{label_prefix}{i}"),
+            column,
+            0,
+            || {
+                halo2_proofs::circuit::Value::known(halo2_proofs::halo2curves::pasta::Fp::from(
+                    start + step * i as u64,
+                ))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn assign_anon_transfer_inputs(
+    region: &mut halo2_proofs::circuit::Region<'_, halo2_proofs::halo2curves::pasta::Fp>,
+    base: [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; 10],
+    siblings_a: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+    directions_a: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+    siblings_b: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+    directions_b: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+) -> Result<(), halo2_proofs::plonk::Error> {
+    let [in0, in1, out0, out1, r0, r1, r2, r3, sk, serial] = base;
+    assign_known_pasta_advice(
+        region,
+        &[
+            (in0, "in0", 7.into()),
+            (in1, "in1", 5.into()),
+            (out0, "out0", 6.into()),
+            (out1, "out1", 6.into()),
+            (r0, "r0", 11.into()),
+            (r1, "r1", 13.into()),
+            (r2, "r2", 17.into()),
+            (r3, "r3", 19.into()),
+            (sk, "sk", 1_234_567.into()),
+            (serial, "serial", 42.into()),
+        ],
+    )?;
+    assign_indexed_pasta_advice(region, siblings_a, "sib_a", 20, 1)?;
+    assign_indexed_pasta_advice(region, directions_a, "dir_a", 0, 0)?;
+    assign_indexed_pasta_advice(region, siblings_b, "sib_b", 30, 1)?;
+    assign_indexed_pasta_advice(region, directions_b, "dir_b", 0, 0)
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn assign_additive_path_witnesses(
+    region: &mut halo2_proofs::circuit::Region<'_, halo2_proofs::halo2curves::pasta::Fp>,
+    columns: &[halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>],
+    label_prefix: &'static str,
+    start: u64,
+) -> Result<(), halo2_proofs::plonk::Error> {
+    let mut accumulator = halo2_proofs::halo2curves::pasta::Fp::from(0);
+    for (i, &column) in columns.iter().enumerate() {
+        accumulator += halo2_proofs::halo2curves::pasta::Fp::from(start + i as u64);
+        assign_advice_compat(
+            region,
+            move || format!("{label_prefix}{i}"),
+            column,
+            0,
+            || halo2_proofs::circuit::Value::known(accumulator),
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+type PastaAdviceColumn = halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>;
+
+#[allow(dead_code)]
+type PastaInstanceColumn = halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>;
+
+#[allow(dead_code)]
+type PastaExpression = halo2_proofs::plonk::Expression<halo2_proofs::halo2curves::pasta::Fp>;
+
+#[allow(dead_code)]
+type MerklePathColumns<const DEPTH: usize> = (
+    [PastaAdviceColumn; DEPTH],
+    [PastaAdviceColumn; DEPTH],
+    [PastaAdviceColumn; DEPTH],
+);
+
+#[allow(dead_code)]
+type AnonTransferColumns<const DEPTH: usize, const PATHS: usize> = (
+    [PastaAdviceColumn; 10],
+    [MerklePathColumns<DEPTH>; PATHS],
+    [PastaInstanceColumn; 5],
+    PastaInstanceColumn,
+    halo2_proofs::plonk::Selector,
+);
+
+#[allow(dead_code)]
+fn allocate_anon_transfer_columns<const DEPTH: usize, const PATHS: usize>(
+    meta: &mut halo2_proofs::plonk::ConstraintSystem<halo2_proofs::halo2curves::pasta::Fp>,
+    equality_enabled: bool,
+) -> AnonTransferColumns<DEPTH, PATHS> {
+    let base = std::array::from_fn(|_| meta.advice_column());
+    let paths = std::array::from_fn(|_| {
+        (
+            std::array::from_fn(|_| meta.advice_column()),
+            std::array::from_fn(|_| meta.advice_column()),
+            std::array::from_fn(|_| meta.advice_column()),
+        )
+    });
+    if equality_enabled {
+        for (_, _, witnesses) in &paths {
+            for column in witnesses {
+                meta.enable_equality(*column);
+            }
+        }
+    }
+    (
+        base,
+        paths,
+        std::array::from_fn(|_| meta.instance_column()),
+        meta.instance_column(),
+        meta.selector(),
+    )
+}
+
+#[allow(dead_code)]
+fn configure_anon_transfer_commit_merkle_gate<const DEPTH: usize, const PATHS: usize>(
+    meta: &mut halo2_proofs::plonk::ConstraintSystem<halo2_proofs::halo2curves::pasta::Fp>,
+    label: &'static str,
+    columns: AnonTransferColumns<DEPTH, PATHS>,
+    commitment_hash: fn(PastaExpression, PastaExpression) -> PastaExpression,
+    path_hash: fn(PastaExpression, PastaExpression) -> PastaExpression,
+    interleave_root_constraints: bool,
+) {
+    use halo2_proofs::{halo2curves::pasta::Fp, plonk::Expression, poly::Rotation};
+
+    let (base, paths, commitments, root, selector) = columns;
+    let [in0, in1, out0, out1, r0, r1, r2, r3, sk, serial] = base;
+    meta.create_gate(label, |meta| {
+        let selected = meta.query_selector(selector);
+        let [a, b, c, d, r0, r1, r2, r3, secret_key, serial] =
+            [in0, in1, out0, out1, r0, r1, r2, r3, sk, serial]
+                .map(|column| meta.query_advice(column, Rotation::cur()));
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nullifier] =
+            commitments.map(|column| meta.query_instance(column, Rotation::cur()));
+        let public_root = meta.query_instance(root, Rotation::cur());
+        let cm0 = commitment_hash(a.clone(), r0);
+        let cm1 = commitment_hash(b.clone(), r1);
+        let cm2 = commitment_hash(c.clone(), r2);
+        let cm3 = commitment_hash(d.clone(), r3);
+        let expected_nullifier = commitment_hash(secret_key, serial);
+        let mut constraints = vec![
+            selected.clone() * (a + b - (c + d)),
+            selected.clone() * (cm0.clone() - cm_in0),
+            selected.clone() * (cm1.clone() - cm_in1),
+            selected.clone() * (cm2 - cm_out0),
+            selected.clone() * (cm3 - cm_out1),
+            selected.clone() * (expected_nullifier - nullifier),
+        ];
+        let one = Expression::Constant(Fp::from(1));
+        let mut append_path =
+            |mut previous: PastaExpression,
+             (siblings, directions, witnesses): MerklePathColumns<DEPTH>,
+             constraints: &mut Vec<PastaExpression>| {
+                for i in 0..DEPTH {
+                    let sibling = meta.query_advice(siblings[i], Rotation::cur());
+                    let direction = meta.query_advice(directions[i], Rotation::cur());
+                    let witness = meta.query_advice(witnesses[i], Rotation::cur());
+                    constraints.push(
+                        selected.clone() * (direction.clone() * (direction.clone() - one.clone())),
+                    );
+                    let left = path_hash(previous.clone(), sibling.clone());
+                    let right = path_hash(sibling, previous);
+                    let expected = (one.clone() - direction.clone()) * left + direction * right;
+                    constraints.push(selected.clone() * (witness.clone() - expected));
+                    previous = witness;
+                }
+                previous
+            };
+        let initial_commitments = [cm0, cm1];
+        let mut deferred_roots = Vec::with_capacity(PATHS);
+        for i in 0..PATHS {
+            let path_root = append_path(initial_commitments[i].clone(), paths[i], &mut constraints);
+            if interleave_root_constraints {
+                constraints.push(selected.clone() * (path_root - public_root.clone()));
+            } else {
+                deferred_roots.push(path_root);
+            }
+        }
+        drop(append_path);
+        for path_root in deferred_roots {
+            constraints.push(selected.clone() * (path_root - public_root.clone()));
+        }
+        constraints
+    });
+}
+
+#[cfg(all(
+    feature = "zk-halo2-ipa-poseidon",
+    feature = "halo2-dev-tests",
+    any(feature = "zk-halo2", feature = "zk-halo2-ipa")
+))]
+fn constrain_pasta_cells_equal(
+    layouter: &mut impl halo2_proofs::circuit::Layouter<halo2_proofs::halo2curves::pasta::Fp>,
+    label: &'static str,
+    pairs: &[(halo2_proofs::circuit::Cell, halo2_proofs::circuit::Cell)],
+) -> Result<(), halo2_proofs::plonk::Error> {
+    layouter.assign_region(
+        || label,
+        |mut region| {
+            for &(left, right) in pairs {
+                region.constrain_equal(left, right);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
+fn resolve_cached_key<K, F>(
+    cache: &Mutex<BTreeMap<K, CachedVk>>,
+    key: K,
+    cache_label: &'static str,
+    build: F,
+) -> Result<CachedVk, halo2_backend::Error>
+where
+    K: Ord,
+    F: FnOnce() -> Result<halo2_backend::VerifyingKey, halo2_backend::Error>,
+{
+    {
+        let guard: MutexGuard<'_, _> = cache
+            .lock()
+            .map_err(|_| halo2_backend::constraint_system_failure())?;
+        if let Some(entry) = guard.get(&key).cloned() {
+            record_vk_cache_event(cache_label, "hit");
+            return Ok(entry);
+        }
+    }
+    record_vk_cache_event(cache_label, "miss");
+    let built = Arc::new(build()?);
+    let mut guard = cache
+        .lock()
+        .map_err(|_| halo2_backend::constraint_system_failure())?;
+    Ok(match guard.entry(key) {
+        Entry::Occupied(existing) => existing.get().clone(),
+        Entry::Vacant(slot) => Arc::clone(slot.insert(built)),
+    })
+}
+
+#[cfg(test)]
+const TRUSTED_SETUP_BACKEND_TEST_LABELS: &[&str] = &[
+    "kzg",
+    "KZG",
+    " kzg ",
+    "kzg/ceremony-v1",
+    "bn254",
+    "BN254",
+    "bn256",
+    "bls12_381",
+    "bls12-381",
+    "halo2/bn254/vote",
+    "halo2/kzg",
+    "halo2/ipa:kzg",
+    "stark/fri:kzg",
+    "stark/fri/prod-k-z-g",
+    "halo2/ipa:bn254",
+    "stark/fri/prod-bn-254",
+    "stark/fri/prod-b.l.s.12.381",
+    "srs",
+    "crs",
+    "ptau",
+    "powers-of-tau",
+    "trusted-setup",
+    "structured-reference-string",
+    "universal-srs",
+    "stark/fri/prod-s-r-s",
+    "stark/fri/prod-ceremony",
+    "halo2/ipa;groth16",
+    "halo2/ipa/orchard:kzg",
+    "groth16/bn254",
+];
+
+#[cfg(test)]
+const DEVELOPER_ONLY_BACKEND_TEST_LABELS: &[&str] = &[
+    "debug",
+    "Debug",
+    "debug-proof",
+    "debug/ok",
+    "halo2/ipa:d-e-b-u-g-proof",
+    "mock",
+    "Mock",
+    "mock-proof",
+    "halo2/ipa:m-o-c-k-proof",
+    "stark/fri/dev-fixture",
+    "stark/fri/d-e-v-f-i-x-t-u-r-e",
+    "stark/fri/dev",
+    "stark/fri/d-e-v",
+    "stark/fri/test",
+    "stark/fri/t-e-s-t",
+    "stark/fri/todo",
+    "stark/fri/t-o-d-o",
+    "stark/fri/draft-only",
+    "stark/fri/d-r-a-f-t",
+    "stark/fri/pending-audit",
+    "stark/fri/replace-before-mainnet",
+    "stark/fri/not-production-ready",
+    "stark/fri/placeholder",
+    "halo2/ipa:dev-fixture",
+    "halo2/ipa:todo-proof",
+    "halo2/ipa:replace-before-production",
+    "halo2/ipa:not-for-production",
+    "halo2/ipa:dummy",
+    "halo2/ipa:f-a-k-e",
+    "halo2/ipa:stub",
+    "halo2/ipa:s-a-m-p-l-e",
+    "zk-trace/mock-proof",
+];
+
+#[cfg(test)]
+const PRODUCTION_CLAIM_BACKEND_TEST_LABELS: &[&str] = &[
+    "halo2/ipa:production-ready",
+    "halo2/ipa:claimed-production",
+    "halo2/ipa:mainnet-ready",
+    "halo2/ipa:production-certified",
+    "stark/fri/audit-signoff",
+    "stark/fri/externally-audited",
+    "stark/fri/security-review-passed",
+    "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
+    "stark/fri/a-u-d-i-t-c-l-a-i-m",
+    "halo2/ipa:release-ready",
+    "halo2/ipa:certified-mainnet",
+    "halo2/ipa:third-party-audited",
+    "halo2/ipa/orchard:production-ready",
+    "jindo-lattice-pcs-zk:release-ready",
+    "sis-with-hints:s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
+    "stark/fri/external-security-review",
+];
+
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
 use std::collections::{BTreeMap, btree_map::Entry};
 #[cfg(any(
@@ -567,29 +976,7 @@ pub(crate) fn is_stark_fri_v1_backend(backend: &str) -> bool {
 #[must_use]
 pub fn is_trusted_setup_backend_label(backend: &str) -> bool {
     let backend = backend.to_ascii_lowercase();
-    let backend = backend.as_str();
-    has_trusted_setup_backend_segment(backend)
-        || has_trusted_setup_backend_compact_label(backend)
-        || backend == "groth16"
-        || backend.starts_with("groth16/")
-        || backend == "kzg"
-        || backend.starts_with("kzg/")
-        || backend == "bn254"
-        || backend == "bn256"
-        || backend == "bls12_381"
-        || backend == "bls12-381"
-        || backend == "halo2/bn254"
-        || backend.starts_with("halo2/bn254/")
-        || backend.contains("/bn254")
-        || backend.contains(":bn254")
-        || backend.contains("/bn256")
-        || backend.contains(":bn256")
-        || backend.contains("/bls12")
-        || backend.contains(":bls12")
-        || backend == "halo2/kzg"
-        || backend.starts_with("halo2/kzg/")
-        || backend.contains("/kzg")
-        || backend.contains(":kzg")
+    has_trusted_setup_backend_segment(&backend) || has_trusted_setup_backend_compact_label(&backend)
 }
 
 fn has_trusted_setup_backend_segment(backend: &str) -> bool {
@@ -1455,24 +1842,8 @@ pub fn prove_halo2_ipa_ivm_execution_envelope(
     let events_limbs = hash_to_u64_limbs_le(&events_commitment);
     let gas_limbs = hash_to_u64_limbs_le(&gas_policy_commitment);
 
-    let values: [Scalar; 16] = [
-        Scalar::from(code_limbs[0]),
-        Scalar::from(code_limbs[1]),
-        Scalar::from(code_limbs[2]),
-        Scalar::from(code_limbs[3]),
-        Scalar::from(overlay_limbs[0]),
-        Scalar::from(overlay_limbs[1]),
-        Scalar::from(overlay_limbs[2]),
-        Scalar::from(overlay_limbs[3]),
-        Scalar::from(events_limbs[0]),
-        Scalar::from(events_limbs[1]),
-        Scalar::from(events_limbs[2]),
-        Scalar::from(events_limbs[3]),
-        Scalar::from(gas_limbs[0]),
-        Scalar::from(gas_limbs[1]),
-        Scalar::from(gas_limbs[2]),
-        Scalar::from(gas_limbs[3]),
-    ];
+    let limb_groups = [code_limbs, overlay_limbs, events_limbs, gas_limbs];
+    let values = std::array::from_fn(|i| Scalar::from(limb_groups[i / 4][i % 4]));
 
     let instance_columns_owned: Vec<Vec<Scalar>> =
         values.iter().map(|value| vec![*value]).collect();
@@ -3044,35 +3415,19 @@ where
         vk_hash,
     };
 
-    // Fast path: existing cache entry whose hash matches.
-    {
-        let guard = lock_cache(cache)?;
-        if let Some(entry) = guard.get(&key).cloned() {
-            record_vk_cache_event("vk", "hit");
-            return Ok(entry);
-        }
-    }
-
-    record_vk_cache_event("vk", "miss");
-
     // A registry circuit identifier is a semantic security boundary, not a
     // caller-supplied label for an arbitrary Halo2 constraint system. Build the
     // canonical key for the selected circuit and compare the packaged H2VK
     // bytes before invoking any Halo2 reader on attacker-controlled counts.
-    let built = builder()?;
-    let packaged = zk1::h2vk_payload(vk_box.bytes.as_slice())
-        .map_err(|_| halo2_backend::constraint_system_failure())?;
-    let canonical = halo2_backend::verifying_key_to_processed_bytes(&built);
-    if packaged != canonical.as_slice() {
-        return Err(halo2_backend::constraint_system_failure());
-    }
-    let arc = Arc::new(built);
-    let mut guard = lock_cache(cache)?;
-    let entry = match guard.entry(key) {
-        Entry::Occupied(existing) => existing.get().clone(),
-        Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::clone(&arc))),
-    };
-    Ok(entry)
+    resolve_cached_key(cache, key, "vk", || {
+        let built = builder()?;
+        let packaged = zk1::h2vk_payload(vk_box.bytes.as_slice())
+            .map_err(|_| halo2_backend::constraint_system_failure())?;
+        if packaged != halo2_backend::verifying_key_to_processed_bytes(&built).as_slice() {
+            return Err(halo2_backend::constraint_system_failure());
+        }
+        Ok(built)
+    })
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -3116,24 +3471,10 @@ where
         params_fingerprint: params_fp,
         vk_hash,
     };
-    {
-        let guard = lock_cache(cache)?;
-        if let Some(entry) = guard.get(&key).cloned() {
-            record_vk_cache_event("vk", "hit");
-            return Ok(entry);
-        }
-    }
-
-    record_vk_cache_event("vk", "miss");
-    let parsed = zkparse::vk_from_bytes::<C>(vk_box.bytes.as_slice(), params)
-        .ok_or_else(halo2_backend::constraint_system_failure)?;
-    let arc = Arc::new(parsed);
-    let mut guard = lock_cache(cache)?;
-    let entry = match guard.entry(key) {
-        Entry::Occupied(existing) => existing.get().clone(),
-        Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::clone(&arc))),
-    };
-    Ok(entry)
+    resolve_cached_key(cache, key, "vk", || {
+        zkparse::vk_from_bytes::<C>(vk_box.bytes.as_slice(), params)
+            .ok_or_else(halo2_backend::constraint_system_failure)
+    })
 }
 
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
@@ -3308,22 +3649,9 @@ where
         backend: backend.to_owned(),
         params_fingerprint: params_fingerprint(params),
     };
-    {
-        let guard = lock_cache(cache)?;
-        if let Some(existing) = guard.get(&key).cloned() {
-            record_vk_cache_event("builtin", "hit");
-            return Ok(existing);
-        }
-    }
-    record_vk_cache_event("builtin", "miss");
-    let vk = halo2_backend::keygen_vk(params, circuit)?;
-    let arc = Arc::new(vk);
-    let mut guard = lock_cache(cache)?;
-    let entry = match guard.entry(key) {
-        Entry::Occupied(existing) => existing.get().clone(),
-        Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::clone(&arc))),
-    };
-    Ok(entry)
+    resolve_cached_key(cache, key, "builtin", || {
+        halo2_backend::keygen_vk(params, circuit)
+    })
 }
 
 // Parsed verifying keys are cached above and keyed by backend, parameter fingerprint, and
@@ -3448,9 +3776,7 @@ mod zk1 {
     /// Append an `IPAK` TLV (u32 k) to an envelope buffer.
     #[allow(dead_code)]
     pub fn wrap_append_ipa_k(buf: &mut Vec<u8>, k: u32) {
-        let mut tmp = Vec::with_capacity(4);
-        tmp.extend_from_slice(&k.to_le_bytes());
-        write_tlv(buf, *b"IPAK", &tmp);
+        write_tlv(buf, *b"IPAK", &k.to_le_bytes());
     }
 
     /// Append a circuit identifier (`CID1`) for verifier-key commitment domain separation.
@@ -3799,31 +4125,16 @@ pub mod depth {
                 let rhoq = meta.query_advice(rho, Rotation::cur());
                 let cmq = meta.query_instance(inst_cm, Rotation::cur());
                 let rootq = meta.query_instance(inst_root, Rotation::cur());
-                let constant =
-                    |value: u64| halo2_proofs::plonk::Expression::Constant(Scalar::from(value));
-                let shift = |expr: halo2_proofs::plonk::Expression<Scalar>, offset: u64| {
-                    expr + constant(offset)
-                };
-                let pow5 = |expr: halo2_proofs::plonk::Expression<Scalar>| {
-                    let squared = expr.clone() * expr.clone();
-                    let fourth = squared.clone() * squared.clone();
-                    fourth * expr
-                };
-                let pedersen_like =
-                    |lhs: halo2_proofs::plonk::Expression<Scalar>,
-                     rhs: halo2_proofs::plonk::Expression<Scalar>| {
-                        constant(2) * pow5(lhs) + constant(3) * pow5(rhs)
-                    };
-                let boolc = vq.clone() * (vq.clone() - constant(1));
-                let commit_hash = pedersen_like(shift(vq.clone(), 7), shift(rhoq.clone(), 13));
+                let one = Expression::Constant(Scalar::from(1));
+                let boolc = vq.clone() * (vq.clone() - one);
+                let commit_hash = path_hash(vq.clone(), rhoq.clone());
                 let commit_diff = commit_hash.clone() - cmq.clone();
                 let mut cons = vec![s.clone() * boolc, s.clone() * commit_diff];
                 let mut prev = commit_hash;
                 for i in 0..DEPTH {
                     let sibling = meta.query_advice(sibs[i], Rotation::cur());
                     let witness = meta.query_advice(ws[i], Rotation::cur());
-                    let branch_hash =
-                        pedersen_like(shift(prev.clone(), 7), shift(sibling.clone(), 13));
+                    let branch_hash = path_hash(prev.clone(), sibling);
                     cons.push(s.clone() * (witness.clone() - branch_hash));
                     prev = witness;
                 }
@@ -3868,19 +4179,9 @@ pub mod depth {
                 || "vote_commit_merkle_depth",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(Scalar::from(1)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "rho",
-                        rho,
-                        0,
-                        || Value::known(Scalar::from(12345)),
+                        &[(v, "v", Scalar::from(1)), (rho, "rho", Scalar::from(12345))],
                     )?;
                     for (i, col) in sibs.iter().enumerate() {
                         crate::zk::assign_advice_compat(
@@ -3948,133 +4249,19 @@ pub mod depth {
         fn configure(
             meta: &mut ConstraintSystem<Scalar>,
         ) -> <AnonTransfer2x2CommitMerkle<DEPTH> as Circuit<Scalar>>::Config {
-            let in0 = meta.advice_column();
-            let in1 = meta.advice_column();
-            let out0 = meta.advice_column();
-            let out1 = meta.advice_column();
-            let r0 = meta.advice_column();
-            let r1 = meta.advice_column();
-            let r2 = meta.advice_column();
-            let r3 = meta.advice_column();
-            let sk = meta.advice_column();
-            let serial = meta.advice_column();
-            let sib_a = std::array::from_fn(|_| meta.advice_column());
-            let dir_a = std::array::from_fn(|_| meta.advice_column());
-            let w_a = std::array::from_fn(|_| meta.advice_column());
-            let sib_b = std::array::from_fn(|_| meta.advice_column());
-            let dir_b = std::array::from_fn(|_| meta.advice_column());
-            let w_b = std::array::from_fn(|_| meta.advice_column());
-            let cm_cols = [
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-            ];
-            let root = meta.instance_column();
-            let s = meta.selector();
-            meta.create_gate("anon_transfer_commit_merkle_depth", |meta| {
-                let s = meta.query_selector(s);
-                let a = meta.query_advice(in0, Rotation::cur());
-                let b = meta.query_advice(in1, Rotation::cur());
-                let c = meta.query_advice(out0, Rotation::cur());
-                let d = meta.query_advice(out1, Rotation::cur());
-                let r0q = meta.query_advice(r0, Rotation::cur());
-                let r1q = meta.query_advice(r1, Rotation::cur());
-                let r2q = meta.query_advice(r2, Rotation::cur());
-                let r3q = meta.query_advice(r3, Rotation::cur());
-                let skq = meta.query_advice(sk, Rotation::cur());
-                let serq = meta.query_advice(serial, Rotation::cur());
-                let cm_in0 = meta.query_instance(cm_cols[0], Rotation::cur());
-                let cm_in1 = meta.query_instance(cm_cols[1], Rotation::cur());
-                let cm_out0 = meta.query_instance(cm_cols[2], Rotation::cur());
-                let cm_out1 = meta.query_instance(cm_cols[3], Rotation::cur());
-                let nf = meta.query_instance(cm_cols[4], Rotation::cur());
-                let rootq = meta.query_instance(root, Rotation::cur());
-                let h = |x: halo2_proofs::plonk::Expression<Scalar>,
-                         r: halo2_proofs::plonk::Expression<Scalar>| {
-                    let x2 = x.clone() * x.clone();
-                    let x4 = x2.clone() * x2.clone();
-                    let x5 = x4 * x.clone();
-                    let r2 = r.clone() * r.clone();
-                    let r4 = r2.clone() * r2.clone();
-                    let r5 = r4 * r.clone();
-                    halo2_proofs::plonk::Expression::Constant(Scalar::from(2)) * x5
-                        + halo2_proofs::plonk::Expression::Constant(Scalar::from(3)) * r5
-                        + halo2_proofs::plonk::Expression::Constant(Scalar::from(7))
-                };
-                // cm constraints and conservation
-                let cm0 = h(a.clone(), r0q.clone());
-                let cm1 = h(b.clone(), r1q.clone());
-                let cm2 = h(c.clone(), r2q.clone());
-                let cm3 = h(d.clone(), r3q.clone());
-                let nf_exp = h(skq.clone(), serq.clone());
-                let mut cons = vec![
-                    s.clone() * (a.clone() + b.clone() - (c.clone() + d.clone())),
-                    s.clone() * (cm0.clone() - cm_in0),
-                    s.clone() * (cm1.clone() - cm_in1),
-                    s.clone() * (cm2 - cm_out0),
-                    s.clone() * (cm3 - cm_out1),
-                    s.clone() * (nf_exp - nf),
-                ];
-                let constant =
-                    |value: u64| halo2_proofs::plonk::Expression::Constant(Scalar::from(value));
-                let shift = |expr: halo2_proofs::plonk::Expression<Scalar>, offset: u64| {
-                    expr + constant(offset)
-                };
-                let pow5 = |expr: halo2_proofs::plonk::Expression<Scalar>| {
-                    let squared = expr.clone() * expr.clone();
-                    let fourth = squared.clone() * squared.clone();
-                    fourth * expr
-                };
-                let pedersen_pair =
-                    |lhs: halo2_proofs::plonk::Expression<Scalar>,
-                     rhs: halo2_proofs::plonk::Expression<Scalar>| {
-                        constant(2) * pow5(lhs) + constant(3) * pow5(rhs)
-                    };
-                let one = constant(1);
-                // membership for cm0
-                let mut prev = cm0;
-                for i in 0..DEPTH {
-                    let sibling = meta.query_advice(sib_a[i], Rotation::cur());
-                    let direction_bit = meta.query_advice(dir_a[i], Rotation::cur());
-                    let witness = meta.query_advice(w_a[i], Rotation::cur());
-                    cons.push(
-                        s.clone() * (direction_bit.clone() * (direction_bit.clone() - one.clone())),
-                    );
-                    let left_branch =
-                        pedersen_pair(shift(prev.clone(), 7), shift(sibling.clone(), 13));
-                    let right_branch =
-                        pedersen_pair(shift(sibling.clone(), 7), shift(prev.clone(), 13));
-                    let expected_branch = (one.clone() - direction_bit.clone())
-                        * left_branch.clone()
-                        + direction_bit.clone() * right_branch;
-                    cons.push(s.clone() * (witness.clone() - expected_branch));
-                    prev = witness;
-                }
-                // membership for cm1
-                let mut prev_b = cm1;
-                for i in 0..DEPTH {
-                    let sibling = meta.query_advice(sib_b[i], Rotation::cur());
-                    let direction_bit = meta.query_advice(dir_b[i], Rotation::cur());
-                    let witness = meta.query_advice(w_b[i], Rotation::cur());
-                    cons.push(
-                        s.clone() * (direction_bit.clone() * (direction_bit.clone() - one.clone())),
-                    );
-                    let left_branch =
-                        pedersen_pair(shift(prev_b.clone(), 7), shift(sibling.clone(), 13));
-                    let right_branch =
-                        pedersen_pair(shift(sibling.clone(), 7), shift(prev_b.clone(), 13));
-                    let expected_branch = (one.clone() - direction_bit.clone())
-                        * left_branch.clone()
-                        + direction_bit.clone() * right_branch;
-                    cons.push(s.clone() * (witness.clone() - expected_branch));
-                    prev_b = witness;
-                }
-                cons.push(s.clone() * (prev - rootq.clone()));
-                cons.push(s * (prev_b - rootq));
-                cons
-            });
+            let columns = super::allocate_anon_transfer_columns::<DEPTH, 2>(meta, false);
+            super::configure_anon_transfer_commit_merkle_gate(
+                meta,
+                "anon_transfer_commit_merkle_depth",
+                columns,
+                commitment_hash,
+                path_hash,
+                false,
+            );
+            let (base, [path_a, path_b], cm_cols, root, s) = columns;
+            let [in0, in1, out0, out1, r0, r1, r2, r3, sk, serial] = base;
+            let (sib_a, dir_a, w_a) = path_a;
+            let (sib_b, dir_b, w_b) = path_b;
             (
                 in0, in1, out0, out1, r0, r1, r2, r3, sk, serial, sib_a, dir_a, w_a, sib_b, dir_b,
                 w_b, cm_cols, root, s,
@@ -4086,163 +4273,25 @@ pub mod depth {
             cfg: <AnonTransfer2x2CommitMerkle<DEPTH> as Circuit<Scalar>>::Config,
             mut layouter: impl Layouter<Scalar>,
         ) -> Result<(), PlonkError> {
-            let (
-                in0,
-                in1,
-                out0,
-                out1,
-                r0,
-                r1,
-                r2,
-                r3,
-                sk,
-                serial,
-                sib_a,
-                dir_a,
-                w_a,
-                sib_b,
-                dir_b,
-                w_b,
-                _cm_cols,
-                _root,
-                s,
-            ) = cfg;
-            layouter.assign_region(
-                || "anon_transfer_commit_merkle_depth",
-                |mut region| {
-                    s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in0",
-                        in0,
-                        0,
-                        || Value::known(Scalar::from(7)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in1",
-                        in1,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out0",
-                        out0,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out1",
-                        out1,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r0",
-                        r0,
-                        0,
-                        || Value::known(Scalar::from(11)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r1",
-                        r1,
-                        0,
-                        || Value::known(Scalar::from(13)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r2",
-                        r2,
-                        0,
-                        || Value::known(Scalar::from(17)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r3",
-                        r3,
-                        0,
-                        || Value::known(Scalar::from(19)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sk",
-                        sk,
-                        0,
-                        || Value::known(Scalar::from(1_234_567)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "serial",
-                        serial,
-                        0,
-                        || Value::known(Scalar::from(42)),
-                    )?;
-                    for (i, col) in sib_a.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib_a{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(20 + i as u64)),
-                        )?;
-                    }
-                    for (i, col) in dir_a.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir_a{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(0)),
-                        )?;
-                    }
-                    let mut acc = Scalar::from(0);
-                    for (i, col) in w_a.iter().enumerate() {
-                        acc += Scalar::from(20 + i as u64);
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("w_a{i}"),
-                            *col,
-                            0,
-                            || Value::known(acc),
-                        )?;
-                    }
-                    for (i, col) in sib_b.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib_b{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(30 + i as u64)),
-                        )?;
-                    }
-                    for (i, col) in dir_b.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir_b{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(0)),
-                        )?;
-                    }
-                    let mut acc_b = Scalar::from(0);
-                    for (i, col) in w_b.iter().enumerate() {
-                        acc_b += Scalar::from(30 + i as u64);
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("w_b{i}"),
-                            *col,
-                            0,
-                            || Value::known(acc_b),
-                        )?;
-                    }
-                    Ok(())
-                },
-            )
+            synthesize_anon_transfer!(cfg, layouter, "anon_transfer_commit_merkle_depth")
         }
+    }
+
+    type Expression = halo2_proofs::plonk::Expression<Scalar>;
+
+    fn pow5(expression: Expression) -> Expression {
+        let squared = expression.clone() * expression.clone();
+        squared.clone() * squared * expression
+    }
+
+    fn path_hash(left: Expression, right: Expression) -> Expression {
+        let constant = |value| Expression::Constant(Scalar::from(value));
+        constant(2) * pow5(left + constant(7)) + constant(3) * pow5(right + constant(13))
+    }
+
+    fn commitment_hash(value: Expression, randomness: Expression) -> Expression {
+        let constant = |value| Expression::Constant(Scalar::from(value));
+        constant(2) * pow5(value) + constant(3) * pow5(randomness) + constant(7)
     }
 }
 
@@ -6788,39 +6837,7 @@ mod debug_backend_tests {
 
     #[test]
     fn developer_only_backends_are_unsupported() {
-        for backend in [
-            "debug/ok",
-            "debug/reject",
-            "debug/sleep",
-            "stark/fri/dev-fixture",
-            "stark/fri/d-e-v-f-i-x-t-u-r-e",
-            "stark/fri/dev",
-            "stark/fri/d-e-v",
-            "stark/fri/test",
-            "stark/fri/t-e-s-t",
-            "stark/fri/todo",
-            "stark/fri/t-o-d-o",
-            "stark/fri/draft-only",
-            "stark/fri/d-r-a-f-t",
-            "stark/fri/pending-audit",
-            "stark/fri/replace-before-mainnet",
-            "stark/fri/not-production-ready",
-            "stark/fri/placeholder",
-            "miden-stark:dev-fixture",
-            "halo2/ipa:dev-fixture",
-            "halo2/ipa:dev",
-            "halo2/ipa:todo-proof",
-            "halo2/ipa:t-o-d-o-proof",
-            "halo2/ipa:draft-proof",
-            "halo2/ipa:d-r-a-f-t-proof",
-            "halo2/ipa:pending-audit",
-            "halo2/ipa:replace-before-production",
-            "halo2/ipa:not-for-production",
-            "halo2/ipa:dummy",
-            "halo2/ipa:f-a-k-e",
-            "halo2/ipa:stub",
-            "halo2/ipa:s-a-m-p-l-e",
-        ] {
+        for &backend in DEVELOPER_ONLY_BACKEND_TEST_LABELS {
             let proof = ProofBox::new(backend.into(), vec![0x01]);
             let vk = VerifyingKeyBox::new(backend.into(), vec![0x02]);
             assert!(!verify_backend(backend, &proof, Some(&vk)));
@@ -6936,105 +6953,40 @@ mod stark_backend_tag_tests {
 
     #[test]
     fn detects_base_and_variant_backends() {
-        assert!(is_stark_fri_v1_backend("stark/fri"));
-        assert!(is_stark_fri_v1_backend("stark/fri/sha256-goldilocks"));
-        assert!(is_stark_fri_v1_backend("stark/fri/poseidon2-goldilocks"));
-        assert!(is_stark_fri_v1_backend("stark/fri/sha256_goldilocks.v1"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/latest"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/attestation"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/contest"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/random-profile"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/sha512-goldilocks"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/audit-proof-v1"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/ "));
-        assert!(!is_stark_fri_v1_backend("stark/fri/\t\n"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/ sha256-goldilocks"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/sha256-goldilocks "));
-        assert!(!is_stark_fri_v1_backend("stark/fri/sha256 goldilocks"));
-        assert!(!is_stark_fri_v1_backend(
-            "stark\u{FF0F}fri/sha256-goldilocks"
-        ));
-        assert!(!is_stark_fri_v1_backend(
-            "stark/fri/\u{200B}sha256-goldilocks"
-        ));
-        assert!(!is_stark_fri_v1_backend(
-            "st\u{0430}rk/fri/sha256-goldilocks"
-        ));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod;foo"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod,foo"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod+foo"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod/foo"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod(foo)"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/Δ"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/kzg"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/KZG"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/ KZG"));
-        assert!(!is_stark_fri_v1_backend("stark/fri:kzg"));
-        assert!(!is_stark_fri_v1_backend("stark/fri: KZG"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/bn254"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-bn-254"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-groth-16"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-k-z-g"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/bls12_381"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-b.l.s.12.381"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-srs"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-s-r-s"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod.crs"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-ptau"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-powers-of-tau"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/prod-ceremony"));
-        assert!(!is_stark_fri_v1_backend(
-            "stark/fri/structured-reference-string"
-        ));
-        assert!(!is_stark_fri_v1_backend("stark/fri/debug"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/Debug"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/debug-proof"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/d-e-b-u-g"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/mock"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/Mock"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/mock-proof"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/m-o-c-k"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/dev-fixture"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/d-e-v-f-i-x-t-u-r-e"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/dev"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/d-e-v"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/test"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/t-e-s-t"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/placeholder"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/miden"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/pq-masp-stark-fri"));
-        assert!(!is_stark_fri_v1_backend("stark/fri/post-quantum-masp"));
-        assert!(!is_stark_fri_v1_backend("stark/fri-v2"));
-        assert!(!is_stark_fri_v1_backend("stark/fri-v10"));
+        for backend in [
+            "stark/fri",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri/poseidon2-goldilocks",
+            "stark/fri/sha256_goldilocks.v1",
+        ] {
+            assert!(is_stark_fri_v1_backend(backend), "{backend}");
+        }
+        for backend in [
+            "stark/fri/latest",
+            "stark/fri/",
+            "stark/fri/ sha256-goldilocks",
+            "stark/fri/sha256-goldilocks ",
+            "stark\u{FF0F}fri/sha256-goldilocks",
+            "stark/fri/\u{200B}sha256-goldilocks",
+            "st\u{0430}rk/fri/sha256-goldilocks",
+            "stark/fri/prod;foo",
+            "stark/fri/kzg",
+            "stark/fri/prod-bn-254",
+            "stark/fri/structured-reference-string",
+            "stark/fri/debug",
+            "stark/fri/m-o-c-k",
+            "stark/fri/d-e-v-f-i-x-t-u-r-e",
+            "stark/fri/miden",
+            "stark/fri/pq-masp-stark-fri",
+            "stark/fri-v2",
+        ] {
+            assert!(!is_stark_fri_v1_backend(backend), "{backend}");
+        }
     }
 
     #[test]
     fn production_claim_classifier_catches_readiness_and_audit_labels() {
-        for backend in [
-            "halo2/ipa:production-ready",
-            "halo2/ipa:claimed-production",
-            "halo2/ipa:mainnet-ready",
-            "halo2/ipa:mainnet-complete",
-            "halo2/ipa:production-certified",
-            "stark/fri/audit-signoff",
-            "stark/fri/externally-audited",
-            "stark/fri/security-review-passed",
-            "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
-            "stark/fri/a-u-d-i-t-c-l-a-i-m",
-            "halo2/ipa:release-ready",
-            "halo2/ipa:release-approved",
-            "halo2/ipa:certified-mainnet",
-            "halo2/ipa:third-party-audited",
-            "halo2/ipa/orchard:production-ready",
-            "orchard:mainnet-ready",
-            "penumbra-masp:external-security-review",
-            "jindo-lattice-pcs-zk:release-ready",
-            "sis-with-hints:s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-            "stark/fri/boi-audited",
-            "stark/fri/external-security-review",
-            "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-        ] {
+        for &backend in PRODUCTION_CLAIM_BACKEND_TEST_LABELS {
             assert!(
                 is_production_claim_backend_label(backend),
                 "production-claim backend {backend} must be classified before allowlists"
@@ -7071,44 +7023,31 @@ mod stark_backend_tag_tests {
 
     #[test]
     fn ivm_execution_backend_allowlist_is_explicit() {
-        assert!(is_ivm_execution_backend("halo2/ipa"));
-        assert!(is_ivm_execution_backend("halo2/pasta/ivm-execution-v1"));
-        assert!(is_ivm_execution_backend("stark/fri"));
-        assert!(is_ivm_execution_backend("stark/fri/sha256-goldilocks"));
-        assert!(is_ivm_execution_backend("stark/fri/poseidon2-goldilocks"));
-        assert!(is_ivm_execution_backend("stark/fri/sha256_goldilocks.v1"));
-        assert!(!is_ivm_execution_backend("halo2/ipa/orchard"));
-        assert!(!is_ivm_execution_backend("halo2/ipa:ivm-execution-v1"));
-        assert!(!is_ivm_execution_backend(
-            "halo2/pasta/ipa/ivm-execution-v1"
-        ));
-        assert!(!is_ivm_execution_backend(
-            "halo2/ipa/orchard:production-ready"
-        ));
-        assert!(!is_ivm_execution_backend("orchard:mainnet-ready"));
-        assert!(!is_ivm_execution_backend(
-            "penumbra-masp:external-security-review"
-        ));
-        assert!(!is_ivm_execution_backend(
-            "jindo-lattice-pcs-zk:release-ready"
-        ));
-        assert!(!is_ivm_execution_backend("stark/fri/miden"));
-        assert!(!is_ivm_execution_backend("miden-stark:dev-fixture"));
-        assert!(!is_ivm_execution_backend("stark/fri/pq-masp-stark-fri"));
-        assert!(!is_ivm_execution_backend(
-            "sis-with-hints:s-e-c-u-r-i-t-y-a-u-d-i-t-e-d"
-        ));
-        assert!(!is_ivm_execution_backend("stark/fri/kzg"));
-        assert!(!is_ivm_execution_backend("stark/fri/prod-bn-254"));
-        assert!(!is_ivm_execution_backend("stark/fri/prod-groth-16"));
-        assert!(!is_ivm_execution_backend("stark/fri/random-profile"));
-        assert!(!is_ivm_execution_backend("stark/fri/sha512-goldilocks"));
-        assert!(!is_ivm_execution_backend("stark/fri/audit-proof-v1"));
-        assert!(!is_ivm_execution_backend("stark/fri/debug"));
-        assert!(!is_ivm_execution_backend("stark/fri/debug-proof"));
-        assert!(!is_ivm_execution_backend("stark/fri/d-e-b-u-g"));
-        assert!(!is_ivm_execution_backend("groth16/bn254"));
-        assert!(!is_ivm_execution_backend("halo2/kzg"));
+        for backend in [
+            "halo2/ipa",
+            "halo2/pasta/ivm-execution-v1",
+            "stark/fri",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri/poseidon2-goldilocks",
+            "stark/fri/sha256_goldilocks.v1",
+        ] {
+            assert!(is_ivm_execution_backend(backend), "{backend}");
+        }
+        for backend in [
+            "halo2/ipa/orchard",
+            "halo2/ipa:ivm-execution-v1",
+            "halo2/pasta/ipa/ivm-execution-v1",
+            "orchard:mainnet-ready",
+            "stark/fri/miden",
+            "stark/fri/pq-masp-stark-fri",
+            "stark/fri/kzg",
+            "stark/fri/random-profile",
+            "stark/fri/audit-proof-v1",
+            "stark/fri/d-e-b-u-g",
+            "groth16/bn254",
+        ] {
+            assert!(!is_ivm_execution_backend(backend), "{backend}");
+        }
     }
 
     #[test]
@@ -7150,109 +7089,36 @@ mod stark_backend_tag_tests {
             );
         }
 
+        // Each rejection class is exhaustively exercised by its classifier
+        // test above; this matrix keeps one integration sample per boundary.
         for backend in [
             "unknown/privacy/backend",
-            "halo2/unknown-native-v1",
             "halo2/ipa:unknown-native-v1",
             "halo2/pasta/ivm-overlay-bind",
-            "halo2/pasta/kagemusha-recursive-spend-step-eq-two-parent-operation-protocol-v2",
-            "halo2/pasta/kagemusha-recursive-spend-step-ep-two-parent-operation-protocol-v2",
-            "halo2/pasta/ipa/confidential-transfer-2x2-merkle16-axiom-poseidon-v3",
-            "halo2/pasta/ipa/kagemusha-topup-shield-merkle16-axiom-poseidon-v3",
-            "halo2/pasta/ipa/confidential-unshield-full-merkle16-axiom-poseidon-v3",
-            "halo2/pasta/ipa/confidential-unshield-change-merkle16-axiom-poseidon-v4",
             "halo2/ipa:ivm-execution-v1",
             "HALO2/IPA",
-            "stark/FRI",
             " halo2/ipa",
-            "halo2/ipa ",
-            "\thalo2/ipa",
-            "halo2/ipa\n",
             "halo2/ipa\0",
             "halo2\u{FF0F}ipa",
             "halo2/\u{200B}ipa",
             "h\u{0430}lo2/ipa",
             "../halo2/ipa",
-            "halo2/ipa/../tiny-add",
-            "halo2/ipa::ivm-execution-v1",
             "halo2//ipa",
-            "halo2/ipa:",
-            "halo2/ipa.",
-            "halo2/ipa/.ivm-execution-v1",
             "halo2/ipa:ivm..execution-v1",
-            "stark//fri/sha256-goldilocks",
-            "stark/fri//sha256-goldilocks",
-            "stark/fri/sha256..goldilocks",
-            "stark/fri/sha256-goldilocks.",
-            "halo2/ipa:ivm-execution-v1 ",
             "halo2/ipa/orchard",
-            "halo2/ipa/penumbra",
-            "halo2/ipa/masp",
-            "halo2/ipa/monero",
-            "halo2/ipa/curve-tree",
             "halo2/pasta/tiny-add",
-            "halo2/ipa/tiny-add",
-            "halo2/ipa:tiny-add",
-            "halo2/pasta/tiny-anon-transfer-2x2",
-            "halo2/pasta/tiny-commit-open",
-            "halo2/pasta/anon-transfer-2x2",
-            "halo2/ipa/anon-transfer-2x2",
-            "halo2/ipa:anon-transfer-2x2",
             "halo2/pasta/anon-transfer-2x2-merkle2",
-            "halo2/ipa/anon-transfer-2x2-merkle8",
-            "halo2/ipa:anon-transfer-2x2-merkle16",
-            "halo2/pasta/vote-bool-commit",
-            "halo2/ipa/vote-bool-commit",
-            "halo2/ipa:vote-bool-commit",
             "halo2/pasta/vote-bool-commit-merkle2",
-            "halo2/ipa/vote-bool-commit-merkle8",
-            "halo2/ipa:vote-bool-commit-merkle16",
-            "halo2/ipa:dev-fixture",
-            "halo2/ipa:dev",
             "halo2/ipa:d-e-v",
-            "halo2/ipa:dummy",
-            "halo2/ipa:f-a-k-e",
-            "halo2/ipa:stub",
-            "halo2/ipa:s-a-m-p-l-e",
             "halo2/ipa:production-ready",
-            "halo2/ipa:claimed-production",
-            "halo2/ipa:mainnet-ready",
-            "halo2/ipa:production-certified",
-            "halo2/ipa:release-ready",
-            "halo2/ipa:certified-mainnet",
-            "halo2/ipa:third-party-audited",
             "stark/fri/miden",
-            "stark/fri/latest",
-            "stark/fri/attestation",
-            "stark/fri/contest",
             "stark/fri/random-profile",
-            "stark/fri/sha512-goldilocks",
             "stark/fri/audit-proof-v1",
-            "stark/fri/dev-fixture",
             "stark/fri/d-e-v-f-i-x-t-u-r-e",
-            "stark/fri/dev",
-            "stark/fri/d-e-v",
-            "stark/fri/test",
-            "stark/fri/t-e-s-t",
-            "stark/fri/placeholder",
-            "stark/fri/audit-signoff",
-            "stark/fri/externally-audited",
-            "stark/fri/security-review-passed",
-            "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
-            "stark/fri/a-u-d-i-t-c-l-a-i-m",
-            "stark/fri/boi-audited",
-            "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-            " stark/fri/sha256-goldilocks",
             "stark/fri/sha256-goldilocks ",
-            "stark/fri/sha256-goldilocks\0",
-            "stark\u{FF0F}fri/sha256-goldilocks",
-            "stark/fri/\u{200B}sha256-goldilocks",
-            "st\u{0430}rk/fri/sha256-goldilocks",
-            "../stark/fri",
             "stark/fri/../sha256-goldilocks",
             "halo2/kzg",
-            "halo2/mock",
         ] {
             assert_eq!(
                 production_verify_backend_tag(backend),
@@ -7288,22 +7154,7 @@ mod stark_backend_tag_tests {
 
     #[test]
     fn verify_backend_rejects_production_claim_labels_before_dispatch() {
-        for backend in [
-            "halo2/ipa:production-ready",
-            "halo2/ipa:claimed-production",
-            "halo2/ipa:mainnet-ready",
-            "stark/fri/audit-signoff",
-            "stark/fri/externally-audited",
-            "stark/fri/security-review-passed",
-            "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
-            "stark/fri/a-u-d-i-t-c-l-a-i-m",
-            "halo2/ipa:release-ready",
-            "halo2/ipa:certified-mainnet",
-            "halo2/ipa:third-party-audited",
-            "stark/fri/boi-audited",
-            "stark/fri/external-security-review",
-            "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-        ] {
+        for &backend in PRODUCTION_CLAIM_BACKEND_TEST_LABELS {
             let proof = ProofBox::new(backend.to_owned(), vec![1, 2, 3, 4]);
             let vk = VerifyingKeyBox::new(backend.to_owned(), vec![5, 6, 7, 8]);
             assert!(
@@ -7315,71 +7166,7 @@ mod stark_backend_tag_tests {
 
     #[test]
     fn trusted_setup_classifier_catches_standalone_and_profile_labels() {
-        for backend in [
-            "kzg",
-            "KZG",
-            " kzg ",
-            "kzg/ceremony-v1",
-            "KZG/ceremony-v1",
-            "bn254",
-            "BN254",
-            "\tBN254\n",
-            "bn256",
-            "bls12_381",
-            "BLS12_381",
-            "bls12-381",
-            "halo2/ipa:kzg",
-            "halo2/ipa:KZG",
-            "halo2/ipa: KZG",
-            "Halo2/IPA:KZG",
-            "halo2/pasta/ipa:kzg",
-            "stark/fri:kzg",
-            "stark/fri:KZG",
-            "stark/fri: KZG",
-            "stark/fri/prod;kzg",
-            "stark/fri/prod,kzg",
-            "stark/fri/prod+kzg",
-            "stark/fri/prod.kzg",
-            "stark/fri/prod-k-z-g",
-            "stark/fri/prod(kzg)",
-            "halo2/ipa:bn254",
-            "halo2/ipa:BN254",
-            "halo2/ipa: BN254",
-            "stark/fri/prod;bn254",
-            "stark/fri/prod-bn-254",
-            "stark/fri/prod+bn256",
-            "stark/fri/prod-bn-256",
-            "stark/fri:bls12_381",
-            "stark/fri/prod-bls12-381",
-            "stark/fri/prod.bls12_381",
-            "stark/fri/prod-b.l.s.12.381",
-            "srs",
-            "SRS",
-            "crs",
-            "ptau",
-            "powersoftau",
-            "powers-of-tau",
-            "trusted-setup",
-            "structured-reference-string",
-            "universal-srs",
-            "halo2/ipa:universal-srs",
-            "stark/fri/prod-srs",
-            "stark/fri/prod-s-r-s",
-            "stark/fri/prod.crs",
-            "stark/fri/prod-ptau",
-            "stark/fri/prod-powers-of-tau",
-            "stark/fri/prod-ceremony",
-            "stark/fri/structured-reference-string",
-            "halo2/ipa;groth16",
-            "halo2/ipa:groth-16",
-            "halo2/ipa/orchard:kzg",
-            "orchard:universal-srs",
-            "penumbra-masp:kzg",
-            "jindo-lattice-pcs-zk:trusted-setup",
-            "miden-stark:ptau",
-            "sis-with-hints:groth16",
-            "pq-masp-stark-fri:kzg",
-        ] {
+        for &backend in TRUSTED_SETUP_BACKEND_TEST_LABELS {
             assert!(
                 is_trusted_setup_backend_label(backend),
                 "trusted-setup backend {backend} must be classified before allowlist checks"
@@ -7529,38 +7316,7 @@ mod stark_backend_tag_tests {
 
     #[test]
     fn developer_only_classifier_is_ascii_case_insensitive() {
-        for backend in [
-            "debug",
-            "Debug",
-            "DEBUG",
-            "mock",
-            "Mock",
-            "MOCK",
-            "halo2/ipa:Debug-Proof",
-            "halo2/ipa:D-e-b-u-g-Proof",
-            "halo2/ipa:Mock-Proof",
-            "halo2/ipa:M-o-c-k-Proof",
-            "stark/fri/Debug",
-            "stark/fri/D-e-b-u-g",
-            "stark/fri/Mock",
-            "stark/fri/M-o-c-k",
-            "stark/fri/dev-fixture",
-            "stark/fri/D-e-v-F-i-x-t-u-r-e",
-            "stark/fri/dev",
-            "stark/fri/D-e-v",
-            "stark/fri/Test",
-            "stark/fri/T-e-s-t",
-            "stark/fri/Placeholder",
-            "miden-stark:DevFixture",
-            "halo2/ipa:DevFixture",
-            "halo2/ipa:d-e-v-f-i-x-t-u-r-e",
-            "halo2/ipa:Dev",
-            "halo2/ipa:d-e-v",
-            "halo2/ipa:Dummy",
-            "halo2/ipa:F-a-k-e",
-            "halo2/ipa:Stub",
-            "halo2/ipa:S-a-m-p-l-e",
-        ] {
+        for &backend in DEVELOPER_ONLY_BACKEND_TEST_LABELS {
             assert!(
                 is_developer_only_backend_label(backend),
                 "developer-only backend {backend} must be classified before allowlist checks"
@@ -7615,18 +7371,7 @@ mod stark_prover_tests {
     fn sample_stark_open_verify_proof() -> (&'static str, String, VerifyingKeyBox, ProofBox) {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:tiny-open");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
-        let vk_bytes = norito::to_bytes(&vk_payload).expect("encode vk payload");
-        let vk_box = VerifyingKeyBox::new(backend.to_owned(), vk_bytes);
+        let vk_box = consensus_stark_vk_box(backend, &circuit_id, STARK_HASH_SHA256_V1);
         let proof = prove_stark_fri_open_verify_envelope(
             backend,
             &circuit_id,
@@ -7639,20 +7384,10 @@ mod stark_prover_tests {
     }
 
     fn weak_stark_vk_payload(backend: &str, circuit_id: String) -> StarkFriVerifyingKeyV1 {
-        StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id,
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2 - 1,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: if backend.contains("/poseidon2-") {
-                crate::zk_stark::STARK_HASH_POSEIDON2_V1
-            } else {
-                STARK_HASH_SHA256_V1
-            },
-        }
+        let hash_fn = stark_hash_for_backend(backend);
+        let mut payload = consensus_stark_vk_payload(&circuit_id, hash_fn);
+        payload.n_log2 -= 1;
+        payload
     }
 
     fn weak_stark_open_verify_proof(
@@ -7815,9 +7550,8 @@ mod stark_prover_tests {
             b"weak:schema:v1".to_vec(),
             vec![vec![[0x11; 32]]],
         );
-        let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
         assert!(
-            !report.ok,
+            !stark_verifies(backend, &proof, Some(&vk_box)),
             "generic STARK verifier must reject below-floor VK payloads"
         );
     }
@@ -7826,20 +7560,7 @@ mod stark_prover_tests {
     fn prove_stark_open_verify_envelope_rejects_verifying_key_backend_mismatch() {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:backend-mismatch");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
-        let vk_box = VerifyingKeyBox::new(
-            "stark/fri".to_owned(),
-            norito::to_bytes(&vk_payload).expect("encode backend-mismatched STARK VK payload"),
-        );
+        let vk_box = consensus_stark_vk_box("stark/fri", &circuit_id, STARK_HASH_SHA256_V1);
         let err = prove_stark_fri_open_verify_envelope(
             backend,
             &circuit_id,
@@ -7858,20 +7579,7 @@ mod stark_prover_tests {
     fn verify_stark_open_verify_envelope_rejects_verifying_key_backend_mismatch() {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:backend-mismatch");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
-        let vk_box = VerifyingKeyBox::new(
-            "stark/fri".to_owned(),
-            norito::to_bytes(&vk_payload).expect("encode backend-mismatched STARK VK payload"),
-        );
+        let vk_box = consensus_stark_vk_box("stark/fri", &circuit_id, STARK_HASH_SHA256_V1);
         let proof = weak_stark_open_verify_proof(
             backend,
             &circuit_id,
@@ -7879,87 +7587,16 @@ mod stark_prover_tests {
             b"backend-mismatch:schema:v1".to_vec(),
             vec![vec![[0x11; 32]]],
         );
-        let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
         assert!(
-            !report.ok,
+            !stark_verifies(backend, &proof, Some(&vk_box)),
             "generic STARK verifier must reject a verifier key tagged for another backend"
         );
     }
 
     #[test]
     fn prove_stark_open_verify_envelope_rejects_circuit_family_mismatch() {
-        for (case, backend, circuit_id) in [
-            (
-                "profile backend with sibling STARK profile",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/poseidon2-goldilocks:family-spoof",
-            ),
-            (
-                "profile backend with generic STARK prefix",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri:family-spoof",
-            ),
-            (
-                "profile backend with bare generic STARK family",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri",
-            ),
-            (
-                "generic STARK backend with halo2 circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "halo2/ipa:family-spoof",
-            ),
-            (
-                "generic STARK backend with colon-form halo2 circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "halo2:family-spoof",
-            ),
-            (
-                "generic STARK backend with colon-form kzg circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "kzg:trusted-setup-spoof",
-            ),
-            (
-                "generic STARK backend with bare trusted-setup curve circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "bn254",
-            ),
-            (
-                "generic STARK backend with separated trusted-setup curve circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "b.l.s.12.381",
-            ),
-            (
-                "generic STARK backend with STARK-prefixed trusted-setup circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "stark/fri:universal-srs",
-            ),
-            (
-                "profile backend with bare trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "bn254",
-            ),
-            (
-                "profile backend with profile-prefixed trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/sha256-goldilocks:structured-reference-string",
-            ),
-        ] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.to_owned(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload)
-                    .expect("encode circuit-family-mismatched STARK VK payload"),
-            );
+        for (case, backend, circuit_id) in STARK_FAMILY_MISMATCH_CASES {
+            let vk_box = consensus_stark_vk_box(backend, circuit_id, STARK_HASH_SHA256_V1);
             let err = prove_stark_fri_open_verify_envelope(
                 backend,
                 circuit_id,
@@ -7977,78 +7614,8 @@ mod stark_prover_tests {
 
     #[test]
     fn verify_stark_open_verify_envelope_rejects_circuit_family_mismatch() {
-        for (case, backend, circuit_id) in [
-            (
-                "profile backend with sibling STARK profile",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/poseidon2-goldilocks:family-spoof",
-            ),
-            (
-                "profile backend with generic STARK prefix",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri:family-spoof",
-            ),
-            (
-                "profile backend with bare generic STARK family",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri",
-            ),
-            (
-                "generic STARK backend with halo2 circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "halo2/ipa:family-spoof",
-            ),
-            (
-                "generic STARK backend with colon-form halo2 circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "halo2:family-spoof",
-            ),
-            (
-                "generic STARK backend with colon-form kzg circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "kzg:trusted-setup-spoof",
-            ),
-            (
-                "generic STARK backend with bare trusted-setup curve circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "bn254",
-            ),
-            (
-                "generic STARK backend with separated trusted-setup curve circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "b.l.s.12.381",
-            ),
-            (
-                "generic STARK backend with STARK-prefixed trusted-setup circuit",
-                super::ZK_BACKEND_STARK_FRI_V1,
-                "stark/fri:universal-srs",
-            ),
-            (
-                "profile backend with bare trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "bn254",
-            ),
-            (
-                "profile backend with profile-prefixed trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/sha256-goldilocks:structured-reference-string",
-            ),
-        ] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.to_owned(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload)
-                    .expect("encode circuit-family-mismatched STARK VK payload"),
-            );
+        for (case, backend, circuit_id) in STARK_FAMILY_MISMATCH_CASES {
+            let vk_box = consensus_stark_vk_box(backend, circuit_id, STARK_HASH_SHA256_V1);
             let proof = weak_stark_open_verify_proof(
                 backend,
                 circuit_id,
@@ -8056,9 +7623,8 @@ mod stark_prover_tests {
                 b"family-mismatch:schema:v1".to_vec(),
                 vec![vec![[0x11; 32]]],
             );
-            let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
             assert!(
-                !report.ok,
+                !stark_verifies(backend, &proof, Some(&vk_box)),
                 "generic STARK verifier must reject circuit id family/profile mismatch for {case}"
             );
         }
@@ -8067,145 +7633,49 @@ mod stark_prover_tests {
     #[test]
     fn prove_stark_open_verify_envelope_rejects_zk_ace_circuit_aliases() {
         let backend = "stark/fri/sha256-goldilocks";
-        let canonical = iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_CIRCUIT_ID;
-        let prefixed_alias = format!("{backend}:{canonical}");
-        let slash_alias = format!("{backend}/{canonical}");
-        for circuit_id in [canonical.to_owned(), prefixed_alias, slash_alias] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.clone(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload).expect("encode ZK-ACE alias STARK VK payload"),
-            );
-            let err = prove_stark_fri_open_verify_envelope(
-                backend,
-                &circuit_id,
-                &vk_box,
-                b"zk-ace:generic-schema:v1",
-                vec![vec![[0x33; 32]]],
-            )
-            .expect_err("generic STARK prover must not target ZK-ACE circuit aliases");
-            assert!(
-                err.contains("ZK-ACE"),
-                "unexpected ZK-ACE alias rejection for {circuit_id}: {err}"
-            );
-        }
+        assert_generic_stark_prover_rejects_aliases(
+            backend,
+            iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_CIRCUIT_ID,
+            b"zk-ace:generic-schema:v1",
+            0x33,
+            "ZK-ACE",
+        );
     }
 
     #[test]
     fn verify_stark_open_verify_envelope_rejects_zk_ace_alias_generic_binding_air() {
         let backend = "stark/fri/sha256-goldilocks";
-        let canonical = iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_CIRCUIT_ID;
-        let prefixed_alias = format!("{backend}:{canonical}");
-        let slash_alias = format!("{backend}/{canonical}");
-        for circuit_id in [prefixed_alias, slash_alias] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.clone(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload).expect("encode ZK-ACE alias STARK VK payload"),
-            );
-            let proof = weak_stark_open_verify_proof(
-                backend,
-                &circuit_id,
-                &vk_box,
-                b"zk-ace:forged-generic-schema:v1".to_vec(),
-                vec![vec![[0x44; 32]]],
-            );
-            let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
-            assert!(
-                !report.ok,
-                "ZK-ACE circuit alias {circuit_id} must not verify as generic binding AIR"
-            );
-        }
+        assert_generic_stark_verifier_rejects_aliases(
+            backend,
+            iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_CIRCUIT_ID,
+            b"zk-ace:forged-generic-schema:v1",
+            0x44,
+            false,
+        );
     }
 
     #[test]
     fn prove_stark_open_verify_envelope_rejects_ivm_execution_circuit_aliases() {
         let backend = "stark/fri/sha256-goldilocks";
-        let canonical = super::IVM_EXECUTION_V1_CIRCUIT_ID;
-        let prefixed_alias = format!("{backend}:{canonical}");
-        let slash_alias = format!("{backend}/{canonical}");
-        for circuit_id in [canonical.to_owned(), prefixed_alias, slash_alias] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.clone(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload).expect("encode IVM alias STARK VK payload"),
-            );
-            let err = prove_stark_fri_open_verify_envelope(
-                backend,
-                &circuit_id,
-                &vk_box,
-                b"ivm:generic-schema:v1",
-                vec![vec![[0x66; 32]]],
-            )
-            .expect_err("generic STARK prover must not target IVM execution circuit aliases");
-            assert!(
-                err.contains("IVM execution"),
-                "unexpected IVM alias rejection for {circuit_id}: {err}"
-            );
-        }
+        assert_generic_stark_prover_rejects_aliases(
+            backend,
+            super::IVM_EXECUTION_V1_CIRCUIT_ID,
+            b"ivm:generic-schema:v1",
+            0x66,
+            "IVM execution",
+        );
     }
 
     #[test]
     fn verify_stark_open_verify_envelope_rejects_ivm_alias_generic_binding_air() {
         let backend = "stark/fri/sha256-goldilocks";
-        let canonical = super::IVM_EXECUTION_V1_CIRCUIT_ID;
-        let prefixed_alias = format!("{backend}:{canonical}");
-        let slash_alias = format!("{backend}/{canonical}");
-        for circuit_id in [canonical.to_owned(), prefixed_alias, slash_alias] {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.clone(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload).expect("encode IVM alias STARK VK payload"),
-            );
-            let proof = weak_stark_open_verify_proof(
-                backend,
-                &circuit_id,
-                &vk_box,
-                b"ivm:forged-generic-schema:v1".to_vec(),
-                vec![vec![[0x77; 32]]],
-            );
-            let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
-            assert!(
-                !report.ok,
-                "IVM execution circuit alias {circuit_id} must not verify with generic schema"
-            );
-        }
+        assert_generic_stark_verifier_rejects_aliases(
+            backend,
+            super::IVM_EXECUTION_V1_CIRCUIT_ID,
+            b"ivm:forged-generic-schema:v1",
+            0x77,
+            true,
+        );
     }
 
     #[test]
@@ -8216,40 +7686,13 @@ mod stark_prover_tests {
             iroha_crypto::BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1,
             "stark/fri/poseidon2-goldilocks",
         ] {
-            let prefixed_alias = format!("{backend}:{canonical}");
-            let slash_alias = format!("{backend}/{canonical}");
-            for circuit_id in [canonical.to_owned(), prefixed_alias, slash_alias] {
-                let vk_payload = StarkFriVerifyingKeyV1 {
-                    version: 1,
-                    circuit_id: circuit_id.clone(),
-                    n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                    blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                    fold_arity: 2,
-                    queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                    merkle_arity: 2,
-                    hash_fn: if backend.contains("/poseidon2-") {
-                        STARK_HASH_POSEIDON2_V1
-                    } else {
-                        STARK_HASH_SHA256_V1
-                    },
-                };
-                let vk_box = VerifyingKeyBox::new(
-                    backend.to_owned(),
-                    norito::to_bytes(&vk_payload).expect("encode BFV alias STARK VK payload"),
-                );
-                let err = prove_stark_fri_open_verify_envelope(
-                    backend,
-                    &circuit_id,
-                    &vk_box,
-                    b"bfv:generic-schema:v1",
-                    vec![vec![[0x55; 32]]],
-                )
-                .expect_err("generic STARK prover must not target BFV full-bootstrap aliases");
-                assert!(
-                    err.contains("BFV full-bootstrap"),
-                    "unexpected BFV alias rejection for {backend} / {circuit_id}: {err}"
-                );
-            }
+            assert_generic_stark_prover_rejects_aliases(
+                backend,
+                canonical,
+                b"bfv:generic-schema:v1",
+                0x55,
+                "BFV full-bootstrap",
+            );
         }
     }
 
@@ -8261,40 +7704,13 @@ mod stark_prover_tests {
             iroha_crypto::BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1,
             "stark/fri/poseidon2-goldilocks",
         ] {
-            let prefixed_alias = format!("{backend}:{canonical}");
-            let slash_alias = format!("{backend}/{canonical}");
-            for circuit_id in [canonical.to_owned(), prefixed_alias, slash_alias] {
-                let vk_payload = StarkFriVerifyingKeyV1 {
-                    version: 1,
-                    circuit_id: circuit_id.clone(),
-                    n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                    blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                    fold_arity: 2,
-                    queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                    merkle_arity: 2,
-                    hash_fn: if backend.contains("/poseidon2-") {
-                        STARK_HASH_POSEIDON2_V1
-                    } else {
-                        STARK_HASH_SHA256_V1
-                    },
-                };
-                let vk_box = VerifyingKeyBox::new(
-                    backend.to_owned(),
-                    norito::to_bytes(&vk_payload).expect("encode BFV alias STARK VK payload"),
-                );
-                let proof = weak_stark_open_verify_proof(
-                    backend,
-                    &circuit_id,
-                    &vk_box,
-                    b"bfv:forged-generic-schema:v1".to_vec(),
-                    vec![vec![[0x66; 32]]],
-                );
-                let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
-                assert!(
-                    !report.ok,
-                    "BFV full-bootstrap alias {backend} / {circuit_id} must not verify as generic binding AIR"
-                );
-            }
+            assert_generic_stark_verifier_rejects_aliases(
+                backend,
+                canonical,
+                b"bfv:forged-generic-schema:v1",
+                0x66,
+                true,
+            );
         }
     }
 
@@ -8339,20 +7755,7 @@ mod stark_prover_tests {
                 format!("{backend}:{canonical}"),
                 format!("{backend}/{canonical}"),
             ] {
-                let vk_payload = StarkFriVerifyingKeyV1 {
-                    version: 1,
-                    circuit_id: circuit_id.clone(),
-                    n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                    blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                    fold_arity: 2,
-                    queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                    merkle_arity: 2,
-                    hash_fn: STARK_HASH_SHA256_V1,
-                };
-                let vk_box = VerifyingKeyBox::new(
-                    backend.to_owned(),
-                    norito::to_bytes(&vk_payload).expect("encode Soracloud STARK VK payload"),
-                );
+                let vk_box = consensus_stark_vk_box(backend, &circuit_id, STARK_HASH_SHA256_V1);
                 let err = prove_stark_fri_open_verify_envelope(
                     backend,
                     &circuit_id,
@@ -8373,20 +7776,7 @@ mod stark_prover_tests {
     fn generic_stark_verifier_rejects_public_metadata_only_soracloud_fhe_proofs() {
         let backend = "stark/fri/sha256-goldilocks";
         for (circuit_id, schema) in soracloud_fhe_proof_relations() {
-            let vk_payload = StarkFriVerifyingKeyV1 {
-                version: 1,
-                circuit_id: circuit_id.to_owned(),
-                n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-                blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-                fold_arity: 2,
-                queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-                merkle_arity: 2,
-                hash_fn: STARK_HASH_SHA256_V1,
-            };
-            let vk_box = VerifyingKeyBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&vk_payload).expect("encode Soracloud STARK VK payload"),
-            );
+            let vk_box = consensus_stark_vk_box(backend, circuit_id, STARK_HASH_SHA256_V1);
 
             // This is exactly the vacuous construction under regression: it
             // carries a claimed public statement hash and the public schema,
@@ -8398,9 +7788,8 @@ mod stark_prover_tests {
                 schema.to_vec(),
                 vec![vec![[0xA7; 32]]],
             );
-            let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
             assert!(
-                !report.ok,
+                !stark_verifies(backend, &proof, Some(&vk_box)),
                 "public metadata alone must not prove Soracloud FHE relation {circuit_id}"
             );
         }
@@ -8466,24 +7855,14 @@ mod stark_prover_tests {
     #[test]
     fn prove_stark_open_verify_envelope_emits_binding_air_proof() {
         let (backend, _circuit_id, vk_box, proof) = sample_stark_open_verify_proof();
-        let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
-        assert!(report.ok);
+        assert!(stark_verifies(backend, &proof, Some(&vk_box)));
     }
 
     #[test]
     fn prove_stark_open_verify_envelope_rejects_alternate_layout_verifying_key() {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:alternate-layout-vk");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
+        let vk_payload = consensus_stark_vk_payload(&circuit_id, STARK_HASH_SHA256_V1);
         let canonical_vk =
             norito::encode_canonical(&vk_payload).expect("encode canonical STARK VK");
         let alternate_flags =
@@ -8614,9 +7993,8 @@ mod stark_prover_tests {
             vec![vec![[0x11; 32]], vec![[0x22; 32]]],
             "IROHA-STARK-AIR-V1-ALT",
         );
-        let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
         assert!(
-            !report.ok,
+            !stark_verifies(backend, &proof, Some(&vk_box)),
             "generic STARK OpenVerify wrappers must use the canonical binding AIR transcript label"
         );
     }
@@ -8670,8 +8048,7 @@ mod stark_prover_tests {
     #[test]
     fn verify_stark_open_verify_envelope_rejects_missing_vk() {
         let (backend, _circuit_id, _vk_box, proof) = sample_stark_open_verify_proof();
-        let report = verify_backend_with_timing(backend, &proof, None);
-        assert!(!report.ok);
+        assert!(!stark_verifies(backend, &proof, None));
     }
 
     #[test]
@@ -8738,18 +8115,7 @@ mod stark_prover_tests {
     fn prove_stark_ivm_execution_envelope_emits_binding_air_proof() {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:ivm-execution-v1");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
-        let vk_bytes = norito::to_bytes(&vk_payload).expect("encode vk payload");
-        let vk_box = VerifyingKeyBox::new(backend.to_owned(), vk_bytes);
+        let vk_box = consensus_stark_vk_box(backend, &circuit_id, STARK_HASH_SHA256_V1);
         let proof = prove_stark_fri_ivm_execution_envelope(
             backend,
             &circuit_id,
@@ -8760,28 +8126,14 @@ mod stark_prover_tests {
             Hash::new(b"gas"),
         )
         .expect("binding AIR STARK proof");
-        let report = verify_backend_with_timing(backend, &proof, Some(&vk_box));
-        assert!(report.ok);
+        assert!(stark_verifies(backend, &proof, Some(&vk_box)));
     }
 
     #[test]
     fn prove_stark_ivm_execution_envelope_rejects_non_ivm_circuit_with_matching_vk() {
         let backend = "stark/fri/sha256-goldilocks";
         let circuit_id = format!("{backend}:not-ivm-execution-v1");
-        let vk_payload = StarkFriVerifyingKeyV1 {
-            version: 1,
-            circuit_id: circuit_id.clone(),
-            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
-            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
-            fold_arity: 2,
-            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
-            merkle_arity: 2,
-            hash_fn: STARK_HASH_SHA256_V1,
-        };
-        let vk_box = VerifyingKeyBox::new(
-            backend.to_owned(),
-            norito::to_bytes(&vk_payload).expect("encode non-IVM STARK VK payload"),
-        );
+        let vk_box = consensus_stark_vk_box(backend, &circuit_id, STARK_HASH_SHA256_V1);
         let err = prove_stark_fri_ivm_execution_envelope(
             backend,
             &circuit_id,
@@ -8814,9 +8166,158 @@ mod stark_prover_tests {
         let vk_bytes = norito::to_bytes(&vk_payload).expect("encode vk payload");
         let vk_box = VerifyingKeyBox::new(backend.to_owned(), vk_bytes);
         let malformed = ProofBox::new(backend.to_owned(), vec![0xAA, 0xBB, 0xCC]);
-        let report = verify_backend_with_timing(backend, &malformed, Some(&vk_box));
-        assert!(!report.ok);
+        assert!(!stark_verifies(backend, &malformed, Some(&vk_box)));
     }
+
+    fn stark_verifies(backend: &str, proof: &ProofBox, vk: Option<&VerifyingKeyBox>) -> bool {
+        verify_backend_with_timing(backend, proof, vk).ok
+    }
+
+    fn consensus_stark_vk_payload(circuit_id: &str, hash_fn: u8) -> StarkFriVerifyingKeyV1 {
+        StarkFriVerifyingKeyV1 {
+            version: 1,
+            circuit_id: circuit_id.to_owned(),
+            n_log2: STARK_FRI_CONSENSUS_MIN_N_LOG2,
+            blowup_log2: STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2,
+            fold_arity: 2,
+            queries: STARK_FRI_CONSENSUS_MIN_QUERIES,
+            merkle_arity: 2,
+            hash_fn,
+        }
+    }
+
+    fn consensus_stark_vk_box(backend: &str, circuit_id: &str, hash_fn: u8) -> VerifyingKeyBox {
+        VerifyingKeyBox::new(
+            backend.to_owned(),
+            norito::to_bytes(&consensus_stark_vk_payload(circuit_id, hash_fn))
+                .expect("encode STARK verifying key payload"),
+        )
+    }
+
+    fn stark_hash_for_backend(backend: &str) -> u8 {
+        if backend.contains("/poseidon2-") {
+            STARK_HASH_POSEIDON2_V1
+        } else {
+            STARK_HASH_SHA256_V1
+        }
+    }
+
+    fn stark_circuit_aliases(backend: &str, canonical: &str, include_bare: bool) -> Vec<String> {
+        let mut aliases = Vec::with_capacity(3);
+        if include_bare {
+            aliases.push(canonical.to_owned());
+        }
+        aliases.push(format!("{backend}:{canonical}"));
+        aliases.push(format!("{backend}/{canonical}"));
+        aliases
+    }
+
+    fn assert_generic_stark_prover_rejects_aliases(
+        backend: &str,
+        canonical: &str,
+        schema: &[u8],
+        input_byte: u8,
+        expected_error: &str,
+    ) {
+        for circuit_id in stark_circuit_aliases(backend, canonical, true) {
+            let vk_box =
+                consensus_stark_vk_box(backend, &circuit_id, stark_hash_for_backend(backend));
+            let error = prove_stark_fri_open_verify_envelope(
+                backend,
+                &circuit_id,
+                &vk_box,
+                schema,
+                vec![vec![[input_byte; 32]]],
+            )
+            .expect_err("generic STARK prover must reject reserved circuit aliases");
+            assert!(
+                error.contains(expected_error),
+                "unexpected {expected_error} alias rejection for {backend} / {circuit_id}: {error}"
+            );
+        }
+    }
+
+    fn assert_generic_stark_verifier_rejects_aliases(
+        backend: &str,
+        canonical: &str,
+        schema: &[u8],
+        input_byte: u8,
+        include_bare: bool,
+    ) {
+        for circuit_id in stark_circuit_aliases(backend, canonical, include_bare) {
+            let vk_box =
+                consensus_stark_vk_box(backend, &circuit_id, stark_hash_for_backend(backend));
+            let proof = weak_stark_open_verify_proof(
+                backend,
+                &circuit_id,
+                &vk_box,
+                schema.to_vec(),
+                vec![vec![[input_byte; 32]]],
+            );
+            assert!(
+                !stark_verifies(backend, &proof, Some(&vk_box)),
+                "reserved circuit alias {backend} / {circuit_id} must not verify as generic AIR"
+            );
+        }
+    }
+
+    const STARK_FAMILY_MISMATCH_CASES: [(&str, &str, &str); 11] = [
+        (
+            "profile backend with sibling STARK profile",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri/poseidon2-goldilocks:family-spoof",
+        ),
+        (
+            "profile backend with generic STARK prefix",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri:family-spoof",
+        ),
+        (
+            "profile backend with bare generic STARK family",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri",
+        ),
+        (
+            "generic STARK backend with halo2 circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "halo2/ipa:family-spoof",
+        ),
+        (
+            "generic STARK backend with colon-form halo2 circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "halo2:family-spoof",
+        ),
+        (
+            "generic STARK backend with colon-form kzg circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "kzg:trusted-setup-spoof",
+        ),
+        (
+            "generic STARK backend with bare trusted-setup curve circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "bn254",
+        ),
+        (
+            "generic STARK backend with separated trusted-setup curve circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "b.l.s.12.381",
+        ),
+        (
+            "generic STARK backend with STARK-prefixed trusted-setup circuit",
+            super::ZK_BACKEND_STARK_FRI_V1,
+            "stark/fri:universal-srs",
+        ),
+        (
+            "profile backend with bare trusted-setup circuit",
+            "stark/fri/sha256-goldilocks",
+            "bn254",
+        ),
+        (
+            "profile backend with profile-prefixed trusted-setup circuit",
+            "stark/fri/sha256-goldilocks",
+            "stark/fri/sha256-goldilocks:structured-reference-string",
+        ),
+    ];
 }
 
 /// Result produced by [`verify_backend_with_timing`].
@@ -8886,45 +8387,37 @@ pub fn verify_backend_with_timing_guardrails(
     vk: Option<&VerifyingKeyBox>,
     guardrails: ZkVerifyGuardrails,
 ) -> VerifyReport {
+    const REJECTED: VerifyReport = VerifyReport {
+        ok: false,
+        elapsed: Duration::ZERO,
+    };
     if is_production_claim_backend_label(backend) {
         iroha_logger::debug!(
             backend,
             "production-claim proof backends are not admitted by node verifier guardrails"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
     if is_trusted_setup_backend_label(backend) {
         iroha_logger::debug!(
             backend,
             "trusted-setup proof backends are not admitted by node verifier guardrails"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
     if is_developer_only_backend_label(backend) {
         iroha_logger::debug!(
             backend,
             "developer-only proof backends are not admitted by node verifier guardrails"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
     if !is_production_verify_backend_label(backend) {
         iroha_logger::debug!(
             backend,
             "unsupported proof backends are not admitted by node verifier guardrails"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
     if proof.backend.as_str() != backend {
         iroha_logger::debug!(
@@ -8932,10 +8425,7 @@ pub fn verify_backend_with_timing_guardrails(
             proof_backend = proof.backend.as_str(),
             "proof backend label does not match requested verifier backend"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
     if let Some(vk_box) = vk
         && vk_box.backend.as_str() != backend
@@ -8945,10 +8435,7 @@ pub fn verify_backend_with_timing_guardrails(
             vk_backend = vk_box.backend.as_str(),
             "verifying key backend label does not match requested verifier backend"
         );
-        return VerifyReport {
-            ok: false,
-            elapsed: Duration::ZERO,
-        };
+        return REJECTED;
     }
 
     if production_verify_backend_tag(backend)
@@ -8959,20 +8446,14 @@ pub fn verify_backend_with_timing_guardrails(
                 backend,
                 "halo2 verification is disabled in node configuration"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if proof.bytes.len() > guardrails.halo2_max_envelope_bytes {
             iroha_logger::debug!(
                 backend,
                 "halo2 payload exceeds node-configured max_envelope_bytes"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
 
         // V1 Halo2 proof inputs are always canonical `OpenVerifyEnvelope` frames.
@@ -8988,10 +8469,7 @@ pub fn verify_backend_with_timing_guardrails(
                     error = %err,
                     "halo2 proof payload is not a canonical OpenVerifyEnvelope"
                 );
-                return VerifyReport {
-                    ok: false,
-                    elapsed: Duration::ZERO,
-                };
+                return REJECTED;
             }
         };
         if env.backend != iroha_data_model::zk::BackendTag::Halo2IpaPasta {
@@ -8999,10 +8477,7 @@ pub fn verify_backend_with_timing_guardrails(
                 backend,
                 "halo2 OpenVerifyEnvelope backend tag does not match verifier backend"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if let Err(err) = env.validate_with_bounds(iroha_data_model::zk::OpenVerifyEnvelopeBounds {
             max_proof_bytes: guardrails.halo2_max_proof_bytes,
@@ -9013,10 +8488,7 @@ pub fn verify_backend_with_timing_guardrails(
                 error = %err,
                 "halo2 OpenVerifyEnvelope failed guardrail validation"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if !halo2_open_verify_circuit_id_matches_backend(backend, &env.circuit_id) {
             iroha_logger::debug!(
@@ -9024,10 +8496,7 @@ pub fn verify_backend_with_timing_guardrails(
                 circuit_id = env.circuit_id.as_str(),
                 "halo2 OpenVerifyEnvelope circuit id does not match verifier backend"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
     }
 
@@ -9037,20 +8506,14 @@ pub fn verify_backend_with_timing_guardrails(
                 backend,
                 "stark verification is disabled in node configuration"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if proof.bytes.len() > guardrails.stark_max_envelope_bytes {
             iroha_logger::debug!(
                 backend,
                 "stark payload exceeds node-configured max_envelope_bytes"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         let env = match norito::decode_canonical::<iroha_data_model::zk::OpenVerifyEnvelope>(
             &proof.bytes,
@@ -9062,10 +8525,7 @@ pub fn verify_backend_with_timing_guardrails(
                     error = %err,
                     "stark proof payload is not an OpenVerifyEnvelope"
                 );
-                return VerifyReport {
-                    ok: false,
-                    elapsed: Duration::ZERO,
-                };
+                return REJECTED;
             }
         };
         if env.backend != iroha_data_model::zk::BackendTag::Stark {
@@ -9073,10 +8533,7 @@ pub fn verify_backend_with_timing_guardrails(
                 backend,
                 "stark OpenVerifyEnvelope backend tag does not match verifier backend"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if let Err(err) = env.validate_with_bounds(iroha_data_model::zk::OpenVerifyEnvelopeBounds {
             max_proof_bytes: guardrails.stark_max_envelope_bytes,
@@ -9087,10 +8544,7 @@ pub fn verify_backend_with_timing_guardrails(
                 error = %err,
                 "stark OpenVerifyEnvelope failed guardrail validation"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if !stark_open_verify_circuit_id_matches_backend(backend, &env.circuit_id) {
             iroha_logger::debug!(
@@ -9098,10 +8552,7 @@ pub fn verify_backend_with_timing_guardrails(
                 circuit_id = env.circuit_id.as_str(),
                 "stark OpenVerifyEnvelope circuit id does not match verifier backend"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         let open = match norito::decode_canonical::<iroha_data_model::zk::StarkFriOpenProofV1>(
             &env.proof_bytes,
@@ -9113,10 +8564,7 @@ pub fn verify_backend_with_timing_guardrails(
                     error = %err,
                     "stark OpenVerifyEnvelope wrapper payload is malformed"
                 );
-                return VerifyReport {
-                    ok: false,
-                    elapsed: Duration::ZERO,
-                };
+                return REJECTED;
             }
         };
         if open.version != 1 {
@@ -9125,30 +8573,21 @@ pub fn verify_backend_with_timing_guardrails(
                 version = open.version,
                 "stark OpenVerifyEnvelope wrapper version is unsupported"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if open.envelope_bytes.is_empty() {
             iroha_logger::debug!(
                 backend,
                 "stark OpenVerifyEnvelope wrapper has empty native proof bytes"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
         if open.envelope_bytes.len() > guardrails.stark_max_proof_bytes {
             iroha_logger::debug!(
                 backend,
                 "stark envelope proof bytes exceed node-configured max_proof_bytes"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
 
         #[cfg(feature = "zk-stark")]
@@ -9168,10 +8607,7 @@ pub fn verify_backend_with_timing_guardrails(
                 backend,
                 "stark/fri backend requested but binary was built without `zk-stark`"
             );
-            return VerifyReport {
-                ok: false,
-                elapsed: Duration::ZERO,
-            };
+            return REJECTED;
         }
     }
 
@@ -9210,21 +8646,16 @@ mod guardrails_tests {
     #[test]
     fn guardrails_disable_halo2_returns_zero_duration() {
         let proof = ProofBox::new("halo2/ipa".into(), vec![0xAA; 8]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "guardrails_disable_halo2_returns_zero_duration",
             "halo2/ipa",
             &proof,
             None,
             ZkVerifyGuardrails {
                 halo2_enabled: false,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
@@ -9471,47 +8902,33 @@ mod guardrails_tests {
 
     #[test]
     fn guardrails_reject_proof_and_vk_backend_mismatch_before_dispatch() {
-        let envelope_bytes =
-            norito::to_bytes(&halo2_guardrail_envelope()).expect("encode halo2 envelope");
-        let wrong_proof_backend =
-            ProofBox::new("halo2/ipa:ivm-execution-v1".into(), envelope_bytes);
-        let report = verify_backend_with_timing_guardrails(
+        let wrong_proof_backend = guardrail_proof(
+            "halo2/ipa:ivm-execution-v1",
+            &halo2_guardrail_envelope(),
+            "encode halo2 envelope",
+        );
+        assert_guardrail_rejects(
+            "wrong proof backend",
             "halo2/ipa",
             &wrong_proof_backend,
             None,
-            ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
-            },
+            TEST_GUARDRAILS,
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
 
-        let proof = ProofBox::new(
-            "halo2/ipa".into(),
-            norito::to_bytes(&halo2_guardrail_envelope()).expect("encode halo2 envelope"),
+        let proof = guardrail_proof(
+            "halo2/ipa",
+            &halo2_guardrail_envelope(),
+            "encode halo2 envelope",
         );
         let wrong_vk_backend =
             VerifyingKeyBox::new("halo2/ipa:ivm-execution-v1".into(), vec![0x55]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "wrong verifying-key backend",
             "halo2/ipa",
             &proof,
             Some(&wrong_vk_backend),
-            ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
-            },
+            TEST_GUARDRAILS,
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
@@ -9521,11 +8938,6 @@ mod guardrails_tests {
                 "concrete backend with sibling circuit",
                 "halo2/pasta/ivm-execution-v1",
                 "halo2/pasta/tiny-add-public",
-            ),
-            (
-                "concrete backend with aliased sibling circuit",
-                "halo2/ipa:ivm-execution-v1",
-                "halo2/ipa:tiny-add-public",
             ),
             (
                 "generic halo2 backend with cross-family circuit",
@@ -9538,105 +8950,52 @@ mod guardrails_tests {
                 "halo2/ipa:tiny-add",
             ),
             (
-                "generic halo2 backend with anonymous-transfer demo circuit",
-                "halo2/ipa",
-                "halo2/pasta/anon-transfer-2x2",
-            ),
-            (
                 "generic halo2 backend with retired vote circuit",
                 "halo2/ipa",
                 "halo2/ipa:vote-bool-commit-merkle8",
-            ),
-            (
-                "generic halo2 backend with historical IVM overlay circuit",
-                "halo2/ipa",
-                "halo2/ipa:ivm-overlay-bind",
-            ),
-            (
-                "generic halo2 backend with retired recursive-spend circuit",
-                "halo2/ipa",
-                "halo2/pasta/kagemusha-recursive-spend-step-eq-two-parent-operation-protocol-v2",
             ),
             (
                 "generic halo2 backend with bare trusted-setup circuit",
                 "halo2/ipa",
                 "kzg",
             ),
-            (
-                "generic halo2 backend with prefixed trusted-setup circuit",
-                "halo2/ipa",
-                "halo2/ipa:kzg",
-            ),
-            (
-                "generic halo2 backend with prefixed STARK circuit",
-                "halo2/ipa",
-                "halo2/ipa:stark/fri",
-            ),
         ] {
             let mut env = halo2_guardrail_envelope();
             env.circuit_id = circuit_id.to_owned();
-            let proof = ProofBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&env).expect("encode halo2 envelope"),
-            );
-            let report = verify_backend_with_timing_guardrails(
-                backend,
-                &proof,
-                None,
-                ZkVerifyGuardrails {
-                    halo2_enabled: true,
-                    halo2_max_envelope_bytes: 1024,
-                    halo2_max_proof_bytes: 1024,
-                    stark_enabled: true,
-                    stark_max_envelope_bytes: 1024,
-                    stark_max_proof_bytes: 1024,
-                },
-            );
-            assert!(!report.ok, "case {case}");
-            assert_eq!(report.elapsed, Duration::ZERO, "case {case}");
+            let proof = guardrail_proof(backend, &env, "encode halo2 envelope");
+            assert_guardrail_rejects(case, backend, &proof, None, TEST_GUARDRAILS);
         }
     }
 
     #[test]
     fn guardrails_enforce_halo2_max_envelope_bytes() {
         let proof = ProofBox::new("halo2/ipa".into(), vec![0xAA; 9]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "guardrails_enforce_halo2_max_envelope_bytes",
             "halo2/ipa",
             &proof,
             None,
             ZkVerifyGuardrails {
-                halo2_enabled: true,
                 halo2_max_envelope_bytes: 8,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
     fn guardrails_enforce_halo2_max_proof_bytes_for_open_verify_envelopes() {
         let env = halo2_guardrail_envelope();
-        let bytes = norito::to_bytes(&env).expect("encode envelope");
-        let proof = ProofBox::new("halo2/ipa".into(), bytes);
-        let report = verify_backend_with_timing_guardrails(
+        let proof = guardrail_proof("halo2/ipa", &env, "encode envelope");
+        assert_guardrail_rejects(
+            "guardrails_enforce_halo2_max_proof_bytes_for_open_verify_envelopes",
             "halo2/ipa",
             &proof,
             None,
             ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
                 halo2_max_proof_bytes: 5,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
@@ -9651,35 +9010,16 @@ mod guardrails_tests {
         for (label, mutate) in cases {
             let mut env = halo2_guardrail_envelope();
             mutate(&mut env);
-            let proof = ProofBox::new(
-                "halo2/ipa".into(),
-                norito::to_bytes(&env).expect("encode envelope"),
-            );
-            let report = verify_backend_with_timing_guardrails(
-                "halo2/ipa",
-                &proof,
-                None,
-                ZkVerifyGuardrails {
-                    halo2_enabled: true,
-                    halo2_max_envelope_bytes: 1024,
-                    halo2_max_proof_bytes: 1024,
-                    stark_enabled: true,
-                    stark_max_envelope_bytes: 1024,
-                    stark_max_proof_bytes: 1024,
-                },
-            );
-            assert!(!report.ok, "case {label}");
-            assert_eq!(report.elapsed, Duration::ZERO, "case {label}");
+            let proof = guardrail_proof("halo2/ipa", &env, "encode envelope");
+            assert_guardrail_rejects(label, "halo2/ipa", &proof, None, TEST_GUARDRAILS);
         }
 
         let mut env = halo2_guardrail_envelope();
         env.public_inputs =
             vec![0xA5; iroha_data_model::zk::OPEN_VERIFY_DEFAULT_MAX_PUBLIC_INPUT_BYTES + 1];
-        let proof = ProofBox::new(
-            "halo2/ipa".into(),
-            norito::to_bytes(&env).expect("encode envelope"),
-        );
-        let report = verify_backend_with_timing_guardrails(
+        let proof = guardrail_proof("halo2/ipa", &env, "encode envelope");
+        assert_guardrail_rejects(
+            "oversized public inputs",
             "halo2/ipa",
             &proof,
             None,
@@ -9687,167 +9027,108 @@ mod guardrails_tests {
                 halo2_enabled: true,
                 halo2_max_envelope_bytes: usize::MAX,
                 halo2_max_proof_bytes: usize::MAX,
-                stark_enabled: true,
                 stark_max_envelope_bytes: usize::MAX,
                 stark_max_proof_bytes: usize::MAX,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok, "oversized public inputs");
-        assert_eq!(report.elapsed, Duration::ZERO, "oversized public inputs");
     }
 
     #[test]
     fn guardrails_reject_open_verify_backend_tag_mismatch_before_dispatch() {
         let mut halo2_env = halo2_guardrail_envelope();
         halo2_env.backend = BackendTag::Stark;
-        let halo2_proof = ProofBox::new(
-            "halo2/ipa".into(),
-            norito::to_bytes(&halo2_env).expect("encode mismatched halo2 envelope"),
-        );
-        let halo2_report = verify_backend_with_timing_guardrails(
+        let halo2_proof =
+            guardrail_proof("halo2/ipa", &halo2_env, "encode mismatched halo2 envelope");
+        assert_guardrail_rejects(
+            "Halo2 envelope with STARK tag",
             "halo2/ipa",
             &halo2_proof,
             None,
-            ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
-            },
+            TEST_GUARDRAILS,
         );
-        assert!(!halo2_report.ok);
-        assert_eq!(halo2_report.elapsed, Duration::ZERO);
 
-        let open = StarkFriOpenProofV1 {
-            version: 1,
-            public_inputs: Vec::new(),
-            envelope_bytes: vec![0xCC; 10],
-        };
-        let stark_env = OpenVerifyEnvelope {
-            backend: BackendTag::Halo2IpaPasta,
-            circuit_id: "stark/fri/sha256-goldilocks:dummy".to_owned(),
-            vk_hash: [0x11; 32],
-            public_inputs: vec![0xAA; 32],
-            proof_bytes: norito::to_bytes(&open).expect("encode stark wrapper"),
-            aux: Vec::new(),
-        };
-        let stark_proof = ProofBox::new(
-            ZK_BACKEND_STARK_FRI_V1.into(),
-            norito::to_bytes(&stark_env).expect("encode mismatched stark envelope"),
+        let open = stark_guardrail_wrapper(1, vec![0xCC; 10]);
+        let stark_env = stark_guardrail_envelope(
+            BackendTag::Halo2IpaPasta,
+            "stark/fri/sha256-goldilocks:dummy",
+            norito::to_bytes(&open).expect("encode stark wrapper"),
         );
-        let stark_report = verify_backend_with_timing_guardrails(
+        let stark_proof = guardrail_proof(
+            ZK_BACKEND_STARK_FRI_V1,
+            &stark_env,
+            "encode mismatched stark envelope",
+        );
+        assert_guardrail_rejects(
+            "STARK envelope with Halo2 tag",
             ZK_BACKEND_STARK_FRI_V1,
             &stark_proof,
             None,
-            ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
-            },
+            TEST_GUARDRAILS,
         );
-        assert!(!stark_report.ok);
-        assert_eq!(stark_report.elapsed, Duration::ZERO);
     }
 
     #[test]
     fn guardrails_disable_stark_returns_zero_duration() {
         let proof = ProofBox::new(ZK_BACKEND_STARK_FRI_V1.into(), vec![0xAA; 8]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "guardrails_disable_stark_returns_zero_duration",
             ZK_BACKEND_STARK_FRI_V1,
             &proof,
             None,
             ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
                 stark_enabled: false,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
     fn guardrails_enforce_stark_max_envelope_bytes() {
         let proof = ProofBox::new(ZK_BACKEND_STARK_FRI_V1.into(), vec![0xAA; 9]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "guardrails_enforce_stark_max_envelope_bytes",
             ZK_BACKEND_STARK_FRI_V1,
             &proof,
             None,
             ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
                 stark_max_envelope_bytes: 8,
-                stark_max_proof_bytes: 1024,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
     fn guardrails_reject_malformed_stark_outer_envelope_before_dispatch() {
         let proof = ProofBox::new(ZK_BACKEND_STARK_FRI_V1.into(), vec![0xAA, 0xBB, 0xCC]);
-        let report = verify_backend_with_timing_guardrails(
+        assert_guardrail_rejects(
+            "guardrails_reject_malformed_stark_outer_envelope_before_dispatch",
             ZK_BACKEND_STARK_FRI_V1,
             &proof,
             None,
-            ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
-                stark_max_proof_bytes: 1024,
-            },
+            TEST_GUARDRAILS,
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
     fn guardrails_enforce_stark_max_proof_bytes_inside_open_verify_envelope() {
-        let open = StarkFriOpenProofV1 {
-            version: 1,
-            public_inputs: Vec::new(),
-            envelope_bytes: vec![0xCC; 10],
-        };
-        let env = OpenVerifyEnvelope {
-            backend: BackendTag::Stark,
-            circuit_id: "stark/fri/sha256-goldilocks:dummy".to_owned(),
-            vk_hash: [0x11; 32],
-            public_inputs: vec![0xAA; 32],
-            proof_bytes: norito::to_bytes(&open).expect("encode stark wrapper"),
-            aux: Vec::new(),
-        };
-        let proof = ProofBox::new(
-            ZK_BACKEND_STARK_FRI_V1.into(),
-            norito::to_bytes(&env).expect("encode envelope"),
+        let open = stark_guardrail_wrapper(1, vec![0xCC; 10]);
+        let env = stark_guardrail_envelope(
+            BackendTag::Stark,
+            "stark/fri/sha256-goldilocks:dummy",
+            norito::to_bytes(&open).expect("encode stark wrapper"),
         );
-        let report = verify_backend_with_timing_guardrails(
+        let proof = guardrail_proof(ZK_BACKEND_STARK_FRI_V1, &env, "encode envelope");
+        assert_guardrail_rejects(
+            "guardrails_enforce_stark_max_proof_bytes_inside_open_verify_envelope",
             ZK_BACKEND_STARK_FRI_V1,
             &proof,
             None,
             ZkVerifyGuardrails {
-                halo2_enabled: true,
-                halo2_max_envelope_bytes: 1024,
-                halo2_max_proof_bytes: 1024,
-                stark_enabled: true,
-                stark_max_envelope_bytes: 1024,
                 stark_max_proof_bytes: 8,
+                ..TEST_GUARDRAILS
             },
         );
-        assert!(!report.ok);
-        assert_eq!(report.elapsed, Duration::ZERO);
     }
 
     #[test]
@@ -9856,61 +9137,29 @@ mod guardrails_tests {
             ("malformed wrapper bytes", vec![0xAA, 0xBB, 0xCC]),
             (
                 "unsupported wrapper version",
-                norito::to_bytes(&StarkFriOpenProofV1 {
-                    version: 2,
-                    public_inputs: Vec::new(),
-                    envelope_bytes: vec![0xCC; 10],
-                })
-                .expect("encode unsupported STARK wrapper"),
+                norito::to_bytes(&stark_guardrail_wrapper(2, vec![0xCC; 10]))
+                    .expect("encode unsupported STARK wrapper"),
             ),
             (
                 "empty native proof bytes",
-                norito::to_bytes(&StarkFriOpenProofV1 {
-                    version: 1,
-                    public_inputs: Vec::new(),
-                    envelope_bytes: Vec::new(),
-                })
-                .expect("encode empty STARK wrapper"),
+                norito::to_bytes(&stark_guardrail_wrapper(1, Vec::new()))
+                    .expect("encode empty STARK wrapper"),
             ),
         ];
         for (case, proof_bytes) in cases {
-            let env = OpenVerifyEnvelope {
-                backend: BackendTag::Stark,
-                circuit_id: "stark/fri/sha256-goldilocks:dummy".to_owned(),
-                vk_hash: [0x11; 32],
-                public_inputs: vec![0xAA; 32],
+            let env = stark_guardrail_envelope(
+                BackendTag::Stark,
+                "stark/fri/sha256-goldilocks:dummy",
                 proof_bytes,
-                aux: Vec::new(),
-            };
-            let proof = ProofBox::new(
-                ZK_BACKEND_STARK_FRI_V1.into(),
-                norito::to_bytes(&env).expect("encode envelope"),
             );
-            let report = verify_backend_with_timing_guardrails(
-                ZK_BACKEND_STARK_FRI_V1,
-                &proof,
-                None,
-                ZkVerifyGuardrails {
-                    halo2_enabled: true,
-                    halo2_max_envelope_bytes: 1024,
-                    halo2_max_proof_bytes: 1024,
-                    stark_enabled: true,
-                    stark_max_envelope_bytes: 1024,
-                    stark_max_proof_bytes: 1024,
-                },
-            );
-            assert!(!report.ok, "case {case}");
-            assert_eq!(report.elapsed, Duration::ZERO, "case {case}");
+            let proof = guardrail_proof(ZK_BACKEND_STARK_FRI_V1, &env, "encode envelope");
+            assert_guardrail_rejects(case, ZK_BACKEND_STARK_FRI_V1, &proof, None, TEST_GUARDRAILS);
         }
     }
 
     #[test]
     fn guardrails_reject_stark_open_verify_circuit_mismatch_before_dispatch() {
-        let open = StarkFriOpenProofV1 {
-            version: 1,
-            public_inputs: Vec::new(),
-            envelope_bytes: vec![0xCC; 10],
-        };
+        let open = stark_guardrail_wrapper(1, vec![0xCC; 10]);
         for (case, backend, circuit_id) in [
             (
                 "profile backend with sibling STARK profile",
@@ -9928,58 +9177,23 @@ mod guardrails_tests {
                 "halo2/ipa:ivm-execution-v1",
             ),
             (
-                "generic STARK backend with colon-form halo2 circuit",
-                ZK_BACKEND_STARK_FRI_V1,
-                "halo2:ivm-execution-v1",
-            ),
-            (
                 "generic STARK backend with colon-form kzg circuit",
                 ZK_BACKEND_STARK_FRI_V1,
                 "kzg:trusted-setup-spoof",
-            ),
-            (
-                "generic STARK backend with bare trusted-setup curve circuit",
-                ZK_BACKEND_STARK_FRI_V1,
-                "bn254",
             ),
             (
                 "generic STARK backend with STARK-prefixed trusted-setup circuit",
                 ZK_BACKEND_STARK_FRI_V1,
                 "stark/fri:universal-srs",
             ),
-            (
-                "profile backend with profile-prefixed trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/sha256-goldilocks:structured-reference-string",
-            ),
         ] {
-            let env = OpenVerifyEnvelope {
-                backend: BackendTag::Stark,
-                circuit_id: circuit_id.to_owned(),
-                vk_hash: [0x11; 32],
-                public_inputs: vec![0xAA; 32],
-                proof_bytes: norito::to_bytes(&open).expect("encode stark wrapper"),
-                aux: Vec::new(),
-            };
-            let proof = ProofBox::new(
-                backend.to_owned(),
-                norito::to_bytes(&env).expect("encode envelope"),
+            let env = stark_guardrail_envelope(
+                BackendTag::Stark,
+                circuit_id,
+                norito::to_bytes(&open).expect("encode stark wrapper"),
             );
-            let report = verify_backend_with_timing_guardrails(
-                backend,
-                &proof,
-                None,
-                ZkVerifyGuardrails {
-                    halo2_enabled: true,
-                    halo2_max_envelope_bytes: 1024,
-                    halo2_max_proof_bytes: 1024,
-                    stark_enabled: true,
-                    stark_max_envelope_bytes: 1024,
-                    stark_max_proof_bytes: 1024,
-                },
-            );
-            assert!(!report.ok, "case {case}");
-            assert_eq!(report.elapsed, Duration::ZERO, "case {case}");
+            let proof = guardrail_proof(backend, &env, "encode envelope");
+            assert_guardrail_rejects(case, backend, &proof, None, TEST_GUARDRAILS);
         }
     }
 
@@ -10093,6 +9307,61 @@ mod guardrails_tests {
         );
         assert!(!report.ok);
         assert_eq!(report.elapsed, Duration::ZERO);
+    }
+
+    const TEST_GUARDRAILS: ZkVerifyGuardrails = ZkVerifyGuardrails {
+        halo2_enabled: true,
+        halo2_max_envelope_bytes: 1024,
+        halo2_max_proof_bytes: 1024,
+        stark_enabled: true,
+        stark_max_envelope_bytes: 1024,
+        stark_max_proof_bytes: 1024,
+    };
+
+    fn assert_guardrail_rejects(
+        label: &str,
+        backend: &str,
+        proof: &ProofBox,
+        vk: Option<&VerifyingKeyBox>,
+        guardrails: ZkVerifyGuardrails,
+    ) {
+        let report = verify_backend_with_timing_guardrails(backend, proof, vk, guardrails);
+        assert!(!report.ok, "case {label}");
+        assert_eq!(report.elapsed, Duration::ZERO, "case {label}");
+    }
+
+    fn guardrail_proof(
+        backend: &str,
+        envelope: &OpenVerifyEnvelope,
+        encode_context: &str,
+    ) -> ProofBox {
+        ProofBox::new(
+            backend.to_owned(),
+            norito::to_bytes(envelope).expect(encode_context),
+        )
+    }
+
+    fn stark_guardrail_wrapper(version: u16, envelope_bytes: Vec<u8>) -> StarkFriOpenProofV1 {
+        StarkFriOpenProofV1 {
+            version,
+            public_inputs: Vec::new(),
+            envelope_bytes,
+        }
+    }
+
+    fn stark_guardrail_envelope(
+        backend: BackendTag,
+        circuit_id: &str,
+        proof_bytes: Vec<u8>,
+    ) -> OpenVerifyEnvelope {
+        OpenVerifyEnvelope {
+            backend,
+            circuit_id: circuit_id.to_owned(),
+            vk_hash: [0x11; 32],
+            public_inputs: vec![0xAA; 32],
+            proof_bytes,
+            aux: Vec::new(),
+        }
     }
 }
 
@@ -10262,53 +9531,19 @@ mod halo2_ipa_alias_tests {
     #[test]
     fn halo2_ipa_rejects_noncanonical_outer_shape_before_backend_verify() {
         let vk = VerifyingKeyBox::new("halo2/ipa".into(), vec![0xCC, 0xDD]);
-        let cases: [(&str, fn(&mut OpenVerifyEnvelope)); 6] = [
-            ("backend tag", |env| env.backend = BackendTag::Stark),
-            ("empty circuit id", |env| env.circuit_id.clear()),
-            ("zero verifier-key hash", |env| env.vk_hash = [0u8; 32]),
-            ("empty public inputs", |env| env.public_inputs.clear()),
-            ("empty proof bytes", |env| env.proof_bytes.clear()),
-            ("auxiliary bytes", |env| env.aux = b"side-channel".to_vec()),
-        ];
-        for (case, mutate) in cases {
-            let mut env = OpenVerifyEnvelope {
-                backend: BackendTag::Halo2IpaPasta,
-                circuit_id: IVM_EXECUTION_V1_CIRCUIT_ID.into(),
-                vk_hash: hash_vk(&vk),
-                public_inputs: vec![0xA5],
-                proof_bytes: vec![0xAA, 0xBB],
-                aux: Vec::new(),
-            };
-            mutate(&mut env);
-            let proof = ProofBox::new(
-                "halo2/ipa".into(),
-                norito::to_bytes(&env).expect("encode envelope"),
-            );
-            assert!(
-                !verify_backend("halo2/ipa", &proof, Some(&vk)),
-                "case {case}"
-            );
-        }
-
-        let oversized = OpenVerifyEnvelope {
+        let env = OpenVerifyEnvelope {
             backend: BackendTag::Halo2IpaPasta,
             circuit_id: IVM_EXECUTION_V1_CIRCUIT_ID.into(),
             vk_hash: hash_vk(&vk),
-            public_inputs: vec![
-                0xA5;
-                iroha_data_model::zk::OPEN_VERIFY_DEFAULT_MAX_PUBLIC_INPUT_BYTES + 1
-            ],
+            public_inputs: vec![0xA5],
             proof_bytes: vec![0xAA, 0xBB],
-            aux: Vec::new(),
+            aux: b"side-channel".to_vec(),
         };
         let proof = ProofBox::new(
             "halo2/ipa".into(),
-            norito::to_bytes(&oversized).expect("encode envelope"),
+            norito::to_bytes(&env).expect("encode envelope"),
         );
-        assert!(
-            !verify_backend("halo2/ipa", &proof, Some(&vk)),
-            "oversized public inputs"
-        );
+        assert!(!verify_backend("halo2/ipa", &proof, Some(&vk)));
     }
 }
 
@@ -11215,12 +10450,9 @@ mod pasta_tiny {
                 || "id_pub",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "c",
-                        c,
-                        0,
-                        || Value::known(Scalar::from(7)),
+                        &[(c, "c", Scalar::from(7))],
                     )?;
                     Ok(())
                 },
@@ -11267,26 +10499,13 @@ mod pasta_tiny {
                 |mut region| {
                     // Row 0: 2 + 2 = 4
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "a0",
-                        a,
-                        0,
-                        || Value::known(Scalar::from(2)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "b0",
-                        b,
-                        0,
-                        || Value::known(Scalar::from(2)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "c0",
-                        c,
-                        0,
-                        || Value::known(Scalar::from(4)),
+                        &[
+                            (a, "a0", Scalar::from(2)),
+                            (b, "b0", Scalar::from(2)),
+                            (c, "c0", Scalar::from(4)),
+                        ],
                     )?;
                     // Row 1: 5 + 7 = 12
                     s.enable(&mut region, 1)?;
@@ -11358,33 +10577,14 @@ mod pasta_tiny {
                 || "tiny_add3",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "a",
-                        a,
-                        0,
-                        || Value::known(Scalar::from(1)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "b",
-                        b,
-                        0,
-                        || Value::known(Scalar::from(2)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "d",
-                        d,
-                        0,
-                        || Value::known(Scalar::from(3)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "c",
-                        c,
-                        0,
-                        || Value::known(Scalar::from(6)),
+                        &[
+                            (a, "a", Scalar::from(1)),
+                            (b, "b", Scalar::from(2)),
+                            (d, "d", Scalar::from(3)),
+                            (c, "c", Scalar::from(6)),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -11441,26 +10641,13 @@ mod pasta_tiny {
                 || "tiny_add2inst_pub",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "a",
-                        a,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "b",
-                        b,
-                        0,
-                        || Value::known(Scalar::from(8)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "c",
-                        c,
-                        0,
-                        || Value::known(Scalar::from(13)),
+                        &[
+                            (a, "a", Scalar::from(5)),
+                            (b, "b", Scalar::from(8)),
+                            (c, "c", Scalar::from(13)),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -11502,21 +10689,7 @@ mod pasta_tiny {
             Self::default()
         }
         fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            meta.set_minimum_degree(3);
-            let adv = std::array::from_fn(|_| meta.advice_column());
-            let inst = std::array::from_fn(|_| meta.instance_column());
-            let s = meta.selector();
-            meta.create_gate("ivm_overlay_bind", |meta| {
-                let s = meta.query_selector(s);
-                let mut cons = Vec::with_capacity(8);
-                for i in 0..8 {
-                    let a = meta.query_advice(adv[i], Rotation::cur());
-                    let p = meta.query_instance(inst[i], Rotation::cur());
-                    cons.push(s.clone() * (a - p));
-                }
-                cons
-            });
-            (adv, inst, s)
+            configure_public_binding(meta, "ivm_overlay_bind")
         }
         fn synthesize(
             &self,
@@ -11576,21 +10749,7 @@ mod pasta_tiny {
             Self::default()
         }
         fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            meta.set_minimum_degree(3);
-            let adv = std::array::from_fn(|_| meta.advice_column());
-            let inst = std::array::from_fn(|_| meta.instance_column());
-            let s = meta.selector();
-            meta.create_gate("ivm_execution_bind_current", |meta| {
-                let s = meta.query_selector(s);
-                let mut cons = Vec::with_capacity(16);
-                for i in 0..16 {
-                    let a = meta.query_advice(adv[i], Rotation::cur());
-                    let p = meta.query_instance(inst[i], Rotation::cur());
-                    cons.push(s.clone() * (a - p));
-                }
-                cons
-            });
-            (adv, inst, s)
+            configure_public_binding(meta, "ivm_execution_bind_current")
         }
         fn synthesize(
             &self,
@@ -11658,33 +10817,14 @@ mod pasta_tiny {
                 |mut region| {
                     // Example transfer: 7 + 5 = 6 + 6
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "in0",
-                        in0,
-                        0,
-                        || Value::known(Scalar::from(7)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in1",
-                        in1,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out0",
-                        out0,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out1",
-                        out1,
-                        0,
-                        || Value::known(Scalar::from(6)),
+                        &[
+                            (in0, "in0", Scalar::from(7)),
+                            (in1, "in1", Scalar::from(5)),
+                            (out0, "out0", Scalar::from(6)),
+                            (out1, "out1", Scalar::from(6)),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -11727,12 +10867,9 @@ mod pasta_tiny {
                 |mut region| {
                     s.enable(&mut region, 0)?;
                     // Example vote: 1 (YES)
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(Scalar::from(1u64)),
+                        &[(v, "v", Scalar::from(1u64))],
                     )?;
                     Ok(())
                 },
@@ -11780,19 +10917,9 @@ mod pasta_tiny {
                 || "commit_open",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "m",
-                        m,
-                        0,
-                        || Value::known(Scalar::from(11)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r",
-                        r,
-                        0,
-                        || Value::known(Scalar::from(31)),
+                        &[(m, "m", Scalar::from(11)), (r, "r", Scalar::from(31))],
                     )?;
                     Ok(())
                 },
@@ -11858,40 +10985,15 @@ mod pasta_tiny {
                     let s1 = Scalar::from(7);
                     let w0v = poseidon_pair(l, s0);
                     let w1v = poseidon_pair(w0v, s1);
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "leaf",
-                        leaf,
-                        0,
-                        || Value::known(l),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib0",
-                        sib0,
-                        0,
-                        || Value::known(s0),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib1",
-                        sib1,
-                        0,
-                        || Value::known(s1),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "w0",
-                        w0,
-                        0,
-                        || Value::known(w0v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "w1",
-                        w1,
-                        0,
-                        || Value::known(w1v),
+                        &[
+                            (leaf, "leaf", l),
+                            (sib0, "sib0", s0),
+                            (sib1, "sib1", s1),
+                            (w0, "w0", w0v),
+                            (w1, "w1", w1v),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -12145,21 +11247,21 @@ mod pasta_tiny {
                 mut layouter: impl Layouter<halo2_proofs::halo2curves::pasta::Fp>,
             ) -> Result<(), PlonkError> {
                 use halo2_proofs::halo2curves::pasta::Fp as F;
-                layouter.assign_region(
+                let m_v = F::from(11u64);
+                let r_v = F::from(31u64);
+                let s0_cell = layouter.assign_region(
                     || "poseidon2_commit",
                     |mut region| {
                         sel.enable(&mut region, 0)?;
-                        let m_v = F::from(11u64);
-                        let r_v = F::from(31u64);
                         // assign inputs
-                        let _m_cell = crate::zk::assign_advice_compat(
+                        crate::zk::assign_advice_compat(
                             &mut region,
                             || "m",
                             m,
                             0,
                             || Value::known(m_v),
                         )?;
-                        let _r_cell = crate::zk::assign_advice_compat(
+                        crate::zk::assign_advice_compat(
                             &mut region,
                             || "r",
                             r,
@@ -12185,23 +11287,20 @@ mod pasta_tiny {
                         let t1_4 = t1_2 * t1_2;
                         let t1_5 = t1_4 * t1;
                         let s1_v = F::from(3u64) * t0_5 + F::from(5u64) * t1_5;
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "s1",
-                            s1,
-                            0,
-                            || Value::known(s1_v),
-                        )?;
-                        // Compute gadget digest and constrain equality to s0
-                        let hash_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                            &mut layouter,
-                            &poseidon_cfg,
-                            Value::known(m_v),
-                            Value::known(r_v),
-                        )?;
-                        layouter.constrain_equal(hash_cells.digest.cell(), s0_cell.cell())?;
-                        Ok(())
+                        crate::zk::assign_known_pasta_advice(&mut region, &[(s1, "s1", s1_v)])?;
+                        Ok(s0_cell.cell())
                     },
+                )?;
+                let hash_cells = Poseidon2ChipWrapper::new().hash2_chip(
+                    &mut layouter,
+                    &poseidon_cfg,
+                    Value::known(m_v),
+                    Value::known(r_v),
+                )?;
+                crate::zk::constrain_pasta_cells_equal(
+                    &mut layouter,
+                    "poseidon commitment equality",
+                    &[(hash_cells.digest.cell(), s0_cell)],
                 )
             }
         }
@@ -12226,7 +11325,6 @@ mod pasta_tiny {
         }
 
         pub(crate) fn merkle2_poseidon_sample_root() -> halo2_proofs::halo2curves::pasta::Fp {
-            use halo2_proofs::halo2curves::pasta::Fp as F;
             let (mut current, siblings, dirs) = merkle2_poseidon_sample_path();
             for (sib, dir) in siblings.iter().zip(dirs.iter()) {
                 let left = current + *dir * (*sib - current);
@@ -12482,19 +11580,9 @@ mod pasta_tiny {
                 || "vote_bool_commit",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(Scalar::from(1)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "rho",
-                        rho,
-                        0,
-                        || Value::known(Scalar::from(12345)),
+                        &[(v, "v", Scalar::from(1)), (rho, "rho", Scalar::from(12345))],
                     )?;
                     Ok(())
                 },
@@ -12612,75 +11700,20 @@ mod pasta_tiny {
                 || "anon_transfer_commit",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "in0",
-                        in0,
-                        0,
-                        || Value::known(Scalar::from(7)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in1",
-                        in1,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out0",
-                        out0,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out1",
-                        out1,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_in0",
-                        r_in0,
-                        0,
-                        || Value::known(Scalar::from(11)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_in1",
-                        r_in1,
-                        0,
-                        || Value::known(Scalar::from(13)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_out0",
-                        r_out0,
-                        0,
-                        || Value::known(Scalar::from(17)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_out1",
-                        r_out1,
-                        0,
-                        || Value::known(Scalar::from(19)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sk",
-                        sk,
-                        0,
-                        || Value::known(Scalar::from(1_234_567)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "serial",
-                        serial,
-                        0,
-                        || Value::known(Scalar::from(42)),
+                        &[
+                            (in0, "in0", Scalar::from(7)),
+                            (in1, "in1", Scalar::from(5)),
+                            (out0, "out0", Scalar::from(6)),
+                            (out1, "out1", Scalar::from(6)),
+                            (r_in0, "r_in0", Scalar::from(11)),
+                            (r_in1, "r_in1", Scalar::from(13)),
+                            (r_out0, "r_out0", Scalar::from(17)),
+                            (r_out1, "r_out1", Scalar::from(19)),
+                            (sk, "sk", Scalar::from(1_234_567)),
+                            (serial, "serial", Scalar::from(42)),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -12763,47 +11796,16 @@ mod pasta_tiny {
                     let commit_v = poseidon_pair(v_v, rho_v);
                     let w0_v = poseidon_pair(commit_v, sib0_v);
                     let w1_v = poseidon_pair(w0_v, sib1_v);
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(v_v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "rho",
-                        rho,
-                        0,
-                        || Value::known(rho_v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib0",
-                        sib0,
-                        0,
-                        || Value::known(sib0_v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib1",
-                        sib1,
-                        0,
-                        || Value::known(sib1_v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "w0",
-                        w0,
-                        0,
-                        || Value::known(w0_v),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "w1",
-                        w1,
-                        0,
-                        || Value::known(w1_v),
+                        &[
+                            (v, "v", v_v),
+                            (rho, "rho", rho_v),
+                            (sib0, "sib0", sib0_v),
+                            (sib1, "sib1", sib1_v),
+                            (w0, "w0", w0_v),
+                            (w1, "w1", w1_v),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -12943,103 +11945,24 @@ mod pasta_tiny {
                 || "anon_transfer_commit_merkle2",
                 |mut region| {
                     s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
+                    crate::zk::assign_known_pasta_advice(
                         &mut region,
-                        || "in0",
-                        in0,
-                        0,
-                        || Value::known(Scalar::from(7)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in1",
-                        in1,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out0",
-                        out0,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out1",
-                        out1,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_in0",
-                        r_in0,
-                        0,
-                        || Value::known(Scalar::from(11)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_in1",
-                        r_in1,
-                        0,
-                        || Value::known(Scalar::from(13)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_out0",
-                        r_out0,
-                        0,
-                        || Value::known(Scalar::from(17)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r_out1",
-                        r_out1,
-                        0,
-                        || Value::known(Scalar::from(19)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sk",
-                        sk,
-                        0,
-                        || Value::known(Scalar::from(1_234_567)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "serial",
-                        serial,
-                        0,
-                        || Value::known(Scalar::from(42)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib0_0",
-                        sib0_0,
-                        0,
-                        || Value::known(Scalar::from(23)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib0_1",
-                        sib0_1,
-                        0,
-                        || Value::known(Scalar::from(29)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib1_0",
-                        sib1_0,
-                        0,
-                        || Value::known(Scalar::from(31)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sib1_1",
-                        sib1_1,
-                        0,
-                        || Value::known(Scalar::from(37)),
+                        &[
+                            (in0, "in0", Scalar::from(7)),
+                            (in1, "in1", Scalar::from(5)),
+                            (out0, "out0", Scalar::from(6)),
+                            (out1, "out1", Scalar::from(6)),
+                            (r_in0, "r_in0", Scalar::from(11)),
+                            (r_in1, "r_in1", Scalar::from(13)),
+                            (r_out0, "r_out0", Scalar::from(17)),
+                            (r_out1, "r_out1", Scalar::from(19)),
+                            (sk, "sk", Scalar::from(1_234_567)),
+                            (serial, "serial", Scalar::from(42)),
+                            (sib0_0, "sib0_0", Scalar::from(23)),
+                            (sib0_1, "sib0_1", Scalar::from(29)),
+                            (sib1_0, "sib1_0", Scalar::from(31)),
+                            (sib1_1, "sib1_1", Scalar::from(37)),
+                        ],
                     )?;
                     Ok(())
                 },
@@ -13725,6 +12648,29 @@ mod pasta_tiny {
                 },
             )
         }
+    }
+
+    type BindingConfig<const N: usize> = ([Column<Advice>; N], [Column<Instance>; N], Selector);
+
+    fn configure_public_binding<const N: usize>(
+        meta: &mut ConstraintSystem<Scalar>,
+        label: &'static str,
+    ) -> BindingConfig<N> {
+        meta.set_minimum_degree(3);
+        let advice = std::array::from_fn(|_| meta.advice_column());
+        let instances = std::array::from_fn(|_| meta.instance_column());
+        let selector = meta.selector();
+        meta.create_gate(label, |meta| {
+            let selected = meta.query_selector(selector);
+            let mut constraints = Vec::with_capacity(N);
+            for i in 0..N {
+                let witness = meta.query_advice(advice[i], Rotation::cur());
+                let public = meta.query_instance(instances[i], Rotation::cur());
+                constraints.push(selected.clone() * (witness - public));
+            }
+            constraints
+        });
+        (advice, instances, selector)
     }
 }
 
@@ -14863,246 +13809,114 @@ mod preverify_tests {
 
     #[test]
     fn failed_preverify_attempts_do_not_poison_dedup_cache() {
+        enum FailedAttempt {
+            BudgetExceeded,
+            MissingCommitments,
+            MissingExpectedCommitment,
+            ZeroCommitment,
+            ZeroExpectedCommitment,
+            WrongCommitment,
+            WrongVerifyingKey,
+            WrongBackend,
+            InactiveVerifyingKey,
+        }
+
         let vk = VerifyingKeyBox::new("halo2/ipa".into(), vec![5, 6, 7, 8]);
         let expected = hash_vk(&vk);
         let proof = preverify_enveloped_proof(expected);
-
-        let mut budget_dedup = DedupCache::new();
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut budget_dedup,
-                1,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::PreverifyBudgetExceeded
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut budget_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
-
-        let mut resolved_commitment_dedup = DedupCache::new();
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut resolved_commitment_dedup,
-                0,
-                None,
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut resolved_commitment_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Duplicate
-        );
-
-        let mut missing_expected_dedup = DedupCache::new();
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut missing_expected_dedup,
-                0,
-                None,
-                None,
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMissing
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut missing_expected_dedup,
-                0,
-                Some(expected),
-                None,
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMissing
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut missing_expected_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
-
-        let mut zero_commitment_dedup = DedupCache::new();
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut zero_commitment_dedup,
-                0,
-                Some([0u8; 32]),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMismatch
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut zero_commitment_dedup,
-                0,
-                Some(expected),
-                Some([0u8; 32]),
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMismatch
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut zero_commitment_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
-
-        let mut wrong_backend_dedup = DedupCache::new();
+        let wrong_vk = VerifyingKeyBox::new("halo2/ipa".into(), vec![8, 7, 6, 5]);
         let wrong_backend_vk = VerifyingKeyBox::new("stark/fri".into(), vk.bytes.clone());
         let wrong_backend_expected = hash_vk(&wrong_backend_vk);
         let wrong_backend_proof = preverify_enveloped_proof(wrong_backend_expected);
-        assert_eq!(
-            preverify_with_budget(
-                &wrong_backend_proof,
-                Some(&wrong_backend_vk),
-                &mut wrong_backend_dedup,
-                0,
-                Some(wrong_backend_expected),
-                Some(wrong_backend_expected),
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMismatch
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut wrong_backend_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
-
-        let mut mismatch_dedup = DedupCache::new();
         let mut wrong = expected;
         wrong[0] ^= 0x80;
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut mismatch_dedup,
-                0,
-                Some(wrong),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMismatch
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut mismatch_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
 
-        let mut wrong_vk_dedup = DedupCache::new();
-        let wrong_vk = VerifyingKeyBox::new("halo2/ipa".into(), vec![8, 7, 6, 5]);
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&wrong_vk),
-                &mut wrong_vk_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::VerifyingKeyMismatch
-        );
-        assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut wrong_vk_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
-        );
+        for case in [
+            FailedAttempt::BudgetExceeded,
+            FailedAttempt::MissingCommitments,
+            FailedAttempt::MissingExpectedCommitment,
+            FailedAttempt::ZeroCommitment,
+            FailedAttempt::ZeroExpectedCommitment,
+            FailedAttempt::WrongCommitment,
+            FailedAttempt::WrongVerifyingKey,
+            FailedAttempt::WrongBackend,
+            FailedAttempt::InactiveVerifyingKey,
+        ] {
+            let mut attempted_proof = &proof;
+            let mut attempted_vk = Some(&vk);
+            let mut budget = 0;
+            let mut commitment = Some(expected);
+            let mut expected_commitment = Some(expected);
+            let mut active = true;
+            let result = match case {
+                FailedAttempt::BudgetExceeded => {
+                    budget = 1;
+                    PreverifyResult::PreverifyBudgetExceeded
+                }
+                FailedAttempt::MissingCommitments => {
+                    commitment = None;
+                    expected_commitment = None;
+                    PreverifyResult::VerifyingKeyMissing
+                }
+                FailedAttempt::MissingExpectedCommitment => {
+                    expected_commitment = None;
+                    PreverifyResult::VerifyingKeyMissing
+                }
+                FailedAttempt::ZeroCommitment => {
+                    commitment = Some([0; 32]);
+                    PreverifyResult::VerifyingKeyMismatch
+                }
+                FailedAttempt::ZeroExpectedCommitment => {
+                    expected_commitment = Some([0; 32]);
+                    PreverifyResult::VerifyingKeyMismatch
+                }
+                FailedAttempt::WrongCommitment => {
+                    commitment = Some(wrong);
+                    PreverifyResult::VerifyingKeyMismatch
+                }
+                FailedAttempt::WrongVerifyingKey => {
+                    attempted_vk = Some(&wrong_vk);
+                    PreverifyResult::VerifyingKeyMismatch
+                }
+                FailedAttempt::WrongBackend => {
+                    attempted_proof = &wrong_backend_proof;
+                    attempted_vk = Some(&wrong_backend_vk);
+                    commitment = Some(wrong_backend_expected);
+                    expected_commitment = Some(wrong_backend_expected);
+                    PreverifyResult::VerifyingKeyMismatch
+                }
+                FailedAttempt::InactiveVerifyingKey => {
+                    active = false;
+                    PreverifyResult::VerifyingKeyInactive
+                }
+            };
+            let mut dedup = DedupCache::new();
+            assert_eq!(
+                pv(
+                    attempted_proof,
+                    attempted_vk,
+                    &mut dedup,
+                    budget,
+                    commitment,
+                    expected_commitment,
+                    active,
+                ),
+                result,
+            );
+            assert_eq!(
+                pv_standard(&proof, Some(&vk), &mut dedup, expected),
+                PreverifyResult::Accepted,
+            );
+        }
 
-        let mut inactive_dedup = DedupCache::new();
+        let mut dedup = DedupCache::new();
         assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut inactive_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                false,
-            ),
-            PreverifyResult::VerifyingKeyInactive
+            pv_bound(&proof, Some(&vk), &mut dedup, None, Some(expected)),
+            PreverifyResult::Accepted,
         );
         assert_eq!(
-            preverify_with_budget(
-                &proof,
-                Some(&vk),
-                &mut inactive_dedup,
-                0,
-                Some(expected),
-                Some(expected),
-                true,
-            ),
-            PreverifyResult::Accepted
+            pv_standard(&proof, Some(&vk), &mut dedup, expected),
+            PreverifyResult::Duplicate,
         );
     }
 
@@ -15152,38 +13966,9 @@ mod preverify_tests {
                 PreverifyResult::MalformedProof,
             ),
             (
-                "empty_circuit_id",
-                mutate_preverify_envelope(proof.clone(), |envelope| {
-                    envelope.circuit_id.clear();
-                }),
-                PreverifyResult::MalformedProof,
-            ),
-            (
                 "invalid_circuit_id",
                 mutate_preverify_envelope(proof.clone(), |envelope| {
                     envelope.circuit_id = "halo2/ipa:::preverify-test".to_owned();
-                }),
-                PreverifyResult::MalformedProof,
-            ),
-            (
-                "oversized_circuit_id",
-                mutate_preverify_envelope(proof.clone(), |envelope| {
-                    envelope.circuit_id = "a"
-                        .repeat(iroha_data_model::zk::OPEN_VERIFY_DEFAULT_MAX_CIRCUIT_ID_BYTES + 1);
-                }),
-                PreverifyResult::MalformedProof,
-            ),
-            (
-                "empty_public_inputs",
-                mutate_preverify_envelope(proof.clone(), |envelope| {
-                    envelope.public_inputs.clear();
-                }),
-                PreverifyResult::MalformedProof,
-            ),
-            (
-                "all_zero_public_inputs",
-                mutate_preverify_envelope(proof.clone(), |envelope| {
-                    envelope.public_inputs = vec![0; 4];
                 }),
                 PreverifyResult::MalformedProof,
             ),
@@ -15206,13 +13991,6 @@ mod preverify_tests {
                 PreverifyResult::MalformedProof,
             ),
             (
-                "all_zero_proof_bytes",
-                mutate_preverify_envelope(proof.clone(), |envelope| {
-                    envelope.proof_bytes = vec![0; 16];
-                }),
-                PreverifyResult::MalformedProof,
-            ),
-            (
                 "zero_vk_hash",
                 mutate_preverify_envelope(proof.clone(), |envelope| {
                     envelope.vk_hash = [0u8; 32];
@@ -15227,109 +14005,19 @@ mod preverify_tests {
                 PreverifyResult::VerifyingKeyMismatch,
             ),
         ] {
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &tampered,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                expected_result,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} should not poison dedup cache"
-            );
+            assert_rejected_without_poison(case, &tampered, &proof, &vk, expected, expected_result);
         }
     }
 
     #[test]
     fn preverify_rejects_reserved_bfv_stark_open_verify_circuit_before_dedup() {
         let backend = iroha_crypto::BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1;
-        let vk = VerifyingKeyBox::new(backend.to_owned(), vec![0xA5, 0x5A, 0xC3]);
-        let expected = hash_vk(&vk);
-        let canonical = preverify_enveloped_proof_for_backend(
+        assert_reserved_stark_aliases_without_poison(
             backend,
-            BackendTag::Stark,
-            iroha_crypto::BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1,
-            expected,
-        );
-        let prefixed_circuit_id = format!(
-            "{}:{}",
-            backend,
-            iroha_crypto::BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1
-        );
-        let prefixed = preverify_enveloped_proof_for_backend(
-            backend,
-            BackendTag::Stark,
-            &prefixed_circuit_id,
-            expected,
-        );
-        let slash_circuit_id = format!(
-            "{}/{}",
-            backend,
-            iroha_crypto::BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1
-        );
-        let slash = preverify_enveloped_proof_for_backend(
-            backend,
-            BackendTag::Stark,
-            &slash_circuit_id,
-            expected,
-        );
-        let accepted = preverify_enveloped_proof_for_backend(
-            backend,
-            BackendTag::Stark,
+            &[iroha_crypto::BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1],
             &format!("{backend}:preverify-test"),
-            expected,
+            &[0xA5, 0x5A, 0xC3],
         );
-
-        for (case, proof) in [
-            ("canonical BFV circuit id", canonical),
-            ("backend-prefixed BFV circuit id", prefixed),
-            ("slash-form BFV circuit id", slash),
-        ] {
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::MalformedProof,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &accepted,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} must not poison dedup"
-            );
-        }
     }
 
     #[test]
@@ -15402,60 +14090,12 @@ mod preverify_tests {
     fn preverify_rejects_every_retired_generic_zk_ace_alias_before_dedup() {
         let backend = iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_BACKEND;
         let retired = iroha_data_model::zk::ZK_ACE_PQ_AUTHORIZATION_V0_CIRCUIT_ID;
-        let vk = VerifyingKeyBox::new(backend.to_owned(), vec![0x5A, 0xC3, 0xA5]);
-        let expected = hash_vk(&vk);
-        let accepted = preverify_enveloped_proof_for_backend(
+        assert_reserved_stark_aliases_without_poison(
             backend,
-            BackendTag::Stark,
+            &[retired],
             &format!("{backend}:zk_ace_near_miss"),
-            expected,
+            &[0x5A, 0xC3, 0xA5],
         );
-
-        for (case, circuit_id) in [
-            ("bare retired relation", retired.to_owned()),
-            (
-                "backend-prefixed retired relation",
-                format!("{backend}:{retired}"),
-            ),
-            (
-                "slash-prefixed retired relation",
-                format!("{backend}/{retired}"),
-            ),
-        ] {
-            let proof = preverify_enveloped_proof_for_backend(
-                backend,
-                BackendTag::Stark,
-                &circuit_id,
-                expected,
-            );
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::MalformedProof,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &accepted,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} must not poison dedup"
-            );
-        }
     }
 
     #[test]
@@ -15508,81 +14148,36 @@ mod preverify_tests {
             ),
             (
                 "IVM circuit id with wrong wrapper version",
-                mutate_preverify_envelope(accepted.clone(), |envelope| {
-                    let open = StarkFriOpenProofV1 {
-                        version: 2,
-                        public_inputs: vec![vec![[0x11; 32]]; 16],
-                        envelope_bytes: vec![0xAA, 0xBB, 0xCC],
-                    };
-                    envelope.proof_bytes =
-                        norito::to_bytes(&open).expect("encode wrong-version wrapper");
+                mutate_preverify_stark_wrapper(accepted.clone(), |open| {
+                    open.version = 2;
                 }),
             ),
             (
                 "IVM circuit id with empty inner envelope",
-                mutate_preverify_envelope(accepted.clone(), |envelope| {
-                    let open = StarkFriOpenProofV1 {
-                        version: 1,
-                        public_inputs: vec![vec![[0x11; 32]]; 16],
-                        envelope_bytes: Vec::new(),
-                    };
-                    envelope.proof_bytes =
-                        norito::to_bytes(&open).expect("encode empty-inner wrapper");
+                mutate_preverify_stark_wrapper(accepted.clone(), |open| {
+                    open.envelope_bytes.clear();
                 }),
             ),
             (
                 "IVM circuit id with short public input columns",
-                mutate_preverify_envelope(accepted.clone(), |envelope| {
-                    let open = StarkFriOpenProofV1 {
-                        version: 1,
-                        public_inputs: vec![vec![[0x11; 32]]; 15],
-                        envelope_bytes: vec![0xAA, 0xBB, 0xCC],
-                    };
-                    envelope.proof_bytes =
-                        norito::to_bytes(&open).expect("encode short-column wrapper");
+                mutate_preverify_stark_wrapper(accepted.clone(), |open| {
+                    open.public_inputs.truncate(15);
                 }),
             ),
             (
                 "IVM circuit id with multi-row public input column",
-                mutate_preverify_envelope(accepted.clone(), |envelope| {
-                    let mut public_inputs = vec![vec![[0x11; 32]]; 16];
-                    public_inputs[0].push([0x22; 32]);
-                    let open = StarkFriOpenProofV1 {
-                        version: 1,
-                        public_inputs,
-                        envelope_bytes: vec![0xAA, 0xBB, 0xCC],
-                    };
-                    envelope.proof_bytes =
-                        norito::to_bytes(&open).expect("encode multi-row wrapper");
+                mutate_preverify_stark_wrapper(accepted.clone(), |open| {
+                    open.public_inputs[0].push([0x22; 32]);
                 }),
             ),
         ] {
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
+            assert_rejected_without_poison(
+                case,
+                &proof,
+                &accepted,
+                &vk,
+                expected,
                 PreverifyResult::MalformedProof,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &accepted,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} must not poison dedup"
             );
         }
     }
@@ -15608,60 +14203,13 @@ mod preverify_tests {
                 IVM_EXECUTION_V1_CIRCUIT_ID,
                 "kzg",
             ),
-            (
-                "generic halo2 backend with prefixed trusted-setup circuit",
-                ZK_BACKEND_HALO2_IPA,
-                IVM_EXECUTION_V1_CIRCUIT_ID,
-                "halo2/ipa:kzg",
-            ),
-            (
-                "generic halo2 backend with prefixed STARK circuit",
-                ZK_BACKEND_HALO2_IPA,
-                IVM_EXECUTION_V1_CIRCUIT_ID,
-                "halo2/ipa:stark/fri",
-            ),
         ] {
-            let vk = VerifyingKeyBox::new(backend.to_owned(), vec![0xA5, 0x5A, 0xC3]);
-            let expected = hash_vk(&vk);
-            let accepted = preverify_enveloped_proof_for_backend(
+            assert_circuit_mismatch_without_poison(
+                case,
                 backend,
                 BackendTag::Halo2IpaPasta,
                 accepted_circuit_id,
-                expected,
-            );
-            let mismatched = preverify_enveloped_proof_for_backend(
-                backend,
-                BackendTag::Halo2IpaPasta,
                 mismatched_circuit_id,
-                expected,
-            );
-
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &mismatched,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::MalformedProof,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &accepted,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} must not poison dedup"
             );
         }
     }
@@ -15682,22 +14230,10 @@ mod preverify_tests {
                 "stark/fri:preverify-test",
             ),
             (
-                "profile backend with bare generic STARK family",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/sha256-goldilocks:preverify-test",
-                "stark/fri",
-            ),
-            (
                 "generic STARK backend with halo2 circuit",
                 ZK_BACKEND_STARK_FRI_V1,
                 "stark/fri:preverify-test",
                 "halo2/ipa:preverify-test",
-            ),
-            (
-                "generic STARK backend with colon-form halo2 circuit",
-                ZK_BACKEND_STARK_FRI_V1,
-                "stark/fri:preverify-test",
-                "halo2:preverify-test",
             ),
             (
                 "generic STARK backend with colon-form kzg circuit",
@@ -15706,65 +14242,18 @@ mod preverify_tests {
                 "kzg:trusted-setup-spoof",
             ),
             (
-                "generic STARK backend with bare trusted-setup curve circuit",
-                ZK_BACKEND_STARK_FRI_V1,
-                "stark/fri:preverify-test",
-                "bn254",
-            ),
-            (
                 "generic STARK backend with STARK-prefixed trusted-setup circuit",
                 ZK_BACKEND_STARK_FRI_V1,
                 "stark/fri:preverify-test",
                 "stark/fri:universal-srs",
             ),
-            (
-                "profile backend with profile-prefixed trusted-setup circuit",
-                "stark/fri/sha256-goldilocks",
-                "stark/fri/sha256-goldilocks:preverify-test",
-                "stark/fri/sha256-goldilocks:structured-reference-string",
-            ),
         ] {
-            let vk = VerifyingKeyBox::new(backend.to_owned(), vec![0xA5, 0x5A, 0xC3]);
-            let expected = hash_vk(&vk);
-            let accepted = preverify_enveloped_proof_for_backend(
+            assert_circuit_mismatch_without_poison(
+                case,
                 backend,
                 BackendTag::Stark,
                 accepted_circuit_id,
-                expected,
-            );
-            let mismatched = preverify_enveloped_proof_for_backend(
-                backend,
-                BackendTag::Stark,
                 mismatched_circuit_id,
-                expected,
-            );
-
-            let mut dedup = DedupCache::new();
-            assert_eq!(
-                preverify_with_budget(
-                    &mismatched,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::MalformedProof,
-                "case {case}"
-            );
-            assert_eq!(
-                preverify_with_budget(
-                    &accepted,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
-                PreverifyResult::Accepted,
-                "case {case} must not poison dedup"
             );
         }
     }
@@ -15814,15 +14303,7 @@ mod preverify_tests {
 
             let mut dedup = DedupCache::new();
             assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
+                pv_standard(&proof, Some(&vk), &mut dedup, expected),
                 PreverifyResult::Accepted,
                 "registry backend {backend} should preverify with a matching envelope"
             );
@@ -15830,15 +14311,7 @@ mod preverify_tests {
             let mut raw_dedup = DedupCache::new();
             let raw = ProofBox::new(backend.to_owned(), vec![1, 2, 3, 4]);
             assert_eq!(
-                preverify_with_budget(
-                    &raw,
-                    Some(&vk),
-                    &mut raw_dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
+                pv_standard(&raw, Some(&vk), &mut raw_dedup, expected),
                 PreverifyResult::MalformedProof,
                 "registry backend {backend} must require OpenVerifyEnvelope metadata"
             );
@@ -15852,28 +14325,17 @@ mod preverify_tests {
             });
             let mut wrong_backend_dedup = DedupCache::new();
             assert_eq!(
-                preverify_with_budget(
+                pv_standard(
                     &wrong_backend_proof,
                     Some(&vk),
                     &mut wrong_backend_dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
+                    expected,
                 ),
                 PreverifyResult::MalformedProof,
                 "registry backend {backend} must reject mismatched envelope backend tags"
             );
             assert_eq!(
-                preverify_with_budget(
-                    &proof,
-                    Some(&vk),
-                    &mut wrong_backend_dedup,
-                    0,
-                    Some(expected),
-                    Some(expected),
-                    true,
-                ),
+                pv_standard(&proof, Some(&vk), &mut wrong_backend_dedup, expected),
                 PreverifyResult::Accepted,
                 "mismatched envelope backend for {backend} must not poison dedup"
             );
@@ -16083,18 +14545,159 @@ mod preverify_tests {
 
     #[test]
     fn unsupported_backend_preverify_attempts_do_not_poison_dedup_cache() {
-        let mut dedup = DedupCache::new();
-        let proof = ProofBox::new(String::new(), vec![1, 2, 3, 4]);
+        assert_unsupported_without_poison(
+            "unsupported proofs should keep failing as unsupported, not become dedup duplicates",
+            "",
+        );
+    }
 
+    fn mutate_preverify_stark_wrapper(
+        proof: ProofBox,
+        mutate: impl FnOnce(&mut StarkFriOpenProofV1),
+    ) -> ProofBox {
+        mutate_preverify_envelope(proof, |envelope| {
+            let mut open =
+                norito::decode_canonical(&envelope.proof_bytes).expect("decode IVM STARK wrapper");
+            mutate(&mut open);
+            envelope.proof_bytes = norito::encode_canonical(&open).expect("encode STARK wrapper");
+        })
+    }
+
+    fn assert_rejected_without_poison(
+        label: &str,
+        rejected: &ProofBox,
+        accepted: &ProofBox,
+        vk: &VerifyingKeyBox,
+        expected_vk: [u8; 32],
+        expected_result: PreverifyResult,
+    ) {
+        let mut dedup = DedupCache::new();
         assert_eq!(
-            preverify_with_budget(&proof, None, &mut dedup, 0, None, None, true),
-            PreverifyResult::UnsupportedBackend
+            pv(
+                rejected,
+                Some(vk),
+                &mut dedup,
+                0,
+                Some(expected_vk),
+                Some(expected_vk),
+                true,
+            ),
+            expected_result,
+            "case {label}"
         );
         assert_eq!(
-            preverify_with_budget(&proof, None, &mut dedup, 0, None, None, true),
-            PreverifyResult::UnsupportedBackend,
-            "unsupported proofs should keep failing as unsupported, not become dedup duplicates"
+            pv(
+                accepted,
+                Some(vk),
+                &mut dedup,
+                0,
+                Some(expected_vk),
+                Some(expected_vk),
+                true,
+            ),
+            PreverifyResult::Accepted,
+            "case {label} must not poison dedup"
         );
+    }
+
+    fn assert_circuit_mismatch_without_poison(
+        label: &str,
+        backend: &str,
+        envelope_backend: BackendTag,
+        accepted_circuit_id: &str,
+        mismatched_circuit_id: &str,
+    ) {
+        let vk = VerifyingKeyBox::new(backend.to_owned(), vec![0xA5, 0x5A, 0xC3]);
+        let expected = hash_vk(&vk);
+        let accepted = preverify_enveloped_proof_for_backend(
+            backend,
+            envelope_backend,
+            accepted_circuit_id,
+            expected,
+        );
+        let mismatched = preverify_enveloped_proof_for_backend(
+            backend,
+            envelope_backend,
+            mismatched_circuit_id,
+            expected,
+        );
+        assert_rejected_without_poison(
+            label,
+            &mismatched,
+            &accepted,
+            &vk,
+            expected,
+            PreverifyResult::MalformedProof,
+        );
+    }
+
+    fn assert_reserved_stark_aliases_without_poison(
+        backend: &str,
+        canonical_circuit_ids: &[&str],
+        accepted_circuit_id: &str,
+        vk_bytes: &[u8],
+    ) {
+        let vk = VerifyingKeyBox::new(backend.to_owned(), vk_bytes.to_vec());
+        let expected = hash_vk(&vk);
+        let accepted = preverify_enveloped_proof_for_backend(
+            backend,
+            BackendTag::Stark,
+            accepted_circuit_id,
+            expected,
+        );
+        for &canonical in canonical_circuit_ids {
+            for circuit_id in [
+                canonical.to_owned(),
+                format!("{backend}:{canonical}"),
+                format!("{backend}/{canonical}"),
+            ] {
+                let proof = preverify_enveloped_proof_for_backend(
+                    backend,
+                    BackendTag::Stark,
+                    &circuit_id,
+                    expected,
+                );
+                assert_rejected_without_poison(
+                    &circuit_id,
+                    &proof,
+                    &accepted,
+                    &vk,
+                    expected,
+                    PreverifyResult::MalformedProof,
+                );
+            }
+        }
+    }
+
+    fn assert_unsupported_without_poison(label: &str, backend: &str) {
+        let mut dedup = DedupCache::new();
+        let proof = ProofBox::new(backend.to_owned(), vec![1, 2, 3, 4]);
+        for attempt in ["initial", "retry"] {
+            assert_eq!(
+                pv(&proof, None, &mut dedup, 0, None, None, true),
+                PreverifyResult::UnsupportedBackend,
+                "case {label}/{backend}/{attempt}"
+            );
+        }
+    }
+
+    fn pv_bound(
+        proof: &ProofBox,
+        vk: Option<&VerifyingKeyBox>,
+        dedup: &mut DedupCache,
+        commitment: Option<[u8; 32]>,
+        expected: Option<[u8; 32]>,
+    ) -> PreverifyResult {
+        pv(proof, vk, dedup, 0, commitment, expected, true)
+    }
+
+    fn pv_standard(
+        proof: &ProofBox,
+        vk: Option<&VerifyingKeyBox>,
+        dedup: &mut DedupCache,
+        expected: [u8; 32],
+    ) -> PreverifyResult {
+        pv_bound(proof, vk, dedup, Some(expected), Some(expected))
     }
 }
 

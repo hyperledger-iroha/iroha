@@ -1,5 +1,17 @@
 //! DA ingest and persistence tests.
 
+macro_rules! da_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use core::convert::TryInto;
 use std::{
     cell::Cell,
@@ -160,13 +172,7 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
         .expect("second compute job should start");
     assert_ne!(first, second);
     assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
-    assert!(
-        matches!(
-            started_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ),
-        "a third physical compute job must wait for configured capacity"
-    );
+    da_exact_check!(bool => matches!( started_rx.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout) ), "a third physical compute job must wait for configured capacity");
 
     release_senders[first]
         .take()
@@ -212,10 +218,7 @@ async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() 
         .await
         .expect_err("aborted request task should not complete normally");
     assert!(join_error.is_cancelled());
-    assert!(
-        limiter.clone().try_acquire_owned().is_err(),
-        "request cancellation must not release capacity while physical work continues"
-    );
+    da_exact_check!(bool => limiter.clone().try_acquire_owned().is_err(), "request cancellation must not release capacity while physical work continues");
 
     release_tx.send(()).expect("release physical compute job");
     let permit = tokio::time::timeout(Duration::from_secs(2), limiter.clone().acquire_owned())
@@ -227,24 +230,15 @@ async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() 
 
 #[test]
 fn checked_fixture_ed25519_keypair_uses_fallible_seed_derivation() {
-    assert_eq!(
-        checked_fixture_ed25519_keypair(0x50).algorithm(),
-        Algorithm::Ed25519
-    );
-    assert!(
-        KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-        "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
-    );
+    da_exact_check!(eq => checked_fixture_ed25519_keypair(0x50).algorithm(), Algorithm::Ed25519);
+    da_exact_check!(bool => KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(), "checked Ed25519 seed derivation must reject weak all-zero fixture seeds");
 }
 
 #[test]
 fn replay_cursor_temp_path_keeps_suffixes() {
     let base = Path::new("/var/lib/iroha/replay_cursors.norito.json");
     let tmp = persistence::replay_cursor_temp_path(base);
-    assert_eq!(
-        tmp,
-        Path::new("/var/lib/iroha/replay_cursors.norito.json.tmp")
-    );
+    da_exact_check!(eq => tmp, Path::new("/var/lib/iroha/replay_cursors.norito.json.tmp"));
 }
 
 // Error-envelope negotiation coverage is kept in an included child so this
@@ -383,10 +377,7 @@ fn da_spool_batch_reports_action_panic_as_error() {
     let error = report.actions()[0]
         .error()
         .expect("panic must be reported as an action error");
-    assert!(
-        error.contains("panicked") && error.contains("panic during DA spool action"),
-        "unexpected panic report: {error}"
-    );
+    da_exact_check!(bool => error.contains("panicked") && error.contains("panic during DA spool action"), "unexpected panic report: {error}");
     assert_eq!(report.actions()[1].kind(), "receipt_log");
     assert!(report.actions()[1].error().is_none());
 
@@ -417,10 +408,7 @@ async fn da_spooler_reports_action_panic_before_ack() {
     let error = report.actions()[0]
         .error()
         .expect("panic must be reported before acknowledgement");
-    assert!(
-        error.contains("panicked") && error.contains("non-string panic payload"),
-        "unexpected panic report: {error}"
-    );
+    da_exact_check!(bool => error.contains("panicked") && error.contains("non-string panic payload"), "unexpected panic report: {error}");
     let response = da_spool_rejection_response(&report, ResponseFormat::Json)
         .expect("panic report must fail closed");
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -504,10 +492,7 @@ fn load_manifest_from_spool_rejects_manifest_shaped_directory() {
         .expect_err("manifest-shaped directory must fail closed");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("is not a regular file"),
-        "unexpected error: {err}"
-    );
+    da_exact_check!(bool => err.to_string().contains("is not a regular file"), "unexpected error: {err}");
 }
 
 #[test]
@@ -589,10 +574,7 @@ fn load_manifest_from_spool_rejects_ticket_shard_symlink() {
         .expect_err("ticket shard symlink must fail closed");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("DA spool path"),
-        "unexpected ticket shard error: {err}"
-    );
+    da_exact_check!(bool => err.to_string().contains("DA spool path"), "unexpected ticket shard error: {err}");
 }
 
 #[test]
@@ -622,10 +604,7 @@ fn load_pdp_commitment_from_spool_rejects_commitment_shaped_directory() {
         .expect_err("PDP-shaped directory must fail closed");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("is not a regular file"),
-        "unexpected error: {err}"
-    );
+    da_exact_check!(bool => err.to_string().contains("is not a regular file"), "unexpected error: {err}");
 }
 
 #[cfg(unix)]
@@ -643,21 +622,9 @@ fn load_pdp_commitment_from_spool_rejects_spool_dir_symlink() {
         .expect_err("symlinked PDP spool root must reject");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("DA spool path"),
-        "unexpected PDP load error: {err}"
-    );
-    assert!(
-        fs::symlink_metadata(&spool)
-            .expect("inspect spool symlink")
-            .file_type()
-            .is_symlink(),
-        "failed load should leave spool symlink visible"
-    );
-    assert!(
-        target.exists(),
-        "spool symlink target should not be removed"
-    );
+    da_exact_check!(bool => err.to_string().contains("DA spool path"), "unexpected PDP load error: {err}");
+    da_exact_check!(bool => fs::symlink_metadata(&spool) .expect("inspect spool symlink") .file_type() .is_symlink(), "failed load should leave spool symlink visible");
+    da_exact_check!(bool => target.exists(), "spool symlink target should not be removed");
 }
 
 #[test]
@@ -704,12 +671,7 @@ fn manifest_response_pdp_header_is_optional_when_missing() {
     )
     .expect("missing PDP commitment should remain optional");
 
-    assert!(
-        !response
-            .headers()
-            .contains_key(HeaderName::from_static(HEADER_SORA_PDP_COMMITMENT)),
-        "missing PDP commitment must not attach a header"
-    );
+    da_exact_check!(bool => !response .headers() .contains_key(HeaderName::from_static(HEADER_SORA_PDP_COMMITMENT)), "missing PDP commitment must not attach a header");
 }
 
 #[test]
@@ -933,35 +895,14 @@ fn taikai_ingest_tags_include_availability_and_cache_hint() {
         String::from_utf8(entry.value.clone()).expect("utf8 value")
     }
 
-    assert_eq!(
-        value_for(&metadata, taikai::META_TAIKAI_AVAILABILITY_CLASS),
-        "cold"
-    );
+    da_exact_check!(eq => value_for(&metadata, taikai::META_TAIKAI_AVAILABILITY_CLASS), "cold");
     assert_eq!(value_for(&metadata, taikai::META_DA_PROOF_TIER), "warm");
-    assert_eq!(
-        value_for(&metadata, taikai::META_TAIKAI_REPLICATION_REPLICAS),
-        "4"
-    );
-    assert_eq!(
-        value_for(&metadata, taikai::META_TAIKAI_REPLICATION_STORAGE),
-        "warm"
-    );
-    assert_eq!(
-        value_for(&metadata, taikai::META_TAIKAI_REPLICATION_HOT_SECS),
-        "3600"
-    );
-    assert_eq!(
-        value_for(&metadata, taikai::META_TAIKAI_REPLICATION_COLD_SECS),
-        "43200"
-    );
-    assert_eq!(
-        value_for(&metadata, taikai::META_DA_PDP_SAMPLE_WINDOW),
-        "32"
-    );
-    assert_eq!(
-        value_for(&metadata, taikai::META_DA_POTR_SAMPLE_WINDOW),
-        "32"
-    );
+    da_exact_check!(eq => value_for(&metadata, taikai::META_TAIKAI_REPLICATION_REPLICAS), "4");
+    da_exact_check!(eq => value_for(&metadata, taikai::META_TAIKAI_REPLICATION_STORAGE), "warm");
+    da_exact_check!(eq => value_for(&metadata, taikai::META_TAIKAI_REPLICATION_HOT_SECS), "3600");
+    da_exact_check!(eq => value_for(&metadata, taikai::META_TAIKAI_REPLICATION_COLD_SECS), "43200");
+    da_exact_check!(eq => value_for(&metadata, taikai::META_DA_PDP_SAMPLE_WINDOW), "32");
+    da_exact_check!(eq => value_for(&metadata, taikai::META_DA_POTR_SAMPLE_WINDOW), "32");
 
     let cache_hint_entry = metadata
         .items
@@ -970,40 +911,12 @@ fn taikai_ingest_tags_include_availability_and_cache_hint() {
         .expect("cache hint entry");
     let cache_hint: Value = json::from_slice(&cache_hint_entry.value).expect("cache hint json");
     let hint = cache_hint.as_object().expect("cache hint object");
-    assert_eq!(
-        hint.get("event").and_then(Value::as_str).expect("event id"),
-        "global-keynote"
-    );
-    assert_eq!(
-        hint.get("stream")
-            .and_then(Value::as_str)
-            .expect("stream id"),
-        "stage-a"
-    );
-    assert_eq!(
-        hint.get("rendition")
-            .and_then(Value::as_str)
-            .expect("rendition id"),
-        "1080p"
-    );
-    assert_eq!(
-        hint.get("sequence")
-            .and_then(Value::as_u64)
-            .expect("sequence"),
-        42
-    );
-    assert_eq!(
-        hint.get("payload_len")
-            .and_then(Value::as_u64)
-            .expect("payload_len"),
-        1024
-    );
-    assert_eq!(
-        hint.get("payload_blake3_hex")
-            .and_then(Value::as_str)
-            .expect("digest"),
-        hex::encode(payload_digest.as_ref())
-    );
+    da_exact_check!(eq => hint.get("event").and_then(Value::as_str).expect("event id"), "global-keynote");
+    da_exact_check!(eq => hint.get("stream") .and_then(Value::as_str) .expect("stream id"), "stage-a");
+    da_exact_check!(eq => hint.get("rendition") .and_then(Value::as_str) .expect("rendition id"), "1080p");
+    da_exact_check!(eq => hint.get("sequence") .and_then(Value::as_u64) .expect("sequence"), 42);
+    da_exact_check!(eq => hint.get("payload_len") .and_then(Value::as_u64) .expect("payload_len"), 1024);
+    da_exact_check!(eq => hint.get("payload_blake3_hex") .and_then(Value::as_str) .expect("digest"), hex::encode(payload_digest.as_ref()));
 }
 
 fn taikai_manifest_fixture() -> (DaIngestRequest, ManifestArtifacts) {
@@ -1424,18 +1337,9 @@ fn compute_da_manifest_artifacts_builds_canonical_pipeline_outputs() {
 
     assert_eq!(computed.proof_scheme, DaProofScheme::MerkleSha256);
     assert_eq!(computed.canonical_payload, request.payload);
-    assert_eq!(
-        computed.manifest.manifest.retention_policy,
-        computed.enforced_retention
-    );
-    assert_eq!(
-        computed.manifest.manifest.total_size,
-        computed.canonical_payload.len() as u64
-    );
-    assert_eq!(
-        computed.chunk_store.payload_len(),
-        computed.canonical_payload.len() as u64
-    );
+    da_exact_check!(eq => computed.manifest.manifest.retention_policy, computed.enforced_retention);
+    da_exact_check!(eq => computed.manifest.manifest.total_size, computed.canonical_payload.len() as u64);
+    da_exact_check!(eq => computed.chunk_store.payload_len(), computed.canonical_payload.len() as u64);
     assert!(computed.taikai_ssm_payload.is_none());
     assert!(computed.taikai_trm_payload.is_none());
     assert!(computed.queued_at_secs > 0);
@@ -1469,15 +1373,9 @@ fn compute_da_manifest_artifacts_authenticates_before_lane_lookup() {
 
     let valid_lane_error = compute_error(&invalid_signature_valid_lane);
     let unknown_lane_error = compute_error(&invalid_signature_unknown_lane);
-    assert_eq!(
-        unknown_lane_error, valid_lane_error,
-        "an invalid signature must not reveal whether its lane is active"
-    );
+    da_exact_check!(eq => unknown_lane_error, valid_lane_error, "an invalid signature must not reveal whether its lane is active");
     assert_eq!(unknown_lane_error.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        unknown_lane_error.1,
-        "DA ingest request signature is invalid"
-    );
+    da_exact_check!(eq => unknown_lane_error.1, "DA ingest request signature is invalid");
 
     let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
     invalid_signature_unknown_lane.signatures[0].signature = checked_signature(
@@ -1564,30 +1462,15 @@ fn validate_request_rejects_unbounded_erasure_work_before_allocation() {
 
     let mut request = sample_request();
     request.erasure_profile.data_shards = MAX_DATA_SHARDS + 1;
-    assert_eq!(
-        validate_request(&request, &canonical)
-            .expect_err("excess data shards must reject")
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    da_exact_check!(eq => validate_request(&request, &canonical) .expect_err("excess data shards must reject") .0, StatusCode::BAD_REQUEST);
 
     let mut request = sample_request();
     request.erasure_profile.parity_shards = MAX_PARITY_SHARDS + 1;
-    assert_eq!(
-        validate_request(&request, &canonical)
-            .expect_err("excess parity shards must reject")
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    da_exact_check!(eq => validate_request(&request, &canonical) .expect_err("excess parity shards must reject") .0, StatusCode::BAD_REQUEST);
 
     let mut request = sample_request();
     request.erasure_profile.row_parity_stripes = MAX_ROW_PARITY_STRIPES + 1;
-    assert_eq!(
-        validate_request(&request, &canonical)
-            .expect_err("excess row parity must reject")
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    da_exact_check!(eq => validate_request(&request, &canonical) .expect_err("excess row parity must reject") .0, StatusCode::BAD_REQUEST);
 
     let mut request = sample_request();
     request.total_size = MAX_CANONICAL_PAYLOAD_BYTES;
@@ -1668,10 +1551,7 @@ fn fingerprint_changes_with_client_blob_id() {
     let request = sample_request();
     let mut other = request.clone();
     other.client_blob_id = BlobDigest::from_hash(blake3::hash(b"different"));
-    assert_ne!(
-        fingerprint_for_request(&request),
-        fingerprint_for_request(&other)
-    );
+    da_exact_check!(ne => fingerprint_for_request(&request), fingerprint_for_request(&other));
 }
 
 #[test]
@@ -1743,10 +1623,7 @@ fn lane_proof_scheme_rejects_stale_geometry_only_lane() {
     ]);
     let mut nexus = nexus_with_catalog(authoritative_catalog);
     nexus.lane_config = ConfigLaneConfig::from_catalog(&stale_geometry_catalog);
-    assert!(
-        nexus.lane_config.entry(stale_lane).is_some(),
-        "test must seed derived geometry for the removed lane"
-    );
+    da_exact_check!(bool => nexus.lane_config.entry(stale_lane).is_some(), "test must seed derived geometry for the removed lane");
 
     let err = lane_proof_scheme(&nexus, stale_lane, 1)
         .expect_err("stale geometry-only lane must not resolve a proof scheme");
@@ -1852,24 +1729,15 @@ fn taikai_envelope_generation_computes_pointers() {
 
     let mut cursor = std::io::Cursor::new(&artifacts.envelope_bytes);
     let envelope: TaikaiSegmentEnvelopeV1 = Decode::decode(&mut cursor).expect("decode envelope");
-    assert_eq!(
-        envelope.event_id.as_name(),
-        &Name::from_str("global-keynote").unwrap()
-    );
+    da_exact_check!(eq => envelope.event_id.as_name(), &Name::from_str("global-keynote").unwrap());
     assert_eq!(envelope.segment_sequence, 42);
-    assert_eq!(
-        envelope.ingest.chunk_count,
-        chunk_store.chunks().len() as u32
-    );
+    da_exact_check!(eq => envelope.ingest.chunk_count, chunk_store.chunks().len() as u32);
     assert!(envelope.ingest.car.cid_multibase.starts_with('b'));
 
     let indexes: TaikaiEnvelopeIndexes =
         norito::json::from_slice(&artifacts.indexes_json).expect("decode indexes");
     assert_eq!(indexes.time_key.event_id, envelope.event_id);
-    assert_eq!(
-        indexes.cid_key.cid_multibase,
-        envelope.ingest.car.cid_multibase
-    );
+    da_exact_check!(eq => indexes.cid_key.cid_multibase, envelope.ingest.car.cid_multibase);
 }
 
 #[test]
@@ -2059,24 +1927,9 @@ fn taikai_artifact_persistence_rejects_spool_dir_symlink() {
     .expect_err("symlinked Taikai spool root must reject artifact persistence");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("Taikai spool directory"),
-        "unexpected Taikai spool error: {err}"
-    );
-    assert!(
-        fs::symlink_metadata(&spool_link)
-            .expect("inspect Taikai spool symlink")
-            .file_type()
-            .is_symlink(),
-        "failed persistence should leave Taikai spool symlink visible"
-    );
-    assert_eq!(
-        fs::read_dir(&target)
-            .expect("read Taikai target directory")
-            .count(),
-        0,
-        "symlink target must not receive Taikai artifacts"
-    );
+    da_exact_check!(bool => err.to_string().contains("Taikai spool directory"), "unexpected Taikai spool error: {err}");
+    da_exact_check!(bool => fs::symlink_metadata(&spool_link) .expect("inspect Taikai spool symlink") .file_type() .is_symlink(), "failed persistence should leave Taikai spool symlink visible");
+    da_exact_check!(eq => fs::read_dir(&target) .expect("read Taikai target directory") .count(), 0, "symlink target must not receive Taikai artifacts");
 }
 
 #[test]
@@ -2118,10 +1971,7 @@ fn taikai_artifact_persistence_converges_under_same_process_writers() {
     let first = paths.first().expect("at least one writer");
     assert!(paths.iter().all(|path| path == first));
     assert_eq!(fs::read(first).expect("read Taikai envelope"), b"envelope");
-    assert!(
-        temp_artifact_names(&dir.path().join(TAIKAI_SPOOL_SUBDIR)).is_empty(),
-        "concurrent Taikai install should not leave temp artifacts"
-    );
+    da_exact_check!(bool => temp_artifact_names(&dir.path().join(TAIKAI_SPOOL_SUBDIR)).is_empty(), "concurrent Taikai install should not leave temp artifacts");
 }
 
 #[derive(Default)]
@@ -2282,11 +2132,7 @@ async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) 
 async fn replace_path_with_symlink(path: &Path, target_contents: &[u8]) -> PathBuf {
     use std::os::unix::fs::symlink;
     if let Err(err) = async_fs::remove_file(path).await {
-        assert_eq!(
-            err.kind(),
-            ErrorKind::NotFound,
-            "failed to remove existing path before symlink replacement: {err}"
-        );
+        da_exact_check!(eq => err.kind(), ErrorKind::NotFound, "failed to remove existing path before symlink replacement: {err}");
     }
     let target = path.with_extension("symlink-target");
     async_fs::write(&target, target_contents)
@@ -2298,13 +2144,7 @@ async fn replace_path_with_symlink(path: &Path, target_contents: &[u8]) -> PathB
 
 #[cfg(unix)]
 fn assert_path_remains_symlink(path: &Path, target: &Path) {
-    assert!(
-        fs::symlink_metadata(path)
-            .expect("inspect symlink")
-            .file_type()
-            .is_symlink(),
-        "failed validation should leave symlink visible for operator repair"
-    );
+    da_exact_check!(bool => fs::symlink_metadata(path) .expect("inspect symlink") .file_type() .is_symlink(), "failed validation should leave symlink visible for operator repair");
     assert!(target.exists(), "symlink target should not be removed");
 }
 
@@ -2402,18 +2242,9 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].base_id(), base_id);
     let payload: Value = norito::json::from_str(pending[0].body()).expect("payload json");
-    assert_eq!(
-        payload.get("envelope_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"envelope-bytes")).as_deref()
-    );
-    assert_eq!(
-        payload.get("ssm_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"ssm-bytes")).as_deref()
-    );
-    assert_eq!(
-        payload.get("trm_base64").and_then(Value::as_str),
-        Some(BASE64.encode(&trm_bytes)).as_deref()
-    );
+    da_exact_check!(eq => payload.get("envelope_base64").and_then(Value::as_str), Some(BASE64.encode(b"envelope-bytes")).as_deref());
+    da_exact_check!(eq => payload.get("ssm_base64").and_then(Value::as_str), Some(BASE64.encode(b"ssm-bytes")).as_deref());
+    da_exact_check!(eq => payload.get("trm_base64").and_then(Value::as_str), Some(BASE64.encode(&trm_bytes)).as_deref());
     assert_eq!(payload.get("lineage_hint"), Some(&lineage_value));
     let request_capture = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
@@ -2422,20 +2253,14 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         .await
         .expect("request capture after collection");
     assert_eq!(capture_contents, pending[0].body());
-    assert!(
-        temp_artifact_names(&spool_dir).is_empty(),
-        "request capture persistence should not leave temporary artifacts"
-    );
+    da_exact_check!(bool => temp_artifact_names(&spool_dir).is_empty(), "request capture persistence should not leave temporary artifacts");
 
     let pending_again = collect_pending_uploads(&spool_dir)
         .await
         .expect("collect pending idempotently");
     assert_eq!(pending_again.len(), 1);
     assert_eq!(pending_again[0].body(), pending[0].body());
-    assert!(
-        temp_artifact_names(&spool_dir).is_empty(),
-        "idempotent request capture persistence should not leave temporary artifacts"
-    );
+    da_exact_check!(bool => temp_artifact_names(&spool_dir).is_empty(), "idempotent request capture persistence should not leave temporary artifacts");
 
     let sender = MockAnchorSender::default();
     process_batch(&spool_dir, &anchor_cfg, &sender)
@@ -2484,23 +2309,11 @@ async fn taikai_anchor_processing_reports_anchor_delivery_failure() {
         .await
         .expect_err("anchor delivery failure should fail batch processing");
 
-    assert!(
-        err.contains("failed to deliver Taikai envelope"),
-        "unexpected process error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "delivery error should identify affected artifact: {err}"
-    );
-    assert!(
-        err.contains("anchor service unavailable"),
-        "delivery error should retain sender error context: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to deliver Taikai envelope"), "unexpected process error: {err}");
+    da_exact_check!(bool => err.contains(base_id), "delivery error should identify affected artifact: {err}");
+    da_exact_check!(bool => err.contains("anchor service unavailable"), "delivery error should retain sender error context: {err}");
     assert_eq!(sender.calls.lock().await.len(), 1);
-    assert!(
-        async_fs::metadata(&sentinel).await.is_err(),
-        "failed delivery must not mark the upload as anchored"
-    );
+    da_exact_check!(bool => async_fs::metadata(&sentinel).await.is_err(), "failed delivery must not mark the upload as anchored");
 
     let pending_after = collect_pending_uploads(&spool_dir)
         .await
@@ -2531,11 +2344,7 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
         .await
         .expect("collect pending before upload");
     assert_eq!(pending_before.len(), 2);
-    assert_ne!(
-        pending_before[0].body(),
-        pending_before[1].body(),
-        "test fixture bodies must identify which upload failed"
-    );
+    da_exact_check!(ne => pending_before[0].body(), pending_before[1].body(), "test fixture bodies must identify which upload failed");
 
     let anchor_cfg = DaTaikaiAnchor {
         endpoint: Url::parse("http://localhost/anchor").unwrap(),
@@ -2548,20 +2357,10 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
         .await
         .expect_err("first delivery failure should still be reported");
 
-    assert!(
-        err.contains("failed to deliver Taikai envelope"),
-        "unexpected process error: {err}"
-    );
-    assert!(
-        err.contains("anchor service unavailable for first upload"),
-        "delivery error should retain sender error context: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to deliver Taikai envelope"), "unexpected process error: {err}");
+    da_exact_check!(bool => err.contains("anchor service unavailable for first upload"), "delivery error should retain sender error context: {err}");
     let calls = sender.calls.lock().await.clone();
-    assert_eq!(
-        calls.len(),
-        2,
-        "batch processing must attempt later uploads after a delivery failure"
-    );
+    da_exact_check!(eq => calls.len(), 2, "batch processing must attempt later uploads after a delivery failure");
 
     let failed_base_id = pending_before
         .iter()
@@ -2574,28 +2373,15 @@ async fn taikai_anchor_processing_continues_after_anchor_delivery_failure() {
         .map(|pending| pending.base_id().to_string())
         .expect("successful upload body should come from pending set");
     assert_ne!(failed_base_id, succeeded_base_id);
-    assert!(
-        err.contains(&failed_base_id),
-        "delivery error should identify failed artifact: {err}"
-    );
+    da_exact_check!(bool => err.contains(&failed_base_id), "delivery error should identify failed artifact: {err}");
 
     let sentinel_path = |base_id: &str| {
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
         ))
     };
-    assert!(
-        async_fs::metadata(sentinel_path(&failed_base_id))
-            .await
-            .is_err(),
-        "failed delivery must not mark the upload as anchored"
-    );
-    assert!(
-        async_fs::metadata(sentinel_path(&succeeded_base_id))
-            .await
-            .is_ok(),
-        "later successful delivery should be marked as anchored"
-    );
+    da_exact_check!(bool => async_fs::metadata(sentinel_path(&failed_base_id)) .await .is_err(), "failed delivery must not mark the upload as anchored");
+    da_exact_check!(bool => async_fs::metadata(sentinel_path(&succeeded_base_id)) .await .is_ok(), "later successful delivery should be marked as anchored");
 
     let pending_after = collect_pending_uploads(&spool_dir)
         .await
@@ -2627,21 +2413,11 @@ async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
         .await
         .expect_err("delivery failures should fail batch processing");
 
-    assert!(
-        err.contains("failed to process 2 Taikai anchor uploads"),
-        "unexpected process error: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to process 2 Taikai anchor uploads"), "unexpected process error: {err}");
     for base_id in base_ids {
-        assert!(
-            err.contains(base_id),
-            "aggregate error should identify every failed artifact: {err}"
-        );
+        da_exact_check!(bool => err.contains(base_id), "aggregate error should identify every failed artifact: {err}");
     }
-    assert_eq!(
-        sender.calls.lock().await.len(),
-        2,
-        "batch processing must attempt every pending upload"
-    );
+    da_exact_check!(eq => sender.calls.lock().await.len(), 2, "batch processing must attempt every pending upload");
 
     let sentinel_path = |base_id: &str| {
         spool_dir.join(format!(
@@ -2649,10 +2425,7 @@ async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
         ))
     };
     for base_id in base_ids {
-        assert!(
-            async_fs::metadata(sentinel_path(base_id)).await.is_err(),
-            "failed delivery must not mark upload as anchored"
-        );
+        da_exact_check!(bool => async_fs::metadata(sentinel_path(base_id)).await.is_err(), "failed delivery must not mark upload as anchored");
     }
     let pending_after = collect_pending_uploads(&spool_dir)
         .await
@@ -2661,10 +2434,7 @@ async fn taikai_anchor_processing_reports_all_anchor_delivery_failures() {
         .iter()
         .map(|pending| pending.base_id().to_string())
         .collect();
-    assert_eq!(
-        pending_base_ids,
-        base_ids.into_iter().map(str::to_string).collect()
-    );
+    da_exact_check!(eq => pending_base_ids, base_ids.into_iter().map(str::to_string).collect());
 }
 
 #[tokio::test]
@@ -2716,16 +2486,9 @@ async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure()
         .await
         .expect_err("blocked first sentinel should still be reported");
 
-    assert!(
-        err.contains("failed to persist Taikai anchor sentinel"),
-        "unexpected process error: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to persist Taikai anchor sentinel"), "unexpected process error: {err}");
     let calls = sender.calls.lock().await.clone();
-    assert_eq!(
-        calls.len(),
-        2,
-        "batch processing must attempt later uploads after a sentinel failure"
-    );
+    da_exact_check!(eq => calls.len(), 2, "batch processing must attempt later uploads after a sentinel failure");
 
     let failed_base_id = pending_before
         .iter()
@@ -2738,46 +2501,23 @@ async fn taikai_anchor_processing_continues_after_sentinel_persistence_failure()
         .map(|pending| pending.base_id().to_string())
         .expect("successful upload body should come from pending set");
     assert_ne!(failed_base_id, succeeded_base_id);
-    assert!(
-        err.contains(&failed_base_id),
-        "sentinel error should identify failed artifact path: {err}"
-    );
+    da_exact_check!(bool => err.contains(&failed_base_id), "sentinel error should identify failed artifact path: {err}");
 
     let sentinel_path = |base_id: &str| {
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
         ))
     };
-    assert!(
-        async_fs::metadata(sentinel_path(&failed_base_id))
-            .await
-            .expect("failed sentinel path metadata")
-            .is_dir(),
-        "failed sentinel path should remain blocked for operator inspection"
-    );
-    assert!(
-        async_fs::metadata(sentinel_path(&succeeded_base_id))
-            .await
-            .is_ok(),
-        "later successful delivery should still be marked as anchored"
-    );
-    assert!(
-        temp_artifact_names(&spool_dir).is_empty(),
-        "failed sentinel persistence should clean up temporary artifacts"
-    );
+    da_exact_check!(bool => async_fs::metadata(sentinel_path(&failed_base_id)) .await .expect("failed sentinel path metadata") .is_dir(), "failed sentinel path should remain blocked for operator inspection");
+    da_exact_check!(bool => async_fs::metadata(sentinel_path(&succeeded_base_id)) .await .is_ok(), "later successful delivery should still be marked as anchored");
+    da_exact_check!(bool => temp_artifact_names(&spool_dir).is_empty(), "failed sentinel persistence should clean up temporary artifacts");
 
     let err = match collect_pending_uploads(&spool_dir).await {
         Ok(_) => panic!("blocked sentinel must reject later anchor collection"),
         Err(err) => err,
     };
-    assert!(
-        err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel_path(&failed_base_id).display().to_string()),
-        "error should identify non-file sentinel path: {err}"
-    );
+    da_exact_check!(bool => err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&sentinel_path(&failed_base_id).display().to_string()), "error should identify non-file sentinel path: {err}");
 }
 
 #[tokio::test]
@@ -2804,39 +2544,18 @@ async fn taikai_anchor_processing_rejects_unpersistable_sentinel_after_upload() 
         .await
         .expect_err("blocked sentinel should fail batch processing");
 
-    assert!(
-        err.contains("failed to persist Taikai anchor sentinel"),
-        "unexpected process error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel.display().to_string()),
-        "error should identify blocked sentinel path: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to persist Taikai anchor sentinel"), "unexpected process error: {err}");
+    da_exact_check!(bool => err.contains(&sentinel.display().to_string()), "error should identify blocked sentinel path: {err}");
     assert_eq!(sender.calls.lock().await.len(), 1);
-    assert!(
-        async_fs::metadata(&sentinel)
-            .await
-            .expect("sentinel path metadata")
-            .is_dir(),
-        "test sender should leave a directory at the sentinel path"
-    );
-    assert!(
-        temp_artifact_names(&spool_dir).is_empty(),
-        "failed sentinel persistence should clean up temporary artifacts"
-    );
+    da_exact_check!(bool => async_fs::metadata(&sentinel) .await .expect("sentinel path metadata") .is_dir(), "test sender should leave a directory at the sentinel path");
+    da_exact_check!(bool => temp_artifact_names(&spool_dir).is_empty(), "failed sentinel persistence should clean up temporary artifacts");
 
     let err = match collect_pending_uploads(&spool_dir).await {
         Ok(_) => panic!("non-file sentinel must reject later anchor collection"),
         Err(err) => err,
     };
-    assert!(
-        err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel.display().to_string()),
-        "error should identify non-file sentinel path: {err}"
-    );
+    da_exact_check!(bool => err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&sentinel.display().to_string()), "error should identify non-file sentinel path: {err}");
 }
 
 #[tokio::test]
@@ -2872,14 +2591,8 @@ async fn taikai_anchor_collection_rejects_malformed_base_id() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("malformed spool artifact id"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify malformed base id: {err}"
-    );
+    da_exact_check!(bool => err.contains("malformed spool artifact id"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(base_id), "error should identify malformed base id: {err}");
 }
 
 #[tokio::test]
@@ -2900,14 +2613,8 @@ async fn taikai_anchor_collection_rejects_non_file_sentinel() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel.display().to_string()),
-        "error should identify non-file sentinel path: {err}"
-    );
+    da_exact_check!(bool => err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&sentinel.display().to_string()), "error should identify non-file sentinel path: {err}");
 }
 
 #[cfg(unix)]
@@ -2927,14 +2634,8 @@ async fn taikai_anchor_collection_rejects_symlinked_sentinel() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai anchor sentinel") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&sentinel.display().to_string()),
-        "error should identify symlinked sentinel path: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai anchor sentinel") && err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&sentinel.display().to_string()), "error should identify symlinked sentinel path: {err}");
     assert_path_remains_symlink(&sentinel, &target);
 }
 
@@ -2955,10 +2656,7 @@ async fn taikai_anchor_collection_rejects_symlinked_spool_root() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai spool directory") && err.contains("not a directory"),
-        "unexpected anchor collection error: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai spool directory") && err.contains("not a directory"), "unexpected anchor collection error: {err}");
     assert_path_remains_symlink(&spool_dir, &target);
 }
 
@@ -2977,14 +2675,8 @@ async fn taikai_anchor_collection_rejects_symlinked_envelope() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai envelope") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&envelope.display().to_string()),
-        "error should identify symlinked envelope path: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai envelope") && err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&envelope.display().to_string()), "error should identify symlinked envelope path: {err}");
     assert_path_remains_symlink(&envelope, &target);
 }
 
@@ -3003,14 +2695,8 @@ async fn taikai_anchor_collection_rejects_symlinked_required_companion() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai indexes JSON") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&indexes.display().to_string()),
-        "error should identify symlinked indexes path: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai indexes JSON") && err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&indexes.display().to_string()), "error should identify symlinked indexes path: {err}");
     assert_path_remains_symlink(&indexes, &target);
 }
 
@@ -3034,14 +2720,8 @@ async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("failed to read Taikai indexes JSON"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify affected base id: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to read Taikai indexes JSON"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(base_id), "error should identify affected base id: {err}");
 }
 
 #[tokio::test]
@@ -3062,14 +2742,8 @@ async fn taikai_anchor_collection_rejects_corrupt_indexes_json() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("failed to parse Taikai indexes JSON"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify affected base id: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to parse Taikai indexes JSON"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(base_id), "error should identify affected base id: {err}");
 }
 
 #[tokio::test]
@@ -3090,14 +2764,8 @@ async fn taikai_anchor_collection_rejects_corrupt_lineage_hint() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("failed to parse Taikai lineage hint JSON"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(base_id),
-        "error should identify affected base id: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to parse Taikai lineage hint JSON"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(base_id), "error should identify affected base id: {err}");
 }
 
 #[cfg(unix)]
@@ -3115,14 +2783,8 @@ async fn taikai_anchor_collection_rejects_symlinked_optional_trm() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai routing manifest") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&trm.display().to_string()),
-        "error should identify symlinked TRM path: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai routing manifest") && err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&trm.display().to_string()), "error should identify symlinked TRM path: {err}");
     assert_path_remains_symlink(&trm, &target);
 }
 
@@ -3141,14 +2803,8 @@ async fn taikai_anchor_collection_rejects_symlinked_optional_lineage_hint() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("Taikai lineage hint JSON") && err.contains("is not a regular file"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&lineage.display().to_string()),
-        "error should identify symlinked lineage hint path: {err}"
-    );
+    da_exact_check!(bool => err.contains("Taikai lineage hint JSON") && err.contains("is not a regular file"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&lineage.display().to_string()), "error should identify symlinked lineage hint path: {err}");
     assert_path_remains_symlink(&lineage, &target);
 }
 
@@ -3170,14 +2826,8 @@ async fn taikai_anchor_collection_rejects_blocked_request_capture() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("failed to persist Taikai anchor request payload"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&request_capture.display().to_string()),
-        "error should identify blocked request capture path: {err}"
-    );
+    da_exact_check!(bool => err.contains("failed to persist Taikai anchor request payload"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&request_capture.display().to_string()), "error should identify blocked request capture path: {err}");
 }
 
 #[tokio::test]
@@ -3198,14 +2848,8 @@ async fn taikai_anchor_collection_rejects_mismatched_request_capture() {
         Err(err) => err,
     };
 
-    assert!(
-        err.contains("different contents"),
-        "unexpected anchor collection error: {err}"
-    );
-    assert!(
-        err.contains(&request_capture.display().to_string()),
-        "error should identify mismatched request capture path: {err}"
-    );
+    da_exact_check!(bool => err.contains("different contents"), "unexpected anchor collection error: {err}");
+    da_exact_check!(bool => err.contains(&request_capture.display().to_string()), "error should identify mismatched request capture path: {err}");
 }
 
 #[test]
@@ -3307,11 +2951,7 @@ fn assert_mutated_lineage_state_rejected(mutate: impl FnOnce(&mut Value), expect
         Ok(_) => panic!("mutated lineage state should be rejected"),
         Err(err) => err,
     };
-    assert!(
-        err.1.contains(expected_message),
-        "unexpected error: {:?}",
-        err
-    );
+    da_exact_check!(bool => err.1.contains(expected_message), "unexpected error: {:?}", err);
 }
 
 #[test]
@@ -3402,23 +3042,9 @@ fn taikai_trm_lineage_guard_rejects_state_symlink() {
     };
 
     assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1
-            .contains("Taikai routing manifest lineage record is not a regular file"),
-        "unexpected lineage symlink error: {:?}",
-        err
-    );
-    assert!(
-        fs::symlink_metadata(&state_path)
-            .expect("inspect lineage symlink")
-            .file_type()
-            .is_symlink(),
-        "failed validation should leave lineage symlink visible"
-    );
-    assert!(
-        state_target.exists(),
-        "lineage symlink target should not be removed"
-    );
+    da_exact_check!(bool => err.1 .contains("Taikai routing manifest lineage record is not a regular file"), "unexpected lineage symlink error: {:?}", err);
+    da_exact_check!(bool => fs::symlink_metadata(&state_path) .expect("inspect lineage symlink") .file_type() .is_symlink(), "failed validation should leave lineage symlink visible");
+    da_exact_check!(bool => state_target.exists(), "lineage symlink target should not be removed");
 }
 
 #[cfg(unix)]
@@ -3439,25 +3065,9 @@ fn taikai_trm_lineage_guard_rejects_spool_dir_symlink() {
     };
 
     assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1.contains("Taikai spool directory"),
-        "unexpected lineage root symlink error: {:?}",
-        err
-    );
-    assert!(
-        fs::symlink_metadata(&base_dir)
-            .expect("inspect Taikai lineage symlink")
-            .file_type()
-            .is_symlink(),
-        "failed validation should leave lineage root symlink visible"
-    );
-    assert_eq!(
-        fs::read_dir(&target)
-            .expect("read lineage target directory")
-            .count(),
-        0,
-        "symlink target must not receive lineage locks or records"
-    );
+    da_exact_check!(bool => err.1.contains("Taikai spool directory"), "unexpected lineage root symlink error: {:?}", err);
+    da_exact_check!(bool => fs::symlink_metadata(&base_dir) .expect("inspect Taikai lineage symlink") .file_type() .is_symlink(), "failed validation should leave lineage root symlink visible");
+    da_exact_check!(eq => fs::read_dir(&target) .expect("read lineage target directory") .count(), 0, "symlink target must not receive lineage locks or records");
 }
 
 #[test]
@@ -3476,11 +3086,7 @@ fn taikai_trm_lineage_guard_rejects_busy_live_lock() {
     drop(guard);
 
     assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        err.1.contains("routing manifest lock busy for alias slug"),
-        "unexpected busy lock error: {:?}",
-        err
-    );
+    da_exact_check!(bool => err.1.contains("routing manifest lock busy for alias slug"), "unexpected busy lock error: {:?}", err);
 }
 
 #[cfg(unix)]
@@ -3507,23 +3113,9 @@ fn taikai_trm_lineage_guard_rejects_lock_symlink() {
     };
 
     assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1
-            .contains("Taikai routing manifest lock is not a regular file"),
-        "unexpected lock symlink error: {:?}",
-        err
-    );
-    assert!(
-        fs::symlink_metadata(&lock_path)
-            .expect("inspect lock symlink")
-            .file_type()
-            .is_symlink(),
-        "failed validation should leave lock symlink visible"
-    );
-    assert!(
-        lock_target.exists(),
-        "lock symlink target should not be removed"
-    );
+    da_exact_check!(bool => err.1 .contains("Taikai routing manifest lock is not a regular file"), "unexpected lock symlink error: {:?}", err);
+    da_exact_check!(bool => fs::symlink_metadata(&lock_path) .expect("inspect lock symlink") .file_type() .is_symlink(), "failed validation should leave lock symlink visible");
+    da_exact_check!(bool => lock_target.exists(), "lock symlink target should not be removed");
 }
 
 #[cfg(unix)]
@@ -3568,21 +3160,9 @@ fn taikai_trm_lineage_guard_rejects_unremovable_stale_lock() {
     fs::set_permissions(&base_dir, permissions).expect("restore Taikai spool permissions");
 
     assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1
-            .contains("failed to remove stale Taikai routing manifest lock"),
-        "unexpected stale lock error: {:?}",
-        err
-    );
-    assert!(
-        err.1.contains(&lock_path.display().to_string()),
-        "stale lock error should include path: {:?}",
-        err
-    );
-    assert!(
-        lock_path.exists(),
-        "failed cleanup should leave stale lock visible for operator repair"
-    );
+    da_exact_check!(bool => err.1 .contains("failed to remove stale Taikai routing manifest lock"), "unexpected stale lock error: {:?}", err);
+    da_exact_check!(bool => err.1.contains(&lock_path.display().to_string()), "stale lock error should include path: {:?}", err);
+    da_exact_check!(bool => lock_path.exists(), "failed cleanup should leave stale lock visible for operator repair");
 }
 
 #[test]
@@ -3611,11 +3191,7 @@ fn taikai_trm_lineage_hint_contains_previous_digest() {
             .join(format!("taikai-lineage-{base_id}.json"));
         let contents = fs::read_to_string(&hint_path).expect("lineage hint contents");
         let value: Value = json::from_str(&contents).expect("lineage value");
-        assert!(
-            value
-                .get("previous_manifest_digest_hex")
-                .is_some_and(Value::is_null)
-        );
+        da_exact_check!(bool => value .get("previous_manifest_digest_hex") .is_some_and(Value::is_null));
         guard
             .commit(manifest.segment_window, &first_digest)
             .expect("commit");
@@ -3638,12 +3214,7 @@ fn taikai_trm_lineage_hint_contains_previous_digest() {
             .join(format!("taikai-lineage-{base_id}.json"));
         let contents = fs::read_to_string(&hint_path).expect("lineage hint contents");
         let value: Value = json::from_str(&contents).expect("lineage value");
-        assert_eq!(
-            value
-                .get("previous_manifest_digest_hex")
-                .and_then(Value::as_str),
-            Some(first_digest.as_str())
-        );
+        da_exact_check!(eq => value .get("previous_manifest_digest_hex") .and_then(Value::as_str), Some(first_digest.as_str()));
         guard
             .commit(next_manifest.segment_window, &next_digest)
             .expect("commit");
@@ -3662,12 +3233,7 @@ fn take_ssm_entry_returns_payload_and_strips_metadata() {
         .expect("extract ssm")
         .expect("payload present");
     assert_eq!(payload, vec![1, 2, 3]);
-    assert!(
-        metadata
-            .items
-            .iter()
-            .all(|entry| entry.key != taikai::META_TAIKAI_SSM)
-    );
+    da_exact_check!(bool => metadata .items .iter() .all(|entry| entry.key != taikai::META_TAIKAI_SSM));
 }
 
 #[test]
@@ -3682,12 +3248,7 @@ fn take_trm_entry_returns_payload_and_strips_metadata() {
         .expect("extract trm")
         .expect("payload present");
     assert_eq!(payload, vec![9, 8, 7]);
-    assert!(
-        metadata
-            .items
-            .iter()
-            .all(|entry| entry.key != taikai::META_TAIKAI_TRM)
-    );
+    da_exact_check!(bool => metadata .items .iter() .all(|entry| entry.key != taikai::META_TAIKAI_TRM));
 }
 
 fn taikai_ssm_validation_fixture() -> (ManifestArtifacts, taikai_ingest::EnvelopeArtifacts) {
@@ -3890,12 +3451,7 @@ fn validate_taikai_ssm_rejects_alias_manifest_binding_mismatch() {
     .expect_err("alias proof for another manifest must fail Taikai admission");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1
-            .contains("does not commit to the canonical DA manifest"),
-        "unexpected error: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1 .contains("does not commit to the canonical DA manifest"), "unexpected error: {}", err.1);
 }
 
 #[test]
@@ -3925,12 +3481,7 @@ fn validate_taikai_ssm_fails_closed_without_alias_council_policy() {
     .expect_err("Taikai admission without a trust policy must fail closed");
 
     assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1
-            .contains("requires a configured SoraFS council trust policy"),
-        "unexpected error: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1 .contains("requires a configured SoraFS council trust policy"), "unexpected error: {}", err.1);
 }
 
 #[test]
@@ -4151,10 +3702,7 @@ fn validate_taikai_ssm_rejects_malformed_ed25519_signature_r() {
         .expect_err("malformed Taikai SSM signature R must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let message = &err.1;
-        assert!(
-            message.contains("publisher signature material malformed"),
-            "{label} malformed SSM signature R should fail admission: {message}"
-        );
+        da_exact_check!(bool => message.contains("publisher signature material malformed"), "{label} malformed SSM signature R should fail admission: {message}");
     }
 }
 
@@ -4247,10 +3795,7 @@ fn validate_taikai_ssm_rejects_malformed_mldsa_signature_lengths() {
         .expect_err("malformed Taikai SSM ML-DSA signature length must fail");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let message = &err.1;
-        assert!(
-            message.contains("publisher signature material malformed"),
-            "{label} malformed SSM ML-DSA signature length should fail admission: {message}"
-        );
+        da_exact_check!(bool => message.contains("publisher signature material malformed"), "{label} malformed SSM ML-DSA signature length should fail admission: {message}");
     }
 }
 
@@ -4283,15 +3828,8 @@ fn validate_taikai_trm_accepts_matching_manifest() {
     .expect("envelope");
     let routing_manifest =
         taikai::validate_taikai_trm(&sample_trm_bytes(), &taikai).expect("trm valid");
-    assert_eq!(
-        routing_manifest.alias_binding.name.as_str(),
-        "docs",
-        "alias binding should match the stream metadata"
-    );
-    assert_eq!(
-        routing_manifest.segment_window.start_sequence, 40,
-        "validated manifest should expose the expected window"
-    );
+    da_exact_check!(eq => routing_manifest.alias_binding.name.as_str(), "docs", "alias binding should match the stream metadata");
+    da_exact_check!(eq => routing_manifest.segment_window.start_sequence, 40, "validated manifest should expose the expected window");
 }
 
 #[test]
@@ -4336,11 +3874,7 @@ fn validate_taikai_trm_rejects_invalid_version() {
     let trm_bytes = to_bytes(&trm).expect("encode trm");
     let err = taikai::validate_taikai_trm(&trm_bytes, &taikai).expect_err("validation must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("unsupported manifest version"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("unsupported manifest version"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4351,11 +3885,7 @@ fn validate_taikai_trm_rejects_invalid_window() {
     let trm_bytes = to_bytes(&trm).expect("encode trm");
     let err = taikai::validate_taikai_trm(&trm_bytes, &taikai).expect_err("validation must fail");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("invalid routing manifest"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("invalid routing manifest"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4426,16 +3956,8 @@ fn decompress_reader_stops_after_advertised_len_plus_one() {
         .expect_err("overlong decompressed stream should reject");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        reader.emitted, 9,
-        "decompressor should read only one byte beyond advertised length"
-    );
-    assert!(
-        err.1
-            .contains("test payload decompressed to 9 bytes but total_size advertises 8 bytes"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(eq => reader.emitted, 9, "decompressor should read only one byte beyond advertised length");
+    da_exact_check!(bool => err.1 .contains("test payload decompressed to 9 bytes but total_size advertises 8 bytes"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4447,11 +3969,7 @@ fn decompress_reader_rejects_unbounded_expected_len_without_reading() {
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
     assert_eq!(reader.emitted, 0);
-    assert!(
-        err.1.contains("supported decompression boundary"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("supported decompression boundary"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4517,13 +4035,7 @@ fn build_receipt_signs_with_operator_key() {
 
     let wrong_sequence_bytes = persistence::unsigned_receipt_bytes(&receipt, request.sequence + 1)
         .expect("wrong-sequence unsigned receipt");
-    assert!(
-        receipt
-            .operator_signature
-            .verify(signer.public_key(), &wrong_sequence_bytes)
-            .is_err(),
-        "operator signature must bind the request sequence"
-    );
+    da_exact_check!(bool => receipt .operator_signature .verify(signer.public_key(), &wrong_sequence_bytes) .is_err(), "operator signature must bind the request sequence");
 }
 
 #[test]
@@ -4558,10 +4070,7 @@ fn build_receipt_computes_chunk_root_from_payload() {
     assert_eq!(pdp_commitment.hot_leaf_count, pdp_tree.hot_leaf_count());
     assert_eq!(pdp_commitment.segment_count, pdp_tree.segment_count());
     assert_eq!(pdp_commitment.commitment_root_hot, pdp_tree.hot_root());
-    assert_eq!(
-        pdp_commitment.commitment_root_segment,
-        pdp_tree.segment_root()
-    );
+    da_exact_check!(eq => pdp_commitment.commitment_root_segment, pdp_tree.segment_root());
     let encoded_commitment =
         encode_pdp_commitment_bytes(&pdp_commitment).expect("encode commitment");
     let stripe_layout = stripe_layout_from_manifest(&manifest.manifest);
@@ -4580,10 +4089,7 @@ fn build_receipt_computes_chunk_root_from_payload() {
     )
     .expect("build receipt");
     assert_eq!(receipt.chunk_root, manifest.chunk_root);
-    assert_eq!(
-        manifest.chunk_root,
-        BlobDigest::new(*chunk_store.por_tree().root())
-    );
+    da_exact_check!(eq => manifest.chunk_root, BlobDigest::new(*chunk_store.por_tree().root()));
 }
 
 #[test]
@@ -4708,11 +4214,7 @@ fn build_chunk_commitments_rejects_oversized_chunk_length() {
     let err = build_chunk_commitments(&request, &chunk_store, canonical.as_slice())
         .expect_err("oversized chunk length should be rejected");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("exceeds configured chunk_size"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("exceeds configured chunk_size"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4723,11 +4225,7 @@ fn manifest_stripe_layout_fields_rejects_zero_data_shards() {
     let err = manifest_stripe_layout_fields(1, &profile)
         .expect_err("zero data shards should be rejected before stripe math");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("at least one data shard"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("at least one data shard"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4740,12 +4238,7 @@ fn manifest_stripe_layout_fields_rejects_total_stripe_overflow() {
     let err = manifest_stripe_layout_fields(u32::MAX as usize, &profile)
         .expect_err("row parity must not overflow total stripe count");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1
-            .contains("total stripes exceeds supported manifest stripe space"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1 .contains("total stripes exceeds supported manifest stripe space"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4764,11 +4257,7 @@ fn ipa_params_len_for_commitment_count_rejects_power_of_two_overflow() {
         .expect_err("overflowing IPA parameter length must reject");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("IPA commitment parameter size"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("IPA commitment parameter size"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4790,12 +4279,7 @@ fn build_chunk_commitments_rejects_row_parity_base_offset_overflow() {
     let err = build_chunk_commitments(&request, &chunk_store, request.payload.as_slice())
         .expect_err("row parity base offset overflow should be rejected");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1
-            .contains("stripe parity base offset exceeded supported size"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1 .contains("stripe parity base offset exceeded supported size"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4817,12 +4301,7 @@ fn build_chunk_commitments_rejects_row_parity_chunk_offset_overflow() {
     let err = build_chunk_commitments(&request, &chunk_store, request.payload.as_slice())
         .expect_err("row parity chunk offset overflow should be rejected");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1
-            .contains("stripe parity chunk offset exceeded supported size"),
-        "unexpected error message: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1 .contains("stripe parity chunk offset exceeded supported size"), "unexpected error message: {}", err.1);
 }
 
 #[test]
@@ -4858,15 +4337,7 @@ fn persist_manifest_for_sorafs_writes_and_is_idempotent() {
     .expect("persist manifest")
     .expect("spool path");
     let ticket_hex = hex::encode(manifest.storage_ticket.as_bytes());
-    assert_eq!(
-        first_path,
-        manifest_dir
-            .join("artifacts")
-            .join(&ticket_hex[..2])
-            .join(&ticket_hex)
-            .join("manifest.norito"),
-        "manifest persistence must use the direct sharded ticket index"
-    );
+    da_exact_check!(eq => first_path, manifest_dir .join("artifacts") .join(&ticket_hex[..2]) .join(&ticket_hex) .join("manifest.norito"), "manifest persistence must use the direct sharded ticket index");
     let bytes = fs::read(&first_path).expect("read manifest file");
     assert_eq!(bytes, manifest.encoded);
     #[cfg(unix)]
@@ -4877,20 +4348,12 @@ fn persist_manifest_for_sorafs_writes_and_is_idempotent() {
             .expect("read manifest permissions")
             .permissions()
             .mode();
-        assert_eq!(
-            mode & 0o077,
-            0,
-            "persisted DA artifacts must not be accessible by group or other users"
-        );
+        da_exact_check!(eq => mode & 0o077, 0, "persisted DA artifacts must not be accessible by group or other users");
         let directory_mode = fs::metadata(first_path.parent().expect("ticket artifact directory"))
             .expect("read ticket directory permissions")
             .permissions()
             .mode();
-        assert_eq!(
-            directory_mode & 0o077,
-            0,
-            "ticket artifact directories must not be accessible by group or other users"
-        );
+        da_exact_check!(eq => directory_mode & 0o077, 0, "ticket artifact directories must not be accessible by group or other users");
     }
 
     let second_path = persistence::persist_manifest_for_sorafs(
@@ -4949,15 +4412,7 @@ fn persist_pdp_commitment_writes_and_is_idempotent() {
     .expect("persist commitment")
     .expect("spool path");
     let ticket_hex = hex::encode(manifest.storage_ticket.as_bytes());
-    assert_eq!(
-        first_path,
-        manifest_dir
-            .join("artifacts")
-            .join(&ticket_hex[..2])
-            .join(&ticket_hex)
-            .join("pdp-commitment.norito"),
-        "PDP persistence must use the direct sharded ticket index"
-    );
+    da_exact_check!(eq => first_path, manifest_dir .join("artifacts") .join(&ticket_hex[..2]) .join(&ticket_hex) .join("pdp-commitment.norito"), "PDP persistence must use the direct sharded ticket index");
     let bytes = fs::read(&first_path).expect("read commitment file");
     let archived = from_bytes::<PdpCommitmentV1>(&bytes).expect("decode commitment");
     let decoded = PdpCommitmentV1::deserialize(archived);
@@ -5024,10 +4479,7 @@ fn build_da_commitment_record_reflects_artifacts() {
     assert_eq!(record.epoch, request.epoch);
     assert_eq!(record.sequence, request.sequence);
     assert_eq!(record.client_blob_id, request.client_blob_id);
-    assert_eq!(
-        record.manifest_hash.as_bytes(),
-        manifest.manifest_hash.as_bytes()
-    );
+    da_exact_check!(eq => record.manifest_hash.as_bytes(), manifest.manifest_hash.as_bytes());
     assert_eq!(record.retention_class, request.retention_policy);
     assert_eq!(record.storage_ticket, manifest.storage_ticket);
     assert!(record.proof_digest.is_some(), "expected proof digest");
@@ -5236,11 +4688,7 @@ fn assert_invalid_input<T>(result: std::io::Result<T>, label: &str) {
         Ok(_) => panic!("{label} unexpectedly accepted invalid writer inputs"),
         Err(err) => err,
     };
-    assert_eq!(
-        err.kind(),
-        ErrorKind::InvalidInput,
-        "{label} should reject invalid writer inputs: {err}"
-    );
+    da_exact_check!(eq => err.kind(), ErrorKind::InvalidInput, "{label} should reject invalid writer inputs: {err}");
 }
 
 #[test]
@@ -5382,13 +4830,7 @@ fn persist_spool_artifacts_reject_body_tuple_mismatches() {
         "pin-intent sequence mismatch",
     );
 
-    assert!(
-        fs::read_dir(manifest_dir)
-            .expect("read spool dir")
-            .next()
-            .is_none(),
-        "rejected writer inputs must not leave spool artifacts"
-    );
+    da_exact_check!(bool => fs::read_dir(manifest_dir) .expect("read spool dir") .next() .is_none(), "rejected writer inputs must not leave spool artifacts");
 }
 
 #[test]
@@ -5433,15 +4875,14 @@ fn persist_spool_artifacts_reject_existing_mismatched_targets() {
         request.authorization(),
     );
     let fingerprint = *manifest.fingerprint.as_bytes();
-    let assert_invalid_data =
-        |result: std::io::Result<Option<PathBuf>>, artifact: &str| match result {
+    let assert_invalid_data = |result: std::io::Result<Option<PathBuf>>, artifact: &str| {
+        match result {
             Ok(path) => panic!("{artifact} unexpectedly accepted existing target {path:?}"),
-            Err(err) => assert_eq!(
-                err.kind(),
-                std::io::ErrorKind::InvalidData,
-                "{artifact} should reject mismatched existing bytes"
-            ),
-        };
+            Err(err) => {
+                da_exact_check!(eq => err.kind(), std::io::ErrorKind::InvalidData, "{artifact} should reject mismatched existing bytes")
+            }
+        }
+    };
 
     let manifest_path = spool_artifact_path_for_key(
         manifest_dir,
@@ -5611,18 +5052,8 @@ fn persist_spool_artifacts_reject_existing_target_symlink() {
     .expect_err("existing manifest target symlink must reject idempotent write");
 
     assert_eq!(err.kind(), ErrorKind::InvalidData);
-    assert!(
-        fs::symlink_metadata(&manifest_path)
-            .expect("inspect symlink")
-            .file_type()
-            .is_symlink(),
-        "rejected symlink should be left in place for operator inspection"
-    );
-    assert_eq!(
-        fs::read(&target).expect("read symlink target"),
-        manifest.encoded,
-        "rejected symlink target should not be modified"
-    );
+    da_exact_check!(bool => fs::symlink_metadata(&manifest_path) .expect("inspect symlink") .file_type() .is_symlink(), "rejected symlink should be left in place for operator inspection");
+    da_exact_check!(eq => fs::read(&target).expect("read symlink target"), manifest.encoded, "rejected symlink target should not be modified");
 }
 
 fn test_receipt(
@@ -5743,15 +5174,8 @@ fn persist_da_receipt_rejects_fingerprint_storage_ticket_mismatch() {
         .expect_err("fingerprint/storage-ticket mismatch must reject receipt persistence");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(
-        err.to_string().contains("does not match storage ticket"),
-        "unexpected receipt persistence error: {err}"
-    );
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        0,
-        "rejected receipt must not create a durable receipt file"
-    );
+    da_exact_check!(bool => err.to_string().contains("does not match storage ticket"), "unexpected receipt persistence error: {err}");
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 0, "rejected receipt must not create a durable receipt file");
 }
 
 #[cfg(unix)]
@@ -5771,22 +5195,9 @@ fn persist_da_receipt_rejects_spool_dir_symlink() {
         .expect_err("symlinked receipt spool root must reject persistence");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("DA spool path"),
-        "unexpected receipt persistence error: {err}"
-    );
-    assert!(
-        fs::symlink_metadata(&spool)
-            .expect("inspect spool symlink")
-            .file_type()
-            .is_symlink(),
-        "failed persistence should leave spool symlink visible"
-    );
-    assert_eq!(
-        receipt_file_count(&target),
-        0,
-        "symlink target must not receive receipt artifacts"
-    );
+    da_exact_check!(bool => err.to_string().contains("DA spool path"), "unexpected receipt persistence error: {err}");
+    da_exact_check!(bool => fs::symlink_metadata(&spool) .expect("inspect spool symlink") .file_type() .is_symlink(), "failed persistence should leave spool symlink visible");
+    da_exact_check!(eq => receipt_file_count(&target), 0, "symlink target must not receive receipt artifacts");
 }
 
 #[test]
@@ -5821,10 +5232,7 @@ fn persist_da_receipt_converges_under_same_process_writers() {
     let first = paths.first().expect("at least one writer");
     assert!(paths.iter().all(|path| path == first));
     assert_eq!(receipt_file_count(&manifest_dir), 1);
-    assert!(
-        temp_artifact_names(&manifest_dir).is_empty(),
-        "concurrent receipt install should not leave temp artifacts"
-    );
+    da_exact_check!(bool => temp_artifact_names(&manifest_dir).is_empty(), "concurrent receipt install should not leave temp artifacts");
 }
 
 #[test]
@@ -5928,28 +5336,9 @@ fn load_da_receipts_rejects_receipt_shaped_directory() {
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let message = err.to_string();
-    assert!(
-        message.contains("is not a regular file"),
-        "unexpected receipt load error: {err}"
-    );
-    assert!(
-        message.contains(
-            first_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("receipt fixture path is UTF-8")
-        ),
-        "receipt load should reject the first canonical path: {message}"
-    );
-    assert!(
-        !message.contains(
-            later_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("receipt fixture path is UTF-8")
-        ),
-        "receipt load should stop at the first canonical path: {message}"
-    );
+    da_exact_check!(bool => message.contains("is not a regular file"), "unexpected receipt load error: {err}");
+    da_exact_check!(bool => message.contains( first_path .file_name() .and_then(|name| name.to_str()) .expect("receipt fixture path is UTF-8") ), "receipt load should reject the first canonical path: {message}");
+    da_exact_check!(bool => !message.contains( later_path .file_name() .and_then(|name| name.to_str()) .expect("receipt fixture path is UTF-8") ), "receipt load should stop at the first canonical path: {message}");
 }
 
 #[cfg(unix)]
@@ -5966,21 +5355,9 @@ fn load_da_receipts_rejects_spool_dir_symlink() {
         .expect_err("symlinked DA receipt spool root must reject");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("DA spool path"),
-        "unexpected receipt load error: {err}"
-    );
-    assert!(
-        fs::symlink_metadata(&spool)
-            .expect("inspect spool symlink")
-            .file_type()
-            .is_symlink(),
-        "failed load should leave spool symlink visible"
-    );
-    assert!(
-        target.exists(),
-        "spool symlink target should not be removed"
-    );
+    da_exact_check!(bool => err.to_string().contains("DA spool path"), "unexpected receipt load error: {err}");
+    da_exact_check!(bool => fs::symlink_metadata(&spool) .expect("inspect spool symlink") .file_type() .is_symlink(), "failed load should leave spool symlink visible");
+    da_exact_check!(bool => target.exists(), "spool symlink target should not be removed");
 }
 
 #[test]
@@ -6013,10 +5390,7 @@ fn load_da_receipts_rejects_same_manifest_duplicate_with_different_receipt() {
         .expect_err("conflicting duplicate receipts must reject the receipt load");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("conflicting duplicate DA receipt"),
-        "unexpected receipt load error: {err}"
-    );
+    da_exact_check!(bool => err.to_string().contains("conflicting duplicate DA receipt"), "unexpected receipt load error: {err}");
 }
 
 #[test]
@@ -6041,10 +5415,7 @@ fn load_da_receipts_rejects_filename_fingerprint_mismatch() {
         .expect_err("filename fingerprint mismatch must reject the receipt load");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        err.to_string().contains("mismatches body storage ticket"),
-        "unexpected receipt load error: {err}"
-    );
+    da_exact_check!(bool => err.to_string().contains("mismatches body storage ticket"), "unexpected receipt load error: {err}");
 }
 
 #[cfg(unix)]
@@ -6069,22 +5440,9 @@ fn da_receipt_log_open_rejects_spool_dir_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("DA spool path")
-            && format!("{err:?}").contains("not a directory"),
-        "unexpected receipt log open error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&spool)
-            .expect("inspect spool symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave spool symlink visible"
-    );
-    assert!(
-        target.exists(),
-        "spool symlink target should not be removed"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("DA spool path") && format!("{err:?}").contains("not a directory"), "unexpected receipt log open error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&spool) .expect("inspect spool symlink") .file_type() .is_symlink(), "failed open should leave spool symlink visible");
+    da_exact_check!(bool => target.exists(), "spool symlink target should not be removed");
 }
 
 #[test]
@@ -6101,107 +5459,42 @@ fn da_receipt_log_enforces_ordering_and_dedupe() {
     .unwrap();
 
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 1);
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1))
-            .unwrap(),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "stored receipt should create one durable receipt file"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1)) .unwrap(), ReceiptInsertOutcome::Stored { .. } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "stored receipt should create one durable receipt file");
 
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1))
-            .unwrap(),
-        ReceiptInsertOutcome::Duplicate { .. }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "duplicate receipt must not create another durable receipt file"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt.clone(), test_fingerprint(1)) .unwrap(), ReceiptInsertOutcome::Duplicate { .. } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "duplicate receipt must not create another durable receipt file");
 
     let wrong_fingerprint = test_fingerprint(0xD0);
     let err = log
         .append(lane_epoch, 1, receipt.clone(), wrong_fingerprint)
         .expect_err("wrong-fingerprint duplicate must be rejected before durable lookup");
-    assert!(
-        format!("{err:?}").contains("does not match storage ticket"),
-        "unexpected wrong-fingerprint duplicate error: {err:?}"
-    );
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "wrong-fingerprint duplicate must not create another durable receipt file"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("does not match storage ticket"), "unexpected wrong-fingerprint duplicate error: {err:?}");
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "wrong-fingerprint duplicate must not create another durable receipt file");
 
     let mut receipt_conflict = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xD1);
     receipt_conflict.manifest_hash = receipt.manifest_hash;
     let unsigned =
         persistence::unsigned_receipt_bytes(&receipt_conflict, 1).expect("unsigned bytes");
     receipt_conflict.operator_signature = checked_signature(signer.private_key(), &unsigned);
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt_conflict, test_fingerprint(0xD1))
-            .unwrap(),
-        ReceiptInsertOutcome::ReceiptConflict { .. }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "receipt-evidence conflict must not create another durable receipt file"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt_conflict, test_fingerprint(0xD1)) .unwrap(), ReceiptInsertOutcome::ReceiptConflict { .. } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "receipt-evidence conflict must not create another durable receipt file");
 
     let conflict = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 2);
-    assert!(matches!(
-        log.append(lane_epoch, 1, conflict, test_fingerprint(2))
-            .unwrap(),
-        ReceiptInsertOutcome::ManifestConflict { .. }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "conflicting receipt must not be written before validation"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, conflict, test_fingerprint(2)) .unwrap(), ReceiptInsertOutcome::ManifestConflict { .. } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "conflicting receipt must not be written before validation");
 
     let stale = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 0, 3);
-    assert!(matches!(
-        log.append(lane_epoch, 0, stale, test_fingerprint(3))
-            .unwrap(),
-        ReceiptInsertOutcome::StaleSequence { highest: 1 }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "stale receipt must not be written before validation"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 0, stale, test_fingerprint(3)) .unwrap(), ReceiptInsertOutcome::StaleSequence { highest: 1 } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "stale receipt must not be written before validation");
 
     let gap = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 3, 4);
-    assert!(matches!(
-        log.append(lane_epoch, 3, gap, test_fingerprint(4)).unwrap(),
-        ReceiptInsertOutcome::SequenceGap {
-            expected_next: 2,
-            observed: 3
-        }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        1,
-        "gap receipt must not be written before validation"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 3, gap, test_fingerprint(4)).unwrap(), ReceiptInsertOutcome::SequenceGap { expected_next: 2, observed: 3 } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 1, "gap receipt must not be written before validation");
 
     let second = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 2, 5);
-    assert!(matches!(
-        log.append(lane_epoch, 2, second, test_fingerprint(5))
-            .unwrap(),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        2,
-        "contiguous receipt should still be accepted after a rejected gap"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 2, second, test_fingerprint(5)) .unwrap(), ReceiptInsertOutcome::Stored { .. } ));
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 2, "contiguous receipt should still be accepted after a rejected gap");
 }
 
 #[test]
@@ -6236,21 +5529,12 @@ fn da_receipt_log_recovery_rejects_filename_fingerprint_mismatch_in_canonical_pa
     };
 
     let message = format!("{err:?}");
-    assert!(
-        message.contains("mismatches body storage ticket"),
-        "unexpected recovery error: {message}"
-    );
+    da_exact_check!(bool => message.contains("mismatches body storage ticket"), "unexpected recovery error: {message}");
     message
         .find(&lower_path.display().to_string())
         .expect("recovery error should include the lower canonical path");
-    assert!(
-        !message.contains(&higher_path.display().to_string()),
-        "recovery should stop at the first canonical mismatched path: {message}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "failed recovery must not seed receipt cursors"
-    );
+    da_exact_check!(bool => !message.contains(&higher_path.display().to_string()), "recovery should stop at the first canonical mismatched path: {message}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "failed recovery must not seed receipt cursors");
 }
 
 #[test]
@@ -6267,30 +5551,15 @@ fn da_receipt_log_rejected_append_does_not_advance_replay_cursor() {
     .unwrap();
 
     let first = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xE1);
-    assert!(matches!(
-        log.append(lane_epoch, 1, first, test_fingerprint(0xE1))
-            .unwrap(),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, first, test_fingerprint(0xE1)) .unwrap(), ReceiptInsertOutcome::Stored { .. } ));
     assert_replay_cursor_sequences(&cursor_store, &[(lane_epoch, 1)]);
 
     let gap = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 3, 0xE3);
-    assert!(matches!(
-        log.append(lane_epoch, 3, gap, test_fingerprint(0xE3))
-            .unwrap(),
-        ReceiptInsertOutcome::SequenceGap {
-            expected_next: 2,
-            observed: 3
-        }
-    ));
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 3, gap, test_fingerprint(0xE3)) .unwrap(), ReceiptInsertOutcome::SequenceGap { expected_next: 2, observed: 3 } ));
     assert_replay_cursor_sequences(&cursor_store, &[(lane_epoch, 1)]);
 
     let second = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 2, 0xE2);
-    assert!(matches!(
-        log.append(lane_epoch, 2, second, test_fingerprint(0xE2))
-            .unwrap(),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 2, second, test_fingerprint(0xE2)) .unwrap(), ReceiptInsertOutcome::Stored { .. } ));
     assert_replay_cursor_sequences(&cursor_store, &[(lane_epoch, 2)]);
 }
 
@@ -6318,33 +5587,14 @@ fn da_receipt_log_recovers_after_cursor_failure_post_file_write() {
         .append(lane_epoch, 1, receipt.clone(), fingerprint)
         .expect_err("blocked cursor persistence should fail append after file write");
 
-    assert!(
-        format!("{err:?}").contains("failed to persist receipt cursor"),
-        "unexpected cursor persistence error: {err:?}"
-    );
-    assert_eq!(
-        receipt_file_count(receipt_dir.path()),
-        1,
-        "receipt file is durable even when cursor persistence fails"
-    );
-    assert!(
-        log.receipts_for(lane_epoch).is_empty(),
-        "failed append must not update the in-memory receipt index"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to persist receipt cursor"), "unexpected cursor persistence error: {err:?}");
+    da_exact_check!(eq => receipt_file_count(receipt_dir.path()), 1, "receipt file is durable even when cursor persistence fails");
+    da_exact_check!(bool => log.receipts_for(lane_epoch).is_empty(), "failed append must not update the in-memory receipt index");
     assert_replay_cursor_sequences(&cursor_store, &[]);
 
     fs::remove_dir(&tmp_path).expect("unblock cursor temp path");
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt, fingerprint).unwrap(),
-        ReceiptInsertOutcome::Stored {
-            cursor_advanced: true
-        }
-    ));
-    assert_eq!(
-        receipt_file_count(receipt_dir.path()),
-        1,
-        "retry should adopt the existing receipt file without duplicating it"
-    );
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt, fingerprint).unwrap(), ReceiptInsertOutcome::Stored { cursor_advanced: true } ));
+    da_exact_check!(eq => receipt_file_count(receipt_dir.path()), 1, "retry should adopt the existing receipt file without duplicating it");
     assert_eq!(log.receipts_for(lane_epoch).len(), 1);
     assert_replay_cursor_sequences(&cursor_store, &[(lane_epoch, 1)]);
 }
@@ -6375,29 +5625,14 @@ fn da_receipt_log_rejects_conflicting_preexisting_receipt_without_cursor_advance
         .append(lane_epoch, 1, receipt.clone(), fingerprint)
         .expect_err("conflicting preexisting receipt file must reject append");
 
-    assert!(
-        format!("{err:?}").contains("DA receipt artifact already exists"),
-        "unexpected preexisting receipt error: {err:?}"
-    );
-    assert_eq!(
-        fs::read(&poisoned_path).expect("read poisoned receipt"),
-        b"poison-receipt",
-        "conflicting receipt file must be preserved for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("DA receipt artifact already exists"), "unexpected preexisting receipt error: {err:?}");
+    da_exact_check!(eq => fs::read(&poisoned_path).expect("read poisoned receipt"), b"poison-receipt", "conflicting receipt file must be preserved for operator repair");
     assert_eq!(receipt_file_count(receipt_dir.path()), 1);
-    assert!(
-        log.receipts_for(lane_epoch).is_empty(),
-        "failed append must not update the in-memory receipt index"
-    );
+    da_exact_check!(bool => log.receipts_for(lane_epoch).is_empty(), "failed append must not update the in-memory receipt index");
     assert_replay_cursor_sequences(&cursor_store, &[]);
 
     fs::remove_file(&poisoned_path).expect("remove poisoned receipt");
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt, fingerprint).unwrap(),
-        ReceiptInsertOutcome::Stored {
-            cursor_advanced: true
-        }
-    ));
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt, fingerprint).unwrap(), ReceiptInsertOutcome::Stored { cursor_advanced: true } ));
     assert_eq!(receipt_file_count(receipt_dir.path()), 1);
     assert_eq!(log.receipts_for(lane_epoch).len(), 1);
     assert_replay_cursor_sequences(&cursor_store, &[(lane_epoch, 1)]);
@@ -6415,26 +5650,14 @@ fn da_receipt_log_in_memory_append_fails_closed() {
         .append(lane_epoch, 1, receipt, test_fingerprint(0xA1))
         .expect_err("in-memory receipt logs must not acknowledge DA ingest appends");
 
-    assert!(
-        format!("{err:?}").contains("not durable"),
-        "unexpected in-memory append error: {err:?}"
-    );
-    assert!(
-        log.receipts_for(lane_epoch).is_empty(),
-        "failed in-memory append must not update receipt-log memory"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "failed in-memory append must not advance replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not durable"), "unexpected in-memory append error: {err:?}");
+    da_exact_check!(bool => log.receipts_for(lane_epoch).is_empty(), "failed in-memory append must not update receipt-log memory");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "failed in-memory append must not advance replay cursors");
 
     let err = log
         .receipt_for_duplicate(lane_epoch, 1, test_fingerprint(0xA1))
         .expect_err("in-memory duplicate lookup must fail closed");
-    assert!(
-        format!("{err:?}").contains("not durable"),
-        "unexpected in-memory duplicate lookup error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not durable"), "unexpected in-memory duplicate lookup error: {err:?}");
 }
 
 #[cfg(unix)]
@@ -6454,11 +5677,7 @@ fn da_receipt_log_duplicate_reload_rejects_receipt_symlink_replacement() {
     .expect("open receipt log");
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 0xA2);
     let fingerprint = test_fingerprint(0xA2);
-    assert!(matches!(
-        log.append(lane_epoch, 1, receipt.clone(), fingerprint)
-            .expect("append receipt"),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
+    da_exact_check!(bool => matches!( log.append(lane_epoch, 1, receipt.clone(), fingerprint) .expect("append receipt"), ReceiptInsertOutcome::Stored { .. } ));
     let receipt_path = receipt_dir.path().join(receipt_spool_file_name(
         &receipt,
         1,
@@ -6477,21 +5696,9 @@ fn da_receipt_log_duplicate_reload_rejects_receipt_symlink_replacement() {
         .receipt_for_duplicate(lane_epoch, 1, fingerprint)
         .expect_err("symlinked durable receipt must fail duplicate reload");
 
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected duplicate receipt reload error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&receipt_path)
-            .expect("inspect receipt symlink")
-            .file_type()
-            .is_symlink(),
-        "failed duplicate reload should leave receipt symlink visible"
-    );
-    assert!(
-        target_path.exists(),
-        "receipt symlink target should remain for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not a regular file"), "unexpected duplicate receipt reload error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&receipt_path) .expect("inspect receipt symlink") .file_type() .is_symlink(), "failed duplicate reload should leave receipt symlink visible");
+    da_exact_check!(bool => target_path.exists(), "receipt symlink target should remain for operator repair");
 }
 
 #[test]
@@ -6518,10 +5725,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
     .expect("retry manifest");
     assert_eq!(retry_manifest.storage_ticket, manifest.storage_ticket);
     assert_eq!(retry_manifest.fingerprint, manifest.fingerprint);
-    assert_ne!(
-        retry_manifest.manifest_hash, manifest.manifest_hash,
-        "retry timestamp should change the timestamped manifest hash"
-    );
+    da_exact_check!(ne => retry_manifest.manifest_hash, manifest.manifest_hash, "retry timestamp should change the timestamped manifest hash");
 
     persistence::persist_manifest_for_sorafs(
         spool_dir,
@@ -6577,16 +5781,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
         signer.public_key().clone(),
     )
     .expect("open receipt log");
-    assert!(matches!(
-        log.append(
-            lane_epoch,
-            request.sequence,
-            receipt.clone(),
-            manifest.fingerprint
-        )
-        .expect("append receipt"),
-        ReceiptInsertOutcome::Stored { .. }
-    ));
+    da_exact_check!(bool => matches!( log.append( lane_epoch, request.sequence, receipt.clone(), manifest.fingerprint ) .expect("append receipt"), ReceiptInsertOutcome::Stored { .. } ));
 
     let duplicate = load_duplicate_da_artifacts(
         &log,
@@ -6600,11 +5795,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
 
     assert_eq!(duplicate.receipt, receipt);
     assert_eq!(duplicate.pdp_commitment_bytes, pdp_bytes);
-    assert_eq!(
-        receipt_file_count(spool_dir),
-        1,
-        "duplicate artifact recovery must not write another receipt"
-    );
+    da_exact_check!(eq => receipt_file_count(spool_dir), 1, "duplicate artifact recovery must not write another receipt");
 
     let reopened_cursor = Arc::new(ReplayCursorStore::in_memory());
     let reopened_log = DaReceiptLog::open(
@@ -6700,15 +5891,8 @@ fn da_receipt_log_rejects_receipt_hash_mismatch_against_ticket_manifest_on_open(
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}")
-            .contains("receipt manifest hash does not match ticket-indexed DA manifest artifact"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "failed recovery must not seed receipt cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}") .contains("receipt manifest hash does not match ticket-indexed DA manifest artifact"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "failed recovery must not seed receipt cursors");
 }
 
 #[test]
@@ -6730,10 +5914,7 @@ fn da_receipt_log_rejects_invalid_signature() {
     receipt.operator_signature = checked_signature(wrong_signer.private_key(), &unsigned);
 
     let outcome = log.append(lane_epoch, 1, receipt, test_fingerprint(4));
-    assert!(
-        outcome.is_err(),
-        "receipt with mismatched signature must be rejected"
-    );
+    da_exact_check!(bool => outcome.is_err(), "receipt with mismatched signature must be rejected");
 }
 
 #[test]
@@ -6752,15 +5933,8 @@ fn da_receipt_log_rejects_sequence_rebound_signature() {
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 1, 5);
     let outcome = log.append(lane_epoch, 2, receipt, test_fingerprint(5));
 
-    assert!(
-        outcome.is_err(),
-        "receipt signature must bind the append sequence"
-    );
-    assert_eq!(
-        receipt_file_count(temp_dir.path()),
-        0,
-        "sequence-rebound receipt must not be persisted"
-    );
+    da_exact_check!(bool => outcome.is_err(), "receipt signature must bind the append sequence");
+    da_exact_check!(eq => receipt_file_count(temp_dir.path()), 0, "sequence-rebound receipt must not be persisted");
 }
 
 #[test]
@@ -6795,17 +5969,8 @@ fn da_receipt_log_reloads_from_disk() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].sequence, 1);
     assert_eq!(entries[1].sequence, 2);
-    assert_eq!(
-        entries[1].manifest_hash,
-        BlobDigest::new([10u8.wrapping_add(3); 32])
-    );
-    assert!(
-        cursor_store
-            .highest_sequences()
-            .iter()
-            .any(|(key, seq)| *key == lane_epoch && *seq == 2),
-        "cursor store should be seeded from disk"
-    );
+    da_exact_check!(eq => entries[1].manifest_hash, BlobDigest::new([10u8.wrapping_add(3); 32]));
+    da_exact_check!(bool => cursor_store .highest_sequences() .iter() .any(|(key, seq)| *key == lane_epoch && *seq == 2), "cursor store should be seeded from disk");
 }
 
 #[test]
@@ -6846,14 +6011,8 @@ fn da_receipt_log_rejects_sequence_gap_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("missing DA receipt sequence"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "gap receipt logs must not seed replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("missing DA receipt sequence"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "gap receipt logs must not seed replay cursors");
 }
 
 #[test]
@@ -6892,14 +6051,8 @@ fn da_receipt_log_rejects_same_manifest_duplicate_with_different_receipt_on_open
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("conflicting duplicate receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "conflicting duplicate receipts must not seed replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("conflicting duplicate receipt"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "conflicting duplicate receipts must not seed replay cursors");
 }
 
 #[test]
@@ -6934,14 +6087,8 @@ fn da_receipt_log_rejects_same_receipt_under_wrong_fingerprint_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("mismatches body storage ticket"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "ambiguous duplicate receipts must not seed replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("mismatches body storage ticket"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "ambiguous duplicate receipts must not seed replay cursors");
 }
 
 #[test]
@@ -6973,14 +6120,8 @@ fn da_receipt_log_rejects_sequence_rebound_signature_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to verify durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "sequence-rebound receipt must not seed replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to verify durable DA receipt"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "sequence-rebound receipt must not seed replay cursors");
 }
 
 #[test]
@@ -7005,10 +6146,7 @@ fn da_receipt_log_rejects_invalid_entries_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to load durable DA receipt"), "unexpected receipt-log recovery error: {err:?}");
 }
 
 #[test]
@@ -7033,14 +6171,8 @@ fn da_receipt_log_rejects_receipt_shaped_directory_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("is not a regular file"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences().is_empty(),
-        "receipt-shaped directories must not seed replay cursors"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("is not a regular file"), "unexpected receipt-log recovery error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences().is_empty(), "receipt-shaped directories must not seed replay cursors");
 }
 
 #[test]
@@ -7072,10 +6204,7 @@ fn da_receipt_log_rejects_filename_body_mismatch_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to load durable DA receipt"), "unexpected receipt-log recovery error: {err:?}");
     assert!(cursor_store.highest_sequences().is_empty());
 }
 
@@ -7110,10 +6239,7 @@ fn da_receipt_log_rejects_filename_ticket_mismatch_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to load durable DA receipt"),
-        "unexpected receipt-log recovery error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to load durable DA receipt"), "unexpected receipt-log recovery error: {err:?}");
     assert!(cursor_store.highest_sequences().is_empty());
 }
 
@@ -7144,14 +6270,8 @@ fn da_receipt_log_rejects_replay_cursor_seed_failures_on_open() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to seed receipt cursor from disk"),
-        "unexpected cursor seed error: {err:?}"
-    );
-    assert!(
-        cursor_store.highest_sequences() == vec![(retained, 9)],
-        "failed cursor seeding must not mutate bounded cursor memory"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to seed receipt cursor from disk"), "unexpected cursor seed error: {err:?}");
+    da_exact_check!(bool => cursor_store.highest_sequences() == vec![(retained, 9)], "failed cursor seeding must not mutate bounded cursor memory");
 }
 
 #[test]
@@ -7196,10 +6316,7 @@ fn replay_cursor_store_rejects_new_lane_epochs_at_global_capacity() {
         .record(rejected, 3)
         .expect_err("third lane/epoch must exceed the global bound");
 
-    assert!(
-        format!("{err:?}").contains("capacity 2 is exhausted"),
-        "unexpected capacity error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("capacity 2 is exhausted"), "unexpected capacity error: {err:?}");
     assert_replay_cursor_sequences(&store, &[(first, 1), (second, 2)]);
     store
         .record(first, 4)
@@ -7218,14 +6335,8 @@ fn replay_cursor_store_uses_journal_without_per_record_snapshot_rewrite() {
 
     store.record(lane_epoch, 42).expect("append cursor journal");
 
-    assert!(
-        !main_path.exists(),
-        "a single cursor update must not rewrite the full snapshot"
-    );
-    assert!(
-        fs::metadata(&journal_path).expect("journal metadata").len() > 0,
-        "the constant-size journal entry must be durable"
-    );
+    da_exact_check!(bool => !main_path.exists(), "a single cursor update must not rewrite the full snapshot");
+    da_exact_check!(bool => fs::metadata(&journal_path).expect("journal metadata").len() > 0, "the constant-size journal entry must be durable");
     drop(store);
 
     let reopened = ReplayCursorStore::open(path).expect("recover journal");
@@ -7248,13 +6359,7 @@ fn replay_cursor_store_checkpoints_at_bounded_journal_interval() {
     store.record(lane_epoch, 2).expect("second journal entry");
 
     assert!(main_path.exists(), "capacity-sized journal must checkpoint");
-    assert_eq!(
-        fs::metadata(&journal_path)
-            .expect("journal metadata after checkpoint")
-            .len(),
-        0,
-        "checkpoint must truncate the fully applied journal"
-    );
+    da_exact_check!(eq => fs::metadata(&journal_path) .expect("journal metadata after checkpoint") .len(), 0, "checkpoint must truncate the fully applied journal");
     drop(store);
 
     let reopened =
@@ -7283,13 +6388,7 @@ fn replay_cursor_store_recovers_torn_final_journal_frame() {
 
     let reopened = ReplayCursorStore::open(path).expect("recover torn final frame");
     assert_replay_cursor_sequences(&reopened, &[(lane_epoch, 42)]);
-    assert_eq!(
-        fs::metadata(&journal_path)
-            .expect("recovered journal metadata")
-            .len(),
-        valid_len,
-        "recovery must truncate only the torn tail"
-    );
+    da_exact_check!(eq => fs::metadata(&journal_path) .expect("recovered journal metadata") .len(), valid_len, "recovery must truncate only the torn tail");
 }
 
 #[test]
@@ -7312,10 +6411,7 @@ fn replay_cursor_store_rejects_corrupt_complete_journal_frame() {
         Ok(_) => panic!("corrupt complete journal frame must fail closed"),
         Err(err) => err,
     };
-    assert!(
-        format!("{err:?}").contains("checksum mismatch"),
-        "unexpected corrupt journal error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("checksum mismatch"), "unexpected corrupt journal error: {err:?}");
 }
 
 #[test]
@@ -7332,10 +6428,7 @@ fn replay_cursor_store_retries_checkpoint_after_persist_failure() {
     let err = store
         .checkpoint()
         .expect_err("blocked temp path should fail snapshot persistence");
-    assert!(
-        format!("{err:?}").contains("failed to create DA replay snapshot temp file"),
-        "unexpected error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to create DA replay snapshot temp file"), "unexpected error: {err:?}");
     assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
 
     fs::remove_dir(&tmp_path).expect("unblock temp snapshot path");
@@ -7360,15 +6453,9 @@ fn replay_cursor_store_rejects_existing_temp_without_truncating() {
     let err = store
         .checkpoint()
         .expect_err("existing temp snapshot should reject cursor persistence");
-    assert!(
-        format!("{err:?}").contains("failed to create DA replay snapshot temp file"),
-        "unexpected error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to create DA replay snapshot temp file"), "unexpected error: {err:?}");
     assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
-    assert_eq!(
-        fs::read(&tmp_path).expect("read temp snapshot after failed record"),
-        b"existing-temp-snapshot"
-    );
+    da_exact_check!(eq => fs::read(&tmp_path).expect("read temp snapshot after failed record"), b"existing-temp-snapshot");
 }
 
 #[cfg(unix)]
@@ -7393,21 +6480,9 @@ fn replay_cursor_store_open_rejects_dir_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("DA replay directory"),
-        "unexpected cursor root symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&link)
-            .expect("inspect cursor root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave cursor root symlink visible"
-    );
-    assert!(
-        replay_cursor_main_path(&target).exists(),
-        "cursor root symlink target should remain for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("DA replay directory"), "unexpected cursor root symlink error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&link) .expect("inspect cursor root symlink") .file_type() .is_symlink(), "failed open should leave cursor root symlink visible");
+    da_exact_check!(bool => replay_cursor_main_path(&target).exists(), "cursor root symlink target should remain for operator repair");
 }
 
 #[cfg(unix)]
@@ -7426,17 +6501,8 @@ fn replay_cursor_store_empty_rejects_dir_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("DA replay directory"),
-        "unexpected cursor root symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&link)
-            .expect("inspect cursor root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed empty store creation should leave cursor root symlink visible"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("DA replay directory"), "unexpected cursor root symlink error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&link) .expect("inspect cursor root symlink") .file_type() .is_symlink(), "failed empty store creation should leave cursor root symlink visible");
 }
 
 #[cfg(unix)]
@@ -7459,30 +6525,12 @@ fn replay_cursor_store_record_rejects_dir_symlink_replacement() {
         .record(lane_epoch, 42)
         .expect_err("symlinked replay cursor root replacement must reject persistence");
 
-    assert!(
-        format!("{err:?}").contains("DA replay snapshot directory"),
-        "unexpected cursor root replacement error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("DA replay snapshot directory"), "unexpected cursor root replacement error: {err:?}");
     assert_replay_cursor_sequences(&store, &[]);
-    assert!(
-        fs::symlink_metadata(&path)
-            .expect("inspect replacement root symlink")
-            .file_type()
-            .is_symlink(),
-        "failed record should leave replacement cursor root symlink visible"
-    );
-    assert!(
-        !replay_cursor_main_path(&target).exists(),
-        "cursor root symlink target must not receive the main snapshot"
-    );
-    assert!(
-        !persistence::replay_cursor_temp_path(&replay_cursor_main_path(&target)).exists(),
-        "cursor root symlink target must not receive the temp snapshot"
-    );
-    assert!(
-        !replay_cursor_journal_path(&target).exists(),
-        "cursor root symlink target must not receive a journal entry"
-    );
+    da_exact_check!(bool => fs::symlink_metadata(&path) .expect("inspect replacement root symlink") .file_type() .is_symlink(), "failed record should leave replacement cursor root symlink visible");
+    da_exact_check!(bool => !replay_cursor_main_path(&target).exists(), "cursor root symlink target must not receive the main snapshot");
+    da_exact_check!(bool => !persistence::replay_cursor_temp_path(&replay_cursor_main_path(&target)).exists(), "cursor root symlink target must not receive the temp snapshot");
+    da_exact_check!(bool => !replay_cursor_journal_path(&target).exists(), "cursor root symlink target must not receive a journal entry");
 }
 
 #[cfg(unix)]
@@ -7506,21 +6554,9 @@ fn replay_cursor_store_open_rejects_main_snapshot_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&main_path)
-            .expect("inspect cursor symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave main cursor symlink visible"
-    );
-    assert!(
-        target_path.exists(),
-        "cursor symlink target should remain for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not a regular file"), "unexpected cursor symlink error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&main_path) .expect("inspect cursor symlink") .file_type() .is_symlink(), "failed open should leave main cursor symlink visible");
+    da_exact_check!(bool => target_path.exists(), "cursor symlink target should remain for operator repair");
 }
 
 #[cfg(unix)]
@@ -7539,17 +6575,8 @@ fn replay_cursor_store_open_rejects_journal_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor journal symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&journal_path)
-            .expect("inspect cursor journal symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave cursor journal symlink visible"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not a regular file"), "unexpected cursor journal symlink error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&journal_path) .expect("inspect cursor journal symlink") .file_type() .is_symlink(), "failed open should leave cursor journal symlink visible");
 }
 
 #[cfg(unix)]
@@ -7574,21 +6601,9 @@ fn replay_cursor_store_open_rejects_temp_snapshot_symlink() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("not a regular file"),
-        "unexpected cursor temp symlink error: {err:?}"
-    );
-    assert!(
-        fs::symlink_metadata(&tmp_path)
-            .expect("inspect cursor temp symlink")
-            .file_type()
-            .is_symlink(),
-        "failed open should leave temp cursor symlink visible"
-    );
-    assert!(
-        target_path.exists(),
-        "cursor temp symlink target should remain for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("not a regular file"), "unexpected cursor temp symlink error: {err:?}");
+    da_exact_check!(bool => fs::symlink_metadata(&tmp_path) .expect("inspect cursor temp symlink") .file_type() .is_symlink(), "failed open should leave temp cursor symlink visible");
+    da_exact_check!(bool => target_path.exists(), "cursor temp symlink target should remain for operator repair");
 }
 
 fn replay_cursor_main_path(dir: &Path) -> PathBuf {
@@ -7688,10 +6703,7 @@ fn replay_cursor_store_persists_canonical_snapshot_order() {
     let lane_b = LaneEpoch::new(LaneId::new(0), 9);
     let lane_c = LaneEpoch::new(LaneId::new(0), 8);
 
-    assert_eq!(
-        replay_cursor_snapshot_order(&[(lane_a, 42), (lane_b, 43), (lane_c, 44)]),
-        vec![(0, 8), (0, 9), (2, 9)]
-    );
+    da_exact_check!(eq => replay_cursor_snapshot_order(&[(lane_a, 42), (lane_b, 43), (lane_c, 44)]), vec![(0, 8), (0, 9), (2, 9)]);
 
     let temp = tempdir().expect("tempdir");
     let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
@@ -7699,10 +6711,7 @@ fn replay_cursor_store_persists_canonical_snapshot_order() {
     store.record(lane_b, 43).expect("record lane b");
     store.record(lane_c, 44).expect("record lane c");
 
-    assert_eq!(
-        store.highest_sequences(),
-        vec![(lane_c, 44), (lane_b, 43), (lane_a, 42)]
-    );
+    da_exact_check!(eq => store.highest_sequences(), vec![(lane_c, 44), (lane_b, 43), (lane_a, 42)]);
 }
 
 #[test]
@@ -7717,10 +6726,7 @@ fn replay_cursor_store_open_promotes_temp_snapshot() {
     let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
 
     assert!(main_path.exists(), "temp snapshot should be promoted");
-    assert!(
-        !tmp_path.exists(),
-        "promoted temp snapshot should be removed"
-    );
+    da_exact_check!(bool => !tmp_path.exists(), "promoted temp snapshot should be removed");
     assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
 }
 
@@ -7760,10 +6766,7 @@ fn replay_cursor_store_open_removes_corrupt_temp_snapshot() {
 
     let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
 
-    assert!(
-        !tmp_path.exists(),
-        "corrupt temp snapshot should be removed"
-    );
+    da_exact_check!(bool => !tmp_path.exists(), "corrupt temp snapshot should be removed");
     assert_replay_cursor_sequences(&store, &[(lane_epoch, 42)]);
 }
 
@@ -7785,14 +6788,8 @@ fn replay_cursor_store_open_rejects_unremovable_corrupt_temp_snapshot() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to remove DA replay cursor temp snapshot"),
-        "unexpected error: {err:?}"
-    );
-    assert!(
-        tmp_path.exists(),
-        "failed cleanup should leave temp path visible for operator repair"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to remove DA replay cursor temp snapshot"), "unexpected error: {err:?}");
+    da_exact_check!(bool => tmp_path.exists(), "failed cleanup should leave temp path visible for operator repair");
 }
 
 #[test]
@@ -7807,18 +6804,9 @@ fn replay_cursor_store_open_rejects_orphan_corrupt_temp_snapshot() {
         Err(err) => err,
     };
 
-    assert!(
-        format!("{err:?}").contains("failed to decode DA replay snapshot"),
-        "unexpected error: {err:?}"
-    );
-    assert!(
-        tmp_path.exists(),
-        "orphan corrupt temp snapshot should remain for operator inspection"
-    );
-    assert!(
-        !main_path.exists(),
-        "corrupt temp snapshot must not be promoted into the main cursor path"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to decode DA replay snapshot"), "unexpected error: {err:?}");
+    da_exact_check!(bool => tmp_path.exists(), "orphan corrupt temp snapshot should remain for operator inspection");
+    da_exact_check!(bool => !main_path.exists(), "corrupt temp snapshot must not be promoted into the main cursor path");
 }
 
 #[test]
@@ -7836,10 +6824,7 @@ fn replay_cursor_store_open_rejects_duplicate_main_snapshot() {
         Ok(_) => panic!("duplicate main snapshot should be rejected"),
         Err(err) => err,
     };
-    assert!(
-        format!("{err:?}").contains("duplicate DA replay cursor entry"),
-        "unexpected error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("duplicate DA replay cursor entry"), "unexpected error: {err:?}");
 }
 
 #[test]
@@ -7861,10 +6846,7 @@ fn replay_cursor_store_open_rejects_snapshot_over_global_capacity() {
         Ok(_) => panic!("over-capacity replay cursor snapshot must fail closed"),
         Err(err) => err,
     };
-    assert!(
-        format!("{err:?}").contains("exceeding configured maximum 1"),
-        "unexpected over-capacity snapshot error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("exceeding configured maximum 1"), "unexpected over-capacity snapshot error: {err:?}");
 }
 
 #[test]
@@ -7902,10 +6884,7 @@ fn replay_cursor_store_open_rejects_unpromotable_temp_snapshot() {
         Ok(_) => panic!("unpromotable temp snapshot should be rejected"),
         Err(err) => err,
     };
-    assert!(
-        format!("{err:?}").contains("failed to promote DA replay cursor temp snapshot"),
-        "unexpected error: {err:?}"
-    );
+    da_exact_check!(bool => format!("{err:?}").contains("failed to promote DA replay cursor temp snapshot"), "unexpected error: {err:?}");
 }
 
 #[test]
@@ -7928,10 +6907,7 @@ fn replay_cursor_store_open_discards_conflicting_temp_snapshot() {
 
     let store = ReplayCursorStore::open(temp.path().to_path_buf()).expect("open store");
 
-    assert!(
-        !tmp_path.exists(),
-        "conflicting temp snapshot should be removed"
-    );
+    da_exact_check!(bool => !tmp_path.exists(), "conflicting temp snapshot should be removed");
     assert_replay_cursor_sequences(&store, &[(lane_a, 41), (lane_b, 50)]);
 }
 
@@ -7964,10 +6940,7 @@ fn resolve_manifest_emits_parity_chunks() {
         .iter()
         .filter(|chunk| chunk.parity)
         .collect();
-    assert_eq!(
-        parity_chunks.len(),
-        usize::from(request.erasure_profile.parity_shards)
-    );
+    da_exact_check!(eq => parity_chunks.len(), usize::from(request.erasure_profile.parity_shards));
 
     for (idx, chunk) in parity_chunks.into_iter().enumerate() {
         let expected_offset = request
@@ -8025,11 +6998,7 @@ fn resolve_manifest_rejects_malformed_request_manifest_without_panicking() {
         .expect_err("malformed request manifest must be rejected");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("failed to decode DA manifest"),
-        "unexpected malformed manifest error: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("failed to decode DA manifest"), "unexpected malformed manifest error: {}", err.1);
 }
 
 #[test]
@@ -8078,11 +7047,7 @@ fn rent_usage_from_request_rejects_retention_month_overflow() {
         .expect_err("oversized retention duration must be rejected");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("rent quote month range"),
-        "unexpected error: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("rent quote month range"), "unexpected error: {}", err.1);
 }
 
 #[test]
@@ -8110,11 +7075,7 @@ fn resolve_manifest_rejects_retention_month_overflow() {
     .expect_err("oversized rent duration must reject manifest resolution");
 
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("rent quote month range"),
-        "unexpected error: {}",
-        err.1
-    );
+    da_exact_check!(bool => err.1.contains("rent quote month range"), "unexpected error: {}", err.1);
 }
 
 #[test]
@@ -8291,10 +7252,7 @@ fn governance_metadata_is_encrypted_with_configured_key() {
         .iter()
         .find(|item| item.key == "gov-notes")
         .expect("entry present");
-    assert_eq!(
-        entry.encryption,
-        MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
-    );
+    da_exact_check!(eq => entry.encryption, MetadataEncryption::chacha20poly1305_with_label(Some("primary")));
     assert_ne!(entry.value, secret);
 
     let decryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(&key).expect("decryptor");
@@ -8404,10 +7362,7 @@ fn governance_metadata_accepts_matching_label_ciphertext() {
         .find(|item| item.key == "gov-notes")
         .expect("entry");
     assert_eq!(entry.value, ciphertext);
-    assert_eq!(
-        entry.encryption,
-        MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
-    );
+    da_exact_check!(eq => entry.encryption, MetadataEncryption::chacha20poly1305_with_label(Some("primary")));
 }
 
 #[test]
@@ -8422,39 +7377,16 @@ fn streaming_chunk_ingest_matches_fixture() {
     let stream_output = streaming_store
         .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, chunk_dir.path())
         .expect("streaming ingest succeeds");
-    assert_eq!(
-        stream_output.total_bytes, request.total_size,
-        "persisted byte count should match total_size"
-    );
+    da_exact_check!(eq => stream_output.total_bytes, request.total_size, "persisted byte count should match total_size");
 
     let direct_store = build_chunk_store(&request, canonical_payload.as_slice());
-    assert_eq!(
-        streaming_store.profile(),
-        direct_store.profile(),
-        "chunk profiles must match"
-    );
-    assert_eq!(
-        streaming_store.payload_digest(),
-        direct_store.payload_digest(),
-        "payload digests must match"
-    );
-    assert_eq!(
-        streaming_store.payload_len(),
-        direct_store.payload_len(),
-        "payload lengths must match"
-    );
-    assert_eq!(
-        streaming_store.chunks(),
-        direct_store.chunks(),
-        "chunk metadata mismatch between streaming/non-streaming ingestion"
-    );
+    da_exact_check!(eq => streaming_store.profile(), direct_store.profile(), "chunk profiles must match");
+    da_exact_check!(eq => streaming_store.payload_digest(), direct_store.payload_digest(), "payload digests must match");
+    da_exact_check!(eq => streaming_store.payload_len(), direct_store.payload_len(), "payload lengths must match");
+    da_exact_check!(eq => streaming_store.chunks(), direct_store.chunks(), "chunk metadata mismatch between streaming/non-streaming ingestion");
 
     let expected_records = load_chunk_record_fixture("sample_chunk_records.txt");
-    assert_eq!(
-        stream_output.records.len(),
-        expected_records.len(),
-        "chunk record count drifted; regenerate fixtures"
-    );
+    da_exact_check!(eq => stream_output.records.len(), expected_records.len(), "chunk record count drifted; regenerate fixtures");
     for (actual, expected) in stream_output.records.iter().zip(expected_records.iter()) {
         assert_eq!(actual.file_name, expected.file_name);
         assert_eq!(actual.offset, expected.offset);
@@ -8480,10 +7412,7 @@ fn manifest_persistence_matches_fixture() {
     .expect("spool path");
     let actual_bytes = fs::read(manifest_path).expect("read manifest");
     let expected_bytes = load_manifest_fixture("manifests/taikai_segment/manifest.norito.hex");
-    assert_eq!(
-        actual_bytes, expected_bytes,
-        "DA manifest drifted; rerun regenerate_da_ingest_fixtures"
-    );
+    da_exact_check!(eq => actual_bytes, expected_bytes, "DA manifest drifted; rerun regenerate_da_ingest_fixtures");
 }
 
 #[test]
@@ -8492,21 +7421,13 @@ fn manifest_fixtures_cover_all_blob_classes() {
         let context = sample_manifest_context_for(case.blob_class);
         let expected_bytes =
             load_manifest_fixture(&format!("manifests/{}/manifest.norito.hex", case.slug));
-        assert_eq!(
-            context.artifacts.encoded, expected_bytes,
-            "manifest fixture hex drifted for {}; rerun regenerate_da_ingest_fixtures",
-            case.slug
-        );
+        da_exact_check!(eq => context.artifacts.encoded, expected_bytes, "manifest fixture hex drifted for {}; rerun regenerate_da_ingest_fixtures", case.slug);
 
         let expected_json =
             load_manifest_json_fixture(&format!("manifests/{}/manifest.json", case.slug));
         let actual_json =
             json::to_value(&context.artifacts.manifest).expect("serialize manifest to JSON");
-        assert_eq!(
-            actual_json, expected_json,
-            "manifest JSON fixture drifted for {}; rerun regenerate_da_ingest_fixtures",
-            case.slug
-        );
+        da_exact_check!(eq => actual_json, expected_json, "manifest JSON fixture drifted for {}; rerun regenerate_da_ingest_fixtures", case.slug);
     }
 }
 
@@ -8657,10 +7578,7 @@ fn record_taikai_ingest_metrics_updates_histograms() {
     );
     assert!(latency_line.contains(r#"stream="stream-main""#));
     let latency = parse_metric_value(latency_line);
-    assert!(
-        (latency - 150.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected ingest latency sum to equal 150.0, got {latency}"
-    );
+    da_exact_check!(bool => (latency - 150.0).abs() < METRIC_ASSERT_EPSILON, "expected ingest latency sum to equal 150.0, got {latency}");
 
     let drift_line = find_metric_line(
         &dump,
@@ -8668,10 +7586,7 @@ fn record_taikai_ingest_metrics_updates_histograms() {
     );
     assert!(drift_line.contains(r#"stream="stream-main""#));
     let drift = parse_metric_value(drift_line);
-    assert!(
-        (drift - 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected live-edge drift sum to equal 37.0, got {drift}"
-    );
+    da_exact_check!(bool => (drift - 37.0).abs() < METRIC_ASSERT_EPSILON, "expected live-edge drift sum to equal 37.0, got {drift}");
 
     let signed_drift_line = find_metric_line(
         &dump,
@@ -8679,10 +7594,7 @@ fn record_taikai_ingest_metrics_updates_histograms() {
     );
     assert!(signed_drift_line.contains(r#"stream="stream-main""#));
     let signed_drift = parse_metric_value(signed_drift_line);
-    assert!(
-        (signed_drift + 37.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected signed live-edge drift gauge to equal -37.0, got {signed_drift}"
-    );
+    da_exact_check!(bool => (signed_drift + 37.0).abs() < METRIC_ASSERT_EPSILON, "expected signed live-edge drift gauge to equal -37.0, got {signed_drift}");
 }
 
 #[test]
@@ -8700,10 +7612,7 @@ fn record_taikai_ingest_error_counts_by_status() {
     assert!(error_line.contains(r#"stream="stream-main""#));
     assert!(error_line.contains(r#"reason="Bad Request""#));
     let errors = parse_metric_value(error_line);
-    assert!(
-        (errors - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected error counter to equal 1.0, got {errors}"
-    );
+    da_exact_check!(bool => (errors - 1.0).abs() < METRIC_ASSERT_EPSILON, "expected error counter to equal 1.0, got {errors}");
 }
 
 #[test]
@@ -8717,17 +7626,9 @@ fn record_taikai_alias_rotation_event_updates_metrics() {
         &dump,
         "taikai_trm_alias_rotations_total{alias_name=\"docs\",alias_namespace=\"sora\"",
     );
-    assert!(
-        metric_line.contains("cluster=\"cluster-a\"")
-            && metric_line.contains("event=\"global-keynote\"")
-            && metric_line.contains("stream=\"stage-a\""),
-        "metric labels should reflect cluster/event/stream"
-    );
+    da_exact_check!(bool => metric_line.contains("cluster=\"cluster-a\"") && metric_line.contains("event=\"global-keynote\"") && metric_line.contains("stream=\"stage-a\""), "metric labels should reflect cluster/event/stream");
     let value = parse_metric_value(metric_line);
-    assert!(
-        (value - 1.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected alias rotation counter to increment"
-    );
+    da_exact_check!(bool => (value - 1.0).abs() < METRIC_ASSERT_EPSILON, "expected alias rotation counter to increment");
 
     let snapshots = metrics.taikai_alias_rotation_status();
     assert_eq!(snapshots.len(), 1);
@@ -8771,10 +7672,7 @@ fn record_da_rent_quote_metrics_accumulates_values() {
     );
     assert!(gib_line.contains(r#"storage_class="warm""#));
     let gib_months = parse_metric_value(gib_line);
-    assert!(
-        (gib_months - 12.0).abs() < METRIC_ASSERT_EPSILON,
-        "expected 12 GiB-months recorded"
-    );
+    da_exact_check!(bool => (gib_months - 12.0).abs() < METRIC_ASSERT_EPSILON, "expected 12 GiB-months recorded");
 
     for (metric, expected) in [
         ("torii_da_rent_base_micro_total", 1_000_000.0),
@@ -8788,10 +7686,7 @@ fn record_da_rent_quote_metrics_accumulates_values() {
             &format!("{metric}{{cluster=\"cluster-a\",storage_class=\"warm\""),
         );
         let value = parse_metric_value(line);
-        assert!(
-            (value - expected).abs() < METRIC_ASSERT_EPSILON,
-            "metric {metric} expected {expected}, got {value}"
-        );
+        da_exact_check!(bool => (value - expected).abs() < METRIC_ASSERT_EPSILON, "metric {metric} expected {expected}, got {value}");
     }
 }
 
@@ -8828,37 +7723,11 @@ async fn da_rent_metrics_exposed_via_metrics_handler_snapshot() {
         .await
         .expect("prometheus snapshot");
     let snapshot = da_rent_metric_lines(&prometheus);
-    assert_eq!(
-        snapshot,
-        vec![
-            "# HELP torii_da_pdp_bonus_micro_total Aggregate PDP bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_potr_bonus_micro_total Aggregate PoTR bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_protocol_reserve_micro_total Aggregate protocol reserve (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_provider_reward_micro_total Aggregate provider rewards (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_rent_base_micro_total Aggregate base rent (micro XOR) quoted by DA ingest grouped by cluster and storage class",
-            "# HELP torii_da_rent_gib_months_total Aggregate GiB-month usage quoted by DA ingest grouped by cluster and storage class",
-            "# TYPE torii_da_pdp_bonus_micro_total counter",
-            "# TYPE torii_da_potr_bonus_micro_total counter",
-            "# TYPE torii_da_protocol_reserve_micro_total counter",
-            "# TYPE torii_da_provider_reward_micro_total counter",
-            "# TYPE torii_da_rent_base_micro_total counter",
-            "# TYPE torii_da_rent_gib_months_total counter",
-            "torii_da_pdp_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 50000",
-            "torii_da_potr_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 25000",
-            "torii_da_protocol_reserve_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 250000",
-            "torii_da_provider_reward_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 750000",
-            "torii_da_rent_base_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 1000000",
-            "torii_da_rent_gib_months_total{cluster=\"cluster-a\",storage_class=\"warm\"} 12"
-        ],
-        "DA rent Prometheus payload drifted"
-    );
+    da_exact_check!(eq => snapshot, vec![ "# HELP torii_da_pdp_bonus_micro_total Aggregate PDP bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class", "# HELP torii_da_potr_bonus_micro_total Aggregate PoTR bonuses (micro XOR) quoted by DA ingest grouped by cluster and storage class", "# HELP torii_da_protocol_reserve_micro_total Aggregate protocol reserve (micro XOR) quoted by DA ingest grouped by cluster and storage class", "# HELP torii_da_provider_reward_micro_total Aggregate provider rewards (micro XOR) quoted by DA ingest grouped by cluster and storage class", "# HELP torii_da_rent_base_micro_total Aggregate base rent (micro XOR) quoted by DA ingest grouped by cluster and storage class", "# HELP torii_da_rent_gib_months_total Aggregate GiB-month usage quoted by DA ingest grouped by cluster and storage class", "# TYPE torii_da_pdp_bonus_micro_total counter", "# TYPE torii_da_potr_bonus_micro_total counter", "# TYPE torii_da_protocol_reserve_micro_total counter", "# TYPE torii_da_provider_reward_micro_total counter", "# TYPE torii_da_rent_base_micro_total counter", "# TYPE torii_da_rent_gib_months_total counter", "torii_da_pdp_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 50000", "torii_da_potr_bonus_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 25000", "torii_da_protocol_reserve_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 250000", "torii_da_provider_reward_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 750000", "torii_da_rent_base_micro_total{cluster=\"cluster-a\",storage_class=\"warm\"} 1000000", "torii_da_rent_gib_months_total{cluster=\"cluster-a\",storage_class=\"warm\"} 12" ], "DA rent Prometheus payload drifted");
 
     let dump = metrics.try_to_string().expect("metrics text");
     for line in snapshot {
-        assert!(
-            dump.contains(&line),
-            "metrics text missing `{line}`\n{dump}"
-        );
+        da_exact_check!(bool => dump.contains(&line), "metrics text missing `{line}`\n{dump}");
     }
 }
 
@@ -8927,19 +7796,13 @@ fn record_da_receipt_metrics_tracks_outcomes_and_cursor() {
         .torii_da_receipts_total
         .with_label_values(&["duplicate_fingerprint_conflict", "7"])
         .get();
-    assert_eq!(
-        duplicate_fingerprint_conflict, 1,
-        "duplicate fingerprint conflict counter should increment"
-    );
+    da_exact_check!(eq => duplicate_fingerprint_conflict, 1, "duplicate fingerprint conflict counter should increment");
 
     let receipt_conflict = metrics
         .torii_da_receipts_total
         .with_label_values(&["receipt_conflict", "7"])
         .get();
-    assert_eq!(
-        receipt_conflict, 1,
-        "receipt conflict counter should increment"
-    );
+    da_exact_check!(eq => receipt_conflict, 1, "receipt conflict counter should increment");
 
     let sequence_gap = metrics
         .torii_da_receipts_total

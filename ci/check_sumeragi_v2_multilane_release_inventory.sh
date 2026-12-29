@@ -10,8 +10,13 @@ readonly autoscale_file="integration_tests/tests/nexus/autoscale_localnet.rs"
 readonly native_file="integration_tests/tests/native_amx_routing.rs"
 readonly native_recovery_file="$native_file"
 readonly launcher="scripts/run_nexus_cross_dataspace_atomic_swap.sh"
+readonly release_inventory="ci/check_sumeragi_v2_multilane_release_inventory.sh"
 readonly release_runner="scripts/run_sumeragi_v2_release_gates.sh"
+readonly release_runner_support="scripts/run_sumeragi_v2_release_gates_support.sh"
+readonly release_bootstrap="scripts/bootstrap_sumeragi_v2_release.py"
+readonly release_bootstrap_test="pytests/scripts/sumeragi_v2_release_bootstrap_test.py"
 readonly cargo_cache_copier="scripts/copy_sumeragi_v2_release_cargo_cache.py"
+readonly cargo_cache_ack_component="scripts/copy_sumeragi_v2_release_cargo_cache_validation_ack.py"
 readonly grouped_parity_harness="ci/run_native_amx_v2_grouped_sdk_parity.sh"
 readonly sdk_diagnostics_harness="ci/run_sumeragi_v2_sdk_diagnostics.sh"
 readonly js_sdk_diagnostics_test="javascript/iroha_js/test/sumeragiDiagnosticsContract.test.js"
@@ -20,12 +25,20 @@ readonly closure_ledger="specs/sumeragi_v2_multilane_closure_ledger.md"
 readonly release_receipt_writer="scripts/write_sumeragi_v2_release_receipt.py"
 readonly release_receipt_component="scripts/write_sumeragi_v2_release_receipt_formal_artifacts.py"
 readonly release_receipt_corridor_component="scripts/write_sumeragi_v2_release_receipt_corridor_log.py"
+readonly release_receipt_gate_component="scripts/write_sumeragi_v2_release_receipt_gate_evidence.py"
+readonly release_receipt_publication_component="scripts/write_sumeragi_v2_release_receipt_publication.py"
+readonly release_bootstrap_component="scripts/bootstrap_sumeragi_v2_release_receipt_replay.py"
+readonly release_approval_contract="scripts/sumeragi_v2_release_approval_contract.py"
+readonly release_tool_probe_helper="scripts/probe_sumeragi_v2_release_tool_closure.py"
 readonly prebuilt_bundle_shell="scripts/sumeragi_v2_prebuilt_bundle.sh"
 readonly prebuilt_bundle_helper="scripts/sumeragi_v2_prebuilt_bundle.py"
 readonly process_policy="scripts/sumeragi_v2_release_process_policy.sh"
 readonly cargo_proxy="scripts/sumeragi_v2_release_cargo_proxy.sh"
 readonly marker_publisher="scripts/publish_release_marker.py"
 readonly pr_workflow=".github/workflows/pr.yml"
+readonly nexus_pr_runner="scripts/run_authenticated_nexus_pr.py"
+readonly nexus_pr_qualification="ci/nexus_pr_qualification.json"
+readonly nexus_pr_runner_test="scripts/tests/run_authenticated_nexus_pr_test.py"
 readonly nexus_cross_dataspace_pr_helper="ci/check_nexus_cross_dataspace_localnet.sh"
 readonly nexus_cross_lane_pr_helper="ci/check_nexus_cross_lane_proofs.sh"
 readonly nexus_pr_helper_test="pytests/scripts/nexus_pr_helpers_test.py"
@@ -50,7 +63,23 @@ readonly autoscale_drain_test="nexus_autoscale_two_phase_drain_closes_certifies_
 readonly autoscale_drain_qualified_test="nexus::autoscale_localnet::${autoscale_drain_test}"
 readonly native_test="native_amx_rotating_validator_fault_soak_preserves_independent_participant_qcs"
 readonly native_grouped_pruning_marker="[multilane-release-native-evidence] grouped_sources=2 durable_manifest=passed body_eviction_recovery=passed authenticated_remote_recovery=passed exact_once=passed"
-readonly canonical_production_test_count=854
+readonly canonical_production_test_count=856
+
+for release_support_component in \
+  "$release_runner_support" \
+  "$cargo_cache_ack_component" \
+  "$release_receipt_component" \
+  "$release_receipt_corridor_component" \
+  "$release_receipt_gate_component" \
+  "$release_receipt_publication_component" \
+  "$release_bootstrap_component" \
+  "$release_approval_contract" \
+  "$release_tool_probe_helper"; do
+  if [[ ! -f "$release_support_component" || -L "$release_support_component" ]]; then
+    echo "release support component must be a regular non-symlink file: ${release_support_component}" >&2
+    exit 1
+  fi
+done
 
 require_nonignored_test() {
   local path="$1"
@@ -193,7 +222,7 @@ require_exact_token \
   "readonly expected_production_liveness_test_count=${canonical_production_test_count}"
 require_exact_token \
   "$release_runner" \
-  "  readonly expected_corridor_leg_count=88"
+  "  readonly expected_corridor_leg_count=90"
 require_exact_token \
   "$release_runner" \
   "export CARGO_INCREMENTAL=0"
@@ -237,6 +266,12 @@ require_exact_token \
   "    \"write_sumeragi_v2_release_receipt_formal_artifacts.py\","
 require_exact_token \
   "$release_receipt_writer" \
+  "    \"write_sumeragi_v2_release_receipt_gate_evidence.py\","
+require_exact_token \
+  "$release_receipt_writer" \
+  "    \"write_sumeragi_v2_release_receipt_publication.py\","
+require_exact_token \
+  "$release_receipt_writer" \
   "for _release_receipt_component in _RELEASE_RECEIPT_COMPONENT_FILES:"
 require_exact_token \
   "$release_receipt_writer" \
@@ -251,7 +286,7 @@ require_exact_token \
   "$release_receipt_writer" \
   "_G4P_NATIVE_AMX_GROUPED_PRUNING_MARKER = ("
 require_exact_token \
-  "$release_receipt_writer" \
+  "$release_receipt_gate_component" \
   '        "native_grouped_pruning_evidence": "passed",'
 for grouped_suite in \
   '    ("openapi", 7),' \
@@ -289,7 +324,16 @@ python3 -I -S - \
   "$release_receipt_corridor_component" \
   "$canonical_production_test_count" \
   "$process_policy" \
-  "$cargo_cache_copier" <<'PY'
+  "$cargo_cache_copier" \
+  "$release_bootstrap" \
+  "$release_bootstrap_test" \
+  "$release_runner_support" \
+  "$cargo_cache_ack_component" \
+  "$release_receipt_gate_component" \
+  "$release_receipt_publication_component" \
+  "$release_bootstrap_component" \
+  "$release_approval_contract" \
+  "$release_tool_probe_helper" <<'PY'
 from __future__ import annotations
 
 import ast
@@ -300,7 +344,10 @@ import sys
 
 
 runner = Path(sys.argv[1])
-source = runner.read_text(encoding="utf-8")
+runner_parent_source = runner.read_text(encoding="utf-8")
+runner_support = Path(sys.argv[10])
+runner_support_source = runner_support.read_text(encoding="utf-8")
+source = runner_parent_source + "\n" + runner_support_source
 lines = source.splitlines()
 receipt_writer = Path(sys.argv[2])
 receipt_source = receipt_writer.read_text(encoding="utf-8")
@@ -313,6 +360,265 @@ process_policy = Path(sys.argv[6])
 process_policy_source = process_policy.read_text(encoding="utf-8")
 cargo_cache_copier = Path(sys.argv[7])
 cargo_cache_source = cargo_cache_copier.read_text(encoding="utf-8")
+release_bootstrap = Path(sys.argv[8])
+release_bootstrap_source = release_bootstrap.read_text(encoding="utf-8")
+release_bootstrap_test = Path(sys.argv[9])
+release_bootstrap_test_source = release_bootstrap_test.read_text(encoding="utf-8")
+cargo_cache_ack_component = Path(sys.argv[11])
+cargo_cache_ack_component_source = cargo_cache_ack_component.read_text(
+    encoding="utf-8"
+)
+receipt_gate_component = Path(sys.argv[12])
+receipt_gate_component_source = receipt_gate_component.read_text(encoding="utf-8")
+receipt_publication_component = Path(sys.argv[13])
+receipt_publication_component_source = receipt_publication_component.read_text(
+    encoding="utf-8"
+)
+release_bootstrap_component = Path(sys.argv[14])
+release_bootstrap_component_source = release_bootstrap_component.read_text(
+    encoding="utf-8"
+)
+release_approval_contract = Path(sys.argv[15])
+release_approval_contract_source = release_approval_contract.read_text(
+    encoding="utf-8"
+)
+release_tool_probe_helper = Path(sys.argv[16])
+release_tool_probe_helper_source = release_tool_probe_helper.read_text(
+    encoding="utf-8"
+)
+cargo_cache_closure_source = (
+    cargo_cache_source + "\n" + cargo_cache_ack_component_source
+)
+
+
+def reject(message: str) -> None:
+    raise SystemExit(f"{runner}: {message}")
+
+
+for protected_source, protected_payload, expected_sha256, required_symbols in (
+    (
+        release_approval_contract,
+        release_approval_contract_source,
+        "98bff3074fba60aa01383c7532560d524111573d4c8e4db8028b99ae1f1ffe72",
+        (
+            "ReleaseApprovalClass",
+            "build_release_approval_expectations",
+            "load_protected_release_approval_set",
+        ),
+    ),
+    (
+        release_tool_probe_helper,
+        release_tool_probe_helper_source,
+        "935908df7d724a6a229dbcf8cc55380f1e3cf35a6af3ff6c7a57a50565dc6214",
+        ("ToolProbeError", "probe_release_tool_closure", "main"),
+    ),
+):
+    if hashlib.sha256(protected_source.read_bytes()).hexdigest() != expected_sha256:
+        reject(f"schema-2 protected helper digest changed: {protected_source}")
+    protected_tree = ast.parse(protected_payload, filename=str(protected_source))
+    protected_symbols = {
+        node.name
+        for node in protected_tree.body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if not set(required_symbols).issubset(protected_symbols):
+        reject(f"schema-2 protected helper surface changed: {protected_source}")
+
+for token in (
+    '"tool_probe_helper": "probe-release-tools.py",',
+    '"approval_contract": "release-approval-contract.py",',
+    '"tool_probe_helper",\n            args.tool_probe_helper,',
+    '"approval_contract",\n            args.approval_contract,',
+):
+    if release_bootstrap_source.count(token) != 1:
+        reject(f"schema-2 protected helper archive binding changed: {token}")
+
+
+expected_shell_utilities = (
+    "awk", "basename", "cat", "chmod", "cmp", "cp", "cut", "diff",
+    "dirname", "env", "find", "grep", "ln", "ls", "mkdir", "mkfifo",
+    "mktemp", "mv", "openssl", "rm", "rmdir", "sed", "sh", "sleep",
+    "tail", "tee", "tr", "uname", "wc", "xargs",
+    "shasum" if sys.platform == "darwin" else "sha256sum",
+)
+expected_language_tools = (
+    "cargo", "cargo-verus", "git-index-pack", "git-upload-pack", "java",
+    "node", "rustc", "swift", "tlapm", "verus",
+)
+
+
+def assigned_string_collection(source_text: str, name: str) -> tuple[str, ...]:
+    tree = ast.parse(source_text)
+    assignments = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+    ]
+    if len(assignments) != 1:
+        reject(f"{name} must have one assignment")
+    value = assignments[0].value
+    if isinstance(value, ast.Call):
+        if (
+            not isinstance(value.func, ast.Name)
+            or value.func.id != "frozenset"
+            or len(value.args) != 1
+            or value.keywords
+            or not isinstance(value.args[0], ast.Set)
+        ):
+            reject(f"{name} must be one literal tuple or frozenset")
+        elements = value.args[0].elts
+    elif isinstance(value, ast.Tuple):
+        elements = value.elts
+    else:
+        reject(f"{name} must be one literal tuple or frozenset")
+    values: list[str] = []
+    for element in elements:
+        if isinstance(element, ast.Constant) and isinstance(element.value, str):
+            values.append(element.value)
+        elif (
+            isinstance(element, ast.IfExp)
+            and isinstance(element.test, ast.Compare)
+            and isinstance(element.test.left, ast.Attribute)
+            and isinstance(element.test.left.value, ast.Name)
+            and element.test.left.value.id == "sys"
+            and element.test.left.attr == "platform"
+            and isinstance(element.body, ast.Constant)
+            and isinstance(element.body.value, str)
+            and isinstance(element.orelse, ast.Constant)
+            and isinstance(element.orelse.value, str)
+        ):
+            values.append(element.body.value if sys.platform == "darwin" else element.orelse.value)
+        else:
+            reject(f"{name} contains a non-literal command selector")
+    return tuple(values)
+
+
+runner_support_manifest = """readonly release_runner_support_components=(
+  scripts/run_sumeragi_v2_release_gates_support.sh
+)"""
+if runner_parent_source.count(runner_support_manifest) != 1:
+    reject("release runner support manifest is not exact")
+runner_support_digest_match = re.search(
+    r'^readonly release_runner_support_sha256="([0-9a-f]{64})"$',
+    runner_parent_source,
+    flags=re.MULTILINE,
+)
+if (
+    runner_support_digest_match is None
+    or runner_support_digest_match.group(1)
+    != hashlib.sha256(runner_support.read_bytes()).hexdigest()
+):
+    reject("release runner support digest is not exact")
+if runner_parent_source.count(
+    'source "${repo_root}/scripts/run_sumeragi_v2_release_gates_support.sh"'
+) != 1:
+    reject("release runner support lexical-load edge is not exact")
+runner_support_functions = (
+    "sha256_file", "canonical_executable", "canonical_git_executable",
+    "canonical_path", "resolve_pinned_rust_tool_executable",
+    "release_identity_json", "identity_field",
+    "localnet_binary_attestation_valid",
+    "ensure_source_bound_localnet_binaries",
+    "export_source_bound_localnet_binaries", "verify_release_identity",
+    "record_corridor_log", "run_corridor_leg", "run_cooperative_gate",
+    "corridor_contract_log_path", "is_production_data_model_module",
+    "run_multilane_focus_crate_tests", "run_multilane_focus_test_target",
+    "append_g_unit_inventory", "require_g_unit_log_results",
+)
+for function_name in runner_support_functions:
+    definition = f"{function_name}() {{"
+    if runner_parent_source.splitlines().count(definition) != 0:
+        reject(f"release runner parent still owns {function_name}")
+    if runner_support_source.splitlines().count(definition) != 1:
+        reject(f"release runner support ownership changed for {function_name}")
+
+cargo_cache_tree = ast.parse(cargo_cache_source)
+cargo_cache_assignments = {
+    target.id: node.value
+    for node in cargo_cache_tree.body
+    if isinstance(node, ast.Assign)
+    for target in node.targets
+    if isinstance(target, ast.Name)
+}
+if ast.literal_eval(cargo_cache_assignments["VALIDATION_ACK_COMPONENT_FILES"]) != (
+    "copy_sumeragi_v2_release_cargo_cache_validation_ack.py",
+):
+    reject("validation acknowledgment component manifest is not exact")
+if (
+    ast.literal_eval(cargo_cache_assignments["VALIDATION_ACK_COMPONENT_SHA256"])
+    != hashlib.sha256(cargo_cache_ack_component.read_bytes()).hexdigest()
+):
+    reject("validation acknowledgment component digest is not exact")
+if len(cargo_cache_ack_component_source.splitlines()) >= 3_000:
+    reject("validation acknowledgment component exceeds its source budget")
+component_tree = ast.parse(cargo_cache_ack_component_source)
+if sum(
+    isinstance(node, ast.FunctionDef) and node.name == "_validation_ack"
+    for node in cargo_cache_tree.body
+) != 1 or sum(
+    isinstance(node, ast.FunctionDef) and node.name == "_validation_ack"
+    for node in component_tree.body
+) != 1:
+    reject("validation acknowledgment dispatcher/implementation ownership changed")
+for token in (
+    'sealed_component = source / "scripts" / component_name',
+    'elif Path(__file__).name == "copy_sumeragi_v2_release_cargo_cache.py":',
+    'exec(compile(payload, str(component), "exec"), namespace)',
+):
+    if cargo_cache_source.count(token) != 1:
+        reject(f"validation acknowledgment authenticated-load contract changed: {token}")
+
+
+if set(assigned_string_collection(release_bootstrap_source, "_RELEASE_SHELL_UTILITY_NAMES")) != set(expected_shell_utilities):
+    reject("bootstrap shell-utility command closure is not exact")
+if set(assigned_string_collection(release_bootstrap_source, "_RELEASE_LANGUAGE_TOOL_NAMES")) != set(expected_language_tools):
+    reject("bootstrap release language-tool closure is not exact")
+if assigned_string_collection(cargo_cache_source, "_RELEASE_SHELL_UTILITY_NAMES") != expected_shell_utilities:
+    reject("private-runtime shell-utility command closure is not exact")
+for token, count in (
+    ("*_RELEASE_SHELL_UTILITY_NAMES,", 2),
+    ("set(tools) != _REQUIRED_RUNNER_TOOL_NAMES", 2),
+):
+    observed = (
+        cargo_cache_source.count(token)
+        if token.startswith("*_RELEASE")
+        else release_bootstrap_source.count(token)
+    )
+    if observed != count:
+        reject(f"release command-closure guard changed: {token}")
+
+
+def runner_array(name: str) -> tuple[str, ...]:
+    match = re.search(
+        rf"^  {re.escape(name)}=\(\n(?P<body>.*?)^  \)$",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        reject(f"release runner lacks exact {name} array")
+    return tuple(match.group("body").split())
+
+
+for array_name in ("pr_shell_utility_names", "release_shell_utility_names"):
+    if runner_array(array_name) != expected_shell_utilities[:-1]:
+        reject(f"release runner {array_name} fixed command closure is not exact")
+if source.count("/usr/bin:/bin") != 0 or source.count("/usr/bin/env -i") != 0:
+    reject("private release children retain an ambient execution fallback")
+for token, count in (
+    ('"$pr_bin/env" -i \\', 1),
+    ('"$release_child_bin/env" -i \\', 1),
+    ('export PATH="$IROHA_RELEASE_PR_BIN" GIT_EXEC_PATH="$IROHA_RELEASE_PR_BIN"', 1),
+    ('export PATH="${IROHA_RELEASE_INVOCATION_ROOT}/runtime/bin"', 1),
+):
+    if source.count(token) != count:
+        reject(f"private child command-closure binding changed: {token}")
+for token, count in (
+    ('"unlisted-command": "iroha-unlisted-release-command"', 1),
+    ("def test_undeclared_runner_tool_has_no_ambient_path_fallback(", 1),
+    ("assert result.returncode == 127", 1),
+):
+    if release_bootstrap_test_source.count(token) != count:
+        reject(f"unknown-command rejection contract changed: {token}")
 
 for token, count in (
     ("# RELEASE_CARGO_CACHE_COPY_HELPER_V1", 1),
@@ -337,7 +643,7 @@ for token, count in (
     ("receipt-validation-ack.json", 3),
     ("receipt validation acknowledgment contract is not exact", 1),
 ):
-    if cargo_cache_source.count(token) != count:
+    if cargo_cache_closure_source.count(token) != count:
         raise SystemExit(
             f"{cargo_cache_copier}: private cache-copy contract token is not exact: {token!r}"
         )
@@ -355,11 +661,6 @@ if 'Path(fields["artifact_root_path"])' in receipt_corridor_component_source:
     raise SystemExit(
         f"{receipt_corridor_component}: corridor fields must not authorize an artifact root"
     )
-
-
-def reject(message: str) -> None:
-    raise SystemExit(f"{runner}: {message}")
-
 
 def exact_line(line: str) -> int:
     matches = [index for index, candidate in enumerate(lines) if candidate == line]
@@ -401,6 +702,7 @@ for node in receipt_tree.body:
         and target.id
         in {
             "_RELEASE_RECEIPT_COMPONENT_FILES",
+            "_RELEASE_RECEIPT_COMPONENT_SHA256",
             "_PRODUCTION_TEST_COUNT",
             "_PRODUCTION_MODULES",
             "_APALACHE_REFINEMENT_RESULTS",
@@ -411,6 +713,8 @@ for node in receipt_tree.body:
 expected_receipt_components = (
     "write_sumeragi_v2_release_receipt_formal_artifacts.py",
     "write_sumeragi_v2_release_receipt_corridor_log.py",
+    "write_sumeragi_v2_release_receipt_gate_evidence.py",
+    "write_sumeragi_v2_release_receipt_publication.py",
 )
 if (
     receipt_assignments.get("_RELEASE_RECEIPT_COMPONENT_FILES")
@@ -423,6 +727,8 @@ expected_receipt_component_symbols = (
     "_formal_artifacts",
 )
 expected_receipt_corridor_component_symbols = (
+    "_receipt_validation_invocation_value_sha256",
+    "_receipt_validation_invocation_binding",
     "_cargo_cache_relative_path",
     "_cargo_cache_final_relative_path",
     "_cargo_cache_octal_mode",
@@ -432,6 +738,7 @@ expected_receipt_corridor_component_symbols = (
     "_cargo_cache_stat",
     "_cargo_cache_open_regular",
     "_cargo_cache_tree",
+    "_validate_private_runtime_inventory_identity",
     "_validate_cargo_cache_input",
     "_sdk_suite_source_manifest",
     "_test_count_from_log",
@@ -444,6 +751,33 @@ expected_receipt_corridor_component_symbols = (
     "_owned_unlink_name",
     "_corridor_legs",
 )
+expected_receipt_gate_component_symbols = (
+    "_canonical_production_tests", "_canonical_g_unit_rows",
+    "_g_unit_leg_command", "_production_module_command", "_load_identity",
+    "_load_tsv", "_require_fields", "_artifact", "_tlaps_resource_int",
+    "_tlaps_resource_float", "_tlaps_resource_timestamp",
+    "_validate_tlaps_resource_evidence", "_prebuilt_directory_inventory",
+    "_prebuilt_version_transcripts", "_prebuilt_binary_bundle",
+    "_corridor_artifacts", "_seed_run_logs", "_seed_localnet_manifests",
+    "_scan_scaling_bundle", "_capture_scaling_bundle", "_load_scaling_json",
+    "_scaling_ref_path", "_path_contract_artifact", "_sdk_relative_path",
+    "_sdk_inventory_records", "_sdk_source_inventory", "_sdk_source_path",
+    "_sdk_project_source_records", "_sdk_validate_private_source_manifest",
+    "_sdk_binding_contract", "_sdk_validate_control_files",
+    "_sdk_validate_tar", "_sdk_public_archive",
+    "_validate_sdk_dependency_evidence", "_validate_scaling_evidence",
+    "_read_g12_snapshot", "_decode_g12_tsv", "_g12_completion_fields",
+    "_validate_g12_log", "_require_g12_directory_inventory",
+    "_validate_g4p_log", "_validate_g4p_evidence", "_validate_g12_evidence",
+    "_runtime_tool_probe_evidence",
+)
+expected_receipt_publication_component_symbols = (
+    "build_receipt", "_iter_artifact_records", "_capture_path_contract",
+    "_snapshot_receipt_inputs", "_capture_directory_contract",
+    "_revalidate_receipt_inputs", "_fsync_receipt_inputs",
+    "_existing_receipt_contract", "_complete_write",
+    "_publish_terminal_receipt", "main",
+)
 parent_component_symbols = tuple(
     node.name
     for node in receipt_tree.body
@@ -451,6 +785,8 @@ parent_component_symbols = tuple(
     and node.name
     in expected_receipt_component_symbols
     + expected_receipt_corridor_component_symbols
+    + expected_receipt_gate_component_symbols
+    + expected_receipt_publication_component_symbols
 )
 if parent_component_symbols:
     reject("receipt writer formal-artifact functions are not source-isolated")
@@ -475,6 +811,65 @@ corridor_component_symbols = tuple(
 )
 if corridor_component_symbols != expected_receipt_corridor_component_symbols:
     reject("receipt writer corridor-log component symbol inventory is not exact")
+receipt_gate_component_tree = ast.parse(
+    receipt_gate_component_source, filename=str(receipt_gate_component)
+)
+receipt_gate_component_symbols = tuple(
+    node.name
+    for node in receipt_gate_component_tree.body
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+)
+if receipt_gate_component_symbols != expected_receipt_gate_component_symbols:
+    reject("receipt writer gate-evidence component symbol inventory is not exact")
+receipt_publication_component_symbols = tuple(
+    node.name
+    for node in ast.parse(
+        receipt_publication_component_source,
+        filename=str(receipt_publication_component),
+    ).body
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+)
+if (
+    receipt_publication_component_symbols
+    != expected_receipt_publication_component_symbols
+):
+    reject("receipt writer publication component symbol inventory is not exact")
+receipt_component_paths = (
+    receipt_component,
+    receipt_corridor_component,
+    receipt_gate_component,
+    receipt_publication_component,
+)
+expected_receipt_component_digests = {
+    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+    for path in receipt_component_paths
+}
+if (
+    receipt_assignments.get("_RELEASE_RECEIPT_COMPONENT_SHA256")
+    != expected_receipt_component_digests
+):
+    reject("receipt writer component digests are not exact")
+bootstrap_tree = ast.parse(
+    release_bootstrap_source, filename=str(release_bootstrap)
+)
+bootstrap_assignments = {
+    node.targets[0].id: ast.literal_eval(node.value)
+    for node in bootstrap_tree.body
+    if isinstance(node, ast.Assign)
+    and len(node.targets) == 1
+    and isinstance(node.targets[0], ast.Name)
+    and node.targets[0].id
+    in {"_BOOTSTRAP_COMPONENT_FILES", "_BOOTSTRAP_COMPONENT_SHA256"}
+}
+if bootstrap_assignments != {
+    "_BOOTSTRAP_COMPONENT_FILES": (release_bootstrap_component.name,),
+    "_BOOTSTRAP_COMPONENT_SHA256": {
+        release_bootstrap_component.name: hashlib.sha256(
+            release_bootstrap_component.read_bytes()
+        ).hexdigest()
+    },
+}:
+    reject("bootstrap component manifest or digest is not exact")
 if (
     receipt_assignments.get("_PRODUCTION_TEST_COUNT")
     != canonical_production_test_count
@@ -581,14 +976,14 @@ expected_changed_module_counts = {
     "sumeragi::authoritative_runtime_gate_tests": 43,
     "sumeragi::serviced_candidate_store::tests": 1,
     "sumeragi::v2_effects::tests": 72,
-    "sumeragi::v2::tests": 46,
+    "sumeragi::v2::tests": 47,
     "sumeragi::v2_runtime::tests": 68,
     "merge_sidecar::tests": 118,
     "state::tests": 1,
     "sumeragi::v2_lane_work::tests": 61,
     "sumeragi::v2_lifecycle_recovery::tests": 5,
     "sumeragi::v2_runner::tests": 37,
-    "sumeragi::v2_worker::tests": 133,
+    "sumeragi::v2_worker::tests": 134,
     "network::tests": 84,
     "network::inbound_source_memory_bound_tests": 2,
     "network::handle_update_tests": 4,
@@ -615,8 +1010,8 @@ if observed_counts != module_counts:
     reject("release runner inventory does not match receipt module counts")
 canonical_inventory = ("\n".join(canonical_rows) + "\n").encode()
 if hashlib.sha256(canonical_inventory).hexdigest() != (
-    "df90ef7d94284bc805ff55ead6c6d938"
-    "ba0f681a1d39e7b929fc275e8019aefa"
+    "327e13cc5b9853ec8a36d3c0e8b1805b"
+    "b3c33ebe0dc923be87ffd502859b3a21"
 ):
     reject(
         f"canonical {canonical_production_test_count}-test production TSV "
@@ -743,14 +1138,16 @@ if direct_cargo_lines:
 
 version_functions = [
     node
-    for node in receipt_tree.body
+    for node in receipt_gate_component_tree.body
     if isinstance(node, ast.FunctionDef)
     and node.name == "_prebuilt_version_transcripts"
 ]
 if len(version_functions) != 1:
     reject("receipt writer must define one prebuilt version transcript validator")
 version_function = version_functions[0]
-version_source = ast.get_source_segment(receipt_source, version_function) or ""
+version_source = (
+    ast.get_source_segment(receipt_gate_component_source, version_function) or ""
+)
 subprocess_calls = [
     node
     for node in ast.walk(receipt_tree)
@@ -1123,30 +1520,72 @@ for array_name, leg_id, package, expected_count, cargo_target in g_unit_groups:
 fixture_check = """\
 run_corridor_leg \\
   native-amx-rust-fixture-check command 0 \\
-  "cargo run --locked --offline -p iroha_data_model --features dev-tools --bin sumeragi_v2_wire_fixtures -- --check" \\
-  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \\
-    --bin sumeragi_v2_wire_fixtures -- --check"""
+  "regenerate Native AMX Rust fixture authority twice into disjoint private roots and byte-authenticate both outputs" \\
+  regenerate_native_amx_rust_fixtures_twice"""
 if source.count(fixture_check) != 1:
     reject(
         "Rust-owned grouped fixture regeneration must be one guarded "
         "source-sealed corridor leg"
     )
+fixture_helper = """\
+regenerate_native_amx_rust_fixtures_twice() {
+  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \\
+    --bin sumeragi_v2_wire_fixtures -- \\
+    --out-dir "$native_amx_fixture_regeneration_first"
+  run_cargo run --locked --offline -p iroha_data_model --features dev-tools \\
+    --bin sumeragi_v2_wire_fixtures -- \\
+    --out-dir "$native_amx_fixture_regeneration_second"
+  python3 -I -S ci/resolve_sumeragi_v2_sdk_source_closure.py \\
+    --root "$repo_root" \\
+    --manifest ci/sumeragi_v2_sdk_source_closure.json \\
+    --suite native-amx-v2-grouped \\
+    --check-regeneration rust-fixtures \\
+    --first-output-root "$native_amx_fixture_regeneration_first" \\
+    --second-output-root "$native_amx_fixture_regeneration_second"
+}"""
+if source.count(fixture_helper) != 1:
+    reject(
+        "Rust-owned grouped fixture corridor leg must generate twice and "
+        "authenticate both complete private inventories"
+    )
 
-scaling_definition = exact_line("run_release_scaling_and_formal_gates() {")
-scaling_call = exact_line("  run_release_scaling_and_formal_gates")
+post_preflight_identity = exact_line(
+    'verify_release_identity "after release contract preflights"'
+)
+formal_definition = exact_line("run_release_formal_gate() {")
+formal_release = exact_line("    bash scripts/run_sumeragi_v2_formal_release.sh")
+formal_call = exact_line("  run_release_formal_gate")
+seed_matrix = exact_line('  bash scripts/run_sumeragi_v2_seed_matrix.sh "$profile"')
+if not (
+    post_preflight_identity
+    < formal_definition
+    < formal_release
+    < formal_call
+    < seed_matrix
+):
+    reject(
+        "formal release evidence must complete after source preflights and "
+        "before the seed matrix"
+    )
+if (
+    lines[formal_call - 1] != 'if [[ "$profile" == "--release" ]]; then'
+    or lines[formal_call + 1] != "fi"
+):
+    reject("formal release evidence must execute only in the release profile")
+
+scaling_definition = exact_line("run_release_scaling_gate() {")
+scaling_validation = exact_line(
+    "    scripts/nexus/validate_multilane_scaling_evidence.py \\"
+)
+scaling_call = exact_line("  run_release_scaling_gate")
 g12_soak = exact_line(
     '  verify_release_identity "after G-12P two-hour rotating-validator fault soak"'
 )
 pr_branch = exact_line('if [[ "$profile" == "--pr" ]]; then')
-if not scaling_definition < g12_soak < scaling_call < pr_branch:
-    reject("scaling/formal release gates must run after the completed G-12P fault soak")
-
-scaling_validation = exact_line(
-    "    scripts/nexus/validate_multilane_scaling_evidence.py \\"
-)
-formal_release = exact_line("    bash scripts/run_sumeragi_v2_formal_release.sh")
-if not scaling_definition < scaling_validation < formal_release < g12_soak:
-    reject("scaling/formal gate function must validate scaling before formal evidence")
+if not scaling_definition < scaling_validation < g12_soak < scaling_call < pr_branch:
+    reject("scaling release evidence must run after the completed G-12P fault soak")
+if "run_release_scaling_and_formal_gates" in source:
+    reject("formal and scaling release gates must remain independent")
 
 final_proof_validation = exact_line(
     'verify_release_identity "after final proof-evidence validation"'
@@ -1216,6 +1655,7 @@ if '"$sealed_repo_root/scripts/validate_sumeragi_v2_release_bootstrap.py"' in so
 PY
 
 python3 -I -S - \
+  "$release_inventory" \
   "$release_runner" \
   "$seed_runner" \
   "$formal_harness" \
@@ -1227,17 +1667,25 @@ python3 -I -S - \
   "$taira_runner" \
   "$launcher" \
   "$release_receipt_writer" \
+  "$release_receipt_gate_component" \
   "$cargo_cache_copier" \
   "$prebuilt_bundle_shell" \
   "$prebuilt_bundle_helper" \
   "$process_policy" \
   "$marker_publisher" \
   "$pr_workflow" \
+  "$nexus_pr_runner" \
+  "$nexus_pr_qualification" \
+  "$nexus_pr_runner_test" \
   "$nexus_cross_dataspace_pr_helper" \
   "$nexus_cross_lane_pr_helper" \
-  "$nexus_pr_helper_test" <<'PY'
+  "$nexus_pr_helper_test" \
+  "$release_runner_support" \
+  "$cargo_cache_ack_component" <<'PY'
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -1257,18 +1705,38 @@ def reject(message: str) -> None:
 expected_edges = (
     (
         ".github/workflows/pr.yml",
-        "ci/check_nexus_cross_dataspace_localnet.sh",
-        "run: bash ci/check_nexus_cross_dataspace_localnet.sh",
+        "scripts/run_authenticated_nexus_pr.py",
+        "python3 scripts/run_authenticated_nexus_pr.py",
     ),
     (
-        ".github/workflows/pr.yml",
+        "scripts/run_authenticated_nexus_pr.py",
+        "ci/nexus_pr_qualification.json",
+        'QUALIFICATION_PATH = "ci/nexus_pr_qualification.json"',
+    ),
+    (
+        "ci/nexus_pr_qualification.json",
+        "ci/check_nexus_cross_dataspace_localnet.sh",
+        '"ci/check_nexus_cross_dataspace_localnet.sh"',
+    ),
+    (
+        "ci/nexus_pr_qualification.json",
         "ci/check_nexus_cross_lane_proofs.sh",
-        "run: bash ci/check_nexus_cross_lane_proofs.sh",
+        '"ci/check_nexus_cross_lane_proofs.sh"',
     ),
     (
         "scripts/run_sumeragi_v2_release_gates.sh",
         "scripts/copy_sumeragi_v2_release_cargo_cache.py",
         'pr_clone_helper="$pr_source_root/scripts/copy_sumeragi_v2_release_cargo_cache.py"',
+    ),
+    (
+        "scripts/run_sumeragi_v2_release_gates.sh",
+        "scripts/run_sumeragi_v2_release_gates_support.sh",
+        'source "${repo_root}/scripts/run_sumeragi_v2_release_gates_support.sh"',
+    ),
+    (
+        "scripts/copy_sumeragi_v2_release_cargo_cache.py",
+        "scripts/copy_sumeragi_v2_release_cargo_cache_validation_ack.py",
+        '"copy_sumeragi_v2_release_cargo_cache_validation_ack.py",',
     ),
     (
         "scripts/run_sumeragi_v2_release_gates.sh",
@@ -1524,6 +1992,8 @@ if re.search(r"\b(?:rm|unlink)\b[^\n]*cancel", predicate):
     reject("shared root predicate must never delete an operator marker")
 for script in guarded_cargo_scripts:
     source = sources[script]
+    if script == "scripts/run_sumeragi_v2_release_gates.sh":
+        source += "\n" + sources["scripts/run_sumeragi_v2_release_gates_support.sh"]
     if any(
         definition in source
         for definition in (
@@ -1652,7 +2122,9 @@ for token in (
         reject("Verus runner must inherit the authenticated external target and evidence roots")
 
 for script, source in sources.items():
-    if script.startswith("pytests/"):
+    if script.startswith("pytests/") or script == (
+        "ci/check_sumeragi_v2_multilane_release_inventory.sh"
+    ):
         continue
     if "IROHA_TEST_ALLOW_REENTRANT_BUILD=1" in source:
         reject(f"{script} re-enables nested Cargo builds")
@@ -1771,6 +2243,7 @@ for forbidden in ("_workspace_target", 'repo_root / "target"'):
         reject(f"prebuilt bundle helper retains repository target authority: {forbidden!r}")
 
 release = sources["scripts/run_sumeragi_v2_release_gates.sh"]
+release_support = sources["scripts/run_sumeragi_v2_release_gates_support.sh"]
 main_entry = release.index('release_gate_boundary "release-runner:entry"')
 main_root_guards = [
     match.start()
@@ -1778,7 +2251,14 @@ main_root_guards = [
         r'require_disjoint_release_roots "\$repo_root"', release
     )
 ]
-if len(main_root_guards) != 3 or main_root_guards[-1] >= main_entry:
+if (
+    len(main_root_guards) != 2
+    or main_root_guards[-1] >= main_entry
+    or release_support.count('require_disjoint_release_roots "$repo_root"') != 1
+    or release.index(
+        'source "${repo_root}/scripts/run_sumeragi_v2_release_gates_support.sh"'
+    ) >= main_entry
+):
     reject("every main-runner path must validate roots before its entry boundary")
 if "--no-skip-build" in release:
     reject("release runner may not request reentrant localnet builds")
@@ -1891,9 +2371,58 @@ if '${repo_root}/target' in chaos:
     reject("chaos runner retains repository target evidence authority")
 
 pr_workflow = sources[".github/workflows/pr.yml"]
+nexus_runner = sources["scripts/run_authenticated_nexus_pr.py"]
+nexus_qualification = json.loads(sources["ci/nexus_pr_qualification.json"])
+nexus_runner_tests = sources["scripts/tests/run_authenticated_nexus_pr_test.py"]
 localnet_pr = sources["ci/check_nexus_cross_dataspace_localnet.sh"]
 lane_pr = sources["ci/check_nexus_cross_lane_proofs.sh"]
 nexus_pr_tests = sources["pytests/scripts/nexus_pr_helpers_test.py"]
+if set(nexus_qualification) != {
+    "qualification", "reason", "schema_version", "suites",
+}:
+    reject("Nexus qualification record has ambiguous top-level fields")
+if (
+    type(nexus_qualification["schema_version"]) is not int
+    or nexus_qualification["schema_version"] != 2
+    or nexus_qualification["qualification"] != "pending"
+):
+    reject("Nexus qualification must remain exact schema-v2 pending")
+if set(nexus_qualification["suites"]) != {"cross-dataspace", "cross-lane"}:
+    reject("Nexus qualification must retain both fixed suites")
+for suite, helper in (
+    ("cross-dataspace", "ci/check_nexus_cross_dataspace_localnet.sh"),
+    ("cross-lane", "ci/check_nexus_cross_lane_proofs.sh"),
+):
+    suite_sources = nexus_qualification["suites"][suite]["source_files"]
+    for relative in (
+        helper,
+        "ci/check_sumeragi_v2_multilane_release_inventory.sh",
+        "scripts/sumeragi_v2_prebuilt_bundle.sh",
+        "scripts/sumeragi_v2_release_process_policy.sh",
+    ):
+        if relative not in suite_sources:
+            reject(f"Nexus {suite} pending source inventory omits {relative}")
+        payload = sources[relative].encode("utf-8")
+        expected = suite_sources[relative]
+        if expected != {
+            "bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }:
+            reject(f"Nexus {suite} pending source identity drifted: {relative}")
+for token in (
+    'QUALIFICATION_PATH = "ci/nexus_pr_qualification.json"',
+    'SUITES = ("cross-dataspace", "cross-lane")',
+    "qualified Nexus inputs are unsupported until executor review",
+    '"cargo_started": False',
+    '"test_started": False',
+    '"network_started": False',
+    '"workload_started": False',
+):
+    if nexus_runner.count(token) != 1:
+        reject(f"authenticated Nexus runner lacks one exact token {token!r}")
+for forbidden in ("import subprocess", "subprocess.", "os.system(", "os.exec"):
+    if forbidden in nexus_runner:
+        reject(f"pending Nexus runner exposes child execution: {forbidden!r}")
 for helper_name, helper_source in (
     ("cross-dataspace", localnet_pr),
     ("cross-lane", lane_pr),
@@ -1943,21 +2472,47 @@ def workflow_job(name: str) -> str:
     return match.group("body")
 
 
-for job_name, command in (
+for job_name, suite, report in (
     (
         "nexus_cross_dataspace_localnet",
-        "run: bash ci/check_nexus_cross_dataspace_localnet.sh",
+        "cross-dataspace",
+        "nexus-cross-dataspace-preflight.json",
     ),
     (
         "nexus_cross_lane_proofs",
-        "run: bash ci/check_nexus_cross_lane_proofs.sh",
+        "cross-lane",
+        "nexus-cross-lane-preflight.json",
     ),
 ):
     body = workflow_job(job_name)
-    if body.count(command) != 1:
-        reject(f"PR Nexus job {job_name} lacks its one reviewed helper command")
+    for token in (
+        "python3 scripts/run_authenticated_nexus_pr.py",
+        f"--suite {suite}",
+        "--qualification ci/nexus_pr_qualification.json",
+        '--expected-source-commit "$GITHUB_SHA"',
+        f'--json-out "$RUNNER_TEMP/{report}"',
+        f"path: ${{{{ runner.temp }}}}/{report}",
+    ):
+        if body.count(token) != 1:
+            reject(f"PR Nexus job {job_name} lacks one exact preflight token {token!r}")
+    for forbidden in (
+        "run: bash ci/check_nexus_cross_dataspace_localnet.sh",
+        "run: bash ci/check_nexus_cross_lane_proofs.sh",
+        "run_nexus_cross_dataspace_atomic_swap.sh",
+        "run_ci_cargo.sh",
+    ):
+        if forbidden in body:
+            reject(f"PR Nexus job {job_name} bypasses pending preflight: {forbidden!r}")
     if "timeout-minutes:" in body:
         reject(f"PR Nexus job {job_name} retains an outer timeout")
+
+for test_name in (
+    "test_each_pending_suite_authenticates_sources_and_starts_nothing",
+    "test_qualified_record_is_unsupported_before_any_child",
+    "test_pr_jobs_are_exact_source_pending_only",
+):
+    if nexus_runner_tests.count(f"def {test_name}(") != 1:
+        reject(f"authenticated Nexus runner contract is missing: {test_name}")
 
 for test_name in (
     "test_nexus_pr_helpers_and_jobs_are_pinned_to_shared_policy",
@@ -1977,7 +2532,7 @@ for token in (
     if token not in publisher:
         reject(f"release marker publisher lacks fail-closed token {token!r}")
 
-receipt_writer = sources["scripts/write_sumeragi_v2_release_receipt.py"]
+receipt_writer = sources["scripts/write_sumeragi_v2_release_receipt_gate_evidence.py"]
 for token in (
     'f"CARGO_TARGET_DIR={cargo_target_dir} "',
     'f"IROHA_TEST_TARGET_DIR={program_target_dir} "',
@@ -2250,4 +2805,4 @@ if [[ "$(grep -Fxc -- "      export IROHA_MULTILANE_RELEASE_MODE=1" "$launcher" 
   exit 1
 fi
 
-echo "[multilane-release-inventory] 88 corridor legs, exact ${canonical_production_test_count}/${canonical_production_test_count} production tests across 40 modules, exact 525/525 G-UNIT (319 core, 143 queue-journal, 13 config, 8 data-model, 39 Torii, 1 Torii-shared, 2 integration), four mandatory G-4P gates, guarded Cargo execution, Rust-owned grouped SDK corpus parity, and exact no-skip Sumeragi diagnostics SDK inventories are source-bound (fixture_sha256=${grouped_fixture_sha256}, grouped_suite_source_manifest_sha256=${grouped_suite_source_manifest_sha256}, sdk_diagnostics_suite_source_manifest_sha256=${sdk_diagnostics_suite_source_manifest_sha256})"
+echo "[multilane-release-inventory] 90 corridor legs, exact ${canonical_production_test_count}/${canonical_production_test_count} production tests across 40 modules, exact 525/525 G-UNIT (319 core, 143 queue-journal, 13 config, 8 data-model, 39 Torii, 1 Torii-shared, 2 integration), four mandatory G-4P gates, guarded Cargo execution, Rust-owned grouped SDK corpus parity, and exact no-skip Sumeragi diagnostics SDK inventories are source-bound (fixture_sha256=${grouped_fixture_sha256}, grouped_suite_source_manifest_sha256=${grouped_suite_source_manifest_sha256}, sdk_diagnostics_suite_source_manifest_sha256=${sdk_diagnostics_suite_source_manifest_sha256})"

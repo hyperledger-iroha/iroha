@@ -30,18 +30,7 @@ fn canonical_wsv_authorization_commits_exact_autonomous_execution_once() {
     .expect("exact authorized autonomous execution must commit");
 
     assert_eq!(state.committed_height(), 2);
-    assert!(
-        state
-            .merge_execution_already_applied(
-                &entry,
-                entry
-                    .execution_batch
-                    .as_ref()
-                    .expect("fixture carries execution"),
-            )
-            .expect("committed marker lookup"),
-        "canonical commit must publish its replay markers"
-    );
+    state_test_check!(bool => state .merge_execution_already_applied( &entry, entry .execution_batch .as_ref() .expect("fixture carries execution"), ) .expect("committed marker lookup"), "canonical commit must publish its replay markers");
 }
 
 #[test]
@@ -49,10 +38,7 @@ fn autonomous_execution_commit_rejects_missing_apply_carrier_authorization() {
     let (state, entry, carrier, _) = autonomous_merge_commit_authorization_fixture(false, false);
     let state_block = staged_autonomous_merge_commit_block(&state, &entry, &carrier);
 
-    assert!(matches!(
-        state_block.commit(),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( state_block.commit(), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -65,10 +51,7 @@ fn autonomous_execution_commit_rejects_missing_wsv_authorization() {
         .take()
         .expect("fixture authorization");
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -81,10 +64,7 @@ fn autonomous_execution_commit_rejects_missing_carrier_metadata_authorization() 
         .take()
         .expect("fixture carrier metadata authorization");
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -98,10 +78,7 @@ fn autonomous_execution_commit_rejects_mismatched_wsv_authorization() {
         .expect("fixture authorization")
         .batch_hash = Hash::new(b"mismatched-canonical-wsv-authorization");
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -123,10 +100,7 @@ fn autonomous_execution_commit_rejects_replayed_carrier_metadata_authorization()
         staged_autonomous_merge_commit_block(&second_state, &second_entry, &second_carrier);
     second_block.canonical_carrier_commit_metadata_authorization = Some(replayed_authorization);
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(second_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(second_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(second_state.committed_height(), 1);
 }
 
@@ -140,10 +114,7 @@ fn autonomous_execution_commit_rejects_stale_authorized_base() {
         .expect("fixture authorization")
         .base_state_height = 0;
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -158,10 +129,7 @@ fn autonomous_execution_commit_rejects_post_stage_wsv_drift() {
         .smart_contract_state
         .insert(drift_key, vec![0xD1]);
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -178,10 +146,7 @@ fn autonomous_execution_commit_rejects_post_stage_runtime_surface_drift() {
         .commit_topology
         .mutate_vec(|topology| topology.push(peer));
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -197,10 +162,7 @@ fn autonomous_execution_commit_rejects_post_publication_event_surface_drift() {
         .into(),
     );
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -214,15 +176,7 @@ fn autonomous_execution_defers_expired_axt_replay_pruning() {
     ))
     .expect("authorized execution carrier must not gain AXT pruning effects");
 
-    assert!(
-        state
-            .world
-            .axt_replay_ledger
-            .view()
-            .get(&expired_key)
-            .is_some(),
-        "expired replay guards must remain for a later non-execution carrier"
-    );
+    state_test_check!(bool => state .world .axt_replay_ledger .view() .get(&expired_key) .is_some(), "expired replay guards must remain for a later non-execution carrier");
 }
 
 #[test]
@@ -238,10 +192,7 @@ fn autonomous_execution_rejects_post_stage_axt_replay_drift() {
         },
     );
 
-    assert!(matches!(
-        commit_staged_autonomous_for_test(state_block),
-        Err(TransactionsBlockError::MergeAdmission)
-    ));
+    state_test_check!(bool => matches!( commit_staged_autonomous_for_test(state_block), Err(TransactionsBlockError::MergeAdmission) ));
     assert_eq!(state.committed_height(), 1);
 }
 
@@ -258,10 +209,7 @@ fn autonomous_execution_stage_rejects_preexisting_axt_replay_overlay() {
         },
     );
 
-    assert!(matches!(
-        state_block.stage_certified_merge_entry(&entry),
-        Err(MergeLedgerCommitError::ExecutionStageNotPristine)
-    ));
+    state_test_check!(bool => matches!( state_block.stage_certified_merge_entry(&entry), Err(MergeLedgerCommitError::ExecutionStageNotPristine) ));
 }
 
 #[test]
@@ -272,19 +220,8 @@ fn autonomous_execution_pre_vote_rejects_due_start_of_block_effect() {
         .expect("certified execution stages before due block effects run");
     stage_exact_empty_autonomous_carrier_membership_for_pre_vote(&mut state_block);
 
-    assert!(matches!(
-        state_block.validate_staged_merge_execution_authorization(),
-        Err(MergeLedgerCommitError::ExecutionDivergence(_))
-            | Err(MergeLedgerCommitError::ExecutionBatchInvalid(_))
-    ));
-    assert!(
-        state_block
-            .world
-            .governance_locks
-            .get("autonomous-merge-due-start-effect")
-            .is_some_and(|locks| locks.locks.is_empty()),
-        "the regression fixture must exercise an actual due start-of-block mutation"
-    );
+    state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionDivergence(_)) | Err(MergeLedgerCommitError::ExecutionBatchInvalid(_)) ));
+    state_test_check!(bool => state_block .world .governance_locks .get("autonomous-merge-due-start-effect") .is_some_and(|locks| locks.locks.is_empty()), "the regression fixture must exercise an actual due start-of-block mutation");
 }
 
 #[test]
@@ -294,11 +231,7 @@ fn autonomous_execution_pre_vote_requires_exact_empty_carrier_membership() {
         .block_with_certified_merge_entry(carrier.header().clone(), &entry)
         .expect("certified execution stages before the canonical carrier row");
 
-    assert!(matches!(
-        state_block.validate_staged_merge_execution_authorization(),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(message))
-            if message.contains("exact-empty post-block/pre-vote")
-    ));
+    state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionBatchInvalid(message)) if message.contains("exact-empty post-block/pre-vote") ));
 }
 
 #[test]
@@ -318,11 +251,7 @@ fn autonomous_execution_pre_vote_rejects_wrong_carrier_membership_height() {
         .transactions
         .insert_block(std::collections::HashSet::new(), wrong_height);
 
-    assert!(matches!(
-        state_block.validate_staged_merge_execution_authorization(),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(message))
-            if message.contains("exact-empty post-block/pre-vote")
-    ));
+    state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionBatchInvalid(message)) if message.contains("exact-empty post-block/pre-vote") ));
 }
 
 #[test]
@@ -339,11 +268,7 @@ fn autonomous_execution_pre_vote_rejects_non_empty_carrier_membership() {
         .transactions
         .insert_block_with_single_tx(unexpected_transaction, carrier_height);
 
-    assert!(matches!(
-        state_block.validate_staged_merge_execution_authorization(),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(message))
-            if message.contains("exact-empty post-block/pre-vote")
-    ));
+    state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionBatchInvalid(message)) if message.contains("exact-empty post-block/pre-vote") ));
 }
 
 #[test]
@@ -355,11 +280,7 @@ fn autonomous_execution_pre_vote_rejects_premature_pending_carrier_hash() {
     stage_exact_empty_autonomous_carrier_membership_for_pre_vote(&mut state_block);
     state_block.block_hashes.push(carrier.hash());
 
-    assert!(matches!(
-        state_block.validate_staged_merge_execution_authorization(),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(message))
-            if message.contains("exact-empty post-block/pre-vote")
-    ));
+    state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionBatchInvalid(message)) if message.contains("exact-empty post-block/pre-vote") ));
 }
 
 #[test]
@@ -387,11 +308,7 @@ fn autonomous_execution_finality_rejects_unbound_event_surface_drift() {
         authorization.external_event_bytes = Some(vec![expected_event].encode());
         state_block.world.external_event_buf.push(actual_event);
 
-        assert!(matches!(
-            state_block.validate_staged_merge_execution_authorization(),
-            Err(MergeLedgerCommitError::ExecutionDivergence(message))
-                if message.contains("event prefix drifted before block admission")
-        ));
+        state_test_check!(bool => matches!( state_block.validate_staged_merge_execution_authorization(), Err(MergeLedgerCommitError::ExecutionDivergence(message)) if message.contains("event prefix drifted before block admission") ));
     }
 
     let (state, entry, carrier, _) = autonomous_merge_commit_authorization_fixture(false, false);
@@ -415,17 +332,8 @@ fn autonomous_execution_finality_rejects_unbound_event_surface_drift() {
         .unpack(|_| {});
     let topology = state.commit_topology_snapshot();
 
-    assert!(matches!(
-        state_block.apply_without_execution_with_verified_v2_finality(&committed, topology),
-        Err(MergeLedgerCommitError::ExecutionDivergence(message))
-            if message.contains("event surface drifted before publication")
-    ));
-    assert!(
-        state_block
-            .canonical_carrier_commit_metadata_authorization
-            .is_none(),
-        "an unbound event must not mint finalized carrier authorization"
-    );
+    state_test_check!(bool => matches!( state_block.apply_without_execution_with_verified_v2_finality(&committed, topology), Err(MergeLedgerCommitError::ExecutionDivergence(message)) if message.contains("event surface drifted before publication") ));
+    state_test_check!(bool => state_block .canonical_carrier_commit_metadata_authorization .is_none(), "an unbound event must not mint finalized carrier authorization");
 }
 
 fn configured_two_lane_merge_state() -> (State, Vec<KeyPair>, Vec<KeyPair>, SignedBlock) {
@@ -568,24 +476,9 @@ fn competing_retry_queue_plan_bindings_choose_one_deterministic_admission() {
         queue_plan_admission_certificate_bytes_for_state_test(&retry_binding, &validator_keypairs);
 
     assert_eq!(first_binding.registry_key(), retry_binding.registry_key());
-    assert_ne!(
-        first_binding.registry_value(),
-        retry_binding.registry_value()
-    );
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&first_certificate, 2)
-            .expect("first retry-era certificate is independently eligible")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent
-    );
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&retry_certificate, 2)
-            .expect("second retry-era certificate is independently eligible")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent
-    );
+    state_test_check!(ne => first_binding.registry_value(), retry_binding.registry_value());
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&first_certificate, 2) .expect("first retry-era certificate is independently eligible") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent);
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&retry_certificate, 2) .expect("second retry-era certificate is independently eligible") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent);
 
     let (expected, winning_binding, losing_certificate) =
         if (first_binding.registry_value(), first_certificate.as_slice())
@@ -638,14 +531,7 @@ fn competing_retry_queue_plan_bindings_choose_one_deterministic_admission() {
             .insert(registry_key, registry_value);
         world.commit();
     }
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&losing_certificate, 2)
-            .expect("the competing retry is classifiable after its winner commits")
-            .1,
-        PendingQueuePlanAdmissionDisposition::DefinitiveConflict,
-        "post-commit reconciliation must retire only the losing exact queue claim"
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&losing_certificate, 2) .expect("the competing retry is classifiable after its winner commits") .1, PendingQueuePlanAdmissionDisposition::DefinitiveConflict, "post-commit reconciliation must retire only the losing exact queue claim");
 }
 
 #[test]
@@ -686,19 +572,13 @@ fn queue_plan_only_carriers_require_exact_committed_active_lane_bindings() {
         iroha_data_model::nexus::LaneLifecycleParameterV1::incarnation_root(&incarnation_entries);
     stale_incarnation.activation_root =
         crate::merge::merge_activation_root(&stale_incarnation.active_lanes);
-    assert!(matches!(
-        state.validate_merge_candidate_for_global_round(&stale_incarnation, &parent.header(), 0,),
-        Err(MergeLedgerCommitError::IncarnationContext(_))
-    ));
+    state_test_check!(bool => matches!( state.validate_merge_candidate_for_global_round(&stale_incarnation, &parent.header(), 0,), Err(MergeLedgerCommitError::IncarnationContext(_)) ));
 
     let mut forged_config = candidate;
     forged_config.active_lanes[1].lane_config_hash = Hash::new(b"forged-unrelated-lane-config");
     let forged_qc = merge_qc_for_candidate(&state, &forged_config, &commit_keypairs, &[0]);
     let forged_entry = merge_entry_from_candidate(forged_config, forged_qc);
-    assert!(matches!(
-        state.validate_certified_merge_entry_for_global_order(&forged_entry),
-        Err(MergeLedgerCommitError::IncarnationContext(_))
-    ));
+    state_test_check!(bool => matches!( state.validate_certified_merge_entry_for_global_order(&forged_entry), Err(MergeLedgerCommitError::IncarnationContext(_)) ));
 }
 
 #[test]
@@ -736,15 +616,8 @@ fn restart_authenticates_queue_plan_predecessor_from_durable_kura_before_state_r
         <_>::default(),
     )
     .expect("durable QueuePlan predecessor authenticates before State block replay");
-    assert_eq!(
-        restarted.committed_height(),
-        0,
-        "startup recovery must not pretend future Kura carriers are in State"
-    );
-    assert!(
-        restarted.merge_ledger().is_empty(),
-        "the future carrier remains unpublished until exact State replay"
-    );
+    state_test_check!(eq => restarted.committed_height(), 0, "startup recovery must not pretend future Kura carriers are in State");
+    state_test_check!(bool => restarted.merge_ledger().is_empty(), "the future carrier remains unpublished until exact State replay");
 
     restarted.push_block_hash_for_testing(parent.hash());
     restarted.push_block_hash_for_testing(carrier.hash());
@@ -819,16 +692,7 @@ fn restart_rejects_queue_plan_predecessor_conflicting_with_durable_kura() {
         Ok(_) => panic!("durable Kura history must reject a conflicting QueuePlan predecessor"),
         Err(error) => error,
     };
-    assert!(
-        matches!(
-            error,
-            MergeLedgerCommitError::ExecutionBatchInvalid(ref message)
-                if message.contains(
-                    "queue-plan admission predecessor is absent or differs from canonical history"
-                )
-        ),
-        "unexpected conflicting predecessor rejection: {error}"
-    );
+    state_test_check!(bool => matches!( error, MergeLedgerCommitError::ExecutionBatchInvalid(ref message) if message.contains( "queue-plan admission predecessor is absent or differs from canonical history" ) ), "unexpected conflicting predecessor rejection: {error}");
 }
 
 #[test]
@@ -849,12 +713,7 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         1,
         0x59,
     );
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .expect("absent registry lookup"),
-        QueuePlanAdmissionRegistryMatch::Absent
-    );
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&binding) .expect("absent registry lookup"), QueuePlanAdmissionRegistryMatch::Absent);
     let candidate = state
         .merge_candidate_with_queue_plan_admissions(
             &parent.header(),
@@ -871,27 +730,17 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         .stage_queue_plan_admissions(&[certificate.clone()], &candidate.active_lanes, 2)
         .expect("absent registry marker is inserted");
     let write_set_after_insert = state_block.merge_execution_write_set_root();
-    assert_ne!(
-        write_set_after_insert, write_set_before,
-        "QueuePlan registry writes must enter the signed final WSV write-set commitment"
-    );
+    state_test_check!(ne => write_set_after_insert, write_set_before, "QueuePlan registry writes must enter the signed final WSV write-set commitment");
     state_block
         .stage_queue_plan_admissions(&[certificate.clone()], &candidate.active_lanes, 2)
         .expect("the exact marker is idempotent");
-    assert_eq!(
-        state_block.merge_execution_write_set_root(),
-        write_set_after_insert,
-        "idempotent exact CAS replay must not change the committed write set"
-    );
+    state_test_check!(eq => state_block.merge_execution_write_set_root(), write_set_after_insert, "idempotent exact CAS replay must not change the committed write set");
     let key = State::queue_plan_admission_registry_marker_key(&binding.registry_key())
         .expect("fixture registry key");
     let expected_payload =
         State::queue_plan_admission_registry_marker_payload(&binding.registry_value())
             .expect("fixture registry value");
-    assert_eq!(
-        state_block.world.smart_contract_state.get(&key),
-        Some(&expected_payload)
-    );
+    state_test_check!(eq => state_block.world.smart_contract_state.get(&key), Some(&expected_payload));
     // `StateBlock` owns exclusive MV storage transactions. Release this
     // overlay before opening an independent one for the conflict case.
     drop(state_block);
@@ -906,10 +755,7 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         State::queue_plan_admission_registry_marker_payload(&conflicting_value)
             .expect("well-formed conflicting registry value"),
     );
-    assert!(matches!(
-        conflicting_block.stage_queue_plan_admissions(&[certificate], &candidate.active_lanes, 2,),
-        Err(MergeLedgerCommitError::ExecutionMarkerConflict(_))
-    ));
+    state_test_check!(bool => matches!( conflicting_block.stage_queue_plan_admissions(&[certificate], &candidate.active_lanes, 2,), Err(MergeLedgerCommitError::ExecutionMarkerConflict(_)) ));
     drop(conflicting_block);
 
     let (state, validator_keypairs, _, _) = configured_two_lane_merge_state();
@@ -978,26 +824,10 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
     )
     .expect("fixture coordinator member key");
     let mut world = state.world.block();
-    assert!(
-        State::stage_queue_plan_pending_obligation_in_storage(
-            &mut world.smart_contract_state,
-            &admission,
-        )
-        .is_err(),
-        "a later-route orphan member must abort the whole obligation stage"
-    );
+    state_test_check!(bool => State::stage_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, &admission, ) .is_err(), "a later-route orphan member must abort the whole obligation stage");
     assert!(world.smart_contract_state.get(&obligation_key).is_none());
-    assert!(
-        world
-            .smart_contract_state
-            .get(&coordinator_member_key)
-            .is_none()
-    );
-    assert_eq!(
-        world.smart_contract_state.get(&participant_member_key),
-        Some(&participant_member_payload),
-        "failed stage preflight must preserve the orphan marker for diagnosis"
-    );
+    state_test_check!(bool => world .smart_contract_state .get(&coordinator_member_key) .is_none());
+    state_test_check!(eq => world.smart_contract_state.get(&participant_member_key), Some(&participant_member_payload), "failed stage preflight must preserve the orphan marker for diagnosis");
     drop(world);
 
     let (state, validator_keypairs, _, parent) = configured_two_lane_merge_state();
@@ -1050,10 +880,7 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         .expect("fixture first canonical batch obligation");
     let second_obligation = State::queue_plan_pending_obligation_from_admission(&second_admission)
         .expect("fixture second canonical batch obligation");
-    assert_ne!(
-        first_obligation.routes[0].lane_id, second_obligation.routes[0].lane_id,
-        "canonical batch fixtures must use disjoint route rosters"
-    );
+    state_test_check!(ne => first_obligation.routes[0].lane_id, second_obligation.routes[0].lane_id, "canonical batch fixtures must use disjoint route rosters");
     let first_registry_key =
         State::queue_plan_admission_registry_marker_key(&first_admission.registry_key)
             .expect("fixture first batch registry key");
@@ -1101,17 +928,8 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         .smart_contract_state
         .insert(second_member_key.clone(), second_member_payload.clone());
     let write_set_before_batch = state_block.merge_execution_write_set_root();
-    assert!(
-        state_block
-            .stage_queue_plan_admissions(&ordered_certificates, &candidate.active_lanes, 2,)
-            .is_err(),
-        "a second admission failure must roll back every earlier admission"
-    );
-    assert_eq!(
-        state_block.merge_execution_write_set_root(),
-        write_set_before_batch,
-        "failed whole-list staging must restore the exact prior overlay"
-    );
+    state_test_check!(bool => state_block .stage_queue_plan_admissions(&ordered_certificates, &candidate.active_lanes, 2,) .is_err(), "a second admission failure must roll back every earlier admission");
+    state_test_check!(eq => state_block.merge_execution_write_set_root(), write_set_before_batch, "failed whole-list staging must restore the exact prior overlay");
     for key in [
         &first_registry_key,
         &first_obligation_key,
@@ -1119,19 +937,9 @@ fn queue_plan_registry_staging_is_an_exact_idempotent_compare_and_set() {
         &second_registry_key,
         &second_obligation_key,
     ] {
-        assert!(
-            state_block.world.smart_contract_state.get(key).is_none(),
-            "failed whole-list staging leaked marker `{key}`"
-        );
+        state_test_check!(bool => state_block.world.smart_contract_state.get(key).is_none(), "failed whole-list staging leaked marker `{key}`");
     }
-    assert_eq!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&second_member_key),
-        Some(&second_member_payload),
-        "rollback must preserve the pre-existing orphan evidence"
-    );
+    state_test_check!(eq => state_block .world .smart_contract_state .get(&second_member_key), Some(&second_member_payload), "rollback must preserve the pre-existing orphan evidence");
     state_block
         .world
         .smart_contract_state
@@ -1171,27 +979,9 @@ fn queue_plan_registry_absence_rejects_an_orphan_pending_obligation() {
         world.commit();
     }
 
-    assert!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .is_err(),
-        "registry absence must not hide an orphan pending obligation"
-    );
-    assert!(
-        queue_plan_admission_registry_match(
-            &state.view(),
-            binding.entrypoint_hash,
-            binding.canonical_hash(),
-        )
-        .is_err(),
-        "Queue selection must fail closed on an orphan pending obligation"
-    );
-    assert!(
-        state
-            .pending_queue_plan_admission_registry_lookup(&certificate)
-            .is_err(),
-        "durable pending-certificate recovery must reject the same orphan state"
-    );
+    state_test_check!(bool => state .queue_plan_admission_binding_registry_match(&binding) .is_err(), "registry absence must not hide an orphan pending obligation");
+    state_test_check!(bool => queue_plan_admission_registry_match( &state.view(), binding.entrypoint_hash, binding.canonical_hash(), ) .is_err(), "Queue selection must fail closed on an orphan pending obligation");
+    state_test_check!(bool => state .pending_queue_plan_admission_registry_lookup(&certificate) .is_err(), "durable pending-certificate recovery must reject the same orphan state");
 }
 
 #[test]
@@ -1228,12 +1018,7 @@ fn queue_plan_conflict_requires_pending_or_applied_owner_evidence() {
         );
         world.commit();
     }
-    assert!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .is_err(),
-        "a conflicting hash without owner evidence is corruption, not a definitive conflict"
-    );
+    state_test_check!(bool => state .queue_plan_admission_binding_registry_match(&binding) .is_err(), "a conflicting hash without owner evidence is corruption, not a definitive conflict");
 
     let conflicting_entrypoint = queue_plan_entrypoint_for_state_test(&state, tag);
     let conflicting_binding = crate::torii_proxy::QueuePlanAdmissionBindingV2::new(
@@ -1244,49 +1029,16 @@ fn queue_plan_conflict_requires_pending_or_applied_owner_evidence() {
         binding.enqueue_timestamp_ms.saturating_add(1),
     )
     .expect("fixture coherent conflicting binding");
-    assert_eq!(
-        conflicting_binding.entrypoint_hash, binding.entrypoint_hash,
-        "conflicting owner must target the same immutable registry key"
-    );
-    assert_ne!(
-        conflicting_binding.canonical_hash(),
-        binding.canonical_hash(),
-        "fixture conflict must retain a distinct full binding"
-    );
+    state_test_check!(eq => conflicting_binding.entrypoint_hash, binding.entrypoint_hash, "conflicting owner must target the same immutable registry key");
+    state_test_check!(ne => conflicting_binding.canonical_hash(), binding.canonical_hash(), "fixture conflict must retain a distinct full binding");
     seed_pending_queue_plan_binding_state_for_test(&state, &conflicting_binding);
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .expect("coherent pending conflict"),
-        QueuePlanAdmissionRegistryMatch::Conflict
-    );
-    assert_eq!(
-        queue_plan_admission_registry_match(
-            &state.view(),
-            binding.entrypoint_hash,
-            binding.canonical_hash(),
-        )
-        .expect("Queue selection classifies a coherent pending conflict"),
-        QueuePlanAdmissionRegistryMatch::Conflict
-    );
-    assert_eq!(
-        state
-            .pending_queue_plan_admission_registry_lookup(&certificate)
-            .expect("durable lookup classifies a coherent pending conflict")
-            .1,
-        QueuePlanAdmissionRegistryMatch::Conflict
-    );
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&binding) .expect("coherent pending conflict"), QueuePlanAdmissionRegistryMatch::Conflict);
+    state_test_check!(eq => queue_plan_admission_registry_match( &state.view(), binding.entrypoint_hash, binding.canonical_hash(), ) .expect("Queue selection classifies a coherent pending conflict"), QueuePlanAdmissionRegistryMatch::Conflict);
+    state_test_check!(eq => state .pending_queue_plan_admission_registry_lookup(&certificate) .expect("durable lookup classifies a coherent pending conflict") .1, QueuePlanAdmissionRegistryMatch::Conflict);
 
     {
         let mut world = state.world.block();
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                conflicting_binding.network_id_digest,
-                conflicting_binding.entrypoint_hash,
-            )
-            .expect("resolve coherent conflicting obligation")
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, conflicting_binding.network_id_digest, conflicting_binding.entrypoint_hash, ) .expect("resolve coherent conflicting obligation"));
         world.commit();
     }
     let committed_memberships = committed_transaction_hashes_for_entrypoints(
@@ -1295,38 +1047,15 @@ fn queue_plan_conflict_requires_pending_or_applied_owner_evidence() {
     let TransactionEntrypoint::External(conflicting_transaction) = &conflicting_entrypoint else {
         unreachable!("QueuePlan fixture entrypoint is External")
     };
-    assert_eq!(
-        conflicting_binding.signed_transaction_hash,
-        Some(conflicting_transaction.hash()),
-        "the binding must retain the exact External signed identity"
-    );
+    state_test_check!(eq => conflicting_binding.signed_transaction_hash, Some(conflicting_transaction.hash()), "the binding must retain the exact External signed identity");
     assert_eq!(committed_memberships, vec![conflicting_transaction.hash()]);
-    assert_eq!(
-        committed_memberships,
-        vec![State::queue_plan_entrypoint_membership_hash(
-            conflicting_binding.entrypoint_hash,
-        )],
-        "the all-External canonical commit path must preserve the typed entrypoint hash bytes"
-    );
+    state_test_check!(eq => committed_memberships, vec![State::queue_plan_entrypoint_membership_hash( conflicting_binding.entrypoint_hash, )], "the all-External canonical commit path must preserve the typed entrypoint hash bytes");
     state.record_direct_committed_transactions(
         committed_memberships,
         NonZeroUsize::new(2).expect("fixture applied height"),
     );
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .expect("coherent applied conflict"),
-        QueuePlanAdmissionRegistryMatch::Conflict
-    );
-    assert_eq!(
-        queue_plan_admission_registry_match(
-            &state.view(),
-            binding.entrypoint_hash,
-            binding.canonical_hash(),
-        )
-        .expect("Queue selection classifies a coherent applied conflict"),
-        QueuePlanAdmissionRegistryMatch::Conflict
-    );
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&binding) .expect("coherent applied conflict"), QueuePlanAdmissionRegistryMatch::Conflict);
+    state_test_check!(eq => queue_plan_admission_registry_match( &state.view(), binding.entrypoint_hash, binding.canonical_hash(), ) .expect("Queue selection classifies a coherent applied conflict"), QueuePlanAdmissionRegistryMatch::Conflict);
 
     {
         let mut world = state.world.block();
@@ -1338,21 +1067,8 @@ fn queue_plan_conflict_requires_pending_or_applied_owner_evidence() {
         );
         world.commit();
     }
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .expect("read-only clients may acknowledge an exact applied owner"),
-        QueuePlanAdmissionRegistryMatch::Exact
-    );
-    assert!(
-        queue_plan_admission_registry_match(
-            &state.view(),
-            binding.entrypoint_hash,
-            binding.canonical_hash(),
-        )
-        .is_err(),
-        "Queue selection must not reacquire an exact owner after canonical application"
-    );
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&binding) .expect("read-only clients may acknowledge an exact applied owner"), QueuePlanAdmissionRegistryMatch::Exact);
+    state_test_check!(bool => queue_plan_admission_registry_match( &state.view(), binding.entrypoint_hash, binding.canonical_hash(), ) .is_err(), "Queue selection must not reacquire an exact owner after canonical application");
 
     let sealed_tag = tag.saturating_add(1);
     let sealed_template_entrypoint = queue_plan_entrypoint_for_state_test(&state, sealed_tag);
@@ -1392,77 +1108,32 @@ fn queue_plan_conflict_requires_pending_or_applied_owner_evidence() {
     let underlying_signed_hash = sealed_binding
         .signed_transaction_hash
         .expect("sealed reveal retains its underlying signed identity");
-    assert_ne!(
-        Hash::from(underlying_signed_hash),
-        Hash::from(sealed_binding.entrypoint_hash),
-        "sealed-reveal membership must not collapse to its underlying signed transaction"
-    );
+    state_test_check!(ne => Hash::from(underlying_signed_hash), Hash::from(sealed_binding.entrypoint_hash), "sealed-reveal membership must not collapse to its underlying signed transaction");
     let TransactionEntrypoint::SealedReveal(reveal) = &sealed_entrypoint else {
         unreachable!("fixture entrypoint is a sealed reveal")
     };
-    assert_eq!(
-        sealed_binding.signed_transaction_hash,
-        Some(reveal.signed_transaction().hash()),
-        "the binding must retain the sealed reveal's underlying signed identity"
-    );
+    state_test_check!(eq => sealed_binding.signed_transaction_hash, Some(reveal.signed_transaction().hash()), "the binding must retain the sealed reveal's underlying signed identity");
     seed_pending_queue_plan_binding_state_for_test(&state, &sealed_binding);
     {
         let mut world = state.world.block();
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                sealed_binding.network_id_digest,
-                sealed_binding.entrypoint_hash,
-            )
-            .expect("resolve sealed-reveal pending obligation")
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, sealed_binding.network_id_digest, sealed_binding.entrypoint_hash, ) .expect("resolve sealed-reveal pending obligation"));
         world.commit();
     }
     let sealed_memberships =
         committed_transaction_hashes_for_entrypoints(core::slice::from_ref(&sealed_entrypoint));
-    assert_eq!(
-        sealed_memberships,
-        vec![State::queue_plan_entrypoint_membership_hash(
-            sealed_binding.entrypoint_hash,
-        )],
-        "the heterogeneous canonical commit path must use the sealed-reveal entrypoint identity"
-    );
+    state_test_check!(eq => sealed_memberships, vec![State::queue_plan_entrypoint_membership_hash( sealed_binding.entrypoint_hash, )], "the heterogeneous canonical commit path must use the sealed-reveal entrypoint identity");
     let mixed_memberships = committed_transaction_hashes_for_entrypoints(&[
         conflicting_entrypoint.clone(),
         sealed_entrypoint.clone(),
     ]);
-    assert_eq!(
-        mixed_memberships,
-        vec![
-            State::queue_plan_entrypoint_membership_hash(binding.entrypoint_hash),
-            State::queue_plan_entrypoint_membership_hash(sealed_binding.entrypoint_hash),
-        ],
-        "a mixed batch must commit both entries through their ordered typed identities"
-    );
-    assert_eq!(
-        mixed_memberships[0],
-        conflicting_transaction.hash(),
-        "the External typed identity must remain byte-compatible inside a mixed batch"
-    );
+    state_test_check!(eq => mixed_memberships, vec![ State::queue_plan_entrypoint_membership_hash(binding.entrypoint_hash), State::queue_plan_entrypoint_membership_hash(sealed_binding.entrypoint_hash), ], "a mixed batch must commit both entries through their ordered typed identities");
+    state_test_check!(eq => mixed_memberships[0], conflicting_transaction.hash(), "the External typed identity must remain byte-compatible inside a mixed batch");
     state.record_direct_committed_transactions(
         sealed_memberships,
         NonZeroUsize::new(3).expect("fixture sealed applied height"),
     );
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&sealed_binding)
-            .expect("sealed-reveal applied owner evidence"),
-        QueuePlanAdmissionRegistryMatch::Exact
-    );
-    assert!(
-        queue_plan_admission_registry_match(
-            &state.view(),
-            sealed_binding.entrypoint_hash,
-            sealed_binding.canonical_hash(),
-        )
-        .is_err(),
-        "Queue selection must not reacquire an applied sealed-reveal owner"
-    );
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&sealed_binding) .expect("sealed-reveal applied owner evidence"), QueuePlanAdmissionRegistryMatch::Exact);
+    state_test_check!(bool => queue_plan_admission_registry_match( &state.view(), sealed_binding.entrypoint_hash, sealed_binding.canonical_hash(), ) .is_err(), "Queue selection must not reacquire an applied sealed-reveal owner");
 }
 
 #[test]
@@ -1484,21 +1155,12 @@ fn queue_plan_native_pending_obligations_count_all_unique_routes_and_block_drain
         0x6A,
     );
     let obligation = queue_plan_pending_obligation_for_test(&state, &certificate);
-    assert_eq!(
-        obligation.routes.len(),
-        2,
-        "the pending obligation must retain coordinator and participant routes"
-    );
+    state_test_check!(eq => obligation.routes.len(), 2, "the pending obligation must retain coordinator and participant routes");
     seed_exact_queue_plan_admission_state_for_test(&state, &certificate);
 
     let world = state.world.view();
     for route in &obligation.routes {
-        assert_eq!(
-            State::queue_plan_pending_route_obligation_count_from_world(&world, *route)
-                .expect("exact route count"),
-            1,
-            "each unique bound route receives one pending obligation"
-        );
+        state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, *route) .expect("exact route count"), 1, "each unique bound route receives one pending obligation");
         let member_identity = State::queue_plan_pending_route_member_identity(&obligation, *route)
             .expect("exact bound-route member identity");
         let member_key = State::queue_plan_pending_route_member_marker_key(*route, member_identity)
@@ -1511,22 +1173,11 @@ fn queue_plan_native_pending_obligations_count_all_unique_routes_and_block_drain
                 .expect("exact bound-route member payload"),
         )
         .expect("exact bound-route member marker");
-        assert_eq!(
-            member,
-            State::queue_plan_pending_route_member_from_obligation(&obligation, *route)
-                .expect("exact bound-route member claim"),
-        );
+        state_test_check!(eq => member, State::queue_plan_pending_route_member_from_obligation(&obligation, *route) .expect("exact bound-route member claim"),);
     }
     drop(world);
     for route in obligation.routes {
-        assert!(
-            state.lane_has_drain_blocking_evidence(
-                route.lane_id,
-                route.dataspace_id,
-                route.lane_incarnation,
-            ),
-            "each exact coordinator or participant incarnation must remain drain-blocked"
-        );
+        state_test_check!(bool => state.lane_has_drain_blocking_evidence( route.lane_id, route.dataspace_id, route.lane_incarnation, ), "each exact coordinator or participant incarnation must remain drain-blocked");
     }
 }
 
@@ -1548,35 +1199,18 @@ fn queue_plan_same_route_roles_share_one_pending_route_counter() {
         1,
         0x6B,
     );
-    assert_eq!(
-        binding.admission_context.route_incarnations.len(),
-        2,
-        "the fixture must bind distinct coordinator and participant roles"
-    );
+    state_test_check!(eq => binding.admission_context.route_incarnations.len(), 2, "the fixture must bind distinct coordinator and participant roles");
     let obligation = queue_plan_pending_obligation_for_test(&state, &certificate);
-    assert_eq!(
-        obligation.routes.len(),
-        1,
-        "same-route coordinator and participant roles must deduplicate by route incarnation"
-    );
+    state_test_check!(eq => obligation.routes.len(), 1, "same-route coordinator and participant roles must deduplicate by route incarnation");
     seed_exact_queue_plan_admission_state_for_test(&state, &certificate);
 
     let route = obligation.routes[0];
-    assert_eq!(
-        State::queue_plan_pending_route_obligation_count_from_world(&state.world.view(), route,)
-            .expect("same-route pending count"),
-        1,
-        "same-route roles must not create two drain obligations"
-    );
+    state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&state.world.view(), route,) .expect("same-route pending count"), 1, "same-route roles must not create two drain obligations");
     let world = state.world.view();
     let members =
         State::queue_plan_pending_route_members_from_storage(world.smart_contract_state(), route)
             .expect("same-route exact member roster");
-    assert_eq!(
-        members.len(),
-        1,
-        "same-route roles must contribute one member"
-    );
+    state_test_check!(eq => members.len(), 1, "same-route roles must contribute one member");
     let member_identity = State::queue_plan_pending_route_member_identity(&obligation, route)
         .expect("same-route member identity");
     let member_key = State::queue_plan_pending_route_member_marker_key(route, member_identity)
@@ -1593,11 +1227,7 @@ fn queue_plan_same_route_roles_share_one_pending_route_counter() {
     assert_eq!(member.member_identity, member_identity);
     assert_eq!(members[0], (member_key, member));
     drop(world);
-    assert!(state.lane_has_drain_blocking_evidence(
-        route.lane_id,
-        route.dataspace_id,
-        route.lane_incarnation,
-    ));
+    state_test_check!(bool => state.lane_has_drain_blocking_evidence( route.lane_id, route.dataspace_id, route.lane_incarnation, ));
 }
 
 #[test]
@@ -1642,15 +1272,9 @@ fn queue_plan_pending_obligation_authenticates_copies_before_counter_mutation() 
     alternate_binding
         .validate_structure()
         .expect("alternate QueuePlan binding is structurally valid");
-    assert_eq!(
-        alternate_binding.network_id_digest,
-        binding.network_id_digest
-    );
+    state_test_check!(eq => alternate_binding.network_id_digest, binding.network_id_digest);
     assert_eq!(alternate_binding.entrypoint_hash, binding.entrypoint_hash);
-    assert_eq!(
-        alternate_binding.signed_transaction_hash,
-        binding.signed_transaction_hash
-    );
+    state_test_check!(eq => alternate_binding.signed_transaction_hash, binding.signed_transaction_hash);
     assert_ne!(alternate_binding.canonical_hash(), binding.canonical_hash());
 
     let obligation_key = State::queue_plan_pending_obligation_marker_key(
@@ -1715,46 +1339,15 @@ fn queue_plan_pending_obligation_authenticates_copies_before_counter_mutation() 
         }
 
         let mut world = state.world.block();
-        assert!(
-            State::stage_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                &admission,
-            )
-            .is_err(),
-            "a substituted pending obligation must fail stage preflight"
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&obligation_key),
-            Some(&tampered_payload),
-            "failed stage preflight must preserve the substituted marker for diagnosis"
-        );
+        state_test_check!(bool => State::stage_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, &admission, ) .is_err(), "a substituted pending obligation must fail stage preflight");
+        state_test_check!(eq => world.smart_contract_state.get(&obligation_key), Some(&tampered_payload), "failed stage preflight must preserve the substituted marker for diagnosis");
         for (key, payload) in member_keys.iter().zip(&member_payloads) {
-            assert_eq!(
-                world.smart_contract_state.get(key),
-                Some(payload),
-                "failed stage preflight must not publish or remove a route member"
-            );
+            state_test_check!(eq => world.smart_contract_state.get(key), Some(payload), "failed stage preflight must not publish or remove a route member");
         }
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                binding.network_id_digest,
-                binding.entrypoint_hash.clone(),
-            )
-            .is_err(),
-            "a substituted pending obligation must fail resolution preflight"
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&obligation_key),
-            Some(&tampered_payload),
-            "failed resolution preflight must preserve the substituted marker"
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, binding.network_id_digest, binding.entrypoint_hash.clone(), ) .is_err(), "a substituted pending obligation must fail resolution preflight");
+        state_test_check!(eq => world.smart_contract_state.get(&obligation_key), Some(&tampered_payload), "failed resolution preflight must preserve the substituted marker");
         for (key, payload) in member_keys.iter().zip(&member_payloads) {
-            assert_eq!(
-                world.smart_contract_state.get(key),
-                Some(payload),
-                "failed resolution preflight must not remove any route member"
-            );
+            state_test_check!(eq => world.smart_contract_state.get(key), Some(payload), "failed resolution preflight must not remove any route member");
         }
     }
 }
@@ -1828,125 +1421,33 @@ fn queue_plan_pending_resolution_decrements_only_exact_bound_route_counts() {
     seed_exact_queue_plan_admission_state_for_test(&state, &single_certificate);
 
     let world = state.world.view();
-    assert_eq!(
-        State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,)
-            .expect("shared coordinator count"),
-        2
-    );
-    assert_eq!(
-        State::queue_plan_pending_route_obligation_count_from_world(&world, participant_route,)
-            .expect("participant count"),
-        1
-    );
+    state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,) .expect("shared coordinator count"), 2);
+    state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, participant_route,) .expect("participant count"), 1);
     drop(world);
 
     {
         let mut world = state.world.block();
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                native_binding.network_id_digest,
-                native_binding.entrypoint_hash.clone(),
-            )
-            .expect("resolve exact Native QueuePlan obligation")
-        );
-        assert_eq!(
-            State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,)
-                .expect("decremented coordinator count"),
-            1
-        );
-        assert_eq!(
-            State::queue_plan_pending_route_obligation_count_from_world(&world, participant_route,)
-                .expect("removed participant count"),
-            0
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&native_obligation_key)
-                .is_none(),
-            "resolution must remove only the exact Native obligation"
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&single_obligation_key)
-                .is_some(),
-            "the unrelated single-route obligation must remain pending"
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&native_coordinator_member_key)
-                .is_none()
-                && world
-                    .smart_contract_state
-                    .get(&native_participant_member_key)
-                    .is_none(),
-            "resolution must remove every exact member owned by the Native obligation"
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&single_coordinator_member_key)
-                .is_some(),
-            "nonterminal resolution must retain the other coordinator member"
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, native_binding.network_id_digest, native_binding.entrypoint_hash.clone(), ) .expect("resolve exact Native QueuePlan obligation"));
+        state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,) .expect("decremented coordinator count"), 1);
+        state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, participant_route,) .expect("removed participant count"), 0);
+        state_test_check!(bool => world .smart_contract_state .get(&native_obligation_key) .is_none(), "resolution must remove only the exact Native obligation");
+        state_test_check!(bool => world .smart_contract_state .get(&single_obligation_key) .is_some(), "the unrelated single-route obligation must remain pending");
+        state_test_check!(bool => world .smart_contract_state .get(&native_coordinator_member_key) .is_none() && world .smart_contract_state .get(&native_participant_member_key) .is_none(), "resolution must remove every exact member owned by the Native obligation");
+        state_test_check!(bool => world .smart_contract_state .get(&single_coordinator_member_key) .is_some(), "nonterminal resolution must retain the other coordinator member");
         world.commit();
     }
-    assert!(state.lane_has_drain_blocking_evidence(
-        coordinator_route.lane_id,
-        coordinator_route.dataspace_id,
-        coordinator_route.lane_incarnation,
-    ));
-    assert!(
-        !state.lane_has_drain_blocking_evidence(
-            participant_route.lane_id,
-            participant_route.dataspace_id,
-            participant_route.lane_incarnation,
-        ),
-        "resolving the only participant-bound obligation must unblock that route"
-    );
+    state_test_check!(bool => state.lane_has_drain_blocking_evidence( coordinator_route.lane_id, coordinator_route.dataspace_id, coordinator_route.lane_incarnation, ));
+    state_test_check!(bool => !state.lane_has_drain_blocking_evidence( participant_route.lane_id, participant_route.dataspace_id, participant_route.lane_incarnation, ), "resolving the only participant-bound obligation must unblock that route");
 
     {
         let mut world = state.world.block();
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                single_binding.network_id_digest,
-                single_binding.entrypoint_hash,
-            )
-            .expect("resolve exact single-route QueuePlan obligation")
-        );
-        assert_eq!(
-            State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,)
-                .expect("removed coordinator count"),
-            0
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&single_obligation_key)
-                .is_none(),
-            "resolution must remove the final exact pending obligation"
-        );
-        assert!(
-            world
-                .smart_contract_state
-                .get(&single_coordinator_member_key)
-                .is_none(),
-            "final resolution must remove the final exact route member"
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, single_binding.network_id_digest, single_binding.entrypoint_hash, ) .expect("resolve exact single-route QueuePlan obligation"));
+        state_test_check!(eq => State::queue_plan_pending_route_obligation_count_from_world(&world, coordinator_route,) .expect("removed coordinator count"), 0);
+        state_test_check!(bool => world .smart_contract_state .get(&single_obligation_key) .is_none(), "resolution must remove the final exact pending obligation");
+        state_test_check!(bool => world .smart_contract_state .get(&single_coordinator_member_key) .is_none(), "final resolution must remove the final exact route member");
         world.commit();
     }
-    assert!(
-        !state.lane_has_drain_blocking_evidence(
-            coordinator_route.lane_id,
-            coordinator_route.dataspace_id,
-            coordinator_route.lane_incarnation,
-        ),
-        "resolving the final coordinator-bound obligation must unblock that route"
-    );
+    state_test_check!(bool => !state.lane_has_drain_blocking_evidence( coordinator_route.lane_id, coordinator_route.dataspace_id, coordinator_route.lane_incarnation, ), "resolving the final coordinator-bound obligation must unblock that route");
 }
 
 #[test]
@@ -1995,15 +1496,7 @@ fn queue_plan_route_accumulator_rejects_positive_undercount_and_overcount_atomic
 
         seed_exact_queue_plan_admission_state_for_test(&state, &first_certificate);
         seed_exact_queue_plan_admission_state_for_test(&state, &second_certificate);
-        assert!(
-            State::queue_plan_pending_route_members_from_storage_with_limit(
-                state.world.view().smart_contract_state(),
-                route,
-                1,
-            )
-            .is_err(),
-            "the exact roster must fail closed at consensus cap plus one"
-        );
+        state_test_check!(bool => State::queue_plan_pending_route_members_from_storage_with_limit( state.world.view().smart_contract_state(), route, 1, ) .is_err(), "the exact roster must fail closed at consensus cap plus one");
         let first_member_key =
             State::queue_plan_pending_route_member_marker_key(route, first_member)
                 .expect("fixture first exact route-member key");
@@ -2033,12 +1526,7 @@ fn queue_plan_route_accumulator_rejects_positive_undercount_and_overcount_atomic
             world.smart_contract_state.remove(first_member_key.clone());
             world.commit();
         }
-        assert!(
-            state
-                .queue_plan_admission_binding_registry_match(&first_binding)
-                .is_err(),
-            "the exact route roster must not conceal a missing member"
-        );
+        state_test_check!(bool => state .queue_plan_admission_binding_registry_match(&first_binding) .is_err(), "the exact route roster must not conceal a missing member");
         let (first_before, second_before, second_member_before) = {
             let world = state.world.view();
             (
@@ -2058,42 +1546,11 @@ fn queue_plan_route_accumulator_rejects_positive_undercount_and_overcount_atomic
         };
         {
             let mut world = state.world.block();
-            assert!(
-                State::stage_queue_plan_pending_obligation_in_storage(
-                    &mut world.smart_contract_state,
-                    &first_admission,
-                )
-                .is_err(),
-                "idempotent staging must reject a missing exact nonterminal member"
-            );
-            assert!(
-                State::resolve_queue_plan_pending_obligation_in_storage(
-                    &mut world.smart_contract_state,
-                    first_binding.network_id_digest,
-                    first_binding.entrypoint_hash.clone(),
-                )
-                .is_err(),
-                "nonterminal resolution must reject a missing exact member"
-            );
-            assert_eq!(
-                world
-                    .smart_contract_state
-                    .get(&first_obligation_key)
-                    .cloned(),
-                first_before
-            );
-            assert_eq!(
-                world
-                    .smart_contract_state
-                    .get(&second_obligation_key)
-                    .cloned(),
-                second_before
-            );
-            assert_eq!(
-                world.smart_contract_state.get(&second_member_key).cloned(),
-                second_member_before,
-                "failed exact-member checks must not mutate another roster member"
-            );
+            state_test_check!(bool => State::stage_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, &first_admission, ) .is_err(), "idempotent staging must reject a missing exact nonterminal member");
+            state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, first_binding.network_id_digest, first_binding.entrypoint_hash.clone(), ) .is_err(), "nonterminal resolution must reject a missing exact member");
+            state_test_check!(eq => world .smart_contract_state .get(&first_obligation_key) .cloned(), first_before);
+            state_test_check!(eq => world .smart_contract_state .get(&second_obligation_key) .cloned(), second_before);
+            state_test_check!(eq => world.smart_contract_state.get(&second_member_key).cloned(), second_member_before, "failed exact-member checks must not mutate another roster member");
             assert!(world.smart_contract_state.get(&first_member_key).is_none());
         }
         {
@@ -2126,60 +1583,14 @@ fn queue_plan_route_accumulator_rejects_positive_undercount_and_overcount_atomic
             )
         };
         let mut world = state.world.block();
-        assert!(
-            State::stage_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                &first_admission,
-            )
-            .is_err(),
-            "idempotent staging must reject a malformed exact member"
-        );
-        assert_eq!(
-            world
-                .smart_contract_state
-                .get(&first_obligation_key)
-                .cloned(),
-            first_before
-        );
-        assert_eq!(
-            world
-                .smart_contract_state
-                .get(&second_obligation_key)
-                .cloned(),
-            second_before
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&first_member_key).cloned(),
-            member_before
-        );
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                first_binding.network_id_digest,
-                first_binding.entrypoint_hash,
-            )
-            .is_err(),
-            "resolution must reject a malformed exact member"
-        );
-        assert_eq!(
-            world
-                .smart_contract_state
-                .get(&first_obligation_key)
-                .cloned(),
-            first_before
-        );
-        assert_eq!(
-            world
-                .smart_contract_state
-                .get(&second_obligation_key)
-                .cloned(),
-            second_before
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&first_member_key).cloned(),
-            member_before,
-            "failed malformed-member checks must not mutate the exact roster"
-        );
+        state_test_check!(bool => State::stage_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, &first_admission, ) .is_err(), "idempotent staging must reject a malformed exact member");
+        state_test_check!(eq => world .smart_contract_state .get(&first_obligation_key) .cloned(), first_before);
+        state_test_check!(eq => world .smart_contract_state .get(&second_obligation_key) .cloned(), second_before);
+        state_test_check!(eq => world.smart_contract_state.get(&first_member_key).cloned(), member_before);
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, first_binding.network_id_digest, first_binding.entrypoint_hash, ) .is_err(), "resolution must reject a malformed exact member");
+        state_test_check!(eq => world .smart_contract_state .get(&first_obligation_key) .cloned(), first_before);
+        state_test_check!(eq => world .smart_contract_state .get(&second_obligation_key) .cloned(), second_before);
+        state_test_check!(eq => world.smart_contract_state.get(&first_member_key).cloned(), member_before, "failed malformed-member checks must not mutate the exact roster");
     }
 
     {
@@ -2230,40 +1641,12 @@ fn queue_plan_route_accumulator_rejects_positive_undercount_and_overcount_atomic
             )
         };
         let mut world = state.world.block();
-        assert!(
-            State::stage_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                &admission,
-            )
-            .is_err(),
-            "idempotent staging must reject an oversized exact member"
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&obligation_key).cloned(),
-            obligation_before
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&member_key).cloned(),
-            member_before
-        );
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                binding.network_id_digest,
-                binding.entrypoint_hash,
-            )
-            .is_err(),
-            "resolution must reject an oversized exact member"
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&obligation_key).cloned(),
-            obligation_before
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&member_key).cloned(),
-            member_before,
-            "failed oversized-member checks must not mutate the exact roster"
-        );
+        state_test_check!(bool => State::stage_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, &admission, ) .is_err(), "idempotent staging must reject an oversized exact member");
+        state_test_check!(eq => world.smart_contract_state.get(&obligation_key).cloned(), obligation_before);
+        state_test_check!(eq => world.smart_contract_state.get(&member_key).cloned(), member_before);
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, binding.network_id_digest, binding.entrypoint_hash, ) .is_err(), "resolution must reject an oversized exact member");
+        state_test_check!(eq => world.smart_contract_state.get(&obligation_key).cloned(), obligation_before);
+        state_test_check!(eq => world.smart_contract_state.get(&member_key).cloned(), member_before, "failed oversized-member checks must not mutate the exact roster");
     }
 }
 
@@ -2398,26 +1781,10 @@ fn queue_plan_pending_resolution_corrupt_route_counts_fail_without_partial_mutat
         };
 
         let mut world = state.world.block();
-        assert!(
-            State::resolve_queue_plan_pending_obligation_in_storage(
-                &mut world.smart_contract_state,
-                binding.network_id_digest,
-                binding.entrypoint_hash,
-            )
-            .is_err(),
-            "missing, malformed, oversized, and wrong-key route members must all fail closed"
-        );
-        assert_eq!(
-            world.smart_contract_state.get(&obligation_key).cloned(),
-            obligation_before,
-            "failed resolution must retain the exact pending obligation"
-        );
+        state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, binding.network_id_digest, binding.entrypoint_hash, ) .is_err(), "missing, malformed, oversized, and wrong-key route members must all fail closed");
+        state_test_check!(eq => world.smart_contract_state.get(&obligation_key).cloned(), obligation_before, "failed resolution must retain the exact pending obligation");
         for (key, before) in route_member_keys.iter().zip(route_members_before) {
-            assert_eq!(
-                world.smart_contract_state.get(key).cloned(),
-                before,
-                "failed resolution must not partially remove any exact route member"
-            );
+            state_test_check!(eq => world.smart_contract_state.get(key).cloned(), before, "failed resolution must not partially remove any exact route member");
         }
     }
 
@@ -2493,38 +1860,16 @@ fn queue_plan_pending_resolution_corrupt_route_counts_fail_without_partial_mutat
         .smart_contract_state
         .insert(second_member_key.clone(), vec![0x00]);
     let write_set_before = state_block.merge_execution_write_set_root();
-    assert!(
-        state_block
-            .resolve_queue_plan_pending_obligations_for_entrypoints([
-                first_binding.entrypoint_hash.clone(),
-                second_binding.entrypoint_hash.clone(),
-            ])
-            .is_err(),
-        "a later-route failure must roll back an earlier successful resolution"
-    );
-    assert_eq!(
-        state_block.merge_execution_write_set_root(),
-        write_set_before,
-        "failed whole-list resolution must restore the exact prior overlay"
-    );
+    state_test_check!(bool => state_block .resolve_queue_plan_pending_obligations_for_entrypoints([ first_binding.entrypoint_hash.clone(), second_binding.entrypoint_hash.clone(), ]) .is_err(), "a later-route failure must roll back an earlier successful resolution");
+    state_test_check!(eq => state_block.merge_execution_write_set_root(), write_set_before, "failed whole-list resolution must restore the exact prior overlay");
     for key in [
         &first_obligation_key,
         &first_member_key,
         &second_obligation_key,
     ] {
-        assert!(
-            state_block.world.smart_contract_state.get(key).is_some(),
-            "failed whole-list resolution removed `{key}`"
-        );
+        state_test_check!(bool => state_block.world.smart_contract_state.get(key).is_some(), "failed whole-list resolution removed `{key}`");
     }
-    assert_eq!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&second_member_key)
-            .map(Vec::as_slice),
-        Some(&[0x00][..]),
-    );
+    state_test_check!(eq => state_block .world .smart_contract_state .get(&second_member_key) .map(Vec::as_slice), Some(&[0x00][..]),);
     state_block
         .world
         .smart_contract_state
@@ -2532,34 +1877,10 @@ fn queue_plan_pending_resolution_corrupt_route_counts_fail_without_partial_mutat
     state_block
         .resolve_queue_plan_pending_obligations_for_entrypoints([first_binding.entrypoint_hash])
         .expect("the same StateBlock remains reusable after resolution rollback");
-    assert!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&first_obligation_key)
-            .is_none()
-    );
-    assert!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&first_member_key)
-            .is_none()
-    );
-    assert!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&second_obligation_key)
-            .is_some()
-    );
-    assert!(
-        state_block
-            .world
-            .smart_contract_state
-            .get(&second_member_key)
-            .is_some()
-    );
+    state_test_check!(bool => state_block .world .smart_contract_state .get(&first_obligation_key) .is_none());
+    state_test_check!(bool => state_block .world .smart_contract_state .get(&first_member_key) .is_none());
+    state_test_check!(bool => state_block .world .smart_contract_state .get(&second_obligation_key) .is_some());
+    state_test_check!(bool => state_block .world .smart_contract_state .get(&second_member_key) .is_some());
 }
 
 #[test]
@@ -2576,11 +1897,7 @@ fn queue_plan_registry_presence_is_bounded_and_malformed_markers_fail_closed() {
         1,
         0x5A,
     );
-    assert!(
-        !state
-            .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),)
-            .expect("absent registry presence lookup")
-    );
+    state_test_check!(bool => !state .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),) .expect("absent registry presence lookup"));
 
     let key = State::queue_plan_admission_registry_marker_key(&binding.registry_key())
         .expect("fixture registry key");
@@ -2593,31 +1910,17 @@ fn queue_plan_registry_presence_is_bounded_and_malformed_markers_fail_closed() {
             .insert(key.clone(), payload.clone());
         world.commit();
     }
-    assert!(
-        state
-            .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),)
-            .is_err(),
-        "a registry owner without its pending obligation must fail closed"
-    );
+    state_test_check!(bool => state .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),) .is_err(), "a registry owner without its pending obligation must fail closed");
 
     seed_exact_queue_plan_admission_state_for_test(&state, &certificate);
-    assert!(
-        state
-            .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),)
-            .expect("exact pending admission presence lookup")
-    );
+    state_test_check!(bool => state .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone(),) .expect("exact pending admission presence lookup"));
 
     {
         let mut world = state.world.block();
         world.smart_contract_state.insert(key.clone(), vec![0x00]);
         world.commit();
     }
-    assert!(
-        state
-            .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone())
-            .is_err(),
-        "a malformed marker must not be treated as an absent or canonical admission"
-    );
+    state_test_check!(bool => state .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash.clone()) .is_err(), "a malformed marker must not be treated as an absent or canonical admission");
 
     let obligation_key = State::queue_plan_pending_obligation_marker_key(
         binding.network_id_digest,
@@ -2633,12 +1936,7 @@ fn queue_plan_registry_presence_is_bounded_and_malformed_markers_fail_closed() {
         );
         world.commit();
     }
-    assert!(
-        state
-            .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash)
-            .is_err(),
-        "an oversized pending-obligation marker must fail before bounded decode"
-    );
+    state_test_check!(bool => state .queue_plan_admission_registry_entrypoint_present(binding.entrypoint_hash) .is_err(), "an oversized pending-obligation marker must fail before bounded decode");
 }
 
 #[test]
@@ -2662,12 +1960,7 @@ fn pending_queue_plan_admission_uses_legacy_topology_when_nexus_is_disabled() {
     commit_block_metadata_to_state(&state, &parent);
 
     let route = crate::queue::RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);
-    assert!(
-        state
-            .authoritative_lane_peer_ids_at_height(route.lane_id, 2)
-            .is_empty(),
-        "disabled Nexus has no lane-registry authority; QueuePlan must use commit topology"
-    );
+    state_test_check!(bool => state .authoritative_lane_peer_ids_at_height(route.lane_id, 2) .is_empty(), "disabled Nexus has no lane-registry authority; QueuePlan must use commit topology");
     let routing_plan = crate::queue::RoutingPlan::single(route);
     let (_, certificate) = queue_plan_admission_certificate_for_state_test(
         &state,
@@ -2677,13 +1970,7 @@ fn pending_queue_plan_admission_uses_legacy_topology_when_nexus_is_disabled() {
         0x62,
     );
 
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&certificate, 2)
-            .expect("legacy QueuePlan certificate is classifiable")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&certificate, 2) .expect("legacy QueuePlan certificate is classifiable") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent);
 
     let candidate = state
         .merge_candidate_with_queue_plan_admissions(&parent.header(), 0, None, vec![certificate])
@@ -2695,24 +1982,11 @@ fn pending_queue_plan_admission_uses_legacy_topology_when_nexus_is_disabled() {
     let staged = state
         .block_with_certified_merge_entry(carrier.header().clone(), &entry)
         .expect("QueuePlan-only certified merge entry remains legal with Nexus disabled");
-    assert!(
-        staged.canonical_wsv_merge_commit_authorization.is_none()
-            && staged
-                .canonical_carrier_commit_metadata_authorization
-                .is_none(),
-        "control-only merge entries must never mint autonomous WSV or carrier metadata authority"
-    );
+    state_test_check!(bool => staged.canonical_wsv_merge_commit_authorization.is_none() && staged .canonical_carrier_commit_metadata_authorization .is_none(), "control-only merge entries must never mint autonomous WSV or carrier metadata authority");
 
     let mut non_control_entry = entry;
     non_control_entry.queue_plan_admissions.clear();
-    assert!(matches!(
-        state.block_with_certified_merge_entry(
-            carrier.header().clone(),
-            &non_control_entry,
-        ),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(ref message))
-            if message.contains("requires Nexus multilane mode")
-    ));
+    state_test_check!(bool => matches!( state.block_with_certified_merge_entry( carrier.header().clone(), &non_control_entry, ), Err(MergeLedgerCommitError::ExecutionBatchInvalid(ref message)) if message.contains("requires Nexus multilane mode") ));
 }
 
 fn assert_control_only_pending_selection_skips_execution(
@@ -2754,25 +2028,10 @@ fn assert_control_only_pending_selection_skips_execution(
         })
         .expect("fixture must find a control-only entry ordered after the execution entry");
     let control_hash = control_entry.canonical_hash();
-    assert!(
-        execution_hash < control_hash,
-        "the execution-bearing fixture must be the earlier canonical pending entry"
-    );
+    state_test_check!(bool => execution_hash < control_hash, "the execution-bearing fixture must be the earlier canonical pending entry");
 
-    assert_eq!(
-        state
-            .kura
-            .persist_pending_certified_merge_entry(&execution_entry)
-            .expect("persist earlier execution-bearing pending entry"),
-        execution_hash
-    );
-    assert_eq!(
-        state
-            .kura
-            .persist_pending_certified_merge_entry(&control_entry)
-            .expect("persist later control-only pending entry"),
-        control_hash
-    );
+    state_test_check!(eq => state .kura .persist_pending_certified_merge_entry(&execution_entry) .expect("persist earlier execution-bearing pending entry"), execution_hash);
+    state_test_check!(eq => state .kura .persist_pending_certified_merge_entry(&control_entry) .expect("persist later control-only pending entry"), control_hash);
 
     let (selected_hash, selected_entry, selected_header) = state
         .select_pending_certified_merge_entry_for_round(
@@ -2823,13 +2082,7 @@ fn pending_queue_plan_admission_keeps_historical_eligibility_after_frontier_adva
         0x63,
     );
 
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&certificate, 2)
-            .expect("certificate is classifiable at its authority frontier")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&certificate, 2) .expect("certificate is classifiable at its authority frontier") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent);
 
     let successor = empty_global_block_after(Some(&parent));
     state
@@ -2838,14 +2091,7 @@ fn pending_queue_plan_admission_keeps_historical_eligibility_after_frontier_adva
         .expect("store the canonical successor before committing State metadata");
     commit_block_metadata_to_state(&state, &successor);
     assert_eq!(state.committed_height(), 2);
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&certificate, 3)
-            .expect("historically bound certificate remains classifiable after advancement")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent,
-        "advancing the receiver must retain the exact predecessor, roster, and incarnation authority at H"
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&certificate, 3) .expect("historically bound certificate remains classifiable after advancement") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent, "advancing the receiver must retain the exact predecessor, roster, and incarnation authority at H");
 }
 
 #[test]
@@ -2878,26 +2124,14 @@ fn pending_queue_plan_admission_is_future_until_its_canonical_frontier_arrives()
         block_hashes.commit_for_tests();
     }
     assert_eq!(state.committed_height(), 1);
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&certificate, 3)
-            .expect("future authenticated certificate is retained, not rejected")
-            .1,
-        PendingQueuePlanAdmissionDisposition::Future
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&certificate, 3) .expect("future authenticated certificate is retained, not rejected") .1, PendingQueuePlanAdmissionDisposition::Future);
 
     state
         .kura
         .store_block(Arc::new(successor.clone()))
         .expect("store the arriving canonical successor");
     commit_block_metadata_to_state(&state, &successor);
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&certificate, 3)
-            .expect("certificate is reclassifiable after canonical catch-up")
-            .1,
-        PendingQueuePlanAdmissionDisposition::EligibleAbsent
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&certificate, 3) .expect("certificate is reclassifiable after canonical catch-up") .1, PendingQueuePlanAdmissionDisposition::EligibleAbsent);
 }
 
 #[test]
@@ -2928,13 +2162,7 @@ fn pending_queue_plan_admission_keeps_mutated_history_roster_and_incarnation_sta
         block_hashes.push_for_tests(parent.hash());
         block_hashes.commit_for_tests();
     }
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&predecessor_certificate, 2)
-            .expect("authenticated predecessor mutation is classifiable")
-            .1,
-        PendingQueuePlanAdmissionDisposition::Stale
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&predecessor_certificate, 2) .expect("authenticated predecessor mutation is classifiable") .1, PendingQueuePlanAdmissionDisposition::Stale);
 
     let (alternate_validator_ids, alternate_validator_keypairs) =
         bls_accounts_in("mutated-queue-plan-roster", 4);
@@ -2966,13 +2194,7 @@ fn pending_queue_plan_admission_keeps_mutated_history_roster_and_incarnation_sta
             original_validator_ids,
         )],
     );
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&roster_certificate, 2)
-            .expect("authenticated roster mutation is classifiable")
-            .1,
-        PendingQueuePlanAdmissionDisposition::Stale
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&roster_certificate, 2) .expect("authenticated roster mutation is classifiable") .1, PendingQueuePlanAdmissionDisposition::Stale);
 
     let (_, incarnation_certificate) = queue_plan_admission_certificate_for_state_test(
         &state,
@@ -2988,13 +2210,7 @@ fn pending_queue_plan_admission_keeps_mutated_history_roster_and_incarnation_sta
         LaneId::SINGLE,
         Hash::new(b"mutated-pending-queue-plan-incarnation"),
     );
-    assert_eq!(
-        state
-            .classify_pending_queue_plan_admission(&incarnation_certificate, 2)
-            .expect("authenticated incarnation mutation is classifiable")
-            .1,
-        PendingQueuePlanAdmissionDisposition::Stale
-    );
+    state_test_check!(eq => state .classify_pending_queue_plan_admission(&incarnation_certificate, 2) .expect("authenticated incarnation mutation is classifiable") .1, PendingQueuePlanAdmissionDisposition::Stale);
     let _ = state
         .lane_incarnations
         .write()
@@ -3045,16 +2261,7 @@ fn same_carrier_queue_plan_certificate_cannot_authorize_autonomous_execution() {
             .saturating_add(1),
         0,
     );
-    assert!(
-        state
-            .build_merge_execution_batch_from_source_prefix(
-                1,
-                application_header.clone(),
-                vec![source.clone()],
-            )
-            .is_none(),
-        "an availability-certified source remains ineligible while its binding is absent from pre-carrier WSV"
-    );
+    state_test_check!(bool => state .build_merge_execution_batch_from_source_prefix( 1, application_header.clone(), vec![source.clone()], ) .is_none(), "an availability-certified source remains ineligible while its binding is absent from pre-carrier WSV");
 
     seed_exact_queue_plan_admission_state_for_test(&state, &certificate);
     let batch = state
@@ -3112,23 +2319,8 @@ fn same_carrier_queue_plan_certificate_cannot_authorize_autonomous_execution() {
     );
 
     clear_exact_queue_plan_admission_state_for_test(&state, &certificate);
-    assert!(matches!(
-        state.merge_candidate_with_queue_plan_admissions(
-            &parent.header(),
-            0,
-            Some(base),
-            vec![certificate],
-        ),
-        Err(MergeLedgerCommitError::ExecutionBatchInvalid(_))
-            | Err(MergeLedgerCommitError::ExecutionDivergence(_))
-    ));
-    assert_eq!(
-        state
-            .queue_plan_admission_binding_registry_match(&binding)
-            .expect("post-negative registry lookup"),
-        QueuePlanAdmissionRegistryMatch::Absent,
-        "the rejected same-carrier control must not leak an admission marker into WSV"
-    );
+    state_test_check!(bool => matches!( state.merge_candidate_with_queue_plan_admissions( &parent.header(), 0, Some(base), vec![certificate], ), Err(MergeLedgerCommitError::ExecutionBatchInvalid(_)) | Err(MergeLedgerCommitError::ExecutionDivergence(_)) ));
+    state_test_check!(eq => state .queue_plan_admission_binding_registry_match(&binding) .expect("post-negative registry lookup"), QueuePlanAdmissionRegistryMatch::Absent, "the rejected same-carrier control must not leak an admission marker into WSV");
 }
 
 include!("autonomous_merge_and_queue_plan_native_diagnostic_tests.rs");

@@ -128,7 +128,7 @@ admission suites.
 | Step | Command | Purpose |
 |------|---------|---------|
 | Generate/verify fixtures | `cargo xtask address-vectors --out fixtures/account/address_vectors.json` or `cargo xtask address-vectors --verify` | Regenerates the canonical JSON, including the multisig CTAP2 payloads and digests, or checks that the committed file matches the generator. |
-| Inspect payloads ad hoc | `cargo run -p iroha_data_model --example account_address_vectors | jq '.vectors[] | select(.category == "multisig")'` | Dumps the same JSON without writing to disk for quick experiments. |
+| Inspect payloads ad hoc | `cargo run -p iroha_data_model --example account_address_vectors --features dev-tools | jq '.vectors[] | select(.category == "multisig")'` | Dumps the same JSON without writing to disk for quick experiments. |
 | Host validation tests | `crates/iroha_data_model/tests/account_address_vectors.rs` | Ensures `AccountController` parsing + multisig hashing match the fixtures. |
 
 ## References

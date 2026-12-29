@@ -265,7 +265,7 @@ printf '%s\t%s\t%s\t%s\n' \
     )
     assert [
         "batch_verification_",
-        "get_sumeragi_status_wire_rejects_",
+        "get_sumeragi_status_rejects_",
         "get_cross_lane_transfer_proofs_",
         "sumeragi_status_json_endpoint_decodes_to_wire_end_to_end",
     ] == [
@@ -274,7 +274,7 @@ printf '%s\t%s\t%s\t%s\n' \
             rows,
             (
                 ("batch_verification_",),
-                ("get_sumeragi_status_wire_rejects_",),
+                ("get_sumeragi_status_rejects_",),
                 ("get_cross_lane_transfer_proofs_",),
                 ("sumeragi_status_json_endpoint_decodes_to_wire_end_to_end",),
             ),

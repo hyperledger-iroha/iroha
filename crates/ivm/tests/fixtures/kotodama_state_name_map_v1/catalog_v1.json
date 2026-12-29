@@ -1,0 +1,217 @@
+{
+  "asset_count": 29,
+  "assets": [
+    {
+      "bytes": 265,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_roundtrip_read_after_write_01.ko",
+      "sha256": "0ea02bc8214d7df3b4c3129559262ec2927f193e925fd0093834bde61625f396",
+      "test_id": "durable_name_map_roundtrip_read_after_write"
+    },
+    {
+      "bytes": 392,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_read_modify_write_roundtrip_01.ko",
+      "sha256": "542a8eebadf05f9964aaf837f358dcd0ce47b155e7ac9ad50888fb6d28df2b8e",
+      "test_id": "durable_name_map_read_modify_write_roundtrip"
+    },
+    {
+      "bytes": 407,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_if_branch_reassignment_roundtrip_01.ko",
+      "sha256": "3d272a67a8fb68187ed8d06b188cb906a294e8b4f4fe9b7c450611d91fbf8df4",
+      "test_id": "durable_name_map_if_branch_reassignment_roundtrip"
+    },
+    {
+      "bytes": 366,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_roundtrip_through_name_parameter_01.ko",
+      "sha256": "2a8c1bf79e53726c0eec858870bde5ce961254ec4feddb5f0b790fdc7e1590b4",
+      "test_id": "durable_name_map_roundtrip_through_name_parameter"
+    },
+    {
+      "bytes": 359,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_roundtrip_through_helper_01.ko",
+      "sha256": "8b0b95113618ec4ed00c1de20a4862c2b9becf99bb924a1133de12ed723e6215",
+      "test_id": "durable_name_map_roundtrip_through_helper"
+    },
+    {
+      "bytes": 669,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_struct_value_roundtrip_through_helper_01.ko",
+      "sha256": "5820c0884283fd858d0d403d6a109731ce8782180e30cc164e8fee4021117951",
+      "test_id": "durable_name_map_struct_value_roundtrip_through_helper"
+    },
+    {
+      "bytes": 1227,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/missing_mixed_aggregate_option_uses_complete_helper_fallback_01.ko",
+      "sha256": "77779fdb51dc9544607e12488137c4dcd8d8ae71efc48df5d250674a237a317e",
+      "test_id": "missing_mixed_aggregate_option_uses_complete_helper_fallback"
+    },
+    {
+      "bytes": 1612,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/present_mixed_aggregate_option_ignores_fallback_value_without_field_corruption_01.ko",
+      "sha256": "90da474aafd4463c9eadb8c7e4156199a9d48ee0da5240270061547376e830cd",
+      "test_id": "present_mixed_aggregate_option_ignores_fallback_value_without_field_corruption"
+    },
+    {
+      "bytes": 1475,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/mixed_aggregate_unwrap_or_remains_eager_on_the_present_arm_01.ko",
+      "sha256": "5b2fe0de1be72c18a8e0577af8e79f5dcfeeeb2207e7c97e20d18ba9dc5cc4af",
+      "test_id": "mixed_aggregate_unwrap_or_remains_eager_on_the_present_arm"
+    },
+    {
+      "bytes": 1155,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/mixed_aggregate_unwrap_or_evaluates_fallback_once_on_the_absent_arm_01.ko",
+      "sha256": "41ad5d4f499e4abb157ddbf6396d4739f16e633cf04f2eaa97566bdedc78636d",
+      "test_id": "mixed_aggregate_unwrap_or_evaluates_fallback_once_on_the_absent_arm"
+    },
+    {
+      "bytes": 1549,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/missing_nested_mixed_aggregate_option_preserves_every_fallback_word_01.ko",
+      "sha256": "8ad295764469ae7eaab9fa52f2225d913ec956d675fc280d1122c27326ce90f5",
+      "test_id": "missing_nested_mixed_aggregate_option_preserves_every_fallback_word"
+    },
+    {
+      "bytes": 427,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/aggregate_option_rejects_a_different_fallback_shape_01.ko",
+      "sha256": "818e1e9631db95a4be54724ff776ee82d706dc0337e530e134a76fe4209cdff7",
+      "test_id": "aggregate_option_rejects_a_different_fallback_shape"
+    },
+    {
+      "bytes": 491,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_if_branch_roundtrip_through_name_parameter_01.ko",
+      "sha256": "5603653586c4ff77bd4d70ce6e4f73529c8609e7a17ff3714d65b294edb9dcd6",
+      "test_id": "durable_name_map_if_branch_roundtrip_through_name_parameter"
+    },
+    {
+      "bytes": 191,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_roundtrip_across_wsv_invocations_01.ko",
+      "sha256": "e61e90a4c146a4926fd128ad21722065b2f1a4d87708a09830057d9c0d3055d3",
+      "test_id": "durable_name_map_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 191,
+      "ordinal": 2,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_roundtrip_across_wsv_invocations_02.ko",
+      "sha256": "903891d8c8746d719587ab47e3c2dcb26d0a7782384c6351d0c60af44780adb5",
+      "test_id": "durable_name_map_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 740,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_aggregate_get_or_preserves_persisted_bounded_lists_01.ko",
+      "sha256": "240953661055648943cc75f0e3dabd88f1b9268b487a19d2a283344b0519c709",
+      "test_id": "durable_aggregate_get_or_preserves_persisted_bounded_lists"
+    },
+    {
+      "bytes": 1618,
+      "ordinal": 2,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_aggregate_get_or_preserves_persisted_bounded_lists_02.ko",
+      "sha256": "922842518dd9090469bcdff1b72998bebda67cbf1bede46d952f433047d83a90",
+      "test_id": "durable_aggregate_get_or_preserves_persisted_bounded_lists"
+    },
+    {
+      "bytes": 695,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_aggregate_ensure_preserves_existing_record_words_01.ko",
+      "sha256": "030f47454915772d63c390f13f53eb4c903ee1e7976b5f016d011bbbba852958",
+      "test_id": "durable_aggregate_ensure_preserves_existing_record_words"
+    },
+    {
+      "bytes": 191,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_if_branch_roundtrip_across_wsv_invocations_01.ko",
+      "sha256": "e61e90a4c146a4926fd128ad21722065b2f1a4d87708a09830057d9c0d3055d3",
+      "test_id": "durable_name_map_if_branch_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 333,
+      "ordinal": 2,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_if_branch_roundtrip_across_wsv_invocations_02.ko",
+      "sha256": "03483efba5e38b9e5dee51141ff5a6f7476d071f4c81b2c76ff4152fb2f6860b",
+      "test_id": "durable_name_map_if_branch_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 390,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_to_account_id_map_roundtrip_01.ko",
+      "sha256": "dceefa6788bd6560f632a2cd9e02c650fc8ac6b51a221acde88f31734ba082d9",
+      "test_id": "durable_name_to_account_id_map_roundtrip"
+    },
+    {
+      "bytes": 217,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_to_account_id_map_roundtrip_across_wsv_invocations_01.ko",
+      "sha256": "e6259909ce95c6a5855368ba8cb272e79480d3ab7e7b8b46e93840c30c812859",
+      "test_id": "durable_name_to_account_id_map_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 314,
+      "ordinal": 2,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_to_account_id_map_roundtrip_across_wsv_invocations_02.ko",
+      "sha256": "378ae2e08a582608b23ca5f5e41f86d174ea512ed6dd30fe3161835fc741a619",
+      "test_id": "durable_name_to_account_id_map_roundtrip_across_wsv_invocations"
+    },
+    {
+      "bytes": 566,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_to_blob_map_write_from_json_hex_roundtrip_01.ko",
+      "sha256": "f415c6c260fc98b970645a03a2ea00d777db13ce99e51bcaf0458d49be7d9242",
+      "test_id": "durable_name_to_blob_map_write_from_json_hex_roundtrip"
+    },
+    {
+      "bytes": 392,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_key_survives_function_call_01.ko",
+      "sha256": "77b2cc4a3eabad57b0bb52b592cd39b7f475721c13b86ec92f7a4e5e1e98b7ad",
+      "test_id": "durable_name_map_key_survives_function_call"
+    },
+    {
+      "bytes": 515,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_branch_value_drives_following_state_set_01.ko",
+      "sha256": "c8994fd47dcc00feb85134689da304bb39dc56467f0ca6508ef9223eefe1f631",
+      "test_id": "durable_name_map_branch_value_drives_following_state_set"
+    },
+    {
+      "bytes": 411,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_branch_value_survives_following_addition_01.ko",
+      "sha256": "23e3f89490773ec72508d981d568d8c0030c5051c40ef861877e4a8287e3a8b9",
+      "test_id": "durable_name_map_branch_value_survives_following_addition"
+    },
+    {
+      "bytes": 505,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_branch_value_survives_path_work_01.ko",
+      "sha256": "38686bbc519a2f38120b7e41171c6ef43b2697d8bf866cd0aba9eb6e20e8b608",
+      "test_id": "durable_name_map_branch_value_survives_path_work"
+    },
+    {
+      "bytes": 1233,
+      "ordinal": 1,
+      "path": "crates/ivm/tests/fixtures/kotodama_state_name_map_v1/durable_name_map_branch_value_survives_following_state_work_01.ko",
+      "sha256": "abc665c9cf0e1b89b0f6fb2afe363c14699abf6504802433d5a11ade8917e41d",
+      "test_id": "durable_name_map_branch_value_survives_following_state_work"
+    }
+  ],
+  "assets_sha256": "2f6168a0ddcc771c2daeb5b9f1b58a95ab7f50cdf375af16d0acf67ed391d60a",
+  "closing_rust_lines": 340,
+  "opening_rust_lines": 833,
+  "opening_source_sha256": "f01ccfb53fdac74a0fcc7f27dd3dcaedfc534c700a7350e9a704fe07824b9d8a",
+  "ordered_test_names_sha256": "570eaf8bcfdb3922aac487788ce53238ec9ff7860a53b397651d0ab979644313",
+  "schema": "ivm-kotodama-state-name-map-assets-v1",
+  "source": "crates/ivm/tests/kotodama_state_name_map_runtime.rs",
+  "source_sha256": "9050db95279dadbf4f554c38cf9876c45cbb6f15877e1593e18840be65794250",
+  "test_count": 25
+}

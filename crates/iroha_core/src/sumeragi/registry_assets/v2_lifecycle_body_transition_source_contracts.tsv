@@ -1,0 +1,55 @@
+body-transition-001	candidate.replay_authority_is_exact(coordinator.active_context)
+body-transition-001	.physical_geometry
+body-transition-001	.normalized()
+body-transition-001	let Some(&child_digest) = projected_slots.get(&child_slot)
+body-transition-001	durable_continuation_payload_is_exact
+body-transition-002	projection::admission_request
+body-transition-002	projection::durable_body_frame_reference
+body-transition-002	candidate.payload =
+body-transition-002	PendingRuntimeEffectBinding
+body-transition-002	AdapterEffect
+body-transition-003	&AdapterEffect
+body-transition-003	&PendingRuntimeEffectBinding
+body-transition-003	&DurableBodyReceipt
+body-transition-003	CandidateAdmission
+body-transition-003	candidate.payload =
+body-transition-003	projection::admission_request
+body-transition-004	self.ledger_store.is_none()
+body-transition-004	publication.project_for_body_transition(
+body-transition-004	SealedValidateSignProjectionPermit::new()
+body-transition-004	DurableContinuationEdge::ValidateToSignPrepare
+body-transition-004	DurableContinuationEdge::ValidateToSignCommit
+body-transition-004	stage_body_stage_transition(
+body-transition-004	PreparedSealedValidateSignTransition
+body-transition-005	&AdapterEffect
+body-transition-005	&PendingRuntimeEffectBinding
+body-transition-005	&DurableBodyReceipt
+body-transition-005	projection::admission_request
+body-transition-005	persist_durable_projection
+body-transition-006	&DurableBodyReceipt
+body-transition-006	&AdapterEffect
+body-transition-006	&PendingRuntimeEffectBinding
+body-transition-006	projection::admission_request
+body-transition-006	candidate.payload =
+body-transition-006	fn commit(
+body-transition-006	fn staged(
+body-transition-007	projection::admission_request
+body-transition-007	prepare_fetch_store_transition
+body-transition-007	prepare_store_validate_transition
+body-transition-007	prepare_validate_apply_transition(
+body-transition-007	.prepare_body_stage_transition(
+body-transition-008	persist_durable_projection
+body-transition-008	fn commit(
+body-transition-008	fn staged(
+body-transition-008	ConcreteLifecycleWorkRegistry
+body-transition-008	RuntimeEffectOwnership
+body-transition-008	legacy_ordinal
+body-transition-009	prepare_sealed_fetch_store_transition
+body-transition-009	prepare_sealed_store_validate_transition
+body-transition-009	prepare_sealed_validate_no_successor_transition
+body-transition-009	prepare_sealed_validate_report_transition
+body-transition-010	?
+body-transition-010	return Err
+body-transition-010	publish_status
+body-transition-010	persist_durable_projection
+body-transition-010	persist_exact_staged_successor

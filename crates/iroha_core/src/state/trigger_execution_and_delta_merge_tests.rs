@@ -67,18 +67,11 @@ async fn time_trigger_precommit_executes_and_emits_time_event() -> Result<()> {
             }
         })
         .collect();
-    assert_eq!(
-        completed.len(),
-        1,
-        "expected exactly one TriggerCompleted event for the time trigger"
-    );
+    state_test_check!(eq => completed.len(), 1, "expected exactly one TriggerCompleted event for the time trigger");
     use iroha_data_model::events::trigger_completed::TriggerCompletedOutcome;
     let completion = completed[0];
     assert_eq!(completion.trigger_id(), &trigger_id);
-    assert!(matches!(
-        completion.outcome(),
-        TriggerCompletedOutcome::Success
-    ));
+    state_test_check!(bool => matches!( completion.outcome(), TriggerCompletedOutcome::Success ));
 
     // Data event: account metadata inserted for ALICE (tick=1)
     let meta_insert_count = events
@@ -96,53 +89,13 @@ async fn time_trigger_precommit_executes_and_emits_time_event() -> Result<()> {
             false
         })
         .count();
-    assert_eq!(
-        meta_insert_count, 1,
-        "expected exactly one MetadataInserted event for tick"
-    );
+    state_test_check!(eq => meta_insert_count, 1, "expected exactly one MetadataInserted event for tick");
 
     // Negative cases: no asset add/remove events should be present
-    assert!(events.iter().all(|e| {
-        if let EventBox::Data(ev) = e
-            && let iroha_data_model::events::data::prelude::DataEvent::Domain(
-                iroha_data_model::events::data::prelude::DomainEvent::Asset(
-                    iroha_data_model::events::data::prelude::ScopedAsset {
-                        event: iroha_data_model::events::data::prelude::AssetEvent::Added(_),
-                        ..
-                    },
-                ),
-            ) = ev.as_ref()
-        {
-            return false;
-        }
-        true
-    }));
-    assert!(events.iter().all(|e| {
-        if let EventBox::Data(ev) = e
-            && let iroha_data_model::events::data::prelude::DataEvent::Domain(
-                iroha_data_model::events::data::prelude::DomainEvent::Asset(
-                    iroha_data_model::events::data::prelude::ScopedAsset {
-                        event: iroha_data_model::events::data::prelude::AssetEvent::Removed(_),
-                        ..
-                    },
-                ),
-            ) = ev.as_ref()
-        {
-            return false;
-        }
-        true
-    }));
+    state_test_check!(bool => events.iter().all(|e| { if let EventBox::Data(ev) = e && let iroha_data_model::events::data::prelude::DataEvent::Domain( iroha_data_model::events::data::prelude::DomainEvent::Asset( iroha_data_model::events::data::prelude::ScopedAsset { event: iroha_data_model::events::data::prelude::AssetEvent::Added(_), .. }, ), ) = ev.as_ref() { return false; } true }));
+    state_test_check!(bool => events.iter().all(|e| { if let EventBox::Data(ev) = e && let iroha_data_model::events::data::prelude::DataEvent::Domain( iroha_data_model::events::data::prelude::DomainEvent::Asset( iroha_data_model::events::data::prelude::ScopedAsset { event: iroha_data_model::events::data::prelude::AssetEvent::Removed(_), .. }, ), ) = ev.as_ref() { return false; } true }));
     // Negative: no metadata removal for the same key
-    assert!(events.iter().all(|e| {
-        if let EventBox::Data(ev) = e
-            && let iroha_data_model::events::data::prelude::DataEvent::Account(
-                iroha_data_model::events::data::prelude::AccountEvent::MetadataRemoved(mc),
-            ) = ev.as_ref()
-        {
-            return !(*mc.target() == *ALICE_ID && mc.key() == &tkey);
-        }
-        true
-    }));
+    state_test_check!(bool => events.iter().all(|e| { if let EventBox::Data(ev) = e && let iroha_data_model::events::data::prelude::DataEvent::Account( iroha_data_model::events::data::prelude::AccountEvent::MetadataRemoved(mc), ) = ev.as_ref() { return !(*mc.target() == *ALICE_ID && mc.key() == &tkey); } true }));
     // Drop the mutable block scope before we borrow a view; otherwise
     // the view lock blocks waiting for this block to finish applying.
     state_block2.commit().unwrap();
@@ -226,10 +179,7 @@ fn scheduled_time_trigger_retry_succeeds_once_and_consumes_repeats_on_success() 
     });
     {
         let view = state.view();
-        assert!(
-            view.time_triggers_due_for_block(&block2.as_ref().header()),
-            "scheduled retry trigger should be due for block2"
-        );
+        state_test_check!(bool => view.time_triggers_due_for_block(&block2.as_ref().header()), "scheduled retry trigger should be due for block2");
     }
     let mut state_block2 = state.block(block2.as_ref().header());
     let events2 = state_block2.apply(&block2, Vec::new());
@@ -240,15 +190,8 @@ fn scheduled_time_trigger_retry_succeeds_once_and_consumes_repeats_on_success() 
             _ => None,
         })
         .collect();
-    assert_eq!(
-        completions2.len(),
-        1,
-        "expected one failed completion, events: {events2:#?}"
-    );
-    assert!(matches!(
-        completions2[0].outcome(),
-        TriggerCompletedOutcome::Failure(_)
-    ));
+    state_test_check!(eq => completions2.len(), 1, "expected one failed completion, events: {events2:#?}");
+    state_test_check!(bool => matches!( completions2[0].outcome(), TriggerCompletedOutcome::Failure(_) ));
     state_block2.commit().unwrap();
     persist_committed_test_block(&kura, &block2);
 
@@ -261,13 +204,7 @@ fn scheduled_time_trigger_retry_succeeds_once_and_consumes_repeats_on_success() 
             .get(&trigger_id)
             .expect("trigger should remain registered after first failure");
         assert_eq!(action.repeats, Repeats::Exactly(1));
-        assert_eq!(
-            action.retry_state,
-            Some(TimeTriggerRetryState {
-                retries_used: 1,
-                next_retry_at_ms: 11,
-            })
-        );
+        state_test_check!(eq => action.retry_state, Some(TimeTriggerRetryState { retries_used: 1, next_retry_at_ms: 11, }));
     }
 
     let block3 = new_dummy_block_with_payload(|header| {
@@ -305,10 +242,7 @@ fn scheduled_time_trigger_retry_succeeds_once_and_consumes_repeats_on_success() 
         })
         .collect();
     assert_eq!(completions4.len(), 1, "expected one retry completion");
-    assert!(matches!(
-        completions4[0].outcome(),
-        TriggerCompletedOutcome::Success
-    ));
+    state_test_check!(bool => matches!( completions4[0].outcome(), TriggerCompletedOutcome::Success ));
     state_block4.commit().unwrap();
     persist_committed_test_block(&kura, &block4);
 
@@ -318,10 +252,7 @@ fn scheduled_time_trigger_retry_succeeds_once_and_consumes_repeats_on_success() 
         .asset(&alice_asset_id)
         .expect("retry should mint the asset after the definition is registered");
     assert_eq!(&**alice_asset.value(), &Quantity::from(1_u32));
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_none(),
-        "one-shot trigger should be removed after successful retry"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_none(), "one-shot trigger should be removed after successful retry");
 }
 
 #[test]
@@ -384,10 +315,7 @@ fn scheduled_time_trigger_retry_budget_exhaustion_unregisters_trigger() {
     });
     {
         let view = state.view();
-        assert!(
-            view.time_triggers_due_for_block(&block2.as_ref().header()),
-            "scheduled retry trigger should be due for block2"
-        );
+        state_test_check!(bool => view.time_triggers_due_for_block(&block2.as_ref().header()), "scheduled retry trigger should be due for block2");
     }
     let mut state_block2 = state.block(block2.as_ref().header());
     let events2 = state_block2.apply(&block2, Vec::new());
@@ -398,15 +326,8 @@ fn scheduled_time_trigger_retry_budget_exhaustion_unregisters_trigger() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        completions2.len(),
-        1,
-        "expected first failure event, events: {events2:#?}"
-    );
-    assert!(matches!(
-        completions2[0].outcome(),
-        TriggerCompletedOutcome::Failure(_)
-    ));
+    state_test_check!(eq => completions2.len(), 1, "expected first failure event, events: {events2:#?}");
+    state_test_check!(bool => matches!( completions2[0].outcome(), TriggerCompletedOutcome::Failure(_) ));
     state_block2.commit().unwrap();
     persist_committed_test_block(&kura, &block2);
 
@@ -419,13 +340,7 @@ fn scheduled_time_trigger_retry_budget_exhaustion_unregisters_trigger() {
             .get(&trigger_id)
             .expect("trigger should still exist while retry budget remains");
         assert_eq!(action.repeats, Repeats::Exactly(1));
-        assert_eq!(
-            action.retry_state,
-            Some(TimeTriggerRetryState {
-                retries_used: 1,
-                next_retry_at_ms: 11,
-            })
-        );
+        state_test_check!(eq => action.retry_state, Some(TimeTriggerRetryState { retries_used: 1, next_retry_at_ms: 11, }));
     }
 
     let block3 = new_dummy_block_with_payload(|header| {
@@ -442,22 +357,13 @@ fn scheduled_time_trigger_retry_budget_exhaustion_unregisters_trigger() {
         })
         .collect();
     assert_eq!(completions3.len(), 1, "expected exhausted retry failure");
-    assert!(matches!(
-        completions3[0].outcome(),
-        TriggerCompletedOutcome::Failure(_)
-    ));
+    state_test_check!(bool => matches!( completions3[0].outcome(), TriggerCompletedOutcome::Failure(_) ));
     state_block3.commit().unwrap();
     persist_committed_test_block(&kura, &block3);
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_none(),
-        "trigger should be unregistered after retry budget exhaustion"
-    );
-    assert!(
-        view.world.asset(&alice_asset_id).is_err(),
-        "failed trigger must not mint any asset"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_none(), "trigger should be unregistered after retry budget exhaustion");
+    state_test_check!(bool => view.world.asset(&alice_asset_id).is_err(), "failed trigger must not mint any asset");
 }
 
 #[test]
@@ -526,10 +432,7 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
     });
     {
         let view = state.view();
-        assert!(
-            view.time_triggers_due_for_block(&block2.as_ref().header()),
-            "periodic retry trigger should be due for block2"
-        );
+        state_test_check!(bool => view.time_triggers_due_for_block(&block2.as_ref().header()), "periodic retry trigger should be due for block2");
     }
     let mut state_block2 = state.block(block2.as_ref().header());
     let events2 = state_block2.apply(&block2, Vec::new());
@@ -540,15 +443,8 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        completions2.len(),
-        1,
-        "expected initial failure, events: {events2:#?}"
-    );
-    assert!(matches!(
-        completions2[0].outcome(),
-        TriggerCompletedOutcome::Failure(_)
-    ));
+    state_test_check!(eq => completions2.len(), 1, "expected initial failure, events: {events2:#?}");
+    state_test_check!(bool => matches!( completions2[0].outcome(), TriggerCompletedOutcome::Failure(_) ));
     state_block2.commit().unwrap();
     persist_committed_test_block(&kura, &block2);
 
@@ -561,13 +457,7 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
             .get(&trigger_id)
             .expect("periodic trigger should stay registered after first failure");
         assert_eq!(action.repeats, Repeats::Exactly(3));
-        assert_eq!(
-            action.retry_state,
-            Some(TimeTriggerRetryState {
-                retries_used: 1,
-                next_retry_at_ms: 7,
-            })
-        );
+        state_test_check!(eq => action.retry_state, Some(TimeTriggerRetryState { retries_used: 1, next_retry_at_ms: 7, }));
     }
 
     let block3 = new_dummy_block_with_payload(|header| {
@@ -595,10 +485,7 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
             _ => None,
         })
         .collect();
-    assert!(
-        completions3.is_empty(),
-        "scheduled ticks must be suppressed while retry is pending"
-    );
+    state_test_check!(bool => completions3.is_empty(), "scheduled ticks must be suppressed while retry is pending");
     state_block3.commit().unwrap();
     persist_committed_test_block(&kura, &block3);
 
@@ -611,13 +498,7 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
             .get(&trigger_id)
             .expect("trigger should remain pending after suppressed block");
         assert_eq!(action.repeats, Repeats::Exactly(3));
-        assert_eq!(
-            action.retry_state,
-            Some(TimeTriggerRetryState {
-                retries_used: 1,
-                next_retry_at_ms: 7,
-            })
-        );
+        state_test_check!(eq => action.retry_state, Some(TimeTriggerRetryState { retries_used: 1, next_retry_at_ms: 7, }));
     }
 
     let block4 = new_dummy_block_with_payload(|header| {
@@ -634,10 +515,7 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
         })
         .collect();
     assert_eq!(completions4.len(), 1, "expected retry success");
-    assert!(matches!(
-        completions4[0].outcome(),
-        TriggerCompletedOutcome::Success
-    ));
+    state_test_check!(bool => matches!( completions4[0].outcome(), TriggerCompletedOutcome::Success ));
     state_block4.commit().unwrap();
     persist_committed_test_block(&kura, &block4);
 
@@ -671,15 +549,8 @@ fn periodic_time_trigger_drops_missed_ticks_while_retry_pending() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        completions5.len(),
-        1,
-        "expected next scheduled tick only once"
-    );
-    assert!(matches!(
-        completions5[0].outcome(),
-        TriggerCompletedOutcome::Success
-    ));
+    state_test_check!(eq => completions5.len(), 1, "expected next scheduled tick only once");
+    state_test_check!(bool => matches!( completions5[0].outcome(), TriggerCompletedOutcome::Success ));
     state_block5.commit().unwrap();
     persist_committed_test_block(&kura, &block5);
 
@@ -845,30 +716,12 @@ fn ivm_time_trigger_reuses_cache_across_blocks() {
     state_block3.commit().unwrap();
 
     let after_second = state.trigger_ivm_cache.lock().stats();
-    assert!(
-        after_second.metadata_hits > after_first.metadata_hits,
-        "warm generic trigger must resolve its retained summary without parsing"
-    );
-    assert!(
-        after_second.runtime_hits > after_first.runtime_hits,
-        "warm generic trigger must check out its retained dirty-reset runtime"
-    );
-    assert_eq!(
-        after_second.artifact_hashes, after_first.artifact_hashes,
-        "warm generic trigger must not hash or copy its stored program"
-    );
-    assert_eq!(
-        after_second.preparations, after_first.preparations,
-        "warm generic trigger must not parse, validate, or predecode its program again"
-    );
-    assert_eq!(
-        after_second.prepared_loads, after_first.prepared_loads,
-        "warm generic trigger must not load its program into another VM"
-    );
-    assert_eq!(
-        after_second.template_builds, after_first.template_builds,
-        "warm generic trigger must not reconstruct its runtime template"
-    );
+    state_test_check!(bool => after_second.metadata_hits > after_first.metadata_hits, "warm generic trigger must resolve its retained summary without parsing");
+    state_test_check!(bool => after_second.runtime_hits > after_first.runtime_hits, "warm generic trigger must check out its retained dirty-reset runtime");
+    state_test_check!(eq => after_second.artifact_hashes, after_first.artifact_hashes, "warm generic trigger must not hash or copy its stored program");
+    state_test_check!(eq => after_second.preparations, after_first.preparations, "warm generic trigger must not parse, validate, or predecode its program again");
+    state_test_check!(eq => after_second.prepared_loads, after_first.prepared_loads, "warm generic trigger must not load its program into another VM");
+    state_test_check!(eq => after_second.template_builds, after_first.template_builds, "warm generic trigger must not reconstruct its runtime template");
 }
 
 #[test]
@@ -940,21 +793,8 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
         .expect("warm runtime");
     assert_eq!(runtime.register(7), 0);
     assert_eq!(runtime.remaining_gas(), GAS_LIMIT);
-    assert_eq!(
-        runtime
-            .memory
-            .load_region(0, 1)
-            .expect("code memory")
-            .as_ptr(),
-        allocation
-    );
-    assert_eq!(
-        runtime
-            .memory
-            .load_region(0x0020_0000, 1)
-            .expect("input memory"),
-        &[0]
-    );
+    state_test_check!(eq => runtime .memory .load_region(0, 1) .expect("code memory") .as_ptr(), allocation);
+    state_test_check!(eq => runtime .memory .load_region(0x0020_0000, 1) .expect("input memory"), &[0]);
     drop(runtime);
 
     let summary_stats = state.contract_query_ivm_cache_stats();
@@ -966,11 +806,7 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
     assert_eq!(prepared_stats.runtime_prepared_loads, 1);
     assert_eq!(prepared_stats.runtime_template_builds, 1);
     assert_eq!(prepared_stats.runtime_dirty_resets, 2);
-    assert_eq!(
-        state.trigger_ivm_cache.lock().stats().metadata_misses,
-        0,
-        "public query preparation must not churn the consensus trigger cache"
-    );
+    state_test_check!(eq => state.trigger_ivm_cache.lock().stats().metadata_misses, 0, "public query preparation must not churn the consensus trigger cache");
 }
 
 #[test]
@@ -1038,18 +874,8 @@ let _marker = marker;
     }
     state_block.commit().unwrap();
 
-    assert!(
-        state.world.triggers.remove_contract_for_test(blob_hash),
-        "contract entry should be removed for test setup"
-    );
-    assert!(
-        state
-            .pipeline_ivm_prepared_cache
-            .read()
-            .get(code_hash)
-            .is_some(),
-        "adversarial fixture must retain a warm prepared artifact"
-    );
+    state_test_check!(bool => state.world.triggers.remove_contract_for_test(blob_hash), "contract entry should be removed for test setup");
+    state_test_check!(bool => state .pipeline_ivm_prepared_cache .read() .get(code_hash) .is_some(), "adversarial fixture must retain a warm prepared artifact");
 
     let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
     let mut state_block = state.block(header);
@@ -1063,18 +889,12 @@ let _marker = marker;
         .execute_called_trigger(&trigger_id, &event)
         .expect_err("missing bytecode should reject trigger execution");
     let err_debug = format!("{err:?}");
-    assert!(
-        err_debug.contains("missing trigger bytecode"),
-        "unexpected error: {err_debug}"
-    );
+    state_test_check!(bool => err_debug.contains("missing trigger bytecode"), "unexpected error: {err_debug}");
     drop(stx);
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_some(),
-        "failed execution should not unregister the trigger in the rolled-back transaction"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_some(), "failed execution should not unregister the trigger in the rolled-back transaction");
 }
 
 #[test]
@@ -1128,10 +948,7 @@ fn execute_called_trigger_rejects_depleted_entry_and_prunes_trigger() {
         let updated = trigger_tx.inspect_by_id_mut(&trigger_id, |action| {
             action.set_repeats(Repeats::Exactly(0));
         });
-        assert!(
-            updated.is_some(),
-            "trigger should be present for corruption"
-        );
+        state_test_check!(bool => updated.is_some(), "trigger should be present for corruption");
         trigger_tx.apply();
         trigger_block.commit();
     }
@@ -1157,10 +974,7 @@ fn execute_called_trigger_rejects_depleted_entry_and_prunes_trigger() {
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_none(),
-        "depleted trigger should be removed"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_none(), "depleted trigger should be removed");
 }
 
 #[test]
@@ -1233,10 +1047,7 @@ fn execute_called_trigger_rejects_disabled_trigger() {
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_some(),
-        "disabled trigger should remain registered"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_some(), "disabled trigger should remain registered");
 }
 
 #[test]
@@ -1316,14 +1127,7 @@ fn execute_called_trigger_rejects_numeric_zero_enabled_trigger() {
         .get(&trigger_id)
         .expect("disabled trigger should remain registered");
     assert_eq!(trigger.repeats(), &Repeats::Exactly(1));
-    assert!(
-        view.world
-            .triggers()
-            .active_by_call_trigger_ids()
-            .get(&trigger_id)
-            .is_none(),
-        "numeric-zero enabled trigger must not appear active"
-    );
+    state_test_check!(bool => view.world .triggers() .active_by_call_trigger_ids() .get(&trigger_id) .is_none(), "numeric-zero enabled trigger must not appear active");
 }
 
 #[test]
@@ -1403,14 +1207,7 @@ fn execute_called_trigger_rejects_malformed_enabled_trigger() {
         .get(&trigger_id)
         .expect("disabled trigger should remain registered");
     assert_eq!(trigger.repeats(), &Repeats::Exactly(1));
-    assert!(
-        view.world
-            .triggers()
-            .active_by_call_trigger_ids()
-            .get(&trigger_id)
-            .is_none(),
-        "malformed enabled trigger must not appear active"
-    );
+    state_test_check!(bool => view.world .triggers() .active_by_call_trigger_ids() .get(&trigger_id) .is_none(), "malformed enabled trigger must not appear active");
 }
 
 #[test]
@@ -1481,10 +1278,7 @@ fn execute_data_triggers_dfs_skips_disabled_trigger() {
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_some(),
-        "disabled trigger should remain registered"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_some(), "disabled trigger should remain registered");
     let flag_val = view
         .world
         .map_account(&ALICE_ID, |account| {
@@ -1570,23 +1364,14 @@ fn execute_data_triggers_dfs_skips_numeric_zero_and_malformed_enabled_triggers()
     let steps = stx
         .execute_data_triggers_dfs(&ALICE_ID)
         .expect("disabled data triggers should be skipped");
-    assert!(
-        steps.is_empty(),
-        "numeric-zero and malformed data triggers must not execute"
-    );
+    state_test_check!(bool => steps.is_empty(), "numeric-zero and malformed data triggers must not execute");
     stx.apply();
     state_block.commit().unwrap();
 
     let view = state.view();
     let account = view.world.account(&ALICE_ID).expect("alice account");
-    assert!(
-        account.metadata().get(&numeric_flag).is_none(),
-        "numeric-zero data trigger must not mutate state"
-    );
-    assert!(
-        account.metadata().get(&malformed_flag).is_none(),
-        "malformed-enabled data trigger must not mutate state"
-    );
+    state_test_check!(bool => account.metadata().get(&numeric_flag).is_none(), "numeric-zero data trigger must not mutate state");
+    state_test_check!(bool => account.metadata().get(&malformed_flag).is_none(), "malformed-enabled data trigger must not mutate state");
     for trigger_id in [&numeric_trigger_id, &malformed_trigger_id] {
         let trigger = view
             .world
@@ -1595,14 +1380,7 @@ fn execute_data_triggers_dfs_skips_numeric_zero_and_malformed_enabled_triggers()
             .get(trigger_id)
             .expect("disabled trigger should remain registered");
         assert_eq!(trigger.repeats(), &Repeats::Exactly(1));
-        assert!(
-            view.world
-                .triggers()
-                .active_data_trigger_ids()
-                .get(trigger_id)
-                .is_none(),
-            "disabled data trigger must not appear active"
-        );
+        state_test_check!(bool => view.world .triggers() .active_data_trigger_ids() .get(trigger_id) .is_none(), "disabled data trigger must not appear active");
     }
 }
 
@@ -1654,10 +1432,7 @@ fn execute_data_triggers_dfs_prunes_depleted_trigger_without_mutating_state() {
         let updated = trigger_tx.inspect_by_id_mut(&trigger_id, |action| {
             action.set_repeats(Repeats::Exactly(0));
         });
-        assert!(
-            updated.is_some(),
-            "trigger should be present for depletion setup"
-        );
+        state_test_check!(bool => updated.is_some(), "trigger should be present for depletion setup");
         trigger_tx.apply();
         trigger_block.commit();
     }
@@ -1680,20 +1455,14 @@ fn execute_data_triggers_dfs_prunes_depleted_trigger_without_mutating_state() {
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_none(),
-        "depleted data trigger should be pruned"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_none(), "depleted data trigger should be pruned");
     let flag_val = view
         .world
         .map_account(&ALICE_ID, |account| {
             account.value().metadata().get(&flag_key).cloned()
         })
         .unwrap();
-    assert!(
-        flag_val.is_none(),
-        "depleted data trigger must not mutate state"
-    );
+    state_test_check!(bool => flag_val.is_none(), "depleted data trigger must not mutate state");
 }
 
 #[test]
@@ -1718,23 +1487,14 @@ fn execute_data_triggers_dfs_clears_events_without_triggers() {
         .execute(&ALICE_ID, &mut stx)
         .unwrap();
 
-    assert!(
-        !stx.world.internal_event_buf.is_empty(),
-        "expected data events from metadata update"
-    );
-    assert!(
-        stx.world.triggers.data_triggers().is_empty(),
-        "test should run without data triggers"
-    );
+    state_test_check!(bool => !stx.world.internal_event_buf.is_empty(), "expected data events from metadata update");
+    state_test_check!(bool => stx.world.triggers.data_triggers().is_empty(), "test should run without data triggers");
 
     let steps = stx
         .execute_data_triggers_dfs(&ALICE_ID)
         .expect("no triggers should yield ok result");
     assert!(steps.is_empty(), "no data triggers should execute");
-    assert!(
-        stx.world.internal_event_buf.is_empty(),
-        "buffered events should be cleared when no triggers are registered"
-    );
+    state_test_check!(bool => stx.world.internal_event_buf.is_empty(), "buffered events should be cleared when no triggers are registered");
 
     stx.apply();
     state_block.commit().unwrap();
@@ -1880,10 +1640,7 @@ fn execute_data_triggers_dfs_skips_missing_trigger_after_bytecode_drop() {
     }
     state_block.commit().unwrap();
 
-    assert!(
-        state.world.triggers.remove_contract_for_test(blob_hash),
-        "contract entry should be removed for test setup"
-    );
+    state_test_check!(bool => state.world.triggers.remove_contract_for_test(blob_hash), "contract entry should be removed for test setup");
 
     let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
     let mut state_block = state.block(header);
@@ -1904,16 +1661,10 @@ fn execute_data_triggers_dfs_skips_missing_trigger_after_bytecode_drop() {
         .execute_data_triggers_dfs(&ALICE_ID)
         .expect_err("missing bytecode should reject data-trigger execution");
     let err_debug = format!("{err:?}");
-    assert!(
-        err_debug.contains("missing trigger bytecode"),
-        "unexpected error: {err_debug}"
-    );
+    state_test_check!(bool => err_debug.contains("missing trigger bytecode"), "unexpected error: {err_debug}");
     drop(stx);
     state_block.commit().unwrap();
 
     let view = state.view();
-    assert!(
-        view.world.triggers().ids().get(&trigger_id).is_some(),
-        "rolled-back missing-bytecode execution should leave repair/deserialization to prune"
-    );
+    state_test_check!(bool => view.world.triggers().ids().get(&trigger_id).is_some(), "rolled-back missing-bytecode execution should leave repair/deserialization to prune");
 }

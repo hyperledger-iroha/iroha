@@ -4,7 +4,7 @@ use ivm::signature::{Ed25519BatchEntry, Ed25519BatchRequest};
 use ivm::{IVM, Memory, PointerType, VMError, encoding, instruction};
 
 mod common;
-use common::assemble;
+use common::{assemble, make_raw_tlv as make_tlv};
 
 const ED25519_SMALL_ORDER_POINT: [u8; 32] = [
     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -19,18 +19,6 @@ const ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT: [u8; 32] = [
     0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 ];
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    use iroha_crypto::Hash;
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1); // version
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
 
 fn ed25519_test_key(tag: u8) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[tag; 32])
@@ -48,17 +36,17 @@ fn ed25519_signature_with_replacement_r(
     signature
 }
 
-fn run_syscall_verify_signature_blob(
+fn signature_fixture(
+    gas: u64,
+    message_type: PointerType,
     message: &[u8],
     signature: &[u8],
     public_key: &[u8],
-    scheme: u64,
-) -> u64 {
-    let msg_tlv = make_tlv(PointerType::Blob as u16, message);
+) -> (IVM, u64, u64, u64) {
+    let msg_tlv = make_tlv(message_type as u16, message);
     let sig_tlv = make_tlv(PointerType::Blob as u16, signature);
     let pk_tlv = make_tlv(PointerType::Blob as u16, public_key);
-
-    let mut vm = IVM::new(10_000);
+    let mut vm = IVM::new(gas);
     vm.memory.preload_input(0, &msg_tlv).expect("preload input");
     let p_msg = Memory::INPUT_START;
     let p_sig = p_msg + msg_tlv.len() as u64 + 8;
@@ -69,6 +57,18 @@ fn run_syscall_verify_signature_blob(
     vm.memory
         .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
         .expect("preload input");
+    (vm, p_msg, p_sig, p_pk)
+}
+
+fn run_signature_syscall(
+    message_type: PointerType,
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+    scheme: u64,
+) -> Result<u64, VMError> {
+    let (mut vm, p_msg, p_sig, p_pk) =
+        signature_fixture(10_000, message_type, message, signature, public_key);
 
     vm.set_register(10, p_msg);
     vm.set_register(11, p_sig);
@@ -85,8 +85,18 @@ fn run_syscall_verify_signature_blob(
     prog.extend_from_slice(&halt.to_le_bytes());
     let prog = assemble(&prog);
     vm.load_program(&prog).unwrap();
-    vm.run().unwrap();
-    vm.register(10)
+    vm.run()?;
+    Ok(vm.register(10))
+}
+
+fn run_syscall_verify_signature_blob(
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+    scheme: u64,
+) -> u64 {
+    run_signature_syscall(PointerType::Blob, message, signature, public_key, scheme)
+        .expect("Blob signature syscall")
 }
 
 fn run_syscall_verify_signature_ed25519(
@@ -108,39 +118,45 @@ fn run_syscall_verify_signature_ed25519(
         _ => message.to_vec(),
     };
 
-    let msg_tlv = make_tlv(message_type as u16, &msg_payload);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig.to_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
+    run_signature_syscall(message_type, &msg_payload, &sig.to_bytes(), &pk_bytes, 1)
+}
 
+fn run_signature_opcode(op: u8, message: &[u8], signature: &[u8], public_key: &[u8]) -> u64 {
+    let (mut vm, p_msg, p_sig, p_pk) =
+        signature_fixture(10_000, PointerType::Blob, message, signature, public_key);
+    vm.set_register(1, p_msg);
+    vm.set_register(2, p_sig);
+    vm.set_register(3, p_pk);
+    let word = encoding::wide::encode_rr(op, 3, 1, 2);
+    let mut code = word.to_le_bytes().to_vec();
+    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    vm.memory.load_code(&code);
+    vm.run().unwrap();
+    vm.register(3)
+}
+
+fn run_ed25519_batch(
+    request: &Ed25519BatchRequest,
+    result_register: u8,
+    failure_index: u64,
+) -> (u64, u64) {
+    let payload = norito::to_bytes(request).expect("encode request");
+    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
     let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-
-    vm.set_register(10, p_msg);
-    vm.set_register(11, p_sig);
-    vm.set_register(12, p_pk);
-    vm.set_register(13, 1); // scheme 1 = Ed25519
-
-    let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
+    let pointer = vm.alloc_input_tlv(&tlv).expect("alloc request");
+    vm.set_register(1, pointer);
+    vm.set_register(2, failure_index);
+    let word = encoding::wide::encode_rr(
+        instruction::wide::crypto::ED25519BATCHVERIFY,
+        result_register,
+        1,
+        2,
     );
-    let mut prog = Vec::new();
-    prog.extend_from_slice(&syscall.to_le_bytes());
-    prog.extend_from_slice(&halt.to_le_bytes());
-    let prog = assemble(&prog);
-    vm.load_program(&prog).unwrap();
-    vm.run()?;
-    Ok(vm.register(10))
+    let mut code = word.to_le_bytes().to_vec();
+    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    vm.memory.load_code(&code);
+    vm.run().unwrap();
+    (vm.register(result_register as usize), vm.register(2))
 }
 
 #[test]
@@ -282,37 +298,10 @@ fn syscall_verify_signature_secp256k1_via_tlv() {
     let msg = b"ivm-secp256k1";
     let sig_bytes = EcdsaSecp256k1Sha256::sign(msg, &sk);
 
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig_bytes);
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(10, p_msg);
-    vm.set_register(11, p_sig);
-    vm.set_register(12, p_pk);
-    vm.set_register(13, 2); // scheme 2 = Secp256k1
-    let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
+    assert_eq!(
+        run_syscall_verify_signature_blob(msg, &sig_bytes, &pk_bytes, 2),
+        1
     );
-    let mut prog = Vec::new();
-    prog.extend_from_slice(&syscall.to_le_bytes());
-    prog.extend_from_slice(&halt.to_le_bytes());
-    let prog = assemble(&prog);
-    vm.load_program(&prog).unwrap();
-    vm.run().unwrap();
-    assert_eq!(vm.register(10), 1);
 }
 
 #[test]
@@ -367,37 +356,10 @@ fn syscall_verify_signature_dilithium_via_tlv() {
     let msg = b"ivm-dilithium";
     let sig = dilithium::detached_sign(msg, &sk);
 
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.as_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, pk.as_bytes());
-
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(10, p_msg);
-    vm.set_register(11, p_sig);
-    vm.set_register(12, p_pk);
-    vm.set_register(13, 3); // scheme 3 = Dilithium
-    let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
+    assert_eq!(
+        run_syscall_verify_signature_blob(msg, sig.as_bytes(), pk.as_bytes(), 3),
+        1
     );
-    let mut prog = Vec::new();
-    prog.extend_from_slice(&syscall.to_le_bytes());
-    prog.extend_from_slice(&halt.to_le_bytes());
-    let prog = assemble(&prog);
-    vm.load_program(&prog).unwrap();
-    vm.run().unwrap();
-    assert_eq!(vm.register(10), 1);
 }
 
 #[test]
@@ -405,31 +367,15 @@ fn opcode_verify_ed25519_rejects_all_zero_signature_material() {
     let sk = ed25519_test_key(0x43);
     let pk_bytes = sk.verifying_key().to_bytes();
     let msg = b"ivm-op-ed25519-zero";
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &[0u8; 64]);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519VERIFY, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 0);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::ED25519VERIFY,
+            msg,
+            &[0; 64],
+            &pk_bytes,
+        ),
+        0
+    );
 }
 
 #[test]
@@ -448,31 +394,16 @@ fn opcode_verify_ed25519_rejects_malformed_public_key_material() {
             ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT,
         ),
     ] {
-        let sig_tlv = make_tlv(PointerType::Blob as u16, &signature);
-        let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-        let pk_tlv = make_tlv(PointerType::Blob as u16, &public_key);
-        let mut vm = IVM::new(10_000);
-        vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-        let p_msg = Memory::INPUT_START;
-        let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-        let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-        vm.memory
-            .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-            .expect("preload input");
-        vm.memory
-            .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-            .expect("preload input");
-        vm.set_register(1, p_msg);
-        vm.set_register(2, p_sig);
-        vm.set_register(3, p_pk);
-        let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519VERIFY, 3, 1, 2);
-        let halt = encoding::wide::encode_halt().to_le_bytes();
-        let mut code = Vec::new();
-        code.extend_from_slice(&word.to_le_bytes());
-        code.extend_from_slice(&halt);
-        vm.memory.load_code(&code);
-        vm.run().unwrap();
-        assert_eq!(vm.register(3), 0, "{label} public key must reject");
+        assert_eq!(
+            run_signature_opcode(
+                instruction::wide::crypto::ED25519VERIFY,
+                msg,
+                &signature,
+                &public_key,
+            ),
+            0,
+            "{label} public key must reject"
+        );
     }
 }
 
@@ -487,31 +418,16 @@ fn opcode_verify_ed25519_rejects_malformed_signature_r() {
         ("noncanonical", ED25519_NON_CANONICAL_IDENTITY),
     ] {
         let signature = ed25519_signature_with_replacement_r(&sk, msg, &replacement_r);
-        let sig_tlv = make_tlv(PointerType::Blob as u16, &signature);
-        let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-        let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-        let mut vm = IVM::new(10_000);
-        vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-        let p_msg = Memory::INPUT_START;
-        let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-        let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-        vm.memory
-            .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-            .expect("preload input");
-        vm.memory
-            .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-            .expect("preload input");
-        vm.set_register(1, p_msg);
-        vm.set_register(2, p_sig);
-        vm.set_register(3, p_pk);
-        let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519VERIFY, 3, 1, 2);
-        let halt = encoding::wide::encode_halt().to_le_bytes();
-        let mut code = Vec::new();
-        code.extend_from_slice(&word.to_le_bytes());
-        code.extend_from_slice(&halt);
-        vm.memory.load_code(&code);
-        vm.run().unwrap();
-        assert_eq!(vm.register(3), 0, "{label} signature R must reject");
+        assert_eq!(
+            run_signature_opcode(
+                instruction::wide::crypto::ED25519VERIFY,
+                msg,
+                &signature,
+                &pk_bytes,
+            ),
+            0,
+            "{label} signature R must reject"
+        );
     }
 }
 
@@ -522,32 +438,15 @@ fn opcode_verify_ed25519_via_tlv() {
     let pk_bytes = sk.verifying_key().to_bytes();
     let msg = b"ivm-op-ed25519";
     let sig = sk.sign(msg);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig.to_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::ED25519VERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2); // rd holds pk pointer initially
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::ED25519VERIFY,
+            msg,
+            &sig.to_bytes(),
+            &pk_bytes,
+        ),
+        1
+    );
 }
 
 #[test]
@@ -568,22 +467,9 @@ fn opcode_verify_ed25519_batch_reports_all_zero_signature_index() {
         },
     ];
     let request = Ed25519BatchRequest { entries };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 123);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 6, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(6), 0, "batch should fail");
-    assert_eq!(vm.register(2), 1, "all-zero entry flagged as failing");
+    let (result, failure_index) = run_ed25519_batch(&request, 6, 123);
+    assert_eq!(result, 0, "batch should fail");
+    assert_eq!(failure_index, 1, "all-zero entry flagged as failing");
 }
 
 #[test]
@@ -616,23 +502,9 @@ fn opcode_verify_ed25519_batch_reports_malformed_signature_r_index() {
             },
         ];
         let request = Ed25519BatchRequest { entries };
-        let payload = norito::to_bytes(&request).expect("encode request");
-        let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-        let mut vm = IVM::new(10_000);
-        let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-        vm.set_register(1, ptr);
-        vm.set_register(2, 123);
-        let word =
-            encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 6, 1, 2);
-        let halt = encoding::wide::encode_halt().to_le_bytes();
-        let mut code = Vec::new();
-        code.extend_from_slice(&word.to_le_bytes());
-        code.extend_from_slice(&halt);
-        vm.memory.load_code(&code);
-        vm.run().unwrap();
-        assert_eq!(vm.register(6), 0, "{label} batch should fail");
-        assert_eq!(vm.register(2), 1, "{label} R entry flagged as failing");
+        let (result, failure_index) = run_ed25519_batch(&request, 6, 123);
+        assert_eq!(result, 0, "{label} batch should fail");
+        assert_eq!(failure_index, 1, "{label} R entry flagged as failing");
     }
 }
 
@@ -654,22 +526,9 @@ fn opcode_verify_ed25519_batch_via_tlv_success() {
         })
         .collect();
     let request = Ed25519BatchRequest { entries };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 9); // failure index register
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 5, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(5), 1, "batch should verify");
-    assert_eq!(vm.register(2), 0, "failure index cleared on success");
+    let (result, failure_index) = run_ed25519_batch(&request, 5, 9);
+    assert_eq!(result, 1, "batch should verify");
+    assert_eq!(failure_index, 0, "failure index cleared on success");
 }
 
 #[test]
@@ -692,22 +551,9 @@ fn opcode_verify_ed25519_batch_via_tlv_reports_failure_index() {
         },
     ];
     let request = Ed25519BatchRequest { entries };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 123);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 6, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(6), 0, "batch should fail");
-    assert_eq!(vm.register(2), 1, "second entry flagged as failing");
+    let (result, failure_index) = run_ed25519_batch(&request, 6, 123);
+    assert_eq!(result, 0, "batch should fail");
+    assert_eq!(failure_index, 1, "second entry flagged as failing");
 }
 
 #[test]
@@ -778,32 +624,15 @@ fn opcode_verify_secp256k1_via_tlv() {
     let pk_bytes = pk.to_sec1_bytes();
     let msg = b"ivm-op-secp256k1";
     let sig_bytes = EcdsaSecp256k1Sha256::sign(msg, &sk);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig_bytes);
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::ECDSAVERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::ECDSAVERIFY,
+            msg,
+            &sig_bytes,
+            &pk_bytes,
+        ),
+        1
+    );
 }
 
 #[test]
@@ -837,31 +666,15 @@ fn opcode_verify_dilithium_rejects_all_zero_signature_material() {
     let (pk, _) = dilithium::keypair();
     let msg = b"ivm-op-dilithium-zero";
     let signature = vec![0u8; dilithium::signature_bytes()];
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &signature);
-    let pk_tlv = make_tlv(PointerType::Blob as u16, pk.as_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::DILITHIUMVERIFY, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 0);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::DILITHIUMVERIFY,
+            msg,
+            &signature,
+            pk.as_bytes(),
+        ),
+        0
+    );
 }
 
 #[test]
@@ -873,31 +686,15 @@ fn opcode_verify_dilithium_rejects_all_zero_public_key_material() {
     let msg = b"ivm-op-dilithium-zero-public-key";
     let sig = dilithium::detached_sign(msg, &secret_key);
     let public_key = vec![0u8; dilithium::public_key_bytes()];
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.as_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &public_key);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::DILITHIUMVERIFY, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 0);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::DILITHIUMVERIFY,
+            msg,
+            sig.as_bytes(),
+            &public_key,
+        ),
+        0
+    );
 }
 
 #[test]
@@ -907,32 +704,15 @@ fn opcode_verify_dilithium_via_tlv() {
     let (pk, sk) = dilithium::keypair();
     let msg = b"ivm-op-dilithium";
     let sig = dilithium::detached_sign(msg, &sk);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.as_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, pk.as_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::DILITHIUMVERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
+    assert_eq!(
+        run_signature_opcode(
+            instruction::wide::crypto::DILITHIUMVERIFY,
+            msg,
+            sig.as_bytes(),
+            pk.as_bytes(),
+        ),
+        1
+    );
 }
 
 #[test]

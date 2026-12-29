@@ -2,6 +2,31 @@
 //! logic.  [`Kura`] is the main entity which should be used to store
 //! new [`Block`](iroha_data_model::block::SignedBlock)s on the
 //! blockchain.
+
+// Source-bound registry for Kura tests; operational selector identifiers stay stable.
+#[cfg(test)]
+macro_rules! kura_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "bc8066be94d1e6dc4c66ae24347280d20477296c730a92385518fbaf00008a29", "d89c1c692af8a476a1997c0445c724e7307372c32ca127d47bc84c6b2c288576", "e886e0aaccbe15cd97b7ec87f84ca47f6f90152e5aa83b489918c6467b0a228f", "06ca0f3c57500e868c567f5f81b0668a43ac8c5d10fae581674d52a75a24a505", "5414dd77ed46a9e3d9cb654eef0a5b7c5552c701912e434c452fe5d1d91e157f", "b90f688bdcf4492ab388df12bad301fa00f5a03428ca4395dab9ac83f94480f9", "37d47a9c2889b6d849b73d80cd82349fd917c12ed679d336618ddfb3729b7612", "4d604ae6965658a6e56a00dc148010f9571ca1e3b498cebd105a61c342987e76", 868, include_str!("kura/kura_logical_case_inventory.v1.tsv"), "98c8202c74c7a2a99aea6762eea69b7360b70f9e654d56c9871fc5a15ff8d52f"); $body }
+    };
+    ($(#[$attr:meta])* result $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() -> eyre::Result<()> { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "bc8066be94d1e6dc4c66ae24347280d20477296c730a92385518fbaf00008a29", "d89c1c692af8a476a1997c0445c724e7307372c32ca127d47bc84c6b2c288576", "e886e0aaccbe15cd97b7ec87f84ca47f6f90152e5aa83b489918c6467b0a228f", "06ca0f3c57500e868c567f5f81b0668a43ac8c5d10fae581674d52a75a24a505", "5414dd77ed46a9e3d9cb654eef0a5b7c5552c701912e434c452fe5d1d91e157f", "b90f688bdcf4492ab388df12bad301fa00f5a03428ca4395dab9ac83f94480f9", "37d47a9c2889b6d849b73d80cd82349fd917c12ed679d336618ddfb3729b7612", "4d604ae6965658a6e56a00dc148010f9571ca1e3b498cebd105a61c342987e76", 868, include_str!("kura/kura_logical_case_inventory.v1.tsv"), "98c8202c74c7a2a99aea6762eea69b7360b70f9e654d56c9871fc5a15ff8d52f"); $body }
+    };
+    ($(#[$attr:meta])* async $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        async fn $id() { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "bc8066be94d1e6dc4c66ae24347280d20477296c730a92385518fbaf00008a29", "d89c1c692af8a476a1997c0445c724e7307372c32ca127d47bc84c6b2c288576", "e886e0aaccbe15cd97b7ec87f84ca47f6f90152e5aa83b489918c6467b0a228f", "06ca0f3c57500e868c567f5f81b0668a43ac8c5d10fae581674d52a75a24a505", "5414dd77ed46a9e3d9cb654eef0a5b7c5552c701912e434c452fe5d1d91e157f", "b90f688bdcf4492ab388df12bad301fa00f5a03428ca4395dab9ac83f94480f9", "37d47a9c2889b6d849b73d80cd82349fd917c12ed679d336618ddfb3729b7612", "4d604ae6965658a6e56a00dc148010f9571ca1e3b498cebd105a61c342987e76", 868, include_str!("kura/kura_logical_case_inventory.v1.tsv"), "98c8202c74c7a2a99aea6762eea69b7360b70f9e654d56c9871fc5a15ff8d52f"); $body }
+    };
+}
+
+#[cfg(test)]
+macro_rules! kura_logical_cases {
+    ($($(#[$attr:meta])* $mode:ident $id:ident, $opening_name:literal, $source:literal, $mode_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block);+ $(;)?) => {
+        $(kura_logical_case!($(#[$attr])* $mode $id, $opening_name, $source, $mode_name, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count => $body);)+
+    };
+}
+
 mod lane_geometry;
 
 use std::{
@@ -217,64 +242,6 @@ const KAGEMUSHA_ACTIVE_RECEIVER_STAGING_DIR_NAME: &str =
 const KAGEMUSHA_ACTIVE_RECEIVER_SIDECARS_DIR_NAME: &str = "kagemusha_active_receiver_finality";
 const MAX_KAGEMUSHA_TOPUP_FINALITY_SIDECAR_BYTES: usize = 64 * 1024;
 const MAX_KAGEMUSHA_ACTIVE_RECEIVER_SIDECAR_BYTES: usize = 32 * 1024;
-/// Legacy hard limit for one version-two canonical block-retention record.
-///
-/// The 512-message first-release cap and 4 KiB canonical payload cap require a
-/// little over 2 MiB at their joint maximum. Four MiB leaves deterministic
-/// framing/context headroom while preventing hostile on-disk data from turning
-/// startup or proof serving into an unbounded allocation.
-const MAX_RETAINED_BLOCK_RECORD_V2_BYTES: usize = 4 * 1024 * 1024;
-/// Hard limit for the compact merge reference added by retained-record version three.
-///
-/// Consensus accepts at most a 4 MiB merge QC. The remaining 256 KiB bounds
-/// reference metadata and Norito framing without coupling Kura to an
-/// implementation-specific encoded-size estimate.
-const MAX_RETAINED_MERGE_REFERENCE_BYTES: usize = 4 * 1024 * 1024 + 256 * 1024;
-/// Norito envelope headroom when the version-three optional field is present.
-///
-/// The two component maxima are complete independent encodings; this separate
-/// allowance covers the option tag, field framing, and any packed-struct
-/// envelope delta instead of assuming those bytes disappear into either
-/// component's budget.
-const MAX_RETAINED_BLOCK_RECORD_V3_FRAMING_BYTES: usize = 256 * 1024;
-/// Hard limit for one immutable version-three canonical block-retention record.
-///
-/// This is the sum of the complete legacy SCCP/archive envelope and the new
-/// independently bounded merge-reference witness. Keeping the joint maximum
-/// explicit prevents a valid near-maximum archive and merge QC from making
-/// finality persistence or pre-eviction retention fail.
-const MAX_RETAINED_BLOCK_RECORD_BYTES: usize = MAX_RETAINED_BLOCK_RECORD_V2_BYTES
-    + MAX_RETAINED_MERGE_REFERENCE_BYTES
-    + MAX_RETAINED_BLOCK_RECORD_V3_FRAMING_BYTES;
-const RETAINED_BLOCK_RECORD_VERSION_V2: u16 = 2;
-const RETAINED_BLOCK_RECORD_VERSION: u16 = 3;
-/// Hard limit for the consensus artifact embedded in one Kura finality record.
-///
-/// The maximum 31-validator revision-4 roster, its current PoPs, and a boundary
-/// snapshot containing the next roster and PoPs fit well below this limit.
-const MAX_V2_FINALITY_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
-/// Hard limit for the complete private record, including its retained block header.
-const MAX_KURA_V2_FINALITY_RECORD_BYTES: usize = MAX_V2_FINALITY_ARTIFACT_BYTES + 256 * 1024;
-const KURA_V2_FINALITY_RECORD_VERSION: u16 = 3;
-/// Hard limit for one startup replay WSV checkpoint.
-const MAX_WSV_CHECKPOINT_BYTES: usize = 64 * 1024;
-/// Hard limit for one startup replay commit manifest.
-const MAX_COMMIT_MANIFEST_BYTES: usize = 64 * 1024;
-/// Number of immutable sidecar identities whose successful BLS verification
-/// is remembered. Entries retain only stable path/file/directory metadata and
-/// an artifact hash, not the potentially multi-megabyte artifact itself.
-const V2_FINALITY_VERIFICATION_CACHE_CAPACITY: usize = 64;
-/// Maximum number of finality artifacts retained by one parallel startup
-/// verification batch.
-///
-/// Each artifact is independently bounded, but may still be several MiB for a
-/// maximum-size validator roster. Keeping the batch fixed bounds aggregate
-/// transient memory independently of the host's Rayon worker count.
-const V2_FINALITY_STARTUP_VERIFICATION_BATCH_SIZE: usize = 8;
-const CERTIFIED_FRONTIER_ATTESTATION_CACHE_CAPACITY: usize = 64;
-const LANE_ARTIFACTS_DIR_NAME: &str = "lane_artifacts";
-const LANE_ARTIFACTS_DATA_FILE: &str = "ownerships.norito";
-const LANE_ARTIFACTS_INDEX_FILE: &str = "ownerships.index";
 
 include!("kura/startup_finality_support.rs");
 
@@ -526,6 +493,9 @@ include!("kura/certified_bundle_capacity_reservation_types.rs");
 pub struct Kura {
     /// Process-local identity shared with sealed lifecycle storage authority.
     instance_identity: Arc<KuraInstanceIdentityMarker>,
+    /// Opened canonical store-root owner used to mint descriptor-relative WAL storage.
+    #[cfg(all(unix, not(target_os = "espidf")))]
+    store_root_directory: BoundProgressDirectory,
     /// The block storage
     block_store: Mutex<BlockStore>,
     /// Serializes destructive canonical-chain changes with finality association and lane relabels.
@@ -1014,11 +984,9 @@ impl MergeLedgerLog {
 
     #[cfg(test)]
     fn injected_append_boundary_error(point: MergeLedgerAppendFailurePoint) -> Error {
-        Error::IO(
-            std::io::Error::other(format!(
-                "merge-ledger append failed after {point:?} for test injection"
-            )),
-            PathBuf::from("merge_log_test_fail"),
+        io_other_at(
+            &(PathBuf::from("merge_log_test_fail")),
+            format!("merge-ledger append failed after {point:?} for test injection"),
         )
     }
 
@@ -1033,9 +1001,9 @@ impl MergeLedgerLog {
         #[cfg(test)]
         if self.fail_next_append {
             self.fail_next_append = false;
-            return Err(Error::IO(
-                std::io::Error::other("merge-ledger append failed for test injection"),
-                PathBuf::from("merge_log_test_fail"),
+            return Err(io_other_at(
+                &(PathBuf::from("merge_log_test_fail")),
+                "merge-ledger append failed for test injection",
             ));
         }
         #[cfg(test)]
@@ -1965,40 +1933,33 @@ impl Kura {
     ) -> Result<()> {
         let store_root = config.store_dir.resolve_relative_path();
         if *lane_config != LaneConfig::default() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "Kura::new only accepts the canonical single-lane geometry; use Kura::new_with_configured_lane_catalog for custom lane storage",
-                ),
-                store_root,
+            return Err(io_error_kind_at(
+                &store_root,
+                ErrorKind::InvalidInput,
+                "Kura::new only accepts the canonical single-lane geometry; use Kura::new_with_configured_lane_catalog for custom lane storage",
             ));
         }
 
-        let metadata = match std::fs::symlink_metadata(&store_root) {
+        let metadata = match fs::symlink_metadata(&store_root) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(Error::IO(error, store_root)),
         };
         if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura::new requires a missing or empty, non-symlink store root; use Kura::new_with_configured_lane_catalog for persistent storage",
-                ),
-                store_root,
+            return Err(io_error_kind_at(
+                &store_root,
+                ErrorKind::InvalidData,
+                "Kura::new requires a missing or empty, non-symlink store root; use Kura::new_with_configured_lane_catalog for persistent storage",
             ));
         }
 
-        let mut entries =
-            std::fs::read_dir(&store_root).map_err(|error| Error::IO(error, store_root.clone()))?;
+        let mut entries = fs::read_dir(&store_root).map_err(io_error_at(&store_root))?;
         if let Some(entry) = entries.next() {
-            let entry = entry.map_err(|error| Error::IO(error, store_root.clone()))?;
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura::new cannot open a nonempty store without an authenticated configured lane catalog; use Kura::new_with_configured_lane_catalog",
-                ),
-                entry.path(),
+            let entry = entry.map_err(io_error_at(&store_root))?;
+            return Err(io_error_kind_at(
+                &entry.path(),
+                ErrorKind::InvalidData,
+                "Kura::new cannot open a nonempty store without an authenticated configured lane catalog; use Kura::new_with_configured_lane_catalog",
             ));
         }
 
@@ -2072,9 +2033,10 @@ impl Kura {
         sumeragi_limits: &SumeragiV2RuntimeLimits,
     ) -> Result<(Arc<Self>, BlockCount)> {
         bootstrap_policy.validate().map_err(|message| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, message),
-                config.store_dir.resolve_relative_path(),
+            io_error_kind_at(
+                &(config.store_dir.resolve_relative_path()),
+                ErrorKind::InvalidInput,
+                message,
             )
         })?;
         let pending_control_sidecar_limits = PendingControlSidecarLimits::from_config(
@@ -2107,30 +2069,24 @@ impl Kura {
     ) -> Result<(Arc<Self>, BlockCount)> {
         let authenticated_lane_config = LaneConfig::from_catalog(configured_lane_catalog);
         let Some(configured_primary) = authenticated_lane_config.entries().first() else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "authenticated configured catalog must contain physical primary lane zero",
-                ),
-                config.store_dir.resolve_relative_path(),
+            return Err(io_error_kind_at(
+                &config.store_dir.resolve_relative_path(),
+                ErrorKind::InvalidInput,
+                "authenticated configured catalog must contain physical primary lane zero",
             ));
         };
         if configured_primary.lane_id != LaneId::SINGLE {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "authenticated configured catalog must contain physical primary lane zero",
-                ),
-                config.store_dir.resolve_relative_path(),
+            return Err(io_error_kind_at(
+                &config.store_dir.resolve_relative_path(),
+                ErrorKind::InvalidInput,
+                "authenticated configured catalog must contain physical primary lane zero",
             ));
         }
         if *lane_config != authenticated_lane_config {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "runtime lane storage configuration differs from the authenticated configured catalog",
-                ),
-                config.store_dir.resolve_relative_path(),
+            return Err(io_error_kind_at(
+                &config.store_dir.resolve_relative_path(),
+                ErrorKind::InvalidInput,
+                "runtime lane storage configuration differs from the authenticated configured catalog",
             ));
         }
         Self::new_inner(
@@ -2164,7 +2120,7 @@ impl Kura {
         let temp_store_dir = tempfile::Builder::new()
             .prefix("iroha-staging-kura-")
             .tempdir()
-            .map_err(|error| Error::IO(error, std::env::temp_dir()))?;
+            .map_err(io_error_owned_at(std::env::temp_dir()))?;
         let mut temporary_config = config.clone();
         temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
         let (mut kura, _) = Self::new_with_configured_lane_catalog(
@@ -2174,33 +2130,28 @@ impl Kura {
         )?;
         let store_root = temporary_config.store_dir.resolve_relative_path();
         let kura_inner = Arc::get_mut(&mut kura).ok_or_else(|| {
-            Error::IO(
-                std::io::Error::other(
-                    "newly initialized temporary Kura unexpectedly acquired another owner",
-                ),
-                store_root,
+            io_other_at(
+                &store_root,
+                "newly initialized temporary Kura unexpectedly acquired another owner",
             )
         })?;
         kura_inner._temp_store_dir = Some(temp_store_dir);
         Ok(kura)
     }
 
-    fn acquire_store_root_lock(store_root: &Path) -> Result<std::fs::File> {
-        let canonical_root = std::fs::canonicalize(store_root)
-            .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
-        let root_before = std::fs::symlink_metadata(&canonical_root)
-            .map_err(|error| Error::IO(error, canonical_root.clone()))?;
+    fn acquire_store_root_lock(store_root: &Path) -> Result<fs::File> {
+        let canonical_root = fs::canonicalize(store_root).map_err(io_error_at(store_root))?;
+        let root_before =
+            fs::symlink_metadata(&canonical_root).map_err(io_error_at(&canonical_root))?;
         if root_before.file_type().is_symlink() || !root_before.is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical Kura store root is not a direct directory",
-                ),
-                canonical_root,
+            return Err(io_error_kind_at(
+                &canonical_root,
+                ErrorKind::InvalidData,
+                "canonical Kura store root is not a direct directory",
             ));
         }
         let lock_path = canonical_root.join(STORE_ROOT_LOCK_FILE_NAME);
-        if let Some(metadata) = match std::fs::symlink_metadata(&lock_path) {
+        if let Some(metadata) = match fs::symlink_metadata(&lock_path) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(Error::IO(error, lock_path)),
@@ -2208,16 +2159,14 @@ impl Kura {
             || !metadata.file_type().is_file()
             || !Self::sidecar_is_single_link(&metadata))
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura store-root lock path is not a single-link regular file",
-                ),
-                lock_path,
+            return Err(io_error_kind_at(
+                &lock_path,
+                ErrorKind::InvalidData,
+                "Kura store-root lock path is not a single-link regular file",
             ));
         }
 
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
@@ -2227,14 +2176,9 @@ impl Kura {
                 .mode(0o600)
                 .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
         }
-        let file = options
-            .open(&lock_path)
-            .map_err(|error| Error::IO(error, lock_path.clone()))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|error| Error::IO(error, lock_path.clone()))?;
-        let path_metadata = std::fs::symlink_metadata(&lock_path)
-            .map_err(|error| Error::IO(error, lock_path.clone()))?;
+        let file = options.open(&lock_path).map_err(io_error_at(&lock_path))?;
+        let opened_metadata = file.metadata().map_err(io_error_at(&lock_path))?;
+        let path_metadata = fs::symlink_metadata(&lock_path).map_err(io_error_at(&lock_path))?;
         if !opened_metadata.file_type().is_file()
             || !path_metadata.file_type().is_file()
             || path_metadata.file_type().is_symlink()
@@ -2242,25 +2186,22 @@ impl Kura {
             || !Self::sidecar_is_single_link(&path_metadata)
             || !Self::sidecar_metadata_same_object(&opened_metadata, &path_metadata)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura store-root lock path changed while opening",
-                ),
-                lock_path,
+            return Err(io_error_kind_at(
+                &lock_path,
+                ErrorKind::InvalidData,
+                "Kura store-root lock path changed while opening",
             ));
         }
         match file.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Locked(lock_path)),
-            Err(std::fs::TryLockError::Error(error)) => {
+            Err(fs::TryLockError::WouldBlock) => return Err(Error::Locked(lock_path)),
+            Err(fs::TryLockError::Error(error)) => {
                 return Err(Error::IO(error, lock_path));
             }
         }
-        let root_after = std::fs::symlink_metadata(&canonical_root)
-            .map_err(|error| Error::IO(error, canonical_root.clone()))?;
-        let path_after = std::fs::symlink_metadata(&lock_path)
-            .map_err(|error| Error::IO(error, lock_path.clone()))?;
+        let root_after =
+            fs::symlink_metadata(&canonical_root).map_err(io_error_at(&canonical_root))?;
+        let path_after = fs::symlink_metadata(&lock_path).map_err(io_error_at(&lock_path))?;
         if root_after.file_type().is_symlink()
             || !root_after.is_dir()
             || !Self::sidecar_metadata_same_object(&root_before, &root_after)
@@ -2268,12 +2209,10 @@ impl Kura {
             || !path_after.is_file()
             || !Self::sidecar_file_metadata_unchanged(&path_metadata, &path_after)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura store root or lock path changed while acquiring the OS lock",
-                ),
-                lock_path,
+            return Err(io_error_kind_at(
+                &lock_path,
+                ErrorKind::InvalidData,
+                "Kura store root or lock path changed while acquiring the OS lock",
             ));
         }
         Ok(file)
@@ -2308,6 +2247,9 @@ impl Kura {
             .map_err(|error| Error::IO(error, configured_store_dir))?;
         let store_root = store_dir.clone();
         let store_root_lock_file = Self::acquire_store_root_lock(&store_dir)?;
+        #[cfg(all(unix, not(target_os = "espidf")))]
+        let store_root_directory =
+            Self::open_safety_wal_store_root_directory(&store_root, &store_root_lock_file)?;
         let roster_retention = config.block_sync_roster_retention;
         let roster_sidecar_retention = config.roster_sidecar_retention;
         let roster_log_path = Self::roster_log_path(&store_root);
@@ -2675,6 +2617,8 @@ impl Kura {
 
         let kura = Arc::new(Self {
             instance_identity: Arc::new(KuraInstanceIdentityMarker),
+            #[cfg(all(unix, not(target_os = "espidf")))]
+            store_root_directory,
             _store_root_lock_file: Some(store_root_lock_file),
             block_store: Mutex::new(block_store),
             canonical_chain_lock: Mutex::new(()),
@@ -3021,6 +2965,9 @@ impl Kura {
             .expect("create configured test lane merge ledger");
         }
         let roster_log_path = Self::roster_log_path(&store_root);
+        #[cfg(all(unix, not(target_os = "espidf")))]
+        let store_root_directory = Self::open_bound_progress_directory(&store_root, &store_root)
+            .expect("bind temporary Kura store-root directory");
         let native_amx_evidence_prune_intent_max_bytes =
             Self::native_amx_evidence_prune_intent_max_bytes_for_retention(
                 ROSTER_SIDECAR_RETENTION,
@@ -3029,6 +2976,8 @@ impl Kura {
             .expect("default Native AMX prune-intent bound is valid");
         Arc::new(Self {
             instance_identity: Arc::new(KuraInstanceIdentityMarker),
+            #[cfg(all(unix, not(target_os = "espidf")))]
+            store_root_directory,
             _store_root_lock_file: None,
             block_store: Mutex::new(block_store),
             canonical_chain_lock: Mutex::new(()),
@@ -3452,16 +3401,10 @@ impl Kura {
 
     #[cfg(test)]
     fn maybe_pause_total_disk_usage_scan_after_scan_for_tests(&self) {
-        if self
-            .pause_total_disk_usage_scan_after_scan
-            .swap(false, Ordering::AcqRel)
-        {
-            self.total_disk_usage_scan_paused
-                .store(true, Ordering::Release);
-            while self.total_disk_usage_scan_paused.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_total_disk_usage_scan_after_scan,
+            &self.total_disk_usage_scan_paused,
+        );
     }
 
     fn maybe_refresh_total_disk_usage_bytes(&self) -> Result<()> {
@@ -3670,101 +3613,50 @@ impl Kura {
 
     #[cfg(test)]
     fn maybe_pause_store_after_pending_merge_stage_for_tests(&self) {
-        if self
-            .pause_store_after_pending_merge_stage
-            .swap(false, Ordering::AcqRel)
-        {
-            self.store_paused_after_pending_merge_stage
-                .store(true, Ordering::Release);
-            while self
-                .store_paused_after_pending_merge_stage
-                .load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_store_after_pending_merge_stage,
+            &self.store_paused_after_pending_merge_stage,
+        );
     }
 
     #[cfg(test)]
     fn maybe_pause_eviction_after_snapshot_for_tests(&self) {
-        if self
-            .pause_eviction_after_snapshot
-            .swap(false, Ordering::AcqRel)
-        {
-            self.eviction_paused_after_snapshot
-                .store(true, Ordering::Release);
-            while self.eviction_paused_after_snapshot.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_eviction_after_snapshot,
+            &self.eviction_paused_after_snapshot,
+        );
     }
 
     #[cfg(test)]
     fn maybe_pause_eviction_before_stage_publication_for_tests(&self) {
-        if self
-            .pause_eviction_before_stage_publication
-            .swap(false, Ordering::AcqRel)
-        {
-            self.eviction_paused_before_stage_publication
-                .store(true, Ordering::Release);
-            while self
-                .eviction_paused_before_stage_publication
-                .load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_eviction_before_stage_publication,
+            &self.eviction_paused_before_stage_publication,
+        );
     }
 
     #[cfg(test)]
     fn maybe_pause_block_read_before_cache_recheck_for_tests(&self) {
-        if self
-            .pause_block_read_before_cache_recheck
-            .swap(false, Ordering::AcqRel)
-        {
-            self.block_read_paused_before_cache_recheck
-                .store(true, Ordering::Release);
-            while self
-                .block_read_paused_before_cache_recheck
-                .load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_block_read_before_cache_recheck,
+            &self.block_read_paused_before_cache_recheck,
+        );
     }
 
     #[cfg(test)]
     fn maybe_pause_hash_only_extension_before_store_for_tests(&self) {
-        if self
-            .pause_hash_only_extension_before_store
-            .swap(false, Ordering::AcqRel)
-        {
-            self.hash_only_extension_paused_before_store
-                .store(true, Ordering::Release);
-            while self
-                .hash_only_extension_paused_before_store
-                .load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_hash_only_extension_before_store,
+            &self.hash_only_extension_paused_before_store,
+        );
     }
 
     #[cfg(test)]
     fn maybe_pause_canonical_poison_after_latch_for_tests(&self) {
-        if self
-            .pause_canonical_poison_after_latch
-            .swap(false, Ordering::AcqRel)
-        {
-            self.canonical_poison_paused_after_latch
-                .store(true, Ordering::Release);
-            while self
-                .canonical_poison_paused_after_latch
-                .load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-        }
+        pause_once_for_tests(
+            &self.pause_canonical_poison_after_latch,
+            &self.canonical_poison_paused_after_latch,
+        );
     }
 
     fn record_writer_fault(&self, context: &'static str, error: &Error) {
@@ -3883,7 +3775,7 @@ impl Kura {
         drop(store);
         drop(write_guard);
         if let Some(message) = deferred_da_recovery_fault {
-            let recovered = Error::IO(std::io::Error::other(message), da_rewrite_stage_path);
+            let recovered = io_other_at(&da_rewrite_stage_path, message);
             return Err(
                 self.committed_recovery_failure("recovered committed DA block rewrite", &recovered)
             );
@@ -3909,22 +3801,18 @@ impl Kura {
             || u64::try_from(stage.block_wire.len())? > STRICT_INIT_MAX_BLOCK_BYTES
             || Hash::new(&stage.block_wire) != stage.canonical_wire_hash
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical association stage envelope is invalid",
-                ),
-                self.canonical_association_stage_path(),
+            return Err(io_error_kind_at(
+                &self.canonical_association_stage_path(),
+                ErrorKind::InvalidData,
+                "canonical association stage envelope is invalid",
             ));
         }
         let block = decode_framed_signed_block(&stage.block_wire)?;
         if block.header().height().get() != stage.height || block.hash() != stage.block_hash {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical association stage block mismatches its height or hash",
-                ),
-                self.canonical_association_stage_path(),
+            return Err(io_error_kind_at(
+                &self.canonical_association_stage_path(),
+                ErrorKind::InvalidData,
+                "canonical association stage block mismatches its height or hash",
             ));
         }
         match (
@@ -3934,12 +3822,10 @@ impl Kura {
             (Some(reference), Some(entry)) if reference.matches_entry(entry) => {}
             (None, None) => {}
             _ => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "canonical association stage merge entry mismatches the block",
-                    ),
-                    self.canonical_association_stage_path(),
+                return Err(io_error_kind_at(
+                    &self.canonical_association_stage_path(),
+                    ErrorKind::InvalidData,
+                    "canonical association stage merge entry mismatches the block",
                 ));
             }
         }
@@ -3948,7 +3834,7 @@ impl Kura {
 
     fn read_canonical_association_stage(&self) -> Result<Option<CanonicalAssociationStageV1>> {
         let path = self.canonical_association_stage_path();
-        let metadata = match std::fs::symlink_metadata(&path) {
+        let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::IO(error, path)),
@@ -3957,16 +3843,14 @@ impl Kura {
             || !metadata.is_file()
             || metadata.len() > MAX_CANONICAL_ASSOCIATION_STAGE_BYTES
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical association stage is not a bounded regular file",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "canonical association stage is not a bounded regular file",
             ));
         }
-        let bytes = std::fs::read(&path).map_err(|error| Error::IO(error, path.clone()))?;
-        let stage = norito::decode_canonical::<CanonicalAssociationStageV1>(&bytes)
+        let bytes = fs::read(&path).map_err(io_error_at(&path))?;
+        let stage = decode_canonical::<CanonicalAssociationStageV1>(&bytes)
             .map_err(|error| Error::NoritoFrame(error.into()))?;
         let _ = self.validate_canonical_association_stage(&stage)?;
         Ok(Some(stage))
@@ -3985,12 +3869,10 @@ impl Kura {
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         let before = Self::file_len_or_zero(&path)?;
         if !self.write_atomic_synced_noclobber(&path, &publication.bytes)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "canonical association stage publication raced",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::AlreadyExists,
+                "canonical association stage publication raced",
             ));
         }
         let after = Self::file_len_or_zero(&path)?;
@@ -4007,9 +3889,9 @@ impl Kura {
             return Ok(());
         }
         let accounting_mutation = self.begin_total_disk_usage_mutation();
-        std::fs::remove_file(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        std::fs::remove_file(&path).map_err(io_error_at(&path))?;
         if let Some(parent) = path.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         self.update_disk_usage_delta(before, 0);
         self.update_total_disk_usage_delta(before, 0);
@@ -4048,9 +3930,9 @@ impl Kura {
             .fail_next_canonical_association_recovery
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected canonical association recovery failure"),
-                self.canonical_association_stage_path(),
+            return Err(io_other_at(
+                &(self.canonical_association_stage_path()),
+                "injected canonical association recovery failure",
             ));
         }
         let block = self.validate_canonical_association_stage(&stage)?;
@@ -4125,30 +4007,24 @@ impl Kura {
                 return Ok(0);
             }
             let marker = block_store.read_commit_marker()?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "body eviction requires an exact durable commit marker",
-                    ),
-                    block_store.commit_marker_path(),
+                io_error_kind_at(
+                    &(block_store.commit_marker_path()),
+                    ErrorKind::InvalidData,
+                    "body eviction requires an exact durable commit marker",
                 )
             })?;
             if marker.count != u64::try_from(persisted)? {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "body eviction marker count differs from the durable index",
-                    ),
-                    block_store.commit_marker_path(),
+                return Err(io_error_kind_at(
+                    &(block_store.commit_marker_path()),
+                    ErrorKind::InvalidData,
+                    "body eviction marker count differs from the durable index",
                 ));
             }
             if persisted > canonical_count {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "durable eviction prefix exceeds the live canonical block count",
-                    ),
-                    block_store.commit_marker_path(),
+                return Err(io_error_kind_at(
+                    &(block_store.commit_marker_path()),
+                    ErrorKind::InvalidData,
+                    "durable eviction prefix exceeds the live canonical block count",
                 ));
             }
             let retain_tail = self.blocks_in_memory.get().max(1);
@@ -4187,12 +4063,10 @@ impl Kura {
                                 && position < marker.snapshot_height
                         });
                         if idx >= hard_fork_hash_only_count && !verified {
-                            return Err(Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "zero-length eviction index has no authenticated snapshot binding",
-                                ),
-                                block_store.path_to_blockchain.join(INDEX_FILE_NAME),
+                            return Err(io_error_kind_at(
+                                &(block_store.path_to_blockchain.join(INDEX_FILE_NAME)),
+                                ErrorKind::InvalidData,
+                                "zero-length eviction index has no authenticated snapshot binding",
                             ));
                         }
                     }
@@ -4327,12 +4201,10 @@ impl Kura {
             let authority = self
                 .verified_kura_replica_authority_for_eviction(&blocks_dir, height, canonical_hash)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "signed complete-wire finality disappeared during body eviction",
-                        ),
-                        Self::v2_finality_artifact_path_for(&blocks_dir, height),
+                    io_error_kind_at(
+                        &(Self::v2_finality_artifact_path_for(&blocks_dir, height)),
+                        ErrorKind::InvalidData,
+                        "signed complete-wire finality disappeared during body eviction",
                     )
                 })?;
             if !self.has_all_selected_remote_keepers(&authority, u64::try_from(persisted)?) {
@@ -4346,12 +4218,10 @@ impl Kura {
             Self::read_block_data_from_file(&mut data_source, entry.start, &mut buffer)?;
             let block = decode_framed_signed_block(&buffer)?;
             if block.header().height().get() != height {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "block selected for eviction has a header height different from its durable index",
-                    ),
-                    data_path.clone(),
+                return Err(io_error_kind_at(
+                    &data_path,
+                    ErrorKind::InvalidData,
+                    "block selected for eviction has a header height different from its durable index",
                 ));
             }
             let actual_hash = block.hash();
@@ -4372,15 +4242,12 @@ impl Kura {
 
             let da_before = Self::file_len_or_zero(&path)?;
             self.write_atomic_synced_replace(&path, &buffer)?;
-            let durable_wire =
-                std::fs::read(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let durable_wire = std::fs::read(&path).map_err(io_error_at(&path))?;
             if durable_wire != buffer {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "eviction DA-sidecar readback differs from the canonical block wire",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "eviction DA-sidecar readback differs from the canonical block wire",
                 ));
             }
             let da_after = Self::file_len_or_zero(&path)?;
@@ -4415,12 +4282,10 @@ impl Kura {
             let block = decode_framed_signed_block(&buffer)?;
             let height = u64::try_from(idx.saturating_add(1))?;
             if block.header().height().get() != height || block.hash() != hashes[idx] {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "inline block selected for compaction mismatches its durable height or hash",
-                    ),
-                    data_path.clone(),
+                return Err(io_error_kind_at(
+                    &data_path,
+                    ErrorKind::InvalidData,
+                    "inline block selected for compaction mismatches its durable height or hash",
                 ));
             }
             data_tmp_file.try_io(|file| {
@@ -4442,12 +4307,10 @@ impl Kura {
         let index_len = u64::try_from(persisted)?
             .checked_mul(BlockIndex::SIZE)
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "eviction replacement index length overflowed",
-                    ),
-                    index_tmp.clone(),
+                io_error_kind_at(
+                    &index_tmp,
+                    ErrorKind::InvalidData,
+                    "eviction replacement index length overflowed",
                 )
             })?;
         index_tmp_file.try_io(|file| {
@@ -4463,12 +4326,10 @@ impl Kura {
         drop(data_tmp_file);
         drop(data_source);
         sync_dir(data_tmp.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "eviction replacement data path has no parent",
-                ),
-                data_tmp.clone(),
+            io_error_kind_at(
+                &data_tmp,
+                ErrorKind::InvalidInput,
+                "eviction replacement data path has no parent",
             )
         })?)
         .map_err(|error| {
@@ -4484,12 +4345,10 @@ impl Kura {
         let (data_len, data_digest) = BlockStore::eviction_file_digest(&data_tmp)?;
         let (actual_index_len, index_digest) = BlockStore::eviction_file_digest(&index_tmp)?;
         if actual_index_len != index_len {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "synced eviction replacement index has an unexpected length",
-                ),
-                index_tmp,
+            return Err(io_error_kind_at(
+                &index_tmp,
+                ErrorKind::InvalidData,
+                "synced eviction replacement index has an unexpected length",
             ));
         }
 
@@ -4588,14 +4447,14 @@ impl Kura {
                         {
                             drop(block_store);
                             self.invalidate_durable_budget_snapshot();
-                            let ambiguous = Error::IO(
-                                std::io::Error::other(format!(
-                                    "eviction stage publication failed ({publication_error}); durability retry failed ({retry_error})"
-                                )),
-                                data_tmp
+                            let ambiguous = io_other_at(
+                                &(data_tmp
                                     .parent()
                                     .expect("eviction replacement parent checked")
-                                    .join(EVICTION_COMPACTION_STAGE_FILE_NAME),
+                                    .join(EVICTION_COMPACTION_STAGE_FILE_NAME)),
+                                format!(
+                                    "eviction stage publication failed ({publication_error}); durability retry failed ({retry_error})"
+                                ),
                             );
                             self.poison_canonical_storage(
                                 "ambiguous eviction compaction stage durability",
@@ -5088,14 +4947,13 @@ impl Kura {
             .get(&lane_id)
             .cloned()
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        format!("no Kura storage segment configured for lane {lane_id:?}"),
-                    ),
-                    self.store_root
+                io_error_kind_at(
+                    &(self
+                        .store_root
                         .join("blocks")
-                        .join(format!("lane_{:03}", lane_id.as_u32())),
+                        .join(format!("lane_{:03}", lane_id.as_u32()))),
+                    ErrorKind::NotFound,
+                    format!("no Kura storage segment configured for lane {lane_id:?}"),
                 )
             })
     }
@@ -5122,11 +4980,10 @@ impl Kura {
                 entry.blocks_dir(store_dir)
             };
             if !is_primary && blocks_dir.as_path() != active_blocks_dir {
-                std::fs::create_dir_all(&blocks_dir)
-                    .map_err(|err| Error::MkDir(err, blocks_dir.clone()))?;
+                fs::create_dir_all(&blocks_dir).map_err(mkdir_error_at(&blocks_dir))?;
             }
             let lane_artifacts_dir = Self::lane_artifact_dir(&blocks_dir);
-            std::fs::create_dir_all(&lane_artifacts_dir)
+            fs::create_dir_all(&lane_artifacts_dir)
                 .map_err(|err| Error::MkDir(err, lane_artifacts_dir))?;
 
             if is_primary {
@@ -5136,8 +4993,7 @@ impl Kura {
             let merge_path = entry.merge_log_path(store_dir);
             if merge_path.as_path() != active_merge_path {
                 if let Some(parent) = merge_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|err| Error::MkDir(err, parent.to_path_buf()))?;
+                    fs::create_dir_all(parent).map_err(mkdir_error_at(parent))?;
                 }
                 if !merge_path.exists() {
                     FileWrap::open_with(merge_path.clone(), |opts| {
@@ -5234,23 +5090,19 @@ impl Kura {
         let primary_blocks_dir = primary.blocks_dir(&self.store_root);
         let active_blocks_dir = self.active_blocks_dir.lock().clone();
         if primary_blocks_dir != active_blocks_dir {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "snapshot primary lane block path differs from the active Kura path",
-                ),
-                primary_blocks_dir,
+            return Err(io_error_kind_at(
+                &primary_blocks_dir,
+                ErrorKind::InvalidInput,
+                "snapshot primary lane block path differs from the active Kura path",
             ));
         }
         let primary_merge_path = primary.merge_log_path(&self.store_root);
         let active_merge_path = self.active_merge_path.lock().clone();
         if primary_merge_path != active_merge_path {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "snapshot primary lane merge path differs from the active Kura path",
-                ),
-                primary_merge_path,
+            return Err(io_error_kind_at(
+                &primary_merge_path,
+                ErrorKind::InvalidInput,
+                "snapshot primary lane merge path differs from the active Kura path",
             ));
         }
 
@@ -5297,12 +5149,10 @@ impl Kura {
         activation_heights: &BTreeMap<LaneId, u64>,
     ) -> Result<()> {
         let _ = (lane_config, incarnations, activation_heights);
-        Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "exact retained lane-incarnation lineage is required for geometry restore",
-            ),
-            self.lane_geometry_journal_path(),
+        Err(io_error_kind_at(
+            &self.lane_geometry_journal_path(),
+            ErrorKind::InvalidInput,
+            "exact retained lane-incarnation lineage is required for geometry restore",
         ))
     }
 
@@ -5355,22 +5205,18 @@ impl Kura {
         let primary = lane_config.primary();
         let primary_blocks_dir = primary.blocks_dir(&self.store_root);
         if primary_blocks_dir != *self.active_blocks_dir.lock() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "recovered primary lane block path differs from the active Kura path",
-                ),
-                primary_blocks_dir,
+            return Err(io_error_kind_at(
+                &primary_blocks_dir,
+                ErrorKind::InvalidInput,
+                "recovered primary lane block path differs from the active Kura path",
             ));
         }
         let primary_merge_path = primary.merge_log_path(&self.store_root);
         if primary_merge_path != *self.active_merge_path.lock() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "recovered primary lane merge path differs from the active Kura path",
-                ),
-                primary_merge_path,
+            return Err(io_error_kind_at(
+                &primary_merge_path,
+                ErrorKind::InvalidInput,
+                "recovered primary lane merge path differs from the active Kura path",
             ));
         }
         self.recover_lane_block_execution_input_pairs_on_startup()?;
@@ -5449,12 +5295,10 @@ impl Kura {
         let old_merge = previous.merge_log_path(&self.store_root);
         let new_merge = current.merge_log_path(&self.store_root);
         if old_merge != new_merge && new_merge.exists() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "lane merge-ledger replacement target already exists",
-                ),
-                new_merge,
+            return Err(io_error_kind_at(
+                &new_merge,
+                std::io::ErrorKind::AlreadyExists,
+                "lane merge-ledger replacement target already exists",
             ));
         }
 
@@ -5500,12 +5344,10 @@ impl Kura {
             }
             if !old_dir.exists() {
                 if old_merge.exists() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane relabel found a merge log without its prior block directory",
-                        ),
-                        old_merge,
+                    return Err(io_error_kind_at(
+                        &old_merge,
+                        ErrorKind::InvalidData,
+                        "lane relabel found a merge log without its prior block directory",
                     ));
                 }
                 self.prepare_lane_storage_resolved(current)?;
@@ -5536,29 +5378,26 @@ impl Kura {
             let mut canonical_path_moved = false;
             let move_result: Result<()> = (|| {
                 if old_dir != new_dir {
-                    std::fs::rename(&old_dir, &new_dir)
-                        .map_err(|err| Error::IO(err, old_dir.clone()))?;
+                    std::fs::rename(&old_dir, &new_dir).map_err(io_error_at(&old_dir))?;
                     canonical_path_moved = true;
                     let new_parent = new_dir.parent();
                     let old_parent = old_dir.parent();
                     if let Some(parent) = new_parent {
-                        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                        sync_dir(parent).map_err(io_error_at(&parent))?;
                     }
                     if let Some(parent) = old_parent
                         && Some(parent) != new_parent
                     {
-                        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                        sync_dir(parent).map_err(io_error_at(&parent))?;
                     }
                     #[cfg(test)]
                     if self
                         .fail_next_relabel_after_block_move
                         .swap(false, Ordering::AcqRel)
                     {
-                        return Err(Error::IO(
-                            std::io::Error::other(
-                                "injected direct lane-relabel failure after block move",
-                            ),
-                            new_dir.clone(),
+                        return Err(io_other_at(
+                            &new_dir,
+                            "injected direct lane-relabel failure after block move",
                         ));
                     }
                 }
@@ -5577,12 +5416,10 @@ impl Kura {
                                     .map_err(|restore| Error::IO(restore, new_merge.clone()))?,
                                 (true, false) => {}
                                 _ => {
-                                    return Err(Error::IO(
-                                        std::io::Error::new(
-                                            ErrorKind::InvalidData,
-                                            "lane merge-log rollback has an ambiguous path state",
-                                        ),
-                                        old_merge.clone(),
+                                    return Err(io_error_kind_at(
+                                        &old_merge,
+                                        ErrorKind::InvalidData,
+                                        "lane merge-log rollback has an ambiguous path state",
                                     ));
                                 }
                             }
@@ -5593,12 +5430,10 @@ impl Kura {
                                     .map_err(|restore| Error::IO(restore, new_dir.clone()))?,
                                 (true, false) => {}
                                 _ => {
-                                    return Err(Error::IO(
-                                        std::io::Error::new(
-                                            ErrorKind::InvalidData,
-                                            "lane block-directory rollback has an ambiguous path state",
-                                        ),
-                                        old_dir.clone(),
+                                    return Err(io_error_kind_at(
+                                        &old_dir,
+                                        ErrorKind::InvalidData,
+                                        "lane block-directory rollback has an ambiguous path state",
                                     ));
                                 }
                             }
@@ -5694,28 +5529,26 @@ impl Kura {
             create_dir_all_with_context(parent)?;
         }
         if new_path.exists() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "lane merge-ledger relabel target already exists",
-                ),
-                new_path,
+            return Err(io_error_kind_at(
+                &new_path,
+                ErrorKind::AlreadyExists,
+                "lane merge-ledger relabel target already exists",
             ));
         }
 
-        std::fs::rename(&old_path, &new_path).map_err(|err| Error::IO(err, old_path.clone()))?;
+        fs::rename(&old_path, &new_path).map_err(io_error_at(&old_path))?;
         let new_parent = new_path.parent();
         let old_parent = old_path.parent();
         if let Some(parent) = new_parent {
-            sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(parent))?;
         }
         if let Some(parent) = old_parent {
             if Some(parent) != new_parent {
-                sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                sync_dir(parent).map_err(io_error_at(parent))?;
             }
         }
 
-        iroha_logger::info!(
+        info!(
             lane = %current.lane_id.as_u32(),
             alias_before = previous.alias,
             alias_after = current.alias,
@@ -5812,12 +5645,10 @@ impl Kura {
         }
         if !old_dir.exists() {
             if old_merge.exists() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane relabel found a merge log without its prior block directory",
-                    ),
-                    old_merge,
+                return Err(io_error_kind_at(
+                    &old_merge,
+                    ErrorKind::InvalidData,
+                    "lane relabel found a merge log without its prior block directory",
                 ));
             }
             self.preflight_prepare_lane_storage(current)?;
@@ -5857,12 +5688,10 @@ impl Kura {
             return Ok(());
         }
         if new_path.exists() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "lane merge-ledger relabel target already exists",
-                ),
-                new_path,
+            return Err(io_error_kind_at(
+                &new_path,
+                ErrorKind::AlreadyExists,
+                "lane merge-ledger relabel target already exists",
             ));
         }
         Ok(())
@@ -5880,9 +5709,10 @@ impl Kura {
 
     fn preflight_file_path(path: &Path) -> Result<()> {
         if path.exists() && !path.is_file() {
-            return Err(Error::IO(
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "expected file path"),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                std::io::ErrorKind::AlreadyExists,
+                "expected file path",
             ));
         }
         Ok(())
@@ -5894,7 +5724,7 @@ impl Kura {
         {
             let active_dir = self.active_blocks_dir.lock();
             if blocks_dir == *active_dir {
-                iroha_logger::warn!(
+                warn!(
                     lane = %entry.lane_id.as_u32(),
                     alias = entry.alias,
                     "skipping retirement of active lane block directory"
@@ -5904,7 +5734,7 @@ impl Kura {
         }
         let merge_path = entry.merge_log_path(&self.store_root);
         if merge_path == *self.active_merge_path.lock() {
-            iroha_logger::warn!(
+            warn!(
                 lane = %entry.lane_id.as_u32(),
                 alias = entry.alias,
                 "skipping retirement of active lane merge log"
@@ -5921,19 +5751,18 @@ impl Kura {
 
         if blocks_dir.exists() {
             let dest = unique_retired_path(&retired_blocks_root, &entry.kura_segment, None::<&str>);
-            std::fs::rename(&blocks_dir, &dest)
-                .map_err(|err| Error::IO(err, blocks_dir.clone()))?;
+            fs::rename(&blocks_dir, &dest).map_err(io_error_at(&blocks_dir))?;
             let dest_parent = dest.parent();
             let blocks_parent = blocks_dir.parent();
             if let Some(parent) = dest_parent {
-                sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                sync_dir(parent).map_err(io_error_at(parent))?;
             }
             if let Some(parent) = blocks_parent {
                 if Some(parent) != dest_parent {
-                    sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                    sync_dir(parent).map_err(io_error_at(parent))?;
                 }
             }
-            iroha_logger::info!(
+            info!(
                 lane = %entry.lane_id.as_u32(),
                 alias = entry.alias,
                 source = %blocks_dir.display(),
@@ -5944,19 +5773,18 @@ impl Kura {
 
         if merge_path.exists() {
             let dest = unique_retired_path(&retired_merge_root, &entry.merge_segment, Some("log"));
-            std::fs::rename(&merge_path, &dest)
-                .map_err(|err| Error::IO(err, merge_path.clone()))?;
+            fs::rename(&merge_path, &dest).map_err(io_error_at(&merge_path))?;
             let dest_parent = dest.parent();
             let merge_parent = merge_path.parent();
             if let Some(parent) = dest_parent {
-                sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                sync_dir(parent).map_err(io_error_at(parent))?;
             }
             if let Some(parent) = merge_parent {
                 if Some(parent) != dest_parent {
-                    sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+                    sync_dir(parent).map_err(io_error_at(parent))?;
                 }
             }
-            iroha_logger::info!(
+            info!(
                 lane = %entry.lane_id.as_u32(),
                 alias = entry.alias,
                 source = %merge_path.display(),
@@ -6200,48 +6028,39 @@ impl Kura {
             Err(error) => return Err(Error::IO(error, expected_directory.to_path_buf())),
         };
         if before.file_type().is_symlink() || !before.is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory is not a direct directory",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "sidecar directory is not a direct directory",
             ));
         }
         let relative = expected_directory.strip_prefix(store_root).map_err(|_| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory is outside the configured Kura root",
-                ),
-                expected_directory.to_path_buf(),
+            io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "sidecar directory is outside the configured Kura root",
             )
         })?;
-        let canonical_root = std::fs::canonicalize(store_root)
-            .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
-        let canonical_directory = std::fs::canonicalize(expected_directory)
-            .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+        let canonical_root = std::fs::canonicalize(store_root).map_err(io_error_at(&store_root))?;
+        let canonical_directory =
+            std::fs::canonicalize(expected_directory).map_err(io_error_at(&expected_directory))?;
         if canonical_directory != canonical_root.join(relative) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory contains a symlink or escapes the Kura root",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "sidecar directory contains a symlink or escapes the Kura root",
             ));
         }
         let after = std::fs::symlink_metadata(expected_directory)
-            .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+            .map_err(io_error_at(&expected_directory))?;
         if after.file_type().is_symlink()
             || !after.is_dir()
             || !Self::sidecar_directory_binding_unchanged(&before, &after)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar directory changed during canonical validation",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "sidecar directory changed during canonical validation",
             ));
         }
         Ok(Some((canonical_directory, after)))
@@ -6279,44 +6098,33 @@ impl Kura {
         recognized_child: Option<&Path>,
     ) -> Result<StableSidecarDirectoryInventory> {
         if recognized_child.is_some_and(|child| child.parent() != Some(expected_directory)) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "recognized startup replay child is not direct",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidInput,
+                "recognized startup replay child is not direct",
             ));
         }
         let before = self.stable_sidecar_directory_metadata(expected_directory)?;
         let mut files = BTreeMap::new();
         if before.metadata.is_some() {
-            let entries = std::fs::read_dir(expected_directory)
-                .map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+            let entries =
+                fs::read_dir(expected_directory).map_err(io_error_at(expected_directory))?;
             for entry in entries {
-                let entry =
-                    entry.map_err(|error| Error::IO(error, expected_directory.to_path_buf()))?;
+                let entry = entry.map_err(io_error_at(expected_directory))?;
                 let path = entry.path();
                 if recognized_child == Some(path.as_path()) {
                     self.canonical_sidecar_directory(&path)?.ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "recognized startup replay child directory disappeared during identity capture",
-                            ),
-                            path.clone(),
-                        )
+                        io_error_kind_at(&path, ErrorKind::InvalidData, "recognized startup replay child directory disappeared during identity capture")
                     })?;
                     continue;
                 }
                 let metadata = self
                     .regular_sidecar_metadata(&path, expected_directory)?
                     .ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "startup replay sidecar disappeared during identity capture",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "startup replay sidecar disappeared during identity capture",
                         )
                     })?;
                 files.insert(path, metadata);
@@ -6324,12 +6132,10 @@ impl Kura {
         }
         let after = self.stable_sidecar_directory_metadata(expected_directory)?;
         if !Self::stable_sidecar_directory_metadata_unchanged(&before, &after) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "startup replay sidecar directory changed during identity capture",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "startup replay sidecar directory changed during identity capture",
             ));
         }
         Ok(StableSidecarDirectoryInventory {
@@ -6356,13 +6162,7 @@ impl Kura {
                     let metadata = self
                         .regular_sidecar_metadata(path, expected_directory)?
                         .ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "historical autonomous recovery sidecar disappeared during identity capture",
-                                ),
-                                path.to_path_buf(),
-                            )
+                            io_error_kind_at(&path, ErrorKind::InvalidData, "historical autonomous recovery sidecar disappeared during identity capture")
                         })?;
                     let file_metadata = metadata.file.clone();
                     Ok((metadata, file_metadata))
@@ -6373,12 +6173,10 @@ impl Kura {
         }
         let after = self.stable_sidecar_directory_metadata(expected_directory)?;
         if !Self::stable_sidecar_directory_metadata_unchanged(&before, &after) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery directory changed during identity capture",
-                ),
-                expected_directory.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_directory,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery directory changed during identity capture",
             ));
         }
         let record_count = files.len();
@@ -6411,50 +6209,41 @@ impl Kura {
         expected_directory: &Path,
     ) -> Result<Option<StableSidecarMetadata>> {
         if path.parent() != Some(expected_directory) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar path is not an immediate child of its expected directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar path is not an immediate child of its expected directory",
             ));
         }
         let directory = Self::canonical_sidecar_directory_for(store_root, expected_directory)?;
-        let metadata = match std::fs::symlink_metadata(path) {
+        let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(Error::IO(err, path.to_path_buf())),
         };
         let Some((canonical_directory, directory_metadata)) = directory else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar exists without its expected direct directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar exists without its expected direct directory",
             ));
         };
         if !metadata.file_type().is_file()
             || metadata.file_type().is_symlink()
             || !Self::sidecar_is_single_link(&metadata)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar path is not a single-link regular file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar path is not a single-link regular file",
             ));
         }
-        let canonical_path =
-            std::fs::canonicalize(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
+        let canonical_path = fs::canonicalize(path).map_err(io_error_at(path))?;
         if canonical_path.parent() != Some(canonical_directory.as_path()) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar path escapes its canonical Kura directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar path escapes its canonical Kura directory",
             ));
         }
         Ok(Some(StableSidecarMetadata {
@@ -6478,30 +6267,24 @@ impl Kura {
         expected: &StableSidecarMetadata,
     ) -> Result<std::fs::File> {
         let immediate = namespace.directories.first().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "bound progress namespace has no immediate directory",
-                ),
-                path.to_path_buf(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "bound progress namespace has no immediate directory",
             )
         })?;
         if path.parent() != Some(immediate.expected_path.as_path()) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar file is outside its bound immediate directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "progress sidecar file is outside its bound immediate directory",
             ));
         }
         let file_name = path.file_name().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar file has no entry name",
-                ),
-                path.to_path_buf(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "progress sidecar file has no entry name",
             )
         })?;
 
@@ -6516,7 +6299,7 @@ impl Kura {
                 rustix::fs::Mode::empty(),
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?,
+            .map_err(io_error_at(&path))?,
         );
 
         #[cfg(not(unix))]
@@ -6530,20 +6313,14 @@ impl Kura {
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            options
-                .open(path)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?
+            options.open(path).map_err(io_error_at(&path))?
         };
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
         if !opened.is_file() || !Self::sidecar_file_metadata_unchanged(&expected.file, &opened) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar file changed while opening",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "progress sidecar file changed while opening",
             ));
         }
         Ok(file)
@@ -6555,54 +6332,44 @@ impl Kura {
         path: &Path,
     ) -> Result<Option<std::fs::File>> {
         let immediate = namespace.directories.first().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "bound progress namespace has no immediate directory",
-                ),
-                path.to_path_buf(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "bound progress namespace has no immediate directory",
             )
         })?;
         if path.parent() != Some(immediate.expected_path.as_path()) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar file is outside its bound immediate directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "progress sidecar file is outside its bound immediate directory",
             ));
         }
         let Some(expected) =
             Self::regular_sidecar_metadata_for(&self.store_root, path, &immediate.expected_path)?
         else {
             if !Self::progress_mutation_namespace_unchanged(namespace) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "progress sidecar namespace changed while proving an optional file absent",
-                    ),
-                    path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "progress sidecar namespace changed while proving an optional file absent",
                 ));
             }
             return Ok(None);
         };
         if !Self::sidecar_metadata_same_object(&immediate.metadata, &expected.directory) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar directory changed while binding an optional file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "progress sidecar directory changed while binding an optional file",
             ));
         }
         let file = Self::open_bound_progress_file(namespace, path, &expected)?;
         if !Self::progress_mutation_namespace_unchanged(namespace) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar namespace changed while binding an optional file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "progress sidecar namespace changed while binding an optional file",
             ));
         }
         Ok(Some(file))
@@ -7339,12 +7106,10 @@ impl Kura {
     ) -> Result<BoundProgressDirectory> {
         let (canonical_path, metadata) =
             Self::canonical_sidecar_directory_for(store_root, expected_path)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "progress sidecar directory disappeared while binding it",
-                    ),
-                    expected_path.to_path_buf(),
+                io_error_kind_at(
+                    &expected_path,
+                    ErrorKind::NotFound,
+                    "progress sidecar directory disappeared while binding it",
                 )
             })?;
         let mut options = std::fs::OpenOptions::new();
@@ -7367,10 +7132,8 @@ impl Kura {
         }
         let file = options
             .open(expected_path)
-            .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
+            .map_err(io_error_at(&expected_path))?;
+        let opened = file.metadata().map_err(io_error_at(&expected_path))?;
         let after = Self::canonical_sidecar_directory_for(store_root, expected_path)?;
         if !opened.is_dir()
             || !Self::sidecar_directory_binding_unchanged(&metadata, &opened)
@@ -7379,12 +7142,10 @@ impl Kura {
                     && Self::sidecar_directory_binding_unchanged(&metadata, after_metadata)
             })
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar directory changed while opening",
-                ),
-                expected_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_path,
+                ErrorKind::InvalidData,
+                "progress sidecar directory changed while opening",
             ));
         }
         Ok(BoundProgressDirectory {
@@ -7404,21 +7165,17 @@ impl Kura {
         #[cfg(unix)]
         let _ = store_root;
         if expected_path.parent() != Some(parent.expected_path.as_path()) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar directory is not a direct child of its bound parent",
-                ),
-                expected_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &expected_path,
+                ErrorKind::InvalidInput,
+                "progress sidecar directory is not a direct child of its bound parent",
             ));
         }
         let name = expected_path.file_name().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar child directory has no entry name",
-                ),
-                expected_path.to_path_buf(),
+            io_error_kind_at(
+                &expected_path,
+                ErrorKind::InvalidInput,
+                "progress sidecar child directory has no entry name",
             )
         })?;
 
@@ -7428,20 +7185,18 @@ impl Kura {
 
             let before =
                 rustix::fs::statat(&parent.file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(std::io::Error::from)
-                    .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
+                    .map_err(io::Error::from)
+                    .map_err(io_error_at(expected_path))?;
             if rustix::fs::FileType::from_raw_mode(before.st_mode)
                 != rustix::fs::FileType::Directory
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "progress sidecar path component is not a direct directory",
-                    ),
-                    expected_path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &expected_path,
+                    ErrorKind::InvalidData,
+                    "progress sidecar path component is not a direct directory",
                 ));
             }
-            let file = std::fs::File::from(
+            let file = fs::File::from(
                 rustix::fs::openat(
                     &parent.file,
                     name,
@@ -7451,19 +7206,17 @@ impl Kura {
                         | rustix::fs::OFlags::CLOEXEC,
                     rustix::fs::Mode::empty(),
                 )
-                .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?,
+                .map_err(io::Error::from)
+                .map_err(io_error_at(expected_path))?,
             );
-            let metadata = file
-                .metadata()
-                .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
+            let metadata = file.metadata().map_err(io_error_at(expected_path))?;
             let after =
                 rustix::fs::statat(&parent.file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(std::io::Error::from)
-                    .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
+                    .map_err(io::Error::from)
+                    .map_err(io_error_at(expected_path))?;
             let canonical_path = parent.canonical_path.join(name);
-            let canonical_after = std::fs::canonicalize(expected_path)
-                .map_err(|error| Error::IO(error, expected_path.to_path_buf()))?;
+            let canonical_after =
+                fs::canonicalize(expected_path).map_err(io_error_at(expected_path))?;
             if !metadata.is_dir()
                 || before.st_dev as u64 != metadata.dev()
                 || before.st_ino as u64 != metadata.ino()
@@ -7471,12 +7224,10 @@ impl Kura {
                 || after.st_ino as u64 != metadata.ino()
                 || canonical_after != canonical_path
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "progress sidecar directory changed during descriptor-relative binding",
-                    ),
-                    expected_path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &expected_path,
+                    ErrorKind::InvalidData,
+                    "progress sidecar directory changed during descriptor-relative binding",
                 ));
             }
             return Ok(BoundProgressDirectory {
@@ -7502,21 +7253,17 @@ impl Kura {
         index_path: &Path,
     ) -> Result<BoundProgressNamespace> {
         let sidecar_dir = data_path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar data path has no parent",
-                ),
-                data_path.to_path_buf(),
+            io_error_kind_at(
+                &data_path,
+                ErrorKind::InvalidInput,
+                "progress sidecar data path has no parent",
             )
         })?;
         if index_path.parent() != Some(sidecar_dir) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "progress sidecar files do not share one parent directory",
-                ),
-                index_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &index_path,
+                ErrorKind::InvalidInput,
+                "progress sidecar files do not share one parent directory",
             ));
         }
         let mut directory_paths = vec![sidecar_dir.to_path_buf()];
@@ -7526,24 +7273,20 @@ impl Kura {
                 break;
             }
             ancestor = ancestor.parent().ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "progress sidecar durability chain did not reach the Kura root",
-                    ),
-                    ancestor.to_path_buf(),
+                io_error_kind_at(
+                    &ancestor,
+                    ErrorKind::InvalidData,
+                    "progress sidecar durability chain did not reach the Kura root",
                 )
             })?;
             directory_paths.push(ancestor.to_path_buf());
         }
         directory_paths.reverse();
         let Some(root_path) = directory_paths.first() else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar durability chain is empty",
-                ),
-                sidecar_dir.to_path_buf(),
+            return Err(io_error_kind_at(
+                &sidecar_dir,
+                ErrorKind::InvalidData,
+                "progress sidecar durability chain is empty",
             ));
         };
         let root = Self::open_bound_progress_directory(&self.store_root, root_path)?;
@@ -7564,12 +7307,10 @@ impl Kura {
             directories,
         };
         if !self.bound_progress_namespace_unchanged(&namespace) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar namespace changed while binding durability handles",
-                ),
-                sidecar_dir.to_path_buf(),
+            return Err(io_error_kind_at(
+                &sidecar_dir,
+                ErrorKind::InvalidData,
+                "progress sidecar namespace changed while binding durability handles",
             ));
         }
         Ok(namespace)
@@ -7593,24 +7334,20 @@ impl Kura {
         let (data_metadata, index_metadata) = match (data_metadata, index_metadata) {
             (None, None) => {
                 if !self.bound_progress_namespace_unchanged(&namespace) {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "progress sidecar namespace changed while attesting absence",
-                        ),
-                        sidecar_dir.to_path_buf(),
+                    return Err(io_error_kind_at(
+                        &sidecar_dir,
+                        ErrorKind::InvalidData,
+                        "progress sidecar namespace changed while attesting absence",
                     ));
                 }
                 return Ok(BoundProgressPair::Absent(namespace));
             }
             (Some(data), Some(index)) => (data, index),
             _ => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "progress sidecar data and index are only partially present",
-                    ),
-                    sidecar_dir.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &sidecar_dir,
+                    ErrorKind::InvalidData,
+                    "progress sidecar data and index are only partially present",
                 ));
             }
         };
@@ -7625,12 +7362,10 @@ impl Kura {
             index_metadata,
         };
         if !self.bound_progress_sidecar_unchanged(&bound) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar identity changed while binding its durability handles",
-                ),
-                data_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &data_path,
+                ErrorKind::InvalidData,
+                "progress sidecar identity changed while binding its durability handles",
             ));
         }
         Ok(BoundProgressPair::Present(bound))
@@ -7643,9 +7378,10 @@ impl Kura {
     ) -> Result<BoundProgressSidecar> {
         match self.open_bound_progress_pair(data_path, index_path)? {
             BoundProgressPair::Present(bound) => Ok(bound),
-            BoundProgressPair::Absent(namespace) => Err(Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "progress sidecar pair is absent"),
-                namespace.data_path,
+            BoundProgressPair::Absent(namespace) => Err(io_error_kind_at(
+                &namespace.data_path,
+                ErrorKind::NotFound,
+                "progress sidecar pair is absent",
             )),
         }
     }
@@ -7808,49 +7544,43 @@ impl Kura {
         limit: usize,
     ) -> Result<BTreeSet<u64>> {
         if !self.bound_progress_sidecar_unchanged(bound) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar identity changed before index enumeration",
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                "progress sidecar identity changed before index enumeration",
             ));
         }
         let index_len = bound
             .index
             .metadata()
-            .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?
+            .map_err(io_error_at(&bound.namespace.index_path))?
             .len();
         let layout =
             SidecarIndexLayout::read_from(&mut bound.index, index_len).map_err(|reason| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{kind} index is malformed: {reason}"),
-                    ),
-                    bound.namespace.index_path.clone(),
+                io_error_kind_at(
+                    &bound.namespace.index_path,
+                    ErrorKind::InvalidData,
+                    format!("{kind} index is malformed: {reason}"),
                 )
             })?;
         if layout.aligned_len != index_len
             || usize::try_from(layout.entry_count).unwrap_or(usize::MAX) > limit
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{kind} index is misaligned or exceeds its bounded entry count"),
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                format!("{kind} index is misaligned or exceeds its bounded entry count"),
             ));
         }
         let data_len = bound
             .data
             .metadata()
-            .map_err(|error| Error::IO(error, bound.namespace.data_path.clone()))?
+            .map_err(io_error_at(&bound.namespace.data_path))?
             .len();
         bound
             .index
             .seek(SeekFrom::Start(layout.entries_offset))
-            .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?;
+            .map_err(io_error_at(&bound.namespace.index_path))?;
         let mut heights = BTreeSet::new();
         let mut indexed_end = 0_u64;
         let mut encoded = [0_u8; PIPELINE_INDEX_ENTRY_SIZE];
@@ -7858,7 +7588,7 @@ impl Kura {
             bound
                 .index
                 .read_exact(&mut encoded)
-                .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?;
+                .map_err(io_error_at(&bound.namespace.index_path))?;
             let entry = SidecarIndexEntry::from_bytes(encoded);
             if entry.len == 0 {
                 continue;
@@ -7869,12 +7599,10 @@ impl Kura {
                     .checked_add(entry.len)
                     .is_none_or(|end| end > data_len)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{kind} index contains an invalid payload range"),
-                    ),
-                    bound.namespace.index_path.clone(),
+                return Err(io_error_kind_at(
+                    &bound.namespace.index_path,
+                    ErrorKind::InvalidData,
+                    format!("{kind} index contains an invalid payload range"),
                 ));
             }
             indexed_end = indexed_end.max(
@@ -7884,32 +7612,26 @@ impl Kura {
                     .expect("validated sidecar range cannot overflow"),
             );
             let height = layout.base_height.checked_add(offset).ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{kind} index height overflows"),
-                    ),
-                    bound.namespace.index_path.clone(),
+                io_error_kind_at(
+                    &bound.namespace.index_path,
+                    ErrorKind::InvalidData,
+                    format!("{kind} index height overflows"),
                 )
             })?;
             heights.insert(height);
         }
         if data_len != indexed_end {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{kind} data has an unindexed suffix and requires writer recovery"),
-                ),
-                bound.namespace.data_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.data_path,
+                ErrorKind::InvalidData,
+                format!("{kind} data has an unindexed suffix and requires writer recovery"),
             ));
         }
         if !self.bound_progress_sidecar_unchanged(bound) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar identity changed during index enumeration",
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                "progress sidecar identity changed during index enumeration",
             ));
         }
         Ok(heights)
@@ -7921,45 +7643,37 @@ impl Kura {
         kind: &str,
     ) -> Result<Option<core::ops::RangeInclusive<u64>>> {
         if !self.bound_progress_sidecar_unchanged(bound) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar identity changed before range enumeration",
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                "progress sidecar identity changed before range enumeration",
             ));
         }
         let index_len = bound
             .index
             .metadata()
-            .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?
+            .map_err(io_error_at(&bound.namespace.index_path))?
             .len();
         let layout =
             SidecarIndexLayout::read_from(&mut bound.index, index_len).map_err(|reason| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{kind} index is malformed: {reason}"),
-                    ),
-                    bound.namespace.index_path.clone(),
+                io_error_kind_at(
+                    &bound.namespace.index_path,
+                    ErrorKind::InvalidData,
+                    format!("{kind} index is malformed: {reason}"),
                 )
             })?;
         if layout.aligned_len != index_len {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{kind} index has trailing or partial bytes"),
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                format!("{kind} index has trailing or partial bytes"),
             ));
         }
         if !self.bound_progress_sidecar_unchanged(bound) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "progress sidecar identity changed during range enumeration",
-                ),
-                bound.namespace.index_path.clone(),
+            return Err(io_error_kind_at(
+                &bound.namespace.index_path,
+                ErrorKind::InvalidData,
+                "progress sidecar identity changed during range enumeration",
             ));
         }
         Ok(layout.height_range())
@@ -7994,34 +7708,28 @@ impl Kura {
             return Ok(None);
         };
         let Some((_, directory_before)) = directory_before else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar exists without a stable direct directory",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar exists without a stable direct directory",
             ));
         };
         if metadata.file.len() > u64::try_from(byte_limit)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar exceeds its hard byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar exceeds its hard byte limit",
             ));
         }
-        let mut file =
-            std::fs::File::open(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|err| Error::IO(err, path.to_path_buf()))?;
+        let mut file = fs::File::open(path).map_err(io_error_at(path))?;
+        let opened_metadata = file.metadata().map_err(io_error_at(path))?;
         if !opened_metadata.is_file()
             || !Self::sidecar_file_metadata_unchanged(&metadata.file, &opened_metadata)
         {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::InvalidData, "sidecar file changed while opening"),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar file changed while opening",
             ));
         }
         let mut bytes = Vec::new();
@@ -8029,10 +7737,8 @@ impl Kura {
         Read::by_ref(&mut file)
             .take(u64::try_from(byte_limit.saturating_add(1))?)
             .read_to_end(&mut bytes)
-            .map_err(|err| Error::IO(err, path.to_path_buf()))?;
-        let opened_after = file
-            .metadata()
-            .map_err(|err| Error::IO(err, path.to_path_buf()))?;
+            .map_err(io_error_at(path))?;
+        let opened_after = file.metadata().map_err(io_error_at(path))?;
         let path_after = Self::regular_sidecar_metadata_for(store_root, path, expected_directory)?;
         if bytes.len() > byte_limit
             || u64::try_from(bytes.len())? != metadata.file.len()
@@ -8042,12 +7748,10 @@ impl Kura {
                     && Self::sidecar_metadata_same_object(&directory_before, &after.directory)
             })
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "sidecar changed or exceeded its hard byte limit while reading",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "sidecar changed or exceeded its hard byte limit while reading",
             ));
         }
         Ok(Some(StableSidecarRead {
@@ -8140,13 +7844,12 @@ impl Kura {
         canonical_path: &Path,
         bytes: &[u8],
     ) -> Result<MergeLedgerCarrierRecord> {
-        let record =
-            norito::decode_canonical::<MergeLedgerCarrierRecord>(bytes).map_err(|err| {
-                Error::MergeCarrierConflict(format!(
-                    "carrier record {} is not exact framed Norito: {err}",
-                    source_path.display()
-                ))
-            })?;
+        let record = decode_canonical::<MergeLedgerCarrierRecord>(bytes).map_err(|err| {
+            Error::MergeCarrierConflict(format!(
+                "carrier record {} is not exact framed Norito: {err}",
+                source_path.display()
+            ))
+        })?;
         if record.version != 1
             || record.block_height == 0
             || self.merge_carrier_path(record.block_height) != canonical_path
@@ -8169,10 +7872,9 @@ impl Kura {
         let durable_count = u64::try_from(self.exact_durable_blocks_count()?)?;
         let mut changed = false;
         for entry in read_dir {
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(Error::MergeCarrierConflict(format!(
                     "carrier directory entry {} is not a regular no-follow file",
@@ -8222,7 +7924,7 @@ impl Kura {
                         path.display()
                     )));
                 }
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 changed = true;
                 continue;
             }
@@ -8233,13 +7935,13 @@ impl Kura {
             ) {
                 Some(block_hash) if block_hash == record.block_hash => {
                     std::fs::rename(&path, &canonical_path)
-                        .map_err(|err| Error::IO(err, canonical_path.clone()))?;
+                        .map_err(io_error_at(&canonical_path))?;
                     changed = true;
                 }
                 None if block_height > durable_count => {
                     // The process stopped before publishing the matching block.
                     // The log suffix is reconciled separately below.
-                    std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                    std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                     changed = true;
                 }
                 Some(block_hash) => {
@@ -8275,10 +7977,9 @@ impl Kura {
         let max_records = self.exact_durable_blocks_count()?.saturating_add(1);
         let mut paths = Vec::new();
         for entry in read_dir {
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(Error::MergeCarrierConflict(format!(
                     "carrier directory entry {} is not a regular no-follow file",
@@ -8423,11 +8124,9 @@ impl Kura {
                 .create_new(true)
                 .write(true)
                 .open(&temp_path)
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
-            temp.write_all(&bytes)
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
-            temp.sync_all()
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
+                .map_err(io_error_at(&temp_path))?;
+            temp.write_all(&bytes).map_err(io_error_at(&temp_path))?;
+            temp.sync_all().map_err(io_error_at(&temp_path))?;
             Ok::<(), Error>(())
         })();
         if let Err(stage_err) = stage_result {
@@ -8680,8 +8379,7 @@ impl Kura {
         header: &BlockHeader,
         finality: &V2FinalityArtifact,
     ) -> Result<()> {
-        let expected =
-            iroha_data_model::block::consensus_v2::MergeCarrierCommitmentV1::new(record.entry_hash);
+        let expected = MergeCarrierCommitmentV1::new(record.entry_hash);
         if finality.height != record.block_height
             || finality.block_hash != record.block_hash
             || header.hash() != record.block_hash
@@ -9574,10 +9272,7 @@ impl Kura {
     }
 
     fn invalid_pending_merge_entry_error(path: PathBuf, message: impl Into<String>) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidData, message.into()),
-            path,
-        )
+        io_error_kind_at(&path, ErrorKind::InvalidData, message.into())
     }
 
     fn validate_pending_merge_hash_text(path: &Path, hash_text: &str) -> Result<()> {
@@ -9611,9 +9306,8 @@ impl Kura {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 std::fs::create_dir(&directory)
                     .map_err(|error| Error::MkDir(error, directory.clone()))?;
-                sync_dir(&self.store_root)
-                    .map_err(|error| Error::IO(error, self.store_root.clone()))?;
-                sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+                sync_dir(&self.store_root).map_err(io_error_at(&self.store_root))?;
+                sync_dir(&directory).map_err(io_error_at(&directory))?;
                 self.canonical_sidecar_directory(&directory)?
                     .ok_or_else(|| {
                         Self::invalid_pending_merge_entry_error(
@@ -9663,10 +9357,10 @@ impl Kura {
             );
             let opened_directory = directory_options
                 .open(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+                .map_err(io_error_at(&directory))?;
             let opened_directory_metadata = opened_directory
                 .metadata()
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+                .map_err(io_error_at(&directory))?;
             if !opened_directory_metadata.is_dir()
                 || !Self::sidecar_metadata_same_object(
                     &directory_before,
@@ -9690,7 +9384,7 @@ impl Kura {
                     rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
                 )
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?,
+                .map_err(io_error_at(&path))?,
             )
         };
 
@@ -9705,16 +9399,11 @@ impl Kura {
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            options
-                .open(path)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?
+            options.open(path).map_err(io_error_at(&path))?
         };
 
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let path_metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
+        let path_metadata = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         let (_, directory_after) =
             self.canonical_sidecar_directory(&directory)?
                 .ok_or_else(|| {
@@ -9752,10 +9441,7 @@ impl Kura {
         path: PathBuf,
         message: impl Into<String>,
     ) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidData, message.into()),
-            path,
-        )
+        io_error_kind_at(&path, ErrorKind::InvalidData, message.into())
     }
 
     fn validate_pending_queue_plan_admission_hash_text(path: &Path, hash_text: &str) -> Result<()> {
@@ -9790,7 +9476,7 @@ impl Kura {
                     "pending QueuePlan admission certificate count exceeds the hard limit",
                 ));
             }
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
                 return Err(Self::invalid_pending_queue_plan_admission_error(
@@ -9805,8 +9491,7 @@ impl Kura {
                 ));
             };
             Self::validate_pending_queue_plan_admission_hash_text(&path, hash_text)?;
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
@@ -9859,9 +9544,8 @@ impl Kura {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 std::fs::create_dir(&directory)
                     .map_err(|error| Error::MkDir(error, directory.clone()))?;
-                sync_dir(&self.store_root)
-                    .map_err(|error| Error::IO(error, self.store_root.clone()))?;
-                sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+                sync_dir(&self.store_root).map_err(io_error_at(&self.store_root))?;
+                sync_dir(&directory).map_err(io_error_at(&directory))?;
                 self.canonical_sidecar_directory(&directory)?
                     .ok_or_else(|| {
                         Self::invalid_pending_queue_plan_admission_error(
@@ -9914,10 +9598,10 @@ impl Kura {
             );
             let opened_directory = directory_options
                 .open(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+                .map_err(io_error_at(&directory))?;
             let opened_directory_metadata = opened_directory
                 .metadata()
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+                .map_err(io_error_at(&directory))?;
             if !opened_directory_metadata.is_dir()
                 || !Self::sidecar_metadata_same_object(
                     &directory_before,
@@ -9941,7 +9625,7 @@ impl Kura {
                     rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
                 )
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?,
+                .map_err(io_error_at(&path))?,
             )
         };
 
@@ -9956,16 +9640,11 @@ impl Kura {
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            options
-                .open(path)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?
+            options.open(path).map_err(io_error_at(&path))?
         };
 
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let path_metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
+        let path_metadata = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         let (_, directory_after) = self.canonical_sidecar_directory(&directory)?.ok_or_else(
             || {
                 Self::invalid_pending_queue_plan_admission_error(
@@ -10089,8 +9768,7 @@ impl Kura {
                         "pending control recovery directory does not exist".to_owned(),
                     )
                 })?;
-        let read_dir = std::fs::read_dir(directory)
-            .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+        let read_dir = std::fs::read_dir(directory).map_err(io_error_at(&directory))?;
         let mut records: Vec<RecoveryRecord> = Vec::new();
         let mut stable_count = 0usize;
         let mut temporary_count = 0usize;
@@ -10103,7 +9781,7 @@ impl Kura {
                     "pending control recovery entry count exceeds its hard limit".to_owned(),
                 ));
             }
-            let entry = entry.map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
             let file_name = entry
                 .file_name()
@@ -10148,8 +9826,7 @@ impl Kura {
             } else {
                 Self::validate_pending_merge_hash_text(&path, hash_text)?;
             }
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || (!Self::sidecar_has_link_count(&metadata, 1)
@@ -10325,7 +10002,7 @@ impl Kura {
                     "pending certified merge entry count exceeds the hard limit",
                 ));
             }
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
                 return Err(Self::invalid_pending_merge_entry_error(
@@ -10340,8 +10017,7 @@ impl Kura {
                 ));
             };
             Self::validate_pending_merge_hash_text(&path, hash_text)?;
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
@@ -10442,10 +10118,9 @@ impl Kura {
                     "pending merge directory entry count exceeds the crash-recovery limit",
                 ));
             }
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || (!Self::sidecar_has_link_count(&metadata, 1)
@@ -10542,8 +10217,8 @@ impl Kura {
             continue;
         }
         for (temp_path, hash_text) in temp_paths {
-            let temp_metadata = std::fs::symlink_metadata(&temp_path)
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
+            let temp_metadata =
+                std::fs::symlink_metadata(&temp_path).map_err(io_error_at(&temp_path))?;
             let target_path = directory.join(format!("{hash_text}.norito"));
             let target_metadata = match std::fs::symlink_metadata(&target_path) {
                 Ok(metadata) => Some(metadata),
@@ -10573,9 +10248,8 @@ impl Kura {
                     // temporary first so the ordinary single-link reader can
                     // authenticate the stable path without weakening its
                     // invariant.
-                    std::fs::remove_file(&temp_path)
-                        .map_err(|err| Error::IO(err, temp_path.clone()))?;
-                    sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                    std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+                    sync_dir(&directory).map_err(io_error_at(&directory))?;
                     let _ = self
                         .read_pending_merge_entry_path(&target_path, None)?
                         .ok_or_else(|| {
@@ -10634,9 +10308,8 @@ impl Kura {
                         "pending merge temporary conflicts with its published target",
                     ));
                 }
-                std::fs::remove_file(&temp_path)
-                    .map_err(|err| Error::IO(err, temp_path.clone()))?;
-                sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+                sync_dir(&directory).map_err(io_error_at(&directory))?;
                 continue;
             }
             if target_metadata.is_some() {
@@ -10659,12 +10332,11 @@ impl Kura {
             }
             std::fs::File::open(&temp_path)
                 .and_then(|file| file.sync_all())
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
-            std::fs::hard_link(&temp_path, &target_path)
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
-            let target_metadata = std::fs::symlink_metadata(&target_path)
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
+                .map_err(io_error_at(&temp_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
+            std::fs::hard_link(&temp_path, &target_path).map_err(io_error_at(&target_path))?;
+            let target_metadata =
+                std::fs::symlink_metadata(&target_path).map_err(io_error_at(&target_path))?;
             if !Self::sidecar_metadata_same_object(&temp_metadata, &target_metadata)
                 || !Self::sidecar_has_link_count(&target_metadata, 2)
             {
@@ -10675,10 +10347,10 @@ impl Kura {
             }
             std::fs::File::open(&target_path)
                 .and_then(|file| file.sync_all())
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
-            std::fs::remove_file(&temp_path).map_err(|err| Error::IO(err, temp_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                .map_err(io_error_at(&target_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
+            std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
         }
         let (_, path_bytes_after) = self.pending_merge_entry_paths_unlocked()?;
         self.update_disk_usage_delta(path_bytes_before, u64::try_from(path_bytes_after)?);
@@ -10723,10 +10395,9 @@ impl Kura {
                     "pending QueuePlan admission directory entry count exceeds the crash-recovery limit",
                 ));
             }
-            let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || (!Self::sidecar_has_link_count(&metadata, 1)
@@ -10830,8 +10501,8 @@ impl Kura {
         }
         for (temp_path, hash_text) in temp_paths {
             let target_path = directory.join(format!("{hash_text}.norito"));
-            let temp_metadata = std::fs::symlink_metadata(&temp_path)
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
+            let temp_metadata =
+                std::fs::symlink_metadata(&temp_path).map_err(io_error_at(&temp_path))?;
             let target_metadata = match std::fs::symlink_metadata(&target_path) {
                 Ok(metadata) => Some(metadata),
                 Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -10856,9 +10527,8 @@ impl Kura {
                             "pending QueuePlan admission recovery pair has an unexpected hard-link count",
                         ));
                     }
-                    std::fs::remove_file(&temp_path)
-                        .map_err(|err| Error::IO(err, temp_path.clone()))?;
-                    sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                    std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+                    sync_dir(&directory).map_err(io_error_at(&directory))?;
                     let expected_hash = self
                         .read_pending_queue_plan_admission_path(&target_path, None)?
                         .ok_or_else(|| {
@@ -10915,9 +10585,8 @@ impl Kura {
                         "pending QueuePlan admission temporary conflicts with its published target",
                     ));
                 }
-                std::fs::remove_file(&temp_path)
-                    .map_err(|err| Error::IO(err, temp_path.clone()))?;
-                sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+                sync_dir(&directory).map_err(io_error_at(&directory))?;
                 continue;
             }
 
@@ -10952,12 +10621,11 @@ impl Kura {
             )?;
             std::fs::File::open(&temp_path)
                 .and_then(|file| file.sync_all())
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
-            std::fs::hard_link(&temp_path, &target_path)
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
-            let target_metadata = std::fs::symlink_metadata(&target_path)
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
+                .map_err(io_error_at(&temp_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
+            std::fs::hard_link(&temp_path, &target_path).map_err(io_error_at(&target_path))?;
+            let target_metadata =
+                std::fs::symlink_metadata(&target_path).map_err(io_error_at(&target_path))?;
             if !Self::sidecar_metadata_same_object(&temp_metadata, &target_metadata)
                 || !Self::sidecar_has_link_count(&target_metadata, 2)
             {
@@ -10968,10 +10636,10 @@ impl Kura {
             }
             std::fs::File::open(&target_path)
                 .and_then(|file| file.sync_all())
-                .map_err(|err| Error::IO(err, target_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
-            std::fs::remove_file(&temp_path).map_err(|err| Error::IO(err, temp_path.clone()))?;
-            sync_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+                .map_err(io_error_at(&target_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
+            std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+            sync_dir(&directory).map_err(io_error_at(&directory))?;
             let _ = self
                 .read_pending_queue_plan_admission_path(&target_path, Some(expected_hash))?
                 .ok_or_else(|| {
@@ -11181,17 +10849,12 @@ impl Kura {
         }
 
         let mut temp = self.create_exclusive_pending_merge_temp(&temp_path)?;
-        temp.write_all(&bytes)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        temp.flush()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        temp.sync_all()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        let opened_after_write = temp
-            .metadata()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        let path_after_write = std::fs::symlink_metadata(&temp_path)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+        temp.write_all(&bytes).map_err(io_error_at(&temp_path))?;
+        temp.flush().map_err(io_error_at(&temp_path))?;
+        temp.sync_all().map_err(io_error_at(&temp_path))?;
+        let opened_after_write = temp.metadata().map_err(io_error_at(&temp_path))?;
+        let path_after_write =
+            std::fs::symlink_metadata(&temp_path).map_err(io_error_at(&temp_path))?;
         if !opened_after_write.is_file()
             || path_after_write.file_type().is_symlink()
             || !path_after_write.file_type().is_file()
@@ -11205,7 +10868,7 @@ impl Kura {
                 "pending merge temporary changed while writing",
             ));
         }
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
         if let Err(error) = std::fs::hard_link(&temp_path, &path) {
             let remove_result = std::fs::remove_file(&temp_path);
             let sync_result = sync_dir(&directory);
@@ -11217,8 +10880,7 @@ impl Kura {
             }
             return Err(Error::IO(error, path));
         }
-        let target_metadata =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        let target_metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         if target_metadata.file_type().is_symlink()
             || !target_metadata.file_type().is_file()
             || !Self::sidecar_metadata_same_object(&opened_after_write, &target_metadata)
@@ -11229,10 +10891,8 @@ impl Kura {
                 "published pending merge target does not bind its durable temporary",
             ));
         }
-        let target = std::fs::File::open(&path).map_err(|error| Error::IO(error, path.clone()))?;
-        let opened_target = target
-            .metadata()
-            .map_err(|error| Error::IO(error, path.clone()))?;
+        let target = std::fs::File::open(&path).map_err(io_error_at(&path))?;
+        let opened_target = target.metadata().map_err(io_error_at(&path))?;
         if !Self::sidecar_metadata_same_object(&target_metadata, &opened_target)
             || !Self::sidecar_has_link_count(&opened_target, 2)
         {
@@ -11241,12 +10901,10 @@ impl Kura {
                 "published pending merge target changed while opening",
             ));
         }
-        target
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
-        std::fs::remove_file(&temp_path).map_err(|error| Error::IO(error, temp_path.clone()))?;
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        target.sync_all().map_err(io_error_at(&path))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
+        std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
         let persisted = self
             .read_pending_merge_entry_path(&path, Some(hash))?
             .ok_or_else(|| {
@@ -11338,16 +10996,12 @@ impl Kura {
 
         let mut temp = self.create_exclusive_pending_queue_plan_admission_temp(&temp_path)?;
         temp.write_all(canonical_certificate_bytes)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        temp.flush()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        temp.sync_all()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        let opened_after_write = temp
-            .metadata()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
-        let path_after_write = std::fs::symlink_metadata(&temp_path)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+            .map_err(io_error_at(&temp_path))?;
+        temp.flush().map_err(io_error_at(&temp_path))?;
+        temp.sync_all().map_err(io_error_at(&temp_path))?;
+        let opened_after_write = temp.metadata().map_err(io_error_at(&temp_path))?;
+        let path_after_write =
+            std::fs::symlink_metadata(&temp_path).map_err(io_error_at(&temp_path))?;
         if !opened_after_write.is_file()
             || path_after_write.file_type().is_symlink()
             || !path_after_write.file_type().is_file()
@@ -11361,7 +11015,7 @@ impl Kura {
                 "pending QueuePlan admission temporary changed while writing",
             ));
         }
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
         if let Err(error) = std::fs::hard_link(&temp_path, &path) {
             let remove_result = std::fs::remove_file(&temp_path);
             let sync_result = sync_dir(&directory);
@@ -11373,8 +11027,7 @@ impl Kura {
             }
             return Err(Error::IO(error, path));
         }
-        let target_metadata =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        let target_metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         if target_metadata.file_type().is_symlink()
             || !target_metadata.file_type().is_file()
             || !Self::sidecar_metadata_same_object(&opened_after_write, &target_metadata)
@@ -11385,10 +11038,8 @@ impl Kura {
                 "published QueuePlan admission target does not bind its durable temporary",
             ));
         }
-        let target = std::fs::File::open(&path).map_err(|error| Error::IO(error, path.clone()))?;
-        let opened_target = target
-            .metadata()
-            .map_err(|error| Error::IO(error, path.clone()))?;
+        let target = std::fs::File::open(&path).map_err(io_error_at(&path))?;
+        let opened_target = target.metadata().map_err(io_error_at(&path))?;
         if !Self::sidecar_metadata_same_object(&target_metadata, &opened_target)
             || !Self::sidecar_has_link_count(&opened_target, 2)
         {
@@ -11397,12 +11048,10 @@ impl Kura {
                 "published QueuePlan admission target changed while opening",
             ));
         }
-        target
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
-        std::fs::remove_file(&temp_path).map_err(|error| Error::IO(error, temp_path.clone()))?;
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        target.sync_all().map_err(io_error_at(&path))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
+        std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
         let (_, persisted) = self
             .read_pending_queue_plan_admission_path(&path, Some(hash))?
             .ok_or_else(|| {
@@ -11895,9 +11544,9 @@ impl Kura {
             .fail_next_pending_merge_cleanup
             .swap(false, Ordering::Relaxed)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected committed-pending cleanup failure"),
-                self.pending_merge_entry_path(hash),
+            return Err(io_other_at(
+                &(self.pending_merge_entry_path(hash)),
+                "injected committed-pending cleanup failure",
             ));
         }
         let path = self.pending_merge_entry_path(hash);
@@ -13052,26 +12701,7 @@ impl Kura {
         &self,
         hash: HashOf<TransactionEntrypoint>,
     ) -> Option<BTreeSet<NonZeroUsize>> {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let heights = index.complete.then(|| {
-            index
-                .heights_by_entrypoint
-                .get(&hash)
-                .cloned()
-                .unwrap_or_default()
-        });
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        heights
+        self.transaction_heights(TransactionHeightLookup::Entrypoint(hash))
     }
 
     /// Resolve block heights containing the given committed transaction hash.
@@ -13082,26 +12712,7 @@ impl Kura {
         &self,
         hash: HashOf<SignedTransaction>,
     ) -> Option<BTreeSet<NonZeroUsize>> {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let heights = index.complete.then(|| {
-            index
-                .heights_by_transaction
-                .get(&hash)
-                .cloned()
-                .unwrap_or_default()
-        });
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        heights
+        self.transaction_heights(TransactionHeightLookup::Transaction(hash))
     }
 
     /// Resolve the earliest block height containing an issuer-bound offline operation.
@@ -13147,26 +12758,7 @@ impl Kura {
         &self,
         authority: &AccountId,
     ) -> Option<BTreeSet<NonZeroUsize>> {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let heights = index.complete.then(|| {
-            index
-                .heights_by_authority
-                .get(authority)
-                .cloned()
-                .unwrap_or_default()
-        });
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        heights
+        self.transaction_heights(TransactionHeightLookup::Authority(authority))
     }
 
     /// Resolve block heights containing committed transactions with the given timestamp.
@@ -13176,26 +12768,7 @@ impl Kura {
         &self,
         timestamp_ms: u64,
     ) -> Option<BTreeSet<NonZeroUsize>> {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let heights = index.complete.then(|| {
-            index
-                .heights_by_timestamp_ms
-                .get(&timestamp_ms)
-                .cloned()
-                .unwrap_or_default()
-        });
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        heights
+        self.transaction_heights(TransactionHeightLookup::Timestamp(timestamp_ms))
     }
 
     /// Resolve block heights containing committed transactions in the timestamp range.
@@ -13243,26 +12816,7 @@ impl Kura {
         &self,
         is_ok: bool,
     ) -> Option<BTreeSet<NonZeroUsize>> {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let heights = index.complete.then(|| {
-            index
-                .heights_by_result_status
-                .get(&is_ok)
-                .cloned()
-                .unwrap_or_default()
-        });
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        heights
+        self.transaction_heights(TransactionHeightLookup::ResultStatus(is_ok))
     }
 
     /// Return the exact durable height and bounded encoded payload length for a
@@ -13349,21 +12903,17 @@ impl Kura {
         let (finality_wire_len, finality_wire_hash) = self
             .verified_v2_finality_wire_hash_for_eviction(&blocks_dir, height, hash)?
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "evicted canonical block has no signed complete-wire finality",
-                    ),
-                    self.v2_finality_artifact_path(height),
+                io_error_kind_at(
+                    &(self.v2_finality_artifact_path(height)),
+                    ErrorKind::InvalidData,
+                    "evicted canonical block has no signed complete-wire finality",
                 )
             })?;
         if expected_len != finality_wire_len || Hash::new(&frame) != finality_wire_hash {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "rehydrated block wire differs from the signed complete-wire finality",
-                ),
-                self.v2_finality_artifact_path(height),
+            return Err(io_error_kind_at(
+                &(self.v2_finality_artifact_path(height)),
+                ErrorKind::InvalidData,
+                "rehydrated block wire differs from the signed complete-wire finality",
             ));
         }
         let store = self.block_store.lock();
@@ -14037,12 +13587,10 @@ impl Kura {
             let path = blocks_dir.join(name);
             self.regular_sidecar_metadata(&path, blocks_dir)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "canonical block-store file is missing",
-                        ),
-                        path,
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::NotFound,
+                        "canonical block-store file is missing",
                     )
                 })
         };
@@ -14082,12 +13630,10 @@ impl Kura {
                 .insert(lane_artifacts.clone(), historical_recoveries.clone())
                 .is_some()
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "active lanes alias one startup replay sidecar directory",
-                    ),
-                    lane_artifacts,
+                return Err(io_error_kind_at(
+                    &lane_artifacts,
+                    ErrorKind::InvalidData,
+                    "active lanes alias one startup replay sidecar directory",
                 ));
             }
         }
@@ -14111,35 +13657,29 @@ impl Kura {
                 .insert(lane_artifacts.clone(), lane_inventory)
                 .is_some()
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "duplicate lane-artifact startup replay inventory",
-                    ),
-                    lane_artifacts,
+                return Err(io_error_kind_at(
+                    &lane_artifacts,
+                    ErrorKind::InvalidData,
+                    "duplicate lane-artifact startup replay inventory",
                 ));
             }
 
             let remaining_records = HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS
                 .checked_sub(historical_records)
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "historical autonomous recovery record count overflowed",
-                        ),
-                        historical_recoveries.clone(),
+                    io_error_kind_at(
+                        &historical_recoveries,
+                        ErrorKind::InvalidData,
+                        "historical autonomous recovery record count overflowed",
                     )
                 })?;
             let remaining_bytes = historical_byte_limit
                 .checked_sub(historical_bytes)
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "historical autonomous recovery byte count overflowed",
-                        ),
-                        historical_recoveries.clone(),
+                    io_error_kind_at(
+                        &historical_recoveries,
+                        ErrorKind::InvalidData,
+                        "historical autonomous recovery byte count overflowed",
                     )
                 })?;
             let (historical_inventory, record_count, encoded_bytes) = self
@@ -14151,33 +13691,27 @@ impl Kura {
             historical_records = historical_records
                 .checked_add(record_count)
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "historical autonomous recovery record count overflowed",
-                        ),
-                        historical_recoveries.clone(),
+                    io_error_kind_at(
+                        &historical_recoveries,
+                        ErrorKind::InvalidData,
+                        "historical autonomous recovery record count overflowed",
                     )
                 })?;
             historical_bytes = historical_bytes.checked_add(encoded_bytes).ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "historical autonomous recovery byte count overflowed",
-                    ),
-                    historical_recoveries.clone(),
+                io_error_kind_at(
+                    &historical_recoveries,
+                    ErrorKind::InvalidData,
+                    "historical autonomous recovery byte count overflowed",
                 )
             })?;
             if inventories
                 .insert(historical_recoveries.clone(), historical_inventory)
                 .is_some()
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "duplicate historical recovery startup replay inventory",
-                    ),
-                    historical_recoveries,
+                return Err(io_error_kind_at(
+                    &historical_recoveries,
+                    ErrorKind::InvalidData,
+                    "duplicate historical recovery startup replay inventory",
                 ));
             }
         }
@@ -14196,12 +13730,10 @@ impl Kura {
             .collect::<Result<BTreeMap<_, _>>>()?;
         for (directory, inventory) in self.capture_v2_startup_replay_lane_auxiliary_sidecars()? {
             if inventories.insert(directory.clone(), inventory).is_some() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "startup replay auxiliary directories alias each other",
-                    ),
-                    directory,
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "startup replay auxiliary directories alias each other",
                 ));
             }
         }
@@ -14222,12 +13754,10 @@ impl Kura {
         let mut cursor = snapshot.bytes.as_slice();
         let value = WsvCheckpoint::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
         if value.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "WSV checkpoint is not canonically encoded",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "WSV checkpoint is not canonically encoded",
             ));
         }
         Ok(Some(V2StartupReplaySidecar {
@@ -14250,12 +13780,10 @@ impl Kura {
         let mut cursor = snapshot.bytes.as_slice();
         let value = CommitManifest::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
         if value.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "commit manifest is not canonically encoded",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "commit manifest is not canonically encoded",
             ));
         }
         Ok(Some(V2StartupReplaySidecar {
@@ -14408,12 +13936,10 @@ impl Kura {
             &projections,
             &auxiliary,
         ) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "startup replay sidecars changed during projection capture",
-                ),
-                blocks_dir.to_path_buf(),
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "startup replay sidecars changed during projection capture",
             ));
         }
         Ok((projections, auxiliary))
@@ -14444,11 +13970,9 @@ impl Kura {
         let lane_auxiliary_directories = lane_auxiliary.keys().cloned().collect::<BTreeSet<_>>();
         let mut installed = self.v2_startup_finality_verification_inventory.lock();
         let Some(inventory) = installed.as_mut().and_then(Arc::get_mut) else {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "startup replay inventory cannot be refreshed while it is shared",
-                ),
-                blocks_dir,
+            return Err(io_other_at(
+                &blocks_dir,
+                "startup replay inventory cannot be refreshed while it is shared",
             ));
         };
         if !self.v2_startup_replay_sidecar_projections_match_inventory(
@@ -14456,12 +13980,10 @@ impl Kura {
             &inventory.replay_sidecars,
             &inventory.auxiliary_sidecars,
         ) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "checkpoint or manifest changed after startup replay projection capture",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "checkpoint or manifest changed after startup replay projection capture",
             ));
         }
         if inventory
@@ -14469,24 +13991,20 @@ impl Kura {
             .iter()
             .any(|directory| !inventory.auxiliary_sidecars.contains_key(directory))
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "tracked startup replay lane identity is absent from the auxiliary inventory",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "tracked startup replay lane identity is absent from the auxiliary inventory",
             ));
         }
         if lane_auxiliary_directories.iter().any(|directory| {
             inventory.auxiliary_sidecars.contains_key(directory)
                 && !inventory.lane_auxiliary_directories.contains(directory)
         }) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "startup replay lane identity aliases non-lane auxiliary evidence",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "startup replay lane identity aliases non-lane auxiliary evidence",
             ));
         }
 
@@ -14577,12 +14095,10 @@ impl Kura {
                     let (record, read_identity) = self
                         .decode_v2_finality_record_at(&path, &directory)?
                         .ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "v2 finality artifact disappeared during startup validation",
-                                ),
-                                path.clone(),
+                            io_error_kind_at(
+                                &path,
+                                ErrorKind::InvalidData,
+                                "v2 finality artifact disappeared during startup validation",
                             )
                         })?;
                     Self::validate_v2_finality_record_at(&path, height, canonical_hash, &record)?;
@@ -14671,12 +14187,10 @@ impl Kura {
                 &after_retained_directory,
             )
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical block storage changed during startup finality validation",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "canonical block storage changed during startup finality validation",
             ));
         }
         info!(
@@ -14914,12 +14428,10 @@ impl Kura {
                 &current_retained_directory,
             )
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura startup replay storage identity changed after validation",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "Kura startup replay storage identity changed after validation",
             ));
         }
         let current_auxiliary = self.capture_v2_startup_replay_auxiliary_sidecars()?;
@@ -14933,12 +14445,10 @@ impl Kura {
                     })
                 })
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "startup replay checkpoint, manifest, or lane sidecar identity changed",
-                ),
-                blocks_dir,
+            return Err(io_error_kind_at(
+                &blocks_dir,
+                ErrorKind::InvalidData,
+                "startup replay checkpoint, manifest, or lane sidecar identity changed",
             ));
         }
         let finality_directory = Self::v2_finality_artifact_dir_for(&blocks_dir);
@@ -14948,46 +14458,38 @@ impl Kura {
             let current_finality = self
                 .regular_sidecar_metadata(&finality_path, &finality_directory)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "validated v2 finality sidecar disappeared before recovery",
-                        ),
-                        finality_path.clone(),
+                    io_error_kind_at(
+                        &finality_path,
+                        ErrorKind::NotFound,
+                        "validated v2 finality sidecar disappeared before recovery",
                     )
                 })?;
             if !Self::stable_sidecar_metadata_unchanged(&entry.finality.metadata, &current_finality)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "validated v2 finality sidecar changed before recovery",
-                    ),
-                    finality_path,
+                return Err(io_error_kind_at(
+                    &finality_path,
+                    ErrorKind::InvalidData,
+                    "validated v2 finality sidecar changed before recovery",
                 ));
             }
             let retained_path = Self::retained_block_record_path_for(&blocks_dir, height);
             let current_retained = self
                 .regular_sidecar_metadata(&retained_path, &retained_directory)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "validated retained block sidecar disappeared before recovery",
-                        ),
-                        retained_path.clone(),
+                    io_error_kind_at(
+                        &retained_path,
+                        ErrorKind::NotFound,
+                        "validated retained block sidecar disappeared before recovery",
                     )
                 })?;
             if !Self::stable_sidecar_metadata_unchanged(
                 &entry.retained_block.metadata,
                 &current_retained,
             ) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "validated retained block sidecar changed before recovery",
-                    ),
-                    retained_path,
+                return Err(io_error_kind_at(
+                    &retained_path,
+                    ErrorKind::InvalidData,
+                    "validated retained block sidecar changed before recovery",
                 ));
             }
         }
@@ -15102,46 +14604,24 @@ impl Kura {
         read_identity: &StableSidecarRead,
     ) -> Result<VerifiedV2FinalityCacheEntry> {
         let current_metadata =
-            self.regular_sidecar_metadata(path, directory)?
-                .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "v2 finality sidecar disappeared before verification",
-                        ),
-                        path.to_path_buf(),
-                    )
-                })?;
-        if !Self::stable_sidecar_metadata_unchanged(&read_identity.metadata, &current_metadata) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "v2 finality sidecar changed between decoding and verification",
-                ),
-                path.to_path_buf(),
-            ));
-        }
+            self.confirm_v2_finality_read_identity(path, directory, read_identity)?;
 
         let artifact_hash = HashOf::new(artifact);
         self.verify_v2_finality_crypto(artifact)?;
         let after = self
             .regular_sidecar_metadata(path, directory)?
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "v2 finality sidecar disappeared after verification",
-                    ),
-                    path.to_path_buf(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::NotFound,
+                    "v2 finality sidecar disappeared after verification",
                 )
             })?;
         if !Self::stable_sidecar_metadata_unchanged(&current_metadata, &after) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "v2 finality sidecar changed during cryptographic verification",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "v2 finality sidecar changed during cryptographic verification",
             ));
         }
         Ok(VerifiedV2FinalityCacheEntry {
@@ -15162,21 +14642,17 @@ impl Kura {
         let current_metadata =
             self.regular_sidecar_metadata(path, directory)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "v2 finality sidecar disappeared before verification",
-                        ),
-                        path.to_path_buf(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::NotFound,
+                        "v2 finality sidecar disappeared before verification",
                     )
                 })?;
         if !Self::stable_sidecar_metadata_unchanged(&read_identity.metadata, &current_metadata) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "v2 finality sidecar changed between decoding and verification",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "v2 finality sidecar changed between decoding and verification",
             ));
         }
         let artifact_hash = HashOf::new(artifact);
@@ -15218,23 +14694,19 @@ impl Kura {
         let snapshot = self
             .read_regular_sidecar_snapshot(path, directory, MAX_KURA_V2_FINALITY_RECORD_BYTES)?
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "new v2 finality sidecar is missing after durable rename",
-                    ),
-                    path.to_path_buf(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::NotFound,
+                    "new v2 finality sidecar is missing after durable rename",
                 )
             })?;
         let expected_bytes = record.encode();
         let bytes_hash = Hash::new(&expected_bytes);
         if snapshot.bytes != expected_bytes || snapshot.bytes_hash != bytes_hash {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "new v2 finality sidecar bytes changed after durable rename",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "new v2 finality sidecar bytes changed after durable rename",
             ));
         }
         self.remember_verified_v2_finality(
@@ -15494,17 +14966,15 @@ impl Kura {
         if self.canonical_sidecar_directory(&dir)?.is_none() {
             create_dir_all_with_context(&dir)?;
             self.canonical_sidecar_directory(&dir)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "Kura v2 finality directory disappeared after creation",
-                    ),
-                    dir.clone(),
+                io_error_kind_at(
+                    &dir,
+                    ErrorKind::NotFound,
+                    "Kura v2 finality directory disappeared after creation",
                 )
             })?;
         }
         if let Some(parent) = dir.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         if let Some(prepared) = prepared_retained_record.as_ref() {
             self.persist_prepared_retained_block_record(&blocks_dir, canonical_hash, prepared)?;
@@ -15514,9 +14984,9 @@ impl Kura {
             .fail_next_v2_finality_write
             .swap(false, Ordering::Relaxed)
         {
-            return Err(Error::IO(
-                std::io::Error::other("Kura Sumeragi v2 finality injected failure"),
-                PathBuf::from("v2_finality_test_fail"),
+            return Err(io_other_at(
+                &(PathBuf::from("v2_finality_test_fail")),
+                "Kura Sumeragi v2 finality injected failure",
             ));
         }
 
@@ -15561,12 +15031,10 @@ impl Kura {
         let mut cursor = snapshot.bytes.as_slice();
         let record = KuraV2FinalityRecord::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
         if record.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura v2 finality record is not canonically encoded",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "Kura v2 finality record is not canonically encoded",
             ));
         }
         Ok(Some((record, snapshot)))
@@ -15579,21 +15047,17 @@ impl Kura {
         record: &KuraV2FinalityRecord,
     ) -> Result<()> {
         if record.format_version != KURA_V2_FINALITY_RECORD_VERSION {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "unsupported Kura v2 finality record version",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "unsupported Kura v2 finality record version",
             ));
         }
         if record.artifact.height != expected_height {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "v2 finality artifact height does not match its canonical file name",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "v2 finality artifact height does not match its canonical file name",
             ));
         }
         let artifact_len = record.artifact.encode().len();
@@ -16017,12 +15481,10 @@ impl Kura {
         let sidecar = StagedKagemushaTopUpFinalitySidecar::decode_all(&mut cursor)
             .map_err(Error::NoritoFrame)?;
         if sidecar.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "staged top-up sidecar is not the canonical Norito encoding",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "staged top-up sidecar is not the canonical Norito encoding",
             ));
         }
         Ok(Some((sidecar, snapshot)))
@@ -16045,12 +15507,10 @@ impl Kura {
         let sidecar =
             KagemushaTopUpFinalitySidecar::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
         if sidecar.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "final top-up sidecar is not the canonical Norito encoding",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "final top-up sidecar is not the canonical Norito encoding",
             ));
         }
         Ok(Some((sidecar, snapshot)))
@@ -16139,12 +15599,10 @@ impl Kura {
         let sidecar = StagedKagemushaActiveReceiverFinalitySidecarV1::decode_all(&mut cursor)
             .map_err(Error::NoritoFrame)?;
         if sidecar.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "staged active-receiver sidecar is not canonical Norito",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "staged active-receiver sidecar is not canonical Norito",
             ));
         }
         Ok(Some((sidecar, snapshot)))
@@ -16167,12 +15625,10 @@ impl Kura {
         let sidecar = KagemushaActiveReceiverFinalitySidecarV1::decode_all(&mut cursor)
             .map_err(Error::NoritoFrame)?;
         if sidecar.encode() != snapshot.bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "final active-receiver sidecar is not canonical Norito",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "final active-receiver sidecar is not canonical Norito",
             ));
         }
         Ok(Some((sidecar, snapshot)))
@@ -16238,7 +15694,7 @@ impl Kura {
         let directory = self.kagemusha_active_receiver_staging_dir();
         create_dir_all_with_context(&directory)?;
         if let Some(parent) = directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         let path = self.kagemusha_active_receiver_staging_path(height);
         if let Some((existing, identity)) =
@@ -16300,7 +15756,7 @@ impl Kura {
                 "staged active-receiver sidecar changed before cleanup".to_owned(),
             ));
         }
-        std::fs::remove_file(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        std::fs::remove_file(path).map_err(io_error_at(&path))?;
         sync_dir(&directory).map_err(|error| Error::IO(error, directory))?;
         Ok(())
     }
@@ -16380,7 +15836,7 @@ impl Kura {
         let directory = self.kagemusha_active_receiver_sidecar_dir();
         create_dir_all_with_context(&directory)?;
         if let Some(parent) = directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         if !self.write_atomic_synced_noclobber(&final_path, &bytes)? {
             let Some((existing, _)) =
@@ -16490,7 +15946,7 @@ impl Kura {
         let directory = self.kagemusha_topup_finality_staging_dir();
         create_dir_all_with_context(&directory)?;
         if let Some(parent) = directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         let path = self.kagemusha_topup_finality_staging_path(height);
         if let Some((existing, identity)) = self.decode_staged_kagemusha_topup_finality(&path)? {
@@ -16549,7 +16005,7 @@ impl Kura {
                 "staged top-up sidecar changed before cleanup".to_owned(),
             ));
         }
-        std::fs::remove_file(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        std::fs::remove_file(path).map_err(io_error_at(&path))?;
         sync_dir(&directory).map_err(|error| Error::IO(error, directory))?;
         Ok(())
     }
@@ -16677,7 +16133,7 @@ impl Kura {
         let directory = self.kagemusha_topup_finality_sidecar_dir();
         create_dir_all_with_context(&directory)?;
         if let Some(parent) = directory.parent() {
-            sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         if !self.write_atomic_synced_noclobber(&final_path, &bytes)? {
             let Some((existing, _)) = self.decode_kagemusha_topup_finality_sidecar(&final_path)?
@@ -16809,9 +16265,9 @@ impl Kura {
             .fail_next_wsv_checkpoint_write
             .swap(false, Ordering::Relaxed)
         {
-            return Err(Error::IO(
-                std::io::Error::other("kura WSV checkpoint injected failure"),
-                PathBuf::from("wsv_checkpoint_test_fail"),
+            return Err(io_other_at(
+                &(PathBuf::from("wsv_checkpoint_test_fail")),
+                "kura WSV checkpoint injected failure",
             ));
         }
         let _guard = self.sidecar_lock.lock();
@@ -16845,7 +16301,7 @@ impl Kura {
             file.flush()?;
             file.sync_data()
         })?;
-        std::fs::rename(&tmp_path, &path).map_err(|err| Error::IO(err, path.clone()))?;
+        std::fs::rename(&tmp_path, &path).map_err(io_error_at(&path))?;
         sync_dir(&dir).map_err(|err| Error::IO(err, dir))?;
         Ok(())
     }
@@ -16878,7 +16334,7 @@ impl Kura {
             file.flush()?;
             file.sync_data()
         })?;
-        std::fs::rename(&tmp_path, &path).map_err(|err| Error::IO(err, path.clone()))?;
+        std::fs::rename(&tmp_path, &path).map_err(io_error_at(&path))?;
         sync_dir(&dir).map_err(|err| Error::IO(err, dir))?;
         Ok(())
     }
@@ -16902,9 +16358,9 @@ impl Kura {
             .fail_next_commit_manifest_write
             .swap(false, Ordering::Relaxed)
         {
-            return Err(Error::IO(
-                std::io::Error::other("kura commit manifest injected failure"),
-                PathBuf::from("commit_manifest_test_fail"),
+            return Err(io_other_at(
+                &(PathBuf::from("commit_manifest_test_fail")),
+                "kura commit manifest injected failure",
             ));
         }
         let _guard = self.sidecar_lock.lock();
@@ -16928,8 +16384,8 @@ impl Kura {
             file.flush()?;
             file.sync_data()
         })?;
-        std::fs::rename(&tmp_path, &path).map_err(|err| Error::IO(err, path.clone()))?;
-        sync_dir(&dir).map_err(|err| Error::IO(err, dir.clone()))?;
+        std::fs::rename(&tmp_path, &path).map_err(io_error_at(&path))?;
+        sync_dir(&dir).map_err(io_error_at(&dir))?;
         // Publish the external checkpoint binding only after the complete manifest is durable.
         // Recovery can therefore trust a matching digest without ever observing a checkpoint that
         // points at absent or partially promoted manifest bytes.
@@ -17122,7 +16578,7 @@ impl Kura {
         let mut manifests_present = false;
         let mut pruned_manifests = false;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, dir.clone()))?;
+            let entry = entry.map_err(io_error_at(&dir))?;
             let file_type = entry
                 .file_type()
                 .map_err(|err| Error::IO(err, entry.path()))?;
@@ -17154,7 +16610,7 @@ impl Kura {
                         path = %path.display(),
                         "pruning unreadable Kura commit manifest sidecar"
                     );
-                    std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                    std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                     pruned_manifests = true;
                     continue;
                 }
@@ -17174,7 +16630,7 @@ impl Kura {
                     payload_height = manifest.height,
                     "pruning Kura commit manifest sidecar with mismatched height"
                 );
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 pruned_manifests = true;
                 continue;
             }
@@ -17186,12 +16642,12 @@ impl Kura {
                     path = %path.display(),
                     "pruning Kura commit manifest sidecar with zero height"
                 );
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 pruned_manifests = true;
                 continue;
             };
             let Some(expected) = block_hashes.get(index).copied() else {
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 pruned_manifests = true;
                 continue;
             };
@@ -17233,8 +16689,8 @@ impl Kura {
             return Ok(false);
         }
         let mut pruned = false;
-        for entry in std::fs::read_dir(&dir).map_err(|err| Error::IO(err, dir.clone()))? {
-            let entry = entry.map_err(|err| Error::IO(err, dir.clone()))?;
+        for entry in std::fs::read_dir(&dir).map_err(io_error_at(&dir))? {
+            let entry = entry.map_err(io_error_at(&dir))?;
             let file_type = entry
                 .file_type()
                 .map_err(|err| Error::IO(err, entry.path()))?;
@@ -17266,7 +16722,7 @@ impl Kura {
                         path = %path.display(),
                         "pruning unreadable Kura WSV checkpoint sidecar"
                     );
-                    std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                    std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                     pruned = true;
                     continue;
                 }
@@ -17280,7 +16736,7 @@ impl Kura {
                     path = %path.display(),
                     "pruning Kura WSV checkpoint sidecar with zero height"
                 );
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 pruned = true;
                 continue;
             };
@@ -17290,7 +16746,7 @@ impl Kura {
                     height,
                     "pruning Kura WSV checkpoint sidecar above durable block log"
                 );
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                std::fs::remove_file(&path).map_err(io_error_at(&path))?;
                 pruned = true;
                 continue;
             };
@@ -17392,15 +16848,54 @@ impl Kura {
     }
 
     fn decode_wsv_checkpoint_at(path: &Path) -> Result<Option<WsvCheckpoint>> {
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::IO(err, path.to_path_buf())),
+        let Some(bytes) = Self::read_bounded_replay_sidecar_at(path, MAX_WSV_CHECKPOINT_BYTES)?
+        else {
+            return Ok(None);
         };
         let mut cursor = bytes.as_slice();
         WsvCheckpoint::decode_all(&mut cursor)
             .map(Some)
             .map_err(Error::NoritoFrame)
+    }
+
+    fn read_bounded_replay_sidecar_at(path: &Path, byte_limit: usize) -> Result<Option<Vec<u8>>> {
+        let expected_directory = path.parent().ok_or_else(|| {
+            Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "replay sidecar path has no parent directory",
+                ),
+                path.to_path_buf(),
+            )
+        })?;
+        let blocks_root = expected_directory.parent().ok_or_else(|| {
+            Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "replay sidecar directory has no Kura blocks root",
+                ),
+                expected_directory.to_path_buf(),
+            )
+        })?;
+        Self::read_regular_sidecar_bytes_for(blocks_root, path, expected_directory, byte_limit)
+    }
+
+    fn ensure_sidecar_encoding_within_limit(
+        path: &Path,
+        kind: &str,
+        bytes: &[u8],
+        byte_limit: usize,
+    ) -> Result<()> {
+        if bytes.len() > byte_limit {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("{kind} exceeds its {byte_limit}-byte hard limit"),
+                ),
+                path.to_path_buf(),
+            ));
+        }
+        Ok(())
     }
 
     /// Return the latest canonical WSV checkpoint height at or below `height`.
@@ -17412,28 +16907,15 @@ impl Kura {
         let _guard = self.sidecar_lock.lock();
         self.ensure_prune_recovery_not_required()?;
         let dir = self.wsv_checkpoint_dir();
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(Error::IO(err, dir)),
         };
         let mut latest: Option<u64> = None;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, dir.clone()))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, entry.path()))?;
-            if !file_type.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("norito") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(checkpoint_height) = stem.parse::<u64>() else {
+            let entry = entry.map_err(io_error_at(&dir))?;
+            let Some((_, checkpoint_height)) = numbered_regular_norito_sidecar(&entry)? else {
                 continue;
             };
             if checkpoint_height <= height {
@@ -17460,16 +16942,14 @@ impl Kura {
             return Ok(false);
         }
         let mut pruned = false;
-        for entry in std::fs::read_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))? {
-            let entry = entry.map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        for entry in std::fs::read_dir(dir).map_err(io_error_at(&dir))? {
+            let entry = entry.map_err(io_error_at(&dir))?;
             let path = entry.path();
             let Some(checkpoint_height) = numbered_norito_sidecar_height(&path) else {
                 continue;
             };
             if checkpoint_height > height {
-                let file_type = entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
                 if !file_type.is_file() && !file_type.is_symlink() {
                     return Err(Error::PruneIntentConflict(format!(
                         "WSV-checkpoint suffix entry {} is not removable as a file",
@@ -17480,34 +16960,12 @@ impl Kura {
                 pruned = true;
             }
         }
-        sync_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        sync_dir(dir).map_err(io_error_at(&dir))?;
         Ok(pruned)
     }
 
     fn prune_commit_manifests_above_in_dir(dir: &Path, height: u64) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))? {
-            let entry = entry.map_err(|err| Error::IO(err, dir.to_path_buf()))?;
-            let path = entry.path();
-            let Some(manifest_height) = numbered_norito_sidecar_height(&path) else {
-                continue;
-            };
-            if manifest_height > height {
-                let file_type = entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?;
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    return Err(Error::PruneIntentConflict(format!(
-                        "commit-manifest suffix entry {} is not removable as a file",
-                        path.display()
-                    )));
-                }
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path))?;
-            }
-        }
-        sync_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        let _ = Self::prune_numbered_suffix(dir, height, "commit-manifest")?;
         Ok(())
     }
 
@@ -17518,29 +16976,7 @@ impl Kura {
     }
 
     fn prune_v2_finality_artifacts_above_in_dir(dir: &Path, height: u64) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))? {
-            let entry = entry.map_err(|err| Error::IO(err, dir.to_path_buf()))?;
-            let path = entry.path();
-            let Some(artifact_height) = numbered_norito_sidecar_height(&path) else {
-                continue;
-            };
-            if artifact_height > height {
-                let file_type = entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?;
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    return Err(Error::PruneIntentConflict(format!(
-                        "Sumeragi v2 finality suffix entry {} is not removable as a file",
-                        path.display()
-                    )));
-                }
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path))?;
-            }
-        }
-        sync_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        let _ = Self::prune_numbered_suffix(dir, height, "Sumeragi v2 finality")?;
         Ok(())
     }
 }
@@ -17554,7 +16990,7 @@ impl Kura {
     }
 
     fn decode_rollback_intent(path: &Path) -> Result<KuraRollbackIntent> {
-        let bytes = std::fs::read(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
+        let bytes = std::fs::read(path).map_err(io_error_at(&path))?;
         let intent = norito::decode_canonical::<KuraRollbackIntent>(&bytes).map_err(|err| {
             Error::RollbackIntentInvalid {
                 path: path.to_path_buf(),
@@ -17586,13 +17022,13 @@ impl Kura {
             (Some(Err(err)), _) | (_, Some(Err(err))) => Err(err),
             (Some(Ok(main)), None) => Ok(Some(main)),
             (None, Some(Ok(temp))) => {
-                std::fs::rename(&tmp_path, &path).map_err(|err| Error::IO(err, path.clone()))?;
-                sync_dir(blocks_root).map_err(|err| Error::IO(err, blocks_root.to_path_buf()))?;
+                std::fs::rename(&tmp_path, &path).map_err(io_error_at(&path))?;
+                sync_dir(blocks_root).map_err(io_error_at(&blocks_root))?;
                 Ok(Some(temp))
             }
             (Some(Ok(main)), Some(Ok(temp))) if main == temp => {
-                std::fs::remove_file(&tmp_path).map_err(|err| Error::IO(err, tmp_path.clone()))?;
-                sync_dir(blocks_root).map_err(|err| Error::IO(err, blocks_root.to_path_buf()))?;
+                std::fs::remove_file(&tmp_path).map_err(io_error_at(&tmp_path))?;
+                sync_dir(blocks_root).map_err(io_error_at(&blocks_root))?;
                 Ok(Some(main))
             }
             (Some(Ok(_)), Some(Ok(_))) => Err(Error::RollbackIntentInvalid {
@@ -17650,7 +17086,7 @@ impl Kura {
                 Err(err) => return Err(Error::IO(err, artifact.to_path_buf())),
             }
         }
-        sync_dir(blocks_root).map_err(|err| Error::IO(err, blocks_root.to_path_buf()))?;
+        sync_dir(blocks_root).map_err(io_error_at(&blocks_root))?;
         Ok(())
     }
 
@@ -17834,45 +17270,39 @@ impl Kura {
         let mut total = 0u64;
         for dir_name in [PIPELINE_DIR_NAME, LANE_ARTIFACTS_DIR_NAME] {
             let dir = store_dir.join(dir_name);
-            let before = match std::fs::symlink_metadata(&dir) {
+            let before = match fs::symlink_metadata(&dir) {
                 Ok(metadata) => metadata,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => return Err(Error::IO(err, dir.clone())),
             };
             if before.file_type().is_symlink() || !before.file_type().is_dir() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "Kura sidecar namespace is not a direct directory",
-                    ),
-                    dir,
+                return Err(io_error_kind_at(
+                    &dir,
+                    ErrorKind::InvalidData,
+                    "Kura sidecar namespace is not a direct directory",
                 ));
             }
-            let entries = std::fs::read_dir(&dir).map_err(|err| Error::IO(err, dir.clone()))?;
+            let entries = fs::read_dir(&dir).map_err(io_error_at(&dir))?;
             for entry in entries {
-                let entry = entry.map_err(|err| Error::IO(err, dir.clone()))?;
+                let entry = entry.map_err(io_error_at(&dir))?;
                 let path = entry.path();
-                let metadata =
-                    std::fs::symlink_metadata(&path).map_err(|err| Error::IO(err, path.clone()))?;
+                let metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
                 if metadata.file_type().is_file()
                     && !metadata.file_type().is_symlink()
                     && Self::sidecar_is_single_link(&metadata)
                 {
                     total = total.checked_add(metadata.len()).ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "Kura sidecar byte count overflowed",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "Kura sidecar byte count overflowed",
                         )
                     })?;
                     continue;
                 }
                 let name = entry.file_name();
                 if dir_name == LANE_ARTIFACTS_DIR_NAME
-                    && name.as_os_str()
-                        == std::ffi::OsStr::new(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1)
+                    && name.as_os_str() == OsStr::new(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1)
                     && metadata.file_type().is_dir()
                     && !metadata.file_type().is_symlink()
                 {
@@ -17881,63 +17311,52 @@ impl Kura {
                         *historical_record_budget,
                         *historical_byte_budget,
                         |record_path| {
-                            let record_metadata = std::fs::symlink_metadata(record_path)
-                                .map_err(|err| Error::IO(err, record_path.to_path_buf()))?;
+                            let record_metadata = fs::symlink_metadata(record_path)
+                                .map_err(io_error_at(record_path))?;
                             Ok(((), record_metadata))
                         },
                     )?;
                     *historical_record_budget = historical_record_budget
                         .checked_sub(records.len())
                         .ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "historical autonomous recovery record count overflowed",
-                                ),
-                                path.clone(),
+                            io_error_kind_at(
+                                &path,
+                                ErrorKind::InvalidData,
+                                "historical autonomous recovery record count overflowed",
                             )
                         })?;
                     *historical_byte_budget =
                         historical_byte_budget.checked_sub(bytes).ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "historical autonomous recovery byte count overflowed",
-                                ),
-                                path.clone(),
+                            io_error_kind_at(
+                                &path,
+                                ErrorKind::InvalidData,
+                                "historical autonomous recovery byte count overflowed",
                             )
                         })?;
                     total = total.checked_add(bytes).ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "Kura sidecar byte count overflowed",
-                            ),
-                            path,
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "Kura sidecar byte count overflowed",
                         )
                     })?;
                     continue;
                 }
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "Kura sidecar namespace contains an unrecognized linked or non-regular entry",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "Kura sidecar namespace contains an unrecognized linked or non-regular entry",
                 ));
             }
-            let after =
-                std::fs::symlink_metadata(&dir).map_err(|err| Error::IO(err, dir.clone()))?;
+            let after = fs::symlink_metadata(&dir).map_err(io_error_at(&dir))?;
             if after.file_type().is_symlink()
                 || !after.file_type().is_dir()
                 || !Self::sidecar_directory_metadata_unchanged(&before, &after)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "Kura sidecar namespace changed during disk accounting",
-                    ),
-                    dir,
+                return Err(io_error_kind_at(
+                    &dir,
+                    ErrorKind::InvalidData,
+                    "Kura sidecar namespace changed during disk accounting",
                 ));
             }
         }
@@ -17952,23 +17371,18 @@ impl Kura {
         if blocks_dir.as_os_str().is_empty() {
             return Ok(0);
         }
-        let entries = match std::fs::read_dir(blocks_dir) {
+        let entries = match fs::read_dir(blocks_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(Error::IO(err, blocks_dir.to_path_buf())),
         };
         let mut files = 0u64;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, blocks_dir.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(blocks_dir))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_file() {
-                let len = entry
-                    .metadata()
-                    .map_err(|err| Error::IO(err, path.clone()))?
-                    .len();
+                let len = entry.metadata().map_err(io_error_at(&path))?.len();
                 files = files.saturating_add(len);
             }
         }
@@ -18006,11 +17420,9 @@ impl Kura {
         let mut historical_record_budget = HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS;
         let mut historical_byte_budget = historical_byte_limit;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&root))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_dir() {
                 total = total.saturating_add(Self::block_store_bytes_with_historical_budget(
                     &path,
@@ -18026,23 +17438,18 @@ impl Kura {
         if dir.as_os_str().is_empty() {
             return Ok(0);
         }
-        let entries = match std::fs::read_dir(dir) {
+        let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(Error::IO(err, dir.to_path_buf())),
         };
         let mut total = 0u64;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(dir))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_file() {
-                let len = entry
-                    .metadata()
-                    .map_err(|err| Error::IO(err, path.clone()))?
-                    .len();
+                let len = entry.metadata().map_err(io_error_at(&path))?.len();
                 total = total.saturating_add(len);
             }
         }
@@ -18088,11 +17495,9 @@ impl Kura {
         let mut historical_record_budget = HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS;
         let mut historical_byte_budget = historical_byte_limit;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&root))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_dir() {
                 total = total.saturating_add(Self::block_store_total_bytes_with_historical_budget(
                     &path,
@@ -18108,18 +17513,16 @@ impl Kura {
         if root.as_os_str().is_empty() {
             return Ok(0);
         }
-        let entries = match std::fs::read_dir(root) {
+        let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(Error::IO(err, root.to_path_buf())),
         };
         let mut total = 0u64;
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(root))?;
             let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_file() {
                 total = total.saturating_add(Self::file_len_or_zero(&path)?);
             }
@@ -18143,12 +17546,10 @@ impl Kura {
             Err(err) => return Err(Error::IO(err, root.to_path_buf())),
         };
         if root_metadata.file_type().is_symlink() || !root_metadata.file_type().is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura retained geometry root must be a non-symlink directory",
-                ),
-                root.to_path_buf(),
+            return Err(io_error_kind_at(
+                &root,
+                ErrorKind::InvalidData,
+                "Kura retained geometry root must be a non-symlink directory",
             ));
         }
         let mut total = 0u64;
@@ -18156,57 +17557,42 @@ impl Kura {
         let mut pending = vec![(root.to_path_buf(), 0_usize)];
         while let Some((directory, depth)) = pending.pop() {
             if depth > 128 {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "Kura retained geometry tree exceeds the maximum directory depth",
-                    ),
-                    directory,
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "Kura retained geometry tree exceeds the maximum directory depth",
                 ));
             }
-            let entries =
-                std::fs::read_dir(&directory).map_err(|err| Error::IO(err, directory.clone()))?;
+            let entries = std::fs::read_dir(&directory).map_err(io_error_at(&directory))?;
             for entry in entries {
-                let entry = entry.map_err(|err| Error::IO(err, directory.clone()))?;
+                let entry = entry.map_err(io_error_at(&directory))?;
                 seen = seen.saturating_add(1);
                 if seen > 4_000_000 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "Kura retained geometry tree exceeds the maximum entry count",
-                        ),
-                        directory,
+                    return Err(io_error_kind_at(
+                        &directory,
+                        ErrorKind::InvalidData,
+                        "Kura retained geometry tree exceeds the maximum entry count",
                     ));
                 }
                 let path = entry.path();
-                let file_type = entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
                 if file_type.is_symlink() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "Kura retained geometry tree contains a symbolic link",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "Kura retained geometry tree contains a symbolic link",
                     ));
                 }
                 if file_type.is_file() {
-                    total = total.saturating_add(
-                        entry
-                            .metadata()
-                            .map_err(|err| Error::IO(err, path.clone()))?
-                            .len(),
-                    );
+                    total =
+                        total.saturating_add(entry.metadata().map_err(io_error_at(&path))?.len());
                 } else if file_type.is_dir() {
                     pending.push((path, depth.saturating_add(1)));
                 } else {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "Kura retained geometry tree contains a non-regular entry",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "Kura retained geometry tree contains a non-regular entry",
                     ));
                 }
             }
@@ -18351,17 +17737,16 @@ impl Kura {
     }
 
     #[cfg(test)]
-    fn remove_one_regular_file_below_for_tests(root: &Path) -> std::io::Result<bool> {
+    fn remove_one_regular_file_below_for_tests(root: &Path) -> io::Result<bool> {
         let mut pending = vec![root.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            let mut entries =
-                std::fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
-            entries.sort_by_key(std::fs::DirEntry::file_name);
+            let mut entries = fs::read_dir(&directory)?.collect::<io::Result<Vec<_>>>()?;
+            entries.sort_by_key(fs::DirEntry::file_name);
             let mut child_directories = Vec::new();
             for entry in entries {
                 let file_type = entry.file_type()?;
                 if file_type.is_file() || file_type.is_symlink() {
-                    std::fs::remove_file(entry.path())?;
+                    fs::remove_file(entry.path())?;
                     return Ok(true);
                 }
                 if file_type.is_dir() {
@@ -19055,7 +18440,7 @@ impl Kura {
             Err(err) => return Err(Error::IO(err, directory.to_path_buf())),
         };
         for entry in entries {
-            let entry = entry.map_err(|err| Error::IO(err, directory.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             let path = entry.path();
             if numbered_norito_sidecar_height(&path).is_some_and(|height| height > target_height) {
                 return Err(Error::PruneIntentConflict(format!(
@@ -19129,12 +18514,8 @@ impl Kura {
             }
         }
 
-        let mut index = std::fs::File::open(index_path)
-            .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
-        let index_len = index
-            .metadata()
-            .map_err(|err| Error::IO(err, index_path.to_path_buf()))?
-            .len();
+        let mut index = std::fs::File::open(index_path).map_err(io_error_at(&index_path))?;
+        let index_len = index.metadata().map_err(io_error_at(&index_path))?.len();
         let layout = SidecarIndexLayout::read_from(&mut index, index_len).map_err(|reason| {
             Error::PruneIntentConflict(format!("{kind} index layout is malformed: {reason}"))
         })?;
@@ -19153,18 +18534,18 @@ impl Kura {
         }
 
         let data_len = std::fs::metadata(data_path)
-            .map_err(|err| Error::IO(err, data_path.to_path_buf()))?
+            .map_err(io_error_at(&data_path))?
             .len();
         index
             .seek(SeekFrom::Start(layout.entries_offset))
-            .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
+            .map_err(io_error_at(&index_path))?;
         let mut ranges = Vec::new();
         let mut compact_end = 0u64;
         let mut entry_buf = [0u8; PIPELINE_INDEX_ENTRY_SIZE];
         for _ in 0..layout.entry_count {
             index
                 .read_exact(&mut entry_buf)
-                .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
+                .map_err(io_error_at(&index_path))?;
             let entry = SidecarIndexEntry::from_bytes(entry_buf);
             if entry.len == 0 {
                 if entry.offset != 0 {
@@ -19288,22 +18669,21 @@ impl Kura {
         allow_transient: bool,
     ) -> Result<NativeAmxEvidenceInventory> {
         if !Self::progress_mutation_namespace_unchanged(namespace) {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 namespace.data_path.clone(),
                 "Native AMX evidence namespace changed before inventory",
             ));
         }
         let directory = namespace.data_path.parent().ok_or_else(|| {
-            Self::invalid_lane_artifact_error(
+            Self::lane_error(
                 namespace.data_path.clone(),
                 "Native AMX evidence namespace has no directory",
             )
         })?;
         let mut inventory = NativeAmxEvidenceInventory::default();
-        let entries = std::fs::read_dir(directory)
-            .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+        let entries = fs::read_dir(directory).map_err(io_error_at(directory))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(directory))?;
             let path = entry.path();
             let Some((kind, participant_height, temporary)) =
                 Self::parse_native_amx_evidence_path(&path)?
@@ -19312,7 +18692,7 @@ impl Kura {
             };
             let metadata = Self::regular_sidecar_metadata_for(&self.store_root, &path, directory)?
                 .ok_or_else(|| {
-                    Self::invalid_lane_artifact_error(
+                    Self::lane_error(
                         path.clone(),
                         "Native AMX evidence disappeared during bounded inventory",
                     )
@@ -19322,7 +18702,7 @@ impl Kura {
                 || len > STRICT_INIT_MAX_BLOCK_BYTES
                 || len > self.native_amx_participant_evidence_file_bytes()
             {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     path,
                     format!(
                         "{} has an empty or oversized standalone payload for the shared stable budget",
@@ -19338,7 +18718,7 @@ impl Kura {
             };
             if temporary {
                 if inventory.temporaries.insert(kind, file).is_some() {
-                    return Err(Self::invalid_lane_artifact_error(
+                    return Err(Self::lane_error(
                         directory.to_path_buf(),
                         format!(
                             "{} retains more than one publication temporary",
@@ -19358,7 +18738,7 @@ impl Kura {
                 }
             };
             if stable.insert(participant_height, file).is_some() {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     path,
                     format!(
                         "{} repeats participant height {participant_height}",
@@ -19367,7 +18747,7 @@ impl Kura {
                 ));
             }
             *aggregate = aggregate.checked_add(len).ok_or_else(|| {
-                Self::invalid_lane_artifact_error(
+                Self::lane_error(
                     directory.to_path_buf(),
                     format!("{} aggregate byte count overflowed", kind.label()),
                 )
@@ -19379,7 +18759,7 @@ impl Kura {
             .get()
             .checked_add(usize::from(allow_transient))
             .ok_or_else(|| {
-                Self::invalid_lane_artifact_error(
+                Self::lane_error(
                     directory.to_path_buf(),
                     "Native AMX evidence entry bound overflowed",
                 )
@@ -19404,7 +18784,7 @@ impl Kura {
                 .checked_add(temporary_count)
                 .is_none_or(|count| count > stable_entry_limit)
             {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     directory.to_path_buf(),
                     format!("{} exceeds its retained record bound", kind.label()),
                 ));
@@ -19413,13 +18793,13 @@ impl Kura {
         if Self::native_amx_evidence_total_payload_bytes(&inventory)
             .is_none_or(|bytes| bytes > aggregate_limit)
         {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 directory.to_path_buf(),
                 "Native AMX manifests, receipts, and temporaries exceed their shared aggregate byte bound",
             ));
         }
         if !allow_transient && !inventory.temporaries.is_empty() {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 directory.to_path_buf(),
                 "Native AMX evidence retains an unresolved publication temporary",
             ));
@@ -19433,20 +18813,20 @@ impl Kura {
             let current =
                 Self::regular_sidecar_metadata_for(&self.store_root, &file.path, directory)?
                     .ok_or_else(|| {
-                        Self::invalid_lane_artifact_error(
+                        Self::lane_error(
                             file.path.clone(),
                             "Native AMX evidence disappeared after bounded inventory",
                         )
                     })?;
             if !Self::stable_sidecar_metadata_unchanged(&file.metadata, &current) {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     file.path.clone(),
                     "Native AMX evidence changed during bounded inventory",
                 ));
             }
         }
         if !Self::progress_mutation_namespace_unchanged(namespace) {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 directory.to_path_buf(),
                 "Native AMX evidence namespace changed during inventory",
             ));
@@ -19465,7 +18845,7 @@ impl Kura {
         std::io::Read::by_ref(&mut opened)
             .take(STRICT_INIT_MAX_BLOCK_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, file.path.clone()))?;
+            .map_err(io_error_at(&file.path))?;
         if bytes.len() != expected_len || bytes.is_empty() {
             return Err(Self::invalid_lane_artifact_error(
                 file.path.clone(),
@@ -19784,7 +19164,7 @@ impl Kura {
                 ));
             }
             Self::remove_bound_progress_temp_if_present(namespace, &temporary.path)
-                .map_err(|error| Error::IO(error, temporary.path.clone()))?;
+                .map_err(io_error_at(&temporary.path))?;
             self.sync_native_amx_evidence_namespace(namespace, temporary.kind.label())?;
         } else {
             let temporary_file =
@@ -19847,7 +19227,7 @@ impl Kura {
         std::io::Read::by_ref(&mut file)
             .take(u64::try_from(max_bytes)?.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         let current = Self::regular_sidecar_metadata_for(&self.store_root, path, directory)?
             .ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
@@ -19925,16 +19305,13 @@ impl Kura {
                 format!("{kind} path has no directory"),
             )
         })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         let mut readback = Vec::with_capacity(expected_bytes.len());
         std::io::Read::by_ref(&mut *file)
             .take(u64::try_from(max_bytes)?.saturating_add(1))
             .read_to_end(&mut readback)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
         let current = Self::regular_sidecar_metadata_for(&self.store_root, path, directory)?
             .ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
@@ -19952,8 +19329,7 @@ impl Kura {
                 format!("{kind} changed during exact-object binding"),
             ));
         }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         Ok(())
     }
 
@@ -19974,16 +19350,13 @@ impl Kura {
                 format!("{kind} path has no directory"),
             )
         })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         let mut readback = Vec::with_capacity(expected_bytes.len());
         std::io::Read::by_ref(&mut *file)
             .take(u64::try_from(max_bytes)?.saturating_add(1))
             .read_to_end(&mut readback)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
         let current = Self::regular_sidecar_metadata_for(&self.store_root, path, directory)?
             .ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
@@ -20003,8 +19376,7 @@ impl Kura {
                 format!("{kind} changed after namespace mutation"),
             ));
         }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         Ok(())
     }
 
@@ -20042,7 +19414,7 @@ impl Kura {
             Err(error) => return Err(Error::IO(error, temp_path.to_path_buf())),
         }
         let mut temporary = Self::create_new_bound_progress_temp(namespace, temp_path)
-            .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+            .map_err(io_error_at(&temp_path))?;
         if let Err(error) = temporary
             .write_all(bytes)
             .and_then(|_| temporary.flush())
@@ -20639,7 +20011,7 @@ impl Kura {
                 &temporary_file,
                 &temporary_metadata,
             )
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+            .map_err(io_error_at(&temp_path))?;
             self.sync_native_amx_evidence_namespace(namespace, "Native AMX evidence prune intent")?;
             if self
                 .read_bound_regular_file_bytes_locked(
@@ -20674,9 +20046,7 @@ impl Kura {
                 prune_intent_max_bytes,
                 "Native AMX evidence prune-intent temporary",
             )?;
-        temporary_file
-            .sync_all()
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+        temporary_file.sync_all().map_err(io_error_at(&temp_path))?;
         self.verify_bound_open_regular_file_exact_bytes_locked(
             namespace,
             &temp_path,
@@ -20834,7 +20204,7 @@ impl Kura {
                 &artifact_file,
                 &artifact_metadata,
             )
-            .map_err(|error| Error::IO(error, artifact_path.clone()))?;
+            .map_err(io_error_at(&artifact_path))?;
         }
         self.validate_native_amx_evidence_prune_intent_locked(entry, namespace, &intent)?;
         self.sync_native_amx_evidence_namespace(namespace, "Native AMX evidence pair pruning")?;
@@ -20855,7 +20225,7 @@ impl Kura {
             &intent_file,
             &intent_metadata,
         )
-        .map_err(|error| Error::IO(error, path.clone()))?;
+        .map_err(io_error_at(&path))?;
         self.sync_native_amx_evidence_namespace(namespace, "Native AMX evidence prune intent")?;
         Ok(true)
     }
@@ -21057,11 +20427,9 @@ impl Kura {
             .load(Ordering::Relaxed)
             == promotion_stage
         {
-            return Err(Error::IO(
-                std::io::Error::other(format!(
-                    "injected prune sidecar promotion failure at stage {promotion_stage}"
-                )),
-                temp_path.to_path_buf(),
+            return Err(io_other_at(
+                &temp_path,
+                format!("injected prune sidecar promotion failure at stage {promotion_stage}"),
             ));
         }
         #[cfg(not(test))]
@@ -21070,8 +20438,8 @@ impl Kura {
             if err.kind() != ErrorKind::AlreadyExists {
                 return Err(Error::IO(err, path.to_path_buf()));
             }
-            std::fs::remove_file(path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
-            std::fs::rename(temp_path, path).map_err(|err| Error::IO(err, path.to_path_buf()))?;
+            std::fs::remove_file(path).map_err(io_error_at(&path))?;
+            std::fs::rename(temp_path, path).map_err(io_error_at(&path))?;
         }
         Ok(())
     }
@@ -21155,8 +20523,7 @@ impl Kura {
                     false,
                     false,
                 )?;
-                std::fs::remove_file(&temp_data_path)
-                    .map_err(|err| Error::IO(err, temp_data_path.clone()))?;
+                std::fs::remove_file(&temp_data_path).map_err(io_error_at(&temp_data_path))?;
             }
         }
         let Some(parent) = data_path.parent() else {
@@ -21164,7 +20531,7 @@ impl Kura {
                 "{kind} data path has no parent directory"
             )));
         };
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         Self::validate_indexed_sidecar_pair(
             data_path,
             index_path,
@@ -21220,28 +20587,24 @@ impl Kura {
                 "{kind} data path has no parent directory"
             )));
         };
-        let mut index = std::fs::File::open(index_path)
-            .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
+        let mut index = std::fs::File::open(index_path).map_err(io_error_at(&index_path))?;
         index
             .seek(SeekFrom::Start(layout.entries_offset))
-            .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
+            .map_err(io_error_at(&index_path))?;
         let mut entries = Vec::with_capacity(usize::try_from(retained_entries)?);
         let mut entry_buf = [0u8; PIPELINE_INDEX_ENTRY_SIZE];
         for _ in 0..retained_entries {
             index
                 .read_exact(&mut entry_buf)
-                .map_err(|err| Error::IO(err, index_path.to_path_buf()))?;
+                .map_err(io_error_at(&index_path))?;
             entries.push(SidecarIndexEntry::from_bytes(entry_buf));
         }
-        let mut data = std::fs::File::open(data_path)
-            .map_err(|err| Error::IO(err, data_path.to_path_buf()))?;
+        let mut data = std::fs::File::open(data_path).map_err(io_error_at(&data_path))?;
         let mut new_data = BufWriter::new(
-            std::fs::File::create(&temp_data_path)
-                .map_err(|err| Error::IO(err, temp_data_path.clone()))?,
+            std::fs::File::create(&temp_data_path).map_err(io_error_at(&temp_data_path))?,
         );
         let mut new_index = BufWriter::new(
-            std::fs::File::create(&temp_index_path)
-                .map_err(|err| Error::IO(err, temp_index_path.clone()))?,
+            std::fs::File::create(&temp_index_path).map_err(io_error_at(&temp_index_path))?,
         );
         if retained_entries == 0 && target_height > 0 {
             let empty_base = target_height.checked_add(1).ok_or_else(|| {
@@ -21251,11 +20614,11 @@ impl Kura {
             })?;
             new_index
                 .write_all(&SidecarIndexLayout::base_header(empty_base))
-                .map_err(|err| Error::IO(err, temp_index_path.clone()))?;
+                .map_err(io_error_at(&temp_index_path))?;
         } else if layout.is_based() {
             new_index
                 .write_all(&SidecarIndexLayout::base_header(layout.base_height))
-                .map_err(|err| Error::IO(err, temp_index_path.clone()))?;
+                .map_err(io_error_at(&temp_index_path))?;
         }
         let empty = SidecarIndexEntry { offset: 0, len: 0 }.to_bytes();
         let mut new_offset = 0u64;
@@ -21263,16 +20626,16 @@ impl Kura {
             if entry.len == 0 {
                 new_index
                     .write_all(&empty)
-                    .map_err(|err| Error::IO(err, temp_index_path.clone()))?;
+                    .map_err(io_error_at(&temp_index_path))?;
                 continue;
             }
             let mut payload = vec![0; usize::try_from(entry.len)?];
             data.seek(SeekFrom::Start(entry.offset))
                 .and_then(|_| data.read_exact(&mut payload))
-                .map_err(|err| Error::IO(err, data_path.to_path_buf()))?;
+                .map_err(io_error_at(&data_path))?;
             new_data
                 .write_all(&payload)
-                .map_err(|err| Error::IO(err, temp_data_path.clone()))?;
+                .map_err(io_error_at(&temp_data_path))?;
             new_index
                 .write_all(
                     &SidecarIndexEntry {
@@ -21281,7 +20644,7 @@ impl Kura {
                     }
                     .to_bytes(),
                 )
-                .map_err(|err| Error::IO(err, temp_index_path.clone()))?;
+                .map_err(io_error_at(&temp_index_path))?;
             new_offset = new_offset.checked_add(entry.len).ok_or_else(|| {
                 Error::PruneIntentConflict(format!("{kind} compacted data length overflows"))
             })?;
@@ -21289,21 +20652,21 @@ impl Kura {
         new_data
             .flush()
             .and_then(|_| new_data.get_ref().sync_data())
-            .map_err(|err| Error::IO(err, temp_data_path.clone()))?;
+            .map_err(io_error_at(&temp_data_path))?;
         new_index
             .flush()
             .and_then(|_| new_index.get_ref().sync_data())
-            .map_err(|err| Error::IO(err, temp_index_path.clone()))?;
+            .map_err(io_error_at(&temp_index_path))?;
         drop(new_data);
         drop(new_index);
         drop(data);
         drop(index);
 
         let staged_data_bytes = std::fs::symlink_metadata(&temp_data_path)
-            .map_err(|error| Error::IO(error, temp_data_path.clone()))?
+            .map_err(io_error_at(&temp_data_path))?
             .len();
         let staged_index_bytes = std::fs::symlink_metadata(&temp_index_path)
-            .map_err(|error| Error::IO(error, temp_index_path.clone()))?
+            .map_err(io_error_at(&temp_index_path))?
             .len();
         if staged_data_bytes != actual.retained_data_bytes
             || staged_index_bytes != actual.retained_index_bytes
@@ -21321,7 +20684,7 @@ impl Kura {
             index_path,
             PRUNE_SIDECAR_PROMOTION_INDEX,
         )?;
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         Self::validate_indexed_sidecar_pair(
             data_path,
             index_path,
@@ -21517,14 +20880,10 @@ impl Kura {
         if !dir.exists() {
             return Ok(false);
         }
-        for entry in std::fs::read_dir(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))? {
-            let entry = entry.map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        for entry in fs::read_dir(dir).map_err(io_error_at(dir))? {
+            let entry = entry.map_err(io_error_at(dir))?;
             let path = entry.path();
-            if !entry
-                .file_type()
-                .map_err(|err| Error::IO(err, path.clone()))?
-                .is_file()
-            {
+            if !entry.file_type().map_err(io_error_at(&path))?.is_file() {
                 continue;
             }
             if path.extension().and_then(|extension| extension.to_str()) != Some("norito") {
@@ -21581,12 +20940,9 @@ impl Kura {
         let pipeline_dir = blocks_root.join(PIPELINE_DIR_NAME);
         let roster_index = pipeline_dir.join(ROSTER_SIDECARS_INDEX_FILE);
         if roster_index.exists() {
-            let mut index = std::fs::File::open(&roster_index)
-                .map_err(|err| Error::IO(err, roster_index.clone()))?;
-            let index_len = index
-                .metadata()
-                .map_err(|err| Error::IO(err, roster_index.clone()))?
-                .len();
+            let mut index =
+                std::fs::File::open(&roster_index).map_err(io_error_at(&roster_index))?;
+            let index_len = index.metadata().map_err(io_error_at(&roster_index))?.len();
             let layout = SidecarIndexLayout::read_from(&mut index, index_len)
                 .map_err(|reason| invalid(format!("invalid rollback roster index: {reason}")))?;
             if index_len != layout.aligned_len
@@ -23317,10 +22673,7 @@ impl Kura {
     }
 
     fn invalid_lane_artifact_error(path: PathBuf, message: impl Into<String>) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidData, message.into()),
-            path,
-        )
+        Self::lane_error(path, message)
     }
 
     pub(crate) fn validate_lane_block_execution_input_artifact(
@@ -23420,13 +22773,26 @@ impl Kura {
 
     fn validate_lane_block_application_receipt_artifact(
         artifact: &LaneBlockApplicationReceiptArtifact,
-    ) -> std::result::Result<(), &'static str> {
-        crate::lane_consensus::validate_lane_block_proposal(&artifact.proposal)
+    ) -> StdResult<(), &'static str> {
+        validate_lane_block_proposal(&artifact.proposal)
             .map_err(|_| "invalid lane block proposal")?;
         let descriptor = &artifact.proposal.descriptor;
         if !Self::lane_block_artifact_matches_descriptor(&artifact.artifact.ownership, descriptor) {
             return Err("application receipt lane artifact does not match proposal descriptor");
         }
+        let merge_evidence_present = [
+            artifact.merge_epoch_id.is_some(),
+            artifact.merge_entry_hash.is_some(),
+            artifact.merge_carrier_block_height.is_some(),
+            artifact.merge_carrier_block_hash.is_some(),
+            artifact.merge_source_bundle_hash.is_some(),
+            artifact.merge_batch_identity_hash.is_some(),
+            artifact.merge_batch_hash.is_some(),
+            artifact.merge_base_state_hash.is_some(),
+            artifact.merge_write_set_root.is_some(),
+            artifact.merge_expected_post_state_hash.is_some(),
+            artifact.merge_settlement_hash.is_some(),
+        ];
         match artifact.format {
             LaneBlockApplicationReceiptArtifactFormat::Current => {
                 if artifact.application_block_height != artifact.artifact.ownership.proposal_height
@@ -23436,51 +22802,19 @@ impl Kura {
                 if artifact.application_block_hash != artifact.artifact.proposal_block_hash {
                     return Err("application receipt block hash does not match lane artifact");
                 }
-                if artifact.merge_epoch_id.is_some()
-                    || artifact.merge_entry_hash.is_some()
-                    || artifact.merge_carrier_block_height.is_some()
-                    || artifact.merge_carrier_block_hash.is_some()
-                    || artifact.merge_source_bundle_hash.is_some()
-                    || artifact.merge_batch_identity_hash.is_some()
-                    || artifact.merge_batch_hash.is_some()
-                    || artifact.merge_base_state_hash.is_some()
-                    || artifact.merge_write_set_root.is_some()
-                    || artifact.merge_expected_post_state_hash.is_some()
-                    || artifact.merge_settlement_hash.is_some()
-                {
+                if merge_evidence_present.contains(&true) {
                     return Err("canonical block receipt carries merge-only evidence");
                 }
             }
             LaneBlockApplicationReceiptArtifactFormat::DirectExecution => {
                 // Direct receipts are tied to the committed WSV base used for
                 // preflight. A fresh chain can have a valid WSV hash at height 0.
-                if artifact.merge_epoch_id.is_some()
-                    || artifact.merge_entry_hash.is_some()
-                    || artifact.merge_carrier_block_height.is_some()
-                    || artifact.merge_carrier_block_hash.is_some()
-                    || artifact.merge_source_bundle_hash.is_some()
-                    || artifact.merge_batch_identity_hash.is_some()
-                    || artifact.merge_batch_hash.is_some()
-                    || artifact.merge_base_state_hash.is_some()
-                    || artifact.merge_write_set_root.is_some()
-                    || artifact.merge_expected_post_state_hash.is_some()
-                    || artifact.merge_settlement_hash.is_some()
-                {
+                if merge_evidence_present.contains(&true) {
                     return Err("direct receipt carries merge-only evidence");
                 }
             }
             LaneBlockApplicationReceiptArtifactFormat::MergeExecution => {
-                if artifact.merge_epoch_id.is_none()
-                    || artifact.merge_entry_hash.is_none()
-                    || artifact.merge_carrier_block_height.is_none()
-                    || artifact.merge_carrier_block_hash.is_none()
-                    || artifact.merge_source_bundle_hash.is_none()
-                    || artifact.merge_batch_identity_hash.is_none()
-                    || artifact.merge_batch_hash.is_none()
-                    || artifact.merge_base_state_hash.is_none()
-                    || artifact.merge_write_set_root.is_none()
-                    || artifact.merge_expected_post_state_hash.is_none()
-                    || artifact.merge_settlement_hash.is_none()
+                if merge_evidence_present.contains(&false)
                     || artifact.merge_carrier_block_height
                         != Some(artifact.application_block_height)
                     || artifact.merge_carrier_block_hash != Some(artifact.application_block_hash)
@@ -24050,7 +23384,7 @@ impl Kura {
                     &temporary_file,
                     &temporary_metadata,
                 )
-                .map_err(|error| Error::IO(error, temp_path.clone()))?;
+                .map_err(io_error_at(&temp_path))?;
                 self.sync_native_amx_evidence_namespace(
                     namespace,
                     "Native AMX identical participant latest-index temporary",
@@ -24122,7 +23456,7 @@ impl Kura {
                 "Native AMX participant latest-index temporary",
             )?;
         sync_native_amx_latest_index_recovery_temp(&temporary_file)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+            .map_err(io_error_at(&temp_path))?;
         #[cfg(test)]
         run_native_amx_latest_index_pre_mutation_hook_for_tests(&temp_path);
         self.verify_bound_open_regular_file_exact_bytes_locked(
@@ -24207,7 +23541,7 @@ impl Kura {
         self.require_native_amx_latest_index_temp_absent_locked(namespace)?;
         let temp_path = directory.join(NATIVE_AMX_PARTICIPANT_RECEIPTS_LATEST_INDEX_TEMP_FILE);
         let mut temporary = Self::create_new_bound_progress_temp(namespace, &temp_path)
-            .map_err(|error| Error::IO(error, temp_path.clone()))?;
+            .map_err(io_error_at(&temp_path))?;
         if let Err(error) = temporary
             .write_all(bytes)
             .and_then(|_| temporary.flush())
@@ -24553,11 +23887,9 @@ impl Kura {
                     &index_path,
                     "lane block artifact",
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "failed to make existing lane block artifact durable",
-                        ),
-                        data_path,
+                    return Err(io_other_at(
+                        &data_path,
+                        "failed to make existing lane block artifact durable",
                     ));
                 }
                 return Ok(None);
@@ -24607,9 +23939,9 @@ impl Kura {
                 );
                 return Err(rollback_err);
             }
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist lane block artifact"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist lane block artifact",
             ));
         }
         let mut accounting_complete = checkpoint.tracked_bytes_before.is_some();
@@ -24669,19 +24001,19 @@ impl Kura {
         index_path: &Path,
         lane_block_height: u64,
     ) -> LaneBlockArtifactWriteCheckpoint {
-        let data_meta = std::fs::metadata(data_path).ok();
-        let index_meta = std::fs::metadata(index_path).ok();
+        let data_meta = fs::metadata(data_path).ok();
+        let index_meta = fs::metadata(index_path).ok();
         let data_existed = data_meta.is_some();
         let index_existed = index_meta.is_some();
-        let data_len = data_meta.as_ref().map(std::fs::Metadata::len).unwrap_or(0);
-        let index_len = index_meta.as_ref().map(std::fs::Metadata::len).unwrap_or(0);
-        let index_layout = std::fs::File::open(index_path)
+        let data_len = data_meta.as_ref().map(fs::Metadata::len).unwrap_or(0);
+        let index_len = index_meta.as_ref().map(fs::Metadata::len).unwrap_or(0);
+        let index_layout = fs::File::open(index_path)
             .ok()
             .and_then(|mut index| SidecarIndexLayout::read_from(&mut index, index_len).ok());
         let index_entry_pos =
             index_layout.and_then(|layout| layout.entry_position(lane_block_height));
         let index_entry_bytes = index_entry_pos.and_then(|pos| {
-            let mut file = std::fs::File::open(index_path).ok()?;
+            let mut file = fs::File::open(index_path).ok()?;
             let mut buf = [0u8; PIPELINE_INDEX_ENTRY_SIZE];
             file.seek(SeekFrom::Start(pos))
                 .and_then(|_| file.read_exact(&mut buf))
@@ -24691,10 +24023,9 @@ impl Kura {
         let tracked_bytes_before = match Self::sidecar_tracked_bytes(data_path, index_path, None) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
-                iroha_logger::warn!(
+                warn!(
                     ?err,
-                    lane_block_height,
-                    "failed to measure lane artifact bytes before write"
+                    lane_block_height, "failed to measure lane artifact bytes before write"
                 );
                 None
             }
@@ -24723,33 +24054,33 @@ impl Kura {
             Self::sidecar_tracked_bytes(&checkpoint.data_path, &checkpoint.index_path, None).ok();
 
         if checkpoint.data_existed {
-            let data = std::fs::OpenOptions::new()
+            let data = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(&checkpoint.data_path)
-                .map_err(|err| Error::IO(err, checkpoint.data_path.clone()))?;
+                .map_err(io_error_at(&checkpoint.data_path))?;
             data.set_len(checkpoint.data_len)
-                .map_err(|err| Error::IO(err, checkpoint.data_path.clone()))?;
+                .map_err(io_error_at(&checkpoint.data_path))?;
             data.sync_data()
-                .map_err(|err| Error::IO(err, checkpoint.data_path.clone()))?;
-        } else if let Err(err) = std::fs::remove_file(&checkpoint.data_path)
+                .map_err(io_error_at(&checkpoint.data_path))?;
+        } else if let Err(err) = fs::remove_file(&checkpoint.data_path)
             && err.kind() != ErrorKind::NotFound
         {
             return Err(Error::IO(err, checkpoint.data_path.clone()));
         }
 
         if checkpoint.index_existed {
-            let mut index = std::fs::OpenOptions::new()
+            let mut index = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&checkpoint.index_path)
-                .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                .map_err(io_error_at(&checkpoint.index_path))?;
             let current_len = index
                 .metadata()
-                .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?
+                .map_err(io_error_at(&checkpoint.index_path))?
                 .len();
             let current_layout = SidecarIndexLayout::read_from(&mut index, current_len).ok();
             let layout_changed =
@@ -24768,54 +24099,49 @@ impl Kura {
                 if before.entry_count == 0 {
                     index
                         .set_len(0)
-                        .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                        .map_err(io_error_at(&checkpoint.index_path))?;
                     index
                         .sync_data()
-                        .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                        .map_err(io_error_at(&checkpoint.index_path))?;
                 } else {
                     let source_pos =
                         current.entry_position(before.base_height).ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "rebased sidecar index no longer contains checkpoint base",
-                                ),
-                                checkpoint.index_path.clone(),
+                            io_error_kind_at(
+                                &checkpoint.index_path,
+                                ErrorKind::InvalidData,
+                                "rebased sidecar index no longer contains checkpoint base",
                             )
                         })?;
                     let old_entries_len = before
                         .entry_count
                         .checked_mul(PIPELINE_INDEX_ENTRY_SIZE_U64)
                         .ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "checkpoint sidecar entry length overflows",
-                                ),
-                                checkpoint.index_path.clone(),
+                            io_error_kind_at(
+                                &checkpoint.index_path,
+                                ErrorKind::InvalidData,
+                                "checkpoint sidecar entry length overflows",
                             )
                         })?;
                     let temp_path = checkpoint.index_path.with_extension("index.rollback.tmp");
-                    if let Err(err) = std::fs::remove_file(&temp_path)
+                    if let Err(err) = fs::remove_file(&temp_path)
                         && err.kind() != ErrorKind::NotFound
                     {
                         return Err(Error::IO(err, temp_path));
                     }
-                    let mut temp = std::fs::OpenOptions::new()
+                    let mut temp = fs::OpenOptions::new()
                         .create_new(true)
                         .read(true)
                         .write(true)
                         .open(&temp_path)
-                        .map_err(|err| Error::IO(err, temp_path.clone()))?;
-                    let rebuild_result = (|| -> std::io::Result<()> {
+                        .map_err(io_error_at(&temp_path))?;
+                    let rebuild_result = (|| -> io::Result<()> {
                         if before.is_based() {
                             temp.write_all(&SidecarIndexLayout::base_header(before.base_height))?;
                         }
                         index.seek(SeekFrom::Start(source_pos))?;
-                        let copied =
-                            std::io::copy(&mut (&mut index).take(old_entries_len), &mut temp)?;
+                        let copied = io::copy(&mut (&mut index).take(old_entries_len), &mut temp)?;
                         if copied != old_entries_len {
-                            return Err(std::io::Error::new(
+                            return Err(io::Error::new(
                                 ErrorKind::UnexpectedEof,
                                 "rebased sidecar index ended during checkpoint restore",
                             ));
@@ -24826,7 +24152,7 @@ impl Kura {
                     })();
                     if let Err(err) = rebuild_result {
                         drop(temp);
-                        let _ = std::fs::remove_file(&temp_path);
+                        let _ = fs::remove_file(&temp_path);
                         return Err(Error::IO(err, checkpoint.index_path.clone()));
                     }
                     drop(temp);
@@ -24842,37 +24168,37 @@ impl Kura {
                         "lane block artifact",
                         "rollback index",
                     ) {
-                        let _ = std::fs::remove_file(&temp_path);
-                        return Err(Error::IO(
-                            std::io::Error::other("failed to restore rebased lane artifact index"),
-                            checkpoint.index_path.clone(),
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(io_other_at(
+                            &checkpoint.index_path,
+                            "failed to restore rebased lane artifact index",
                         ));
                     }
                 }
             } else {
                 index
                     .set_len(checkpoint.index_len)
-                    .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                    .map_err(io_error_at(&checkpoint.index_path))?;
                 if let (Some(pos), Some(bytes)) =
                     (checkpoint.index_entry_pos, checkpoint.index_entry_bytes)
                 {
                     index
                         .seek(SeekFrom::Start(pos))
                         .and_then(|_| index.write_all(&bytes))
-                        .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                        .map_err(io_error_at(&checkpoint.index_path))?;
                 }
                 index
                     .sync_data()
-                    .map_err(|err| Error::IO(err, checkpoint.index_path.clone()))?;
+                    .map_err(io_error_at(&checkpoint.index_path))?;
             }
-        } else if let Err(err) = std::fs::remove_file(&checkpoint.index_path)
+        } else if let Err(err) = fs::remove_file(&checkpoint.index_path)
             && err.kind() != ErrorKind::NotFound
         {
             return Err(Error::IO(err, checkpoint.index_path.clone()));
         }
 
         if let Some(parent) = checkpoint.data_path.parent() {
-            sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(parent))?;
         }
 
         if let (Some(after_write), Some(before_write)) =
@@ -25008,10 +24334,9 @@ impl Kura {
             ));
         }
         let file = Self::open_bound_progress_file(&namespace, &frontier_path, &metadata)?;
-        file.sync_all()
-            .map_err(|error| Error::IO(error, frontier_path.clone()))?;
+        file.sync_all().map_err(io_error_at(&frontier_path))?;
         Self::sync_bound_progress_intent_directories(&namespace)
-            .map_err(|error| Error::IO(error, frontier_path.clone()))?;
+            .map_err(io_error_at(&frontier_path))?;
         self.confirm_latest_certified_lane_block_frontier_read_locked(entry, expected)
     }
 
@@ -25105,7 +24430,7 @@ impl Kura {
             .saturating_add(Self::file_len_or_zero(&build_path)?);
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         let mut build = Self::create_new_bound_progress_temp(&namespace, &build_path)
-            .map_err(|error| Error::IO(error, build_path.clone()))?;
+            .map_err(io_error_at(&build_path))?;
         if let Err(error) = build
             .write_all(&bytes)
             .and_then(|()| build.flush())
@@ -25219,12 +24544,10 @@ impl Kura {
                     existing_bound,
                     "certified lane block frontier recovery",
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::WouldBlock,
-                            "failed to make frontier-backed certified lane block pair durable",
-                        ),
-                        data_path,
+                    return Err(io_error_kind_at(
+                        &data_path,
+                        ErrorKind::WouldBlock,
+                        "failed to make frontier-backed certified lane block pair durable",
                     ));
                 }
                 self.note_certified_frontier_pair_durability(lane_id, artifact, existing_bound);
@@ -25270,11 +24593,9 @@ impl Kura {
             SidecarIndexOrigin::FirstWrite,
             &mutation_namespace,
         ) {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "failed to repair certified lane block pair from its durable frontier",
-                ),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to repair certified lane block pair from its durable frontier",
             ));
         }
         let mut pair = self.open_bound_progress_pair(&data_path, &index_path)?;
@@ -25303,11 +24624,9 @@ impl Kura {
             }
         };
         if !recovered {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "repaired certified lane block pair differs from its durable frontier",
-                ),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "repaired certified lane block pair differs from its durable frontier",
             ));
         }
         if let Some(before_bytes) = before_bytes
@@ -25579,13 +24898,13 @@ impl Kura {
                     bound
                         .data
                         .metadata()
-                        .map_err(|error| Error::IO(error, data_path.clone()))?
+                        .map_err(io_error_at(&data_path))?
                         .len()
                         != 0
                         || bound
                             .index
                             .metadata()
-                            .map_err(|error| Error::IO(error, index_path.clone()))?
+                            .map_err(io_error_at(&index_path))?
                             .len()
                             != 0
                 }
@@ -25614,11 +24933,9 @@ impl Kura {
                 // sequence before acknowledging the duplicate and allowing
                 // consensus to retire its volatile reconstruction source.
                 if !self.sync_bound_progress_sidecar(existing_bound, "certified lane block") {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "failed to make existing certified lane block durable",
-                        ),
-                        data_path,
+                    return Err(io_other_at(
+                        &data_path,
+                        "failed to make existing certified lane block durable",
                     ));
                 }
                 existing_exact = true;
@@ -25721,9 +25038,9 @@ impl Kura {
             &mutation_namespace,
         );
         if !wrote {
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist certified lane block"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist certified lane block",
             ));
         }
         if self
@@ -25737,11 +25054,9 @@ impl Kura {
             .as_ref()
             != Some(artifact)
         {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "failed to make certified lane block directory chain durable",
-                ),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to make certified lane block directory chain durable",
             ));
         }
         let mut accounting_complete = before_bytes.is_some();
@@ -25869,13 +25184,13 @@ impl Kura {
                     bound
                         .data
                         .metadata()
-                        .map_err(|error| Error::IO(error, data_path.clone()))?
+                        .map_err(io_error_at(&data_path))?
                         .len()
                         != 0
                         || bound
                             .index
                             .metadata()
-                            .map_err(|error| Error::IO(error, index_path.clone()))?
+                            .map_err(io_error_at(&index_path))?
                             .len()
                             != 0
                 }
@@ -26684,11 +25999,10 @@ impl Kura {
     fn read_autonomous_lifecycle_process_generation_record_for(
         store_root: &Path,
     ) -> Result<Option<(AutonomousLifecycleProcessGenerationRecordV1, Vec<u8>)>> {
-        let entries = std::fs::read_dir(store_root)
-            .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+        let entries = std::fs::read_dir(store_root).map_err(io_error_at(&store_root))?;
         let mut entries_seen = 0_usize;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&store_root))?;
             entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
                     store_root.to_path_buf(),
@@ -26860,8 +26174,7 @@ impl Kura {
                 Err(error) => return Err(Error::IO(error, directory)),
             };
             for directory_entry in directory_entries {
-                let directory_entry =
-                    directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
                 entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
                         directory.clone(),
@@ -26875,9 +26188,7 @@ impl Kura {
                     ));
                 }
                 let path = directory_entry.path();
-                let file_type = directory_entry
-                    .file_type()
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let file_type = directory_entry.file_type().map_err(io_error_at(&path))?;
                 if file_type.is_symlink() {
                     return Err(Self::invalid_lane_artifact_error(
                         path,
@@ -26940,8 +26251,7 @@ impl Kura {
                         "retained autonomous lifecycle evidence is not a regular file",
                     ));
                 }
-                let metadata = std::fs::symlink_metadata(&path)
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
                 if !Self::sidecar_is_single_link(&metadata) {
                     return Err(Self::invalid_lane_artifact_error(
                         path,
@@ -27035,12 +26345,10 @@ impl Kura {
             .map(|(_, bytes)| bytes.as_slice())
             != expected_bytes
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle process generation changed before its atomic claim",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle process generation changed before its atomic claim",
             ));
         }
         if self
@@ -27049,12 +26357,10 @@ impl Kura {
             .map(|(_, bytes)| bytes.as_slice())
             != expected_bytes
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle process generation changed before publication",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle process generation changed before publication",
             ));
         }
         if expected_bytes.is_some() {
@@ -27070,12 +26376,10 @@ impl Kura {
             false,
             AUTONOMOUS_LIFECYCLE_PROCESS_GENERATION_ATOMIC_TEMP_PREFIX,
         )? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle process generation appeared during initial claim",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle process generation appeared during initial claim",
             ));
         }
         let (_, readback) = self
@@ -28538,8 +27842,7 @@ impl Kura {
         let mut related_bytes = 0_u64;
         let mut bootstraps = BTreeMap::new();
         for directory_entry in entries {
-            let directory_entry =
-                directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
             let path = directory_entry.path();
             let name = directory_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -28567,8 +27870,7 @@ impl Kura {
             if !name.starts_with("autonomous_") {
                 continue;
             }
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
@@ -28975,12 +28277,10 @@ impl Kura {
             AUTONOMOUS_LIFECYCLE_BOOTSTRAP_ATOMIC_TEMP_PREFIX,
         )?;
         if !wrote {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle bootstrap appeared during publication",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle bootstrap appeared during publication",
             ));
         }
         self.update_disk_usage_delta(0, next_len);
@@ -29259,9 +28559,8 @@ impl Kura {
         }
         let previous_len = u64::try_from(bytes.len())?;
         let accounting_mutation = self.begin_total_disk_usage_mutation();
-        std::fs::remove_file(&authority.path)
-            .map_err(|error| Error::IO(error, authority.path.clone()))?;
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        std::fs::remove_file(&authority.path).map_err(io_error_at(&authority.path))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         self.update_disk_usage_delta(previous_len, 0);
         self.update_total_disk_usage_delta(previous_len, 0);
         accounting_mutation.finish();
@@ -29691,12 +28990,10 @@ impl Kura {
         Self::validate_autonomous_lifecycle_cursor_process_generation(&process_record, &next)
             .map_err(|message| Self::invalid_lane_artifact_error(lease.path.clone(), message))?;
         if next.binding() != &lease.binding {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "autonomous lifecycle cursor binding drifted from its CAS lease",
-                ),
-                lease.path,
+            return Err(io_error_kind_at(
+                &lease.path,
+                ErrorKind::InvalidInput,
+                "autonomous lifecycle cursor binding drifted from its CAS lease",
             ));
         }
         let _prune_guard = self.prune_lock.lock();
@@ -29719,12 +29016,10 @@ impl Kura {
                     lease.binding.proposal_height,
                 )
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "autonomous lifecycle cursor CAS targets stale lane geometry",
-                ),
-                lease.path,
+            return Err(io_error_kind_at(
+                &lease.path,
+                ErrorKind::InvalidInput,
+                "autonomous lifecycle cursor CAS targets stale lane geometry",
             ));
         }
         let parent = lease.path.parent().ok_or_else(|| {
@@ -29762,12 +29057,10 @@ impl Kura {
         if current_bytes != lease.expected_bytes
             || current_bytes.as_ref().map(Hash::new) != lease.expected_bytes_hash
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle cursor changed after its CAS lease was minted",
-                ),
-                lease.path,
+            return Err(io_error_kind_at(
+                &lease.path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle cursor changed after its CAS lease was minted",
             ));
         }
         let current = current_bytes
@@ -29781,12 +29074,10 @@ impl Kura {
                 .map(AutonomousLifecycleCursorV2::cursor_hash)
                 != lease.cursor_hash
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle cursor logical head differs from its CAS lease",
-                ),
-                lease.path,
+            return Err(io_error_kind_at(
+                &lease.path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle cursor logical head differs from its CAS lease",
             ));
         }
         let latest_process_record = self
@@ -29799,12 +29090,7 @@ impl Kura {
             ));
         }
         Self::validate_autonomous_lifecycle_cursor_successor(&lease, current.as_ref(), &next)
-            .map_err(|message| {
-                Error::IO(
-                    std::io::Error::new(ErrorKind::InvalidInput, message),
-                    lease.path.clone(),
-                )
-            })?;
+            .map_err(|message| io_error_kind_at(&lease.path, ErrorKind::InvalidInput, message))?;
         let next_bytes = next.encode_framed().map_err(Error::NoritoFrame)?;
         let inventory = self.autonomous_lane_attempt_inventory_counts_locked(
             &entry,
@@ -29839,12 +29125,10 @@ impl Kura {
         if replacing_existing {
             self.write_atomic_synced_replace(&lease.path, &next_bytes)?;
         } else if !self.write_atomic_synced_noclobber(&lease.path, &next_bytes)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle cursor appeared during create-if-absent CAS",
-                ),
-                lease.path,
+            return Err(io_error_kind_at(
+                &lease.path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle cursor appeared during create-if-absent CAS",
             ));
         }
         self.update_disk_usage_delta(previous_len, next_len);
@@ -30288,9 +29572,8 @@ impl Kura {
             );
         let remove_temp = || -> Result<()> {
             if self.regular_sidecar_metadata(&temp_path, parent)?.is_some() {
-                std::fs::remove_file(&temp_path)
-                    .map_err(|error| Error::IO(error, temp_path.clone()))?;
-                sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+                std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
+                sync_dir(parent).map_err(io_error_at(&parent))?;
             }
             Ok(())
         };
@@ -30473,8 +29756,7 @@ impl Kura {
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         let operation = (|| -> Result<()> {
             if temp_before.is_some() {
-                std::fs::remove_file(&temp_path)
-                    .map_err(|error| Error::IO(error, temp_path.clone()))?;
+                std::fs::remove_file(&temp_path).map_err(io_error_at(&temp_path))?;
             }
             self.write_atomic_synced_replace(path, &bytes)
         })();
@@ -30950,7 +30232,7 @@ impl Kura {
         };
         let mut files_seen = 0_usize;
         for shard_entry in shard_entries {
-            let shard_entry = shard_entry.map_err(|error| Error::IO(error, blocks_root.clone()))?;
+            let shard_entry = shard_entry.map_err(io_error_at(&blocks_root))?;
             let shard_path = shard_entry.path();
             let shard_name = shard_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -30980,19 +30262,17 @@ impl Kura {
                     "autonomous claim shard name is non-canonical",
                 ));
             }
-            let shard_metadata = std::fs::symlink_metadata(&shard_path)
-                .map_err(|error| Error::IO(error, shard_path.clone()))?;
+            let shard_metadata =
+                std::fs::symlink_metadata(&shard_path).map_err(io_error_at(&shard_path))?;
             if shard_metadata.file_type().is_symlink() || !shard_metadata.file_type().is_dir() {
                 return Err(Self::invalid_lane_artifact_error(
                     shard_path,
                     "autonomous claim shard is not a regular no-follow directory",
                 ));
             }
-            let claim_entries = std::fs::read_dir(&shard_path)
-                .map_err(|error| Error::IO(error, shard_path.clone()))?;
+            let claim_entries = std::fs::read_dir(&shard_path).map_err(io_error_at(&shard_path))?;
             for claim_entry in claim_entries {
-                let claim_entry =
-                    claim_entry.map_err(|error| Error::IO(error, shard_path.clone()))?;
+                let claim_entry = claim_entry.map_err(io_error_at(&shard_path))?;
                 let path = claim_entry.path();
                 let name = claim_entry.file_name().into_string().map_err(|_| {
                     Self::invalid_lane_artifact_error(
@@ -31074,14 +30354,13 @@ impl Kura {
         let temp = std::fs::OpenOptions::new()
             .read(true)
             .open(temp_path)
-            .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
-        temp.sync_all()
-            .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+            .map_err(io_error_at(&temp_path))?;
+        temp.sync_all().map_err(io_error_at(&temp_path))?;
         if !Self::promote_sidecar_temp(temp_path, path, "lane.autonomous_entrypoint_claim", "claim")
         {
-            return Err(Error::IO(
-                std::io::Error::other("failed to promote durable autonomous entrypoint claim"),
-                path.to_path_buf(),
+            return Err(io_other_at(
+                &path,
+                "failed to promote durable autonomous entrypoint claim",
             ));
         }
         Ok(())
@@ -31152,7 +30431,7 @@ impl Kura {
         };
         let mut files_seen = 0_usize;
         for shard_entry in shard_entries {
-            let shard_entry = shard_entry.map_err(|error| Error::IO(error, blocks_root.clone()))?;
+            let shard_entry = shard_entry.map_err(io_error_at(&blocks_root))?;
             let shard_path = shard_entry.path();
             let shard_name = shard_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -31177,20 +30456,18 @@ impl Kura {
                     "autonomous claim shard name is non-canonical",
                 ));
             }
-            let shard_metadata = std::fs::symlink_metadata(&shard_path)
-                .map_err(|error| Error::IO(error, shard_path.clone()))?;
+            let shard_metadata =
+                std::fs::symlink_metadata(&shard_path).map_err(io_error_at(&shard_path))?;
             if shard_metadata.file_type().is_symlink() || !shard_metadata.file_type().is_dir() {
                 return Err(Self::invalid_lane_artifact_error(
                     shard_path,
                     "autonomous claim shard is not a regular no-follow directory",
                 ));
             }
-            let claim_entries = std::fs::read_dir(&shard_path)
-                .map_err(|error| Error::IO(error, shard_path.clone()))?;
+            let claim_entries = std::fs::read_dir(&shard_path).map_err(io_error_at(&shard_path))?;
             let mut shard_mutated = false;
             for claim_entry in claim_entries {
-                let claim_entry =
-                    claim_entry.map_err(|error| Error::IO(error, shard_path.clone()))?;
+                let claim_entry = claim_entry.map_err(io_error_at(&shard_path))?;
                 let path = claim_entry.path();
                 let name = claim_entry.file_name().into_string().map_err(|_| {
                     Self::invalid_lane_artifact_error(
@@ -31449,7 +30726,7 @@ impl Kura {
                 .create_new(true)
                 .write(true)
                 .open(&temp_path)
-                .map_err(|err| Error::IO(err, temp_path.clone()))?;
+                .map_err(io_error_at(&temp_path))?;
             if let Err(err) = temp.write_all(&bytes).and_then(|()| temp.sync_all()) {
                 drop(temp);
                 let _ = std::fs::remove_file(&temp_path);
@@ -33169,8 +32446,7 @@ impl Kura {
             let mut preflight_bytes = 0_u64;
             let mut temporary_paths = Vec::new();
             for directory_entry in directory_entries {
-                let directory_entry =
-                    directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
                 let path = directory_entry.path();
                 let name = directory_entry.file_name().into_string().map_err(|_| {
                     Self::invalid_lane_artifact_error(
@@ -33198,8 +32474,7 @@ impl Kura {
                 if !is_temporary && !name.starts_with("autonomous_") && !bootstrap_quarantine {
                     continue;
                 }
-                let metadata = std::fs::symlink_metadata(&path)
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
                 if metadata.file_type().is_symlink()
                     || !metadata.file_type().is_file()
                     || !Self::sidecar_is_single_link(&metadata)
@@ -33254,8 +32529,8 @@ impl Kura {
                     "autonomous startup inventory directory changed during bounded preflight",
                 ));
             }
-            let directory_entries = std::fs::read_dir(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_entries =
+                std::fs::read_dir(&directory).map_err(io_error_at(&directory))?;
             let mut attempts = BTreeMap::<
                 u64,
                 Vec<(
@@ -33275,8 +32550,7 @@ impl Kura {
             let mut inventory_files = 0_usize;
             let mut inventory_bytes = 0_u64;
             for directory_entry in directory_entries {
-                let directory_entry =
-                    directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
                 let path = directory_entry.path();
                 let name = directory_entry.file_name().into_string().map_err(|_| {
                     Self::invalid_lane_artifact_error(
@@ -33816,8 +33090,7 @@ impl Kura {
                 let accounting_mutation = self.begin_total_disk_usage_mutation();
                 let mut removed_bytes = 0_u64;
                 for (path, expected_metadata) in &temporary_paths {
-                    let current = std::fs::symlink_metadata(path)
-                        .map_err(|error| Error::IO(error, path.clone()))?;
+                    let current = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
                     if !Self::sidecar_file_metadata_unchanged(expected_metadata, &current) {
                         return Err(Self::invalid_lane_artifact_error(
                             path.clone(),
@@ -33831,7 +33104,7 @@ impl Kura {
                         )
                     })?;
                     Self::remove_bound_progress_temp_if_present(&namespace, path)
-                        .map_err(|error| Error::IO(error, path.clone()))?;
+                        .map_err(io_error_at(&path))?;
                 }
                 if !Self::sync_bound_progress_mutation_directories(
                     &namespace,
@@ -33845,11 +33118,8 @@ impl Kura {
                 self.sub_disk_usage_bytes(removed_bytes);
                 accounting_mutation.finish();
             }
-            for directory_entry in std::fs::read_dir(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?
-            {
-                let directory_entry =
-                    directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            for directory_entry in std::fs::read_dir(&directory).map_err(io_error_at(&directory))? {
+                let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
                 let name = directory_entry.file_name();
                 let name = name.to_str().ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
@@ -34566,22 +33836,21 @@ impl Kura {
     ) -> Result<()> {
         let _prune_guard = self.prune_lock.lock();
         self.ensure_prune_recovery_not_required()?;
-        Self::validate_lane_block_execution_input_artifact(input).map_err(|message| {
-            Self::invalid_lane_artifact_error(self.store_root.clone(), message.to_string())
-        })?;
+        Self::validate_lane_block_execution_input_artifact(input)
+            .map_err(|message| Self::lane_error(self.store_root.clone(), message.to_string()))?;
         let descriptor = &input.proposal.descriptor;
         let Some(canonical_input) = self.read_lane_block_execution_input_with_repair_policy(
             descriptor.lane_id,
             descriptor.lane_block_height,
             false,
         ) else {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 self.store_root.clone(),
                 "canonical lane execution input unavailable for preflight",
             ));
         };
         if canonical_input != *input {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 self.store_root.clone(),
                 "lane execution preflight input does not match canonical recovered input",
             ));
@@ -34648,11 +33917,9 @@ impl Kura {
                     &index_path,
                     "lane block execution preflight",
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "failed to make existing lane block execution preflight durable",
-                        ),
-                        data_path,
+                    return Err(io_other_at(
+                        &data_path,
+                        "failed to make existing lane block execution preflight durable",
                     ));
                 }
                 return Ok(());
@@ -34714,9 +33981,9 @@ impl Kura {
             SidecarIndexOrigin::FirstWrite,
         );
         if !wrote {
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist lane block execution preflight"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist lane block execution preflight",
             ));
         }
         let mut accounting_complete = before_bytes.is_some();
@@ -35906,10 +35173,7 @@ impl Kura {
                     &namespace,
                 )
                 .ok_or_else(|| {
-                    Self::invalid_lane_artifact_error(
-                        path,
-                        "Native AMX all-manifest read-back is incomplete",
-                    )
+                    Self::lane_error(path, "Native AMX all-manifest read-back is incomplete")
                 })?;
             if durable != *expected
                 || !self
@@ -35917,7 +35181,7 @@ impl Kura {
                         &durable,
                     )
             {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     namespace.data_path.clone(),
                     "Native AMX all-manifest read-back differs from authenticated plan evidence",
                 ));
@@ -37449,11 +36713,10 @@ impl Kura {
                     "Native AMX startup evidence does not share one descriptor-bound directory",
                 ));
             }
-            for directory_entry in std::fs::read_dir(&evidence_directory)
-                .map_err(|error| Error::IO(error, evidence_directory.clone()))?
+            for directory_entry in
+                std::fs::read_dir(&evidence_directory).map_err(io_error_at(&evidence_directory))?
             {
-                let directory_entry = directory_entry
-                    .map_err(|error| Error::IO(error, evidence_directory.clone()))?;
+                let directory_entry = directory_entry.map_err(io_error_at(&evidence_directory))?;
                 if directory_entry
                     .file_name()
                     .to_string_lossy()
@@ -38345,11 +37608,9 @@ impl Kura {
                 if !self
                     .sync_bound_progress_sidecar(&existing_bound, "lane block application receipt")
                 {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "failed to make existing lane application receipt durable",
-                        ),
-                        data_path,
+                    return Err(io_other_at(
+                        &data_path,
+                        "failed to make existing lane application receipt durable",
                     ));
                 }
                 self.reconcile_post_wsv_lane_artifact_budget_for_receipt_locked(
@@ -38446,9 +37707,9 @@ impl Kura {
             &mutation_namespace,
         );
         if !wrote {
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist lane block application receipt"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist lane block application receipt",
             ));
         }
         if self
@@ -38462,11 +37723,9 @@ impl Kura {
             .as_ref()
             != Some(artifact)
         {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "failed to make lane application receipt directory chain durable",
-                ),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to make lane application receipt directory chain durable",
             ));
         }
         let mut accounting_complete = before_bytes.is_some();
@@ -38651,33 +37910,11 @@ impl Kura {
         lane_id: LaneId,
         lane_block_height: u64,
     ) -> Option<LaneBlockApplicationReceiptArtifact> {
-        let _geometry_guard = self.lane_geometry_lock.lock();
-        let entry = self.lane_storage_entry(lane_id).ok()?;
-        let (data_path, index_path) =
-            Self::lane_block_application_receipt_paths_for_entry(&entry, &self.store_root);
-        let _guard = self.sidecar_lock.lock();
-        if self.prune_recovery_is_required() {
-            return None;
-        }
-        let artifact = self
-            .read_lane_block_application_receipt_from_paths_durability_attested_locked(
-                entry.lane_id,
-                lane_block_height,
-                &data_path,
-                &index_path,
-                false,
-            )?;
-        if let Err(error) = self.require_active_lane_artifact(&entry, &artifact.proposal.descriptor)
-        {
-            iroha_logger::warn!(
-                ?error,
-                lane = %entry.lane_id.as_u32(),
-                lane_block_height,
-                "durability-attested lane application receipt targets stale lane geometry"
-            );
-            return None;
-        }
-        Some(artifact)
+        self.read_active_lane_block_application_receipt_structural(
+            lane_id,
+            lane_block_height,
+            false,
+        )
     }
 
     /// Return all valid direct-execution lane-block application receipts.
@@ -39145,27 +38382,24 @@ impl Kura {
         removal_budget: usize,
     ) -> Result<bool> {
         if removal_budget == 0 {
-            return Err(Self::invalid_lane_artifact_error(
+            return Err(Self::lane_error(
                 Self::lane_artifact_dir(&entry.blocks_dir(&self.store_root)),
                 "lane terminal auxiliary cleanup requires a non-zero mutation budget",
             ));
         }
         let directory = Self::lane_artifact_dir(&entry.blocks_dir(&self.store_root));
-        let directory_entries =
-            std::fs::read_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        let directory_entries = fs::read_dir(&directory).map_err(io_error_at(&directory))?;
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         let mut removed_bytes = 0_u64;
         let mut removed_any = false;
         let mut complete = true;
         let mut removals = 0_usize;
         for directory_entry in directory_entries {
-            let directory_entry =
-                directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
             let path = directory_entry.path();
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink() {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     path,
                     "lane terminal auxiliary-file cleanup found a symlink",
                 ));
@@ -39180,12 +38414,12 @@ impl Kura {
                 continue;
             }
             if !metadata.file_type().is_file() || !Self::sidecar_is_single_link(&metadata) {
-                return Err(Self::invalid_lane_artifact_error(
+                return Err(Self::lane_error(
                     path,
                     "lane terminal auxiliary artifact is not a single-link regular file",
                 ));
             }
-            std::fs::remove_file(&path).map_err(|error| Error::IO(error, path))?;
+            fs::remove_file(&path).map_err(io_error_owned_at(path))?;
             removed_bytes = removed_bytes.saturating_add(metadata.len());
             removed_any = true;
             removals = removals.saturating_add(1);
@@ -39201,13 +38435,12 @@ impl Kura {
             && pointer.lane_block_height <= terminal_height
         {
             let bytes = Self::file_len_or_zero(&route_latest)?;
-            std::fs::remove_file(&route_latest)
-                .map_err(|error| Error::IO(error, route_latest.clone()))?;
+            fs::remove_file(&route_latest).map_err(io_error_at(&route_latest))?;
             removed_bytes = removed_bytes.saturating_add(bytes);
             removed_any = true;
         }
         if removed_any {
-            sync_dir(&directory).map_err(|error| Error::IO(error, directory))?;
+            sync_dir(&directory).map_err(io_error_owned_at(directory))?;
             self.sub_disk_usage_bytes(removed_bytes);
         }
         accounting_mutation.finish();
@@ -40422,12 +39655,13 @@ impl BlockStore {
             &self.path_to_blockchain,
         )?
         .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "canonical block directory is missing"),
-                self.path_to_blockchain.clone(),
+            io_error_kind_at(
+                &self.path_to_blockchain,
+                ErrorKind::NotFound,
+                "canonical block directory is missing",
             )
         })?;
-        match std::fs::create_dir(&self.da_blocks_dir) {
+        match fs::create_dir(&self.da_blocks_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(Error::MkDir(error, self.da_blocks_dir.clone())),
@@ -40437,28 +39671,23 @@ impl BlockStore {
             &self.path_to_blockchain,
         )?
         .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "canonical block directory disappeared while creating the DA cache",
-                ),
-                self.path_to_blockchain.clone(),
+            io_error_kind_at(
+                &self.path_to_blockchain,
+                ErrorKind::NotFound,
+                "canonical block directory disappeared while creating the DA cache",
             )
         })?;
         if !Kura::sidecar_metadata_same_object(&root_before, &root_after)
             || Kura::canonical_sidecar_directory_for(&self.path_to_blockchain, &self.da_blocks_dir)?
                 .is_none()
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "DA cache directory changed identity during creation",
-                ),
-                self.da_blocks_dir.clone(),
+            return Err(io_error_kind_at(
+                &self.da_blocks_dir,
+                ErrorKind::InvalidData,
+                "DA cache directory changed identity during creation",
             ));
         }
-        sync_dir(&self.path_to_blockchain)
-            .map_err(|error| Error::IO(error, self.path_to_blockchain.clone()))
+        sync_dir(&self.path_to_blockchain).map_err(io_error_at(&self.path_to_blockchain))
     }
 
     fn eviction_compaction_stage_path(&self) -> PathBuf {
@@ -40477,9 +39706,10 @@ impl BlockStore {
     }
 
     fn invalid_eviction_compaction_stage(&self, message: impl Into<String>) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidData, message.into()),
-            self.eviction_compaction_stage_path(),
+        io_error_kind_at(
+            &(self.eviction_compaction_stage_path()),
+            ErrorKind::InvalidData,
+            message.into(),
         )
     }
 
@@ -40509,55 +39739,42 @@ impl BlockStore {
     }
 
     fn eviction_file_digest(path: &Path) -> Result<(u64, Hash)> {
-        let before = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let before = fs::symlink_metadata(path).map_err(io_error_at(path))?;
         if before.file_type().is_symlink()
             || !before.is_file()
             || !Kura::sidecar_is_single_link(&before)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "eviction file digest target is not a single-link regular file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "eviction file digest target is not a single-link regular file",
             ));
         }
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .read(true)
             .open(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(path))?;
+        let opened = file.metadata().map_err(io_error_at(path))?;
         if !opened.is_file() || !Kura::sidecar_file_metadata_unchanged(&before, &opened) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "eviction file changed while it was opened for hashing",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "eviction file changed while it was opened for hashing",
             ));
         }
 
         let total = before.len();
-        let digest = Self::eviction_reader_digest(&mut file, total)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let digest = Self::eviction_reader_digest(&mut file, total).map_err(io_error_at(path))?;
 
-        let after_handle = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let after_path = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let after_handle = file.metadata().map_err(io_error_at(path))?;
+        let after_path = fs::symlink_metadata(path).map_err(io_error_at(path))?;
         if !Kura::sidecar_file_metadata_unchanged(&before, &after_handle)
             || !Kura::sidecar_file_metadata_unchanged(&before, &after_path)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "eviction file changed while it was being hashed",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "eviction file changed while it was being hashed",
             ));
         }
         Ok((total, digest))
@@ -40568,15 +39785,13 @@ impl BlockStore {
         expected_len: u64,
         expected_digest: Hash,
     ) -> Result<bool> {
-        match std::fs::symlink_metadata(path) {
+        match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "eviction compaction file is not a regular file",
-                        ),
-                        path.to_path_buf(),
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "eviction compaction file is not a regular file",
                     ));
                 }
                 if metadata.len() != expected_len {
@@ -40678,13 +39893,12 @@ impl BlockStore {
             })
             .is_ok()
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected eviction-stage durability failure"),
-                path,
+            return Err(io_other_at(
+                &path,
+                "injected eviction-stage durability failure",
             ));
         }
-        let before =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        let before = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         if before.file_type().is_symlink()
             || !before.is_file()
             || !Kura::sidecar_is_single_link(&before)
@@ -40696,34 +39910,28 @@ impl BlockStore {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .open(&path)
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        let opened = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
+        let opened = file.metadata().map_err(io_error_at(&path))?;
         if !Kura::sidecar_file_metadata_unchanged(&before, &opened) {
             return Err(self.invalid_eviction_compaction_stage(
                 "eviction compaction stage changed while opening for sync",
             ));
         }
-        file.sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        let after =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        file.sync_all().map_err(io_error_at(&path))?;
+        let after = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         if !Kura::sidecar_file_metadata_unchanged(&before, &after) {
             return Err(self.invalid_eviction_compaction_stage(
                 "eviction compaction stage changed while being synchronized",
             ));
         }
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "eviction compaction stage has no parent",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "eviction compaction stage has no parent",
             )
         })?;
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         if self.read_eviction_compaction_stage()?.as_ref() != Some(expected) {
             return Err(self.invalid_eviction_compaction_stage(
                 "eviction compaction stage changed after durability acknowledgement",
@@ -40741,12 +39949,10 @@ impl BlockStore {
             ));
         }
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "eviction compaction stage has no parent",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "eviction compaction stage has no parent",
             )
         })?;
         let bytes = norito::encode_canonical(stage).map_err(Error::NoritoFrame)?;
@@ -40758,13 +39964,13 @@ impl BlockStore {
         let mut temporary = tempfile::Builder::new()
             .prefix(".kura-eviction-stage-")
             .tempfile_in(parent)
-            .map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            .map_err(io_error_at(&parent))?;
         temporary
             .as_file_mut()
             .write_all(&bytes)
             .and_then(|()| temporary.as_file_mut().flush())
             .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
         let persisted = temporary
             .persist_noclobber(&path)
             .map_err(|error| Error::IO(error.error, path.clone()))?;
@@ -40786,8 +39992,7 @@ impl BlockStore {
         let removed = self.remove_eviction_compaction_path(&data)?
             | self.remove_eviction_compaction_path(&index)?;
         if removed {
-            sync_dir(&self.path_to_blockchain)
-                .map_err(|error| Error::IO(error, self.path_to_blockchain.clone()))?;
+            sync_dir(&self.path_to_blockchain).map_err(io_error_at(&self.path_to_blockchain))?;
         }
         Ok(())
     }
@@ -40837,12 +40042,10 @@ impl BlockStore {
         let mut cursor = bytes.as_slice();
         let record = KuraV2FinalityRecord::decode_all(&mut cursor).map_err(Error::NoritoFrame)?;
         if record.encode() != bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "v2 finality record is not canonically encoded",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "v2 finality record is not canonically encoded",
             ));
         }
         Kura::validate_v2_finality_record_at(&path, height, canonical_hash, &record)?;
@@ -41067,13 +40270,11 @@ impl BlockStore {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(Error::IO(error, live_path.to_path_buf())),
             }
-            std::fs::rename(temp_path, live_path)
-                .map_err(|error| Error::IO(error, live_path.to_path_buf()))
+            std::fs::rename(temp_path, live_path).map_err(io_error_at(&live_path))
         }
         #[cfg(not(windows))]
         {
-            std::fs::rename(temp_path, live_path)
-                .map_err(|error| Error::IO(error, live_path.to_path_buf()))
+            std::fs::rename(temp_path, live_path).map_err(io_error_at(&live_path))
         }
     }
 
@@ -41106,11 +40307,9 @@ impl BlockStore {
             .crash_next_eviction_after_stage
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected abrupt stop after eviction compaction stage publication",
-                ),
-                self.eviction_compaction_stage_path(),
+            return Err(io_other_at(
+                &(self.eviction_compaction_stage_path()),
+                "injected abrupt stop after eviction compaction stage publication",
             ));
         }
 
@@ -41130,9 +40329,9 @@ impl BlockStore {
             .crash_next_eviction_after_data_promotion
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected abrupt stop after eviction data-file promotion"),
-                self.eviction_compaction_stage_path(),
+            return Err(io_other_at(
+                &(self.eviction_compaction_stage_path()),
+                "injected abrupt stop after eviction data-file promotion",
             ));
         }
         self.promote_eviction_compaction_file(
@@ -41146,21 +40345,19 @@ impl BlockStore {
             .crash_next_eviction_after_index_promotion
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected abrupt stop after eviction index-file promotion"),
-                self.eviction_compaction_stage_path(),
+            return Err(io_other_at(
+                &(self.eviction_compaction_stage_path()),
+                "injected abrupt stop after eviction index-file promotion",
             ));
         }
-        sync_dir(&self.path_to_blockchain)
-            .map_err(|error| Error::IO(error, self.path_to_blockchain.clone()))?;
+        sync_dir(&self.path_to_blockchain).map_err(io_error_at(&self.path_to_blockchain))?;
         self.validate_eviction_compaction_result(&stage)?;
         let stage_path = self.eviction_compaction_stage_path();
         let removed = self.remove_eviction_compaction_path(&data_temp)?
             | self.remove_eviction_compaction_path(&index_temp)?
             | self.remove_eviction_compaction_path(&stage_path)?;
         if removed {
-            sync_dir(&self.path_to_blockchain)
-                .map_err(|error| Error::IO(error, self.path_to_blockchain.clone()))?;
+            sync_dir(&self.path_to_blockchain).map_err(io_error_at(&self.path_to_blockchain))?;
         }
         self.fsync.clear();
         self.drop_cached_handles();
@@ -41190,12 +40387,7 @@ impl BlockStore {
             &self.da_blocks_dir,
             usize::try_from(STRICT_INIT_MAX_BLOCK_BYTES)?,
         )?
-        .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "DA block cache is missing"),
-                path.clone(),
-            )
-        })?;
+        .ok_or_else(|| io_error_kind_at(&path, ErrorKind::NotFound, "DA block cache is missing"))?;
         if expected_len > 0 && u64::try_from(bytes.len())? != expected_len {
             warn!(
                 height,
@@ -41218,20 +40410,19 @@ impl BlockStore {
         self.ensure_da_blocks_dir()?;
         let path = self.da_block_path(height);
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "DA sidecar path has no parent directory",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "DA sidecar path has no parent directory",
             )
         })?;
         let (canonical_parent, parent_before) =
             Kura::canonical_sidecar_directory_for(&self.path_to_blockchain, parent)?.ok_or_else(
                 || {
-                    Error::IO(
-                        std::io::Error::new(ErrorKind::NotFound, "DA cache directory is missing"),
-                        parent.to_path_buf(),
+                    io_error_kind_at(
+                        &parent,
+                        ErrorKind::NotFound,
+                        "DA cache directory is missing",
                     )
                 },
             )?;
@@ -41239,60 +40430,46 @@ impl BlockStore {
         let mut temporary = tempfile::Builder::new()
             .prefix(".kura-da-")
             .tempfile_in(&canonical_parent)
-            .map_err(|error| Error::IO(error, canonical_parent.clone()))?;
+            .map_err(io_error_at(&canonical_parent))?;
         let (_, parent_after_create) =
             Kura::canonical_sidecar_directory_for(&self.path_to_blockchain, parent)?.ok_or_else(
                 || {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "DA cache directory disappeared while creating a temporary file",
-                        ),
-                        parent.to_path_buf(),
+                    io_error_kind_at(
+                        &parent,
+                        ErrorKind::NotFound,
+                        "DA cache directory disappeared while creating a temporary file",
                     )
                 },
             )?;
         if !Kura::sidecar_metadata_same_object(&parent_before, &parent_after_create) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "DA cache directory changed while creating a temporary file",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::InvalidData,
+                "DA cache directory changed while creating a temporary file",
             ));
         }
         temporary
             .as_file_mut()
             .write_all(bytes)
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
         temporary
             .as_file_mut()
             .flush()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
+        temporary.as_file().sync_all().map_err(io_error_at(&path))?;
         let persisted = temporary
             .persist(&path)
             .map_err(|error| Error::IO(error.error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        let persisted_metadata = persisted
-            .metadata()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        let path_metadata =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        persisted.sync_all().map_err(io_error_at(&path))?;
+        let persisted_metadata = persisted.metadata().map_err(io_error_at(&path))?;
+        let path_metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         let (_, parent_after_persist) =
             Kura::canonical_sidecar_directory_for(&self.path_to_blockchain, parent)?.ok_or_else(
                 || {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "DA cache directory disappeared after publication",
-                        ),
-                        parent.to_path_buf(),
+                    io_error_kind_at(
+                        &parent,
+                        ErrorKind::NotFound,
+                        "DA cache directory disappeared after publication",
                     )
                 },
             )?;
@@ -41302,15 +40479,13 @@ impl BlockStore {
             || !Kura::sidecar_file_metadata_unchanged(&persisted_metadata, &path_metadata)
             || persisted_metadata.len() != u64::try_from(bytes.len())?
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "DA cache changed during durable publication",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "DA cache changed during durable publication",
             ));
         }
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(parent))?;
         let readback = Kura::read_regular_sidecar_bytes_for(
             &self.path_to_blockchain,
             &path,
@@ -41318,18 +40493,17 @@ impl BlockStore {
             bytes.len(),
         )?
         .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "DA cache disappeared after sync"),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "DA cache disappeared after sync",
             )
         })?;
         if readback != bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "DA cache readback differs from the published block wire",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "DA cache readback differs from the published block wire",
             ));
         }
         Ok(())
@@ -41346,32 +40520,27 @@ impl BlockStore {
         else {
             return Ok(());
         };
-        match std::fs::remove_file(&path) {
+        match fs::remove_file(&path) {
             Ok(()) => {
                 let (_, parent_after) = Kura::canonical_sidecar_directory_for(
                     &self.path_to_blockchain,
                     &self.da_blocks_dir,
                 )?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::NotFound,
-                            "DA cache directory disappeared during removal",
-                        ),
-                        self.da_blocks_dir.clone(),
+                    io_error_kind_at(
+                        &self.da_blocks_dir,
+                        ErrorKind::NotFound,
+                        "DA cache directory disappeared during removal",
                     )
                 })?;
                 if !Kura::sidecar_metadata_same_object(&before.directory, &parent_after) {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "DA cache directory changed during removal",
-                        ),
-                        self.da_blocks_dir.clone(),
+                    return Err(io_error_kind_at(
+                        &self.da_blocks_dir,
+                        ErrorKind::InvalidData,
+                        "DA cache directory changed during removal",
                     ));
                 }
-                sync_dir(&self.da_blocks_dir)
-                    .map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?;
+                sync_dir(&self.da_blocks_dir).map_err(io_error_at(&self.da_blocks_dir))?;
                 Ok(())
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Err(Error::IO(err, path)),
@@ -41417,9 +40586,10 @@ impl BlockStore {
     }
 
     fn invalid_da_block_rewrite_stage(&self, message: impl Into<String>) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidData, message.into()),
-            self.da_block_rewrite_stage_path(),
+        io_error_kind_at(
+            &(self.da_block_rewrite_stage_path()),
+            ErrorKind::InvalidData,
+            message.into(),
         )
     }
 
@@ -41438,7 +40608,7 @@ impl BlockStore {
                 "DA block rewrite stage is not a bounded regular file",
             ));
         }
-        let bytes = std::fs::read(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        let bytes = std::fs::read(&path).map_err(io_error_at(&path))?;
         let stage = norito::decode_canonical::<DaBlockRewriteStageV1>(&bytes)
             .map_err(|error| Error::NoritoFrame(error.into()))?;
         self.validate_da_block_rewrite_stage(&stage)?;
@@ -41562,12 +40732,13 @@ impl BlockStore {
         self.validate_da_block_rewrite_stage(stage)?;
         let path = self.da_block_rewrite_stage_path();
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, "rewrite stage has no parent"),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "rewrite stage has no parent",
             )
         })?;
-        std::fs::create_dir_all(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        std::fs::create_dir_all(parent).map_err(io_error_at(&parent))?;
         let bytes = norito::encode_canonical(stage).map_err(Error::NoritoFrame)?;
         if u64::try_from(bytes.len())? > MAX_DA_BLOCK_REWRITE_STAGE_BYTES {
             return Err(self.invalid_da_block_rewrite_stage(
@@ -41577,20 +40748,18 @@ impl BlockStore {
         let mut temporary = tempfile::Builder::new()
             .prefix(".kura-da-rewrite-")
             .tempfile_in(parent)
-            .map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            .map_err(io_error_at(&parent))?;
         temporary
             .as_file_mut()
             .write_all(&bytes)
             .and_then(|()| temporary.as_file_mut().flush())
             .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
         let persisted = temporary
             .persist(&path)
             .map_err(|error| Error::IO(error.error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        persisted.sync_all().map_err(io_error_at(&path))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         Ok(())
     }
 
@@ -41599,7 +40768,7 @@ impl BlockStore {
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
-                    sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+                    sync_dir(parent).map_err(io_error_at(&parent))?;
                 }
                 Ok(())
             }
@@ -41884,9 +41053,9 @@ impl BlockStore {
             .fail_next_da_rewrite_recovery
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected DA rewrite recovery failure"),
-                self.da_block_rewrite_stage_path(),
+            return Err(io_other_at(
+                &(self.da_block_rewrite_stage_path()),
+                "injected DA rewrite recovery failure",
             ));
         }
         let marker = self.read_commit_marker()?.ok_or_else(|| {
@@ -41910,33 +41079,10 @@ impl BlockStore {
     }
 
     fn prune_da_block_files_above(&self, height: u64) -> Result<()> {
-        if self.da_blocks_dir.as_os_str().is_empty() || !self.da_blocks_dir.exists() {
+        if self.da_blocks_dir.as_os_str().is_empty() {
             return Ok(());
         }
-
-        for entry in std::fs::read_dir(&self.da_blocks_dir)
-            .map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?
-        {
-            let entry = entry.map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?;
-            let path = entry.path();
-            let Some(sidecar_height) = numbered_norito_sidecar_height(&path) else {
-                continue;
-            };
-            if sidecar_height > height {
-                let file_type = entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?;
-                if !file_type.is_file() && !file_type.is_symlink() {
-                    return Err(Error::PruneIntentConflict(format!(
-                        "DA sidecar suffix entry {} is not removable as a file",
-                        path.display()
-                    )));
-                }
-                std::fs::remove_file(&path).map_err(|err| Error::IO(err, path))?;
-            }
-        }
-
-        sync_dir(&self.da_blocks_dir).map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?;
+        let _ = Kura::prune_numbered_suffix(&self.da_blocks_dir, height, "DA sidecar")?;
         Ok(())
     }
 
@@ -41987,7 +41133,7 @@ impl BlockStore {
             }
         }
         if let Some(parent) = path.parent() {
-            sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+            sync_dir(parent).map_err(io_error_at(&parent))?;
         }
         Ok(())
     }
@@ -42015,62 +41161,51 @@ impl BlockStore {
         );
         let bytes = norito::encode_canonical(&marker).map_err(Error::NoritoFrame)?;
         if bytes.len() > MAX_VERIFIED_SNAPSHOT_TAIL_MARKER_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "verified snapshot tail marker exceeds its hard byte limit",
-                ),
-                self.verified_snapshot_tail_marker_path(),
+            return Err(io_error_kind_at(
+                &(self.verified_snapshot_tail_marker_path()),
+                ErrorKind::InvalidInput,
+                "verified snapshot tail marker exceeds its hard byte limit",
             ));
         }
         let path = self.verified_snapshot_tail_marker_path();
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "verified snapshot tail marker has no parent",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "verified snapshot tail marker has no parent",
             )
         })?;
         let Some((canonical_parent, parent_before)) =
             Kura::canonical_sidecar_directory_for(&self.path_to_blockchain, parent)?
         else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "verified snapshot tail marker parent is missing",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::NotFound,
+                "verified snapshot tail marker parent is missing",
             ));
         };
         let _ = Kura::regular_sidecar_metadata_for(&self.path_to_blockchain, &path, parent)?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".verified-snapshot-tail-")
             .tempfile_in(&canonical_parent)
-            .map_err(|error| Error::IO(error, canonical_parent.clone()))?;
+            .map_err(io_error_at(&canonical_parent))?;
         temporary
             .as_file_mut()
             .write_all(&bytes)
             .and_then(|()| temporary.as_file_mut().flush())
             .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
         let persisted = temporary
             .persist(&path)
             .map_err(|error| Error::IO(error.error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
-        let parent_after = std::fs::symlink_metadata(parent)
-            .map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        persisted.sync_all().map_err(io_error_at(&path))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
+        let parent_after = std::fs::symlink_metadata(parent).map_err(io_error_at(&parent))?;
         if !Kura::sidecar_metadata_same_object(&parent_before, &parent_after) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "verified snapshot tail marker parent changed during publication",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::InvalidData,
+                "verified snapshot tail marker parent changed during publication",
             ));
         }
         let Some(readback) = Kura::read_regular_sidecar_bytes_for(
@@ -42080,21 +41215,17 @@ impl BlockStore {
             MAX_VERIFIED_SNAPSHOT_TAIL_MARKER_BYTES,
         )?
         else {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "verified snapshot tail marker disappeared after publication",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "verified snapshot tail marker disappeared after publication",
             ));
         };
         if readback != bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "verified snapshot tail marker readback differs from its publication",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "verified snapshot tail marker readback differs from its publication",
             ));
         }
         Ok(())
@@ -42257,29 +41388,22 @@ impl BlockStore {
             || before.len()
                 > u64::try_from(MAX_VERIFIED_SNAPSHOT_TAIL_MARKER_BYTES).unwrap_or(u64::MAX)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "block commit marker is not a bounded single-link regular file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "block commit marker is not a bounded single-link regular file",
             ));
         }
-        let mut file =
-            std::fs::File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened_before = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let mut file = std::fs::File::open(path).map_err(io_error_at(&path))?;
+        let opened_before = file.metadata().map_err(io_error_at(&path))?;
         if !opened_before.is_file()
             || !Kura::sidecar_is_single_link(&opened_before)
             || !Kura::sidecar_metadata_same_object(&before, &opened_before)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "block commit marker changed while being opened",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "block commit marker changed while being opened",
             ));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(before.len())?);
@@ -42290,12 +41414,9 @@ impl BlockStore {
                     .saturating_add(1),
             )
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened_after = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let after = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let opened_after = file.metadata().map_err(io_error_at(&path))?;
+        let after = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != before.len()
             || after.file_type().is_symlink()
             || !after.file_type().is_file()
@@ -42304,12 +41425,10 @@ impl BlockStore {
             || !Kura::sidecar_metadata_same_object(&before, &opened_after)
             || !Kura::sidecar_metadata_same_object(&opened_after, &after)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "block commit marker changed during bounded read",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "block commit marker changed during bounded read",
             ));
         }
         Ok(Some(bytes))
@@ -42325,9 +41444,9 @@ impl BlockStore {
             .fail_next_commit_marker_read
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected commit-marker readback failure"),
-                path,
+            return Err(io_other_at(
+                &path,
+                "injected commit-marker readback failure",
             ));
         }
         let tmp_path = path.with_extension("norito.tmp");
@@ -42340,12 +41459,10 @@ impl BlockStore {
                         if (marker.count == 0) == marker.tip_hash.is_none() {
                             stable_marker = Some(marker);
                         } else {
-                            return Err(Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "block commit marker has an invalid empty/tip invariant",
-                                ),
-                                path,
+                            return Err(io_error_kind_at(
+                                &path,
+                                ErrorKind::InvalidData,
+                                "block commit marker has an invalid empty/tip invariant",
                             ));
                         }
                     } else {
@@ -42396,12 +41513,10 @@ impl BlockStore {
                         "recovered block commit marker disappeared before readback",
                     )?;
                     if readback != bytes {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "recovered block commit marker differs from its temp",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "recovered block commit marker differs from its temp",
                         ));
                     }
                     Ok(Some(marker))
@@ -42454,11 +41569,9 @@ impl BlockStore {
         {
             self.fail_next_commit_marker_read
                 .store(true, Ordering::Release);
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected commit-marker write and subsequent readback failure",
-                ),
-                path,
+            return Err(io_other_at(
+                &path,
+                "injected commit-marker write and subsequent readback failure",
             ));
         }
         #[cfg(test)]
@@ -42466,34 +41579,31 @@ impl BlockStore {
             .fail_next_commit_marker_write
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected commit-marker write failure"),
-                path,
-            ));
+            return Err(io_other_at(&path, "injected commit-marker write failure"));
         }
         if marker.version != BlockStoreCommitMarker::VERSION
             || (marker.count == 0) != marker.tip_hash.is_none()
         {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, "invalid block commit marker"),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "invalid block commit marker",
             ));
         }
         let bytes = norito::encode_canonical(marker).map_err(Error::NoritoFrame)?;
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, "commit marker has no parent"),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "commit marker has no parent",
             )
         })?;
-        std::fs::create_dir_all(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        std::fs::create_dir_all(parent).map_err(io_error_at(&parent))?;
         if bytes.is_empty() || bytes.len() > MAX_VERIFIED_SNAPSHOT_TAIL_MARKER_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "encoded block commit marker exceeds its hard bound",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "encoded block commit marker exceeds its hard bound",
             ));
         }
         let temporary_path = path.with_extension("norito.tmp");
@@ -42507,57 +41617,47 @@ impl BlockStore {
                     .write_all(&bytes)
                     .and_then(|()| temporary.flush())
                     .and_then(|()| temporary.sync_all())
-                    .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+                    .map_err(io_error_at(&temporary_path))?;
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let existing = Self::read_bounded_commit_marker_bytes(&temporary_path)?
                     .ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::NotFound,
-                                "block commit marker temp disappeared during retry",
-                            ),
-                            temporary_path.clone(),
+                        io_error_kind_at(
+                            &temporary_path,
+                            ErrorKind::NotFound,
+                            "block commit marker temp disappeared during retry",
                         )
                     })?;
                 if existing != bytes {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            "block commit marker temp conflicts with the intended marker",
-                        ),
-                        temporary_path,
+                    return Err(io_error_kind_at(
+                        &temporary_path,
+                        ErrorKind::AlreadyExists,
+                        "block commit marker temp conflicts with the intended marker",
                     ));
                 }
             }
             Err(error) => return Err(Error::IO(error, temporary_path)),
         }
         self.maybe_fail_commit_marker_after_temp_sync(&temporary_path)?;
-        std::fs::rename(&temporary_path, &path).map_err(|error| Error::IO(error, path.clone()))?;
+        std::fs::rename(&temporary_path, &path).map_err(io_error_at(&path))?;
         let persisted = std::fs::OpenOptions::new()
             .read(true)
             .open(&path)
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.clone()))?;
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        persisted.sync_all().map_err(io_error_at(&path))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         let readback = Self::read_bounded_commit_marker_bytes(&path)?.ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "published block commit marker disappeared before exact readback",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "published block commit marker disappeared before exact readback",
             )
         })?;
         if readback != bytes {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "published block commit marker differs from its synced temporary",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "published block commit marker differs from its synced temporary",
             ));
         }
         #[cfg(test)]
@@ -42567,11 +41667,9 @@ impl BlockStore {
         {
             self.fail_next_commit_marker_read
                 .store(true, Ordering::Release);
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected persisted marker acknowledgement and readback failure",
-                ),
-                path,
+            return Err(io_other_at(
+                &path,
+                "injected persisted marker acknowledgement and readback failure",
             ));
         }
         #[cfg(test)]
@@ -42579,11 +41677,9 @@ impl BlockStore {
             .fail_next_commit_marker_ack_after_persist
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected post-persist commit-marker acknowledgement failure",
-                ),
-                path,
+            return Err(io_other_at(
+                &path,
+                "injected post-persist commit-marker acknowledgement failure",
             ));
         }
         Ok(())
@@ -42611,12 +41707,10 @@ impl BlockStore {
             // journal to the data-backed prefix below.
             return Ok(());
         }
-        Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "block commit marker tip hash mismatches the canonical hash journal",
-            ),
-            self.commit_marker_path(),
+        Err(io_error_kind_at(
+            &self.commit_marker_path(),
+            ErrorKind::InvalidData,
+            "block commit marker tip hash mismatches the canonical hash journal",
         ))
     }
 
@@ -42761,11 +41855,10 @@ impl BlockStore {
         }
 
         let index_path = self.path_to_blockchain.join(INDEX_FILE_NAME);
-        let mut index_file = std::fs::File::open(&index_path)
-            .map_err(|error| Error::IO(error, index_path.clone()))?;
+        let mut index_file = std::fs::File::open(&index_path).map_err(io_error_at(&index_path))?;
         let index_len = index_file
             .metadata()
-            .map_err(|error| Error::IO(error, index_path.clone()))?
+            .map_err(io_error_at(&index_path))?
             .len();
         if index_len < required_index_len {
             return Err(mutation(
@@ -42778,7 +41871,7 @@ impl BlockStore {
 
         let hashes_path = self.path_to_blockchain.join(HASHES_FILE_NAME);
         let hashes_len = std::fs::metadata(&hashes_path)
-            .map_err(|error| Error::IO(error, hashes_path.clone()))?
+            .map_err(io_error_at(&hashes_path))?
             .len();
         if hashes_len < required_hashes_len {
             return Err(mutation(
@@ -42796,17 +41889,17 @@ impl BlockStore {
             return Err(mutation(marker.count.max(1)));
         }
         if marker.count > 0 {
-            let mut hashes_file = std::fs::File::open(&hashes_path)
-                .map_err(|error| Error::IO(error, hashes_path.clone()))?;
+            let mut hashes_file =
+                std::fs::File::open(&hashes_path).map_err(io_error_at(&hashes_path))?;
             hashes_file
                 .seek(SeekFrom::Start(
                     marker.count.saturating_sub(1) * SIZE_OF_BLOCK_HASH,
                 ))
-                .map_err(|error| Error::IO(error, hashes_path.clone()))?;
+                .map_err(io_error_at(&hashes_path))?;
             let mut tip_bytes = [0_u8; Hash::LENGTH];
             hashes_file
                 .read_exact(&mut tip_bytes)
-                .map_err(|error| Error::IO(error, hashes_path.clone()))?;
+                .map_err(io_error_at(&hashes_path))?;
             let journal_tip =
                 HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed(tip_bytes));
             if marker.tip_hash != Some(journal_tip) {
@@ -42816,7 +41909,7 @@ impl BlockStore {
 
         let data_path = self.path_to_blockchain.join(DATA_FILE_NAME);
         let data_len = std::fs::metadata(&data_path)
-            .map_err(|error| Error::IO(error, data_path.clone()))?
+            .map_err(io_error_at(&data_path))?
             .len();
         let mut buffer = [0_u8; core::mem::size_of::<u64>()];
         for index_position in 0..finalized_height {
@@ -43291,7 +42384,7 @@ impl BlockStore {
         let index_len = self.index_file_len()?;
         if index_len % BlockIndex::SIZE != 0 {
             return Err(Error::IO(
-                std::io::Error::new(
+                io::Error::new(
                     ErrorKind::InvalidData,
                     "block index journal has a partial trailing entry",
                 ),
@@ -43301,7 +42394,7 @@ impl BlockStore {
         let hashes_len = self.hashes_file_len()?;
         if hashes_len % SIZE_OF_BLOCK_HASH != 0 {
             return Err(Error::IO(
-                std::io::Error::new(
+                io::Error::new(
                     ErrorKind::InvalidData,
                     "block hash journal has a partial trailing entry",
                 ),
@@ -43318,51 +42411,43 @@ impl BlockStore {
             MAX_BLOCK_COMMIT_MARKER_BYTES,
         )?
         else {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "block commit marker is missing"),
-                marker_path,
+            return Err(io_error_kind_at(
+                &marker_path,
+                ErrorKind::NotFound,
+                "block commit marker is missing",
             ));
         };
-        let marker =
-            norito::decode_canonical::<BlockStoreCommitMarker>(&marker_bytes).map_err(|error| {
-                match error {
-                    norito::Error::NonCanonicalEncoding => Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "block commit marker is non-canonical or structurally invalid",
-                        ),
-                        marker_path.clone(),
-                    ),
-                    other => Error::NoritoFrame(other),
-                }
-            })?;
-        if marker.version != BlockStoreCommitMarker::VERSION
-            || (marker.count == 0) != marker.tip_hash.is_none()
-        {
-            return Err(Error::IO(
-                std::io::Error::new(
+        let marker = decode_canonical::<BlockStoreCommitMarker>(&marker_bytes).map_err(
+            |error| match error {
+                NoritoError::NonCanonicalEncoding => io_error_kind_at(
+                    &marker_path,
                     ErrorKind::InvalidData,
                     "block commit marker is non-canonical or structurally invalid",
                 ),
-                marker_path,
+                other => Error::NoritoFrame(other),
+            },
+        )?;
+        if marker.version != BlockStoreCommitMarker::VERSION
+            || (marker.count == 0) != marker.tip_hash.is_none()
+        {
+            return Err(io_error_kind_at(
+                &marker_path,
+                ErrorKind::InvalidData,
+                "block commit marker is non-canonical or structurally invalid",
             ));
         }
         if marker.count != self.commit_marker_count {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "published block commit marker differs from the opened durable boundary",
-                ),
-                marker_path,
+            return Err(io_error_kind_at(
+                &marker_path,
+                ErrorKind::InvalidData,
+                "published block commit marker differs from the opened durable boundary",
             ));
         }
         if marker.count > index_count || marker.count > hashes_count {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "block commit marker exceeds a canonical journal",
-                ),
-                marker_path,
+            return Err(io_error_kind_at(
+                &marker_path,
+                ErrorKind::InvalidData,
+                "block commit marker exceeds a canonical journal",
             ));
         }
         if marker.count > 0 {
@@ -43371,12 +42456,10 @@ impl BlockStore {
                 .first()
                 .copied();
             if actual_tip != marker.tip_hash {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "block commit marker tip differs from the canonical hash journal",
-                    ),
-                    marker_path,
+                return Err(io_error_kind_at(
+                    &marker_path,
+                    ErrorKind::InvalidData,
+                    "block commit marker tip differs from the canonical hash journal",
                 ));
             }
         }
@@ -43671,27 +42754,27 @@ impl BlockStore {
         let start_location = start_block_height
             .checked_mul(SIZE_OF_BLOCK_HASH)
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "hash suffix start offset overflowed",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidInput,
+                    "hash suffix start offset overflowed",
                 )
             })?;
         let suffix_count = u64::try_from(hashes.len())?;
         let new_count = start_block_height
             .checked_add(suffix_count)
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(ErrorKind::InvalidInput, "hash suffix count overflowed"),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidInput,
+                    "hash suffix count overflowed",
                 )
             })?;
         let new_len = new_count.checked_mul(SIZE_OF_BLOCK_HASH).ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, "hash suffix length overflowed"),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "hash suffix length overflowed",
             )
         })?;
 
@@ -43732,12 +42815,10 @@ impl BlockStore {
             )?
             .is_none()
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "journal-selected canonical binding is missing a required store file",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::NotFound,
+                    "journal-selected canonical binding is missing a required store file",
                 ));
             }
         }
@@ -43759,7 +42840,7 @@ impl BlockStore {
             self.eviction_compaction_stage_path(),
             self.commit_marker_path().with_extension("norito.tmp"),
         ] {
-            if std::fs::symlink_metadata(&path).is_ok() {
+            if fs::symlink_metadata(&path).is_ok() {
                 return Err(Error::InvalidSnapshotBootstrapMarker {
                     path,
                     reason: "unresolved canonical transaction requires recovery before provisional snapshot opening"
@@ -43787,16 +42868,14 @@ impl BlockStore {
             MAX_VERIFIED_SNAPSHOT_TAIL_MARKER_BYTES,
         )?
         .ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "canonical block commit marker is missing",
-                ),
-                marker_path.clone(),
+            io_error_kind_at(
+                &marker_path,
+                ErrorKind::NotFound,
+                "canonical block commit marker is missing",
             )
         })?;
         let marker =
-            norito::decode_canonical::<BlockStoreCommitMarker>(&marker_bytes).map_err(|error| {
+            decode_canonical::<BlockStoreCommitMarker>(&marker_bytes).map_err(|error| {
                 Error::InvalidSnapshotBootstrapMarker {
                     path: marker_path.clone(),
                     reason: format!("failed to decode canonical block marker: {error}"),
@@ -44069,11 +43148,9 @@ impl BlockStore {
                 .crash_next_da_rewrite_before_marker
                 .swap(false, Ordering::AcqRel)
             {
-                return Err(Error::IO(
-                    std::io::Error::other(
-                        "simulated crash after DA journal writes and before marker publication",
-                    ),
-                    self.da_block_rewrite_stage_path(),
+                return Err(io_other_at(
+                    &(self.da_block_rewrite_stage_path()),
+                    "simulated crash after DA journal writes and before marker publication",
                 ));
             }
             let publication_result = (|| -> Result<()> {
@@ -44082,11 +43159,9 @@ impl BlockStore {
                     .fail_next_da_rewrite_before_marker
                     .swap(false, Ordering::AcqRel)
                 {
-                    return Err(Error::IO(
-                        std::io::Error::other(
-                            "injected DA rewrite failure after staging and before commit marker",
-                        ),
-                        self.da_block_rewrite_stage_path(),
+                    return Err(io_other_at(
+                        &(self.da_block_rewrite_stage_path()),
+                        "injected DA rewrite failure after staging and before commit marker",
                     ));
                 }
                 self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
@@ -44135,11 +43210,9 @@ impl BlockStore {
                 .crash_next_da_rewrite_after_marker
                 .swap(false, Ordering::AcqRel)
             {
-                return Err(Error::IO(
-                    std::io::Error::other(
-                        "simulated crash after DA marker publication and before body promotion",
-                    ),
-                    self.da_block_rewrite_stage_path(),
+                return Err(io_other_at(
+                    &(self.da_block_rewrite_stage_path()),
+                    "simulated crash after DA marker publication and before body promotion",
                 ));
             }
             #[cfg(test)]
@@ -44147,11 +43220,9 @@ impl BlockStore {
                 .fail_next_da_rewrite_after_marker
                 .swap(false, Ordering::AcqRel)
             {
-                let injected_error = Error::IO(
-                    std::io::Error::other(
-                        "injected DA rewrite failure after commit marker publication",
-                    ),
-                    self.da_block_rewrite_stage_path(),
+                let injected_error = io_other_at(
+                    &(self.da_block_rewrite_stage_path()),
+                    "injected DA rewrite failure after commit marker publication",
                 );
                 warn!(
                     ?injected_error,
@@ -44326,16 +43397,12 @@ impl BlockStore {
             });
         }
         if self.da_blocks_dir.exists() {
-            for entry in std::fs::read_dir(&self.da_blocks_dir)
-                .map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?
+            for entry in
+                std::fs::read_dir(&self.da_blocks_dir).map_err(io_error_at(&self.da_blocks_dir))?
             {
-                let entry = entry.map_err(|err| Error::IO(err, self.da_blocks_dir.clone()))?;
+                let entry = entry.map_err(io_error_at(&self.da_blocks_dir))?;
                 let path = entry.path();
-                if !entry
-                    .file_type()
-                    .map_err(|err| Error::IO(err, path.clone()))?
-                    .is_file()
-                {
+                if !entry.file_type().map_err(io_error_at(&path))?.is_file() {
                     continue;
                 }
                 let Some(height) = path
@@ -44364,12 +43431,10 @@ impl BlockStore {
         let durable_count = self.read_durable_index_count()?;
         let pruned_index_count = height.min(logical_count).min(durable_count);
         if rollback && pruned_index_count != height {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "rollback target exceeds the durable canonical prefix",
-                ),
-                self.path_to_blockchain.clone(),
+            return Err(io_error_kind_at(
+                &self.path_to_blockchain,
+                ErrorKind::InvalidData,
+                "rollback target exceeds the durable canonical prefix",
             ));
         }
 
@@ -44467,6 +43532,28 @@ pub(crate) mod tests {
         assert!(first_identity.same_instance(&first.instance_identity()));
         assert!(!first_identity.matches(second.as_ref()));
         assert!(!first_identity.same_instance(&second.instance_identity()));
+
+        #[cfg(all(unix, not(target_os = "espidf")))]
+        {
+            let authority = first
+                .mint_safety_wal_directory_authority()
+                .expect("mint descriptor-relative safety-WAL authority");
+            assert!(authority.matches_kura(first.as_ref()));
+            assert!(!authority.matches_kura(second.as_ref()));
+            assert_eq!(
+                authority.directory.expected_path,
+                first.sumeragi_v2_storage_root().join("wal")
+            );
+            let opened = authority
+                .directory
+                .file
+                .metadata()
+                .expect("opened WAL root");
+            let linked = std::fs::symlink_metadata(&authority.directory.expected_path)
+                .expect("linked WAL root");
+            assert!(opened.is_dir());
+            assert!(super::Kura::sidecar_metadata_same_object(&opened, &linked));
+        }
     }
 
     // Textual includes preserve every test in the existing `kura::tests` namespace.

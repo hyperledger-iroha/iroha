@@ -28,7 +28,6 @@ fn rollover_finalized_height_outputs(
         })?;
     lane_work.prune_finalized_merge_sidecars()?;
     lane_work.retain_successor_owned_rollover_effects(artifact, &durable_lane_authority)?;
-
     loop {
         apply_certified_merge_sidecar_closed_prefixes(&mut lane_work, services)?;
         apply_certified_merge_sidecar_chunk_admissions(
@@ -60,7 +59,6 @@ fn rollover_finalized_height_outputs(
             ));
         }
     }
-
     let _ = services
         .handoff_applied_height_output_to_durable_reconstruction(
             receipt,
@@ -83,4 +81,28 @@ fn rollover_finalized_height_outputs(
     lane_work
         .into_retained_merge_sidecars(exact_output_handoff, artifact, successor)
         .map_err(V2RunnerError::from)
+}
+
+/// Run the existing finalized-output handoff from the opaque lifecycle state.
+///
+/// The lifecycle module receives only the retained successor sidecars or one
+/// fail-stop diagnostic; no runner construction or lane/service parts escape.
+pub(in crate::sumeragi) fn rollover_finalized_height_outputs_for_lifecycle(
+    _permit: super::v2_lifecycle_coordinator::ProductionLifecycleOutputRolloverPermitV1,
+    lane_work: V2LaneWorkAdapter,
+    services: &ProductionV2Services,
+    receipt: &KuraV2CommitReceipt,
+    artifact: &wire::finality::V2FinalityArtifact,
+    successor: &wire::HeightContext,
+    control_queue_capacity: usize,
+) -> Result<RetainedMergeSidecars, String> {
+    rollover_finalized_height_outputs(
+        lane_work,
+        services,
+        receipt,
+        artifact,
+        successor,
+        control_queue_capacity,
+    )
+    .map_err(|error| error.to_string())
 }

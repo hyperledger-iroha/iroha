@@ -9379,19 +9379,12 @@ impl MergeSigningGuard {
         path: &Path,
         max_record_bytes: usize,
     ) -> Result<MergeSigningHighWaterV2, MergeSidecarError> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
-        if metadata.file_type().is_symlink()
-            || !metadata.file_type().is_file()
-            || metadata.len() > max_record_bytes as u64
-        {
-            return Err(MergeSidecarError::SigningGuard(format!(
-                "unsafe signing-guard high-water file {}",
-                path.display()
-            )));
-        }
-        let bytes =
-            fs::read(path).map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
+        let bytes = MergeSidecarLifecycleJournal::read_bounded_regular(
+            path,
+            max_record_bytes,
+            "signing-guard high-water",
+        )
+        .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
         let high_water = norito::decode_from_bytes::<MergeSigningHighWaterV2>(&bytes)
             .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
         let canonical = norito::to_bytes(&high_water)
@@ -9532,24 +9525,12 @@ impl MergeSigningGuard {
         path: &Path,
         max_record_bytes: usize,
     ) -> Result<MergeSigningGuardRecordV2, MergeSidecarError> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
-        if metadata.file_type().is_symlink()
-            || !metadata.file_type().is_file()
-            || metadata.len() > max_record_bytes as u64
-        {
-            return Err(MergeSidecarError::SigningGuard(format!(
-                "unsafe signing-guard record {}",
-                path.display()
-            )));
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.read_to_end(&mut bytes)
-            .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
+        let bytes = MergeSidecarLifecycleJournal::read_bounded_regular(
+            path,
+            max_record_bytes,
+            "signing-guard record",
+        )
+        .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
         let record = norito::decode_from_bytes::<MergeSigningGuardRecordV2>(&bytes)
             .map_err(|error| MergeSidecarError::SigningGuard(error.to_string()))?;
         let canonical = norito::to_bytes(&record)
@@ -9950,6 +9931,19 @@ mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::merge::{MergeQuorumCertificate, MergeSignerProof};
 
+    // Keep each unchanged durability assertion payload as one declarative case row.
+    macro_rules! sidecar_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     #[test]
     fn runtime_limit_constructors_reject_degenerate_and_overflowing_geometry() {
         use iroha_config::parameters::defaults::sumeragi as defaults;
@@ -9981,133 +9975,20 @@ mod tests {
             )
         };
         let minimum_inbound = 2 * MAX_MERGE_LEDGER_ENTRY_BYTES;
-        assert!(
-            sidecar_limits(
-                1,
-                1,
-                minimum_inbound,
-                minimum_inbound,
-                2,
-                Duration::from_secs(1),
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                3,
-                minimum_inbound,
-                minimum_inbound,
-                2,
-                Duration::from_secs(1),
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                2,
-                minimum_inbound - 1,
-                minimum_inbound - 1,
-                2,
-                Duration::from_secs(1),
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                2,
-                minimum_inbound,
-                minimum_inbound,
-                1,
-                Duration::from_secs(1),
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                2,
-                minimum_inbound,
-                minimum_inbound,
-                2,
-                Duration::ZERO,
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                2,
-                minimum_inbound,
-                minimum_inbound,
-                2,
-                Duration::from_secs(1),
-                1,
-                MAX_MERGE_LEDGER_ENTRY_BYTES - 1,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            sidecar_limits(
-                2,
-                2,
-                minimum_inbound,
-                minimum_inbound,
-                2,
-                Duration::from_secs(1),
-                2,
-                MAX_MERGE_LEDGER_ENTRY_BYTES,
-                1,
-            )
-            .is_err()
-        );
+        sidecar_check!(bool => sidecar_limits( 1, 1, minimum_inbound, minimum_inbound, 2, Duration::from_secs(1), 1, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 3, minimum_inbound, minimum_inbound, 2, Duration::from_secs(1), 1, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 2, minimum_inbound - 1, minimum_inbound - 1, 2, Duration::from_secs(1), 1, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 2, minimum_inbound, minimum_inbound, 1, Duration::from_secs(1), 1, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 2, minimum_inbound, minimum_inbound, 2, Duration::ZERO, 1, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 2, minimum_inbound, minimum_inbound, 2, Duration::from_secs(1), 1, MAX_MERGE_LEDGER_ENTRY_BYTES - 1, 1, ) .is_err());
+        sidecar_check!(bool => sidecar_limits( 2, 2, minimum_inbound, minimum_inbound, 2, Duration::from_secs(1), 2, MAX_MERGE_LEDGER_ENTRY_BYTES, 1, ) .is_err());
 
         let metadata_headroom =
             iroha_config::parameters::defaults::sumeragi::V2_MERGE_SIGNING_GUARD_METADATA_HEADROOM_BYTES;
         let minimum_record = MAX_MERGE_LEDGER_ENTRY_BYTES + metadata_headroom;
-        assert!(
-            MergeSigningGuardLimits::new(
-                NonZeroUsize::new(1).expect("non-zero fixture"),
-                NonZeroUsize::new(minimum_record - 1).expect("non-zero fixture"),
-                NonZeroUsize::new(minimum_record + metadata_headroom).expect("non-zero fixture"),
-            )
-            .is_err()
-        );
-        assert!(
-            MergeSigningGuardLimits::new(
-                NonZeroUsize::new(1).expect("non-zero fixture"),
-                NonZeroUsize::new(minimum_record).expect("non-zero fixture"),
-                NonZeroUsize::new(minimum_record + metadata_headroom - 1)
-                    .expect("non-zero fixture"),
-            )
-            .is_err()
-        );
-        assert!(
-            MergeSigningGuardLimits::new(
-                NonZeroUsize::new(1).expect("non-zero fixture"),
-                NonZeroUsize::MAX,
-                NonZeroUsize::MAX,
-            )
-            .is_err()
-        );
+        sidecar_check!(bool => MergeSigningGuardLimits::new( NonZeroUsize::new(1).expect("non-zero fixture"), NonZeroUsize::new(minimum_record - 1).expect("non-zero fixture"), NonZeroUsize::new(minimum_record + metadata_headroom).expect("non-zero fixture"), ) .is_err());
+        sidecar_check!(bool => MergeSigningGuardLimits::new( NonZeroUsize::new(1).expect("non-zero fixture"), NonZeroUsize::new(minimum_record).expect("non-zero fixture"), NonZeroUsize::new(minimum_record + metadata_headroom - 1) .expect("non-zero fixture"), ) .is_err());
+        sidecar_check!(bool => MergeSigningGuardLimits::new( NonZeroUsize::new(1).expect("non-zero fixture"), NonZeroUsize::MAX, NonZeroUsize::MAX, ) .is_err());
     }
 
     #[test]
@@ -10125,28 +10006,9 @@ mod tests {
         let expected_gates = roster_capacity * limits.inbound_sessions_per_peer;
         assert_eq!(transport.server_stream_capacity, roster_capacity);
         assert_eq!(transport.server_request_gate_capacity, expected_gates);
-        assert_eq!(
-            transport.server_request_attempt_capacity,
-            expected_gates * source_capacity
-        );
-        assert!(
-            MergeSidecarTransport::with_limits_and_server_stream_capacity(
-                source_capacity,
-                limits,
-                0,
-                unbound_test_merge_sidecar_roster_digest(),
-            )
-            .is_err()
-        );
-        assert!(
-            MergeSidecarTransport::with_limits_and_server_stream_capacity(
-                source_capacity,
-                limits,
-                MAX_CERTIFIED_MERGE_SERVER_STREAMS + 1,
-                unbound_test_merge_sidecar_roster_digest(),
-            )
-            .is_err()
-        );
+        sidecar_check!(eq => transport.server_request_attempt_capacity, expected_gates * source_capacity);
+        sidecar_check!(bool => MergeSidecarTransport::with_limits_and_server_stream_capacity( source_capacity, limits, 0, unbound_test_merge_sidecar_roster_digest(), ) .is_err());
+        sidecar_check!(bool => MergeSidecarTransport::with_limits_and_server_stream_capacity( source_capacity, limits, MAX_CERTIFIED_MERGE_SERVER_STREAMS + 1, unbound_test_merge_sidecar_roster_digest(), ) .is_err());
     }
 
     #[test]
@@ -10323,10 +10185,7 @@ mod tests {
             .expect("encoded semantic sequence contains its u64 payload");
         bytes[payload..].fill(0);
 
-        assert!(matches!(
-            CertifiedMergeSidecarSemanticSequenceV1::decode(&mut bytes.as_slice()),
-            Err(norito::core::Error::InvalidNonZero)
-        ));
+        sidecar_check!(bool => matches!( CertifiedMergeSidecarSemanticSequenceV1::decode(&mut bytes.as_slice()), Err(norito::core::Error::InvalidNonZero) ));
     }
 
     fn successor_stream_epoch(
@@ -10561,16 +10420,8 @@ mod tests {
         let first = peer(b"canonical roster first");
         let second = peer(b"canonical roster second");
         let replacement = peer(b"canonical roster replacement");
-        assert_eq!(
-            canonical_merge_sidecar_roster_digest(
-                &[second.clone(), first.clone(), second.clone(),]
-            ),
-            canonical_merge_sidecar_roster_digest(&[first.clone(), second.clone()])
-        );
-        assert_ne!(
-            canonical_merge_sidecar_roster_digest(&[first.clone(), second]),
-            canonical_merge_sidecar_roster_digest(&[first, replacement])
-        );
+        sidecar_check!(eq => canonical_merge_sidecar_roster_digest( &[second.clone(), first.clone(), second.clone(),] ), canonical_merge_sidecar_roster_digest(&[first.clone(), second.clone()]));
+        sidecar_check!(ne => canonical_merge_sidecar_roster_digest(&[first.clone(), second]), canonical_merge_sidecar_roster_digest(&[first, replacement]));
     }
 
     #[test]
@@ -10596,12 +10447,7 @@ mod tests {
             initial_digest.clone(),
         )
         .expect("construct the initial roster geometry");
-        assert!(matches!(
-            transport
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("admit one initial-roster request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( transport .admit_server_request(&requester, &request, None, &local_peer, now) .expect("admit one initial-roster request"), ServerRequestAdmission::Materialize ));
 
         let mut transport = transport
             .rehydrate_with_exact_geometry(
@@ -10612,21 +10458,12 @@ mod tests {
                 now,
             )
             .expect("an equal roster identity retains process-local state");
-        assert_eq!(
-            transport.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(eq => transport.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(transport.server_streams.len(), 1);
         assert_eq!(transport.server_request_gates.len(), 1);
 
         transport.cancel_unmaterialized_server_request(&requester, &request);
-        assert!(matches!(
-            transport
-                .transition_server_service_generation(grown_roster.len(), grown_digest.clone(),),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
+        sidecar_check!(bool => matches!( transport .transition_server_service_generation(grown_roster.len(), grown_digest.clone(),), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
         let close = close_for_request(&request);
         transport
             .admit_server_close(&requester, &close, None, &local_peer)
@@ -10644,14 +10481,8 @@ mod tests {
             .expect("growing to a different roster advances one generation");
         assert_eq!(transport.server_service_generation, service_generation(2));
         assert_eq!(transport.server_stream_capacity, grown_roster.len());
-        assert_eq!(
-            transport.server_request_gate_capacity,
-            grown_roster.len() * limits.inbound_sessions_per_peer
-        );
-        assert_eq!(
-            transport.server_request_attempt_capacity,
-            grown_roster.len() * limits.inbound_sessions_per_peer * source_capacity
-        );
+        sidecar_check!(eq => transport.server_request_gate_capacity, grown_roster.len() * limits.inbound_sessions_per_peer);
+        sidecar_check!(eq => transport.server_request_attempt_capacity, grown_roster.len() * limits.inbound_sessions_per_peer * source_capacity);
         assert!(transport.server_streams.is_empty());
         assert!(transport.server_request_gates.is_empty());
 
@@ -10669,22 +10500,10 @@ mod tests {
             .expect("shrinking to another roster advances exactly once");
         assert_eq!(transport.server_service_generation, service_generation(3));
         assert_eq!(transport.server_stream_capacity, shrunk_roster.len());
-        assert_eq!(
-            transport.server_request_gate_capacity,
-            shrunk_roster.len() * limits.inbound_sessions_per_peer
-        );
-        assert_eq!(
-            transport.server_request_attempt_capacity,
-            shrunk_roster.len() * limits.inbound_sessions_per_peer * source_capacity
-        );
+        sidecar_check!(eq => transport.server_request_gate_capacity, shrunk_roster.len() * limits.inbound_sessions_per_peer);
+        sidecar_check!(eq => transport.server_request_attempt_capacity, shrunk_roster.len() * limits.inbound_sessions_per_peer * source_capacity);
 
-        assert!(matches!(
-            transport
-                .rehydrate_with_exact_geometry(source_capacity, limits, 1, shrunk_digest, now,),
-            Err(MergeSidecarError::Capacity(
-                "merge-sidecar retained-height roster capacity drift"
-            ))
-        ));
+        sidecar_check!(bool => matches!( transport .rehydrate_with_exact_geometry(source_capacity, limits, 1, shrunk_digest, now,), Err(MergeSidecarError::Capacity( "merge-sidecar retained-height roster capacity drift" )) ));
     }
 
     #[test]
@@ -10751,33 +10570,14 @@ mod tests {
         let hub = peer(b"same-cardinality reply hub");
         let mut routes = NetworkReplyRouteTestFixture::with_source_capacity(hub, source_capacity);
         let route = routes.mint(retained_requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &retained_requester,
-                    &request,
-                    Some(&route),
-                    &local_peer,
-                    now,
-                )
-                .expect("admit output under the old roster"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &retained_requester, &request, Some(&route), &local_peer, now, ) .expect("admit output under the old roster"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0x51], now)
             .expect("retain one active old-roster output");
         assert_eq!(server.outbound.len(), 1);
         assert!(routes.retire(&route));
-        assert!(matches!(
-            server.transition_server_service_generation(new_roster.len(), new_digest.clone(),),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation(new_roster.len(), new_digest.clone(),), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(server.outbound.len(), 1);
 
         let close = close_for_request(&request);
@@ -10796,10 +10596,7 @@ mod tests {
                 now,
             )
             .expect("closed inactive output permits the roster transition");
-        assert_eq!(
-            transitioned.server_service_generation,
-            service_generation(2)
-        );
+        sidecar_check!(eq => transitioned.server_service_generation, service_generation(2));
         assert_eq!(transitioned.server_roster_digest, new_digest);
         assert_eq!(transitioned.server_stream_capacity, old_roster.len());
         assert!(transitioned.server_streams.is_empty());
@@ -10807,32 +10604,14 @@ mod tests {
         assert!(transitioned.outbound.is_empty());
         assert!(transitioned.outbound_order.is_empty());
         assert_eq!(transitioned.next_stream_epoch, next_stream_epoch_before);
-        assert_eq!(
-            transitioned
-                .lifecycle_snapshot()
-                .expect("snapshot transitioned requester-side lifecycle")
-                .payload
-                .request_streams,
-            requester_streams_before
-        );
+        sidecar_check!(eq => transitioned .lifecycle_snapshot() .expect("snapshot transitioned requester-side lifecycle") .payload .request_streams, requester_streams_before);
         let retained_inbound = transitioned
             .inbound
             .get(&requester_side_key)
             .expect("roster transition preserves the inbound assembly");
-        assert_eq!(
-            retained_inbound.current.as_ref().map(|attempt| attempt.id),
-            Some(requester_side_request.request_id)
-        );
+        sidecar_check!(eq => retained_inbound.current.as_ref().map(|attempt| attempt.id), Some(requester_side_request.request_id));
 
-        assert_eq!(
-            transitioned.drain_closed_server_prefixes(),
-            vec![CertifiedMergeSidecarClosedPrefix {
-                requester: retained_requester.clone(),
-                service_generation: CertifiedMergeSidecarServiceGenerationV1::INITIAL,
-                stream_epoch: request.stream_epoch,
-                closed_through: request.semantic_sequence.get(),
-            }]
-        );
+        sidecar_check!(eq => transitioned.drain_closed_server_prefixes(), vec![CertifiedMergeSidecarClosedPrefix { requester: retained_requester.clone(), service_generation: CertifiedMergeSidecarServiceGenerationV1::INITIAL, stream_epoch: request.stream_epoch, closed_through: request.semantic_sequence.get(), }]);
         let mut stale_routes =
             NetworkReplyRouteTestFixture::new(peer(b"roster transition stale reply hub"));
         let stale_route = stale_routes.mint(retained_requester.clone());
@@ -10854,11 +10633,7 @@ mod tests {
         assert_eq!(hint.observed_generation, request.service_generation);
         assert_eq!(hint.current_generation, service_generation(2));
         assert_eq!(hint.observed_message_hash, HashOf::new(&request).into());
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&stale_route))
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&stale_route)));
         assert!(transitioned.server_streams.is_empty());
         assert!(transitioned.server_request_gates.is_empty());
         assert!(transitioned.outbound.is_empty());
@@ -10886,23 +10661,10 @@ mod tests {
             old_digest.clone(),
         )
         .expect("construct the active-output roster fixture");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                .expect("authorize one old-roster lookup"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("authorize one old-roster lookup"), ServerRequestAdmission::Materialize ));
 
-        assert!(matches!(
-            server.transition_server_service_generation(new_roster.len(), new_digest.clone()),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation(new_roster.len(), new_digest.clone()), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(server.server_roster_digest, old_digest);
         assert_eq!(server.server_request_gates.len(), 1);
         assert!(server.outbound.is_empty());
@@ -10910,30 +10672,12 @@ mod tests {
         server
             .enqueue_response(request, Some(route), vec![0x61], now)
             .expect("replace lookup authority with active output");
-        assert!(matches!(
-            server.transition_server_service_generation(new_roster.len(), new_digest.clone()),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation(new_roster.len(), new_digest.clone()), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(server.server_roster_digest, old_digest);
         assert_eq!(server.outbound.len(), 1);
-        assert!(matches!(
-            server.transition_server_service_generation_after_exact_output_fence(
-                new_roster.len(),
-                new_digest,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("requires a durable lifecycle journal")
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation_after_exact_output_fence( new_roster.len(), new_digest, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("requires a durable lifecycle journal") ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(server.server_roster_digest, old_digest);
         assert_eq!(server.server_request_gates.len(), 1);
         assert_eq!(server.outbound.len(), 1);
@@ -11006,18 +10750,7 @@ mod tests {
             source_capacity,
         );
         let route = routes.mint(retained_requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &retained_requester,
-                    &old_request,
-                    Some(&route),
-                    &local_peer,
-                    now,
-                )
-                .expect("persist the old-roster request gate"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &retained_requester, &old_request, Some(&route), &local_peer, now, ) .expect("persist the old-roster request gate"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist all old-roster lifecycle state");
@@ -11049,49 +10782,18 @@ mod tests {
         let successor_snapshot = restarted
             .lifecycle_snapshot()
             .expect("snapshot the new roster");
-        assert_ne!(
-            successor_snapshot, predecessor_snapshot,
-            "changed-roster restart publishes a new durable generation fence"
-        );
-        assert_ne!(
-            fs::read(&predecessor_root_path).expect("read successor V3 root"),
-            predecessor_root
-        );
-        assert_eq!(
-            successor_snapshot.payload.request_streams,
-            requester_streams_before
-        );
-        assert_eq!(
-            restarted
-                .lifecycle_journal
-                .as_ref()
-                .expect("restarted transport retains its journal")
-                .load()
-                .expect("load the roster-transition snapshot")
-                .expect("the roster-transition snapshot is durable"),
-            successor_snapshot
-        );
+        sidecar_check!(ne => successor_snapshot, predecessor_snapshot, "changed-roster restart publishes a new durable generation fence");
+        sidecar_check!(ne => fs::read(&predecessor_root_path).expect("read successor V3 root"), predecessor_root);
+        sidecar_check!(eq => successor_snapshot.payload.request_streams, requester_streams_before);
+        sidecar_check!(eq => restarted .lifecycle_journal .as_ref() .expect("restarted transport retains its journal") .load() .expect("load the roster-transition snapshot") .expect("the roster-transition snapshot is durable"), successor_snapshot);
         let (_, protocol_max_attempts) = MergeSidecarTransport::derive_server_request_capacities(
             source_capacity,
             limits,
             MAX_CERTIFIED_MERGE_SERVER_STREAMS,
         )
         .expect("derive the protocol-maximum request geometry");
-        assert_eq!(
-            restarted
-                .lifecycle_journal
-                .as_ref()
-                .expect("restarted transport retains its journal")
-                .max_snapshot_bytes,
-            MergeSidecarTransport::lifecycle_max_snapshot_bytes_for_attempt_capacity(
-                protocol_max_attempts,
-            )
-            .expect("derive the protocol-maximum lifecycle bound")
-        );
-        assert!(
-            restarted.drain_closed_server_prefixes().is_empty(),
-            "forced fencing must not forge requester-authenticated close prefixes"
-        );
+        sidecar_check!(eq => restarted .lifecycle_journal .as_ref() .expect("restarted transport retains its journal") .max_snapshot_bytes, MergeSidecarTransport::lifecycle_max_snapshot_bytes_for_attempt_capacity( protocol_max_attempts, ) .expect("derive the protocol-maximum lifecycle bound"));
+        sidecar_check!(bool => restarted.drain_closed_server_prefixes().is_empty(), "forced fencing must not forge requester-authenticated close prefixes");
 
         let admission = restarted
             .admit_server_request(
@@ -11110,12 +10812,7 @@ mod tests {
         };
         assert_eq!(hint.current_generation, service_generation(2));
         assert_eq!(hint.observed_message_hash, HashOf::new(&old_request).into());
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|retained| retained.same_delivery(&route)),
-            "stale traffic retains its exact triggering reply delivery"
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|retained| retained.same_delivery(&route)), "stale traffic retains its exact triggering reply delivery");
         assert!(restarted.server_streams.is_empty());
         assert!(restarted.server_request_gates.is_empty());
         drop(restarted);
@@ -11128,18 +10825,8 @@ mod tests {
             new_digest,
         )
         .expect("an equal-roster restart must not roll again");
-        assert_eq!(
-            restarted_again.server_service_generation,
-            service_generation(2)
-        );
-        assert_eq!(
-            restarted_again
-                .lifecycle_snapshot()
-                .expect("snapshot the equal-roster restart")
-                .payload
-                .request_streams,
-            requester_streams_before
-        );
+        sidecar_check!(eq => restarted_again.server_service_generation, service_generation(2));
+        sidecar_check!(eq => restarted_again .lifecycle_snapshot() .expect("snapshot the equal-roster restart") .payload .request_streams, requester_streams_before);
     }
 
     #[test]
@@ -11169,22 +10856,14 @@ mod tests {
             roster_digest.clone(),
         )
         .expect("open the predecessor V3 roster geometry");
-        assert!(matches!(
-            predecessor
-                .admit_server_request(&requester, &request, None, &responder, now)
-                .expect("persist one predecessor responder stream"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( predecessor .admit_server_request(&requester, &request, None, &responder, now) .expect("persist one predecessor responder stream"), ServerRequestAdmission::Materialize ));
         predecessor
             .persist_lifecycle_state()
             .expect("persist the predecessor V3 snapshot");
         let predecessor_snapshot = predecessor
             .lifecycle_snapshot()
             .expect("snapshot the predecessor geometry");
-        assert_eq!(
-            predecessor_snapshot.payload.geometry.server_stream_capacity,
-            u64::try_from(predecessor_capacity).expect("test capacity fits u64")
-        );
+        sidecar_check!(eq => predecessor_snapshot.payload.geometry.server_stream_capacity, u64::try_from(predecessor_capacity).expect("test capacity fits u64"));
         drop(predecessor);
 
         let upgraded = MergeSidecarTransport::open_durable_with_server_stream_capacity(
@@ -11195,77 +10874,26 @@ mod tests {
             roster_digest.clone(),
         )
         .expect("same-roster restart monotonically expands the V3 geometry");
-        assert_eq!(
-            upgraded.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL,
-            "a capacity-only migration must not create a responder generation"
-        );
+        sidecar_check!(eq => upgraded.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL, "a capacity-only migration must not create a responder generation");
         assert_eq!(upgraded.server_roster_digest, roster_digest.clone());
         assert_eq!(upgraded.server_stream_capacity, upgraded_capacity);
-        assert_eq!(
-            upgraded.server_request_gate_capacity,
-            upgraded_capacity * limits.inbound_sessions_per_peer
-        );
-        assert_eq!(
-            upgraded.server_request_attempt_capacity,
-            upgraded_capacity * limits.inbound_sessions_per_peer * source_capacity
-        );
+        sidecar_check!(eq => upgraded.server_request_gate_capacity, upgraded_capacity * limits.inbound_sessions_per_peer);
+        sidecar_check!(eq => upgraded.server_request_attempt_capacity, upgraded_capacity * limits.inbound_sessions_per_peer * source_capacity);
         assert_eq!(upgraded.server_streams.len(), 1);
         assert!(upgraded.server_streams.contains_key(&requester));
         assert_eq!(upgraded.server_request_gates.len(), 1);
-        assert!(
-            upgraded
-                .server_request_gates
-                .contains_key(&(requester.clone(), request.request_id))
-        );
+        sidecar_check!(bool => upgraded .server_request_gates .contains_key(&(requester.clone(), request.request_id)));
         let upgraded_snapshot = upgraded
             .lifecycle_snapshot()
             .expect("snapshot the upgraded geometry");
-        assert_eq!(
-            upgraded_snapshot.payload.root_generation,
-            predecessor_snapshot
-                .payload
-                .root_generation
-                .checked_add(1)
-                .expect("test lifecycle generation remains representable")
-        );
-        assert_eq!(
-            upgraded_snapshot.payload.geometry.server_stream_capacity,
-            u64::try_from(upgraded_capacity).expect("test capacity fits u64")
-        );
-        assert_eq!(
-            upgraded_snapshot.payload.server_streams, predecessor_snapshot.payload.server_streams,
-            "monotonic expansion preserves semantic responder ownership"
-        );
-        assert_eq!(
-            upgraded_snapshot.payload.server_request_gates,
-            predecessor_snapshot.payload.server_request_gates,
-            "monotonic expansion preserves exact request ownership"
-        );
-        assert_eq!(
-            upgraded
-                .lifecycle_journal
-                .as_ref()
-                .expect("upgraded transport retains its journal")
-                .load()
-                .expect("load the upgraded V3 pair")
-                .expect("the upgraded V3 snapshot is durable"),
-            upgraded_snapshot
-        );
+        sidecar_check!(eq => upgraded_snapshot.payload.root_generation, predecessor_snapshot .payload .root_generation .checked_add(1) .expect("test lifecycle generation remains representable"));
+        sidecar_check!(eq => upgraded_snapshot.payload.geometry.server_stream_capacity, u64::try_from(upgraded_capacity).expect("test capacity fits u64"));
+        sidecar_check!(eq => upgraded_snapshot.payload.server_streams, predecessor_snapshot.payload.server_streams, "monotonic expansion preserves semantic responder ownership");
+        sidecar_check!(eq => upgraded_snapshot.payload.server_request_gates, predecessor_snapshot.payload.server_request_gates, "monotonic expansion preserves exact request ownership");
+        sidecar_check!(eq => upgraded .lifecycle_journal .as_ref() .expect("upgraded transport retains its journal") .load() .expect("load the upgraded V3 pair") .expect("the upgraded V3 snapshot is durable"), upgraded_snapshot);
         drop(upgraded);
 
-        assert!(matches!(
-            MergeSidecarTransport::open_durable_with_server_stream_capacity(
-                temp.path(),
-                source_capacity,
-                limits,
-                predecessor_capacity,
-                roster_digest.clone(),
-            ),
-            Err(MergeSidecarError::Capacity(
-                "merge-sidecar retained-height roster capacity drift"
-            ))
-        ));
+        sidecar_check!(bool => matches!( MergeSidecarTransport::open_durable_with_server_stream_capacity( temp.path(), source_capacity, limits, predecessor_capacity, roster_digest.clone(), ), Err(MergeSidecarError::Capacity( "merge-sidecar retained-height roster capacity drift" )) ));
         let reopened = MergeSidecarTransport::open_durable_with_server_stream_capacity(
             temp.path(),
             source_capacity,
@@ -11274,13 +10902,7 @@ mod tests {
             roster_digest,
         )
         .expect("reopen the durable upgraded geometry after rejected shrink");
-        assert_eq!(
-            reopened
-                .lifecycle_snapshot()
-                .expect("snapshot the reopened upgraded geometry"),
-            upgraded_snapshot,
-            "a rejected shrink must not rewrite the durable upgraded snapshot"
-        );
+        sidecar_check!(eq => reopened .lifecycle_snapshot() .expect("snapshot the reopened upgraded geometry"), upgraded_snapshot, "a rejected shrink must not rewrite the durable upgraded snapshot");
     }
 
     #[test]
@@ -11308,12 +10930,7 @@ mod tests {
             old_digest,
         )
         .expect("open authority-fenced durable responder");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now,)
-                .expect("retain one active predecessor occurrence"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now,) .expect("retain one active predecessor occurrence"), ServerRequestAdmission::Materialize ));
         server.record_server_closure(
             &requester,
             request.service_generation,
@@ -11336,10 +10953,7 @@ mod tests {
         assert!(server.outbound_order.is_empty());
         assert!(server.pending_server_closures.is_empty());
         assert!(!server.server_closure_handoff_pending);
-        assert!(
-            server.drain_closed_server_prefixes().is_empty(),
-            "supersession cannot convert an unconfirmed occurrence into authenticated closure"
-        );
+        sidecar_check!(bool => server.drain_closed_server_prefixes().is_empty(), "supersession cannot convert an unconfirmed occurrence into authenticated closure");
 
         let ServerRequestAdmission::GenerationHint(post) = server
             .admit_server_request(&requester, &request, Some(&route), &responder, now)
@@ -11347,11 +10961,7 @@ mod tests {
         else {
             panic!("stale predecessor request must receive a GenerationHint")
         };
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|retained| retained.same_delivery(&route))
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|retained| retained.same_delivery(&route)));
         let CertifiedMergeSidecarMessage::GenerationHint(hint) = post.message.as_ref() else {
             panic!("successor fence must be a GenerationHint")
         };
@@ -11385,28 +10995,11 @@ mod tests {
         let state_bytes = fs::read(&state_path).expect("read maximum-generation state");
         let root_bytes = fs::read(&root_path).expect("read maximum-generation root");
 
-        assert!(matches!(
-            server.transition_server_service_generation_after_exact_output_fence(
-                new_roster.len(),
-                new_digest,
-            ),
-            Err(MergeSidecarError::Capacity(
-                "server service generation exhausted"
-            ))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            service_generation(u64::MAX)
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation_after_exact_output_fence( new_roster.len(), new_digest, ), Err(MergeSidecarError::Capacity( "server service generation exhausted" )) ));
+        sidecar_check!(eq => server.server_service_generation, service_generation(u64::MAX));
         assert_eq!(server.server_roster_digest, old_digest);
-        assert_eq!(
-            fs::read(state_path).expect("reread unchanged maximum-generation state"),
-            state_bytes
-        );
-        assert_eq!(
-            fs::read(root_path).expect("reread unchanged maximum-generation root"),
-            root_bytes
-        );
+        sidecar_check!(eq => fs::read(state_path).expect("reread unchanged maximum-generation state"), state_bytes);
+        sidecar_check!(eq => fs::read(root_path).expect("reread unchanged maximum-generation root"), root_bytes);
     }
 
     #[test]
@@ -11434,12 +11027,7 @@ mod tests {
             b"atomic active predecessor request",
             1,
         );
-        assert!(matches!(
-            server
-                .admit_server_request(&old_roster[0], &active_request, None, &responder, now,)
-                .expect("persist active predecessor ownership"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&old_roster[0], &active_request, None, &responder, now,) .expect("persist active predecessor ownership"), ServerRequestAdmission::Materialize ));
         let predecessor_snapshot = server
             .lifecycle_snapshot()
             .expect("snapshot the predecessor roster");
@@ -11450,40 +11038,14 @@ mod tests {
             .temp_path();
         server.obstruct_lifecycle_journal_temp_for_test();
 
-        assert!(matches!(
-            server.transition_server_service_generation_after_exact_output_fence(
-                new_roster.len(),
-                new_digest.clone(),
-            ),
-            Err(MergeSidecarError::LifecycleJournal(_))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation_after_exact_output_fence( new_roster.len(), new_digest.clone(), ), Err(MergeSidecarError::LifecycleJournal(_)) ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(server.server_roster_digest, old_digest);
         assert_eq!(server.server_streams.len(), 1);
         assert_eq!(server.server_request_gates.len(), 1);
-        assert!(matches!(
-            server
-                .lifecycle_journal
-                .as_ref()
-                .expect("failed transition retains its journal")
-                .load(),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("unsafe lifecycle journal temp artifact")
-        ));
+        sidecar_check!(bool => matches!( server .lifecycle_journal .as_ref() .expect("failed transition retains its journal") .load(), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsafe lifecycle journal temp artifact") ));
         fs::remove_dir(state_temp_path).expect("remove the injected state obstruction");
-        assert_eq!(
-            server
-                .lifecycle_journal
-                .as_ref()
-                .expect("failed transition retains its journal")
-                .load()
-                .expect("load the durable predecessor")
-                .expect("the predecessor snapshot remains durable"),
-            predecessor_snapshot
-        );
+        sidecar_check!(eq => server .lifecycle_journal .as_ref() .expect("failed transition retains its journal") .load() .expect("load the durable predecessor") .expect("the predecessor snapshot remains durable"), predecessor_snapshot);
         drop(server);
 
         let restarted = MergeSidecarTransport::open_durable_with_server_stream_capacity(
@@ -11497,27 +11059,12 @@ mod tests {
         let successor_snapshot = restarted
             .lifecycle_snapshot()
             .expect("snapshot the successor roster");
-        assert_eq!(
-            successor_snapshot.payload.server_service_generation,
-            service_generation(2)
-        );
-        assert_eq!(
-            successor_snapshot.payload.geometry.server_roster_digest,
-            new_digest
-        );
+        sidecar_check!(eq => successor_snapshot.payload.server_service_generation, service_generation(2));
+        sidecar_check!(eq => successor_snapshot.payload.geometry.server_roster_digest, new_digest);
         assert!(successor_snapshot.payload.server_streams.is_empty());
         assert!(successor_snapshot.payload.server_request_gates.is_empty());
         assert!(restarted.pending_server_closures.is_empty());
-        assert_eq!(
-            restarted
-                .lifecycle_journal
-                .as_ref()
-                .expect("restarted transition retains its journal")
-                .load()
-                .expect("load the durable successor")
-                .expect("the successor snapshot is durable"),
-            successor_snapshot
-        );
+        sidecar_check!(eq => restarted .lifecycle_journal .as_ref() .expect("restarted transition retains its journal") .load() .expect("load the durable successor") .expect("the successor snapshot is durable"), successor_snapshot);
     }
 
     #[test]
@@ -11559,71 +11106,40 @@ mod tests {
             .expect("persist canonical non-roster geometry corruption");
         drop(server);
 
-        assert!(matches!(
-            MergeSidecarTransport::open_durable_with_server_stream_capacity(
-                temp.path(),
-                source_capacity,
-                limits,
-                new_roster.len(),
-                new_digest,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("non-roster geometry drift")
-        ));
+        sidecar_check!(bool => matches!( MergeSidecarTransport::open_durable_with_server_stream_capacity( temp.path(), source_capacity, limits, new_roster.len(), new_digest, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("non-roster geometry drift") ));
     }
 
     #[test]
     fn holder_derivation_rejects_noncanonical_qc_rosters_and_bitmaps() {
         let canonical = reference(1, 3);
-        assert_eq!(
-            certified_merge_sidecar_holders(&canonical).expect("canonical holders"),
-            canonical.merge_qc.validator_set.clone()
-        );
+        sidecar_check!(eq => certified_merge_sidecar_holders(&canonical).expect("canonical holders"), canonical.merge_qc.validator_set.clone());
 
         let mut wrong_reference_version = canonical.clone();
         wrong_reference_version.version += 1;
-        assert!(matches!(
-            certified_merge_sidecar_holders(&wrong_reference_version),
-            Err(MergeSidecarError::UnsupportedVersion(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&wrong_reference_version), Err(MergeSidecarError::UnsupportedVersion(_)) ));
 
         let mut wrong_hash_version = canonical.clone();
         wrong_hash_version.merge_qc.validator_set_hash_version += 1;
-        assert!(matches!(
-            certified_merge_sidecar_holders(&wrong_hash_version),
-            Err(MergeSidecarError::MalformedReference(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&wrong_hash_version), Err(MergeSidecarError::MalformedReference(_)) ));
 
         let mut wrong_roster_hash = canonical.clone();
         wrong_roster_hash.merge_qc.validator_set_hash = HashOf::new(&Vec::<PeerId>::new());
-        assert!(matches!(
-            certified_merge_sidecar_holders(&wrong_roster_hash),
-            Err(MergeSidecarError::MalformedReference(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&wrong_roster_hash), Err(MergeSidecarError::MalformedReference(_)) ));
 
         let mut duplicate_roster = canonical.clone();
         let duplicate = duplicate_roster.merge_qc.validator_set[0].clone();
         duplicate_roster.merge_qc.validator_set[1] = duplicate;
         duplicate_roster.merge_qc.validator_set_hash =
             HashOf::new(&duplicate_roster.merge_qc.validator_set);
-        assert!(matches!(
-            certified_merge_sidecar_holders(&duplicate_roster),
-            Err(MergeSidecarError::MalformedReference(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&duplicate_roster), Err(MergeSidecarError::MalformedReference(_)) ));
 
         let mut wrong_bitmap_len = canonical.clone();
         wrong_bitmap_len.merge_qc.signers_bitmap.clear();
-        assert!(matches!(
-            certified_merge_sidecar_holders(&wrong_bitmap_len),
-            Err(MergeSidecarError::MalformedReference(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&wrong_bitmap_len), Err(MergeSidecarError::MalformedReference(_)) ));
 
         let mut nonzero_padding = canonical;
         nonzero_padding.merge_qc.signers_bitmap[0] |= 0b1000_0000;
-        assert!(matches!(
-            certified_merge_sidecar_holders(&nonzero_padding),
-            Err(MergeSidecarError::MalformedReference(_))
-        ));
+        sidecar_check!(bool => matches!( certified_merge_sidecar_holders(&nonzero_padding), Err(MergeSidecarError::MalformedReference(_)) ));
     }
 
     #[test]
@@ -11648,19 +11164,13 @@ mod tests {
             chunk_count: 1,
             bytes: vec![1],
         };
-        assert_eq!(
-            transport.ingest_chunk(&responder, chunk, now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        );
+        sidecar_check!(eq => transport.ingest_chunk(&responder, chunk, now), Err(MergeSidecarError::UnsolicitedResponse));
 
         let (mut transport, _, _, request, now) = start_session(1, 2);
         let mut chunk = chunks(&request, &[1]).remove(0);
         let attacker = peer(b"attacker");
         chunk.responder = attacker.clone();
-        assert_eq!(
-            transport.ingest_chunk(&attacker, chunk, now),
-            Err(MergeSidecarError::UnexpectedResponder)
-        );
+        sidecar_check!(eq => transport.ingest_chunk(&attacker, chunk, now), Err(MergeSidecarError::UnexpectedResponder));
     }
 
     #[test]
@@ -11671,16 +11181,10 @@ mod tests {
 
         let mut wrong = base.clone();
         wrong.request_id = Hash::new(b"wrong-request");
-        assert_eq!(
-            transport.ingest_chunk(&responder, wrong, now),
-            Err(MergeSidecarError::RequestIdMismatch)
-        );
+        sidecar_check!(eq => transport.ingest_chunk(&responder, wrong, now), Err(MergeSidecarError::RequestIdMismatch));
         let mut wrong_stream_epoch = base.clone();
         wrong_stream_epoch.stream_epoch = successor_stream_epoch(base.stream_epoch);
-        assert_eq!(
-            transport.ingest_chunk(&responder, wrong_stream_epoch, now),
-            Err(MergeSidecarError::MetadataMismatch)
-        );
+        sidecar_check!(eq => transport.ingest_chunk(&responder, wrong_stream_epoch, now), Err(MergeSidecarError::MetadataMismatch));
         for mutate in [0_u8, 1, 2] {
             let mut wrong = base.clone();
             match mutate {
@@ -11716,17 +11220,10 @@ mod tests {
             .map(CertifiedMergeSidecarRequestV1::canonical_request_id)
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), variants.len());
-        assert!(
-            ids.iter().all(|request_id| request_id != &base.request_id),
-            "generation, stream epoch, and sequence each identify a distinct occurrence"
-        );
+        sidecar_check!(bool => ids.iter().all(|request_id| request_id != &base.request_id), "generation, stream epoch, and sequence each identify a distinct occurrence");
         let mut close_floor = base.clone();
         close_floor.closed_through = 1;
-        assert_eq!(
-            close_floor.canonical_request_id(),
-            base.request_id,
-            "the cumulative close floor may advance without rematerializing the occurrence"
-        );
+        sidecar_check!(eq => close_floor.canonical_request_id(), base.request_id, "the cumulative close floor may advance without rematerializing the occurrence");
         assert_eq!(base.request_id, base.canonical_request_id());
     }
 
@@ -11740,24 +11237,12 @@ mod tests {
 
         let mut wrong_count = all[0].clone();
         wrong_count.chunk_count = (MAX_CERTIFIED_MERGE_CHUNKS + 1) as u32;
-        assert!(matches!(
-            transport.ingest_chunk(&responder, wrong_count, now),
-            Err(MergeSidecarError::InvalidChunk(_))
-        ));
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, wrong_count, now), Err(MergeSidecarError::InvalidChunk(_)) ));
         let mut oversized = all[0].clone();
         oversized.bytes.push(0);
-        assert!(matches!(
-            transport.ingest_chunk(&responder, oversized, now),
-            Err(MergeSidecarError::InvalidChunk(_))
-        ));
-        assert!(matches!(
-            transport.ingest_chunk(&responder, all.remove(0).clone(), now),
-            Ok(ChunkIngestOutcome::Accepted)
-        ));
-        assert_eq!(
-            transport.ingest_chunk(&responder, chunks(&request, &bytes).remove(0), now),
-            Err(MergeSidecarError::DuplicateChunk(0))
-        );
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, oversized, now), Err(MergeSidecarError::InvalidChunk(_)) ));
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, all.remove(0).clone(), now), Ok(ChunkIngestOutcome::Accepted) ));
+        sidecar_check!(eq => transport.ingest_chunk(&responder, chunks(&request, &bytes).remove(0), now), Err(MergeSidecarError::DuplicateChunk(0)));
     }
 
     #[test]
@@ -11769,14 +11254,8 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>();
         let all = chunks(&request, &bytes);
-        assert!(matches!(
-            transport.ingest_chunk(&responder, all[2].clone(), now),
-            Ok(ChunkIngestOutcome::Accepted)
-        ));
-        assert!(matches!(
-            transport.ingest_chunk(&responder, all[0].clone(), now),
-            Ok(ChunkIngestOutcome::Accepted)
-        ));
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, all[2].clone(), now), Ok(ChunkIngestOutcome::Accepted) ));
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, all[0].clone(), now), Ok(ChunkIngestOutcome::Accepted) ));
         let complete = transport
             .ingest_chunk(&responder, all[1].clone(), now)
             .expect("final chunk");
@@ -11840,16 +11319,8 @@ mod tests {
             .persist_lifecycle_state()
             .expect("persist the exhausted stream frontier");
 
-        assert!(matches!(
-            transport.finish_completed(key.0, key.1, false, &requester, now),
-            Err(MergeSidecarError::Capacity(
-                "semantic request sequence exhausted"
-            ))
-        ));
-        assert!(
-            transport.inbound[&key].current.is_none(),
-            "the failed occurrence is durably idle after release"
-        );
+        sidecar_check!(bool => matches!( transport.finish_completed(key.0, key.1, false, &requester, now), Err(MergeSidecarError::Capacity( "semantic request sequence exhausted" )) ));
+        sidecar_check!(bool => transport.inbound[&key].current.is_none(), "the failed occurrence is durably idle after release");
         let memory = transport
             .lifecycle_snapshot()
             .expect("snapshot released occurrence in memory");
@@ -11955,12 +11426,7 @@ mod tests {
             .retain_pending_blocks(&BTreeSet::from([replacement]), 1)
             .expect("persist replacement carrier lifecycle");
         let responder = request.responder.clone();
-        assert!(matches!(
-            transport
-                .ingest_chunk(&responder, chunks(&request, &[1]).remove(0), now)
-                .expect("complete retained fetch"),
-            ChunkIngestOutcome::Complete(_)
-        ));
+        sidecar_check!(bool => matches!( transport .ingest_chunk(&responder, chunks(&request, &[1]).remove(0), now) .expect("complete retained fetch"), ChunkIngestOutcome::Complete(_) ));
         let (deferred, _) = transport
             .finish_completed(
                 reference.entry_hash,
@@ -12027,12 +11493,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(hub);
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit first exact request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit first exact request"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0xA5; len], now)
             .expect("queue bounded response");
@@ -12040,35 +11501,16 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("emit first chunk");
-        assert!(matches!(
-            first.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0
-        ));
+        sidecar_check!(bool => matches!( first.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 ));
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("deduplicate the exact active delivery"),
-            ServerRequestAdmission::Existing
-        ));
-        assert!(
-            server.drain_outbound_chunks(1, now).is_empty(),
-            "an exact duplicate must neither reset nor requeue the in-flight chunk"
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("deduplicate the exact active delivery"), ServerRequestAdmission::Existing ));
+        sidecar_check!(bool => server.drain_outbound_chunks(1, now).is_empty(), "an exact duplicate must neither reset nor requeue the in-flight chunk");
         assert!(acknowledge_reply_chunk(&mut server, &first, now));
         let continued = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("continue the response from its next fixed boundary");
-        assert!(matches!(
-            &continued,
-            MergeSidecarPost {
-                reply_route: Some(emitted),
-                message,
-                ..
-            } if emitted.same_delivery(&route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
+        sidecar_check!(bool => matches!( &continued, MergeSidecarPost { reply_route: Some(emitted), message, .. } if emitted.same_delivery(&route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
         assert!(acknowledge_reply_chunk(&mut server, &continued, now));
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
@@ -12085,12 +11527,7 @@ mod tests {
         let route_a = routes.mint_via(requester.clone(), hub_a.clone());
         let route_b = routes.mint_via(requester.clone(), hub_b);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit request through source A"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit request through source A"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a.clone()), vec![0xA5; len], now)
             .expect("queue bounded response");
@@ -12098,82 +11535,27 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("source A starts at chunk zero");
-        assert!(matches!(
-            &first_a,
-            MergeSidecarPost {
-                message,
-                ..
-            } if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0)
-        ));
+        sidecar_check!(bool => matches!( &first_a, MergeSidecarPost { message, .. } if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
         assert!(acknowledge_reply_chunk(&mut server, &first_a, now));
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("attach independent source B to shared bytes"),
-            ServerRequestAdmission::Existing
-        ));
-        assert_eq!(
-            server.outbound[&(requester.clone(), request.request_id)]
-                .attempts
-                .len(),
-            2
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("attach independent source B to shared bytes"), ServerRequestAdmission::Existing ));
+        sidecar_check!(eq => server.outbound[&(requester.clone(), request.request_id)] .attempts .len(), 2);
 
         assert!(routes.retire(&route_a));
         let first_b = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("source B starts independently at chunk zero");
-        assert!(matches!(
-            &first_b,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&route_b)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0)
-        ));
-        assert!(
-            Arc::ptr_eq(&first_a.message, &first_b.message),
-            "independent sources must share the materialized chunk-zero carrier"
-        );
+        sidecar_check!(bool => matches!( &first_b, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_b) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
+        sidecar_check!(bool => Arc::ptr_eq(&first_a.message, &first_b.message), "independent sources must share the materialized chunk-zero carrier");
         assert!(acknowledge_reply_chunk(&mut server, &first_b, now));
 
         let reconnected_a = routes.mint_via(requester.clone(), hub_a);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&reconnected_a), &local_peer, now,)
-                .expect("reattach source A at its retained source cursor"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&reconnected_a), &local_peer, now,) .expect("reattach source A at its retained source cursor"), ServerRequestAdmission::Existing ));
         let continued = server.drain_outbound_chunks(2, now);
-        assert!(matches!(
-            continued.as_slice(),
-            [
-                MergeSidecarPost {
-                    reply_route: Some(route_b_post),
-                    message: message_b,
-                    ..
-                },
-                MergeSidecarPost {
-                    reply_route: Some(route_a_post),
-                    message: message_a,
-                    ..
-                }
-            ] if route_b_post.same_delivery(&route_b)
-                && route_a_post.same_delivery(&reconnected_a)
-                && matches!(message_b.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-                && matches!(message_a.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
-        assert!(
-            Arc::ptr_eq(&continued[0].message, &continued[1].message),
-            "independent source cursors must share the same cached chunk carrier"
-        );
-        assert!(
-            !Arc::ptr_eq(&first_b.message, &continued[0].message),
-            "distinct fixed-boundary chunks must retain distinct carriers"
-        );
+        sidecar_check!(bool => matches!( continued.as_slice(), [ MergeSidecarPost { reply_route: Some(route_b_post), message: message_b, .. }, MergeSidecarPost { reply_route: Some(route_a_post), message: message_a, .. } ] if route_b_post.same_delivery(&route_b) && route_a_post.same_delivery(&reconnected_a) && matches!(message_b.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) && matches!(message_a.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
+        sidecar_check!(bool => Arc::ptr_eq(&continued[0].message, &continued[1].message), "independent source cursors must share the same cached chunk carrier");
+        sidecar_check!(bool => !Arc::ptr_eq(&first_b.message, &continued[0].message), "distinct fixed-boundary chunks must retain distinct carriers");
         assert!(acknowledge_reply_chunk(&mut server, &continued[0], now));
         assert!(acknowledge_reply_chunk(&mut server, &continued[1], now));
         assert!(server.outbound.is_empty());
@@ -12195,18 +11577,8 @@ mod tests {
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit source A"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("attach source B"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit source A"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("attach source B"), ServerRequestAdmission::Existing ));
         server
             .enqueue_response(request, Some(route_a.clone()), vec![0xC7; len], now)
             .expect("materialize shared response");
@@ -12228,33 +11600,16 @@ mod tests {
                     .is_some_and(|route| route.same_delivery(&route_b))
             })
             .expect("source B receives chunk zero");
-        assert!(matches!(
-            first_b.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0
-        ));
+        sidecar_check!(bool => matches!( first_b.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 ));
         assert!(acknowledge_reply_chunk(&mut server, first_a, now));
 
         let second_a = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("source A advances to chunk one");
-        assert!(matches!(
-            &second_a,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&route_a)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
-        assert_eq!(
-            server.outbound[&key].attempts[&source_a].in_flight_chunk,
-            Some(1)
-        );
-        assert_eq!(
-            server.outbound[&key].attempts[&source_b].in_flight_chunk,
-            Some(0)
-        );
+        sidecar_check!(bool => matches!( &second_a, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_a) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
+        sidecar_check!(eq => server.outbound[&key].attempts[&source_a].in_flight_chunk, Some(1));
+        sidecar_check!(eq => server.outbound[&key].attempts[&source_b].in_flight_chunk, Some(0));
 
         let mut rehydrated = server
             .rehydrate_with_exact_geometry(
@@ -12267,35 +11622,13 @@ mod tests {
             .expect("retain exact source geometry across height rollover");
         assert_eq!(rehydrated.outbound[&key].attempts[&source_a].next_chunk, 1);
         assert_eq!(rehydrated.outbound[&key].attempts[&source_b].next_chunk, 0);
-        assert_eq!(
-            rehydrated.outbound[&key].attempts[&source_a].in_flight_chunk,
-            None
-        );
-        assert_eq!(
-            rehydrated.outbound[&key].attempts[&source_b].in_flight_chunk,
-            None
-        );
+        sidecar_check!(eq => rehydrated.outbound[&key].attempts[&source_a].in_flight_chunk, None);
+        sidecar_check!(eq => rehydrated.outbound[&key].attempts[&source_b].in_flight_chunk, None);
 
         let retried = rehydrated.drain_outbound_chunks(2, now);
         assert_eq!(retried.len(), 2);
-        assert!(retried.iter().any(|post| {
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&route_a))
-                && matches!(
-                    post.message.as_ref(),
-                    CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1
-                )
-        }));
-        assert!(retried.iter().any(|post| {
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&route_b))
-                && matches!(
-                    post.message.as_ref(),
-                    CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0
-                )
-        }));
+        sidecar_check!(bool => retried.iter().any(|post| { post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&route_a)) && matches!( post.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1 ) }));
+        sidecar_check!(bool => retried.iter().any(|post| { post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&route_b)) && matches!( post.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 ) }));
     }
 
     #[test]
@@ -12341,29 +11674,14 @@ mod tests {
             assert_eq!(posts.len(), source_count);
             let first = &posts[0].message;
             for post in &posts {
-                assert!(
-                    Arc::ptr_eq(first, &post.message),
-                    "all source-local cursors at one boundary must share one carrier"
-                );
-                assert!(matches!(
-                    post.message.as_ref(),
-                    CertifiedMergeSidecarMessage::Chunk(chunk)
-                        if usize::try_from(chunk.chunk_index).ok() == Some(chunk_index)
-                ));
+                sidecar_check!(bool => Arc::ptr_eq(first, &post.message), "all source-local cursors at one boundary must share one carrier");
+                sidecar_check!(bool => matches!( post.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if usize::try_from(chunk.chunk_index).ok() == Some(chunk_index) ));
                 unique_payloads.insert(Arc::as_ptr(&post.message) as usize);
                 let admission = reply_chunk_admission(post);
                 let strong_count = Arc::strong_count(&post.message);
                 assert!(admission.matches_materialized_chunk(&post.message));
-                assert_eq!(
-                    Arc::strong_count(&post.message),
-                    strong_count,
-                    "matching must borrow the cached carrier without retaining another owner"
-                );
-                assert!(
-                    server
-                        .acknowledge_outbound_chunk(&admission, now)
-                        .expect("acknowledge the cached response")
-                );
+                sidecar_check!(eq => Arc::strong_count(&post.message), strong_count, "matching must borrow the cached carrier without retaining another owner");
+                sidecar_check!(bool => server .acknowledge_outbound_chunk(&admission, now) .expect("acknowledge the cached response"));
                 emitted += 1;
             }
         }
@@ -12382,12 +11700,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(hub.clone());
         let route = routes.mint_via(requester.clone(), hub);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit one authenticated source"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit one authenticated source"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route), response, now)
             .expect("materialize one cached response");
@@ -12399,11 +11712,7 @@ mod tests {
         let strong_count = Arc::strong_count(&post.message);
 
         assert!(admission.matches_materialized_chunk(&post.message));
-        assert_eq!(
-            Arc::strong_count(&post.message),
-            strong_count,
-            "matching must borrow the cached carrier without retaining another owner"
-        );
+        sidecar_check!(eq => Arc::strong_count(&post.message), strong_count, "matching must borrow the cached carrier without retaining another owner");
 
         let mut altered = post.message.as_ref().clone();
         let CertifiedMergeSidecarMessage::Chunk(chunk) = &mut altered else {
@@ -12411,11 +11720,7 @@ mod tests {
         };
         chunk.bytes[0] ^= 0xFF;
         assert!(!admission.matches_materialized_chunk(&Arc::new(altered)));
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&admission, now)
-                .expect("acknowledge the cached response")
-        );
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&admission, now) .expect("acknowledge the cached response"));
         assert!(server.outbound.is_empty());
     }
 
@@ -12434,21 +11739,11 @@ mod tests {
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("source A starts exact shared materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("source A starts exact shared materialization"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a.clone()), vec![0xA6; len], now)
             .expect("materialize one shared two-chunk response");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("source B attaches its independent cursor to shared bytes"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("source B attaches its independent cursor to shared bytes"), ServerRequestAdmission::Existing ));
         let first = server.drain_outbound_chunks(2, now);
         let first_a = first
             .iter()
@@ -12485,14 +11780,7 @@ mod tests {
             .as_mut()
             .expect("test admission carries its accepted worker transition")
             .delivery_ordinal_low = disconnected_delivery_ordinal;
-        assert!(
-            production_reliable_flush_trace_refines_outbound_ownership_kernel(
-                disconnected_worker_trace
-                    .confirmed_worker_trace
-                    .expect("mutated trace remains present")
-            ),
-            "the mutation must preserve the worker leaf while breaking only the two-phase link"
-        );
+        sidecar_check!(bool => production_reliable_flush_trace_refines_outbound_ownership_kernel( disconnected_worker_trace .confirmed_worker_trace .expect("mutated trace remains present") ), "the mutation must preserve the worker leaf while breaking only the two-phase link");
         let mut disconnected_source_owner = admission_a.clone();
         disconnected_source_owner
             .confirmed_worker_trace
@@ -12531,24 +11819,14 @@ mod tests {
             ("writer occurrence", &disconnected_writer_occurrence),
             ("timeout attempt", &disconnected_timeout_attempt),
         ] {
-            assert!(
-                production_reliable_flush_trace_refines_outbound_ownership_kernel(
-                    disconnected
-                        .confirmed_worker_trace
-                        .expect("mutated trace remains present")
-                ),
-                "the {label} mutation must preserve the worker leaf while breaking the link"
-            );
+            sidecar_check!(bool => production_reliable_flush_trace_refines_outbound_ownership_kernel( disconnected .confirmed_worker_trace .expect("mutated trace remains present") ), "the {label} mutation must preserve the worker leaf while breaking the link");
         }
         let mut wrong_bind = admission_a.clone();
         wrong_bind.confirmed_worker_trace = None;
         let wrong_bind_trace = disconnected_writer_occurrence
             .confirmed_worker_trace
             .expect("mutated trace remains present");
-        assert!(matches!(
-            wrong_bind.bind_confirmed_worker_trace(wrong_bind_trace),
-            Err(MergeSidecarError::FlushIdentityMismatch(_))
-        ));
+        sidecar_check!(bool => matches!( wrong_bind.bind_confirmed_worker_trace(wrong_bind_trace), Err(MergeSidecarError::FlushIdentityMismatch(_)) ));
         let mut source_owner_projection_mismatch = admission_a.clone();
         source_owner_projection_mismatch
             .projection
@@ -12645,19 +11923,9 @@ mod tests {
             ("chunk cursor", cursor_mismatch),
             ("message cursor", message_cursor_mismatch),
         ] {
-            assert_ne!(
-                server.acknowledge_outbound_chunk(&mismatched, now),
-                Ok(true),
-                "{label} substitution must not advance any source"
-            );
-            assert_eq!(
-                server.outbound[&key].attempts[&source_a].next_chunk, 0,
-                "{label} substitution changed source A"
-            );
-            assert_eq!(
-                server.outbound[&key].attempts[&source_b].next_chunk, 0,
-                "{label} substitution changed source B"
-            );
+            sidecar_check!(ne => server.acknowledge_outbound_chunk(&mismatched, now), Ok(true), "{label} substitution must not advance any source");
+            sidecar_check!(eq => server.outbound[&key].attempts[&source_a].next_chunk, 0, "{label} substitution changed source A");
+            sidecar_check!(eq => server.outbound[&key].attempts[&source_b].next_chunk, 0, "{label} substitution changed source B");
         }
 
         let exact_source_a_route = server.outbound[&key].attempts[&source_a]
@@ -12672,11 +11940,7 @@ mod tests {
             .get_mut(&source_a)
             .expect("source A remains retained")
             .reply_route = Some(route_b.clone());
-        assert_eq!(
-            server.acknowledge_outbound_chunk(&admission_a, now),
-            Ok(false),
-            "a post-marker foreign route must fail before consuming the writer claim"
-        );
+        sidecar_check!(eq => server.acknowledge_outbound_chunk(&admission_a, now), Ok(false), "a post-marker foreign route must fail before consuming the writer claim");
         server
             .outbound
             .get_mut(&key)
@@ -12691,31 +11955,16 @@ mod tests {
         server
             .outbound_order
             .push_back((key.clone(), source_a.clone()));
-        assert!(matches!(
-            server.acknowledge_outbound_chunk(&admission_a, now),
-            Err(MergeSidecarError::FlushIdentityMismatch(_))
-        ));
+        sidecar_check!(bool => matches!( server.acknowledge_outbound_chunk(&admission_a, now), Err(MergeSidecarError::FlushIdentityMismatch(_)) ));
         server
             .outbound_order
             .retain(|(queued_key, queued_source)| queued_key != &key || queued_source != &source_a);
 
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&admission_a, now)
-                .expect("the same exact source A claim remains usable after preflight rejection")
-        );
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&admission_a, now) .expect("the same exact source A claim remains usable after preflight rejection"));
         assert_eq!(server.outbound[&key].attempts[&source_a].next_chunk, 1);
         assert_eq!(server.outbound[&key].attempts[&source_b].next_chunk, 0);
-        assert_eq!(
-            server.outbound[&key].attempts[&source_b].in_flight_chunk,
-            Some(0),
-            "source A completion must not erase source B's current chunk"
-        );
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&admission_b, now)
-                .expect("exact source B acknowledgement")
-        );
+        sidecar_check!(eq => server.outbound[&key].attempts[&source_b].in_flight_chunk, Some(0), "source A completion must not erase source B's current chunk");
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&admission_b, now) .expect("exact source B acknowledgement"));
         assert_eq!(server.outbound[&key].attempts[&source_a].next_chunk, 1);
         assert_eq!(server.outbound[&key].attempts[&source_b].next_chunk, 1);
     }
@@ -12839,12 +12088,7 @@ mod tests {
         let route_a = routes.mint_via(requester.clone(), hub_a);
         let source_a = ServerRequestSource::Authenticated(route_a.source_key());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit the original authenticated source"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit the original authenticated source"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a.clone()), vec![0xA6; len], now)
             .expect("queue immutable response bytes");
@@ -12852,10 +12096,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("hand source A its current chunk");
-        assert!(matches!(
-            in_flight.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0
-        ));
+        sidecar_check!(bool => matches!( in_flight.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 ));
 
         let forged_delivery_ordinal = routes
             .forge_equal_ordinal_different_tenure(&route_a, requester.clone(), hub_b)
@@ -12877,10 +12118,7 @@ mod tests {
             let outbound_attempts_before = server.outbound_attempt_count();
             let outbound_bytes_before = server.global_outbound_bytes();
             let outbound_order_before = server.outbound_order.len();
-            assert!(matches!(
-                server.admit_server_request(&requester, &request, Some(forged), &local_peer, now,),
-                Err(MergeSidecarError::UnsolicitedResponse)
-            ));
+            sidecar_check!(bool => matches!( server.admit_server_request(&requester, &request, Some(forged), &local_peer, now,), Err(MergeSidecarError::UnsolicitedResponse) ));
 
             assert_eq!(server.server_gate_attempt_count(), gate_attempts_before);
             assert_eq!(server.outbound_attempt_count(), outbound_attempts_before);
@@ -12889,33 +12127,15 @@ mod tests {
         }
         let gate = &server.server_request_gates[&key];
         assert_eq!(gate.attempts.len(), 1);
-        assert!(
-            forged_sources
-                .iter()
-                .all(|source| !gate.attempts.contains_key(source))
-        );
+        sidecar_check!(bool => forged_sources .iter() .all(|source| !gate.attempts.contains_key(source)));
         let gate_attempt = &gate.attempts[&source_a];
-        assert!(
-            gate_attempt
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&route_a))
-        );
+        sidecar_check!(bool => gate_attempt .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&route_a)));
         assert_eq!(gate_attempt.cursor, ServerResponseCursor::Pending(0));
         let transfer = &server.outbound[&key];
         assert_eq!(transfer.attempts.len(), 1);
-        assert!(
-            forged_sources
-                .iter()
-                .all(|source| !transfer.attempts.contains_key(source))
-        );
+        sidecar_check!(bool => forged_sources .iter() .all(|source| !transfer.attempts.contains_key(source)));
         let attempt = &transfer.attempts[&source_a];
-        assert!(
-            attempt
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&route_a))
-        );
+        sidecar_check!(bool => attempt .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&route_a)));
         assert_eq!(attempt.next_chunk, 0);
         assert_eq!(attempt.in_flight_chunk, Some(0));
         assert!(!attempt.queued);
@@ -12925,15 +12145,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("rejected alternate source cannot disturb source A progress");
-        assert!(matches!(
-            &continued,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&route_a)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
+        sidecar_check!(bool => matches!( &continued, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_a) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
         assert!(acknowledge_reply_chunk(&mut server, &continued, now));
         assert!(server.outbound.is_empty());
     }
@@ -12949,12 +12161,7 @@ mod tests {
         let source = ServerRequestSource::Authenticated(route.source_key());
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit initial source"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit initial source"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0xA4; len], now)
             .expect("queue initial response");
@@ -12962,45 +12169,23 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("hand chunk zero to exact output");
-        assert!(matches!(
-            first.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0
-        ));
+        sidecar_check!(bool => matches!( first.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 ));
         assert!(acknowledge_reply_chunk(&mut server, &first, now));
         assert_eq!(server.source_outbound_count(&source), 1);
         assert_eq!(server.source_outbound_bytes(&source), len);
 
         assert!(routes.retire(&route));
-        assert!(
-            server
-                .tick_bounded(&local_peer, now, 0)
-                .expect("reclaim retired source")
-                .is_empty()
-        );
+        sidecar_check!(bool => server .tick_bounded(&local_peer, now, 0) .expect("reclaim retired source") .is_empty());
         assert!(!server.outbound.contains_key(&key));
         assert!(server.outbound_order.is_empty());
         assert_eq!(server.source_outbound_count(&source), 0);
         assert_eq!(server.source_outbound_bytes(&source), 0);
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source].cursor,
-            ServerResponseCursor::Pending(1)
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source].cursor, ServerResponseCursor::Pending(1));
         assert!(server.server_request_gates[&key].attempts[&source].materialization_retryable);
 
         let reconnect_at = now + Duration::from_secs(301);
         let reconnected = routes.mint(requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&reconnected),
-                    &local_peer,
-                    reconnect_at,
-                )
-                .expect("delayed reconnect reacquires fair materialization authority"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&reconnected), &local_peer, reconnect_at, ) .expect("delayed reconnect reacquires fair materialization authority"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request,
@@ -13013,20 +12198,8 @@ mod tests {
             .drain_outbound_chunks(1, reconnect_at)
             .pop()
             .expect("reconnect resumes after acknowledged source progress");
-        assert!(matches!(
-            &continued,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&reconnected)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
-        assert!(acknowledge_reply_chunk(
-            &mut server,
-            &continued,
-            reconnect_at
-        ));
+        sidecar_check!(bool => matches!( &continued, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&reconnected) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
+        sidecar_check!(bool => acknowledge_reply_chunk( &mut server, &continued, reconnect_at ));
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
         assert_eq!(server.source_outbound_count(&source), 0);
@@ -13041,12 +12214,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"later delivery hub"));
         let first_route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now)
-                .expect("admit first delivery"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now) .expect("admit first delivery"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -13059,40 +12227,18 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("hand the current chunk to exact output");
-        assert!(matches!(
-            &first,
-            MergeSidecarPost {
-                message,
-                ..
-            } if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0)
-        ));
+        sidecar_check!(bool => matches!( &first, MergeSidecarPost { message, .. } if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
 
         let later_route = routes
             .redeliver(&first_route)
             .expect("mint later delivery on the retained tenure");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now)
-                .expect("update only this source delivery"),
-            ServerRequestAdmission::Existing
-        ));
-        assert!(
-            acknowledge_reply_chunk(&mut server, &first, now),
-            "an actor receipt from an earlier delivery remains valid on the same tenure"
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now) .expect("update only this source delivery"), ServerRequestAdmission::Existing ));
+        sidecar_check!(bool => acknowledge_reply_chunk(&mut server, &first, now), "an actor receipt from an earlier delivery remains valid on the same tenure");
         let continued = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("admission advances to the next fixed chunk");
-        assert!(matches!(
-            &continued,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&later_route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
+        sidecar_check!(bool => matches!( &continued, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&later_route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
         assert!(acknowledge_reply_chunk(&mut server, &continued, now));
         assert!(server.outbound.is_empty());
     }
@@ -13105,12 +12251,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"in-flight delivery hub"));
         let first_route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now)
-                .expect("admit first delivery"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now) .expect("admit first delivery"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -13127,31 +12268,15 @@ mod tests {
         let later_route = routes
             .redeliver(&first_route)
             .expect("mint later delivery on the retained tenure");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now)
-                .expect("rebind only this source delivery"),
-            ServerRequestAdmission::Existing
-        ));
-        assert!(
-            server.drain_outbound_chunks(1, now).is_empty(),
-            "a same-tenure redelivery cannot emit the in-flight current chunk twice"
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now) .expect("rebind only this source delivery"), ServerRequestAdmission::Existing ));
+        sidecar_check!(bool => server.drain_outbound_chunks(1, now).is_empty(), "a same-tenure redelivery cannot emit the in-flight current chunk twice");
 
         assert!(acknowledge_reply_chunk(&mut server, &first, now));
         let next = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("writer flush schedules the next fixed chunk");
-        assert!(matches!(
-            &next,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&later_route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
+        sidecar_check!(bool => matches!( &next, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&later_route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
         assert!(acknowledge_reply_chunk(&mut server, &next, now));
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
@@ -13165,12 +12290,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"receipt tenure hub"));
         let old_route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now)
-                .expect("admit old tenure"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now) .expect("admit old tenure"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -13192,12 +12312,7 @@ mod tests {
 
         assert!(routes.retire(&old_route));
         let reconnected = routes.mint(requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&reconnected), &local_peer, now)
-                .expect("reconnect makes the retained cursor retryable"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&reconnected), &local_peer, now) .expect("reconnect makes the retained cursor retryable"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -13210,28 +12325,10 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("new tenure retries the rematerialized current chunk");
-        assert!(matches!(
-            &new_one,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_tenure(&reconnected)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1)
-        ));
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&late_old_receipt, now)
-                .expect("the old successful flush completes the same source item once")
-        );
-        assert!(
-            server.drain_outbound_chunks(1, now).is_empty(),
-            "the old receipt cancels the queued reconnect retry"
-        );
-        assert!(
-            !acknowledge_reply_chunk(&mut server, &new_one, now),
-            "the queued reconnect receipt is terminal after the old exact item wins"
-        );
+        sidecar_check!(bool => matches!( &new_one, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_tenure(&reconnected) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1) ));
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&late_old_receipt, now) .expect("the old successful flush completes the same source item once"));
+        sidecar_check!(bool => server.drain_outbound_chunks(1, now).is_empty(), "the old receipt cancels the queued reconnect retry");
+        sidecar_check!(bool => !acknowledge_reply_chunk(&mut server, &new_one, now), "the queued reconnect receipt is terminal after the old exact item wins");
         assert!(server.outbound.is_empty());
 
         {
@@ -13241,12 +12338,7 @@ mod tests {
                 NetworkReplyRouteTestFixture::new(peer(b"receipt reconnect-before-redrain hub"));
             let old_route = routes.mint(requester.clone());
             let mut server = MergeSidecarTransport::new();
-            assert!(matches!(
-                server
-                    .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now,)
-                    .expect("admit the overlapping old tenure"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now,) .expect("admit the overlapping old tenure"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(request.clone(), Some(old_route.clone()), vec![0xC8], now)
                 .expect("materialize the overlapping response");
@@ -13256,28 +12348,9 @@ mod tests {
                 .expect("hand the old current item to exact output");
             let old_receipt = reply_chunk_admission(&old_post);
             let reconnected = routes.mint(requester.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(
-                        &requester,
-                        &request,
-                        Some(&reconnected),
-                        &local_peer,
-                        now,
-                    )
-                    .expect("overlapping reconnect requeues the retained current item"),
-                ServerRequestAdmission::Existing
-            ));
-            assert!(
-                server
-                    .acknowledge_outbound_chunk(&old_receipt, now)
-                    .expect("the old successful flush wins before reconnect redrain")
-            );
-            assert!(
-                !server
-                    .acknowledge_outbound_chunk(&old_receipt, now)
-                    .expect("the pre-redrain receipt is consumed once")
-            );
+            sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&reconnected), &local_peer, now, ) .expect("overlapping reconnect requeues the retained current item"), ServerRequestAdmission::Existing ));
+            sidecar_check!(bool => server .acknowledge_outbound_chunk(&old_receipt, now) .expect("the old successful flush wins before reconnect redrain"));
+            sidecar_check!(bool => !server .acknowledge_outbound_chunk(&old_receipt, now) .expect("the pre-redrain receipt is consumed once"));
             assert!(server.outbound.is_empty());
             assert!(server.outbound_order.is_empty());
         }
@@ -13291,12 +12364,7 @@ mod tests {
             let source = ServerRequestSource::Authenticated(old_route.source_key());
             let key = (requester.clone(), request.request_id);
             let mut server = MergeSidecarTransport::new();
-            assert!(matches!(
-                server
-                    .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now,)
-                    .expect("admit the prune-race source"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&old_route), &local_peer, now,) .expect("admit the prune-race source"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(request.clone(), Some(old_route.clone()), vec![0xD1], now)
                 .expect("materialize the prune-race response");
@@ -13306,51 +12374,17 @@ mod tests {
                 .expect("hand the final old-tenure chunk to exact output");
             let old_receipt = reply_chunk_admission(&old_post);
             assert!(routes.retire(&old_route));
-            assert!(
-                server
-                    .tick_bounded(&local_peer, now, 0)
-                    .expect("reclaim retired source")
-                    .is_empty()
-            );
+            sidecar_check!(bool => server .tick_bounded(&local_peer, now, 0) .expect("reclaim retired source") .is_empty());
             assert!(!server.outbound.contains_key(&key));
             assert!(server.outbound_order.is_empty());
-            assert_eq!(
-                server.server_request_gates[&key].attempts[&source].cursor,
-                ServerResponseCursor::Pending(0)
-            );
-            assert!(
-                server.acknowledge_outbound_chunk(&old_receipt, now).expect(
-                    "the durable marker accepts the old successful flush after reclamation"
-                )
-            );
+            sidecar_check!(eq => server.server_request_gates[&key].attempts[&source].cursor, ServerResponseCursor::Pending(0));
+            sidecar_check!(bool => server.acknowledge_outbound_chunk(&old_receipt, now).expect( "the durable marker accepts the old successful flush after reclamation" ));
             assert!(server.outbound.is_empty());
-            assert_eq!(
-                server.server_request_gates[&key].attempts[&source].cursor,
-                ServerResponseCursor::Complete
-            );
-            assert!(
-                server.server_request_gates[&key].attempts[&source]
-                    .pending_flush_chunk
-                    .is_none()
-            );
-            assert!(
-                !server
-                    .acknowledge_outbound_chunk(&old_receipt, now)
-                    .expect("the exact old receipt is consumed only once")
-            );
+            sidecar_check!(eq => server.server_request_gates[&key].attempts[&source].cursor, ServerResponseCursor::Complete);
+            sidecar_check!(bool => server.server_request_gates[&key].attempts[&source] .pending_flush_chunk .is_none());
+            sidecar_check!(bool => !server .acknowledge_outbound_chunk(&old_receipt, now) .expect("the exact old receipt is consumed only once"));
             let reconnected = routes.mint(requester.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(
-                        &requester,
-                        &request,
-                        Some(&reconnected),
-                        &local_peer,
-                        now,
-                    )
-                    .expect("the completed source remains terminal after reconnect"),
-                ServerRequestAdmission::Existing
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&reconnected), &local_peer, now, ) .expect("the completed source remains terminal after reconnect"), ServerRequestAdmission::Existing ));
         }
 
         {
@@ -13382,12 +12416,7 @@ mod tests {
                 (&requester_a, &request_a, &route_a, 0xE1),
                 (&requester_b, &request_b, &route_b, 0xE2),
             ] {
-                assert!(matches!(
-                    server
-                        .admit_server_request(requester, request, Some(route), &local_peer, now,)
-                        .expect("admit an independent rematerialization source"),
-                    ServerRequestAdmission::Materialize
-                ));
+                sidecar_check!(bool => matches!( server .admit_server_request(requester, request, Some(route), &local_peer, now,) .expect("admit an independent rematerialization source"), ServerRequestAdmission::Materialize ));
                 server
                     .enqueue_response(request.clone(), Some(route.clone()), vec![byte], now)
                     .expect("materialize one independent response");
@@ -13405,27 +12434,11 @@ mod tests {
             let sibling_b_receipt = reply_chunk_admission(sibling_b);
 
             assert!(routes.retire(&route_a));
-            assert!(
-                server
-                    .tick_bounded(&local_peer, now, 0)
-                    .expect("reclaim retired source")
-                    .is_empty()
-            );
+            sidecar_check!(bool => server .tick_bounded(&local_peer, now, 0) .expect("reclaim retired source") .is_empty());
             assert!(!server.outbound.contains_key(&key_a));
             assert!(server.outbound.contains_key(&key_b));
             let reconnected_a = routes.mint(requester_a.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(
-                        &requester_a,
-                        &request_a,
-                        Some(&reconnected_a),
-                        &local_peer,
-                        now,
-                    )
-                    .expect("reconnect makes source A retryable"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request( &requester_a, &request_a, Some(&reconnected_a), &local_peer, now, ) .expect("reconnect makes source A retryable"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(
                     request_a.clone(),
@@ -13438,34 +12451,13 @@ mod tests {
                 .drain_outbound_chunks(1, now)
                 .pop()
                 .expect("reconnect retries source A's rematerialized current item");
-            assert!(matches!(
-                &retry_a,
-                MergeSidecarPost {
-                    reply_route: Some(route),
-                    ..
-                } if route.same_delivery(&reconnected_a)
-            ));
-            assert!(
-                server
-                    .acknowledge_outbound_chunk(&old_a_receipt, now)
-                    .expect("old flush wins before the reconnect retry completes")
-            );
-            assert!(
-                !server
-                    .acknowledge_outbound_chunk(&old_a_receipt, now)
-                    .expect("the pre-rematerialization receipt advances exactly once")
-            );
-            assert!(
-                !acknowledge_reply_chunk(&mut server, &retry_a, now),
-                "the queued reconnect retry is terminal after the old flush wins"
-            );
+            sidecar_check!(bool => matches!( &retry_a, MergeSidecarPost { reply_route: Some(route), .. } if route.same_delivery(&reconnected_a) ));
+            sidecar_check!(bool => server .acknowledge_outbound_chunk(&old_a_receipt, now) .expect("old flush wins before the reconnect retry completes"));
+            sidecar_check!(bool => !server .acknowledge_outbound_chunk(&old_a_receipt, now) .expect("the pre-rematerialization receipt advances exactly once"));
+            sidecar_check!(bool => !acknowledge_reply_chunk(&mut server, &retry_a, now), "the queued reconnect retry is terminal after the old flush wins");
             assert!(!server.outbound.contains_key(&key_a));
             assert!(server.outbound.contains_key(&key_b));
-            assert!(
-                server
-                    .acknowledge_outbound_chunk(&sibling_b_receipt, now)
-                    .expect("source B progresses independently after source A completes")
-            );
+            sidecar_check!(bool => server .acknowledge_outbound_chunk(&sibling_b_receipt, now) .expect("source B progresses independently after source A completes"));
             assert!(!server.outbound.contains_key(&key_b));
             assert!(server.outbound_order.is_empty());
         }
@@ -13478,44 +12470,18 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"pending delivery hub"));
         let admitted_route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&admitted_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("start one semantic materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&admitted_route), &local_peer, now, ) .expect("start one semantic materialization"), ServerRequestAdmission::Materialize ));
 
         let later_route = routes
             .redeliver(&admitted_route)
             .expect("mint later delivery while local work is pending");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now)
-                .expect("coalesce the later delivery into pending work"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now) .expect("coalesce the later delivery into pending work"), ServerRequestAdmission::Existing ));
         let key = (requester.clone(), request.request_id);
         let source = ServerRequestSource::Authenticated(admitted_route.source_key());
         let attempt = &server.server_request_gates[&key].attempts[&source];
         assert!(attempt.materialization_authorized);
-        assert!(
-            attempt
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&admitted_route))
-        );
-        assert!(
-            attempt
-                .authorized_materialization_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&admitted_route))
-        );
+        sidecar_check!(bool => attempt .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&admitted_route)));
+        sidecar_check!(bool => attempt .authorized_materialization_route .as_ref() .is_some_and(|route| route.same_delivery(&admitted_route)));
         let authorized_route = attempt
             .authorized_materialization_route
             .clone()
@@ -13527,16 +12493,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("materialized output keeps the exact authorized delivery route");
-        assert!(matches!(
-            &post,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&authorized_route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.chunk_index == 0 && chunk.bytes.as_slice() == [0x7A])
-        ));
+        sidecar_check!(bool => matches!( &post, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&authorized_route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 && chunk.bytes.as_slice() == [0x7A]) ));
         assert!(acknowledge_reply_chunk(&mut server, &post, now));
         assert!(server.outbound.is_empty());
     }
@@ -13548,42 +12505,16 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"materialization reconnect hub"));
         let admitted_route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&admitted_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("authorize one immutable materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&admitted_route), &local_peer, now, ) .expect("authorize one immutable materialization"), ServerRequestAdmission::Materialize ));
         let reconnected = routes.mint(requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&reconnected), &local_peer, now)
-                .expect("new tenure coalesces behind the already-running materialization"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&reconnected), &local_peer, now) .expect("new tenure coalesces behind the already-running materialization"), ServerRequestAdmission::Existing ));
         let key = (requester.clone(), request.request_id);
         let source = ServerRequestSource::Authenticated(reconnected.source_key());
         let attempt = &server.server_request_gates[&key].attempts[&source];
         assert_eq!(attempt.cursor, ServerResponseCursor::Pending(0));
         assert!(attempt.materialization_authorized);
-        assert!(
-            attempt
-                .authorized_materialization_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&admitted_route))
-        );
-        assert!(
-            attempt
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&admitted_route))
-        );
+        sidecar_check!(bool => attempt .authorized_materialization_route .as_ref() .is_some_and(|route| route.same_delivery(&admitted_route)));
+        sidecar_check!(bool => attempt .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&admitted_route)));
         server
             .enqueue_response(request, Some(admitted_route.clone()), vec![0x6C], now)
             .expect("the original authorization may finish without a second Kura lookup");
@@ -13591,16 +12522,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("finished bytes emit only on the exact authorized tenure");
-        assert!(matches!(
-            &post,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&admitted_route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.chunk_index == 0 && chunk.bytes.as_slice() == [0x6C])
-        ));
+        sidecar_check!(bool => matches!( &post, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&admitted_route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0 && chunk.bytes.as_slice() == [0x6C]) ));
         assert!(acknowledge_reply_chunk(&mut server, &post, now));
     }
 
@@ -13609,19 +12531,11 @@ mod tests {
         let (_, requester, _, request, now) = start_session(1, 3);
         let local_peer = request.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("admit first exact request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &local_peer, now) .expect("admit first exact request"), ServerRequestAdmission::Materialize ));
         let mut conflicting = request;
         conflicting.reference_digest = Hash::new(b"conflicting sidecar reference");
         conflicting.bind_canonical_request_id();
-        assert!(matches!(
-            server.admit_server_request(&requester, &conflicting, None, &local_peer, now,),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &conflicting, None, &local_peer, now,), Err(MergeSidecarError::UnsolicitedResponse) ));
         assert_eq!(server.server_request_gates.len(), 1);
     }
 
@@ -13649,12 +12563,7 @@ mod tests {
         let local_peer = first.responder.clone();
         let first_key = (requester.clone(), first.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &first, None, &local_peer, now)
-                .expect("admit sequence one"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &first, None, &local_peer, now) .expect("admit sequence one"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(first.clone(), None, vec![0x41], now)
             .expect("retain sequence-one output");
@@ -13665,54 +12574,22 @@ mod tests {
         second.closed_through = 1;
         second.bind_canonical_request_id();
         let second_key = (requester.clone(), second.request_id);
-        assert_ne!(
-            second.request_id, first.request_id,
-            "every lifecycle occurrence has a distinct canonical identity"
-        );
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &second, None, &local_peer, now)
-                .expect("the next occurrence authenticates the cumulative close floor"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert_eq!(
-            server
-                .server_streams
-                .get(&requester)
-                .map(|stream| stream.closed_through),
-            Some(1)
-        );
+        sidecar_check!(ne => second.request_id, first.request_id, "every lifecycle occurrence has a distinct canonical identity");
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &second, None, &local_peer, now) .expect("the next occurrence authenticates the cumulative close floor"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(eq => server .server_streams .get(&requester) .map(|stream| stream.closed_through), Some(1));
         assert!(!server.outbound.contains_key(&first_key));
         assert!(!server.server_request_gates.contains_key(&first_key));
-        assert_eq!(
-            server.server_request_gates[&second_key]
-                .semantic_sequence
-                .get(),
-            2,
-            "the new occurrence owns a distinct exact gate"
-        );
+        sidecar_check!(eq => server.server_request_gates[&second_key] .semantic_sequence .get(), 2, "the new occurrence owns a distinct exact gate");
         assert!(server.drain_outbound_chunks(usize::MAX, now).is_empty());
 
-        assert!(matches!(
-            server.admit_server_request(&requester, &first, None, &local_peer, now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &first, None, &local_peer, now), Err(MergeSidecarError::UnsolicitedResponse) ));
 
         let mut regressed = second;
         regressed.semantic_sequence = semantic_sequence(3);
         regressed.closed_through = 0;
         regressed.bind_canonical_request_id();
-        assert!(matches!(
-            server.admit_server_request(&requester, &regressed, None, &local_peer, now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
-        assert_eq!(
-            server
-                .server_streams
-                .get(&requester)
-                .map(|stream| stream.closed_through),
-            Some(1)
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &regressed, None, &local_peer, now), Err(MergeSidecarError::UnsolicitedResponse) ));
+        sidecar_check!(eq => server .server_streams .get(&requester) .map(|stream| stream.closed_through), Some(1));
     }
 
     #[test]
@@ -13721,12 +12598,7 @@ mod tests {
         let responder = first.responder.clone();
         let first_key = (requester.clone(), first.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &first, None, &responder, now)
-                .expect("admit the first occurrence"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &first, None, &responder, now) .expect("admit the first occurrence"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(first.clone(), None, vec![0x31], now)
             .expect("materialize the first occurrence");
@@ -13736,12 +12608,7 @@ mod tests {
         current.closed_through = 0;
         current.bind_canonical_request_id();
         let current_key = (requester.clone(), current.request_id);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &current, None, &responder, now)
-                .expect("admit the current occurrence"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &current, None, &responder, now) .expect("admit the current occurrence"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(current.clone(), None, vec![0x32], now)
             .expect("materialize the current occurrence once");
@@ -13757,56 +12624,19 @@ mod tests {
 
         let mut advanced = current.clone();
         advanced.closed_through = 1;
-        assert_eq!(
-            advanced.canonical_request_id(),
-            current.request_id,
-            "the cumulative close floor is excluded from occurrence identity"
-        );
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &advanced, None, &responder, now)
-                .expect("advance the floor on the exact retained occurrence"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(eq => advanced.canonical_request_id(), current.request_id, "the cumulative close floor is excluded from occurrence identity");
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &advanced, None, &responder, now) .expect("advance the floor on the exact retained occurrence"), ServerRequestAdmission::Existing ));
 
         assert!(!server.server_request_gates.contains_key(&first_key));
         assert!(!server.outbound.contains_key(&first_key));
-        assert_eq!(
-            server.server_streams[&requester].closed_through, 1,
-            "the same occurrence advances the authenticated stream floor"
-        );
-        assert_eq!(
-            server.server_request_gates[&current_key].request, advanced,
-            "the gate retains the latest whole-message hash and floor"
-        );
-        assert_eq!(
-            server.server_request_gates[&current_key].request_hash,
-            HashOf::new(&advanced)
-        );
+        sidecar_check!(eq => server.server_streams[&requester].closed_through, 1, "the same occurrence advances the authenticated stream floor");
+        sidecar_check!(eq => server.server_request_gates[&current_key].request, advanced, "the gate retains the latest whole-message hash and floor");
+        sidecar_check!(eq => server.server_request_gates[&current_key].request_hash, HashOf::new(&advanced));
         assert_eq!(server.outbound[&current_key].request, advanced);
         let retained_attempt = &server.outbound[&current_key].attempts[&current_source];
-        assert_eq!(
-            (
-                retained_attempt.next_chunk,
-                retained_attempt.in_flight_chunk,
-                retained_attempt.queued,
-            ),
-            current_attempt_state
-        );
-        assert_eq!(
-            Arc::as_ptr(&server.outbound[&current_key].chunks[0]),
-            current_chunk_ptr,
-            "advancing only the floor must not rematerialize response chunks"
-        );
-        assert_eq!(
-            server.drain_closed_server_prefixes(),
-            vec![CertifiedMergeSidecarClosedPrefix {
-                requester,
-                service_generation: current.service_generation,
-                stream_epoch: current.stream_epoch,
-                closed_through: 1,
-            }]
-        );
+        sidecar_check!(eq => ( retained_attempt.next_chunk, retained_attempt.in_flight_chunk, retained_attempt.queued, ), current_attempt_state);
+        sidecar_check!(eq => Arc::as_ptr(&server.outbound[&current_key].chunks[0]), current_chunk_ptr, "advancing only the floor must not rematerialize response chunks");
+        sidecar_check!(eq => server.drain_closed_server_prefixes(), vec![CertifiedMergeSidecarClosedPrefix { requester, service_generation: current.service_generation, stream_epoch: current.stream_epoch, closed_through: 1, }]);
     }
 
     #[test]
@@ -13818,12 +12648,7 @@ mod tests {
             NetworkReplyRouteTestFixture::with_source_capacity(hub, DEFAULT_REPLY_SOURCE_CAPACITY);
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &first, Some(&route), &local_peer, now,)
-                .expect("admit the first payload occurrence"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &first, Some(&route), &local_peer, now,) .expect("admit the first payload occurrence"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(first.clone(), Some(route.clone()), vec![0x41], now)
             .expect("materialize first occurrence");
@@ -13844,12 +12669,7 @@ mod tests {
         successor.closed_through = first.semantic_sequence.get();
         successor.bind_canonical_request_id();
         assert_ne!(successor.request_id, first.request_id);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &successor, Some(&route), &local_peer, now,)
-                .expect("the successor closes and replaces old output"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &successor, Some(&route), &local_peer, now,) .expect("the successor closes and replaces old output"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(successor.clone(), Some(route.clone()), vec![0x41], now)
             .expect("materialize the successor occurrence");
@@ -13863,18 +12683,11 @@ mod tests {
             .pending_flush_chunk
             .clone();
 
-        assert!(
-            !server
-                .acknowledge_outbound_chunk(&old_admission, now)
-                .expect("the covered old occurrence is a consumed no-op")
-        );
+        sidecar_check!(bool => !server .acknowledge_outbound_chunk(&old_admission, now) .expect("the covered old occurrence is a consumed no-op"));
         let successor_attempt = &server.server_request_gates[&successor_key].attempts[&source];
         assert_eq!(successor_attempt.cursor, ServerResponseCursor::Pending(0));
         assert_eq!(successor_attempt.pending_flush_chunk, before);
-        assert!(
-            acknowledge_reply_chunk(&mut server, &successor_post, now),
-            "only the exact successor flush advances its cursor"
-        );
+        sidecar_check!(bool => acknowledge_reply_chunk(&mut server, &successor_post, now), "only the exact successor flush advances its cursor");
     }
 
     #[test]
@@ -13882,12 +12695,7 @@ mod tests {
         let (mut client, requester, _, request, now) = start_session(1, 3);
         let responder = request.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &responder, now)
-                .expect("server observes sequence one"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &responder, now) .expect("server observes sequence one"), ServerRequestAdmission::Materialize ));
         client.close_request_sequence(&responder, request.stream_epoch, request.semantic_sequence);
 
         let close_post = client
@@ -13910,62 +12718,26 @@ mod tests {
         let ack_post = server
             .admit_server_close(&requester, &close, Some(&reply_route), &responder)
             .expect("server applies the authenticated close");
-        assert!(
-            ack_post
-                .reply_route
-                .as_ref()
-                .is_some_and(|retained| retained.same_delivery(&reply_route))
-        );
-        assert_eq!(
-            server.drain_closed_server_prefixes(),
-            vec![CertifiedMergeSidecarClosedPrefix {
-                requester: requester.clone(),
-                service_generation: request.service_generation,
-                stream_epoch: request.stream_epoch,
-                closed_through: request.semantic_sequence.get(),
-            }]
-        );
+        sidecar_check!(bool => ack_post .reply_route .as_ref() .is_some_and(|retained| retained.same_delivery(&reply_route)));
+        sidecar_check!(eq => server.drain_closed_server_prefixes(), vec![CertifiedMergeSidecarClosedPrefix { requester: requester.clone(), service_generation: request.service_generation, stream_epoch: request.stream_epoch, closed_through: request.semantic_sequence.get(), }]);
         let CertifiedMergeSidecarMessage::CloseAck(ack) = Arc::unwrap_or_clone(ack_post.message)
         else {
             panic!("standalone close must produce an explicit ACK")
         };
-        assert!(
-            client
-                .acknowledge_close(&responder, &ack, &requester)
-                .expect("accept exact close ACK")
-        );
-        assert!(
-            client
-                .tick_bounded(&requester, now + REQUEST_TIMEOUT, 1)
-                .expect("service acknowledged close stream")
-                .into_iter()
-                .all(|post| !matches!(
-                    post.message.as_ref(),
-                    CertifiedMergeSidecarMessage::Close(_)
-                )),
-            "an exact ACK terminates local close retry work"
-        );
+        sidecar_check!(bool => client .acknowledge_close(&responder, &ack, &requester) .expect("accept exact close ACK"));
+        sidecar_check!(bool => client .tick_bounded(&requester, now + REQUEST_TIMEOUT, 1) .expect("service acknowledged close stream") .into_iter() .all(|post| !matches!( post.message.as_ref(), CertifiedMergeSidecarMessage::Close(_) )), "an exact ACK terminates local close retry work");
 
         let duplicate_ack = server
             .admit_server_close(&requester, &close, Some(&reply_route), &responder)
             .expect("an exact close retry remains idempotent");
-        assert!(
-            duplicate_ack
-                .reply_route
-                .as_ref()
-                .is_some_and(|retained| retained.same_delivery(&reply_route))
-        );
+        sidecar_check!(bool => duplicate_ack .reply_route .as_ref() .is_some_and(|retained| retained.same_delivery(&reply_route)));
         assert!(server.drain_closed_server_prefixes().is_empty());
         let CertifiedMergeSidecarMessage::CloseAck(duplicate_ack) =
             Arc::unwrap_or_clone(duplicate_ack.message)
         else {
             unreachable!("idempotent close returns the same ACK kind")
         };
-        assert!(
-            !client
-                .acknowledge_close(&responder, &duplicate_ack, &requester)
-                .expect("duplicate ACK is a harmless no-op")
-        );
+        sidecar_check!(bool => !client .acknowledge_close(&responder, &duplicate_ack, &requester) .expect("duplicate ACK is a harmless no-op"));
     }
 
     #[test]
@@ -13973,12 +12745,7 @@ mod tests {
         let (_, requester, _, request, now) = start_session(1, 3);
         let responder = request.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &responder, now)
-                .expect("server observes sequence one"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &responder, now) .expect("server observes sequence one"), ServerRequestAdmission::Materialize ));
         let mut close = CertifiedMergeSidecarCloseV1 {
             version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
             service_generation: request.service_generation,
@@ -13996,27 +12763,9 @@ mod tests {
         let ack = server
             .admit_server_close(&requester, &close, None, &responder)
             .expect("the authenticated requester owns its crash-recovered close floor");
-        assert!(matches!(
-            ack.message.as_ref(),
-            CertifiedMergeSidecarMessage::CloseAck(ack)
-                if ack.service_generation == close.service_generation
-                    && ack.stream_epoch == close.stream_epoch
-                    && ack.closed_through == close.closed_through
-        ));
-        assert_eq!(
-            server
-                .server_streams
-                .get(&requester)
-                .map(|stream| (stream.closed_through, stream.highest_sequence)),
-            Some((close.closed_through, close.closed_through))
-        );
-        assert_eq!(
-            server
-                .pending_server_closures
-                .get(&requester)
-                .map(|prefix| prefix.closed_through),
-            Some(close.closed_through)
-        );
+        sidecar_check!(bool => matches!( ack.message.as_ref(), CertifiedMergeSidecarMessage::CloseAck(ack) if ack.service_generation == close.service_generation && ack.stream_epoch == close.stream_epoch && ack.closed_through == close.closed_through ));
+        sidecar_check!(eq => server .server_streams .get(&requester) .map(|stream| (stream.closed_through, stream.highest_sequence)), Some((close.closed_through, close.closed_through)));
+        sidecar_check!(eq => server .pending_server_closures .get(&requester) .map(|prefix| prefix.closed_through), Some(close.closed_through));
         assert!(server.server_request_gates.is_empty());
     }
 
@@ -14026,12 +12775,7 @@ mod tests {
         let responder = first.responder.clone();
         let first_key = (requester.clone(), first.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &first, None, &responder, now)
-                .expect("admit the first stream incarnation"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &first, None, &responder, now) .expect("admit the first stream incarnation"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(first.clone(), None, vec![0xA1], now)
             .expect("retain first-incarnation response output");
@@ -14044,38 +12788,15 @@ mod tests {
         successor.bind_canonical_request_id();
         let successor_key = (requester.clone(), successor.request_id);
         assert_ne!(successor.request_id, first.request_id);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &successor, None, &responder, now)
-                .expect("a higher authenticated epoch supersedes old ownership"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &successor, None, &responder, now) .expect("a higher authenticated epoch supersedes old ownership"), ServerRequestAdmission::Materialize ));
         assert!(!server.server_request_gates.contains_key(&first_key));
         assert!(!server.outbound.contains_key(&first_key));
         assert!(server.server_request_gates.contains_key(&successor_key));
-        assert_eq!(
-            server.server_streams.get(&requester).copied(),
-            Some(ServerStreamState {
-                stream_epoch: successor.stream_epoch,
-                closed_through: 0,
-                highest_sequence: 1,
-            })
-        );
-        assert_eq!(
-            server.drain_closed_server_prefixes(),
-            vec![CertifiedMergeSidecarClosedPrefix {
-                requester: requester.clone(),
-                service_generation: first.service_generation,
-                stream_epoch: first.stream_epoch,
-                closed_through: first.semantic_sequence.get(),
-            }]
-        );
+        sidecar_check!(eq => server.server_streams.get(&requester).copied(), Some(ServerStreamState { stream_epoch: successor.stream_epoch, closed_through: 0, highest_sequence: 1, }));
+        sidecar_check!(eq => server.drain_closed_server_prefixes(), vec![CertifiedMergeSidecarClosedPrefix { requester: requester.clone(), service_generation: first.service_generation, stream_epoch: first.stream_epoch, closed_through: first.semantic_sequence.get(), }]);
 
         let state_before_replay = server.server_streams[&requester];
-        assert!(matches!(
-            server.admit_server_request(&requester, &first, None, &responder, now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &first, None, &responder, now), Err(MergeSidecarError::UnsolicitedResponse) ));
         let mut stale_close = CertifiedMergeSidecarCloseV1 {
             version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
             service_generation: first.service_generation,
@@ -14086,10 +12807,7 @@ mod tests {
             responder: responder.clone(),
         };
         stale_close.bind_canonical_close_id();
-        assert!(matches!(
-            server.admit_server_close(&requester, &stale_close, None, &responder),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_close(&requester, &stale_close, None, &responder), Err(MergeSidecarError::UnsolicitedResponse) ));
         assert_eq!(server.server_streams[&requester], state_before_replay);
         assert!(server.server_request_gates.contains_key(&successor_key));
         assert!(server.pending_server_closures.is_empty());
@@ -14100,12 +12818,7 @@ mod tests {
         let (_, requester, _, first, now) = start_session(1, 3);
         let responder = first.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &first, None, &responder, now)
-                .expect("admit old requester stream"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &first, None, &responder, now) .expect("admit old requester stream"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(first.clone(), None, vec![0xB1], now)
             .expect("retain old requester output");
@@ -14117,12 +12830,7 @@ mod tests {
             b"epoch capacity unrelated",
             1,
         );
-        assert!(matches!(
-            server
-                .admit_server_request(&other_requester, &other, None, &responder, now)
-                .expect("admit unrelated capacity owner"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&other_requester, &other, None, &responder, now) .expect("admit unrelated capacity owner"), ServerRequestAdmission::Materialize ));
         server.server_request_gate_capacity = 1;
 
         let mut successor = first.clone();
@@ -14132,14 +12840,8 @@ mod tests {
         successor.bind_canonical_request_id();
         let old_key = (requester.clone(), first.request_id);
         let unrelated_key = (other_requester, other.request_id);
-        assert!(matches!(
-            server.admit_server_request(&requester, &successor, None, &responder, now),
-            Err(MergeSidecarError::Capacity("server request gate geometry"))
-        ));
-        assert_eq!(
-            server.server_streams[&requester].stream_epoch,
-            first.stream_epoch
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &successor, None, &responder, now), Err(MergeSidecarError::Capacity("server request gate geometry")) ));
+        sidecar_check!(eq => server.server_streams[&requester].stream_epoch, first.stream_epoch);
         assert!(server.server_request_gates.contains_key(&old_key));
         assert!(server.server_request_gates.contains_key(&unrelated_key));
         assert!(server.outbound.contains_key(&old_key));
@@ -14173,11 +12875,7 @@ mod tests {
             requester: first_close.requester,
             responder: first_close.responder,
         };
-        assert!(
-            transport
-                .acknowledge_close(&responder, &first_ack, &requester)
-                .expect("acknowledge and reclaim first stream")
-        );
+        sidecar_check!(bool => transport .acknowledge_close(&responder, &first_ack, &requester) .expect("acknowledge and reclaim first stream"));
         assert!(!transport.request_streams.contains_key(&responder));
 
         let (successor_epoch, successor_sequence, successor_floor) = transport
@@ -14185,16 +12883,10 @@ mod tests {
             .expect("allocate successor stream incarnation");
         assert_eq!(successor_epoch, successor_stream_epoch(first_epoch));
         assert_eq!((successor_sequence.get(), successor_floor), (1, 0));
-        assert!(matches!(
-            transport.acknowledge_close(&responder, &first_ack, &requester),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( transport.acknowledge_close(&responder, &first_ack, &requester), Err(MergeSidecarError::UnsolicitedResponse) ));
         let successor = &transport.request_streams[&responder];
         assert_eq!(successor.stream_epoch, successor_epoch);
-        assert_eq!(
-            successor.open_sequences,
-            BTreeSet::from([successor_sequence])
-        );
+        sidecar_check!(eq => successor.open_sequences, BTreeSet::from([successor_sequence]));
         assert_eq!(successor.acknowledged_through, 0);
     }
 
@@ -14205,23 +12897,13 @@ mod tests {
         let old_epoch = first.stream_epoch;
         let hint = generation_hint_for_request(&first, service_generation(2));
 
-        assert!(
-            client
-                .acknowledge_generation_hint(&responder, &hint, &requester)
-                .expect("apply an exact newer responder fence")
-        );
+        sidecar_check!(bool => client .acknowledge_generation_hint(&responder, &hint, &requester) .expect("apply an exact newer responder fence"));
         let stream = &client.request_streams[&responder];
         assert_eq!(stream.service_generation, hint.current_generation);
         assert_eq!(stream.stream_epoch, successor_stream_epoch(old_epoch));
         assert_eq!(stream.next_sequence, 0);
         assert!(stream.open_sequences.is_empty());
-        assert!(
-            client
-                .inbound
-                .values()
-                .all(|assembly| assembly.current.is_none()),
-            "old-generation assembly ownership is retired before retry"
-        );
+        sidecar_check!(bool => client .inbound .values() .all(|assembly| assembly.current.is_none()), "old-generation assembly ownership is retired before retry");
 
         let retried = client
             .tick_bounded(&requester, now, 1)
@@ -14238,51 +12920,24 @@ mod tests {
         assert_ne!(retried.request_id, first.request_id);
 
         let stale_chunk = chunks(&first, &[0x51]).remove(0);
-        assert_eq!(
-            client.ingest_chunk(&responder, stale_chunk, now),
-            Err(MergeSidecarError::RequestIdMismatch),
-            "the old-generation occurrence must not alias the reissued request identity"
-        );
-        assert!(
-            !client
-                .acknowledge_generation_hint(&responder, &hint, &requester)
-                .expect("a duplicate older observation is a no-op")
-        );
+        sidecar_check!(eq => client.ingest_chunk(&responder, stale_chunk, now), Err(MergeSidecarError::RequestIdMismatch), "the old-generation occurrence must not alias the reissued request identity");
+        sidecar_check!(bool => !client .acknowledge_generation_hint(&responder, &hint, &requester) .expect("a duplicate older observation is a no-op"));
 
         let wrong_responder = peer(b"forged generation Hint responder");
-        assert_eq!(
-            client.acknowledge_generation_hint(&wrong_responder, &hint, &requester),
-            Err(MergeSidecarError::PeerIdentityMismatch),
-            "only the expected authenticated responder may advance its fence"
-        );
+        sidecar_check!(eq => client.acknowledge_generation_hint(&wrong_responder, &hint, &requester), Err(MergeSidecarError::PeerIdentityMismatch), "only the expected authenticated responder may advance its fence");
         let mut forged_id = generation_hint_for_request(&retried, service_generation(3));
         forged_id.hint_id = Hash::new(b"forged generation Hint identity");
-        assert_eq!(
-            client.acknowledge_generation_hint(&responder, &forged_id, &requester),
-            Err(MergeSidecarError::RequestIdMismatch),
-            "a self-described but unauthentic Hint identity fails closed"
-        );
+        sidecar_check!(eq => client.acknowledge_generation_hint(&responder, &forged_id, &requester), Err(MergeSidecarError::RequestIdMismatch), "a self-described but unauthentic Hint identity fails closed");
         let mut uncorrelated = generation_hint_for_request(&retried, service_generation(3));
         uncorrelated.observed_message_hash = Hash::new(b"uncorrelated outstanding sidecar message");
         uncorrelated.bind_canonical_hint_id();
-        assert!(
-            !client
-                .acknowledge_generation_hint(&responder, &uncorrelated, &requester)
-                .expect("a canonical Hint must still name exact outstanding work")
-        );
+        sidecar_check!(bool => !client .acknowledge_generation_hint(&responder, &uncorrelated, &requester) .expect("a canonical Hint must still name exact outstanding work"));
 
         let mut unaffiliated = generation_hint_for_request(&retried, service_generation(3));
         unaffiliated.observed_generation = service_generation(3);
         unaffiliated.bind_canonical_hint_id();
-        assert!(
-            !client
-                .acknowledge_generation_hint(&responder, &unaffiliated, &requester)
-                .expect("a Hint for a generation never issued locally is ignored")
-        );
-        assert_eq!(
-            client.request_streams[&responder].service_generation,
-            hint.current_generation
-        );
+        sidecar_check!(bool => !client .acknowledge_generation_hint(&responder, &unaffiliated, &requester) .expect("a Hint for a generation never issued locally is ignored"));
+        sidecar_check!(eq => client.request_streams[&responder].service_generation, hint.current_generation);
     }
 
     #[test]
@@ -14311,13 +12966,7 @@ mod tests {
         let first_hint_post = server
             .admit_server_close(&requester, &close, Some(&reply_route), &responder)
             .expect("stale Close receives the current responder fence");
-        assert!(
-            first_hint_post
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&reply_route)),
-            "GenerationHint retains the exact authenticated route of its stale Close"
-        );
+        sidecar_check!(bool => first_hint_post .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&reply_route)), "GenerationHint retains the exact authenticated route of its stale Close");
         let CertifiedMergeSidecarMessage::GenerationHint(hint) =
             Arc::unwrap_or_clone(first_hint_post.message)
         else {
@@ -14333,36 +12982,18 @@ mod tests {
         let repeated = server
             .admit_server_close(&requester, &close, Some(&reply_route), &responder)
             .expect("stale Close replay is answered statelessly");
-        assert_eq!(
-            repeated,
-            MergeSidecarPost {
-                peer: requester.clone(),
-                reply_route: Some(reply_route),
-                message: Arc::new(CertifiedMergeSidecarMessage::GenerationHint(hint.clone())),
-            }
-        );
+        sidecar_check!(eq => repeated, MergeSidecarPost { peer: requester.clone(), reply_route: Some(reply_route), message: Arc::new(CertifiedMergeSidecarMessage::GenerationHint(hint.clone())), });
         assert!(server.server_streams.is_empty());
         assert!(server.server_request_gates.is_empty());
 
         let mut unrelated_hash = hint.clone();
         unrelated_hash.observed_message_hash = Hash::new(b"unrelated stale Close");
         unrelated_hash.bind_canonical_hint_id();
-        assert!(
-            !client
-                .acknowledge_generation_hint(&responder, &unrelated_hash, &requester)
-                .expect("a canonical but unaffiliated Hint is a no-op")
-        );
-        assert!(
-            client
-                .acknowledge_generation_hint(&responder, &hint, &requester)
-                .expect("the exact authenticated Close Hint installs the fence")
-        );
+        sidecar_check!(bool => !client .acknowledge_generation_hint(&responder, &unrelated_hash, &requester) .expect("a canonical but unaffiliated Hint is a no-op"));
+        sidecar_check!(bool => client .acknowledge_generation_hint(&responder, &hint, &requester) .expect("the exact authenticated Close Hint installs the fence"));
         let replacement = &client.request_streams[&responder];
         assert_eq!(replacement.service_generation, hint.current_generation);
-        assert_eq!(
-            replacement.stream_epoch,
-            successor_stream_epoch(close.stream_epoch)
-        );
+        sidecar_check!(eq => replacement.stream_epoch, successor_stream_epoch(close.stream_epoch));
         assert_eq!(replacement.next_sequence, 0);
         assert_eq!(replacement.closed_through, 0);
         assert_eq!(replacement.acknowledged_through, 0);
@@ -14387,21 +13018,9 @@ mod tests {
         close.bind_canonical_close_id();
         let mut server = MergeSidecarTransport::new();
 
-        assert!(
-            matches!(
-                server.admit_server_request(&requester, &request, None, &responder, now),
-                Err(MergeSidecarError::UnsolicitedResponse)
-            ),
-            "a responder must never advertise a lower generation to future-generation traffic"
-        );
-        assert_eq!(
-            server.admit_server_close(&requester, &close, None, &responder),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        );
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &request, None, &responder, now), Err(MergeSidecarError::UnsolicitedResponse) ), "a responder must never advertise a lower generation to future-generation traffic");
+        sidecar_check!(eq => server.admit_server_close(&requester, &close, None, &responder), Err(MergeSidecarError::UnsolicitedResponse));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert!(server.server_streams.is_empty());
         assert!(server.server_request_gates.is_empty());
         assert!(server.outbound.is_empty());
@@ -14444,12 +13063,7 @@ mod tests {
             let ServerRequestAdmission::GenerationHint(post) = admission else {
                 panic!("stale generation replay must receive an exact Hint")
             };
-            assert!(
-                post.reply_route
-                    .as_ref()
-                    .is_some_and(|route| route.same_delivery(&reply_route)),
-                "each stateless Hint retains the triggering authenticated delivery"
-            );
+            sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&reply_route)), "each stateless Hint retains the triggering authenticated delivery");
             let CertifiedMergeSidecarMessage::GenerationHint(hint) = post.message.as_ref() else {
                 panic!("stale generation replay must not allocate response work")
             };
@@ -14464,27 +13078,10 @@ mod tests {
             b"synthetic stale replay",
             1,
         );
-        assert!(matches!(
-            server.admit_server_request(
-                &synthetic_requester,
-                &synthetic_request,
-                None,
-                &responder,
-                now,
-            ),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request( &synthetic_requester, &synthetic_request, None, &responder, now, ), Err(MergeSidecarError::UnsolicitedResponse) ));
         let synthetic_close = close_for_request(&synthetic_request);
-        assert!(matches!(
-            server.admit_server_close(&synthetic_requester, &synthetic_close, None, &responder,),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after stale replay pressure"),
-            before
-        );
+        sidecar_check!(bool => matches!( server.admit_server_close(&synthetic_requester, &synthetic_close, None, &responder,), Err(MergeSidecarError::UnsolicitedResponse) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after stale replay pressure"), before);
         assert!(server.server_streams.is_empty());
         assert!(server.server_request_gates.is_empty());
         assert!(server.outbound.is_empty());
@@ -14499,12 +13096,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(hub);
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now)
-                .expect("admit the old-generation response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now) .expect("admit the old-generation response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0xD7], now)
             .expect("materialize the old-generation response");
@@ -14539,46 +13131,20 @@ mod tests {
                 },
             );
         }
-        assert_eq!(
-            server.server_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
+        sidecar_check!(eq => server.server_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
 
         let successor_requester = peer(b"generation rollover successor requester");
         let mut successor =
             routed_server_request(&request, successor_requester.clone(), b"successor", 1);
-        assert!(matches!(
-            server.admit_server_request(&successor_requester, &successor, None, &responder, now),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL,
-            "a drained prefix is not terminal until exact output confirms cancellation"
-        );
-        assert_eq!(
-            server.server_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request(&successor_requester, &successor, None, &responder, now), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL, "a drained prefix is not terminal until exact output confirms cancellation");
+        sidecar_check!(eq => server.server_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
         server.confirm_closed_server_prefix_handoff();
         let terminal_predecessor = server
             .lifecycle_snapshot()
             .expect("snapshot the externally terminal full table");
-        assert!(matches!(
-            server.admit_server_request(&successor_requester, &successor, None, &responder, now),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after terminal same-roster rejection"),
-            terminal_predecessor,
-            "external terminality alone cannot advance a responder generation"
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request(&successor_requester, &successor, None, &responder, now), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after terminal same-roster rejection"), terminal_predecessor, "external terminality alone cannot advance a responder generation");
 
         let changed_roster = vec![successor_requester.clone()];
         let changed_digest = canonical_merge_sidecar_roster_digest(&changed_roster);
@@ -14611,11 +13177,7 @@ mod tests {
             panic!("changed-roster generation rollover must emit a Hint")
         };
         assert_eq!(hint.current_generation, service_generation(2));
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&successor_route))
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&successor_route)));
         assert_eq!(server.server_service_generation, hint.current_generation);
         assert!(server.server_streams.is_empty());
         assert!(server.server_request_gates.is_empty());
@@ -14625,41 +13187,18 @@ mod tests {
             .expect("snapshot the newly fenced generation");
         let closures_before_late_flush = server.pending_server_closures.clone();
 
-        assert!(
-            !server
-                .acknowledge_outbound_chunk(&late_flush, now)
-                .expect("a late compacted-generation flush is consumed")
-        );
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after consuming the late flush"),
-            successor_before_late_flush
-        );
+        sidecar_check!(bool => !server .acknowledge_outbound_chunk(&late_flush, now) .expect("a late compacted-generation flush is consumed"));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after consuming the late flush"), successor_before_late_flush);
         assert_eq!(server.pending_server_closures, closures_before_late_flush);
 
         successor.service_generation = hint.current_generation;
         successor.bind_canonical_request_id();
-        assert!(matches!(
-            server
-                .admit_server_request(&successor_requester, &successor, None, &responder, now,)
-                .expect("retry under the successor generation"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&successor_requester, &successor, None, &responder, now,) .expect("retry under the successor generation"), ServerRequestAdmission::Materialize ));
         let successor_gate = server
             .lifecycle_snapshot()
             .expect("snapshot the successor occurrence");
-        assert!(
-            !server
-                .acknowledge_outbound_chunk(&late_flush, now)
-                .expect("duplicate late flush remains a consumed no-op")
-        );
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after duplicate late flush"),
-            successor_gate
-        );
+        sidecar_check!(bool => !server .acknowledge_outbound_chunk(&late_flush, now) .expect("duplicate late flush remains a consumed no-op"));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after duplicate late flush"), successor_gate);
     }
 
     #[test]
@@ -14683,11 +13222,7 @@ mod tests {
             panic!("durable requester emits a request")
         };
         let hint = generation_hint_for_request(&request, service_generation(2));
-        assert!(
-            client
-                .acknowledge_generation_hint(&responder, &hint, &requester)
-                .expect("persist the newer responder fence")
-        );
+        sidecar_check!(bool => client .acknowledge_generation_hint(&responder, &hint, &requester) .expect("persist the newer responder fence"));
         let replacement_epoch = client.request_streams[&responder].stream_epoch;
         drop(client);
 
@@ -14717,19 +13252,8 @@ mod tests {
             .lifecycle_snapshot()
             .expect("snapshot the full requester table");
         let responder = peer(b"epoch overflow responder");
-        assert!(matches!(
-            transport.allocate_request_sequence(&responder),
-            Err(MergeSidecarError::Capacity(
-                "semantic stream epoch exhausted"
-            ))
-        ));
-        assert_eq!(
-            transport
-                .lifecycle_snapshot()
-                .expect("snapshot after rejected reclamation"),
-            before,
-            "checked epoch exhaustion must precede every reclamation mutation"
-        );
+        sidecar_check!(bool => matches!( transport.allocate_request_sequence(&responder), Err(MergeSidecarError::Capacity( "semantic stream epoch exhausted" )) ));
+        sidecar_check!(eq => transport .lifecycle_snapshot() .expect("snapshot after rejected reclamation"), before, "checked epoch exhaustion must precede every reclamation mutation");
     }
 
     #[test]
@@ -14750,21 +13274,8 @@ mod tests {
             .lifecycle_snapshot()
             .expect("snapshot the full server generation");
         let changed_roster = vec![peer(b"generation overflow changed roster")];
-        assert!(matches!(
-            server.transition_server_service_generation(
-                changed_roster.len(),
-                canonical_merge_sidecar_roster_digest(&changed_roster),
-            ),
-            Err(MergeSidecarError::Capacity(
-                "server service generation exhausted"
-            ))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after rejected generation rollover"),
-            before
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation( changed_roster.len(), canonical_merge_sidecar_roster_digest(&changed_roster), ), Err(MergeSidecarError::Capacity( "server service generation exhausted" )) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after rejected generation rollover"), before);
         assert!(server.pending_server_closures.is_empty());
     }
 
@@ -14782,12 +13293,7 @@ mod tests {
             roster_digest.clone(),
         )
         .expect("construct a one-requester responder table");
-        assert!(matches!(
-            server
-                .admit_server_request(&first_requester, &first, None, &responder, now)
-                .expect("admit the active predecessor occurrence"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&first_requester, &first, None, &responder, now) .expect("admit the active predecessor occurrence"), ServerRequestAdmission::Materialize ));
 
         let extra_requester = peer(b"active full-table extra requester");
         let extra = routed_server_request(
@@ -14805,25 +13311,8 @@ mod tests {
         let active_snapshot = server
             .lifecycle_snapshot()
             .expect("snapshot the active full table");
-        assert!(matches!(
-            server.admit_server_request(
-                &extra_requester,
-                &extra,
-                Some(&extra_reply_route),
-                &responder,
-                now,
-            ),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after active-state rejection"),
-            active_snapshot,
-            "active exhaustion must not clear a gate, advance generation, or alter geometry"
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request( &extra_requester, &extra, Some(&extra_reply_route), &responder, now, ), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after active-state rejection"), active_snapshot, "active exhaustion must not clear a gate, advance generation, or alter geometry");
         assert!(server.pending_server_closures.is_empty());
 
         let mut close = CertifiedMergeSidecarCloseV1 {
@@ -14846,38 +13335,10 @@ mod tests {
         let terminal_snapshot = server
             .lifecycle_snapshot()
             .expect("snapshot the full terminal table");
-        assert!(matches!(
-            server.admit_server_request(
-                &extra_requester,
-                &extra,
-                Some(&extra_reply_route),
-                &responder,
-                now,
-            ),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after terminal-state capacity rejection"),
-            terminal_snapshot,
-            "terminal exhaustion must not clear streams or advance the responder generation"
-        );
-        assert!(matches!(
-            server.transition_server_service_generation(1, roster_digest),
-            Err(MergeSidecarError::Capacity(
-                "server service generation requires a changed roster identity"
-            ))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after same-roster transition rejection"),
-            terminal_snapshot,
-            "even an explicit same-roster transition is fail-atomic"
-        );
+        sidecar_check!(bool => matches!( server.admit_server_request( &extra_requester, &extra, Some(&extra_reply_route), &responder, now, ), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after terminal-state capacity rejection"), terminal_snapshot, "terminal exhaustion must not clear streams or advance the responder generation");
+        sidecar_check!(bool => matches!( server.transition_server_service_generation(1, roster_digest), Err(MergeSidecarError::Capacity( "server service generation requires a changed roster identity" )) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after same-roster transition rejection"), terminal_snapshot, "even an explicit same-roster transition is fail-atomic");
 
         let changed_roster = vec![extra_requester.clone()];
         let changed_digest = canonical_merge_sidecar_roster_digest(&changed_roster);
@@ -14906,20 +13367,12 @@ mod tests {
         else {
             panic!("changed-roster stale traffic must receive a GenerationHint")
         };
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&extra_reply_route)),
-            "the changed-roster fence retains the triggering authenticated route"
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&extra_reply_route)), "the changed-roster fence retains the triggering authenticated route");
         let CertifiedMergeSidecarMessage::GenerationHint(hint) = Arc::unwrap_or_clone(post.message)
         else {
             panic!("changed-roster stale traffic emits a GenerationHint")
         };
-        assert_eq!(
-            hint.observed_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(eq => hint.observed_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(hint.current_generation, service_generation(2));
         assert_eq!(hint.observed_message_hash, HashOf::new(&extra).into());
         assert_eq!(hint.hint_id, hint.canonical_hint_id());
@@ -14939,12 +13392,7 @@ mod tests {
         );
         request.bind_canonical_request_id();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server.admit_server_request(&requester, &request, None, &local_peer, now),
-            Err(MergeSidecarError::Capacity(
-                "semantic request forward window"
-            ))
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &request, None, &local_peer, now), Err(MergeSidecarError::Capacity( "semantic request forward window" )) ));
         assert!(!server.server_streams.contains_key(&requester));
         assert!(server.server_request_gates.is_empty());
     }
@@ -14954,12 +13402,7 @@ mod tests {
         let (_, requester, _, request, now) = start_session(1, 3);
         let local_peer = request.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("reserve the request before transient response pressure"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &local_peer, now) .expect("reserve the request before transient response pressure"), ServerRequestAdmission::Materialize ));
         server.cancel_unmaterialized_server_request(&requester, &request);
         let parked = server
             .server_request_gates
@@ -14969,12 +13412,7 @@ mod tests {
             .expect("transient pressure retains one bounded retryable attempt");
         assert!(!parked.materialization_authorized);
         assert!(parked.materialization_retryable);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("the same occurrence remains admissible after transient pressure"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &local_peer, now) .expect("the same occurrence remains admissible after transient pressure"), ServerRequestAdmission::Materialize ));
     }
 
     #[test]
@@ -14990,12 +13428,7 @@ mod tests {
         let source = ServerRequestSource::Authenticated(route.source_key());
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now)
-                .expect("admit response before route retirement"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now) .expect("admit response before route retirement"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route.clone()), vec![0xA7; response_len], now)
             .expect("materialize the shared response");
@@ -15008,30 +13441,17 @@ mod tests {
             .clone()
             .expect("drain publishes the exact pending chunk marker");
         assert_eq!(server.retained_outbound_attempt_count_for_test(), 1);
-        assert_eq!(
-            server.retained_outbound_bytes_for_test(),
-            response_len,
-            "shared bytes are charged once"
-        );
+        sidecar_check!(eq => server.retained_outbound_bytes_for_test(), response_len, "shared bytes are charged once");
 
         assert!(routes.retire(&route));
-        assert_eq!(
-            server
-                .reclaim_inactive_outbound_attempts(now)
-                .expect("durably reclaim inactive output"),
-            1
-        );
+        sidecar_check!(eq => server .reclaim_inactive_outbound_attempts(now) .expect("durably reclaim inactive output"), 1);
         assert_eq!(server.retained_outbound_attempt_count_for_test(), 0);
         assert_eq!(server.retained_outbound_bytes_for_test(), 0);
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
         let retained = &server.server_request_gates[&key].attempts[&source];
         assert_eq!(retained.cursor, cursor_before);
-        assert_eq!(
-            retained.pending_flush_chunk.as_ref(),
-            Some(&pending_before),
-            "reclamation retains the exact late-receipt/rematerialization witness"
-        );
+        sidecar_check!(eq => retained.pending_flush_chunk.as_ref(), Some(&pending_before), "reclamation retains the exact late-receipt/rematerialization witness");
         assert!(retained.materialization_retryable);
         assert!(!retained.materialization_authorized);
     }
@@ -15045,20 +13465,12 @@ mod tests {
         let source = ServerRequestSource::Authenticated(route.source_key());
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now)
-                .expect("authorize the exact Kura materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now) .expect("authorize the exact Kura materialization"), ServerRequestAdmission::Materialize ));
         assert!(routes.mark_reply_unwritable_while_delivery_active(&route));
         assert!(route.is_active());
         assert!(!route.is_reply_writable());
 
-        assert!(matches!(
-            server.enqueue_response(request.clone(), Some(route), vec![0xA1], now),
-            Err(MergeSidecarError::Capacity("outbound response budget"))
-        ));
+        sidecar_check!(bool => matches!( server.enqueue_response(request.clone(), Some(route), vec![0xA1], now), Err(MergeSidecarError::Capacity("outbound response budget")) ));
         let parked = &server.server_request_gates[&key].attempts[&source];
         assert!(!parked.materialization_authorized);
         assert!(parked.authorized_materialization_route.is_none());
@@ -15067,21 +13479,10 @@ mod tests {
         assert!(server.outbound_order.is_empty());
         assert_eq!(server.retained_outbound_attempt_count_for_test(), 0);
         assert_eq!(server.retained_outbound_bytes_for_test(), 0);
-        assert!(
-            server
-                .next_server_request_materialization(now)
-                .expect("prune an unwritable materialization route")
-                .is_none(),
-            "an active inbound capability cannot authorize an obsolete reply writer"
-        );
+        sidecar_check!(bool => server .next_server_request_materialization(now) .expect("prune an unwritable materialization route") .is_none(), "an active inbound capability cannot authorize an obsolete reply writer");
 
         let reconnected = routes.mint(requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&reconnected), &responder, now,)
-                .expect("a writable replacement retries the parked cursor"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&reconnected), &responder, now,) .expect("a writable replacement retries the parked cursor"), ServerRequestAdmission::Materialize ));
     }
 
     #[test]
@@ -15096,12 +13497,7 @@ mod tests {
         let source = ServerRequestSource::Authenticated(route.source_key());
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now)
-                .expect("admit the two-chunk response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now) .expect("admit the two-chunk response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route.clone()), vec![0xB2; response_len], now)
             .expect("materialize the two-chunk response");
@@ -15123,12 +13519,7 @@ mod tests {
         assert!(routes.mark_reply_unwritable_while_delivery_active(&route));
         assert!(route.is_active());
         assert!(!route.is_reply_writable());
-        assert_eq!(
-            server
-                .reclaim_inactive_outbound_attempts(now)
-                .expect("reclaim the obsolete reply writer"),
-            1
-        );
+        sidecar_check!(eq => server .reclaim_inactive_outbound_attempts(now) .expect("reclaim the obsolete reply writer"), 1);
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
         assert_eq!(server.retained_outbound_bytes_for_test(), 0);
@@ -15136,35 +13527,14 @@ mod tests {
         assert_eq!(retained.cursor, ServerResponseCursor::Pending(1));
         assert_eq!(retained.pending_flush_chunk.as_ref(), Some(&pending_before));
 
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&late_exact_flush, now)
-                .expect("a flush published before writer timeout advances once")
-        );
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&late_exact_flush, now) .expect("a flush published before writer timeout advances once"));
         let after_exact_flush = server
             .lifecycle_snapshot()
             .expect("snapshot the exact late-flush advancement");
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source].cursor,
-            ServerResponseCursor::Complete
-        );
-        assert!(
-            server.server_request_gates[&key].attempts[&source]
-                .pending_flush_chunk
-                .is_none()
-        );
-        assert!(
-            !server
-                .acknowledge_outbound_chunk(&late_exact_flush, now)
-                .expect("the same late flush is consumed only once")
-        );
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after the duplicate late flush"),
-            after_exact_flush,
-            "a delayed or duplicated worker callback cannot falsely advance twice"
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source].cursor, ServerResponseCursor::Complete);
+        sidecar_check!(bool => server.server_request_gates[&key].attempts[&source] .pending_flush_chunk .is_none());
+        sidecar_check!(bool => !server .acknowledge_outbound_chunk(&late_exact_flush, now) .expect("the same late flush is consumed only once"));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after the duplicate late flush"), after_exact_flush, "a delayed or duplicated worker callback cannot falsely advance twice");
     }
 
     #[test]
@@ -15182,12 +13552,7 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open the durable unwritable-cursor fixture");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &responder, now)
-                .expect("admit the durable response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &responder, now) .expect("admit the durable response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route.clone()), vec![0xC3], now)
             .expect("materialize the durable response");
@@ -15201,12 +13566,7 @@ mod tests {
             .expect("response post retains its pending identity");
 
         assert!(routes.mark_reply_unwritable_while_delivery_active(&route));
-        assert_eq!(
-            server
-                .reclaim_inactive_outbound_attempts(now)
-                .expect("persist reclamation of the obsolete writer"),
-            1
-        );
+        sidecar_check!(eq => server .reclaim_inactive_outbound_attempts(now) .expect("persist reclamation of the obsolete writer"), 1);
         assert!(server.outbound.is_empty());
         drop(server);
 
@@ -15224,17 +13584,8 @@ mod tests {
         let before_late_process_local_flush = restarted
             .lifecycle_snapshot()
             .expect("snapshot the recovered cursor");
-        assert!(
-            !restarted
-                .acknowledge_outbound_chunk(&late_process_local_flush, now)
-                .expect("a pre-restart process-local source cannot claim recovered state")
-        );
-        assert_eq!(
-            restarted
-                .lifecycle_snapshot()
-                .expect("snapshot after the stale process-local callback"),
-            before_late_process_local_flush
-        );
+        sidecar_check!(bool => !restarted .acknowledge_outbound_chunk(&late_process_local_flush, now) .expect("a pre-restart process-local source cannot claim recovered state"));
+        sidecar_check!(eq => restarted .lifecycle_snapshot() .expect("snapshot after the stale process-local callback"), before_late_process_local_flush);
     }
 
     #[test]
@@ -15275,18 +13626,7 @@ mod tests {
             old_digest,
         )
         .expect("construct the old roster");
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &output_requester,
-                    &output_request,
-                    Some(&output_route),
-                    &responder,
-                    now,
-                )
-                .expect("admit the output-owning request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &output_requester, &output_request, Some(&output_route), &responder, now, ) .expect("admit the output-owning request"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 output_request.clone(),
@@ -15300,36 +13640,14 @@ mod tests {
             .pop()
             .expect("hand old-roster output to its writer");
         let late_old_flush = reply_chunk_admission(&old_writer_post);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &authorized_requester,
-                    &authorized_request,
-                    Some(&authorized_route),
-                    &responder,
-                    now,
-                )
-                .expect("retain one independently authorized lookup"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert!(
-            !server.server_generation_is_terminal(),
-            "the old roster still owns both response bytes and lookup authority"
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request( &authorized_requester, &authorized_request, Some(&authorized_route), &responder, now, ) .expect("retain one independently authorized lookup"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(bool => !server.server_generation_is_terminal(), "the old roster still owns both response bytes and lookup authority");
         assert!(routes.mark_reply_unwritable_while_delivery_active(&output_route));
         assert!(routes.mark_reply_unwritable_while_delivery_active(&authorized_route));
         assert!(output_route.is_active() && !output_route.is_reply_writable());
         assert!(authorized_route.is_active() && !authorized_route.is_reply_writable());
-        assert!(
-            !server.server_generation_is_terminal(),
-            "writability pruning, not the timeout callback, releases retained authority"
-        );
-        assert!(matches!(
-            server.transition_server_service_generation(new_roster.len(), new_digest.clone(),),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
+        sidecar_check!(bool => !server.server_generation_is_terminal(), "writability pruning, not the timeout callback, releases retained authority");
+        sidecar_check!(bool => matches!( server.transition_server_service_generation(new_roster.len(), new_digest.clone(),), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
         for (requester, request) in [
             (&output_requester, &output_request),
             (&authorized_requester, &authorized_request),
@@ -15351,10 +13669,7 @@ mod tests {
                 now,
             )
             .expect("closed unwritable ownership permits the roster transition");
-        assert_eq!(
-            transitioned.server_service_generation,
-            service_generation(2)
-        );
+        sidecar_check!(eq => transitioned.server_service_generation, service_generation(2));
         assert!(transitioned.server_streams.is_empty());
         assert!(transitioned.server_request_gates.is_empty());
         assert!(transitioned.outbound.is_empty());
@@ -15364,17 +13679,8 @@ mod tests {
         let successor = transitioned
             .lifecycle_snapshot()
             .expect("snapshot the transitioned roster");
-        assert!(
-            !transitioned
-                .acknowledge_outbound_chunk(&late_old_flush, now)
-                .expect("a compacted old-roster flush is a consumed no-op")
-        );
-        assert_eq!(
-            transitioned
-                .lifecycle_snapshot()
-                .expect("snapshot after the compacted late flush"),
-            successor
-        );
+        sidecar_check!(bool => !transitioned .acknowledge_outbound_chunk(&late_old_flush, now) .expect("a compacted old-roster flush is a consumed no-op"));
+        sidecar_check!(eq => transitioned .lifecycle_snapshot() .expect("snapshot after the compacted late flush"), successor);
     }
 
     #[test]
@@ -15416,25 +13722,10 @@ mod tests {
             server.cancel_unmaterialized_server_request(&selected.requester, &selected.request);
         }
         for pair in selected_requesters.windows(2) {
-            assert_ne!(
-                pair[0], pair[1],
-                "a requester with a retryable gate cannot take consecutive turns"
-            );
+            sidecar_check!(ne => pair[0], pair[1], "a requester with a retryable gate cannot take consecutive turns");
         }
-        assert_eq!(
-            selected_requesters
-                .iter()
-                .filter(|requester| **requester == first_requester)
-                .count(),
-            3
-        );
-        assert_eq!(
-            selected_requesters
-                .iter()
-                .filter(|requester| **requester == second_requester)
-                .count(),
-            3
-        );
+        sidecar_check!(eq => selected_requesters .iter() .filter(|requester| **requester == first_requester) .count(), 3);
+        sidecar_check!(eq => selected_requesters .iter() .filter(|requester| **requester == second_requester) .count(), 3);
     }
 
     #[test]
@@ -15445,21 +13736,11 @@ mod tests {
         let mut higher = base.clone();
         higher.semantic_sequence = semantic_sequence(2);
         higher.bind_canonical_request_id();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &higher, None, &responder, now)
-                .expect("queue the higher occurrence first"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &higher, None, &responder, now) .expect("queue the higher occurrence first"), ServerRequestAdmission::Materialize ));
         server.cancel_unmaterialized_server_request(&requester, &higher);
 
         let lower = base;
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &lower, None, &responder, now)
-                .expect("queue the lower occurrence second"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &lower, None, &responder, now) .expect("queue the lower occurrence second"), ServerRequestAdmission::Materialize ));
         let selected = server
             .next_server_request_materialization(now)
             .expect("read the authorized lowest occurrence")
@@ -15494,18 +13775,8 @@ mod tests {
             unbound_test_merge_sidecar_roster_digest(),
         )
         .expect("bounded lifecycle split geometry");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &responder, now)
-                .expect("admit first durable source"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &responder, now)
-                .expect("attach second durable source"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &responder, now) .expect("admit first durable source"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &responder, now) .expect("attach second durable source"), ServerRequestAdmission::Existing ));
         let selected = server
             .next_server_request_materialization(now)
             .expect("read the current selection")
@@ -15521,10 +13792,7 @@ mod tests {
             .expect("capture V3 split-capacity snapshot");
         assert_eq!(snapshot.payload.server_request_gates.len(), 1);
         assert_eq!(snapshot.payload.server_request_gates[0].attempts.len(), 2);
-        assert_eq!(
-            snapshot.payload.materialization_requester_cursor,
-            Some(requester.clone())
-        );
+        sidecar_check!(eq => snapshot.payload.materialization_requester_cursor, Some(requester.clone()));
 
         let mut restored = MergeSidecarTransport::with_limits_and_server_stream_capacity(
             source_capacity,
@@ -15536,12 +13804,7 @@ mod tests {
         restored
             .restore_lifecycle_snapshot(snapshot.clone(), now)
             .expect("roundtrip valid V3 snapshot");
-        assert_eq!(
-            restored
-                .lifecycle_snapshot()
-                .expect("capture restored V3 snapshot"),
-            snapshot
-        );
+        sidecar_check!(eq => restored .lifecycle_snapshot() .expect("capture restored V3 snapshot"), snapshot);
 
         let mut gate_limited = MergeSidecarTransport::with_limits_and_server_stream_capacity(
             source_capacity,
@@ -15553,12 +13816,7 @@ mod tests {
         gate_limited.server_request_gate_capacity = 0;
         let mut over_gate = snapshot.payload.clone();
         over_gate.geometry.server_request_gate_capacity = 0;
-        assert!(matches!(
-            gate_limited
-                .restore_lifecycle_snapshot(MergeSidecarLifecycleSnapshotV3::new(over_gate), now),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("unsupported lifecycle journal version or geometry drift")
-        ));
+        sidecar_check!(bool => matches!( gate_limited .restore_lifecycle_snapshot(MergeSidecarLifecycleSnapshotV3::new(over_gate), now), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsupported lifecycle journal version or geometry drift") ));
 
         let mut attempt_limited = MergeSidecarTransport::with_limits_and_server_stream_capacity(
             source_capacity,
@@ -15570,14 +13828,7 @@ mod tests {
         attempt_limited.server_request_attempt_capacity = 1;
         let mut over_attempt = snapshot.payload;
         over_attempt.geometry.server_request_attempt_capacity = 1;
-        assert!(matches!(
-            attempt_limited.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(over_attempt),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("unsupported lifecycle journal version or geometry drift")
-        ));
+        sidecar_check!(bool => matches!( attempt_limited.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(over_attempt), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsupported lifecycle journal version or geometry drift") ));
     }
 
     #[test]
@@ -15673,15 +13924,7 @@ mod tests {
             .expect("sync retired V2 lifecycle mutation");
         drop(server);
 
-        assert!(matches!(
-            MergeSidecarTransport::open_durable(
-                temp.path(),
-                DEFAULT_REPLY_SOURCE_CAPACITY,
-                limits,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("migration is not supported")
-        ));
+        sidecar_check!(bool => matches!( MergeSidecarTransport::open_durable( temp.path(), DEFAULT_REPLY_SOURCE_CAPACITY, limits, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("migration is not supported") ));
     }
 
     #[test]
@@ -15701,12 +13944,7 @@ mod tests {
                 1,
             );
             let route = routes.mint_via(requester.clone(), hub.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                    .expect("admit one bounded filler response"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("admit one bounded filler response"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(request, Some(route), vec![0x31], now)
                 .expect("fill the authenticated source response corridor");
@@ -15715,28 +13953,15 @@ mod tests {
         let requester = peer(b"capacity retry requester");
         let request = routed_server_request(&base, requester.clone(), b"capacity retry request", 1);
         let route = routes.mint_via(requester.clone(), hub);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                .expect("retain retryable work while the exact source budget is full"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("retain retryable work while the exact source budget is full"), ServerRequestAdmission::Existing ));
         let source = ServerRequestSource::Authenticated(route.source_key());
         let key = (requester.clone(), request.request_id);
-        assert!(
-            server.server_request_gates[&key].attempts[&source].materialization_retryable,
-            "transient capacity pressure must not require a reconnect"
-        );
+        sidecar_check!(bool => server.server_request_gates[&key].attempts[&source].materialization_retryable, "transient capacity pressure must not require a reconnect");
 
         let released = server.drain_outbound_chunks(1, now);
         assert_eq!(released.len(), 1);
         assert!(acknowledge_reply_chunk(&mut server, &released[0], now));
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                .expect("the exact delivery retries after an older response releases capacity"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("the exact delivery retries after an older response releases capacity"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route), vec![0x42], now)
             .expect("the retried response acquires the released source reservation");
@@ -15777,11 +14002,7 @@ mod tests {
         }
 
         for hub in &hubs {
-            assert_eq!(
-                server.source_gate_count(&ServerRequestSource::RecoveredAuthenticated(hub.clone())),
-                MAX_SERVER_REQUEST_GATES_PER_SOURCE,
-                "one requester filled this source's entire gate quota"
-            );
+            sidecar_check!(eq => server.source_gate_count(&ServerRequestSource::RecoveredAuthenticated(hub.clone())), MAX_SERVER_REQUEST_GATES_PER_SOURCE, "one requester filled this source's entire gate quota");
         }
         let mut honest = base.clone();
         honest.semantic_sequence = semantic_sequence(
@@ -15790,11 +14011,7 @@ mod tests {
         honest.closed_through = 0;
         honest.bind_canonical_request_id();
         let honest_route = routes.mint_via(requester.clone(), hubs[0].clone());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &honest, Some(&honest_route), &local_peer, now,),
-            Err(MergeSidecarError::Capacity("server request rate gate"))
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &honest, Some(&honest_route), &local_peer, now,), Err(MergeSidecarError::Capacity("server request rate gate")) ));
 
         for remaining in (0..MAX_SERVER_REQUEST_GATES_PER_SOURCE).rev() {
             let request = attack_requests
@@ -15803,26 +14020,13 @@ mod tests {
             server
                 .retire_unmaterialized_server_request(&requester, &request)
                 .expect("terminal retirement durably releases every attached source");
-            assert_eq!(
-                server.server_streams[&requester].highest_sequence,
-                u64::try_from(remaining).expect("bounded remaining count fits u64")
-            );
+            sidecar_check!(eq => server.server_streams[&requester].highest_sequence, u64::try_from(remaining).expect("bounded remaining count fits u64"));
             for hub in &hubs {
-                assert_eq!(
-                    server.source_gate_count(&ServerRequestSource::RecoveredAuthenticated(
-                        hub.clone()
-                    )),
-                    remaining
-                );
+                sidecar_check!(eq => server.source_gate_count(&ServerRequestSource::RecoveredAuthenticated( hub.clone() )), remaining);
             }
         }
         assert!(server.server_request_gates.is_empty());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &honest, Some(&honest_route), &local_peer, now,)
-                .expect("honest traffic acquires the released source quota"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &honest, Some(&honest_route), &local_peer, now,) .expect("honest traffic acquires the released source quota"), ServerRequestAdmission::Materialize ));
     }
 
     #[test]
@@ -15837,12 +14041,7 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open responder lifecycle journal");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("admit the request before terminal lookup failure"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &local_peer, now) .expect("admit the request before terminal lookup failure"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist the admitted request");
@@ -15861,12 +14060,7 @@ mod tests {
         .expect("restart after terminal gate retirement");
         assert!(!restarted.server_request_gates.contains_key(&key));
         assert_eq!(restarted.server_streams[&requester].highest_sequence, 0);
-        assert!(matches!(
-            restarted
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("an exact replay acquires a fresh materialization gate"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( restarted .admit_server_request(&requester, &request, None, &local_peer, now) .expect("an exact replay acquires a fresh materialization gate"), ServerRequestAdmission::Materialize ));
         restarted
             .enqueue_response(request, None, vec![0x42], now)
             .expect("the fresh exact replay can materialize its response");
@@ -15884,12 +14078,7 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open responder lifecycle journal");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, None, &local_peer, now)
-                .expect("admit the request before terminal lookup failure"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, None, &local_peer, now) .expect("admit the request before terminal lookup failure"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist the admitted request");
@@ -15898,24 +14087,9 @@ mod tests {
             .expect("snapshot memory before failed retirement persistence");
         server.obstruct_lifecycle_journal_temp_for_test();
 
-        assert!(matches!(
-            server.retire_unmaterialized_server_request(&requester, &request),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("unsafe lifecycle journal temp artifact")
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot memory after failed retirement persistence"),
-            before
-        );
-        assert!(
-            server.server_request_gates[&key]
-                .attempts
-                .values()
-                .all(|attempt| attempt.materialization_authorized),
-            "failed persistence must leave the exact live admission untouched"
-        );
+        sidecar_check!(bool => matches!( server.retire_unmaterialized_server_request(&requester, &request), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsafe lifecycle journal temp artifact") ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot memory after failed retirement persistence"), before);
+        sidecar_check!(bool => server.server_request_gates[&key] .attempts .values() .all(|attempt| attempt.materialization_authorized), "failed persistence must leave the exact live admission untouched");
     }
 
     #[test]
@@ -15925,23 +14099,12 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"materialization gate hub"));
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server.enqueue_response(request.clone(), Some(route.clone()), vec![0x11], now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.enqueue_response(request.clone(), Some(route.clone()), vec![0x11], now), Err(MergeSidecarError::UnsolicitedResponse) ));
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("authorize exact response materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("authorize exact response materialization"), ServerRequestAdmission::Materialize ));
         let mut changed = request.clone();
         changed.reference_digest = Hash::new(b"changed after admission");
-        assert!(matches!(
-            server.enqueue_response(changed, Some(route.clone()), vec![0x11], now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.enqueue_response(changed, Some(route.clone()), vec![0x11], now), Err(MergeSidecarError::UnsolicitedResponse) ));
 
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0x11], now)
@@ -15952,16 +14115,9 @@ mod tests {
             .expect("hand exact response to worker output");
         assert!(acknowledge_reply_chunk(&mut server, &post, now));
         assert!(server.outbound.is_empty());
-        assert!(matches!(
-            server.enqueue_response(request.clone(), Some(route), vec![0x11], now),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.enqueue_response(request.clone(), Some(route), vec![0x11], now), Err(MergeSidecarError::UnsolicitedResponse) ));
         server.cancel_unmaterialized_server_request(&requester, &request);
-        assert_eq!(
-            server.server_request_gates.len(),
-            1,
-            "a consumed gate remains bounded semantic-delivery history"
-        );
+        sidecar_check!(eq => server.server_request_gates.len(), 1, "a consumed gate remains bounded semantic-delivery history");
     }
 
     #[test]
@@ -15973,10 +14129,7 @@ mod tests {
         assert!(routes.retire(&route));
         let mut server = MergeSidecarTransport::new();
 
-        assert!(matches!(
-            server.admit_server_request(&requester, &request, Some(&route), &local_peer, now,),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &request, Some(&route), &local_peer, now,), Err(MergeSidecarError::UnsolicitedResponse) ));
         assert!(server.server_request_gates.is_empty());
         assert!(server.outbound.is_empty());
     }
@@ -15994,17 +14147,9 @@ mod tests {
         let source_b = ServerRequestSource::Authenticated(route_b.source_key());
         let mut server = MergeSidecarTransport::new();
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit source A before materialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit source A before materialization"), ServerRequestAdmission::Materialize ));
         assert!(routes.retire(&route_a));
-        assert!(matches!(
-            server.enqueue_response(request.clone(), Some(route_a), vec![0x91], now,),
-            Err(MergeSidecarError::UnsolicitedResponse)
-        ));
+        sidecar_check!(bool => matches!( server.enqueue_response(request.clone(), Some(route_a), vec![0x91], now,), Err(MergeSidecarError::UnsolicitedResponse) ));
         let parked_attempt = server
             .server_request_gates
             .values()
@@ -16020,12 +14165,7 @@ mod tests {
         assert_eq!(server.source_outbound_count(&source_a), 0);
         assert_eq!(server.source_outbound_bytes(&source_a), 0);
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("independent authenticated source remains admissible"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("independent authenticated source remains admissible"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route_b.clone()), vec![0x92], now)
             .expect("independent source materializes exact response bytes");
@@ -16035,16 +14175,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("independent source progresses after source A teardown");
-        assert!(matches!(
-            &post,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&route_b)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.bytes.as_slice() == [0x92])
-        ));
+        sidecar_check!(bool => matches!( &post, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_b) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.bytes.as_slice() == [0x92]) ));
         assert!(acknowledge_reply_chunk(&mut server, &post, now));
         assert!(server.outbound.is_empty());
         assert!(server.outbound_order.is_empty());
@@ -16066,111 +14197,42 @@ mod tests {
         let sibling_route = routes.mint_via(requester.clone(), hub_b);
         let source_a = ServerRequestSource::Authenticated(prior_route.source_key());
         let source_b = ServerRequestSource::Authenticated(sibling_route.source_key());
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&prior_route), &local_peer, now,)
-                .expect("admit first exact request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&prior_route), &local_peer, now,) .expect("admit first exact request"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(prior_route.clone()), vec![0x11], now)
             .expect("queue singleton response");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&sibling_route), &local_peer, now,)
-                .expect("attach an independent sibling to the materialized response"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&sibling_route), &local_peer, now,) .expect("attach an independent sibling to the materialized response"), ServerRequestAdmission::Existing ));
         let first = server.drain_outbound_chunks(1, now);
-        assert!(matches!(
-            first.as_slice(),
-            [MergeSidecarPost {
-                reply_route: Some(route),
-                ..
-            }] if route.same_delivery(&prior_route)
-        ));
+        sidecar_check!(bool => matches!( first.as_slice(), [MergeSidecarPost { reply_route: Some(route), .. }] if route.same_delivery(&prior_route) ));
         assert!(acknowledge_reply_chunk(&mut server, &first[0], now));
         let key = (requester.clone(), request.request_id);
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Complete
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Complete);
         assert!(!server.outbound[&key].attempts.contains_key(&source_a));
         assert!(server.outbound[&key].attempts.contains_key(&source_b));
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&prior_route), &local_peer, now,)
-                .expect("an exact completed-source duplicate remains terminal"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&prior_route), &local_peer, now,) .expect("an exact completed-source duplicate remains terminal"), ServerRequestAdmission::Existing ));
         assert!(!server.outbound[&key].attempts.contains_key(&source_a));
 
         let later_route = routes
             .redeliver(&prior_route)
             .expect("mint later delivery for the same source");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now,)
-                .expect("later delivery preserves the terminal cursor"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&later_route), &local_peer, now,) .expect("later delivery preserves the terminal cursor"), ServerRequestAdmission::Existing ));
         assert!(!server.outbound[&key].attempts.contains_key(&source_a));
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Complete
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Complete);
         assert!(routes.retire(&later_route));
         let reconnected_route = routes.mint_via(requester.clone(), hub_a.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&reconnected_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("reconnect preserves the completed source cursor"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&reconnected_route), &local_peer, now, ) .expect("reconnect preserves the completed source cursor"), ServerRequestAdmission::Existing ));
         assert!(!server.outbound[&key].attempts.contains_key(&source_a));
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Complete
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Complete);
 
         let sibling_only = server.drain_outbound_chunks(usize::MAX, now);
-        assert!(matches!(
-            sibling_only.as_slice(),
-            [MergeSidecarPost {
-                reply_route: Some(sibling),
-                message,
-                ..
-            }] if sibling.same_delivery(&sibling_route)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.chunk_index == 0)
-        ));
+        sidecar_check!(bool => matches!( sibling_only.as_slice(), [MergeSidecarPost { reply_route: Some(sibling), message, .. }] if sibling.same_delivery(&sibling_route) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
         assert!(acknowledge_reply_chunk(&mut server, &sibling_only[0], now));
         assert!(server.outbound.is_empty());
 
         assert!(routes.retire(&reconnected_route));
         let rematerialized_route = routes.mint_via(requester.clone(), hub_a);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&rematerialized_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("completed reconnect without shared bytes remains terminal"),
-            ServerRequestAdmission::Existing
-        ));
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Complete
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&rematerialized_route), &local_peer, now, ) .expect("completed reconnect without shared bytes remains terminal"), ServerRequestAdmission::Existing ));
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Complete);
         assert!(server.drain_outbound_chunks(usize::MAX, now).is_empty());
         assert!(server.outbound.is_empty());
     }
@@ -16182,12 +14244,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(requester.clone());
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit first exact request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit first exact request"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route.clone()), vec![0x11], now)
             .expect("queue first response");
@@ -16195,30 +14252,12 @@ mod tests {
         assert_eq!(first.len(), 1);
         let first_admission = reply_chunk_admission(&first[0]);
         let stale_first_admission = first_admission.clone();
-        assert!(
-            server
-                .acknowledge_outbound_chunk(&first_admission, now)
-                .expect("the first exact writer receipt advances")
-        );
+        sidecar_check!(bool => server .acknowledge_outbound_chunk(&first_admission, now) .expect("the first exact writer receipt advances"));
 
         let retry_at = now + Duration::from_secs(301);
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, retry_at,)
-                .expect("elapsed time cannot reopen a completed semantic request"),
-            ServerRequestAdmission::Existing
-        ));
-        assert!(
-            server
-                .drain_outbound_chunks(usize::MAX, retry_at)
-                .is_empty()
-        );
-        assert!(
-            !server
-                .acknowledge_outbound_chunk(&stale_first_admission, retry_at)
-                .expect("a consumed old receipt is a harmless no-op"),
-            "a cloned receipt cannot reopen or advance the terminal source"
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, retry_at,) .expect("elapsed time cannot reopen a completed semantic request"), ServerRequestAdmission::Existing ));
+        sidecar_check!(bool => server .drain_outbound_chunks(usize::MAX, retry_at) .is_empty());
+        sidecar_check!(bool => !server .acknowledge_outbound_chunk(&stale_first_admission, retry_at) .expect("a consumed old receipt is a harmless no-op"), "a cloned receipt cannot reopen or advance the terminal source");
     }
 
     #[test]
@@ -16231,12 +14270,7 @@ mod tests {
         let route_a = routes.mint_via(requester.clone(), hub_a);
         let route_b = routes.mint_via(requester.clone(), hub_b);
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit request through source A"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit request through source A"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a), vec![0x11], now)
             .expect("queue first response");
@@ -16244,23 +14278,12 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(acknowledge_reply_chunk(&mut server, &first[0], now));
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("new alternate source authorizes rematerialization"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("new alternate source authorizes rematerialization"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request, Some(route_b.clone()), vec![0x11], now)
             .expect("materialize response for the alternate source");
         let alternate = server.drain_outbound_chunks(usize::MAX, now);
-        assert!(matches!(
-            alternate.as_slice(),
-            [MergeSidecarPost {
-                reply_route: Some(route),
-                ..
-            }] if route.same_delivery(&route_b)
-        ));
+        sidecar_check!(bool => matches!( alternate.as_slice(), [MergeSidecarPost { reply_route: Some(route), .. }] if route.same_delivery(&route_b) ));
         assert!(acknowledge_reply_chunk(&mut server, &alternate[0], now));
     }
 
@@ -16275,16 +14298,8 @@ mod tests {
         let route_b = routes.mint_via(requester.clone(), hub_b);
         let mut server = MergeSidecarTransport::with_reply_source_capacity(1)
             .expect("one-source response geometry");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("reserve the configured single source"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert!(matches!(
-            server.admit_server_request(&requester, &request, Some(&route_b), &local_peer, now),
-            Err(MergeSidecarError::Capacity("server request rate gate"))
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("reserve the configured single source"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(bool => matches!( server.admit_server_request(&requester, &request, Some(&route_b), &local_peer, now), Err(MergeSidecarError::Capacity("server request rate gate")) ));
     }
 
     #[test]
@@ -16296,12 +14311,7 @@ mod tests {
 
     #[test]
     fn configured_source_geometry_reserves_more_than_eight_independent_attempts() {
-        assert!(matches!(
-            MergeSidecarTransport::with_reply_source_capacity(usize::MAX),
-            Err(MergeSidecarError::Capacity(
-                "outbound response session geometry"
-            ))
-        ));
+        sidecar_check!(bool => matches!( MergeSidecarTransport::with_reply_source_capacity(usize::MAX), Err(MergeSidecarError::Capacity( "outbound response session geometry" )) ));
 
         let (_, requester, _, request, now) = start_session(1, 3);
         let local_peer = request.responder.clone();
@@ -16312,24 +14322,14 @@ mod tests {
         let first_route = routes.mint_via(requester.clone(), first_hub);
         let mut server = MergeSidecarTransport::with_reply_source_capacity(source_capacity)
             .expect("nine-source response geometry");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now,)
-                .expect("admit first configured source"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&first_route), &local_peer, now,) .expect("admit first configured source"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(first_route), vec![0xA9], now)
             .expect("materialize shared response bytes");
         for index in 1..source_capacity {
             let hub = peer(format!("configured geometry hub {index}").as_bytes());
             let route = routes.mint_via(requester.clone(), hub);
-            assert!(matches!(
-                server
-                    .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                    .expect("attach configured alternate source"),
-                ServerRequestAdmission::Existing
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("attach configured alternate source"), ServerRequestAdmission::Existing ));
         }
         assert_eq!(server.outbound_attempt_count(), source_capacity);
         let posts = server.drain_outbound_chunks(source_capacity, now);
@@ -16543,29 +14543,13 @@ mod tests {
                 1,
             );
             let filler_route = routes.mint_via(filler_requester.clone(), hub_a.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(
-                        &filler_requester,
-                        &filler,
-                        Some(&filler_route),
-                        &local_peer,
-                        now,
-                    )
-                    .expect("reserve source A's bounded response session"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request( &filler_requester, &filler, Some(&filler_route), &local_peer, now, ) .expect("reserve source A's bounded response session"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(filler, Some(filler_route), vec![0x81], now)
                 .expect("fill source A's bounded response session");
         }
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("source A retains retryable work behind its full session budget"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("source A retains retryable work behind its full session budget"), ServerRequestAdmission::Existing ));
         server
             .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
             .expect("source B makes the shared semantic request schedulable");
@@ -16585,12 +14569,7 @@ mod tests {
 
         let key = (requester.clone(), request.request_id);
         let transfer = &server.outbound[&key];
-        assert!(matches!(
-            transfer.chunks.as_slice(),
-            [message]
-                if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.bytes.as_slice() == [0x82])
-        ));
+        sidecar_check!(bool => matches!( transfer.chunks.as_slice(), [message] if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.bytes.as_slice() == [0x82]) ));
         assert_eq!(transfer.attempts.len(), 1);
         assert!(!transfer.attempts.contains_key(&source_a));
         assert!(transfer.attempts.contains_key(&source_b));
@@ -16598,10 +14577,7 @@ mod tests {
         assert!(gate.attempts.contains_key(&source_a));
         assert!(gate.attempts.contains_key(&source_b));
         assert!(!gate.attempts[&source_a].materialization_authorized);
-        assert_eq!(
-            server.source_outbound_count(&source_a),
-            MAX_OUTBOUND_SESSIONS_PER_SOURCE
-        );
+        sidecar_check!(eq => server.source_outbound_count(&source_a), MAX_OUTBOUND_SESSIONS_PER_SOURCE);
         assert_eq!(server.source_outbound_count(&source_b), 1);
         let posts = server.drain_outbound_chunks(3, now);
         let shared_post = posts
@@ -16630,39 +14606,15 @@ mod tests {
             })
             .expect("one source A filler is available to release");
         assert!(acknowledge_reply_chunk(&mut server, shared_post, now));
-        assert!(
-            !server.outbound.contains_key(&key),
-            "the shared transfer retires after its only admitted source completes"
-        );
+        sidecar_check!(bool => !server.outbound.contains_key(&key), "the shared transfer retires after its only admitted source completes");
         assert!(acknowledge_reply_chunk(&mut server, filler_post, now));
-        assert_eq!(
-            server.source_outbound_count(&source_a),
-            MAX_OUTBOUND_SESSIONS_PER_SOURCE - 1
-        );
+        sidecar_check!(eq => server.source_outbound_count(&source_a), MAX_OUTBOUND_SESSIONS_PER_SOURCE - 1);
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect(
-                    "the unchanged capacity-partitioned delivery rematerializes after shared bytes retire"
-                ),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect( "the unchanged capacity-partitioned delivery rematerializes after shared bytes retire" ), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a.clone()), vec![0x82], now)
             .expect("the original source acquires the released reservation");
-        assert!(server.drain_outbound_chunks(1, now).iter().any(|post| {
-            matches!(
-                post,
-                MergeSidecarPost {
-                    reply_route: Some(route),
-                    message,
-                    ..
-                } if route.same_delivery(&route_a)
-                    && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                        if chunk.request_id == request.request_id)
-            )
-        }));
+        sidecar_check!(bool => server.drain_outbound_chunks(1, now).iter().any(|post| { matches!( post, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_a) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == request.request_id) ) }));
     }
 
     #[test]
@@ -16695,18 +14647,7 @@ mod tests {
         let filler_request_id = filler.request_id;
         let filler_key = (filler_requester.clone(), filler_request_id);
         let filler_route = routes.mint_via(filler_requester.clone(), hub_a);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &filler_requester,
-                    &filler,
-                    Some(&filler_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("reserve source A's exact byte corridor"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &filler_requester, &filler, Some(&filler_route), &local_peer, now, ) .expect("reserve source A's exact byte corridor"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 filler,
@@ -16716,12 +14657,7 @@ mod tests {
             )
             .expect("fill source A's exact byte corridor");
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("source A retains retryable work behind its full byte budget"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("source A retains retryable work behind its full byte budget"), ServerRequestAdmission::Existing ));
         server
             .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
             .expect("source B makes the shared semantic request schedulable");
@@ -16741,12 +14677,7 @@ mod tests {
 
         let key = (requester.clone(), request.request_id);
         let transfer = &server.outbound[&key];
-        assert!(matches!(
-            transfer.chunks.as_slice(),
-            [message]
-                if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.bytes.as_slice() == [0x92])
-        ));
+        sidecar_check!(bool => matches!( transfer.chunks.as_slice(), [message] if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.bytes.as_slice() == [0x92]) ));
         assert_eq!(transfer.attempts.len(), 1);
         assert!(!transfer.attempts.contains_key(&source_a));
         assert!(transfer.attempts.contains_key(&source_b));
@@ -16754,15 +14685,9 @@ mod tests {
         assert!(gate.attempts.contains_key(&source_a));
         assert!(gate.attempts.contains_key(&source_b));
         assert!(!gate.attempts[&source_a].materialization_authorized);
-        assert_eq!(
-            server.source_outbound_bytes(&source_a),
-            MAX_OUTBOUND_BYTES_PER_SOURCE
-        );
+        sidecar_check!(eq => server.source_outbound_bytes(&source_a), MAX_OUTBOUND_BYTES_PER_SOURCE);
         assert_eq!(server.source_outbound_bytes(&source_b), 1);
-        assert_eq!(
-            server.global_outbound_bytes(),
-            MAX_OUTBOUND_BYTES_PER_SOURCE + 1
-        );
+        sidecar_check!(eq => server.global_outbound_bytes(), MAX_OUTBOUND_BYTES_PER_SOURCE + 1);
         let posts = server.drain_outbound_chunks(2, now);
         let shared_post = posts
             .iter()
@@ -16790,50 +14715,23 @@ mod tests {
             })
             .expect("source A's byte-filling response starts at chunk zero");
         assert!(acknowledge_reply_chunk(&mut server, shared_post, now));
-        assert!(
-            !server.outbound.contains_key(&key),
-            "the shared transfer retires after its only admitted source completes"
-        );
+        sidecar_check!(bool => !server.outbound.contains_key(&key), "the shared transfer retires after its only admitted source completes");
         assert!(acknowledge_reply_chunk(&mut server, filler_post, now));
         let filler_chunk_count =
             MAX_OUTBOUND_BYTES_PER_SOURCE.div_ceil(MAX_CERTIFIED_MERGE_CHUNK_BYTES);
         for expected_index in 1..filler_chunk_count {
             let continued = server.drain_outbound_chunks(1, now);
-            assert!(matches!(
-                continued.as_slice(),
-                [MergeSidecarPost { message, .. }]
-                    if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                        if chunk.request_id == filler_request_id
-                            && usize::try_from(chunk.chunk_index).ok() == Some(expected_index))
-            ));
+            sidecar_check!(bool => matches!( continued.as_slice(), [MergeSidecarPost { message, .. }] if matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == filler_request_id && usize::try_from(chunk.chunk_index).ok() == Some(expected_index)) ));
             assert!(acknowledge_reply_chunk(&mut server, &continued[0], now));
         }
         assert!(!server.outbound.contains_key(&filler_key));
         assert_eq!(server.source_outbound_bytes(&source_a), 0);
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect(
-                    "the unchanged byte-partitioned delivery rematerializes after shared bytes retire"
-                ),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect( "the unchanged byte-partitioned delivery rematerializes after shared bytes retire" ), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), Some(route_a.clone()), vec![0x92], now)
             .expect("the original source acquires the released byte reservation");
-        assert!(server.drain_outbound_chunks(1, now).iter().any(|post| {
-            matches!(
-                post,
-                MergeSidecarPost {
-                    reply_route: Some(route),
-                    message,
-                    ..
-                } if route.same_delivery(&route_a)
-                    && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                        if chunk.request_id == request.request_id)
-            )
-        }));
+        sidecar_check!(bool => server.drain_outbound_chunks(1, now).iter().any(|post| { matches!( post, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_a) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == request.request_id) ) }));
     }
 
     #[test]
@@ -16856,12 +14754,7 @@ mod tests {
         let key = (requester.clone(), request.request_id);
         let mut server = MergeSidecarTransport::new();
 
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("source A starts the original response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("source A starts the original response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -16871,45 +14764,21 @@ mod tests {
             )
             .expect("queue the original two-chunk response");
         let first = server.drain_outbound_chunks(1, now);
-        assert!(matches!(
-            first.as_slice(),
-            [MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            }] if route.same_delivery(&route_a)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk)
-                    if chunk.chunk_index == 0)
-        ));
+        sidecar_check!(bool => matches!( first.as_slice(), [MergeSidecarPost { reply_route: Some(route), message, .. }] if route.same_delivery(&route_a) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
         assert!(acknowledge_reply_chunk(&mut server, &first[0], now));
         assert_eq!(server.outbound[&key].attempts[&source_a].next_chunk, 1);
         let in_flight = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("publish the exact chunk-one writer marker before retirement");
-        assert!(matches!(
-            in_flight.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1
-        ));
+        sidecar_check!(bool => matches!( in_flight.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1 ));
         assert!(routes.retire(&route_a));
-        assert_eq!(
-            server
-                .reclaim_inactive_outbound_attempts(now)
-                .expect("reclaim the inactive source"),
-            1
-        );
+        sidecar_check!(eq => server .reclaim_inactive_outbound_attempts(now) .expect("reclaim the inactive source"), 1);
         assert_eq!(server.source_outbound_count(&source_a), 0);
         assert!(!server.outbound.contains_key(&key));
         assert!(server.outbound_order.is_empty());
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Pending(1)
-        );
-        assert!(
-            server.server_request_gates[&key].attempts[&source_a]
-                .pending_flush_chunk
-                .is_some()
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Pending(1));
+        sidecar_check!(bool => server.server_request_gates[&key].attempts[&source_a] .pending_flush_chunk .is_some());
 
         let mut first_filler = None;
         for index in 0..MAX_OUTBOUND_SESSIONS_PER_SOURCE {
@@ -16925,71 +14794,31 @@ mod tests {
             if first_filler.is_none() {
                 first_filler = Some(filler.request_id);
             }
-            assert!(matches!(
-                server
-                    .admit_server_request(
-                        &filler_requester,
-                        &filler,
-                        Some(&filler_route),
-                        &local_peer,
-                        now,
-                    )
-                    .expect("fill source A's independent response sessions"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request( &filler_requester, &filler, Some(&filler_route), &local_peer, now, ) .expect("fill source A's independent response sessions"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(filler, Some(filler_route), vec![0xB6], now)
                 .expect("queue one source A filler session");
         }
-        assert_eq!(
-            server.source_outbound_count(&source_a),
-            MAX_OUTBOUND_SESSIONS_PER_SOURCE
-        );
+        sidecar_check!(eq => server.source_outbound_count(&source_a), MAX_OUTBOUND_SESSIONS_PER_SOURCE);
         let route_a_reconnected = routes.mint_via(requester.clone(), hub);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &requester,
-                    &request,
-                    Some(&route_a_reconnected),
-                    &local_peer,
-                    now,
-                )
-                .expect("source A remains queued while its hub budget is full"),
-            ServerRequestAdmission::Existing
-        ));
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Pending(1)
-        );
+        sidecar_check!(bool => matches!( server .admit_server_request( &requester, &request, Some(&route_a_reconnected), &local_peer, now, ) .expect("source A remains queued while its hub budget is full"), ServerRequestAdmission::Existing ));
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Pending(1));
         assert!(!server.server_request_gates[&key].attempts[&source_a].materialization_authorized);
 
         let released = server
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("one filler releases the shared hub budget");
-        assert!(matches!(
-            released.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk)
-                if Some(chunk.request_id) == first_filler
-        ));
+        sidecar_check!(bool => matches!( released.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if Some(chunk.request_id) == first_filler ));
         assert!(acknowledge_reply_chunk(&mut server, &released, now));
-        assert_eq!(
-            server.source_outbound_count(&source_a),
-            MAX_OUTBOUND_SESSIONS_PER_SOURCE - 1
-        );
+        sidecar_check!(eq => server.source_outbound_count(&source_a), MAX_OUTBOUND_SESSIONS_PER_SOURCE - 1);
 
         let materialization = server
             .next_server_request_materialization(now)
             .expect("released capacity makes the original source schedulable")
             .expect("the original source receives terminating lookup authority");
         assert_eq!(materialization.request, request);
-        assert!(
-            materialization
-                .reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&route_a_reconnected))
-        );
+        sidecar_check!(bool => materialization .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&route_a_reconnected)));
         server
             .enqueue_response(
                 materialization.request,
@@ -17007,15 +14836,9 @@ mod tests {
                     .is_some_and(|route| route.same_delivery(&route_a_reconnected))
             })
             .expect("the reclaimed source resumes through its new tenure");
-        assert!(matches!(
-            resumed.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1
-        ));
+        sidecar_check!(bool => matches!( resumed.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 1 ));
         assert!(acknowledge_reply_chunk(&mut server, &resumed, now));
-        assert_eq!(
-            server.server_request_gates[&key].attempts[&source_a].cursor,
-            ServerResponseCursor::Complete
-        );
+        sidecar_check!(eq => server.server_request_gates[&key].attempts[&source_a].cursor, ServerResponseCursor::Complete);
     }
 
     #[test]
@@ -17036,12 +14859,7 @@ mod tests {
                 1,
             );
             let route = routes.mint_via(requester.clone(), hub_a.clone());
-            assert!(matches!(
-                server
-                    .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                    .expect("admit bounded hub A session"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("admit bounded hub A session"), ServerRequestAdmission::Materialize ));
             server
                 .enqueue_response(request, Some(route), vec![0x22], now)
                 .expect("queue bounded hub A session");
@@ -17055,18 +14873,7 @@ mod tests {
             1,
         );
         let rejected_route = routes.mint_via(rejected_requester.clone(), hub_a);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &rejected_requester,
-                    &rejected,
-                    Some(&rejected_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("the cheap gate remains retryable without a terminating lookup"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &rejected_requester, &rejected, Some(&rejected_route), &local_peer, now, ) .expect("the cheap gate remains retryable without a terminating lookup"), ServerRequestAdmission::Existing ));
 
         let independent_requester = peer(b"session cap independent origin");
         let independent = routed_server_request(
@@ -17076,18 +14883,7 @@ mod tests {
             1,
         );
         let independent_route = routes.mint_via(independent_requester.clone(), hub_b);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &independent_requester,
-                    &independent,
-                    Some(&independent_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("independent hub retains its own session reservation"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &independent_requester, &independent, Some(&independent_route), &local_peer, now, ) .expect("independent hub retains its own session reservation"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 independent,
@@ -17096,11 +14892,7 @@ mod tests {
                 now,
             )
             .expect("independent hub queues a response");
-        assert!(server.drain_outbound_chunks(3, now).iter().any(|post| {
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&independent_route))
-        }));
+        sidecar_check!(bool => server.drain_outbound_chunks(3, now).iter().any(|post| { post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&independent_route)) }));
     }
 
     #[test]
@@ -17120,12 +14912,7 @@ mod tests {
             MAX_OUTBOUND_BYTES_PER_SOURCE,
         );
         let full_route = routes.mint_via(full_requester.clone(), hub_a.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(&full_requester, &full, Some(&full_route), &local_peer, now,)
-                .expect("admit the exact per-source byte bound"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&full_requester, &full, Some(&full_route), &local_peer, now,) .expect("admit the exact per-source byte bound"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 full,
@@ -17143,18 +14930,7 @@ mod tests {
             1,
         );
         let overflow_route = routes.mint_via(overflow_requester.clone(), hub_a);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &overflow_requester,
-                    &overflow,
-                    Some(&overflow_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("retain bounded work without looking up bytes the source cannot own"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &overflow_requester, &overflow, Some(&overflow_route), &local_peer, now, ) .expect("retain bounded work without looking up bytes the source cannot own"), ServerRequestAdmission::Existing ));
 
         let independent_requester = peer(b"byte cap independent origin");
         let independent = routed_server_request(
@@ -17164,18 +14940,7 @@ mod tests {
             1,
         );
         let independent_route = routes.mint_via(independent_requester.clone(), hub_b);
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &independent_requester,
-                    &independent,
-                    Some(&independent_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("independent hub retains its own byte reservation"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &independent_requester, &independent, Some(&independent_route), &local_peer, now, ) .expect("independent hub retains its own byte reservation"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 independent,
@@ -17184,11 +14949,7 @@ mod tests {
                 now,
             )
             .expect("independent hub queues a response");
-        assert!(server.drain_outbound_chunks(2, now).iter().any(|post| {
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&independent_route))
-        }));
+        sidecar_check!(bool => server.drain_outbound_chunks(2, now).iter().any(|post| { post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&independent_route)) }));
     }
 
     #[test]
@@ -17198,12 +14959,7 @@ mod tests {
         second.semantic_sequence = semantic_sequence(2);
         second.bind_canonical_request_id();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&first.requester, &first, None, &first.responder, now,)
-                .expect("admit first fair outbound response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&first.requester, &first, None, &first.responder, now,) .expect("admit first fair outbound response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 first.clone(),
@@ -17212,12 +14968,7 @@ mod tests {
                 now,
             )
             .expect("queue first response");
-        assert!(matches!(
-            server
-                .admit_server_request(&second.requester, &second, None, &second.responder, now,)
-                .expect("admit second fair outbound response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&second.requester, &second, None, &second.responder, now,) .expect("admit second fair outbound response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(second.clone(), None, vec![0x22], now)
             .expect("queue second response");
@@ -17236,10 +14987,7 @@ mod tests {
                 }
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            request_ids,
-            BTreeSet::from([first.request_id, second.request_id])
-        );
+        sidecar_check!(eq => request_ids, BTreeSet::from([first.request_id, second.request_id]));
     }
 
     #[test]
@@ -17254,33 +15002,11 @@ mod tests {
         let short_route = routes.mint(short.requester.clone());
         let long_route = routes.mint(long.requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &short.requester,
-                    &short,
-                    Some(&short_route),
-                    &short.responder,
-                    now,
-                )
-                .expect("admit initial short response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &short.requester, &short, Some(&short_route), &short.responder, now, ) .expect("admit initial short response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(short.clone(), Some(short_route.clone()), vec![0x11], now)
             .expect("queue first short response");
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &long.requester,
-                    &long,
-                    Some(&long_route),
-                    &long.responder,
-                    now,
-                )
-                .expect("admit initial long response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &long.requester, &long, Some(&long_route), &long.responder, now, ) .expect("admit initial long response"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 long.clone(),
@@ -17294,10 +15020,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("short response is the first FIFO owner");
-        assert!(matches!(
-            first.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == short.request_id
-        ));
+        sidecar_check!(bool => matches!( first.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == short.request_id ));
         assert!(acknowledge_reply_chunk(&mut server, &first, now));
 
         let mut replacement = short;
@@ -17305,18 +15028,7 @@ mod tests {
         replacement.closed_through = 1;
         replacement.bind_canonical_request_id();
         let replacement_route = routes.mint(replacement.requester.clone());
-        assert!(matches!(
-            server
-                .admit_server_request(
-                    &replacement.requester,
-                    &replacement,
-                    Some(&replacement_route),
-                    &replacement.responder,
-                    now,
-                )
-                .expect("admit adversarial short replacement"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request( &replacement.requester, &replacement, Some(&replacement_route), &replacement.responder, now, ) .expect("admit adversarial short replacement"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(replacement, Some(replacement_route), vec![0x33], now)
             .expect("queue adversarial short replacement");
@@ -17325,11 +15037,7 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("older long session must receive the next rank");
-        assert!(matches!(
-            next.message.as_ref(),
-            CertifiedMergeSidecarMessage::Chunk(chunk)
-                if chunk.request_id == long.request_id && chunk.chunk_index == 0
-        ));
+        sidecar_check!(bool => matches!( next.message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.request_id == long.request_id && chunk.chunk_index == 0 ));
         assert!(acknowledge_reply_chunk(&mut server, &next, now));
     }
 
@@ -17345,29 +15053,13 @@ mod tests {
             let mut pending = reference(1, 3);
             pending.entry_hash = HashOf::from_untyped_unchecked(Hash::new([0xA5, index as u8]));
             let block_hash = HashOf::from_untyped_unchecked(Hash::new([0x5A, index as u8]));
-            assert!(
-                transport
-                    .defer_block(block_hash, 2, 0, pending, &requester, 1, now)
-                    .expect("register bounded inbound fetch")
-                    .is_some()
-            );
+            sidecar_check!(bool => transport .defer_block(block_hash, 2, 0, pending, &requester, 1, now) .expect("register bounded inbound fetch") .is_some());
         }
 
         let (_, _, _, response_request, _) = start_session(MAX_CERTIFIED_MERGE_CHUNK_BYTES * 3, 3);
         let mut routes = NetworkReplyRouteTestFixture::new(peer(b"fair tick response hub"));
         let response_route = routes.mint(response_request.requester.clone());
-        assert!(matches!(
-            transport
-                .admit_server_request(
-                    &response_request.requester,
-                    &response_request,
-                    Some(&response_route),
-                    &response_request.responder,
-                    now,
-                )
-                .expect("admit bounded response"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( transport .admit_server_request( &response_request.requester, &response_request, Some(&response_route), &response_request.responder, now, ) .expect("admit bounded response"), ServerRequestAdmission::Materialize ));
         transport
             .enqueue_response(
                 response_request,
@@ -17389,19 +15081,11 @@ mod tests {
                 CertifiedMergeSidecarMessage::Chunk(_)
             );
             if is_chunk {
-                assert!(acknowledge_reply_chunk(
-                    &mut transport,
-                    &posts[0],
-                    timed_out_at
-                ));
+                sidecar_check!(bool => acknowledge_reply_chunk( &mut transport, &posts[0], timed_out_at ));
             }
             kinds.push(is_chunk);
         }
-        assert_eq!(
-            kinds,
-            vec![true, false, true, false, true, false],
-            "continuous inbound fetch pressure must neither starve response chunks nor be starved by them"
-        );
+        sidecar_check!(eq => kinds, vec![true, false, true, false, true, false], "continuous inbound fetch pressure must neither starve response chunks nor be starved by them");
     }
 
     #[test]
@@ -17419,35 +15103,10 @@ mod tests {
         }
         let mut overflow = reference(1, 2);
         overflow.entry_hash = HashOf::from_untyped_unchecked(Hash::new(b"overflow"));
-        assert_eq!(
-            transport.defer_block(
-                HashOf::from_untyped_unchecked(Hash::new(b"overflow-block")),
-                2,
-                0,
-                overflow,
-                &requester,
-                1,
-                now,
-            ),
-            Err(MergeSidecarError::Capacity("inbound session count"))
-        );
+        sidecar_check!(eq => transport.defer_block( HashOf::from_untyped_unchecked(Hash::new(b"overflow-block")), 2, 0, overflow, &requester, 1, now, ), Err(MergeSidecarError::Capacity("inbound session count")));
         let mut decided = reference(1, 2);
         decided.entry_hash = HashOf::from_untyped_unchecked(Hash::new(b"decided entry"));
-        assert!(
-            transport
-                .defer_decided_block(
-                    HashOf::from_untyped_unchecked(Hash::new(b"decided block")),
-                    2,
-                    0,
-                    decided,
-                    &requester,
-                    1,
-                    now,
-                )
-                .expect("decided fetch owns reserved capacity")
-                .is_some(),
-            "ordinary requests must leave one global and per-holder slot for finality"
-        );
+        sidecar_check!(bool => transport .defer_decided_block( HashOf::from_untyped_unchecked(Hash::new(b"decided block")), 2, 0, decided, &requester, 1, now, ) .expect("decided fetch owns reserved capacity") .is_some(), "ordinary requests must leave one global and per-holder slot for finality");
         assert_eq!(transport.inbound_len(), MAX_INBOUND_SESSIONS);
     }
 
@@ -17465,11 +15124,7 @@ mod tests {
         transport
             .retain_pending_blocks(&BTreeSet::new(), 1)
             .expect("generic cleanup preserves decided owner");
-        assert_eq!(
-            transport.inbound_len(),
-            1,
-            "executor-only pending census cannot retire lifecycle-owned decided work"
-        );
+        sidecar_check!(eq => transport.inbound_len(), 1, "executor-only pending census cannot retire lifecycle-owned decided work");
 
         transport
             .retain_pending_blocks(&BTreeSet::new(), 2)
@@ -17576,16 +15231,7 @@ mod tests {
         assert_eq!(transport.inbound_len(), 2);
 
         let responder = honest_request.responder.clone();
-        assert!(matches!(
-            transport
-                .ingest_chunk(
-                    &responder,
-                    chunks(&honest_request, &[0_u8; 64]).remove(0),
-                    now,
-                )
-                .expect("complete honest exact-reference response"),
-            ChunkIngestOutcome::Complete(_)
-        ));
+        sidecar_check!(bool => matches!( transport .ingest_chunk( &responder, chunks(&honest_request, &[0_u8; 64]).remove(0), now, ) .expect("complete honest exact-reference response"), ChunkIngestOutcome::Complete(_) ));
         let (deferred, _) = transport
             .finish_completed(
                 honest.entry_hash,
@@ -17596,11 +15242,7 @@ mod tests {
             )
             .expect("persist honest request lifecycle");
         assert_eq!(deferred, vec![(honest_block, 2, 0)]);
-        assert_eq!(
-            transport.inbound_len(),
-            1,
-            "honest completion must not mutate the isolated attacker session"
-        );
+        sidecar_check!(eq => transport.inbound_len(), 1, "honest completion must not mutate the isolated attacker session");
     }
 
     #[test]
@@ -17624,32 +15266,8 @@ mod tests {
                 )
                 .expect("ordinary attacker variant remains within its bounded partition");
         }
-        assert_eq!(
-            transport.defer_block(
-                HashOf::from_untyped_unchecked(Hash::new(b"ordinary honest block")),
-                2,
-                0,
-                honest.clone(),
-                &requester,
-                1,
-                now,
-            ),
-            Err(MergeSidecarError::Capacity("inbound session count"))
-        );
-        assert!(
-            transport
-                .defer_decided_block(
-                    HashOf::from_untyped_unchecked(Hash::new(b"decided honest block")),
-                    2,
-                    0,
-                    honest,
-                    &requester,
-                    1,
-                    now,
-                )
-                .expect("decided same-hash reference bypasses ordinary variant saturation")
-                .is_some()
-        );
+        sidecar_check!(eq => transport.defer_block( HashOf::from_untyped_unchecked(Hash::new(b"ordinary honest block")), 2, 0, honest.clone(), &requester, 1, now, ), Err(MergeSidecarError::Capacity("inbound session count")));
+        sidecar_check!(bool => transport .defer_decided_block( HashOf::from_untyped_unchecked(Hash::new(b"decided honest block")), 2, 0, honest, &requester, 1, now, ) .expect("decided same-hash reference bypasses ordinary variant saturation") .is_some());
         assert_eq!(transport.inbound_len(), MAX_INBOUND_SESSIONS);
     }
 
@@ -17680,10 +15298,7 @@ mod tests {
             })
             .expect("unsent request is immediately reissued");
         assert_eq!(reissued.responder, first.responder);
-        assert_ne!(
-            reissued.request_id, first.request_id,
-            "a reissued semantic occurrence must have a fresh canonical identity"
-        );
+        sidecar_check!(ne => reissued.request_id, first.request_id, "a reissued semantic occurrence must have a fresh canonical identity");
         assert!(reissued.semantic_sequence > first.semantic_sequence);
         assert_eq!(reissued.closed_through, first.semantic_sequence.get());
 
@@ -17707,24 +15322,8 @@ mod tests {
             .expect("service retained close debt before another late rotation")
             .pop()
             .expect("one bounded item remains ready");
-        assert!(
-            matches!(
-                forced_close.message.as_ref(),
-                CertifiedMergeSidecarMessage::Close(_)
-            ),
-            "consecutive late timeout ticks may defer a due Close at most once"
-        );
-        assert!(
-            transport
-                .tick_bounded(&requester, second_timeout, 1)
-                .expect("resume the timed-out fetch after servicing one Close")
-                .into_iter()
-                .any(|post| matches!(
-                    post.message.as_ref(),
-                    CertifiedMergeSidecarMessage::Request(_)
-                )),
-            "Close debt service must retain the timed-out fetch for its next fair turn"
-        );
+        sidecar_check!(bool => matches!( forced_close.message.as_ref(), CertifiedMergeSidecarMessage::Close(_) ), "consecutive late timeout ticks may defer a due Close at most once");
+        sidecar_check!(bool => transport .tick_bounded(&requester, second_timeout, 1) .expect("resume the timed-out fetch after servicing one Close") .into_iter() .any(|post| matches!( post.message.as_ref(), CertifiedMergeSidecarMessage::Request(_) )), "Close debt service must retain the timed-out fetch for its next fair turn");
     }
 
     #[test]
@@ -17775,10 +15374,7 @@ mod tests {
             start_session(MAX_CERTIFIED_MERGE_CHUNK_BYTES + 1, 2);
         let responder = request.responder.clone();
         let bytes = vec![3_u8; MAX_CERTIFIED_MERGE_CHUNK_BYTES + 1];
-        assert!(matches!(
-            transport.ingest_chunk(&responder, chunks(&request, &bytes).remove(0), now),
-            Ok(ChunkIngestOutcome::Accepted)
-        ));
+        sidecar_check!(bool => matches!( transport.ingest_chunk(&responder, chunks(&request, &bytes).remove(0), now), Ok(ChunkIngestOutcome::Accepted) ));
         assert_eq!(transport.inbound_len(), 1);
         let restarted = MergeSidecarTransport::new();
         assert_eq!(restarted.inbound_len(), 0);
@@ -17821,18 +15417,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(hub);
         let first_route = routes.mint(requester.clone());
         let mut live_responder = MergeSidecarTransport::new();
-        assert!(matches!(
-            live_responder
-                .admit_server_request(
-                    &requester,
-                    &first_request,
-                    Some(&first_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("live responder admits sequence one"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( live_responder .admit_server_request( &requester, &first_request, Some(&first_route), &local_peer, now, ) .expect("live responder admits sequence one"), ServerRequestAdmission::Materialize ));
 
         drop(durable_requester);
         let mut restarted_requester = MergeSidecarTransport::open_durable(
@@ -17864,48 +15449,17 @@ mod tests {
         else {
             panic!("expected second request")
         };
-        assert_ne!(
-            second_request.request_id, first_request.request_id,
-            "restart recovery advances the exact semantic occurrence identity"
-        );
+        sidecar_check!(ne => second_request.request_id, first_request.request_id, "restart recovery advances the exact semantic occurrence identity");
         assert_eq!(second_request.semantic_sequence.get(), 2);
         assert_eq!(second_request.closed_through, 1);
 
         let second_route = routes
             .redeliver(&first_route)
             .expect("same live responder connection delivers sequence two");
-        assert!(matches!(
-            live_responder
-                .admit_server_request(
-                    &requester,
-                    &second_request,
-                    Some(&second_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("live responder accepts the recovered close floor"),
-            ServerRequestAdmission::Materialize
-        ));
-        assert_eq!(
-            live_responder
-                .server_streams
-                .get(&requester)
-                .map(|stream| stream.closed_through),
-            Some(1)
-        );
-        assert_eq!(
-            live_responder
-                .server_streams
-                .get(&requester)
-                .map(|stream| stream.highest_sequence),
-            Some(2)
-        );
-        assert_eq!(
-            live_responder.server_request_gates[&(requester.clone(), second_request.request_id)]
-                .semantic_sequence
-                .get(),
-            2
-        );
+        sidecar_check!(bool => matches!( live_responder .admit_server_request( &requester, &second_request, Some(&second_route), &local_peer, now, ) .expect("live responder accepts the recovered close floor"), ServerRequestAdmission::Materialize ));
+        sidecar_check!(eq => live_responder .server_streams .get(&requester) .map(|stream| stream.closed_through), Some(1));
+        sidecar_check!(eq => live_responder .server_streams .get(&requester) .map(|stream| stream.highest_sequence), Some(2));
+        sidecar_check!(eq => live_responder.server_request_gates[&(requester.clone(), second_request.request_id)] .semantic_sequence .get(), 2);
     }
 
     #[test]
@@ -17968,18 +15522,8 @@ mod tests {
         assert_eq!(fresh_responder.server_stream_count_for_test(), 0);
         assert_eq!(fresh_responder.server_request_gate_count_for_test(), 0);
         assert_eq!(fresh_responder.server_request_attempt_count_for_test(), 0);
-        assert!(
-            restarted
-                .acknowledge_close(&responder, &ack, &requester)
-                .expect("acknowledge recovered close")
-        );
-        assert!(
-            restarted
-                .tick_bounded(&requester, now + REQUEST_TIMEOUT, 1)
-                .expect("service terminated recovered stream")
-                .is_empty(),
-            "the exact close ACK terminates local recovery work"
-        );
+        sidecar_check!(bool => restarted .acknowledge_close(&responder, &ack, &requester) .expect("acknowledge recovered close"));
+        sidecar_check!(bool => restarted .tick_bounded(&requester, now + REQUEST_TIMEOUT, 1) .expect("service terminated recovered stream") .is_empty(), "the exact close ACK terminates local recovery work");
     }
 
     #[test]
@@ -18009,39 +15553,19 @@ mod tests {
             let (epoch, sequence, closed_through) = transport
                 .allocate_request_sequence(&responder)
                 .expect("one requester stream fits each bounded semantic responder");
-            assert!(
-                allocated_epochs.insert(epoch),
-                "requester-issued stream epochs are globally unique"
-            );
+            sidecar_check!(bool => allocated_epochs.insert(epoch), "requester-issued stream epochs are globally unique");
             assert_eq!(sequence.get(), 1);
             assert_eq!(closed_through, 0);
             transport.close_request_sequence(&responder, epoch, sequence);
         }
-        assert_eq!(
-            transport.request_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
-        assert_eq!(
-            transport.next_stream_epoch,
-            u64::try_from(churn).expect("bounded churn count fits u64")
-        );
+        sidecar_check!(eq => transport.request_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
+        sidecar_check!(eq => transport.next_stream_epoch, u64::try_from(churn).expect("bounded churn count fits u64"));
         let blocked_responder = peer(b"semantic responder blocked by close debt");
         let full_requester_snapshot = transport
             .lifecycle_snapshot()
             .expect("snapshot the full requester table with unacknowledged close debt");
-        assert!(matches!(
-            transport.allocate_request_sequence(&blocked_responder),
-            Err(MergeSidecarError::Capacity(
-                "requester semantic responder geometry"
-            ))
-        ));
-        assert_eq!(
-            transport
-                .lifecycle_snapshot()
-                .expect("snapshot after requester-capacity rejection"),
-            full_requester_snapshot,
-            "capacity must not discard a durable Close which still needs an exact ACK"
-        );
+        sidecar_check!(bool => matches!( transport.allocate_request_sequence(&blocked_responder), Err(MergeSidecarError::Capacity( "requester semantic responder geometry" )) ));
+        sidecar_check!(eq => transport .lifecycle_snapshot() .expect("snapshot after requester-capacity rejection"), full_requester_snapshot, "capacity must not discard a durable Close which still needs an exact ACK");
 
         let (_, _, _, base_request, _) = start_session(1, 1);
         let local_peer = base_request.responder.clone();
@@ -18049,12 +15573,7 @@ mod tests {
         for requester in &initial_server_roster {
             let requester = requester.clone();
             let request = routed_server_request(&base_request, requester.clone(), b"semantic", 1);
-            assert!(matches!(
-                transport
-                    .admit_server_request(&requester, &request, None, &local_peer, now)
-                    .expect("admit one bounded server requester"),
-                ServerRequestAdmission::Materialize
-            ));
+            sidecar_check!(bool => matches!( transport .admit_server_request(&requester, &request, None, &local_peer, now) .expect("admit one bounded server requester"), ServerRequestAdmission::Materialize ));
             delayed_request.get_or_insert((requester.clone(), request.clone()));
             let mut close = CertifiedMergeSidecarCloseV1 {
                 version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
@@ -18073,35 +15592,15 @@ mod tests {
             transport.confirm_closed_server_prefix_handoff();
             assert!(transport.server_request_gates.is_empty());
         }
-        assert_eq!(
-            transport.server_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
+        sidecar_check!(eq => transport.server_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
         let extra_requester = peer(b"semantic requester beyond roster");
         let mut extra_request =
             routed_server_request(&base_request, extra_requester.clone(), b"extra", 1);
         let full_terminal_snapshot = transport
             .lifecycle_snapshot()
             .expect("snapshot the full terminal server table");
-        assert!(matches!(
-            transport.admit_server_request(
-                &extra_requester,
-                &extra_request,
-                None,
-                &local_peer,
-                now,
-            ),
-            Err(MergeSidecarError::Capacity(
-                "server semantic requester geometry"
-            ))
-        ));
-        assert_eq!(
-            transport
-                .lifecycle_snapshot()
-                .expect("snapshot after terminal server-capacity rejection"),
-            full_terminal_snapshot,
-            "same-roster peer churn cannot advance a responder generation"
-        );
+        sidecar_check!(bool => matches!( transport.admit_server_request( &extra_requester, &extra_request, None, &local_peer, now, ), Err(MergeSidecarError::Capacity( "server semantic requester geometry" )) ));
+        sidecar_check!(eq => transport .lifecycle_snapshot() .expect("snapshot after terminal server-capacity rejection"), full_terminal_snapshot, "same-roster peer churn cannot advance a responder generation");
 
         let mut changed_server_roster = initial_server_roster.clone();
         changed_server_roster[0] = extra_requester.clone();
@@ -18133,62 +15632,29 @@ mod tests {
         else {
             panic!("changed-roster stale traffic must receive a GenerationHint")
         };
-        assert!(
-            post.reply_route
-                .as_ref()
-                .is_some_and(|route| route.same_delivery(&extra_route)),
-            "the stale fence retains the exact authenticated delivery"
-        );
+        sidecar_check!(bool => post.reply_route .as_ref() .is_some_and(|route| route.same_delivery(&extra_route)), "the stale fence retains the exact authenticated delivery");
         let CertifiedMergeSidecarMessage::GenerationHint(hint) = Arc::unwrap_or_clone(post.message)
         else {
             unreachable!("changed-roster stale traffic emits an exact Hint")
         };
-        assert_eq!(
-            hint.observed_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
+        sidecar_check!(eq => hint.observed_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
         assert_eq!(hint.current_generation, service_generation(2));
-        assert_eq!(
-            hint.observed_message_hash,
-            HashOf::new(&extra_request).into()
-        );
+        sidecar_check!(eq => hint.observed_message_hash, HashOf::new(&extra_request).into());
         assert_eq!(hint.hint_id, hint.canonical_hint_id());
         assert_eq!(transport.server_service_generation, service_generation(2));
         assert!(transport.server_streams.is_empty());
         assert!(transport.server_request_gates.is_empty());
-        assert_eq!(
-            transport.drain_closed_server_prefixes().len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
+        sidecar_check!(eq => transport.drain_closed_server_prefixes().len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
 
         let (delayed_requester, delayed_request) =
             delayed_request.expect("retain one compacted request");
         let delayed_route = stale_routes.mint(delayed_requester.clone());
-        assert!(matches!(
-            transport
-                .admit_server_request(
-                    &delayed_requester,
-                    &delayed_request,
-                    Some(&delayed_route),
-                    &local_peer,
-                    now,
-                )
-                .expect("a delayed compacted request is answered statelessly"),
-            ServerRequestAdmission::GenerationHint(_)
-        ));
-        assert!(
-            !transport.server_streams.contains_key(&delayed_requester),
-            "old-generation replay must not recreate a per-peer tombstone"
-        );
+        sidecar_check!(bool => matches!( transport .admit_server_request( &delayed_requester, &delayed_request, Some(&delayed_route), &local_peer, now, ) .expect("a delayed compacted request is answered statelessly"), ServerRequestAdmission::GenerationHint(_) ));
+        sidecar_check!(bool => !transport.server_streams.contains_key(&delayed_requester), "old-generation replay must not recreate a per-peer tombstone");
 
         extra_request.service_generation = hint.current_generation;
         extra_request.bind_canonical_request_id();
-        assert!(matches!(
-            transport
-                .admit_server_request(&extra_requester, &extra_request, None, &local_peer, now,)
-                .expect("retry under the advertised generation"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( transport .admit_server_request(&extra_requester, &extra_request, None, &local_peer, now,) .expect("retry under the advertised generation"), ServerRequestAdmission::Materialize ));
         let mut extra_close = CertifiedMergeSidecarCloseV1 {
             version: CERTIFIED_MERGE_SIDECAR_VERSION_V1,
             service_generation: extra_request.service_generation,
@@ -18218,10 +15684,7 @@ mod tests {
             changed_server_roster_digest,
         )
         .expect("restore compacted semantic streams under the changed roster");
-        assert_eq!(
-            restarted.request_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
+        sidecar_check!(eq => restarted.request_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
         assert_eq!(restarted.server_streams.len(), 1);
         assert!(restarted.server_request_gates.is_empty());
         assert_eq!(restarted.next_stream_epoch, durable_epoch_high_water);
@@ -18231,19 +15694,8 @@ mod tests {
         let restart_snapshot = restarted
             .lifecycle_snapshot()
             .expect("snapshot retained post-restart Close debt");
-        assert!(matches!(
-            restarted.allocate_request_sequence(&post_restart_responder),
-            Err(MergeSidecarError::Capacity(
-                "requester semantic responder geometry"
-            ))
-        ));
-        assert_eq!(
-            restarted
-                .lifecycle_snapshot()
-                .expect("snapshot rejected post-restart allocation"),
-            restart_snapshot,
-            "restart must retain every unacknowledged Close before admitting peer churn"
-        );
+        sidecar_check!(bool => matches!( restarted.allocate_request_sequence(&post_restart_responder), Err(MergeSidecarError::Capacity( "requester semantic responder geometry" )) ));
+        sidecar_check!(eq => restarted .lifecycle_snapshot() .expect("snapshot rejected post-restart allocation"), restart_snapshot, "restart must retain every unacknowledged Close before admitting peer churn");
 
         let close_requester = peer(b"post-restart Close requester");
         let releasable_responder = peer(b"semantic responder 0");
@@ -18263,11 +15715,7 @@ mod tests {
             requester: close.requester,
             responder: close.responder,
         };
-        assert!(
-            restarted
-                .acknowledge_close(&releasable_responder, &ack, &close_requester)
-                .expect("an exact CloseAck releases one requester-stream slot")
-        );
+        sidecar_check!(bool => restarted .acknowledge_close(&releasable_responder, &ack, &close_requester) .expect("an exact CloseAck releases one requester-stream slot"));
         let (post_restart_epoch, sequence, closed_through) = restarted
             .allocate_request_sequence(&post_restart_responder)
             .expect("an exact CloseAck permits a fresh globally unique epoch");
@@ -18279,11 +15727,7 @@ mod tests {
         let snapshot = restarted
             .lifecycle_snapshot()
             .expect("snapshot compacted semantic streams");
-        assert_eq!(
-            snapshot.payload.geometry.runtime.semantic_peer_capacity,
-            u64::try_from(MAX_CERTIFIED_MERGE_SEMANTIC_PEERS)
-                .expect("protocol roster bound fits u64")
-        );
+        sidecar_check!(eq => snapshot.payload.geometry.runtime.semantic_peer_capacity, u64::try_from(MAX_CERTIFIED_MERGE_SEMANTIC_PEERS) .expect("protocol roster bound fits u64"));
 
         let mut oversized_requesters = snapshot.payload.clone();
         oversized_requesters
@@ -18298,14 +15742,7 @@ mod tests {
             });
         let mut fresh = MergeSidecarTransport::with_limits(reply_source_capacity, limits)
             .expect("construct fresh restore target");
-        assert!(matches!(
-            fresh.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(oversized_requesters),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("exceeds configured source geometry")
-        ));
+        sidecar_check!(bool => matches!( fresh.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(oversized_requesters), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("exceeds configured source geometry") ));
 
         let server_service_generation = snapshot.payload.server_service_generation;
         let mut oversized_responders = snapshot.payload;
@@ -18320,14 +15757,7 @@ mod tests {
                     highest_sequence: 1,
                 });
         }
-        assert!(matches!(
-            fresh.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(oversized_responders),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("exceeds configured source geometry")
-        ));
+        sidecar_check!(bool => matches!( fresh.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(oversized_responders), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("exceeds configured source geometry") ));
     }
 
     #[test]
@@ -18356,54 +15786,24 @@ mod tests {
         let changed_roster = vec![peer(b"durable rollover changed roster")];
         server.obstruct_lifecycle_journal_temp_for_test();
 
-        assert!(matches!(
-            server.transition_server_service_generation_for_test(&changed_roster),
-            Err(MergeSidecarError::LifecycleJournal(_))
-        ));
-        assert_eq!(
-            server
-                .lifecycle_snapshot()
-                .expect("snapshot after obstructed rollover"),
-            before,
-            "failed durable replacement must not install a generation or clear state"
-        );
+        sidecar_check!(bool => matches!( server.transition_server_service_generation_for_test(&changed_roster), Err(MergeSidecarError::LifecycleJournal(_)) ));
+        sidecar_check!(eq => server .lifecycle_snapshot() .expect("snapshot after obstructed rollover"), before, "failed durable replacement must not install a generation or clear state");
         assert!(server.pending_server_closures.is_empty());
 
         let journal = server
             .lifecycle_journal
             .as_ref()
             .expect("durable server retains its lifecycle journal");
-        assert!(matches!(
-            journal.load(),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("unsafe lifecycle journal temp artifact")
-        ));
+        sidecar_check!(bool => matches!( journal.load(), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsafe lifecycle journal temp artifact") ));
         fs::remove_dir(journal.temp_path()).expect("remove the injected state obstruction");
-        assert_eq!(
-            journal
-                .load()
-                .expect("load the durable predecessor")
-                .expect("the predecessor snapshot remains durable"),
-            before
-        );
+        sidecar_check!(eq => journal .load() .expect("load the durable predecessor") .expect("the predecessor snapshot remains durable"), before);
         drop(server);
         let mut restarted =
             MergeSidecarTransport::open_durable(temp.path(), DEFAULT_REPLY_SOURCE_CAPACITY, limits)
                 .expect("failed replacement leaves the complete predecessor snapshot");
-        assert_eq!(
-            restarted.server_service_generation,
-            CertifiedMergeSidecarServiceGenerationV1::INITIAL
-        );
-        assert_eq!(
-            restarted.server_streams.len(),
-            MAX_CERTIFIED_MERGE_SEMANTIC_PEERS
-        );
-        assert_eq!(
-            restarted
-                .lifecycle_snapshot()
-                .expect("snapshot the restarted predecessor"),
-            before
-        );
+        sidecar_check!(eq => restarted.server_service_generation, CertifiedMergeSidecarServiceGenerationV1::INITIAL);
+        sidecar_check!(eq => restarted.server_streams.len(), MAX_CERTIFIED_MERGE_SEMANTIC_PEERS);
+        sidecar_check!(eq => restarted .lifecycle_snapshot() .expect("snapshot the restarted predecessor"), before);
 
         restarted
             .transition_server_service_generation_for_test(&changed_roster)
@@ -18411,22 +15811,10 @@ mod tests {
         let successor = restarted
             .lifecycle_snapshot()
             .expect("snapshot the committed successor");
-        assert_eq!(
-            successor.payload.server_service_generation,
-            service_generation(2)
-        );
+        sidecar_check!(eq => successor.payload.server_service_generation, service_generation(2));
         assert!(successor.payload.server_streams.is_empty());
         assert!(successor.payload.server_request_gates.is_empty());
-        assert_eq!(
-            restarted
-                .lifecycle_journal
-                .as_ref()
-                .expect("restarted server retains its lifecycle journal")
-                .load()
-                .expect("load the durable successor")
-                .expect("the successor snapshot is durable"),
-            successor
-        );
+        sidecar_check!(eq => restarted .lifecycle_journal .as_ref() .expect("restarted server retains its lifecycle journal") .load() .expect("load the durable successor") .expect("the successor snapshot is durable"), successor);
     }
 
     #[test]
@@ -18723,11 +16111,7 @@ mod tests {
             .arg(&junction_target)
             .output()
             .expect("invoke the Windows junction creator");
-        assert!(
-            output.status.success(),
-            "create lifecycle junction: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        sidecar_check!(bool => output.status.success(), "create lifecycle junction: {}", String::from_utf8_lossy(&output.stderr));
 
         let fixture = MergeSidecarTransport::with_limits(
             DEFAULT_REPLY_SOURCE_CAPACITY,
@@ -18741,11 +16125,7 @@ mod tests {
                 .expect("derive lifecycle snapshot bound"),
         )
         .expect_err("a Windows reparse directory cannot own lifecycle state");
-        assert!(matches!(
-            error,
-            MergeSidecarError::LifecycleJournal(ref message)
-                if message.contains("unsafe lifecycle journal directory")
-        ));
+        sidecar_check!(bool => matches!( error, MergeSidecarError::LifecycleJournal(ref message) if message.contains("unsafe lifecycle journal directory") ));
         fs::remove_dir(&lifecycle_junction).expect("remove lifecycle junction");
     }
 
@@ -19681,36 +17061,17 @@ mod tests {
         let mut regressed_counter = snapshot.payload.clone();
         regressed_counter.next_stream_epoch = 0;
         let mut restore_target = MergeSidecarTransport::new();
-        assert!(matches!(
-            restore_target.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(regressed_counter),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("request stream lifecycle regressed")
-        ));
+        sidecar_check!(bool => matches!( restore_target.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(regressed_counter), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("request stream lifecycle regressed") ));
 
         let mut duplicate_epoch = snapshot.payload;
         let first_epoch = duplicate_epoch.request_streams[0].stream_epoch;
         duplicate_epoch.request_streams[1].stream_epoch = first_epoch;
-        assert!(matches!(
-            restore_target.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(duplicate_epoch),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("request stream lifecycle regressed")
-        ));
+        sidecar_check!(bool => matches!( restore_target.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(duplicate_epoch), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("request stream lifecycle regressed") ));
 
         let (_, server_requester, _, request, _) = start_session(1, 3);
         let local_peer = request.responder.clone();
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&server_requester, &request, None, &local_peer, now,)
-                .expect("admit durable server request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&server_requester, &request, None, &local_peer, now,) .expect("admit durable server request"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(request.clone(), None, vec![0xC1], now)
             .expect("materialize durable response");
@@ -19722,14 +17083,7 @@ mod tests {
         let mut gate_epoch_mismatch = server_snapshot.payload.clone();
         gate_epoch_mismatch.server_request_gates[0].stream_epoch =
             successor_stream_epoch(request.stream_epoch);
-        assert!(matches!(
-            restore_target.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(gate_epoch_mismatch),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("invalid durable server request gate")
-        ));
+        sidecar_check!(bool => matches!( restore_target.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(gate_epoch_mismatch), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("invalid durable server request gate") ));
 
         let mut marker_epoch_mismatch = server_snapshot.payload;
         marker_epoch_mismatch.server_request_gates[0].attempts[0]
@@ -19737,14 +17091,7 @@ mod tests {
             .as_mut()
             .expect("drained response retains a durable pending marker")
             .stream_epoch = successor_stream_epoch(request.stream_epoch);
-        assert!(matches!(
-            restore_target.restore_lifecycle_snapshot(
-                MergeSidecarLifecycleSnapshotV3::new(marker_epoch_mismatch),
-                now,
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("durable pending chunk differs")
-        ));
+        sidecar_check!(bool => matches!( restore_target.restore_lifecycle_snapshot( MergeSidecarLifecycleSnapshotV3::new(marker_epoch_mismatch), now, ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("durable pending chunk differs") ));
     }
 
     #[test]
@@ -19755,12 +17102,7 @@ mod tests {
         let mut routes = NetworkReplyRouteTestFixture::new(hub);
         let route = routes.mint(requester.clone());
         let mut server = MergeSidecarTransport::new();
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit the durable corruption fixture"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit the durable corruption fixture"), ServerRequestAdmission::Materialize ));
         server
             .enqueue_response(
                 request.clone(),
@@ -19793,42 +17135,27 @@ mod tests {
             ));
             gate.attempts.push(alternate);
         }
-        assert!(
-            restore_error(excess_attempts)
-                .contains("durable server attempts exceed their source capacity")
-        );
+        sidecar_check!(bool => restore_error(excess_attempts) .contains("durable server attempts exceed their source capacity"));
 
         let mut authenticated_without_capacity = baseline.clone();
         authenticated_without_capacity.server_request_gates[0].source_capacity = None;
-        assert!(
-            restore_error(authenticated_without_capacity)
-                .contains("durable server source kind differs from its route geometry")
-        );
+        sidecar_check!(bool => restore_error(authenticated_without_capacity) .contains("durable server source kind differs from its route geometry"));
 
         let mut synthetic_with_capacity = baseline.clone();
         synthetic_with_capacity.server_request_gates[0].attempts[0].source =
             DurableServerRequestSourceV3::Synthetic(requester.clone());
-        assert!(
-            restore_error(synthetic_with_capacity)
-                .contains("durable server source kind differs from its route geometry")
-        );
+        sidecar_check!(bool => restore_error(synthetic_with_capacity) .contains("durable server source kind differs from its route geometry"));
 
         let mut unaffiliated_synthetic = baseline.clone();
         unaffiliated_synthetic.server_request_gates[0].source_capacity = None;
         unaffiliated_synthetic.server_request_gates[0].attempts[0].source =
             DurableServerRequestSourceV3::Synthetic(peer(b"wrong durable synthetic requester"));
-        assert!(
-            restore_error(unaffiliated_synthetic)
-                .contains("durable server source kind differs from its route geometry")
-        );
+        sidecar_check!(bool => restore_error(unaffiliated_synthetic) .contains("durable server source kind differs from its route geometry"));
 
         let mut terminal_with_pending = baseline.clone();
         terminal_with_pending.server_request_gates[0].attempts[0].cursor =
             DurableServerResponseCursorV3::Complete;
-        assert!(
-            restore_error(terminal_with_pending)
-                .contains("terminal durable cursor retained an in-flight chunk")
-        );
+        sidecar_check!(bool => restore_error(terminal_with_pending) .contains("terminal durable cursor retained an in-flight chunk"));
 
         let mut duplicate_occurrence = baseline.clone();
         let mut conflicting_gate = duplicate_occurrence.server_request_gates[0].clone();
@@ -19840,10 +17167,7 @@ mod tests {
         duplicate_occurrence
             .server_request_gates
             .push(conflicting_gate);
-        assert!(
-            restore_error(duplicate_occurrence)
-                .contains("duplicate durable server semantic occurrence")
-        );
+        sidecar_check!(bool => restore_error(duplicate_occurrence) .contains("duplicate durable server semantic occurrence"));
 
         let mut unapplied_request_floor = baseline.clone();
         let gate = &mut unapplied_request_floor.server_request_gates[0];
@@ -19854,16 +17178,11 @@ mod tests {
         gate.request_hash = HashOf::new(&gate.request);
         gate.semantic_sequence = gate.request.semantic_sequence;
         unapplied_request_floor.server_streams[0].highest_sequence = 2;
-        assert!(
-            restore_error(unapplied_request_floor).contains("invalid durable server request gate")
-        );
+        sidecar_check!(bool => restore_error(unapplied_request_floor).contains("invalid durable server request gate"));
 
         let mut unsupported_high_water = baseline.clone();
         unsupported_high_water.server_streams[0].highest_sequence = 2;
-        assert!(
-            restore_error(unsupported_high_water)
-                .contains("server stream high-water differs from durable request gates")
-        );
+        sidecar_check!(bool => restore_error(unsupported_high_water) .contains("server stream high-water differs from durable request gates"));
 
         let mut wrong_chunk_count = baseline;
         wrong_chunk_count.server_request_gates[0].attempts[0]
@@ -19871,10 +17190,7 @@ mod tests {
             .as_mut()
             .expect("baseline retains one pending marker")
             .chunk_count += 1;
-        assert!(
-            restore_error(wrong_chunk_count)
-                .contains("durable pending chunk differs from its request gate")
-        );
+        sidecar_check!(bool => restore_error(wrong_chunk_count) .contains("durable pending chunk differs from its request gate"));
     }
 
     #[test]
@@ -19883,19 +17199,8 @@ mod tests {
             let temp = tempfile::tempdir().expect("temp dir");
             fs::create_dir(temp.path().join(legacy))
                 .expect("create legacy lifecycle journal directory");
-            assert!(matches!(
-                MergeSidecarTransport::open_durable(
-                    temp.path(),
-                    DEFAULT_REPLY_SOURCE_CAPACITY,
-                    MergeSidecarLimits::defaults(),
-                ),
-                Err(MergeSidecarError::LifecycleJournal(ref error))
-                    if error.contains("unsupported legacy lifecycle journal")
-            ));
-            assert!(
-                !temp.path().join(LIFECYCLE_JOURNAL_DIR).exists(),
-                "V1/V2 state must be rejected before a V3 journal is created"
-            );
+            sidecar_check!(bool => matches!( MergeSidecarTransport::open_durable( temp.path(), DEFAULT_REPLY_SOURCE_CAPACITY, MergeSidecarLimits::defaults(), ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("unsupported legacy lifecycle journal") ));
+            sidecar_check!(bool => !temp.path().join(LIFECYCLE_JOURNAL_DIR).exists(), "V1/V2 state must be rejected before a V3 journal is created");
         }
     }
 
@@ -19936,30 +17241,15 @@ mod tests {
             .next_sequence
             .checked_add(1)
             .expect("test sequence remains representable");
-        assert!(
-            !snapshot.integrity_is_valid(),
-            "the semantic mutation must leave the prior payload digest stale"
-        );
+        sidecar_check!(bool => !snapshot.integrity_is_valid(), "the semantic mutation must leave the prior payload digest stale");
         let canonical =
             norito::to_bytes(&snapshot).expect("mutated snapshot still has canonical Norito bytes");
-        assert_eq!(
-            norito::decode_from_bytes::<MergeSidecarLifecycleSnapshotV3>(&canonical)
-                .expect("mutated canonical bytes remain structurally decodable"),
-            snapshot
-        );
+        sidecar_check!(eq => norito::decode_from_bytes::<MergeSidecarLifecycleSnapshotV3>(&canonical) .expect("mutated canonical bytes remain structurally decodable"), snapshot);
         fs::write(journal.state_path(), canonical)
             .expect("replace state with canonical corruption");
         drop(transport);
 
-        assert!(matches!(
-            MergeSidecarTransport::open_durable(
-                temp.path(),
-                DEFAULT_REPLY_SOURCE_CAPACITY,
-                MergeSidecarLimits::defaults(),
-            ),
-            Err(MergeSidecarError::LifecycleJournal(ref error))
-                if error.contains("payload digest mismatch")
-        ));
+        sidecar_check!(bool => matches!( MergeSidecarTransport::open_durable( temp.path(), DEFAULT_REPLY_SOURCE_CAPACITY, MergeSidecarLimits::defaults(), ), Err(MergeSidecarError::LifecycleJournal(ref error)) if error.contains("payload digest mismatch") ));
     }
 
     #[test]
@@ -20073,12 +17363,7 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open responder lifecycle journal");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now)
-                .expect("admit source A"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route_a), &local_peer, now) .expect("admit source A"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist source A gate");
@@ -20100,28 +17385,14 @@ mod tests {
         .expect("restart responder with source A offline");
         let key = (requester.clone(), request.request_id);
         let recovered_a = ServerRequestSource::RecoveredAuthenticated(hub_a);
-        assert_eq!(
-            restarted.server_request_gates[&key].attempts[&recovered_a].cursor,
-            ServerResponseCursor::Pending(1)
-        );
+        sidecar_check!(eq => restarted.server_request_gates[&key].attempts[&recovered_a].cursor, ServerResponseCursor::Pending(1));
 
         let mut restarted_actor = NetworkReplyRouteTestFixture::new(hub_b.clone());
         let route_b = restarted_actor.mint(requester.clone());
-        assert!(matches!(
-            restarted
-                .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now)
-                .expect("responsive source B attaches while recovered A stays offline"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( restarted .admit_server_request(&requester, &request, Some(&route_b), &local_peer, now) .expect("responsive source B attaches while recovered A stays offline"), ServerRequestAdmission::Materialize ));
         let source_b = ServerRequestSource::Authenticated(route_b.source_key());
-        assert_eq!(
-            restarted.server_request_gates[&key].attempts[&recovered_a].cursor,
-            ServerResponseCursor::Pending(1)
-        );
-        assert_eq!(
-            restarted.server_request_gates[&key].attempts[&source_b].cursor,
-            ServerResponseCursor::Pending(0)
-        );
+        sidecar_check!(eq => restarted.server_request_gates[&key].attempts[&recovered_a].cursor, ServerResponseCursor::Pending(1));
+        sidecar_check!(eq => restarted.server_request_gates[&key].attempts[&source_b].cursor, ServerResponseCursor::Pending(0));
         restarted
             .enqueue_response(request, Some(route_b.clone()), vec![0xE5; len], now)
             .expect("materialize shared bytes through source B");
@@ -20129,20 +17400,8 @@ mod tests {
             .drain_outbound_chunks(1, now)
             .pop()
             .expect("source B starts at chunk zero");
-        assert!(matches!(
-            &first_b,
-            MergeSidecarPost {
-                reply_route: Some(route),
-                message,
-                ..
-            } if route.same_delivery(&route_b)
-                && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0)
-        ));
-        assert_eq!(
-            restarted.server_request_gates[&key].attempts[&recovered_a].cursor,
-            ServerResponseCursor::Pending(1),
-            "source B materialization cannot reset offline source A"
-        );
+        sidecar_check!(bool => matches!( &first_b, MergeSidecarPost { reply_route: Some(route), message, .. } if route.same_delivery(&route_b) && matches!(message.as_ref(), CertifiedMergeSidecarMessage::Chunk(chunk) if chunk.chunk_index == 0) ));
+        sidecar_check!(eq => restarted.server_request_gates[&key].attempts[&recovered_a].cursor, ServerResponseCursor::Pending(1), "source B materialization cannot reset offline source A");
     }
 
     #[test]
@@ -20160,22 +17419,14 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open durable responder");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now,)
-                .expect("admit durable request"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now,) .expect("admit durable request"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist request admission before materialization");
         server
             .enqueue_response(request.clone(), Some(route), vec![0xA7; len], now)
             .expect("materialize durable response");
-        assert!(
-            server.outbound_drain_requires_lifecycle_commit(1),
-            "the first handoff must publish its exact pending identity"
-        );
+        sidecar_check!(bool => server.outbound_drain_requires_lifecycle_commit(1), "the first handoff must publish its exact pending identity");
         let first = server
             .drain_outbound_chunks_durable(1, now)
             .expect("persist pending chunk before handoff")
@@ -20199,32 +17450,20 @@ mod tests {
 
         let mut restarted_actor = NetworkReplyRouteTestFixture::new(hub);
         let rebound = restarted_actor.mint(requester.clone());
-        assert!(matches!(
-            restarted
-                .admit_server_request(&requester, &request, Some(&rebound), &local_peer, now,)
-                .expect("rebind recovered pending source"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( restarted .admit_server_request(&requester, &request, Some(&rebound), &local_peer, now,) .expect("rebind recovered pending source"), ServerRequestAdmission::Materialize ));
         restarted
             .persist_lifecycle_state()
             .expect("persist rebound source before rematerialization");
         restarted
             .enqueue_response(request, Some(rebound), vec![0xA7; len], now)
             .expect("rematerialize identical response");
-        assert!(
-            !restarted.outbound_drain_requires_lifecycle_commit(1),
-            "an exact retry of the already-published pending identity is a journal no-op"
-        );
+        sidecar_check!(bool => !restarted.outbound_drain_requires_lifecycle_commit(1), "an exact retry of the already-published pending identity is a journal no-op");
         let retried = restarted
             .drain_outbound_chunks_durable(1, now)
             .expect("persist retried pending chunk")
             .pop()
             .expect("retry the retained current chunk");
-        assert_eq!(
-            ServerPendingChunkIdentity::from_message(&retried.message),
-            Some(pending),
-            "restart may retry only the exact durably retained chunk identity"
-        );
+        sidecar_check!(eq => ServerPendingChunkIdentity::from_message(&retried.message), Some(pending), "restart may retry only the exact durably retained chunk identity");
     }
 
     #[test]
@@ -20242,12 +17481,7 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("open responder lifecycle journal");
-        assert!(matches!(
-            server
-                .admit_server_request(&requester, &request, Some(&route), &local_peer, now)
-                .expect("admit request before responder restart"),
-            ServerRequestAdmission::Materialize
-        ));
+        sidecar_check!(bool => matches!( server .admit_server_request(&requester, &request, Some(&route), &local_peer, now) .expect("admit request before responder restart"), ServerRequestAdmission::Materialize ));
         server
             .persist_lifecycle_state()
             .expect("persist admitted responder gate");
@@ -20262,13 +17496,7 @@ mod tests {
         }
         assert!(server.outbound.is_empty());
         let key = (requester.clone(), request.request_id);
-        assert!(
-            server.server_request_gates[&key]
-                .attempts
-                .values()
-                .all(|attempt| attempt.cursor == ServerResponseCursor::Complete
-                    && attempt.pending_flush_chunk.is_none())
-        );
+        sidecar_check!(bool => server.server_request_gates[&key] .attempts .values() .all(|attempt| attempt.cursor == ServerResponseCursor::Complete && attempt.pending_flush_chunk.is_none()));
         drop(server);
 
         let mut restarted = MergeSidecarTransport::open_durable(
@@ -20277,39 +17505,22 @@ mod tests {
             MergeSidecarLimits::defaults(),
         )
         .expect("restart responder lifecycle journal");
-        assert!(matches!(
-            restarted.server_request_gates[&key]
-                .attempts
-                .keys()
-                .next(),
-            Some(ServerRequestSource::RecoveredAuthenticated(peer)) if peer == &hub
-        ));
+        sidecar_check!(bool => matches!( restarted.server_request_gates[&key] .attempts .keys() .next(), Some(ServerRequestSource::RecoveredAuthenticated(peer)) if peer == &hub ));
         let mut restarted_actor = NetworkReplyRouteTestFixture::new(hub);
         let rebound = restarted_actor.mint(requester.clone());
-        assert!(matches!(
-            restarted
-                .admit_server_request(&requester, &request, Some(&rebound), &local_peer, now,)
-                .expect("rebind terminal source to the new process-local capability"),
-            ServerRequestAdmission::Existing
-        ));
+        sidecar_check!(bool => matches!( restarted .admit_server_request(&requester, &request, Some(&rebound), &local_peer, now,) .expect("rebind terminal source to the new process-local capability"), ServerRequestAdmission::Existing ));
         let rebound_source = ServerRequestSource::Authenticated(rebound.source_key());
         let rebound_attempt = &restarted.server_request_gates[&key].attempts[&rebound_source];
         assert_eq!(rebound_attempt.cursor, ServerResponseCursor::Complete);
         assert!(rebound_attempt.pending_flush_chunk.is_none());
         assert!(restarted.outbound.is_empty());
-        assert!(
-            restarted.drain_outbound_chunks(1, now).is_empty(),
-            "terminal durable progress must never rematerialize or replay response bytes"
-        );
+        sidecar_check!(bool => restarted.drain_outbound_chunks(1, now).is_empty(), "terminal durable progress must never rematerialize or replay response bytes");
     }
 
     #[test]
     fn corrupt_canonical_bytes_are_rejected() {
         let reference = reference(4, 1);
-        assert!(matches!(
-            decode_certified_merge_sidecar(&reference, &[1, 2, 3, 4]),
-            Err(MergeSidecarError::Decode(_))
-        ));
+        sidecar_check!(bool => matches!( decode_certified_merge_sidecar(&reference, &[1, 2, 3, 4]), Err(MergeSidecarError::Decode(_)) ));
     }
 
     #[test]
@@ -20328,11 +17539,7 @@ mod tests {
         let bytes = entry.canonical_bytes();
         let reference = CertifiedMergeLedgerReference::new(&entry);
 
-        assert!(matches!(
-            decode_certified_merge_sidecar(&reference, &bytes),
-            Err(MergeSidecarError::Decode(ref message))
-                if message.contains("unsupported merge ledger entry version")
-        ));
+        sidecar_check!(bool => matches!( decode_certified_merge_sidecar(&reference, &bytes), Err(MergeSidecarError::Decode(ref message)) if message.contains("unsupported merge ledger entry version") ));
     }
 
     #[test]
@@ -20357,14 +17564,8 @@ mod tests {
             .expect("idempotent authorization");
         let mut unsupported_candidate = candidate.clone();
         unsupported_candidate.version = MergeLedgerCandidate::VERSION + 1;
-        assert_eq!(
-            guard.authorize(context.clone(), first, &unsupported_candidate),
-            Err(MergeSidecarError::LocalSigningEquivocation)
-        );
-        assert_eq!(
-            guard.authorize(context.clone(), second, &candidate),
-            Err(MergeSidecarError::LocalSigningEquivocation)
-        );
+        sidecar_check!(eq => guard.authorize(context.clone(), first, &unsupported_candidate), Err(MergeSidecarError::LocalSigningEquivocation));
+        sidecar_check!(eq => guard.authorize(context.clone(), second, &candidate), Err(MergeSidecarError::LocalSigningEquivocation));
         drop(guard);
         let restarted = MergeSigningGuard::open(temp.path()).expect("restart guard");
         let (recovered_digest, recovered_candidate, recovered_bytes) = restarted
@@ -20374,18 +17575,11 @@ mod tests {
         assert_eq!(recovered_digest, first);
         assert_eq!(recovered_candidate, candidate);
         assert_eq!(recovered_bytes, candidate.canonical_bytes());
-        assert_eq!(
-            restarted.authorize(context.clone(), second, &candidate),
-            Err(MergeSidecarError::LocalSigningEquivocation)
-        );
+        sidecar_check!(eq => restarted.authorize(context.clone(), second, &candidate), Err(MergeSidecarError::LocalSigningEquivocation));
 
         let mut substituted = candidate.clone();
         substituted.global_state_root = Hash::new(b"substituted candidate body");
-        assert_eq!(
-            restarted.authorize(context, first, &substituted),
-            Err(MergeSidecarError::LocalSigningEquivocation),
-            "equal digest cannot substitute different canonical candidate bytes"
-        );
+        sidecar_check!(eq => restarted.authorize(context, first, &substituted), Err(MergeSidecarError::LocalSigningEquivocation), "equal digest cannot substitute different canonical candidate bytes");
     }
 
     #[test]
@@ -20393,11 +17587,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         fs::create_dir(temp.path().join(LEGACY_SIGNING_GUARD_DIRS[0]))
             .expect("create legacy journal");
-        assert!(matches!(
-            MergeSigningGuard::open(temp.path()),
-            Err(MergeSidecarError::SigningGuard(message))
-                if message.contains("authenticated candidate-body recovery")
-        ));
+        sidecar_check!(bool => matches!( MergeSigningGuard::open(temp.path()), Err(MergeSidecarError::SigningGuard(message)) if message.contains("authenticated candidate-body recovery") ));
         assert!(!temp.path().join(SIGNING_GUARD_DIR).exists());
     }
 
@@ -20423,11 +17613,7 @@ mod tests {
         .expect("size sparse oversized artifact");
         drop(file);
         drop(guard);
-        assert!(matches!(
-            MergeSigningGuard::open(temp.path()),
-            Err(MergeSidecarError::SigningGuard(message))
-                if message.contains("aggregate bytes")
-        ));
+        sidecar_check!(bool => matches!( MergeSigningGuard::open(temp.path()), Err(MergeSidecarError::SigningGuard(message)) if message.contains("aggregate bytes") ));
     }
 
     #[test]
@@ -20452,11 +17638,7 @@ mod tests {
         .expect("size sparse oversized temp");
         drop(file);
         drop(guard);
-        assert!(matches!(
-            MergeSigningGuard::open(temp.path()),
-            Err(MergeSidecarError::SigningGuard(message))
-                if message.contains("unsafe signing-guard record temp")
-        ));
+        sidecar_check!(bool => matches!( MergeSigningGuard::open(temp.path()), Err(MergeSidecarError::SigningGuard(message)) if message.contains("unsafe signing-guard record temp") ));
     }
 
     include!("merge_sidecar_signing_guard_tests.rs");

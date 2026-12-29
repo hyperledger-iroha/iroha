@@ -109,26 +109,22 @@ fn refresh_manifest_archive_fields(manifest: &mut ManifestV1, car_bytes: &[u8]) 
         .copy_from_slice(blake3::hash(car_bytes).as_bytes());
 }
 
-#[test]
-fn streaming_verifier_consumes_valid_car() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let manifest = build_manifest(&payload, &plan, &stats);
-
-    let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
-
-    // Feed in chunks
+fn feed_archive(verifier: &mut StreamingCarVerifier, car_bytes: &[u8]) {
     let chunk_size = 1024;
     for chunk in car_bytes.chunks(chunk_size) {
         let consumed = verifier.update(chunk).expect("update");
         assert_eq!(consumed, chunk.len());
     }
+}
+
+#[test]
+fn streaming_verifier_consumes_valid_car() {
+    let (car_bytes, manifest) = build_valid_car();
+
+    let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
+
+    // Feed in chunks.
+    feed_archive(&mut verifier, &car_bytes);
 
     verifier.finalize().expect("finalize");
 }
@@ -170,15 +166,7 @@ fn streaming_verifier_leaves_bytes_after_exact_archive_unconsumed() {
 
 #[test]
 fn streaming_verifier_detects_corruption() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let manifest = build_manifest(&payload, &plan, &stats);
+    let (mut car_bytes, manifest) = build_valid_car();
 
     let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
 
@@ -201,15 +189,7 @@ fn streaming_verifier_detects_corruption() {
 
 #[test]
 fn streaming_verifier_rejects_root_mismatch() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let mut manifest = build_manifest(&payload, &plan, &stats);
+    let (car_bytes, mut manifest) = build_valid_car();
     manifest.root_cid = vec![0u8; manifest.root_cid.len()];
 
     let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
@@ -219,24 +199,12 @@ fn streaming_verifier_rejects_root_mismatch() {
 
 #[test]
 fn streaming_verifier_rejects_car_size_mismatch() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let mut manifest = build_manifest(&payload, &plan, &stats);
+    let (car_bytes, mut manifest) = build_valid_car();
     manifest.car_size += 1;
 
     let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
 
-    let chunk_size = 1024;
-    for chunk in car_bytes.chunks(chunk_size) {
-        let consumed = verifier.update(chunk).expect("update");
-        assert_eq!(consumed, chunk.len());
-    }
+    feed_archive(&mut verifier, &car_bytes);
 
     let result = verifier.finalize();
     assert!(matches!(
@@ -247,24 +215,12 @@ fn streaming_verifier_rejects_car_size_mismatch() {
 
 #[test]
 fn streaming_verifier_rejects_content_length_mismatch() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let mut manifest = build_manifest(&payload, &plan, &stats);
+    let (car_bytes, mut manifest) = build_valid_car();
     manifest.content_length = manifest.content_length.saturating_add(1);
 
     let mut verifier = StreamingCarVerifier::new(manifest, StreamingVerifierConfig::default());
 
-    let chunk_size = 1024;
-    for chunk in car_bytes.chunks(chunk_size) {
-        let consumed = verifier.update(chunk).expect("update");
-        assert_eq!(consumed, chunk.len());
-    }
+    feed_archive(&mut verifier, &car_bytes);
 
     let result = verifier.finalize();
     assert!(matches!(
@@ -275,15 +231,7 @@ fn streaming_verifier_rejects_content_length_mismatch() {
 
 #[test]
 fn streaming_verifier_enforces_chunk_size_limit() {
-    let payload = sample_payload();
-    let plan =
-        CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-    let mut car_bytes = Vec::new();
-    let stats = sorafs_car::CarWriter::new(&plan, &payload)
-        .expect("writer")
-        .write_to(&mut car_bytes)
-        .expect("write car");
-    let manifest = build_manifest(&payload, &plan, &stats);
+    let (car_bytes, manifest) = build_valid_car();
 
     let config = StreamingVerifierConfig { max_chunk_size: 1 };
     let mut verifier = StreamingCarVerifier::new(manifest, config);

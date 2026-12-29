@@ -164,44 +164,23 @@ mod handle_update_tests {
     #[test]
     fn network_actor_byte_budget_preserves_additive_safety_reserve() {
         assert!(NetworkActorByteBudget::new(usize::MAX, 0).is_some());
-        assert!(
-            NetworkActorByteBudget::new(usize::MAX, 1).is_none(),
-            "aggregate capacity overflow must fail closed"
-        );
+        assertion_rows! { assert!( NetworkActorByteBudget::new(usize::MAX, 1).is_none(), "aggregate capacity overflow must fail closed" ); }
 
         let budget = NetworkActorByteBudget::new(10, 4).expect("small exact budget");
         let ordinary = budget
             .try_reserve(10, false)
             .expect("ordinary traffic owns its complete configured subcap");
-        assert_eq!(
-            budget.retained(),
-            NetworkActorRetainedBytes {
-                total: 10,
-                ordinary: 10,
-            }
-        );
+        assertion_rows! { assert_eq!( budget.retained(), NetworkActorRetainedBytes { total: 10, ordinary: 10, } ); }
         assert!(budget.try_reserve(1, false).is_none());
 
         let safety = budget
             .try_reserve(4, true)
             .expect("ordinary saturation must leave the safety reserve available");
-        assert_eq!(
-            budget.retained(),
-            NetworkActorRetainedBytes {
-                total: 14,
-                ordinary: 10,
-            }
-        );
+        assertion_rows! { assert_eq!( budget.retained(), NetworkActorRetainedBytes { total: 14, ordinary: 10, } ); }
         assert!(budget.try_reserve(1, true).is_none());
 
         drop(ordinary);
-        assert_eq!(
-            budget.retained(),
-            NetworkActorRetainedBytes {
-                total: 4,
-                ordinary: 0,
-            }
-        );
+        assertion_rows! { assert_eq!( budget.retained(), NetworkActorRetainedBytes { total: 4, ordinary: 0, } ); }
         let replacement = budget
             .try_reserve(10, false)
             .expect("released ordinary ownership must be reusable while safety is retained");
@@ -211,10 +190,7 @@ mod handle_update_tests {
 
     #[test]
     fn progress_budget_bounds_unregistered_waiters_without_fresh_barging() {
-        assert!(
-            NetworkActorProgressBudget::new(usize::MAX, 2, 2).is_none(),
-            "per-source reserve multiplication must fail closed"
-        );
+        assertion_rows! { assert!( NetworkActorProgressBudget::new(usize::MAX, 2, 2).is_none(), "per-source reserve multiplication must fail closed" ); }
         let classed = NetworkActorProgressBudget::new_classed(
             ActorProgressByteLimits {
                 safety: 1,
@@ -341,10 +317,7 @@ mod handle_update_tests {
     #[test]
     fn configured_producer_geometry_gives_six_same_source_waiters_decreasing_ranks() {
         let waiters_per_source = RELIABLE_PROGRESS_WAITERS_PER_SOURCE;
-        assert!(
-            waiters_per_source >= 6,
-            "the complete production geometry must cover the adversarial waiter set"
-        );
+        assertion_rows! { assert!( waiters_per_source >= 6, "the complete production geometry must cover the adversarial waiter set" ); }
         let target_sources = 2_usize;
         let max_waiters = target_sources
             .checked_mul(ActorProgressClass::COUNT)
@@ -409,11 +382,7 @@ mod handle_update_tests {
         drop(occupied_a);
         while !waiters.is_empty() {
             for (index, (_, ticket)) in waiters.iter().enumerate() {
-                assert_eq!(
-                    ticket.rank(),
-                    Some(index + 1),
-                    "each service step must strictly decrease every surviving rank"
-                );
+                assertion_rows! { assert_eq!( ticket.rank(), Some(index + 1), "each service step must strictly decrease every surviving rank" ); }
             }
             let (request_shape, ticket) = waiters.remove(0);
             let ProgressLeaseAttempt::Ready {
@@ -490,36 +459,9 @@ mod handle_update_tests {
         };
         admitted.commit();
 
-        assert!(matches!(
-            budget.try_reserve_for_source(
-                1,
-                shape(first_digest, 7),
-                source.clone(),
-                Some(&generation_seven_authority),
-                None,
-            ),
-            ProgressLeaseAttempt::SameRequestAlreadyOwned
-        ));
-        assert!(matches!(
-            budget.try_reserve_for_source(
-                1,
-                shape(Hash::new(b"second-broadcast-request"), 7),
-                source.clone(),
-                Some(&generation_seven_authority),
-                None,
-            ),
-            ProgressLeaseAttempt::Waiting { rank: 1, .. }
-        ));
-        assert!(matches!(
-            budget.try_reserve_for_source(
-                1,
-                shape(first_digest, 8),
-                source,
-                Some(&generation_eight_authority),
-                None,
-            ),
-            ProgressLeaseAttempt::Waiting { rank: 1, .. }
-        ));
+        assertion_rows! { assert!(matches!( budget.try_reserve_for_source( 1, shape(first_digest, 7), source.clone(), Some(&generation_seven_authority), None, ), ProgressLeaseAttempt::SameRequestAlreadyOwned )); }
+        assertion_rows! { assert!(matches!( budget.try_reserve_for_source( 1, shape(Hash::new(b"second-broadcast-request"), 7), source.clone(), Some(&generation_seven_authority), None, ), ProgressLeaseAttempt::Waiting { rank: 1, .. } )); }
+        assertion_rows! { assert!(matches!( budget.try_reserve_for_source( 1, shape(first_digest, 8), source, Some(&generation_eight_authority), None, ), ProgressLeaseAttempt::Waiting { rank: 1, .. } )); }
         drop(first);
         assert_eq!(budget.retained(), 0);
     }
@@ -592,11 +534,7 @@ mod handle_update_tests {
         };
         assert_eq!(old_ticket.id, new_ticket.id, "empty waiter set resets ids");
         drop(old_ticket);
-        assert_eq!(
-            new_ticket.rank(),
-            Some(1),
-            "delayed old-ticket drop must match its complete old shape"
-        );
+        assertion_rows! { assert_eq!( new_ticket.rank(), Some(1), "delayed old-ticket drop must match its complete old shape" ); }
         drop(direct_lease);
         let ProgressLeaseAttempt::Ready {
             lease: new_lease,
@@ -671,10 +609,7 @@ mod handle_update_tests {
             cancelled_membership.cancel();
             drop(state_guard);
             let swept = budget.cancel_membership(&cancelled_membership, true);
-            assert!(matches!(
-                worker.join().expect("reservation race thread"),
-                ProgressLeaseAttempt::CancelledMembership
-            ));
+            assertion_rows! { assert!(matches!( worker.join().expect("reservation race thread"), ProgressLeaseAttempt::CancelledMembership )); }
             assert_eq!(swept, 0, "cancelled reservation never creates a waiter");
         });
         let state = budget
@@ -802,13 +737,7 @@ mod handle_update_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .next_ticket = u64::MAX;
 
-        assert!(matches!(
-            budget.try_reserve(1, shape, None),
-            ProgressLeaseAttempt::Waiting {
-                ticket: None,
-                rank: 2
-            }
-        ));
+        assertion_rows! { assert!(matches!( budget.try_reserve(1, shape, None), ProgressLeaseAttempt::Waiting { ticket: None, rank: 2 } )); }
         drop(waiting_ticket);
         let ProgressLeaseAttempt::Waiting {
             ticket: Some(reset_ticket),
@@ -861,34 +790,20 @@ mod handle_update_tests {
             data: Dummy,
             priority: Priority::High,
         });
-        assert_eq!(
-            handle.network_actor_byte_budget.retained().total,
-            stream_wire_bytes,
-            "actor ownership must use the downstream encrypted stream charge"
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained().total, stream_wire_bytes, "actor ownership must use the downstream encrypted stream charge" ); }
         let admitted = high_rx
             .try_recv()
             .expect("exact topic cap and byte budget must admit the message");
         drop(admitted);
-        assert_eq!(
-            handle.network_actor_byte_budget.retained(),
-            NetworkActorRetainedBytes::default()
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained(), NetworkActorRetainedBytes::default() ); }
 
         handle.topic_frame_caps.other = plaintext_frame_bytes - 1;
         handle.broadcast(Broadcast {
             data: Dummy,
             priority: Priority::High,
         });
-        assert!(matches!(
-            high_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert_eq!(
-            handle.network_actor_byte_budget.retained(),
-            NetworkActorRetainedBytes::default(),
-            "rejected over-cap traffic must not retain actor ownership"
-        );
+        assertion_rows! { assert!(matches!( high_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained(), NetworkActorRetainedBytes::default(), "rejected over-cap traffic must not retain actor ownership" ); }
     }
 
     struct ControlUpdateReceivers {
@@ -1178,34 +1093,21 @@ mod handle_update_tests {
         }
 
         assert_eq!(receive_control_update(&mut rx).await, Some(65));
-        assert!(
-            !rx.has_changed()
-                .expect("control update sender should remain open")
-        );
+        assertion_rows! { assert!( !rx.has_changed() .expect("control update sender should remain open") ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn control_update_receive_is_cancellation_safe_and_reusable() {
         let (tx, mut rx) = control_update_channel();
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), receive_control_update(&mut rx),)
-                .await
-                .is_err(),
-            "an untouched control slot must remain pending"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), receive_control_update(&mut rx),) .await .is_err(), "an untouched control slot must remain pending" ); }
 
         send_control_update(&tx, "test", 1);
         assert_eq!(receive_control_update(&mut rx).await, Some(1));
         send_control_update(&tx, "test", 2);
         assert_eq!(receive_control_update(&mut rx).await, Some(2));
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), receive_control_update(&mut rx),)
-                .await
-                .is_err(),
-            "an applied snapshot must not be delivered twice"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(10), receive_control_update(&mut rx),) .await .is_err(), "an applied snapshot must not be delivered twice" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1327,18 +1229,9 @@ mod handle_update_tests {
 
         send_task.await.expect("sender task must not panic");
         let (first, mut rx) = receive_task.await.expect("receiver task must not panic");
-        assert!(
-            send_completed,
-            "publishing a newer snapshot blocked on a full payload clone"
-        );
+        assertion_rows! { assert!( send_completed, "publishing a newer snapshot blocked on a full payload clone" ); }
         assert_eq!(first.marker, 1);
-        assert_eq!(
-            receive_control_update(&mut rx)
-                .await
-                .expect("second update")
-                .marker,
-            2
-        );
+        assertion_rows! { assert_eq!( receive_control_update(&mut rx) .await .expect("second update") .marker, 2 ); }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1364,10 +1257,7 @@ mod handle_update_tests {
                 .expect("a concurrent write must reach the retained slot")
                 .expect("control update sender remains open");
         assert!(writer < 8);
-        assert_eq!(
-            sequence, 255,
-            "the globally last completed writer must have published its final sequence"
-        );
+        assertion_rows! { assert_eq!( sequence, 255, "the globally last completed writer must have published its final sequence" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1391,11 +1281,7 @@ mod handle_update_tests {
             .await
             .expect("newest topology update should remain pending");
         assert_eq!(actual, expected);
-        assert!(
-            !update_topology_rx
-                .has_changed()
-                .expect("topology sender should remain open")
-        );
+        assertion_rows! { assert!( !update_topology_rx .has_changed() .expect("topology sender should remain open") ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1422,13 +1308,7 @@ mod handle_update_tests {
         };
         assert_eq!(actual_topology, topology);
         assert_eq!(actual_roster, validator_dial_roster);
-        assert!(
-            !receivers
-                .topology
-                .has_changed()
-                .expect("ordinary topology channel remains open"),
-            "membership must not race ownership through an independent topology snapshot"
-        );
+        assertion_rows! { assert!( !receivers .topology .has_changed() .expect("ordinary topology channel remains open"), "membership must not race ownership through an independent topology snapshot" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1500,32 +1380,12 @@ mod handle_update_tests {
 
         assert!(receivers.topology.has_changed().expect("topology open"));
         assert!(receivers.peers.has_changed().expect("peers open"));
-        assert!(
-            receivers
-                .validator_dial_roster
-                .has_changed()
-                .expect("validator dial roster open")
-        );
-        assert!(
-            receivers
-                .peer_capabilities
-                .has_changed()
-                .expect("peer capabilities open")
-        );
-        assert!(
-            receivers
-                .trusted_peers
-                .has_changed()
-                .expect("trusted peers open")
-        );
+        assertion_rows! { assert!( receivers .validator_dial_roster .has_changed() .expect("validator dial roster open") ); }
+        assertion_rows! { assert!( receivers .peer_capabilities .has_changed() .expect("peer capabilities open") ); }
+        assertion_rows! { assert!( receivers .trusted_peers .has_changed() .expect("trusted peers open") ); }
         assert!(receivers.acl.has_changed().expect("ACL open"));
         assert!(receivers.handshake.has_changed().expect("handshake open"));
-        assert!(
-            receivers
-                .consensus_caps
-                .has_changed()
-                .expect("consensus caps open")
-        );
+        assertion_rows! { assert!( receivers .consensus_caps .has_changed() .expect("consensus caps open") ); }
 
         let message::UpdateTopology(topology) = receive_control_update(&mut receivers.topology)
             .await
@@ -1551,15 +1411,7 @@ mod handle_update_tests {
             receive_control_update(&mut receivers.peer_capabilities)
                 .await
                 .expect("peer-capability update");
-        assert_eq!(
-            capabilities,
-            vec![(
-                newest_peer.clone(),
-                message::PeerTransportCapabilities {
-                    scion_supported: true,
-                },
-            )]
-        );
+        assertion_rows! { assert_eq!( capabilities, vec![( newest_peer.clone(), message::PeerTransportCapabilities { scion_supported: true, }, )] ); }
 
         let message::UpdateTrustedPeers(trusted) =
             receive_control_update(&mut receivers.trusted_peers)
@@ -1652,11 +1504,7 @@ mod handle_update_tests {
         .expect("consensus update sender remains open");
         let reconnects_per_writer = u64::from(UPDATES_PER_WRITER.div_ceil(RECONNECT_EVERY));
         let expected_generation = u64::from(WRITERS) * reconnects_per_writer;
-        assert_eq!(
-            snapshot.reconnect_generation,
-            ReconnectGeneration(expected_generation),
-            "caps-only publications must not erase concurrent reconnect requests"
-        );
+        assertion_rows! { assert_eq!( snapshot.reconnect_generation, ReconnectGeneration(expected_generation), "caps-only publications must not erase concurrent reconnect requests" ); }
 
         let mut applied_generation = ReconnectGeneration::default();
         assert!(snapshot.take_reconnect_request(&mut applied_generation));
@@ -1676,36 +1524,15 @@ mod handle_update_tests {
     #[test]
     fn high_actor_drain_limit_scales_with_queue_pressure() {
         assert_eq!(high_actor_drain_limit(1), NETWORK_HIGH_ACTOR_DRAIN_BASE);
-        assert_eq!(
-            high_actor_drain_limit(65),
-            NETWORK_HIGH_ACTOR_DRAIN_PRESSURED
-        );
-        assert_eq!(
-            high_actor_drain_limit(257),
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED
-        );
+        assertion_rows! { assert_eq!( high_actor_drain_limit(65), NETWORK_HIGH_ACTOR_DRAIN_PRESSURED ); }
+        assertion_rows! { assert_eq!( high_actor_drain_limit(257), NETWORK_HIGH_ACTOR_DRAIN_SATURATED ); }
     }
 
     #[test]
     fn saturated_high_actor_drain_yields_to_service_and_shutdown() {
-        assert!(!should_stop_high_actor_drain(
-            1,
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
-            false,
-            false,
-        ));
-        assert!(should_stop_high_actor_drain(
-            1,
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
-            true,
-            false,
-        ));
-        assert!(should_stop_high_actor_drain(
-            1,
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
-            false,
-            true,
-        ));
+        assertion_rows! { assert!(!should_stop_high_actor_drain( 1, NETWORK_HIGH_ACTOR_DRAIN_SATURATED, false, false, )); }
+        assertion_rows! { assert!(should_stop_high_actor_drain( 1, NETWORK_HIGH_ACTOR_DRAIN_SATURATED, true, false, )); }
+        assertion_rows! { assert!(should_stop_high_actor_drain( 1, NETWORK_HIGH_ACTOR_DRAIN_SATURATED, false, true, )); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1760,37 +1587,12 @@ mod handle_update_tests {
         handle.post(post());
         handle.post(post());
 
-        assert_eq!(
-            handle
-                .network_message_high_deferred_permits
-                .available_permits(),
-            0,
-            "only one overflow waiter may retain a message for a capacity-one actor queue"
-        );
-        assert!(matches!(
-            high_rx.recv().await.map(AdmittedNetworkMessage::into_inner),
-            Some(NetworkMessage::Post(_))
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), high_rx.recv())
-                .await
-                .map(|message| message.map(AdmittedNetworkMessage::into_inner)),
-            Ok(Some(NetworkMessage::Post(_)))
-        ));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), high_rx.recv())
-                .await
-                .is_err(),
-            "messages beyond the bounded actor queue and overflow allowance must be dropped"
-        );
+        assertion_rows! { assert_eq!( handle .network_message_high_deferred_permits .available_permits(), 0, "only one overflow waiter may retain a message for a capacity-one actor queue" ); }
+        assertion_rows! { assert!(matches!( high_rx.recv().await.map(AdmittedNetworkMessage::into_inner), Some(NetworkMessage::Post(_)) )); }
+        assertion_rows! { assert!(matches!( tokio::time::timeout(Duration::from_secs(1), high_rx.recv()) .await .map(|message| message.map(AdmittedNetworkMessage::into_inner)), Ok(Some(NetworkMessage::Post(_))) )); }
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(50), high_rx.recv()) .await .is_err(), "messages beyond the bounded actor queue and overflow allowance must be dropped" ); }
         tokio::task::yield_now().await;
-        assert_eq!(
-            handle
-                .network_message_high_deferred_permits
-                .available_permits(),
-            1,
-            "the overflow permit must be released after delivery"
-        );
+        assertion_rows! { assert_eq!( handle .network_message_high_deferred_permits .available_permits(), 1, "the overflow permit must be released after delivery" ); }
     }
 
     #[test]
@@ -1811,14 +1613,7 @@ mod handle_update_tests {
             .expect("large actor payload must have a representable wire length");
 
         assert_eq!(ACTOR_SIZE_CLONES.load(Ordering::Relaxed), clones_before);
-        assert_eq!(
-            measured,
-            data_frame_wire_len_from_payload_len::<CloneCountingPayload>(
-                &origin,
-                Some(&target),
-                payload_len,
-            )
-        );
+        assertion_rows! { assert_eq!( measured, data_frame_wire_len_from_payload_len::<CloneCountingPayload>( &origin, Some(&target), payload_len, ) ); }
     }
 
     #[test]
@@ -1834,10 +1629,7 @@ mod handle_update_tests {
         let measured = outbound_actor_message_wire_bytes(&message, &origin, DEFAULT_RELAY_TTL)
             .expect("a bad optimization hint must not break fallible wire counting");
 
-        assert_eq!(
-            measured,
-            data_frame_wire_len_from_payload_len::<BadLengthHintPayload>(&origin, Some(&target), 4,)
-        );
+        assertion_rows! { assert_eq!( measured, data_frame_wire_len_from_payload_len::<BadLengthHintPayload>(&origin, Some(&target), 4,) ); }
     }
 
     #[test]
@@ -1882,11 +1674,7 @@ mod handle_update_tests {
         handle.post(post());
         handle.post(post());
         handle.post(post());
-        assert_eq!(
-            handle.network_actor_byte_budget.retained().total,
-            two_message_bytes,
-            "one queued item and one waiter must retain exactly two charges; the third must fail admission"
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained().total, two_message_bytes, "one queued item and one waiter must retain exactly two charges; the third must fail admission" ); }
 
         let first = high_rx.recv().await.expect("first item must be queued");
         drop(first);
@@ -1894,16 +1682,9 @@ mod handle_update_tests {
             .await
             .expect("deferred waiter must make progress after queue capacity opens")
             .expect("deferred item must enter the actor channel");
-        assert_eq!(
-            handle.network_actor_byte_budget.retained().total,
-            stream_wire_bytes,
-            "handoff must release only the consumed first item"
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained().total, stream_wire_bytes, "handoff must release only the consumed first item" ); }
         drop(second);
-        assert_eq!(
-            handle.network_actor_byte_budget.retained(),
-            NetworkActorRetainedBytes::default()
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_byte_budget.retained(), NetworkActorRetainedBytes::default() ); }
 
         let (
             mut closed_handle,
@@ -1926,11 +1707,7 @@ mod handle_update_tests {
                 .expect("single-message closed-channel budget");
         drop(closed_high_rx);
         closed_handle.post(post());
-        assert_eq!(
-            closed_handle.network_actor_byte_budget.retained(),
-            NetworkActorRetainedBytes::default(),
-            "a closed actor channel must release the reservation exactly once"
-        );
+        assertion_rows! { assert_eq!( closed_handle.network_actor_byte_budget.retained(), NetworkActorRetainedBytes::default(), "a closed actor channel must release the reservation exactly once" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2000,36 +1777,10 @@ mod handle_update_tests {
             )
             .expect("safety progress must enter its source-isolated lane");
 
-        assert!(matches!(
-            high_rx.try_recv().map(AdmittedNetworkMessage::into_inner),
-            Ok(NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Control,
-                priority: Priority::High,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            safety_rx.try_recv().map(AdmittedNetworkMessage::into_inner),
-            Ok(NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Safety,
-                priority: Priority::High,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            progress_rx
-                .try_recv()
-                .map(AdmittedNetworkMessage::into_inner),
-            Ok(NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Lane,
-                priority: Priority::High,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            low_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( high_rx.try_recv().map(AdmittedNetworkMessage::into_inner), Ok(NetworkMessage::Post(Post { data: RoutedActorDummy::Control, priority: Priority::High, .. })) )); }
+        assertion_rows! { assert!(matches!( safety_rx.try_recv().map(AdmittedNetworkMessage::into_inner), Ok(NetworkMessage::Post(Post { data: RoutedActorDummy::Safety, priority: Priority::High, .. })) )); }
+        assertion_rows! { assert!(matches!( progress_rx .try_recv() .map(AdmittedNetworkMessage::into_inner), Ok(NetworkMessage::Post(Post { data: RoutedActorDummy::Lane, priority: Priority::High, .. })) )); }
+        assertion_rows! { assert!(matches!( low_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
     }
 
     #[test]
@@ -2050,25 +1801,10 @@ mod handle_update_tests {
                     None,
                 )
                 .expect("reliable progress must enter its additive actor corridor");
-            assert!(matches!(
-                progress_rx
-                    .try_recv()
-                    .map(AdmittedNetworkMessage::into_inner),
-                Ok(NetworkMessage::Post(Post {
-                    data: admitted,
-                    priority: Priority::High,
-                    ..
-                })) if admitted == data
-            ));
+            assertion_rows! { assert!(matches!( progress_rx .try_recv() .map(AdmittedNetworkMessage::into_inner), Ok(NetworkMessage::Post(Post { data: admitted, priority: Priority::High, .. })) if admitted == data )); }
         }
-        assert!(matches!(
-            high_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            low_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( high_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
+        assertion_rows! { assert!(matches!( low_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
     }
 
     #[test]
@@ -2120,10 +1856,7 @@ mod handle_update_tests {
         handle
             .post_recoverable(post(), None)
             .expect("the exact maximum must enter the empty progress corridor");
-        assert_eq!(
-            handle.network_actor_progress_budget.retained(),
-            stream_wire_bytes
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_progress_budget.retained(), stream_wire_bytes ); }
 
         let (second, first_ticket) = match handle.post_recoverable(post(), None) {
             Err(NetworkActorAdmissionError::Backpressured {
@@ -2150,44 +1883,20 @@ mod handle_update_tests {
         let first = progress_rx
             .try_recv()
             .expect("first progress post must be queued");
-        assert!(matches!(
-            &first.message,
-            Some(NetworkMessage::Post(Post {
-                priority: Priority::High,
-                ..
-            }))
-        ));
+        assertion_rows! { assert!(matches!( &first.message, Some(NetworkMessage::Post(Post { priority: Priority::High, .. })) )); }
         drop(first);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
 
-        assert!(matches!(
-            handle.post_recoverable(post(), None),
-            Err(NetworkActorAdmissionError::Backpressured {
-                ticket: Some(_),
-                rank: 3,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_recoverable(post(), None), Err(NetworkActorAdmissionError::Backpressured { ticket: Some(_), rank: 3, .. }) )); }
         handle
             .post_recoverable(second, Some(first_ticket))
             .expect("the oldest ticket must acquire the released corridor");
-        assert_eq!(
-            second_ticket.rank(),
-            Some(1),
-            "committing the oldest ticket must decrease the next caller's rank"
-        );
+        assertion_rows! { assert_eq!( second_ticket.rank(), Some(1), "committing the oldest ticket must decrease the next caller's rank" ); }
         let admitted = progress_rx
             .try_recv()
             .expect("the oldest retry must enter the progress channel")
             .into_inner();
-        assert!(matches!(
-            admitted,
-            NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Lane,
-                priority: Priority::High,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( admitted, NetworkMessage::Post(Post { data: RoutedActorDummy::Lane, priority: Priority::High, .. }) )); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
         handle
             .post_recoverable(third, Some(second_ticket))
@@ -2196,14 +1905,7 @@ mod handle_update_tests {
             .try_recv()
             .expect("the second retry must enter the progress channel")
             .into_inner();
-        assert!(matches!(
-            admitted,
-            NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Lane,
-                priority: Priority::High,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( admitted, NetworkMessage::Post(Post { data: RoutedActorDummy::Lane, priority: Priority::High, .. }) )); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -2242,16 +1944,7 @@ mod handle_update_tests {
             other => panic!("expected an identity-bound rank-one ticket, got {other:?}"),
         };
         let different = post(RoutedActorDummy::LaneAlternate);
-        assert_eq!(
-            outbound_actor_message_wire_bytes(
-                &NetworkMessage::Post(different.clone()),
-                &handle.self_id,
-                handle.relay_ttl,
-            )
-            .expect("count alternate request"),
-            plaintext_frame_bytes,
-            "the adversarial replacement must have the same actor shape"
-        );
+        assertion_rows! { assert_eq!( outbound_actor_message_wire_bytes( &NetworkMessage::Post(different.clone()), &handle.self_id, handle.relay_ttl, ) .expect("count alternate request"), plaintext_frame_bytes, "the adversarial replacement must have the same actor shape" ); }
         match handle.post_recoverable(different, Some(ticket)) {
             Err(NetworkActorAdmissionError::Rejected { message, reason }) => {
                 assert_eq!(reason, NetworkActorAdmissionRejection::InvalidTicket);
@@ -2289,16 +1982,7 @@ mod handle_update_tests {
             handle.relay_ttl,
         )
         .expect("count first direct progress request");
-        assert_eq!(
-            outbound_actor_message_wire_bytes(
-                &NetworkMessage::Post(second.clone()),
-                &handle.self_id,
-                handle.relay_ttl,
-            )
-            .expect("count second direct progress request"),
-            first_wire,
-            "the collision fixture must differ only in its same-size payload identity"
-        );
+        assertion_rows! { assert_eq!( outbound_actor_message_wire_bytes( &NetworkMessage::Post(second.clone()), &handle.self_id, handle.relay_ttl, ) .expect("count second direct progress request"), first_wire, "the collision fixture must differ only in its same-size payload identity" ); }
         let stream_wire_bytes = crate::frame_queue_charge(first_wire)
             .expect("small direct progress fixture must have a stream charge");
         handle.topic_frame_caps.consensus = first_wire;
@@ -2334,14 +2018,7 @@ mod handle_update_tests {
             .try_recv()
             .expect("distinct direct request reaches the actor")
             .into_inner();
-        assert!(matches!(
-            admitted,
-            NetworkMessage::Post(Post {
-                data: RoutedActorDummy::LaneAlternate,
-                priority: Priority::High,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( admitted, NetworkMessage::Post(Post { data: RoutedActorDummy::LaneAlternate, priority: Priority::High, .. }) )); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -2379,23 +2056,14 @@ mod handle_update_tests {
         handle
             .post_recoverable(post(responsive_peer.clone()), None)
             .expect("a different target must bypass the occupied source reserve");
-        assert_eq!(
-            handle.network_actor_progress_budget.retained(),
-            stream_wire_bytes * 2
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_progress_budget.retained(), stream_wire_bytes * 2 ); }
 
         let second = progress_rx
             .try_recv()
             .expect("responsive target is independently admitted");
-        assert!(matches!(
-            &second.message,
-            Some(NetworkMessage::Post(Post { peer_id, .. })) if peer_id == &responsive_peer
-        ));
+        assertion_rows! { assert!(matches!( &second.message, Some(NetworkMessage::Post(Post { peer_id, .. })) if peer_id == &responsive_peer )); }
         drop(first);
-        assert_eq!(
-            handle.network_actor_progress_budget.retained(),
-            stream_wire_bytes
-        );
+        assertion_rows! { assert_eq!( handle.network_actor_progress_budget.retained(), stream_wire_bytes ); }
         drop(second);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
@@ -2425,32 +2093,14 @@ mod handle_update_tests {
         let closed = handle
             .post_recoverable(post(), None)
             .expect_err("a closed progress channel must return source ownership");
-        assert!(matches!(
-            closed,
-            NetworkActorAdmissionError::Closed {
-                message: Post {
-                    data: RoutedActorDummy::Lane,
-                    priority: Priority::Low,
-                    ..
-                }
-            }
-        ));
+        assertion_rows! { assert!(matches!( closed, NetworkActorAdmissionError::Closed { message: Post { data: RoutedActorDummy::Lane, priority: Priority::Low, .. } } )); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
 
         handle.topic_frame_caps.consensus = plaintext_frame_bytes - 1;
         let rejected = handle
             .post_recoverable(post(), None)
             .expect_err("one byte over the topic cap must be permanently rejected");
-        assert!(matches!(
-            rejected,
-            NetworkActorAdmissionError::Rejected {
-                message: Post {
-                    priority: Priority::Low,
-                    ..
-                },
-                reason: NetworkActorAdmissionRejection::FrameTooLarge,
-            }
-        ));
+        assertion_rows! { assert!(matches!( rejected, NetworkActorAdmissionError::Rejected { message: Post { priority: Priority::Low, .. }, reason: NetworkActorAdmissionRejection::FrameTooLarge, } )); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -2468,63 +2118,19 @@ mod handle_update_tests {
 
         handle.post(post(RoutedActorDummy::Control));
         handle.post(post(RoutedActorDummy::Control));
-        assert_eq!(
-            handle
-                .network_message_high_deferred_permits
-                .available_permits(),
-            0
-        );
-        assert_eq!(
-            handle
-                .network_message_safety_deferred_permits
-                .available_permits(),
-            1,
-            "ordinary control overflow must not reserve safety overflow capacity"
-        );
+        assertion_rows! { assert_eq!( handle .network_message_high_deferred_permits .available_permits(), 0 ); }
+        assertion_rows! { assert_eq!( handle .network_message_safety_deferred_permits .available_permits(), 1, "ordinary control overflow must not reserve safety overflow capacity" ); }
 
         handle
             .post_recoverable(post(RoutedActorDummy::Safety), None)
             .expect("the safety source owns its independent progress slot");
-        assert!(matches!(
-            handle.post_recoverable(post(RoutedActorDummy::Safety), None),
-            Err(NetworkActorAdmissionError::Backpressured {
-                ticket: Some(_),
-                rank: 1,
-                ..
-            })
-        ));
-        assert_eq!(
-            handle
-                .network_message_safety_deferred_permits
-                .available_permits(),
-            1,
-            "a second item from one safety source must remain with its caller"
-        );
+        assertion_rows! { assert!(matches!( handle.post_recoverable(post(RoutedActorDummy::Safety), None), Err(NetworkActorAdmissionError::Backpressured { ticket: Some(_), rank: 1, .. }) )); }
+        assertion_rows! { assert_eq!( handle .network_message_safety_deferred_permits .available_permits(), 1, "a second item from one safety source must remain with its caller" ); }
 
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            high_rx.recv().await.map(AdmittedNetworkMessage::into_inner),
-            Some(NetworkMessage::Post(_))
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), high_rx.recv())
-                .await
-                .map(|message| message.map(AdmittedNetworkMessage::into_inner)),
-            Ok(Some(NetworkMessage::Post(_)))
-        ));
-        assert!(matches!(
-            safety_rx
-                .recv()
-                .await
-                .map(AdmittedNetworkMessage::into_inner),
-            Some(NetworkMessage::Post(Post {
-                data: RoutedActorDummy::Safety,
-                ..
-            }))
-        ));
+        assertion_rows! { assert!(matches!( progress_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
+        assertion_rows! { assert!(matches!( high_rx.recv().await.map(AdmittedNetworkMessage::into_inner), Some(NetworkMessage::Post(_)) )); }
+        assertion_rows! { assert!(matches!( tokio::time::timeout(Duration::from_secs(1), high_rx.recv()) .await .map(|message| message.map(AdmittedNetworkMessage::into_inner)), Ok(Some(NetworkMessage::Post(_))) )); }
+        assertion_rows! { assert!(matches!( safety_rx .recv() .await .map(AdmittedNetworkMessage::into_inner), Some(NetworkMessage::Post(Post { data: RoutedActorDummy::Safety, .. })) )); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2550,12 +2156,7 @@ mod handle_update_tests {
             .expect("first low-priority post should be queued")
             .into_inner();
         assert!(matches!(first, NetworkMessage::Post(_)));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), low_rx.recv())
-                .await
-                .is_err(),
-            "low-priority overflow should remain lossy"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_millis(50), low_rx.recv()) .await .is_err(), "low-priority overflow should remain lossy" ); }
     }
 
     #[test]

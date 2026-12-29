@@ -1294,6 +1294,12 @@ mod field_norito {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! fastpq_proof_exact_check {
+        (bool => $($args:tt)+) => { assert!($($args)+) };
+        (eq => $($args:tt)+) => { assert_eq!($($args)+) };
+        (ne => $($args:tt)+) => { assert_ne!($($args)+) };
+    }
+
     use super::*;
     use crate::{OperationKind, PublicInputs, StateTransition};
 
@@ -1569,10 +1575,7 @@ mod tests {
         let ordering = ordering::ordering_hash(&batch).expect("ordering");
         let permission_hashes = collect_permission_hashes(&batch).expect("permission hashes");
         let public_io = build_public_io(&batch, ordering, permission_hashes.clone());
-        assert_eq!(
-            public_io.perm_root,
-            perm_root_from_permission_hashes(&permission_hashes)
-        );
+        fastpq_proof_exact_check!(eq => public_io.perm_root, perm_root_from_permission_hashes(&permission_hashes));
         assert_eq!(public_io.tx_set_hash, tx_set_hash_from_ordering(&ordering));
     }
 
@@ -1596,10 +1599,7 @@ mod tests {
         assert_eq!(public_io.new_root, batch.public_inputs.new_root);
         assert_eq!(public_io.perm_root, batch.public_inputs.perm_root);
         assert_eq!(public_io.tx_set_hash, batch.public_inputs.tx_set_hash);
-        assert_eq!(
-            public_io.ordering_hash,
-            hash_norito::core::to_bytes(&ordering)
-        );
+        fastpq_proof_exact_check!(eq => public_io.ordering_hash, hash_norito::core::to_bytes(&ordering));
         assert_eq!(public_io.permission_hashes, permission_hashes);
     }
 
@@ -1618,61 +1618,35 @@ mod tests {
 
         let mut actual = expected.clone();
         actual.dsid[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch { field: "dsid" })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "dsid" }) ));
 
         let mut actual = expected.clone();
         actual.slot = actual.slot.wrapping_add(1);
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch { field: "slot" })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "slot" }) ));
 
         let mut actual = expected.clone();
         actual.old_root[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch { field: "old_root" })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "old_root" }) ));
 
         let mut actual = expected.clone();
         actual.new_root[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch { field: "new_root" })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "new_root" }) ));
 
         let mut actual = expected.clone();
         actual.perm_root[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch { field: "perm_root" })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "perm_root" }) ));
 
         let mut actual = expected.clone();
         actual.tx_set_hash[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PublicIoMismatch {
-                field: "tx_set_hash"
-            })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PublicIoMismatch { field: "tx_set_hash" }) ));
 
         let mut actual = expected.clone();
         actual.ordering_hash[0] ^= 0x01;
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::OrderingHashMismatch)
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::OrderingHashMismatch) ));
 
         let mut actual = expected.clone();
         actual.permission_hashes.push([0x88; 32]);
-        assert!(matches!(
-            ensure_public_io_matches(&expected, &actual),
-            Err(Error::PermissionHashMismatch)
-        ));
+        fastpq_proof_exact_check!(bool => matches!( ensure_public_io_matches(&expected, &actual), Err(Error::PermissionHashMismatch) ));
 
         ensure_public_io_matches(&expected, &expected).unwrap();
     }
@@ -1729,17 +1703,7 @@ mod tests {
         ));
 
         let hashes = collect_permission_hashes(&batch).unwrap();
-        assert_eq!(
-            hashes,
-            vec![
-                field_norito::core::to_bytes(
-                    trace::permission_hash(&grant_role, &grant_permission, 7).unwrap()
-                ),
-                field_norito::core::to_bytes(
-                    trace::permission_hash(&revoke_role, &revoke_permission, 9).unwrap()
-                ),
-            ]
-        );
+        fastpq_proof_exact_check!(eq => hashes, vec![ field_norito::core::to_bytes( trace::permission_hash(&grant_role, &grant_permission, 7).unwrap() ), field_norito::core::to_bytes( trace::permission_hash(&revoke_role, &revoke_permission, 9).unwrap() ), ]);
 
         let mut bad_role = TransitionBatch::new("fastpq-lane-balanced", PublicInputs::default());
         bad_role.push(StateTransition::new(
@@ -1752,10 +1716,7 @@ mod tests {
                 epoch: 1,
             },
         ));
-        assert!(matches!(
-            collect_permission_hashes(&bad_role),
-            Err(Error::InvalidRoleIdLength { length: 31 })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( collect_permission_hashes(&bad_role), Err(Error::InvalidRoleIdLength { length: 31 }) ));
 
         let mut bad_permission =
             TransitionBatch::new("fastpq-lane-balanced", PublicInputs::default());
@@ -1769,10 +1730,7 @@ mod tests {
                 epoch: 1,
             },
         ));
-        assert!(matches!(
-            collect_permission_hashes(&bad_permission),
-            Err(Error::InvalidPermissionIdLength { length: 31 })
-        ));
+        fastpq_proof_exact_check!(bool => matches!( collect_permission_hashes(&bad_permission), Err(Error::InvalidPermissionIdLength { length: 31 }) ));
     }
 
     #[test]
@@ -1813,36 +1771,16 @@ mod tests {
         let permission_id = vec![0x22; 4];
         let expected = role_id.len() + permission_id.len();
 
-        assert_eq!(
-            operation_size_hint(&OperationKind::RoleGrant {
-                role_id: role_id.clone(),
-                permission_id: permission_id.clone(),
-                epoch: 1,
-            }),
-            expected
-        );
-        assert_eq!(
-            operation_size_hint(&OperationKind::RoleRevoke {
-                role_id,
-                permission_id,
-                epoch: 2,
-            }),
-            expected
-        );
+        fastpq_proof_exact_check!(eq => operation_size_hint(&OperationKind::RoleGrant { role_id: role_id.clone(), permission_id: permission_id.clone(), epoch: 1, }), expected);
+        fastpq_proof_exact_check!(eq => operation_size_hint(&OperationKind::RoleRevoke { role_id, permission_id, epoch: 2, }), expected);
     }
 
     #[test]
     fn fallback_roots_are_order_and_input_sensitive() {
         let first = [0x11; 32];
         let second = [0x22; 32];
-        assert_ne!(
-            perm_root_from_permission_hashes(&[first, second]),
-            perm_root_from_permission_hashes(&[second, first])
-        );
-        assert_ne!(
-            tx_set_hash_from_ordering(&Hash::new(b"ordering-a")),
-            tx_set_hash_from_ordering(&Hash::new(b"ordering-b"))
-        );
+        fastpq_proof_exact_check!(ne => perm_root_from_permission_hashes(&[first, second]), perm_root_from_permission_hashes(&[second, first]));
+        fastpq_proof_exact_check!(ne => tx_set_hash_from_ordering(&Hash::new(b"ordering-a")), tx_set_hash_from_ordering(&Hash::new(b"ordering-b")));
     }
 
     #[test]
@@ -1860,13 +1798,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::ParameterMismatch {
-                expected,
-                actual
-            } if expected == "fastpq-lane-balanced" && actual == "fastpq-lane-latency"
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::ParameterMismatch { expected, actual } if expected == "fastpq-lane-balanced" && actual == "fastpq-lane-latency" ));
     }
 
     #[test]
@@ -1876,13 +1808,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::ParameterMismatch {
-                expected,
-                actual
-            } if expected == "fastpq-lane-latency" && actual == "fastpq-lane-balanced"
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::ParameterMismatch { expected, actual } if expected == "fastpq-lane-latency" && actual == "fastpq-lane-balanced" ));
     }
 
     #[test]
@@ -1899,10 +1825,7 @@ mod tests {
             PoseidonExecutionMode::Cpu,
         )
         .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::UnknownParameter(parameter) if parameter == "does-not-exist"
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::UnknownParameter(parameter) if parameter == "does-not-exist" ));
     }
 
     #[test]
@@ -1918,10 +1841,7 @@ mod tests {
         let sets = Prover::canonical_parameter_sets();
         assert_eq!(sets, CANONICAL_PARAMETER_SETS.as_slice());
         for (idx, params) in sets.iter().enumerate() {
-            assert_eq!(
-                canonical_params_version(params),
-                Some(u16::try_from(idx + 1).expect("test catalogue version fits u16"))
-            );
+            fastpq_proof_exact_check!(eq => canonical_params_version(params), Some(u16::try_from(idx + 1).expect("test catalogue version fits u16")));
         }
 
         let mut custom = sets[0];
@@ -2016,46 +1936,22 @@ mod tests {
         let mut artifact = sample_backend_artifact();
         artifact.query_chunks.clear();
         let err = materialise_sample_artifact(artifact).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryCountMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryCountMismatch { expected: 1, actual: 0 } ));
 
         let mut artifact = sample_backend_artifact();
         artifact.query_paths.clear();
         let err = materialise_sample_artifact(artifact).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryCountMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryCountMismatch { expected: 1, actual: 0 } ));
 
         let mut artifact = sample_backend_artifact();
         artifact.fri_query_openings.clear();
         let err = materialise_sample_artifact(artifact).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryCountMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryCountMismatch { expected: 1, actual: 0 } ));
 
         let mut artifact = sample_backend_artifact();
         artifact.air_openings.clear();
         let err = materialise_sample_artifact(artifact).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirOpeningCountMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirOpeningCountMismatch { expected: 1, actual: 0 } ));
     }
 
     #[test]
@@ -2124,10 +2020,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2142,10 +2035,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2156,16 +2046,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_proof_bytes",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_proof_bytes", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2176,16 +2057,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_batch_bytes",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_batch_bytes", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2196,16 +2068,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_queries",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_queries", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2216,16 +2079,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_transitions",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_transitions", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2236,16 +2090,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_fri_layers",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_fri_layers", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2256,16 +2101,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_query_path_len",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2276,16 +2112,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_air_row_values",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_air_row_values", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2296,16 +2123,7 @@ mod tests {
 
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::VerifierLimitExceeded {
-                    limit: "max_fri_round_values",
-                    ..
-                }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_fri_round_values", .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2316,10 +2134,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::QueryIndexOutOfRange { index: 0, len: 0 }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryIndexOutOfRange { index: 0, len: 0 } ));
     }
 
     #[test]
@@ -2330,12 +2145,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::UnsupportedProtocolVersion {
-                version
-            } if version == PROTOCOL_VERSION + 1
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::UnsupportedProtocolVersion { version } if version == PROTOCOL_VERSION + 1 ));
     }
 
     #[test]
@@ -2359,13 +2169,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::ParameterMismatch {
-                expected,
-                actual,
-            } if expected == "fastpq-lane-balanced" && actual == "fastpq-lane-latency"
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::ParameterMismatch { expected, actual, } if expected == "fastpq-lane-balanced" && actual == "fastpq-lane-latency" ));
     }
 
     #[test]
@@ -2406,10 +2210,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2419,13 +2220,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::LookupChallengeMismatch | Error::QueryMerklePathMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::LookupChallengeMismatch | Error::QueryMerklePathMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2435,13 +2230,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::FriChallengeMismatch { .. } | Error::AirMerklePathMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriChallengeMismatch { .. } | Error::AirMerklePathMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2451,13 +2240,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::FriChallengeMismatch { .. } | Error::AirMerklePathMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriChallengeMismatch { .. } | Error::AirMerklePathMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2482,22 +2265,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::TraceRootMismatch
-                    | Error::LookupRootMismatch
-                    | Error::AirTraceRootMismatch
-                    | Error::AirCompositionRootMismatch
-                    | Error::LookupChallengeMismatch
-                    | Error::FriChallengeMismatch { .. }
-                    | Error::QueryMismatch { .. }
-                    | Error::QueryMerklePathMismatch { .. }
-                    | Error::AirMerklePathMismatch { .. }
-                    | Error::AirConstraintMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::TraceRootMismatch | Error::LookupRootMismatch | Error::AirTraceRootMismatch | Error::AirCompositionRootMismatch | Error::LookupChallengeMismatch | Error::FriChallengeMismatch { .. } | Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } | Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2509,10 +2277,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2525,10 +2290,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2542,10 +2304,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2562,10 +2321,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::TraceRootMismatch),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::TraceRootMismatch), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2580,16 +2336,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::QueryMismatch { .. }
-                    | Error::QueryMerklePathMismatch { .. }
-                    | Error::AirMerklePathMismatch { .. }
-                    | Error::AirConstraintMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } | Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2608,20 +2355,7 @@ mod tests {
 
         let err = verify(&target, &proof).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::LookupGrandProductMismatch
-                    | Error::LookupChallengeMismatch
-                    | Error::FriChallengeMismatch { .. }
-                    | Error::FriLayerMismatch { .. }
-                    | Error::QueryMismatch { .. }
-                    | Error::QueryMerklePathMismatch { .. }
-                    | Error::AirMerklePathMismatch { .. }
-                    | Error::AirConstraintMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::LookupGrandProductMismatch | Error::LookupChallengeMismatch | Error::FriChallengeMismatch { .. } | Error::FriLayerMismatch { .. } | Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } | Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2681,10 +2415,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.public_io.perm_root[0] ^= 0x01;
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::PublicIoMismatch { field: "perm_root" }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::PublicIoMismatch { field: "perm_root" } ));
     }
 
     #[test]
@@ -2694,12 +2425,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.public_io.tx_set_hash[0] ^= 0x01;
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::PublicIoMismatch {
-                field: "tx_set_hash"
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::PublicIoMismatch { field: "tx_set_hash" } ));
     }
 
     #[test]
@@ -2707,10 +2433,7 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_permission();
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            !proof.public_io.permission_hashes.is_empty(),
-            "expected at least one permission hash for mutation test"
-        );
+        fastpq_proof_exact_check!(bool => !proof.public_io.permission_hashes.is_empty(), "expected at least one permission hash for mutation test");
         proof.public_io.permission_hashes[0][0] ^= 0x01;
         let err = verify(&batch, &proof).unwrap_err();
         assert!(matches!(err, Error::PermissionHashMismatch));
@@ -2791,18 +2514,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.lookup_grand_product = proof.lookup_grand_product.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::LookupGrandProductMismatch
-                    | Error::FriChallengeMismatch { .. }
-                    | Error::QueryMismatch { .. }
-                    | Error::QueryMerklePathMismatch { .. }
-                    | Error::AirMerklePathMismatch { .. }
-                    | Error::AirConstraintMismatch { .. }
-            ),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!( err, Error::LookupGrandProductMismatch | Error::FriChallengeMismatch { .. } | Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } | Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -2819,16 +2531,10 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_size(32);
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            proof.fri_layers.len() > 1,
-            "expected at least one FRI layer plus terminal root"
-        );
+        fastpq_proof_exact_check!(bool => proof.fri_layers.len() > 1, "expected at least one FRI layer plus terminal root");
         proof.fri_layers.pop();
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::FriLayerLengthMismatch { .. } | Error::FriChallengeLengthMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriLayerLengthMismatch { .. } | Error::FriChallengeLengthMismatch { .. } ));
     }
 
     #[test]
@@ -2842,11 +2548,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(matches!(
-            err,
-            Error::FriLayerLengthMismatch { expected, actual }
-                if actual == expected + 1
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriLayerLengthMismatch { expected, actual } if actual == expected + 1 ));
     }
 
     #[test]
@@ -2885,16 +2587,10 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_size(32);
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            !proof.fri_layers.is_empty(),
-            "expected non-empty FRI layer list"
-        );
+        fastpq_proof_exact_check!(bool => !proof.fri_layers.is_empty(), "expected non-empty FRI layer list");
         proof.fri_layers[0][0] ^= 0x01;
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::FriLayerMismatch { round: 0 } | Error::FriChallengeMismatch { round: 0 }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriLayerMismatch { round: 0 } | Error::FriChallengeMismatch { round: 0 } ));
     }
 
     #[test]
@@ -3000,10 +2696,7 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_size(32);
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            proof.air_openings.len() > 1,
-            "expected multiple AIR openings"
-        );
+        fastpq_proof_exact_check!(bool => proof.air_openings.len() > 1, "expected multiple AIR openings");
         proof.air_openings.swap(0, 1);
 
         let err = verify(&batch, &proof).unwrap_err();
@@ -3016,10 +2709,7 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_size(32);
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            proof.fri_queries.len() > 1,
-            "expected multiple FRI query openings"
-        );
+        fastpq_proof_exact_check!(bool => proof.fri_queries.len() > 1, "expected multiple FRI query openings");
         proof.fri_queries.swap(0, 1);
 
         let err = verify(&batch, &proof).unwrap_err();
@@ -3069,10 +2759,7 @@ mod tests {
             .expect("expected query chunk values");
         *chunk_value = chunk_value.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } ));
     }
 
     #[test]
@@ -3200,13 +2887,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.alphas.clear();
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirChallengeCountMismatch {
-                expected: 2,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirChallengeCountMismatch { expected: 2, actual: 0 } ));
     }
 
     #[test]
@@ -3216,13 +2897,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.alphas.push(42);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirChallengeCountMismatch {
-                expected: AIR_COMPOSITION_ALPHA_COUNT,
-                actual
-            } if actual == AIR_COMPOSITION_ALPHA_COUNT + 1
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirChallengeCountMismatch { expected: AIR_COMPOSITION_ALPHA_COUNT, actual } if actual == AIR_COMPOSITION_ALPHA_COUNT + 1 ));
     }
 
     #[test]
@@ -3258,17 +2933,10 @@ mod tests {
         let prover = Prover::canonical("fastpq-lane-balanced").unwrap();
         let batch = sample_batch_with_size(32);
         let mut proof = prover.prove(&batch).unwrap();
-        assert!(
-            !proof.air_openings.is_empty(),
-            "expected sampled AIR openings"
-        );
+        fastpq_proof_exact_check!(bool => !proof.air_openings.is_empty(), "expected sampled AIR openings");
         proof.air_openings.pop();
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirOpeningCountMismatch { expected, actual }
-                if expected == proof.queries.len() && actual + 1 == expected
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirOpeningCountMismatch { expected, actual } if expected == proof.queries.len() && actual + 1 == expected ));
     }
 
     #[test]
@@ -3281,14 +2949,7 @@ mod tests {
             limits.max_transitions = batch.transitions.len() - 1
         });
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_transitions",
-                actual,
-                max
-            } if actual == batch.transitions.len() && max + 1 == actual
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_transitions", actual, max } if actual == batch.transitions.len() && max + 1 == actual ));
     }
 
     #[test]
@@ -3300,14 +2961,7 @@ mod tests {
         assert!(batch_bytes > 0, "sample batch must have a byte footprint");
         let limits = verify_limits_with_override(|limits| limits.max_batch_bytes = batch_bytes - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_batch_bytes",
-                actual,
-                max
-            } if actual == batch_bytes && max + 1 == batch_bytes
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_batch_bytes", actual, max } if actual == batch_bytes && max + 1 == batch_bytes ));
     }
 
     #[test]
@@ -3319,14 +2973,7 @@ mod tests {
         assert!(layer_count > 0, "proof must carry FRI layer roots");
         let limits = verify_limits_with_override(|limits| limits.max_fri_layers = layer_count - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_fri_layers",
-                actual,
-                max
-            } if actual == layer_count && max + 1 == layer_count
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_fri_layers", actual, max } if actual == layer_count && max + 1 == layer_count ));
     }
 
     #[test]
@@ -3343,14 +2990,7 @@ mod tests {
         assert!(row_len > 0, "AIR row must carry trace values");
         let limits = verify_limits_with_override(|limits| limits.max_air_row_values = row_len - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_air_row_values",
-                actual,
-                max
-            } if actual == row_len && max + 1 == row_len
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_air_row_values", actual, max } if actual == row_len && max + 1 == row_len ));
     }
 
     #[test]
@@ -3362,14 +3002,7 @@ mod tests {
         assert!(query_count > 0, "proof must carry sampled queries");
         let limits = verify_limits_with_override(|limits| limits.max_queries = query_count - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_queries",
-                actual,
-                max
-            } if actual == query_count && max + 1 == query_count
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_queries", actual, max } if actual == query_count && max + 1 == query_count ));
     }
 
     #[test]
@@ -3387,14 +3020,7 @@ mod tests {
         proof.fri_queries.push(extra);
         let limits = verify_limits_with_override(|limits| limits.max_queries = query_count);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_queries",
-                actual,
-                max
-            } if actual == query_count + 1 && max == query_count
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_queries", actual, max } if actual == query_count + 1 && max == query_count ));
     }
 
     #[test]
@@ -3412,14 +3038,7 @@ mod tests {
         proof.air_openings.push(extra);
         let limits = verify_limits_with_override(|limits| limits.max_queries = query_count);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_queries",
-                actual,
-                max
-            } if actual == query_count + 1 && max == query_count
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_queries", actual, max } if actual == query_count + 1 && max == query_count ));
     }
 
     #[test]
@@ -3437,14 +3056,7 @@ mod tests {
         let limits =
             verify_limits_with_override(|limits| limits.max_query_chunk_values = chunk_len - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_chunk_values",
-                actual,
-                max
-            } if actual == chunk_len && max + 1 == chunk_len
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_chunk_values", actual, max } if actual == chunk_len && max + 1 == chunk_len ));
     }
 
     #[test]
@@ -3459,15 +3071,7 @@ mod tests {
             .merkle_path;
         path.resize(DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1, 0);
         let err = verify_with_limits(&batch, &proof, VerifyLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual,
-                max
-            } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1
-                && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual, max } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1 && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN ));
     }
 
     #[test]
@@ -3498,14 +3102,7 @@ mod tests {
         assert!(proof_bytes > 0, "proof size hint should be non-zero");
         let limits = verify_limits_with_override(|limits| limits.max_proof_bytes = proof_bytes - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_proof_bytes",
-                actual,
-                max
-            } if actual == proof_bytes && max + 1 == proof_bytes
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_proof_bytes", actual, max } if actual == proof_bytes && max + 1 == proof_bytes ));
     }
 
     #[test]
@@ -3515,26 +3112,12 @@ mod tests {
         proof.air_openings[0].next_row_path.push(7);
         let limits = verify_limits_with_override(|limits| limits.max_query_path_len = 0);
         let err = enforce_verify_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual: 1,
-                max: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual: 1, max: 0 } ));
 
         let mut proof = materialise_sample_artifact(sample_backend_artifact()).unwrap();
         proof.air_openings[0].composition_path.push(8);
         let err = enforce_verify_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual: 1,
-                max: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual: 1, max: 0 } ));
     }
 
     #[test]
@@ -3551,14 +3134,7 @@ mod tests {
         assert!(path_len > 0, "AIR opening must carry Merkle siblings");
         let limits = verify_limits_with_override(|limits| limits.max_query_path_len = path_len - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual,
-                max
-            } if actual == path_len && max + 1 == path_len
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual, max } if actual == path_len && max + 1 == path_len ));
     }
 
     #[test]
@@ -3573,15 +3149,7 @@ mod tests {
             .final_values;
         values.resize(DEFAULT_MAX_VERIFY_FRI_ROUND_VALUES + 1, 0);
         let err = verify_with_limits(&batch, &proof, VerifyLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_fri_round_values",
-                actual,
-                max
-            } if actual == DEFAULT_MAX_VERIFY_FRI_ROUND_VALUES + 1
-                && max == DEFAULT_MAX_VERIFY_FRI_ROUND_VALUES
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_fri_round_values", actual, max } if actual == DEFAULT_MAX_VERIFY_FRI_ROUND_VALUES + 1 && max == DEFAULT_MAX_VERIFY_FRI_ROUND_VALUES ));
     }
 
     #[test]
@@ -3600,14 +3168,7 @@ mod tests {
         let limits =
             verify_limits_with_override(|limits| limits.max_fri_round_values = values_len - 1);
         let err = verify_with_limits(&batch, &proof, limits).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_fri_round_values",
-                actual,
-                max
-            } if actual == values_len && max + 1 == values_len
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_fri_round_values", actual, max } if actual == values_len && max + 1 == values_len ));
     }
 
     #[test]
@@ -3622,15 +3183,7 @@ mod tests {
             .final_merkle_path;
         path.resize(DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1, 0);
         let err = verify_with_limits(&batch, &proof, VerifyLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual,
-                max
-            } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1
-                && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual, max } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1 && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN ));
     }
 
     #[test]
@@ -3646,15 +3199,7 @@ mod tests {
             .merkle_path;
         path.resize(DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1, 0);
         let err = verify_with_limits(&batch, &proof, VerifyLimits::default()).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::VerifierLimitExceeded {
-                limit: "max_query_path_len",
-                actual,
-                max
-            } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1
-                && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::VerifierLimitExceeded { limit: "max_query_path_len", actual, max } if actual == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN + 1 && max == DEFAULT_MAX_VERIFY_QUERY_PATH_LEN ));
     }
 
     #[test]
@@ -3682,10 +3227,7 @@ mod tests {
         let mut proof = prover.prove(&batch).unwrap();
         proof.lde_domain_size = 0;
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryIndexOutOfRange { index: 0, len: 0 }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryIndexOutOfRange { index: 0, len: 0 } ));
     }
 
     #[test]
@@ -3697,10 +3239,7 @@ mod tests {
 
         let err = verify(&batch, &proof).unwrap_err();
 
-        assert!(
-            matches!(err, Error::LookupRootMismatch | Error::QueryMismatch { .. }),
-            "unexpected verifier error: {err:?}"
-        );
+        fastpq_proof_exact_check!(bool => matches!(err, Error::LookupRootMismatch | Error::QueryMismatch { .. }), "unexpected verifier error: {err:?}");
     }
 
     #[test]
@@ -3730,10 +3269,7 @@ mod tests {
             .expect("expected final FRI values");
         *value = value.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::QueryMismatch { .. } | Error::QueryMerklePathMismatch { .. } ));
     }
 
     #[test]
@@ -4044,13 +3580,7 @@ mod tests {
         let (final_root, _) = single_fri_leaf_root_and_path(0, 0, &[1]);
         let err = verify_fri_query_chain_for_test(0, 1, &fri_query, &[final_root], &[7], &[1], 2)
             .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::FriChallengeLengthMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriChallengeLengthMismatch { expected: 1, actual: 0 } ));
 
         let round_values = vec![1, 2];
         let folded = fold_fri_values(&round_values, 7);
@@ -4069,13 +3599,7 @@ mod tests {
         };
         let err = verify_fri_query_chain_for_test(0, 1, &fri_query, &[final_root], &[7], &[2], 2)
             .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::FriLayerLengthMismatch {
-                expected: 2,
-                actual: 1
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriLayerLengthMismatch { expected: 2, actual: 1 } ));
     }
 
     #[test]
@@ -4140,13 +3664,7 @@ mod tests {
         };
         let err =
             verify_fri_query_chain_for_test(0, 42, &fri_query, &[], &[], &[1], 2).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::FriLayerLengthMismatch {
-                expected: 1,
-                actual: 0
-            }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::FriLayerLengthMismatch { expected: 1, actual: 0 } ));
 
         let mut malformed_root = field_norito::core::to_bytes(1);
         malformed_root[8] = 1;
@@ -4174,10 +3692,7 @@ mod tests {
             });
             (acc + u128::from(*value) * power) % u128::from(GOLDILOCKS_MODULUS)
         });
-        assert_eq!(
-            fold_fri_values(&values, challenge),
-            u64::try_from(expected).unwrap()
-        );
+        fastpq_proof_exact_check!(eq => fold_fri_values(&values, challenge), u64::try_from(expected).unwrap());
 
         let wrapped = fold_fri_values(&[GOLDILOCKS_MODULUS - 1, 2], GOLDILOCKS_MODULUS - 1);
         assert_eq!(wrapped, GOLDILOCKS_MODULUS - 3);
@@ -4198,10 +3713,7 @@ mod tests {
             .expect("expected next AIR row values");
         *value = value.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ));
     }
 
     #[test]
@@ -4219,10 +3731,7 @@ mod tests {
             .expect("expected sampled AIR row values");
         *value = value.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirMerklePathMismatch { .. } | Error::AirConstraintMismatch { .. } ));
     }
 
     #[test]
@@ -4254,10 +3763,7 @@ mod tests {
             .expect("expected at least one AIR opening");
         first.composition_value = first.composition_value.wrapping_add(1);
         let err = verify(&batch, &proof).unwrap_err();
-        assert!(matches!(
-            err,
-            Error::AirConstraintMismatch { .. } | Error::AirMerklePathMismatch { .. }
-        ));
+        fastpq_proof_exact_check!(bool => matches!( err, Error::AirConstraintMismatch { .. } | Error::AirMerklePathMismatch { .. } ));
     }
 
     #[test]

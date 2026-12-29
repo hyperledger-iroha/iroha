@@ -2591,6 +2591,12 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     use std::sync::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
@@ -2618,10 +2624,7 @@ mod tests {
             falcon512::BOOTLE_LANTERN_FALCON512_IMPLEMENTATION_PROVENANCE_V1,
         ];
         let canonical = bootle_lantern_issuer_profile_digest_v1();
-        assert_eq!(
-            canonical,
-            issuer_profile_digest_from_fields_v1(&canonical_fields)
-        );
+        assertion_rows! { assert_eq!( canonical, issuer_profile_digest_from_fields_v1(&canonical_fields) ); }
         assert_ne!(canonical, [0; 32]);
 
         for changed_index in 0..canonical_fields.len() {
@@ -2631,11 +2634,7 @@ mod tests {
                 .collect::<Vec<_>>();
             changed_fields[changed_index][0] ^= 1;
             let changed_refs = changed_fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            assert_ne!(
-                canonical,
-                issuer_profile_digest_from_fields_v1(&changed_refs),
-                "field {changed_index} must be bound"
-            );
+            assertion_rows! { assert_ne!( canonical, issuer_profile_digest_from_fields_v1(&changed_refs), "field {changed_index} must be bound" ); }
         }
 
         let reordered = [
@@ -2964,25 +2963,9 @@ mod tests {
         let second =
             BootleLanternIssuerKeyPairV1::generate_from_secret_seed_v1(parameter_id, &secret_seed)
                 .expect("second stable issuer key");
-        assert_eq!(
-            first
-                .active_policy_v1(policy_metadata_v1(1))
-                .expect("first governed policy"),
-            second
-                .active_policy_v1(policy_metadata_v1(1))
-                .expect("second governed policy")
-        );
-        assert!(matches!(
-            BootleLanternIssuerKeyPairV1::generate_from_secret_seed_v1(parameter_id, &[0; 32]),
-            Err(BootleLanternIssuanceErrorV1::InvalidIssuerSecretSeed)
-        ));
-        assert!(matches!(
-            BootleLanternIssuerKeyPairV1::generate_from_secret_seed_v1(
-                PrivacyParameterIdV1::new([0; 32]),
-                &secret_seed,
-            ),
-            Err(BootleLanternIssuanceErrorV1::InvalidIssuerParameterId)
-        ));
+        assertion_rows! { assert_eq!( first .active_policy_v1(policy_metadata_v1(1)) .expect("first governed policy"), second .active_policy_v1(policy_metadata_v1(1)) .expect("second governed policy") ); }
+        assertion_rows! { assert!(matches!( BootleLanternIssuerKeyPairV1::generate_from_secret_seed_v1(parameter_id, &[0; 32]), Err(BootleLanternIssuanceErrorV1::InvalidIssuerSecretSeed) )); }
+        assertion_rows! { assert!(matches!( BootleLanternIssuerKeyPairV1::generate_from_secret_seed_v1( PrivacyParameterIdV1::new([0; 32]), &secret_seed, ), Err(BootleLanternIssuanceErrorV1::InvalidIssuerParameterId) )); }
     }
 
     #[test]
@@ -3009,16 +2992,7 @@ mod tests {
         .expect("exact public candidate binding");
 
         let store = BootleLanternInMemoryIssuanceStoreV1::new();
-        assert_eq!(
-            store.preflight_v1(
-                authorization.authorization_id(),
-                authorization.authorization_digest(),
-                [0x91; 32],
-                21,
-            ),
-            Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed),
-            "provider preparation must not mutate Torii-owned replay state"
-        );
+        assertion_rows! { assert_eq!( store.preflight_v1( authorization.authorization_id(), authorization.authorization_digest(), [0x91; 32], 21, ), Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed), "provider preparation must not mutate Torii-owned replay state" ); }
         store
             .register_fresh_v1(
                 authorization.authorization_id(),
@@ -3027,100 +3001,27 @@ mod tests {
                 authorization.expires_at_height(),
             )
             .expect("sole authoritative registration");
-        assert_eq!(
-            store.register_fresh_v1(
-                authorization.authorization_id(),
-                authorization.authorization_digest(),
-                authorization.issued_at_height(),
-                authorization.expires_at_height(),
-            ),
-            Err(BootleLanternIssuanceStoreErrorV1::AuthorizationExists)
-        );
+        assertion_rows! { assert_eq!( store.register_fresh_v1( authorization.authorization_id(), authorization.authorization_digest(), authorization.issued_at_height(), authorization.expires_at_height(), ), Err(BootleLanternIssuanceStoreErrorV1::AuthorizationExists) ); }
 
         let mut substituted_context = fixture.context.clone();
         substituted_context.action_index += 1;
-        assert_eq!(
-            issuer_validate_prepared_blind_issuance_authorization_v1(
-                &substituted_context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &authorization,
-            ),
-            Err(BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch)
-        );
+        assertion_rows! { assert_eq!( issuer_validate_prepared_blind_issuance_authorization_v1( &substituted_context, fixture.genesis_hash, &fixture.policy, &authorization, ), Err(BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch) ); }
     }
 
     #[test]
     fn pure_provider_issue_split_revalidates_before_rng_and_binds_cached_response() {
         let fixture = issuance_fixture_v1();
         let request_wire = fixture.request.encode().expect("canonical ILQ1");
-        assert_eq!(
-            issuer_validate_blind_issuance_request_encoded_v1(
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                11,
-            ),
-            Ok(fixture.request.request_digest())
-        );
-        assert_eq!(
-            issuer_validate_blind_issuance_request_for_issuer_encoded_v1(
-                &fixture.issuer,
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                11,
-            ),
-            Ok(fixture.request.request_digest())
-        );
-        assert_eq!(
-            issuer_validate_blind_issuance_request_encoded_v1(
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                9,
-            ),
-            Err(BootleLanternIssuanceErrorV1::AuthorizationNotYetValid)
-        );
+        assertion_rows! { assert_eq!( issuer_validate_blind_issuance_request_encoded_v1( &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &request_wire, 11, ), Ok(fixture.request.request_digest()) ); }
+        assertion_rows! { assert_eq!( issuer_validate_blind_issuance_request_for_issuer_encoded_v1( &fixture.issuer, &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &request_wire, 11, ), Ok(fixture.request.request_digest()) ); }
+        assertion_rows! { assert_eq!( issuer_validate_blind_issuance_request_encoded_v1( &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &request_wire, 9, ), Err(BootleLanternIssuanceErrorV1::AuthorizationNotYetValid) ); }
 
         let mut substituted_request = request_wire.clone();
         *substituted_request
             .last_mut()
             .expect("fixed request is non-empty") ^= 1;
-        assert!(
-            issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1(
-                &fixture.issuer,
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &substituted_request,
-                11,
-                &mut PanicRng,
-            )
-            .is_err(),
-            "request substitution must fail before issuer RNG"
-        );
-        assert!(
-            issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1(
-                &fixture.issuer,
-                &fixture.context,
-                [0; 32],
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                11,
-                &mut PanicRng,
-            )
-            .is_err(),
-            "genesis substitution must fail before issuer RNG"
-        );
+        assertion_rows! { assert!( issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1( &fixture.issuer, &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &substituted_request, 11, &mut PanicRng, ) .is_err(), "request substitution must fail before issuer RNG" ); }
+        assertion_rows! { assert!( issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1( &fixture.issuer, &fixture.context, [0; 32], &fixture.policy, &fixture.authorization, &request_wire, 11, &mut PanicRng, ) .is_err(), "genesis substitution must fail before issuer RNG" ); }
 
         let mut issue_rng = TestRng::healthy(0x9b05_688c_2b3e_6c1f);
         let response = issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1(
@@ -3135,36 +3036,12 @@ mod tests {
         )
         .expect("pure provider issue");
         let response_wire = response.encode().expect("canonical ILR1");
-        assert_eq!(
-            issuer_validate_cached_blind_issuance_response_encoded_v1(
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                &response_wire,
-            )
-            .expect("exact cached response")
-            .encode()
-            .expect("canonical cached response"),
-            response_wire
-        );
+        assertion_rows! { assert_eq!( issuer_validate_cached_blind_issuance_response_encoded_v1( &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &request_wire, &response_wire, ) .expect("exact cached response") .encode() .expect("canonical cached response"), response_wire ); }
         let mut substituted_response = response_wire;
         *substituted_response
             .last_mut()
             .expect("fixed response is non-empty") ^= 1;
-        assert_eq!(
-            issuer_validate_cached_blind_issuance_response_encoded_v1(
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                &fixture.authorization,
-                &request_wire,
-                &substituted_response,
-            )
-            .expect_err("response substitution must fail"),
-            BootleLanternIssuanceErrorV1::CachedIssuanceResponseInvalid
-        );
+        assertion_rows! { assert_eq!( issuer_validate_cached_blind_issuance_response_encoded_v1( &fixture.context, fixture.genesis_hash, &fixture.policy, &fixture.authorization, &request_wire, &substituted_response, ) .expect_err("response substitution must fail"), BootleLanternIssuanceErrorV1::CachedIssuanceResponseInvalid ); }
     }
 
     #[test]
@@ -3187,11 +3064,7 @@ mod tests {
             &authorization,
         )
         .expect("validate OS-random authorization candidate");
-        assert_ne!(
-            authorization.authorization_id(),
-            [0; 32],
-            "production preparation must return a non-zero identifier"
-        );
+        assertion_rows! { assert_ne!( authorization.authorization_id(), [0; 32], "production preparation must return a non-zero identifier" ); }
 
         let request_wire = fixture.request.encode().expect("canonical ILQ1");
         let response = issuer_issue_validated_blind_issuance_request_encoded_v1(
@@ -3226,48 +3099,17 @@ mod tests {
             .expect("fixed ILQ1 request length fits u32");
         assert_eq!(wire.len(), BLIND_ISSUANCE_REQUEST_BYTES_V1);
         assert_eq!(wire.len(), 71_576);
-        assert_eq!(
-            &wire[..BLIND_ISSUANCE_REQUEST_HEADER_BYTES_V1],
-            &[
-                b'I', b'L', b'Q', b'1', 1, 1, 0, 0, 0, 8, 0, 64, 0, 1, 18, 200
-            ]
-        );
-        assert_eq!(
-            BootleLanternBlindIssuanceRequestV1::decode_exact(&wire, cap)
-                .expect("strict ILQ1 decode")
-                .encode()
-                .expect("canonical ILQ1 re-encoding"),
-            wire
-        );
+        assertion_rows! { assert_eq!( &wire[..BLIND_ISSUANCE_REQUEST_HEADER_BYTES_V1], &[ b'I', b'L', b'Q', b'1', 1, 1, 0, 0, 0, 8, 0, 64, 0, 1, 18, 200 ] ); }
+        assertion_rows! { assert_eq!( BootleLanternBlindIssuanceRequestV1::decode_exact(&wire, cap) .expect("strict ILQ1 decode") .encode() .expect("canonical ILQ1 re-encoding"), wire ); }
 
         for length in 0..wire.len() {
-            assert_eq!(
-                BootleLanternBlindIssuanceRequestV1::decode_exact(&wire[..length], cap)
-                    .expect_err("every ILQ1 truncation must fail"),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid,
-                "ILQ1 truncation at length {length} was misclassified"
-            );
+            assertion_rows! { assert_eq!( BootleLanternBlindIssuanceRequestV1::decode_exact(&wire[..length], cap) .expect_err("every ILQ1 truncation must fail"), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid, "ILQ1 truncation at length {length} was misclassified" ); }
         }
         let mut trailing = wire.clone();
         trailing.push(0);
-        assert_eq!(
-            decode_ilq1_error_v1(&trailing, cap),
-            BootleLanternIssuanceErrorV1::BlindRequestWireTooLarge {
-                bytes: u64::from(cap) + 1,
-                max: cap,
-            }
-        );
-        assert_eq!(
-            decode_ilq1_error_v1(&trailing, cap + 1),
-            BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-        );
-        assert_eq!(
-            decode_ilq1_error_v1(&wire, cap - 1),
-            BootleLanternIssuanceErrorV1::BlindRequestWireTooLarge {
-                bytes: u64::from(cap),
-                max: cap - 1,
-            }
-        );
+        assertion_rows! { assert_eq!( decode_ilq1_error_v1(&trailing, cap), BootleLanternIssuanceErrorV1::BlindRequestWireTooLarge { bytes: u64::from(cap) + 1, max: cap, } ); }
+        assertion_rows! { assert_eq!( decode_ilq1_error_v1(&trailing, cap + 1), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
+        assertion_rows! { assert_eq!( decode_ilq1_error_v1(&wire, cap - 1), BootleLanternIssuanceErrorV1::BlindRequestWireTooLarge { bytes: u64::from(cap), max: cap - 1, } ); }
     }
 
     #[test]
@@ -3283,10 +3125,7 @@ mod tests {
             for bit in 0..8 {
                 let mut malformed = canonical.clone();
                 malformed[magic_byte] ^= 1_u8 << bit;
-                assert_eq!(
-                    decode_ilq1_error_v1(&malformed, cap),
-                    BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-                );
+                assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
             }
         }
         for version in 0..=u8::MAX {
@@ -3295,10 +3134,7 @@ mod tests {
             }
             let mut malformed = canonical.clone();
             malformed[4] = version;
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
         for purpose in 0..=u8::MAX {
             if purpose == BLIND_ISSUANCE_REQUEST_PURPOSE_TAG_V1 {
@@ -3306,42 +3142,27 @@ mod tests {
             }
             let mut malformed = canonical.clone();
             malformed[5] = purpose;
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
         for bit in 0..16 {
             let mut malformed = canonical.clone();
             malformed[6..8].copy_from_slice(&(1_u16 << bit).to_be_bytes());
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
         for target_count in [0_u16, 7, 9, u16::MAX] {
             let mut malformed = canonical.clone();
             malformed[8..10].copy_from_slice(&target_count.to_be_bytes());
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
         for ring_degree in [0_u16, 63, 65, u16::MAX] {
             let mut malformed = canonical.clone();
             malformed[10..12].copy_from_slice(&ring_degree.to_be_bytes());
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
         for proof_length in [0_u32, 70_343, 70_345, u32::MAX] {
             let mut malformed = canonical.clone();
             malformed[12..16].copy_from_slice(&proof_length.to_be_bytes());
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
         }
 
         let target_bytes = APPLICATION_ROWS_V1 * APPLICATION_RING_DEGREE_V1 * 2;
@@ -3351,38 +3172,23 @@ mod tests {
         noncanonical_target
             [BLIND_ISSUANCE_REQUEST_HEADER_BYTES_V1..BLIND_ISSUANCE_REQUEST_HEADER_BYTES_V1 + 2]
             .copy_from_slice(&APPLICATION_MODULUS_V1.to_be_bytes());
-        assert_eq!(
-            decode_ilq1_error_v1(&noncanonical_target, cap),
-            BootleLanternIssuanceErrorV1::BlindRequestWireInvalid
-        );
+        assertion_rows! { assert_eq!( decode_ilq1_error_v1(&noncanonical_target, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid ); }
 
         for binding in 0..BLIND_ISSUANCE_REQUEST_BINDING_FIELDS_V1 {
             let mut zero_binding = canonical.clone();
             let start = bindings_offset + binding * 32;
             zero_binding[start..start + 32].fill(0);
-            assert_eq!(
-                decode_ilq1_error_v1(&zero_binding, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid,
-                "zero ILQ1 binding {binding} was accepted"
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&zero_binding, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid, "zero ILQ1 binding {binding} was accepted" ); }
         }
         for inner_header_byte in 0..8 {
             let mut malformed = canonical.clone();
             malformed[proof_offset + inner_header_byte] ^= 1;
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid,
-                "inner ILB1 header substitution at {inner_header_byte} was accepted"
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid, "inner ILB1 header substitution at {inner_header_byte} was accepted" ); }
         }
         for offset in [bindings_offset, proof_offset + 8, canonical.len() - 1] {
             let mut malformed = canonical.clone();
             malformed[offset] ^= 1;
-            assert_eq!(
-                decode_ilq1_error_v1(&malformed, cap),
-                BootleLanternIssuanceErrorV1::BlindRequestWireInvalid,
-                "ILQ1 bound payload substitution at {offset} was accepted"
-            );
+            assertion_rows! { assert_eq!( decode_ilq1_error_v1(&malformed, cap), BootleLanternIssuanceErrorV1::BlindRequestWireInvalid, "ILQ1 bound payload substitution at {offset} was accepted" ); }
         }
     }
 
@@ -3412,20 +3218,11 @@ mod tests {
     fn ila1_every_single_byte_mutation_is_rejected() {
         let wire = valid_authorization_v1().encode().expect("valid ILA1");
         assert_eq!(wire.len(), BLIND_ISSUANCE_AUTHORIZATION_BYTES_V1);
-        assert_eq!(
-            BootleLanternIssuanceAuthorizationV1::decode_exact(&wire)
-                .expect("canonical ILA1")
-                .encode()
-                .expect("canonical re-encoding"),
-            wire
-        );
+        assertion_rows! { assert_eq!( BootleLanternIssuanceAuthorizationV1::decode_exact(&wire) .expect("canonical ILA1") .encode() .expect("canonical re-encoding"), wire ); }
         for index in 0..wire.len() {
             let mut mutated = wire.clone();
             mutated[index] ^= 1;
-            assert!(
-                BootleLanternIssuanceAuthorizationV1::decode_exact(&mutated).is_err(),
-                "single-byte ILA1 mutation at offset {index} was accepted"
-            );
+            assertion_rows! { assert!( BootleLanternIssuanceAuthorizationV1::decode_exact(&mutated).is_err(), "single-byte ILA1 mutation at offset {index} was accepted" ); }
         }
         for length in 0..wire.len() {
             assert!(BootleLanternIssuanceAuthorizationV1::decode_exact(&wire[..length]).is_err());
@@ -3506,25 +3303,8 @@ mod tests {
             registrations: AtomicU32::new(0),
         };
         let mut rng = TestRng::healthy(0x9b05_688c_2b3e_6c1f);
-        assert_eq!(
-            issuer_authorize_blind_issuance_with_rng_v1(
-                &fixture.issuer,
-                &fixture.context,
-                fixture.genesis_hash,
-                &fixture.policy,
-                raw(0x93),
-                10,
-                20,
-                &store,
-                &mut rng,
-            )
-            .expect_err("every generated authorization identifier collides"),
-            BootleLanternIssuanceErrorV1::AuthorizationIdExhausted
-        );
-        assert_eq!(
-            store.registrations.load(Ordering::Relaxed),
-            MAX_BOOTLE_LANTERN_AUTHORIZATION_ID_ATTEMPTS_V1
-        );
+        assertion_rows! { assert_eq!( issuer_authorize_blind_issuance_with_rng_v1( &fixture.issuer, &fixture.context, fixture.genesis_hash, &fixture.policy, raw(0x93), 10, 20, &store, &mut rng, ) .expect_err("every generated authorization identifier collides"), BootleLanternIssuanceErrorV1::AuthorizationIdExhausted ); }
+        assertion_rows! { assert_eq!( store.registrations.load(Ordering::Relaxed), MAX_BOOTLE_LANTERN_AUTHORIZATION_ID_ATTEMPTS_V1 ); }
     }
 
     #[test]
@@ -3536,10 +3316,7 @@ mod tests {
                 attempts += 1;
                 None
             });
-        assert_eq!(
-            result,
-            Err(BootleLanternIssuanceErrorV1::PreimageSamplingExhausted)
-        );
+        assertion_rows! { assert_eq!( result, Err(BootleLanternIssuanceErrorV1::PreimageSamplingExhausted) ); }
         assert_eq!(attempts, MAX_BOOTLE_LANTERN_PREIMAGE_ATTEMPTS_V1);
     }
 
@@ -3559,13 +3336,7 @@ mod tests {
     fn ilr1_wire_is_exact_and_rejects_noncanonical_fields() {
         let wire = valid_response_v1().encode().expect("valid ILR1");
         assert_eq!(wire.len(), BLIND_ISSUANCE_RESPONSE_BYTES_V1);
-        assert_eq!(
-            BootleLanternBlindIssuanceResponseV1::decode_exact(&wire)
-                .expect("canonical ILR1")
-                .encode()
-                .expect("canonical re-encoding"),
-            wire
-        );
+        assertion_rows! { assert_eq!( BootleLanternBlindIssuanceResponseV1::decode_exact(&wire) .expect("canonical ILR1") .encode() .expect("canonical re-encoding"), wire ); }
         for length in 0..wire.len() {
             assert!(BootleLanternBlindIssuanceResponseV1::decode_exact(&wire[..length]).is_err());
         }
@@ -3587,9 +3358,7 @@ mod tests {
         let mut noncanonical_signature = wire.clone();
         noncanonical_signature[signature_one_offset..signature_one_offset + 2]
             .copy_from_slice(&APPLICATION_MODULUS_V1.to_be_bytes());
-        assert!(
-            BootleLanternBlindIssuanceResponseV1::decode_exact(&noncanonical_signature).is_err()
-        );
+        assertion_rows! { assert!( BootleLanternBlindIssuanceResponseV1::decode_exact(&noncanonical_signature).is_err() ); }
 
         for binding in 0..3 {
             let mut zero_binding = wire.clone();
@@ -3707,20 +3476,10 @@ mod tests {
                 &mut PanicRng,
             )
             .expect_err("scope substitution must fail before issuer RNG");
-            assert_eq!(
-                error,
-                BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch
-            );
+            assertion_rows! { assert_eq!( error, BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch ); }
             assert_store_remained_fresh_v1(fixture, &store);
             let statement = presentation_statement_v1(context, &fixture.policy);
-            assert_eq!(
-                fixture.credential.presentation_witness_v1(
-                    &statement,
-                    &fixture.policy,
-                    fixture.genesis_hash,
-                ),
-                Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch)
-            );
+            assertion_rows! { assert_eq!( fixture.credential.presentation_witness_v1( &statement, &fixture.policy, fixture.genesis_hash, ), Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch) ); }
         }
 
         let other_genesis = raw(0x86);
@@ -3737,18 +3496,10 @@ mod tests {
             &mut PanicRng,
         )
         .expect_err("genesis substitution must fail before issuer RNG");
-        assert_eq!(
-            error,
-            BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch
-        );
+        assertion_rows! { assert_eq!( error, BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch ); }
         assert_store_remained_fresh_v1(fixture, &store);
         let statement = presentation_statement_v1(fixture.context.clone(), &fixture.policy);
-        assert_eq!(
-            fixture
-                .credential
-                .presentation_witness_v1(&statement, &fixture.policy, other_genesis,),
-            Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch)
-        );
+        assertion_rows! { assert_eq!( fixture .credential .presentation_witness_v1(&statement, &fixture.policy, other_genesis,), Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch) ); }
     }
 
     #[test]
@@ -3788,20 +3539,10 @@ mod tests {
             &mut PanicRng,
         )
         .expect_err("rotated policy must fail before issuer RNG");
-        assert_eq!(
-            error,
-            BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch
-        );
+        assertion_rows! { assert_eq!( error, BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch ); }
         assert_store_remained_fresh_v1(fixture, &rotated_store);
         let rotated_statement = presentation_statement_v1(fixture.context.clone(), &rotated_policy);
-        assert_eq!(
-            fixture.credential.presentation_witness_v1(
-                &rotated_statement,
-                &rotated_policy,
-                fixture.genesis_hash,
-            ),
-            Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch)
-        );
+        assertion_rows! { assert_eq!( fixture.credential.presentation_witness_v1( &rotated_statement, &rotated_policy, fixture.genesis_hash, ), Err(BootleLanternIssuanceErrorV1::CredentialScopeMismatch) ); }
 
         let wrong_key = {
             let mut keygen_rng = TestRng::healthy(0x243f_6a88_85a3_08d3);
@@ -3845,10 +3586,7 @@ mod tests {
             &mut authorization_rng,
         )
         .expect("second authorization");
-        assert_ne!(
-            new_authorization.authorization_digest,
-            fixture.authorization.authorization_digest
-        );
+        assertion_rows! { assert_ne!( new_authorization.authorization_digest, fixture.authorization.authorization_digest ); }
         let error = issuer_blind_issue_once_with_rng_v1(
             &fixture.issuer,
             &fixture.context,
@@ -3861,19 +3599,8 @@ mod tests {
             &mut PanicRng,
         )
         .expect_err("old P1 must not authorize a new bearer authorization");
-        assert_eq!(
-            error,
-            BootleLanternIssuanceErrorV1::BlindRequestBindingMismatch
-        );
-        assert_eq!(
-            store.preflight_v1(
-                new_authorization.authorization_id,
-                new_authorization.authorization_digest,
-                fixture.request.request_digest,
-                11,
-            ),
-            Ok(BootleLanternIssuancePreflightV1::Fresh)
-        );
+        assertion_rows! { assert_eq!( error, BootleLanternIssuanceErrorV1::BlindRequestBindingMismatch ); }
+        assertion_rows! { assert_eq!( store.preflight_v1( new_authorization.authorization_id, new_authorization.authorization_digest, fixture.request.request_digest, 11, ), Ok(BootleLanternIssuancePreflightV1::Fresh) ); }
     }
 
     #[test]
@@ -3907,25 +3634,14 @@ mod tests {
             &mut PanicRng,
         )
         .expect("completed retry after expiry must not touch RNG");
-        assert_eq!(
-            cached.encode().expect("canonical cached response"),
-            expected
-        );
+        assertion_rows! { assert_eq!( cached.encode().expect("canonical cached response"), expected ); }
 
         for binding_index in 0..3 {
             let mut substituted = expected.clone();
             let binding_offset = substituted.len() - 3 * 32 + binding_index * 32;
             substituted[binding_offset] ^= 1;
             let substituted_store = fresh_store_v1(fixture);
-            assert_eq!(
-                substituted_store.claim_v1(
-                    fixture.authorization.authorization_id,
-                    fixture.authorization.authorization_digest,
-                    fixture.request.request_digest,
-                    11,
-                ),
-                Ok(BootleLanternIssuanceClaimV1::Fresh)
-            );
+            assertion_rows! { assert_eq!( substituted_store.claim_v1( fixture.authorization.authorization_id, fixture.authorization.authorization_digest, fixture.request.request_digest, 11, ), Ok(BootleLanternIssuanceClaimV1::Fresh) ); }
             let completion = substituted_store.complete_v1(
                 fixture.authorization.authorization_id,
                 fixture.authorization.authorization_digest,
@@ -3934,11 +3650,7 @@ mod tests {
                 11,
             );
             if binding_index == 0 {
-                assert_eq!(
-                    completion,
-                    Err(BootleLanternIssuanceStoreErrorV1::InvalidInput),
-                    "the store must reject a cached ILR1 whose request digest is substituted"
-                );
+                assertion_rows! { assert_eq!( completion, Err(BootleLanternIssuanceStoreErrorV1::InvalidInput), "the store must reject a cached ILR1 whose request digest is substituted" ); }
                 continue;
             }
             completion.expect("scope/policy substitution reaches issuer cache validation");
@@ -3954,10 +3666,7 @@ mod tests {
                 &mut PanicRng,
             )
             .expect_err("cached ILR1 digest substitution must fail without issuer RNG");
-            assert_eq!(
-                error,
-                BootleLanternIssuanceErrorV1::CachedIssuanceResponseInvalid
-            );
+            assertion_rows! { assert_eq!( error, BootleLanternIssuanceErrorV1::CachedIssuanceResponseInvalid ); }
         }
     }
 
@@ -3990,25 +3699,14 @@ mod tests {
             &mut PanicRng,
         )
         .expect_err("failed claim must be terminal without touching RNG");
-        assert_eq!(
-            retry_error,
-            BootleLanternIssuanceErrorV1::AuthorizationConsumed
-        );
+        assertion_rows! { assert_eq!( retry_error, BootleLanternIssuanceErrorV1::AuthorizationConsumed ); }
     }
 
     #[test]
     fn crash_after_claim_remains_busy_and_never_reaches_rng() {
         let fixture = issuance_fixture_v1();
         let store = fresh_store_v1(fixture);
-        assert_eq!(
-            store.claim_v1(
-                fixture.authorization.authorization_id,
-                fixture.authorization.authorization_digest,
-                fixture.request.request_digest,
-                11,
-            ),
-            Ok(BootleLanternIssuanceClaimV1::Fresh)
-        );
+        assertion_rows! { assert_eq!( store.claim_v1( fixture.authorization.authorization_id, fixture.authorization.authorization_digest, fixture.request.request_digest, 11, ), Ok(BootleLanternIssuanceClaimV1::Fresh) ); }
         let error = issuer_blind_issue_once_with_rng_v1(
             &fixture.issuer,
             &fixture.context,
@@ -4055,10 +3753,7 @@ mod tests {
             &mut PanicRng,
         )
         .expect_err("completion failure must be terminal without touching RNG");
-        assert_eq!(
-            retry_error,
-            BootleLanternIssuanceErrorV1::AuthorizationConsumed
-        );
+        assertion_rows! { assert_eq!( retry_error, BootleLanternIssuanceErrorV1::AuthorizationConsumed ); }
     }
 
     #[test]
@@ -4114,42 +3809,15 @@ mod tests {
             BOOTLE_LANTERN_ISSUER_PROFILE_DESCRIPTOR_V1,
             TAIRA_BOOTLE_LANTERN_BROKER_CONTRACT_V1,
         ];
-        assert_eq!(
-            exact,
-            taira_length_framed_digest_v1(TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1, &fields)
-        );
+        assertion_rows! { assert_eq!( exact, taira_length_framed_digest_v1(TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1, &fields) ); }
         let mut substituted_fields = fields;
         substituted_fields[11] = b"substituted-issuer-profile";
-        assert_ne!(
-            exact,
-            taira_length_framed_digest_v1(
-                TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1,
-                &substituted_fields
-            )
-        );
+        assertion_rows! { assert_ne!( exact, taira_length_framed_digest_v1( TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1, &substituted_fields ) ); }
         substituted_fields = fields;
         substituted_fields[12] = b"substituted-broker-contract";
-        assert_ne!(
-            exact,
-            taira_length_framed_digest_v1(
-                TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1,
-                &substituted_fields
-            )
-        );
-        assert_eq!(
-            taira_bootle_lantern_issuer_profile_contract_digest_v1(),
-            taira_length_framed_digest_v1(
-                TAIRA_PROFILE_DIGEST_DOMAIN_V1,
-                &[BOOTLE_LANTERN_ISSUER_PROFILE_DESCRIPTOR_V1]
-            )
-        );
-        assert_eq!(
-            taira_bootle_lantern_broker_contract_digest_v1(),
-            taira_length_framed_digest_v1(
-                TAIRA_CONTRACT_DIGEST_DOMAIN_V1,
-                &[TAIRA_BOOTLE_LANTERN_BROKER_CONTRACT_V1]
-            )
-        );
+        assertion_rows! { assert_ne!( exact, taira_length_framed_digest_v1( TAIRA_QUALIFICATION_DIGEST_DOMAIN_V1, &substituted_fields ) ); }
+        assertion_rows! { assert_eq!( taira_bootle_lantern_issuer_profile_contract_digest_v1(), taira_length_framed_digest_v1( TAIRA_PROFILE_DIGEST_DOMAIN_V1, &[BOOTLE_LANTERN_ISSUER_PROFILE_DESCRIPTOR_V1] ) ); }
+        assertion_rows! { assert_eq!( taira_bootle_lantern_broker_contract_digest_v1(), taira_length_framed_digest_v1( TAIRA_CONTRACT_DIGEST_DOMAIN_V1, &[TAIRA_BOOTLE_LANTERN_BROKER_CONTRACT_V1] ) ); }
     }
 
     #[test]
@@ -4169,23 +3837,14 @@ mod tests {
             .into(),
         };
         inputs.stable_principal_digest = [7; 32];
-        assert_eq!(
-            derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs),
-            Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding)
-        );
+        assertion_rows! { assert_eq!( derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs), Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding) ); }
         inputs.stable_principal_digest =
             Sha256::digest(b"taira-shared-stable-principal-negative-fixture").into();
         inputs.authorization_lifetime_blocks =
             MAX_BOOTLE_LANTERN_AUTHORIZATION_LIFETIME_BLOCKS_V1 + 1;
-        assert_eq!(
-            derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs),
-            Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding)
-        );
+        assertion_rows! { assert_eq!( derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs), Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding) ); }
         inputs.authorization_lifetime_blocks = 300;
         inputs.policy_id = PrivacyPolicyIdV1::new([0x5a; 32]);
-        assert_eq!(
-            derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs),
-            Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding)
-        );
+        assertion_rows! { assert_eq!( derive_taira_bootle_lantern_broker_qualification_digest_v1(&inputs), Err(TairaBootleLanternBrokerQualificationErrorV1::InvalidPublicBinding) ); }
     }
 }

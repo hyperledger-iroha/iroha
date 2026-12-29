@@ -25,6 +25,19 @@
 //! `RootDirectory` plus handle-relative `FileLinkInformation` wrapper before
 //! this archive can be production-qualified there.
 
+#[cfg(test)]
+macro_rules! reputation_finalized_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
@@ -9935,38 +9948,18 @@ mod tests {
 
     #[test]
     fn retention_authority_binding_rejects_test_stale_and_substituted_identity() {
-        assert!(matches!(
-            ReputationFinalizedArchiveRetentionAuthorityBindingV1::try_new(
-                "sealed.reputation.archive.test".to_owned(),
-                7,
-                [0xA7; 32],
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidRetentionAuthorityBinding)
-        ));
-        assert!(matches!(
-            ReputationFinalizedArchiveRetentionAuthorityBindingV1::try_new(
-                "sealed.reputation.archive.primary".to_owned(),
-                0,
-                [0xA7; 32],
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidRetentionAuthorityBinding)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchiveRetentionAuthorityBindingV1::try_new( "sealed.reputation.archive.test".to_owned(), 7, [0xA7; 32], ), Err(ReputationFinalizedArchiveError::InvalidRetentionAuthorityBinding) ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchiveRetentionAuthorityBindingV1::try_new( "sealed.reputation.archive.primary".to_owned(), 0, [0xA7; 32], ), Err(ReputationFinalizedArchiveError::InvalidRetentionAuthorityBinding) ));
 
         let expected = TestRetentionAuthority::new();
         let binding = expected.binding();
         let mut substituted = TestRetentionAuthority::new();
         substituted.handle = "sealed.reputation.archive.secondary".to_owned();
-        assert!(matches!(
-            assert_retention_authority_identity(&binding, &substituted),
-            Err(ReputationFinalizedArchiveError::RetentionAuthoritySubstitution)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( assert_retention_authority_identity(&binding, &substituted), Err(ReputationFinalizedArchiveError::RetentionAuthoritySubstitution) ));
         let mut stale = TestRetentionAuthority::new();
         stale.qualification =
             ReputationFinalizedArchiveRetentionAuthorityQualificationV1::new(8, [0xA7; 32]);
-        assert!(matches!(
-            assert_retention_authority_identity(&binding, &stale),
-            Err(ReputationFinalizedArchiveError::RetentionAuthoritySubstitution)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( assert_retention_authority_identity(&binding, &stale), Err(ReputationFinalizedArchiveError::RetentionAuthoritySubstitution) ));
     }
 
     #[test]
@@ -9983,25 +9976,11 @@ mod tests {
         )
         .expect("valid first approval");
         let canonical = approval.to_canonical_bytes().expect("encode approval");
-        assert_eq!(
-            ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&canonical)
-                .expect("decode canonical approval"),
-            approval
-        );
+        reputation_finalized_exact_check!(eq => ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&canonical) .expect("decode canonical approval"), approval);
         let mut trailing = canonical;
         trailing.push(0);
-        assert!(
-            ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&trailing)
-                .is_err()
-        );
-        assert!(
-            ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&vec![
-                0;
-                RETENTION_APPROVAL_MAX_CANONICAL_BYTES_V1
-                    + 1
-            ])
-            .is_err()
-        );
+        reputation_finalized_exact_check!(bool => ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&trailing) .is_err());
+        reputation_finalized_exact_check!(bool => ReputationFinalizedArchiveRetentionApprovalRecordV1::from_canonical_bytes(&vec![ 0; RETENTION_APPROVAL_MAX_CANONICAL_BYTES_V1 + 1 ]) .is_err());
 
         authority.set_behavior(TestRetentionCasBehavior::ApplyAmbiguous);
         compare_and_read_back_retention_approval(
@@ -10023,16 +10002,7 @@ mod tests {
 
         let unchanged = TestRetentionAuthority::new();
         unchanged.set_behavior(TestRetentionCasBehavior::LeaveUnchanged);
-        assert!(matches!(
-            compare_and_read_back_retention_approval(
-                &unchanged.binding(),
-                &unchanged,
-                &proposal_network_id(&approval),
-                None,
-                &approval,
-            ),
-            Err(ReputationFinalizedArchiveError::RetentionAuthorityCasUnchanged)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( compare_and_read_back_retention_approval( &unchanged.binding(), &unchanged, &proposal_network_id(&approval), None, &approval, ), Err(ReputationFinalizedArchiveError::RetentionAuthorityCasUnchanged) ));
 
         let equivocation = TestRetentionAuthority::new();
         equivocation.set_behavior(TestRetentionCasBehavior::Equivocate);
@@ -10046,16 +10016,7 @@ mod tests {
         )
         .expect("valid competing approval");
         equivocation.set_competing(competing);
-        assert!(matches!(
-            compare_and_read_back_retention_approval(
-                &equivocation.binding(),
-                &equivocation,
-                &proposal_network_id(&approval),
-                None,
-                &approval,
-            ),
-            Err(ReputationFinalizedArchiveError::RetentionAuthorityEquivocation)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( compare_and_read_back_retention_approval( &equivocation.binding(), &equivocation, &proposal_network_id(&approval), None, &approval, ), Err(ReputationFinalizedArchiveError::RetentionAuthorityEquivocation) ));
     }
 
     fn proposal_network_id(
@@ -10609,10 +10570,7 @@ mod tests {
             publish_test_checkpoint(&archive, &projection.key);
         }
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()),
-            Err(ReputationFinalizedArchiveError::RetentionAuthorityRequired)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()), Err(ReputationFinalizedArchiveError::RetentionAuthorityRequired) ));
     }
 
     fn replace_test_checkpoint_with_recomputed_content_address(
@@ -10631,10 +10589,7 @@ mod tests {
         persisted.checkpoint_digest =
             checkpoint_content_digest(persisted.version, &persisted.checkpoint)
                 .expect("recompute test checkpoint content digest");
-        assert_ne!(
-            persisted.checkpoint_digest, original_digest,
-            "semantic checkpoint rewrite must change its content address"
-        );
+        reputation_finalized_exact_check!(ne => persisted.checkpoint_digest, original_digest, "semantic checkpoint rewrite must change its content address");
 
         let original_path = checkpoints.join(checkpoint_file_name(original_digest));
         let replacement_path = checkpoints.join(checkpoint_file_name(persisted.checkpoint_digest));
@@ -10655,10 +10610,7 @@ mod tests {
         persisted.checkpoint_digest =
             checkpoint_content_digest(persisted.version, &persisted.checkpoint)
                 .expect("recompute test checkpoint content digest");
-        assert_ne!(
-            persisted.checkpoint_digest, original_digest,
-            "checkpoint mutation must change its content address"
-        );
+        reputation_finalized_exact_check!(ne => persisted.checkpoint_digest, original_digest, "checkpoint mutation must change its content address");
 
         let original_path = checkpoints.join(checkpoint_file_name(original_digest));
         let replacement_path = checkpoints.join(checkpoint_file_name(persisted.checkpoint_digest));
@@ -10715,13 +10667,7 @@ mod tests {
             &archive_root(&duplicate_directory).join(CHECKPOINTS_DIRECTORY),
             duplicate,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&duplicate_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&duplicate_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. }) ));
 
         let (reordered_directory, mut reordered) = archive_with_two_source_checkpoint();
         reordered.checkpoint.journal_prefix_source_heads.swap(0, 1);
@@ -10729,13 +10675,7 @@ mod tests {
             &archive_root(&reordered_directory).join(CHECKPOINTS_DIRECTORY),
             reordered,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&reordered_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&reordered_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. }) ));
     }
 
     #[test]
@@ -10768,15 +10708,7 @@ mod tests {
             &archive_root(&directory).join(CHECKPOINTS_DIRECTORY),
             substituted,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "initial checkpoint source-lineage delta is incomplete or substituted",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "initial checkpoint source-lineage delta is incomplete or substituted", }) ));
 
         let (root_directory, mut substituted_root) = archive_with_two_source_checkpoint();
         substituted_root
@@ -10792,13 +10724,7 @@ mod tests {
             &archive_root(&root_directory).join(CHECKPOINTS_DIRECTORY),
             substituted_root,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&root_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::CheckpointDigestMismatch)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&root_directory), bounds(), ), Err(ReputationFinalizedArchiveError::CheckpointDigestMismatch) ));
     }
 
     fn archive_with_source_revision_checkpoint() -> (
@@ -10892,19 +10818,8 @@ mod tests {
             .expect("lock approved cleanup record") = Some(approval);
         {
             let cleaned = open_archive(&directory, bounds());
-            assert_eq!(
-                fs::read_dir(&cleaned.anchors)
-                    .expect("read cleaned anchor namespace")
-                    .count(),
-                0,
-                "the physical retention-floor anchor must already be absent"
-            );
-            assert_eq!(
-                fs::read_dir(&cleaned.checkpoints)
-                    .expect("read cleaned checkpoint namespace")
-                    .count(),
-                1
-            );
+            reputation_finalized_exact_check!(eq => fs::read_dir(&cleaned.anchors) .expect("read cleaned anchor namespace") .count(), 0, "the physical retention-floor anchor must already be absent");
+            reputation_finalized_exact_check!(eq => fs::read_dir(&cleaned.checkpoints) .expect("read cleaned checkpoint namespace") .count(), 1);
         }
         (directory, persisted, opened, resolved, terminal, authority)
     }
@@ -10938,25 +10853,10 @@ mod tests {
         );
         let omitted_binding = omitted_authority.binding();
         let omitted_kura = Kura::blank_kura_for_testing();
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_with_retention_authority(
-                archive_root(&omitted_directory),
-                bounds(),
-                &network_id(0x61),
-                omitted_kura.as_ref(),
-                &omitted_binding,
-                &omitted_authority,
-            ),
-            Err(ReputationFinalizedArchiveError::UnapprovedRetentionCheckpoint)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_with_retention_authority( archive_root(&omitted_directory), bounds(), &network_id(0x61), omitted_kura.as_ref(), &omitted_binding, &omitted_authority, ), Err(ReputationFinalizedArchiveError::UnapprovedRetentionCheckpoint) ));
         assert!(omitted_authority.load_count() > 0);
         assert_eq!(omitted_authority.cas_count(), 0);
-        assert_eq!(
-            fs::read_dir(archive_root(&omitted_directory).join(ANCHORS_DIRECTORY))
-                .expect("read omitted-history anchor namespace")
-                .count(),
-            0
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(archive_root(&omitted_directory).join(ANCHORS_DIRECTORY)) .expect("read omitted-history anchor namespace") .count(), 0);
 
         let (stale_directory, stale, opened, _resolved, mut terminal, stale_authority) =
             approved_cleaned_source_revision_checkpoint();
@@ -10969,25 +10869,10 @@ mod tests {
         );
         let stale_binding = stale_authority.binding();
         let stale_kura = Kura::blank_kura_for_testing();
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_with_retention_authority(
-                archive_root(&stale_directory),
-                bounds(),
-                &network_id(0x61),
-                stale_kura.as_ref(),
-                &stale_binding,
-                &stale_authority,
-            ),
-            Err(ReputationFinalizedArchiveError::UnapprovedRetentionCheckpoint)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_with_retention_authority( archive_root(&stale_directory), bounds(), &network_id(0x61), stale_kura.as_ref(), &stale_binding, &stale_authority, ), Err(ReputationFinalizedArchiveError::UnapprovedRetentionCheckpoint) ));
         assert!(stale_authority.load_count() > 0);
         assert_eq!(stale_authority.cas_count(), 0);
-        assert_eq!(
-            fs::read_dir(archive_root(&stale_directory).join(ANCHORS_DIRECTORY))
-                .expect("read stale-history anchor namespace")
-                .count(),
-            0
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(archive_root(&stale_directory).join(ANCHORS_DIRECTORY)) .expect("read stale-history anchor namespace") .count(), 0);
     }
 
     #[test]
@@ -11002,15 +10887,7 @@ mod tests {
             &archive_root(&omitted_directory).join(CHECKPOINTS_DIRECTORY),
             omitted,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&omitted_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "initial checkpoint source-lineage delta is incomplete or substituted",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&omitted_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "initial checkpoint source-lineage delta is incomplete or substituted", }) ));
 
         let (stale_directory, mut stale, opened, resolved, _terminal) =
             archive_with_source_revision_checkpoint();
@@ -11025,15 +10902,7 @@ mod tests {
             &archive_root(&stale_directory).join(CHECKPOINTS_DIRECTORY),
             stale,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&stale_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "initial checkpoint source-lineage delta is incomplete or substituted",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&stale_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "initial checkpoint source-lineage delta is incomplete or substituted", }) ));
     }
 
     fn successor_checkpoint_with_journal_delta(
@@ -11131,11 +11000,7 @@ mod tests {
             .expect("complete new dispute lifecycle is standalone canonical");
         validate_journal_source_head_lineage(&previous.checkpoint, &current)
             .expect("complete new dispute lifecycle extends checkpoint lineage");
-        assert_eq!(
-            current.journal_prefix_source_heads,
-            vec![resolved],
-            "the resolved revision is the authenticated latest source head"
-        );
+        reputation_finalized_exact_check!(eq => current.journal_prefix_source_heads, vec![resolved], "the resolved revision is the authenticated latest source head");
     }
 
     #[test]
@@ -11234,27 +11099,9 @@ mod tests {
             .journal_event_by_source_at_exact(&floor, resolved_source_id)
             .expect("read resolved source at reopened floor")
             .expect("reopened floor source view");
-        assert_eq!(
-            view.event
-                .expect("resolved source head survives checkpoint reopen")
-                .entry
-                .source_revision,
-            2
-        );
-        assert_eq!(
-            fs::read_dir(&reopened.checkpoints)
-                .expect("read reconciled checkpoint namespace")
-                .count(),
-            1,
-            "reopen must retain only the valid successor checkpoint"
-        );
-        assert_eq!(
-            fs::read_dir(&reopened.anchors)
-                .expect("read reconciled anchor namespace")
-                .count(),
-            0,
-            "reopen may clean physical anchors only after lineage validation succeeds"
-        );
+        reputation_finalized_exact_check!(eq => view.event .expect("resolved source head survives checkpoint reopen") .entry .source_revision, 2);
+        reputation_finalized_exact_check!(eq => fs::read_dir(&reopened.checkpoints) .expect("read reconciled checkpoint namespace") .count(), 1, "reopen must retain only the valid successor checkpoint");
+        reputation_finalized_exact_check!(eq => fs::read_dir(&reopened.anchors) .expect("read reconciled anchor namespace") .count(), 0, "reopen may clean physical anchors only after lineage validation succeeds");
     }
 
     #[test]
@@ -11311,12 +11158,7 @@ mod tests {
         )
         .expect("digest forged source summary");
 
-        assert!(matches!(
-            validate_journal_source_head_lineage(&previous.checkpoint, &forged),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "journal source-head index is missing, substituted, or lifecycle-discontinuous",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( validate_journal_source_head_lineage(&previous.checkpoint, &forged), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "journal source-head index is missing, substituted, or lifecycle-discontinuous", }) ));
     }
 
     #[test]
@@ -11331,12 +11173,7 @@ mod tests {
         omitted
             .journal_prefix_source_heads
             .retain(|event| event.entry.source_id != resolved.entry.source_id);
-        assert!(matches!(
-            validate_journal_source_head_lineage(&previous.checkpoint, &omitted),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "checkpoint source-head lineage omitted, rolled back, or substituted a source",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( validate_journal_source_head_lineage(&previous.checkpoint, &omitted), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "checkpoint source-head lineage omitted, rolled back, or substituted a source", }) ));
 
         let mut rolled_back = unchanged;
         *rolled_back
@@ -11344,12 +11181,7 @@ mod tests {
             .iter_mut()
             .find(|event| event.entry.source_id == resolved.entry.source_id)
             .expect("resolved source head exists") = opened;
-        assert!(matches!(
-            validate_journal_source_head_lineage(&previous.checkpoint, &rolled_back),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "checkpoint source-head lineage omitted, rolled back, or substituted a source",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( validate_journal_source_head_lineage(&previous.checkpoint, &rolled_back), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "checkpoint source-head lineage omitted, rolled back, or substituted a source", }) ));
     }
 
     fn archive_with_historical_source_checkpoint() -> (
@@ -11411,15 +11243,7 @@ mod tests {
             &archive_root(&hash_directory).join(CHECKPOINTS_DIRECTORY),
             substituted_hash,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&hash_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "retained feeds disagree on a finalized block hash",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&hash_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "retained feeds disagree on a finalized block hash", }) ));
 
         let (timestamp_directory, mut substituted_timestamp, source_id) =
             archive_with_historical_source_checkpoint();
@@ -11434,15 +11258,7 @@ mod tests {
             &archive_root(&timestamp_directory).join(CHECKPOINTS_DIRECTORY),
             substituted_timestamp,
         );
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open_unsealed_for_test(
-                archive_root(&timestamp_directory),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "initial checkpoint source-lineage delta is incomplete or substituted",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open_unsealed_for_test( archive_root(&timestamp_directory), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "initial checkpoint source-lineage delta is incomplete or substituted", }) ));
     }
 
     #[test]
@@ -11479,12 +11295,7 @@ mod tests {
         )
         .expect("write recommitted anchor");
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidManifest {
-                reason: "anchor journal source-head commitment does not match its reconstructed event history",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()), Err(ReputationFinalizedArchiveError::InvalidManifest { reason: "anchor journal source-head commitment does not match its reconstructed event history", }) ));
     }
 
     #[test]
@@ -11529,10 +11340,7 @@ mod tests {
         );
         let checkpoint_bytes_len =
             u64::try_from(checkpoint_bytes.len()).expect("checkpoint size fits u64");
-        assert!(
-            checkpoint_bytes_len > anchor_bytes,
-            "inline source-head snapshot must contribute to the checkpoint ceiling"
-        );
+        reputation_finalized_exact_check!(bool => checkpoint_bytes_len > anchor_bytes, "inline source-head snapshot must contribute to the checkpoint ceiling");
         let tight_bounds = ReputationFinalizedArchiveBounds::try_new(
             checkpoint_bytes_len - 1,
             bounds().max_entries(),
@@ -11542,13 +11350,7 @@ mod tests {
         assert!(anchor_bytes <= tight_bounds.max_record_bytes());
         let archive = open_archive(&directory, tight_bounds);
         let kura = Kura::blank_kura_for_testing();
-        assert!(matches!(
-            archive.prepare_kura_authenticated_compaction(&fence, kura.as_ref()),
-            Err(ReputationFinalizedArchiveError::RecordTooLarge {
-                size,
-                maximum,
-            }) if size == checkpoint_bytes_len && maximum == checkpoint_bytes_len - 1
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.prepare_kura_authenticated_compaction(&fence, kura.as_ref()), Err(ReputationFinalizedArchiveError::RecordTooLarge { size, maximum, }) if size == checkpoint_bytes_len && maximum == checkpoint_bytes_len - 1 ));
 
         let source_summary = &persisted.checkpoint.validation_summary;
         let proposal = ReputationFinalizedArchiveCompactionProposalV1::try_new(
@@ -11561,54 +11363,15 @@ mod tests {
         .expect("construct valid oversize install proposal");
         let authority = TestRetentionAuthority::new();
         let binding = authority.binding();
-        assert!(matches!(
-            archive.approve_and_install_kura_authenticated_compaction(
-                &proposal,
-                kura.as_ref(),
-                &binding,
-                &authority,
-            ),
-            Err(ReputationFinalizedArchiveError::RecordTooLarge {
-                size,
-                maximum,
-            }) if size == checkpoint_bytes_len && maximum == checkpoint_bytes_len - 1
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.approve_and_install_kura_authenticated_compaction( &proposal, kura.as_ref(), &binding, &authority, ), Err(ReputationFinalizedArchiveError::RecordTooLarge { size, maximum, }) if size == checkpoint_bytes_len && maximum == checkpoint_bytes_len - 1 ));
         assert_eq!(authority.qualification_count(), 0);
         assert_eq!(authority.load_count(), 0);
         assert_eq!(authority.cas_count(), 0);
-        assert!(
-            authority
-                .latest
-                .lock()
-                .expect("lock unmodified retention approval")
-                .is_none(),
-            "oversize install must not publish external retention state"
-        );
-        assert_eq!(
-            archive
-                .get_exact(&projection.key)
-                .expect("record ceiling failure leaves anchor queryable"),
-            Some(projection.clone())
-        );
-        assert_eq!(
-            archive
-                .retention_floor(&projection.key.network_id)
-                .expect("record ceiling failure publishes no checkpoint"),
-            None
-        );
-        assert_eq!(
-            fs::read_dir(&archive.anchors)
-                .expect("read retained anchor namespace")
-                .count(),
-            1
-        );
-        assert_eq!(
-            fs::read_dir(&archive.checkpoints)
-                .expect("read checkpoint namespace after rejected preparation")
-                .count(),
-            0,
-            "public prepare and install must fail before checkpoint publication"
-        );
+        reputation_finalized_exact_check!(bool => authority .latest .lock() .expect("lock unmodified retention approval") .is_none(), "oversize install must not publish external retention state");
+        reputation_finalized_exact_check!(eq => archive .get_exact(&projection.key) .expect("record ceiling failure leaves anchor queryable"), Some(projection.clone()));
+        reputation_finalized_exact_check!(eq => archive .retention_floor(&projection.key.network_id) .expect("record ceiling failure publishes no checkpoint"), None);
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.anchors) .expect("read retained anchor namespace") .count(), 1);
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.checkpoints) .expect("read checkpoint namespace after rejected preparation") .count(), 0, "public prepare and install must fail before checkpoint publication");
     }
 
     #[test]
@@ -11638,10 +11401,7 @@ mod tests {
         )
         .expect("write tampered successor");
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidManifest { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()), Err(ReputationFinalizedArchiveError::InvalidManifest { .. }) ));
     }
 
     #[test]
@@ -11658,13 +11418,7 @@ mod tests {
             .insert(second)
             .expect("advance archive after fence freeze");
         let kura = Kura::blank_kura_for_testing();
-        assert!(matches!(
-            archive.compact_kura_authenticated_prefix(&fence, &kura),
-            Err(ReputationFinalizedArchiveError::RetentionFenceChanged {
-                expected_generation: 1,
-                observed_generation: 2,
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.compact_kura_authenticated_prefix(&fence, &kura), Err(ReputationFinalizedArchiveError::RetentionFenceChanged { expected_generation: 1, observed_generation: 2, }) ));
     }
 
     #[test]
@@ -11716,66 +11470,21 @@ mod tests {
                 )
                 .expect_err("inject failure after the canonical checkpoint link")
         };
-        assert!(matches!(
-            error,
-            ReputationFinalizedArchiveError::NamespaceSync { ref path, .. }
-                if path == &archive.checkpoints
-        ));
-        assert_eq!(
-            fs::read_dir(&archive.anchors)
-                .expect("read anchors after injected failure")
-                .count(),
-            2,
-            "ambiguous publication must not begin physical cleanup"
-        );
-        assert_eq!(
-            archive
-                .retention_floor(&first.key.network_id)
-                .expect("read reconciled retention floor"),
-            Some(first.key.clone())
-        );
-        assert!(matches!(
-            archive.get_exact(&first.key),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
-        assert_eq!(
-            archive
-                .get_exact(&second.key)
-                .expect("read retained successor"),
-            Some(second.clone())
-        );
-        assert_eq!(
-            archive
-                .health_generation()
-                .expect("read reconciled generation"),
-            3
-        );
+        reputation_finalized_exact_check!(bool => matches!( error, ReputationFinalizedArchiveError::NamespaceSync { ref path, .. } if path == &archive.checkpoints ));
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.anchors) .expect("read anchors after injected failure") .count(), 2, "ambiguous publication must not begin physical cleanup");
+        reputation_finalized_exact_check!(eq => archive .retention_floor(&first.key.network_id) .expect("read reconciled retention floor"), Some(first.key.clone()));
+        reputation_finalized_exact_check!(bool => matches!( archive.get_exact(&first.key), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
+        reputation_finalized_exact_check!(eq => archive .get_exact(&second.key) .expect("read retained successor"), Some(second.clone()));
+        reputation_finalized_exact_check!(eq => archive .health_generation() .expect("read reconciled generation"), 3);
 
         let kura = Kura::blank_kura_for_testing();
-        assert!(matches!(
-            archive.compact_kura_authenticated_prefix(&stale_fence, &kura),
-            Err(ReputationFinalizedArchiveError::RetentionFenceChanged {
-                expected_generation: 2,
-                observed_generation: 3,
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.compact_kura_authenticated_prefix(&stale_fence, &kura), Err(ReputationFinalizedArchiveError::RetentionFenceChanged { expected_generation: 2, observed_generation: 3, }) ));
         let fresh_fence = archive
             .retention_fence_for(&second.key)
             .expect("freeze post-checkpoint fence");
         assert_eq!(fresh_fence.expected_generation(), 3);
-        assert_eq!(
-            fresh_fence.expected_checkpoint_digest(),
-            Some(checkpoint_digest)
-        );
-        assert!(matches!(
-            ReputationFinalizedArchiveRetentionFenceV1::try_new(
-                second.key.clone(),
-                fresh_fence.compact_through_anchor_digest(),
-                Some([0; 32]),
-                fresh_fence.expected_generation(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidRetentionFence { .. })
-        ));
+        reputation_finalized_exact_check!(eq => fresh_fence.expected_checkpoint_digest(), Some(checkpoint_digest));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchiveRetentionFenceV1::try_new( second.key.clone(), fresh_fence.compact_through_anchor_digest(), Some([0; 32]), fresh_fence.expected_generation(), ), Err(ReputationFinalizedArchiveError::InvalidRetentionFence { .. }) ));
         {
             let index = archive.read_index().expect("read reconciled index");
             validate_qualification_archive_boundary(
@@ -11785,44 +11494,17 @@ mod tests {
                 Some(checkpoint_digest),
             )
             .expect("qualification boundary binds the active checkpoint");
-            assert!(matches!(
-                validate_qualification_archive_boundary(&index, &first.key.network_id, 3, None,),
-                Err(
-                    ReputationFinalizedArchiveError::QualificationBoundaryChanged {
-                        boundary: "archive",
-                    }
-                )
-            ));
+            reputation_finalized_exact_check!(bool => matches!( validate_qualification_archive_boundary(&index, &first.key.network_id, 3, None,), Err( ReputationFinalizedArchiveError::QualificationBoundaryChanged { boundary: "archive", } ) ));
         }
         let mut substituted_fence = fresh_fence;
         substituted_fence.expected_checkpoint_digest = None;
-        assert!(matches!(
-            archive.compact_kura_authenticated_prefix(&substituted_fence, &kura),
-            Err(ReputationFinalizedArchiveError::InvalidRetentionFence {
-                reason: "retention fence does not bind the active checkpoint head",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.compact_kura_authenticated_prefix(&substituted_fence, &kura), Err(ReputationFinalizedArchiveError::InvalidRetentionFence { reason: "retention fence does not bind the active checkpoint head", }) ));
 
         drop(archive);
         let reopened = open_archive(&directory, bounds());
-        assert_eq!(
-            fs::read_dir(&reopened.anchors)
-                .expect("read anchors after recovery cleanup")
-                .count(),
-            1
-        );
-        assert_eq!(
-            reopened
-                .get_exact(&second.key)
-                .expect("read retained successor after reopen"),
-            Some(second)
-        );
-        assert_eq!(
-            reopened
-                .health_generation()
-                .expect("read reopened generation"),
-            3
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(&reopened.anchors) .expect("read anchors after recovery cleanup") .count(), 1);
+        reputation_finalized_exact_check!(eq => reopened .get_exact(&second.key) .expect("read retained successor after reopen"), Some(second));
+        reputation_finalized_exact_check!(eq => reopened .health_generation() .expect("read reopened generation"), 3);
     }
 
     #[test]
@@ -11859,64 +11541,21 @@ mod tests {
                 )
                 .expect_err("unrecoverable rescan must fail closed")
         };
-        assert!(matches!(
-            error,
-            ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            }
-        ));
-        assert!(matches!(
-            archive.get_exact(&first.key),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
-        assert!(matches!(
-            archive.retention_floor(&first.key.network_id),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
-        assert!(matches!(
-            archive.retention_fence_for(&first.key),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
-        assert!(matches!(
-            archive.health_generation(),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( error, ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, } ));
+        reputation_finalized_exact_check!(bool => matches!( archive.get_exact(&first.key), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
+        reputation_finalized_exact_check!(bool => matches!( archive.retention_floor(&first.key.network_id), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
+        reputation_finalized_exact_check!(bool => matches!( archive.retention_fence_for(&first.key), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
+        reputation_finalized_exact_check!(bool => matches!( archive.health_generation(), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
         let successor = sample_projection(8, [0x81; 32]);
-        assert!(matches!(
-            archive.insert(successor),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(successor), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
 
         fs::remove_file(&obstruction).expect("remove inventory obstruction");
-        assert!(matches!(
-            archive.retention_floor(&first.key.network_id),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable {
-                reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON,
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.retention_floor(&first.key.network_id), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { reason: CHECKPOINT_PUBLICATION_REOPEN_REQUIRED_REASON, }) ));
         drop(archive);
 
         let reopened = open_archive(&directory, bounds());
-        assert!(matches!(
-            reopened.get_exact(&first.key),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
-        assert_eq!(
-            reopened
-                .health_generation()
-                .expect("reopen clears the in-memory latch"),
-            2
-        );
+        reputation_finalized_exact_check!(bool => matches!( reopened.get_exact(&first.key), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
+        reputation_finalized_exact_check!(eq => reopened .health_generation() .expect("reopen clears the in-memory latch"), 2);
     }
 
     #[test]
@@ -11958,55 +11597,16 @@ mod tests {
                 .insert(second.clone())
                 .expect("insert retained anchor");
             publish_test_checkpoint(&archive, &first.key);
-            assert_eq!(
-                fs::read_dir(&archive.anchors)
-                    .expect("read pre-crash anchors")
-                    .count(),
-                2,
-                "checkpoint publication precedes unlink"
-            );
+            reputation_finalized_exact_check!(eq => fs::read_dir(&archive.anchors) .expect("read pre-crash anchors") .count(), 2, "checkpoint publication precedes unlink");
         }
 
         let reopened = open_archive(&directory, bounds());
-        assert_eq!(
-            reopened
-                .retention_floor(&first.key.network_id)
-                .expect("read retention floor"),
-            Some(first.key.clone())
-        );
-        assert_eq!(
-            reopened
-                .activation_floor(&first.key.network_id)
-                .expect("read original floor"),
-            Some(first.key.clone())
-        );
-        assert_eq!(
-            fs::read_dir(&reopened.anchors)
-                .expect("read recovered anchors")
-                .count(),
-            1,
-            "reopen finishes the checkpoint-first unlink"
-        );
-        assert!(matches!(
-            reopened.get_exact(&first.key),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
-        assert!(matches!(
-            reopened
-                .page_journal_events(&second.key, None, REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1)
-                .expect("return typed pruned boundary"),
-            ReputationFinalizedArchivePageV1::HistoryPruned { .. }
-        ));
-        assert!(matches!(
-            reopened
-                .page_journal_events(
-                    &second.key,
-                    first.journal_events.first().map(|event| event.cursor()),
-                    REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1,
-                )
-                .expect("return typed boundary for an older retained cursor"),
-            ReputationFinalizedArchivePageV1::HistoryPruned { .. }
-        ));
+        reputation_finalized_exact_check!(eq => reopened .retention_floor(&first.key.network_id) .expect("read retention floor"), Some(first.key.clone()));
+        reputation_finalized_exact_check!(eq => reopened .activation_floor(&first.key.network_id) .expect("read original floor"), Some(first.key.clone()));
+        reputation_finalized_exact_check!(eq => fs::read_dir(&reopened.anchors) .expect("read recovered anchors") .count(), 1, "reopen finishes the checkpoint-first unlink");
+        reputation_finalized_exact_check!(bool => matches!( reopened.get_exact(&first.key), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
+        reputation_finalized_exact_check!(bool => matches!( reopened .page_journal_events(&second.key, None, REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1) .expect("return typed pruned boundary"), ReputationFinalizedArchivePageV1::HistoryPruned { .. } ));
+        reputation_finalized_exact_check!(bool => matches!( reopened .page_journal_events( &second.key, first.journal_events.first().map(|event| event.cursor()), REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1, ) .expect("return typed boundary for an older retained cursor"), ReputationFinalizedArchivePageV1::HistoryPruned { .. } ));
         let page = reopened
             .page_journal_events(
                 &second.key,
@@ -12014,29 +11614,7 @@ mod tests {
                 REPUTATION_JOURNAL_QUERY_MAX_ITEMS_V1,
             )
             .expect("page retained suffix from exact compacted cursor");
-        assert_eq!(
-            page,
-            ReputationFinalizedArchivePageV1::Page {
-                events: vec![second.journal_events[2].clone()],
-                has_more: false,
-                next_after: None,
-                prefix: ReputationFinalizedFeedPrefixV1 {
-                    pruned_through: first
-                        .journal_events
-                        .last()
-                        .map(journal_event_identity)
-                        .map(event_position),
-                    rolling_prefix_digest: first
-                        .journal_events
-                        .iter()
-                        .try_fold([0; 32], |digest, event| {
-                            rolling_domain_digest(JOURNAL_PREFIX_DIGEST_DOMAIN_V1, digest, event)
-                        })
-                        .expect("digest expected journal prefix"),
-                    pruned_event_count: 2,
-                },
-            }
-        );
+        reputation_finalized_exact_check!(eq => page, ReputationFinalizedArchivePageV1::Page { events: vec![second.journal_events[2].clone()], has_more: false, next_after: None, prefix: ReputationFinalizedFeedPrefixV1 { pruned_through: first .journal_events .last() .map(journal_event_identity) .map(event_position), rolling_prefix_digest: first .journal_events .iter() .try_fold([0; 32], |digest, event| { rolling_domain_digest(JOURNAL_PREFIX_DIGEST_DOMAIN_V1, digest, event) }) .expect("digest expected journal prefix"), pruned_event_count: 2, }, });
         assert_eq!(reopened.health_generation().expect("stable generation"), 3);
     }
 
@@ -12103,55 +11681,24 @@ mod tests {
             [0x72; 32],
         )
         .expect("construct wrong-hash exact key");
-        assert_eq!(
-            reopened
-                .journal_event_by_source_at_exact(&wrong_hash, source_id)
-                .expect("wrong hash is a missing exact anchor"),
-            None
-        );
+        reputation_finalized_exact_check!(eq => reopened .journal_event_by_source_at_exact(&wrong_hash, source_id) .expect("wrong hash is a missing exact anchor"), None);
         let missing_successor = ReputationFinalizedArchiveKeyV1::try_new(
             floor.key.network_id.clone(),
             floor.key.height + 1,
             [0x81; 32],
         )
         .expect("construct missing successor key");
-        assert_eq!(
-            reopened
-                .journal_event_by_source_at_exact(&missing_successor, source_id)
-                .expect("missing retained successor is not substituted"),
-            None
-        );
+        reputation_finalized_exact_check!(eq => reopened .journal_event_by_source_at_exact(&missing_successor, source_id) .expect("missing retained successor is not substituted"), None);
         let below_floor = ReputationFinalizedArchiveKeyV1::try_new(
             floor.key.network_id.clone(),
             floor.key.height - 1,
             [0x61; 32],
         )
         .expect("construct pre-checkpoint key");
-        assert!(matches!(
-            reopened.journal_event_by_source_at_exact(&below_floor, source_id),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
-        assert!(matches!(
-            reopened.latest_journal_event_by_source_at_or_before(
-                &floor.key.network_id,
-                floor.key.height - 1,
-                source_id,
-            ),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
-        assert!(matches!(
-            reopened
-                .journal_event_by_source_at_exact(&floor.key, ReputationJournalSourceIdV1::ZERO,),
-            Err(ReputationFinalizedArchiveError::InvalidKey { .. })
-        ));
-        assert!(matches!(
-            reopened.latest_journal_event_by_source_at_or_before(
-                &floor.key.network_id,
-                0,
-                source_id,
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidKey { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( reopened.journal_event_by_source_at_exact(&below_floor, source_id), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
+        reputation_finalized_exact_check!(bool => matches!( reopened.latest_journal_event_by_source_at_or_before( &floor.key.network_id, floor.key.height - 1, source_id, ), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
+        reputation_finalized_exact_check!(bool => matches!( reopened .journal_event_by_source_at_exact(&floor.key, ReputationJournalSourceIdV1::ZERO,), Err(ReputationFinalizedArchiveError::InvalidKey { .. }) ));
+        reputation_finalized_exact_check!(bool => matches!( reopened.latest_journal_event_by_source_at_or_before( &floor.key.network_id, 0, source_id, ), Err(ReputationFinalizedArchiveError::InvalidKey { .. }) ));
         assert!("".parse::<NetworkId>().is_err());
     }
 
@@ -12209,46 +11756,10 @@ mod tests {
         }
 
         let reopened = open_archive(&directory, bounds());
-        assert_eq!(
-            reopened
-                .journal_event_by_source_at_exact(&floor.key, dispute_source_id)
-                .expect("read compacted dispute opening")
-                .expect("checkpoint floor exists")
-                .event,
-            Some(opened)
-        );
-        assert_eq!(
-            reopened
-                .journal_event_by_source_at_exact(&successor.key, dispute_source_id)
-                .expect("read retained dispute resolution")
-                .expect("retained successor exists")
-                .event,
-            Some(resolved.clone())
-        );
-        assert_eq!(
-            reopened
-                .latest_journal_event_by_source_at_or_before(
-                    &successor.key.network_id,
-                    successor.key.height,
-                    dispute_source_id,
-                )
-                .expect("select retained dispute resolution")
-                .expect("retained successor is selectable")
-                .event,
-            Some(resolved)
-        );
-        assert_eq!(
-            reopened
-                .latest_journal_event_by_source_at_or_before(
-                    &successor.key.network_id,
-                    successor.key.height,
-                    new_source_id,
-                )
-                .expect("select new retained source")
-                .expect("retained successor is selectable")
-                .event,
-            Some(new_source)
-        );
+        reputation_finalized_exact_check!(eq => reopened .journal_event_by_source_at_exact(&floor.key, dispute_source_id) .expect("read compacted dispute opening") .expect("checkpoint floor exists") .event, Some(opened));
+        reputation_finalized_exact_check!(eq => reopened .journal_event_by_source_at_exact(&successor.key, dispute_source_id) .expect("read retained dispute resolution") .expect("retained successor exists") .event, Some(resolved.clone()));
+        reputation_finalized_exact_check!(eq => reopened .latest_journal_event_by_source_at_or_before( &successor.key.network_id, successor.key.height, dispute_source_id, ) .expect("select retained dispute resolution") .expect("retained successor is selectable") .event, Some(resolved));
+        reputation_finalized_exact_check!(eq => reopened .latest_journal_event_by_source_at_or_before( &successor.key.network_id, successor.key.height, new_source_id, ) .expect("select new retained source") .expect("retained successor is selectable") .event, Some(new_source));
     }
 
     #[test]
@@ -12267,96 +11778,11 @@ mod tests {
             .latest_reconstruction_state_at_or_before(&first.key.network_id, first.key.height)
             .expect("reconstruct compacted capture predecessor")
             .expect("checkpoint state exists");
-        assert_eq!(
-            retained_capture_cursor(
-                &previous.proof_outcomes,
-                ProofOutcomeFinalizedEventV1::cursor,
-                |position| {
-                    iroha_data_model::sorafs::proof_ledger::ProofOutcomeFinalizedEventCursorV1 {
-                        sequence: position.sequence,
-                        block_height: position.block_height,
-                        block_hash: position.block_hash,
-                        event_index: position.event_index,
-                    }
-                },
-            ),
-            first
-                .proof_outcomes
-                .last()
-                .map(ProofOutcomeFinalizedEventV1::cursor)
-        );
-        assert_eq!(
-            retained_capture_cursor(
-                &previous.journal_events,
-                ReputationJournalFinalizedEventV1::cursor,
-                |position| {
-                    iroha_data_model::sorafs::reputation::ReputationJournalFinalizedEventCursorV1 {
-                        sequence: position.sequence,
-                        block_height: position.block_height,
-                        block_hash: position.block_hash,
-                        event_index: position.event_index,
-                    }
-                },
-            ),
-            first
-                .journal_events
-                .last()
-                .map(ReputationJournalFinalizedEventV1::cursor)
-        );
-        assert_eq!(
-            retained_capture_cursor(
-                &previous.repair_events,
-                RepairFinalizedEventV1::cursor,
-                |position| {
-                    iroha_data_model::sorafs::moderation_ledger::RepairFinalizedEventCursorV1 {
-                        sequence: position.sequence,
-                        block_height: position.block_height,
-                        block_hash: position.block_hash,
-                        event_index: position.event_index,
-                    }
-                },
-            ),
-            first
-                .repair_events
-                .last()
-                .map(RepairFinalizedEventV1::cursor)
-        );
-        assert_eq!(
-            retained_capture_cursor(
-                &previous.orderbook_events,
-                OrderbookFinalizedEventV1::cursor,
-                |position| {
-                    iroha_data_model::sorafs::orderbook::OrderbookFinalizedEventCursorV1 {
-                        sequence: position.sequence,
-                        block_height: position.block_height,
-                        block_hash: position.block_hash,
-                        event_index: position.event_index,
-                    }
-                },
-            ),
-            first
-                .orderbook_events
-                .last()
-                .map(OrderbookFinalizedEventV1::cursor)
-        );
-        assert_eq!(
-            retained_capture_cursor(
-                &previous.reserve_events,
-                ReserveFinalizedEventV1::cursor,
-                |position| {
-                    iroha_data_model::sorafs::reserve::ReserveFinalizedEventCursorV1 {
-                        sequence: position.sequence,
-                        block_height: position.block_height,
-                        block_hash: position.block_hash,
-                        event_index: position.event_index,
-                    }
-                },
-            ),
-            first
-                .reserve_events
-                .last()
-                .map(ReserveFinalizedEventV1::cursor)
-        );
+        reputation_finalized_exact_check!(eq => retained_capture_cursor( &previous.proof_outcomes, ProofOutcomeFinalizedEventV1::cursor, |position| { iroha_data_model::sorafs::proof_ledger::ProofOutcomeFinalizedEventCursorV1 { sequence: position.sequence, block_height: position.block_height, block_hash: position.block_hash, event_index: position.event_index, } }, ), first .proof_outcomes .last() .map(ProofOutcomeFinalizedEventV1::cursor));
+        reputation_finalized_exact_check!(eq => retained_capture_cursor( &previous.journal_events, ReputationJournalFinalizedEventV1::cursor, |position| { iroha_data_model::sorafs::reputation::ReputationJournalFinalizedEventCursorV1 { sequence: position.sequence, block_height: position.block_height, block_hash: position.block_hash, event_index: position.event_index, } }, ), first .journal_events .last() .map(ReputationJournalFinalizedEventV1::cursor));
+        reputation_finalized_exact_check!(eq => retained_capture_cursor( &previous.repair_events, RepairFinalizedEventV1::cursor, |position| { iroha_data_model::sorafs::moderation_ledger::RepairFinalizedEventCursorV1 { sequence: position.sequence, block_height: position.block_height, block_hash: position.block_hash, event_index: position.event_index, } }, ), first .repair_events .last() .map(RepairFinalizedEventV1::cursor));
+        reputation_finalized_exact_check!(eq => retained_capture_cursor( &previous.orderbook_events, OrderbookFinalizedEventV1::cursor, |position| { iroha_data_model::sorafs::orderbook::OrderbookFinalizedEventCursorV1 { sequence: position.sequence, block_height: position.block_height, block_hash: position.block_hash, event_index: position.event_index, } }, ), first .orderbook_events .last() .map(OrderbookFinalizedEventV1::cursor));
+        reputation_finalized_exact_check!(eq => retained_capture_cursor( &previous.reserve_events, ReserveFinalizedEventV1::cursor, |position| { iroha_data_model::sorafs::reserve::ReserveFinalizedEventCursorV1 { sequence: position.sequence, block_height: position.block_height, block_hash: position.block_hash, event_index: position.event_index, } }, ), first .reserve_events .last() .map(ReserveFinalizedEventV1::cursor));
 
         let next = build_captured_successor_state(
             Some(&previous),
@@ -12386,16 +11812,8 @@ mod tests {
         assert_eq!(next.reserve_events, previous.reserve_events);
         let next_key = next.key.clone();
         let authority_policy_history = vec![next.authority_policy.clone()];
-        assert_eq!(
-            archive
-                .insert_captured_state(next, authority_policy_history)
-                .expect("insert empty captured successor"),
-            ReputationFinalizedArchiveInsertOutcome::Inserted
-        );
-        assert!(matches!(
-            archive.get_exact(&next_key),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
+        reputation_finalized_exact_check!(eq => archive .insert_captured_state(next, authority_policy_history) .expect("insert empty captured successor"), ReputationFinalizedArchiveInsertOutcome::Inserted);
+        reputation_finalized_exact_check!(bool => matches!( archive.get_exact(&next_key), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
     }
 
     #[test]
@@ -12424,10 +11842,7 @@ mod tests {
             assert_eq!(next.proof_outcomes.prefix, previous.proof_outcomes.prefix);
             assert_eq!(next.journal_events.prefix, previous.journal_events.prefix);
             assert_eq!(next.repair_events.prefix, previous.repair_events.prefix);
-            assert_eq!(
-                next.orderbook_events.prefix,
-                previous.orderbook_events.prefix
-            );
+            reputation_finalized_exact_check!(eq => next.orderbook_events.prefix, previous.orderbook_events.prefix);
             assert_eq!(next.reserve_events.prefix, previous.reserve_events.prefix);
             assert_eq!(next.proof_outcomes.retained_suffix.len(), 1);
             assert_eq!(next.journal_events.retained_suffix.len(), 1);
@@ -12448,15 +11863,7 @@ mod tests {
                 .get(&(next.key.network_id.clone(), next.key.height))
                 .expect("captured successor anchor");
             assert_eq!(anchor.manifest.predecessor, Some(first.key.clone()));
-            assert_eq!(
-                anchor.manifest.predecessor_anchor_digest,
-                Some(
-                    checkpoint
-                        .persisted
-                        .checkpoint
-                        .retention_floor_anchor_digest
-                )
-            );
+            reputation_finalized_exact_check!(eq => anchor.manifest.predecessor_anchor_digest, Some( checkpoint .persisted .checkpoint .retention_floor_anchor_digest ));
             next
         };
 
@@ -12477,16 +11884,8 @@ mod tests {
         )
         .expect("rebuild exact retained capture");
         let authority_policy_history = vec![replay.authority_policy.clone()];
-        assert_eq!(
-            reopened
-                .insert_captured_state(replay, authority_policy_history)
-                .expect("replay retained capture"),
-            ReputationFinalizedArchiveInsertOutcome::ExactReplay
-        );
-        assert!(matches!(
-            reopened.get_exact(&next.key),
-            Err(ReputationFinalizedArchiveError::HistoryPruned { .. })
-        ));
+        reputation_finalized_exact_check!(eq => reopened .insert_captured_state(replay, authority_policy_history) .expect("replay retained capture"), ReputationFinalizedArchiveInsertOutcome::ExactReplay);
+        reputation_finalized_exact_check!(bool => matches!( reopened.get_exact(&next.key), Err(ReputationFinalizedArchiveError::HistoryPruned { .. }) ));
     }
 
     #[test]
@@ -12508,27 +11907,13 @@ mod tests {
 
         let mut gapped = captured_all_feed_successor(&previous, 8, [0x81; 32]);
         gapped.journal_events[0].sequence = 3;
-        assert!(matches!(
-            build_captured_successor_state(
-                Some(&previous),
-                gapped,
-                std::slice::from_ref(&previous.authority_policy),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( build_captured_successor_state( Some(&previous), gapped, std::slice::from_ref(&previous.authority_policy), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. }) ));
 
         let mut forked = captured_all_feed_successor(&previous, 8, [0x81; 32]);
         forked.proof_outcomes[0].block_height = first.key.height;
         forked.proof_outcomes[0].block_hash = [0x72; 32];
         forked.proof_outcomes[0].event_index = 1;
-        assert!(matches!(
-            build_captured_successor_state(
-                Some(&previous),
-                forked,
-                std::slice::from_ref(&previous.authority_policy),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( build_captured_successor_state( Some(&previous), forked, std::slice::from_ref(&previous.authority_policy), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. }) ));
 
         let mut substituted = previous.clone();
         substituted
@@ -12554,14 +11939,7 @@ mod tests {
             reserve_events: Vec::new(),
             reserve_providers: substituted.reserve_providers.clone(),
         };
-        assert!(matches!(
-            build_captured_successor_state(
-                Some(&substituted),
-                empty,
-                std::slice::from_ref(&substituted.authority_policy),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( build_captured_successor_state( Some(&substituted), empty, std::slice::from_ref(&substituted.authority_policy), ), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { .. }) ));
 
         let mut future_prefix = previous;
         let future_cursor = future_prefix
@@ -12572,12 +11950,7 @@ mod tests {
             .expect("journal prefix cursor");
         future_cursor.block_height = first.key.height + 1;
         future_cursor.block_hash = [0x81; 32];
-        assert!(matches!(
-            future_prefix.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "feed prefix terminal cursor crosses or disagrees with its retention-floor anchor",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( future_prefix.validate(), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "feed prefix terminal cursor crosses or disagrees with its retention-floor anchor", }) ));
     }
 
     #[test]
@@ -12615,12 +11988,7 @@ mod tests {
         let replacement_path =
             replace_test_checkpoint_with_recomputed_content_address(&checkpoints, persisted);
         assert!(replacement_path.is_file());
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&future_directory), bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "feed prefix terminal cursor crosses or disagrees with its retention-floor anchor",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&future_directory), bounds()), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "feed prefix terminal cursor crosses or disagrees with its retention-floor anchor", }) ));
 
         let cross_feed_directory = tempdir().expect("create cross-feed-prefix archive directory");
         let first = projection_with_all_feeds(7, [0x71; 32]);
@@ -12653,12 +12021,7 @@ mod tests {
         let replacement_path =
             replace_test_checkpoint_with_recomputed_content_address(&checkpoints, persisted);
         assert!(replacement_path.is_file());
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&cross_feed_directory), bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "retained feeds disagree on a finalized block hash",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&cross_feed_directory), bounds()), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "retained feeds disagree on a finalized block hash", }) ));
     }
 
     #[test]
@@ -12685,10 +12048,7 @@ mod tests {
             norito::to_bytes(&persisted).expect("encode tampered checkpoint"),
         )
         .expect("write tampered checkpoint");
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&tampered_directory), bounds()),
-            Err(ReputationFinalizedArchiveError::CheckpointDigestMismatch)
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&tampered_directory), bounds()), Err(ReputationFinalizedArchiveError::CheckpointDigestMismatch) ));
 
         let gc_directory = tempdir().expect("create policy-GC archive directory");
         let first = sample_projection(7, [0x71; 32]);
@@ -12712,25 +12072,12 @@ mod tests {
             archive
                 .insert(second.clone())
                 .expect("insert rotated policy anchor");
-            assert_eq!(
-                fs::read_dir(&archive.policies)
-                    .expect("read policies before GC")
-                    .count(),
-                2
-            );
+            reputation_finalized_exact_check!(eq => fs::read_dir(&archive.policies) .expect("read policies before GC") .count(), 2);
             publish_test_checkpoint(&archive, &second.key);
         }
         let reopened = open_archive(&gc_directory, bounds());
-        assert_eq!(
-            fs::read_dir(&reopened.policies)
-                .expect("read policies after GC")
-                .count(),
-            1
-        );
-        assert_eq!(
-            reopened.health_generation().expect("stable GC generation"),
-            3
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(&reopened.policies) .expect("read policies after GC") .count(), 1);
+        reputation_finalized_exact_check!(eq => reopened.health_generation().expect("stable GC generation"), 3);
     }
 
     #[test]
@@ -12738,24 +12085,9 @@ mod tests {
         let directory = tempdir().expect("create archive directory");
         let archive = open_archive(&directory, bounds());
         let projection = sample_projection(7, [0x71; 32]);
-        assert_eq!(
-            archive
-                .insert(projection.clone())
-                .expect("insert projection"),
-            ReputationFinalizedArchiveInsertOutcome::Inserted
-        );
-        assert_eq!(
-            archive
-                .insert(projection.clone())
-                .expect("accept exact replay"),
-            ReputationFinalizedArchiveInsertOutcome::ExactReplay
-        );
-        assert_eq!(
-            archive
-                .get_exact(&projection.key)
-                .expect("read exact projection"),
-            Some(projection.clone())
-        );
+        reputation_finalized_exact_check!(eq => archive .insert(projection.clone()) .expect("insert projection"), ReputationFinalizedArchiveInsertOutcome::Inserted);
+        reputation_finalized_exact_check!(eq => archive .insert(projection.clone()) .expect("accept exact replay"), ReputationFinalizedArchiveInsertOutcome::ExactReplay);
+        reputation_finalized_exact_check!(eq => archive .get_exact(&projection.key) .expect("read exact projection"), Some(projection.clone()));
 
         let missing = ReputationFinalizedArchiveKeyV1::try_new(
             projection.key.network_id.clone(),
@@ -12779,18 +12111,8 @@ mod tests {
 
         let reopened = open_archive(&directory, bounds());
         assert_eq!(reopened.health_generation().expect("indexed generation"), 2);
-        assert_eq!(
-            reopened
-                .latest_at_or_before(&first.key.network_id, 8)
-                .expect("select bounded anchor"),
-            Some(first)
-        );
-        assert_eq!(
-            reopened
-                .latest_at_or_before(&second.key.network_id, 9)
-                .expect("select latest anchor"),
-            Some(second)
-        );
+        reputation_finalized_exact_check!(eq => reopened .latest_at_or_before(&first.key.network_id, 8) .expect("select bounded anchor"), Some(first));
+        reputation_finalized_exact_check!(eq => reopened .latest_at_or_before(&second.key.network_id, 9) .expect("select latest anchor"), Some(second));
     }
 
     #[test]
@@ -12810,25 +12132,14 @@ mod tests {
                 .latest_at_or_before_with_policy_history(&third.key.network_id, third.key.height)
                 .expect("read latest policy history")
                 .expect("latest projection exists");
-            assert_eq!(
-                history,
-                vec![
-                    first.authority_policy.clone(),
-                    second.authority_policy.clone(),
-                    third.authority_policy.clone(),
-                ]
-            );
+            reputation_finalized_exact_check!(eq => history, vec![ first.authority_policy.clone(), second.authority_policy.clone(), third.authority_policy.clone(), ]);
             publish_test_checkpoint(&archive, &third.key);
         }
 
         let archive = open_archive(&directory, bounds());
         {
             let index = archive.read_index().expect("read restarted index");
-            assert_eq!(
-                index.policies.len(),
-                3,
-                "checkpoint GC must retain the complete active predecessor closure"
-            );
+            reputation_finalized_exact_check!(eq => index.policies.len(), 3, "checkpoint GC must retain the complete active predecessor closure");
         }
         let mut successor = sample_projection(10, [0xA1; 32]);
         successor.authority_policy = third.authority_policy.clone();
@@ -12843,14 +12154,7 @@ mod tests {
             .expect("read restarted policy history")
             .expect("successor exists");
         assert_eq!(selected, successor);
-        assert_eq!(
-            history,
-            vec![
-                first.authority_policy,
-                second.authority_policy,
-                third.authority_policy,
-            ]
-        );
+        reputation_finalized_exact_check!(eq => history, vec![ first.authority_policy, second.authority_policy, third.authority_policy, ]);
     }
 
     #[test]
@@ -12898,23 +12202,9 @@ mod tests {
         }
 
         let reopened = open_archive(&directory, bounds());
-        assert_eq!(
-            reopened
-                .latest_reconstruction_state_at_or_before(&next.key.network_id, next.key.height)
-                .expect("reconstruct revision-jump capture")
-                .expect("revision-jump capture exists"),
-            next
-        );
+        reputation_finalized_exact_check!(eq => reopened .latest_reconstruction_state_at_or_before(&next.key.network_id, next.key.height) .expect("reconstruct revision-jump capture") .expect("revision-jump capture exists"), next);
         let index = reopened.read_index().expect("read recovered policy index");
-        assert_eq!(
-            resolve_authority_policy_history(
-                &index,
-                &authority_policy_history[2],
-                first.finalized_at_unix_ms + 1,
-            )
-            .expect("recover complete authority-policy history"),
-            authority_policy_history
-        );
+        reputation_finalized_exact_check!(eq => resolve_authority_policy_history( &index, &authority_policy_history[2], first.finalized_at_unix_ms + 1, ) .expect("recover complete authority-policy history"), authority_policy_history);
     }
 
     #[test]
@@ -12962,12 +12252,7 @@ mod tests {
             &divergent_history,
         )
         .expect_err("divergent revision-two lineage must fail closed");
-        assert!(matches!(
-            error,
-            ReputationFinalizedArchiveError::InvalidProjection {
-                reason: "authority policy history substitutes the previous active record",
-            }
-        ));
+        reputation_finalized_exact_check!(bool => matches!( error, ReputationFinalizedArchiveError::InvalidProjection { reason: "authority policy history substitutes the previous active record", } ));
     }
 
     #[test]
@@ -12990,10 +12275,7 @@ mod tests {
             .expect("remove predecessor artifact");
         }
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()),
-            Err(ReputationFinalizedArchiveError::MissingPolicy { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()), Err(ReputationFinalizedArchiveError::MissingPolicy { .. }) ));
     }
 
     #[test]
@@ -13039,12 +12321,7 @@ mod tests {
                 .expect("publish substituted predecessor");
         }
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidCheckpoint {
-                reason: "checkpoint authority-policy history commitment was substituted",
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(archive_root(&directory), bounds()), Err(ReputationFinalizedArchiveError::InvalidCheckpoint { reason: "checkpoint authority-policy history commitment was substituted", }) ));
     }
 
     #[test]
@@ -13054,29 +12331,14 @@ mod tests {
         let second = sample_projection(9, [0x91; 32]);
         {
             let archive = open_archive(&directory, bounds());
-            assert_eq!(
-                archive
-                    .activation_floor(&first.key.network_id)
-                    .expect("read empty activation floor"),
-                None
-            );
+            reputation_finalized_exact_check!(eq => archive .activation_floor(&first.key.network_id) .expect("read empty activation floor"), None);
             archive.insert(first.clone()).expect("insert first");
             archive.insert(second).expect("insert second");
-            assert_eq!(
-                archive
-                    .activation_floor(&first.key.network_id)
-                    .expect("read activation floor"),
-                Some(first.key.clone())
-            );
+            reputation_finalized_exact_check!(eq => archive .activation_floor(&first.key.network_id) .expect("read activation floor"), Some(first.key.clone()));
         }
 
         let reopened = open_archive(&directory, bounds());
-        assert_eq!(
-            reopened
-                .activation_floor(&first.key.network_id)
-                .expect("read restarted activation floor"),
-            Some(first.key)
-        );
+        reputation_finalized_exact_check!(eq => reopened .activation_floor(&first.key.network_id) .expect("read restarted activation floor"), Some(first.key));
     }
 
     #[test]
@@ -13094,18 +12356,8 @@ mod tests {
         reopened
             .require_contiguous_capture_key(&projection.key)
             .expect("same Kura-authenticated key remains admissible on replay");
-        assert_eq!(
-            reopened
-                .insert(projection.clone())
-                .expect("reconcile exact archived projection"),
-            ReputationFinalizedArchiveInsertOutcome::ExactReplay
-        );
-        assert_eq!(
-            reopened
-                .get_exact(&projection.key)
-                .expect("read reconciled projection"),
-            Some(projection)
-        );
+        reputation_finalized_exact_check!(eq => reopened .insert(projection.clone()) .expect("reconcile exact archived projection"), ReputationFinalizedArchiveInsertOutcome::ExactReplay);
+        reputation_finalized_exact_check!(eq => reopened .get_exact(&projection.key) .expect("read reconciled projection"), Some(projection));
     }
 
     #[test]
@@ -13124,28 +12376,14 @@ mod tests {
             .expect("contiguous activation coverage");
 
         let gapped = vec![contiguous[0].clone(), contiguous[2].clone()];
-        assert!(matches!(
-            validate_contiguous_archive_coverage(&network_id, &gapped),
-            Err(ReputationFinalizedArchiveError::ArchiveCoverageGap {
-                missing_height: 8,
-                observed_height: 9,
-                ..
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( validate_contiguous_archive_coverage(&network_id, &gapped), Err(ReputationFinalizedArchiveError::ArchiveCoverageGap { missing_height: 8, observed_height: 9, .. }) ));
 
         let directory = tempdir().expect("create archive directory");
         let archive = open_archive(&directory, bounds());
         archive
             .insert(sample_projection(7, [0x71; 32]))
             .expect("insert activation floor");
-        assert!(matches!(
-            archive.require_contiguous_capture_key(&key(9, 0x91)),
-            Err(ReputationFinalizedArchiveError::ArchiveCoverageGap {
-                missing_height: 8,
-                observed_height: 9,
-                ..
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.require_contiguous_capture_key(&key(9, 0x91)), Err(ReputationFinalizedArchiveError::ArchiveCoverageGap { missing_height: 8, observed_height: 9, .. }) ));
     }
 
     #[test]
@@ -13185,46 +12423,10 @@ mod tests {
         assert!(pages.is_empty());
 
         let mut invalid_budget = ProjectionCaptureBudget::new(0);
-        assert!(matches!(
-            collect_capture_pages(
-                "bounded rows",
-                None,
-                &mut invalid_budget,
-                |_| Ok(CapturePage {
-                    rows: vec![1_u64],
-                    has_more: false,
-                    next_after: None,
-                }),
-                |row| *row,
-            ),
-            Err(
-                ReputationFinalizedArchiveError::ProjectionCaptureBudgetExceeded {
-                    projection: "bounded rows",
-                    ..
-                }
-            )
-        ));
+        reputation_finalized_exact_check!(bool => matches!( collect_capture_pages( "bounded rows", None, &mut invalid_budget, |_| Ok(CapturePage { rows: vec![1_u64], has_more: false, next_after: None, }), |row| *row, ), Err( ReputationFinalizedArchiveError::ProjectionCaptureBudgetExceeded { projection: "bounded rows", .. } ) ));
 
         let mut continuation_budget = ProjectionCaptureBudget::new(1 << 20);
-        assert!(matches!(
-            collect_capture_pages(
-                "bad continuation",
-                None,
-                &mut continuation_budget,
-                |_| Ok(CapturePage {
-                    rows: vec![1_u64],
-                    has_more: true,
-                    next_after: Some(2),
-                }),
-                |row| *row,
-            ),
-            Err(
-                ReputationFinalizedArchiveError::ProjectionCapturePagination {
-                    projection: "bad continuation",
-                    reason: "capture continuation differs from the terminal row",
-                }
-            )
-        ));
+        reputation_finalized_exact_check!(bool => matches!( collect_capture_pages( "bad continuation", None, &mut continuation_budget, |_| Ok(CapturePage { rows: vec![1_u64], has_more: true, next_after: Some(2), }), |row| *row, ), Err( ReputationFinalizedArchiveError::ProjectionCapturePagination { projection: "bad continuation", reason: "capture continuation differs from the terminal row", } ) ));
     }
 
     #[cfg(any(unix, windows))]
@@ -13235,10 +12437,7 @@ mod tests {
         let first =
             ReputationFinalizedArchive::try_open(&root, bounds()).expect("open first archive");
 
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(&root, bounds()),
-            Err(ReputationFinalizedArchiveError::WriterBusy { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(&root, bounds()), Err(ReputationFinalizedArchiveError::WriterBusy { .. }) ));
 
         drop(first);
         ReputationFinalizedArchive::try_open(root, bounds())
@@ -13295,10 +12494,7 @@ mod tests {
         let second_path = archive.record_path(&second.key).expect("second path");
         fs::copy(second_path, first_path).expect("substitute canonical second record");
 
-        assert!(matches!(
-            archive.get_exact(&first.key),
-            Err(ReputationFinalizedArchiveError::ExactKeyMismatch { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.get_exact(&first.key), Err(ReputationFinalizedArchiveError::ExactKeyMismatch { .. }) ));
     }
 
     #[test]
@@ -13306,10 +12502,7 @@ mod tests {
         let directory = tempdir().expect("create archive directory");
         let tiny = ReputationFinalizedArchiveBounds::try_new(32, 1, 32).expect("valid tiny bounds");
         let archive = open_archive(&directory, tiny);
-        assert!(matches!(
-            archive.insert(sample_projection(7, [0x71; 32])),
-            Err(ReputationFinalizedArchiveError::RecordTooLarge { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(sample_projection(7, [0x71; 32])), Err(ReputationFinalizedArchiveError::RecordTooLarge { .. }) ));
 
         let directory = tempdir().expect("create second archive directory");
         let one_record = ReputationFinalizedArchiveBounds::try_new(1 << 20, 1, 2 << 20)
@@ -13318,10 +12511,7 @@ mod tests {
         archive
             .insert(sample_projection(7, [0x71; 32]))
             .expect("insert first projection");
-        assert!(matches!(
-            archive.insert(sample_projection(8, [0x81; 32])),
-            Err(ReputationFinalizedArchiveError::RetentionRequired { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(sample_projection(8, [0x81; 32])), Err(ReputationFinalizedArchiveError::RetentionRequired { .. }) ));
     }
 
     #[test]
@@ -13349,10 +12539,7 @@ mod tests {
         };
 
         let archive = open_archive(&directory, one_per_namespace);
-        assert!(
-            orphan_path.is_file(),
-            "restart retains immutable policy bytes"
-        );
+        reputation_finalized_exact_check!(bool => orphan_path.is_file(), "restart retains immutable policy bytes");
         {
             let index = archive.read_index().expect("read restarted index");
             assert_eq!(index.anchor_count, 0);
@@ -13360,10 +12547,7 @@ mod tests {
             assert_eq!(index.total_bytes, orphan_bytes);
             assert!(index.policies.contains_key(&orphan_digest));
         }
-        assert!(matches!(
-            archive.health_generation(),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.health_generation(), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { .. }) ));
 
         let mut different_policy = projection.clone();
         let mut different_body = different_policy.authority_policy.policy.clone();
@@ -13374,14 +12558,7 @@ mod tests {
             1_700_000_000_000,
         )
         .expect("construct different genesis policy");
-        assert!(matches!(
-            archive.insert(different_policy),
-            Err(ReputationFinalizedArchiveError::RetentionRequired {
-                proposed_policy_entries: 2,
-                maximum_policy_entries: 1,
-                ..
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(different_policy), Err(ReputationFinalizedArchiveError::RetentionRequired { proposed_policy_entries: 2, maximum_policy_entries: 1, .. }) ));
 
         archive
             .insert(projection.clone())
@@ -13393,12 +12570,7 @@ mod tests {
             assert_eq!(index.policies.len(), 1);
             assert!(index.total_bytes > orphan_bytes);
         }
-        assert_eq!(
-            archive
-                .health_generation()
-                .expect("referenced anchor qualifies archive"),
-            1
-        );
+        reputation_finalized_exact_check!(eq => archive .health_generation() .expect("referenced anchor qualifies archive"), 1);
 
         let mut successor = projection;
         successor.key = ReputationFinalizedArchiveKeyV1::try_new(
@@ -13408,14 +12580,7 @@ mod tests {
         )
         .expect("construct successor key");
         successor.finalized_at_unix_ms += 1;
-        assert!(matches!(
-            archive.insert(successor),
-            Err(ReputationFinalizedArchiveError::RetentionRequired {
-                proposed_entries: 2,
-                maximum_entries: 1,
-                ..
-            })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(successor), Err(ReputationFinalizedArchiveError::RetentionRequired { proposed_entries: 2, maximum_entries: 1, .. }) ));
     }
 
     #[test]
@@ -13427,14 +12592,8 @@ mod tests {
 
         let mut conflict = original.clone();
         conflict.finalized_at_unix_ms += 1;
-        assert!(matches!(
-            archive.insert(conflict),
-            Err(ReputationFinalizedArchiveError::ConflictingProjection { .. })
-        ));
-        assert!(matches!(
-            archive.insert(sample_projection(7, [0x72; 32])),
-            Err(ReputationFinalizedArchiveError::FinalizedFork { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(conflict), Err(ReputationFinalizedArchiveError::ConflictingProjection { .. }) ));
+        reputation_finalized_exact_check!(bool => matches!( archive.insert(sample_projection(7, [0x72; 32])), Err(ReputationFinalizedArchiveError::FinalizedFork { .. }) ));
     }
 
     #[test]
@@ -13487,18 +12646,8 @@ mod tests {
             })
             .expect("sum compact anchor bytes");
         assert!(compact_anchor_bytes < full_projection_bytes);
-        assert_eq!(
-            fs::read_dir(&archive.policies)
-                .expect("read policy directory")
-                .count(),
-            1
-        );
-        assert_eq!(
-            archive
-                .get_exact(&latest.key)
-                .expect("reconstruct compact tip"),
-            Some(latest)
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.policies) .expect("read policy directory") .count(), 1);
+        reputation_finalized_exact_check!(eq => archive .get_exact(&latest.key) .expect("reconstruct compact tip"), Some(latest));
         assert_eq!(archive.health_generation().expect("live generation"), 8);
     }
 
@@ -13528,27 +12677,10 @@ mod tests {
                 Some(&second.key),
             )
             .expect("load provider delta");
-        assert_eq!(
-            persisted.delta.reserve_provider_removals,
-            vec![ProviderId::new([0x21; 32])]
-        );
-        assert_eq!(
-            persisted
-                .delta
-                .reserve_provider_upserts
-                .iter()
-                .map(|account| account.terms.provider_id)
-                .collect::<Vec<_>>(),
-            vec![ProviderId::new([0x31; 32]), ProviderId::new([0x41; 32])]
-        );
-        assert_eq!(
-            archive.get_exact(&first.key).expect("reconstruct base"),
-            Some(first)
-        );
-        assert_eq!(
-            archive.get_exact(&second.key).expect("reconstruct delta"),
-            Some(second)
-        );
+        reputation_finalized_exact_check!(eq => persisted.delta.reserve_provider_removals, vec![ProviderId::new([0x21; 32])]);
+        reputation_finalized_exact_check!(eq => persisted .delta .reserve_provider_upserts .iter() .map(|account| account.terms.provider_id) .collect::<Vec<_>>(), vec![ProviderId::new([0x31; 32]), ProviderId::new([0x41; 32])]);
+        reputation_finalized_exact_check!(eq => archive.get_exact(&first.key).expect("reconstruct base"), Some(first));
+        reputation_finalized_exact_check!(eq => archive.get_exact(&second.key).expect("reconstruct delta"), Some(second));
     }
 
     #[test]
@@ -13564,55 +12696,37 @@ mod tests {
         cross_feed
             .orderbook_events
             .push(orderbook_event(7, [0x72; 32]));
-        assert!(matches!(
-            cross_feed.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( cross_feed.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
 
         let mut invalid_debt = sample_projection(8, [0x81; 32]);
         let mut account = reserve_account(0x31, 1);
         account.debt_principal = XorQuantity::try_from_micro(2_000_000_000).expect("debt fixture");
         invalid_debt.reserve_providers.push(account);
-        assert!(matches!(
-            invalid_debt.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( invalid_debt.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
 
         let mut invalid_interest = sample_projection(8, [0x81; 32]);
         let mut account = reserve_account(0x31, 1);
         account.accrued_interest = XorQuantity::try_from_micro(1).expect("interest fixture");
         invalid_interest.reserve_providers.push(account);
-        assert!(matches!(
-            invalid_interest.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( invalid_interest.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
 
         let mut invalid_pending = sample_projection(8, [0x81; 32]);
         let mut account = reserve_account(0x31, 1);
         account.pending_movements = RESERVE_MAX_PENDING_MOVEMENTS_V1 + 1;
         invalid_pending.reserve_providers.push(account);
-        assert!(matches!(
-            invalid_pending.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( invalid_pending.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
 
         let mut invalid_appeals = sample_projection(8, [0x81; 32]);
         let mut account = reserve_account(0x31, 1);
         account.open_appeals = RESERVE_MAX_OPEN_APPEALS_V1 + 1;
         invalid_appeals.reserve_providers.push(account);
-        assert!(matches!(
-            invalid_appeals.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( invalid_appeals.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
 
         let mut invalid_timestamp = sample_projection(8, [0x81; 32]);
         let mut account = reserve_account(0x31, 1);
         account.updated_at_unix = 1_800_000_000;
         invalid_timestamp.reserve_providers.push(account);
-        assert!(matches!(
-            invalid_timestamp.validate(),
-            Err(ReputationFinalizedArchiveError::InvalidProjection { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( invalid_timestamp.validate(), Err(ReputationFinalizedArchiveError::InvalidProjection { .. }) ));
     }
 
     #[test]
@@ -13673,10 +12787,7 @@ mod tests {
         fs::write(&staged_path, b"partial canonical artifact").expect("write staged crash file");
         let reopened = open_archive(&directory, bounds());
         assert!(!staged_path.exists());
-        assert!(matches!(
-            reopened.health_generation(),
-            Err(ReputationFinalizedArchiveError::ArchiveUnavailable { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( reopened.health_generation(), Err(ReputationFinalizedArchiveError::ArchiveUnavailable { .. }) ));
     }
 
     #[cfg(unix)]
@@ -13699,19 +12810,11 @@ mod tests {
 
         fs::write(&staged, bytes).expect("write linked staged policy");
         fs::hard_link(&staged, &target).expect("link canonical policy target");
-        assert_eq!(
-            fs::metadata(&staged).expect("read staged metadata").nlink(),
-            2
-        );
+        reputation_finalized_exact_check!(eq => fs::metadata(&staged).expect("read staged metadata").nlink(), 2);
 
         let reopened = open_archive(&directory, bounds());
         assert!(!staged.exists());
-        assert_eq!(
-            fs::metadata(&target)
-                .expect("read recovered target metadata")
-                .nlink(),
-            1
-        );
+        reputation_finalized_exact_check!(eq => fs::metadata(&target) .expect("read recovered target metadata") .nlink(), 1);
         let index = reopened.read_index().expect("read recovered index");
         assert_eq!(index.anchor_count, 0);
         assert_eq!(index.policy_count, 1);
@@ -13764,14 +12867,8 @@ mod tests {
                 )
             };
             result.expect("descriptor-relative publication survives path substitution");
-            assert_eq!(
-                fs::read(moved.join(&target_name)).expect("read bound publication"),
-                phase.as_bytes()
-            );
-            assert!(
-                !external.join(&target_name).exists(),
-                "replacement namespace must remain untouched"
-            );
+            reputation_finalized_exact_check!(eq => fs::read(moved.join(&target_name)).expect("read bound publication"), phase.as_bytes());
+            reputation_finalized_exact_check!(bool => !external.join(&target_name).exists(), "replacement namespace must remain untouched");
         }
     }
 
@@ -13797,29 +12894,9 @@ mod tests {
             &original,
         )
         .expect("accept byte-identical publication");
-        assert!(matches!(
-            publish_immutable_bytes(
-                &archive.anchors,
-                archive.anchors_identity,
-                &target,
-                &[0x42; 32],
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidStorage { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( publish_immutable_bytes( &archive.anchors, archive.anchors_identity, &target, &[0x42; 32], ), Err(ReputationFinalizedArchiveError::InvalidStorage { .. }) ));
         assert_eq!(fs::read(&target).expect("read immutable target"), original);
-        assert_eq!(
-            fs::read_dir(&archive.anchors)
-                .expect("read archive directory")
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with(STAGED_FILE_PREFIX))
-                })
-                .count(),
-            0
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.anchors) .expect("read archive directory") .filter_map(Result::ok) .filter(|entry| { entry .file_name() .to_str() .is_some_and(|name| name.starts_with(STAGED_FILE_PREFIX)) }) .count(), 0);
     }
 
     #[cfg(windows)]
@@ -13829,39 +12906,17 @@ mod tests {
         let archive = open_archive(&directory, bounds());
         let target = archive.anchors.join("unsupported.anchor.to");
 
-        assert!(matches!(
-            publish_immutable_bytes(
-                &archive.anchors,
-                archive.anchors_identity,
-                &target,
-                b"must not be written",
-            ),
-            Err(ReputationFinalizedArchiveError::UnsupportedPlatform { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( publish_immutable_bytes( &archive.anchors, archive.anchors_identity, &target, b"must not be written", ), Err(ReputationFinalizedArchiveError::UnsupportedPlatform { .. }) ));
         assert!(!target.exists());
-        assert_eq!(
-            fs::read_dir(&archive.anchors)
-                .expect("read archive directory")
-                .count(),
-            0
-        );
+        reputation_finalized_exact_check!(eq => fs::read_dir(&archive.anchors) .expect("read archive directory") .count(), 0);
     }
 
     #[test]
     fn storage_root_rejects_relative_parent_and_symlink_ancestry() {
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open("relative/archive", bounds()),
-            Err(ReputationFinalizedArchiveError::InvalidStorage { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open("relative/archive", bounds()), Err(ReputationFinalizedArchiveError::InvalidStorage { .. }) ));
         let directory = tempdir().expect("create archive directory");
         let root = archive_root(&directory);
-        assert!(matches!(
-            ReputationFinalizedArchive::try_open(
-                root.join("child").join("..").join("archive"),
-                bounds(),
-            ),
-            Err(ReputationFinalizedArchiveError::InvalidStorage { .. })
-        ));
+        reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open( root.join("child").join("..").join("archive"), bounds(), ), Err(ReputationFinalizedArchiveError::InvalidStorage { .. }) ));
 
         #[cfg(unix)]
         {
@@ -13871,10 +12926,7 @@ mod tests {
             fs::create_dir(&direct).expect("create direct ancestor");
             let alias = root.join("alias");
             symlink(&direct, &alias).expect("create ancestor symlink");
-            assert!(matches!(
-                ReputationFinalizedArchive::try_open(alias.join("archive"), bounds()),
-                Err(ReputationFinalizedArchiveError::InvalidStorage { .. })
-            ));
+            reputation_finalized_exact_check!(bool => matches!( ReputationFinalizedArchive::try_open(alias.join("archive"), bounds()), Err(ReputationFinalizedArchiveError::InvalidStorage { .. }) ));
         }
     }
 
@@ -13895,20 +12947,11 @@ mod tests {
         let decoded: PersistedReputationFinalizedAnchorV1 =
             decode_from_bytes_with_limits(&bytes, bounds().decode_limits())
                 .expect("decode canonical record");
-        assert_eq!(
-            norito::to_bytes(&decoded).expect("re-encode canonical record"),
-            bytes
-        );
+        reputation_finalized_exact_check!(eq => norito::to_bytes(&decoded).expect("re-encode canonical record"), bytes);
         assert_eq!(decoded.manifest.key, projection.key);
-        assert_eq!(
-            decoded.manifest.high_water_marks,
-            ReputationFeedHighWaterMarksV1::default()
-        );
+        reputation_finalized_exact_check!(eq => decoded.manifest.high_water_marks, ReputationFeedHighWaterMarksV1::default());
         assert_eq!(decoded.manifest.journal_source_head_count, 0);
-        assert_eq!(
-            decoded.manifest.journal_source_head_root,
-            journal_prefix_source_head_root(&[]).expect("digest empty source-head set")
-        );
+        reputation_finalized_exact_check!(eq => decoded.manifest.journal_source_head_root, journal_prefix_source_head_root(&[]).expect("digest empty source-head set"));
         assert_eq!(decoded.delta, ReputationFinalizedAnchorDeltaV1::default());
     }
 }

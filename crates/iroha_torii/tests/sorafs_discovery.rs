@@ -2,6 +2,18 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 #![cfg(feature = "app_api")]
 
+macro_rules! sorafs_discovery_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::TryInto,
@@ -140,10 +152,7 @@ fn storage_temp_data_dir(temp_dir: &TempDir) -> PathBuf {
 fn sorafs_storage_temp_data_dir_uses_canonical_parent() {
     let temp_dir = tempdir().expect("storage temp dir");
     let data_dir = storage_temp_data_dir(&temp_dir);
-    assert_eq!(
-        data_dir.parent().expect("storage path parent"),
-        temp_dir.path().canonicalize().expect("canonical temp dir")
-    );
+    sorafs_discovery_exact_check!(eq => data_dir.parent().expect("storage path parent"),temp_dir.path().canonicalize().expect("canonical temp dir"));
 }
 
 fn range_capability_payload(span: u32, granularity: u32) -> Vec<u8> {
@@ -266,15 +275,8 @@ fn torii_mesh_propagates_valid_advert() {
 
     for id in ["alpha", "beta", "gamma"] {
         let node = mesh.node(id);
-        assert_eq!(node.stored_count(), 1, "{id} must retain the advert");
-        assert_eq!(
-            node.capabilities_for(&fixture.advert.body.provider_id),
-            Some(vec![
-                CapabilityType::ToriiGateway,
-                CapabilityType::ChunkRangeFetch
-            ]),
-            "{id} must keep both advertised capabilities"
-        );
+        sorafs_discovery_exact_check!(eq => node.stored_count(),1,"{id} must retain the advert");
+        sorafs_discovery_exact_check!(eq => node.capabilities_for(&fixture.advert.body.provider_id),Some(vec![CapabilityType::ToriiGateway,CapabilityType::ChunkRangeFetch]),"{id} must keep both advertised capabilities");
     }
 }
 
@@ -320,25 +322,14 @@ fn soranet_mesh_filters_capabilities_over_shared_dht() {
         .node("hub")
         .capabilities_for(&mixed_fixture.advert.body.provider_id)
         .expect("hub retains advert");
-    assert_eq!(
-        hub_caps,
-        vec![
-            CapabilityType::ToriiGateway,
-            CapabilityType::ChunkRangeFetch
-        ],
-        "hub keeps full capability set"
-    );
+    sorafs_discovery_exact_check!(eq => hub_caps,vec![CapabilityType::ToriiGateway,CapabilityType::ChunkRangeFetch],"hub keeps full capability set");
 
     for edge in ["edge-a", "edge-b"] {
         let caps = mesh
             .node(edge)
             .capabilities_for(&mixed_fixture.advert.body.provider_id)
             .expect("edge node stores advert from shared mesh");
-        assert_eq!(
-            caps,
-            vec![CapabilityType::ToriiGateway],
-            "{edge} should retain only recognised capabilities"
-        );
+        sorafs_discovery_exact_check!(eq => caps,vec![CapabilityType::ToriiGateway],"{edge} should retain only recognised capabilities");
     }
 }
 
@@ -400,32 +391,13 @@ fn torii_mesh_enforces_grease_policy() {
 
     mesh.publish("modern", &grease_fixture.advert, ISSUED_AT + 45)
         .expect("GREASE-enabled advert must propagate");
-    assert_eq!(
-        mesh.node("strict")
-            .capabilities_for(&grease_fixture.advert.body.provider_id),
-        Some(vec![CapabilityType::ToriiGateway]),
-        "strict node keeps only recognised capabilities when GREASE is allowed"
-    );
-    assert!(
-        mesh.node("strict").rejection_reasons().is_empty(),
-        "strict node should not reject GREASE advert with flag set"
-    );
+    sorafs_discovery_exact_check!(eq => mesh.node("strict").capabilities_for(&grease_fixture.advert.body.provider_id),Some(vec![CapabilityType::ToriiGateway]),"strict node keeps only recognised capabilities when GREASE is allowed");
+    sorafs_discovery_exact_check!(bool => mesh.node("strict").rejection_reasons().is_empty(),"strict node should not reject GREASE advert with flag set");
 
     mesh.publish("modern", &strict_fixture.advert, ISSUED_AT + 60)
         .expect("origin accepts advert");
-    assert!(
-        mesh.node("strict")
-            .capabilities_for(&strict_fixture.advert.body.provider_id)
-            .is_none(),
-        "strict node must drop adverts with unknown capabilities when GREASE is disabled"
-    );
-    assert!(
-        mesh.node("strict")
-            .rejection_reasons()
-            .iter()
-            .any(|reason| reason.contains("unknown capabilities")),
-        "strict node should record rejection for unknown capabilities"
-    );
+    sorafs_discovery_exact_check!(bool => mesh.node("strict").capabilities_for(&strict_fixture.advert.body.provider_id).is_none(),"strict node must drop adverts with unknown capabilities when GREASE is disabled");
+    sorafs_discovery_exact_check!(bool => mesh.node("strict").rejection_reasons().iter().any(|reason|reason.contains("unknown capabilities")),"strict node should record rejection for unknown capabilities");
 }
 
 #[test]
@@ -453,26 +425,13 @@ fn provider_cache_warns_when_chunk_range_missing() {
     let result = cache
         .ingest(missing_range_fixture.advert.clone(), ISSUED_AT + 15)
         .expect("advert should be accepted with warnings");
-    assert!(
-        matches!(result.outcome, AdvertIngest::Stored { .. }),
-        "advert must be stored"
-    );
-    assert!(
-        result
-            .warnings
-            .contains(&AdvertWarning::MissingChunkRangeCapability),
-        "ingestion must emit missing_chunk_range warning"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(result.outcome,AdvertIngest::Stored{..}),"advert must be stored");
+    sorafs_discovery_exact_check!(bool => result.warnings.contains(&AdvertWarning::MissingChunkRangeCapability),"ingestion must emit missing_chunk_range warning");
 
     let record = cache
         .record_by_provider(&missing_range_fixture.advert.body.provider_id)
         .expect("record stored");
-    assert!(
-        record
-            .warnings()
-            .contains(&AdvertWarning::MissingChunkRangeCapability),
-        "cache record must retain warning metadata"
-    );
+    sorafs_discovery_exact_check!(bool => record.warnings().contains(&AdvertWarning::MissingChunkRangeCapability),"cache record must retain warning metadata");
 }
 
 #[test]
@@ -506,11 +465,8 @@ fn provider_cache_rejects_relaxed_signature_policy_even_when_signed() {
     let err = cache
         .ingest(advert, ISSUED_AT + 25)
         .expect_err("Torii must reject a remotely relaxed signature policy");
-    assert!(
-        matches!(err, AdvertError::SignaturePolicyDisabled),
-        "expected mandatory signature policy failure, got: {err:?}"
-    );
-    assert!(cache.is_empty(), "rejected advert must not be cached");
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::SignaturePolicyDisabled),"expected mandatory signature policy failure, got: {err:?}");
+    sorafs_discovery_exact_check!(bool => cache.is_empty(),"rejected advert must not be cached");
 }
 
 #[test]
@@ -547,13 +503,7 @@ fn provider_cache_rejects_soranet_transport_without_capability() {
     let err = cache
         .ingest(advert, ISSUED_AT + 15)
         .expect_err("soranet transport without capability must be rejected");
-    assert!(
-        matches!(
-            err,
-            AdvertError::Validation(AdvertValidationError::SoranetTransportWithoutCapability)
-        ),
-        "validation error must surface soranet transport without capability"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Validation(AdvertValidationError::SoranetTransportWithoutCapability)),"validation error must surface soranet transport without capability");
 }
 
 #[test]
@@ -590,30 +540,12 @@ fn provider_cache_accepts_soranet_transport_with_capability() {
     let result = cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 15)
         .expect("soranet transport with capability must ingest cleanly");
-    assert!(
-        matches!(result.outcome, AdvertIngest::Stored { .. }),
-        "soranet advert should be stored"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(result.outcome,AdvertIngest::Stored{..}),"soranet advert should be stored");
     let record = cache
         .record_by_provider(&fixture.advert.body.provider_id)
         .expect("record stored");
-    assert!(
-        record
-            .known_capabilities()
-            .contains(&CapabilityType::SoraNetHybridPq),
-        "soranet capability must be retained on ingest"
-    );
-    assert!(
-        record
-            .advert()
-            .body
-            .transport_hints
-            .as_ref()
-            .is_some_and(|hints| hints
-                .iter()
-                .any(|hint| hint.protocol == TransportProtocol::SoraNetRelay)),
-        "transport hints must include soranet relay"
-    );
+    sorafs_discovery_exact_check!(bool => record.known_capabilities().contains(&CapabilityType::SoraNetHybridPq),"soranet capability must be retained on ingest");
+    sorafs_discovery_exact_check!(bool => record.advert().body.transport_hints.as_ref().is_some_and(|hints|hints.iter().any(|hint|hint.protocol==TransportProtocol::SoraNetRelay)),"transport hints must include soranet relay");
 }
 
 #[test]
@@ -658,17 +590,8 @@ fn provider_cache_rejects_invalid_signature_when_strict() {
     let err = cache
         .ingest(advert, ISSUED_AT + 30)
         .expect_err("strict advert must reject invalid signature");
-    assert!(
-        matches!(err, AdvertError::Signature(_)),
-        "expected signature failure, got: {err:?}"
-    );
-    assert_eq!(
-        cache
-            .record_by_provider(&fixture.advert.body.provider_id)
-            .expect("invalid replacement preserves current advert")
-            .fingerprint(),
-        &current_fingerprint
-    );
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Signature(_)),"expected signature failure, got: {err:?}");
+    sorafs_discovery_exact_check!(eq => cache.record_by_provider(&fixture.advert.body.provider_id).expect("invalid replacement preserves current advert").fingerprint(),&current_fingerprint);
 }
 
 #[test]
@@ -702,10 +625,7 @@ fn provider_cache_rejects_all_zero_signature_material_when_strict() {
     let err = cache
         .ingest(advert, ISSUED_AT + 30)
         .expect_err("strict advert must reject all-zero signature material");
-    assert!(
-        matches!(err, AdvertError::Signature(ref reason) if reason.contains("all zero")),
-        "expected all-zero signature failure, got: {err:?}"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Signature(ref reason)if reason.contains("all zero")),"expected all-zero signature failure, got: {err:?}");
 }
 
 #[test]
@@ -748,15 +668,12 @@ fn provider_cache_rejects_invalid_signature_with_relaxed_flag() {
     let err = cache
         .ingest(advert.clone(), ISSUED_AT + 32)
         .expect_err("a relaxed remote flag must never bypass signature verification");
-    assert!(
-        matches!(err, AdvertError::Signature(_)),
-        "expected signature verification failure, got: {err:?}"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Signature(_)),"expected signature verification failure, got: {err:?}");
     let stored = cache
         .record_by_provider(&advert.body.provider_id)
         .expect("invalid replacement must preserve current advert");
-    assert_eq!(stored.fingerprint(), &current_fingerprint);
-    assert_eq!(stored.advert(), &fixture.advert);
+    sorafs_discovery_exact_check!(eq => stored.fingerprint(),&current_fingerprint);
+    sorafs_discovery_exact_check!(eq => stored.advert(),&fixture.advert);
 }
 
 #[test]
@@ -787,18 +704,10 @@ fn provider_cache_prunes_expired_records() {
     let ingest_result = cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 25)
         .expect("fresh advert ingested");
-    assert!(
-        matches!(ingest_result.outcome, AdvertIngest::Stored { .. }),
-        "expected advert to be stored before pruning"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(ingest_result.outcome,AdvertIngest::Stored{..}),"expected advert to be stored before pruning");
     let removed = cache.prune_stale(fixture.advert.expires_at + 1);
-    assert_eq!(removed, 1, "stale entries must be pruned");
-    assert!(
-        cache
-            .record_by_provider(&fixture.advert.body.provider_id)
-            .is_none(),
-        "pruned advert must be removed from cache"
-    );
+    sorafs_discovery_exact_check!(eq => removed,1,"stale entries must be pruned");
+    sorafs_discovery_exact_check!(bool => cache.record_by_provider(&fixture.advert.body.provider_id).is_none(),"pruned advert must be removed from cache");
 }
 
 #[test]
@@ -833,22 +742,15 @@ fn torii_mesh_rejects_stale_and_duplicate_adverts() {
     let err = mesh
         .publish("alpha", &fixture.advert, expired_at)
         .expect_err("expired advert must be rejected");
-    assert!(
-        err.contains("advert expired"),
-        "expected expiration error, got: {err}"
-    );
-    assert_eq!(mesh.node("alpha").stored_count(), 0);
+    sorafs_discovery_exact_check!(bool => err.contains("advert expired"),"expected expiration error, got: {err}");
+    sorafs_discovery_exact_check!(eq => mesh.node("alpha").stored_count(),0);
 
     mesh.publish("alpha", &fixture.advert, ISSUED_AT + 5)
         .expect("fresh advert accepted");
-    assert_eq!(mesh.node("alpha").stored_count(), 1);
+    sorafs_discovery_exact_check!(eq => mesh.node("alpha").stored_count(),1);
     mesh.publish("alpha", &fixture.advert, ISSUED_AT + 6)
         .expect("duplicate advert treated as no-op");
-    assert_eq!(
-        mesh.node("alpha").stored_count(),
-        1,
-        "duplicate advert must not increment store count"
-    );
+    sorafs_discovery_exact_check!(eq => mesh.node("alpha").stored_count(),1,"duplicate advert must not increment store count");
 }
 
 #[test]
@@ -875,13 +777,7 @@ fn provider_cache_rejects_non_monotonic_replacements_without_losing_current_reco
     current.issued_at += 60;
     current.expires_at += 60;
     resign_advert(&mut current, &signing_key);
-    assert!(matches!(
-        cache
-            .ingest(current.clone(), current.issued_at)
-            .expect("newer advert replaces initial record")
-            .outcome,
-        AdvertIngest::Replaced { .. }
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(cache.ingest(current.clone(),current.issued_at).expect("newer advert replaces initial record").outcome,AdvertIngest::Replaced{..}));
     let current_fingerprint = *cache
         .record_by_provider(&current.body.provider_id)
         .expect("newer record cached")
@@ -890,15 +786,7 @@ fn provider_cache_rejects_non_monotonic_replacements_without_losing_current_reco
     let err = cache
         .ingest(fixture.advert.clone(), current.issued_at + 1)
         .expect_err("older signed advert replay must be rejected");
-    assert!(matches!(
-        err,
-        AdvertError::NonMonotonicIssuedAt {
-            current_issued_at,
-            incoming_issued_at,
-            ..
-        } if current_issued_at == current.issued_at
-            && incoming_issued_at == fixture.advert.issued_at
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::NonMonotonicIssuedAt{current_issued_at,incoming_issued_at,..}if current_issued_at==current.issued_at&&incoming_issued_at==fixture.advert.issued_at));
 
     let mut conflicting = current.clone();
     conflicting.expires_at += 1;
@@ -906,22 +794,14 @@ fn provider_cache_rejects_non_monotonic_replacements_without_losing_current_reco
     let err = cache
         .ingest(conflicting, current.issued_at + 1)
         .expect_err("same issued_at with different content must be rejected");
-    assert!(matches!(
-        err,
-        AdvertError::NonMonotonicIssuedAt {
-            current_issued_at,
-            incoming_issued_at,
-            ..
-        } if current_issued_at == current.issued_at
-            && incoming_issued_at == current.issued_at
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::NonMonotonicIssuedAt{current_issued_at,incoming_issued_at,..}if current_issued_at==current.issued_at&&incoming_issued_at==current.issued_at));
 
     let stored = cache
         .record_by_provider(&current.body.provider_id)
         .expect("current record preserved after rejected replacements");
-    assert_eq!(stored.fingerprint(), &current_fingerprint);
-    assert_eq!(stored.advert(), &current);
-    assert_eq!(cache.len(), 1);
+    sorafs_discovery_exact_check!(eq => stored.fingerprint(),&current_fingerprint);
+    sorafs_discovery_exact_check!(eq => stored.advert(),&current);
+    sorafs_discovery_exact_check!(eq => cache.len(),1);
 }
 
 #[test]
@@ -952,23 +832,15 @@ fn provider_cache_retains_replay_high_water_after_short_lived_record_is_pruned()
         .expect("newer short-lived advert replaces the initial record");
 
     let after_short_expiry = short_lived.expires_at + 1;
-    assert_eq!(cache.prune_stale(after_short_expiry), 1);
-    assert!(cache.is_empty());
-    assert!(after_short_expiry < fixture.advert.expires_at);
+    sorafs_discovery_exact_check!(eq => cache.prune_stale(after_short_expiry),1);
+    sorafs_discovery_exact_check!(bool => cache.is_empty());
+    sorafs_discovery_exact_check!(bool => after_short_expiry<fixture.advert.expires_at);
 
     let err = cache
         .ingest(fixture.advert.clone(), after_short_expiry)
         .expect_err("pruning must not permit replay of an older still-valid advert");
-    assert!(matches!(
-        err,
-        AdvertError::NonMonotonicIssuedAt {
-            current_issued_at,
-            incoming_issued_at,
-            ..
-        } if current_issued_at == short_lived.issued_at
-            && incoming_issued_at == fixture.advert.issued_at
-    ));
-    assert!(cache.is_empty(), "replayed advert must not be restored");
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::NonMonotonicIssuedAt{current_issued_at,incoming_issued_at,..}if current_issued_at==short_lived.issued_at&&incoming_issued_at==fixture.advert.issued_at));
+    sorafs_discovery_exact_check!(bool => cache.is_empty(),"replayed advert must not be restored");
 }
 
 #[test]
@@ -1016,34 +888,14 @@ fn provider_cache_persists_replay_high_water_across_restart() {
         capacity,
     )
     .expect("reload canonical replay checkpoint");
-    assert!(
-        restarted.is_empty(),
-        "adverts themselves are not checkpointed"
-    );
+    sorafs_discovery_exact_check!(bool => restarted.is_empty(),"adverts themselves are not checkpointed");
     let err = restarted
         .ingest(fixture.advert.clone(), latest.issued_at + 1)
         .expect_err("restart must not reopen an older advert replay window");
-    assert!(matches!(
-        err,
-        AdvertError::NonMonotonicIssuedAt {
-            current_issued_at,
-            incoming_issued_at,
-            ..
-        } if current_issued_at == latest.issued_at
-            && incoming_issued_at == fixture.advert.issued_at
-    ));
-    assert!(
-        restarted.is_empty(),
-        "replayed advert must not mutate cache"
-    );
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::NonMonotonicIssuedAt{current_issued_at,incoming_issued_at,..}if current_issued_at==latest.issued_at&&incoming_issued_at==fixture.advert.issued_at));
+    sorafs_discovery_exact_check!(bool => restarted.is_empty(),"replayed advert must not mutate cache");
 
-    assert!(matches!(
-        restarted
-            .ingest(latest.clone(), latest.issued_at + 1)
-            .expect("exact durable high-water advert may restore the live cache")
-            .outcome,
-        AdvertIngest::Stored { .. }
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(restarted.ingest(latest.clone(),latest.issued_at+1).expect("exact durable high-water advert may restore the live cache").outcome,AdvertIngest::Stored{..}));
     drop(restarted);
 
     let mut restarted_again = ProviderAdvertCache::new_persistent(
@@ -1059,8 +911,8 @@ fn provider_cache_persists_replay_high_water_across_restart() {
     let err = restarted_again
         .ingest(conflicting, latest.issued_at + 1)
         .expect_err("same timestamp with different signed content must remain rejected");
-    assert!(matches!(err, AdvertError::NonMonotonicIssuedAt { .. }));
-    assert!(restarted_again.is_empty());
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::NonMonotonicIssuedAt{..}));
+    sorafs_discovery_exact_check!(bool => restarted_again.is_empty());
 }
 
 #[test]
@@ -1104,7 +956,7 @@ fn provider_cache_corrupt_replay_checkpoint_fails_closed_on_restart() {
         capacity,
     )
     .expect_err("corrupt checkpoint must disable cache initialization");
-    assert!(matches!(err, ReplayCheckpointError::Codec(_)));
+    sorafs_discovery_exact_check!(bool => matches!(err,ReplayCheckpointError::Codec(_)));
 }
 
 #[test]
@@ -1136,17 +988,11 @@ fn provider_cache_checkpoint_failure_rolls_back_memory_state() {
     let err = cache
         .ingest(fixture.advert.clone(), ISSUED_AT + 1)
         .expect_err("non-file checkpoint target must reject admission");
-    assert!(matches!(err, AdvertError::ReplayCheckpoint(_)));
-    assert!(cache.is_empty(), "failed persistence must not store advert");
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::ReplayCheckpoint(_)));
+    sorafs_discovery_exact_check!(bool => cache.is_empty(),"failed persistence must not store advert");
 
     fs::remove_dir(&checkpoint).expect("remove blocking checkpoint directory");
-    assert!(matches!(
-        cache
-            .ingest(fixture.advert, ISSUED_AT + 1)
-            .expect("retry succeeds only if high-water insertion was rolled back")
-            .outcome,
-        AdvertIngest::Stored { .. }
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(cache.ingest(fixture.advert,ISSUED_AT+1).expect("retry succeeds only if high-water insertion was rolled back").outcome,AdvertIngest::Stored{..}));
 }
 
 #[test]
@@ -1177,7 +1023,7 @@ fn provider_cache_rejects_tampered_expiry_and_future_issue_without_mutation() {
     let err = cache
         .ingest(extended, ISSUED_AT + 2)
         .expect_err("copied signature must not authorize an extended expiry");
-    assert!(matches!(err, AdvertError::Signature(_)));
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Signature(_)));
 
     let now = ISSUED_AT + 30;
     let mut future = fixture.advert.clone();
@@ -1187,20 +1033,14 @@ fn provider_cache_rejects_tampered_expiry_and_future_issue_without_mutation() {
     let err = cache
         .ingest(future, now)
         .expect_err("future-issued advert must be rejected");
-    assert!(matches!(
-        err,
-        AdvertError::Validation(AdvertValidationError::IssuedInFuture {
-            now: observed_now,
-            issued_at,
-        }) if observed_now == now && issued_at == now + 1
-    ));
+    sorafs_discovery_exact_check!(bool => matches!(err,AdvertError::Validation(AdvertValidationError::IssuedInFuture{now:observed_now,issued_at,})if observed_now==now&&issued_at==now+1));
 
     let stored = cache
         .record_by_provider(&fixture.advert.body.provider_id)
         .expect("existing record preserved after rejected replacements");
-    assert_eq!(stored.fingerprint(), &fingerprint);
-    assert_eq!(stored.advert(), &fixture.advert);
-    assert_eq!(cache.len(), 1);
+    sorafs_discovery_exact_check!(eq => stored.fingerprint(),&fingerprint);
+    sorafs_discovery_exact_check!(eq => stored.advert(),&fixture.advert);
+    sorafs_discovery_exact_check!(eq => cache.len(),1);
 }
 
 #[test]
@@ -1232,11 +1072,8 @@ fn torii_mesh_rejects_invalid_path_policy() {
     let err = mesh
         .publish("alpha", &advert, ISSUED_AT + 10)
         .expect_err("invalid path policy must fail");
-    assert!(
-        err.contains("path diversity"),
-        "expected path diversity failure, got: {err}"
-    );
-    assert_eq!(mesh.node("alpha").stored_count(), 0);
+    sorafs_discovery_exact_check!(bool => err.contains("path diversity"),"expected path diversity failure, got: {err}");
+    sorafs_discovery_exact_check!(eq => mesh.node("alpha").stored_count(),0);
 }
 
 struct ToriiNode {
@@ -1789,13 +1626,7 @@ fn build_torii_harness(cfg: &actual_cfg::Root) -> ToriiHarness {
             (configured.reserve.as_ref(), reserve.as_ref()),
             (configured.orderbook.as_ref(), orderbook.as_ref()),
         ] {
-            assert_eq!(
-                binding.expect(
-                    "storage-enabled discovery fixture must explicitly configure every native signer binding"
-                ),
-                &signer.configured_binding(),
-                "discovery harness native signer must match its explicit fixture binding"
-            );
+            sorafs_discovery_exact_check!(eq => binding.expect("storage-enabled discovery fixture must explicitly configure every native signer binding"),&signer.configured_binding(),"discovery harness native signer must match its explicit fixture binding");
         }
         (proof, repair, reserve, orderbook)
     });
@@ -1892,10 +1723,7 @@ fn submit_transaction(harness: &ToriiHarness, tx: SignedTransaction, next_height
         harness.chain_id.as_ref(),
         *next_height,
     );
-    assert!(
-        applied > 0,
-        "expected transaction to apply at height {next_height}"
-    );
+    sorafs_discovery_exact_check!(bool => applied>0,"expected transaction to apply at height {next_height}");
     println!(
         "APPLIED {} transactions at height {}",
         applied, *next_height
@@ -1945,7 +1773,7 @@ fn encode_alias_proof_bytes(
         .public_key()
         .try_to_bytes()
         .expect("fixture signer public key must be well-formed");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    sorafs_discovery_exact_check!(eq => algorithm,iroha_crypto::Algorithm::Ed25519);
     let signer: [u8; 32] = signer_bytes
         .try_into()
         .expect("ed25519 public key must be 32 bytes");
@@ -1972,7 +1800,7 @@ fn manifest_request_authority_fixture_uses_checked_ed25519_key_generation() {
         .try_algorithm()
         .expect("fixture manifest request authority public key has a valid algorithm");
 
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    sorafs_discovery_exact_check!(eq => algorithm,iroha_crypto::Algorithm::Ed25519);
 }
 
 fn manifest_request_fixture<F>(
@@ -2031,19 +1859,12 @@ where
 fn assert_sorafs_pin_error(body: &[u8], expected_code: &str, expected_message: &str) {
     let envelope: json::Value =
         json::from_slice(body).expect("pin registration error must be canonical JSON");
-    assert_eq!(
-        envelope.get("code").and_then(json::Value::as_str),
-        Some(expected_code),
-        "pin registration error must expose the stable code; got {envelope:?}"
-    );
+    sorafs_discovery_exact_check!(eq => envelope.get("code").and_then(json::Value::as_str),Some(expected_code),"pin registration error must expose the stable code; got {envelope:?}");
     let message = envelope
         .get("message")
         .and_then(json::Value::as_str)
         .unwrap_or_else(|| panic!("pin registration error must include a message: {envelope:?}"));
-    assert!(
-        message.contains(expected_message),
-        "pin registration error message must contain {expected_message:?}; got {message:?}"
-    );
+    sorafs_discovery_exact_check!(bool => message.contains(expected_message),"pin registration error message must contain {expected_message:?}; got {message:?}");
 }
 
 fn create_manifest_setup(harness: &ToriiHarness, next_height: &mut u64) -> ManifestSetup {
@@ -2143,10 +1964,7 @@ fn create_manifest_setup_with_seed(
 
     let view = harness.state.view();
     let manifests_store = view.world().pin_manifests();
-    assert!(
-        manifests_store.get(&manifest_digest).is_some(),
-        "manifest must exist in registry after registration"
-    );
+    sorafs_discovery_exact_check!(bool => manifests_store.get(&manifest_digest).is_some(),"manifest must exist in registry after registration");
 
     ManifestSetup {
         manifest_digest,
@@ -2406,7 +2224,7 @@ async fn sorafs_routes_disabled_when_cache_off() {
         .await
         .expect("router responds");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2453,27 +2271,15 @@ async fn sorafs_routes_enabled_with_admission_dir() {
         .await
         .expect("router responds");
 
-    assert_eq!(response.status(), StatusCode::OK);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::OK);
 
     let body = BodyExt::collect(response.into_body())
         .await
         .expect("collect body")
         .to_bytes();
     let payload: json::Value = json::from_slice(&body).expect("valid JSON");
-    assert_eq!(
-        payload
-            .get("count")
-            .and_then(json::Value::as_u64)
-            .expect("count present"),
-        0
-    );
-    assert!(
-        payload
-            .get("providers")
-            .and_then(json::Value::as_array)
-            .expect("providers array")
-            .is_empty()
-    );
+    sorafs_discovery_exact_check!(eq => payload.get("count").and_then(json::Value::as_u64).expect("count present"),0);
+    sorafs_discovery_exact_check!(bool => payload.get("providers").and_then(json::Value::as_array).expect("providers array").is_empty());
 }
 
 #[tokio::test]
@@ -2494,7 +2300,7 @@ async fn sorafs_capacity_route_disabled_when_storage_off() {
         .await
         .expect("router responds");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2517,7 +2323,7 @@ async fn sorafs_pin_register_route_disabled_when_storage_off() {
         .await
         .expect("router responds");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::NOT_FOUND);
 }
 
 #[test]
@@ -2551,41 +2357,17 @@ async fn sorafs_capacity_route_enabled_when_storage_on() {
         .await
         .expect("router responds");
 
-    assert_eq!(response.status(), StatusCode::OK);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::OK);
 
     let body = BodyExt::collect(response.into_body())
         .await
         .expect("collect body")
         .to_bytes();
     let payload: json::Value = json::from_slice(&body).expect("valid JSON");
-    assert_eq!(
-        payload
-            .get("declaration_count")
-            .and_then(json::Value::as_u64)
-            .expect("declaration_count present"),
-        0
-    );
-    assert!(
-        payload
-            .get("declarations")
-            .and_then(json::Value::as_array)
-            .expect("declarations array")
-            .is_empty()
-    );
-    assert_eq!(
-        payload
-            .get("ledger_count")
-            .and_then(json::Value::as_u64)
-            .expect("ledger_count present"),
-        0
-    );
-    assert!(
-        payload
-            .get("fee_ledger")
-            .and_then(json::Value::as_array)
-            .expect("fee_ledger array")
-            .is_empty()
-    );
+    sorafs_discovery_exact_check!(eq => payload.get("declaration_count").and_then(json::Value::as_u64).expect("declaration_count present"),0);
+    sorafs_discovery_exact_check!(bool => payload.get("declarations").and_then(json::Value::as_array).expect("declarations array").is_empty());
+    sorafs_discovery_exact_check!(eq => payload.get("ledger_count").and_then(json::Value::as_u64).expect("ledger_count present"),0);
+    sorafs_discovery_exact_check!(bool => payload.get("fee_ledger").and_then(json::Value::as_array).expect("fee_ledger array").is_empty());
 }
 
 #[tokio::test]
@@ -2612,7 +2394,7 @@ async fn retired_storage_ingest_route_is_not_mounted() {
         .await
         .expect("retired ingest response");
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::NOT_FOUND);
     let state_response = harness
         .app
         .clone()
@@ -2631,8 +2413,8 @@ async fn retired_storage_ingest_route_is_not_mounted() {
         .to_bytes();
     let state: StorageStateResponseDto =
         json::from_slice(&state_bytes).expect("decode storage state");
-    assert_eq!(state.bytes_used, 0);
-    assert_eq!(state.provider_ingest_inflight, 0);
+    sorafs_discovery_exact_check!(eq => state.bytes_used,0);
+    sorafs_discovery_exact_check!(eq => state.provider_ingest_inflight,0);
 }
 
 fn pin_register_http_request(body: Vec<u8>, content_type: &'static str) -> Request<Body> {
@@ -2677,31 +2459,12 @@ async fn sorafs_pin_register_route_accepts_caller_signed_transaction() {
         .await
         .expect("collect response body")
         .to_bytes();
-    assert!(
-        status == StatusCode::ACCEPTED,
-        "pin register route failed: {status} body={}",
-        String::from_utf8_lossy(&bytes)
-    );
+    sorafs_discovery_exact_check!(bool => status==StatusCode::ACCEPTED,"pin register route failed: {status} body={}",String::from_utf8_lossy(&bytes));
     let value: json::Value = json::from_slice(&bytes).expect("decode response");
-    assert_eq!(
-        value
-            .get("manifest_digest_hex")
-            .and_then(json::Value::as_str),
-        Some(fixture.manifest_digest_hex.as_str())
-    );
-    assert_eq!(
-        value.get("tx_hash_hex").and_then(json::Value::as_str),
-        Some(hex::encode(submitted_hash.as_ref()).as_str())
-    );
-    assert_eq!(
-        value.get("status").and_then(json::Value::as_str),
-        Some("submitted")
-    );
-    assert_eq!(
-        value.as_object().map(|object| object.len()),
-        Some(3),
-        "admission response must not claim a fee, custody result, or finalized pin status"
-    );
+    sorafs_discovery_exact_check!(eq => value.get("manifest_digest_hex").and_then(json::Value::as_str),Some(fixture.manifest_digest_hex.as_str()));
+    sorafs_discovery_exact_check!(eq => value.get("tx_hash_hex").and_then(json::Value::as_str),Some(hex::encode(submitted_hash.as_ref()).as_str()));
+    sorafs_discovery_exact_check!(eq => value.get("status").and_then(json::Value::as_str),Some("submitted"));
+    sorafs_discovery_exact_check!(eq => value.as_object().map(|object|object.len()),Some(3),"admission response must not claim a fee, custody result, or finalized pin status");
     let queued = {
         let state_view = harness.state.view();
         harness
@@ -2709,13 +2472,7 @@ async fn sorafs_pin_register_route_accepts_caller_signed_transaction() {
             .all_transactions(&state_view)
             .collect::<Vec<_>>()
     };
-    assert!(
-        queued
-            .iter()
-            .filter_map(AcceptedTransaction::external)
-            .any(|transaction| transaction.hash() == submitted_hash),
-        "the dedicated route must queue the original caller-signed transaction unchanged"
-    );
+    sorafs_discovery_exact_check!(bool => queued.iter().filter_map(AcceptedTransaction::external).any(|transaction|transaction.hash()==submitted_hash),"the dedicated route must queue the original caller-signed transaction unchanged");
 }
 
 #[tokio::test]
@@ -2745,11 +2502,7 @@ async fn sorafs_pin_register_route_accepts_versioned_norito_transaction() {
         .await
         .expect("collect body")
         .to_bytes();
-    assert!(
-        status == StatusCode::ACCEPTED,
-        "pin register Norito transaction failed: {status} body={}",
-        String::from_utf8_lossy(&body)
-    );
+    sorafs_discovery_exact_check!(bool => status==StatusCode::ACCEPTED,"pin register Norito transaction failed: {status} body={}",String::from_utf8_lossy(&body));
 }
 
 #[tokio::test]
@@ -2772,7 +2525,7 @@ async fn sorafs_pin_register_validates_signed_manifest_bytes() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::BAD_REQUEST);
     let body = BodyExt::collect(response.into_body())
         .await
         .expect("collect body")
@@ -2808,11 +2561,7 @@ async fn sorafs_pin_register_rejects_secret_bearing_legacy_body() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(
-        response.status(),
-        StatusCode::BAD_REQUEST,
-        "the removed secret-bearing DTO must fail closed"
-    );
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::BAD_REQUEST,"the removed secret-bearing DTO must fail closed");
 }
 
 #[tokio::test]
@@ -2843,7 +2592,7 @@ async fn sorafs_pin_register_rejects_wrong_shape_network_and_signature() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::BAD_REQUEST);
     let body = BodyExt::collect(response.into_body())
         .await
         .expect("collect shape error")
@@ -2869,7 +2618,7 @@ async fn sorafs_pin_register_rejects_wrong_shape_network_and_signature() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::BAD_REQUEST);
 
     let fixture = manifest_request_fixture(harness.network_id, 6, |_| {});
     let tamper_key = checked_manifest_request_authority_fixture();
@@ -2885,7 +2634,7 @@ async fn sorafs_pin_register_rejects_wrong_shape_network_and_signature() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => response.status(),StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2903,7 +2652,7 @@ async fn sorafs_pin_register_rejects_invalid_encoded_bodies() {
         .oneshot(pin_register_http_request(b"{".to_vec(), "application/json"))
         .await
         .expect("router responds");
-    assert_eq!(invalid_json.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => invalid_json.status(),StatusCode::BAD_REQUEST);
 
     let invalid_norito = app
         .oneshot(pin_register_http_request(
@@ -2912,7 +2661,7 @@ async fn sorafs_pin_register_rejects_invalid_encoded_bodies() {
         ))
         .await
         .expect("router responds");
-    assert_eq!(invalid_norito.status(), StatusCode::BAD_REQUEST);
+    sorafs_discovery_exact_check!(eq => invalid_norito.status(),StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2981,49 +2730,34 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         .to_bytes();
     let body_text = String::from_utf8_lossy(&body_bytes);
 
-    assert_eq!(status, StatusCode::OK, "body={body_text}");
+    sorafs_discovery_exact_check!(eq => status,StatusCode::OK,"body={body_text}");
 
     let cache_control = headers
         .get(CACHE_CONTROL)
         .and_then(|value| value.to_str().ok());
     let expected_cache = format!("max-age={positive_ttl}, stale-while-revalidate={refresh_window}");
-    assert_eq!(cache_control, Some(expected_cache.as_str()));
+    sorafs_discovery_exact_check!(eq => cache_control,Some(expected_cache.as_str()));
 
     let proof_status = headers
         .get("sora-proof-status")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(proof_status, Some("fresh"));
+    sorafs_discovery_exact_check!(eq => proof_status,Some("fresh"));
 
-    assert!(
-        headers.get(WARNING).is_none(),
-        "fresh responses must not emit warning headers"
-    );
+    sorafs_discovery_exact_check!(bool => headers.get(WARNING).is_none(),"fresh responses must not emit warning headers");
 
     let age = headers
         .get(AGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .expect("age header present");
-    assert!(
-        age >= fresh_age.saturating_sub(2),
-        "age should reflect recent proof ({age} vs {fresh_age})"
-    );
-    assert!(
-        age <= fresh_age.saturating_add(5),
-        "age should closely match configured fresh proof age ({age} vs {fresh_age})"
-    );
+    sorafs_discovery_exact_check!(bool => age>=fresh_age.saturating_sub(2),"age should reflect recent proof ({age} vs {fresh_age})");
+    sorafs_discovery_exact_check!(bool => age<=fresh_age.saturating_add(5),"age should closely match configured fresh proof age ({age} vs {fresh_age})");
 
     let alias_label = headers
         .get("sora-name")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(alias_label, Some("docs-fresh/sora"));
-    assert!(
-        headers
-            .get("sora-proof")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| !value.is_empty()),
-        "Sora-Proof header must be present for fresh responses"
-    );
+    sorafs_discovery_exact_check!(eq => alias_label,Some("docs-fresh/sora"));
+    sorafs_discovery_exact_check!(bool => headers.get("sora-proof").and_then(|value|value.to_str().ok()).is_some_and(|value|!value.is_empty()),"Sora-Proof header must be present for fresh responses");
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
     let aliases = body
@@ -3031,16 +2765,8 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         .and_then(json::Value::as_array)
         .expect("aliases array present");
     let alias_entry = aliases.first().expect("alias entry present");
-    assert_eq!(
-        alias_entry.get("cache_state").and_then(json::Value::as_str),
-        Some("fresh")
-    );
-    assert_eq!(
-        alias_entry
-            .get("policy_positive_ttl_secs")
-            .and_then(json::Value::as_u64),
-        Some(positive_ttl)
-    );
+    sorafs_discovery_exact_check!(eq => alias_entry.get("cache_state").and_then(json::Value::as_str),Some("fresh"));
+    sorafs_discovery_exact_check!(eq => alias_entry.get("policy_positive_ttl_secs").and_then(json::Value::as_u64),Some(positive_ttl));
     let cache_eval = alias_entry
         .get("cache_evaluation")
         .expect("cache evaluation present");
@@ -3048,43 +2774,22 @@ async fn sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers() {
         .get("ttl_expires_at_unix")
         .and_then(json::Value::as_u64)
         .expect("ttl_expires_at_unix present");
-    assert_eq!(ttl_unix, expires_at);
+    sorafs_discovery_exact_check!(eq => ttl_unix,expires_at);
     let ttl_iso = cache_eval
         .get("ttl_expires_at")
         .and_then(json::Value::as_str)
         .expect("ttl_expires_at string present");
     let expected_ttl_iso = format_rfc3339(UNIX_EPOCH + Duration::from_secs(expires_at)).to_string();
-    assert_eq!(ttl_iso, expected_ttl_iso);
-    assert!(
-        cache_eval
-            .get("serve_until")
-            .is_some_and(json::Value::is_null),
-        "fresh alias without successor should not advertise serve_until"
-    );
+    sorafs_discovery_exact_check!(eq => ttl_iso,expected_ttl_iso);
+    sorafs_discovery_exact_check!(bool => cache_eval.get("serve_until").is_some_and(json::Value::is_null),"fresh alias without successor should not advertise serve_until");
     let manifest_entry = body.get("manifest").expect("manifest object present");
     let lineage = manifest_entry
         .get("lineage")
         .expect("manifest lineage present");
-    assert_eq!(
-        lineage.get("head_hex").and_then(json::Value::as_str),
-        Some(setup.manifest_digest_hex.as_str())
-    );
-    assert_eq!(
-        lineage.get("is_head").and_then(json::Value::as_bool),
-        Some(true)
-    );
-    assert!(
-        lineage
-            .get("superseded_by")
-            .is_some_and(json::Value::is_null)
-    );
-    assert!(
-        manifest_entry
-            .get("governance_refs")
-            .and_then(json::Value::as_array)
-            .is_some_and(Vec::is_empty),
-        "fresh manifest should not expose governance references"
-    );
+    sorafs_discovery_exact_check!(eq => lineage.get("head_hex").and_then(json::Value::as_str),Some(setup.manifest_digest_hex.as_str()));
+    sorafs_discovery_exact_check!(eq => lineage.get("is_head").and_then(json::Value::as_bool),Some(true));
+    sorafs_discovery_exact_check!(bool => lineage.get("superseded_by").is_some_and(json::Value::is_null));
+    sorafs_discovery_exact_check!(bool => manifest_entry.get("governance_refs").and_then(json::Value::as_array).is_some_and(Vec::is_empty),"fresh manifest should not expose governance references");
 }
 
 #[tokio::test]
@@ -3161,27 +2866,24 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
         .to_bytes();
     let body_text = String::from_utf8_lossy(&body_bytes);
 
-    assert_eq!(status, StatusCode::OK, "body={body_text}");
+    sorafs_discovery_exact_check!(eq => status,StatusCode::OK,"body={body_text}");
 
     let cache_control = headers
         .get(CACHE_CONTROL)
         .and_then(|value| value.to_str().ok());
     let expected_cache = format!("max-age={positive_ttl}, stale-while-revalidate={refresh_window}");
-    assert_eq!(cache_control, Some(expected_cache.as_str()));
+    sorafs_discovery_exact_check!(eq => cache_control,Some(expected_cache.as_str()));
 
     let proof_status = headers
         .get("sora-proof-status")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(proof_status, Some("refresh"));
+    sorafs_discovery_exact_check!(eq => proof_status,Some("refresh"));
 
     let warning = headers
         .get(WARNING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    assert!(
-        warning.contains("alias proof refresh in-flight"),
-        "refresh-window responses must emit refresh warning (got {warning})"
-    );
+    sorafs_discovery_exact_check!(bool => warning.contains("alias proof refresh in-flight"),"refresh-window responses must emit refresh warning (got {warning})");
 
     let age = headers
         .get(AGE)
@@ -3189,19 +2891,13 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
         .and_then(|value| value.parse::<u64>().ok())
         .expect("age header present");
     let refresh_threshold = positive_ttl.saturating_sub(refresh_window);
-    assert!(
-        age >= refresh_threshold,
-        "age should enter refresh window (threshold {refresh_threshold}, age {age})"
-    );
-    assert!(
-        age <= refresh_age.saturating_add(5),
-        "age should remain below positive TTL ({age} vs {refresh_age})"
-    );
+    sorafs_discovery_exact_check!(bool => age>=refresh_threshold,"age should enter refresh window (threshold {refresh_threshold}, age {age})");
+    sorafs_discovery_exact_check!(bool => age<=refresh_age.saturating_add(5),"age should remain below positive TTL ({age} vs {refresh_age})");
 
     let alias_label = headers
         .get("sora-name")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(alias_label, Some("docs-refresh/sora"));
+    sorafs_discovery_exact_check!(eq => alias_label,Some("docs-refresh/sora"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
     let aliases = body
@@ -3209,16 +2905,8 @@ async fn sorafs_pin_manifest_reports_refresh_window_alias_headers() {
         .and_then(json::Value::as_array)
         .expect("aliases array present");
     let alias_entry = aliases.first().expect("alias entry present");
-    assert_eq!(
-        alias_entry.get("cache_state").and_then(json::Value::as_str),
-        Some("refresh")
-    );
-    assert_eq!(
-        alias_entry
-            .get("policy_refresh_window_secs")
-            .and_then(json::Value::as_u64),
-        Some(refresh_window)
-    );
+    sorafs_discovery_exact_check!(eq => alias_entry.get("cache_state").and_then(json::Value::as_str),Some("refresh"));
+    sorafs_discovery_exact_check!(eq => alias_entry.get("policy_refresh_window_secs").and_then(json::Value::as_u64),Some(refresh_window));
 }
 
 #[tokio::test]
@@ -3301,59 +2989,41 @@ async fn sorafs_pin_manifest_returns_service_unavailable_for_stale_alias() {
         .to_bytes();
     let body_text = String::from_utf8_lossy(&body_bytes);
 
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body_text}");
+    sorafs_discovery_exact_check!(eq => status,StatusCode::SERVICE_UNAVAILABLE,"body={body_text}");
 
     let proof_status = headers
         .get("sora-proof-status")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(proof_status, Some("expired"));
+    sorafs_discovery_exact_check!(eq => proof_status,Some("expired"));
 
     let age = headers
         .get(AGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .expect("age header present");
-    assert!(
-        age >= positive_ttl,
-        "age header should reflect stale proof (age={age}, ttl={positive_ttl})"
-    );
+    sorafs_discovery_exact_check!(bool => age>=positive_ttl,"age header should reflect stale proof (age={age}, ttl={positive_ttl})");
 
     let retry_after_expected = refresh_window.to_string();
     let retry_after = headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok());
-    assert_eq!(retry_after, Some(retry_after_expected.as_str()));
+    sorafs_discovery_exact_check!(eq => retry_after,Some(retry_after_expected.as_str()));
 
     let warning = headers
         .get(WARNING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    assert!(
-        warning.contains("alias proof stale"),
-        "warning header should mention stale proof: {warning}"
-    );
+    sorafs_discovery_exact_check!(bool => warning.contains("alias proof stale"),"warning header should mention stale proof: {warning}");
 
     let cache_control = headers
         .get(CACHE_CONTROL)
         .and_then(|value| value.to_str().ok());
-    assert_eq!(cache_control, Some("no-store"));
+    sorafs_discovery_exact_check!(eq => cache_control,Some("no-store"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
-    assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
-        Some("expired"),
-        "manifest response should report expired alias cache_state"
-    );
-    assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
-        Some("alias proof stale; refresh required")
-    );
-    assert!(
-        body.get("proof_expires_in_seconds")
-            .and_then(json::Value::as_u64)
-            .is_some(),
-        "stale response should report remaining expiry window"
-    );
+    sorafs_discovery_exact_check!(eq => body.get("cache_state").and_then(json::Value::as_str),Some("expired"),"manifest response should report expired alias cache_state");
+    sorafs_discovery_exact_check!(eq => body.get("error").and_then(json::Value::as_str),Some("alias proof stale; refresh required"));
+    sorafs_discovery_exact_check!(bool => body.get("proof_expires_in_seconds").and_then(json::Value::as_u64).is_some(),"stale response should report remaining expiry window");
 }
 
 #[tokio::test]
@@ -3415,54 +3085,36 @@ async fn sorafs_pin_manifest_returns_precondition_failed_for_expired_alias() {
         .to_bytes();
     let body_text = String::from_utf8_lossy(&body_bytes);
 
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "body={body_text}");
-    assert!(
-        headers.get(RETRY_AFTER).is_none(),
-        "hard-expired responses must not include Retry-After"
-    );
+    sorafs_discovery_exact_check!(eq => status,StatusCode::PRECONDITION_FAILED,"body={body_text}");
+    sorafs_discovery_exact_check!(bool => headers.get(RETRY_AFTER).is_none(),"hard-expired responses must not include Retry-After");
 
     let proof_status = headers
         .get("sora-proof-status")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(proof_status, Some("hard-expired"));
+    sorafs_discovery_exact_check!(eq => proof_status,Some("hard-expired"));
 
     let age = headers
         .get(AGE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .expect("age header present");
-    assert!(
-        age >= hard_expiry,
-        "age header should reflect hard-expired proof (age={age}, hard_expiry={hard_expiry})"
-    );
+    sorafs_discovery_exact_check!(bool => age>=hard_expiry,"age header should reflect hard-expired proof (age={age}, hard_expiry={hard_expiry})");
 
     let warning = headers
         .get(WARNING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    assert!(
-        warning.contains("alias proof expired"),
-        "warning header should mention expired proof: {warning}"
-    );
+    sorafs_discovery_exact_check!(bool => warning.contains("alias proof expired"),"warning header should mention expired proof: {warning}");
 
     let cache_control = headers
         .get(CACHE_CONTROL)
         .and_then(|value| value.to_str().ok());
-    assert_eq!(cache_control, Some("no-store"));
+    sorafs_discovery_exact_check!(eq => cache_control,Some("no-store"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
-    assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
-        Some("hard-expired")
-    );
-    assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
-        Some("alias proof expired; refresh required")
-    );
-    assert!(
-        body.get("proof_expires_in_seconds").is_none(),
-        "expired response must not contain remaining expiry interval"
-    );
+    sorafs_discovery_exact_check!(eq => body.get("cache_state").and_then(json::Value::as_str),Some("hard-expired"));
+    sorafs_discovery_exact_check!(eq => body.get("error").and_then(json::Value::as_str),Some("alias proof expired; refresh required"));
+    sorafs_discovery_exact_check!(bool => body.get("proof_expires_in_seconds").is_none(),"expired response must not contain remaining expiry interval");
 }
 
 #[tokio::test]
@@ -3532,37 +3184,21 @@ async fn sorafs_pin_manifest_returns_gone_for_revoked_alias() {
         .to_bytes();
     let body_text = String::from_utf8_lossy(&body_bytes);
 
-    assert_eq!(status, StatusCode::GONE, "body={body_text}");
+    sorafs_discovery_exact_check!(eq => status,StatusCode::GONE,"body={body_text}");
 
     let revocation_ttl = harness.alias_policy.revocation_ttl.as_secs();
     let expected_cache = format!("max-age={revocation_ttl}");
-    assert_eq!(
-        headers
-            .get(CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_cache.as_str())
-    );
+    sorafs_discovery_exact_check!(eq => headers.get(CACHE_CONTROL).and_then(|value|value.to_str().ok()),Some(expected_cache.as_str()));
     let expected_retry = revocation_ttl.to_string();
-    assert_eq!(
-        headers
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_retry.as_str())
-    );
+    sorafs_discovery_exact_check!(eq => headers.get(RETRY_AFTER).and_then(|value|value.to_str().ok()),Some(expected_retry.as_str()));
     let proof_status = headers
         .get("sora-proof-status")
         .and_then(|value| value.to_str().ok());
-    assert_eq!(proof_status, Some("governance-refused"));
+    sorafs_discovery_exact_check!(eq => proof_status,Some("governance-refused"));
 
     let body: json::Value = json::from_slice(&body_bytes).expect("parse response body");
-    assert_eq!(
-        body.get("cache_state").and_then(json::Value::as_str),
-        Some("governance-refused")
-    );
-    assert_eq!(
-        body.get("error").and_then(json::Value::as_str),
-        Some("alias proof revoked by governance")
-    );
+    sorafs_discovery_exact_check!(eq => body.get("cache_state").and_then(json::Value::as_str),Some("governance-refused"));
+    sorafs_discovery_exact_check!(eq => body.get("error").and_then(json::Value::as_str),Some("alias proof revoked by governance"));
 }
 
 #[tokio::test]
@@ -3624,7 +3260,7 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         .await
         .expect("collect alias list body")
         .to_bytes();
-    assert_eq!(status, StatusCode::OK);
+    sorafs_discovery_exact_check!(eq => status,StatusCode::OK);
     let list_json: json::Value = json::from_slice(&list_body).expect("parse alias list response");
     let manifests = manifest_entries(&list_json);
     let alias_inventory: Vec<_> = harness
@@ -3644,10 +3280,7 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         panic!("docs-successor/alpha alias present; aliases={alias_inventory:?}")
     });
 
-    assert!(
-        alias_entry.get("cache_decision").is_none(),
-        "alias listing no longer surfaces cache_decision",
-    );
+    sorafs_discovery_exact_check!(bool => alias_entry.get("cache_decision").is_none(),"alias listing no longer surfaces cache_decision",);
 
     let lineage = alias_entry
         .get("lineage")
@@ -3657,25 +3290,9 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         .get("superseded_by")
         .and_then(json::Value::as_object)
         .expect("superseded_by metadata present");
-    assert_eq!(
-        superseded.get("digest_hex").and_then(json::Value::as_str),
-        Some(successor.manifest_digest_hex.as_str()),
-        "superseded record should point at successor manifest"
-    );
-    assert_eq!(
-        superseded
-            .get("approved_epoch")
-            .and_then(json::Value::as_u64),
-        Some(successor.approved_epoch),
-        "superseded record should carry successor epoch"
-    );
-    assert!(
-        lineage
-            .get("immediate_successor")
-            .and_then(json::Value::as_object)
-            .is_some(),
-        "immediate_successor metadata should be populated"
-    );
+    sorafs_discovery_exact_check!(eq => superseded.get("digest_hex").and_then(json::Value::as_str),Some(successor.manifest_digest_hex.as_str()),"superseded record should point at successor manifest");
+    sorafs_discovery_exact_check!(eq => superseded.get("approved_epoch").and_then(json::Value::as_u64),Some(successor.approved_epoch),"superseded record should carry successor epoch");
+    sorafs_discovery_exact_check!(bool => lineage.get("immediate_successor").and_then(json::Value::as_object).is_some(),"immediate_successor metadata should be populated");
     let cache_eval = alias_entry
         .get("cache_evaluation")
         .and_then(json::Value::as_object)
@@ -3684,20 +3301,10 @@ async fn sorafs_alias_listing_reports_successor_refusal() {
         .get("successor")
         .and_then(json::Value::as_object)
         .expect("successor evaluation present");
-    assert_eq!(
-        successor_eval
-            .get("approved")
-            .and_then(json::Value::as_bool),
-        Some(true)
-    );
+    sorafs_discovery_exact_check!(eq => successor_eval.get("approved").and_then(json::Value::as_bool),Some(true));
     let expected_successor_iso =
         format_rfc3339(UNIX_EPOCH + Duration::from_secs(successor_timestamp)).to_string();
-    assert_eq!(
-        successor_eval
-            .get("approved_at")
-            .and_then(json::Value::as_str),
-        Some(expected_successor_iso.as_str())
-    );
+    sorafs_discovery_exact_check!(eq => successor_eval.get("approved_at").and_then(json::Value::as_str),Some(expected_successor_iso.as_str()));
 }
 
 async fn fetch_alias_entry(harness: &ToriiHarness, alias_label: &str) -> json::Value {
@@ -3713,7 +3320,7 @@ async fn fetch_alias_entry(harness: &ToriiHarness, alias_label: &str) -> json::V
         .oneshot(list_request)
         .await
         .expect("alias list response");
-    assert_eq!(list_response.status(), StatusCode::OK);
+    sorafs_discovery_exact_check!(eq => list_response.status(),StatusCode::OK);
     let list_body = BodyExt::collect(list_response.into_body())
         .await
         .expect("collect alias list body")
@@ -3778,44 +3385,22 @@ async fn sorafs_alias_listing_reports_governance_revocation() {
 
     let alias_entry = fetch_alias_entry(&harness, alias_label).await;
 
-    assert!(
-        alias_entry.get("cache_decision").is_none(),
-        "alias list no longer reports cache_decision",
-    );
+    sorafs_discovery_exact_check!(bool => alias_entry.get("cache_decision").is_none(),"alias list no longer reports cache_decision",);
 
     let metadata = alias_entry
         .get("metadata")
         .and_then(json::Value::as_object)
         .expect("metadata present");
-    assert!(
-        metadata.contains_key(STATUS_TIMESTAMP_KEY),
-        "revocation metadata should include status timestamp: {metadata:?}"
-    );
+    sorafs_discovery_exact_check!(bool => metadata.contains_key(STATUS_TIMESTAMP_KEY),"revocation metadata should include status timestamp: {metadata:?}");
     let governance_eval = alias_entry
         .get("cache_evaluation")
         .and_then(|value| value.get("governance"))
         .unwrap_or_else(|| panic!("governance evaluation present: {alias_entry:?}"));
-    assert_eq!(
-        governance_eval
-            .get("revoked")
-            .and_then(json::Value::as_bool),
-        Some(true),
-        "governance_eval={governance_eval:?}"
-    );
+    sorafs_discovery_exact_check!(eq => governance_eval.get("revoked").and_then(json::Value::as_bool),Some(true),"governance_eval={governance_eval:?}");
     let expected_effective =
         format_rfc3339(UNIX_EPOCH + Duration::from_secs(effective_at)).to_string();
-    assert_eq!(
-        governance_eval
-            .get("effective_at")
-            .and_then(json::Value::as_str),
-        Some(expected_effective.as_str())
-    );
-    assert_eq!(
-        governance_eval
-            .get("effective_at_unix")
-            .and_then(json::Value::as_u64),
-        Some(effective_at)
-    );
+    sorafs_discovery_exact_check!(eq => governance_eval.get("effective_at").and_then(json::Value::as_str),Some(expected_effective.as_str()));
+    sorafs_discovery_exact_check!(eq => governance_eval.get("effective_at_unix").and_then(json::Value::as_u64),Some(effective_at));
 }
 
 include!("sorafs_discovery/fixture_key_mismatch_test.rs");

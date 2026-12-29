@@ -219,7 +219,7 @@ KURA_RETENTION_REQUIRED_BINDINGS = (
     ),
     (
         "crates/iroha_core/src/kura/tests/04_merge_log_and_associations.rs",
-        "fn",
+        "logical_case",
         "kura_start_rejects_unbound_local_peer_identity",
         (
             "let kura = Kura::blank_kura_for_testing()",

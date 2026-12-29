@@ -11674,6 +11674,17 @@ mod tests {
         )))
     }
 
+    fn authority_transaction_builder(
+        network_id: NetworkId,
+        authority: AccountId,
+    ) -> TransactionBuilder {
+        TransactionBuilder::new(
+            network_id,
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+    }
+
     fn seed_test_asset_supply(world: &mut World, asset_definition_id: &AssetDefinitionId) {
         let total = world
             .assets
@@ -11694,6 +11705,35 @@ mod tests {
         world
             .asset_definitions
             .insert(asset_definition_id.clone(), definition);
+    }
+
+    fn state_with_blank_stores(world: World) -> State {
+        State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+        )
+    }
+
+    fn test_state_with_chain(world: World, chain_id: ChainId) -> State {
+        State::new_with_chain(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+            chain_id,
+        )
+    }
+
+    fn test_chain_state(world: World) -> State {
+        test_state_with_chain(world, ChainId::from("test-chain"))
+    }
+
+    fn state_for_executor_testing(world: World) -> State {
+        State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            query::store::LiveQueryStore::start_test(),
+        )
     }
 
     fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
@@ -12011,11 +12051,7 @@ mod tests {
     fn initial_executor_genesis_rejects_unclassified_oracle_instruction() {
         let authority = checked_account_id();
         let account = Account::new(authority.clone()).build(&authority);
-        let state = State::new_for_testing(
-            World::with([], [account], []),
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(World::with([], [account], []));
         let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         assert!(
@@ -12373,11 +12409,7 @@ mod tests {
                 Json::from(norito::json!({ "unexpected": true })),
             )]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         let proposal_id = [0xA6; 32];
@@ -12451,11 +12483,7 @@ mod tests {
             ],
             [],
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         let custom_id: CustomParameterId = "attacker_parameter".parse().expect("parameter id");
@@ -12634,11 +12662,7 @@ mod tests {
                 restitute_permission.clone(),
             ]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         Register::trigger(Trigger::new(
@@ -13186,11 +13210,7 @@ mod tests {
             authority.clone(),
             invalid_permissions.iter().cloned().collect(),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         let role_id: RoleId = "governance_selector_sink".parse().expect("role id");
@@ -13267,11 +13287,7 @@ mod tests {
         world
             .account_permissions
             .insert(issuer.clone(), BTreeSet::from([issuer_permission.clone()]));
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
 
@@ -13377,11 +13393,7 @@ mod tests {
             asset_owner.clone(),
             BTreeSet::from([account_alias_permission]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(
             nonzero!(2_u64),
             None,
@@ -13591,11 +13603,7 @@ mod tests {
             administrator.clone(),
             BTreeSet::from([ordinary_permission.clone(), offline_permission.clone()]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
 
@@ -13703,11 +13711,7 @@ mod tests {
             holder.clone(),
             BTreeSet::from([exact.clone(), can_manage_roles]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
 
@@ -13925,11 +13929,7 @@ mod tests {
             ],
             [],
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         state_transaction.tx_call_hash = Some(Hash::prehashed([0xD8; Hash::LENGTH]));
@@ -14092,16 +14092,10 @@ mod tests {
     fn proved_empty_overlay_accounts_verified_replay_gas() {
         let keypair = checked_keypair();
         let authority = AccountId::new(keypair.public_key().clone());
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query_handle);
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "gas fixture".to_owned())])
-        .sign(keypair.private_key());
+        let state = state_for_executor_testing(World::default());
+        let tx = authority_transaction_builder(state.network_id, authority.clone())
+            .with_instructions([Log::new(Level::INFO, "gas fixture".to_owned())])
+            .sign(keypair.private_key());
         let replay_gas = 40_000;
         let (axt_descriptor, axt_binding) = ivm::axt::AxtDescriptor::builder()
             .dataspace(DataSpaceId::UNIVERSAL)
@@ -14188,18 +14182,10 @@ mod tests {
         world
             .contract_instances
             .insert(contract_address.clone(), code_hash);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "proved durable fixture".to_owned())])
-        .sign(keypair.private_key());
+        let state = state_for_executor_testing(world);
+        let tx = authority_transaction_builder(state.network_id, authority.clone())
+            .with_instructions([Log::new(Level::INFO, "proved durable fixture".to_owned())])
+            .sign(keypair.private_key());
 
         let authorization = ContractEntrypointAuthorizationSnapshot::new(
             authority.clone(),
@@ -14376,16 +14362,10 @@ mod tests {
     fn proved_replay_rejects_durable_state_without_root_authorization_before_effects() {
         let keypair = checked_keypair();
         let authority = AccountId::new(keypair.public_key().clone());
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_for_testing(World::default(), kura, query_handle);
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "gas fixture".to_owned())])
-        .sign(keypair.private_key());
+        let state = state_for_executor_testing(World::default());
+        let tx = authority_transaction_builder(state.network_id, authority.clone())
+            .with_instructions([Log::new(Level::INFO, "gas fixture".to_owned())])
+            .sign(keypair.private_key());
         let marker: StatePath = "proved_replay_forbidden_marker"
             .parse()
             .expect("durable state marker");
@@ -14515,11 +14495,7 @@ mod tests {
             authority.clone(),
             BTreeSet::from([executor_permission::parameter::CanSetParameters.into()]),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         (
             state,
             authority_keypair,
@@ -14676,11 +14652,7 @@ mod tests {
                 ),
             );
         }
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let transaction = TransactionBuilder::new(
             state.network_id,
             beneficiary.clone(),
@@ -15001,16 +14973,12 @@ mod tests {
     #[test]
     fn stateful_fee_admission_does_not_exempt_non_genesis_with_missing_limit() {
         let (state, keypair, authority, _, _, fee_asset, _) = pipeline_fee_state_fixture();
-        let transaction = TransactionBuilder::new(
-            state.network_id,
-            authority,
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
-            "non-genesis fee validation".to_owned(),
-        )])
-        .sign(keypair.private_key());
+        let transaction = authority_transaction_builder(state.network_id, authority)
+            .with_instructions([Log::new(
+                Level::INFO,
+                "non-genesis fee validation".to_owned(),
+            )])
+            .sign(keypair.private_key());
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         configure_direct_nexus_fee_snapshot(&mut state_transaction, &fee_asset);
@@ -15766,14 +15734,11 @@ mod tests {
             volatility: GasVolatility::Stable,
         }];
 
-        let payload = TransactionBuilder::new(
-            executor_test_network_id(b"fee-quote"),
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "quoted".to_owned())])
-        .into_payload()
-        .expect("canonical unsigned payload");
+        let payload =
+            authority_transaction_builder(executor_test_network_id(b"fee-quote"), authority)
+                .with_instructions([Log::new(Level::INFO, "quoted".to_owned())])
+                .into_payload()
+                .expect("canonical unsigned payload");
         (world, nexus, pipeline, payload)
     }
 
@@ -15989,18 +15954,10 @@ mod tests {
             [],
         );
         seed_test_asset_supply(&mut world, &fee_asset);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
-        let transaction = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(Level::INFO, "receipt guard".to_owned())])
-        .sign(ALICE_KEYPAIR.private_key());
+        let state = state_for_executor_testing(world);
+        let transaction = authority_transaction_builder(state.network_id, authority.clone())
+            .with_instructions([Log::new(Level::INFO, "receipt guard".to_owned())])
+            .sign(ALICE_KEYPAIR.private_key());
         let tx_hash = transaction.hash();
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_tx = block.transaction();
@@ -16073,11 +16030,7 @@ mod tests {
             [],
         );
         seed_test_asset_supply(&mut world, &fee_asset);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let transaction = TransactionBuilder::new(
             state.network_id,
             authority.clone(),
@@ -16558,11 +16511,7 @@ mod tests {
                 lease_id,
             ),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(10_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -16869,9 +16818,7 @@ mod tests {
         vk_record.max_proof_bytes = 1024;
         vk_record.key = Some(vk);
         world.verifying_keys.insert(vk_id.clone(), vk_record);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+        let state = test_chain_state(world);
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(block_header);
 
@@ -16895,22 +16842,14 @@ mod tests {
         let attachments_dup = ProofAttachmentList::try_from(vec![attachment])
             .expect("one attachment is a valid bounded proof list");
 
-        let tx1 = TransactionBuilder::new(
-            state.network_id,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Instructions(Vec::new().into()))
-        .with_attachments(attachments)
-        .sign(ALICE_KEYPAIR.private_key());
-        let tx2 = TransactionBuilder::new(
-            state.network_id,
-            ALICE_ID.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Instructions(Vec::new().into()))
-        .with_attachments(attachments_dup)
-        .sign(ALICE_KEYPAIR.private_key());
+        let tx1 = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+            .with_executable(Executable::Instructions(Vec::new().into()))
+            .with_attachments(attachments)
+            .sign(ALICE_KEYPAIR.private_key());
+        let tx2 = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+            .with_executable(Executable::Instructions(Vec::new().into()))
+            .with_attachments(attachments_dup)
+            .sign(ALICE_KEYPAIR.private_key());
 
         let executor = super::Executor::Initial;
         let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
@@ -16992,23 +16931,14 @@ mod tests {
             );
             let mut attachment = ProofAttachment::new_ref(backend, proof, vk_id);
             attachment.vk_commitment = Some(vk_commitment);
-            let state = State::new_with_chain(
-                world,
-                Kura::blank_kura_for_testing(),
-                query::store::LiveQueryStore::start_test(),
-                ChainId::from("test-chain"),
-            );
-            let tx = TransactionBuilder::new(
-                state.network_id,
-                ALICE_ID.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .with_attachments(
-                ProofAttachmentList::try_from(vec![attachment])
-                    .expect("one attachment is a valid bounded proof list"),
-            )
-            .sign(ALICE_KEYPAIR.private_key());
+            let state = test_chain_state(world);
+            let tx = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+                .with_executable(Executable::Instructions(Vec::new().into()))
+                .with_attachments(
+                    ProofAttachmentList::try_from(vec![attachment])
+                        .expect("one attachment is a valid bounded proof list"),
+                )
+                .sign(ALICE_KEYPAIR.private_key());
             let block_header = BlockHeader::new(
                 std::num::NonZeroU64::new(block_height).expect("nonzero block height"),
                 None,
@@ -17058,9 +16988,7 @@ mod tests {
         let domain: Domain = Domain::new(domain_id).build(&ALICE_ID);
         let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
         let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+        let state = test_chain_state(world);
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(block_header);
         let executor = super::Executor::Initial;
@@ -17088,17 +17016,13 @@ mod tests {
                 proof,
                 VerifyingKeyId::new(backend_ident, format!("missing_vk_{idx}")),
             );
-            let tx = TransactionBuilder::new(
-                state.network_id,
-                ALICE_ID.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .with_attachments(
-                ProofAttachmentList::try_from(vec![attachment])
-                    .expect("one attachment is a valid bounded proof list"),
-            )
-            .sign(ALICE_KEYPAIR.private_key());
+            let tx = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+                .with_executable(Executable::Instructions(Vec::new().into()))
+                .with_attachments(
+                    ProofAttachmentList::try_from(vec![attachment])
+                        .expect("one attachment is a valid bounded proof list"),
+                )
+                .sign(ALICE_KEYPAIR.private_key());
 
             let mut state_tx = block.transaction();
             let err = executor
@@ -17133,9 +17057,7 @@ mod tests {
         let domain: Domain = Domain::new(domain_id).build(&ALICE_ID);
         let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
         let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+        let state = test_chain_state(world);
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(block_header);
         let executor = super::Executor::Initial;
@@ -17222,14 +17144,10 @@ mod tests {
         ];
 
         for (label, attachments, expected_msg) in cases {
-            let tx = TransactionBuilder::new(
-                state.network_id,
-                ALICE_ID.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_executable(Executable::Instructions(Vec::new().into()))
-            .with_attachments(attachments)
-            .sign(ALICE_KEYPAIR.private_key());
+            let tx = authority_transaction_builder(state.network_id, ALICE_ID.clone())
+                .with_executable(Executable::Instructions(Vec::new().into()))
+                .with_attachments(attachments)
+                .sign(ALICE_KEYPAIR.private_key());
 
             let mut state_tx = block.transaction();
             let err = executor
@@ -17262,9 +17180,7 @@ mod tests {
         let genesis_account = Account::new(genesis_id.clone()).build(&genesis_id);
 
         let world = World::with([domain], [alice_account, genesis_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
 
         state
             .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
@@ -17313,9 +17229,7 @@ mod tests {
             let domain = Domain::new(wonderland_domain_id).build(&ALICE_ID);
             let alice_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
             let world = World::with([domain], [alice_account], []);
-            let kura = Kura::blank_kura_for_testing();
-            let query_handle = query::store::LiveQueryStore::start_test();
-            State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"))
+            test_chain_state(world)
         }
 
         let executor = super::Executor::Initial;
@@ -17356,12 +17270,7 @@ mod tests {
             [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
             [],
         );
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            ChainId::from("raw-domain-registration"),
-        );
+        let state = test_state_with_chain(world, ChainId::from("raw-domain-registration"));
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         Grant::account_permission(CanRegisterDomain, ALICE_ID.clone())
@@ -17408,9 +17317,7 @@ mod tests {
             [seller_asset],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new_with_chain(world, kura, query_handle, ChainId::from("test-chain"));
+        let state = test_chain_state(world);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
         let mut stx = block.transaction();
@@ -17462,9 +17369,7 @@ mod tests {
         let alice_account = Account::new(alice_id.clone()).build(&alice_id);
 
         let world = World::with([domain], [alice_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
 
         state
             .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
@@ -17516,11 +17421,7 @@ mod tests {
             [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
             [],
         );
-        let state = State::new(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_with_blank_stores(world);
         state
             .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
             .commit()
@@ -17579,11 +17480,7 @@ mod tests {
             )
             .build(&owner)],
         );
-        let state = State::new(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_with_blank_stores(world);
         state
             .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
             .commit()
@@ -17766,9 +17663,7 @@ mod tests {
             [alice_account, user1_account, user2_account],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -17851,9 +17746,7 @@ mod tests {
             [source_balance],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -17966,11 +17859,7 @@ mod tests {
             "fixture must prove that the attacker owns an active alias domain for the source"
         );
 
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 50, 0));
         let mut transaction = block.transaction();
         let transfer = Transfer::asset_quantity(source_asset_id, 1_u32, destination.clone());
@@ -18021,9 +17910,7 @@ mod tests {
             [alice_account, user1_account, user2_account],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18130,11 +18017,7 @@ mod tests {
                     .account_permissions
                     .insert(authority.clone(), BTreeSet::from([permission]));
             }
-            let state = State::new_for_testing(
-                world,
-                Kura::blank_kura_for_testing(),
-                query::store::LiveQueryStore::start_test(),
-            );
+            let state = state_for_executor_testing(world);
             let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
             let mut transaction = block.transaction();
             transaction.tx_call_hash = Some(Hash::new(case.as_bytes()));
@@ -18200,11 +18083,7 @@ mod tests {
             .contract_subject_addresses
             .insert(contract_subject.clone(), contract_address.clone());
 
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_for_executor_testing(world);
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         let mut transaction = block.transaction();
         transaction.tx_call_hash = Some(Hash::new(b"contract-transfer-test"));
@@ -18330,9 +18209,7 @@ mod tests {
             [source_balance],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18420,9 +18297,7 @@ mod tests {
             [source_balance],
             [],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18480,9 +18355,7 @@ mod tests {
         let alice_account = Account::new(alice_id.clone()).build(&alice_id);
         let beneficiary_account = Account::new(beneficiary.clone()).build(&beneficiary);
         let world = World::with([domain], [alice_account, beneficiary_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18554,11 +18427,7 @@ mod tests {
                 ],
                 [],
             );
-            let state = State::new(
-                world,
-                Kura::blank_kura_for_testing(),
-                query::store::LiveQueryStore::start_test(),
-            );
+            let state = state_with_blank_stores(world);
             state
                 .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
                 .commit()
@@ -18661,11 +18530,7 @@ mod tests {
                 )
                 .build(&owner)],
             );
-            let state = State::new(
-                world,
-                Kura::blank_kura_for_testing(),
-                query::store::LiveQueryStore::start_test(),
-            );
+            let state = state_with_blank_stores(world);
             state
                 .block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0))
                 .commit()
@@ -18807,9 +18672,7 @@ mod tests {
             [alice_account, user1_account, user2_account],
             [asset_definition],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18882,9 +18745,7 @@ mod tests {
             [alice_account, user1_account, user2_account],
             [asset_definition],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -18945,9 +18806,7 @@ mod tests {
             [],
             [nft],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -19006,9 +18865,7 @@ mod tests {
             [],
             [nft],
         );
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let genesis_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         state
             .block(genesis_header)
@@ -19046,21 +18903,15 @@ mod tests {
         let nft = Nft::new(nft_id.clone(), Metadata::default()).build(&bob_id);
 
         let world = World::with_assets([domain], [alice_account, bob_account], [], [], [nft]);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
         let chain: ChainId = "test-chain".parse().unwrap();
-        let state = State::new_with_chain(world, kura, query_handle, chain);
+        let state = test_state_with_chain(world, chain);
         let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
 
         let instruction = SetKeyValue::nft(nft_id, "foo".parse().expect("key"), "value");
-        let tx = TransactionBuilder::new(
-            state.network_id,
-            bob_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([instruction])
-        .sign(bob_kp.private_key());
+        let tx = authority_transaction_builder(state.network_id, bob_id.clone())
+            .with_instructions([instruction])
+            .sign(bob_kp.private_key());
 
         let executor = super::Executor::Initial;
         let mut ivm_cache = crate::smartcontracts::ivm::cache::IvmCache::new();
@@ -19077,9 +18928,7 @@ mod tests {
         let authority = ALICE_ID.clone();
         let account = Account::new(authority.clone()).build(&authority);
         let world = World::with([], [account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
         let mut tx = block.transaction();
         let executor = super::Executor::default();
@@ -19109,18 +18958,12 @@ mod tests {
         let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
 
         let world = World::with([domain], [multisig_account], []);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = query::store::LiveQueryStore::start_test();
-        let state = State::new(world, kura, query_handle);
+        let state = state_with_blank_stores(world);
         let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(block_header);
 
-        let builder = TransactionBuilder::new(
-            state.network_id,
-            multisig_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Instructions(Vec::new().into()));
+        let builder = authority_transaction_builder(state.network_id, multisig_id.clone())
+            .with_executable(Executable::Instructions(Vec::new().into()));
         let signature = Signature::try_new(signer.private_key(), &builder.payload_hash_bytes())
             .expect("fixture signer should sign the multisig-authority payload prehash");
         let tx = builder.build_with_signature(signature);
@@ -19605,12 +19448,7 @@ seiyaku GuardedValue {
         world
             .contract_instances
             .insert(contract_address.clone(), code_hash);
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            chain_id,
-        );
+        let state = test_state_with_chain(world, chain_id);
         let transaction = TransactionBuilder::new(
             state.network_id,
             authority.clone(),
@@ -19948,12 +19786,7 @@ seiyaku OrderedBatchGuard {
         world
             .contract_instances
             .insert(contract_address.clone(), code_hash);
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            chain_id,
-        );
+        let state = test_state_with_chain(world, chain_id);
         let entrypoint_permission: Permission =
             iroha_executor_data_model::permission::smart_contract::CanInvokeContractEntrypoint {
                 contract: contract_address.clone(),
@@ -20174,11 +20007,7 @@ seiyaku MeteredFailure {
         world
             .contract_instances
             .insert(contract_address.clone(), code_hash);
-        let state = State::new(
-            world,
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-        );
+        let state = state_with_blank_stores(world);
         let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
         let mut state_transaction = block.transaction();
         let entrypoint_permission: Permission =
@@ -20255,12 +20084,7 @@ seiyaku IdentityRequired {
         let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
             .build(&authority);
         let account = Account::new(authority.clone()).build(&authority);
-        let state = State::new_with_chain(
-            World::with([domain], [account], []),
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            chain_id,
-        );
+        let state = test_state_with_chain(World::with([domain], [account], []), chain_id);
         let mut metadata = Metadata::default();
         metadata.insert(
             "contract_entrypoint".parse().expect("entrypoint key"),
@@ -20731,12 +20555,7 @@ seiyaku IdentityRequired {
         let domain = Domain::new(DomainId::try_new("wonderland", "universal").expect("domain id"))
             .build(&authority);
         let account = Account::new(authority.clone()).build(&authority);
-        let state = State::new_with_chain(
-            World::with([domain], [account], []),
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            chain_id,
-        );
+        let state = test_state_with_chain(World::with([domain], [account], []), chain_id);
         let mut program = ivm::ProgramMetadata {
             max_cycles: 100,
             ..ivm::ProgramMetadata::default()

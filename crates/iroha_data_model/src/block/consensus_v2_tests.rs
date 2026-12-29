@@ -1,4 +1,17 @@
 #[cfg(test)]
+macro_rules! consensus_v2_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
+#[cfg(test)]
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use norito::codec::DecodeAll as _;
@@ -15,10 +28,7 @@ mod tests {
     fn consensus_modes_project_canonical_protocol_identities() {
         assert_eq!(ConsensusMode::Permissioned.tag(), PERMISSIONED_TAG);
         assert_eq!(ConsensusMode::Npos.tag(), NPOS_TAG);
-        assert_eq!(
-            ConsensusMode::Permissioned.bls_domain(),
-            PERMISSIONED_BLS_DOMAIN
-        );
+        consensus_v2_exact_check!(eq => ConsensusMode::Permissioned.bls_domain(), PERMISSIONED_BLS_DOMAIN);
         assert_eq!(ConsensusMode::Npos.bls_domain(), NPOS_BLS_DOMAIN);
         assert!(ConsensusMode::Permissioned.is_permissioned());
         assert!(!ConsensusMode::Npos.is_permissioned());
@@ -40,14 +50,8 @@ mod tests {
 
         let mut prepare_cursor = prepare.as_slice();
         let mut commit_cursor = commit.as_slice();
-        assert_eq!(
-            GlobalPhase::decode_all(&mut prepare_cursor).expect("decode Prepare"),
-            GlobalPhase::Prepare
-        );
-        assert_eq!(
-            GlobalPhase::decode_all(&mut commit_cursor).expect("decode Commit"),
-            GlobalPhase::Commit
-        );
+        consensus_v2_exact_check!(eq => GlobalPhase::decode_all(&mut prepare_cursor).expect("decode Prepare"), GlobalPhase::Prepare);
+        consensus_v2_exact_check!(eq => GlobalPhase::decode_all(&mut commit_cursor).expect("decode Commit"), GlobalPhase::Commit);
         let legacy_implicit_zero_bytes = 0_u32.to_le_bytes();
         let mut legacy_implicit_zero = legacy_implicit_zero_bytes.as_slice();
         assert!(GlobalPhase::decode_all(&mut legacy_implicit_zero).is_err());
@@ -57,17 +61,10 @@ mod tests {
     fn payload_encoding_uses_natural_zero_tag_and_rejects_retired_tag_one() {
         let canonical = PayloadEncoding::ReedSolomon16.encode();
         assert_eq!(canonical, 0_u32.to_le_bytes());
-        assert_eq!(
-            PayloadEncoding::decode_all(&mut canonical.as_slice())
-                .expect("decode canonical RS16 payload encoding"),
-            PayloadEncoding::ReedSolomon16
-        );
+        consensus_v2_exact_check!(eq => PayloadEncoding::decode_all(&mut canonical.as_slice()) .expect("decode canonical RS16 payload encoding"), PayloadEncoding::ReedSolomon16);
 
         let retired_tag = 1_u32.to_le_bytes();
-        assert!(
-            PayloadEncoding::decode_all(&mut retired_tag.as_slice()).is_err(),
-            "retired payload-encoding tag 1 must fail closed"
-        );
+        consensus_v2_exact_check!(bool => PayloadEncoding::decode_all(&mut retired_tag.as_slice()).is_err(), "retired payload-encoding tag 1 must fail closed");
     }
 
     #[cfg(feature = "json")]
@@ -75,11 +72,7 @@ mod tests {
     fn payload_encoding_json_rejects_retired_plain_variant() {
         let canonical = norito::json::to_value(&PayloadEncoding::ReedSolomon16)
             .expect("serialize canonical RS16 payload encoding");
-        assert_eq!(
-            norito::json::from_value::<PayloadEncoding>(canonical.clone())
-                .expect("decode canonical RS16 payload encoding"),
-            PayloadEncoding::ReedSolomon16
-        );
+        consensus_v2_exact_check!(eq => norito::json::from_value::<PayloadEncoding>(canonical.clone()) .expect("decode canonical RS16 payload encoding"), PayloadEncoding::ReedSolomon16);
 
         let mut retired = canonical;
         let encoding = retired
@@ -89,10 +82,7 @@ mod tests {
             .expect("payload encoding tag");
         assert_eq!(encoding.as_str(), Some("reed_solomon16"));
         *encoding = norito::json::Value::String("plain".to_owned());
-        assert!(
-            norito::json::from_value::<PayloadEncoding>(retired).is_err(),
-            "retired Plain payload encoding must fail closed"
-        );
+        consensus_v2_exact_check!(bool => norito::json::from_value::<PayloadEncoding>(retired).is_err(), "retired Plain payload encoding must fail closed");
     }
 
     #[test]
@@ -120,47 +110,11 @@ mod tests {
 
         let encoded = canonical.encode();
         let mut cursor = encoded.as_slice();
-        assert_eq!(
-            ExecutionCommitment::decode_all(&mut cursor).expect("decode execution commitment"),
-            canonical
-        );
+        consensus_v2_exact_check!(eq => ExecutionCommitment::decode_all(&mut cursor).expect("decode execution commitment"), canonical);
 
-        assert_eq!(
-            ExecutionCommitment::new_without_merge_carrier(
-                parent,
-                Hash::new(b"wrong"),
-                ordinary,
-                Some(topup),
-                2,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::ExecutionCommitmentPostRootMismatch)
-        );
-        assert_eq!(
-            ExecutionCommitment::new_without_merge_carrier(
-                parent,
-                post,
-                ordinary,
-                Some(topup),
-                0,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::InvalidExecutionCommitment)
-        );
-        assert_eq!(
-            ExecutionCommitment::new_without_merge_carrier(
-                parent,
-                post,
-                ordinary,
-                Some(topup),
-                MAX_KAGEMUSHA_TOPUP_ANCHORS_PER_BLOCK + 1,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::TooManyKagemushaTopupAnchors)
-        );
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_without_merge_carrier( parent, Hash::new(b"wrong"), ordinary, Some(topup), 2, executed_block_wire_len, executed, ), Err(ValidationError::ExecutionCommitmentPostRootMismatch));
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_without_merge_carrier( parent, post, ordinary, Some(topup), 0, executed_block_wire_len, executed, ), Err(ValidationError::InvalidExecutionCommitment));
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_without_merge_carrier( parent, post, ordinary, Some(topup), MAX_KAGEMUSHA_TOPUP_ANCHORS_PER_BLOCK + 1, executed_block_wire_len, executed, ), Err(ValidationError::TooManyKagemushaTopupAnchors));
     }
 
     #[test]
@@ -205,10 +159,7 @@ mod tests {
             executed_block_wire_len,
             executed,
         );
-        assert_eq!(
-            empty.native_amx_application_manifest_root,
-            native_amx_application_manifest_empty_root()
-        );
+        consensus_v2_exact_check!(eq => empty.native_amx_application_manifest_root, native_amx_application_manifest_empty_root());
         assert_eq!(empty.native_amx_application_manifest_count, 0);
         assert_eq!(empty.validate(), Ok(()));
         let legacy = LegacyExecutionCommitment {
@@ -221,10 +172,7 @@ mod tests {
         }
         .encode();
         let mut legacy_cursor = legacy.as_slice();
-        assert!(
-            ExecutionCommitment::decode_all(&mut legacy_cursor).is_err(),
-            "the pre-manifest execution commitment must not decode implicitly"
-        );
+        consensus_v2_exact_check!(bool => ExecutionCommitment::decode_all(&mut legacy_cursor).is_err(), "the pre-manifest execution commitment must not decode implicitly");
         let omitted_lane_finality = ExecutionCommitmentWithoutLaneFinalityManifest {
             parent_state_root: parent,
             post_state_root: post,
@@ -240,10 +188,7 @@ mod tests {
         }
         .encode();
         let mut omitted_lane_finality_cursor = omitted_lane_finality.as_slice();
-        assert!(
-            ExecutionCommitment::decode_all(&mut omitted_lane_finality_cursor).is_err(),
-            "the lane-finality manifest is a required execution-commitment wire field"
-        );
+        consensus_v2_exact_check!(bool => ExecutionCommitment::decode_all(&mut omitted_lane_finality_cursor).is_err(), "the lane-finality manifest is a required execution-commitment wire field");
         let canonical =
             ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
                 parent,
@@ -260,51 +205,9 @@ mod tests {
             .expect("canonical Native AMX manifest commitment");
         assert_eq!(canonical.validate(), Ok(()));
 
-        assert_eq!(
-            ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
-                parent,
-                post,
-                ordinary,
-                None,
-                0,
-                NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
-                root,
-                0,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestCommitment)
-        );
-        assert_eq!(
-            ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
-                parent,
-                post,
-                ordinary,
-                None,
-                0,
-                NATIVE_AMX_APPLICATION_MANIFEST_VERSION,
-                root,
-                MAX_NATIVE_AMX_APPLICATION_MANIFEST_LEAVES + 1,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::TooManyNativeAmxApplicationManifestLeaves)
-        );
-        assert_eq!(
-            ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier(
-                parent,
-                post,
-                ordinary,
-                None,
-                0,
-                NATIVE_AMX_APPLICATION_MANIFEST_VERSION + 1,
-                root,
-                1,
-                executed_block_wire_len,
-                executed,
-            ),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestVersion)
-        );
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier( parent, post, ordinary, None, 0, NATIVE_AMX_APPLICATION_MANIFEST_VERSION, root, 0, executed_block_wire_len, executed, ), Err(ValidationError::InvalidNativeAmxApplicationManifestCommitment));
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier( parent, post, ordinary, None, 0, NATIVE_AMX_APPLICATION_MANIFEST_VERSION, root, MAX_NATIVE_AMX_APPLICATION_MANIFEST_LEAVES + 1, executed_block_wire_len, executed, ), Err(ValidationError::TooManyNativeAmxApplicationManifestLeaves));
+        consensus_v2_exact_check!(eq => ExecutionCommitment::new_with_native_amx_application_manifest_without_merge_carrier( parent, post, ordinary, None, 0, NATIVE_AMX_APPLICATION_MANIFEST_VERSION + 1, root, 1, executed_block_wire_len, executed, ), Err(ValidationError::InvalidNativeAmxApplicationManifestVersion));
     }
 
     #[test]
@@ -337,36 +240,21 @@ mod tests {
         assert_eq!(leaf.validate(), Ok(()));
 
         leaf.members.swap(0, 1);
-        assert_eq!(
-            leaf.validate(),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestMembership)
-        );
+        consensus_v2_exact_check!(eq => leaf.validate(), Err(ValidationError::InvalidNativeAmxApplicationManifestMembership));
         leaf.members = vec![member(1, 0x11), member(2, 0x11)];
-        assert_eq!(
-            leaf.validate(),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestMembership)
-        );
+        consensus_v2_exact_check!(eq => leaf.validate(), Err(ValidationError::InvalidNativeAmxApplicationManifestMembership));
 
         leaf.members = vec![member(1, 0x11), member(2, 0x22)];
         leaf.predecessor_descriptor_hash = Some(Hash::prehashed([0; Hash::LENGTH]));
-        assert_eq!(
-            leaf.validate(),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf)
-        );
+        consensus_v2_exact_check!(eq => leaf.validate(), Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf));
         leaf.predecessor_descriptor_hash = Some(Hash::new(b"native leaf predecessor"));
         leaf.members[0].entrypoint_hash =
             HashOf::from_untyped_unchecked(Hash::prehashed([0; Hash::LENGTH]));
-        assert_eq!(
-            leaf.validate(),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf)
-        );
+        consensus_v2_exact_check!(eq => leaf.validate(), Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf));
         leaf.members[0] = member(1, 0x11);
         leaf.members[1].result_hash =
             HashOf::from_untyped_unchecked(Hash::prehashed([0; Hash::LENGTH]));
-        assert_eq!(
-            leaf.validate(),
-            Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf)
-        );
+        consensus_v2_exact_check!(eq => leaf.validate(), Err(ValidationError::InvalidNativeAmxApplicationManifestLeaf));
     }
 
     #[cfg(feature = "json")]
@@ -379,25 +267,15 @@ mod tests {
         assert!(!json.contains("active_nexus_lane_hash"));
 
         let obsolete = json.replace("nexus_amx_context_hash", "active_nexus_lane_hash");
-        assert!(
-            norito::json::from_str::<SumeragiV2GenesisContextParameters>(&obsolete).is_err(),
-            "the unreleased misleading field name must not remain an accepted live schema"
-        );
+        consensus_v2_exact_check!(bool => norito::json::from_str::<SumeragiV2GenesisContextParameters>(&obsolete).is_err(), "the unreleased misleading field name must not remain an accepted live schema");
         let missing_execution_policy = json.replace(
             "\"execution_policy_hash\"",
             "\"obsolete_execution_policy_hash\"",
         );
-        assert!(
-            norito::json::from_str::<SumeragiV2GenesisContextParameters>(&missing_execution_policy)
-                .is_err(),
-            "signed v2 genesis context must require the execution-policy commitment"
-        );
+        consensus_v2_exact_check!(bool => norito::json::from_str::<SumeragiV2GenesisContextParameters>(&missing_execution_policy) .is_err(), "signed v2 genesis context must require the execution-policy commitment");
 
         let unknown = json.replacen('{', "{\"unknown\":1,", 1);
-        assert!(
-            norito::json::from_str::<SumeragiV2GenesisContextParameters>(&unknown).is_err(),
-            "signed v2 genesis context must reject unknown fields"
-        );
+        consensus_v2_exact_check!(bool => norito::json::from_str::<SumeragiV2GenesisContextParameters>(&unknown).is_err(), "signed v2 genesis context must reject unknown fields");
     }
 
     fn peer(seed: u8) -> PeerId {
@@ -599,11 +477,7 @@ mod tests {
             .parent_commit_qc
             .as_ref()
             .expect("fixture parent certificate");
-        assert!(
-            carried
-                .as_ref()
-                .same_commit_decision(frozen_parent.as_ref())
-        );
+        consensus_v2_exact_check!(bool => carried .as_ref() .same_commit_decision(frozen_parent.as_ref()));
         let mut prepare_ref = carried.as_ref();
         prepare_ref.phase = GlobalPhase::Prepare;
         assert!(!prepare_ref.same_commit_decision(frozen_parent.as_ref()));
@@ -642,14 +516,8 @@ mod tests {
         assert_eq!(context.quorum.min_signers, 3);
         assert_eq!(context.validate_signers(&[0, 1, 2]), Ok(()));
         assert_eq!(context.validate_signers(&[1, 2, 3]), Ok(()));
-        assert_eq!(
-            context.validate_signers(&[0, 1]),
-            Err(ValidationError::InsufficientSignerCount)
-        );
-        assert_eq!(
-            context.validate_signers(&[0, 1, 1]),
-            Err(ValidationError::SignersNotStrictlySorted)
-        );
+        consensus_v2_exact_check!(eq => context.validate_signers(&[0, 1]), Err(ValidationError::InsufficientSignerCount));
+        consensus_v2_exact_check!(eq => context.validate_signers(&[0, 1, 1]), Err(ValidationError::SignersNotStrictlySorted));
     }
 
     #[test]
@@ -669,10 +537,7 @@ mod tests {
         let mut invalid = context(&[1, 1, 1, 1]);
         invalid.execution_policy_hash = Hash::prehashed([0; Hash::LENGTH]);
 
-        assert_eq!(
-            invalid.validate(),
-            Err(ValidationError::InvalidExecutionPolicyHash)
-        );
+        consensus_v2_exact_check!(eq => invalid.validate(), Err(ValidationError::InvalidExecutionPolicyHash));
     }
 
     #[test]
@@ -721,10 +586,7 @@ mod tests {
         });
 
         for invalid in invalid_layouts {
-            assert_eq!(
-                validate_data_availability_layout(invalid),
-                Err(ValidationError::InvalidDataAvailabilityLayout)
-            );
+            consensus_v2_exact_check!(eq => validate_data_availability_layout(invalid), Err(ValidationError::InvalidDataAvailabilityLayout));
         }
     }
 
@@ -740,11 +602,7 @@ mod tests {
         assert_eq!(chunks[1], chunks[0]);
         assert_eq!(chunks[2], [b'e', b'f', 0, 0]);
         assert_eq!(chunks[3], chunks[2]);
-        assert_eq!(
-            chunks,
-            encode_payload_chunks(context.da_layout, payload)
-                .expect("repeated canonical encoding succeeds")
-        );
+        consensus_v2_exact_check!(eq => chunks, encode_payload_chunks(context.da_layout, payload) .expect("repeated canonical encoding succeeds"));
 
         let manifest = PayloadManifest::derive(
             &context,
@@ -774,10 +632,7 @@ mod tests {
             power: 1,
         });
         invalid_geometry.roster.sort();
-        assert_eq!(
-            invalid_geometry.validate(),
-            Err(ValidationError::InvalidCommitteeGeometry)
-        );
+        consensus_v2_exact_check!(eq => invalid_geometry.validate(), Err(ValidationError::InvalidCommitteeGeometry));
 
         let mut invalid = context(&[1, 1, 1, 1]);
         invalid.roster[1].validator = invalid.roster[0].validator.clone();
@@ -785,10 +640,7 @@ mod tests {
 
         let mut invalid = context(&[1, 1, 1, 1]);
         invalid.quorum.min_signers = 2;
-        assert_eq!(
-            invalid.validate(),
-            Err(ValidationError::CountThresholdMismatch)
-        );
+        consensus_v2_exact_check!(eq => invalid.validate(), Err(ValidationError::CountThresholdMismatch));
 
         let mut oversized = context(&[1, 1, 1, 1]);
         let repeated = oversized.roster[0].clone();
@@ -802,17 +654,11 @@ mod tests {
 
         let mut odd_rs16_symbols = context(&[1, 1, 1, 1]);
         odd_rs16_symbols.da_layout.chunk_size_bytes = 3;
-        assert_eq!(
-            odd_rs16_symbols.validate(),
-            Err(ValidationError::InvalidDataAvailabilityLayout)
-        );
+        consensus_v2_exact_check!(eq => odd_rs16_symbols.validate(), Err(ValidationError::InvalidDataAvailabilityLayout));
 
         let mut insufficient_chunk_capacity = context(&[1, 1, 1, 1]);
         insufficient_chunk_capacity.da_layout.max_chunk_count -= 1;
-        assert_eq!(
-            insufficient_chunk_capacity.validate(),
-            Err(ValidationError::InvalidDataAvailabilityLayout)
-        );
+        consensus_v2_exact_check!(eq => insufficient_chunk_capacity.validate(), Err(ValidationError::InvalidDataAvailabilityLayout));
 
         let mut invalid_parent_execution = context(&[1, 1, 1, 1]);
         invalid_parent_execution.height = 2;
@@ -847,10 +693,7 @@ mod tests {
             signers: vec![0, 1, 2],
             aggregate_signature: vec![0x62; 48],
         });
-        assert_eq!(
-            invalid_parent_execution.validate(),
-            Err(ValidationError::InvalidExecutionCommitment)
-        );
+        consensus_v2_exact_check!(eq => invalid_parent_execution.validate(), Err(ValidationError::InvalidExecutionCommitment));
     }
 
     #[test]
@@ -875,10 +718,7 @@ mod tests {
 
         let mut wrong_height = record.clone();
         wrong_height.context.height = 12;
-        assert_eq!(
-            wrong_height.validate(),
-            Err(ValidationError::InvalidParentCommit)
-        );
+        consensus_v2_exact_check!(eq => wrong_height.validate(), Err(ValidationError::InvalidParentCommit));
 
         let mut ambiguous = anchored;
         ambiguous.parent_commit_qc = Some(qc(
@@ -887,32 +727,18 @@ mod tests {
             GlobalPhase::Commit,
             vec![0, 1, 2],
         ));
-        assert_eq!(
-            ambiguous.validate(),
-            Err(ValidationError::InvalidParentCommit)
-        );
+        consensus_v2_exact_check!(eq => ambiguous.validate(), Err(ValidationError::InvalidParentCommit));
 
         let mut unsupported = record;
         unsupported.version = SnapshotV2BootstrapRecord::VERSION + 1;
-        assert_eq!(
-            unsupported.validate(),
-            Err(ValidationError::InvalidSnapshotBootstrap)
-        );
+        consensus_v2_exact_check!(eq => unsupported.validate(), Err(ValidationError::InvalidSnapshotBootstrap));
     }
 
     #[test]
     fn non_boundary_height_context_id_is_pinned() {
         let context = context(&[1, 1, 1, 1]);
         context.validate().expect("valid non-boundary context");
-        assert_eq!(
-            *context.id().0.as_ref(),
-            [
-                0x06, 0xfd, 0x74, 0x10, 0x75, 0x8d, 0x71, 0xbb, 0x75, 0xff, 0xf8, 0x45, 0xd6, 0x8f,
-                0x38, 0xdc, 0xda, 0x6f, 0x7b, 0x52, 0xd1, 0x79, 0x91, 0xdb, 0x1c, 0xe9, 0x9e, 0xe0,
-                0x29, 0xb4, 0x7c, 0x37,
-            ],
-            "intentional identity-projection changes require updating this golden"
-        );
+        consensus_v2_exact_check!(eq => *context.id().0.as_ref(), [ 0x06, 0xfd, 0x74, 0x10, 0x75, 0x8d, 0x71, 0xbb, 0x75, 0xff, 0xf8, 0x45, 0xd6, 0x8f, 0x38, 0xdc, 0xda, 0x6f, 0x7b, 0x52, 0xd1, 0x79, 0x91, 0xdb, 0x1c, 0xe9, 0x9e, 0xe0, 0x29, 0xb4, 0x7c, 0x37, ], "intentional identity-projection changes require updating this golden");
     }
 
     #[test]
@@ -930,15 +756,7 @@ mod tests {
             leader_seed: [0x87; 32],
         });
         context.validate().expect("valid boundary context");
-        assert_eq!(
-            *context.id().0.as_ref(),
-            [
-                0x63, 0xe4, 0x91, 0xf6, 0x3a, 0x8e, 0x16, 0xc8, 0x2b, 0x73, 0x30, 0xf7, 0x0e, 0x30,
-                0x4e, 0x09, 0x32, 0x22, 0xe1, 0xdf, 0xb7, 0xf2, 0x53, 0x95, 0x9a, 0x87, 0xbc, 0x48,
-                0xaa, 0x46, 0xd1, 0x5f,
-            ],
-            "intentional transition-identity changes require updating this golden"
-        );
+        consensus_v2_exact_check!(eq => *context.id().0.as_ref(), [ 0x63, 0xe4, 0x91, 0xf6, 0x3a, 0x8e, 0x16, 0xc8, 0x2b, 0x73, 0x30, 0xf7, 0x0e, 0x30, 0x4e, 0x09, 0x32, 0x22, 0xe1, 0xdf, 0xb7, 0xf2, 0x53, 0x95, 0x9a, 0x87, 0xbc, 0x48, 0xaa, 0x46, 0xd1, 0x5f, ], "intentional transition-identity changes require updating this golden");
     }
 
     #[test]
@@ -1012,10 +830,7 @@ mod tests {
             .as_mut()
             .expect("parent certificate")
             .aggregate_signature = vec![0x33; MAX_CONSENSUS_SIGNATURE_BYTES + 1];
-        assert_eq!(
-            oversized_parent.validate(),
-            Err(ValidationError::SignatureTooLarge)
-        );
+        consensus_v2_exact_check!(eq => oversized_parent.validate(), Err(ValidationError::SignatureTooLarge));
     }
 
     #[test]
@@ -1073,10 +888,7 @@ mod tests {
             .expect("parent certificate");
         certificate.round.height = 2;
         certificate.proposal_round = certificate.round;
-        assert_eq!(
-            wrong_height_origin.validate(),
-            Err(ValidationError::InvalidParentCommit)
-        );
+        consensus_v2_exact_check!(eq => wrong_height_origin.validate(), Err(ValidationError::InvalidParentCommit));
 
         let mut split_round = original;
         let parent = split_round
@@ -1084,10 +896,7 @@ mod tests {
             .as_mut()
             .expect("parent certificate");
         parent.proposal_round.view = parent.round.view + 1;
-        assert_eq!(
-            split_round.validate(),
-            Err(ValidationError::InvalidParentCommit)
-        );
+        consensus_v2_exact_check!(eq => split_round.validate(), Err(ValidationError::InvalidParentCommit));
     }
 
     #[test]
@@ -1114,10 +923,7 @@ mod tests {
 
         let mut overlapping = certificate.clone();
         overlapping.groups[1].signers = vec![0, 2];
-        assert_eq!(
-            overlapping.validate(&context),
-            Err(ValidationError::OverlappingTimeoutSigners)
-        );
+        consensus_v2_exact_check!(eq => overlapping.validate(&context), Err(ValidationError::OverlappingTimeoutSigners));
     }
 
     #[test]
@@ -1173,10 +979,7 @@ mod tests {
             groups,
         };
 
-        assert_eq!(
-            certificate.validate(&context),
-            Err(ValidationError::ConflictingHighestPrepare)
-        );
+        consensus_v2_exact_check!(eq => certificate.validate(&context), Err(ValidationError::ConflictingHighestPrepare));
     }
 
     #[test]
@@ -1199,10 +1002,7 @@ mod tests {
             signer: 1,
             signature: vec![2],
         };
-        assert_eq!(
-            left_vote.signature_preimage(),
-            right_vote.signature_preimage()
-        );
+        consensus_v2_exact_check!(eq => left_vote.signature_preimage(), right_vote.signature_preimage());
     }
 
     #[test]
@@ -1350,10 +1150,7 @@ mod tests {
             },
         ];
         roster.sort();
-        assert_eq!(
-            DualQuorum::from_roster(&roster),
-            Err(ValidationError::VotingPowerOverflow)
-        );
+        consensus_v2_exact_check!(eq => DualQuorum::from_roster(&roster), Err(ValidationError::VotingPowerOverflow));
     }
 
     #[test]
@@ -1378,27 +1175,16 @@ mod tests {
         assert_eq!(payload.subject, manifest.subject);
         assert_eq!(payload.total_chunks, 1);
         assert_eq!(payload.chunk_hash, Hash::new(b"body"));
-        assert!(
-            chunk
-                .signature_preimage(&context, &manifest)
-                .expect("valid signature preimage")
-                .starts_with(b"iroha:sumeragi:v2:payload-chunk")
-        );
+        consensus_v2_exact_check!(bool => chunk .signature_preimage(&context, &manifest) .expect("valid signature preimage") .starts_with(b"iroha:sumeragi:v2:payload-chunk"));
 
         let mut unsigned = chunk.clone();
         unsigned.signature.clear();
         assert!(unsigned.signature_preimage(&context, &manifest).is_ok());
-        assert_eq!(
-            unsigned.validate(&context, &manifest),
-            Err(ValidationError::MissingChunkSignature)
-        );
+        consensus_v2_exact_check!(eq => unsigned.validate(&context, &manifest), Err(ValidationError::MissingChunkSignature));
 
         let mut corrupted = chunk.clone();
         corrupted.bytes.push(0);
-        assert_eq!(
-            corrupted.signature_payload(&context, &manifest),
-            Err(ValidationError::InvalidChunkLength)
-        );
+        consensus_v2_exact_check!(eq => corrupted.signature_payload(&context, &manifest), Err(ValidationError::InvalidChunkLength));
     }
 
     #[test]
@@ -1409,24 +1195,15 @@ mod tests {
 
         let mut wrong_root = canonical.clone();
         wrong_root.chunk_root = Hash::new(b"not the canonical root");
-        assert_eq!(
-            wrong_root.validate(&context),
-            Err(ValidationError::ChunkRootMismatch)
-        );
+        consensus_v2_exact_check!(eq => wrong_root.validate(&context), Err(ValidationError::ChunkRootMismatch));
 
         let mut wrong_count = canonical.clone();
         wrong_count.payload_size_bytes = 5;
-        assert_eq!(
-            wrong_count.validate(&context),
-            Err(ValidationError::PayloadSizeMismatch)
-        );
+        consensus_v2_exact_check!(eq => wrong_count.validate(&context), Err(ValidationError::PayloadSizeMismatch));
 
         let mut oversized = canonical.clone();
         oversized.payload_size_bytes = context.da_layout.max_payload_size_bytes + 1;
-        assert_eq!(
-            oversized.validate(&context),
-            Err(ValidationError::PayloadTooLarge)
-        );
+        consensus_v2_exact_check!(eq => oversized.validate(&context), Err(ValidationError::PayloadTooLarge));
 
         let short_chunk = PayloadChunk {
             manifest_hash: HashOf::new(&canonical),
@@ -1435,10 +1212,7 @@ mod tests {
             sender: 0,
             signature: vec![0x44; 48],
         };
-        assert_eq!(
-            short_chunk.validate(&context, &canonical),
-            Err(ValidationError::InvalidChunkLength)
-        );
+        consensus_v2_exact_check!(eq => short_chunk.validate(&context, &canonical), Err(ValidationError::InvalidChunkLength));
     }
 
     #[test]
@@ -1495,12 +1269,7 @@ mod tests {
         let start = context.leader(0);
 
         assert_eq!(context.leader(4), start);
-        assert_eq!(
-            (0..4)
-                .map(|view| context.leader(view))
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([0, 1, 2, 3])
-        );
+        consensus_v2_exact_check!(eq => (0..4) .map(|view| context.leader(view)) .collect::<BTreeSet<_>>(), BTreeSet::from([0, 1, 2, 3]));
     }
 
     #[test]
@@ -1508,11 +1277,7 @@ mod tests {
         let context = context(&[1, 1, 1, 1]);
         let roster_len = u64::try_from(context.roster.len()).expect("fixture roster fits u64");
 
-        assert_eq!(
-            context.leader(u64::MAX),
-            context.leader(u64::MAX % roster_len),
-            "view rotation must reduce at the roster boundary before selecting an index"
-        );
+        consensus_v2_exact_check!(eq => context.leader(u64::MAX), context.leader(u64::MAX % roster_len), "view rotation must reduce at the roster boundary before selecting an index");
     }
 
     #[test]
@@ -1527,11 +1292,7 @@ mod tests {
 
         proposal.justification =
             timeout_justification(timeout_round, None, Some(highest_prepare.clone()), 0x43);
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification),
-            "a proposal cannot invent a repeated high absent from its TC"
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification), "a proposal cannot invent a repeated high absent from its TC");
 
         proposal.justification = timeout_justification(
             timeout_round,
@@ -1551,11 +1312,7 @@ mod tests {
             timeout_certificate: timeout_certificate.clone(),
             highest_prepare_qc: None,
         });
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification),
-            "a proposal cannot omit the exact high selected by its TC"
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification), "a proposal cannot omit the exact high selected by its TC");
 
         let mut alternate_evidence = highest_prepare.clone();
         alternate_evidence.signers = vec![0, 1, 3];
@@ -1566,11 +1323,7 @@ mod tests {
             timeout_certificate,
             highest_prepare_qc: Some(alternate_evidence),
         });
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification),
-            "the repeated high must preserve the TC-selected full evidence"
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification), "the repeated high must preserve the TC-selected full evidence");
 
         let mismatched_prepare = qc(&context, 0, GlobalPhase::Prepare, vec![0, 1, 2]);
         proposal.justification = timeout_justification(
@@ -1579,10 +1332,7 @@ mod tests {
             Some(mismatched_prepare),
             0x44,
         );
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification)
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification));
 
         let mut altered_carried = highest_prepare;
         altered_carried.round.view = 1;
@@ -1592,10 +1342,7 @@ mod tests {
             Some(altered_carried),
             0x45,
         );
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification)
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification));
     }
 
     #[test]
@@ -1619,17 +1366,10 @@ mod tests {
             signature: vec![0x11; 48],
         };
         assert_eq!(proposal.validate(&context), Ok(()));
-        assert!(
-            proposal
-                .signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:proposal")
-        );
+        consensus_v2_exact_check!(bool => proposal .signature_preimage() .starts_with(b"iroha:sumeragi:v2:proposal"));
         let mut changed_signature = proposal.clone();
         changed_signature.signature = vec![0x22; 48];
-        assert_eq!(
-            changed_signature.signature_preimage(),
-            proposal.signature_preimage()
-        );
+        consensus_v2_exact_check!(eq => changed_signature.signature_preimage(), proposal.signature_preimage());
 
         let vote = Vote {
             round: proposal_round,
@@ -1647,10 +1387,7 @@ mod tests {
             .view
             .checked_add(1)
             .expect("fixture view increment");
-        assert_eq!(
-            prepare_with_other_origin.validate(&context),
-            Err(ValidationError::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => prepare_with_other_origin.validate(&context), Err(ValidationError::InvalidProposalRound));
         let mut commit_with_future_origin = vote.clone();
         commit_with_future_origin.phase = GlobalPhase::Commit;
         commit_with_future_origin.proposal_round.view = commit_with_future_origin
@@ -1658,35 +1395,19 @@ mod tests {
             .view
             .checked_add(1)
             .expect("fixture view increment");
-        assert_eq!(
-            commit_with_future_origin.validate(&context),
-            Err(ValidationError::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => commit_with_future_origin.validate(&context), Err(ValidationError::InvalidProposalRound));
         let mut cross_context_origin = vote.clone();
         cross_context_origin.proposal_round.context_id = HeightContextId(
             HashOf::from_untyped_unchecked(Hash::new(b"foreign proposal origin context")),
         );
-        assert_eq!(
-            cross_context_origin.validate(&context),
-            Err(ValidationError::WrongHeightContext)
-        );
+        consensus_v2_exact_check!(eq => cross_context_origin.validate(&context), Err(ValidationError::WrongHeightContext));
         let mut cross_height_origin = vote.clone();
         cross_height_origin.proposal_round.height = context.height + 1;
-        assert_eq!(
-            cross_height_origin.validate(&context),
-            Err(ValidationError::WrongHeightContext)
-        );
-        assert!(
-            vote.signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:vote")
-        );
+        consensus_v2_exact_check!(eq => cross_height_origin.validate(&context), Err(ValidationError::WrongHeightContext));
+        consensus_v2_exact_check!(bool => vote.signature_preimage() .starts_with(b"iroha:sumeragi:v2:vote"));
         let mut different_execution = vote.clone();
         different_execution.execution_commitment = execution_commitment(0x34);
-        assert_ne!(
-            different_execution.signature_preimage(),
-            vote.signature_preimage(),
-            "vote signatures must authenticate the deterministic execution result"
-        );
+        consensus_v2_exact_check!(ne => different_execution.signature_preimage(), vote.signature_preimage(), "vote signatures must authenticate the deterministic execution result");
 
         let timeout = TimeoutVote {
             round: proposal_round,
@@ -1695,25 +1416,15 @@ mod tests {
             signature: vec![0x44; 48],
         };
         assert_eq!(timeout.validate(&context), Ok(()));
-        assert!(
-            timeout
-                .signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:timeout-vote")
-        );
+        consensus_v2_exact_check!(bool => timeout .signature_preimage() .starts_with(b"iroha:sumeragi:v2:timeout-vote"));
 
         let mut oversized = vote.clone();
         oversized.signature = vec![0x45; MAX_CONSENSUS_SIGNATURE_BYTES + 1];
-        assert_eq!(
-            oversized.validate(&context),
-            Err(ValidationError::SignatureTooLarge)
-        );
+        consensus_v2_exact_check!(eq => oversized.validate(&context), Err(ValidationError::SignatureTooLarge));
 
         let mut unsigned = vote;
         unsigned.signature.clear();
-        assert_eq!(
-            unsigned.validate(&context),
-            Err(ValidationError::MissingSignature)
-        );
+        consensus_v2_exact_check!(eq => unsigned.validate(&context), Err(ValidationError::MissingSignature));
     }
 
     #[test]
@@ -1730,11 +1441,7 @@ mod tests {
             certificate.round.view += 1;
             certificate.proposal_round = certificate.round;
         }
-        assert_eq!(
-            proposal.validate(&context),
-            Ok(()),
-            "an unchanged re-proposal may decide the same parent body in another round"
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Ok(()), "an unchanged re-proposal may decide the same parent body in another round");
         {
             let carried = carried_parent_certificate(&mut proposal);
             carried.round = parent_round;
@@ -1743,20 +1450,14 @@ mod tests {
             )));
             carried.proposal_round = carried.round;
         }
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification)
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification));
         {
             let carried = carried_parent_certificate(&mut proposal);
             carried.round = parent_round;
             carried.proposal_round = parent_round;
             carried.subject = subject(0x71);
         }
-        assert_eq!(
-            proposal.validate(&context),
-            Err(ValidationError::InvalidProposalJustification)
-        );
+        consensus_v2_exact_check!(eq => proposal.validate(&context), Err(ValidationError::InvalidProposalJustification));
     }
 
     #[test]
@@ -1803,10 +1504,7 @@ mod tests {
             .view
             .checked_add(1)
             .expect("fixture split-round view increment");
-        assert_eq!(
-            split_round_request.validate(&context),
-            Err(ValidationError::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => split_round_request.validate(&context), Err(ValidationError::InvalidProposalRound));
         let mut reproposal_request = request.clone();
         reproposal_request.round.view = reproposal_request
             .round
@@ -1823,10 +1521,7 @@ mod tests {
             .view
             .checked_add(1)
             .expect("fixture request-round increment");
-        assert_eq!(
-            mismatched_request_round.validate(&context),
-            Err(ValidationError::CertifiedBodyCertificateMismatch)
-        );
+        consensus_v2_exact_check!(eq => mismatched_request_round.validate(&context), Err(ValidationError::CertifiedBodyCertificateMismatch));
         let observer_request = CertifiedBodyRequest {
             requester: peer(99),
             ..request.clone()
@@ -1840,10 +1535,7 @@ mod tests {
             signature: vec![0x77; 48],
         };
         assert_eq!(response.validate(&context), Ok(()));
-        assert_eq!(
-            response.validate_against(&context, &request, &context.roster[0].validator),
-            Ok(())
-        );
+        consensus_v2_exact_check!(eq => response.validate_against(&context, &request, &context.roster[0].validator), Ok(()));
         let reproposal_manifest = PayloadManifest::derive(
             &context,
             reproposal_request.round,
@@ -1857,46 +1549,20 @@ mod tests {
             manifest: reproposal_manifest,
             ..response.clone()
         };
-        assert_eq!(
-            reproposal_response.validate_against(
-                &context,
-                &reproposal_request,
-                &context.roster[0].validator,
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            response.validate_against(&context, &request, &context.roster[1].validator),
-            Err(ValidationError::ResponderIdentityMismatch)
-        );
+        consensus_v2_exact_check!(eq => reproposal_response.validate_against( &context, &reproposal_request, &context.roster[0].validator, ), Ok(()));
+        consensus_v2_exact_check!(eq => response.validate_against(&context, &request, &context.roster[1].validator), Err(ValidationError::ResponderIdentityMismatch));
         let mut archive_response = response.clone();
         archive_response.responder = 3;
-        assert_eq!(
-            archive_response.validate_against(&context, &request, &context.roster[3].validator,),
-            Ok(())
-        );
-        assert_eq!(
-            archive_response.validate_against(&context, &request, &context.roster[2].validator,),
-            Err(ValidationError::ResponderIdentityMismatch)
-        );
+        consensus_v2_exact_check!(eq => archive_response.validate_against(&context, &request, &context.roster[3].validator,), Ok(()));
+        consensus_v2_exact_check!(eq => archive_response.validate_against(&context, &request, &context.roster[2].validator,), Err(ValidationError::ResponderIdentityMismatch));
         let mut wrong_request = response.clone();
         wrong_request.request_hash = HashOf::from_untyped_unchecked(Hash::new(b"wrong request"));
-        assert_eq!(
-            wrong_request.validate_against(&context, &request, &context.roster[0].validator),
-            Err(ValidationError::CertifiedBodyRequestMismatch)
-        );
-        assert!(
-            response
-                .signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:certified-body-response")
-        );
+        consensus_v2_exact_check!(eq => wrong_request.validate_against(&context, &request, &context.roster[0].validator), Err(ValidationError::CertifiedBodyRequestMismatch));
+        consensus_v2_exact_check!(bool => response .signature_preimage() .starts_with(b"iroha:sumeragi:v2:certified-body-response"));
 
         let mut corrupted = response;
         corrupted.body.push(0);
-        assert_eq!(
-            corrupted.validate(&context),
-            Err(ValidationError::CertifiedBodyHashMismatch)
-        );
+        consensus_v2_exact_check!(eq => corrupted.validate(&context), Err(ValidationError::CertifiedBodyHashMismatch));
     }
 
     #[test]
@@ -1912,11 +1578,7 @@ mod tests {
             signature: vec![0x81; 48],
         };
         assert_eq!(request.validate(&context), Ok(()));
-        assert!(
-            request
-                .signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:commit-certificate-request")
-        );
+        consensus_v2_exact_check!(bool => request .signature_preimage() .starts_with(b"iroha:sumeragi:v2:commit-certificate-request"));
 
         let response = CommitCertificateResponse {
             request_hash: HashOf::new(&request),
@@ -1925,44 +1587,25 @@ mod tests {
             signature: vec![0x82; 48],
         };
         assert_eq!(response.validate_against(&context, &request), Ok(()));
-        assert!(
-            response
-                .signature_preimage()
-                .starts_with(b"iroha:sumeragi:v2:commit-certificate-response")
-        );
+        consensus_v2_exact_check!(bool => response .signature_preimage() .starts_with(b"iroha:sumeragi:v2:commit-certificate-response"));
 
         let mut cross_network = request.clone();
         cross_network.network_id = network_id(0xA2);
-        assert_eq!(
-            cross_network.validate(&context),
-            Err(ValidationError::WrongHeightContext)
-        );
+        consensus_v2_exact_check!(eq => cross_network.validate(&context), Err(ValidationError::WrongHeightContext));
         let mut wrong_height = request.clone();
         wrong_height.height += 1;
-        assert_eq!(
-            wrong_height.validate(&context),
-            Err(ValidationError::WrongHeightContext)
-        );
+        consensus_v2_exact_check!(eq => wrong_height.validate(&context), Err(ValidationError::WrongHeightContext));
         let mut wrong_protocol = request.clone();
         wrong_protocol.protocol_version += 1;
-        assert!(matches!(
-            wrong_protocol.validate(&context),
-            Err(ValidationError::UnsupportedProtocolVersion { .. })
-        ));
+        consensus_v2_exact_check!(bool => matches!( wrong_protocol.validate(&context), Err(ValidationError::UnsupportedProtocolVersion { .. }) ));
 
         let mut wrong_request = response.clone();
         wrong_request.request_hash =
             HashOf::from_untyped_unchecked(Hash::new(b"another exact request"));
-        assert_eq!(
-            wrong_request.validate_against(&context, &request),
-            Err(ValidationError::CommitCertificateRequestMismatch)
-        );
+        consensus_v2_exact_check!(eq => wrong_request.validate_against(&context, &request), Err(ValidationError::CommitCertificateRequestMismatch));
         let mut prepare = response;
         prepare.certificate.phase = GlobalPhase::Prepare;
-        assert_eq!(
-            prepare.validate(&context),
-            Err(ValidationError::CommitCertificateMismatch)
-        );
+        consensus_v2_exact_check!(eq => prepare.validate(&context), Err(ValidationError::CommitCertificateMismatch));
 
         let mut changed_responder = CommitCertificateResponse {
             request_hash: HashOf::new(&request),
@@ -2022,10 +1665,7 @@ mod tests {
 
         let mut wrong_protocol = baseline.clone();
         wrong_protocol.protocol_version += 1;
-        assert!(matches!(
-            wrong_protocol.validate(),
-            Err(Error::UnsupportedProtocolVersion { .. })
-        ));
+        consensus_v2_exact_check!(bool => matches!( wrong_protocol.validate(), Err(Error::UnsupportedProtocolVersion { .. }) ));
 
         let mut wrong_body = baseline.clone();
         wrong_body.body_state = SumeragiV2BodyState::Validated;
@@ -2034,10 +1674,7 @@ mod tests {
         let mut commit_without_lock = baseline.clone();
         commit_without_lock.phase = SumeragiV2StatusPhase::Commit;
         commit_without_lock.body_state = SumeragiV2BodyState::Validated;
-        assert_eq!(
-            commit_without_lock.validate(),
-            Err(Error::CommitWithoutLock)
-        );
+        consensus_v2_exact_check!(eq => commit_without_lock.validate(), Err(Error::CommitWithoutLock));
 
         let mut zero_persistence = baseline.clone();
         zero_persistence.pending_persistence_id = Some(0);
@@ -2045,18 +1682,12 @@ mod tests {
 
         let mut committed_ahead = baseline.clone();
         committed_ahead.last_committed_height = committed_ahead.height;
-        assert_eq!(
-            committed_ahead.validate(),
-            Err(Error::CommittedHeightNotBehindActiveHeight)
-        );
+        consensus_v2_exact_check!(eq => committed_ahead.validate(), Err(Error::CommittedHeightNotBehindActiveHeight));
 
         let mut pending_apply = baseline;
         pending_apply.phase = SumeragiV2StatusPhase::PendingApply;
         pending_apply.body_state = SumeragiV2BodyState::PendingApply;
-        assert_eq!(
-            pending_apply.validate(),
-            Err(Error::PendingApplyCommitMismatch)
-        );
+        consensus_v2_exact_check!(eq => pending_apply.validate(), Err(Error::PendingApplyCommitMismatch));
         pending_apply.last_committed_height = pending_apply.height;
         let committed = qc(
             &context,
@@ -2082,17 +1713,11 @@ mod tests {
             .expect("commit summary")
             .certificate;
         invalid_certificate.proposal_round.view = invalid_certificate.round.view + 1;
-        assert_eq!(
-            invalid_commit_origin.validate(),
-            Err(Error::CommitSummaryCertificateMismatch)
-        );
+        consensus_v2_exact_check!(eq => invalid_commit_origin.validate(), Err(Error::CommitSummaryCertificateMismatch));
 
         let mut invalid_context = status(&context);
         invalid_context.height_context.epoch_end_height = invalid_context.height - 1;
-        assert_eq!(
-            invalid_context.validate(),
-            Err(Error::EpochEndsBeforeHeight)
-        );
+        consensus_v2_exact_check!(eq => invalid_context.validate(), Err(Error::EpochEndsBeforeHeight));
 
         let mut invalid_leader = status(&context);
         invalid_leader.leader = invalid_leader.height_context.validator_count;
@@ -2100,10 +1725,7 @@ mod tests {
 
         let mut invalid_quorum = status(&context);
         invalid_quorum.height_context.quorum.min_signers -= 1;
-        assert_eq!(
-            invalid_quorum.validate(),
-            Err(Error::InvalidHeightContextQuorum)
-        );
+        consensus_v2_exact_check!(eq => invalid_quorum.validate(), Err(Error::InvalidHeightContextQuorum));
 
         let mut invalid_commit_summary = pending_apply.clone();
         invalid_commit_summary
@@ -2111,10 +1733,7 @@ mod tests {
             .as_mut()
             .expect("commit summary")
             .signed_power = 2;
-        assert_eq!(
-            invalid_commit_summary.validate(),
-            Err(Error::InvalidCommitSummaryQuorum)
-        );
+        consensus_v2_exact_check!(eq => invalid_commit_summary.validate(), Err(Error::InvalidCommitSummaryQuorum));
 
         let mut impossible_signer_power = pending_apply;
         let impossible_summary = impossible_signer_power
@@ -2123,20 +1742,13 @@ mod tests {
             .expect("commit summary");
         impossible_summary.signer_count = 4;
         impossible_summary.signed_power = 3;
-        assert_eq!(
-            impossible_signer_power.validate(),
-            Err(Error::InvalidCommitSummaryQuorum),
-            "the redundant signed-vote projection must equal the authenticated signer count"
-        );
+        consensus_v2_exact_check!(eq => impossible_signer_power.validate(), Err(Error::InvalidCommitSummaryQuorum), "the redundant signed-vote projection must equal the authenticated signer count");
 
         let mut one_sided_commit = status(&context);
         one_sided_commit.height = 2;
         one_sided_commit.last_committed_height = 1;
         one_sided_commit.last_committed_subject = Some(subject(91));
-        assert_eq!(
-            one_sided_commit.validate(),
-            Err(Error::CommitFrontierAuthenticationMismatch)
-        );
+        consensus_v2_exact_check!(eq => one_sided_commit.validate(), Err(Error::CommitFrontierAuthenticationMismatch));
     }
 
     #[test]
@@ -2189,10 +1801,7 @@ mod tests {
 
         let mut future_round = baseline.clone();
         future_round.liveness.prepare_quorums[0].round.view = future_round.view + 1;
-        assert_eq!(
-            future_round.validate(),
-            Err(Error::LivenessRoundFromFutureView)
-        );
+        consensus_v2_exact_check!(eq => future_round.validate(), Err(Error::LivenessRoundFromFutureView));
 
         let mut cross_context_round = baseline.clone();
         cross_context_round.liveness.prepare_quorums[0]
@@ -2200,11 +1809,7 @@ mod tests {
             .context_id = HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
             b"foreign liveness quorum context",
         )));
-        assert_eq!(
-            cross_context_round.validate(),
-            Err(Error::LivenessRoundMismatch),
-            "a liveness round must bind to the status height-context identity"
-        );
+        consensus_v2_exact_check!(eq => cross_context_round.validate(), Err(Error::LivenessRoundMismatch), "a liveness round must bind to the status height-context identity");
 
         let mut cross_height_round = baseline.clone();
         cross_height_round.liveness.prepare_quorums[0].round.height =
@@ -2212,11 +1817,7 @@ mod tests {
                 .round
                 .height
                 .saturating_add(1);
-        assert_eq!(
-            cross_height_round.validate(),
-            Err(Error::LivenessRoundMismatch),
-            "a liveness round must bind independently to the status height"
-        );
+        consensus_v2_exact_check!(eq => cross_height_round.validate(), Err(Error::LivenessRoundMismatch), "a liveness round must bind independently to the status height");
 
         let mut wrong_origin = baseline.clone();
         wrong_origin.liveness.prepare_quorums[0].proposal_round.view -= 1;
@@ -2262,25 +1863,16 @@ mod tests {
             oldest_age_ms: None,
             service_debt: 0,
         });
-        assert_eq!(
-            too_many_queues.validate(),
-            Err(Error::LivenessCollectionTooLarge)
-        );
+        consensus_v2_exact_check!(eq => too_many_queues.validate(), Err(Error::LivenessCollectionTooLarge));
 
         let mut invalid_intent = baseline.clone();
         invalid_intent.liveness.outbound_intents[0].execution_commitment =
             Some(execution_commitment(42));
-        assert_eq!(
-            invalid_intent.validate(),
-            Err(Error::InvalidOutboundIntentShape)
-        );
+        consensus_v2_exact_check!(eq => invalid_intent.validate(), Err(Error::InvalidOutboundIntentShape));
 
         let mut missing_intent_origin = baseline.clone();
         missing_intent_origin.liveness.outbound_intents[0].proposal_round = None;
-        assert_eq!(
-            missing_intent_origin.validate(),
-            Err(Error::InvalidOutboundIntentShape)
-        );
+        consensus_v2_exact_check!(eq => missing_intent_origin.validate(), Err(Error::InvalidOutboundIntentShape));
 
         let mut mismatched_prepare_origin = baseline.clone();
         mismatched_prepare_origin.liveness.outbound_intents[0]
@@ -2288,10 +1880,7 @@ mod tests {
             .as_mut()
             .expect("proposal origin")
             .view -= 1;
-        assert_eq!(
-            mismatched_prepare_origin.validate(),
-            Err(Error::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => mismatched_prepare_origin.validate(), Err(Error::InvalidProposalRound));
 
         let mut cross_context_intent_origin = baseline.clone();
         cross_context_intent_origin.liveness.outbound_intents[0]
@@ -2301,19 +1890,13 @@ mod tests {
             .context_id = HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
             b"foreign outbound-intent origin",
         )));
-        assert_eq!(
-            cross_context_intent_origin.validate(),
-            Err(Error::LivenessRoundMismatch)
-        );
+        consensus_v2_exact_check!(eq => cross_context_intent_origin.validate(), Err(Error::LivenessRoundMismatch));
 
         let mut timeout_with_origin = baseline.clone();
         let intent = &mut timeout_with_origin.liveness.outbound_intents[0];
         intent.kind = SumeragiV2OutboundIntentKind::TimeoutVote;
         intent.subject = None;
-        assert_eq!(
-            timeout_with_origin.validate(),
-            Err(Error::InvalidOutboundIntentShape)
-        );
+        consensus_v2_exact_check!(eq => timeout_with_origin.validate(), Err(Error::InvalidOutboundIntentShape));
 
         let mut same_round_commit = baseline.clone();
         let intent = &mut same_round_commit.liveness.outbound_intents[0];
@@ -2324,10 +1907,7 @@ mod tests {
         let mut stale_commit_round = same_round_commit.clone();
         let intent = &mut stale_commit_round.liveness.outbound_intents[0];
         intent.proposal_round.as_mut().expect("proposal round").view -= 1;
-        assert_eq!(
-            stale_commit_round.validate(),
-            Err(Error::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => stale_commit_round.validate(), Err(Error::InvalidProposalRound));
 
         let mut future_commit_origin = same_round_commit;
         future_commit_origin.liveness.outbound_intents[0]
@@ -2335,10 +1915,7 @@ mod tests {
             .as_mut()
             .expect("proposal origin")
             .view = active_round.view + 1;
-        assert_eq!(
-            future_commit_origin.validate(),
-            Err(Error::InvalidProposalRound)
-        );
+        consensus_v2_exact_check!(eq => future_commit_origin.validate(), Err(Error::InvalidProposalRound));
 
         let mut future_generation = baseline;
         future_generation
@@ -2347,10 +1924,7 @@ mod tests {
             .as_mut()
             .expect("progress record")
             .generation += 1;
-        assert_eq!(
-            future_generation.validate(),
-            Err(Error::LivenessGenerationFromFuture)
-        );
+        consensus_v2_exact_check!(eq => future_generation.validate(), Err(Error::LivenessGenerationFromFuture));
     }
 
     #[test]
@@ -2452,10 +2026,7 @@ mod tests {
         wrong_height_finality.liveness.outbound_intents[0]
             .round
             .height += 1;
-        assert_eq!(
-            wrong_height_finality.validate(),
-            Err(Error::LivenessRoundMismatch)
-        );
+        consensus_v2_exact_check!(eq => wrong_height_finality.validate(), Err(Error::LivenessRoundMismatch));
 
         for kind in [
             SumeragiV2OutboundIntentKind::Proposal,
@@ -2467,10 +2038,7 @@ mod tests {
         ] {
             let mut future_nonfinality_intent = lagging.clone();
             future_nonfinality_intent.liveness.outbound_intents[0].kind = kind;
-            assert_eq!(
-                future_nonfinality_intent.validate(),
-                Err(Error::LivenessRoundFromFutureView)
-            );
+            consensus_v2_exact_check!(eq => future_nonfinality_intent.validate(), Err(Error::LivenessRoundFromFutureView));
         }
 
         for transition in [
@@ -2495,10 +2063,7 @@ mod tests {
                 .as_mut()
                 .expect("progress record")
                 .transition = transition;
-            assert_eq!(
-                future_nonfinality_progress.validate(),
-                Err(Error::LivenessRoundFromFutureView)
-            );
+            consensus_v2_exact_check!(eq => future_nonfinality_progress.validate(), Err(Error::LivenessRoundFromFutureView));
         }
     }
 
@@ -2550,17 +2115,11 @@ mod tests {
             .as_mut()
             .unwrap()
             .subject = subject(91);
-        assert_eq!(
-            conflicting_same_view.validate(),
-            Err(Error::ConflictingCertificatesAtSameView)
-        );
+        consensus_v2_exact_check!(eq => conflicting_same_view.validate(), Err(Error::ConflictingCertificatesAtSameView));
 
         let mut missing_highest = with_certificates.clone();
         missing_highest.highest_prepare_qc = None;
-        assert_eq!(
-            missing_highest.validate(),
-            Err(Error::LockedCertificateWithoutHighest)
-        );
+        consensus_v2_exact_check!(eq => missing_highest.validate(), Err(Error::LockedCertificateWithoutHighest));
 
         let mut wrong_phase = with_certificates.clone();
         wrong_phase.highest_prepare_qc.as_mut().unwrap().phase = GlobalPhase::Commit;
@@ -2575,10 +2134,7 @@ mod tests {
             .context_id = HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
             b"wrong-status-context",
         )));
-        assert_eq!(
-            wrong_context.validate(),
-            Err(Error::CertificateContextMismatch)
-        );
+        consensus_v2_exact_check!(eq => wrong_context.validate(), Err(Error::CertificateContextMismatch));
 
         let mut future = with_certificates.clone();
         let future_certificate = future.highest_prepare_qc.as_mut().unwrap();
@@ -2601,10 +2157,7 @@ mod tests {
             highest_prepare_qc: Some(prepare),
             certificate_hash: HashOf::from_untyped_unchecked(Hash::new(b"status-timeout")),
         });
-        assert_eq!(
-            timeout_not_past.validate(),
-            Err(Error::TimeoutNotBeforeCurrentView)
-        );
+        consensus_v2_exact_check!(eq => timeout_not_past.validate(), Err(Error::TimeoutNotBeforeCurrentView));
     }
 
     #[cfg(feature = "json")]
@@ -2651,10 +2204,7 @@ mod tests {
             .and_then(norito::json::Value::as_object_mut)
             .expect("payload message object")
             .insert("unknown".to_owned(), norito::json::Value::Bool(true));
-        assert!(
-            norito::json::from_value::<ConsensusMessageV2>(nested_envelope).is_err(),
-            "nested consensus payload must reject unknown fields"
-        );
+        consensus_v2_exact_check!(bool => norito::json::from_value::<ConsensusMessageV2>(nested_envelope).is_err(), "nested consensus payload must reject unknown fields");
 
         let mut envelope_json = norito::json::to_value(&envelope).expect("serialize envelope");
         envelope_json
@@ -2681,19 +2231,13 @@ mod tests {
             .iter()
             .find(|field| field.name == "merge_carrier")
             .expect("merge carrier schema declaration");
-        assert_eq!(
-            merge_carrier.ty,
-            core::any::TypeId::of::<Option<MergeCarrierCommitmentV1>>()
-        );
+        consensus_v2_exact_check!(eq => merge_carrier.ty, core::any::TypeId::of::<Option<MergeCarrierCommitmentV1>>());
         let lane_finality_manifest = metadata
             .declarations
             .iter()
             .find(|field| field.name == "lane_finality_manifest")
             .expect("lane finality manifest schema declaration");
-        assert_eq!(
-            lane_finality_manifest.ty,
-            core::any::TypeId::of::<Option<MerkleTreeCommitment<LaneFinalityStatement>>>()
-        );
+        consensus_v2_exact_check!(eq => lane_finality_manifest.ty, core::any::TypeId::of::<Option<MerkleTreeCommitment<LaneFinalityStatement>>>());
 
         let carrier_free = ExecutionCommitment::without_topups_or_merge_carrier(
             Hash::new(b"json parent"),
@@ -2734,11 +2278,7 @@ mod tests {
             .remove("lane_finality_manifest");
         let error = norito::json::from_value::<ExecutionCommitment>(missing)
             .expect_err("omitted lane finality manifest must reject");
-        assert!(
-            error
-                .to_string()
-                .contains("missing field `lane_finality_manifest`")
-        );
+        consensus_v2_exact_check!(bool => error .to_string() .contains("missing field `lane_finality_manifest`"));
     }
 
     #[test]
@@ -2747,18 +2287,9 @@ mod tests {
 
         assert_eq!(context.quorum.min_signers, 3);
         assert_eq!(context.validate_signers(&[0, 1, 2]), Ok(()));
-        assert_eq!(
-            context.validate_signers(&[1, 2, 3]),
-            Err(ValidationError::InsufficientVotingPower)
-        );
-        assert_eq!(
-            context.validate_signers(&[0, 1]),
-            Err(ValidationError::InsufficientSignerCount)
-        );
-        assert_eq!(
-            context.validate_signers(&[0, 1, 1]),
-            Err(ValidationError::SignersNotStrictlySorted)
-        );
+        consensus_v2_exact_check!(eq => context.validate_signers(&[1, 2, 3]), Err(ValidationError::InsufficientVotingPower));
+        consensus_v2_exact_check!(eq => context.validate_signers(&[0, 1]), Err(ValidationError::InsufficientSignerCount));
+        consensus_v2_exact_check!(eq => context.validate_signers(&[0, 1, 1]), Err(ValidationError::SignersNotStrictlySorted));
     }
 
     #[test]
@@ -2770,11 +2301,6 @@ mod tests {
         assert_eq!(weighted.leader(0), start);
         assert_eq!(equal.leader(4), start);
         assert_eq!(weighted.leader(17), equal.leader(17));
-        assert_eq!(
-            (0..4)
-                .map(|view| equal.leader(view))
-                .collect::<BTreeSet<_>>(),
-            BTreeSet::from([0, 1, 2, 3])
-        );
+        consensus_v2_exact_check!(eq => (0..4) .map(|view| equal.leader(view)) .collect::<BTreeSet<_>>(), BTreeSet::from([0, 1, 2, 3]));
     }
 }

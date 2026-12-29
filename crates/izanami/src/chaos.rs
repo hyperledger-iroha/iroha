@@ -476,6 +476,89 @@ impl EndpointHealthPool {
         self.run_with_failover_at_with_preference(op_name, None, now, operation)
     }
 
+    #[cold]
+    fn record_failover_error(
+        &self,
+        op_name: &'static str,
+        endpoint_idx: usize,
+        label: &str,
+        attempt: usize,
+        now: Instant,
+        error: &color_eyre::Report,
+        context: IngressFailoverContext,
+    ) -> bool {
+        let failure_class = classify_ingress_failure(error);
+        let retryable = failure_class.is_retryable();
+        let log_at_debug = should_log_ingress_retry_at_debug(op_name, failure_class, retryable);
+        if ingress_failure_affects_submit_health(op_name)
+            && self.mark_failure_at(endpoint_idx, now, failure_class)
+        {
+            self.ingress_stats.record_endpoint_unhealthy(endpoint_idx);
+            if log_at_debug {
+                debug!(
+                    target: "izanami::ingress",
+                    operation = op_name,
+                    endpoint = label,
+                    attempt,
+                    failure_class = failure_class.as_str(),
+                    "marking ingress endpoint unhealthy"
+                );
+            } else {
+                warn!(
+                    target: "izanami::ingress",
+                    operation = op_name,
+                    endpoint = label,
+                    attempt,
+                    failure_class = failure_class.as_str(),
+                    "marking ingress endpoint unhealthy"
+                );
+            }
+        }
+        match (context, log_at_debug) {
+            (IngressFailoverContext::Primary, true) => debug!(
+                target: "izanami::ingress",
+                err = ?error,
+                operation = op_name,
+                endpoint = label,
+                attempt,
+                failure_class = failure_class.as_str(),
+                retryable,
+                "ingress endpoint request failed; trying failover"
+            ),
+            (IngressFailoverContext::Primary, false) => warn!(
+                target: "izanami::ingress",
+                err = ?error,
+                operation = op_name,
+                endpoint = label,
+                attempt,
+                failure_class = failure_class.as_str(),
+                retryable,
+                "ingress endpoint request failed"
+            ),
+            (IngressFailoverContext::Alternate, true) => debug!(
+                target: "izanami::ingress",
+                err = ?error,
+                operation = op_name,
+                endpoint = label,
+                attempt,
+                failure_class = failure_class.as_str(),
+                retryable,
+                "alternate ingress endpoint request failed; trying failover"
+            ),
+            (IngressFailoverContext::Alternate, false) => warn!(
+                target: "izanami::ingress",
+                err = ?error,
+                operation = op_name,
+                endpoint = label,
+                attempt,
+                failure_class = failure_class.as_str(),
+                retryable,
+                "alternate ingress endpoint request failed"
+            ),
+        }
+        retryable
+    }
+
     fn run_with_failover_at_with_preference<T, F>(
         &self,
         op_name: &'static str,
@@ -512,55 +595,15 @@ impl EndpointHealthPool {
                     return Ok(value);
                 }
                 Err(err) => {
-                    let failure_class = classify_ingress_failure(&err);
-                    let retryable = failure_class.is_retryable();
-                    let transitioned_unhealthy = ingress_failure_affects_submit_health(op_name)
-                        && self.mark_failure_at(endpoint_idx, now, failure_class);
-                    if transitioned_unhealthy {
-                        self.ingress_stats.record_endpoint_unhealthy(endpoint_idx);
-                        if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                            debug!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        } else {
-                            warn!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        }
-                    }
-                    if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                        debug!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "ingress endpoint request failed; trying failover"
-                        );
-                    } else {
-                        warn!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "ingress endpoint request failed"
-                        );
-                    }
+                    let retryable = self.record_failover_error(
+                        op_name,
+                        endpoint_idx,
+                        label,
+                        attempt_idx + 1,
+                        now,
+                        &err,
+                        IngressFailoverContext::Primary,
+                    );
                     last_error = Some(err);
                     if !retryable {
                         break;
@@ -620,55 +663,15 @@ impl EndpointHealthPool {
                     self.mark_success_at(endpoint_idx, now);
                 }
                 Err(err) => {
-                    let failure_class = classify_ingress_failure(&err);
-                    let retryable = failure_class.is_retryable();
-                    let transitioned_unhealthy = ingress_failure_affects_submit_health(op_name)
-                        && self.mark_failure_at(endpoint_idx, now, failure_class);
-                    if transitioned_unhealthy {
-                        self.ingress_stats.record_endpoint_unhealthy(endpoint_idx);
-                        if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                            debug!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        } else {
-                            warn!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        }
-                    }
-                    if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                        debug!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "ingress endpoint request failed; trying failover"
-                        );
-                    } else {
-                        warn!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "ingress endpoint request failed"
-                        );
-                    }
+                    let retryable = self.record_failover_error(
+                        op_name,
+                        endpoint_idx,
+                        label,
+                        attempt_idx + 1,
+                        now,
+                        &err,
+                        IngressFailoverContext::Primary,
+                    );
                     last_error = Some(err);
                     if !retryable {
                         break;
@@ -729,55 +732,15 @@ impl EndpointHealthPool {
                     return Ok(value);
                 }
                 Err(err) => {
-                    let failure_class = classify_ingress_failure(&err);
-                    let retryable = failure_class.is_retryable();
-                    let transitioned_unhealthy = ingress_failure_affects_submit_health(op_name)
-                        && self.mark_failure_at(endpoint_idx, now, failure_class);
-                    if transitioned_unhealthy {
-                        self.ingress_stats.record_endpoint_unhealthy(endpoint_idx);
-                        if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                            debug!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        } else {
-                            warn!(
-                                target: "izanami::ingress",
-                                operation = op_name,
-                                endpoint = label,
-                                attempt = attempt_idx + 1,
-                                failure_class = failure_class.as_str(),
-                                "marking ingress endpoint unhealthy"
-                            );
-                        }
-                    }
-                    if should_log_ingress_retry_at_debug(op_name, failure_class, retryable) {
-                        debug!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "alternate ingress endpoint request failed; trying failover"
-                        );
-                    } else {
-                        warn!(
-                            target: "izanami::ingress",
-                            ?err,
-                            operation = op_name,
-                            endpoint = label,
-                            attempt = attempt_idx + 1,
-                            failure_class = failure_class.as_str(),
-                            retryable,
-                            "alternate ingress endpoint request failed"
-                        );
-                    }
+                    let retryable = self.record_failover_error(
+                        op_name,
+                        endpoint_idx,
+                        label,
+                        attempt_idx + 1,
+                        now,
+                        &err,
+                        IngressFailoverContext::Alternate,
+                    );
                     last_error = Some(err);
                     if !retryable {
                         break;
@@ -1511,6 +1474,12 @@ enum IngressFailureClass {
     NonRetryable,
     Retryable,
     QueuePressure,
+}
+
+#[derive(Clone, Copy)]
+enum IngressFailoverContext {
+    Primary,
+    Alternate,
 }
 
 impl IngressFailureClass {
@@ -5090,6 +5059,25 @@ struct TargetProgressResult {
 }
 
 impl TargetProgressResult {
+    fn new(
+        target_reached: bool,
+        quorum_min_height: u64,
+        strict_min_height: u64,
+        max_peer_height_skew: u64,
+        first_progress_after_fault_start_height: Option<u64>,
+        first_progress_after_fault_end_height: Option<u64>,
+    ) -> Self {
+        Self {
+            target_reached,
+            quorum_min_height,
+            strict_min_height,
+            max_peer_height_skew,
+            first_progress_after_fault_start_height,
+            first_progress_after_fault_end_height,
+            ..Self::default()
+        }
+    }
+
     fn attach_txs_approved_samples(&mut self, samples: &[u64], tolerated_failures: usize) {
         self.quorum_min_txs_approved =
             quorum_min_height_from_samples(samples.to_vec(), tolerated_failures);
@@ -5122,23 +5110,14 @@ fn duration_deadline_progress_result(
     let quorum_min_height = quorum_min_height_from_samples(heights.to_vec(), tolerated_failures);
     let strict_min_height = heights.iter().copied().min().unwrap_or(0);
     let max_peer_height_skew = max_peer_height_skew_from_samples(heights);
-    TargetProgressResult {
-        target_reached: false,
+    TargetProgressResult::new(
+        false,
         quorum_min_height,
         strict_min_height,
         max_peer_height_skew,
-        quorum_block_interval_p50_ms: None,
-        quorum_block_interval_p95_ms: None,
-        quorum_block_interval_samples: None,
-        strict_block_interval_p50_ms: None,
-        strict_block_interval_p95_ms: None,
-        strict_block_interval_samples: None,
-        quorum_min_txs_approved: 0,
-        strict_min_txs_approved: 0,
-        max_peer_txs_approved_skew: 0,
-        first_progress_after_fault_start_height: None,
-        first_progress_after_fault_end_height: None,
-    }
+        None,
+        None,
+    )
 }
 
 fn max_peer_height_skew_from_samples(heights: &[u64]) -> u64 {
@@ -5326,23 +5305,14 @@ async fn wait_for_target_blocks(
                     now.duration_since(start),
                     "duration_deadline",
                 )?;
-                let mut result = TargetProgressResult {
+                let mut result = TargetProgressResult::new(
                     target_reached,
-                    quorum_min_height: min_height,
+                    min_height,
                     strict_min_height,
                     max_peer_height_skew,
-                    quorum_block_interval_p50_ms: None,
-                    quorum_block_interval_p95_ms: None,
-                    quorum_block_interval_samples: None,
-                    strict_block_interval_p50_ms: None,
-                    strict_block_interval_p95_ms: None,
-                    strict_block_interval_samples: None,
-                    quorum_min_txs_approved: 0,
-                    strict_min_txs_approved: 0,
-                    max_peer_txs_approved_skew: 0,
                     first_progress_after_fault_start_height,
                     first_progress_after_fault_end_height,
-                };
+                );
                 result.attach_block_interval_summaries(
                     block_intervals.summary(),
                     strict_block_intervals.summary(),
@@ -5479,23 +5449,14 @@ async fn wait_for_target_blocks(
                 );
             }
             if !target_blocks_soft_kpi {
-                let mut result = TargetProgressResult {
-                    target_reached: true,
-                    quorum_min_height: min_height,
+                let mut result = TargetProgressResult::new(
+                    true,
+                    min_height,
                     strict_min_height,
                     max_peer_height_skew,
-                    quorum_block_interval_p50_ms: None,
-                    quorum_block_interval_p95_ms: None,
-                    quorum_block_interval_samples: None,
-                    strict_block_interval_p50_ms: None,
-                    strict_block_interval_p95_ms: None,
-                    strict_block_interval_samples: None,
-                    quorum_min_txs_approved: 0,
-                    strict_min_txs_approved: 0,
-                    max_peer_txs_approved_skew: 0,
                     first_progress_after_fault_start_height,
                     first_progress_after_fault_end_height,
-                };
+                );
                 result.attach_block_interval_summaries(
                     block_intervals.summary(),
                     strict_block_intervals.summary(),
@@ -5671,23 +5632,14 @@ async fn wait_for_target_blocks(
                     now.duration_since(start),
                     "duration_deadline",
                 )?;
-                let mut result = TargetProgressResult {
+                let mut result = TargetProgressResult::new(
                     target_reached,
-                    quorum_min_height: min_height,
+                    min_height,
                     strict_min_height,
                     max_peer_height_skew,
-                    quorum_block_interval_p50_ms: None,
-                    quorum_block_interval_p95_ms: None,
-                    quorum_block_interval_samples: None,
-                    strict_block_interval_p50_ms: None,
-                    strict_block_interval_p95_ms: None,
-                    strict_block_interval_samples: None,
-                    quorum_min_txs_approved: 0,
-                    strict_min_txs_approved: 0,
-                    max_peer_txs_approved_skew: 0,
                     first_progress_after_fault_start_height,
                     first_progress_after_fault_end_height,
-                };
+                );
                 result.attach_block_interval_summaries(
                     block_intervals.summary(),
                     strict_block_intervals.summary(),
@@ -7026,15 +6978,7 @@ async fn reconcile_repeatable_trigger_with_endpoint(
 }
 
 fn terminal_confirmation_wait_options() -> TransactionWaitOptions {
-    TransactionWaitOptions {
-        timeout: Duration::from_millis(IZANAMI_INGRESS_STATUS_TIMEOUT_MS),
-        poll_interval: Duration::from_millis(IZANAMI_THROUGHPUT_CONFIRMATION_POLL_INTERVAL_MS),
-        terminal_statuses: vec![
-            TransactionWaitTerminalStatus::Applied,
-            TransactionWaitTerminalStatus::Rejected,
-            TransactionWaitTerminalStatus::Expired,
-        ],
-    }
+    confirmation_wait_options_with_timeout(Duration::from_millis(IZANAMI_INGRESS_STATUS_TIMEOUT_MS))
 }
 
 fn confirmation_wait_options_with_timeout(timeout: Duration) -> TransactionWaitOptions {
@@ -7961,30 +7905,199 @@ mod tests {
             }
             for &lane_id in bootstrap_public_lanes {
                 instructions.push(
-                    <RegisterPublicLaneValidator as iroha_data_model::isi::Instruction>::into_instruction_box(
-                        Box::new(RegisterPublicLaneValidator {
+                <RegisterPublicLaneValidator as iroha_data_model::isi::Instruction>::into_instruction_box(
+                    Box::new(RegisterPublicLaneValidator {
+                        lane_id,
+                        validator: validator.clone(),
+                        peer_id: PeerId::new(key_pair.public_key().clone()),
+                        stake_account: validator.clone(),
+                        initial_stake: stake.clone(),
+                        metadata: Metadata::default(),
+                    }),
+                ),
+            );
+                if include_activation {
+                    instructions.push(
+                    <ActivatePublicLaneValidator as iroha_data_model::isi::Instruction>::into_instruction_box(
+                        Box::new(ActivatePublicLaneValidator {
                             lane_id,
                             validator: validator.clone(),
-                            peer_id: PeerId::new(key_pair.public_key().clone()),
-                            stake_account: validator.clone(),
-                            initial_stake: stake.clone(),
-                            metadata: Metadata::default(),
                         }),
                     ),
                 );
-                if include_activation {
-                    instructions.push(
-                        <ActivatePublicLaneValidator as iroha_data_model::isi::Instruction>::into_instruction_box(
-                            Box::new(ActivatePublicLaneValidator {
-                                lane_id,
-                                validator: validator.clone(),
-                            }),
-                        ),
-                    );
                 }
             }
         }
         instructions
+    }
+
+    fn stable_chaos_config(
+        peer_count: usize,
+        seed: u64,
+        nexus: Option<NexusProfile>,
+    ) -> ChaosConfig {
+        ChaosConfig {
+            allow_net: true,
+            peer_count,
+            faulty_peers: 0,
+            duration: Duration::from_secs(1),
+            pipeline_time: None,
+            target_blocks: None,
+            progress_interval: DEFAULT_PROGRESS_INTERVAL,
+            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            latency_p95_threshold: None,
+            fault_window_start: None,
+            fault_window_end: None,
+            seed: Some(seed),
+            tps: 1.0,
+            max_inflight: 4,
+            submitters: 1,
+            prebuild_tx_buffer: 0,
+            prebuild_tx_workers: 0,
+            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
+            sumeragi_proposal_queue_scan_multiplier:
+                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
+            workload_profile: WorkloadProfile::Stable,
+            allow_contract_deploy_in_stable: false,
+            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
+            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
+            log_filter: "warn".to_string(),
+            faults: FaultToggles::from_array([false, false, false, false]),
+            nexus,
+            diagnostic_dir: None,
+        }
+    }
+
+    fn shared_host_config(
+        seed: u64,
+        target_blocks: u64,
+        tps: f64,
+        max_inflight: usize,
+        nexus: Option<NexusProfile>,
+    ) -> ChaosConfig {
+        ChaosConfig {
+            duration: Duration::from_secs(3_600),
+            target_blocks: Some(target_blocks),
+            progress_timeout: Duration::from_secs(300),
+            tps,
+            max_inflight,
+            faults: FaultToggles::from_array([true, true, true, true]),
+            ..stable_chaos_config(4, seed, nexus)
+        }
+    }
+
+    fn fault_targeting_config(
+        peers: Option<usize>,
+        faulty: usize,
+        network_partition: bool,
+        network_packet_loss: bool,
+        packet_loss_percent: Option<u8>,
+        expectation: &str,
+    ) -> ChaosConfig {
+        let mut args = IzanamiArgs::defaults();
+        args.allow_net = true;
+        if let Some(peers) = peers {
+            args.peers = peers;
+        }
+        args.faulty = faulty;
+        args.faults = FaultArgs {
+            crash_restart: false,
+            wipe_storage: false,
+            spam_invalid_transactions: false,
+            network_latency: false,
+            network_partition,
+            network_packet_loss,
+            cpu_stress: false,
+            disk_saturation: false,
+        };
+        if let Some(percent) = packet_loss_percent {
+            args.packet_loss_percent = percent;
+        }
+        ChaosConfig::try_from(args).expect(expectation)
+    }
+
+    fn endpoint_health_pool(endpoints: &[&str]) -> (EndpointHealthPool, Arc<IngressStats>) {
+        endpoint_health_pool_with_config(
+            endpoints,
+            3,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )
+    }
+
+    fn endpoint_health_pool_with_config(
+        endpoints: &[&str],
+        max_attempts: usize,
+        unhealthy_failure_threshold: u32,
+        unhealthy_cooldown: Duration,
+        reprobe_interval: Duration,
+    ) -> (EndpointHealthPool, Arc<IngressStats>) {
+        let stats = Arc::new(IngressStats::default());
+        let pool = EndpointHealthPool::new(
+            endpoints
+                .iter()
+                .map(|endpoint| (*endpoint).to_owned())
+                .collect(),
+            IngressEndpointPoolConfig {
+                max_attempts,
+                unhealthy_failure_threshold,
+                unhealthy_cooldown,
+                reprobe_interval,
+            },
+            Arc::clone(&stats),
+        );
+        (pool, stats)
+    }
+
+    fn prepared_network_builder(config: &ChaosConfig) -> Result<NetworkBuilder> {
+        let account_qty = config.peer_count.saturating_mul(3).max(6);
+        let PreparedChaos { genesis, .. } = instructions::prepare_state(
+            account_qty,
+            Some(config.peer_count),
+            config.nexus.as_ref(),
+            config.workload_profile,
+            config.allow_contract_deploy_in_stable,
+        )?;
+        make_network_builder(config, genesis)
+    }
+
+    async fn start_network_for_test(builder: NetworkBuilder) -> Result<Option<Network>> {
+        match builder.start().await {
+            Ok(network) => Ok(Some(network)),
+            Err(err) => {
+                let permission_denied = err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
+                    || err.to_string().contains("Operation not permitted");
+                if permission_denied {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn build_network_for_test(builder: NetworkBuilder) -> Result<Option<Network>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build())) {
+            Ok(network) => Ok(Some(network)),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
+                    .unwrap_or_default();
+                if message.contains("Operation not permitted")
+                    || message.contains("permission denied")
+                {
+                    Ok(None)
+                } else {
+                    std::panic::resume_unwind(payload)
+                }
+            }
+        }
     }
 
     #[test]
@@ -8210,46 +8323,11 @@ mod tests {
         init_instruction_registry();
         let profile = crate::config::NexusProfile::sora_defaults()?;
         let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(23),
             tps: 2.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: Some(profile),
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 23, Some(profile))
         };
 
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let network = make_network_builder(&config, genesis)?.build();
+        let network = prepared_network_builder(&config)?.build();
         let summary = audit_npos_genesis_preflight(
             &network.genesis(),
             config.peer_count,
@@ -8286,46 +8364,11 @@ mod tests {
         init_instruction_registry();
         let profile = crate::config::NexusProfile::sora_defaults()?;
         let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(31),
             tps: 2.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: Some(profile.clone()),
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 31, Some(profile.clone()))
         };
 
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let network = make_network_builder(&config, genesis)?.build();
+        let network = prepared_network_builder(&config)?.build();
 
         let mut bootstrap_tx_index = None;
         let mut validator_tx_index = None;
@@ -8376,46 +8419,11 @@ mod tests {
         init_instruction_registry();
         let profile = crate::config::NexusProfile::sora_defaults()?;
         let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(41),
             tps: 2.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: Some(profile.clone()),
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 41, Some(profile.clone()))
         };
 
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let network = make_network_builder(&config, genesis)?.build();
+        let network = prepared_network_builder(&config)?.build();
 
         let mut registrations = BTreeMap::<AssetDefinitionId, Vec<usize>>::new();
         let mut tx_asset_registrations = BTreeMap::<usize, Vec<AssetDefinitionId>>::new();
@@ -8559,37 +8567,13 @@ mod tests {
 
     #[test]
     fn shared_host_stable_soak_profile_caps_load_and_timeout() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(3_600),
-            pipeline_time: None,
-            target_blocks: Some(3_600),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
-            tps: 5.0,
-            max_inflight: 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            7,
+            3_600,
+            5.0,
+            8,
+            Some(NexusProfile::sora_defaults().expect("nexus profile")),
+        );
 
         assert!(is_shared_host_stable_soak(&config));
         apply_shared_host_stable_soak_profile(&mut config);
@@ -8625,37 +8609,7 @@ mod tests {
 
     #[test]
     fn shared_host_stable_soak_profile_applies_to_permissioned_long_run() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(3_600),
-            pipeline_time: None,
-            target_blocks: Some(2_000),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(21),
-            tps: 7.0,
-            max_inflight: 13,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: None,
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(21, 2_000, 7.0, 13, None);
 
         assert!(is_shared_host_stable_soak(&config));
         apply_shared_host_stable_soak_profile(&mut config);
@@ -8683,37 +8637,13 @@ mod tests {
 
     #[test]
     fn shared_host_stable_soak_profile_pins_canonical_load_shape() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(3_600),
-            pipeline_time: None,
-            target_blocks: Some(3_600),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(17),
-            tps: 3.0,
-            max_inflight: 6,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            17,
+            3_600,
+            3.0,
+            6,
+            Some(NexusProfile::sora_defaults().expect("nexus profile")),
+        );
 
         assert!(is_shared_host_stable_soak(&config));
         apply_shared_host_stable_soak_profile(&mut config);
@@ -8730,37 +8660,14 @@ mod tests {
 
     #[test]
     fn shared_host_stable_soak_profile_does_not_touch_non_soak_runs() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(600),
-            pipeline_time: None,
-            target_blocks: Some(600),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(9),
-            tps: 5.0,
-            max_inflight: 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            9,
+            600,
+            5.0,
+            8,
+            Some(NexusProfile::sora_defaults().expect("nexus profile")),
+        );
+        config.duration = Duration::from_secs(600);
 
         assert!(!is_shared_host_stable_soak(&config));
         apply_shared_host_stable_soak_profile(&mut config);
@@ -8773,37 +8680,14 @@ mod tests {
 
     #[test]
     fn shared_host_stable_soak_profile_applies_with_single_frozen_peer() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 1,
-            duration: Duration::from_secs(3_600),
-            pipeline_time: None,
-            target_blocks: Some(2_000),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(29),
-            tps: 4.0,
-            max_inflight: 6,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            29,
+            2_000,
+            4.0,
+            6,
+            Some(NexusProfile::sora_defaults().expect("nexus profile")),
+        );
+        config.faulty_peers = 1;
 
         assert!(
             is_shared_host_stable_soak(&config),
@@ -8828,37 +8712,8 @@ mod tests {
 
     #[test]
     fn submission_confirmation_mode_uses_ingress_acceptance_for_stable_no_faults() {
-        let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(600),
-            pipeline_time: None,
-            target_blocks: Some(200),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(5),
-            tps: 5.0,
-            max_inflight: 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: None,
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(5, 200, 5.0, 8, None);
+        config.duration = Duration::from_secs(600);
 
         assert_eq!(
             submission_confirmation_mode(&config),
@@ -8868,37 +8723,9 @@ mod tests {
 
     #[test]
     fn submission_confirmation_mode_uses_ingress_acceptance_for_stable_fault_runs() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 1,
-            duration: Duration::from_secs(600),
-            pipeline_time: None,
-            target_blocks: Some(200),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(5),
-            tps: 5.0,
-            max_inflight: 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: None,
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(5, 200, 5.0, 8, None);
+        config.duration = Duration::from_secs(600);
+        config.faulty_peers = 1;
 
         assert_eq!(
             submission_confirmation_mode(&config),
@@ -8914,37 +8741,14 @@ mod tests {
 
     #[test]
     fn stable_ingress_effective_max_inflight_is_capped() {
-        let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(600),
-            pipeline_time: None,
-            target_blocks: Some(200),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(5),
-            tps: 5.0,
-            max_inflight: IZANAMI_STABLE_INGRESS_MAX_INFLIGHT_CAP * 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: None,
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            5,
+            200,
+            5.0,
+            IZANAMI_STABLE_INGRESS_MAX_INFLIGHT_CAP * 8,
+            None,
+        );
+        config.duration = Duration::from_secs(600);
 
         assert_eq!(
             effective_submission_max_inflight(&config),
@@ -8964,37 +8768,16 @@ mod tests {
     #[test]
     fn severe_stopping_stable_ingress_pacing_is_capped() {
         let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 20,
             faulty_peers: 18,
             duration: Duration::from_secs(800),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
             progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
             tps: 200.0,
             max_inflight: 512,
             submitters: 20,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
             faults: FaultToggles::from_explicit_array([
                 true, false, false, false, false, false, false,
             ]),
-            nexus: None,
-            diagnostic_dir: None,
+            ..stable_chaos_config(20, 7, None)
         };
 
         assert!(is_severe_stopping_recovery_run(&config));
@@ -9016,37 +8799,16 @@ mod tests {
     #[test]
     fn non_stopping_stable_ingress_pacing_keeps_configured_rate() {
         let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 20,
             faulty_peers: 5,
             duration: Duration::from_secs(800),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
             progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
             tps: 200.0,
             max_inflight: 512,
             submitters: 20,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
             faults: FaultToggles::from_explicit_array([
                 false, false, false, true, true, false, false,
             ]),
-            nexus: None,
-            diagnostic_dir: None,
+            ..stable_chaos_config(20, 7, None)
         };
 
         assert!(!is_severe_stopping_recovery_run(&config));
@@ -9068,35 +8830,15 @@ mod tests {
     #[test]
     fn prebuilt_stress_queue_capacity_scales_to_buffer() {
         let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
             duration: Duration::from_secs(120),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
             progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
             tps: 20_000.0,
             max_inflight: 2_400_000,
             submitters: 4096,
             prebuild_tx_buffer: 2_400_000,
             prebuild_tx_workers: 20,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
             faults: FaultToggles::default(),
-            nexus: None,
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 7, None)
         };
 
         assert_eq!(effective_network_queue_capacity(&config), 2_400_000);
@@ -9165,37 +8907,15 @@ mod tests {
 
     #[test]
     fn blocking_ingress_effective_max_inflight_preserves_configured_limit() {
-        let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(600),
-            pipeline_time: None,
-            target_blocks: Some(200),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(5),
-            tps: 5.0,
-            max_inflight: IZANAMI_STABLE_INGRESS_MAX_INFLIGHT_CAP * 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Chaos,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: None,
-            diagnostic_dir: None,
-        };
+        let mut config = shared_host_config(
+            5,
+            200,
+            5.0,
+            IZANAMI_STABLE_INGRESS_MAX_INFLIGHT_CAP * 8,
+            None,
+        );
+        config.duration = Duration::from_secs(600);
+        config.workload_profile = WorkloadProfile::Chaos;
 
         assert_eq!(
             effective_submission_max_inflight(&config),
@@ -9321,35 +9041,15 @@ mod tests {
     #[test]
     fn prebuild_worker_count_uses_auto_parallelism_when_enabled() {
         let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: Duration::from_secs(1),
             progress_timeout: Duration::from_secs(2),
             shutdown_drain_timeout: Duration::from_secs(1),
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
             seed: None,
-            tps: 1.0,
             max_inflight: 1,
             submitters: 7,
             prebuild_tx_buffer: 128,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
             packet_loss_percent: 0,
             log_filter: "info".to_string(),
-            faults: FaultToggles::default(),
-            nexus: None,
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 0, None)
         };
 
         let workers = effective_prebuild_tx_workers(&config);
@@ -9390,19 +9090,12 @@ mod tests {
 
     #[test]
     fn endpoint_pool_can_pin_and_reuse_same_endpoint() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:101".to_string(),
-                "http://127.0.0.1:102".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 2,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:101", "http://127.0.0.1:102"],
+            2,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let now = Instant::now();
         let endpoint_idx = pool
@@ -9437,20 +9130,16 @@ mod tests {
 
     #[test]
     fn endpoint_pool_failover_excluding_skips_pinned_endpoint() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:201".to_string(),
-                "http://127.0.0.1:202".to_string(),
-                "http://127.0.0.1:203".to_string(),
+        let (pool, _) = endpoint_health_pool_with_config(
+            &[
+                "http://127.0.0.1:201",
+                "http://127.0.0.1:202",
+                "http://127.0.0.1:203",
             ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 2,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+            3,
+            2,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let now = Instant::now();
         let mut attempts = Vec::new();
@@ -9488,35 +9177,19 @@ mod tests {
     #[test]
     fn shared_host_stable_soak_profile_keeps_higher_pipeline_time() {
         let mut config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
             duration: Duration::from_secs(3_600),
             pipeline_time: Some(Duration::from_millis(1_200)),
             target_blocks: Some(3_600),
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
             progress_timeout: Duration::from_secs(300),
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             latency_p95_threshold: Some(Duration::from_secs(2)),
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(11),
             tps: 5.0,
             max_inflight: 8,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
             faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
+            ..stable_chaos_config(
+                4,
+                11,
+                Some(NexusProfile::sora_defaults().expect("nexus profile")),
+            )
         };
 
         assert!(is_shared_host_stable_soak(&config));
@@ -9535,61 +9208,15 @@ mod tests {
 
         let nexus = NexusProfile::sora_defaults().expect("nexus profile");
         let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
             duration: Duration::from_secs(2),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
-            tps: 1.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
             fault_interval: Duration::from_secs(5)..=Duration::from_secs(5),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
             faults: FaultToggles::from_array([true, true, true, true]),
-            nexus: Some(nexus.clone()),
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 7, Some(nexus.clone()))
         };
 
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos {
-            state: _, genesis, ..
-        } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let builder = make_network_builder(&config, genesis)?;
-
-        let network = match builder.start().await {
-            Ok(network) => network,
-            Err(err) => {
-                let looks_like_permission_denied = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
-                    || err.to_string().contains("Operation not permitted");
-                if looks_like_permission_denied {
-                    return Ok(());
-                }
-                return Err(err);
-            }
+        let Some(network) = start_network_for_test(prepared_network_builder(&config)?).await?
+        else {
+            return Ok(());
         };
 
         let status = match network.peer().status().await {
@@ -9948,20 +9575,8 @@ mod tests {
 
     #[test]
     fn endpoint_pool_rotates_on_retryable_failure() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:2".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            Arc::clone(&ingress_stats),
-        );
+        let (pool, ingress_stats) =
+            endpoint_health_pool(&["http://127.0.0.1:1", "http://127.0.0.1:2"]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<&'static str> = pool.run_with_failover_at("submit", now, |idx, _| {
@@ -9985,20 +9600,7 @@ mod tests {
 
     #[test]
     fn endpoint_pool_query_confirmation_fails_over() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:11".to_string(),
-                "http://127.0.0.1:12".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
-        );
+        let (pool, _) = endpoint_health_pool(&["http://127.0.0.1:11", "http://127.0.0.1:12"]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<Option<u32>> =
@@ -10019,21 +9621,11 @@ mod tests {
 
     #[test]
     fn endpoint_pool_status_read_prefers_hint_then_fails_over() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:21".to_string(),
-                "http://127.0.0.1:22".to_string(),
-                "http://127.0.0.1:23".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
-        );
+        let (pool, _) = endpoint_health_pool(&[
+            "http://127.0.0.1:21",
+            "http://127.0.0.1:22",
+            "http://127.0.0.1:23",
+        ]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<usize> = pool.run_with_failover_at_with_preference(
@@ -10055,21 +9647,11 @@ mod tests {
 
     #[test]
     fn endpoint_pool_status_fanout_continues_after_empty_response() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:24".to_string(),
-                "http://127.0.0.1:25".to_string(),
-                "http://127.0.0.1:26".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
-        );
+        let (pool, _) = endpoint_health_pool(&[
+            "http://127.0.0.1:24",
+            "http://127.0.0.1:25",
+            "http://127.0.0.1:26",
+        ]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<Option<(usize, &'static str)>> = pool
@@ -10096,21 +9678,17 @@ mod tests {
 
     #[test]
     fn endpoint_pool_status_fanout_can_override_submit_attempt_cap() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:34".to_string(),
-                "http://127.0.0.1:35".to_string(),
-                "http://127.0.0.1:36".to_string(),
-                "http://127.0.0.1:37".to_string(),
+        let (pool, _) = endpoint_health_pool_with_config(
+            &[
+                "http://127.0.0.1:34",
+                "http://127.0.0.1:35",
+                "http://127.0.0.1:36",
+                "http://127.0.0.1:37",
             ],
-            IngressEndpointPoolConfig {
-                max_attempts: 1,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+            1,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let now = Instant::now();
         let mut attempts = Vec::new();
@@ -10138,20 +9716,8 @@ mod tests {
 
     #[test]
     fn endpoint_pool_status_query_429_does_not_mark_endpoint_unhealthy() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:31".to_string(),
-                "http://127.0.0.1:32".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            Arc::clone(&ingress_stats),
-        );
+        let (pool, ingress_stats) =
+            endpoint_health_pool(&["http://127.0.0.1:31", "http://127.0.0.1:32"]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<Option<u32>> =
@@ -10178,20 +9744,8 @@ mod tests {
 
     #[test]
     fn endpoint_pool_submit_queue_pressure_marks_endpoint_unhealthy() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:41".to_string(),
-                "http://127.0.0.1:42".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            Arc::clone(&ingress_stats),
-        );
+        let (pool, ingress_stats) =
+            endpoint_health_pool(&["http://127.0.0.1:41", "http://127.0.0.1:42"]);
         let now = Instant::now();
         let mut attempts = Vec::new();
         let result: Result<&'static str> =
@@ -10216,19 +9770,12 @@ mod tests {
 
     #[test]
     fn endpoint_pool_respects_cooldown_then_reprobes() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:21".to_string(),
-                "http://127.0.0.1:22".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(10),
-                reprobe_interval: Duration::from_secs(2),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:21", "http://127.0.0.1:22"],
+            3,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
         );
         let start = Instant::now();
         let first: Result<&'static str> = pool.run_with_failover_at("submit", start, |idx, _| {
@@ -10283,20 +9830,16 @@ mod tests {
 
     #[test]
     fn ingress_pool_excludes_lagging_endpoint_when_healthy_alternatives_exist() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:61".to_string(),
-                "http://127.0.0.1:62".to_string(),
-                "http://127.0.0.1:63".to_string(),
+        let (pool, _) = endpoint_health_pool_with_config(
+            &[
+                "http://127.0.0.1:61",
+                "http://127.0.0.1:62",
+                "http://127.0.0.1:63",
             ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(10),
-                reprobe_interval: Duration::from_secs(5),
-            },
-            ingress_stats,
+            3,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
         );
         let now = Instant::now();
         pool.update_lag_snapshot(IngressLagSnapshot {
@@ -10323,20 +9866,16 @@ mod tests {
 
     #[test]
     fn ingress_pool_forced_probe_when_all_endpoints_excluded_or_unhealthy() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:71".to_string(),
-                "http://127.0.0.1:72".to_string(),
-                "http://127.0.0.1:73".to_string(),
+        let (pool, _) = endpoint_health_pool_with_config(
+            &[
+                "http://127.0.0.1:71",
+                "http://127.0.0.1:72",
+                "http://127.0.0.1:73",
             ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(30),
-                reprobe_interval: Duration::from_secs(30),
-            },
-            ingress_stats,
+            3,
+            1,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         let start = Instant::now();
         assert!(pool.mark_failure_at(1, start, IngressFailureClass::Retryable));
@@ -10378,19 +9917,12 @@ mod tests {
 
     #[test]
     fn queue_pressure_sticky_cooldown_blocks_early_reprobe_after_threshold() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:81".to_string(),
-                "http://127.0.0.1:82".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 2,
-                unhealthy_failure_threshold: 3,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:81", "http://127.0.0.1:82"],
+            2,
+            3,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let start = Instant::now();
         let first: Result<&'static str> = pool.run_with_failover_at("submit", start, |idx, _| {
@@ -10456,19 +9988,12 @@ mod tests {
 
     #[test]
     fn ingress_submission_backpressure_defers_when_all_endpoints_recently_probed_and_unhealthy() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:91".to_string(),
-                "http://127.0.0.1:92".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 2,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(10),
-                reprobe_interval: Duration::from_secs(2),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:91", "http://127.0.0.1:92"],
+            2,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
         );
         let start = Instant::now();
         assert!(pool.mark_failure_at(0, start, IngressFailureClass::QueuePressure));
@@ -10504,20 +10029,16 @@ mod tests {
 
     #[test]
     fn all_unhealthy_pool_promotes_successful_probe_to_healthy_endpoint() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:111".to_string(),
-                "http://127.0.0.1:112".to_string(),
-                "http://127.0.0.1:113".to_string(),
+        let (pool, _) = endpoint_health_pool_with_config(
+            &[
+                "http://127.0.0.1:111",
+                "http://127.0.0.1:112",
+                "http://127.0.0.1:113",
             ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(30),
-                reprobe_interval: Duration::from_secs(2),
-            },
-            ingress_stats,
+            3,
+            1,
+            Duration::from_secs(30),
+            Duration::from_secs(2),
         );
         let start = Instant::now();
         assert!(pool.mark_failure_at(0, start, IngressFailureClass::QueuePressure));
@@ -10572,19 +10093,12 @@ mod tests {
 
     #[test]
     fn ingress_submission_backpressure_is_disabled_when_endpoint_is_ready() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:93".to_string(),
-                "http://127.0.0.1:94".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 2,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(10),
-                reprobe_interval: Duration::from_secs(2),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:93", "http://127.0.0.1:94"],
+            2,
+            1,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
         );
         let now = Instant::now();
         assert!(pool.mark_failure_at(0, now, IngressFailureClass::QueuePressure));
@@ -10597,16 +10111,12 @@ mod tests {
 
     #[test]
     fn endpoint_pool_queue_timeout_respects_unhealthy_failure_threshold() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec!["http://127.0.0.1:31".to_string()],
-            IngressEndpointPoolConfig {
-                max_attempts: 1,
-                unhealthy_failure_threshold: 3,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:31"],
+            1,
+            3,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let now = Instant::now();
         let result: Result<()> = pool.run_with_failover_at("submit", now, |_idx, _| {
@@ -10651,20 +10161,15 @@ mod tests {
             "queue-timeout unhealthy state should use sticky cooldown tracking"
         );
     }
-
     #[test]
     fn endpoint_pool_queue_timeout_sticky_cooldown_clears_on_success_when_all_endpoints_unhealthy()
     {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec!["http://127.0.0.1:41".to_string()],
-            IngressEndpointPoolConfig {
-                max_attempts: 1,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:41"],
+            1,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
         );
         let start = Instant::now();
         let first: Result<()> = pool.run_with_failover_at("submit", start, |_idx, _| {
@@ -10708,16 +10213,12 @@ mod tests {
 
     #[test]
     fn endpoint_pool_queue_timeout_cooldown_uses_configured_unhealthy_cooldown() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec!["http://127.0.0.1:51".to_string()],
-            IngressEndpointPoolConfig {
-                max_attempts: 1,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(1),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
+        let (pool, _) = endpoint_health_pool_with_config(
+            &["http://127.0.0.1:51"],
+            1,
+            1,
+            Duration::from_secs(1),
+            Duration::from_millis(500),
         );
         let start = Instant::now();
         let result: Result<()> = pool.run_with_failover_at("submit", start, |_idx, _| {
@@ -11461,20 +10962,14 @@ mod tests {
 
     #[test]
     fn sumeragi_leader_targeting_detects_leader_isolation_profile() {
-        let mut args = IzanamiArgs::defaults();
-        args.allow_net = true;
-        args.faulty = 1;
-        args.faults = FaultArgs {
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: false,
-            network_partition: true,
-            network_packet_loss: false,
-            cpu_stress: false,
-            disk_saturation: false,
-        };
-        let config = ChaosConfig::try_from(args).expect("leader-isolation profile should parse");
+        let config = fault_targeting_config(
+            None,
+            1,
+            true,
+            false,
+            None,
+            "leader-isolation profile should parse",
+        );
 
         assert!(
             uses_sumeragi_leader_fault_targeting(&config),
@@ -11508,20 +11003,14 @@ mod tests {
 
     #[test]
     fn sumeragi_leader_targeting_detects_packet_loss_leader_profile() {
-        let mut args = IzanamiArgs::defaults();
-        args.allow_net = true;
-        args.faulty = 1;
-        args.faults = FaultArgs {
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: false,
-            network_partition: false,
-            network_packet_loss: true,
-            cpu_stress: false,
-            disk_saturation: false,
-        };
-        let config = ChaosConfig::try_from(args).expect("leader packet-loss profile should parse");
+        let config = fault_targeting_config(
+            None,
+            1,
+            false,
+            true,
+            None,
+            "leader packet-loss profile should parse",
+        );
 
         assert!(
             uses_sumeragi_leader_fault_targeting(&config),
@@ -11531,21 +11020,14 @@ mod tests {
 
     #[test]
     fn fault_config_uses_configured_packet_loss_percent() {
-        let mut args = IzanamiArgs::defaults();
-        args.allow_net = true;
-        args.faulty = 1;
-        args.faults = FaultArgs {
-            crash_restart: false,
-            wipe_storage: false,
-            spam_invalid_transactions: false,
-            network_latency: false,
-            network_partition: false,
-            network_packet_loss: true,
-            cpu_stress: false,
-            disk_saturation: false,
-        };
-        args.packet_loss_percent = 25;
-        let config = ChaosConfig::try_from(args).expect("packet-loss profile should parse");
+        let config = fault_targeting_config(
+            None,
+            1,
+            false,
+            true,
+            Some(25),
+            "packet-loss profile should parse",
+        );
 
         let fault_config = fault_config_for(&config);
 
@@ -11923,35 +11405,19 @@ mod tests {
         faults: FaultToggles,
     ) -> ChaosConfig {
         ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
             faulty_peers,
             duration: Duration::from_secs(120),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(7),
             tps: 15.0,
             max_inflight: 64,
             submitters: 4,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
             fault_interval: Duration::from_secs(5)..=Duration::from_secs(20),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
             log_filter: "info".to_string(),
             faults,
-            nexus: nexus.then(|| NexusProfile::sora_defaults().expect("nexus profile")),
-            diagnostic_dir: None,
+            ..stable_chaos_config(
+                4,
+                7,
+                nexus.then(|| NexusProfile::sora_defaults().expect("nexus profile")),
+            )
         }
     }
 
@@ -12226,21 +11692,11 @@ mod tests {
 
     #[test]
     fn endpoint_pool_preferred_endpoint_round_robins_submitters() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:401".to_string(),
-                "http://127.0.0.1:402".to_string(),
-                "http://127.0.0.1:403".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
-        );
+        let (pool, _) = endpoint_health_pool(&[
+            "http://127.0.0.1:401",
+            "http://127.0.0.1:402",
+            "http://127.0.0.1:403",
+        ]);
 
         assert_eq!(
             pool.select_endpoint_preferred("submit", 0)
@@ -12266,21 +11722,11 @@ mod tests {
 
     #[test]
     fn endpoint_pool_skips_reserved_fault_target_when_alternate_is_healthy() {
-        let ingress_stats = Arc::new(IngressStats::default());
-        let pool = EndpointHealthPool::new(
-            vec![
-                "http://127.0.0.1:411".to_string(),
-                "http://127.0.0.1:412".to_string(),
-                "http://127.0.0.1:413".to_string(),
-            ],
-            IngressEndpointPoolConfig {
-                max_attempts: 3,
-                unhealthy_failure_threshold: 1,
-                unhealthy_cooldown: Duration::from_secs(5),
-                reprobe_interval: Duration::from_millis(500),
-            },
-            ingress_stats,
-        );
+        let (pool, _) = endpoint_health_pool(&[
+            "http://127.0.0.1:411",
+            "http://127.0.0.1:412",
+            "http://127.0.0.1:413",
+        ]);
         let now = Instant::now();
 
         pool.mark_endpoint_sticky_unhealthy_until(0, now + Duration::from_secs(60));
@@ -12319,46 +11765,11 @@ mod tests {
         init_instruction_registry();
         let pipeline_time = Duration::from_millis(300);
         let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
             pipeline_time: Some(pipeline_time),
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(17),
-            tps: 1.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: None,
-            diagnostic_dir: None,
+            ..stable_chaos_config(4, 17, None)
         };
 
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            None,
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let network = make_network_builder(&config, genesis)?.build();
+        let network = prepared_network_builder(&config)?.build();
 
         assert_eq!(network.block_cadence(), pipeline_time);
         let layers: Vec<Table> = network.config_layers().map(Cow::into_owned).collect();
@@ -12706,62 +12117,9 @@ mod tests {
     fn make_network_builder_npos_genesis_stays_within_transaction_cap() -> Result<()> {
         init_instruction_registry();
         let profile = crate::config::NexusProfile::sora_defaults()?;
-        let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(23),
-            tps: 1.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: Some(profile),
-            diagnostic_dir: None,
-        };
-
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let builder = make_network_builder(&config, genesis)?;
-        let network = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            builder.build()
-        })) {
-            Ok(network) => network,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
-                    .unwrap_or_default();
-                if msg.contains("Operation not permitted") || msg.contains("permission denied") {
-                    return Ok(());
-                }
-                std::panic::resume_unwind(payload);
-            }
+        let config = stable_chaos_config(4, 23, Some(profile));
+        let Some(network) = build_network_for_test(prepared_network_builder(&config)?)? else {
+            return Ok(());
         };
 
         let tx_count = network.genesis().0.transactions_vec().len();
@@ -12894,67 +12252,13 @@ mod tests {
             .map_err(|_| eyre!("runner timed out before deadline"))??;
         Ok(())
     }
-
     #[test]
     fn nexus_profile_keeps_da_out_of_node_local_sumeragi_config() -> Result<()> {
         init_instruction_registry();
         let nexus = NexusProfile::sora_defaults()?;
-        let config = ChaosConfig {
-            allow_net: true,
-            peer_count: 4,
-            faulty_peers: 0,
-            duration: Duration::from_secs(1),
-            pipeline_time: None,
-            target_blocks: None,
-            progress_interval: DEFAULT_PROGRESS_INTERVAL,
-            progress_timeout: DEFAULT_PROGRESS_TIMEOUT,
-            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            latency_p95_threshold: None,
-            fault_window_start: None,
-            fault_window_end: None,
-            seed: Some(23),
-            tps: 1.0,
-            max_inflight: 4,
-            submitters: 1,
-            prebuild_tx_buffer: 0,
-            prebuild_tx_workers: 0,
-            sumeragi_block_max_transactions: DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS,
-            sumeragi_proposal_queue_scan_multiplier:
-                DEFAULT_SUMERAGI_PROPOSAL_QUEUE_SCAN_MULTIPLIER,
-            workload_profile: WorkloadProfile::Stable,
-            allow_contract_deploy_in_stable: false,
-            fault_interval: Duration::from_secs(1)..=Duration::from_secs(1),
-            packet_loss_percent: DEFAULT_NETWORK_PACKET_LOSS_PERCENT,
-            log_filter: "warn".to_string(),
-            faults: FaultToggles::from_array([false, false, false, false]),
-            nexus: Some(nexus.clone()),
-            diagnostic_dir: None,
-        };
-
-        let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
-            account_qty,
-            Some(config.peer_count),
-            config.nexus.as_ref(),
-            config.workload_profile,
-            config.allow_contract_deploy_in_stable,
-        )?;
-        let builder = make_network_builder(&config, genesis)?;
-        let network = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            builder.build()
-        })) {
-            Ok(network) => network,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
-                    .unwrap_or_default();
-                if msg.contains("Operation not permitted") || msg.contains("permission denied") {
-                    return Ok(());
-                }
-                std::panic::resume_unwind(payload);
-            }
+        let config = stable_chaos_config(4, 23, Some(nexus.clone()));
+        let Some(network) = build_network_for_test(prepared_network_builder(&config)?)? else {
+            return Ok(());
         };
 
         let layers: Vec<_> = network.config_layers().collect();

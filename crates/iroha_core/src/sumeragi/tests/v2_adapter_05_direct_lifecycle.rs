@@ -1340,30 +1340,13 @@
             5,
             "Busy, inactive, no-effect, Apply, and Persist must each retain the staged registry"
         );
-        for outcome in [
-            "Busy(PreparedDirectValidationSucceededBusy<'a>)",
-            "Inactive(PreparedDirectValidationSucceededInactive<'a>)",
-            "NoEffect(PreparedDirectValidationSucceededNoEffect<'a>)",
-            "Apply(PreparedDirectValidationSucceededApply<'a>)",
-            "Persist(PreparedDirectValidationSucceededPersist<'a>)",
-        ] {
+        for outcome in direct_lifecycle_source_contract_inventory("direct-lifecycle-001") {
             assert!(tokens.contains(outcome), "missing closed outcome {outcome}");
         }
         assert!(tokens.contains("next_reducer: reducer::Reducer"));
         assert!(tokens.contains("persist_effect: reducer::Effect"));
         assert!(tokens.contains("apply_effect: AdapterEffect"));
-        for forbidden in [
-            "#[derive(Clone",
-            "fn new(",
-            "fn commit(",
-            "fn install(",
-            "into_parts",
-            "Vec<u8>",
-            "WalRecord",
-            "BodyPipelineCompletionEvidence",
-            "AdapterOutcome",
-            "encode_wal_entry",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-002") {
             assert!(
                 !tokens.contains(forbidden),
                 "sealed direct-validation tokens expose forbidden surface {forbidden}"
@@ -1378,17 +1361,7 @@
             .map(|offset| method_start + offset)
             .expect("locate end of direct-validation preview");
         let method = &production[method_start..method_end];
-        for forbidden in [
-            "drive_effects(",
-            "wal.append(",
-            "step_with_completion_evidence(",
-            "deferred_completions",
-            "serviced_candidates",
-            "producer_continuations",
-            "LifecycleCoordinator",
-            "v2_runtime",
-            ".commit(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-003") {
             assert!(
                 !method.contains(forbidden),
                 "inert direct-validation preview invokes forbidden machinery {forbidden}"
@@ -1915,25 +1888,12 @@
             3,
             "every non-Busy rejection must retain the staged reducer"
         );
-        for outcome in [
-            "Busy(PreparedDirectValidationFailedBusy<'a>)",
-            "Inactive(PreparedDirectValidationFailedInactive<'a>)",
-            "NoEffect(PreparedDirectValidationFailedNoEffect<'a>)",
-            "Report(PreparedDirectValidationFailedReport<'a>)",
-        ] {
+        for outcome in direct_lifecycle_source_contract_inventory("direct-lifecycle-004") {
             assert!(tokens.contains(outcome), "missing closed outcome {outcome}");
         }
         assert!(tokens.contains("core_effect: reducer::Effect"));
         assert!(tokens.contains("report_effect: AdapterEffect"));
-        for forbidden in [
-            "#[derive(Clone",
-            "fn new(",
-            "fn commit(",
-            "fn install(",
-            "into_parts",
-            "Vec<u8>",
-            "encode_wal_entry",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-005") {
             assert!(
                 !tokens.contains(forbidden),
                 "sealed direct-rejection tokens expose forbidden surface {forbidden}"
@@ -1951,22 +1911,7 @@
         assert!(method.contains("durable_receipt: &DurableBodyReceipt"));
         assert!(method.contains("valid: false"));
         assert!(method.contains("wire::GlobalPhase::Prepare"));
-        for forbidden in [
-            "ValidatedBodyReceipt",
-            "self.validation_failed(",
-            "BodyPipelineCompletionEvidence",
-            "AdapterOutcome",
-            "WalRecord",
-            "drive_effects(",
-            "wal.append(",
-            "step_with_completion_evidence(",
-            "deferred_completions",
-            "serviced_candidates",
-            "producer_continuations",
-            "LifecycleCoordinator",
-            "v2_runtime",
-            ".commit(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-006") {
             assert!(
                 !method.contains(forbidden),
                 "inert direct-rejection preview invokes forbidden machinery {forbidden}"
@@ -2022,31 +1967,10 @@
         assert!(tokens.contains("permit: &SealedInvalidBodyReportProjectionPermit"));
         assert!(tokens.contains(".project_sealed_invalid_body_report_candidate("));
         assert!(!tokens.contains("projection::admission_request"));
-        for outcome in [
-            "ValidatedBusy",
-            "ValidatedInactive",
-            "ValidatedNoEffect",
-            "ValidatedApply",
-            "ValidatedPersist",
-            "RejectedBusy",
-            "RejectedInactive",
-            "RejectedNoEffect",
-            "RejectedReport",
-        ] {
+        for outcome in direct_lifecycle_source_contract_inventory("direct-lifecycle-007") {
             assert!(tokens.contains(outcome), "missing closed outcome {outcome}");
         }
-        for required in [
-            "PreparedReadyDurableValidatePersistPublication",
-            "reducer::WalRecord::PrepareIntent(vote)",
-            "reducer::WalRecord::LockAndCommit { prepare, vote }",
-            "vote.phase() == reducer::Phase::Commit",
-            "next_registry.encode_wal_entry",
-            "reducer::Event::Persisted",
-            "continuation_effects.len() != 1",
-            "reducer::SignableMessage::Vote(vote)",
-            "expected_wal_sequence.checked_add(1)",
-            "next_reducer.pending_persistence_record().is_some()",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-008") {
             assert!(
                 tokens.contains(required),
                 "Ready Validate publication preflight omitted {required}"
@@ -2055,48 +1979,13 @@
         assert!(!tokens.contains(
             "#[derive(Clone)]\npub(crate) struct PreparedReadyDurableValidateAdapterPublication"
         ));
-        for forbidden in [
-            "fn commit(",
-            "fn install(",
-            "into_parts",
-            "PreparedReadyDurableValidateExecution",
-            "ReadyValidatedAdapterAuthority",
-            "ReadyRejectedAdapterAuthority",
-            "ValidatedBodyReceipt::",
-            "DurableBodyReceipt::",
-            "rejection_reason",
-            "wal.append(",
-            "drive_effects(",
-            "publish_status(",
-            "fn encoded_wal_payload(",
-            "fn sign_effect(",
-            "fn persisted_event(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-009") {
             assert!(
                 !preflight_tokens.contains(forbidden),
                 "sealed Ready Validate adapter token exposes forbidden surface {forbidden}"
             );
         }
-        for required in [
-            "PreparedReadyDurableValidateBoundSignPublication",
-            "PreparedReadyDurableValidatePersistedSign",
-            "ReadyValidateSignPredecessorAuthority",
-            ".project_successor(&self.sign_effect, self.registered_prepare.as_ref())",
-            "adapter.wal.append(&encoded_wal_payload)",
-            "LiveWalFrameIdentity::from_append_receipt(frame, receipt, persistence_id)",
-            "bind_exact_validate_sign_pending(child_pending)",
-            "impl Drop for PreparedReadyDurableValidatePersistedSign",
-            "self.adapter.fail_closed = true",
-            "registry_work: Option<PreparedLiveValidateSignRegistryWork>",
-            "committed_status: Option<wire::SumeragiV2Status>",
-            "let committed_status = adapter.status()",
-            "work.install_into(reservation)",
-            "self.adapter.pending_persistence_id = None",
-            "self.adapter.record_reducer_outcome(",
-            ".log_body_progress(&validation_event, reducer::StepDisposition::Applied, 1)",
-            "self.armed = false",
-            "super::status::set_v2_status(committed_status)",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-010") {
             assert!(
                 live_sign.contains(required),
                 "sealed live-Sign cut omitted {required}"
@@ -2129,24 +2018,13 @@
                 && marker_clear < disarm
                 && disarm < status_publish
         );
-        for forbidden in ["?", "return Err", "publish_status(", ".wal.append("] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-011") {
             assert!(
                 !post_fsync.contains(forbidden),
                 "post-fsync adapter publication acquired fallible work through {forbidden}"
             );
         }
-        for forbidden in [
-            "LiveWalFrameIdentity::for_test",
-            "fn into_parts(",
-            "fn effect(",
-            "fn pending(",
-            "fn receipt(",
-            "fn locator(",
-            "fn commit(",
-            "fn install(",
-            "LifecycleCoordinator",
-            "persist_durable_projection",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-012") {
             assert!(
                 !live_sign.contains(forbidden),
                 "sealed live-Sign cut exposed forbidden surface {forbidden}"
@@ -2167,27 +2045,7 @@
         assert!(bridge.contains("self.prepare_direct_validation_succeeded("));
         assert!(bridge.contains("self.prepare_direct_validation_failed("));
         assert!(bridge.contains("SealedReadyDurableValidateAdapterPreview(match preview"));
-        for forbidden in [
-            "PreparedReadyDurableValidateExecution",
-            "ReadyDurableValidateOutcomeKind",
-            "with_validated_preview",
-            "with_rejected_preview",
-            "FnOnce",
-            "-> R",
-            ".commit(",
-            "wal.append(",
-            "drive_effects(",
-            "step_with_completion_evidence(",
-            "EffectWorkId",
-            "BodyValidationTask",
-            "deferred_completions",
-            "serviced_candidates",
-            "producer_continuations",
-            "LifecycleCoordinator",
-            "v2_runtime",
-            "rejection_reason",
-            "reducer::Event::",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-013") {
             assert!(
                 !bridge.contains(forbidden),
                 "Ready Validate adapter bridge invokes forbidden machinery {forbidden}"
@@ -2346,12 +2204,7 @@
             .map(|offset| frontier_start + offset)
             .expect("locate end of recovered WAL frontier authentication");
         let frontier = &production[frontier_start..frontier_end];
-        for required in [
-            "self.reducer.durable_state().last_id().get()",
-            "self.wal.recovered_records().last()",
-            "self.authenticate_recovered_wal_frame(frame)?",
-            "envelope.persistence_id != durable_last_id",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-014") {
             assert!(
                 frontier.contains(required),
                 "recovered WAL frontier omitted {required}"
@@ -2365,41 +2218,10 @@
             .map(|offset| mint_start + offset)
             .expect("locate end of recovered WAL vote-sign mint");
         let mint = &production[mint_start..mint_end];
-        for required in [
-            "startup_effects.len() > MAX_ADAPTER_EFFECTS_PER_MACRO_STEP",
-            "self.reducer.awaiting_signature()",
-            ".unsigned_vote_to_wire(*awaiting_vote)?",
-            "vote.round != vote.proposal_round",
-            "vote.proposal_round.context_id != self.wire_context.id()",
-            "vote.proposal_round.height != self.wire_context.height",
-            "self.wal.recovered_records().iter().rev()",
-            "self.authenticate_recovered_wal_frame(frame)?",
-            "WalRecordV2::PrepareIntent(candidate)",
-            "WalRecordV2::LockAndCommit {",
-            "vote: candidate",
-            "prepare.round == prepare.proposal_round",
-            "commit_intent_for_lock(locked)",
-            "self.registry.reducer_qc_matches_wire(locked, &prepare)",
-            "prepare.execution_commitment",
-            "vote.execution_commitment",
-            "RecoveredWalVoteReplayEvidenceV1::from_sealed_recovered_vote",
-            "startup_effects.remove(effect_index)",
-            "RecoveredWalVoteSign {",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-015") {
             assert!(mint.contains(required), "recovery mint omitted {required}");
         }
-        for forbidden in [
-            "FnOnce",
-            "LifecycleCoordinator",
-            "CandidateAdmission",
-            "wal.append(",
-            "drive_effects(",
-            "step_reducer(",
-            "publish_status(",
-            "for_test(",
-            "pub(crate) fn authenticate_recovered_wal_vote_sign(",
-            "self.wal.recovered_records().last()",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-016") {
             assert!(
                 !mint.contains(forbidden),
                 "recovery mint invokes forbidden machinery {forbidden}"
@@ -2415,35 +2237,13 @@
             .map(|offset| successor_start + offset)
             .expect("locate end of recovered WAL successor surface");
         let successor = &runtime[successor_start..successor_end];
-        for required in [
-            "wal_identity: RecoveredWalFrameIdentity",
-            "fn wal_identity_is_exact(&self) -> bool",
-            "replay_evidence: RecoveredWalVoteReplayEvidenceV1",
-            "fn replay_evidence_is_exact(&self) -> bool",
-            "predecessor_effect: AdapterEffect",
-            "predecessor_pending: PendingRuntimeEffectBinding",
-            "pending: PendingRuntimeEffectBinding",
-            "_prepare_certificate: Option<wire::QuorumCertificate>",
-            "CommitSuccessorTagRelation::RecoveredMonotone",
-            "fn into_ledger_lifecycle_projection(",
-            "fn into_durable_lifecycle_projection(",
-            "RecoveredWalCandidateProjectionPermit::new()",
-            "_linearity: RecoveredWalCandidateProjectionLinearity",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-017") {
             assert!(
                 successor.contains(required),
                 "recovered successor omitted linear authority {required}"
             );
         }
-        for forbidden in [
-            "#[derive(Clone",
-            "into_effect_and_pending",
-            "into_parts",
-            "fn predecessor_effect(",
-            "fn predecessor_pending(",
-            "pub(crate) const fn effect(",
-            "pub(crate) const fn pending(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-018") {
             assert!(
                 !successor.contains(forbidden),
                 "recovered successor exposes forbidden escape {forbidden}"
@@ -2474,17 +2274,7 @@
             .map(|offset| commit_relation_start + offset)
             .expect("locate end of bounded Commit tag relation");
         let commit_relation = &runtime[commit_relation_start..commit_relation_end];
-        for required in [
-            "LiveExact",
-            "RecoveredMonotone",
-            "predecessor == successor",
-            "successor.view() == vote_round.view",
-            "predecessor.generation() == successor.generation()",
-            "predecessor.view() >= vote_round.view",
-            "predecessor.view() <= successor.view()",
-            "recovered_prepare_matches_commit_vote",
-            "prepare.execution_commitment == vote.execution_commitment",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-019") {
             assert!(
                 commit_relation.contains(required),
                 "bounded Commit tag relation omitted {required}"
@@ -2518,49 +2308,19 @@
         );
 
         let replay = include_str!("../v2_lifecycle_replay_authority.rs");
-        for required in [
-            "pub(crate) struct RecoveredWalVoteReplayEvidenceV1",
-            "locator: PersistedWalFrameLocatorV1",
-            "fn from_sealed_recovered_vote(",
-            "fn exactly_matches_recovered_vote(",
-            "fn project_recovered_vote_candidate(",
-            "source.locator.exactly_matches_runtime(locator)",
-            "LifecycleReplayAuthorityV1::decode_canonical",
-            "wire::GlobalPhase::Prepare => tag.view() == vote.round.view",
-            "wire::GlobalPhase::Commit => tag.view() >= vote.round.view",
-            "wire::GlobalPhase::Prepare => self.tag.view == vote.round.view",
-            "wire::GlobalPhase::Commit => true",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-020") {
             assert!(
                 replay.contains(required),
                 "recovered replay evidence omitted {required}"
             );
         }
-        for forbidden in [
-            "struct ReplayWalLocatorV1",
-            "pub(crate) fn encoded(",
-            "pub(crate) fn into_parts(",
-            "pub(crate) fn locator(",
-            "pub(crate) fn action(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-021") {
             assert!(
                 !replay.contains(forbidden),
                 "recovered replay evidence exposes {forbidden}"
             );
         }
-        for required in [
-            "struct RecoveredDecisionApplyReplayLineageV1",
-            "fetch: LifecycleReplayAuthorityV1",
-            "body: RecoveredDecisionBodyPipelineReplayFamilyV1",
-            "apply: LifecycleReplayAuthorityV1",
-            "BodyPipelineOriginV1::RecoveredDecision",
-            "WalReplayActionV1::FetchDecision",
-            "WalReplayActionV1::ApplyDecision",
-            "fn is_stage_closed(&self, context: LifecycleContext) -> bool",
-            "DurableContinuationEdge::FetchToStore",
-            "DurableContinuationEdge::StoreToValidate",
-            "DurableContinuationEdge::ValidateToApply",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-022") {
             assert!(
                 replay.contains(required),
                 "recovered Decision body lineage omitted {required}"
@@ -2579,26 +2339,13 @@
             .map(|offset| reconstructed_start + offset)
             .expect("locate end of storage-authenticated reconstruction");
         let reconstructed = &runtime[reconstructed_start..reconstructed_end];
-        for required in [
-            "parent.exactly_matches_recovered_vote(&recovered)",
-            "parent.runtime_causal_lifecycle_key()",
-            "parent.inherited_prepare_authority()",
-            "project_recovered_wal_vote_successor(&predecessor, recovered)",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-023") {
             assert!(
                 reconstructed.contains(required),
                 "storage-authenticated runtime reconstruction omitted {required}"
             );
         }
-        for forbidden in [
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-            "lifecycle_ordinal",
-            "fresh_for_test",
-            "into_parts",
-            "pub(crate) fn effect(",
-            "pub(crate) fn pending(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-024") {
             assert!(
                 !reconstructed.contains(forbidden),
                 "storage-authenticated runtime reconstruction exposes {forbidden}"
@@ -2614,34 +2361,13 @@
             .map(|offset| marker_start + offset)
             .expect("locate end of recovered validated-body cut");
         let marker = &body_store[marker_start..marker_end];
-        for required in [
-            "store: &'store mut V2BodyStore",
-            "impl Drop for RecoveredValidatedBodyCut<'_>",
-            "self.store.validated.insert(self.key, validated)",
-            "pub(super) fn exactly_matches_ledger_parent",
-            "pub(super) fn into_validation_outcome",
-            "pub(in crate::sumeragi) struct RecoveredDecisionApplyBodyCut<'store>",
-            "store_identity: V2BodyStoreInstanceIdentity",
-            "context: wire::HeightContext",
-            "envelope: StoredBodyEnvelope",
-            "impl Drop for RecoveredDecisionApplyBodyCut<'_>",
-            "a detached recovered Decision body cannot collide while restoring",
-            "wire::GlobalPhase::Prepare => recovered.tag().view() == vote.round.view",
-            "wire::GlobalPhase::Commit => recovered.tag().view() >= vote.round.view",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-025") {
             assert!(
                 marker.contains(required),
                 "body marker cut omitted {required}"
             );
         }
-        for forbidden in [
-            "pub(crate) struct RecoveredValidatedBodyCut",
-            "fn receipt(",
-            "fn into_receipt(",
-            "into_parts",
-            "fn manifest(",
-            "fn body(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-026") {
             assert!(
                 !marker.contains(forbidden),
                 "body marker cut exposes forbidden surface {forbidden}"
@@ -2650,15 +2376,7 @@
         assert!(
             !body_store.contains("#[derive(Clone)]\npub(super) struct RecoveredValidatedBodyCut")
         );
-        for required in [
-            "pub(crate) struct RevalidatedV2BodyStore(V2BodyStore)",
-            "pub(crate) fn into_revalidated_startup(",
-            "self.ensure_recovered_markers_revalidated()?",
-            "fn matches_context(&self, context: &wire::HeightContext)",
-            "fn detach_recovered_decision_apply_body(",
-            "fn into_lifecycle_owner_store(",
-            "if &self.0.context != expected_context",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-027") {
             assert!(
                 body_store.contains(required),
                 "revalidated same-store startup cut omitted {required}"
@@ -2673,26 +2391,13 @@
             .split_once("/// One-shot call capability for deriving")
             .expect("locate end of recovered Decision adapter composite")
             .0;
-        for required in [
-            "_fetch: AuthenticatedRecoveredWalDecisionFetchProjection",
-            "_body: RecoveredDecisionApplyBodyCut<'store>",
-            "RecoveredDecisionApplyReplayLineageV1",
-            "_staged: super::v2::RecoveredDecisionApplyStagedAdapterV1",
-            "RecoveredDecisionApplyAdapterPreviewFailure<'store>",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-028") {
             assert!(
                 decision_composite.contains(required),
                 "recovered Decision adapter composite omitted {required}"
             );
         }
-        for forbidden in [
-            "fn effect(",
-            "fn pending(",
-            "fn candidate(",
-            "fn body(",
-            "fn replay(",
-            "into_parts",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-029") {
             assert!(
                 !decision_composite.contains(forbidden),
                 "recovered Decision adapter composite exposes {forbidden}"
@@ -2707,35 +2412,13 @@
             .split_once("/// Preview a certified Fetch completion directly")
             .expect("locate end of recovered Decision adapter fast-forward")
             .0;
-        for required in [
-            "let mut comparison_registry = self.registry.clone()",
-            "prepare_direct_certified_body_available",
-            "prepare_direct_body_stored",
-            "prepare_direct_validation_succeeded",
-            "apply_certificate == &certificate",
-            "project_decision_apply_pending_lineage",
-            "project_certified_fetch_store_successor",
-            "project_store_validate_successor",
-            "project_validate_apply_successor",
-            "RecoveredDecisionApplyAdapterRollback",
-            "reducer_fence_generation",
-            "last_progress",
-            "rollback.restore(&mut adapter)",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-030") {
             assert!(
                 decision_preview.contains(required) || decision_wal_recovery.contains(required),
                 "recovered Decision fast-forward omitted {required}"
             );
         }
-        for forbidden in [
-            ".commit()",
-            "commit_recovered_decision_apply",
-            "CandidateAdmission",
-            "LifecycleCoordinator",
-            "LifecycleWorkRegistry",
-            ".wal.append(",
-            "publish_status(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-031") {
             assert!(
                 !decision_preview.contains(forbidden),
                 "recovered Decision fast-forward invokes {forbidden}"
@@ -2751,31 +2434,13 @@
             .map(|offset| parent_start + offset)
             .expect("locate end of recovered ledger parent factory");
         let parent = &ledger[parent_start..parent_end];
-        for required in [
-            "fn authenticate_recovered_wal_validate_parent(",
-            "recovered.prepare_certificate().is_none()",
-            "prepare.execution_commitment == vote.execution_commitment",
-            "wire::GlobalPhase::Prepare => recovered.tag().view() == vote.round.view",
-            "wire::GlobalPhase::Commit => recovered.tag().view() >= vote.round.view",
-            "LifecycleStageKind::ValidateBody",
-            "DurableContinuation::None",
-            "TerminalOutcome::Advanced",
-            "pub(crate) fn matches_durable_receipt(",
-            "pub(in crate::sumeragi) fn project_recovered_candidate(",
-            "Hash::prehashed(*self.owner.causal_root().digest().as_bytes())",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-032") {
             assert!(
                 parent.contains(required),
                 "ledger parent seal omitted {required}"
             );
         }
-        for forbidden in [
-            "into_parts",
-            "pub(crate) fn candidate(",
-            "pub(crate) fn ordinal(",
-            "RuntimeEffectOwnership",
-            "RuntimeLifecycleOrdinalSource",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-033") {
             assert!(
                 !parent.contains(forbidden),
                 "ledger parent seal exposes forbidden surface {forbidden}"
@@ -2792,33 +2457,13 @@
             )
             .expect("locate end of exact recovered-WAL store transaction")
             .0;
-        for required in [
-            "store: super::ledger::LifecycleLedgerStoreV1",
-            "opened: super::ledger::LifecycleLedgerV1",
-            "struct PersistedRecoveredWalValidateLedger<'registry>",
-            "struct InstalledRecoveredWalSignStorage<'registry>",
-            "persist_recovered_wal_repair",
-            "install_recovered_wal_sign",
-            "authenticate_durable_certified_fetch_startup(verified, body_store)",
-            "assemble_storage_only_with_recovered_wal_sign_and_durable_fetch_startup",
-            "install_alongside_recovered_wal_authority",
-            "open_with_exact_store_authority(authority, store, payload_store, recovery)",
-            "let body_store_identity = body_store.instance_identity()",
-            "let payload_store_identity = payload_store.instance_identity()",
-            "ProductionOpenedRecoveredWalSignLifecycleCut",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-034") {
             assert!(
                 exact_store.contains(required),
                 "exact recovered-WAL store transaction omitted {required}"
             );
         }
-        for forbidden in [
-            "ledger_root",
-            "LifecycleLedgerStoreV1::open(",
-            "fn into_parts(",
-            "pub(crate) fn store(",
-            "pub(crate) fn ledger(",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-035") {
             assert!(
                 !exact_store.contains(forbidden),
                 "exact recovered-WAL store transaction exposed {forbidden}"
@@ -2831,12 +2476,7 @@
             .split_once("/// Opaque fail-stop coordinator-open error")
             .expect("locate end of recovered-WAL owner seal")
             .0;
-        for required in [
-            "verified: VerifiedHeightContext",
-            "registry_identity: ConcreteLifecycleWorkRegistryInstanceIdentity",
-            "V2BodyStoreInstanceIdentity",
-            "CertifiedServePayloadStoreInstanceIdentity",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-036") {
             assert!(
                 owner_seal.contains(required),
                 "recovered-WAL owner seal omitted {required}"
@@ -2849,12 +2489,7 @@
             .split_once("/// No-lifetime exact-open seal")
             .expect("locate the end of the store-authenticated recovered open")
             .0;
-        for required in [
-            "opened: OpenedRecoveredWalSignLifecycleCut<'registry>",
-            "verified: VerifiedHeightContext",
-            "V2BodyStoreInstanceIdentity",
-            "CertifiedServePayloadStoreInstanceIdentity",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-037") {
             assert!(
                 authenticated_open.contains(required),
                 "store-authenticated recovered open omitted {required}"
@@ -2868,11 +2503,7 @@
             .expect("locate the end of store-authenticated owner conversion")
             .0;
         assert!(owner_conversion.contains("fn into_production_owner_open(\n        self,"));
-        for forbidden in [
-            "verified: VerifiedHeightContext,",
-            "body_store_identity:",
-            "payload_store_identity:",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-038") {
             let signature = owner_conversion
                 .split_once("fn into_production_owner_open(")
                 .expect("locate owner conversion signature")
@@ -2897,26 +2528,13 @@
         );
 
         let wal_recovery = include_str!("../v2_lifecycle_wal_recovery.rs");
-        for required in [
-            "struct AuthenticatedRecoveredWalVoteProjection",
-            "_permit: RecoveredWalCandidateProjectionPermit",
-            "RecoveredValidatePayloadAuthority::Ledger(parent)",
-            "RecoveredValidatePayloadAuthority::Durable",
-            "successor.into_ledger_lifecycle_projection(verified, parent)",
-            "successor.into_durable_lifecycle_projection(verified, receipt, replay_evidence)",
-        ] {
+        for required in direct_lifecycle_source_contract_inventory("direct-lifecycle-039") {
             assert!(
                 wal_recovery.contains(required),
                 "recovered WAL lifecycle join omitted {required}"
             );
         }
-        for forbidden in [
-            "projection::admission_request(",
-            "bind_projected_candidate(",
-            "predecessor_effect()",
-            "predecessor_pending()",
-            "successor.pending()",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-040") {
             assert!(
                 !wal_recovery.contains(forbidden),
                 "recovered WAL lifecycle join exposed raw projection surface {forbidden}"
@@ -2931,15 +2549,21 @@
             .expect("locate end of recovered WAL projection implementation");
         let recovered_projection =
             &wal_recovery[recovered_projection_start..recovered_projection_end];
-        for forbidden in [
-            "pub(super) const fn parent(&self)",
-            "pub(super) const fn child(&self)",
-            "pub(in crate::sumeragi) const fn parent(&self)",
-            "pub(in crate::sumeragi) const fn child(&self)",
-        ] {
+        for forbidden in direct_lifecycle_source_contract_inventory("direct-lifecycle-041") {
             assert!(
                 !recovered_projection.contains(forbidden),
                 "recovered WAL projection exposes candidate oracle {forbidden}"
             );
         }
+    }
+
+    fn direct_lifecycle_source_contract_inventory(
+        section: &'static str,
+    ) -> impl Iterator<Item = &'static str> {
+        include_str!("../registry_assets/v2_adapter_direct_lifecycle_source_contracts.tsv")
+            .lines()
+            .filter_map(move |line| {
+                line.split_once('\t')
+                    .and_then(|(owner, value)| (owner == section).then_some(value))
+            })
     }

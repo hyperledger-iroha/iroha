@@ -463,7 +463,7 @@ _EFFECTIVE_LOCK_TRACE_SHARED_MACRO_SHA256 = {
         "fa803e8d9ee4d9919e5b32d5572c7abf048a2a32f3a10651326395d64376d722"
     ),
     "enter_view_projection_gate_body": (
-        "02098fc6a19056d6e8e463cb27478ad28c7e963fb481bcfcc9d955e3308288fa"
+        "eb798caf85e9275880186d7f992bf0b21c5915d114319d68876392e97ff83aef"
     ),
     "tag_projection_strictly_advances_body": (
         "3671834240e325ebfd10306320d682266254384a6e163059afbbc9b01ba1575c"
@@ -544,6 +544,7 @@ CROSS_TOOL_REFINEMENT_CONTRACTS = (
                     "crates/iroha_core/src/sumeragi/v2.rs",
                     "crates/iroha_core/src/sumeragi/v2_core/reducer.rs",
                     "crates/iroha_core/src/sumeragi/v2_core/refinement.rs",
+                    "crates/iroha_core/src/sumeragi/v2_core/refinement/transition_gate_tail.rs",
                 ),
                 verus_parameters="projection: ProductionTransitionProjection,",
                 verus_requires=(
@@ -606,11 +607,12 @@ CROSS_TOOL_REFINEMENT_CONTRACTS = (
                 production_call_sites=(
                     CrossToolProductionCallContract(
                         source=(
-                            "crates/iroha_core/src/sumeragi/v2_core/refinement.rs"
+                            "crates/iroha_core/src/sumeragi/v2_core/"
+                            "refinement/transition_gate_tail.rs"
                         ),
                         item="check",
                         item_token_sha256=(
-                            "1db08f6f4afa93500566e9b27cac9c0fe2dd1c234af375482b61a9dbdf67590f"
+                            "ea543ec5958603f0d1bd8bb682e241fa18d328881c6886aff4683818a8c39b52"
                         ),
                         projection="trace, enter_view",
                         required_expression="""
@@ -3170,7 +3172,16 @@ _CHECKED_PRODUCTION_TOKEN_SOURCE = (
     "crates/iroha_core/src/sumeragi/v2_core/refinement.rs"
 )
 _CHECKED_PRODUCTION_TOKEN_STRUCT_SHA256 = (
-    "75eb1e9bc469306b1e001c314f6e473fe29c3f4465d9081831beded57396a695"
+    "c79d22d356c0f53aceb7b771cb14660ea68ab6da856d46e186506bb5e570a9aa"
+)
+_CHECKED_PRODUCTION_TOKEN_CONSTRUCTOR_SHA256 = (
+    "157599b4d0b6db28be7ea76c1e59848b97814a424407dc174865f8ea5be3528b"
+)
+_CHECKED_PRODUCTION_TOKEN_WITNESS_BINDER_SHA256 = (
+    "f31a2bcc1a2a79939f6edc2f5d5362d29338984b4eb482ccc5dcc86881595483"
+)
+_CHECKED_PRODUCTION_TOKEN_WITNESS_BORROWER_SHA256 = (
+    "9113ffd3920c71ccfca509e8f5247b547c47e98cedb7339f80362bc7afc6f8b6"
 )
 _CHECKED_PRODUCTION_TOKEN_CONSUMER_SHA256 = (
     "ba2bba675ad645198011a24ae3c60a024cdad47caf2eb1e0acefc16467ef9994"
@@ -3182,26 +3193,26 @@ _CHECKED_PRODUCTION_IN_FLIGHT_PROJECTION_SHA256 = (
     "0d89c85775aded9990deeefe79f082098629e60e348775c4820ce8a2e6667ed2"
 )
 _CHECKED_PRODUCTION_IN_FLIGHT_CONSTRUCTOR_SHA256 = (
-    "5c65b9aba0d560e58b8c85596902e53eb65b3cdcce48e474f7deb53ab493bb92"
+    "96fe254882b529cb780963a465e6d930ea56258ab5862b74ec3f2c949daf7d18"
 )
 _CHECKED_PRODUCTION_IN_FLIGHT_MACRO_SHA256 = (
-    "774849f95ce4344cab37cd0a8b6c53170eaf98012d268c3904b0c254ed4bc725"
+    "9e060bcae1f30be96faecfb04e75b66bfd7671e06f18f83c5c099520b6d5df74"
 )
 _CHECKED_PRODUCTION_IN_FLIGHT_KERNEL_SHA256 = (
     "c68bd376597d39cc72ae3195df249c286badeb8b8275c7933b1b1c933f9bd1aa"
 )
 _CHECKED_PRODUCTION_EFFECTIVE_LOCK_GATE_SHA256 = {
     "check_production_enter_view_effective_lock_transition": (
-        "9820fc8dabfec2291a2449594f6245470ca28303a68789204a3c2ba699bcdbd7"
+        "01d34e10a6b65314b25d6f41b2e35985831618404ceb5f3e8fc1d65e4c5c2fdd"
     ),
     "check_production_body_ownership_effective_lock_transition": (
-        "7a42604e801cbc2525c3020628143810f1e6b64691718427cdfc370979fe8992"
+        "c140204abebe6509b7b9fd185923a3ad5dffad911d2dd1be763a55b6dacd0fa7"
     ),
     "check_production_body_capacity_retirement_effective_lock_transition": (
-        "790ac268e1e3201793f0d57cc443c5b4f6ff4d2da5dd897d2b51444f7ae9701c"
+        "bfc78743ec28a1591d6593242f24b6525ed61c0539f06a5c36ca6772973c38da"
     ),
     "check_production_body_service_effective_lock_transition": (
-        "694a844a95be5ad9236c211768c5b55393845596813cc740b2bd55331fb6827d"
+        "caa8f0973b35099ff923b243fa579944b5334bec61eeec6e48b85e51754aefd3"
     ),
 }
 _CHECKED_PRODUCTION_INGRESS_MATERIALIZATION_PROJECTION_SHA256 = (
@@ -3214,7 +3225,7 @@ _CHECKED_PRODUCTION_INGRESS_MATERIALIZATION_MACRO_SHA256 = (
     "16f4268fe5032a9f91c683b6d71b3c8403d71f2ac4d47e597f65043b72e48611"
 )
 _CHECKED_PRODUCTION_INGRESS_MATERIALIZATION_GATE_SHA256 = (
-    "f081f846a6ecba51118d404b0a628bf075098df6aa294183ea206cce244610d0"
+    "aaff756b0a731e4e90807fc7ed125502eebb2a8c48e1613afb1138b20c7f1f0a"
 )
 _CHECKED_PRODUCTION_INGRESS_MATERIALIZATION_VERUS_GATE_SHA256 = (
     "3a3c7b1e2c1c9ac68ab20fc8022666b7d8da7825775f7f3aa4e30477d109048f"
@@ -3232,7 +3243,7 @@ _CHECKED_PRODUCTION_EFFECT_TO_CANDIDATE_MACRO_SHA256 = (
     "e3fc5ceca76f5a878abf66de4607ff4f4b393aff18b5f53870a451674acfb8ab"
 )
 _CHECKED_PRODUCTION_EFFECT_TO_CANDIDATE_GATE_SHA256 = (
-    "900c145d1a16a580d36462d30335d118dde6ec5de661f575876bc3fef7a0d270"
+    "257d63bfc22f879efba083dbc4869e443e52bce841c5dff3d87208ac778c6429"
 )
 _CHECKED_PRODUCTION_EFFECT_TO_CANDIDATE_VERUS_GATE_SHA256 = (
     "07e41c8605ff29ceb732e64ff1238ba8e22722b09d7be416f425e18b956f0fa0"
@@ -3240,6 +3251,131 @@ _CHECKED_PRODUCTION_EFFECT_TO_CANDIDATE_VERUS_GATE_SHA256 = (
 _CHECKED_PRODUCTION_EFFECT_TO_CANDIDATE_AUXILIARY_THEOREM_SHA256 = (
     "464d4610fd3499807750f084905df57cc80d185046b6a7e8e8d71e5e89c7b35b"
 )
+
+
+def _checked_token_witness_seam_payload(source: str) -> dict[str, str]:
+    """Validate the private constructor and first-release witness seams."""
+
+    impl_context = (
+        ("impl", "<", "P", ">", "CheckedProductionTransition", "<", "P", ">"),
+    )
+    constructors = rust_items(source, "unwitnessed")
+    if len(constructors) != 1:
+        raise ValueError(
+            "cross-tool opaque token closure requires exactly one private "
+            "unwitnessed constructor"
+        )
+    constructor = constructors[0]
+    if (
+        constructor.brace_context != impl_context
+        or constructor.attributes
+        or constructor.ancestor_inner_attributes
+        or _rust_item_header_tokens(constructor)
+        != rust_code_tokens("const fn unwitnessed(projection: P) -> Self")
+        or rust_code_tokens(constructor.body)
+        != rust_code_tokens(
+            """
+            Self {
+                projection,
+                first_release_witness: None,
+            }
+            """
+        )
+    ):
+        raise ValueError(
+            "cross-tool checked token unwitnessed constructor must retain its "
+            "exact private witness-free shape"
+        )
+    constructor_sha256 = _rust_sealed_item_token_sha256(constructor)
+    if constructor_sha256 != _CHECKED_PRODUCTION_TOKEN_CONSTRUCTOR_SHA256:
+        raise ValueError(
+            "cross-tool checked-token unwitnessed constructor does not match "
+            "its exact reviewed token seal"
+        )
+
+    witness_binders = rust_items(source, "with_first_release_witness")
+    if len(witness_binders) != 1:
+        raise ValueError(
+            "cross-tool opaque token closure requires exactly one first-release "
+            "witness binder"
+        )
+    witness_binder = witness_binders[0]
+    if (
+        witness_binder.brace_context != impl_context
+        or witness_binder.ancestor_inner_attributes
+        or tuple(
+            rust_code_tokens(attribute) for attribute in witness_binder.attributes
+        )
+        != (("#", "[", "must_use", "]"),)
+        or _rust_item_header_tokens(witness_binder)
+        != rust_code_tokens(
+            """
+            pub(super) fn with_first_release_witness(
+                mut self,
+                witness: ProductionInFlightFirstReleaseTransitionWitnessV1,
+            ) -> Self
+            """
+        )
+        or rust_code_tokens(witness_binder.body)
+        != rust_code_tokens(
+            """
+            self.first_release_witness = Some(witness);
+            self
+            """
+        )
+    ):
+        raise ValueError(
+            "cross-tool checked token first-release witness binder must retain "
+            "its exact crate-internal shape"
+        )
+    witness_binder_sha256 = _rust_sealed_item_token_sha256(witness_binder)
+    if witness_binder_sha256 != _CHECKED_PRODUCTION_TOKEN_WITNESS_BINDER_SHA256:
+        raise ValueError(
+            "cross-tool checked-token witness binder does not match its exact "
+            "reviewed token seal"
+        )
+
+    witness_borrowers = rust_items(source, "first_release_witness")
+    if len(witness_borrowers) != 1:
+        raise ValueError(
+            "cross-tool opaque token closure requires exactly one first-release "
+            "witness accessor"
+        )
+    witness_borrower = witness_borrowers[0]
+    if (
+        witness_borrower.brace_context != impl_context
+        or witness_borrower.ancestor_inner_attributes
+        or _rust_item_header_tokens(witness_borrower)
+        != rust_code_tokens(
+            """
+            pub(crate) const fn first_release_witness(
+                &self,
+            ) -> Option<&ProductionInFlightFirstReleaseTransitionWitnessV1>
+            """
+        )
+        or rust_code_tokens(witness_borrower.body)
+        != rust_code_tokens("self.first_release_witness.as_ref()")
+    ):
+        raise ValueError(
+            "cross-tool checked token first-release witness accessor must retain "
+            "its exact crate-private immutable shape"
+        )
+    witness_borrower_sha256 = _rust_sealed_item_token_sha256(witness_borrower)
+    if (
+        witness_borrower_sha256
+        != _CHECKED_PRODUCTION_TOKEN_WITNESS_BORROWER_SHA256
+    ):
+        raise ValueError(
+            "cross-tool checked-token witness accessor does not match its exact "
+            "reviewed token seal"
+        )
+    return {
+        "constructor_item_token_sha256": constructor_sha256,
+        "witness_binder_item_token_sha256": witness_binder_sha256,
+        "witness_borrower_item_token_sha256": witness_borrower_sha256,
+    }
+
+
 _CHECKED_PRODUCTION_COMPLETION_PRODUCT_RANK_SHA256 = (
     "5cec83a64f58fe1751a5f60a7b3a0ad5d80512adb16a00132fd8242457f77d8f"
 )
@@ -3284,7 +3420,8 @@ _EFFECTIVE_LOCK_CHECKED_GATE_BY_CLAIM = {
 _EFFECTIVE_LOCK_CHECKED_CALL_SHAPES = {
     "ProductionEnterViewUsesPostInstallEffectiveLock": (
         (
-            "crates/iroha_core/src/sumeragi/v2_core/refinement.rs",
+            "crates/iroha_core/src/sumeragi/v2_core/"
+            "refinement/transition_gate_tail.rs",
             "check",
             1,
             0,

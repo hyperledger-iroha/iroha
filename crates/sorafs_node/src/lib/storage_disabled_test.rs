@@ -1,24 +1,3 @@
 // Disabled-backend coverage for the public node storage handle.
 
-#[test]
-fn node_handle_storage_methods_error_when_disabled() {
-    let cfg = StorageConfig::builder().enabled(false).build();
-    let handle = NodeHandle::new(cfg);
-
-    let payload = b"disabled storage payload";
-    let plan = CarBuildPlan::single_file(payload).expect("plan");
-    let manifest = manifest_builder_for_plan(payload, &plan)
-        .pin_policy(PinPolicy::default())
-        .build()
-        .expect("manifest");
-
-    let mut reader = &payload[..];
-    let err = handle
-        .ingest_manifest(&manifest, &plan, &mut reader)
-        .expect_err("storage disabled");
-    assert!(matches!(err, NodeStorageError::Disabled));
-    assert!(matches!(
-        handle.with_admitted_payload_read_lease(&[0xA5; 32], |_| ()),
-        Err(AdmittedPayloadReadLeaseErrorV1::Disabled)
-    ));
-}
+sorafs_node_lib_logical_case!(#[test] sync sorafs_node_storage_disabled_case_0001, "lib/storage_disabled_test.rs", "node_handle_storage_methods_error_when_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "647a635bc3f556d3c7c3333a4becabeab573297a474f3c22755b00aa3fb58d54", "6d3dd114ddd198f5ac9aa2973f54ef19b0969ba887fb4681b1da9ad4892372f8", "d5d18a46dba1fabe6243cf36af81d680e6a09ef577612766527b4f017013473b", 2 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let payload = b"disabled storage payload"; let plan = CarBuildPlan::single_file(payload).expect("plan"); let manifest = manifest_builder_for_plan(payload, &plan) .pin_policy(PinPolicy::default()) .build() .expect("manifest"); let mut reader = &payload[..]; let err = handle .ingest_manifest(&manifest, &plan, &mut reader) .expect_err("storage disabled"); assert!(matches!(err, NodeStorageError::Disabled)); assert!(matches!( handle.with_admitted_payload_read_lease(&[0xA5; 32], |_| ()), Err(AdmittedPayloadReadLeaseErrorV1::Disabled) )); });

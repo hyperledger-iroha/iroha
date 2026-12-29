@@ -793,10 +793,13 @@
         }
     }
 
-    fn assert_soracloud_invalid_field(error: SoracloudManifestError, expected_field: &'static str) {
+    fn assert_soracloud_invalid_field(
+        error: &SoracloudManifestError,
+        expected_field: &'static str,
+    ) {
         match error {
             SoracloudManifestError::InvalidField { field, .. } => {
-                assert_eq!(field, expected_field);
+                assert_eq!(*field, expected_field);
             }
             other => panic!("expected invalid `{expected_field}` field, got {other:?}"),
         }
@@ -1250,7 +1253,7 @@
         let archive_bytes =
             iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_archive_bytes_v1(&archive_body)
                 .expect("fixture external-review archive bytes");
-        iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_external_review_package_and_digest_v1(
+        let build = iroha_crypto::fhe_bfv::build_bfv_full_bootstrap_release_audit_package_v1(
             &params,
             &material,
             &artifacts,
@@ -1259,7 +1262,8 @@
             SAMPLE_FULL_BOOTSTRAP_RELEASE_AUDIT_REVIEWER_ID,
             reviewer_keypair.private_key(),
         )
-        .expect("fixture external-review release audit package and digest")
+        .expect("fixture external-review release audit package and digests");
+        (build.package, build.digests.package_digest)
     }
 
     fn sample_structural_full_bootstrap_release_audit_package_and_digest_with_marker_statements(

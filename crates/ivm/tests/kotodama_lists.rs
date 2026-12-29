@@ -13,6 +13,12 @@ fn run(source: &str) -> IVM {
     run_with_gas(source).0
 }
 
+fn exact_fixture(source: &'static str) -> &'static str {
+    source
+        .strip_suffix('\n')
+        .expect("checked-in Kotodama fixture must end with one transport newline")
+}
+
 fn run_with_gas(source: &str) -> (IVM, u64) {
     let program = KotodamaCompiler::new()
         .compile_source(source)
@@ -174,39 +180,17 @@ fn run_multiword_mutation_failure_case(
 
 #[test]
 fn safe_mutations_execute_with_transactional_failures() {
-    let vm = run(r#"
-        seiyaku ListMutations {
-            view fn main() -> int {
-                var List<int, 3> values = [1, 2];
-                if values.try_set(index: 8, value: 99) { return -1; }
-                if !values.try_push(3) { return -2; }
-                if values.try_push(4) { return -3; }
-                let popped = values.pop().unwrap_or(0);
-                let first = values.get(0).unwrap_or(0);
-                if !values.contains(2) { return -4; }
-                popped * 100 + first * 10 + values.len()
-            }
-        }
-        "#);
+    let vm = run(exact_fixture(include_str!(
+        "fixtures/kotodama_lists/safe_mutations_execute_with_transactional_failures.ko"
+    )));
     assert_eq!(common::decode_i64_register(&vm, 10), 312);
 }
 
 #[test]
 fn comprehension_and_take_execute_as_bounded_copies() {
-    let vm = run(r#"
-        seiyaku ListComprehension {
-            fn build() -> List<int, 4> {
-                let List<int, 4> source = [1, 2, 3];
-                [value * 2 for value in source if value > 1]
-            }
-
-            view fn main() -> int {
-                let doubled = build();
-                let List<int, 2> head = doubled.take(2);
-                head.get(1).unwrap_or(0)
-            }
-        }
-        "#);
+    let vm = run(exact_fixture(include_str!(
+        "fixtures/kotodama_lists/comprehension_and_take_execute_as_bounded_copies.ko"
+    )));
     assert_eq!(common::decode_i64_register(&vm, 10), 6);
 }
 
@@ -249,27 +233,14 @@ fn list_gas_grows_with_the_active_element_count_at_fixed_capacity() {
 #[test]
 fn get_gas_is_deterministic_and_does_not_scan_preceding_elements() {
     let program = KotodamaCompiler::new()
-        .compile_source(
-            r#"
-            seiyaku ListGetGas {
-                view fn main(int index) -> int {
-                    let List<int, 8> values = [10, 20, 30, 40];
-                    return values.get(index).unwrap_or(99);
-                }
-            }
-            "#,
-        )
+        .compile_source(exact_fixture(include_str!(
+            "fixtures/kotodama_lists/get_gas_program.ko"
+        )))
         .expect("compile parameterized List get contract");
     let control = KotodamaCompiler::new()
-        .compile_source(
-            r#"
-            seiyaku ListGetGasControl {
-                view fn main(int index) -> int {
-                    return 0;
-                }
-            }
-            "#,
-        )
+        .compile_source(exact_fixture(include_str!(
+            "fixtures/kotodama_lists/get_gas_control.ko"
+        )))
         .expect("compile matched argument-decoding control");
 
     let mut samples = Vec::new();
@@ -672,28 +643,17 @@ fn comprehension_gas_delta_is_exactly_linear_in_active_source_elements() {
 
 #[test]
 fn enumerate_materializes_bounded_structured_elements() {
-    let vm = run(r#"
-        seiyaku ListEnumerate {
-            view fn main() -> int {
-                let List<int, 4> values = [7, 8];
-                let indexed = values.enumerate();
-                let pair = indexed.get(1).unwrap_or((0, 0));
-                pair.0 * 10 + pair.1
-            }
-        }
-        "#);
+    let vm = run(exact_fixture(include_str!(
+        "fixtures/kotodama_lists/enumerate_materializes_bounded_structured_elements.ko"
+    )));
     assert_eq!(common::decode_i64_register(&vm, 10), 18);
 }
 
 #[test]
 fn list_of_options_uses_one_word_per_element() {
-    let vm = run(r#"
-        seiyaku ListOfOptions {
-            view fn main() -> List<Option<int>, 4> {
-                [Option::some(7), Option::none]
-            }
-        }
-        "#);
+    let vm = run(exact_fixture(include_str!(
+        "fixtures/kotodama_lists/list_of_options_uses_one_word_per_element.ko"
+    )));
     let list = vm.register(10);
     assert_eq!(vm.load_u64(list), Ok(2), "returned List length header");
     assert_eq!(
@@ -722,69 +682,9 @@ fn list_of_options_uses_one_word_per_element() {
 
 #[test]
 fn contains_compares_nested_lists_sums_and_structs_by_value() {
-    let vm = run(r#"
-        seiyaku RecursiveContains {
-            struct Envelope {
-                Option<List<int, 3>> labels,
-                List<Option<int>, 3> markers,
-                Result<(int, bool), int> outcome,
-            }
-
-            fn ok(int last, bool ready) -> Envelope {
-                Envelope {
-                    labels: Option::some([1, last]),
-                    markers: [Option::none, Option::some(last)],
-                    outcome: Result::ok((9, ready)),
-                }
-            }
-
-            fn err(int code) -> Envelope {
-                Envelope {
-                    labels: Option::none,
-                    markers: [Option::none, Option::some(7)],
-                    outcome: Result::err(code),
-                }
-            }
-
-            view fn main() -> int {
-                let List<Envelope, 2> values = [ok(7, true), err(5)];
-
-                // Every needle below is freshly allocated. Equality must use
-                // the declared aggregate schema rather than handle identity.
-                if !values.contains(ok(7, true)) { return -1; }
-                if !values.contains(err(5)) { return -2; }
-
-                // Same shape with a different nested Option payload.
-                if values.contains(ok(8, true)) { return -3; }
-
-                // Equal capacity does not make different active lengths equal.
-                let short = Envelope {
-                    labels: Option::some([7]),
-                    markers: [Option::none, Option::some(7)],
-                    outcome: Result::ok((9, true)),
-                };
-                if values.contains(short) { return -4; }
-
-                // Sum tags and only their active payloads participate.
-                let different_option_branch = Envelope {
-                    labels: Option::some([1, 7]),
-                    markers: [Option::some(0), Option::some(7)],
-                    outcome: Result::ok((9, true)),
-                };
-                if values.contains(different_option_branch) { return -5; }
-                let different_outer_option_branch = Envelope {
-                    labels: Option::none,
-                    markers: [Option::none, Option::some(7)],
-                    outcome: Result::ok((9, true)),
-                };
-                if values.contains(different_outer_option_branch) { return -6; }
-                if values.contains(ok(7, false)) { return -7; }
-                if values.contains(err(6)) { return -8; }
-
-                1
-            }
-        }
-        "#);
+    let vm = run(exact_fixture(include_str!(
+        "fixtures/kotodama_lists/contains_compares_nested_lists_sums_and_structs_by_value.ko"
+    )));
     assert_eq!(common::decode_i64_register(&vm, 10), 1);
 }
 

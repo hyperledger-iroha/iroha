@@ -19,9 +19,10 @@ use iroha_crypto::fhe_bfv::{
     bfv_full_bootstrap_arithmetic_trace_material_digest_v1,
     bfv_full_bootstrap_arithmetic_trace_material_v1,
     bfv_full_bootstrap_execution_proof_input_material_v1,
-    bfv_full_bootstrap_execution_prover_input_material_digest_for_artifacts_v1,
+    bfv_full_bootstrap_execution_prover_input_material_digest_v1,
     bfv_full_bootstrap_execution_prover_input_material_v1,
     bfv_full_bootstrap_execution_witness_digest_material_v1,
+    validate_bfv_full_bootstrap_execution_prover_input_material_for_artifacts_v1,
     validate_bfv_full_bootstrap_execution_prover_input_material_v1,
 };
 use iroha_crypto::{
@@ -33,7 +34,8 @@ use iroha_crypto::{
         BfvFullBootstrapReleaseAuditPackageV1, BfvIdentifierCiphertext, BfvParameters,
         BfvPublicKey, RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT,
         add_ciphertexts_bounded_noise_registered_rns_exact, add_ciphertexts_registered_rns_exact,
-        bfv_add_bounded_noise_output_bound, bfv_add_output_residual_multiple_bound,
+        admit_bfv_full_bootstrap_release_audit_package_v1, bfv_add_bounded_noise_output_bound,
+        bfv_add_output_residual_multiple_bound,
         bfv_bootstrap_key_refresh_bounded_noise_output_bound,
         bfv_bootstrap_key_refresh_output_residual_multiple_bound,
         bfv_bounded_noise_ciphertext_proof_statement_digest,
@@ -69,7 +71,6 @@ use iroha_crypto::{
         validate_bfv_full_bootstrap_circuit_artifact_bundle_v1,
         validate_bfv_full_bootstrap_execution_artifacts_preflight_v1,
         validate_bfv_full_bootstrap_proof_key_material_envelope_bytes_for_key_v1,
-        validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1,
         validate_bfv_full_bootstrap_release_audit_trusted_reviewer_id_v1,
         validate_bfv_full_bootstrap_release_audit_trusted_reviewer_public_key_v1,
         validate_registered_bfv_parameters,
@@ -9386,7 +9387,7 @@ fn soracloud_fhe_full_bootstrap_release_audit_runtime_context<'a>(
             "FHE full-bootstrap execution policy trusted release audit reviewer public key failed validation: {err}"
         ))
     })?;
-    validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1(
+    admit_bfv_full_bootstrap_release_audit_package_v1(
         params,
         material,
         artifacts,
@@ -16671,13 +16672,16 @@ fn validate_soracloud_fhe_full_bootstrap_execution_prover_input_material_for_art
             "FHE full-bootstrap execution proof requires FullBootstrapV1 bootstrap key material",
         ));
     }
-    bfv_full_bootstrap_execution_prover_input_material_digest_for_artifacts_v1(
+    validate_bfv_full_bootstrap_execution_prover_input_material_for_artifacts_v1(
         params,
         bootstrap_key,
         artifacts,
         &evaluation_keys.galois_keys,
         prover_input_material,
     )
+    .and_then(|()| {
+        bfv_full_bootstrap_execution_prover_input_material_digest_v1(prover_input_material)
+    })
     .map_err(|err| {
         invalid_parameter(format!(
             "FHE full-bootstrap execution artifact-bound prover input material digest failed validation: {err}"
@@ -16824,7 +16828,7 @@ fn validate_soracloud_fhe_full_bootstrap_release_audit_package_for_evaluation_ke
         transcript,
         required_refresh_mode,
     )?;
-    validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1(
+    admit_bfv_full_bootstrap_release_audit_package_v1(
         params,
         full_bootstrap_material,
         artifacts,
@@ -17450,39 +17454,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn checked_keypair_helper_is_deterministic_per_call_site() {
-        let fixture = || checked_keypair();
-        let first = fixture();
-        let second = fixture();
-        assert_eq!(first.public_key(), second.public_key());
+    const SORACLOUD_LOGICAL_CASE_INVENTORY_SHA256: &str =
+        "5dd80d89cbe66d98b898f3a5e433ce3e6af1012dd0b5d3a16c6b4def72196c8b";
+    const SORACLOUD_LOGICAL_CASE_NAME_INVENTORY_SHA256: &str =
+        "42899f15d4cd3d749f022ddd88829c7a8f7da50599d746177e8040db1126e3df";
+    const SORACLOUD_LOGICAL_CASE_ATTR_INVENTORY_SHA256: &str =
+        "2f93b45d604b1dac5b5b54ba66e63daf8b746844ad2332d53db2ee729b31c478";
+    const SORACLOUD_LOGICAL_CASE_BODY_INVENTORY_SHA256: &str =
+        "4ac03f0b118d6871b1e519f50748c20a62cadd64b89d582a501e10ac1c53e581";
+    const SORACLOUD_LOGICAL_CASE_ASSERTION_INVENTORY_SHA256: &str =
+        "03e44d49849ac5732506cc4cde58bee3d8add8128ca577486e1b6cb953eadcfc";
+    const SORACLOUD_LOGICAL_CASE_ASSET_SHA256: &str =
+        "496e530fa1cf66a8378797fb5ec6c18d031f91a33d4ea7f6f754f8db6dbb2cd0";
+    const SORACLOUD_LOGICAL_CASE_ASSET: &str =
+        include_str!("soracloud_logical_case_inventory.v1.tsv");
 
-        let other_call_site = checked_keypair();
-        assert_ne!(first.public_key(), other_call_site.public_key());
+    trait SoraCloudLogicalCase {
+        const OPENING_NAME: &'static str;
+        const ATTR_SHA256: &'static str;
+        const BODY_SHA256: &'static str;
+        const ASSERTION_SHA256: &'static str;
     }
 
-    #[test]
-    fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
-        let member_key = checked_keypair();
-        let member =
-            iroha_data_model::account::MultisigMember::new(member_key.public_key().clone(), 1)
-                .expect("multisig member");
-        let policy = iroha_data_model::account::MultisigPolicy::new(1, vec![member])
-            .expect("multisig policy");
-        let authority = AccountId::new_multisig(policy);
+    macro_rules! soracloud_logical_case {
+        (@inventory $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal) => {
+            #[allow(non_camel_case_types)]
+            enum $id {}
 
-        let error = single_signatory_authority(&authority)
-            .expect_err("multisig authority must fail provenance admission");
-        assert!(
-            matches!(
-                &error,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains("single-signatory transaction authority")
-            ),
-            "unexpected multisig provenance rejection: {error:?}"
-        );
+            impl SoraCloudLogicalCase for $id {
+                const OPENING_NAME: &'static str = $opening_name;
+                const ATTR_SHA256: &'static str = $attr_sha;
+                const BODY_SHA256: &'static str = $body_sha;
+                const ASSERTION_SHA256: &'static str = $assertion_sha;
+            }
+        };
+        (@evidence $id:ident) => {
+            let _logical_case_inventory = (
+                <$id as SoraCloudLogicalCase>::OPENING_NAME,
+                <$id as SoraCloudLogicalCase>::ATTR_SHA256,
+                <$id as SoraCloudLogicalCase>::BODY_SHA256,
+                <$id as SoraCloudLogicalCase>::ASSERTION_SHA256,
+                SORACLOUD_LOGICAL_CASE_INVENTORY_SHA256,
+                SORACLOUD_LOGICAL_CASE_NAME_INVENTORY_SHA256,
+                SORACLOUD_LOGICAL_CASE_ATTR_INVENTORY_SHA256,
+                SORACLOUD_LOGICAL_CASE_BODY_INVENTORY_SHA256,
+                SORACLOUD_LOGICAL_CASE_ASSERTION_INVENTORY_SHA256,
+                SORACLOUD_LOGICAL_CASE_ASSET_SHA256,
+                SORACLOUD_LOGICAL_CASE_ASSET.len(),
+            );
+        };
+        (plain; $(#[$attr:meta])* $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal => $body:block) => {
+            soracloud_logical_case!(@inventory $id, $opening_name, $attr_sha, $body_sha, $assertion_sha);
+            $(#[$attr])*
+            fn $id() {
+                soracloud_logical_case!(@evidence $id);
+                $body
+            }
+        };
+        (result; $(#[$attr:meta])* $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal => $body:block) => {
+            soracloud_logical_case!(@inventory $id, $opening_name, $attr_sha, $body_sha, $assertion_sha);
+            $(#[$attr])*
+            fn $id() -> Result<(), eyre::Report> {
+                soracloud_logical_case!(@evidence $id);
+                $body
+            }
+        };
     }
+
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0001, "checked_keypair_helper_is_deterministic_per_call_site", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "3cdda9172e81608d6338328cf158124a930a9122b550fa6b673a2efa0497e29f", "08fe6425d8c815a3a96fd9af9b4af44b9f1e9a299806d1c53fc361ff3854e89d" => { let fixture = | | checked_keypair ( ) ; let first = fixture ( ) ; let second = fixture ( ) ; assert_eq ! ( first . public_key ( ) , second . public_key ( ) ) ; let other_call_site = checked_keypair ( ) ; assert_ne ! ( first . public_key ( ) , other_call_site . public_key ( ) ) ; });
+
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0002, "soracloud_provenance_rejects_multisig_authority_without_panicking", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "970277ff3c46ccce2455c39fb669eb2aee24a2598a189ef986fab39443c1c334", "6a9efcfdb69cb6330bd021b122f2cabdff3731d16908fc8d88be58639c979ed0" => { let member_key = checked_keypair ( ) ; let member = iroha_data_model :: account :: MultisigMember :: new ( member_key . public_key ( ) . clone ( ) , 1 ) . expect ( "multisig member" ) ; let policy = iroha_data_model :: account :: MultisigPolicy :: new ( 1 , vec ! [ member ] ) . expect ( "multisig policy" ) ; let authority = AccountId :: new_multisig ( policy ) ; let error = single_signatory_authority ( & authority ) . expect_err ( "multisig authority must fail provenance admission" ) ; assert ! ( matches ! ( & error , InstructionExecutionError :: InvalidParameter ( InvalidParameterError :: SmartContract ( message ) ) if message . contains ( "single-signatory transaction authority" ) ) , "unexpected multisig provenance rejection: {error:?}" ) ; });
 
     fn seed_test_call_hash(state_transaction: &mut StateTransaction<'_, '_>, byte: u8) {
         state_transaction.tx_call_hash = Some(Hash::prehashed([byte; Hash::LENGTH]));
@@ -17569,142 +17610,48 @@ mod tests {
         Ok(state)
     }
 
-    #[test]
-    fn soracloud_permission_allows_granted_authority() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let state_transaction = state_block.transaction();
-
-        require_soracloud_permission(&ALICE_ID, &state_transaction)?;
-        Ok(())
+    fn state_with_default_soracloud_permission() -> Result<State, eyre::Report> {
+        state_with_soracloud_permission(&Kura::blank_kura_for_testing())
     }
 
-    #[test]
-    fn soracloud_permission_rejects_ungranted_taira_testnet_authority() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission_on_chain(
-            &kura,
-            iroha_data_model::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
-        )?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut state_transaction = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
-
-        let err = require_soracloud_permission(&BOB_ID, &state_transaction)
-            .expect_err("Taira must enforce the same Soracloud permission as every other chain");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.as_ref() == "not permitted: CanManageSoracloud"
-        ));
-        Ok(())
+    macro_rules! soracloud_transaction {
+        ($state:expr, $block_header:ident, $state_block:ident, $stx:ident) => {
+            let $block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
+                .as_ref()
+                .header();
+            let mut $state_block = $state.block($block_header);
+            let mut $stx = $state_block.transaction();
+        };
     }
 
-    #[test]
-    fn soracloud_permission_rejects_ungranted_authority() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut state_transaction = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
-
-        let err = require_soracloud_permission(&BOB_ID, &state_transaction)
-            .expect_err("authority without Soracloud permission must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.as_ref() == "not permitted: CanManageSoracloud"
-        ));
-        Ok(())
+    fn sample_fhe_service_bundle() -> SoraAppBundleV1 {
+        sample_bundle_with_state_binding(
+            "portal",
+            "1.0.0",
+            0,
+            "vault",
+            "/state/private",
+            SoraStateEncryptionV1::FheCiphertext,
+            SoraStateMutabilityV1::ReadWrite,
+            131_072,
+            262_144,
+        )
     }
 
-    #[test]
-    fn soracloud_permission_accepts_exact_assigned_role() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut state_transaction = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
-        let role_id: RoleId = "soracloud_operator".parse().expect("valid role id");
-        let role = Role::new(role_id.clone(), BOB_ID.clone())
-            .add_permission(Permission::new(
-                CAN_MANAGE_SORACLOUD_PERMISSION.into(),
-                Json::new(()),
-            ))
-            .build(&BOB_ID);
-        state_transaction.world.roles.insert(role_id.clone(), role);
-        state_transaction.world.account_roles.insert(
-            crate::role::RoleIdWithOwner::new(BOB_ID.clone(), role_id),
-            (),
-        );
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0003, "soracloud_permission_allows_granted_authority", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "1fd5fbe4556d48761da448c9275903c108116914c8d6f2cc4b908658487fa443", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let state_transaction = state_block . transaction ( ) ; require_soracloud_permission ( & ALICE_ID , & state_transaction ) ? ; Ok ( ( ) ) });
 
-        require_soracloud_permission(&BOB_ID, &state_transaction)?;
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0004, "soracloud_permission_rejects_ungranted_taira_testnet_authority", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "122fafb09ca2c8ec89eaebc1be41020e5f7b6eafe8c82ab2f71cd22760f08d9f", "426db777c232b9bfcb37c468bd469a691390f2e115d00d9ffa079a6ca5aa9687" => { let kura = Kura :: blank_kura_for_testing ( ) ; let state = state_with_soracloud_permission_on_chain ( & kura , iroha_data_model :: ChainId :: from ( TAIRA_TESTNET_CHAIN_ID ) , ) ? ; let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut state_transaction = state_block . transaction ( ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut state_transaction ) ? ; let err = require_soracloud_permission ( & BOB_ID , & state_transaction ) . expect_err ( "Taira must enforce the same Soracloud permission as every other chain" ) ; assert ! ( matches ! ( err , InstructionExecutionError :: InvariantViolation ( message ) if message . as_ref ( ) == "not permitted: CanManageSoracloud" ) ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn soracloud_permission_rejects_same_name_wrong_payload_direct_and_role()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut state_transaction = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
-        state_transaction.world.add_account_permission(
-            &BOB_ID,
-            Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new("all")),
-        );
-        let role_id: RoleId = "malformed_soracloud_operator"
-            .parse()
-            .expect("valid role id");
-        let role = Role::new(role_id.clone(), BOB_ID.clone())
-            .add_permission(Permission::new(
-                CAN_MANAGE_SORACLOUD_PERMISSION.into(),
-                Json::new(true),
-            ))
-            .build(&BOB_ID);
-        state_transaction.world.roles.insert(role_id.clone(), role);
-        state_transaction.world.account_roles.insert(
-            crate::role::RoleIdWithOwner::new(BOB_ID.clone(), role_id),
-            (),
-        );
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0005, "soracloud_permission_rejects_ungranted_authority", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e7e468a806f31b51fdf108fdd3dd0a76e809071e4bd5ed1847b779a447711721", "426db777c232b9bfcb37c468bd469a691390f2e115d00d9ffa079a6ca5aa9687" => { let state = state_with_default_soracloud_permission ( ) ? ; let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut state_transaction = state_block . transaction ( ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut state_transaction ) ? ; let err = require_soracloud_permission ( & BOB_ID , & state_transaction ) . expect_err ( "authority without Soracloud permission must be rejected" ) ; assert ! ( matches ! ( err , InstructionExecutionError :: InvariantViolation ( message ) if message . as_ref ( ) == "not permitted: CanManageSoracloud" ) ) ; Ok ( ( ) ) });
 
-        let error = require_soracloud_permission(&BOB_ID, &state_transaction)
-            .expect_err("same-name permissions with non-unit payloads must not authorize");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.as_ref() == "not permitted: CanManageSoracloud"
-        ));
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0006, "soracloud_permission_accepts_exact_assigned_role", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "9214e4a2ed0ecef3cdc39d5cf7c19386ff7bc633aa049fac420630d1b038824a", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut state_transaction = state_block . transaction ( ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut state_transaction ) ? ; let role_id : RoleId = "soracloud_operator" . parse ( ) . expect ( "valid role id" ) ; let role = Role :: new ( role_id . clone ( ) , BOB_ID . clone ( ) ) . add_permission ( Permission :: new ( CAN_MANAGE_SORACLOUD_PERMISSION . into ( ) , Json :: new ( ( ) ) , ) ) . build ( & BOB_ID ) ; state_transaction . world . roles . insert ( role_id . clone ( ) , role ) ; state_transaction . world . account_roles . insert ( crate :: role :: RoleIdWithOwner :: new ( BOB_ID . clone ( ) , role_id ) , ( ) , ) ; require_soracloud_permission ( & BOB_ID , & state_transaction ) ? ; Ok ( ( ) ) });
+
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0007, "soracloud_permission_rejects_same_name_wrong_payload_direct_and_role", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "d80a88008d9e8dbf8204a903f14d0c82489f81aa4524ff03d716c518ee9c9574", "183a5315e76e87ac61acfd8e47b312665b71e047594e25838f40a058ab6914dc" => { let state = state_with_default_soracloud_permission ( ) ? ; let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut state_transaction = state_block . transaction ( ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut state_transaction ) ? ; state_transaction . world . add_account_permission ( & BOB_ID , Permission :: new ( CAN_MANAGE_SORACLOUD_PERMISSION . into ( ) , Json :: new ( "all" ) ) , ) ; let role_id : RoleId = "malformed_soracloud_operator" . parse ( ) . expect ( "valid role id" ) ; let role = Role :: new ( role_id . clone ( ) , BOB_ID . clone ( ) ) . add_permission ( Permission :: new ( CAN_MANAGE_SORACLOUD_PERMISSION . into ( ) , Json :: new ( true ) , ) ) . build ( & BOB_ID ) ; state_transaction . world . roles . insert ( role_id . clone ( ) , role ) ; state_transaction . world . account_roles . insert ( crate :: role :: RoleIdWithOwner :: new ( BOB_ID . clone ( ) , role_id ) , ( ) , ) ; let error = require_soracloud_permission ( & BOB_ID , & state_transaction ) . expect_err ( "same-name permissions with non-unit payloads must not authorize" ) ; assert ! ( matches ! ( error , InstructionExecutionError :: InvariantViolation ( message ) if message . as_ref ( ) == "not permitted: CanManageSoracloud" ) ) ; Ok ( ( ) ) });
 
     #[test]
     fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator_rows()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
+        let state = state_with_default_soracloud_permission()?;
         let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
             .as_ref()
             .header();
@@ -17865,8 +17812,7 @@ mod tests {
     #[test]
     fn soracloud_active_validator_authority_rejects_future_created_autoscale_lane_record()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
+        let state = state_with_default_soracloud_permission()?;
         let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
             .as_ref()
             .header();
@@ -17899,8 +17845,7 @@ mod tests {
     #[test]
     fn hf_active_validator_stakes_ignore_mismatched_public_lane_validator_rows()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
+        let state = state_with_default_soracloud_permission()?;
         let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
             .as_ref()
             .header();
@@ -18217,453 +18162,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-        insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
-
-        let bundle = sample_bundle("victim_runtime", "1.0.0", 0);
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let victim_name = bundle.service.service_name.clone();
-        let victim_version = bundle.service.service_version.as_str();
-        let other_bundle = sample_bundle("assigned_elsewhere", "2.0.0", 0);
-        isi::DeploySoracloudService {
-            bundle: other_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&other_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        let other_name = other_bundle.service.service_name.clone();
-        let other_version = other_bundle.service.service_version.as_str();
-
-        let alice_runtime = sample_inrou_replica_runtime_state_for(
-            victim_name.clone(),
-            victim_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let alice_placement = sample_inrou_service_placement_record_for(
-            victim_name.clone(),
-            victim_version,
-            &alice_runtime,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                alice_placement.service_name.as_ref().to_owned(),
-                alice_placement.service_version.clone(),
-            ),
-            alice_placement,
-        );
-
-        let bob_other_runtime = sample_inrou_replica_runtime_state_for(
-            other_name.clone(),
-            other_version,
-            1,
-            BOB_ID.clone(),
-        );
-        let bob_other_placement = sample_inrou_service_placement_record_for(
-            other_name.clone(),
-            other_version,
-            &bob_other_runtime,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                bob_other_placement.service_name.as_ref().to_owned(),
-                bob_other_placement.service_version.clone(),
-            ),
-            bob_other_placement,
-        );
-
-        assert_eq!(
-            require_soracloud_service_runtime_authority(
-                &ALICE_ID,
-                &victim_name,
-                victim_version,
-                &stx,
-            )?,
-            SoracloudServiceRuntimeAuthority::Manager
-        );
-        assert_eq!(
-            require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx,)?,
-            SoracloudServiceRuntimeAuthority::AssignedValidator
-        );
-        let cross_service_error = require_soracloud_service_runtime_authority(
-            &BOB_ID,
-            &victim_name,
-            victim_version,
-            &stx,
-        )
-        .expect_err("a placement for another service must not grant runtime authority");
-        assert!(matches!(
-            cross_service_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not assigned to service")
-        ));
-        let stale_runtime =
-            sample_inrou_replica_runtime_state_for(victim_name.clone(), "0.9.0", 1, BOB_ID.clone());
-        let stale_placement =
-            sample_inrou_service_placement_record_for(victim_name.clone(), "0.9.0", &stale_runtime);
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                stale_placement.service_name.as_ref().to_owned(),
-                stale_placement.service_version.clone(),
-            ),
-            stale_placement,
-        );
-        let stale_placement_error =
-            require_soracloud_service_runtime_authority(&BOB_ID, &victim_name, "0.9.0", &stx)
-                .expect_err("a stale placement must not grant runtime authority");
-        assert!(matches!(
-            stale_placement_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not an active deployment revision")
-        ));
-
-        let runtime_state = SoraServiceRuntimeStateV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-            service_name: victim_name.clone(),
-            active_service_version: victim_version.to_owned(),
-            health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-            load_factor_bps: 125,
-            materialized_bundle_hash: bundle.container.bundle_hash,
-            rollout_handle: None,
-            pending_mailbox_message_count: 0,
-            last_receipt_id: None,
-        };
-        let runtime_state_error = isi::SetSoracloudRuntimeState {
-            state: runtime_state.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("a validator assigned elsewhere must not replace runtime state");
-        assert!(matches!(
-            runtime_state_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not assigned to service")
-        ));
-        assert!(
-            stx.world
-                .soracloud_service_runtime
-                .get(&victim_name)
-                .is_none()
-        );
-
-        let deployment_before_usage = stx
-            .world
-            .soracloud_service_deployments
-            .get(&victim_name)
-            .cloned()
-            .expect("victim deployment");
-        let lease_error = isi::ReportSoracloudServiceLeaseUsage {
-            service_name: victim_name.clone(),
-            active_service_version: victim_version.to_owned(),
-            accounted_egress_bytes: u64::MAX,
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("a validator assigned elsewhere must not inflate lease usage");
-        assert!(matches!(
-            lease_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not assigned to service")
-        ));
-        assert_eq!(
-            stx.world.soracloud_service_deployments.get(&victim_name),
-            Some(&deployment_before_usage)
-        );
-
-        let mailbox_message = SoraServiceMailboxMessageV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_MAILBOX_MESSAGE_VERSION_V1,
-            message_id: Hash::new(b"cross-service-mailbox-message"),
-            from_service: victim_name.clone(),
-            from_handler: "query".parse().expect("valid handler"),
-            to_service: victim_name.clone(),
-            to_handler: "query".parse().expect("valid handler"),
-            payload_bytes: b"payload".to_vec(),
-            payload_commitment: Hash::new(b"payload"),
-            enqueue_sequence: 1,
-            available_after_sequence: 1,
-            expires_at_sequence: None,
-        };
-        let mailbox_error = isi::RecordSoracloudMailboxMessage {
-            message: mailbox_message.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("a validator assigned elsewhere must not forge source-service messages");
-        assert!(matches!(
-            mailbox_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not assigned to service")
-        ));
-        assert!(
-            stx.world
-                .soracloud_mailbox_messages
-                .get(&mailbox_message.message_id)
-                .is_none()
-        );
-
-        let mut undeployed_source_message = mailbox_message.clone();
-        undeployed_source_message.message_id = Hash::new(b"undeployed-source-mailbox-message");
-        undeployed_source_message.from_service =
-            "undeployed_source".parse().expect("valid service name");
-        let undeployed_source_error = isi::RecordSoracloudMailboxMessage {
-            message: undeployed_source_message.clone(),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("even a manager must not forge messages from an undeployed service");
-        assert!(matches!(
-            undeployed_source_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("source service")
-        ));
-        assert!(
-            stx.world
-                .soracloud_mailbox_messages
-                .get(&undeployed_source_message.message_id)
-                .is_none()
-        );
-
-        isi::RecordSoracloudMailboxMessage {
-            message: mailbox_message.clone(),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        let mut colliding_mailbox_message = mailbox_message.clone();
-        colliding_mailbox_message.from_service = other_name.clone();
-        colliding_mailbox_message.payload_bytes = b"replacement".to_vec();
-        colliding_mailbox_message.payload_commitment = Hash::new(b"replacement");
-        let mailbox_collision_error = isi::RecordSoracloudMailboxMessage {
-            message: colliding_mailbox_message,
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("an assigned validator must not replace a recorded mailbox message");
-        assert!(matches!(
-            mailbox_collision_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("has already been recorded")
-        ));
-        assert_eq!(
-            stx.world
-                .soracloud_mailbox_messages
-                .get(&mailbox_message.message_id),
-            Some(&mailbox_message)
-        );
-
-        let runtime_receipt = SoraRuntimeReceiptV1 {
-            schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-            receipt_id: Hash::new(b"cross-service-runtime-receipt"),
-            service_name: victim_name.clone(),
-            service_version: victim_version.to_owned(),
-            handler_name: "query".parse().expect("valid handler"),
-            handler_class: SoraServiceHandlerClassV1::Query,
-            request_commitment: Hash::new(b"request"),
-            result_commitment: Hash::new(b"result"),
-            certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-            emitted_sequence: 1,
-            placement_id: Some(Hash::new(b"placement")),
-            selected_validator_account_id: Some(BOB_ID.clone()),
-            selected_peer_id: Some("12D3KooWRuntimeReceiptPeer".to_string()),
-            mailbox_message_id: None,
-            journal_artifact_hash: None,
-            checkpoint_artifact_hash: None,
-        };
-        let receipt_error = isi::RecordSoracloudRuntimeReceipt {
-            receipt: runtime_receipt.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("a validator assigned elsewhere must not forge runtime receipts");
-        assert!(matches!(
-            receipt_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("is not assigned to service")
-        ));
-        assert!(
-            stx.world
-                .soracloud_runtime_receipts
-                .get(&runtime_receipt.receipt_id)
-                .is_none()
-        );
-        isi::RecordSoracloudRuntimeReceipt {
-            receipt: runtime_receipt.clone(),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        let mut colliding_runtime_receipt = runtime_receipt.clone();
-        colliding_runtime_receipt.service_name = other_name;
-        colliding_runtime_receipt.service_version = other_version.to_owned();
-        colliding_runtime_receipt.result_commitment = Hash::new(b"replacement-result");
-        let receipt_collision_error = isi::RecordSoracloudRuntimeReceipt {
-            receipt: colliding_runtime_receipt,
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("an assigned validator must not replace a recorded runtime receipt");
-        assert!(matches!(
-            receipt_collision_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("has already been recorded")
-        ));
-        assert_eq!(
-            stx.world
-                .soracloud_runtime_receipts
-                .get(&runtime_receipt.receipt_id),
-            Some(&runtime_receipt)
-        );
-
-        let mut private_bundle =
-            sample_uploaded_model_bundle("victim_runtime", ManifestDigest::new([0xD1; 32]));
-        private_bundle.runtime_format =
-            iroha_data_model::soracloud::SoraUploadedModelRuntimeFormatV1::DeterministicQuantizedCpuV1;
-        stx.world.soracloud_uploaded_model_bundles.insert(
-            (
-                private_bundle.service_name.as_ref().to_owned(),
-                private_bundle.model_id.clone(),
-                private_bundle.weight_version.clone(),
-            ),
-            private_bundle.clone(),
-        );
-        let private_artifact = |role: &str, byte: u8| SoraPrivateModelArtifactRefV1 {
-            schema_version: iroha_data_model::soracloud::SORA_PRIVATE_MODEL_ARTIFACT_REF_VERSION_V1,
-            sorafs_manifest_digest: ManifestDigest::new([byte; 32]),
-            artifact_hash: Hash::new([byte; 32]),
-            ciphertext_bytes: 64,
-            artifact_role: role.to_string(),
-        };
-        let private_receipt = SoraPrivateUploadedModelExecutionReceiptV1 {
-            schema_version:
-                iroha_data_model::soracloud::SORA_PRIVATE_UPLOADED_MODEL_EXECUTION_RECEIPT_VERSION_V1,
-            receipt_id: Hash::new(b"validator-private-runtime-receipt"),
-            service_name: private_bundle.service_name.clone(),
-            model_id: private_bundle.model_id.clone(),
-            weight_version: private_bundle.weight_version.clone(),
-            runtime_version:
-                crate::soracloud_runtime::SORACLOUD_PRIVATE_MODEL_RUNTIME_VERSION_V1.to_string(),
-            model_manifest_digest: private_bundle.sorafs_manifest_digest,
-            model_bundle_root: private_bundle.bundle_root,
-            policy_id: private_bundle.decryption_policy_ref.clone(),
-            input_artifact: private_artifact("input", 0xD2),
-            output_artifact: private_artifact("output", 0xD3),
-            input_commitment: Hash::new(b"input-commitment"),
-            output_commitment: Hash::new(b"output-commitment"),
-            request_commitment: Hash::new(b"private-request-commitment"),
-            result_commitment: Hash::new(b"private-result-commitment"),
-            emitted_sequence: 1,
-        };
-        let private_receipt_error = isi::RecordSoracloudPrivateUploadedModelExecutionReceipt {
-            receipt: private_receipt.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("private uploaded-model receipts must remain manager-only");
-        assert!(matches!(
-            private_receipt_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.as_ref() == "not permitted: CanManageSoracloud"
-        ));
-        assert!(
-            stx.world
-                .soracloud_private_uploaded_model_execution_receipts
-                .get(&private_receipt.receipt_id)
-                .is_none()
-        );
-        isi::RecordSoracloudPrivateUploadedModelExecutionReceipt {
-            receipt: private_receipt.clone(),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        assert_eq!(
-            stx.world
-                .soracloud_private_uploaded_model_execution_receipts
-                .get(&private_receipt.receipt_id),
-            Some(&private_receipt)
-        );
-        let mut colliding_private_receipt = private_receipt.clone();
-        colliding_private_receipt.result_commitment =
-            Hash::new(b"replacement-private-result-commitment");
-        let private_collision_error = isi::RecordSoracloudPrivateUploadedModelExecutionReceipt {
-            receipt: colliding_private_receipt,
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("a private uploaded-model receipt identifier must be immutable");
-        assert!(matches!(
-            private_collision_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("has already been recorded")
-        ));
-        assert_eq!(
-            stx.world
-                .soracloud_private_uploaded_model_execution_receipts
-                .get(&private_receipt.receipt_id),
-            Some(&private_receipt)
-        );
-
-        let bob_victim_runtime = sample_inrou_replica_runtime_state_for(
-            victim_name.clone(),
-            victim_version,
-            1,
-            BOB_ID.clone(),
-        );
-        let bob_victim_placement = sample_inrou_service_placement_record_for(
-            victim_name.clone(),
-            victim_version,
-            &bob_victim_runtime,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                bob_victim_placement.service_name.as_ref().to_owned(),
-                bob_victim_placement.service_version.clone(),
-            ),
-            bob_victim_placement,
-        );
-        assert_eq!(
-            require_soracloud_service_runtime_authority(
-                &BOB_ID,
-                &victim_name,
-                victim_version,
-                &stx,
-            )?,
-            SoracloudServiceRuntimeAuthority::AssignedValidator
-        );
-
-        let mut falsely_attributed_receipt = runtime_receipt;
-        falsely_attributed_receipt.receipt_id = Hash::new(b"falsely-attributed-runtime-receipt");
-        falsely_attributed_receipt.selected_validator_account_id = Some(ALICE_ID.clone());
-        let attribution_error = isi::RecordSoracloudRuntimeReceipt {
-            receipt: falsely_attributed_receipt.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)
-        .expect_err("an assigned validator must identify itself in its runtime receipt");
-        assert!(matches!(
-            attribution_error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("must identify submitting validator")
-        ));
-        assert!(
-            stx.world
-                .soracloud_runtime_receipts
-                .get(&falsely_attributed_receipt.receipt_id)
-                .is_none()
-        );
-
-        isi::SetSoracloudRuntimeState {
-            state: runtime_state.clone(),
-        }
-        .execute(&BOB_ID, &mut stx)?;
-        assert_eq!(
-            stx.world.soracloud_service_runtime.get(&victim_name),
-            Some(&runtime_state)
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0008, "service_runtime_mutations_require_exact_validator_placement", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ab507170807b138b5b88654f31af498565ac651c9bce30bd8f9d7a3b68774036", "2cf5fc74422a876665941b4665dcfaa4513fc34b763429657f1f82a84791003c" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; insert_active_public_lane_validator ( & mut stx , BOB_ID . clone ( ) , 500 ) ; let bundle = sample_bundle ( "victim_runtime" , "1.0.0" , 0 ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let victim_name = bundle . service . service_name . clone ( ) ; let victim_version = bundle . service . service_version . as_str ( ) ; let other_bundle = sample_bundle ( "assigned_elsewhere" , "2.0.0" , 0 ) ; isi :: DeploySoracloudService { bundle : other_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & other_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let other_name = other_bundle . service . service_name . clone ( ) ; let other_version = other_bundle . service . service_version . as_str ( ) ; let alice_runtime = sample_inrou_replica_runtime_state_for ( victim_name . clone ( ) , victim_version , 1 , ALICE_ID . clone ( ) , ) ; let alice_placement = sample_inrou_service_placement_record_for ( victim_name . clone ( ) , victim_version , & alice_runtime , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( alice_placement . service_name . as_ref ( ) . to_owned ( ) , alice_placement . service_version . clone ( ) , ) , alice_placement , ) ; let bob_other_runtime = sample_inrou_replica_runtime_state_for ( other_name . clone ( ) , other_version , 1 , BOB_ID . clone ( ) , ) ; let bob_other_placement = sample_inrou_service_placement_record_for ( other_name . clone ( ) , other_version , & bob_other_runtime , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( bob_other_placement . service_name . as_ref ( ) . to_owned ( ) , bob_other_placement . service_version . clone ( ) , ) , bob_other_placement , ) ; assert_eq ! ( require_soracloud_service_runtime_authority ( & ALICE_ID , & victim_name , victim_version , & stx , ) ? , SoracloudServiceRuntimeAuthority :: Manager ) ; assert_eq ! ( require_soracloud_service_runtime_authority ( & BOB_ID , & other_name , other_version , & stx , ) ? , SoracloudServiceRuntimeAuthority :: AssignedValidator ) ; let cross_service_error = require_soracloud_service_runtime_authority ( & BOB_ID , & victim_name , victim_version , & stx , ) . expect_err ( "a placement for another service must not grant runtime authority" ) ; assert ! ( matches ! ( cross_service_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not assigned to service" ) ) ) ; let stale_runtime = sample_inrou_replica_runtime_state_for ( victim_name . clone ( ) , "0.9.0" , 1 , BOB_ID . clone ( ) ) ; let stale_placement = sample_inrou_service_placement_record_for ( victim_name . clone ( ) , "0.9.0" , & stale_runtime ) ; stx . world . soracloud_inrou_service_placements . insert ( ( stale_placement . service_name . as_ref ( ) . to_owned ( ) , stale_placement . service_version . clone ( ) , ) , stale_placement , ) ; let stale_placement_error = require_soracloud_service_runtime_authority ( & BOB_ID , & victim_name , "0.9.0" , & stx ) . expect_err ( "a stale placement must not grant runtime authority" ) ; assert ! ( matches ! ( stale_placement_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not an active deployment revision" ) ) ) ; let runtime_state = SoraServiceRuntimeStateV1 { schema_version : iroha_data_model :: soracloud :: SORA_SERVICE_RUNTIME_STATE_VERSION_V1 , service_name : victim_name . clone ( ) , active_service_version : victim_version . to_owned ( ) , health_status : iroha_data_model :: soracloud :: SoraServiceHealthStatusV1 :: Healthy , load_factor_bps : 125 , materialized_bundle_hash : bundle . container . bundle_hash , rollout_handle : None , pending_mailbox_message_count : 0 , last_receipt_id : None , } ; let runtime_state_error = isi :: SetSoracloudRuntimeState { state : runtime_state . clone ( ) , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "a validator assigned elsewhere must not replace runtime state" ) ; assert ! ( matches ! ( runtime_state_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not assigned to service" ) ) ) ; assert ! ( stx . world . soracloud_service_runtime . get ( & victim_name ) . is_none ( ) ) ; let deployment_before_usage = stx . world . soracloud_service_deployments . get ( & victim_name ) . cloned ( ) . expect ( "victim deployment" ) ; let lease_error = isi :: ReportSoracloudServiceLeaseUsage { service_name : victim_name . clone ( ) , active_service_version : victim_version . to_owned ( ) , accounted_egress_bytes : u64 :: MAX , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "a validator assigned elsewhere must not inflate lease usage" ) ; assert ! ( matches ! ( lease_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not assigned to service" ) ) ) ; assert_eq ! ( stx . world . soracloud_service_deployments . get ( & victim_name ) , Some ( & deployment_before_usage ) ) ; let mailbox_message = SoraServiceMailboxMessageV1 { schema_version : iroha_data_model :: soracloud :: SORA_SERVICE_MAILBOX_MESSAGE_VERSION_V1 , message_id : Hash :: new ( b"cross-service-mailbox-message" ) , from_service : victim_name . clone ( ) , from_handler : "query" . parse ( ) . expect ( "valid handler" ) , to_service : victim_name . clone ( ) , to_handler : "query" . parse ( ) . expect ( "valid handler" ) , payload_bytes : b"payload" . to_vec ( ) , payload_commitment : Hash :: new ( b"payload" ) , enqueue_sequence : 1 , available_after_sequence : 1 , expires_at_sequence : None , } ; let mailbox_error = isi :: RecordSoracloudMailboxMessage { message : mailbox_message . clone ( ) , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "a validator assigned elsewhere must not forge source-service messages" ) ; assert ! ( matches ! ( mailbox_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not assigned to service" ) ) ) ; assert ! ( stx . world . soracloud_mailbox_messages . get ( & mailbox_message . message_id ) . is_none ( ) ) ; let mut undeployed_source_message = mailbox_message . clone ( ) ; undeployed_source_message . message_id = Hash :: new ( b"undeployed-source-mailbox-message" ) ; undeployed_source_message . from_service = "undeployed_source" . parse ( ) . expect ( "valid service name" ) ; let undeployed_source_error = isi :: RecordSoracloudMailboxMessage { message : undeployed_source_message . clone ( ) , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "even a manager must not forge messages from an undeployed service" ) ; assert ! ( matches ! ( undeployed_source_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "source service" ) ) ) ; assert ! ( stx . world . soracloud_mailbox_messages . get ( & undeployed_source_message . message_id ) . is_none ( ) ) ; isi :: RecordSoracloudMailboxMessage { message : mailbox_message . clone ( ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let mut colliding_mailbox_message = mailbox_message . clone ( ) ; colliding_mailbox_message . from_service = other_name . clone ( ) ; colliding_mailbox_message . payload_bytes = b"replacement" . to_vec ( ) ; colliding_mailbox_message . payload_commitment = Hash :: new ( b"replacement" ) ; let mailbox_collision_error = isi :: RecordSoracloudMailboxMessage { message : colliding_mailbox_message , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "an assigned validator must not replace a recorded mailbox message" ) ; assert ! ( matches ! ( mailbox_collision_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "has already been recorded" ) ) ) ; assert_eq ! ( stx . world . soracloud_mailbox_messages . get ( & mailbox_message . message_id ) , Some ( & mailbox_message ) ) ; let runtime_receipt = SoraRuntimeReceiptV1 { schema_version : iroha_data_model :: soracloud :: SORA_RUNTIME_RECEIPT_VERSION_V1 , receipt_id : Hash :: new ( b"cross-service-runtime-receipt" ) , service_name : victim_name . clone ( ) , service_version : victim_version . to_owned ( ) , handler_name : "query" . parse ( ) . expect ( "valid handler" ) , handler_class : SoraServiceHandlerClassV1 :: Query , request_commitment : Hash :: new ( b"request" ) , result_commitment : Hash :: new ( b"result" ) , certified_by : SoraCertifiedResponsePolicyV1 :: AuditReceipt , emitted_sequence : 1 , placement_id : Some ( Hash :: new ( b"placement" ) ) , selected_validator_account_id : Some ( BOB_ID . clone ( ) ) , selected_peer_id : Some ( "12D3KooWRuntimeReceiptPeer" . to_string ( ) ) , mailbox_message_id : None , journal_artifact_hash : None , checkpoint_artifact_hash : None , } ; let receipt_error = isi :: RecordSoracloudRuntimeReceipt { receipt : runtime_receipt . clone ( ) , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "a validator assigned elsewhere must not forge runtime receipts" ) ; assert ! ( matches ! ( receipt_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "is not assigned to service" ) ) ) ; assert ! ( stx . world . soracloud_runtime_receipts . get ( & runtime_receipt . receipt_id ) . is_none ( ) ) ; isi :: RecordSoracloudRuntimeReceipt { receipt : runtime_receipt . clone ( ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let mut colliding_runtime_receipt = runtime_receipt . clone ( ) ; colliding_runtime_receipt . service_name = other_name ; colliding_runtime_receipt . service_version = other_version . to_owned ( ) ; colliding_runtime_receipt . result_commitment = Hash :: new ( b"replacement-result" ) ; let receipt_collision_error = isi :: RecordSoracloudRuntimeReceipt { receipt : colliding_runtime_receipt , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "an assigned validator must not replace a recorded runtime receipt" ) ; assert ! ( matches ! ( receipt_collision_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "has already been recorded" ) ) ) ; assert_eq ! ( stx . world . soracloud_runtime_receipts . get ( & runtime_receipt . receipt_id ) , Some ( & runtime_receipt ) ) ; let mut private_bundle = sample_uploaded_model_bundle ( "victim_runtime" , ManifestDigest :: new ( [ 0xD1 ; 32 ] ) ) ; private_bundle . runtime_format = iroha_data_model :: soracloud :: SoraUploadedModelRuntimeFormatV1 :: DeterministicQuantizedCpuV1 ; stx . world . soracloud_uploaded_model_bundles . insert ( ( private_bundle . service_name . as_ref ( ) . to_owned ( ) , private_bundle . model_id . clone ( ) , private_bundle . weight_version . clone ( ) , ) , private_bundle . clone ( ) , ) ; let private_artifact = | role : & str , byte : u8 | SoraPrivateModelArtifactRefV1 { schema_version : iroha_data_model :: soracloud :: SORA_PRIVATE_MODEL_ARTIFACT_REF_VERSION_V1 , sorafs_manifest_digest : ManifestDigest :: new ( [ byte ; 32 ] ) , artifact_hash : Hash :: new ( [ byte ; 32 ] ) , ciphertext_bytes : 64 , artifact_role : role . to_string ( ) , } ; let private_receipt = SoraPrivateUploadedModelExecutionReceiptV1 { schema_version : iroha_data_model :: soracloud :: SORA_PRIVATE_UPLOADED_MODEL_EXECUTION_RECEIPT_VERSION_V1 , receipt_id : Hash :: new ( b"validator-private-runtime-receipt" ) , service_name : private_bundle . service_name . clone ( ) , model_id : private_bundle . model_id . clone ( ) , weight_version : private_bundle . weight_version . clone ( ) , runtime_version : crate :: soracloud_runtime :: SORACLOUD_PRIVATE_MODEL_RUNTIME_VERSION_V1 . to_string ( ) , model_manifest_digest : private_bundle . sorafs_manifest_digest , model_bundle_root : private_bundle . bundle_root , policy_id : private_bundle . decryption_policy_ref . clone ( ) , input_artifact : private_artifact ( "input" , 0xD2 ) , output_artifact : private_artifact ( "output" , 0xD3 ) , input_commitment : Hash :: new ( b"input-commitment" ) , output_commitment : Hash :: new ( b"output-commitment" ) , request_commitment : Hash :: new ( b"private-request-commitment" ) , result_commitment : Hash :: new ( b"private-result-commitment" ) , emitted_sequence : 1 , } ; let private_receipt_error = isi :: RecordSoracloudPrivateUploadedModelExecutionReceipt { receipt : private_receipt . clone ( ) , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "private uploaded-model receipts must remain manager-only" ) ; assert ! ( matches ! ( private_receipt_error , InstructionExecutionError :: InvariantViolation ( message ) if message . as_ref ( ) == "not permitted: CanManageSoracloud" ) ) ; assert ! ( stx . world . soracloud_private_uploaded_model_execution_receipts . get ( & private_receipt . receipt_id ) . is_none ( ) ) ; isi :: RecordSoracloudPrivateUploadedModelExecutionReceipt { receipt : private_receipt . clone ( ) , } . execute ( & ALICE_ID , & mut stx ) ? ; assert_eq ! ( stx . world . soracloud_private_uploaded_model_execution_receipts . get ( & private_receipt . receipt_id ) , Some ( & private_receipt ) ) ; let mut colliding_private_receipt = private_receipt . clone ( ) ; colliding_private_receipt . result_commitment = Hash :: new ( b"replacement-private-result-commitment" ) ; let private_collision_error = isi :: RecordSoracloudPrivateUploadedModelExecutionReceipt { receipt : colliding_private_receipt , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "a private uploaded-model receipt identifier must be immutable" ) ; assert ! ( matches ! ( private_collision_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "has already been recorded" ) ) ) ; assert_eq ! ( stx . world . soracloud_private_uploaded_model_execution_receipts . get ( & private_receipt . receipt_id ) , Some ( & private_receipt ) ) ; let bob_victim_runtime = sample_inrou_replica_runtime_state_for ( victim_name . clone ( ) , victim_version , 1 , BOB_ID . clone ( ) , ) ; let bob_victim_placement = sample_inrou_service_placement_record_for ( victim_name . clone ( ) , victim_version , & bob_victim_runtime , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( bob_victim_placement . service_name . as_ref ( ) . to_owned ( ) , bob_victim_placement . service_version . clone ( ) , ) , bob_victim_placement , ) ; assert_eq ! ( require_soracloud_service_runtime_authority ( & BOB_ID , & victim_name , victim_version , & stx , ) ? , SoracloudServiceRuntimeAuthority :: AssignedValidator ) ; let mut falsely_attributed_receipt = runtime_receipt ; falsely_attributed_receipt . receipt_id = Hash :: new ( b"falsely-attributed-runtime-receipt" ) ; falsely_attributed_receipt . selected_validator_account_id = Some ( ALICE_ID . clone ( ) ) ; let attribution_error = isi :: RecordSoracloudRuntimeReceipt { receipt : falsely_attributed_receipt . clone ( ) , } . execute ( & BOB_ID , & mut stx ) . expect_err ( "an assigned validator must identify itself in its runtime receipt" ) ; assert ! ( matches ! ( attribution_error , InstructionExecutionError :: InvariantViolation ( message ) if message . contains ( "must identify submitting validator" ) ) ) ; assert ! ( stx . world . soracloud_runtime_receipts . get ( & falsely_attributed_receipt . receipt_id ) . is_none ( ) ) ; isi :: SetSoracloudRuntimeState { state : runtime_state . clone ( ) , } . execute ( & BOB_ID , & mut stx ) ? ; assert_eq ! ( stx . world . soracloud_service_runtime . get ( & victim_name ) , Some ( & runtime_state ) ) ; Ok ( ( ) ) });
 
     fn bundle_provenance(bundle: &SoraDeploymentBundleV1) -> ManifestProvenance {
         let payload = iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
@@ -19643,111 +19142,9 @@ mod tests {
         (attachment, envelope, open)
     }
 
-    #[test]
-    fn soracloud_fhe_proof_boundaries_reject_alternate_outer_and_wrapper_layouts() {
-        let cases = [
-            SoracloudProofCanonicalityCase {
-                label: "input admission",
-                context: &FHE_INPUT_ADMISSION_ATTACHMENT_CONTEXT,
-                circuit_id: SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
-                public_inputs_schema: SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1,
-                validate: validate_soracloud_fhe_input_admission_envelope,
-            },
-            SoracloudProofCanonicalityCase {
-                label: "public key",
-                context: &FHE_PUBLIC_KEY_PROOF_ATTACHMENT_CONTEXT,
-                circuit_id: SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
-                public_inputs_schema: SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-                validate: validate_soracloud_fhe_public_key_proof_envelope,
-            },
-            SoracloudProofCanonicalityCase {
-                label: "bootstrap key",
-                context: &FHE_BOOTSTRAP_KEY_PROOF_ATTACHMENT_CONTEXT,
-                circuit_id: SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
-                public_inputs_schema: SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-                validate: validate_soracloud_fhe_bootstrap_key_proof_envelope,
-            },
-            SoracloudProofCanonicalityCase {
-                label: "full-bootstrap execution",
-                context: &FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_ATTACHMENT_CONTEXT,
-                circuit_id: SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
-                public_inputs_schema:
-                    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-                validate: validate_soracloud_fhe_full_bootstrap_execution_proof_envelope,
-            },
-        ];
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0009, "soracloud_fhe_proof_boundaries_reject_alternate_outer_and_wrapper_layouts", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "401bc42f2f5129d3c25fe1aac0c9508cbc4c7b60eeb4d2efed4a7e68175774c8", "8f22a981e6cea4fdd1564fb8d7f5824749ec598670f102f9f7774288bca1cdf1" => { let cases = [ SoracloudProofCanonicalityCase { label : "input admission" , context : & FHE_INPUT_ADMISSION_ATTACHMENT_CONTEXT , circuit_id : SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 , public_inputs_schema : SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1 , validate : validate_soracloud_fhe_input_admission_envelope , } , SoracloudProofCanonicalityCase { label : "public key" , context : & FHE_PUBLIC_KEY_PROOF_ATTACHMENT_CONTEXT , circuit_id : SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 , public_inputs_schema : SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , validate : validate_soracloud_fhe_public_key_proof_envelope , } , SoracloudProofCanonicalityCase { label : "bootstrap key" , context : & FHE_BOOTSTRAP_KEY_PROOF_ATTACHMENT_CONTEXT , circuit_id : SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 , public_inputs_schema : SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , validate : validate_soracloud_fhe_bootstrap_key_proof_envelope , } , SoracloudProofCanonicalityCase { label : "full-bootstrap execution" , context : & FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_ATTACHMENT_CONTEXT , circuit_id : SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 , public_inputs_schema : SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , validate : validate_soracloud_fhe_full_bootstrap_execution_proof_envelope , } , ] ; for case in cases { let statement_hash = Hash :: new ( case . label . as_bytes ( ) ) ; let ( attachment , envelope , open ) = canonical_proof_attachment_fixture ( & case , statement_hash ) ; let decoded = proof_attachment_envelope_with_context ( & attachment , case . context ) . expect ( "canonical outer proof envelope must decode" ) ; ( case . validate ) ( & attachment , & decoded , statement_hash ) . expect ( "canonical nested proof wrapper must validate" ) ; let mut alternate_outer = attachment . clone ( ) ; alternate_outer . proof . bytes = encode_alternate_norito_layout ( & envelope ) ; alternate_outer . envelope_hash = Some ( < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( & alternate_outer . proof . bytes , ) ) ) ; let outer_error = proof_attachment_envelope_with_context ( & alternate_outer , case . context ) . expect_err ( "alternate outer proof envelope must be rejected" ) ; assert ! ( outer_error . to_string ( ) . contains ( "non-canonical encoding" ) , "{} alternate outer layout returned the wrong error: {outer_error}" , case . label ) ; let mut alternate_wrapper_envelope = envelope ; alternate_wrapper_envelope . proof_bytes = encode_alternate_norito_layout ( & open ) ; let mut alternate_wrapper = attachment ; alternate_wrapper . proof . bytes = norito :: encode_canonical ( & alternate_wrapper_envelope ) . expect ( "encode canonical outer envelope" ) ; alternate_wrapper . envelope_hash = Some ( < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( & alternate_wrapper . proof . bytes , ) ) ) ; let decoded = proof_attachment_envelope_with_context ( & alternate_wrapper , case . context ) . expect ( "canonical outer proof envelope must decode" ) ; let wrapper_error = ( case . validate ) ( & alternate_wrapper , & decoded , statement_hash ) . expect_err ( "alternate nested STARK wrapper must be rejected" ) ; assert ! ( wrapper_error . to_string ( ) . contains ( "non-canonical encoding" ) , "{} alternate wrapper layout returned the wrong error: {wrapper_error}" , case . label ) ; } });
 
-        for case in cases {
-            let statement_hash = Hash::new(case.label.as_bytes());
-            let (attachment, envelope, open) =
-                canonical_proof_attachment_fixture(&case, statement_hash);
-            let decoded = proof_attachment_envelope_with_context(&attachment, case.context)
-                .expect("canonical outer proof envelope must decode");
-            (case.validate)(&attachment, &decoded, statement_hash)
-                .expect("canonical nested proof wrapper must validate");
-
-            let mut alternate_outer = attachment.clone();
-            alternate_outer.proof.bytes = encode_alternate_norito_layout(&envelope);
-            alternate_outer.envelope_hash = Some(<[u8; Hash::LENGTH]>::from(Hash::new(
-                &alternate_outer.proof.bytes,
-            )));
-            let outer_error =
-                proof_attachment_envelope_with_context(&alternate_outer, case.context)
-                    .expect_err("alternate outer proof envelope must be rejected");
-            assert!(
-                outer_error.to_string().contains("non-canonical encoding"),
-                "{} alternate outer layout returned the wrong error: {outer_error}",
-                case.label
-            );
-
-            let mut alternate_wrapper_envelope = envelope;
-            alternate_wrapper_envelope.proof_bytes = encode_alternate_norito_layout(&open);
-            let mut alternate_wrapper = attachment;
-            alternate_wrapper.proof.bytes = norito::encode_canonical(&alternate_wrapper_envelope)
-                .expect("encode canonical outer envelope");
-            alternate_wrapper.envelope_hash = Some(<[u8; Hash::LENGTH]>::from(Hash::new(
-                &alternate_wrapper.proof.bytes,
-            )));
-            let decoded = proof_attachment_envelope_with_context(&alternate_wrapper, case.context)
-                .expect("canonical outer proof envelope must decode");
-            let wrapper_error = (case.validate)(&alternate_wrapper, &decoded, statement_hash)
-                .expect_err("alternate nested STARK wrapper must be rejected");
-            assert!(
-                wrapper_error.to_string().contains("non-canonical encoding"),
-                "{} alternate wrapper layout returned the wrong error: {wrapper_error}",
-                case.label
-            );
-        }
-    }
-
-    #[test]
-    fn soracloud_fhe_output_payload_is_canonical_under_alternate_ambient_layout() {
-        let output = BfvIdentifierCiphertext { slots: Vec::new() };
-        let canonical =
-            encode_soracloud_fhe_output_payload(&output).expect("encode canonical FHE output");
-        let alternate = encode_alternate_norito_layout(&output);
-        assert_ne!(
-            alternate, canonical,
-            "FHE output fixture must distinguish alternate framing"
-        );
-
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let under_alternate_ambient = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            encode_soracloud_fhe_output_payload(&output)
-                .expect("encode FHE output under alternate ambient layout")
-        };
-        assert_eq!(under_alternate_ambient, canonical);
-        assert!(
-            norito::decode_canonical::<BfvIdentifierCiphertext>(&canonical).is_ok(),
-            "FHE output must be admitted by the canonical V1 decoder"
-        );
-        assert!(
-            norito::decode_canonical::<BfvIdentifierCiphertext>(&alternate).is_err(),
-            "alternate-layout FHE output must not be admitted"
-        );
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0010, "soracloud_fhe_output_payload_is_canonical_under_alternate_ambient_layout", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "cc3766322cb00ea56c6defca5e6a6691dfaa0fe9f648af4d5d36b4e87283e59b", "5d226d73ab646a05399acb2ec47d136cb6b26c3a44ba8a663d5f9757c001e7c2" => { let output = BfvIdentifierCiphertext { slots : Vec :: new ( ) } ; let canonical = encode_soracloud_fhe_output_payload ( & output ) . expect ( "encode canonical FHE output" ) ; let alternate = encode_alternate_norito_layout ( & output ) ; assert_ne ! ( alternate , canonical , "FHE output fixture must distinguish alternate framing" ) ; let alternate_flags = norito :: core :: default_encode_flags ( ) ^ norito :: core :: header_flags :: COMPACT_LEN ; let under_alternate_ambient = { let _guard = norito :: core :: DecodeFlagsGuard :: enter ( alternate_flags ) ; encode_soracloud_fhe_output_payload ( & output ) . expect ( "encode FHE output under alternate ambient layout" ) } ; assert_eq ! ( under_alternate_ambient , canonical ) ; assert ! ( norito :: decode_canonical :: < BfvIdentifierCiphertext > ( & canonical ) . is_ok ( ) , "FHE output must be admitted by the canonical V1 decoder" ) ; assert ! ( norito :: decode_canonical :: < BfvIdentifierCiphertext > ( & alternate ) . is_err ( ) , "alternate-layout FHE output must not be admitted" ) ; });
 
     #[cfg(feature = "zk-stark")]
     fn minimal_stark_verify_envelope() -> crate::zk_stark::StarkVerifyEnvelopeV1 {
@@ -19777,74 +19174,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_proof_families_reject_alternate_native_envelope_layout() {
-        let native = minimal_stark_verify_envelope();
-        let alternate_native = encode_alternate_norito_layout(&native);
-        assert!(
-            norito::decode_from_bytes::<crate::zk_stark::StarkVerifyEnvelopeV1>(&alternate_native)
-                .is_ok(),
-            "ordinary Norito must accept the alternate native-envelope fixture"
-        );
-        let statement_hash = Hash::new(b"soracloud-native-envelope-canonicality");
-
-        for (label, circuit_id, public_inputs_schema) in [
-            (
-                "FHE input admission",
-                SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
-                SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1,
-            ),
-            (
-                "FHE public-key",
-                SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
-                SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-            ),
-            (
-                "FHE bootstrap-key",
-                SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
-                SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-            ),
-        ] {
-            let open = StarkFriOpenProofV1 {
-                version: 1,
-                public_inputs: vec![vec![<[u8; Hash::LENGTH]>::from(statement_hash)]],
-                envelope_bytes: alternate_native.clone(),
-            };
-            let envelope = OpenVerifyEnvelope::new(
-                BackendTag::Stark,
-                circuit_id,
-                [0x5A; Hash::LENGTH],
-                public_inputs_schema.to_vec(),
-                norito::encode_canonical(&open).expect("encode canonical STARK wrapper"),
-            );
-            let error = validate_soracloud_fhe_stark_native_air_binding(
-                label,
-                FHE_INPUT_ADMISSION_BACKEND,
-                &envelope,
-                statement_hash,
-            )
-            .expect_err("alternate native STARK envelope must be rejected");
-            assert!(
-                error.to_string().contains("non-canonical encoding"),
-                "{label} alternate native envelope returned the wrong error: {error}"
-            );
-        }
-
-        let label = "FHE full-bootstrap execution proof";
-        let error = validate_soracloud_fhe_full_bootstrap_native_air_statement_binding_v1(
-            label,
-            &alternate_native,
-            statement_hash,
-            iroha_crypto::fhe_bfv::BFV_FULL_BOOTSTRAP_NATIVE_STARK_AIR_TRANSCRIPT_LABEL_V1,
-            iroha_crypto::fhe_bfv::BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1,
-        )
-        .expect_err("alternate full-bootstrap native STARK envelope must be rejected");
-        assert!(
-            error.to_string().contains("non-canonical encoding"),
-            "{label} alternate native envelope returned the wrong error: {error}"
-        );
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0011, "soracloud_fhe_proof_families_reject_alternate_native_envelope_layout", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "90ba7b536730b43cee960f70230289961c72933b7489551b5df2966d6225177f", "31d1975d627b0bbf8ccc07c6b29b4c95ea0d2a6840c61574aef148abb9374a1e" => { let native = minimal_stark_verify_envelope ( ) ; let alternate_native = encode_alternate_norito_layout ( & native ) ; assert ! ( norito :: decode_from_bytes :: < crate :: zk_stark :: StarkVerifyEnvelopeV1 > ( & alternate_native ) . is_ok ( ) , "ordinary Norito must accept the alternate native-envelope fixture" ) ; let statement_hash = Hash :: new ( b"soracloud-native-envelope-canonicality" ) ; for ( label , circuit_id , public_inputs_schema ) in [ ( "FHE input admission" , SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 , SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1 , ) , ( "FHE public-key" , SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 , SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , ) , ( "FHE bootstrap-key" , SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 , SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , ) , ] { let open = StarkFriOpenProofV1 { version : 1 , public_inputs : vec ! [ vec ! [ < [ u8 ; Hash :: LENGTH ] > :: from ( statement_hash ) ] ] , envelope_bytes : alternate_native . clone ( ) , } ; let envelope = OpenVerifyEnvelope :: new ( BackendTag :: Stark , circuit_id , [ 0x5A ; Hash :: LENGTH ] , public_inputs_schema . to_vec ( ) , norito :: encode_canonical ( & open ) . expect ( "encode canonical STARK wrapper" ) , ) ; let error = validate_soracloud_fhe_stark_native_air_binding ( label , FHE_INPUT_ADMISSION_BACKEND , & envelope , statement_hash , ) . expect_err ( "alternate native STARK envelope must be rejected" ) ; assert ! ( error . to_string ( ) . contains ( "non-canonical encoding" ) , "{label} alternate native envelope returned the wrong error: {error}" ) ; } let label = "FHE full-bootstrap execution proof" ; let error = validate_soracloud_fhe_full_bootstrap_native_air_statement_binding_v1 ( label , & alternate_native , statement_hash , iroha_crypto :: fhe_bfv :: BFV_FULL_BOOTSTRAP_NATIVE_STARK_AIR_TRANSCRIPT_LABEL_V1 , iroha_crypto :: fhe_bfv :: BFV_FULL_BOOTSTRAP_CIRCUIT_ID_V1 , ) . expect_err ( "alternate full-bootstrap native STARK envelope must be rejected" ) ; assert ! ( error . to_string ( ) . contains ( "non-canonical encoding" ) , "{label} alternate native envelope returned the wrong error: {error}" ) ; });
 
     #[cfg(feature = "zk-stark")]
     fn canonical_stark_verifier_key_box(
@@ -19880,109 +19210,7 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_proof_families_reject_alternate_verifier_key_layouts() {
-        for (label, circuit_id) in [
-            (
-                "FHE input admission",
-                SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
-            ),
-            (
-                "FHE public-key",
-                SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
-            ),
-            (
-                "FHE bootstrap-key",
-                SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
-            ),
-        ] {
-            validate_soracloud_fhe_stark_verifier_key_payload(
-                label,
-                &canonical_stark_verifier_key_box(circuit_id),
-                circuit_id,
-            )
-            .expect("canonical STARK verifier key must validate");
-            let error = validate_soracloud_fhe_stark_verifier_key_payload(
-                label,
-                &alternate_stark_verifier_key_box(circuit_id),
-                circuit_id,
-            )
-            .expect_err("alternate-layout STARK verifier key must be rejected");
-            assert!(
-                error.to_string().contains("non-canonical encoding"),
-                "{label} alternate verifier key returned the wrong error: {error}"
-            );
-        }
-
-        let execution_circuit_id = SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1;
-        let mut canonical_execution = canonical_stark_verifier_key_box(execution_circuit_id);
-        validate_governed_full_bootstrap_execution_stark_verifier_key_payload(
-            &mut canonical_execution,
-        )
-        .expect("canonical execution-proof verifier key must validate");
-        let mut alternate_execution = alternate_stark_verifier_key_box(execution_circuit_id);
-        let execution_error =
-            validate_governed_full_bootstrap_execution_stark_verifier_key_payload(
-                &mut alternate_execution,
-            )
-            .expect_err("alternate execution-proof verifier key must be rejected");
-        assert!(
-            execution_error
-                .to_string()
-                .contains("non-canonical encoding"),
-            "execution-proof alternate verifier key returned the wrong error: {execution_error}"
-        );
-
-        let native_bytes =
-            iroha_crypto::fhe_bfv::encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1(
-                execution_circuit_id,
-            )
-            .expect("encode governed native execution verifier key");
-        let native_payload: iroha_crypto::fhe_bfv::BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 =
-            norito::decode_canonical(&native_bytes)
-                .expect("decode governed native execution verifier key");
-        let mut alternate_native = iroha_data_model::proof::VerifyingKeyBox::new(
-            FHE_INPUT_ADMISSION_BACKEND.to_owned(),
-            encode_alternate_norito_layout(&native_payload),
-        );
-        let native_error = validate_governed_full_bootstrap_execution_stark_verifier_key_payload(
-            &mut alternate_native,
-        )
-        .expect_err("alternate governed native verifier key must be rejected");
-        assert!(
-            native_error.to_string().contains("non-canonical encoding"),
-            "native alternate verifier key returned the wrong error: {native_error}"
-        );
-
-        let mut expected_native = iroha_data_model::proof::VerifyingKeyBox::new(
-            FHE_INPUT_ADMISSION_BACKEND.to_owned(),
-            native_bytes.clone(),
-        );
-        validate_governed_full_bootstrap_execution_stark_verifier_key_payload(&mut expected_native)
-            .expect("canonical governed native verifier key must validate");
-        let mut under_alternate_ambient = iroha_data_model::proof::VerifyingKeyBox::new(
-            FHE_INPUT_ADMISSION_BACKEND.to_owned(),
-            native_bytes,
-        );
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        {
-            let _guard = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            validate_governed_full_bootstrap_execution_stark_verifier_key_payload(
-                &mut under_alternate_ambient,
-            )
-            .expect("governed native verifier key must validate under alternate ambient layout");
-        }
-        assert_eq!(under_alternate_ambient.bytes, expected_native.bytes);
-        assert!(
-            norito::decode_canonical::<crate::zk_stark::StarkFriVerifyingKeyV1>(
-                &under_alternate_ambient.bytes
-            )
-            .is_ok(),
-            "normalized governed verifier key must use canonical core STARK bytes"
-        );
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0012, "soracloud_fhe_proof_families_reject_alternate_verifier_key_layouts", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "c0a3c02ced40e131311536252704b682240d173a5cefc5471a71c42af66f171f", "60393de715967ae5d2174c687e2d34f8d2d89ea59dd21271014be9660266bebb" => { for ( label , circuit_id ) in [ ( "FHE input admission" , SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 , ) , ( "FHE public-key" , SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 , ) , ( "FHE bootstrap-key" , SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 , ) , ] { validate_soracloud_fhe_stark_verifier_key_payload ( label , & canonical_stark_verifier_key_box ( circuit_id ) , circuit_id , ) . expect ( "canonical STARK verifier key must validate" ) ; let error = validate_soracloud_fhe_stark_verifier_key_payload ( label , & alternate_stark_verifier_key_box ( circuit_id ) , circuit_id , ) . expect_err ( "alternate-layout STARK verifier key must be rejected" ) ; assert ! ( error . to_string ( ) . contains ( "non-canonical encoding" ) , "{label} alternate verifier key returned the wrong error: {error}" ) ; } let execution_circuit_id = SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 ; let mut canonical_execution = canonical_stark_verifier_key_box ( execution_circuit_id ) ; validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut canonical_execution , ) . expect ( "canonical execution-proof verifier key must validate" ) ; let mut alternate_execution = alternate_stark_verifier_key_box ( execution_circuit_id ) ; let execution_error = validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut alternate_execution , ) . expect_err ( "alternate execution-proof verifier key must be rejected" ) ; assert ! ( execution_error . to_string ( ) . contains ( "non-canonical encoding" ) , "execution-proof alternate verifier key returned the wrong error: {execution_error}" ) ; let native_bytes = iroha_crypto :: fhe_bfv :: encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1 ( execution_circuit_id , ) . expect ( "encode governed native execution verifier key" ) ; let native_payload : iroha_crypto :: fhe_bfv :: BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 = norito :: decode_canonical ( & native_bytes ) . expect ( "decode governed native execution verifier key" ) ; let mut alternate_native = iroha_data_model :: proof :: VerifyingKeyBox :: new ( FHE_INPUT_ADMISSION_BACKEND . to_owned ( ) , encode_alternate_norito_layout ( & native_payload ) , ) ; let native_error = validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut alternate_native , ) . expect_err ( "alternate governed native verifier key must be rejected" ) ; assert ! ( native_error . to_string ( ) . contains ( "non-canonical encoding" ) , "native alternate verifier key returned the wrong error: {native_error}" ) ; let mut expected_native = iroha_data_model :: proof :: VerifyingKeyBox :: new ( FHE_INPUT_ADMISSION_BACKEND . to_owned ( ) , native_bytes . clone ( ) , ) ; validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut expected_native ) . expect ( "canonical governed native verifier key must validate" ) ; let mut under_alternate_ambient = iroha_data_model :: proof :: VerifyingKeyBox :: new ( FHE_INPUT_ADMISSION_BACKEND . to_owned ( ) , native_bytes , ) ; let alternate_flags = norito :: core :: default_encode_flags ( ) ^ norito :: core :: header_flags :: COMPACT_LEN ; { let _guard = norito :: core :: DecodeFlagsGuard :: enter ( alternate_flags ) ; validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut under_alternate_ambient , ) . expect ( "governed native verifier key must validate under alternate ambient layout" ) ; } assert_eq ! ( under_alternate_ambient . bytes , expected_native . bytes ) ; assert ! ( norito :: decode_canonical :: < crate :: zk_stark :: StarkFriVerifyingKeyV1 > ( & under_alternate_ambient . bytes ) . is_ok ( ) , "normalized governed verifier key must use canonical core STARK bytes" ) ; });
 
     #[cfg(feature = "zk-stark")]
     fn canonical_verifier_key_artifact_bytes_with_nested_material(
@@ -20003,133 +19231,7 @@ mod tests {
         norito::encode_canonical(&outer).expect("encode canonical verifier-key artifact")
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn governed_full_bootstrap_verifier_artifact_rejects_each_alternate_nested_layout() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let artifacts = sample_full_bootstrap_circuit_artifacts(&params);
-        validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts(
-            &artifacts.verifier_key,
-        )
-        .expect("canonical governed verifier-key artifact must validate");
-
-        let outer: iroha_crypto::fhe_bfv::BfvFullBootstrapCircuitArtifactPayloadV1 =
-            norito::decode_canonical(&artifacts.verifier_key)
-                .expect("decode canonical verifier-key artifact");
-        let key: iroha_crypto::fhe_bfv::BfvFullBootstrapProofKeyV1 =
-            norito::decode_canonical(&outer.payload)
-                .expect("decode canonical verifier-key payload");
-        let material_envelope: iroha_crypto::fhe_bfv::BfvFullBootstrapProofKeyMaterialEnvelopeV1 =
-            norito::decode_canonical(&key.key_material)
-                .expect("decode canonical verifier-key material envelope");
-        let native_material: iroha_crypto::fhe_bfv::BfvFullBootstrapNativeProofKeyMaterialV1 =
-            norito::decode_canonical(&material_envelope.native_key_material)
-                .expect("decode canonical native verifier-key material");
-        let native_payload:
-            iroha_crypto::fhe_bfv::BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 =
-            norito::decode_canonical(&native_material.native_payload)
-                .expect("decode canonical governed native verifier-key payload");
-
-        let mut outer_with_alternate_key = outer.clone();
-        outer_with_alternate_key.payload = encode_alternate_norito_layout(&key);
-
-        let mut key_with_alternate_envelope = key.clone();
-        key_with_alternate_envelope.key_material =
-            encode_alternate_norito_layout(&material_envelope);
-        let mut outer_with_alternate_envelope = outer.clone();
-        outer_with_alternate_envelope.payload =
-            norito::encode_canonical(&key_with_alternate_envelope)
-                .expect("encode canonical outer verifier-key payload");
-
-        let mut envelope_with_alternate_native = material_envelope.clone();
-        envelope_with_alternate_native.native_key_material =
-            encode_alternate_norito_layout(&native_material);
-        let mut key_with_alternate_native = key.clone();
-        key_with_alternate_native.key_material =
-            norito::encode_canonical(&envelope_with_alternate_native)
-                .expect("encode canonical verifier-key material envelope");
-        let mut outer_with_alternate_native = outer.clone();
-        outer_with_alternate_native.payload = norito::encode_canonical(&key_with_alternate_native)
-            .expect("encode canonical outer verifier-key payload");
-
-        let mut native_with_alternate_payload = native_material.clone();
-        native_with_alternate_payload.native_payload =
-            encode_alternate_norito_layout(&native_payload);
-        let alternate_native_payload_artifact =
-            canonical_verifier_key_artifact_bytes_with_nested_material(
-                &outer,
-                &key,
-                &material_envelope,
-                &native_with_alternate_payload,
-            );
-
-        let alternate_artifacts = [
-            ("artifact", encode_alternate_norito_layout(&outer)),
-            (
-                "proof-key payload",
-                norito::encode_canonical(&outer_with_alternate_key)
-                    .expect("encode canonical outer artifact"),
-            ),
-            (
-                "material envelope",
-                norito::encode_canonical(&outer_with_alternate_envelope)
-                    .expect("encode canonical outer artifact"),
-            ),
-            (
-                "native material",
-                norito::encode_canonical(&outer_with_alternate_native)
-                    .expect("encode canonical outer artifact"),
-            ),
-            ("native payload", alternate_native_payload_artifact),
-        ];
-        for (layout, bytes) in alternate_artifacts {
-            let error =
-                validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts(
-                    &bytes,
-                )
-                .expect_err("alternate governed verifier-key layout must be rejected");
-            assert!(
-                error.to_string().contains("non-canonical encoding"),
-                "alternate {layout} returned the wrong error: {error}"
-            );
-        }
-
-        let core_payload = canonical_stark_verifier_key_box(
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
-        )
-        .bytes;
-        let mut native_with_core_payload = native_material.clone();
-        native_with_core_payload.native_payload = core_payload.clone();
-        let canonical_core_artifact = canonical_verifier_key_artifact_bytes_with_nested_material(
-            &outer,
-            &key,
-            &material_envelope,
-            &native_with_core_payload,
-        );
-        validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts(
-            &canonical_core_artifact,
-        )
-        .expect("the distinct governed core verifier-key format must remain supported");
-
-        let core_payload: crate::zk_stark::StarkFriVerifyingKeyV1 =
-            norito::decode_canonical(&core_payload).expect("decode canonical core verifier key");
-        native_with_core_payload.native_payload = encode_alternate_norito_layout(&core_payload);
-        let alternate_core_artifact = canonical_verifier_key_artifact_bytes_with_nested_material(
-            &outer,
-            &key,
-            &material_envelope,
-            &native_with_core_payload,
-        );
-        let error =
-            validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts(
-                &alternate_core_artifact,
-            )
-            .expect_err("alternate governed core verifier-key layout must be rejected");
-        assert!(
-            error.to_string().contains("non-canonical encoding"),
-            "alternate governed core verifier-key payload returned the wrong error: {error}"
-        );
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0013, "governed_full_bootstrap_verifier_artifact_rejects_each_alternate_nested_layout", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "563034680c9fc1aa36762efb53d6dc1891ead52a2827051274d9fd9e808a0106", "4767b78cbf1f4fe0de4e7d257abf65dd8705d52f430cf4e668e21b553eaaa317" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let artifacts = sample_full_bootstrap_circuit_artifacts ( & params ) ; validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts ( & artifacts . verifier_key , ) . expect ( "canonical governed verifier-key artifact must validate" ) ; let outer : iroha_crypto :: fhe_bfv :: BfvFullBootstrapCircuitArtifactPayloadV1 = norito :: decode_canonical ( & artifacts . verifier_key ) . expect ( "decode canonical verifier-key artifact" ) ; let key : iroha_crypto :: fhe_bfv :: BfvFullBootstrapProofKeyV1 = norito :: decode_canonical ( & outer . payload ) . expect ( "decode canonical verifier-key payload" ) ; let material_envelope : iroha_crypto :: fhe_bfv :: BfvFullBootstrapProofKeyMaterialEnvelopeV1 = norito :: decode_canonical ( & key . key_material ) . expect ( "decode canonical verifier-key material envelope" ) ; let native_material : iroha_crypto :: fhe_bfv :: BfvFullBootstrapNativeProofKeyMaterialV1 = norito :: decode_canonical ( & material_envelope . native_key_material ) . expect ( "decode canonical native verifier-key material" ) ; let native_payload : iroha_crypto :: fhe_bfv :: BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 = norito :: decode_canonical ( & native_material . native_payload ) . expect ( "decode canonical governed native verifier-key payload" ) ; let mut outer_with_alternate_key = outer . clone ( ) ; outer_with_alternate_key . payload = encode_alternate_norito_layout ( & key ) ; let mut key_with_alternate_envelope = key . clone ( ) ; key_with_alternate_envelope . key_material = encode_alternate_norito_layout ( & material_envelope ) ; let mut outer_with_alternate_envelope = outer . clone ( ) ; outer_with_alternate_envelope . payload = norito :: encode_canonical ( & key_with_alternate_envelope ) . expect ( "encode canonical outer verifier-key payload" ) ; let mut envelope_with_alternate_native = material_envelope . clone ( ) ; envelope_with_alternate_native . native_key_material = encode_alternate_norito_layout ( & native_material ) ; let mut key_with_alternate_native = key . clone ( ) ; key_with_alternate_native . key_material = norito :: encode_canonical ( & envelope_with_alternate_native ) . expect ( "encode canonical verifier-key material envelope" ) ; let mut outer_with_alternate_native = outer . clone ( ) ; outer_with_alternate_native . payload = norito :: encode_canonical ( & key_with_alternate_native ) . expect ( "encode canonical outer verifier-key payload" ) ; let mut native_with_alternate_payload = native_material . clone ( ) ; native_with_alternate_payload . native_payload = encode_alternate_norito_layout ( & native_payload ) ; let alternate_native_payload_artifact = canonical_verifier_key_artifact_bytes_with_nested_material ( & outer , & key , & material_envelope , & native_with_alternate_payload , ) ; let alternate_artifacts = [ ( "artifact" , encode_alternate_norito_layout ( & outer ) ) , ( "proof-key payload" , norito :: encode_canonical ( & outer_with_alternate_key ) . expect ( "encode canonical outer artifact" ) , ) , ( "material envelope" , norito :: encode_canonical ( & outer_with_alternate_envelope ) . expect ( "encode canonical outer artifact" ) , ) , ( "native material" , norito :: encode_canonical ( & outer_with_alternate_native ) . expect ( "encode canonical outer artifact" ) , ) , ( "native payload" , alternate_native_payload_artifact ) , ] ; for ( layout , bytes ) in alternate_artifacts { let error = validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts ( & bytes , ) . expect_err ( "alternate governed verifier-key layout must be rejected" ) ; assert ! ( error . to_string ( ) . contains ( "non-canonical encoding" ) , "alternate {layout} returned the wrong error: {error}" ) ; } let core_payload = canonical_stark_verifier_key_box ( SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 , ) . bytes ; let mut native_with_core_payload = native_material . clone ( ) ; native_with_core_payload . native_payload = core_payload . clone ( ) ; let canonical_core_artifact = canonical_verifier_key_artifact_bytes_with_nested_material ( & outer , & key , & material_envelope , & native_with_core_payload , ) ; validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts ( & canonical_core_artifact , ) . expect ( "the distinct governed core verifier-key format must remain supported" ) ; let core_payload : crate :: zk_stark :: StarkFriVerifyingKeyV1 = norito :: decode_canonical ( & core_payload ) . expect ( "decode canonical core verifier key" ) ; native_with_core_payload . native_payload = encode_alternate_norito_layout ( & core_payload ) ; let alternate_core_artifact = canonical_verifier_key_artifact_bytes_with_nested_material ( & outer , & key , & material_envelope , & native_with_core_payload , ) ; let error = validate_governed_full_bootstrap_execution_verifier_key_artifact_canonical_layouts ( & alternate_core_artifact , ) . expect_err ( "alternate governed core verifier-key layout must be rejected" ) ; assert ! ( error . to_string ( ) . contains ( "non-canonical encoding" ) , "alternate governed core verifier-key payload returned the wrong error: {error}" ) ; });
 
     fn sample_fhe_input_admission_attachment(
         proof_box: iroha_data_model::proof::ProofBox,
@@ -21082,7 +20184,7 @@ mod tests {
         let archive_bytes =
             iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_archive_bytes_v1(&archive_body)
                 .expect("sample external-review archive bytes");
-        iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_external_review_package_and_digest_v1(
+        let build = iroha_crypto::fhe_bfv::build_bfv_full_bootstrap_release_audit_package_v1(
             params,
             material,
             artifacts,
@@ -21091,7 +20193,8 @@ mod tests {
             "sora-zk-audit-wg-2026",
             reviewer_key_pair.private_key(),
         )
-        .expect("sample external-review full-bootstrap release audit package and digest")
+        .expect("sample external-review full-bootstrap release audit package and digests");
+        (build.package, build.digests.package_digest)
     }
 
     fn release_audit_package_digest_alias_cases(
@@ -22869,111 +21972,9 @@ mod tests {
         assert_invalid_parameter_contains(err, "proof bytes are empty");
     }
 
-    #[test]
-    fn fhe_input_admission_envelope_rejects_public_input_shape_replay() {
-        let service_name: Name = "portal".parse().expect("valid service name");
-        let binding_name: Name = "vault".parse().expect("valid binding name");
-        let state_key = "/state/private/input-public-input-shape-replay";
-        let payload = sample_fhe_payload(b"alice", b"seed-proof-public-input-shape-replay");
-        let governance_tx_hash = Hash::new(b"gov-fhe-input-proof-public-input-shape-replay");
-        let residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        let admission_proof = sample_fhe_input_admission_proof(
-            &service_name,
-            &binding_name,
-            state_key,
-            &payload,
-            governance_tx_hash,
-            residual_bound,
-        );
-        let envelope =
-            proof_attachment_envelope(&admission_proof.proof).expect("decode sample envelope");
-        let statement = <[u8; Hash::LENGTH]>::from(admission_proof.statement_hash);
-        let other_statement =
-            <[u8; Hash::LENGTH]>::from(Hash::new(b"surplus-input-admission-public-input"));
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0014, "fhe_input_admission_envelope_rejects_public_input_shape_replay", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "d027d7fc626e83d12fa243818ec4c7bfdaf135b281742570b024e2cd15333321", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let service_name : Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid binding name" ) ; let state_key = "/state/private/input-public-input-shape-replay" ; let payload = sample_fhe_payload ( b"alice" , b"seed-proof-public-input-shape-replay" ) ; let governance_tx_hash = Hash :: new ( b"gov-fhe-input-proof-public-input-shape-replay" ) ; let residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; let admission_proof = sample_fhe_input_admission_proof ( & service_name , & binding_name , state_key , & payload , governance_tx_hash , residual_bound , ) ; let envelope = proof_attachment_envelope ( & admission_proof . proof ) . expect ( "decode sample envelope" ) ; let statement = < [ u8 ; Hash :: LENGTH ] > :: from ( admission_proof . statement_hash ) ; let other_statement = < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( b"surplus-input-admission-public-input" ) ) ; let assert_public_inputs_rejected = | label : & str , public_inputs : Vec < Vec < [ u8 ; Hash :: LENGTH ] > > | { let mut replay_envelope = envelope . clone ( ) ; let mut replay_open = norito :: decode_from_bytes :: < StarkFriOpenProofV1 > ( & replay_envelope . proof_bytes ) . expect ( "decode sample input admission STARK wrapper" ) ; replay_open . public_inputs = public_inputs ; replay_envelope . proof_bytes = norito :: to_bytes ( & replay_open ) . expect ( "encode replay-shaped STARK wrapper" ) ; let replay_attachment = sample_fhe_input_admission_attachment_with_envelope ( & admission_proof . proof , & replay_envelope , ) ; let err = validate_soracloud_fhe_input_admission_envelope ( & replay_attachment , & replay_envelope , admission_proof . statement_hash , ) . expect_err ( label ) ; assert_invalid_parameter_contains ( err , "public inputs do not match statement hash" ) ; } ; assert_public_inputs_rejected ( "input admission extra public-input row must fail before backend dispatch" , vec ! [ vec ! [ statement ] , vec ! [ other_statement ] ] , ) ; assert_public_inputs_rejected ( "input admission extra public-input column must fail before backend dispatch" , vec ! [ vec ! [ statement , other_statement ] ] , ) ; assert_public_inputs_rejected ( "input admission duplicate public-input statement must fail before backend dispatch" , vec ! [ vec ! [ statement ] , vec ! [ statement ] ] , ) ; });
 
-        let assert_public_inputs_rejected =
-            |label: &str, public_inputs: Vec<Vec<[u8; Hash::LENGTH]>>| {
-                let mut replay_envelope = envelope.clone();
-                let mut replay_open =
-                    norito::decode_from_bytes::<StarkFriOpenProofV1>(&replay_envelope.proof_bytes)
-                        .expect("decode sample input admission STARK wrapper");
-                replay_open.public_inputs = public_inputs;
-                replay_envelope.proof_bytes =
-                    norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
-                let replay_attachment = sample_fhe_input_admission_attachment_with_envelope(
-                    &admission_proof.proof,
-                    &replay_envelope,
-                );
-                let err = validate_soracloud_fhe_input_admission_envelope(
-                    &replay_attachment,
-                    &replay_envelope,
-                    admission_proof.statement_hash,
-                )
-                .expect_err(label);
-                assert_invalid_parameter_contains(err, "public inputs do not match statement hash");
-            };
-        assert_public_inputs_rejected(
-            "input admission extra public-input row must fail before backend dispatch",
-            vec![vec![statement], vec![other_statement]],
-        );
-        assert_public_inputs_rejected(
-            "input admission extra public-input column must fail before backend dispatch",
-            vec![vec![statement, other_statement]],
-        );
-        assert_public_inputs_rejected(
-            "input admission duplicate public-input statement must fail before backend dispatch",
-            vec![vec![statement], vec![statement]],
-        );
-    }
-
-    #[test]
-    fn fhe_bootstrap_key_envelope_rejects_public_input_shape_replay() {
-        let bootstrap_proof = sample_fhe_bootstrap_key_proof(
-            Hash::new(b"bootstrap-public-input-shape-replay"),
-            [0x52; Hash::LENGTH],
-        );
-        let envelope = bootstrap_key_proof_attachment_envelope(&bootstrap_proof.proof)
-            .expect("decode bootstrap-key envelope");
-        let statement = <[u8; Hash::LENGTH]>::from(bootstrap_proof.statement_hash);
-        let other_statement =
-            <[u8; Hash::LENGTH]>::from(Hash::new(b"surplus-bootstrap-key-public-input"));
-
-        let assert_public_inputs_rejected =
-            |label: &str, public_inputs: Vec<Vec<[u8; Hash::LENGTH]>>| {
-                let mut replay_envelope = envelope.clone();
-                let mut replay_open =
-                    norito::decode_from_bytes::<StarkFriOpenProofV1>(&replay_envelope.proof_bytes)
-                        .expect("decode sample bootstrap-key STARK wrapper");
-                replay_open.public_inputs = public_inputs;
-                replay_envelope.proof_bytes =
-                    norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
-                let replay_attachment = sample_fhe_bootstrap_key_attachment_with_envelope(
-                    &bootstrap_proof.proof,
-                    &replay_envelope,
-                );
-                let err = validate_soracloud_fhe_bootstrap_key_proof_envelope(
-                    &replay_attachment,
-                    &replay_envelope,
-                    bootstrap_proof.statement_hash,
-                )
-                .expect_err(label);
-                assert_invalid_parameter_contains(err, "public inputs do not match statement hash");
-            };
-        assert_public_inputs_rejected(
-            "bootstrap-key extra public-input row must fail before backend dispatch",
-            vec![vec![statement], vec![other_statement]],
-        );
-        assert_public_inputs_rejected(
-            "bootstrap-key extra public-input column must fail before backend dispatch",
-            vec![vec![statement, other_statement]],
-        );
-        assert_public_inputs_rejected(
-            "bootstrap-key duplicate public-input statement must fail before backend dispatch",
-            vec![vec![statement], vec![statement]],
-        );
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0015, "fhe_bootstrap_key_envelope_rejects_public_input_shape_replay", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "85963cace9cdd30ff5d199d5da8a9966389de56260dfc6f434ed7e3a62b45726", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let bootstrap_proof = sample_fhe_bootstrap_key_proof ( Hash :: new ( b"bootstrap-public-input-shape-replay" ) , [ 0x52 ; Hash :: LENGTH ] , ) ; let envelope = bootstrap_key_proof_attachment_envelope ( & bootstrap_proof . proof ) . expect ( "decode bootstrap-key envelope" ) ; let statement = < [ u8 ; Hash :: LENGTH ] > :: from ( bootstrap_proof . statement_hash ) ; let other_statement = < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( b"surplus-bootstrap-key-public-input" ) ) ; let assert_public_inputs_rejected = | label : & str , public_inputs : Vec < Vec < [ u8 ; Hash :: LENGTH ] > > | { let mut replay_envelope = envelope . clone ( ) ; let mut replay_open = norito :: decode_from_bytes :: < StarkFriOpenProofV1 > ( & replay_envelope . proof_bytes ) . expect ( "decode sample bootstrap-key STARK wrapper" ) ; replay_open . public_inputs = public_inputs ; replay_envelope . proof_bytes = norito :: to_bytes ( & replay_open ) . expect ( "encode replay-shaped STARK wrapper" ) ; let replay_attachment = sample_fhe_bootstrap_key_attachment_with_envelope ( & bootstrap_proof . proof , & replay_envelope , ) ; let err = validate_soracloud_fhe_bootstrap_key_proof_envelope ( & replay_attachment , & replay_envelope , bootstrap_proof . statement_hash , ) . expect_err ( label ) ; assert_invalid_parameter_contains ( err , "public inputs do not match statement hash" ) ; } ; assert_public_inputs_rejected ( "bootstrap-key extra public-input row must fail before backend dispatch" , vec ! [ vec ! [ statement ] , vec ! [ other_statement ] ] , ) ; assert_public_inputs_rejected ( "bootstrap-key extra public-input column must fail before backend dispatch" , vec ! [ vec ! [ statement , other_statement ] ] , ) ; assert_public_inputs_rejected ( "bootstrap-key duplicate public-input statement must fail before backend dispatch" , vec ! [ vec ! [ statement ] , vec ! [ statement ] ] , ) ; });
 
     #[test]
     fn soracloud_fhe_proof_envelopes_reject_all_zero_native_stark_payloads() {
@@ -24757,13 +23758,8 @@ mod tests {
 
     #[test]
     fn fhe_input_admission_proof_binds_actual_payload_metadata() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let service_name: Name = "portal".parse().expect("valid service name");
         let binding_name: Name = "vault".parse().expect("valid binding name");
@@ -24940,13 +23936,8 @@ mod tests {
 
     #[test]
     fn fhe_input_admission_bounded_proof_rejects_exact_mode_replay() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let service_name: Name = "portal".parse().expect("valid service name");
         let binding_name: Name = "vault".parse().expect("valid binding name");
@@ -24996,13 +23987,8 @@ mod tests {
     #[test]
     fn fhe_input_admission_backend_requires_attachment_bindings_before_verifier_lookup()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let service_name: Name = "portal".parse().expect("valid service name");
         let binding_name: Name = "vault".parse().expect("valid binding name");
@@ -25173,13 +24159,8 @@ mod tests {
     #[test]
     fn fhe_input_admission_backend_rejects_verifier_record_gas_schedule_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let vk_box = sample_fhe_input_admission_unchecked_vk_box();
         let (vk_id, vk_commitment) = install_fhe_input_admission_verifier_record(&mut stx, vk_box);
@@ -25395,183 +24376,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_governance_enforces_exact_scope_and_monotonic_lifecycle()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let bundle = sample_bundle("portal", "1.0.0", 0);
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: Name = "portal".parse().expect("valid service name");
-        let policy = sample_fhe_policy();
-        let policy_name = policy.policy_name.clone();
-        let material_v1 = sample_governed_fhe_material(
-            &service_name,
-            NonZeroU32::new(1).expect("nonzero"),
-            policy.clone(),
-            sample_fhe_param_set(),
-            sample_bfv_evaluation_key_bundle(),
-            sample_bfv_refresh_transcript(),
-            None,
-        );
-        let register = || isi::RegisterSoracloudFhePolicy {
-            service_name: service_name.clone(),
-            material: material_v1.clone(),
-            provenance: fhe_policy_register_provenance(&service_name, &material_v1),
-        };
-        set_current_transaction_hash(&mut stx, b"fhe-policy-register-v1");
-        let err = register()
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("generic Soracloud management permission must not govern FHE material");
-        assert_invariant_contains(err, CAN_GOVERN_SORACLOUD_FHE_PERMISSION);
-        assert!(
-            stx.world
-                .soracloud_service_deployments
-                .get(&service_name)
-                .expect("deployment")
-                .fhe_policy_records
-                .is_empty(),
-            "authorization failure must not mutate governed policy state"
-        );
-
-        let wrong_service: Name = "other-service".parse().expect("valid service name");
-        grant_fhe_governance_permission(&mut stx, &wrong_service, &policy_name)?;
-        let err = register()
-            .execute(&ALICE_ID, &mut stx)
-            .expect_err("FHE governance permission must match the exact service and policy");
-        assert_invariant_contains(err, CAN_GOVERN_SORACLOUD_FHE_PERMISSION);
-
-        grant_fhe_governance_permission(&mut stx, &service_name, &policy_name)?;
-        let mut drifted_material = material_v1.clone();
-        drifted_material
-            .governance_bundle
-            .param_set
-            .parameter_digest = Hash::new(b"unregistered governed BFV parameter profile");
-        drifted_material.material_digest = drifted_material
-            .computed_material_digest()
-            .expect("recompute drifted governed material digest");
-        let err = isi::RegisterSoracloudFhePolicy {
-            service_name: service_name.clone(),
-            provenance: fhe_policy_register_provenance(&service_name, &drifted_material),
-            material: drifted_material,
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("governance admission must reject an unregistered parameter profile");
-        assert_invalid_parameter_contains(err, "registered BFV profile");
-        assert!(
-            stx.world
-                .soracloud_service_deployments
-                .get(&service_name)
-                .expect("deployment")
-                .fhe_policy_records
-                .is_empty(),
-            "parameter admission failure must not mutate governed policy state"
-        );
-
-        let register_hash = set_current_transaction_hash(&mut stx, b"fhe-policy-register-v1");
-        register().execute(&ALICE_ID, &mut stx)?;
-        let reference_v1 = material_v1.policy_reference();
-        let deployment = stx
-            .world
-            .soracloud_service_deployments
-            .get(&service_name)
-            .expect("deployment");
-        let (_, admitted_hash) = resolve_active_soracloud_fhe_material(deployment, &reference_v1)?;
-        assert_eq!(admitted_hash, register_hash);
-
-        let material_v2 = sample_governed_fhe_material(
-            &service_name,
-            NonZeroU32::new(2).expect("nonzero"),
-            policy,
-            sample_fhe_param_set(),
-            sample_bfv_evaluation_key_bundle(),
-            sample_bfv_refresh_transcript(),
-            None,
-        );
-        let reference_v2 = material_v2.policy_reference();
-        let rotate_hash = set_current_transaction_hash(&mut stx, b"fhe-policy-rotate-v2");
-        isi::RotateSoracloudFhePolicy {
-            service_name: service_name.clone(),
-            expected_active: reference_v1.clone(),
-            material: material_v2.clone(),
-            provenance: fhe_policy_rotate_provenance(&service_name, &reference_v1, &material_v2),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        let record = &stx
-            .world
-            .soracloud_service_deployments
-            .get(&service_name)
-            .expect("deployment")
-            .fhe_policy_records[&policy_name];
-        assert_eq!(record.active_version, Some(reference_v2.version));
-        assert_eq!(
-            record.versions[&reference_v1.version].lifecycle,
-            SoracloudFhePolicyVersionLifecycleV1::Superseded
-        );
-        assert_eq!(
-            record.versions[&reference_v1.version].deactivated_by_transaction_hash,
-            Some(rotate_hash)
-        );
-        assert_eq!(
-            record.versions[&reference_v2.version].admitted_by_transaction_hash,
-            rotate_hash
-        );
-        let err = resolve_active_soracloud_fhe_material(
-            stx.world
-                .soracloud_service_deployments
-                .get(&service_name)
-                .expect("deployment"),
-            &reference_v1,
-        )
-        .expect_err("superseded material must never be runnable");
-        assert_invariant_contains(err, "not the exact active version");
-
-        let revoke_hash = set_current_transaction_hash(&mut stx, b"fhe-policy-revoke-v2");
-        isi::RevokeSoracloudFhePolicy {
-            service_name: service_name.clone(),
-            expected_active: reference_v2.clone(),
-            provenance: fhe_policy_revoke_provenance(&service_name, &reference_v2),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        let record = &stx
-            .world
-            .soracloud_service_deployments
-            .get(&service_name)
-            .expect("deployment")
-            .fhe_policy_records[&policy_name];
-        assert_eq!(record.active_version, None);
-        assert_eq!(
-            record.versions[&reference_v2.version].lifecycle,
-            SoracloudFhePolicyVersionLifecycleV1::Revoked
-        );
-        assert_eq!(
-            record.versions[&reference_v2.version].deactivated_by_transaction_hash,
-            Some(revoke_hash)
-        );
-        let err = resolve_active_soracloud_fhe_material(
-            stx.world
-                .soracloud_service_deployments
-                .get(&service_name)
-                .expect("deployment"),
-            &reference_v2,
-        )
-        .expect_err("revoked material must never be runnable");
-        assert_invariant_contains(err, "not the exact active version");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0016, "soracloud_fhe_governance_enforces_exact_scope_and_monotonic_lifecycle", "39829a7f0726cf08963ae6ffc4e38519dab25a4cbc0cb79356d4431b34b249be", "61f24a4d4e880537b61c12e7791aa2932bfec58be8a17ad16a31cec3813aaaf2", "5ca4d9fcd4d9a913080aca47e3e6580d9a096f513cdc1b2be6152e0ccc91cb37" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let policy = sample_fhe_policy ( ) ; let policy_name = policy . policy_name . clone ( ) ; let material_v1 = sample_governed_fhe_material ( & service_name , NonZeroU32 :: new ( 1 ) . expect ( "nonzero" ) , policy . clone ( ) , sample_fhe_param_set ( ) , sample_bfv_evaluation_key_bundle ( ) , sample_bfv_refresh_transcript ( ) , None , ) ; let register = | | isi :: RegisterSoracloudFhePolicy { service_name : service_name . clone ( ) , material : material_v1 . clone ( ) , provenance : fhe_policy_register_provenance ( & service_name , & material_v1 ) , } ; set_current_transaction_hash ( & mut stx , b"fhe-policy-register-v1" ) ; let err = register ( ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "generic Soracloud management permission must not govern FHE material" ) ; assert_invariant_contains ( err , CAN_GOVERN_SORACLOUD_FHE_PERMISSION ) ; assert ! ( stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) . fhe_policy_records . is_empty ( ) , "authorization failure must not mutate governed policy state" ) ; let wrong_service : Name = "other-service" . parse ( ) . expect ( "valid service name" ) ; grant_fhe_governance_permission ( & mut stx , & wrong_service , & policy_name ) ? ; let err = register ( ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "FHE governance permission must match the exact service and policy" ) ; assert_invariant_contains ( err , CAN_GOVERN_SORACLOUD_FHE_PERMISSION ) ; grant_fhe_governance_permission ( & mut stx , & service_name , & policy_name ) ? ; let mut drifted_material = material_v1 . clone ( ) ; drifted_material . governance_bundle . param_set . parameter_digest = Hash :: new ( b"unregistered governed BFV parameter profile" ) ; drifted_material . material_digest = drifted_material . computed_material_digest ( ) . expect ( "recompute drifted governed material digest" ) ; let err = isi :: RegisterSoracloudFhePolicy { service_name : service_name . clone ( ) , provenance : fhe_policy_register_provenance ( & service_name , & drifted_material ) , material : drifted_material , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "governance admission must reject an unregistered parameter profile" ) ; assert_invalid_parameter_contains ( err , "registered BFV profile" ) ; assert ! ( stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) . fhe_policy_records . is_empty ( ) , "parameter admission failure must not mutate governed policy state" ) ; let register_hash = set_current_transaction_hash ( & mut stx , b"fhe-policy-register-v1" ) ; register ( ) . execute ( & ALICE_ID , & mut stx ) ? ; let reference_v1 = material_v1 . policy_reference ( ) ; let deployment = stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) ; let ( _ , admitted_hash ) = resolve_active_soracloud_fhe_material ( deployment , & reference_v1 ) ? ; assert_eq ! ( admitted_hash , register_hash ) ; let material_v2 = sample_governed_fhe_material ( & service_name , NonZeroU32 :: new ( 2 ) . expect ( "nonzero" ) , policy , sample_fhe_param_set ( ) , sample_bfv_evaluation_key_bundle ( ) , sample_bfv_refresh_transcript ( ) , None , ) ; let reference_v2 = material_v2 . policy_reference ( ) ; let rotate_hash = set_current_transaction_hash ( & mut stx , b"fhe-policy-rotate-v2" ) ; isi :: RotateSoracloudFhePolicy { service_name : service_name . clone ( ) , expected_active : reference_v1 . clone ( ) , material : material_v2 . clone ( ) , provenance : fhe_policy_rotate_provenance ( & service_name , & reference_v1 , & material_v2 ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let record = & stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) . fhe_policy_records [ & policy_name ] ; assert_eq ! ( record . active_version , Some ( reference_v2 . version ) ) ; assert_eq ! ( record . versions [ & reference_v1 . version ] . lifecycle , SoracloudFhePolicyVersionLifecycleV1 :: Superseded ) ; assert_eq ! ( record . versions [ & reference_v1 . version ] . deactivated_by_transaction_hash , Some ( rotate_hash ) ) ; assert_eq ! ( record . versions [ & reference_v2 . version ] . admitted_by_transaction_hash , rotate_hash ) ; let err = resolve_active_soracloud_fhe_material ( stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) , & reference_v1 , ) . expect_err ( "superseded material must never be runnable" ) ; assert_invariant_contains ( err , "not the exact active version" ) ; let revoke_hash = set_current_transaction_hash ( & mut stx , b"fhe-policy-revoke-v2" ) ; isi :: RevokeSoracloudFhePolicy { service_name : service_name . clone ( ) , expected_active : reference_v2 . clone ( ) , provenance : fhe_policy_revoke_provenance ( & service_name , & reference_v2 ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let record = & stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) . fhe_policy_records [ & policy_name ] ; assert_eq ! ( record . active_version , None ) ; assert_eq ! ( record . versions [ & reference_v2 . version ] . lifecycle , SoracloudFhePolicyVersionLifecycleV1 :: Revoked ) ; assert_eq ! ( record . versions [ & reference_v2 . version ] . deactivated_by_transaction_hash , Some ( revoke_hash ) ) ; let err = resolve_active_soracloud_fhe_material ( stx . world . soracloud_service_deployments . get ( & service_name ) . expect ( "deployment" ) , & reference_v2 , ) . expect_err ( "revoked material must never be runnable" ) ; assert_invariant_contains ( err , "not the exact active version" ) ; Ok ( ( ) ) });
 
     fn sample_fhe_job(inputs: Vec<FheJobInputRefV1>) -> FheJobSpecV1 {
         FheJobSpecV1 {
@@ -27322,113 +26127,11 @@ mod tests {
         assert_invalid_parameter_contains(err, "refresh transcript digest");
     }
 
-    #[test]
-    fn soracloud_fhe_policy_binds_public_key_proof_statement_digest() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let transcript = sample_bfv_refresh_transcript();
-        let mut policy = sample_fhe_policy();
-        policy.public_key_proof_statement_digest =
-            Some(sample_bfv_public_key_proof_statement_digest());
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0017, "soracloud_fhe_policy_binds_public_key_proof_statement_digest", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "7a0ade4cbeb798d26dc9c1601a2191e82a695473b5fb7ac7ed605ca10ffc088f", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let transcript = sample_bfv_refresh_transcript ( ) ; let mut policy = sample_fhe_policy ( ) ; policy . public_key_proof_statement_digest = Some ( sample_bfv_public_key_proof_statement_digest ( ) ) ; verify_soracloud_fhe_refresh_transcript_digest ( & params , & policy , & evaluation_keys , & transcript , ) . expect ( "policy-bound public-key statement must match the refresh transcript" ) ; let mut missing_policy = policy . clone ( ) ; missing_policy . public_key_proof_statement_digest = None ; let err = verify_soracloud_fhe_refresh_transcript_digest ( & params , & missing_policy , & evaluation_keys , & transcript , ) . expect_err ( "runtime FHE job admission must require public-key proof statement digest" ) ; assert_invalid_parameter_contains ( err , "public-key proof statement digest" ) ; let mut wrong_policy = policy ; wrong_policy . public_key_proof_statement_digest = Some ( Hash :: new ( b"wrong-soracloud-fhe-public-key-proof-statement" ) ) ; let err = verify_soracloud_fhe_refresh_transcript_digest ( & params , & wrong_policy , & evaluation_keys , & transcript , ) . expect_err ( "wrong public-key proof statement digest must fail runtime admission" ) ; assert_invalid_parameter_contains ( err , "public-key proof statement digest" ) ; });
 
-        verify_soracloud_fhe_refresh_transcript_digest(
-            &params,
-            &policy,
-            &evaluation_keys,
-            &transcript,
-        )
-        .expect("policy-bound public-key statement must match the refresh transcript");
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0018, "soracloud_fhe_public_key_proof_rejects_missing_and_mismatched_policy_bound_proof", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "4c2c26ed9573ec6561f84da20f709a295b64129ccf14ae9f0b6a3995156abc1e", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let mut policy = sample_fhe_policy ( ) ; let statement_hash = sample_bfv_public_key_proof_statement_digest ( ) ; policy . public_key_proof_statement_digest = Some ( statement_hash ) ; let err = verify_soracloud_fhe_public_key_proof ( & mut stx , & policy , policy . public_key_proof_statement_digest , None , ) . expect_err ( "policy-bound public-key proof must be required" ) ; assert_invalid_parameter_contains ( err , "requires public-key proof" ) ; let wrong_statement_proof = sample_fhe_public_key_proof ( Hash :: new ( b"wrong-public-key-proof" ) , [ 0x51 ; 32 ] ) ; let err = verify_soracloud_fhe_public_key_proof ( & mut stx , & policy , policy . public_key_proof_statement_digest , Some ( & wrong_statement_proof ) , ) . expect_err ( "wrong public-key proof statement must fail before verifier lookup" ) ; assert_invalid_parameter_contains ( err , "public-key proof statement hash mismatch" ) ; Ok ( ( ) ) });
 
-        let mut missing_policy = policy.clone();
-        missing_policy.public_key_proof_statement_digest = None;
-        let err = verify_soracloud_fhe_refresh_transcript_digest(
-            &params,
-            &missing_policy,
-            &evaluation_keys,
-            &transcript,
-        )
-        .expect_err("runtime FHE job admission must require public-key proof statement digest");
-        assert_invalid_parameter_contains(err, "public-key proof statement digest");
-
-        let mut wrong_policy = policy;
-        wrong_policy.public_key_proof_statement_digest =
-            Some(Hash::new(b"wrong-soracloud-fhe-public-key-proof-statement"));
-        let err = verify_soracloud_fhe_refresh_transcript_digest(
-            &params,
-            &wrong_policy,
-            &evaluation_keys,
-            &transcript,
-        )
-        .expect_err("wrong public-key proof statement digest must fail runtime admission");
-        assert_invalid_parameter_contains(err, "public-key proof statement digest");
-    }
-
-    #[test]
-    fn soracloud_fhe_public_key_proof_rejects_missing_and_mismatched_policy_bound_proof()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let mut policy = sample_fhe_policy();
-        let statement_hash = sample_bfv_public_key_proof_statement_digest();
-        policy.public_key_proof_statement_digest = Some(statement_hash);
-
-        let err = verify_soracloud_fhe_public_key_proof(
-            &mut stx,
-            &policy,
-            policy.public_key_proof_statement_digest,
-            None,
-        )
-        .expect_err("policy-bound public-key proof must be required");
-        assert_invalid_parameter_contains(err, "requires public-key proof");
-
-        let wrong_statement_proof =
-            sample_fhe_public_key_proof(Hash::new(b"wrong-public-key-proof"), [0x51; 32]);
-        let err = verify_soracloud_fhe_public_key_proof(
-            &mut stx,
-            &policy,
-            policy.public_key_proof_statement_digest,
-            Some(&wrong_statement_proof),
-        )
-        .expect_err("wrong public-key proof statement must fail before verifier lookup");
-        assert_invalid_parameter_contains(err, "public-key proof statement hash mismatch");
-        Ok(())
-    }
-
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    fn soracloud_fhe_public_key_proof_accepts_verified_active_record() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_public_key_stark_vk_box();
-        let (_vk_id, vk_commitment) =
-            install_fhe_public_key_verifier_record(&mut stx, vk_box.clone());
-        assert_eq!(vk_commitment, crate::zk::hash_vk(&vk_box));
-        let mut policy = sample_fhe_policy();
-        let statement_hash = sample_bfv_public_key_proof_statement_digest();
-        policy.public_key_proof_statement_digest = Some(statement_hash);
-        let proof = sample_verified_fhe_public_key_proof(statement_hash, &vk_box);
-        stx.apply();
-        let mut stx = state_block.transaction();
-
-        verify_soracloud_fhe_public_key_proof(
-            &mut stx,
-            &policy,
-            policy.public_key_proof_statement_digest,
-            Some(&proof),
-        )
-        .expect("active verified public-key proof must satisfy policy-bound admission");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] soracloud_case_0019, "soracloud_fhe_public_key_proof_accepts_verified_active_record", "5f9ebcaee88d548c5711a2e51356f44a6251120e42d4d0007cbd4bbbd55a808b", "4e84cebd437e2e16dc0ea11b128a3ea8902ae5a8b1142198e4e5bbfa2259004d", "68ba5173f630eb91df844281c249a52429dc4655bc6e4f4401276e18f9af1402" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_public_key_stark_vk_box ( ) ; let ( _vk_id , vk_commitment ) = install_fhe_public_key_verifier_record ( & mut stx , vk_box . clone ( ) ) ; assert_eq ! ( vk_commitment , crate :: zk :: hash_vk ( & vk_box ) ) ; let mut policy = sample_fhe_policy ( ) ; let statement_hash = sample_bfv_public_key_proof_statement_digest ( ) ; policy . public_key_proof_statement_digest = Some ( statement_hash ) ; let proof = sample_verified_fhe_public_key_proof ( statement_hash , & vk_box ) ; stx . apply ( ) ; let mut stx = state_block . transaction ( ) ; verify_soracloud_fhe_public_key_proof ( & mut stx , & policy , policy . public_key_proof_statement_digest , Some ( & proof ) , ) . expect ( "active verified public-key proof must satisfy policy-bound admission" ) ; Ok ( ( ) ) });
 
     #[test]
     fn soracloud_fhe_policy_binds_refresh_transcript_mode() {
@@ -27516,13 +26219,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_bootstrap_key_proof_is_required_for_bootstrap_jobs() -> Result<(), eyre::Report>
     {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let policy = sample_fhe_policy();
         let statement_hash = policy
             .bootstrap_key_zero_refresh_proof_statement_digest
@@ -27543,13 +26241,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_bootstrap_key_proof_requires_policy_statement_digest_for_bootstrap_jobs()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let mut policy = sample_fhe_policy();
         policy.bootstrap_key_zero_refresh_proof_statement_digest = None;
 
@@ -27565,81 +26258,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn soracloud_fhe_bootstrap_key_proof_rejects_non_bootstrap_jobs_before_decoding()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let policy = sample_fhe_policy();
-        let statement_hash = policy
-            .bootstrap_key_zero_refresh_proof_statement_digest
-            .expect("sample policy binds bootstrap-key proof statement");
-        let mut proof = sample_fhe_bootstrap_key_proof(statement_hash, [0x42; Hash::LENGTH]);
-        proof.proof.proof.bytes = vec![0xA5];
-        proof.proof.envelope_hash = Some(<[u8; Hash::LENGTH]>::from(Hash::new(
-            &proof.proof.proof.bytes,
-        )));
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0020, "soracloud_fhe_bootstrap_key_proof_rejects_non_bootstrap_jobs_before_decoding", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "11ed1fb733d2763d297a220cad5b3fb62f81ac82c588927393c1578a6690af66", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let policy = sample_fhe_policy ( ) ; let statement_hash = policy . bootstrap_key_zero_refresh_proof_statement_digest . expect ( "sample policy binds bootstrap-key proof statement" ) ; let mut proof = sample_fhe_bootstrap_key_proof ( statement_hash , [ 0x42 ; Hash :: LENGTH ] ) ; proof . proof . proof . bytes = vec ! [ 0xA5 ] ; proof . proof . envelope_hash = Some ( < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( & proof . proof . proof . bytes , ) ) ) ; let err = verify_soracloud_fhe_bootstrap_key_proof ( & mut stx , & policy , Some ( statement_hash ) , Some ( & proof ) , false , ) . expect_err ( "non-bootstrap jobs must reject bootstrap proofs before decoding" ) ; assert_invalid_parameter_contains ( err , "only accepted for bootstrap operations" ) ; Ok ( ( ) ) });
 
-        let err = verify_soracloud_fhe_bootstrap_key_proof(
-            &mut stx,
-            &policy,
-            Some(statement_hash),
-            Some(&proof),
-            false,
-        )
-        .expect_err("non-bootstrap jobs must reject bootstrap proofs before decoding");
-        assert_invalid_parameter_contains(err, "only accepted for bootstrap operations");
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_fhe_bootstrap_key_proof_rejects_statement_hash_mismatch()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let policy = sample_fhe_policy();
-        let expected_statement_hash = policy
-            .bootstrap_key_zero_refresh_proof_statement_digest
-            .expect("sample policy binds bootstrap-key proof statement");
-        let proof = sample_fhe_bootstrap_key_proof(
-            Hash::new(b"wrong-bootstrap-key-proof-statement"),
-            [0x42; Hash::LENGTH],
-        );
-
-        let err = verify_soracloud_fhe_bootstrap_key_proof(
-            &mut stx,
-            &policy,
-            Some(expected_statement_hash),
-            Some(&proof),
-            true,
-        )
-        .expect_err("statement hash mismatch must reject before verifier lookup");
-        assert_invalid_parameter_contains(err, "statement hash mismatch");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0021, "soracloud_fhe_bootstrap_key_proof_rejects_statement_hash_mismatch", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "371107dc02a5c1991d27513d0a058a657ce7d4b788ea757f963711e361c79cc1", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let policy = sample_fhe_policy ( ) ; let expected_statement_hash = policy . bootstrap_key_zero_refresh_proof_statement_digest . expect ( "sample policy binds bootstrap-key proof statement" ) ; let proof = sample_fhe_bootstrap_key_proof ( Hash :: new ( b"wrong-bootstrap-key-proof-statement" ) , [ 0x42 ; Hash :: LENGTH ] , ) ; let err = verify_soracloud_fhe_bootstrap_key_proof ( & mut stx , & policy , Some ( expected_statement_hash ) , Some ( & proof ) , true , ) . expect_err ( "statement hash mismatch must reject before verifier lookup" ) ; assert_invalid_parameter_contains ( err , "statement hash mismatch" ) ; Ok ( ( ) ) });
 
     #[cfg(feature = "zk-stark")]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn soracloud_fhe_input_and_bootstrap_proofs_reject_native_air_binding_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let input_vk_box = sample_fhe_input_admission_vk_box();
         let (_input_vk_id, _input_vk_commitment) =
@@ -27700,365 +26329,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_input_and_bootstrap_guarded_verifiers_reject_native_air_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0022, "soracloud_fhe_input_and_bootstrap_guarded_verifiers_reject_native_air_drift", "e3310fb3cf457173dec007ae68c01409d115a2d67378ffdd5a89f831eb6e8305", "1e4b4bcc2132993fc12dcbccb12de75d02d9c3990f9b6c7658b623c24c62716c", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let input_vk_box = sample_fhe_input_admission_vk_box ( ) ; let ( _input_vk_id , _input_vk_commitment ) = install_fhe_input_admission_verifier_record ( & mut stx , input_vk_box . clone ( ) ) ; let bootstrap_vk_box = sample_fhe_bootstrap_key_stark_vk_box ( ) ; let ( _bootstrap_vk_id , _bootstrap_vk_commitment ) = install_fhe_bootstrap_key_verifier_record ( & mut stx , bootstrap_vk_box . clone ( ) ) ; stx . apply ( ) ; let service_name : Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid binding name" ) ; let state_key = "/state/private/input-preverify-native-air-binding" ; let payload = sample_fhe_payload ( b"alice" , b"seed-proof-input-preverify-native-air-binding" ) ; let governance_tx_hash = Hash :: new ( b"gov-fhe-input-preverify-native-air-binding" ) ; let residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; let base_input_proof = sample_verified_fhe_input_admission_proof ( & service_name , & binding_name , state_key , & payload , governance_tx_hash , residual_bound , & input_vk_box , ) ; for ( tamper , expected_error ) in native_air_tamper_cases ( ) { let mut proof = base_input_proof . clone ( ) ; mutate_fhe_native_stark_envelope ( & mut proof . proof , | native | { apply_native_air_tamper ( native , tamper ) ; } ) ; let mut stx = state_block . transaction ( ) ; let err = verify_soracloud_fhe_input_admission_backend ( & proof . proof , proof . statement_hash , & mut stx , ) . expect_err ( "guarded verifier must reject input-admission native AIR drift" ) ; assert_invalid_parameter_contains ( err , expected_error ) ; } let bootstrap_statement = Hash :: new ( b"bootstrap-key-preverify-native-air-binding" ) ; let base_bootstrap_proof = sample_verified_fhe_bootstrap_key_proof ( bootstrap_statement , & bootstrap_vk_box ) ; for ( tamper , expected_error ) in native_air_tamper_cases ( ) { let mut proof = base_bootstrap_proof . clone ( ) ; mutate_fhe_native_stark_envelope ( & mut proof . proof , | native | { apply_native_air_tamper ( native , tamper ) ; } ) ; let mut stx = state_block . transaction ( ) ; let err = verify_soracloud_fhe_bootstrap_key_proof_backend ( & proof . proof , proof . statement_hash , & mut stx , ) . expect_err ( "guarded verifier must reject bootstrap-key native AIR drift" ) ; assert_invalid_parameter_contains ( err , expected_error ) ; } Ok ( ( ) ) });
 
-        let input_vk_box = sample_fhe_input_admission_vk_box();
-        let (_input_vk_id, _input_vk_commitment) =
-            install_fhe_input_admission_verifier_record(&mut stx, input_vk_box.clone());
-        let bootstrap_vk_box = sample_fhe_bootstrap_key_stark_vk_box();
-        let (_bootstrap_vk_id, _bootstrap_vk_commitment) =
-            install_fhe_bootstrap_key_verifier_record(&mut stx, bootstrap_vk_box.clone());
-        stx.apply();
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] soracloud_case_0023, "soracloud_fhe_base_guarded_verifiers_reject_wrong_circuit_stark_vk_payload", "5f9ebcaee88d548c5711a2e51356f44a6251120e42d4d0007cbd4bbbd55a808b", "482fa74116acbbd1315e4f33ce15a7271e66e2f45bdfec01ed0baeedf4c5bdd6", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let wrong_input_vk_box = sample_fhe_input_admission_vk_box_for_circuit ( SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 , ) ; let ( _input_vk_id , _wrong_input_vk_commitment ) = install_fhe_input_admission_verifier_record ( & mut stx , wrong_input_vk_box . clone ( ) ) ; let wrong_public_key_vk_box = sample_fhe_input_admission_vk_box_for_circuit ( SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 , ) ; let ( _public_key_vk_id , _wrong_public_key_vk_commitment ) = install_fhe_public_key_verifier_record ( & mut stx , wrong_public_key_vk_box . clone ( ) ) ; let wrong_bootstrap_key_vk_box = sample_fhe_input_admission_vk_box_for_circuit ( FHE_INPUT_ADMISSION_CIRCUIT_ID ) ; let ( _bootstrap_key_vk_id , _wrong_bootstrap_key_vk_commitment ) = install_fhe_bootstrap_key_verifier_record ( & mut stx , wrong_bootstrap_key_vk_box . clone ( ) ) ; stx . apply ( ) ; let service_name : Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid binding name" ) ; let state_key = "/state/private/input-wrong-circuit-vk-payload" ; let payload = sample_fhe_payload ( b"alice" , b"seed-input-wrong-circuit-vk-payload" ) ; let governance_tx_hash = Hash :: new ( b"gov-input-wrong-circuit-vk-payload" ) ; let residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; let params = ram_lfe_bfv_parameters_v1 ( ) ; let public_key = sample_bfv_public_key ( ) ; let input_envelope = decode_soracloud_fhe_envelope ( & payload ) . expect ( "sample input decode" ) ; let ciphertext_proof_statement_digests = derive_soracloud_fhe_input_ciphertext_statement_digests ( & params , & public_key , & input_envelope , residual_bound , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , "sample wrong-circuit input admission" , ) . expect ( "sample wrong-circuit ciphertext statement digests" ) ; let input_statement_hash = expected_fhe_input_admission_statement_hash ( & service_name , & binding_name , state_key , SoraStateMutationOperationV1 :: Upsert , u64 :: try_from ( payload . len ( ) ) . expect ( "payload len" ) , Hash :: new ( & payload ) , SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , & ciphertext_proof_statement_digests , residual_bound , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , ) . expect ( "statement hash" ) ; let input_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box ( input_statement_hash , & wrong_input_vk_box , SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1 , SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1 , ) ; let input_proof = SoracloudFheInputAdmissionProofV1 { schema_version : SORACLOUD_FHE_INPUT_ADMISSION_PROOF_VERSION_V1 , public_key : Some ( public_key ) , ciphertext_proof_statement_digests , residual_multiple_bound : residual_bound , bound_mode : BfvCiphertextBoundModeV1 :: ExactResidualMultiple , statement_hash : input_statement_hash , proof : sample_fhe_input_admission_attachment ( input_proof_box ) , } ; { let mut stx = state_block . transaction ( ) ; let err = verify_soracloud_fhe_input_admission_backend ( & input_proof . proof , input_proof . statement_hash , & mut stx , ) . expect_err ( "input admission must reject wrong-circuit STARK VK payload" ) ; assert_invalid_parameter_contains ( err , "circuit id mismatch" ) ; } let public_key_statement_hash = sample_bfv_public_key_proof_statement_digest ( ) ; let public_key_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box ( public_key_statement_hash , & wrong_public_key_vk_box , SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1 , SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , ) ; let public_key_proof = SoracloudFhePublicKeyProofV1 { schema_version : SORACLOUD_FHE_PUBLIC_KEY_PROOF_VERSION_V1 , statement_hash : public_key_statement_hash , proof : sample_fhe_public_key_attachment ( public_key_proof_box ) , } ; { let mut stx = state_block . transaction ( ) ; let err = verify_soracloud_fhe_public_key_proof_backend ( & public_key_proof . proof , public_key_proof . statement_hash , & mut stx , ) . expect_err ( "public-key proof must reject wrong-circuit STARK VK payload" ) ; assert_invalid_parameter_contains ( err , "circuit id mismatch" ) ; } let bootstrap_key_statement_hash = sample_bfv_bootstrap_key_proof_statement_digest ( ) ; let bootstrap_key_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box ( bootstrap_key_statement_hash , & wrong_bootstrap_key_vk_box , SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1 , SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1 , ) ; let bootstrap_key_proof = SoracloudFheBootstrapKeyProofV1 { schema_version : SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_VERSION_V1 , statement_hash : bootstrap_key_statement_hash , proof : sample_fhe_bootstrap_key_attachment ( bootstrap_key_proof_box ) , } ; { let mut stx = state_block . transaction ( ) ; let err = verify_soracloud_fhe_bootstrap_key_proof_backend ( & bootstrap_key_proof . proof , bootstrap_key_proof . statement_hash , & mut stx , ) . expect_err ( "bootstrap-key proof must reject wrong-circuit STARK VK payload" ) ; assert_invalid_parameter_contains ( err , "circuit id mismatch" ) ; } Ok ( ( ) ) });
 
-        let service_name: Name = "portal".parse().expect("valid service name");
-        let binding_name: Name = "vault".parse().expect("valid binding name");
-        let state_key = "/state/private/input-preverify-native-air-binding";
-        let payload =
-            sample_fhe_payload(b"alice", b"seed-proof-input-preverify-native-air-binding");
-        let governance_tx_hash = Hash::new(b"gov-fhe-input-preverify-native-air-binding");
-        let residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        let base_input_proof = sample_verified_fhe_input_admission_proof(
-            &service_name,
-            &binding_name,
-            state_key,
-            &payload,
-            governance_tx_hash,
-            residual_bound,
-            &input_vk_box,
-        );
-        for (tamper, expected_error) in native_air_tamper_cases() {
-            let mut proof = base_input_proof.clone();
-            mutate_fhe_native_stark_envelope(&mut proof.proof, |native| {
-                apply_native_air_tamper(native, tamper);
-            });
-            let mut stx = state_block.transaction();
-            let err = verify_soracloud_fhe_input_admission_backend(
-                &proof.proof,
-                proof.statement_hash,
-                &mut stx,
-            )
-            .expect_err("guarded verifier must reject input-admission native AIR drift");
-            assert_invalid_parameter_contains(err, expected_error);
-        }
+    soracloud_logical_case!(result; # [ cfg ( feature = "zk-preverify" ) ] # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0024, "soracloud_fhe_full_bootstrap_execution_proof_rejects_non_bootstrap_jobs_before_decoding", "a664df79f5b9bb574aa15b05169e5edcb41aa9e14a5d85b9900860415c91d552", "c6b760ddb99d23a764326d96bc4d6f556e5bef1d6ab65b850b7b4c45accc0742", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let transcript = sample_bfv_refresh_transcript ( ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let mut proof = sample_fhe_full_bootstrap_execution_proof ( Hash :: new ( b"full-bootstrap-execution-statement" ) , [ 0x63 ; Hash :: LENGTH ] , ) ; proof . proof . proof . bytes = vec ! [ 0xA5 ] ; proof . proof . envelope_hash = Some ( < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( & proof . proof . proof . bytes , ) ) ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , & [ ] , & [ ] , & BfvIdentifierCiphertext { slots : Vec :: new ( ) } , None , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , None , & [ proof ] , ) . expect_err ( "non-bootstrap jobs must reject execution proofs before decoding" ) ; assert_invalid_parameter_contains ( err , "only accepted for full-bootstrap operations" ) ; Ok ( ( ) ) });
 
-        let bootstrap_statement = Hash::new(b"bootstrap-key-preverify-native-air-binding");
-        let base_bootstrap_proof =
-            sample_verified_fhe_bootstrap_key_proof(bootstrap_statement, &bootstrap_vk_box);
-        for (tamper, expected_error) in native_air_tamper_cases() {
-            let mut proof = base_bootstrap_proof.clone();
-            mutate_fhe_native_stark_envelope(&mut proof.proof, |native| {
-                apply_native_air_tamper(native, tamper);
-            });
-            let mut stx = state_block.transaction();
-            let err = verify_soracloud_fhe_bootstrap_key_proof_backend(
-                &proof.proof,
-                proof.statement_hash,
-                &mut stx,
-            )
-            .expect_err("guarded verifier must reject bootstrap-key native AIR drift");
-            assert_invalid_parameter_contains(err, expected_error);
-        }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0025, "soracloud_fhe_full_bootstrap_execution_proof_rejects_artifacts_outside_full_bootstrap_context", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "2d2ec1fee052fa866819bb68bb3d54dad93d4232923be2b9b88736a43e0829a9", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , mut evaluation_keys , transcript , artifacts , mut job , _input , _output , _input_bound , _output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; job . operation = FheJobOperationV1 :: Add ; job . bootstrap_count = 0 ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , & [ ] , & [ ] , & BfvIdentifierCiphertext { slots : Vec :: new ( ) } , None , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & [ ] , ) . expect_err ( "full-bootstrap execution artifacts must fail outside bootstrap jobs" ) ; assert_invalid_parameter_contains ( err , "only accepted for full-bootstrap operations" ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 1 ; evaluation_keys . bootstrap_key = None ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , & [ ] , & [ ] , & BfvIdentifierCiphertext { slots : Vec :: new ( ) } , None , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & [ ] , ) . expect_err ( "full-bootstrap execution artifacts must fail without bootstrap key material" ) ; assert_invalid_parameter_contains ( err , "only accepted for full-bootstrap operations" ) ; Ok ( ( ) ) });
 
-        Ok(())
-    }
-
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    fn soracloud_fhe_base_guarded_verifiers_reject_wrong_circuit_stark_vk_payload()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let wrong_input_vk_box = sample_fhe_input_admission_vk_box_for_circuit(
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
-        );
-        let (_input_vk_id, _wrong_input_vk_commitment) =
-            install_fhe_input_admission_verifier_record(&mut stx, wrong_input_vk_box.clone());
-        let wrong_public_key_vk_box = sample_fhe_input_admission_vk_box_for_circuit(
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
-        );
-        let (_public_key_vk_id, _wrong_public_key_vk_commitment) =
-            install_fhe_public_key_verifier_record(&mut stx, wrong_public_key_vk_box.clone());
-        let wrong_bootstrap_key_vk_box =
-            sample_fhe_input_admission_vk_box_for_circuit(FHE_INPUT_ADMISSION_CIRCUIT_ID);
-        let (_bootstrap_key_vk_id, _wrong_bootstrap_key_vk_commitment) =
-            install_fhe_bootstrap_key_verifier_record(&mut stx, wrong_bootstrap_key_vk_box.clone());
-        stx.apply();
-
-        let service_name: Name = "portal".parse().expect("valid service name");
-        let binding_name: Name = "vault".parse().expect("valid binding name");
-        let state_key = "/state/private/input-wrong-circuit-vk-payload";
-        let payload = sample_fhe_payload(b"alice", b"seed-input-wrong-circuit-vk-payload");
-        let governance_tx_hash = Hash::new(b"gov-input-wrong-circuit-vk-payload");
-        let residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        let params = ram_lfe_bfv_parameters_v1();
-        let public_key = sample_bfv_public_key();
-        let input_envelope = decode_soracloud_fhe_envelope(&payload).expect("sample input decode");
-        let ciphertext_proof_statement_digests =
-            derive_soracloud_fhe_input_ciphertext_statement_digests(
-                &params,
-                &public_key,
-                &input_envelope,
-                residual_bound,
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                "sample wrong-circuit input admission",
-            )
-            .expect("sample wrong-circuit ciphertext statement digests");
-        let input_statement_hash = expected_fhe_input_admission_statement_hash(
-            &service_name,
-            &binding_name,
-            state_key,
-            SoraStateMutationOperationV1::Upsert,
-            u64::try_from(payload.len()).expect("payload len"),
-            Hash::new(&payload),
-            SoraStateEncryptionV1::FheCiphertext,
-            governance_tx_hash,
-            &ciphertext_proof_statement_digests,
-            residual_bound,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-        )
-        .expect("statement hash");
-        let input_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box(
-            input_statement_hash,
-            &wrong_input_vk_box,
-            SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1,
-            SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1,
-        );
-        let input_proof = SoracloudFheInputAdmissionProofV1 {
-            schema_version: SORACLOUD_FHE_INPUT_ADMISSION_PROOF_VERSION_V1,
-            public_key: Some(public_key),
-            ciphertext_proof_statement_digests,
-            residual_multiple_bound: residual_bound,
-            bound_mode: BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            statement_hash: input_statement_hash,
-            proof: sample_fhe_input_admission_attachment(input_proof_box),
-        };
-        {
-            let mut stx = state_block.transaction();
-            let err = verify_soracloud_fhe_input_admission_backend(
-                &input_proof.proof,
-                input_proof.statement_hash,
-                &mut stx,
-            )
-            .expect_err("input admission must reject wrong-circuit STARK VK payload");
-            assert_invalid_parameter_contains(err, "circuit id mismatch");
-        }
-
-        let public_key_statement_hash = sample_bfv_public_key_proof_statement_digest();
-        let public_key_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box(
-            public_key_statement_hash,
-            &wrong_public_key_vk_box,
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1,
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-        );
-        let public_key_proof = SoracloudFhePublicKeyProofV1 {
-            schema_version: SORACLOUD_FHE_PUBLIC_KEY_PROOF_VERSION_V1,
-            statement_hash: public_key_statement_hash,
-            proof: sample_fhe_public_key_attachment(public_key_proof_box),
-        };
-        {
-            let mut stx = state_block.transaction();
-            let err = verify_soracloud_fhe_public_key_proof_backend(
-                &public_key_proof.proof,
-                public_key_proof.statement_hash,
-                &mut stx,
-            )
-            .expect_err("public-key proof must reject wrong-circuit STARK VK payload");
-            assert_invalid_parameter_contains(err, "circuit id mismatch");
-        }
-
-        let bootstrap_key_statement_hash = sample_bfv_bootstrap_key_proof_statement_digest();
-        let bootstrap_key_proof_box = sample_soracloud_fhe_generic_binding_air_proof_box(
-            bootstrap_key_statement_hash,
-            &wrong_bootstrap_key_vk_box,
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1,
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-        );
-        let bootstrap_key_proof = SoracloudFheBootstrapKeyProofV1 {
-            schema_version: SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_VERSION_V1,
-            statement_hash: bootstrap_key_statement_hash,
-            proof: sample_fhe_bootstrap_key_attachment(bootstrap_key_proof_box),
-        };
-        {
-            let mut stx = state_block.transaction();
-            let err = verify_soracloud_fhe_bootstrap_key_proof_backend(
-                &bootstrap_key_proof.proof,
-                bootstrap_key_proof.statement_hash,
-                &mut stx,
-            )
-            .expect_err("bootstrap-key proof must reject wrong-circuit STARK VK payload");
-            assert_invalid_parameter_contains(err, "circuit id mismatch");
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "zk-preverify")]
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_non_bootstrap_jobs_before_decoding()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let transcript = sample_bfv_refresh_transcript();
-        let job = sample_fhe_job(Vec::new());
-        let mut proof = sample_fhe_full_bootstrap_execution_proof(
-            Hash::new(b"full-bootstrap-execution-statement"),
-            [0x63; Hash::LENGTH],
-        );
-        proof.proof.proof.bytes = vec![0xA5];
-        proof.proof.envelope_hash = Some(<[u8; Hash::LENGTH]>::from(Hash::new(
-            &proof.proof.proof.bytes,
-        )));
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            &[],
-            &[],
-            &BfvIdentifierCiphertext { slots: Vec::new() },
-            None,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            None,
-            &[proof],
-        )
-        .expect_err("non-bootstrap jobs must reject execution proofs before decoding");
-        assert_invalid_parameter_contains(err, "only accepted for full-bootstrap operations");
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_artifacts_outside_full_bootstrap_context()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            mut evaluation_keys,
-            transcript,
-            artifacts,
-            mut job,
-            _input,
-            _output,
-            _input_bound,
-            _output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-
-        job.operation = FheJobOperationV1::Add;
-        job.bootstrap_count = 0;
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            &[],
-            &[],
-            &BfvIdentifierCiphertext { slots: Vec::new() },
-            None,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &[],
-        )
-        .expect_err("full-bootstrap execution artifacts must fail outside bootstrap jobs");
-        assert_invalid_parameter_contains(err, "only accepted for full-bootstrap operations");
-
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 1;
-        evaluation_keys.bootstrap_key = None;
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            &[],
-            &[],
-            &BfvIdentifierCiphertext { slots: Vec::new() },
-            None,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &[],
-        )
-        .expect_err("full-bootstrap execution artifacts must fail without bootstrap key material");
-        assert_invalid_parameter_contains(err, "only accepted for full-bootstrap operations");
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_is_required_for_full_bootstrap_outputs()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &[],
-        )
-        .expect_err("full-bootstrap outputs must carry one execution proof per output slot");
-        assert_invalid_parameter_contains(err, "proof count must match output slot count");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0026, "soracloud_fhe_full_bootstrap_execution_proof_is_required_for_full_bootstrap_outputs", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ec8307ea466d8fb6918ab47d286365528a6df22d7340e4117a567b53cbc21d7e", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & [ ] , ) . expect_err ( "full-bootstrap outputs must carry one execution proof per output slot" ) ; assert_invalid_parameter_contains ( err , "proof count must match output slot count" ) ; Ok ( ( ) ) });
 
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_preflight_rejects_non_exact_proof_count()
@@ -28137,69 +26416,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_multi_count_before_statement_derivation()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            mut job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-        job.bootstrap_count = 2;
-        let proofs = sample_full_bootstrap_execution_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            [0x63; Hash::LENGTH],
-        );
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        )
-        .expect_err("multi-count full-bootstrap proofs must fail before statement derivation");
-        assert_invalid_parameter_contains(err, "bootstrap_count exactly 1");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0027, "soracloud_fhe_full_bootstrap_execution_proof_rejects_multi_count_before_statement_derivation", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "223cb52f553ea7413718d5bf77d67ba310609bfb5104c6b6d05a223f7ed9e2e8", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , evaluation_keys , transcript , artifacts , mut job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; job . bootstrap_count = 2 ; let proofs = sample_full_bootstrap_execution_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , [ 0x63 ; Hash :: LENGTH ] , ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "multi-count full-bootstrap proofs must fail before statement derivation" ) ; assert_invalid_parameter_contains ( err , "bootstrap_count exactly 1" ) ; Ok ( ( ) ) });
 
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_surplus_and_reordered_slot_proofs()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let (
             params,
             evaluation_keys,
@@ -28312,13 +26535,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_statement_hash_mismatch()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let (
             params,
             evaluation_keys,
@@ -28361,13 +26579,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_bound_mode_replay()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let (
             params,
             evaluation_keys,
@@ -28444,169 +26657,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_attachment_metadata_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-        let proofs = sample_full_bootstrap_execution_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            [0x63; Hash::LENGTH],
-        );
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0028, "soracloud_fhe_full_bootstrap_execution_proof_rejects_attachment_metadata_drift", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "87f0d3736782004436b2be4ed58471f964fb137e086c634104f99ac018ab4f0f", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; let proofs = sample_full_bootstrap_execution_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , [ 0x63 ; Hash :: LENGTH ] , ) ; let mut expect_rejection = | proofs : Vec < SoracloudFheFullBootstrapExecutionProofV1 > , expected_message : & str | { let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "attachment metadata drift must fail before verifier lookup" ) ; assert_invalid_parameter_contains ( err , expected_message ) ; } ; let mut missing_vk_commitment = proofs . clone ( ) ; missing_vk_commitment [ 0 ] . proof . vk_commitment = None ; expect_rejection ( missing_vk_commitment , "vk_commitment" ) ; let mut forged_vk_commitment = proofs . clone ( ) ; forged_vk_commitment [ 0 ] . proof . vk_commitment = Some ( [ 0xA4 ; Hash :: LENGTH ] ) ; expect_rejection ( forged_vk_commitment , "vk_commitment" ) ; let mut missing_envelope_hash = proofs . clone ( ) ; missing_envelope_hash [ 0 ] . proof . envelope_hash = None ; expect_rejection ( missing_envelope_hash , "envelope_hash" ) ; let mut forged_envelope_hash = proofs ; forged_envelope_hash [ 0 ] . proof . envelope_hash = Some ( < [ u8 ; Hash :: LENGTH ] > :: from ( Hash :: new ( b"forged-envelope" ) ) ) ; expect_rejection ( forged_envelope_hash , "envelope_hash" ) ; Ok ( ( ) ) });
 
-        let mut expect_rejection = |proofs: Vec<SoracloudFheFullBootstrapExecutionProofV1>,
-                                    expected_message: &str| {
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &proofs,
-            )
-            .expect_err("attachment metadata drift must fail before verifier lookup");
-            assert_invalid_parameter_contains(err, expected_message);
-        };
-
-        let mut missing_vk_commitment = proofs.clone();
-        missing_vk_commitment[0].proof.vk_commitment = None;
-        expect_rejection(missing_vk_commitment, "vk_commitment");
-
-        let mut forged_vk_commitment = proofs.clone();
-        forged_vk_commitment[0].proof.vk_commitment = Some([0xA4; Hash::LENGTH]);
-        expect_rejection(forged_vk_commitment, "vk_commitment");
-
-        let mut missing_envelope_hash = proofs.clone();
-        missing_envelope_hash[0].proof.envelope_hash = None;
-        expect_rejection(missing_envelope_hash, "envelope_hash");
-
-        let mut forged_envelope_hash = proofs;
-        forged_envelope_hash[0].proof.envelope_hash =
-            Some(<[u8; Hash::LENGTH]>::from(Hash::new(b"forged-envelope")));
-        expect_rejection(forged_envelope_hash, "envelope_hash");
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_input_metadata_shape_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-        let proofs = sample_full_bootstrap_execution_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            [0x63; Hash::LENGTH],
-        );
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound, input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        )
-        .expect_err("extra input-bound metadata must fail before proof verification");
-        assert_invalid_parameter_contains(
-            err,
-            "input bound metadata must match input envelope count",
-        );
-
-        let mut rotation_drift_job = job.clone();
-        rotation_drift_job.rotation_steps = 1;
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &rotation_drift_job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        )
-        .expect_err("bootstrap operation-shape drift must fail before proof verification");
-        assert_invalid_parameter_contains(err, "bootstrap operation cannot request depth/rotation");
-
-        let input_envelopes = [input.clone(), input];
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            &input_envelopes,
-            &[input_bound, input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        )
-        .expect_err("multi-input bootstrap drift must fail before proof verification");
-        assert_invalid_parameter_contains(err, "invalid FHE bootstrap plan");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0029, "soracloud_fhe_full_bootstrap_execution_proof_rejects_input_metadata_shape_drift", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "39688fde5ca7bd37202da8a941e491cd2a22891f5c06b77c420776ff50a87d66", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; let proofs = sample_full_bootstrap_execution_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , [ 0x63 ; Hash :: LENGTH ] , ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound , input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "extra input-bound metadata must fail before proof verification" ) ; assert_invalid_parameter_contains ( err , "input bound metadata must match input envelope count" , ) ; let mut rotation_drift_job = job . clone ( ) ; rotation_drift_job . rotation_steps = 1 ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & rotation_drift_job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "bootstrap operation-shape drift must fail before proof verification" ) ; assert_invalid_parameter_contains ( err , "bootstrap operation cannot request depth/rotation" ) ; let input_envelopes = [ input . clone ( ) , input ] ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , & input_envelopes , & [ input_bound , input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "multi-input bootstrap drift must fail before proof verification" ) ; assert_invalid_parameter_contains ( err , "invalid FHE bootstrap plan" ) ; Ok ( ( ) ) });
 
     #[test]
     fn governed_full_bootstrap_execution_verifier_key_rejects_artifact_bundle_drift() {
@@ -28829,36 +26882,7 @@ mod tests {
         assert_invalid_parameter_contains(err, "native arithmetic trace profile digest mismatch");
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn governed_full_bootstrap_execution_verifier_key_rejects_native_air_constraint_drift() {
-        let mut drifted_payload: iroha_crypto::fhe_bfv::BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 =
-            norito::decode_from_bytes(
-                &iroha_crypto::fhe_bfv::encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1(
-                    SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
-                )
-                .expect("encode full-bootstrap native verifier payload"),
-            )
-            .expect("decode full-bootstrap native verifier payload");
-        drifted_payload.arithmetic_air_constraint_system_digest =
-            Hash::new(b"wrong-soracloud-full-bootstrap-arithmetic-air-constraint-system");
-        let mut drifted_vk = iroha_data_model::proof::VerifyingKeyBox::new(
-            iroha_crypto::fhe_bfv::BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1.to_owned(),
-            norito::to_bytes(&drifted_payload).expect("encode drifted native verifier payload"),
-        );
-
-        let Err(err) =
-            validate_governed_full_bootstrap_execution_stark_verifier_key_payload(&mut drifted_vk)
-        else {
-            panic!(
-                "native verifier payload AIR constraint drift must fail during Core canonicalization"
-            );
-        };
-        assert_invalid_parameter_contains(
-            err,
-            "native arithmetic AIR constraint-system digest mismatch",
-        );
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0030, "governed_full_bootstrap_execution_verifier_key_rejects_native_air_constraint_drift", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "a55d25de8f97a4d44a212d2011e12c607627ad669996f7e36ab17be85847d111", "8481c27bb319ae9dd052eae75aadfdd33ac22f1eb4a1e0649a2c61d4fe3d2776" => { let mut drifted_payload : iroha_crypto :: fhe_bfv :: BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 = norito :: decode_from_bytes ( & iroha_crypto :: fhe_bfv :: encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1 ( SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 , ) . expect ( "encode full-bootstrap native verifier payload" ) , ) . expect ( "decode full-bootstrap native verifier payload" ) ; drifted_payload . arithmetic_air_constraint_system_digest = Hash :: new ( b"wrong-soracloud-full-bootstrap-arithmetic-air-constraint-system" ) ; let mut drifted_vk = iroha_data_model :: proof :: VerifyingKeyBox :: new ( iroha_crypto :: fhe_bfv :: BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 . to_owned ( ) , norito :: to_bytes ( & drifted_payload ) . expect ( "encode drifted native verifier payload" ) , ) ; let Err ( err ) = validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut drifted_vk ) else { panic ! ( "native verifier payload AIR constraint drift must fail during Core canonicalization" ) ; } ; assert_invalid_parameter_contains ( err , "native arithmetic AIR constraint-system digest mismatch" , ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -28889,54 +26913,7 @@ mod tests {
         assert_invalid_parameter_contains(err, "generated circuit body");
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn governed_full_bootstrap_execution_verifier_key_rejects_native_profile_label_drift() {
-        macro_rules! expect_native_payload_label_drift_rejection {
-            ($field:ident = $value:literal, $expected:literal) => {{
-                let mut drifted_payload: iroha_crypto::fhe_bfv::BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 =
-                    norito::decode_from_bytes(
-                        &iroha_crypto::fhe_bfv::encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1(
-                            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
-                        )
-                        .expect("encode full-bootstrap native verifier payload"),
-                    )
-                    .expect("decode full-bootstrap native verifier payload");
-                drifted_payload.$field = $value.to_owned();
-                let mut drifted_vk = iroha_data_model::proof::VerifyingKeyBox::new(
-                    iroha_crypto::fhe_bfv::BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1.to_owned(),
-                    norito::to_bytes(&drifted_payload)
-                        .expect("encode drifted native verifier payload"),
-                );
-
-                let Err(err) =
-                    validate_governed_full_bootstrap_execution_stark_verifier_key_payload(
-                        &mut drifted_vk,
-                    )
-                else {
-                    panic!("native verifier payload label drift must fail during Core canonicalization");
-                };
-                assert_invalid_parameter_contains(err, $expected);
-            }};
-        }
-
-        expect_native_payload_label_drift_rejection!(
-            backend = "stark/fri/sha256-wrong-field",
-            "native backend mismatch"
-        );
-        expect_native_payload_label_drift_rejection!(
-            key_format = "bfv-full-bootstrap/stark-fri/verifier-key/wrong-format",
-            "native key format mismatch"
-        );
-        expect_native_payload_label_drift_rejection!(
-            proof_system = "stark-fri-wrong-system",
-            "native proof system mismatch"
-        );
-        expect_native_payload_label_drift_rejection!(
-            field = "wrong-field",
-            "native field mismatch"
-        );
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0031, "governed_full_bootstrap_execution_verifier_key_rejects_native_profile_label_drift", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "055ac3905620fb08c7b53908bb1d2a8e07c09a04d44dd73a37107926377f3755", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { macro_rules! expect_native_payload_label_drift_rejection { ( $field : ident = $value : literal , $expected : literal ) => { { let mut drifted_payload : iroha_crypto :: fhe_bfv :: BfvFullBootstrapNativeStarkFriVerifyingKeyPayloadV1 = norito :: decode_from_bytes ( & iroha_crypto :: fhe_bfv :: encode_bfv_full_bootstrap_native_stark_fri_verifier_key_payload_v1 ( SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 , ) . expect ( "encode full-bootstrap native verifier payload" ) , ) . expect ( "decode full-bootstrap native verifier payload" ) ; drifted_payload . $field = $value . to_owned ( ) ; let mut drifted_vk = iroha_data_model :: proof :: VerifyingKeyBox :: new ( iroha_crypto :: fhe_bfv :: BFV_FULL_BOOTSTRAP_PROOF_BACKEND_V1 . to_owned ( ) , norito :: to_bytes ( & drifted_payload ) . expect ( "encode drifted native verifier payload" ) , ) ; let Err ( err ) = validate_governed_full_bootstrap_execution_stark_verifier_key_payload ( & mut drifted_vk , ) else { panic ! ( "native verifier payload label drift must fail during Core canonicalization" ) ; } ; assert_invalid_parameter_contains ( err , $expected ) ; } } ; } expect_native_payload_label_drift_rejection ! ( backend = "stark/fri/sha256-wrong-field" , "native backend mismatch" ) ; expect_native_payload_label_drift_rejection ! ( key_format = "bfv-full-bootstrap/stark-fri/verifier-key/wrong-format" , "native key format mismatch" ) ; expect_native_payload_label_drift_rejection ! ( proof_system = "stark-fri-wrong-system" , "native proof system mismatch" ) ; expect_native_payload_label_drift_rejection ! ( field = "wrong-field" , "native field mismatch" ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -28989,13 +26966,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_requires_governed_verifier_record()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let (
             params,
             evaluation_keys,
@@ -29042,67 +27014,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_inactive_governed_verifier_record()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        let (vk_id, vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        stx.world
-            .verifying_keys
-            .get_mut(&vk_id)
-            .expect("installed full-bootstrap execution verifier record")
-            .status = ConfidentialStatus::Withdrawn;
-        let proofs = sample_full_bootstrap_execution_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            vk_commitment,
-        );
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        )
-        .expect_err("withdrawn full-bootstrap execution verifier must fail closed");
-        assert_invariant_contains(err, "verifying key is not active");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0032, "soracloud_fhe_full_bootstrap_execution_proof_rejects_inactive_governed_verifier_record", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e3c2ae293731152ad95599b6595de62c6105d70fb67fff8e557812d1e5159f33", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; let ( vk_id , vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; stx . world . verifying_keys . get_mut ( & vk_id ) . expect ( "installed full-bootstrap execution verifier record" ) . status = ConfidentialStatus :: Withdrawn ; let proofs = sample_full_bootstrap_execution_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , vk_commitment , ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) . expect_err ( "withdrawn full-bootstrap execution verifier must fail closed" ) ; assert_invariant_contains ( err , "verifying key is not active" ) ; Ok ( ( ) ) });
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -29322,13 +27234,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_unverified_fake_proof()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let (
             params,
             evaluation_keys,
@@ -29652,43 +27559,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_helper_rejects_stale_transcript_public_key() {
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            mut transcript,
-            artifacts,
-            _job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let (_other_secret_key, other_public_key, _other_relinearization_key) = keygen_from_seed(
-            &params,
-            b"soracloud-fhe-full-bootstrap-stale-transcript-keygen",
-        )
-        .expect("stale transcript public keygen");
-        transcript.public_key = other_public_key;
-
-        let err = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            input_bound,
-            output_bound,
-            &vk_box,
-        )
-        .expect_err("stale transcript public key must fail before proof generation");
-        assert_invalid_parameter_contains(err, "public-key digest");
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0033, "soracloud_fhe_full_bootstrap_execution_proof_helper_rejects_stale_transcript_public_key", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "7bd62a11951e0ddc06d940a566c377da1b28e211a1f16a0016cbda457cdf2647", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , mut transcript , artifacts , _job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let ( _other_secret_key , other_public_key , _other_relinearization_key ) = keygen_from_seed ( & params , b"soracloud-fhe-full-bootstrap-stale-transcript-keygen" , ) . expect ( "stale transcript public keygen" ) ; transcript . public_key = other_public_key ; let err = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1 ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , input_bound , output_bound , & vk_box , ) . expect_err ( "stale transcript public key must fail before proof generation" ) ; assert_invalid_parameter_contains ( err , "public-key digest" ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -29702,16 +27573,7 @@ mod tests {
         assert_invalid_parameter_contains(err, "circuit id mismatch");
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_prover_rejects_zero_statement_hash() {
-        let statement_hash = Hash::prehashed([0_u8; Hash::LENGTH]);
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-
-        let err = prove_soracloud_fhe_full_bootstrap_execution_proof_v1(statement_hash, &vk_box)
-            .expect_err("execution prover must reject a zero statement hash");
-        assert_invalid_parameter_contains(err, "statement hash must not be zero");
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0034, "soracloud_fhe_full_bootstrap_execution_prover_rejects_zero_statement_hash", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "846a4c62d46a49464beb868894261566ff84719f20b9e876a6e52e3a00005850", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let statement_hash = Hash :: prehashed ( [ 0_u8 ; Hash :: LENGTH ] ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let err = prove_soracloud_fhe_full_bootstrap_execution_proof_v1 ( statement_hash , & vk_box ) . expect_err ( "execution prover must reject a zero statement hash" ) ; assert_invalid_parameter_contains ( err , "statement hash must not be zero" ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -31513,51 +29375,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_audited_prover_rejects_wrong_verifier_key() {
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            _job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let wrong_vk_box = sample_fhe_bootstrap_key_stark_vk_box();
-        let reviewer_key_pair = checked_keypair();
-        let (release_audit_package, release_audit_package_digest) =
-            sample_full_bootstrap_release_audit_package_and_digest(
-                &params,
-                &evaluation_keys,
-                &artifacts,
-                &reviewer_key_pair,
-            );
-
-        let err =
-            prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_with_release_audit_v1(
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &artifacts,
-                &input,
-                &output,
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                input_bound,
-                output_bound,
-                &wrong_vk_box,
-                &release_audit_package,
-                release_audit_package_digest,
-                "sora-zk-audit-wg-2026",
-                reviewer_key_pair.public_key(),
-            )
-            .expect_err("wrong verifier key must fail before audited execution proof generation");
-        assert_invalid_parameter_contains(err, "verifier key must match governed artifact");
-    }
+    soracloud_logical_case!(plain; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0035, "soracloud_fhe_full_bootstrap_execution_audited_prover_rejects_wrong_verifier_key", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "9df5b654540e3033b65e20ce732a469bd966b2455641b57f6fae2a722b6b77af", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , transcript , artifacts , _job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let wrong_vk_box = sample_fhe_bootstrap_key_stark_vk_box ( ) ; let reviewer_key_pair = checked_keypair ( ) ; let ( release_audit_package , release_audit_package_digest ) = sample_full_bootstrap_release_audit_package_and_digest ( & params , & evaluation_keys , & artifacts , & reviewer_key_pair , ) ; let err = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_with_release_audit_v1 ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , input_bound , output_bound , & wrong_vk_box , & release_audit_package , release_audit_package_digest , "sora-zk-audit-wg-2026" , reviewer_key_pair . public_key ( ) , ) . expect_err ( "wrong verifier key must fail before audited execution proof generation" ) ; assert_invalid_parameter_contains ( err , "verifier key must match governed artifact" ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -32090,13 +29908,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_generic_binding_air_active_verifier()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32156,13 +29969,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_accepts_release_prover_native_air_active_verifier()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32221,13 +30029,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_release_prover_trace_root_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32297,13 +30100,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_release_prover_root_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32418,13 +30216,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_release_prover_opened_air_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32497,13 +30290,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_release_prover_opening_commitment_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32734,13 +30522,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_accepts_bfv_native_zero_composition_air_active_verifier()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (_vk_id, vk_commitment) =
             install_fhe_full_bootstrap_execution_verifier_record(&mut stx, vk_box.clone());
@@ -32772,13 +30555,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_bfv_native_air_when_stark_disabled()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (_vk_id, vk_commitment) =
             install_fhe_full_bootstrap_execution_verifier_record(&mut stx, vk_box.clone());
@@ -32808,64 +30586,14 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_proof_rejects_bfv_native_air_over_stark_proof_cap()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (_vk_id, vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, vk_box.clone());
-        assert_eq!(vk_commitment, crate::zk::hash_vk(&vk_box));
-        let (statement_hash, native) = sample_safe_full_bootstrap_bfv_native_air_envelope(
-            b"full-bootstrap-native-zero-composition-stark-proof-cap",
-        );
-        let public_padding_context =
-            sample_full_bootstrap_bfv_native_air_public_padding_context_for_statement(
-                statement_hash,
-                &native,
-            );
-        let proof =
-            sample_full_bootstrap_execution_bfv_native_air_proof(statement_hash, &native, &vk_box);
-        let envelope = full_bootstrap_execution_proof_attachment_envelope(&proof.proof)?;
-        let open = norito::decode_from_bytes::<StarkFriOpenProofV1>(&envelope.proof_bytes)
-            .expect("sample BFV-native execution proof carries a STARK public-input wrapper");
-        assert!(
-            open.envelope_bytes.len() > 1,
-            "sample native envelope must have a meaningful byte cap"
-        );
-        enable_stark_sample_proof_quotas(&mut stx, &[proof.proof.proof.bytes.len()]);
-        stx.zk.stark.max_proof_bytes = open.envelope_bytes.len() - 1;
-
-        let err = verify_soracloud_fhe_full_bootstrap_execution_proof_backend(
-            &proof.proof,
-            statement_hash,
-            public_padding_context,
-            &vk_box,
-            &mut stx,
-        )
-        .expect_err("node STARK proof cap must reject oversized BFV-native envelopes");
-        assert_invalid_parameter_contains(err, "STARK proof byte cap");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0036, "soracloud_fhe_full_bootstrap_execution_proof_rejects_bfv_native_air_over_stark_proof_cap", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "5903d4336b7e8caa4d4f214d3a9563ca675f3ad392da9f5a949ada3c4952bdf8", "a94da7a0283f3ecfbb05cb68417e3ebf6b9f4980463db0cb0693c2e07fac4781" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( _vk_id , vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , vk_box . clone ( ) ) ; assert_eq ! ( vk_commitment , crate :: zk :: hash_vk ( & vk_box ) ) ; let ( statement_hash , native ) = sample_safe_full_bootstrap_bfv_native_air_envelope ( b"full-bootstrap-native-zero-composition-stark-proof-cap" , ) ; let public_padding_context = sample_full_bootstrap_bfv_native_air_public_padding_context_for_statement ( statement_hash , & native , ) ; let proof = sample_full_bootstrap_execution_bfv_native_air_proof ( statement_hash , & native , & vk_box ) ; let envelope = full_bootstrap_execution_proof_attachment_envelope ( & proof . proof ) ? ; let open = norito :: decode_from_bytes :: < StarkFriOpenProofV1 > ( & envelope . proof_bytes ) . expect ( "sample BFV-native execution proof carries a STARK public-input wrapper" ) ; assert ! ( open . envelope_bytes . len ( ) > 1 , "sample native envelope must have a meaningful byte cap" ) ; enable_stark_sample_proof_quotas ( & mut stx , & [ proof . proof . proof . bytes . len ( ) ] ) ; stx . zk . stark . max_proof_bytes = open . envelope_bytes . len ( ) - 1 ; let err = verify_soracloud_fhe_full_bootstrap_execution_proof_backend ( & proof . proof , statement_hash , public_padding_context , & vk_box , & mut stx , ) . expect_err ( "node STARK proof cap must reject oversized BFV-native envelopes" ) ; assert_invalid_parameter_contains ( err , "STARK proof byte cap" ) ; Ok ( ( ) ) });
 
     #[cfg(feature = "zk-stark")]
     #[test]
     fn soracloud_fhe_full_bootstrap_execution_proof_rejects_generic_air_drift()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
         let (
             params,
@@ -32932,519 +30660,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        assert_eq!(governed_verifier_key, vk_box);
-        let (_vk_id, _vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            input_bound,
-            output_bound,
-            &vk_box,
-        )
-        .expect("release prover emits BFV-native full-bootstrap execution proofs");
-        stx.apply();
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0037, "soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_drift", "e3310fb3cf457173dec007ae68c01409d115a2d67378ffdd5a89f831eb6e8305", "41bd0e2d1796bcf58e9f4971dfeb536507065fcad82d11759bf4753f2dbb15f3", "6e2d16642c46207127e6abf94db873bb8e83f165ebb07e7a25edf4c06b926569" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; assert_eq ! ( governed_verifier_key , vk_box ) ; let ( _vk_id , _vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1 ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , input_bound , output_bound , & vk_box , ) . expect ( "release prover emits BFV-native full-bootstrap execution proofs" ) ; stx . apply ( ) ; for ( tamper , _ ) in native_air_tamper_cases ( ) { let mut drifted_proofs = base_proofs . clone ( ) ; mutate_full_bootstrap_execution_native_stark_envelope ( & mut drifted_proofs [ 0 ] , | native | { apply_native_air_tamper ( native , tamper ) ; } , ) ; let mut stx = state_block . transaction ( ) ; let proof_lengths = drifted_proofs . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & drifted_proofs , ) . expect_err ( "guarded verifier must reject release-native BFV AIR drift" ) ; assert_invalid_parameter_contains ( err , full_bootstrap_bfv_native_air_tamper_error ( tamper ) , ) ; } Ok ( ( ) ) });
 
-        for (tamper, _) in native_air_tamper_cases() {
-            let mut drifted_proofs = base_proofs.clone();
-            mutate_full_bootstrap_execution_native_stark_envelope(
-                &mut drifted_proofs[0],
-                |native| {
-                    apply_native_air_tamper(native, tamper);
-                },
-            );
-            let mut stx = state_block.transaction();
-            let proof_lengths = drifted_proofs
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0038, "soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_root_drift", "e3310fb3cf457173dec007ae68c01409d115a2d67378ffdd5a89f831eb6e8305", "ec7394fb080011558c2da533b994beead6e0efaec3ddfaae41509dc40011e5fd", "6e2d16642c46207127e6abf94db873bb8e83f165ebb07e7a25edf4c06b926569" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; assert_eq ! ( governed_verifier_key , vk_box ) ; let ( _vk_id , _vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1 ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , input_bound , output_bound , & vk_box , ) . expect ( "release prover emits BFV-native full-bootstrap execution proofs" ) ; stx . apply ( ) ; let mut composition_root_drift = base_proofs . clone ( ) ; let drifted_composition_root = [ 0xCF ; Hash :: LENGTH ] ; mutate_full_bootstrap_execution_native_stark_envelope ( & mut composition_root_drift [ 0 ] , | native | { native . proof . commits . roots . first_mut ( ) . expect ( "generated proof carries FRI base roots" ) . copy_from_slice ( & drifted_composition_root ) ; native . proof . air . as_mut ( ) . expect ( "generated proof carries native AIR" ) . composition_root = drifted_composition_root ; } , ) ; { let mut stx = state_block . transaction ( ) ; let proof_lengths = composition_root_drift . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & composition_root_drift , ) . expect_err ( "guarded verifier must reject release-native composition-root drift" ) ; assert_invalid_parameter_contains ( err , "composition root does not match governed AIR evaluation" , ) ; } let mut base_root_mismatch = base_proofs ; mutate_full_bootstrap_execution_native_stark_envelope ( & mut base_root_mismatch [ 0 ] , | native | { native . proof . commits . roots . first_mut ( ) . expect ( "generated proof carries FRI base roots" ) . copy_from_slice ( & [ 0xD0 ; Hash :: LENGTH ] ) ; } , ) ; { let mut stx = state_block . transaction ( ) ; let proof_lengths = base_root_mismatch . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & base_root_mismatch , ) . expect_err ( "guarded verifier must reject release-native FRI base-root drift" ) ; assert_invalid_parameter_contains ( err , "composition root mismatch" ) ; } Ok ( ( ) ) });
 
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &drifted_proofs,
-            )
-            .expect_err("guarded verifier must reject release-native BFV AIR drift");
-            assert_invalid_parameter_contains(
-                err,
-                full_bootstrap_bfv_native_air_tamper_error(tamper),
-            );
-        }
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0039, "soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_opening_commitment_drift", "e3310fb3cf457173dec007ae68c01409d115a2d67378ffdd5a89f831eb6e8305", "fea59a21ce256cbe13fbde20d3039bd9f62244f2819c60d22b0d0a69e5fa52cb", "6e2d16642c46207127e6abf94db873bb8e83f165ebb07e7a25edf4c06b926569" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; assert_eq ! ( governed_verifier_key , vk_box ) ; let ( _vk_id , _vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1 ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , input_bound , output_bound , & vk_box , ) . expect ( "release prover emits BFV-native full-bootstrap execution proofs" ) ; stx . apply ( ) ; for ( tamper , expected_error ) in execution_native_air_replay_tamper_cases ( ) { let mut drifted_proofs = base_proofs . clone ( ) ; mutate_full_bootstrap_execution_native_stark_envelope ( & mut drifted_proofs [ 0 ] , | native | { apply_execution_native_air_replay_tamper ( native , tamper ) ; } , ) ; let mut stx = state_block . transaction ( ) ; let proof_lengths = drifted_proofs . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & drifted_proofs , ) . expect_err ( "guarded verifier must reject release-native opening commitment drift" ) ; assert_invalid_parameter_contains ( err , expected_error ) ; } Ok ( ( ) ) });
 
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( all ( feature = "zk-stark" , feature = "zk-preverify" ) ) ] # [ test ] # [ allow ( clippy :: too_many_lines ) ] soracloud_case_0040, "soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_generic_air_drift", "e3310fb3cf457173dec007ae68c01409d115a2d67378ffdd5a89f831eb6e8305", "161ee5c71709f851235e6bbaea0e4d69bf8b6a010c14cd94848a43e38e5611d1", "6e2d16642c46207127e6abf94db873bb8e83f165ebb07e7a25edf4c06b926569" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; assert_eq ! ( governed_verifier_key , vk_box ) ; let ( _vk_id , _vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; let proofs = sample_full_bootstrap_execution_binding_air_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , & vk_box , ) ; stx . apply ( ) ; for ( tamper , expected_error ) in native_air_tamper_cases ( ) { let mut drifted_proofs = proofs . clone ( ) ; mutate_full_bootstrap_execution_native_stark_envelope ( & mut drifted_proofs [ 0 ] , | native | { apply_native_air_tamper ( native , tamper ) ; } , ) ; let mut stx = state_block . transaction ( ) ; let proof_lengths = drifted_proofs . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; let err = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & drifted_proofs , ) . expect_err ( "guarded verifier must reject full-bootstrap execution generic AIR drift" ) ; assert_invalid_parameter_contains ( err , full_bootstrap_generic_air_tamper_error ( tamper , expected_error ) , ) ; } Ok ( ( ) ) });
 
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_root_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        assert_eq!(governed_verifier_key, vk_box);
-        let (_vk_id, _vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            input_bound,
-            output_bound,
-            &vk_box,
-        )
-        .expect("release prover emits BFV-native full-bootstrap execution proofs");
-        stx.apply();
-
-        let mut composition_root_drift = base_proofs.clone();
-        let drifted_composition_root = [0xCF; Hash::LENGTH];
-        mutate_full_bootstrap_execution_native_stark_envelope(
-            &mut composition_root_drift[0],
-            |native| {
-                native
-                    .proof
-                    .commits
-                    .roots
-                    .first_mut()
-                    .expect("generated proof carries FRI base roots")
-                    .copy_from_slice(&drifted_composition_root);
-                native
-                    .proof
-                    .air
-                    .as_mut()
-                    .expect("generated proof carries native AIR")
-                    .composition_root = drifted_composition_root;
-            },
-        );
-        {
-            let mut stx = state_block.transaction();
-            let proof_lengths = composition_root_drift
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &composition_root_drift,
-            )
-            .expect_err("guarded verifier must reject release-native composition-root drift");
-            assert_invalid_parameter_contains(
-                err,
-                "composition root does not match governed AIR evaluation",
-            );
-        }
-
-        let mut base_root_mismatch = base_proofs;
-        mutate_full_bootstrap_execution_native_stark_envelope(
-            &mut base_root_mismatch[0],
-            |native| {
-                native
-                    .proof
-                    .commits
-                    .roots
-                    .first_mut()
-                    .expect("generated proof carries FRI base roots")
-                    .copy_from_slice(&[0xD0; Hash::LENGTH]);
-            },
-        );
-        {
-            let mut stx = state_block.transaction();
-            let proof_lengths = base_root_mismatch
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &base_root_mismatch,
-            )
-            .expect_err("guarded verifier must reject release-native FRI base-root drift");
-            assert_invalid_parameter_contains(err, "composition root mismatch");
-        }
-
-        Ok(())
-    }
-
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_release_native_air_opening_commitment_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        assert_eq!(governed_verifier_key, vk_box);
-        let (_vk_id, _vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        let base_proofs = prove_soracloud_fhe_full_bootstrap_execution_proofs_for_claims_v1(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            input_bound,
-            output_bound,
-            &vk_box,
-        )
-        .expect("release prover emits BFV-native full-bootstrap execution proofs");
-        stx.apply();
-
-        for (tamper, expected_error) in execution_native_air_replay_tamper_cases() {
-            let mut drifted_proofs = base_proofs.clone();
-            mutate_full_bootstrap_execution_native_stark_envelope(
-                &mut drifted_proofs[0],
-                |native| {
-                    apply_execution_native_air_replay_tamper(native, tamper);
-                },
-            );
-            let mut stx = state_block.transaction();
-            let proof_lengths = drifted_proofs
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
-
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &drifted_proofs,
-            )
-            .expect_err("guarded verifier must reject release-native opening commitment drift");
-            assert_invalid_parameter_contains(err, expected_error);
-        }
-
-        Ok(())
-    }
-
-    #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_generic_air_drift()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        assert_eq!(governed_verifier_key, vk_box);
-        let (_vk_id, _vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        let proofs = sample_full_bootstrap_execution_binding_air_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            &vk_box,
-        );
-        stx.apply();
-
-        for (tamper, expected_error) in native_air_tamper_cases() {
-            let mut drifted_proofs = proofs.clone();
-            mutate_full_bootstrap_execution_native_stark_envelope(
-                &mut drifted_proofs[0],
-                |native| {
-                    apply_native_air_tamper(native, tamper);
-                },
-            );
-            let mut stx = state_block.transaction();
-            let proof_lengths = drifted_proofs
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
-            let err = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-                &mut stx,
-                &params,
-                &evaluation_keys,
-                &transcript,
-                &job,
-                std::slice::from_ref(&input),
-                &[input_bound],
-                &output,
-                Some(output_bound),
-                BfvCiphertextBoundModeV1::ExactResidualMultiple,
-                Some(&artifacts),
-                &drifted_proofs,
-            )
-            .expect_err("guarded verifier must reject full-bootstrap execution generic AIR drift");
-            assert_invalid_parameter_contains(
-                err,
-                full_bootstrap_generic_air_tamper_error(tamper, expected_error),
-            );
-        }
-
-        Ok(())
-    }
-
-    #[cfg(feature = "zk-preverify")]
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_invalid_native_air()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        #[cfg(feature = "zk-stark")]
-        let vk_box = sample_fhe_full_bootstrap_execution_vk_box();
-        #[cfg(feature = "zk-stark")]
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case_with_verifier_key(&vk_box);
-        #[cfg(not(feature = "zk-stark"))]
-        let (
-            params,
-            evaluation_keys,
-            transcript,
-            artifacts,
-            job,
-            input,
-            output,
-            input_bound,
-            output_bound,
-        ) = sample_full_bootstrap_execution_verification_case();
-        #[cfg(feature = "zk-stark")]
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        #[cfg(feature = "zk-stark")]
-        assert_eq!(governed_verifier_key, vk_box);
-        #[cfg(feature = "zk-stark")]
-        let (_vk_id, _vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        #[cfg(not(feature = "zk-stark"))]
-        let governed_verifier_key =
-            governed_full_bootstrap_execution_verifier_key(&params, &evaluation_keys, &artifacts)
-                .expect("governed full-bootstrap execution verifier key");
-        #[cfg(not(feature = "zk-stark"))]
-        let (_vk_id, vk_commitment) =
-            install_fhe_full_bootstrap_execution_verifier_record(&mut stx, governed_verifier_key);
-        #[cfg(feature = "zk-stark")]
-        let proofs = sample_full_bootstrap_execution_binding_air_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            &vk_box,
-        );
-        #[cfg(not(feature = "zk-stark"))]
-        let proofs = sample_full_bootstrap_execution_proofs_for_claims(
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &artifacts,
-            &input,
-            &output,
-            input_bound,
-            output_bound,
-            vk_commitment,
-        );
-        stx.apply();
-        let mut stx = state_block.transaction();
-        #[cfg(feature = "zk-stark")]
-        {
-            let proof_lengths = proofs
-                .iter()
-                .map(|proof| proof.proof.proof.bytes.len())
-                .collect::<Vec<_>>();
-            enable_stark_sample_proof_quotas(&mut stx, &proof_lengths);
-        }
-        let proof_calls = u32::try_from(proofs.len()).expect("proof count fits u32");
-        let full_identifier_slot_count =
-            u32::try_from(RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT).expect("slot count fits u32");
-        assert!(
-            stx.zk.max_verify_calls_per_tx >= full_identifier_slot_count,
-            "default confidential max_verify_calls_per_tx must admit one full Soracloud identifier proof batch"
-        );
-        assert!(
-            stx.zk.max_verify_calls_per_tx >= proof_calls,
-            "default confidential max_verify_calls_per_tx must admit this proof batch"
-        );
-        assert!(
-            stx.zk.max_verify_calls_per_block >= proof_calls,
-            "default confidential max_verify_calls_per_block must admit this proof batch"
-        );
-
-        let result = verify_soracloud_fhe_full_bootstrap_execution_proofs(
-            &mut stx,
-            &params,
-            &evaluation_keys,
-            &transcript,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-            &output,
-            Some(output_bound),
-            BfvCiphertextBoundModeV1::ExactResidualMultiple,
-            Some(&artifacts),
-            &proofs,
-        );
-        #[cfg(feature = "zk-stark")]
-        {
-            let err = result.expect_err(
-                "preverification must not bypass full-bootstrap execution arithmetic AIR admission",
-            );
-            assert_invalid_parameter_contains(err, FHE_FULL_BOOTSTRAP_GENERIC_BINDING_AIR_REJECTED);
-        }
-        #[cfg(not(feature = "zk-stark"))]
-        {
-            let err = result.expect_err(
-                "preverification must not bypass missing full-bootstrap execution native AIR verifier",
-            );
-            assert_invalid_parameter_contains(err, "requires the zk-stark feature");
-        }
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( feature = "zk-preverify" ) ] # [ test ] soracloud_case_0041, "soracloud_fhe_full_bootstrap_execution_guarded_verifier_rejects_invalid_native_air", "ee6023b637eb35cc9efe73f33baa3575509206f404c9af8eabc90228dd42306c", "2f4c1ee99de76fa8ad7139c37af6021869d2fd0fd99dc34e5e76cf5ad6f3c9f0", "c9bc303846fac9052526fc91c96a1cc2cdc6c6074bc88e35ab671d621c902031" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; # [ cfg ( feature = "zk-stark" ) ] let vk_box = sample_fhe_full_bootstrap_execution_vk_box ( ) ; # [ cfg ( feature = "zk-stark" ) ] let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case_with_verifier_key ( & vk_box ) ; # [ cfg ( not ( feature = "zk-stark" ) ) ] let ( params , evaluation_keys , transcript , artifacts , job , input , output , input_bound , output_bound , ) = sample_full_bootstrap_execution_verification_case ( ) ; # [ cfg ( feature = "zk-stark" ) ] let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; # [ cfg ( feature = "zk-stark" ) ] assert_eq ! ( governed_verifier_key , vk_box ) ; # [ cfg ( feature = "zk-stark" ) ] let ( _vk_id , _vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; # [ cfg ( not ( feature = "zk-stark" ) ) ] let governed_verifier_key = governed_full_bootstrap_execution_verifier_key ( & params , & evaluation_keys , & artifacts ) . expect ( "governed full-bootstrap execution verifier key" ) ; # [ cfg ( not ( feature = "zk-stark" ) ) ] let ( _vk_id , vk_commitment ) = install_fhe_full_bootstrap_execution_verifier_record ( & mut stx , governed_verifier_key ) ; # [ cfg ( feature = "zk-stark" ) ] let proofs = sample_full_bootstrap_execution_binding_air_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , & vk_box , ) ; # [ cfg ( not ( feature = "zk-stark" ) ) ] let proofs = sample_full_bootstrap_execution_proofs_for_claims ( & params , & evaluation_keys , & transcript , & artifacts , & input , & output , input_bound , output_bound , vk_commitment , ) ; stx . apply ( ) ; let mut stx = state_block . transaction ( ) ; # [ cfg ( feature = "zk-stark" ) ] { let proof_lengths = proofs . iter ( ) . map ( | proof | proof . proof . proof . bytes . len ( ) ) . collect :: < Vec < _ > > ( ) ; enable_stark_sample_proof_quotas ( & mut stx , & proof_lengths ) ; } let proof_calls = u32 :: try_from ( proofs . len ( ) ) . expect ( "proof count fits u32" ) ; let full_identifier_slot_count = u32 :: try_from ( RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT ) . expect ( "slot count fits u32" ) ; assert ! ( stx . zk . max_verify_calls_per_tx >= full_identifier_slot_count , "default confidential max_verify_calls_per_tx must admit one full Soracloud identifier proof batch" ) ; assert ! ( stx . zk . max_verify_calls_per_tx >= proof_calls , "default confidential max_verify_calls_per_tx must admit this proof batch" ) ; assert ! ( stx . zk . max_verify_calls_per_block >= proof_calls , "default confidential max_verify_calls_per_block must admit this proof batch" ) ; let result = verify_soracloud_fhe_full_bootstrap_execution_proofs ( & mut stx , & params , & evaluation_keys , & transcript , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , & output , Some ( output_bound ) , BfvCiphertextBoundModeV1 :: ExactResidualMultiple , Some ( & artifacts ) , & proofs , ) ; # [ cfg ( feature = "zk-stark" ) ] { let err = result . expect_err ( "preverification must not bypass full-bootstrap execution arithmetic AIR admission" , ) ; assert_invalid_parameter_contains ( err , FHE_FULL_BOOTSTRAP_GENERIC_BINDING_AIR_REJECTED ) ; } # [ cfg ( not ( feature = "zk-stark" ) ) ] { let err = result . expect_err ( "preverification must not bypass missing full-bootstrap execution native AIR verifier" , ) ; assert_invalid_parameter_contains ( err , "requires the zk-stark feature" ) ; } Ok ( ( ) ) });
 
     #[test]
     fn soracloud_fhe_bootstrap_key_proof_envelope_uses_bootstrap_attachment_context() {
@@ -33502,13 +30726,8 @@ mod tests {
     #[test]
     fn soracloud_fhe_bootstrap_key_proof_backend_uses_bootstrap_attachment_context()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let policy = sample_fhe_policy();
         let statement_hash = policy
             .bootstrap_key_zero_refresh_proof_statement_digest
@@ -33600,39 +30819,13 @@ mod tests {
         assert_invalid_parameter_contains(err, "canonical BFV STARK/FRI backend");
     }
 
-    #[test]
-    fn soracloud_fhe_full_bootstrap_execution_attachment_requires_canonical_bfv_backend() {
-        let noncanonical_backend = crate::zk::ZK_BACKEND_STARK_FRI_V1;
-        let execution_statement_hash = Hash::new(b"full-bootstrap-execution-noncanonical-backend");
-        let execution_proof = sample_fhe_full_bootstrap_execution_proof(
-            execution_statement_hash,
-            [0x63; Hash::LENGTH],
-        );
-        full_bootstrap_execution_proof_attachment_envelope(&execution_proof.proof)
-            .expect("canonical full-bootstrap execution fixture must decode");
-
-        let mut noncanonical_execution = execution_proof.proof.clone();
-        noncanonical_execution.backend = noncanonical_backend.to_owned();
-        noncanonical_execution.proof.backend = noncanonical_backend.to_owned();
-        noncanonical_execution.vk_ref = iroha_data_model::proof::VerifyingKeyId::new(
-            noncanonical_backend,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1,
-        );
-        let err = full_bootstrap_execution_proof_attachment_envelope(&noncanonical_execution)
-            .expect_err("full-bootstrap execution must reject noncanonical STARK backend labels");
-        assert_invalid_parameter_contains(err, "canonical BFV full-bootstrap STARK/FRI backend");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0042, "soracloud_fhe_full_bootstrap_execution_attachment_requires_canonical_bfv_backend", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "b1b494b90158d25f8209cfba8b95f80e79f471ce7c7d658e4c29f494ebba0e48", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let noncanonical_backend = crate :: zk :: ZK_BACKEND_STARK_FRI_V1 ; let execution_statement_hash = Hash :: new ( b"full-bootstrap-execution-noncanonical-backend" ) ; let execution_proof = sample_fhe_full_bootstrap_execution_proof ( execution_statement_hash , [ 0x63 ; Hash :: LENGTH ] , ) ; full_bootstrap_execution_proof_attachment_envelope ( & execution_proof . proof ) . expect ( "canonical full-bootstrap execution fixture must decode" ) ; let mut noncanonical_execution = execution_proof . proof . clone ( ) ; noncanonical_execution . backend = noncanonical_backend . to_owned ( ) ; noncanonical_execution . proof . backend = noncanonical_backend . to_owned ( ) ; noncanonical_execution . vk_ref = iroha_data_model :: proof :: VerifyingKeyId :: new ( noncanonical_backend , SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1 , ) ; let err = full_bootstrap_execution_proof_attachment_envelope ( & noncanonical_execution ) . expect_err ( "full-bootstrap execution must reject noncanonical STARK backend labels" ) ; assert_invalid_parameter_contains ( err , "canonical BFV full-bootstrap STARK/FRI backend" ) ; });
 
     #[test]
     fn soracloud_fhe_bootstrap_key_proof_rejects_unverified_fake_proof() -> Result<(), eyre::Report>
     {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let policy = sample_fhe_policy();
         let statement_hash = policy
             .bootstrap_key_zero_refresh_proof_statement_digest
@@ -33662,38 +30855,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn soracloud_fhe_bootstrap_key_proof_accepts_verified_active_verifier()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let policy = sample_fhe_policy();
-        let statement_hash = policy
-            .bootstrap_key_zero_refresh_proof_statement_digest
-            .expect("sample policy binds bootstrap-key proof statement");
-        let vk_box = sample_fhe_bootstrap_key_stark_vk_box();
-        let (_vk_id, vk_commitment) =
-            install_fhe_bootstrap_key_verifier_record(&mut stx, vk_box.clone());
-        assert_eq!(vk_commitment, crate::zk::hash_vk(&vk_box));
-        let proof = sample_verified_fhe_bootstrap_key_proof(statement_hash, &vk_box);
-        enable_stark_sample_proof_quotas(&mut stx, &[proof.proof.proof.bytes.len()]);
-
-        verify_soracloud_fhe_bootstrap_key_proof(
-            &mut stx,
-            &policy,
-            Some(statement_hash),
-            Some(&proof),
-            true,
-        )
-        .expect("active verifier and verified bootstrap-key proof must be accepted");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0043, "soracloud_fhe_bootstrap_key_proof_accepts_verified_active_verifier", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "b5dbfe1bcfe3793ff26f6928f4468d1ab18dceec30a8a3dd4dfbb6d3bcc219d3", "68ba5173f630eb91df844281c249a52429dc4655bc6e4f4401276e18f9af1402" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let policy = sample_fhe_policy ( ) ; let statement_hash = policy . bootstrap_key_zero_refresh_proof_statement_digest . expect ( "sample policy binds bootstrap-key proof statement" ) ; let vk_box = sample_fhe_bootstrap_key_stark_vk_box ( ) ; let ( _vk_id , vk_commitment ) = install_fhe_bootstrap_key_verifier_record ( & mut stx , vk_box . clone ( ) ) ; assert_eq ! ( vk_commitment , crate :: zk :: hash_vk ( & vk_box ) ) ; let proof = sample_verified_fhe_bootstrap_key_proof ( statement_hash , & vk_box ) ; enable_stark_sample_proof_quotas ( & mut stx , & [ proof . proof . proof . bytes . len ( ) ] ) ; verify_soracloud_fhe_bootstrap_key_proof ( & mut stx , & policy , Some ( statement_hash ) , Some ( & proof ) , true , ) . expect ( "active verifier and verified bootstrap-key proof must be accepted" ) ; Ok ( ( ) ) });
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -34472,114 +31634,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn registered_bfv_key_switch_decomposition_chain_uses_target_limb_prefix() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluator_chain =
-            registered_bfv_rns_modulus_chain(&params).expect("registered BFV RNS chain");
-        let decomposition_chain = registered_bfv_key_switch_decomposition_chain(&params)
-            .expect("registered decomposition chain");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0044, "registered_bfv_key_switch_decomposition_chain_uses_target_limb_prefix", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c4b7a1df9f8725643febf82a6f9eeaf25c41784ca61da95129bd0f66c19dc016", "151cec1821084bb2eff94e877166ac31f1c003b324ec4020df612ccf11bf1bcc" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluator_chain = registered_bfv_rns_modulus_chain ( & params ) . expect ( "registered BFV RNS chain" ) ; let decomposition_chain = registered_bfv_key_switch_decomposition_chain ( & params ) . expect ( "registered decomposition chain" ) ; assert ! ( decomposition_chain . moduli . len ( ) < evaluator_chain . moduli . len ( ) , "registered decomposition chain should be a strict target-limb prefix" ) ; assert_eq ! ( decomposition_chain . moduli . as_slice ( ) , & evaluator_chain . moduli [ .. decomposition_chain . moduli . len ( ) ] ) ; decomposition_chain . validate_for_parameters ( & params ) . expect ( "decomposition chain must validate for registered parameters" ) ; let decomposition_product = decomposition_chain . product ( ) . expect ( "decomposition product" ) ; assert ! ( decomposition_product >= u128 :: from ( params . ciphertext_modulus ) , "decomposition product must cover ciphertext modulus" ) ; assert ! ( decomposition_product >= 1_u128 << params . decomposition_base_log , "decomposition product must cover key-switch decomposition base" ) ; });
 
-        assert!(
-            decomposition_chain.moduli.len() < evaluator_chain.moduli.len(),
-            "registered decomposition chain should be a strict target-limb prefix"
-        );
-        assert_eq!(
-            decomposition_chain.moduli.as_slice(),
-            &evaluator_chain.moduli[..decomposition_chain.moduli.len()]
-        );
-        decomposition_chain
-            .validate_for_parameters(&params)
-            .expect("decomposition chain must validate for registered parameters");
-        let decomposition_product = decomposition_chain
-            .product()
-            .expect("decomposition product");
-        assert!(
-            decomposition_product >= u128::from(params.ciphertext_modulus),
-            "decomposition product must cover ciphertext modulus"
-        );
-        assert!(
-            decomposition_product >= 1_u128 << params.decomposition_base_log,
-            "decomposition product must cover key-switch decomposition base"
-        );
-    }
-
-    #[test]
-    fn soracloud_bounded_noise_multiply_uses_target_limb_key_switch_bridge() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (secret_key, public_key, evaluation_keys, _transcript, _digest) =
-            sample_registered_bounded_noise_bfv_material();
-        let inputs = [
-            BfvIdentifierCiphertext {
-                slots: vec![
-                    encrypt_bounded_noise_from_seed(
-                        &params,
-                        &public_key,
-                        &[5],
-                        b"soracloud-bounded-target-limb-mul-lhs-0",
-                    )
-                    .expect("encrypt lhs slot 0"),
-                    encrypt_bounded_noise_from_seed(
-                        &params,
-                        &public_key,
-                        &[7],
-                        b"soracloud-bounded-target-limb-mul-lhs-1",
-                    )
-                    .expect("encrypt lhs slot 1"),
-                ],
-            },
-            BfvIdentifierCiphertext {
-                slots: vec![
-                    encrypt_bounded_noise_from_seed(
-                        &params,
-                        &public_key,
-                        &[3],
-                        b"soracloud-bounded-target-limb-mul-rhs-0",
-                    )
-                    .expect("encrypt rhs slot 0"),
-                    encrypt_bounded_noise_from_seed(
-                        &params,
-                        &public_key,
-                        &[4],
-                        b"soracloud-bounded-target-limb-mul-rhs-1",
-                    )
-                    .expect("encrypt rhs slot 1"),
-                ],
-            },
-        ];
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Multiply;
-        job.requested_multiplication_depth = 1;
-        let input_bound =
-            bfv_fresh_bounded_noise_ciphertext_bound(&params).expect("fresh noise bound");
-        let expected_output_bound = bfv_multiply_bounded_noise_output_bound(
-            &params,
-            &evaluation_keys.relinearization_key,
-            input_bound,
-            input_bound,
-        )
-        .expect("multiply output noise bound");
-
-        let (output, output_bound) = execute_soracloud_fhe_job_with_bounded_noise_bounds(
-            &params,
-            &evaluation_keys,
-            &job,
-            &inputs,
-            &[input_bound, input_bound],
-        )
-        .expect("execute bounded-noise multiply through target-limb bridge");
-        let plaintext_slots = output
-            .slots
-            .iter()
-            .map(|slot| {
-                decrypt_bounded_noise(&params, &secret_key, slot)
-                    .expect("decrypt bounded multiply output")[0]
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(plaintext_slots, vec![15, 28]);
-        assert_eq!(output_bound, Some(expected_output_bound));
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0045, "soracloud_bounded_noise_multiply_uses_target_limb_key_switch_bridge", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "f451d767c5080865105300a40d5df29fc247f2bf9b1140bea8213ba0fc7f9325", "3b2bde1542329f5ba53a4147642b48fd8316bc7d6b762a1bbc1ba9e18ee6764a" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( secret_key , public_key , evaluation_keys , _transcript , _digest ) = sample_registered_bounded_noise_bfv_material ( ) ; let inputs = [ BfvIdentifierCiphertext { slots : vec ! [ encrypt_bounded_noise_from_seed ( & params , & public_key , & [ 5 ] , b"soracloud-bounded-target-limb-mul-lhs-0" , ) . expect ( "encrypt lhs slot 0" ) , encrypt_bounded_noise_from_seed ( & params , & public_key , & [ 7 ] , b"soracloud-bounded-target-limb-mul-lhs-1" , ) . expect ( "encrypt lhs slot 1" ) , ] , } , BfvIdentifierCiphertext { slots : vec ! [ encrypt_bounded_noise_from_seed ( & params , & public_key , & [ 3 ] , b"soracloud-bounded-target-limb-mul-rhs-0" , ) . expect ( "encrypt rhs slot 0" ) , encrypt_bounded_noise_from_seed ( & params , & public_key , & [ 4 ] , b"soracloud-bounded-target-limb-mul-rhs-1" , ) . expect ( "encrypt rhs slot 1" ) , ] , } , ] ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Multiply ; job . requested_multiplication_depth = 1 ; let input_bound = bfv_fresh_bounded_noise_ciphertext_bound ( & params ) . expect ( "fresh noise bound" ) ; let expected_output_bound = bfv_multiply_bounded_noise_output_bound ( & params , & evaluation_keys . relinearization_key , input_bound , input_bound , ) . expect ( "multiply output noise bound" ) ; let ( output , output_bound ) = execute_soracloud_fhe_job_with_bounded_noise_bounds ( & params , & evaluation_keys , & job , & inputs , & [ input_bound , input_bound ] , ) . expect ( "execute bounded-noise multiply through target-limb bridge" ) ; let plaintext_slots = output . slots . iter ( ) . map ( | slot | { decrypt_bounded_noise ( & params , & secret_key , slot ) . expect ( "decrypt bounded multiply output" ) [ 0 ] } ) . collect :: < Vec < _ > > ( ) ; assert_eq ! ( plaintext_slots , vec ! [ 15 , 28 ] ) ; assert_eq ! ( output_bound , Some ( expected_output_bound ) ) ; });
 
     #[test]
     fn soracloud_bounded_noise_outer_rotate_uses_target_limb_refresh_bridge() {
@@ -34656,84 +31713,7 @@ mod tests {
         assert_eq!(output_bound, expected_output_bound);
     }
 
-    #[test]
-    fn soracloud_bounded_noise_packed_rotate_uses_target_limb_key_switch_bridge() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (secret_key, public_key, relinearization_key) =
-            keygen_bounded_noise_with_relinearization_from_seed(
-                &params,
-                b"soracloud-bounded-target-limb-packed-keygen",
-            )
-            .expect("bounded-noise keygen");
-        let half_rotation = u32::from(params.polynomial_degree) / 2;
-        let automorphism_power =
-            packed_left_rotation_galois_automorphism_power(&params, half_rotation)
-                .expect("registered packed half-rotation must be one Galois automorphism");
-        let degree = usize::from(params.polynomial_degree);
-        let input_slots = (0..degree)
-            .map(|index| u64::try_from(index + 1).expect("slot index fits u64"))
-            .collect::<Vec<_>>();
-        let packed_plaintext =
-            encode_packed_plaintext_slots(&params, &input_slots).expect("encode packed slots");
-        let input = BfvIdentifierCiphertext {
-            slots: vec![
-                encrypt_bounded_noise_from_seed(
-                    &params,
-                    &public_key,
-                    &packed_plaintext,
-                    b"soracloud-bounded-target-limb-packed-input",
-                )
-                .expect("encrypt bounded packed input"),
-            ],
-        };
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: vec![
-                galois_key_bounded_noise_from_seed(
-                    &params,
-                    &secret_key,
-                    automorphism_power,
-                    b"soracloud-bounded-target-limb-packed-galois-key",
-                )
-                .expect("bounded-noise Galois key"),
-            ],
-            bootstrap_key: None,
-        };
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(
-            "/state/private/bounded-packed-input",
-            &norito::to_bytes(&input).expect("encode bounded packed input"),
-        )]);
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = half_rotation;
-        let input_bound =
-            bfv_fresh_bounded_noise_ciphertext_bound(&params).expect("fresh noise bound");
-        let expected_output_bound = bfv_packed_rotate_left_bounded_noise_output_bound(
-            &params,
-            &evaluation_keys.galois_keys,
-            input_bound,
-            job.rotation_steps,
-        )
-        .expect("packed rotate output noise bound");
-
-        let (output, output_bound) = execute_soracloud_fhe_job_with_bounded_noise_bounds(
-            &params,
-            &evaluation_keys,
-            &job,
-            std::slice::from_ref(&input),
-            &[input_bound],
-        )
-        .expect("execute bounded-noise packed rotate through target-limb bridge");
-        assert_eq!(output.slots.len(), 1);
-        let plaintext =
-            decrypt_bounded_noise(&params, &secret_key, &output.slots[0]).expect("decrypt output");
-        let output_slots =
-            decode_packed_plaintext_slots(&params, &plaintext).expect("decode packed output");
-        let mut expected_slots = input_slots;
-        expected_slots.rotate_left(usize::try_from(half_rotation).expect("rotation fits usize"));
-        assert_eq!(output_slots, expected_slots);
-        assert_eq!(output_bound, Some(expected_output_bound));
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0046, "soracloud_bounded_noise_packed_rotate_uses_target_limb_key_switch_bridge", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "5706fdca6d30870d60afbaccb5ab053dd46c6674d9493083ab0365cdc638337b", "da15aa2170910ec666d7ba5064af372287fdb4a76d84a010449ac92e39e62f9e" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( secret_key , public_key , relinearization_key ) = keygen_bounded_noise_with_relinearization_from_seed ( & params , b"soracloud-bounded-target-limb-packed-keygen" , ) . expect ( "bounded-noise keygen" ) ; let half_rotation = u32 :: from ( params . polynomial_degree ) / 2 ; let automorphism_power = packed_left_rotation_galois_automorphism_power ( & params , half_rotation ) . expect ( "registered packed half-rotation must be one Galois automorphism" ) ; let degree = usize :: from ( params . polynomial_degree ) ; let input_slots = ( 0 .. degree ) . map ( | index | u64 :: try_from ( index + 1 ) . expect ( "slot index fits u64" ) ) . collect :: < Vec < _ > > ( ) ; let packed_plaintext = encode_packed_plaintext_slots ( & params , & input_slots ) . expect ( "encode packed slots" ) ; let input = BfvIdentifierCiphertext { slots : vec ! [ encrypt_bounded_noise_from_seed ( & params , & public_key , & packed_plaintext , b"soracloud-bounded-target-limb-packed-input" , ) . expect ( "encrypt bounded packed input" ) , ] , } ; let evaluation_keys = BfvEvaluationKeyBundle { relinearization_key , rotation_keys : Vec :: new ( ) , galois_keys : vec ! [ galois_key_bounded_noise_from_seed ( & params , & secret_key , automorphism_power , b"soracloud-bounded-target-limb-packed-galois-key" , ) . expect ( "bounded-noise Galois key" ) , ] , bootstrap_key : None , } ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( "/state/private/bounded-packed-input" , & norito :: to_bytes ( & input ) . expect ( "encode bounded packed input" ) , ) ] ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = half_rotation ; let input_bound = bfv_fresh_bounded_noise_ciphertext_bound ( & params ) . expect ( "fresh noise bound" ) ; let expected_output_bound = bfv_packed_rotate_left_bounded_noise_output_bound ( & params , & evaluation_keys . galois_keys , input_bound , job . rotation_steps , ) . expect ( "packed rotate output noise bound" ) ; let ( output , output_bound ) = execute_soracloud_fhe_job_with_bounded_noise_bounds ( & params , & evaluation_keys , & job , std :: slice :: from_ref ( & input ) , & [ input_bound ] , ) . expect ( "execute bounded-noise packed rotate through target-limb bridge" ) ; assert_eq ! ( output . slots . len ( ) , 1 ) ; let plaintext = decrypt_bounded_noise ( & params , & secret_key , & output . slots [ 0 ] ) . expect ( "decrypt output" ) ; let output_slots = decode_packed_plaintext_slots ( & params , & plaintext ) . expect ( "decode packed output" ) ; let mut expected_slots = input_slots ; expected_slots . rotate_left ( usize :: try_from ( half_rotation ) . expect ( "rotation fits usize" ) ) ; assert_eq ! ( output_slots , expected_slots ) ; assert_eq ! ( output_bound , Some ( expected_output_bound ) ) ; });
 
     #[test]
     fn soracloud_bounded_noise_bootstrap_uses_registered_rns_basis_extension_refresh_bridge() {
@@ -34797,40 +31777,7 @@ mod tests {
         assert_eq!(output_bound, Some(expected_output_bound));
     }
 
-    #[test]
-    fn soracloud_bounded_noise_bootstrap_full_mode_rejects_multi_count_before_refresh_capacity() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (_secret_key, public_key, mut evaluation_keys, _transcript, _digest) =
-            sample_registered_bounded_noise_bfv_material();
-        let input = BfvIdentifierCiphertext {
-            slots: vec![
-                encrypt_bounded_noise_from_seed(
-                    &params,
-                    &public_key,
-                    &[11, 5],
-                    b"soracloud-bounded-bootstrap-full-mode-input",
-                )
-                .expect("encrypt bounded-noise bootstrap input"),
-            ],
-        };
-        install_full_bootstrap_material(
-            &mut evaluation_keys,
-            &params,
-            &public_key,
-            sample_full_bootstrap_material(&params),
-        );
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(
-            "/state/private/bounded-bootstrap-full-mode-input",
-            &norito::to_bytes(&input).expect("encode bounded bootstrap input"),
-        )]);
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 2;
-
-        let err =
-            execute_soracloud_fhe_job_bounded_noise(&params, &evaluation_keys, &job, &[input])
-                .expect_err("bounded bootstrap full mode must fail before capacity checks");
-        assert_invalid_parameter_contains(err, "bootstrap_count exactly 1");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0047, "soracloud_bounded_noise_bootstrap_full_mode_rejects_multi_count_before_refresh_capacity", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "85653f03fe3d9eb9ee993f6ab7976edcd076dcf699a8714c5c4c4fe5bedf346f", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( _secret_key , public_key , mut evaluation_keys , _transcript , _digest ) = sample_registered_bounded_noise_bfv_material ( ) ; let input = BfvIdentifierCiphertext { slots : vec ! [ encrypt_bounded_noise_from_seed ( & params , & public_key , & [ 11 , 5 ] , b"soracloud-bounded-bootstrap-full-mode-input" , ) . expect ( "encrypt bounded-noise bootstrap input" ) , ] , } ; install_full_bootstrap_material ( & mut evaluation_keys , & params , & public_key , sample_full_bootstrap_material ( & params ) , ) ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( "/state/private/bounded-bootstrap-full-mode-input" , & norito :: to_bytes ( & input ) . expect ( "encode bounded bootstrap input" ) , ) ] ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 2 ; let err = execute_soracloud_fhe_job_bounded_noise ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "bounded bootstrap full mode must fail before capacity checks" ) ; assert_invalid_parameter_contains ( err , "bootstrap_count exactly 1" ) ; });
 
     #[test]
     fn soracloud_multi_input_add_matches_plaintext_slots() {
@@ -34926,23 +31873,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn soracloud_multi_input_multiply_rejects_underdeclared_depth() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let inputs = [
-            sample_fhe_envelope(b"\x02\x03", b"soracloud-fhe-depth-left"),
-            sample_fhe_envelope(b"\x04\x05", b"soracloud-fhe-depth-middle"),
-            sample_fhe_envelope(b"\x06\x07", b"soracloud-fhe-depth-right"),
-        ];
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Multiply;
-        job.requested_multiplication_depth = 1;
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &inputs)
-            .expect_err("underdeclared multiply depth must fail before evaluation");
-        assert_invalid_parameter_contains(err, "under-declares balanced BFV multiplication depth");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0048, "soracloud_multi_input_multiply_rejects_underdeclared_depth", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "27e1a5ea0b9132229d31acafa19280d8ea1ac6d9353e0c7cad8de8b2de14aa1c", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let inputs = [ sample_fhe_envelope ( b"\x02\x03" , b"soracloud-fhe-depth-left" ) , sample_fhe_envelope ( b"\x04\x05" , b"soracloud-fhe-depth-middle" ) , sample_fhe_envelope ( b"\x06\x07" , b"soracloud-fhe-depth-right" ) , ] ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Multiply ; job . requested_multiplication_depth = 1 ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & inputs ) . expect_err ( "underdeclared multiply depth must fail before evaluation" ) ; assert_invalid_parameter_contains ( err , "under-declares balanced BFV multiplication depth" ) ; });
 
     #[test]
     fn soracloud_fhe_job_residual_metadata_tracks_non_multiply_operations() {
@@ -35093,25 +32024,7 @@ mod tests {
         assert_eq!(packed_bound, Some(expected_packed_bound));
     }
 
-    #[test]
-    fn soracloud_fhe_job_residual_metadata_rejects_over_capacity_add() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let capacity = u128::from(params.ciphertext_modulus / params.plaintext_modulus / 2);
-        let lhs = sample_fhe_envelope(b"alice", b"soracloud-fhe-bound-cap-left");
-        let rhs = sample_fhe_envelope(b"bob", b"soracloud-fhe-bound-cap-right");
-        let job = sample_fhe_job(Vec::new());
-
-        let err = execute_soracloud_fhe_job_with_residual_bounds(
-            &params,
-            &evaluation_keys,
-            &job,
-            &[lhs, rhs],
-            &[capacity, 1],
-        )
-        .expect_err("add output above residual capacity must fail before evaluation");
-        assert_invalid_parameter_contains(err, "FHE add residual bound exceeded");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0049, "soracloud_fhe_job_residual_metadata_rejects_over_capacity_add", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "f63aea490ebd5570979b6f94a20e77f107bd156a586051ac07f1fd2ec2706b34", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let capacity = u128 :: from ( params . ciphertext_modulus / params . plaintext_modulus / 2 ) ; let lhs = sample_fhe_envelope ( b"alice" , b"soracloud-fhe-bound-cap-left" ) ; let rhs = sample_fhe_envelope ( b"bob" , b"soracloud-fhe-bound-cap-right" ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let err = execute_soracloud_fhe_job_with_residual_bounds ( & params , & evaluation_keys , & job , & [ lhs , rhs ] , & [ capacity , 1 ] , ) . expect_err ( "add output above residual capacity must fail before evaluation" ) ; assert_invalid_parameter_contains ( err , "FHE add residual bound exceeded" ) ; });
 
     #[test]
     fn soracloud_fhe_job_residual_metadata_rejects_bootstrap_count_above_key_capacity() {
@@ -35250,21 +32163,7 @@ mod tests {
         assert_invalid_parameter_contains(err, "at least two input bounds");
     }
 
-    #[test]
-    fn soracloud_multi_input_fold_rejects_malformed_late_operand() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let lhs = sample_fhe_envelope(&[1, 2], b"soracloud-fhe-late-bad-left");
-        let rhs = sample_fhe_envelope(&[3, 4], b"soracloud-fhe-late-bad-middle");
-        let mut malicious = sample_fhe_envelope(&[5, 6], b"soracloud-fhe-late-bad-right");
-        malicious.slots[1].c1[0] = params.ciphertext_modulus;
-        let job = sample_fhe_job(Vec::new());
-
-        let err =
-            execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[lhs, rhs, malicious])
-                .expect_err("malformed late operands must reject before output emission");
-        assert_invalid_parameter_contains(err, "FHE add failed");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0050, "soracloud_multi_input_fold_rejects_malformed_late_operand", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "68371a84348c3934f5ce4f190a85da9085017e9d42e8c965ff7acf27cf03a4c5", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let lhs = sample_fhe_envelope ( & [ 1 , 2 ] , b"soracloud-fhe-late-bad-left" ) ; let rhs = sample_fhe_envelope ( & [ 3 , 4 ] , b"soracloud-fhe-late-bad-middle" ) ; let mut malicious = sample_fhe_envelope ( & [ 5 , 6 ] , b"soracloud-fhe-late-bad-right" ) ; malicious . slots [ 1 ] . c1 [ 0 ] = params . ciphertext_modulus ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ lhs , rhs , malicious ] ) . expect_err ( "malformed late operands must reject before output emission" ) ; assert_invalid_parameter_contains ( err , "FHE add failed" ) ; });
 
     #[test]
     fn soracloud_bootstrap_uses_refresh_key() {
@@ -35318,20 +32217,7 @@ mod tests {
         assert_eq!(plaintext, b"abc");
     }
 
-    #[test]
-    fn soracloud_bootstrap_rejects_missing_refresh_key() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let mut evaluation_keys = sample_bfv_evaluation_key_bundle();
-        evaluation_keys.bootstrap_key = None;
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 1;
-        let input = sample_fhe_envelope(b"abc", b"soracloud-bootstrap-missing-key");
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("bootstrap must require a bootstrap refresh key");
-        assert_invalid_parameter_contains(err, "missing BFV bootstrap key");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0051, "soracloud_bootstrap_rejects_missing_refresh_key", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "8690b0faf2dc23b33bc9790fc81e2ab086a8b339ba9a764a2e6017793cf837de", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let mut evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; evaluation_keys . bootstrap_key = None ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 1 ; let input = sample_fhe_envelope ( b"abc" , b"soracloud-bootstrap-missing-key" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "bootstrap must require a bootstrap refresh key" ) ; assert_invalid_parameter_contains ( err , "missing BFV bootstrap key" ) ; });
 
     #[test]
     fn soracloud_bootstrap_rejects_refresh_count_above_key_capacity() {
@@ -35352,26 +32238,7 @@ mod tests {
         assert_invalid_parameter_contains(err, "max_refresh_rounds");
     }
 
-    #[test]
-    fn soracloud_bootstrap_full_mode_rejects_multi_count_before_refresh_capacity() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let mut evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let transcript = sample_full_bootstrap_bfv_refresh_transcript();
-        install_full_bootstrap_material(
-            &mut evaluation_keys,
-            &params,
-            &transcript.public_key,
-            sample_full_bootstrap_material(&params),
-        );
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 2;
-        let input = sample_fhe_envelope(b"abc", b"soracloud-bootstrap-full-mode");
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("bootstrap full mode must fail before capacity checks");
-        assert_invalid_parameter_contains(err, "bootstrap_count exactly 1");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0052, "soracloud_bootstrap_full_mode_rejects_multi_count_before_refresh_capacity", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "83be95859d367c1408d49020f333ff4d3b01ee3991bfdd46bd2de1af22f9a794", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let mut evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let transcript = sample_full_bootstrap_bfv_refresh_transcript ( ) ; install_full_bootstrap_material ( & mut evaluation_keys , & params , & transcript . public_key , sample_full_bootstrap_material ( & params ) , ) ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 2 ; let input = sample_fhe_envelope ( b"abc" , b"soracloud-bootstrap-full-mode" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "bootstrap full mode must fail before capacity checks" ) ; assert_invalid_parameter_contains ( err , "bootstrap_count exactly 1" ) ; });
 
     #[cfg(feature = "zk-stark")]
     #[test]
@@ -35466,15 +32333,20 @@ mod tests {
             .as_ref()
             .and_then(|key| key.full_bootstrap_material.as_ref())
             .expect("sample full-bootstrap key carries governed material");
-        let (machine_generated_package, machine_generated_package_digest) =
-            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_and_digest_for_artifacts_v1(
+        let machine_generated_package =
+            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_for_artifacts_v1(
                 &params,
                 governed_material,
                 &artifacts,
                 "sora-zk-audit-wg-2026",
                 reviewer_key_pair.private_key(),
             )
-            .expect("build deterministic machine-generated release audit package and digest");
+            .expect("build deterministic machine-generated release audit package");
+        let machine_generated_package_digest =
+            iroha_crypto::fhe_bfv::bfv_full_bootstrap_release_audit_package_digest_v1(
+                &machine_generated_package,
+            )
+            .expect("digest deterministic machine-generated release audit package");
         let mut machine_generated_policy = complete_policy.clone();
         machine_generated_policy.full_bootstrap_release_audit_package =
             Some(machine_generated_package);
@@ -35847,210 +32719,17 @@ mod tests {
         assert_invalid_parameter_contains(err, "full slot cycle");
     }
 
-    #[test]
-    fn soracloud_packed_rotate_left_uses_galois_key_switch() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (secret_key, public_key, relinearization_key) =
-            keygen_from_seed(&params, b"soracloud-packed-rotate-keygen").expect("keygen");
-        let half_rotation = u32::from(params.polynomial_degree) / 2;
-        let degree = usize::from(params.polynomial_degree);
-        let automorphism_power =
-            packed_left_rotation_galois_automorphism_power(&params, half_rotation)
-                .expect("fixture packed rotation must be representable");
-        let input_slots = (0..degree)
-            .map(|index| u64::try_from(index + 1).expect("slot index fits u64"))
-            .collect::<Vec<_>>();
-        let packed_plaintext =
-            encode_packed_plaintext_slots(&params, &input_slots).expect("encode packed slots");
-        let packed_ciphertext = encrypt_from_seed(
-            &params,
-            &public_key,
-            &packed_plaintext,
-            b"soracloud-packed-rotate-input",
-        )
-        .expect("encrypt packed input");
-        let input = BfvIdentifierCiphertext {
-            slots: vec![packed_ciphertext],
-        };
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: vec![
-                galois_key_from_seed(
-                    &params,
-                    &secret_key,
-                    automorphism_power,
-                    b"soracloud-packed-rotate-galois-key",
-                )
-                .expect("Galois key"),
-            ],
-            bootstrap_key: None,
-        };
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(
-            "/state/private/packed-input",
-            &norito::to_bytes(&input).expect("encode packed input"),
-        )]);
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = half_rotation;
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0053, "soracloud_packed_rotate_left_uses_galois_key_switch", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "764b7e730977b650fac98ec9ad713a165d30712a05434691717eba3cfc25bb91", "26cea903e00640e77c3a2e80df154bae1e82ad7df502d420c921728fc7f3d7d1" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( secret_key , public_key , relinearization_key ) = keygen_from_seed ( & params , b"soracloud-packed-rotate-keygen" ) . expect ( "keygen" ) ; let half_rotation = u32 :: from ( params . polynomial_degree ) / 2 ; let degree = usize :: from ( params . polynomial_degree ) ; let automorphism_power = packed_left_rotation_galois_automorphism_power ( & params , half_rotation ) . expect ( "fixture packed rotation must be representable" ) ; let input_slots = ( 0 .. degree ) . map ( | index | u64 :: try_from ( index + 1 ) . expect ( "slot index fits u64" ) ) . collect :: < Vec < _ > > ( ) ; let packed_plaintext = encode_packed_plaintext_slots ( & params , & input_slots ) . expect ( "encode packed slots" ) ; let packed_ciphertext = encrypt_from_seed ( & params , & public_key , & packed_plaintext , b"soracloud-packed-rotate-input" , ) . expect ( "encrypt packed input" ) ; let input = BfvIdentifierCiphertext { slots : vec ! [ packed_ciphertext ] , } ; let evaluation_keys = BfvEvaluationKeyBundle { relinearization_key , rotation_keys : Vec :: new ( ) , galois_keys : vec ! [ galois_key_from_seed ( & params , & secret_key , automorphism_power , b"soracloud-packed-rotate-galois-key" , ) . expect ( "Galois key" ) , ] , bootstrap_key : None , } ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( "/state/private/packed-input" , & norito :: to_bytes ( & input ) . expect ( "encode packed input" ) , ) ] ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = half_rotation ; let output = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect ( "execute packed rotate job" ) ; assert_eq ! ( output . slots . len ( ) , 1 ) ; let plaintext = decrypt ( & params , & secret_key , & output . slots [ 0 ] ) . expect ( "decrypt packed output" ) ; let output_slots = decode_packed_plaintext_slots ( & params , & plaintext ) . expect ( "decode packed output" ) ; let mut expected_slots = input_slots ; expected_slots . rotate_left ( usize :: try_from ( half_rotation ) . expect ( "rotation fits usize" ) ) ; assert_eq ! ( output_slots , expected_slots ) ; });
 
-        let output = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect("execute packed rotate job");
-        assert_eq!(output.slots.len(), 1);
-        let plaintext =
-            decrypt(&params, &secret_key, &output.slots[0]).expect("decrypt packed output");
-        let output_slots =
-            decode_packed_plaintext_slots(&params, &plaintext).expect("decode packed output");
-        let mut expected_slots = input_slots;
-        expected_slots.rotate_left(usize::try_from(half_rotation).expect("rotation fits usize"));
-        assert_eq!(output_slots, expected_slots);
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0054, "soracloud_packed_rotate_left_supports_galois_mask_schedule", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "94b88f6b37f40fe8a22d6f0c8af5be32f136add806c0661e4e932ccf1dc3ec89", "835f5671d3a3497ebb7e4065faa2ccf56dfdb058dd7a5ad9db3549c27c04c9bb" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( secret_key , public_key , relinearization_key ) = keygen_from_seed ( & params , b"soracloud-packed-rotate-schedule-keygen" ) . expect ( "keygen" ) ; let degree = usize :: from ( params . polynomial_degree ) ; let input_slots = ( 0 .. degree ) . map ( | index | u64 :: try_from ( index + 1 ) . expect ( "slot index fits u64" ) ) . collect :: < Vec < _ > > ( ) ; let packed_plaintext = encode_packed_plaintext_slots ( & params , & input_slots ) . expect ( "encode packed slots" ) ; let input = BfvIdentifierCiphertext { slots : vec ! [ encrypt_from_seed ( & params , & public_key , & packed_plaintext , b"soracloud-packed-rotate-schedule-input" , ) . expect ( "encrypt packed input" ) , ] , } ; let powers = packed_left_rotation_galois_automorphism_powers ( & params , 1 ) . expect ( "one-step packed rotation schedule" ) ; assert ! ( powers . len ( ) > 1 ) ; let evaluation_keys = BfvEvaluationKeyBundle { relinearization_key , rotation_keys : Vec :: new ( ) , galois_keys : powers . into_iter ( ) . map ( | power | { galois_key_from_seed ( & params , & secret_key , power , b"soracloud-packed-rotate-schedule-galois-key" , ) . expect ( "Galois key" ) } ) . collect ( ) , bootstrap_key : None , } ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( "/state/private/packed-input" , & norito :: to_bytes ( & input ) . expect ( "encode packed input" ) , ) ] ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = 1 ; let output = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect ( "execute packed schedule rotate job" ) ; assert_eq ! ( output . slots . len ( ) , 1 ) ; let plaintext = decrypt ( & params , & secret_key , & output . slots [ 0 ] ) . expect ( "decrypt packed output" ) ; let output_slots = decode_packed_plaintext_slots ( & params , & plaintext ) . expect ( "decode packed output" ) ; let mut expected_slots = input_slots ; expected_slots . rotate_left ( 1 ) ; assert_eq ! ( output_slots , expected_slots ) ; });
 
-    #[test]
-    fn soracloud_packed_rotate_left_supports_galois_mask_schedule() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (secret_key, public_key, relinearization_key) =
-            keygen_from_seed(&params, b"soracloud-packed-rotate-schedule-keygen").expect("keygen");
-        let degree = usize::from(params.polynomial_degree);
-        let input_slots = (0..degree)
-            .map(|index| u64::try_from(index + 1).expect("slot index fits u64"))
-            .collect::<Vec<_>>();
-        let packed_plaintext =
-            encode_packed_plaintext_slots(&params, &input_slots).expect("encode packed slots");
-        let input = BfvIdentifierCiphertext {
-            slots: vec![
-                encrypt_from_seed(
-                    &params,
-                    &public_key,
-                    &packed_plaintext,
-                    b"soracloud-packed-rotate-schedule-input",
-                )
-                .expect("encrypt packed input"),
-            ],
-        };
-        let powers = packed_left_rotation_galois_automorphism_powers(&params, 1)
-            .expect("one-step packed rotation schedule");
-        assert!(powers.len() > 1);
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: Vec::new(),
-            galois_keys: powers
-                .into_iter()
-                .map(|power| {
-                    galois_key_from_seed(
-                        &params,
-                        &secret_key,
-                        power,
-                        b"soracloud-packed-rotate-schedule-galois-key",
-                    )
-                    .expect("Galois key")
-                })
-                .collect(),
-            bootstrap_key: None,
-        };
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(
-            "/state/private/packed-input",
-            &norito::to_bytes(&input).expect("encode packed input"),
-        )]);
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = 1;
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0055, "soracloud_packed_rotate_left_rejects_missing_galois_key_without_outer_fallback", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e23fbc8f2a0af8edff36cd8f1f3331fb6ae954513fad41c2b52e736a7bc0568d", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let ( _secret_key , public_key , relinearization_key ) = keygen_from_seed ( & params , b"soracloud-packed-rotate-missing-keygen" ) . expect ( "keygen" ) ; let half_rotation = u32 :: from ( params . polynomial_degree ) / 2 ; let degree = usize :: from ( params . polynomial_degree ) ; let packed_plaintext = encode_packed_plaintext_slots ( & params , & vec ! [ 0 ; degree ] ) . expect ( "encode packed slots" ) ; let input = BfvIdentifierCiphertext { slots : vec ! [ encrypt_from_seed ( & params , & public_key , & packed_plaintext , b"soracloud-packed-rotate-missing-input" , ) . expect ( "encrypt packed input" ) , ] , } ; let evaluation_keys = BfvEvaluationKeyBundle { relinearization_key , rotation_keys : vec ! [ rotation_key_from_seed ( & params , & public_key , half_rotation , b"soracloud-packed-rotate-outer-fallback-key" , ) . expect ( "outer rotation key" ) , ] , galois_keys : Vec :: new ( ) , bootstrap_key : None , } ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( "/state/private/packed-input" , & norito :: to_bytes ( & input ) . expect ( "encode packed input" ) , ) ] ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = half_rotation ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "packed rotation must not fall back to outer-slot rotation keys" ) ; assert_invalid_parameter_contains ( err , "missing BFV Galois key" ) ; });
 
-        let output = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect("execute packed schedule rotate job");
-        assert_eq!(output.slots.len(), 1);
-        let plaintext =
-            decrypt(&params, &secret_key, &output.slots[0]).expect("decrypt packed output");
-        let output_slots =
-            decode_packed_plaintext_slots(&params, &plaintext).expect("decode packed output");
-        let mut expected_slots = input_slots;
-        expected_slots.rotate_left(1);
-        assert_eq!(output_slots, expected_slots);
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0056, "soracloud_rotate_left_rejects_missing_rotation_key", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c56fa8a4117fb1ce86bf718f90e692f31f93cfd44ee55f1b5eedf62beaaf4a5e", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = 2 ; let input = sample_fhe_envelope ( b"ab" , b"soracloud-rotate-missing-key" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "rotation must require a matching public rotation key" ) ; assert_invalid_parameter_contains ( err , "missing BFV rotation key for 2 steps" ) ; });
 
-    #[test]
-    fn soracloud_packed_rotate_left_rejects_missing_galois_key_without_outer_fallback() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let (_secret_key, public_key, relinearization_key) =
-            keygen_from_seed(&params, b"soracloud-packed-rotate-missing-keygen").expect("keygen");
-        let half_rotation = u32::from(params.polynomial_degree) / 2;
-        let degree = usize::from(params.polynomial_degree);
-        let packed_plaintext =
-            encode_packed_plaintext_slots(&params, &vec![0; degree]).expect("encode packed slots");
-        let input = BfvIdentifierCiphertext {
-            slots: vec![
-                encrypt_from_seed(
-                    &params,
-                    &public_key,
-                    &packed_plaintext,
-                    b"soracloud-packed-rotate-missing-input",
-                )
-                .expect("encrypt packed input"),
-            ],
-        };
-        let evaluation_keys = BfvEvaluationKeyBundle {
-            relinearization_key,
-            rotation_keys: vec![
-                rotation_key_from_seed(
-                    &params,
-                    &public_key,
-                    half_rotation,
-                    b"soracloud-packed-rotate-outer-fallback-key",
-                )
-                .expect("outer rotation key"),
-            ],
-            galois_keys: Vec::new(),
-            bootstrap_key: None,
-        };
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(
-            "/state/private/packed-input",
-            &norito::to_bytes(&input).expect("encode packed input"),
-        )]);
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = half_rotation;
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0057, "soracloud_fhe_job_rejects_mismatched_ciphertext_slot_counts", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "d584b15c24352b0ce365b93163a68f2903abdaaa097dae7f240509f95eacdb27", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let lhs = sample_fhe_envelope ( b"alice" , b"soracloud-fhe-slot-count-left" ) ; let mut rhs = sample_fhe_envelope ( b"bob" , b"soracloud-fhe-slot-count-right" ) ; rhs . slots . pop ( ) . expect ( "sample envelope has slots" ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ lhs , rhs ] ) . expect_err ( "FHE jobs must reject incompatible ciphertext envelopes" ) ; assert_invalid_parameter_contains ( err , "matching slot counts" ) ; });
 
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("packed rotation must not fall back to outer-slot rotation keys");
-        assert_invalid_parameter_contains(err, "missing BFV Galois key");
-    }
-
-    #[test]
-    fn soracloud_rotate_left_rejects_missing_rotation_key() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = 2;
-        let input = sample_fhe_envelope(b"ab", b"soracloud-rotate-missing-key");
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("rotation must require a matching public rotation key");
-        assert_invalid_parameter_contains(err, "missing BFV rotation key for 2 steps");
-    }
-
-    #[test]
-    fn soracloud_fhe_job_rejects_mismatched_ciphertext_slot_counts() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let lhs = sample_fhe_envelope(b"alice", b"soracloud-fhe-slot-count-left");
-        let mut rhs = sample_fhe_envelope(b"bob", b"soracloud-fhe-slot-count-right");
-        rhs.slots.pop().expect("sample envelope has slots");
-        let job = sample_fhe_job(Vec::new());
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[lhs, rhs])
-            .expect_err("FHE jobs must reject incompatible ciphertext envelopes");
-        assert_invalid_parameter_contains(err, "matching slot counts");
-    }
-
-    #[test]
-    fn soracloud_fhe_job_rejects_empty_ciphertext_envelope() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let job = sample_fhe_job(Vec::new());
-        let input = BfvIdentifierCiphertext { slots: Vec::new() };
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("empty FHE ciphertext envelopes must be rejected");
-        assert_invalid_parameter_contains(err, "at least one slot");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0058, "soracloud_fhe_job_rejects_empty_ciphertext_envelope", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "67b273c9178c11a8a7b514946ec04bc9fa8d3d2333a0cae220c7a6ddc98358b0", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let input = BfvIdentifierCiphertext { slots : Vec :: new ( ) } ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "empty FHE ciphertext envelopes must be rejected" ) ; assert_invalid_parameter_contains ( err , "at least one slot" ) ; });
 
     #[test]
     fn soracloud_fhe_job_rejects_missing_input_envelopes() {
@@ -36200,85 +32879,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn soracloud_fhe_job_rejects_malformed_ciphertext_slot_coefficients() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let mut lhs = sample_fhe_envelope(b"alice", b"soracloud-fhe-malformed-left");
-        let rhs = sample_fhe_envelope(b"bob", b"soracloud-fhe-malformed-right");
-        lhs.slots[0].c0[0] = params.ciphertext_modulus;
-        let job = sample_fhe_job(Vec::new());
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0059, "soracloud_fhe_job_rejects_malformed_ciphertext_slot_coefficients", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "4ac0d85af151fc25f36afa675c9559a2b483409cfdad9ee2a67dea9e727f5f2f", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let mut lhs = sample_fhe_envelope ( b"alice" , b"soracloud-fhe-malformed-left" ) ; let rhs = sample_fhe_envelope ( b"bob" , b"soracloud-fhe-malformed-right" ) ; lhs . slots [ 0 ] . c0 [ 0 ] = params . ciphertext_modulus ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ lhs , rhs ] ) . expect_err ( "malformed ciphertext coefficients must be rejected" ) ; assert_invalid_parameter_contains ( err , "FHE add failed" ) ; });
 
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[lhs, rhs])
-            .expect_err("malformed ciphertext coefficients must be rejected");
-        assert_invalid_parameter_contains(err, "FHE add failed");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0060, "soracloud_multiply_rejects_malformed_relinearization_key", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "b62cceb69155198066a909204d1bf683d6ced66e1df6b6937d4e6b33a58c3b18", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let mut evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; evaluation_keys . relinearization_key . entries . pop ( ) . expect ( "sample relin key has entries" ) ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Multiply ; job . requested_multiplication_depth = 1 ; let lhs = sample_fhe_envelope ( b"alice" , b"soracloud-fhe-bad-relin-left" ) ; let rhs = sample_fhe_envelope ( b"bob" , b"soracloud-fhe-bad-relin-right" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ lhs , rhs ] ) . expect_err ( "malformed relinearization keys must be rejected" ) ; assert_invalid_parameter_contains ( err , "FHE multiply failed" ) ; });
 
-    #[test]
-    fn soracloud_multiply_rejects_malformed_relinearization_key() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let mut evaluation_keys = sample_bfv_evaluation_key_bundle();
-        evaluation_keys
-            .relinearization_key
-            .entries
-            .pop()
-            .expect("sample relin key has entries");
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Multiply;
-        job.requested_multiplication_depth = 1;
-        let lhs = sample_fhe_envelope(b"alice", b"soracloud-fhe-bad-relin-left");
-        let rhs = sample_fhe_envelope(b"bob", b"soracloud-fhe-bad-relin-right");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0061, "soracloud_rotate_left_rejects_malformed_rotation_refresh_key", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "4d06543c18671076683e85b97eca10496326c064f73b492a920d1ac1d0ac67f8", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let mut evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; evaluation_keys . rotation_keys [ 0 ] . zero_refresh . c1 [ 0 ] = params . ciphertext_modulus ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: RotateLeft ; job . rotation_steps = 1 ; let input = sample_fhe_envelope ( b"ab" , b"soracloud-rotate-malformed-key" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "malformed rotation refresh keys must be rejected" ) ; assert_invalid_parameter_contains ( err , "FHE rotate failed" ) ; });
 
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[lhs, rhs])
-            .expect_err("malformed relinearization keys must be rejected");
-        assert_invalid_parameter_contains(err, "FHE multiply failed");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0062, "soracloud_bootstrap_rejects_malformed_refresh_key", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e1d188a136b6ab19c115d9bb5887b460100eac8f9d509910b2299ec87808b592", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let params = ram_lfe_bfv_parameters_v1 ( ) ; let mut evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; evaluation_keys . bootstrap_key . as_mut ( ) . expect ( "sample bundle has bootstrap key" ) . zero_refresh . c0 . pop ( ) ; let mut job = sample_fhe_job ( Vec :: new ( ) ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 1 ; let input = sample_fhe_envelope ( b"abc" , b"soracloud-bootstrap-malformed-key" ) ; let err = execute_soracloud_fhe_job ( & params , & evaluation_keys , & job , & [ input ] ) . expect_err ( "malformed bootstrap refresh keys must be rejected" ) ; assert_invalid_parameter_contains ( err , "FHE bootstrap failed" ) ; });
 
-    #[test]
-    fn soracloud_rotate_left_rejects_malformed_rotation_refresh_key() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let mut evaluation_keys = sample_bfv_evaluation_key_bundle();
-        evaluation_keys.rotation_keys[0].zero_refresh.c1[0] = params.ciphertext_modulus;
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::RotateLeft;
-        job.rotation_steps = 1;
-        let input = sample_fhe_envelope(b"ab", b"soracloud-rotate-malformed-key");
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("malformed rotation refresh keys must be rejected");
-        assert_invalid_parameter_contains(err, "FHE rotate failed");
-    }
-
-    #[test]
-    fn soracloud_bootstrap_rejects_malformed_refresh_key() {
-        let params = ram_lfe_bfv_parameters_v1();
-        let mut evaluation_keys = sample_bfv_evaluation_key_bundle();
-        evaluation_keys
-            .bootstrap_key
-            .as_mut()
-            .expect("sample bundle has bootstrap key")
-            .zero_refresh
-            .c0
-            .pop();
-        let mut job = sample_fhe_job(Vec::new());
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 1;
-        let input = sample_fhe_envelope(b"abc", b"soracloud-bootstrap-malformed-key");
-
-        let err = execute_soracloud_fhe_job(&params, &evaluation_keys, &job, &[input])
-            .expect_err("malformed bootstrap refresh keys must be rejected");
-        assert_invalid_parameter_contains(err, "FHE bootstrap failed");
-    }
-
-    #[test]
-    fn soracloud_registered_bfv_parameters_reject_digest_mismatch() {
-        let mut param_set = sample_fhe_param_set();
-        param_set.parameter_digest = Hash::new(b"tampered-bfv-parameters");
-
-        let err = registered_soracloud_bfv_parameters(&param_set)
-            .expect_err("tampered parameter-set digest must be rejected");
-        assert_invalid_parameter_contains(err, "registered BFV profile");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0063, "soracloud_registered_bfv_parameters_reject_digest_mismatch", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "91468544d22234e197e55423184cd428a9b173c6e20d22b42de4e6ac5125f5e5", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let mut param_set = sample_fhe_param_set ( ) ; param_set . parameter_digest = Hash :: new ( b"tampered-bfv-parameters" ) ; let err = registered_soracloud_bfv_parameters ( & param_set ) . expect_err ( "tampered parameter-set digest must be rejected" ) ; assert_invalid_parameter_contains ( err , "registered BFV profile" ) ; });
 
     #[test]
     fn soracloud_registered_bfv_parameters_accept_shared_governance_fixture() {
@@ -36390,73 +32999,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fhe_job_provenance_binds_exact_policy_reference() {
-        let service_name: Name = "portal".parse().expect("valid");
-        let binding_name: Name = "vault".parse().expect("valid");
-        let job = sample_fhe_job(Vec::new());
-        let policy_reference = sample_fhe_policy_reference(b"fhe-policy-reference-v1");
-        let provenance = fhe_job_provenance(
-            &service_name,
-            &binding_name,
-            job.clone(),
-            policy_reference.clone(),
-            None,
-            None,
-            Vec::new(),
-        );
-        let mut substituted_reference = policy_reference;
-        substituted_reference.material_digest = Hash::new(b"fhe-policy-reference-substitution");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0064, "fhe_job_provenance_binds_exact_policy_reference", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "a5458fbe16b89eda0cbd5c78af3eb04fb54c57c9400255f372219cf1eb5268df", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let service_name : Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid" ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let policy_reference = sample_fhe_policy_reference ( b"fhe-policy-reference-v1" ) ; let provenance = fhe_job_provenance ( & service_name , & binding_name , job . clone ( ) , policy_reference . clone ( ) , None , None , Vec :: new ( ) , ) ; let mut substituted_reference = policy_reference ; substituted_reference . material_digest = Hash :: new ( b"fhe-policy-reference-substitution" ) ; let err = verify_fhe_job_run_provenance ( & ALICE_ID , & service_name , & binding_name , job , substituted_reference , None , None , Vec :: new ( ) , & provenance , ) . expect_err ( "substituting the exact governed material reference must break provenance" ) ; assert_invalid_parameter_contains ( err , "signature verification failed" ) ; });
 
-        let err = verify_fhe_job_run_provenance(
-            &ALICE_ID,
-            &service_name,
-            &binding_name,
-            job,
-            substituted_reference,
-            None,
-            None,
-            Vec::new(),
-            &provenance,
-        )
-        .expect_err("substituting the exact governed material reference must break provenance");
-        assert_invalid_parameter_contains(err, "signature verification failed");
-    }
-
-    #[test]
-    fn fhe_job_provenance_binds_public_key_proof_option() {
-        let service_name: Name = "portal".parse().expect("valid");
-        let binding_name: Name = "vault".parse().expect("valid");
-        let job = sample_fhe_job(Vec::new());
-        let policy_reference = sample_fhe_policy_reference(b"fhe-policy-public-key-proof");
-        let proof = sample_fhe_public_key_proof(
-            sample_bfv_public_key_proof_statement_digest(),
-            [0x51; Hash::LENGTH],
-        );
-        let provenance = fhe_job_provenance(
-            &service_name,
-            &binding_name,
-            job.clone(),
-            policy_reference.clone(),
-            Some(proof),
-            None,
-            Vec::new(),
-        );
-
-        let err = verify_fhe_job_run_provenance(
-            &ALICE_ID,
-            &service_name,
-            &binding_name,
-            job,
-            policy_reference,
-            None,
-            None,
-            Vec::new(),
-            &provenance,
-        )
-        .expect_err("stripping a signed public-key proof must break provenance");
-        assert_invalid_parameter_contains(err, "signature verification failed");
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0065, "fhe_job_provenance_binds_public_key_proof_option", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "bc75b9a57d067348bc589754cbefdab498a3e8ec31752dcc83d59f9cbbf4e894", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let service_name : Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid" ) ; let job = sample_fhe_job ( Vec :: new ( ) ) ; let policy_reference = sample_fhe_policy_reference ( b"fhe-policy-public-key-proof" ) ; let proof = sample_fhe_public_key_proof ( sample_bfv_public_key_proof_statement_digest ( ) , [ 0x51 ; Hash :: LENGTH ] , ) ; let provenance = fhe_job_provenance ( & service_name , & binding_name , job . clone ( ) , policy_reference . clone ( ) , Some ( proof ) , None , Vec :: new ( ) , ) ; let err = verify_fhe_job_run_provenance ( & ALICE_ID , & service_name , & binding_name , job , policy_reference , None , None , Vec :: new ( ) , & provenance , ) . expect_err ( "stripping a signed public-key proof must break provenance" ) ; assert_invalid_parameter_contains ( err , "signature verification failed" ) ; });
 
     #[test]
     fn fhe_job_provenance_binds_bootstrap_key_proof_option() {
@@ -37161,53 +33706,7 @@ mod tests {
             .expect("sample HF compute reservation cap")
     }
 
-    #[test]
-    fn hf_compute_reservation_cap_covers_every_v1_host_tariff_and_size_bucket() {
-        let gib = 1024_u64 * 1024 * 1024;
-        let profiles = [
-            SoraHfResourceProfileV1 {
-                required_model_bytes: 2 * gib,
-                backend_family: SoraHfBackendFamilyV1::Transformers,
-                model_format: SoraHfModelFormatV1::Safetensors,
-                disk_cache_bytes_floor: 2 * gib,
-                ram_bytes_floor: 4 * gib,
-                vram_bytes_floor: 0,
-            },
-            SoraHfResourceProfileV1 {
-                required_model_bytes: 3 * gib,
-                backend_family: SoraHfBackendFamilyV1::Transformers,
-                model_format: SoraHfModelFormatV1::Safetensors,
-                disk_cache_bytes_floor: 4 * gib,
-                ram_bytes_floor: 4 * gib,
-                vram_bytes_floor: 0,
-            },
-            SoraHfResourceProfileV1 {
-                required_model_bytes: 9 * gib,
-                backend_family: SoraHfBackendFamilyV1::Transformers,
-                model_format: SoraHfModelFormatV1::Safetensors,
-                disk_cache_bytes_floor: 12 * gib,
-                ram_bytes_floor: 16 * gib,
-                vram_bytes_floor: 0,
-            },
-        ];
-
-        for profile in profiles {
-            let cap = hf_shared_lease_max_compute_reservation_fee_v1(&profile, u64::MAX)
-                .expect("canonical compute cap");
-            for policy in hf_host_class_policies() {
-                let per_host = hf_host_class_reservation_fee(policy.host_class, &profile)
-                    .expect("V1 host class tariff");
-                let total = (0..hf_adaptive_target_host_count(&profile))
-                    .try_fold(Quantity::zero(), |total, _| total.checked_add(&per_host))
-                    .expect("placement tariff total");
-                assert!(
-                    total <= cap,
-                    "{total} for {} exceeds canonical cap {cap}",
-                    policy.host_class
-                );
-            }
-        }
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0066, "hf_compute_reservation_cap_covers_every_v1_host_tariff_and_size_bucket", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "7f23123e10ea864192f7ac8e9a017a2eb7d6b7e456ad8dade906cac9ce3daa65", "22aecb6e75a5a706b9455b5b5a08dfc0e7eabfc0b9c290f13b6b36eee40d3c57" => { let gib = 1024_u64 * 1024 * 1024 ; let profiles = [ SoraHfResourceProfileV1 { required_model_bytes : 2 * gib , backend_family : SoraHfBackendFamilyV1 :: Transformers , model_format : SoraHfModelFormatV1 :: Safetensors , disk_cache_bytes_floor : 2 * gib , ram_bytes_floor : 4 * gib , vram_bytes_floor : 0 , } , SoraHfResourceProfileV1 { required_model_bytes : 3 * gib , backend_family : SoraHfBackendFamilyV1 :: Transformers , model_format : SoraHfModelFormatV1 :: Safetensors , disk_cache_bytes_floor : 4 * gib , ram_bytes_floor : 4 * gib , vram_bytes_floor : 0 , } , SoraHfResourceProfileV1 { required_model_bytes : 9 * gib , backend_family : SoraHfBackendFamilyV1 :: Transformers , model_format : SoraHfModelFormatV1 :: Safetensors , disk_cache_bytes_floor : 12 * gib , ram_bytes_floor : 16 * gib , vram_bytes_floor : 0 , } , ] ; for profile in profiles { let cap = hf_shared_lease_max_compute_reservation_fee_v1 ( & profile , u64 :: MAX ) . expect ( "canonical compute cap" ) ; for policy in hf_host_class_policies ( ) { let per_host = hf_host_class_reservation_fee ( policy . host_class , & profile ) . expect ( "V1 host class tariff" ) ; let total = ( 0 .. hf_adaptive_target_host_count ( & profile ) ) . try_fold ( Quantity :: zero ( ) , | total , _ | total . checked_add ( & per_host ) ) . expect ( "placement tariff total" ) ; assert ! ( total <= cap , "{total} for {} exceeds canonical cap {cap}" , policy . host_class ) ; } } });
 
     fn sample_hf_placement_record(pool_id: Hash, placement_id: Hash) -> SoraHfPlacementRecordV1 {
         SoraHfPlacementRecordV1 {
@@ -37290,43 +33789,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn model_host_heartbeat_verifier_rejects_cross_purpose_replay() {
-        let heartbeat_expires_at_ms = 160_000;
-        let valid = model_host_heartbeat_provenance(&ALICE_ID, heartbeat_expires_at_ms);
-        verify_model_host_heartbeat_provenance(
-            &ALICE_ID,
-            &ALICE_ID,
-            heartbeat_expires_at_ms,
-            &valid,
-        )
-        .expect("correctly purpose-bound heartbeat provenance must verify");
-
-        let semantic_payload =
-            norito::encode_canonical(&(ALICE_ID.clone(), heartbeat_expires_at_ms))
-                .expect("encode heartbeat semantic payload");
-        let wrong_purpose_preimage = encode_soracloud_runtime_provenance_preimage_v1(
-            SoracloudRuntimeProvenancePurposeV1::InrouHostAdvert,
-            &semantic_payload,
-        )
-        .expect("encode cross-purpose replay preimage");
-        let replay = ManifestProvenance {
-            signer: ALICE_KEYPAIR.public_key().clone(),
-            signature: checked_signature(ALICE_KEYPAIR.private_key(), &wrong_purpose_preimage),
-        };
-
-        let error = verify_model_host_heartbeat_provenance(
-            &ALICE_ID,
-            &ALICE_ID,
-            heartbeat_expires_at_ms,
-            &replay,
-        )
-        .expect_err("an Inrou-purpose signature must not verify as a heartbeat");
-        assert_invalid_parameter_contains(
-            error,
-            "model host heartbeat provenance signature verification failed",
-        );
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0067, "model_host_heartbeat_verifier_rejects_cross_purpose_replay", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "573a1d2ba8ead27ffe694d04547767d41c93b3b441df706e652cd52b50c02c8e", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let heartbeat_expires_at_ms = 160_000 ; let valid = model_host_heartbeat_provenance ( & ALICE_ID , heartbeat_expires_at_ms ) ; verify_model_host_heartbeat_provenance ( & ALICE_ID , & ALICE_ID , heartbeat_expires_at_ms , & valid , ) . expect ( "correctly purpose-bound heartbeat provenance must verify" ) ; let semantic_payload = norito :: encode_canonical ( & ( ALICE_ID . clone ( ) , heartbeat_expires_at_ms ) ) . expect ( "encode heartbeat semantic payload" ) ; let wrong_purpose_preimage = encode_soracloud_runtime_provenance_preimage_v1 ( SoracloudRuntimeProvenancePurposeV1 :: InrouHostAdvert , & semantic_payload , ) . expect ( "encode cross-purpose replay preimage" ) ; let replay = ManifestProvenance { signer : ALICE_KEYPAIR . public_key ( ) . clone ( ) , signature : checked_signature ( ALICE_KEYPAIR . private_key ( ) , & wrong_purpose_preimage ) , } ; let error = verify_model_host_heartbeat_provenance ( & ALICE_ID , & ALICE_ID , heartbeat_expires_at_ms , & replay , ) . expect_err ( "an Inrou-purpose signature must not verify as a heartbeat" ) ; assert_invalid_parameter_contains ( error , "model host heartbeat provenance signature verification failed" , ) ; });
 
     fn model_host_withdraw_provenance(validator_account_id: &AccountId) -> ManifestProvenance {
         let payload = encode_model_host_withdraw_provenance_payload(validator_account_id)
@@ -37337,141 +33800,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prorated_window_fee_preserves_subnano_decimal_scale() {
-        let fee = "0.000000000002"
-            .parse::<Quantity>()
-            .expect("valid high-scale quantity");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0068, "prorated_window_fee_preserves_subnano_decimal_scale", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "38d5d17ce7da1eb8b0d0540021e4c30348c54ff0dcffe983b22f7fce08f4d9ef", "ca81affe2cb504d77256a1a616bd72f14415c8898120cc9e504ade74918e54a9" => { let fee = "0.000000000002" . parse :: < Quantity > ( ) . expect ( "valid high-scale quantity" ) ; let prorated = prorated_window_fee ( & fee , 1 , 2 ) . expect ( "exact half fee" ) ; assert_eq ! ( prorated , "0.000000000001" . parse :: < Quantity > ( ) . expect ( "valid expected quantity" ) ) ; });
 
-        let prorated = prorated_window_fee(&fee, 1, 2).expect("exact half fee");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0069, "prorated_window_fee_rejects_zero_lease_term", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "317ce0e7035789c41fcc533a8bd6738314fd1893bbe5e4df2e069ecc99024049", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let error = prorated_window_fee ( & Quantity :: one ( ) , 1 , 0 ) . expect_err ( "a zero lease term must be rejected" ) ; assert_invalid_parameter_contains ( error , "zero lease term" ) ; });
 
-        assert_eq!(
-            prorated,
-            "0.000000000001"
-                .parse::<Quantity>()
-                .expect("valid expected quantity")
-        );
-    }
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0070, "prorated_window_fee_rejects_decimal_domain_overflow", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "31ecf9ae834f9d36e947ca46f3ecec830226bec39792752c78f69aba0639a758", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let maximum = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047" . parse :: < Quantity > ( ) . expect ( "maximum positive 512-bit quantity" ) ; let error = prorated_window_fee ( & maximum , u64 :: MAX , 1 ) . expect_err ( "intermediate multiplication must not saturate" ) ; assert_invalid_parameter_contains ( error , "prorated fee calculation failed" ) ; });
 
-    #[test]
-    fn prorated_window_fee_rejects_zero_lease_term() {
-        let error = prorated_window_fee(&Quantity::one(), 1, 0)
-            .expect_err("a zero lease term must be rejected");
+    soracloud_logical_case!(plain; # [ test ] soracloud_case_0071, "divide_quantity_by_member_count_rejects_zero_members", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "1854a6777e7ba90ad35e0a9828536f258446a1077b1c58d1d1f9ff659cf8ac82", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let error = divide_quantity_by_member_count ( & Quantity :: one ( ) , 0 , "adversarial shared-lease division" , ) . expect_err ( "zero members must not be accepted as a divisor" ) ; assert_invalid_parameter_contains ( error , "must be greater than zero" ) ; });
 
-        assert_invalid_parameter_contains(error, "zero lease term");
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0072, "next_soracloud_audit_sequence_includes_hf_shared_lease_events", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "8d2aceb2eac71951690701e3edf10cc13f4d905e4eb294d7c42e2c20c384a569", "d47b7d7b655aa5fcd24a8c892cbd405105e3c649e3dd3efb7d0f61192df65c48" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; stx . world . soracloud_hf_shared_lease_audit_events . insert ( 9 , SoraHfSharedLeaseAuditEventV1 { schema_version : SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1 , sequence : 9 , action : SoraHfSharedLeaseActionV1 :: CreateWindow , pool_id : Hash :: new ( b"hf-pool" ) , source_id : Hash :: new ( b"hf-source" ) , account_id : ALICE_ID . clone ( ) , occurred_at_ms : 10 , active_member_count : 1 , charged : "0.00001" . parse ( ) . expect ( "charged amount" ) , refunded : Quantity :: zero ( ) , lease_expires_at_ms : 20 , service_name : Some ( "vision_portal" . to_owned ( ) ) , apartment_name : Some ( "ops_agent" . to_owned ( ) ) , } , ) ; assert_eq ! ( next_soracloud_audit_sequence ( & stx ) , 10 ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn prorated_window_fee_rejects_decimal_domain_overflow() {
-        let maximum = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047"
-            .parse::<Quantity>()
-            .expect("maximum positive 512-bit quantity");
-
-        let error = prorated_window_fee(&maximum, u64::MAX, 1)
-            .expect_err("intermediate multiplication must not saturate");
-
-        assert_invalid_parameter_contains(error, "prorated fee calculation failed");
-    }
-
-    #[test]
-    fn divide_quantity_by_member_count_rejects_zero_members() {
-        let error = divide_quantity_by_member_count(
-            &Quantity::one(),
-            0,
-            "adversarial shared-lease division",
-        )
-        .expect_err("zero members must not be accepted as a divisor");
-
-        assert_invalid_parameter_contains(error, "must be greater than zero");
-    }
-
-    #[test]
-    fn next_soracloud_audit_sequence_includes_hf_shared_lease_events() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        stx.world.soracloud_hf_shared_lease_audit_events.insert(
-            9,
-            SoraHfSharedLeaseAuditEventV1 {
-                schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
-                sequence: 9,
-                action: SoraHfSharedLeaseActionV1::CreateWindow,
-                pool_id: Hash::new(b"hf-pool"),
-                source_id: Hash::new(b"hf-source"),
-                account_id: ALICE_ID.clone(),
-                occurred_at_ms: 10,
-                active_member_count: 1,
-                charged: "0.00001".parse().expect("charged amount"),
-                refunded: Quantity::zero(),
-                lease_expires_at_ms: 20,
-                service_name: Some("vision_portal".to_owned()),
-                apartment_name: Some("ops_agent".to_owned()),
-            },
-        );
-
-        assert_eq!(next_soracloud_audit_sequence(&stx), 10);
-        Ok(())
-    }
-
-    #[test]
-    fn model_host_advertise_and_withdraw_updates_authoritative_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-
-        let advertise_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut advertise_block = state.block(advertise_header);
-        let mut advertise_tx = advertise_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 10, 110);
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut advertise_tx)?;
-        advertise_tx.apply();
-        advertise_block.commit()?;
-
-        let view = state.view();
-        let advertised = view
-            .world()
-            .soracloud_model_host_capabilities()
-            .get(&ALICE_ID)
-            .expect("advertised capability");
-        assert_eq!(advertised.peer_id, capability.peer_id);
-
-        let withdraw_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut withdraw_block = state.block(withdraw_header);
-        let mut withdraw_tx = withdraw_block.transaction();
-        isi::WithdrawSoracloudModelHost {
-            validator_account_id: ALICE_ID.clone(),
-            provenance: model_host_withdraw_provenance(&ALICE_ID),
-        }
-        .execute(&ALICE_ID, &mut withdraw_tx)?;
-        withdraw_tx.apply();
-        withdraw_block.commit()?;
-
-        let view = state.view();
-        assert!(
-            view.world()
-                .soracloud_model_host_capabilities()
-                .get(&ALICE_ID)
-                .is_none()
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0073, "model_host_advertise_and_withdraw_updates_authoritative_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "41fb62b23674a8dc027bbc718fcd346a5f96f9041a5e445b57fd539479c17f58", "f99493b2d5edd0b2cb5a496235387a2ea8de38e266858427ed1a8fa4c6d60321" => { let state = state_with_default_soracloud_permission ( ) ? ; let advertise_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut advertise_block = state . block ( advertise_header ) ; let mut advertise_tx = advertise_block . transaction ( ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 10 , 110 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut advertise_tx ) ? ; advertise_tx . apply ( ) ; advertise_block . commit ( ) ? ; let view = state . view ( ) ; let advertised = view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & ALICE_ID ) . expect ( "advertised capability" ) ; assert_eq ! ( advertised . peer_id , capability . peer_id ) ; let withdraw_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut withdraw_block = state . block ( withdraw_header ) ; let mut withdraw_tx = withdraw_block . transaction ( ) ; isi :: WithdrawSoracloudModelHost { validator_account_id : ALICE_ID . clone ( ) , provenance : model_host_withdraw_provenance ( & ALICE_ID ) , } . execute ( & ALICE_ID , & mut withdraw_tx ) ? ; withdraw_tx . apply ( ) ; withdraw_block . commit ( ) ? ; let view = state . view ( ) ; assert ! ( view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & ALICE_ID ) . is_none ( ) ) ; Ok ( ( ) ) });
 
     #[test]
     fn load_hf_placement_by_placement_id_rejects_duplicate_authoritative_state()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
+        let state = state_with_default_soracloud_permission()?;
 
         let header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
             .as_ref()
@@ -37521,2750 +33865,70 @@ mod tests {
         assert_eq!(u64_bit_width(u64::MAX), 64);
     }
 
-    #[test]
-    fn model_host_heartbeat_marks_assigned_placement_warm() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0074, "model_host_heartbeat_marks_assigned_placement_warm", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "24d0ac0e81fd6621cc529b30fed902c1b1fc51a1e963e87e4b7e80ebd38620f5", "b0819014027c9cbe079198c24d18f2b809862304fcc16f7dcd66b7ef932240cb" => { let state = state_with_default_soracloud_permission ( ) ? ; let advertise_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut advertise_block = state . block ( advertise_header ) ; let mut advertise_tx = advertise_block . transaction ( ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 10 , 110 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut advertise_tx ) ? ; let placement = SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id : Hash :: new ( b"placement" ) , source_id : Hash :: new ( b"source" ) , pool_id : Hash :: new ( b"pool" ) , status : SoraHfPlacementStatusV1 :: Warming , selection_seed_hash : Hash :: new ( b"seed" ) , resource_profile : SoraHfResourceProfileV1 { required_model_bytes : 1_024 , backend_family : SoraHfBackendFamilyV1 :: Transformers , model_format : SoraHfModelFormatV1 :: Safetensors , disk_cache_bytes_floor : 2_048 , ram_bytes_floor : 2_048 , vram_bytes_floor : 0 , } , eligible_validator_count : 1 , adaptive_target_host_count : 1 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : ALICE_ID . clone ( ) , peer_id : capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warming , host_class : capability . host_class . clone ( ) , } ] , total_reservation_fee : "0.000001" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 10 , last_error : None , } ; record_hf_placement ( & mut advertise_tx , placement ) ? ; advertise_tx . apply ( ) ; advertise_block . commit ( ) ? ; let heartbeat_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut heartbeat_block = state . block ( heartbeat_header ) ; let mut heartbeat_tx = heartbeat_block . transaction ( ) ; isi :: HeartbeatSoracloudModelHost { validator_account_id : ALICE_ID . clone ( ) , heartbeat_expires_at_ms : 510 , provenance : model_host_heartbeat_provenance ( & ALICE_ID , 510 ) , } . execute ( & ALICE_ID , & mut heartbeat_tx ) ? ; heartbeat_tx . apply ( ) ; heartbeat_block . commit ( ) ? ; let view = state . view ( ) ; let placement = view . world ( ) . soracloud_hf_placements ( ) . get ( & Hash :: new ( b"pool" ) ) . expect ( "updated placement" ) ; assert_eq ! ( placement . status , SoraHfPlacementStatusV1 :: Ready ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . status , SoraHfPlacementHostStatusV1 :: Warm ) ; Ok ( ( ) ) });
 
-        let advertise_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut advertise_block = state.block(advertise_header);
-        let mut advertise_tx = advertise_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 10, 110);
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut advertise_tx)?;
-        let placement = SoraHfPlacementRecordV1 {
-            schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-            placement_id: Hash::new(b"placement"),
-            source_id: Hash::new(b"source"),
-            pool_id: Hash::new(b"pool"),
-            status: SoraHfPlacementStatusV1::Warming,
-            selection_seed_hash: Hash::new(b"seed"),
-            resource_profile: SoraHfResourceProfileV1 {
-                required_model_bytes: 1_024,
-                backend_family: SoraHfBackendFamilyV1::Transformers,
-                model_format: SoraHfModelFormatV1::Safetensors,
-                disk_cache_bytes_floor: 2_048,
-                ram_bytes_floor: 2_048,
-                vram_bytes_floor: 0,
-            },
-            eligible_validator_count: 1,
-            adaptive_target_host_count: 1,
-            assigned_hosts: vec![SoraHfPlacementHostAssignmentV1 {
-                validator_account_id: ALICE_ID.clone(),
-                peer_id: capability.peer_id.clone(),
-                role: SoraHfPlacementHostRoleV1::Primary,
-                status: SoraHfPlacementHostStatusV1::Warming,
-                host_class: capability.host_class.clone(),
-            }],
-            total_reservation_fee: "0.000001".parse().expect("total reservation fee"),
-            last_rebalance_at_ms: 10,
-            last_error: None,
-        };
-        record_hf_placement(&mut advertise_tx, placement)?;
-        advertise_tx.apply();
-        advertise_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0075, "model_host_readvertise_updates_assigned_placement_metadata", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ebbe459edc151b82dcfb6d591409004ec4a1859d509bb2ef9ab19f49be88de4b", "5a6c52fda667f9dc6d7f3c70ee9775afe0dac170804620385e39be3154726ef8" => { let state = state_with_default_soracloud_permission ( ) ? ; let pool_id = Hash :: new ( b"placement-pool" ) ; let initial_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut initial_block = state . block ( initial_header ) ; let mut initial_tx = initial_block . transaction ( ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 100 , 1_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut initial_tx ) ? ; record_hf_shared_lease_pool ( & mut initial_tx , sample_hf_shared_lease_pool_record ( pool_id , Hash :: new ( b"metadata-source" ) , 100 ) , ) ? ; record_hf_placement ( & mut initial_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id : Hash :: new ( b"metadata-placement" ) , source_id : Hash :: new ( b"metadata-source" ) , pool_id , status : SoraHfPlacementStatusV1 :: Ready , selection_seed_hash : Hash :: new ( b"metadata-seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 1 , adaptive_target_host_count : 1 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : ALICE_ID . clone ( ) , peer_id : capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : capability . host_class . clone ( ) , } ] , total_reservation_fee : "0.000001" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; initial_tx . apply ( ) ; initial_block . commit ( ) ? ; let updated_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 200 ; } ) . as_ref ( ) . header ( ) ; let mut updated_block = state . block ( updated_header ) ; let mut updated_tx = updated_block . transaction ( ) ; let mut updated_capability = capability . clone ( ) ; updated_capability . advertised_at_ms = 200 ; updated_capability . heartbeat_expires_at_ms = 1_200 ; updated_capability . peer_id = "12D3KooWUpdatedMetadataPeer" . to_string ( ) ; updated_capability . host_class = "cpu.small" . to_string ( ) ; isi :: AdvertiseSoracloudModelHost { capability : updated_capability . clone ( ) , provenance : model_host_advertise_provenance ( & updated_capability ) , } . execute ( & ALICE_ID , & mut updated_tx ) ? ; updated_tx . apply ( ) ; updated_block . commit ( ) ? ; let view = state . view ( ) ; let advertised = view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & ALICE_ID ) . expect ( "updated capability" ) ; assert_eq ! ( advertised . peer_id , updated_capability . peer_id ) ; assert_eq ! ( advertised . host_class , updated_capability . host_class ) ; let placement = view . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "updated placement" ) ; assert_eq ! ( placement . last_rebalance_at_ms , 200 ) ; assert_eq ! ( placement . total_reservation_fee , "0.0000005" . parse :: < Quantity > ( ) . expect ( "total reservation fee" ) ) ; assert_eq ! ( placement . assigned_hosts . len ( ) , 1 ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . peer_id , updated_capability . peer_id ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . host_class , updated_capability . host_class ) ; Ok ( ( ) ) });
 
-        let heartbeat_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut heartbeat_block = state.block(heartbeat_header);
-        let mut heartbeat_tx = heartbeat_block.transaction();
-        isi::HeartbeatSoracloudModelHost {
-            validator_account_id: ALICE_ID.clone(),
-            heartbeat_expires_at_ms: 510,
-            provenance: model_host_heartbeat_provenance(&ALICE_ID, 510),
-        }
-        .execute(&ALICE_ID, &mut heartbeat_tx)?;
-        heartbeat_tx.apply();
-        heartbeat_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0076, "reconcile_soracloud_model_hosts_promotes_warm_replica_after_primary_expiry", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "5925c6e6d6119366533d0ed5ad907c4045d7fbf3907666196f7af78ee3f71f92", "e7b8bfcd5901a8e53442913a8a1f7102ba8c9c97693703868ad08578d6d14bd8" => { let state = state_with_default_soracloud_permission ( ) ? ; let charlie_id = AccountId :: new ( checked_keypair ( ) . public_key ( ) . clone ( ) ) ; let pool_id = Hash :: new ( b"pool" ) ; let initial_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut initial_block = state . block ( initial_header ) ; let mut initial_tx = initial_block . transaction ( ) ; insert_active_public_lane_validator ( & mut initial_tx , BOB_ID . clone ( ) , 900 ) ; insert_active_public_lane_validator ( & mut initial_tx , charlie_id . clone ( ) , 800 ) ; let alice_capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 10 , 110 ) ; let mut bob_capability = sample_model_host_capability ( BOB_ID . clone ( ) , 10 , 500 ) ; bob_capability . peer_id = "12D3KooWBobHostTestPeer" . to_string ( ) ; let mut charlie_capability = sample_model_host_capability ( charlie_id . clone ( ) , 10 , 500 ) ; charlie_capability . peer_id = "12D3KooWCharlieHostTestPeer" . to_string ( ) ; record_model_host_capability ( & mut initial_tx , alice_capability . clone ( ) ) ? ; record_model_host_capability ( & mut initial_tx , bob_capability . clone ( ) ) ? ; record_model_host_capability ( & mut initial_tx , charlie_capability . clone ( ) ) ? ; record_hf_shared_lease_pool ( & mut initial_tx , sample_hf_shared_lease_pool_record ( pool_id , Hash :: new ( b"source" ) , 100 ) , ) ? ; record_hf_placement ( & mut initial_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id : Hash :: new ( b"placement" ) , source_id : Hash :: new ( b"source" ) , pool_id , status : SoraHfPlacementStatusV1 :: Ready , selection_seed_hash : Hash :: new ( b"seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 3 , adaptive_target_host_count : 2 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : ALICE_ID . clone ( ) , peer_id : alice_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : alice_capability . host_class . clone ( ) , } , SoraHfPlacementHostAssignmentV1 { validator_account_id : BOB_ID . clone ( ) , peer_id : bob_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Replica , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : bob_capability . host_class . clone ( ) , } , ] , total_reservation_fee : "0.000003" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; initial_tx . apply ( ) ; initial_block . commit ( ) ? ; let reconcile_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 111 ; } ) . as_ref ( ) . header ( ) ; let mut reconcile_block = state . block ( reconcile_header ) ; let mut reconcile_tx = reconcile_block . transaction ( ) ; isi :: ReconcileSoracloudModelHosts . execute ( & ALICE_ID , & mut reconcile_tx ) ? ; reconcile_tx . apply ( ) ; reconcile_block . commit ( ) ? ; let view = state . view ( ) ; let host_violation_evidence = view . world ( ) . soracloud_model_host_violation_evidence ( ) . iter ( ) . map ( | ( _evidence_id , record ) | record . clone ( ) ) . collect :: < Vec < _ > > ( ) ; let placement = view . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "reconciled placement" ) ; assert_eq ! ( placement . status , SoraHfPlacementStatusV1 :: Degraded ) ; assert_eq ! ( placement . eligible_validator_count , 2 ) ; assert_eq ! ( placement . last_rebalance_at_ms , 111 ) ; assert_eq ! ( placement . last_error . as_deref ( ) , Some ( "assigned host heartbeat expired" ) ) ; assert_eq ! ( placement . assigned_hosts . len ( ) , 2 ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . validator_account_id , BOB_ID . clone ( ) ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . role , SoraHfPlacementHostRoleV1 :: Primary ) ; assert_eq ! ( placement . assigned_hosts [ 0 ] . status , SoraHfPlacementHostStatusV1 :: Warm ) ; assert_eq ! ( placement . assigned_hosts [ 1 ] . validator_account_id , charlie_id ) ; assert_eq ! ( placement . assigned_hosts [ 1 ] . role , SoraHfPlacementHostRoleV1 :: Replica ) ; assert_eq ! ( placement . assigned_hosts [ 1 ] . status , SoraHfPlacementHostStatusV1 :: Warming ) ; assert ! ( placement . assigned_hosts . iter ( ) . all ( | assignment | assignment . validator_account_id != ALICE_ID . clone ( ) ) ) ; assert_eq ! ( host_violation_evidence . len ( ) , 1 ) ; assert_eq ! ( host_violation_evidence [ 0 ] . kind , SoraModelHostViolationKindV1 :: AssignedHeartbeatMiss ) ; assert_eq ! ( host_violation_evidence [ 0 ] . strike_count , 1 ) ; assert ! ( ! host_violation_evidence [ 0 ] . penalty_applied ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let placement = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&Hash::new(b"pool"))
-            .expect("updated placement");
-        assert_eq!(placement.status, SoraHfPlacementStatusV1::Ready);
-        assert_eq!(
-            placement.assigned_hosts[0].status,
-            SoraHfPlacementHostStatusV1::Warm
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0077, "reconcile_soracloud_model_hosts_is_idempotent_after_primary_eviction", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "6374478004258e165972d34b0372c5da300d1d4f1b14ed27117ff3019c2d2052", "710fbd346fef803dcd81311a5993eb03e1e4a0ac244d8ed64c8ed7f875822606" => { let state = state_with_default_soracloud_permission ( ) ? ; let charlie_id = AccountId :: new ( checked_keypair ( ) . public_key ( ) . clone ( ) ) ; let pool_id = Hash :: new ( b"pool" ) ; let initial_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut initial_block = state . block ( initial_header ) ; let mut initial_tx = initial_block . transaction ( ) ; insert_active_public_lane_validator ( & mut initial_tx , BOB_ID . clone ( ) , 900 ) ; insert_active_public_lane_validator ( & mut initial_tx , charlie_id . clone ( ) , 800 ) ; let alice_capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 10 , 110 ) ; let mut bob_capability = sample_model_host_capability ( BOB_ID . clone ( ) , 10 , 500 ) ; bob_capability . peer_id = "12D3KooWBobHostTestPeer" . to_string ( ) ; let mut charlie_capability = sample_model_host_capability ( charlie_id , 10 , 500 ) ; charlie_capability . peer_id = "12D3KooWCharlieHostTestPeer" . to_string ( ) ; record_model_host_capability ( & mut initial_tx , alice_capability . clone ( ) ) ? ; record_model_host_capability ( & mut initial_tx , bob_capability . clone ( ) ) ? ; record_model_host_capability ( & mut initial_tx , charlie_capability . clone ( ) ) ? ; record_hf_shared_lease_pool ( & mut initial_tx , sample_hf_shared_lease_pool_record ( pool_id , Hash :: new ( b"source" ) , 100 ) , ) ? ; record_hf_placement ( & mut initial_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id : Hash :: new ( b"placement" ) , source_id : Hash :: new ( b"source" ) , pool_id , status : SoraHfPlacementStatusV1 :: Ready , selection_seed_hash : Hash :: new ( b"seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 3 , adaptive_target_host_count : 2 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : ALICE_ID . clone ( ) , peer_id : alice_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : alice_capability . host_class . clone ( ) , } , SoraHfPlacementHostAssignmentV1 { validator_account_id : BOB_ID . clone ( ) , peer_id : bob_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Replica , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : bob_capability . host_class . clone ( ) , } , ] , total_reservation_fee : "0.000003" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; initial_tx . apply ( ) ; initial_block . commit ( ) ? ; let first_reconcile_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 111 ; } ) . as_ref ( ) . header ( ) ; let mut first_reconcile_block = state . block ( first_reconcile_header ) ; let mut first_reconcile_tx = first_reconcile_block . transaction ( ) ; isi :: ReconcileSoracloudModelHosts . execute ( & ALICE_ID , & mut first_reconcile_tx ) ? ; first_reconcile_tx . apply ( ) ; first_reconcile_block . commit ( ) ? ; let placement_after_first = state . view ( ) . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "placement after first reconcile" ) . clone ( ) ; let second_reconcile_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 222 ; } ) . as_ref ( ) . header ( ) ; let mut second_reconcile_block = state . block ( second_reconcile_header ) ; let mut second_reconcile_tx = second_reconcile_block . transaction ( ) ; isi :: ReconcileSoracloudModelHosts . execute ( & ALICE_ID , & mut second_reconcile_tx ) ? ; second_reconcile_tx . apply ( ) ; second_reconcile_block . commit ( ) ? ; let view = state . view ( ) ; let placement_after_second = view . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "placement after second reconcile" ) ; assert_eq ! ( * placement_after_second , placement_after_first ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn model_host_readvertise_updates_assigned_placement_metadata() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let pool_id = Hash::new(b"placement-pool");
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0078, "report_model_host_violation_slashes_and_evicts_warmup_no_show", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "0fded4aca084235bd89da39afb682e9985a1f3f7dbca0b76bc89d5e35da3ddd6", "382772031ea1d80c6e142d5106c706bc1ffec32079b1a0ec41ba43580316ff13" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; let placement_id = Hash :: new ( b"warmup-placement" ) ; let pool_id = Hash :: new ( b"warmup-pool" ) ; let source_id = Hash :: new ( b"warmup-source" ) ; let stake_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "stake" . parse ( ) . expect ( "stake" ) , ) ; state . nexus . get_mut ( ) . staking . stake_asset_id = stake_asset_definition_id . to_string ( ) ; state . nexus . get_mut ( ) . staking . stake_escrow_account_id = ALICE_ID . to_string ( ) ; state . nexus . get_mut ( ) . staking . slash_sink_account_id = ALICE_ID . to_string ( ) ; let setup_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut setup_block = state . block ( setup_header ) ; let mut setup_tx = setup_block . transaction ( ) ; configure_staking_assets_for_validator_slash_test ( & mut setup_tx , & BOB_ID , 1_000 ) ? ; insert_active_public_lane_validator ( & mut setup_tx , BOB_ID . clone ( ) , 1_000 ) ; let mut bob_capability = sample_model_host_capability ( BOB_ID . clone ( ) , 10 , 1_000 ) ; bob_capability . peer_id = "12D3KooWBobWarmupHost" . to_string ( ) ; record_model_host_capability ( & mut setup_tx , bob_capability . clone ( ) ) ? ; record_hf_shared_lease_pool ( & mut setup_tx , sample_hf_shared_lease_pool_record ( pool_id , source_id , 100 ) , ) ? ; record_hf_placement ( & mut setup_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id , source_id , pool_id , status : SoraHfPlacementStatusV1 :: Warming , selection_seed_hash : Hash :: new ( b"warmup-seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 1 , adaptive_target_host_count : 1 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : BOB_ID . clone ( ) , peer_id : bob_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warming , host_class : bob_capability . host_class . clone ( ) , } ] , total_reservation_fee : "0.000001" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; setup_tx . apply ( ) ; setup_block . commit ( ) ? ; let report_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 200 ; } ) . as_ref ( ) . header ( ) ; let mut report_block = state . block ( report_header ) ; let mut report_tx = report_block . transaction ( ) ; isi :: ReportSoracloudModelHostViolation { validator_account_id : BOB_ID . clone ( ) , kind : SoraModelHostViolationKindV1 :: WarmupNoShow , placement_id : Some ( placement_id ) , detail : Some ( "warmup deadline exceeded" . to_string ( ) ) , } . execute ( & ALICE_ID , & mut report_tx ) ? ; report_tx . apply ( ) ; report_block . commit ( ) ? ; let view = state . view ( ) ; let evidence = view . world ( ) . soracloud_model_host_violation_evidence ( ) . iter ( ) . map ( | ( _evidence_id , record ) | record . clone ( ) ) . collect :: < Vec < _ > > ( ) ; assert_eq ! ( evidence . len ( ) , 1 ) ; assert_eq ! ( evidence [ 0 ] . kind , SoraModelHostViolationKindV1 :: WarmupNoShow ) ; assert_eq ! ( evidence [ 0 ] . strike_count , 1 ) ; assert ! ( evidence [ 0 ] . penalty_applied ) ; assert ! ( evidence [ 0 ] . host_evicted ) ; assert ! ( evidence [ 0 ] . slash_id . is_some ( ) ) ; assert_eq ! ( evidence [ 0 ] . pool_id , Some ( pool_id ) ) ; assert_eq ! ( evidence [ 0 ] . source_id , Some ( source_id ) ) ; assert_eq ! ( evidence [ 0 ] . window_started_at_ms , Some ( 100 ) ) ; assert ! ( view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & BOB_ID ) . is_none ( ) ) ; let bob_validator = view . world ( ) . public_lane_validators ( ) . get ( & ( LaneId :: SINGLE , BOB_ID . clone ( ) ) ) . expect ( "bob validator after slash" ) ; assert_eq ! ( bob_validator . total_stake , Quantity :: from ( 950_u64 ) ) ; assert_eq ! ( bob_validator . self_stake , Quantity :: from ( 950_u64 ) ) ; assert ! ( matches ! ( bob_validator . status , PublicLaneValidatorStatus :: Slashed ( _ ) ) ) ; Ok ( ( ) ) });
 
-        let initial_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut initial_block = state.block(initial_header);
-        let mut initial_tx = initial_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 100, 1_000);
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut initial_tx)?;
-        record_hf_shared_lease_pool(
-            &mut initial_tx,
-            sample_hf_shared_lease_pool_record(pool_id, Hash::new(b"metadata-source"), 100),
-        )?;
-        record_hf_placement(
-            &mut initial_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id: Hash::new(b"metadata-placement"),
-                source_id: Hash::new(b"metadata-source"),
-                pool_id,
-                status: SoraHfPlacementStatusV1::Ready,
-                selection_seed_hash: Hash::new(b"metadata-seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 1,
-                adaptive_target_host_count: 1,
-                assigned_hosts: vec![SoraHfPlacementHostAssignmentV1 {
-                    validator_account_id: ALICE_ID.clone(),
-                    peer_id: capability.peer_id.clone(),
-                    role: SoraHfPlacementHostRoleV1::Primary,
-                    status: SoraHfPlacementHostStatusV1::Warm,
-                    host_class: capability.host_class.clone(),
-                }],
-                total_reservation_fee: "0.000001".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        initial_tx.apply();
-        initial_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0079, "report_model_host_violation_applies_slash_when_heartbeat_miss_reaches_threshold", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "936d19aa47d3b5878d987d4314f4f22767e4ef492a28c48ba6f75790fd0cefba", "f861bb4fa591e64b3187f5361b1085478e8915256315633da3715d99f969885d" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; let placement_id = Hash :: new ( b"heartbeat-placement" ) ; let pool_id = Hash :: new ( b"heartbeat-pool" ) ; let source_id = Hash :: new ( b"heartbeat-source" ) ; let stake_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "stake" . parse ( ) . expect ( "stake" ) , ) ; state . nexus . get_mut ( ) . staking . stake_asset_id = stake_asset_definition_id . to_string ( ) ; state . nexus . get_mut ( ) . staking . stake_escrow_account_id = ALICE_ID . to_string ( ) ; state . nexus . get_mut ( ) . staking . slash_sink_account_id = ALICE_ID . to_string ( ) ; state . nexus . get_mut ( ) . hf_shared_leases . assigned_heartbeat_miss_strike_threshold = 2 ; let setup_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut setup_block = state . block ( setup_header ) ; let mut setup_tx = setup_block . transaction ( ) ; configure_staking_assets_for_validator_slash_test ( & mut setup_tx , & BOB_ID , 1_000 ) ? ; insert_active_public_lane_validator ( & mut setup_tx , BOB_ID . clone ( ) , 1_000 ) ; let mut bob_capability = sample_model_host_capability ( BOB_ID . clone ( ) , 10 , 1_000 ) ; bob_capability . peer_id = "12D3KooWBobHeartbeatHost" . to_string ( ) ; record_model_host_capability ( & mut setup_tx , bob_capability . clone ( ) ) ? ; record_hf_shared_lease_pool ( & mut setup_tx , sample_hf_shared_lease_pool_record ( pool_id , source_id , 100 ) , ) ? ; record_hf_placement ( & mut setup_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id , source_id , pool_id , status : SoraHfPlacementStatusV1 :: Ready , selection_seed_hash : Hash :: new ( b"heartbeat-seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 1 , adaptive_target_host_count : 1 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : BOB_ID . clone ( ) , peer_id : bob_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : bob_capability . host_class . clone ( ) , } ] , total_reservation_fee : "0.000001" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; record_model_host_violation_evidence ( & mut setup_tx , SoraModelHostViolationEvidenceRecordV1 { schema_version : SORA_MODEL_HOST_VIOLATION_EVIDENCE_RECORD_VERSION_V1 , evidence_id : Hash :: new ( b"prior-heartbeat-evidence" ) , sequence : 1 , validator_account_id : BOB_ID . clone ( ) , kind : SoraModelHostViolationKindV1 :: AssignedHeartbeatMiss , placement_id : Some ( placement_id ) , pool_id : Some ( pool_id ) , source_id : Some ( source_id ) , window_started_at_ms : Some ( 100 ) , observed_at_ms : 150 , detail : Some ( "first missed heartbeat" . to_string ( ) ) , strike_count : 1 , penalty_applied : false , host_evicted : false , slash_id : None , } , ) ? ; setup_tx . apply ( ) ; setup_block . commit ( ) ? ; let report_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 200 ; } ) . as_ref ( ) . header ( ) ; let mut report_block = state . block ( report_header ) ; let mut report_tx = report_block . transaction ( ) ; isi :: ReportSoracloudModelHostViolation { validator_account_id : BOB_ID . clone ( ) , kind : SoraModelHostViolationKindV1 :: AssignedHeartbeatMiss , placement_id : Some ( placement_id ) , detail : Some ( "second missed heartbeat" . to_string ( ) ) , } . execute ( & ALICE_ID , & mut report_tx ) ? ; report_tx . apply ( ) ; report_block . commit ( ) ? ; let view = state . view ( ) ; let evidence = view . world ( ) . soracloud_model_host_violation_evidence ( ) . iter ( ) . map ( | ( _evidence_id , record ) | record . clone ( ) ) . collect :: < Vec < _ > > ( ) ; assert_eq ! ( evidence . len ( ) , 2 ) ; let latest = evidence . into_iter ( ) . max_by_key ( | record | record . sequence ) . expect ( "latest heartbeat evidence" ) ; assert_eq ! ( latest . kind , SoraModelHostViolationKindV1 :: AssignedHeartbeatMiss ) ; assert_eq ! ( latest . strike_count , 2 ) ; assert ! ( latest . penalty_applied ) ; assert ! ( latest . host_evicted ) ; assert ! ( latest . slash_id . is_some ( ) ) ; assert ! ( view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & BOB_ID ) . is_none ( ) ) ; let bob_validator = view . world ( ) . public_lane_validators ( ) . get ( & ( LaneId :: SINGLE , BOB_ID . clone ( ) ) ) . expect ( "bob validator after heartbeat slash" ) ; assert_eq ! ( bob_validator . total_stake , Quantity :: from ( 975_u64 ) ) ; assert_eq ! ( bob_validator . self_stake , Quantity :: from ( 975_u64 ) ) ; assert ! ( matches ! ( bob_validator . status , PublicLaneValidatorStatus :: Slashed ( _ ) ) ) ; Ok ( ( ) ) });
 
-        let updated_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 200;
-            })
-            .as_ref()
-            .header();
-        let mut updated_block = state.block(updated_header);
-        let mut updated_tx = updated_block.transaction();
-        let mut updated_capability = capability.clone();
-        updated_capability.advertised_at_ms = 200;
-        updated_capability.heartbeat_expires_at_ms = 1_200;
-        updated_capability.peer_id = "12D3KooWUpdatedMetadataPeer".to_string();
-        updated_capability.host_class = "cpu.small".to_string();
-        isi::AdvertiseSoracloudModelHost {
-            capability: updated_capability.clone(),
-            provenance: model_host_advertise_provenance(&updated_capability),
-        }
-        .execute(&ALICE_ID, &mut updated_tx)?;
-        updated_tx.apply();
-        updated_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0080, "model_host_advertise_contradiction_emits_evidence_and_slashes_validator", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "f5822ccd99814b8b6a088ec20c732448db23d829808973fd51fd2bb4f26ffb93", "9c11a44101306adf5c85b3e63ee2f5b8aecc94c5e9603debd7a86962b6d359ed" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; let pool_id = Hash :: new ( b"advert-contradiction-pool" ) ; let source_id = Hash :: new ( b"advert-contradiction-source" ) ; let stake_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "stake" . parse ( ) . expect ( "stake" ) , ) ; state . nexus . get_mut ( ) . staking . stake_asset_id = stake_asset_definition_id . to_string ( ) ; state . nexus . get_mut ( ) . staking . stake_escrow_account_id = ALICE_ID . to_string ( ) ; state . nexus . get_mut ( ) . staking . slash_sink_account_id = ALICE_ID . to_string ( ) ; let setup_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 100 ; } ) . as_ref ( ) . header ( ) ; let mut setup_block = state . block ( setup_header ) ; let mut setup_tx = setup_block . transaction ( ) ; configure_staking_assets_for_validator_slash_test ( & mut setup_tx , & BOB_ID , 1_000 ) ? ; Grant :: account_permission ( Permission :: new ( CAN_MANAGE_SORACLOUD_PERMISSION . into ( ) , Json :: new ( ( ) ) ) , BOB_ID . clone ( ) , ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut setup_tx ) ? ; insert_active_public_lane_validator ( & mut setup_tx , BOB_ID . clone ( ) , 1_000 ) ; let mut bob_capability = sample_model_host_capability ( BOB_ID . clone ( ) , 10 , 1_000 ) ; bob_capability . peer_id = "12D3KooWBobContradictionPeer" . to_string ( ) ; record_model_host_capability ( & mut setup_tx , bob_capability . clone ( ) ) ? ; record_hf_shared_lease_pool ( & mut setup_tx , sample_hf_shared_lease_pool_record ( pool_id , source_id , 100 ) , ) ? ; record_hf_placement ( & mut setup_tx , SoraHfPlacementRecordV1 { schema_version : SORA_HF_PLACEMENT_RECORD_VERSION_V1 , placement_id : Hash :: new ( b"advert-contradiction-placement" ) , source_id , pool_id , status : SoraHfPlacementStatusV1 :: Ready , selection_seed_hash : Hash :: new ( b"advert-contradiction-seed" ) , resource_profile : sample_hf_resource_profile ( ) , eligible_validator_count : 1 , adaptive_target_host_count : 1 , assigned_hosts : vec ! [ SoraHfPlacementHostAssignmentV1 { validator_account_id : BOB_ID . clone ( ) , peer_id : bob_capability . peer_id . clone ( ) , role : SoraHfPlacementHostRoleV1 :: Primary , status : SoraHfPlacementHostStatusV1 :: Warm , host_class : bob_capability . host_class . clone ( ) , } ] , total_reservation_fee : "0.000001" . parse ( ) . expect ( "total reservation fee" ) , last_rebalance_at_ms : 100 , last_error : None , } , ) ? ; setup_tx . apply ( ) ; setup_block . commit ( ) ? ; let advertise_header = ValidBlock :: new_dummy_and_modify_header ( & BOB_KEYPAIR . clone ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = 200 ; } , ) . as_ref ( ) . header ( ) ; let mut advertise_block = state . block ( advertise_header ) ; let mut advertise_tx = advertise_block . transaction ( ) ; let mut contradictory_capability = bob_capability . clone ( ) ; contradictory_capability . advertised_at_ms = 200 ; contradictory_capability . heartbeat_expires_at_ms = 1_200 ; contradictory_capability . supported_formats = std :: collections :: BTreeSet :: from ( [ SoraHfModelFormatV1 :: Gguf ] ) ; isi :: AdvertiseSoracloudModelHost { capability : contradictory_capability . clone ( ) , provenance : model_host_advertise_provenance_for ( & BOB_KEYPAIR , & contradictory_capability , ) , } . execute ( & BOB_ID , & mut advertise_tx ) ? ; advertise_tx . apply ( ) ; advertise_block . commit ( ) ? ; let view = state . view ( ) ; assert ! ( view . world ( ) . soracloud_model_host_capabilities ( ) . get ( & BOB_ID ) . is_none ( ) ) ; let evidence = view . world ( ) . soracloud_model_host_violation_evidence ( ) . iter ( ) . map ( | ( _evidence_id , record ) | record . clone ( ) ) . collect :: < Vec < _ > > ( ) ; assert_eq ! ( evidence . len ( ) , 1 ) ; assert_eq ! ( evidence [ 0 ] . kind , SoraModelHostViolationKindV1 :: AdvertContradiction ) ; assert ! ( evidence [ 0 ] . penalty_applied ) ; assert ! ( evidence [ 0 ] . host_evicted ) ; assert ! ( evidence [ 0 ] . placement_id . is_none ( ) ) ; assert ! ( evidence [ 0 ] . detail . as_deref ( ) . is_some_and ( | detail | detail . contains ( "model format" ) ) ) ; let placement = view . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "updated placement after contradiction" ) ; assert ! ( placement . assigned_hosts . iter ( ) . all ( | assignment | assignment . validator_account_id != BOB_ID . clone ( ) ) ) ; assert_eq ! ( placement . last_error . as_deref ( ) , evidence [ 0 ] . detail . as_deref ( ) ) ; let bob_validator = view . world ( ) . public_lane_validators ( ) . get ( & ( LaneId :: SINGLE , BOB_ID . clone ( ) ) ) . expect ( "bob validator after contradiction slash" ) ; assert_eq ! ( bob_validator . total_stake , Quantity :: from ( 900_u64 ) ) ; assert_eq ! ( bob_validator . self_stake , Quantity :: from ( 900_u64 ) ) ; assert ! ( matches ! ( bob_validator . status , PublicLaneValidatorStatus :: Slashed ( _ ) ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let advertised = view
-            .world()
-            .soracloud_model_host_capabilities()
-            .get(&ALICE_ID)
-            .expect("updated capability");
-        assert_eq!(advertised.peer_id, updated_capability.peer_id);
-        assert_eq!(advertised.host_class, updated_capability.host_class);
-        let placement = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("updated placement");
-        assert_eq!(placement.last_rebalance_at_ms, 200);
-        assert_eq!(
-            placement.total_reservation_fee,
-            "0.0000005"
-                .parse::<Quantity>()
-                .expect("total reservation fee")
-        );
-        assert_eq!(placement.assigned_hosts.len(), 1);
-        assert_eq!(
-            placement.assigned_hosts[0].peer_id,
-            updated_capability.peer_id
-        );
-        assert_eq!(
-            placement.assigned_hosts[0].host_class,
-            updated_capability.host_class
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0081, "leave_hf_shared_lease_last_member_uses_configured_drain_grace", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c57725ec78ad8199f9dc063dd7142cb27ed8365a8fd21d925a9a63aa2fdae66c", "8955d8f22937bed6ff0d3243abe4649200b84f2808fc0c8c56fce214e9a714cf" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; state . nexus . get_mut ( ) . hf_shared_leases . drain_grace = Duration :: from_secs ( 30 ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: LeaveSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , storage_class , lease_term_ms , service_name : Some ( service_name . clone ( ) ) , apartment_name : None , provenance : hf_shared_lease_leave_provenance ( repo_id , resolved_revision , storage_class , lease_term_ms , Some ( & service_name ) , None , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; let member_key = ( pool_id . to_string ( ) , ALICE_ID . to_string ( ) ) ; let view = state . view ( ) ; let world = view . world ( ) ; let pool = world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . expect ( "shared lease pool" ) ; let member = world . soracloud_hf_shared_lease_members ( ) . get ( & member_key ) . expect ( "shared lease member" ) ; let latest_audit_event = world . soracloud_hf_shared_lease_audit_events ( ) . iter ( ) . max_by_key ( | ( sequence , _event ) | * sequence ) . map ( | ( _sequence , event ) | event ) . expect ( "latest audit event" ) ; assert_eq ! ( pool . status , SoraHfSharedLeaseStatusV1 :: Draining ) ; assert_eq ! ( pool . active_member_count , 0 ) ; assert_eq ! ( member . status , SoraHfSharedLeaseMemberStatusV1 :: Left ) ; assert_eq ! ( pool . window_expires_at_ms , member . updated_at_ms + 30_000 ) ; assert_eq ! ( latest_audit_event . action , SoraHfSharedLeaseActionV1 :: Leave ) ; assert_eq ! ( latest_audit_event . lease_expires_at_ms , pool . window_expires_at_ms ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn reconcile_soracloud_model_hosts_promotes_warm_replica_after_primary_expiry()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let charlie_id = AccountId::new(checked_keypair().public_key().clone());
-        let pool_id = Hash::new(b"pool");
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0082, "join_hf_shared_lease_marks_source_ready_when_generated_service_is_already_deployed", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "5163bc70d29ceb9be9b7950181acbc80000c5755d31037b6e44f7f44a3b877e7", "83a0371c5a27188acc16db10f736f0a1b26163137afaaee75a4b86aafa0ef982" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "domain" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let bundle = crate :: soracloud_runtime :: build_soracloud_hf_generated_service_bundle ( service_name . clone ( ) , & source_id . to_string ( ) , repo_id , resolved_revision , model_name , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let source = view . world ( ) . soracloud_hf_sources ( ) . get ( & source_id ) . expect ( "hf source" ) ; assert_eq ! ( source . status , SoraHfSourceStatusV1 :: Ready ) ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; let member = view . world ( ) . soracloud_hf_shared_lease_members ( ) . get ( & ( pool_id . to_string ( ) , ALICE_ID . to_string ( ) ) ) . expect ( "new-window member" ) ; let placement = view . world ( ) . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "new-window placement" ) ; let audit_event = view . world ( ) . soracloud_hf_shared_lease_audit_events ( ) . iter ( ) . max_by_key ( | ( sequence , _ ) | * sequence ) . map ( | ( _ , event ) | event ) . expect ( "new-window audit event" ) ; let expected_total = base_fee . checked_add ( & member . last_compute_charge ) . expect ( "new-window total charge" ) ; assert_eq ! ( member . last_compute_charge , placement . total_reservation_fee ) ; assert ! ( member . last_compute_charge <= sample_hf_compute_reservation_cap ( lease_term_ms ) ) ; assert_eq ! ( audit_event . charged , expected_total ) ; Ok ( ( ) ) });
 
-        let initial_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut initial_block = state.block(initial_header);
-        let mut initial_tx = initial_block.transaction();
-        insert_active_public_lane_validator(&mut initial_tx, BOB_ID.clone(), 900);
-        insert_active_public_lane_validator(&mut initial_tx, charlie_id.clone(), 800);
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0083, "renew_hf_shared_lease_active_window_queues_next_window", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "6054a89b0a8f9d6ac11c2f770083dd606ea0543265a6bbcd131ab4f646b106fc", "43d05f81a4afbea7a3bb8db4a79387d6d027543531678fca420e8eb31e76b82c" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let renewed_model_name = "gpt-oss-renewed" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let renewed_service_name : iroha_data_model :: name :: Name = "vision_portal_v2" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let renewed_fee : Quantity = "0.000012" . parse ( ) . expect ( "renewed fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "domain" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let current_pool_expiry = stx . world . soracloud_hf_shared_lease_pools . iter ( ) . next ( ) . map ( | ( _pool_id , pool ) | pool . window_expires_at_ms ) . expect ( "pool" ) ; isi :: RenewSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : renewed_model_name . to_string ( ) , service_name : renewed_service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : renewed_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , provenance : hf_shared_lease_renew_provenance ( repo_id , resolved_revision , renewed_model_name , & renewed_service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & renewed_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; let member_key = ( pool_id . to_string ( ) , ALICE_ID . to_string ( ) ) ; let view = state . view ( ) ; let world = view . world ( ) ; let pool = world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . expect ( "shared lease pool" ) ; let member = world . soracloud_hf_shared_lease_members ( ) . get ( & member_key ) . expect ( "shared lease member" ) ; let audit_event = world . soracloud_hf_shared_lease_audit_events ( ) . iter ( ) . max_by_key ( | ( sequence , _event ) | * sequence ) . map ( | ( _sequence , event ) | event ) . expect ( "latest audit event" ) ; let queued_next_window = pool . queued_next_window . as_ref ( ) . expect ( "queued next window" ) ; let active_placement = world . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "active placement" ) ; assert_eq ! ( pool . status , SoraHfSharedLeaseStatusV1 :: Active ) ; assert_eq ! ( pool . active_member_count , 1 ) ; assert_eq ! ( pool . base_fee , base_fee ) ; assert_eq ! ( pool . window_expires_at_ms , current_pool_expiry ) ; assert_eq ! ( queued_next_window . window_started_at_ms , current_pool_expiry ) ; assert_eq ! ( queued_next_window . window_expires_at_ms , current_pool_expiry + lease_term_ms ) ; assert_eq ! ( queued_next_window . base_fee , renewed_fee ) ; assert_eq ! ( queued_next_window . model_name , renewed_model_name ) ; assert_eq ! ( queued_next_window . service_name , renewed_service_name ) ; assert_eq ! ( queued_next_window . compute_reservation_fee , queued_next_window . planned_placement . total_reservation_fee ) ; assert ! ( ! queued_next_window . compute_reservation_fee . is_zero ( ) ) ; assert_eq ! ( member . status , SoraHfSharedLeaseMemberStatusV1 :: Active ) ; assert_eq ! ( member . total_paid , base_fee . checked_add ( & renewed_fee ) . expect ( "payment total" ) ) ; assert_eq ! ( member . last_charge , renewed_fee ) ; assert_eq ! ( member . total_compute_paid , active_placement . total_reservation_fee . checked_add ( & queued_next_window . compute_reservation_fee ) . expect ( "compute payment total" ) ) ; assert_eq ! ( member . last_compute_charge , queued_next_window . compute_reservation_fee ) ; assert_eq ! ( audit_event . action , SoraHfSharedLeaseActionV1 :: Renew ) ; assert_eq ! ( audit_event . lease_expires_at_ms , queued_next_window . window_expires_at_ms ) ; Ok ( ( ) ) });
 
-        let alice_capability = sample_model_host_capability(ALICE_ID.clone(), 10, 110);
-        let mut bob_capability = sample_model_host_capability(BOB_ID.clone(), 10, 500);
-        bob_capability.peer_id = "12D3KooWBobHostTestPeer".to_string();
-        let mut charlie_capability = sample_model_host_capability(charlie_id.clone(), 10, 500);
-        charlie_capability.peer_id = "12D3KooWCharlieHostTestPeer".to_string();
-        record_model_host_capability(&mut initial_tx, alice_capability.clone())?;
-        record_model_host_capability(&mut initial_tx, bob_capability.clone())?;
-        record_model_host_capability(&mut initial_tx, charlie_capability.clone())?;
-        record_hf_shared_lease_pool(
-            &mut initial_tx,
-            sample_hf_shared_lease_pool_record(pool_id, Hash::new(b"source"), 100),
-        )?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0084, "join_hf_shared_lease_after_queued_sponsorship_promotes_next_window", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "cf42706d6663aa6582c575a8378d19b847e0b8bc576cb1069618e9be59b84937", "423f2b208aeca6ce4ebf063e67fb198c7813c8ffa6f9f8b3dd93c20b33156e01" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let renewed_model_name = "gpt-oss-renewed" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let renewed_service_name : iroha_data_model :: name :: Name = "vision_portal_v2" . parse ( ) . expect ( "valid" ) ; let rebound_service_name : iroha_data_model :: name :: Name = "vision_portal_v3" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let renewed_fee : Quantity = "0.000012" . parse ( ) . expect ( "renewed fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "domain" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; { let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut stx = state_block . transaction ( ) ; seed_test_call_hash ( & mut stx , 0xE1 ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: RenewSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : renewed_model_name . to_string ( ) , service_name : renewed_service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : renewed_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , provenance : hf_shared_lease_renew_provenance ( repo_id , resolved_revision , renewed_model_name , & renewed_service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & renewed_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; } let first_pool_expires_at_ms = { let view = state . view ( ) ; let world = view . world ( ) ; world . soracloud_hf_shared_lease_pools ( ) . iter ( ) . next ( ) . map ( | ( _pool_id , pool ) | pool . window_expires_at_ms ) . expect ( "pool" ) } ; let queued_placement_id = { let view = state . view ( ) ; let world = view . world ( ) ; let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . and_then ( | pool | pool . queued_next_window . as_ref ( ) ) . map ( | next_window | next_window . planned_placement . placement_id ) . expect ( "queued next-window placement" ) } ; let second_block_header = ValidBlock :: new_dummy_and_modify_header ( & checked_keypair ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = first_pool_expires_at_ms . saturating_add ( 1 ) ; } ) . as_ref ( ) . header ( ) ; let mut second_state_block = state . block ( second_block_header ) ; let mut second_stx = second_state_block . transaction ( ) ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : renewed_model_name . to_string ( ) , service_name : rebound_service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : renewed_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , renewed_model_name , & rebound_service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & renewed_fee , ) , } . execute ( & ALICE_ID , & mut second_stx ) ? ; second_stx . apply ( ) ; second_state_block . commit ( ) ? ; let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; let member_key = ( pool_id . to_string ( ) , ALICE_ID . to_string ( ) ) ; let view = state . view ( ) ; let world = view . world ( ) ; let pool = world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . expect ( "shared lease pool" ) ; let member = world . soracloud_hf_shared_lease_members ( ) . get ( & member_key ) . expect ( "shared lease member" ) ; let source = world . soracloud_hf_sources ( ) . get ( & source_id ) . expect ( "hf source" ) ; let placement = world . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "active placement" ) ; let audit_event = world . soracloud_hf_shared_lease_audit_events ( ) . iter ( ) . max_by_key ( | ( sequence , _event ) | * sequence ) . map ( | ( _sequence , event ) | event ) . expect ( "latest audit event" ) ; assert_eq ! ( pool . status , SoraHfSharedLeaseStatusV1 :: Active ) ; assert_eq ! ( pool . active_member_count , 1 ) ; assert ! ( pool . queued_next_window . is_none ( ) ) ; assert_eq ! ( pool . window_started_at_ms , first_pool_expires_at_ms ) ; assert_eq ! ( pool . window_expires_at_ms , first_pool_expires_at_ms . saturating_add ( lease_term_ms ) ) ; assert_eq ! ( pool . base_fee , renewed_fee ) ; assert_eq ! ( source . model_name , renewed_model_name ) ; assert_eq ! ( placement . placement_id , queued_placement_id ) ; assert_eq ! ( member . status , SoraHfSharedLeaseMemberStatusV1 :: Active ) ; assert_eq ! ( member . joined_at_ms , first_pool_expires_at_ms ) ; assert ! ( member . last_charge . is_zero ( ) ) ; assert ! ( member . last_compute_charge . is_zero ( ) ) ; assert ! ( member . service_bindings . contains ( service_name . as_ref ( ) ) ) ; assert ! ( member . service_bindings . contains ( renewed_service_name . as_ref ( ) ) ) ; assert ! ( member . service_bindings . contains ( rebound_service_name . as_ref ( ) ) ) ; assert_eq ! ( audit_event . action , SoraHfSharedLeaseActionV1 :: Join ) ; assert ! ( audit_event . charged . is_zero ( ) ) ; assert_eq ! ( audit_event . lease_expires_at_ms , pool . window_expires_at_ms ) ; Ok ( ( ) ) });
 
-        record_hf_placement(
-            &mut initial_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id: Hash::new(b"placement"),
-                source_id: Hash::new(b"source"),
-                pool_id,
-                status: SoraHfPlacementStatusV1::Ready,
-                selection_seed_hash: Hash::new(b"seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 3,
-                adaptive_target_host_count: 2,
-                assigned_hosts: vec![
-                    SoraHfPlacementHostAssignmentV1 {
-                        validator_account_id: ALICE_ID.clone(),
-                        peer_id: alice_capability.peer_id.clone(),
-                        role: SoraHfPlacementHostRoleV1::Primary,
-                        status: SoraHfPlacementHostStatusV1::Warm,
-                        host_class: alice_capability.host_class.clone(),
-                    },
-                    SoraHfPlacementHostAssignmentV1 {
-                        validator_account_id: BOB_ID.clone(),
-                        peer_id: bob_capability.peer_id.clone(),
-                        role: SoraHfPlacementHostRoleV1::Replica,
-                        status: SoraHfPlacementHostStatusV1::Warm,
-                        host_class: bob_capability.host_class.clone(),
-                    },
-                ],
-                total_reservation_fee: "0.000003".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        initial_tx.apply();
-        initial_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0085, "join_hf_shared_lease_rejects_when_no_model_host_can_run_profile", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "dba1e4bee8763aa0fab2f95c7a009c9a598dbc84ec89de3ba487ce78862882f5", "818082c6de2864a63e0dabb9b167a7634259a1ecae1b7681df0f11cda758ce27" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let error = isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "join should fail without an eligible host advert" ) ; assert ! ( error . to_string ( ) . contains ( "no eligible validator host advert" ) , "unexpected error: {error}" ) ; Ok ( ( ) ) });
 
-        let reconcile_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 111;
-            })
-            .as_ref()
-            .header();
-        let mut reconcile_block = state.block(reconcile_header);
-        let mut reconcile_tx = reconcile_block.transaction();
-        isi::ReconcileSoracloudModelHosts.execute(&ALICE_ID, &mut reconcile_tx)?;
-        reconcile_tx.apply();
-        reconcile_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0086, "join_hf_shared_lease_rejects_noncanonical_compute_cap_before_world_mutation", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "14e53f5db40a05671460424d77dfd0f9c50c59445e66cca7bc1ab662711da3b2", "db064841a201171dc10f3370bb42fe24c80dfcae744a3afaa8a64c30f0e786d5" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "wonderland" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let source_count_before = stx . world . soracloud_hf_sources . len ( ) ; let pool_count_before = stx . world . soracloud_hf_shared_lease_pools . len ( ) ; let member_count_before = stx . world . soracloud_hf_shared_lease_members . len ( ) ; let audit_count_before = stx . world . soracloud_hf_shared_lease_audit_events . len ( ) ; let error = isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : "0.000001" . parse ( ) . expect ( "too-low cap" ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "noncanonical compute cap must fail" ) ; assert_invalid_parameter_contains ( error , "canonical V1 cap" ) ; assert_eq ! ( stx . world . soracloud_hf_sources . len ( ) , source_count_before ) ; assert_eq ! ( stx . world . soracloud_hf_shared_lease_pools . len ( ) , pool_count_before ) ; assert_eq ! ( stx . world . soracloud_hf_shared_lease_members . len ( ) , member_count_before ) ; assert_eq ! ( stx . world . soracloud_hf_shared_lease_audit_events . len ( ) , audit_count_before ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let host_violation_evidence = view
-            .world()
-            .soracloud_model_host_violation_evidence()
-            .iter()
-            .map(|(_evidence_id, record)| record.clone())
-            .collect::<Vec<_>>();
-        let placement = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("reconciled placement");
-        assert_eq!(placement.status, SoraHfPlacementStatusV1::Degraded);
-        assert_eq!(placement.eligible_validator_count, 2);
-        assert_eq!(placement.last_rebalance_at_ms, 111);
-        assert_eq!(
-            placement.last_error.as_deref(),
-            Some("assigned host heartbeat expired")
-        );
-        assert_eq!(placement.assigned_hosts.len(), 2);
-        assert_eq!(
-            placement.assigned_hosts[0].validator_account_id,
-            BOB_ID.clone()
-        );
-        assert_eq!(
-            placement.assigned_hosts[0].role,
-            SoraHfPlacementHostRoleV1::Primary
-        );
-        assert_eq!(
-            placement.assigned_hosts[0].status,
-            SoraHfPlacementHostStatusV1::Warm
-        );
-        assert_eq!(placement.assigned_hosts[1].validator_account_id, charlie_id);
-        assert_eq!(
-            placement.assigned_hosts[1].role,
-            SoraHfPlacementHostRoleV1::Replica
-        );
-        assert_eq!(
-            placement.assigned_hosts[1].status,
-            SoraHfPlacementHostStatusV1::Warming
-        );
-        assert!(
-            placement
-                .assigned_hosts
-                .iter()
-                .all(|assignment| assignment.validator_account_id != ALICE_ID.clone())
-        );
-        assert_eq!(host_violation_evidence.len(), 1);
-        assert_eq!(
-            host_violation_evidence[0].kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-        );
-        assert_eq!(host_violation_evidence[0].strike_count, 1);
-        assert!(!host_violation_evidence[0].penalty_applied);
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0087, "join_hf_shared_lease_late_join_prorates_compute_and_refunds_existing_members", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "6344e32cb8e0c88c30c73f271f31a2381969f7325d1198274dc3380ba2708fda", "072af89cf32356ca71aa209e5eac61c42321ed4bf53ab6ba52212ec99d374cb5" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let bob_service_name : iroha_data_model :: name :: Name = "vision_portal_bob" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "domain" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; { let block_header = ValidBlock :: new_dummy ( & checked_keypair ( ) . into_parts ( ) . 1 ) . as_ref ( ) . header ( ) ; let mut state_block = state . block ( block_header ) ; let mut stx = state_block . transaction ( ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; Grant :: account_permission ( Permission :: new ( CAN_MANAGE_SORACLOUD_PERMISSION . into ( ) , Json :: new ( ( ) ) ) , BOB_ID . clone ( ) , ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; Register :: asset_definition ( AssetDefinition :: numeric ( lease_asset_definition_id . clone ( ) , "xor" . to_owned ( ) , iroha_data_model :: asset :: AssetBalancePolicy :: Global , None , ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; Mint :: asset_quantity ( 100_000_u32 , AssetId :: new ( lease_asset_definition_id . clone ( ) , ALICE_ID . clone ( ) ) , ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; Mint :: asset_quantity ( 100_000_u32 , AssetId :: new ( lease_asset_definition_id . clone ( ) , BOB_ID . clone ( ) ) , ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; } let source_id = hf_source_id ( repo_id , resolved_revision ) ? ; let pool_id = hf_shared_lease_pool_id ( source_id , storage_class , lease_term_ms ) ? ; let ( first_window_started_at_ms , first_window_expires_at_ms , placement_fee ) = { let view = state . view ( ) ; let world = view . world ( ) ; let pool = world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . expect ( "shared lease pool" ) ; let placement = world . soracloud_hf_placements ( ) . get ( & pool_id ) . expect ( "placement" ) ; ( pool . window_started_at_ms , pool . window_expires_at_ms , placement . total_reservation_fee . clone ( ) , ) } ; let second_join_time_ms = first_window_started_at_ms . saturating_add ( lease_term_ms . saturating_div ( 2 ) ) ; let second_block_header = ValidBlock :: new_dummy_and_modify_header ( & BOB_KEYPAIR . clone ( ) . into_parts ( ) . 1 , | header | { header . creation_time_ms = second_join_time_ms ; } , ) . as_ref ( ) . header ( ) ; let mut second_state_block = state . block ( second_block_header ) ; let mut second_stx = second_state_block . transaction ( ) ; seed_test_call_hash ( & mut second_stx , 0xE2 ) ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : bob_service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance_for ( & BOB_KEYPAIR , repo_id , resolved_revision , model_name , & bob_service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & BOB_ID , & mut second_stx ) ? ; second_stx . apply ( ) ; second_state_block . commit ( ) ? ; let remaining_ms = first_window_expires_at_ms . saturating_sub ( second_join_time_ms ) ; let expected_storage_remaining = prorated_window_fee ( & base_fee , remaining_ms , lease_term_ms ) ? ; let expected_storage_join_fee = divide_quantity_by_member_count ( & expected_storage_remaining , 2 , "test storage join fee" , ) ? ; let expected_compute_remaining = prorated_window_fee ( & placement_fee , remaining_ms , lease_term_ms ) ? ; let expected_compute_join_fee = divide_quantity_by_member_count ( & expected_compute_remaining , 2 , "test compute join fee" , ) ? ; let alice_member_key = ( pool_id . to_string ( ) , ALICE_ID . to_string ( ) ) ; let bob_member_key = ( pool_id . to_string ( ) , BOB_ID . to_string ( ) ) ; let view = state . view ( ) ; let world = view . world ( ) ; let pool = world . soracloud_hf_shared_lease_pools ( ) . get ( & pool_id ) . expect ( "shared lease pool" ) ; let alice_member = world . soracloud_hf_shared_lease_members ( ) . get ( & alice_member_key ) . expect ( "alice shared lease member" ) ; let bob_member = world . soracloud_hf_shared_lease_members ( ) . get ( & bob_member_key ) . expect ( "bob shared lease member" ) ; let initial_balance = Quantity :: from ( 100_000_u32 ) ; let total_join_fee = expected_storage_join_fee . checked_add ( & expected_compute_join_fee ) . expect ( "total join fee" ) ; let alice_balance = world . assets ( ) . get ( & AssetId :: new ( lease_asset_definition_id . clone ( ) , ALICE_ID . clone ( ) , ) ) . expect ( "alice lease asset" ) . 0 . clone ( ) ; let bob_balance = world . assets ( ) . get ( & AssetId :: new ( lease_asset_definition_id . clone ( ) , BOB_ID . clone ( ) , ) ) . expect ( "bob lease asset" ) . 0 . clone ( ) ; let audit_event = world . soracloud_hf_shared_lease_audit_events ( ) . iter ( ) . max_by_key ( | ( sequence , _event ) | * sequence ) . map ( | ( _sequence , event ) | event ) . expect ( "late join audit event" ) ; assert_eq ! ( pool . active_member_count , 2 ) ; assert_eq ! ( alice_member . total_refunded , expected_storage_join_fee ) ; assert_eq ! ( alice_member . total_compute_refunded , expected_compute_join_fee ) ; assert_eq ! ( bob_member . total_paid , expected_storage_join_fee ) ; assert_eq ! ( bob_member . total_compute_paid , expected_compute_join_fee ) ; assert_eq ! ( bob_member . last_charge , expected_storage_join_fee ) ; assert_eq ! ( bob_member . last_compute_charge , expected_compute_join_fee ) ; assert ! ( bob_member . last_compute_charge <= sample_hf_compute_reservation_cap ( lease_term_ms ) ) ; assert_eq ! ( alice_balance , initial_balance . checked_add ( & total_join_fee ) . expect ( "alice reimbursed balance" ) ) ; assert_eq ! ( bob_balance , initial_balance . checked_sub ( & total_join_fee ) . expect ( "bob debited balance" ) ) ; assert_eq ! ( audit_event . charged , total_join_fee ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn reconcile_soracloud_model_hosts_is_idempotent_after_primary_eviction()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let charlie_id = AccountId::new(checked_keypair().public_key().clone());
-        let pool_id = Hash::new(b"pool");
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0088, "leave_hf_shared_lease_rejects_queued_next_window_sponsor", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "28b0e2001ab6e801d8c65cae244857e6128f04d54aa89aa48efc220986cb7f6e", "4ad7e9153dea64d55c48ef48e009ddff26dde18d56f46bf4fd9cd01290af1eed" => { let kura = Kura :: blank_kura_for_testing ( ) ; let mut state = state_with_soracloud_permission ( & kura ) ? ; state . nexus . get_mut ( ) . fees . fee_sink_account_id = ALICE_ID . to_string ( ) ; let repo_id = "openai/gpt-oss" ; let resolved_revision = "main" ; let model_name = "gpt-oss" ; let renewed_model_name = "gpt-oss-renewed" ; let service_name : iroha_data_model :: name :: Name = "vision_portal" . parse ( ) . expect ( "valid" ) ; let renewed_service_name : iroha_data_model :: name :: Name = "vision_portal_v2" . parse ( ) . expect ( "valid" ) ; let storage_class = StorageClass :: Warm ; let lease_term_ms = 60_000_u64 ; let base_fee : Quantity = "0.00001" . parse ( ) . expect ( "base fee" ) ; let renewed_fee : Quantity = "0.000012" . parse ( ) . expect ( "renewed fee" ) ; let lease_asset_definition_id = AssetDefinitionId :: derive_from_components ( DomainId :: try_new ( "domain" , "universal" ) . expect ( "domain" ) , "xor" . parse ( ) . expect ( "xor" ) , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let capability = sample_model_host_capability ( ALICE_ID . clone ( ) , 1 , 1_000_000 ) ; isi :: AdvertiseSoracloudModelHost { capability : capability . clone ( ) , provenance : model_host_advertise_provenance ( & capability ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: JoinSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : model_name . to_string ( ) , service_name : service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : base_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , max_compute_reservation_fee : sample_hf_compute_reservation_cap ( lease_term_ms ) , provenance : hf_shared_lease_join_provenance ( repo_id , resolved_revision , model_name , & service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & base_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: RenewSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , model_name : renewed_model_name . to_string ( ) , service_name : renewed_service_name . clone ( ) , apartment_name : None , storage_class , lease_term_ms , lease_asset_definition_id : lease_asset_definition_id . clone ( ) , base_fee : renewed_fee . clone ( ) , resource_profile : Some ( sample_hf_resource_profile ( ) ) , provenance : hf_shared_lease_renew_provenance ( repo_id , resolved_revision , renewed_model_name , & renewed_service_name , None , storage_class , lease_term_ms , & lease_asset_definition_id , & renewed_fee , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let error = isi :: LeaveSoracloudHfSharedLease { repo_id : repo_id . to_string ( ) , resolved_revision : resolved_revision . to_string ( ) , storage_class , lease_term_ms , service_name : Some ( service_name . clone ( ) ) , apartment_name : None , provenance : hf_shared_lease_leave_provenance ( repo_id , resolved_revision , storage_class , lease_term_ms , Some ( & service_name ) , None , ) , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "queued sponsor should not be able to leave" ) ; assert ! ( error . to_string ( ) . contains ( "cannot leave before it activates" ) , "unexpected error: {error}" ) ; Ok ( ( ) ) });
 
-        let initial_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut initial_block = state.block(initial_header);
-        let mut initial_tx = initial_block.transaction();
-        insert_active_public_lane_validator(&mut initial_tx, BOB_ID.clone(), 900);
-        insert_active_public_lane_validator(&mut initial_tx, charlie_id.clone(), 800);
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0089, "set_inrou_replica_runtime_state_ignores_missing_placement", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "5ea1bba9812e5b74a15e5e5f70b08d837ebf1b58ee480389adcec6ce83611350", "1af81d325f894035159eff797dd535b25e3cdd998d951e17f0302a65e5c00503" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let key = inrou_replica_runtime_key ( & runtime_state . service_name , service_version , runtime_state . replica_slot , ) ; stx . world . soracloud_inrou_replica_runtime . insert ( key . clone ( ) , runtime_state . clone ( ) ) ; isi :: SetSoracloudInrouReplicaRuntimeState { state : runtime_state , } . execute ( & ALICE_ID , & mut stx ) ? ; assert ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) . is_none ( ) , "stale runtime update without an active placement should be cleared instead of failing" ) ; Ok ( ( ) ) });
 
-        let alice_capability = sample_model_host_capability(ALICE_ID.clone(), 10, 110);
-        let mut bob_capability = sample_model_host_capability(BOB_ID.clone(), 10, 500);
-        bob_capability.peer_id = "12D3KooWBobHostTestPeer".to_string();
-        let mut charlie_capability = sample_model_host_capability(charlie_id, 10, 500);
-        charlie_capability.peer_id = "12D3KooWCharlieHostTestPeer".to_string();
-        record_model_host_capability(&mut initial_tx, alice_capability.clone())?;
-        record_model_host_capability(&mut initial_tx, bob_capability.clone())?;
-        record_model_host_capability(&mut initial_tx, charlie_capability.clone())?;
-        record_hf_shared_lease_pool(
-            &mut initial_tx,
-            sample_hf_shared_lease_pool_record(pool_id, Hash::new(b"source"), 100),
-        )?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0090, "clear_inrou_replica_runtime_state_ignores_missing_placement", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "746aaa916848daee37ca266e9bdccd439e54c382f7fea5f7a22b97881df51960", "3bbcf503a9be7348b3371d7ee9b837b8c2d31606fd507535fa01ae7715775354" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let key = inrou_replica_runtime_key ( & runtime_state . service_name , service_version , runtime_state . replica_slot , ) ; stx . world . soracloud_inrou_replica_runtime . insert ( key . clone ( ) , runtime_state ) ; isi :: ClearSoracloudInrouReplicaRuntimeState { service_name , service_version : service_version . to_string ( ) , replica_slot : 1 , } . execute ( & ALICE_ID , & mut stx ) ? ; assert ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) . is_none ( ) , "stale clear without an active placement should remove local runtime state" ) ; Ok ( ( ) ) });
 
-        record_hf_placement(
-            &mut initial_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id: Hash::new(b"placement"),
-                source_id: Hash::new(b"source"),
-                pool_id,
-                status: SoraHfPlacementStatusV1::Ready,
-                selection_seed_hash: Hash::new(b"seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 3,
-                adaptive_target_host_count: 2,
-                assigned_hosts: vec![
-                    SoraHfPlacementHostAssignmentV1 {
-                        validator_account_id: ALICE_ID.clone(),
-                        peer_id: alice_capability.peer_id.clone(),
-                        role: SoraHfPlacementHostRoleV1::Primary,
-                        status: SoraHfPlacementHostStatusV1::Warm,
-                        host_class: alice_capability.host_class.clone(),
-                    },
-                    SoraHfPlacementHostAssignmentV1 {
-                        validator_account_id: BOB_ID.clone(),
-                        peer_id: bob_capability.peer_id.clone(),
-                        role: SoraHfPlacementHostRoleV1::Replica,
-                        status: SoraHfPlacementHostStatusV1::Warm,
-                        host_class: bob_capability.host_class.clone(),
-                    },
-                ],
-                total_reservation_fee: "0.000003".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        initial_tx.apply();
-        initial_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0091, "set_inrou_replica_runtime_state_records_matching_placement", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "fd5b0a490cf6afc3335ab32207960704a8e3e3944ce0483206a8900b74f09c0e", "abd90994cce88e4ae50d69cc7f722207b8aaff51059f122645139f665295dd2d" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let placement = sample_inrou_service_placement_record_for ( service_name , service_version , & runtime_state , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( placement . service_name . as_ref ( ) . to_owned ( ) , placement . service_version . clone ( ) , ) , placement , ) ; isi :: SetSoracloudInrouReplicaRuntimeState { state : runtime_state . clone ( ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let key = inrou_replica_runtime_key ( & runtime_state . service_name , service_version , runtime_state . replica_slot , ) ; assert_eq ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) , Some ( & runtime_state ) ) ; Ok ( ( ) ) });
 
-        let first_reconcile_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 111;
-            })
-            .as_ref()
-            .header();
-        let mut first_reconcile_block = state.block(first_reconcile_header);
-        let mut first_reconcile_tx = first_reconcile_block.transaction();
-        isi::ReconcileSoracloudModelHosts.execute(&ALICE_ID, &mut first_reconcile_tx)?;
-        first_reconcile_tx.apply();
-        first_reconcile_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0092, "set_inrou_replica_runtime_state_ignores_non_assigned_validator", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "31eac9c5cfd5b0f07d8287b6a6cb10ed6b2b2839ea8709b536ca617656eb4213", "6716db4c3841f9b9d70e8bc236175332d6625a523b70749cb79cfe1294e32e12" => { let kura = Kura :: blank_kura_for_testing ( ) ; let state = state_with_soracloud_permission_on_chain ( & kura , iroha_data_model :: ChainId :: from ( TAIRA_TESTNET_CHAIN_ID ) , ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; insert_active_public_lane_validator ( & mut stx , BOB_ID . clone ( ) , 500 ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let assigned_runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let placement = sample_inrou_service_placement_record_for ( service_name . clone ( ) , service_version , & assigned_runtime_state , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( placement . service_name . as_ref ( ) . to_owned ( ) , placement . service_version . clone ( ) , ) , placement , ) ; let key = inrou_replica_runtime_key ( & service_name , service_version , 1 ) ; stx . world . soracloud_inrou_replica_runtime . insert ( key . clone ( ) , assigned_runtime_state . clone ( ) ) ; let stale_runtime_state = sample_inrou_replica_runtime_state_for ( service_name , service_version , 1 , BOB_ID . clone ( ) , ) ; isi :: SetSoracloudInrouReplicaRuntimeState { state : stale_runtime_state , } . execute ( & BOB_ID , & mut stx ) ? ; assert_eq ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) , Some ( & assigned_runtime_state ) , "runtime telemetry from a non-assigned validator should not invalidate or overwrite state" ) ; Ok ( ( ) ) });
 
-        let placement_after_first = state
-            .view()
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("placement after first reconcile")
-            .clone();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0093, "set_inrou_replica_runtime_state_ignores_mismatched_placement_fields", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e106d5f3d25ebd3bd183c12f59444b984e8a46be75ca3e616e2d1a877da72768", "bb147fbec306639ae9a1d5941960382b3eb5d994f5252198c953638ee770fddb" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let assigned_runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let placement = sample_inrou_service_placement_record_for ( service_name . clone ( ) , service_version , & assigned_runtime_state , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( placement . service_name . as_ref ( ) . to_owned ( ) , placement . service_version . clone ( ) , ) , placement , ) ; let key = inrou_replica_runtime_key ( & service_name , service_version , 1 ) ; stx . world . soracloud_inrou_replica_runtime . insert ( key . clone ( ) , assigned_runtime_state . clone ( ) ) ; let mut mismatched_runtime_state = assigned_runtime_state . clone ( ) ; mismatched_runtime_state . peer_id = "12D3KooWMismatchedRuntimePeer" . to_string ( ) ; isi :: SetSoracloudInrouReplicaRuntimeState { state : mismatched_runtime_state , } . execute ( & ALICE_ID , & mut stx ) ? ; assert_eq ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) , Some ( & assigned_runtime_state ) , "runtime telemetry that no longer matches placement should not overwrite valid state" ) ; Ok ( ( ) ) });
 
-        let second_reconcile_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 222;
-            })
-            .as_ref()
-            .header();
-        let mut second_reconcile_block = state.block(second_reconcile_header);
-        let mut second_reconcile_tx = second_reconcile_block.transaction();
-        isi::ReconcileSoracloudModelHosts.execute(&ALICE_ID, &mut second_reconcile_tx)?;
-        second_reconcile_tx.apply();
-        second_reconcile_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0094, "clear_inrou_replica_runtime_state_ignores_non_assigned_validator", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c8a9966f8a78f3019194de0e106dfc1fb47d8b2c6e3a084c08f764799b3b0404", "6b693db251edfb0b6da698df4a2c59ba5f72c9652ca03ffa49480c166692ced7" => { let kura = Kura :: blank_kura_for_testing ( ) ; let state = state_with_soracloud_permission_on_chain ( & kura , iroha_data_model :: ChainId :: from ( TAIRA_TESTNET_CHAIN_ID ) , ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; Register :: account ( Account :: new ( BOB_ID . clone ( ) ) ) . execute ( & SAMPLE_GENESIS_ACCOUNT_ID , & mut stx ) ? ; insert_active_public_lane_validator ( & mut stx , BOB_ID . clone ( ) , 500 ) ; let service_name : iroha_data_model :: name :: Name = "hayahi_live" . parse ( ) . expect ( "valid" ) ; let service_version = "2026.04.28.075015" ; let assigned_runtime_state = sample_inrou_replica_runtime_state_for ( service_name . clone ( ) , service_version , 1 , ALICE_ID . clone ( ) , ) ; let placement = sample_inrou_service_placement_record_for ( service_name . clone ( ) , service_version , & assigned_runtime_state , ) ; stx . world . soracloud_inrou_service_placements . insert ( ( placement . service_name . as_ref ( ) . to_owned ( ) , placement . service_version . clone ( ) , ) , placement , ) ; let key = inrou_replica_runtime_key ( & service_name , service_version , 1 ) ; stx . world . soracloud_inrou_replica_runtime . insert ( key . clone ( ) , assigned_runtime_state . clone ( ) ) ; isi :: ClearSoracloudInrouReplicaRuntimeState { service_name , service_version : service_version . to_string ( ) , replica_slot : 1 , } . execute ( & BOB_ID , & mut stx ) ? ; assert_eq ! ( stx . world . soracloud_inrou_replica_runtime . get ( & key ) , Some ( & assigned_runtime_state ) , "a non-assigned validator should not clear another replica's runtime state" ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let placement_after_second = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("placement after second reconcile");
-        assert_eq!(*placement_after_second, placement_after_first);
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0095, "deploy_soracloud_service_records_bundle_and_audit_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "a879c32a3169688635fc27bb880ca25fd1963dca88f569ab27735bd060c84912", "8ea1c3aa7effe6bbdd84adee4574248f3fb90c2e932d9aae38b996a650d9d0be" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; assert ! ( world . soracloud_service_revisions ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "1.0.0" . to_string ( ) ) ) . is_some ( ) ) ; let deployment = world . soracloud_service_deployments ( ) . get ( & service_name ) . expect ( "deployment state" ) ; assert_eq ! ( deployment . current_service_version , "1.0.0" ) ; assert_eq ! ( deployment . revision_count , 1 ) ; assert_eq ! ( deployment . process_generation , 1 ) ; assert ! ( deployment . active_rollout . is_none ( ) ) ; assert_eq ! ( world . soracloud_service_audit_events ( ) . iter ( ) . count ( ) , 1 ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn report_model_host_violation_slashes_and_evicts_warmup_no_show() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        let placement_id = Hash::new(b"warmup-placement");
-        let pool_id = Hash::new(b"warmup-pool");
-        let source_id = Hash::new(b"warmup-source");
-        let stake_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "stake".parse().expect("stake"),
-        );
-        state.nexus.get_mut().staking.stake_asset_id = stake_asset_definition_id.to_string();
-        state.nexus.get_mut().staking.stake_escrow_account_id = ALICE_ID.to_string();
-        state.nexus.get_mut().staking.slash_sink_account_id = ALICE_ID.to_string();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0096, "deploy_soracloud_service_rejects_missing_shared_http_service_volume", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "860ed4b67a1aa7c51830641c3af1e598abc6ef968b0cd5200d22edc4422d3fa3", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; let mut bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; bundle . container . runtime = SoraContainerRuntimeV1 :: Inrou ; bundle . container . inrou = Some ( SoraInrouManifestV1 { schema_version : iroha_data_model :: soracloud :: SORA_INROU_MANIFEST_VERSION_V1 , guest_os : SoraInrouGuestOsV1 :: DebianSlim , guest_images : std :: collections :: BTreeMap :: from ( [ ( iroha_data_model :: soracloud :: SoraInrouGuestIsaV1 :: X8664 , iroha_data_model :: soracloud :: SoraInrouGuestImageV1 { kernel_image_path : "/inrou/x86_64/vmlinux" . to_string ( ) , rootfs_image_path : "/inrou/x86_64/rootfs.ext4" . to_string ( ) , initrd_image_path : None , distribution : Default :: default ( ) , published_artifact : None , } , ) , ( iroha_data_model :: soracloud :: SoraInrouGuestIsaV1 :: Aarch64 , iroha_data_model :: soracloud :: SoraInrouGuestImageV1 { kernel_image_path : "/inrou/aarch64/vmlinux" . to_string ( ) , rootfs_image_path : "/inrou/aarch64/rootfs.ext4" . to_string ( ) , initrd_image_path : None , distribution : Default :: default ( ) , published_artifact : None , } , ) , ] ) , bootstrap_user_data_path : None , ssh_authorized_keys : vec ! [ "ssh-ed25519 test-key soracloud-tests" . to_string ( ) ] , } ) ; bundle . service . execution_plane = iroha_data_model :: soracloud :: SoraServiceExecutionPlaneV1 :: HttpService ; bundle . service . state_bindings . clear ( ) ; bundle . service . handlers . clear ( ) ; bundle . service . lease_volumes = vec ! [ SoraLeaseVolumeBindingV1 { volume_name : "root_disk" . parse ( ) . expect ( "valid name" ) , kind : SoraLeaseVolumeKindV1 :: PersistentRootLeaseVolume , storage_class : StorageClass :: Warm , mount_path : "/" . to_string ( ) , max_total_bytes : NonZeroU64 :: new ( 8 * 1024 * 1024 * 1024 ) . expect ( "nonzero" ) , } ] ; bundle . service . container . manifest_hash = bundle . container_manifest_hash ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) . expect_err ( "hosted HTTP deployments must declare shared replica-safe storage" ) ; Ok ( ( ) ) });
 
-        let setup_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut setup_block = state.block(setup_header);
-        let mut setup_tx = setup_block.transaction();
-        configure_staking_assets_for_validator_slash_test(&mut setup_tx, &BOB_ID, 1_000)?;
-        insert_active_public_lane_validator(&mut setup_tx, BOB_ID.clone(), 1_000);
-        let mut bob_capability = sample_model_host_capability(BOB_ID.clone(), 10, 1_000);
-        bob_capability.peer_id = "12D3KooWBobWarmupHost".to_string();
-        record_model_host_capability(&mut setup_tx, bob_capability.clone())?;
-        record_hf_shared_lease_pool(
-            &mut setup_tx,
-            sample_hf_shared_lease_pool_record(pool_id, source_id, 100),
-        )?;
-        record_hf_placement(
-            &mut setup_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id,
-                source_id,
-                pool_id,
-                status: SoraHfPlacementStatusV1::Warming,
-                selection_seed_hash: Hash::new(b"warmup-seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 1,
-                adaptive_target_host_count: 1,
-                assigned_hosts: vec![SoraHfPlacementHostAssignmentV1 {
-                    validator_account_id: BOB_ID.clone(),
-                    peer_id: bob_capability.peer_id.clone(),
-                    role: SoraHfPlacementHostRoleV1::Primary,
-                    status: SoraHfPlacementHostStatusV1::Warming,
-                    host_class: bob_capability.host_class.clone(),
-                }],
-                total_reservation_fee: "0.000001".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        setup_tx.apply();
-        setup_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0097, "report_soracloud_service_lease_usage_updates_authoritative_lease_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "6f05c76f593932d1bf47c1e90bcbf1895df4291dd54eb76258b9c1073b9ebf53", "dd2c503c14ccafd1f27ac756fa991f0b8a332f5eb09e230b98681e03d030b936" => { let state = state_with_default_soracloud_permission ( ) ? ; let mut bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; bundle . container . runtime = SoraContainerRuntimeV1 :: Inrou ; bundle . container . inrou = Some ( sample_inrou_manifest ( ) ) ; bundle . container . capabilities . network = SoraNetworkPolicyV1 :: Open ; bundle . service . execution_plane = iroha_data_model :: soracloud :: SoraServiceExecutionPlaneV1 :: HttpService ; bundle . service . economics = SoraHttpServiceEconomicsV1 { schema_version : iroha_data_model :: soracloud :: SORA_HTTP_SERVICE_ECONOMICS_VERSION_V1 , quota_class : "taira-open" . to_string ( ) , deployment_deposit : "1" . parse ( ) . expect ( "deployment deposit" ) , prepaid_runtime_balance : "0.000005" . parse ( ) . expect ( "runtime balance" ) , runtime_price_per_sequence : "0.000000001" . parse ( ) . expect ( "runtime price" ) , storage_price_per_gib_sequence : "0.000000001" . parse ( ) . expect ( "storage price" ) , egress_price_per_mib : "0.000005" . parse ( ) . expect ( "egress price" ) , lease_duration_sequences : NonZeroU64 :: new ( 100 ) . expect ( "nonzero" ) , } ; bundle . service . lease_volumes = sample_inrou_lease_volumes ( ) ; bundle . service . state_bindings . clear ( ) ; bundle . service . handlers . clear ( ) ; bundle . service . artifacts [ 0 ] . handler_name = None ; bundle . service . container . manifest_hash = bundle . container_manifest_hash ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: ReportSoracloudServiceLeaseUsage { service_name : bundle . service . service_name . clone ( ) , active_service_version : bundle . service . service_version . clone ( ) , accounted_egress_bytes : 1024 * 1024 , } . execute ( & ALICE_ID , & mut stx ) ? ; let deployment = stx . world . soracloud_service_deployments . get ( & bundle . service . service_name ) . expect ( "deployment" ) ; let lease = deployment . service_lease . as_ref ( ) . expect ( "lease" ) ; assert_eq ! ( lease . accounted_egress_bytes , 1024 * 1024 ) ; assert_eq ! ( lease . status , SoraServiceLeaseStatusV1 :: Exhausted ) ; assert ! ( lease . last_status_reason . as_deref ( ) . is_some_and ( | reason | { reason . contains ( "prepaid runtime balance exhausted" ) } ) ) ; Ok ( ( ) ) });
 
-        let report_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 200;
-            })
-            .as_ref()
-            .header();
-        let mut report_block = state.block(report_header);
-        let mut report_tx = report_block.transaction();
-        isi::ReportSoracloudModelHostViolation {
-            validator_account_id: BOB_ID.clone(),
-            kind: SoraModelHostViolationKindV1::WarmupNoShow,
-            placement_id: Some(placement_id),
-            detail: Some("warmup deadline exceeded".to_string()),
-        }
-        .execute(&ALICE_ID, &mut report_tx)?;
-        report_tx.apply();
-        report_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0098, "deploy_soracloud_service_accepts_required_inline_materials", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "1461987c507d2cf020040f76e44a376c69778876c2073621e03863115e388d1f", "97211333854934456ba6dcef6c355107ecdf40f4722864667ecd8fd6de669663" => { let state = state_with_default_soracloud_permission ( ) ? ; let mut bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; bundle . container . required_config_names = vec ! [ "runtime/feature_flag" . to_string ( ) ] ; bundle . container . required_secret_names = vec ! [ "db/password" . to_string ( ) ] ; bundle . service . container . manifest_hash = Hash :: new ( Encode :: encode ( & bundle . container ) ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: from ( [ ( "runtime/feature_flag" . to_string ( ) , Json :: from ( norito :: json ! ( true ) ) , ) ] ) , initial_service_secrets : BTreeMap :: from ( [ ( "db/password" . to_string ( ) , sample_service_secret_envelope ( ) , ) ] ) , provenance : { let payload = iroha_data_model :: soracloud :: encode_bundle_with_materials_provenance_payload ( & bundle , & BTreeMap :: from ( [ ( "runtime/feature_flag" . to_string ( ) , Json :: from ( norito :: json ! ( true ) ) , ) ] ) , & BTreeMap :: from ( [ ( "db/password" . to_string ( ) , sample_service_secret_envelope ( ) , ) ] ) , ) . expect ( "bundle payload" ) ; ManifestProvenance { signer : ALICE_KEYPAIR . public_key ( ) . clone ( ) , signature : checked_signature ( ALICE_KEYPAIR . private_key ( ) , & payload ) , } } , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let view = state . view ( ) ; let deployment = view . world ( ) . soracloud_service_deployments ( ) . get ( & service_name ) . expect ( "deployment state" ) ; assert_eq ! ( deployment . config_generation , 1 ) ; assert_eq ! ( deployment . secret_generation , 1 ) ; assert ! ( deployment . service_configs . contains_key ( "runtime/feature_flag" ) ) ; assert ! ( deployment . service_secrets . contains_key ( "db/password" ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let evidence = view
-            .world()
-            .soracloud_model_host_violation_evidence()
-            .iter()
-            .map(|(_evidence_id, record)| record.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0].kind, SoraModelHostViolationKindV1::WarmupNoShow);
-        assert_eq!(evidence[0].strike_count, 1);
-        assert!(evidence[0].penalty_applied);
-        assert!(evidence[0].host_evicted);
-        assert!(evidence[0].slash_id.is_some());
-        assert_eq!(evidence[0].pool_id, Some(pool_id));
-        assert_eq!(evidence[0].source_id, Some(source_id));
-        assert_eq!(evidence[0].window_started_at_ms, Some(100));
-        assert!(
-            view.world()
-                .soracloud_model_host_capabilities()
-                .get(&BOB_ID)
-                .is_none()
-        );
-        let bob_validator = view
-            .world()
-            .public_lane_validators()
-            .get(&(LaneId::SINGLE, BOB_ID.clone()))
-            .expect("bob validator after slash");
-        assert_eq!(bob_validator.total_stake, Quantity::from(950_u64));
-        assert_eq!(bob_validator.self_stake, Quantity::from(950_u64));
-        assert!(matches!(
-            bob_validator.status,
-            PublicLaneValidatorStatus::Slashed(_)
-        ));
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0099, "upgrade_soracloud_service_starts_canary_rollout", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "5410076dacd37b80de19570646e95033627a6e892ffa34a5589cfc6e4e35933c", "5cc8642962aed35b663a89eb6ff30e7c358dc79b04b8943f02e06411eb3fea9d" => { let state = state_with_default_soracloud_permission ( ) ? ; let deploy_bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; let upgrade_bundle = sample_bundle ( "portal" , "1.1.0" , 25 ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : deploy_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & deploy_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: UpgradeSoracloudService { bundle : upgrade_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & upgrade_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; let deployment = world . soracloud_service_deployments ( ) . get ( & service_name ) . expect ( "deployment state" ) ; let active_rollout = deployment . active_rollout . as_ref ( ) . expect ( "active rollout" ) ; assert_eq ! ( deployment . current_service_version , "1.1.0" ) ; assert_eq ! ( deployment . revision_count , 2 ) ; assert_eq ! ( active_rollout . canary_percent , 25 ) ; assert_eq ! ( active_rollout . stage , SoraRolloutStageV1 :: Canary ) ; assert_eq ! ( world . soracloud_service_audit_events ( ) . iter ( ) . count ( ) , 2 ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn report_model_host_violation_applies_slash_when_heartbeat_miss_reaches_threshold()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        let placement_id = Hash::new(b"heartbeat-placement");
-        let pool_id = Hash::new(b"heartbeat-pool");
-        let source_id = Hash::new(b"heartbeat-source");
-        let stake_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "stake".parse().expect("stake"),
-        );
-        state.nexus.get_mut().staking.stake_asset_id = stake_asset_definition_id.to_string();
-        state.nexus.get_mut().staking.stake_escrow_account_id = ALICE_ID.to_string();
-        state.nexus.get_mut().staking.slash_sink_account_id = ALICE_ID.to_string();
-        state
-            .nexus
-            .get_mut()
-            .hf_shared_leases
-            .assigned_heartbeat_miss_strike_threshold = 2;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0100, "unhealthy_rollout_auto_rolls_back_to_baseline", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "9dfe697b2a022f80114085a9c16c67a14ca04f5ef4260274cebc0f53492961f9", "4679874193a95df2c11079b651deccd4855650f11530dad25d39c9b4e308351f" => { let state = state_with_default_soracloud_permission ( ) ? ; let deploy_bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; let upgrade_bundle = sample_bundle ( "portal" , "1.1.0" , 25 ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : deploy_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & deploy_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: UpgradeSoracloudService { bundle : upgrade_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & upgrade_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; let rollout_handle = latest_service_audit_event ( & stx , & service_name ) . and_then ( | event | event . rollout_handle ) . expect ( "rollout handle" ) ; let governance_tx_hash = Hash :: new ( b"gov-hash" ) ; isi :: AdvanceSoracloudRollout { service_name : service_name . clone ( ) , rollout_handle : rollout_handle . clone ( ) , healthy : false , promote_to_percent : None , governance_tx_hash , provenance : rollout_provenance ( & service_name , & rollout_handle , false , None , governance_tx_hash , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: AdvanceSoracloudRollout { service_name : service_name . clone ( ) , rollout_handle : rollout_handle . clone ( ) , healthy : false , promote_to_percent : None , governance_tx_hash , provenance : rollout_provenance ( & service_name , & rollout_handle , false , None , governance_tx_hash , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let deployment = world . soracloud_service_deployments ( ) . get ( & service_name ) . expect ( "deployment state" ) ; let last_rollout = deployment . last_rollout . as_ref ( ) . expect ( "last rollout" ) ; assert_eq ! ( deployment . current_service_version , "1.0.0" ) ; assert ! ( deployment . active_rollout . is_none ( ) ) ; assert_eq ! ( last_rollout . stage , SoraRolloutStageV1 :: RolledBack ) ; assert_eq ! ( last_rollout . traffic_percent , 0 ) ; assert_eq ! ( deployment . process_generation , 3 ) ; assert_eq ! ( world . soracloud_service_audit_events ( ) . iter ( ) . count ( ) , 4 ) ; Ok ( ( ) ) });
 
-        let setup_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut setup_block = state.block(setup_header);
-        let mut setup_tx = setup_block.transaction();
-        configure_staking_assets_for_validator_slash_test(&mut setup_tx, &BOB_ID, 1_000)?;
-        insert_active_public_lane_validator(&mut setup_tx, BOB_ID.clone(), 1_000);
-        let mut bob_capability = sample_model_host_capability(BOB_ID.clone(), 10, 1_000);
-        bob_capability.peer_id = "12D3KooWBobHeartbeatHost".to_string();
-        record_model_host_capability(&mut setup_tx, bob_capability.clone())?;
-        record_hf_shared_lease_pool(
-            &mut setup_tx,
-            sample_hf_shared_lease_pool_record(pool_id, source_id, 100),
-        )?;
-        record_hf_placement(
-            &mut setup_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id,
-                source_id,
-                pool_id,
-                status: SoraHfPlacementStatusV1::Ready,
-                selection_seed_hash: Hash::new(b"heartbeat-seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 1,
-                adaptive_target_host_count: 1,
-                assigned_hosts: vec![SoraHfPlacementHostAssignmentV1 {
-                    validator_account_id: BOB_ID.clone(),
-                    peer_id: bob_capability.peer_id.clone(),
-                    role: SoraHfPlacementHostRoleV1::Primary,
-                    status: SoraHfPlacementHostStatusV1::Warm,
-                    host_class: bob_capability.host_class.clone(),
-                }],
-                total_reservation_fee: "0.000001".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        record_model_host_violation_evidence(
-            &mut setup_tx,
-            SoraModelHostViolationEvidenceRecordV1 {
-                schema_version: SORA_MODEL_HOST_VIOLATION_EVIDENCE_RECORD_VERSION_V1,
-                evidence_id: Hash::new(b"prior-heartbeat-evidence"),
-                sequence: 1,
-                validator_account_id: BOB_ID.clone(),
-                kind: SoraModelHostViolationKindV1::AssignedHeartbeatMiss,
-                placement_id: Some(placement_id),
-                pool_id: Some(pool_id),
-                source_id: Some(source_id),
-                window_started_at_ms: Some(100),
-                observed_at_ms: 150,
-                detail: Some("first missed heartbeat".to_string()),
-                strike_count: 1,
-                penalty_applied: false,
-                host_evicted: false,
-                slash_id: None,
-            },
-        )?;
-        setup_tx.apply();
-        setup_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0101, "rollback_soracloud_service_reuses_admitted_revision", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ce03e0c184ecef5f9ad50d612f70abaf67b7a1c79cdec86ecbdf49d24c6dd31d", "b1815d3a83b62b3b81d62c2c85737bc22f6bee001661100680e401ba8126c759" => { let state = state_with_default_soracloud_permission ( ) ? ; let deploy_bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; let upgrade_bundle = sample_bundle ( "portal" , "1.1.0" , 100 ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : deploy_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & deploy_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; isi :: UpgradeSoracloudService { bundle : upgrade_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & upgrade_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; isi :: RollbackSoracloudService { service_name : service_name . clone ( ) , target_version : Some ( "1.0.0" . to_string ( ) ) , provenance : rollback_provenance ( & service_name , Some ( "1.0.0" ) ) , } . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let deployment = world . soracloud_service_deployments ( ) . get ( & service_name ) . expect ( "deployment state" ) ; assert_eq ! ( deployment . current_service_version , "1.0.0" ) ; assert_eq ! ( deployment . revision_count , 2 ) ; assert_eq ! ( deployment . process_generation , 3 ) ; assert_eq ! ( world . soracloud_service_audit_events ( ) . iter ( ) . count ( ) , 3 ) ; Ok ( ( ) ) });
 
-        let report_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 200;
-            })
-            .as_ref()
-            .header();
-        let mut report_block = state.block(report_header);
-        let mut report_tx = report_block.transaction();
-        isi::ReportSoracloudModelHostViolation {
-            validator_account_id: BOB_ID.clone(),
-            kind: SoraModelHostViolationKindV1::AssignedHeartbeatMiss,
-            placement_id: Some(placement_id),
-            detail: Some("second missed heartbeat".to_string()),
-        }
-        .execute(&ALICE_ID, &mut report_tx)?;
-        report_tx.apply();
-        report_block.commit()?;
-
-        let view = state.view();
-        let evidence = view
-            .world()
-            .soracloud_model_host_violation_evidence()
-            .iter()
-            .map(|(_evidence_id, record)| record.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(evidence.len(), 2);
-        let latest = evidence
-            .into_iter()
-            .max_by_key(|record| record.sequence)
-            .expect("latest heartbeat evidence");
-        assert_eq!(
-            latest.kind,
-            SoraModelHostViolationKindV1::AssignedHeartbeatMiss
-        );
-        assert_eq!(latest.strike_count, 2);
-        assert!(latest.penalty_applied);
-        assert!(latest.host_evicted);
-        assert!(latest.slash_id.is_some());
-        assert!(
-            view.world()
-                .soracloud_model_host_capabilities()
-                .get(&BOB_ID)
-                .is_none()
-        );
-        let bob_validator = view
-            .world()
-            .public_lane_validators()
-            .get(&(LaneId::SINGLE, BOB_ID.clone()))
-            .expect("bob validator after heartbeat slash");
-        assert_eq!(bob_validator.total_stake, Quantity::from(975_u64));
-        assert_eq!(bob_validator.self_stake, Quantity::from(975_u64));
-        assert!(matches!(
-            bob_validator.status,
-            PublicLaneValidatorStatus::Slashed(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn model_host_advertise_contradiction_emits_evidence_and_slashes_validator()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        let pool_id = Hash::new(b"advert-contradiction-pool");
-        let source_id = Hash::new(b"advert-contradiction-source");
-        let stake_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "stake".parse().expect("stake"),
-        );
-        state.nexus.get_mut().staking.stake_asset_id = stake_asset_definition_id.to_string();
-        state.nexus.get_mut().staking.stake_escrow_account_id = ALICE_ID.to_string();
-        state.nexus.get_mut().staking.slash_sink_account_id = ALICE_ID.to_string();
-
-        let setup_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = 100;
-            })
-            .as_ref()
-            .header();
-        let mut setup_block = state.block(setup_header);
-        let mut setup_tx = setup_block.transaction();
-        configure_staking_assets_for_validator_slash_test(&mut setup_tx, &BOB_ID, 1_000)?;
-        Grant::account_permission(
-            Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new(())),
-            BOB_ID.clone(),
-        )
-        .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut setup_tx)?;
-        insert_active_public_lane_validator(&mut setup_tx, BOB_ID.clone(), 1_000);
-        let mut bob_capability = sample_model_host_capability(BOB_ID.clone(), 10, 1_000);
-        bob_capability.peer_id = "12D3KooWBobContradictionPeer".to_string();
-        record_model_host_capability(&mut setup_tx, bob_capability.clone())?;
-        record_hf_shared_lease_pool(
-            &mut setup_tx,
-            sample_hf_shared_lease_pool_record(pool_id, source_id, 100),
-        )?;
-        record_hf_placement(
-            &mut setup_tx,
-            SoraHfPlacementRecordV1 {
-                schema_version: SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                placement_id: Hash::new(b"advert-contradiction-placement"),
-                source_id,
-                pool_id,
-                status: SoraHfPlacementStatusV1::Ready,
-                selection_seed_hash: Hash::new(b"advert-contradiction-seed"),
-                resource_profile: sample_hf_resource_profile(),
-                eligible_validator_count: 1,
-                adaptive_target_host_count: 1,
-                assigned_hosts: vec![SoraHfPlacementHostAssignmentV1 {
-                    validator_account_id: BOB_ID.clone(),
-                    peer_id: bob_capability.peer_id.clone(),
-                    role: SoraHfPlacementHostRoleV1::Primary,
-                    status: SoraHfPlacementHostStatusV1::Warm,
-                    host_class: bob_capability.host_class.clone(),
-                }],
-                total_reservation_fee: "0.000001".parse().expect("total reservation fee"),
-                last_rebalance_at_ms: 100,
-                last_error: None,
-            },
-        )?;
-        setup_tx.apply();
-        setup_block.commit()?;
-
-        let advertise_header = ValidBlock::new_dummy_and_modify_header(
-            &BOB_KEYPAIR.clone().into_parts().1,
-            |header| {
-                header.creation_time_ms = 200;
-            },
-        )
-        .as_ref()
-        .header();
-        let mut advertise_block = state.block(advertise_header);
-        let mut advertise_tx = advertise_block.transaction();
-        let mut contradictory_capability = bob_capability.clone();
-        contradictory_capability.advertised_at_ms = 200;
-        contradictory_capability.heartbeat_expires_at_ms = 1_200;
-        contradictory_capability.supported_formats =
-            std::collections::BTreeSet::from([SoraHfModelFormatV1::Gguf]);
-        isi::AdvertiseSoracloudModelHost {
-            capability: contradictory_capability.clone(),
-            provenance: model_host_advertise_provenance_for(
-                &BOB_KEYPAIR,
-                &contradictory_capability,
-            ),
-        }
-        .execute(&BOB_ID, &mut advertise_tx)?;
-        advertise_tx.apply();
-        advertise_block.commit()?;
-
-        let view = state.view();
-        assert!(
-            view.world()
-                .soracloud_model_host_capabilities()
-                .get(&BOB_ID)
-                .is_none()
-        );
-        let evidence = view
-            .world()
-            .soracloud_model_host_violation_evidence()
-            .iter()
-            .map(|(_evidence_id, record)| record.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(
-            evidence[0].kind,
-            SoraModelHostViolationKindV1::AdvertContradiction
-        );
-        assert!(evidence[0].penalty_applied);
-        assert!(evidence[0].host_evicted);
-        assert!(evidence[0].placement_id.is_none());
-        assert!(
-            evidence[0]
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("model format"))
-        );
-        let placement = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("updated placement after contradiction");
-        assert!(
-            placement
-                .assigned_hosts
-                .iter()
-                .all(|assignment| assignment.validator_account_id != BOB_ID.clone())
-        );
-        assert_eq!(
-            placement.last_error.as_deref(),
-            evidence[0].detail.as_deref()
-        );
-        let bob_validator = view
-            .world()
-            .public_lane_validators()
-            .get(&(LaneId::SINGLE, BOB_ID.clone()))
-            .expect("bob validator after contradiction slash");
-        assert_eq!(bob_validator.total_stake, Quantity::from(900_u64));
-        assert_eq!(bob_validator.self_stake, Quantity::from(900_u64));
-        assert!(matches!(
-            bob_validator.status,
-            PublicLaneValidatorStatus::Slashed(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn leave_hf_shared_lease_last_member_uses_configured_drain_grace() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-        state.nexus.get_mut().hf_shared_leases.drain_grace = Duration::from_secs(30);
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::LeaveSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            storage_class,
-            lease_term_ms,
-            service_name: Some(service_name.clone()),
-            apartment_name: None,
-            provenance: hf_shared_lease_leave_provenance(
-                repo_id,
-                resolved_revision,
-                storage_class,
-                lease_term_ms,
-                Some(&service_name),
-                None,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let source_id = hf_source_id(repo_id, resolved_revision)?;
-        let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-        let member_key = (pool_id.to_string(), ALICE_ID.to_string());
-        let view = state.view();
-        let world = view.world();
-        let pool = world
-            .soracloud_hf_shared_lease_pools()
-            .get(&pool_id)
-            .expect("shared lease pool");
-        let member = world
-            .soracloud_hf_shared_lease_members()
-            .get(&member_key)
-            .expect("shared lease member");
-        let latest_audit_event = world
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .max_by_key(|(sequence, _event)| *sequence)
-            .map(|(_sequence, event)| event)
-            .expect("latest audit event");
-
-        assert_eq!(pool.status, SoraHfSharedLeaseStatusV1::Draining);
-        assert_eq!(pool.active_member_count, 0);
-        assert_eq!(member.status, SoraHfSharedLeaseMemberStatusV1::Left);
-        assert_eq!(pool.window_expires_at_ms, member.updated_at_ms + 30_000);
-        assert_eq!(latest_audit_event.action, SoraHfSharedLeaseActionV1::Leave);
-        assert_eq!(
-            latest_audit_event.lease_expires_at_ms,
-            pool.window_expires_at_ms
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn join_hf_shared_lease_marks_source_ready_when_generated_service_is_already_deployed()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("domain", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let source_id = hf_source_id(repo_id, resolved_revision)?;
-        let bundle = crate::soracloud_runtime::build_soracloud_hf_generated_service_bundle(
-            service_name.clone(),
-            &source_id.to_string(),
-            repo_id,
-            resolved_revision,
-            model_name,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let source = view
-            .world()
-            .soracloud_hf_sources()
-            .get(&source_id)
-            .expect("hf source");
-        assert_eq!(source.status, SoraHfSourceStatusV1::Ready);
-        let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-        let member = view
-            .world()
-            .soracloud_hf_shared_lease_members()
-            .get(&(pool_id.to_string(), ALICE_ID.to_string()))
-            .expect("new-window member");
-        let placement = view
-            .world()
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("new-window placement");
-        let audit_event = view
-            .world()
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .max_by_key(|(sequence, _)| *sequence)
-            .map(|(_, event)| event)
-            .expect("new-window audit event");
-        let expected_total = base_fee
-            .checked_add(&member.last_compute_charge)
-            .expect("new-window total charge");
-        assert_eq!(member.last_compute_charge, placement.total_reservation_fee);
-        assert!(member.last_compute_charge <= sample_hf_compute_reservation_cap(lease_term_ms));
-        assert_eq!(audit_event.charged, expected_total);
-        Ok(())
-    }
-
-    #[test]
-    fn renew_hf_shared_lease_active_window_queues_next_window() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let renewed_model_name = "gpt-oss-renewed";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let renewed_service_name: iroha_data_model::name::Name =
-            "vision_portal_v2".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let renewed_fee: Quantity = "0.000012".parse().expect("renewed fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("domain", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let current_pool_expiry = stx
-            .world
-            .soracloud_hf_shared_lease_pools
-            .iter()
-            .next()
-            .map(|(_pool_id, pool)| pool.window_expires_at_ms)
-            .expect("pool");
-
-        isi::RenewSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: renewed_model_name.to_string(),
-            service_name: renewed_service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: renewed_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            provenance: hf_shared_lease_renew_provenance(
-                repo_id,
-                resolved_revision,
-                renewed_model_name,
-                &renewed_service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &renewed_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let source_id = hf_source_id(repo_id, resolved_revision)?;
-        let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-        let member_key = (pool_id.to_string(), ALICE_ID.to_string());
-        let view = state.view();
-        let world = view.world();
-        let pool = world
-            .soracloud_hf_shared_lease_pools()
-            .get(&pool_id)
-            .expect("shared lease pool");
-        let member = world
-            .soracloud_hf_shared_lease_members()
-            .get(&member_key)
-            .expect("shared lease member");
-        let audit_event = world
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .max_by_key(|(sequence, _event)| *sequence)
-            .map(|(_sequence, event)| event)
-            .expect("latest audit event");
-        let queued_next_window = pool
-            .queued_next_window
-            .as_ref()
-            .expect("queued next window");
-        let active_placement = world
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("active placement");
-
-        assert_eq!(pool.status, SoraHfSharedLeaseStatusV1::Active);
-        assert_eq!(pool.active_member_count, 1);
-        assert_eq!(pool.base_fee, base_fee);
-        assert_eq!(pool.window_expires_at_ms, current_pool_expiry);
-        assert_eq!(queued_next_window.window_started_at_ms, current_pool_expiry);
-        assert_eq!(
-            queued_next_window.window_expires_at_ms,
-            current_pool_expiry + lease_term_ms
-        );
-        assert_eq!(queued_next_window.base_fee, renewed_fee);
-        assert_eq!(queued_next_window.model_name, renewed_model_name);
-        assert_eq!(queued_next_window.service_name, renewed_service_name);
-        assert_eq!(
-            queued_next_window.compute_reservation_fee,
-            queued_next_window.planned_placement.total_reservation_fee
-        );
-        assert!(!queued_next_window.compute_reservation_fee.is_zero());
-        assert_eq!(member.status, SoraHfSharedLeaseMemberStatusV1::Active);
-        assert_eq!(
-            member.total_paid,
-            base_fee.checked_add(&renewed_fee).expect("payment total")
-        );
-        assert_eq!(member.last_charge, renewed_fee);
-        assert_eq!(
-            member.total_compute_paid,
-            active_placement
-                .total_reservation_fee
-                .checked_add(&queued_next_window.compute_reservation_fee)
-                .expect("compute payment total")
-        );
-        assert_eq!(
-            member.last_compute_charge,
-            queued_next_window.compute_reservation_fee
-        );
-        assert_eq!(audit_event.action, SoraHfSharedLeaseActionV1::Renew);
-        assert_eq!(
-            audit_event.lease_expires_at_ms,
-            queued_next_window.window_expires_at_ms
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn join_hf_shared_lease_after_queued_sponsorship_promotes_next_window()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let renewed_model_name = "gpt-oss-renewed";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let renewed_service_name: iroha_data_model::name::Name =
-            "vision_portal_v2".parse().expect("valid");
-        let rebound_service_name: iroha_data_model::name::Name =
-            "vision_portal_v3".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let renewed_fee: Quantity = "0.000012".parse().expect("renewed fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("domain", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-
-        {
-            let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-                .as_ref()
-                .header();
-            let mut state_block = state.block(block_header);
-            let mut stx = state_block.transaction();
-            seed_test_call_hash(&mut stx, 0xE1);
-            let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-
-            isi::AdvertiseSoracloudModelHost {
-                capability: capability.clone(),
-                provenance: model_host_advertise_provenance(&capability),
-            }
-            .execute(&ALICE_ID, &mut stx)?;
-
-            isi::JoinSoracloudHfSharedLease {
-                repo_id: repo_id.to_string(),
-                resolved_revision: resolved_revision.to_string(),
-                model_name: model_name.to_string(),
-                service_name: service_name.clone(),
-                apartment_name: None,
-                storage_class,
-                lease_term_ms,
-                lease_asset_definition_id: lease_asset_definition_id.clone(),
-                base_fee: base_fee.clone(),
-                resource_profile: Some(sample_hf_resource_profile()),
-                max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-                provenance: hf_shared_lease_join_provenance(
-                    repo_id,
-                    resolved_revision,
-                    model_name,
-                    &service_name,
-                    None,
-                    storage_class,
-                    lease_term_ms,
-                    &lease_asset_definition_id,
-                    &base_fee,
-                ),
-            }
-            .execute(&ALICE_ID, &mut stx)?;
-
-            isi::RenewSoracloudHfSharedLease {
-                repo_id: repo_id.to_string(),
-                resolved_revision: resolved_revision.to_string(),
-                model_name: renewed_model_name.to_string(),
-                service_name: renewed_service_name.clone(),
-                apartment_name: None,
-                storage_class,
-                lease_term_ms,
-                lease_asset_definition_id: lease_asset_definition_id.clone(),
-                base_fee: renewed_fee.clone(),
-                resource_profile: Some(sample_hf_resource_profile()),
-                provenance: hf_shared_lease_renew_provenance(
-                    repo_id,
-                    resolved_revision,
-                    renewed_model_name,
-                    &renewed_service_name,
-                    None,
-                    storage_class,
-                    lease_term_ms,
-                    &lease_asset_definition_id,
-                    &renewed_fee,
-                ),
-            }
-            .execute(&ALICE_ID, &mut stx)?;
-
-            stx.apply();
-            state_block.commit()?;
-        }
-
-        let first_pool_expires_at_ms = {
-            let view = state.view();
-            let world = view.world();
-            world
-                .soracloud_hf_shared_lease_pools()
-                .iter()
-                .next()
-                .map(|(_pool_id, pool)| pool.window_expires_at_ms)
-                .expect("pool")
-        };
-        let queued_placement_id = {
-            let view = state.view();
-            let world = view.world();
-            let source_id = hf_source_id(repo_id, resolved_revision)?;
-            let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-            world
-                .soracloud_hf_shared_lease_pools()
-                .get(&pool_id)
-                .and_then(|pool| pool.queued_next_window.as_ref())
-                .map(|next_window| next_window.planned_placement.placement_id)
-                .expect("queued next-window placement")
-        };
-
-        let second_block_header =
-            ValidBlock::new_dummy_and_modify_header(&checked_keypair().into_parts().1, |header| {
-                header.creation_time_ms = first_pool_expires_at_ms.saturating_add(1);
-            })
-            .as_ref()
-            .header();
-        let mut second_state_block = state.block(second_block_header);
-        let mut second_stx = second_state_block.transaction();
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: renewed_model_name.to_string(),
-            service_name: rebound_service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: renewed_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                renewed_model_name,
-                &rebound_service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &renewed_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut second_stx)?;
-
-        second_stx.apply();
-        second_state_block.commit()?;
-
-        let source_id = hf_source_id(repo_id, resolved_revision)?;
-        let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-        let member_key = (pool_id.to_string(), ALICE_ID.to_string());
-        let view = state.view();
-        let world = view.world();
-        let pool = world
-            .soracloud_hf_shared_lease_pools()
-            .get(&pool_id)
-            .expect("shared lease pool");
-        let member = world
-            .soracloud_hf_shared_lease_members()
-            .get(&member_key)
-            .expect("shared lease member");
-        let source = world
-            .soracloud_hf_sources()
-            .get(&source_id)
-            .expect("hf source");
-        let placement = world
-            .soracloud_hf_placements()
-            .get(&pool_id)
-            .expect("active placement");
-        let audit_event = world
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .max_by_key(|(sequence, _event)| *sequence)
-            .map(|(_sequence, event)| event)
-            .expect("latest audit event");
-
-        assert_eq!(pool.status, SoraHfSharedLeaseStatusV1::Active);
-        assert_eq!(pool.active_member_count, 1);
-        assert!(pool.queued_next_window.is_none());
-        assert_eq!(pool.window_started_at_ms, first_pool_expires_at_ms);
-        assert_eq!(
-            pool.window_expires_at_ms,
-            first_pool_expires_at_ms.saturating_add(lease_term_ms)
-        );
-        assert_eq!(pool.base_fee, renewed_fee);
-        assert_eq!(source.model_name, renewed_model_name);
-        assert_eq!(placement.placement_id, queued_placement_id);
-        assert_eq!(member.status, SoraHfSharedLeaseMemberStatusV1::Active);
-        assert_eq!(member.joined_at_ms, first_pool_expires_at_ms);
-        assert!(member.last_charge.is_zero());
-        assert!(member.last_compute_charge.is_zero());
-        assert!(member.service_bindings.contains(service_name.as_ref()));
-        assert!(
-            member
-                .service_bindings
-                .contains(renewed_service_name.as_ref())
-        );
-        assert!(
-            member
-                .service_bindings
-                .contains(rebound_service_name.as_ref())
-        );
-        assert_eq!(audit_event.action, SoraHfSharedLeaseActionV1::Join);
-        assert!(audit_event.charged.is_zero());
-        assert_eq!(audit_event.lease_expires_at_ms, pool.window_expires_at_ms);
-        Ok(())
-    }
-
-    #[test]
-    fn join_hf_shared_lease_rejects_when_no_model_host_can_run_profile() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let error = isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("join should fail without an eligible host advert");
-
-        assert!(
-            error
-                .to_string()
-                .contains("no eligible validator host advert"),
-            "unexpected error: {error}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn join_hf_shared_lease_rejects_noncanonical_compute_cap_before_world_mutation()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let source_count_before = stx.world.soracloud_hf_sources.len();
-        let pool_count_before = stx.world.soracloud_hf_shared_lease_pools.len();
-        let member_count_before = stx.world.soracloud_hf_shared_lease_members.len();
-        let audit_count_before = stx.world.soracloud_hf_shared_lease_audit_events.len();
-
-        let error = isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: "0.000001".parse().expect("too-low cap"),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("noncanonical compute cap must fail");
-
-        assert_invalid_parameter_contains(error, "canonical V1 cap");
-        assert_eq!(stx.world.soracloud_hf_sources.len(), source_count_before);
-        assert_eq!(
-            stx.world.soracloud_hf_shared_lease_pools.len(),
-            pool_count_before
-        );
-        assert_eq!(
-            stx.world.soracloud_hf_shared_lease_members.len(),
-            member_count_before
-        );
-        assert_eq!(
-            stx.world.soracloud_hf_shared_lease_audit_events.len(),
-            audit_count_before
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn join_hf_shared_lease_late_join_prorates_compute_and_refunds_existing_members()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let bob_service_name: iroha_data_model::name::Name =
-            "vision_portal_bob".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("domain", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-
-        {
-            let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-                .as_ref()
-                .header();
-            let mut state_block = state.block(block_header);
-            let mut stx = state_block.transaction();
-            let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-            Register::account(Account::new(BOB_ID.clone()))
-                .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-            Grant::account_permission(
-                Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new(())),
-                BOB_ID.clone(),
-            )
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-            Register::asset_definition(AssetDefinition::numeric(
-                lease_asset_definition_id.clone(),
-                "xor".to_owned(),
-                iroha_data_model::asset::AssetBalancePolicy::Global,
-                None,
-            ))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-            Mint::asset_quantity(
-                100_000_u32,
-                AssetId::new(lease_asset_definition_id.clone(), ALICE_ID.clone()),
-            )
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-            Mint::asset_quantity(
-                100_000_u32,
-                AssetId::new(lease_asset_definition_id.clone(), BOB_ID.clone()),
-            )
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-            isi::AdvertiseSoracloudModelHost {
-                capability: capability.clone(),
-                provenance: model_host_advertise_provenance(&capability),
-            }
-            .execute(&ALICE_ID, &mut stx)?;
-
-            isi::JoinSoracloudHfSharedLease {
-                repo_id: repo_id.to_string(),
-                resolved_revision: resolved_revision.to_string(),
-                model_name: model_name.to_string(),
-                service_name: service_name.clone(),
-                apartment_name: None,
-                storage_class,
-                lease_term_ms,
-                lease_asset_definition_id: lease_asset_definition_id.clone(),
-                base_fee: base_fee.clone(),
-                resource_profile: Some(sample_hf_resource_profile()),
-                max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-                provenance: hf_shared_lease_join_provenance(
-                    repo_id,
-                    resolved_revision,
-                    model_name,
-                    &service_name,
-                    None,
-                    storage_class,
-                    lease_term_ms,
-                    &lease_asset_definition_id,
-                    &base_fee,
-                ),
-            }
-            .execute(&ALICE_ID, &mut stx)?;
-
-            stx.apply();
-            state_block.commit()?;
-        }
-
-        let source_id = hf_source_id(repo_id, resolved_revision)?;
-        let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)?;
-        let (first_window_started_at_ms, first_window_expires_at_ms, placement_fee) = {
-            let view = state.view();
-            let world = view.world();
-            let pool = world
-                .soracloud_hf_shared_lease_pools()
-                .get(&pool_id)
-                .expect("shared lease pool");
-            let placement = world
-                .soracloud_hf_placements()
-                .get(&pool_id)
-                .expect("placement");
-            (
-                pool.window_started_at_ms,
-                pool.window_expires_at_ms,
-                placement.total_reservation_fee.clone(),
-            )
-        };
-        let second_join_time_ms =
-            first_window_started_at_ms.saturating_add(lease_term_ms.saturating_div(2));
-
-        let second_block_header = ValidBlock::new_dummy_and_modify_header(
-            &BOB_KEYPAIR.clone().into_parts().1,
-            |header| {
-                header.creation_time_ms = second_join_time_ms;
-            },
-        )
-        .as_ref()
-        .header();
-        let mut second_state_block = state.block(second_block_header);
-        let mut second_stx = second_state_block.transaction();
-        seed_test_call_hash(&mut second_stx, 0xE2);
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: bob_service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance_for(
-                &BOB_KEYPAIR,
-                repo_id,
-                resolved_revision,
-                model_name,
-                &bob_service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&BOB_ID, &mut second_stx)?;
-
-        second_stx.apply();
-        second_state_block.commit()?;
-
-        let remaining_ms = first_window_expires_at_ms.saturating_sub(second_join_time_ms);
-        let expected_storage_remaining =
-            prorated_window_fee(&base_fee, remaining_ms, lease_term_ms)?;
-        let expected_storage_join_fee = divide_quantity_by_member_count(
-            &expected_storage_remaining,
-            2,
-            "test storage join fee",
-        )?;
-        let expected_compute_remaining =
-            prorated_window_fee(&placement_fee, remaining_ms, lease_term_ms)?;
-        let expected_compute_join_fee = divide_quantity_by_member_count(
-            &expected_compute_remaining,
-            2,
-            "test compute join fee",
-        )?;
-        let alice_member_key = (pool_id.to_string(), ALICE_ID.to_string());
-        let bob_member_key = (pool_id.to_string(), BOB_ID.to_string());
-        let view = state.view();
-        let world = view.world();
-        let pool = world
-            .soracloud_hf_shared_lease_pools()
-            .get(&pool_id)
-            .expect("shared lease pool");
-        let alice_member = world
-            .soracloud_hf_shared_lease_members()
-            .get(&alice_member_key)
-            .expect("alice shared lease member");
-        let bob_member = world
-            .soracloud_hf_shared_lease_members()
-            .get(&bob_member_key)
-            .expect("bob shared lease member");
-        let initial_balance = Quantity::from(100_000_u32);
-        let total_join_fee = expected_storage_join_fee
-            .checked_add(&expected_compute_join_fee)
-            .expect("total join fee");
-        let alice_balance = world
-            .assets()
-            .get(&AssetId::new(
-                lease_asset_definition_id.clone(),
-                ALICE_ID.clone(),
-            ))
-            .expect("alice lease asset")
-            .0
-            .clone();
-        let bob_balance = world
-            .assets()
-            .get(&AssetId::new(
-                lease_asset_definition_id.clone(),
-                BOB_ID.clone(),
-            ))
-            .expect("bob lease asset")
-            .0
-            .clone();
-        let audit_event = world
-            .soracloud_hf_shared_lease_audit_events()
-            .iter()
-            .max_by_key(|(sequence, _event)| *sequence)
-            .map(|(_sequence, event)| event)
-            .expect("late join audit event");
-
-        assert_eq!(pool.active_member_count, 2);
-        assert_eq!(alice_member.total_refunded, expected_storage_join_fee);
-        assert_eq!(
-            alice_member.total_compute_refunded,
-            expected_compute_join_fee
-        );
-        assert_eq!(bob_member.total_paid, expected_storage_join_fee);
-        assert_eq!(bob_member.total_compute_paid, expected_compute_join_fee);
-        assert_eq!(bob_member.last_charge, expected_storage_join_fee);
-        assert_eq!(bob_member.last_compute_charge, expected_compute_join_fee);
-        assert!(bob_member.last_compute_charge <= sample_hf_compute_reservation_cap(lease_term_ms));
-        assert_eq!(
-            alice_balance,
-            initial_balance
-                .checked_add(&total_join_fee)
-                .expect("alice reimbursed balance")
-        );
-        assert_eq!(
-            bob_balance,
-            initial_balance
-                .checked_sub(&total_join_fee)
-                .expect("bob debited balance")
-        );
-        assert_eq!(audit_event.charged, total_join_fee);
-        Ok(())
-    }
-
-    #[test]
-    fn leave_hf_shared_lease_rejects_queued_next_window_sponsor() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let mut state = state_with_soracloud_permission(&kura)?;
-        state.nexus.get_mut().fees.fee_sink_account_id = ALICE_ID.to_string();
-
-        let repo_id = "openai/gpt-oss";
-        let resolved_revision = "main";
-        let model_name = "gpt-oss";
-        let renewed_model_name = "gpt-oss-renewed";
-        let service_name: iroha_data_model::name::Name = "vision_portal".parse().expect("valid");
-        let renewed_service_name: iroha_data_model::name::Name =
-            "vision_portal_v2".parse().expect("valid");
-        let storage_class = StorageClass::Warm;
-        let lease_term_ms = 60_000_u64;
-        let base_fee: Quantity = "0.00001".parse().expect("base fee");
-        let renewed_fee: Quantity = "0.000012".parse().expect("renewed fee");
-        let lease_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("domain", "universal").expect("domain"),
-            "xor".parse().expect("xor"),
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let capability = sample_model_host_capability(ALICE_ID.clone(), 1, 1_000_000);
-
-        isi::AdvertiseSoracloudModelHost {
-            capability: capability.clone(),
-            provenance: model_host_advertise_provenance(&capability),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::JoinSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: model_name.to_string(),
-            service_name: service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: base_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            max_compute_reservation_fee: sample_hf_compute_reservation_cap(lease_term_ms),
-            provenance: hf_shared_lease_join_provenance(
-                repo_id,
-                resolved_revision,
-                model_name,
-                &service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &base_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::RenewSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            model_name: renewed_model_name.to_string(),
-            service_name: renewed_service_name.clone(),
-            apartment_name: None,
-            storage_class,
-            lease_term_ms,
-            lease_asset_definition_id: lease_asset_definition_id.clone(),
-            base_fee: renewed_fee.clone(),
-            resource_profile: Some(sample_hf_resource_profile()),
-            provenance: hf_shared_lease_renew_provenance(
-                repo_id,
-                resolved_revision,
-                renewed_model_name,
-                &renewed_service_name,
-                None,
-                storage_class,
-                lease_term_ms,
-                &lease_asset_definition_id,
-                &renewed_fee,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let error = isi::LeaveSoracloudHfSharedLease {
-            repo_id: repo_id.to_string(),
-            resolved_revision: resolved_revision.to_string(),
-            storage_class,
-            lease_term_ms,
-            service_name: Some(service_name.clone()),
-            apartment_name: None,
-            provenance: hf_shared_lease_leave_provenance(
-                repo_id,
-                resolved_revision,
-                storage_class,
-                lease_term_ms,
-                Some(&service_name),
-                None,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("queued sponsor should not be able to leave");
-
-        assert!(
-            error
-                .to_string()
-                .contains("cannot leave before it activates"),
-            "unexpected error: {error}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn set_inrou_replica_runtime_state_ignores_missing_placement() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let key = inrou_replica_runtime_key(
-            &runtime_state.service_name,
-            service_version,
-            runtime_state.replica_slot,
-        );
-        stx.world
-            .soracloud_inrou_replica_runtime
-            .insert(key.clone(), runtime_state.clone());
-
-        isi::SetSoracloudInrouReplicaRuntimeState {
-            state: runtime_state,
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        assert!(
-            stx.world
-                .soracloud_inrou_replica_runtime
-                .get(&key)
-                .is_none(),
-            "stale runtime update without an active placement should be cleared instead of failing"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn clear_inrou_replica_runtime_state_ignores_missing_placement() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let key = inrou_replica_runtime_key(
-            &runtime_state.service_name,
-            service_version,
-            runtime_state.replica_slot,
-        );
-        stx.world
-            .soracloud_inrou_replica_runtime
-            .insert(key.clone(), runtime_state);
-
-        isi::ClearSoracloudInrouReplicaRuntimeState {
-            service_name,
-            service_version: service_version.to_string(),
-            replica_slot: 1,
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        assert!(
-            stx.world
-                .soracloud_inrou_replica_runtime
-                .get(&key)
-                .is_none(),
-            "stale clear without an active placement should remove local runtime state"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn set_inrou_replica_runtime_state_records_matching_placement() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let placement = sample_inrou_service_placement_record_for(
-            service_name,
-            service_version,
-            &runtime_state,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                placement.service_name.as_ref().to_owned(),
-                placement.service_version.clone(),
-            ),
-            placement,
-        );
-
-        isi::SetSoracloudInrouReplicaRuntimeState {
-            state: runtime_state.clone(),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let key = inrou_replica_runtime_key(
-            &runtime_state.service_name,
-            service_version,
-            runtime_state.replica_slot,
-        );
-        assert_eq!(
-            stx.world.soracloud_inrou_replica_runtime.get(&key),
-            Some(&runtime_state)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn set_inrou_replica_runtime_state_ignores_non_assigned_validator() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission_on_chain(
-            &kura,
-            iroha_data_model::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
-        )?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-        insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let assigned_runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let placement = sample_inrou_service_placement_record_for(
-            service_name.clone(),
-            service_version,
-            &assigned_runtime_state,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                placement.service_name.as_ref().to_owned(),
-                placement.service_version.clone(),
-            ),
-            placement,
-        );
-        let key = inrou_replica_runtime_key(&service_name, service_version, 1);
-        stx.world
-            .soracloud_inrou_replica_runtime
-            .insert(key.clone(), assigned_runtime_state.clone());
-        let stale_runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name,
-            service_version,
-            1,
-            BOB_ID.clone(),
-        );
-
-        isi::SetSoracloudInrouReplicaRuntimeState {
-            state: stale_runtime_state,
-        }
-        .execute(&BOB_ID, &mut stx)?;
-
-        assert_eq!(
-            stx.world.soracloud_inrou_replica_runtime.get(&key),
-            Some(&assigned_runtime_state),
-            "runtime telemetry from a non-assigned validator should not invalidate or overwrite state"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn set_inrou_replica_runtime_state_ignores_mismatched_placement_fields()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let assigned_runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let placement = sample_inrou_service_placement_record_for(
-            service_name.clone(),
-            service_version,
-            &assigned_runtime_state,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                placement.service_name.as_ref().to_owned(),
-                placement.service_version.clone(),
-            ),
-            placement,
-        );
-        let key = inrou_replica_runtime_key(&service_name, service_version, 1);
-        stx.world
-            .soracloud_inrou_replica_runtime
-            .insert(key.clone(), assigned_runtime_state.clone());
-        let mut mismatched_runtime_state = assigned_runtime_state.clone();
-        mismatched_runtime_state.peer_id = "12D3KooWMismatchedRuntimePeer".to_string();
-
-        isi::SetSoracloudInrouReplicaRuntimeState {
-            state: mismatched_runtime_state,
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        assert_eq!(
-            stx.world.soracloud_inrou_replica_runtime.get(&key),
-            Some(&assigned_runtime_state),
-            "runtime telemetry that no longer matches placement should not overwrite valid state"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn clear_inrou_replica_runtime_state_ignores_non_assigned_validator() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission_on_chain(
-            &kura,
-            iroha_data_model::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
-        )?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        Register::account(Account::new(BOB_ID.clone()))
-            .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
-        insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
-        let service_name: iroha_data_model::name::Name = "hayahi_live".parse().expect("valid");
-        let service_version = "2026.04.28.075015";
-        let assigned_runtime_state = sample_inrou_replica_runtime_state_for(
-            service_name.clone(),
-            service_version,
-            1,
-            ALICE_ID.clone(),
-        );
-        let placement = sample_inrou_service_placement_record_for(
-            service_name.clone(),
-            service_version,
-            &assigned_runtime_state,
-        );
-        stx.world.soracloud_inrou_service_placements.insert(
-            (
-                placement.service_name.as_ref().to_owned(),
-                placement.service_version.clone(),
-            ),
-            placement,
-        );
-        let key = inrou_replica_runtime_key(&service_name, service_version, 1);
-        stx.world
-            .soracloud_inrou_replica_runtime
-            .insert(key.clone(), assigned_runtime_state.clone());
-
-        isi::ClearSoracloudInrouReplicaRuntimeState {
-            service_name,
-            service_version: service_version.to_string(),
-            replica_slot: 1,
-        }
-        .execute(&BOB_ID, &mut stx)?;
-
-        assert_eq!(
-            stx.world.soracloud_inrou_replica_runtime.get(&key),
-            Some(&assigned_runtime_state),
-            "a non-assigned validator should not clear another replica's runtime state"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn deploy_soracloud_service_records_bundle_and_audit_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle("portal", "1.0.0", 0);
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        assert!(
-            world
-                .soracloud_service_revisions()
-                .get(&(service_name.as_ref().to_owned(), "1.0.0".to_string()))
-                .is_some()
-        );
-        let deployment = world
-            .soracloud_service_deployments()
-            .get(&service_name)
-            .expect("deployment state");
-        assert_eq!(deployment.current_service_version, "1.0.0");
-        assert_eq!(deployment.revision_count, 1);
-        assert_eq!(deployment.process_generation, 1);
-        assert!(deployment.active_rollout.is_none());
-        assert_eq!(world.soracloud_service_audit_events().iter().count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn deploy_soracloud_service_rejects_missing_shared_http_service_volume()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let mut bundle = sample_bundle("portal", "1.0.0", 0);
-        bundle.container.runtime = SoraContainerRuntimeV1::Inrou;
-        bundle.container.inrou = Some(SoraInrouManifestV1 {
-            schema_version: iroha_data_model::soracloud::SORA_INROU_MANIFEST_VERSION_V1,
-            guest_os: SoraInrouGuestOsV1::DebianSlim,
-            guest_images: std::collections::BTreeMap::from([
-                (
-                    iroha_data_model::soracloud::SoraInrouGuestIsaV1::X8664,
-                    iroha_data_model::soracloud::SoraInrouGuestImageV1 {
-                        kernel_image_path: "/inrou/x86_64/vmlinux".to_string(),
-                        rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_string(),
-                        initrd_image_path: None,
-                        distribution: Default::default(),
-                        published_artifact: None,
-                    },
-                ),
-                (
-                    iroha_data_model::soracloud::SoraInrouGuestIsaV1::Aarch64,
-                    iroha_data_model::soracloud::SoraInrouGuestImageV1 {
-                        kernel_image_path: "/inrou/aarch64/vmlinux".to_string(),
-                        rootfs_image_path: "/inrou/aarch64/rootfs.ext4".to_string(),
-                        initrd_image_path: None,
-                        distribution: Default::default(),
-                        published_artifact: None,
-                    },
-                ),
-            ]),
-            bootstrap_user_data_path: None,
-            ssh_authorized_keys: vec!["ssh-ed25519 test-key soracloud-tests".to_string()],
-        });
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
-        bundle.service.lease_volumes = vec![SoraLeaseVolumeBindingV1 {
-            volume_name: "root_disk".parse().expect("valid name"),
-            kind: SoraLeaseVolumeKindV1::PersistentRootLeaseVolume,
-            storage_class: StorageClass::Warm,
-            mount_path: "/".to_string(),
-            max_total_bytes: NonZeroU64::new(8 * 1024 * 1024 * 1024).expect("nonzero"),
-        }];
-        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("hosted HTTP deployments must declare shared replica-safe storage");
-        Ok(())
-    }
-
-    #[test]
-    fn report_soracloud_service_lease_usage_updates_authoritative_lease_state()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let mut bundle = sample_bundle("portal", "1.0.0", 0);
-        bundle.container.runtime = SoraContainerRuntimeV1::Inrou;
-        bundle.container.inrou = Some(sample_inrou_manifest());
-        bundle.container.capabilities.network = SoraNetworkPolicyV1::Open;
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.economics = SoraHttpServiceEconomicsV1 {
-            schema_version: iroha_data_model::soracloud::SORA_HTTP_SERVICE_ECONOMICS_VERSION_V1,
-            quota_class: "taira-open".to_string(),
-            deployment_deposit: "1".parse().expect("deployment deposit"),
-            prepaid_runtime_balance: "0.000005".parse().expect("runtime balance"),
-            runtime_price_per_sequence: "0.000000001".parse().expect("runtime price"),
-            storage_price_per_gib_sequence: "0.000000001".parse().expect("storage price"),
-            egress_price_per_mib: "0.000005".parse().expect("egress price"),
-            lease_duration_sequences: NonZeroU64::new(100).expect("nonzero"),
-        };
-        bundle.service.lease_volumes = sample_inrou_lease_volumes();
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
-        bundle.service.artifacts[0].handler_name = None;
-        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        isi::ReportSoracloudServiceLeaseUsage {
-            service_name: bundle.service.service_name.clone(),
-            active_service_version: bundle.service.service_version.clone(),
-            accounted_egress_bytes: 1024 * 1024,
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let deployment = stx
-            .world
-            .soracloud_service_deployments
-            .get(&bundle.service.service_name)
-            .expect("deployment");
-        let lease = deployment.service_lease.as_ref().expect("lease");
-        assert_eq!(lease.accounted_egress_bytes, 1024 * 1024);
-        assert_eq!(lease.status, SoraServiceLeaseStatusV1::Exhausted);
-        assert!(
-            lease
-                .last_status_reason
-                .as_deref()
-                .is_some_and(|reason| { reason.contains("prepaid runtime balance exhausted") })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn deploy_soracloud_service_accepts_required_inline_materials() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let mut bundle = sample_bundle("portal", "1.0.0", 0);
-        bundle.container.required_config_names = vec!["runtime/feature_flag".to_string()];
-        bundle.container.required_secret_names = vec!["db/password".to_string()];
-        bundle.service.container.manifest_hash = Hash::new(Encode::encode(&bundle.container));
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::from([(
-                "runtime/feature_flag".to_string(),
-                Json::from(norito::json!(true)),
-            )]),
-            initial_service_secrets: BTreeMap::from([(
-                "db/password".to_string(),
-                sample_service_secret_envelope(),
-            )]),
-            provenance: {
-                let payload =
-                    iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
-                        &bundle,
-                        &BTreeMap::from([(
-                            "runtime/feature_flag".to_string(),
-                            Json::from(norito::json!(true)),
-                        )]),
-                        &BTreeMap::from([(
-                            "db/password".to_string(),
-                            sample_service_secret_envelope(),
-                        )]),
-                    )
-                    .expect("bundle payload");
-                ManifestProvenance {
-                    signer: ALICE_KEYPAIR.public_key().clone(),
-                    signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
-                }
-            },
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let service_name: iroha_data_model::name::Name =
-            "portal".parse().expect("valid service name");
-        let view = state.view();
-        let deployment = view
-            .world()
-            .soracloud_service_deployments()
-            .get(&service_name)
-            .expect("deployment state");
-        assert_eq!(deployment.config_generation, 1);
-        assert_eq!(deployment.secret_generation, 1);
-        assert!(
-            deployment
-                .service_configs
-                .contains_key("runtime/feature_flag")
-        );
-        assert!(deployment.service_secrets.contains_key("db/password"));
-        Ok(())
-    }
-
-    #[test]
-    fn upgrade_soracloud_service_starts_canary_rollout() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let deploy_bundle = sample_bundle("portal", "1.0.0", 0);
-        let upgrade_bundle = sample_bundle("portal", "1.1.0", 25);
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: deploy_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&deploy_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        isi::UpgradeSoracloudService {
-            bundle: upgrade_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&upgrade_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        let deployment = world
-            .soracloud_service_deployments()
-            .get(&service_name)
-            .expect("deployment state");
-        let active_rollout = deployment.active_rollout.as_ref().expect("active rollout");
-        assert_eq!(deployment.current_service_version, "1.1.0");
-        assert_eq!(deployment.revision_count, 2);
-        assert_eq!(active_rollout.canary_percent, 25);
-        assert_eq!(active_rollout.stage, SoraRolloutStageV1::Canary);
-        assert_eq!(world.soracloud_service_audit_events().iter().count(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let deploy_bundle = sample_bundle("portal", "1.0.0", 0);
-        let upgrade_bundle = sample_bundle("portal", "1.1.0", 25);
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: deploy_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&deploy_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        isi::UpgradeSoracloudService {
-            bundle: upgrade_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&upgrade_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        let rollout_handle = latest_service_audit_event(&stx, &service_name)
-            .and_then(|event| event.rollout_handle)
-            .expect("rollout handle");
-        let governance_tx_hash = Hash::new(b"gov-hash");
-        isi::AdvanceSoracloudRollout {
-            service_name: service_name.clone(),
-            rollout_handle: rollout_handle.clone(),
-            healthy: false,
-            promote_to_percent: None,
-            governance_tx_hash,
-            provenance: rollout_provenance(
-                &service_name,
-                &rollout_handle,
-                false,
-                None,
-                governance_tx_hash,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        isi::AdvanceSoracloudRollout {
-            service_name: service_name.clone(),
-            rollout_handle: rollout_handle.clone(),
-            healthy: false,
-            promote_to_percent: None,
-            governance_tx_hash,
-            provenance: rollout_provenance(
-                &service_name,
-                &rollout_handle,
-                false,
-                None,
-                governance_tx_hash,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let deployment = world
-            .soracloud_service_deployments()
-            .get(&service_name)
-            .expect("deployment state");
-        let last_rollout = deployment.last_rollout.as_ref().expect("last rollout");
-        assert_eq!(deployment.current_service_version, "1.0.0");
-        assert!(deployment.active_rollout.is_none());
-        assert_eq!(last_rollout.stage, SoraRolloutStageV1::RolledBack);
-        assert_eq!(last_rollout.traffic_percent, 0);
-        assert_eq!(deployment.process_generation, 3);
-        assert_eq!(world.soracloud_service_audit_events().iter().count(), 4);
-        Ok(())
-    }
-
-    #[test]
-    fn rollback_soracloud_service_reuses_admitted_revision() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let deploy_bundle = sample_bundle("portal", "1.0.0", 0);
-        let upgrade_bundle = sample_bundle("portal", "1.1.0", 100);
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: deploy_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&deploy_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        isi::UpgradeSoracloudService {
-            bundle: upgrade_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&upgrade_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        isi::RollbackSoracloudService {
-            service_name: service_name.clone(),
-            target_version: Some("1.0.0".to_string()),
-            provenance: rollback_provenance(&service_name, Some("1.0.0")),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let deployment = world
-            .soracloud_service_deployments()
-            .get(&service_name)
-            .expect("deployment state");
-        assert_eq!(deployment.current_service_version, "1.0.0");
-        assert_eq!(deployment.revision_count, 2);
-        assert_eq!(deployment.process_generation, 3);
-        assert_eq!(world.soracloud_service_audit_events().iter().count(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn mutate_soracloud_state_records_authoritative_service_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::Plaintext,
-            SoraStateMutabilityV1::ReadWrite,
-            512,
-            2_048,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        let binding_name: iroha_data_model::name::Name = "vault".parse().expect("valid");
-        let governance_tx_hash = Hash::new(b"gov-state");
-        let value_payload = vec![0xAB; 256];
-        let value_payload_commitment = Hash::new(&value_payload);
-        iroha_data_model::isi::InstructionBox::from(isi::MutateSoracloudState {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            state_key: "/state/private/patient-1".to_string(),
-            operation: SoraStateMutationOperationV1::Upsert,
-            value_size_bytes: Some(256),
-            value_payload: Some(value_payload),
-            encryption: SoraStateEncryptionV1::Plaintext,
-            governance_tx_hash,
-            fhe_input_admission_proof: None,
-            provenance: state_mutation_provenance(
-                &service_name,
-                &binding_name,
-                "/state/private/patient-1",
-                SoraStateMutationOperationV1::Upsert,
-                Some(256),
-                Some(value_payload_commitment),
-                SoraStateEncryptionV1::Plaintext,
-                governance_tx_hash,
-                None,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let entry = world
-            .soracloud_service_state_entries()
-            .get(&(
-                service_name.as_ref().to_owned(),
-                binding_name.as_ref().to_owned(),
-                "/state/private/patient-1".to_string(),
-            ))
-            .expect("service state entry");
-        assert_eq!(entry.encryption, SoraStateEncryptionV1::Plaintext);
-        assert_eq!(entry.payload_bytes.get(), 256);
-        assert_eq!(
-            entry.source_action,
-            SoraServiceLifecycleActionV1::StateMutation
-        );
-        let recorded_audit = world
-            .soracloud_service_audit_events()
-            .get(&2)
-            .expect("audit event");
-        assert_eq!(
-            recorded_audit.action,
-            SoraServiceLifecycleActionV1::StateMutation
-        );
-        assert_eq!(recorded_audit.binding_name.as_ref(), Some(&binding_name));
-        assert_eq!(
-            recorded_audit.state_key.as_deref(),
-            Some("/state/private/patient-1")
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0102, "mutate_soracloud_state_records_authoritative_service_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "38bced5155c522585a7a0d0db49236629250a7f33509854743211d94e5ef3baa", "2ca54261f9a48715c87cf164617f6fcbd6129082da94cb33ae57dbafc528a1cc" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_bundle_with_state_binding ( "portal" , "1.0.0" , 0 , "vault" , "/state/private" , SoraStateEncryptionV1 :: Plaintext , SoraStateMutabilityV1 :: ReadWrite , 512 , 2_048 , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : iroha_data_model :: name :: Name = "vault" . parse ( ) . expect ( "valid" ) ; let governance_tx_hash = Hash :: new ( b"gov-state" ) ; let value_payload = vec ! [ 0xAB ; 256 ] ; let value_payload_commitment = Hash :: new ( & value_payload ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: MutateSoracloudState { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , state_key : "/state/private/patient-1" . to_string ( ) , operation : SoraStateMutationOperationV1 :: Upsert , value_size_bytes : Some ( 256 ) , value_payload : Some ( value_payload ) , encryption : SoraStateEncryptionV1 :: Plaintext , governance_tx_hash , fhe_input_admission_proof : None , provenance : state_mutation_provenance ( & service_name , & binding_name , "/state/private/patient-1" , SoraStateMutationOperationV1 :: Upsert , Some ( 256 ) , Some ( value_payload_commitment ) , SoraStateEncryptionV1 :: Plaintext , governance_tx_hash , None , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let entry = world . soracloud_service_state_entries ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , binding_name . as_ref ( ) . to_owned ( ) , "/state/private/patient-1" . to_string ( ) , ) ) . expect ( "service state entry" ) ; assert_eq ! ( entry . encryption , SoraStateEncryptionV1 :: Plaintext ) ; assert_eq ! ( entry . payload_bytes . get ( ) , 256 ) ; assert_eq ! ( entry . source_action , SoraServiceLifecycleActionV1 :: StateMutation ) ; let recorded_audit = world . soracloud_service_audit_events ( ) . get ( & 2 ) . expect ( "audit event" ) ; assert_eq ! ( recorded_audit . action , SoraServiceLifecycleActionV1 :: StateMutation ) ; assert_eq ! ( recorded_audit . binding_name . as_ref ( ) , Some ( & binding_name ) ) ; assert_eq ! ( recorded_audit . state_key . as_deref ( ) , Some ( "/state/private/patient-1" ) ) ; Ok ( ( ) ) });
 
     #[test]
     fn run_soracloud_fhe_job_rejects_missing_policy_bound_public_key_proof()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -40360,24 +34024,9 @@ mod tests {
     #[test]
     fn run_soracloud_fhe_job_rejects_input_public_key_digest_mismatch() -> Result<(), eyre::Report>
     {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -40480,13 +34129,8 @@ mod tests {
     #[test]
     fn load_soracloud_fhe_inputs_rejects_bounded_noise_public_key_digest_mismatch()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
         let params = ram_lfe_bfv_parameters_v1();
         let (_secret_key, public_key, _evaluation_keys, _transcript, _refresh_digest) =
             sample_registered_bounded_noise_bfv_material();
@@ -40545,24 +34189,9 @@ mod tests {
 
     #[test]
     fn run_soracloud_fhe_job_rejects_all_zero_persisted_fhe_input() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -40669,24 +34298,9 @@ mod tests {
     #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
     #[test]
     fn run_soracloud_fhe_job_records_ciphertext_output_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -40866,24 +34480,9 @@ mod tests {
     #[cfg(all(feature = "zk-stark", feature = "zk-preverify"))]
     #[test]
     fn run_soracloud_fhe_job_records_bounded_noise_add_output_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -41059,24 +34658,9 @@ mod tests {
     #[test]
     fn run_soracloud_fhe_job_records_bounded_noise_non_add_output_state() -> Result<(), eyre::Report>
     {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -41535,117 +35119,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn mutate_soracloud_state_rejects_malformed_fhe_payload_without_optional_proof()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: Name = "portal".parse().expect("valid service name");
-        let binding_name: Name = "vault".parse().expect("valid binding name");
-        let state_key = "/state/private/malformed-without-proof";
-        let payload = structurally_truncated_fhe_payload();
-        let payload_size = u64::try_from(payload.len()).expect("payload length");
-        let payload_commitment = Hash::new(&payload);
-        let governance_tx_hash = Hash::new(b"gov-malformed-fhe-without-proof");
-        let audit_count = stx.world.soracloud_service_audit_events.len();
-        let event_count = stx.world.internal_event_buf.len();
-
-        let error = iroha_data_model::isi::InstructionBox::from(isi::MutateSoracloudState {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            state_key: state_key.to_owned(),
-            operation: SoraStateMutationOperationV1::Upsert,
-            value_size_bytes: Some(payload_size),
-            value_payload: Some(payload.clone()),
-            encryption: SoraStateEncryptionV1::FheCiphertext,
-            governance_tx_hash,
-            fhe_input_admission_proof: None,
-            provenance: state_mutation_provenance(
-                &service_name,
-                &binding_name,
-                state_key,
-                SoraStateMutationOperationV1::Upsert,
-                Some(payload_size),
-                Some(payload_commitment),
-                SoraStateEncryptionV1::FheCiphertext,
-                governance_tx_hash,
-                None,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("every FHE upsert must validate its canonical ciphertext envelope");
-
-        assert_invalid_parameter_contains(error, "invalid FHE ciphertext envelope");
-        assert!(
-            stx.world
-                .soracloud_service_state_entries
-                .get(&(
-                    service_name.as_ref().to_owned(),
-                    binding_name.as_ref().to_owned(),
-                    state_key.to_owned(),
-                ))
-                .is_none(),
-            "malformed FHE input must not persist state"
-        );
-        assert_eq!(
-            stx.world.soracloud_service_audit_events.len(),
-            audit_count,
-            "malformed FHE input must not append an audit record"
-        );
-        assert_eq!(
-            stx.world.internal_event_buf.len(),
-            event_count,
-            "malformed FHE input must not stage events"
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0103, "mutate_soracloud_state_rejects_malformed_fhe_payload_without_optional_proof", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "cbe9962380edaa1d94105121a422d4db119a2a92d228d4cf3dcd7ec731ca51b2", "55ced778671cd418fe2cf227012530a7b4bde2036739a1567910f0336bab0e12" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_fhe_service_bundle ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : Name = "portal" . parse ( ) . expect ( "valid service name" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid binding name" ) ; let state_key = "/state/private/malformed-without-proof" ; let payload = structurally_truncated_fhe_payload ( ) ; let payload_size = u64 :: try_from ( payload . len ( ) ) . expect ( "payload length" ) ; let payload_commitment = Hash :: new ( & payload ) ; let governance_tx_hash = Hash :: new ( b"gov-malformed-fhe-without-proof" ) ; let audit_count = stx . world . soracloud_service_audit_events . len ( ) ; let event_count = stx . world . internal_event_buf . len ( ) ; let error = iroha_data_model :: isi :: InstructionBox :: from ( isi :: MutateSoracloudState { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , state_key : state_key . to_owned ( ) , operation : SoraStateMutationOperationV1 :: Upsert , value_size_bytes : Some ( payload_size ) , value_payload : Some ( payload . clone ( ) ) , encryption : SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , fhe_input_admission_proof : None , provenance : state_mutation_provenance ( & service_name , & binding_name , state_key , SoraStateMutationOperationV1 :: Upsert , Some ( payload_size ) , Some ( payload_commitment ) , SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , None , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "every FHE upsert must validate its canonical ciphertext envelope" ) ; assert_invalid_parameter_contains ( error , "invalid FHE ciphertext envelope" ) ; assert ! ( stx . world . soracloud_service_state_entries . get ( & ( service_name . as_ref ( ) . to_owned ( ) , binding_name . as_ref ( ) . to_owned ( ) , state_key . to_owned ( ) , ) ) . is_none ( ) , "malformed FHE input must not persist state" ) ; assert_eq ! ( stx . world . soracloud_service_audit_events . len ( ) , audit_count , "malformed FHE input must not append an audit record" ) ; assert_eq ! ( stx . world . internal_event_buf . len ( ) , event_count , "malformed FHE input must not stage events" ) ; Ok ( ( ) ) });
 
     #[test]
     fn run_soracloud_fhe_job_rejects_client_mutated_fhe_input_without_residual_metadata()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -41746,24 +35227,9 @@ mod tests {
     #[test]
     fn run_soracloud_fhe_job_rejects_persisted_fhe_input_without_bound_mode()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -41883,24 +35349,9 @@ mod tests {
     #[test]
     fn run_soracloud_fhe_job_rejects_bounded_noise_persisted_fhe_input() -> Result<(), eyre::Report>
     {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -42012,174 +35463,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn run_soracloud_fhe_job_rejects_oversized_persisted_fhe_input_envelope()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: Name = "portal".parse().expect("valid");
-        let binding_name: Name = "vault".parse().expect("valid");
-        let input_key = "/state/private/oversized-input";
-        let input_payload = sample_oversized_fhe_payload(b"alice", b"seed-oversized-job-input");
-        let input_residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        record_service_state_entry(
-            &mut stx,
-            SoraServiceStateEntryV1 {
-                schema_version: SORA_SERVICE_STATE_ENTRY_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                binding_name: binding_name.clone(),
-                state_key: input_key.to_string(),
-                encryption: SoraStateEncryptionV1::FheCiphertext,
-                payload_bytes: NonZeroU64::new(
-                    u64::try_from(input_payload.len()).expect("payload len"),
-                )
-                .expect("nonzero"),
-                payload_commitment: Hash::new(&input_payload),
-                payload: input_payload.clone(),
-                fhe_public_key_digest: Some(sample_bfv_public_key_digest()),
-                fhe_residual_multiple_bound: Some(input_residual_bound),
-                fhe_bound_mode: Some(BfvCiphertextBoundModeV1::ExactResidualMultiple),
-                last_update_sequence: 1,
-                governance_tx_hash: Hash::new(b"oversized-input-state"),
-                source_action: SoraServiceLifecycleActionV1::StateMutation,
-            },
-        )?;
-
-        let mut job = sample_fhe_job(vec![sample_fhe_input_ref(input_key, &input_payload)]);
-        job.operation = FheJobOperationV1::Bootstrap;
-        job.bootstrap_count = 1;
-        let policy = sample_fhe_policy();
-        let param_set = sample_fhe_param_set();
-        let evaluation_keys = sample_bfv_evaluation_key_bundle();
-        let evaluation_key_refresh_transcript = sample_bfv_refresh_transcript();
-        let governance_tx_hash = Hash::new(b"gov-fhe-oversized-input");
-        let policy_reference = install_governed_fhe_material(
-            &mut stx,
-            sample_governed_fhe_material(
-                &service_name,
-                NonZeroU32::new(1).expect("nonzero"),
-                policy,
-                param_set,
-                evaluation_keys,
-                evaluation_key_refresh_transcript,
-                None,
-            ),
-            governance_tx_hash,
-        )?;
-        let err = iroha_data_model::isi::InstructionBox::from(isi::RunSoracloudFheJob {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            job: job.clone(),
-            policy_reference: policy_reference.clone(),
-            public_key_proof: None,
-            bootstrap_key_zero_refresh_proof: None,
-            full_bootstrap_execution_proofs: Vec::new(),
-            provenance: fhe_job_provenance(
-                &service_name,
-                &binding_name,
-                job,
-                policy_reference.clone(),
-                None,
-                None,
-                Vec::new(),
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("missing bootstrap proof must fail before persisted input decode");
-        assert_invalid_parameter_contains(err, "requires bootstrap-key proof");
-
-        let exact_input_key = "/state/private/exact-input";
-        let exact_input_payload = sample_fhe_payload(b"bob", b"seed-exact-oversized-job-input");
-        record_service_state_entry(
-            &mut stx,
-            SoraServiceStateEntryV1 {
-                schema_version: SORA_SERVICE_STATE_ENTRY_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                binding_name: binding_name.clone(),
-                state_key: exact_input_key.to_string(),
-                encryption: SoraStateEncryptionV1::FheCiphertext,
-                payload_bytes: NonZeroU64::new(
-                    u64::try_from(exact_input_payload.len()).expect("payload len"),
-                )
-                .expect("nonzero"),
-                payload_commitment: Hash::new(&exact_input_payload),
-                payload: exact_input_payload.clone(),
-                fhe_public_key_digest: Some(sample_bfv_public_key_digest()),
-                fhe_residual_multiple_bound: Some(input_residual_bound),
-                fhe_bound_mode: Some(BfvCiphertextBoundModeV1::ExactResidualMultiple),
-                last_update_sequence: 2,
-                governance_tx_hash: Hash::new(b"exact-oversized-input-state"),
-                source_action: SoraServiceLifecycleActionV1::StateMutation,
-            },
-        )?;
-
-        let add_job = sample_fhe_job(vec![
-            sample_fhe_input_ref(input_key, &input_payload),
-            sample_fhe_input_ref(exact_input_key, &exact_input_payload),
-        ]);
-        let err = iroha_data_model::isi::InstructionBox::from(isi::RunSoracloudFheJob {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            job: add_job.clone(),
-            policy_reference: policy_reference.clone(),
-            public_key_proof: None,
-            bootstrap_key_zero_refresh_proof: None,
-            full_bootstrap_execution_proofs: Vec::new(),
-            provenance: fhe_job_provenance(
-                &service_name,
-                &binding_name,
-                add_job,
-                policy_reference,
-                None,
-                None,
-                Vec::new(),
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("oversized persisted FHE input envelopes must fail before execution");
-        assert_invalid_parameter_contains(err, "slot count");
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0104, "run_soracloud_fhe_job_rejects_oversized_persisted_fhe_input_envelope", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "fe71edfa3f670643dc441efdc9fdb3c3121f15c1dac2290048accbd0fa436a82", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_fhe_service_bundle ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid" ) ; let input_key = "/state/private/oversized-input" ; let input_payload = sample_oversized_fhe_payload ( b"alice" , b"seed-oversized-job-input" ) ; let input_residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; record_service_state_entry ( & mut stx , SoraServiceStateEntryV1 { schema_version : SORA_SERVICE_STATE_ENTRY_VERSION_V1 , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , binding_name : binding_name . clone ( ) , state_key : input_key . to_string ( ) , encryption : SoraStateEncryptionV1 :: FheCiphertext , payload_bytes : NonZeroU64 :: new ( u64 :: try_from ( input_payload . len ( ) ) . expect ( "payload len" ) , ) . expect ( "nonzero" ) , payload_commitment : Hash :: new ( & input_payload ) , payload : input_payload . clone ( ) , fhe_public_key_digest : Some ( sample_bfv_public_key_digest ( ) ) , fhe_residual_multiple_bound : Some ( input_residual_bound ) , fhe_bound_mode : Some ( BfvCiphertextBoundModeV1 :: ExactResidualMultiple ) , last_update_sequence : 1 , governance_tx_hash : Hash :: new ( b"oversized-input-state" ) , source_action : SoraServiceLifecycleActionV1 :: StateMutation , } , ) ? ; let mut job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( input_key , & input_payload ) ] ) ; job . operation = FheJobOperationV1 :: Bootstrap ; job . bootstrap_count = 1 ; let policy = sample_fhe_policy ( ) ; let param_set = sample_fhe_param_set ( ) ; let evaluation_keys = sample_bfv_evaluation_key_bundle ( ) ; let evaluation_key_refresh_transcript = sample_bfv_refresh_transcript ( ) ; let governance_tx_hash = Hash :: new ( b"gov-fhe-oversized-input" ) ; let policy_reference = install_governed_fhe_material ( & mut stx , sample_governed_fhe_material ( & service_name , NonZeroU32 :: new ( 1 ) . expect ( "nonzero" ) , policy , param_set , evaluation_keys , evaluation_key_refresh_transcript , None , ) , governance_tx_hash , ) ? ; let err = iroha_data_model :: isi :: InstructionBox :: from ( isi :: RunSoracloudFheJob { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , job : job . clone ( ) , policy_reference : policy_reference . clone ( ) , public_key_proof : None , bootstrap_key_zero_refresh_proof : None , full_bootstrap_execution_proofs : Vec :: new ( ) , provenance : fhe_job_provenance ( & service_name , & binding_name , job , policy_reference . clone ( ) , None , None , Vec :: new ( ) , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "missing bootstrap proof must fail before persisted input decode" ) ; assert_invalid_parameter_contains ( err , "requires bootstrap-key proof" ) ; let exact_input_key = "/state/private/exact-input" ; let exact_input_payload = sample_fhe_payload ( b"bob" , b"seed-exact-oversized-job-input" ) ; record_service_state_entry ( & mut stx , SoraServiceStateEntryV1 { schema_version : SORA_SERVICE_STATE_ENTRY_VERSION_V1 , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , binding_name : binding_name . clone ( ) , state_key : exact_input_key . to_string ( ) , encryption : SoraStateEncryptionV1 :: FheCiphertext , payload_bytes : NonZeroU64 :: new ( u64 :: try_from ( exact_input_payload . len ( ) ) . expect ( "payload len" ) , ) . expect ( "nonzero" ) , payload_commitment : Hash :: new ( & exact_input_payload ) , payload : exact_input_payload . clone ( ) , fhe_public_key_digest : Some ( sample_bfv_public_key_digest ( ) ) , fhe_residual_multiple_bound : Some ( input_residual_bound ) , fhe_bound_mode : Some ( BfvCiphertextBoundModeV1 :: ExactResidualMultiple ) , last_update_sequence : 2 , governance_tx_hash : Hash :: new ( b"exact-oversized-input-state" ) , source_action : SoraServiceLifecycleActionV1 :: StateMutation , } , ) ? ; let add_job = sample_fhe_job ( vec ! [ sample_fhe_input_ref ( input_key , & input_payload ) , sample_fhe_input_ref ( exact_input_key , & exact_input_payload ) , ] ) ; let err = iroha_data_model :: isi :: InstructionBox :: from ( isi :: RunSoracloudFheJob { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , job : add_job . clone ( ) , policy_reference : policy_reference . clone ( ) , public_key_proof : None , bootstrap_key_zero_refresh_proof : None , full_bootstrap_execution_proofs : Vec :: new ( ) , provenance : fhe_job_provenance ( & service_name , & binding_name , add_job , policy_reference , None , None , Vec :: new ( ) , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "oversized persisted FHE input envelopes must fail before execution" ) ; assert_invalid_parameter_contains ( err , "slot count" ) ; Ok ( ( ) ) });
 
     #[test]
     fn mutate_soracloud_state_rejects_bounded_noise_fhe_input_admission_proof_without_registered_verifier()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         let service_name: Name = "portal".parse().expect("valid");
         let binding_name: Name = "vault".parse().expect("valid");
@@ -42245,24 +35535,9 @@ mod tests {
     #[test]
     fn mutate_soracloud_state_rejects_fhe_input_admission_proof_without_registered_verifier()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
 
         isi::DeploySoracloudService {
             bundle: bundle.clone(),
@@ -42329,115 +35604,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn mutate_soracloud_state_rejects_oversized_fhe_input_admission_envelope()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: Name = "portal".parse().expect("valid");
-        let binding_name: Name = "vault".parse().expect("valid");
-        let state_key = "/state/private/input-oversized";
-        let payload = sample_oversized_fhe_payload(b"alice", b"seed-proof-oversized-envelope");
-        let governance_tx_hash = Hash::new(b"gov-fhe-input-proof-oversized-envelope");
-        let residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        let admission_proof = sample_fhe_input_admission_proof(
-            &service_name,
-            &binding_name,
-            state_key,
-            &payload,
-            governance_tx_hash,
-            residual_bound,
-        );
-
-        let err = iroha_data_model::isi::InstructionBox::from(isi::MutateSoracloudState {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            state_key: state_key.to_string(),
-            operation: SoraStateMutationOperationV1::Upsert,
-            value_size_bytes: Some(u64::try_from(payload.len()).expect("payload len")),
-            value_payload: Some(payload.clone()),
-            encryption: SoraStateEncryptionV1::FheCiphertext,
-            governance_tx_hash,
-            fhe_input_admission_proof: Some(admission_proof.clone()),
-            provenance: state_mutation_provenance(
-                &service_name,
-                &binding_name,
-                state_key,
-                SoraStateMutationOperationV1::Upsert,
-                Some(u64::try_from(payload.len()).expect("payload len")),
-                Some(Hash::new(&payload)),
-                SoraStateEncryptionV1::FheCiphertext,
-                governance_tx_hash,
-                Some(admission_proof),
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("oversized FHE input envelopes must fail before verifier lookup");
-
-        assert_invalid_parameter_contains(err, "slot count");
-        assert!(
-            stx.world
-                .soracloud_service_state_entries
-                .get(&(
-                    service_name.as_ref().to_owned(),
-                    binding_name.as_ref().to_owned(),
-                    state_key.to_string(),
-                ))
-                .is_none(),
-            "oversized FHE input admission must not persist state"
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0105, "mutate_soracloud_state_rejects_oversized_fhe_input_admission_envelope", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "295f361c3b9aa2a489849f687bf51f7b5a4f05278957eec56efd13e852d18478", "87743840472a6dc89f38071a6cfafe800e4216c27615a11161e6116f3f15600c" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_fhe_service_bundle ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid" ) ; let state_key = "/state/private/input-oversized" ; let payload = sample_oversized_fhe_payload ( b"alice" , b"seed-proof-oversized-envelope" ) ; let governance_tx_hash = Hash :: new ( b"gov-fhe-input-proof-oversized-envelope" ) ; let residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; let admission_proof = sample_fhe_input_admission_proof ( & service_name , & binding_name , state_key , & payload , governance_tx_hash , residual_bound , ) ; let err = iroha_data_model :: isi :: InstructionBox :: from ( isi :: MutateSoracloudState { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , state_key : state_key . to_string ( ) , operation : SoraStateMutationOperationV1 :: Upsert , value_size_bytes : Some ( u64 :: try_from ( payload . len ( ) ) . expect ( "payload len" ) ) , value_payload : Some ( payload . clone ( ) ) , encryption : SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , fhe_input_admission_proof : Some ( admission_proof . clone ( ) ) , provenance : state_mutation_provenance ( & service_name , & binding_name , state_key , SoraStateMutationOperationV1 :: Upsert , Some ( u64 :: try_from ( payload . len ( ) ) . expect ( "payload len" ) ) , Some ( Hash :: new ( & payload ) ) , SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , Some ( admission_proof ) , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "oversized FHE input envelopes must fail before verifier lookup" ) ; assert_invalid_parameter_contains ( err , "slot count" ) ; assert ! ( stx . world . soracloud_service_state_entries . get ( & ( service_name . as_ref ( ) . to_owned ( ) , binding_name . as_ref ( ) . to_owned ( ) , state_key . to_string ( ) , ) ) . is_none ( ) , "oversized FHE input admission must not persist state" ) ; Ok ( ( ) ) });
 
     #[cfg(feature = "zk-stark")]
     #[test]
     fn mutate_soracloud_state_accepts_registered_fhe_input_admission_proof()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
         stx.zk.stark.enabled = true;
 
         let vk_box = sample_fhe_input_admission_vk_box();
@@ -42545,24 +35720,9 @@ mod tests {
     #[test]
     fn mutate_soracloud_state_accepts_registered_bounded_noise_fhe_input_admission_proof()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
         stx.zk.stark.enabled = true;
 
         let vk_box = sample_fhe_input_admission_vk_box();
@@ -42677,134 +35837,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "zk-stark")]
-    #[test]
-    fn mutate_soracloud_state_rejects_registered_fhe_input_admission_wrong_circuit()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-        stx.zk.stark.enabled = true;
-
-        let vk_box = sample_fhe_input_admission_vk_box();
-        let (vk_id, _vk_commitment) =
-            install_fhe_input_admission_verifier_record(&mut stx, vk_box.clone());
-        assert_eq!(
-            vk_id,
-            iroha_data_model::proof::VerifyingKeyId::new(
-                FHE_INPUT_ADMISSION_BACKEND,
-                FHE_INPUT_ADMISSION_CIRCUIT_ID,
-            )
-        );
-        stx.world
-            .verifying_keys
-            .get_mut(&vk_id)
-            .expect("registered input-admission verifier")
-            .circuit_id = "soracloud_fhe_input_admission_shadow_v1".to_string();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: Name = "portal".parse().expect("valid");
-        let binding_name: Name = "vault".parse().expect("valid");
-        let state_key = "/state/private/input-wrong-circuit";
-        let payload = sample_fhe_payload(b"alice", b"seed-proof-wrong-circuit");
-        let governance_tx_hash = Hash::new(b"gov-fhe-input-proof-wrong-circuit");
-        let residual_bound =
-            bfv_encrypted_zero_refresh_residual_multiple_bound(&ram_lfe_bfv_parameters_v1())
-                .expect("fresh input residual bound");
-        let admission_proof = sample_verified_fhe_input_admission_proof(
-            &service_name,
-            &binding_name,
-            state_key,
-            &payload,
-            governance_tx_hash,
-            residual_bound,
-            &vk_box,
-        );
-
-        let err = iroha_data_model::isi::InstructionBox::from(isi::MutateSoracloudState {
-            service_name: service_name.clone(),
-            binding_name: binding_name.clone(),
-            state_key: state_key.to_string(),
-            operation: SoraStateMutationOperationV1::Upsert,
-            value_size_bytes: Some(u64::try_from(payload.len()).expect("payload len")),
-            value_payload: Some(payload.clone()),
-            encryption: SoraStateEncryptionV1::FheCiphertext,
-            governance_tx_hash,
-            fhe_input_admission_proof: Some(admission_proof.clone()),
-            provenance: state_mutation_provenance(
-                &service_name,
-                &binding_name,
-                state_key,
-                SoraStateMutationOperationV1::Upsert,
-                Some(u64::try_from(payload.len()).expect("payload len")),
-                Some(Hash::new(&payload)),
-                SoraStateEncryptionV1::FheCiphertext,
-                governance_tx_hash,
-                Some(admission_proof),
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("wrong input-admission circuit must fail closed");
-
-        assert_invariant_contains(err, "canonical v1 circuit");
-        assert!(
-            stx.world
-                .soracloud_service_state_entries
-                .get(&(
-                    service_name.as_ref().to_owned(),
-                    binding_name.as_ref().to_owned(),
-                    state_key.to_string(),
-                ))
-                .is_none(),
-            "wrong-circuit admission must not persist FHE input state"
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ cfg ( feature = "zk-stark" ) ] # [ test ] soracloud_case_0106, "mutate_soracloud_state_rejects_registered_fhe_input_admission_wrong_circuit", "9cc63c46489fe3f124b074b3ca87fbbaf5450730574a15bc65bdadcd72b7eaa8", "639e64de3fe4bb5714ed446cc8991f45afdcb9265e869896be8e9cd1fb9db2a4", "dbe5ad116540812690c2f8dc9e830b1cdf484a8f34a96b5778c51cf013c676d0" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_fhe_service_bundle ( ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; stx . zk . stark . enabled = true ; let vk_box = sample_fhe_input_admission_vk_box ( ) ; let ( vk_id , _vk_commitment ) = install_fhe_input_admission_verifier_record ( & mut stx , vk_box . clone ( ) ) ; assert_eq ! ( vk_id , iroha_data_model :: proof :: VerifyingKeyId :: new ( FHE_INPUT_ADMISSION_BACKEND , FHE_INPUT_ADMISSION_CIRCUIT_ID , ) ) ; stx . world . verifying_keys . get_mut ( & vk_id ) . expect ( "registered input-admission verifier" ) . circuit_id = "soracloud_fhe_input_admission_shadow_v1" . to_string ( ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : Name = "portal" . parse ( ) . expect ( "valid" ) ; let binding_name : Name = "vault" . parse ( ) . expect ( "valid" ) ; let state_key = "/state/private/input-wrong-circuit" ; let payload = sample_fhe_payload ( b"alice" , b"seed-proof-wrong-circuit" ) ; let governance_tx_hash = Hash :: new ( b"gov-fhe-input-proof-wrong-circuit" ) ; let residual_bound = bfv_encrypted_zero_refresh_residual_multiple_bound ( & ram_lfe_bfv_parameters_v1 ( ) ) . expect ( "fresh input residual bound" ) ; let admission_proof = sample_verified_fhe_input_admission_proof ( & service_name , & binding_name , state_key , & payload , governance_tx_hash , residual_bound , & vk_box , ) ; let err = iroha_data_model :: isi :: InstructionBox :: from ( isi :: MutateSoracloudState { service_name : service_name . clone ( ) , binding_name : binding_name . clone ( ) , state_key : state_key . to_string ( ) , operation : SoraStateMutationOperationV1 :: Upsert , value_size_bytes : Some ( u64 :: try_from ( payload . len ( ) ) . expect ( "payload len" ) ) , value_payload : Some ( payload . clone ( ) ) , encryption : SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , fhe_input_admission_proof : Some ( admission_proof . clone ( ) ) , provenance : state_mutation_provenance ( & service_name , & binding_name , state_key , SoraStateMutationOperationV1 :: Upsert , Some ( u64 :: try_from ( payload . len ( ) ) . expect ( "payload len" ) ) , Some ( Hash :: new ( & payload ) ) , SoraStateEncryptionV1 :: FheCiphertext , governance_tx_hash , Some ( admission_proof ) , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "wrong input-admission circuit must fail closed" ) ; assert_invariant_contains ( err , "canonical v1 circuit" ) ; assert ! ( stx . world . soracloud_service_state_entries . get ( & ( service_name . as_ref ( ) . to_owned ( ) , binding_name . as_ref ( ) . to_owned ( ) , state_key . to_string ( ) , ) ) . is_none ( ) , "wrong-circuit admission must not persist FHE input state" ) ; Ok ( ( ) ) });
 
     #[cfg(feature = "zk-stark")]
     #[test]
     fn mutate_soracloud_state_rejects_registered_fhe_input_admission_wrong_version()
     -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::FheCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            131_072,
-            262_144,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+        let state = state_with_default_soracloud_permission()?;
+        let bundle = sample_fhe_service_bundle();
+        soracloud_transaction!(state, block_header, state_block, stx);
         stx.zk.stark.enabled = true;
 
         let vk_box = sample_fhe_input_admission_vk_box();
@@ -43022,1777 +36063,59 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn record_soracloud_decryption_request_persists_policy_snapshot() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_bundle_with_state_binding(
-            "portal",
-            "1.0.0",
-            0,
-            "vault",
-            "/state/private",
-            SoraStateEncryptionV1::ClientCiphertext,
-            SoraStateMutabilityV1::ReadWrite,
-            4_096,
-            16_384,
-        );
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0107, "record_soracloud_decryption_request_persists_policy_snapshot", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "a9ce484c5841868ee47e18765d03a47af99e39396aa1d9ebeba98b93f75f64d6", "1f159310f5ad31ff5cad9c5caf73faa3bba6b588f2a3c0d902c117b98a583a42" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_bundle_with_state_binding ( "portal" , "1.0.0" , 0 , "vault" , "/state/private" , SoraStateEncryptionV1 :: ClientCiphertext , SoraStateMutabilityV1 :: ReadWrite , 4_096 , 16_384 , ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; let policy = sample_decryption_policy ( ) ; let request = sample_decryption_request ( ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RecordSoracloudDecryptionRequest { service_name : service_name . clone ( ) , policy : policy . clone ( ) , request : request . clone ( ) , provenance : decryption_request_provenance ( & service_name , policy . clone ( ) , request . clone ( ) , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let record = world . soracloud_decryption_request_records ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , request . request_id . clone ( ) ) ) . expect ( "decryption request record" ) ; assert_eq ! ( record . service_version , "1.0.0" ) ; assert_eq ! ( record . policy . policy_name , policy . policy_name ) ; assert_eq ! ( record . policy_snapshot_hash ( ) , Hash :: new ( Encode :: encode ( & policy ) ) ) ; let audit = world . soracloud_service_audit_events ( ) . get ( & 2 ) . expect ( "audit event" ) ; assert_eq ! ( audit . action , SoraServiceLifecycleActionV1 :: DecryptionRequest ) ; assert_eq ! ( audit . policy_name . as_ref ( ) , Some ( & policy . policy_name ) ) ; assert_eq ! ( audit . policy_snapshot_hash , Some ( record . policy_snapshot_hash ( ) ) ) ; Ok ( ( ) ) });
 
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0108, "start_soracloud_training_job_records_authoritative_job_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "8ba2c7ffd8e59b3ef797d41472982776a89ca3c6e056739c9138997f3e3627ae", "dc61703fdf3e6106bea89023080d753ac52a28418c7dcd67c7738c459b1451e5" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: StartSoracloudTrainingJob { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , job_id : "job-1" . to_string ( ) , worker_group_size : 4 , target_steps : 100 , checkpoint_interval_steps : 20 , max_retries : 3 , step_compute_units : 50 , compute_budget_units : 40_000 , storage_budget_bytes : 8_192 , provenance : training_start_provenance ( & service_name , "vision_model" , "job-1" , 4 , 100 , 20 , 3 , 50 , 40_000 , 8_192 , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let record = world . soracloud_training_jobs ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "job-1" . to_string ( ) ) ) . expect ( "training job" ) ; assert_eq ! ( record . model_name , "vision_model" ) ; assert_eq ! ( record . service_version , "1.0.0" ) ; assert_eq ! ( record . status , SoraTrainingJobStatusV1 :: Running ) ; assert_eq ! ( record . created_sequence , 2 ) ; assert_eq ! ( world . soracloud_training_job_audit_events ( ) . get ( & 2 ) . expect ( "training audit" ) . action , SoraTrainingJobActionV1 :: Start ) ; Ok ( ( ) ) });
 
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        let policy = sample_decryption_policy();
-        let request = sample_decryption_request();
-        iroha_data_model::isi::InstructionBox::from(isi::RecordSoracloudDecryptionRequest {
-            service_name: service_name.clone(),
-            policy: policy.clone(),
-            request: request.clone(),
-            provenance: decryption_request_provenance(
-                &service_name,
-                policy.clone(),
-                request.clone(),
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0109, "checkpoint_soracloud_training_job_updates_authoritative_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ecac4109741cd98c7e7eef2bce445db0c7d8f756dbb0a015fd3b10b9975c984f", "9795b1b833a8bbe45bd31fa78d40334104b4bfd20cc1176e173f365d2bad55e7" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: StartSoracloudTrainingJob { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , job_id : "job-1" . to_string ( ) , worker_group_size : 4 , target_steps : 100 , checkpoint_interval_steps : 20 , max_retries : 3 , step_compute_units : 50 , compute_budget_units : 40_000 , storage_budget_bytes : 8_192 , provenance : training_start_provenance ( & service_name , "vision_model" , "job-1" , 4 , 100 , 20 , 3 , 50 , 40_000 , 8_192 , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let metrics_hash = Hash :: new ( b"metrics" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: CheckpointSoracloudTrainingJob { service_name : service_name . clone ( ) , job_id : "job-1" . to_string ( ) , completed_step : 100 , checkpoint_size_bytes : 1_024 , metrics_hash , provenance : training_checkpoint_provenance ( & service_name , "job-1" , 100 , 1_024 , metrics_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let record = world . soracloud_training_jobs ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "job-1" . to_string ( ) ) ) . expect ( "training job" ) ; assert_eq ! ( record . status , SoraTrainingJobStatusV1 :: Completed ) ; assert_eq ! ( record . completed_steps , 100 ) ; assert_eq ! ( record . checkpoint_count , 1 ) ; assert_eq ! ( record . compute_consumed_units , 20_000 ) ; assert_eq ! ( record . storage_consumed_bytes , 1_024 ) ; assert_eq ! ( record . latest_metrics_hash , Some ( metrics_hash ) ) ; Ok ( ( ) ) });
 
-        stx.apply();
-        state_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0110, "retry_soracloud_training_job_records_retry_pending_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "81b31bb6f96a35828b67c936e4df59dd0a0dfe958ff3b545e1fa04e1af464053", "c14ffb4096fa65ac5bb57f449e4b1eade62f71349d15b23a4cc0c3d7b2593599" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: StartSoracloudTrainingJob { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , job_id : "job-1" . to_string ( ) , worker_group_size : 4 , target_steps : 100 , checkpoint_interval_steps : 20 , max_retries : 3 , step_compute_units : 50 , compute_budget_units : 40_000 , storage_budget_bytes : 8_192 , provenance : training_start_provenance ( & service_name , "vision_model" , "job-1" , 4 , 100 , 20 , 3 , 50 , 40_000 , 8_192 , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RetrySoracloudTrainingJob { service_name : service_name . clone ( ) , job_id : "job-1" . to_string ( ) , reason : "worker unavailable" . to_string ( ) , provenance : training_retry_provenance ( & service_name , "job-1" , "worker unavailable" ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let record = world . soracloud_training_jobs ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "job-1" . to_string ( ) ) ) . expect ( "training job" ) ; assert_eq ! ( record . status , SoraTrainingJobStatusV1 :: RetryPending ) ; assert_eq ! ( record . retry_count , 1 ) ; assert_eq ! ( record . last_failure_reason . as_deref ( ) , Some ( "worker unavailable" ) ) ; assert_eq ! ( world . soracloud_training_job_audit_events ( ) . get ( & 3 ) . expect ( "training audit" ) . action , SoraTrainingJobActionV1 :: Retry ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let world = view.world();
-        let record = world
-            .soracloud_decryption_request_records()
-            .get(&(service_name.as_ref().to_owned(), request.request_id.clone()))
-            .expect("decryption request record");
-        assert_eq!(record.service_version, "1.0.0");
-        assert_eq!(record.policy.policy_name, policy.policy_name);
-        assert_eq!(
-            record.policy_snapshot_hash(),
-            Hash::new(Encode::encode(&policy))
-        );
-        let audit = world
-            .soracloud_service_audit_events()
-            .get(&2)
-            .expect("audit event");
-        assert_eq!(
-            audit.action,
-            SoraServiceLifecycleActionV1::DecryptionRequest
-        );
-        assert_eq!(audit.policy_name.as_ref(), Some(&policy.policy_name));
-        assert_eq!(
-            audit.policy_snapshot_hash,
-            Some(record.policy_snapshot_hash())
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0111, "register_soracloud_model_artifact_records_authoritative_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "553d398593ca2292941d557046a1aae7667aab418a23d812e80fa5240db5e986", "60a58d54f104e64c42cea90ff2c69bbcb5ebfc422586a5853e686d7b683e9bfc" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: StartSoracloudTrainingJob { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , job_id : "job-1" . to_string ( ) , worker_group_size : 4 , target_steps : 100 , checkpoint_interval_steps : 20 , max_retries : 3 , step_compute_units : 50 , compute_budget_units : 40_000 , storage_budget_bytes : 8_192 , provenance : training_start_provenance ( & service_name , "vision_model" , "job-1" , 4 , 100 , 20 , 3 , 50 , 40_000 , 8_192 , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let metrics_hash = Hash :: new ( b"metrics" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: CheckpointSoracloudTrainingJob { service_name : service_name . clone ( ) , job_id : "job-1" . to_string ( ) , completed_step : 100 , checkpoint_size_bytes : 1_024 , metrics_hash , provenance : training_checkpoint_provenance ( & service_name , "job-1" , 100 , 1_024 , metrics_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let weight_artifact_hash = Hash :: new ( b"weights" ) ; let training_config_hash = Hash :: new ( b"train-config" ) ; let reproducibility_hash = Hash :: new ( b"repro" ) ; let provenance_attestation_hash = Hash :: new ( b"prov" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RegisterSoracloudModelArtifact { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , training_job_id : "job-1" . to_string ( ) , weight_artifact_hash , dataset_ref : "dataset://train" . to_string ( ) , training_config_hash , reproducibility_hash , provenance_attestation_hash , provenance : model_artifact_provenance ( & service_name , "vision_model" , "job-1" , weight_artifact_hash , "dataset://train" , training_config_hash , reproducibility_hash , provenance_attestation_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let artifact = world . soracloud_model_artifacts ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "job-1" . to_string ( ) ) ) . expect ( "artifact record" ) ; assert_eq ! ( artifact . model_name , "vision_model" ) ; assert_eq ! ( artifact . dataset_ref , "dataset://train" ) ; assert ! ( artifact . consumed_by_version . is_none ( ) ) ; assert_eq ! ( world . soracloud_model_artifact_audit_events ( ) . get ( & 4 ) . expect ( "artifact audit" ) . action , SoraModelArtifactActionV1 :: Register ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn start_soracloud_training_job_records_authoritative_job_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0112, "model_weight_lifecycle_updates_authoritative_registry_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "73136ccc3e231db10e509b8a94c4b9b97b009549801760b221cf031cc30b940e", "1719906770bb752850d24b1879a1692f6b25ee57a4d71a7b0bc0e6f9ecc94e54" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: StartSoracloudTrainingJob { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , job_id : "job-1" . to_string ( ) , worker_group_size : 4 , target_steps : 100 , checkpoint_interval_steps : 20 , max_retries : 3 , step_compute_units : 50 , compute_budget_units : 40_000 , storage_budget_bytes : 8_192 , provenance : training_start_provenance ( & service_name , "vision_model" , "job-1" , 4 , 100 , 20 , 3 , 50 , 40_000 , 8_192 , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let metrics_hash = Hash :: new ( b"metrics" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: CheckpointSoracloudTrainingJob { service_name : service_name . clone ( ) , job_id : "job-1" . to_string ( ) , completed_step : 100 , checkpoint_size_bytes : 1_024 , metrics_hash , provenance : training_checkpoint_provenance ( & service_name , "job-1" , 100 , 1_024 , metrics_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let weight_artifact_hash = Hash :: new ( b"weights" ) ; let training_config_hash = Hash :: new ( b"train-config" ) ; let reproducibility_hash = Hash :: new ( b"repro" ) ; let provenance_attestation_hash = Hash :: new ( b"prov" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RegisterSoracloudModelArtifact { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , training_job_id : "job-1" . to_string ( ) , weight_artifact_hash , dataset_ref : "dataset://train" . to_string ( ) , training_config_hash , reproducibility_hash , provenance_attestation_hash , provenance : model_artifact_provenance ( & service_name , "vision_model" , "job-1" , weight_artifact_hash , "dataset://train" , training_config_hash , reproducibility_hash , provenance_attestation_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RegisterSoracloudModelWeight { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , weight_version : "v2" . to_string ( ) , training_job_id : "job-1" . to_string ( ) , parent_version : None , weight_artifact_hash , dataset_ref : "dataset://train" . to_string ( ) , training_config_hash , reproducibility_hash , provenance_attestation_hash , provenance : model_weight_register_provenance ( & service_name , "vision_model" , "v2" , "job-1" , None , weight_artifact_hash , "dataset://train" , training_config_hash , reproducibility_hash , provenance_attestation_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; let gate_report_hash = Hash :: new ( b"gate" ) ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: PromoteSoracloudModelWeight { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , weight_version : "v2" . to_string ( ) , gate_approved : true , gate_report_hash , provenance : model_weight_promote_provenance ( & service_name , "vision_model" , "v2" , true , gate_report_hash , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RollbackSoracloudModelWeight { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , target_version : "v2" . to_string ( ) , reason : "reaffirm baseline" . to_string ( ) , provenance : model_weight_rollback_provenance ( & service_name , "vision_model" , "v2" , "reaffirm baseline" , ) , } ) . execute ( & ALICE_ID , & mut stx ) . expect_err ( "rollback to current version should fail" ) ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let registry = world . soracloud_model_registries ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "vision_model" . to_string ( ) ) ) . expect ( "model registry" ) ; let version = world . soracloud_model_weight_versions ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "vision_model" . to_string ( ) , "v2" . to_string ( ) , ) ) . expect ( "model version" ) ; let artifact = world . soracloud_model_artifacts ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "job-1" . to_string ( ) ) ) . expect ( "artifact record" ) ; assert_eq ! ( registry . current_version . as_deref ( ) , Some ( "v2" ) ) ; assert_eq ! ( version . training_job_id , "job-1" ) ; assert_eq ! ( version . promoted_sequence , Some ( 6 ) ) ; assert_eq ! ( version . gate_report_hash , Some ( gate_report_hash ) ) ; assert_eq ! ( artifact . consumed_by_version . as_deref ( ) , Some ( "v2" ) ) ; assert_eq ! ( world . soracloud_model_weight_audit_events ( ) . get ( & 5 ) . expect ( "weight register audit" ) . action , SoraModelWeightActionV1 :: Register ) ; assert_eq ! ( world . soracloud_model_weight_audit_events ( ) . get ( & 6 ) . expect ( "weight promote audit" ) . action , SoraModelWeightActionV1 :: Promote ) ; Ok ( ( ) ) });
 
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0113, "rollback_soracloud_model_weight_updates_authoritative_registry_state", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "4f9be610aaff78bea6b94025186fdb63bc8a5d434809465b2d964a7d7de0930c", "cc64c3fdb9c9e76eb03abaf549565a5494010c01032eb05d45a93b75c317ba76" => { let state = state_with_default_soracloud_permission ( ) ? ; let bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; isi :: DeploySoracloudService { bundle : bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name : iroha_data_model :: name :: Name = "portal" . parse ( ) . expect ( "valid" ) ; record_model_registry ( & mut stx , SoraModelRegistryV1 { schema_version : SORA_MODEL_REGISTRY_VERSION_V1 , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , model_name : "vision_model" . to_string ( ) , current_version : Some ( "v2" . to_string ( ) ) , updated_sequence : 4 , } , ) ? ; record_model_weight_version ( & mut stx , SoraModelWeightVersionRecordV1 { schema_version : SORA_MODEL_WEIGHT_VERSION_RECORD_VERSION_V1 , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , model_name : "vision_model" . to_string ( ) , weight_version : "v1" . to_string ( ) , parent_version : None , training_job_id : "job-1" . to_string ( ) , source_provenance : Some ( SoraModelProvenanceRefV1 { kind : SoraModelProvenanceKindV1 :: TrainingJob , id : "job-1" . to_string ( ) , } ) , weight_artifact_hash : Hash :: new ( b"weights-v1" ) , dataset_ref : "dataset://train" . to_string ( ) , training_config_hash : Hash :: new ( b"train-config-v1" ) , reproducibility_hash : Hash :: new ( b"repro-v1" ) , provenance_attestation_hash : Hash :: new ( b"prov-v1" ) , registered_sequence : 2 , promoted_sequence : Some ( 2 ) , gate_report_hash : Some ( Hash :: new ( b"gate-v1" ) ) , promoted_by : Some ( ALICE_KEYPAIR . public_key ( ) . clone ( ) ) , } , ) ? ; record_model_weight_version ( & mut stx , SoraModelWeightVersionRecordV1 { schema_version : SORA_MODEL_WEIGHT_VERSION_RECORD_VERSION_V1 , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , model_name : "vision_model" . to_string ( ) , weight_version : "v2" . to_string ( ) , parent_version : Some ( "v1" . to_string ( ) ) , training_job_id : "job-2" . to_string ( ) , source_provenance : Some ( SoraModelProvenanceRefV1 { kind : SoraModelProvenanceKindV1 :: TrainingJob , id : "job-2" . to_string ( ) , } ) , weight_artifact_hash : Hash :: new ( b"weights-v2" ) , dataset_ref : "dataset://train" . to_string ( ) , training_config_hash : Hash :: new ( b"train-config-v2" ) , reproducibility_hash : Hash :: new ( b"repro-v2" ) , provenance_attestation_hash : Hash :: new ( b"prov-v2" ) , registered_sequence : 3 , promoted_sequence : Some ( 4 ) , gate_report_hash : Some ( Hash :: new ( b"gate-v2" ) ) , promoted_by : Some ( ALICE_KEYPAIR . public_key ( ) . clone ( ) ) , } , ) ? ; record_model_weight_audit_event ( & mut stx , SoraModelWeightAuditEventV1 { schema_version : SORA_MODEL_WEIGHT_AUDIT_EVENT_VERSION_V1 , sequence : 4 , action : SoraModelWeightActionV1 :: Promote , service_name : service_name . clone ( ) , service_version : "1.0.0" . to_string ( ) , model_name : "vision_model" . to_string ( ) , target_version : "v2" . to_string ( ) , current_version : Some ( "v2" . to_string ( ) ) , parent_version : Some ( "v1" . to_string ( ) ) , gate_approved : Some ( true ) , rollback_reason : None , signer : ALICE_KEYPAIR . public_key ( ) . clone ( ) , } , ) ? ; iroha_data_model :: isi :: InstructionBox :: from ( isi :: RollbackSoracloudModelWeight { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , target_version : "v1" . to_string ( ) , reason : "revert" . to_string ( ) , provenance : model_weight_rollback_provenance ( & service_name , "vision_model" , "v1" , "revert" , ) , } ) . execute ( & ALICE_ID , & mut stx ) ? ; stx . apply ( ) ; state_block . commit ( ) ? ; let view = state . view ( ) ; let world = view . world ( ) ; let registry = world . soracloud_model_registries ( ) . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "vision_model" . to_string ( ) ) ) . expect ( "model registry" ) ; assert_eq ! ( registry . current_version . as_deref ( ) , Some ( "v1" ) ) ; assert_eq ! ( registry . updated_sequence , 5 ) ; assert_eq ! ( world . soracloud_model_weight_audit_events ( ) . get ( & 5 ) . expect ( "rollback audit" ) . action , SoraModelWeightActionV1 :: Rollback ) ; Ok ( ( ) ) });
 
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        iroha_data_model::isi::InstructionBox::from(isi::StartSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            job_id: "job-1".to_string(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 50,
-            compute_budget_units: 40_000,
-            storage_budget_bytes: 8_192,
-            provenance: training_start_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                4,
-                100,
-                20,
-                3,
-                50,
-                40_000,
-                8_192,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0114, "soracloud_uploaded_model_register_uses_approved_sorafs_pin_without_storing_chunks", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "4eaef08b33a5d2b1787a7830d650b648b17e703c4e70fca5cfde1cc045c1d3ed", "8662620b4777b5f6abf3b200829c6f6daf62692a3628261cc82331d6134394d2" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; isi :: DeploySoracloudService { bundle : service_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & service_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xA5 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let bundle_key = ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & bundle_key ) . is_some ( ) ) ; Ok ( ( ) ) });
 
-        stx.apply();
-        state_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0115, "soracloud_uploaded_model_register_rejects_missing_pending_or_retired_sorafs_pin", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "e4725f255a7d075382660cc1bd7daab35b829101e4109370d3921d360138e470", "1253591aa60826deca5e82861eba8ba3c24c61642a30f51bfb9a528edea8df17" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; isi :: DeploySoracloudService { bundle : service_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & service_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let missing_digest = ManifestDigest :: new ( [ 0xB5 ; 32 ] ) ; let missing_bundle = sample_uploaded_model_bundle ( "portal" , missing_digest ) ; let missing_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : missing_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & missing_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( missing_result . is_err ( ) ) ; let pending_digest = ManifestDigest :: new ( [ 0xC4 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , pending_digest , PinStatus :: Pending ) ; let pending_bundle = sample_uploaded_model_bundle ( "portal" , pending_digest ) ; let pending_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : pending_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & pending_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( pending_result . is_err ( ) ) ; let retired_digest = ManifestDigest :: new ( [ 0xC5 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , retired_digest , PinStatus :: Retired ( 9 ) ) ; let retired_bundle = sample_uploaded_model_bundle ( "portal" , retired_digest ) ; let retired_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : retired_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & retired_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( retired_result . is_err ( ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let world = view.world();
-        let record = world
-            .soracloud_training_jobs()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .expect("training job");
-        assert_eq!(record.model_name, "vision_model");
-        assert_eq!(record.service_version, "1.0.0");
-        assert_eq!(record.status, SoraTrainingJobStatusV1::Running);
-        assert_eq!(record.created_sequence, 2);
-        assert_eq!(
-            world
-                .soracloud_training_job_audit_events()
-                .get(&2)
-                .expect("training audit")
-                .action,
-            SoraTrainingJobActionV1::Start
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0116, "private_uploaded_model_execution_receipt_persists_only_for_deterministic_runtime", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "f27382f0a71fffbc6efcb7b8fa9cfbc961d4b7c0b8f460d77e1b9378ebe91ce6", "726b084003dfc6143c1b079bfe4daffb024e083c7181f4ab89345ec315746efa" => { let kura = Kura :: blank_kura_for_testing ( ) ; let query_handle = LiveQueryStore :: start_test ( ) ; let state = State :: new ( World :: default ( ) , kura , query_handle ) ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let model_digest = ManifestDigest :: new ( [ 0xD1 ; 32 ] ) ; let mut bundle = sample_uploaded_model_bundle ( "portal" , model_digest ) ; bundle . runtime_format = iroha_data_model :: soracloud :: SoraUploadedModelRuntimeFormatV1 :: DeterministicQuantizedCpuV1 ; stx . world . soracloud_uploaded_model_bundles . insert ( ( bundle . service_name . as_ref ( ) . to_owned ( ) , bundle . model_id . clone ( ) , bundle . weight_version . clone ( ) , ) , bundle . clone ( ) , ) ; let artifact = | role : & str , byte : u8 | SoraPrivateModelArtifactRefV1 { schema_version : iroha_data_model :: soracloud :: SORA_PRIVATE_MODEL_ARTIFACT_REF_VERSION_V1 , sorafs_manifest_digest : ManifestDigest :: new ( [ byte ; 32 ] ) , artifact_hash : Hash :: new ( [ byte ; 32 ] ) , ciphertext_bytes : 64 , artifact_role : role . to_string ( ) , } ; let receipt = SoraPrivateUploadedModelExecutionReceiptV1 { schema_version : iroha_data_model :: soracloud :: SORA_PRIVATE_UPLOADED_MODEL_EXECUTION_RECEIPT_VERSION_V1 , receipt_id : Hash :: new ( b"private-receipt-ok" ) , service_name : bundle . service_name . clone ( ) , model_id : bundle . model_id . clone ( ) , weight_version : bundle . weight_version . clone ( ) , runtime_version : crate :: soracloud_runtime :: SORACLOUD_PRIVATE_MODEL_RUNTIME_VERSION_V1 . to_string ( ) , model_manifest_digest : bundle . sorafs_manifest_digest , model_bundle_root : bundle . bundle_root , policy_id : bundle . decryption_policy_ref . clone ( ) , input_artifact : artifact ( "input" , 0xD2 ) , output_artifact : artifact ( "output" , 0xD3 ) , input_commitment : Hash :: new ( b"input-commitment" ) , output_commitment : Hash :: new ( b"output-commitment" ) , request_commitment : Hash :: new ( b"request-commitment" ) , result_commitment : Hash :: new ( b"result-commitment" ) , emitted_sequence : 1 , } ; write_soracloud_private_uploaded_model_execution_receipt ( & mut stx , receipt . clone ( ) ) ? ; assert ! ( stx . world . soracloud_private_uploaded_model_execution_receipts . get ( & receipt . receipt_id ) . is_some ( ) ) ; let mut nondeterministic_bundle = bundle . clone ( ) ; nondeterministic_bundle . model_id = "vision_model_hf" . to_string ( ) ; nondeterministic_bundle . runtime_format = iroha_data_model :: soracloud :: SoraUploadedModelRuntimeFormatV1 :: HuggingFaceSafetensors ; stx . world . soracloud_uploaded_model_bundles . insert ( ( nondeterministic_bundle . service_name . as_ref ( ) . to_owned ( ) , nondeterministic_bundle . model_id . clone ( ) , nondeterministic_bundle . weight_version . clone ( ) , ) , nondeterministic_bundle . clone ( ) , ) ; let mut rejected = receipt ; rejected . receipt_id = Hash :: new ( b"private-receipt-rejected" ) ; rejected . model_id = nondeterministic_bundle . model_id ; let err = write_soracloud_private_uploaded_model_execution_receipt ( & mut stx , rejected ) . expect_err ( "non-deterministic private runtime bundle must be rejected" ) ; assert ! ( matches ! ( err , InstructionExecutionError :: InvariantViolation ( _ ) ) ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn checkpoint_soracloud_training_job_updates_authoritative_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0117, "soracloud_uploaded_model_register_rejects_adversarial_sorafs_pin_metadata", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c08887c98d10edef4703d1ed37842ba1859307ddbf4a6afff00ade4ac85adaca", "ff02ff0c749d38f56b0e2793966dc8436185440d6945fd4ae9cf2a9c5074d696" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest_mismatch = ManifestDigest :: new ( [ 0xCA ; 32 ] ) ; let digest_mismatch_bundle = sample_uploaded_model_bundle ( "portal" , digest_mismatch ) ; insert_uploaded_model_pin_record ( & mut stx , digest_mismatch , ManifestDigest :: new ( [ 0xCB ; 32 ] ) , digest_mismatch_bundle . ciphertext_bytes , PinStatus :: Approved ( 1 ) , ) ; let digest_mismatch_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : digest_mismatch_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & digest_mismatch_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( digest_mismatch_result . is_err ( ) ) ; let length_mismatch = ManifestDigest :: new ( [ 0xCC ; 32 ] ) ; let length_mismatch_bundle = sample_uploaded_model_bundle ( "portal" , length_mismatch ) ; insert_uploaded_model_pin_with_content_length ( & mut stx , length_mismatch , length_mismatch_bundle . ciphertext_bytes . saturating_sub ( 1 ) , PinStatus :: Approved ( 1 ) , ) ; let length_mismatch_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : length_mismatch_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & length_mismatch_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( length_mismatch_result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0118, "soracloud_uploaded_model_register_rejects_malformed_identifiers", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "14464edd327b0adddc9ef60e69fc39fd3982762a0367a70b3cb6c6665bda7324", "dffa73fed40d70841dda79788381d6350db0651ebd06b1b2f3219ed701d4f380" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let invalid_model_digest = ManifestDigest :: new ( [ 0xE0 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , invalid_model_digest , PinStatus :: Approved ( 1 ) ) ; let mut invalid_model_bundle = sample_uploaded_model_bundle ( "portal" , invalid_model_digest ) ; invalid_model_bundle . model_id = "vision model" . to_string ( ) ; let invalid_model_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : invalid_model_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & invalid_model_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_model_result . is_err ( ) ) ; let invalid_version_digest = ManifestDigest :: new ( [ 0xE1 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , invalid_version_digest , PinStatus :: Approved ( 1 ) ) ; let mut invalid_version_bundle = sample_uploaded_model_bundle ( "portal" , invalid_version_digest ) ; invalid_version_bundle . weight_version = "v1\nreplay" . to_string ( ) ; let invalid_version_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : invalid_version_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & invalid_version_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_version_result . is_err ( ) ) ; assert_eq ! ( stx . world . soracloud_uploaded_model_bundles . iter ( ) . filter ( | ( ( service , _model , _version ) , _ ) | service == "portal" ) . count ( ) , 0 ) ; Ok ( ( ) ) });
 
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        iroha_data_model::isi::InstructionBox::from(isi::StartSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            job_id: "job-1".to_string(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 50,
-            compute_budget_units: 40_000,
-            storage_budget_bytes: 8_192,
-            provenance: training_start_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                4,
-                100,
-                20,
-                3,
-                50,
-                40_000,
-                8_192,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        let metrics_hash = Hash::new(b"metrics");
-        iroha_data_model::isi::InstructionBox::from(isi::CheckpointSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            job_id: "job-1".to_string(),
-            completed_step: 100,
-            checkpoint_size_bytes: 1_024,
-            metrics_hash,
-            provenance: training_checkpoint_provenance(
-                &service_name,
-                "job-1",
-                100,
-                1_024,
-                metrics_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0119, "soracloud_uploaded_model_register_rejects_zero_storage_metadata", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "0531c358b54862ff1c7da00b8ce9deee009c2a6a130e32fd3c7544850c5818cb", "71f043c6f6da383384d4eccc4d977ad935aa0ae5337f11ac73343880b106b09b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let adversarial_mutations : [ ( u8 , fn ( & mut SoraUploadedModelBundleV1 ) ) ; 3 ] = [ ( 0xE3 , | bundle : & mut SoraUploadedModelBundleV1 | { bundle . chunk_count = 0 ; } ) , ( 0xE4 , | bundle : & mut SoraUploadedModelBundleV1 | { bundle . plaintext_bytes = 0 ; } ) , ( 0xE5 , | bundle : & mut SoraUploadedModelBundleV1 | { bundle . ciphertext_bytes = 0 ; } ) , ] ; for ( digest_byte , mutate ) in adversarial_mutations { let digest = ManifestDigest :: new ( [ digest_byte ; 32 ] ) ; let mut bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; mutate ( & mut bundle ) ; insert_uploaded_model_pin_with_content_length ( & mut stx , digest , bundle . ciphertext_bytes , PinStatus :: Approved ( 1 ) , ) ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; } assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        stx.apply();
-        state_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0120, "soracloud_uploaded_model_register_rejects_malformed_bundle_manifest_fields", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "b04cc75243e6b2ba197de195a092e1686e534c28c0bf1baaebc5ce505a89251c", "71f043c6f6da383384d4eccc4d977ad935aa0ae5337f11ac73343880b106b09b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let adversarial_mutations : [ fn ( & mut SoraUploadedModelBundleV1 ) ; 8 ] = [ | bundle | { bundle . schema_version = SORA_UPLOADED_MODEL_BUNDLE_VERSION_V1 + 1 ; } , | bundle | { bundle . family . clear ( ) ; } , | bundle | { bundle . modalities . clear ( ) ; } , | bundle | { bundle . modalities = vec ! [ " " . to_string ( ) ] ; } , | bundle | { bundle . modalities = vec ! [ "text\nimage" . to_string ( ) ] ; } , | bundle | { bundle . modalities = vec ! [ "text" . to_string ( ) , "text" . to_string ( ) ] ; } , | bundle | { bundle . decryption_policy_ref . clear ( ) ; } , | bundle | { bundle . wrapped_bundle_key . recipient_key_id = "other-recipient" . to_string ( ) ; } , ] ; for ( index , mutate ) in adversarial_mutations . into_iter ( ) . enumerate ( ) { let digest = ManifestDigest :: new ( [ ( 0xE6 + index ) as u8 ; 32 ] ) ; let mut bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; mutate ( & mut bundle ) ; insert_uploaded_model_pin_with_content_length ( & mut stx , digest , bundle . ciphertext_bytes , PinStatus :: Approved ( 1 ) , ) ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; } assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let world = view.world();
-        let record = world
-            .soracloud_training_jobs()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .expect("training job");
-        assert_eq!(record.status, SoraTrainingJobStatusV1::Completed);
-        assert_eq!(record.completed_steps, 100);
-        assert_eq!(record.checkpoint_count, 1);
-        assert_eq!(record.compute_consumed_units, 20_000);
-        assert_eq!(record.storage_consumed_bytes, 1_024);
-        assert_eq!(record.latest_metrics_hash, Some(metrics_hash));
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0121, "soracloud_uploaded_model_register_rejects_disallowed_service_plane", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "da917473d5fd384300a27c2f69716852a2970d5f410579f743829468a09c5344", "71f043c6f6da383384d4eccc4d977ad935aa0ae5337f11ac73343880b106b09b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let mut service_bundle = sample_bundle ( "portal" , "1.0.0" , 0 ) ; service_bundle . container . capabilities . allow_model_training = false ; service_bundle . container . capabilities . allow_model_inference = false ; service_bundle . service . container . manifest_hash = service_bundle . container_manifest_hash ( ) ; isi :: DeploySoracloudService { bundle : service_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & service_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xCD ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn retry_soracloud_training_job_records_retry_pending_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0122, "soracloud_uploaded_model_register_rejects_nexus_limit_overrides", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "1eda3d65dce4604e191fc5e76663ff832d18103be5c1bb081a5e8c60f4544789", "333f296d1c7819a761f8777d74c68c3eb8a9f44919786ed8d9e6c6b0207f0af9" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let plaintext_digest = ManifestDigest :: new ( [ 0xCE ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , plaintext_digest , PinStatus :: Approved ( 1 ) ) ; stx . nexus . uploaded_models . max_plaintext_bytes_per_model = 1 ; let plaintext_bundle = sample_uploaded_model_bundle ( "portal" , plaintext_digest ) ; let plaintext_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : plaintext_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & plaintext_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( plaintext_result . is_err ( ) ) ; let chunk_digest = ManifestDigest :: new ( [ 0xCF ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , chunk_digest , PinStatus :: Approved ( 1 ) ) ; stx . nexus . uploaded_models . max_plaintext_bytes_per_model = u64 :: MAX ; stx . nexus . uploaded_models . max_chunk_count_per_model = 0 ; let chunk_bundle = sample_uploaded_model_bundle ( "portal" , chunk_digest ) ; let chunk_result = isi :: RegisterSoracloudUploadedModelBundle { bundle : chunk_bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & chunk_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( chunk_result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0123, "soracloud_uploaded_model_register_rejects_tampered_signed_bundle", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c9faabb014ba1758ac5365a2aaf0ba27d16144f08add849061c6b0f004c8d8c6", "b3d9de8f8d1ac1775107e79a8dabc0d1fa1b6f6cad144e899498fd6968f231e2" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xC6 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let mut bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; let provenance = uploaded_model_bundle_provenance ( & bundle ) ; bundle . model_id = "vision_model_replayed" . to_string ( ) ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle , provenance } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model_replayed" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        iroha_data_model::isi::InstructionBox::from(isi::StartSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            job_id: "job-1".to_string(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 50,
-            compute_budget_units: 40_000,
-            storage_budget_bytes: 8_192,
-            provenance: training_start_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                4,
-                100,
-                20,
-                3,
-                50,
-                40_000,
-                8_192,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        iroha_data_model::isi::InstructionBox::from(isi::RetrySoracloudTrainingJob {
-            service_name: service_name.clone(),
-            job_id: "job-1".to_string(),
-            reason: "worker unavailable".to_string(),
-            provenance: training_retry_provenance(&service_name, "job-1", "worker unavailable"),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0124, "soracloud_uploaded_model_register_rejects_tampered_signed_storage_reference", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c420f38b04a044bb102d6c5d03aa75c70c4e34d04347359162de88401cf06b1a", "71f043c6f6da383384d4eccc4d977ad935aa0ae5337f11ac73343880b106b09b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let signed_digest = ManifestDigest :: new ( [ 0xF8 ; 32 ] ) ; let replay_digest = ManifestDigest :: new ( [ 0xF9 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , signed_digest , PinStatus :: Approved ( 1 ) ) ; insert_uploaded_model_pin ( & mut stx , replay_digest , PinStatus :: Approved ( 1 ) ) ; let mut bundle = sample_uploaded_model_bundle ( "portal" , signed_digest ) ; let provenance = uploaded_model_bundle_provenance ( & bundle ) ; bundle . sorafs_manifest_digest = replay_digest ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle , provenance } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        stx.apply();
-        state_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0125, "soracloud_uploaded_model_register_rejects_provenance_signer_mismatch", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "22c2672ca7c17b32f2923757afbbd5cef82b07389589c33e46ed166af7c91f34", "71f043c6f6da383384d4eccc4d977ad935aa0ae5337f11ac73343880b106b09b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xD0 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance_for ( & bundle , & BOB_KEYPAIR ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_uploaded_model_bundles . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) , "v1" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let world = view.world();
-        let record = world
-            .soracloud_training_jobs()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .expect("training job");
-        assert_eq!(record.status, SoraTrainingJobStatusV1::RetryPending);
-        assert_eq!(record.retry_count, 1);
-        assert_eq!(
-            record.last_failure_reason.as_deref(),
-            Some("worker unavailable")
-        );
-        assert_eq!(
-            world
-                .soracloud_training_job_audit_events()
-                .get(&3)
-                .expect("training audit")
-                .action,
-            SoraTrainingJobActionV1::Retry
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0126, "soracloud_uploaded_model_register_rejects_duplicate_model_version", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "847fe419ff8dfeae4f3fd2d21b1e9bbcce1dfad06fc95ac901f6dc5fa44a1e38", "8f0b74abb60fa927f6f08a5b05f6062c76e25b0a1489104051a911824b78c10c" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xC7 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let result = isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert_eq ! ( stx . world . soracloud_uploaded_model_bundles . iter ( ) . filter ( | ( ( service , model , version ) , _ ) | { service == "portal" && model == "vision_model" && version == "v1" } ) . count ( ) , 1 ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn register_soracloud_model_artifact_records_authoritative_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0127, "soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "9767213598cbc4cf425b1a0df9fffb1a76c47c7c996b4a1b0868a2e4351b2947", "96b51284a642b2803e2e6e5fc1b26482451a79d63f9d07fa4456756aa026c280" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; let service_bundle = sample_training_bundle ( "portal" , "1.0.0" ) ; isi :: DeploySoracloudService { bundle : service_bundle . clone ( ) , initial_service_configs : BTreeMap :: new ( ) , initial_service_secrets : BTreeMap :: new ( ) , provenance : bundle_provenance ( & service_bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xD5 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let service_name = bundle . service_name . clone ( ) ; let weight_artifact_hash = Hash :: new ( b"weights" ) ; let training_config_hash = Hash :: new ( b"training-config" ) ; let reproducibility_hash = Hash :: new ( b"reproducibility" ) ; let provenance_attestation_hash = Hash :: new ( b"provenance-attestation" ) ; isi :: FinalizeSoracloudUploadedModelBundle { service_name : service_name . clone ( ) , model_name : "vision_model" . to_string ( ) , model_id : bundle . model_id . clone ( ) , artifact_id : "uploaded-artifact" . to_string ( ) , weight_version : bundle . weight_version . clone ( ) , bundle_root : bundle . bundle_root , weight_artifact_hash , dataset_ref : "dataset://upload" . to_string ( ) , training_config_hash , reproducibility_hash , provenance_attestation_hash , provenance : uploaded_model_finalize_provenance ( & service_name , "vision_model" , & bundle . model_id , "uploaded-artifact" , & bundle . weight_version , bundle . bundle_root , weight_artifact_hash , "dataset://upload" , training_config_hash , reproducibility_hash , provenance_attestation_hash , ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let registry = stx . world . soracloud_model_registries . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "vision_model" . to_string ( ) ) ) . expect ( "model registry" ) ; assert_eq ! ( registry . current_version . as_deref ( ) , Some ( "v1" ) ) ; let artifact = stx . world . soracloud_model_artifacts . get ( & ( service_name . as_ref ( ) . to_owned ( ) , "uploaded-artifact" . to_string ( ) , ) ) . expect ( "model artifact" ) ; assert_eq ! ( artifact . chunk_manifest_root , Some ( bundle . chunk_manifest_root ) ) ; Ok ( ( ) ) });
 
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0128, "soracloud_uploaded_model_finalize_rejects_unregistered_bundle", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "92d7529876720ccf7b01dadc7461721cb8641c92060f161e866ae77eb55fd8df", "a63fa8c3f5dfdcff77682e0d83efe8ce191edcaf915c6af20c2d75cb005923a8" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xFA ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; let result = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-unregistered" , bundle . bundle_root , ) . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_model_registries . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) ) ) . is_none ( ) ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded-artifact-unregistered" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        iroha_data_model::isi::InstructionBox::from(isi::StartSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            job_id: "job-1".to_string(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 50,
-            compute_budget_units: 40_000,
-            storage_budget_bytes: 8_192,
-            provenance: training_start_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                4,
-                100,
-                20,
-                3,
-                50,
-                40_000,
-                8_192,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        let metrics_hash = Hash::new(b"metrics");
-        iroha_data_model::isi::InstructionBox::from(isi::CheckpointSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            job_id: "job-1".to_string(),
-            completed_step: 100,
-            checkpoint_size_bytes: 1_024,
-            metrics_hash,
-            provenance: training_checkpoint_provenance(
-                &service_name,
-                "job-1",
-                100,
-                1_024,
-                metrics_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0129, "soracloud_uploaded_model_finalize_rejects_tampered_bundle_root", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ac807a4e6e444e74b12ae4b84bad30180a165b2b238f0b68aefc10b287e73f18", "8bc458b44cc1024d48cc8289d0b509f8b01f5f87cb0dc95a6ddd97505bfc0bde" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xD6 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let result = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-tampered" , Hash :: new ( b"tampered-bundle-root" ) , ) . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_model_registries . get ( & ( "portal" . to_string ( ) , "vision_model" . to_string ( ) ) ) . is_none ( ) ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded-artifact-tampered" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let weight_artifact_hash = Hash::new(b"weights");
-        let training_config_hash = Hash::new(b"train-config");
-        let reproducibility_hash = Hash::new(b"repro");
-        let provenance_attestation_hash = Hash::new(b"prov");
-        iroha_data_model::isi::InstructionBox::from(isi::RegisterSoracloudModelArtifact {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            training_job_id: "job-1".to_string(),
-            weight_artifact_hash,
-            dataset_ref: "dataset://train".to_string(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-            provenance: model_artifact_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                weight_artifact_hash,
-                "dataset://train",
-                training_config_hash,
-                reproducibility_hash,
-                provenance_attestation_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0130, "soracloud_uploaded_model_finalize_rejects_tampered_signed_payload", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "0d9d793e0cf88b5c771729ba1b84440e03d34cdfbd13608e96d35de77dedc5fd", "34058f28138426aa0a3f39170cc70ca939fbdeeff9dc2dcbbdf213d267f8b1fb" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xD8 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let mut instruction = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-replayed" , bundle . bundle_root , ) ; instruction . model_id = "vision_model_replayed" . to_string ( ) ; let result = instruction . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded-artifact-replayed" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        stx.apply();
-        state_block.commit()?;
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0131, "soracloud_uploaded_model_finalize_rejects_malformed_identifiers", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "c5e8c566c812bf2996139dbf1a1f6396eaeb0ee25186c6f5aa66bdf5b063eb08", "4f3dea0edb7b5bb3c2f035c2202a244a1d367498dc65b247a0a6e235ad34f74c" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xE2 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; let invalid_artifact_result = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded artifact" , bundle . bundle_root , ) . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_artifact_result . is_err ( ) ) ; let mut invalid_model_instruction = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-invalid-model" , bundle . bundle_root , ) ; invalid_model_instruction . model_id = "vision model" . to_string ( ) ; let invalid_model_result = invalid_model_instruction . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_model_result . is_err ( ) ) ; let mut invalid_version_instruction = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-invalid-version" , bundle . bundle_root , ) ; invalid_version_instruction . weight_version = "v1\tshadow" . to_string ( ) ; let invalid_version_result = invalid_version_instruction . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_version_result . is_err ( ) ) ; let mut invalid_model_name_instruction = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-invalid-model-name" , bundle . bundle_root , ) ; invalid_model_name_instruction . model_name = "vision model" . to_string ( ) ; let invalid_model_name_result = invalid_model_name_instruction . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_model_name_result . is_err ( ) ) ; let mut invalid_dataset_instruction = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-invalid-dataset" , bundle . bundle_root , ) ; invalid_dataset_instruction . dataset_ref = "dataset://upload\nshadow" . to_string ( ) ; let invalid_dataset_result = invalid_dataset_instruction . execute ( & ALICE_ID , & mut stx ) ; assert ! ( invalid_dataset_result . is_err ( ) ) ; assert_eq ! ( stx . world . soracloud_model_artifacts . iter ( ) . filter ( | ( ( service , artifact ) , _ ) | { service == "portal" && artifact . starts_with ( "uploaded-artifact-invalid" ) } ) . count ( ) , 0 ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded artifact" . to_string ( ) ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-        let view = state.view();
-        let world = view.world();
-        let artifact = world
-            .soracloud_model_artifacts()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .expect("artifact record");
-        assert_eq!(artifact.model_name, "vision_model");
-        assert_eq!(artifact.dataset_ref, "dataset://train");
-        assert!(artifact.consumed_by_version.is_none());
-        assert_eq!(
-            world
-                .soracloud_model_artifact_audit_events()
-                .get(&4)
-                .expect("artifact audit")
-                .action,
-            SoraModelArtifactActionV1::Register
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0132, "soracloud_uploaded_model_finalize_rejects_duplicate_weight_version", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "ac21a7ce010d52840eb052a0e27e3a5a5b3bc74913c5b6d25acaa0c6324063a9", "23189db309cf417daabdf52c87629635189bc98bff441886f824cbb5f683c759" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xD9 ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-original" , bundle . bundle_root , ) . execute ( & ALICE_ID , & mut stx ) ? ; let result = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-replayed-version" , bundle . bundle_root , ) . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded-artifact-replayed-version" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
-    #[test]
-    fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        iroha_data_model::isi::InstructionBox::from(isi::StartSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            job_id: "job-1".to_string(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 50,
-            compute_budget_units: 40_000,
-            storage_budget_bytes: 8_192,
-            provenance: training_start_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                4,
-                100,
-                20,
-                3,
-                50,
-                40_000,
-                8_192,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        let metrics_hash = Hash::new(b"metrics");
-        iroha_data_model::isi::InstructionBox::from(isi::CheckpointSoracloudTrainingJob {
-            service_name: service_name.clone(),
-            job_id: "job-1".to_string(),
-            completed_step: 100,
-            checkpoint_size_bytes: 1_024,
-            metrics_hash,
-            provenance: training_checkpoint_provenance(
-                &service_name,
-                "job-1",
-                100,
-                1_024,
-                metrics_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let weight_artifact_hash = Hash::new(b"weights");
-        let training_config_hash = Hash::new(b"train-config");
-        let reproducibility_hash = Hash::new(b"repro");
-        let provenance_attestation_hash = Hash::new(b"prov");
-        iroha_data_model::isi::InstructionBox::from(isi::RegisterSoracloudModelArtifact {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            training_job_id: "job-1".to_string(),
-            weight_artifact_hash,
-            dataset_ref: "dataset://train".to_string(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-            provenance: model_artifact_provenance(
-                &service_name,
-                "vision_model",
-                "job-1",
-                weight_artifact_hash,
-                "dataset://train",
-                training_config_hash,
-                reproducibility_hash,
-                provenance_attestation_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        iroha_data_model::isi::InstructionBox::from(isi::RegisterSoracloudModelWeight {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            weight_version: "v2".to_string(),
-            training_job_id: "job-1".to_string(),
-            parent_version: None,
-            weight_artifact_hash,
-            dataset_ref: "dataset://train".to_string(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-            provenance: model_weight_register_provenance(
-                &service_name,
-                "vision_model",
-                "v2",
-                "job-1",
-                None,
-                weight_artifact_hash,
-                "dataset://train",
-                training_config_hash,
-                reproducibility_hash,
-                provenance_attestation_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let gate_report_hash = Hash::new(b"gate");
-        iroha_data_model::isi::InstructionBox::from(isi::PromoteSoracloudModelWeight {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            weight_version: "v2".to_string(),
-            gate_approved: true,
-            gate_report_hash,
-            provenance: model_weight_promote_provenance(
-                &service_name,
-                "vision_model",
-                "v2",
-                true,
-                gate_report_hash,
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-        iroha_data_model::isi::InstructionBox::from(isi::RollbackSoracloudModelWeight {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            target_version: "v2".to_string(),
-            reason: "reaffirm baseline".to_string(),
-            provenance: model_weight_rollback_provenance(
-                &service_name,
-                "vision_model",
-                "v2",
-                "reaffirm baseline",
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("rollback to current version should fail");
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let registry = world
-            .soracloud_model_registries()
-            .get(&(service_name.as_ref().to_owned(), "vision_model".to_string()))
-            .expect("model registry");
-        let version = world
-            .soracloud_model_weight_versions()
-            .get(&(
-                service_name.as_ref().to_owned(),
-                "vision_model".to_string(),
-                "v2".to_string(),
-            ))
-            .expect("model version");
-        let artifact = world
-            .soracloud_model_artifacts()
-            .get(&(service_name.as_ref().to_owned(), "job-1".to_string()))
-            .expect("artifact record");
-        assert_eq!(registry.current_version.as_deref(), Some("v2"));
-        assert_eq!(version.training_job_id, "job-1");
-        assert_eq!(version.promoted_sequence, Some(6));
-        assert_eq!(version.gate_report_hash, Some(gate_report_hash));
-        assert_eq!(artifact.consumed_by_version.as_deref(), Some("v2"));
-        assert_eq!(
-            world
-                .soracloud_model_weight_audit_events()
-                .get(&5)
-                .expect("weight register audit")
-                .action,
-            SoraModelWeightActionV1::Register
-        );
-        assert_eq!(
-            world
-                .soracloud_model_weight_audit_events()
-                .get(&6)
-                .expect("weight promote audit")
-                .action,
-            SoraModelWeightActionV1::Promote
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rollback_soracloud_model_weight_updates_authoritative_registry_state()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let bundle = sample_training_bundle("portal", "1.0.0");
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        isi::DeploySoracloudService {
-            bundle: bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name: iroha_data_model::name::Name = "portal".parse().expect("valid");
-        record_model_registry(
-            &mut stx,
-            SoraModelRegistryV1 {
-                schema_version: SORA_MODEL_REGISTRY_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                model_name: "vision_model".to_string(),
-                current_version: Some("v2".to_string()),
-                updated_sequence: 4,
-            },
-        )?;
-        record_model_weight_version(
-            &mut stx,
-            SoraModelWeightVersionRecordV1 {
-                schema_version: SORA_MODEL_WEIGHT_VERSION_RECORD_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                model_name: "vision_model".to_string(),
-                weight_version: "v1".to_string(),
-                parent_version: None,
-                training_job_id: "job-1".to_string(),
-                source_provenance: Some(SoraModelProvenanceRefV1 {
-                    kind: SoraModelProvenanceKindV1::TrainingJob,
-                    id: "job-1".to_string(),
-                }),
-                weight_artifact_hash: Hash::new(b"weights-v1"),
-                dataset_ref: "dataset://train".to_string(),
-                training_config_hash: Hash::new(b"train-config-v1"),
-                reproducibility_hash: Hash::new(b"repro-v1"),
-                provenance_attestation_hash: Hash::new(b"prov-v1"),
-                registered_sequence: 2,
-                promoted_sequence: Some(2),
-                gate_report_hash: Some(Hash::new(b"gate-v1")),
-                promoted_by: Some(ALICE_KEYPAIR.public_key().clone()),
-            },
-        )?;
-        record_model_weight_version(
-            &mut stx,
-            SoraModelWeightVersionRecordV1 {
-                schema_version: SORA_MODEL_WEIGHT_VERSION_RECORD_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                model_name: "vision_model".to_string(),
-                weight_version: "v2".to_string(),
-                parent_version: Some("v1".to_string()),
-                training_job_id: "job-2".to_string(),
-                source_provenance: Some(SoraModelProvenanceRefV1 {
-                    kind: SoraModelProvenanceKindV1::TrainingJob,
-                    id: "job-2".to_string(),
-                }),
-                weight_artifact_hash: Hash::new(b"weights-v2"),
-                dataset_ref: "dataset://train".to_string(),
-                training_config_hash: Hash::new(b"train-config-v2"),
-                reproducibility_hash: Hash::new(b"repro-v2"),
-                provenance_attestation_hash: Hash::new(b"prov-v2"),
-                registered_sequence: 3,
-                promoted_sequence: Some(4),
-                gate_report_hash: Some(Hash::new(b"gate-v2")),
-                promoted_by: Some(ALICE_KEYPAIR.public_key().clone()),
-            },
-        )?;
-        record_model_weight_audit_event(
-            &mut stx,
-            SoraModelWeightAuditEventV1 {
-                schema_version: SORA_MODEL_WEIGHT_AUDIT_EVENT_VERSION_V1,
-                sequence: 4,
-                action: SoraModelWeightActionV1::Promote,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                model_name: "vision_model".to_string(),
-                target_version: "v2".to_string(),
-                current_version: Some("v2".to_string()),
-                parent_version: Some("v1".to_string()),
-                gate_approved: Some(true),
-                rollback_reason: None,
-                signer: ALICE_KEYPAIR.public_key().clone(),
-            },
-        )?;
-
-        iroha_data_model::isi::InstructionBox::from(isi::RollbackSoracloudModelWeight {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            target_version: "v1".to_string(),
-            reason: "revert".to_string(),
-            provenance: model_weight_rollback_provenance(
-                &service_name,
-                "vision_model",
-                "v1",
-                "revert",
-            ),
-        })
-        .execute(&ALICE_ID, &mut stx)?;
-
-        stx.apply();
-        state_block.commit()?;
-
-        let view = state.view();
-        let world = view.world();
-        let registry = world
-            .soracloud_model_registries()
-            .get(&(service_name.as_ref().to_owned(), "vision_model".to_string()))
-            .expect("model registry");
-        assert_eq!(registry.current_version.as_deref(), Some("v1"));
-        assert_eq!(registry.updated_sequence, 5);
-        assert_eq!(
-            world
-                .soracloud_model_weight_audit_events()
-                .get(&5)
-                .expect("rollback audit")
-                .action,
-            SoraModelWeightActionV1::Rollback
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_uses_approved_sorafs_pin_without_storing_chunks()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let service_bundle = sample_training_bundle("portal", "1.0.0");
-        isi::DeploySoracloudService {
-            bundle: service_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&service_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let digest = ManifestDigest::new([0xA5; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let bundle_key = (
-            "portal".to_string(),
-            "vision_model".to_string(),
-            "v1".to_string(),
-        );
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&bundle_key)
-                .is_some()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_missing_pending_or_retired_sorafs_pin()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let service_bundle = sample_training_bundle("portal", "1.0.0");
-        isi::DeploySoracloudService {
-            bundle: service_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&service_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let missing_digest = ManifestDigest::new([0xB5; 32]);
-        let missing_bundle = sample_uploaded_model_bundle("portal", missing_digest);
-        let missing_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: missing_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&missing_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(missing_result.is_err());
-
-        let pending_digest = ManifestDigest::new([0xC4; 32]);
-        insert_uploaded_model_pin(&mut stx, pending_digest, PinStatus::Pending);
-        let pending_bundle = sample_uploaded_model_bundle("portal", pending_digest);
-        let pending_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: pending_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&pending_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(pending_result.is_err());
-
-        let retired_digest = ManifestDigest::new([0xC5; 32]);
-        insert_uploaded_model_pin(&mut stx, retired_digest, PinStatus::Retired(9));
-        let retired_bundle = sample_uploaded_model_bundle("portal", retired_digest);
-        let retired_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: retired_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&retired_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(retired_result.is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn private_uploaded_model_execution_receipt_persists_only_for_deterministic_runtime()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(World::default(), kura, query_handle);
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let model_digest = ManifestDigest::new([0xD1; 32]);
-        let mut bundle = sample_uploaded_model_bundle("portal", model_digest);
-        bundle.runtime_format =
-            iroha_data_model::soracloud::SoraUploadedModelRuntimeFormatV1::DeterministicQuantizedCpuV1;
-        stx.world.soracloud_uploaded_model_bundles.insert(
-            (
-                bundle.service_name.as_ref().to_owned(),
-                bundle.model_id.clone(),
-                bundle.weight_version.clone(),
-            ),
-            bundle.clone(),
-        );
-
-        let artifact = |role: &str, byte: u8| SoraPrivateModelArtifactRefV1 {
-            schema_version: iroha_data_model::soracloud::SORA_PRIVATE_MODEL_ARTIFACT_REF_VERSION_V1,
-            sorafs_manifest_digest: ManifestDigest::new([byte; 32]),
-            artifact_hash: Hash::new([byte; 32]),
-            ciphertext_bytes: 64,
-            artifact_role: role.to_string(),
-        };
-        let receipt = SoraPrivateUploadedModelExecutionReceiptV1 {
-            schema_version:
-                iroha_data_model::soracloud::SORA_PRIVATE_UPLOADED_MODEL_EXECUTION_RECEIPT_VERSION_V1,
-            receipt_id: Hash::new(b"private-receipt-ok"),
-            service_name: bundle.service_name.clone(),
-            model_id: bundle.model_id.clone(),
-            weight_version: bundle.weight_version.clone(),
-            runtime_version:
-                crate::soracloud_runtime::SORACLOUD_PRIVATE_MODEL_RUNTIME_VERSION_V1.to_string(),
-            model_manifest_digest: bundle.sorafs_manifest_digest,
-            model_bundle_root: bundle.bundle_root,
-            policy_id: bundle.decryption_policy_ref.clone(),
-            input_artifact: artifact("input", 0xD2),
-            output_artifact: artifact("output", 0xD3),
-            input_commitment: Hash::new(b"input-commitment"),
-            output_commitment: Hash::new(b"output-commitment"),
-            request_commitment: Hash::new(b"request-commitment"),
-            result_commitment: Hash::new(b"result-commitment"),
-            emitted_sequence: 1,
-        };
-
-        write_soracloud_private_uploaded_model_execution_receipt(&mut stx, receipt.clone())?;
-        assert!(
-            stx.world
-                .soracloud_private_uploaded_model_execution_receipts
-                .get(&receipt.receipt_id)
-                .is_some()
-        );
-
-        let mut nondeterministic_bundle = bundle.clone();
-        nondeterministic_bundle.model_id = "vision_model_hf".to_string();
-        nondeterministic_bundle.runtime_format =
-            iroha_data_model::soracloud::SoraUploadedModelRuntimeFormatV1::HuggingFaceSafetensors;
-        stx.world.soracloud_uploaded_model_bundles.insert(
-            (
-                nondeterministic_bundle.service_name.as_ref().to_owned(),
-                nondeterministic_bundle.model_id.clone(),
-                nondeterministic_bundle.weight_version.clone(),
-            ),
-            nondeterministic_bundle.clone(),
-        );
-        let mut rejected = receipt;
-        rejected.receipt_id = Hash::new(b"private-receipt-rejected");
-        rejected.model_id = nondeterministic_bundle.model_id;
-        let err = write_soracloud_private_uploaded_model_execution_receipt(&mut stx, rejected)
-            .expect_err("non-deterministic private runtime bundle must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvariantViolation(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_adversarial_sorafs_pin_metadata()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-
-        let digest_mismatch = ManifestDigest::new([0xCA; 32]);
-        let digest_mismatch_bundle = sample_uploaded_model_bundle("portal", digest_mismatch);
-        insert_uploaded_model_pin_record(
-            &mut stx,
-            digest_mismatch,
-            ManifestDigest::new([0xCB; 32]),
-            digest_mismatch_bundle.ciphertext_bytes,
-            PinStatus::Approved(1),
-        );
-        let digest_mismatch_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: digest_mismatch_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&digest_mismatch_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(digest_mismatch_result.is_err());
-
-        let length_mismatch = ManifestDigest::new([0xCC; 32]);
-        let length_mismatch_bundle = sample_uploaded_model_bundle("portal", length_mismatch);
-        insert_uploaded_model_pin_with_content_length(
-            &mut stx,
-            length_mismatch,
-            length_mismatch_bundle.ciphertext_bytes.saturating_sub(1),
-            PinStatus::Approved(1),
-        );
-        let length_mismatch_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: length_mismatch_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&length_mismatch_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(length_mismatch_result.is_err());
-
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_malformed_identifiers() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-
-        let invalid_model_digest = ManifestDigest::new([0xE0; 32]);
-        insert_uploaded_model_pin(&mut stx, invalid_model_digest, PinStatus::Approved(1));
-        let mut invalid_model_bundle = sample_uploaded_model_bundle("portal", invalid_model_digest);
-        invalid_model_bundle.model_id = "vision model".to_string();
-        let invalid_model_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: invalid_model_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&invalid_model_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(invalid_model_result.is_err());
-
-        let invalid_version_digest = ManifestDigest::new([0xE1; 32]);
-        insert_uploaded_model_pin(&mut stx, invalid_version_digest, PinStatus::Approved(1));
-        let mut invalid_version_bundle =
-            sample_uploaded_model_bundle("portal", invalid_version_digest);
-        invalid_version_bundle.weight_version = "v1\nreplay".to_string();
-        let invalid_version_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: invalid_version_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&invalid_version_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(invalid_version_result.is_err());
-
-        assert_eq!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .iter()
-                .filter(|((service, _model, _version), _)| service == "portal")
-                .count(),
-            0
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_zero_storage_metadata() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-
-        let adversarial_mutations: [(u8, fn(&mut SoraUploadedModelBundleV1)); 3] = [
-            (0xE3, |bundle: &mut SoraUploadedModelBundleV1| {
-                bundle.chunk_count = 0;
-            }),
-            (0xE4, |bundle: &mut SoraUploadedModelBundleV1| {
-                bundle.plaintext_bytes = 0;
-            }),
-            (0xE5, |bundle: &mut SoraUploadedModelBundleV1| {
-                bundle.ciphertext_bytes = 0;
-            }),
-        ];
-        for (digest_byte, mutate) in adversarial_mutations {
-            let digest = ManifestDigest::new([digest_byte; 32]);
-            let mut bundle = sample_uploaded_model_bundle("portal", digest);
-            mutate(&mut bundle);
-            insert_uploaded_model_pin_with_content_length(
-                &mut stx,
-                digest,
-                bundle.ciphertext_bytes,
-                PinStatus::Approved(1),
-            );
-            let result = isi::RegisterSoracloudUploadedModelBundle {
-                bundle: bundle.clone(),
-                provenance: uploaded_model_bundle_provenance(&bundle),
-            }
-            .execute(&ALICE_ID, &mut stx);
-            assert!(result.is_err());
-        }
-
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_malformed_bundle_manifest_fields()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-
-        let adversarial_mutations: [fn(&mut SoraUploadedModelBundleV1); 8] = [
-            |bundle| {
-                bundle.schema_version = SORA_UPLOADED_MODEL_BUNDLE_VERSION_V1 + 1;
-            },
-            |bundle| {
-                bundle.family.clear();
-            },
-            |bundle| {
-                bundle.modalities.clear();
-            },
-            |bundle| {
-                bundle.modalities = vec![" ".to_string()];
-            },
-            |bundle| {
-                bundle.modalities = vec!["text\nimage".to_string()];
-            },
-            |bundle| {
-                bundle.modalities = vec!["text".to_string(), "text".to_string()];
-            },
-            |bundle| {
-                bundle.decryption_policy_ref.clear();
-            },
-            |bundle| {
-                bundle.wrapped_bundle_key.recipient_key_id = "other-recipient".to_string();
-            },
-        ];
-        for (index, mutate) in adversarial_mutations.into_iter().enumerate() {
-            let digest = ManifestDigest::new([(0xE6 + index) as u8; 32]);
-            let mut bundle = sample_uploaded_model_bundle("portal", digest);
-            mutate(&mut bundle);
-            insert_uploaded_model_pin_with_content_length(
-                &mut stx,
-                digest,
-                bundle.ciphertext_bytes,
-                PinStatus::Approved(1),
-            );
-            let result = isi::RegisterSoracloudUploadedModelBundle {
-                bundle: bundle.clone(),
-                provenance: uploaded_model_bundle_provenance(&bundle),
-            }
-            .execute(&ALICE_ID, &mut stx);
-            assert!(result.is_err());
-        }
-
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_disallowed_service_plane()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let mut service_bundle = sample_bundle("portal", "1.0.0", 0);
-        service_bundle.container.capabilities.allow_model_training = false;
-        service_bundle.container.capabilities.allow_model_inference = false;
-        service_bundle.service.container.manifest_hash = service_bundle.container_manifest_hash();
-        isi::DeploySoracloudService {
-            bundle: service_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&service_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let digest = ManifestDigest::new([0xCD; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        let result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_nexus_limit_overrides() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-
-        let plaintext_digest = ManifestDigest::new([0xCE; 32]);
-        insert_uploaded_model_pin(&mut stx, plaintext_digest, PinStatus::Approved(1));
-        stx.nexus.uploaded_models.max_plaintext_bytes_per_model = 1;
-        let plaintext_bundle = sample_uploaded_model_bundle("portal", plaintext_digest);
-        let plaintext_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: plaintext_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&plaintext_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(plaintext_result.is_err());
-
-        let chunk_digest = ManifestDigest::new([0xCF; 32]);
-        insert_uploaded_model_pin(&mut stx, chunk_digest, PinStatus::Approved(1));
-        stx.nexus.uploaded_models.max_plaintext_bytes_per_model = u64::MAX;
-        stx.nexus.uploaded_models.max_chunk_count_per_model = 0;
-        let chunk_bundle = sample_uploaded_model_bundle("portal", chunk_digest);
-        let chunk_result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: chunk_bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&chunk_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(chunk_result.is_err());
-
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_tampered_signed_bundle() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xC6; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let mut bundle = sample_uploaded_model_bundle("portal", digest);
-        let provenance = uploaded_model_bundle_provenance(&bundle);
-        bundle.model_id = "vision_model_replayed".to_string();
-
-        let result = isi::RegisterSoracloudUploadedModelBundle { bundle, provenance }
-            .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model_replayed".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_tampered_signed_storage_reference()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let signed_digest = ManifestDigest::new([0xF8; 32]);
-        let replay_digest = ManifestDigest::new([0xF9; 32]);
-        insert_uploaded_model_pin(&mut stx, signed_digest, PinStatus::Approved(1));
-        insert_uploaded_model_pin(&mut stx, replay_digest, PinStatus::Approved(1));
-        let mut bundle = sample_uploaded_model_bundle("portal", signed_digest);
-        let provenance = uploaded_model_bundle_provenance(&bundle);
-        bundle.sorafs_manifest_digest = replay_digest;
-
-        let result = isi::RegisterSoracloudUploadedModelBundle { bundle, provenance }
-            .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_provenance_signer_mismatch()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xD0; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        let result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance_for(&bundle, &BOB_KEYPAIR),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .get(&(
-                    "portal".to_string(),
-                    "vision_model".to_string(),
-                    "v1".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_register_rejects_duplicate_model_version()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xC7; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let result = isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert_eq!(
-            stx.world
-                .soracloud_uploaded_model_bundles
-                .iter()
-                .filter(|((service, model, version), _)| {
-                    service == "portal" && model == "vision_model" && version == "v1"
-                })
-                .count(),
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        let service_bundle = sample_training_bundle("portal", "1.0.0");
-        isi::DeploySoracloudService {
-            bundle: service_bundle.clone(),
-            initial_service_configs: BTreeMap::new(),
-            initial_service_secrets: BTreeMap::new(),
-            provenance: bundle_provenance(&service_bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let digest = ManifestDigest::new([0xD5; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let service_name = bundle.service_name.clone();
-        let weight_artifact_hash = Hash::new(b"weights");
-        let training_config_hash = Hash::new(b"training-config");
-        let reproducibility_hash = Hash::new(b"reproducibility");
-        let provenance_attestation_hash = Hash::new(b"provenance-attestation");
-        isi::FinalizeSoracloudUploadedModelBundle {
-            service_name: service_name.clone(),
-            model_name: "vision_model".to_string(),
-            model_id: bundle.model_id.clone(),
-            artifact_id: "uploaded-artifact".to_string(),
-            weight_version: bundle.weight_version.clone(),
-            bundle_root: bundle.bundle_root,
-            weight_artifact_hash,
-            dataset_ref: "dataset://upload".to_string(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-            provenance: uploaded_model_finalize_provenance(
-                &service_name,
-                "vision_model",
-                &bundle.model_id,
-                "uploaded-artifact",
-                &bundle.weight_version,
-                bundle.bundle_root,
-                weight_artifact_hash,
-                "dataset://upload",
-                training_config_hash,
-                reproducibility_hash,
-                provenance_attestation_hash,
-            ),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let registry = stx
-            .world
-            .soracloud_model_registries
-            .get(&(service_name.as_ref().to_owned(), "vision_model".to_string()))
-            .expect("model registry");
-        assert_eq!(registry.current_version.as_deref(), Some("v1"));
-        let artifact = stx
-            .world
-            .soracloud_model_artifacts
-            .get(&(
-                service_name.as_ref().to_owned(),
-                "uploaded-artifact".to_string(),
-            ))
-            .expect("model artifact");
-        assert_eq!(
-            artifact.chunk_manifest_root,
-            Some(bundle.chunk_manifest_root)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_unregistered_bundle() -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xFA; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-
-        let result = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-unregistered",
-            bundle.bundle_root,
-        )
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_model_registries
-                .get(&("portal".to_string(), "vision_model".to_string()))
-                .is_none()
-        );
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&(
-                    "portal".to_string(),
-                    "uploaded-artifact-unregistered".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_tampered_bundle_root() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xD6; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let result = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-tampered",
-            Hash::new(b"tampered-bundle-root"),
-        )
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_model_registries
-                .get(&("portal".to_string(), "vision_model".to_string()))
-                .is_none()
-        );
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&(
-                    "portal".to_string(),
-                    "uploaded-artifact-tampered".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_tampered_signed_payload()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xD8; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let mut instruction = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-replayed",
-            bundle.bundle_root,
-        );
-        instruction.model_id = "vision_model_replayed".to_string();
-        let result = instruction.execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&(
-                    "portal".to_string(),
-                    "uploaded-artifact-replayed".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_malformed_identifiers() -> Result<(), eyre::Report>
-    {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xE2; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let invalid_artifact_result = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded artifact",
-            bundle.bundle_root,
-        )
-        .execute(&ALICE_ID, &mut stx);
-        assert!(invalid_artifact_result.is_err());
-
-        let mut invalid_model_instruction = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-invalid-model",
-            bundle.bundle_root,
-        );
-        invalid_model_instruction.model_id = "vision model".to_string();
-        let invalid_model_result = invalid_model_instruction.execute(&ALICE_ID, &mut stx);
-        assert!(invalid_model_result.is_err());
-
-        let mut invalid_version_instruction = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-invalid-version",
-            bundle.bundle_root,
-        );
-        invalid_version_instruction.weight_version = "v1\tshadow".to_string();
-        let invalid_version_result = invalid_version_instruction.execute(&ALICE_ID, &mut stx);
-        assert!(invalid_version_result.is_err());
-
-        let mut invalid_model_name_instruction = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-invalid-model-name",
-            bundle.bundle_root,
-        );
-        invalid_model_name_instruction.model_name = "vision model".to_string();
-        let invalid_model_name_result = invalid_model_name_instruction.execute(&ALICE_ID, &mut stx);
-        assert!(invalid_model_name_result.is_err());
-
-        let mut invalid_dataset_instruction = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-invalid-dataset",
-            bundle.bundle_root,
-        );
-        invalid_dataset_instruction.dataset_ref = "dataset://upload\nshadow".to_string();
-        let invalid_dataset_result = invalid_dataset_instruction.execute(&ALICE_ID, &mut stx);
-        assert!(invalid_dataset_result.is_err());
-
-        assert_eq!(
-            stx.world
-                .soracloud_model_artifacts
-                .iter()
-                .filter(|((service, artifact), _)| {
-                    service == "portal" && artifact.starts_with("uploaded-artifact-invalid")
-                })
-                .count(),
-            0
-        );
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&("portal".to_string(), "uploaded artifact".to_string()))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_duplicate_weight_version()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xD9; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-original",
-            bundle.bundle_root,
-        )
-        .execute(&ALICE_ID, &mut stx)?;
-
-        let result = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-replayed-version",
-            bundle.bundle_root,
-        )
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&(
-                    "portal".to_string(),
-                    "uploaded-artifact-replayed-version".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn soracloud_uploaded_model_finalize_rejects_pin_metadata_changed_after_register()
-    -> Result<(), eyre::Report> {
-        let kura = Kura::blank_kura_for_testing();
-        let state = state_with_soracloud_permission(&kura)?;
-        let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
-            .as_ref()
-            .header();
-        let mut state_block = state.block(block_header);
-        let mut stx = state_block.transaction();
-
-        deploy_uploaded_model_service(&mut stx)?;
-        let digest = ManifestDigest::new([0xDA; 32]);
-        insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
-        let bundle = sample_uploaded_model_bundle("portal", digest);
-        isi::RegisterSoracloudUploadedModelBundle {
-            bundle: bundle.clone(),
-            provenance: uploaded_model_bundle_provenance(&bundle),
-        }
-        .execute(&ALICE_ID, &mut stx)?;
-        insert_uploaded_model_pin_with_content_length(
-            &mut stx,
-            digest,
-            bundle.ciphertext_bytes + 1,
-            PinStatus::Approved(2),
-        );
-
-        let result = sample_uploaded_model_finalize_instruction(
-            &bundle,
-            "uploaded-artifact-mutated-pin",
-            bundle.bundle_root,
-        )
-        .execute(&ALICE_ID, &mut stx);
-        assert!(result.is_err());
-        assert!(
-            stx.world
-                .soracloud_model_artifacts
-                .get(&(
-                    "portal".to_string(),
-                    "uploaded-artifact-mutated-pin".to_string(),
-                ))
-                .is_none()
-        );
-        Ok(())
-    }
+    soracloud_logical_case!(result; # [ test ] soracloud_case_0133, "soracloud_uploaded_model_finalize_rejects_pin_metadata_changed_after_register", "ffd8e7723493086c628d31f9941251281aab3ea5761f992364f8b723ae1c3beb", "61ac827969a1fb3591a6ad5f801803fb65c829fc62debc939c7c80581426915e", "4074284b709d255b5f58665f7933b1356db7fd7d7724482e28936019360e438b" => { let state = state_with_default_soracloud_permission ( ) ? ; soracloud_transaction ! ( state , block_header , state_block , stx ) ; deploy_uploaded_model_service ( & mut stx ) ? ; let digest = ManifestDigest :: new ( [ 0xDA ; 32 ] ) ; insert_uploaded_model_pin ( & mut stx , digest , PinStatus :: Approved ( 1 ) ) ; let bundle = sample_uploaded_model_bundle ( "portal" , digest ) ; isi :: RegisterSoracloudUploadedModelBundle { bundle : bundle . clone ( ) , provenance : uploaded_model_bundle_provenance ( & bundle ) , } . execute ( & ALICE_ID , & mut stx ) ? ; insert_uploaded_model_pin_with_content_length ( & mut stx , digest , bundle . ciphertext_bytes + 1 , PinStatus :: Approved ( 2 ) , ) ; let result = sample_uploaded_model_finalize_instruction ( & bundle , "uploaded-artifact-mutated-pin" , bundle . bundle_root , ) . execute ( & ALICE_ID , & mut stx ) ; assert ! ( result . is_err ( ) ) ; assert ! ( stx . world . soracloud_model_artifacts . get ( & ( "portal" . to_string ( ) , "uploaded-artifact-mutated-pin" . to_string ( ) , ) ) . is_none ( ) ) ; Ok ( ( ) ) });
 
     include!("soracloud_uploaded_model_finalize_tail_tests.rs");
 

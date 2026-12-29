@@ -7,29 +7,7 @@ mod version_tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn handle_version_reports_unavailable_without_genesis() {
-        let state = Arc::new(CoreState::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
-        let response = handle_version(state).await;
-        let (parts, body) = response.into_parts();
-        assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            parts
-                .headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("text/plain; charset=utf-8"),
-        );
-        let body_bytes = body.collect().await.expect("collect body").to_bytes();
-        assert_eq!(
-            std::str::from_utf8(&body_bytes).expect("utf8"),
-            "genesis not applied"
-        );
-    }
+    routing_logical_case_v2!(async; #[tokio::test] routing_case_v2_0458, "handle_version_reports_unavailable_without_genesis", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "2026b802b13eb2f7d6a256a4c25972d9a050064cd49fa8168d126bc8fc1852b2", "4ba69d151a3d85646f50f6639c79fceea6dde03ffb75419c82db0f87e3bf7f0d" => { let state = Arc::new(CoreState::new_for_testing( World::default(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), )); let response = handle_version(state).await; let (parts, body) = response.into_parts(); assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE); assert_eq!( parts .headers .get(header::CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some("text/plain; charset=utf-8"), ); let body_bytes = body.collect().await.expect("collect body").to_bytes(); assert_eq!( std::str::from_utf8(&body_bytes).expect("utf8"), "genesis not applied" ); });
 }
 
 #[cfg(feature = "telemetry")]
@@ -80,66 +58,11 @@ mod status_block_visibility_tests {
         normalize_status_block_visibility,
     };
 
-    #[test]
-    fn stale_classified_height_is_retriable_instead_of_publishing_a_false_empty_gap() {
-        let status = Status {
-            blocks: 2,
-            blocks_non_empty: 2,
-            ..Status::default()
-        };
+    routing_logical_case_v2!(plain; #[test] routing_case_v2_0459, "stale_classified_height_is_retriable_instead_of_publishing_a_false_empty_gap", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6422454b3dea7723ff2845b57ff94ade7fc2b673eec632600bbab49fc641009c", "328f5698a7b2820200d00559557a85838f6a080d3a533763adabf0f98527bd50" => { let status = Status { blocks: 2, blocks_non_empty: 2, ..Status::default() }; let error = ensure_status_metrics_match_authoritative_height(&status, Some(3)) .expect_err("an authoritative height ahead of classification must be retriable"); assert!(matches!( error, Error::AppServiceUnavailable { code: "status_metrics_stale", .. } )); });
 
-        let error = ensure_status_metrics_match_authoritative_height(&status, Some(3))
-            .expect_err("an authoritative height ahead of classification must be retriable");
-        assert!(matches!(
-            error,
-            Error::AppServiceUnavailable {
-                code: "status_metrics_stale",
-                ..
-            }
-        ));
-    }
+    routing_logical_case_v2!(plain; #[test] routing_case_v2_0460, "matching_classified_and_authoritative_heights_are_publishable", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4912530073dd51b3dd1039592d6bcb7a5feadedd004d6afae89113dc53218eab", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" => { let status = Status { blocks: 3, blocks_non_empty: 3, ..Status::default() }; ensure_status_metrics_match_authoritative_height(&status, Some(3)) .expect("a single classified frontier is publishable"); });
 
-    #[test]
-    fn matching_classified_and_authoritative_heights_are_publishable() {
-        let status = Status {
-            blocks: 3,
-            blocks_non_empty: 3,
-            ..Status::default()
-        };
+    routing_logical_case_v2!(plain; #[test] routing_case_v2_0461, "authoritative_state_height_replaces_lagging_and_leading_counters", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f208ef9dcc8a4f9862539f6cd6707cd58766eb6aba0d07715d0822d768852651", "49f72fa7f451f9484a124654c54fb4f83d9fa89784d9551b0d9563e72ebd13b9" => { for telemetry_height in [3, 19] { let mut sumeragi = SumeragiConsensusStatus::default(); sumeragi.commit_qc_height = telemetry_height; let mut status = Status { blocks: telemetry_height, sumeragi: Some(sumeragi), ..Status::default() }; normalize_status_block_visibility(&mut status, Some(11)); assert_eq!(status.blocks, 11); } });
 
-        ensure_status_metrics_match_authoritative_height(&status, Some(3))
-            .expect("a single classified frontier is publishable");
-    }
-
-    #[test]
-    fn authoritative_state_height_replaces_lagging_and_leading_counters() {
-        for telemetry_height in [3, 19] {
-            let mut sumeragi = SumeragiConsensusStatus::default();
-            sumeragi.commit_qc_height = telemetry_height;
-            let mut status = Status {
-                blocks: telemetry_height,
-                sumeragi: Some(sumeragi),
-                ..Status::default()
-            };
-
-            normalize_status_block_visibility(&mut status, Some(11));
-
-            assert_eq!(status.blocks, 11);
-        }
-    }
-
-    #[test]
-    fn missing_state_anchor_keeps_monotonic_commit_qc_fallback() {
-        let mut sumeragi = SumeragiConsensusStatus::default();
-        sumeragi.commit_qc_height = 8;
-        let mut status = Status {
-            blocks: 5,
-            sumeragi: Some(sumeragi),
-            ..Status::default()
-        };
-
-        normalize_status_block_visibility(&mut status, None);
-
-        assert_eq!(status.blocks, 8);
-    }
+    routing_logical_case_v2!(plain; #[test] routing_case_v2_0462, "missing_state_anchor_keeps_monotonic_commit_qc_fallback", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "84015c948ce76167caea878fd4cb58f02f418b4c89c9915c12c30049b241ccdd", "dc139dfe0a8642e472bc0b400be27467df953bc7dc1d26f089bbae19e2300e17" => { let mut sumeragi = SumeragiConsensusStatus::default(); sumeragi.commit_qc_height = 8; let mut status = Status { blocks: 5, sumeragi: Some(sumeragi), ..Status::default() }; normalize_status_block_visibility(&mut status, None); assert_eq!(status.blocks, 8); });
 }

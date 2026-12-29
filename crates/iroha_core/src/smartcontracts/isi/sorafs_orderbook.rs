@@ -1,11 +1,7 @@
 //! Authoritative SoraFS orderbook policy and signed-payload ledger handlers.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    str::FromStr,
-    sync::OnceLock,
-};
-
+use super::*;
+use crate::smartcontracts::ValidSingularQuery;
+use crate::state::{StateTransaction, WorldReadOnly};
 use iroha_crypto::Algorithm;
 use iroha_data_model::{
     account::AccountId,
@@ -59,21 +55,23 @@ use norito::{DecodeLimits, decode_from_bytes_with_limits};
 use sorafs_manifest::{
     XorQuantity,
     orderbook::{
-        BYTES_PER_GIB, OrderCancelReasonV1, OrderRequestV1, OrderSideV1, OrderTierV1,
-        OrderbookSignatureV1, TradeEventV1, bid_order_escrow_requirement_v1,
-        decode_order_cancel_v1, decode_order_request_v1, decode_settlement_receipt_v1,
-        derive_orderbook_settlement_channel_id_v1, derive_orderbook_trade_id_v1,
-        deterministic_settlement_split_v1, match_orders_v1, trade_escrow_requirement_v1,
-        trade_fee_requirement_v1, verify_order_cancel_signature_v1,
+        BYTES_PER_GIB, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1, OrderCancelReasonV1, OrderRequestV1,
+        OrderSideV1, OrderTierV1, OrderbookPayloadDecodeError, OrderbookSignatureV1, TradeEventV1,
+        bid_order_escrow_requirement_v1, decode_order_cancel_v1_with_limits,
+        decode_order_request_v1_with_limits, decode_settlement_receipt_v1_with_limits,
+        decode_trade_event_v1_with_limits, derive_orderbook_settlement_channel_id_v1,
+        derive_orderbook_trade_id_v1, deterministic_settlement_split_v1, match_orders_v1,
+        trade_escrow_requirement_v1, trade_fee_requirement_v1, verify_order_cancel_signature_v1,
         verify_order_request_signature_v1, verify_settlement_receipt_signature_v1,
     },
     provider_advert::SignatureAlgorithm,
 };
-
-use super::*;
-use crate::smartcontracts::ValidSingularQuery;
-use crate::state::{StateTransaction, WorldReadOnly};
-
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+    sync::OnceLock,
+};
+mod orderbook_current_memory;
 const POLICY_STATE_KEY: &str = "sorafs_orderbook_policy_v1";
 const STATUS_STATE_KEY: &str = "sorafs_orderbook_status_v1";
 const ORDER_STATE_KEY_PREFIX: &str = "sorafs_orderbook_order_v1_";
@@ -93,7 +91,7 @@ const STATE_LIMITS: DecodeLimits = DecodeLimits::new(
     STATE_MAX_BYTES * 2,
     64,
 );
-
+type OrderbookQueryCurrent = crate::smartcontracts::isi::query::SingularQueryCurrentAllocation;
 #[derive(Clone, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
 struct OrderbookPersistedEventV1 {
     sequence: u64,
@@ -101,24 +99,20 @@ struct OrderbookPersistedEventV1 {
     event_index: u32,
     event: SorafsOrderbookLedgerEvent,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
 struct OrderbookEventJournalHeadV1 {
     last_sequence: u64,
     last_target_block_height: u64,
     last_event_index: u32,
 }
-
 fn invalid_parameter(message: impl Into<String>) -> InstructionExecutionError {
     InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
         message.into(),
     ))
 }
-
 fn corrupt_state(message: impl Into<String>) -> InstructionExecutionError {
     InstructionExecutionError::InvariantViolation(message.into().into())
 }
-
 #[allow(clippy::too_many_arguments)]
 fn emit_orderbook_event(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -252,7 +246,6 @@ fn emit_orderbook_event(
         .emit_events(Some(SorafsGatewayEvent::OrderbookLedger(event)));
     Ok(())
 }
-
 fn has_permission(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -267,14 +260,12 @@ fn has_permission(
     {
         return true;
     }
-
     state_transaction
         .world
         .account_roles_iter(authority)
         .filter_map(|role_id| state_transaction.world.roles.get(role_id))
         .any(|role| role.permissions().any(|candidate| candidate == &required))
 }
-
 fn require_permission(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -288,61 +279,71 @@ fn require_permission(
         )))
     }
 }
-
 fn policy_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| StatePath::from_str(POLICY_STATE_KEY).expect("static state key is valid"))
 }
-
 fn status_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| StatePath::from_str(STATUS_STATE_KEY).expect("static state key is valid"))
 }
-
 fn digest_key(prefix: &str, digest: [u8; 32]) -> StatePath {
     StatePath::from_str(&format!("{prefix}{}", hex::encode(digest)))
         .expect("static prefix plus lowercase hex is a valid state key")
 }
-
 fn order_key(order_id: [u8; 32]) -> StatePath {
     digest_key(ORDER_STATE_KEY_PREFIX, order_id)
 }
-
 fn receipt_key(receipt_id: [u8; 32]) -> StatePath {
     digest_key(RECEIPT_STATE_KEY_PREFIX, receipt_id)
 }
-
 fn receipt_index_key(channel_id: [u8; 32]) -> StatePath {
     digest_key(RECEIPT_INDEX_KEY_PREFIX, channel_id)
 }
-
 fn trade_key(trade_id: [u8; 32]) -> StatePath {
     digest_key(TRADE_STATE_KEY_PREFIX, trade_id)
 }
-
 fn channel_key(channel_id: [u8; 32]) -> StatePath {
     digest_key(CHANNEL_STATE_KEY_PREFIX, channel_id)
 }
-
+fn parse_query_digest_key(
+    key: &StatePath,
+    prefix: &str,
+    label: &str,
+) -> Result<[u8; 32], QueryExecutionFail> {
+    let suffix = key
+        .as_ref()
+        .strip_prefix(prefix)
+        .filter(|suffix| suffix.len() == 64)
+        .ok_or_else(|| {
+            QueryExecutionFail::Conversion(format!(
+                "authoritative orderbook {label} key has an invalid digest suffix"
+            ))
+        })?;
+    let mut digest = [0_u8; 32];
+    hex::decode_to_slice(suffix, &mut digest).map_err(|error| {
+        QueryExecutionFail::Conversion(format!(
+            "authoritative orderbook {label} key has invalid hex: {error}"
+        ))
+    })?;
+    Ok(digest)
+}
 fn event_key(sequence: u64) -> StatePath {
     StatePath::from_str(&format!("{EVENT_STATE_KEY_PREFIX}{sequence:016x}"))
         .expect("static prefix plus fixed-width lowercase hex is a valid state key")
 }
-
 fn event_journal_head_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| {
         StatePath::from_str(EVENT_JOURNAL_HEAD_STATE_KEY).expect("static state key is valid")
     })
 }
-
 fn nonce_key(owner: &AccountId) -> StatePath {
     let mut hasher = blake3::Hasher::new();
     hasher.update(NONCE_KEY_DOMAIN_V1);
     hasher.update(owner.to_string().as_bytes());
     digest_key(NONCE_STATE_KEY_PREFIX, *hasher.finalize().as_bytes())
 }
-
 fn encode_state<T: norito::core::NoritoSerialize>(
     value: &T,
     label: &str,
@@ -350,27 +351,113 @@ fn encode_state<T: norito::core::NoritoSerialize>(
     norito::to_bytes(value)
         .map_err(|error| corrupt_state(format!("failed to encode {label}: {error}")))
 }
-
 fn decode_state<T>(bytes: &[u8], label: &str) -> Result<T, InstructionExecutionError>
 where
     for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
 {
+    decode_state_measured(bytes, label).map(|(value, _)| value)
+}
+fn decode_orderbook_payload<T>(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8], DecodeLimits) -> Result<T, OrderbookPayloadDecodeError>,
+    legacy_error: impl FnOnce(OrderbookPayloadDecodeError) -> InstructionExecutionError,
+) -> Result<T, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
+    decode_orderbook_payload_for_current(bytes, &mut current, decode, legacy_error)
+}
+fn decode_orderbook_payload_for_current<T>(
+    bytes: &[u8],
+    current: &mut OrderbookQueryCurrent,
+    decode: impl FnOnce(&[u8], DecodeLimits) -> Result<T, OrderbookPayloadDecodeError>,
+    legacy_error: impl FnOnce(OrderbookPayloadDecodeError) -> InstructionExecutionError,
+) -> Result<T, InstructionExecutionError> {
+    let limits = current
+        .decode_limits(bytes.len(), ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1)
+        .map_err(InstructionExecutionError::Query)?;
+    let (value, usage) =
+        norito::core::with_decode_limits_measured(limits, || decode(bytes, limits));
+    let value = value.map_err(|error| {
+        if crate::smartcontracts::isi::query::singular_query_limits_active()
+            && error.is_decode_resource_limit()
+        {
+            InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit)
+        } else {
+            legacy_error(error)
+        }
+    })?;
+    current
+        .add_nested(usage.total_allocated_bytes())
+        .map_err(InstructionExecutionError::Query)?;
+    Ok(value)
+}
+fn decode_state_measured<T>(
+    bytes: &[u8],
+    label: &str,
+) -> Result<(T, usize), InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    ensure_state_size(bytes, label)?;
+    let limits =
+        crate::smartcontracts::isi::query::singular_query_decode_limits(bytes.len(), STATE_LIMITS)
+            .map_err(InstructionExecutionError::Query)?;
+    decode_state_with_limits(bytes, label, limits)
+}
+fn decode_state_for_current<T>(
+    bytes: &[u8],
+    label: &str,
+    current: &mut OrderbookQueryCurrent,
+) -> Result<T, InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    ensure_state_size(bytes, label)?;
+    let limits = current
+        .decode_limits(bytes.len(), STATE_LIMITS)
+        .map_err(InstructionExecutionError::Query)?;
+    let (value, allocated) = decode_state_with_limits(bytes, label, limits)?;
+    current
+        .add_nested(allocated)
+        .map_err(InstructionExecutionError::Query)?;
+    Ok(value)
+}
+fn decode_state_with_limits<T>(
+    bytes: &[u8],
+    label: &str,
+    limits: DecodeLimits,
+) -> Result<(T, usize), InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    let (value, usage) = norito::core::with_decode_limits_measured(limits, || {
+        decode_from_bytes_with_limits::<T>(bytes, limits)
+    });
+    let value = value.map_err(|error| {
+        if crate::smartcontracts::isi::query::singular_query_limits_active()
+            && error.is_decode_resource_limit()
+        {
+            InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit)
+        } else {
+            corrupt_state(format!("failed to decode {label}: {error}"))
+        }
+    })?;
+    norito::verify_exact_frame(&value, bytes).map_err(|error| {
+        if matches!(error, norito::Error::NonCanonicalEncoding) {
+            corrupt_state(format!("{label} state is not exact canonical Norito"))
+        } else {
+            corrupt_state(format!("failed to encode {label}: {error}"))
+        }
+    })?;
+    Ok((value, usage.total_allocated_bytes()))
+}
+fn ensure_state_size(bytes: &[u8], label: &str) -> Result<(), InstructionExecutionError> {
     if bytes.len() > STATE_MAX_BYTES {
         return Err(corrupt_state(format!(
             "{label} state exceeds {STATE_MAX_BYTES} bytes"
         )));
     }
-    let value = decode_from_bytes_with_limits::<T>(bytes, STATE_LIMITS)
-        .map_err(|error| corrupt_state(format!("failed to decode {label}: {error}")))?;
-    let canonical = encode_state(&value, label)?;
-    if canonical != bytes {
-        return Err(corrupt_state(format!(
-            "{label} state is not exact canonical Norito"
-        )));
-    }
-    Ok(value)
+    Ok(())
 }
-
 fn validate_persisted_event(
     record: &OrderbookPersistedEventV1,
     expected_sequence: u64,
@@ -463,7 +550,6 @@ fn validate_persisted_event(
     }
     Ok(())
 }
-
 fn validate_event_successor(
     previous: Option<&OrderbookPersistedEventV1>,
     current: &OrderbookPersistedEventV1,
@@ -503,10 +589,17 @@ fn validate_event_successor(
         )),
     }
 }
-
 fn read_persisted_event(
     world: &impl WorldReadOnly,
     sequence: u64,
+) -> Result<Option<OrderbookPersistedEventV1>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
+    read_persisted_event_with_current(world, sequence, &mut current)
+}
+fn read_persisted_event_with_current(
+    world: &impl WorldReadOnly,
+    sequence: u64,
+    current: &mut OrderbookQueryCurrent,
 ) -> Result<Option<OrderbookPersistedEventV1>, InstructionExecutionError> {
     if sequence == 0 {
         return Err(corrupt_state(
@@ -516,24 +609,26 @@ fn read_persisted_event(
     let Some(bytes) = world.smart_contract_state().get(&event_key(sequence)) else {
         return Ok(None);
     };
-    let record: OrderbookPersistedEventV1 = decode_state(bytes, "orderbook committed event")?;
+    let record: OrderbookPersistedEventV1 =
+        decode_state_for_current(bytes, "orderbook committed event", current)?;
     validate_persisted_event(&record, sequence)?;
     Ok(Some(record))
 }
-
 fn read_event_journal_head(
     world: &impl WorldReadOnly,
 ) -> Result<Option<OrderbookEventJournalHeadV1>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let Some(bytes) = world.smart_contract_state().get(event_journal_head_key()) else {
         return Ok(None);
     };
-    let head: OrderbookEventJournalHeadV1 = decode_state(bytes, "orderbook event journal head")?;
+    let head: OrderbookEventJournalHeadV1 =
+        decode_state_for_current(bytes, "orderbook event journal head", &mut current)?;
     if head.last_sequence == 0 || head.last_target_block_height == 0 {
         return Err(corrupt_state(
             "stored orderbook event journal head is invalid",
         ));
     }
-    let record = read_persisted_event(world, head.last_sequence)?
+    let record = read_persisted_event_with_current(world, head.last_sequence, &mut current)?
         .ok_or_else(|| corrupt_state("orderbook event journal head references a missing event"))?;
     if record.target_block_height != head.last_target_block_height
         || record.event_index != head.last_event_index
@@ -547,17 +642,17 @@ fn read_event_journal_head(
     } else {
         let predecessor_sequence = head.last_sequence - 1;
         Some(
-            read_persisted_event(world, predecessor_sequence)?.ok_or_else(|| {
-                corrupt_state(format!(
-                    "orderbook event journal is missing terminal predecessor sequence {predecessor_sequence}"
-                ))
-            })?,
+            read_persisted_event_with_current(world, predecessor_sequence, &mut current)?
+                .ok_or_else(|| {
+                    corrupt_state(format!(
+                        "orderbook event journal is missing terminal predecessor sequence {predecessor_sequence}"
+                    ))
+                })?,
         )
     };
     validate_event_successor(predecessor.as_ref(), &record)?;
     Ok(Some(head))
 }
-
 fn ensure_no_event_after_head(
     world: &impl WorldReadOnly,
     head: Option<OrderbookEventJournalHeadV1>,
@@ -569,7 +664,7 @@ fn ensure_no_event_after_head(
         .range(prefix_start..)
         .next()
         .and_then(|(key, _)| {
-            key.to_string()
+            key.as_ref()
                 .starts_with(EVENT_STATE_KEY_PREFIX)
                 .then_some(key)
         });
@@ -592,8 +687,7 @@ fn ensure_no_event_after_head(
         |head| event_key(head.last_sequence),
     );
     for (key, _) in world.smart_contract_state().range(start..) {
-        let rendered = key.to_string();
-        if !rendered.starts_with(EVENT_STATE_KEY_PREFIX) {
+        if !key.as_ref().starts_with(EVENT_STATE_KEY_PREFIX) {
             break;
         }
         if head.is_some_and(|head| *key == event_key(head.last_sequence)) {
@@ -605,7 +699,6 @@ fn ensure_no_event_after_head(
     }
     Ok(())
 }
-
 fn block_time_unix(
     state_transaction: &StateTransaction<'_, '_>,
 ) -> Result<u64, InstructionExecutionError> {
@@ -617,7 +710,6 @@ fn block_time_unix(
     }
     Ok(now)
 }
-
 fn read_policy(
     world: &impl WorldReadOnly,
 ) -> Result<Option<OrderbookAdmissionPolicyRecord>, InstructionExecutionError> {
@@ -640,7 +732,6 @@ fn read_policy(
     }
     Ok(Some(record))
 }
-
 fn read_status(
     world: &impl WorldReadOnly,
 ) -> Result<Option<OrderbookLedgerStatusV1>, InstructionExecutionError> {
@@ -669,7 +760,6 @@ fn read_status(
     }
     Ok(Some(status))
 }
-
 fn active_status(
     state_transaction: &StateTransaction<'_, '_>,
     now: u64,
@@ -683,18 +773,15 @@ fn active_status(
     }
     Ok(status)
 }
-
 fn encode_status(status: &OrderbookLedgerStatusV1) -> Result<Vec<u8>, InstructionExecutionError> {
     encode_state(status, "orderbook ledger status")
 }
-
 fn active_order_count(status: &OrderbookLedgerStatusV1) -> Result<u64, InstructionExecutionError> {
     status
         .open_orders
         .checked_add(status.partially_filled_orders)
         .ok_or_else(|| corrupt_state("orderbook active-order counter overflow"))
 }
-
 fn advance_book_revision(
     status: &mut OrderbookLedgerStatusV1,
 ) -> Result<u64, InstructionExecutionError> {
@@ -704,7 +791,6 @@ fn advance_book_revision(
         .ok_or_else(|| corrupt_state("orderbook book revision overflow"))?;
     Ok(status.book_revision)
 }
-
 fn active_policy(
     state_transaction: &StateTransaction<'_, '_>,
     supplied_digest: [u8; 32],
@@ -726,7 +812,6 @@ fn active_policy(
     }
     Ok((record, now))
 }
-
 fn require_governed_orderbook_authority(
     authority: &AccountId,
     governed_authority: &AccountId,
@@ -739,7 +824,6 @@ fn require_governed_orderbook_authority(
     }
     Ok(())
 }
-
 fn canonical_owner(
     owner_bytes: &[u8],
     authority: &AccountId,
@@ -765,7 +849,6 @@ fn canonical_owner(
     }
     Ok(owner)
 }
-
 fn ensure_payload_signer(
     authority: &AccountId,
     signature: &OrderbookSignatureV1,
@@ -790,7 +873,6 @@ fn ensure_payload_signer(
     }
     Ok(())
 }
-
 fn read_nonce(
     world: &impl WorldReadOnly,
     owner: &AccountId,
@@ -807,7 +889,6 @@ fn read_nonce(
     }
     Ok(Some(record))
 }
-
 fn ensure_nonce_advances(
     world: &impl WorldReadOnly,
     owner: &AccountId,
@@ -823,7 +904,6 @@ fn ensure_nonce_advances(
     }
     Ok(())
 }
-
 fn write_nonce(
     state_transaction: &mut StateTransaction<'_, '_>,
     owner: &AccountId,
@@ -840,16 +920,18 @@ fn write_nonce(
         .insert(nonce_key(owner), encoded);
     Ok(())
 }
-
 fn read_order(
     world: &impl WorldReadOnly,
     order_id: [u8; 32],
 ) -> Result<Option<OrderbookOrderRecord>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let key = order_key(order_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
     };
-    let record: OrderbookOrderRecord = decode_state(bytes, "orderbook order")?;
+    let record: OrderbookOrderRecord =
+        decode_state_for_current(bytes, "orderbook order", &mut current)?;
+    let record_resident_bytes = current.resident_bytes();
     if record.order_id != order_id
         || record.order_id == [0; 32]
         || record.admitted_policy_digest == [0; 32]
@@ -859,8 +941,12 @@ fn read_order(
     {
         return Err(corrupt_state("stored orderbook order metadata is invalid"));
     }
-    let order = decode_order_request_v1(&record.canonical_order)
-        .map_err(|error| corrupt_state(format!("invalid stored order payload: {error}")))?;
+    let order = decode_orderbook_payload_for_current(
+        &record.canonical_order,
+        &mut current,
+        decode_order_request_v1_with_limits,
+        |error| corrupt_state(format!("invalid stored order payload: {error}")),
+    )?;
     verify_order_request_signature_v1(&order)
         .map_err(|error| corrupt_state(format!("invalid stored order signature: {error}")))?;
     ensure_payload_signer(&record.owner, &order.signature).map_err(|error| {
@@ -873,13 +959,13 @@ fn read_order(
             "stored order expiry is not later than its admission timestamp",
         ));
     }
-    let owner_literal = core::str::from_utf8(&order.owner_account)
+    core::str::from_utf8(&order.owner_account)
         .map_err(|_| corrupt_state("stored order owner is not UTF-8"))?;
-    let owner = AccountId::parse_encoded(owner_literal)
-        .map_err(|error| corrupt_state(format!("invalid stored order owner: {error}")))?;
-    if owner.canonical().as_bytes() != order.owner_account
-        || owner.account_id().subject_id() != record.owner.subject_id()
-        || order.order_id != record.order_id
+    if !orderbook_current_memory::owner_literal_matches_for_current(
+        &record.owner,
+        &order.owner_account,
+        &mut current,
+    )? || order.order_id != record.order_id
     {
         return Err(corrupt_state(
             "stored order payload does not match authoritative order metadata",
@@ -938,9 +1024,17 @@ fn read_order(
             "stored orderbook order lifecycle state is inconsistent",
         ));
     }
+    let order_nonce = order.nonce;
+    drop(order);
+    current = OrderbookQueryCurrent::new(record_resident_bytes)
+        .map_err(InstructionExecutionError::Query)?;
     if let Some(canonical_cancel) = record.canonical_cancel.as_ref() {
-        let cancel = decode_order_cancel_v1(canonical_cancel)
-            .map_err(|error| corrupt_state(format!("invalid stored cancellation: {error}")))?;
+        let cancel = decode_orderbook_payload_for_current(
+            canonical_cancel,
+            &mut current,
+            decode_order_cancel_v1_with_limits,
+            |error| corrupt_state(format!("invalid stored cancellation: {error}")),
+        )?;
         verify_order_cancel_signature_v1(&cancel).map_err(|error| {
             corrupt_state(format!("invalid stored cancellation signature: {error}"))
         })?;
@@ -949,15 +1043,14 @@ fn read_order(
                 "stored cancellation signer does not match its authoritative owner: {error}"
             ))
         })?;
-        let cancel_owner_literal = core::str::from_utf8(&cancel.owner_account)
+        core::str::from_utf8(&cancel.owner_account)
             .map_err(|_| corrupt_state("stored cancellation owner is not UTF-8"))?;
-        let cancel_owner = AccountId::parse_encoded(cancel_owner_literal).map_err(|error| {
-            corrupt_state(format!("invalid stored cancellation owner: {error}"))
-        })?;
-        if cancel_owner.canonical().as_bytes() != cancel.owner_account
-            || cancel_owner.account_id().subject_id() != record.owner.subject_id()
-            || cancel.order_id != record.order_id
-            || cancel.nonce <= order.nonce
+        if !orderbook_current_memory::owner_literal_matches_for_current(
+            &record.owner,
+            &cancel.owner_account,
+            &mut current,
+        )? || cancel.order_id != record.order_id
+            || cancel.nonce <= order_nonce
             || record
                 .cancelled_at_unix
                 .is_none_or(|cancelled_at| cancelled_at < record.admitted_at_unix)
@@ -969,7 +1062,6 @@ fn read_order(
     }
     Ok(Some(record))
 }
-
 fn validate_order_policy(
     order: &OrderRequestV1,
     policy: &OrderbookAdmissionPolicyRecord,
@@ -1028,7 +1120,6 @@ fn validate_order_policy(
     }
     Ok(())
 }
-
 fn provider_binding_is_current(
     world: &impl WorldReadOnly,
     provider_id: ProviderId,
@@ -1039,7 +1130,6 @@ fn provider_binding_is_current(
         .get(&provider_id)
         .is_some_and(|registered| registered.subject_id() == owner.subject_id())
 }
-
 fn provider_advert_is_eligible(
     world: &impl WorldReadOnly,
     provider_id: ProviderId,
@@ -1053,16 +1143,24 @@ fn provider_advert_is_eligible(
                     && account.lifecycle_stage != ReserveLifecycleStage::Default
         )
 }
-
 fn read_trade(
     world: &impl WorldReadOnly,
     trade_id: [u8; 32],
+) -> Result<Option<OrderbookTradeRecord>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
+    read_trade_with_current(world, trade_id, &mut current)
+}
+fn read_trade_with_current(
+    world: &impl WorldReadOnly,
+    trade_id: [u8; 32],
+    current: &mut OrderbookQueryCurrent,
 ) -> Result<Option<OrderbookTradeRecord>, InstructionExecutionError> {
     let key = trade_key(trade_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
     };
-    let record: OrderbookTradeRecord = decode_state(bytes, "orderbook trade")?;
+    let record: OrderbookTradeRecord = decode_state_for_current(bytes, "orderbook trade", current)?;
+    let record_resident_bytes = current.resident_bytes();
     if record.trade_id != trade_id
         || record.trade_id == [0; 32]
         || record.maker_order_id == [0; 32]
@@ -1075,7 +1173,12 @@ fn read_trade(
     {
         return Err(corrupt_state("stored orderbook trade metadata is invalid"));
     }
-    let trade: TradeEventV1 = decode_state(&record.canonical_trade, "orderbook trade payload")?;
+    let trade = decode_orderbook_payload_for_current(
+        &record.canonical_trade,
+        current,
+        decode_trade_event_v1_with_limits,
+        |error| corrupt_state(format!("invalid stored orderbook trade: {error}")),
+    )?;
     trade
         .validate()
         .map_err(|error| corrupt_state(format!("invalid stored orderbook trade: {error}")))?;
@@ -1092,19 +1195,22 @@ fn read_trade(
             "stored orderbook trade payload does not match authoritative metadata",
         ));
     }
+    drop(trade);
+    *current = OrderbookQueryCurrent::new(record_resident_bytes)
+        .map_err(InstructionExecutionError::Query)?;
     Ok(Some(record))
 }
-
 fn read_channel(
     world: &impl WorldReadOnly,
     channel_id: [u8; 32],
 ) -> Result<Option<OrderbookSettlementChannelRecord>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let key = channel_key(channel_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
     };
     let record: OrderbookSettlementChannelRecord =
-        decode_state(bytes, "orderbook settlement channel")?;
+        decode_state_for_current(bytes, "orderbook settlement channel", &mut current)?;
     let lifecycle_is_consistent = match record.status {
         OrderbookSettlementChannelStatusV1::Open => {
             record.remaining_bytes > 0 && !record.remaining_xor_locked.is_zero()
@@ -1139,15 +1245,23 @@ fn read_channel(
             "stored orderbook settlement channel is inconsistent",
         ));
     }
-    let trade = read_trade(world, record.trade_id)?
+    let trade = read_trade_with_current(world, record.trade_id, &mut current)?
         .ok_or_else(|| corrupt_state("stored orderbook channel references a missing trade"))?;
     if trade.channel_id != record.channel_id {
         return Err(corrupt_state(
             "stored orderbook channel does not match its trade",
         ));
     }
-    let trade_payload: TradeEventV1 =
-        decode_state(&trade.canonical_trade, "orderbook channel trade payload")?;
+    let trade_payload = decode_orderbook_payload_for_current(
+        &trade.canonical_trade,
+        &mut current,
+        decode_trade_event_v1_with_limits,
+        |error| {
+            corrupt_state(format!(
+                "invalid stored orderbook channel trade payload: {error}"
+            ))
+        },
+    )?;
     let expected_total_bytes = trade_payload
         .filled_gib
         .checked_mul(BYTES_PER_GIB)
@@ -1170,19 +1284,26 @@ fn read_channel(
             "stored orderbook channel economics do not match its immutable trade",
         ));
     }
+    drop(trade_payload);
+    drop(trade);
     Ok(Some(record))
 }
-
 fn read_receipt(
     world: &impl WorldReadOnly,
     receipt_id: [u8; 32],
 ) -> Result<Option<OrderbookSettlementReceiptRecord>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let key = receipt_key(receipt_id);
-    let Some(bytes) = world.smart_contract_state().get(&key) else {
+    let decode_record = |current: &mut OrderbookQueryCurrent| {
+        let Some(bytes) = world.smart_contract_state().get(&key) else {
+            return Ok(None);
+        };
+        decode_state_for_current(bytes, "orderbook settlement receipt", current).map(Some)
+    };
+    let Some(record): Option<OrderbookSettlementReceiptRecord> = decode_record(&mut current)?
+    else {
         return Ok(None);
     };
-    let record: OrderbookSettlementReceiptRecord =
-        decode_state(bytes, "orderbook settlement receipt")?;
     if record.receipt_id != receipt_id
         || record.receipt_id == [0; 32]
         || record.channel_id == [0; 32]
@@ -1194,18 +1315,15 @@ fn read_receipt(
             "stored orderbook settlement receipt metadata is invalid",
         ));
     }
-    let receipt = decode_settlement_receipt_v1(&record.canonical_receipt)
-        .map_err(|error| corrupt_state(format!("invalid stored settlement receipt: {error}")))?;
+    let receipt = decode_orderbook_payload_for_current(
+        &record.canonical_receipt,
+        &mut current,
+        decode_settlement_receipt_v1_with_limits,
+        |error| corrupt_state(format!("invalid stored settlement receipt: {error}")),
+    )?;
     verify_settlement_receipt_signature_v1(&receipt).map_err(|error| {
         corrupt_state(format!(
             "invalid stored settlement receipt signature: {error}"
-        ))
-    })?;
-    let channel = read_channel(world, record.channel_id)?
-        .ok_or_else(|| corrupt_state("stored settlement receipt references a missing channel"))?;
-    ensure_payload_signer(&channel.provider, &receipt.settlement_signature).map_err(|error| {
-        corrupt_state(format!(
-            "stored settlement signer does not match its channel provider: {error}"
         ))
     })?;
     if receipt.receipt_id != record.receipt_id
@@ -1216,31 +1334,75 @@ fn read_receipt(
             "stored settlement receipt payload does not match authoritative metadata",
         ));
     }
-    let index = read_receipt_index(world, record.channel_id)?.ok_or_else(|| {
+    let channel_id = record.channel_id;
+    let trade_id = record.trade_id;
+    let receipt_range = receipt.range;
+    let receipt_issued_at_unix = receipt.issued_at_unix;
+    let signer_public_key: [u8; 32] = receipt
+        .settlement_signature
+        .public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| corrupt_state("stored settlement receipt signer key is not Ed25519-sized"))?;
+    // Only compact, protocol-fixed receipt facts are needed by the related-state
+    // checks below. Release both decoded source values before reading a channel
+    // or its potentially large receipt index.
+    drop(receipt);
+    drop(record);
+    current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
+    let channel = read_channel(world, channel_id)?
+        .ok_or_else(|| corrupt_state("stored settlement receipt references a missing channel"))?;
+    let provider_key = channel.provider.try_signatory().ok_or_else(|| {
+        corrupt_state("stored settlement channel provider is not a single-signatory account")
+    })?;
+    let (provider_algorithm, provider_public_key) = provider_key
+        .try_to_bytes()
+        .map_err(|error| corrupt_state(format!("invalid channel provider public key: {error}")))?;
+    if provider_algorithm != Algorithm::Ed25519
+        || provider_public_key != signer_public_key.as_slice()
+    {
+        return Err(corrupt_state(
+            "stored settlement signer does not match its channel provider",
+        ));
+    }
+    drop(channel);
+    let index = read_receipt_index(world, channel_id)?.ok_or_else(|| {
         corrupt_state("stored settlement receipt has no authoritative channel index")
     })?;
     let indexed_range = index
         .ranges
         .iter()
-        .find(|range| range.receipt_id == record.receipt_id)
+        .find(|range| range.receipt_id == receipt_id)
+        .copied()
         .ok_or_else(|| {
             corrupt_state("stored settlement receipt is absent from its channel index")
         })?;
-    if index.trade_id != record.trade_id
-        || indexed_range.start != receipt.range.start
-        || indexed_range.end != receipt.range.end
-        || indexed_range.issued_at_unix != receipt.issued_at_unix
+    if index.trade_id != trade_id
+        || indexed_range.start != receipt_range.start
+        || indexed_range.end != receipt_range.end
+        || indexed_range.issued_at_unix != receipt_issued_at_unix
     {
         return Err(corrupt_state(
             "stored settlement receipt does not match its channel index",
         ));
     }
+    drop(index);
+    let record = decode_record(&mut current)?.ok_or_else(|| {
+        corrupt_state("stored settlement receipt disappeared during its immutable read")
+    })?;
     Ok(Some(record))
 }
-
 fn validate_receipt_index(
     index: &OrderbookSettlementIndexRecord,
     channel_id: [u8; 32],
+) -> Result<(), InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
+    validate_receipt_index_with_current(index, channel_id, &mut current)
+}
+fn validate_receipt_index_with_current(
+    index: &OrderbookSettlementIndexRecord,
+    channel_id: [u8; 32],
+    current: &mut OrderbookQueryCurrent,
 ) -> Result<(), InstructionExecutionError> {
     if index.channel_id != channel_id
         || index.channel_id == [0; 32]
@@ -1252,11 +1414,12 @@ fn validate_receipt_index(
             "stored orderbook receipt index header is invalid",
         ));
     }
+    let mut receipt_ids = current
+        .vec_with_capacity::<[u8; 32]>(index.ranges.len())
+        .map_err(InstructionExecutionError::Query)?;
     let mut previous: Option<&OrderbookSettlementRangeRecord> = None;
-    let mut receipt_ids = std::collections::BTreeSet::new();
     for range in &index.ranges {
         if range.receipt_id == [0; 32]
-            || !receipt_ids.insert(range.receipt_id)
             || range.start >= range.end
             || range.issued_at_unix == 0
             || previous.is_some_and(|prior| {
@@ -1269,31 +1432,39 @@ fn validate_receipt_index(
                 "stored orderbook receipt index is unsorted, overlapping, or malformed",
             ));
         }
+        receipt_ids
+            .push(range.receipt_id)
+            .map_err(InstructionExecutionError::Query)?;
         previous = Some(range);
+    }
+    let mut receipt_ids = receipt_ids.into_vec();
+    receipt_ids.sort_unstable();
+    if receipt_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(corrupt_state(
+            "stored orderbook receipt index is unsorted, overlapping, or malformed",
+        ));
     }
     Ok(())
 }
-
 fn read_receipt_index(
     world: &impl WorldReadOnly,
     channel_id: [u8; 32],
 ) -> Result<Option<OrderbookSettlementIndexRecord>, InstructionExecutionError> {
+    let mut current = OrderbookQueryCurrent::new(0).map_err(InstructionExecutionError::Query)?;
     let key = receipt_index_key(channel_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
     };
     let index: OrderbookSettlementIndexRecord =
-        decode_state(bytes, "orderbook settlement receipt index")?;
-    validate_receipt_index(&index, channel_id)?;
+        decode_state_for_current(bytes, "orderbook settlement receipt index", &mut current)?;
+    validate_receipt_index_with_current(&index, channel_id, &mut current)?;
     Ok(Some(index))
 }
-
 #[derive(Clone)]
 struct WorkingLedgerOrder {
     record: OrderbookOrderRecord,
     order: OrderRequestV1,
 }
-
 struct PlannedFill {
     trade: TradeEventV1,
     trade_record: OrderbookTradeRecord,
@@ -1301,7 +1472,6 @@ struct PlannedFill {
     bid_order_id: [u8; 32],
     escrow_amount: Quantity,
 }
-
 fn load_active_orders(
     world: &impl WorldReadOnly,
 ) -> Result<Vec<WorkingLedgerOrder>, InstructionExecutionError> {
@@ -1332,8 +1502,11 @@ fn load_active_orders(
                 "authoritative orderbook contains duplicate admission sequences",
             ));
         }
-        let mut order = decode_order_request_v1(&record.canonical_order)
-            .map_err(|error| corrupt_state(format!("invalid stored order: {error}")))?;
+        let mut order = decode_orderbook_payload(
+            &record.canonical_order,
+            decode_order_request_v1_with_limits,
+            |error| corrupt_state(format!("invalid stored order: {error}")),
+        )?;
         order.remaining_gib = record.remaining_gib;
         active.push(WorkingLedgerOrder { record, order });
         if active.len() > ORDERBOOK_MAX_OPEN_ORDERS_V1 as usize {
@@ -1344,7 +1517,6 @@ fn load_active_orders(
     }
     Ok(active)
 }
-
 fn best_crossing_pair(
     orders: &[WorkingLedgerOrder],
     excluded_order_ids: &BTreeSet<[u8; 32]>,
@@ -1357,7 +1529,6 @@ fn best_crossing_pair(
         &mut MatchCandidateWorkV1::default(),
     )
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MatchCandidateWorkV1 {
     order_filter_visits: usize,
@@ -1366,7 +1537,6 @@ struct MatchCandidateWorkV1 {
     alternative_ask_visits: usize,
     bid_candidate_visits: usize,
 }
-
 fn best_crossing_pair_with_work(
     orders: &[WorkingLedgerOrder],
     excluded_order_ids: &BTreeSet<[u8; 32]>,
@@ -1428,7 +1598,6 @@ fn best_crossing_pair_with_work(
                         .cmp(&orders[*rhs].record.order_id)
                 })
         });
-
         let Some(first_ask) = asks.first().copied() else {
             continue;
         };
@@ -1437,7 +1606,6 @@ fn best_crossing_pair_with_work(
             work.alternative_ask_visits = work.alternative_ask_visits.saturating_add(1);
             orders[*ask].record.owner.subject_id() != first_ask_owner
         });
-
         for bid in bids {
             work.bid_candidate_visits = work.bid_candidate_visits.saturating_add(1);
             if orders[bid].order.price_per_gib < orders[first_ask].order.price_per_gib {
@@ -1460,7 +1628,6 @@ fn best_crossing_pair_with_work(
     }
     None
 }
-
 fn transition_filled_order(
     entry: &mut WorkingLedgerOrder,
     remaining_gib: u64,
@@ -1504,7 +1671,6 @@ fn transition_filled_order(
     }
     Ok(())
 }
-
 fn validate_fill_custody(
     state_transaction: &StateTransaction<'_, '_>,
     orders: &[WorkingLedgerOrder],
@@ -1581,7 +1747,6 @@ fn validate_fill_custody(
     }
     Ok(())
 }
-
 fn validate_active_order_bindings(
     state_transaction: &StateTransaction<'_, '_>,
     orders: &[WorkingLedgerOrder],
@@ -1634,7 +1799,6 @@ fn validate_active_order_bindings(
     }
     Ok(())
 }
-
 impl Execute for SetSorafsOrderbookPolicy {
     fn execute(
         self,
@@ -1649,7 +1813,6 @@ impl Execute for SetSorafsOrderbookPolicy {
         let digest = self.policy.digest().map_err(|error| {
             invalid_parameter(format!("failed to digest orderbook policy: {error}"))
         })?;
-
         let current_policy = read_policy(state_transaction.world())?;
         let initial_status = match current_policy.as_ref() {
             None => {
@@ -1706,7 +1869,6 @@ impl Execute for SetSorafsOrderbookPolicy {
                 None
             }
         };
-
         let record = OrderbookAdmissionPolicyRecord {
             policy: self.policy,
             policy_digest: digest,
@@ -1744,18 +1906,21 @@ impl Execute for SetSorafsOrderbookPolicy {
         Ok(())
     }
 }
-
 impl Execute for SubmitSorafsOrderbookOrder {
     fn execute(
         self,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        let order = decode_order_request_v1(&self.order_payload).map_err(|error| {
-            invalid_parameter(format!(
-                "invalid canonical orderbook order payload: {error}"
-            ))
-        })?;
+        let order = decode_orderbook_payload(
+            &self.order_payload,
+            decode_order_request_v1_with_limits,
+            |error| {
+                invalid_parameter(format!(
+                    "invalid canonical orderbook order payload: {error}"
+                ))
+            },
+        )?;
         verify_order_request_signature_v1(&order)
             .map_err(|error| invalid_parameter(format!("invalid order signature: {error}")))?;
         let (policy, now) = active_policy(state_transaction, self.policy_digest)?;
@@ -1842,7 +2007,6 @@ impl Execute for SubmitSorafsOrderbookOrder {
             .checked_add(1)
             .ok_or_else(|| corrupt_state("orderbook open-order counter overflow"))?;
         status.updated_at_unix = now;
-
         let record = OrderbookOrderRecord {
             order_id: order.order_id,
             owner: owner.clone(),
@@ -1902,18 +2066,21 @@ impl Execute for SubmitSorafsOrderbookOrder {
         Ok(())
     }
 }
-
 impl Execute for CancelSorafsOrderbookOrder {
     fn execute(
         self,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        let cancel = decode_order_cancel_v1(&self.cancel_payload).map_err(|error| {
-            invalid_parameter(format!(
-                "invalid canonical order cancellation payload: {error}"
-            ))
-        })?;
+        let cancel = decode_orderbook_payload(
+            &self.cancel_payload,
+            decode_order_cancel_v1_with_limits,
+            |error| {
+                invalid_parameter(format!(
+                    "invalid canonical order cancellation payload: {error}"
+                ))
+            },
+        )?;
         verify_order_cancel_signature_v1(&cancel).map_err(|error| {
             invalid_parameter(format!("invalid cancellation signature: {error}"))
         })?;
@@ -1936,7 +2103,6 @@ impl Execute for CancelSorafsOrderbookOrder {
             return Err(invalid_parameter("order is not cancellable"));
         }
         ensure_nonce_advances(state_transaction.world(), &owner, cancel.nonce)?;
-
         match cancel.reason {
             OrderCancelReasonV1::Expired => {
                 return Err(invalid_parameter(
@@ -1952,7 +2118,6 @@ impl Execute for CancelSorafsOrderbookOrder {
             }
             _ => {}
         }
-
         let mut status = active_status(state_transaction, now)?;
         match record.status {
             OrderbookOrderStatusV1::Open => {
@@ -1975,7 +2140,6 @@ impl Execute for CancelSorafsOrderbookOrder {
             .ok_or_else(|| corrupt_state("orderbook cancelled-order counter overflow"))?;
         advance_book_revision(&mut status)?;
         status.updated_at_unix = now;
-
         record.status = OrderbookOrderStatusV1::Cancelled;
         record.updated_at_unix = now;
         record.canonical_cancel = Some(self.cancel_payload);
@@ -1984,10 +2148,11 @@ impl Execute for CancelSorafsOrderbookOrder {
         let encoded = encode_state(&record, "orderbook order")?;
         let encoded_status = encode_status(&status)?;
         if let Some(binding) = record.bid_escrow.as_ref() {
-            let signed_order =
-                decode_order_request_v1(&record.canonical_order).map_err(|error| {
-                    corrupt_state(format!("failed to decode cancellable stored bid: {error}"))
-                })?;
+            let signed_order = decode_orderbook_payload(
+                &record.canonical_order,
+                decode_order_request_v1_with_limits,
+                |error| corrupt_state(format!("failed to decode cancellable stored bid: {error}")),
+            )?;
             let expires_at_ms = signed_order
                 .expiry_unix
                 .checked_mul(1_000)
@@ -2028,7 +2193,6 @@ impl Execute for CancelSorafsOrderbookOrder {
         Ok(())
     }
 }
-
 impl Execute for MatchSorafsOrderbook {
     fn execute(
         self,
@@ -2071,7 +2235,6 @@ impl Execute for MatchSorafsOrderbook {
             ));
         }
         validate_active_order_bindings(state_transaction, &orders)?;
-
         let mut fills = Vec::new();
         let mut changed_orders = BTreeSet::new();
         let excluded_order_ids = BTreeSet::new();
@@ -2173,7 +2336,6 @@ impl Execute for MatchSorafsOrderbook {
                 ));
             }
             reserved_custody.insert(parent_id, next_reserved);
-
             let (bid_remaining, ask_remaining) = if maker_is_bid {
                 (outcome.maker_remaining_gib, outcome.taker_remaining_gib)
             } else {
@@ -2190,7 +2352,6 @@ impl Execute for MatchSorafsOrderbook {
             }
             changed_orders.insert(bid_before.record.order_id);
             changed_orders.insert(ask_before.record.order_id);
-
             status.next_trade_sequence = status
                 .next_trade_sequence
                 .checked_add(1)
@@ -2214,7 +2375,6 @@ impl Execute for MatchSorafsOrderbook {
                     "orderbook open settlement-channel ceiling reached",
                 ));
             }
-
             let canonical_trade = encode_state(&outcome.trade, "orderbook trade payload")?;
             let trade_record = OrderbookTradeRecord {
                 trade_id: outcome.trade.trade_id,
@@ -2252,7 +2412,6 @@ impl Execute for MatchSorafsOrderbook {
                 escrow_amount,
             });
         }
-
         if fills.is_empty() {
             if !scan_exhausted {
                 return Err(corrupt_state(
@@ -2289,7 +2448,6 @@ impl Execute for MatchSorafsOrderbook {
             ));
         }
         validate_fill_custody(state_transaction, &orders, &fills)?;
-
         let mut encoded_records = Vec::new();
         for order_id in &changed_orders {
             let record = orders
@@ -2312,7 +2470,6 @@ impl Execute for MatchSorafsOrderbook {
             ));
         }
         let encoded_status = encode_status(&status)?;
-
         for fill in &fills {
             super::escrow::partition_orderbook_asset_lock(
                 state_transaction,
@@ -2387,7 +2544,6 @@ impl Execute for MatchSorafsOrderbook {
         Ok(())
     }
 }
-
 impl Execute for MaintainSorafsOrderbook {
     fn execute(
         self,
@@ -2413,7 +2569,6 @@ impl Execute for MaintainSorafsOrderbook {
                 self.expected_book_revision, status.book_revision
             )));
         }
-
         let mut remaining_budget = self.max_items as usize;
         let mut expired_orders = Vec::new();
         let mut provider_revoked_orders = Vec::new();
@@ -2468,7 +2623,6 @@ impl Execute for MaintainSorafsOrderbook {
             }
             remaining_budget -= 1;
         }
-
         let channel_start =
             StatePath::from_str(CHANNEL_STATE_KEY_PREFIX).expect("static state prefix is valid");
         let mut expired_channels = Vec::new();
@@ -2552,7 +2706,6 @@ impl Execute for MaintainSorafsOrderbook {
                 }
             }
         }
-
         if expired_orders.is_empty()
             && provider_revoked_orders.is_empty()
             && expired_channels.is_empty()
@@ -2561,7 +2714,6 @@ impl Execute for MaintainSorafsOrderbook {
         }
         advance_book_revision(&mut status)?;
         status.updated_at_unix = now;
-
         let mut encoded_records = Vec::with_capacity(
             expired_orders.len() + provider_revoked_orders.len() + expired_channels.len(),
         );
@@ -2578,13 +2730,13 @@ impl Execute for MaintainSorafsOrderbook {
             ));
         }
         let encoded_status = encode_status(&status)?;
-
         for record in &expired_orders {
             if let Some(binding) = record.bid_escrow.as_ref() {
-                let signed_order =
-                    decode_order_request_v1(&record.canonical_order).map_err(|error| {
-                        corrupt_state(format!("failed to decode expiring stored bid: {error}"))
-                    })?;
+                let signed_order = decode_orderbook_payload(
+                    &record.canonical_order,
+                    decode_order_request_v1_with_limits,
+                    |error| corrupt_state(format!("failed to decode expiring stored bid: {error}")),
+                )?;
                 let expires_at_ms = signed_order
                     .expiry_unix
                     .checked_mul(1_000)
@@ -2668,16 +2820,17 @@ impl Execute for MaintainSorafsOrderbook {
         Ok(())
     }
 }
-
 impl Execute for RecordSorafsOrderbookSettlementReceipt {
     fn execute(
         self,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        let receipt = decode_settlement_receipt_v1(&self.receipt_payload).map_err(|error| {
-            invalid_parameter(format!("invalid canonical settlement receipt: {error}"))
-        })?;
+        let receipt = decode_orderbook_payload(
+            &self.receipt_payload,
+            decode_settlement_receipt_v1_with_limits,
+            |error| invalid_parameter(format!("invalid canonical settlement receipt: {error}")),
+        )?;
         verify_settlement_receipt_signature_v1(&receipt).map_err(|error| {
             invalid_parameter(format!("invalid settlement receipt signature: {error}"))
         })?;
@@ -2761,7 +2914,6 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
                 expected_split.fee_amount,
             )));
         }
-
         let existing_index = read_receipt_index(state_transaction.world(), receipt.channel_id)?;
         let mut index = existing_index.unwrap_or_else(|| OrderbookSettlementIndexRecord {
             channel_id: receipt.channel_id,
@@ -2796,7 +2948,6 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
             .ranges
             .sort_by_key(|range| (range.start, range.end, range.receipt_id));
         validate_receipt_index(&index, receipt.channel_id)?;
-
         let record = OrderbookSettlementReceiptRecord {
             receipt_id: receipt.receipt_id,
             channel_id: receipt.channel_id,
@@ -2847,7 +2998,6 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
         status.updated_at_unix = now;
         let encoded_status = encode_status(&status)?;
         let encoded_channel = encode_state(&channel, "orderbook settlement channel")?;
-
         let escrow_id = orderbook_settlement_escrow_id(receipt.channel_id);
         let escrow = state_transaction
             .world
@@ -2947,11 +3097,12 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
         Ok(())
     }
 }
-
-fn query_failure(error: impl core::fmt::Display) -> QueryExecutionFail {
-    QueryExecutionFail::Conversion(error.to_string())
+fn query_failure(error: InstructionExecutionError) -> QueryExecutionFail {
+    match error {
+        InstructionExecutionError::Query(error) => error,
+        error => QueryExecutionFail::Conversion(error.to_string()),
+    }
 }
-
 fn ensure_orderbook_query_state(world: &impl WorldReadOnly) -> Result<(), QueryExecutionFail> {
     let policy = read_policy(world).map_err(query_failure)?;
     let status = read_status(world).map_err(query_failure)?;
@@ -2963,7 +3114,6 @@ fn ensure_orderbook_query_state(world: &impl WorldReadOnly) -> Result<(), QueryE
         )),
     }
 }
-
 fn checked_query_limit(limit: u32) -> Result<usize, QueryExecutionFail> {
     if !(1..=ORDERBOOK_QUERY_MAX_ITEMS_V1).contains(&limit) {
         return Err(QueryExecutionFail::Conversion(format!(
@@ -2974,25 +3124,21 @@ fn checked_query_limit(limit: u32) -> Result<usize, QueryExecutionFail> {
         QueryExecutionFail::Conversion("SoraFS orderbook query limit conversion failed".to_owned())
     })
 }
-
 #[derive(Clone, Copy, Debug)]
 struct OrderbookQueryScanLimitsV1 {
     max_inspected_records: u32,
     max_read_bytes: usize,
 }
-
 const ORDERBOOK_QUERY_SCAN_LIMITS_V1: OrderbookQueryScanLimitsV1 = OrderbookQueryScanLimitsV1 {
     max_inspected_records: ORDERBOOK_QUERY_MAX_INSPECTED_RECORDS_V1,
     max_read_bytes: ORDERBOOK_QUERY_MAX_READ_BYTES_V1,
 };
-
 #[derive(Debug)]
 struct OrderbookQueryScanBudgetV1 {
     limits: OrderbookQueryScanLimitsV1,
     inspected_records: u32,
     read_bytes: usize,
 }
-
 impl OrderbookQueryScanBudgetV1 {
     const fn new(limits: OrderbookQueryScanLimitsV1) -> Self {
         Self {
@@ -3001,7 +3147,6 @@ impl OrderbookQueryScanBudgetV1 {
             read_bytes: 0,
         }
     }
-
     fn inspect(&mut self, payload_len: usize, page_label: &str) -> Result<(), QueryExecutionFail> {
         let inspected_records = self
             .inspected_records
@@ -3028,7 +3173,6 @@ impl OrderbookQueryScanBudgetV1 {
         Ok(())
     }
 }
-
 fn resolve_finalized_cursor(
     state_ro: &impl crate::state::StateReadOnly,
 ) -> Result<OrderbookFinalizedCursorV1, QueryExecutionFail> {
@@ -3053,7 +3197,6 @@ fn resolve_finalized_cursor(
     }
     Ok(OrderbookFinalizedCursorV1 { height, block_hash })
 }
-
 fn resolve_query_finalized_cursor(
     expected: Option<OrderbookFinalizedCursorV1>,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3064,10 +3207,9 @@ fn resolve_query_finalized_cursor(
     }
     Ok(actual)
 }
-
 fn resolve_committed_event(
     state_ro: &impl crate::state::StateReadOnly,
-    record: &OrderbookPersistedEventV1,
+    record: OrderbookPersistedEventV1,
 ) -> Result<OrderbookFinalizedEventV1, QueryExecutionFail> {
     let hash_index = record
         .target_block_height
@@ -3099,15 +3241,70 @@ fn resolve_committed_event(
         block_height: record.target_block_height,
         block_hash,
         event_index: record.event_index,
-        event: record.event.clone(),
+        event: record.event,
     })
 }
-
+#[derive(Clone, Copy)]
+struct OrderbookQueryEventPosition {
+    sequence: u64,
+    target_block_height: u64,
+    event_index: u32,
+}
+impl From<&OrderbookPersistedEventV1> for OrderbookQueryEventPosition {
+    fn from(record: &OrderbookPersistedEventV1) -> Self {
+        Self {
+            sequence: record.sequence,
+            target_block_height: record.target_block_height,
+            event_index: record.event_index,
+        }
+    }
+}
+fn validate_query_event_successor(
+    previous: Option<OrderbookQueryEventPosition>,
+    current: &OrderbookPersistedEventV1,
+) -> Result<(), QueryExecutionFail> {
+    let Some(previous) = previous else {
+        return (current.sequence == 1 && current.event_index == 0)
+            .then_some(())
+            .ok_or_else(|| {
+                QueryExecutionFail::Conversion(
+                    "orderbook event journal does not begin at sequence one and block index zero"
+                        .to_owned(),
+                )
+            });
+    };
+    if previous
+        .sequence
+        .checked_add(1)
+        .is_none_or(|next| current.sequence != next)
+    {
+        return Err(QueryExecutionFail::Conversion(
+            "orderbook event journal sequence is not contiguous".to_owned(),
+        ));
+    }
+    match previous
+        .target_block_height
+        .cmp(&current.target_block_height)
+    {
+        core::cmp::Ordering::Less if current.event_index == 0 => Ok(()),
+        core::cmp::Ordering::Equal
+            if previous
+                .event_index
+                .checked_add(1)
+                .is_some_and(|next| current.event_index == next) =>
+        {
+            Ok(())
+        }
+        _ => Err(QueryExecutionFail::Conversion(
+            "orderbook event journal block height/index ordering is invalid".to_owned(),
+        )),
+    }
+}
 fn read_event_sequence(
     state_ro: &impl crate::state::StateReadOnly,
     sequence: u64,
-    previous: Option<&OrderbookPersistedEventV1>,
-) -> Result<(OrderbookPersistedEventV1, OrderbookFinalizedEventV1), QueryExecutionFail> {
+    previous: Option<OrderbookQueryEventPosition>,
+) -> Result<(OrderbookQueryEventPosition, OrderbookFinalizedEventV1), QueryExecutionFail> {
     let record = read_persisted_event(state_ro.world(), sequence)
         .map_err(query_failure)?
         .ok_or_else(|| {
@@ -3115,11 +3312,11 @@ fn read_event_sequence(
                 "orderbook event journal is missing sequence {sequence}"
             ))
         })?;
-    validate_event_successor(previous, &record).map_err(query_failure)?;
-    let resolved = resolve_committed_event(state_ro, &record)?;
-    Ok((record, resolved))
+    validate_query_event_successor(previous, &record)?;
+    let position = OrderbookQueryEventPosition::from(&record);
+    let resolved = resolve_committed_event(state_ro, record)?;
+    Ok((position, resolved))
 }
-
 fn query_order_page(
     query: &FindSorafsOrderbookOrders,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3128,7 +3325,6 @@ fn query_order_page(
     let mut scan_budget = OrderbookQueryScanBudgetV1::new(ORDERBOOK_QUERY_SCAN_LIMITS_V1);
     query_order_page_with_budget(query, state_ro, finalized_cursor, &mut scan_budget)
 }
-
 fn query_order_page_with_budget(
     query: &FindSorafsOrderbookOrders,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3137,27 +3333,29 @@ fn query_order_page_with_budget(
 ) -> Result<OrderbookOrderPageV1, QueryExecutionFail> {
     let limit = checked_query_limit(query.limit)?;
     let world = state_ro.world();
-    let start = order_key(query.after_order_id.unwrap_or([0; 32]));
-    let mut orders = Vec::with_capacity(limit.saturating_add(1));
-    for (key, payload) in world.smart_contract_state().range(start..) {
-        if !key.to_string().starts_with(ORDER_STATE_KEY_PREFIX) {
+    let start_order_id = query.after_order_id.unwrap_or([0; 32]);
+    let mut selected_count = 0usize;
+    let mut has_more = false;
+    // Validate and filter before reserving the retained output. Recursive order
+    // validation owns the stored record and one protocol-bounded signed payload;
+    // retaining an already populated D-sized builder beside them would create a
+    // third independently admitted resident phase.
+    for (key, payload) in world
+        .smart_contract_state()
+        .range(order_key(start_order_id)..)
+    {
+        if !key.as_ref().starts_with(ORDER_STATE_KEY_PREFIX) {
             break;
         }
         scan_budget.inspect(payload.len(), "order page")?;
-        let candidate: OrderbookOrderRecord =
-            decode_state(payload, "orderbook order").map_err(query_failure)?;
-        if order_key(candidate.order_id) != *key {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative orderbook order key does not match its record".to_owned(),
-            ));
-        }
+        let order_id = parse_query_digest_key(key, ORDER_STATE_KEY_PREFIX, "order")?;
         if query
             .after_order_id
-            .is_some_and(|cursor| candidate.order_id <= cursor)
+            .is_some_and(|cursor| order_id <= cursor)
         {
             continue;
         }
-        let record = read_order(world, candidate.order_id)
+        let record = read_order(world, order_id)
             .map_err(query_failure)?
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
@@ -3167,14 +3365,50 @@ fn query_order_page_with_budget(
         if query.status.is_some_and(|status| record.status != status) {
             continue;
         }
-        orders.push(record);
-        if orders.len() > limit {
+        if selected_count == limit {
+            drop(record);
+            has_more = true;
             break;
         }
+        selected_count += 1;
+        drop(record);
     }
-    let has_more = orders.len() > limit;
-    if has_more {
-        orders.pop();
+    let mut orders =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(selected_count)?;
+    if selected_count != 0 {
+        for (key, payload) in world
+            .smart_contract_state()
+            .range(order_key(start_order_id)..)
+        {
+            if !key.as_ref().starts_with(ORDER_STATE_KEY_PREFIX) {
+                break;
+            }
+            let order_id = parse_query_digest_key(key, ORDER_STATE_KEY_PREFIX, "order")?;
+            if query
+                .after_order_id
+                .is_some_and(|cursor| order_id <= cursor)
+            {
+                continue;
+            }
+            // The immutable first pass fully validated these exact bytes. This
+            // second pass performs only the canonical state decode needed to
+            // materialize the selected output beside the retained builder.
+            let record: OrderbookOrderRecord =
+                decode_state(payload, "orderbook order").map_err(query_failure)?;
+            if query.status.is_some_and(|status| record.status != status) {
+                continue;
+            }
+            orders.try_push(record)?;
+            if orders.len() == selected_count {
+                break;
+            }
+        }
+    }
+    if orders.len() != selected_count {
+        return Err(QueryExecutionFail::Conversion(
+            "immutable orderbook order page changed between validation and materialization"
+                .to_owned(),
+        ));
     }
     let next_after_order_id = if has_more {
         Some(
@@ -3192,12 +3426,11 @@ fn query_order_page_with_budget(
     };
     Ok(OrderbookOrderPageV1 {
         finalized_cursor,
-        orders,
+        orders: orders.into_vec()?,
         has_more,
         next_after_order_id,
     })
 }
-
 fn query_receipt_page(
     query: &FindSorafsOrderbookReceipts,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3206,7 +3439,6 @@ fn query_receipt_page(
     let mut scan_budget = OrderbookQueryScanBudgetV1::new(ORDERBOOK_QUERY_SCAN_LIMITS_V1);
     query_receipt_page_with_budget(query, state_ro, finalized_cursor, &mut scan_budget)
 }
-
 fn query_receipt_page_with_budget(
     query: &FindSorafsOrderbookReceipts,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3215,27 +3447,25 @@ fn query_receipt_page_with_budget(
 ) -> Result<OrderbookSettlementReceiptPageV1, QueryExecutionFail> {
     let limit = checked_query_limit(query.limit)?;
     let world = state_ro.world();
-    let start = receipt_key(query.after_receipt_id.unwrap_or([0; 32]));
-    let mut receipts = Vec::with_capacity(limit.saturating_add(1));
-    for (key, payload) in world.smart_contract_state().range(start..) {
-        if !key.to_string().starts_with(RECEIPT_STATE_KEY_PREFIX) {
+    let start_receipt_id = query.after_receipt_id.unwrap_or([0; 32]);
+    let mut selected_count = 0usize;
+    let mut has_more = false;
+    for (key, payload) in world
+        .smart_contract_state()
+        .range(receipt_key(start_receipt_id)..)
+    {
+        if !key.as_ref().starts_with(RECEIPT_STATE_KEY_PREFIX) {
             break;
         }
         scan_budget.inspect(payload.len(), "receipt page")?;
-        let candidate: OrderbookSettlementReceiptRecord =
-            decode_state(payload, "orderbook settlement receipt").map_err(query_failure)?;
-        if receipt_key(candidate.receipt_id) != *key {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative orderbook receipt key does not match its record".to_owned(),
-            ));
-        }
+        let receipt_id = parse_query_digest_key(key, RECEIPT_STATE_KEY_PREFIX, "receipt")?;
         if query
             .after_receipt_id
-            .is_some_and(|cursor| candidate.receipt_id <= cursor)
+            .is_some_and(|cursor| receipt_id <= cursor)
         {
             continue;
         }
-        let record = read_receipt(world, candidate.receipt_id)
+        let record = read_receipt(world, receipt_id)
             .map_err(query_failure)?
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
@@ -3248,14 +3478,50 @@ fn query_receipt_page_with_budget(
         {
             continue;
         }
-        receipts.push(record);
-        if receipts.len() > limit {
+        if selected_count == limit {
+            drop(record);
+            has_more = true;
             break;
         }
+        selected_count += 1;
+        drop(record);
     }
-    let has_more = receipts.len() > limit;
-    if has_more {
-        receipts.pop();
+    let mut receipts =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(selected_count)?;
+    if selected_count != 0 {
+        for (key, payload) in world
+            .smart_contract_state()
+            .range(receipt_key(start_receipt_id)..)
+        {
+            if !key.as_ref().starts_with(RECEIPT_STATE_KEY_PREFIX) {
+                break;
+            }
+            let receipt_id = parse_query_digest_key(key, RECEIPT_STATE_KEY_PREFIX, "receipt")?;
+            if query
+                .after_receipt_id
+                .is_some_and(|cursor| receipt_id <= cursor)
+            {
+                continue;
+            }
+            let record: OrderbookSettlementReceiptRecord =
+                decode_state(payload, "orderbook settlement receipt").map_err(query_failure)?;
+            if query
+                .channel_id
+                .is_some_and(|channel_id| record.channel_id != channel_id)
+            {
+                continue;
+            }
+            receipts.try_push(record)?;
+            if receipts.len() == selected_count {
+                break;
+            }
+        }
+    }
+    if receipts.len() != selected_count {
+        return Err(QueryExecutionFail::Conversion(
+            "immutable orderbook receipt page changed between validation and materialization"
+                .to_owned(),
+        ));
     }
     let next_after_receipt_id = if has_more {
         Some(
@@ -3273,12 +3539,11 @@ fn query_receipt_page_with_budget(
     };
     Ok(OrderbookSettlementReceiptPageV1 {
         finalized_cursor,
-        receipts,
+        receipts: receipts.into_vec()?,
         has_more,
         next_after_receipt_id,
     })
 }
-
 fn query_trade_page(
     query: &FindSorafsOrderbookTrades,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3286,40 +3551,68 @@ fn query_trade_page(
 ) -> Result<OrderbookTradePageV1, QueryExecutionFail> {
     let limit = checked_query_limit(query.limit)?;
     let world = state_ro.world();
-    let start = trade_key(query.after_trade_id.unwrap_or([0; 32]));
-    let mut trades = Vec::with_capacity(limit.saturating_add(1));
-    for (key, payload) in world.smart_contract_state().range(start..) {
-        if !key.to_string().starts_with(TRADE_STATE_KEY_PREFIX) {
+    let start_trade_id = query.after_trade_id.unwrap_or([0; 32]);
+    let mut selected_count = 0usize;
+    let mut has_more = false;
+    for (key, _payload) in world
+        .smart_contract_state()
+        .range(trade_key(start_trade_id)..)
+    {
+        if !key.as_ref().starts_with(TRADE_STATE_KEY_PREFIX) {
             break;
         }
-        let candidate: OrderbookTradeRecord =
-            decode_state(payload, "orderbook trade").map_err(query_failure)?;
-        if trade_key(candidate.trade_id) != *key {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative orderbook trade key does not match its record".to_owned(),
-            ));
-        }
+        let trade_id = parse_query_digest_key(key, TRADE_STATE_KEY_PREFIX, "trade")?;
         if query
             .after_trade_id
-            .is_some_and(|cursor| candidate.trade_id <= cursor)
+            .is_some_and(|cursor| trade_id <= cursor)
         {
             continue;
         }
-        let record = read_trade(world, candidate.trade_id)
+        let record = read_trade(world, trade_id)
             .map_err(query_failure)?
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
                     "authoritative orderbook trade disappeared during read".to_owned(),
                 )
             })?;
-        trades.push(record);
-        if trades.len() > limit {
+        if selected_count == limit {
+            drop(record);
+            has_more = true;
             break;
         }
+        selected_count += 1;
+        drop(record);
     }
-    let has_more = trades.len() > limit;
-    if has_more {
-        trades.pop();
+    let mut trades =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(selected_count)?;
+    if selected_count != 0 {
+        for (key, payload) in world
+            .smart_contract_state()
+            .range(trade_key(start_trade_id)..)
+        {
+            if !key.as_ref().starts_with(TRADE_STATE_KEY_PREFIX) {
+                break;
+            }
+            let trade_id = parse_query_digest_key(key, TRADE_STATE_KEY_PREFIX, "trade")?;
+            if query
+                .after_trade_id
+                .is_some_and(|cursor| trade_id <= cursor)
+            {
+                continue;
+            }
+            let record: OrderbookTradeRecord =
+                decode_state(payload, "orderbook trade").map_err(query_failure)?;
+            trades.try_push(record)?;
+            if trades.len() == selected_count {
+                break;
+            }
+        }
+    }
+    if trades.len() != selected_count {
+        return Err(QueryExecutionFail::Conversion(
+            "immutable orderbook trade page changed between validation and materialization"
+                .to_owned(),
+        ));
     }
     let next_after_trade_id = if has_more {
         Some(
@@ -3337,12 +3630,11 @@ fn query_trade_page(
     };
     Ok(OrderbookTradePageV1 {
         finalized_cursor,
-        trades,
+        trades: trades.into_vec()?,
         has_more,
         next_after_trade_id,
     })
 }
-
 fn query_channel_page(
     query: &FindSorafsOrderbookChannels,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3351,7 +3643,6 @@ fn query_channel_page(
     let mut scan_budget = OrderbookQueryScanBudgetV1::new(ORDERBOOK_QUERY_SCAN_LIMITS_V1);
     query_channel_page_with_budget(query, state_ro, finalized_cursor, &mut scan_budget)
 }
-
 fn query_channel_page_with_budget(
     query: &FindSorafsOrderbookChannels,
     state_ro: &impl crate::state::StateReadOnly,
@@ -3360,27 +3651,25 @@ fn query_channel_page_with_budget(
 ) -> Result<OrderbookSettlementChannelPageV1, QueryExecutionFail> {
     let limit = checked_query_limit(query.limit)?;
     let world = state_ro.world();
-    let start = channel_key(query.after_channel_id.unwrap_or([0; 32]));
-    let mut channels = Vec::with_capacity(limit.saturating_add(1));
-    for (key, payload) in world.smart_contract_state().range(start..) {
-        if !key.to_string().starts_with(CHANNEL_STATE_KEY_PREFIX) {
+    let start_channel_id = query.after_channel_id.unwrap_or([0; 32]);
+    let mut selected_count = 0usize;
+    let mut has_more = false;
+    for (key, payload) in world
+        .smart_contract_state()
+        .range(channel_key(start_channel_id)..)
+    {
+        if !key.as_ref().starts_with(CHANNEL_STATE_KEY_PREFIX) {
             break;
         }
         scan_budget.inspect(payload.len(), "channel page")?;
-        let candidate: OrderbookSettlementChannelRecord =
-            decode_state(payload, "orderbook settlement channel").map_err(query_failure)?;
-        if channel_key(candidate.channel_id) != *key {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative orderbook channel key does not match its record".to_owned(),
-            ));
-        }
+        let channel_id = parse_query_digest_key(key, CHANNEL_STATE_KEY_PREFIX, "channel")?;
         if query
             .after_channel_id
-            .is_some_and(|cursor| candidate.channel_id <= cursor)
+            .is_some_and(|cursor| channel_id <= cursor)
         {
             continue;
         }
-        let record = read_channel(world, candidate.channel_id)
+        let record = read_channel(world, channel_id)
             .map_err(query_failure)?
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
@@ -3390,14 +3679,47 @@ fn query_channel_page_with_budget(
         if query.status.is_some_and(|status| record.status != status) {
             continue;
         }
-        channels.push(record);
-        if channels.len() > limit {
+        if selected_count == limit {
+            drop(record);
+            has_more = true;
             break;
         }
+        selected_count += 1;
+        drop(record);
     }
-    let has_more = channels.len() > limit;
-    if has_more {
-        channels.pop();
+    let mut channels =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(selected_count)?;
+    if selected_count != 0 {
+        for (key, payload) in world
+            .smart_contract_state()
+            .range(channel_key(start_channel_id)..)
+        {
+            if !key.as_ref().starts_with(CHANNEL_STATE_KEY_PREFIX) {
+                break;
+            }
+            let channel_id = parse_query_digest_key(key, CHANNEL_STATE_KEY_PREFIX, "channel")?;
+            if query
+                .after_channel_id
+                .is_some_and(|cursor| channel_id <= cursor)
+            {
+                continue;
+            }
+            let record: OrderbookSettlementChannelRecord =
+                decode_state(payload, "orderbook settlement channel").map_err(query_failure)?;
+            if query.status.is_some_and(|status| record.status != status) {
+                continue;
+            }
+            channels.try_push(record)?;
+            if channels.len() == selected_count {
+                break;
+            }
+        }
+    }
+    if channels.len() != selected_count {
+        return Err(QueryExecutionFail::Conversion(
+            "immutable orderbook channel page changed between validation and materialization"
+                .to_owned(),
+        ));
     }
     let next_after_channel_id = if has_more {
         Some(
@@ -3415,18 +3737,20 @@ fn query_channel_page_with_budget(
     };
     Ok(OrderbookSettlementChannelPageV1 {
         finalized_cursor,
-        channels,
+        channels: channels.into_vec()?,
         has_more,
         next_after_channel_id,
     })
 }
-
 fn query_event_page(
     query: &FindSorafsOrderbookEvents,
     state_ro: &impl crate::state::StateReadOnly,
     finalized_cursor: OrderbookFinalizedCursorV1,
 ) -> Result<OrderbookFinalizedEventPageV1, QueryExecutionFail> {
     let limit = checked_query_limit(query.limit)?;
+    let page_bytes_limit = crate::smartcontracts::isi::query::singular_query_frame_limit(
+        ORDERBOOK_QUERY_MAX_EVENT_PAGE_BYTES_V1,
+    );
     let head = read_event_journal_head(state_ro.world())
         .map_err(query_failure)?
         .ok_or_else(|| {
@@ -3441,7 +3765,7 @@ fn query_event_page(
                 "orderbook event journal terminal record disappeared during read".to_owned(),
             )
         })?;
-    resolve_committed_event(state_ro, &terminal)?;
+    resolve_committed_event(state_ro, terminal)?;
     let head = Some(head);
     ensure_no_event_after_head(state_ro.world(), head).map_err(query_failure)?;
     let mut previous = match query.after {
@@ -3450,14 +3774,7 @@ fn query_event_page(
             if after.sequence == 0 || after.sequence > head.last_sequence {
                 return Err(QueryExecutionFail::Expired);
             }
-            let record = read_persisted_event(state_ro.world(), after.sequence)
-                .map_err(query_failure)?
-                .ok_or(QueryExecutionFail::Expired)?;
-            let resolved = resolve_committed_event(state_ro, &record)?;
-            if resolved.cursor() != after {
-                return Err(QueryExecutionFail::Expired);
-            }
-            let predecessor = if after.sequence == 1 {
+            let predecessor_record = if after.sequence == 1 {
                 None
             } else {
                 let predecessor_sequence = after.sequence - 1;
@@ -3471,8 +3788,20 @@ fn query_event_page(
                         })?,
                 )
             };
-            validate_event_successor(predecessor.as_ref(), &record).map_err(query_failure)?;
-            Some(record)
+            let predecessor = predecessor_record
+                .as_ref()
+                .map(OrderbookQueryEventPosition::from);
+            drop(predecessor_record);
+            let record = read_persisted_event(state_ro.world(), after.sequence)
+                .map_err(query_failure)?
+                .ok_or(QueryExecutionFail::Expired)?;
+            validate_query_event_successor(predecessor, &record)?;
+            let position = OrderbookQueryEventPosition::from(&record);
+            let resolved = resolve_committed_event(state_ro, record)?;
+            if resolved.cursor() != after {
+                return Err(QueryExecutionFail::Expired);
+            }
+            Some(position)
         }
         None => None,
     };
@@ -3480,37 +3809,43 @@ fn query_event_page(
         .after
         .map_or(Some(1), |after| after.sequence.checked_add(1));
     let last_sequence = head.map_or(0, |head| head.last_sequence);
-    let mut events = Vec::with_capacity(limit);
+    let available = start
+        .filter(|start| *start <= last_sequence)
+        .map_or(0, |start| {
+            last_sequence.saturating_sub(start).saturating_add(1)
+        });
+    let event_capacity = usize::try_from(available.min(u64::from(query.limit))).map_err(|_| {
+        QueryExecutionFail::Conversion(
+            "orderbook event page capacity does not fit the platform address space".to_owned(),
+        )
+    })?;
+    let mut events =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(event_capacity)?;
     let mut encoded_event_bytes = 0usize;
     let mut sequence = start;
     while let Some(current_sequence) = sequence {
         if current_sequence > last_sequence || events.len() >= limit {
             break;
         }
-        let (record, resolved) =
-            read_event_sequence(state_ro, current_sequence, previous.as_ref())?;
+        let (position, resolved) = read_event_sequence(state_ro, current_sequence, previous)?;
         encoded_event_bytes = encoded_event_bytes
-            .checked_add(
-                norito::to_bytes(&resolved)
-                    .map_err(|error| {
-                        QueryExecutionFail::Conversion(format!(
-                            "failed to encode committed orderbook event: {error}"
-                        ))
-                    })?
-                    .len(),
-            )
+            .checked_add(norito::core::encoded_frame_len(&resolved).map_err(|error| {
+                QueryExecutionFail::Conversion(format!(
+                    "failed to size committed orderbook event: {error}"
+                ))
+            })?)
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
                     "committed orderbook event page byte counter overflow".to_owned(),
                 )
             })?;
-        if encoded_event_bytes > ORDERBOOK_QUERY_MAX_EVENT_PAGE_BYTES_V1 {
+        if encoded_event_bytes > page_bytes_limit {
             return Err(QueryExecutionFail::Conversion(format!(
-                "committed orderbook event page exceeds {ORDERBOOK_QUERY_MAX_EVENT_PAGE_BYTES_V1} bytes"
+                "committed orderbook event page exceeds {page_bytes_limit} bytes"
             )));
         }
-        previous = Some(record);
-        events.push(resolved);
+        previous = Some(position);
+        events.try_push(resolved)?;
         sequence = current_sequence.checked_add(1);
     }
     let has_more = events
@@ -3524,25 +3859,22 @@ fn query_event_page(
     });
     let page = OrderbookFinalizedEventPageV1 {
         finalized_cursor,
-        events,
+        events: events.into_vec()?,
         has_more,
         next_after,
     };
-    let encoded_len = norito::to_bytes(&page)
-        .map_err(|error| {
-            QueryExecutionFail::Conversion(format!(
-                "failed to encode committed orderbook event page: {error}"
-            ))
-        })?
-        .len();
-    if encoded_len > ORDERBOOK_QUERY_MAX_EVENT_PAGE_BYTES_V1 {
+    let encoded_len = norito::core::encoded_frame_len(&page).map_err(|error| {
+        QueryExecutionFail::Conversion(format!(
+            "failed to size committed orderbook event page: {error}"
+        ))
+    })?;
+    if encoded_len > page_bytes_limit {
         return Err(QueryExecutionFail::Conversion(format!(
-            "committed orderbook event page encodes to {encoded_len} bytes, above {ORDERBOOK_QUERY_MAX_EVENT_PAGE_BYTES_V1}"
+            "committed orderbook event page encodes to {encoded_len} bytes, above {page_bytes_limit}"
         )));
     }
     Ok(page)
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookPolicy {
     fn execute(
         &self,
@@ -3553,7 +3885,6 @@ impl ValidSingularQuery for FindSorafsOrderbookPolicy {
             .ok_or_else(|| QueryExecutionFail::Find(FindError::SorafsOrderbookPolicy))
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookOrderById {
     fn execute(
         &self,
@@ -3564,7 +3895,6 @@ impl ValidSingularQuery for FindSorafsOrderbookOrderById {
             .ok_or_else(|| QueryExecutionFail::Find(FindError::SorafsOrderbookOrder(self.order_id)))
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookCancellationByOrderId {
     fn execute(
         &self,
@@ -3599,7 +3929,6 @@ impl ValidSingularQuery for FindSorafsOrderbookCancellationByOrderId {
         })
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookReceiptById {
     fn execute(
         &self,
@@ -3612,7 +3941,6 @@ impl ValidSingularQuery for FindSorafsOrderbookReceiptById {
             })
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookTradeById {
     fn execute(
         &self,
@@ -3623,7 +3951,6 @@ impl ValidSingularQuery for FindSorafsOrderbookTradeById {
             .ok_or_else(|| QueryExecutionFail::Find(FindError::SorafsOrderbookTrade(self.trade_id)))
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookChannelById {
     fn execute(
         &self,
@@ -3636,7 +3963,6 @@ impl ValidSingularQuery for FindSorafsOrderbookChannelById {
             })
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookStatus {
     fn execute(
         &self,
@@ -3653,7 +3979,6 @@ impl ValidSingularQuery for FindSorafsOrderbookStatus {
         }
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookOrders {
     fn execute(
         &self,
@@ -3665,7 +3990,6 @@ impl ValidSingularQuery for FindSorafsOrderbookOrders {
         query_order_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookReceipts {
     fn execute(
         &self,
@@ -3677,7 +4001,6 @@ impl ValidSingularQuery for FindSorafsOrderbookReceipts {
         query_receipt_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookTrades {
     fn execute(
         &self,
@@ -3689,7 +4012,6 @@ impl ValidSingularQuery for FindSorafsOrderbookTrades {
         query_trade_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookChannels {
     fn execute(
         &self,
@@ -3701,7 +4023,6 @@ impl ValidSingularQuery for FindSorafsOrderbookChannels {
         query_channel_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsOrderbookEvents {
     fn execute(
         &self,
@@ -3713,7 +4034,6 @@ impl ValidSingularQuery for FindSorafsOrderbookEvents {
         query_event_page(self, state_ro, finalized_cursor)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use iroha_crypto::{Hash, KeyPair, PrivateKey, Signature};
@@ -3765,15 +4085,21 @@ mod tests {
         state::{State, World},
     };
 
-    const NOW: u64 = 10_000;
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
 
-    fn keypair(seed: u8) -> KeyPair {
+    pub(super) const NOW: u64 = 10_000;
+
+    pub(super) fn keypair(seed: u8) -> KeyPair {
         let private = PrivateKey::from_bytes(Algorithm::Ed25519, &[seed; 32])
             .expect("valid deterministic Ed25519 seed");
         KeyPair::from_private_key(private).expect("derive deterministic keypair")
     }
 
-    fn account(keypair: &KeyPair) -> AccountId {
+    pub(super) fn account(keypair: &KeyPair) -> AccountId {
         AccountId::new(keypair.public_key().clone())
     }
 
@@ -3939,7 +4265,7 @@ mod tests {
         }
     }
 
-    fn receipt(
+    pub(super) fn receipt(
         keypair: &KeyPair,
         receipt_id: u8,
         _channel_id: u8,
@@ -4009,11 +4335,11 @@ mod tests {
         )
     }
 
-    fn block_header() -> BlockHeader {
+    pub(super) fn block_header() -> BlockHeader {
         block_header_at(1, NOW)
     }
 
-    fn transact(
+    pub(super) fn transact(
         state: &mut State,
         height: u64,
         now_unix: u64,
@@ -4029,7 +4355,7 @@ mod tests {
         Ok(())
     }
 
-    fn state_with_accounts(keypairs: &[&KeyPair]) -> State {
+    pub(super) fn state_with_accounts(keypairs: &[&KeyPair]) -> State {
         let authority = account(keypairs[0]);
         let asset_definition = settlement_asset_definition();
         let domain =
@@ -4087,7 +4413,7 @@ mod tests {
             .into_quantity()
     }
 
-    fn state_with_settlement_accounts(
+    pub(super) fn state_with_settlement_accounts(
         settlement: &KeyPair,
         buyer: &KeyPair,
         provider: &KeyPair,
@@ -4191,7 +4517,7 @@ mod tests {
         );
     }
 
-    fn seed_settlement_channel(
+    pub(super) fn seed_settlement_channel(
         state_transaction: &mut StateTransaction<'_, '_>,
         buyer: &AccountId,
         provider: &AccountId,
@@ -4298,7 +4624,7 @@ mod tests {
         assert_eq!(status.cancelled_orders, cancelled_orders);
     }
 
-    fn activate_policy(
+    pub(super) fn activate_policy(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
     ) -> [u8; 32] {
@@ -4581,11 +4907,7 @@ mod tests {
             .expect("permissions")
             .retain(|permission| permission.name() != "CanSetSorafsPricing");
 
-        assert!(
-            SetSorafsOrderbookPolicy::new(policy())
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( SetSorafsOrderbookPolicy::new(policy()) .execute(&authority, &mut stx) .is_err() ); }
         assert!(read_policy(stx.world()).expect("read policy").is_none());
     }
 
@@ -4627,30 +4949,10 @@ mod tests {
             .expect("funded bid custody");
         assert_eq!(escrow.amount, required.clone().into_quantity());
         assert_eq!(escrow.remaining_amount, required.clone().into_quantity());
-        assert_eq!(
-            asset_balance(&stx, &escrow.custody),
-            required.clone().into_quantity()
-        );
-        assert_eq!(
-            asset_balance(&stx, &authority),
-            initial_balance
-                .checked_sub(&required.into_quantity())
-                .expect("buyer lock subtraction")
-        );
-        assert!(
-            crate::smartcontracts::isi::escrow::is_orderbook_order_lock(
-                stx.world(),
-                &binding.escrow_id,
-            )
-            .expect("read bid custody marker")
-        );
-        assert_eq!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .expect("stored nonce")
-                .highest_nonce,
-            1
-        );
+        assertion_rows! { assert_eq!( asset_balance(&stx, &escrow.custody), required.clone().into_quantity() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &authority), initial_balance .checked_sub(&required.into_quantity()) .expect("buyer lock subtraction") ); }
+        assertion_rows! { assert!( crate::smartcontracts::isi::escrow::is_orderbook_order_lock( stx.world(), &binding.escrow_id, ) .expect("read bid custody marker") ); }
+        assertion_rows! { assert_eq!( read_nonce(stx.world(), &authority) .expect("read nonce") .expect("stored nonce") .highest_nonce, 1 ); }
     }
 
     #[test]
@@ -4676,20 +4978,9 @@ mod tests {
 
         assert_eq!(asset_balance(&stx, &buyer_id), initial_balance);
         assert!(stx.world.asset_escrows.get(&escrow_id).is_none());
-        assert!(
-            !crate::smartcontracts::isi::escrow::is_orderbook_order_lock(stx.world(), &escrow_id,)
-                .expect("read absent bid marker")
-        );
-        assert!(
-            read_order(stx.world(), bid.order_id)
-                .expect("read absent bid")
-                .is_none()
-        );
-        assert!(
-            read_nonce(stx.world(), &buyer_id)
-                .expect("read absent nonce")
-                .is_none()
-        );
+        assertion_rows! { assert!( !crate::smartcontracts::isi::escrow::is_orderbook_order_lock(stx.world(), &escrow_id,) .expect("read absent bid marker") ); }
+        assertion_rows! { assert!( read_order(stx.world(), bid.order_id) .expect("read absent bid") .is_none() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &buyer_id) .expect("read absent nonce") .is_none() ); }
         assert_order_status(&stx, 0, 0);
     }
 
@@ -4706,21 +4997,9 @@ mod tests {
         noncanonical.push(0);
 
         for payload in [vec![0xFF; 32], noncanonical, vec![0; 64 * 1024 + 1]] {
-            assert!(
-                SubmitSorafsOrderbookOrder::new(payload, policy_digest)
-                    .execute(&authority, &mut stx)
-                    .is_err()
-            );
-            assert!(
-                read_order(stx.world(), order.order_id)
-                    .expect("read order")
-                    .is_none()
-            );
-            assert!(
-                read_nonce(stx.world(), &authority)
-                    .expect("read nonce")
-                    .is_none()
-            );
+            assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(payload, policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+            assertion_rows! { assert!( read_order(stx.world(), order.order_id) .expect("read order") .is_none() ); }
+            assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
         }
     }
 
@@ -4762,33 +5041,13 @@ mod tests {
 
         for candidate in candidates {
             let candidate = sign_order(candidate, &buyer);
-            assert!(
-                SubmitSorafsOrderbookOrder::new(encode(&candidate), policy_digest)
-                    .execute(&authority, &mut stx)
-                    .is_err()
-            );
-            assert!(
-                read_order(stx.world(), base.order_id)
-                    .expect("read order")
-                    .is_none()
-            );
-            assert!(
-                read_nonce(stx.world(), &authority)
-                    .expect("read nonce")
-                    .is_none()
-            );
+            assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+            assertion_rows! { assert!( read_order(stx.world(), base.order_id) .expect("read order") .is_none() ); }
+            assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
         }
 
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&base), [0x99; 32])
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&base), [0x99; 32]) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
         assert_order_status(&stx, 0, 0);
     }
 
@@ -4804,37 +5063,17 @@ mod tests {
         let base = order(&buyer, 1);
 
         let wrong_signer = sign_order(base.clone(), &attacker);
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&wrong_signer), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&wrong_signer), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         let wrong_owner = order(&attacker, 1);
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&wrong_owner), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&wrong_owner), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         let mut tampered = base.clone();
         tampered.quantity_gib += 1;
         tampered.remaining_gib += 1;
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&tampered), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
-        assert!(
-            read_order(stx.world(), base.order_id)
-                .expect("read order")
-                .is_none()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&tampered), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
+        assertion_rows! { assert!( read_order(stx.world(), base.order_id) .expect("read order") .is_none() ); }
     }
 
     #[test]
@@ -4859,15 +5098,7 @@ mod tests {
                 .provider_owners
                 .insert(provider_id, provider_account.clone());
             let ask_without_reserve = ask_order(&provider, 1, 90, 5);
-            assert!(
-                SubmitSorafsOrderbookOrder::new(
-                    encode(&ask_without_reserve),
-                    orderbook_policy_digest,
-                )
-                .execute(&provider_account, transaction)
-                .is_err(),
-                "registry ownership alone cannot replace an authoritative reserve account"
-            );
+            assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new( encode(&ask_without_reserve), orderbook_policy_digest, ) .execute(&provider_account, transaction) .is_err(), "registry ownership alone cannot replace an authoritative reserve account" ); }
             reserve_policy_digest = activate_reserve_account(
                 transaction,
                 &settlement_id,
@@ -4885,12 +5116,7 @@ mod tests {
             let mut ask = ask_order(&provider, 1, 90, 5);
             ask.expiry_unix = default_at + 100;
             let ask = sign_order(ask, &provider);
-            assert!(
-                SubmitSorafsOrderbookOrder::new(encode(&ask), orderbook_policy_digest)
-                    .execute(&provider_account, transaction)
-                    .is_err(),
-                "reserve Default disables new asks"
-            );
+            assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&ask), orderbook_policy_digest) .execute(&provider_account, transaction) .is_err(), "reserve Default disables new asks" ); }
 
             let mut bid = order(&buyer, 1);
             bid.expiry_unix = default_at + 100;
@@ -4917,12 +5143,7 @@ mod tests {
                 "reserve evidence accepted".to_owned(),
             )
             .execute(&settlement_id, transaction)?;
-            assert_eq!(
-                super::super::sorafs_reserve::read_provider(transaction.world(), provider_id)?
-                    .expect("reserve provider")
-                    .lifecycle_stage,
-                ReserveLifecycleStage::Active
-            );
+            assertion_rows! { assert_eq!( super::super::sorafs_reserve::read_provider(transaction.world(), provider_id)? .expect("reserve provider") .lifecycle_stage, ReserveLifecycleStage::Active ); }
             SubmitSorafsOrderbookOrder::new(encode(&ask), orderbook_policy_digest)
                 .execute(&provider_account, transaction)
                 .expect("accepted lifecycle appeal restores new-ask eligibility");
@@ -4943,34 +5164,16 @@ mod tests {
         SubmitSorafsOrderbookOrder::new(encode(&first), policy_digest)
             .execute(&authority, &mut stx)
             .expect("first order");
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&first), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&first), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         let third = order(&buyer, 3);
         SubmitSorafsOrderbookOrder::new(encode(&third), policy_digest)
             .execute(&authority, &mut stx)
             .expect("higher nonce order");
         let second = order(&buyer, 2);
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&second), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_order(stx.world(), second.order_id)
-                .expect("read order")
-                .is_none()
-        );
-        assert_eq!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .expect("nonce")
-                .highest_nonce,
-            3
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&second), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_order(stx.world(), second.order_id) .expect("read order") .is_none() ); }
+        assertion_rows! { assert_eq!( read_nonce(stx.world(), &authority) .expect("read nonce") .expect("nonce") .highest_nonce, 3 ); }
     }
 
     #[test]
@@ -5007,12 +5210,7 @@ mod tests {
             .expect("query cancellation by order id");
         assert_eq!(found_cancellation.canonical_cancel, encode(&cancellation));
         assert_eq!(found_cancellation.cancelled_policy_digest, policy_digest);
-        assert!(
-            FindSorafsOrderbookCancellationByOrderId::new(first.order_id)
-                .execute(&stx)
-                .is_err(),
-            "an open order must not be exposed as a cancellation"
-        );
+        assertion_rows! { assert!( FindSorafsOrderbookCancellationByOrderId::new(first.order_id) .execute(&stx) .is_err(), "an open order must not be exposed as a cancellation" ); }
 
         let status = FindSorafsOrderbookStatus
             .execute(&stx)
@@ -5068,10 +5266,7 @@ mod tests {
 
         let mut stale_cursor = finalized_cursor;
         stale_cursor.block_hash[0] ^= 0xFF;
-        assert_eq!(
-            FindSorafsOrderbookOrders::new(Some(stale_cursor), None, None, 1).execute(&view),
-            Err(QueryExecutionFail::Expired)
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookOrders::new(Some(stale_cursor), None, None, 1).execute(&view), Err(QueryExecutionFail::Expired) ); }
 
         let first_events = FindSorafsOrderbookEvents::new(Some(finalized_cursor), None, 2)
             .execute(&view)
@@ -5080,16 +5275,10 @@ mod tests {
         assert_eq!(first_events.events.len(), 2);
         assert!(first_events.has_more);
         for (index, event) in first_events.events.iter().enumerate() {
-            assert_eq!(
-                event.sequence,
-                u64::try_from(index + 1).expect("small index")
-            );
+            assertion_rows! { assert_eq!( event.sequence, u64::try_from(index + 1).expect("small index") ); }
             assert_eq!(event.block_height, 1);
             assert_eq!(event.block_hash, finalized_cursor.block_hash);
-            assert_eq!(
-                event.event_index,
-                u32::try_from(index).expect("small index")
-            );
+            assertion_rows! { assert_eq!( event.event_index, u32::try_from(index).expect("small index") ); }
         }
         let event_cursor = first_events.next_after.expect("event continuation cursor");
         let second_events =
@@ -5098,33 +5287,11 @@ mod tests {
                 .expect("query second committed-event page");
         assert_eq!(second_events.events.len(), 3);
         assert!(!second_events.has_more);
-        assert_eq!(
-            second_events
-                .events
-                .iter()
-                .map(|event| event.sequence)
-                .collect::<Vec<_>>(),
-            vec![3, 4, 5]
-        );
-        assert!(
-            second_events
-                .events
-                .iter()
-                .enumerate()
-                .all(|(offset, event)| {
-                    event.block_height == 1
-                        && event.block_hash == finalized_cursor.block_hash
-                        && event.event_index
-                            == u32::try_from(offset + 2).expect("small event index")
-                })
-        );
+        assertion_rows! { assert_eq!( second_events .events .iter() .map(|event| event.sequence) .collect::<Vec<_>>(), vec![3, 4, 5] ); }
+        assertion_rows! { assert!( second_events .events .iter() .enumerate() .all(|(offset, event)| { event.block_height == 1 && event.block_hash == finalized_cursor.block_hash && event.event_index == u32::try_from(offset + 2).expect("small event index") }) ); }
         let mut tampered_event_cursor = event_cursor;
         tampered_event_cursor.event_index += 1;
-        assert_eq!(
-            FindSorafsOrderbookEvents::new(Some(finalized_cursor), Some(tampered_event_cursor), 1,)
-                .execute(&view),
-            Err(QueryExecutionFail::Expired)
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookEvents::new(Some(finalized_cursor), Some(tampered_event_cursor), 1,) .execute(&view), Err(QueryExecutionFail::Expired) ); }
     }
 
     #[test]
@@ -5135,32 +5302,11 @@ mod tests {
         let mut block = state.block(block_header());
         let mut stx = block.transaction();
 
-        assert_eq!(
-            FindSorafsOrderbookPolicy.execute(&stx),
-            Err(QueryExecutionFail::Find(FindError::SorafsOrderbookPolicy))
-        );
-        assert_eq!(
-            FindSorafsOrderbookStatus.execute(&stx),
-            Err(QueryExecutionFail::Find(FindError::SorafsOrderbookStatus))
-        );
-        assert_eq!(
-            FindSorafsOrderbookOrderById::new([0xE1; 32]).execute(&stx),
-            Err(QueryExecutionFail::Find(FindError::SorafsOrderbookOrder(
-                [0xE1; 32]
-            )))
-        );
-        assert_eq!(
-            FindSorafsOrderbookCancellationByOrderId::new([0xE2; 32]).execute(&stx),
-            Err(QueryExecutionFail::Find(
-                FindError::SorafsOrderbookCancellation([0xE2; 32])
-            ))
-        );
-        assert_eq!(
-            FindSorafsOrderbookReceiptById::new([0xE3; 32]).execute(&stx),
-            Err(QueryExecutionFail::Find(FindError::SorafsOrderbookReceipt(
-                [0xE3; 32]
-            )))
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookPolicy.execute(&stx), Err(QueryExecutionFail::Find(FindError::SorafsOrderbookPolicy)) ); }
+        assertion_rows! { assert_eq!( FindSorafsOrderbookStatus.execute(&stx), Err(QueryExecutionFail::Find(FindError::SorafsOrderbookStatus)) ); }
+        assertion_rows! { assert_eq!( FindSorafsOrderbookOrderById::new([0xE1; 32]).execute(&stx), Err(QueryExecutionFail::Find(FindError::SorafsOrderbookOrder( [0xE1; 32] ))) ); }
+        assertion_rows! { assert_eq!( FindSorafsOrderbookCancellationByOrderId::new([0xE2; 32]).execute(&stx), Err(QueryExecutionFail::Find( FindError::SorafsOrderbookCancellation([0xE2; 32]) )) ); }
+        assertion_rows! { assert_eq!( FindSorafsOrderbookReceiptById::new([0xE3; 32]).execute(&stx), Err(QueryExecutionFail::Find(FindError::SorafsOrderbookReceipt( [0xE3; 32] ))) ); }
 
         activate_policy(&mut stx, &authority);
         stx.apply();
@@ -5168,47 +5314,18 @@ mod tests {
         state.push_block_hash_for_testing(iroha_crypto::HashOf::new(&block_header()));
         let view = state.view();
         for limit in [0, ORDERBOOK_QUERY_MAX_ITEMS_V1 + 1] {
-            assert!(
-                FindSorafsOrderbookOrders::new(None, None, None, limit)
-                    .execute(&view)
-                    .is_err()
-            );
-            assert!(
-                FindSorafsOrderbookReceipts::new(None, None, None, limit)
-                    .execute(&view)
-                    .is_err()
-            );
-            assert!(
-                FindSorafsOrderbookTrades::new(None, None, limit)
-                    .execute(&view)
-                    .is_err()
-            );
-            assert!(
-                FindSorafsOrderbookChannels::new(None, None, None, limit)
-                    .execute(&view)
-                    .is_err()
-            );
-            assert!(
-                FindSorafsOrderbookEvents::new(None, None, limit)
-                    .execute(&view)
-                    .is_err()
-            );
+            assertion_rows! { assert!( FindSorafsOrderbookOrders::new(None, None, None, limit) .execute(&view) .is_err() ); }
+            assertion_rows! { assert!( FindSorafsOrderbookReceipts::new(None, None, None, limit) .execute(&view) .is_err() ); }
+            assertion_rows! { assert!( FindSorafsOrderbookTrades::new(None, None, limit) .execute(&view) .is_err() ); }
+            assertion_rows! { assert!( FindSorafsOrderbookChannels::new(None, None, None, limit) .execute(&view) .is_err() ); }
+            assertion_rows! { assert!( FindSorafsOrderbookEvents::new(None, None, limit) .execute(&view) .is_err() ); }
         }
-        assert!(
-            FindSorafsOrderbookOrders::new(None, None, None, 1)
-                .execute(&view)
-                .expect("empty configured orderbook query")
-                .orders
-                .is_empty()
-        );
+        assertion_rows! { assert!( FindSorafsOrderbookOrders::new(None, None, None, 1) .execute(&view) .expect("empty configured orderbook query") .orders .is_empty() ); }
         let event_page = FindSorafsOrderbookEvents::new(None, None, 1)
             .execute(&view)
             .expect("query initial committed orderbook event");
         assert_eq!(event_page.events.len(), 1);
-        assert_eq!(
-            event_page.events[0].event.kind,
-            SorafsOrderbookLedgerEventKind::PolicyActivated
-        );
+        assertion_rows! { assert_eq!( event_page.events[0].event.kind, SorafsOrderbookLedgerEventKind::PolicyActivated ); }
     }
 
     #[test]
@@ -5224,21 +5341,10 @@ mod tests {
         budget
             .inspect(2, "fixture page")
             .expect("exact record and byte bounds are inclusive");
-        assert_eq!(
-            budget.inspect(0, "fixture page"),
-            Err(QueryExecutionFail::Conversion(
-                "SoraFS orderbook fixture page query exceeded inspected-record budget 2".to_owned()
-            ))
-        );
+        assertion_rows! { assert_eq!( budget.inspect(0, "fixture page"), Err(QueryExecutionFail::Conversion( "SoraFS orderbook fixture page query exceeded inspected-record budget 2".to_owned() )) ); }
 
         let mut byte_budget = OrderbookQueryScanBudgetV1::new(limits);
-        assert_eq!(
-            byte_budget.inspect(4, "fixture page"),
-            Err(QueryExecutionFail::Conversion(
-                "SoraFS orderbook fixture page query exceeded encoded-read-byte budget 3"
-                    .to_owned()
-            ))
-        );
+        assertion_rows! { assert_eq!( byte_budget.inspect(4, "fixture page"), Err(QueryExecutionFail::Conversion( "SoraFS orderbook fixture page query exceeded encoded-read-byte budget 3" .to_owned() )) ); }
     }
 
     #[test]
@@ -5383,53 +5489,13 @@ mod tests {
         };
 
         let mut order_budget = OrderbookQueryScanBudgetV1::new(test_limits);
-        assert_eq!(
-            query_order_page_with_budget(
-                &FindSorafsOrderbookOrders::new(
-                    None,
-                    Some(OrderbookOrderStatusV1::Filled),
-                    None,
-                    1,
-                ),
-                &view,
-                finalized_cursor,
-                &mut order_budget,
-            ),
-            Err(QueryExecutionFail::Conversion(
-                "SoraFS orderbook order page query exceeded inspected-record budget 1".to_owned()
-            ))
-        );
+        assertion_rows! { assert_eq!( query_order_page_with_budget( &FindSorafsOrderbookOrders::new( None, Some(OrderbookOrderStatusV1::Filled), None, 1, ), &view, finalized_cursor, &mut order_budget, ), Err(QueryExecutionFail::Conversion( "SoraFS orderbook order page query exceeded inspected-record budget 1".to_owned() )) ); }
 
         let mut receipt_budget = OrderbookQueryScanBudgetV1::new(test_limits);
-        assert_eq!(
-            query_receipt_page_with_budget(
-                &FindSorafsOrderbookReceipts::new(None, Some([0xFF; 32]), None, 1),
-                &view,
-                finalized_cursor,
-                &mut receipt_budget,
-            ),
-            Err(QueryExecutionFail::Conversion(
-                "SoraFS orderbook receipt page query exceeded inspected-record budget 1".to_owned()
-            ))
-        );
+        assertion_rows! { assert_eq!( query_receipt_page_with_budget( &FindSorafsOrderbookReceipts::new(None, Some([0xFF; 32]), None, 1), &view, finalized_cursor, &mut receipt_budget, ), Err(QueryExecutionFail::Conversion( "SoraFS orderbook receipt page query exceeded inspected-record budget 1".to_owned() )) ); }
 
         let mut channel_budget = OrderbookQueryScanBudgetV1::new(test_limits);
-        assert_eq!(
-            query_channel_page_with_budget(
-                &FindSorafsOrderbookChannels::new(
-                    None,
-                    Some(OrderbookSettlementChannelStatusV1::Closed),
-                    None,
-                    1,
-                ),
-                &view,
-                finalized_cursor,
-                &mut channel_budget,
-            ),
-            Err(QueryExecutionFail::Conversion(
-                "SoraFS orderbook channel page query exceeded inspected-record budget 1".to_owned()
-            ))
-        );
+        assertion_rows! { assert_eq!( query_channel_page_with_budget( &FindSorafsOrderbookChannels::new( None, Some(OrderbookSettlementChannelStatusV1::Closed), None, 1, ), &view, finalized_cursor, &mut channel_budget, ), Err(QueryExecutionFail::Conversion( "SoraFS orderbook channel page query exceeded inspected-record budget 1".to_owned() )) ); }
     }
 
     #[test]
@@ -5459,13 +5525,7 @@ mod tests {
             .expect("query committed event journal");
         assert_eq!(page.finalized_cursor.height, 2);
         assert_eq!(page.events.len(), 3);
-        assert_eq!(
-            page.events
-                .iter()
-                .map(|event| (event.sequence, event.block_height, event.event_index))
-                .collect::<Vec<_>>(),
-            vec![(1, 1, 0), (2, 2, 0), (3, 2, 1)]
-        );
+        assertion_rows! { assert_eq!( page.events .iter() .map(|event| (event.sequence, event.block_height, event.event_index)) .collect::<Vec<_>>(), vec![(1, 1, 0), (2, 2, 0), (3, 2, 1)] ); }
         let first_hash = *iroha_crypto::HashOf::new(&block_header_at(1, NOW)).as_ref();
         let second_hash = *iroha_crypto::HashOf::new(&block_header_at(2, NOW + 1)).as_ref();
         assert_eq!(page.events[0].block_hash, first_hash);
@@ -5486,10 +5546,7 @@ mod tests {
             height: 1,
             block_hash: first_hash,
         };
-        assert_eq!(
-            FindSorafsOrderbookEvents::new(Some(stale_anchor), None, 10).execute(&view),
-            Err(QueryExecutionFail::Expired)
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookEvents::new(Some(stale_anchor), None, 10).execute(&view), Err(QueryExecutionFail::Expired) ); }
     }
 
     #[test]
@@ -5507,10 +5564,7 @@ mod tests {
             Ok(())
         })
         .expect("commit missing-head fixture");
-        assert!(matches!(
-            FindSorafsOrderbookEvents::new(None, None, 10).execute(&missing_head.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        assertion_rows! { assert!(matches!( FindSorafsOrderbookEvents::new(None, None, 10).execute(&missing_head.view()), Err(QueryExecutionFail::Conversion(_)) )); }
 
         let mut malformed_event = state_with_accounts(&[&operator]);
         transact(&mut malformed_event, 1, NOW, |transaction| {
@@ -5522,10 +5576,7 @@ mod tests {
             Ok(())
         })
         .expect("commit malformed-event fixture");
-        assert!(matches!(
-            FindSorafsOrderbookEvents::new(None, None, 10).execute(&malformed_event.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        assertion_rows! { assert!(matches!( FindSorafsOrderbookEvents::new(None, None, 10).execute(&malformed_event.view()), Err(QueryExecutionFail::Conversion(_)) )); }
 
         let mut orphan_event = state_with_accounts(&[&operator]);
         transact(&mut orphan_event, 1, NOW, |transaction| {
@@ -5542,10 +5593,7 @@ mod tests {
             Ok(())
         })
         .expect("commit orphan-event fixture");
-        assert!(matches!(
-            FindSorafsOrderbookEvents::new(None, None, 10).execute(&orphan_event.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        assertion_rows! { assert!(matches!( FindSorafsOrderbookEvents::new(None, None, 10).execute(&orphan_event.view()), Err(QueryExecutionFail::Conversion(_)) )); }
 
         let mut missing_middle = state_with_accounts(&[&operator]);
         let mut policy_digest = [0; 32];
@@ -5565,10 +5613,7 @@ mod tests {
             Ok(())
         })
         .expect("commit missing-middle fixture");
-        assert!(matches!(
-            FindSorafsOrderbookEvents::new(None, None, 10).execute(&missing_middle.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        assertion_rows! { assert!(matches!( FindSorafsOrderbookEvents::new(None, None, 10).execute(&missing_middle.view()), Err(QueryExecutionFail::Conversion(_)) )); }
     }
 
     #[test]
@@ -5604,27 +5649,11 @@ mod tests {
             .asset_escrows
             .get(&escrow_id)
             .expect("closed bid custody");
-        assert_eq!(
-            escrow.status,
-            iroha_data_model::escrow::AssetEscrowStatus::Cancelled
-        );
+        assertion_rows! { assert_eq!( escrow.status, iroha_data_model::escrow::AssetEscrowStatus::Cancelled ); }
         assert_eq!(escrow.remaining_amount, Quantity::zero());
-        assert!(
-            !crate::smartcontracts::isi::escrow::is_orderbook_order_lock(stx.world(), &escrow_id,)
-                .expect("read removed bid marker")
-        );
-        assert_eq!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .expect("nonce")
-                .highest_nonce,
-            2
-        );
-        assert!(
-            CancelSorafsOrderbookOrder::new(encode(&cancel), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( !crate::smartcontracts::isi::escrow::is_orderbook_order_lock(stx.world(), &escrow_id,) .expect("read removed bid marker") ); }
+        assertion_rows! { assert_eq!( read_nonce(stx.world(), &authority) .expect("read nonce") .expect("nonce") .highest_nonce, 2 ); }
+        assertion_rows! { assert!( CancelSorafsOrderbookOrder::new(encode(&cancel), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
     }
 
     #[test]
@@ -5642,43 +5671,15 @@ mod tests {
             .expect("order");
 
         let unknown = cancel(&buyer, [0xFE; 32], 3);
-        assert!(
-            CancelSorafsOrderbookOrder::new(encode(&unknown), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( CancelSorafsOrderbookOrder::new(encode(&unknown), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let wrong_owner = cancel(&attacker, order.order_id, 3);
-        assert!(
-            CancelSorafsOrderbookOrder::new(encode(&wrong_owner), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( CancelSorafsOrderbookOrder::new(encode(&wrong_owner), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let stale = cancel(&buyer, order.order_id, 1);
-        assert!(
-            CancelSorafsOrderbookOrder::new(encode(&stale), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( CancelSorafsOrderbookOrder::new(encode(&stale), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let valid = cancel(&buyer, order.order_id, 3);
-        assert!(
-            CancelSorafsOrderbookOrder::new(encode(&valid), [0xDD; 32])
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert_eq!(
-            read_order(stx.world(), order.order_id)
-                .expect("read order")
-                .expect("order")
-                .status,
-            OrderbookOrderStatusV1::Open
-        );
-        assert_eq!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .expect("nonce")
-                .highest_nonce,
-            2
-        );
+        assertion_rows! { assert!( CancelSorafsOrderbookOrder::new(encode(&valid), [0xDD; 32]) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert_eq!( read_order(stx.world(), order.order_id) .expect("read order") .expect("order") .status, OrderbookOrderStatusV1::Open ); }
+        assertion_rows! { assert_eq!( read_nonce(stx.world(), &authority) .expect("read nonce") .expect("nonce") .highest_nonce, 2 ); }
         assert_order_status(&stx, 1, 0);
     }
 
@@ -5708,30 +5709,11 @@ mod tests {
 
         let excluded = BTreeSet::new();
         let mut no_match_work = MatchCandidateWorkV1::default();
-        assert_eq!(
-            best_crossing_pair_with_work(&orders, &excluded, NOW, &mut no_match_work),
-            None,
-            "a same-owner-only crossing book is exhaustively proven ineligible"
-        );
-        assert!(
-            no_match_work.order_filter_visits <= orders.len() * 3,
-            "each tier may inspect each order once"
-        );
-        assert!(
-            no_match_work.alternative_ask_visits <= ask_count as usize,
-            "the alternative ask is precomputed once"
-        );
-        assert!(
-            no_match_work.bid_candidate_visits <= self_bid_count as usize,
-            "each sorted bid is considered once"
-        );
-        assert!(
-            no_match_work
-                .bid_sort_comparisons
-                .saturating_add(no_match_work.ask_sort_comparisons)
-                <= orders.len() * 32,
-            "sorting comparisons stay within an O(N log N) ceiling at the admitted V1 book bound"
-        );
+        assertion_rows! { assert_eq!( best_crossing_pair_with_work(&orders, &excluded, NOW, &mut no_match_work), None, "a same-owner-only crossing book is exhaustively proven ineligible" ); }
+        assertion_rows! { assert!( no_match_work.order_filter_visits <= orders.len() * 3, "each tier may inspect each order once" ); }
+        assertion_rows! { assert!( no_match_work.alternative_ask_visits <= ask_count as usize, "the alternative ask is precomputed once" ); }
+        assertion_rows! { assert!( no_match_work.bid_candidate_visits <= self_bid_count as usize, "each sorted bid is considered once" ); }
+        assertion_rows! { assert!( no_match_work .bid_sort_comparisons .saturating_add(no_match_work.ask_sort_comparisons) <= orders.len() * 32, "sorting comparisons stay within an O(N log N) ceiling at the admitted V1 book bound" ); }
 
         let mut external_bid = order(&other, 1);
         external_bid.price_per_gib = xor_micro(200);
@@ -5748,20 +5730,8 @@ mod tests {
             .expect("the unrelated final bid crosses the first ask");
         assert_eq!(orders[bid].record.owner, other_id);
         assert_eq!(orders[ask].record.owner, owner_id);
-        assert!(
-            match_work.order_filter_visits
-                + match_work.alternative_ask_visits
-                + match_work.bid_candidate_visits
-                <= orders.len() * 3,
-            "candidate work remains linear at the maximum admitted book size"
-        );
-        assert!(
-            match_work
-                .bid_sort_comparisons
-                .saturating_add(match_work.ask_sort_comparisons)
-                <= orders.len() * 32,
-            "sorting comparisons stay within an O(N log N) ceiling at the admitted V1 book bound"
-        );
+        assertion_rows! { assert!( match_work.order_filter_visits + match_work.alternative_ask_visits + match_work.bid_candidate_visits <= orders.len() * 3, "candidate work remains linear at the maximum admitted book size" ); }
+        assertion_rows! { assert!( match_work .bid_sort_comparisons .saturating_add(match_work.ask_sort_comparisons) <= orders.len() * 32, "sorting comparisons stay within an O(N log N) ceiling at the admitted V1 book bound" ); }
     }
 
     #[test]
@@ -5807,12 +5777,7 @@ mod tests {
         assert_eq!(sealed.book_revision, 2);
         assert_eq!(sealed.last_match_scan_book_revision, 2);
         assert_eq!(sealed.trades, 0);
-        assert!(
-            MatchSorafsOrderbook::new(policy_digest, 2, 1)
-                .execute(&settlement_id, &mut stx)
-                .is_err(),
-            "the exact unchanged revision may be exhaustively scanned only once"
-        );
+        assertion_rows! { assert!( MatchSorafsOrderbook::new(policy_digest, 2, 1) .execute(&settlement_id, &mut stx) .is_err(), "the exact unchanged revision may be exhaustively scanned only once" ); }
     }
 
     #[test]
@@ -5876,16 +5841,9 @@ mod tests {
                 .asset_escrows
                 .get(&parent_id)
                 .expect("closed fully filled bid custody");
-            assert_eq!(
-                parent.status,
-                iroha_data_model::escrow::AssetEscrowStatus::DrawnDown
-            );
+            assertion_rows! { assert_eq!( parent.status, iroha_data_model::escrow::AssetEscrowStatus::DrawnDown ); }
             assert_eq!(parent.remaining_amount, Quantity::zero());
-            assert_eq!(
-                asset_balance(&exhausted, &parent.custody),
-                Quantity::zero(),
-                "conservative limit-price/fee surplus is refunded on the final fill"
-            );
+            assertion_rows! { assert_eq!( asset_balance(&exhausted, &parent.custody), Quantity::zero(), "conservative limit-price/fee surplus is refunded on the final fill" ); }
         }
     }
 
@@ -5925,14 +5883,8 @@ mod tests {
         stx.world
             .provider_owners
             .remove(ProviderId::new([0x73; 32]));
-        assert!(
-            provider_binding_is_current(stx.world(), ProviderId::new([0x72; 32]), &provider_id,),
-            "removing another id owned by the same provider must not revoke the exact ask binding"
-        );
-        assert!(
-            !provider_binding_is_current(stx.world(), ProviderId::new([0x73; 32]), &provider_id,),
-            "provider identity is selected by exact id, never an owner-wide lookup"
-        );
+        assertion_rows! { assert!( provider_binding_is_current(stx.world(), ProviderId::new([0x72; 32]), &provider_id,), "removing another id owned by the same provider must not revoke the exact ask binding" ); }
+        assertion_rows! { assert!( !provider_binding_is_current(stx.world(), ProviderId::new([0x73; 32]), &provider_id,), "provider identity is selected by exact id, never an owner-wide lookup" ); }
 
         let bid = order(&buyer, 1);
         let revoked_ask = ask_order(&provider, 1, 90, 5);
@@ -5946,69 +5898,30 @@ mod tests {
         let before_match = read_status(stx.world())
             .expect("read status")
             .expect("status");
-        assert!(
-            MatchSorafsOrderbook::new(policy_digest, before_match.book_revision, 1)
-                .execute(&attacker_id, &mut stx)
-                .is_err(),
-            "an account outside the governed matcher role must be rejected"
-        );
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read status after unauthorized match")
-                .expect("status"),
-            before_match
-        );
+        assertion_rows! { assert!( MatchSorafsOrderbook::new(policy_digest, before_match.book_revision, 1) .execute(&attacker_id, &mut stx) .is_err(), "an account outside the governed matcher role must be rejected" ); }
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read status after unauthorized match") .expect("status"), before_match ); }
         stx.world
             .provider_owners
             .remove(ProviderId::new([0x72; 32]));
         let revoked_match = MatchSorafsOrderbook::new(policy_digest, 2, 1)
             .execute(&settlement_id, &mut stx)
             .expect_err("revoked exact ask binding blocks matching until maintenance");
-        assert!(
-            revoked_match
-                .to_string()
-                .contains("run orderbook maintenance"),
-            "unexpected revoked-provider match error: {revoked_match}"
-        );
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read status")
-                .expect("status"),
-            before_match
-        );
+        assertion_rows! { assert!( revoked_match .to_string() .contains("run orderbook maintenance"), "unexpected revoked-provider match error: {revoked_match}" ); }
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read status") .expect("status"), before_match ); }
         MaintainSorafsOrderbook::new(policy_digest, 2, 1)
             .execute(&settlement_id, &mut stx)
             .expect("retire the exact revoked ask binding");
-        assert_eq!(
-            read_order(stx.world(), revoked_ask.order_id)
-                .expect("read provider-revoked ask")
-                .expect("provider-revoked ask")
-                .status,
-            OrderbookOrderStatusV1::ProviderRevoked
-        );
+        assertion_rows! { assert_eq!( read_order(stx.world(), revoked_ask.order_id) .expect("read provider-revoked ask") .expect("provider-revoked ask") .status, OrderbookOrderStatusV1::ProviderRevoked ); }
         let revocation_event = read_persisted_event(stx.world(), 4)
             .expect("read provider-revocation event")
             .expect("provider-revocation event");
-        assert_eq!(
-            revocation_event.event.kind,
-            SorafsOrderbookLedgerEventKind::OrderProviderRevoked
-        );
+        assertion_rows! { assert_eq!( revocation_event.event.kind, SorafsOrderbookLedgerEventKind::OrderProviderRevoked ); }
         assert_eq!(revocation_event.event.order_id, Some(revoked_ask.order_id));
-        assert_eq!(
-            revocation_event.event.provider_id,
-            Some(ProviderId::new([0x72; 32]))
-        );
+        assertion_rows! { assert_eq!( revocation_event.event.provider_id, Some(ProviderId::new([0x72; 32])) ); }
         stx.world
             .provider_owners
             .insert(ProviderId::new([0x72; 32]), provider_id.clone());
-        assert_eq!(
-            read_order(stx.world(), revoked_ask.order_id)
-                .expect("read stale ask after provider re-registration")
-                .expect("stale ask remains terminal")
-                .status,
-            OrderbookOrderStatusV1::ProviderRevoked,
-            "provider re-registration must not resurrect an admitted stale ask"
-        );
+        assertion_rows! { assert_eq!( read_order(stx.world(), revoked_ask.order_id) .expect("read stale ask after provider re-registration") .expect("stale ask remains terminal") .status, OrderbookOrderStatusV1::ProviderRevoked, "provider re-registration must not resurrect an admitted stale ask" ); }
 
         let ask = ask_order(&provider, 2, 90, 5);
         SubmitSorafsOrderbookOrder::new(encode(&ask), policy_digest)
@@ -6045,12 +5958,7 @@ mod tests {
         stx.world
             .provider_owners
             .remove(ProviderId::new([0x72; 32]));
-        assert_eq!(
-            FindSorafsOrderbookChannelById::new(channel.channel_id)
-                .execute(&stx)
-                .expect("channel remains authoritative after provider unregister"),
-            channel
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookChannelById::new(channel.channel_id) .execute(&stx) .expect("channel remains authoritative after provider unregister"), channel ); }
 
         let child_id = orderbook_settlement_escrow_id(channel.channel_id);
         let child = stx
@@ -6059,10 +5967,7 @@ mod tests {
             .get(&child_id)
             .expect("channel custody");
         let child_remaining = child.remaining_amount.clone();
-        assert_eq!(
-            child_remaining,
-            channel.remaining_xor_locked.clone().into_quantity()
-        );
+        assertion_rows! { assert_eq!( child_remaining, channel.remaining_xor_locked.clone().into_quantity() ); }
         let parent = stx
             .world
             .asset_escrows
@@ -6076,48 +5981,13 @@ mod tests {
             .initial_xor_locked
             .clone()
             .into_quantity();
-        assert_eq!(
-            parent.remaining_amount,
-            initial_parent
-                .checked_sub(&child_remaining)
-                .expect("parent remainder")
-        );
-        assert!(
-            CancelAssetLock::new(child_id, child_remaining.clone())
-                .execute(&buyer_id, &mut stx)
-                .is_err(),
-            "buyer cannot bypass authoritative settlement by cancelling channel custody"
-        );
-        assert!(
-            DrawdownAssetLock::new(child_id, child_remaining.clone(), child_remaining)
-                .execute(&settlement_id, &mut stx)
-                .is_err(),
-            "matcher cannot bypass authoritative receipt settlement with generic drawdown"
-        );
-        assert!(
-            ExpireAssetLock::new(child_id)
-                .execute(&attacker_id, &mut stx)
-                .is_err(),
-            "an arbitrary caller cannot bypass channel maintenance with generic expiry"
-        );
-        assert!(
-            CancelAssetLock::new(parent_id, parent_remaining.clone())
-                .execute(&buyer_id, &mut stx)
-                .is_err(),
-            "buyer cannot bypass order cancellation by cancelling parent custody directly"
-        );
-        assert!(
-            DrawdownAssetLock::new(parent_id, parent_remaining.clone(), parent_remaining)
-                .execute(&settlement_id, &mut stx)
-                .is_err(),
-            "matcher cannot draw down the remaining parent custody directly"
-        );
-        assert!(
-            ExpireAssetLock::new(parent_id)
-                .execute(&attacker_id, &mut stx)
-                .is_err(),
-            "an arbitrary caller cannot bypass order maintenance with generic expiry"
-        );
+        assertion_rows! { assert_eq!( parent.remaining_amount, initial_parent .checked_sub(&child_remaining) .expect("parent remainder") ); }
+        assertion_rows! { assert!( CancelAssetLock::new(child_id, child_remaining.clone()) .execute(&buyer_id, &mut stx) .is_err(), "buyer cannot bypass authoritative settlement by cancelling channel custody" ); }
+        assertion_rows! { assert!( DrawdownAssetLock::new(child_id, child_remaining.clone(), child_remaining) .execute(&settlement_id, &mut stx) .is_err(), "matcher cannot bypass authoritative receipt settlement with generic drawdown" ); }
+        assertion_rows! { assert!( ExpireAssetLock::new(child_id) .execute(&attacker_id, &mut stx) .is_err(), "an arbitrary caller cannot bypass channel maintenance with generic expiry" ); }
+        assertion_rows! { assert!( CancelAssetLock::new(parent_id, parent_remaining.clone()) .execute(&buyer_id, &mut stx) .is_err(), "buyer cannot bypass order cancellation by cancelling parent custody directly" ); }
+        assertion_rows! { assert!( DrawdownAssetLock::new(parent_id, parent_remaining.clone(), parent_remaining) .execute(&settlement_id, &mut stx) .is_err(), "matcher cannot draw down the remaining parent custody directly" ); }
+        assertion_rows! { assert!( ExpireAssetLock::new(parent_id) .execute(&attacker_id, &mut stx) .is_err(), "an arbitrary caller cannot bypass order maintenance with generic expiry" ); }
 
         let status = read_status(stx.world())
             .expect("read status")
@@ -6128,18 +5998,8 @@ mod tests {
         assert_eq!(status.provider_revoked_orders, 1);
         assert_eq!(status.trades, 1);
         assert_eq!(status.open_settlement_channels, 1);
-        assert!(
-            MatchSorafsOrderbook::new(policy_digest, 4, 1)
-                .execute(&settlement_id, &mut stx)
-                .is_err(),
-            "a stale matcher revision must fail closed"
-        );
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read status")
-                .expect("status"),
-            status
-        );
+        assertion_rows! { assert!( MatchSorafsOrderbook::new(policy_digest, 4, 1) .execute(&settlement_id, &mut stx) .is_err(), "a stale matcher revision must fail closed" ); }
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read status") .expect("status"), status ); }
         let active_policy = read_policy(stx.world())
             .expect("read active policy")
             .expect("active policy");
@@ -6162,14 +6022,7 @@ mod tests {
         assert_eq!(rotated_record.policy_digest, rotated_digest);
         assert_eq!(rotated_record.activated_at_unix, NOW);
         assert_eq!(rotated_record.activated_by, settlement_id);
-        assert_eq!(
-            FindSorafsOrderbookChannelById::new(channel.channel_id)
-                .execute(&stx)
-                .expect("existing channel survives authority rotation")
-                .settlement_authority,
-            channel.settlement_authority,
-            "existing channels retain their immutable custody authority"
-        );
+        assertion_rows! { assert_eq!( FindSorafsOrderbookChannelById::new(channel.channel_id) .execute(&stx) .expect("existing channel survives authority rotation") .settlement_authority, channel.settlement_authority, "existing channels retain their immutable custody authority" ); }
     }
 
     #[test]
@@ -6232,19 +6085,8 @@ mod tests {
             .clone();
         let custody_balance_before = asset_balance(&stx, &locked_before.custody);
 
-        assert!(
-            MatchSorafsOrderbook::new(policy_digest, 2, 1)
-                .execute(&settlement_id, &mut stx)
-                .is_err(),
-            "a crossing ask whose provider entered reserve Default must never trade"
-        );
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read pre-maintenance status")
-                .expect("status")
-                .trades,
-            0
-        );
+        assertion_rows! { assert!( MatchSorafsOrderbook::new(policy_digest, 2, 1) .execute(&settlement_id, &mut stx) .is_err(), "a crossing ask whose provider entered reserve Default must never trade" ); }
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read pre-maintenance status") .expect("status") .trades, 0 ); }
         MaintainSorafsOrderbook::new(policy_digest, 2, 1)
             .execute(&settlement_id, &mut stx)
             .expect("terminalize the now-ineligible ask");
@@ -6257,42 +6099,15 @@ mod tests {
             .expect("terminal status");
         assert_eq!(status_after_terminal.book_revision, 3);
         assert_eq!(status_after_terminal.provider_revoked_orders, 1);
-        assert_eq!(
-            read_persisted_event(stx.world(), 4)
-                .expect("read revocation event")
-                .expect("revocation event")
-                .event
-                .kind,
-            SorafsOrderbookLedgerEventKind::OrderProviderRevoked
-        );
+        assertion_rows! { assert_eq!( read_persisted_event(stx.world(), 4) .expect("read revocation event") .expect("revocation event") .event .kind, SorafsOrderbookLedgerEventKind::OrderProviderRevoked ); }
 
         MaintainSorafsOrderbook::new(policy_digest, 3, 1)
             .execute(&settlement_id, &mut stx)
             .expect("idempotent retry has no additional eligible work");
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read retry status")
-                .expect("retry status"),
-            status_after_terminal
-        );
-        assert!(
-            read_persisted_event(stx.world(), 5)
-                .expect("read absent duplicate event")
-                .is_none(),
-            "maintenance retry must not duplicate provider-revocation events"
-        );
-        assert_eq!(
-            stx.world
-                .asset_escrows
-                .get(&bid_escrow_id)
-                .expect("unchanged bid custody"),
-            &locked_before
-        );
-        assert_eq!(
-            asset_balance(&stx, &locked_before.custody),
-            custody_balance_before,
-            "failed matching and maintenance retry must not refund or duplicate bid custody"
-        );
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read retry status") .expect("retry status"), status_after_terminal ); }
+        assertion_rows! { assert!( read_persisted_event(stx.world(), 5) .expect("read absent duplicate event") .is_none(), "maintenance retry must not duplicate provider-revocation events" ); }
+        assertion_rows! { assert_eq!( stx.world .asset_escrows .get(&bid_escrow_id) .expect("unchanged bid custody"), &locked_before ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &locked_before.custody), custody_balance_before, "failed matching and maintenance retry must not refund or duplicate bid custody" ); }
 
         SubmitSorafsReserveAppeal::new(
             [0xB9; 32],
@@ -6314,14 +6129,7 @@ mod tests {
         )
         .execute(&settlement_id, &mut stx)
         .expect("accept restoration appeal");
-        assert_eq!(
-            read_order(stx.world(), stale_ask.order_id)
-                .expect("read stale ask")
-                .expect("stale ask")
-                .status,
-            OrderbookOrderStatusV1::ProviderRevoked,
-            "reserve recovery never resurrects a terminal order"
-        );
+        assertion_rows! { assert_eq!( read_order(stx.world(), stale_ask.order_id) .expect("read stale ask") .expect("stale ask") .status, OrderbookOrderStatusV1::ProviderRevoked, "reserve recovery never resurrects a terminal order" ); }
 
         let fresh_ask = ask_order(&provider, 2, 90, 5);
         SubmitSorafsOrderbookOrder::new(encode(&fresh_ask), policy_digest)
@@ -6330,13 +6138,7 @@ mod tests {
         MatchSorafsOrderbook::new(policy_digest, 4, 2)
             .execute(&settlement_id, &mut stx)
             .expect("fresh ask can trade after reserve restoration");
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read final status")
-                .expect("final status")
-                .trades,
-            1
-        );
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read final status") .expect("final status") .trades, 1 ); }
     }
 
     #[test]
@@ -6384,12 +6186,7 @@ mod tests {
         let error = MatchSorafsOrderbook::new(fixture.policy_digest, 4, 2)
             .execute(&settlement_id, &mut stx)
             .expect_err("divergent second custody must reject the entire two-fill batch");
-        assert!(
-            error
-                .to_string()
-                .contains("bid order custody balance does not match authoritative escrow record"),
-            "unexpected custody-divergence error: {error}"
-        );
+        assertion_rows! { assert!( error .to_string() .contains("bid order custody balance does not match authoritative escrow record"), "unexpected custody-divergence error: {error}" ); }
         assert_two_fill_match_unchanged(&stx, &fixture, &before, [false, false]);
     }
 
@@ -6424,12 +6221,7 @@ mod tests {
         let error = MatchSorafsOrderbook::new(fixture.policy_digest, 4, 2)
             .execute(&settlement_id, &mut stx)
             .expect_err("late second marker must reject the entire two-fill batch");
-        assert!(
-            error
-                .to_string()
-                .contains("derived orderbook settlement channel custody marker already exists"),
-            "unexpected duplicate-marker error: {error}"
-        );
+        assertion_rows! { assert!( error .to_string() .contains("derived orderbook settlement channel custody marker already exists"), "unexpected duplicate-marker error: {error}" ); }
         assert_two_fill_match_unchanged(&stx, &fixture, &before, [false, true]);
     }
 
@@ -6498,30 +6290,10 @@ mod tests {
             .smart_contract_state
             .insert(status_key().clone(), encode(&status));
 
-        assert!(
-            MaintainSorafsOrderbook::new(policy_digest, 1, 1)
-                .execute(&attacker_id, &mut stx)
-                .is_err(),
-            "an account outside the governed matcher role must not maintain the book"
-        );
-        assert_eq!(
-            read_order(stx.world(), expired.order_id)
-                .expect("read order after unauthorized maintenance")
-                .expect("order"),
-            record
-        );
-        assert_eq!(
-            read_status(stx.world())
-                .expect("read status after unauthorized maintenance")
-                .expect("status"),
-            status
-        );
-        assert!(
-            MaintainSorafsOrderbook::new(policy_digest, 1, 0)
-                .execute(&operator_id, &mut stx)
-                .is_err(),
-            "zero maintenance budget must be rejected"
-        );
+        assertion_rows! { assert!( MaintainSorafsOrderbook::new(policy_digest, 1, 1) .execute(&attacker_id, &mut stx) .is_err(), "an account outside the governed matcher role must not maintain the book" ); }
+        assertion_rows! { assert_eq!( read_order(stx.world(), expired.order_id) .expect("read order after unauthorized maintenance") .expect("order"), record ); }
+        assertion_rows! { assert_eq!( read_status(stx.world()) .expect("read status after unauthorized maintenance") .expect("status"), status ); }
+        assertion_rows! { assert!( MaintainSorafsOrderbook::new(policy_digest, 1, 0) .execute(&operator_id, &mut stx) .is_err(), "zero maintenance budget must be rejected" ); }
         MaintainSorafsOrderbook::new(policy_digest, 1, 1)
             .execute(&operator_id, &mut stx)
             .expect("expire order");
@@ -6535,12 +6307,7 @@ mod tests {
         assert_eq!(status.open_orders, 0);
         assert_eq!(status.expired_orders, 1);
         assert_eq!(status.book_revision, 2);
-        assert!(
-            MaintainSorafsOrderbook::new(policy_digest, 1, 1)
-                .execute(&operator_id, &mut stx)
-                .is_err(),
-            "a stale maintenance revision must be rejected"
-        );
+        assertion_rows! { assert!( MaintainSorafsOrderbook::new(policy_digest, 1, 1) .execute(&operator_id, &mut stx) .is_err(), "a stale maintenance revision must be rejected" ); }
     }
 
     #[test]
@@ -6564,73 +6331,25 @@ mod tests {
         RecordSorafsOrderbookSettlementReceipt::new(encode(&first), policy_digest)
             .execute(&authority, &mut stx)
             .expect("first receipt");
-        assert!(
-            read_receipt(stx.world(), first.receipt_id)
-                .expect("read receipt")
-                .is_some()
-        );
-        assert_eq!(
-            asset_balance(&stx, &provider_id),
-            first.provider_credit.clone().into_quantity()
-        );
-        assert_eq!(
-            asset_balance(&stx, &treasury_id),
-            first.fee_amount.clone().into_quantity()
-        );
+        assertion_rows! { assert!( read_receipt(stx.world(), first.receipt_id) .expect("read receipt") .is_some() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &provider_id), first.provider_credit.clone().into_quantity() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &treasury_id), first.fee_amount.clone().into_quantity() ); }
 
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&first), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&first), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let overlap = receipt(&provider, 2, 9, 8, 5, 15);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&overlap), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&overlap), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let wrong_trade = receipt(&provider, 3, 9, 7, 10, 20);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&wrong_trade), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert_eq!(
-            asset_balance(&stx, &provider_id),
-            first.provider_credit.clone().into_quantity()
-        );
-        assert_eq!(
-            asset_balance(&stx, &treasury_id),
-            first.fee_amount.clone().into_quantity()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&wrong_trade), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &provider_id), first.provider_credit.clone().into_quantity() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &treasury_id), first.fee_amount.clone().into_quantity() ); }
         let second = receipt(&provider, 4, 9, 8, 10, 20);
         RecordSorafsOrderbookSettlementReceipt::new(encode(&second), policy_digest)
             .execute(&authority, &mut stx)
             .expect("second receipt");
-        assert_eq!(
-            asset_balance(&stx, &provider_id),
-            first
-                .provider_credit
-                .clone()
-                .into_quantity()
-                .checked_add(&second.provider_credit.clone().into_quantity())
-                .expect("fixture provider credits fit")
-        );
-        assert_eq!(
-            asset_balance(&stx, &treasury_id),
-            first
-                .fee_amount
-                .clone()
-                .into_quantity()
-                .checked_add(&second.fee_amount.clone().into_quantity())
-                .expect("fixture fees fit")
-        );
+        assertion_rows! { assert_eq!( asset_balance(&stx, &provider_id), first .provider_credit .clone() .into_quantity() .checked_add(&second.provider_credit.clone().into_quantity()) .expect("fixture provider credits fit") ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &treasury_id), first .fee_amount .clone() .into_quantity() .checked_add(&second.fee_amount.clone().into_quantity()) .expect("fixture fees fit") ); }
         let third = receipt(&provider, 5, 9, 8, 20, 30);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&third), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&third), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         let index = read_receipt_index(stx.world(), first.channel_id)
             .expect("read index")
@@ -6638,11 +6357,7 @@ mod tests {
         assert_eq!(index.ranges.len(), 2);
         assert_eq!(index.ranges[0].receipt_id, first.receipt_id);
         assert_eq!(index.ranges[1].receipt_id, second.receipt_id);
-        assert!(
-            read_receipt(stx.world(), third.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
+        assertion_rows! { assert!( read_receipt(stx.world(), third.receipt_id) .expect("read receipt") .is_none() ); }
         let escrow = stx
             .world
             .asset_escrows
@@ -6786,18 +6501,7 @@ mod tests {
         .expect("query second open-channel page");
         assert_eq!(second_channels.channels.len(), 1);
         assert!(!second_channels.has_more);
-        assert!(
-            FindSorafsOrderbookChannels::new(
-                Some(anchor),
-                Some(OrderbookSettlementChannelStatusV1::Closed),
-                None,
-                10,
-            )
-            .execute(&view)
-            .expect("query closed-channel filter")
-            .channels
-            .is_empty()
-        );
+        assertion_rows! { assert!( FindSorafsOrderbookChannels::new( Some(anchor), Some(OrderbookSettlementChannelStatusV1::Closed), None, 10, ) .execute(&view) .expect("query closed-channel filter") .channels .is_empty() ); }
     }
 
     #[test]
@@ -6833,50 +6537,22 @@ mod tests {
 
         let mut noncanonical = encode(&base);
         noncanonical.push(0);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(noncanonical, policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&base), [0x99; 32])
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(noncanonical, policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&base), [0x99; 32]) .execute(&authority, &mut stx) .is_err() ); }
         let wrong_signer = sign_receipt(base.clone(), &attacker);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&wrong_signer), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&wrong_signer), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         let mut stale = base.clone();
         stale.issued_at_unix = NOW - policy().max_receipt_age_secs - 1;
         let stale = sign_receipt(stale, &provider);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&stale), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&stale), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         let mut future = base.clone();
         future.issued_at_unix = NOW + policy().max_clock_skew_secs + 1;
         let future = sign_receipt(future, &provider);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&future), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&future), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
-        assert!(
-            read_receipt(stx.world(), base.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
-        assert!(
-            read_receipt_index(stx.world(), base.channel_id)
-                .expect("read index")
-                .is_none()
-        );
+        assertion_rows! { assert!( read_receipt(stx.world(), base.receipt_id) .expect("read receipt") .is_none() ); }
+        assertion_rows! { assert!( read_receipt_index(stx.world(), base.channel_id) .expect("read index") .is_none() ); }
         assert_eq!(asset_balance(&stx, &provider_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &treasury_id), Quantity::zero());
         let escrow = stx
@@ -6906,18 +6582,9 @@ mod tests {
         let recorded = read_receipt(stx.world(), base.receipt_id)
             .expect("read relayed receipt")
             .expect("relayed receipt committed");
-        assert_eq!(
-            recorded.recorded_by, relayer_id,
-            "audit attribution preserves the actually committed outer relayer"
-        );
-        assert_eq!(
-            asset_balance(&stx, &provider_id),
-            base.provider_credit.clone().into_quantity()
-        );
-        assert_eq!(
-            asset_balance(&stx, &treasury_id),
-            base.fee_amount.clone().into_quantity()
-        );
+        assertion_rows! { assert_eq!( recorded.recorded_by, relayer_id, "audit attribution preserves the actually committed outer relayer" ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &provider_id), base.provider_credit.clone().into_quantity() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &treasury_id), base.fee_amount.clone().into_quantity() ); }
     }
 
     #[test]
@@ -6959,11 +6626,7 @@ mod tests {
             DomainId::try_new("sorafs", "universal").expect("settlement domain"),
             "not_xor".parse().expect("wrong asset name"),
         );
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         stx.gov.sorafs_pin_fee_asset_id = configured_asset;
 
         stx.world
@@ -6971,11 +6634,7 @@ mod tests {
             .get_mut(&escrow_id)
             .expect("settlement lock")
             .remaining_amount = micro_quantity(999);
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         stx.world
             .asset_escrows
@@ -6987,11 +6646,7 @@ mod tests {
             .get_mut(&escrow_id)
             .expect("settlement lock")
             .release_authority = Some(buyer_id.clone());
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         {
             let escrow = stx
@@ -7002,23 +6657,14 @@ mod tests {
             escrow.release_authority = Some(authority.clone());
             escrow.expires_at_ms = Some(NOW * 1_000);
         }
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         stx.world
             .asset_escrows
             .get_mut(&escrow_id)
             .expect("settlement lock")
             .expires_at_ms = None;
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err(),
-            "a settlement lock without the channel expiry must fail closed"
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err(), "a settlement lock without the channel expiry must fail closed" ); }
         stx.world
             .asset_escrows
             .get_mut(&escrow_id)
@@ -7031,77 +6677,38 @@ mod tests {
         stx.world
             .provider_owners
             .insert(ProviderId::new([0x72; 32]), provider_id.clone());
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err(),
-            "an unrelated provider id for the same signer must not revive a revoked channel binding"
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err(), "an unrelated provider id for the same signer must not revive a revoked channel binding" ); }
         stx.world
             .provider_owners
             .remove(ProviderId::new([0x72; 32]));
         stx.world
             .provider_owners
             .insert(ProviderId::new([0x71; 32]), buyer_id.clone());
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err(),
-            "reassigning the channel provider id must revoke the original provider signer"
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err(), "reassigning the channel provider id must revoke the original provider signer" ); }
         stx.world
             .provider_owners
             .remove(ProviderId::new([0x71; 32]));
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
 
         stx.world
             .provider_owners
             .insert(ProviderId::new([0x71; 32]), provider_id.clone());
         stx.tx_call_hash = None;
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         assert_eq!(asset_balance(&stx, &provider_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &treasury_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &custody), micro_quantity(1_000));
-        assert_eq!(
-            stx.world
-                .asset_escrows
-                .get(&escrow_id)
-                .expect("settlement lock")
-                .remaining_amount,
-            micro_quantity(1_000)
-        );
-        assert!(
-            read_receipt(stx.world(), candidate.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
-        assert!(
-            read_receipt_index(stx.world(), candidate.channel_id)
-                .expect("read index")
-                .is_none()
-        );
+        assertion_rows! { assert_eq!( stx.world .asset_escrows .get(&escrow_id) .expect("settlement lock") .remaining_amount, micro_quantity(1_000) ); }
+        assertion_rows! { assert!( read_receipt(stx.world(), candidate.receipt_id) .expect("read receipt") .is_none() ); }
+        assertion_rows! { assert!( read_receipt_index(stx.world(), candidate.channel_id) .expect("read index") .is_none() ); }
         assert_no_receipt_status_mutation(&stx);
 
         seed_test_call_hash(&mut stx, 0xA7);
         RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
             .execute(&authority, &mut stx)
             .expect("restored valid lock settles");
-        assert_eq!(
-            asset_balance(&stx, &provider_id),
-            candidate.provider_credit.clone().into_quantity()
-        );
-        assert_eq!(
-            asset_balance(&stx, &treasury_id),
-            candidate.fee_amount.clone().into_quantity()
-        );
+        assertion_rows! { assert_eq!( asset_balance(&stx, &provider_id), candidate.provider_credit.clone().into_quantity() ); }
+        assertion_rows! { assert_eq!( asset_balance(&stx, &treasury_id), candidate.fee_amount.clone().into_quantity() ); }
     }
 
     #[test]
@@ -7129,21 +6736,9 @@ mod tests {
             1_000,
         );
 
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_receipt(stx.world(), candidate.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
-        assert!(
-            read_receipt_index(stx.world(), candidate.channel_id)
-                .expect("read index")
-                .is_none()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_receipt(stx.world(), candidate.receipt_id) .expect("read receipt") .is_none() ); }
+        assertion_rows! { assert!( read_receipt_index(stx.world(), candidate.channel_id) .expect("read index") .is_none() ); }
         assert_no_receipt_status_mutation(&stx);
     }
 
@@ -7180,32 +6775,13 @@ mod tests {
             .custody
             .clone();
 
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         assert_eq!(asset_balance(&stx, &provider_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &treasury_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &custody), micro_quantity(50));
-        assert_eq!(
-            stx.world
-                .asset_escrows
-                .get(&escrow_id)
-                .expect("settlement lock")
-                .remaining_amount,
-            micro_quantity(50)
-        );
-        assert!(
-            read_receipt(stx.world(), candidate.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
-        assert!(
-            read_receipt_index(stx.world(), candidate.channel_id)
-                .expect("read index")
-                .is_none()
-        );
+        assertion_rows! { assert_eq!( stx.world .asset_escrows .get(&escrow_id) .expect("settlement lock") .remaining_amount, micro_quantity(50) ); }
+        assertion_rows! { assert!( read_receipt(stx.world(), candidate.receipt_id) .expect("read receipt") .is_none() ); }
+        assertion_rows! { assert!( read_receipt_index(stx.world(), candidate.channel_id) .expect("read index") .is_none() ); }
         assert_no_receipt_status_mutation(&stx);
     }
 
@@ -7255,11 +6831,7 @@ mod tests {
         let maximum: Quantity = maximum_source
             .parse()
             .expect("positive maximum is a valid quantity");
-        assert!(
-            maximum
-                .checked_add(&candidate.provider_credit.clone().into_quantity())
-                .is_err()
-        );
+        assertion_rows! { assert!( maximum .checked_add(&candidate.provider_credit.clone().into_quantity()) .is_err() ); }
         let provider_asset = Asset::new(
             AssetId::of(settlement_asset_definition(), provider_id.clone()),
             maximum.clone(),
@@ -7269,32 +6841,13 @@ mod tests {
             .assets
             .insert(provider_asset_id, provider_asset_value);
 
-        assert!(
-            RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
+        assertion_rows! { assert!( RecordSorafsOrderbookSettlementReceipt::new(encode(&candidate), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
         assert_eq!(asset_balance(&stx, &provider_id), maximum);
         assert_eq!(asset_balance(&stx, &treasury_id), Quantity::zero());
         assert_eq!(asset_balance(&stx, &custody), micro_quantity(1_000));
-        assert_eq!(
-            stx.world
-                .asset_escrows
-                .get(&escrow_id)
-                .expect("settlement lock")
-                .remaining_amount,
-            micro_quantity(1_000)
-        );
-        assert!(
-            read_receipt(stx.world(), candidate.receipt_id)
-                .expect("read receipt")
-                .is_none()
-        );
-        assert!(
-            read_receipt_index(stx.world(), candidate.channel_id)
-                .expect("read index")
-                .is_none()
-        );
+        assertion_rows! { assert_eq!( stx.world .asset_escrows .get(&escrow_id) .expect("settlement lock") .remaining_amount, micro_quantity(1_000) ); }
+        assertion_rows! { assert!( read_receipt(stx.world(), candidate.receipt_id) .expect("read receipt") .is_none() ); }
+        assertion_rows! { assert!( read_receipt_index(stx.world(), candidate.channel_id) .expect("read index") .is_none() ); }
         assert_no_receipt_status_mutation(&stx);
     }
 
@@ -7311,32 +6864,13 @@ mod tests {
             .smart_contract_state
             .insert(order_key(order.order_id), vec![0xFF; 16]);
 
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
-        assert_eq!(
-            stx.world
-                .smart_contract_state
-                .get(&order_key(order.order_id))
-                .expect("corrupt state remains"),
-            &vec![0xFF; 16]
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
+        assertion_rows! { assert_eq!( stx.world .smart_contract_state .get(&order_key(order.order_id)) .expect("corrupt state remains"), &vec![0xFF; 16] ); }
         stx.apply();
         block.commit().expect("commit corrupt order query fixture");
         state.push_block_hash_for_testing(iroha_crypto::HashOf::new(&block_header()));
-        assert!(
-            FindSorafsOrderbookOrders::new(None, None, None, 10)
-                .execute(&state.view())
-                .is_err(),
-            "typed listings must fail closed on corrupt committed records"
-        );
+        assertion_rows! { assert!( FindSorafsOrderbookOrders::new(None, None, None, 10) .execute(&state.view()) .is_err(), "typed listings must fail closed on corrupt committed records" ); }
     }
 
     #[test]
@@ -7350,21 +6884,9 @@ mod tests {
         let order = order(&buyer, 1);
 
         stx.world.smart_contract_state.remove(status_key().clone());
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_order(stx.world(), order.order_id)
-                .expect("read order")
-                .is_none()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_order(stx.world(), order.order_id) .expect("read order") .is_none() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
 
         let corrupt = OrderbookLedgerStatusV1 {
             open_orders: 0,
@@ -7387,21 +6909,9 @@ mod tests {
             .smart_contract_state
             .insert(status_key().clone(), encode(&corrupt));
         assert!(FindSorafsOrderbookStatus.execute(&stx).is_err());
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert!(
-            read_order(stx.world(), order.order_id)
-                .expect("read order")
-                .is_none()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert!( read_order(stx.world(), order.order_id) .expect("read order") .is_none() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
 
         let saturated = OrderbookLedgerStatusV1 {
             open_orders: u64::MAX,
@@ -7423,21 +6933,8 @@ mod tests {
         stx.world
             .smart_contract_state
             .insert(status_key().clone(), encode(&saturated));
-        assert!(
-            SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest)
-                .execute(&authority, &mut stx)
-                .is_err(),
-            "saturated counters must reject rather than wrap"
-        );
-        assert!(
-            read_order(stx.world(), order.order_id)
-                .expect("read order")
-                .is_none()
-        );
-        assert!(
-            read_nonce(stx.world(), &authority)
-                .expect("read nonce")
-                .is_none()
-        );
+        assertion_rows! { assert!( SubmitSorafsOrderbookOrder::new(encode(&order), policy_digest) .execute(&authority, &mut stx) .is_err(), "saturated counters must reject rather than wrap" ); }
+        assertion_rows! { assert!( read_order(stx.world(), order.order_id) .expect("read order") .is_none() ); }
+        assertion_rows! { assert!( read_nonce(stx.world(), &authority) .expect("read nonce") .is_none() ); }
     }
 }

@@ -73,7 +73,7 @@ impl Kura {
         let mut entries_seen = 0_usize;
         let mut bytes = 0_u64;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&store_root))?;
             entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
                     store_root.to_path_buf(),
@@ -111,8 +111,7 @@ impl Kura {
                     "process-generation publication residue has an empty temporary identity",
                 ));
             }
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
@@ -453,7 +452,7 @@ impl Kura {
         std::io::Read::by_ref(&mut file)
             .take(u64::try_from(max_bytes)?.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         let current =
             Self::regular_sidecar_metadata_for(store_root, path, parent)?.ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
@@ -470,8 +469,7 @@ impl Kura {
                 format!("{kind} identity changed while binding its exact object"),
             ));
         }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         Ok((namespace, file, metadata, bytes))
     }
 
@@ -486,13 +484,12 @@ impl Kura {
         temporary_prefix: &str,
         kind: &str,
     ) -> Result<()> {
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error_at(&path))?;
         let mut readback = Vec::with_capacity(expected_bytes.len());
         std::io::Read::by_ref(&mut file)
             .take(u64::try_from(max_bytes)?.saturating_add(1))
             .read_to_end(&mut readback)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         let parent = path.parent().ok_or_else(|| {
             Self::invalid_lane_artifact_error(
                 path.to_path_buf(),
@@ -672,7 +669,7 @@ impl Kura {
                     rustix::fs::RenameFlags::NOREPLACE,
                 )
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, quarantine_path.clone()))?;
+                .map_err(io_error_at(&quarantine_path))?;
             }
             if !Self::sync_bound_progress_mutation_directories(namespace, kind) {
                 return Err(Self::invalid_lane_artifact_error(
@@ -681,16 +678,14 @@ impl Kura {
                 ));
             }
 
-            let held = file
-                .metadata()
-                .map_err(|error| Error::IO(error, quarantine_path.clone()))?;
+            let held = file.metadata().map_err(io_error_at(&quarantine_path))?;
             let quarantined = rustix::fs::statat(
                 &immediate.file,
                 quarantine_name.as_str(),
                 rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, quarantine_path.clone()))?;
+            .map_err(io_error_at(&quarantine_path))?;
             if !Self::sidecar_file_metadata_unchanged_across_rename(&metadata.file, &held)
                 || rustix::fs::FileType::from_raw_mode(quarantined.st_mode)
                     != rustix::fs::FileType::RegularFile
@@ -711,10 +706,8 @@ impl Kura {
                 rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, quarantine_path.clone()))?;
-            let held_after = file
-                .metadata()
-                .map_err(|error| Error::IO(error, quarantine_path.clone()))?;
+            .map_err(io_error_at(&quarantine_path))?;
+            let held_after = file.metadata().map_err(io_error_at(&quarantine_path))?;
             if !Self::sidecar_file_metadata_unchanged_across_rename(&metadata.file, &held_after)
                 || retained.st_dev as u64 != held_after.dev()
                 || retained.st_ino as u64 != held_after.ino()
@@ -767,12 +760,11 @@ impl Kura {
                 "initial process-generation claim does not carry canonical generation one",
             ));
         }
-        let entries = std::fs::read_dir(&self.store_root)
-            .map_err(|error| Error::IO(error, self.store_root.clone()))?;
+        let entries = std::fs::read_dir(&self.store_root).map_err(io_error_at(&self.store_root))?;
         let mut entries_seen = 0_usize;
         let mut retained_authority = None;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, self.store_root.clone()))?;
+            let entry = entry.map_err(io_error_at(&self.store_root))?;
             entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
                     self.store_root.clone(),
@@ -870,13 +862,12 @@ impl Kura {
         _store_root_lock_file: &std::fs::File,
         allow_recovery_mutation: bool,
     ) -> Result<()> {
-        let entries = std::fs::read_dir(store_root)
-            .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+        let entries = std::fs::read_dir(store_root).map_err(io_error_at(&store_root))?;
         let mut entries_seen = 0_usize;
         let mut temporary_path = None;
         let mut quarantine_records = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&store_root))?;
             entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                 Self::invalid_lane_artifact_error(
                     store_root.to_path_buf(),
@@ -1055,7 +1046,7 @@ impl Kura {
                 Err(error) => return Err(Error::IO(error, directory)),
             };
             for entry in entries {
-                let entry = entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let entry = entry.map_err(io_error_at(&directory))?;
                 entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
                         directory.clone(),
@@ -1069,9 +1060,7 @@ impl Kura {
                     ));
                 }
                 let path = entry.path();
-                let file_type = entry
-                    .file_type()
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
                 if file_type.is_symlink() {
                     return Err(Self::invalid_lane_artifact_error(
                         path,

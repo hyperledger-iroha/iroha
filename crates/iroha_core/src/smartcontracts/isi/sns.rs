@@ -939,12 +939,19 @@ mod tests {
     }
 
     fn another_owner() -> AccountId {
-        let keypair = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519)
-            .expect("fixture seed must derive a valid keypair");
+        account_from_seed(0x42, "fixture seed must derive a valid keypair")
+    }
+
+    fn account_from_seed(seed: u8, context: &str) -> AccountId {
+        let keypair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect(context);
         AccountId::new(keypair.public_key().clone())
     }
 
     fn next_header(state: &State) -> BlockHeader {
+        next_header_at(state, 0)
+    }
+
+    fn next_header_at(state: &State, creation_time_ms: u64) -> BlockHeader {
         let height = u64::try_from(state.view().height())
             .unwrap_or(0)
             .saturating_add(1);
@@ -953,9 +960,161 @@ mod tests {
             None,
             None,
             None,
-            0,
+            creation_time_ms,
             0,
         )
+    }
+
+    fn payment_asset() -> AssetDefinitionId {
+        "61CtjvNd9T3THAR65GsMVHr82Bjc"
+            .parse()
+            .expect("payment asset definition id")
+    }
+
+    fn genesis_domain(owner: &AccountId) -> Domain {
+        Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
+            .build(owner)
+    }
+
+    fn payment_definition(asset: &AssetDefinitionId, owner: &AccountId) -> AssetDefinition {
+        AssetDefinition::numeric(asset.clone())
+            .with_name("xor".to_owned())
+            .build(owner)
+    }
+
+    fn test_state(world: World) -> State {
+        State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        )
+    }
+
+    fn configure_alias_state(mut world: World, asset: &AssetDefinitionId) -> State {
+        seed_default_namespace_policies(&mut world);
+        let state = test_state(world);
+        configure_test_fee_asset(&state, asset);
+        state
+    }
+
+    fn dataspace_catalog(id: DataSpaceId, alias: &str, context: &str) -> DataSpaceCatalog {
+        DataSpaceCatalog::new(vec![
+            DataSpaceMetadata::default(),
+            DataSpaceMetadata {
+                id,
+                alias: alias.to_owned(),
+                description: None,
+                fault_tolerance: 1,
+            },
+        ])
+        .expect(context)
+    }
+
+    fn grant_alias_permissions(
+        world: &mut World,
+        account: &AccountId,
+        dataspace: DataSpaceId,
+        domains: &[(&str, &str, &str)],
+    ) {
+        let mut permissions = world
+            .account_permissions
+            .view()
+            .get(account)
+            .cloned()
+            .unwrap_or_default();
+        permissions.insert(Permission::from(CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Dataspace(dataspace),
+        }));
+        for &(name, dataspace, context) in domains {
+            permissions.insert(Permission::from(CanManageAccountAlias {
+                scope: AccountAliasPermissionScope::Domain(
+                    DomainId::try_new(name, dataspace).expect(context),
+                ),
+            }));
+        }
+        world
+            .account_permissions
+            .insert(account.clone(), permissions);
+    }
+
+    fn mint_payment_balance(
+        state: &State,
+        authority: &AccountId,
+        recipient: &AccountId,
+        asset: &AssetDefinitionId,
+        amount: u64,
+        execute_context: &str,
+        commit_context: &str,
+    ) {
+        let mut block = state.block(next_header(state));
+        let mut transaction = block.transaction();
+        Mint::asset_quantity(amount, AssetId::of(asset.clone(), recipient.clone()))
+            .execute(authority, &mut transaction)
+            .expect(execute_context);
+        transaction.apply();
+        block.commit().expect(commit_context);
+    }
+
+    fn funded_single_account_state(
+        authority: &AccountId,
+        asset: &AssetDefinitionId,
+        grant_universal_alias_permission: bool,
+    ) -> State {
+        let genesis = genesis_domain(authority);
+        let account = Account::new(authority.clone()).build(authority);
+        let definition = payment_definition(asset, authority);
+        let mut world = World::with([genesis], [account], [definition]);
+        seed_default_namespace_policies(&mut world);
+        if grant_universal_alias_permission {
+            grant_alias_permissions(&mut world, authority, DataSpaceId::UNIVERSAL, &[]);
+        }
+        let state = test_state(world);
+        configure_test_fee_asset(&state, asset);
+        mint_payment_balance(
+            &state,
+            authority,
+            authority,
+            asset,
+            1_000_u64,
+            "mint payment balance",
+            "mint block commits",
+        );
+        state
+    }
+
+    struct FundedAliasState {
+        state: State,
+        authority: AccountId,
+        collector: AccountId,
+        payment_asset: AssetDefinitionId,
+    }
+
+    fn funded_alias_state(
+        collector: AccountId,
+        authority: AccountId,
+        payment_asset: AssetDefinitionId,
+        payer_balance: u64,
+    ) -> FundedAliasState {
+        let genesis = genesis_domain(&collector);
+        let accounts = [
+            Account::new(authority.clone()).build(&collector),
+            Account::new(collector.clone()).build(&collector),
+        ];
+        let definition = payment_definition(&payment_asset, &collector);
+        let payer_asset = Asset::new(
+            AssetId::of(payment_asset.clone(), authority.clone()),
+            Quantity::from(payer_balance),
+        );
+        let state = configure_alias_state(
+            World::with_assets([genesis], accounts, [definition], [payer_asset], []),
+            &payment_asset,
+        );
+        FundedAliasState {
+            state,
+            authority,
+            collector,
+            payment_asset,
+        }
     }
 
     fn seed_test_call_hash(state_transaction: &mut StateTransaction<'_, '_>, byte: u8) {
@@ -998,6 +1157,21 @@ mod tests {
             .unwrap_or_else(|_| Quantity::zero())
     }
 
+    fn active_account_alias_lease(
+        view: &crate::state::StateView<'_>,
+        literal: &str,
+        context: &str,
+    ) -> NameRecordV1 {
+        get_name_record(
+            view.world(),
+            &view.nexus.dataspace_catalog,
+            SnsNamespace::AccountAlias,
+            literal,
+            0,
+        )
+        .expect(context)
+    }
+
     fn resolved_account_alias(
         alias: &AccountAlias,
         catalog: &DataSpaceCatalog,
@@ -1012,14 +1186,14 @@ mod tests {
         )
     }
 
-    fn seed_active_domain_lease(
-        state_transaction: &mut StateTransaction<'_, '_>,
-        domain: &DomainId,
+    fn perpetual_name_record(
+        selector: &iroha_data_model::sns::NameSelectorV1,
         owner: &AccountId,
-    ) {
-        let selector = crate::sns::selector_for_domain(domain).expect("fixture domain selector");
-        let address = AccountAddress::from_account_id(owner).expect("fixture owner address");
-        let record = NameRecordV1::new(
+        metadata: Metadata,
+        address_context: &str,
+    ) -> NameRecordV1 {
+        let address = AccountAddress::from_account_id(owner).expect(address_context);
+        NameRecordV1::new(
             selector.clone(),
             owner.clone(),
             vec![NameControllerV1::account(&address)],
@@ -1028,7 +1202,33 @@ mod tests {
             u64::MAX,
             u64::MAX,
             u64::MAX,
+            metadata,
+        )
+    }
+
+    fn existing_account_alias_intent(
+        alias: ResolvedAccountAliasV1,
+        target_account: AccountId,
+    ) -> AliasIntentV1 {
+        AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
+            alias,
+            target_account,
+            provision: AccountProvisionV1::Existing,
+            role: AccountAliasRoleV1::Additional,
+        })
+    }
+
+    fn seed_active_domain_lease(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        domain: &DomainId,
+        owner: &AccountId,
+    ) {
+        let selector = crate::sns::selector_for_domain(domain).expect("fixture domain selector");
+        let record = perpetual_name_record(
+            &selector,
+            owner,
             Metadata::default(),
+            "fixture owner address",
         );
         state_transaction.world.smart_contract_state.insert(
             crate::sns::record_storage_key(&selector),
@@ -1048,18 +1248,12 @@ mod tests {
         ));
         let selector = crate::alias_setup::selector_for_resolved_alias_target(&target)
             .expect("fixture dataspace selector");
-        let address = AccountAddress::from_account_id(owner).expect("fixture owner address");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            owner.clone(),
-            vec![NameControllerV1::account(&address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
+        let record = perpetual_name_record(
+            &selector,
+            owner,
             crate::alias_setup::alias_registration_metadata(&target)
                 .expect("fixture dataspace metadata"),
+            "fixture owner address",
         );
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&selector),
@@ -1112,27 +1306,18 @@ mod tests {
     }
 
     fn governance_dataspace_catalog(dataspace: DataSpaceId) -> DataSpaceCatalog {
-        DataSpaceCatalog::new(vec![
-            DataSpaceMetadata::default(),
-            DataSpaceMetadata {
-                id: dataspace,
-                alias: "governance".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("governance dataspace catalog")
+        dataspace_catalog(dataspace, "governance", "governance dataspace catalog")
     }
 
     #[test]
     fn ensure_alias_rejects_public_claim_of_catalogued_dataspace_before_mutation() {
         let authority = another_owner();
         let dataspace = DataSpaceId::new(7);
-        let state = State::new_for_testing(
-            World::with([], [Account::new(authority.clone()).build(&authority)], []),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(World::with(
+            [],
+            [Account::new(authority.clone()).build(&authority)],
+            [],
+        ));
         state.nexus.write().dataspace_catalog = governance_dataspace_catalog(dataspace);
         let ensure = catalogued_dataspace_ensure(authority.clone(), dataspace);
         let selector =
@@ -1176,11 +1361,7 @@ mod tests {
         let ensure = catalogued_dataspace_ensure(authority.clone(), dataspace);
         let mut world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         seed_active_dataspace_lease(&mut world, "governance", dataspace, &authority);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         state.nexus.write().dataspace_catalog = governance_dataspace_catalog(dataspace);
         let permissions = crate::alias_setup::exact_alias_permission_bundle(&ensure.intent);
         let mut block = state.block(next_header(&state));
@@ -1234,6 +1415,38 @@ mod tests {
         )
     }
 
+    fn ensure_existing_account_alias(
+        state_transaction: &StateTransaction<'_, '_>,
+        alias: &AccountAlias,
+        target_account: AccountId,
+    ) -> EnsureAlias {
+        ensure_account_alias_instruction(
+            state_transaction,
+            alias,
+            target_account,
+            AccountProvisionV1::Existing,
+            AccountAliasRoleV1::Additional,
+            1,
+            None,
+        )
+    }
+
+    fn acquire_existing_account_alias(
+        state: &State,
+        authority: &AccountId,
+        alias: &AccountAlias,
+        call_hash: u8,
+    ) {
+        let mut block = state.block(next_header(state));
+        let mut transaction = block.transaction();
+        seed_test_call_hash(&mut transaction, call_hash);
+        ensure_existing_account_alias(&transaction, alias, authority.clone())
+            .execute(authority, &mut transaction)
+            .expect("acquire lease");
+        transaction.apply();
+        block.commit().expect("acquire block commits");
+    }
+
     struct PspAliasFixture {
         state: State,
         authority: AccountId,
@@ -1247,24 +1460,10 @@ mod tests {
     fn psp_alias_fixture() -> PspAliasFixture {
         let authority = another_owner();
         let collector = owner();
-        let target_a = AccountId::new(
-            KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
-                .expect("fixture seed must derive a valid target-a keypair")
-                .public_key()
-                .clone(),
-        );
-        let target_b = AccountId::new(
-            KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
-                .expect("fixture seed must derive a valid target-b keypair")
-                .public_key()
-                .clone(),
-        );
-        let payment_asset: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&collector);
+        let target_a = account_from_seed(0x43, "fixture seed must derive a valid target-a keypair");
+        let target_b = account_from_seed(0x44, "fixture seed must derive a valid target-b keypair");
+        let payment_asset = payment_asset();
+        let genesis = genesis_domain(&collector);
         let leumi = Domain::new(DomainId::try_new("leumi", "is").expect("leumi.is domain id"))
             .build(&authority);
         let hapoalim =
@@ -1293,42 +1492,19 @@ mod tests {
         );
         seed_default_namespace_policies(&mut world);
         let dataspace = DataSpaceId::new(10);
-        let mut permissions = world
-            .account_permissions
-            .view()
-            .get(&authority)
-            .cloned()
-            .unwrap_or_default();
-        permissions.insert(Permission::from(CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(dataspace),
-        }));
-        for domain in [
-            DomainId::try_new("leumi", "is").expect("leumi.is domain id"),
-            DomainId::try_new("hapoalim", "is").expect("hapoalim.is domain id"),
-        ] {
-            permissions.insert(Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(domain),
-            }));
-        }
-        world
-            .account_permissions
-            .insert(authority.clone(), permissions);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
+        grant_alias_permissions(
+            &mut world,
+            &authority,
+            dataspace,
+            &[
+                ("leumi", "is", "leumi.is domain id"),
+                ("hapoalim", "is", "hapoalim.is domain id"),
+            ],
         );
+        let state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset);
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata::default(),
-            DataSpaceMetadata {
-                id: dataspace,
-                alias: "is".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("is dataspace catalog");
+        state.nexus.write().dataspace_catalog =
+            dataspace_catalog(dataspace, "is", "is dataspace catalog");
 
         {
             let mut block = state.block(next_header(&state));
@@ -1441,32 +1617,14 @@ mod tests {
         selector: iroha_data_model::sns::NameSelectorV1,
     }
 
-    fn next_header_at(state: &State, creation_time_ms: u64) -> BlockHeader {
-        let height = u64::try_from(state.view().height())
-            .unwrap_or(0)
-            .saturating_add(1);
-        BlockHeader::new(
-            NonZeroU64::new(height).expect("height > 0"),
-            None,
-            None,
-            None,
-            creation_time_ms,
-            0,
-        )
-    }
-
     fn alias_auto_renew_fixture(
         owner_balance: Quantity,
         max_failures: u32,
     ) -> AliasAutoRenewFixture {
         let owner = owner();
         let collector = another_owner();
-        let payment_asset: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&collector);
+        let payment_asset = payment_asset();
+        let genesis_domain = genesis_domain(&collector);
         let leased_domain_id =
             DomainId::try_new("renewable", "universal").expect("leased domain id");
         let leased_domain = Domain::new(leased_domain_id.clone()).build(&owner);
@@ -1510,11 +1668,7 @@ mod tests {
             crate::sns::record_storage_key(&selector),
             norito::codec::Encode::encode(&record),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset);
         let target = iroha_data_model::alias_setup::AliasTargetV1::Domain(ResolvedDomainV1::new(
             leased_domain_id,
@@ -1790,25 +1944,14 @@ mod tests {
                 .expect("canonical account alias"),
             DataSpaceId::UNIVERSAL,
         );
-        let intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias: alias.clone(),
-            target_account: resource_owner.clone(),
-            provision: AccountProvisionV1::Existing,
-            role: AccountAliasRoleV1::Additional,
-        });
+        let intent = existing_account_alias_intent(alias.clone(), resource_owner.clone());
         let selector = crate::alias_setup::selector_for_resolved_alias_target(&intent.target())
             .expect("resolved selector");
-        let address = AccountAddress::from_account_id(&resource_owner).expect("owner address");
-        let record = NameRecordV1::new(
-            selector.clone(),
-            resource_owner.clone(),
-            vec![NameControllerV1::account(&address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
+        let record = perpetual_name_record(
+            &selector,
+            &resource_owner,
             Metadata::default(),
+            "owner address",
         );
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&selector),
@@ -1820,19 +1963,13 @@ mod tests {
             DataSpaceId::UNIVERSAL,
             &resource_owner,
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         let ensure = EnsureAlias::new(
             intent,
             AliasLeaseAcquisitionV1::new(1, None),
             AliasQuoteGuardV1 {
                 expected_policy_version: 0,
-                expected_payment_asset: "61CtjvNd9T3THAR65GsMVHr82Bjc"
-                    .parse()
-                    .expect("payment asset definition id"),
+                expected_payment_asset: payment_asset(),
                 max_amount: Quantity::zero(),
                 valid_until_ms: 0,
             },
@@ -1959,9 +2096,7 @@ mod tests {
     fn ensure_alias_create_rejects_every_stale_quote_guard_before_charge() {
         let collector = owner();
         let authority = another_owner();
-        let payment_asset: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
+        let payment_asset = payment_asset();
         let other_asset: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             .parse()
             .expect("different payment asset definition id");
@@ -2000,13 +2135,7 @@ mod tests {
             AccountAlias::domainless("guarded".parse().expect("label"), DataSpaceId::UNIVERSAL);
         let resolved = resolved_account_alias(&alias, &state.nexus.read().dataspace_catalog);
         let selector = crate::alias_setup::selector_for_resolved_alias_target(
-            &AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-                alias: resolved,
-                target_account: authority.clone(),
-                provision: AccountProvisionV1::Existing,
-                role: AccountAliasRoleV1::Additional,
-            })
-            .target(),
+            &existing_account_alias_intent(resolved, authority.clone()).target(),
         )
         .expect("guarded account-alias selector");
 
@@ -2019,15 +2148,7 @@ mod tests {
             let mut block = state.block(next_header_at(&state, 10));
             let mut transaction = block.transaction();
             seed_test_call_hash(&mut transaction, 0xC6);
-            let mut ensure = ensure_account_alias_instruction(
-                &transaction,
-                &alias,
-                authority.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            );
+            let mut ensure = ensure_existing_account_alias(&transaction, &alias, authority.clone());
             match case {
                 "deadline" => ensure.quote_guard.valid_until_ms = 9,
                 "asset" => ensure.quote_guard.expected_payment_asset = other_asset.clone(),
@@ -2075,17 +2196,9 @@ mod tests {
     fn ensure_alias_later_conflict_rolls_back_earlier_alias_indexes_and_charge() {
         let authority = another_owner();
         let collector = owner();
-        let conflict_owner = {
-            let keypair = KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
-                .expect("fixture seed must derive a valid keypair");
-            AccountId::new(keypair.public_key().clone())
-        };
-        let payment_asset: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&collector);
+        let conflict_owner = account_from_seed(0x43, "fixture seed must derive a valid keypair");
+        let payment_asset = payment_asset();
+        let genesis_domain = genesis_domain(&collector);
         let authority_account = Account::new(authority.clone()).build(&collector);
         let collector_account = Account::new(collector.clone()).build(&collector);
         let conflict_account = Account::new(conflict_owner.clone()).build(&collector);
@@ -2120,19 +2233,12 @@ mod tests {
         let parent_selector =
             crate::alias_setup::selector_for_resolved_alias_target(&parent_target)
                 .expect("parent selector");
-        let parent_address =
-            AccountAddress::from_account_id(&collector).expect("collector address");
-        let parent_record = NameRecordV1::new(
-            parent_selector.clone(),
-            collector.clone(),
-            vec![NameControllerV1::account(&parent_address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
+        let parent_record = perpetual_name_record(
+            &parent_selector,
+            &collector,
             crate::alias_setup::alias_registration_metadata(&parent_target)
                 .expect("parent metadata"),
+            "collector address",
         );
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&parent_selector),
@@ -2145,12 +2251,7 @@ mod tests {
                 .expect("canonical first account alias"),
             DataSpaceId::UNIVERSAL,
         );
-        let first_intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias: first_alias.clone(),
-            target_account: authority.clone(),
-            provision: AccountProvisionV1::Existing,
-            role: AccountAliasRoleV1::Additional,
-        });
+        let first_intent = existing_account_alias_intent(first_alias.clone(), authority.clone());
         let first_selector =
             crate::alias_setup::selector_for_resolved_alias_target(&first_intent.target())
                 .expect("first alias selector");
@@ -2161,40 +2262,25 @@ mod tests {
                 .expect("canonical conflicting account alias"),
             DataSpaceId::UNIVERSAL,
         );
-        let conflicting_intent = AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
-            alias: conflicting_alias,
-            target_account: authority.clone(),
-            provision: AccountProvisionV1::Existing,
-            role: AccountAliasRoleV1::Additional,
-        });
+        let conflicting_intent =
+            existing_account_alias_intent(conflicting_alias, authority.clone());
         let conflicting_target = conflicting_intent.target();
         let conflicting_selector =
             crate::alias_setup::selector_for_resolved_alias_target(&conflicting_target)
                 .expect("conflicting alias selector");
-        let conflict_address =
-            AccountAddress::from_account_id(&conflict_owner).expect("conflict owner address");
-        let conflicting_record = NameRecordV1::new(
-            conflicting_selector.clone(),
-            conflict_owner,
-            vec![NameControllerV1::account(&conflict_address)],
-            0,
-            0,
-            u64::MAX,
-            u64::MAX,
-            u64::MAX,
+        let conflicting_record = perpetual_name_record(
+            &conflicting_selector,
+            &conflict_owner,
             crate::alias_setup::alias_registration_metadata(&conflicting_target)
                 .expect("conflicting alias metadata"),
+            "conflict owner address",
         );
         world.smart_contract_state_mut_for_testing().insert(
             crate::sns::record_storage_key(&conflicting_selector),
             norito::codec::Encode::encode(&conflicting_record),
         );
 
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset);
         let (quote, policy) = {
             let view = state.view();
@@ -2326,17 +2412,9 @@ mod tests {
     fn ensure_alias_charges_once_and_repairs_with_a_stale_guard_for_free() {
         let authority = owner();
         let collector = another_owner();
-        let target_account = {
-            let keypair = KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
-                .expect("fixture seed must derive a valid keypair");
-            AccountId::new(keypair.public_key().clone())
-        };
-        let payment_asset: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&collector);
+        let target_account = account_from_seed(0x43, "fixture seed must derive a valid keypair");
+        let payment_asset = payment_asset();
+        let genesis_domain = genesis_domain(&collector);
         let authority_account = Account::new(authority.clone()).build(&collector);
         let collector_account = Account::new(collector.clone()).build(&collector);
         let payment_definition = AssetDefinition::numeric(
@@ -2351,25 +2429,16 @@ mod tests {
             [authority_account, collector_account],
             [payment_definition],
         );
-        seed_default_namespace_policies(&mut world);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
+        let state = configure_alias_state(world, &payment_asset);
+        mint_payment_balance(
+            &state,
+            &authority,
+            &authority,
+            &payment_asset,
+            100_u64,
+            "fund alias lease payer",
+            "funding block commits",
         );
-        configure_test_fee_asset(&state, &payment_asset);
-        {
-            let mut block = state.block(next_header(&state));
-            let mut transaction = block.transaction();
-            Mint::asset_quantity(
-                100_u64,
-                AssetId::of(payment_asset.clone(), authority.clone()),
-            )
-            .execute(&authority, &mut transaction)
-            .expect("fund alias lease payer");
-            transaction.apply();
-            block.commit().expect("funding block commits");
-        }
 
         let dataspace_name = "paynet".parse().expect("canonical dataspace name");
         let dataspace_id =
@@ -2553,21 +2622,9 @@ mod tests {
 
     #[test]
     fn find_dataspace_name_owner_by_id_returns_active_owner() {
-        let mut state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata::default(),
-            DataSpaceMetadata {
-                id: DataSpaceId::new(9),
-                alias: "trade".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("catalog");
+        let mut state = test_state(World::default());
+        state.nexus.write().dataspace_catalog =
+            dataspace_catalog(DataSpaceId::new(9), "trade", "catalog");
 
         let owner = owner();
         let selector =
@@ -2636,34 +2693,11 @@ mod tests {
 
         let alias =
             AccountAlias::domainless("merchant".parse().expect("label"), DataSpaceId::UNIVERSAL);
-        {
-            let mut block = state.block(next_header(&state));
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx, 0xC2);
-            ensure_account_alias_instruction(
-                &stx,
-                &alias,
-                authority.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut stx)
-            .expect("acquire lease");
-            stx.apply();
-            block.commit().expect("acquire block commits");
-        }
+        acquire_existing_account_alias(&state, &authority, &alias, 0xC2);
 
         let view = state.view();
-        let acquired = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
-            "merchant@universal",
-            0,
-        )
-        .expect("acquired alias lease");
+        let acquired =
+            active_account_alias_lease(&view, "merchant@universal", "acquired alias lease");
         let initial_expiry = acquired.expires_at_ms;
         assert_eq!(acquired.owner, authority);
         drop(view);
@@ -2680,14 +2714,8 @@ mod tests {
         }
 
         let view = state.view();
-        let renewed = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
-            "merchant@universal",
-            0,
-        )
-        .expect("renewed alias lease");
+        let renewed =
+            active_account_alias_lease(&view, "merchant@universal", "renewed alias lease");
         assert!(
             renewed.expires_at_ms > initial_expiry,
             "renewal must extend the alias expiry"
@@ -2736,24 +2764,7 @@ mod tests {
             "stale-renew".parse().expect("label"),
             DataSpaceId::UNIVERSAL,
         );
-        {
-            let mut block = state.block(next_header(&state));
-            let mut transaction = block.transaction();
-            seed_test_call_hash(&mut transaction, 0xC4);
-            ensure_account_alias_instruction(
-                &transaction,
-                &alias,
-                authority.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut transaction)
-            .expect("acquire lease");
-            transaction.apply();
-            block.commit().expect("acquire block commits");
-        }
+        acquire_existing_account_alias(&state, &authority, &alias, 0xC4);
 
         let (current_expiry, payer_before, collector_before) = {
             let view = state.view();
@@ -2871,17 +2882,9 @@ mod tests {
                 .execute(&authority, &mut stx)
                 .expect("register retail account");
             seed_test_call_hash(&mut stx, 0xD1);
-            ensure_account_alias_instruction(
-                &stx,
-                &alias,
-                retail_account.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut stx)
-            .expect("ensure alias for newly registered account");
+            ensure_existing_account_alias(&stx, &alias, retail_account.clone())
+                .execute(&authority, &mut stx)
+                .expect("ensure alias for newly registered account");
             stx.apply();
             block.commit().expect("registration batch commits");
         }
@@ -2891,14 +2894,11 @@ mod tests {
             view.world().account(&retail_account).is_ok(),
             "retail account should be visible after the batch"
         );
-        let lease = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
+        let lease = active_account_alias_lease(
+            &view,
             "clearorbit3941@universal",
-            0,
-        )
-        .expect("alias lease should be active after the batch");
+            "alias lease should be active after the batch",
+        );
         assert_eq!(lease.owner, retail_account);
         assert_eq!(
             view.world().account_aliases().get(&alias),
@@ -2911,12 +2911,8 @@ mod tests {
     fn register_account_and_ensure_fi_alias_in_one_transaction() {
         let authority = owner();
         let retail_account = another_owner();
-        let payment_asset_definition_id: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&authority);
+        let payment_asset_definition_id = payment_asset();
+        let genesis_domain = genesis_domain(&authority);
         let hbl_domain = Domain::new(DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain id"))
             .build(&authority);
         let authority_account = Account::new(authority.clone()).build(&authority);
@@ -2951,35 +2947,20 @@ mod tests {
         world
             .account_permissions
             .insert(authority.clone(), permissions);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset_definition_id);
-        state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata::default(),
-            DataSpaceMetadata {
-                id: sbp,
-                alias: "sbp".to_owned(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect("sbp dataspace catalog");
+        state.nexus.write().dataspace_catalog =
+            dataspace_catalog(sbp, "sbp", "sbp dataspace catalog");
 
-        {
-            let mut block = state.block(next_header(&state));
-            let mut stx = block.transaction();
-            Mint::asset_quantity(
-                1_000_u64,
-                AssetId::of(payment_asset_definition_id.clone(), authority.clone()),
-            )
-            .execute(&authority, &mut stx)
-            .expect("mint payment balance");
-            stx.apply();
-            block.commit().expect("mint block commits");
-        }
+        mint_payment_balance(
+            &state,
+            &authority,
+            &authority,
+            &payment_asset_definition_id,
+            1_000_u64,
+            "mint payment balance",
+            "mint block commits",
+        );
 
         let alias = AccountAlias::new(
             "clear-orbit-3941".parse().expect("label"),
@@ -2998,30 +2979,19 @@ mod tests {
                 &authority,
             );
             seed_test_call_hash(&mut stx, 0xD2);
-            ensure_account_alias_instruction(
-                &stx,
-                &alias,
-                retail_account.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut stx)
-            .expect("ensure FI alias for newly registered account");
+            ensure_existing_account_alias(&stx, &alias, retail_account.clone())
+                .execute(&authority, &mut stx)
+                .expect("ensure FI alias for newly registered account");
             stx.apply();
             block.commit().expect("FI registration batch commits");
         }
 
         let view = state.view();
-        let lease = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
+        let lease = active_account_alias_lease(
+            &view,
             "clear-orbit-3941@hbl.sbp",
-            0,
-        )
-        .expect("FI alias lease should be active after the batch");
+            "FI alias lease should be active after the batch",
+        );
         assert_eq!(lease.owner, retail_account);
         assert_eq!(
             view.world().account_aliases().get(&alias),
@@ -3051,24 +3021,8 @@ mod tests {
         let (claim_a, claim_b) = {
             let mut block = state.block(next_header(&state));
             let stx = block.transaction();
-            let claim_a = ensure_account_alias_instruction(
-                &stx,
-                &alias,
-                target_a.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            );
-            let claim_b = ensure_account_alias_instruction(
-                &stx,
-                &alias,
-                target_b.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            );
+            let claim_a = ensure_existing_account_alias(&stx, &alias, target_a.clone());
+            let claim_b = ensure_existing_account_alias(&stx, &alias, target_b.clone());
             drop(stx);
             drop(block);
             (claim_a, claim_b)
@@ -3135,14 +3089,8 @@ mod tests {
         );
         let winner = winner.expect("one claim must win");
         let view = state.view();
-        let lease = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
-            "shared3941@leumi.is",
-            0,
-        )
-        .expect("winning PSP alias lease");
+        let lease =
+            active_account_alias_lease(&view, "shared3941@leumi.is", "winning PSP alias lease");
         assert_eq!(lease.owner, winner);
         assert_eq!(view.world().account_aliases().get(&alias), Some(&winner));
     }
@@ -3176,49 +3124,21 @@ mod tests {
             let mut block = state.block(next_header(&state));
             let mut stx = block.transaction();
             seed_test_call_hash(&mut stx, 0xE2);
-            ensure_account_alias_instruction(
-                &stx,
-                &leumi_alias,
-                target_a.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut stx)
-            .expect("Leumi-scoped local alias must succeed");
-            ensure_account_alias_instruction(
-                &stx,
-                &hapoalim_alias,
-                target_b.clone(),
-                AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
-                1,
-                None,
-            )
-            .execute(&authority, &mut stx)
-            .expect("Hapoalim-scoped same local alias must succeed");
+            ensure_existing_account_alias(&stx, &leumi_alias, target_a.clone())
+                .execute(&authority, &mut stx)
+                .expect("Leumi-scoped local alias must succeed");
+            ensure_existing_account_alias(&stx, &hapoalim_alias, target_b.clone())
+                .execute(&authority, &mut stx)
+                .expect("Hapoalim-scoped same local alias must succeed");
             stx.apply();
             block.commit().expect("independent PSP aliases commit");
         }
 
         let view = state.view();
-        let leumi_lease = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
-            "shared3941@leumi.is",
-            0,
-        )
-        .expect("Leumi alias lease");
-        let hapoalim_lease = get_name_record(
-            view.world(),
-            &view.nexus.dataspace_catalog,
-            SnsNamespace::AccountAlias,
-            "shared3941@hapoalim.is",
-            0,
-        )
-        .expect("Hapoalim alias lease");
+        let leumi_lease =
+            active_account_alias_lease(&view, "shared3941@leumi.is", "Leumi alias lease");
+        let hapoalim_lease =
+            active_account_alias_lease(&view, "shared3941@hapoalim.is", "Hapoalim alias lease");
         assert_eq!(leumi_lease.owner, target_a);
         assert_eq!(hapoalim_lease.owner, target_b);
         assert_eq!(
@@ -3275,17 +3195,9 @@ mod tests {
         let mut block = state.block(next_header(&state));
         let mut stx = block.transaction();
         seed_test_call_hash(&mut stx, 0xC6);
-        let err = ensure_account_alias_instruction(
-            &stx,
-            &alias,
-            authority.clone(),
-            AccountProvisionV1::Existing,
-            AccountAliasRoleV1::Additional,
-            1,
-            None,
-        )
-        .execute(&authority, &mut stx)
-        .expect_err("lease mutation must reject a stale SNS payment policy");
+        let err = ensure_existing_account_alias(&stx, &alias, authority.clone())
+            .execute(&authority, &mut stx)
+            .expect_err("lease mutation must reject a stale SNS payment policy");
         assert!(
             err.to_string()
                 .contains("does not match configured Nexus fee asset"),
@@ -3321,9 +3233,7 @@ mod tests {
         let payment_asset_definition_id: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             .parse()
             .expect("deployment payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&collector);
+        let genesis_domain = genesis_domain(&collector);
         let authority_account = Account::new(authority.clone()).build(&collector);
         let collector_account = Account::new(collector.clone()).build(&collector);
         let payment_definition = AssetDefinition::numeric(
@@ -3344,24 +3254,11 @@ mod tests {
             &payment_asset_definition_id.to_string(),
         ));
         seed_active_dataspace_lease(&mut world, "paynet", paynet, &collector);
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         {
             let mut nexus = state.nexus.write();
             nexus.fees.fee_asset_id = payment_asset_definition_id.to_string();
-            nexus.dataspace_catalog = DataSpaceCatalog::new(vec![
-                DataSpaceMetadata::default(),
-                DataSpaceMetadata {
-                    id: paynet,
-                    alias: "paynet".to_owned(),
-                    description: None,
-                    fault_tolerance: 1,
-                },
-            ])
-            .expect("dataspace catalog");
+            nexus.dataspace_catalog = dataspace_catalog(paynet, "paynet", "dataspace catalog");
         }
 
         let alias = AccountAlias::domainless("retail".parse().expect("label"), paynet);
@@ -3370,17 +3267,9 @@ mod tests {
         stx.current_dataspace_id = Some(paynet);
         stx.world.current_dataspace_id = Some(paynet);
         stx.tx_call_hash = Some(Hash::prehashed([0xC7; Hash::LENGTH]));
-        let err = ensure_account_alias_instruction(
-            &stx,
-            &alias,
-            authority.clone(),
-            AccountProvisionV1::Existing,
-            AccountAliasRoleV1::Additional,
-            1,
-            None,
-        )
-        .execute(&authority, &mut stx)
-        .expect_err("lease acquisition must not bypass the exact native charge");
+        let err = ensure_existing_account_alias(&stx, &alias, authority.clone())
+            .execute(&authority, &mut stx)
+            .expect_err("lease acquisition must not bypass the exact native charge");
         assert!(
             matches!(
                 &err,
@@ -3419,12 +3308,8 @@ mod tests {
     fn ensure_alias_never_debits_a_client_selected_resource_owner() {
         let authority = owner();
         let resource_owner = another_owner();
-        let payment_asset_definition_id: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&authority);
+        let payment_asset_definition_id = payment_asset();
+        let genesis_domain = genesis_domain(&authority);
         let authority_account = Account::new(authority.clone()).build(&authority);
         let resource_owner_account = Account::new(resource_owner.clone()).build(&authority);
         let payment_definition = AssetDefinition::numeric(
@@ -3448,42 +3333,26 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        let state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset_definition_id);
-
-        {
-            let mut block = state.block(next_header(&state));
-            let mut stx = block.transaction();
-            Mint::asset_quantity(
-                1_000_u64,
-                AssetId::of(payment_asset_definition_id.clone(), resource_owner.clone()),
-            )
-            .execute(&authority, &mut stx)
-            .expect("fund resource owner");
-            stx.apply();
-            block.commit().expect("funding block commits");
-        }
+        mint_payment_balance(
+            &state,
+            &authority,
+            &resource_owner,
+            &payment_asset_definition_id,
+            1_000_u64,
+            "fund resource owner",
+            "funding block commits",
+        );
 
         let alias =
             AccountAlias::domainless("merchant".parse().expect("label"), DataSpaceId::UNIVERSAL);
         let mut block = state.block(next_header(&state));
         let mut stx = block.transaction();
         stx.tx_call_hash = Some(Hash::prehashed([0xC8; Hash::LENGTH]));
-        let err = ensure_account_alias_instruction(
-            &stx,
-            &alias,
-            resource_owner.clone(),
-            AccountProvisionV1::Existing,
-            AccountAliasRoleV1::Additional,
-            1,
-            None,
-        )
-        .execute(&authority, &mut stx)
-        .expect_err("the unfunded transaction authority must remain the only payer");
+        let err = ensure_existing_account_alias(&stx, &alias, resource_owner.clone())
+            .execute(&authority, &mut stx)
+            .expect_err("the unfunded transaction authority must remain the only payer");
 
         let expected_authority_asset =
             AssetId::of(payment_asset_definition_id.clone(), authority.clone());
@@ -3521,12 +3390,8 @@ mod tests {
     fn renew_account_alias_lease_rejects_non_owner_without_permission() {
         let owner = owner();
         let authority = another_owner();
-        let payment_asset_definition_id: AssetDefinitionId = "61CtjvNd9T3THAR65GsMVHr82Bjc"
-            .parse()
-            .expect("payment asset definition id");
-        let genesis_domain =
-            Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
-                .build(&owner);
+        let payment_asset_definition_id = payment_asset();
+        let genesis_domain = genesis_domain(&owner);
         let owner_account = Account::new(owner.clone()).build(&owner);
         let authority_account = Account::new(authority.clone()).build(&owner);
         let payment_definition = AssetDefinition::numeric(
@@ -3542,11 +3407,7 @@ mod tests {
             vec![payment_definition],
         );
         seed_default_namespace_policies(&mut world);
-        let mut state = State::new_for_testing(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let mut state = test_state(world);
         configure_test_fee_asset(&state, &payment_asset_definition_id);
 
         let alias =

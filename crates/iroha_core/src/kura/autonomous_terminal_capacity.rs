@@ -35,8 +35,7 @@ impl Kura {
         let mut terminal_outcome_identities = BTreeSet::new();
         let mut complete_terminal_outcome_identities = BTreeSet::new();
         for directory_entry in entries {
-            let directory_entry =
-                directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
             let path = directory_entry.path();
             let name = directory_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -69,8 +68,7 @@ impl Kura {
             if !name.starts_with("autonomous_") && !bootstrap_quarantine {
                 continue;
             }
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)

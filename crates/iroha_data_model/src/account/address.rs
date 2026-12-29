@@ -32,7 +32,6 @@ use super::{
     curve::{CurveId, CurveRegistryError},
 };
 use crate::{domain::DomainId, name};
-
 #[cfg(feature = "json")]
 pub mod compliance_vectors;
 #[cfg(feature = "json")]
@@ -157,7 +156,6 @@ impl AccountAddress {
             controller,
         })
     }
-
     /// Encode the payload as a canonical I105 literal using the active
     /// chain discriminant.
     ///
@@ -168,7 +166,6 @@ impl AccountAddress {
     pub fn to_i105(&self) -> Result<String, AccountAddressError> {
         self.to_i105_for_discriminant(chain_discriminant())
     }
-
     /// Encode the payload as a canonical I105 literal with a specific
     /// chain discriminant.
     ///
@@ -183,7 +180,6 @@ impl AccountAddress {
         let canonical = self.canonical_bytes()?;
         encode_i105_literal(discriminant, &canonical)
     }
-
     /// Classify the legacy in-memory domain marker.
     ///
     /// Canonical payloads do not encode domain selectors and always report
@@ -196,7 +192,6 @@ impl AccountAddress {
             DomainSelector::Global { .. } => AddressDomainKind::GlobalRegistry,
         }
     }
-
     /// Return the raw Local-12 digest from a legacy in-memory selector.
     ///
     /// Canonical payloads never include Local-12 data.
@@ -207,7 +202,6 @@ impl AccountAddress {
             _ => None,
         }
     }
-
     /// Parse an address payload from its canonical byte representation.
     ///
     /// # Errors
@@ -230,7 +224,6 @@ impl AccountAddress {
             controller,
         })
     }
-
     /// Decode the canonical I105 representation.
     ///
     /// # Errors
@@ -244,7 +237,6 @@ impl AccountAddress {
         address.ensure_canonical_i105_literal(encoded, expected)?;
         Ok(address)
     }
-
     /// Decode the i105 representation, optionally enforcing an expected chain
     /// discriminant.
     ///
@@ -260,7 +252,6 @@ impl AccountAddress {
         let (_, canonical) = decode_i105_literal(encoded, expected_discriminant)?;
         Self::from_canonical_bytes(&canonical)
     }
-
     /// Return the chain discriminant embedded in a canonical I105 literal.
     ///
     /// # Errors
@@ -273,7 +264,6 @@ impl AccountAddress {
         address.ensure_canonical_i105_literal(trimmed, discriminant)?;
         Ok(discriminant)
     }
-
     fn ensure_canonical_i105_literal(
         &self,
         encoded: &str,
@@ -286,7 +276,6 @@ impl AccountAddress {
             Err(AccountAddressError::UnsupportedAddressFormat)
         }
     }
-
     /// Parse an address string in strict encoded i105 form.
     ///
     /// # Errors
@@ -324,7 +313,6 @@ impl AccountAddress {
         address.ensure_canonical_i105_literal(trimmed, expected)?;
         Ok(address)
     }
-
     /// # Errors
     ///
     /// Returns [`AccountAddressError`] if encoding the controller payload fails.
@@ -347,7 +335,6 @@ impl AccountAddress {
         let canonical = self.canonical_bytes()?;
         Ok(format!("0x{}", hex::encode(canonical)))
     }
-
     /// Convert this address into a domainless [`AccountId`].
     ///
     /// # Errors
@@ -357,7 +344,6 @@ impl AccountAddress {
         let controller = self.to_account_controller()?;
         Ok(AccountId { controller })
     }
-
     /// Check whether the address can be used with an explicit domain routing context.
     ///
     /// # Errors
@@ -371,31 +357,25 @@ impl AccountAddress {
             Err(AccountAddressError::DomainMismatch)
         }
     }
-
     pub(crate) fn to_account_controller(&self) -> Result<AccountController, AccountAddressError> {
         self.controller.to_account_controller()
     }
 }
-
 impl FromStr for AccountAddress {
     type Err = AccountAddressError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_encoded(s, None)
     }
 }
-
 impl TypeId for AccountAddress {
     fn id() -> Ident {
         std::any::type_name::<Self>().to_owned()
     }
 }
-
 impl IntoSchema for AccountAddress {
     fn type_name() -> Ident {
         "AccountAddress".to_owned()
     }
-
     fn update_schema_map(map: &mut MetaMap) {
         if !map.insert::<Self>(Metadata::Vec(VecMeta {
             ty: core::any::TypeId::of::<u8>(),
@@ -405,7 +385,6 @@ impl IntoSchema for AccountAddress {
         <u8 as IntoSchema>::update_schema_map(map);
     }
 }
-
 fn account_address_norito_error(err: AccountAddressError) -> ncore::Error {
     ncore::Error::Message(err.to_string())
 }
@@ -418,13 +397,11 @@ impl NoritoSerialize for AccountAddress {
         <Vec<u8> as NoritoSerialize>::serialize(&canonical, writer)
     }
 }
-
 impl<'de> NoritoDeserialize<'de> for AccountAddress {
     fn deserialize(archived: &'de Archived<Self>) -> Self {
         Self::try_deserialize(archived)
             .expect("archived AccountAddress must contain canonical bytes")
     }
-
     fn try_deserialize(archived: &'de Archived<Self>) -> Result<Self, ncore::Error> {
         let bytes = <Vec<u8> as NoritoDeserialize>::deserialize(archived.cast());
         AccountAddress::from_canonical_bytes(&bytes).map_err(account_address_norito_error)
@@ -462,13 +439,11 @@ impl JsonDeserialize for AccountAddress {
         }
     }
 }
-
 const CONTROLLER_MAX_LEN: usize = 1024;
 const CONTROLLER_SINGLE_KEY_TAG: u8 = 0x00;
 const CONTROLLER_MULTISIG_TAG: u8 = 0x01;
 const CONTROLLER_SINGLE_KEY_EXTENDED_TAG: u8 = 0x02;
 const CONTROLLER_MULTISIG_MEMBER_MAX: usize = u16::MAX as usize;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AddressHeader {
     version: u8,
@@ -476,7 +451,6 @@ struct AddressHeader {
     norm_version: u8,
     ext_flag: bool,
 }
-
 impl AddressHeader {
     fn new(
         version: u8,
@@ -496,7 +470,6 @@ impl AddressHeader {
             ext_flag: false,
         })
     }
-
     fn encode(self) -> u8 {
         let class_bits = (self.class as u8) & 0b11;
         (self.version << 5)
@@ -504,7 +477,6 @@ impl AddressHeader {
             | ((self.norm_version & 0b11) << 1)
             | u8::from(self.ext_flag)
     }
-
     fn decode(byte: u8) -> Result<Self, AccountAddressError> {
         let version = byte >> 5;
         let class_bits = (byte >> 3) & 0b11;
@@ -521,14 +493,12 @@ impl AddressHeader {
         Self::new(version, class, norm_version)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AddressClass {
     SingleKey = 0,
     #[allow(dead_code)]
     MultiSig = 1,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DomainSelector {
     Default,
@@ -538,13 +508,11 @@ enum DomainSelector {
         registry_id: u32,
     },
 }
-
 impl DomainSelector {
     fn canonical_domain(domain: &DomainId) -> Result<String, AccountAddressError> {
         name::canonicalize_domain_label(&domain.to_string())
             .map_err(|err| AccountAddressError::InvalidDomainLabel(err.reason()))
     }
-
     #[cfg(test)]
     fn is_default_domain(domain: &DomainId) -> Result<bool, AccountAddressError> {
         let canonical_name = name::canonicalize_domain_label(domain.name().as_ref())
@@ -553,7 +521,6 @@ impl DomainSelector {
             .map_err(|err| AccountAddressError::InvalidDomainLabel(err.reason()))?;
         Ok(canonical_name == DEFAULT_DOMAIN_NAME && canonical_dataspace == "universal")
     }
-
     #[cfg(test)]
     fn from_domain(domain: &DomainId) -> Result<Self, AccountAddressError> {
         let canonical = Self::canonical_domain(domain)?;
@@ -563,7 +530,6 @@ impl DomainSelector {
             Ok(Self::Local12(compute_local_digest(&canonical)))
         }
     }
-
     fn matches_domain(&self, domain: &DomainId) -> bool {
         let Ok(canonical) = Self::canonical_domain(domain) else {
             return false;
@@ -578,7 +544,6 @@ impl DomainSelector {
         }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ControllerPayload {
     SingleKey {
@@ -587,21 +552,18 @@ enum ControllerPayload {
     },
     MultiSig(MultisigPayload),
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MultisigPayload {
     version: u8,
     threshold: u16,
     members: Vec<MultisigMemberPayload>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MultisigMemberPayload {
     curve: CurveId,
     weight: u16,
     public_key: PublicKey,
 }
-
 impl ControllerPayload {
     fn from_account_controller(
         controller: &AccountController,
@@ -652,7 +614,6 @@ impl ControllerPayload {
             }
         }
     }
-
     fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), AccountAddressError> {
         match self {
             Self::SingleKey { curve, public_key } => {
@@ -697,7 +658,6 @@ impl ControllerPayload {
             }
         }
     }
-
     #[allow(clippy::too_many_lines)]
     fn decode(bytes: &[u8], cursor: &mut usize) -> Result<Self, AccountAddressError> {
         let tag = *bytes
@@ -802,7 +762,6 @@ impl ControllerPayload {
             other => Err(AccountAddressError::UnknownControllerTag(other)),
         }
     }
-
     fn to_account_controller(&self) -> Result<AccountController, AccountAddressError> {
         match self {
             Self::SingleKey { public_key, .. } => Ok(AccountController::single(public_key.clone())),
@@ -822,7 +781,6 @@ impl ControllerPayload {
         }
     }
 }
-
 fn compute_local_digest(label: &str) -> [u8; 12] {
     let mut mac =
         Blake2sMac::<U32>::new_from_slice(LOCAL_DOMAIN_KEY).expect("static key with valid length");
@@ -832,7 +790,6 @@ fn compute_local_digest(label: &str) -> [u8; 12] {
     digest.copy_from_slice(&mac_bytes[..12]);
     digest
 }
-
 fn i105_sentinel_for_discriminant(discriminant: u16) -> String {
     match discriminant {
         CHAIN_DISCRIMINANT_SORA => I105_SENTINEL_SORA.to_owned(),
@@ -841,7 +798,6 @@ fn i105_sentinel_for_discriminant(discriminant: u16) -> String {
         _ => format!("{I105_SENTINEL_FALLBACK_PREFIX}{discriminant}"),
     }
 }
-
 /// Stable error codes surfaced by address encoders/decoders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountAddressErrorCode {
@@ -894,7 +850,6 @@ pub enum AccountAddressErrorCode {
     /// Multisig policy payload failed validation.
     InvalidMultisigPolicy,
 }
-
 impl AccountAddressErrorCode {
     /// Stable string representation suitable for telemetry/logging.
     #[must_use]
@@ -1008,7 +963,6 @@ pub enum AccountAddressError {
     #[error("invalid multisig policy: {0}")]
     InvalidMultisigPolicy(#[from] MultisigPolicyError),
 }
-
 impl From<CurveRegistryError> for AccountAddressError {
     fn from(error: CurveRegistryError) -> Self {
         match error {
@@ -1019,7 +973,6 @@ impl From<CurveRegistryError> for AccountAddressError {
         }
     }
 }
-
 impl AccountAddressError {
     /// Stable error code attached to this failure.
     #[must_use]
@@ -1053,21 +1006,18 @@ impl AccountAddressError {
             Self::InvalidMultisigPolicy(_) => AccountAddressErrorCode::InvalidMultisigPolicy,
         }
     }
-
     /// Stable string identifier for this failure.
     #[must_use]
     pub const fn code_str(&self) -> &'static str {
         self.code().as_str()
     }
 }
-
 impl fmt::Display for AccountAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let canonical = self.canonical_bytes().map_err(|_| fmt::Error)?;
         write!(f, "0x{}", hex::encode(canonical))
     }
 }
-
 fn encode_i105_literal(prefix: u16, canonical: &[u8]) -> Result<String, AccountAddressError> {
     let digits = encode_base_n(canonical, I105_BASE)?;
     let checksum = i105_checksum_digits(canonical);
@@ -1081,7 +1031,6 @@ fn encode_i105_literal(prefix: u16, canonical: &[u8]) -> Result<String, AccountA
     }
     Ok(output)
 }
-
 fn decode_i105_literal(
     input: &str,
     expected_discriminant: Option<u16>,
@@ -1110,7 +1059,6 @@ fn decode_i105_literal(
         }
     }
 }
-
 fn decode_i105_literal_with_embedded_discriminant(
     input: &str,
 ) -> Result<(u16, Vec<u8>), AccountAddressError> {
@@ -1123,7 +1071,6 @@ fn decode_i105_literal_with_embedded_discriminant(
             return decode_i105_payload(payload).map(|canonical| (discriminant, canonical));
         }
     }
-
     let Some(rest) = input.strip_prefix(I105_SENTINEL_FALLBACK_PREFIX) else {
         return Err(AccountAddressError::MissingI105Sentinel);
     };
@@ -1164,7 +1111,6 @@ fn decode_i105_literal_with_embedded_discriminant(
             .unwrap_or(AccountAddressError::MissingI105Sentinel)
     })
 }
-
 fn numeric_i105_sentinel_candidate(rest: &str, len: usize) -> Option<(u16, &str)> {
     let mut end = 0;
     for (index, ch) in rest.char_indices().take(len) {
@@ -1183,7 +1129,6 @@ fn numeric_i105_sentinel_candidate(rest: &str, len: usize) -> Option<(u16, &str)
     }
     Some((discriminant, &rest[end..]))
 }
-
 fn encode_base_n(bytes: &[u8], base: u32) -> Result<Vec<u8>, AccountAddressError> {
     if base < 2 {
         return Err(AccountAddressError::InvalidI105Base);
@@ -1218,7 +1163,6 @@ fn encode_base_n(bytes: &[u8], base: u32) -> Result<Vec<u8>, AccountAddressError
     digits.reverse();
     Ok(digits)
 }
-
 fn decode_base_n(digits: &[u8], base: u32) -> Result<Vec<u8>, AccountAddressError> {
     if base < 2 {
         return Err(AccountAddressError::InvalidI105Base);
@@ -1251,12 +1195,10 @@ fn decode_base_n(digits: &[u8], base: u32) -> Result<Vec<u8>, AccountAddressErro
     bytes.reverse();
     Ok(bytes)
 }
-
 fn i105_checksum_digits(canonical: &[u8]) -> [u8; I105_CHECKSUM_LEN] {
     let data = convert_to_base32(canonical);
     bech32m_checksum(&data)
 }
-
 fn convert_to_base32(data: &[u8]) -> Vec<u8> {
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -1276,7 +1218,6 @@ fn convert_to_base32(data: &[u8]) -> Vec<u8> {
     }
     out
 }
-
 fn bech32m_checksum(data: &[u8]) -> [u8; I105_CHECKSUM_LEN] {
     let mut values = expand_hrp("snx");
     values.extend_from_slice(data);
@@ -1290,7 +1231,6 @@ fn bech32m_checksum(data: &[u8]) -> [u8; I105_CHECKSUM_LEN] {
     }
     result
 }
-
 fn bech32_polymod<I>(values: I) -> u32
 where
     I: Iterator<Item = u8>,
@@ -1314,7 +1254,6 @@ where
     }
     chk
 }
-
 fn expand_hrp(hrp: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
     for byte in hrp.bytes() {
@@ -1324,7 +1263,6 @@ fn expand_hrp(hrp: &str) -> Vec<u8> {
     out.extend(hrp.bytes().map(|byte| byte & 0x1f));
     out
 }
-
 fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     let digits = i105_payload_digits(payload)?;
     if digits.len() <= I105_CHECKSUM_LEN {
@@ -1338,7 +1276,6 @@ fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     }
     Ok(canonical)
 }
-
 fn i105_payload_digits(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     let mut digits = Vec::with_capacity(payload.chars().count());
     for ch in payload.chars() {
@@ -1351,40 +1288,34 @@ fn i105_payload_digits(payload: &str) -> Result<Vec<u8>, AccountAddressError> {
     }
     Ok(digits)
 }
-
 fn lookup_i105_digit(symbol: &str) -> Option<u8> {
     I105_DIGIT_TABLE
         .iter()
         .find_map(|(candidate, value)| (*candidate == symbol).then_some(*value))
 }
-
 fn i105_digit_symbol(digit: u8) -> Result<&'static str, AccountAddressError> {
     I105_ALPHABET
         .get(usize::from(digit))
         .copied()
         .ok_or(AccountAddressError::InvalidI105Digit(digit))
 }
-
 const BASE58_ALPHABET: [&str; 58] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "H", "J", "K",
     "L", "M", "N", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "a", "b", "c", "d", "e",
     "f", "g", "h", "i", "j", "k", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y",
     "z",
 ];
-
 const IROHA_POEM_KANA_HALFWIDTH: [&str; 47] = [
     "ｲ", "ﾛ", "ﾊ", "ﾆ", "ﾎ", "ﾍ", "ﾄ", "ﾁ", "ﾘ", "ﾇ", "ﾙ", "ｦ", "ﾜ", "ｶ", "ﾖ", "ﾀ", "ﾚ", "ｿ", "ﾂ",
     "ﾈ", "ﾅ", "ﾗ", "ﾑ", "ｳ", "ヰ", "ﾉ", "ｵ", "ｸ", "ﾔ", "ﾏ", "ｹ", "ﾌ", "ｺ", "ｴ", "ﾃ", "ｱ", "ｻ", "ｷ",
     "ﾕ", "ﾒ", "ﾐ", "ｼ", "ヱ", "ﾋ", "ﾓ", "ｾ", "ｽ",
 ];
-
 static I105_ALPHABET: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut table = Vec::with_capacity(BASE58_ALPHABET.len() + IROHA_POEM_KANA_HALFWIDTH.len());
     table.extend_from_slice(&BASE58_ALPHABET);
     table.extend_from_slice(&IROHA_POEM_KANA_HALFWIDTH);
     table
 });
-
 static I105_DIGIT_TABLE: LazyLock<Vec<(&'static str, u8)>> = LazyLock::new(|| {
     let mut table = Vec::with_capacity(usize::from(I105_BASE_U8));
     for (index, symbol) in I105_ALPHABET.iter().enumerate() {
@@ -1395,16 +1326,12 @@ static I105_DIGIT_TABLE: LazyLock<Vec<(&'static str, u8)>> = LazyLock::new(|| {
     }
     table
 });
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
     use iroha_crypto::{Algorithm, KeyPair, PublicKey};
-
     use super::*;
     use crate::domain::DomainId;
-
     fn ed25519_pk() -> PublicKey {
         PublicKey::from_hex(
             Algorithm::Ed25519,
@@ -1412,7 +1339,6 @@ mod tests {
         )
         .expect("valid ed25519 payload")
     }
-
     fn ed25519_pk_with(byte: u8) -> PublicKey {
         let mut seed = vec![0xA5; 32];
         seed[0] = byte;
@@ -1421,41 +1347,34 @@ mod tests {
             .into_parts();
         public_key
     }
-
     fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).unwrap_or_else(|err| {
             panic!("{algorithm:?} account-address fixture key generation should succeed: {err}")
         })
     }
-
     const ED25519_SMALL_ORDER_POINT: [u8; 32] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
     ];
     const ED25519_ALL_ZERO_PUBLIC_KEY: [u8; 32] = [0_u8; 32];
-
     const ED25519_NON_CANONICAL_IDENTITY: [u8; 32] = [
         0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0x7f,
     ];
-
     fn domain(name: &str) -> DomainId {
         DomainId::try_new(name, "universal").expect("valid domain id")
     }
-
     fn account_address_for_seed(seed: u8) -> AccountAddress {
         let account = AccountId::new(ed25519_pk_with(seed));
         AccountAddress::from_account_id(&account).expect("account id encodes into an address")
     }
-
     const LEGACY_IROHA_POEM_KANA_FULLWIDTH: [&str; 47] = [
         "イ", "ロ", "ハ", "ニ", "ホ", "ヘ", "ト", "チ", "リ", "ヌ", "ル", "ヲ", "ワ", "カ", "ヨ",
         "タ", "レ", "ソ", "ツ", "ネ", "ナ", "ラ", "ム", "ウ", "ヰ", "ノ", "オ", "ク", "ヤ", "マ",
         "ケ", "フ", "コ", "エ", "テ", "ア", "サ", "キ", "ユ", "メ", "ミ", "シ", "ヱ", "ヒ", "モ",
         "セ", "ス",
     ];
-
     fn fullwidth_sentinel_literal(canonical: &str) -> String {
         for (sentinel, fullwidth) in [
             (I105_SENTINEL_SORA, "ｓｏｒａ"),
@@ -1471,7 +1390,6 @@ mod tests {
         }
         canonical.to_owned()
     }
-
     fn legacy_fullwidth_payload_literal(canonical: &str) -> String {
         let mut literal = canonical.to_owned();
         for (halfwidth, fullwidth) in IROHA_POEM_KANA_HALFWIDTH
@@ -1510,9 +1428,7 @@ mod tests {
         let original = chain_discriminant();
         let scoped = original.wrapping_add(17);
         let _guard = ChainDiscriminantGuard::enter(scoped);
-
         assert_eq!(chain_discriminant(), scoped);
-
         let thread_seen = std::thread::spawn(chain_discriminant)
             .join()
             .expect("thread should report its chain discriminant");
@@ -1537,7 +1453,6 @@ mod tests {
             I105_SENTINEL_DEV
         );
         assert_eq!(i105_sentinel_for_discriminant(42), "n42");
-
         let address = AccountAddress::from_account_id(&AccountId::new(ed25519_pk()))
             .expect("address encoding");
         for discriminant in [
@@ -1554,7 +1469,6 @@ mod tests {
                 discriminant
             );
         }
-
         assert!(matches!(
             AccountAddress::i105_discriminant("x42payload"),
             Err(AccountAddressError::MissingI105Sentinel)
@@ -1562,7 +1476,6 @@ mod tests {
         assert!(AccountAddress::i105_discriminant("n").is_err());
         assert!(AccountAddress::i105_discriminant("nabc").is_err());
         assert!(AccountAddress::i105_discriminant("n65536payload").is_err());
-
         let invalid_header_literal =
             encode_i105_literal(42, &[0b0001_0000]).expect("encode checksum-valid invalid header");
         assert!(matches!(
@@ -1581,14 +1494,12 @@ mod tests {
             encode_base_n(&[], I105_BASE).expect("empty encode"),
             vec![0]
         );
-
         let bytes = [0, 0, 1, 2, 255];
         let digits = encode_base_n(&bytes, I105_BASE).expect("base105 encode");
         assert_eq!(
             decode_base_n(&digits, I105_BASE).expect("base105 decode"),
             bytes
         );
-
         assert!(matches!(
             encode_base_n(&bytes, 1),
             Err(AccountAddressError::InvalidI105Base)
@@ -1617,7 +1528,6 @@ mod tests {
         assert_eq!(convert_to_base32(&[0x00]), vec![0, 0]);
         assert_eq!(convert_to_base32(&[0xff]), vec![31, 28]);
         assert_eq!(expand_hrp("snx"), vec![3, 3, 3, 0, 19, 14, 24]);
-
         let checksum = i105_checksum_digits(&[0x02, 0x00, 0x01]);
         assert_eq!(checksum.len(), I105_CHECKSUM_LEN);
         assert!(
@@ -1633,7 +1543,6 @@ mod tests {
                 .expect("legacy local-12 fixture");
         let digest_start = 2; // header (0) + tag (1) + digest payload
         canonical.drain(digest_start + 8..digest_start + 12);
-
         let err =
             AccountAddress::from_canonical_bytes(&canonical).expect_err("legacy payload rejected");
         let literal = format!("0x{}", hex::encode(&canonical));
@@ -1654,7 +1563,6 @@ mod tests {
             hex::decode("0201b18fe9c1abbac45b3e38fc5d0001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c")
                 .expect("legacy local-12 fixture");
         canonical.drain(10..15);
-
         let err =
             AccountAddress::from_canonical_bytes(&canonical).expect_err("legacy payload rejected");
         let literal = format!("0x{}", hex::encode(&canonical));
@@ -1668,7 +1576,6 @@ mod tests {
             AccountAddressErrorCode::UnknownCurve.as_str()
         );
     }
-
     #[test]
     fn selector_prefixed_payloads_are_rejected() {
         let canonical = hex::decode(
@@ -1678,7 +1585,6 @@ mod tests {
         AccountAddress::from_canonical_bytes(&canonical)
             .expect_err("selector-prefixed legacy payload must be rejected");
     }
-
     #[test]
     fn local12_digest_absent_for_canonical_address() {
         let account = AccountId::new(ed25519_pk());
@@ -1688,7 +1594,6 @@ mod tests {
             "canonical domainless addresses must not report Local-12 digests"
         );
     }
-
     #[test]
     fn iroha_poem_kana_matches_expected_order() {
         const EXPECTED: [&str; 47] = [
@@ -1698,7 +1603,6 @@ mod tests {
         ];
         assert_eq!(IROHA_POEM_KANA_HALFWIDTH, EXPECTED);
     }
-
     #[test]
     fn i105_alphabet_has_unique_canonical_symbols() {
         let mut symbols = BTreeSet::new();
@@ -1717,7 +1621,6 @@ mod tests {
             "unexpected I105 alphabet length"
         );
     }
-
     #[test]
     fn i105_golden_vectors_roundtrip() {
         let vectors = [
@@ -1734,7 +1637,6 @@ mod tests {
             ("kitsune", 10_u8),
             ("da", 11_u8),
         ];
-
         for (label, seed_byte) in vectors {
             let account = AccountId::new(ed25519_pk_with(seed_byte));
             let address = AccountAddress::from_account_id(&account).expect("address encoding");
@@ -1758,7 +1660,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn canonical_payload_omits_domain_selector_bytes() {
         let account = AccountId::new(ed25519_pk());
@@ -1771,7 +1672,6 @@ mod tests {
         AccountAddress::from_canonical_bytes(&legacy)
             .expect_err("legacy selector-prefixed payloads are rejected");
     }
-
     #[test]
     fn canonical_address_bytes_depend_only_on_account_controller() {
         let key = ed25519_pk();
@@ -1786,21 +1686,18 @@ mod tests {
         );
         assert!(second_address.local12_digest().is_none());
     }
-
     #[test]
     fn canonical_address_reports_domainless_legacy_kind() {
         let account = AccountId::new(ed25519_pk_with(7));
         let address = AccountAddress::from_account_id(&account).expect("encode account");
         assert_eq!(address.domain_kind(), AddressDomainKind::Default);
     }
-
     #[test]
     fn domain_kind_reports_global_registry_variant() {
         let mut address = account_address_for_seed(11);
         address.domain = DomainSelector::Global { registry_id: 42 };
         assert_eq!(address.domain_kind(), AddressDomainKind::GlobalRegistry);
     }
-
     #[test]
     fn domain_selector_canonicalises_before_digest() {
         let selectors = (
@@ -1812,7 +1709,6 @@ mod tests {
             _ => panic!("expected Local12 selectors for non-default domains"),
         }
     }
-
     #[test]
     fn domain_selector_distinguishes_dataspaces() {
         let universal = DomainSelector::from_domain(&domain("billing")).expect("selector");
@@ -1825,7 +1721,6 @@ mod tests {
             "selectors must include the dataspace-qualified domain literal"
         );
     }
-
     #[test]
     fn i105_encoding_respects_chain_discriminant() {
         let _chain = ChainDiscriminantGuard::enter(42);
@@ -1846,12 +1741,10 @@ mod tests {
             "changing the chain discriminant must change the encoded prefix bytes"
         );
     }
-
     #[test]
     fn i105_known_discriminants_roundtrip() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
-
         let sora = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("sora");
@@ -1861,14 +1754,12 @@ mod tests {
         let dev = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_DEV)
             .expect("dev");
-
         assert_ne!(sora, taira);
         assert_ne!(sora, dev);
         assert_ne!(taira, dev);
         assert!(!sora.contains(':'));
         assert!(!taira.contains(':'));
         assert!(!dev.contains(':'));
-
         for (literal, discriminant) in [
             (sora, CHAIN_DISCRIMINANT_SORA),
             (taira, CHAIN_DISCRIMINANT_TEST),
@@ -1882,7 +1773,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn parse_encoded_without_expected_discriminant_accepts_literal_prefix() {
         let account = AccountId::new(ed25519_pk());
@@ -1890,14 +1780,12 @@ mod tests {
         let testnet = address
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_TEST)
             .expect("testnet i105");
-
         let parsed = AccountAddress::parse_encoded(&testnet, None)
             .expect("omitted expected prefix accepts literal sentinel");
         assert_eq!(
             parsed.canonical_bytes().unwrap(),
             address.canonical_bytes().unwrap()
         );
-
         let err = AccountAddress::parse_encoded(&testnet, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("explicit mainnet prefix still rejects testnet literal");
         assert!(matches!(
@@ -1908,7 +1796,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn parse_encoded_rejects_fullwidth_sentinel_literals() {
         let account = AccountId::new(ed25519_pk());
@@ -1917,7 +1804,6 @@ mod tests {
             .to_i105_for_discriminant(CHAIN_DISCRIMINANT_SORA)
             .expect("canonical I105");
         let noncanonical = fullwidth_sentinel_literal(&canonical);
-
         let err = AccountAddress::parse_encoded(&noncanonical, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("fullwidth sentinel must be rejected");
         assert_eq!(
@@ -1925,7 +1811,6 @@ mod tests {
             AccountAddressErrorCode::UnsupportedAddressFormat.as_str()
         );
     }
-
     #[test]
     fn i105_canonical_payload_uses_base58_and_iroha_kana() {
         let account = AccountId::new(ed25519_pk());
@@ -1936,7 +1821,6 @@ mod tests {
         let payload = literal
             .strip_prefix(I105_SENTINEL_SORA)
             .expect("sora sentinel must prefix canonical literal");
-
         assert!(
             !payload.is_empty(),
             "canonical literal must contain payload symbols"
@@ -1956,7 +1840,6 @@ mod tests {
             "canonical I105 payload must expose Iroha-poem katakana: {literal}"
         );
     }
-
     #[test]
     fn account_address_encodes_secp256k1_controller() {
         let (public_key, _) =
@@ -1968,7 +1851,6 @@ mod tests {
             .expect("decode secp256k1 controller");
         assert_eq!(controller.single_signatory(), Some(&public_key));
     }
-
     #[test]
     fn account_address_encodes_mldsa_controller_with_extended_length() {
         let (public_key, _) = checked_random_keypair_with_algorithm(Algorithm::MlDsa).into_parts();
@@ -1979,25 +1861,21 @@ mod tests {
             key_payload.len() > u8::MAX as usize,
             "ML-DSA public keys must exercise extended single-key encoding"
         );
-
         let account = AccountId::new(public_key.clone());
         let address = AccountAddress::from_account_id(&account).expect("encode mldsa");
         let canonical = address.canonical_bytes().expect("canonical bytes");
-
         assert_eq!(canonical[1], CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
         assert_eq!(canonical[2], CurveId::MLDSA.as_u8());
         assert_eq!(
             usize::from(u16::from_be_bytes([canonical[3], canonical[4]])),
             key_payload.len()
         );
-
         let roundtrip = AccountAddress::from_canonical_bytes(&canonical)
             .expect("extended single-key address decodes")
             .to_account_id()
             .expect("extended single-key account id decodes");
         assert_eq!(roundtrip, account);
     }
-
     #[test]
     fn account_address_rejects_extended_encoding_for_short_single_key() {
         let account = AccountId::new(ed25519_pk());
@@ -2006,19 +1884,16 @@ mod tests {
             .canonical_bytes()
             .expect("canonical bytes");
         let key_len = canonical[3];
-
         let mut extended = Vec::with_capacity(canonical.len() + 1);
         extended.extend_from_slice(&canonical[..1]);
         extended.push(CONTROLLER_SINGLE_KEY_EXTENDED_TAG);
         extended.push(canonical[2]);
         extended.extend_from_slice(&u16::from(key_len).to_be_bytes());
         extended.extend_from_slice(&canonical[4..]);
-
         let err = AccountAddress::from_canonical_bytes(&extended)
             .expect_err("short keys must use canonical compact length");
         assert!(matches!(err, AccountAddressError::InvalidLength));
     }
-
     #[test]
     fn account_address_to_account_id_roundtrip() {
         let account = AccountId::new(ed25519_pk());
@@ -2026,7 +1901,6 @@ mod tests {
         let roundtrip = address.to_account_id().expect("decode account id");
         assert_eq!(roundtrip, account);
     }
-
     #[test]
     fn i105_round_trip_recovers_canonical_payload() {
         let account = AccountId::new(ed25519_pk());
@@ -2039,7 +1913,6 @@ mod tests {
             original.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn i105_discriminant_mismatch_fails() {
         let account = AccountId::new(ed25519_pk());
@@ -2055,7 +1928,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn from_i105_validates_scoped_chain_discriminant() {
         let _chain = ChainDiscriminantGuard::enter(73);
@@ -2071,13 +1943,11 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn from_i105_without_expected_discriminant_accepts_literal_prefix() {
         let account = AccountId::new(ed25519_pk());
         let original = AccountAddress::from_account_id(&account).expect("encode");
         let literal = original.to_i105_for_discriminant(42).expect("i105");
-
         let decoded = AccountAddress::from_i105_for_discriminant(&literal, None)
             .expect("omitted expected discriminant should use literal prefix");
         assert_eq!(
@@ -2085,7 +1955,6 @@ mod tests {
             original.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn i105_round_trip() {
         let _chain = ChainDiscriminantGuard::enter(42);
@@ -2102,7 +1971,6 @@ mod tests {
             original.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn i105_rejects_legacy_fullwidth_iroha_kana_inputs() {
         let account = AccountId::new(ed25519_pk());
@@ -2112,17 +1980,14 @@ mod tests {
             .expect("i105 encode");
         let fullwidth = legacy_fullwidth_payload_literal(&canonical);
         assert_ne!(canonical, fullwidth);
-
         let err =
             AccountAddress::from_i105_for_discriminant(&fullwidth, Some(CHAIN_DISCRIMINANT_SORA))
                 .expect_err("legacy fullwidth kana must be rejected");
         assert!(matches!(err, AccountAddressError::InvalidI105Char(_)));
-
         let parse_err = AccountAddress::parse_encoded(&fullwidth, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("strict parse rejects legacy fullwidth kana");
         assert!(matches!(parse_err, AccountAddressError::InvalidI105Char(_)));
     }
-
     #[test]
     fn i105_invalid_char_rejected() {
         let account = AccountId::new(ed25519_pk());
@@ -2140,7 +2005,6 @@ mod tests {
                 .expect_err("invalid char should fail");
         assert!(matches!(err, AccountAddressError::InvalidI105Char('!')));
     }
-
     #[test]
     fn i105_checksum_mismatch_detected() {
         let account = AccountId::new(ed25519_pk());
@@ -2158,11 +2022,9 @@ mod tests {
                 .expect_err("checksum mismatch");
         assert!(matches!(err, AccountAddressError::ChecksumMismatch));
     }
-
     #[test]
     fn i105_checksum_corruption_detected_for_deterministic_cases() {
         let seeds = [0_u8, 1, 2, 7, 31, 63, 127, 128, 191, 255];
-
         for &seed in &seeds {
             let address = account_address_for_seed(seed);
             let literal = address
@@ -2173,7 +2035,6 @@ mod tests {
                 .count();
             let payload_len = literal.chars().count() - sentinel_len;
             let offsets = [0, 1, 2, payload_len / 2, payload_len - 1];
-
             for offset in offsets {
                 let mut chars = literal.chars().collect::<Vec<_>>();
                 let index = sentinel_len + offset;
@@ -2191,7 +2052,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn canonical_decode_rejects_small_order_public_key() {
         let account = AccountId::new(ed25519_pk());
@@ -2201,11 +2061,9 @@ mod tests {
             .expect("bytes");
         let offset = canonical.len() - ED25519_SMALL_ORDER_POINT.len();
         canonical[offset..].copy_from_slice(&ED25519_SMALL_ORDER_POINT);
-
         let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
         assert!(matches!(err, AccountAddressError::InvalidPublicKey));
     }
-
     #[test]
     fn canonical_decode_rejects_all_zero_public_key() {
         let account = AccountId::new(ed25519_pk());
@@ -2215,11 +2073,9 @@ mod tests {
             .expect("bytes");
         let offset = canonical.len() - ED25519_ALL_ZERO_PUBLIC_KEY.len();
         canonical[offset..].copy_from_slice(&ED25519_ALL_ZERO_PUBLIC_KEY);
-
         let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
         assert!(matches!(err, AccountAddressError::InvalidPublicKey));
     }
-
     #[test]
     fn canonical_decode_rejects_non_canonical_public_key() {
         let account = AccountId::new(ed25519_pk());
@@ -2229,11 +2085,9 @@ mod tests {
             .expect("bytes");
         let offset = canonical.len() - ED25519_NON_CANONICAL_IDENTITY.len();
         canonical[offset..].copy_from_slice(&ED25519_NON_CANONICAL_IDENTITY);
-
         let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
         assert!(matches!(err, AccountAddressError::InvalidPublicKey));
     }
-
     #[test]
     fn parse_encoded_accepts_i105_format() {
         let account = AccountId::new(ed25519_pk());
@@ -2247,13 +2101,11 @@ mod tests {
             address.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn parse_encoded_accepts_numeric_i105_without_global_discriminant() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
         let literal = address.to_i105_for_discriminant(42).expect("i105");
-
         assert_eq!(
             AccountAddress::i105_discriminant(&literal).expect("decode discriminant"),
             42
@@ -2262,7 +2114,6 @@ mod tests {
             .expect("embedded discriminant should parse");
         let explicit = AccountAddress::parse_encoded(&literal, Some(42))
             .expect("explicit discriminant should parse");
-
         assert_eq!(
             inferred.canonical_bytes().unwrap(),
             address.canonical_bytes().unwrap()
@@ -2272,54 +2123,46 @@ mod tests {
             address.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn parse_encoded_trims_i105_literal() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
         let literal = address.to_i105_for_discriminant(42).expect("i105");
         let padded = format!(" \n{literal}\t ");
-
         let decoded = AccountAddress::parse_encoded(&padded, Some(42)).expect("parse padded i105");
         assert_eq!(
             decoded.canonical_bytes().unwrap(),
             address.canonical_bytes().unwrap()
         );
     }
-
     #[test]
     fn parse_encoded_rejects_whitespace_only_input() {
         let err = AccountAddress::parse_encoded(" \n\t ", None)
             .expect_err("whitespace-only input is empty after trimming");
         assert!(matches!(err, AccountAddressError::InvalidLength));
     }
-
     #[test]
     fn parse_encoded_rejects_noncanonical_numeric_sentinel() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
         let canonical = address.to_i105_for_discriminant(42).expect("i105");
         let noncanonical = canonical.replacen("n42", "n00042", 1);
-
         let err = AccountAddress::parse_encoded(&noncanonical, None)
             .expect_err("numeric sentinel must use canonical decimal form");
         assert!(matches!(err, AccountAddressError::UnsupportedAddressFormat));
     }
-
     #[test]
     fn parse_encoded_rejects_wrong_expected_numeric_discriminant() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
         let literal = address.to_i105_for_discriminant(42).expect("i105");
         let foreign = literal.replacen("n42", "n43", 1);
-
         let inferred = AccountAddress::parse_encoded(&foreign, None)
             .expect("foreign embedded discriminant is valid when no prefix is expected");
         assert_eq!(
             inferred.canonical_bytes().unwrap(),
             address.canonical_bytes().unwrap()
         );
-
         let err = AccountAddress::parse_encoded(&foreign, Some(42))
             .expect_err("explicit expected discriminant must reject foreign prefix");
         assert!(matches!(
@@ -2330,7 +2173,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn parse_encoded_rejects_foreign_numeric_discriminant_that_extends_expected_prefix() {
         let account = AccountId::new(ed25519_pk());
@@ -2342,14 +2184,12 @@ mod tests {
             foreign.starts_with("n421"),
             "fixture must extend the expected n42 sentinel"
         );
-
         let inferred = AccountAddress::parse_encoded(&foreign, None)
             .expect("foreign embedded discriminant is valid when no prefix is expected");
         assert_eq!(
             inferred.canonical_bytes().unwrap(),
             address.canonical_bytes().unwrap()
         );
-
         let err = AccountAddress::parse_encoded(&foreign, Some(42))
             .expect_err("expected n42 must reject foreign n421 prefix");
         assert!(matches!(
@@ -2360,7 +2200,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn parse_encoded_rejects_numeric_i105_payload_tampering() {
         let account = AccountId::new(ed25519_pk());
@@ -2370,7 +2209,6 @@ mod tests {
         let last = chars.len().saturating_sub(1);
         chars[last] = if chars[last] == '1' { '2' } else { '1' };
         let tampered = chars.into_iter().collect::<String>();
-
         let err = AccountAddress::parse_encoded(&tampered, None)
             .expect_err("payload/checksum tampering must be rejected");
         assert!(matches!(
@@ -2378,21 +2216,18 @@ mod tests {
             AccountAddressError::ChecksumMismatch | AccountAddressError::InvalidI105Char(_)
         ));
     }
-
     #[test]
     fn parse_encoded_rejects_unknown_format() {
         let err = AccountAddress::parse_encoded("alice@banka.dataspace", None)
             .expect_err("alias literal rejected");
         assert!(matches!(err, AccountAddressError::UnsupportedAddressFormat));
     }
-
     #[test]
     fn parse_encoded_rejects_garbage_literal_as_unsupported_format() {
         let err = AccountAddress::parse_encoded("invalid-address", None)
             .expect_err("garbage literal rejected");
         assert!(matches!(err, AccountAddressError::UnsupportedAddressFormat));
     }
-
     #[test]
     fn parse_encoded_preserves_malformed_i105_errors() {
         let account = AccountId::new(ed25519_pk());
@@ -2405,31 +2240,25 @@ mod tests {
         let last = chars.len().saturating_sub(1);
         chars[last] = '0';
         let invalid = chars.into_iter().collect::<String>();
-
         let err = AccountAddress::parse_encoded(&invalid, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("i105 invalid char must preserve semantic error");
         assert!(matches!(err, AccountAddressError::InvalidI105Char('0')));
-
         let short = i105_sentinel_for_discriminant(CHAIN_DISCRIMINANT_SORA);
         let err = AccountAddress::parse_encoded(&short, Some(CHAIN_DISCRIMINANT_SORA))
             .expect_err("i105 sentinel-only literal must preserve semantic error");
         assert!(matches!(err, AccountAddressError::I105TooShort));
     }
-
     #[test]
     fn parse_encoded_accepts_only_i105() {
         let account = AccountId::new(ed25519_pk());
         let address = AccountAddress::from_account_id(&account).expect("encode");
         let i105 = address.to_i105_for_discriminant(42).expect("i105");
         let canonical = address.canonical_hex().expect("canonical");
-
         AccountAddress::parse_encoded(&i105, Some(42)).expect("parse i105");
-
         let err = AccountAddress::parse_encoded(&canonical, None)
             .expect_err("canonical must be rejected");
         assert!(matches!(err, AccountAddressError::UnsupportedAddressFormat));
     }
-
     #[test]
     fn multisig_address_round_trip_preserves_policy() {
         let domain = domain("wonderland");
@@ -2440,22 +2269,18 @@ mod tests {
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let account = AccountId::new_multisig(policy.clone());
         let address = AccountAddress::from_account_id(&account).expect("encode");
-
         address
             .ensure_domain_matches(&domain)
             .expect("domain digest must match");
         let controller = address.to_account_controller().expect("controller");
         assert_eq!(controller.multisig_policy().expect("multisig"), &policy);
-
         let canonical = address.canonical_bytes().expect("bytes");
         assert_eq!((canonical[0] >> 3) & 0b11, 1, "multisig class tag");
-
         let i105 = address.to_i105_for_discriminant(42).expect("i105");
         let parsed = AccountAddress::parse_encoded(&i105, Some(42)).expect("parse i105");
         let decoded = parsed.to_account_controller().expect("controller");
         assert_eq!(decoded.multisig_policy().expect("multisig"), &policy);
     }
-
     #[test]
     fn multisig_address_rejects_inert_member_public_key() {
         let members = vec![
@@ -2464,7 +2289,6 @@ mod tests {
         ];
         let policy = MultisigPolicy::new(2, members).expect("policy");
         let account = AccountId::new_multisig(policy);
-
         for (label, public_key) in [
             ("all-zero", ED25519_ALL_ZERO_PUBLIC_KEY),
             ("small-order", ED25519_SMALL_ORDER_POINT),
@@ -2476,7 +2300,6 @@ mod tests {
                 .expect("bytes");
             let offset = canonical.len() - public_key.len();
             canonical[offset..].copy_from_slice(&public_key);
-
             let err = AccountAddress::from_canonical_bytes(&canonical).unwrap_err();
             assert!(
                 matches!(err, AccountAddressError::InvalidPublicKey),
@@ -2484,7 +2307,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn account_address_error_codes_are_stable() {
@@ -2495,7 +2317,6 @@ mod tests {
                 assert_eq!(err.code_str(), $code_str);
             }};
         }
-
         assert_code!(
             AccountAddressError::UnsupportedAlgorithm(Algorithm::Secp256k1),
             UnsupportedAlgorithm,

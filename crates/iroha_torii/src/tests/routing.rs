@@ -224,61 +224,40 @@ mod tests {
                 duplicate: 0,
             },
         }];
-
-        let peers = status_value_by_path(&status, "peers").unwrap();
-        assert_eq!(peers, json_value(&0u64));
-
-        let observed = status_value_by_path(&status, "observed_at_ms").unwrap();
-        assert_eq!(observed, json_value(&1_000u64));
-
-        let queued = status_value_by_path(&status, "queue_queued").unwrap();
-        assert_eq!(queued, json_value(&3u64));
-
-        let inflight = status_value_by_path(&status, "queue_inflight").unwrap();
-        assert_eq!(inflight, json_value(&2u64));
-
-        let last_block = status_value_by_path(&status, "last_block_committed_at_ms").unwrap();
-        assert_eq!(last_block, json_value(&900u64));
-
-        let last_non_empty =
-            status_value_by_path(&status, "last_non_empty_block_committed_at_ms").unwrap();
-        assert_eq!(last_non_empty, json_value(&800u64));
-
-        let since_block = status_value_by_path(&status, "time_since_last_block_ms").unwrap();
-        assert_eq!(since_block, json_value(&100u64));
-
-        let since_non_empty =
-            status_value_by_path(&status, "time_since_last_non_empty_block_ms").unwrap();
-        assert_eq!(since_non_empty, json_value(&200u64));
-
+        for (path, expected) in [
+            ("peers", 0_u64),
+            ("observed_at_ms", 1_000),
+            ("queue_queued", 3),
+            ("queue_inflight", 2),
+            ("last_block_committed_at_ms", 900),
+            ("last_non_empty_block_committed_at_ms", 800),
+            ("time_since_last_block_ms", 100),
+            ("time_since_last_non_empty_block_ms", 200),
+            ("txs_rejected_recent_5m", 7),
+            ("uptime/secs", 0),
+        ] {
+            assert_eq!(
+                status_value_by_path(&status, path),
+                Some(json_value(&expected))
+            );
+        }
         let last_rejection = status_value_by_path(&status, "last_rejection_at_ms").unwrap();
         assert_eq!(last_rejection, json_value(&Some(1_234u64)));
-
-        let rejected_recent = status_value_by_path(&status, "txs_rejected_recent_5m").unwrap();
-        assert_eq!(rejected_recent, json_value(&7u64));
-
-        let secs = status_value_by_path(&status, "uptime/secs").unwrap();
-        assert_eq!(secs, json_value(&0u64));
-
         let crypto = status_value_by_path(&status, "crypto").unwrap();
         assert!(crypto.is_object());
-
         let sm_helpers = status_value_by_path(&status, "crypto/sm_helpers_available").unwrap();
         assert_eq!(sm_helpers, json_value(&cfg!(feature = "sm")));
-
         let sm_preview =
             status_value_by_path(&status, "crypto/sm_openssl_preview_enabled").unwrap();
         assert_eq!(sm_preview, json_value(&false));
-
         let governance = status_value_by_path(&status, "governance").unwrap();
         assert!(governance.is_object());
-
         let nexus = status_value_by_path(&status, "nexus").unwrap();
         assert!(nexus.is_object());
         let policy = status_value_by_path(&status, "nexus/routing_policy").unwrap();
         assert!(policy.is_object());
         let rules = status_value_by_path(&status, "nexus/routing_policy/rules").unwrap();
-        let rules = rules.as_array().expect("routing rules array");
+        let rules = rules.as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(
             rules[0]
@@ -287,7 +266,6 @@ mod tests {
                 .and_then(norito::json::Value::as_str),
             Some("smartcontract::deploy")
         );
-
         let micropayments = status_value_by_path(&status, "sorafs_micropayments").unwrap();
         assert!(micropayments.is_array());
         let sample = status_value_by_path(&status, "sorafs_micropayments/feed").unwrap();
@@ -304,16 +282,13 @@ mod tests {
         let mut status = Status::from(&metrics);
         status.blocks = 0;
         status.blocks_non_empty = 0;
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_274;
         sumeragi.highest_qc_height = 4_275;
         sumeragi.locked_qc_height = 4_273;
-
         super::normalize_status_block_visibility(&mut status, None);
-
         assert_eq!(status.blocks, 4_274);
         assert_eq!(status.blocks_non_empty, 0);
-
         status.blocks = 4_273;
         super::normalize_status_block_visibility(&mut status, None);
         assert_eq!(status.blocks, 4_274);
@@ -324,27 +299,17 @@ mod tests {
         let metrics = Metrics::default();
         metrics.block_height.inc_by(4_193);
         let mut status = Status::from(&metrics);
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_275;
-
         super::normalize_status_block_visibility(&mut status, Some(4_274));
-
-        assert_eq!(
-            status.blocks, 4_274,
-            "a CommitQC pending apply must not lead query-visible state"
-        );
-
+        assert_eq!(status.blocks, 4_274);
         let metrics = Metrics::default();
         metrics.block_height.inc_by(4_275);
         let mut status = Status::from(&metrics);
-        let sumeragi = status.sumeragi.as_mut().expect("sumeragi status");
+        let sumeragi = status.sumeragi.as_mut().unwrap();
         sumeragi.commit_qc_height = 4_276;
-
         super::normalize_status_block_visibility(&mut status, Some(4_274));
-        assert_eq!(
-            status.blocks, 4_274,
-            "a Kura-backed telemetry scan pending WSV apply must not lead state"
-        );
+        assert_eq!(status.blocks, 4_274);
     }
 
     #[tokio::test]
@@ -600,26 +565,11 @@ mod tests {
             .metrics()
             .await
             .set_lane_block_height("lane-0", "global", 3);
-
-        let enabled = super::handle_metrics(&telemetry, true)
-            .await
-            .expect("metrics should render when Nexus is enabled");
-        assert!(
-            enabled.contains("nexus_lane_block_height"),
-            "lane metrics should be present when Nexus is enabled"
-        );
-
-        let filtered = super::handle_metrics(&telemetry, false)
-            .await
-            .expect("metrics should render when Nexus is disabled");
-        assert!(
-            !filtered.contains("nexus_lane_block_height"),
-            "lane metrics must be stripped when Nexus is disabled: {filtered}"
-        );
-        assert!(
-            filtered.contains("block_height"),
-            "non-lane metrics must remain after filtering: {filtered}"
-        );
+        let enabled = super::handle_metrics(&telemetry, true).await.unwrap();
+        assert!(enabled.contains("nexus_lane_block_height"));
+        let filtered = super::handle_metrics(&telemetry, false).await.unwrap();
+        assert!(!filtered.contains("nexus_lane_block_height"));
+        assert!(filtered.contains("block_height"));
     }
 
     #[tokio::test]
@@ -932,22 +882,15 @@ mod tests {
             None,
         )
         .await
-        .expect("status handler");
-
+        .unwrap();
         assert_eq!(
             response.headers().get(axum::http::header::CONTENT_TYPE),
             Some(&axum::http::HeaderValue::from_static(
                 crate::utils::NORITO_MIME_TYPE
             ))
         );
-
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let decoded: Status = norito::decode_from_bytes(&body).expect("decode Norito status");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let decoded: Status = norito::decode_from_bytes(&body).unwrap();
         assert_eq!(decoded.blocks, expected.blocks);
         assert_eq!(decoded.blocks_non_empty, expected.blocks_non_empty);
     }
@@ -1060,7 +1003,7 @@ mod tests {
 
     #[test]
     fn sumeragi_telemetry_endpoint_returns_snapshot() {
-        Runtime::new().expect("runtime").block_on(async {
+        Runtime::new().unwrap().block_on(async {
             let peer = iroha_data_model::peer::PeerId::new(
                 checked_routing_fixture_keypair(
                     0xF3,
@@ -1074,7 +1017,6 @@ mod tests {
             status::record_availability_vote(4, &peer);
             status::record_qc_latency("availability", 123);
             status::set_rbc_backlog_snapshot(7, 5, 2);
-
             let world = iroha_core::state::World::new();
             {
                 let mut block = world.block();
@@ -1100,39 +1042,30 @@ mod tests {
                 );
                 block.commit();
             }
-
             let state = Arc::new(iroha_core::state::State::new_for_testing(
                 world,
                 iroha_core::kura::Kura::blank_kura_for_testing(),
                 iroha_core::query::store::LiveQueryStore::start_test(),
             ));
-
             let resp = super::handle_v1_sumeragi_telemetry(state.clone())
                 .await
-                .expect("telemetry handler")
+                .unwrap()
                 .into_response();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .expect("collect body")
-                .to_bytes();
-            let json: norito::json::Value =
-                norito::json::from_slice(body.as_ref()).expect("decode telemetry response");
-
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: norito::json::Value = norito::json::from_slice(body.as_ref()).unwrap();
             let availability = json
                 .get("availability")
                 .and_then(|v| v.as_object())
-                .expect("availability section present");
+                .unwrap();
             let total = availability
                 .get("total_votes_ingested")
                 .and_then(norito::json::Value::as_u64)
-                .expect("total votes ingested present");
+                .unwrap();
             assert!(total > availability_before.total);
             let collectors = availability
                 .get("collectors")
                 .and_then(|v| v.as_array())
-                .expect("collectors array present");
+                .unwrap();
             assert!(collectors.iter().any(|entry| {
                 entry
                     .get("votes_ingested")
@@ -1140,23 +1073,17 @@ mod tests {
                     .unwrap_or_default()
                     >= 1
             }));
-
-            let vrf = json
-                .get("vrf")
-                .and_then(|v| v.as_object())
-                .expect("vrf section present");
+            let vrf = json.get("vrf").and_then(|v| v.as_object()).unwrap();
             assert_eq!(
                 vrf.get("found").and_then(norito::json::Value::as_bool),
-                Some(true),
-                "vrf summary should mark record as found"
+                Some(true)
             );
             assert!(vrf.contains_key("participants_total"));
             assert!(vrf.contains_key("reveals_total"));
-
             let qc = json
                 .get("qc_latency_ms")
                 .and_then(|v| v.as_array())
-                .expect("qc_latency array present");
+                .unwrap();
             assert!(qc.iter().any(|entry| {
                 entry
                     .get("kind")
@@ -1164,11 +1091,7 @@ mod tests {
                     .map(|s| s == "availability")
                     .unwrap_or(false)
             }));
-
-            let backlog = json
-                .get("rbc_backlog")
-                .and_then(|v| v.as_object())
-                .expect("rbc_backlog present");
+            let backlog = json.get("rbc_backlog").and_then(|v| v.as_object()).unwrap();
             assert_eq!(
                 backlog
                     .get("pending_sessions")
@@ -1366,9 +1289,8 @@ pub mod profiling {
                 frequency: nonzero!(99_u16),
                 seconds: nonzero!(1_u64),
             };
-
-            let payload = handle_profile(params, lock).await.expect("profile payload");
-            assert!(!payload.is_empty(), "pprof payload should not be empty");
+            let payload = handle_profile(params, lock).await.unwrap();
+            assert!(!payload.is_empty());
         }
     }
 }
@@ -1500,74 +1422,29 @@ mod event_stream_tests {
                 status: TransactionStatus::Queued,
             }),
         ]);
-
-        let rx_holder = Arc::new(Mutex::new(Some(events.subscribe())));
-        events
-            .send(queued_event)
-            .expect("receiver should be subscribed");
-
-        let app = Router::new().route(
-            "/ws",
-            get({
-                let rx_holder = Arc::clone(&rx_holder);
-                move |ws: WebSocketUpgrade| {
-                    let rx_holder = Arc::clone(&rx_holder);
-                    async move {
-                        ws.on_upgrade(move |ws| async move {
-                            let mut guard = rx_holder.lock().await;
-                            let rx = guard.take().expect("event receiver already used");
-                            let _ = handle_events_stream_with_receiver(
-                                rx,
-                                ws,
-                                std::time::Duration::from_millis(
-                                    iroha_config::parameters::defaults::torii::WS_MESSAGE_TIMEOUT_MS,
-                                ),
-                            )
-                            .await;
-                        })
-                    }
-                }
-            }),
-        );
-
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
-            Err(err) => panic!("tcp bind failed: {err}"),
+        let receiver = events.subscribe();
+        events.send(queued_event).unwrap();
+        let Some(addr) = spawn_event_stream_server(receiver).await else {
+            return;
         };
-        let addr = listener.local_addr().expect("listener addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum server");
-        });
-
-        let (mut ws_stream, _resp) =
-            match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
-                Ok(pair) => pair,
-                Err(tokio_tungstenite::tungstenite::Error::Io(io_err))
-                    if io_err.kind() == ErrorKind::PermissionDenied =>
-                {
-                    return;
-                }
-                Err(err) => panic!("ws connect failed: {err}"),
-            };
-
+        let Some(mut ws_stream) = connect_event_stream(addr).await else {
+            return;
+        };
         let sub = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().for_hash(hash).into(),
         )]);
-        let sub_bytes = to_bytes(&sub).expect("encode subscription");
+        let sub_bytes = to_bytes(&sub).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 sub_bytes.into(),
             ))
             .await
-            .expect("send subscription");
-
+            .unwrap();
         let mut got_event = None;
         while let Some(msg) = ws_stream.next().await {
-            let msg = msg.expect("ws message");
+            let msg = msg.unwrap();
             if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
-                let event_msg: EventMessage =
-                    decode_from_bytes(bytes.as_ref()).expect("decode event message");
+                let event_msg: EventMessage = decode_from_bytes(bytes.as_ref()).unwrap();
                 let event_box: EventBox = event_msg.into();
                 if let EventBox::Pipeline(PipelineEventBox::Transaction(event)) = event_box {
                     got_event = Some(event);
@@ -1575,8 +1452,7 @@ mod event_stream_tests {
                 }
             }
         }
-
-        let event = got_event.expect("transaction event");
+        let event = got_event.unwrap();
         assert_eq!(event.hash(), &hash);
         assert_eq!(event.status(), &TransactionStatus::Queued);
     }
@@ -1604,88 +1480,28 @@ mod event_stream_tests {
             dataspace_id: DataSpaceId::new(0),
             status: TransactionStatus::Queued,
         }));
-
-        let rx_holder = Arc::new(Mutex::new(Some(events.subscribe())));
-        events
-            .send(lagged_event)
-            .expect("receiver should be subscribed");
-        events
-            .send(wanted_event)
-            .expect("receiver should be subscribed");
-
-        let app = Router::new().route(
-            "/ws",
-            get({
-                let rx_holder = Arc::clone(&rx_holder);
-                move |ws: WebSocketUpgrade| {
-                    let rx_holder = Arc::clone(&rx_holder);
-                    async move {
-                        ws.on_upgrade(move |ws| async move {
-                            let mut guard = rx_holder.lock().await;
-                            let rx = guard.take().expect("event receiver already used");
-                            let _ = handle_events_stream_with_receiver(
-                                rx,
-                                ws,
-                                std::time::Duration::from_millis(
-                                    iroha_config::parameters::defaults::torii::WS_MESSAGE_TIMEOUT_MS,
-                                ),
-                            )
-                            .await;
-                        })
-                    }
-                }
-            }),
-        );
-
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
-            Err(err) => panic!("tcp bind failed: {err}"),
+        let receiver = events.subscribe();
+        events.send(lagged_event).unwrap();
+        events.send(wanted_event).unwrap();
+        let Some(addr) = spawn_event_stream_server(receiver).await else {
+            return;
         };
-        let addr = listener.local_addr().expect("listener addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum server");
-        });
-
-        let (mut ws_stream, _resp) =
-            match tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await {
-                Ok(pair) => pair,
-                Err(tokio_tungstenite::tungstenite::Error::Io(io_err))
-                    if io_err.kind() == ErrorKind::PermissionDenied =>
-                {
-                    return;
-                }
-                Err(err) => panic!("ws connect failed: {err}"),
-            };
-
+        let Some(mut ws_stream) = connect_event_stream(addr).await else {
+            return;
+        };
         let sub = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default()
                 .for_hash(wanted_hash.clone())
                 .into(),
         )]);
-        let sub_bytes = to_bytes(&sub).expect("encode subscription");
+        let sub_bytes = to_bytes(&sub).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 sub_bytes.into(),
             ))
             .await
-            .expect("send subscription");
-
-        let close = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match ws_stream.next().await {
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
-                        break frame;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => panic!("ws message error: {err}"),
-                    None => panic!("ws stream closed without a close frame"),
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for close frame");
-
+            .unwrap();
+        let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_TRY_AGAIN_LATER);
         assert_eq!(close.reason, "event_stream_lagged:1");
     }
@@ -1699,13 +1515,12 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 "not-norito".into(),
             ))
             .await
-            .expect("send text subscription");
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_INVALID_PAYLOAD);
         assert_eq!(close.reason, "invalid_subscription_payload");
@@ -1720,16 +1535,13 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(Vec::new());
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
-                to_bytes(&subscription)
-                    .expect("encode empty subscription")
-                    .into(),
+                to_bytes(&subscription).unwrap().into(),
             ))
             .await
-            .expect("send empty subscription");
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_POLICY_VIOLATION);
         assert_eq!(close.reason, "invalid_event_subscription");
@@ -1744,24 +1556,22 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().into(),
         )]);
-        let bytes = to_bytes(&subscription).expect("encode subscription");
+        let bytes = to_bytes(&subscription).unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 bytes.clone().into(),
             ))
             .await
-            .expect("send subscription");
+            .unwrap();
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 bytes.into(),
             ))
             .await
-            .expect("send unexpected second request");
-
+            .unwrap();
         let close = next_close_frame(&mut ws_stream).await;
         assert_eq!(u16::from(close.code), crate::stream::CLOSE_INVALID_PAYLOAD);
         assert_eq!(close.reason, "invalid_subscription_payload");
@@ -1776,17 +1586,15 @@ mod event_stream_tests {
         let Some(mut ws_stream) = connect_event_stream(addr).await else {
             return;
         };
-
         let subscription = EventSubscriptionRequest::new(vec![EventFilterBox::Pipeline(
             TransactionEventFilter::default().into(),
         )]);
         ws_stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
-                to_bytes(&subscription).expect("encode subscription").into(),
+                to_bytes(&subscription).unwrap().into(),
             ))
             .await
-            .expect("send subscription");
-
+            .unwrap();
         let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 match ws_stream.next().await {
@@ -1800,7 +1608,7 @@ mod event_stream_tests {
             }
         })
         .await
-        .expect("timed out waiting for heartbeat");
+        .unwrap();
         assert!(heartbeat.is_empty());
     }
 }

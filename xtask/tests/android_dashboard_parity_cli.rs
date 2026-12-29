@@ -4,8 +4,7 @@ use assert_cmd::prelude::*;
 use tempfile::tempdir;
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+    super::workspace_parent()
         .expect("xtask has a parent")
         .to_path_buf()
 }

@@ -7,16 +7,8 @@ fn encode_with(mut meta: ProgramMetadata, f: impl FnOnce(&mut ProgramMetadata)) 
     meta.encode()
 }
 
-fn minimal_contract_artifact() -> Vec<u8> {
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    };
-    let interface = ivm::EmbeddedContractInterfaceV1 {
+fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
+    ivm::EmbeddedContractInterfaceV1 {
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "metadata-tests".to_owned(),
         abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
@@ -40,47 +32,17 @@ fn minimal_contract_artifact() -> Vec<u8> {
         }],
         error_codes: Vec::new(),
         states: Vec::new(),
-    };
-    let mut bytes = meta.encode();
-    bytes.extend_from_slice(&interface.encode_section());
+    }
+}
+
+fn minimal_contract_artifact() -> Vec<u8> {
+    let mut bytes = ProgramMetadata::default().encode();
+    bytes.extend_from_slice(&minimal_contract_interface().encode_section());
     bytes.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     bytes
 }
 
 fn minimal_contract_artifact_with_debug() -> Vec<u8> {
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    };
-    let interface = ivm::EmbeddedContractInterfaceV1 {
-        seiyaku_name: "TestContract".to_owned(),
-        compiler_fingerprint: "metadata-tests".to_owned(),
-        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        features_bitmap: 0,
-        access_set_hints: None,
-        kotoba: Vec::new(),
-        entrypoints: vec![ivm::EmbeddedEntrypointDescriptor {
-            name: "main".to_owned(),
-            kind: iroha_data_model::smart_contract::manifest::EntryPointKind::View,
-            params: Vec::new(),
-            argument_schema: None,
-            return_type: None,
-            return_schema: None,
-            permission: None,
-            read_keys: Vec::new(),
-            write_keys: Vec::new(),
-            access_hints_complete: Some(true),
-            access_hints_skipped: Vec::new(),
-            triggers: Vec::new(),
-            entry_pc: 0,
-        }],
-        error_codes: Vec::new(),
-        states: Vec::new(),
-    };
     let debug = ivm::EmbeddedContractDebugInfoV1 {
         source_map: vec![ivm::EmbeddedSourceMapEntryV1 {
             function_name: "main".to_owned(),
@@ -114,8 +76,8 @@ fn minimal_contract_artifact_with_debug() -> Vec<u8> {
             }),
         }],
     };
-    let mut bytes = meta.encode();
-    bytes.extend_from_slice(&interface.encode_section());
+    let mut bytes = ProgramMetadata::default().encode();
+    bytes.extend_from_slice(&minimal_contract_interface().encode_section());
     bytes.extend_from_slice(&debug.encode_section());
     bytes.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     bytes

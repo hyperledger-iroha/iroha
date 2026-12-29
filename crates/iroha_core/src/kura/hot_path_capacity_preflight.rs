@@ -76,23 +76,19 @@ impl Kura {
         let bytes = norito::encode_canonical(&stage).map_err(Error::NoritoFrame)?;
         let encoded_len = u64::try_from(bytes.len())?;
         if encoded_len > MAX_CANONICAL_ASSOCIATION_STAGE_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "canonical association stage exceeds its hard size limit",
-                ),
-                self.canonical_association_stage_path(),
+            return Err(io_error_kind_at(
+                &(self.canonical_association_stage_path()),
+                ErrorKind::InvalidData,
+                "canonical association stage exceeds its hard size limit",
             ));
         }
         let additional_bytes = match self.read_canonical_association_stage()? {
             Some(existing) if existing == stage => 0,
             Some(_) => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "a conflicting canonical association stage already exists",
-                    ),
-                    self.canonical_association_stage_path(),
+                return Err(io_error_kind_at(
+                    &(self.canonical_association_stage_path()),
+                    ErrorKind::AlreadyExists,
+                    "a conflicting canonical association stage already exists",
                 ));
             }
             None => encoded_len,

@@ -916,7 +916,7 @@ AUTONOMOUS_TERMINAL_ALL_BINDINGS = (
     ),
     (
         "crates/iroha_core/src/kura/tests/07f_canonical_carrier_terminal_recovery_tests.rs",
-        "fn",
+        "logical_case",
         "canonical_carrier_terminal_recovery_materializes_and_partitions_the_full_lane_set",
         (
             "zero-file crash boundary starts without a terminal outcome seed",
@@ -934,7 +934,7 @@ AUTONOMOUS_TERMINAL_ALL_BINDINGS = (
     ),
     (
         "crates/iroha_core/src/kura/tests/07f_canonical_carrier_terminal_recovery_tests.rs",
-        "fn",
+        "logical_case",
         "lifecycle_release_terminal_outcomes_are_exact_idempotent_and_ordered",
         (
             "persist exact Pending release outcome",

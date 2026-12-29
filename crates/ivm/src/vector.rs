@@ -591,6 +591,95 @@ struct MetalState {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
+fn metal_sha256_leaf_self_test_blocks() -> [[u8; 64]; 2] {
+    let mut abc = [0u8; 64];
+    abc[..4].copy_from_slice(&[b'a', b'b', b'c', 0x80]);
+    abc[63] = 24;
+
+    let mut norito = [0u8; 64];
+    norito[..7].copy_from_slice(&[b'n', b'o', b'r', b'i', b't', b'o', 0x80]);
+    norito[63] = 48;
+    [abc, norito]
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn scalar_sha256_block_digest(block: &[u8; 64]) -> [u8; 32] {
+    let mut state = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    sha256_compress_scalar_ref(&mut state, block);
+    let mut digest = [0u8; 32];
+    for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn scalar_sha256_pair_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(left);
+    block[32..].copy_from_slice(right);
+    let mut state = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    sha256_compress_scalar_ref(&mut state, &block);
+    let mut padding = [0u8; 64];
+    padding[0] = 0x80;
+    padding[62..].copy_from_slice(&[0x02, 0x00]);
+    sha256_compress_scalar_ref(&mut state, &padding);
+    let mut digest = [0u8; 32];
+    for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const METAL_AES_TEST_STATES: [[u8; 16]; 2] = [
+    [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ],
+    [
+        0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        0x00,
+    ],
+];
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const METAL_AES_TEST_ROUND_KEY: [u8; 16] = [
+    0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f, 0x67, 0x98,
+];
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const METAL_AES_TEST_ROUND_KEYS: [[u8; 16]; 3] = [
+    METAL_AES_TEST_ROUND_KEY,
+    [
+        0xa5, 0x40, 0x76, 0x28, 0x10, 0x4f, 0xdc, 0xe6, 0x43, 0xdd, 0x27, 0x0f, 0x6c, 0xa7, 0x63,
+        0x6f,
+    ],
+    [
+        0x2c, 0x5e, 0x2f, 0x88, 0x6a, 0x84, 0xd2, 0x57, 0x8b, 0x3f, 0x8c, 0x9c, 0x4f, 0x11, 0x64,
+        0x15,
+    ],
+];
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
 impl MetalState {
     fn new() -> Option<Self> {
         use objc2_foundation::{NSString, ns_string};
@@ -639,6 +728,67 @@ impl MetalState {
                 .newComputePipelineStateWithFunction_error(&func)
                 .ok()?;
             Some(pipe)
+        }
+
+        fn run_binary_self_test<T: MetalAddWord + PartialEq>(
+            device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+            queue: &ProtocolObject<dyn objc2_metal::MTLCommandQueue>,
+            pipeline: &ProtocolObject<dyn objc2_metal::MTLComputePipelineState>,
+            lhs: &[T],
+            rhs: &[T],
+            expected: &[T],
+            label: &str,
+        ) -> Option<bool> {
+            use core::ptr::NonNull;
+
+            use objc2_metal::*;
+
+            if lhs.len() != rhs.len() || lhs.len() != expected.len() {
+                return Some(false);
+            }
+            let byte_len = core::mem::size_of_val(lhs);
+            let lhs_buffer = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::new_unchecked(lhs.as_ptr() as *mut core::ffi::c_void),
+                    byte_len,
+                    MTLResourceOptions::CPUCacheModeDefaultCache,
+                )
+            }?;
+            let rhs_buffer = unsafe {
+                device.newBufferWithBytes_length_options(
+                    NonNull::new_unchecked(rhs.as_ptr() as *mut core::ffi::c_void),
+                    byte_len,
+                    MTLResourceOptions::CPUCacheModeDefaultCache,
+                )
+            }?;
+            let output_buffer = device
+                .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)?;
+            let command_buffer = queue.commandBuffer()?;
+            let encoder = command_buffer.computeCommandEncoder()?;
+            encoder.setComputePipelineState(pipeline);
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(&lhs_buffer), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(&rhs_buffer), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(&output_buffer), 0, 2);
+            }
+            let one_thread = MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+            encoder.dispatchThreads_threadsPerThreadgroup(one_thread, one_thread);
+            encoder.endEncoding();
+            command_buffer.commit();
+            if !finalize_command_buffer(&command_buffer, label) {
+                return None;
+            }
+            let output = unsafe {
+                std::slice::from_raw_parts(
+                    output_buffer.contents().as_ptr().cast::<T>(),
+                    expected.len(),
+                )
+            };
+            Some(output == expected)
         }
 
         let vand = compile_bit(&device, "&", "vand")?;
@@ -753,57 +903,15 @@ impl MetalState {
             let a = [1u32, 2, 3, 4];
             let b = [4u32, 3, 2, 1];
             let expect = [5u32, 5, 5, 5];
-            let add_ok = {
-                use core::ptr::NonNull;
-
-                use objc2_metal::*;
-
-                let buf_a = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(a.as_ptr() as *mut core::ffi::c_void),
-                        a.len() * core::mem::size_of::<u32>(),
-                        MTLResourceOptions::CPUCacheModeDefaultCache,
-                    )?
-                };
-                let buf_b = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(b.as_ptr() as *mut core::ffi::c_void),
-                        b.len() * core::mem::size_of::<u32>(),
-                        MTLResourceOptions::CPUCacheModeDefaultCache,
-                    )?
-                };
-                let buf_out = device.newBufferWithLength_options(
-                    a.len() * core::mem::size_of::<u32>(),
-                    MTLResourceOptions::StorageModeShared,
-                )?;
-                let cmd_buf = queue.commandBuffer()?;
-                let encoder = cmd_buf.computeCommandEncoder()?;
-                encoder.setComputePipelineState(&vadd32);
-                unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&buf_a), 0, 0);
-                    encoder.setBuffer_offset_atIndex(Some(&buf_b), 0, 1);
-                    encoder.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-                }
-                let grid = MTLSize {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                };
-                let threads = MTLSize {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                };
-                encoder.dispatchThreads_threadsPerThreadgroup(grid, threads);
-                encoder.endEncoding();
-                cmd_buf.commit();
-                if !finalize_command_buffer(&cmd_buf, "metal self-test vadd32") {
-                    return None;
-                }
-                let ptr = buf_out.contents().as_ptr() as *const u32;
-                let out_slice = unsafe { std::slice::from_raw_parts(ptr, 4) };
-                out_slice == expect
-            };
+            let add_ok = run_binary_self_test(
+                &device,
+                &queue,
+                &vadd32,
+                &a,
+                &b,
+                &expect,
+                "metal self-test vadd32",
+            )?;
             if debug_selftest {
                 eprintln!(
                     "ivm: metal self-test vadd32 {}",
@@ -812,61 +920,21 @@ impl MetalState {
             }
 
             let add64_ok = {
-                use core::ptr::NonNull;
-
-                use objc2_metal::*;
-
                 let a = [0x0000_0000_ffff_ffff, (0x8000_0000u64 << 32) | 0x0000_0001];
                 let b = [
                     (0x0000_0001u64 << 32) | 0x0000_0001,
                     (0x7fff_ffffu64 << 32) | 0xffff_ffff,
                 ];
                 let expect = [a[0].wrapping_add(b[0]), a[1].wrapping_add(b[1])];
-                let buf_a = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(a.as_ptr() as *mut core::ffi::c_void),
-                        a.len() * core::mem::size_of::<u64>(),
-                        MTLResourceOptions::CPUCacheModeDefaultCache,
-                    )?
-                };
-                let buf_b = unsafe {
-                    device.newBufferWithBytes_length_options(
-                        NonNull::new_unchecked(b.as_ptr() as *mut core::ffi::c_void),
-                        b.len() * core::mem::size_of::<u64>(),
-                        MTLResourceOptions::CPUCacheModeDefaultCache,
-                    )?
-                };
-                let buf_out = device.newBufferWithLength_options(
-                    a.len() * core::mem::size_of::<u64>(),
-                    MTLResourceOptions::StorageModeShared,
-                )?;
-                let cmd_buf = queue.commandBuffer()?;
-                let encoder = cmd_buf.computeCommandEncoder()?;
-                encoder.setComputePipelineState(&vadd64);
-                unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&buf_a), 0, 0);
-                    encoder.setBuffer_offset_atIndex(Some(&buf_b), 0, 1);
-                    encoder.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-                }
-                let grid = MTLSize {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                };
-                let threads = MTLSize {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                };
-                encoder.dispatchThreads_threadsPerThreadgroup(grid, threads);
-                encoder.endEncoding();
-                cmd_buf.commit();
-                if !finalize_command_buffer(&cmd_buf, "metal self-test vadd64") {
-                    return None;
-                }
-                let ptr = buf_out.contents().as_ptr() as *const u64;
-                let out_slice = unsafe { std::slice::from_raw_parts(ptr, 2) };
-                out_slice == expect
+                run_binary_self_test(
+                    &device,
+                    &queue,
+                    &vadd64,
+                    &a,
+                    &b,
+                    &expect,
+                    "metal self-test vadd64",
+                )?
             };
             if debug_selftest {
                 eprintln!(
@@ -876,90 +944,53 @@ impl MetalState {
             }
 
             let bit_ops_ok = {
-                use core::ptr::NonNull;
-
-                use objc2_metal::*;
-
                 let lhs = [0xffff_0000u32, 0x1234_5678, 0x0f0f_0f0f, 0xaaaa_5555];
                 let rhs = [0x00ff_ff00u32, 0xf0f0_f0f0, 0x3333_cccc, 0x5555_aaaa];
-                let run_bit = |pipeline, expect: [u32; 4], label: &str| -> Option<bool> {
-                    let buf_lhs = unsafe {
-                        device.newBufferWithBytes_length_options(
-                            NonNull::new_unchecked(lhs.as_ptr() as *mut core::ffi::c_void),
-                            lhs.len() * core::mem::size_of::<u32>(),
-                            MTLResourceOptions::CPUCacheModeDefaultCache,
-                        )?
-                    };
-                    let buf_rhs = unsafe {
-                        device.newBufferWithBytes_length_options(
-                            NonNull::new_unchecked(rhs.as_ptr() as *mut core::ffi::c_void),
-                            rhs.len() * core::mem::size_of::<u32>(),
-                            MTLResourceOptions::CPUCacheModeDefaultCache,
-                        )?
-                    };
-                    let buf_out = device.newBufferWithLength_options(
-                        lhs.len() * core::mem::size_of::<u32>(),
-                        MTLResourceOptions::StorageModeShared,
-                    )?;
-                    let cmd_buf = queue.commandBuffer()?;
-                    let encoder = cmd_buf.computeCommandEncoder()?;
-                    encoder.setComputePipelineState(pipeline);
-                    unsafe {
-                        encoder.setBuffer_offset_atIndex(Some(&buf_lhs), 0, 0);
-                        encoder.setBuffer_offset_atIndex(Some(&buf_rhs), 0, 1);
-                        encoder.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-                    }
-                    let grid = MTLSize {
-                        width: 1,
-                        height: 1,
-                        depth: 1,
-                    };
-                    let threads = MTLSize {
-                        width: 1,
-                        height: 1,
-                        depth: 1,
-                    };
-                    encoder.dispatchThreads_threadsPerThreadgroup(grid, threads);
-                    encoder.endEncoding();
-                    cmd_buf.commit();
-                    if !finalize_command_buffer(&cmd_buf, label) {
-                        return None;
-                    }
-                    let ptr = buf_out.contents().as_ptr() as *const u32;
-                    let out_slice = unsafe { std::slice::from_raw_parts(ptr, 4) };
-                    Some(out_slice == expect)
-                };
-
-                let and_ok = run_bit(
+                let and_ok = run_binary_self_test(
+                    &device,
+                    &queue,
                     &vand,
+                    &lhs,
+                    &rhs,
                     [
                         lhs[0] & rhs[0],
                         lhs[1] & rhs[1],
                         lhs[2] & rhs[2],
                         lhs[3] & rhs[3],
-                    ],
+                    ]
+                    .as_slice(),
                     "metal self-test vand",
                 )
                 .unwrap_or(false);
-                let xor_ok = run_bit(
+                let xor_ok = run_binary_self_test(
+                    &device,
+                    &queue,
                     &vxor,
+                    &lhs,
+                    &rhs,
                     [
                         lhs[0] ^ rhs[0],
                         lhs[1] ^ rhs[1],
                         lhs[2] ^ rhs[2],
                         lhs[3] ^ rhs[3],
-                    ],
+                    ]
+                    .as_slice(),
                     "metal self-test vxor",
                 )
                 .unwrap_or(false);
-                let or_ok = run_bit(
+                let or_ok = run_binary_self_test(
+                    &device,
+                    &queue,
                     &vor,
+                    &lhs,
+                    &rhs,
                     [
                         lhs[0] | rhs[0],
                         lhs[1] | rhs[1],
                         lhs[2] | rhs[2],
                         lhs[3] | rhs[3],
-                    ],
+                    ]
+                    .as_slice(),
                     "metal self-test vor",
                 )
                 .unwrap_or(false);
@@ -1051,45 +1082,9 @@ impl MetalState {
 
                 use objc2_metal::*;
 
-                let mut block_a = [0u8; 64];
-                block_a[0] = b'a';
-                block_a[1] = b'b';
-                block_a[2] = b'c';
-                block_a[3] = 0x80;
-                block_a[63] = 24;
-
-                let mut block_b = [0u8; 64];
-                block_b[0] = b'n';
-                block_b[1] = b'o';
-                block_b[2] = b'r';
-                block_b[3] = b'i';
-                block_b[4] = b't';
-                block_b[5] = b'o';
-                block_b[6] = 0x80;
-                block_b[63] = 48;
-
-                let blocks = [block_a, block_b];
-                let expected: Vec<[u8; 32]> = blocks
-                    .iter()
-                    .map(|block| {
-                        let mut state = [
-                            0x6a09e667u32,
-                            0xbb67ae85,
-                            0x3c6ef372,
-                            0xa54ff53a,
-                            0x510e527f,
-                            0x9b05688c,
-                            0x1f83d9ab,
-                            0x5be0cd19,
-                        ];
-                        sha256_compress_scalar_ref(&mut state, block);
-                        let mut digest = [0u8; 32];
-                        for (index, word) in state.iter().enumerate() {
-                            digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                        }
-                        digest
-                    })
-                    .collect();
+                let blocks = metal_sha256_leaf_self_test_blocks();
+                let expected: Vec<[u8; 32]> =
+                    blocks.iter().map(scalar_sha256_block_digest).collect();
 
                 let flat: Vec<u8> = blocks
                     .iter()
@@ -1160,14 +1155,8 @@ impl MetalState {
                 use core::ptr::NonNull;
 
                 use objc2_metal::*;
-                let state = [
-                    0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                    0xdd, 0xee, 0xff,
-                ];
-                let rk = [
-                    0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf,
-                    0x7f, 0x67, 0x98,
-                ];
+                let state = METAL_AES_TEST_STATES[0];
+                let rk = METAL_AES_TEST_ROUND_KEY;
                 let cpu_enc = crate::aes::aesenc_impl(state, rk);
                 let cpu_dec = crate::aes::aesdec_impl(cpu_enc, rk);
                 // Run AESENC
@@ -1263,20 +1252,8 @@ impl MetalState {
 
                 use objc2_metal::*;
 
-                let states = [
-                    [
-                        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
-                        0xcc, 0xdd, 0xee, 0xff,
-                    ],
-                    [
-                        0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
-                        0x33, 0x22, 0x11, 0x00,
-                    ],
-                ];
-                let rk = [
-                    0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf,
-                    0x7f, 0x67, 0x98,
-                ];
+                let states = METAL_AES_TEST_STATES;
+                let rk = METAL_AES_TEST_ROUND_KEY;
                 let flat_states: Vec<u8> = states
                     .iter()
                     .flat_map(|state| state.iter())
@@ -1361,14 +1338,8 @@ impl MetalState {
             // AES fused two-round quick check against CPU streaming
             let aes_fused_ok = {
                 use objc2_metal::*;
-                let state = [
-                    0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                    0xdd, 0xee, 0xff,
-                ];
-                let rk1 = [
-                    0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf,
-                    0x7f, 0x67, 0x98,
-                ];
+                let state = METAL_AES_TEST_STATES[0];
+                let rk1 = METAL_AES_TEST_ROUND_KEY;
                 let mut rk2 = rk1;
                 rk2[0] ^= 0xAA;
                 rk2[1] ^= 0x55;
@@ -1554,33 +1525,6 @@ impl MetalState {
 
                 use objc2_metal::*;
 
-                fn cpu_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-                    let mut state = [
-                        0x6a09e667u32,
-                        0xbb67ae85,
-                        0x3c6ef372,
-                        0xa54ff53a,
-                        0x510e527f,
-                        0x9b05688c,
-                        0x1f83d9ab,
-                        0x5be0cd19,
-                    ];
-                    let mut block = [0u8; 64];
-                    block[..32].copy_from_slice(left);
-                    block[32..].copy_from_slice(right);
-                    sha256_compress_scalar_ref(&mut state, &block);
-                    let mut pad = [0u8; 64];
-                    pad[0] = 0x80;
-                    pad[62] = 0x02;
-                    pad[63] = 0x00;
-                    sha256_compress_scalar_ref(&mut state, &pad);
-                    let mut out = [0u8; 32];
-                    for (i, word) in state.iter().enumerate() {
-                        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                    }
-                    out
-                }
-
                 let mut d0 = [0u8; 32];
                 let mut d1 = [0u8; 32];
                 let mut d2 = [0u8; 32];
@@ -1590,8 +1534,8 @@ impl MetalState {
                     d2[i] = 0x80 + i as u8;
                 }
                 let digests = [d0, d1, d2];
-                let first = cpu_pair(&digests[0], &digests[1]);
-                let expected = cpu_pair(&first, &digests[2]);
+                let first = scalar_sha256_pair_digest(&digests[0], &digests[1]);
+                let expected = scalar_sha256_pair_digest(&first, &digests[2]);
 
                 let mut cur = digests
                     .iter()
@@ -1920,8 +1864,20 @@ pub fn release_metal_state() {
 pub fn release_metal_state() {}
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-#[allow(dead_code)]
-fn metal_vadd64(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+// SAFETY: Implementors must be fixed-width Metal integer words for which every
+// bit pattern is valid and whose Rust and Metal representations are identical.
+unsafe trait MetalAddWord: Copy + Default {}
+
+// SAFETY: `u32` is Metal's `uint`, with every bit pattern valid.
+unsafe impl MetalAddWord for u32 {}
+// SAFETY: `u64` is Metal's `ulong`, with every bit pattern valid.
+unsafe impl MetalAddWord for u64 {}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn metal_vadd_cached<T: MetalAddWord, const N: usize, const WIDE: bool>(
+    a: [T; N],
+    b: [T; N],
+) -> Option<[T; N]> {
     if !metal_runtime_allowed() {
         return None;
     }
@@ -1930,69 +1886,81 @@ fn metal_vadd64(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     use objc2::rc::autoreleasepool;
     use objc2_metal::*;
 
+    if core::mem::size_of::<[T; N]>() != 16 {
+        return None;
+    }
     autoreleasepool(|_| {
         with_metal_state(|ctx| {
-            let mut in_a = [0u64; 2];
-            let mut in_b = [0u64; 2];
-            in_a[0] = (a[0] as u64) | ((a[1] as u64) << 32);
-            in_a[1] = (a[2] as u64) | ((a[3] as u64) << 32);
-            in_b[0] = (b[0] as u64) | ((b[1] as u64) << 32);
-            in_b[1] = (b[2] as u64) | ((b[3] as u64) << 32);
-
             let buf_a = unsafe {
                 ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(in_a.as_ptr() as *mut core::ffi::c_void),
-                    in_a.len() * core::mem::size_of::<u64>(),
+                    NonNull::new_unchecked(a.as_ptr() as *mut core::ffi::c_void),
+                    core::mem::size_of_val(&a),
                     MTLResourceOptions::CPUCacheModeDefaultCache,
-                )?
-            };
+                )
+            }?;
             let buf_b = unsafe {
                 ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(in_b.as_ptr() as *mut core::ffi::c_void),
-                    in_b.len() * core::mem::size_of::<u64>(),
+                    NonNull::new_unchecked(b.as_ptr() as *mut core::ffi::c_void),
+                    core::mem::size_of_val(&b),
                     MTLResourceOptions::CPUCacheModeDefaultCache,
-                )?
-            };
+                )
+            }?;
             let buf_out = ctx.device.newBufferWithLength_options(
-                in_a.len() * core::mem::size_of::<u64>(),
+                core::mem::size_of::<[T; N]>(),
                 MTLResourceOptions::StorageModeShared,
             )?;
             let cmd_buf = ctx.queue.commandBuffer()?;
             let encoder = cmd_buf.computeCommandEncoder()?;
-            encoder.setComputePipelineState(&ctx.vadd64);
+            let pipeline = if WIDE { &ctx.vadd64 } else { &ctx.vadd32 };
+            encoder.setComputePipelineState(pipeline);
             unsafe {
                 encoder.setBuffer_offset_atIndex(Some(&buf_a), 0, 0);
                 encoder.setBuffer_offset_atIndex(Some(&buf_b), 0, 1);
                 encoder.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
             }
-            let grid = MTLSize {
+            let one_thread = MTLSize {
                 width: 1,
                 height: 1,
                 depth: 1,
             };
-            let threads = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            encoder.dispatchThreads_threadsPerThreadgroup(grid, threads);
+            encoder.dispatchThreads_threadsPerThreadgroup(one_thread, one_thread);
             encoder.endEncoding();
             cmd_buf.commit();
-            if !finalize_command_buffer(&cmd_buf, "metal vadd64") {
+            let label = if WIDE { "metal vadd64" } else { "metal vadd32" };
+            if !finalize_command_buffer(&cmd_buf, label) {
                 return None;
             }
-            let ptr = buf_out.contents().as_ptr() as *const u64;
-            let out_slice = unsafe { std::slice::from_raw_parts(ptr, 2) };
-            let r0 = out_slice[0];
-            let r1 = out_slice[1];
-            Some([
-                (r0 & 0xffff_ffff) as u32,
-                (r0 >> 32) as u32,
-                (r1 & 0xffff_ffff) as u32,
-                (r1 >> 32) as u32,
-            ])
+            let mut output = [T::default(); N];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf_out.contents().as_ptr().cast::<T>(),
+                    output.as_mut_ptr(),
+                    N,
+                );
+            }
+            Some(output)
         })?
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[allow(dead_code)]
+fn metal_vadd64(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let in_a = [
+        (a[0] as u64) | ((a[1] as u64) << 32),
+        (a[2] as u64) | ((a[3] as u64) << 32),
+    ];
+    let in_b = [
+        (b[0] as u64) | ((b[1] as u64) << 32),
+        (b[2] as u64) | ((b[3] as u64) << 32),
+    ];
+    let [r0, r1] = metal_vadd_cached::<u64, 2, true>(in_a, in_b)?;
+    Some([
+        (r0 & 0xffff_ffff) as u32,
+        (r0 >> 32) as u32,
+        (r1 & 0xffff_ffff) as u32,
+        (r1 >> 32) as u32,
+    ])
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -2004,63 +1972,7 @@ fn metal_vadd64(_a: [u32; 4], _b: [u32; 4]) -> Option<[u32; 4]> {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[allow(dead_code)]
 fn metal_vadd32(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
-    if !metal_runtime_allowed() {
-        return None;
-    }
-    use core::ptr::NonNull;
-
-    use objc2::rc::autoreleasepool;
-    use objc2_metal::*;
-
-    autoreleasepool(|_| {
-        with_metal_state(|ctx| {
-            let buf_a = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(a.as_ptr() as *mut core::ffi::c_void),
-                    a.len() * core::mem::size_of::<u32>(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )?
-            };
-            let buf_b = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(b.as_ptr() as *mut core::ffi::c_void),
-                    b.len() * core::mem::size_of::<u32>(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )?
-            };
-            let buf_out = ctx.device.newBufferWithLength_options(
-                a.len() * core::mem::size_of::<u32>(),
-                MTLResourceOptions::StorageModeShared,
-            )?;
-            let cmd_buf = ctx.queue.commandBuffer()?;
-            let encoder = cmd_buf.computeCommandEncoder()?;
-            encoder.setComputePipelineState(&ctx.vadd32);
-            unsafe {
-                encoder.setBuffer_offset_atIndex(Some(&buf_a), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(&buf_b), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-            }
-            let grid = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            let threads = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            encoder.dispatchThreads_threadsPerThreadgroup(grid, threads);
-            encoder.endEncoding();
-            cmd_buf.commit();
-            if !finalize_command_buffer(&cmd_buf, "metal vadd32") {
-                return None;
-            }
-            let ptr = buf_out.contents().as_ptr() as *const u32;
-            let out_slice = unsafe { std::slice::from_raw_parts(ptr, 4) };
-            Some([out_slice[0], out_slice[1], out_slice[2], out_slice[3]])
-        })?
-    })
+    metal_vadd_cached::<u32, 4, false>(a, b)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -2977,7 +2889,7 @@ fn metal_ed25519_point_decompress_for_tests(
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub fn metal_aesenc_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
+fn metal_aes_round<const DECRYPT: bool>(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
     if !metal_runtime_allowed() {
         return None;
     }
@@ -3006,7 +2918,8 @@ pub fn metal_aesenc_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
                 .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)?;
             let cmd_buf = ctx.queue.commandBuffer()?;
             let enc = cmd_buf.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesenc);
+            let pipeline = if DECRYPT { &ctx.aesdec } else { &ctx.aesenc };
+            enc.setComputePipelineState(pipeline);
             unsafe {
                 enc.setBuffer_offset_atIndex(Some(&buf_s), 0, 0);
                 enc.setBuffer_offset_atIndex(Some(&buf_k), 0, 1);
@@ -3025,7 +2938,12 @@ pub fn metal_aesenc_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
             enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
             enc.endEncoding();
             cmd_buf.commit();
-            if !finalize_command_buffer(&cmd_buf, "metal aesenc round") {
+            let label = if DECRYPT {
+                "metal aesdec round"
+            } else {
+                "metal aesenc round"
+            };
+            if !finalize_command_buffer(&cmd_buf, label) {
                 return None;
             }
             let mut out = [0u8; 16];
@@ -3036,6 +2954,11 @@ pub fn metal_aesenc_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
             Some(out)
         })
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub fn metal_aesenc_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
+    metal_aes_round::<false>(state, rk)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3047,64 +2970,7 @@ pub fn metal_aesenc_round(_state: [u8; 16], _rk: [u8; 16]) -> Option<[u8; 16]> {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[allow(dead_code)]
 pub fn metal_aesdec_round(state: [u8; 16], rk: [u8; 16]) -> Option<[u8; 16]> {
-    if !metal_runtime_allowed() {
-        return None;
-    }
-    use core::ptr::NonNull;
-
-    use objc2::rc::autoreleasepool;
-    use objc2_metal::*;
-    autoreleasepool(|_| {
-        with_metal_state_try(|ctx| {
-            let buf_s = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(state.as_ptr() as *mut core::ffi::c_void),
-                    16,
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let buf_k = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(rk.as_ptr() as *mut core::ffi::c_void),
-                    16,
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let buf_out = ctx
-                .device
-                .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)?;
-            let cmd_buf = ctx.queue.commandBuffer()?;
-            let enc = cmd_buf.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesdec);
-            unsafe {
-                enc.setBuffer_offset_atIndex(Some(&buf_s), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(&buf_k), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-            }
-            let grid = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            let threads = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
-            enc.endEncoding();
-            cmd_buf.commit();
-            if !finalize_command_buffer(&cmd_buf, "metal aesdec round") {
-                return None;
-            }
-            let mut out = [0u8; 16];
-            unsafe {
-                let ptr = buf_out.contents().as_ptr() as *const u8;
-                core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), 16);
-            }
-            Some(out)
-        })
-    })
+    metal_aes_round::<true>(state, rk)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3171,7 +3037,10 @@ pub fn metal_keccak_f1600(_state: &mut [u64; 25]) -> bool {
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[allow(dead_code)]
-pub fn metal_aesenc_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 16]>> {
+fn metal_aes_batch<const DECRYPT: bool>(
+    states: &[[u8; 16]],
+    rk: [u8; 16],
+) -> Option<Vec<[u8; 16]>> {
     if !metal_runtime_allowed() {
         return None;
     }
@@ -3205,7 +3074,12 @@ pub fn metal_aesenc_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 
                 .newBufferWithLength_options(out.len(), MTLResourceOptions::StorageModeShared)?;
             let cmd = ctx.queue.commandBuffer()?;
             let enc = cmd.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesenc_batch);
+            let pipeline = if DECRYPT {
+                &ctx.aesdec_batch
+            } else {
+                &ctx.aesenc_batch
+            };
+            enc.setComputePipelineState(pipeline);
             unsafe {
                 enc.setBuffer_offset_atIndex(Some(&buf_states), 0, 0);
                 enc.setBuffer_offset_atIndex(Some(&buf_rk), 0, 1);
@@ -3224,7 +3098,12 @@ pub fn metal_aesenc_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 
             enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
             enc.endEncoding();
             cmd.commit();
-            if !finalize_command_buffer(&cmd, "metal aesenc batch") {
+            let label = if DECRYPT {
+                "metal aesdec batch"
+            } else {
+                "metal aesenc batch"
+            };
+            if !finalize_command_buffer(&cmd, label) {
                 return None;
             }
             unsafe {
@@ -3240,6 +3119,12 @@ pub fn metal_aesenc_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 
             Some(vec_out)
         })
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[allow(dead_code)]
+pub fn metal_aesenc_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 16]>> {
+    metal_aes_batch::<false>(states, rk)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3251,74 +3136,7 @@ pub fn metal_aesenc_batch(_states: &[[u8; 16]], _rk: [u8; 16]) -> Option<Vec<[u8
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[allow(dead_code)]
 pub fn metal_aesdec_batch(states: &[[u8; 16]], rk: [u8; 16]) -> Option<Vec<[u8; 16]>> {
-    if !metal_runtime_allowed() {
-        return None;
-    }
-    use core::ptr::NonNull;
-
-    use objc2::rc::autoreleasepool;
-    use objc2_metal::*;
-    if states.is_empty() {
-        return Some(Vec::new());
-    }
-    autoreleasepool(|_| {
-        with_metal_state_try(|ctx| {
-            let flat: Vec<u8> = states.iter().flat_map(|b| b.iter()).copied().collect();
-            let buf_states = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(flat.as_ptr() as *mut core::ffi::c_void),
-                    flat.len(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let buf_rk = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(rk.as_ptr() as *mut core::ffi::c_void),
-                    16,
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let mut out = vec![0u8; states.len() * 16];
-            let buf_out = ctx
-                .device
-                .newBufferWithLength_options(out.len(), MTLResourceOptions::StorageModeShared)?;
-            let cmd = ctx.queue.commandBuffer()?;
-            let enc = cmd.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesdec_batch);
-            unsafe {
-                enc.setBuffer_offset_atIndex(Some(&buf_states), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(&buf_rk), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-            }
-            let grid = MTLSize {
-                width: states.len() as NSUInteger,
-                height: 1,
-                depth: 1,
-            };
-            let threads = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
-            enc.endEncoding();
-            cmd.commit();
-            if !finalize_command_buffer(&cmd, "metal aesdec batch") {
-                return None;
-            }
-            unsafe {
-                let ptr = buf_out.contents().as_ptr() as *const u8;
-                core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
-            }
-            let mut vec_out = Vec::with_capacity(states.len());
-            for i in 0..states.len() {
-                let mut block = [0u8; 16];
-                block.copy_from_slice(&out[i * 16..i * 16 + 16]);
-                vec_out.push(block);
-            }
-            Some(vec_out)
-        })
-    })
+    metal_aes_batch::<true>(states, rk)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3328,7 +3146,7 @@ pub fn metal_aesdec_batch(_states: &[[u8; 16]], _rk: [u8; 16]) -> Option<Vec<[u8
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub fn metal_aesenc_rounds_batch(
+fn metal_aes_rounds_batch<const DECRYPT: bool>(
     states: &[[u8; 16]],
     round_keys: &[[u8; 16]],
 ) -> Option<Vec<[u8; 16]>> {
@@ -3376,7 +3194,12 @@ pub fn metal_aesenc_rounds_batch(
                 .newBufferWithLength_options(out.len(), MTLResourceOptions::StorageModeShared)?;
             let cmd = ctx.queue.commandBuffer()?;
             let enc = cmd.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesenc_rounds);
+            let pipeline = if DECRYPT {
+                &ctx.aesdec_rounds
+            } else {
+                &ctx.aesenc_rounds
+            };
+            enc.setComputePipelineState(pipeline);
             unsafe {
                 enc.setBuffer_offset_atIndex(Some(&buf_states), 0, 0);
                 enc.setBuffer_offset_atIndex(Some(&buf_rks), 0, 1);
@@ -3396,7 +3219,12 @@ pub fn metal_aesenc_rounds_batch(
             enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
             enc.endEncoding();
             cmd.commit();
-            if !finalize_command_buffer(&cmd, "metal aesenc rounds batch") {
+            let label = if DECRYPT {
+                "metal aesdec rounds batch"
+            } else {
+                "metal aesenc rounds batch"
+            };
+            if !finalize_command_buffer(&cmd, label) {
                 return None;
             }
             unsafe {
@@ -3412,6 +3240,14 @@ pub fn metal_aesenc_rounds_batch(
             Some(vec_out)
         })
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub fn metal_aesenc_rounds_batch(
+    states: &[[u8; 16]],
+    round_keys: &[[u8; 16]],
+) -> Option<Vec<[u8; 16]>> {
+    metal_aes_rounds_batch::<false>(states, round_keys)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3429,86 +3265,7 @@ pub fn metal_aesdec_rounds_batch(
     states: &[[u8; 16]],
     round_keys: &[[u8; 16]],
 ) -> Option<Vec<[u8; 16]>> {
-    if !metal_runtime_allowed() {
-        return None;
-    }
-    use core::ptr::NonNull;
-
-    use objc2::rc::autoreleasepool;
-    use objc2_metal::*;
-    if states.is_empty() {
-        return Some(Vec::new());
-    }
-    let nrounds = round_keys.len() as u32;
-    autoreleasepool(|_| {
-        with_metal_state_try(|ctx| {
-            let flat_states: Vec<u8> = states.iter().flat_map(|b| b.iter()).copied().collect();
-            let flat_rks: Vec<u8> = round_keys.iter().flat_map(|b| b.iter()).copied().collect();
-            let buf_states = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(flat_states.as_ptr() as *mut core::ffi::c_void),
-                    flat_states.len(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let buf_rks = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(flat_rks.as_ptr() as *mut core::ffi::c_void),
-                    flat_rks.len(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let mut n_buf = [0u32; 1];
-            n_buf[0] = nrounds;
-            let buf_n = unsafe {
-                ctx.device.newBufferWithBytes_length_options(
-                    NonNull::new_unchecked(n_buf.as_ptr() as *mut core::ffi::c_void),
-                    core::mem::size_of::<u32>(),
-                    MTLResourceOptions::CPUCacheModeDefaultCache,
-                )
-            }?;
-            let mut out = vec![0u8; states.len() * 16];
-            let buf_out = ctx
-                .device
-                .newBufferWithLength_options(out.len(), MTLResourceOptions::StorageModeShared)?;
-            let cmd = ctx.queue.commandBuffer()?;
-            let enc = cmd.computeCommandEncoder()?;
-            enc.setComputePipelineState(&ctx.aesdec_rounds);
-            unsafe {
-                enc.setBuffer_offset_atIndex(Some(&buf_states), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(&buf_rks), 0, 1);
-                enc.setBuffer_offset_atIndex(Some(&buf_out), 0, 2);
-                enc.setBuffer_offset_atIndex(Some(&buf_n), 0, 3);
-            }
-            let grid = MTLSize {
-                width: states.len() as NSUInteger,
-                height: 1,
-                depth: 1,
-            };
-            let threads = MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            };
-            enc.dispatchThreads_threadsPerThreadgroup(grid, threads);
-            enc.endEncoding();
-            cmd.commit();
-            if !finalize_command_buffer(&cmd, "metal aesdec rounds batch") {
-                return None;
-            }
-            unsafe {
-                let ptr = buf_out.contents().as_ptr() as *const u8;
-                core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
-            }
-            let mut vec_out = Vec::with_capacity(states.len());
-            for i in 0..states.len() {
-                let mut block = [0u8; 16];
-                block.copy_from_slice(&out[i * 16..i * 16 + 16]);
-                vec_out.push(block);
-            }
-            Some(vec_out)
-        })
-    })
+    metal_aes_rounds_batch::<true>(states, round_keys)
 }
 
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -3973,10 +3730,24 @@ pub fn vadd32_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
     }
 }
 
-/// Lane-wise bitwise AND of two vectors.
-pub fn vand_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
-    debug_assert_eq!(a.len(), b.len());
-    debug_assert_eq!(a.len(), out.len());
+#[derive(Clone, Copy)]
+enum VectorBitOp {
+    And,
+    Xor,
+    Or,
+}
+
+#[inline(always)]
+fn scalar_bit_op(op: VectorBitOp, lhs: u32, rhs: u32) -> u32 {
+    match op {
+        VectorBitOp::And => lhs & rhs,
+        VectorBitOp::Xor => lhs ^ rhs,
+        VectorBitOp::Or => lhs | rhs,
+    }
+}
+
+#[inline(always)]
+fn vector_bit_slice(op: VectorBitOp, a: &[u32], b: &[u32], out: &mut [u32]) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         match simd_choice() {
@@ -3987,19 +3758,27 @@ pub fn vand_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
                 while i + 8 <= len {
                     let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
                     let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
-                    let vr = _mm256_and_si256(va, vb);
+                    let vr = match op {
+                        VectorBitOp::And => _mm256_and_si256(va, vb),
+                        VectorBitOp::Xor => _mm256_xor_si256(va, vb),
+                        VectorBitOp::Or => _mm256_or_si256(va, vb),
+                    };
                     _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, vr);
                     i += 8;
                 }
                 while i + 4 <= len {
                     let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
                     let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_and_si128(va, vb);
+                    let vr = match op {
+                        VectorBitOp::And => _mm_and_si128(va, vb),
+                        VectorBitOp::Xor => _mm_xor_si128(va, vb),
+                        VectorBitOp::Or => _mm_or_si128(va, vb),
+                    };
                     _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
                     i += 4;
                 }
                 while i < len {
-                    out[i] = a[i] & b[i];
+                    out[i] = scalar_bit_op(op, a[i], b[i]);
                     i += 1;
                 }
                 return;
@@ -4011,12 +3790,16 @@ pub fn vand_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
                 while i + 4 <= len {
                     let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
                     let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_and_si128(va, vb);
+                    let vr = match op {
+                        VectorBitOp::And => _mm_and_si128(va, vb),
+                        VectorBitOp::Xor => _mm_xor_si128(va, vb),
+                        VectorBitOp::Or => _mm_or_si128(va, vb),
+                    };
                     _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
                     i += 4;
                 }
                 while i < len {
-                    out[i] = a[i] & b[i];
+                    out[i] = scalar_bit_op(op, a[i], b[i]);
                     i += 1;
                 }
                 return;
@@ -4033,172 +3816,45 @@ pub fn vand_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
             while i + 4 <= len {
                 let va = vld1q_u32(a.as_ptr().add(i));
                 let vb = vld1q_u32(b.as_ptr().add(i));
-                let vr = vandq_u32(va, vb);
+                let vr = match op {
+                    VectorBitOp::And => vandq_u32(va, vb),
+                    VectorBitOp::Xor => veorq_u32(va, vb),
+                    VectorBitOp::Or => vorrq_u32(va, vb),
+                };
                 vst1q_u32(out.as_mut_ptr().add(i), vr);
                 i += 4;
             }
             while i < len {
-                out[i] = a[i] & b[i];
+                out[i] = scalar_bit_op(op, a[i], b[i]);
                 i += 1;
             }
             return;
         }
     }
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        *o = x & y;
+        *o = scalar_bit_op(op, x, y);
     }
+}
+
+/// Lane-wise bitwise AND of two vectors.
+pub fn vand_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), out.len());
+    vector_bit_slice(VectorBitOp::And, a, b, out);
 }
 
 /// Lane-wise bitwise XOR of two vectors.
 pub fn vxor_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match simd_choice() {
-            SimdChoice::Avx512 | SimdChoice::Avx2 => {
-                use core::arch::x86_64::*;
-                let mut i = 0usize;
-                let len = a.len();
-                while i + 8 <= len {
-                    let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-                    let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
-                    let vr = _mm256_xor_si256(va, vb);
-                    _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, vr);
-                    i += 8;
-                }
-                while i + 4 <= len {
-                    let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
-                    let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_xor_si128(va, vb);
-                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
-                    i += 4;
-                }
-                while i < len {
-                    out[i] = a[i] ^ b[i];
-                    i += 1;
-                }
-                return;
-            }
-            SimdChoice::Sse2 => {
-                use core::arch::x86_64::*;
-                let mut i = 0usize;
-                let len = a.len();
-                while i + 4 <= len {
-                    let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
-                    let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_xor_si128(va, vb);
-                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
-                    i += 4;
-                }
-                while i < len {
-                    out[i] = a[i] ^ b[i];
-                    i += 1;
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        if matches!(simd_choice(), SimdChoice::Neon) {
-            use core::arch::aarch64::*;
-            let mut i = 0usize;
-            let len = a.len();
-            while i + 4 <= len {
-                let va = vld1q_u32(a.as_ptr().add(i));
-                let vb = vld1q_u32(b.as_ptr().add(i));
-                let vr = veorq_u32(va, vb);
-                vst1q_u32(out.as_mut_ptr().add(i), vr);
-                i += 4;
-            }
-            while i < len {
-                out[i] = a[i] ^ b[i];
-                i += 1;
-            }
-            return;
-        }
-    }
-    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        *o = x ^ y;
-    }
+    vector_bit_slice(VectorBitOp::Xor, a, b, out);
 }
 
 /// Lane-wise bitwise OR of two vectors.
 pub fn vor_slice(a: &[u32], b: &[u32], out: &mut [u32]) {
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match simd_choice() {
-            SimdChoice::Avx512 | SimdChoice::Avx2 => {
-                use core::arch::x86_64::*;
-                let mut i = 0usize;
-                let len = a.len();
-                while i + 8 <= len {
-                    let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-                    let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
-                    let vr = _mm256_or_si256(va, vb);
-                    _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, vr);
-                    i += 8;
-                }
-                while i + 4 <= len {
-                    let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
-                    let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_or_si128(va, vb);
-                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
-                    i += 4;
-                }
-                while i < len {
-                    out[i] = a[i] | b[i];
-                    i += 1;
-                }
-                return;
-            }
-            SimdChoice::Sse2 => {
-                use core::arch::x86_64::*;
-                let mut i = 0usize;
-                let len = a.len();
-                while i + 4 <= len {
-                    let va = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
-                    let vb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
-                    let vr = _mm_or_si128(va, vb);
-                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, vr);
-                    i += 4;
-                }
-                while i < len {
-                    out[i] = a[i] | b[i];
-                    i += 1;
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        if matches!(simd_choice(), SimdChoice::Neon) {
-            use core::arch::aarch64::*;
-            let mut i = 0usize;
-            let len = a.len();
-            while i + 4 <= len {
-                let va = vld1q_u32(a.as_ptr().add(i));
-                let vb = vld1q_u32(b.as_ptr().add(i));
-                let vr = vorrq_u32(va, vb);
-                vst1q_u32(out.as_mut_ptr().add(i), vr);
-                i += 4;
-            }
-            while i < len {
-                out[i] = a[i] | b[i];
-                i += 1;
-            }
-            return;
-        }
-    }
-    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        *o = x | y;
-    }
+    vector_bit_slice(VectorBitOp::Or, a, b, out);
 }
 
 /// Rotate each 32-bit lane left by `k` bits.
@@ -4635,17 +4291,28 @@ pub fn vadd64(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     ]
 }
 
-/// Bitwise AND of two vectors.
-pub fn vand(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+#[inline(always)]
+fn vector_bit_4(op: VectorBitOp, a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    if let Some(res) = metal_vand(a, b) {
+    if let Some(res) = match op {
+        VectorBitOp::And => metal_vand(a, b),
+        VectorBitOp::Xor => metal_vxor(a, b),
+        VectorBitOp::Or => metal_vor(a, b),
+    } {
         return res;
     }
     #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::vand_cuda(&a, &b)
-        && res.len() == 4
     {
-        return [res[0], res[1], res[2], res[3]];
+        let result = match op {
+            VectorBitOp::And => crate::cuda::vand_cuda(&a, &b),
+            VectorBitOp::Xor => crate::cuda::vxor_cuda(&a, &b),
+            VectorBitOp::Or => crate::cuda::vor_cuda(&a, &b),
+        };
+        if let Some(res) = result
+            && res.len() == 4
+        {
+            return [res[0], res[1], res[2], res[3]];
+        }
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -4654,7 +4321,11 @@ pub fn vand(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
                 use std::arch::x86_64::*;
                 let va = _mm256_castsi128_si256(_mm_loadu_si128(a.as_ptr() as *const __m128i));
                 let vb = _mm256_castsi128_si256(_mm_loadu_si128(b.as_ptr() as *const __m128i));
-                let vr = _mm256_and_si256(va, vb);
+                let vr = match op {
+                    VectorBitOp::And => _mm256_and_si256(va, vb),
+                    VectorBitOp::Xor => _mm256_xor_si256(va, vb),
+                    VectorBitOp::Or => _mm256_or_si256(va, vb),
+                };
                 let out128 = _mm256_castsi256_si128(vr);
                 return std::mem::transmute::<__m128i, [u32; 4]>(out128);
             }
@@ -4662,7 +4333,11 @@ pub fn vand(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
                 use std::arch::x86_64::*;
                 let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
                 let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-                let vr = _mm_and_si128(va, vb);
+                let vr = match op {
+                    VectorBitOp::And => _mm_and_si128(va, vb),
+                    VectorBitOp::Xor => _mm_xor_si128(va, vb),
+                    VectorBitOp::Or => _mm_or_si128(va, vb),
+                };
                 return std::mem::transmute::<__m128i, [u32; 4]>(vr);
             }
             _ => {}
@@ -4674,109 +4349,32 @@ pub fn vand(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
             use std::arch::aarch64::*;
             let va = vld1q_u32(a.as_ptr());
             let vb = vld1q_u32(b.as_ptr());
-            let vr = vandq_u32(va, vb);
+            let vr = match op {
+                VectorBitOp::And => vandq_u32(va, vb),
+                VectorBitOp::Xor => veorq_u32(va, vb),
+                VectorBitOp::Or => vorrq_u32(va, vb),
+            };
             let mut out = [0u32; 4];
             vst1q_u32(out.as_mut_ptr(), vr);
             return out;
         }
     }
-    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+    std::array::from_fn(|index| scalar_bit_op(op, a[index], b[index]))
+}
+
+/// Bitwise AND of two vectors.
+pub fn vand(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    vector_bit_4(VectorBitOp::And, a, b)
 }
 
 /// Bitwise XOR of two vectors.
 pub fn vxor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    if let Some(res) = metal_vxor(a, b) {
-        return res;
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::vxor_cuda(&a, &b)
-        && res.len() == 4
-    {
-        return [res[0], res[1], res[2], res[3]];
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match simd_choice() {
-            SimdChoice::Avx512 | SimdChoice::Avx2 => {
-                use std::arch::x86_64::*;
-                let va = _mm256_castsi128_si256(_mm_loadu_si128(a.as_ptr() as *const __m128i));
-                let vb = _mm256_castsi128_si256(_mm_loadu_si128(b.as_ptr() as *const __m128i));
-                let vr = _mm256_xor_si256(va, vb);
-                let out128 = _mm256_castsi256_si128(vr);
-                return std::mem::transmute::<__m128i, [u32; 4]>(out128);
-            }
-            SimdChoice::Sse2 => {
-                use std::arch::x86_64::*;
-                let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
-                let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-                let vr = _mm_xor_si128(va, vb);
-                return std::mem::transmute::<__m128i, [u32; 4]>(vr);
-            }
-            _ => {}
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        if matches!(simd_choice(), SimdChoice::Neon) {
-            use std::arch::aarch64::*;
-            let va = vld1q_u32(a.as_ptr());
-            let vb = vld1q_u32(b.as_ptr());
-            let vr = veorq_u32(va, vb);
-            let mut out = [0u32; 4];
-            vst1q_u32(out.as_mut_ptr(), vr);
-            return out;
-        }
-    }
-    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+    vector_bit_4(VectorBitOp::Xor, a, b)
 }
 
 /// Bitwise OR of two vectors.
 pub fn vor(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    if let Some(res) = metal_vor(a, b) {
-        return res;
-    }
-    #[cfg(feature = "cuda")]
-    if let Some(res) = crate::cuda::vor_cuda(&a, &b)
-        && res.len() == 4
-    {
-        return [res[0], res[1], res[2], res[3]];
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        match simd_choice() {
-            SimdChoice::Avx512 | SimdChoice::Avx2 => {
-                use std::arch::x86_64::*;
-                let va = _mm256_castsi128_si256(_mm_loadu_si128(a.as_ptr() as *const __m128i));
-                let vb = _mm256_castsi128_si256(_mm_loadu_si128(b.as_ptr() as *const __m128i));
-                let vr = _mm256_or_si256(va, vb);
-                let out128 = _mm256_castsi256_si128(vr);
-                return std::mem::transmute::<__m128i, [u32; 4]>(out128);
-            }
-            SimdChoice::Sse2 => {
-                use std::arch::x86_64::*;
-                let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
-                let vb = _mm_loadu_si128(b.as_ptr() as *const __m128i);
-                let vr = _mm_or_si128(va, vb);
-                return std::mem::transmute::<__m128i, [u32; 4]>(vr);
-            }
-            _ => {}
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        if matches!(simd_choice(), SimdChoice::Neon) {
-            use std::arch::aarch64::*;
-            let va = vld1q_u32(a.as_ptr());
-            let vb = vld1q_u32(b.as_ptr());
-            let vr = vorrq_u32(va, vb);
-            let mut out = [0u32; 4];
-            vst1q_u32(out.as_mut_ptr(), vr);
-            return out;
-        }
-    }
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+    vector_bit_4(VectorBitOp::Or, a, b)
 }
 
 /// Rotate each 32-bit lane left by `k` bits.
@@ -4925,45 +4523,8 @@ mod tests {
         reset_metal_backend_for_tests();
         warm_up_metal();
 
-        let mut block_a = [0u8; 64];
-        block_a[0] = b'a';
-        block_a[1] = b'b';
-        block_a[2] = b'c';
-        block_a[3] = 0x80;
-        block_a[63] = 24;
-
-        let mut block_b = [0u8; 64];
-        block_b[0] = b'n';
-        block_b[1] = b'o';
-        block_b[2] = b'r';
-        block_b[3] = b'i';
-        block_b[4] = b't';
-        block_b[5] = b'o';
-        block_b[6] = 0x80;
-        block_b[63] = 48;
-
-        let blocks = [block_a, block_b];
-        let expected: Vec<[u8; 32]> = blocks
-            .iter()
-            .map(|block| {
-                let mut state = [
-                    0x6a09e667u32,
-                    0xbb67ae85,
-                    0x3c6ef372,
-                    0xa54ff53a,
-                    0x510e527f,
-                    0x9b05688c,
-                    0x1f83d9ab,
-                    0x5be0cd19,
-                ];
-                sha256_compress_scalar_ref(&mut state, block);
-                let mut digest = [0u8; 32];
-                for (index, word) in state.iter().enumerate() {
-                    digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                }
-                digest
-            })
-            .collect();
+        let blocks = metal_sha256_leaf_self_test_blocks();
+        let expected: Vec<[u8; 32]> = blocks.iter().map(scalar_sha256_block_digest).collect();
 
         let Some(actual) = metal_sha256_leaves(&blocks) else {
             eprintln!(
@@ -4977,33 +4538,6 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[test]
     fn metal_sha256_pairs_reduce_matches_cpu() {
-        fn cpu_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-            let mut state = [
-                0x6a09e667u32,
-                0xbb67ae85,
-                0x3c6ef372,
-                0xa54ff53a,
-                0x510e527f,
-                0x9b05688c,
-                0x1f83d9ab,
-                0x5be0cd19,
-            ];
-            let mut block = [0u8; 64];
-            block[..32].copy_from_slice(left);
-            block[32..].copy_from_slice(right);
-            sha256_compress_scalar_ref(&mut state, &block);
-            let mut pad = [0u8; 64];
-            pad[0] = 0x80;
-            pad[62] = 0x02;
-            pad[63] = 0x00;
-            sha256_compress_scalar_ref(&mut state, &pad);
-            let mut out = [0u8; 32];
-            for (index, word) in state.iter().enumerate() {
-                out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-            }
-            out
-        }
-
         if !metal_available() {
             eprintln!("Metal unavailable; skipping sha256 pair-reduce parity test");
             return;
@@ -5024,8 +4558,8 @@ mod tests {
             *byte = 0x80 + index as u8;
         }
         let digests = [d0, d1, d2];
-        let first = cpu_pair(&digests[0], &digests[1]);
-        let expected = cpu_pair(&first, &digests[2]);
+        let first = scalar_sha256_pair_digest(&digests[0], &digests[1]);
+        let expected = scalar_sha256_pair_digest(&first, &digests[2]);
 
         assert_eq!(metal_sha256_pairs_reduce(&digests), Some(expected));
     }
@@ -5330,20 +4864,8 @@ mod tests {
             return;
         }
         reset_metal_backend_for_tests();
-        let states = [
-            [
-                0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
-            ],
-            [
-                0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
-                0x22, 0x11, 0x00,
-            ],
-        ];
-        let rk = [
-            0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
-            0x67, 0x98,
-        ];
+        let states = METAL_AES_TEST_STATES;
+        let rk = METAL_AES_TEST_ROUND_KEY;
         let expected_enc: Vec<[u8; 16]> = states
             .iter()
             .map(|&state| crate::aes::aesenc_impl(state, rk))
@@ -5366,30 +4888,8 @@ mod tests {
 
         reset_metal_backend_for_tests();
 
-        let states = [
-            [
-                0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff,
-            ],
-            [
-                0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
-                0x22, 0x11, 0x00,
-            ],
-        ];
-        let round_keys = [
-            [
-                0x0f, 0x15, 0x71, 0xc9, 0x47, 0xd9, 0xe8, 0x59, 0x0c, 0xb7, 0xad, 0xd6, 0xaf, 0x7f,
-                0x67, 0x98,
-            ],
-            [
-                0xa5, 0x40, 0x76, 0x28, 0x10, 0x4f, 0xdc, 0xe6, 0x43, 0xdd, 0x27, 0x0f, 0x6c, 0xa7,
-                0x63, 0x6f,
-            ],
-            [
-                0x2c, 0x5e, 0x2f, 0x88, 0x6a, 0x84, 0xd2, 0x57, 0x8b, 0x3f, 0x8c, 0x9c, 0x4f, 0x11,
-                0x64, 0x15,
-            ],
-        ];
+        let states = METAL_AES_TEST_STATES;
+        let round_keys = METAL_AES_TEST_ROUND_KEYS;
         let expected_enc: Vec<[u8; 16]> = states
             .iter()
             .copied()

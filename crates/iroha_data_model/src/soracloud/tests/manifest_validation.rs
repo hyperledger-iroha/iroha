@@ -8,13 +8,7 @@
         let error = container
             .validate()
             .expect_err("config export must reference a required config");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "config_exports",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "config_exports");
     }
 
     #[test]
@@ -37,13 +31,7 @@
         let error = container
             .validate()
             .expect_err("duplicate config export env targets must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "config_exports",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "config_exports");
     }
 
     #[test]
@@ -143,13 +131,7 @@
         let error = manifest
             .validate()
             .expect_err("query handlers must stay certified");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "certified_response",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "certified_response");
     }
 
     #[test]
@@ -160,13 +142,7 @@
         let error = manifest
             .validate()
             .expect_err("private_update handlers require a mailbox");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "mailbox",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "mailbox");
     }
 
     #[test]
@@ -241,13 +217,7 @@
         let error = manifest
             .validate()
             .expect_err("hosted http services must reject obviously underfunded prepaid balances");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "economics.prepaid_runtime_balance",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "economics.prepaid_runtime_balance");
     }
 
     #[test]
@@ -265,13 +235,7 @@
         let error = manifest
             .validate()
             .expect_err("http services must not declare deterministic handlers");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "handlers",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "handlers");
     }
 
     #[test]
@@ -287,13 +251,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("mismatched container hash must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "service.container.manifest_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "service.container.manifest_hash");
     }
 
     #[test]
@@ -311,13 +269,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("mutable bindings require state-write capability");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "container.capabilities.allow_state_writes",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "container.capabilities.allow_state_writes");
     }
 
     #[test]
@@ -375,13 +327,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("http services must not use IVM runtime");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "container.runtime",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "container.runtime");
     }
 
     #[test]
@@ -521,7 +467,7 @@
             let error = artifact
                 .validate()
                 .expect_err("noncanonical manifest digest must fail");
-            assert_soracloud_invalid_field(error, "manifest_digest_hex");
+            assert_soracloud_invalid_field(&error, "manifest_digest_hex");
         }
     }
 
@@ -539,7 +485,7 @@
             let error = artifact
                 .validate()
                 .expect_err("noncanonical or mismatched manifest identifier must fail");
-            assert_soracloud_invalid_field(error, "manifest_id_hex");
+            assert_soracloud_invalid_field(&error, "manifest_id_hex");
         }
     }
 
@@ -577,7 +523,7 @@
             let error = artifact
                 .validate()
                 .expect_err("noncanonical content CID must fail");
-            assert_soracloud_invalid_field(error, "content_cid");
+            assert_soracloud_invalid_field(&error, "content_cid");
         }
     }
 
@@ -596,7 +542,7 @@
         let error = image
             .validate()
             .expect_err("artifact distribution drift must fail");
-        assert_soracloud_invalid_field(error, "published_artifact.distribution");
+        assert_soracloud_invalid_field(&error, "published_artifact.distribution");
     }
 
     #[test]
@@ -619,7 +565,7 @@
             let error = image
                 .validate()
                 .expect_err("noncanonical Inrou member path must fail");
-            assert_soracloud_invalid_field(error, "kernel_image_path");
+            assert_soracloud_invalid_field(&error, "kernel_image_path");
         }
 
         let mut image = sample_inrou_manifest()
@@ -631,7 +577,7 @@
         let error = image
             .validate()
             .expect_err("duplicate Inrou member paths must fail");
-        assert_soracloud_invalid_field(error, "rootfs_image_path");
+        assert_soracloud_invalid_field(&error, "rootfs_image_path");
     }
 
     #[test]
@@ -647,7 +593,7 @@
             let error = image
                 .validate()
                 .expect_err("non-ASCII Inrou member path component must fail");
-            assert_soracloud_invalid_field(error, "kernel_image_path");
+            assert_soracloud_invalid_field(&error, "kernel_image_path");
         }
     }
 
@@ -662,7 +608,7 @@
         let error = rootfs_collision
             .validate()
             .expect_err("case-insensitive rootfs member-path collision must fail");
-        assert_soracloud_invalid_field(error, "rootfs_image_path");
+        assert_soracloud_invalid_field(&error, "rootfs_image_path");
 
         let mut initrd_collision = sample_inrou_manifest()
             .guest_images
@@ -673,7 +619,7 @@
         let error = initrd_collision
             .validate()
             .expect_err("case-insensitive initrd member-path collision must fail");
-        assert_soracloud_invalid_field(error, "initrd_image_path");
+        assert_soracloud_invalid_field(&error, "initrd_image_path");
     }
 
     #[test]
@@ -686,13 +632,7 @@
         let error = policy
             .validate()
             .expect_err("empty geography target must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "target",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "target");
     }
 
     #[test]
@@ -706,26 +646,16 @@
         let error = manifest
             .validate()
             .expect_err("both required guest ISA profiles must be present");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "guest_images",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "guest_images");
     }
 
     #[cfg(feature = "json")]
     #[test]
     fn inrou_manifest_json_deserialize_rejects_flat_guest_images() {
-        let manifest_json = r#"{
-          "schema_version": 1,
-          "guest_os": "DebianSlim",
-          "kernel_image_path": "/inrou/shared/vmlinux",
-          "rootfs_image_path": "/inrou/shared/rootfs.ext4",
-          "initrd_image_path": null,
-          "ssh_authorized_keys": ["ssh-ed25519 AAAA canonical"]
-        }"#;
+        let manifest_json = concat!(
+            include_str!("fixtures/v1/soracloud-01.json"),
+            r#"        }"#
+        );
 
         let error = norito::json::from_str::<SoraInrouManifestV1>(manifest_json)
             .expect_err("flat Inrou guest image fields must not deserialize");
@@ -744,33 +674,10 @@
         let aarch64_content_cid = encode_lowercase_multibase_base32(
             &sorafs_manifest::canonical_manifest_root_cid([0x32; 32]),
         );
-        let json = r#"{
-          "schema_version": 1,
-          "guest_os": "DebianSlim",
-          "guest_images": {
-            "x86_64": {
-              "kernel_image_path": "/inrou/x86_64/vmlinux",
-              "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
-              "initrd_image_path": null,
-              "published_artifact": {
-                "manifest_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "content_cid": "__X86_CONTENT_CID__",
-                "manifest_id_hex": null
-              }
-            },
-            "aarch64": {
-              "kernel_image_path": "/inrou/aarch64/vmlinux",
-              "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
-              "initrd_image_path": null,
-              "published_artifact": {
-                "manifest_digest_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "content_cid": "__AARCH64_CONTENT_CID__",
-                "manifest_id_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-              }
-            }
-          },
-          "ssh_authorized_keys": ["ssh-ed25519 AAAA real"]
-        }"#
+        let json = concat!(
+            include_str!("fixtures/v1/soracloud-02.json"),
+            r#"        }"#
+        )
         .replace("__X86_CONTENT_CID__", &x86_content_cid)
         .replace("__AARCH64_CONTENT_CID__", &aarch64_content_cid);
 
@@ -792,24 +699,10 @@
     #[cfg(feature = "json")]
     #[test]
     fn inrou_manifest_json_deserialize_rejects_flat_guest_image_overlays() {
-        let json = r#"{
-          "schema_version": 1,
-          "guest_os": "DebianSlim",
-          "guest_images": {
-            "x86_64": {
-              "kernel_image_path": "/inrou/x86_64/vmlinux",
-              "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
-              "initrd_image_path": null
-            },
-            "aarch64": {
-              "kernel_image_path": "/inrou/aarch64/vmlinux",
-              "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
-              "initrd_image_path": null
-            }
-          },
-          "kernel_image_path": "/flat/vmlinux",
-          "rootfs_image_path": "/flat/rootfs.ext4"
-        }"#;
+        let json = concat!(
+            include_str!("fixtures/v1/soracloud-03.json"),
+            r#"        }"#
+        );
 
         let error = norito::json::from_str::<SoraInrouManifestV1>(json)
             .expect_err("flat guest-image overlay fields must be rejected");
@@ -858,46 +751,10 @@
     #[cfg(feature = "json")]
     #[test]
     fn container_manifest_json_deserialize_accepts_null_inrou() {
-        let json = r#"{
-          "schema_version": 1,
-          "runtime": {
-            "runtime": "Ivm",
-            "value": null
-          },
-          "bundle_hash": "hash:0708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20212223242527#81B4",
-          "bundle_path": "/bundles/vault-api.to",
-          "entrypoint": "main",
-          "args": ["--http", "--port=8788"],
-          "env": {
-            "SORACLOUD_TEMPLATE": "split-app-vault"
-          },
-          "inrou": null,
-          "required_config_names": [],
-          "required_secret_names": [],
-          "config_exports": [],
-          "capabilities": {
-            "network": {
-              "mode": "Open",
-              "value": null
-            },
-            "allow_wallet_signing": false,
-            "allow_state_writes": false,
-            "allow_model_inference": false,
-            "allow_model_training": false
-          },
-          "resources": {
-            "cpu_millis": 750,
-            "memory_bytes": 536870912,
-            "ephemeral_storage_bytes": 2147483648,
-            "max_open_files": 512,
-            "max_tasks": 64
-          },
-          "lifecycle": {
-            "start_grace_secs": 30,
-            "stop_grace_secs": 20,
-            "healthcheck_path": "/api/auth/me"
-          }
-        }"#;
+        let json = concat!(
+            include_str!("fixtures/v1/soracloud-04.json"),
+            r#"        }"#
+        );
 
         let manifest: SoraContainerManifestV1 = norito::json::from_str(json)
             .expect("container manifest with null inrou should deserialize");
@@ -909,73 +766,10 @@
     #[cfg(feature = "json")]
     #[test]
     fn container_manifest_json_deserialize_accepts_inrou_guest_images() {
-        let json = r#"{
-          "schema_version": 1,
-          "runtime": {
-            "runtime": "Inrou",
-            "value": null
-          },
-          "bundle_hash": "hash:6F1EB280D8121258AE08C4FCDB5995500A2A0CC36785E5A680F3DFC534F70D2D#FEA9",
-          "bundle_path": "/bundles/ton-indexer.inrou",
-          "entrypoint": "/app/bin/launch-ton-indexer.sh",
-          "args": [],
-          "env": {
-            "RUST_LOG": "info"
-          },
-          "inrou": {
-            "schema_version": 1,
-            "guest_os": {
-              "guest_os": "DebianSlim",
-              "value": null
-            },
-            "guest_images": {
-              "x86_64": {
-                "kernel_image_path": "/inrou/x86_64/vmlinux",
-                "rootfs_image_path": "/inrou/x86_64/rootfs.ext4",
-                "initrd_image_path": null
-              },
-              "aarch64": {
-                "kernel_image_path": "/inrou/aarch64/vmlinux",
-                "rootfs_image_path": "/inrou/aarch64/rootfs.ext4",
-                "initrd_image_path": null
-              }
-            },
-            "bootstrap_user_data_path": null,
-            "ssh_authorized_keys": [
-              "ssh-ed25519 CHANGE_ME ton-indexer-taira"
-            ]
-          },
-          "required_config_names": [],
-          "required_secret_names": [],
-          "config_exports": [],
-          "capabilities": {
-            "network": {
-              "mode": "Allowlist",
-              "value": [
-                {
-                  "host": "taira.sora.org",
-                  "ports": [443]
-                }
-              ]
-            },
-            "allow_wallet_signing": false,
-            "allow_state_writes": false,
-            "allow_model_inference": false,
-            "allow_model_training": false
-          },
-          "resources": {
-            "cpu_millis": 2000,
-            "memory_bytes": 4294967296,
-            "ephemeral_storage_bytes": 8589934592,
-            "max_open_files": 4096,
-            "max_tasks": 512
-          },
-          "lifecycle": {
-            "start_grace_secs": 60,
-            "stop_grace_secs": 30,
-            "healthcheck_path": "/api/indexer/v1/health"
-          }
-        }"#;
+        let json = concat!(
+            include_str!("fixtures/v1/soracloud-05.json"),
+            r#"        }"#
+        );
 
         let manifest: SoraContainerManifestV1 =
             norito::json::from_str(json).expect("container JSON should deserialize");
@@ -1027,13 +821,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("replicated Inrou http services must declare shared storage");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "service.lease_volumes",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "service.lease_volumes");
     }
 
     #[test]
@@ -1095,13 +883,7 @@
         let error = manifest
             .validate()
             .expect_err("allowlist entries without ports must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "network_egress",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "network_egress");
     }
 
     #[test]
@@ -1130,13 +912,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("unknown hosted-service quota classes must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "service.economics.quota_class",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "service.economics.quota_class");
     }
 
     #[test]
@@ -1165,13 +941,7 @@
         let error = bundle
             .validate_for_admission()
             .expect_err("hosted HTTP services must stay within the selected quota class");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "container.resources.cpu_millis",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "container.resources.cpu_millis");
     }
 
     #[test]
@@ -1189,13 +959,7 @@
         let error = bundle
             .validate_required_service_materials(&BTreeMap::new(), &BTreeMap::new())
             .expect_err("missing required config must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "container.required_config_names",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "container.required_config_names");
     }
 
     #[test]
@@ -1269,13 +1033,7 @@
         let error = runtime_state
             .validate()
             .expect_err("load factor above 10_000 bps must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "load_factor_bps",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "load_factor_bps");
     }
 
     #[test]
@@ -1312,13 +1070,7 @@
         let error = capability
             .validate()
             .expect_err("proxy-only adverts must not expose hosting capacity");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "proxy_only",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "proxy_only");
     }
 
     #[test]
@@ -1329,13 +1081,7 @@
         let error = placement
             .validate()
             .expect_err("duplicate replica slots must fail validation");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "placements",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "placements");
     }
 
     #[test]
@@ -1394,13 +1140,7 @@
         let error = rollout
             .validate()
             .expect_err("promoted rollouts must serve 100 percent of traffic");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "traffic_percent",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "traffic_percent");
     }
 
     #[test]
@@ -1441,13 +1181,7 @@
         let error = deployment
             .validate()
             .expect_err("active rollout must remain in canary state");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "active_rollout.stage",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "active_rollout.stage");
     }
 
     #[test]
@@ -1498,13 +1232,7 @@
         let error = event
             .validate()
             .expect_err("audit sequences must be greater than zero");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "sequence",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "sequence");
     }
 
     #[test]
@@ -1565,13 +1293,7 @@
         let error = entry
             .validate()
             .expect_err("BFV residual bounds must only annotate FHE rows");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_residual_multiple_bound",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_residual_multiple_bound");
     }
 
     #[test]
@@ -1583,13 +1305,7 @@
         let error = entry
             .validate()
             .expect_err("BFV public-key digests must only annotate FHE rows");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_public_key_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_public_key_digest");
     }
 
     #[test]
@@ -1621,26 +1337,14 @@
         let error = non_fhe_entry
             .validate()
             .expect_err("BFV bound modes must only annotate FHE rows");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_bound_mode",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_bound_mode");
 
         let mut missing_bound_entry = sample_state_entry();
         missing_bound_entry.fhe_bound_mode = Some(BfvCiphertextBoundModeV1::ExactResidualMultiple);
         let error = missing_bound_entry
             .validate()
             .expect_err("BFV bound mode must require a bound value");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_bound_mode",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_bound_mode");
     }
 
     #[test]
@@ -1652,13 +1356,7 @@
         let error = missing_mode_entry
             .validate()
             .expect_err("FHE bounds must explicitly advertise their semantics");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_bound_mode",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_bound_mode");
 
         let mut exact_entry = sample_state_entry();
         exact_entry.fhe_public_key_digest = Some(sample_hash(151));
@@ -1667,13 +1365,7 @@
         let error = exact_entry
             .validate()
             .expect_err("over-capacity exact FHE bound must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_residual_multiple_bound",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_residual_multiple_bound");
         assert!(
             error.to_string().contains("exact residual"),
             "unexpected error: {error}"
@@ -1686,13 +1378,7 @@
         let error = bounded_entry
             .validate()
             .expect_err("bounded-noise FHE bound above capacity must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "fhe_residual_multiple_bound",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "fhe_residual_multiple_bound");
         assert!(
             error.to_string().contains("bounded-noise"),
             "unexpected error: {error}"
@@ -1738,13 +1424,7 @@
         let error = event
             .validate()
             .expect_err("break_glass events require a reason");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "break_glass_reason",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "break_glass_reason");
     }
 
     #[test]
@@ -1766,13 +1446,7 @@
         let error = message
             .validate()
             .expect_err("message expiry must be after availability");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "expires_at_sequence",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "expires_at_sequence");
     }
 
     #[test]
@@ -1794,13 +1468,7 @@
         let error = message
             .validate()
             .expect_err("message commitment must bind the authoritative payload bytes");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "payload_commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "payload_commitment");
     }
 
     #[test]
@@ -1846,13 +1514,7 @@
         let error = receipt
             .validate()
             .expect_err("query receipts must remain certified");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "certified_by",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "certified_by");
     }
 
     #[test]
@@ -1879,13 +1541,7 @@
         let error = receipt
             .validate()
             .expect_err("partial host-attribution fields must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "placement_id",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "placement_id");
     }
 
     #[test]
@@ -1967,13 +1623,7 @@
         let error = manifest
             .validate()
             .expect_err("per-tx spend limit above daily limit must fail");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "spend_limits.max_per_tx",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "spend_limits.max_per_tx");
     }
 
     #[test]
@@ -2020,13 +1670,7 @@
         let error = record
             .validate()
             .expect_err("manifest hash must match embedded manifest");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "manifest_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "manifest_hash");
     }
 
     #[test]
@@ -2036,13 +1680,7 @@
         let error = record
             .validate()
             .expect_err("mailbox payload hash must match payload bytes");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "mailbox_queue.payload_hash",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "mailbox_queue.payload_hash");
     }
 
     #[test]
@@ -2086,13 +1724,7 @@
         let error = record
             .validate()
             .expect_err("invalid workflow_input_json must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "autonomy_run_history",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "autonomy_run_history");
     }
 
     #[test]
@@ -2102,13 +1734,7 @@
         let error = event
             .validate()
             .expect_err("empty optional reason must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "reason",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "reason");
     }
 
     #[test]
@@ -2172,13 +1798,7 @@
         let error = event
             .validate()
             .expect_err("execution audit events must carry a result commitment");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "result_commitment",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "result_commitment");
     }
 
     #[test]
@@ -2188,13 +1808,7 @@
         let error = param_set
             .validate()
             .expect_err("first-release parameter-set admission must reject unregistered backends");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "backend",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "backend");
     }
 
     #[test]
@@ -2204,13 +1818,7 @@
         let error = param_set
             .validate()
             .expect_err("first-release parameter-set admission must reject non-BFV schemes");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "scheme",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "scheme");
     }
 
     #[test]
@@ -2238,13 +1846,7 @@
         let error = parameter_digest
             .validate()
             .expect_err("parameter digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "parameter_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "parameter_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
 
         let mut rns_digest = sample_fhe_param_set();
@@ -2252,13 +1854,7 @@
         let error = rns_digest
             .validate()
             .expect_err("RNS modulus-chain digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "rns_modulus_chain_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "rns_modulus_chain_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
 
         let mut decomposition_digest = sample_fhe_param_set();
@@ -2266,13 +1862,7 @@
         let error = decomposition_digest
             .validate()
             .expect_err("key-switch decomposition digest placeholder must fail admission");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "key_switch_decomposition_chain_digest",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "key_switch_decomposition_chain_digest");
         assert!(error.to_string().contains("zero prehash sentinel"));
     }
 
@@ -2283,13 +1873,7 @@
         let error = param_set
             .validate()
             .expect_err("deprecation height before activation must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "deprecation_height",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "deprecation_height");
     }
 
     #[test]
@@ -2302,52 +1886,28 @@
         let error = ascending_chain
             .validate()
             .expect_err("ascending modulus chains must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "ciphertext_modulus_bits",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "ciphertext_modulus_bits");
 
         let mut plaintext_not_smaller = sample_fhe_param_set();
         plaintext_not_smaller.plaintext_modulus_bits = NonZeroU16::new(60).expect("nonzero");
         let error = plaintext_not_smaller
             .validate()
             .expect_err("plaintext modulus must be below ciphertext modulus");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "plaintext_modulus_bits",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "plaintext_modulus_bits");
 
         let mut slot_overflow = sample_fhe_param_set();
         slot_overflow.slot_count = NonZeroU32::new(8_193).expect("nonzero");
         let error = slot_overflow
             .validate()
             .expect_err("slot count above polynomial degree must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "slot_count",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "slot_count");
 
         let mut exhausted_depth = sample_fhe_param_set();
         exhausted_depth.max_multiplicative_depth = NonZeroU16::new(3).expect("nonzero");
         let error = exhausted_depth
             .validate()
             .expect_err("depth consuming the whole modulus chain must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_multiplicative_depth",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_multiplicative_depth");
 
         let evaluator_budget = BfvEvaluationBudget::exact_evaluator_v1();
         let mut over_evaluator_depth = sample_fhe_param_set();
@@ -2361,13 +1921,7 @@
         let error = over_evaluator_depth
             .validate()
             .expect_err("depth above exact evaluator budget must be rejected");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "max_multiplicative_depth",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "max_multiplicative_depth");
     }
 
     #[test]
@@ -2377,13 +1931,7 @@
         let error = proposed_with_withdraw
             .validate()
             .expect_err("proposed parameter sets cannot carry withdrawal metadata");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "lifecycle",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "lifecycle");
 
         let mut active_without_activation = sample_fhe_param_set();
         active_without_activation.activation_height = None;
@@ -2392,13 +1940,7 @@
         let error = active_without_activation
             .validate()
             .expect_err("active parameter sets must declare activation height");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "lifecycle",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "lifecycle");
 
         let mut withdrawn_without_withdraw_height = sample_fhe_param_set();
         withdrawn_without_withdraw_height.lifecycle = FheParamLifecycleV1::Withdrawn;
@@ -2406,26 +1948,14 @@
         let error = withdrawn_without_withdraw_height
             .validate()
             .expect_err("withdrawn parameter sets must carry withdraw height");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "lifecycle",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "lifecycle");
 
         let mut withdraw_before_deprecation = sample_fhe_param_set();
         withdraw_before_deprecation.withdraw_height = Some(20_000);
         let error = withdraw_before_deprecation
             .validate()
             .expect_err("withdraw height must be after deprecation height");
-        assert!(matches!(
-            error,
-            SoracloudManifestError::InvalidField {
-                field: "withdraw_height",
-                ..
-            }
-        ));
+        assert_soracloud_invalid_field(&error, "withdraw_height");
     }
     #[test]
     fn validation_helper_schema_version_preserves_error_details() {

@@ -156,7 +156,7 @@ EOF
 
     cat <<EOF
 # 1) Run the Criterion suite for this mode
-${env_prefix:+${env_prefix} }cargo bench -p iroha_crypto --bench sm_perf --features "${features}" -- --noplot
+${env_prefix:+${env_prefix} }cargo bench -p iroha_crypto --bench sm_perf --features dev-tools --features "${features}" -- --noplot
 
 # 2) Record the medians into the architecture-specific baseline
 ${env_prefix:+${env_prefix} }cargo run -p iroha_crypto --bin sm_perf_check --features "dev-tools,${features}" -- \

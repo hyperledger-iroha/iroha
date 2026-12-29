@@ -3,9 +3,10 @@
 
 This file is a trust root, not part of the candidate trust chain.  A release
 operator MUST install it outside the candidate checkout and authenticate its
-bytes (and the expected digest supplied below) before starting Python.  The
-bootstrap's check of its own digest is useful evidence, but cannot make an
-untrusted bootstrap trustworthy.  Invoke it with the protected interpreter as
+bytes together with every digest-pinned adjacent bootstrap component before
+starting Python.  The bootstrap's checks of its own and component digests are
+useful evidence, but cannot make an untrusted bootstrap closure trustworthy.
+Invoke it with the protected interpreter as
 ``/absolute/python3 -I -S /absolute/bootstrap_sumeragi_v2_release.py ...``;
 isolated, no-site startup is enforced before any candidate data is inspected.
 The external launcher must also provide a loader-clean environment and
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import selectors
@@ -36,8 +37,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
+import tarfile
 import threading
 import time
+import types
 from typing import Any, Iterable
 
 
@@ -47,6 +51,162 @@ _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _SAFE_PATH_RE = re.compile(r"/[A-Za-z0-9_./+:-]+")
 _RUNNER_ENV_RE = re.compile(r"[A-Z][A-Z0-9_]*")
 _RUNNER_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+_FRAMEWORK_PYTHON = (
+    sys.platform == "darwin"
+    and isinstance(sysconfig.get_config_var("PYTHONFRAMEWORK"), str)
+    and bool(sysconfig.get_config_var("PYTHONFRAMEWORK"))
+)
+_FRAMEWORK_NAME = (
+    str(sysconfig.get_config_var("PYTHONFRAMEWORK"))
+    if _FRAMEWORK_PYTHON
+    else None
+)
+_FRAMEWORK_DYNAMIC_LIBRARY_DIRECTORY = "lib/iroha-dylibs"
+_FRAMEWORK_PLATFORM_LOAD_PREFIXES = ["/System/Library/", "/usr/lib/"]
+_RELEASE_SHELL_UTILITY_NAMES = frozenset(
+    {
+        "awk",
+        "basename",
+        "cat",
+        "chmod",
+        "cmp",
+        "cp",
+        "cut",
+        "diff",
+        "dirname",
+        "env",
+        "find",
+        "grep",
+        "ln",
+        "ls",
+        "mkdir",
+        "mkfifo",
+        "mktemp",
+        "mv",
+        "openssl",
+        "rm",
+        "rmdir",
+        "sed",
+        "sh",
+        "sleep",
+        "tail",
+        "tee",
+        "tr",
+        "uname",
+        "wc",
+        "xargs",
+        "shasum" if sys.platform == "darwin" else "sha256sum",
+    }
+)
+_RELEASE_LANGUAGE_TOOL_NAMES = frozenset(
+    {
+        "cargo",
+        "cargo-verus",
+        "git-index-pack",
+        "git-upload-pack",
+        "java",
+        "node",
+        "rustc",
+        "swift",
+        "tlapm",
+        "verus",
+    }
+)
+_REQUIRED_RUNNER_TOOL_NAMES = (
+    _RELEASE_SHELL_UTILITY_NAMES | _RELEASE_LANGUAGE_TOOL_NAMES
+)
+_RUNNER_TOOL_PROBE_OPERATION_IDS = {
+    "awk": "release-tool.awk-program.v1",
+    "basename": "release-tool.basename-path.v1",
+    "cargo": "release-tool.cargo-version.v1",
+    "cargo-verus": "release-tool.cargo-verus-help.v1",
+    "cat": "release-tool.cat-file.v1",
+    "chmod": "release-tool.chmod-mode.v1",
+    "cmp": "release-tool.cmp-different-quiet.v1",
+    "cp": "release-tool.cp-file.v1",
+    "cut": "release-tool.cut-byte.v1",
+    "diff": "release-tool.diff-different-brief.v1",
+    "dirname": "release-tool.dirname-path.v1",
+    "env": "release-tool.env-closed.v1",
+    "find": "release-tool.find-file.v1",
+    "git-index-pack": "release-tool.git-index-pack-empty.v1",
+    "git-upload-pack": "release-tool.git-upload-pack-missing.v1",
+    "grep": "release-tool.grep-exact.v1",
+    "java": "release-tool.java-version.v1",
+    "ln": "release-tool.ln-hardlink.v1",
+    "ls": "release-tool.ls-entry.v1",
+    "mkdir": "release-tool.mkdir-directory.v1",
+    "mkfifo": "release-tool.mkfifo-fifo.v1",
+    "mktemp": "release-tool.mktemp-file.v1",
+    "mv": "release-tool.mv-file.v1",
+    "node": "release-tool.node-exec-path.v1",
+    "openssl": "release-tool.openssl-sha256.v1",
+    "rm": "release-tool.rm-file.v1",
+    "rmdir": "release-tool.rmdir-directory.v1",
+    "rustc": "release-tool.rustc-version.v1",
+    "sed": "release-tool.sed-first-line.v1",
+    "sh": "release-tool.sh-builtin-output.v1",
+    ("shasum" if sys.platform == "darwin" else "sha256sum"): (
+        "release-tool.shasum-empty.v1"
+        if sys.platform == "darwin"
+        else "release-tool.sha256sum-empty.v1"
+    ),
+    "sleep": "release-tool.sleep-duration.v1",
+    "swift": "release-tool.swift-version.v1",
+    "tail": "release-tool.tail-last-line.v1",
+    "tee": "release-tool.tee-file.v1",
+    "tlapm": "release-tool.tlapm-version.v1",
+    "tr": "release-tool.tr-byte.v1",
+    "uname": "release-tool.uname-system.v1",
+    "verus": "release-tool.verus-version.v1",
+    "wc": "release-tool.wc-empty.v1",
+    "xargs": "release-tool.xargs-protected-shell.v1",
+}
+_RECEIPT_VALIDATOR_COMPONENT_SHA256 = {
+    "write_sumeragi_v2_release_receipt_corridor_log.py": (
+        "ccb37160e96b61175117a2bbdaba186443660c22cd09783a7c82742da0383ca9"
+    ),
+    "write_sumeragi_v2_release_receipt_formal_artifacts.py": (
+        "43a815d4257ad6296a48e125dfab52c5f31aabba5210f4154641164887e48886"
+    ),
+    "write_sumeragi_v2_release_receipt_gate_evidence.py": (
+        "0cc7e2a43479fb27305974559c331d4494df161cfc7c75fe9c51f324b09e058a"
+    ),
+    "write_sumeragi_v2_release_receipt_publication.py": (
+        "d5f666eab695c3ca4668a3a3e1074a53b8fc63aac3d852036d0c20622e027b45"
+    ),
+}
+_BOOTSTRAP_COMPONENT_FILES = (
+    "bootstrap_sumeragi_v2_release_receipt_replay.py",
+)
+_BOOTSTRAP_COMPONENT_SHA256 = {
+    "bootstrap_sumeragi_v2_release_receipt_replay.py": (
+        "c6654ad2521f23dd9523218b533d1a394440baed4b0ca586fb51ae0f259b478b"
+    ),
+}
+_APPROVAL_CLASS_IDS = (
+    "offline-toolchain-sdk",
+    "formal-proof-tools",
+    "network-scale-soak",
+    "final-bootstrap-publication",
+)
+_APPROVAL_INPUT_LABELS = {
+    class_id: "approval_" + class_id.replace("-", "_")
+    for class_id in _APPROVAL_CLASS_IDS
+}
+_APPROVAL_ARCHIVE_NAMES = {
+    class_id: f"{class_id}.approval.v1.json"
+    for class_id in _APPROVAL_CLASS_IDS
+}
+_APPROVAL_ATTESTATION_NAMES = {
+    class_id: f"{class_id}.approval-attestation.v1.json"
+    for class_id in _APPROVAL_CLASS_IDS
+}
+_APPROVAL_SET_ATTESTATION_NAME = "release-approval-set-attestation.v1.json"
+_APPROVAL_SET_ARCHIVE_ID = "release-approval.set-attestation.v1"
+_APPROVAL_PRIVATE_PROVENANCE_FORMAT = (
+    "iroha-sumeragi-v2-bootstrap-private-approval-provenance"
+)
 _RUNNER_ENV_ALLOWLIST = {
     "CARGO_HOME",
     "CARGO_NET_GIT_FETCH_WITH_CLI",
@@ -80,14 +240,30 @@ _EVIDENCE_KEYS = {
     "ssh_revocation",
     "verify_transcript",
 }
+_IDENTITY_ARCHIVE_IDS = {
+    "cargo_lock": "release-identity.cargo-lock.v1",
+    "git": "release-identity.git.v1",
+    "raw_commit": "release-identity.raw-commit.v1",
+    "ssh_allowed_signers": "release-identity.ssh-allowed-signers.v1",
+    "ssh_keygen": "release-identity.ssh-keygen.v1",
+    "ssh_revocation": "release-identity.ssh-revocation.v1",
+    "verify_transcript": "release-identity.verify-transcript.v1",
+}
+_IDENTITY_ATTESTATION_FORMAT = "iroha-sumeragi-v2-release-identity-attestation"
+_IDENTITY_TRANSCRIPT_FORMAT = "iroha-sumeragi-v2-release-identity-transcript"
+_IDENTITY_PRIVATE_PROVENANCE_FORMAT = (
+    "iroha-sumeragi-v2-release-identity-bootstrap-private-provenance"
+)
+_SSH_BEGIN = b"-----BEGIN SSH SIGNATURE-----"
+_SSH_END = b"-----END SSH SIGNATURE-----"
+_TRAILER_VERSION = "Sumeragi-V2-Release-Identity-Version"
+_TRAILER_MANIFEST = "Sumeragi-V2-Source-Manifest-SHA256"
+_TRAILER_LOCK = "Sumeragi-V2-Cargo-Lock-SHA256"
 _ATTESTATION_KEYS = {
+    "format",
     "schema_version",
-    "release_identity",
-    "release_identity_sha256",
-    "tools",
-    "policies",
-    "verification",
-    "evidence",
+    "candidate",
+    "archives",
 }
 _TERMINAL_EVIDENCE_KEYS = {
     "bootstrap",
@@ -104,6 +280,11 @@ _TERMINAL_EVIDENCE_KEYS = {
     "corridor_production_inventory",
     "g_unit_focused_test_inventory",
     "corridor_logs",
+    "cargo_cache_input",
+    "cargo_cache_input_inventory",
+    "cargo_cache_final_inventory",
+    "sdk_dependencies",
+    "runtime_tool_probes",
     "prebuilt_binary_bundle",
     "formal_completion",
     "formal_gate_log",
@@ -113,6 +294,7 @@ _TERMINAL_EVIDENCE_KEYS = {
     "formal_verus_log",
     "formal_multilane_apalache_evidence",
     "formal_cross_tool_evidence",
+    "formal_production_trace_extraction_evidence",
     "formal_harness_lock",
     "formal_toolchain",
     "formal_tlaps_resource_jsonl",
@@ -189,19 +371,15 @@ _MAX_SCALING_BUNDLE_DIRECTORY_COUNT = 512
 _MAX_SCALING_BUNDLE_FILE_BYTES = 256 * 1024 * 1024
 _MAX_SCALING_BUNDLE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 _TRANSCRIPT_KEYS = {
+    "format",
     "schema_version",
-    "archive_names",
+    "archive_ids",
     "candidate_commit_oid",
-    "environment",
-    "policy_overrides",
-    "policies",
-    "replay",
-    "tools",
-    "commands",
-    "tool_probes",
+    "operations",
 }
 _MAX_TOOL_BYTES = 512 * 1024 * 1024
 _MAX_HELPER_BYTES = 16 * 1024 * 1024
+_MAX_SDK_MANIFEST_BYTES = 256 * 1024 * 1024
 _MAX_POLICY_BYTES = 16 * 1024 * 1024
 _MAX_IDENTITY_BYTES = 64 * 1024
 _MAX_EVIDENCE_BYTES = 128 * 1024 * 1024
@@ -221,8 +399,93 @@ _TOOL_MODE = 0o500
 _DATA_MODE = 0o400
 _COOPERATIVE_CANCELLED_STATUS = 125
 _RECEIPT_VALIDATION_FAILED_STATUS = 74
-_VALIDATOR_OPTION_NAMES_SHA256 = (
-    "deea2d469c8fe65392527c24562b64fa728c21f6ee9f679d595e09304e8b56b1"
+_VALIDATOR_OPTION_ORDER = (
+    "--candidate-identity",
+    "--sealed-identity",
+    "--release-root",
+    "--bootstrap-completion",
+    "--bootstrap-evidence-dir",
+    "--bootstrap-identity",
+    "--bootstrap-attestation",
+    "--bootstrap-transcript",
+    "--expected-bootstrap-completion-sha256",
+    "--bootstrap-candidate-root",
+    "--bootstrap-runner",
+    "--signature-attestation",
+    "--signature-transcript",
+    "--signature-raw-commit",
+    "--signature-cargo-lock",
+    "--signature-allowed-signers",
+    "--signature-revocation",
+    "--signature-git",
+    "--signature-ssh-keygen",
+    "--expected-git-sha256",
+    "--expected-ssh-keygen-sha256",
+    "--expected-allowed-signers-sha256",
+    "--expected-revocation-sha256",
+    "--expected-signer-fingerprint",
+    "--corridor-completion",
+    "--formal-completion",
+    "--seed-completion",
+    "--chaos-completion",
+    "--taira-completion",
+    "--g4p-completion",
+    "--g12-seed-completion",
+    "--g12-fault-soak-completion",
+    "--scaling-evidence-manifest",
+    "--sdk-dependency-archive",
+    "--sdk-dependency-input-inventory",
+    "--sdk-dependency-final-work-inventory",
+    "--runtime-tool-probe-manifest",
+    "--runtime-tool-probe-result",
+    "--expected-scaling-trial-harness-sha256",
+    "--expected-scaling-configuration-sha256",
+    "--expected-scaling-irohad-sha256",
+    "--expected-scaling-iroha-cli-sha256",
+    "--repository-root",
+    "--output",
+    "--verify-existing",
+    "--validation-ack",
+    "--source-manifest-sha256",
+)
+_VALIDATOR_PATH_OPTIONS = frozenset(
+    {
+        "--candidate-identity",
+        "--sealed-identity",
+        "--release-root",
+        "--bootstrap-completion",
+        "--bootstrap-evidence-dir",
+        "--bootstrap-identity",
+        "--bootstrap-attestation",
+        "--bootstrap-transcript",
+        "--bootstrap-candidate-root",
+        "--bootstrap-runner",
+        "--signature-attestation",
+        "--signature-transcript",
+        "--signature-raw-commit",
+        "--signature-cargo-lock",
+        "--signature-allowed-signers",
+        "--signature-revocation",
+        "--signature-git",
+        "--signature-ssh-keygen",
+        "--corridor-completion",
+        "--formal-completion",
+        "--seed-completion",
+        "--chaos-completion",
+        "--taira-completion",
+        "--g4p-completion",
+        "--g12-seed-completion",
+        "--g12-fault-soak-completion",
+        "--scaling-evidence-manifest",
+        "--sdk-dependency-archive",
+        "--sdk-dependency-input-inventory",
+        "--sdk-dependency-final-work-inventory",
+        "--runtime-tool-probe-manifest",
+        "--runtime-tool-probe-result",
+        "--repository-root",
+        "--output",
+        "--validation-ack",
+    }
 )
 _CANCELLATION_REQUEST_BYTES = (
     b'{"reason":"operator-request","schema_version":1}\n'
@@ -315,6 +578,314 @@ class CommandResult:
 
 def _canonical_json(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def _validator_invocation_value_sha256(kind: str, value: str | bool) -> str:
+    payload = json.dumps(
+        {"kind": kind, "value": value},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_validator_invocation(
+    value: Any,
+    *,
+    expected_values: dict[str, tuple[str, str | bool]],
+) -> None:
+    """Independently recompute and authenticate a validator invocation digest."""
+
+    if not isinstance(value, dict) or set(value) != {
+        "profile",
+        "operation",
+        "python_flags",
+        "validator",
+        "ordered_options",
+        "invocation_sha256",
+    }:
+        raise BootstrapError("receipt validator invocation binding is malformed")
+    options = value["ordered_options"]
+    if (
+        value["profile"] != "release"
+        or value["operation"] != "verify-existing-and-ack"
+        or value["python_flags"] != ["-I", "-S"]
+        or value["validator"] != "protected:validate-receipt.py"
+        or not isinstance(options, list)
+        or len(options) != len(_VALIDATOR_OPTION_ORDER)
+        or not isinstance(value["invocation_sha256"], str)
+        or _DIGEST_RE.fullmatch(value["invocation_sha256"]) is None
+    ):
+        raise BootstrapError("receipt validator invocation contract is not exact")
+    if set(expected_values) != set(_VALIDATOR_OPTION_ORDER):
+        raise BootstrapError(
+            "receipt validator invocation reconstruction is incomplete"
+        )
+    for expected_name, binding in zip(_VALIDATOR_OPTION_ORDER, options):
+        expected_kind = (
+            "flag"
+            if expected_name == "--verify-existing"
+            else "path"
+            if expected_name in _VALIDATOR_PATH_OPTIONS
+            else "text"
+        )
+        if (
+            not isinstance(binding, dict)
+            or set(binding)
+            != {"name", "value_kind", "normalized_value_sha256"}
+            or binding["name"] != expected_name
+            or binding["value_kind"] != expected_kind
+            or not isinstance(binding["normalized_value_sha256"], str)
+            or _DIGEST_RE.fullmatch(binding["normalized_value_sha256"]) is None
+        ):
+            raise BootstrapError(
+                "receipt validator ordered option binding is not exact"
+            )
+        known = expected_values.get(expected_name)
+        if known is None:
+            raise BootstrapError(
+                "receipt validator invocation reconstruction is incomplete"
+            )
+        kind, normalized = known
+        if (
+            (kind == "flag" and normalized is not True)
+            or (kind in {"path", "text"} and not isinstance(normalized, str))
+            or (
+                kind == "path"
+                and isinstance(normalized, str)
+                and normalized != os.path.abspath(os.path.normpath(normalized))
+            )
+        ):
+            raise BootstrapError(
+                "receipt validator reconstructed option value is not canonical"
+            )
+        if (
+            kind != expected_kind
+            or binding["normalized_value_sha256"]
+            != _validator_invocation_value_sha256(kind, normalized)
+        ):
+            raise BootstrapError(
+                "receipt validator normalized option value is not exact"
+            )
+    invocation = {
+        "profile": value["profile"],
+        "operation": value["operation"],
+        "python_flags": value["python_flags"],
+        "validator": value["validator"],
+        "ordered_options": options,
+    }
+    payload = json.dumps(
+        invocation,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    if hashlib.sha256(payload).hexdigest() != value["invocation_sha256"]:
+        raise BootstrapError("receipt validator invocation digest changed")
+
+
+def _terminal_validator_invocation_values(
+    receipt: dict[str, Any],
+    *,
+    evidence: Path,
+    candidate: Path,
+    release_runner: Path,
+    receipt_path: Path,
+    acknowledgment_path: Path,
+    source_manifest_sha256: str,
+    authenticated_environment: dict[str, str],
+) -> dict[str, tuple[str, str | bool]]:
+    """Reconstruct every validator value from authenticated terminal records."""
+
+    try:
+        authentication = receipt["authentication"]
+        release_identity = authentication["release_identity"]
+        bootstrap = authentication["bootstrap"]
+        trust = release_identity["trust_policy"]
+        receipt_evidence = receipt["evidence"]
+        scaling_trust = receipt_evidence["multilane_scaling_trust_anchors"]
+    except (KeyError, TypeError) as error:
+        raise BootstrapError(
+            "terminal receipt lacks validator invocation authentication"
+        ) from error
+
+    def artifact_path(*names: str) -> str:
+        item: Any = receipt_evidence
+        try:
+            for name in names:
+                item = item[name]
+        except (KeyError, TypeError) as error:
+            raise BootstrapError(
+                "terminal receipt lacks a validator invocation artifact"
+            ) from error
+        if not isinstance(item, dict):
+            raise BootstrapError(
+                "terminal receipt validator invocation artifact is malformed"
+            )
+        rendered = item.get("path")
+        if isinstance(rendered, str):
+            return rendered
+        known_archives = {
+            ("bootstrap", "completion"): "BOOTSTRAP_COMPLETED.json",
+            ("bootstrap", "candidate_identity"): "candidate-identity.json",
+            (
+                "bootstrap",
+                "identity_verification",
+                "identity_attestation",
+            ): "identity-attestation.json",
+            (
+                "bootstrap",
+                "identity_verification",
+                "identity_transcript",
+            ): "identity-transcript.json",
+            ("release_signature_attestation",): "identity-attestation.json",
+            ("release_signature_transcript",): "identity-transcript.json",
+            ("release_signature_raw_commit",): "identity-raw-commit",
+            ("release_signature_cargo_lock",): "identity-Cargo.lock",
+            ("release_signature_allowed_signers",): "identity-allowed-signers",
+            ("release_signature_revocation",): "identity-revocation",
+            ("release_signature_git",): "identity-git",
+            ("release_signature_ssh_keygen",): "identity-ssh-keygen",
+        }
+        archive_name = known_archives.get(names)
+        if archive_name is None:
+            raise BootstrapError(
+                "terminal receipt validator invocation artifact is malformed"
+            )
+        return str(evidence / archive_name)
+
+    scaling_bundle = receipt_evidence.get("multilane_scaling_bundle")
+    scaling_files = (
+        scaling_bundle.get("files") if isinstance(scaling_bundle, dict) else None
+    )
+    if not isinstance(scaling_files, list):
+        raise BootstrapError("terminal receipt scaling inventory is malformed")
+    scaling_manifest_records = [
+        item
+        for item in scaling_files
+        if isinstance(item, dict)
+        and item.get("relative_path") == "scaling_evidence.json"
+    ]
+    scaling_manifest_path = authenticated_environment.get(
+        "IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"
+    )
+    if len(scaling_manifest_records) != 1 or not isinstance(
+        scaling_manifest_path, str
+    ):
+        raise BootstrapError("terminal receipt scaling manifest path is not exact")
+    source = release_runner / "source"
+    return {
+        "--candidate-identity": (
+            "path", artifact_path("bootstrap", "candidate_identity")
+        ),
+        "--sealed-identity": ("path", str(release_runner / "sealed-identity.json")),
+        "--release-root": ("path", str(source)),
+        "--bootstrap-completion": (
+            "path", artifact_path("bootstrap", "completion")
+        ),
+        "--bootstrap-evidence-dir": ("path", str(evidence)),
+        "--bootstrap-identity": (
+            "path", artifact_path("bootstrap", "candidate_identity")
+        ),
+        "--bootstrap-attestation": (
+            "path",
+            artifact_path(
+                "bootstrap", "identity_verification", "identity_attestation"
+            ),
+        ),
+        "--bootstrap-transcript": (
+            "path",
+            artifact_path(
+                "bootstrap", "identity_verification", "identity_transcript"
+            ),
+        ),
+        "--expected-bootstrap-completion-sha256": (
+            "text", bootstrap["completion_sha256"]
+        ),
+        "--bootstrap-candidate-root": ("path", str(candidate)),
+        "--bootstrap-runner": (
+            "path", str(candidate / "scripts" / "run_sumeragi_v2_release_gates.sh")
+        ),
+        "--signature-attestation": (
+            "path", artifact_path("release_signature_attestation")
+        ),
+        "--signature-transcript": (
+            "path", artifact_path("release_signature_transcript")
+        ),
+        "--signature-raw-commit": (
+            "path", artifact_path("release_signature_raw_commit")
+        ),
+        "--signature-cargo-lock": (
+            "path", artifact_path("release_signature_cargo_lock")
+        ),
+        "--signature-allowed-signers": (
+            "path", artifact_path("release_signature_allowed_signers")
+        ),
+        "--signature-revocation": (
+            "path", artifact_path("release_signature_revocation")
+        ),
+        "--signature-git": (
+            "path", artifact_path("release_signature_git")
+        ),
+        "--signature-ssh-keygen": (
+            "path", artifact_path("release_signature_ssh_keygen")
+        ),
+        "--expected-git-sha256": ("text", trust["git_sha256"]),
+        "--expected-ssh-keygen-sha256": ("text", trust["ssh_keygen_sha256"]),
+        "--expected-allowed-signers-sha256": (
+            "text", trust["allowed_signers_sha256"]
+        ),
+        "--expected-revocation-sha256": ("text", trust["revocation_sha256"]),
+        "--expected-signer-fingerprint": ("text", trust["signer_fingerprint"]),
+        "--corridor-completion": ("path", artifact_path("corridor_completion")),
+        "--formal-completion": ("path", artifact_path("formal_completion")),
+        "--seed-completion": ("path", artifact_path("seed_matrix_completion")),
+        "--chaos-completion": ("path", artifact_path("chaos_completion")),
+        "--taira-completion": ("path", artifact_path("taira_completion")),
+        "--g4p-completion": (
+            "path", artifact_path("g4p_multilane", "completion")
+        ),
+        "--g12-seed-completion": (
+            "path", artifact_path("g12_cross_dataspace", "seed_completion")
+        ),
+        "--g12-fault-soak-completion": (
+            "path", artifact_path("g12_cross_dataspace", "fault_soak_completion")
+        ),
+        "--scaling-evidence-manifest": ("path", scaling_manifest_path),
+        "--sdk-dependency-archive": (
+            "path", str(release_runner / "sdk-dependency-bundle.tar")
+        ),
+        "--sdk-dependency-input-inventory": (
+            "path", str(release_runner / "sdk-dependency-input.json")
+        ),
+        "--sdk-dependency-final-work-inventory": (
+            "path", str(release_runner / "sdk-dependency-work-final.json")
+        ),
+        "--runtime-tool-probe-manifest": (
+            "path", str(release_runner / "runtime-tool-probe-manifest.json")
+        ),
+        "--runtime-tool-probe-result": (
+            "path", str(release_runner / "runtime-tool-probe-result.json")
+        ),
+        "--expected-scaling-trial-harness-sha256": (
+            "text", scaling_trust["trial_harness_sha256"]
+        ),
+        "--expected-scaling-configuration-sha256": (
+            "text", scaling_trust["configuration_sha256"]
+        ),
+        "--expected-scaling-irohad-sha256": (
+            "text", scaling_trust["irohad_sha256"]
+        ),
+        "--expected-scaling-iroha-cli-sha256": (
+            "text", scaling_trust["iroha_cli_sha256"]
+        ),
+        "--repository-root": ("path", str(source)),
+        "--output": ("path", str(receipt_path)),
+        "--verify-existing": ("flag", True),
+        "--validation-ack": ("path", str(acknowledgment_path)),
+        "--source-manifest-sha256": ("text", source_manifest_sha256),
+    }
 
 
 def _require_digest(value: str, label: str) -> str:
@@ -1491,2132 +2062,446 @@ def _terminal_relative_path(value: Any, label: str) -> tuple[str, ...]:
     return parts
 
 
-def _validate_terminal_release_evidence(
-    *,
-    receipt_evidence: dict[str, Any],
-    evidence: Path,
-    release_root: Path,
-    receipt_identity: dict[str, Any],
-    runner_record: dict[str, Any],
-) -> tuple[list[LargeFileSnapshot], list[DirectorySnapshot]]:
-    """Validate and freeze every newly protected terminal-evidence input."""
+def _execute_bootstrap_component(
+    snapshot: FileSnapshot,
+    filename: str,
+) -> None:
+    """Execute one digest-authenticated bootstrap component from captured bytes."""
 
-    artifact_snapshots: list[LargeFileSnapshot] = []
-    directory_snapshots: list[DirectorySnapshot] = []
-    artifact_paths: dict[Path, str] = {}
-    artifact_inodes: dict[tuple[int, int], str] = {}
-    directories: dict[Path, DirectorySnapshot] = {}
-    directory_inodes: dict[tuple[int, int], str] = {}
-    authenticated_environment = runner_record.get("environment_without_self_digest")
-    if not isinstance(authenticated_environment, dict):
-        raise BootstrapError("terminal runner omits its authenticated environment")
-
-    def capture_directory(
-        path: Path,
-        label: str,
-        *,
-        containment_root: Path = evidence,
-        expected_mode: int | None = None,
-    ) -> DirectorySnapshot:
-        existing = directories.get(path)
-        if existing is not None:
-            if expected_mode is not None and existing.mode != expected_mode:
-                raise BootstrapError(f"{label} has the wrong mode")
-            return existing
-        snapshot = _terminal_directory_snapshot(path, label)
-        if not _inside(snapshot.path, containment_root):
-            raise BootstrapError(f"{label} escaped its authenticated containment root")
-        if expected_mode is not None and snapshot.mode != expected_mode:
-            raise BootstrapError(f"{label} has the wrong mode")
-        inode = (snapshot.device, snapshot.inode)
-        alias = directory_inodes.get(inode)
-        if alias is not None:
-            raise BootstrapError(f"terminal evidence directories alias: {alias} and {label}")
-        directory_inodes[inode] = label
-        directories[snapshot.path] = snapshot
-        directory_snapshots.append(snapshot)
-        return snapshot
-
-    def capture_artifact(
-        record: Any,
-        label: str,
-        *,
-        full: bool,
-        extra_fields: frozenset[str] = frozenset(),
-        expected_path: Path | None = None,
-        maximum_bytes: int = _MAX_TERMINAL_ARTIFACT_BYTES,
-        expected_mode: int | None = None,
-        containment_root: Path = evidence,
-    ) -> LargeFileSnapshot:
-        expected_fields = (
-            _TERMINAL_FULL_ARTIFACT_KEYS
-            if full
-            else _TERMINAL_SIMPLE_ARTIFACT_KEYS
-        ) | set(extra_fields)
-        record = _require_exact_json_fields(record, expected_fields, label)
-        rendered = record["path"]
-        digest = record["sha256"]
-        if not isinstance(rendered, str) or not isinstance(digest, str):
-            raise BootstrapError(f"{label} path or digest is not text")
-        _require_digest(digest, f"{label} digest")
-        path = _absolute_resolved_existing(Path(rendered), label)
-        if not _inside(path, containment_root):
-            raise BootstrapError(f"{label} escaped its authenticated containment root")
-        if expected_path is not None and path != expected_path:
-            raise BootstrapError(f"{label} has the wrong contained path")
-        alias = artifact_paths.get(path)
-        if alias is not None:
-            raise BootstrapError(f"terminal evidence path is multiply carried: {alias} and {label}")
-        snapshot = _capture_large_file(path, label)
-        if snapshot.size > maximum_bytes:
-            raise BootstrapError(f"{label} exceeds its closed size limit")
-        if snapshot.sha256 != digest:
-            raise BootstrapError(f"{label} digest does not match its bytes")
-        if snapshot.owner != os.getuid() or snapshot.nlink != 1:
-            raise BootstrapError(f"{label} must be owner-owned and single-link")
-        if expected_mode is not None and snapshot.mode != expected_mode:
-            raise BootstrapError(f"{label} has the wrong mode")
-        if full:
-            size = record["size_bytes"]
-            owner = record["owner_uid"]
-            nlink = record["nlink"]
-            if (
-                type(size) is not int
-                or size < 0
-                or type(owner) is not int
-                or owner < 0
-                or type(nlink) is not int
-                or nlink < 1
-                or size != snapshot.size
-                or _terminal_mode(record["mode"], label) != snapshot.mode
-                or owner != snapshot.owner
-                or nlink != snapshot.nlink
-            ):
-                raise BootstrapError(f"{label} metadata does not match its file")
-        inode = (snapshot.device, snapshot.inode)
-        inode_alias = artifact_inodes.get(inode)
-        if inode_alias is not None:
-            raise BootstrapError(
-                f"terminal evidence files are inode aliases: {inode_alias} and {label}"
-            )
-        artifact_paths[path] = label
-        artifact_inodes[inode] = label
-        artifact_snapshots.append(snapshot)
-        capture_directory(
-            snapshot.path.parent,
-            f"{label} parent directory",
-            containment_root=containment_root,
-        )
-        return snapshot
-
-    def require_inventory(
-        path: Path,
-        expected: set[str],
-        label: str,
-        *,
-        containment_root: Path = evidence,
-        expected_mode: int | None = None,
-    ) -> None:
-        capture_directory(
-            path,
-            label,
-            containment_root=containment_root,
-            expected_mode=expected_mode,
-        )
-        try:
-            with os.scandir(path) as iterator:
-                entries = list(iterator)
-        except OSError as error:
-            raise BootstrapError(f"{label} cannot be enumerated") from error
-        if {entry.name for entry in entries} != expected:
-            raise BootstrapError(f"{label} has the wrong closed inventory")
-        for entry in entries:
-            try:
-                metadata = entry.stat(follow_symlinks=False)
-            except OSError as error:
-                raise BootstrapError(f"{label} entry is unavailable") from error
-            if stat.S_ISLNK(metadata.st_mode) or not (
-                stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)
-            ):
-                raise BootstrapError(f"{label} contains an unsafe entry")
-
-    simple_specs = (
-        (
-            "g_unit_focused_test_inventory",
-            "g-unit-required-tests.tsv",
-            "corridor_completion",
-            16 * 1024 * 1024,
-        ),
-        (
-            "formal_multilane_apalache_evidence",
-            "multilane_apalache_evidence.tsv",
-            "formal_completion",
-            16 * 1024 * 1024,
-        ),
-        (
-            "formal_tlaps_resource_jsonl",
-            "tlaps_resource.jsonl",
-            "formal_completion",
-            256 * 1024 * 1024,
-        ),
-        (
-            "formal_tlaps_resource_summary",
-            "tlaps_resource_summary.json",
-            "formal_completion",
-            128 * 1024 * 1024,
-        ),
-    )
-    for label, filename, family_completion, maximum_bytes in simple_specs:
-        family = receipt_evidence[family_completion]
-        if not isinstance(family, dict) or not isinstance(family.get("path"), str):
-            raise BootstrapError(f"terminal release evidence {family_completion} is malformed")
-        family_path = _absolute_resolved_existing(
-            Path(family["path"]), f"terminal receipt {family_completion}"
-        )
-        capture_artifact(
-            receipt_evidence[label],
-            f"terminal receipt {label}",
-            full=False,
-            expected_path=family_path.with_name(filename),
-            maximum_bytes=maximum_bytes,
-        )
-        capture_directory(family_path.parent, f"terminal {label} family directory")
-
-    prebuilt = _require_exact_json_fields(
-        receipt_evidence["prebuilt_binary_bundle"],
-        {
-            "schema_version",
-            "manifest",
-            "source_manifest_sha256",
-            "cargo_lock_sha256",
-            "cargo_version_sha256",
-            "rustc_version_sha256",
-            "host_triple",
-            "target_triple",
-            "profile",
-            "bundle_dir",
-            "artifact_root",
-            "cargo_target_root",
-            "version_transcripts",
-            "binaries",
-        },
-        "terminal prebuilt binary bundle",
-    )
-    if type(prebuilt["schema_version"]) is not int or prebuilt["schema_version"] != 2:
-        raise BootstrapError("terminal prebuilt binary bundle has the wrong schema")
-    for field in (
-        "source_manifest_sha256",
-        "cargo_lock_sha256",
-        "cargo_version_sha256",
-        "rustc_version_sha256",
-    ):
-        if not isinstance(prebuilt[field], str):
-            raise BootstrapError(f"terminal prebuilt {field} is malformed")
-        _require_digest(prebuilt[field], f"terminal prebuilt {field}")
     if (
-        prebuilt["source_manifest_sha256"]
-        != receipt_identity["sealed_source_manifest_sha256"]
-        or prebuilt["cargo_lock_sha256"] != receipt_identity["cargo_lock_sha256"]
-        or prebuilt["profile"] != "release"
-        or not isinstance(prebuilt["host_triple"], str)
-        or _PREBUILT_TRIPLE_RE.fullmatch(prebuilt["host_triple"]) is None
-        or prebuilt["target_triple"] != prebuilt["host_triple"]
-        or not isinstance(prebuilt["bundle_dir"], str)
-        or not isinstance(prebuilt["artifact_root"], str)
-        or not isinstance(prebuilt["cargo_target_root"], str)
+        filename not in _BOOTSTRAP_COMPONENT_FILES
+        or Path(filename).name != filename
+        or set(_BOOTSTRAP_COMPONENT_FILES) != set(_BOOTSTRAP_COMPONENT_SHA256)
+        or len(_BOOTSTRAP_COMPONENT_FILES) != len(_BOOTSTRAP_COMPONENT_SHA256)
+        or snapshot.path.name != filename
+        or snapshot.sha256 != _BOOTSTRAP_COMPONENT_SHA256[filename]
+        or snapshot.size > _MAX_HELPER_BYTES
     ):
-        raise BootstrapError("terminal prebuilt binary bundle identity is not exact")
-    prebuilt_root = _absolute_resolved_existing(
-        Path(prebuilt["bundle_dir"]), "terminal prebuilt bundle directory"
-    )
-    artifact_root = _absolute_resolved_existing(
-        Path(prebuilt["artifact_root"]), "terminal release artifact root"
-    )
-    cargo_target_root = _absolute_resolved_existing(
-        Path(prebuilt["cargo_target_root"]), "terminal release Cargo target root"
-    )
-    release_invocation_root = release_root.parent
-    if (
-        artifact_root != release_invocation_root / "output"
-        or cargo_target_root != release_invocation_root / "target"
-        or _inside(artifact_root, cargo_target_root)
-        or _inside(cargo_target_root, artifact_root)
-        or _inside(artifact_root, release_root)
-        or _inside(cargo_target_root, release_root)
-        or prebuilt_root.parent
-        != (
-            artifact_root
-            / "sumeragi-v2-release"
-            / receipt_identity["sealed_source_manifest_sha256"]
-            / "programs"
-        )
-        or _PREBUILT_INVOCATION_RE.fullmatch(prebuilt_root.name) is None
-    ):
-        raise BootstrapError("terminal prebuilt bundle is outside the sealed invocation root")
-    capture_directory(
-        artifact_root,
-        "terminal release artifact root",
-        containment_root=artifact_root,
-        expected_mode=_DIRECTORY_MODE,
-    )
-    capture_directory(
-        cargo_target_root,
-        "terminal release Cargo target root",
-        containment_root=cargo_target_root,
-        expected_mode=_DIRECTORY_MODE,
-    )
-    prebuilt_manifest_snapshot = capture_artifact(
-        prebuilt["manifest"],
-        "terminal prebuilt manifest",
-        full=True,
-        expected_path=prebuilt_root / ".sumeragi-v2-prebuilt-binaries.tsv",
-        maximum_bytes=32 * 1024,
-        expected_mode=_DATA_MODE,
-        containment_root=artifact_root,
-    )
-    prebuilt_manifest_file = _read_file(
-        prebuilt_manifest_snapshot.path,
-        "terminal prebuilt manifest contents",
-        maximum_bytes=32 * 1024,
-    )
-    if (
-        prebuilt_manifest_file.sha256 != prebuilt_manifest_snapshot.sha256
-        or prebuilt_manifest_file.device != prebuilt_manifest_snapshot.device
-        or prebuilt_manifest_file.inode != prebuilt_manifest_snapshot.inode
-        or prebuilt_manifest_file.mode != prebuilt_manifest_snapshot.mode
-        or prebuilt_manifest_file.owner != prebuilt_manifest_snapshot.owner
-        or prebuilt_manifest_file.nlink != prebuilt_manifest_snapshot.nlink
-        or prebuilt_manifest_file.size != prebuilt_manifest_snapshot.size
-        or prebuilt_manifest_file.mtime_ns != prebuilt_manifest_snapshot.mtime_ns
-        or prebuilt_manifest_file.ctime_ns != prebuilt_manifest_snapshot.ctime_ns
-    ):
-        raise BootstrapError("terminal prebuilt manifest changed while it was decoded")
+        raise BootstrapError(f"bootstrap component binding is invalid: {filename}")
     try:
-        manifest_text = prebuilt_manifest_file.data.decode("utf-8")
+        source = snapshot.data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise BootstrapError("terminal prebuilt manifest is not UTF-8") from error
-    manifest_lines = manifest_text.splitlines(keepends=True)
-    if (
-        len(manifest_lines) != len(_PREBUILT_MANIFEST_FIELDS)
-        or any(
-            not line.endswith("\n")
-            or line.endswith("\r\n")
-            or line.count("\t") != 1
-            for line in manifest_lines
-        )
-    ):
-        raise BootstrapError("terminal prebuilt manifest is not one exact TSV inventory")
-    manifest_rows = tuple(line[:-1].split("\t", 1) for line in manifest_lines)
-    if tuple(row[0] for row in manifest_rows) != _PREBUILT_MANIFEST_FIELDS:
-        raise BootstrapError("terminal prebuilt manifest field order is not exact")
-    manifest_fields = dict(manifest_rows)
-    if (
-        manifest_fields["schema_version"] != "2"
-        or manifest_fields["source_manifest_sha256"]
-        != prebuilt["source_manifest_sha256"]
-        or manifest_fields["cargo_lock_sha256"] != prebuilt["cargo_lock_sha256"]
-        or manifest_fields["cargo_version_sha256"]
-        != prebuilt["cargo_version_sha256"]
-        or manifest_fields["rustc_version_sha256"]
-        != prebuilt["rustc_version_sha256"]
-        or manifest_fields["host_triple"] != prebuilt["host_triple"]
-        or manifest_fields["target_triple"] != prebuilt["target_triple"]
-        or manifest_fields["profile"] != prebuilt["profile"]
-        or manifest_fields["bundle_dir"] != str(prebuilt_root)
-    ):
-        raise BootstrapError("terminal prebuilt receipt diverges from its manifest")
-    transcripts = _require_exact_json_fields(
-        prebuilt["version_transcripts"], {"cargo", "rustc"}, "terminal prebuilt transcripts"
-    )
-    runner_tools = runner_record.get("tools")
-    if not isinstance(runner_tools, dict):
-        raise BootstrapError("terminal runner tool inventory is malformed")
-    for tool in ("cargo", "rustc"):
-        transcript = _require_exact_json_fields(
-            transcripts[tool], {"argv", "sha256", "size_bytes"}, f"terminal {tool} transcript"
-        )
-        if (
-            not isinstance(transcript["argv"], list)
-            or len(transcript["argv"]) != 2
-            or not all(isinstance(item, str) and item for item in transcript["argv"])
-            or transcript["argv"][1] != ("--version" if tool == "cargo" else "-vV")
-            or transcript["sha256"] != prebuilt[f"{tool}_version_sha256"]
-            or type(transcript["size_bytes"]) is not int
-            or not 0 < transcript["size_bytes"] <= 64 * 1024
-        ):
-            raise BootstrapError(f"terminal {tool} transcript is malformed")
-        executable = _absolute_resolved_existing(
-            Path(transcript["argv"][0]), f"terminal {tool} transcript executable"
-        )
-        authenticated_tool = runner_tools.get(tool)
-        if not isinstance(authenticated_tool, dict):
-            raise BootstrapError(f"terminal runner omits authenticated {tool}")
-        authenticated_source = authenticated_tool.get("source_path")
-        authenticated_sha256 = authenticated_tool.get("sha256")
-        if not isinstance(authenticated_source, str) or not isinstance(
-            authenticated_sha256, str
-        ):
-            raise BootstrapError(f"terminal runner authenticated {tool} is malformed")
-        authenticated_executable = _absolute_resolved_existing(
-            Path(authenticated_source), f"terminal runner authenticated {tool} executable"
-        )
-        authenticated_digest = _require_digest(
-            authenticated_sha256, f"terminal runner authenticated {tool} digest"
-        )
-        if executable != authenticated_executable:
-            raise BootstrapError(
-                f"terminal {tool} transcript executable is not the authenticated runner tool"
-            )
-        executable_snapshot = _capture_large_file(
-            executable, f"terminal {tool} transcript executable"
-        )
-        if executable_snapshot.sha256 != authenticated_digest:
-            raise BootstrapError(
-                f"terminal {tool} transcript executable digest is not authenticated"
-            )
-        if (
-            executable_snapshot.owner != os.getuid()
-            or executable_snapshot.nlink != 1
-            or executable_snapshot.mode & 0o111 == 0
-        ):
-            raise BootstrapError(
-                f"terminal {tool} transcript executable is not exact and owner-controlled"
-            )
-    binaries = prebuilt["binaries"]
-    if not isinstance(binaries, list) or len(binaries) != len(_PREBUILT_BINARY_SPECS):
-        raise BootstrapError("terminal prebuilt binary inventory is incomplete")
-    for index, ((role, relative), record) in enumerate(
-        zip(_PREBUILT_BINARY_SPECS, binaries)
-    ):
-        if (
-            not isinstance(record, dict)
-            or record.get("role") != role
-            or record.get("relative_path") != relative
-            or manifest_fields[f"{role}_relative_path"] != relative
-            or manifest_fields[f"{role}_sha256"] != record.get("sha256")
-            or manifest_fields[f"{role}_size_bytes"]
-            != str(record.get("size_bytes"))
-            or manifest_fields[f"{role}_mode_octal"] != record.get("mode")
-        ):
-            raise BootstrapError(f"terminal prebuilt binary {index} identity is not exact")
-        capture_artifact(
-            record,
-            f"terminal prebuilt binary {index}",
-            full=True,
-            extra_fields=frozenset({"role", "relative_path"}),
-            expected_path=prebuilt_root.joinpath(*relative.split("/")),
-            maximum_bytes=2 * 1024 * 1024 * 1024,
-            expected_mode=_TOOL_MODE,
-            containment_root=artifact_root,
-        )
-    require_inventory(
-        prebuilt_root,
-        {".sumeragi-v2-prebuilt-binaries.tsv", "release", "message-control"},
-        "terminal prebuilt invocation directory",
-        containment_root=artifact_root,
-        expected_mode=_TOOL_MODE,
-    )
-    require_inventory(
-        prebuilt_root / "release",
-        {"iroha3d", "iroha", "kagami"},
-        "terminal prebuilt release directory",
-        containment_root=artifact_root,
-        expected_mode=_TOOL_MODE,
-    )
-    require_inventory(
-        prebuilt_root / "message-control",
-        {"release"},
-        "terminal prebuilt message-control directory",
-        containment_root=artifact_root,
-        expected_mode=_TOOL_MODE,
-    )
-    require_inventory(
-        prebuilt_root / "message-control" / "release",
-        {"iroha3d"},
-        "terminal prebuilt message-control release directory",
-        containment_root=artifact_root,
-        expected_mode=_TOOL_MODE,
-    )
-
-    scaling = _require_exact_json_fields(
-        receipt_evidence["multilane_scaling_bundle"],
-        {"root", "file_count", "total_size_bytes", "directories", "files"},
-        "terminal scaling bundle",
-    )
-    if not isinstance(scaling["root"], str):
-        raise BootstrapError("terminal scaling bundle root is malformed")
-    scaling_root = _absolute_resolved_existing(
-        Path(scaling["root"]), "terminal scaling bundle root"
-    )
-    capture_directory(
-        scaling_root,
-        "terminal scaling bundle root",
-        containment_root=scaling_root,
-    )
-    scaling_directories = scaling["directories"]
-    scaling_files = scaling["files"]
-    if (
-        not isinstance(scaling_directories, list)
-        or len(scaling_directories) > _MAX_SCALING_BUNDLE_DIRECTORY_COUNT
-        or not isinstance(scaling_files, list)
-        or len(scaling_files) > _MAX_SCALING_BUNDLE_FILE_COUNT
-        or type(scaling["file_count"]) is not int
-        or scaling["file_count"] != len(scaling_files)
-        or type(scaling["total_size_bytes"]) is not int
-        or not 0 <= scaling["total_size_bytes"] <= _MAX_SCALING_BUNDLE_TOTAL_BYTES
-    ):
-        raise BootstrapError("terminal scaling bundle inventory is malformed")
-    parsed_directories: list[str] = []
-    for index, relative in enumerate(scaling_directories):
-        parts = _terminal_relative_path(relative, f"terminal scaling directory {index}")
-        parsed_directories.append(relative)
-        capture_directory(
-            scaling_root.joinpath(*parts),
-            f"terminal scaling directory {index}",
-            containment_root=scaling_root,
-        )
-    if parsed_directories != sorted(set(parsed_directories)):
-        raise BootstrapError("terminal scaling directories are not sorted and unique")
-    parsed_files: list[str] = []
-    total_size = 0
-    scaling_manifest: Path | None = None
-    for index, record in enumerate(scaling_files):
-        if not isinstance(record, dict):
-            raise BootstrapError(f"terminal scaling file {index} is malformed")
-        relative = record.get("relative_path")
-        parts = _terminal_relative_path(relative, f"terminal scaling file {index}")
-        parsed_files.append(relative)
-        snapshot = capture_artifact(
-            record,
-            f"terminal scaling file {index}",
-            full=True,
-            extra_fields=frozenset({"relative_path"}),
-            expected_path=scaling_root.joinpath(*parts),
-            maximum_bytes=_MAX_SCALING_BUNDLE_FILE_BYTES,
-            containment_root=scaling_root,
-        )
-        total_size += snapshot.size
-        if relative == "scaling_evidence.json":
-            scaling_manifest = snapshot.path
-    if parsed_files != sorted(set(parsed_files)) or total_size != scaling["total_size_bytes"]:
-        raise BootstrapError("terminal scaling files are not one exact sorted inventory")
-    if scaling_manifest is None:
-        raise BootstrapError("terminal scaling bundle omits scaling_evidence.json")
-    live_files: list[str] = []
-    live_directories: list[str] = []
-    for current, names, filenames in os.walk(scaling_root, followlinks=False):
-        current_path = Path(current)
-        for name in names:
-            path = current_path / name
-            metadata = path.lstat()
-            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-                raise BootstrapError("terminal scaling bundle contains an unsafe directory")
-            live_directories.append(path.relative_to(scaling_root).as_posix())
-        for name in filenames:
-            path = current_path / name
-            metadata = path.lstat()
-            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-                raise BootstrapError("terminal scaling bundle contains an unsafe file")
-            live_files.append(path.relative_to(scaling_root).as_posix())
-    if sorted(live_directories) != parsed_directories or sorted(live_files) != parsed_files:
-        raise BootstrapError("terminal scaling bundle live inventory does not match receipt")
-
-    retained_validator = capture_artifact(
-        receipt_evidence["multilane_scaling_retained_validator"],
-        "terminal retained scaling validator",
-        full=True,
-        expected_path=release_root / "scripts" / "nexus" / "validate_multilane_scaling_evidence.py",
-    )
-    trust_anchors = _require_exact_json_fields(
-        receipt_evidence["multilane_scaling_trust_anchors"],
-        {
-            "trial_harness_sha256",
-            "configuration_sha256",
-            "irohad_sha256",
-            "iroha_cli_sha256",
-            "repository_root",
-            "retained_tooling",
-        },
-        "terminal scaling trust anchors",
-    )
-    for field, environment_name in _SCALING_DIGEST_ENVIRONMENT.items():
-        value = authenticated_environment.get(environment_name)
-        if not isinstance(value, str):
-            raise BootstrapError(f"authenticated runner environment omits {environment_name}")
-        _require_digest(value, f"authenticated {environment_name}")
-        if trust_anchors[field] != value:
-            raise BootstrapError(f"terminal scaling trust anchor {field} is not authenticated")
-    manifest_environment = authenticated_environment.get(
-        "IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"
-    )
-    if manifest_environment != str(scaling_manifest):
-        raise BootstrapError("terminal scaling manifest is not the authenticated runner input")
-    if trust_anchors["repository_root"] != str(release_root):
-        raise BootstrapError("terminal scaling trust anchors have the wrong repository root")
-    retained_tooling = trust_anchors["retained_tooling"]
-    if not isinstance(retained_tooling, list) or len(retained_tooling) != len(_SCALING_REQUIRED_TOOLING):
-        raise BootstrapError("terminal scaling retained tooling inventory is incomplete")
-    for index, ((role, source_path), record) in enumerate(
-        zip(_SCALING_REQUIRED_TOOLING, retained_tooling)
-    ):
-        if (
-            not isinstance(record, dict)
-            or record.get("role") != role
-            or record.get("source_path") != source_path
-        ):
-            raise BootstrapError(f"terminal retained scaling tool {index} identity is not exact")
-        capture_artifact(
-            record,
-            f"terminal retained scaling tool {index}",
-            full=True,
-            extra_fields=frozenset({"role", "source_path"}),
-            expected_path=release_root.joinpath(*source_path.split("/")),
-        )
-    if retained_validator.mode & 0o111 == 0:
-        raise BootstrapError("terminal retained scaling validator is not executable")
-
-    g4p = _require_exact_json_fields(
-        receipt_evidence["g4p_multilane"],
-        {"schema_version", "completion", "run_summary", "run_logs"},
-        "terminal G-4P evidence",
-    )
-    if type(g4p["schema_version"]) is not int or g4p["schema_version"] != 1:
-        raise BootstrapError("terminal G-4P evidence has the wrong schema")
-    if not isinstance(g4p["completion"], dict) or not isinstance(g4p["completion"].get("path"), str):
-        raise BootstrapError("terminal G-4P completion is malformed")
-    g4p_root = Path(g4p["completion"]["path"]).parent
-    capture_artifact(
-        g4p["completion"],
-        "terminal G-4P completion",
-        full=True,
-        expected_path=g4p_root / "COMPLETED.tsv",
-        maximum_bytes=1024 * 1024,
-    )
-    capture_artifact(
-        g4p["run_summary"],
-        "terminal G-4P run summary",
-        full=True,
-        expected_path=g4p_root / "runs.tsv",
-        maximum_bytes=1024 * 1024,
-    )
-    g4p_logs = g4p["run_logs"]
-    g4p_names = (
-        "run-00-nexus_and_streaming.log",
-        "run-01-nexus_and_streaming.log",
-        "run-02-nexus_and_streaming.log",
-        "run-03-native_amx_routing.log",
-    )
-    if not isinstance(g4p_logs, list) or len(g4p_logs) != len(g4p_names):
-        raise BootstrapError("terminal G-4P run-log inventory is incomplete")
-    for index, (record, filename) in enumerate(zip(g4p_logs, g4p_names)):
-        capture_artifact(
-            record,
-            f"terminal G-4P run log {index}",
-            full=True,
-            expected_path=g4p_root / filename,
-            maximum_bytes=16 * 1024 * 1024,
-        )
-    require_inventory(g4p_root, {"COMPLETED.tsv", "runs.tsv", *g4p_names}, "terminal G-4P directory")
-
-    g12 = _require_exact_json_fields(
-        receipt_evidence["g12_cross_dataspace"],
-        {
-            "seed_completion",
-            "seed_summary",
-            "seed_run_logs",
-            "fault_soak_completion",
-            "fault_soak_log",
-        },
-        "terminal G-12 evidence",
-    )
-    if not isinstance(g12["seed_completion"], dict) or not isinstance(
-        g12["seed_completion"].get("path"), str
-    ):
-        raise BootstrapError("terminal G-12 seed completion is malformed")
-    if not isinstance(g12["fault_soak_completion"], dict) or not isinstance(
-        g12["fault_soak_completion"].get("path"), str
-    ):
-        raise BootstrapError("terminal G-12 fault-soak completion is malformed")
-    seed_root = Path(g12["seed_completion"]["path"]).parent
-    soak_root = Path(g12["fault_soak_completion"]["path"]).parent
-    if seed_root == soak_root:
-        raise BootstrapError("terminal G-12 seed and soak roots are not distinct")
-    capture_artifact(
-        g12["seed_completion"],
-        "terminal G-12 seed completion",
-        full=True,
-        expected_path=seed_root / "COMPLETED.tsv",
-        maximum_bytes=1024 * 1024,
-    )
-    capture_artifact(
-        g12["seed_summary"],
-        "terminal G-12 seed summary",
-        full=True,
-        expected_path=seed_root / "runs.tsv",
-        maximum_bytes=1024 * 1024,
-    )
-    seed_logs = g12["seed_run_logs"]
-    seed_names = tuple(f"seed-{ordinal:02d}.log" for ordinal in range(10))
-    if not isinstance(seed_logs, list) or len(seed_logs) != len(seed_names):
-        raise BootstrapError("terminal G-12 seed-log inventory is incomplete")
-    for index, (record, filename) in enumerate(zip(seed_logs, seed_names)):
-        capture_artifact(
-            record,
-            f"terminal G-12 seed log {index}",
-            full=True,
-            expected_path=seed_root / filename,
-            maximum_bytes=16 * 1024 * 1024,
-        )
-    capture_artifact(
-        g12["fault_soak_completion"],
-        "terminal G-12 fault-soak completion",
-        full=True,
-        expected_path=soak_root / "COMPLETED.tsv",
-        maximum_bytes=1024 * 1024,
-    )
-    capture_artifact(
-        g12["fault_soak_log"],
-        "terminal G-12 fault-soak log",
-        full=True,
-        expected_path=soak_root / "fault-soak.log",
-        maximum_bytes=16 * 1024 * 1024,
-    )
-    require_inventory(seed_root, {"COMPLETED.tsv", "runs.tsv", *seed_names}, "terminal G-12 seed directory")
-    require_inventory(soak_root, {"COMPLETED.tsv", "fault-soak.log"}, "terminal G-12 soak directory")
-
-    return artifact_snapshots, directory_snapshots
-
-
-def _retained_release_layout(
-    evidence: Path,
-    evidence_fd: int,
-) -> tuple[Path, Path, Path, FileSnapshot | None, FileSnapshot | None, FileSnapshot | None]:
-    """Authenticate the outer-published retained tree through held directories."""
-
-    result_name = "release-runner-result.json"
-    try:
-        os.stat(result_name, dir_fd=evidence_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        release_runner = evidence / "release-runner"
-        return (
-            release_runner,
-            release_runner / "output" / "release" / "RELEASE_COMPLETED.json",
-            release_runner / "sealed-identity.json",
-            None,
-            None,
-            None,
-        )
-    except OSError as error:
-        raise BootstrapError("protected outer release result is unavailable") from error
-    result_path = evidence / result_name
-    result_snapshot = _read_file_at(
-        evidence_fd,
-        result_name,
-        result_path,
-        "protected outer release result",
-        maximum_bytes=_MAX_EVIDENCE_BYTES,
-    )
-    if (
-        result_snapshot.mode != _DATA_MODE
-        or result_snapshot.owner != os.getuid()
-        or result_snapshot.nlink != 1
-    ):
-        raise BootstrapError("protected outer release result metadata is not exact")
-    result = _require_exact_json_fields(
-        _parse_canonical_json(result_snapshot, "protected outer release result"),
-        {
-            "format", "schema_version", "invocation_root", "source_root",
-            "source_manifest_sha256", "sealed_identity", "receipt", "inventory",
-            "receipt_validation",
-        },
-        "protected outer release result",
-    )
-    if (
-        result["format"] != "iroha-sumeragi-v2-retained-release-evidence"
-        or type(result["schema_version"]) is not int
-        or result["schema_version"] != 1
-        or not isinstance(result["invocation_root"], str)
-        or not isinstance(result["source_root"], str)
-        or not isinstance(result["source_manifest_sha256"], str)
-        or _DIGEST_RE.fullmatch(result["source_manifest_sha256"]) is None
-    ):
-        raise BootstrapError("protected outer release result schema is not exact")
-    release_runner = _absolute_resolved_existing(
-        Path(result["invocation_root"]), "retained release evidence root"
-    )
-    source = _absolute_resolved_existing(
-        Path(result["source_root"]), "retained sealed source"
-    )
-    if (
-        source != release_runner / "source"
-        or _inside(release_runner, evidence)
-        or _inside(evidence, release_runner)
-    ):
-        raise BootstrapError("retained release evidence is not an exact external root")
-
-    root_snapshot = _private_directory_snapshot(
-        release_runner, "retained release evidence root"
-    )
-    directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        root_fd = os.open(release_runner, directory_flags)
-    except OSError as error:
-        raise BootstrapError("retained release evidence root could not be held") from error
-    root_opened = os.fstat(root_fd)
-    if (
-        not stat.S_ISDIR(root_opened.st_mode)
-        or (root_opened.st_dev, root_opened.st_ino)
-        != (root_snapshot.device, root_snapshot.inode)
-        or stat.S_IMODE(root_opened.st_mode) != root_snapshot.mode
-        or root_opened.st_uid != root_snapshot.owner
-    ):
-        os.close(root_fd)
-        raise BootstrapError("retained release evidence root changed while opened")
-
-    protected_specs = {
-        "receipt": (
-            "RELEASE_COMPLETED.json",
-            _MAX_TERMINAL_RECEIPT_BYTES,
-            "output/release/RELEASE_COMPLETED.json",
+        raise BootstrapError(
+            f"bootstrap component is not UTF-8: {filename}"
+        ) from error
+    exec(
+        compile(
+            source,
+            f"<release-bootstrap-component:{filename}>",
+            "exec",
         ),
-        "sealed_identity": (
-            "sealed-identity.json", _MAX_IDENTITY_BYTES, "sealed-identity.json",
-        ),
-        "inventory": (
-            "release-retained-inventory.json",
-            256 * 1024 * 1024,
-            "retained-evidence-inventory.json",
-        ),
-        "receipt_validation": (
-            "receipt-validation-ack.json",
-            _MAX_EVIDENCE_BYTES,
-            "receipt-validation-ack.json",
-        ),
-    }
-    protected: dict[str, FileSnapshot] = {}
-    binding_records: dict[str, dict[str, Any]] = {}
-    try:
-        for field, (filename, maximum, relative) in protected_specs.items():
-            record = _require_exact_json_fields(
-                result[field], {"path", "sha256", "size", "protected_path"},
-                f"retained {field} binding",
-            )
-            expected_local = release_runner.joinpath(*relative.split("/"))
-            expected_protected = evidence / filename
-            if (
-                not isinstance(record["path"], str)
-                or Path(record["path"]) != expected_local
-                or not isinstance(record["protected_path"], str)
-                or Path(record["protected_path"]) != expected_protected
-                or not isinstance(record["sha256"], str)
-                or _DIGEST_RE.fullmatch(record["sha256"]) is None
-                or type(record["size"]) is not int
-                or record["size"] < 0
-            ):
-                raise BootstrapError(f"retained {field} binding is not exact")
-            copied = _read_file_at(
-                evidence_fd,
-                filename,
-                expected_protected,
-                f"protected retained {field}",
-                maximum_bytes=maximum,
-            )
-            if (
-                copied.sha256 != record["sha256"]
-                or copied.size != record["size"]
-                or copied.mode != _DATA_MODE
-                or copied.owner != os.getuid()
-                or copied.nlink != 1
-            ):
-                raise BootstrapError(f"retained {field} protected copy is not exact")
-            protected[field] = copied
-            binding_records[field] = record
-
-        inventory_local = _read_file_at(
-            root_fd,
-            "retained-evidence-inventory.json",
-            release_runner / "retained-evidence-inventory.json",
-            "retained evidence inventory",
-            maximum_bytes=256 * 1024 * 1024,
-        )
-        if (
-            inventory_local.sha256 != protected["inventory"].sha256
-            or inventory_local.size != protected["inventory"].size
-            or inventory_local.owner != os.getuid()
-            or inventory_local.nlink != 1
-            or inventory_local.mode != _DATA_MODE
-        ):
-            raise BootstrapError("retained inventory local and protected copies disagree")
-        inventory_snapshot = protected["inventory"]
-        inventory = _require_exact_json_fields(
-            _parse_canonical_json(inventory_snapshot, "retained release inventory"),
-            {
-                "format", "schema_version", "invocation_root", "source_root",
-                "source_manifest_sha256", "record_count", "file_bytes", "records",
-            },
-            "retained release inventory",
-        )
-        records = inventory["records"]
-        if (
-            inventory["format"] != result["format"]
-            or type(inventory["schema_version"]) is not int
-            or inventory["schema_version"] != 1
-            or inventory["invocation_root"] != str(release_runner)
-            or inventory["source_root"] != str(source)
-            or inventory["source_manifest_sha256"]
-            != result["source_manifest_sha256"]
-            or type(records) is not list
-            or type(inventory["record_count"]) is not int
-            or inventory["record_count"] != len(records)
-            or not 0 <= inventory["record_count"] <= _MAX_RETAINED_RECORDS
-            or type(inventory["file_bytes"]) is not int
-            or not 0 <= inventory["file_bytes"] <= _MAX_RETAINED_TOTAL_BYTES
-        ):
-            raise BootstrapError("retained release inventory contract is not exact")
-        for index, record in enumerate(records):
-            if not isinstance(record, dict):
-                raise BootstrapError(f"retained release inventory record {index} is not exact")
-            kind = record.get("kind")
-            expected_keys = (
-                {"path", "kind", "mode"}
-                if kind == "directory"
-                else {"path", "kind", "mode", "size", "sha256"}
-                if kind == "file"
-                else set()
-            )
-            relative = record.get("path")
-            mode = record.get("mode")
-            if (
-                set(record) != expected_keys
-                or not isinstance(relative, str)
-                or not relative
-                or relative.startswith("/")
-                or any(part in {"", ".", ".."} for part in relative.split("/"))
-                or len(relative.encode()) > _MAX_RETAINED_PATH_BYTES
-                or len(relative.split("/")) > _MAX_RETAINED_DEPTH
-                or not isinstance(mode, str)
-                or re.fullmatch(r"[0-7]{4}", mode) is None
-                or (
-                    kind == "file"
-                    and (
-                        type(record.get("size")) is not int
-                        or not 0 <= record["size"] <= _MAX_RETAINED_FILE_BYTES
-                        or not isinstance(record.get("sha256"), str)
-                        or _DIGEST_RE.fullmatch(record["sha256"]) is None
-                    )
-                )
-            ):
-                raise BootstrapError(f"retained release inventory record {index} is not exact")
-
-        observed: list[dict[str, Any]] = []
-        local_files: dict[str, LargeFileSnapshot] = {}
-        file_bytes = 0
-        record_count = 0
-        stable_directory_fields = (
-            "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink",
-            "st_mtime_ns", "st_ctime_ns",
-        )
-
-        def directory_names(descriptor: int, label: str) -> tuple[str, ...]:
-            names: list[str] = []
-            try:
-                with os.scandir(descriptor) as entries:
-                    for entry in entries:
-                        names.append(entry.name)
-                        if len(names) > _MAX_RETAINED_RECORDS:
-                            raise BootstrapError(f"{label} contains too many entries")
-            except OSError as error:
-                raise BootstrapError(f"{label} could not be enumerated") from error
-            return tuple(sorted(names))
-
-        def walk(descriptor: int, relative_directory: str) -> None:
-            nonlocal file_bytes, record_count
-            before = os.fstat(descriptor)
-            names = directory_names(
-                descriptor, f"retained {relative_directory or '.'}"
-            )
-            for name in names:
-                if not relative_directory and name in {
-                    "source", "retained-evidence-inventory.json",
-                }:
-                    continue
-                if name.startswith((".owned-quarantine.", ".owned-quiescent.")):
-                    raise BootstrapError("retained release contains a cleanup quarantine")
-                relative = name if not relative_directory else f"{relative_directory}/{name}"
-                if (
-                    len(relative.encode()) > _MAX_RETAINED_PATH_BYTES
-                    or len(relative.split("/")) > _MAX_RETAINED_DEPTH
-                ):
-                    raise BootstrapError("retained release path exceeds its bound")
-                try:
-                    metadata = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                except OSError as error:
-                    raise BootstrapError(f"retained release entry is unavailable: {relative}") from error
-                record_count += 1
-                if (
-                    record_count > _MAX_RETAINED_RECORDS
-                    or metadata.st_uid != os.getuid()
-                    or stat.S_ISLNK(metadata.st_mode)
-                ):
-                    raise BootstrapError(f"retained release entry is unsafe: {relative}")
-                path = release_runner.joinpath(*relative.split("/"))
-                if stat.S_ISDIR(metadata.st_mode):
-                    observed.append({
-                        "path": relative,
-                        "kind": "directory",
-                        "mode": f"{stat.S_IMODE(metadata.st_mode):04o}",
-                    })
-                    try:
-                        child = os.open(name, directory_flags, dir_fd=descriptor)
-                    except OSError as error:
-                        raise BootstrapError(f"retained directory could not be opened: {relative}") from error
-                    try:
-                        opened = os.fstat(child)
-                        if not stat.S_ISDIR(opened.st_mode) or any(
-                            getattr(opened, field) != getattr(metadata, field)
-                            for field in stable_directory_fields
-                        ):
-                            raise BootstrapError(f"retained directory changed: {relative}")
-                        walk(child, relative)
-                    finally:
-                        os.close(child)
-                    current = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-                    if any(
-                        getattr(current, field) != getattr(metadata, field)
-                        for field in stable_directory_fields
-                    ):
-                        raise BootstrapError(f"retained directory changed: {relative}")
-                elif stat.S_ISREG(metadata.st_mode):
-                    if metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) & 0o022:
-                        raise BootstrapError(f"retained release file is unsafe: {relative}")
-                    snapshot = _capture_large_file_at(
-                        descriptor,
-                        name,
-                        path,
-                        f"retained release entry {relative}",
-                        maximum_bytes=_MAX_RETAINED_FILE_BYTES,
-                    )
-                    file_bytes += snapshot.size
-                    if file_bytes > _MAX_RETAINED_TOTAL_BYTES:
-                        raise BootstrapError("retained release files exceed their total bound")
-                    observed.append({
-                        "path": relative,
-                        "kind": "file",
-                        "mode": f"{snapshot.mode:04o}",
-                        "size": snapshot.size,
-                        "sha256": snapshot.sha256,
-                    })
-                    local_files[relative] = snapshot
-                else:
-                    raise BootstrapError(f"retained release entry is special: {relative}")
-            after = os.fstat(descriptor)
-            if names != directory_names(
-                descriptor, f"retained {relative_directory or '.'}"
-            ) or any(
-                getattr(after, field) != getattr(before, field)
-                for field in stable_directory_fields
-            ):
-                raise BootstrapError(
-                    f"retained directory changed while read: {relative_directory or '.'}"
-                )
-
-        walk(root_fd, "")
-        if (
-            observed != records
-            or inventory["file_bytes"] != file_bytes
-            or inventory["record_count"] != record_count
-            or _private_directory_snapshot(
-                release_runner, "retained release evidence root"
-            ) != root_snapshot
-        ):
-            raise BootstrapError("retained release exact inventory changed")
-        for field, (_, _, relative) in protected_specs.items():
-            if field == "inventory":
-                local_digest = inventory_local.sha256
-                local_size = inventory_local.size
-            else:
-                local = local_files.get(relative)
-                if local is None:
-                    raise BootstrapError(f"retained {field} is absent from the exact tree")
-                local_digest = local.sha256
-                local_size = local.size
-            record = binding_records[field]
-            if record["sha256"] != local_digest or record["size"] != local_size:
-                raise BootstrapError(f"retained {field} local binding changed")
-    finally:
-        os.close(root_fd)
-
-    ack_snapshot = protected["receipt_validation"]
-    ack = _require_exact_json_fields(
-        _parse_canonical_json(ack_snapshot, "receipt validation acknowledgment"),
-        {"format", "schema_version", "profile", "invocation_root", "sealed_source", "receipt", "validator", "argv", "exit_status", "stdout", "stderr"},
-        "receipt validation acknowledgment",
+        globals(),
     )
-    receipt_record = _require_exact_json_fields(ack["receipt"], {"path", "sha256", "size"}, "ack receipt")
-    source_record = _require_exact_json_fields(ack["sealed_source"], {"path", "manifest_sha256"}, "ack sealed source")
-    validator_record = _require_exact_json_fields(ack["validator"], {"path", "sha256", "bootstrap_completion_sha256"}, "ack validator")
-    stdout_record = _require_exact_json_fields(ack["stdout"], {"base64", "sha256", "size"}, "ack stdout")
-    stderr_record = _require_exact_json_fields(ack["stderr"], {"base64", "sha256", "size"}, "ack stderr")
-    argv_record = _require_exact_json_fields(ack["argv"], {"profile", "python_flags", "validator", "operation", "option_names_sha256"}, "ack argv")
-    expected_stdout = f"Sumeragi v2 aggregate release receipt verified: {result['receipt']['path']}\n".encode()
-    validator_snapshot = _read_file_at(
-        evidence_fd,
-        "validate-receipt.py",
-        evidence / "validate-receipt.py",
-        "archived receipt validator",
+
+
+_BOOTSTRAP_COMPONENT_SOURCES: dict[str, FileSnapshot] = {}
+_BOOTSTRAP_SOURCE_DIRECTORY = Path(__file__).resolve(strict=True).parent
+for _bootstrap_component_name in _BOOTSTRAP_COMPONENT_FILES:
+    _bootstrap_component_snapshot = _read_file(
+        _BOOTSTRAP_SOURCE_DIRECTORY / _bootstrap_component_name,
+        f"protected bootstrap component {_bootstrap_component_name}",
         maximum_bytes=_MAX_HELPER_BYTES,
     )
-    try:
-        stdout = base64.b64decode(stdout_record["base64"], validate=True)
-        stderr = base64.b64decode(stderr_record["base64"], validate=True)
-    except (TypeError, ValueError, binascii.Error) as error:
-        raise BootstrapError("receipt validation acknowledgment streams are malformed") from error
-    if (
-        ack["format"] != "iroha-sumeragi-v2-receipt-validation-ack"
-        or type(ack["schema_version"]) is not int or ack["schema_version"] != 1
-        or ack["profile"] != "release" or ack["invocation_root"] != str(release_runner)
-        or source_record != {"path": str(source), "manifest_sha256": result["source_manifest_sha256"]}
-        or receipt_record != {"path": result["receipt"]["path"], "sha256": protected["receipt"].sha256, "size": protected["receipt"].size}
-        or validator_record["path"] != str(validator_snapshot.path)
-        or validator_record["sha256"] != validator_snapshot.sha256
-        or not isinstance(validator_record["bootstrap_completion_sha256"], str)
-        or _DIGEST_RE.fullmatch(validator_record["bootstrap_completion_sha256"]) is None
-        or type(receipt_record["size"]) is not int
-        or type(ack["exit_status"]) is not int or ack["exit_status"] != 0
-        or argv_record["profile"] != "release"
-        or argv_record["python_flags"] != ["-I", "-S"]
-        or argv_record["validator"] != "protected:validate-receipt.py"
-        or argv_record["operation"] != "verify-existing-and-ack"
-        or argv_record["option_names_sha256"] != "deea2d469c8fe65392527c24562b64fa728c21f6ee9f679d595e09304e8b56b1"
-        or type(stdout_record["size"]) is not int or type(stderr_record["size"]) is not int
-        or stdout != expected_stdout or stderr
-        or stdout_record != {"base64": base64.b64encode(stdout).decode(), "sha256": hashlib.sha256(stdout).hexdigest(), "size": len(stdout)}
-        or stderr_record != {"base64": "", "sha256": hashlib.sha256(b"").hexdigest(), "size": 0}
-    ):
-        raise BootstrapError("receipt validation acknowledgment contract is not exact")
-    return release_runner, protected["receipt"].path, protected["sealed_identity"].path, result_snapshot, inventory_snapshot, ack_snapshot
+    _execute_bootstrap_component(
+        _bootstrap_component_snapshot,
+        _bootstrap_component_name,
+    )
+    _BOOTSTRAP_COMPONENT_SOURCES[_bootstrap_component_name] = (
+        _bootstrap_component_snapshot
+    )
+del _bootstrap_component_name, _bootstrap_component_snapshot
 
 
-def _receipt_validation_failure(
-    evidence: Path,
-    evidence_fd: int,
-    identity: dict[str, Any],
-    identity_snapshot: FileSnapshot,
-    bootstrap_marker: FileSnapshot,
-    protected_validator: FileSnapshot,
-) -> tuple[FileSnapshot, dict[str, FileSnapshot]]:
-    """Authenticate the bounded failure record published after root cleanup."""
+def _framework_python_configuration(value: Any) -> dict[str, Any]:
+    """Validate the path-free schema-2 loader contract from the helper."""
 
-    marker_snapshot = _read_file_at(
-        evidence_fd,
-        "RECEIPT_VALIDATION_FAILED.json",
-        evidence / "RECEIPT_VALIDATION_FAILED.json",
-        "receipt validation failure marker",
-        maximum_bytes=_MAX_VALIDATOR_FAILURE_MARKER_BYTES,
-    )
-    marker = _require_exact_json_fields(
-        _parse_canonical_json(marker_snapshot, "receipt validation failure marker"),
-        {
-            "format", "schema_version", "result", "stage", "profile",
-            "bootstrap_completion_sha256", "candidate_identity",
-            "sealed_source_manifest_sha256", "receipt", "validator", "argv",
-            "diagnostics", "invocation_cleanup",
-        },
-        "receipt validation failure marker",
-    )
-    candidate = _require_exact_json_fields(
-        marker["candidate_identity"], {"sha256", "head_commit", "head_tree"},
-        "receipt validation failure candidate identity",
-    )
-    receipt = _require_exact_json_fields(
-        marker["receipt"], {"disclosure", "sha256", "size_bytes"},
-        "receipt validation failure receipt",
-    )
-    validator = _require_exact_json_fields(
-        marker["validator"], {"archive_name", "sha256", "exit_status"},
-        "receipt validation failure validator",
-    )
-    argv = _require_exact_json_fields(
-        marker["argv"],
-        {"profile", "python_flags", "validator", "operation", "option_names_sha256"},
-        "receipt validation failure argv",
-    )
-    diagnostics = _require_exact_json_fields(
-        marker["diagnostics"], {"stdout", "stderr"},
-        "receipt validation failure diagnostics",
-    )
-    if (
-        marker["format"] != "iroha-sumeragi-v2-receipt-validation-failure"
-        or type(marker["schema_version"]) is not int
-        or marker["schema_version"] != 1
-        or marker["result"] != "release-failed"
-        or marker["stage"] != "protected-receipt-validation"
-        or marker["profile"] != "release"
-        or marker["bootstrap_completion_sha256"] != bootstrap_marker.sha256
-        or candidate != {
-            "sha256": identity_snapshot.sha256,
-            "head_commit": identity["head_commit"],
-            "head_tree": identity["head_tree"],
-        }
-        or not isinstance(marker["sealed_source_manifest_sha256"], str)
-        or _DIGEST_RE.fullmatch(marker["sealed_source_manifest_sha256"]) is None
-        or receipt.get("disclosure") != "unverified-no-retention"
-        or not isinstance(receipt.get("sha256"), str)
-        or _DIGEST_RE.fullmatch(receipt["sha256"]) is None
-        or type(receipt.get("size_bytes")) is not int
-        or receipt["size_bytes"] < 0
-        or validator.get("archive_name") != "validate-receipt.py"
-        or validator.get("sha256") != protected_validator.sha256
-        or type(validator.get("exit_status")) is not int
-        or not 1 <= validator["exit_status"] <= 255
-        or argv != {
-            "profile": "release",
-            "python_flags": ["-I", "-S"],
-            "validator": "protected:validate-receipt.py",
-            "operation": "verify-existing-and-ack",
-            "option_names_sha256": _VALIDATOR_OPTION_NAMES_SHA256,
-        }
-        or marker["invocation_cleanup"] != "complete"
-    ):
-        raise BootstrapError("receipt validation failure marker contract is not exact")
-
-    streams: dict[str, FileSnapshot] = {}
-    for name in ("stdout", "stderr"):
-        record = _require_exact_json_fields(
-            diagnostics[name],
-            {
-                "name", "sha256", "captured_size_bytes", "observed_size_bytes",
-                "truncated", "mode",
-            },
-            f"receipt validator {name} diagnostic",
-        )
-        expected_name = f"receipt-validator-failure.{name}"
-        if (
-            record.get("name") != expected_name
-            or not isinstance(record.get("sha256"), str)
-            or _DIGEST_RE.fullmatch(record["sha256"]) is None
-            or type(record.get("captured_size_bytes")) is not int
-            or not 0 <= record["captured_size_bytes"] <= _MAX_VALIDATOR_DIAGNOSTIC_BYTES
-            or type(record.get("observed_size_bytes")) is not int
-            or record["observed_size_bytes"] < record["captured_size_bytes"]
-            or type(record.get("truncated")) is not bool
-            or record["truncated"]
-            != (record["observed_size_bytes"] > record["captured_size_bytes"])
-            or record.get("mode") != "0400"
-        ):
-            raise BootstrapError(f"receipt validator {name} diagnostic contract is not exact")
-        snapshot = _read_file_at(
-            evidence_fd,
-            expected_name,
-            evidence / expected_name,
-            f"receipt validator {name} diagnostic",
-            maximum_bytes=_MAX_VALIDATOR_DIAGNOSTIC_BYTES,
-        )
-        if (
-            snapshot.sha256 != record["sha256"]
-            or snapshot.size != record["captured_size_bytes"]
-            or snapshot.mode != _DATA_MODE
-            or snapshot.owner != os.getuid()
-            or snapshot.nlink != 1
-        ):
-            raise BootstrapError(f"receipt validator {name} diagnostic changed")
-        streams[name] = snapshot
-    for name in (
-        "BOOTSTRAP_RELEASE_COMPLETED.json", "RELEASE_COMPLETED.json",
-        "receipt-validation-ack.json", "release-retained-inventory.json",
-        "release-runner-result.json", "sealed-identity.json",
-    ):
-        try:
-            os.stat(name, dir_fd=evidence_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            raise BootstrapError("could not inspect failure-only evidence") from error
-        raise BootstrapError("receipt validation failure retained success evidence")
-    return marker_snapshot, streams
-
-
-def _remove_completed_runner_log(
-    evidence_fd: int, snapshot: LargeFileSnapshot, label: str
-) -> None:
-    """Remove a completed bootstrap-owned runner log at a quiescent boundary."""
-
-    try:
-        current = os.stat(snapshot.path.name, dir_fd=evidence_fd, follow_symlinks=False)
-    except OSError as error:
-        raise BootstrapError(f"{label} became unavailable before cleanup") from error
-    if (
-        not stat.S_ISREG(current.st_mode)
-        or (current.st_dev, current.st_ino) != (snapshot.device, snapshot.inode)
-        or current.st_uid != snapshot.owner
-        or current.st_nlink != snapshot.nlink
-        or current.st_size != snapshot.size
-        or stat.S_IMODE(current.st_mode) != snapshot.mode
-    ):
-        raise BootstrapError(f"{label} changed before cleanup")
-    try:
-        os.unlink(snapshot.path.name, dir_fd=evidence_fd)
-        os.fsync(evidence_fd)
-    except OSError as error:
-        raise BootstrapError(f"could not remove {label}") from error
-
-
-def _validate_terminal_receipt(
-    *,
-    evidence: Path,
-    candidate: Path,
-    bootstrap_marker: FileSnapshot,
-    bootstrap_sha256: str,
-    identity_snapshot: FileSnapshot,
-    identity: dict[str, Any],
-    runner_snapshot: FileSnapshot,
-    runner_record: dict[str, Any],
-    protected: dict[str, FileSnapshot],
-    identity_attestation: dict[str, Any],
-    expected_signer_fingerprint: str,
-    release_runner: Path | None = None,
-    receipt_path: Path | None = None,
-) -> tuple[
-    FileSnapshot,
-    dict[str, Any],
-    list[LargeFileSnapshot],
-    list[DirectorySnapshot],
-]:
-    release_runner = release_runner or evidence / "release-runner"
-    output = release_runner / "output"
-    release = output / "release"
-    directories = [
-        _private_directory_snapshot(release_runner, "release-runner directory"),
-        _private_directory_snapshot(output, "release output directory"),
-        _private_directory_snapshot(release, "terminal receipt directory"),
-    ]
-    receipt_path = receipt_path or release / "RELEASE_COMPLETED.json"
-    receipt_snapshot = _read_file(
-        receipt_path,
-        "terminal release receipt",
-        maximum_bytes=_MAX_TERMINAL_RECEIPT_BYTES,
-    )
-    if (
-        receipt_snapshot.mode != _DATA_MODE
-        or receipt_snapshot.owner != os.getuid()
-        or receipt_snapshot.nlink != 1
-    ):
-        raise BootstrapError(
-            "terminal release receipt must be owner-owned, single-link, and mode 0400"
-        )
-    receipt = _parse_canonical_json(receipt_snapshot, "terminal release receipt")
-    _require_exact_json_fields(
-        receipt,
-        {"schema_version", "protocol", "result", "identity", "authentication", "evidence"},
-        "terminal release receipt",
-    )
-    if (
-        type(receipt["schema_version"]) is not int
-        or receipt["schema_version"] != 1
-        or receipt["protocol"] != "sumeragi-v2"
-        or receipt["result"] != "release-complete"
-    ):
-        raise BootstrapError("terminal release receipt does not record release completion")
-    receipt_evidence = _require_exact_json_fields(
-        receipt["evidence"], _TERMINAL_EVIDENCE_KEYS, "terminal release evidence"
-    )
-    bootstrap_evidence = _require_exact_json_fields(
-        receipt_evidence["bootstrap"],
-        {
-            "completion",
-            "candidate_identity",
-            "runner",
-            "candidate_cargo_lock",
-            "trusted_inputs",
-            "identity_verification",
-            "runner_tools",
-        },
-        "terminal bootstrap evidence",
-    )
-    if (
-        not isinstance(bootstrap_evidence["trusted_inputs"], dict)
-        or set(bootstrap_evidence["trusted_inputs"]) != set(protected)
-        or not isinstance(bootstrap_evidence["identity_verification"], dict)
-        or not isinstance(bootstrap_evidence["runner_tools"], dict)
-        or set(bootstrap_evidence["runner_tools"])
-        != set(runner_record["tools"])
-    ):
-        raise BootstrapError("terminal bootstrap evidence inventory is not exact")
-    for label in (
-        "corridor_completion",
-        "formal_completion",
-        "formal_verus_evidence",
-        "formal_verus_log",
-        "formal_cross_tool_evidence",
-        "seed_matrix_completion",
-        "chaos_completion",
-        "taira_completion",
-    ):
-        record = receipt_evidence[label]
-        if (
-            not isinstance(record, dict)
-            or not isinstance(record.get("path"), str)
-            or not isinstance(record.get("sha256"), str)
-            or _DIGEST_RE.fullmatch(record["sha256"]) is None
-        ):
-            raise BootstrapError(f"terminal release evidence {label} is malformed")
-
-    receipt_identity = _require_exact_json_fields(
-        receipt["identity"],
-        {
-            "head_commit",
-            "head_tree",
-            "index_tree",
-            "cargo_lock_sha256",
-            "candidate_source_manifest_sha256",
-            "sealed_source_manifest_sha256",
-        },
-        "terminal release receipt identity",
-    )
-    expected_identity = {
-        "head_commit": identity["head_commit"],
-        "head_tree": identity["head_tree"],
-        "index_tree": identity["index_tree"],
-        "cargo_lock_sha256": identity["cargo_lock_sha256"],
-        "candidate_source_manifest_sha256": identity[
-            "workspace_source_manifest_sha256"
-        ],
+    keys = {
+        "framework",
+        "framework_version",
+        "stdlib",
+        "executable",
+        "base_executable",
+        "launcher_alias",
+        "path_config",
+        "framework_shadow",
+        "dynamic_library_directory",
+        "dyld_environment",
+        "platform_load_prefixes",
+        "mach_o_graph_sha256",
+        "dynamic_libraries",
     }
-    if any(receipt_identity.get(key) != value for key, value in expected_identity.items()):
-        raise BootstrapError("terminal release receipt has the wrong candidate identity")
+    if not isinstance(value, dict) or set(value) != keys:
+        raise BootstrapError("framework Python configuration is not exact")
+    framework = value.get("framework")
+    version = value.get("framework_version")
+    stdlib_name = value.get("stdlib")
     if (
-        not isinstance(receipt_identity["sealed_source_manifest_sha256"], str)
-        or _DIGEST_RE.fullmatch(receipt_identity["sealed_source_manifest_sha256"])
+        not _FRAMEWORK_PYTHON
+        or framework != _FRAMEWORK_NAME
+        or version != f"{sys.version_info.major}.{sys.version_info.minor}"
+        or stdlib_name != f"python{version}"
+        or value.get("executable") != "bin/python3"
+    ):
+        raise BootstrapError("framework Python identity is invalid")
+    base_executable = value.get("base_executable")
+    if (
+        not isinstance(base_executable, str)
+        or re.fullmatch(r"bin/[A-Za-z0-9][A-Za-z0-9._+-]*", base_executable)
         is None
     ):
-        raise BootstrapError("terminal release receipt has an invalid sealed-source digest")
-    terminal_artifacts, terminal_evidence_directories = (
-        _validate_terminal_release_evidence(
-            receipt_evidence=receipt_evidence,
-            evidence=output,
-            release_root=release_runner / "source",
-            receipt_identity=receipt_identity,
-            runner_record=runner_record,
+        raise BootstrapError("framework Python base executable is invalid")
+    alias = value.get("launcher_alias")
+    if alias is not None and (
+        not isinstance(alias, dict)
+        or set(alias) != {"path", "target"}
+        or not isinstance(alias.get("path"), str)
+        or re.fullmatch(
+            r"bin/[A-Za-z0-9][A-Za-z0-9._+-]*", alias["path"],
         )
-    )
-
-    authentication = _require_exact_json_fields(
-        receipt["authentication"],
-        {"schema_version", "bootstrap", "release_identity"},
-        "terminal release authentication",
-    )
-    if type(authentication["schema_version"]) is not int or authentication["schema_version"] != 2:
-        raise BootstrapError("terminal release authentication has the wrong schema version")
-    bootstrap = _require_exact_json_fields(
-        authentication["bootstrap"],
-        {
-            "schema_version",
-            "completion_sha256",
-            "frozen_bootstrap_sha256",
-            "candidate_root",
-            "candidate_identity_sha256",
-            "candidate_commit_oid",
-            "candidate_tree_oid",
-            "runner",
-            "signer_fingerprint",
-            "allowed_signers_principal",
-            "trusted_input_digests",
-            "trusted_input_sources",
-        },
-        "terminal release bootstrap authentication",
-    )
-    if (
-        type(bootstrap["schema_version"]) is not int
-        or bootstrap["schema_version"] != 1
-        or bootstrap["completion_sha256"] != bootstrap_marker.sha256
-        or bootstrap["frozen_bootstrap_sha256"] != bootstrap_sha256
-        or bootstrap["candidate_root"] != str(candidate)
-        or bootstrap["candidate_identity_sha256"] != identity_snapshot.sha256
-        or bootstrap["candidate_commit_oid"] != identity["head_commit"]
-        or bootstrap["candidate_tree_oid"] != identity["head_tree"]
+        is None
+        or alias["path"] == "bin/python3"
+        or alias.get("target") != "python3"
     ):
-        raise BootstrapError("terminal release receipt has the wrong bootstrap binding")
-    expected_trusted_digests = {
-        label: snapshot.sha256 for label, snapshot in sorted(protected.items())
-    }
-    if bootstrap["trusted_input_digests"] != expected_trusted_digests:
-        raise BootstrapError("terminal release receipt has wrong trusted-input digests")
-    expected_trusted_sources = {
-        label: {
-            "path": str(snapshot.path),
-            "sha256": snapshot.sha256,
-            "size_bytes": snapshot.size,
-            "mode": f"{snapshot.mode:04o}",
-            "owner_uid": snapshot.owner,
-            "nlink": snapshot.nlink,
+        raise BootstrapError("framework Python launcher alias is invalid")
+    allowed_base_executables = {"bin/python3"}
+    if isinstance(alias, dict):
+        allowed_base_executables.add(str(alias["path"]))
+    if base_executable not in allowed_base_executables:
+        raise BootstrapError("framework Python base executable is not internal")
+    version_digits = f"{sys.version_info.major}{sys.version_info.minor}"
+    lines = [
+        f"lib/python{version_digits}.zip",
+        f"lib/{stdlib_name}",
+        f"lib/{stdlib_name}/lib-dynload",
+    ]
+    path_payload = ("\n".join(lines) + "\n").encode("ascii")
+    if value.get("path_config") != {
+        "path": f"{framework}._pth",
+        "lines": lines,
+        "size": len(path_payload),
+        "sha256": hashlib.sha256(path_payload).hexdigest(),
+    }:
+        raise BootstrapError("framework Python path configuration is invalid")
+    if value.get("framework_shadow") != {
+        "path": f"{framework}.framework/Versions/{version}/{framework}",
+        "target": f"../../../{framework}",
+    }:
+        raise BootstrapError("framework Python shadow is invalid")
+    if (
+        value.get("dynamic_library_directory")
+        != _FRAMEWORK_DYNAMIC_LIBRARY_DIRECTORY
+        or value.get("dyld_environment")
+        != {
+            "DYLD_FRAMEWORK_PATH": ".",
+            "DYLD_LIBRARY_PATH": _FRAMEWORK_DYNAMIC_LIBRARY_DIRECTORY,
         }
-        for label, snapshot in sorted(protected.items())
-    }
-    if bootstrap["trusted_input_sources"] != expected_trusted_sources:
-        raise BootstrapError("terminal release receipt has wrong trusted-input sources")
-    if bootstrap["signer_fingerprint"] != expected_signer_fingerprint:
-        raise BootstrapError("terminal release receipt has the wrong protected signer")
-    if runner_snapshot.path != candidate / "scripts" / "run_sumeragi_v2_release_gates.sh":
-        raise BootstrapError("terminal release receipt has the wrong runner root binding")
-    receipt_runner = _require_exact_json_fields(
-        bootstrap["runner"],
-        {
-            "path",
-            "sha256",
-            "mode",
-            "argv",
-            "closed_path_resolution",
-            "output",
-            "tool_directory",
-            "tools",
-            "self_digest_environment_variables",
-        },
-        "terminal release bootstrap runner",
-    )
-    expected_runner = {
-        "path": str(runner_snapshot.path),
-        "sha256": runner_snapshot.sha256,
-        "mode": f"{runner_snapshot.mode:04o}",
-        "argv": runner_record["argv"],
-        "closed_path_resolution": runner_record["closed_path_resolution"],
-        "output": runner_record["output"],
-        "tool_directory": runner_record["tool_directory"],
-        "tools": runner_record["tools"],
-        "self_digest_environment_variables": runner_record[
-            "self_digest_environment_variables"
-        ],
-    }
-    if receipt_runner != expected_runner:
-        raise BootstrapError("terminal release receipt has the wrong runner binding")
-    release_identity = _require_exact_json_fields(
-        authentication["release_identity"],
-        {
-            "schema_version",
-            "signature_format",
-            "verification_status",
-            "candidate_commit_oid",
-            "candidate_tree_oid",
-            "signer_fingerprint",
-            "primary_key_fingerprint",
-            "allowed_signers_principal",
-            "release_root",
-            "archive_directory",
-            "trust_policy",
-            "attested_tools",
-            "attested_policies",
-            "replay",
-        },
-        "terminal release identity authentication",
-    )
-    expected_release_identity = {
-        "schema_version": 1,
-        "signature_format": "ssh",
-        "verification_status": "G",
-        "candidate_commit_oid": identity["head_commit"],
-        "candidate_tree_oid": identity["head_tree"],
-        "release_root": str(release_runner / "source"),
-        "archive_directory": str(evidence),
-        "signer_fingerprint": bootstrap["signer_fingerprint"],
-        "allowed_signers_principal": bootstrap["allowed_signers_principal"],
-    }
-    for field, expected in expected_release_identity.items():
-        if (
-            field == "schema_version"
-            and type(release_identity[field]) is not int
-        ) or release_identity[field] != expected:
-            raise BootstrapError(
-                f"terminal release receipt has the wrong release identity {field}"
-            )
-    expected_trust_policy = {
-        "git_sha256": protected["git"].sha256,
-        "ssh_keygen_sha256": protected["ssh_keygen"].sha256,
-        "allowed_signers_sha256": protected["allowed_signers"].sha256,
-        "revocation_sha256": protected["revocation"].sha256,
-        "signer_fingerprint": expected_signer_fingerprint,
-    }
-    if (
-        release_identity["primary_key_fingerprint"] != ""
-        or release_identity["trust_policy"] != expected_trust_policy
-        or release_identity["attested_tools"] != identity_attestation["tools"]
-        or release_identity["attested_policies"] != identity_attestation["policies"]
-        or not isinstance(release_identity["replay"], dict)
-        or release_identity["replay"].get("performed") is not True
+        or value.get("platform_load_prefixes")
+        != _FRAMEWORK_PLATFORM_LOAD_PREFIXES
+        or not isinstance(value.get("mach_o_graph_sha256"), str)
+        or _DIGEST_RE.fullmatch(value["mach_o_graph_sha256"]) is None
     ):
-        raise BootstrapError("terminal release identity trust evidence is not exact")
-    return (
-        receipt_snapshot,
-        receipt,
-        terminal_artifacts,
-        [*directories, *terminal_evidence_directories],
-    )
-
-
-def _fsync_file_snapshot(snapshot: FileSnapshot, label: str) -> None:
-    _require_unchanged(
-        snapshot, label, maximum_bytes=max(snapshot.size, 1), executable=False
-    )
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(snapshot.path, flags)
-    try:
-        opened = os.fstat(descriptor)
+        raise BootstrapError("framework Python loader contract is invalid")
+    libraries = value.get("dynamic_libraries")
+    if not isinstance(libraries, list) or len(libraries) > _MAX_RETAINED_RECORDS:
+        raise BootstrapError("framework Python dependency list is invalid")
+    previous = ""
+    seen_loads: set[str] = set()
+    for record in libraries:
+        if not isinstance(record, dict) or set(record) != {
+            "archive_path", "load_names", "size", "sha256",
+        }:
+            raise BootstrapError("framework Python dependency record is invalid")
+        archive_path = record.get("archive_path")
+        loads = record.get("load_names")
         if (
-            (opened.st_dev, opened.st_ino) != (snapshot.device, snapshot.inode)
-            or stat.S_IMODE(opened.st_mode) != snapshot.mode
-            or opened.st_uid != snapshot.owner
-            or opened.st_nlink != snapshot.nlink
-            or opened.st_size != snapshot.size
+            not isinstance(archive_path, str)
+            or PurePosixPath(archive_path).as_posix() != archive_path
+            or not archive_path.startswith(
+                f"{_FRAMEWORK_DYNAMIC_LIBRARY_DIRECTORY}/"
+            )
+            or len(PurePosixPath(archive_path).parts) != 3
+            or archive_path <= previous
+            or type(record.get("size")) is not int
+            or not 0 <= record["size"] <= _MAX_TOOL_BYTES
+            or not isinstance(record.get("sha256"), str)
+            or _DIGEST_RE.fullmatch(record["sha256"]) is None
+            or not isinstance(loads, list)
+            or not loads
+            or loads != sorted(set(loads))
+            or any(
+                not isinstance(load, str)
+                or not load.startswith("/")
+                or os.path.normpath(load) != load
+                or "//" in load
+                or ".." in PurePosixPath(load).parts
+                or PurePosixPath(load).name != PurePosixPath(archive_path).name
+                for load in loads
+            )
+            or seen_loads.intersection(loads)
         ):
-            raise BootstrapError(f"{label} changed before fsync")
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    _require_unchanged(
-        snapshot, label, maximum_bytes=max(snapshot.size, 1), executable=False
-    )
+            raise BootstrapError("framework Python dependency binding is invalid")
+        seen_loads.update(loads)
+        previous = archive_path
+    return value
 
 
-def _validate_retained_source(
-    *,
-    evidence: Path,
-    receipt: dict[str, Any],
-    candidate_identity: dict[str, Any],
-    python: Path,
-    manifest_helper: Path,
-    environment: dict[str, str],
-    timeout_seconds: int,
-    release_runner: Path | None = None,
-    sealed_identity_path: Path | None = None,
-) -> tuple[FileSnapshot, dict[str, Any], DirectorySnapshot]:
-    release_runner = release_runner or evidence / "release-runner"
-    sealed_root = release_runner / "source"
-    sealed_directory = _sealed_directory_snapshot(
-        sealed_root, "retained sealed source root"
+def _framework_python_environment(
+    runtime_root: Path, configuration: Any,
+) -> dict[str, str]:
+    validated = _framework_python_configuration(configuration)
+    return {
+        "DYLD_FRAMEWORK_PATH": str(runtime_root),
+        "DYLD_LIBRARY_PATH": str(
+            runtime_root / str(validated["dynamic_library_directory"])
+        ),
+    }
+
+
+
+
+def _framework_python_marker_record(
+    inventory_snapshot: FileSnapshot,
+) -> dict[str, Any]:
+    """Project the private helper inventory into a path-free marker record."""
+
+    inventory = _parse_canonical_json(
+        inventory_snapshot, "framework Python runtime inventory",
     )
-    sealed_identity_snapshot = _read_file(
-        sealed_identity_path or release_runner / "sealed-identity.json",
-        "retained sealed identity",
-        maximum_bytes=_MAX_IDENTITY_BYTES,
-    )
+    required = {
+        "format",
+        "schema_version",
+        "runtime_root",
+        "framework_runtime",
+        "record_count",
+        "file_bytes",
+        "records",
+        "source_disclosure",
+        "input_record_count",
+        "input_file_bytes",
+        "input_records",
+    }
     if (
-        sealed_identity_snapshot.mode != _DATA_MODE
-        or sealed_identity_snapshot.owner != os.getuid()
-        or sealed_identity_snapshot.nlink != 1
+        set(inventory) != required
+        or inventory["format"]
+        != "iroha-sumeragi-v2-private-framework-python-runtime"
+        or type(inventory["schema_version"]) is not int
+        or inventory["schema_version"] != 2
+        or inventory["source_disclosure"] != "withheld"
+        or not isinstance(inventory["records"], list)
+        or not isinstance(inventory["input_records"], list)
     ):
-        raise BootstrapError("retained sealed identity metadata is not exact")
-    sealed_identity = _load_identity(sealed_identity_snapshot.data)
-    for field in ("head_commit", "head_tree", "index_tree", "cargo_lock_sha256"):
-        if sealed_identity[field] != candidate_identity[field]:
-            raise BootstrapError(
-                f"retained sealed identity disagrees with candidate {field}"
-            )
-    receipt_identity = receipt["identity"]
-    if (
-        receipt_identity["sealed_source_manifest_sha256"]
-        != sealed_identity["workspace_source_manifest_sha256"]
-        or receipt["authentication"]["release_identity"]["release_root"]
-        != str(sealed_root)
-    ):
-        raise BootstrapError("terminal receipt does not bind the retained sealed root")
-    recomputed_bytes, recomputed_identity = _compute_identity(
-        python, manifest_helper, sealed_root, environment, timeout_seconds
-    )
-    if (
-        recomputed_bytes != sealed_identity_snapshot.data
-        or recomputed_identity != sealed_identity
-    ):
-        raise BootstrapError("retained sealed source does not reproduce its identity")
-    _fsync_sealed_tree(sealed_root)
-    _fsync_file_snapshot(sealed_identity_snapshot, "retained sealed identity")
-    final_bytes, final_identity = _compute_identity(
-        python, manifest_helper, sealed_root, environment, timeout_seconds
-    )
-    if final_bytes != recomputed_bytes or final_identity != recomputed_identity:
-        raise BootstrapError("retained sealed source changed during durability closure")
-    _require_sealed_directory_unchanged(
-        sealed_directory, "retained sealed source root"
-    )
-    return sealed_identity_snapshot, sealed_identity, sealed_directory
-
-
-def _receipt_artifact_path(
-    receipt: dict[str, Any], label: str, evidence: Path
-) -> Path:
-    return _receipt_nested_artifact_path(receipt, (label,), evidence)
-
-
-def _receipt_nested_artifact_path(
-    receipt: dict[str, Any], fields: tuple[str | int, ...], containment_root: Path
-) -> Path:
-    value: Any = receipt.get("evidence")
-    rendered_fields: list[str] = []
-    for field in fields:
-        rendered_fields.append(str(field))
-        try:
-            value = value[field]
-        except (KeyError, IndexError, TypeError) as error:
-            raise BootstrapError(
-                f"terminal receipt omits {'.'.join(rendered_fields)}"
-            ) from error
-    record = value
-    label = ".".join(rendered_fields)
-    if not isinstance(record, dict) or not {"path", "sha256"}.issubset(record):
-        raise BootstrapError(f"terminal receipt omits {label}")
-    rendered = record["path"]
-    digest = record["sha256"]
-    if not isinstance(rendered, str) or not isinstance(digest, str):
-        raise BootstrapError(f"terminal receipt {label} path is not text")
-    _require_digest(digest, f"terminal receipt {label} digest")
-    path = _absolute_resolved_existing(Path(rendered), f"terminal receipt {label}")
-    if not _inside(path, containment_root):
         raise BootstrapError(
-            f"terminal receipt {label} escaped its authenticated containment root"
+            "framework Python runtime helper returned the wrong inventory"
         )
-    snapshot = _capture_large_file(path, f"terminal receipt {label}")
-    if snapshot.sha256 != digest:
-        raise BootstrapError(f"terminal receipt {label} digest changed")
-    return path
-
-
-def _receipt_scaling_manifest_path(receipt: dict[str, Any]) -> Path:
-    bundle = receipt.get("evidence", {}).get("multilane_scaling_bundle")
+    configuration = _framework_python_configuration(
+        inventory["framework_runtime"],
+    )
+    sanitized: list[dict[str, Any]] = []
+    for record in inventory["records"]:
+        if not isinstance(record, dict):
+            raise BootstrapError(
+                "framework Python runtime inventory member is malformed"
+            )
+        kind = record.get("kind")
+        keys = {
+            "directory": {"path", "kind", "device", "inode", "mode"},
+            "file": {
+                "path",
+                "kind",
+                "device",
+                "inode",
+                "mode",
+                "size",
+                "sha256",
+            },
+            "symlink": {"path", "kind", "mode", "target"},
+        }.get(kind)
+        path = record.get("path")
+        if (
+            keys is None
+            or set(record) != keys
+            or not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+            or Path(path).as_posix() != path
+            or not isinstance(record.get("mode"), str)
+            or re.fullmatch(r"[0-7]{4}", record["mode"]) is None
+        ):
+            raise BootstrapError(
+                "framework Python runtime inventory member is not exact"
+            )
+        projected = {
+            key: record[key]
+            for key in (
+                ("path", "kind", "mode")
+                if kind == "directory"
+                else ("path", "kind", "mode", "size", "sha256")
+                if kind == "file"
+                else ("path", "kind", "mode", "target")
+            )
+        }
+        if (
+            kind == "file"
+            and (
+                type(projected["size"]) is not int
+                or projected["size"] < 0
+                or not isinstance(projected["sha256"], str)
+                or _DIGEST_RE.fullmatch(projected["sha256"]) is None
+            )
+        ) or (
+            kind == "symlink"
+            and (
+                not isinstance(projected["target"], str)
+                or not projected["target"]
+            )
+        ):
+            raise BootstrapError(
+                "framework Python runtime inventory member metadata is invalid"
+            )
+        sanitized.append(projected)
+    sanitized.sort(key=lambda record: record["path"])
+    file_bytes = sum(
+        record["size"] for record in sanitized if record["kind"] == "file"
+    )
     if (
-        not isinstance(bundle, dict)
-        or not isinstance(bundle.get("root"), str)
-        or not isinstance(bundle.get("files"), list)
+        type(inventory["record_count"]) is not int
+        or inventory["record_count"] != len(sanitized)
+        or type(inventory["file_bytes"]) is not int
+        or inventory["file_bytes"] != file_bytes
+        or sanitized
+        != sorted(sanitized, key=lambda record: str(record["path"]))
     ):
-        raise BootstrapError("terminal receipt omits its scaling bundle")
-    scaling_root = _absolute_resolved_existing(
-        Path(bundle["root"]), "terminal receipt scaling bundle root"
-    )
-    matching = [
-        index
-        for index, record in enumerate(bundle["files"])
-        if isinstance(record, dict)
-        and record.get("relative_path") == "scaling_evidence.json"
-    ]
-    if len(matching) != 1:
-        raise BootstrapError("terminal receipt scaling manifest inventory is not exact")
-    return _receipt_nested_artifact_path(
-        receipt,
-        ("multilane_scaling_bundle", "files", matching[0]),
-        scaling_root,
-    )
+        raise BootstrapError(
+            "framework Python runtime inventory accounting is not exact"
+        )
+    return {
+        "format": "iroha-sumeragi-v2-framework-python-runtime",
+        "schema_version": 2,
+        "archive_root": "python-runtime",
+        "root_mode": "0500",
+        "executable": "bin/python3",
+        "configuration": configuration,
+        "inventory": {
+            "archive_name": "python-runtime-input.json",
+            "mode": f"{inventory_snapshot.mode:04o}",
+            "sha256": inventory_snapshot.sha256,
+            "size_bytes": inventory_snapshot.size,
+        },
+        "record_count": len(sanitized),
+        "file_bytes": file_bytes,
+        "records": sanitized,
+    }
 
 
-def _run_protected_receipt_validator(
+def _copy_framework_python_archive(
     *,
     evidence: Path,
-    candidate: Path,
-    receipt: dict[str, Any],
-    receipt_snapshot: FileSnapshot,
-    sealed_identity_snapshot: FileSnapshot,
-    sealed_root: Path,
-    archives: dict[str, FileSnapshot],
-    protected: dict[str, FileSnapshot],
-    identity_snapshot: FileSnapshot,
-    identity_outputs: dict[str, Path],
-    bootstrap_marker: FileSnapshot,
-    expected_signer_fingerprint: str,
-    environment: dict[str, str],
+    protected_python: FileSnapshot,
+    runtime_helper: FileSnapshot,
     timeout_seconds: int,
-) -> CommandResult:
-    scaling_digests: dict[str, str] = {}
-    for field, environment_name in _SCALING_DIGEST_ENVIRONMENT.items():
-        value = environment.get(environment_name)
-        if not isinstance(value, str):
-            raise BootstrapError(
-                f"protected receipt validation lacks {environment_name}"
-            )
-        scaling_digests[field] = _require_digest(
-            value, f"protected {environment_name}"
-        )
-    arguments = [
-        "-I",
-        "-S",
-        str(archives["receipt_validator"].path),
-        "--candidate-identity",
-        str(identity_snapshot.path),
-        "--sealed-identity",
-        str(sealed_identity_snapshot.path),
-        "--release-root",
-        str(sealed_root),
-        "--signature-attestation",
-        str(identity_outputs["attestation"]),
-        "--signature-transcript",
-        str(identity_outputs["transcript"]),
-        "--signature-raw-commit",
-        str(identity_outputs["raw_commit"]),
-        "--signature-cargo-lock",
-        str(identity_outputs["cargo_lock"]),
-        "--signature-allowed-signers",
-        str(identity_outputs["allowed"]),
-        "--signature-revocation",
-        str(identity_outputs["revocation"]),
-        "--signature-git",
-        str(identity_outputs["git"]),
-        "--signature-ssh-keygen",
-        str(identity_outputs["ssh"]),
-        "--expected-git-sha256",
-        protected["git"].sha256,
-        "--expected-ssh-keygen-sha256",
-        protected["ssh_keygen"].sha256,
-        "--expected-allowed-signers-sha256",
-        protected["allowed_signers"].sha256,
-        "--expected-revocation-sha256",
-        protected["revocation"].sha256,
-        "--expected-signer-fingerprint",
-        expected_signer_fingerprint,
-        "--bootstrap-completion",
-        str(bootstrap_marker.path),
-        "--bootstrap-evidence-dir",
-        str(evidence),
-        "--bootstrap-identity",
-        str(identity_snapshot.path),
-        "--bootstrap-attestation",
-        str(identity_outputs["attestation"]),
-        "--bootstrap-transcript",
-        str(identity_outputs["transcript"]),
-        "--expected-bootstrap-completion-sha256",
-        bootstrap_marker.sha256,
-        "--bootstrap-candidate-root",
-        str(candidate),
-        "--bootstrap-runner",
-        str(candidate / "scripts" / "run_sumeragi_v2_release_gates.sh"),
-        "--corridor-completion",
-        str(_receipt_artifact_path(receipt, "corridor_completion", evidence)),
-        "--formal-completion",
-        str(_receipt_artifact_path(receipt, "formal_completion", evidence)),
-        "--seed-completion",
-        str(_receipt_artifact_path(receipt, "seed_matrix_completion", evidence)),
-        "--chaos-completion",
-        str(_receipt_artifact_path(receipt, "chaos_completion", evidence)),
-        "--taira-completion",
-        str(_receipt_artifact_path(receipt, "taira_completion", evidence)),
-        "--g4p-completion",
-        str(
-            _receipt_nested_artifact_path(
-                receipt, ("g4p_multilane", "completion"), evidence
-            )
-        ),
-        "--g12-seed-completion",
-        str(
-            _receipt_nested_artifact_path(
-                receipt, ("g12_cross_dataspace", "seed_completion"), evidence
-            )
-        ),
-        "--g12-fault-soak-completion",
-        str(
-            _receipt_nested_artifact_path(
-                receipt,
-                ("g12_cross_dataspace", "fault_soak_completion"),
-                evidence,
-            )
-        ),
-        "--scaling-evidence-manifest",
-        str(_receipt_scaling_manifest_path(receipt)),
-        "--expected-scaling-trial-harness-sha256",
-        scaling_digests["trial_harness_sha256"],
-        "--expected-scaling-configuration-sha256",
-        scaling_digests["configuration_sha256"],
-        "--expected-scaling-irohad-sha256",
-        scaling_digests["irohad_sha256"],
-        "--expected-scaling-iroha-cli-sha256",
-        scaling_digests["iroha_cli_sha256"],
-        "--repository-root",
-        str(sealed_root),
-        "--output",
-        str(receipt_snapshot.path),
-        "--verify-existing",
-    ]
+) -> tuple[FileSnapshot, FileSnapshot, dict[str, Any]]:
+    """Create one complete protected framework-Python archive via the helper."""
+
+    runtime_root = evidence / "python-runtime"
+    inventory_path = evidence / "python-runtime-input.json"
+    environment = _closed_environment(evidence, [])
     result = _run_bounded(
-        archives["python"].path,
-        arguments,
-        cwd=sealed_root,
+        protected_python.path,
+        [
+            "-I",
+            "-S",
+            str(runtime_helper.path),
+            "--copy-framework-python",
+            "--runtime-root",
+            str(runtime_root),
+            "--runtime-inventory",
+            str(inventory_path),
+        ],
+        cwd=evidence,
         environment=environment,
         timeout_seconds=timeout_seconds,
         maximum_output_bytes=_MAX_HELPER_OUTPUT_BYTES,
     )
-    expected_stdout = (
-        f"Sumeragi v2 aggregate release receipt verified: "
-        f"{receipt_snapshot.path}\n"
-    ).encode()
-    if result.returncode != 0 or result.stdout != expected_stdout or result.stderr:
+    if result.returncode != 0 or result.stdout or result.stderr:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise BootstrapError(
-            f"protected receipt validator rejected terminal receipt: {detail}"
+            f"protected framework Python archive copy failed: {detail}"
         )
-    return result
+    archive = _read_file(
+        runtime_root / "bin" / "python3",
+        "archived framework Python",
+        maximum_bytes=_MAX_TOOL_BYTES,
+        executable=True,
+    )
+    inventory = _read_file(
+        inventory_path,
+        "framework Python runtime inventory",
+        maximum_bytes=_MAX_EVIDENCE_BYTES,
+    )
+    if (
+        archive.data != protected_python.data
+        or archive.mode != _TOOL_MODE
+        or inventory.mode != _DATA_MODE
+    ):
+        raise BootstrapError(
+            "archived framework Python does not match its protected executable"
+        )
+    marker_record = _framework_python_marker_record(inventory)
+    if (
+        _parse_canonical_json(
+            inventory, "framework Python runtime inventory",
+        )["runtime_root"]
+        != str(runtime_root)
+    ):
+        raise BootstrapError(
+            "framework Python runtime inventory names the wrong archive root"
+        )
+    return archive, inventory, marker_record
 
 
-def _validate_command_record(
-    record: Any,
-    label: str,
+def _verify_framework_python_archive(
     *,
-    require_success: bool,
+    evidence: Path,
+    protected_python: FileSnapshot,
+    runtime_helper: FileSnapshot,
+    inventory: FileSnapshot,
+    marker_record: dict[str, Any],
+    timeout_seconds: int,
 ) -> None:
-    expected_keys = {
-        "argv",
-        "replay_argv",
-        "exit_status",
-        "stdout_base64",
-        "stdout_sha256",
-        "stdout_size_bytes",
-        "stderr_base64",
-        "stderr_sha256",
-        "stderr_size_bytes",
-    }
-    if not isinstance(record, dict) or set(record) != expected_keys:
-        raise BootstrapError(f"identity transcript has invalid {label} evidence")
-    for key in ("argv", "replay_argv"):
-        value = record[key]
-        if not isinstance(value, list) or not value or not all(
-            isinstance(argument, str) for argument in value
-        ):
-            raise BootstrapError(f"identity transcript has invalid {label} {key}")
-    exit_status = record["exit_status"]
-    if type(exit_status) is not int or exit_status < 0:
-        raise BootstrapError(f"identity transcript has invalid {label} exit status")
-    if require_success and exit_status != 0:
-        raise BootstrapError(f"identity transcript records failed {label}")
-    for stream in ("stdout", "stderr"):
-        encoded = record[f"{stream}_base64"]
-        digest = record[f"{stream}_sha256"]
-        size = record[f"{stream}_size_bytes"]
-        if not isinstance(encoded, str) or not isinstance(digest, str):
-            raise BootstrapError(f"identity transcript has invalid {label} {stream}")
-        if _DIGEST_RE.fullmatch(digest) is None or type(size) is not int or size < 0:
-            raise BootstrapError(f"identity transcript has invalid {label} {stream}")
-        try:
-            decoded = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as error:
-            raise BootstrapError(
-                f"identity transcript has invalid {label} {stream} encoding"
-            ) from error
-        if len(decoded) != size or hashlib.sha256(decoded).hexdigest() != digest:
-            raise BootstrapError(
-                f"identity transcript has inconsistent {label} {stream} evidence"
-            )
+    """Reauthenticate the source and every archived member after construction."""
 
-
-def _validate_identity_evidence(
-    directory: Path,
-    identity: dict[str, Any],
-    identity_bytes: bytes,
-    expected: dict[str, str],
-) -> tuple[dict[str, FileSnapshot], dict[str, Any], dict[str, Any]]:
-    attestation = _read_file(
-        directory / "identity-attestation.json",
-        "identity attestation",
-        maximum_bytes=_MAX_EVIDENCE_BYTES,
+    result = _run_bounded(
+        protected_python.path,
+        [
+            "-I",
+            "-S",
+            str(runtime_helper.path),
+            "--verify-framework-python",
+            "--runtime-root",
+            str(evidence / "python-runtime"),
+            "--runtime-inventory",
+            str(inventory.path),
+        ],
+        cwd=evidence,
+        environment=_closed_environment(evidence, []),
+        timeout_seconds=timeout_seconds,
+        maximum_output_bytes=_MAX_HELPER_OUTPUT_BYTES,
     )
-    transcript = _read_file(
-        directory / "identity-transcript.json",
-        "identity transcript",
-        maximum_bytes=_MAX_EVIDENCE_BYTES,
-    )
-    attestation_json = _parse_canonical_json(attestation, "identity attestation")
-    transcript_json = _parse_canonical_json(transcript, "identity transcript")
-    if attestation.mode != _DATA_MODE or transcript.mode != _DATA_MODE:
-        raise BootstrapError("identity attestation and transcript must have exact mode 0400")
-    if set(attestation_json) != _ATTESTATION_KEYS:
-        raise BootstrapError("identity attestation has the wrong schema")
-    if set(transcript_json) != _TRANSCRIPT_KEYS:
-        raise BootstrapError("identity transcript has the wrong schema")
-    if (
-        type(attestation_json.get("schema_version")) is not int
-        or attestation_json["schema_version"] != 2
-    ):
-        raise BootstrapError("identity attestation must use schema version 2")
-    if (
-        type(transcript_json.get("schema_version")) is not int
-        or transcript_json["schema_version"] != 2
-    ):
-        raise BootstrapError("identity transcript must use schema version 2")
-    if attestation_json.get("release_identity") != identity:
-        raise BootstrapError("identity attestation does not bind the candidate identity")
-    if attestation_json.get("release_identity_sha256") != hashlib.sha256(
-        identity_bytes
-    ).hexdigest():
-        raise BootstrapError("identity attestation has the wrong identity digest")
-    verification = attestation_json.get("verification")
-    if (
-        not isinstance(verification, dict)
-        or verification.get("signer_fingerprint") != expected["fingerprint"]
-    ):
-        raise BootstrapError("identity attestation has the wrong signer fingerprint")
-    if verification.get("status") != "G":
-        raise BootstrapError("identity attestation is not a good SSH signature")
-    if verification.get("primary_key_fingerprint") != "":
-        raise BootstrapError("identity attestation is not first-release SSH metadata")
-    if not isinstance(verification.get("allowed_signers_principal"), str) or not verification.get(
-        "allowed_signers_principal"
-    ):
-        raise BootstrapError("identity attestation omits its allowed-signers principal")
-    tools = attestation_json.get("tools")
-    if not isinstance(tools, dict):
-        raise BootstrapError("identity attestation omits protected tools")
-    for key, digest_key in (("git", "git"), ("ssh_keygen", "ssh")):
-        item = tools.get(key)
-        if not isinstance(item, dict):
-            raise BootstrapError(f"identity attestation omits {key}")
-        if (
-            item.get("observed_sha256") != expected[digest_key]
-            or item.get("protected_sha256") != expected[digest_key]
-        ):
-            raise BootstrapError(f"identity attestation has the wrong {key} digest")
-        if item.get("mode") != "0500":
-            raise BootstrapError(f"identity attestation has the wrong {key} mode")
-        if type(item.get("size_bytes")) is not int or item["size_bytes"] < 0:
-            raise BootstrapError(f"identity attestation has invalid {key} size")
-    policies = attestation_json.get("policies")
-    if not isinstance(policies, dict) or policies.get("signature_format") != "ssh":
-        raise BootstrapError("identity attestation does not bind SSH policy")
-    if policies.get("expected_signer_fingerprint") != expected["fingerprint"]:
-        raise BootstrapError("identity attestation has the wrong protected fingerprint")
-    for key, digest_key in (("ssh_allowed_signers", "allowed"), ("ssh_revocation", "revocation")):
-        item = policies.get(key)
-        if not isinstance(item, dict):
-            raise BootstrapError(f"identity attestation omits {key}")
-        if (
-            item.get("observed_sha256") != expected[digest_key]
-            or item.get("protected_sha256") != expected[digest_key]
-        ):
-            raise BootstrapError(f"identity attestation has the wrong {key} digest")
-        if item.get("mode") != "0400":
-            raise BootstrapError(f"identity attestation has the wrong {key} mode")
-        if type(item.get("size_bytes")) is not int or item["size_bytes"] < 0:
-            raise BootstrapError(f"identity attestation has invalid {key} size")
-    evidence = attestation_json.get("evidence")
-    if not isinstance(evidence, dict) or set(evidence) != _EVIDENCE_KEYS:
-        raise BootstrapError("identity attestation has the wrong evidence inventory")
-    snapshots: dict[str, FileSnapshot] = {
-        "identity_attestation": attestation,
-        "identity_transcript": transcript,
-    }
-    expected_archive_names = {
-        "cargo_lock": "identity-Cargo.lock",
-        "git": "identity-git",
-        "raw_commit": "identity-raw-commit",
-        "ssh_allowed_signers": "identity-allowed-signers",
-        "ssh_keygen": "identity-ssh-keygen",
-        "ssh_revocation": "identity-revocation",
-        "verify_transcript": "identity-transcript.json",
-    }
-    seen_names: set[str] = set()
-    for label, record in evidence.items():
-        if not isinstance(record, dict):
-            raise BootstrapError(f"identity evidence record {label} is invalid")
-        name = record.get("archive_name")
-        if (
-            not isinstance(name, str)
-            or not name
-            or name in {".", ".."}
-            or "/" in name
-            or name in seen_names
-        ):
-            raise BootstrapError(f"identity evidence record {label} has an invalid archive name")
-        seen_names.add(name)
-        if name != expected_archive_names[label]:
-            raise BootstrapError(f"identity evidence {label} has the wrong archive name")
-        mode_text = record.get("mode")
-        expected_mode = _TOOL_MODE if label in {"git", "ssh_keygen"} else _DATA_MODE
-        if mode_text != f"{expected_mode:04o}":
-            raise BootstrapError(f"identity evidence {label} has the wrong protected mode")
-        digest = record.get("sha256")
-        if digest is None:
-            digest = record.get("observed_sha256")
-        if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
-            raise BootstrapError(f"identity evidence {label} has an invalid digest")
-        size = record.get("size_bytes")
-        if type(size) is not int or size < 0 or size > _MAX_EVIDENCE_BYTES:
-            raise BootstrapError(f"identity evidence {label} has an invalid size")
-        snapshot = _read_file(
-            directory / name,
-            f"identity evidence {label}",
-            maximum_bytes=_MAX_EVIDENCE_BYTES,
-            executable=expected_mode == _TOOL_MODE,
+    if result.returncode != 0 or result.stdout or result.stderr:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise BootstrapError(
+            f"protected framework Python archive verification failed: {detail}"
         )
-        if (
-            snapshot.mode != expected_mode
-            or len(snapshot.data) != size
-            or snapshot.sha256 != digest
-        ):
-            raise BootstrapError(f"identity evidence {label} does not match its attestation")
-        snapshots[label] = snapshot
-    _validate_allowed_signers_policy(snapshots["ssh_allowed_signers"].data)
-    transcript_record = evidence["verify_transcript"]
-    transcript_digest = transcript_record.get("sha256")
-    if transcript_digest is None:
-        transcript_digest = transcript_record.get("observed_sha256")
-    if (
-        transcript_record.get("archive_name") != transcript.path.name
-        or transcript_digest != transcript.sha256
-    ):
-        raise BootstrapError("identity transcript does not match its attested evidence record")
-    if transcript_json.get("candidate_commit_oid") != identity["head_commit"]:
-        raise BootstrapError("identity transcript has the wrong candidate commit")
-    if transcript_json.get("archive_names") != expected_archive_names:
-        raise BootstrapError("identity transcript has the wrong replay archive mapping")
-    if transcript_json.get("tools") != tools or transcript_json.get("policies") != policies:
-        raise BootstrapError("identity transcript disagrees with the attestation")
-    commands = transcript_json.get("commands")
-    if not isinstance(commands, dict) or set(commands) != {
-        "show_signature_metadata",
-        "verify_commit",
-    }:
-        raise BootstrapError("identity transcript has the wrong command inventory")
-    _validate_command_record(
-        commands["show_signature_metadata"],
-        "show-signature command",
-        require_success=True,
+    _require_unchanged(
+        inventory,
+        "framework Python runtime inventory",
+        maximum_bytes=_MAX_EVIDENCE_BYTES,
     )
-    _validate_command_record(
-        commands["verify_commit"],
-        "verify-commit command",
-        require_success=True,
-    )
-    probes = transcript_json.get("tool_probes")
-    if not isinstance(probes, dict) or set(probes) != {"ssh_keygen_usage"}:
-        raise BootstrapError("identity transcript has the wrong tool-probe inventory")
-    _validate_command_record(
-        probes["ssh_keygen_usage"],
-        "ssh-keygen probe",
-        require_success=False,
-    )
-    if tools["git"]["size_bytes"] != evidence["git"]["size_bytes"]:
-        raise BootstrapError("identity Git size disagrees with its evidence")
-    if tools["ssh_keygen"]["size_bytes"] != evidence["ssh_keygen"]["size_bytes"]:
-        raise BootstrapError("identity ssh-keygen size disagrees with its evidence")
-    if (
-        policies["ssh_allowed_signers"]["size_bytes"]
-        != evidence["ssh_allowed_signers"]["size_bytes"]
-    ):
-        raise BootstrapError("allowed-signers size disagrees with its evidence")
-    if (
-        policies["ssh_revocation"]["size_bytes"]
-        != evidence["ssh_revocation"]["size_bytes"]
-    ):
-        raise BootstrapError("SSH revocation size disagrees with its evidence")
-    return snapshots, attestation_json, transcript_json
-
-
-def _artifact_record(source: FileSnapshot, archive: FileSnapshot) -> dict[str, Any]:
-    return {
-        "archive_name": archive.path.name,
-        "archive_mode": f"{archive.mode:04o}",
-        "observed_sha256": source.sha256,
-        "protected_sha256": source.sha256,
-        "size_bytes": len(source.data),
-        "source_mode": f"{source.mode:04o}",
-        "source_path": str(source.path),
-    }
+    if _framework_python_marker_record(inventory) != marker_record:
+        raise BootstrapError(
+            "framework Python runtime marker projection changed"
+        )
 
 
 def _protected_size_limit(label: str, executable_labels: set[str]) -> int:
@@ -3624,6 +2509,8 @@ def _protected_size_limit(label: str, executable_labels: set[str]) -> int:
         return _MAX_TOOL_BYTES
     if label in {"allowed_signers", "revocation"}:
         return _MAX_POLICY_BYTES
+    if label == "sdk_dependency_bundle_manifest":
+        return _MAX_SDK_MANIFEST_BYTES
     return _MAX_HELPER_BYTES
 
 
@@ -3717,26 +2604,22 @@ def _publish_cancellation_result(
         raise BootstrapError(
             "runner returned cooperative cancellation without a bound request path"
         )
-    for forbidden in (
-        evidence / "BOOTSTRAP_RELEASE_COMPLETED.json",
-        evidence / "release-runner" / "output" / "release" / "RELEASE_COMPLETED.json",
-    ):
+    for forbidden in (evidence / "BOOTSTRAP_RELEASE_COMPLETED.json",):
         if forbidden.exists() or forbidden.is_symlink():
             raise BootstrapError(
                 "cooperative cancellation cannot coexist with release completion evidence"
             )
     request = _read_cancellation_request(request_path)
     value = {
-        "schema_version": 1,
+        "schema_version": 2,
         "result": "release-cancelled",
         "reason": "operator-request",
         "bootstrap_completion_sha256": bootstrap_marker.sha256,
-        "candidate_root": str(candidate),
         "candidate_identity_sha256": identity_snapshot.sha256,
         "candidate_commit_oid": identity["head_commit"],
         "candidate_tree_oid": identity["head_tree"],
         "request": {
-            "path": str(request.path),
+            "archive_id": "release-bootstrap.cancellation-request.v1",
             "sha256": request.sha256,
             "size_bytes": request.size,
             "mode": f"{request.mode:04o}",
@@ -3744,13 +2627,13 @@ def _publish_cancellation_result(
             "nlink": request.nlink,
         },
         "runner": {
-            "path": str(runner_snapshot.path),
+            "archive_id": "release-candidate.runner.v1",
             "sha256": runner_snapshot.sha256,
             "mode": f"{runner_snapshot.mode:04o}",
             "exit_status": _COOPERATIVE_CANCELLED_STATUS,
             "logs": {
                 label: {
-                    "path": str(snapshot.path),
+                    "archive_id": f"release-bootstrap.runner-{label}.v1",
                     "sha256": snapshot.sha256,
                     "size_bytes": snapshot.size,
                     "mode": f"{snapshot.mode:04o}",
@@ -3824,10 +2707,12 @@ def _load_runner_tool_manifest(
         type(manifest["schema_version"]) is not int
         or manifest["schema_version"] != 1
         or not isinstance(tools, dict)
-        or not tools
+        or set(tools) != _REQUIRED_RUNNER_TOOL_NAMES
         or len(tools) > _MAX_RUNNER_TOOLS
     ):
-        raise BootstrapError("runner tool manifest has an invalid first-release schema")
+        raise BootstrapError(
+            "runner tool manifest does not contain the exact first-release command closure"
+        )
     reserved = {"bash", "git", "python3", "ssh-keygen"}
     snapshots: dict[str, FileSnapshot] = {}
     inodes: set[tuple[int, int]] = set()
@@ -3868,31 +2753,226 @@ def _load_runner_tool_manifest(
 
 
 def _runner_tool_record(
-    name: str, source: FileSnapshot, alias: SymlinkSnapshot
+    name: str, archive: FileSnapshot, alias: SymlinkSnapshot
 ) -> dict[str, Any]:
     return {
+        "archive_id": f"release-runner-tool.{name}.v1",
         "alias_name": name,
-        "alias_path": str(alias.path),
-        "sha256": source.sha256,
-        "size_bytes": source.size,
-        "source_mode": f"{source.mode:04o}",
-        "source_path": str(source.path),
+        "archive_name": f"runner-tools/{name}",
+        "mode": f"{archive.mode:04o}",
+        "sha256": archive.sha256,
+        "size_bytes": archive.size,
     }
 
 
+def _validate_tool_probe_result(
+    value: Any,
+    tools: dict[str, Any],
+    *,
+    archive_id_prefix: str,
+) -> dict[str, Any]:
+    """Authenticate one path-free result for the exact 41-command closure."""
+
+    value = _require_exact_json_fields(
+        value,
+        {
+            "format",
+            "host_family",
+            "probe_contract_sha256",
+            "schema_version",
+            "tool_count",
+            "tools",
+        },
+        "release tool functional probes",
+    )
+    expected_host = "darwin" if sys.platform == "darwin" else "linux"
+    results = value["tools"]
+    if (
+        value["format"]
+        != "iroha-sumeragi-v2-release-tool-functional-probes"
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["host_family"] != expected_host
+        or type(value["tool_count"]) is not int
+        or value["tool_count"] != 41
+        or set(tools) != _REQUIRED_RUNNER_TOOL_NAMES
+        or set(_RUNNER_TOOL_PROBE_OPERATION_IDS)
+        != _REQUIRED_RUNNER_TOOL_NAMES
+        or not isinstance(results, dict)
+        or set(results) != _REQUIRED_RUNNER_TOOL_NAMES
+        or _DIGEST_RE.fullmatch(
+            str(value["probe_contract_sha256"])
+        )
+        is None
+    ):
+        raise BootstrapError(
+            "release tool functional probe inventory is not exact"
+        )
+    record_keys = {
+        "archive_id",
+        "exit_status",
+        "invocation_sha256",
+        "mode",
+        "operation_id",
+        "postcondition_sha256",
+        "sha256",
+        "size_bytes",
+        "stderr_sha256",
+        "stderr_size_bytes",
+        "stdout_sha256",
+        "stdout_size_bytes",
+    }
+    for name in sorted(tools):
+        tool = tools[name]
+        if isinstance(tool, dict):
+            tool_size = tool.get("size_bytes")
+            tool_sha256 = tool.get("sha256")
+        else:
+            tool_size = getattr(tool, "size", None)
+            tool_sha256 = getattr(tool, "sha256", None)
+        record = _require_exact_json_fields(
+            results[name], record_keys, f"release tool probe {name}"
+        )
+        expected_status = (
+            128
+            if name in {"git-index-pack", "git-upload-pack"}
+            else 1
+            if name in {"cmp", "diff"}
+            else 0
+        )
+        if (
+            record["archive_id"] != f"{archive_id_prefix}.{name}.v1"
+            or record["operation_id"]
+            != _RUNNER_TOOL_PROBE_OPERATION_IDS[name]
+            or record["mode"] != "0500"
+            or type(record["exit_status"]) is not int
+            or record["exit_status"] != expected_status
+            or type(record["size_bytes"]) is not int
+            or record["size_bytes"] != tool_size
+            or record["sha256"] != tool_sha256
+            or any(
+                not isinstance(record[field], str)
+                or _DIGEST_RE.fullmatch(record[field]) is None
+                for field in (
+                    "invocation_sha256",
+                    "postcondition_sha256",
+                    "sha256",
+                    "stderr_sha256",
+                    "stdout_sha256",
+                )
+            )
+            or any(
+                type(record[field]) is not int
+                or not 0 <= record[field] <= 64 * 1024
+                for field in ("stderr_size_bytes", "stdout_size_bytes")
+            )
+        ):
+            raise BootstrapError(
+                f"release tool functional probe {name} is not exact"
+            )
+    return value
+
+
+def _run_tool_probe_closure(
+    *,
+    evidence: Path,
+    evidence_fd: int,
+    python: FileSnapshot,
+    helper: FileSnapshot,
+    tools: dict[str, FileSnapshot],
+    timeout_seconds: int,
+    framework_configuration: dict[str, Any] | None = None,
+) -> tuple[FileSnapshot, FileSnapshot, dict[str, Any]]:
+    """Probe copied runner tools before any signed-candidate code executes."""
+
+    manifest_value = {
+        "schema_version": 1,
+        "tools": {
+            name: {
+                "archive_id": f"release-runner-tool.{name}.v1",
+                "path": str(tools[name].path),
+                "sha256": tools[name].sha256,
+            }
+            for name in sorted(tools)
+        },
+    }
+    manifest = _write_artifact(
+        evidence,
+        evidence_fd,
+        "runner-tool-probe-manifest.json",
+        _canonical_json(manifest_value),
+        _DATA_MODE,
+    )
+    probe_root = evidence / ".runner-tool-probe"
+    framework_environment = (
+        _framework_python_environment(
+            python.path.parent.parent, framework_configuration,
+        )
+        if framework_configuration is not None
+        else {}
+    )
+    result = _run_bounded(
+        python.path,
+        [
+            "-I",
+            "-S",
+            str(helper.path),
+            "--tool-manifest",
+            str(manifest.path),
+            "--expected-tool-manifest-sha256",
+            manifest.sha256,
+            "--probe-root",
+            str(probe_root),
+        ],
+        cwd=evidence,
+        environment=_closed_environment(
+            evidence, [python.path.parent], framework_environment,
+        ),
+        timeout_seconds=max(timeout_seconds, 41 * 10 + 30),
+        maximum_output_bytes=_MAX_HELPER_OUTPUT_BYTES,
+    )
+    if result.returncode != 0 or result.stderr:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise BootstrapError(
+            f"protected runner-tool functional probes failed: {detail}"
+        )
+    try:
+        value = json.loads(result.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise BootstrapError(
+            "protected runner-tool functional probes returned invalid JSON"
+        ) from error
+    value = _validate_tool_probe_result(
+        value, tools, archive_id_prefix="release-runner-tool"
+    )
+    if result.stdout != _canonical_json(value) or probe_root.exists() or probe_root.is_symlink():
+        raise BootstrapError(
+            "protected runner-tool functional probe result is not canonical"
+        )
+    result_snapshot = _write_artifact(
+        evidence,
+        evidence_fd,
+        "runner-tool-probes.json",
+        result.stdout,
+        _DATA_MODE,
+    )
+    return manifest, result_snapshot, value
+
+
 def _runner_alias_snapshot(path: Path, target: Path, label: str) -> SymlinkSnapshot:
+    relative_target = os.path.relpath(target, path.parent)
     metadata = path.lstat()
     if (
         not stat.S_ISLNK(metadata.st_mode)
         or metadata.st_uid != os.getuid()
         or metadata.st_nlink != 1
-        or os.readlink(path) != str(target)
+        or os.readlink(path) != relative_target
         or path.resolve(strict=True) != target
     ):
         raise BootstrapError(f"{label} is not one exact protected symlink alias")
     return SymlinkSnapshot(
         path=path,
-        target=str(target),
+        target=relative_target,
         device=metadata.st_dev,
         inode=metadata.st_ino,
         mode=stat.S_IMODE(metadata.st_mode),
@@ -3904,9 +2984,11 @@ def _runner_alias_snapshot(path: Path, target: Path, label: str) -> SymlinkSnaps
 
 
 def _revalidate_runner_tools(
-    sources: dict[str, FileSnapshot], aliases: dict[str, SymlinkSnapshot]
+    sources: dict[str, FileSnapshot],
+    archives: dict[str, FileSnapshot],
+    aliases: dict[str, SymlinkSnapshot],
 ) -> None:
-    if set(sources) != set(aliases):
+    if set(sources) != set(archives) or set(sources) != set(aliases):
         raise BootstrapError("runner tool alias inventory changed")
     for name in sorted(sources):
         _require_unchanged(
@@ -3915,11 +2997,72 @@ def _revalidate_runner_tools(
             maximum_bytes=_MAX_TOOL_BYTES,
             executable=True,
         )
+        _require_unchanged(
+            archives[name],
+            f"archived runner tool {name}",
+            maximum_bytes=_MAX_TOOL_BYTES,
+            executable=True,
+        )
         current_alias = _runner_alias_snapshot(
-            aliases[name].path, sources[name].path, f"runner tool alias {name}"
+            aliases[name].path, archives[name].path, f"runner tool alias {name}"
         )
         if current_alias != aliases[name]:
             raise BootstrapError(f"runner tool alias {name} changed")
+
+
+def _revalidate_receipt_validator_components(
+    sources: dict[str, FileSnapshot],
+    archives: dict[str, FileSnapshot],
+) -> None:
+    """Reauthenticate the complete reviewed receipt-validator module closure."""
+
+    if set(sources) != set(archives):
+        raise BootstrapError("receipt validator component inventory changed")
+    for name in sorted(sources):
+        _require_unchanged(
+            sources[name],
+            f"protected receipt validator component {name}",
+            maximum_bytes=_MAX_HELPER_BYTES,
+        )
+        _require_unchanged(
+            archives[name],
+            f"archived receipt validator component {name}",
+            maximum_bytes=_MAX_HELPER_BYTES,
+        )
+        if sources[name].data != archives[name].data:
+            raise BootstrapError(
+                f"archived receipt validator component {name} changed"
+            )
+
+
+def _revalidate_bootstrap_components(
+    sources: dict[str, FileSnapshot],
+    archives: dict[str, FileSnapshot],
+) -> None:
+    """Reauthenticate the exact external and bootstrap-owned component bytes."""
+
+    if (
+        set(sources) != set(_BOOTSTRAP_COMPONENT_SHA256)
+        or set(archives) != set(_BOOTSTRAP_COMPONENT_SHA256)
+    ):
+        raise BootstrapError("bootstrap component inventory changed")
+    for name, expected_digest in sorted(_BOOTSTRAP_COMPONENT_SHA256.items()):
+        _require_unchanged(
+            sources[name],
+            f"protected bootstrap component {name}",
+            maximum_bytes=_MAX_HELPER_BYTES,
+        )
+        _require_unchanged(
+            archives[name],
+            f"archived bootstrap component {name}",
+            maximum_bytes=_MAX_HELPER_BYTES,
+        )
+        if (
+            sources[name].sha256 != expected_digest
+            or archives[name].sha256 != expected_digest
+            or sources[name].data != archives[name].data
+        ):
+            raise BootstrapError(f"bootstrap component {name} changed")
 
 
 def _cleanup(path: Path) -> None:
@@ -3956,7 +3099,15 @@ def _cleanup(path: Path) -> None:
                         opened = os.fstat(child)
                         if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino) or opened.st_uid != os.getuid():
                             raise BootstrapError(f"failed cleanup entry changed: {label}/{name}")
-                        os.fchmod(child, stat.S_IMODE(opened.st_mode) | 0o700)
+                        # macOS may attach ``com.apple.macl`` to copied app
+                        # bundles and reject even a no-op chmod.  App-bundle
+                        # directories are sealed owner-private and already
+                        # writable specifically so failure cleanup can unlink
+                        # their protected contents.
+                        if stat.S_IMODE(opened.st_mode) & 0o700 != 0o700:
+                            os.fchmod(
+                                child, stat.S_IMODE(opened.st_mode) | 0o700
+                            )
                         remove_tree(child, f"{label}/{name}")
                     finally:
                         os.close(child)
@@ -3982,7 +3133,8 @@ def _cleanup(path: Path) -> None:
             opened = os.fstat(root_fd)
             if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
                 return
-            os.fchmod(root_fd, stat.S_IMODE(opened.st_mode) | 0o700)
+            if stat.S_IMODE(opened.st_mode) & 0o700 != 0o700:
+                os.fchmod(root_fd, stat.S_IMODE(opened.st_mode) | 0o700)
             remove_tree(root_fd, path.name)
         finally:
             os.close(root_fd)
@@ -4052,6 +3204,27 @@ def bootstrap(args: argparse.Namespace) -> int:
             False,
         ),
         (
+            "tool_probe_helper",
+            args.tool_probe_helper,
+            args.expected_tool_probe_helper_sha256,
+            _MAX_HELPER_BYTES,
+            False,
+        ),
+        (
+            "approval_contract",
+            args.approval_contract,
+            args.expected_approval_contract_sha256,
+            _MAX_HELPER_BYTES,
+            False,
+        ),
+        (
+            "sdk_dependency_bundle_manifest",
+            args.sdk_dependency_bundle_manifest,
+            args.expected_sdk_dependency_bundle_manifest_sha256,
+            _MAX_SDK_MANIFEST_BYTES,
+            False,
+        ),
+        (
             "runner_tool_manifest",
             args.runner_tool_manifest,
             args.expected_runner_tool_manifest_sha256,
@@ -4084,6 +3257,53 @@ def bootstrap(args: argparse.Namespace) -> int:
             maximum_bytes=maximum,
             executable=executable,
         )
+    approval_source_module = _load_release_approval_contract(
+        protected["approval_contract"]
+    )
+    approval_source_paths = {
+        "offline-toolchain-sdk": args.offline_toolchain_sdk_approval,
+        "formal-proof-tools": args.formal_proof_tools_approval,
+        "network-scale-soak": args.network_scale_soak_approval,
+        "final-bootstrap-publication": args.final_bootstrap_publication_approval,
+    }
+    try:
+        source_approvals = approval_source_module.load_protected_release_approval_set(
+            {
+                approval_source_module.ReleaseApprovalClass(class_id): path
+                for class_id, path in approval_source_paths.items()
+            },
+            expected_owner_uid=os.getuid(),
+        )
+    except approval_source_module.ReleaseApprovalError as error:
+        raise BootstrapError(f"protected release approval rejected: {error}") from error
+    source_approvals_by_class = {
+        approval.class_id.value: approval for approval in source_approvals
+    }
+    approval_source_inodes: set[tuple[int, int]] = set()
+    for class_id in _APPROVAL_CLASS_IDS:
+        approval = source_approvals_by_class[class_id]
+        label = _APPROVAL_INPUT_LABELS[class_id]
+        snapshot = _protected_snapshot(
+            approval_source_paths[class_id],
+            approval.approval_sha256,
+            f"{class_id} release approval",
+            candidate=candidate,
+            maximum_bytes=approval_source_module.MAX_APPROVAL_BYTES,
+        )
+        if (
+            snapshot.data != approval.canonical_bytes
+            or snapshot.mode != _DATA_MODE
+            or snapshot.nlink != 1
+            or snapshot.owner != os.getuid()
+        ):
+            raise BootstrapError(
+                f"{class_id} release approval source metadata is not exact"
+            )
+        inode = (snapshot.device, snapshot.inode)
+        if inode in approval_source_inodes:
+            raise BootstrapError("release approval sources share one inode")
+        approval_source_inodes.add(inode)
+        protected[label] = snapshot
     if protected["python"].path != Path(sys.executable).resolve(strict=True):
         raise BootstrapError("bootstrap must already be running under the protected Python")
     if not protected["allowed_signers"].data:
@@ -4115,7 +3335,7 @@ def bootstrap(args: argparse.Namespace) -> int:
     runner_stderr_descriptor: int | None = None
     runner_logs: dict[str, LargeFileSnapshot] = {}
     try:
-        for child in ("home", "tmp"):
+        for child in ("home", "tmp", "runner-tools"):
             os.mkdir(child, _DIRECTORY_MODE, dir_fd=evidence_fd)
         os.mkdir("runner-bin", _DIRECTORY_MODE, dir_fd=evidence_fd)
         os.fsync(evidence_fd)
@@ -4129,7 +3349,11 @@ def bootstrap(args: argparse.Namespace) -> int:
         )
         archive_names = {
             "bootstrap": "trusted-bootstrap.py",
-            "python": "python3",
+            "python": (
+                "python-runtime/bin/python3"
+                if _FRAMEWORK_PYTHON
+                else "python3"
+            ),
             "git": "git",
             "ssh_keygen": "ssh-keygen",
             "bash": "bash",
@@ -4138,16 +3362,213 @@ def bootstrap(args: argparse.Namespace) -> int:
             "receipt_validator": "validate-receipt.py",
             "receipt_validator_support": "sumeragi_v2_localnet_manifest.py",
             "runtime_helper": "copy-release-runtime.py",
+            "tool_probe_helper": "probe-release-tools.py",
+            "approval_contract": "release-approval-contract.py",
+            "sdk_dependency_bundle_manifest": (
+                "sdk-dependency-bundle-manifest.json"
+            ),
             "runner_tool_manifest": "runner-tool-manifest.json",
             "allowed_signers": "bootstrap-allowed-signers",
             "revocation": "bootstrap-revocation",
+            **{
+                _APPROVAL_INPUT_LABELS[class_id]: archive_name
+                for class_id, archive_name in _APPROVAL_ARCHIVE_NAMES.items()
+            },
         }
         archives: dict[str, FileSnapshot] = {}
         for label, source in protected.items():
+            if label == "python" and _FRAMEWORK_PYTHON:
+                continue
             mode = _TOOL_MODE if label in executable_labels else _DATA_MODE
             archives[label] = _write_artifact(
                 evidence, evidence_fd, archive_names[label], source.data, mode
             )
+        bootstrap_component_archives: dict[str, FileSnapshot] = {}
+        for name, source in sorted(_BOOTSTRAP_COMPONENT_SOURCES.items()):
+            _require_unchanged(
+                source,
+                f"protected bootstrap component {name}",
+                maximum_bytes=_MAX_HELPER_BYTES,
+            )
+            component_archive = _write_artifact(
+                evidence, evidence_fd, name, source.data, _DATA_MODE
+            )
+            bootstrap_component_archives[name] = component_archive
+            archives[
+                "bootstrap_component_" + name.removesuffix(".py").replace("-", "_")
+            ] = component_archive
+            _execute_bootstrap_component(component_archive, name)
+        _revalidate_bootstrap_components(
+            _BOOTSTRAP_COMPONENT_SOURCES, bootstrap_component_archives
+        )
+        receipt_component_sources: dict[str, FileSnapshot] = {}
+        receipt_component_archives: dict[str, FileSnapshot] = {}
+        component_presence = {
+            name: os.path.lexists(protected["receipt_validator"].path.with_name(name))
+            for name in _RECEIPT_VALIDATOR_COMPONENT_SHA256
+        }
+        if not all(component_presence.values()):
+            raise BootstrapError(
+                "protected receipt validator component closure is incomplete"
+            )
+        if component_presence:
+            for name, expected_digest in sorted(
+                _RECEIPT_VALIDATOR_COMPONENT_SHA256.items()
+            ):
+                source = _read_file(
+                    protected["receipt_validator"].path.with_name(name),
+                    f"protected receipt validator component {name}",
+                    maximum_bytes=_MAX_HELPER_BYTES,
+                )
+                if source.sha256 != expected_digest:
+                    raise BootstrapError(
+                        f"protected receipt validator component {name} has the wrong digest"
+                    )
+                receipt_component_sources[name] = source
+                component_archive = _write_artifact(
+                    evidence, evidence_fd, name, source.data, _DATA_MODE
+                )
+                receipt_component_archives[name] = component_archive
+                archives[
+                    "receipt_validator_component_"
+                    + name.removesuffix(".py").replace("-", "_")
+                ] = component_archive
+        component_source_paths = tuple(
+            str(snapshot.path)
+            for snapshot in (
+                protected["bootstrap"],
+                protected["receipt_validator"],
+                *_BOOTSTRAP_COMPONENT_SOURCES.values(),
+                *receipt_component_sources.values(),
+            )
+        )
+        component_private_directory = (
+            evidence / f".component-private.{secrets.token_hex(16)}"
+        )
+        os.mkdir(
+            component_private_directory.name,
+            _DIRECTORY_MODE,
+            dir_fd=evidence_fd,
+        )
+        os.fsync(evidence_fd)
+        component_private_fd = os.open(
+            component_private_directory,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            component_private_value = {
+                "format": (
+                    "iroha-sumeragi-v2-bootstrap-private-component-provenance"
+                ),
+                "schema_version": 1,
+                "parents": {
+                    "bootstrap": {
+                        "source_path": str(protected["bootstrap"].path),
+                        "archive_name": archives["bootstrap"].path.name,
+                        "sha256": protected["bootstrap"].sha256,
+                    },
+                    "receipt_validator": {
+                        "source_path": str(protected["receipt_validator"].path),
+                        "archive_name": archives["receipt_validator"].path.name,
+                        "sha256": protected["receipt_validator"].sha256,
+                    },
+                },
+                "components": {
+                    "bootstrap": {
+                        name: {
+                            "source_path": str(source.path),
+                            "archive_name": bootstrap_component_archives[
+                                name
+                            ].path.name,
+                            "mode": f"{bootstrap_component_archives[name].mode:04o}",
+                            "sha256": source.sha256,
+                            "size_bytes": source.size,
+                        }
+                        for name, source in sorted(
+                            _BOOTSTRAP_COMPONENT_SOURCES.items()
+                        )
+                    },
+                    "receipt_validator": {
+                        name: {
+                            "source_path": str(source.path),
+                            "archive_name": receipt_component_archives[
+                                name
+                            ].path.name,
+                            "mode": f"{receipt_component_archives[name].mode:04o}",
+                            "sha256": source.sha256,
+                            "size_bytes": source.size,
+                        }
+                        for name, source in sorted(
+                            receipt_component_sources.items()
+                        )
+                    },
+                },
+            }
+            component_private_provenance = _write_artifact(
+                component_private_directory,
+                component_private_fd,
+                "bootstrap-private-component-provenance.json",
+                _canonical_json(component_private_value),
+                _DATA_MODE,
+            )
+        finally:
+            os.close(component_private_fd)
+        if _parse_canonical_json(
+            component_private_provenance,
+            "bootstrap-private component provenance",
+        ) != component_private_value:
+            raise BootstrapError(
+                "bootstrap-private component provenance is not exact"
+            )
+        _cleanup(component_private_directory)
+        if os.path.lexists(component_private_directory):
+            raise BootstrapError(
+                "bootstrap-private component provenance could not be pruned"
+            )
+        os.fsync(evidence_fd)
+        framework_python_inventory: FileSnapshot | None = None
+        framework_python_record: dict[str, Any] | None = None
+        if _FRAMEWORK_PYTHON:
+            (
+                archives["python"],
+                framework_python_inventory,
+                framework_python_record,
+            ) = _copy_framework_python_archive(
+                evidence=evidence,
+                protected_python=protected["python"],
+                runtime_helper=archives["runtime_helper"],
+                timeout_seconds=args.command_timeout_seconds,
+            )
+            _verify_framework_python_archive(
+                evidence=evidence,
+                protected_python=protected["python"],
+                runtime_helper=archives["runtime_helper"],
+                inventory=framework_python_inventory,
+                marker_record=framework_python_record,
+                timeout_seconds=args.command_timeout_seconds,
+            )
+
+        runner_tools = evidence / "runner-tools"
+        runner_tools_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        if hasattr(os, "O_NOFOLLOW"):
+            runner_tools_flags |= os.O_NOFOLLOW
+        runner_tools_fd = os.open(runner_tools, runner_tools_flags)
+        try:
+            runner_tool_archives = {
+                name: _write_artifact(
+                    runner_tools, runner_tools_fd, name, source.data, _TOOL_MODE
+                )
+                for name, source in sorted(runner_tool_sources.items())
+            }
+        finally:
+            os.close(runner_tools_fd)
 
         runner_bin = evidence / "runner-bin"
         runner_bin_flags = (
@@ -4160,18 +3581,49 @@ def bootstrap(args: argparse.Namespace) -> int:
         runner_bin_fd = os.open(runner_bin, runner_bin_flags)
         try:
             runner_tool_aliases: dict[str, SymlinkSnapshot] = {}
-            for name, source in sorted(runner_tool_sources.items()):
-                os.symlink(str(source.path), name, dir_fd=runner_bin_fd)
+            for name, archive in sorted(runner_tool_archives.items()):
+                relative_target = os.path.relpath(archive.path, runner_bin)
+                os.symlink(relative_target, name, dir_fd=runner_bin_fd)
                 os.fsync(runner_bin_fd)
                 runner_tool_aliases[name] = _runner_alias_snapshot(
-                    runner_bin / name, source.path, f"runner tool alias {name}"
+                    runner_bin / name, archive.path, f"runner tool alias {name}"
                 )
         finally:
             os.close(runner_bin_fd)
 
+        (
+            runner_tool_probe_manifest,
+            runner_tool_probe_result,
+            runner_tool_probe_value,
+        ) = _run_tool_probe_closure(
+            evidence=evidence,
+            evidence_fd=evidence_fd,
+            python=archives["python"],
+            helper=archives["tool_probe_helper"],
+            tools=runner_tool_archives,
+            timeout_seconds=args.command_timeout_seconds,
+            framework_configuration=(
+                framework_python_record["configuration"]
+                if framework_python_record is not None
+                else None
+            ),
+        )
+
+        framework_environment = (
+            _framework_python_environment(
+                evidence / "python-runtime",
+                framework_python_record["configuration"],
+            )
+            if framework_python_record is not None
+            else {}
+        )
         environment = _closed_environment(
             evidence,
-            [runner_bin],
+            [
+                *([archives["python"].path.parent] if _FRAMEWORK_PYTHON else []),
+                runner_bin,
+            ],
+            framework_environment,
         )
         _require_command_resolution(
             "git", archives["git"].path, environment, "archived Git"
@@ -4182,16 +3634,24 @@ def bootstrap(args: argparse.Namespace) -> int:
         _require_command_resolution(
             "bash", archives["bash"].path, environment, "archived Bash"
         )
+        python_probe_code = "import sys;sys.stdout.write(sys.executable+'\\n')"
         python_probe = _run_bounded(
             archives["python"].path,
-            ["-I", "-S", "-c", "raise SystemExit(0)"],
+            ["-I", "-S", "-c", python_probe_code],
             cwd=evidence,
             environment=environment,
             timeout_seconds=args.command_timeout_seconds,
             maximum_output_bytes=_MAX_HELPER_OUTPUT_BYTES,
         )
-        if python_probe.returncode != 0 or python_probe.stdout or python_probe.stderr:
-            raise BootstrapError("archived protected Python is not relocatable")
+        expected_python_stdout = f"{archives['python'].path}\n".encode()
+        if (
+            python_probe.returncode != 0
+            or python_probe.stdout != expected_python_stdout
+            or python_probe.stderr
+        ):
+            raise BootstrapError(
+                "archived protected Python did not report its archived executable"
+            )
         bash_probe = _run_bounded(
             archives["bash"].path,
             ["-c", ":"],
@@ -4223,6 +3683,18 @@ def bootstrap(args: argparse.Namespace) -> int:
             "git": evidence / "identity-git",
             "ssh": evidence / "identity-ssh-keygen",
         }
+        identity_private_directory = (
+            evidence / f".identity-private.{secrets.token_hex(16)}"
+        )
+        os.mkdir(identity_private_directory.name, _DIRECTORY_MODE, dir_fd=evidence_fd)
+        os.fsync(evidence_fd)
+        identity_private_outputs = {
+            label: identity_private_directory / path.name
+            for label, path in identity_outputs.items()
+        }
+        identity_private_outputs["provenance"] = (
+            identity_private_directory / "bootstrap-private-provenance.json"
+        )
         verifier_arguments = [
             "-I",
             "-S",
@@ -4230,22 +3702,29 @@ def bootstrap(args: argparse.Namespace) -> int:
             "--root", str(candidate),
             "--identity", str(identity_snapshot.path),
             "--git-bin", str(archives["git"].path),
+            "--original-git-path", str(protected["git"].path),
             "--expected-git-sha256", protected["git"].sha256,
             "--ssh-keygen-bin", str(archives["ssh_keygen"].path),
+            "--original-ssh-keygen-path", str(protected["ssh_keygen"].path),
             "--expected-ssh-keygen-sha256", protected["ssh_keygen"].sha256,
             "--expected-signer-fingerprint", args.expected_signer_fingerprint,
             "--ssh-allowed-signers", str(archives["allowed_signers"].path),
+            "--original-ssh-allowed-signers-path",
+            str(protected["allowed_signers"].path),
             "--expected-ssh-allowed-signers-sha256", protected["allowed_signers"].sha256,
             "--ssh-revocation-file", str(archives["revocation"].path),
+            "--original-ssh-revocation-path", str(protected["revocation"].path),
             "--expected-ssh-revocation-sha256", protected["revocation"].sha256,
-            "--attestation-output", str(identity_outputs["attestation"]),
-            "--verify-transcript-output", str(identity_outputs["transcript"]),
-            "--raw-commit-output", str(identity_outputs["raw_commit"]),
-            "--cargo-lock-output", str(identity_outputs["cargo_lock"]),
-            "--ssh-allowed-signers-output", str(identity_outputs["allowed"]),
-            "--ssh-revocation-output", str(identity_outputs["revocation"]),
-            "--git-archive-output", str(identity_outputs["git"]),
-            "--ssh-keygen-archive-output", str(identity_outputs["ssh"]),
+            "--attestation-output", str(identity_private_outputs["attestation"]),
+            "--bootstrap-private-provenance-output",
+            str(identity_private_outputs["provenance"]),
+            "--verify-transcript-output", str(identity_private_outputs["transcript"]),
+            "--raw-commit-output", str(identity_private_outputs["raw_commit"]),
+            "--cargo-lock-output", str(identity_private_outputs["cargo_lock"]),
+            "--ssh-allowed-signers-output", str(identity_private_outputs["allowed"]),
+            "--ssh-revocation-output", str(identity_private_outputs["revocation"]),
+            "--git-archive-output", str(identity_private_outputs["git"]),
+            "--ssh-keygen-archive-output", str(identity_private_outputs["ssh"]),
         ]
         verifier = _run_bounded(
             archives["python"].path,
@@ -4260,6 +3739,264 @@ def bootstrap(args: argparse.Namespace) -> int:
             raise BootstrapError(f"trusted identity verifier rejected candidate: {detail}")
         if verifier.stdout or verifier.stderr:
             raise BootstrapError("trusted identity verifier emitted unexpected output")
+
+        private_identity_snapshots = {
+            label: _read_file(
+                path,
+                f"bootstrap-private identity {label}",
+                maximum_bytes=_MAX_EVIDENCE_BYTES,
+                executable=label in {"git", "ssh"},
+            )
+            for label, path in identity_private_outputs.items()
+        }
+        expected_private_modes = {
+            label: _TOOL_MODE if label in {"git", "ssh"} else _DATA_MODE
+            for label in identity_private_outputs
+        }
+        for label, snapshot in private_identity_snapshots.items():
+            if snapshot.mode != expected_private_modes[label]:
+                raise BootstrapError(
+                    f"bootstrap-private identity {label} has the wrong mode"
+                )
+        _validate_private_identity_provenance(
+            private_identity_snapshots["provenance"],
+            identity=identity,
+            identity_snapshot=identity_snapshot,
+            candidate=candidate,
+            private_outputs=identity_private_outputs,
+            private_snapshots=private_identity_snapshots,
+            protected=protected,
+        )
+        identity_copy_labels = {
+            "attestation": "attestation",
+            "transcript": "transcript",
+            "raw_commit": "raw_commit",
+            "cargo_lock": "cargo_lock",
+            "allowed": "allowed",
+            "revocation": "revocation",
+            "git": "git",
+            "ssh": "ssh",
+        }
+        for label, private_label in identity_copy_labels.items():
+            mode = _TOOL_MODE if label in {"git", "ssh"} else _DATA_MODE
+            _write_artifact(
+                evidence,
+                evidence_fd,
+                identity_outputs[label].name,
+                private_identity_snapshots[private_label].data,
+                mode,
+            )
+        _cleanup(identity_private_directory)
+        if os.path.lexists(identity_private_directory):
+            raise BootstrapError(
+                "bootstrap-private identity provenance could not be pruned"
+            )
+        os.fsync(evidence_fd)
+
+        approval_durations = _approval_duration_values(args)
+        source_approval_expectations = _approval_expectations(
+            approval_source_module,
+            identity=identity,
+            protected_tool_manifest_sha256=protected[
+                "runner_tool_manifest"
+            ].sha256,
+            evidence_root_id=args.approval_evidence_root_id,
+            durations=approval_durations,
+        )
+        source_approvals = _load_bound_release_approvals(
+            approval_source_module,
+            approval_source_paths,
+            source_approval_expectations,
+        )
+        archived_approval_module = _load_release_approval_contract(
+            archives["approval_contract"]
+        )
+        archived_approval_paths = {
+            class_id: archives[_APPROVAL_INPUT_LABELS[class_id]].path
+            for class_id in _APPROVAL_CLASS_IDS
+        }
+        archived_approval_expectations = _approval_expectations(
+            archived_approval_module,
+            identity=identity,
+            protected_tool_manifest_sha256=protected[
+                "runner_tool_manifest"
+            ].sha256,
+            evidence_root_id=args.approval_evidence_root_id,
+            durations=approval_durations,
+        )
+        archived_approvals = _load_bound_release_approvals(
+            archived_approval_module,
+            archived_approval_paths,
+            archived_approval_expectations,
+        )
+        if tuple(value.canonical_bytes for value in source_approvals) != tuple(
+            value.canonical_bytes for value in archived_approvals
+        ):
+            raise BootstrapError(
+                "archived release approvals differ from their protected inputs"
+            )
+        approval_attestations: dict[str, FileSnapshot] = {}
+        for approval in archived_approvals:
+            class_id = approval.class_id.value
+            sanitized = approval.sanitized_archive()
+            approval_attestations[class_id] = _write_artifact(
+                evidence,
+                evidence_fd,
+                _APPROVAL_ATTESTATION_NAMES[class_id],
+                sanitized.canonical_bytes,
+                _DATA_MODE,
+            )
+        sanitized_approval_set = (
+            archived_approval_module.sanitized_release_approval_set_archive(
+                archived_approvals
+            )
+        )
+        approval_set_attestation = _write_artifact(
+            evidence,
+            evidence_fd,
+            _APPROVAL_SET_ATTESTATION_NAME,
+            sanitized_approval_set.canonical_bytes,
+            _DATA_MODE,
+        )
+        approval_marker_record = {
+            "format": archived_approval_module.APPROVAL_SET_ARCHIVE_FORMAT,
+            "schema_version": 1,
+            "candidate_oid": identity["head_commit"],
+            "candidate_tree": identity["head_tree"],
+            "protected_tool_manifest_sha256": protected[
+                "runner_tool_manifest"
+            ].sha256,
+            "evidence_root_id": args.approval_evidence_root_id,
+            "expected_duration_seconds": approval_durations,
+            "operation_plan_sha256": {
+                approval_class.value: digest
+                for approval_class, digest in (
+                    archived_approval_module.APPROVAL_OPERATION_PLAN_SHA256.items()
+                )
+            },
+            "class_attestations": {
+                approval.class_id.value: _approval_archive_record(
+                    approval_attestations[approval.class_id.value],
+                    archive_id=(
+                        archived_approval_module.APPROVAL_ARCHIVE_IDS[
+                            approval.class_id
+                        ]
+                    ),
+                    archive_name=_APPROVAL_ATTESTATION_NAMES[
+                        approval.class_id.value
+                    ],
+                )
+                for approval in archived_approvals
+            },
+            "set_attestation": _approval_archive_record(
+                approval_set_attestation,
+                archive_id=_APPROVAL_SET_ARCHIVE_ID,
+                archive_name=_APPROVAL_SET_ATTESTATION_NAME,
+            ),
+        }
+        _replay_release_approval_evidence(
+            module=archived_approval_module,
+            approval_paths=archived_approval_paths,
+            identity=identity,
+            protected_tool_manifest_sha256=protected[
+                "runner_tool_manifest"
+            ].sha256,
+            evidence_root_id=args.approval_evidence_root_id,
+            durations=approval_durations,
+            attestation_snapshots=approval_attestations,
+            set_attestation_snapshot=approval_set_attestation,
+            marker_record=approval_marker_record,
+        )
+        approval_private_directory = (
+            evidence / f".approval-private.{secrets.token_hex(16)}"
+        )
+        os.mkdir(
+            approval_private_directory.name,
+            _DIRECTORY_MODE,
+            dir_fd=evidence_fd,
+        )
+        os.fsync(evidence_fd)
+        approval_private_fd = os.open(
+            approval_private_directory,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            private_approval_provenance_value = {
+                "format": _APPROVAL_PRIVATE_PROVENANCE_FORMAT,
+                "schema_version": 1,
+                "approval_contract": {
+                    "source_path": str(protected["approval_contract"].path),
+                    "archive_name": archives["approval_contract"].path.name,
+                    "sha256": protected["approval_contract"].sha256,
+                },
+                "approvals": {
+                    class_id: {
+                        "source_path": str(
+                            protected[_APPROVAL_INPUT_LABELS[class_id]].path
+                        ),
+                        "archive_name": archived_approval_paths[class_id].name,
+                        "sha256": protected[
+                            _APPROVAL_INPUT_LABELS[class_id]
+                        ].sha256,
+                    }
+                    for class_id in _APPROVAL_CLASS_IDS
+                },
+                "sanitized": {
+                    "class_attestations": {
+                        class_id: _APPROVAL_ATTESTATION_NAMES[class_id]
+                        for class_id in _APPROVAL_CLASS_IDS
+                    },
+                    "set_attestation": _APPROVAL_SET_ATTESTATION_NAME,
+                },
+            }
+            approval_private_provenance = _write_artifact(
+                approval_private_directory,
+                approval_private_fd,
+                "bootstrap-private-approval-provenance.json",
+                _canonical_json(private_approval_provenance_value),
+                _DATA_MODE,
+            )
+        finally:
+            os.close(approval_private_fd)
+        if _parse_canonical_json(
+            approval_private_provenance,
+            "bootstrap-private release approval provenance",
+        ) != private_approval_provenance_value:
+            raise BootstrapError(
+                "bootstrap-private release approval provenance is not exact"
+            )
+        disclosed_paths = tuple(
+            str(protected[label].path)
+            for label in (
+                "approval_contract",
+                *(
+                    _APPROVAL_INPUT_LABELS[class_id]
+                    for class_id in _APPROVAL_CLASS_IDS
+                ),
+            )
+        )
+        public_approval_bytes = (
+            *(snapshot.data for snapshot in approval_attestations.values()),
+            approval_set_attestation.data,
+            _canonical_json(approval_marker_record),
+        )
+        if any(
+            path.encode("utf-8") in data
+            for path in disclosed_paths
+            for data in public_approval_bytes
+        ):
+            raise BootstrapError(
+                "sanitized release approval evidence discloses an original path"
+            )
+        _cleanup(approval_private_directory)
+        if os.path.lexists(approval_private_directory):
+            raise BootstrapError(
+                "bootstrap-private release approval provenance could not be pruned"
+            )
+        os.fsync(evidence_fd)
 
         for label, snapshot in protected.items():
             maximum = _protected_size_limit(label, executable_labels)
@@ -4277,7 +4014,38 @@ def bootstrap(args: argparse.Namespace) -> int:
                 maximum_bytes=maximum,
                 executable=label in executable_labels,
             )
-        _revalidate_runner_tools(runner_tool_sources, runner_tool_aliases)
+        if framework_python_inventory is not None:
+            assert framework_python_record is not None
+            _verify_framework_python_archive(
+                evidence=evidence,
+                protected_python=protected["python"],
+                runtime_helper=archives["runtime_helper"],
+                inventory=framework_python_inventory,
+                marker_record=framework_python_record,
+                timeout_seconds=args.command_timeout_seconds,
+            )
+        _revalidate_runner_tools(
+            runner_tool_sources, runner_tool_archives, runner_tool_aliases
+        )
+        _revalidate_receipt_validator_components(
+            receipt_component_sources, receipt_component_archives
+        )
+        _revalidate_bootstrap_components(
+            _BOOTSTRAP_COMPONENT_SOURCES, bootstrap_component_archives
+        )
+        _replay_release_approval_evidence(
+            module=archived_approval_module,
+            approval_paths=archived_approval_paths,
+            identity=identity,
+            protected_tool_manifest_sha256=protected[
+                "runner_tool_manifest"
+            ].sha256,
+            evidence_root_id=args.approval_evidence_root_id,
+            durations=approval_durations,
+            attestation_snapshots=approval_attestations,
+            set_attestation_snapshot=approval_set_attestation,
+            marker_record=approval_marker_record,
+        )
         evidence_snapshots, identity_attestation, identity_transcript = (
             _validate_identity_evidence(
             evidence,
@@ -4314,6 +4082,12 @@ def bootstrap(args: argparse.Namespace) -> int:
             ),
             "SUMERAGI_V2_RELEASE_EXPECTED_RUNTIME_HELPER_SHA256": protected[
                 "runtime_helper"
+            ].sha256,
+            "SUMERAGI_V2_RELEASE_TOOL_PROBE_HELPER": str(
+                archives["tool_probe_helper"].path
+            ),
+            "SUMERAGI_V2_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256": protected[
+                "tool_probe_helper"
             ].sha256,
             "SUMERAGI_V2_RELEASE_SSH_KEYGEN_BIN": str(archives["ssh_keygen"].path),
             "SUMERAGI_V2_RELEASE_EXPECTED_GIT_SHA256": protected["git"].sha256,
@@ -4355,14 +4129,30 @@ def bootstrap(args: argparse.Namespace) -> int:
             "IROHA_RELEASE_EXPECTED_RUNTIME_HELPER_SHA256": protected[
                 "runtime_helper"
             ].sha256,
+            "IROHA_RELEASE_TOOL_PROBE_HELPER": str(
+                archives["tool_probe_helper"].path
+            ),
+            "IROHA_RELEASE_EXPECTED_TOOL_PROBE_HELPER_SHA256": protected[
+                "tool_probe_helper"
+            ].sha256,
+            "IROHA_RELEASE_SDK_DEPENDENCY_BUNDLE_MANIFEST": str(
+                archives["sdk_dependency_bundle_manifest"].path
+            ),
+            "IROHA_RELEASE_EXPECTED_SDK_DEPENDENCY_BUNDLE_MANIFEST_SHA256": (
+                protected["sdk_dependency_bundle_manifest"].sha256
+            ),
         })
         runner_environment_without_self_digest = _closed_environment(
             evidence,
-            [runner_bin],
+            [
+                *([archives["python"].path.parent] if _FRAMEWORK_PYTHON else []),
+                runner_bin,
+            ],
             {
                 **runner_extra_environment,
                 **policy_environment_without_self_digest,
                 **alias_environment_without_self_digest,
+                **framework_environment,
             },
         )
         self_digest_variables = [
@@ -4370,20 +4160,62 @@ def bootstrap(args: argparse.Namespace) -> int:
             "SUMERAGI_V2_RELEASE_EXPECTED_BOOTSTRAP_COMPLETION_SHA256",
         ]
 
+        trusted_input_records = {
+            label: _artifact_record(label, archives[label])
+            for label in sorted(protected)
+        }
+        trusted_input_records["bootstrap"] = {
+            **trusted_input_records["bootstrap"],
+            "components": {
+                name: {
+                    "archive_id": (
+                        "release-bootstrap.bootstrap-component.v1:" + name
+                    ),
+                    "archive_name": name,
+                    "mode": f"{snapshot.mode:04o}",
+                    "sha256": snapshot.sha256,
+                    "size_bytes": snapshot.size,
+                }
+                for name, snapshot in sorted(
+                    bootstrap_component_archives.items()
+                )
+            },
+        }
+        if framework_python_record is not None:
+            trusted_input_records["python"] = {
+                **trusted_input_records["python"],
+                "archive_name": "python-runtime/bin/python3",
+                "runtime": framework_python_record,
+            }
+        trusted_input_records["receipt_validator"] = {
+            **trusted_input_records["receipt_validator"],
+            "components": {
+                    name: {
+                        "archive_id": (
+                            "release-bootstrap.receipt-validator-component.v1:"
+                            + name
+                        ),
+                        "archive_name": name,
+                        "mode": f"{snapshot.mode:04o}",
+                        "sha256": snapshot.sha256,
+                        "size_bytes": snapshot.size,
+                    }
+                for name, snapshot in sorted(
+                    receipt_component_archives.items()
+                )
+            },
+        }
         marker_value = {
-            "schema_version": 1,
+            "schema_version": 2,
             "trust_boundary": {
                 "bootstrap_authentication": "external prerequisite",
                 "release_image_and_dynamic_loader": "external prerequisite",
                 "same_uid_and_trusted_ancestor_owners": True,
             },
-            "candidate_root": str(candidate),
             "candidate_identity": identity,
             "candidate_identity_sha256": identity_snapshot.sha256,
-            "trusted_inputs": {
-                label: _artifact_record(protected[label], archives[label])
-                for label in sorted(protected)
-            },
+            "trusted_inputs": trusted_input_records,
+            "release_approvals": approval_marker_record,
             "identity_verification": {
                 label: {
                     "archive_name": snapshot.path.name,
@@ -4394,27 +4226,34 @@ def bootstrap(args: argparse.Namespace) -> int:
                 for label, snapshot in sorted(evidence_snapshots.items())
             },
             "runner": {
-                "argv": [str(archives["bash"].path), str(runner_path), "--release"],
-                "closed_path_resolution": {
-                    "bash": str(archives["bash"].path),
-                    "git": str(archives["git"].path),
-                    "python3": str(archives["python"].path),
+                "archive_id": "release-candidate.runner.v1",
+                "invocation": {
+                    "profile": "release",
+                    "operation_id": "sumeragi-v2.release.v1",
+                    "arguments": ["--release"],
+                    "bash_archive_id": "release-bootstrap.bash.v1",
                 },
-                "environment_without_self_digest": (
-                    runner_environment_without_self_digest
-                ),
+                "closed_path_resolution": {
+                    "bash": "release-bootstrap.bash.v1",
+                    "git": "release-bootstrap.git.v1",
+                    "python3": "release-bootstrap.python.v1",
+                },
+                "environment_sha256": hashlib.sha256(
+                    _canonical_json(runner_environment_without_self_digest)
+                ).hexdigest(),
                 "mode": f"{runner_snapshot.mode:04o}",
                 "output": {
-                    "stderr_path": str(runner_stderr_path),
-                    "stdout_path": str(runner_stdout_path),
+                    "stderr_archive_id": "release-bootstrap.runner-stderr.v1",
+                    "stderr_name": runner_stderr_path.name,
+                    "stdout_archive_id": "release-bootstrap.runner-stdout.v1",
+                    "stdout_name": runner_stdout_path.name,
                     "active_mode": "0600",
                     "sealed_mode": "0400",
                 },
-                "path": str(runner_path),
-                "tool_directory": str(runner_bin),
+                "tool_directory": "runner-bin",
                 "tools": {
                     name: _runner_tool_record(
-                        name, runner_tool_sources[name], runner_tool_aliases[name]
+                        name, runner_tool_archives[name], runner_tool_aliases[name]
                     )
                     for name in sorted(runner_tool_sources)
                 },
@@ -4433,16 +4272,43 @@ def bootstrap(args: argparse.Namespace) -> int:
                         "-I",
                         "-S",
                         "-c",
-                        "raise SystemExit(0)",
+                        python_probe_code,
                     ],
+                    "expected_executable": (
+                        "python-runtime/bin/python3"
+                        if _FRAMEWORK_PYTHON
+                        else "python3"
+                    ),
                     "exit_status": python_probe.returncode,
+                    "stdout_sha256": hashlib.sha256(
+                        python_probe.stdout
+                    ).hexdigest(),
+                    "stdout_size_bytes": len(python_probe.stdout),
+                },
+                "runner_tool_closure": {
+                    "manifest": _artifact_record(
+                        "runner_tool_probe_manifest",
+                        runner_tool_probe_manifest,
+                    ),
+                    "result": _artifact_record(
+                        "runner_tool_probes", runner_tool_probe_result
+                    ),
+                    "value": runner_tool_probe_value,
                 },
             },
         }
+        marker_bytes = _canonical_json(marker_value)
+        if any(
+            path.encode("utf-8") in marker_bytes
+            for path in component_source_paths
+        ):
+            raise BootstrapError(
+                "sanitized bootstrap component evidence discloses an original path"
+            )
         marker = _publish_completion_marker(
             evidence,
             evidence_fd,
-            _canonical_json(marker_value),
+            marker_bytes,
         )
         runner_environment = {
             **runner_environment_without_self_digest,
@@ -4496,7 +4362,28 @@ def bootstrap(args: argparse.Namespace) -> int:
                     maximum_bytes=maximum,
                     executable=label in executable_labels,
                 )
-            _revalidate_runner_tools(runner_tool_sources, runner_tool_aliases)
+            _revalidate_runner_tools(
+                runner_tool_sources, runner_tool_archives, runner_tool_aliases
+            )
+            _revalidate_receipt_validator_components(
+                receipt_component_sources, receipt_component_archives
+            )
+            _revalidate_bootstrap_components(
+                _BOOTSTRAP_COMPONENT_SOURCES, bootstrap_component_archives
+            )
+            _replay_release_approval_evidence(
+                module=archived_approval_module,
+                approval_paths=archived_approval_paths,
+                identity=identity,
+                protected_tool_manifest_sha256=protected[
+                    "runner_tool_manifest"
+                ].sha256,
+                evidence_root_id=args.approval_evidence_root_id,
+                durations=approval_durations,
+                attestation_snapshots=approval_attestations,
+                set_attestation_snapshot=approval_set_attestation,
+                marker_record=approval_marker_record,
+            )
             _require_unchanged(
                 identity_snapshot,
                 "candidate identity evidence",
@@ -4554,7 +4441,7 @@ def bootstrap(args: argparse.Namespace) -> int:
         if runner_status == _RECEIPT_VALIDATION_FAILED_STATUS:
             if post_error is not None:
                 raise post_error
-            failure_marker, _ = _receipt_validation_failure(
+            failure_marker, failure_streams = _receipt_validation_failure(
                 evidence,
                 evidence_fd,
                 identity,
@@ -4562,10 +4449,9 @@ def bootstrap(args: argparse.Namespace) -> int:
                 marker,
                 protected["receipt_validator"],
             )
-            for label, snapshot in sorted(runner_logs.items()):
-                _remove_completed_runner_log(
-                    evidence_fd, snapshot, f"release runner {label} log"
-                )
+            _prune_receipt_validation_failure(
+                evidence, evidence_fd, failure_marker, failure_streams
+            )
             success = True
             try:
                 print(
@@ -4614,7 +4500,12 @@ def bootstrap(args: argparse.Namespace) -> int:
             retained_result_snapshot,
             retained_inventory_snapshot,
             retained_validation_ack,
-        ) = _retained_release_layout(evidence, evidence_fd)
+        ) = _retained_release_layout(
+            evidence,
+            evidence_fd,
+            candidate=candidate,
+            authenticated_environment=runner_environment_without_self_digest,
+        )
         if retained_result_snapshot is None or retained_validation_ack is None:
             raise BootstrapError("production release lacks protected retained result and validator acknowledgment")
         if retained_result_snapshot is not None:
@@ -4635,9 +4526,11 @@ def bootstrap(args: argparse.Namespace) -> int:
             identity=identity,
             runner_snapshot=runner_snapshot,
             runner_record=marker_value["runner"],
+            approval_record=approval_marker_record,
             protected=protected,
             identity_attestation=identity_attestation,
             expected_signer_fingerprint=args.expected_signer_fingerprint,
+            authenticated_environment=runner_environment_without_self_digest,
             release_runner=retained_release_root,
             receipt_path=retained_receipt_path,
         )
@@ -4666,6 +4559,28 @@ def bootstrap(args: argparse.Namespace) -> int:
                 release_runner=retained_release_root,
                 sealed_identity_path=retained_identity_path,
             )
+        )
+        # The runner invokes the protected receipt validator before publishing
+        # its acknowledgment. Replay that same protected validator here from
+        # the bootstrap-owned archive after the retained source has been
+        # authenticated.  The snapshots checked immediately below make any
+        # mutation performed by a compromised validator fail closed rather
+        # than allowing the validator to authenticate its own changes.
+        _run_protected_receipt_validator(
+            evidence=evidence,
+            candidate=candidate,
+            receipt=terminal_receipt_value,
+            receipt_snapshot=terminal_receipt,
+            sealed_identity_snapshot=sealed_identity_snapshot,
+            sealed_root=sealed_directory.path,
+            archives=archives,
+            protected=protected,
+            identity_snapshot=identity_snapshot,
+            identity_outputs=identity_outputs,
+            bootstrap_marker=marker,
+            expected_signer_fingerprint=args.expected_signer_fingerprint,
+            environment=runner_environment,
+            timeout_seconds=args.command_timeout_seconds,
         )
         ack = _parse_canonical_json(retained_validation_ack, "receipt validation acknowledgment")
         if ack["validator"]["bootstrap_completion_sha256"] != marker.sha256:
@@ -4698,21 +4613,40 @@ def bootstrap(args: argparse.Namespace) -> int:
             _require_terminal_directory_unchanged(
                 directory, f"protected-validator terminal release directory {index}"
             )
+        _replay_release_approval_evidence(
+            module=archived_approval_module,
+            approval_paths=archived_approval_paths,
+            identity=identity,
+            protected_tool_manifest_sha256=protected[
+                "runner_tool_manifest"
+            ].sha256,
+            evidence_root_id=args.approval_evidence_root_id,
+            durations=approval_durations,
+            attestation_snapshots=approval_attestations,
+            set_attestation_snapshot=approval_set_attestation,
+            marker_record=approval_marker_record,
+        )
         release_completion_value = {
-            "schema_version": 1,
+            "schema_version": 2,
             "result": "release-complete",
             "bootstrap_completion_sha256": marker.sha256,
-            "candidate_root": str(candidate),
             "candidate_identity_sha256": identity_snapshot.sha256,
             "candidate_commit_oid": identity["head_commit"],
             "candidate_tree_oid": identity["head_tree"],
+            "release_approvals": {
+                "archive_id": _APPROVAL_SET_ARCHIVE_ID,
+                "sha256": approval_set_attestation.sha256,
+                "operation_plan_sha256": approval_marker_record[
+                    "operation_plan_sha256"
+                ],
+            },
             "runner": {
-                "path": str(runner_snapshot.path),
+                "archive_id": "release-candidate.runner.v1",
                 "sha256": runner_snapshot.sha256,
                 "mode": f"{runner_snapshot.mode:04o}",
                 "logs": {
                     label: {
-                        "path": str(snapshot.path),
+                        "archive_id": f"release-bootstrap.runner-{label}.v1",
                         "sha256": snapshot.sha256,
                         "size_bytes": snapshot.size,
                         "mode": f"{snapshot.mode:04o}",
@@ -4721,8 +4655,8 @@ def bootstrap(args: argparse.Namespace) -> int:
                 },
             },
             "retained_source": {
-                "path": str(sealed_directory.path),
-                "identity_path": str(sealed_identity_snapshot.path),
+                "archive_id": "release-retained.source.v1",
+                "identity_archive_id": "release-retained.identity.v1",
                 "identity_sha256": sealed_identity_snapshot.sha256,
                 "source_manifest_sha256": sealed_identity[
                     "workspace_source_manifest_sha256"
@@ -4730,25 +4664,43 @@ def bootstrap(args: argparse.Namespace) -> int:
                 "mode": f"{sealed_directory.mode:04o}",
             },
             "receipt_validator": {
-                "archive_path": str(archives["receipt_validator"].path),
+                "archive_id": "release-bootstrap.receipt-validator.v1",
                 "sha256": protected["receipt_validator"].sha256,
                 "exit_status": ack["exit_status"],
-                "ack_path": (
-                    str(retained_validation_ack.path)
-                    if retained_validation_ack is not None else None
-                ),
+                "ack_archive_id": "release-retained.receipt-validation-ack.v3",
                 "ack_sha256": (
                     retained_validation_ack.sha256
                     if retained_validation_ack is not None else None
                 ),
             },
             "terminal_receipt": {
-                "path": str(terminal_receipt.path),
+                "archive_id": "release-terminal.receipt.v1",
                 "sha256": terminal_receipt.sha256,
                 "size_bytes": terminal_receipt.size,
                 "mode": f"{terminal_receipt.mode:04o}",
             },
         }
+        final_bytes, final_identity = _compute_identity(
+            archives["python"].path,
+            archives["manifest_helper"].path,
+            candidate,
+            environment,
+            args.command_timeout_seconds,
+        )
+        if final_bytes != identity_bytes or final_identity != identity:
+            raise BootstrapError(
+                "candidate identity changed before external completion"
+            )
+        if framework_python_inventory is not None:
+            assert framework_python_record is not None
+            _verify_framework_python_archive(
+                evidence=evidence,
+                protected_python=protected["python"],
+                runtime_helper=archives["runtime_helper"],
+                inventory=framework_python_inventory,
+                marker_record=framework_python_record,
+                timeout_seconds=args.command_timeout_seconds,
+            )
         release_completion = _publish_completion_marker(
             evidence,
             evidence_fd,
@@ -4794,7 +4746,26 @@ def bootstrap(args: argparse.Namespace) -> int:
                 maximum_bytes=maximum,
                 executable=label in executable_labels,
             )
-        _revalidate_runner_tools(runner_tool_sources, runner_tool_aliases)
+        _revalidate_runner_tools(
+            runner_tool_sources, runner_tool_archives, runner_tool_aliases
+        )
+        _revalidate_receipt_validator_components(
+            receipt_component_sources, receipt_component_archives
+        )
+        _revalidate_bootstrap_components(
+            _BOOTSTRAP_COMPONENT_SOURCES, bootstrap_component_archives
+        )
+        for class_id, snapshot in approval_attestations.items():
+            _require_unchanged(
+                snapshot,
+                f"sanitized release approval {class_id}",
+                maximum_bytes=_MAX_EVIDENCE_BYTES,
+            )
+        _require_unchanged(
+            approval_set_attestation,
+            "sanitized release approval set",
+            maximum_bytes=_MAX_EVIDENCE_BYTES,
+        )
         _require_unchanged(
             identity_snapshot,
             "candidate identity evidence",
@@ -4829,17 +4800,6 @@ def bootstrap(args: argparse.Namespace) -> int:
         _require_sealed_directory_unchanged(
             sealed_directory, "retained sealed source root"
         )
-        final_bytes, final_identity = _compute_identity(
-            archives["python"].path,
-            archives["manifest_helper"].path,
-            candidate,
-            environment,
-            args.command_timeout_seconds,
-        )
-        if final_bytes != identity_bytes or final_identity != identity:
-            raise BootstrapError(
-                "candidate identity changed during external completion publication"
-            )
         success = True
         try:
             print(
@@ -4908,6 +4868,45 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--runtime-helper", type=Path, required=True)
     parser.add_argument("--expected-runtime-helper-sha256", required=True)
+    parser.add_argument("--tool-probe-helper", type=Path, required=True)
+    parser.add_argument("--expected-tool-probe-helper-sha256", required=True)
+    parser.add_argument("--approval-contract", type=Path, required=True)
+    parser.add_argument("--expected-approval-contract-sha256", required=True)
+    parser.add_argument(
+        "--offline-toolchain-sdk-approval", type=Path, required=True
+    )
+    parser.add_argument("--formal-proof-tools-approval", type=Path, required=True)
+    parser.add_argument("--network-scale-soak-approval", type=Path, required=True)
+    parser.add_argument(
+        "--final-bootstrap-publication-approval", type=Path, required=True
+    )
+    parser.add_argument("--approval-evidence-root-id", required=True)
+    parser.add_argument(
+        "--offline-toolchain-sdk-duration-seconds",
+        type=_positive_int,
+        required=True,
+    )
+    parser.add_argument(
+        "--formal-proof-tools-duration-seconds",
+        type=_positive_int,
+        required=True,
+    )
+    parser.add_argument(
+        "--network-scale-soak-duration-seconds",
+        type=_positive_int,
+        required=True,
+    )
+    parser.add_argument(
+        "--final-bootstrap-publication-duration-seconds",
+        type=_positive_int,
+        required=True,
+    )
+    parser.add_argument(
+        "--sdk-dependency-bundle-manifest", type=Path, required=True
+    )
+    parser.add_argument(
+        "--expected-sdk-dependency-bundle-manifest-sha256", required=True
+    )
     parser.add_argument("--runner-tool-manifest", type=Path, required=True)
     parser.add_argument("--expected-runner-tool-manifest-sha256", required=True)
     parser.add_argument("--bash-bin", type=Path, required=True)

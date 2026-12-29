@@ -1,0 +1,267 @@
+replay-authority-001	store_pending: PendingRuntimeEffectBinding
+replay-authority-001	pub(in crate::sumeragi) struct LocalValidateReplayEvidenceV1
+replay-authority-001	pub(in crate::sumeragi) struct LocalProposalReadyReplayEvidenceV1
+replay-authority-001	pub(in crate::sumeragi) struct LocalProposalIntentReplayEvidenceV1
+replay-authority-001	fn bind_and_project_validate(
+replay-authority-001	project_store_validate_successor(store_effect, validate_effect)
+replay-authority-001	fn complete_local_proposal(
+replay-authority-001	command_identity: LocalProposalReadyCommandIdentity
+replay-authority-001	exactly_matches_proposal_intent(
+replay-authority-001	exactly_matches_proposal_intent_effect(
+replay-authority-001	fn bind_proposal_intent(
+replay-authority-001	BodyPipelineOriginV1::LocalBody(manifest.clone())
+replay-authority-002	#[derive(Clone
+replay-authority-002	#[derive(Copy
+replay-authority-002	Decode
+replay-authority-002	pub(in crate::sumeragi) fn source(
+replay-authority-002	pub(in crate::sumeragi) fn receipt(
+replay-authority-002	pub(in crate::sumeragi) fn pending(
+replay-authority-002	pub(in crate::sumeragi) fn manifest(
+replay-authority-002	pub(in crate::sumeragi) fn into_parts(
+replay-authority-002	Arc<LocalBodyPreIntentReplaySealV1>
+replay-authority-002	Arc<LocalValidateReplayEvidenceV1>
+replay-authority-002	Arc<LocalProposalIntentReplayEvidenceV1>
+replay-authority-002	!= [0; 32]
+replay-authority-002	== [0; 32]
+replay-authority-002	is_zero()
+replay-authority-003	local_store_replay: BTreeMap<EffectWorkId, LocalProposalEffectOwnership>
+replay-authority-003	local_validate_replay: BTreeMap<EffectWorkId, LocalValidateReplayEvidenceV1>
+replay-authority-003	BTreeMap<LocalProposalReadyCommandIdentity, LocalProposalReadyReplayEvidenceV1>
+replay-authority-003	BTreeMap<LocalProposalReadyCommandIdentity, LocalProposalIntentReplayEvidenceV1>
+replay-authority-003	.project_exact_validate(
+replay-authority-003	.complete_local_proposal(
+replay-authority-003	.bind_proposal_intent(
+replay-authority-003	plan_local_proposal_replay_consumptions(
+replay-authority-003	retire_local_proposal_ready_replay(
+replay-authority-004	source: CertifiedServeStorageSourceV1
+replay-authority-004	struct CertifiedServeReplayEvidenceV1
+replay-authority-004	struct CertifiedServeProducerTurnReplayEvidenceV1
+replay-authority-004	pub(super) struct CertifiedServeReplayEvidencePairV1
+replay-authority-004	family: Arc<CertifiedServeStorageReplayFamilyV1>
+replay-authority-004	pub(super) fn from_post_fsync_pending(
+replay-authority-004	receipt.exactly_matches_pending(authenticated)
+replay-authority-004	pub(super) fn from_authenticated_recovery(
+replay-authority-004	recovered.exactly_matches_persisted_payload()
+replay-authority-004	recovered.local_retainer()
+replay-authority-004	binary_search(&local_retainer)
+replay-authority-004	pub(super) fn exactly_matches_serve_record(
+replay-authority-004	pub(super) fn exactly_matches_terminal_serve_record(
+replay-authority-004	pub(super) fn exactly_matches_producer_record(
+replay-authority-004	pub(super) fn admission_candidate(
+replay-authority-004	pub(super) fn exactly_matches_serve_carrier(
+replay-authority-004	pub(super) fn exactly_matches_producer_carrier(
+replay-authority-004	Some(CandidateAdmission::new(
+replay-authority-004	Arc::ptr_eq(&self.serve.family, &self.producer.family)
+replay-authority-004	LifecycleStageKind::CertifiedServe
+replay-authority-004	LifecycleStageKind::ProducerTurn
+replay-authority-004	producer_turn_key_for_serve(serve.key)
+replay-authority-005	CertifiedServeStorageReplayFamilyV1
+replay-authority-005	CertifiedServeReplayEvidenceV1
+replay-authority-005	CertifiedServeProducerTurnReplayEvidenceV1
+replay-authority-005	CertifiedServeReplayEvidencePairV1
+replay-authority-006	pub(super) fn from_parts(
+replay-authority-006	pub(super) fn into_parts(
+replay-authority-006	pub(super) fn source(
+replay-authority-006	pub(super) fn request(
+replay-authority-006	pub(super) fn certificate(
+replay-authority-006	pub(super) fn payload_hash(
+replay-authority-006	pub(super) fn local_retainer(
+replay-authority-006	pub(super) fn encoded(
+replay-authority-006	pub(super) fn authority(
+replay-authority-006	pub(super) fn serve(
+replay-authority-006	pub(super) fn producer(
+replay-authority-006	into_concrete_evidence
+replay-authority-006	pub(super) fn into_admission(
+replay-authority-006	impl Drop for CertifiedServe
+replay-authority-007	local_retainer >= wire::MAX_VALIDATORS_PER_HEIGHT
+replay-authority-007	.binary_search(&self.local_retainer)
+replay-authority-007	LifecycleStageKind::CertifiedServe => LifecyclePhase::Serve
+replay-authority-007	LifecycleStageKind::ProducerTurn => LifecyclePhase::ProducerTurn
+replay-authority-008	CertifiedServeReplayEvidencePairV1
+replay-authority-008	Arc<CertifiedServeReplayEvidencePairV1>
+replay-authority-008	Arc::clone(&replay_evidence)
+replay-authority-008	exactly_matches_serve_carrier(
+replay-authority-008	exactly_matches_terminal_serve_record(
+replay-authority-008	exactly_matches_producer_carrier(
+replay-authority-009	CertifiedServeReplayEvidenceV1,
+replay-authority-009	CertifiedServeProducerTurnReplayEvidenceV1,
+replay-authority-009	into_concrete_evidence
+replay-authority-010	settle_certified_serve_completed
+replay-authority-010	settle_certified_serve_negative
+replay-authority-011	receipt:
+replay-authority-011	payload_id
+replay-authority-011	CandidateAdmission
+replay-authority-011	ordinal:
+replay-authority-011	digest:
+replay-authority-011	ReplayEvidence
+replay-authority-011	parts
+replay-authority-011	route
+replay-authority-011	effect
+replay-authority-011	pending
+replay-authority-012	CandidateAdmission
+replay-authority-012	AdapterEffect
+replay-authority-012	PendingRuntimeEffectBinding
+replay-authority-012	ReplayEvidence
+replay-authority-012	ordinal:
+replay-authority-012	digest:
+replay-authority-012	route
+replay-authority-012	queue
+replay-authority-013	fn exactly_matches_fresh_staged_append(
+replay-authority-013	exactly_covers_recovered_ready_work(current)
+replay-authority-013	exactly_covers_recovered_ready_work_and_wal_authority(current)
+replay-authority-013	carrier.matches_record(record, metadata, work.digest)
+replay-authority-013	fn matches_current_ready_record(
+replay-authority-013	fn exact_optional_recovered_wal_authority(
+replay-authority-013	fn preflight_certified_serve_terminal_owner_state(
+replay-authority-013	fn preflights_exact_staged_successor(
+replay-authority-013	staged.high_water == current.high_water
+replay-authority-013	staged.producer_debts == expected_debts
+replay-authority-013	staged.capacity_used == expected_capacity_used
+replay-authority-013	fn publish_certified_serve_terminal_transition
+replay-authority-014	AuthenticatedCertifiedFetchReplayOriginV1
+replay-authority-014	CertifiedFetchReplayEvidenceV1
+replay-authority-014	CertifiedStoreReplayEvidenceV1
+replay-authority-014	CertifiedValidateReplayEvidenceV1
+replay-authority-014	CertifiedBodyPipelineReplayFamilyV1
+replay-authority-015	pub(crate) struct CertifiedFetchReplayEvidenceV1
+replay-authority-015	pub(crate) struct CertifiedStoreReplayEvidenceV1
+replay-authority-015	pub(crate) struct CertifiedValidateReplayEvidenceV1
+replay-authority-015	pub(super) fn encoded(
+replay-authority-015	pub(super) fn into_parts(
+replay-authority-015	pub(super) fn from_parts(
+replay-authority-015	pub(super) fn certificate(
+replay-authority-015	pub(super) fn manifest(
+replay-authority-015	pub(super) fn receipt(
+replay-authority-015	pub(super) fn body_frame(
+replay-authority-015	[0_u8; 32]
+replay-authority-015	!= [0; 32]
+replay-authority-015	== [0; 32]
+replay-authority-016	exact_live_wal_body_successor_candidate_for_test
+replay-authority-016	exact_invalid_body_report_candidate_for_test
+replay-authority-017	SignedBroadcastReplayEvidenceV1
+replay-authority-017	SignedEquivocationReplayEvidenceV1
+replay-authority-017	DirectSignedPendingBindingV1
+replay-authority-018	pub(crate) struct SignedBroadcastReplayEvidenceV1
+replay-authority-018	pub(crate) struct SignedEquivocationReplayEvidenceV1
+replay-authority-018	pub(super) fn source(
+replay-authority-018	pub(super) fn message(
+replay-authority-018	pub(super) fn evidence(
+replay-authority-018	pub(super) fn encoded(
+replay-authority-018	pub(super) fn into_parts(
+replay-authority-018	pub(super) fn pending(
+replay-authority-018	pub(super) fn effect_identity(
+replay-authority-018	!= [0; 32]
+replay-authority-018	== [0; 32]
+replay-authority-018	is_zero()
+replay-authority-019	RemoteProposalStoreReplayEvidenceV1
+replay-authority-019	RemoteProposalStoredReplayEvidenceV1
+replay-authority-019	RemoteProposalValidateReplayEvidenceV1
+replay-authority-019	from_exact_authenticated_proposal(
+replay-authority-019	RemoteProposalReplayMintPermit
+replay-authority-019	ingress.exactly_matches_authenticated(authenticated)
+replay-authority-019	certificate: None
+replay-authority-019	certified_sources.is_empty()
+replay-authority-019	pending.exactly_binds_adapter_effect(effect)
+replay-authority-019	project_proposal_fetch_store_successor
+replay-authority-019	project_store_validate_successor
+replay-authority-019	bind_durable_body(
+replay-authority-019	durable_body_frame_reference
+replay-authority-019	ReplayPayloadBindingV1::BodyFrame
+replay-authority-019	LifecycleStageKind::FetchBody
+replay-authority-019	LifecycleStageKind::StoreBody
+replay-authority-019	LifecycleStageKind::ValidateBody
+replay-authority-019	canonical_replay_authority(
+replay-authority-020	RemoteProposalFetchReplayEvidenceV1
+replay-authority-020	RemoteProposalStoreReplayEvidenceV1
+replay-authority-020	RemoteProposalStoredReplayEvidenceV1
+replay-authority-020	RemoteProposalValidateReplayEvidenceV1
+replay-authority-021	pub(crate) struct RemoteProposal
+replay-authority-021	pub(in crate::sumeragi) fn authenticated(
+replay-authority-021	pub(in crate::sumeragi) fn ingress(
+replay-authority-021	pub(in crate::sumeragi) fn source(
+replay-authority-021	pub(in crate::sumeragi) fn proposal(
+replay-authority-021	pub(in crate::sumeragi) fn pending(
+replay-authority-021	pub(in crate::sumeragi) fn receipt(
+replay-authority-021	pub(in crate::sumeragi) fn into_parts(
+replay-authority-021	!= [0; 32]
+replay-authority-021	== [0; 32]
+replay-authority-021	is_zero()
+replay-authority-022	remote_proposal_replay: Option<AuthenticatedRemoteProposalDispatchOrigin>
+replay-authority-022	deferred_remote_proposal_replay
+replay-authority-022	DeferredEventKind::ProposalReceived
+replay-authority-022	bind_remote_proposal_fetch_replay(
+replay-authority-022	certificate: None
+replay-authority-022	exact_remote_proposal_fetch_replay(
+replay-authority-023	Certified(CertifiedValidateReplayEvidenceV1)
+replay-authority-023	RemoteProposal(RemoteProposalValidateReplayEvidenceV1)
+replay-authority-023	pub(in crate::sumeragi) struct InvalidBodyReportReplayEvidenceV1
+replay-authority-023	authority: LifecycleReplayAuthorityV1
+replay-authority-023	validate_origin: DurableValidateReplayEvidenceV1
+replay-authority-023	report_pending: DirectSignedPendingBindingV1
+replay-authority-023	pub(in crate::sumeragi) fn seal_invalid_body_report(
+replay-authority-023	capability: RegisteredPrepareInvalidBodyReportCapability
+replay-authority-023	capability.exactly_matches_report(report_effect)
+replay-authority-023	validate_origin.exactly_matches_validate_pending(
+replay-authority-023	validate_pending: &PendingRuntimeEffectBinding
+replay-authority-023	.project_validate_report_invalid_certified_body_successor(
+replay-authority-023	.project_validate_report_invalid_certified_body_with_registered_prepare(
+replay-authority-023	DirectSignedPendingBindingV1::from_exact_effect(report_effect, report_pending)
+replay-authority-023	const CANONICAL_REJECTION_CODE: u8 = 0
+replay-authority-023	LifecycleReplaySourceV1::InvalidCertifiedBody
+replay-authority-023	body_frame_hash: *receipt.frame_hash().as_ref()
+replay-authority-023	LifecycleStageKind::ReportInvalidBody
+replay-authority-023	ReplayPayloadBindingV1::None
+replay-authority-023	project_sealed_invalid_body_report_candidate(
+replay-authority-023	_permit: &SealedInvalidBodyReportProjectionPermit
+replay-authority-023	authority_free_admission_projection(
+replay-authority-023	self.authority.clone()
+replay-authority-024	validation_origin: BodyPipelineReplaySourceV1
+replay-authority-024	self.validation_origin.project(
+replay-authority-024	LifecycleStageKind::ValidateBody
+replay-authority-024	self.certificate.round != self.certificate.proposal_round
+replay-authority-024	BodyPipelineOriginV1::Proposal(proposal)
+replay-authority-024	certificate == &self.certificate && manifest == &self.outcome.manifest
+replay-authority-024	BodyPipelineOriginV1::LocalBody(_)
+replay-authority-024	origin_shape.key.context() != context.id()
+replay-authority-025	DurableValidateReplayEvidenceV1
+replay-authority-025	InvalidBodyReportReplayEvidenceV1
+replay-authority-026	fn from_parts(
+replay-authority-026	fn into_parts(
+replay-authority-026	fn certificate(
+replay-authority-026	fn manifest(
+replay-authority-026	fn receipt(
+replay-authority-026	fn pending(
+replay-authority-026	fn source(
+replay-authority-026	fn encoded(
+replay-authority-026	fn candidate(
+replay-authority-026	!= [0; 32]
+replay-authority-026	== [0; 32]
+replay-authority-026	is_zero()
+replay-authority-027	struct RegisteredPrepareInvalidBodyReportCapability
+replay-authority-027	report_effect: AdapterEffect
+replay-authority-027	fn registered_prepare_report_capability(
+replay-authority-027	.project_validate_report_invalid_certified_body_with_registered_prepare(
+replay-authority-027	PreparedInvalidBodyReportAdapterReplay
+replay-authority-027	projected.as_ref() == Some(&self.child_pending)
+replay-authority-027	project_invalid_body_report_candidate(
+replay-authority-027	permit: &SealedInvalidBodyReportProjectionPermit
+replay-authority-027	.project_sealed_invalid_body_report_candidate(
+replay-authority-028	derive(Clone
+replay-authority-028	fn into_parts(
+replay-authority-028	fn certificate(
+replay-authority-028	fn statement(
+replay-authority-028	RegisteredPrepareInvalidBodyReportLinearity
+replay-authority-028	impl Drop for RegisteredPrepareInvalidBodyReportCapability
+replay-authority-029	#[derive(Clone
+replay-authority-029	#[derive(Copy
+replay-authority-029	Decode
+replay-authority-029	pub(super) fn locator(
+replay-authority-029	pub(super) fn action(
+replay-authority-029	pub(super) fn source(
+replay-authority-029	pub(super) fn effect(
+replay-authority-029	pub(super) fn pending(
+replay-authority-029	into_parts
+replay-authority-029	RecoveredWalFrameIdentity
+replay-authority-029	!= [0; 32]
+replay-authority-029	== [0; 32]
+replay-authority-029	is_zero()

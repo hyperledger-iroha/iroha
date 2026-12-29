@@ -1485,23 +1485,17 @@ impl TransactionGossiper {
         true
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn handle_transaction_gossip_owned(
+    fn reject_invalid_incoming_batch_shape(
         &self,
-        TransactionGossip {
-            txs,
-            routes,
-            plans,
-            plane,
-        }: TransactionGossip,
-    ) {
-        iroha_logger::debug!(size = txs.len(), "received transaction gossip batch");
-        let batch_txs = txs.len();
-        if self.reject_oversized_incoming_batch(plane, batch_txs) {
-            return;
+        plane: GossipPlane,
+        transaction_count: usize,
+        route_count: usize,
+        plan_count: usize,
+    ) -> bool {
+        if self.reject_oversized_incoming_batch(plane, transaction_count) {
+            return true;
         }
-
-        if routes.is_empty() {
+        if route_count == 0 {
             iroha_logger::warn!("dropping transaction gossip without routing metadata");
             self.record_drop_metric(
                 plane,
@@ -1512,14 +1506,16 @@ impl TransactionGossiper {
                 None,
                 &[],
                 self.target_cap_for_plane(plane),
-                batch_txs,
+                transaction_count,
                 0,
             );
-            return;
+            return true;
         }
-
-        if routes.len() > txs.len() || plans.len() > txs.len() {
-            let reason = match (routes.len() > txs.len(), plans.len() > txs.len()) {
+        if route_count > transaction_count || plan_count > transaction_count {
+            let reason = match (
+                route_count > transaction_count,
+                plan_count > transaction_count,
+            ) {
                 (true, true) => "extra_route_and_plan_metadata",
                 (true, false) => "extra_route_metadata",
                 (false, true) => "extra_plan_metadata",
@@ -1528,9 +1524,9 @@ impl TransactionGossiper {
                 }
             };
             iroha_logger::warn!(
-                routes = routes.len(),
-                plans = plans.len(),
-                txs = txs.len(),
+                routes = route_count,
+                plans = plan_count,
+                txs = transaction_count,
                 reason,
                 "dropping transaction gossip with unpaired routing metadata"
             );
@@ -1543,25 +1539,387 @@ impl TransactionGossiper {
                 None,
                 &[],
                 self.target_cap_for_plane(plane),
-                batch_txs,
+                transaction_count,
+                0,
+            );
+            return true;
+        }
+        if route_count != transaction_count {
+            iroha_logger::warn!(
+                routes = route_count,
+                txs = transaction_count,
+                "transaction gossip route/tx length mismatch; dropping entries with missing metadata"
+            );
+        }
+        if plan_count != transaction_count {
+            iroha_logger::warn!(
+                plans = plan_count,
+                txs = transaction_count,
+                "transaction gossip plan/tx length mismatch; dropping entries with missing metadata"
+            );
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validated_incoming_route_plan(
+        &self,
+        plane: GossipPlane,
+        index: usize,
+        routes: &[GossipRoute],
+        plans: &[RoutingPlan],
+        lane_catalog: &LaneCatalog,
+        dataspace_catalog: &DataSpaceCatalog,
+        active_lane_ids: Option<&BTreeSet<LaneId>>,
+        lane_config: &LaneGeometry,
+    ) -> Option<(GossipRoute, RoutingPlan)> {
+        let Some(route) = routes.get(index).copied() else {
+            iroha_logger::warn!("route metadata missing for transaction gossip entry");
+            self.record_drop_metric(
+                plane,
+                DataSpaceId::UNIVERSAL,
+                &[],
+                "missing_route_entry",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        };
+        let Some(plan) = plans.get(index).cloned() else {
+            iroha_logger::warn!("routing plan metadata missing for transaction gossip entry");
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                "missing_plan_entry",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        };
+        if plan.coordinator_route() != RoutingDecision::new(route.lane_id, route.dataspace_id) {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                dataspace_id = %route.dataspace_id,
+                "dropping transaction gossip entry due to route/plan coordinator mismatch"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                "route_plan_mismatch",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        }
+        if let Err(reason) = validate_route(lane_catalog, dataspace_catalog, active_lane_ids, route)
+        {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                dataspace_id = %route.dataspace_id,
+                reason,
+                "dropping transaction gossip entry due to invalid route"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                reason,
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        }
+        if let Err(reason) = validate_advertised_routing_plan(
+            lane_catalog,
+            dataspace_catalog,
+            active_lane_ids,
+            &plan,
+        ) {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                dataspace_id = %route.dataspace_id,
+                reason,
+                "dropping transaction gossip entry due to invalid routing plan"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                reason,
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        }
+        let expected_plane = dataspace_plane(lane_config, route.dataspace_id).or_else(|| {
+            (!self.dataspace_cfg.drop_unknown_dataspace).then_some(GossipPlane::Restricted)
+        });
+        let Some(expected_plane) = expected_plane else {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                dataspace_id = %route.dataspace_id,
+                "dropping transaction gossip entry due to unknown dataspace"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                "unknown_dataspace",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        };
+        if plane == GossipPlane::Restricted && route.dataspace_id == DataSpaceId::UNIVERSAL {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                "restricted plane reported universal dataspace; dropping entry"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                "restricted_universal_dataspace",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        }
+        if expected_plane != plane {
+            iroha_logger::warn!(
+                lane_id = %route.lane_id,
+                dataspace_id = %route.dataspace_id,
+                plane = ?plane,
+                expected_plane = ?expected_plane,
+                "dropping transaction gossip entry due to plane mismatch"
+            );
+            self.record_drop_metric(
+                plane,
+                route.dataspace_id,
+                &[route.lane_id],
+                "plane_mismatch",
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return None;
+        }
+        Some((route, plan))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn enqueue_gossip_acceptance(
+        &self,
+        accepted: Result<AcceptedTransaction<'static>, AcceptTransactionFail>,
+        state: &State,
+        route: GossipRoute,
+        advertised_plan: RoutingPlan,
+        tx_hash: HashOf<SignedTransaction>,
+        plane: GossipPlane,
+        payload: Option<Arc<Vec<u8>>>,
+    ) {
+        let tx = match accepted {
+            Ok(tx) => tx,
+            Err(err) => {
+                iroha_logger::error!(%err, "Transaction rejected");
+                return;
+            }
+        };
+        let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
+        let local_plan = match self.queue.route_plan_for_gossip_with_state(&tx, state) {
+            Ok(plan) => plan,
+            Err(err) => {
+                iroha_logger::warn!(
+                    %tx_hash,
+                    reason = %err,
+                    reason_label = err.as_label(),
+                    "dropping transaction gossip entry due to unresolved local route"
+                );
+                self.record_drop_metric(
+                    plane,
+                    route.dataspace_id,
+                    &[route.lane_id],
+                    "route_unresolved",
+                    false,
+                    None,
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+                return;
+            }
+        };
+        let local_route = local_plan.coordinator_route();
+        if local_route != advertised_route {
+            iroha_logger::warn!(
+                %tx_hash,
+                advertised_lane_id = %route.lane_id,
+                advertised_dataspace_id = %route.dataspace_id,
+                expected_lane_id = %local_route.lane_id,
+                expected_dataspace_id = %local_route.dataspace_id,
+                "dropping transaction gossip entry due to routing mismatch"
+            );
+            self.record_drop_metric(
+                plane,
+                local_route.dataspace_id,
+                &[local_route.lane_id],
+                DROP_REASON_ROUTE_MISMATCH,
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
                 0,
             );
             return;
         }
-
-        if routes.len() != txs.len() {
+        if local_plan != advertised_plan {
             iroha_logger::warn!(
-                routes = routes.len(),
-                txs = txs.len(),
-                "transaction gossip route/tx length mismatch; dropping entries with missing metadata"
+                %tx_hash,
+                advertised_digest = %advertised_plan.digest(),
+                expected_digest = %local_plan.digest(),
+                "dropping transaction gossip entry due to routing plan mismatch"
             );
+            self.record_drop_metric(
+                plane,
+                local_route.dataspace_id,
+                &[local_route.lane_id],
+                DROP_REASON_ROUTE_MISMATCH,
+                false,
+                None,
+                &[],
+                self.target_cap_for_plane(plane),
+                1,
+                0,
+            );
+            return;
         }
-        if plans.len() != txs.len() {
-            iroha_logger::warn!(
-                plans = plans.len(),
-                txs = txs.len(),
-                "transaction gossip plan/tx length mismatch; dropping entries with missing metadata"
-            );
+        match self
+            .queue
+            .push_with_gossip_payload_with_state_and_routing_plan(tx, state, local_plan, payload)
+        {
+            Ok(()) => iroha_logger::debug!(%tx_hash, "transaction enqueued from gossip"),
+            Err(crate::queue::Failure {
+                tx,
+                err: crate::queue::Error::InBlockchain,
+            }) => iroha_logger::debug!(
+                tx = %tx.hash(),
+                "Transaction already in blockchain, ignoring..."
+            ),
+            Err(crate::queue::Failure {
+                tx,
+                err: crate::queue::Error::IsInQueue,
+            }) => iroha_logger::trace!(
+                tx = %tx.hash(),
+                "Transaction already in the queue, ignoring..."
+            ),
+            Err(crate::queue::Failure {
+                tx,
+                err: crate::queue::Error::NexusFeeAdmissionRejected { code, reason },
+            }) => {
+                iroha_logger::debug!(
+                    tx = %tx.hash(),
+                    code = %code,
+                    reason,
+                    "Dropping gossiped transaction rejected by Nexus fee admission"
+                );
+                self.record_drop_metric(
+                    plane,
+                    local_route.dataspace_id,
+                    &[local_route.lane_id],
+                    "nexus_fee_rejected",
+                    false,
+                    None,
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+            }
+            Err(crate::queue::Failure {
+                tx,
+                err: crate::queue::Error::NexusFeeAdmissionConfigInvalid { code, reason },
+            }) => {
+                iroha_logger::warn!(
+                    tx = %tx.hash(),
+                    code = %code,
+                    reason,
+                    "Dropping gossiped transaction due to invalid Nexus fee configuration"
+                );
+                self.record_drop_metric(
+                    plane,
+                    local_route.dataspace_id,
+                    &[local_route.lane_id],
+                    "nexus_fee_config_invalid",
+                    false,
+                    None,
+                    &[],
+                    self.target_cap_for_plane(plane),
+                    1,
+                    0,
+                );
+            }
+            Err(crate::queue::Failure { tx, err }) => {
+                if matches!(err, crate::queue::Error::Full) {
+                    iroha_logger::debug!(
+                        tx = %tx.hash(),
+                        "queue rejected gossiped transaction due to backpressure"
+                    );
+                } else {
+                    iroha_logger::error!(?err, tx = %tx.hash(), "Failed to enqueue transaction.");
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_transaction_gossip_owned(
+        &self,
+        TransactionGossip {
+            txs,
+            routes,
+            plans,
+            plane,
+        }: TransactionGossip,
+    ) {
+        iroha_logger::debug!(size = txs.len(), "received transaction gossip batch");
+        let batch_txs = txs.len();
+        if self.reject_invalid_incoming_batch_shape(plane, batch_txs, routes.len(), plans.len()) {
+            return;
         }
 
         let nexus = self.state.nexus_snapshot();
@@ -1595,178 +1953,18 @@ impl TransactionGossiper {
 
         let mut materialized = Vec::with_capacity(batch_txs);
         for (idx, tx) in txs.into_iter().enumerate() {
-            let Some(route) = routes.get(idx).copied() else {
-                iroha_logger::warn!("route metadata missing for transaction gossip entry");
-                self.record_drop_metric(
-                    plane,
-                    DataSpaceId::UNIVERSAL,
-                    &[],
-                    "missing_route_entry",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            let Some(plan) = plans.get(idx).cloned() else {
-                iroha_logger::warn!("routing plan metadata missing for transaction gossip entry");
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "missing_plan_entry",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            if plan.coordinator_route() != RoutingDecision::new(route.lane_id, route.dataspace_id) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    "dropping transaction gossip entry due to route/plan coordinator mismatch"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "route_plan_mismatch",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if let Err(reason) = validate_route(
+            let Some((route, plan)) = self.validated_incoming_route_plan(
+                plane,
+                idx,
+                &routes,
+                &plans,
                 &lane_catalog,
                 &dataspace_catalog,
                 active_lane_ids.as_ref(),
-                route,
-            ) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    reason,
-                    "dropping transaction gossip entry due to invalid route"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    reason,
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if let Err(reason) = validate_advertised_routing_plan(
-                &lane_catalog,
-                &dataspace_catalog,
-                active_lane_ids.as_ref(),
-                &plan,
-            ) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    reason,
-                    "dropping transaction gossip entry due to invalid routing plan"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    reason,
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            let expected_plane = dataspace_plane(&lane_config, route.dataspace_id).or({
-                if self.dataspace_cfg.drop_unknown_dataspace {
-                    None
-                } else {
-                    Some(GossipPlane::Restricted)
-                }
-            });
-            let Some(expected_plane) = expected_plane else {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    "dropping transaction gossip entry due to unknown dataspace"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "unknown_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
+                &lane_config,
+            ) else {
                 continue;
             };
-            if plane == GossipPlane::Restricted && route.dataspace_id == DataSpaceId::UNIVERSAL {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    "restricted plane reported universal dataspace; dropping entry"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "restricted_universal_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if expected_plane != plane {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    plane = ?plane,
-                    expected_plane = ?expected_plane,
-                    "dropping transaction gossip entry due to plane mismatch"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "plane_mismatch",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
 
             let tx_hash = tx.hash();
             if !batch_seen_hashes.insert(tx_hash.clone()) {
@@ -1975,169 +2173,15 @@ impl TransactionGossiper {
                     candidate.ed25519_prechecked,
                 )
             };
-            match accepted {
-                Ok(tx) => {
-                    let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
-                    let local_plan = match self.queue.route_plan_for_gossip_with_state(&tx, state) {
-                        Ok(plan) => plan,
-                        Err(err) => {
-                            iroha_logger::warn!(
-                                %tx_hash,
-                                reason = %err,
-                                reason_label = err.as_label(),
-                                "dropping transaction gossip entry due to unresolved local route"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                route.dataspace_id,
-                                &[route.lane_id],
-                                "route_unresolved",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                            continue;
-                        }
-                    };
-                    let local_route = local_plan.coordinator_route();
-                    if local_route != advertised_route {
-                        iroha_logger::warn!(
-                                %tx_hash,
-                                advertised_lane_id = %route.lane_id,
-                                advertised_dataspace_id = %route.dataspace_id,
-                            expected_lane_id = %local_route.lane_id,
-                            expected_dataspace_id = %local_route.dataspace_id,
-                            "dropping transaction gossip entry due to routing mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    if local_plan != advertised_plan {
-                        iroha_logger::warn!(
-                            %tx_hash,
-                            advertised_digest = %advertised_plan.digest(),
-                            expected_digest = %local_plan.digest(),
-                            "dropping transaction gossip entry due to routing plan mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    match self
-                        .queue
-                        .push_with_gossip_payload_with_state_and_routing_plan(
-                            tx, state, local_plan, payload,
-                        ) {
-                        Ok(()) => {
-                            iroha_logger::debug!(%tx_hash, "transaction enqueued from gossip");
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::InBlockchain,
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.hash(),
-                                "Transaction already in blockchain, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::IsInQueue,
-                        }) => {
-                            iroha_logger::trace!(
-                                tx = %tx.hash(),
-                                "Transaction already in the queue, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::NexusFeeAdmissionRejected { code, reason },
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.hash(),
-                                code = %code,
-                                reason,
-                                "Dropping gossiped transaction rejected by Nexus fee admission"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_rejected",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err:
-                                crate::queue::Error::NexusFeeAdmissionConfigInvalid { code, reason },
-                        }) => {
-                            iroha_logger::warn!(
-                                tx = %tx.hash(),
-                                code = %code,
-                                reason,
-                                "Dropping gossiped transaction due to invalid Nexus fee configuration"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_config_invalid",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure { tx, err }) => {
-                            if matches!(err, crate::queue::Error::Full) {
-                                iroha_logger::debug!(
-                                    tx = %tx.hash(),
-                                    "queue rejected gossiped transaction due to backpressure"
-                                );
-                            } else {
-                                iroha_logger::error!(
-                                    ?err,
-                                    tx = %tx.hash(),
-                                    "Failed to enqueue transaction."
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(err) => iroha_logger::error!(%err, "Transaction rejected"),
-            }
+            self.enqueue_gossip_acceptance(
+                accepted,
+                state,
+                route,
+                advertised_plan,
+                tx_hash,
+                plane,
+                payload,
+            );
         }
     }
 
@@ -2150,71 +2194,8 @@ impl TransactionGossiper {
 
         iroha_logger::debug!(size = txs.len(), "received transaction gossip batch");
         let batch_txs = txs.len();
-        if self.reject_oversized_incoming_batch(plane, batch_txs) {
+        if self.reject_invalid_incoming_batch_shape(plane, batch_txs, routes.len(), plans.len()) {
             return;
-        }
-
-        if routes.is_empty() {
-            iroha_logger::warn!("dropping transaction gossip without routing metadata");
-            self.record_drop_metric(
-                plane,
-                DataSpaceId::UNIVERSAL,
-                &[],
-                "missing_routes",
-                false,
-                None,
-                &[],
-                self.target_cap_for_plane(plane),
-                batch_txs,
-                0,
-            );
-            return;
-        }
-
-        if routes.len() > txs.len() || plans.len() > txs.len() {
-            let reason = match (routes.len() > txs.len(), plans.len() > txs.len()) {
-                (true, true) => "extra_route_and_plan_metadata",
-                (true, false) => "extra_route_metadata",
-                (false, true) => "extra_plan_metadata",
-                (false, false) => {
-                    unreachable!("extra metadata guard only runs on overlong vectors")
-                }
-            };
-            iroha_logger::warn!(
-                routes = routes.len(),
-                plans = plans.len(),
-                txs = txs.len(),
-                reason,
-                "dropping transaction gossip with unpaired routing metadata"
-            );
-            self.record_drop_metric(
-                plane,
-                DataSpaceId::UNIVERSAL,
-                &[],
-                reason,
-                false,
-                None,
-                &[],
-                self.target_cap_for_plane(plane),
-                batch_txs,
-                0,
-            );
-            return;
-        }
-
-        if routes.len() != txs.len() {
-            iroha_logger::warn!(
-                routes = routes.len(),
-                txs = txs.len(),
-                "transaction gossip route/tx length mismatch; dropping entries with missing metadata"
-            );
-        }
-        if plans.len() != txs.len() {
-            iroha_logger::warn!(
-                plans = plans.len(),
-                txs = txs.len(),
-                "transaction gossip plan/tx length mismatch; dropping entries with missing metadata"
-            );
         }
 
         let nexus = self.state.nexus_snapshot();
@@ -2233,180 +2214,18 @@ impl TransactionGossiper {
         let active_lane_ids = active_gossip_lane_ids(state, &nexus);
 
         for (idx, tx) in txs.iter().enumerate() {
-            let Some(route) = routes.get(idx).copied() else {
-                iroha_logger::warn!("route metadata missing for transaction gossip entry");
-                self.record_drop_metric(
-                    plane,
-                    DataSpaceId::UNIVERSAL,
-                    &[],
-                    "missing_route_entry",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            let Some(advertised_plan) = plans.get(idx).cloned() else {
-                iroha_logger::warn!("routing plan metadata missing for transaction gossip entry");
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "missing_plan_entry",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            };
-            if advertised_plan.coordinator_route()
-                != RoutingDecision::new(route.lane_id, route.dataspace_id)
-            {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    "dropping transaction gossip entry due to route/plan coordinator mismatch"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "route_plan_mismatch",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if let Err(reason) = validate_route(
+            let Some((route, advertised_plan)) = self.validated_incoming_route_plan(
+                plane,
+                idx,
+                routes,
+                plans,
                 &lane_catalog,
                 &dataspace_catalog,
                 active_lane_ids.as_ref(),
-                route,
-            ) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    reason,
-                    "dropping transaction gossip entry due to invalid route"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    reason,
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if let Err(reason) = validate_advertised_routing_plan(
-                &lane_catalog,
-                &dataspace_catalog,
-                active_lane_ids.as_ref(),
-                &advertised_plan,
-            ) {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    reason,
-                    "dropping transaction gossip entry due to invalid routing plan"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    reason,
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            let expected_plane = dataspace_plane(&lane_config, route.dataspace_id).or({
-                if self.dataspace_cfg.drop_unknown_dataspace {
-                    None
-                } else {
-                    Some(GossipPlane::Restricted)
-                }
-            });
-            let Some(expected_plane) = expected_plane else {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    "dropping transaction gossip entry due to unknown dataspace"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "unknown_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
+                &lane_config,
+            ) else {
                 continue;
             };
-            if plane == GossipPlane::Restricted && route.dataspace_id == DataSpaceId::UNIVERSAL {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    "restricted plane reported universal dataspace; dropping entry"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "restricted_universal_dataspace",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
-            if expected_plane != plane {
-                iroha_logger::warn!(
-                    lane_id = %route.lane_id,
-                    dataspace_id = %route.dataspace_id,
-                    plane = ?plane,
-                    expected_plane = ?expected_plane,
-                    "dropping transaction gossip entry due to plane mismatch"
-                );
-                self.record_drop_metric(
-                    plane,
-                    route.dataspace_id,
-                    &[route.lane_id],
-                    "plane_mismatch",
-                    false,
-                    None,
-                    &[],
-                    self.target_cap_for_plane(plane),
-                    1,
-                    0,
-                );
-                continue;
-            }
 
             let tx_hash = tx.hash();
             if !batch_seen_hashes.insert(tx_hash.clone()) {
@@ -2451,172 +2270,15 @@ impl TransactionGossiper {
                 tx_limits,
                 crypto_cfg.as_ref(),
             );
-            match accepted {
-                Ok(tx) => {
-                    let advertised_route = RoutingDecision::new(route.lane_id, route.dataspace_id);
-                    let local_plan = match self.queue.route_plan_for_gossip_with_state(&tx, state) {
-                        Ok(plan) => plan,
-                        Err(err) => {
-                            iroha_logger::warn!(
-                                %tx_hash,
-                                reason = %err,
-                                reason_label = err.as_label(),
-                                "dropping transaction gossip entry due to unresolved local route"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                route.dataspace_id,
-                                &[route.lane_id],
-                                "route_unresolved",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                            continue;
-                        }
-                    };
-                    let local_route = local_plan.coordinator_route();
-                    if local_route != advertised_route {
-                        iroha_logger::warn!(
-                                %tx_hash,
-                                advertised_lane_id = %route.lane_id,
-                                advertised_dataspace_id = %route.dataspace_id,
-                            expected_lane_id = %local_route.lane_id,
-                            expected_dataspace_id = %local_route.dataspace_id,
-                            "dropping transaction gossip entry due to routing mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    if local_plan != advertised_plan {
-                        iroha_logger::warn!(
-                            %tx_hash,
-                            advertised_digest = %advertised_plan.digest(),
-                            expected_digest = %local_plan.digest(),
-                            "dropping transaction gossip entry due to routing plan mismatch"
-                        );
-                        self.record_drop_metric(
-                            plane,
-                            local_route.dataspace_id,
-                            &[local_route.lane_id],
-                            DROP_REASON_ROUTE_MISMATCH,
-                            false,
-                            None,
-                            &[],
-                            self.target_cap_for_plane(plane),
-                            1,
-                            0,
-                        );
-                        continue;
-                    }
-                    match self
-                        .queue
-                        .push_with_gossip_payload_with_state_and_routing_plan(
-                            tx,
-                            state,
-                            local_plan,
-                            Some(payload),
-                        ) {
-                        Ok(()) => {
-                            iroha_logger::debug!(%tx_hash, "transaction enqueued from gossip");
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::InBlockchain,
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.hash(),
-                                "Transaction already in blockchain, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::IsInQueue,
-                        }) => {
-                            iroha_logger::trace!(
-                                tx = %tx.hash(),
-                                "Transaction already in the queue, ignoring..."
-                            )
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err: crate::queue::Error::NexusFeeAdmissionRejected { code, reason },
-                        }) => {
-                            iroha_logger::debug!(
-                                tx = %tx.hash(),
-                                code = %code,
-                                reason,
-                                "Dropping gossiped transaction rejected by Nexus fee admission"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_rejected",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure {
-                            tx,
-                            err:
-                                crate::queue::Error::NexusFeeAdmissionConfigInvalid { code, reason },
-                        }) => {
-                            iroha_logger::warn!(
-                                tx = %tx.hash(),
-                                code = %code,
-                                reason,
-                                "Dropping gossiped transaction due to invalid Nexus fee configuration"
-                            );
-                            self.record_drop_metric(
-                                plane,
-                                local_route.dataspace_id,
-                                &[local_route.lane_id],
-                                "nexus_fee_config_invalid",
-                                false,
-                                None,
-                                &[],
-                                self.target_cap_for_plane(plane),
-                                1,
-                                0,
-                            );
-                        }
-                        Err(crate::queue::Failure { tx, err }) => {
-                            if matches!(err, crate::queue::Error::Full) {
-                                iroha_logger::debug!(
-                                    tx = %tx.hash(),
-                                    "queue rejected gossiped transaction due to backpressure"
-                                );
-                            } else {
-                                iroha_logger::error!(
-                                    ?err,
-                                    tx = %tx.hash(),
-                                    "Failed to enqueue transaction."
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(err) => iroha_logger::error!(%err, "Transaction rejected"),
-            }
+            self.enqueue_gossip_acceptance(
+                accepted,
+                state,
+                route,
+                advertised_plan,
+                tx_hash,
+                plane,
+                Some(payload),
+            );
         }
     }
 }

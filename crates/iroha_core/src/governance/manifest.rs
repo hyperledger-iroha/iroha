@@ -3,15 +3,6 @@
 //! These helpers validate that lanes which advertise a governance module in the
 //! Nexus catalog have a manifest available on disk and threads the parsed rules
 //! into runtime enforcement (queue admission, governance telemetry, etc.).
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt, fs,
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
-};
-
 use hex::decode;
 use iroha_config::parameters::actual::{
     GovernanceCatalog, GovernanceModule as ConfigGovernanceModule, LaneRegistry,
@@ -24,7 +15,11 @@ use iroha_crypto::{
 };
 use iroha_data_model::{
     account::AccountId,
-    nexus::{DataSpaceId, LaneCatalog, LaneId, LaneStorageProfile, LaneVisibility},
+    nexus::{
+        AUTOSCALE_META_COMMITTEE, AUTOSCALE_META_CREATED_HEIGHT, AUTOSCALE_META_DRAIN_STATE,
+        AUTOSCALE_META_MANAGED, DataSpaceId, LaneCatalog, LaneConfig, LaneId, LaneStorageProfile,
+        LaneVisibility,
+    },
     peer::PeerId,
     prelude::Name,
 };
@@ -33,7 +28,140 @@ use norito::{
     codec::Encode,
     json::{self, JsonDeserialize, JsonSerialize, Value as JsonValue},
 };
-
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fmt, fs,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+    str::{self, FromStr},
+    sync::Arc,
+};
+/// First-release byte ceiling for one active lane manifest source.
+const LANE_MANIFEST_MAX_BYTES_V1: usize = 256 * 1024;
+/// First-release byte ceiling for the optional governance catalog overlay.
+const GOVERNANCE_OVERLAY_MAX_BYTES_V1: usize = 512 * 1024;
+/// First-release byte ceiling across all accepted active manifests and the overlay.
+const MANIFEST_SOURCE_AGGREGATE_MAX_BYTES_V1: usize = 16 * 1024 * 1024;
+/// Maximum raw bytes inside one JSON string literal before typed allocation.
+const MANIFEST_SOURCE_MAX_STRING_BYTES_V1: usize = 4 * 1024;
+/// Maximum string literals accepted in one source before typed allocation.
+const MANIFEST_SOURCE_MAX_STRINGS_V1: usize = 4 * 1024;
+/// Maximum cumulative raw string bytes accepted in one source.
+const MANIFEST_SOURCE_MAX_STRING_BYTES_TOTAL_V1: usize = 192 * 1024;
+/// Maximum structural rule/value units accepted in one source.
+const MANIFEST_SOURCE_MAX_RULE_UNITS_V1: usize = 8 * 1024;
+/// Maximum JSON container depth accepted by lane-manifest sources.
+const MANIFEST_SOURCE_MAX_JSON_DEPTH_V1: usize = 32;
+/// Aggregate first-release ceiling for retained source string literals.
+const MANIFEST_SOURCE_AGGREGATE_MAX_STRINGS_V1: usize = 128 * 1024;
+/// Aggregate first-release ceiling for retained source string bytes.
+const MANIFEST_SOURCE_AGGREGATE_MAX_STRING_BYTES_V1: usize = 8 * 1024 * 1024;
+/// Aggregate first-release ceiling for retained structural rule/value units.
+const MANIFEST_SOURCE_AGGREGATE_MAX_RULE_UNITS_V1: usize = 128 * 1024;
+/// Maximum canonical JSON size admitted after bounded typed parsing.
+const LANE_MANIFEST_MAX_CANONICAL_BYTES_V1: usize = 512 * 1024;
+/// Maximum canonical overlay size admitted after bounded typed parsing.
+const GOVERNANCE_OVERLAY_MAX_CANONICAL_BYTES_V1: usize = 1024 * 1024;
+/// Maximum active lane alias/module/key identifier width.
+const MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1: usize = 128;
+/// Maximum account or peer identity literal width.
+const MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1: usize = 512;
+/// Maximum Torii URL, module parameter, or hook string width.
+pub const MANIFEST_SOURCE_MAX_VALUE_BYTES_V1: usize = 4 * 1024;
+/// Maximum validator bindings in one lane manifest.
+pub const LANE_MANIFEST_MAX_VALIDATORS_V1: usize = 256;
+/// Maximum protected namespaces in one lane manifest.
+const LANE_MANIFEST_MAX_PROTECTED_NAMESPACES_V1: usize = 512;
+/// Maximum top-level hook declarations in one lane manifest.
+const LANE_MANIFEST_MAX_HOOKS_V1: usize = 128;
+/// Maximum privacy commitments in one lane manifest.
+const LANE_MANIFEST_MAX_PRIVACY_COMMITMENTS_V1: usize = 256;
+/// Maximum modules declared by the governance overlay.
+const GOVERNANCE_OVERLAY_MAX_MODULES_V1: usize = 256;
+/// Maximum parameters declared by one governance module.
+const GOVERNANCE_OVERLAY_MAX_PARAMS_PER_MODULE_V1: usize = 128;
+/// Maximum parameters across the complete governance overlay.
+const GOVERNANCE_OVERLAY_MAX_PARAMS_V1: usize = 4 * 1024;
+const MANIFEST_JSON_LIMITS_V1: ManifestJsonLimits = ManifestJsonLimits {
+    max_string_bytes: MANIFEST_SOURCE_MAX_STRING_BYTES_V1,
+    max_strings: MANIFEST_SOURCE_MAX_STRINGS_V1,
+    max_total_string_bytes: MANIFEST_SOURCE_MAX_STRING_BYTES_TOTAL_V1,
+    max_rule_units: MANIFEST_SOURCE_MAX_RULE_UNITS_V1,
+    max_depth: MANIFEST_SOURCE_MAX_JSON_DEPTH_V1,
+};
+#[derive(Clone, Copy, Debug)]
+struct ManifestJsonLimits {
+    max_string_bytes: usize,
+    max_strings: usize,
+    max_total_string_bytes: usize,
+    max_rule_units: usize,
+    max_depth: usize,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ManifestJsonFootprint {
+    strings: usize,
+    string_bytes: usize,
+    rule_units: usize,
+}
+#[derive(Debug, Default)]
+struct ManifestSourceLoadBudget {
+    bytes: usize,
+    strings: usize,
+    string_bytes: usize,
+    rule_units: usize,
+}
+impl ManifestSourceLoadBudget {
+    fn remaining_bytes(&self) -> usize {
+        MANIFEST_SOURCE_AGGREGATE_MAX_BYTES_V1.saturating_sub(self.bytes)
+    }
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        let attempted = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| "lane-manifest aggregate source-byte counter overflowed".to_owned())?;
+        if attempted > MANIFEST_SOURCE_AGGREGATE_MAX_BYTES_V1 {
+            return Err(format!(
+                "lane-manifest aggregate source bytes {attempted} exceed first-release limit {MANIFEST_SOURCE_AGGREGATE_MAX_BYTES_V1}"
+            ));
+        }
+        self.bytes = attempted;
+        Ok(())
+    }
+    fn charge_json(&mut self, footprint: ManifestJsonFootprint) -> Result<(), String> {
+        let strings = self
+            .strings
+            .checked_add(footprint.strings)
+            .ok_or_else(|| "lane-manifest aggregate string counter overflowed".to_owned())?;
+        if strings > MANIFEST_SOURCE_AGGREGATE_MAX_STRINGS_V1 {
+            return Err(format!(
+                "lane-manifest aggregate string count {strings} exceeds first-release limit {MANIFEST_SOURCE_AGGREGATE_MAX_STRINGS_V1}"
+            ));
+        }
+        let string_bytes = self
+            .string_bytes
+            .checked_add(footprint.string_bytes)
+            .ok_or_else(|| "lane-manifest aggregate string-byte counter overflowed".to_owned())?;
+        if string_bytes > MANIFEST_SOURCE_AGGREGATE_MAX_STRING_BYTES_V1 {
+            return Err(format!(
+                "lane-manifest aggregate string bytes {string_bytes} exceed first-release limit {MANIFEST_SOURCE_AGGREGATE_MAX_STRING_BYTES_V1}"
+            ));
+        }
+        let rule_units = self
+            .rule_units
+            .checked_add(footprint.rule_units)
+            .ok_or_else(|| "lane-manifest aggregate rule counter overflowed".to_owned())?;
+        if rule_units > MANIFEST_SOURCE_AGGREGATE_MAX_RULE_UNITS_V1 {
+            return Err(format!(
+                "lane-manifest aggregate rule units {rule_units} exceed first-release limit {MANIFEST_SOURCE_AGGREGATE_MAX_RULE_UNITS_V1}"
+            ));
+        }
+        self.strings = strings;
+        self.string_bytes = string_bytes;
+        self.rule_units = rule_units;
+        Ok(())
+    }
+}
 /// Minimal manifest descriptor parsed from disk.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 struct ManifestFile {
@@ -58,7 +186,6 @@ struct ManifestFile {
     #[norito(default)]
     pub privacy_commitments: Option<Vec<ManifestPrivacyCommitment>>,
 }
-
 /// Manifest-level validator binding descriptor.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 struct ManifestValidatorBindingFile {
@@ -70,7 +197,6 @@ struct ManifestValidatorBindingFile {
     #[norito(default)]
     pub torii_url: Option<String>,
 }
-
 /// Manifest-level privacy commitment descriptor.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 #[norito(deny_unknown_fields)]
@@ -83,7 +209,6 @@ struct ManifestPrivacyCommitment {
     #[norito(default)]
     pub merkle: Option<ManifestMerkleCommitment>,
 }
-
 /// Merkle commitment parameters advertised in manifests.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 #[norito(deny_unknown_fields)]
@@ -93,7 +218,6 @@ struct ManifestMerkleCommitment {
     /// Maximum allowed audit-path depth.
     pub max_depth: Option<u8>,
 }
-
 /// Governance catalog overlay loaded from distribution cache.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 struct GovernanceCatalogFile {
@@ -103,7 +227,6 @@ struct GovernanceCatalogFile {
     #[norito(default)]
     pub modules: BTreeMap<String, GovernanceModuleFile>,
 }
-
 /// Governance module descriptor loaded from distribution cache.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, Default)]
 struct GovernanceModuleFile {
@@ -113,7 +236,6 @@ struct GovernanceModuleFile {
     #[norito(default)]
     pub params: BTreeMap<String, String>,
 }
-
 impl From<GovernanceModuleFile> for ConfigGovernanceModule {
     fn from(value: GovernanceModuleFile) -> Self {
         Self {
@@ -122,7 +244,6 @@ impl From<GovernanceModuleFile> for ConfigGovernanceModule {
         }
     }
 }
-
 /// Status of a lane manifest after loading from disk.
 #[derive(Debug, Clone)]
 pub struct LaneManifestStatus {
@@ -145,7 +266,6 @@ pub struct LaneManifestStatus {
     /// Lane privacy commitments derived from the manifest.
     pub privacy_commitments: Vec<LanePrivacyCommitment>,
 }
-
 impl LaneManifestStatus {
     fn missing(
         lane: LaneId,
@@ -167,7 +287,6 @@ impl LaneManifestStatus {
             privacy_commitments: Vec::new(),
         }
     }
-
     fn builder(
         lane: LaneId,
         alias: String,
@@ -177,20 +296,17 @@ impl LaneManifestStatus {
     ) -> LaneManifestStatusBuilder {
         LaneManifestStatusBuilder::new(lane, alias, dataspace, visibility, storage)
     }
-
     /// Retrieve parsed governance rules if available.
     #[must_use]
     pub fn rules(&self) -> Option<&GovernanceRules> {
         self.governance_rules.as_ref()
     }
-
     /// Privacy commitments advertised by the lane manifest.
     #[must_use]
     pub fn privacy_commitments(&self) -> &[LanePrivacyCommitment] {
         &self.privacy_commitments
     }
 }
-
 #[derive(Debug)]
 struct LaneManifestStatusBuilder {
     lane: LaneId,
@@ -203,7 +319,6 @@ struct LaneManifestStatusBuilder {
     governance_rules: Option<GovernanceRules>,
     privacy_commitments: Vec<LanePrivacyCommitment>,
 }
-
 impl LaneManifestStatusBuilder {
     fn new(
         lane: LaneId,
@@ -224,27 +339,22 @@ impl LaneManifestStatusBuilder {
             privacy_commitments: Vec::new(),
         }
     }
-
     fn governance(mut self, governance: Option<String>) -> Self {
         self.governance = governance;
         self
     }
-
     fn manifest_path(mut self, path: PathBuf) -> Self {
         self.manifest_path = Some(path);
         self
     }
-
     fn governance_rules(mut self, rules: GovernanceRules) -> Self {
         self.governance_rules = Some(rules);
         self
     }
-
     fn privacy_commitments(mut self, commitments: Vec<LanePrivacyCommitment>) -> Self {
         self.privacy_commitments = commitments;
         self
     }
-
     fn build_ready(self) -> Result<LaneManifestStatus, LaneManifestBuilderError> {
         let Some(path) = self.manifest_path else {
             return Err(LaneManifestBuilderError::MissingManifestPath);
@@ -252,7 +362,6 @@ impl LaneManifestStatusBuilder {
         let Some(rules) = self.governance_rules else {
             return Err(LaneManifestBuilderError::MissingGovernanceRules);
         };
-
         Ok(LaneManifestStatus {
             lane: self.lane,
             alias: self.alias,
@@ -266,13 +375,11 @@ impl LaneManifestStatusBuilder {
         })
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaneManifestBuilderError {
     MissingManifestPath,
     MissingGovernanceRules,
 }
-
 impl fmt::Display for LaneManifestBuilderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -281,9 +388,7 @@ impl fmt::Display for LaneManifestBuilderError {
         }
     }
 }
-
 impl std::error::Error for LaneManifestBuilderError {}
-
 /// Governance rule set derived from a manifest file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GovernanceRules {
@@ -300,7 +405,35 @@ pub struct GovernanceRules {
     /// Typed governance hooks with optional raw values for unknown entries.
     pub hooks: GovernanceHooks,
 }
+#[derive(Debug, PartialEq, Eq)]
+struct DataspaceManifestAuthority {
+    validators: Vec<AccountId>,
+    validator_bindings: Vec<(AccountId, PeerId)>,
+    quorum: Option<u32>,
+}
 
+impl DataspaceManifestAuthority {
+    fn from_rules(rules: &GovernanceRules) -> Option<Self> {
+        if rules.validators.is_empty() {
+            return None;
+        }
+
+        let mut validators = rules.validators.clone();
+        validators.sort();
+        let mut validator_bindings = rules
+            .validator_bindings
+            .iter()
+            .map(|binding| (binding.validator.clone(), binding.peer_id.clone()))
+            .collect::<Vec<_>>();
+        validator_bindings.sort();
+
+        Some(Self {
+            validators,
+            validator_bindings,
+            quorum: rules.quorum,
+        })
+    }
+}
 /// Explicit validator binding declared in an admin-managed lane manifest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ManifestValidatorBinding {
@@ -311,14 +444,12 @@ pub struct ManifestValidatorBinding {
     /// Optional Torii base URL used when authoritative routing must bridge over HTTP.
     pub torii_url: Option<String>,
 }
-
 /// Artifacts derived from a manifest file.
 #[derive(Debug, Clone)]
 struct ManifestArtifacts {
     rules: GovernanceRules,
     privacy_commitments: Vec<LanePrivacyCommitment>,
 }
-
 /// Parsed governance hook policies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GovernanceHooks {
@@ -327,7 +458,6 @@ pub struct GovernanceHooks {
     /// Unrecognised hooks preserved for future modules.
     pub unknown: BTreeMap<String, JsonValue>,
 }
-
 /// Runtime upgrade governance hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeUpgradeHook {
@@ -341,7 +471,6 @@ pub struct RuntimeUpgradeHook {
     /// Optional allowlist of metadata values (`String`).
     pub allowed_ids: Option<BTreeSet<String>>,
 }
-
 impl GovernanceHooks {
     fn from_manifest_hooks(hooks: Option<&BTreeMap<String, JsonValue>>) -> Result<Self, String> {
         let mut parsed = Self::default();
@@ -367,13 +496,11 @@ impl GovernanceHooks {
         Ok(parsed)
     }
 }
-
 impl RuntimeUpgradeHook {
     fn from_json(value: &JsonValue) -> Result<Self, String> {
         let JsonValue::Object(map) = value else {
             return Err("runtime_upgrade hook must be a JSON object".into());
         };
-
         let mut allow = true;
         if let Some(entry) = map.get("allow") {
             match entry {
@@ -381,7 +508,6 @@ impl RuntimeUpgradeHook {
                 _ => return Err("runtime_upgrade.allow must be a boolean".into()),
             }
         }
-
         let mut require_metadata = false;
         if let Some(entry) = map.get("require_metadata") {
             match entry {
@@ -391,7 +517,6 @@ impl RuntimeUpgradeHook {
                 }
             }
         }
-
         let mut metadata_key: Option<Name> = None;
         if let Some(entry) = map.get("metadata_key") {
             match entry {
@@ -407,7 +532,6 @@ impl RuntimeUpgradeHook {
                 _ => return Err("runtime_upgrade.metadata_key must be a string".into()),
             }
         }
-
         let mut allowed_ids: Option<BTreeSet<String>> = None;
         if let Some(entry) = map.get("allowed_ids") {
             match entry {
@@ -444,13 +568,11 @@ impl RuntimeUpgradeHook {
                 _ => return Err("runtime_upgrade.allowed_ids must be an array".into()),
             }
         }
-
         if (require_metadata || allowed_ids.is_some()) && metadata_key.is_none() {
             metadata_key = Some(Name::from_str("gov_upgrade_id").map_err(|err| {
                 format!("failed to derive default runtime_upgrade metadata key: {err}")
             })?);
         }
-
         Ok(Self {
             allow,
             require_metadata,
@@ -459,7 +581,6 @@ impl RuntimeUpgradeHook {
         })
     }
 }
-
 impl GovernanceRules {
     fn from_manifest(alias: &str, manifest: &ManifestFile) -> Result<Self, String> {
         let version = manifest.version.unwrap_or(1);
@@ -468,7 +589,6 @@ impl GovernanceRules {
                 "manifest version {version} is not supported (expected 1)"
             ));
         }
-
         let mut validators = Vec::new();
         let mut validator_bindings = Vec::new();
         if let Some(entries) = manifest.validators.as_ref() {
@@ -491,7 +611,6 @@ impl GovernanceRules {
                         "duplicate validator id `{validator_trimmed}` in lane `{alias}`"
                     ));
                 }
-
                 let peer_raw = entry
                     .peer_id
                     .as_deref()
@@ -507,7 +626,6 @@ impl GovernanceRules {
                         "duplicate validator peer_id `{peer_trimmed}` in lane `{alias}`"
                     ));
                 }
-
                 let torii_url = entry
                     .torii_url
                     .as_deref()
@@ -527,7 +645,6 @@ impl GovernanceRules {
                     }
                     None => None,
                 };
-
                 validators.push(account.clone());
                 validator_bindings.push(ManifestValidatorBinding {
                     validator: account,
@@ -536,7 +653,6 @@ impl GovernanceRules {
                 });
             }
         }
-
         let quorum = manifest.quorum;
         if let Some(q) = quorum {
             if q == 0 {
@@ -553,7 +669,6 @@ impl GovernanceRules {
                 ));
             }
         }
-
         let mut protected_namespaces = BTreeSet::new();
         if let Some(namespaces) = manifest.protected_namespaces.as_ref() {
             for ns in namespaces {
@@ -570,9 +685,7 @@ impl GovernanceRules {
                 }
             }
         }
-
         let hooks = GovernanceHooks::from_manifest_hooks(manifest.hooks.as_ref())?;
-
         Ok(Self {
             version,
             validators,
@@ -583,7 +696,6 @@ impl GovernanceRules {
         })
     }
 }
-
 /// Registry of manifests keyed by lane identifier.
 #[derive(Debug)]
 pub struct LaneManifestRegistry {
@@ -593,13 +705,11 @@ pub struct LaneManifestRegistry {
     /// Test/telemetry registries assembled from statuses do not have a filesystem
     /// source and use their existing alias-bound statuses as templates instead.
     source_snapshot: Option<Arc<LaneManifestSourceSnapshot>>,
-    /// Every manifest alias discovered in the immutable configured source set,
-    /// including aliases for lanes not yet present in the active catalog.
+    /// Every manifest alias accepted for the immutable active-catalog source set.
     manifest_source_aliases: BTreeSet<String>,
-    /// Digest of the effective manifest source set, independent of the active lane catalog.
+    /// Digest of the effective active-catalog manifest source set.
     consensus_policy_digest: [u8; 32],
 }
-
 impl Default for LaneManifestRegistry {
     fn default() -> Self {
         let source_snapshot = Arc::new(LaneManifestSourceSnapshot::empty());
@@ -611,52 +721,48 @@ impl Default for LaneManifestRegistry {
         }
     }
 }
-
-/// Immutable parsed lane-manifest inputs captured by one filesystem scan.
+/// Deferred source locations or immutable parsed inputs from one bounded scan.
 ///
-/// Catalog lifecycle rebinding consumes only this snapshot. It never reopens a
-/// path, so a post-startup file replacement cannot change admission semantics
-/// outside the explicit, digest-checked hot-reload path.
+/// The first bind materializes only active aliases. Catalog lifecycle rebinding
+/// then consumes the materialized snapshot and never reopens a path, so a
+/// post-startup file replacement cannot change admission semantics outside the
+/// explicit, digest-checked hot-reload path.
 #[derive(Debug)]
 pub struct LaneManifestSourceSnapshot {
     manifests_by_alias: BTreeMap<String, FrozenLaneManifestSource>,
     governance_overlay: Option<FrozenGovernanceOverlaySource>,
     consensus_policy_digest: [u8; 32],
+    /// Deferred source configuration, consumed exactly once when the active lane catalog is known.
+    pending_registry: Option<LaneRegistry>,
 }
-
 #[derive(Debug)]
 struct FrozenLaneManifestSource {
     path: PathBuf,
     parsed: Result<ManifestFile, String>,
     content_digest: LaneManifestSourceContentDigestV1,
 }
-
 #[derive(Debug)]
 struct FrozenGovernanceOverlaySource {
     path: PathBuf,
     parsed: Result<GovernanceCatalogFile, String>,
     content_digest: LaneManifestSourceContentDigestV1,
 }
-
 #[derive(Encode)]
 struct LaneManifestSourceSetDigestV1 {
     version: u8,
     manifests: Vec<LaneManifestSourceDigestV1>,
     governance_overlay: Option<LaneManifestSourceContentDigestV1>,
 }
-
 #[derive(Encode)]
 struct LaneManifestSourceDigestV1 {
     alias: String,
     content: LaneManifestSourceContentDigestV1,
 }
-
 #[derive(Debug, Clone, Encode)]
 struct LaneManifestSourceContentDigestV1 {
     valid: bool,
     digest: [u8; 32],
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -664,7 +770,6 @@ struct LaneManifestRegistryDigestV1 {
     version: u8,
     lanes: Vec<LaneManifestStatusDigestV1>,
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -679,7 +784,6 @@ struct LaneManifestStatusDigestV1 {
     rules: Option<GovernanceRulesDigestV1>,
     privacy_commitments: Vec<LanePrivacyCommitmentDigestV1>,
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -691,7 +795,6 @@ struct GovernanceRulesDigestV1 {
     protected_namespaces: Vec<Name>,
     runtime_upgrade: Option<RuntimeUpgradeHookDigestV1>,
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -700,7 +803,6 @@ struct ManifestValidatorBindingDigestV1 {
     peer_id: PeerId,
     torii_url: Option<String>,
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -710,7 +812,6 @@ struct RuntimeUpgradeHookDigestV1 {
     metadata_key: Option<Name>,
     allowed_ids: Option<Vec<String>>,
 }
-
 #[cfg(any(test, feature = "telemetry"))]
 #[derive(Encode)]
 #[cfg(any(test, feature = "telemetry"))]
@@ -721,48 +822,69 @@ enum LanePrivacyCommitmentDigestV1 {
         max_depth: u8,
     },
 }
-
 impl LaneManifestSourceSnapshot {
     fn empty() -> Self {
         let mut snapshot = Self {
             manifests_by_alias: BTreeMap::new(),
             governance_overlay: None,
             consensus_policy_digest: [0; 32],
+            pending_registry: None,
         };
         snapshot.consensus_policy_digest = snapshot.compute_consensus_policy_digest();
         snapshot
     }
-
-    /// Capture and parse the configured manifest source set exactly once.
+    /// Capture the configured source locations for one active-catalog binding.
     ///
-    /// Invalid or unreadable sources remain represented in the snapshot and in
-    /// its digest. Binding an active governed/private lane to such a source
-    /// therefore fails closed instead of falling back to a later filesystem read.
+    /// Filesystem materialization is deferred until [`Self::bind`] supplies the
+    /// active lane aliases. This prevents unknown or future files in a manifest
+    /// directory from consuming startup memory. The materialized snapshot is
+    /// still immutable and never reopens files during catalog rebinding.
     #[must_use]
     pub fn load(registry_cfg: &LaneRegistry) -> Self {
+        let mut snapshot = Self {
+            manifests_by_alias: BTreeMap::new(),
+            governance_overlay: None,
+            consensus_policy_digest: [0; 32],
+            pending_registry: Some(registry_cfg.clone()),
+        };
+        snapshot.consensus_policy_digest = snapshot.compute_consensus_policy_digest();
+        snapshot
+    }
+    fn load_for_catalog(registry_cfg: &LaneRegistry, lane_catalog: &LaneCatalog) -> Self {
+        let active_aliases = lane_catalog
+            .lanes()
+            .iter()
+            .map(|lane| lane.alias.as_str())
+            .collect::<BTreeSet<_>>();
         let manifest_dir = registry_cfg.manifest_directory.as_deref();
         let cache_dir = registry_cfg.cache_directory.as_deref();
-        let manifests_by_alias =
-            LaneManifestRegistry::collect_manifest_sources(manifest_dir, cache_dir)
-                .into_iter()
-                .map(|(alias, path)| {
-                    let source = LaneManifestRegistry::freeze_manifest_source(path);
-                    (alias, source)
-                })
-                .collect();
+        let source_paths = LaneManifestRegistry::collect_manifest_sources(
+            manifest_dir,
+            cache_dir,
+            &active_aliases,
+        );
+        let mut budget = ManifestSourceLoadBudget::default();
+        // The overlay is applied before lane sources and therefore consumes the
+        // aggregate startup budget first, independent of directory iteration order.
         let governance_overlay = cache_dir
-            .map(|dir| dir.join("governance_catalog.json"))
-            .filter(|path| path.exists())
-            .map(LaneManifestRegistry::freeze_governance_overlay_source);
+            .and_then(LaneManifestRegistry::governance_overlay_path)
+            .map(|path| LaneManifestRegistry::freeze_governance_overlay_source(path, &mut budget));
+        let manifests_by_alias = source_paths
+            .into_iter()
+            .map(|(alias, path)| {
+                let source = LaneManifestRegistry::freeze_manifest_source(path, &mut budget);
+                (alias, source)
+            })
+            .collect();
         let mut snapshot = Self {
             manifests_by_alias,
             governance_overlay,
             consensus_policy_digest: [0; 32],
+            pending_registry: None,
         };
         snapshot.consensus_policy_digest = snapshot.compute_consensus_policy_digest();
         snapshot
     }
-
     /// Bind this immutable source set to an active catalog.
     #[must_use]
     pub fn bind(
@@ -776,13 +898,11 @@ impl LaneManifestSourceSnapshot {
             governance_catalog,
         )
     }
-
-    /// Canonical digest of this source snapshot, independent of active lanes.
+    /// Canonical digest of this materialized active-catalog source snapshot.
     #[must_use]
     pub const fn consensus_policy_digest(&self) -> [u8; 32] {
         self.consensus_policy_digest
     }
-
     fn compute_consensus_policy_digest(&self) -> [u8; 32] {
         const DOMAIN: &[u8] = b"iroha:nexus:lane-manifest-source-set:v1\0";
         let manifests = self
@@ -804,7 +924,6 @@ impl LaneManifestSourceSnapshot {
         .encode();
         Hash::new_from_chunks(&[DOMAIN, encoded.as_slice()]).into()
     }
-
     fn apply_governance_overlay(&self, catalog: &mut GovernanceCatalog) {
         let Some(source) = self.governance_overlay.as_ref() else {
             return;
@@ -820,7 +939,6 @@ impl LaneManifestSourceSnapshot {
                 return;
             }
         };
-
         let mut applied = false;
         if let Some(default_module) = parsed.default_module.as_deref() {
             let trimmed = default_module.trim();
@@ -860,24 +978,20 @@ impl LaneManifestSourceSnapshot {
         }
     }
 }
-
 impl LaneManifestRegistry {
     /// Construct an empty registry (no lanes require manifests).
     pub fn empty() -> Self {
         Self::default()
     }
-
-    /// Return the canonical digest of the configured manifest source set.
+    /// Return the canonical digest of the accepted active-catalog manifest source set.
     ///
-    /// The digest is independent of the active lane catalog so a peer restoring an older committed
-    /// height can still connect and catch up after a consensus-replayed lane transition. It binds
-    /// every pre-provisioned effective manifest and the governance overlay while excluding their
-    /// filesystem locations.
+    /// It binds each active lane source and the governance overlay while excluding
+    /// their filesystem locations. Unknown and future lane files are intentionally
+    /// outside the snapshot and cannot consume startup resources.
     #[must_use]
     pub fn consensus_policy_digest(&self) -> [u8; 32] {
         self.consensus_policy_digest
     }
-
     #[cfg(any(test, feature = "telemetry"))]
     fn status_policy_digest(statuses: &BTreeMap<LaneId, LaneManifestStatus>) -> [u8; 32] {
         const DOMAIN: &[u8] = b"iroha:nexus:lane-manifest-policy-set:v1\0";
@@ -952,97 +1066,597 @@ impl LaneManifestRegistry {
         let encoded = LaneManifestRegistryDigestV1 { version: 1, lanes }.encode();
         Hash::new_from_chunks(&[DOMAIN, encoded.as_slice()]).into()
     }
-
-    fn freeze_manifest_source(path: PathBuf) -> FrozenLaneManifestSource {
-        let raw = match fs::read_to_string(&path) {
+    fn freeze_manifest_source(
+        path: PathBuf,
+        budget: &mut ManifestSourceLoadBudget,
+    ) -> FrozenLaneManifestSource {
+        let read_limit = LANE_MANIFEST_MAX_BYTES_V1.min(budget.remaining_bytes());
+        if read_limit == 0 {
+            return Self::invalid_manifest_source(
+                path,
+                "active manifest aggregate source-byte budget is exhausted".to_owned(),
+                b"manifest-source-aggregate-byte-limit",
+            );
+        }
+        let raw = match Self::read_bounded_regular_file(&path, read_limit) {
             Ok(raw) => raw,
             Err(err) => {
-                return FrozenLaneManifestSource {
+                return Self::invalid_manifest_source(
                     path,
-                    parsed: Err(format!("unable to read manifest file: {err}")),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: false,
-                        digest: Hash::new(b"unreadable-manifest-source").into(),
-                    },
-                };
+                    format!("unable to read bounded regular manifest file: {err}"),
+                    b"unreadable-or-oversize-manifest-source",
+                );
             }
         };
-        match json::from_json::<ManifestFile>(&raw) {
-            Ok(parsed) => match json::to_json(&parsed) {
-                Ok(canonical) => FrozenLaneManifestSource {
+        let raw_digest: [u8; 32] = Hash::new(raw.as_slice()).into();
+        if let Err(err) = budget.charge_bytes(raw.len()) {
+            return Self::invalid_manifest_source_with_digest(path, err, raw_digest);
+        }
+        let parsed = match Self::parse_bounded_manifest_json(&raw, budget) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Self::invalid_manifest_source_with_digest(path, err, raw_digest);
+            }
+        };
+        // Do not retain raw and canonical copies at the same time.
+        drop(raw);
+        if let Err(err) = Self::validate_manifest_source_bounds(&parsed) {
+            return Self::invalid_manifest_source_with_digest(path, err, raw_digest);
+        }
+        let canonical = match json::to_json(&parsed) {
+            Ok(canonical) => canonical,
+            Err(err) => {
+                return Self::invalid_manifest_source_with_digest(
                     path,
-                    parsed: Ok(parsed),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: true,
-                        digest: Hash::new(canonical.as_bytes()).into(),
-                    },
-                },
-                Err(err) => FrozenLaneManifestSource {
-                    path,
-                    parsed: Err(format!("manifest canonical JSON encode error: {err}")),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: false,
-                        digest: Hash::new(raw.as_bytes()).into(),
-                    },
-                },
-            },
-            Err(err) => FrozenLaneManifestSource {
+                    format!("manifest canonical JSON encode error: {err}"),
+                    raw_digest,
+                );
+            }
+        };
+        if canonical.len() > LANE_MANIFEST_MAX_CANONICAL_BYTES_V1 {
+            return Self::invalid_manifest_source_with_digest(
                 path,
-                parsed: Err(format!("manifest JSON parse error: {err}")),
-                content_digest: LaneManifestSourceContentDigestV1 {
-                    valid: false,
-                    digest: Hash::new(raw.as_bytes()).into(),
-                },
+                format!(
+                    "manifest canonical JSON bytes {} exceed first-release limit {LANE_MANIFEST_MAX_CANONICAL_BYTES_V1}",
+                    canonical.len()
+                ),
+                raw_digest,
+            );
+        }
+        let canonical_digest = Hash::new(canonical.as_bytes()).into();
+        drop(canonical);
+        FrozenLaneManifestSource {
+            path,
+            parsed: Ok(parsed),
+            content_digest: LaneManifestSourceContentDigestV1 {
+                valid: true,
+                digest: canonical_digest,
             },
         }
     }
-
-    fn freeze_governance_overlay_source(path: PathBuf) -> FrozenGovernanceOverlaySource {
-        let raw = match fs::read_to_string(&path) {
+    fn freeze_governance_overlay_source(
+        path: PathBuf,
+        budget: &mut ManifestSourceLoadBudget,
+    ) -> FrozenGovernanceOverlaySource {
+        let read_limit = GOVERNANCE_OVERLAY_MAX_BYTES_V1.min(budget.remaining_bytes());
+        if read_limit == 0 {
+            return Self::invalid_governance_overlay_source(
+                path,
+                "manifest aggregate source-byte budget is exhausted before overlay load".to_owned(),
+                b"governance-overlay-aggregate-byte-limit",
+            );
+        }
+        let raw = match Self::read_bounded_regular_file(&path, read_limit) {
             Ok(raw) => raw,
             Err(err) => {
-                return FrozenGovernanceOverlaySource {
+                return Self::invalid_governance_overlay_source(
                     path,
-                    parsed: Err(format!("unable to read governance overlay: {err}")),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: false,
-                        digest: Hash::new(b"unreadable-governance-overlay").into(),
-                    },
-                };
+                    format!("unable to read bounded regular governance overlay: {err}"),
+                    b"unreadable-or-oversize-governance-overlay",
+                );
             }
         };
-        match json::from_json::<GovernanceCatalogFile>(&raw) {
-            Ok(parsed) => match json::to_json(&parsed) {
-                Ok(canonical) => FrozenGovernanceOverlaySource {
+        let raw_digest: [u8; 32] = Hash::new(raw.as_slice()).into();
+        if let Err(err) = budget.charge_bytes(raw.len()) {
+            return Self::invalid_governance_overlay_source_with_digest(path, err, raw_digest);
+        }
+        let parsed = match Self::parse_bounded_governance_overlay_json(&raw, budget) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Self::invalid_governance_overlay_source_with_digest(path, err, raw_digest);
+            }
+        };
+        drop(raw);
+        if let Err(err) = Self::validate_governance_overlay_source_bounds(&parsed) {
+            return Self::invalid_governance_overlay_source_with_digest(path, err, raw_digest);
+        }
+        let canonical = match json::to_json(&parsed) {
+            Ok(canonical) => canonical,
+            Err(err) => {
+                return Self::invalid_governance_overlay_source_with_digest(
                     path,
-                    parsed: Ok(parsed),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: true,
-                        digest: Hash::new(canonical.as_bytes()).into(),
-                    },
-                },
-                Err(err) => FrozenGovernanceOverlaySource {
-                    path,
-                    parsed: Err(format!(
-                        "governance overlay canonical JSON encode error: {err}"
-                    )),
-                    content_digest: LaneManifestSourceContentDigestV1 {
-                        valid: false,
-                        digest: Hash::new(raw.as_bytes()).into(),
-                    },
-                },
-            },
-            Err(err) => FrozenGovernanceOverlaySource {
+                    format!("governance overlay canonical JSON encode error: {err}"),
+                    raw_digest,
+                );
+            }
+        };
+        if canonical.len() > GOVERNANCE_OVERLAY_MAX_CANONICAL_BYTES_V1 {
+            return Self::invalid_governance_overlay_source_with_digest(
                 path,
-                parsed: Err(format!("governance overlay JSON parse error: {err}")),
-                content_digest: LaneManifestSourceContentDigestV1 {
-                    valid: false,
-                    digest: Hash::new(raw.as_bytes()).into(),
-                },
+                format!(
+                    "governance overlay canonical JSON bytes {} exceed first-release limit {GOVERNANCE_OVERLAY_MAX_CANONICAL_BYTES_V1}",
+                    canonical.len()
+                ),
+                raw_digest,
+            );
+        }
+        let canonical_digest = Hash::new(canonical.as_bytes()).into();
+        drop(canonical);
+        FrozenGovernanceOverlaySource {
+            path,
+            parsed: Ok(parsed),
+            content_digest: LaneManifestSourceContentDigestV1 {
+                valid: true,
+                digest: canonical_digest,
             },
         }
     }
-
+    fn invalid_manifest_source(
+        path: PathBuf,
+        reason: String,
+        digest_marker: &[u8],
+    ) -> FrozenLaneManifestSource {
+        Self::invalid_manifest_source_with_digest(path, reason, Hash::new(digest_marker).into())
+    }
+    fn invalid_manifest_source_with_digest(
+        path: PathBuf,
+        reason: String,
+        digest: [u8; 32],
+    ) -> FrozenLaneManifestSource {
+        FrozenLaneManifestSource {
+            path,
+            parsed: Err(reason),
+            content_digest: LaneManifestSourceContentDigestV1 {
+                valid: false,
+                digest,
+            },
+        }
+    }
+    fn invalid_governance_overlay_source(
+        path: PathBuf,
+        reason: String,
+        digest_marker: &[u8],
+    ) -> FrozenGovernanceOverlaySource {
+        Self::invalid_governance_overlay_source_with_digest(
+            path,
+            reason,
+            Hash::new(digest_marker).into(),
+        )
+    }
+    fn invalid_governance_overlay_source_with_digest(
+        path: PathBuf,
+        reason: String,
+        digest: [u8; 32],
+    ) -> FrozenGovernanceOverlaySource {
+        FrozenGovernanceOverlaySource {
+            path,
+            parsed: Err(reason),
+            content_digest: LaneManifestSourceContentDigestV1 {
+                valid: false,
+                digest,
+            },
+        }
+    }
+    fn parse_bounded_manifest_json(
+        raw: &[u8],
+        budget: &mut ManifestSourceLoadBudget,
+    ) -> Result<ManifestFile, String> {
+        let raw = str::from_utf8(raw)
+            .map_err(|err| format!("manifest source is not valid UTF-8: {err}"))?;
+        let footprint = Self::preflight_manifest_json(raw.as_bytes(), MANIFEST_JSON_LIMITS_V1)?;
+        budget.charge_json(footprint)?;
+        json::from_json(raw).map_err(|err| format!("manifest JSON parse error: {err}"))
+    }
+    fn parse_bounded_governance_overlay_json(
+        raw: &[u8],
+        budget: &mut ManifestSourceLoadBudget,
+    ) -> Result<GovernanceCatalogFile, String> {
+        let raw = str::from_utf8(raw)
+            .map_err(|err| format!("governance overlay is not valid UTF-8: {err}"))?;
+        let footprint = Self::preflight_manifest_json(raw.as_bytes(), MANIFEST_JSON_LIMITS_V1)?;
+        budget.charge_json(footprint)?;
+        json::from_json(raw).map_err(|err| format!("governance overlay JSON parse error: {err}"))
+    }
+    fn preflight_manifest_json(
+        raw: &[u8],
+        limits: ManifestJsonLimits,
+    ) -> Result<ManifestJsonFootprint, String> {
+        let mut footprint = ManifestJsonFootprint::default();
+        let mut depth = 0_usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut current_string_bytes = 0_usize;
+        let mut in_scalar = false;
+        for byte in raw.iter().copied() {
+            if in_string {
+                if escaped {
+                    current_string_bytes =
+                        current_string_bytes.checked_add(1).ok_or_else(|| {
+                            "lane-manifest JSON string-byte counter overflowed".to_owned()
+                        })?;
+                    escaped = false;
+                } else {
+                    match byte {
+                        b'\\' => {
+                            current_string_bytes =
+                                current_string_bytes.checked_add(1).ok_or_else(|| {
+                                    "lane-manifest JSON string-byte counter overflowed".to_owned()
+                                })?;
+                            escaped = true;
+                        }
+                        b'"' => {
+                            in_string = false;
+                            footprint.strings =
+                                footprint.strings.checked_add(1).ok_or_else(|| {
+                                    "lane-manifest JSON string counter overflowed".to_owned()
+                                })?;
+                            footprint.string_bytes = footprint
+                                .string_bytes
+                                .checked_add(current_string_bytes)
+                                .ok_or_else(|| {
+                                    "lane-manifest JSON cumulative string-byte counter overflowed"
+                                        .to_owned()
+                                })?;
+                            Self::charge_manifest_rule_unit(&mut footprint.rule_units, limits)?;
+                            if footprint.strings > limits.max_strings {
+                                return Err(format!(
+                                    "lane-manifest JSON string count {} exceeds first-release limit {}",
+                                    footprint.strings, limits.max_strings
+                                ));
+                            }
+                            if footprint.string_bytes > limits.max_total_string_bytes {
+                                return Err(format!(
+                                    "lane-manifest JSON string bytes {} exceed first-release limit {}",
+                                    footprint.string_bytes, limits.max_total_string_bytes
+                                ));
+                            }
+                            current_string_bytes = 0;
+                        }
+                        _ => {
+                            current_string_bytes =
+                                current_string_bytes.checked_add(1).ok_or_else(|| {
+                                    "lane-manifest JSON string-byte counter overflowed".to_owned()
+                                })?;
+                        }
+                    }
+                }
+                if current_string_bytes > limits.max_string_bytes {
+                    return Err(format!(
+                        "lane-manifest JSON string bytes {current_string_bytes} exceed first-release limit {}",
+                        limits.max_string_bytes
+                    ));
+                }
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    in_string = true;
+                    in_scalar = false;
+                }
+                b'{' | b'[' => {
+                    depth = depth.checked_add(1).ok_or_else(|| {
+                        "lane-manifest JSON nesting counter overflowed".to_owned()
+                    })?;
+                    if depth > limits.max_depth {
+                        return Err(format!(
+                            "lane-manifest JSON nesting depth {depth} exceeds first-release limit {}",
+                            limits.max_depth
+                        ));
+                    }
+                    Self::charge_manifest_rule_unit(&mut footprint.rule_units, limits)?;
+                    in_scalar = false;
+                }
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1).ok_or_else(|| {
+                        "lane-manifest JSON closes a container before opening one".to_owned()
+                    })?;
+                    in_scalar = false;
+                }
+                b':' | b',' => {
+                    Self::charge_manifest_rule_unit(&mut footprint.rule_units, limits)?;
+                    in_scalar = false;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => in_scalar = false,
+                _ if !in_scalar => {
+                    Self::charge_manifest_rule_unit(&mut footprint.rule_units, limits)?;
+                    in_scalar = true;
+                }
+                _ => {}
+            }
+        }
+        if in_string || escaped {
+            return Err("lane-manifest JSON contains an unterminated string".to_owned());
+        }
+        if depth != 0 {
+            return Err("lane-manifest JSON contains an unterminated container".to_owned());
+        }
+        Ok(footprint)
+    }
+    fn charge_manifest_rule_unit(
+        rule_units: &mut usize,
+        limits: ManifestJsonLimits,
+    ) -> Result<(), String> {
+        *rule_units = rule_units
+            .checked_add(1)
+            .ok_or_else(|| "lane-manifest JSON rule-unit counter overflowed".to_owned())?;
+        if *rule_units > limits.max_rule_units {
+            return Err(format!(
+                "lane-manifest JSON rule units {} exceed first-release limit {}",
+                *rule_units, limits.max_rule_units
+            ));
+        }
+        Ok(())
+    }
+    fn validate_manifest_source_bounds(manifest: &ManifestFile) -> Result<(), String> {
+        Self::validate_optional_source_string(
+            "lane alias",
+            manifest.lane.as_deref(),
+            MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+        )?;
+        Self::validate_optional_source_string(
+            "governance module",
+            manifest.governance.as_deref(),
+            MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+        )?;
+        if let Some(validators) = manifest.validators.as_ref() {
+            Self::validate_source_collection_len(
+                "validator bindings",
+                validators.len(),
+                LANE_MANIFEST_MAX_VALIDATORS_V1,
+            )?;
+            for binding in validators {
+                Self::validate_optional_source_string(
+                    "validator identity",
+                    binding.validator.as_deref(),
+                    MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1,
+                )?;
+                Self::validate_optional_source_string(
+                    "validator peer identity",
+                    binding.peer_id.as_deref(),
+                    MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1,
+                )?;
+                Self::validate_optional_source_string(
+                    "validator Torii URL",
+                    binding.torii_url.as_deref(),
+                    MANIFEST_SOURCE_MAX_VALUE_BYTES_V1,
+                )?;
+            }
+        }
+        if let Some(namespaces) = manifest.protected_namespaces.as_ref() {
+            Self::validate_source_collection_len(
+                "protected namespaces",
+                namespaces.len(),
+                LANE_MANIFEST_MAX_PROTECTED_NAMESPACES_V1,
+            )?;
+            for namespace in namespaces {
+                Self::validate_source_string(
+                    "protected namespace",
+                    namespace,
+                    MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+                )?;
+            }
+        }
+        if let Some(hooks) = manifest.hooks.as_ref() {
+            Self::validate_source_collection_len(
+                "governance hooks",
+                hooks.len(),
+                LANE_MANIFEST_MAX_HOOKS_V1,
+            )?;
+            for hook in hooks.keys() {
+                Self::validate_source_string(
+                    "governance hook name",
+                    hook,
+                    MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+                )?;
+            }
+        }
+        if let Some(commitments) = manifest.privacy_commitments.as_ref() {
+            Self::validate_source_collection_len(
+                "privacy commitments",
+                commitments.len(),
+                LANE_MANIFEST_MAX_PRIVACY_COMMITMENTS_V1,
+            )?;
+            for commitment in commitments {
+                Self::validate_optional_source_string(
+                    "privacy commitment scheme",
+                    commitment.scheme.as_deref(),
+                    MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+                )?;
+                if let Some(merkle) = commitment.merkle.as_ref() {
+                    Self::validate_optional_source_string(
+                        "privacy commitment root",
+                        merkle.root.as_deref(),
+                        MANIFEST_SOURCE_MAX_IDENTITY_BYTES_V1,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn validate_governance_overlay_source_bounds(
+        overlay: &GovernanceCatalogFile,
+    ) -> Result<(), String> {
+        Self::validate_optional_source_string(
+            "default governance module",
+            overlay.default_module.as_deref(),
+            MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+        )?;
+        Self::validate_source_collection_len(
+            "governance overlay modules",
+            overlay.modules.len(),
+            GOVERNANCE_OVERLAY_MAX_MODULES_V1,
+        )?;
+        let mut total_params = 0_usize;
+        for (name, module) in &overlay.modules {
+            Self::validate_source_string(
+                "governance overlay module name",
+                name,
+                MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+            )?;
+            Self::validate_optional_source_string(
+                "governance overlay module type",
+                module.module_type.as_deref(),
+                MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+            )?;
+            Self::validate_source_collection_len(
+                "governance overlay module parameters",
+                module.params.len(),
+                GOVERNANCE_OVERLAY_MAX_PARAMS_PER_MODULE_V1,
+            )?;
+            total_params = total_params
+                .checked_add(module.params.len())
+                .ok_or_else(|| "governance overlay parameter counter overflowed".to_owned())?;
+            for (key, value) in &module.params {
+                Self::validate_source_string(
+                    "governance overlay parameter name",
+                    key,
+                    MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1,
+                )?;
+                Self::validate_source_string(
+                    "governance overlay parameter value",
+                    value,
+                    MANIFEST_SOURCE_MAX_VALUE_BYTES_V1,
+                )?;
+            }
+        }
+        Self::validate_source_collection_len(
+            "governance overlay total parameters",
+            total_params,
+            GOVERNANCE_OVERLAY_MAX_PARAMS_V1,
+        )
+    }
+    fn validate_optional_source_string(
+        label: &str,
+        value: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(), String> {
+        value.map_or(Ok(()), |value| {
+            Self::validate_source_string(label, value, max_bytes)
+        })
+    }
+    fn validate_source_string(label: &str, value: &str, max_bytes: usize) -> Result<(), String> {
+        if value.len() > max_bytes {
+            return Err(format!(
+                "{label} bytes {} exceed first-release limit {max_bytes}",
+                value.len()
+            ));
+        }
+        Ok(())
+    }
+    fn validate_source_collection_len(
+        label: &str,
+        actual: usize,
+        maximum: usize,
+    ) -> Result<(), String> {
+        if actual > maximum {
+            return Err(format!(
+                "{label} count {actual} exceeds first-release limit {maximum}"
+            ));
+        }
+        Ok(())
+    }
+    fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let path_metadata = fs::symlink_metadata(path)?;
+        if path_metadata.file_type().is_symlink() || !path_metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source must be a direct regular file, not a symlink or special file",
+            ));
+        }
+        if path_metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "source metadata length {} exceeds bounded read limit {max_bytes}",
+                    path_metadata.len()
+                ),
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options.open(path)?;
+        let opened_metadata = file.metadata()?;
+        if !opened_metadata.file_type().is_file()
+            || opened_metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "opened source is not a bounded regular file",
+            ));
+        }
+        if !Self::manifest_file_metadata_matches(&path_metadata, &opened_metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source changed identity while it was opened",
+            ));
+        }
+        let capacity = usize::try_from(opened_metadata.len())
+            .unwrap_or(max_bytes)
+            .min(max_bytes)
+            .saturating_add(1);
+        let mut raw = Vec::with_capacity(capacity);
+        let take_limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1);
+        file.by_ref().take(take_limit).read_to_end(&mut raw)?;
+        if raw.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source exceeds bounded read limit {max_bytes}"),
+            ));
+        }
+        let final_metadata = file.metadata()?;
+        if !Self::manifest_file_metadata_matches(&opened_metadata, &final_metadata)
+            || final_metadata.len() != u64::try_from(raw.len()).unwrap_or(u64::MAX)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source changed while it was being read",
+            ));
+        }
+        Ok(raw)
+    }
+    #[cfg(unix)]
+    fn manifest_file_metadata_matches(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        left.dev() == right.dev() && left.ino() == right.ino() && left.len() == right.len()
+    }
+    #[cfg(windows)]
+    fn manifest_file_metadata_matches(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt as _;
+        left.file_type().is_file()
+            && right.file_type().is_file()
+            && left.volume_serial_number().is_some()
+            && left.file_index().is_some()
+            && left.volume_serial_number() == right.volume_serial_number()
+            && left.file_index() == right.file_index()
+            && left.len() == right.len()
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn manifest_file_metadata_matches(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+        false
+    }
     /// Build the registry from one frozen scan of the provided source configuration.
     pub fn from_config(
         lane_catalog: &LaneCatalog,
@@ -1052,7 +1666,6 @@ impl LaneManifestRegistry {
         let source_snapshot = Arc::new(LaneManifestSourceSnapshot::load(registry_cfg));
         source_snapshot.bind(lane_catalog, governance_catalog)
     }
-
     /// Bind a frozen parsed source snapshot to an active lane catalog.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -1061,27 +1674,28 @@ impl LaneManifestRegistry {
         lane_catalog: &LaneCatalog,
         governance_catalog: &GovernanceCatalog,
     ) -> Self {
+        if let Some(registry_cfg) = source_snapshot.pending_registry.as_ref() {
+            let materialized = Arc::new(LaneManifestSourceSnapshot::load_for_catalog(
+                registry_cfg,
+                lane_catalog,
+            ));
+            return Self::from_source_snapshot(materialized, lane_catalog, governance_catalog);
+        }
         let mut statuses = BTreeMap::new();
         let mut effective_governance = governance_catalog.clone();
         source_snapshot.apply_governance_overlay(&mut effective_governance);
         let manifest_source_aliases = source_snapshot.manifests_by_alias.keys().cloned().collect();
         let consensus_policy_digest = source_snapshot.consensus_policy_digest();
         debug!(
-            aliases = ?source_snapshot
-                .manifests_by_alias
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>(),
+            alias_count = source_snapshot.manifests_by_alias.len(),
             "binding frozen lane manifest aliases"
         );
-
         for lane in lane_catalog.lanes() {
             let alias = lane.alias.clone();
             let governance = lane.governance.clone();
             let dataspace = lane.dataspace_id;
             let visibility = lane.visibility;
             let storage = lane.storage;
-
             let manifest_source = source_snapshot.manifests_by_alias.get(&alias);
             let status = manifest_source.map_or_else(
                 || {
@@ -1150,18 +1764,6 @@ impl LaneManifestRegistry {
             );
             statuses.insert(lane.id, status);
         }
-
-        // Warn about manifests targeting unknown lanes so operators can clean up.
-        for (alias, source) in &source_snapshot.manifests_by_alias {
-            if lane_catalog.by_alias(&alias).is_none() {
-                warn!(
-                    alias,
-                    path = %source.path.display(),
-                    "Found manifest for unknown lane alias"
-                );
-            }
-        }
-
         // Log governance modules lacking manifest declarations.
         for status in statuses.values() {
             if status.governance.is_some() && status.manifest_path.is_none() {
@@ -1180,7 +1782,6 @@ impl LaneManifestRegistry {
                 );
             }
         }
-
         Self {
             statuses,
             manifest_source_aliases,
@@ -1188,17 +1789,22 @@ impl LaneManifestRegistry {
             source_snapshot: Some(source_snapshot),
         }
     }
-
     fn collect_manifest_sources(
         manifest_dir: Option<&Path>,
         cache_dir: Option<&Path>,
+        active_aliases: &BTreeSet<&str>,
     ) -> BTreeMap<String, PathBuf> {
         let mut manifests = BTreeMap::new();
         let mut duplicate_aliases = BTreeSet::new();
-
         if let Some(dir) = manifest_dir {
             if dir.exists() {
-                Self::ingest_manifest_directory(dir, &mut manifests, &mut duplicate_aliases, false);
+                Self::ingest_manifest_directory(
+                    dir,
+                    active_aliases,
+                    &mut manifests,
+                    &mut duplicate_aliases,
+                    false,
+                );
             } else {
                 warn!(
                     path = %dir.display(),
@@ -1206,10 +1812,15 @@ impl LaneManifestRegistry {
                 );
             }
         }
-
         if let Some(dir) = cache_dir {
             if dir.exists() {
-                Self::ingest_manifest_directory(dir, &mut manifests, &mut duplicate_aliases, true);
+                Self::ingest_manifest_directory(
+                    dir,
+                    active_aliases,
+                    &mut manifests,
+                    &mut duplicate_aliases,
+                    true,
+                );
             } else if manifest_dir.is_some() {
                 debug!(
                     path = %dir.display(),
@@ -1217,12 +1828,11 @@ impl LaneManifestRegistry {
                 );
             }
         }
-
         manifests
     }
-
     fn ingest_manifest_directory(
         dir: &Path,
+        active_aliases: &BTreeSet<&str>,
         manifests: &mut BTreeMap<String, PathBuf>,
         duplicate_aliases: &mut BTreeSet<String>,
         override_existing: bool,
@@ -1230,32 +1840,57 @@ impl LaneManifestRegistry {
         match fs::read_dir(dir) {
             Ok(entries) => {
                 let mut seen_in_directory = BTreeSet::new();
+                let mut ignored_unknown_sources = 0_usize;
                 for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(alias) = Self::manifest_alias_from_path(&path) else {
+                    let file_name = entry.file_name();
+                    if override_existing
+                        && file_name.as_os_str() == OsStr::new("governance_catalog.json")
+                    {
+                        continue;
+                    }
+                    let Some(alias) = Self::manifest_alias_from_file_name(&file_name) else {
                         continue;
                     };
-
+                    // Unknown and future files are rejected before path allocation,
+                    // metadata work, reads, parsing, or canonicalization.
+                    if !active_aliases.contains(&alias.as_str()) {
+                        ignored_unknown_sources = ignored_unknown_sources.saturating_add(1);
+                        continue;
+                    }
                     if duplicate_aliases.contains(&alias) {
                         warn!(
                             lane = %alias,
-                            path = %path.display(),
+                            directory = %dir.display(),
+                            file = ?file_name,
                             "manifest alias already invalidated by duplicate source; skipping"
                         );
                         continue;
                     }
-
                     if !seen_in_directory.insert(alias.clone()) {
                         warn!(
                             lane = %alias,
-                            path = %path.display(),
+                            directory = %dir.display(),
+                            file = ?file_name,
                             "duplicate manifest alias in directory; invalidating alias"
                         );
                         manifests.remove(&alias);
                         duplicate_aliases.insert(alias);
                         continue;
                     }
-
+                    let path = entry.path();
+                    let is_direct_regular_file = entry
+                        .file_type()
+                        .is_ok_and(|file_type| file_type.is_file() && !file_type.is_symlink());
+                    if !is_direct_regular_file {
+                        warn!(
+                            lane = %alias,
+                            path = %path.display(),
+                            "active lane manifest source is not a direct regular file; skipping"
+                        );
+                        manifests.remove(&alias);
+                        duplicate_aliases.insert(alias);
+                        continue;
+                    }
                     if manifests.contains_key(&alias) {
                         if override_existing {
                             if let Some(prev) = manifests.get(&alias) {
@@ -1275,8 +1910,14 @@ impl LaneManifestRegistry {
                             continue;
                         }
                     }
-
                     manifests.insert(alias, path);
+                }
+                if ignored_unknown_sources != 0 {
+                    debug!(
+                        directory = %dir.display(),
+                        ignored_unknown_sources,
+                        "ignored lane manifest sources outside the active catalog"
+                    );
                 }
             }
             Err(err) => {
@@ -1288,26 +1929,25 @@ impl LaneManifestRegistry {
             }
         }
     }
-
-    fn manifest_alias_from_path(path: &Path) -> Option<String> {
-        if !path.is_file() {
-            return None;
-        }
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("json") => {}
-            _ => return None,
-        }
-        let stem = path.file_stem()?.to_str()?.trim();
+    fn manifest_alias_from_file_name(file_name: &OsStr) -> Option<String> {
+        let stem = file_name.to_str()?.strip_suffix(".json")?.trim();
         if stem.is_empty() {
             return None;
         }
         let alias = stem.strip_suffix(".manifest").unwrap_or(stem).trim();
-        if alias.is_empty() {
+        if alias.is_empty() || alias.len() > MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1 {
             return None;
         }
         Some(alias.to_string())
     }
-
+    fn governance_overlay_path(cache_dir: &Path) -> Option<PathBuf> {
+        let path = cache_dir.join("governance_catalog.json");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Some(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(path),
+        }
+    }
     #[allow(clippy::too_many_lines)]
     fn parse_privacy_commitments(
         alias: &str,
@@ -1316,10 +1956,8 @@ impl LaneManifestRegistry {
         let Some(entries) = manifest.privacy_commitments.as_ref() else {
             return Ok(Vec::new());
         };
-
         let mut commitments = Vec::new();
         let mut seen_ids = BTreeSet::new();
-
         for entry in entries {
             let id = entry.id.ok_or_else(|| {
                 format!("privacy commitment entry missing `id` for lane `{alias}`")
@@ -1329,12 +1967,10 @@ impl LaneManifestRegistry {
                     "privacy commitment id {id} appears multiple times for lane `{alias}`"
                 ));
             }
-
             let scheme_raw = entry.scheme.as_deref().ok_or_else(|| {
                 format!("privacy commitment {id} is missing `scheme` for lane `{alias}`")
             })?;
             let scheme = scheme_raw.trim().to_ascii_lowercase();
-
             match scheme.as_str() {
                 "merkle" => {
                     let merkle = entry.merkle.as_ref().ok_or_else(|| {
@@ -1371,10 +2007,8 @@ impl LaneManifestRegistry {
                 }
             }
         }
-
         Ok(commitments)
     }
-
     fn parse_hex_digest(
         alias: &str,
         commitment_id: u16,
@@ -1411,7 +2045,6 @@ impl LaneManifestRegistry {
         arr.copy_from_slice(&bytes);
         Ok(arr)
     }
-
     #[cfg(test)]
     fn validate_manifest(
         path: &Path,
@@ -1420,13 +2053,11 @@ impl LaneManifestRegistry {
         lane_governance: Option<&str>,
         catalog: &GovernanceCatalog,
     ) -> Result<ManifestArtifacts, String> {
-        let contents = fs::read_to_string(path)
-            .map_err(|err| format!("unable to read manifest file: {err}"))?;
-        let parsed: ManifestFile = json::from_json(&contents)
-            .map_err(|err| format!("manifest JSON parse error: {err}"))?;
+        let mut budget = ManifestSourceLoadBudget::default();
+        let source = Self::freeze_manifest_source(path.to_path_buf(), &mut budget);
+        let parsed = source.parsed?;
         Self::validate_parsed_manifest(&parsed, lane_id, alias, lane_governance, catalog)
     }
-
     fn validate_parsed_manifest(
         parsed: &ManifestFile,
         lane_id: LaneId,
@@ -1459,7 +2090,6 @@ impl LaneManifestRegistry {
                 None => return Err("manifest missing governance module identifier".into()),
             }
         }
-
         let privacy_commitments = Self::parse_privacy_commitments(alias, parsed)?;
         let rules = GovernanceRules::from_manifest(alias, parsed)?;
         debug!(
@@ -1472,7 +2102,6 @@ impl LaneManifestRegistry {
             privacy_commitments,
         })
     }
-
     /// Install manifests into the registry from pre-built statuses (testing/telemetry scaffolding).
     #[cfg(any(test, feature = "telemetry"))]
     pub fn from_statuses(statuses: BTreeMap<LaneId, LaneManifestStatus>) -> Self {
@@ -1489,7 +2118,6 @@ impl LaneManifestRegistry {
             source_snapshot: None,
         }
     }
-
     /// Deterministically bind the installed immutable sources to a new catalog.
     ///
     /// This operation performs no filesystem access and preserves the source-set
@@ -1503,7 +2131,6 @@ impl LaneManifestRegistry {
         if let Some(source_snapshot) = self.source_snapshot.as_ref() {
             return source_snapshot.bind(lane_catalog, governance_catalog);
         }
-
         let templates = self
             .statuses
             .values()
@@ -1553,7 +2180,6 @@ impl LaneManifestRegistry {
             source_snapshot: None,
         }
     }
-
     /// Whether the lane is ready for traffic under its governance manifest.
     ///
     /// # Errors
@@ -1578,20 +2204,69 @@ impl LaneManifestRegistry {
         }
         Ok(())
     }
-
     /// Validate that every active lane can enforce all configured manifest semantics.
     ///
     /// # Errors
     ///
-    /// Returns [`GovernanceGuardError`] for an unknown lane or an active
-    /// governed/private lane without a valid frozen source binding.
+    /// Returns [`GovernanceGuardError`] for an unknown lane, an active
+    /// governed/private lane without a valid frozen source binding, or
+    /// conflicting roster-bearing manifests in one physical dataspace.
     pub fn validate_active_coverage(&self) -> Result<(), GovernanceGuardError> {
         for lane_id in self.statuses.keys().copied() {
             self.ensure_lane_ready(lane_id)?;
         }
+        let mut checked_dataspaces = BTreeSet::new();
+        for status in self.statuses.values() {
+            if checked_dataspaces.insert(status.dataspace) {
+                self.dataspace_authority_rules(status.lane, status.dataspace)?;
+            }
+        }
         Ok(())
     }
 
+    /// Validate active manifest coverage using the catalog's authority boundaries.
+    ///
+    /// Static lanes share manifest authority with other static lanes in the same
+    /// physical dataspace. Autoscale-managed lanes carry an immutable, lane-local
+    /// committee and are therefore validated independently, even when they use the
+    /// same physical dataspace as a static lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GovernanceGuardError`] when a catalog lane is unknown, cannot
+    /// enforce its configured manifest semantics, or conflicts with another
+    /// static lane's manifest authority in the same dataspace.
+    pub fn validate_active_coverage_for_catalog(
+        &self,
+        lane_catalog: &LaneCatalog,
+    ) -> Result<(), GovernanceGuardError> {
+        let mut static_lanes_by_dataspace = BTreeMap::<DataSpaceId, BTreeSet<LaneId>>::new();
+
+        for lane in lane_catalog.lanes() {
+            self.ensure_lane_ready(lane.id)?;
+            if lane_uses_reserved_autoscale_metadata(lane) {
+                self.dataspace_authority_rules_for_lanes(
+                    lane.id,
+                    lane.dataspace_id,
+                    &BTreeSet::from([lane.id]),
+                )?;
+            } else {
+                static_lanes_by_dataspace
+                    .entry(lane.dataspace_id)
+                    .or_default()
+                    .insert(lane.id);
+            }
+        }
+
+        for (dataspace_id, lanes) in static_lanes_by_dataspace {
+            let target_lane = *lanes
+                .first()
+                .expect("static dataspace group must contain at least one lane");
+            self.dataspace_authority_rules_for_lanes(target_lane, dataspace_id, &lanes)?;
+        }
+
+        Ok(())
+    }
     /// Enumerate lanes missing manifests (for logging or tests).
     pub fn missing_entries(&self) -> Vec<&LaneManifestStatus> {
         self.statuses
@@ -1599,7 +2274,6 @@ impl LaneManifestRegistry {
             .filter(|status| self.ensure_lane_ready(status.lane).is_err())
             .collect()
     }
-
     /// Collect lane aliases that currently lack manifests.
     pub fn missing_aliases(&self) -> BTreeSet<String> {
         self.missing_entries()
@@ -1607,30 +2281,105 @@ impl LaneManifestRegistry {
             .map(|status| status.alias.clone())
             .collect()
     }
-
     /// Retrieve the manifest status for `lane_id`, if available.
     pub fn status(&self, lane_id: LaneId) -> Option<&LaneManifestStatus> {
         self.statuses.get(&lane_id)
     }
-
-    /// Return whether the configured source set contains `alias`, even when
-    /// that alias is not part of the current runtime catalog yet.
+    /// Return whether the frozen active-catalog source set contains `alias`.
     #[must_use]
     pub fn has_manifest_source_alias(&self, alias: &str) -> bool {
         self.manifest_source_aliases.contains(alias)
     }
-
     /// Retrieve parsed governance rules for `lane_id`, if available.
     pub fn lane_rules(&self, lane_id: LaneId) -> Option<&GovernanceRules> {
         self.status(lane_id).and_then(LaneManifestStatus::rules)
     }
+    /// Resolve the validator pool declared for a lane's physical dataspace.
+    ///
+    /// Policy-only manifests do not declare authority and are skipped. Every
+    /// roster-bearing manifest in one dataspace must describe the same
+    /// validator accounts, account-to-peer bindings, and quorum. Binding URLs
+    /// and lane-local governance policy are deliberately not part of this
+    /// consistency check.
+    pub(crate) fn dataspace_authority_rules(
+        &self,
+        lane_id: LaneId,
+        dataspace_id: DataSpaceId,
+    ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
+        self.dataspace_authority_rules_inner(lane_id, dataspace_id, None)
+    }
 
+    pub(crate) fn dataspace_authority_rules_for_lanes(
+        &self,
+        lane_id: LaneId,
+        dataspace_id: DataSpaceId,
+        eligible_lanes: &BTreeSet<LaneId>,
+    ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
+        self.dataspace_authority_rules_inner(lane_id, dataspace_id, Some(eligible_lanes))
+    }
+
+    fn dataspace_authority_rules_inner(
+        &self,
+        lane_id: LaneId,
+        dataspace_id: DataSpaceId,
+        eligible_lanes: Option<&BTreeSet<LaneId>>,
+    ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
+        let target_status = self.status(lane_id);
+        if target_status.is_some_and(|status| status.dataspace != dataspace_id) {
+            return Err(GovernanceGuardError::unknown_lane(lane_id));
+        }
+        if let Some(eligible_lanes) = eligible_lanes {
+            for eligible_lane in eligible_lanes {
+                if let Some(status) = self.status(*eligible_lane) {
+                    self.ensure_lane_ready(*eligible_lane)?;
+                    if status.dataspace != dataspace_id {
+                        return Err(GovernanceGuardError::unknown_lane(*eligible_lane));
+                    }
+                }
+            }
+        }
+
+        let mut authority_fingerprint = None;
+        let mut fallback_rules = None;
+        let mut target_rules = None;
+        for status in self
+            .statuses
+            .values()
+            .filter(|status| status.dataspace == dataspace_id)
+            .filter(|status| {
+                eligible_lanes.is_none_or(|eligible_lanes| eligible_lanes.contains(&status.lane))
+            })
+        {
+            let Some(rules) = status.rules() else {
+                continue;
+            };
+            let Some(fingerprint) = DataspaceManifestAuthority::from_rules(rules) else {
+                continue;
+            };
+            if let Some(expected) = authority_fingerprint.as_ref()
+                && expected != &fingerprint
+            {
+                return Err(GovernanceGuardError::dataspace_authority_conflict(
+                    lane_id,
+                    target_status,
+                ));
+            }
+            if authority_fingerprint.is_none() {
+                authority_fingerprint = Some(fingerprint);
+                fallback_rules = Some(rules);
+            }
+            if status.lane == lane_id {
+                target_rules = Some(rules);
+            }
+        }
+
+        Ok(target_rules.or(fallback_rules))
+    }
     /// Retrieve the validator set declared for `lane_id`, if present.
     pub fn lane_validators(&self, lane_id: LaneId) -> Option<Vec<AccountId>> {
         self.lane_rules(lane_id)
             .map(|rules| rules.validators.clone())
     }
-
     /// Retrieve explicit validator-account to peer-id bindings declared for `lane_id`, if present.
     pub fn lane_validator_bindings(
         &self,
@@ -1639,19 +2388,22 @@ impl LaneManifestRegistry {
         self.lane_rules(lane_id)
             .map(|rules| rules.validator_bindings.clone())
     }
-
     /// Retrieve the quorum declared for `lane_id`, if present.
     pub fn lane_quorum(&self, lane_id: LaneId) -> Option<u32> {
         self.lane_rules(lane_id).and_then(|rules| rules.quorum)
     }
-
     /// Snapshot the current manifest statuses for all lanes.
     #[must_use]
     pub fn statuses(&self) -> Vec<LaneManifestStatus> {
         self.statuses.values().cloned().collect()
     }
 }
-
+fn lane_uses_reserved_autoscale_metadata(lane: &LaneConfig) -> bool {
+    lane.metadata.contains_key(AUTOSCALE_META_MANAGED)
+        || lane.metadata.contains_key(AUTOSCALE_META_CREATED_HEIGHT)
+        || lane.metadata.contains_key(AUTOSCALE_META_DRAIN_STATE)
+        || lane.metadata.contains_key(AUTOSCALE_META_COMMITTEE)
+}
 /// Governance guard error returned when a lane lacks an active manifest.
 #[derive(Debug, Clone)]
 pub struct GovernanceGuardError {
@@ -1664,7 +2416,6 @@ pub struct GovernanceGuardError {
     /// Reason why the lane is not ready for traffic.
     pub reason: GovernanceGuardReason,
 }
-
 impl GovernanceGuardError {
     /// Render the failure reason for logs.
     #[must_use]
@@ -1698,15 +2449,18 @@ impl GovernanceGuardError {
                 self.alias,
                 self.lane.as_u32(),
             ),
+            GovernanceGuardReason::DataspaceAuthorityConflict => format!(
+                "lane \"{}\" ({}) shares a dataspace with conflicting manifest validator pools",
+                self.alias,
+                self.lane.as_u32(),
+            ),
         }
     }
-
     /// Retrieve the guard failure reason.
     #[must_use]
     pub const fn reason(&self) -> GovernanceGuardReason {
         self.reason
     }
-
     fn missing_manifest(status: &LaneManifestStatus) -> Self {
         Self {
             lane: status.lane,
@@ -1715,7 +2469,6 @@ impl GovernanceGuardError {
             reason: GovernanceGuardReason::MissingManifest,
         }
     }
-
     fn unknown_lane(lane: LaneId) -> Self {
         Self {
             lane,
@@ -1724,7 +2477,6 @@ impl GovernanceGuardError {
             reason: GovernanceGuardReason::UnknownLane,
         }
     }
-
     fn missing_privacy_commitments(status: &LaneManifestStatus) -> Self {
         Self {
             lane: status.lane,
@@ -1733,8 +2485,19 @@ impl GovernanceGuardError {
             reason: GovernanceGuardReason::MissingPrivacyCommitments,
         }
     }
-}
 
+    fn dataspace_authority_conflict(lane: LaneId, status: Option<&LaneManifestStatus>) -> Self {
+        Self {
+            lane,
+            alias: status.map_or_else(
+                || format!("lane-{}", lane.as_u32()),
+                |status| status.alias.clone(),
+            ),
+            governance: status.and_then(|status| status.governance.clone()),
+            reason: GovernanceGuardReason::DataspaceAuthorityConflict,
+        }
+    }
+}
 /// Reasons surfaced when a lane is gated by governance/manifest checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernanceGuardReason {
@@ -1744,22 +2507,23 @@ pub enum GovernanceGuardReason {
     MissingManifest,
     /// Lane advertises commitment-only storage but has no privacy commitments configured.
     MissingPrivacyCommitments,
+    /// Roster-bearing manifests in one physical dataspace declare different authority.
+    DataspaceAuthorityConflict,
 }
-
 /// Shared registry handle.
 pub type LaneManifestRegistryHandle = Arc<LaneManifestRegistry>;
-
 impl fmt::Display for GovernanceGuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message())
     }
 }
-
 impl std::error::Error for GovernanceGuardError {}
-
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, str::FromStr};
+    use std::{
+        path::{Path, PathBuf},
+        str::FromStr,
+    };
 
     use iroha_config::parameters::actual::{
         GovernanceCatalog, GovernanceModule as ConfigGovernanceModule, LaneRegistry,
@@ -1771,7 +2535,7 @@ mod tests {
     };
     use iroha_test_samples::{ALICE_ID, BOB_ID};
     use nonzero_ext::nonzero;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
 
@@ -1820,6 +2584,126 @@ mod tests {
         LaneManifestRegistry::from_statuses(BTreeMap::from([(LaneId::SINGLE, status)]))
     }
 
+    fn governed_lane_catalog(alias: &str, governance: &str) -> LaneCatalog {
+        LaneCatalog::new(
+            nonzero!(1_u32),
+            vec![LaneConfig {
+                id: LaneId::new(0),
+                alias: alias.to_owned(),
+                governance: Some(governance.to_owned()),
+                ..LaneConfig::default()
+            }],
+        )
+        .expect("valid catalog")
+    }
+
+    fn governance_catalog(module: &str) -> GovernanceCatalog {
+        let mut governance = GovernanceCatalog::default();
+        governance
+            .modules
+            .insert(module.to_owned(), ConfigGovernanceModule::default());
+        governance
+    }
+
+    fn registry_config(
+        manifest_directory: Option<&Path>,
+        cache_directory: Option<&Path>,
+    ) -> LaneRegistry {
+        LaneRegistry {
+            manifest_directory: manifest_directory.map(Path::to_path_buf),
+            cache_directory: cache_directory.map(Path::to_path_buf),
+            ..LaneRegistry::default()
+        }
+    }
+
+    struct ManifestFixture {
+        alias: &'static str,
+        governance_module: &'static str,
+        lane_catalog: LaneCatalog,
+        governance: GovernanceCatalog,
+        directory: TempDir,
+        path: PathBuf,
+    }
+
+    impl ManifestFixture {
+        fn new(alias: &'static str, governance_module: &'static str) -> Self {
+            let lane_catalog = governed_lane_catalog(alias, governance_module);
+            let governance = governance_catalog(governance_module);
+            let directory = tempdir().expect("tmp dir");
+            let path = directory.path().join(format!("{alias}.manifest.json"));
+            Self {
+                alias,
+                governance_module,
+                lane_catalog,
+                governance,
+                directory,
+                path,
+            }
+        }
+
+        fn write(&self, contents: &str) {
+            fs::write(&self.path, contents).expect("write manifest");
+        }
+
+        fn registry(&self) -> LaneManifestRegistry {
+            LaneManifestRegistry::from_config(
+                &self.lane_catalog,
+                &self.governance,
+                &registry_config(Some(self.directory.path()), None),
+            )
+        }
+
+        fn validation_error(&self, expectation: &str) -> String {
+            LaneManifestRegistry::validate_manifest(
+                &self.path,
+                LaneId::new(0),
+                self.alias,
+                Some(self.governance_module),
+                &self.governance,
+            )
+            .expect_err(expectation)
+        }
+    }
+
+    fn incomplete_status_builder() -> LaneManifestStatusBuilder {
+        LaneManifestStatus::builder(
+            LaneId::new(7),
+            "lane".to_owned(),
+            DataSpaceId::new(11),
+            LaneVisibility::Public,
+            LaneStorageProfile::default(),
+        )
+    }
+
+    fn privacy_manifest(commitment: ManifestPrivacyCommitment) -> ManifestFile {
+        ManifestFile {
+            lane: Some("private".to_owned()),
+            governance: Some("council".to_owned()),
+            privacy_commitments: Some(vec![commitment]),
+            ..ManifestFile::default()
+        }
+    }
+
+    fn commitment_only_registry(
+        lane: LaneId,
+        privacy_commitments: Vec<LanePrivacyCommitment>,
+    ) -> LaneManifestRegistry {
+        LaneManifestRegistry::from_statuses(BTreeMap::from([(
+            lane,
+            LaneManifestStatus {
+                lane,
+                alias: "private".to_owned(),
+                dataspace: DataSpaceId::UNIVERSAL,
+                visibility: LaneVisibility::Restricted,
+                storage: LaneStorageProfile::CommitmentOnly,
+                governance: Some("council".to_owned()),
+                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
+                governance_rules: Some(GovernanceRules::default()),
+                privacy_commitments,
+            },
+        )]))
+    }
+
     #[test]
     fn consensus_policy_digest_ignores_path_but_binds_committee_and_hooks() {
         let baseline = digest_fixture_registry("/srv/a.manifest.json", ALICE_ID.clone(), 1, true);
@@ -1852,7 +2736,7 @@ mod tests {
     }
 
     #[test]
-    fn source_policy_digest_is_catalog_height_independent_and_binds_future_manifests() {
+    fn source_policy_digest_binds_only_active_manifest_sources() {
         let first_dir = tempdir().expect("first manifest directory");
         let second_dir = tempdir().expect("second manifest directory");
         let compact = r#"{"lane":"future","version":1}"#;
@@ -1877,8 +2761,9 @@ mod tests {
         assert_eq!(
             baseline.consensus_policy_digest(),
             relocated.consensus_policy_digest(),
-            "path and JSON formatting changes must not partition peers"
+            "unknown future manifests must not enter the startup source set"
         );
+        assert!(!baseline.has_manifest_source_alias("future"));
 
         let expanded = LaneCatalog::new(
             nonzero!(2_u32),
@@ -1892,30 +2777,269 @@ mod tests {
             ],
         )
         .expect("expanded catalog");
-        assert_eq!(
-            baseline.consensus_policy_digest(),
-            registry_for(&expanded, first_dir.path()).consensus_policy_digest(),
-            "consensus-replayed catalog progress must not change the static source-set digest"
-        );
-
-        fs::write(
-            first_dir.path().join("future.manifest.json"),
-            r#"{"lane":"future","version":2}"#,
-        )
-        .expect("change future manifest semantics");
+        let expanded_compact = registry_for(&expanded, first_dir.path());
+        let expanded_formatted = registry_for(&expanded, second_dir.path());
         assert_ne!(
             baseline.consensus_policy_digest(),
-            registry_for(&LaneCatalog::default(), first_dir.path()).consensus_policy_digest(),
-            "pre-provisioned future manifest drift must be detected before lane activation"
+            expanded_compact.consensus_policy_digest(),
+            "a manifest enters the digest only when its lane alias is active"
+        );
+        assert_eq!(
+            expanded_compact.consensus_policy_digest(),
+            expanded_formatted.consensus_policy_digest(),
+            "path and JSON formatting changes must not partition active peers"
+        );
+    }
+
+    #[test]
+    fn bounded_regular_source_read_accepts_boundary_and_rejects_overflow() {
+        let dir = tempdir().expect("manifest directory");
+        let path = dir.path().join("source.json");
+        fs::write(&path, b"12345678").expect("write boundary source");
+        assert_eq!(
+            LaneManifestRegistry::read_bounded_regular_file(&path, 8)
+                .expect("boundary source is accepted"),
+            b"12345678"
+        );
+
+        fs::write(&path, b"123456789").expect("write overflow source");
+        let error = LaneManifestRegistry::read_bounded_regular_file(&path, 8)
+            .expect_err("max plus one must reject before an unbounded read");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_regular_source_read_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("manifest directory");
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("link.json");
+        fs::write(&target, b"{}").expect("write target");
+        symlink(&target, &link).expect("create source symlink");
+
+        let error = LaneManifestRegistry::read_bounded_regular_file(&link, 8)
+            .expect_err("symlink source must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn manifest_json_preflight_enforces_string_rule_and_depth_boundaries() {
+        let limits = ManifestJsonLimits {
+            max_string_bytes: 3,
+            max_strings: 2,
+            max_total_string_bytes: 2,
+            max_rule_units: 4,
+            max_depth: 1,
+        };
+        let footprint = LaneManifestRegistry::preflight_manifest_json(br#"{"a":"b"}"#, limits)
+            .expect("exact preflight boundary is accepted");
+        assert_eq!(footprint.strings, 2);
+        assert_eq!(footprint.string_bytes, 2);
+        assert_eq!(footprint.rule_units, 4);
+
+        assert!(
+            LaneManifestRegistry::preflight_manifest_json(br#"{"long":0}"#, limits).is_err(),
+            "one over the per-string bound must reject"
+        );
+        assert!(
+            LaneManifestRegistry::preflight_manifest_json(br#"{"aa":"bb"}"#, limits).is_err(),
+            "one over the cumulative string-byte bound must reject"
+        );
+        assert!(
+            LaneManifestRegistry::preflight_manifest_json(b"[0,0,0]", limits).is_err(),
+            "one over the structural rule bound must reject"
+        );
+        assert!(
+            LaneManifestRegistry::preflight_manifest_json(b"[[]]", limits).is_err(),
+            "one over the nesting bound must reject"
+        );
+    }
+
+    #[test]
+    fn manifest_shape_and_aggregate_budgets_reject_overflow() {
+        let mut manifest = ManifestFile {
+            validators: Some(vec![
+                ManifestValidatorBindingFile::default();
+                LANE_MANIFEST_MAX_VALIDATORS_V1 + 1
+            ]),
+            ..ManifestFile::default()
+        };
+        assert!(LaneManifestRegistry::validate_manifest_source_bounds(&manifest).is_err());
+        manifest.validators = Some(vec![
+            ManifestValidatorBindingFile::default();
+            LANE_MANIFEST_MAX_VALIDATORS_V1
+        ]);
+        assert!(LaneManifestRegistry::validate_manifest_source_bounds(&manifest).is_ok());
+        manifest.lane = Some("x".repeat(MANIFEST_SOURCE_MAX_IDENTIFIER_BYTES_V1 + 1));
+        assert!(LaneManifestRegistry::validate_manifest_source_bounds(&manifest).is_err());
+
+        let overlay = GovernanceCatalogFile {
+            modules: (0..=GOVERNANCE_OVERLAY_MAX_MODULES_V1)
+                .map(|index| (format!("module-{index}"), GovernanceModuleFile::default()))
+                .collect(),
+            ..GovernanceCatalogFile::default()
+        };
+        assert!(LaneManifestRegistry::validate_governance_overlay_source_bounds(&overlay).is_err());
+
+        let mut budget = ManifestSourceLoadBudget {
+            bytes: MANIFEST_SOURCE_AGGREGATE_MAX_BYTES_V1,
+            strings: MANIFEST_SOURCE_AGGREGATE_MAX_STRINGS_V1,
+            string_bytes: MANIFEST_SOURCE_AGGREGATE_MAX_STRING_BYTES_V1,
+            rule_units: MANIFEST_SOURCE_AGGREGATE_MAX_RULE_UNITS_V1,
+        };
+        budget.charge_bytes(0).expect("exact byte boundary");
+        budget
+            .charge_json(ManifestJsonFootprint::default())
+            .expect("exact JSON boundary");
+        assert!(budget.charge_bytes(1).is_err());
+        assert!(
+            budget
+                .charge_json(ManifestJsonFootprint {
+                    strings: 1,
+                    ..ManifestJsonFootprint::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn active_oversize_manifest_is_represented_as_invalid_without_full_read() {
+        let dir = tempdir().expect("manifest directory");
+        let path = dir.path().join("default.manifest.json");
+        let file = fs::File::create(&path).expect("create sparse manifest");
+        file.set_len(u64::try_from(LANE_MANIFEST_MAX_BYTES_V1 + 1).expect("bound fits u64"))
+            .expect("extend sparse manifest");
+        let registry = LaneManifestRegistry::from_config(
+            &LaneCatalog::default(),
+            &GovernanceCatalog::default(),
+            &LaneRegistry {
+                manifest_directory: Some(dir.path().to_path_buf()),
+                ..LaneRegistry::default()
+            },
+        );
+
+        assert!(registry.has_manifest_source_alias("default"));
+        let source = registry
+            .source_snapshot
+            .as_ref()
+            .expect("materialized snapshot")
+            .manifests_by_alias
+            .get("default")
+            .expect("active source retained as invalid");
+        assert!(
+            source
+                .parsed
+                .as_ref()
+                .expect_err("oversize source must be invalid")
+                .contains("bounded")
+        );
+    }
+
+    #[test]
+    fn oversize_governance_overlay_is_represented_as_invalid_without_full_read() {
+        let cache = tempdir().expect("manifest cache directory");
+        let path = cache.path().join("governance_catalog.json");
+        let file = fs::File::create(&path).expect("create sparse governance overlay");
+        file.set_len(
+            u64::try_from(GOVERNANCE_OVERLAY_MAX_BYTES_V1 + 1).expect("overlay bound fits u64"),
+        )
+        .expect("extend sparse governance overlay");
+        let registry = LaneManifestRegistry::from_config(
+            &LaneCatalog::default(),
+            &GovernanceCatalog::default(),
+            &LaneRegistry {
+                cache_directory: Some(cache.path().to_path_buf()),
+                ..LaneRegistry::default()
+            },
+        );
+
+        let overlay = registry
+            .source_snapshot
+            .as_ref()
+            .expect("materialized snapshot")
+            .governance_overlay
+            .as_ref()
+            .expect("overlay retained as invalid");
+        assert!(
+            overlay
+                .parsed
+                .as_ref()
+                .expect_err("oversize overlay must be invalid")
+                .contains("bounded")
+        );
+    }
+
+    #[test]
+    fn unknown_sparse_manifest_does_not_enter_snapshot_or_digest() {
+        let populated = tempdir().expect("populated manifest directory");
+        let empty = tempdir().expect("empty manifest directory");
+        let path = populated.path().join("future.manifest.json");
+        let file = fs::File::create(&path).expect("create unknown sparse manifest");
+        file.set_len(
+            u64::try_from(LANE_MANIFEST_MAX_BYTES_V1 + 1).expect("manifest bound fits u64"),
+        )
+        .expect("extend unknown sparse manifest");
+        let registry_for = |directory: &Path| {
+            LaneManifestRegistry::from_config(
+                &LaneCatalog::default(),
+                &GovernanceCatalog::default(),
+                &LaneRegistry {
+                    manifest_directory: Some(directory.to_path_buf()),
+                    ..LaneRegistry::default()
+                },
+            )
+        };
+
+        let skipped = registry_for(populated.path());
+        let baseline = registry_for(empty.path());
+        assert!(!skipped.has_manifest_source_alias("future"));
+        assert_eq!(
+            skipped.consensus_policy_digest(),
+            baseline.consensus_policy_digest()
         );
     }
 
     #[test]
     fn frozen_source_rebind_ignores_post_load_file_drift_and_preserves_digest() {
         let dir = tempdir().expect("manifest directory");
-        let path = dir.path().join("future.manifest.json");
+        let path = dir.path().join("default.manifest.json");
+        fs::write(&path, r#"{"lane":"default","version":1}"#).expect("write active manifest");
+        let registry_cfg = LaneRegistry {
+            manifest_directory: Some(dir.path().to_path_buf()),
+            ..LaneRegistry::default()
+        };
+        let lane_catalog = LaneCatalog::default();
+        let governance = GovernanceCatalog::default();
+        let baseline = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let digest = baseline.consensus_policy_digest();
+
+        fs::write(&path, b"{not-json").expect("drift manifest after startup");
+        let rebound = baseline.rebind(&lane_catalog, &governance);
+        assert_eq!(rebound.consensus_policy_digest(), digest);
+        assert_eq!(
+            rebound
+                .lane_rules(LaneId::SINGLE)
+                .expect("frozen active rules")
+                .version,
+            1
+        );
+
+        let freshly_loaded = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &GovernanceCatalog::default(),
+            &registry_cfg,
+        );
+        assert_ne!(freshly_loaded.consensus_policy_digest(), digest);
+        assert!(freshly_loaded.lane_rules(LaneId::SINGLE).is_none());
+    }
+
+    #[test]
+    fn frozen_source_rebind_does_not_activate_unknown_future_manifest() {
+        let dir = tempdir().expect("manifest directory");
         fs::write(
-            &path,
+            dir.path().join("future.manifest.json"),
             r#"{"lane":"future","governance":"parliament","version":1}"#,
         )
         .expect("write future manifest");
@@ -1929,9 +3053,8 @@ mod tests {
             .insert("parliament".to_owned(), ConfigGovernanceModule::default());
         let baseline =
             LaneManifestRegistry::from_config(&LaneCatalog::default(), &governance, &registry_cfg);
-        let digest = baseline.consensus_policy_digest();
+        assert!(!baseline.has_manifest_source_alias("future"));
 
-        fs::write(&path, b"{not-json").expect("drift manifest after startup");
         let expanded = LaneCatalog::new(
             nonzero!(2_u32),
             vec![
@@ -1946,20 +3069,21 @@ mod tests {
         )
         .expect("expanded catalog");
         let rebound = baseline.rebind(&expanded, &governance);
-        assert_eq!(rebound.consensus_policy_digest(), digest);
-        assert!(rebound.ensure_lane_ready(LaneId::new(1)).is_ok());
         assert_eq!(
             rebound
-                .lane_rules(LaneId::new(1))
-                .expect("frozen future rules")
-                .version,
-            1
+                .ensure_lane_ready(LaneId::new(1))
+                .expect_err("unknown future source must not be retained")
+                .reason(),
+            GovernanceGuardReason::MissingManifest
         );
 
-        let freshly_loaded =
+        let explicitly_reloaded =
             LaneManifestRegistry::from_config(&expanded, &governance, &registry_cfg);
-        assert_ne!(freshly_loaded.consensus_policy_digest(), digest);
-        assert!(freshly_loaded.ensure_lane_ready(LaneId::new(1)).is_err());
+        assert!(
+            explicitly_reloaded
+                .ensure_lane_ready(LaneId::new(1))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2023,49 +3147,32 @@ mod tests {
 
     #[test]
     fn builder_requires_manifest_components() {
-        let err = LaneManifestStatus::builder(
-            LaneId::new(7),
-            "lane".to_string(),
-            DataSpaceId::new(11),
-            LaneVisibility::Public,
-            LaneStorageProfile::default(),
-        )
-        .governance_rules(GovernanceRules::default())
-        .build_ready()
-        .expect_err("missing manifest path should fail");
+        let err = incomplete_status_builder()
+            .governance_rules(GovernanceRules::default())
+            .build_ready()
+            .expect_err("missing manifest path should fail");
         assert_eq!(err, LaneManifestBuilderError::MissingManifestPath);
 
-        let err = LaneManifestStatus::builder(
-            LaneId::new(7),
-            "lane".to_string(),
-            DataSpaceId::new(11),
-            LaneVisibility::Public,
-            LaneStorageProfile::default(),
-        )
-        .manifest_path(PathBuf::from("lane.manifest.json"))
-        .build_ready()
-        .expect_err("missing governance rules should fail");
+        let err = incomplete_status_builder()
+            .manifest_path(PathBuf::from("lane.manifest.json"))
+            .build_ready()
+            .expect_err("missing governance rules should fail");
         assert_eq!(err, LaneManifestBuilderError::MissingGovernanceRules);
     }
 
     #[test]
     fn privacy_commitments_parse_from_manifest() {
-        let manifest = ManifestFile {
-            lane: Some("private".to_string()),
-            governance: Some("council".to_string()),
-            privacy_commitments: Some(vec![ManifestPrivacyCommitment {
-                id: Some(1),
-                scheme: Some("merkle".to_string()),
-                merkle: Some(ManifestMerkleCommitment {
-                    root: Some(
-                        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                            .to_string(),
-                    ),
-                    max_depth: Some(16),
-                }),
-            }]),
-            ..ManifestFile::default()
-        };
+        let manifest = privacy_manifest(ManifestPrivacyCommitment {
+            id: Some(1),
+            scheme: Some("merkle".to_string()),
+            merkle: Some(ManifestMerkleCommitment {
+                root: Some(
+                    "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                ),
+                max_depth: Some(16),
+            }),
+        });
         let parsed = LaneManifestRegistry::parse_privacy_commitments("private", &manifest)
             .expect("commitments parsed");
         assert_eq!(parsed.len(), 1);
@@ -2073,16 +3180,11 @@ mod tests {
 
     #[test]
     fn privacy_commitments_reject_snark_scheme_without_real_verifier() {
-        let manifest = ManifestFile {
-            lane: Some("private".to_string()),
-            governance: Some("council".to_string()),
-            privacy_commitments: Some(vec![ManifestPrivacyCommitment {
-                id: Some(2),
-                scheme: Some("snark".to_string()),
-                merkle: None,
-            }]),
-            ..ManifestFile::default()
-        };
+        let manifest = privacy_manifest(ManifestPrivacyCommitment {
+            id: Some(2),
+            scheme: Some("snark".to_string()),
+            merkle: None,
+        });
         let err = LaneManifestRegistry::parse_privacy_commitments("private", &manifest)
             .expect_err("hash-only SNARK commitments must not be admitted");
         assert!(
@@ -2115,22 +3217,7 @@ mod tests {
 
     #[test]
     fn commitment_only_lane_without_commitments_is_rejected() {
-        let mut statuses = BTreeMap::new();
-        statuses.insert(
-            LaneId::new(1),
-            LaneManifestStatus {
-                lane: LaneId::new(1),
-                alias: "private".to_string(),
-                dataspace: DataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Restricted,
-                storage: LaneStorageProfile::CommitmentOnly,
-                governance: Some("council".to_string()),
-                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
-                governance_rules: Some(GovernanceRules::default()),
-                privacy_commitments: Vec::new(),
-            },
-        );
-        let registry = LaneManifestRegistry::from_statuses(statuses);
+        let registry = commitment_only_registry(LaneId::new(1), Vec::new());
         let err = registry
             .ensure_lane_ready(LaneId::new(1))
             .expect_err("lane should be gated");
@@ -2142,26 +3229,11 @@ mod tests {
 
     #[test]
     fn commitment_only_lane_with_commitments_is_allowed() {
-        let mut statuses = BTreeMap::new();
         let commitment = LanePrivacyCommitment::merkle(
             LaneCommitmentId::new(1),
             MerkleCommitment::from_root_bytes([0xAA; 32], 12),
         );
-        statuses.insert(
-            LaneId::new(2),
-            LaneManifestStatus {
-                lane: LaneId::new(2),
-                alias: "private".to_string(),
-                dataspace: DataSpaceId::UNIVERSAL,
-                visibility: LaneVisibility::Restricted,
-                storage: LaneStorageProfile::CommitmentOnly,
-                governance: Some("council".to_string()),
-                manifest_path: Some(PathBuf::from("/tmp/private.manifest.json")),
-                governance_rules: Some(GovernanceRules::default()),
-                privacy_commitments: vec![commitment],
-            },
-        );
-        let registry = LaneManifestRegistry::from_statuses(statuses);
+        let registry = commitment_only_registry(LaneId::new(2), vec![commitment]);
         assert!(registry.ensure_lane_ready(LaneId::new(2)).is_ok());
     }
 
@@ -2200,23 +3272,10 @@ mod tests {
 
     #[test]
     fn registry_detects_missing_manifest() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "governance".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let registry_cfg = LaneRegistry::default();
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let lane_catalog = governed_lane_catalog("governance", "parliament");
+        let governance = governance_catalog("parliament");
+        let registry =
+            LaneManifestRegistry::from_config(&lane_catalog, &governance, &LaneRegistry::default());
         let err = registry
             .ensure_lane_ready(LaneId::new(0))
             .expect_err("missing manifest should trigger governance guard");
@@ -2226,29 +3285,9 @@ mod tests {
 
     #[test]
     fn registry_loads_present_manifest() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(&path, r#"{"lane":"gov","governance":"parliament"}"#).expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(r#"{"lane":"gov","governance":"parliament"}"#);
+        let registry = fixture.registry();
         assert!(
             registry.ensure_lane_ready(LaneId::new(0)).is_ok(),
             "manifest should satisfy governance guard"
@@ -2263,37 +3302,18 @@ mod tests {
 
     #[test]
     fn registry_rejects_duplicate_manifest_aliases_in_directory() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
+        let fixture = ManifestFixture::new("gov", "parliament");
         fs::write(
-            dir.path().join("gov.manifest.json"),
+            fixture.directory.path().join("gov.manifest.json"),
             r#"{"lane":"gov","governance":"parliament"}"#,
         )
         .expect("write manifest");
         fs::write(
-            dir.path().join("gov.json"),
+            fixture.directory.path().join("gov.json"),
             r#"{"lane":"gov","governance":"parliament"}"#,
         )
         .expect("write duplicate manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = fixture.registry();
         let err = registry
             .ensure_lane_ready(LaneId::new(0))
             .expect_err("duplicate manifest aliases must keep the lane locked");
@@ -2305,20 +3325,8 @@ mod tests {
 
     #[test]
     fn cache_manifest_overrides_primary_directory() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
+        let lane_catalog = governed_lane_catalog("gov", "parliament");
+        let governance = governance_catalog("parliament");
 
         let primary_dir = tempdir().expect("primary manifest directory");
         let cache_dir = tempdir().expect("cache manifest directory");
@@ -2334,13 +3342,11 @@ mod tests {
         )
         .expect("write cache manifest");
 
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(primary_dir.path().to_path_buf()),
-            cache_directory: Some(cache_dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(Some(primary_dir.path()), Some(cache_dir.path())),
+        );
         let status = registry.status(LaneId::new(0)).expect("lane status");
         let rules = status.rules().expect("rules present");
         let expected_ns = Name::from_str("cached").expect("valid namespace");
@@ -2353,16 +3359,7 @@ mod tests {
 
     #[test]
     fn governance_overlay_supplies_missing_module() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "council".to_string(),
-                governance: Some("council".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
+        let lane_catalog = governed_lane_catalog("council", "council");
         let governance = GovernanceCatalog::default();
 
         let cache_dir = tempdir().expect("cache manifest directory");
@@ -2377,13 +3374,11 @@ mod tests {
         )
         .expect("write governance overlay");
 
-        let registry_cfg = LaneRegistry {
-            manifest_directory: None,
-            cache_directory: Some(cache_dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(None, Some(cache_dir.path())),
+        );
         let status = registry.status(LaneId::new(0)).expect("lane status");
         assert!(
             status.rules().is_some(),
@@ -2397,103 +3392,38 @@ mod tests {
 
     #[test]
     fn manifest_rejects_invalid_validator() {
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"not_an_account","peer_id":"{alice_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"not_an_account","peer_id":"{alice_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_quorum_larger_than_validator_set() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}}],"quorum":2}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}}],"quorum":2}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_parses_validators_and_namespaces() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
         let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{
+        fixture.write(&format!(
+            r#"{{
                 "lane": "gov",
                 "governance": "parliament",
                 "validators": [
@@ -2512,15 +3442,8 @@ mod tests {
                     "custom_hook": {{"uri":"https://example.com"}}
                 }}
             }}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_ok());
         let rules = registry
             .lane_rules(LaneId::new(0))
@@ -2564,26 +3487,12 @@ mod tests {
     #[test]
     fn manifest_rejects_duplicate_protected_namespace() {
         crate::test_alias::ensure();
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(
-            &path,
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(
             r#"{"lane":"gov","governance":"parliament","protected_namespaces":[" treasury ","treasury"]}"#,
-        )
-        .expect("write manifest");
-
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("duplicate protected namespace should fail manifest validation");
+        );
+        let err = fixture
+            .validation_error("duplicate protected namespace should fail manifest validation");
         assert!(
             err.contains("duplicate protected namespace"),
             "expected duplicate namespace rejection, got {err}"
@@ -2593,26 +3502,13 @@ mod tests {
     #[test]
     fn manifest_rejects_duplicate_runtime_upgrade_allowed_id() {
         crate::test_alias::ensure();
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
-        fs::write(
-            &path,
+        let fixture = ManifestFixture::new("gov", "parliament");
+        fixture.write(
             r#"{"lane":"gov","governance":"parliament","hooks":{"runtime_upgrade":{"allowed_ids":["upgrade-q1"," upgrade-q1 "]}}}"#,
-        )
-        .expect("write manifest");
-
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("duplicate runtime upgrade allowed id should fail manifest validation");
+        );
+        let err = fixture.validation_error(
+            "duplicate runtime upgrade allowed id should fail manifest validation",
+        );
         assert!(
             err.contains("allowed_ids entries must not duplicate values"),
             "expected duplicate runtime upgrade id rejection, got {err}"
@@ -2640,10 +3536,7 @@ mod tests {
             ],
         )
         .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
+        let governance = governance_catalog("parliament");
 
         let dir = tempdir().expect("tmp dir");
         let alice = account_id_literal(&ALICE_ID);
@@ -2666,12 +3559,11 @@ mod tests {
             let body = manifest_body.replace("%ALIAS%", alias);
             fs::write(&path, body).expect("write manifest");
         }
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        let registry = LaneManifestRegistry::from_config(
+            &lane_catalog,
+            &governance,
+            &registry_config(Some(dir.path()), None),
+        );
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_ok());
         assert!(registry.ensure_lane_ready(LaneId::new(1)).is_ok());
 
@@ -2705,149 +3597,53 @@ mod tests {
     #[test]
     fn manifest_rejects_invalid_validator_torii_url() {
         crate::test_alias::ensure();
-        LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}","torii_url":"not-a-url"}}],"quorum":1}}"#
-            ),
-        )
-        .expect("write manifest");
-        let err = LaneManifestRegistry::validate_manifest(
-            &path,
-            LaneId::new(0),
-            "gov",
-            Some("parliament"),
-            &governance,
-        )
-        .expect_err("invalid torii_url should fail manifest validation");
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}","torii_url":"not-a-url"}}],"quorum":1}}"#
+        ));
+        let err = fixture.validation_error("invalid torii_url should fail manifest validation");
         assert!(err.contains("torii_url"));
     }
 
     #[test]
     fn manifest_rejects_legacy_string_validator_entries() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
-        fs::write(
-            &path,
-            format!(r#"{{"lane":"gov","governance":"parliament","validators":["{alice}"]}}"#),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":["{alice}"]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_duplicate_validator_binding() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
         let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{alice}","peer_id":"{bob_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{alice}","peer_id":"{bob_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 
     #[test]
     fn manifest_rejects_duplicate_peer_binding() {
         crate::test_alias::ensure();
-        let lane_catalog = LaneCatalog::new(
-            nonzero!(1_u32),
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "gov".to_string(),
-                governance: Some("parliament".to_string()),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
-        let mut governance = GovernanceCatalog::default();
-        governance
-            .modules
-            .insert("parliament".to_string(), ConfigGovernanceModule::default());
-        let dir = tempdir().expect("tmp dir");
-        let path = dir.path().join("gov.manifest.json");
+        let fixture = ManifestFixture::new("gov", "parliament");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
         let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        fs::write(
-            &path,
-            format!(
-                r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{bob}","peer_id":"{alice_peer}"}}]}}"#
-            ),
-        )
-        .expect("write manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(path.parent().unwrap().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-
-        let registry = LaneManifestRegistry::from_config(&lane_catalog, &governance, &registry_cfg);
+        fixture.write(&format!(
+            r#"{{"lane":"gov","governance":"parliament","validators":[{{"validator":"{alice}","peer_id":"{alice_peer}"}},{{"validator":"{bob}","peer_id":"{alice_peer}"}}]}}"#
+        ));
+        let registry = fixture.registry();
         assert!(registry.ensure_lane_ready(LaneId::new(0)).is_err());
     }
 }

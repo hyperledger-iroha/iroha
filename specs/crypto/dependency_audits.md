@@ -9,7 +9,7 @@
 - **Review checkpoints:**
   - Verified hash output against the Wycheproof suite and TC26 fixtures via
     `cargo test -p iroha_crypto --features gost` (see `crates/iroha_crypto/tests/gost_wycheproof.rs`).
-  - `cargo bench -p iroha_crypto --bench gost_sign --features gost`
+  - `cargo bench -p iroha_crypto --bench gost_sign --features dev-tools --features gost`
     exercises Ed25519/Secp256k1 alongside every TC26 curve with the current dependency.
   - `cargo run -p iroha_crypto --bin gost_perf_check --features gost,dev-tools`
     compares the fresher measurements against the checked-in medians (use `--summary-only` in CI, add

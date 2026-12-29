@@ -8,7 +8,6 @@ fn tag_roundtrip_rejects_another_height() {
         Err(V2RunnerError::StaleTag)
     ));
 }
-
 fn proposal_owner(
     context: &wire::HeightContext,
     tag: EventTag,
@@ -30,7 +29,6 @@ fn proposal_owner(
         decided_subject,
     }
 }
-
 fn proposal_subject(label: &[u8]) -> wire::BlockSubject {
     wire::BlockSubject {
         parent_block_hash: None,
@@ -38,7 +36,6 @@ fn proposal_subject(label: &[u8]) -> wire::BlockSubject {
         payload_hash: Hash::new(&[label, b" payload"].concat()),
     }
 }
-
 #[test]
 fn locked_body_recovery_is_independent_of_reproposal_gates() {
     let (context, _) = context();
@@ -55,7 +52,6 @@ fn locked_body_recovery_is_independent_of_reproposal_gates() {
         LocalProposalDirective::for_test(tag, leader, Some(locked_round), Some(subject), None);
     let owner = LocalProposalOwner::from(directive);
     let expected_request = Some((tag, locked_round, subject));
-
     for (local_validator, attempted, can_admit) in [
         (nonleader, None, true),
         (leader, Some(owner), true),
@@ -68,11 +64,9 @@ fn locked_body_recovery_is_independent_of_reproposal_gates() {
             "body recovery must survive every local reproposal gate"
         );
     }
-
     let eligible = locked_body_recovery_plan(directive, leader, None, true);
     assert_eq!(eligible.request, expected_request);
     assert!(eligible.may_repropose);
-
     let decided = LocalProposalDirective::for_test(
         tag,
         leader,
@@ -88,7 +82,6 @@ fn locked_body_recovery_is_independent_of_reproposal_gates() {
         }
     );
 }
-
 #[test]
 fn same_tag_higher_lock_retires_all_local_proposal_owners() {
     let (context, _) = context();
@@ -114,16 +107,13 @@ fn same_tag_higher_lock_retires_all_local_proposal_owners() {
         }),
         global_selection: None,
     };
-
     state.reconcile(owner_b);
-
     assert!(state.attempted.is_none());
     assert!(state.submitted.is_none());
     assert!(state.non_empty_retry.is_none());
     assert!(state.candidate_work_wait.is_none());
     assert!(state.pending_events.is_none());
 }
-
 #[test]
 fn deferred_autonomous_work_timeout_arms_only_a_non_empty_retry() {
     let (context, _) = context();
@@ -136,7 +126,6 @@ fn deferred_autonomous_work_timeout_arms_only_a_non_empty_retry() {
     let started_at = Instant::now();
     let wait_bound = Duration::from_secs(2);
     let mut state = LocalProposalState::default();
-
     state.defer_candidate_work(owner, started_at, wait_bound);
     assert_eq!(state.non_empty_retry, None);
     assert!(
@@ -144,14 +133,12 @@ fn deferred_autonomous_work_timeout_arms_only_a_non_empty_retry() {
             .candidate_work_wait
             .is_some_and(|wait| wait.owner == owner && wait.started_at == started_at)
     );
-
     let expired_at = started_at
         .checked_add(wait_bound)
         .expect("fixture wait deadline is representable");
     state.defer_candidate_work(owner, expired_at, wait_bound);
     assert_eq!(state.non_empty_retry, Some(owner));
     assert!(state.candidate_work_wait.is_none());
-
     state.defer_candidate_work(owner, expired_at, wait_bound);
     assert_eq!(
         state.non_empty_retry,
@@ -159,7 +146,6 @@ fn deferred_autonomous_work_timeout_arms_only_a_non_empty_retry() {
         "repeated timeout handling must retain the same single retry"
     );
     assert!(state.candidate_work_wait.is_none());
-
     assert!(state.retire_unsubmitted_non_empty_retry(owner));
     assert_eq!(state.non_empty_retry, None);
     state.defer_candidate_work(owner, expired_at, wait_bound);
@@ -174,7 +160,6 @@ fn deferred_autonomous_work_timeout_arms_only_a_non_empty_retry() {
         "a consumed retry cannot be retired twice"
     );
 }
-
 #[test]
 fn first_same_subject_lock_preserves_pending_local_proposal_events() {
     let (context, _) = context();
@@ -192,9 +177,7 @@ fn first_same_subject_lock_preserves_pending_local_proposal_events() {
         }),
         ..LocalProposalState::default()
     };
-
     state.reconcile(locked);
-
     assert_eq!(state.attempted, Some(locked));
     assert_eq!(state.submitted, Some((locked, subject)));
     assert!(
@@ -204,7 +187,6 @@ fn first_same_subject_lock_preserves_pending_local_proposal_events() {
             .is_some_and(|pending| { pending.owner == locked && pending.subject == subject })
     );
 }
-
 #[test]
 fn higher_same_subject_lock_retires_prior_origin_work() {
     let (context, _) = context();
@@ -222,15 +204,12 @@ fn higher_same_subject_lock_retires_prior_origin_work() {
         }),
         ..LocalProposalState::default()
     };
-
     assert_ne!(lower, higher);
     state.reconcile(higher);
-
     assert!(state.attempted.is_none());
     assert!(state.submitted.is_none());
     assert!(state.pending_events.is_none());
 }
-
 #[test]
 fn first_same_subject_lock_from_prior_view_retires_unlocked_work() {
     let (context, _) = context();
@@ -248,14 +227,11 @@ fn first_same_subject_lock_from_prior_view_retires_unlocked_work() {
         }),
         ..LocalProposalState::default()
     };
-
     state.reconcile(locked);
-
     assert!(state.attempted.is_none());
     assert!(state.submitted.is_none());
     assert!(state.pending_events.is_none());
 }
-
 #[test]
 fn late_old_rejection_cannot_arm_non_empty_retry_for_replacement_lock() {
     let (context, _) = context();
@@ -273,27 +249,23 @@ fn late_old_rejection_cannot_arm_non_empty_retry_for_replacement_lock() {
         submitted: Some((owner_a, subject_a)),
         ..LocalProposalState::default()
     };
-
     assert_eq!(
         state.handle_validation_rejection(owner_b, proposal_round, proposal_round, subject_a,),
         LocalValidationDisposition::Ignored
     );
     assert_eq!(state.non_empty_retry, None);
-
     state.submitted = Some((owner_b, subject_b));
     assert_eq!(
         state.handle_validation_rejection(owner_b, proposal_round, proposal_round, subject_b,),
         LocalValidationDisposition::RetryNonEmpty
     );
     assert_eq!(state.non_empty_retry, Some(owner_b));
-
     state.submitted = Some((owner_b, subject_b));
     assert_eq!(
         state.handle_validation_rejection(owner_b, proposal_round, proposal_round, subject_b,),
         LocalValidationDisposition::FatalNonEmpty
     );
 }
-
 #[test]
 fn decision_retires_local_work_before_prepared_delivery() {
     let (context, _) = context();
@@ -313,13 +285,11 @@ fn decision_retires_local_work_before_prepared_delivery() {
         }),
         global_selection: None,
     };
-
     assert!(state.take_prepared_events(decided, tag, subject).is_none());
     assert!(state.attempted.is_none());
     assert!(state.submitted.is_none());
     assert!(state.pending_events.is_none());
 }
-
 #[test]
 fn height_one_proposal_projects_staged_genesis_to_resultless_wire() {
     let key_pair = KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519)
@@ -343,7 +313,6 @@ fn height_one_proposal_projects_staged_genesis_to_resultless_wire() {
     assert!(staged.has_results());
     assert!(!staged.is_resultless_proposal());
     assert!(staged.header().result_merkle_root().is_some());
-
     let staged_header_hash = staged.header().hash();
     let staged_hash = staged.hash();
     let staged_signatures = staged.signatures().cloned().collect::<Vec<_>>();
@@ -352,7 +321,6 @@ fn height_one_proposal_projects_staged_genesis_to_resultless_wire() {
     let wire =
         canonical_height_one_proposal_wire(&staged).expect("encode canonical height-one proposal");
     let proposal = decode_framed_signed_block(&wire).expect("decode height-one proposal");
-
     assert!(proposal.is_resultless_proposal());
     assert!(!proposal.has_results());
     assert!(proposal.header().result_merkle_root().is_none());
@@ -381,7 +349,6 @@ fn height_one_proposal_projects_staged_genesis_to_resultless_wire() {
             .expect("hash canonical staged-genesis proposal"),
     );
 }
-
 #[test]
 fn exact_locked_body_is_reencoded_at_the_reproposal_round_without_byte_drift() {
     let (context, _) = context();
@@ -404,7 +371,6 @@ fn exact_locked_body_is_reencoded_at_the_reproposal_round_without_byte_drift() {
         payload_hash: Hash::new(&canonical_wire),
     };
     let tag = EventTag::new(context.height, 3, Generation::new(17));
-
     let encoded = encode_exact_local_body(&context, tag, Some(locked_subject), &canonical_wire)
         .expect("encode unchanged locked body at the reproposal round");
     assert_eq!(
@@ -414,16 +380,14 @@ fn exact_locked_body_is_reencoded_at_the_reproposal_round_without_byte_drift() {
     assert_eq!(encoded.manifest().subject, locked_subject);
     let (_, chunks) = encoded.into_parts();
     assert_eq!(chunks.concat(), canonical_wire);
-
     let foreign_subject = proposal_subject(b"foreign locked subject");
     assert!(matches!(
         encode_exact_local_body(&context, tag, Some(foreign_subject), &canonical_wire,),
         Err(V2RunnerError::LockedBodyMismatch)
     ));
 }
-
 #[test]
-fn replayed_proposal_sign_reserves_only_the_exact_current_lock_owner() {
+fn recovered_lifecycle_proposal_attempt_binds_only_the_exact_current_lock_owner() {
     let (context, _) = context();
     let tag = EventTag::new(context.height, 3, Generation::new(9));
     let round = wire::ConsensusRound {
@@ -431,47 +395,11 @@ fn replayed_proposal_sign_reserves_only_the_exact_current_lock_owner() {
         height: context.height,
         view: tag.view(),
     };
-    let body = b"replayed proposal payload";
     let subject = wire::BlockSubject {
         parent_block_hash: None,
         block_hash: HashOf::from_untyped_unchecked(Hash::new(b"replayed proposal block")),
-        payload_hash: Hash::new(body),
+        payload_hash: Hash::new(b"replayed proposal payload"),
     };
-    let manifest = encode_payload(&context, round, subject, body)
-        .expect("encode replayed proposal fixture payload")
-        .manifest()
-        .clone();
-    let proposal = wire::Proposal {
-        round,
-        proposer: context.leader(round.view),
-        subject,
-        manifest,
-        justification: wire::ProposalJustification::ParentCommit(wire::ParentCommitJustification {
-            certificate: None,
-        }),
-        signature: Vec::new(),
-    };
-    let effects = [
-        AdapterEffect::Broadcast(wire::ConsensusMessageV2::new(
-            wire::ConsensusMessageV2Payload::Proposal(proposal.clone()),
-        )),
-        AdapterEffect::Sign {
-            tag,
-            request: SignRequest::Proposal(proposal),
-        },
-    ];
-
-    let replayed = replayed_proposal_sign(&effects).expect("extract exact replay owner");
-    assert_eq!(
-        replayed,
-        ReplayedProposalSign {
-            tag,
-            round,
-            subject,
-        }
-    );
-    assert_eq!(replayed_proposal_sign(&effects[..1]), None);
-    assert_eq!(replayed_proposal_sign(&[]), None);
 
     let directive = |locked_subject: Option<wire::BlockSubject>,
                      decided_subject: Option<wire::BlockSubject>| {
@@ -488,46 +416,40 @@ fn replayed_proposal_sign_reserves_only_the_exact_current_lock_owner() {
         )
     };
     let unlocked = directive(None, None);
+    let recovered =
+        super::super::v2::RecoveredLifecycleLocalProposalAttemptV1::for_test(tag, round, subject);
+    assert!(recovered.exactly_matches_directive(unlocked));
     assert_eq!(
-        LocalProposalState::from_replayed_proposal(Some(replayed), unlocked).attempted,
+        LocalProposalState::from_recovered_lifecycle_attempt(true, unlocked).attempted,
         Some(LocalProposalOwner::from(unlocked))
     );
-
-    let exact_lock = directive(Some(subject), None);
-    assert_eq!(
-        LocalProposalState::from_replayed_proposal(Some(replayed), exact_lock).attempted,
-        Some(LocalProposalOwner::from(exact_lock)),
-        "the exact replayed subject owns current locked-body work"
+    assert!(
+        LocalProposalState::from_recovered_lifecycle_attempt(false, unlocked)
+            .attempted
+            .is_none()
     );
+    let mut setup = ProductionLifecyclePreActivationRunnerBorrowV1::for_test();
+    assert!(setup.bind_recovered_local_proposal(unlocked));
+    assert!(
+        !setup.bind_recovered_local_proposal(unlocked),
+        "a second bind must reject the already-owned runner state"
+    );
+    assert!(setup.already_attempted(unlocked));
+    let exact_lock = directive(Some(subject), None);
+    assert!(recovered.exactly_matches_directive(exact_lock));
 
     let foreign_lock = directive(Some(proposal_subject(b"foreign replay lock")), None);
-    assert!(
-        LocalProposalState::from_replayed_proposal(Some(replayed), foreign_lock)
-            .attempted
-            .is_none(),
-        "an equal-tag proposal for another subject cannot reserve the current lock owner"
+    assert!(!recovered.exactly_matches_directive(foreign_lock));
+    let mismatched_round = super::super::v2::RecoveredLifecycleLocalProposalAttemptV1::for_test(
+        tag,
+        wire::ConsensusRound { view: 2, ..round },
+        subject,
     );
-
-    let mismatched_round = ReplayedProposalSign {
-        round: wire::ConsensusRound { view: 2, ..round },
-        ..replayed
-    };
-    assert!(
-        LocalProposalState::from_replayed_proposal(Some(mismatched_round), unlocked)
-            .attempted
-            .is_none(),
-        "the replayed proposal round must match its reducer tag"
-    );
+    assert!(!mismatched_round.exactly_matches_directive(unlocked));
 
     let decided = directive(Some(subject), Some(subject));
-    assert!(
-        LocalProposalState::from_replayed_proposal(Some(replayed), decided)
-            .attempted
-            .is_none(),
-        "a decision retires every replayed proposal reservation"
-    );
+    assert!(!recovered.exactly_matches_directive(decided));
 }
-
 #[test]
 fn outer_ingress_batch_services_completions_and_runtime_before_every_ingress() {
     let (context, _) = context();
@@ -563,7 +485,6 @@ fn outer_ingress_batch_services_completions_and_runtime_before_every_ingress() {
         "a zero-sized batch still owes completion and runtime service opportunities"
     );
 }
-
 #[test]
 fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests() {
     let (context, keys) = context();
@@ -604,7 +525,6 @@ fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests()
         },
     );
     assert!(v2_payload_is_terminal_reducer_control(&response));
-
     let manifest = encode_payload(&context, round, subject, &body)
         .expect("encode terminal body fixture payload")
         .manifest()
@@ -612,7 +532,6 @@ fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests()
     assert!(!v2_payload_is_terminal_reducer_control(
         &wire::ConsensusMessageV2Payload::PayloadManifest(manifest)
     ));
-
     let exact_request = wire::CertifiedBodyRequest {
         round,
         subject,
@@ -625,7 +544,6 @@ fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests()
         Some(subject),
         context.height,
     ));
-
     let losing_subject = wire::BlockSubject {
         block_hash: HashOf::from_untyped_unchecked(Hash::new(b"losing terminal block")),
         ..subject
@@ -638,7 +556,6 @@ fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests()
         Some(subject),
         context.height,
     ));
-
     losing_request.round.height = context.height.saturating_sub(1);
     losing_request.certificate.round.height = losing_request.round.height;
     losing_request.certificate.proposal_round.height = losing_request.round.height;
@@ -648,7 +565,6 @@ fn terminal_ingress_discards_commit_discovery_and_losing_current_body_requests()
         context.height,
     ));
 }
-
 #[test]
 fn finalized_rollover_closes_ingress_before_successor_replay() {
     let ready = AtomicBool::new(true);
@@ -664,6 +580,114 @@ fn finalized_rollover_closes_ingress_before_successor_replay() {
         Err(FairV2IngressPushError::Closed(_))
     ));
 }
+#[test]
+fn lifecycle_preactivation_recovery_aperture_borrows_exact_future_activation() {
+    let _status_guard = super::super::status::rbc_status_test_guard();
+    super::super::status::clear_v2_status();
+    let configured_ingress = || {
+        let ingress = Arc::new(FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0));
+        ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure preactivation recovery ingress");
+        ingress
+    };
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let ingress = configured_ingress();
+    let mut activation = ProductionLifecycleRunnerActivationV1::current_height_for_test(
+        Arc::clone(&ready),
+        Arc::clone(&ingress),
+    );
+    let aperture = activation
+        .open_canonical_recovery_ingress(&ingress)
+        .expect("borrow exact ordinary activation ingress");
+    assert!(ready.load(Ordering::Acquire));
+    assert!(ingress.state.lock().open);
+    assert!(std::ptr::eq(aperture.ingress(), ingress.as_ref()));
+    assert!(aperture.close_and_verify());
+    assert!(!ready.load(Ordering::Acquire));
+    assert!(!ingress.state.lock().open);
+    assert!(super::super::status::v2_status().is_none());
+
+    let complete_tip_ready = Arc::new(AtomicBool::new(false));
+    let complete_tip_ingress = configured_ingress();
+    let mut complete_tip = ProductionLifecycleCompleteTipRunnerActivationV1::for_test(
+        Arc::clone(&complete_tip_ready),
+        Arc::clone(&complete_tip_ingress),
+    );
+    {
+        let aperture = complete_tip
+            .open_canonical_recovery_ingress(&complete_tip_ingress)
+            .expect("borrow exact CompleteTip activation ingress");
+        assert!(complete_tip_ready.load(Ordering::Acquire));
+        assert!(aperture.ingress().state.lock().open);
+    }
+    assert!(!complete_tip_ready.load(Ordering::Acquire));
+    assert!(!complete_tip_ingress.state.lock().open);
+    assert!(super::super::status::v2_status().is_none());
+    complete_tip
+        .retire_unpublished(&complete_tip_ingress)
+        .expect("retire unpublished CompleteTip activation");
+
+    let pending_ready = Arc::new(AtomicBool::new(false));
+    let pending_ingress = configured_ingress();
+    let mut pending = ProductionLifecyclePendingKuraRunnerActivationV1::for_test(
+        Arc::clone(&pending_ready),
+        Arc::clone(&pending_ingress),
+    );
+    {
+        let aperture = pending
+            .open_canonical_recovery_ingress(&pending_ingress)
+            .expect("borrow exact pending-Kura activation ingress");
+        assert!(pending_ready.load(Ordering::Acquire));
+        assert!(aperture.ingress().state.lock().open);
+    }
+    assert!(!pending_ready.load(Ordering::Acquire));
+    assert!(!pending_ingress.state.lock().open);
+    assert!(super::super::status::v2_status().is_none());
+    pending
+        .retire_unpublished(&pending_ingress)
+        .expect("retire unpublished pending-Kura activation");
+
+    let foreign = configured_ingress();
+    assert!(matches!(
+        activation.open_canonical_recovery_ingress(&foreign),
+        Err(V2RunnerError::LifecycleActivationIngressMismatch)
+    ));
+    assert!(!ready.load(Ordering::Acquire));
+    assert!(!ingress.state.lock().open);
+    activation
+        .retire_unpublished(&ingress)
+        .expect("retire exact unpublished ordinary activation after rejection");
+}
+
+#[test]
+fn pending_kura_runner_activation_publishes_current_height_without_successor_authority() {
+    let _status_guard = super::super::status::rbc_status_test_guard();
+    super::super::status::clear_v2_status();
+    let (context, _) = context();
+    let ready = Arc::new(AtomicBool::new(false));
+    let ingress = Arc::new(FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0));
+    ingress
+        .configure_roster(std::iter::empty())
+        .expect("configure pending-Kura activation ingress");
+    let activation = ProductionLifecyclePendingKuraRunnerActivationV1::for_test(
+        Arc::clone(&ready),
+        Arc::clone(&ingress),
+    );
+    let expected = runner_status(&context);
+    let activated = activation
+        .open_and_publish_recovered_height(&ingress, expected.clone())
+        .expect("publish recovered current-height status without successor authority");
+    assert!(ready.load(Ordering::Acquire));
+    assert!(ingress.state.lock().open);
+    assert_eq!(super::super::status::v2_status(), Some(expected));
+
+    drop(activated);
+    assert!(!ready.load(Ordering::Acquire));
+    assert!(!ingress.state.lock().open);
+    super::super::status::clear_v2_status();
+}
 
 #[test]
 fn synthesized_durable_rollover_contract_allows_successor_after_dead_target_handoff() {
@@ -675,7 +699,6 @@ fn synthesized_durable_rollover_contract_allows_successor_after_dead_target_hand
     super::super::status::clear_v2_status();
     let context = super::super::v2_worker::tests::production_output_handoff_with_dead_target();
     publish_applied_runner_status(&context);
-
     let predecessor = test_predecessor(&context, b"dead target rollover");
     let construction =
         PendingSuccessorConstruction::begin(predecessor).expect("begin successor handoff");
@@ -706,7 +729,6 @@ fn synthesized_durable_rollover_contract_allows_successor_after_dead_target_hand
         ))
         .expect("bind exact predecessor authority");
     let output_guard = ConsensusOutputGuard::isolated();
-
     open_ingress_for_active_height(
         output_guard.as_ref(),
         &ready,
@@ -714,7 +736,6 @@ fn synthesized_durable_rollover_contract_allows_successor_after_dead_target_hand
         Some((activation, successor.clone())),
     )
     .expect("dead-target durable handoff permits successor activation");
-
     assert!(ready.load(Ordering::Acquire));
     let active = super::super::status::v2_status().expect("active successor status");
     assert_eq!(active.height, successor.height);
@@ -729,7 +750,6 @@ fn synthesized_durable_rollover_contract_allows_successor_after_dead_target_hand
     close_ingress_for_rollover(&ready, &ingress);
     super::super::status::clear_v2_status();
 }
-
 #[test]
 fn successor_activation_is_published_only_after_ingress_is_open() {
     let _guard = super::super::status::rbc_status_test_guard();
@@ -766,7 +786,6 @@ fn successor_activation_is_published_only_after_ingress_is_open() {
         ),
         "closed ingress must precede activation publication"
     );
-
     let mut successor_context = context.clone();
     successor_context.height += 1;
     let mut successor = runner_status(&successor_context);
@@ -796,7 +815,6 @@ fn successor_activation_is_published_only_after_ingress_is_open() {
         Some((activation, successor.clone())),
     )
     .expect("open ingress and publish one activation");
-
     assert!(ready.load(Ordering::Acquire));
     ingress
         .try_push(InboundBlockMessage::new(valid_ingress_probe(), None))
@@ -816,7 +834,6 @@ fn successor_activation_is_published_only_after_ingress_is_open() {
     assert_eq!(marker.round.height, successor.height);
     close_ingress_for_rollover(&ready, &ingress);
     super::super::status::clear_v2_status();
-
     publish_applied_runner_status(&context);
     let predecessor = test_predecessor(&context, b"foreign successor context");
     let construction =
@@ -868,7 +885,6 @@ fn successor_activation_is_published_only_after_ingress_is_open() {
     );
     super::super::status::clear_v2_status();
 }
-
 #[test]
 fn complete_tip_recovery_requires_authenticated_predecessor_retirement() {
     let _guard = super::super::status::rbc_status_test_guard();
@@ -880,18 +896,15 @@ fn complete_tip_recovery_requires_authenticated_predecessor_retirement() {
         .configure_roster(std::iter::empty())
         .expect("configure untrusted test lane");
     let directory = TempDir::new().expect("temporary unretired CompleteTip lifecycle root");
-
     let mut successor_context = parent_context.clone();
     successor_context.height += 1;
     let error = PendingSuccessorActivation::recovered(
-        RecoveredSuccessorActivationAuthority::CompleteTip(
-            test_recovered_complete_tip_authority(
-                &parent_context,
-                successor_context.id(),
-                b"exact recovered successor context",
-                directory.path(),
-            ),
-        ),
+        RecoveredSuccessorActivationAuthority::CompleteTip(test_recovered_complete_tip_authority(
+            &parent_context,
+            successor_context.id(),
+            b"exact recovered successor context",
+            directory.path(),
+        )),
         &keys[0],
     )
     .expect_err("CompleteTip cannot form activation before exact predecessor retirement");
@@ -906,14 +919,217 @@ fn complete_tip_recovery_requires_authenticated_predecessor_retirement() {
     );
     assert!(
         matches!(
-            ingress.push(missing_ancestry_response(6)),
+            ingress.try_push(InboundBlockMessage::new(valid_ingress_probe(), None)),
             Err(FairV2IngressPushError::Closed(_))
         ),
         "unretired CompleteTip recovery must leave ingress closed"
     );
     super::super::status::clear_v2_status();
+    #[cfg(feature = "bls")]
+    {
+        let successor_status = |context: &wire::HeightContext| {
+            let mut status = runner_status(context);
+            status.liveness.generation = context.height;
+            status.liveness.last_progress = Some(wire::SumeragiV2ProgressTransitionStatus {
+                generation: status.liveness.generation,
+                round: wire::ConsensusRound {
+                    context_id: status.height_context_id,
+                    height: status.height,
+                    view: status.view,
+                },
+                transition: wire::SumeragiV2ProgressTransition::SuccessorHeightActivated,
+                age_ms: 0,
+            });
+            status
+        };
+        let (_kura, _predecessor_root, exact_context, retirement) =
+            super::super::v2_first_release_recovery::complete_tip_restart_activation_fixture();
+        let activation = PendingSuccessorActivation::RecoveredCompleteTip {
+            authority: retirement,
+        };
+        activation
+            .preflight_recovered_startup()
+            .expect("exact retired CompleteTip reauthenticates its H+1 ledger");
+        let exact_ready = AtomicBool::new(false);
+        let exact_ingress = FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0);
+        exact_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure exact restart ingress");
+        let exact_output_guard = ConsensusOutputGuard::isolated();
+        open_ingress_for_active_height(
+            exact_output_guard.as_ref(),
+            &exact_ready,
+            &exact_ingress,
+            Some((activation, successor_status(&exact_context))),
+        )
+        .expect("exact retired CompleteTip publishes its authenticated successor");
+        assert!(exact_ready.load(Ordering::Acquire));
+        assert!(!exact_output_guard.restart_required());
+        let published = super::super::status::v2_status()
+            .expect("exact CompleteTip restart publishes H+1 status");
+        assert_eq!(published.height_context_id, exact_context.id());
+        assert_eq!(published.height, exact_context.height);
+        assert_eq!(published.last_committed_height + 1, published.height);
+        close_ingress_for_rollover(&exact_ready, &exact_ingress);
+        super::super::status::clear_v2_status();
+        let (_kura, _predecessor_root, typed_context, retirement) =
+            super::super::v2_lifecycle_coordinator::complete_tip_restart_activation_fixture();
+        let typed_ready = Arc::new(AtomicBool::new(false));
+        let typed_ingress = Arc::new(FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0));
+        typed_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure typed CompleteTip activation ingress");
+        let typed_activation = ProductionLifecycleCompleteTipRunnerActivationV1::for_test(
+            Arc::clone(&typed_ready),
+            Arc::clone(&typed_ingress),
+        );
+        let activated = typed_activation
+            .open_and_publish(&typed_ingress, retirement, successor_status(&typed_context))
+            .expect("typed CompleteTip activation retains retirement through publication");
+        assert!(typed_ready.load(Ordering::Acquire));
+        assert_eq!(
+            super::super::status::v2_status()
+                .expect("typed CompleteTip activation publishes H+1")
+                .height_context_id,
+            typed_context.id()
+        );
+        drop(activated);
+        assert!(!typed_ready.load(Ordering::Acquire));
+        assert!(!typed_ingress.state.lock().open);
+        super::super::status::clear_v2_status();
+        let (_kura, _predecessor_root, invalid_context, retirement) =
+            super::super::v2_lifecycle_coordinator::complete_tip_restart_activation_fixture();
+        let invalid_ready = Arc::new(AtomicBool::new(true));
+        let invalid_ingress = Arc::new(FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0));
+        invalid_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure invalid CompleteTip activation ingress");
+        invalid_ingress
+            .open()
+            .expect("open stale CompleteTip activation ingress");
+        let invalid_activation = ProductionLifecycleCompleteTipRunnerActivationV1::for_test(
+            Arc::clone(&invalid_ready),
+            Arc::clone(&invalid_ingress),
+        );
+        let mut invalid_status = successor_status(&invalid_context);
+        invalid_status.last_committed_height = invalid_status.height;
+        assert!(matches!(
+            invalid_activation.open_and_publish(&invalid_ingress, retirement, invalid_status),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        assert!(!invalid_ready.load(Ordering::Acquire));
+        assert!(!invalid_ingress.state.lock().open);
+        let (drift_kura, _predecessor_root, drift_context, retirement) =
+            super::super::v2_first_release_recovery::complete_tip_restart_activation_fixture();
+        let successor_ledger = drift_kura
+            .sumeragi_v2_storage_root()
+            .join("lifecycle-v1")
+            .join(hex::encode(drift_context.id().0.as_ref()))
+            .join("lifecycle-ledger-v1.norito");
+        std::fs::write(&successor_ledger, b"replaced successor frame")
+            .expect("replace the successor frame after retirement authentication");
+        let drift_activation = PendingSuccessorActivation::RecoveredCompleteTip {
+            authority: retirement,
+        };
+        assert!(matches!(
+            drift_activation.preflight_recovered_startup(),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        let drift_ready = AtomicBool::new(false);
+        let drift_ingress = FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0);
+        drift_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure drifted restart ingress");
+        let drift_output_guard = ConsensusOutputGuard::isolated();
+        assert!(matches!(
+            open_ingress_for_active_height(
+                drift_output_guard.as_ref(),
+                &drift_ready,
+                &drift_ingress,
+                Some((drift_activation, successor_status(&drift_context))),
+            ),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        assert!(!drift_ready.load(Ordering::Acquire));
+        assert!(drift_output_guard.restart_required());
+        assert!(drift_output_guard.acquire().is_none());
+        assert!(super::super::status::v2_status().is_none());
+        let (predecessor_kura, predecessor_root, predecessor_context, retirement) =
+            super::super::v2_first_release_recovery::complete_tip_restart_activation_fixture();
+        let predecessor_ledger = predecessor_root.join("lifecycle-ledger-v1.norito");
+        std::fs::write(&predecessor_ledger, b"replaced predecessor frame")
+            .expect("replace the predecessor frame after retirement authentication");
+        let predecessor_activation = PendingSuccessorActivation::RecoveredCompleteTip {
+            authority: retirement,
+        };
+        assert!(matches!(
+            predecessor_activation.preflight_recovered_startup(),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        let predecessor_ready = AtomicBool::new(false);
+        let predecessor_ingress = FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0);
+        predecessor_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure predecessor-drift restart ingress");
+        let predecessor_output_guard = ConsensusOutputGuard::isolated();
+        assert!(matches!(
+            open_ingress_for_active_height(
+                predecessor_output_guard.as_ref(),
+                &predecessor_ready,
+                &predecessor_ingress,
+                Some((
+                    predecessor_activation,
+                    successor_status(&predecessor_context),
+                )),
+            ),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        assert!(!predecessor_ready.load(Ordering::Acquire));
+        assert!(predecessor_output_guard.restart_required());
+        assert!(predecessor_output_guard.acquire().is_none());
+        assert!(super::super::status::v2_status().is_none());
+        drop(predecessor_kura);
+        let (_foreign_kura, _predecessor_root, foreign_context, retirement) =
+            super::super::v2_first_release_recovery::complete_tip_restart_activation_fixture();
+        let mut foreign_status = successor_status(&foreign_context);
+        let foreign_context_id =
+            wire::HeightContextId(HashOf::<wire::HeightContext>::from_untyped_unchecked(
+                Hash::new(b"foreign CompleteTip restart successor"),
+            ));
+        foreign_status.height_context_id = foreign_context_id;
+        foreign_status
+            .liveness
+            .last_progress
+            .as_mut()
+            .expect("successor activation marker")
+            .round
+            .context_id = foreign_context_id;
+        let foreign_ready = AtomicBool::new(false);
+        let foreign_ingress = FairV2Ingress::new(1, 1024 * 1024, 1024 * 1024, 0, 0);
+        foreign_ingress
+            .configure_roster(std::iter::empty())
+            .expect("configure foreign-context restart ingress");
+        let foreign_output_guard = ConsensusOutputGuard::isolated();
+        assert!(matches!(
+            open_ingress_for_active_height(
+                foreign_output_guard.as_ref(),
+                &foreign_ready,
+                &foreign_ingress,
+                Some((
+                    PendingSuccessorActivation::RecoveredCompleteTip {
+                        authority: retirement,
+                    },
+                    foreign_status,
+                )),
+            ),
+            Err(V2RunnerError::CompleteTipSuccessorAuthorityInvalid { .. })
+        ));
+        assert!(!foreign_ready.load(Ordering::Acquire));
+        assert!(foreign_output_guard.restart_required());
+        assert!(foreign_output_guard.acquire().is_none());
+        assert!(super::super::status::v2_status().is_none());
+    }
 }
-
 #[test]
 fn successor_construction_rejects_foreign_same_height_predecessor_authority() {
     let _guard = super::super::status::rbc_status_test_guard();
@@ -924,7 +1140,6 @@ fn successor_construction_rejects_foreign_same_height_predecessor_authority() {
     let foreign = test_predecessor(&context, b"foreign same-height predecessor");
     assert_eq!(expected.height(), foreign.height());
     assert_ne!(expected, foreign);
-
     let construction =
         PendingSuccessorConstruction::begin(expected).expect("begin exact predecessor handoff");
     let mut successor_context = context.clone();
@@ -946,7 +1161,6 @@ fn successor_construction_rejects_foreign_same_height_predecessor_authority() {
     );
     super::super::status::clear_v2_status();
 }
-
 #[test]
 fn successor_startup_failure_stays_running_and_fails_closed_without_activation() {
     let _guard = super::super::status::rbc_status_test_guard();
@@ -964,7 +1178,6 @@ fn successor_startup_failure_stays_running_and_fails_closed_without_activation()
         .configure_roster(std::iter::empty())
         .expect("configure untrusted test lane");
     let output_guard = ConsensusOutputGuard::isolated();
-
     // Force the real adapter constructor to fail on an existing directory
     // where it requires a WAL file. Runtime, service, and later startup
     // failures return through the same armed token/runner-guard boundary.
@@ -998,7 +1211,6 @@ fn successor_startup_failure_stays_running_and_fails_closed_without_activation()
     );
     drop(activation);
     drop(failure_guard);
-
     assert!(output_guard.restart_required());
     assert!(!ready.load(Ordering::Acquire));
     assert!(matches!(
@@ -1022,13 +1234,11 @@ fn successor_startup_failure_stays_running_and_fails_closed_without_activation()
     );
     super::super::status::clear_v2_status();
 }
-
 #[test]
 fn status_guard_retains_failure_snapshot_and_clears_clean_shutdown() {
     let _guard = super::super::status::rbc_status_test_guard();
     super::super::status::clear_v2_status();
     let (context, _) = context();
-
     let failure_status_guard = V2StatusClearGuard::new();
     publish_applied_runner_status(&context);
     super::super::status::mark_v2_restart_required();
@@ -1036,14 +1246,12 @@ fn status_guard_retains_failure_snapshot_and_clears_clean_shutdown() {
     let retained = super::super::status::v2_status().expect("retained failure snapshot");
     assert_eq!(retained.height, context.height);
     assert!(retained.restart_required);
-
     let mut clean_status_guard = V2StatusClearGuard::new();
     publish_applied_runner_status(&context);
     clean_status_guard.clear_on_drop();
     drop(clean_status_guard);
     assert!(super::super::status::v2_status().is_none());
 }
-
 #[test]
 fn ingress_capacity_error_preserves_message_and_byte_units() {
     let (context, _) = context();
@@ -1053,7 +1261,6 @@ fn ingress_capacity_error_preserves_message_and_byte_units() {
         .take(2)
         .map(|validator| validator.validator.clone())
         .collect::<Vec<_>>();
-
     let count_error = FairV2Ingress::new(8, 3 * 1024, 1024, 0, 0)
         .configure_roster(validators.clone())
         .expect_err("two validators require ten protected message slots");
@@ -1064,7 +1271,6 @@ fn ingress_capacity_error_preserves_message_and_byte_units() {
             required: 10,
         }
     ));
-
     let byte_error = FairV2Ingress::new(10, 2 * 1024, 1024, 0, 0)
         .configure_roster(validators)
         .expect_err("two validators and untrusted traffic require three byte partitions");
@@ -1076,7 +1282,6 @@ fn ingress_capacity_error_preserves_message_and_byte_units() {
         }
     ));
 }
-
 #[test]
 fn ingress_guard_fails_closed_during_unwind() {
     let ready = Arc::new(AtomicBool::new(true));
@@ -1102,7 +1307,6 @@ fn ingress_guard_fails_closed_during_unwind() {
         Err(FairV2IngressPushError::Closed(_))
     ));
 }
-
 #[test]
 fn runner_failure_guard_latches_restart_required_during_unwind() {
     let output_guard = ConsensusOutputGuard::isolated();
@@ -1114,25 +1318,21 @@ fn runner_failure_guard_latches_restart_required_during_unwind() {
             panic!("model runner panic before production services start");
         }
     });
-
     assert!(unwind.is_err(), "runner panic must continue unwinding");
     assert!(output_guard.restart_required());
     assert!(output_guard.acquire().is_none());
     drop(admitted_output);
     assert!(output_guard.acquire().is_none());
 }
-
 #[test]
 fn clean_runner_completion_leaves_output_guard_open() {
     let output_guard = ConsensusOutputGuard::isolated();
     let mut failure_guard = V2RunnerFailureGuard::new(Arc::clone(&output_guard));
     failure_guard.disarm();
     drop(failure_guard);
-
     assert!(!output_guard.restart_required());
     assert!(output_guard.acquire().is_some());
 }
-
 #[test]
 fn bound_block_sync_finalization_retires_only_nonfatal_no_output_paths() {
     let output_guard = ConsensusOutputGuard::isolated();
@@ -1161,7 +1361,6 @@ fn bound_block_sync_finalization_retires_only_nonfatal_no_output_paths() {
         "posted exact output, not VolatileTerminal, owns the runtime receipt"
     );
     calls.borrow_mut().clear();
-
     let served = serve_block_sync_while_guarded(
         output_guard.as_ref(),
         || Ok::<Option<()>, V2BlockSyncError>(None),
@@ -1182,7 +1381,6 @@ fn bound_block_sync_finalization_retires_only_nonfatal_no_output_paths() {
     assert_eq!(no_response, BoundBlockSyncServeOutcome::VolatileNoResponse);
     assert_eq!(calls.borrow().as_slice(), ["volatile"]);
     calls.borrow_mut().clear();
-
     let served = serve_block_sync_while_guarded(
         output_guard.as_ref(),
         || {
@@ -1214,7 +1412,6 @@ fn bound_block_sync_finalization_retires_only_nonfatal_no_output_paths() {
         "runtime retirement precedes nonfatal rejection observation"
     );
     calls.borrow_mut().clear();
-
     let fatal = finalize_bound_block_sync_serve(
         Err(V2BlockSyncError::RestartRequired),
         || {
@@ -1232,7 +1429,6 @@ fn bound_block_sync_finalization_retires_only_nonfatal_no_output_paths() {
         "fatal service failure leaves the durable Runtime owner for restart recovery"
     );
 }
-
 #[test]
 fn prelatched_historical_serve_invokes_no_signer_cache_or_network() {
     let output_guard = ConsensusOutputGuard::isolated();
@@ -1240,7 +1436,6 @@ fn prelatched_historical_serve_invokes_no_signer_cache_or_network() {
     let signer_calls = Cell::new(0_u8);
     let cache_writes = Cell::new(0_u8);
     let network_posts = Cell::new(0_u8);
-
     let result = serve_block_sync_while_guarded(
         output_guard.as_ref(),
         || {
@@ -1253,7 +1448,6 @@ fn prelatched_historical_serve_invokes_no_signer_cache_or_network() {
             Ok(())
         },
     );
-
     assert!(matches!(result, Err(V2BlockSyncError::RestartRequired)));
     assert_eq!(signer_calls.get(), 0);
     assert_eq!(cache_writes.get(), 0);

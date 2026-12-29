@@ -1,5 +1,5 @@
 //! Quick comparison between Metal-accelerated and CPU Merkle hashing paths.
-//! Run with `cargo run --release -p ivm --example merkle_threshold`.
+//! Run with `cargo run --release -p ivm --example merkle_threshold --features dev-tools`.
 
 use std::{
     env,

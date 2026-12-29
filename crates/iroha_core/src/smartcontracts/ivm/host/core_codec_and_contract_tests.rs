@@ -1,86 +1,6 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 
-#[test]
-fn host_codec_bytes_hash_gas_and_lengths_ignore_ambient_layout() {
-    let value = vec!["first".to_owned(), "second".to_owned()];
-    let canonical = CoreHost::encode_norito_payload(&value).expect("encode canonical host payload");
-    let canonical_hash = Hash::new(&canonical);
-    let canonical_gas = CoreHost::state_query_gas(canonical.len());
-    assert_eq!(
-        CoreHost::norito_encoded_len_exact(&value),
-        Some(u64::try_from(canonical.len()).expect("fixture length fits u64"))
-    );
-    let canonical_retained_bytes = {
-        let mut host = CoreHost::new(ALICE_ID.clone());
-        host.restrict_output_limits(HostOutputLimits::new(1, u64::MAX));
-        assert!(host.try_reserve_serialized_output(&value, 1));
-        host.retained_output_bytes()
-    };
-
-    let name: Name = "state_input".parse().expect("valid public-input name");
-    let canonical_name = CoreHost::encode_norito_payload(&name).expect("encode canonical Name");
-    let path: StatePath = "state/first".parse().expect("valid state path");
-    let canonical_path =
-        CoreHost::encode_norito_payload(&path).expect("encode canonical StatePath");
-    let alternate_flags =
-        norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-    let ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-    let ambient_before = norito::to_bytes(&value).expect("encode payload under ambient layout");
-    assert_ne!(ambient_before, canonical);
-    let alternate_name = norito::to_bytes(&name).expect("encode Name under alternate layout");
-    assert_ne!(alternate_name, canonical_name);
-    let alternate_path = norito::to_bytes(&path).expect("encode StatePath under alternate layout");
-    assert_ne!(alternate_path, canonical_path);
-
-    let encoded_under_ambient =
-        CoreHost::encode_norito_payload(&value).expect("encode host payload canonically");
-    assert_eq!(encoded_under_ambient, canonical);
-    assert_eq!(Hash::new(&encoded_under_ambient), canonical_hash);
-    assert_eq!(
-        CoreHost::state_query_gas(encoded_under_ambient.len()),
-        canonical_gas
-    );
-    assert_eq!(
-        CoreHost::norito_encoded_len_exact(&value),
-        Some(u64::try_from(canonical.len()).expect("fixture length fits u64"))
-    );
-    let retained_under_ambient = {
-        let mut host = CoreHost::new(ALICE_ID.clone());
-        host.restrict_output_limits(HostOutputLimits::new(1, u64::MAX));
-        assert!(host.try_reserve_serialized_output(&value, 1));
-        host.retained_output_bytes()
-    };
-    assert_eq!(retained_under_ambient, canonical_retained_bytes);
-    assert_eq!(
-        CoreHost::decode_name_payload(&canonical_name)
-            .expect("decode canonical Name under ambient layout"),
-        name
-    );
-    assert_eq!(
-        CoreHost::decode_name_payload(&alternate_name),
-        Err(ivm::VMError::DecodeError)
-    );
-    assert_eq!(
-        decode_canonical_norito::<StatePath>(&canonical_path)
-            .expect("decode canonical StatePath under ambient layout"),
-        path
-    );
-    assert!(
-        decode_canonical_norito::<StatePath>(&alternate_path).is_err(),
-        "ambient StatePath framing must not pass canonical decoding"
-    );
-    assert_eq!(
-        norito::to_bytes(&value).expect("re-encode payload under ambient layout"),
-        ambient_before,
-        "canonical helpers must restore the caller's ambient layout"
-    );
-
-    drop(ambient);
-    assert_eq!(
-        norito::to_bytes(&value).expect("encode payload after ambient guard"),
-        canonical
-    );
-}
+ivm_host_logical_case!(#[test] sync ivm_host_core_codec_case_0001, "host/core_codec_and_contract_tests.rs", "host_codec_bytes_hash_gas_and_lengths_ignore_ambient_layout", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3a18d6ebf47a45fb8517db46f92af8f2d0eca9caf3fc1bf416fcbe8b24cf3047", "277fb4544fdd691403f5e45661f471176f21dedaf4c6345191ef857fe7cfb3e6", "1b076cb987d96dd0a21c8a966528963ca95811c9290e5e59cab6db6606b7c90f", 17 => { let value = vec!["first".to_owned(), "second".to_owned()]; let canonical = CoreHost::encode_norito_payload(&value).expect("encode canonical host payload"); let canonical_hash = Hash::new(&canonical); let canonical_gas = CoreHost::state_query_gas(canonical.len()); assert_eq!( CoreHost::norito_encoded_len_exact(&value), Some(u64::try_from(canonical.len()).expect("fixture length fits u64")) ); let canonical_retained_bytes = { let mut host = CoreHost::new(ALICE_ID.clone()); host.restrict_output_limits(HostOutputLimits::new(1, u64::MAX)); assert!(host.try_reserve_serialized_output(&value, 1)); host.retained_output_bytes() }; let name: Name = "state_input".parse().expect("valid public-input name"); let canonical_name = CoreHost::encode_norito_payload(&name).expect("encode canonical Name"); let path: StatePath = "state/first".parse().expect("valid state path"); let canonical_path = CoreHost::encode_norito_payload(&path).expect("encode canonical StatePath"); let alternate_flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN; let ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags); let ambient_before = norito::to_bytes(&value).expect("encode payload under ambient layout"); assert_ne!(ambient_before, canonical); let alternate_name = norito::to_bytes(&name).expect("encode Name under alternate layout"); assert_ne!(alternate_name, canonical_name); let alternate_path = norito::to_bytes(&path).expect("encode StatePath under alternate layout"); assert_ne!(alternate_path, canonical_path); let encoded_under_ambient = CoreHost::encode_norito_payload(&value).expect("encode host payload canonically"); assert_eq!(encoded_under_ambient, canonical); assert_eq!(Hash::new(&encoded_under_ambient), canonical_hash); assert_eq!( CoreHost::state_query_gas(encoded_under_ambient.len()), canonical_gas ); assert_eq!( CoreHost::norito_encoded_len_exact(&value), Some(u64::try_from(canonical.len()).expect("fixture length fits u64")) ); let retained_under_ambient = { let mut host = CoreHost::new(ALICE_ID.clone()); host.restrict_output_limits(HostOutputLimits::new(1, u64::MAX)); assert!(host.try_reserve_serialized_output(&value, 1)); host.retained_output_bytes() }; assert_eq!(retained_under_ambient, canonical_retained_bytes); assert_eq!( CoreHost::decode_name_payload(&canonical_name) .expect("decode canonical Name under ambient layout"), name ); assert_eq!( CoreHost::decode_name_payload(&alternate_name), Err(ivm::VMError::DecodeError) ); assert_eq!( decode_canonical_norito::<StatePath>(&canonical_path) .expect("decode canonical StatePath under ambient layout"), path ); assert!( decode_canonical_norito::<StatePath>(&alternate_path).is_err(), "ambient StatePath framing must not pass canonical decoding" ); assert_eq!( norito::to_bytes(&value).expect("re-encode payload under ambient layout"), ambient_before, "canonical helpers must restore the caller's ambient layout" ); drop(ambient); assert_eq!( norito::to_bytes(&value).expect("encode payload after ambient guard"), canonical ); });
 
 fn exact_return_type(
     kind: iroha_data_model::smart_contract::entrypoint::EntrypointValueKindV1,
@@ -290,41 +210,7 @@ fn fixture_public_key_from_seed_uses_checked_seed_derivation() {
     );
 }
 
-#[test]
-fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scope() {
-    let authority = fixture_account("alice");
-    let contract_address = ContractAddress::derive(
-        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-            .parse()
-            .expect("canonical test network id"),
-        &authority,
-        7,
-        DataSpaceId::UNIVERSAL,
-    )
-    .expect("derive contract address");
-    let subject = contract_address.subject_id();
-    let mut host = CoreHost::new(authority.clone());
-    host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
-        contract_address,
-        contract_subject: subject.clone(),
-        contract_alias: None,
-        entrypoint: "main".to_owned(),
-    }));
-    let mut vm = IVM::new(100_000);
-
-    host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm)
-        .expect("read contract subject");
-    let observed: AccountId =
-        CoreHost::decode_tlv_typed(&vm, vm.register(10), PointerType::AccountId)
-            .expect("decode contract subject");
-    assert_eq!(observed, subject);
-
-    let mut host = local_contract_host(authority);
-    assert_eq!(
-        host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm),
-        Err(ivm::VMError::PermissionDenied)
-    );
-}
+ivm_host_logical_case!(#[test] sync ivm_host_core_codec_case_0002, "host/core_codec_and_contract_tests.rs", "contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scope", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d5912f0d9fdb44c926d11a08307f72c3ba126c4c4ea8eadb1a4f2322d714b79d", "a61101d0f552304accefb1c9628d5bf3979a419e4cee3dee58e23cdae59a00ba", "197d8751f9ff03b9a2d587417e87834b27be9f919fb27e1e58df92bbe7c7656d", 2 => { let authority = fixture_account("alice"); let contract_address = ContractAddress::derive( &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" .parse() .expect("canonical test network id"), &authority, 7, DataSpaceId::UNIVERSAL, ) .expect("derive contract address"); let subject = contract_address.subject_id(); let mut host = CoreHost::new(authority.clone()); host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext { contract_address, contract_subject: subject.clone(), contract_alias: None, entrypoint: "main".to_owned(), })); let mut vm = IVM::new(100_000); host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm) .expect("read contract subject"); let observed: AccountId = CoreHost::decode_tlv_typed(&vm, vm.register(10), PointerType::AccountId) .expect("decode contract subject"); assert_eq!(observed, subject); let mut host = local_contract_host(authority); assert_eq!( host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm), Err(ivm::VMError::PermissionDenied) ); });
 
 fn build_fixture_account(id: &AccountId, authority: &AccountId) -> Account {
     Account::new(id.clone()).build(authority)

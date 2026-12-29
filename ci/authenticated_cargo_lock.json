@@ -1,0 +1,26 @@
+{
+  "cargo_cache": {
+    "bundle": {
+      "bytes": null,
+      "sha256": null
+    },
+    "tree": {
+      "bytes": null,
+      "files": null,
+      "records": null,
+      "sha256": null
+    }
+  },
+  "cargo_lock": {
+    "bytes": null,
+    "sha256": null
+  },
+  "manifest_tree_sha256": null,
+  "qualification": "pending",
+  "required_rust_release": "1.93.1",
+  "review": {
+    "artifact_id": null,
+    "reviewed_by": null
+  },
+  "schema_version": 1
+}

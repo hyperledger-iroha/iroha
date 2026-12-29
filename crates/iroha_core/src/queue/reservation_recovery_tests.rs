@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! reservation_recovery_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 // Lane-reservation restart, reconciliation, and fee-capacity regression tests.
 //
 // Included by `queue::tests` so source-bound libtest names remain stable.
@@ -131,13 +144,7 @@ fn replayed_snapshot_recovery_fixture(
         .install_plan_journal(&plan_path, 1024 * 1024, true)
         .expect("restore exact V4 snapshot planner owners");
     let expected_replayed = group_sizes.iter().sum::<usize>();
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("replay exact snapshot planner payloads")
-            .replayed,
-        expected_replayed
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("replay exact snapshot planner payloads") .replayed, expected_replayed);
     let snapshot = queue
         .lane_reservation_reconciliation_snapshot()
         .expect("capture exact replayed snapshot planner owners");
@@ -164,76 +171,21 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
     );
     let live_phases = lane_reservation_recovery_phase_map(&live_snapshot)
         .expect("partition every exact live owner");
-    assert_eq!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &live_snapshot,
-            &live_phases,
-            group,
-            &keys,
-            live_state,
-        )
-        .expect("the exact live signed state must match both Queue journals")
-        .len(),
-        keys.len()
-    );
+    reservation_recovery_exact_check!(eq => lane_reservation_snapshot_group_phase_agrees( &live_snapshot, &live_phases, group, &keys, live_state, ) .expect("the exact live signed state must match both Queue journals") .len(), keys.len());
     let mut nonmatching_state = live_state;
     nonmatching_state.queue.selected_count =
         nonmatching_state.queue.selected_count.saturating_add(1);
-    assert_eq!(
-        select_unique_lane_reservation_snapshot_recovered_state(
-            &live_snapshot,
-            &live_phases,
-            group,
-            &keys,
-            live_state,
-            Some(nonmatching_state),
-        )
-        .expect("only the complete before-state matches exact Queue evidence"),
-        live_state
-    );
-    assert!(matches!(
-        select_unique_lane_reservation_snapshot_recovered_state(
-            &live_snapshot,
-            &live_phases,
-            group,
-            &keys,
-            nonmatching_state,
-            None,
-        ),
-        Err(LaneQueueReservationError::LifecycleStateSelectionConflict { matching_states: 0 })
-    ));
-    assert!(matches!(
-        select_unique_lane_reservation_snapshot_recovered_state(
-            &live_snapshot,
-            &live_phases,
-            group,
-            &keys,
-            live_state,
-            Some(live_state),
-        ),
-        Err(LaneQueueReservationError::LifecycleStateSelectionConflict { matching_states: 2 })
-    ));
+    reservation_recovery_exact_check!(eq => select_unique_lane_reservation_snapshot_recovered_state( &live_snapshot, &live_phases, group, &keys, live_state, Some(nonmatching_state), ) .expect("only the complete before-state matches exact Queue evidence"), live_state);
+    reservation_recovery_exact_check!(bool => matches!( select_unique_lane_reservation_snapshot_recovered_state( &live_snapshot, &live_phases, group, &keys, nonmatching_state, None, ), Err(LaneQueueReservationError::LifecycleStateSelectionConflict { matching_states: 0 }) ));
+    reservation_recovery_exact_check!(bool => matches!( select_unique_lane_reservation_snapshot_recovered_state( &live_snapshot, &live_phases, group, &keys, live_state, Some(live_state), ), Err(LaneQueueReservationError::LifecycleStateSelectionConflict { matching_states: 2 }) ));
 
     let mut reordered_snapshot = live_snapshot.clone();
     reordered_snapshot.ordered_groups[0].ordered_keys.swap(0, 1);
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &reordered_snapshot,
-            &live_phases,
-            group,
-            &keys,
-            live_state,
-        )
-        .is_err(),
-        "equal membership must not substitute a different durable FIFO order"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &reordered_snapshot, &live_phases, group, &keys, live_state, ) .is_err(), "equal membership must not substitute a different durable FIFO order");
 
     let mut missing_phase = live_snapshot.clone();
     missing_phase.ordered_owner_phases.pop();
-    assert!(
-        lane_reservation_recovery_phase_map(&missing_phase).is_err(),
-        "cross-journal phase coverage must partition every durable owner"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_recovery_phase_map(&missing_phase).is_err(), "cross-journal phase coverage must partition every durable owner");
 
     let mut partial_commit = live_snapshot.clone();
     partial_commit
@@ -256,17 +208,7 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
         0,
         0,
     );
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &partial_commit,
-            &partial_phases,
-            group,
-            &keys,
-            partial_state,
-        )
-        .is_ok(),
-        "one exact committed prefix may coexist with its live FIFO suffix"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &partial_commit, &partial_phases, group, &keys, partial_state, ) .is_ok(), "one exact committed prefix may coexist with its live FIFO suffix");
 
     let mut committed = partial_commit;
     committed.ordered_records.clear();
@@ -293,17 +235,7 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
         .queue_plan_phase = QueuePlanReservationPhaseV1::Tombstoned;
     let v4_ahead_phases = lane_reservation_recovery_phase_map(&committed)
         .expect("partition the exact V4-before-V6 crash window");
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &committed,
-            &v4_ahead_phases,
-            group,
-            &keys,
-            committed_state,
-        )
-        .is_ok(),
-        "the one bounded V4-before-V6 crash window must remain recoverable"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &committed, &v4_ahead_phases, group, &keys, committed_state, ) .is_ok(), "the one bounded V4-before-V6 crash window must remain recoverable");
 
     committed
         .ordered_owner_phases
@@ -313,17 +245,7 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
         .plan_tombstone_marked = true;
     let marked_phases = lane_reservation_recovery_phase_map(&committed)
         .expect("partition the marked first tombstone");
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &committed,
-            &marked_phases,
-            group,
-            &keys,
-            committed_state,
-        )
-        .is_err(),
-        "a durable V6 marker cannot be hidden behind a stale signed prefix"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &committed, &marked_phases, group, &keys, committed_state, ) .is_err(), "a durable V6 marker cannot be hidden behind a stale signed prefix");
     let first_tombstone_state = cleanup_gate.cleanup_state(
         IN_FLIGHT_FIRST_RELEASE_QUEUE_PLAN_SELECTED,
         IN_FLIGHT_FIRST_RELEASE_RESERVATION_COMMITTED,
@@ -331,17 +253,7 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
         1,
         0,
     );
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &committed,
-            &marked_phases,
-            group,
-            &keys,
-            first_tombstone_state,
-        )
-        .is_ok(),
-        "the signed tombstone prefix must advance exactly with its V6 marker"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &committed, &marked_phases, group, &keys, first_tombstone_state, ) .is_ok(), "the signed tombstone prefix must advance exactly with its V6 marker");
 
     committed
         .ordered_owner_phases
@@ -351,17 +263,7 @@ fn snapshot_recovery_phase_gate_accepts_only_exact_v4_v6_prefixes_and_order() {
         .plan_tombstone_marked = false;
     let unmarked_phases = lane_reservation_recovery_phase_map(&committed)
         .expect("partition the unmarked first tombstone");
-    assert!(
-        lane_reservation_snapshot_group_phase_agrees(
-            &committed,
-            &unmarked_phases,
-            group,
-            &keys,
-            first_tombstone_state,
-        )
-        .is_err(),
-        "a signed completed prefix requires the exact durable V6 marker"
-    );
+    reservation_recovery_exact_check!(bool => lane_reservation_snapshot_group_phase_agrees( &committed, &unmarked_phases, group, &keys, first_tombstone_state, ) .is_err(), "a signed completed prefix requires the exact durable V6 marker");
 }
 
 #[test]
@@ -405,13 +307,7 @@ fn snapshot_recovery_authority_requires_complete_exact_group_coverage_and_is_a_s
     queue
         .install_plan_journal(&plan_path, 1024 * 1024, true)
         .expect("restore exact V4 QueuePlan journal");
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("replay exact startup reservation payloads")
-            .replayed,
-        keys.len()
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("replay exact startup reservation payloads") .replayed, keys.len());
     let snapshot = queue
         .lane_reservation_reconciliation_snapshot()
         .expect("capture the combined V4/V6 startup snapshot");
@@ -472,10 +368,7 @@ fn snapshot_recovery_authority_requires_complete_exact_group_coverage_and_is_a_s
     let accepted = authorization.checked_groups[0]
         .checked
         .accepted_projection();
-    assert_eq!(
-        accepted.action,
-        IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT
-    );
+    reservation_recovery_exact_check!(eq => accepted.action, IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT);
     assert_eq!(accepted.actor, 0);
     assert_eq!(accepted.target, 0);
     assert_eq!(accepted.before, recovered_state);
@@ -483,40 +376,13 @@ fn snapshot_recovery_authority_requires_complete_exact_group_coverage_and_is_a_s
     let recovered_receipt = authorization
         .into_reconciliation_receipt()
         .expect("consume only exact checked snapshot stutters");
-    assert!(
-        queue
-            .revalidate_lane_reservation_startup_reconciliation_receipt(
-                &recovered_receipt,
-                &snapshot,
-            )
-            .expect("revalidate returned combined startup receipt")
-    );
+    reservation_recovery_exact_check!(bool => queue .revalidate_lane_reservation_startup_reconciliation_receipt( &recovered_receipt, &snapshot, ) .expect("revalidate returned combined startup receipt"));
 
     let mut reordered_keys = keys.clone();
     reordered_keys.swap(0, 1);
-    assert!(matches!(
-        queue.authorize_lane_reservation_snapshot_recovery(
-            checked_startup_reconciliation_receipt(&queue),
-            vec![lifecycle_projection(
-                reordered_keys,
-                b"snapshot-authority-reordered-cursor",
-            )],
-            None,
-        ),
-        Err(LaneQueueReservationError::InvalidIdentity(_))
-    ));
+    reservation_recovery_exact_check!(bool => matches!( queue.authorize_lane_reservation_snapshot_recovery( checked_startup_reconciliation_receipt(&queue), vec![lifecycle_projection( reordered_keys, b"snapshot-authority-reordered-cursor", )], None, ), Err(LaneQueueReservationError::InvalidIdentity(_)) ));
 
-    assert!(matches!(
-        queue.authorize_lane_reservation_snapshot_recovery(
-            checked_startup_reconciliation_receipt(&queue),
-            vec![
-                lifecycle_projection(keys.clone(), b"snapshot-authority-overlap-a"),
-                lifecycle_projection(keys, b"snapshot-authority-overlap-b"),
-            ],
-            None,
-        ),
-        Err(LaneQueueReservationError::InvalidIdentity(_))
-    ));
+    reservation_recovery_exact_check!(bool => matches!( queue.authorize_lane_reservation_snapshot_recovery( checked_startup_reconciliation_receipt(&queue), vec![ lifecycle_projection(keys.clone(), b"snapshot-authority-overlap-a"), lifecycle_projection(keys, b"snapshot-authority-overlap-b"), ], None, ), Err(LaneQueueReservationError::InvalidIdentity(_)) ));
 }
 
 #[test]
@@ -577,15 +443,7 @@ fn snapshot_recovery_accepts_mixed_lifecycle_and_strict_absence_coverage() {
     let recovered_receipt = authorization
         .into_reconciliation_receipt()
         .expect("consume both exact action-25 stutters");
-    assert!(
-        fixture
-            .queue
-            .revalidate_lane_reservation_startup_reconciliation_receipt(
-                &recovered_receipt,
-                &fixture.snapshot,
-            )
-            .expect("revalidate the mixed-coverage startup receipt")
-    );
+    reservation_recovery_exact_check!(bool => fixture .queue .revalidate_lane_reservation_startup_reconciliation_receipt( &recovered_receipt, &fixture.snapshot, ) .expect("revalidate the mixed-coverage startup receipt"));
 }
 
 #[test]
@@ -613,19 +471,8 @@ fn snapshot_recovery_rejects_planner_evidence_for_another_exact_snapshot() {
         Vec::new(),
         Some(planner_evidence),
     );
-    assert!(matches!(
-        result,
-        Err(LaneQueueReservationError::InvalidIdentity(ref detail))
-            if detail.contains("another exact Queue snapshot")
-    ));
-    assert_eq!(
-        fixture
-            .queue
-            .lane_reservation_reconciliation_snapshot()
-            .expect("recapture owners after stale planner rejection"),
-        fixture.snapshot,
-        "a stale planner batch must not mutate any durable Queue owner"
-    );
+    reservation_recovery_exact_check!(bool => matches!( result, Err(LaneQueueReservationError::InvalidIdentity(ref detail)) if detail.contains("another exact Queue snapshot") ));
+    reservation_recovery_exact_check!(eq => fixture .queue .lane_reservation_reconciliation_snapshot() .expect("recapture owners after stale planner rejection"), fixture.snapshot, "a stale planner batch must not mutate any durable Queue owner");
 }
 
 #[test]
@@ -664,18 +511,8 @@ fn snapshot_recovery_rejects_terminal_planner_and_lifecycle_overlap() {
         vec![lifecycle],
         Some(planner_evidence),
     );
-    assert!(matches!(
-        result,
-        Err(LaneQueueReservationError::InvalidIdentity(ref detail))
-            if detail.contains("planner-terminal recovery overlaps signed lifecycle")
-    ));
-    assert_eq!(
-        fixture
-            .queue
-            .lane_reservation_reconciliation_snapshot()
-            .expect("recapture owners after overlapping planner rejection"),
-        fixture.snapshot
-    );
+    reservation_recovery_exact_check!(bool => matches!( result, Err(LaneQueueReservationError::InvalidIdentity(ref detail)) if detail.contains("planner-terminal recovery overlaps signed lifecycle") ));
+    reservation_recovery_exact_check!(eq => fixture .queue .lane_reservation_reconciliation_snapshot() .expect("recapture owners after overlapping planner rejection"), fixture.snapshot);
 }
 
 #[test]
@@ -686,9 +523,7 @@ fn snapshot_recovery_rejects_strict_absence_against_prepared_release_phase() {
     );
     let (group, keys) = &fixture.groups[0];
     assert_eq!(fixture.snapshot.ordered_owner_phases.len(), keys.len());
-    assert!(fixture.snapshot.ordered_owner_phases.iter().all(|phase| {
-        phase.reservation_phase == LaneQueueReservationOwnerPhaseV6::ReleasePrepared
-    }));
+    reservation_recovery_exact_check!(bool => fixture.snapshot.ordered_owner_phases.iter().all(|phase| { phase.reservation_phase == LaneQueueReservationOwnerPhaseV6::ReleasePrepared }));
     let strict_state =
         strictly_absent_lane_reservation_snapshot_recovery_state(&fixture.snapshot, *group, keys)
             .expect("prepared owners still retain their exact live admission records");
@@ -703,22 +538,8 @@ fn snapshot_recovery_rejects_strict_absence_against_prepared_release_phase() {
         )],
     );
 
-    assert!(matches!(
-        fixture.queue.authorize_lane_reservation_snapshot_recovery(
-            checked_startup_reconciliation_receipt(&fixture.queue),
-            Vec::new(),
-            Some(planner_evidence),
-        ),
-        Err(LaneQueueReservationError::InvalidIdentity(_))
-    ));
-    assert_eq!(
-        fixture
-            .queue
-            .lane_reservation_reconciliation_snapshot()
-            .expect("recapture prepared release after strict-absence rejection"),
-        fixture.snapshot,
-        "strict absence must neither replace nor release a durable prepared owner"
-    );
+    reservation_recovery_exact_check!(bool => matches!( fixture.queue.authorize_lane_reservation_snapshot_recovery( checked_startup_reconciliation_receipt(&fixture.queue), Vec::new(), Some(planner_evidence), ), Err(LaneQueueReservationError::InvalidIdentity(_)) ));
+    reservation_recovery_exact_check!(eq => fixture .queue .lane_reservation_reconciliation_snapshot() .expect("recapture prepared release after strict-absence rejection"), fixture.snapshot, "strict absence must neither replace nor release a durable prepared owner");
 }
 
 #[test]
@@ -792,53 +613,19 @@ fn completed_release_install_and_replay_remain_quarantined_until_explicit_proof(
     assert_eq!(replay.restored, 0);
     assert_eq!(replay.release_barriers, 0);
     assert_eq!(replay.completed_releases, 1);
-    assert_eq!(
-        queue
-            .lane_reservation_snapshot_replay_receipt()
-            .expect("completed-owner replay retains its exact receipt")
-            .owner_transition_count(),
-        2,
-        "the replay receipt must cover every exact completed owner"
-    );
-    assert_eq!(
-        queue.lane_reservation_release_barriers(),
-        vec![barrier.clone()]
-    );
+    reservation_recovery_exact_check!(eq => queue .lane_reservation_snapshot_replay_receipt() .expect("completed-owner replay retains its exact receipt") .owner_transition_count(), 2, "the replay receipt must cover every exact completed owner");
+    reservation_recovery_exact_check!(eq => queue.lane_reservation_release_barriers(), vec![barrier.clone()]);
     queue
         .install_plan_journal(&plan_path, 1024 * 1024, true)
         .expect("reopen completed-release queue-plan journal");
-    assert_eq!(
-        queue.lane_reservation_release_barriers(),
-        vec![barrier.clone()],
-        "journal installation must not infer Kura retirement proof"
-    );
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("materialize completed-release payloads under quarantine")
-            .replayed,
-        2
-    );
+    reservation_recovery_exact_check!(eq => queue.lane_reservation_release_barriers(), vec![barrier.clone()], "journal installation must not infer Kura retirement proof");
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("materialize completed-release payloads under quarantine") .replayed, 2);
     assert_eq!(queue.queued_len(), 0);
-    assert_eq!(
-        queue.lane_reservation_release_barriers(),
-        vec![barrier.clone()],
-        "payload replay alone must not restore FIFO or forget durable release ownership"
-    );
-    assert_eq!(
-        fs::read(&reservation_path).expect("reread completed release journal"),
-        journal_before,
-        "install and replay are read-only with respect to the evidence-gated release barrier"
-    );
+    reservation_recovery_exact_check!(eq => queue.lane_reservation_release_barriers(), vec![barrier.clone()], "payload replay alone must not restore FIFO or forget durable release ownership");
+    reservation_recovery_exact_check!(eq => fs::read(&reservation_path).expect("reread completed release journal"), journal_before, "install and replay are read-only with respect to the evidence-gated release barrier");
 
     // Simulate an authenticated Kura proof that the exact entrypoint claims are Released.
-    assert_eq!(
-        queue
-            .finalize_lane_reservation_release_barrier(&barrier)
-            .expect("finalize only after simulated external proof"),
-        0,
-        "the completion frame already performed the durable live-to-released handoff"
-    );
+    reservation_recovery_exact_check!(eq => queue .finalize_lane_reservation_release_barrier(&barrier) .expect("finalize only after simulated external proof"), 0, "the completion frame already performed the durable live-to-released handoff");
     assert!(queue.lane_reservation_release_barriers().is_empty());
     assert_eq!(queue.queued_len(), 2);
 }
@@ -856,14 +643,7 @@ fn reservation_validation_failure_does_not_poison_durability() {
         Err(error) => error,
         Ok(_) => panic!("zero lane-local height must be rejected before durability changes"),
     };
-    assert!(
-        matches!(
-            &error,
-            LaneQueueReservationError::InvalidIdentity(reason)
-                if reason == "lane block height must be non-zero"
-        ),
-        "unexpected validation error: {error:?}"
-    );
+    reservation_recovery_exact_check!(bool => matches!( &error, LaneQueueReservationError::InvalidIdentity(reason) if reason == "lane block height must be non-zero" ), "unexpected validation error: {error:?}");
     assert!(!queue.lane_reservation_durability_faulted());
 }
 
@@ -905,13 +685,7 @@ fn reservation_restart_restore_blocks_resync_until_explicit_release() {
     queue
         .install_plan_journal(&plan_path, 1024 * 1024, true)
         .expect("install plan journal after reservation restore");
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("replay pending transaction")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("replay pending transaction") .replayed, 1);
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.queued_len(), 0);
 
@@ -921,23 +695,10 @@ fn reservation_restart_restore_blocks_resync_until_explicit_release() {
     assert!(global.is_empty());
     assert!(queue.contains_transaction_hash(hash));
     let reconciliation_receipt = checked_startup_reconciliation_receipt(&queue);
-    assert_eq!(
-        queue
-            .retain_lane_reservation(&key)
-            .expect("retain exact durable owner"),
-        LaneQueueReservationOutcome::Retained
-    );
+    reservation_recovery_exact_check!(eq => queue .retain_lane_reservation(&key) .expect("retain exact durable owner"), LaneQueueReservationOutcome::Retained);
     assert_eq!(queue.queued_len(), 0);
-    assert_eq!(
-        queue
-            .release_lane_reservations_in_order(core::slice::from_ref(&key))
-            .expect("release after the caller's evidence-gated decision"),
-        1
-    );
-    assert!(
-        queue.lane_reservation_startup_reconciliation_pending(),
-        "restart release must remain quarantined until the State/Kura publication gate"
-    );
+    reservation_recovery_exact_check!(eq => queue .release_lane_reservations_in_order(core::slice::from_ref(&key)) .expect("release after the caller's evidence-gated decision"), 1);
+    reservation_recovery_exact_check!(bool => queue.lane_reservation_startup_reconciliation_pending(), "restart release must remain quarantined until the State/Kura publication gate");
     queue
         .complete_lane_reservation_startup_reconciliation(reconciliation_receipt)
         .expect("publish completed reservation restart reconciliation");
@@ -991,76 +752,30 @@ fn state_committed_live_reservation_replays_quarantined_until_explicit_proof_com
         .expect("restore live reservation before plan replay");
     assert_eq!(reservation_replay.restored, 1);
     assert_eq!(reservation_replay.awaiting_transaction_replay, 1);
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install sole payload journal"),
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install sole payload journal"), 1);
 
     let replay = queue
         .replay_plan_journal(&state)
         .expect("authenticate and quarantine the sole payload source");
-    assert_eq!(
-        replay,
-        QueuePlanJournalReplaySummary {
-            records: 1,
-            replayed: 1,
-            tombstoned_committed: 0,
-            tombstoned_expired: 0,
-            tombstoned_conflicting_global_admission: 0,
-        }
-    );
+    reservation_recovery_exact_check!(eq => replay, QueuePlanJournalReplaySummary { records: 1, replayed: 1, tombstoned_committed: 0, tombstoned_expired: 0, tombstoned_conflicting_global_admission: 0, });
     assert!(queue.txs.contains_key(&hash));
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.queued_len(), 0);
     assert!(queue.tx_hashes.is_empty());
     assert_eq!(queue.live_lane_reservations(), vec![key]);
-    assert_eq!(
-        queue
-            .missing_reservation_payload_count
-            .load(Ordering::Relaxed),
-        0
-    );
-    assert_eq!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed sole payload journal")
-            .live_record_count()
-            .expect("count retained sole payload owner"),
-        1,
-        "terminal state must not tombstone the only payload source while reservation ownership remains live"
-    );
+    reservation_recovery_exact_check!(eq => queue .missing_reservation_payload_count .load(Ordering::Relaxed), 0);
+    reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_ref() .expect("installed sole payload journal") .live_record_count() .expect("count retained sole payload owner"), 1, "terminal state must not tombstone the only payload source while reservation ownership remains live");
 
     let mut selected = Vec::new();
     queue.get_transactions_for_block_with_state(&state, nonzero!(1_usize), &mut selected);
-    assert!(
-        selected.is_empty(),
-        "a State-committed replayed reservation stays quarantined outside ordinary FIFO"
-    );
+    reservation_recovery_exact_check!(bool => selected.is_empty(), "a State-committed replayed reservation stays quarantined outside ordinary FIFO");
 
     // Simulate the State/Kura reconciliation layer proving this exact carrier committed.
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("consume reservation after simulated external proof"),
-        LaneQueueReservationOutcome::Finalized
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("consume reservation after simulated external proof"), LaneQueueReservationOutcome::Finalized);
     assert!(queue.lane_reservation_commit_barriers().is_empty());
     assert!(queue.live_lane_reservations().is_empty());
     assert_eq!(queue.active_len(), 0);
-    assert_eq!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed sole payload journal")
-            .live_record_count()
-            .expect("count post-proof payload owners"),
-        0
-    );
+    reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_ref() .expect("installed sole payload journal") .live_record_count() .expect("count post-proof payload owners"), 0);
 }
 
 #[test]
@@ -1105,54 +820,24 @@ fn expired_live_reservation_replays_payload_without_fifo_or_tombstone() {
     assert_eq!(reservation_replay.restored, 1);
     assert_eq!(reservation_replay.awaiting_transaction_replay, 1);
     assert_eq!(queue.active_len(), 1);
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install expired live-owner plan journal"),
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install expired live-owner plan journal"), 1);
 
     let summary = queue
         .replay_plan_journal(&state)
         .expect("materialize expired payload under its durable reservation owner");
-    assert_eq!(
-        summary,
-        QueuePlanJournalReplaySummary {
-            records: 1,
-            replayed: 1,
-            tombstoned_committed: 0,
-            tombstoned_expired: 0,
-            tombstoned_conflicting_global_admission: 0,
-        }
-    );
+    reservation_recovery_exact_check!(eq => summary, QueuePlanJournalReplaySummary { records: 1, replayed: 1, tombstoned_committed: 0, tombstoned_expired: 0, tombstoned_conflicting_global_admission: 0, });
     let replayed = queue
         .txs
         .get(&hash)
         .expect("expired reservation payload must be materialized");
     assert!(queue.is_expired(replayed.as_accepted()));
     drop(replayed);
-    assert_eq!(
-        queue
-            .missing_reservation_payload_count
-            .load(Ordering::Relaxed),
-        0,
-        "exact plan replay must clear payload-less owner accounting"
-    );
+    reservation_recovery_exact_check!(eq => queue .missing_reservation_payload_count .load(Ordering::Relaxed), 0, "exact plan replay must clear payload-less owner accounting");
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.queued_len(), 0);
     assert!(queue.tx_hashes.is_empty());
     assert_eq!(queue.live_lane_reservations(), vec![reserved_key]);
-    assert_eq!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed expired live-owner plan journal")
-            .live_record_count()
-            .expect("count retained expired live-owner record"),
-        1,
-        "expiry must not tombstone the sole payload source while reservation ownership is live"
-    );
+    reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_ref() .expect("installed expired live-owner plan journal") .live_record_count() .expect("count retained expired live-owner record"), 1, "expiry must not tombstone the sole payload source while reservation ownership is live");
 }
 
 #[test]
@@ -1214,38 +899,17 @@ fn missing_replayed_reservation_owns_capacity_until_exact_payload_replay() {
     let failure = queue
         .push_with_lane_with_state(unrelated, &state)
         .expect_err("startup quarantine must reject unrelated work before payload replay");
-    assert!(matches!(
-        failure.err,
-        Error::PlanJournalDurabilityRejected { ref reason }
-            if reason.contains("startup reconciliation")
-    ));
+    reservation_recovery_exact_check!(bool => matches!( failure.err, Error::PlanJournalDurabilityRejected { ref reason } if reason.contains("startup reconciliation") ));
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.retained_bytes(), TX_RETAINED_OVERHEAD_BYTES);
 
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("the exact payload must replace its reserved capacity")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("the exact payload must replace its reserved capacity") .replayed, 1);
     assert_eq!(queue.materialized_active_len(), 1);
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.queued_len(), 0);
     assert_eq!(queue.retained_bytes(), retained_cost);
-    assert_eq!(
-        queue
-            .missing_reservation_payload_count
-            .load(Ordering::Relaxed),
-        0
-    );
-    assert!(
-        queue
-            .lane_reservations
-            .lock()
-            .missing_payload_hashes
-            .is_empty()
-    );
+    reservation_recovery_exact_check!(eq => queue .missing_reservation_payload_count .load(Ordering::Relaxed), 0);
+    reservation_recovery_exact_check!(bool => queue .lane_reservations .lock() .missing_payload_hashes .is_empty());
     let reconciliation_receipt = checked_startup_reconciliation_receipt(&queue);
     queue
         .complete_lane_reservation_startup_reconciliation(reconciliation_receipt)
@@ -1317,29 +981,14 @@ fn missing_replayed_reservation_owns_retained_budget_until_exact_payload_replay(
     let failure = queue
         .push_with_lane_with_state(unrelated, &state)
         .expect_err("startup quarantine must reject unrelated work before payload replay");
-    assert!(matches!(
-        failure.err,
-        Error::PlanJournalDurabilityRejected { ref reason }
-            if reason.contains("startup reconciliation")
-    ));
+    reservation_recovery_exact_check!(bool => matches!( failure.err, Error::PlanJournalDurabilityRejected { ref reason } if reason.contains("startup reconciliation") ));
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.retained_bytes(), TX_RETAINED_OVERHEAD_BYTES);
 
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("the exact payload must replace its reserved byte charge")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("the exact payload must replace its reserved byte charge") .replayed, 1);
     assert_eq!(queue.active_len(), 1);
     assert_eq!(queue.retained_bytes(), retained_cost);
-    assert_eq!(
-        queue
-            .missing_reservation_payload_count
-            .load(Ordering::Relaxed),
-        0
-    );
+    reservation_recovery_exact_check!(eq => queue .missing_reservation_payload_count .load(Ordering::Relaxed), 0);
     let reconciliation_receipt = checked_startup_reconciliation_receipt(&queue);
     queue
         .complete_lane_reservation_startup_reconciliation(reconciliation_receipt)
@@ -1430,12 +1079,7 @@ fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
     assert_eq!(restored.restored, 0);
     assert_eq!(restored.commit_barriers, 1);
     assert_eq!(queue.active_len(), 1);
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install the exact payload source without consuming its barrier"),
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install the exact payload source without consuming its barrier"), 1);
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
     let replay = queue
         .replay_plan_journal(&state)
@@ -1447,25 +1091,11 @@ fn restart_commit_barrier_stays_quarantined_until_explicit_proof_commit() {
     assert_eq!(queue.queued_len(), 0);
 
     // Simulate the caller proving the exact global carrier from State and Kura.
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("consume commit barrier after simulated external proof"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("consume commit barrier after simulated external proof"), LaneQueueReservationOutcome::AlreadyFinalized);
     assert!(queue.lane_reservation_commit_barriers().is_empty());
     assert_eq!(queue.active_len(), 0);
     assert_eq!(queue.queued_len(), 0);
-    assert_eq!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed plan journal")
-            .live_record_count()
-            .expect("count post-proof plan records"),
-        0
-    );
+    reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_ref() .expect("installed plan journal") .live_record_count() .expect("count post-proof plan records"), 0);
 }
 
 #[test]
@@ -1507,13 +1137,7 @@ fn stale_reservation_commit_digest_cannot_tombstone_or_forget_live_plan() {
     }
 
     let replay_queue = Arc::new(Queue::test(config_factory(), &time_source));
-    assert_eq!(
-        replay_queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("reopen plan journal after rejected stale tombstone"),
-        1,
-        "the exact live owner must survive the rejected stale cleanup and restart"
-    );
+    reservation_recovery_exact_check!(eq => replay_queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("reopen plan journal after rejected stale tombstone"), 1, "the exact live owner must survive the rejected stale cleanup and restart");
     let replay = replay_queue
         .replay_plan_journal(&state)
         .expect("replay exact plan after rejected stale tombstone");
@@ -1564,13 +1188,7 @@ fn stale_reservation_commit_binding_cannot_tombstone_or_forget_live_plan() {
     }
 
     let replay_queue = Arc::new(Queue::test(config_factory(), &time_source));
-    assert_eq!(
-        replay_queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("reopen plan journal after rejected stale binding"),
-        1,
-        "the exact live owner must survive a forged reservation binding"
-    );
+    reservation_recovery_exact_check!(eq => replay_queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("reopen plan journal after rejected stale binding"), 1, "the exact live owner must survive a forged reservation binding");
     let replay = replay_queue
         .replay_plan_journal(&state)
         .expect("replay exact plan after rejected stale binding");
@@ -1635,45 +1253,21 @@ fn high_volume_commit_barriers_require_explicit_proof_before_consumption() {
         assert_eq!(replay.restored, 0);
         assert_eq!(replay.commit_barriers, 256);
         assert_eq!(queue.lane_reservation_commit_barriers().len(), 256);
-        assert_eq!(
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("install exact source plan journal without consuming commit barriers"),
-            256
-        );
+        reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install exact source plan journal without consuming commit barriers"), 256);
         assert_eq!(queue.lane_reservation_commit_barriers().len(), 256);
-        assert_eq!(
-            queue
-                .replay_plan_journal(&state)
-                .expect("materialize every committed payload under quarantine"),
-            QueuePlanJournalReplaySummary {
-                records: 256,
-                replayed: 256,
-                tombstoned_committed: 0,
-                tombstoned_expired: 0,
-                tombstoned_conflicting_global_admission: 0,
-            }
-        );
+        reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("materialize every committed payload under quarantine"), QueuePlanJournalReplaySummary { records: 256, replayed: 256, tombstoned_committed: 0, tombstoned_expired: 0, tombstoned_conflicting_global_admission: 0, });
         assert_eq!(queue.active_len(), 256);
         assert_eq!(queue.queued_len(), 0);
 
         // Simulate a successful all-groups State/Kura preflight. Consumption remains explicit
         // for every exact reservation identity even at restart scale.
         for key in &keys {
-            assert_eq!(
-                queue
-                    .commit_lane_reservation_for_test(key)
-                    .expect("consume one externally proven commit barrier"),
-                LaneQueueReservationOutcome::AlreadyFinalized
-            );
+            reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(key) .expect("consume one externally proven commit barrier"), LaneQueueReservationOutcome::AlreadyFinalized);
         }
         assert!(queue.lane_reservation_commit_barriers().is_empty());
         assert_eq!(queue.active_len(), 0);
         assert_eq!(queue.queued_len(), 0);
-        assert!(
-            reservation_path.metadata().expect("journal metadata").len() < 4096,
-            "explicit proof-driven commits must still bound reconciled barrier history"
-        );
+        reservation_recovery_exact_check!(bool => reservation_path.metadata().expect("journal metadata").len() < 4096, "explicit proof-driven commits must still bound reconciled barrier history");
     }
 
     let queue = make_queue();
@@ -1681,18 +1275,8 @@ fn high_volume_commit_barriers_require_explicit_proof_before_consumption() {
         .install_lane_reservation_journal(&reservation_path, 1)
         .expect("restart compacted reservation journal");
     assert_eq!(replay, LaneQueueReservationReplaySummary::default());
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("restart reconciled production plan journal"),
-        0
-    );
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("second restart remains empty"),
-        QueuePlanJournalReplaySummary::default()
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("restart reconciled production plan journal"), 0);
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("second restart remains empty"), QueuePlanJournalReplaySummary::default());
 }
 
 #[test]
@@ -1739,23 +1323,13 @@ fn replay_late_forged_commit_barrier_preserves_every_durable_owner() {
     let mut forged = keys[1];
     forged.routing_plan_digest = Hash::new(b"forged later QueuePlan digest");
     queue.lane_reservations.lock().commit_barriers[1] = forged;
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, JOURNAL_LIMIT, true)
-            .expect("install is intentionally read-only with respect to commit barriers"),
-        2
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, JOURNAL_LIMIT, true) .expect("install is intentionally read-only with respect to commit barriers"), 2);
 
     let error = queue
         .replay_plan_journal(&state)
         .expect_err("later forged barrier must reject the complete replay batch");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .to_string()
-            .contains("conflicts with durable reservation ownership"),
-        "unexpected late-conflict replay error: {error}"
-    );
+    reservation_recovery_exact_check!(bool => error .to_string() .contains("conflicts with durable reservation ownership"), "unexpected late-conflict replay error: {error}");
 
     assert_eq!(queue.active_len(), 2);
     assert_eq!(queue.queued_len(), 0);
@@ -1765,26 +1339,9 @@ fn replay_late_forged_commit_barrier_preserves_every_durable_owner() {
     let mut expected_barriers = vec![keys[0], forged];
     expected_barriers.sort_by_key(LaneQueueReservationKeyV2::digest);
     assert_eq!(queue.lane_reservation_commit_barriers(), expected_barriers);
-    assert_eq!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed QueuePlan journal")
-            .live_record_count()
-            .expect("count retained QueuePlan owners"),
-        2
-    );
-    assert_eq!(
-        fs::read(&reservation_path).expect("reread reservation journal"),
-        reservation_journal_before,
-        "a later conflict must append neither ForgetCommit nor any other reservation mutation"
-    );
-    assert_eq!(
-        fs::read(&plan_path).expect("reread QueuePlan journal"),
-        plan_journal_before,
-        "a later conflict must not tombstone the already-validated prefix"
-    );
+    reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_ref() .expect("installed QueuePlan journal") .live_record_count() .expect("count retained QueuePlan owners"), 2);
+    reservation_recovery_exact_check!(eq => fs::read(&reservation_path).expect("reread reservation journal"), reservation_journal_before, "a later conflict must append neither ForgetCommit nor any other reservation mutation");
+    reservation_recovery_exact_check!(eq => fs::read(&plan_path).expect("reread QueuePlan journal"), plan_journal_before, "a later conflict must not tombstone the already-validated prefix");
 }
 
 #[test]
@@ -1822,67 +1379,24 @@ fn restart_commit_barrier_rejects_mismatched_queue_hash_without_tombstone_or_for
 
     {
         let queue = Queue::test(config_factory(), &time_source);
-        assert_eq!(
-            queue
-                .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-                .expect("restore exact commit barrier")
-                .commit_barriers,
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("restore exact commit barrier") .commit_barriers, 1);
         queue.lane_reservations.lock().commit_barriers[0].signed_transaction_hash =
             HashOf::from_untyped_unchecked(Hash::new(b"forged compatibility queue hash"));
-        assert_eq!(
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("install must retain the unverified barrier"),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install must retain the unverified barrier"), 1);
         let error = queue
             .replay_plan_journal(&state)
             .expect_err("mismatched queue hash must fail before replay publication");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(queue.lane_reservation_commit_barriers().len(), 1);
-        assert_eq!(
-            queue
-                .plan_journal
-                .lock()
-                .as_mut()
-                .expect("installed plan journal remains inspectable")
-                .replay()
-                .expect("replay rejected cleanup")
-                .len(),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_mut() .expect("installed plan journal remains inspectable") .replay() .expect("replay rejected cleanup") .len(), 1);
     }
 
     let queue = Queue::test(config_factory(), &time_source);
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("ForgetCommit was not appended")
-            .commit_barriers,
-        1
-    );
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("the original exact barrier remains recoverable"),
-        1
-    );
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("authenticate the original exact barrier")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("ForgetCommit was not appended") .commit_barriers, 1);
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("the original exact barrier remains recoverable"), 1);
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("authenticate the original exact barrier") .replayed, 1);
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("consume only after simulated external proof"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("consume only after simulated external proof"), LaneQueueReservationOutcome::AlreadyFinalized);
     assert!(queue.lane_reservation_commit_barriers().is_empty());
 }
 
@@ -1932,58 +1446,21 @@ fn restart_commit_barrier_rejects_retargeted_coordinator_without_tombstone_or_fo
         key.dataspace_id = retargeted.dataspace_id;
         key.lane_incarnation = Hash::new(b"retargeted lane incarnation");
         drop(store);
-        assert_eq!(
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("install must retain the unverified retargeted barrier"),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install must retain the unverified retargeted barrier"), 1);
         let error = queue
             .replay_plan_journal(&state)
             .expect_err("retargeted coordinator must fail before replay publication");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(queue.lane_reservation_commit_barriers().len(), 1);
-        assert_eq!(
-            queue
-                .plan_journal
-                .lock()
-                .as_mut()
-                .expect("installed plan journal")
-                .replay()
-                .expect("replay rejected retarget")
-                .len(),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_mut() .expect("installed plan journal") .replay() .expect("replay rejected retarget") .len(), 1);
     }
 
     let queue = Queue::test(config_factory(), &time_source);
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("retarget rejection appended no ForgetCommit")
-            .commit_barriers,
-        1
-    );
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("the durable exact coordinator remains recoverable"),
-        1
-    );
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("authenticate the original coordinator binding")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("retarget rejection appended no ForgetCommit") .commit_barriers, 1);
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("the durable exact coordinator remains recoverable"), 1);
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("authenticate the original coordinator binding") .replayed, 1);
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("consume only after simulated external proof"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("consume only after simulated external proof"), LaneQueueReservationOutcome::AlreadyFinalized);
     assert!(queue.lane_reservation_commit_barriers().is_empty());
 }
 
@@ -2025,57 +1502,18 @@ fn restart_commit_barrier_rejects_same_plan_binding_aba_without_tombstone_or_for
         queue
             .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
             .expect("restore stale commit barrier");
-        assert_eq!(
-            queue
-                .install_plan_journal(&plan_path, 1024 * 1024, true)
-                .expect("installation must not consume the stale barrier"),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("installation must not consume the stale barrier"), 1);
         let error = queue
             .replay_plan_journal(&state)
             .expect_err("stale binding must reject replay before publication");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(queue.lane_reservation_commit_barriers().len(), 1);
-        assert_eq!(
-            queue
-                .plan_journal
-                .lock()
-                .as_mut()
-                .expect("installed plan journal")
-                .replay()
-                .expect("replacement survives stale cleanup")
-                .len(),
-            1
-        );
+        reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_mut() .expect("installed plan journal") .replay() .expect("replacement survives stale cleanup") .len(), 1);
     }
 
     let queue = Queue::test(config_factory(), &time_source);
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("stale ABA cleanup appended no ForgetCommit")
-            .commit_barriers,
-        1
-    );
-    assert_eq!(
-        QueuePlanJournal::open_with_limits(
-            &plan_path,
-            QueuePlanJournalLimits::new(
-                1024 * 1024,
-                queue.max_retained_bytes.get().min(u64::from(u32::MAX)),
-                (1024_u64 * 1024)
-                    .saturating_add(queue.max_retained_bytes.get())
-                    .saturating_add(queue.max_retained_bytes.get().min(u64::from(u32::MAX)),),
-                queue.capacity.get(),
-            ),
-            true,
-        )
-        .expect("open replacement plan journal")
-        .replay()
-        .expect("replay replacement after second restart")
-        .len(),
-        1
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("stale ABA cleanup appended no ForgetCommit") .commit_barriers, 1);
+    reservation_recovery_exact_check!(eq => QueuePlanJournal::open_with_limits( &plan_path, QueuePlanJournalLimits::new( 1024 * 1024, queue.max_retained_bytes.get().min(u64::from(u32::MAX)), (1024_u64 * 1024) .saturating_add(queue.max_retained_bytes.get()) .saturating_add(queue.max_retained_bytes.get().min(u64::from(u32::MAX)),), queue.capacity.get(), ), true, ) .expect("open replacement plan journal") .replay() .expect("replay replacement after second restart") .len(), 1);
 }
 
 #[test]
@@ -2098,16 +1536,7 @@ fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
             b"tombstone-owner",
             b"tombstone-proposal",
         );
-        assert_eq!(
-            queue
-                .plan_journal
-                .lock()
-                .as_mut()
-                .expect("installed plan journal")
-                .remove_exact_global_admission_binding_strict_durable(&key)
-                .expect("persist plan tombstone before simulated crash"),
-            QueuePlanJournalExactRemoveResult::Removed
-        );
+        reservation_recovery_exact_check!(eq => queue .plan_journal .lock() .as_mut() .expect("installed plan journal") .remove_exact_global_admission_binding_strict_durable(&key) .expect("persist plan tombstone before simulated crash"), QueuePlanJournalExactRemoveResult::Removed);
         key
     };
 
@@ -2124,59 +1553,23 @@ fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
         .expect("commit exact transaction identity");
 
     let queue = Queue::test(config_factory(), &time_source);
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("restore unforgotten commit barrier")
-            .commit_barriers,
-        1
-    );
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("an already durable plan tombstone is idempotent"),
-        0
-    );
-    assert_eq!(
-        queue.lane_reservation_commit_barriers(),
-        vec![key],
-        "plan installation must retain the barrier until State/Kura evidence is checked"
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("restore unforgotten commit barrier") .commit_barriers, 1);
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("an already durable plan tombstone is idempotent"), 0);
+    reservation_recovery_exact_check!(eq => queue.lane_reservation_commit_barriers(), vec![key], "plan installation must retain the barrier until State/Kura evidence is checked");
     assert_eq!(queue.active_len(), 1);
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("State-committed tombstoned payload may replay absent"),
-        QueuePlanJournalReplaySummary::default()
-    );
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("State-committed tombstoned payload may replay absent"), QueuePlanJournalReplaySummary::default());
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
     let snapshot = queue
         .lane_reservation_reconciliation_snapshot()
         .expect("capture unmarked tombstone crash window");
-    assert_eq!(
-        snapshot.ordered_owner_phases,
-        vec![LaneQueueReservationRecoveryPhaseV1 {
-            key,
-            reservation_phase: LaneQueueReservationOwnerPhaseV6::CommitBarrier,
-            queue_plan_phase: QueuePlanReservationPhaseV1::Tombstoned,
-            plan_tombstone_marked: false,
-        }]
-    );
+    reservation_recovery_exact_check!(eq => snapshot.ordered_owner_phases, vec![LaneQueueReservationRecoveryPhaseV1 { key, reservation_phase: LaneQueueReservationOwnerPhaseV6::CommitBarrier, queue_plan_phase: QueuePlanReservationPhaseV1::Tombstoned, plan_tombstone_marked: false, }]);
 
     // Simulate proof of the exact canonical carrier. The absent payload is safe only because
     // State membership and the durable Commit identity were both retained for this check.
     queue.hold_next_lane_reservation_commit_after_plan_marker_for_test();
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("persist V6 marker before simulated publication crash"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("persist V6 marker before simulated publication crash"), LaneQueueReservationOutcome::AlreadyFinalized);
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
-    assert!(
-        queue.lane_reservations.lock().plan_tombstoned.is_empty(),
-        "simulated crash must occur before process-local marker publication"
-    );
+    reservation_recovery_exact_check!(bool => queue.lane_reservations.lock().plan_tombstoned.is_empty(), "simulated crash must occur before process-local marker publication");
     assert_eq!(queue.active_len(), 1);
     queue
         .plan_journal
@@ -2188,40 +1581,13 @@ fn plan_tombstoned_commit_barrier_replays_absent_until_explicit_proof() {
     drop(queue);
 
     let queue = Queue::test(config_factory(), &time_source);
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("restore exact marked commit barrier")
-            .plan_tombstoned,
-        1
-    );
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install compacted plan journal"),
-        0
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("restore exact marked commit barrier") .plan_tombstoned, 1);
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install compacted plan journal"), 0);
     queue
         .replay_plan_journal(&state)
         .expect("V6 marker proves compacted V4 tombstone");
-    assert_eq!(
-        queue
-            .lane_reservation_reconciliation_snapshot()
-            .expect("capture marked restart phase")
-            .ordered_owner_phases,
-        vec![LaneQueueReservationRecoveryPhaseV1 {
-            key,
-            reservation_phase: LaneQueueReservationOwnerPhaseV6::CommitBarrier,
-            queue_plan_phase: QueuePlanReservationPhaseV1::Tombstoned,
-            plan_tombstone_marked: true,
-        }]
-    );
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("forget exactly marked barrier after restart"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
+    reservation_recovery_exact_check!(eq => queue .lane_reservation_reconciliation_snapshot() .expect("capture marked restart phase") .ordered_owner_phases, vec![LaneQueueReservationRecoveryPhaseV1 { key, reservation_phase: LaneQueueReservationOwnerPhaseV6::CommitBarrier, queue_plan_phase: QueuePlanReservationPhaseV1::Tombstoned, plan_tombstone_marked: true, }]);
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("forget exactly marked barrier after restart"), LaneQueueReservationOutcome::AlreadyFinalized);
     assert!(queue.lane_reservation_commit_barriers().is_empty());
 }
 
@@ -2247,11 +1613,7 @@ fn unmarked_commit_without_live_or_retained_v4_tombstone_fails_closed() {
         );
         let mut plan = queue.plan_journal.lock();
         let plan = plan.as_mut().expect("installed plan journal");
-        assert_eq!(
-            plan.remove_exact_global_admission_binding_strict_durable(&key)
-                .expect("persist exact V4 tombstone"),
-            QueuePlanJournalExactRemoveResult::Removed
-        );
+        reservation_recovery_exact_check!(eq => plan.remove_exact_global_admission_binding_strict_durable(&key) .expect("persist exact V4 tombstone"), QueuePlanJournalExactRemoveResult::Removed);
         plan.compact_if_needed()
             .expect("compact away unmarked V4 tombstone evidence");
         key
@@ -2275,22 +1637,12 @@ fn unmarked_commit_without_live_or_retained_v4_tombstone_fails_closed() {
         .expect("restore unmarked commit barrier");
     assert_eq!(reservation_replay.commit_barriers, 1);
     assert_eq!(reservation_replay.plan_tombstoned, 0);
-    assert_eq!(
-        queue
-            .install_plan_journal(&plan_path, 1024 * 1024, true)
-            .expect("install compacted empty plan journal"),
-        0
-    );
+    reservation_recovery_exact_check!(eq => queue .install_plan_journal(&plan_path, 1024 * 1024, true) .expect("install compacted empty plan journal"), 0);
     let error = queue
         .replay_plan_journal(&state)
         .expect_err("unmarked absence without retained V4 evidence must fail closed");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        error
-            .to_string()
-            .contains("neither live nor exactly tombstoned"),
-        "unexpected unproven tombstone rejection: {error}"
-    );
+    reservation_recovery_exact_check!(bool => error .to_string() .contains("neither live nor exactly tombstoned"), "unexpected unproven tombstone rejection: {error}");
     assert_eq!(queue.lane_reservation_commit_barriers(), vec![key]);
     assert!(queue.lane_reservations.lock().plan_tombstoned.is_empty());
 }
@@ -2340,71 +1692,25 @@ fn commit_barrier_pressure_clears_only_after_explicit_proof_commit() {
         .expect("commit exact transaction identity");
 
     let queue = make_queue();
-    assert_eq!(
-        queue
-            .install_lane_reservation_journal(&reservation_path, 1024 * 1024)
-            .expect("restore capacity-owning commit barrier")
-            .commit_barriers,
-        1
-    );
-    assert_eq!(
-        queue.active_len(),
-        1,
-        "the payload-less Commit barrier must still own queue capacity"
-    );
+    reservation_recovery_exact_check!(eq => queue .install_lane_reservation_journal(&reservation_path, 1024 * 1024) .expect("restore capacity-owning commit barrier") .commit_barriers, 1);
+    reservation_recovery_exact_check!(eq => queue.active_len(), 1, "the payload-less Commit barrier must still own queue capacity");
     let pressure = queue.backpressure_handle();
-    assert!(
-        matches!(
-            pressure.snapshot(),
-            BackpressureState::Saturated {
-                queued: 0,
-                capacity,
-            } if capacity == nonzero!(1_usize)
-        ),
-        "the restored owner is capacity pressure, not an ordinary queued payload"
-    );
+    reservation_recovery_exact_check!(bool => matches!( pressure.snapshot(), BackpressureState::Saturated { queued: 0, capacity, } if capacity == nonzero!(1_usize) ), "the restored owner is capacity pressure, not an ordinary queued payload");
     queue
         .install_plan_journal(&plan_path, 1024 * 1024, true)
         .expect("install exact payload source without consuming the barrier");
-    assert!(
-        pressure.snapshot().is_saturated(),
-        "plan installation cannot clear unverified reservation ownership"
-    );
-    assert_eq!(
-        queue
-            .replay_plan_journal(&state)
-            .expect("materialize committed payload under quarantine")
-            .replayed,
-        1
-    );
+    reservation_recovery_exact_check!(bool => pressure.snapshot().is_saturated(), "plan installation cannot clear unverified reservation ownership");
+    reservation_recovery_exact_check!(eq => queue .replay_plan_journal(&state) .expect("materialize committed payload under quarantine") .replayed, 1);
     assert_eq!(queue.queued_len(), 0);
-    assert!(
-        pressure.snapshot().is_saturated(),
-        "payload replay cannot clear unverified reservation ownership"
-    );
+    reservation_recovery_exact_check!(bool => pressure.snapshot().is_saturated(), "payload replay cannot clear unverified reservation ownership");
 
     let reconciliation_receipt = checked_startup_reconciliation_receipt(&queue);
-    assert_eq!(
-        queue
-            .commit_lane_reservation_for_test(&key)
-            .expect("consume barrier after simulated external proof"),
-        LaneQueueReservationOutcome::AlreadyFinalized
-    );
-    assert!(
-        pressure.snapshot().is_saturated(),
-        "consuming the barrier cannot publish before startup reconciliation completes"
-    );
+    reservation_recovery_exact_check!(eq => queue .commit_lane_reservation_for_test(&key) .expect("consume barrier after simulated external proof"), LaneQueueReservationOutcome::AlreadyFinalized);
+    reservation_recovery_exact_check!(bool => pressure.snapshot().is_saturated(), "consuming the barrier cannot publish before startup reconciliation completes");
     queue
         .complete_lane_reservation_startup_reconciliation(reconciliation_receipt)
         .expect("publish completed commit-barrier startup reconciliation");
-    assert_eq!(
-        pressure.snapshot(),
-        BackpressureState::Healthy {
-            queued: 0,
-            capacity: nonzero!(1_usize),
-        },
-        "the explicit proof-driven commit must publish the terminal tracked count"
-    );
+    reservation_recovery_exact_check!(eq => pressure.snapshot(), BackpressureState::Healthy { queued: 0, capacity: nonzero!(1_usize), }, "the explicit proof-driven commit must publish the terminal tracked count");
 }
 
 #[test]
@@ -2441,43 +1747,16 @@ fn globally_bound_reservation_survives_expiry_until_canonical_commit() {
     queue
         .release_lane_reservation(&key)
         .expect("release expired reservation");
-    assert_eq!(
-        queue.queued_len(),
-        1,
-        "release must restore the globally certified owner to ordinary FIFO even after TTL expiry"
-    );
-    assert_eq!(
-        queue.cull_expired_entries(time_source.get_unix_time()),
-        0,
-        "TTL expiry cannot erase an exact globally certified owner after lane release"
-    );
+    reservation_recovery_exact_check!(eq => queue.queued_len(), 1, "release must restore the globally certified owner to ordinary FIFO even after TTL expiry");
+    reservation_recovery_exact_check!(eq => queue.cull_expired_entries(time_source.get_unix_time()), 0, "TTL expiry cannot erase an exact globally certified owner after lane release");
     assert_eq!(queue.active_len(), 1);
-    assert!(
-        queue
-            .durable_plan_claims
-            .get(&hash)
-            .is_some_and(|claim| claim.journal_record_digest == binding.journal_record_digest)
-    );
+    reservation_recovery_exact_check!(bool => queue .durable_plan_claims .get(&hash) .is_some_and(|claim| claim.journal_record_digest == binding.journal_record_digest));
 
-    assert_eq!(
-        queue.remove_committed_hashes([hash], None),
-        1,
-        "canonical execution must terminally consume the durable owner"
-    );
+    reservation_recovery_exact_check!(eq => queue.remove_committed_hashes([hash], None), 1, "canonical execution must terminally consume the durable owner");
     assert_eq!(queue.active_len(), 0);
     assert_eq!(queue.retained_bytes(), 0);
     assert!(!queue.durable_plan_claims.contains_key(&hash));
-    assert!(
-        queue
-            .plan_journal
-            .lock()
-            .as_ref()
-            .expect("installed plan journal")
-            .replay()
-            .expect("replay post-commit journal")
-            .is_empty(),
-        "canonical execution must durably tombstone the exact plan claim"
-    );
+    reservation_recovery_exact_check!(bool => queue .plan_journal .lock() .as_ref() .expect("installed plan journal") .replay() .expect("replay post-commit journal") .is_empty(), "canonical execution must durably tombstone the exact plan claim");
 }
 
 #[test]
@@ -2538,10 +1817,7 @@ fn stale_lane_incarnation_identity_fails_closed() {
     );
     let mut stale = lane_reservation_scope(&state, b"stale-owner", b"stale-proposal");
     stale.lane_incarnation = Hash::new(b"retired-incarnation");
-    assert!(matches!(
-        queue.reserve_transactions_for_lane(&state, stale, nonzero!(1_usize)),
-        Err(LaneQueueReservationError::StaleLaneIncarnation)
-    ));
+    reservation_recovery_exact_check!(bool => matches!( queue.reserve_transactions_for_lane(&state, stale, nonzero!(1_usize)), Err(LaneQueueReservationError::StaleLaneIncarnation) ));
     assert_eq!(queue.queued_len(), 1);
 }
 include!("native_amx_reservation_tests.rs");
@@ -2606,10 +1882,7 @@ fn fee_capacity_reservations_prevent_queue_oversubscription() {
     let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
     let first_hash = accepted_tx_by_someone(&time_source).hash();
     let second_hash = accepted_tx_by_someone(&time_source).hash();
-    assert_ne!(
-        first_hash, second_hash,
-        "fixtures must identify two transactions"
-    );
+    reservation_recovery_exact_check!(ne => first_hash, second_hash, "fixtures must identify two transactions");
 
     let (sponsor, _) = gen_account_in("sponsor");
     let (beneficiary, _) = gen_account_in("beneficiary");
@@ -2678,13 +1951,7 @@ fn fee_capacity_reservations_prevent_queue_oversubscription() {
     let err = store
         .reserve(second_hash, reservation())
         .expect_err("second transaction must not overbook the same snapshot");
-    assert!(matches!(
-        err,
-        Error::NexusFeeAdmissionRejected {
-            code: FeeRejectionCode::ProgramBlockBudgetExhausted,
-            ..
-        }
-    ));
+    reservation_recovery_exact_check!(bool => matches!( err, Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::ProgramBlockBudgetExhausted, .. } ));
 
     store.release(&first_hash);
     store
@@ -2734,13 +2001,7 @@ fn fee_reservation_refresh_moves_carried_transaction_to_current_block_window() {
     let err = store
         .reserve(second_hash, reservation_at(8))
         .expect_err("a competing transaction must see the refreshed current-height hold");
-    assert!(matches!(
-        err,
-        Error::NexusFeeAdmissionRejected {
-            code: FeeRejectionCode::ProgramBlockBudgetExhausted,
-            ..
-        }
-    ));
+    reservation_recovery_exact_check!(bool => matches!( err, Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::ProgramBlockBudgetExhausted, .. } ));
 
     store
         .refresh(first_hash, None)
@@ -2819,14 +2080,7 @@ fn receipt_settled_queue_admission_rejects_authority_payer() {
         .push(transaction, state.view())
         .expect_err("receipt-settled queue admission must require a sponsor");
 
-    assert!(matches!(
-        error.err,
-        Error::NexusFeeAdmissionRejected {
-            code: FeeRejectionCode::RelayCapacityUnavailable,
-            ref reason,
-        } if reason.contains("active fee sponsor program")
-            && reason.contains("exact active revision")
-    ));
+    reservation_recovery_exact_check!(bool => matches!( error.err, Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::RelayCapacityUnavailable, ref reason, } if reason.contains("active fee sponsor program") && reason.contains("exact active revision") ));
     assert_eq!(queue.active_len(), 0);
 }
 
@@ -2860,13 +2114,7 @@ fn authority_fee_reservations_prevent_overbooking_and_release_capacity() {
     let err = store
         .reserve(second_hash, reservation())
         .expect_err("second authority transaction must not overbook the balance");
-    assert!(matches!(
-        err,
-        Error::NexusFeeAdmissionRejected {
-            code: FeeRejectionCode::AuthorityPayerInsufficient,
-            ..
-        }
-    ));
+    reservation_recovery_exact_check!(bool => matches!( err, Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::AuthorityPayerInsufficient, .. } ));
 
     store.release(&first_hash);
     store
@@ -2899,13 +2147,7 @@ fn relay_spend_lease_reservations_prevent_overbooking_and_release_capacity() {
     let err = store
         .reserve(second_hash, reservation())
         .expect_err("second transaction must not overbook the exact lease");
-    assert!(matches!(
-        err,
-        Error::NexusFeeAdmissionRejected {
-            code: FeeRejectionCode::RelayCapacityUnavailable,
-            ..
-        }
-    ));
+    reservation_recovery_exact_check!(bool => matches!( err, Error::NexusFeeAdmissionRejected { code: FeeRejectionCode::RelayCapacityUnavailable, .. } ));
 
     store.release(&first_hash);
     store

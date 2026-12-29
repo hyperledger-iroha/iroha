@@ -26,21 +26,11 @@ fn commit_signature_tally_dedups_and_counts_set_b() {
     let kp_validator = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_set_b = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_validator.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-        PeerId::new(kp_set_b.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_validator.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), PeerId::new(kp_set_b.public_key().clone()), ]));
 
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_validator.private_key(), hash)),
-        BlockSignature::new(2, checked_block_signature(kp_proxy.private_key(), hash)),
-        BlockSignature::new(3, checked_block_signature(kp_set_b.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_validator.private_key(), hash)), BlockSignature::new(2, checked_block_signature(kp_proxy.private_key(), hash)), BlockSignature::new(3, checked_block_signature(kp_set_b.private_key(), hash)), ]));
     let block = DataBlockBuilder::new(header).build(signatures);
 
     let tally = commit_signature_tally(&block, &topology);
@@ -55,25 +45,15 @@ fn is_commit_rejects_duplicate_signer_index() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_dup = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_dup.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_dup.private_key(), hash)), ]));
     let block = DataBlockBuilder::new(header).build(signatures);
 
     let err = ValidBlock::is_commit(&block, &topology).unwrap_err();
-    assert!(matches!(
-        err,
-        SignatureVerificationError::DuplicateSignature { signer } if signer == 1
-    ));
+    block_test_check!(bool => matches!( err, SignatureVerificationError::DuplicateSignature { signer } if signer == 1 ));
 }
 
 #[cfg(feature = "bls")]
@@ -82,24 +62,15 @@ fn is_commit_rejects_proxy_tail_spoof() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_spoof = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_spoof.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_spoof.private_key(), hash)), ]));
     let block = DataBlockBuilder::new(header).build(signatures);
 
     let err = ValidBlock::is_commit(&block, &topology).unwrap_err();
-    assert!(
-        matches!(err, SignatureVerificationError::UnknownSignature),
-        "expected proxy tail spoof rejection, got {err:?}"
-    );
+    block_test_check!(bool => matches!(err, SignatureVerificationError::UnknownSignature), "expected proxy tail spoof rejection, got {err:?}");
 }
 
 #[cfg(feature = "bls")]
@@ -108,17 +79,11 @@ fn is_commit_rejects_leader_spoof() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_spoof = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_spoof.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_spoof.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)), ]));
     let block = DataBlockBuilder::new(header).build(signatures);
 
     let err = ValidBlock::is_commit(&block, &topology).unwrap_err();
@@ -133,21 +98,11 @@ fn is_commit_rejects_set_b_spoof() {
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_set_b = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_spoof = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_validator.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-        PeerId::new(kp_set_b.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_validator.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), PeerId::new(kp_set_b.public_key().clone()), ]));
 
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_validator.private_key(), hash)),
-        BlockSignature::new(2, checked_block_signature(kp_proxy.private_key(), hash)),
-        BlockSignature::new(3, checked_block_signature(kp_spoof.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_leader.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_validator.private_key(), hash)), BlockSignature::new(2, checked_block_signature(kp_proxy.private_key(), hash)), BlockSignature::new(3, checked_block_signature(kp_spoof.private_key(), hash)), ]));
     let block = DataBlockBuilder::new(header).build(signatures);
 
     let err = ValidBlock::is_commit(&block, &topology).unwrap_err();
@@ -159,32 +114,18 @@ fn is_commit_rejects_set_b_spoof() {
 fn commit_with_signers_rejects_invalid_block_signature() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     // Corrupt the leader signature so the block signatures are no longer trustworthy.
     let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
     let hash = header.hash();
-    let signatures = BTreeSet::from([
-        BlockSignature::new(0, checked_block_signature(kp_proxy.private_key(), hash)),
-        BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)),
-    ]);
+    let signatures = block_test_expr!(value => BTreeSet::from([ BlockSignature::new(0, checked_block_signature(kp_proxy.private_key(), hash)), BlockSignature::new(1, checked_block_signature(kp_proxy.private_key(), hash)), ]));
     let block =
         ValidBlock::new_unverified_for_tests(DataBlockBuilder::new(header).build(signatures));
-    let signers = BTreeSet::from([
-        ValidatorIndex::try_from(0).expect("validator index parses"),
-        ValidatorIndex::try_from(1).expect("validator index parses"),
-    ]);
+    let signers = block_test_expr!(value => BTreeSet::from([ ValidatorIndex::try_from(0).expect("validator index parses"), ValidatorIndex::try_from(1).expect("validator index parses"), ]));
 
-    let result = block
-        .commit_with_signers(&topology, &signers, false)
-        .unpack(|_| {});
-    assert!(
-        result.is_err(),
-        "invalid block signatures must still be rejected even when a QC signer set is present"
-    );
+    let result = block_test_expr!(value => block .commit_with_signers(&topology, &signers, false) .unpack(|_| {}));
+    block_test_check!(bool => result.is_err(), "invalid block signatures must still be rejected even when a QC signer set is present");
 }
 
 #[cfg(feature = "bls")]
@@ -192,25 +133,14 @@ fn commit_with_signers_rejects_invalid_block_signature() {
 fn commit_with_signers_succeeds_with_quorum_and_signatures() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     let mut block = ValidBlock::new_dummy(kp_leader.private_key());
     block.sign(&kp_proxy, &topology);
-    let signers = BTreeSet::from([
-        ValidatorIndex::try_from(0).expect("validator index parses"),
-        ValidatorIndex::try_from(1).expect("validator index parses"),
-    ]);
+    let signers = block_test_expr!(value => BTreeSet::from([ ValidatorIndex::try_from(0).expect("validator index parses"), ValidatorIndex::try_from(1).expect("validator index parses"), ]));
 
-    let result = block
-        .commit_with_signers(&topology, &signers, false)
-        .unpack(|_| {});
-    assert!(
-        result.is_ok(),
-        "quorum signatures should commit via QC signer set"
-    );
+    let result = block_test_expr!(value => block .commit_with_signers(&topology, &signers, false) .unpack(|_| {}));
+    block_test_check!(bool => result.is_ok(), "quorum signatures should commit via QC signer set");
 }
 
 // Tail quorum and signature-restoration tests retain their stable libtest paths.

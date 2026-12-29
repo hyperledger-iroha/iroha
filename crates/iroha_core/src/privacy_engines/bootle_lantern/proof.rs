@@ -3009,57 +3009,39 @@ mod tests {
             .expect("adversarial payload remains structurally constructible");
     }
 
+    // Keep every unchanged proof assertion payload as one declarative case row.
+    macro_rules! proof_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     #[test]
     fn sealed_presentation_builder_preflights_public_failures_before_randomness() {
         let signer = presentation_action_signer(90);
         let context = presentation_action_context(&signer);
         let policy = sealed_issued_fixture().policy.clone();
         let statement = presentation_action_statement(&context, &policy);
-        assert!(matches!(
-            prepare_bootle_lantern_presentation_privacy_action_with_rng_v1(
-                context,
-                policy,
-                statement,
-                &sealed_issued_fixture().witness,
-                [0; 32],
-                &mut PanicRng,
-            ),
-            Err(BootleLanternPresentationPrivacyActionBuildErrorV1::ZeroGenesisHash)
-        ));
+        proof_check!(bool => matches!( prepare_bootle_lantern_presentation_privacy_action_with_rng_v1( context, policy, statement, &sealed_issued_fixture().witness, [0; 32], &mut PanicRng, ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::ZeroGenesisHash) ));
 
         let signer = presentation_action_signer(90);
         let context = presentation_action_context(&signer);
         let policy = sealed_issued_fixture().policy.clone();
         let statement = presentation_action_statement(&context, &policy);
-        assert!(matches!(
-            prepare_bootle_lantern_presentation_privacy_action_with_rng_v1(
-                context,
-                policy,
-                statement,
-                &sealed_issued_fixture().witness,
-                [0x33; 32],
-                &mut PanicRng,
-            ),
-            Err(BootleLanternPresentationPrivacyActionBuildErrorV1::NetworkIdMismatch)
-        ));
+        proof_check!(bool => matches!( prepare_bootle_lantern_presentation_privacy_action_with_rng_v1( context, policy, statement, &sealed_issued_fixture().witness, [0x33; 32], &mut PanicRng, ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::NetworkIdMismatch) ));
 
         let signer = presentation_action_signer(90);
         let foreign = presentation_action_signer(91);
         let context = presentation_action_context(&signer);
         let policy = sealed_issued_fixture().policy.clone();
         let statement = presentation_action_statement(&context, &policy);
-        assert!(matches!(
-            build_signed_bootle_lantern_presentation_privacy_action_with_rng_v1(
-                context,
-                policy,
-                statement,
-                &sealed_issued_fixture().witness,
-                [0x32; 32],
-                foreign.private_key(),
-                &mut PanicRng,
-            ),
-            Err(BootleLanternPresentationPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
-        ));
+        proof_check!(bool => matches!( build_signed_bootle_lantern_presentation_privacy_action_with_rng_v1( context, policy, statement, &sealed_issued_fixture().witness, [0x32; 32], foreign.private_key(), &mut PanicRng, ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::AuthorityKeyMismatch) ));
 
         let signer = presentation_action_signer(90);
         let context = presentation_action_context(&signer);
@@ -3071,19 +3053,7 @@ mod tests {
         let mut statement =
             presentation_action_statement(&context, &sealed_issued_fixture().policy);
         statement.issuer_policy_record_digest = revoked_policy.record_digest;
-        assert!(matches!(
-            prepare_bootle_lantern_presentation_privacy_action_with_rng_v1(
-                context,
-                revoked_policy,
-                statement,
-                &sealed_issued_fixture().witness,
-                [0x32; 32],
-                &mut PanicRng,
-            ),
-            Err(BootleLanternPresentationPrivacyActionBuildErrorV1::Intent(
-                BootleLanternPresentationPrivacyActionIntentErrorV1::InvalidIssuerPolicy
-            ))
-        ));
+        proof_check!(bool => matches!( prepare_bootle_lantern_presentation_privacy_action_with_rng_v1( context, revoked_policy, statement, &sealed_issued_fixture().witness, [0x32; 32], &mut PanicRng, ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::Intent( BootleLanternPresentationPrivacyActionIntentErrorV1::InvalidIssuerPolicy )) ));
 
         let signer = presentation_action_signer(90);
         let context = presentation_action_context(&signer);
@@ -3094,19 +3064,7 @@ mod tests {
             &context, &policy, disallowed,
         )
         .expect("structural statement intent remains derivable");
-        assert!(matches!(
-            prepare_bootle_lantern_presentation_privacy_action_with_rng_v1(
-                context,
-                policy,
-                statement,
-                &sealed_issued_fixture().witness,
-                [0x32; 32],
-                &mut PanicRng,
-            ),
-            Err(BootleLanternPresentationPrivacyActionBuildErrorV1::Native(
-                super::super::BoundPresentationErrorV1::Relation(_)
-            ))
-        ));
+        proof_check!(bool => matches!( prepare_bootle_lantern_presentation_privacy_action_with_rng_v1( context, policy, statement, &sealed_issued_fixture().witness, [0x32; 32], &mut PanicRng, ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::Native( super::super::BoundPresentationErrorV1::Relation(_) )) ));
     }
 
     #[test]
@@ -3124,19 +3082,13 @@ mod tests {
             &mut TestRng::healthy(0x510e_527f_ade6_82d1),
         )
         .expect("prepare sealed Bootle/Lantern presentation action");
-        assert_eq!(
-            prepared.effect(),
-            BootleLanternPresentationPrivacyActionEffectV1::PresentationVerificationAndFinalityOnly
-        );
+        proof_check!(eq => prepared.effect(), BootleLanternPresentationPrivacyActionEffectV1::PresentationVerificationAndFinalityOnly);
         assert_ne!(prepared.issuer_policy_hash(), [0; 32]);
         assert_ne!(prepared.transaction_intent_digest(), [0; 32]);
         assert_ne!(prepared.statement_digest(), [0; 32]);
         assert_ne!(prepared.proof_envelope_hash(), [0; 32]);
         assert!(prepared.statement_bytes() > 0);
-        assert_eq!(
-            prepared.proof_bytes(),
-            u32::try_from(PROOF_BYTES_V1).expect("fixed proof length fits u32")
-        );
+        proof_check!(eq => prepared.proof_bytes(), u32::try_from(PROOF_BYTES_V1).expect("fixed proof length fits u32"));
         assert!(prepared.encoded_proof_envelope_bytes() > prepared.proof_bytes());
         validate_bootle_lantern_presentation_payload_integrity_v1(
             &prepared.payload,
@@ -3147,13 +3099,7 @@ mod tests {
         match prepared.payload.instructions() {
             Executable::Instructions(instructions) => {
                 assert_eq!(instructions.len(), 1, "exactly one direct presentation");
-                assert!(
-                    instructions[0]
-                        .as_any()
-                        .downcast_ref::<SubmitPrivacyProofV1>()
-                        .is_some(),
-                    "the sole action is the typed privacy submission"
-                );
+                proof_check!(bool => instructions[0] .as_any() .downcast_ref::<SubmitPrivacyProofV1>() .is_some(), "the sole action is the typed privacy submission");
             }
             other => panic!("unexpected Bootle/Lantern executable: {other:?}"),
         }
@@ -3180,24 +3126,11 @@ mod tests {
         assert_eq!(signed.statement_digest(), expected_statement);
         assert_eq!(signed.proof_envelope_hash(), expected_envelope);
         assert_eq!(signed.issuer_policy_hash(), expected_policy);
-        assert_eq!(
-            signed.transaction_hash(),
-            *signed.signed_transaction().hash().as_ref()
-        );
-        assert_eq!(
-            signed.adaptive_signed_transaction_bytes(),
-            u32::try_from(norito::codec::encode_adaptive(signed.signed_transaction()).len())
-                .expect("bounded signed Bootle/Lantern transaction")
-        );
+        proof_check!(eq => signed.transaction_hash(), *signed.signed_transaction().hash().as_ref());
+        proof_check!(eq => signed.adaptive_signed_transaction_bytes(), u32::try_from(norito::codec::encode_adaptive(signed.signed_transaction()).len()) .expect("bounded signed Bootle/Lantern transaction"));
 
         let assert_drift = |candidate| {
-            assert!(matches!(
-                sign_prepared_bootle_lantern_presentation_privacy_action_v1(
-                    candidate,
-                    signer.private_key(),
-                ),
-                Err(BootleLanternPresentationPrivacyActionBuildErrorV1::PreparedPayloadDrift)
-            ));
+            proof_check!(bool => matches!( sign_prepared_bootle_lantern_presentation_privacy_action_v1( candidate, signer.private_key(), ), Err(BootleLanternPresentationPrivacyActionBuildErrorV1::PreparedPayloadDrift) ));
         };
 
         let mut nonce_substitution = clone_prepared_for_adversary(&prepared);
@@ -3292,17 +3225,7 @@ mod tests {
         )
         .expect("canonical P1 transcript");
         let pre_challenge = b"same canonical fixed-profile proof body";
-        assert_ne!(
-            presentation
-                .proof_core()
-                .derive_final_challenge(pre_challenge)
-                .expect("P2 challenge"),
-            blind_issuance
-                .proof_core()
-                .derive_final_challenge(pre_challenge)
-                .expect("P1 challenge"),
-            "P1 and P2 must not share a Fiat--Shamir challenge namespace"
-        );
+        proof_check!(ne => presentation .proof_core() .derive_final_challenge(pre_challenge) .expect("P2 challenge"), blind_issuance .proof_core() .derive_final_challenge(pre_challenge) .expect("P1 challenge"), "P1 and P2 must not share a Fiat--Shamir challenge namespace");
     }
 
     fn quadratic_test_variables(
@@ -3553,13 +3476,7 @@ mod tests {
             assert_eq!(linear, legacy_linear);
             assert_eq!(quadratic, legacy_quadratic);
             assert_eq!(linear, x.scale_centered(7).add(y.scale_centered(-11)));
-            assert_eq!(
-                quadratic,
-                x.multiply(x)
-                    .scale_centered(3)
-                    .add(x.multiply(y).scale_centered(-5))
-                    .add(y.multiply(y).scale_centered(2))
-            );
+            proof_check!(eq => quadratic, x.multiply(x) .scale_centered(3) .add(x.multiply(y).scale_centered(-5)) .add(y.multiply(y).scale_centered(2)));
             assert_eq!(q_positive, quadratic.add(linear).add(q0));
         }
     }
@@ -3582,10 +3499,7 @@ mod tests {
 
             let (bilinear, linear, quadratic) =
                 decompose_mask_quadratic_evaluations(&secret, &mask, q0, q_secret, |variables| {
-                    assert!(
-                        calls < PROVER_QUADRATIC_EVALUATIONS_PER_MASK_RETRY_V1,
-                        "the retry kernel must not make a fourth evaluation"
-                    );
+                    proof_check!(bool => calls < PROVER_QUADRATIC_EVALUATIONS_PER_MASK_RETRY_V1, "the retry kernel must not make a fourth evaluation");
                     assert_eq!(variables, &expected_inputs[calls]);
                     let evaluation = evaluations[calls];
                     calls += 1;
@@ -3620,18 +3534,8 @@ mod tests {
                 )
                 .add(secret_y.multiply(mask_y).scale_centered(4));
             assert_eq!(bilinear, expected_bilinear);
-            assert_eq!(
-                linear,
-                mask_x.scale_centered(7).add(mask_y.scale_centered(-11))
-            );
-            assert_eq!(
-                quadratic,
-                mask_x
-                    .multiply(mask_x)
-                    .scale_centered(3)
-                    .add(mask_x.multiply(mask_y).scale_centered(-5))
-                    .add(mask_y.multiply(mask_y).scale_centered(2))
-            );
+            proof_check!(eq => linear, mask_x.scale_centered(7).add(mask_y.scale_centered(-11)));
+            proof_check!(eq => quadratic, mask_x .multiply(mask_x) .scale_centered(3) .add(mask_x.multiply(mask_y).scale_centered(-5)) .add(mask_y.multiply(mask_y).scale_centered(2)));
         }
     }
 
@@ -3657,11 +3561,7 @@ mod tests {
                 },
             );
             assert_eq!(result, Err(PresentationProofErrorV1::InternalInvariant));
-            assert_eq!(
-                calls,
-                failure_index + 1,
-                "evaluation must stop immediately after the injected failure"
-            );
+            proof_check!(eq => calls, failure_index + 1, "evaluation must stop immediately after the injected failure");
         }
     }
 
@@ -3676,10 +3576,7 @@ mod tests {
         let lifted_constraints = equation
             .lifted_constraints(&variables)
             .expect("homogeneous coefficient-field lift");
-        assert_eq!(
-            lifted_constraints, canonical_constraints,
-            "a correctly shaped beta must make the homogeneous lift exactly canonical"
-        );
+        proof_check!(eq => lifted_constraints, canonical_constraints, "a correctly shaped beta must make the homogeneous lift exactly canonical");
         let scalar = equation
             .scalar_schwartz_accumulators(&variables)
             .expect("cfg(test) scalar oracle");
@@ -3692,15 +3589,9 @@ mod tests {
             .expect("masked Zq-to-Rq compiler");
 
         assert_eq!(masked[0].coefficients()[0], scalar[0]);
-        assert_eq!(
-            masked[0].coefficients()[APPLICATION_RING_DEGREE_V1 / 2],
-            scalar[1]
-        );
+        proof_check!(eq => masked[0].coefficients()[APPLICATION_RING_DEGREE_V1 / 2], scalar[1]);
         assert_eq!(masked[1].coefficients()[0], scalar[2]);
-        assert_eq!(
-            masked[1].coefficients()[APPLICATION_RING_DEGREE_V1 / 2],
-            scalar[3]
-        );
+        proof_check!(eq => masked[1].coefficients()[APPLICATION_RING_DEGREE_V1 / 2], scalar[3]);
     }
 
     #[test]
@@ -3723,20 +3614,9 @@ mod tests {
             let lifted_constraints = equation
                 .lifted_constraints(&variables)
                 .expect("homogeneous coefficient-field lift");
-            assert!(
-                canonical_constraints[..2 * (APPLICATION_RING_DEGREE_V1 - 1)]
-                    .iter()
-                    .any(|constraint| *constraint != 0),
-                "each injected beta coefficient must trip an independent shape equation"
-            );
+            proof_check!(bool => canonical_constraints[..2 * (APPLICATION_RING_DEGREE_V1 - 1)] .iter() .any(|constraint| *constraint != 0), "each injected beta coefficient must trip an independent shape equation");
             let projection_start = EVALUATION_CONSTRAINTS_V1 - 2 * PROJECTION_COORDINATES_V1;
-            assert!(
-                canonical_constraints[projection_start..]
-                    .iter()
-                    .zip(&lifted_constraints[projection_start..])
-                    .any(|(canonical, lifted)| canonical != lifted),
-                "shape noise must exercise the augmented projection lift"
-            );
+            proof_check!(bool => canonical_constraints[projection_start..] .iter() .zip(&lifted_constraints[projection_start..]) .any(|(canonical, lifted)| canonical != lifted), "shape noise must exercise the augmented projection lift");
 
             let lifted = equation
                 .lifted_schwartz_accumulators(&variables)
@@ -3745,15 +3625,9 @@ mod tests {
                 .schwartz_polynomials(&variables)
                 .expect("masked Zq-to-Rq compiler");
             assert_eq!(masked[0].coefficients()[0], lifted[0]);
-            assert_eq!(
-                masked[0].coefficients()[APPLICATION_RING_DEGREE_V1 / 2],
-                lifted[1]
-            );
+            proof_check!(eq => masked[0].coefficients()[APPLICATION_RING_DEGREE_V1 / 2], lifted[1]);
             assert_eq!(masked[1].coefficients()[0], lifted[2]);
-            assert_eq!(
-                masked[1].coefficients()[APPLICATION_RING_DEGREE_V1 / 2],
-                lifted[3]
-            );
+            proof_check!(eq => masked[1].coefficients()[APPLICATION_RING_DEGREE_V1 / 2], lifted[3]);
         }
     }
 
@@ -3767,16 +3641,8 @@ mod tests {
         for challenge in autostable_challenges() {
             let scaled = scale_quadratic_variables(&variables, challenge);
             let (scaled_linear, scaled_quadratic) = actual_quadratic_parts(&equation, &scaled);
-            assert_eq!(
-                scaled_linear,
-                challenge.multiply(linear),
-                "actual linear part must commute with the full ring challenge"
-            );
-            assert_eq!(
-                scaled_quadratic,
-                challenge.multiply(challenge).multiply(quadratic),
-                "actual homogeneous-quadratic part must commute with challenge squared"
-            );
+            proof_check!(eq => scaled_linear, challenge.multiply(linear), "actual linear part must commute with the full ring challenge");
+            proof_check!(eq => scaled_quadratic, challenge.multiply(challenge).multiply(quadratic), "actual homogeneous-quadratic part must commute with challenge squared");
         }
     }
 
@@ -3786,32 +3652,16 @@ mod tests {
         assert_eq!(PROVER_QUADRATIC_EVALUATIONS_PER_MASK_RETRY_V1, 3);
         assert_eq!(VERIFIER_QUADRATIC_EVALUATIONS_V1, 3);
         assert_eq!(MAX_QUADRATIC_EVALUATIONS_PER_PROVE_ATTEMPT_V1, 3_074);
-        assert_eq!(
-            MAX_QUADRATIC_EVALUATIONS_PER_PROVE_ATTEMPT_V1,
-            PROVER_PRECOMPUTED_QUADRATIC_EVALUATIONS_V1
-                + PROVER_QUADRATIC_EVALUATIONS_PER_MASK_RETRY_V1
-                    * MAX_RESPONSE_SAMPLING_ATTEMPTS_PER_PROVE_ATTEMPT_V1 as usize
-        );
+        proof_check!(eq => MAX_QUADRATIC_EVALUATIONS_PER_PROVE_ATTEMPT_V1, PROVER_PRECOMPUTED_QUADRATIC_EVALUATIONS_V1 + PROVER_QUADRATIC_EVALUATIONS_PER_MASK_RETRY_V1 * MAX_RESPONSE_SAMPLING_ATTEMPTS_PER_PROVE_ATTEMPT_V1 as usize);
         assert_eq!(MIN_RESPONSE_CONTEXTS_AT_GLOBAL_BUDGET_V1, 4);
         assert_eq!(MAX_TOP_LEVEL_QUADRATIC_EVALUATIONS_V1, 12_287);
     }
 
     #[test]
     fn native_secret_workspaces_are_heap_backed_for_validator_worker_stacks() {
-        assert_eq!(
-            core::mem::size_of::<SecretPolynomialVectorV1<TBOX_M2_V1>>(),
-            core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M2_V1]>>()
-        );
-        assert_eq!(
-            core::mem::size_of::<QuadraticVariablesV1>(),
-            core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M1_V1]>>()
-                + core::mem::size_of::<Box<[ProofPolynomialV1; QUADRATIC_MESSAGE_POLYNOMIALS_V1]>>(
-                )
-        );
-        assert_eq!(
-            core::mem::size_of::<super::super::toolbox::ShortWitnessV1>(),
-            core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M1_V1]>>()
-        );
+        proof_check!(eq => core::mem::size_of::<SecretPolynomialVectorV1<TBOX_M2_V1>>(), core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M2_V1]>>());
+        proof_check!(eq => core::mem::size_of::<QuadraticVariablesV1>(), core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M1_V1]>>() + core::mem::size_of::<Box<[ProofPolynomialV1; QUADRATIC_MESSAGE_POLYNOMIALS_V1]>>( ));
+        proof_check!(eq => core::mem::size_of::<super::super::toolbox::ShortWitnessV1>(), core::mem::size_of::<Box<[ProofPolynomialV1; TBOX_M1_V1]>>());
     }
 
     #[test]
@@ -3827,10 +3677,7 @@ mod tests {
         assert_eq!(budget.projection_draws, 7);
         assert_eq!(budget.response_mask_draws, 0);
         assert_eq!(budget.remaining(), 0);
-        assert_eq!(
-            budget.exhaustion_error(),
-            PresentationProofErrorV1::SamplingBudgetExhausted
-        );
+        proof_check!(eq => budget.exhaustion_error(), PresentationProofErrorV1::SamplingBudgetExhausted);
     }
 
     #[test]
@@ -3846,10 +3693,7 @@ mod tests {
         assert_eq!(budget.projection_draws, 0);
         assert_eq!(budget.response_mask_draws, 7);
         assert_eq!(budget.remaining(), 0);
-        assert_eq!(
-            budget.exhaustion_error(),
-            PresentationProofErrorV1::SamplingBudgetExhausted
-        );
+        proof_check!(eq => budget.exhaustion_error(), PresentationProofErrorV1::SamplingBudgetExhausted);
     }
 
     #[test]
@@ -3866,12 +3710,7 @@ mod tests {
         assert!(!budget.reserve(ProofRejectionStageV1::Projection));
         assert_eq!(budget.projection_draws, projection_draws);
         assert_eq!(budget.response_mask_draws, response_draws);
-        assert_eq!(
-            budget
-                .projection_draws
-                .checked_add(budget.response_mask_draws),
-            Some(MAX_PROOF_SAMPLING_ATTEMPTS_V1)
-        );
+        proof_check!(eq => budget .projection_draws .checked_add(budget.response_mask_draws), Some(MAX_PROOF_SAMPLING_ATTEMPTS_V1));
     }
 
     #[test]
@@ -3887,10 +3726,7 @@ mod tests {
         assert_eq!(budget.rejections.projection, 1);
         assert_eq!(budget.rejections.response_sampling, 1);
         assert_eq!(budget.rejections.response_norm, 1);
-        assert_eq!(
-            budget.exhaustion_error(),
-            PresentationProofErrorV1::SamplingBudgetExhausted
-        );
+        proof_check!(eq => budget.exhaustion_error(), PresentationProofErrorV1::SamplingBudgetExhausted);
     }
 
     #[test]
@@ -3903,23 +3739,11 @@ mod tests {
         exercised.record_response_sampling_rejection();
         exercised.record_response_norm_rejection();
 
-        assert_eq!(
-            format!("{untouched:?}"),
-            "ProofRejectionBudgetV1(<redacted>)"
-        );
+        proof_check!(eq => format!("{untouched:?}"), "ProofRejectionBudgetV1(<redacted>)");
         assert_eq!(format!("{exercised:?}"), format!("{untouched:?}"));
-        assert_eq!(
-            format!("{:?}", &exercised.rejections),
-            "ProofRejectionStatsV1(<redacted>)"
-        );
-        assert_eq!(
-            format!("{:?}", ProofRejectionStatsV1::default()),
-            format!("{:?}", &exercised.rejections)
-        );
-        assert_eq!(
-            format!("{}", exercised.exhaustion_error()),
-            "Bootle/Lantern sampling exhausted the shared proof work budget"
-        );
+        proof_check!(eq => format!("{:?}", &exercised.rejections), "ProofRejectionStatsV1(<redacted>)");
+        proof_check!(eq => format!("{:?}", ProofRejectionStatsV1::default()), format!("{:?}", &exercised.rejections));
+        proof_check!(eq => format!("{}", exercised.exhaustion_error()), "Bootle/Lantern sampling exhausted the shared proof work budget");
     }
 
     #[test]
@@ -3945,10 +3769,7 @@ mod tests {
 
     #[test]
     fn complete_native_proof_round_trip_and_adversarial_matrix() {
-        assert!(
-            BOOTLE_LANTERN_FULL_ENGINE_AVAILABLE_V1,
-            "the first-release public Bootle/Lantern engine must be active"
-        );
+        proof_check!(bool => BOOTLE_LANTERN_FULL_ENGINE_AVAILABLE_V1, "the first-release public Bootle/Lantern engine must be active");
         let fixture = fixture();
         let mut rng = TestRng::healthy(0x9e37_79b9_7f4a_7c15);
         let proof = prove_bound_presentation_v1(
@@ -3971,10 +3792,7 @@ mod tests {
 
         let encoded = proof.encode();
         assert_eq!(encoded.len(), PROOF_BYTES_V1);
-        assert_eq!(
-            hex::encode(Sha3_256::digest(&encoded)),
-            "fde02a3ec20bb584f9fc6aa440ccf370f6862304e2ee74056ea88a01e4d38f81"
-        );
+        proof_check!(eq => hex::encode(Sha3_256::digest(&encoded)), "fde02a3ec20bb584f9fc6aa440ccf370f6862304e2ee74056ea88a01e4d38f81");
         let decoded = BootleLanternPresentationProofV1::decode_exact(
             &encoded,
             u32::try_from(encoded.len()).expect("proof length fits u32"),
@@ -4000,19 +3818,9 @@ mod tests {
                 .expect("strict nominal P1 wire round trip");
         verify_blind_issuance_request_v1(&issued.p1_relation, issued.p1_transcript, &decoded_p1)
             .expect("decoded nominal P1 proof verifies");
-        assert_ne!(
-            proof.challenge_polynomial(),
-            issued.p1_proof.validated_body_v1().challenge_polynomial(),
-            "the issued P1 request and P2 presentation must not reuse a challenge"
-        );
-        assert_eq!(
-            BootleLanternPresentationProofV1::decode_exact(&p1_encoded, proof_cap),
-            Err(ProofCodecErrorV1::InvalidMagic)
-        );
-        assert_eq!(
-            BootleLanternBlindIssuanceRequestProofV1::decode_exact(&encoded, proof_cap),
-            Err(ProofCodecErrorV1::InvalidMagic)
-        );
+        proof_check!(ne => proof.challenge_polynomial(), issued.p1_proof.validated_body_v1().challenge_polynomial(), "the issued P1 request and P2 presentation must not reuse a challenge");
+        proof_check!(eq => BootleLanternPresentationProofV1::decode_exact(&p1_encoded, proof_cap), Err(ProofCodecErrorV1::InvalidMagic));
+        proof_check!(eq => BootleLanternBlindIssuanceRequestProofV1::decode_exact(&encoded, proof_cap), Err(ProofCodecErrorV1::InvalidMagic));
 
         // Replacing the complete nominal header makes either shared-layout
         // body structurally decodable as the other protocol. The respective
@@ -4036,15 +3844,7 @@ mod tests {
             issued.p1_transcript.proof_core().relation_digest(),
         )
         .expect("P2-purpose transcript over the exact P1 relation");
-        assert!(
-            verify_presentation_v1(
-                &issued.p1_relation,
-                p2_transcript_for_p1_relation,
-                &p1_body_as_p2,
-            )
-            .is_err(),
-            "a P1 body with a P2 header must fail the P2 purpose over the same relation"
-        );
+        proof_check!(bool => verify_presentation_v1( &issued.p1_relation, p2_transcript_for_p1_relation, &p1_body_as_p2, ) .is_err(), "a P1 body with a P2 header must fail the P2 purpose over the same relation");
 
         let mut p2_body_with_p1_header = encoded.clone();
         p2_body_with_p1_header[..PROOF_HEADER_BYTES_V1]
@@ -4069,151 +3869,45 @@ mod tests {
             fixture.transcript.relation_digest(),
         )
         .expect("P1-purpose transcript over the exact P2 relation");
-        assert!(
-            verify_blind_issuance_request_v1(
-                &fixture.relation,
-                p1_transcript_for_p2_relation,
-                &p2_body_as_p1,
-            )
-            .is_err(),
-            "a P2 body with a P1 header must fail the P1 purpose over the same relation"
-        );
+        proof_check!(bool => verify_blind_issuance_request_v1( &fixture.relation, p1_transcript_for_p2_relation, &p2_body_as_p1, ) .is_err(), "a P2 body with a P1 header must fail the P1 purpose over the same relation");
 
         let proof_ceiling =
             u32::try_from(encoded.len() - 1).expect("fixed proof length minus one fits u32");
-        assert!(matches!(
-            verify_bound_presentation_encoded_v1(
-                &fixture.statement,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &encoded,
-                proof_ceiling,
-            ),
-            Err(BoundPresentationEncodedErrorV1::Codec(
-                ProofCodecErrorV1::TooLarge { .. }
-            ))
-        ));
-        assert!(matches!(
-            verify_bound_presentation_encoded_v1(
-                &fixture.statement,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &encoded[..encoded.len() - 1],
-                u32::try_from(encoded.len()).expect("proof length fits u32"),
-            ),
-            Err(BoundPresentationEncodedErrorV1::Codec(
-                ProofCodecErrorV1::WrongLength { .. }
-            ))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_encoded_v1( &fixture.statement, &fixture.policy, fixture.genesis_hash, &encoded, proof_ceiling, ), Err(BoundPresentationEncodedErrorV1::Codec( ProofCodecErrorV1::TooLarge { .. } )) ));
+        proof_check!(bool => matches!( verify_bound_presentation_encoded_v1( &fixture.statement, &fixture.policy, fixture.genesis_hash, &encoded[..encoded.len() - 1], u32::try_from(encoded.len()).expect("proof length fits u32"), ), Err(BoundPresentationEncodedErrorV1::Codec( ProofCodecErrorV1::WrongLength { .. } )) ));
         let mut trailing = encoded.clone();
         trailing.push(0);
-        assert!(matches!(
-            verify_bound_presentation_encoded_v1(
-                &fixture.statement,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &trailing,
-                u32::try_from(trailing.len()).expect("proof length fits u32"),
-            ),
-            Err(BoundPresentationEncodedErrorV1::Codec(
-                ProofCodecErrorV1::WrongLength { .. }
-            ))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_encoded_v1( &fixture.statement, &fixture.policy, fixture.genesis_hash, &trailing, u32::try_from(trailing.len()).expect("proof length fits u32"), ), Err(BoundPresentationEncodedErrorV1::Codec( ProofCodecErrorV1::WrongLength { .. } )) ));
         let mut noncanonical = encoded.clone();
         noncanonical[PROOF_HEADER_BYTES_V1
             ..PROOF_HEADER_BYTES_V1 + super::super::params::PROOF_RESIDUE_BYTES_V1]
             .copy_from_slice(
                 &PROOF_MODULUS_V1.to_le_bytes()[..super::super::params::PROOF_RESIDUE_BYTES_V1],
             );
-        assert!(matches!(
-            verify_bound_presentation_encoded_v1(
-                &fixture.statement,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &noncanonical,
-                u32::try_from(noncanonical.len()).expect("proof length fits u32"),
-            ),
-            Err(BoundPresentationEncodedErrorV1::Codec(
-                ProofCodecErrorV1::NonCanonicalResidue { index: 0, .. }
-            ))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_encoded_v1( &fixture.statement, &fixture.policy, fixture.genesis_hash, &noncanonical, u32::try_from(noncanonical.len()).expect("proof length fits u32"), ), Err(BoundPresentationEncodedErrorV1::Codec( ProofCodecErrorV1::NonCanonicalResidue { index: 0, .. } )) ));
 
         let mut bad_magic = encoded.clone();
         bad_magic[0] ^= 1;
-        assert!(matches!(
-            verify_bound_presentation_encoded_v1(
-                &fixture.statement,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &bad_magic,
-                u32::try_from(bad_magic.len()).expect("proof length fits u32"),
-            ),
-            Err(BoundPresentationEncodedErrorV1::Codec(
-                ProofCodecErrorV1::InvalidMagic
-            ))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_encoded_v1( &fixture.statement, &fixture.policy, fixture.genesis_hash, &bad_magic, u32::try_from(bad_magic.len()).expect("proof length fits u32"), ), Err(BoundPresentationEncodedErrorV1::Codec( ProofCodecErrorV1::InvalidMagic )) ));
 
-        assert!(matches!(
-            verify_bound_presentation_v1(&fixture.statement, &fixture.policy, [0x33; 32], &proof,),
-            Err(BoundPresentationErrorV1::Proof(_))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_v1(&fixture.statement, &fixture.policy, [0x33; 32], &proof,), Err(BoundPresentationErrorV1::Proof(_)) ));
         let mut changed_intent = fixture.statement.clone();
         changed_intent.context.transaction_intent_digest =
             PrivacyTransactionIntentDigestV1::new(raw(0x61));
-        assert!(
-            verify_bound_presentation_v1(
-                &changed_intent,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &proof,
-            )
-            .is_err()
-        );
+        proof_check!(bool => verify_bound_presentation_v1( &changed_intent, &fixture.policy, fixture.genesis_hash, &proof, ) .is_err());
         let mut changed_action = fixture.statement.clone();
         changed_action.context.action_index += 1;
-        assert!(
-            verify_bound_presentation_v1(
-                &changed_action,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &proof,
-            )
-            .is_err()
-        );
+        proof_check!(bool => verify_bound_presentation_v1( &changed_action, &fixture.policy, fixture.genesis_hash, &proof, ) .is_err());
         let mut changed_parameter = fixture.statement.clone();
         changed_parameter.context.parameter_digest = PrivacyParameterDigestV1::new(raw(0x62));
-        assert!(
-            verify_bound_presentation_v1(
-                &changed_parameter,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &proof,
-            )
-            .is_err()
-        );
+        proof_check!(bool => verify_bound_presentation_v1( &changed_parameter, &fixture.policy, fixture.genesis_hash, &proof, ) .is_err());
         let mut changed_disclosure = fixture.statement.clone();
         changed_disclosure.disclosures[0].value = BootleLanternAttributeValueV1::new([2; 8]);
-        assert!(matches!(
-            verify_bound_presentation_v1(
-                &changed_disclosure,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &proof,
-            ),
-            Err(BoundPresentationErrorV1::Relation(_))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_v1( &changed_disclosure, &fixture.policy, fixture.genesis_hash, &proof, ), Err(BoundPresentationErrorV1::Relation(_)) ));
         let mut changed_policy_digest = fixture.statement.clone();
         changed_policy_digest.issuer_policy_record_digest =
             PrivacyBootleLanternIssuerPolicyDigestV1::new(raw(0x63));
-        assert!(matches!(
-            verify_bound_presentation_v1(
-                &changed_policy_digest,
-                &fixture.policy,
-                fixture.genesis_hash,
-                &proof,
-            ),
-            Err(BoundPresentationErrorV1::Relation(_))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_v1( &changed_policy_digest, &fixture.policy, fixture.genesis_hash, &proof, ), Err(BoundPresentationErrorV1::Relation(_)) ));
         let mut substituted_policy = fixture.policy.clone();
         substituted_policy.policy_id = PrivacyPolicyIdV1::new(raw(0x64));
         substituted_policy.record_digest = PrivacyBootleLanternIssuerPolicyDigestV1::new([0; 32]);
@@ -4223,15 +3917,7 @@ mod tests {
         substituted_policy
             .validate()
             .expect("independently valid substituted policy");
-        assert!(matches!(
-            verify_bound_presentation_v1(
-                &fixture.statement,
-                &substituted_policy,
-                fixture.genesis_hash,
-                &proof,
-            ),
-            Err(BoundPresentationErrorV1::Relation(_))
-        ));
+        proof_check!(bool => matches!( verify_bound_presentation_v1( &fixture.statement, &substituted_policy, fixture.genesis_hash, &proof, ), Err(BoundPresentationErrorV1::Relation(_)) ));
 
         // Every canonical proof section is transcript- or equation-bound.
         for index in [
@@ -4247,10 +3933,7 @@ mod tests {
             let changed = proof_from_mutation(&proof, |coefficients| {
                 coefficients[index] = alternate_residue(coefficients[index]);
             });
-            assert!(
-                verify_presentation_v1(&fixture.relation, fixture.transcript, &changed).is_err(),
-                "mutation at flat coefficient {index} must fail"
-            );
+            proof_check!(bool => verify_presentation_v1(&fixture.relation, fixture.transcript, &changed).is_err(), "mutation at flat coefficient {index} must fail");
         }
 
         // Keep the challenge encoding canonical while changing its value.
@@ -4263,62 +3946,36 @@ mod tests {
             };
             coefficients[CHALLENGE_START_TEST] = proof_residue_from_centered_v1(replacement);
         });
-        assert!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &challenge_changed)
-                .is_err()
-        );
+        proof_check!(bool => verify_presentation_v1(&fixture.relation, fixture.transcript, &challenge_changed) .is_err());
 
         let invalid_h = proof_from_mutation(&proof, |coefficients| {
             coefficients[H_START_TEST] = 1;
         });
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &invalid_h),
-            Err(PresentationProofErrorV1::InvalidSchwartzCommitment)
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, fixture.transcript, &invalid_h), Err(PresentationProofErrorV1::InvalidSchwartzCommitment) ));
 
         let excessive_z1 = proof_from_mutation(&proof, |coefficients| {
             coefficients[Z1_START_TEST] = proof_residue_from_centered_v1(1_040_728_452);
         });
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z1),
-            Err(PresentationProofErrorV1::ResponseBound(
-                ResponseBoundErrorV1::Z1NormExceeded
-            ))
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z1), Err(PresentationProofErrorV1::ResponseBound( ResponseBoundErrorV1::Z1NormExceeded )) ));
 
         let invalid_hint = proof_from_mutation(&proof, |coefficients| {
             coefficients[HINT_START_TEST] = proof_residue_from_centered_v1(
                 i64::try_from(COMPRESSION_MODULUS_V1 / 2 + 1).expect("hint bound fits i64"),
             );
         });
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &invalid_hint),
-            Err(PresentationProofErrorV1::ResponseBound(
-                ResponseBoundErrorV1::HintOutOfRange
-            ))
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, fixture.transcript, &invalid_hint), Err(PresentationProofErrorV1::ResponseBound( ResponseBoundErrorV1::HintOutOfRange )) ));
 
         let excessive_z3 = proof_from_mutation(&proof, |coefficients| {
             coefficients[Z3_START_TEST] = proof_residue_from_centered_v1(10_661_921);
         });
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z3),
-            Err(PresentationProofErrorV1::ResponseBound(
-                ResponseBoundErrorV1::Z3NormExceeded
-            ))
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z3), Err(PresentationProofErrorV1::ResponseBound( ResponseBoundErrorV1::Z3NormExceeded )) ));
 
         let excessive_z4 = proof_from_mutation(&proof, |coefficients| {
             coefficients[Z4_START_TEST] = proof_residue_from_centered_v1(
                 i64::try_from(Z4_INFINITY_NORM_BOUND_V1 + 1).expect("z4 bound fits i64"),
             );
         });
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z4),
-            Err(PresentationProofErrorV1::ResponseBound(
-                ResponseBoundErrorV1::Z4InfinityNormExceeded
-            ))
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, fixture.transcript, &excessive_z4), Err(PresentationProofErrorV1::ResponseBound( ResponseBoundErrorV1::Z4InfinityNormExceeded )) ));
 
         // A replay under another public statement or transaction intent fails.
         for changed_binding in [
@@ -4354,19 +4011,14 @@ mod tests {
             [0x61; 32],
         )
         .expect("non-zero wrong relation digest");
-        assert!(matches!(
-            verify_presentation_v1(&fixture.relation, wrong_relation_transcript, &proof),
-            Err(PresentationProofErrorV1::RelationDigestMismatch)
-        ));
+        proof_check!(bool => matches!( verify_presentation_v1(&fixture.relation, wrong_relation_transcript, &proof), Err(PresentationProofErrorV1::RelationDigestMismatch) ));
 
         // The all-zero algebraic forgery is canonical on the wire but invalid.
         let zero_forgery = BootleLanternPresentationProofV1::from_coefficients(
             vec![0_u64; PROOF_COEFFICIENTS_V1].into_boxed_slice(),
         )
         .expect("zero proof has a canonical challenge representation");
-        assert!(
-            verify_presentation_v1(&fixture.relation, fixture.transcript, &zero_forgery).is_err()
-        );
+        proof_check!(bool => verify_presentation_v1(&fixture.relation, fixture.transcript, &zero_forgery).is_err());
     }
 
     #[test]
@@ -4378,37 +4030,20 @@ mod tests {
             TestRng::stuck(0x7f),
             TestRng::periodic(8),
         ] {
-            assert!(matches!(
-                prove_presentation_v1(
-                    &fixture.relation,
-                    &fixture.witness,
-                    fixture.transcript,
-                    &mut rng
-                ),
-                Err(PresentationProofErrorV1::Sampling(
-                    SamplingErrorV1::RandomnessUnavailable
-                        | SamplingErrorV1::RandomnessHealthCheckFailed
-                ))
-            ));
+            proof_check!(bool => matches!( prove_presentation_v1( &fixture.relation, &fixture.witness, fixture.transcript, &mut rng ), Err(PresentationProofErrorV1::Sampling( SamplingErrorV1::RandomnessUnavailable | SamplingErrorV1::RandomnessHealthCheckFailed )) ));
         }
 
         let mut invalid = valid_witness();
         invalid.signature_one[0] = ApplicationPolynomialV1::constant(APPLICATION_MODULUS_V1 / 2)
             .expect("canonical application coefficient");
         let mut rng = TestRng::healthy(0x243f_6a88_85a3_08d3);
-        assert!(matches!(
-            prove_presentation_v1(&fixture.relation, &invalid, fixture.transcript, &mut rng),
-            Err(PresentationProofErrorV1::Toolbox(_))
-        ));
+        proof_check!(bool => matches!( prove_presentation_v1(&fixture.relation, &invalid, fixture.transcript, &mut rng), Err(PresentationProofErrorV1::Toolbox(_)) ));
     }
 
     #[test]
     fn proof_constructor_rejects_noncanonical_residues_before_verification() {
         let mut coefficients = vec![0_u64; PROOF_COEFFICIENTS_V1];
         coefficients[0] = PROOF_MODULUS_V1;
-        assert!(matches!(
-            BootleLanternPresentationProofV1::from_coefficients(coefficients.into_boxed_slice()),
-            Err(ProofCodecErrorV1::NonCanonicalResidue { index: 0, .. })
-        ));
+        proof_check!(bool => matches!( BootleLanternPresentationProofV1::from_coefficients(coefficients.into_boxed_slice()), Err(ProofCodecErrorV1::NonCanonicalResidue { index: 0, .. }) ));
     }
 }

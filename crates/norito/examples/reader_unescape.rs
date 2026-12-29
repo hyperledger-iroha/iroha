@@ -1,5 +1,5 @@
 //! Example: Streaming tokens and unescaping strings with Norito JSON.
-//! Run: `cargo run -p norito --example reader_unescape --features json -- "{\"name\":\"al\\u0069ce\"}"`
+//! Run: `cargo run -p norito --example reader_unescape --features dev-tools --features json -- "{\"name\":\"al\\u0069ce\"}"`
 
 #[cfg(feature = "json")]
 use norito::json::{Reader, Token, unescape_json_string};

@@ -3,17 +3,7 @@
 use ivm::{IVM, VMError, syscalls};
 
 mod common;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&type_id.to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
+use common::make_raw_tlv as make_tlv;
 
 #[test]
 fn default_host_input_publish_rejects_unknown_type_id() {

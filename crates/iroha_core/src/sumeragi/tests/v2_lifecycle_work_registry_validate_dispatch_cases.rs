@@ -136,8 +136,7 @@
         marker: u8,
     ) -> CandidateAdmission {
         let context = LifecycleContext::new(LifecycleDigest::new([0x31; 32]), 7);
-        let replay =
-            super::super::replay_authority::exact_record_fixture(context, stage_kind, marker);
+        let replay = super::super::replay_authority::exact_record_fixture(context, stage_kind, marker);
         assert_eq!((replay.key.phase(), replay.work_class), (phase, work_class));
         let root = super::super::CausalRoot::new(LifecycleDigest::new([0x34; 32]));
         let slot = PhysicalSlotId::for_capacity(CapacityClass::Effect, 0);
@@ -215,7 +214,8 @@
         let pending = ownership
             .pending_adapter_effect_binding(&effect)
             .expect("mint pending registry fixture");
-        ConcreteLifecycleWork::from_exact(effect, pending).expect("construct exact concrete work")
+        ConcreteLifecycleWork::from_inert_fixture_for_test(effect, pending)
+            .expect("construct exact concrete work")
     }
 
     fn owner(seed: u8, first_ordinal: u128) -> OwnerId {
@@ -276,8 +276,7 @@
             LifecycleStageKind::StoreBody,
             0x63,
         );
-        let context =
-            LifecycleContext::new(candidate.key.context(), candidate.key.round().height());
+        let context = LifecycleContext::new(candidate.key.context(), candidate.key.round().height());
         let mut coordinator = LifecycleCoordinator::new(
             context,
             0,
@@ -380,6 +379,62 @@
         canonical_wire: Vec<u8>,
         manifest: wire::PayloadManifest,
         store_ownership: RuntimeEffectOwnership,
+    }
+
+    #[cfg(feature = "bls")]
+    impl DurableStoreFixture {
+        fn into_parts(
+            self,
+        ) -> (
+            ConcreteLifecycleWorkRegistry,
+            VerifiedHeightContext,
+            ConcreteWorkAddress,
+            TurnLease,
+            PhysicalSlotId,
+            AdapterEffect,
+            HashOf<wire::PayloadManifest>,
+        ) {
+            (
+                self.registry,
+                self.verified,
+                self.address,
+                self.lease,
+                self.slot,
+                self.effect,
+                self.expected_manifest_hash,
+            )
+        }
+    }
+
+    #[cfg(feature = "bls")]
+    impl DurableValidateFixture {
+        fn into_parts(
+            self,
+        ) -> (
+            ConcreteLifecycleWorkRegistry,
+            VerifiedHeightContext,
+            ConcreteWorkAddress,
+            TurnLease,
+            PhysicalSlotId,
+            AdapterEffect,
+            HashOf<wire::PayloadManifest>,
+            Vec<u8>,
+            wire::PayloadManifest,
+            RuntimeEffectOwnership,
+        ) {
+            (
+                self.registry,
+                self.verified,
+                self.address,
+                self.lease,
+                self.slot,
+                self.effect,
+                self.expected_manifest_hash,
+                self.canonical_wire,
+                self.manifest,
+                self.store_ownership,
+            )
+        }
     }
 
     #[cfg(feature = "bls")]
@@ -809,7 +864,7 @@
                 7,
                 durable.round().height,
                 HashOf::from_untyped_unchecked(Hash::new(b"detached Validate merge parent")),
-                Hash::new(b"detached Validate merge chain"),
+                crate::sumeragi::synthetic_network_id("detached Validate merge chain"),
                 1,
                 HashOf::new(&Vec::<PeerId>::new()),
                 Vec::new(),
@@ -960,9 +1015,7 @@
     }
 
     #[cfg(feature = "bls")]
-    fn claimed_durable_validate_coordinator(
-        fixture: &DurableValidateFixture,
-    ) -> LifecycleCoordinator {
+    fn claimed_durable_validate_coordinator(fixture: &DurableValidateFixture) -> LifecycleCoordinator {
         let work = fixture
             .registry
             .entries
@@ -1103,8 +1156,7 @@
         } = waiting_durable_validate_fixture_at_view(marker, view);
         let executed = match outcome {
             ReadyDurableValidateFixtureOutcome::Validated => {
-                let commitment =
-                    ValidatedBodyReceipt::for_test(durable.clone()).execution_commitment();
+                let commitment = ValidatedBodyReceipt::for_test(durable.clone()).execution_commitment();
                 dispatch
                     .execute(&mut store, |_| Ok::<_, DetachedValidationError>(commitment))
                     .expect("execute successful Ready Validate fixture")

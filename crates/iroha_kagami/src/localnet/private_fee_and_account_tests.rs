@@ -38,15 +38,8 @@ fn private_dataspace_peer_configs_use_direct_fee_settlement() {
                 .and_then(toml::Value::as_table)
                 .expect("nexus fees table");
 
-            assert_eq!(
-                fees.get("per_gas_unit_fee").and_then(toml::Value::as_str),
-                Some("0.00005")
-            );
-            assert_eq!(
-                fees.get("settlement_mode").and_then(toml::Value::as_str),
-                Some("direct"),
-                "private {label} peer {peer} must use genesis-compatible direct fee settlement"
-            );
+            assertion_rows! { assert_eq!( fees.get("per_gas_unit_fee").and_then(toml::Value::as_str), Some("0.00005") ); }
+            assertion_rows! { assert_eq!( fees.get("settlement_mode").and_then(toml::Value::as_str), Some("direct"), "private {label} peer {peer} must use genesis-compatible direct fee settlement" ); }
         }
     }
 }

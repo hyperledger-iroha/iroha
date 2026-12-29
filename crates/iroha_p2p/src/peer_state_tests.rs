@@ -14,11 +14,7 @@ fn consensus_caps(fingerprint: [u8; 32]) -> ConsensusConfigCaps {
 #[test]
 fn v2_peer_admission_compares_canonical_shared_config_fingerprint() {
     let expected = consensus_caps([0xA5; 32]);
-    assert_eq!(
-        consensus_config_mismatch(&expected, &expected),
-        None,
-        "identical canonical admission digests must be accepted",
-    );
+    assertion_rows! { assert_eq!( consensus_config_mismatch(&expected, &expected), None, "identical canonical admission digests must be accepted", ); }
 
     let changed = consensus_caps([0x5A; 32]);
     let mismatch = consensus_config_mismatch(&expected, &changed)

@@ -84,6 +84,41 @@ def test_checked_in_manifest_exhaustively_maps_locked_workspace() -> None:
     assert len(packages) == sum(len(packages) for packages in manifest.lanes.values())
 
 
+def test_non_workspace_vega_source_uses_vendor_all_lane_and_stale_entry_fails() -> None:
+    """A vendored non-member stays covered without posing as a Cargo package."""
+
+    metadata = rust_ci.load_cargo_metadata(root=ROOT)
+    packages = rust_ci.workspace_packages(metadata, root=ROOT)
+    manifest = rust_ci.load_lane_manifest()
+    assert "vega-prover" not in packages
+    assert "vega-prover" not in manifest.package_lane
+    assert "vendor/**" in manifest.all_patterns
+
+    broken_lanes = dict(manifest.lanes)
+    broken_lanes["execution"] = (*broken_lanes["execution"], "vega-prover")
+    broken = rust_ci.LaneManifest(
+        lanes=broken_lanes,
+        generated_patterns=manifest.generated_patterns,
+        all_patterns=manifest.all_patterns,
+        ignore_patterns=manifest.ignore_patterns,
+        lane_patterns=manifest.lane_patterns,
+    )
+    with pytest.raises(rust_ci.ClassificationError, match="absent from workspace"):
+        rust_ci.validate_manifest(broken, packages)
+
+
+def test_lane_manifest_rejects_shell_active_lane_names(tmp_path: Path) -> None:
+    """Workflow matrix lane names are safe before any shell interpolation."""
+
+    manifest = tmp_path / "rust_lanes.toml"
+    manifest.write_text(
+        'version = 1\n[lanes."safe; touch injected"]\npackages = ["base"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(rust_ci.ClassificationError, match="lane name must match"):
+        rust_ci.load_lane_manifest(manifest)
+
+
 def test_package_change_expands_reverse_dependency_closure(tmp_path: Path) -> None:
     """A foundation edit selects its node and integration dependants."""
 

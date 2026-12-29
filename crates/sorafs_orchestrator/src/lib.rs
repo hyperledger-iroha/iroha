@@ -1,6 +1,19 @@
 //! High-level orchestrator facade wiring SoraFS scoreboards to the async
 //! multi-source fetch loop implemented in `sorafs_car`.
 
+#[cfg(test)]
+macro_rules! sorafs_orchestrator_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, VecDeque},
@@ -6752,23 +6765,11 @@ mod tests {
         };
         let orchestrator = Orchestrator::new(config);
 
-        assert!(
-            orchestrator
-                .reconcile_circuits()
-                .expect("circuit reconciliation should not fail when disabled")
-                .is_none(),
-            "reconciliation should be skipped when the circuit manager is disabled"
-        );
+        sorafs_orchestrator_exact_check!(bool => orchestrator .reconcile_circuits() .expect("circuit reconciliation should not fail when disabled") .is_none(), "reconciliation should be skipped when the circuit manager is disabled");
         assert!(orchestrator.active_circuits().is_empty());
         assert!(orchestrator.circuit_rotation_history().is_empty());
-        assert!(
-            !orchestrator.record_circuit_latency(CircuitId::from_raw(7), Duration::from_millis(5),),
-            "latency recording must no-op when circuits are disabled"
-        );
-        assert!(
-            orchestrator.teardown_circuits(SystemTime::now()).is_none(),
-            "teardown should return None when circuits are disabled"
-        );
+        sorafs_orchestrator_exact_check!(bool => !orchestrator.record_circuit_latency(CircuitId::from_raw(7), Duration::from_millis(5),), "latency recording must no-op when circuits are disabled");
+        sorafs_orchestrator_exact_check!(bool => orchestrator.teardown_circuits(SystemTime::now()).is_none(), "teardown should return None when circuits are disabled");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6819,10 +6820,7 @@ mod tests {
         assert_eq!(outcome.bytes, vec![0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
         let stats = handle.queue_stats();
-        assert!(
-            stats.hedged_batches >= 1,
-            "expected hedged batch to be recorded, stats={stats:?}"
-        );
+        sorafs_orchestrator_exact_check!(bool => stats.hedged_batches >= 1, "expected hedged batch to be recorded, stats={stats:?}");
     }
 
     #[test]
@@ -6859,63 +6857,27 @@ mod tests {
             .reconcile_circuits_at(UNIX_EPOCH + Duration::from_secs(10))
             .expect("initial reconciliation must succeed")
             .expect("circuit manager should be enabled");
-        assert_eq!(
-            initial_report.events.len(),
-            1,
-            "initial reconciliation should emit a build event"
-        );
-        assert!(
-            matches!(initial_report.events[0], CircuitEvent::Built { .. }),
-            "expected a built event after initial reconciliation"
-        );
+        sorafs_orchestrator_exact_check!(eq => initial_report.events.len(), 1, "initial reconciliation should emit a build event");
+        sorafs_orchestrator_exact_check!(bool => matches!(initial_report.events[0], CircuitEvent::Built { .. }), "expected a built event after initial reconciliation");
         assert_eq!(initial_report.active.len(), 1);
-        assert!(
-            initial_report.rotation_history.is_empty(),
-            "rotation history should be empty after initial build"
-        );
+        sorafs_orchestrator_exact_check!(bool => initial_report.rotation_history.is_empty(), "rotation history should be empty after initial build");
 
         let active_circuit = &initial_report.active[0];
-        assert!(
-            orchestrator.record_circuit_latency(active_circuit.id, Duration::from_millis(47)),
-            "latency sample should be recorded for active circuit"
-        );
+        sorafs_orchestrator_exact_check!(bool => orchestrator.record_circuit_latency(active_circuit.id, Duration::from_millis(47)), "latency sample should be recorded for active circuit");
 
         let rotated_report = orchestrator
             .reconcile_circuits_at(UNIX_EPOCH + Duration::from_secs(13))
             .expect("rotation reconciliation must succeed")
             .expect("circuit manager should remain enabled");
-        assert!(
-            rotated_report
-                .events
-                .iter()
-                .any(|event| matches!(event, CircuitEvent::Retired { .. })),
-            "expected a retirement event after TTL expiration"
-        );
-        assert!(
-            orchestrator
-                .circuit_rotation_history()
-                .iter()
-                .any(|record| matches!(record.reason, CircuitRetirementReason::Expired)),
-            "rotation history should record the expired circuit"
-        );
+        sorafs_orchestrator_exact_check!(bool => rotated_report .events .iter() .any(|event| matches!(event, CircuitEvent::Retired { .. })), "expected a retirement event after TTL expiration");
+        sorafs_orchestrator_exact_check!(bool => orchestrator .circuit_rotation_history() .iter() .any(|record| matches!(record.reason, CircuitRetirementReason::Expired)), "rotation history should record the expired circuit");
 
         let teardown_records = orchestrator
             .teardown_circuits(UNIX_EPOCH + Duration::from_secs(20))
             .expect("teardown should return rotation records");
-        assert!(
-            !teardown_records.is_empty(),
-            "teardown must produce rotation records"
-        );
-        assert!(
-            teardown_records
-                .iter()
-                .any(|record| matches!(record.reason, CircuitRetirementReason::ManualTeardown)),
-            "teardown should tag retired circuits with ManualTeardown"
-        );
-        assert!(
-            orchestrator.active_circuits().is_empty(),
-            "no circuits should remain active after teardown"
-        );
+        sorafs_orchestrator_exact_check!(bool => !teardown_records.is_empty(), "teardown must produce rotation records");
+        sorafs_orchestrator_exact_check!(bool => teardown_records .iter() .any(|record| matches!(record.reason, CircuitRetirementReason::ManualTeardown)), "teardown should tag retired circuits with ManualTeardown");
+        sorafs_orchestrator_exact_check!(bool => orchestrator.active_circuits().is_empty(), "no circuits should remain active after teardown");
     }
 
     fn spawn_privacy_server(
@@ -7050,10 +7012,7 @@ mod tests {
             "https://[4000::1]/events",
         ] {
             let url = Url::parse(raw).expect("URL fixture parses");
-            assert!(
-                validate_outbound_url(&url, OutboundNetworkPolicy::PRODUCTION).is_err(),
-                "unsafe URL was accepted: {raw}"
-            );
+            sorafs_orchestrator_exact_check!(bool => validate_outbound_url(&url, OutboundNetworkPolicy::PRODUCTION).is_err(), "unsafe URL was accepted: {raw}");
         }
 
         for raw in [
@@ -7071,36 +7030,13 @@ mod tests {
     fn dns_validation_rejects_mixed_private_answers_and_rebinding() {
         let public: SocketAddr = "93.184.216.34:443".parse().expect("public address");
         let private: SocketAddr = "10.0.0.8:443".parse().expect("private address");
-        assert!(
-            validate_resolved_addresses(
-                "privacy.example.org",
-                [public, private],
-                OutboundNetworkPolicy::PRODUCTION,
-            )
-            .is_err()
-        );
-        assert_eq!(
-            validate_resolved_addresses(
-                "privacy.example.org",
-                [public, public],
-                OutboundNetworkPolicy::PRODUCTION,
-            )
-            .expect("public address set")
-            .as_slice(),
-            &[public]
-        );
+        sorafs_orchestrator_exact_check!(bool => validate_resolved_addresses( "privacy.example.org", [public, private], OutboundNetworkPolicy::PRODUCTION, ) .is_err());
+        sorafs_orchestrator_exact_check!(eq => validate_resolved_addresses( "privacy.example.org", [public, public], OutboundNetworkPolicy::PRODUCTION, ) .expect("public address set") .as_slice(), &[public]);
 
         let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1).map(|suffix| {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, suffix as u8)), 443)
         });
-        assert!(matches!(
-            validate_resolved_addresses(
-                "privacy.example.org",
-                excessive,
-                OutboundNetworkPolicy::PRODUCTION,
-            ),
-            Err(OutboundTargetError::TooManyDnsAnswers)
-        ));
+        sorafs_orchestrator_exact_check!(bool => matches!( validate_resolved_addresses( "privacy.example.org", excessive, OutboundNetworkPolicy::PRODUCTION, ), Err(OutboundTargetError::TooManyDnsAnswers) ));
     }
 
     #[test]
@@ -7229,10 +7165,7 @@ mod tests {
             .send()
             .await
             .expect("receive oversized response headers");
-        assert!(matches!(
-            read_bounded_privacy_response(response).await,
-            Err(PrivacyResponseError::ContentLength { .. })
-        ));
+        sorafs_orchestrator_exact_check!(bool => matches!( read_bounded_privacy_response(response).await, Err(PrivacyResponseError::ContentLength { .. }) ));
         handle.join().expect("oversized response server exits");
     }
 
@@ -7247,41 +7180,19 @@ mod tests {
         let config =
             bindings::config_from_json(&value).expect("parse orchestrator compliance config");
 
-        assert_eq!(
-            config.compliance.operator_jurisdictions(),
-            &["US".to_string(), "JP".to_string()]
-        );
-        assert!(
-            config
-                .compliance
-                .jurisdiction_opt_outs()
-                .any(|code| code == "US")
-        );
+        sorafs_orchestrator_exact_check!(eq => config.compliance.operator_jurisdictions(), &["US".to_string(), "JP".to_string()]);
+        sorafs_orchestrator_exact_check!(bool => config .compliance .jurisdiction_opt_outs() .any(|code| code == "US"));
         let digest_vec =
             hex::decode("C6B434E5F23ABD318F01FEDB834B34BD16B46E0CC44CD70536233A632DFA3828")
                 .expect("hex digest");
         let digest: [u8; Hash::LENGTH] = digest_vec.clone().try_into().expect("digest length");
-        assert!(
-            config
-                .compliance
-                .blinded_cid_opt_outs()
-                .any(|entry| entry == &digest)
-        );
-        assert!(
-            config
-                .compliance
-                .audit_contacts()
-                .iter()
-                .any(|contact| contact.starts_with("mailto:"))
-        );
+        sorafs_orchestrator_exact_check!(bool => config .compliance .blinded_cid_opt_outs() .any(|entry| entry == &digest));
+        sorafs_orchestrator_exact_check!(bool => config .compliance .audit_contacts() .iter() .any(|contact| contact.starts_with("mailto:")));
         let attestations = config.compliance.attestations();
         assert_eq!(attestations.len(), 2);
         let first = &attestations[0];
         assert_eq!(first.jurisdiction(), Some("US"));
-        assert_eq!(
-            first.document_uri(),
-            "https://gov.example.org/gar/us-attestation.pdf"
-        );
+        sorafs_orchestrator_exact_check!(eq => first.document_uri(), "https://gov.example.org/gar/us-attestation.pdf");
         let first_digest: [u8; Hash::LENGTH] =
             hex::decode("37E8AA2E0C9BE3D64B2812747307D534642856A3F234D6F087E42A54B3A8380F")
                 .expect("first attestation digest")
@@ -7292,10 +7203,7 @@ mod tests {
         assert_eq!(first.expires_at_ms(), Some(1_706_000_000_000));
         let second = &attestations[1];
         assert_eq!(second.jurisdiction(), None);
-        assert_eq!(
-            second.document_uri(),
-            "https://gov.example.org/gar/global-attestation.json"
-        );
+        sorafs_orchestrator_exact_check!(eq => second.document_uri(), "https://gov.example.org/gar/global-attestation.json");
         let second_digest: [u8; Hash::LENGTH] =
             hex::decode("9D0E16C6F42449F57AD1BB221B35A484AF881B40B3F99588635B9A5FB1F88DA2")
                 .expect("second attestation digest")
@@ -7384,25 +7292,9 @@ mod tests {
             .expect("parse canonical compliance catalog");
 
         assert!(config.compliance.operator_jurisdictions().is_empty());
-        assert!(
-            config
-                .compliance
-                .jurisdiction_opt_outs()
-                .any(|code| code == "US")
-        );
-        assert!(
-            config
-                .compliance
-                .blinded_cid_opt_outs()
-                .all(|digest| digest.len() == Hash::LENGTH)
-        );
-        assert!(
-            config
-                .compliance
-                .audit_contacts()
-                .iter()
-                .any(|contact| contact.starts_with("https://"))
-        );
+        sorafs_orchestrator_exact_check!(bool => config .compliance .jurisdiction_opt_outs() .any(|code| code == "US"));
+        sorafs_orchestrator_exact_check!(bool => config .compliance .blinded_cid_opt_outs() .all(|digest| digest.len() == Hash::LENGTH));
+        sorafs_orchestrator_exact_check!(bool => config .compliance .audit_contacts() .iter() .any(|contact| contact.starts_with("https://")));
     }
 
     #[test]
@@ -7451,41 +7343,17 @@ mod tests {
 
     #[test]
     fn policy_parsers_accept_only_exact_v1_labels() {
-        assert_eq!(
-            TransportPolicy::parse("soranet-first"),
-            Some(TransportPolicy::SoranetPreferred)
-        );
-        assert_eq!(
-            TransportPolicy::parse("soranet-strict"),
-            Some(TransportPolicy::SoranetStrict)
-        );
-        assert_eq!(
-            TransportPolicy::parse("direct-only"),
-            Some(TransportPolicy::DirectOnly)
-        );
-        assert_eq!(
-            AnonymityPolicy::parse("anon-guard-pq"),
-            Some(AnonymityPolicy::GuardPq)
-        );
-        assert_eq!(
-            AnonymityPolicy::parse("anon-majority-pq"),
-            Some(AnonymityPolicy::MajorityPq)
-        );
-        assert_eq!(
-            AnonymityPolicy::parse("anon-strict-pq"),
-            Some(AnonymityPolicy::StrictPq)
-        );
+        sorafs_orchestrator_exact_check!(eq => TransportPolicy::parse("soranet-first"), Some(TransportPolicy::SoranetPreferred));
+        sorafs_orchestrator_exact_check!(eq => TransportPolicy::parse("soranet-strict"), Some(TransportPolicy::SoranetStrict));
+        sorafs_orchestrator_exact_check!(eq => TransportPolicy::parse("direct-only"), Some(TransportPolicy::DirectOnly));
+        sorafs_orchestrator_exact_check!(eq => AnonymityPolicy::parse("anon-guard-pq"), Some(AnonymityPolicy::GuardPq));
+        sorafs_orchestrator_exact_check!(eq => AnonymityPolicy::parse("anon-majority-pq"), Some(AnonymityPolicy::MajorityPq));
+        sorafs_orchestrator_exact_check!(eq => AnonymityPolicy::parse("anon-strict-pq"), Some(AnonymityPolicy::StrictPq));
         assert_eq!(RolloutPhase::parse("canary"), Some(RolloutPhase::Canary));
         assert_eq!(RolloutPhase::parse("ramp"), Some(RolloutPhase::Ramp));
         assert_eq!(RolloutPhase::parse("default"), Some(RolloutPhase::Default));
-        assert_eq!(
-            WriteModeHint::parse("read-only"),
-            Some(WriteModeHint::ReadOnly)
-        );
-        assert_eq!(
-            WriteModeHint::parse("upload-pq-only"),
-            Some(WriteModeHint::UploadPqOnly)
-        );
+        sorafs_orchestrator_exact_check!(eq => WriteModeHint::parse("read-only"), Some(WriteModeHint::ReadOnly));
+        sorafs_orchestrator_exact_check!(eq => WriteModeHint::parse("upload-pq-only"), Some(WriteModeHint::UploadPqOnly));
 
         for alias in [
             "soranet_first",
@@ -7501,11 +7369,7 @@ mod tests {
             "",
             "unknown",
         ] {
-            assert_eq!(
-                TransportPolicy::parse(alias),
-                None,
-                "accepted transport alias {alias:?}"
-            );
+            sorafs_orchestrator_exact_check!(eq => TransportPolicy::parse(alias), None, "accepted transport alias {alias:?}");
         }
         for alias in [
             "anon_guard_pq",
@@ -7528,21 +7392,13 @@ mod tests {
             "",
             "anon-unknown",
         ] {
-            assert_eq!(
-                AnonymityPolicy::parse(alias),
-                None,
-                "accepted anonymity alias {alias:?}"
-            );
+            sorafs_orchestrator_exact_check!(eq => AnonymityPolicy::parse(alias), None, "accepted anonymity alias {alias:?}");
         }
         for alias in [
             "stage_a", "stage-a", "stagea", "stage_b", "stage-b", "stageb", "stage_c", "stage-c",
             "stagec", "ga", "CANARY", "Ramp", "DEFAULT", " canary", "canary ", "", "unknown",
         ] {
-            assert_eq!(
-                RolloutPhase::parse(alias),
-                None,
-                "accepted rollout alias {alias:?}"
-            );
+            sorafs_orchestrator_exact_check!(eq => RolloutPhase::parse(alias), None, "accepted rollout alias {alias:?}");
         }
         for alias in [
             "read_only",
@@ -7554,11 +7410,7 @@ mod tests {
             "",
             "unknown",
         ] {
-            assert_eq!(
-                WriteModeHint::parse(alias),
-                None,
-                "accepted write-mode alias {alias:?}"
-            );
+            sorafs_orchestrator_exact_check!(eq => WriteModeHint::parse(alias), None, "accepted write-mode alias {alias:?}");
         }
     }
 
@@ -7572,14 +7424,8 @@ mod tests {
             "write_mode": "upload-pq-only",
         });
         let parsed = config_from_json(&canonical).expect("parse exact V1 policy labels");
-        assert_eq!(
-            parsed.policy_override.transport_policy,
-            Some(TransportPolicy::DirectOnly)
-        );
-        assert_eq!(
-            parsed.policy_override.anonymity_policy,
-            Some(AnonymityPolicy::StrictPq)
-        );
+        sorafs_orchestrator_exact_check!(eq => parsed.policy_override.transport_policy, Some(TransportPolicy::DirectOnly));
+        sorafs_orchestrator_exact_check!(eq => parsed.policy_override.anonymity_policy, Some(AnonymityPolicy::StrictPq));
         assert_eq!(parsed.write_mode, WriteModeHint::UploadPqOnly);
 
         for alias in [
@@ -7597,12 +7443,7 @@ mod tests {
             let error = config_from_json(&value)
                 .err()
                 .expect("nested transport aliases must fail closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("policy_override.transport_policy must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
+            sorafs_orchestrator_exact_check!(bool => error .to_string() .contains("policy_override.transport_policy must be one of"), "unexpected rejection for {alias:?}: {error}");
         }
         for alias in [
             "anon_guard_pq",
@@ -7619,12 +7460,7 @@ mod tests {
             let error = config_from_json(&value)
                 .err()
                 .expect("nested anonymity aliases must fail closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("policy_override.anonymity_policy must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
+            sorafs_orchestrator_exact_check!(bool => error .to_string() .contains("policy_override.anonymity_policy must be one of"), "unexpected rejection for {alias:?}: {error}");
         }
     }
 
@@ -7663,11 +7499,7 @@ mod tests {
             Ok(_) => panic!("bypass must be rejected"),
             Err(err) => err,
         };
-        assert!(
-            err.to_string()
-                .contains("validator_masque_bypass is not supported"),
-            "unexpected error: {err}"
-        );
+        sorafs_orchestrator_exact_check!(bool => err.to_string() .contains("validator_masque_bypass is not supported"), "unexpected error: {err}");
     }
 
     #[test]
@@ -7699,10 +7531,7 @@ mod tests {
                 Ok(_) => panic!("invalid relay hint must be rejected"),
                 Err(err) => err,
             };
-            assert!(
-                err.to_string().contains(expected_error),
-                "unexpected error for {field}: {err}"
-            );
+            sorafs_orchestrator_exact_check!(bool => err.to_string().contains(expected_error), "unexpected error for {field}: {err}");
         }
     }
 
@@ -7880,13 +7709,7 @@ mod tests {
             .build_scoreboard(&plan, &adverts, &telemetry)
             .expect("scoreboard");
         assert_eq!(scoreboard.entries().len(), 2);
-        assert!(
-            matches!(
-                scoreboard.entries()[1].eligibility,
-                Eligibility::Ineligible(IneligibilityReason::Capability(_))
-            ),
-            "secondary provider should be marked ineligible"
-        );
+        sorafs_orchestrator_exact_check!(bool => matches!( scoreboard.entries()[1].eligibility, Eligibility::Ineligible(IneligibilityReason::Capability(_)) ), "secondary provider should be marked ineligible");
 
         let payload_arc = Arc::new(payload);
         let fetcher = {
@@ -7905,13 +7728,7 @@ mod tests {
         let session = block_on(orchestrator.fetch_with_scoreboard(&plan, &scoreboard, fetcher))
             .expect("fetch outcome");
         assert_eq!(session.outcome.chunks.len(), plan.chunks.len());
-        assert!(
-            session
-                .outcome
-                .chunk_receipts
-                .iter()
-                .all(|receipt| receipt.provider.as_str() == "primary")
-        );
+        sorafs_orchestrator_exact_check!(bool => session .outcome .chunk_receipts .iter() .all(|receipt| receipt.provider.as_str() == "primary"));
         assert_eq!(session.policy_report.status, PolicyStatus::Met);
         assert_eq!(session.policy_report.selected_soranet_total, 1);
         assert!(!session.policy_report.uses_classical());
@@ -7958,11 +7775,7 @@ mod tests {
         let outcome = &session.outcome;
         assert_eq!(outcome.provider_reports.len(), 1);
         let used = seen.lock().expect("lock");
-        assert!(
-            used.iter().all(|provider| provider == "alpha"),
-            "expected only the highest-ranked provider to be used, got: {:?}",
-            &*used
-        );
+        sorafs_orchestrator_exact_check!(bool => used.iter().all(|provider| provider == "alpha"), "expected only the highest-ranked provider to be used, got: {:?}", &*used);
         assert_eq!(session.policy_report.status, PolicyStatus::Met);
         assert_eq!(session.policy_report.selected_soranet_total, 1);
     }
@@ -8017,15 +7830,7 @@ mod tests {
             .map(|provider| provider.id().as_str().to_string())
             .collect();
 
-        assert_eq!(
-            default_order,
-            vec![
-                "soranet-alpha".to_string(),
-                "quic-beta".to_string(),
-                "torii-gamma".to_string(),
-                "fallback-delta".to_string(),
-            ]
-        );
+        sorafs_orchestrator_exact_check!(eq => default_order, vec![ "soranet-alpha".to_string(), "quic-beta".to_string(), "torii-gamma".to_string(), "fallback-delta".to_string(), ]);
 
         let SelectionOutcome { providers, .. } = eligible_providers(
             &scoreboard,
@@ -8041,10 +7846,7 @@ mod tests {
             .map(|provider| provider.id().as_str().to_string())
             .collect();
 
-        assert_eq!(
-            direct_order,
-            vec!["quic-beta".to_string(), "torii-gamma".to_string()]
-        );
+        sorafs_orchestrator_exact_check!(eq => direct_order, vec!["quic-beta".to_string(), "torii-gamma".to_string()]);
 
         let SelectionOutcome { providers, .. } = eligible_providers(
             &scoreboard,
@@ -8327,10 +8129,7 @@ mod tests {
                     .and_then(|meta| meta.provider_id.clone())
             })
             .collect();
-        assert_eq!(
-            reputation_pref,
-            vec![alpha_id_hex.clone(), beta_id_hex.clone()]
-        );
+        sorafs_orchestrator_exact_check!(eq => reputation_pref, vec![alpha_id_hex.clone(), beta_id_hex.clone()]);
 
         let guard_alpha_high_bw = GuardRecord {
             relay_id: alpha_id_bytes,
@@ -8372,10 +8171,7 @@ mod tests {
                     .and_then(|meta| meta.provider_id.clone())
             })
             .collect();
-        assert_eq!(
-            bandwidth_pref,
-            vec![alpha_id_hex.clone(), beta_id_hex.clone()]
-        );
+        sorafs_orchestrator_exact_check!(eq => bandwidth_pref, vec![alpha_id_hex.clone(), beta_id_hex.clone()]);
 
         let guard_set = GuardSet::new(vec![guard_beta_low_bw, guard_alpha_high_bw]);
         let SelectionOutcome { providers, .. } = eligible_providers(
@@ -8465,10 +8261,7 @@ mod tests {
 
         let beta_weight = providers[0].weight().get();
         let alpha_weight = providers[1].weight().get();
-        assert!(
-            beta_weight > alpha_weight,
-            "expected PQ guard weighting to increase beta weight (alpha {alpha_weight}, beta {beta_weight})"
-        );
+        sorafs_orchestrator_exact_check!(bool => beta_weight > alpha_weight, "expected PQ guard weighting to increase beta weight (alpha {alpha_weight}, beta {beta_weight})");
     }
 
     #[test]
@@ -8515,13 +8308,7 @@ mod tests {
             true,
         );
         assert_eq!(providers.len(), 1);
-        assert_eq!(
-            providers[0]
-                .metadata()
-                .and_then(|meta| meta.provider_id.clone())
-                .as_deref(),
-            Some("relay-pq"),
-        );
+        sorafs_orchestrator_exact_check!(eq => providers[0] .metadata() .and_then(|meta| meta.provider_id.clone()) .as_deref(), Some("relay-pq"),);
         assert!(matches!(summary.status, PolicyStatus::Met));
         assert_eq!(summary.policy, AnonymityPolicy::StrictPq);
 
@@ -8663,10 +8450,7 @@ mod tests {
             .filter_map(|provider| provider.metadata()?.provider_id.clone())
             .collect();
 
-        assert_eq!(
-            ordered_ids,
-            vec![delta_hex, epsilon_hex, gamma_hex, beta_hex, alpha_hex]
-        );
+        sorafs_orchestrator_exact_check!(eq => ordered_ids, vec![delta_hex, epsilon_hex, gamma_hex, beta_hex, alpha_hex]);
     }
 
     #[test]
@@ -8791,10 +8575,7 @@ mod tests {
 
         let first_weight = providers[0].weight().get();
         let second_weight = providers[1].weight().get();
-        assert_eq!(
-            first_weight, second_weight,
-            "weights should remain equal when descriptors match (first {first_weight}, second {second_weight})"
-        );
+        sorafs_orchestrator_exact_check!(eq => first_weight, second_weight, "weights should remain equal when descriptors match (first {first_weight}, second {second_weight})");
     }
 
     #[test]
@@ -8950,10 +8731,7 @@ mod tests {
 
         let alpha_weight = providers[0].weight().get();
         let beta_weight = providers[1].weight().get();
-        assert!(
-            beta_weight > alpha_weight,
-            "descriptor weighting should boost descriptor-provided guard metrics (alpha {alpha_weight}, beta {beta_weight})"
-        );
+        sorafs_orchestrator_exact_check!(bool => beta_weight > alpha_weight, "descriptor weighting should boost descriptor-provided guard metrics (alpha {alpha_weight}, beta {beta_weight})");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8983,10 +8761,7 @@ mod tests {
             .entries()
             .first()
             .expect("scoreboard entry must exist");
-        assert!(
-            matches!(entry.eligibility, Eligibility::Eligible),
-            "transport filtering runs after eligibility evaluation"
-        );
+        sorafs_orchestrator_exact_check!(bool => matches!(entry.eligibility, Eligibility::Eligible), "transport filtering runs after eligibility evaluation");
 
         let fetcher = |_request: FetchRequest| -> futures::future::Ready<
             Result<ChunkResponse, std::io::Error>,
@@ -9060,14 +8835,8 @@ mod tests {
             .expect("direct transports should satisfy fetch requests");
 
         let observed = observed_providers.lock().await;
-        assert!(
-            !observed.is_empty(),
-            "direct-only policy should use available direct transports"
-        );
-        assert!(
-            observed.iter().all(|id| id == "relay-torii"),
-            "direct-only policy must filter out SoraNet relays; saw {observed:?}"
-        );
+        sorafs_orchestrator_exact_check!(bool => !observed.is_empty(), "direct-only policy should use available direct transports");
+        sorafs_orchestrator_exact_check!(bool => observed.iter().all(|id| id == "relay-torii"), "direct-only policy must filter out SoraNet relays; saw {observed:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9144,10 +8913,7 @@ mod tests {
             .filter_map(|provider| provider.metadata()?.provider_id.clone())
             .collect();
 
-        assert_eq!(
-            provider_ids,
-            vec!["relay-pq".to_string(), "relay-classic".to_string()]
-        );
+        sorafs_orchestrator_exact_check!(eq => provider_ids, vec!["relay-pq".to_string(), "relay-classic".to_string()]);
         assert!(matches!(summary.status, PolicyStatus::Met));
         assert_eq!(summary.selected_soranet_total, 2);
         assert_eq!(summary.selected_pq, 1);
@@ -9225,10 +8991,7 @@ mod tests {
 
         assert_eq!(selected_ids, vec!["relay-classic".to_string()]);
         assert!(matches!(summary.status, PolicyStatus::Brownout));
-        assert!(matches!(
-            summary.fallback_reason,
-            Some(PolicyFallback::MissingStrictSupport)
-        ));
+        sorafs_orchestrator_exact_check!(bool => matches!( summary.fallback_reason, Some(PolicyFallback::MissingStrictSupport) ));
         assert_eq!(summary.selected_soranet_total, 1);
         assert_eq!(summary.selected_pq, 0);
         assert_eq!(summary.effective_policy(), AnonymityPolicy::MajorityPq);
@@ -9257,10 +9020,7 @@ mod tests {
             .expect("canonical payload digest");
 
         let forged = blake3::hash(b"forged gateway payload metadata");
-        assert!(matches!(
-            verify_gateway_payload_digest(&plan, forged),
-            Err(ManifestVerificationError::PayloadDigestMismatch { .. })
-        ));
+        sorafs_orchestrator_exact_check!(bool => matches!( verify_gateway_payload_digest(&plan, forged), Err(ManifestVerificationError::PayloadDigestMismatch { .. }) ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9332,10 +9092,7 @@ mod tests {
         .await
         .expect_err("insecure gateway URLs must fail before provider selection");
 
-        assert!(
-            matches!(err, GatewayOrchestratorError::Build(_)),
-            "expected gateway URL validation failure, got {err:?}"
-        );
+        sorafs_orchestrator_exact_check!(bool => matches!(err, GatewayOrchestratorError::Build(_)), "expected gateway URL validation failure, got {err:?}");
         assert!(err.to_string().contains("HTTPS"));
     }
 
@@ -9344,21 +9101,13 @@ mod tests {
         let payload = sample_payload(1 << 20);
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
         let specs = plan.try_chunk_fetch_specs().expect("valid CAR plan");
-        assert!(
-            specs.len() >= 3,
-            "expected at least three chunks in plan, got {}",
-            specs.len()
-        );
+        sorafs_orchestrator_exact_check!(bool => specs.len() >= 3, "expected at least three chunks in plan, got {}", specs.len());
 
         let mut reference_store = ChunkStore::new();
         reference_store
             .ingest_bytes(&payload)
             .expect("reference payload must satisfy chunk-store bounds");
-        assert_eq!(
-            reference_store.payload_digest().as_bytes(),
-            plan.payload_digest.as_bytes(),
-            "chunk-store digest should match plan digest"
-        );
+        sorafs_orchestrator_exact_check!(eq => reference_store.payload_digest().as_bytes(), plan.payload_digest.as_bytes(), "chunk-store digest should match plan digest");
 
         let telemetry = TelemetrySnapshot::default();
         let orchestrator = Orchestrator::new(OrchestratorConfig::default());
@@ -9376,10 +9125,7 @@ mod tests {
             .iter()
             .filter(|entry| matches!(entry.eligibility, Eligibility::Eligible))
             .count();
-        assert_eq!(
-            eligible_count, 3,
-            "all providers should be eligible for the fixture plan"
-        );
+        sorafs_orchestrator_exact_check!(eq => eligible_count, 3, "all providers should be eligible for the fixture plan");
 
         let payload_arc = Arc::new(payload.clone());
         let fetcher = {
@@ -9415,17 +9161,11 @@ mod tests {
         assert_eq!(outcome.chunk_receipts.len(), specs.len());
 
         for (idx, receipt) in outcome.chunk_receipts.iter().enumerate() {
-            assert_eq!(
-                receipt.chunk_index, idx,
-                "chunk receipts must preserve plan ordering"
-            );
+            sorafs_orchestrator_exact_check!(eq => receipt.chunk_index, idx, "chunk receipts must preserve plan ordering");
         }
 
         let fallback_receipt = &outcome.chunk_receipts[1];
-        assert!(
-            fallback_receipt.attempts > 1,
-            "chunk 1 should require retries after induced failure"
-        );
+        sorafs_orchestrator_exact_check!(bool => fallback_receipt.attempts > 1, "chunk 1 should require retries after induced failure");
         assert_eq!(session.policy_report.status, PolicyStatus::Met);
 
         let served_providers: std::collections::HashSet<String> = outcome
@@ -9434,37 +9174,19 @@ mod tests {
             .map(|receipt| receipt.provider.as_str().to_string())
             .collect();
         for provider in ["alpha", "beta", "gamma"] {
-            assert!(
-                served_providers.contains(provider),
-                "expected orchestrator to engage provider {provider}"
-            );
+            sorafs_orchestrator_exact_check!(bool => served_providers.contains(provider), "expected orchestrator to engage provider {provider}");
         }
 
         let assembled = outcome.assemble_payload();
-        assert_eq!(
-            assembled.len(),
-            payload.len(),
-            "assembled payload length should match original"
-        );
-        assert_eq!(
-            assembled, payload,
-            "assembled payload must be identical to original bytes"
-        );
+        sorafs_orchestrator_exact_check!(eq => assembled.len(), payload.len(), "assembled payload length should match original");
+        sorafs_orchestrator_exact_check!(eq => assembled, payload, "assembled payload must be identical to original bytes");
 
         let mut assembled_store = ChunkStore::new();
         assembled_store
             .ingest_plan(&assembled, &plan)
             .expect("assembled payload must satisfy its verified CAR plan");
-        assert_eq!(
-            assembled_store.payload_digest().as_bytes(),
-            reference_store.payload_digest().as_bytes(),
-            "assembled payload digest must match reference digest"
-        );
-        assert_eq!(
-            assembled_store.chunks(),
-            reference_store.chunks(),
-            "chunk metadata should remain deterministic"
-        );
+        sorafs_orchestrator_exact_check!(eq => assembled_store.payload_digest().as_bytes(), reference_store.payload_digest().as_bytes(), "assembled payload digest must match reference digest");
+        sorafs_orchestrator_exact_check!(eq => assembled_store.chunks(), reference_store.chunks(), "chunk metadata should remain deterministic");
 
         let mut report_map: HashMap<String, (usize, usize, bool)> = HashMap::new();
         for report in &outcome.provider_reports {
@@ -9475,22 +9197,13 @@ mod tests {
         }
         let (alpha_success, alpha_failures, alpha_disabled) =
             *report_map.get("alpha").expect("alpha report");
-        assert!(
-            alpha_success >= 1 && alpha_failures == 0 && !alpha_disabled,
-            "alpha should deliver chunks without being disabled"
-        );
+        sorafs_orchestrator_exact_check!(bool => alpha_success >= 1 && alpha_failures == 0 && !alpha_disabled, "alpha should deliver chunks without being disabled");
         let (beta_success, beta_failures, beta_disabled) =
             *report_map.get("beta").expect("beta report");
-        assert!(
-            beta_success >= 1 && beta_failures >= 1 && !beta_disabled,
-            "beta should record both failures and recoveries"
-        );
+        sorafs_orchestrator_exact_check!(bool => beta_success >= 1 && beta_failures >= 1 && !beta_disabled, "beta should record both failures and recoveries");
         let (gamma_success, gamma_failures, gamma_disabled) =
             *report_map.get("gamma").expect("gamma report");
-        assert!(
-            gamma_success >= 1 && gamma_failures == 0 && !gamma_disabled,
-            "gamma should remain healthy while serving fallback chunks"
-        );
+        sorafs_orchestrator_exact_check!(bool => gamma_success >= 1 && gamma_failures == 0 && !gamma_disabled, "gamma should remain healthy while serving fallback chunks");
     }
 
     #[test]
@@ -9581,19 +9294,13 @@ mod tests {
             .sorafs_orchestrator_retries_total
             .with_label_values(&[manifest_label.as_str(), "primary", "retry"])
             .get();
-        assert!(
-            retries_after > retries_before,
-            "expected retries counter to increase"
-        );
+        sorafs_orchestrator_exact_check!(bool => retries_after > retries_before, "expected retries counter to increase");
 
         let failures_after = metrics
             .sorafs_orchestrator_provider_failures_total
             .with_label_values(&[manifest_label.as_str(), "primary", "session_failure"])
             .get();
-        assert!(
-            failures_after > failures_before,
-            "expected provider failure counter to increase"
-        );
+        sorafs_orchestrator_exact_check!(bool => failures_after > failures_before, "expected provider failure counter to increase");
 
         let bytes_after = metrics
             .sorafs_orchestrator_bytes_total
@@ -9605,37 +9312,23 @@ mod tests {
             .into_iter()
             .map(|spec| u64::from(spec.length))
             .sum();
-        assert!(
-            bytes_after >= bytes_before + expected_bytes,
-            "expected bytes counter to reflect fetched payload"
-        );
+        sorafs_orchestrator_exact_check!(bool => bytes_after >= bytes_before + expected_bytes, "expected bytes counter to reflect fetched payload");
 
         let stalls_after = metrics
             .sorafs_orchestrator_stalls_total
             .with_label_values(&[manifest_label.as_str(), "primary"])
             .get();
-        assert_eq!(
-            stalls_after, stalls_before,
-            "no stalls expected for single-provider fetch"
-        );
+        sorafs_orchestrator_exact_check!(eq => stalls_after, stalls_before, "no stalls expected for single-provider fetch");
         let classical_ratio_after = metrics
             .sorafs_orchestrator_classical_ratio
             .with_label_values(&[region_label, stage_label])
             .get_sample_count();
-        assert_eq!(
-            classical_ratio_after,
-            classical_ratio_before + 1,
-            "expected classical ratio histogram to record the session"
-        );
+        sorafs_orchestrator_exact_check!(eq => classical_ratio_after, classical_ratio_before + 1, "expected classical ratio histogram to record the session");
         let classical_selected_after = metrics
             .sorafs_orchestrator_classical_selected
             .with_label_values(&[region_label, stage_label])
             .get_sample_count();
-        assert_eq!(
-            classical_selected_after,
-            classical_selected_before + 1,
-            "expected classical selection histogram to record the session"
-        );
+        sorafs_orchestrator_exact_check!(eq => classical_selected_after, classical_selected_before + 1, "expected classical selection histogram to record the session");
     }
 
     #[test]
@@ -9707,19 +9400,12 @@ mod tests {
         );
         assert_eq!(report_guard.policy, stage_guard);
         assert_eq!(report_guard.status, PolicyStatus::Met);
-        assert!(
-            (report_guard.pq_ratio() - 1.0).abs() < f64::EPSILON,
-            "expected full PQ coverage in Stage A"
-        );
+        sorafs_orchestrator_exact_check!(bool => (report_guard.pq_ratio() - 1.0).abs() < f64::EPSILON, "expected full PQ coverage in Stage A");
         let events_after_guard = metrics
             .sorafs_orchestrator_policy_events_total
             .with_label_values(&labels_guard)
             .get();
-        assert_eq!(
-            events_after_guard,
-            events_before_guard + 1,
-            "Stage A policy event should increment"
-        );
+        sorafs_orchestrator_exact_check!(eq => events_after_guard, events_before_guard + 1, "Stage A policy event should increment");
 
         // Stage B (Majority PQ) promotion check with enough PQ coverage.
         let stage_majority = AnonymityPolicy::MajorityPq;
@@ -9740,19 +9426,12 @@ mod tests {
         );
         assert_eq!(report_majority_met.policy, stage_majority);
         assert_eq!(report_majority_met.status, PolicyStatus::Met);
-        assert!(
-            report_majority_met.pq_ratio() >= MAJORITY_THRESHOLD,
-            "Stage B promotion should satisfy majority threshold"
-        );
+        sorafs_orchestrator_exact_check!(bool => report_majority_met.pq_ratio() >= MAJORITY_THRESHOLD, "Stage B promotion should satisfy majority threshold");
         let events_after_majority_met = metrics
             .sorafs_orchestrator_policy_events_total
             .with_label_values(&labels_majority_met)
             .get();
-        assert_eq!(
-            events_after_majority_met,
-            events_before_majority_met + 1,
-            "Stage B promotion should increment policy events"
-        );
+        sorafs_orchestrator_exact_check!(eq => events_after_majority_met, events_before_majority_met + 1, "Stage B promotion should increment policy events");
 
         // Stage C (Strict PQ) promotion check with full PQ supply.
         let stage_strict = AnonymityPolicy::StrictPq;
@@ -9769,19 +9448,12 @@ mod tests {
         );
         assert_eq!(report_strict_met.policy, stage_strict);
         assert_eq!(report_strict_met.status, PolicyStatus::Met);
-        assert!(
-            (report_strict_met.pq_ratio() - 1.0).abs() < f64::EPSILON,
-            "Strict PQ promotion should select only PQ-capable relays"
-        );
+        sorafs_orchestrator_exact_check!(bool => (report_strict_met.pq_ratio() - 1.0).abs() < f64::EPSILON, "Strict PQ promotion should select only PQ-capable relays");
         let events_after_strict_met = metrics
             .sorafs_orchestrator_policy_events_total
             .with_label_values(&labels_strict_met)
             .get();
-        assert_eq!(
-            events_after_strict_met,
-            events_before_strict_met + 1,
-            "Stage C promotion should increment policy events"
-        );
+        sorafs_orchestrator_exact_check!(eq => events_after_strict_met, events_before_strict_met + 1, "Stage C promotion should increment policy events");
 
         // Stage B brownout (demotion) with no PQ supply.
         let labels_majority_brownout = [
@@ -9810,32 +9482,18 @@ mod tests {
         assert_eq!(report_majority_brownout.policy, stage_majority);
         assert_eq!(report_majority_brownout.status, PolicyStatus::Brownout);
         assert!(report_majority_brownout.should_flag_brownout());
-        assert_eq!(
-            report_majority_brownout.reason_label(),
-            "missing_majority_pq"
-        );
-        assert!(
-            report_majority_brownout.pq_ratio() < MAJORITY_THRESHOLD,
-            "Brownout should reflect insufficient PQ ratio"
-        );
+        sorafs_orchestrator_exact_check!(eq => report_majority_brownout.reason_label(), "missing_majority_pq");
+        sorafs_orchestrator_exact_check!(bool => report_majority_brownout.pq_ratio() < MAJORITY_THRESHOLD, "Brownout should reflect insufficient PQ ratio");
         let events_after_majority_brownout = metrics
             .sorafs_orchestrator_policy_events_total
             .with_label_values(&labels_majority_brownout)
             .get();
-        assert_eq!(
-            events_after_majority_brownout,
-            events_before_majority_brownout + 1,
-            "Stage B brownout should increment policy events"
-        );
+        sorafs_orchestrator_exact_check!(eq => events_after_majority_brownout, events_before_majority_brownout + 1, "Stage B brownout should increment policy events");
         let brownouts_after_majority = metrics
             .sorafs_orchestrator_brownouts_total
             .with_label_values(&[region, stage_majority.label(), "missing_majority_pq"])
             .get();
-        assert_eq!(
-            brownouts_after_majority,
-            brownouts_before_majority + 1,
-            "Stage B brownout should increment brownout counter"
-        );
+        sorafs_orchestrator_exact_check!(eq => brownouts_after_majority, brownouts_before_majority + 1, "Stage B brownout should increment brownout counter");
 
         // Stage C brownout with fallback to Stage B.
         let strict_reason = "missing_strict_pq";
@@ -9861,29 +9519,17 @@ mod tests {
         assert_eq!(report_strict_brownout.status, PolicyStatus::Brownout);
         assert!(report_strict_brownout.should_flag_brownout());
         assert_eq!(report_strict_brownout.reason_label(), strict_reason);
-        assert_eq!(
-            report_strict_brownout.effective_policy,
-            AnonymityPolicy::MajorityPq,
-            "Strict PQ brownout should fallback to majority stage"
-        );
+        sorafs_orchestrator_exact_check!(eq => report_strict_brownout.effective_policy, AnonymityPolicy::MajorityPq, "Strict PQ brownout should fallback to majority stage");
         let events_after_strict_brownout = metrics
             .sorafs_orchestrator_policy_events_total
             .with_label_values(&labels_strict_brownout)
             .get();
-        assert_eq!(
-            events_after_strict_brownout,
-            events_before_strict_brownout + 1,
-            "Stage C brownout should increment policy events"
-        );
+        sorafs_orchestrator_exact_check!(eq => events_after_strict_brownout, events_before_strict_brownout + 1, "Stage C brownout should increment policy events");
         let brownouts_after_strict = metrics
             .sorafs_orchestrator_brownouts_total
             .with_label_values(&[region, stage_strict.label(), strict_reason])
             .get();
-        assert_eq!(
-            brownouts_after_strict,
-            brownouts_before_strict + 1,
-            "Stage C brownout should increment brownout counter"
-        );
+        sorafs_orchestrator_exact_check!(eq => brownouts_after_strict, brownouts_before_strict + 1, "Stage C brownout should increment brownout counter");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9983,78 +9629,31 @@ mod tests {
                     if status == "started" {
                         saw_start = true;
                         assert_eq!(fields.get("event").and_then(Value::as_str), Some("start"));
-                        assert_eq!(
-                            fields.get("region").and_then(Value::as_str),
-                            Some("telemetry-test")
-                        );
+                        sorafs_orchestrator_exact_check!(eq => fields.get("region").and_then(Value::as_str), Some("telemetry-test"));
                     } else if status == "success" {
                         saw_complete = true;
-                        assert_eq!(
-                            fields.get("event").and_then(Value::as_str),
-                            Some("complete")
-                        );
-                        assert!(
-                            fields
-                                .get("retries_total")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default()
-                                >= 1
-                        );
-                        assert_eq!(
-                            fields
-                                .get("total_bytes")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default(),
-                            expected_total_bytes
-                        );
+                        sorafs_orchestrator_exact_check!(eq => fields.get("event").and_then(Value::as_str), Some("complete"));
+                        sorafs_orchestrator_exact_check!(bool => fields .get("retries_total") .and_then(Value::as_u64) .unwrap_or_default() >= 1);
+                        sorafs_orchestrator_exact_check!(eq => fields .get("total_bytes") .and_then(Value::as_u64) .unwrap_or_default(), expected_total_bytes);
                         // Throughput samples may be omitted when all chunks complete instantly.
                         let _ = fields.get("avg_throughput_mib_s");
-                        assert_eq!(
-                            fields
-                                .get("stall_count")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default(),
-                            0,
-                            "no stalls expected in telemetry test"
-                        );
-                        assert_eq!(
-                            fields
-                                .get("anonymity_classical_selected")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default(),
-                            0,
-                            "classical relay count should be zero for direct provider"
-                        );
+                        sorafs_orchestrator_exact_check!(eq => fields .get("stall_count") .and_then(Value::as_u64) .unwrap_or_default(), 0, "no stalls expected in telemetry test");
+                        sorafs_orchestrator_exact_check!(eq => fields .get("anonymity_classical_selected") .and_then(Value::as_u64) .unwrap_or_default(), 0, "classical relay count should be zero for direct provider");
                         let classical_ratio = fields
                             .get("anonymity_classical_ratio")
                             .and_then(Value::as_f64)
                             .unwrap_or_default();
-                        assert!(
-                            (classical_ratio - 0.0).abs() < f64::EPSILON,
-                            "expected zero classical ratio, got {classical_ratio}"
-                        );
+                        sorafs_orchestrator_exact_check!(bool => (classical_ratio - 0.0).abs() < f64::EPSILON, "expected zero classical ratio, got {classical_ratio}");
                     }
                 }
                 "sorafs.fetch.retry" => {
                     saw_retry = true;
                     assert_eq!(fields.get("reason").and_then(Value::as_str), Some("retry"));
-                    assert!(
-                        fields
-                            .get("attempts")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_default()
-                            >= 1
-                    );
+                    sorafs_orchestrator_exact_check!(bool => fields .get("attempts") .and_then(Value::as_u64) .unwrap_or_default() >= 1);
                 }
                 "sorafs.fetch.provider_failure" => {
                     saw_provider_failure = true;
-                    assert!(
-                        fields
-                            .get("failures")
-                            .and_then(Value::as_u64)
-                            .unwrap_or_default()
-                            >= 1
-                    );
+                    sorafs_orchestrator_exact_check!(bool => fields .get("failures") .and_then(Value::as_u64) .unwrap_or_default() >= 1);
                 }
                 "sorafs.fetch.stall" => {
                     saw_stall = true;
@@ -10075,10 +9674,7 @@ mod tests {
         }
         // Retry/provider-failure events may be coalesced when telemetry subscribers lag;
         // they remain informative but are not mandatory for this smoke test.
-        assert!(
-            !saw_stall,
-            "unexpected stall event emitted during basic fetch"
-        );
+        sorafs_orchestrator_exact_check!(bool => !saw_stall, "unexpected stall event emitted during basic fetch");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -10141,11 +9737,7 @@ mod tests {
             .sorafs_orchestrator_stalls_total
             .with_label_values(&[manifest_label.as_str(), "slow"])
             .get();
-        assert_eq!(
-            stalls_after,
-            stalls_before + plan.chunks.len() as u64,
-            "expected stall counter to reflect slow chunk delivery"
-        );
+        sorafs_orchestrator_exact_check!(eq => stalls_after, stalls_before + plan.chunks.len() as u64, "expected stall counter to reflect slow chunk delivery");
 
         let mut saw_stall_event = false;
         let mut success_stall_count: Option<u64> = None;
@@ -10178,11 +9770,7 @@ mod tests {
                 }
                 "sorafs.fetch.stall" => {
                     saw_stall_event = true;
-                    assert_eq!(
-                        fields.get("provider").and_then(Value::as_str),
-                        Some("slow"),
-                        "stall event must reference the slow provider"
-                    );
+                    sorafs_orchestrator_exact_check!(eq => fields.get("provider").and_then(Value::as_str), Some("slow"), "stall event must reference the slow provider");
                 }
                 _ => {}
             }
@@ -10193,11 +9781,7 @@ mod tests {
 
         // Stall metrics are validated above; telemetry events may be dropped under heavy load.
         if saw_stall_event && let Some(count) = success_stall_count {
-            assert_eq!(
-                count,
-                plan.chunks.len() as u64,
-                "stall count must reflect the number of delayed chunks"
-            );
+            sorafs_orchestrator_exact_check!(eq => count, plan.chunks.len() as u64, "stall count must reflect the number of delayed chunks");
         }
     }
 
@@ -10229,45 +9813,18 @@ mod tests {
         let value = bindings::config_to_json(&config);
         let parsed = bindings::config_from_json(&value).expect("parse config");
 
-        assert_eq!(
-            parsed.scoreboard.latency_cap_ms,
-            config.scoreboard.latency_cap_ms
-        );
-        assert_eq!(
-            parsed.scoreboard.weight_scale,
-            config.scoreboard.weight_scale
-        );
-        assert_eq!(
-            parsed.scoreboard.telemetry_grace_period,
-            config.scoreboard.telemetry_grace_period
-        );
-        assert_eq!(
-            parsed.scoreboard.persist_path,
-            config.scoreboard.persist_path
-        );
-        assert_eq!(
-            parsed.scoreboard.now_unix_secs,
-            config.scoreboard.now_unix_secs
-        );
+        sorafs_orchestrator_exact_check!(eq => parsed.scoreboard.latency_cap_ms, config.scoreboard.latency_cap_ms);
+        sorafs_orchestrator_exact_check!(eq => parsed.scoreboard.weight_scale, config.scoreboard.weight_scale);
+        sorafs_orchestrator_exact_check!(eq => parsed.scoreboard.telemetry_grace_period, config.scoreboard.telemetry_grace_period);
+        sorafs_orchestrator_exact_check!(eq => parsed.scoreboard.persist_path, config.scoreboard.persist_path);
+        sorafs_orchestrator_exact_check!(eq => parsed.scoreboard.now_unix_secs, config.scoreboard.now_unix_secs);
         assert_eq!(parsed.fetch.verify_lengths, config.fetch.verify_lengths);
         assert_eq!(parsed.fetch.verify_digests, config.fetch.verify_digests);
-        assert_eq!(
-            parsed.fetch.per_chunk_retry_limit,
-            config.fetch.per_chunk_retry_limit
-        );
-        assert_eq!(
-            parsed.fetch.provider_failure_threshold,
-            config.fetch.provider_failure_threshold
-        );
-        assert_eq!(
-            parsed.fetch.global_parallel_limit,
-            config.fetch.global_parallel_limit
-        );
+        sorafs_orchestrator_exact_check!(eq => parsed.fetch.per_chunk_retry_limit, config.fetch.per_chunk_retry_limit);
+        sorafs_orchestrator_exact_check!(eq => parsed.fetch.provider_failure_threshold, config.fetch.provider_failure_threshold);
+        sorafs_orchestrator_exact_check!(eq => parsed.fetch.global_parallel_limit, config.fetch.global_parallel_limit);
         assert_eq!(parsed.telemetry_region, config.telemetry_region);
-        assert_eq!(
-            parsed.max_providers.map(NonZeroUsize::get),
-            config.max_providers.map(NonZeroUsize::get)
-        );
+        sorafs_orchestrator_exact_check!(eq => parsed.max_providers.map(NonZeroUsize::get), config.max_providers.map(NonZeroUsize::get));
         assert_eq!(parsed.transport_policy, config.transport_policy);
         assert_eq!(parsed.write_mode, config.write_mode);
         assert_eq!(parsed.relay_path_hints.len(), 1);
@@ -10338,10 +9895,7 @@ mod tests {
                 Ok(_) => panic!("disabled fetch integrity verification must be rejected"),
                 Err(err) => err,
             };
-            assert!(
-                err.to_string().contains(field),
-                "unexpected error for {field}: {err}"
-            );
+            sorafs_orchestrator_exact_check!(bool => err.to_string().contains(field), "unexpected error for {field}: {err}");
         }
     }
 
@@ -10370,10 +9924,7 @@ mod tests {
                 .as_object_mut()
                 .expect("fetch map")
                 .insert(field.into(), Value::from(value));
-            assert!(
-                bindings::config_from_json(&config).is_err(),
-                "unsafe fetch resource value was accepted: {field}={value}"
-            );
+            sorafs_orchestrator_exact_check!(bool => bindings::config_from_json(&config).is_err(), "unsafe fetch resource value was accepted: {field}={value}");
         }
 
         for value in [0_u64, (HARD_MAX_PROVIDERS + 1) as u64] {
@@ -10382,10 +9933,7 @@ mod tests {
                 .as_object_mut()
                 .expect("config object")
                 .insert("max_providers".into(), Value::from(value));
-            assert!(
-                bindings::config_from_json(&config).is_err(),
-                "unsafe provider limit was accepted: {value}"
-            );
+            sorafs_orchestrator_exact_check!(bool => bindings::config_from_json(&config).is_err(), "unsafe provider limit was accepted: {value}");
         }
 
         for (field, value) in [
@@ -10407,10 +9955,7 @@ mod tests {
                 .as_object_mut()
                 .expect("config object")
                 .insert("privacy_events".into(), Value::Object(privacy));
-            assert!(
-                bindings::config_from_json(&config).is_err(),
-                "unsafe privacy resource value was accepted: {field}={value}"
-            );
+            sorafs_orchestrator_exact_check!(bool => bindings::config_from_json(&config).is_err(), "unsafe privacy resource value was accepted: {field}={value}");
         }
     }
 
@@ -10569,11 +10114,7 @@ mod tests {
         .expect("privacy collector spawn")
         .expect("privacy collector created");
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            1,
-            "collector enabled gauge should be 1 while running"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 1, "collector enabled gauge should be 1 while running");
 
         tokio::time::sleep(Duration::from_millis(150)).await;
 
@@ -10585,11 +10126,7 @@ mod tests {
         collector.shutdown().await;
         let _ = server_handle.join();
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            0,
-            "collector enabled gauge should reset after shutdown"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 0, "collector enabled gauge should reset after shutdown");
 
         let accepted = metrics
             .soranet_privacy_circuit_events_total
@@ -10634,10 +10171,7 @@ mod tests {
             .soranet_privacy_poll_errors_total
             .with_label_values(&["relay-alpha"])
             .get();
-        assert_eq!(
-            poll_errors, 0,
-            "no poll errors expected for successful response"
-        );
+        sorafs_orchestrator_exact_check!(eq => poll_errors, 0, "no poll errors expected for successful response");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -10682,39 +10216,22 @@ mod tests {
         .expect("privacy collector created");
         let aggregator = Arc::clone(&collector.aggregator);
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            1,
-            "collector enabled gauge should be 1 while running"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 1, "collector enabled gauge should be 1 while running");
 
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         collector.shutdown().await;
         let _ = server_handle.join();
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            0,
-            "collector enabled gauge should reset after shutdown"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 0, "collector enabled gauge should reset after shutdown");
 
-        assert!(
-            aggregator.drain_ready_now().is_empty(),
-            "no buckets expected when relay returns non-success status"
-        );
+        sorafs_orchestrator_exact_check!(bool => aggregator.drain_ready_now().is_empty(), "no buckets expected when relay returns non-success status");
 
         let metrics_dump = metrics.try_to_string().expect("encode metrics");
-        assert!(
-            !metrics_dump.contains("soranet_privacy_circuit_events_total"),
-            "unexpected circuit metrics recorded:\n{metrics_dump}"
-        );
+        sorafs_orchestrator_exact_check!(bool => !metrics_dump.contains("soranet_privacy_circuit_events_total"), "unexpected circuit metrics recorded:\n{metrics_dump}");
 
         let last_poll = metrics.soranet_privacy_last_poll_unixtime.get();
-        assert_eq!(
-            last_poll, 0,
-            "last poll gauge should remain unset on failure"
-        );
+        sorafs_orchestrator_exact_check!(eq => last_poll, 0, "last poll gauge should remain unset on failure");
 
         let poll_errors = metrics
             .soranet_privacy_poll_errors_total
@@ -10794,22 +10311,14 @@ mod tests {
         .expect("privacy collector spawn")
         .expect("privacy collector created");
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            1,
-            "collector enabled gauge should be 1 while running"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 1, "collector enabled gauge should be 1 while running");
 
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         collector.shutdown().await;
         let _ = server_handle.join();
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            0,
-            "collector enabled gauge should reset after shutdown"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 0, "collector enabled gauge should reset after shutdown");
 
         let accepted = metrics
             .soranet_privacy_circuit_events_total
@@ -10898,22 +10407,14 @@ mod tests {
         .expect("privacy collector spawn")
         .expect("privacy collector created");
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            1,
-            "collector enabled gauge should be 1 while running"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 1, "collector enabled gauge should be 1 while running");
 
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         collector.shutdown().await;
         let _ = server_handle.join();
 
-        assert_eq!(
-            metrics.soranet_privacy_collector_enabled.get(),
-            0,
-            "collector enabled gauge should reset after shutdown"
-        );
+        sorafs_orchestrator_exact_check!(eq => metrics.soranet_privacy_collector_enabled.get(), 0, "collector enabled gauge should reset after shutdown");
 
         let mode_label = SoranetPrivacyModeV1::Entry.as_label();
         let bucket_label = share_a.bucket_start_unix.to_string();
@@ -11176,10 +10677,7 @@ mod tests {
         .await
         .expect("fetch outcome");
 
-        assert_eq!(
-            session.outcome.chunks.len(),
-            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-        );
+        sorafs_orchestrator_exact_check!(eq => session.outcome.chunks.len(), plan.try_chunk_fetch_specs().expect("valid CAR plan").len());
         let assembled: Vec<u8> = session.outcome.chunks.concat();
         assert_eq!(assembled, payload);
     }
@@ -11211,9 +10709,6 @@ mod tests {
         )
         .await
         .expect_err("expected failure");
-        assert!(
-            matches!(err, GatewayOrchestratorError::Build(_)),
-            "unexpected error {err:?}"
-        );
+        sorafs_orchestrator_exact_check!(bool => matches!(err, GatewayOrchestratorError::Build(_)), "unexpected error {err:?}");
     }
 }

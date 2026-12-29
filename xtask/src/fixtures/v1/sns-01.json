@@ -1,0 +1,12 @@
+{
+            "title": "SNS KPIs",
+            "uid": "sns-kpis",
+            "refresh": "1m",
+            "tags": ["sns", "governance"],
+            "time": {"from": "now-30d", "to": "now"},
+            "panels": [{"id":1}],
+            "templating": {
+                "list": [
+                    {"name": "suffix", "label": "Suffix", "current": {"text": "All"}}
+                ]
+            }

@@ -29,7 +29,7 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         let error = RegisterPrivacyZkX509TrustAnchorV1::new(anchor_origin)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("X.509 governance permission is mandatory");
-        assert!(error.to_string().contains("CanEnactGovernance"), "{error}");
+        assert_error_contains(&error, "CanEnactGovernance");
         assert_eq!(transaction.world.privacy_commitments.iter().count(), 0);
         assert_empty_and_unbudgeted(&transaction);
     }
@@ -112,10 +112,7 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         let error = RegisterPrivacyZkX509TrustAnchorV1::new(anchor_origin)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("duplicate trust-anchor origin");
-        assert!(
-            smart_contract_parameter_message(&error).contains("already registered"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "already registered");
         assert_eq!(
             transaction.world.privacy_commitments.iter().count(),
             count_before
@@ -173,10 +170,7 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         let error = RegisterPrivacyZkX509CrlV1::new(stale)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("CRL older than the consensus freshness limit");
-        assert!(
-            smart_contract_parameter_message(&error).contains("freshness limit"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "freshness limit");
 
         let future = x509_crl(
             1,
@@ -191,20 +185,14 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         let error = RegisterPrivacyZkX509CrlV1::new(future)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("future CRL must not be accepted");
-        assert!(
-            smart_contract_parameter_message(&error).contains("not current"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "not current");
 
         let mut digest_substitution = crl_origin;
         digest_substitution.crl_der_digest = PrivacyX509CrlDerDigestV1::new([0xEC; 32]);
         let error = RegisterPrivacyZkX509CrlV1::new(digest_substitution)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("record/root substitution must invalidate the self-digest");
-        assert!(
-            smart_contract_parameter_message(&error).contains("digest"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "digest");
         assert_eq!(
             transaction.world.privacy_commitments.iter().count(),
             commitment_count
@@ -247,10 +235,7 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         )
         .execute(&ALICE_ID, &mut transaction)
         .expect_err("stale trust-anchor digest");
-        assert!(
-            smart_contract_parameter_message(&error).contains("stale or substituted"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "stale or substituted");
         assert_eq!(
             transaction.world.privacy_commitments.iter().count(),
             count_before
@@ -314,20 +299,14 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
         )
         .execute(&ALICE_ID, &mut transaction)
         .expect_err("stale CRL compare-and-swap digest");
-        assert!(
-            smart_contract_parameter_message(&error).contains("stale or substituted"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "stale or substituted");
 
         let mut record_substitution = crl_rotation;
         record_substitution.next_update_unix_seconds += 1;
         let error = RotatePrivacyZkX509CrlV1::new(crl_origin.record_digest, record_substitution)
             .execute(&ALICE_ID, &mut transaction)
             .expect_err("tampered CRL record must fail its self-digest");
-        assert!(
-            smart_contract_parameter_message(&error).contains("digest"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "digest");
         assert_eq!(
             transaction.world.privacy_commitments.iter().count(),
             commitment_count
@@ -395,20 +374,14 @@ fn zk_x509_governance_and_roots_are_exact_failure_atomic_and_preactivation() {
             RevokePrivacyZkX509TrustAnchorV1::new(anchor_rotation.record_digest, anchor_revoked)
                 .execute(&ALICE_ID, &mut transaction)
                 .expect_err("active policy must block parent-anchor revocation");
-        assert!(
-            smart_contract_parameter_message(&error).contains("active certificate policy"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "active certificate policy");
         let error = RevokePrivacyZkX509CertificatePolicyV1::new(
             policy_rotation.record_digest,
             policy_revoked.clone(),
         )
         .execute(&ALICE_ID, &mut transaction)
         .expect_err("active CRL must block parent-policy revocation");
-        assert!(
-            smart_contract_parameter_message(&error).contains("active signed CRL"),
-            "{error:?}"
-        );
+        assert_parameter_contains(&error, "active signed CRL");
         assert_eq!(
             transaction.world.privacy_commitments.iter().count(),
             commitment_count

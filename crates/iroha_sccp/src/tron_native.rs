@@ -1742,6 +1742,24 @@ mod tests {
         )
     }
 
+    fn assert_transaction_bytes_error(
+        transaction_bytes: Vec<u8>,
+        contract: [u8; 20],
+        statement: &TestTransactionStatement,
+        expected: TronNativeTransactionError,
+    ) {
+        let root = sha256_bytes(&transaction_bytes);
+        assert_eq!(
+            verify_test_transaction(
+                &single_transaction_proof(transaction_bytes),
+                root,
+                contract,
+                statement,
+            ),
+            Err(expected)
+        );
+    }
+
     struct Fixture {
         signers: Vec<KeyPair>,
         anchor: TronNativeDposAnchorV1,
@@ -1870,6 +1888,13 @@ mod tests {
         proof_with_target_root([0xD5; 32])
     }
 
+    fn assert_invalid_finality_work_shape(proof: &TronNativeFinalityProofV1) {
+        assert_eq!(
+            tron_native_finality_work_estimate(proof),
+            Err(TronNativeFinalityError::InvalidProofShape)
+        );
+    }
+
     #[test]
     fn finality_work_estimate_enforces_witness_round_target_and_suffix_bounds() {
         let fixture = fixture();
@@ -1900,48 +1925,30 @@ mod tests {
         );
 
         proof.target_header_index = u16::try_from(TRON_NATIVE_MAX_TARGET_HEADERS).unwrap();
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
 
         proof.target_header_index = 0;
         proof.headers = vec![header.clone(); TRON_NATIVE_MAX_FINALITY_SUFFIX_HEADERS + 2];
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
 
         proof.headers = vec![header.clone(); TRON_NATIVE_MAX_FINALITY_HEADERS + 1];
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
 
         proof.headers = vec![TronNativeSignedHeaderV1 {
             raw_data: vec![0; TRON_MAX_RAW_HEADER_BYTES + 1],
             witness_signature: vec![0; TRON_SIGNATURE_BYTES],
         }];
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
 
         proof.headers = vec![TronNativeSignedHeaderV1 {
             raw_data: vec![0x01],
             witness_signature: vec![0; TRON_SIGNATURE_BYTES - 1],
         }];
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
 
         proof.headers = vec![header];
         proof.target_header_index = 1;
-        assert_eq!(
-            tron_native_finality_work_estimate(&proof),
-            Err(TronNativeFinalityError::InvalidProofShape)
-        );
+        assert_invalid_finality_work_shape(&proof);
     }
 
     #[test]
@@ -2211,12 +2218,7 @@ mod tests {
         let statement = test_transaction_statement();
         let transaction = transaction_bytes(contract, 1, TRON_TRIGGER_SMART_CONTRACT_TYPE_URL_V1);
         let root = sha256_bytes(&transaction);
-        let proof = TronNativeTransactionProofV1 {
-            transaction_index: 0,
-            transaction_count: 1,
-            transaction_bytes: transaction,
-            merkle_branch: Vec::new(),
-        };
+        let proof = single_transaction_proof(transaction);
         let validated = verify_test_transaction(&proof, root, contract, &statement)
             .expect("native transaction proof");
         assert_eq!(validated.transaction_hash, root);
@@ -2232,12 +2234,7 @@ mod tests {
         let contract = [0x33; 20];
         let transaction = transaction_bytes(contract, 1, TRON_TRIGGER_SMART_CONTRACT_TYPE_URL_V1);
         let root = sha256_bytes(&transaction);
-        let proof = TronNativeTransactionProofV1 {
-            transaction_index: 0,
-            transaction_count: 1,
-            transaction_bytes: transaction,
-            merkle_branch: Vec::new(),
-        };
+        let proof = single_transaction_proof(transaction);
         let lane = SccpLaneIdV1 {
             source: SccpNetworkV1::TronMainnet,
             target: SccpNetworkV1::SoraTaira,
@@ -2463,41 +2460,29 @@ mod tests {
         let statement = test_transaction_statement();
 
         let failed = transaction_bytes(contract, 2, TRON_TRIGGER_SMART_CONTRACT_TYPE_URL_V1);
-        let failed_root = sha256_bytes(&failed);
-        assert_eq!(
-            verify_test_transaction(
-                &single_transaction_proof(failed),
-                failed_root,
-                contract,
-                &statement,
-            ),
-            Err(TronNativeTransactionError::TransactionFailed)
+        assert_transaction_bytes_error(
+            failed,
+            contract,
+            &statement,
+            TronNativeTransactionError::TransactionFailed,
         );
 
         let wrong_type = transaction_bytes(contract, 1, b"type.googleapis.com/Receipt");
-        let wrong_type_root = sha256_bytes(&wrong_type);
-        assert_eq!(
-            verify_test_transaction(
-                &single_transaction_proof(wrong_type),
-                wrong_type_root,
-                contract,
-                &statement,
-            ),
-            Err(TronNativeTransactionError::InvalidTransactionEncoding)
+        assert_transaction_bytes_error(
+            wrong_type,
+            contract,
+            &statement,
+            TronNativeTransactionError::InvalidTransactionEncoding,
         );
 
         // A TransactionInfo/log-like payload is not a native transaction leaf
         // and cannot be smuggled in under the block transaction root.
         let receipt_alias = vec![0x0A, 0x20];
-        let receipt_root = sha256_bytes(&receipt_alias);
-        assert_eq!(
-            verify_test_transaction(
-                &single_transaction_proof(receipt_alias),
-                receipt_root,
-                contract,
-                &statement,
-            ),
-            Err(TronNativeTransactionError::InvalidTransactionEncoding)
+        assert_transaction_bytes_error(
+            receipt_alias,
+            contract,
+            &statement,
+            TronNativeTransactionError::InvalidTransactionEncoding,
         );
     }
 
@@ -2519,30 +2504,22 @@ mod tests {
         let mut old_selector = valid.clone();
         old_selector[call_offset..call_offset + 4]
             .copy_from_slice(&keccak256_bytes(b"transferToTaira(bytes,uint256)")[..4]);
-        let old_selector_root = sha256_bytes(&old_selector);
-        assert_eq!(
-            verify_test_transaction(
-                &single_transaction_proof(old_selector),
-                old_selector_root,
-                contract,
-                &statement,
-            ),
-            Err(TronNativeTransactionError::WrongCallData)
+        assert_transaction_bytes_error(
+            old_selector,
+            contract,
+            &statement,
+            TronNativeTransactionError::WrongCallData,
         );
 
         let mut legacy_unscaled = valid.clone();
         legacy_unscaled[call_offset + 36..call_offset + 52].fill(0);
         legacy_unscaled[call_offset + 52..call_offset + 68]
             .copy_from_slice(&test_transfer().amount.to_be_bytes());
-        let legacy_unscaled_root = sha256_bytes(&legacy_unscaled);
-        assert_eq!(
-            verify_test_transaction(
-                &single_transaction_proof(legacy_unscaled),
-                legacy_unscaled_root,
-                contract,
-                &statement,
-            ),
-            Err(TronNativeTransactionError::WrongCallData)
+        assert_transaction_bytes_error(
+            legacy_unscaled,
+            contract,
+            &statement,
+            TronNativeTransactionError::WrongCallData,
         );
     }
 

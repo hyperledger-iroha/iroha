@@ -1,48 +1,100 @@
 //! Sealed production launch from recovered lifecycle ownership into live I/O.
-
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     block::{CertifiedMergeLedgerReference, consensus_v2 as wire},
     peer::PeerId,
 };
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
+#[path = "v2_lifecycle_pending_kura.rs"]
+mod pending_kura;
+#[path = "v2_lifecycle_preactivation.rs"]
+mod preactivation;
+#[path = "v2_lifecycle_turn_driver.rs"]
+mod turn_driver;
+
+#[cfg(test)]
+#[path = "v2_lifecycle_turn_driver_tests.rs"]
+mod turn_driver_tests;
+
+pub(in crate::sumeragi) use pending_kura::{
+    PendingKuraActivatedProductionLifecycleV1, PendingKuraProductionLifecycleV1,
+    PreparedPendingKuraLaneRecoveryV1, ProductionPendingKuraApplyRecoveryErrorV1,
+    ProductionPendingKuraApplyRecoveryProgressV1,
+};
+#[cfg(test)]
+use preactivation::ProductionLifecyclePreActivationFailStopScopeV1;
+pub(in crate::sumeragi) use preactivation::{
+    ProductionLifecyclePreActivationErrorV1, ProductionPendingKuraApplyInstallErrorV1,
+};
+#[cfg(test)]
+pub(in crate::sumeragi) use turn_driver::ProductionPreparedCertifiedServeTestSettlementV1;
+pub(in crate::sumeragi) use turn_driver::{
+    ProductionLifecycleCompletionSelectionV1, ProductionLifecycleCompletionTurnV1,
+    ProductionLifecycleIngressSelectionV1, ProductionLifecycleIngressTurnV1,
+    ProductionPreparedOrdinaryIngressTurnV1, ProductionRecoveredLifecycleSignCompletionSelectionV1,
+};
+
 use super::{
-    ProductionLifecycleOwnerV1, ProductionRecoveredDecisionApplyDispatchErrorV1,
-    ProductionRecoveredDecisionApplyDispatchV1,
+    PreparedLifecycleIngressSelector, ProductionLifecycleOwnerV1,
+    ProductionRecoveredCompletionDispatchErrorV1, ProductionRecoveredCompletionDispatchV1,
+    ProductionRecoveredDecisionApplyDispatchErrorV1, ProductionRecoveredDecisionApplyDispatchV1,
+    ProductionRecoveredDecisionFetchDispatchErrorV1, ProductionRecoveredDecisionFetchDispatchV1,
+    ProductionRecoveredDecisionFetchPersistenceErrorV1,
+    ProductionRecoveredDecisionFetchPersistenceV1, ProductionRecoveredLifecycleSignDispatchErrorV1,
+    ProductionRecoveredLifecycleSignDispatchV1,
+    ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1,
+    ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
+    ingress_position::{FairIngressTurnContextCut, FairIngressTurnCut},
     work_registry::RecoveredDecisionApplyTerminalPublicationError,
 };
+use crate::sumeragi::v2_runner::LifecycleCurrentRunnerTurn;
+#[cfg(test)]
+use crate::sumeragi::v2_runner::LifecycleRunnerRankSnapshot;
 use crate::{
     IrohaNetwork,
-    kura::Kura,
+    kura::{Kura, KuraV2CommitReceipt},
     state::State,
     sumeragi::{
-        FairV2Ingress,
+        FairV2Ingress, FairV2IngressDequeueDisposition, InboundBlockMessage,
         output_guard::ConsensusOutputGuard,
         serviced_candidate_store::{LeaderWireLifecycleRestore, LeaderWireLifecycleStoreGate},
         v2_apply::RecoveredDecisionApplyWorkerResultV1,
         v2_context::AuthenticatedGenesisBodyV1,
-        v2_effects::{EffectQueueConfig, V2EffectExecutor},
-        v2_lane_work::{MergeSidecarDeferralDisposition, V2LaneWorkAdapter, V2LaneWorkError},
+        v2_effects::{EffectQueueConfig, PostFinalityCleanupOutcome, V2EffectExecutor},
+        v2_lane_work::{
+            MergeSidecarDeferralDisposition, RetainedMergeSidecars, V2LaneWorkAdapter,
+            V2LaneWorkError,
+        },
         v2_runtime::{RuntimeLifecycleOrdinalSource, RuntimeQueueConfig, SerializedV2Runtime},
         v2_worker::{
+            CertifiedServeIngressGate, CertifiedServeNegativeOutcome, CertifiedServePrepareError,
             DurableExactOutputServiceOwner, KuraReplicaAdvertRefreshOwner,
-            PreparedRecoveredDecisionApplyCompletionV1, ProductionV2Services,
-            RecoveredDecisionApplyDeferredRetryV1,
+            PreparedRecoveredDecisionApplyCompletionV1,
+            PreparedRecoveredDecisionFetchBodyCompletionV1,
+            PreparedRecoveredLifecycleSignCompletionV1, ProductionV2Services,
+            RecoveredDecisionApplyDeferredRetryV1, RecoveredLifecycleCompletionTakeV1,
+            RecoveredLifecycleProposalExactOutputCaptureV1, V2CleanupSupervisor,
         },
     },
 };
-
-#[cfg(not(test))]
-use crate::sumeragi::v2_runner::LifecycleCurrentRunnerTurn;
 #[cfg(test)]
-use crate::sumeragi::v2_runner::LifecycleRunnerRankSnapshot;
-
+use preactivation::ProductionLifecyclePreActivationFailStopScopeV1;
+pub(in crate::sumeragi) use preactivation::{
+    ProductionLifecyclePreActivationErrorV1, ProductionPendingKuraApplyInstallErrorV1,
+};
+#[cfg(test)]
+pub(in crate::sumeragi) use turn_driver::ProductionPreparedCertifiedServeTestSettlementV1;
+pub(in crate::sumeragi) use turn_driver::{
+    ProductionLifecycleCompletionSelectionV1, ProductionLifecycleCompletionTurnV1,
+    ProductionLifecycleIngressSelectionV1, ProductionLifecycleIngressTurnV1,
+    ProductionPreparedOrdinaryIngressTurnV1, ProductionRecoveredLifecycleSignCompletionSelectionV1,
+};
 /// All non-lifecycle dependencies consumed by one production height launch.
 ///
 /// The immutable height context, roster proofs, adapter, and body store are not
@@ -68,7 +120,6 @@ pub(in crate::sumeragi) struct ProductionLifecycleLaunchInputsV1 {
     kura_replica_advert_refresh: Arc<KuraReplicaAdvertRefreshOwner>,
     exact_output_handoff_owner: DurableExactOutputServiceOwner,
 }
-
 impl ProductionLifecycleLaunchInputsV1 {
     /// Bind the runner-owned service dependencies for one consuming launch.
     #[allow(clippy::too_many_arguments)]
@@ -114,17 +165,18 @@ impl ProductionLifecycleLaunchInputsV1 {
         }
     }
 }
-
-/// RAII owner of the exact leader-wire gate installed for this sealed launch.
+/// RAII owner of both exact durable ingress gates installed for this launch.
 ///
-/// The ingress stays closed throughout this pre-activation tranche. Any later
-/// construction error, ordinary wrapper drop, or panic closes it again before
-/// detaching the exact gate, so no durable owner survives without its launch.
+/// Leader-wire recovery binds before runtime and service construction. The
+/// certified-Serve gate joins immediately after the exact service starts. The
+/// ingress stays closed throughout this pre-activation tranche; any later
+/// construction error, ordinary wrapper drop, or panic closes it before the
+/// gates detach in one queue transaction.
 struct ProductionLeaderWireIngressBindingV1 {
     ingress: Arc<FairV2Ingress>,
     gate: Option<Arc<LeaderWireLifecycleStoreGate>>,
+    certified_serve_gate: Option<CertifiedServeIngressGate>,
 }
-
 impl ProductionLeaderWireIngressBindingV1 {
     fn bind(
         ingress: Arc<FairV2Ingress>,
@@ -147,41 +199,98 @@ impl ProductionLeaderWireIngressBindingV1 {
         Ok(Self {
             ingress,
             gate: Some(gate),
+            certified_serve_gate: None,
         })
     }
-
+    /// Join the exact service-owned Serve gate to the retained leader gate.
+    fn bind_certified_serve(mut self, gate: CertifiedServeIngressGate) -> Result<Self, String> {
+        if self.gate.is_none() || self.certified_serve_gate.is_some() {
+            self.ingress.close();
+            return Err("production ingress binding changed its joint ownership".to_owned());
+        }
+        if let Err(error) = self.ingress.bind_certified_serve_gate(gate.clone()) {
+            self.ingress.close();
+            return Err(error);
+        }
+        self.certified_serve_gate = Some(gate);
+        Ok(self)
+    }
     fn retire(&mut self) -> Result<(), String> {
-        let Some(gate) = self.gate.as_ref() else {
-            return Ok(());
-        };
-        self.ingress.close();
-        self.ingress.unbind_leader_wire_lifecycle_gate(gate)?;
-        self.gate = None;
-        Ok(())
+        match (self.gate.as_ref(), self.certified_serve_gate.as_ref()) {
+            (None, None) => Ok(()),
+            (Some(gate), None) => {
+                self.ingress.close();
+                self.ingress.unbind_leader_wire_lifecycle_gate(gate)?;
+                self.gate = None;
+                Ok(())
+            }
+            (None, Some(gate)) => {
+                self.ingress.close();
+                self.ingress.unbind_certified_serve_gate(gate)?;
+                self.certified_serve_gate = None;
+                Ok(())
+            }
+            (Some(leader_wire_gate), Some(certified_serve_gate)) => {
+                self.ingress.close();
+                if let Err(error) = self
+                    .ingress
+                    .unbind_height_ingress_gates(certified_serve_gate, leader_wire_gate)
+                {
+                    // Joint validation failed before mutation. Never fall back
+                    // to split teardown across the shared carrier lanes.
+                    self.certified_serve_gate = None;
+                    self.gate = None;
+                    return Err(error);
+                }
+                self.certified_serve_gate = None;
+                self.gate = None;
+                Ok(())
+            }
+        }
     }
 }
-
 impl Drop for ProductionLeaderWireIngressBindingV1 {
     fn drop(&mut self) {
         if let Err(error) = self.retire() {
             iroha_logger::error!(
                 %error,
-                "failed to retire the sealed production leader-wire ingress gate"
+                "failed to retire the sealed production height ingress gates"
             );
         }
     }
 }
-
 /// Opaque running stack produced by the sole consuming lifecycle launch.
 ///
-/// Status publication and ingress activation are intentionally absent. A later
-/// runner cut must add one sealed final activation transition after startup
-/// effects, live-clock arming, and authenticated ingress opening all succeed.
+/// Construction does not publish status or open ingress. The separate
+/// consuming activation transition arms clocks, installs the completion
+/// observer, opens the exact retained ingress, and publishes only through a
+/// runner-owned status authority.
 #[must_use = "the launched lifecycle stack owns the active height"]
 pub(in crate::sumeragi) struct LaunchedProductionLifecycleV1 {
     owner: ProductionLifecycleOwnerV1,
     executor: V2EffectExecutor<SerializedV2Runtime>,
     services: ProductionV2Services,
+    // The exact Decision Fetch has already entered runtime ownership, but only
+    // this seal may verify and dispatch it through interrupted-tip recovery.
+    pending_kura_apply_replay: Option<super::super::v2::PreparedRecoveredPendingKuraApplyReplayV1>,
+    // A recovered ProposalIntent has already consumed its sole startup Sign.
+    // Preactivation must compare this opaque owner with the reducer directive
+    // before live clocks can admit fresh local proposal work.
+    recovered_local_proposal_attempt:
+        Option<super::super::v2::RecoveredLifecycleLocalProposalAttemptV1>,
+    // Guarded completion/retry owners drop only after their exact service has
+    // stopped, so their fail-stop queue identities remain representable.
+    recovered_decision_apply_deferred: Option<RetainedRecoveredDecisionApplyDeferredV1>,
+    // Dedicated persisted Fetch completion drops after services have stopped
+    // its worker, while retaining the queue Arc and fail-stop guard.
+    recovered_decision_fetch_body_completion:
+        Option<PreparedRecoveredDecisionFetchBodyCompletionV1>,
+    // Services drop before this completion and stop the worker. This guard then
+    // drops while its own retained queue Arc still represents the exact owner.
+    recovered_lifecycle_sign_completion: Option<PreparedRecoveredLifecycleSignCompletionV1>,
+    // The wait retains the exact selector and service-generation fence. It is
+    // never split back into a caller-selected ordinal or raw queue witness.
+    recovered_ingress_capacity_wait: Option<super::PreparedProductionIngressCapacityWait>,
     #[allow(dead_code)]
     completion_observer_activation: Option<ProductionV2CompletionObserverActivationPermitV1>,
     // Rust drops fields in declaration order. Keep this last so the service
@@ -189,7 +298,6 @@ pub(in crate::sumeragi) struct LaunchedProductionLifecycleV1 {
     #[allow(dead_code)]
     leader_wire_ingress_binding: ProductionLeaderWireIngressBindingV1,
 }
-
 /// Result of draining one dedicated recovered Apply worker completion.
 #[allow(variant_size_differences)]
 #[must_use = "a deferred recovered Apply completion must remain retained"]
@@ -201,7 +309,96 @@ pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionV1 {
     /// A guarded missing-sidecar result awaits exact fetch progress or queue re-entry.
     Deferred(RetainedRecoveredDecisionApplyDeferredV1),
 }
-
+/// Result of settling one lifecycle-owned recovered Decision Fetch body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "recovered Decision Fetch settlement result must be observed"]
+pub(in crate::sumeragi) enum ProductionRecoveredDecisionFetchStoreSettlementV1 {
+    /// No parked durable completion is currently present.
+    None,
+    /// Every pre-fsync owner remains parked unchanged for a later retry.
+    Retry(ProductionRecoveredDecisionFetchStoreSettlementFailureV1),
+    /// LedgerV1 publication was attempted and process restart is now required.
+    RestartRequired,
+    /// Fetch, Store, ingress, request, adapter, registry, and worker owners advanced.
+    Applied,
+}
+/// Pre-publication adapter preparation for a recovered signed Broadcast.
+///
+/// This bounded seam proves the exact single-Broadcast reducer shape but does
+/// not fsync, publish output, or acknowledge the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "recovered Sign Broadcast preparation result must be observed"]
+pub(in crate::sumeragi) enum ProductionRecoveredLifecycleSignBroadcastPreparationV1 {
+    /// No parked recovered Sign completion is present.
+    None,
+    /// The guarded completion and adapter preview join the bounded shape exactly.
+    Prepared,
+    /// The completion or reducer successor is outside the single-Broadcast cut.
+    Retry,
+}
+/// Result of durably settling one recovered Sign into its exact Broadcast child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "recovered Sign Broadcast settlement result must be observed"]
+pub(in crate::sumeragi) enum ProductionRecoveredLifecycleSignBroadcastSettlementV1 {
+    /// No parked recovered Sign completion is currently present.
+    None,
+    /// A pre-publication owner changed; every durable owner remains unchanged.
+    Retry,
+    /// LedgerV1 publication was attempted and process restart is now required.
+    RestartRequired,
+    /// Sign, Broadcast, adapter, registry, and worker owners advanced.
+    ///
+    /// The live Broadcast remains the durable output-debt source for the
+    /// separate restart-safe refanout transaction.
+    Applied,
+}
+/// Result of atomically settling a recovered Proposal into Broadcast plus Sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "recovered Proposal two-child settlement result must be observed"]
+pub(in crate::sumeragi) enum ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1 {
+    /// No parked recovered Sign completion is currently present.
+    None,
+    /// Every pre-fsync owner remains unchanged and the completion was reparked.
+    Retry,
+    /// The aggregate Proposal control-and-chunk output corridor is currently full.
+    CapacityUnavailable,
+    /// Durable publication was attempted or output admission closed; restart is required.
+    RestartRequired,
+    /// Ledger, coordinator, registry, adapter, worker, and exact output advanced.
+    Applied,
+}
+/// Result of settling one recovered Prepare Vote into Broadcast plus Commit Sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "recovered Vote two-child settlement result must be observed"]
+pub(in crate::sumeragi) enum ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1 {
+    /// No parked recovered Sign completion is currently present.
+    None,
+    /// Every pre-fsync owner remains unchanged and the completion was reparked.
+    Retry,
+    /// Durable publication was attempted or output admission closed; restart is required.
+    RestartRequired,
+    /// Ledger, coordinator, registry, adapter, and worker ownership advanced.
+    /// The Ready Broadcast remains the durable source for typed refanout.
+    Applied,
+}
+/// Stable pre-fsync settlement diagnostic; it contains no completion parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::sumeragi) enum ProductionRecoveredDecisionFetchStoreSettlementFailureV1 {
+    /// The claimed coordinator or dedicated registry carrier changed.
+    Owner,
+    /// The fsynced completion does not bind one exact recovered body frame.
+    Body,
+    /// Fresh fair-ingress selector recapture or exact locking failed.
+    Ingress,
+    /// The dedicated request/response owner changed.
+    Executor,
+    /// The reducer preview did not produce the exact Store successor.
+    Adapter,
+    /// Store projection or child address preflight failed.
+    Registry,
+    /// Consensus output was already closed before publication.
+    OutputClosed,
+}
 /// Opaque guarded missing-sidecar result.
 ///
 /// There is intentionally no parts or acknowledgement API. The sole retry
@@ -212,13 +409,11 @@ pub(in crate::sumeragi) struct RetainedRecoveredDecisionApplyDeferredV1 {
     completion: PreparedRecoveredDecisionApplyCompletionV1,
     sidecar: RecoveredDecisionApplySidecarWaitV1,
 }
-
 struct RecoveredDecisionApplySidecarWaitV1 {
     round: wire::ConsensusRound,
     subject: wire::BlockSubject,
     reference: CertifiedMergeLedgerReference,
 }
-
 impl RecoveredDecisionApplySidecarWaitV1 {
     fn register(
         &self,
@@ -231,7 +426,6 @@ impl RecoveredDecisionApplySidecarWaitV1 {
         )
     }
 }
-
 /// Result of retrying one exact recovered Apply after its merge sidecar arrives.
 #[allow(variant_size_differences)]
 #[must_use = "an unavailable retry still owns the recovered Apply completion"]
@@ -243,7 +437,6 @@ pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyRetryV1 {
     /// The dedicated worker index changed and consensus was closed for restart.
     RestartRequired,
 }
-
 impl RetainedRecoveredDecisionApplyDeferredV1 {
     /// Retry only after the exact authenticated sidecar is locally durable.
     ///
@@ -271,7 +464,6 @@ impl RetainedRecoveredDecisionApplyDeferredV1 {
         }
     }
 }
-
 /// Fail-stop class while durably terminalizing a recovered Apply completion.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionErrorV1 {
@@ -294,7 +486,6 @@ pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionErrorV1 {
     #[error("recovered Apply terminal LedgerV1 publication failed")]
     Ledger,
 }
-
 /// Move-only authority reserved for the final one-shot runner activation.
 ///
 /// Launch construction retains this authority, but only this launch module
@@ -305,14 +496,864 @@ pub(in crate::sumeragi) enum ProductionRecoveredDecisionApplyCompletionErrorV1 {
 pub(in crate::sumeragi) struct ProductionV2CompletionObserverActivationPermitV1 {
     _seal: ProductionV2CompletionObserverActivationPermitSealV1,
 }
-
 struct ProductionV2CompletionObserverActivationPermitSealV1;
-
 impl Drop for ProductionV2CompletionObserverActivationPermitSealV1 {
     fn drop(&mut self) {}
 }
 
+/// Move-only authority for crossing the ordinary live-clock boundary.
+///
+/// Only ordinary lifecycle activation can mint this permit. The dedicated
+/// PendingKura lifecycle may borrow its executor for decided-lane recovery,
+/// but it cannot manufacture the authority required to arm a pacemaker.
+#[must_use = "ordinary lifecycle activation must consume the live-clock permit"]
+pub(in crate::sumeragi) struct ProductionLifecycleLiveClockActivationPermitV1 {
+    _seal: ProductionLifecycleLiveClockActivationPermitSealV1,
+}
+
+struct ProductionLifecycleLiveClockActivationPermitSealV1;
+
+impl Drop for ProductionLifecycleLiveClockActivationPermitSealV1 {
+    fn drop(&mut self) {}
+}
+
+impl ProductionLifecycleLiveClockActivationPermitV1 {
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn for_test() -> Self {
+        Self {
+            _seal: ProductionLifecycleLiveClockActivationPermitSealV1,
+        }
+    }
+}
+
+/// Move-only authority for refreshing the live Certified-Serve retirement cut.
+///
+/// Only the lifecycle finalization transaction can mint this value. The
+/// production service must consume it while still coheld with the exact
+/// payload-store owner, after the height output handoff has been sealed. This
+/// prevents a sibling from reopening the store or authenticating a caller-
+/// supplied signer against a stale startup snapshot.
+#[must_use = "the Serve retirement permit must refresh the exact live payload census"]
+pub(in crate::sumeragi) struct ProductionLifecycleServeRetirementAuthenticationPermitV1 {
+    _seal: ProductionLifecycleServeRetirementAuthenticationPermitSealV1,
+}
+
+struct ProductionLifecycleServeRetirementAuthenticationPermitSealV1;
+
+impl Drop for ProductionLifecycleServeRetirementAuthenticationPermitSealV1 {
+    fn drop(&mut self) {}
+}
+
+/// Private proof that runner readiness and both durable ingress gates retired.
+struct ProductionLifecycleRetiredIngressPermitV1 {
+    _seal: ProductionLifecycleRetiredIngressPermitSealV1,
+}
+
+struct ProductionLifecycleRetiredIngressPermitSealV1;
+
+impl Drop for ProductionLifecycleRetiredIngressPermitSealV1 {
+    fn drop(&mut self) {}
+}
+
+/// Move-only authority for invoking the runner's exact finalized-output cut.
+///
+/// The runner helper is sibling-visible only so this lifecycle module can
+/// reuse the established handoff transaction. Its private seal prevents any
+/// other Sumeragi path from pairing raw services with arbitrary lane work.
+#[must_use = "finalized-output rollover authority must cross the exact handoff"]
+pub(in crate::sumeragi) struct ProductionLifecycleOutputRolloverPermitV1 {
+    _seal: ProductionLifecycleOutputRolloverPermitSealV1,
+}
+
+struct ProductionLifecycleOutputRolloverPermitSealV1;
+
+impl Drop for ProductionLifecycleOutputRolloverPermitSealV1 {
+    fn drop(&mut self) {}
+}
+
+#[cfg(test)]
+impl ProductionLifecycleServeRetirementAuthenticationPermitV1 {
+    /// Mint the closed permit only for direct payload-store behavior fixtures.
+    pub(in crate::sumeragi) fn for_test() -> Self {
+        Self {
+            _seal: ProductionLifecycleServeRetirementAuthenticationPermitSealV1,
+        }
+    }
+}
 impl LaunchedProductionLifecycleV1 {
+    /// Sign, reserve, claim, and publish the recovered Decision Fetch request.
+    #[cfg(not(test))]
+    pub(in crate::sumeragi) fn dispatch_recovered_decision_fetch(
+        &mut self,
+        runner: LifecycleCurrentRunnerTurn<'_>,
+    ) -> Result<
+        ProductionRecoveredDecisionFetchDispatchV1,
+        ProductionRecoveredDecisionFetchDispatchErrorV1,
+    > {
+        self.owner
+            .dispatch_recovered_decision_fetch(&self.services, &mut self.executor, runner)
+    }
+    /// Exercise recovered Decision Fetch request dispatch with a fixture cursor.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn dispatch_recovered_decision_fetch(
+        &mut self,
+        runner: LifecycleRunnerRankSnapshot,
+    ) -> Result<
+        ProductionRecoveredDecisionFetchDispatchV1,
+        ProductionRecoveredDecisionFetchDispatchErrorV1,
+    > {
+        self.owner
+            .dispatch_recovered_decision_fetch(&self.services, &mut self.executor, runner)
+    }
+    /// Persist one selected recovered Decision Fetch response at the current Ingress cursor.
+    #[cfg(not(test))]
+    #[allow(clippy::result_large_err)]
+    pub(in crate::sumeragi) fn persist_recovered_decision_fetch_response(
+        &mut self,
+        selector: PreparedLifecycleIngressSelector,
+        runner: LifecycleCurrentRunnerTurn<'_>,
+    ) -> Result<
+        ProductionRecoveredDecisionFetchPersistenceV1,
+        ProductionRecoveredDecisionFetchPersistenceErrorV1,
+    > {
+        self.owner.persist_recovered_decision_fetch_response(
+            &self.services,
+            &mut self.executor,
+            selector,
+            runner,
+        )
+    }
+    /// Exercise recovered Decision Fetch Phase A with a fixture Ingress cursor.
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
+    pub(in crate::sumeragi) fn persist_recovered_decision_fetch_response(
+        &mut self,
+        selector: PreparedLifecycleIngressSelector,
+        runner: LifecycleRunnerRankSnapshot,
+    ) -> Result<
+        ProductionRecoveredDecisionFetchPersistenceV1,
+        ProductionRecoveredDecisionFetchPersistenceErrorV1,
+    > {
+        self.owner.persist_recovered_decision_fetch_response(
+            &self.services,
+            &mut self.executor,
+            selector,
+            runner,
+        )
+    }
+    /// Park at most one guarded durable recovered Decision Fetch body.
+    /// No raw completion or acknowledgement surface exists; the fixed Store
+    /// settlement below is the only consuming transaction.
+    pub(in crate::sumeragi) fn retain_recovered_decision_fetch_body_completion(
+        &mut self,
+    ) -> Result<bool, String> {
+        if self.recovered_decision_fetch_body_completion.is_some() {
+            return Ok(false);
+        }
+        let drain = self
+            .services
+            .drain_recovered_decision_fetch_body_completion()?;
+        let Some(completion) = drain.into_completion() else {
+            return Ok(false);
+        };
+        self.recovered_decision_fetch_body_completion = Some(completion);
+        Ok(true)
+    }
+    /// Settle the parked recovered Decision Fetch into one durable Store successor.
+    ///
+    /// Every semantic, owner, and exact-queue check precedes LedgerV1 fsync.
+    /// The live Fetch remains payload-free; the derived Store alone retains the
+    /// body frame. After publication the remaining operations are assertion-only
+    /// moves under the prelocked fair-ingress occurrence and fail-stop output cut.
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn settle_recovered_decision_fetch_store(
+        &mut self,
+    ) -> ProductionRecoveredDecisionFetchStoreSettlementV1 {
+        let Self {
+            owner,
+            executor,
+            services,
+            recovered_decision_fetch_body_completion,
+            leader_wire_ingress_binding,
+            ..
+        } = self;
+        let Some(completion) = recovered_decision_fetch_body_completion.take() else {
+            return ProductionRecoveredDecisionFetchStoreSettlementV1::None;
+        };
+        macro_rules! retry {
+            ($failure:expr) => {{
+                assert!(recovered_decision_fetch_body_completion.is_none());
+                *recovered_decision_fetch_body_completion = Some(completion);
+                return ProductionRecoveredDecisionFetchStoreSettlementV1::Retry($failure);
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Owner);
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Owner);
+        };
+        let key = completion.completion().dispatch_key();
+        let response_hash = completion.completion().response_hash();
+        let physical_ordinal = completion.completion().physical_admission_ordinal();
+        let Some(body) = completion.completion().project_store_body_authority() else {
+            retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Body);
+        };
+        let selector = match executor.prepare_lifecycle_ingress_selector(
+            &leader_wire_ingress_binding.ingress,
+            physical_ordinal,
+        ) {
+            Ok(selector) => selector,
+            Err(_) => {
+                retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Ingress)
+            }
+        };
+        let retirement =
+            match executor.prepare_recovered_decision_fetch_owner_retirement(key, response_hash) {
+                Ok(retirement) => retirement,
+                Err(_) => {
+                    retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Executor)
+                }
+            };
+        let locked_dequeue = match selector.into_locked_recovered_decision_fetch_dequeue(
+            executor,
+            &leader_wire_ingress_binding.ingress,
+            completion.completion(),
+        ) {
+            Ok(locked) => locked,
+            Err(_) => {
+                retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Ingress)
+            }
+        };
+        let adapter_authority = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_decision_fetch_store_adapter_authority(
+                &owner.coordinator,
+                &lease,
+                key,
+                body,
+            ) {
+            Ok(authority) => authority,
+            Err(_) => {
+                drop(locked_dequeue);
+                retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Registry)
+            }
+        };
+        let adapter =
+            match executor.prepare_recovered_decision_fetch_store_adapter(adapter_authority) {
+                Ok(adapter) => adapter,
+                Err(_) => {
+                    drop(locked_dequeue);
+                    retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Adapter)
+                }
+            };
+        let successor = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_decision_fetch_store_successor(
+                &owner.coordinator,
+                &lease,
+                &owner.verified,
+                key,
+                adapter,
+            ) {
+            Ok(successor) => successor,
+            Err(_) => {
+                drop(locked_dequeue);
+                retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Registry)
+            }
+        };
+        let transition = match owner
+            .coordinator
+            .prepare_recovered_decision_fetch_store_transition(&lease, &owner.verified, successor)
+        {
+            Ok(transition) => transition,
+            Err(_) => {
+                drop(locked_dequeue);
+                retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::Registry)
+            }
+        };
+        let output_guard = services.lifecycle_output_guard();
+        let Some(operation) = output_guard.begin_fail_stop_operation() else {
+            drop(transition);
+            drop(locked_dequeue);
+            retry!(ProductionRecoveredDecisionFetchStoreSettlementFailureV1::OutputClosed);
+        };
+        if transition.persist_exact_successor().is_err() {
+            drop(transition);
+            owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+            assert!(recovered_decision_fetch_body_completion.is_none());
+            *recovered_decision_fetch_body_completion = Some(completion);
+            drop(locked_dequeue);
+            drop(operation);
+            return ProductionRecoveredDecisionFetchStoreSettlementV1::RestartRequired;
+        }
+        transition.commit_after_publication();
+        executor.commit_recovered_decision_fetch_owner_retirement(retirement);
+        locked_dequeue.commit();
+        completion.acknowledge_after_publication();
+        operation.complete();
+        ProductionRecoveredDecisionFetchStoreSettlementV1::Applied
+    }
+    /// Reserve, claim, and queue one recovered Sign at the current Completion cursor.
+    #[cfg(not(test))]
+    pub(in crate::sumeragi) fn dispatch_recovered_lifecycle_sign(
+        &mut self,
+        runner: LifecycleCurrentRunnerTurn<'_>,
+    ) -> Result<
+        ProductionRecoveredLifecycleSignDispatchV1,
+        ProductionRecoveredLifecycleSignDispatchErrorV1,
+    > {
+        self.owner
+            .dispatch_recovered_lifecycle_sign(&self.services, &self.executor, runner)
+    }
+    /// Exercise recovered Sign dispatch with a fixture-owned Completion cursor.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn dispatch_recovered_lifecycle_sign(
+        &mut self,
+        runner: LifecycleRunnerRankSnapshot,
+    ) -> Result<
+        ProductionRecoveredLifecycleSignDispatchV1,
+        ProductionRecoveredLifecycleSignDispatchErrorV1,
+    > {
+        self.owner
+            .dispatch_recovered_lifecycle_sign(&self.services, &self.executor, runner)
+    }
+    /// Park at most one guarded recovered Sign completion under this owner.
+    ///
+    /// Repeated calls retain the existing token and generic completion drains
+    /// cannot acknowledge it. The bounded Vote/Timeout completion may enter
+    /// the durable Broadcast settlement; other successor shapes remain guarded.
+    pub(in crate::sumeragi) fn retain_recovered_lifecycle_sign_completion(
+        &mut self,
+    ) -> Result<bool, String> {
+        if self.recovered_lifecycle_sign_completion.is_some() {
+            return Ok(false);
+        }
+        let drain = self.services.drain_recovered_lifecycle_sign_completion()?;
+        let Some(completion) = drain.into_completion() else {
+            return Ok(false);
+        };
+        self.recovered_lifecycle_sign_completion = Some(completion);
+        Ok(true)
+    }
+    /// Preflight the parked Sign's exact adapter successor.
+    ///
+    /// This deliberately drops the publication-inert preview before returning.
+    /// Output is owned by the durable Broadcast child only after LedgerV1
+    /// publication, through the separate typed refanout transaction.
+    pub(in crate::sumeragi) fn prepare_recovered_lifecycle_sign_broadcast(
+        &mut self,
+    ) -> ProductionRecoveredLifecycleSignBroadcastPreparationV1 {
+        let Self {
+            executor,
+            recovered_lifecycle_sign_completion,
+            ..
+        } = self;
+        let Some(completion) = recovered_lifecycle_sign_completion.as_ref() else {
+            return ProductionRecoveredLifecycleSignBroadcastPreparationV1::None;
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            return ProductionRecoveredLifecycleSignBroadcastPreparationV1::Retry;
+        };
+        let preview = match executor.prepare_recovered_lifecycle_sign_completion(authority) {
+            Ok(preview) => preview,
+            Err(_) => return ProductionRecoveredLifecycleSignBroadcastPreparationV1::Retry,
+        };
+        if preview.shape()
+            != crate::sumeragi::v2::RecoveredLifecycleSignAdapterSuccessorShapeV1::Broadcast
+        {
+            return ProductionRecoveredLifecycleSignBroadcastPreparationV1::Retry;
+        }
+        drop(preview);
+        ProductionRecoveredLifecycleSignBroadcastPreparationV1::Prepared
+    }
+    /// Settle the parked recovered Sign into one durable signed Broadcast.
+    ///
+    /// The claimed Sign carrier, adapter preview, and Broadcast child remain
+    /// borrow-bound until the staged LedgerV1 successor is fsynced. Only
+    /// assertion-only in-memory moves follow publication. The live Broadcast
+    /// then becomes the sole restart-recoverable source for typed refanout.
+    /// Proposal and follow-on-Sign reducer shapes remain outside this bounded
+    /// transaction and fail-stop for restart.
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn settle_recovered_lifecycle_sign_broadcast(
+        &mut self,
+    ) -> ProductionRecoveredLifecycleSignBroadcastSettlementV1 {
+        let Self {
+            owner,
+            executor,
+            services,
+            recovered_lifecycle_sign_completion,
+            ..
+        } = self;
+        let Some(completion) = recovered_lifecycle_sign_completion.take() else {
+            return ProductionRecoveredLifecycleSignBroadcastSettlementV1::None;
+        };
+        macro_rules! retry {
+            () => {{
+                assert!(recovered_lifecycle_sign_completion.is_none());
+                *recovered_lifecycle_sign_completion = Some(completion);
+                return ProductionRecoveredLifecycleSignBroadcastSettlementV1::Retry;
+            }};
+        }
+        macro_rules! restart {
+            () => {{
+                owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                drop(completion);
+                return ProductionRecoveredLifecycleSignBroadcastSettlementV1::RestartRequired;
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            restart!();
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            restart!();
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            restart!();
+        };
+        let preview = match executor.prepare_recovered_lifecycle_sign_completion(authority) {
+            Ok(preview) => preview,
+            Err(_) => restart!(),
+        };
+        if preview.shape()
+            != crate::sumeragi::v2::RecoveredLifecycleSignAdapterSuccessorShapeV1::Broadcast
+        {
+            drop(preview);
+            restart!();
+        }
+        let key = preview.dispatch_key();
+        let successor = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_lifecycle_sign_broadcast_successor(
+                &owner.coordinator,
+                &lease,
+                &owner.verified,
+                key,
+                preview,
+            ) {
+            Ok(successor) => successor,
+            Err(_) => retry!(),
+        };
+        let transition = match owner
+            .coordinator
+            .prepare_recovered_lifecycle_sign_broadcast_transition(
+                &lease,
+                &owner.verified,
+                successor,
+            ) {
+            Ok(transition) => transition,
+            Err(_) => retry!(),
+        };
+        let output_guard = services.lifecycle_output_guard();
+        let Some(operation) = output_guard.begin_fail_stop_operation() else {
+            drop(transition);
+            restart!();
+        };
+        if transition.persist_exact_successor().is_err() {
+            drop(transition);
+            owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+            assert!(recovered_lifecycle_sign_completion.is_none());
+            *recovered_lifecycle_sign_completion = Some(completion);
+            drop(operation);
+            return ProductionRecoveredLifecycleSignBroadcastSettlementV1::RestartRequired;
+        }
+        transition.commit_after_publication();
+        completion.acknowledge_after_publication();
+        operation.complete();
+        ProductionRecoveredLifecycleSignBroadcastSettlementV1::Applied
+    }
+    /// Settle a recovered Prepare Vote into Broadcast plus Commit Sign.
+    ///
+    /// The next Vote body/WAL authority and both registry children remain
+    /// borrow-bound through one LedgerV1 fsync. No network output is published
+    /// here: the resulting Broadcast stays Ready and the typed refanout driver
+    /// must transfer that durable debt before the adjacent Commit Sign runs.
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn settle_recovered_lifecycle_vote_broadcast_and_sign(
+        &mut self,
+    ) -> ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1 {
+        let Self {
+            owner,
+            executor,
+            services,
+            recovered_lifecycle_sign_completion,
+            ..
+        } = self;
+        let Some(completion) = recovered_lifecycle_sign_completion.take() else {
+            return ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::None;
+        };
+        macro_rules! retry {
+            () => {{
+                assert!(recovered_lifecycle_sign_completion.is_none());
+                *recovered_lifecycle_sign_completion = Some(completion);
+                return ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::Retry;
+            }};
+        }
+        macro_rules! restart {
+            () => {{
+                owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
+                drop(completion);
+                return ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::RestartRequired;
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            restart!();
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            restart!();
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            restart!();
+        };
+        let (preview, body) = match services
+            .prepare_recovered_lifecycle_sign_completion_with_body(executor, authority)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => restart!(),
+        };
+        if !preview.is_vote_broadcast_and_sign_shape() {
+            drop(body);
+            drop(preview);
+            restart!();
+        }
+        let key = preview.dispatch_key();
+        let successor = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_successor(
+                &owner.coordinator,
+                &lease,
+                &owner.verified,
+                key,
+                preview,
+                body,
+            ) {
+            Ok(successor) => successor,
+            Err(_) => retry!(),
+        };
+        let transition = match owner
+            .coordinator
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_transition(&lease, successor)
+        {
+            Ok(transition) => transition,
+            Err(_) => retry!(),
+        };
+        let output_guard = services.lifecycle_output_guard();
+        let Some(operation) = output_guard.begin_fail_stop_operation() else {
+            drop(transition);
+            restart!();
+        };
+        if transition.persist_exact_successor().is_err() {
+            drop(transition);
+            owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+            assert!(recovered_lifecycle_sign_completion.is_none());
+            *recovered_lifecycle_sign_completion = Some(completion);
+            drop(operation);
+            return ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::RestartRequired;
+        }
+        transition.commit_after_publication();
+        completion.acknowledge_after_publication();
+        operation.complete();
+        ProductionRecoveredLifecycleVoteBroadcastAndSignSettlementV1::Applied
+    }
+    /// Fsync an initial Proposal `PrepareIntent`, then publish both successors.
+    ///
+    /// The Proposal control message and canonical chunks are reserved before
+    /// the WAL append.  A successful append changes the retry boundary: every
+    /// later failure closes output and requires cold recovery, whose exact
+    /// WAL-before-Ledger and two-child Ledger cuts are authenticated by the
+    /// same Proposal/Prepare body and replay seals.
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn settle_recovered_lifecycle_proposal_prepare_wal(
+        &mut self,
+    ) -> ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1 {
+        let Self {
+            owner,
+            executor,
+            services,
+            recovered_lifecycle_sign_completion,
+            ..
+        } = self;
+        let Some(completion) = recovered_lifecycle_sign_completion.take() else {
+            return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::None;
+        };
+        macro_rules! restart {
+            () => {{
+                owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
+                drop(completion);
+                return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::RestartRequired;
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            restart!();
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            restart!();
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            restart!();
+        };
+        let (mut preview, body) = match services
+            .prepare_recovered_lifecycle_sign_completion_with_body(executor, authority)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => restart!(),
+        };
+        if preview.shape()
+            != crate::sumeragi::v2::RecoveredLifecycleSignAdapterSuccessorShapeV1::ProposalPrepareWal
+        {
+            drop(body);
+            drop(preview);
+            restart!();
+        }
+        let key = preview.dispatch_key();
+        let output_authority = match preview.project_proposal_exact_output_authority() {
+            Ok(authority) => authority,
+            Err(_) => {
+                drop(body);
+                drop(preview);
+                restart!();
+            }
+        };
+        let mut output = match services
+            .capture_recovered_lifecycle_proposal_exact_output(output_authority)
+        {
+            Ok(RecoveredLifecycleProposalExactOutputCaptureV1::Reserved(output)) => output,
+            Ok(RecoveredLifecycleProposalExactOutputCaptureV1::Unavailable(authority)) => {
+                drop(authority);
+                drop(body);
+                drop(preview);
+                assert!(recovered_lifecycle_sign_completion.is_none());
+                *recovered_lifecycle_sign_completion = Some(completion);
+                return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::CapacityUnavailable;
+            }
+            Err(_) => {
+                drop(body);
+                drop(preview);
+                restart!();
+            }
+        };
+        let Some(wal_permit) = output.prepare_wal_append_permit() else {
+            drop(body);
+            drop(preview);
+            drop(output);
+            restart!();
+        };
+        if preview
+            .append_recovered_lifecycle_proposal_prepare_wal(wal_permit)
+            .is_err()
+        {
+            drop(body);
+            drop(preview);
+            drop(output);
+            restart!();
+        }
+        let successor = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_successor(
+                &owner.coordinator,
+                &lease,
+                &owner.verified,
+                key,
+                preview,
+                body,
+            ) {
+            Ok(successor) => successor,
+            Err(_) => {
+                drop(output);
+                restart!();
+            }
+        };
+        let transition = match owner
+            .coordinator
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_transition(&lease, successor)
+        {
+            Ok(transition) => transition,
+            Err(_) => {
+                drop(output);
+                restart!();
+            }
+        };
+        if transition.persist_exact_successor().is_err() {
+            drop(transition);
+            owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+            assert!(recovered_lifecycle_sign_completion.is_none());
+            drop(output);
+            drop(completion);
+            return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::RestartRequired;
+        }
+        transition.commit_after_publication();
+        completion.acknowledge_after_publication();
+        output.commit_after_publication();
+        ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::Applied
+    }
+    /// Settle a recovered Proposal into one Broadcast and one WAL-backed Sign.
+    ///
+    /// The signed Proposal and its canonical chunks reserve one aggregate
+    /// exact-output batch before the two-child LedgerV1 successor is fsynced.
+    /// Publication then installs both registry children, advances the adapter,
+    /// acknowledges the worker, and finally enqueues both fanouts. The
+    /// Broadcast is parked only in process-local state while the output owner
+    /// is live; LedgerV1 remains the restart source for that output debt.
+    #[allow(clippy::too_many_lines)]
+    pub(in crate::sumeragi) fn settle_recovered_lifecycle_proposal_broadcast_and_sign(
+        &mut self,
+    ) -> ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1 {
+        let Self {
+            owner,
+            executor,
+            services,
+            recovered_lifecycle_sign_completion,
+            ..
+        } = self;
+        let Some(completion) = recovered_lifecycle_sign_completion.take() else {
+            return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::None;
+        };
+        macro_rules! retry {
+            () => {{
+                assert!(recovered_lifecycle_sign_completion.is_none());
+                *recovered_lifecycle_sign_completion = Some(completion);
+                return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::Retry;
+            }};
+        }
+        macro_rules! restart {
+            () => {{
+                owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+                services
+                    .lifecycle_output_guard()
+                    .close_admission_for_restart();
+                drop(completion);
+                return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::RestartRequired;
+            }};
+        }
+        if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
+            restart!();
+        }
+        let Some(lease) = owner.coordinator.active_lease.clone() else {
+            restart!();
+        };
+        let Some(authority) = completion.project_adapter_completion_authority() else {
+            restart!();
+        };
+        let (mut preview, body) = match services
+            .prepare_recovered_lifecycle_sign_completion_with_body(executor, authority)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => restart!(),
+        };
+        if preview.shape()
+            != crate::sumeragi::v2::RecoveredLifecycleSignAdapterSuccessorShapeV1::BroadcastAndSign
+        {
+            drop(body);
+            drop(preview);
+            restart!();
+        }
+        let key = preview.dispatch_key();
+        let output_authority = match preview.project_proposal_exact_output_authority() {
+            Ok(authority) => authority,
+            Err(_) => {
+                drop(body);
+                drop(preview);
+                restart!();
+            }
+        };
+        let output = match services
+            .capture_recovered_lifecycle_proposal_exact_output(output_authority)
+        {
+            Ok(RecoveredLifecycleProposalExactOutputCaptureV1::Reserved(output)) => output,
+            Ok(RecoveredLifecycleProposalExactOutputCaptureV1::Unavailable(authority)) => {
+                drop(authority);
+                drop(body);
+                drop(preview);
+                assert!(recovered_lifecycle_sign_completion.is_none());
+                *recovered_lifecycle_sign_completion = Some(completion);
+                return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::CapacityUnavailable;
+            }
+            Err(_) => {
+                drop(body);
+                drop(preview);
+                restart!();
+            }
+        };
+        let successor = match owner
+            .registry
+            .registry_mut()
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_successor(
+                &owner.coordinator,
+                &lease,
+                &owner.verified,
+                key,
+                preview,
+                body,
+            ) {
+            Ok(successor) => successor,
+            Err(_) => {
+                drop(output.abort_before_publication());
+                retry!();
+            }
+        };
+        let transition = match owner
+            .coordinator
+            .prepare_recovered_lifecycle_sign_broadcast_and_sign_transition(&lease, successor)
+        {
+            Ok(transition) => transition,
+            Err(_) => {
+                drop(output.abort_before_publication());
+                retry!();
+            }
+        };
+        if transition.persist_exact_successor().is_err() {
+            drop(transition);
+            owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
+            assert!(recovered_lifecycle_sign_completion.is_none());
+            *recovered_lifecycle_sign_completion = Some(completion);
+            drop(output);
+            return ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::RestartRequired;
+        }
+        transition.commit_after_publication();
+        completion.acknowledge_after_publication();
+        output.commit_after_publication();
+        ProductionRecoveredLifecycleProposalBroadcastAndSignSettlementV1::Applied
+    }
+    /// Refanout one durable recovered signed Broadcast at the Completion cursor.
+    ///
+    /// Success parks only the live coordinator row. LedgerV1 deliberately
+    /// remains Ready, so a hard crash reconstructs the exact output debt while
+    /// the current process lets the exact-output corridor own all retries.
+    #[cfg(not(test))]
+    pub(in crate::sumeragi) fn refanout_recovered_lifecycle_signed_broadcast(
+        &mut self,
+        runner: LifecycleCurrentRunnerTurn<'_>,
+    ) -> Result<
+        ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
+        ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1,
+    > {
+        self.owner
+            .refanout_recovered_lifecycle_signed_broadcast(&self.services, runner)
+    }
+    /// Exercise durable recovered Broadcast refanout with a fixture-owned cursor.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn refanout_recovered_lifecycle_signed_broadcast(
+        &mut self,
+        runner: LifecycleRunnerRankSnapshot,
+    ) -> Result<
+        ProductionRecoveredLifecycleSignedBroadcastRefanoutV1,
+        ProductionRecoveredLifecycleSignedBroadcastRefanoutErrorV1,
+    > {
+        self.owner
+            .refanout_recovered_lifecycle_signed_broadcast(&self.services, runner)
+    }
     /// Reserve, claim, and queue the recovered Apply at the live Completion cursor.
     #[cfg(not(test))]
     pub(in crate::sumeragi) fn dispatch_recovered_decision_apply(
@@ -325,7 +1366,6 @@ impl LaunchedProductionLifecycleV1 {
         self.owner
             .dispatch_recovered_decision_apply(&self.services, &self.executor, runner)
     }
-
     /// Drive and retry one exact missing-sidecar recovered Apply owner.
     ///
     /// The completion token no longer borrows the whole service owner: its
@@ -371,7 +1411,6 @@ impl LaunchedProductionLifecycleV1 {
             }
         }
     }
-
     /// Exercise recovered Apply dispatch with a fixture-owned runner observation.
     #[cfg(test)]
     pub(in crate::sumeragi) fn dispatch_recovered_decision_apply(
@@ -384,7 +1423,6 @@ impl LaunchedProductionLifecycleV1 {
         self.owner
             .dispatch_recovered_decision_apply(&self.services, &self.executor, runner)
     }
-
     /// Drain and durably terminalize one lifecycle-owned recovered Apply.
     ///
     /// Applied results are rejoined to the exact claimed carrier before the
@@ -399,23 +1437,37 @@ impl LaunchedProductionLifecycleV1 {
         ProductionRecoveredDecisionApplyCompletionV1,
         ProductionRecoveredDecisionApplyCompletionErrorV1,
     > {
-        let owner = &mut self.owner;
-        let executor = &mut self.executor;
-        let services = &mut self.services;
-        let drain = services
+        let drain = self
+            .services
             .drain_recovered_decision_apply_completion()
             .map_err(|_| ProductionRecoveredDecisionApplyCompletionErrorV1::Owner)?;
         let Some(completion) = drain.into_completion() else {
             return Ok(ProductionRecoveredDecisionApplyCompletionV1::None);
         };
+        self.settle_recovered_decision_apply_completion_owner(completion, lane_work)
+    }
 
+    /// Settle one already-classified recovered Apply completion.
+    ///
+    /// The unified Completion driver is the only production caller which can
+    /// supply this guarded token without probing the physical FIFO again.
+    fn settle_recovered_decision_apply_completion_owner(
+        &mut self,
+        completion: PreparedRecoveredDecisionApplyCompletionV1,
+        lane_work: &mut V2LaneWorkAdapter,
+    ) -> Result<
+        ProductionRecoveredDecisionApplyCompletionV1,
+        ProductionRecoveredDecisionApplyCompletionErrorV1,
+    > {
+        let owner = &mut self.owner;
+        let executor = &mut self.executor;
+        let services = &mut self.services;
         macro_rules! restart {
             ($failure:expr) => {{
                 owner.coordinator.fault = Some(super::CoordinatorFault::DurabilityFailure);
                 return Err($failure);
             }};
         }
-
         if let RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference } =
             completion.result()
         {
@@ -450,7 +1502,6 @@ impl LaunchedProductionLifecycleV1 {
         let RecoveredDecisionApplyWorkerResultV1::Applied(applied) = completion.result() else {
             unreachable!("recovered Apply result variants are exhausted above")
         };
-
         if owner.coordinator.fault.is_some() || owner.coordinator.ledger_store.is_none() {
             restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Owner);
         }
@@ -494,7 +1545,6 @@ impl LaunchedProductionLifecycleV1 {
                 restart!(ProductionRecoveredDecisionApplyCompletionErrorV1::Ledger);
             }
         }
-
         owner.coordinator = staged;
         let finality = adapter.commit_after_durable_settlement();
         let status = executor.commit_recovered_decision_apply_finality(finality);
@@ -507,7 +1557,6 @@ impl LaunchedProductionLifecycleV1 {
         Ok(ProductionRecoveredDecisionApplyCompletionV1::Applied)
     }
 }
-
 /// Fail-stop failure while consuming the recovered lifecycle owner into I/O.
 #[derive(Debug, Error)]
 #[must_use = "a failed consuming launch requires process restart"]
@@ -534,8 +1583,830 @@ pub(in crate::sumeragi) enum ProductionLifecycleLaunchErrorV1 {
     #[error("launched lifecycle stack lost exact process ownership")]
     OwnershipMismatch,
 }
+/// Fail-stop failure while crossing the one-shot live-height boundary.
+#[derive(Debug, Error)]
+#[must_use = "failed lifecycle activation requires process restart"]
+pub(in crate::sumeragi) enum ProductionLifecycleActivationErrorV1 {
+    /// The process-wide output barrier was already closed.
+    #[error("canonical consensus output is closed")]
+    OutputClosed,
+    /// Interrupted-tip recovery must use its dedicated no-clock live state.
+    #[error("pending Kura recovery cannot arm ordinary live lifecycle clocks")]
+    PendingKuraApply,
+    /// The interrupted-tip replay has not completed its exact local Apply.
+    #[error("pending Kura recovery is not ready for no-clock lifecycle activation")]
+    PendingKuraApplyNotReady,
+    /// A recovered Proposal Sign was not joined to runner-local proposal state.
+    #[error("recovered local Proposal ownership was not initialized before activation")]
+    LocalProposalReplayUninitialized,
+    /// The reducer could not reproject the prepared local-Proposal directive.
+    #[error("live lifecycle could not revalidate its prepared local Proposal: {0}")]
+    LocalProposalDirective(#[source] super::super::v2_effects::EffectExecutorError),
+    /// Prepared runner state no longer names this exact context and directive.
+    #[error("prepared runner local Proposal state does not match lifecycle activation")]
+    LocalProposalPreparationMismatch,
+    /// Pacemaker clocks could not be armed exactly once.
+    #[error("live lifecycle clocks could not be armed: {0}")]
+    RuntimeClock(#[source] super::super::v2_runtime::RuntimeClockError),
+    /// The armed reducer could not produce its exact activation status.
+    #[error("live lifecycle status could not be projected: {0}")]
+    Status(#[source] super::super::v2::AdapterError),
+    /// The launch lost its sole completion-observer permit or live worker.
+    #[error("live lifecycle completion observer could not activate: {0}")]
+    CompletionObserver(String),
+    /// The runner-owned ingress/status authority rejected the launched stack.
+    #[error("runner lifecycle activation failed: {0}")]
+    Runner(String),
+}
+
+/// Fail-stop failure while consuming a live or unpublished lifecycle height.
+#[derive(Debug, Error)]
+#[must_use = "failed lifecycle shutdown requires cold restart"]
+pub(in crate::sumeragi) enum ProductionLifecycleShutdownErrorV1 {
+    /// The process-wide output barrier was already closed.
+    #[error("canonical consensus output is closed during lifecycle shutdown")]
+    OutputClosed,
+    /// The runner readiness owner no longer names the launched ingress.
+    #[error("lifecycle shutdown runner retirement failed: {0}")]
+    Runner(String),
+    /// The jointly bound ingress gates could not retire as one height owner.
+    #[error("lifecycle shutdown ingress-gate retirement failed: {0}")]
+    Ingress(String),
+}
+
+fn lifecycle_activation_recovery_blocker(
+    pending_kura_replay: bool,
+    pending_kura_evidence: bool,
+    recovered_local_proposal: bool,
+) -> Option<ProductionLifecycleActivationErrorV1> {
+    if pending_kura_replay || pending_kura_evidence {
+        Some(ProductionLifecycleActivationErrorV1::PendingKuraApply)
+    } else if recovered_local_proposal {
+        Some(ProductionLifecycleActivationErrorV1::LocalProposalReplayUninitialized)
+    } else {
+        None
+    }
+}
+
+/// Fail-stop failure while consuming an activated height into final rollover.
+#[derive(Debug, Error)]
+#[must_use = "failed lifecycle finalization requires process restart"]
+pub(in crate::sumeragi) enum ProductionLifecycleFinalizationErrorV1 {
+    /// Executor, lifecycle owner, or dedicated completion ownership is not quiescent.
+    #[error("activated lifecycle height is not ready for final rollover")]
+    NotReady,
+    /// The runner readiness owner no longer names the launched ingress.
+    #[error("activated lifecycle runner retirement failed: {0}")]
+    Runner(String),
+    /// The jointly bound ingress gates could not retire as one height owner.
+    #[error("activated lifecycle ingress-gate retirement failed: {0}")]
+    Ingress(String),
+    /// The process-wide output barrier was already closed.
+    #[error("canonical consensus output is closed during lifecycle finalization")]
+    OutputClosed,
+    /// The drained executor could not yield its exact Kura finality authority.
+    #[error("effect executor finalization failed: {0}")]
+    Executor(#[source] super::super::v2_effects::EffectExecutorError),
+    /// The serialized reducer rejected the exact Kura receipt/artifact pair.
+    #[error("serialized adapter finalization failed: {0}")]
+    Adapter(#[source] super::super::v2::AdapterError),
+    /// Lane/output rollover did not reach its one-shot durable handoff.
+    #[error("finalized lifecycle output rollover failed: {0}")]
+    OutputRollover(String),
+    /// The post-handoff registry or Certified-Serve census changed.
+    #[error("finalized lifecycle retirement census failed: {0}")]
+    RetirementCensus(String),
+}
+
+/// Activated height after ingress retirement and reducer/WAL finalization.
+///
+/// Services and the complete lifecycle owner remain sealed here until the
+/// existing lane/output transaction mints its durable handoff. There is no
+/// service, receipt, artifact, or owner parts accessor.
+#[must_use = "finalized lifecycle output rollover must be consumed"]
+pub(in crate::sumeragi) struct FinalizedProductionLifecycleRolloverV1 {
+    owner: ProductionLifecycleOwnerV1,
+    services: ProductionV2Services,
+    receipt: KuraV2CommitReceipt,
+    artifact: wire::finality::V2FinalityArtifact,
+    wal_retirement_warning: Option<String>,
+    retired_ingress: ProductionLifecycleRetiredIngressPermitV1,
+}
+
+/// Height after the exact service/transport output handoff is sealed.
+///
+/// This intermediate state still owns the live lifecycle stores. Its next
+/// consuming transition fsyncs all-row retirement before clean worker teardown
+/// becomes available.
+#[must_use = "post-handoff lifecycle stores must be retired"]
+pub(in crate::sumeragi) struct ProductionLifecyclePostOutputHandoffV1 {
+    owner: ProductionLifecycleOwnerV1,
+    services: ProductionV2Services,
+    receipt: KuraV2CommitReceipt,
+    wal_retirement_warning: Option<String>,
+    retired_ingress: ProductionLifecycleRetiredIngressPermitV1,
+    retained_serve_payloads:
+        BTreeSet<crate::sumeragi::v2_certified_serve_payload_store::CertifiedServePayloadId>,
+}
+
+/// Services whose output and lifecycle durability owners are fully retired.
+#[must_use = "cleanup-ready lifecycle services must be explicitly finished"]
+pub(in crate::sumeragi) struct ProductionLifecycleCleanupReadyV1 {
+    services: ProductionV2Services,
+    receipt: KuraV2CommitReceipt,
+    wal_retirement_warning: Option<String>,
+}
+
+/// Final local-cleanup diagnostics after every consensus owner was retired.
+#[derive(Clone, Debug)]
+#[must_use = "post-finality cleanup diagnostics must be observed"]
+pub(in crate::sumeragi) struct ProductionLifecycleFinalizationOutcomeV1 {
+    cleanup: PostFinalityCleanupOutcome,
+    wal_retirement_warning: Option<String>,
+}
+
+impl ProductionLifecycleFinalizationOutcomeV1 {
+    /// Borrow the adapter WAL/serviced-candidate cleanup warning, if retained.
+    pub(in crate::sumeragi) fn wal_retirement_warning(&self) -> Option<&str> {
+        self.wal_retirement_warning.as_deref()
+    }
+
+    /// Borrow the ordered service/body/chunk cleanup diagnostics.
+    pub(in crate::sumeragi) const fn cleanup(&self) -> &PostFinalityCleanupOutcome {
+        &self.cleanup
+    }
+}
+
+/// Move-only runner state joined to one exact launched reducer directive.
+///
+/// Only [`LaunchedProductionLifecycleV1::initialize_recovered_local_proposal`]
+/// can construct this value. Ordinary and CompleteTip activation consume it,
+/// revalidate the exact context/directive under fail-stop, and retain the real
+/// runner scheduler state until readiness and ingress retire.
+#[must_use = "prepared local-Proposal state must enter lifecycle activation"]
+pub(in crate::sumeragi) struct ProductionLifecyclePreparedLocalProposalStateV1 {
+    runner: super::super::v2_runner::ProductionLifecyclePreActivationRunnerBorrowV1,
+    context_id: wire::HeightContextId,
+    directive: super::super::v2::LocalProposalDirective,
+}
+
+impl ProductionLifecyclePreparedLocalProposalStateV1 {
+    fn exactly_matches(
+        &self,
+        context_id: wire::HeightContextId,
+        directive: super::super::v2::LocalProposalDirective,
+    ) -> bool {
+        self.context_id == context_id
+            && self.directive == directive
+            && self
+                .runner
+                .prepared_local_proposal_exactly_matches(directive)
+    }
+
+    /// Check whether the prepared state owns the exact recovered attempt.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn already_attempted(
+        &self,
+        directive: super::super::v2::LocalProposalDirective,
+    ) -> bool {
+        self.runner.already_attempted(directive)
+    }
+}
+
+/// Opaque lifecycle stack after clocks, diagnostics, status, and ingress activate.
+#[must_use = "the activated lifecycle stack owns the live height"]
+pub(in crate::sumeragi) struct ActivatedProductionLifecycleV1 {
+    // Drop readiness/ingress ownership before the launched stack unbinds its
+    // durable gates. Finalization consumes the same authority explicitly.
+    runner_activation: super::super::v2_runner::ProductionLifecycleActivatedRunnerAuthorityV1,
+    // The exact runner-local Proposal state remains live until readiness and
+    // ingress retire. Dropping the prepared owner before this boundary would
+    // have made activation impossible.
+    local_proposal: ProductionLifecyclePreparedLocalProposalStateV1,
+    launched: LaunchedProductionLifecycleV1,
+}
+
+#[allow(variant_size_differences, clippy::large_enum_variant)]
+enum ProductionLifecycleActivationPublicationV1 {
+    Runner(super::super::v2_runner::ProductionLifecycleRunnerActivationV1),
+    RecoveredCompleteTip {
+        runner: super::super::v2_runner::ProductionLifecycleCompleteTipRunnerActivationV1,
+        retirement: super::ledger::RetiredRecoveredCompleteTipActivationAuthorityV1,
+    },
+}
+
+impl ProductionLifecycleActivationPublicationV1 {
+    fn open_and_publish(
+        self,
+        ingress: &Arc<FairV2Ingress>,
+        status: wire::SumeragiV2Status,
+    ) -> Result<
+        super::super::v2_runner::ProductionLifecycleActivatedRunnerAuthorityV1,
+        ProductionLifecycleActivationErrorV1,
+    > {
+        let result = match self {
+            Self::Runner(runner) => runner.open_and_publish(ingress, status),
+            Self::RecoveredCompleteTip { runner, retirement } => {
+                runner.open_and_publish(ingress, retirement, status)
+            }
+        };
+        result.map_err(|error| ProductionLifecycleActivationErrorV1::Runner(error.to_string()))
+    }
+}
 
 impl ProductionLifecycleOwnerV1 {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn refresh_live_serve_retirement_cut(
+        &mut self,
+        services: &ProductionV2Services,
+        _retired_ingress: &ProductionLifecycleRetiredIngressPermitV1,
+    ) -> Result<
+        BTreeSet<crate::sumeragi::v2_certified_serve_payload_store::CertifiedServePayloadId>,
+        crate::sumeragi::v2_certified_serve_payload_store::CertifiedServeRetirementAuthenticationErrorV1,
+    >
+    {
+        let body_store_identity = self.body_store_identity.as_ref().ok_or(
+            crate::sumeragi::v2_certified_serve_payload_store::CertifiedServeRetirementAuthenticationErrorV1::ForeignServiceOwner,
+        )?;
+        if !self
+            .registry
+            .registry_mut()
+            .exactly_covers_finalization_work(&self.coordinator)
+        {
+            return Err(
+                crate::sumeragi::v2_certified_serve_payload_store::CertifiedServeRetirementAuthenticationErrorV1::InvalidLifecycleCensus,
+            );
+        }
+        let refreshed = services.authenticate_current_lifecycle_serve_retirement(
+            ProductionLifecycleServeRetirementAuthenticationPermitV1 {
+                _seal: ProductionLifecycleServeRetirementAuthenticationPermitSealV1,
+            },
+            &self.verified,
+            &self.payload_store,
+            body_store_identity,
+        )?;
+        let ledger = super::ledger::LifecycleLedgerV1::from_coordinator(&self.coordinator)
+            .map_err(|_| {
+                crate::sumeragi::v2_certified_serve_payload_store::CertifiedServeRetirementAuthenticationErrorV1::InvalidLifecycleCensus
+            })?;
+        let retained = super::open::authenticate_live_finalization_serve_census(
+            &self.verified,
+            &ledger,
+            &self.coordinator,
+            &refreshed,
+        )
+        .map_err(|_| {
+            crate::sumeragi::v2_certified_serve_payload_store::CertifiedServeRetirementAuthenticationErrorV1::InvalidLifecycleCensus
+        })?;
+        self.serve_payloads = refreshed;
+        Ok(retained)
+    }
+}
+
+impl LaunchedProductionLifecycleV1 {
+    fn finish_clean_shutdown(
+        mut self,
+        operation: Option<crate::sumeragi::output_guard::ConsensusFailStopOperation<'_>>,
+        runner_retirement: Result<(), super::super::v2_runner::V2RunnerError>,
+    ) -> Result<(), ProductionLifecycleShutdownErrorV1> {
+        let ingress_retirement = self.leader_wire_ingress_binding.retire();
+        if let Err(error) = runner_retirement {
+            return Err(ProductionLifecycleShutdownErrorV1::Runner(
+                error.to_string(),
+            ));
+        }
+        if let Err(error) = ingress_retirement {
+            return Err(ProductionLifecycleShutdownErrorV1::Ingress(error));
+        }
+        let Some(operation) = operation else {
+            return Err(ProductionLifecycleShutdownErrorV1::OutputClosed);
+        };
+        self.services.allow_clean_shutdown();
+        operation.complete();
+        Ok(())
+    }
+
+    /// Consume an unpublished height during an orderly operator shutdown.
+    ///
+    /// This does not claim finality or retire durable lifecycle rows. It closes
+    /// runner admission, jointly detaches both ingress gates, and permits the
+    /// worker to stop normally; any parked affine recovery owner may still
+    /// require cold replay when this stack subsequently drops.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub(in crate::sumeragi) fn into_clean_shutdown(
+        self,
+        runner: super::super::v2_runner::ProductionLifecycleRunnerActivationV1,
+    ) -> Result<(), ProductionLifecycleShutdownErrorV1> {
+        let output_guard = self.services.lifecycle_output_guard();
+        let operation = output_guard.begin_fail_stop_operation();
+        let runner_retirement =
+            runner.retire_unpublished(&self.leader_wire_ingress_binding.ingress);
+        self.finish_clean_shutdown(operation, runner_retirement)
+    }
+
+    /// Consume a sealed CompleteTip successor without publishing H+1 status.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub(super) fn into_complete_tip_clean_shutdown(
+        self,
+        runner: super::super::v2_runner::ProductionLifecycleCompleteTipRunnerActivationV1,
+        retirement: super::ledger::RetiredRecoveredCompleteTipActivationAuthorityV1,
+    ) -> Result<(), ProductionLifecycleShutdownErrorV1> {
+        let output_guard = self.services.lifecycle_output_guard();
+        let operation = output_guard.begin_fail_stop_operation();
+        let runner_retirement =
+            runner.retire_unpublished(&self.leader_wire_ingress_binding.ingress);
+        drop(retirement);
+        self.finish_clean_shutdown(operation, runner_retirement)
+    }
+
+    /// Cross the ordinary/current/snapshot live-height boundary exactly once.
+    #[allow(dead_code)]
+    pub(in crate::sumeragi) fn activate(
+        self,
+        now: Instant,
+        runner: super::super::v2_runner::ProductionLifecycleRunnerActivationV1,
+        local_proposal: ProductionLifecyclePreparedLocalProposalStateV1,
+    ) -> Result<ActivatedProductionLifecycleV1, ProductionLifecycleActivationErrorV1> {
+        self.activate_with(
+            now,
+            ProductionLifecycleActivationPublicationV1::Runner(runner),
+            local_proposal,
+        )
+    }
+
+    /// Cross the CompleteTip boundary without separating retired H from H+1.
+    #[allow(dead_code)]
+    pub(super) fn activate_recovered_complete_tip(
+        self,
+        now: Instant,
+        runner: super::super::v2_runner::ProductionLifecycleCompleteTipRunnerActivationV1,
+        retirement: super::ledger::RetiredRecoveredCompleteTipActivationAuthorityV1,
+        local_proposal: ProductionLifecyclePreparedLocalProposalStateV1,
+    ) -> Result<ActivatedProductionLifecycleV1, ProductionLifecycleActivationErrorV1> {
+        self.activate_with(
+            now,
+            ProductionLifecycleActivationPublicationV1::RecoveredCompleteTip { runner, retirement },
+            local_proposal,
+        )
+    }
+
+    fn activate_with(
+        mut self,
+        now: Instant,
+        publication: ProductionLifecycleActivationPublicationV1,
+        local_proposal: ProductionLifecyclePreparedLocalProposalStateV1,
+    ) -> Result<ActivatedProductionLifecycleV1, ProductionLifecycleActivationErrorV1> {
+        if let Some(error) = lifecycle_activation_recovery_blocker(
+            self.pending_kura_apply_replay.is_some(),
+            self.executor
+                .pending_kura_apply_recovery_evidence()
+                .is_some(),
+            self.recovered_local_proposal_attempt.is_some(),
+        ) {
+            self.services
+                .lifecycle_output_guard()
+                .close_admission_for_restart();
+            return Err(error);
+        }
+        let output_guard = self.services.lifecycle_output_guard();
+        let activation = output_guard
+            .begin_fail_stop_operation()
+            .ok_or(ProductionLifecycleActivationErrorV1::OutputClosed)?;
+        let current_directive = self
+            .executor
+            .local_proposal_directive()
+            .map_err(ProductionLifecycleActivationErrorV1::LocalProposalDirective)?;
+        if !local_proposal.exactly_matches(self.executor.context().id(), current_directive) {
+            return Err(ProductionLifecycleActivationErrorV1::LocalProposalPreparationMismatch);
+        }
+        let clock_activation = ProductionLifecycleLiveClockActivationPermitV1 {
+            _seal: ProductionLifecycleLiveClockActivationPermitSealV1,
+        };
+        self.executor
+            .arm_live_clocks(clock_activation, now)
+            .map_err(ProductionLifecycleActivationErrorV1::RuntimeClock)?;
+        let status = self
+            .executor
+            .successor_activation_status_snapshot()
+            .map_err(ProductionLifecycleActivationErrorV1::Status)?;
+        let observer = self.completion_observer_activation.take().ok_or_else(|| {
+            ProductionLifecycleActivationErrorV1::CompletionObserver(
+                "launched lifecycle lost its one-shot observer permit".to_owned(),
+            )
+        })?;
+        self.services
+            .activate_effect_completion_observer(observer)
+            .map_err(ProductionLifecycleActivationErrorV1::CompletionObserver)?;
+        let runner_activation =
+            publication.open_and_publish(&self.leader_wire_ingress_binding.ingress, status)?;
+        activation.complete();
+        Ok(ActivatedProductionLifecycleV1 {
+            runner_activation,
+            local_proposal,
+            launched: self,
+        })
+    }
+}
+
+impl ActivatedProductionLifecycleV1 {
+    /// Consume an active, possibly non-final height for orderly operator exit.
+    ///
+    /// Durable WAL, body, and lifecycle rows remain untouched for cold replay.
+    /// Runner readiness closes first, followed by the retained local Proposal
+    /// state and both durable ingress gates. This path never mints finality or
+    /// finalized-output rollover authority.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub(in crate::sumeragi) fn into_clean_shutdown(
+        self,
+        _runner: &mut super::super::v2_runner::ProductionLifecycleActiveRunnerBorrowV1,
+    ) -> Result<(), ProductionLifecycleShutdownErrorV1> {
+        let Self {
+            launched,
+            local_proposal,
+            runner_activation,
+        } = self;
+        let output_guard = launched.services.lifecycle_output_guard();
+        let operation = output_guard.begin_fail_stop_operation();
+        let runner_retirement =
+            runner_activation.retire(&launched.leader_wire_ingress_binding.ingress);
+        drop(local_proposal);
+        launched.finish_clean_shutdown(operation, runner_retirement)
+    }
+
+    /// Consume the activated height after executor and lifecycle work quiesce.
+    ///
+    /// Readiness closes before both ingress gates retire jointly. Only then is
+    /// the executor consumed and the adapter's exact WAL retired under one
+    /// fail-stop output operation. Every error consumes the height and leaves
+    /// service teardown armed for restart.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub(in crate::sumeragi) fn into_finalized_rollover(
+        mut self,
+        _runner: &mut super::super::v2_runner::ProductionLifecycleActiveRunnerBorrowV1,
+    ) -> Result<FinalizedProductionLifecycleRolloverV1, ProductionLifecycleFinalizationErrorV1>
+    {
+        if !self.launched.executor.ready_to_finish()
+            || self.launched.pending_kura_apply_replay.is_some()
+            || self.launched.recovered_local_proposal_attempt.is_some()
+            || self
+                .launched
+                .recovered_decision_fetch_body_completion
+                .is_some()
+            || self.launched.recovered_decision_apply_deferred.is_some()
+            || self.launched.recovered_lifecycle_sign_completion.is_some()
+            || self.launched.recovered_ingress_capacity_wait.is_some()
+            || self.launched.completion_observer_activation.is_some()
+            || !self
+                .launched
+                .owner
+                .registry
+                .registry_mut()
+                .exactly_covers_finalization_work(&self.launched.owner.coordinator)
+        {
+            return Err(ProductionLifecycleFinalizationErrorV1::NotReady);
+        }
+
+        let Self {
+            mut launched,
+            local_proposal,
+            runner_activation,
+        } = self;
+        runner_activation
+            .retire(&launched.leader_wire_ingress_binding.ingress)
+            .map_err(|error| ProductionLifecycleFinalizationErrorV1::Runner(error.to_string()))?;
+        drop(local_proposal);
+        launched
+            .leader_wire_ingress_binding
+            .retire()
+            .map_err(ProductionLifecycleFinalizationErrorV1::Ingress)?;
+        let retired_ingress = ProductionLifecycleRetiredIngressPermitV1 {
+            _seal: ProductionLifecycleRetiredIngressPermitSealV1,
+        };
+
+        let LaunchedProductionLifecycleV1 {
+            owner,
+            executor,
+            services,
+            pending_kura_apply_replay,
+            recovered_local_proposal_attempt,
+            recovered_decision_apply_deferred,
+            recovered_decision_fetch_body_completion,
+            recovered_lifecycle_sign_completion,
+            recovered_ingress_capacity_wait,
+            completion_observer_activation,
+            leader_wire_ingress_binding,
+        } = launched;
+        debug_assert!(pending_kura_apply_replay.is_none());
+        debug_assert!(recovered_local_proposal_attempt.is_none());
+        debug_assert!(recovered_decision_apply_deferred.is_none());
+        debug_assert!(recovered_decision_fetch_body_completion.is_none());
+        debug_assert!(recovered_lifecycle_sign_completion.is_none());
+        debug_assert!(recovered_ingress_capacity_wait.is_none());
+        debug_assert!(completion_observer_activation.is_none());
+        drop(recovered_decision_apply_deferred);
+        drop(pending_kura_apply_replay);
+        drop(recovered_local_proposal_attempt);
+        drop(recovered_decision_fetch_body_completion);
+        drop(recovered_lifecycle_sign_completion);
+        drop(recovered_ingress_capacity_wait);
+        drop(completion_observer_activation);
+        drop(leader_wire_ingress_binding);
+
+        let (runtime, receipt, artifact) = executor
+            .into_finalized_parts()
+            .map_err(ProductionLifecycleFinalizationErrorV1::Executor)?;
+        let output_guard = services.lifecycle_output_guard();
+        let operation = output_guard
+            .begin_fail_stop_operation()
+            .ok_or(ProductionLifecycleFinalizationErrorV1::OutputClosed)?;
+        let finalized = runtime
+            .into_driver()
+            .finish_height(&receipt, &artifact)
+            .map_err(ProductionLifecycleFinalizationErrorV1::Adapter)?;
+        operation.complete();
+
+        Ok(FinalizedProductionLifecycleRolloverV1 {
+            owner,
+            services,
+            receipt,
+            artifact,
+            wal_retirement_warning: finalized.into_wal_retirement_warning(),
+            retired_ingress,
+        })
+    }
+
+    /// Exercise the exact empty-output post-handoff retirement transaction.
+    #[cfg(test)]
+    pub(in crate::sumeragi) fn retire_lifecycle_stores_for_test(
+        self,
+        receipt: KuraV2CommitReceipt,
+    ) -> Result<ProductionLifecycleCleanupReadyV1, String> {
+        let Self {
+            mut launched,
+            local_proposal,
+            runner_activation,
+        } = self;
+        runner_activation
+            .retire(&launched.leader_wire_ingress_binding.ingress)
+            .map_err(|error| error.to_string())?;
+        drop(local_proposal);
+        launched
+            .leader_wire_ingress_binding
+            .retire()
+            .map_err(|error| error.to_string())?;
+        let retired_ingress = ProductionLifecycleRetiredIngressPermitV1 {
+            _seal: ProductionLifecycleRetiredIngressPermitSealV1,
+        };
+        launched
+            .services
+            .seal_empty_exact_output_for_lifecycle_retirement_test()?;
+        let retained_serve_payloads = launched
+            .owner
+            .refresh_live_serve_retirement_cut(&launched.services, &retired_ingress)
+            .map_err(|error| error.to_string())?;
+        let LaunchedProductionLifecycleV1 {
+            owner,
+            executor,
+            services,
+            pending_kura_apply_replay,
+            recovered_local_proposal_attempt,
+            recovered_decision_apply_deferred,
+            recovered_decision_fetch_body_completion,
+            recovered_lifecycle_sign_completion,
+            recovered_ingress_capacity_wait,
+            completion_observer_activation,
+            leader_wire_ingress_binding,
+        } = launched;
+        assert!(pending_kura_apply_replay.is_none());
+        assert!(recovered_local_proposal_attempt.is_none());
+        assert!(recovered_decision_apply_deferred.is_none());
+        assert!(recovered_decision_fetch_body_completion.is_none());
+        assert!(recovered_lifecycle_sign_completion.is_none());
+        assert!(recovered_ingress_capacity_wait.is_none());
+        assert!(completion_observer_activation.is_none());
+        drop(executor);
+        drop(pending_kura_apply_replay);
+        drop(recovered_local_proposal_attempt);
+        drop(recovered_decision_apply_deferred);
+        drop(recovered_decision_fetch_body_completion);
+        drop(recovered_lifecycle_sign_completion);
+        drop(recovered_ingress_capacity_wait);
+        drop(completion_observer_activation);
+        drop(leader_wire_ingress_binding);
+        ProductionLifecyclePostOutputHandoffV1 {
+            owner,
+            services,
+            receipt,
+            wal_retirement_warning: None,
+            retired_ingress,
+            retained_serve_payloads,
+        }
+        .retire_lifecycle_stores()
+        .map_err(|error| error.to_string())
+    }
+
+    /// Borrow the live owner/runtime/service/local-Proposal owners only from the runner.
+    ///
+    /// The callback cannot outlive this borrow or move fields out of the opaque
+    /// activated stack. This is the sole bridge intended for the ordinary live
+    /// loop while its fixed operations are migrated behind lifecycle methods.
+    #[allow(dead_code, clippy::type_complexity)]
+    pub(in crate::sumeragi) fn with_runner_runtime<R>(
+        &mut self,
+        _runner: &mut super::super::v2_runner::ProductionLifecycleActiveRunnerBorrowV1,
+        operation: impl FnOnce(
+            &mut ProductionLifecycleOwnerV1,
+            &mut V2EffectExecutor<SerializedV2Runtime>,
+            &mut ProductionV2Services,
+            &mut super::super::v2_runner::ProductionLifecycleLocalProposalStateV1,
+        ) -> R,
+    ) -> R {
+        let local_proposal = self
+            .local_proposal
+            .runner
+            .prepared_local_proposal_mut()
+            .expect("activated lifecycle retains its prepared local-Proposal owner");
+        operation(
+            &mut self.launched.owner,
+            &mut self.launched.executor,
+            &mut self.launched.services,
+            local_proposal,
+        )
+    }
+}
+
+impl FinalizedProductionLifecycleRolloverV1 {
+    /// Borrow the exact Kura/finality pair while constructing its successor.
+    pub(in crate::sumeragi) const fn finality(
+        &self,
+    ) -> (&KuraV2CommitReceipt, &wire::finality::V2FinalityArtifact) {
+        (&self.receipt, &self.artifact)
+    }
+
+    /// Seal every finalized output owner before touching lifecycle stores.
+    #[allow(dead_code, clippy::too_many_arguments, clippy::result_large_err)]
+    pub(in crate::sumeragi) fn rollover_outputs(
+        self,
+        _runner: &mut super::super::v2_runner::ProductionLifecycleActiveRunnerBorrowV1,
+        lane_work: V2LaneWorkAdapter,
+        successor: &wire::HeightContext,
+        control_queue_capacity: usize,
+    ) -> Result<
+        (
+            ProductionLifecyclePostOutputHandoffV1,
+            RetainedMergeSidecars,
+        ),
+        ProductionLifecycleFinalizationErrorV1,
+    > {
+        let Self {
+            mut owner,
+            services,
+            receipt,
+            artifact,
+            wal_retirement_warning,
+            retired_ingress,
+        } = self;
+        let retained = super::super::v2_runner::rollover_finalized_height_outputs_for_lifecycle(
+            ProductionLifecycleOutputRolloverPermitV1 {
+                _seal: ProductionLifecycleOutputRolloverPermitSealV1,
+            },
+            lane_work,
+            &services,
+            &receipt,
+            &artifact,
+            successor,
+            control_queue_capacity,
+        )
+        .map_err(ProductionLifecycleFinalizationErrorV1::OutputRollover)?;
+        let retained_serve_payloads = owner
+            .refresh_live_serve_retirement_cut(&services, &retired_ingress)
+            .map_err(|error| {
+                ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string())
+            })?;
+        Ok((
+            ProductionLifecyclePostOutputHandoffV1 {
+                owner,
+                services,
+                receipt,
+                wal_retirement_warning,
+                retired_ingress,
+                retained_serve_payloads,
+            },
+            retained,
+        ))
+    }
+}
+
+impl ProductionLifecyclePostOutputHandoffV1 {
+    /// Retire every payload, ledger row, logical owner, and concrete carrier.
+    ///
+    /// Payload tombstones publish first. The exact all-row LedgerV1 successor
+    /// then fsyncs before the assertion-only registry/coordinator consumption. An
+    /// armed output operation spans the complete cut, so an ambiguous payload
+    /// or ledger publication cannot return a retryable live owner.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub(in crate::sumeragi) fn retire_lifecycle_stores(
+        self,
+    ) -> Result<ProductionLifecycleCleanupReadyV1, ProductionLifecycleFinalizationErrorV1> {
+        let Self {
+            owner,
+            services,
+            receipt,
+            wal_retirement_warning,
+            retired_ingress,
+            retained_serve_payloads,
+        } = self;
+        let output_guard = services.lifecycle_output_guard();
+        let operation = output_guard
+            .begin_fail_stop_operation()
+            .ok_or(ProductionLifecycleFinalizationErrorV1::OutputClosed)?;
+        let ProductionLifecycleOwnerV1 {
+            verified,
+            coordinator,
+            registry,
+            mut payload_store,
+            serve_payloads,
+            body_store,
+            body_store_identity,
+            kura_binding,
+            apply_service,
+            adapter_startup,
+        } = owner;
+        let current =
+            super::ledger::LifecycleLedgerV1::from_coordinator(&coordinator).map_err(|error| {
+                ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string())
+            })?;
+        let refreshed = payload_store
+            .retire_authenticated_cut(serve_payloads, &retained_serve_payloads)
+            .map_err(|error| {
+                ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string())
+            })?;
+        let reconciliation =
+            super::open::reconcile_complete_tip_serve_retirement(&current, refreshed).map_err(
+                |error| ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string()),
+            )?;
+        let staged = current
+            .stage_finalized_height_all_row_retirement(reconciliation)
+            .map_err(|error| {
+                ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string())
+            })?;
+        let publication = coordinator
+            .persist_exact_finalization_successor(staged)
+            .map_err(|error| {
+                ProductionLifecycleFinalizationErrorV1::RetirementCensus(error.to_string())
+            })?;
+
+        publication.consume_owners(registry);
+        drop(retired_ingress);
+        drop(verified);
+        drop(payload_store);
+        drop(body_store);
+        drop(body_store_identity);
+        drop(kura_binding);
+        drop(apply_service);
+        drop(adapter_startup);
+        operation.complete();
+        Ok(ProductionLifecycleCleanupReadyV1 {
+            services,
+            receipt,
+            wal_retirement_warning,
+        })
+    }
+}
+
+impl ProductionLifecycleCleanupReadyV1 {
+    /// Permit normal worker cleanup only after every durable handoff completed.
+    pub(in crate::sumeragi) fn finish_cleanup(
+        mut self,
+        cleanup_timeout: Duration,
+        supervisor: &mut V2CleanupSupervisor,
+    ) -> ProductionLifecycleFinalizationOutcomeV1 {
+        self.services.allow_clean_shutdown();
+        let cleanup = self
+            .services
+            .finish_height(self.receipt, cleanup_timeout, supervisor);
+        ProductionLifecycleFinalizationOutcomeV1 {
+            cleanup,
+            wal_retirement_warning: self.wal_retirement_warning,
+        }
+    }
+}
+impl ProductionLifecycleOwnerV1 {
+    fn launch_local_identity_matches(
+        roster: &[wire::ValidatorPower],
+        local_peer: &PeerId,
+        local_validator: Option<wire::ValidatorIndex>,
+        key_pair: &KeyPair,
+    ) -> bool {
+        if local_peer.public_key() != key_pair.public_key() {
+            return false;
+        }
+        let roster_position = roster
+            .iter()
+            .position(|entry| &entry.validator == local_peer)
+            .and_then(|position| u32::try_from(position).ok());
+        local_validator.is_none_or(|observed| roster_position == Some(observed))
+    }
     /// Consume the sealed adapter and exact body store into one running stack.
     ///
     /// One armed fail-stop operation spans runtime, executor, and worker
@@ -554,10 +2425,15 @@ impl ProductionLifecycleOwnerV1 {
         let validator_set_pops = self.verified.proofs_of_possession().to_vec();
         if self.body_store.is_none()
             || self.body_store_identity.is_some()
-            || !self
-                .kura_binding
-                .as_ref()
-                .is_some_and(|binding| binding.matches_kura(inputs.kura.as_ref()))
+            || !Self::launch_local_identity_matches(
+                &context.roster,
+                &inputs.local_peer,
+                inputs.local_validator,
+                &inputs.key_pair,
+            )
+            || !self.kura_binding.as_ref().is_some_and(|binding| {
+                binding.matches_launch_identity(inputs.kura.as_ref(), &inputs.key_pair)
+            })
             || !self.apply_service.as_ref().is_some_and(|service| {
                 service.matches_lifecycle_launch(
                     &inputs.state,
@@ -625,7 +2501,6 @@ impl ProductionLifecycleOwnerV1 {
             context.height,
         )
         .map_err(ProductionLifecycleLaunchErrorV1::LeaderWire)?;
-
         let adapter_startup = self
             .adapter_startup
             .take()
@@ -634,19 +2509,21 @@ impl ProductionLifecycleOwnerV1 {
             .body_store
             .take()
             .ok_or(ProductionLifecycleLaunchErrorV1::InvalidOwner)?;
+        let payload_store_identity = self.payload_store.instance_identity();
         let apply_service = self
             .apply_service
             .take()
             .ok_or(ProductionLifecycleLaunchErrorV1::InvalidOwner)?;
         let body_store_identity = body_store.instance_identity();
-        let runtime = adapter_startup
-            .into_serialized_runtime(
-                inputs.runtime_started_at,
-                inputs.round_timeout,
-                inputs.runtime_queue,
-                lifecycle_ordinals.clone(),
-            )
-            .map_err(ProductionLifecycleLaunchErrorV1::Runtime)?;
+        let (runtime, pending_kura_apply_replay, recovered_local_proposal_attempt) =
+            adapter_startup
+                .into_serialized_runtime(
+                    inputs.runtime_started_at,
+                    inputs.round_timeout,
+                    inputs.runtime_queue,
+                    lifecycle_ordinals.clone(),
+                )
+                .map_err(ProductionLifecycleLaunchErrorV1::Runtime)?;
         let (mut executor, body_store) = V2EffectExecutor::open_with_body_store(
             runtime,
             body_store,
@@ -691,6 +2568,7 @@ impl ProductionLifecycleOwnerV1 {
             inputs.network,
             launch_storage.into_chunk_root(),
             body_store,
+            payload_store_identity.clone(),
             inputs.state,
             inputs.kura,
             apply_service,
@@ -707,15 +2585,28 @@ impl ProductionLifecycleOwnerV1 {
         .map_err(ProductionLifecycleLaunchErrorV1::Services)?;
         if !services.matches_lifecycle_executor_output_guard(&executor)
             || !services.matches_lifecycle_body_store(&body_store_identity)
+            || !services.matches_lifecycle_payload_store(&payload_store_identity)
         {
             return Err(ProductionLifecycleLaunchErrorV1::OwnershipMismatch);
         }
+        let certified_serve_gate = services
+            .certified_serve_ingress_gate()
+            .map_err(ProductionLifecycleLaunchErrorV1::Services)?;
+        let leader_wire_ingress_binding = leader_wire_ingress_binding
+            .bind_certified_serve(certified_serve_gate)
+            .map_err(ProductionLifecycleLaunchErrorV1::Services)?;
         self.body_store_identity = Some(body_store_identity);
         construction.complete();
         Ok(LaunchedProductionLifecycleV1 {
             owner: self,
             executor,
             services,
+            pending_kura_apply_replay,
+            recovered_local_proposal_attempt,
+            recovered_decision_apply_deferred: None,
+            recovered_decision_fetch_body_completion: None,
+            recovered_lifecycle_sign_completion: None,
+            recovered_ingress_capacity_wait: None,
             completion_observer_activation: Some(
                 ProductionV2CompletionObserverActivationPermitV1 {
                     _seal: ProductionV2CompletionObserverActivationPermitSealV1,
@@ -725,585 +2616,7 @@ impl ProductionLifecycleOwnerV1 {
         })
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use iroha_crypto::{Hash, HashOf};
-    use tempfile::TempDir;
-
-    use super::*;
-
-    fn empty_leader_wire_gate_for_binding_test(
-        directory: &TempDir,
-        filename: &str,
-        context_id: wire::HeightContextId,
-        height: wire::Height,
-        validator: &PeerId,
-    ) -> (
-        Arc<LeaderWireLifecycleStoreGate>,
-        LeaderWireLifecycleRestore,
-    ) {
-        let owner = [0xA7; 32];
-        let max_chunk_count = 2;
-        let capacity = LeaderWireLifecycleStoreGate::derived_capacity(1, max_chunk_count)
-            .expect("finite leader-wire binding fixture capacity");
-        let recovery_authority =
-            crate::sumeragi::serviced_candidate_store::LeaderWireRecoveryAuthority::from_replayed_adapter(
-                context_id,
-                height,
-                owner,
-                0,
-                false,
-            );
-        LeaderWireLifecycleStoreGate::open(
-            &directory.path().join(filename),
-            context_id,
-            height,
-            owner,
-            [validator.clone()].into_iter().collect(),
-            capacity,
-            max_chunk_count,
-            recovery_authority,
-            &[],
-            &[],
-        )
-        .expect("open empty leader-wire binding fixture")
-    }
-
-    #[test]
-    fn production_leader_wire_binding_retires_explicitly_on_drop_and_closes_on_failure() {
-        const HEIGHT: wire::Height = 7;
-        let context_id = wire::HeightContextId(HashOf::from_untyped_unchecked(Hash::new(
-            b"production-leader-wire-launch-binding",
-        )));
-        let validator = PeerId::new(KeyPair::random().public_key().clone());
-        let directory = TempDir::new().expect("temporary launch binding directory");
-        let ingress = Arc::new(FairV2Ingress::new(16, 1 << 20, 1 << 18, 0, 0));
-        ingress
-            .configure_roster([validator.clone()])
-            .expect("one-validator launch binding geometry");
-        ingress.require_leader_wire_lifecycle_gate();
-        ingress.state.lock().leader_wire_max_chunk_count = 2;
-
-        let (first_gate, first_restore) = empty_leader_wire_gate_for_binding_test(
-            &directory,
-            "explicit.wal",
-            context_id,
-            HEIGHT,
-            &validator,
-        );
-        let mut binding = ProductionLeaderWireIngressBindingV1::bind(
-            Arc::clone(&ingress),
-            Arc::clone(&first_gate),
-            first_restore,
-            RuntimeLifecycleOrdinalSource::after_high_watermark(0),
-            context_id,
-            HEIGHT,
-        )
-        .expect("bind the exact launch gate");
-        assert!(
-            ingress
-                .state
-                .lock()
-                .leader_wire_lifecycle_gate
-                .as_ref()
-                .is_some_and(|bound| LeaderWireLifecycleStoreGate::ptr_eq(bound, &first_gate))
-        );
-        binding
-            .retire()
-            .expect("explicit retirement detaches the exact launch gate");
-        binding
-            .retire()
-            .expect("explicit retirement remains idempotent");
-        assert!(ingress.state.lock().leader_wire_lifecycle_gate.is_none());
-
-        let (drop_gate, drop_restore) = empty_leader_wire_gate_for_binding_test(
-            &directory, "drop.wal", context_id, HEIGHT, &validator,
-        );
-        let binding = ProductionLeaderWireIngressBindingV1::bind(
-            Arc::clone(&ingress),
-            Arc::clone(&drop_gate),
-            drop_restore,
-            RuntimeLifecycleOrdinalSource::after_high_watermark(0),
-            context_id,
-            HEIGHT,
-        )
-        .expect("rebind the exact launch gate");
-        drop(binding);
-        assert!(
-            ingress.state.lock().leader_wire_lifecycle_gate.is_none(),
-            "Drop must detach the exact launch gate"
-        );
-
-        let (incumbent_gate, incumbent_restore) = empty_leader_wire_gate_for_binding_test(
-            &directory,
-            "incumbent.wal",
-            context_id,
-            HEIGHT,
-            &validator,
-        );
-        ingress
-            .bind_leader_wire_lifecycle_gate(
-                Arc::clone(&incumbent_gate),
-                incumbent_restore,
-                RuntimeLifecycleOrdinalSource::after_high_watermark(0),
-                context_id,
-                HEIGHT,
-            )
-            .expect("bind the incumbent gate");
-        ingress.open().expect("open the incumbent ingress");
-        let (foreign_gate, foreign_restore) = empty_leader_wire_gate_for_binding_test(
-            &directory,
-            "foreign.wal",
-            context_id,
-            HEIGHT,
-            &validator,
-        );
-        let error = match ProductionLeaderWireIngressBindingV1::bind(
-            Arc::clone(&ingress),
-            foreign_gate,
-            foreign_restore,
-            RuntimeLifecycleOrdinalSource::after_high_watermark(0),
-            context_id,
-            HEIGHT,
-        ) {
-            Ok(_) => panic!("an open, already-bound ingress accepted a foreign launch gate"),
-            Err(error) => error,
-        };
-        assert!(error.contains("empty closed ingress"));
-        assert!(
-            !ingress.state.lock().open,
-            "failed binding must close ingress"
-        );
-        ingress
-            .unbind_leader_wire_lifecycle_gate(&incumbent_gate)
-            .expect("clean up the incumbent binding");
-    }
-
-    #[test]
-    fn launch_source_keeps_status_sealed_and_orders_store_transfer() {
-        let source = include_str!("v2_lifecycle_launch.rs");
-        let adapter_source = include_str!("v2.rs");
-        let safety_wal_source = include_str!("safety_wal.rs");
-        let adjacent_store_source = include_str!("serviced_candidate_store.rs");
-        let worker_source = include_str!("v2_worker.rs");
-        let runner_source = include_str!("v2_runner.rs");
-        let ledger_source = include_str!("v2_lifecycle_ledger.rs");
-        let bound_launch = ledger_source
-            .split_once("// COMPLETE_TIP_BOUND_SUCCESSOR_LAUNCH_BEGIN")
-            .expect("the bound CompleteTip launch has one sealed source region")
-            .1
-            .split_once("// COMPLETE_TIP_BOUND_SUCCESSOR_LAUNCH_END")
-            .expect("the bound CompleteTip launch region has one end")
-            .0;
-
-        let bind = bound_launch
-            .find("impl BoundRecoveredCompleteTipSuccessorOwnerV1")
-            .expect("the bound H+1 owner has one launch implementation");
-        let launch = bound_launch
-            .find("pub(in crate::sumeragi) fn launch(")
-            .expect("the bound H+1 owner exposes one consuming launch");
-        let consume = bound_launch
-            .find("let Self { owner, retirement } = self;")
-            .expect("launch consumes both halves of the exact join");
-        let generic_launch = bound_launch
-            .find("let launched = owner.launch(inputs)?;")
-            .expect("the bound owner enters the sole generic launch transaction");
-        let retained = bound_launch
-            .find("LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {\n            launched,\n            retirement,")
-            .expect("the successful launch retains its retirement authority");
-        let wrapper = bound_launch
-            .find("struct LaunchedRecoveredCompleteTipSuccessorLifecycleV1")
-            .expect("the typed post-launch wrapper stays opaque");
-        assert!(bound_launch.contains(
-            "struct LaunchedRecoveredCompleteTipSuccessorLifecycleV1 {\n    launched: super::launch::LaunchedProductionLifecycleV1,\n    retirement: RetiredRecoveredCompleteTipActivationAuthorityV1,\n}"
-        ));
-        assert!(
-            bind < launch
-                && launch < consume
-                && consume < generic_launch
-                && generic_launch < retained
-                && retained < wrapper
-        );
-        for forbidden in [
-            "set_v2_status",
-            "publish_status(",
-            "successor_activation_status",
-            "activate_effect_completion_observer",
-            "into_owner",
-            "into_parts",
-            "fn owner(",
-            "fn retirement(",
-            "fn launched(",
-            "fn into_launched(",
-            "fn into_retirement(",
-            "-> ProductionLifecycleOwnerV1",
-            "-> super::launch::LaunchedProductionLifecycleV1",
-            "-> RetiredRecoveredCompleteTipActivationAuthorityV1",
-            "pub launched:",
-            "pub retirement:",
-            "pub(crate) launched:",
-            "pub(crate) retirement:",
-            "pub(in crate::sumeragi) launched:",
-            "pub(in crate::sumeragi) retirement:",
-        ] {
-            assert!(
-                !bound_launch.contains(forbidden),
-                "bound CompleteTip launch exposes forbidden surface {forbidden}"
-            );
-        }
-        assert_eq!(bound_launch.matches("owner.launch(inputs)?").count(), 1);
-
-        assert!(source.contains("authenticated_genesis: Option<AuthenticatedGenesisBodyV1>,"));
-        assert_eq!(
-            source
-                .matches("authenticated_genesis: Option<AuthenticatedGenesisBodyV1>")
-                .count(),
-            2,
-            "the move-only genesis seal must occur only in the launch input field and constructor"
-        );
-        assert!(!source.contains("authenticated_genesis: Option<SignedBlock>"));
-        let raw_genesis_account_input = ["genesis_account", ": AccountId"].concat();
-        assert!(
-            !source.contains(&raw_genesis_account_input),
-            "launch inputs must not accept a caller-selected genesis validation authority"
-        );
-        let inputs = source
-            .split_once("pub(in crate::sumeragi) struct ProductionLifecycleLaunchInputsV1 {")
-            .expect("launch inputs have one declaration")
-            .1
-            .split_once("\n}")
-            .expect("launch input declaration is closed")
-            .0;
-        for forbidden in [
-            "chunk_root: PathBuf",
-            "wal_path: PathBuf",
-            "lifecycle_ordinals: RuntimeLifecycleOrdinalSource",
-            "durable_bodies:",
-            "recovered_body_receipts:",
-        ] {
-            assert!(
-                !inputs.contains(forbidden),
-                "launch inputs expose caller-selected durable authority {forbidden}"
-            );
-        }
-
-        let launch = source
-            .split_once("pub(in crate::sumeragi) fn launch(")
-            .expect("the owner has one consuming launch")
-            .1
-            .split_once("\n}\n\n#[cfg(test)]")
-            .expect("the consuming launch ends before its source guards")
-            .0;
-        assert!(!source.contains("publish_status("));
-        assert!(!launch.contains("set_v2_effect_completion_observer"));
-        let arm = launch.find("begin_fail_stop_operation()").unwrap();
-        let owner_check = launch.find("if self.body_store.is_none()").unwrap();
-        let kura_check = launch
-            .find("binding.matches_kura(inputs.kura.as_ref())")
-            .expect("launch rejoins the owner with the exact recovery Kura");
-        let registry_check = launch
-            .find("exactly_covers_recovered_ready_work(&self.coordinator)")
-            .unwrap();
-        let genesis_authority = launch
-            .find("binding.genesis_account_for_launch(inputs.kura.as_ref())")
-            .expect("launch derives the Apply authority from the recovery-owned Kura seal");
-        let storage_paths = launch
-            .find("binding.storage_paths_for_launch(inputs.kura.as_ref())")
-            .expect("launch derives paths from the exact recovery-owned Kura seal");
-        let body_receipts = launch
-            .find("self.body_store\n                        .as_ref()")
-            .expect("launch derives exact receipts from its owner-held body store");
-        let adapter_wal = launch
-            .find(".prepare_leader_wire_launch(launch_storage.wal_path())")
-            .expect("launch rejoins adapter authority to the recovery-sealed WAL");
-        let restore_ordinals = launch
-            .find("ProductionV2Services::restore_lifecycle_ordinal_source(")
-            .expect("launch restores its sole lifecycle ordinal source internally");
-        assert!(launch.contains(
-            "inputs.network.reply_route_source_capacity().max(1),\n            inputs.auxiliary_io_capacity,"
-        ));
-        let producer_high_water = launch
-            .find("leader_wire_launch.restored_producer_ordinal_high_watermark()")
-            .expect("launch folds the adapter producer high-watermark");
-        let open_gate = launch
-            .find(".open_gate(")
-            .expect("launch opens the gate with exact owner-store receipts");
-        let gate_high_water = launch
-            .find("leader_wire_restore.scheduler_ordinal_high_watermark()")
-            .expect("launch folds the restored leader-wire high-watermark");
-        let bind_gate = launch
-            .find("ProductionLeaderWireIngressBindingV1::bind(")
-            .expect("launch binds the exact gate before runtime construction");
-        let take = launch.find(".body_store\n            .take()").unwrap();
-        let runtime = launch
-            .find(".into_serialized_runtime(")
-            .expect("launch consumes the adapter into the serialized runtime");
-        let executor = launch
-            .find("V2EffectExecutor::open_with_body_store(")
-            .unwrap();
-        let genesis_gate = launch
-            .find("if let Some(authenticated_genesis) = inputs.authenticated_genesis.as_ref()")
-            .expect("fresh-genesis installation stays behind the owned optional seal");
-        let genesis = launch
-            .find(
-                "executor\n                .install_authenticated_genesis_body(authenticated_genesis.signed_block())",
-            )
-            .expect("authenticated genesis enters the executor before worker start");
-        let worker = launch.find("ProductionV2Services::start(").unwrap();
-        assert_eq!(
-            launch.matches("inputs.auxiliary_io_capacity,").count(),
-            2,
-            "Serve restore and service startup must share the exact certified-request capacity"
-        );
-        let identity = launch
-            .rfind("self.body_store_identity = Some(body_store_identity)")
-            .unwrap();
-        let complete = launch.rfind("construction.complete()").unwrap();
-        assert!(arm < owner_check && owner_check < kura_check && arm < registry_check);
-        assert!(
-            kura_check < genesis_authority
-                && genesis_authority < storage_paths
-                && storage_paths < adapter_wal
-                && adapter_wal < restore_ordinals
-                && restore_ordinals < producer_high_water
-                && producer_high_water < open_gate
-                && open_gate < body_receipts
-                && body_receipts < gate_high_water
-                && open_gate < gate_high_water
-                && gate_high_water < bind_gate
-                && bind_gate < take
-                && take < runtime
-        );
-        let gate_open = adapter_source
-            .split_once("pub(in crate::sumeragi) fn open_gate(")
-            .expect("adapter projection has one consuming gate open")
-            .1
-            .split_once("impl ProductionLifecycleAdapterStartupV1")
-            .expect("gate open ends before adapter startup methods")
-            .0;
-        assert!(gate_open.contains("body_store: &super::v2_body_store::V2BodyStore"));
-        assert!(gate_open.contains("body_store.matches_context(context)"));
-        assert!(gate_open.contains("body_store\n            .recovery_catalog()"));
-        assert!(gate_open.contains(".map(|(_, receipt)| receipt)"));
-        assert!(!gate_open.contains("durable_bodies: &[DurableBodyReceipt]"));
-        assert!(gate_open.contains(
-            "LeaderWireLifecycleStoreGate::open_with_safety_wal_authority(\n            self.storage,"
-        ));
-        let adapter_launch = adapter_source
-            .split_once("pub(in crate::sumeragi) fn prepare_leader_wire_launch(")
-            .expect("adapter startup has one leader-wire projection")
-            .1
-            .split_once("/// Consume the sealed adapter startup directly")
-            .expect("leader-wire projection ends before runtime consumption")
-            .0;
-        for required in [
-            "&mut self",
-            "!*leader_wire_launch_prepared",
-            "adapter.wal.matches_path(expected_wal_path)",
-            "adapter\n                    .mint_leader_wire_store_authority(expected_wal_path)",
-            "*leader_wire_launch_prepared = true",
-        ] {
-            assert!(
-                adapter_launch.contains(required),
-                "one-shot adapter leader-wire projection omitted {required}"
-            );
-        }
-        let runtime_conversion = adapter_source
-            .split_once("pub(in crate::sumeragi) fn into_serialized_runtime(")
-            .expect("adapter startup has one runtime conversion")
-            .1
-            .split_once("#[cfg(test)]\n    pub(in crate::sumeragi) const fn fixture_for_test")
-            .expect("runtime conversion ends before fixture helpers")
-            .0;
-        assert!(runtime_conversion.contains("leader_wire_launch_prepared: true"));
-        let adapter_open = adapter_source
-            .split_once("fn open_with_aggregator_and_publication_with_capacity(")
-            .expect("adapter has one production recovery open")
-            .1
-            .split_once("/// Return the tag which must accompany a new asynchronous operation")
-            .expect("adapter recovery open ends before projections")
-            .0;
-        let safety_open = adapter_open
-            .find("let wal = SafetyWal::open(")
-            .expect("adapter opens SafetyWal first");
-        let serviced_mint = adapter_open
-            .find("wal.mint_serviced_candidate_store_authority(&wal_path)?")
-            .expect("adapter mints the fixed serviced-candidate authority");
-        let serviced_open = adapter_open
-            .find("ServicedCandidateStore::open_with_safety_wal_authority(")
-            .expect("adapter consumes the serviced-candidate authority");
-        let wal_replay = adapter_open
-            .find("let entries = wal\n            .recovered_records()")
-            .expect("adapter replays the bound WAL after adjacent recovery");
-        assert!(safety_open < serviced_mint && serviced_mint < serviced_open);
-        assert!(serviced_open < wal_replay);
-
-        for capability in [
-            "SafetyWalServicedCandidateStoreAuthority",
-            "SafetyWalLeaderWireStoreAuthority",
-        ] {
-            let declaration = safety_wal_source
-                .split_once(&format!("pub(crate) struct {capability} {{"))
-                .unwrap_or_else(|| panic!("missing {capability}"))
-                .1
-                .split_once("\n}")
-                .expect("capability declaration is closed")
-                .0;
-            assert!(declaration.contains("entry: BoundSafetyWalAdjacentEntry"));
-            assert!(!safety_wal_source.contains(&format!("impl Clone for {capability}")));
-            assert!(!safety_wal_source.contains(&format!("impl Copy for {capability}")));
-        }
-        for required in [
-            "#[cfg(any(test, not(all(unix, not(target_os = \"espidf\")))))]\nuse std::fs::OpenOptions;",
-            "direct_lexical_directory_metadata(expected_path)?",
-            "open_canonical_directory_nofollow(&canonical_path)?",
-            "let metadata = fs::symlink_metadata(expected_path)?;",
-            "fs::symlink_metadata(&self.expected_path)",
-            "let linked = fs::symlink_metadata(self.expected_path.join(name))?;",
-            "rustix::fs::OFlags::CREATE\n                        | rustix::fs::OFlags::EXCL",
-            "unix_file_identity(&opened) != expected_identity",
-            "fn write_all(&mut self, bytes: &[u8])",
-            "fn sync_data(&mut self)",
-            "self.directory.verify_leaf(self.file, self.wal_name)",
-            "let durable = rustix::fs::statat(",
-            "promoted adjacent snapshot changed across directory sync",
-            "TODO: Mint this capability from an opened Kura-root directory handle",
-        ] {
-            assert!(
-                safety_wal_source.contains(required),
-                "opened WAL-directory authority omitted {required}"
-            );
-        }
-        assert_eq!(
-            safety_wal_source
-                .matches("Err(SafetyWalError::UnsupportedStorageBinding {")
-                .count(),
-            2,
-            "both non-Unix adjacent authority mints must reject before constructing a wrapper"
-        );
-        assert_eq!(
-            safety_wal_source
-                .matches("snapshot storage is unsupported on this platform")
-                .count(),
-            3,
-            "non-Unix adjacent read, publication, and retirement must have no path fallback"
-        );
-        assert!(
-            adjacent_store_source.contains("storage: SafetyWalServicedCandidateStoreAuthority")
-        );
-        assert!(adjacent_store_source.contains("storage: SafetyWalLeaderWireStoreAuthority"));
-        assert!(adjacent_store_source.contains("pub(crate) fn open_with_safety_wal_authority("));
-        assert!(adjacent_store_source.contains(
-            "#[cfg(test)]\n    #[allow(clippy::too_many_arguments)]\n    pub(crate) fn open("
-        ));
-        let runner_leader_mint = runner_source
-            .find("adapter.mint_leader_wire_store_authority(&wal_path)?")
-            .expect("legacy runner consumes the adapter-minted sibling authority");
-        let runner_gate_open = runner_source
-            .find("LeaderWireLifecycleStoreGate::open_with_safety_wal_authority(")
-            .expect("legacy runner opens only through the typed authority");
-        assert!(runner_leader_mint < runner_gate_open);
-        assert!(
-            take < executor
-                && executor < genesis_gate
-                && genesis_gate < genesis
-                && genesis < worker
-                && worker < identity
-                && identity < complete
-        );
-        assert!(launch.contains("inputs.block_cadence,\n            genesis_account,"));
-        assert!(launch.contains(
-            "completion_observer_activation: Some(\n                ProductionV2CompletionObserverActivationPermitV1"
-        ));
-        assert!(launch.contains("leader_wire_ingress_binding,"));
-        assert!(source.contains("impl Drop for ProductionLeaderWireIngressBindingV1"));
-        let launched_fields = source
-            .split_once("pub(in crate::sumeragi) struct LaunchedProductionLifecycleV1 {")
-            .expect("launched wrapper has one declaration")
-            .1
-            .split_once("\n}")
-            .expect("launched wrapper declaration is closed")
-            .0;
-        let services_field = launched_fields
-            .find("services: ProductionV2Services")
-            .expect("launched wrapper retains the service worker");
-        let binding_field = launched_fields
-            .find("leader_wire_ingress_binding: ProductionLeaderWireIngressBindingV1")
-            .expect("launched wrapper retains leader-wire binding ownership");
-        assert!(
-            services_field < binding_field,
-            "Rust field drop order must stop services before unbinding leader-wire ingress"
-        );
-        let leader_wire_drop = source
-            .split_once("impl ProductionLeaderWireIngressBindingV1 {")
-            .expect("leader-wire launch binding has one implementation")
-            .1
-            .split_once("impl Drop for ProductionLeaderWireIngressBindingV1")
-            .expect("leader-wire binding Drop follows its implementation")
-            .0;
-        let close = leader_wire_drop
-            .find("self.ingress.close()")
-            .expect("leader-wire retirement closes ingress first");
-        let unbind = leader_wire_drop
-            .find("self.ingress.unbind_leader_wire_lifecycle_gate(gate)?")
-            .expect("leader-wire retirement unbinds the exact retained gate");
-        assert!(close < unbind);
-        assert!(
-            source.contains("impl Drop for ProductionV2CompletionObserverActivationPermitSealV1")
-        );
-        let worker_start = worker_source
-            .split_once("pub(crate) fn start(")
-            .expect("production services have one constructor")
-            .1
-            .split_once("/// Sign and retain all canonical chunks")
-            .expect("service construction ends before outbound registration")
-            .0;
-        let status_publication = worker_source
-            .split_once("fn publish_effect_status(")
-            .expect("production services have one effect-status publisher")
-            .1
-            .split_once("fn fail_closed(")
-            .expect("effect-status publication ends before fail-stop handling")
-            .0;
-        assert!(!worker_start.contains("set_v2_effect_completion_observer"));
-        assert!(!worker_start.contains("activate_effect_completion_observer"));
-        assert!(!worker_start.contains("publish_effect_status"));
-        assert!(!status_publication.contains("set_v2_effect_completion_observer"));
-        let observer_activation = worker_source
-            .split_once("fn activate_effect_completion_observer(")
-            .expect("the completion observer has one sealed activation seam")
-            .1
-            .split_once("/// Atomically reserve the selected lifecycle carrier")
-            .expect("the sealed activation seam stays narrow")
-            .0;
-        assert!(observer_activation.contains("ProductionV2CompletionObserverActivationPermitV1"));
-        let activation_arm = observer_activation
-            .find("begin_fail_stop_operation()")
-            .unwrap();
-        let live_worker = observer_activation
-            .find(".io\n            .as_ref()")
-            .unwrap();
-        let register = observer_activation
-            .find("set_v2_effect_completion_observer")
-            .unwrap();
-        let activation_complete = observer_activation.find("activation.complete()").unwrap();
-        assert!(
-            activation_arm < live_worker
-                && live_worker < register
-                && register < activation_complete
-        );
-        assert_eq!(
-            worker_source
-                .matches("set_v2_effect_completion_observer(")
-                .count(),
-            1
-        );
-        assert!(!worker_source.contains("ProductionV2CompletionObserverActivationPermitV1 {"));
-        assert!(!launch.contains("activate_effect_completion_observer("));
-        assert!(!runner_source.contains("activate_effect_completion_observer("));
-        assert!(!source.contains("fn body_store("));
-        assert!(!source.contains("fn adapter("));
-        assert!(!source.contains("debug_assert!(startup_effects.is_empty())"));
-    }
+    include!("v2_lifecycle_launch_tests.rs");
 }

@@ -10,12 +10,10 @@ fn bootstrap_move_geometry_path(
         if bootstrap_validate_path_kind(store_root, source, directory)? {
             return Ok(false);
         }
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::NotFound,
-                "unchanged primary relabel path is missing during bootstrap recovery",
-            ),
-            source.to_path_buf(),
+        return Err(io_error_kind_at(
+            &source,
+            ErrorKind::NotFound,
+            "unchanged primary relabel path is missing during bootstrap recovery",
         ));
     }
     let source_exists = bootstrap_validate_path_kind(store_root, source, directory)?;
@@ -23,75 +21,62 @@ fn bootstrap_move_geometry_path(
     match (source_exists, target_exists) {
         (false, false) | (false, true) => return Ok(false),
         (true, true) => {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "both primary relabel paths exist during bootstrap recovery",
-                ),
-                target.to_path_buf(),
+            return Err(io_error_kind_at(
+                &target,
+                ErrorKind::AlreadyExists,
+                "both primary relabel paths exist during bootstrap recovery",
             ));
         }
         (true, false) => {}
     }
     bootstrap_sync_geometry_path(store_root, source, directory)?;
     let identity = checked_geometry_file_identity(
-        &fs::symlink_metadata(source).map_err(|error| Error::IO(error, source.to_path_buf()))?,
+        &fs::symlink_metadata(source).map_err(io_error_at(&source))?,
         source,
     )?;
     let source_parent = source.parent().ok_or_else(|| {
-        Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "primary relabel source has no parent",
-            ),
-            source.to_path_buf(),
+        io_error_kind_at(
+            &source,
+            ErrorKind::InvalidInput,
+            "primary relabel source has no parent",
         )
     })?;
     let target_parent = target.parent().ok_or_else(|| {
-        Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "primary relabel target has no parent",
-            ),
-            target.to_path_buf(),
+        io_error_kind_at(
+            &target,
+            ErrorKind::InvalidInput,
+            "primary relabel target has no parent",
         )
     })?;
     let source_name = source.file_name().ok_or_else(|| {
-        Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "primary relabel source has no name",
-            ),
-            source.to_path_buf(),
+        io_error_kind_at(
+            &source,
+            ErrorKind::InvalidInput,
+            "primary relabel source has no name",
         )
     })?;
     let target_name = target.file_name().ok_or_else(|| {
-        Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "primary relabel target has no name",
-            ),
-            target.to_path_buf(),
+        io_error_kind_at(
+            &target,
+            ErrorKind::InvalidInput,
+            "primary relabel target has no name",
         )
     })?;
     bootstrap_ensure_geometry_directory(store_root, target_parent)?;
-    sync_dir(target_parent).map_err(|error| Error::IO(error, target_parent.to_path_buf()))?;
+    sync_dir(target_parent).map_err(io_error_at(&target_parent))?;
     let source_parent_handle = bootstrap_open_geometry_parent(store_root, source_parent)?;
     let target_parent_handle = bootstrap_open_geometry_parent(store_root, target_parent)?;
     inject_geometry_move_target_collision_for_test(target, directory)?;
     if !bootstrap_validate_path_kind(store_root, source, directory)?
         || checked_geometry_file_identity(
-            &fs::symlink_metadata(source)
-                .map_err(|error| Error::IO(error, source.to_path_buf()))?,
+            &fs::symlink_metadata(source).map_err(io_error_at(&source))?,
             source,
         )? != identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "primary relabel source identity changed before bootstrap rename",
-            ),
-            source.to_path_buf(),
+        return Err(io_error_kind_at(
+            &source,
+            ErrorKind::InvalidData,
+            "primary relabel source identity changed before bootstrap rename",
         ));
     }
     rename_geometry_path_noreplace_at(
@@ -100,29 +85,26 @@ fn bootstrap_move_geometry_path(
         &target_parent_handle,
         target_name,
     )
-    .map_err(|error| Error::IO(error, source.to_path_buf()))?;
+    .map_err(io_error_at(&source))?;
     if !bootstrap_validate_path_kind(store_root, target, directory)?
         || checked_geometry_file_identity(
-            &fs::symlink_metadata(target)
-                .map_err(|error| Error::IO(error, target.to_path_buf()))?,
+            &fs::symlink_metadata(target).map_err(io_error_at(&target))?,
             target,
         )? != identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "primary relabel target identity changed during bootstrap recovery",
-            ),
-            target.to_path_buf(),
+        return Err(io_error_kind_at(
+            &target,
+            ErrorKind::InvalidData,
+            "primary relabel target identity changed during bootstrap recovery",
         ));
     }
     source_parent_handle
         .sync_all()
-        .map_err(|error| Error::IO(error, source_parent.to_path_buf()))?;
+        .map_err(io_error_at(&source_parent))?;
     if source.parent() != target.parent() {
         target_parent_handle
             .sync_all()
-            .map_err(|error| Error::IO(error, target_parent.to_path_buf()))?;
+            .map_err(io_error_at(&target_parent))?;
     }
     Ok(true)
 }
@@ -137,12 +119,10 @@ fn bootstrap_preflight_geometry_path(
         return bootstrap_validate_path_kind(store_root, source, directory)?
             .then_some(())
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "unchanged primary relabel path is missing during bootstrap recovery",
-                    ),
-                    source.to_path_buf(),
+                io_error_kind_at(
+                    &source,
+                    ErrorKind::NotFound,
+                    "unchanged primary relabel path is missing during bootstrap recovery",
                 )
             });
     }
@@ -150,21 +130,17 @@ fn bootstrap_preflight_geometry_path(
     let target_exists = bootstrap_validate_path_kind(store_root, target, directory)?;
     match (source_exists, target_exists) {
         (false, false) => {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "neither primary relabel path exists during bootstrap recovery",
-                ),
-                source.to_path_buf(),
+            return Err(io_error_kind_at(
+                &source,
+                ErrorKind::NotFound,
+                "neither primary relabel path exists during bootstrap recovery",
             ));
         }
         (true, true) => {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "both primary relabel paths exist during bootstrap recovery",
-                ),
-                target.to_path_buf(),
+            return Err(io_error_kind_at(
+                &target,
+                ErrorKind::AlreadyExists,
+                "both primary relabel paths exist during bootstrap recovery",
             ));
         }
         (true, false) | (false, true) => {}
@@ -192,11 +168,9 @@ fn bootstrap_move_geometry_binding(
             bootstrap_move_geometry_path(store_root, &target_blocks, &source_blocks, true);
         match (merge_result, blocks_result) {
             (Ok(_), Ok(_)) => Ok(()),
-            (merge, blocks) => Err(Error::IO(
-                std::io::Error::other(format!(
-                    "primary relabel rollback failed (merge: {merge:?}; blocks: {blocks:?})"
-                )),
-                source_blocks.clone(),
+            (merge, blocks) => Err(io_other_at(
+                &source_blocks,
+                format!("primary relabel rollback failed (merge: {merge:?}; blocks: {blocks:?})"),
             )),
         }
     };
@@ -206,11 +180,11 @@ fn bootstrap_move_geometry_binding(
     {
         return match rollback() {
             Ok(()) => Err(error),
-            Err(rollback_error) => Err(Error::IO(
-                std::io::Error::other(format!(
+            Err(rollback_error) => Err(io_other_at(
+                &source_blocks,
+                format!(
                     "primary relabel block move failed ({error}); rollback failed ({rollback_error})"
-                )),
-                source_blocks,
+                ),
             )),
         };
     }
@@ -218,11 +192,11 @@ fn bootstrap_move_geometry_binding(
         Ok(_) => Ok(()),
         Err(error) => match rollback() {
             Ok(()) => Err(error),
-            Err(rollback_error) => Err(Error::IO(
-                std::io::Error::other(format!(
+            Err(rollback_error) => Err(io_other_at(
+                &source_blocks,
+                format!(
                     "primary relabel merge move failed ({error}); block-directory rollback failed ({rollback_error})"
-                )),
-                source_blocks,
+                ),
             )),
         },
     }
@@ -241,12 +215,10 @@ fn bootstrap_require_lane_marker(
         usize::try_from(MAX_LANE_MARKER_BYTES)?,
     )?
     else {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::NotFound,
-                "durable primary binding has no incarnation marker",
-            ),
-            path,
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::NotFound,
+            "durable primary binding has no incarnation marker",
         ));
     };
     let mut cursor = bytes.as_slice();
@@ -257,12 +229,10 @@ fn bootstrap_require_lane_marker(
         || marker.incarnation != binding.incarnation
         || marker.activation_height != binding.activation_height
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "durable primary binding marker does not match its journal identity",
-            ),
-            path,
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "durable primary binding marker does not match its journal identity",
         ));
     }
     Ok(())

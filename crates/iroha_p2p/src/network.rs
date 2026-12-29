@@ -62,6 +62,13 @@ use crate::{
     sampler::LogSampler,
 };
 
+#[allow(unused_macros)]
+macro_rules! assertion_rows {
+    ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+        $($assertion!($($arguments)*);)+
+    };
+}
+
 #[cfg(test)]
 fn test_network_id(seed: &str) -> NetworkId {
     NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(
@@ -4171,26 +4178,8 @@ impl NetworkActorAdmissionTicketTestFixture {
     }
 }
 
-/// Permanent reason that a recoverable actor-admission request was rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NetworkActorAdmissionRejection {
-    /// The payload is not allowed to cross the live outbound boundary.
-    OutboundDisallowed,
-    /// The topic is not part of the reliable semantic-progress corridor.
-    NotReliableProgress,
-    /// No durable retransmission source covers delivery gaps.
-    MissingReconstruction,
-    /// The exact encoded frame length could not be represented.
-    WireLength,
-    /// The exact encoded frame exceeds its configured topic cap.
-    FrameTooLarge,
-    /// The encrypted stream charge could not be represented.
-    StreamChargeOverflow,
-    /// The supplied ticket belongs to another request or actor handle.
-    InvalidTicket,
-    /// The authenticated reply connection tenure has been retired.
-    InactiveReplyRoute,
-}
+mod best_effort_admission;
+pub use best_effort_admission::{NetworkActorAdmissionRejection, NetworkPostAdmissionError};
 
 /// Recoverable result of semantic-progress admission into the network actor.
 #[derive(Debug)]
@@ -7622,21 +7611,9 @@ mod inbound_source_memory_bound_tests {
     #[test]
     fn exact_per_peer_source_reserve_geometry_is_checked() {
         assert_eq!(inbound_source_memory_bound(10, 5, 3, 4), Some(27));
-        assert_eq!(
-            inbound_source_memory_bound(usize::MAX, 0, 1, 1),
-            None,
-            "aggregate addition must fail closed"
-        );
-        assert_eq!(
-            inbound_source_memory_bound(0, 0, usize::MAX, 2),
-            None,
-            "per-peer reserve multiplication must fail closed"
-        );
-        assert_eq!(
-            inbound_source_memory_bound(usize::MAX - 1, 2, 0, 0),
-            None,
-            "the independent low-stream owner is part of the process bound"
-        );
+        assertion_rows! { assert_eq!( inbound_source_memory_bound(usize::MAX, 0, 1, 1), None, "aggregate addition must fail closed" ); }
+        assertion_rows! { assert_eq!( inbound_source_memory_bound(0, 0, usize::MAX, 2), None, "per-peer reserve multiplication must fail closed" ); }
+        assertion_rows! { assert_eq!( inbound_source_memory_bound(usize::MAX - 1, 2, 0, 0), None, "the independent low-stream owner is part of the process bound" ); }
     }
 
     #[test]
@@ -7646,25 +7623,14 @@ mod inbound_source_memory_bound_tests {
         let configured_per_source = RELIABLE_PROGRESS_LANE_RELAY_OWNER_CAPACITY
             + RELIABLE_PROGRESS_EXACT_OUTPUT_PRODUCERS_PER_SOURCE;
         assert_eq!(RELIABLE_PROGRESS_WAITERS_PER_SOURCE, configured_per_source);
-        assert_eq!(
-            network_actor_progress_waiter_capacity(4),
-            Some(24 * configured_per_source)
-        );
+        assertion_rows! { assert_eq!( network_actor_progress_waiter_capacity(4), Some(24 * configured_per_source) ); }
         assert_eq!(network_actor_progress_target_capacity(usize::MAX), None);
-        assert_eq!(
-            network_actor_progress_source_capacity(usize::MAX),
-            None,
-            "connection-plus-broadcast source arithmetic must fail closed"
-        );
+        assertion_rows! { assert_eq!( network_actor_progress_source_capacity(usize::MAX), None, "connection-plus-broadcast source arithmetic must fail closed" ); }
     }
 
     #[test]
     fn reliable_actor_waiter_geometry_rejects_source_overflow() {
-        assert_eq!(
-            network_actor_progress_waiter_capacity(usize::MAX),
-            None,
-            "configured producer/source multiplication must fail closed"
-        );
+        assertion_rows! { assert_eq!( network_actor_progress_waiter_capacity(usize::MAX), None, "configured producer/source multiplication must fail closed" ); }
     }
 
     #[test]
@@ -7673,10 +7639,7 @@ mod inbound_source_memory_bound_tests {
         assert_eq!(inbound_source_credit_capacity(1, 4), Some(1));
         assert_eq!(inbound_source_credit_capacity(0, 4), None);
         assert_eq!(inbound_source_credit_capacity(4, 0), None);
-        assert_eq!(
-            inbound_source_credit_capacity(usize::MAX, 2),
-            Some(usize::MAX / 2 + 1)
-        );
+        assertion_rows! { assert_eq!( inbound_source_credit_capacity(usize::MAX, 2), Some(usize::MAX / 2 + 1) ); }
     }
 }
 
@@ -10493,14 +10456,8 @@ mod accept_stream_tests {
 
     #[test]
     fn encrypted_frame_cap_accepts_exact_runtime_limit_and_rejects_next_byte() {
-        assert!(
-            super::validate_encrypted_frame_cap(crate::MAX_ENCRYPTED_FRAME_BYTES).is_ok(),
-            "the exact deterministic runtime cap must remain admissible"
-        );
-        assert!(matches!(
-            super::validate_encrypted_frame_cap(crate::MAX_ENCRYPTED_FRAME_BYTES + 1),
-            Err(Error::FrameTooLarge)
-        ));
+        assertion_rows! { assert!( super::validate_encrypted_frame_cap(crate::MAX_ENCRYPTED_FRAME_BYTES).is_ok(), "the exact deterministic runtime cap must remain admissible" ); }
+        assertion_rows! { assert!(matches!( super::validate_encrypted_frame_cap(crate::MAX_ENCRYPTED_FRAME_BYTES + 1), Err(Error::FrameTooLarge) )); }
     }
 
     #[test]
@@ -10514,14 +10471,10 @@ mod accept_stream_tests {
         assert_eq!(budget.safety_reserve_bytes, safety_charge);
 
         let too_small = super::network_actor_byte_budget(safety_charge - 1, safety_charge);
-        assert!(
-            matches!(too_small, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
-        );
+        assertion_rows! { assert!( matches!(too_small, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput) ); }
 
         let overflowing = super::network_actor_byte_budget(usize::MAX, safety_charge);
-        assert!(
-            matches!(overflowing, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
-        );
+        assertion_rows! { assert!( matches!(overflowing, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput) ); }
     }
 
     #[test]
@@ -10558,18 +10511,7 @@ mod accept_stream_tests {
             1,
             1,
         );
-        assert_eq!(
-            exact.expect("exact boundary must be valid"),
-            TransportQueueGeometry {
-                safety_reserve_bytes: safety,
-                progress_reserve_bytes: max_ordinary,
-                actor_progress_bytes: ActorProgressByteLimits {
-                    safety,
-                    lane,
-                    bulk: max_ordinary,
-                },
-            }
-        );
+        assertion_rows! { assert_eq!( exact.expect("exact boundary must be valid"), TransportQueueGeometry { safety_reserve_bytes: safety, progress_reserve_bytes: max_ordinary, actor_progress_bytes: ActorProgressByteLimits { safety, lane, bulk: max_ordinary, }, } ); }
 
         let below = validate_transport_queue_geometry::<ChaCha20Poly1305>(
             8_192,
@@ -10584,10 +10526,7 @@ mod accept_stream_tests {
             1,
             1,
         );
-        assert!(
-            matches!(below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "one byte below safety plus ordinary progress geometry must fail closed"
-        );
+        assertion_rows! { assert!( matches!(below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput), "one byte below safety plus ordinary progress geometry must fail closed" ); }
 
         let per_peer_below = validate_transport_queue_geometry::<ChaCha20Poly1305>(
             8_192,
@@ -10602,10 +10541,7 @@ mod accept_stream_tests {
             1,
             1,
         );
-        assert!(
-            matches!(per_peer_below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "a per-peer byte owner below the dual-progress boundary must fail closed"
-        );
+        assertion_rows! { assert!( matches!(per_peer_below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput), "a per-peer byte owner below the dual-progress boundary must fail closed" ); }
 
         let one_slot = validate_transport_queue_geometry::<ChaCha20Poly1305>(
             8_192,
@@ -10620,10 +10556,7 @@ mod accept_stream_tests {
             1,
             1,
         );
-        assert!(
-            matches!(one_slot, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "a one-frame per-peer queue cannot preserve simultaneous safety and ordinary progress"
-        );
+        assertion_rows! { assert!( matches!(one_slot, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput), "a one-frame per-peer queue cannot preserve simultaneous safety and ordinary progress" ); }
     }
 
     #[test]
@@ -10654,20 +10587,8 @@ mod accept_stream_tests {
         )
         .expect("the shipped network configuration must pass pre-bind transport validation");
 
-        assert_eq!(
-            geometry.safety_reserve_bytes,
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(
-                defaults::MAX_FRAME_BYTES_CONTROL.get()
-            )
-            .expect("default control charge")
-        );
-        assert_eq!(
-            geometry.progress_reserve_bytes,
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(
-                defaults::MAX_PLAINTEXT_FRAME_BYTES.get()
-            )
-            .expect("default progress charge")
-        );
+        assertion_rows! { assert_eq!( geometry.safety_reserve_bytes, crate::frame_queue_charge_for::<ChaCha20Poly1305>( defaults::MAX_FRAME_BYTES_CONTROL.get() ) .expect("default control charge") ); }
+        assertion_rows! { assert_eq!( geometry.progress_reserve_bytes, crate::frame_queue_charge_for::<ChaCha20Poly1305>( defaults::MAX_PLAINTEXT_FRAME_BYTES.get() ) .expect("default progress charge") ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -10689,10 +10610,7 @@ mod accept_stream_tests {
         let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
         let started = start_test_network(test_node_key_pair(), cfg, shutdown).await;
 
-        assert!(
-            matches!(started, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
-            "invalid deferred aggregate geometry must fail before listener binding"
-        );
+        assertion_rows! { assert!( matches!(started, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput), "invalid deferred aggregate geometry must fail before listener binding" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -10728,10 +10646,7 @@ mod accept_stream_tests {
             .accept_stream(read2, write2, remote2)
             .await
             .expect("accept_stream should not error");
-        assert!(
-            !second,
-            "second inbound should be denied by max_incoming=1 cap already filled"
-        );
+        assertion_rows! { assert!( !second, "second inbound should be denied by max_incoming=1 cap already filled" ); }
         shutdown.send();
     }
 
@@ -10895,10 +10810,7 @@ mod accept_stream_tests {
         }
 
         shutdown.send();
-        assert!(
-            observed,
-            "expected connecting spawn to record configured cap"
-        );
+        assertion_rows! { assert!( observed, "expected connecting spawn to record configured cap" ); }
     }
 
     #[cfg(feature = "p2p_tls")]
@@ -11001,10 +10913,7 @@ mod accept_stream_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        assert!(
-            observed,
-            "expected tls listener to propagate configured frame cap"
-        );
+        assertion_rows! { assert!( observed, "expected tls listener to propagate configured frame cap" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11034,10 +10943,7 @@ mod accept_stream_tests {
             .accept_stream(read, write, remote)
             .await
             .expect("accept_stream should not error");
-        assert!(
-            allowed,
-            "connection should be accepted for propagation test"
-        );
+        assertion_rows! { assert!( allowed, "connection should be accepted for propagation test" ); }
 
         let mut observed = false;
         for _ in 0..10 {
@@ -11054,10 +10960,7 @@ mod accept_stream_tests {
         }
 
         shutdown.send();
-        assert!(
-            observed,
-            "expected connected_from spawn to record configured cap"
-        );
+        assertion_rows! { assert!( observed, "expected connected_from spawn to record configured cap" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11077,14 +10980,8 @@ mod accept_stream_tests {
                 public_address,
                 ..
             }) => {
-                assert!(
-                    listen_addr.contains("127.0.0.1:1"),
-                    "listen address should mention configured endpoint; got {listen_addr}"
-                );
-                assert!(
-                    public_address.contains("127.0.0.1:1"),
-                    "public address should mention configured endpoint; got {public_address}"
-                );
+                assertion_rows! { assert!( listen_addr.contains("127.0.0.1:1"), "listen address should mention configured endpoint; got {listen_addr}" ); }
+                assertion_rows! { assert!( public_address.contains("127.0.0.1:1"), "public address should mention configured endpoint; got {public_address}" ); }
             }
             Err(Error::Io(_)) => {
                 // Likely running in a sandbox that forbids sockets; skip.
@@ -11243,10 +11140,7 @@ mod accept_stream_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        assert!(
-            observed,
-            "expected accept_new_peer to propagate configured frame cap"
-        );
+        assertion_rows! { assert!( observed, "expected accept_new_peer to propagate configured frame cap" ); }
 
         drop(network);
     }
@@ -11379,10 +11273,7 @@ mod accept_stream_tests {
         connection.close(0u32.into(), b"done");
         endpoint.close(0u32.into(), b"done");
 
-        assert!(
-            observed,
-            "expected quic listener to propagate configured frame cap"
-        );
+        assertion_rows! { assert!( observed, "expected quic listener to propagate configured frame cap" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11447,18 +11338,9 @@ mod accept_stream_tests {
         super::inc_post_overflow_for(Consensus);
         super::inc_post_overflow_for_prio(Consensus, false);
 
-        assert!(
-            super::post_overflow_count() >= base_total + 2,
-            "global overflow counter should reflect at least this test's increments"
-        );
-        assert!(
-            super::post_overflow_consensus_high_count() >= base_hi_cons + 1,
-            "high-priority consensus overflow counter should reflect this test's increment"
-        );
-        assert!(
-            super::post_overflow_consensus_low_count() >= base_lo_cons + 1,
-            "low-priority consensus overflow counter should reflect this test's increment"
-        );
+        assertion_rows! { assert!( super::post_overflow_count() >= base_total + 2, "global overflow counter should reflect at least this test's increments" ); }
+        assertion_rows! { assert!( super::post_overflow_consensus_high_count() >= base_hi_cons + 1, "high-priority consensus overflow counter should reflect this test's increment" ); }
+        assertion_rows! { assert!( super::post_overflow_consensus_low_count() >= base_lo_cons + 1, "low-priority consensus overflow counter should reflect this test's increment" ); }
     }
 
     #[test]
@@ -16644,14 +16526,7 @@ mod tests {
         ] {
             assert_eq!(reliable_progress_class(topic, route), expected);
             assert_eq!(is_reliable_progress_route(topic, route), expected.is_some());
-            assert_eq!(
-                ActorProgressClass::for_route(topic, route),
-                expected.map(|class| match class {
-                    ReliableProgressClass::Safety => ActorProgressClass::Safety,
-                    ReliableProgressClass::Lane => ActorProgressClass::Lane,
-                    ReliableProgressClass::Bulk => ActorProgressClass::Bulk,
-                })
-            );
+            assertion_rows! { assert_eq!( ActorProgressClass::for_route(topic, route), expected.map(|class| match class { ReliableProgressClass::Safety => ActorProgressClass::Safety, ReliableProgressClass::Lane => ActorProgressClass::Lane, ReliableProgressClass::Bulk => ActorProgressClass::Bulk, }) ); }
         }
     }
 
@@ -16728,22 +16603,9 @@ mod tests {
             upper_ms,
         );
 
-        assert_eq!(
-            jitter,
-            connect_attempt_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                3,
-                Duration::from_millis(50),
-                upper_ms,
-            )
-        );
+        assertion_rows! { assert_eq!( jitter, connect_attempt_jitter_ms( &self_id, &peer_id, &addr, 3, Duration::from_millis(50), upper_ms, ) ); }
         assert!(jitter <= upper_ms);
-        assert_eq!(
-            connect_attempt_jitter_ms(&self_id, &peer_id, &addr, 3, Duration::from_millis(50), 0,),
-            0
-        );
+        assertion_rows! { assert_eq!( connect_attempt_jitter_ms(&self_id, &peer_id, &addr, 3, Duration::from_millis(50), 0,), 0 ); }
     }
 
     #[test]
@@ -16762,30 +16624,10 @@ mod tests {
             upper_ms,
         );
 
-        assert_eq!(
-            jitter,
-            reconnect_backoff_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                Duration::from_millis(100),
-                Duration::from_millis(200),
-                upper_ms,
-            )
-        );
+        assertion_rows! { assert_eq!( jitter, reconnect_backoff_jitter_ms( &self_id, &peer_id, &addr, Duration::from_millis(100), Duration::from_millis(200), upper_ms, ) ); }
         assert!(jitter >= 100);
         assert!(jitter <= upper_ms);
-        assert_eq!(
-            reconnect_backoff_jitter_ms(
-                &self_id,
-                &peer_id,
-                &addr,
-                Duration::from_millis(100),
-                Duration::from_millis(200),
-                0,
-            ),
-            0
-        );
+        assertion_rows! { assert_eq!( reconnect_backoff_jitter_ms( &self_id, &peer_id, &addr, Duration::from_millis(100), Duration::from_millis(200), 0, ), 0 ); }
     }
 
     #[test]
@@ -16795,11 +16637,7 @@ mod tests {
         let addr = socket_addr!(127.0.0.1:45679);
         let capped = Duration::from_secs(5);
 
-        assert_eq!(
-            reconnect_backoff_jitter_ms(&self_id, &peer_id, &addr, capped, capped, 5_000),
-            5_000,
-            "a capped deterministic backoff must retain its configured floor"
-        );
+        assertion_rows! { assert_eq!( reconnect_backoff_jitter_ms(&self_id, &peer_id, &addr, capped, capped, 5_000), 5_000, "a capped deterministic backoff must retain its configured floor" ); }
     }
 
     fn deterministic_validator_roster(count: u8) -> Vec<PeerId> {
@@ -16835,10 +16673,7 @@ mod tests {
                         out_degrees[self_rank] += 1;
                     }
                     ValidatorDialRole::Standby => {
-                        assert_eq!(
-                            scheduler.not_before(self_id, peer_id, now, now),
-                            Some(now + Duration::from_secs(30))
-                        );
+                        assertion_rows! { assert_eq!( scheduler.not_before(self_id, peer_id, now, now), Some(now + Duration::from_secs(30)) ); }
                     }
                     ValidatorDialRole::Unmanaged => {
                         panic!("every distinct configured-validator pair must be managed")
@@ -16847,16 +16682,10 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            total_immediate, 6,
-            "four validators have six unordered pairs"
-        );
+        assertion_rows! { assert_eq!( total_immediate, 6, "four validators have six unordered pairs" ); }
         let min = *out_degrees.iter().min().expect("non-empty degrees");
         let max = *out_degrees.iter().max().expect("non-empty degrees");
-        assert!(
-            max - min <= 1,
-            "pair ownership must remain balanced: {out_degrees:?}"
-        );
+        assertion_rows! { assert!( max - min <= 1, "pair ownership must remain balanced: {out_degrees:?}" ); }
     }
 
     #[test]
@@ -16875,20 +16704,13 @@ mod tests {
         let mut preferred_scheduler = validator_scheduler(&roster, delay);
         let mut standby_scheduler = validator_scheduler(&roster, delay);
 
-        assert_eq!(
-            preferred_scheduler.not_before(preferred, standby, now, now),
-            None
-        );
+        assertion_rows! { assert_eq!( preferred_scheduler.not_before(preferred, standby, now, now), None ); }
         let deadline = standby_scheduler
             .not_before(standby, preferred, now, now)
             .expect("backup endpoint has a takeover deadline");
         assert_eq!(deadline, now + delay);
         assert!(now + delay - Duration::from_nanos(1) < deadline);
-        assert_eq!(
-            standby_scheduler.not_before(standby, preferred, deadline, now),
-            Some(deadline),
-            "takeover becomes eligible without minting another retry epoch"
-        );
+        assertion_rows! { assert_eq!( standby_scheduler.not_before(standby, preferred, deadline, now), Some(deadline), "takeover becomes eligible without minting another retry epoch" ); }
     }
 
     #[test]
@@ -16901,16 +16723,8 @@ mod tests {
 
         for self_id in &roster {
             for peer_id in roster.iter().filter(|peer_id| *peer_id != self_id) {
-                assert_eq!(
-                    first.role(self_id, peer_id),
-                    restarted.role(self_id, peer_id),
-                    "hash-map insertion order and simultaneous restart must not affect ownership"
-                );
-                assert_ne!(
-                    first.role(self_id, peer_id),
-                    first.role(peer_id, self_id),
-                    "each unordered pair has exactly one preferred endpoint"
-                );
+                assertion_rows! { assert_eq!( first.role(self_id, peer_id), restarted.role(self_id, peer_id), "hash-map insertion order and simultaneous restart must not affect ownership" ); }
+                assertion_rows! { assert_ne!( first.role(self_id, peer_id), first.role(peer_id, self_id), "each unordered pair has exactly one preferred endpoint" ); }
             }
         }
     }
@@ -16937,24 +16751,13 @@ mod tests {
             socket_addr!(192.0.2.1:2),
         ] {
             assert_eq!(scheduler.role(self_id, peer_id), role);
-            assert_eq!(
-                scheduler.not_before(self_id, peer_id, now, now),
-                first_deadline
-            );
+            assertion_rows! { assert_eq!( scheduler.not_before(self_id, peer_id, now, now), first_deadline ); }
         }
-        assert_eq!(
-            scheduler.role(self_id, &outsider),
-            ValidatorDialRole::Unmanaged,
-            "malicious gossip cannot promote an outsider into validator dial authority"
-        );
+        assertion_rows! { assert_eq!( scheduler.role(self_id, &outsider), ValidatorDialRole::Unmanaged, "malicious gossip cannot promote an outsider into validator dial authority" ); }
         let mut forged_roster: HashSet<_> = roster.iter().cloned().collect();
         forged_roster.insert(outsider.clone());
         scheduler.replace_roster(forged_roster, self_id);
-        assert_eq!(
-            scheduler.role(self_id, &outsider),
-            ValidatorDialRole::Unmanaged,
-            "runtime updates cannot expand the startup-authenticated configured subset"
-        );
+        assertion_rows! { assert_eq!( scheduler.role(self_id, &outsider), ValidatorDialRole::Unmanaged, "runtime updates cannot expand the startup-authenticated configured subset" ); }
     }
 
     #[test]
@@ -16979,17 +16782,9 @@ mod tests {
         .collect();
         scheduler.replace_roster(updated, self_id);
 
-        assert_eq!(
-            scheduler.role(self_id, removed),
-            ValidatorDialRole::Unmanaged,
-            "a removed validator immediately returns to ordinary dynamic-peer policy"
-        );
+        assertion_rows! { assert_eq!( scheduler.role(self_id, removed), ValidatorDialRole::Unmanaged, "a removed validator immediately returns to ordinary dynamic-peer policy" ); }
         assert_eq!(scheduler.not_before(self_id, removed, now, now), None);
-        assert_ne!(
-            scheduler.role(self_id, added),
-            ValidatorDialRole::Unmanaged,
-            "a configured validator added by authority enters pair ownership"
-        );
+        assertion_rows! { assert_ne!( scheduler.role(self_id, added), ValidatorDialRole::Unmanaged, "a configured validator added by authority enters pair ownership" ); }
     }
 
     #[test]
@@ -17006,10 +16801,7 @@ mod tests {
         network
             .validator_dial_scheduler
             .replace_roster(HashSet::from([self_id.clone()]), &self_id);
-        assert_eq!(
-            network.validator_dial_scheduler.role(&self_id, &peer_id),
-            ValidatorDialRole::Unmanaged
-        );
+        assertion_rows! { assert_eq!( network.validator_dial_scheduler.role(&self_id, &peer_id), ValidatorDialRole::Unmanaged ); }
 
         network.set_validator_topology(message::UpdateValidatorTopology {
             topology: HashSet::from([self_id.clone(), peer_id.clone()]),
@@ -17021,16 +16813,8 @@ mod tests {
         });
 
         assert!(network.current_topology.contains(&peer_id));
-        assert_ne!(
-            network.validator_dial_scheduler.role(&self_id, &peer_id),
-            ValidatorDialRole::Unmanaged,
-            "membership must never commit without pair ownership"
-        );
-        assert_eq!(
-            network.validator_dial_scheduler.role(&self_id, &outsider),
-            ValidatorDialRole::Unmanaged,
-            "an identity outside the same topology snapshot cannot gain dial authority"
-        );
+        assertion_rows! { assert_ne!( network.validator_dial_scheduler.role(&self_id, &peer_id), ValidatorDialRole::Unmanaged, "membership must never commit without pair ownership" ); }
+        assertion_rows! { assert_eq!( network.validator_dial_scheduler.role(&self_id, &outsider), ValidatorDialRole::Unmanaged, "an identity outside the same topology snapshot cannot gain dial authority" ); }
     }
 
     #[test]
@@ -17049,21 +16833,14 @@ mod tests {
                     None => immediate += 1,
                     Some(deadline) => {
                         assert_eq!(deadline, now + delay);
-                        assert_eq!(
-                            scheduler.not_before(self_id, peer_id, now, now),
-                            Some(deadline),
-                            "repeated reconnect triggers must coalesce on one deadline"
-                        );
+                        assertion_rows! { assert_eq!( scheduler.not_before(self_id, peer_id, now, now), Some(deadline), "repeated reconnect triggers must coalesce on one deadline" ); }
                         standby_deadlines.push(deadline);
                     }
                 }
             }
         }
 
-        assert_eq!(
-            immediate, 6,
-            "only one endpoint per pair reconnects immediately"
-        );
+        assertion_rows! { assert_eq!( immediate, 6, "only one endpoint per pair reconnects immediately" ); }
         assert_eq!(standby_deadlines.len(), 6);
     }
 
@@ -17139,18 +16916,9 @@ mod tests {
         );
         let msg = PeerMessage::new(peer, payload, 1);
 
-        assert!(
-            tx.try_send(msg.try_clone_retained().expect("synthetic clone"))
-                .is_ok()
-        );
-        assert!(
-            tx.try_send(msg.try_clone_retained().expect("synthetic clone"))
-                .is_ok()
-        );
-        assert!(matches!(
-            tx.try_send(msg),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-        ));
+        assertion_rows! { assert!( tx.try_send(msg.try_clone_retained().expect("synthetic clone")) .is_ok() ); }
+        assertion_rows! { assert!( tx.try_send(msg.try_clone_retained().expect("synthetic clone")) .is_ok() ); }
+        assertion_rows! { assert!(matches!( tx.try_send(msg), Err(tokio::sync::mpsc::error::TrySendError::Full(_)) )); }
     }
 
     #[test]
@@ -17199,10 +16967,7 @@ mod tests {
         assert_eq!(released.authenticated_via(), transport.id());
         mapped_route.tenure.cancel();
         let mut stale_release = PeerMessage::new(semantic_origin, DummyMsg, 19);
-        assert!(
-            stale_release.reattach_reply_route(mapped_route).is_err(),
-            "a retired transport tenure cannot cross a local hold/release boundary"
-        );
+        assertion_rows! { assert!( stale_release.reattach_reply_route(mapped_route).is_err(), "a retired transport tenure cannot cross a local hold/release boundary" ); }
 
         let synthetic = PeerMessage::new(transport, DummyMsg, 1);
         assert!(synthetic.reply_route().is_none());
@@ -17294,18 +17059,8 @@ mod tests {
             current_connection,
             3,
         );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(retired_connection, retired_tenure)
-                .is_none()
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(current_connection, current_tenure)
-                .is_none()
-        );
+        assertion_rows! { assert!( network .reply_route_tenures .insert(retired_connection, retired_tenure) .is_none() ); }
+        assertion_rows! { assert!( network .reply_route_tenures .insert(current_connection, current_tenure) .is_none() ); }
         network.next_reply_delivery_ordinal = 40;
         let local_target = network.self_id.clone();
 
@@ -17384,15 +17139,8 @@ mod tests {
             0,
         );
 
-        assert_eq!(
-            route_a.source_key(),
-            route_b.source_key(),
-            "many semantic origins behind one authenticated hub share fairness"
-        );
-        assert!(
-            route_a.same_tenure(&route_b),
-            "one relay tenure may authenticate several semantic origins"
-        );
+        assertion_rows! { assert_eq!( route_a.source_key(), route_b.source_key(), "many semantic origins behind one authenticated hub share fairness" ); }
+        assertion_rows! { assert!( route_a.same_tenure(&route_b), "one relay tenure may authenticate several semantic origins" ); }
         assert_ne!(route_a.source_key(), other_source.source_key());
         assert_ne!(route_a.source_key(), other_actor.source_key());
 
@@ -17410,11 +17158,7 @@ mod tests {
         ]);
         assert_eq!(hash_keys.len(), 3);
         assert_eq!(tree_keys.len(), 3);
-        assert_eq!(
-            format!("{:?}", route_a.source_key()),
-            "NetworkReplySourceKey(..)",
-            "debug output must not reveal actor or connection internals"
-        );
+        assertion_rows! { assert_eq!( format!("{:?}", route_a.source_key()), "NetworkReplySourceKey(..)", "debug output must not reveal actor or connection internals" ); }
     }
 
     #[test]
@@ -17467,57 +17211,21 @@ mod tests {
             12,
         );
 
-        assert_eq!(
-            prior.clone().source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Exact)
-        );
+        assertion_rows! { assert_eq!( prior.clone().source_update_from(&prior), Ok(NetworkReplyRouteSourceUpdate::Exact) ); }
         assert!(prior.same_tenure(&prior.clone()));
         assert!(!reconnect.same_tenure(&prior));
-        assert_eq!(
-            reconnect.source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
-        assert_eq!(
-            prior.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::Stale)
-        );
-        assert_eq!(
-            delayed_prior_delivery.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::Stale),
-            "a larger delivery ordinal cannot roll connection tenure backward"
-        );
-        assert_eq!(
-            reconnect.source_update_from(&delayed_prior_delivery),
-            Err(NetworkReplyRouteError::Stale),
-            "reconnect freshness requires both actor-global ordinals to advance"
-        );
-        assert_eq!(
-            equal_connection_ordinal_different_tenure.source_update_from(&reconnect),
-            Err(NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure),
-            "one actor-global connection ordinal cannot name two tenures"
-        );
-        assert_eq!(
-            equal_but_distinct.source_update_from(&prior),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        );
-        assert_eq!(
-            retargeted.source_update_from(&prior),
-            Err(NetworkReplyRouteError::Retargeted)
-        );
-        assert_eq!(
-            different_source.source_update_from(&prior),
-            Err(NetworkReplyRouteError::DifferentSource)
-        );
-        assert_eq!(
-            foreign.source_update_from(&prior),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        );
+        assertion_rows! { assert_eq!( reconnect.source_update_from(&prior), Ok(NetworkReplyRouteSourceUpdate::Reconnected) ); }
+        assertion_rows! { assert_eq!( prior.source_update_from(&reconnect), Err(NetworkReplyRouteError::Stale) ); }
+        assertion_rows! { assert_eq!( delayed_prior_delivery.source_update_from(&reconnect), Err(NetworkReplyRouteError::Stale), "a larger delivery ordinal cannot roll connection tenure backward" ); }
+        assertion_rows! { assert_eq!( reconnect.source_update_from(&delayed_prior_delivery), Err(NetworkReplyRouteError::Stale), "reconnect freshness requires both actor-global ordinals to advance" ); }
+        assertion_rows! { assert_eq!( equal_connection_ordinal_different_tenure.source_update_from(&reconnect), Err(NetworkReplyRouteError::EqualConnectionOrdinalDifferentTenure), "one actor-global connection ordinal cannot name two tenures" ); }
+        assertion_rows! { assert_eq!( equal_but_distinct.source_update_from(&prior), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) ); }
+        assertion_rows! { assert_eq!( retargeted.source_update_from(&prior), Err(NetworkReplyRouteError::Retargeted) ); }
+        assertion_rows! { assert_eq!( different_source.source_update_from(&prior), Err(NetworkReplyRouteError::DifferentSource) ); }
+        assertion_rows! { assert_eq!( foreign.source_update_from(&prior), Err(NetworkReplyRouteError::ForeignOwner) ); }
 
         reconnect.tenure.cancel();
-        assert_eq!(
-            reconnect.source_update_from(&prior),
-            Err(NetworkReplyRouteError::Inactive)
-        );
+        assertion_rows! { assert_eq!( reconnect.source_update_from(&prior), Err(NetworkReplyRouteError::Inactive) ); }
     }
 
     #[test]
@@ -17535,49 +17243,20 @@ mod tests {
         let retargeted = fixture.mint(other_target);
 
         assert!(prior.is_active());
-        assert_eq!(
-            prior.process_local_identity_hash(),
-            exact_clone.process_local_identity_hash(),
-            "an exact clone retains the immutable delivery identity"
-        );
-        assert_ne!(
-            prior.process_local_identity_hash(),
-            later.process_local_identity_hash(),
-            "a same-tenure redelivery receives another actor-global ordinal"
-        );
-        assert_ne!(
-            later.process_local_identity_hash(),
-            reconnected.process_local_identity_hash(),
-            "a reconnect receives another immutable delivery identity"
-        );
+        assertion_rows! { assert_eq!( prior.process_local_identity_hash(), exact_clone.process_local_identity_hash(), "an exact clone retains the immutable delivery identity" ); }
+        assertion_rows! { assert_ne!( prior.process_local_identity_hash(), later.process_local_identity_hash(), "a same-tenure redelivery receives another actor-global ordinal" ); }
+        assertion_rows! { assert_ne!( later.process_local_identity_hash(), reconnected.process_local_identity_hash(), "a reconnect receives another immutable delivery identity" ); }
         let prior_identity = prior.process_local_identity_hash();
-        assert_eq!(
-            reconnected.source_update_from(&prior),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
+        assertion_rows! { assert_eq!( reconnected.source_update_from(&prior), Ok(NetworkReplyRouteSourceUpdate::Reconnected) ); }
         assert_eq!(reconnected.source_key(), prior.source_key());
-        assert_eq!(
-            reconnected.source_key().process_local_identity_hash(),
-            prior.source_key().process_local_identity_hash(),
-            "a reconnect under one actor owner preserves the source projection"
-        );
-        assert_eq!(
-            retargeted.source_update_from(&reconnected),
-            Err(NetworkReplyRouteError::Retargeted)
-        );
+        assertion_rows! { assert_eq!( reconnected.source_key().process_local_identity_hash(), prior.source_key().process_local_identity_hash(), "a reconnect under one actor owner preserves the source projection" ); }
+        assertion_rows! { assert_eq!( retargeted.source_update_from(&reconnected), Err(NetworkReplyRouteError::Retargeted) ); }
         assert!(fixture.mark_reply_unwritable_while_delivery_active(&prior));
         assert!(prior.is_active());
-        assert!(
-            !prior.is_reply_writable(),
-            "draining test fixture preserves delivery authority but closes its writer"
-        );
+        assertion_rows! { assert!( !prior.is_reply_writable(), "draining test fixture preserves delivery authority but closes its writer" ); }
         assert!(fixture.retire(&prior));
         assert!(!prior.is_active());
-        assert_eq!(
-            prior.process_local_identity_hash(),
-            prior_identity,
-            "retirement cannot rewrite immutable delivery identity"
-        );
+        assertion_rows! { assert_eq!( prior.process_local_identity_hash(), prior_identity, "retirement cannot rewrite immutable delivery identity" ); }
 
         let foreign_delivery = PeerId::from(KeyPair::random().public_key().clone());
         let mut foreign_fixture = NetworkReplyRouteTestFixture::new(foreign_delivery);
@@ -17588,16 +17267,8 @@ mod tests {
         let mut same_peer_foreign_fixture =
             NetworkReplyRouteTestFixture::new(prior.authenticated_via().clone());
         let same_peer_foreign = same_peer_foreign_fixture.mint(prior.semantic_target().clone());
-        assert_ne!(
-            prior.source_key(),
-            same_peer_foreign.source_key(),
-            "two actor owners must not alias even for the same authenticated peer"
-        );
-        assert_ne!(
-            prior.source_key().process_local_identity_hash(),
-            same_peer_foreign.source_key().process_local_identity_hash(),
-            "the fixed-width source projection must retain opaque actor ownership"
-        );
+        assertion_rows! { assert_ne!( prior.source_key(), same_peer_foreign.source_key(), "two actor owners must not alias even for the same authenticated peer" ); }
+        assertion_rows! { assert_ne!( prior.source_key().process_local_identity_hash(), same_peer_foreign.source_key().process_local_identity_hash(), "the fixed-width source projection must retain opaque actor ownership" ); }
     }
 
     #[test]
@@ -17660,55 +17331,34 @@ mod tests {
         let mut no_op_snapshot = before_pruning.clone();
         let (retained_count, no_op_receipt) = no_op_snapshot.retain_active_with_receipt();
         assert_eq!(retained_count, 1);
-        assert!(
-            no_op_receipt.into_output(&forged_live_omission).is_none(),
-            "a receipt cannot be consumed against a caller-invented input omission"
-        );
+        assertion_rows! { assert!( no_op_receipt.into_output(&forged_live_omission).is_none(), "a receipt cannot be consumed against a caller-invented input omission" ); }
         let mut no_op_snapshot = before_pruning.clone();
         let (_, no_op_receipt) = no_op_snapshot.retain_active_with_receipt();
         let exact_no_op = no_op_receipt
             .into_output(&before_pruning)
             .expect("the receipt returns its operation-owned no-op output");
-        assert!(
-            exact_no_op.has_same_exact_history(&before_pruning),
-            "the no-op snapshot retains every exact live delivery"
-        );
+        assertion_rows! { assert!( exact_no_op.has_same_exact_history(&before_pruning), "the no-op snapshot retains every exact live delivery" ); }
 
         let (retained_count, prune_receipt) =
             routes.retain_active_with_receipt_after_snapshot(|| assert!(fixture.retire(&retired)));
-        assert_eq!(
-            retained_count, 1,
-            "a route retiring after the snapshot must remain for the next bounded pass"
-        );
+        assertion_rows! { assert_eq!( retained_count, 1, "a route retiring after the snapshot must remain for the next bounded pass" ); }
         routes = prune_receipt
             .into_output(&before_pruning)
             .expect("consume the exact first-snapshot receipt");
         assert!(!retired.is_active());
         assert!(routes.iter().any(|route| route.same_delivery(&retired)));
-        assert!(
-            routes.retired_attempts.is_empty(),
-            "the first pass must neither remove nor tombstone an unsnapshotted retirement"
-        );
+        assertion_rows! { assert!( routes.retired_attempts.is_empty(), "the first pass must neither remove nor tombstone an unsnapshotted retirement" ); }
         let before_second_pruning = routes.clone();
         let (retained_count, prune_receipt) = routes.retain_active_with_receipt();
         assert_eq!(retained_count, 0);
         routes = prune_receipt
             .into_output(&before_second_pruning)
             .expect("consume the exact second-snapshot receipt");
-        assert!(
-            routes
-                .retired_attempts
-                .get(&retired.source_key())
-                .is_some_and(|route| route.same_delivery(&retired)),
-            "the next pass must remove and tombstone the exact retired delivery"
-        );
+        assertion_rows! { assert!( routes .retired_attempts .get(&retired.source_key()) .is_some_and(|route| route.same_delivery(&retired)), "the next pass must remove and tombstone the exact retired delivery" ); }
         let collision = fixture
             .forge_equal_ordinal_different_tenure(&retired, target.clone(), hub.clone())
             .expect("forge an active capability with the retired delivery ordinal");
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(collision),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
+        assertion_rows! { assert!(matches!( NetworkReplyRoutes::try_from_route(collision), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) )); }
         assert!(routes.is_empty());
 
         let reconnected = fixture.mint_via(target, hub);
@@ -17732,9 +17382,7 @@ mod tests {
             .redeliver(&old_route)
             .expect("old tenure can deliver after the replacement was observed");
         assert!(delayed_old_route.delivery_ordinal > current_route.delivery_ordinal);
-        assert!(
-            delayed_old_route.tenure.connection_ordinal < current_route.tenure.connection_ordinal
-        );
+        assertion_rows! { assert!( delayed_old_route.tenure.connection_ordinal < current_route.tenure.connection_ordinal ); }
 
         let current = NetworkReplyRoutes::try_from_route(current_route.clone())
             .expect("current writer route set");
@@ -17742,16 +17390,8 @@ mod tests {
             .expect("delayed old-tenure observation");
 
         let mut strict_live = current.clone();
-        assert_eq!(
-            strict_live.merge(&delayed),
-            Err(NetworkReplyRouteError::Stale),
-            "strict attachment rejects a superseded tenure even at a larger delivery ordinal"
-        );
-        assert!(
-            strict_live
-                .iter()
-                .any(|route| route.same_delivery(&current_route))
-        );
+        assertion_rows! { assert_eq!( strict_live.merge(&delayed), Err(NetworkReplyRouteError::Stale), "strict attachment rejects a superseded tenure even at a larger delivery ordinal" ); }
+        assertion_rows! { assert!( strict_live .iter() .any(|route| route.same_delivery(&current_route)) ); }
 
         let mut observed_live = current.clone();
         observed_live
@@ -17762,34 +17402,20 @@ mod tests {
         assert!(fixture.retire(&old_route));
         let mut delayed_tombstone = delayed;
         assert_eq!(delayed_tombstone.retain_active(), 0);
-        assert!(
-            delayed_tombstone
-                .retired_attempts
-                .get(&delayed_old_route.source_key())
-                .is_some_and(|route| route.same_delivery(&delayed_old_route))
-        );
+        assertion_rows! { assert!( delayed_tombstone .retired_attempts .get(&delayed_old_route.source_key()) .is_some_and(|route| route.same_delivery(&delayed_old_route)) ); }
 
         let mut strict_tombstone = current.clone();
         strict_tombstone
             .merge(&delayed_tombstone)
             .expect("a stale tombstone preserves collision history without retiring the writer");
-        assert!(
-            strict_tombstone
-                .iter()
-                .any(|route| route.same_delivery(&current_route)),
-            "a lower-tenure tombstone must not erase the responsive replacement writer"
-        );
+        assertion_rows! { assert!( strict_tombstone .iter() .any(|route| route.same_delivery(&current_route)), "a lower-tenure tombstone must not erase the responsive replacement writer" ); }
         assert!(strict_tombstone.has_valid_container_shape());
 
         let mut observed_tombstone = current;
         observed_tombstone
             .merge_observed(&delayed_tombstone)
             .expect("observed tombstone uses the same joint tenure/delivery ordering");
-        assert!(
-            observed_tombstone
-                .iter()
-                .any(|route| route.same_delivery(&current_route))
-        );
+        assertion_rows! { assert!( observed_tombstone .iter() .any(|route| route.same_delivery(&current_route)) ); }
         assert!(observed_tombstone.has_valid_container_shape());
         assert!(strict_tombstone.has_same_exact_history(&observed_tombstone));
     }
@@ -17821,20 +17447,14 @@ mod tests {
         assert!(fixture.retire(&route_c));
         assert_eq!(history.retain_active(), 0);
         assert_eq!(history.retired_attempts.len(), 2);
-        assert!(
-            !history.retired_attempts.contains_key(&source_a),
-            "capacity-two A/B/C churn must evict the oldest source-A tombstone"
-        );
+        assertion_rows! { assert!( !history.retired_attempts.contains_key(&source_a), "capacity-two A/B/C churn must evict the oldest source-A tombstone" ); }
 
         let collision = fixture
             .forge_equal_ordinal_different_tenure(&route_a, target, hub_a)
             .expect("forge tenure substitution after source-A history eviction");
         assert!(route_a.equal_ordinal_different_tenure(&collision));
         assert!(!collision.is_active());
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(collision.clone()),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
+        assertion_rows! { assert!(matches!( NetworkReplyRoutes::try_from_route(collision.clone()), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) )); }
 
         let collision_source = collision.source_key();
         let unchecked_candidate = NetworkReplyRoutes {
@@ -17844,10 +17464,7 @@ mod tests {
             attempts: BTreeMap::from([(collision_source, collision)]),
             retired_attempts: BTreeMap::new(),
         };
-        assert!(matches!(
-            history.merge(&unchecked_candidate),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
+        assertion_rows! { assert!(matches!( history.merge(&unchecked_candidate), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) )); }
         assert!(history.is_empty());
     }
 
@@ -17877,22 +17494,14 @@ mod tests {
             .expect("later delivery updates only source A");
         assert_eq!(routes.len(), 1);
         assert!(routes.iter().any(|route| route.same_delivery(&later_a)));
-        assert!(matches!(
-            routes.merge(
-                &NetworkReplyRoutes::try_from_route(route_a.clone()).expect("stale live route")
-            ),
-            Err(NetworkReplyRouteError::Stale)
-        ));
+        assertion_rows! { assert!(matches!( routes.merge( &NetworkReplyRoutes::try_from_route(route_a.clone()).expect("stale live route") ), Err(NetworkReplyRouteError::Stale) )); }
 
         assert!(fixture.retire(&route_a));
         let equal_ordinal_different_tenure = fixture
             .forge_equal_ordinal_different_tenure(&later_a, target.clone(), hub_a.clone())
             .expect("adversarial fixture reuses an opaque delivery ordinal");
         assert!(later_a.equal_ordinal_different_tenure(&equal_ordinal_different_tenure));
-        assert!(matches!(
-            NetworkReplyRoutes::try_from_route(equal_ordinal_different_tenure.clone()),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
+        assertion_rows! { assert!(matches!( NetworkReplyRoutes::try_from_route(equal_ordinal_different_tenure.clone()), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) )); }
         assert_eq!(routes.len(), 1);
         assert!(routes.iter().any(|route| route.same_delivery(&later_a)));
 
@@ -17904,36 +17513,21 @@ mod tests {
             )
             .expect("a reconnect updates only its authenticated source");
         assert_eq!(routes.len(), 1);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&reconnected_a)) ); }
 
         routes
             .merge(&NetworkReplyRoutes::try_from_route(route_b.clone()).expect("source B"))
             .expect("alternate source starts an independent attempt");
         assert_eq!(routes.len(), 2);
-        assert!(matches!(
-            routes.merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C")),
-            Err(NetworkReplyRouteError::Capacity)
-        ));
+        assertion_rows! { assert!(matches!( routes.merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C")), Err(NetworkReplyRouteError::Capacity) )); }
 
         assert!(fixture.retire(&route_b));
-        assert_eq!(
-            routes.retain_active(),
-            1,
-            "owned maintenance prunes only the retired source tenure"
-        );
+        assertion_rows! { assert_eq!( routes.retain_active(), 1, "owned maintenance prunes only the retired source tenure" ); }
         routes
             .merge(&NetworkReplyRoutes::try_from_route(route_c.clone()).expect("source C"))
             .expect("retired source capacity is released before adding C");
         assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&reconnected_a)) ); }
         assert!(routes.iter().any(|route| route.same_delivery(&route_c)));
 
         let later_reconnected_a = fixture
@@ -17944,29 +17538,12 @@ mod tests {
         let foreign = foreign_fixture.mint(target.clone());
         let mut invalid = NetworkReplyRoutes::try_from_route(later_reconnected_a.clone())
             .expect("valid member of adversarial candidate");
-        assert!(
-            invalid
-                .attempts
-                .insert(foreign.source_key(), foreign.clone())
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge(&invalid),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        ));
+        assertion_rows! { assert!( invalid .attempts .insert(foreign.source_key(), foreign.clone()) .is_none() ); }
+        assertion_rows! { assert!(matches!( routes.merge(&invalid), Err(NetworkReplyRouteError::ForeignOwner) )); }
         assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a))
-        );
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&reconnected_a)) ); }
         assert!(routes.iter().any(|route| route.same_delivery(&route_c)));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a)),
-            "an invalid multi-member merge must be atomic"
-        );
+        assertion_rows! { assert!( !routes .iter() .any(|route| route.same_delivery(&later_reconnected_a)), "an invalid multi-member merge must be atomic" ); }
 
         routes
             .merge(
@@ -17979,72 +17556,31 @@ mod tests {
         let fresh_b = fixture.mint_via(target.clone(), hub_b);
         let mut mixed_observation = NetworkReplyRoutes::try_from_route(reconnected_a.clone())
             .expect("stale source A observation remains independently live");
-        assert!(
-            mixed_observation
-                .attempts
-                .insert(fresh_b.source_key(), fresh_b.clone())
-                .is_none()
-        );
-        assert!(
-            mixed_observation
-                .retired_attempts
-                .insert(route_a.source_key(), route_a.clone())
-                .is_none()
-        );
+        assertion_rows! { assert!( mixed_observation .attempts .insert(fresh_b.source_key(), fresh_b.clone()) .is_none() ); }
+        assertion_rows! { assert!( mixed_observation .retired_attempts .insert(route_a.source_key(), route_a.clone()) .is_none() ); }
         routes
             .merge_observed(&mixed_observation)
             .expect("stale or inactive A history must not poison fresh sibling B");
         assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a))
-        );
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&later_reconnected_a)) ); }
         assert!(routes.iter().any(|route| route.same_delivery(&fresh_b)));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&reconnected_a)),
-            "observed merging must not roll source A back"
-        );
+        assertion_rows! { assert!( !routes .iter() .any(|route| route.same_delivery(&reconnected_a)), "observed merging must not roll source A back" ); }
 
         let capacity_route = fixture.mint_via(
             target.clone(),
             PeerId::from(KeyPair::random().public_key().clone()),
         );
-        assert!(matches!(
-            routes.merge_observed(
-                &NetworkReplyRoutes::try_from_route(capacity_route.clone())
-                    .expect("third observed source")
-            ),
-            Err(NetworkReplyRouteError::Capacity)
-        ));
-        assert!(
-            !routes
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route)),
-            "observed capacity failure must be atomic"
-        );
+        assertion_rows! { assert!(matches!( routes.merge_observed( &NetworkReplyRoutes::try_from_route(capacity_route.clone()) .expect("third observed source") ), Err(NetworkReplyRouteError::Capacity) )); }
+        assertion_rows! { assert!( !routes .iter() .any(|route| route.same_delivery(&capacity_route)), "observed capacity failure must be atomic" ); }
 
         let newer_a = fixture
             .redeliver(&later_reconnected_a)
             .expect("newer source A delivery");
         let mut foreign_observation = NetworkReplyRoutes::try_from_route(newer_a.clone())
             .expect("valid member before foreign observed member");
-        assert!(
-            foreign_observation
-                .attempts
-                .insert(foreign.source_key(), foreign)
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge_observed(&foreign_observation),
-            Err(NetworkReplyRouteError::ForeignOwner)
-        ));
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&newer_a)),
-            "foreign observed member must reject every sibling atomically"
-        );
+        assertion_rows! { assert!( foreign_observation .attempts .insert(foreign.source_key(), foreign) .is_none() ); }
+        assertion_rows! { assert!(matches!( routes.merge_observed(&foreign_observation), Err(NetworkReplyRouteError::ForeignOwner) )); }
+        assertion_rows! { assert!( !routes.iter().any(|route| route.same_delivery(&newer_a)), "foreign observed member must reject every sibling atomically" ); }
 
         let collision = fixture
             .forge_equal_ordinal_different_tenure(
@@ -18059,20 +17595,9 @@ mod tests {
             .expect("later source B delivery");
         let mut collision_observation = NetworkReplyRoutes::try_from_route(later_b.clone())
             .expect("valid member before inactive collision tombstone");
-        assert!(
-            collision_observation
-                .retired_attempts
-                .insert(collision.source_key(), collision)
-                .is_none()
-        );
-        assert!(matches!(
-            routes.merge_observed(&collision_observation),
-            Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure)
-        ));
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&later_b)),
-            "inactive collision history must reject every sibling atomically"
-        );
+        assertion_rows! { assert!( collision_observation .retired_attempts .insert(collision.source_key(), collision) .is_none() ); }
+        assertion_rows! { assert!(matches!( routes.merge_observed(&collision_observation), Err(NetworkReplyRouteError::EqualOrdinalDifferentTenure) )); }
+        assertion_rows! { assert!( !routes.iter().any(|route| route.same_delivery(&later_b)), "inactive collision history must reject every sibling atomically" ); }
 
         let retired_newer_b = fixture
             .redeliver(&fresh_b)
@@ -18080,51 +17605,21 @@ mod tests {
         let mut retirement_observation =
             NetworkReplyRoutes::try_from_route(later_reconnected_a.clone())
                 .expect("source A keeps the observed set nonempty");
-        assert!(
-            retirement_observation
-                .attempts
-                .insert(capacity_route.source_key(), capacity_route.clone())
-                .is_none()
-        );
-        assert!(
-            retirement_observation
-                .retired_attempts
-                .insert(retired_newer_b.source_key(), retired_newer_b)
-                .is_none()
-        );
+        assertion_rows! { assert!( retirement_observation .attempts .insert(capacity_route.source_key(), capacity_route.clone()) .is_none() ); }
+        assertion_rows! { assert!( retirement_observation .retired_attempts .insert(retired_newer_b.source_key(), retired_newer_b) .is_none() ); }
         let mut strict_reconciliation = routes.clone();
         strict_reconciliation
             .merge(&retirement_observation)
             .expect("strict history merge must release tombstone capacity first");
-        assert!(
-            strict_reconciliation
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route))
-        );
-        assert!(
-            !strict_reconciliation
-                .iter()
-                .any(|route| route.same_delivery(&fresh_b))
-        );
+        assertion_rows! { assert!( strict_reconciliation .iter() .any(|route| route.same_delivery(&capacity_route)) ); }
+        assertion_rows! { assert!( !strict_reconciliation .iter() .any(|route| route.same_delivery(&fresh_b)) ); }
         routes
             .merge_observed(&retirement_observation)
             .expect("tombstone capacity release must precede a fresh sibling");
         assert_eq!(routes.len(), 2);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&later_reconnected_a))
-        );
-        assert!(
-            !routes.iter().any(|route| route.same_delivery(&fresh_b)),
-            "a later retired observation must prevent dispatch on stale live B"
-        );
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.same_delivery(&capacity_route)),
-            "fresh sibling must consume capacity released by the tombstone"
-        );
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&later_reconnected_a)) ); }
+        assertion_rows! { assert!( !routes.iter().any(|route| route.same_delivery(&fresh_b)), "a later retired observation must prevent dispatch on stale live B" ); }
+        assertion_rows! { assert!( routes .iter() .any(|route| route.same_delivery(&capacity_route)), "fresh sibling must consume capacity released by the tombstone" ); }
     }
 
     #[test]
@@ -18135,31 +17630,11 @@ mod tests {
         let semantic_target = PeerId::from(KeyPair::random().public_key().clone());
         let tenure = test_reply_tenure(&handle.reply_route_owner, delivery_peer, 35, 13);
         let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 13);
-        assert!(
-            route.is_active(),
-            "preflight observes the live request tenure"
-        );
+        assertion_rows! { assert!( route.is_active(), "preflight observes the live request tenure" ); }
 
         tenure.cancel();
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(7),
-                    peer_id: semantic_target,
-                    priority: Priority::High,
-                },
-                &route,
-                None,
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InactiveReplyRoute,
-                ..
-            })
-        ));
-        assert!(
-            progress_rx.try_recv().is_err(),
-            "the canceled occurrence must not consume actor queue or byte ownership"
-        );
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable( Post { data: DeferredProgressMsg::Lane(7), peer_id: semantic_target, priority: Priority::High, }, &route, None, ), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InactiveReplyRoute, .. }) )); }
+        assertion_rows! { assert!( progress_rx.try_recv().is_err(), "the canceled occurrence must not consume actor queue or byte ownership" ); }
     }
 
     #[test]
@@ -18188,18 +17663,10 @@ mod tests {
         let admitted = progress_rx
             .try_recv()
             .expect("reply crossed actor admission");
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Pending,
-            "actor admission is not peer-writer completion"
-        );
+        assertion_rows! { assert_eq!( completion.poll(), NetworkReplyFlushAckStatus::Pending, "actor admission is not peer-writer completion" ); }
         drop(admitted);
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Closed);
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Closed,
-            "closed completion is terminal"
-        );
+        assertion_rows! { assert_eq!( completion.poll(), NetworkReplyFlushAckStatus::Closed, "closed completion is terminal" ); }
     }
 
     #[test]
@@ -18245,11 +17712,7 @@ mod tests {
             )
             .expect("the unchanged adaptive attempt keeps its actor ticket")
             .expect("the retried reply owns one completion");
-        assert_eq!(
-            second_completion.identity().reply_writer_timeout_attempt(),
-            2,
-            "actor admission must retain the requested timeout generation in its completion identity"
-        );
+        assertion_rows! { assert_eq!( second_completion.identity().reply_writer_timeout_attempt(), 2, "actor admission must retain the requested timeout generation in its completion identity" ); }
         let second_actor_item = progress_rx.try_recv().expect("second reply actor item");
 
         let (third, third_ticket) = match handle.post_reply_recoverable_with_flush_ack_at_attempt(
@@ -18265,18 +17728,7 @@ mod tests {
             }) => (message, ticket),
             other => panic!("third reply must retain its adaptive-attempt ticket: {other:?}"),
         };
-        assert!(matches!(
-            handle.post_reply_recoverable_with_flush_ack_at_attempt(
-                third,
-                &route,
-                Some(third_ticket),
-                5,
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable_with_flush_ack_at_attempt( third, &route, Some(third_ticket), 5, ), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
         drop(second_actor_item);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
@@ -18391,10 +17843,7 @@ mod tests {
         let later_identity = later.identity();
 
         assert_eq!(first_identity.semantic_target(), &semantic_target);
-        assert_eq!(
-            first_identity.authenticated_source_peer(),
-            &authenticated_source_a
-        );
+        assertion_rows! { assert_eq!( first_identity.authenticated_source_peer(), &authenticated_source_a ); }
         assert!(first_identity.is_authenticated_via(&authenticated_source_a));
         assert_eq!(first_identity.connection_tenure_ordinal(), 31);
         assert_eq!(first_identity.delivery_ordinal(), 70);
@@ -18408,54 +17857,20 @@ mod tests {
         assert!(!first_identity.is_bound_to_delivery(&later_route));
         assert!(!first_identity.is_bound_to_tenure(&reconnected_route));
         assert!(!first_identity.is_bound_to_tenure(&other_source_route));
-        assert!(first_identity.is_bound_to_canonical_reply(&Post {
-            data: DeferredProgressMsg::Lane(80),
-            peer_id: semantic_target.clone(),
-            priority: Priority::Low,
-        }));
-        assert!(!first_identity.is_bound_to_canonical_reply(&Post {
-            data: DeferredProgressMsg::Lane(81),
-            peer_id: semantic_target.clone(),
-            priority: Priority::Low,
-        }));
+        assertion_rows! { assert!(first_identity.is_bound_to_canonical_reply(&Post { data: DeferredProgressMsg::Lane(80), peer_id: semantic_target.clone(), priority: Priority::Low, })); }
+        assertion_rows! { assert!(!first_identity.is_bound_to_canonical_reply(&Post { data: DeferredProgressMsg::Lane(81), peer_id: semantic_target.clone(), priority: Priority::Low, })); }
 
         assert_eq!(first_identity.ticket_id(), later_identity.ticket_id());
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            later_identity.canonical_request_digest()
-        );
+        assertion_rows! { assert_eq!( first_identity.canonical_request_digest(), later_identity.canonical_request_digest() ); }
         assert!(first_identity.same_ticket_identity(later_identity));
         assert!(later_identity.same_ticket_identity(first_identity));
         assert!(!first_identity.same_delivery_occurrence(later_identity));
         assert_eq!(first_identity.source_key(), later_identity.source_key());
-        assert_eq!(
-            first_identity.source_key().process_local_identity_hash(),
-            later_identity.source_key().process_local_identity_hash(),
-            "later deliveries retain one opaque authenticated-source owner"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            later_identity.process_local_route_identity_hash(),
-            "later deliveries must retain distinct exact-route identities"
-        );
-        assert_eq!(
-            first_identity.source_key(),
-            reconnected.identity().source_key(),
-            "a reconnect keeps source fairness identity while changing ticket tenure"
-        );
-        assert_eq!(
-            first_identity.source_key().process_local_identity_hash(),
-            reconnected
-                .identity()
-                .source_key()
-                .process_local_identity_hash(),
-            "a reconnect preserves the process-local source projection"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            reconnected.identity().process_local_route_identity_hash(),
-            "a reconnect replaces the exact admitted route projection"
-        );
+        assertion_rows! { assert_eq!( first_identity.source_key().process_local_identity_hash(), later_identity.source_key().process_local_identity_hash(), "later deliveries retain one opaque authenticated-source owner" ); }
+        assertion_rows! { assert_ne!( first_identity.process_local_route_identity_hash(), later_identity.process_local_route_identity_hash(), "later deliveries must retain distinct exact-route identities" ); }
+        assertion_rows! { assert_eq!( first_identity.source_key(), reconnected.identity().source_key(), "a reconnect keeps source fairness identity while changing ticket tenure" ); }
+        assertion_rows! { assert_eq!( first_identity.source_key().process_local_identity_hash(), reconnected .identity() .source_key() .process_local_identity_hash(), "a reconnect preserves the process-local source projection" ); }
+        assertion_rows! { assert_ne!( first_identity.process_local_route_identity_hash(), reconnected.identity().process_local_route_identity_hash(), "a reconnect replaces the exact admitted route projection" ); }
         assert!(!first_identity.same_ticket_identity(reconnected.identity()));
         assert!(!first_identity.same_ticket_identity(other_source.identity()));
         assert!(!first_identity.same_ticket_identity(other_payload.identity()));
@@ -18465,19 +17880,9 @@ mod tests {
             .expect("foreign identity budget geometry must be valid");
         assert!(foreign_budget_only.is_bound_to_delivery(&first_route));
         assert_eq!(first_identity.ticket_id(), foreign_budget_only.ticket_id());
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            foreign_budget_only.canonical_request_digest()
-        );
-        assert!(
-            !first_identity.same_ticket_identity(&foreign_budget_only),
-            "equal ticket facts under another opaque budget owner must not alias"
-        );
-        assert_ne!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            foreign_budget_only.process_local_writer_occurrence_identity_hash(),
-            "the writer occurrence must retain the opaque ticket-budget owner"
-        );
+        assertion_rows! { assert_eq!( first_identity.canonical_request_digest(), foreign_budget_only.canonical_request_digest() ); }
+        assertion_rows! { assert!( !first_identity.same_ticket_identity(&foreign_budget_only), "equal ticket facts under another opaque budget owner must not alias" ); }
+        assertion_rows! { assert_ne!( first_identity.process_local_writer_occurrence_identity_hash(), foreign_budget_only.process_local_writer_occurrence_identity_hash(), "the writer occurrence must retain the opaque ticket-budget owner" ); }
 
         let (
             foreign_handle,
@@ -18514,68 +17919,27 @@ mod tests {
                 .expect("foreign actor retains its admitted reply"),
         );
         assert_eq!(first_identity.ticket_id(), foreign.identity().ticket_id());
-        assert_eq!(
-            first_identity.ticket_topic(),
-            foreign.identity().ticket_topic()
-        );
-        assert_eq!(
-            first_identity.ticket_stream_wire_bytes(),
-            foreign.identity().ticket_stream_wire_bytes()
-        );
-        assert_eq!(
-            first_identity.canonical_request_digest(),
-            foreign.identity().canonical_request_digest()
-        );
+        assertion_rows! { assert_eq!( first_identity.ticket_topic(), foreign.identity().ticket_topic() ); }
+        assertion_rows! { assert_eq!( first_identity.ticket_stream_wire_bytes(), foreign.identity().ticket_stream_wire_bytes() ); }
+        assertion_rows! { assert_eq!( first_identity.canonical_request_digest(), foreign.identity().canonical_request_digest() ); }
         assert!(!first_identity.same_ticket_identity(foreign.identity()));
         assert!(!first_identity.same_delivery_occurrence(foreign.identity()));
         assert_ne!(first_identity.source_key(), foreign.identity().source_key());
-        assert_ne!(
-            first_identity.source_key().process_local_identity_hash(),
-            foreign
-                .identity()
-                .source_key()
-                .process_local_identity_hash(),
-            "the source projection must reject the same peer under another actor owner"
-        );
-        assert_ne!(
-            first_identity.process_local_route_identity_hash(),
-            foreign.identity().process_local_route_identity_hash(),
-            "the exact route projection must reject another actor owner"
-        );
+        assertion_rows! { assert_ne!( first_identity.source_key().process_local_identity_hash(), foreign .identity() .source_key() .process_local_identity_hash(), "the source projection must reject the same peer under another actor owner" ); }
+        assertion_rows! { assert_ne!( first_identity.process_local_route_identity_hash(), foreign.identity().process_local_route_identity_hash(), "the exact route projection must reject another actor owner" ); }
 
         let cloned_first_identity = first_identity.clone();
         let rebuilt_first_identity =
             NetworkReplyFlushIdentity::from_admitted_ticket(first_identity.ticket.clone())
                 .expect("the same admitted ticket can reproduce only its field projection");
-        assert!(
-            first_identity.same_delivery_occurrence(&rebuilt_first_identity),
-            "ticket and delivery fields alone intentionally ignore completion-claim identity"
-        );
+        assertion_rows! { assert!( first_identity.same_delivery_occurrence(&rebuilt_first_identity), "ticket and delivery fields alone intentionally ignore completion-claim identity" ); }
         assert!(first_identity.same_writer_flush_occurrence(&cloned_first_identity));
-        assert!(
-            !first_identity.same_writer_flush_occurrence(&rebuilt_first_identity),
-            "an independently allocated claim is not the actor's exact writer completion"
-        );
-        assert_eq!(
-            first_identity.process_local_route_identity_hash(),
-            rebuilt_first_identity.process_local_route_identity_hash(),
-            "rebuilding from the same ticket preserves only the route projection"
-        );
-        assert_eq!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            cloned_first_identity.process_local_writer_occurrence_identity_hash(),
-            "exact clones share one writer-occurrence projection"
-        );
-        assert_ne!(
-            first_identity.process_local_writer_occurrence_identity_hash(),
-            rebuilt_first_identity.process_local_writer_occurrence_identity_hash(),
-            "an independently rebuilt completion must not alias the actor's claim"
-        );
+        assertion_rows! { assert!( !first_identity.same_writer_flush_occurrence(&rebuilt_first_identity), "an independently allocated claim is not the actor's exact writer completion" ); }
+        assertion_rows! { assert_eq!( first_identity.process_local_route_identity_hash(), rebuilt_first_identity.process_local_route_identity_hash(), "rebuilding from the same ticket preserves only the route projection" ); }
+        assertion_rows! { assert_eq!( first_identity.process_local_writer_occurrence_identity_hash(), cloned_first_identity.process_local_writer_occurrence_identity_hash(), "exact clones share one writer-occurrence projection" ); }
+        assertion_rows! { assert_ne!( first_identity.process_local_writer_occurrence_identity_hash(), rebuilt_first_identity.process_local_writer_occurrence_identity_hash(), "an independently rebuilt completion must not alias the actor's claim" ); }
         assert!(first_identity.claim_writer_flush_once());
-        assert!(
-            !cloned_first_identity.claim_writer_flush_once(),
-            "a cloned exact completion cannot mint a second writer-flush claim"
-        );
+        assertion_rows! { assert!( !cloned_first_identity.claim_writer_flush_once(), "a cloned exact completion cannot mint a second writer-flush claim" ); }
     }
 
     #[test]
@@ -18602,10 +17966,7 @@ mod tests {
             .expect("a raced retirement preserves the existing no-op admission behavior");
         assert!(completion.is_none());
         assert!(!route.is_active());
-        assert!(
-            progress_rx.try_recv().is_err(),
-            "cancelled occurrence transfers no actor item"
-        );
+        assertion_rows! { assert!( progress_rx.try_recv().is_err(), "cancelled occurrence transfers no actor item" ); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -18619,20 +17980,7 @@ mod tests {
         let route = NetworkReplyRoute::new(semantic_target.clone(), Arc::clone(&tenure), 17);
         tenure.mark_draining();
 
-        assert_eq!(
-            handle
-                .post_reply_recoverable(
-                    Post {
-                        data: DeferredProgressMsg::Lane(11),
-                        peer_id: semantic_target,
-                        priority: Priority::High,
-                    },
-                    &route,
-                    None,
-                )
-                .expect("draining reply writer is an explicit no-ownership outcome"),
-            NetworkReplyAdmissionOutcome::ReplyWriterUnavailable,
-        );
+        assertion_rows! { assert_eq!( handle .post_reply_recoverable( Post { data: DeferredProgressMsg::Lane(11), peer_id: semantic_target, priority: Priority::High, }, &route, None, ) .expect("draining reply writer is an explicit no-ownership outcome"), NetworkReplyAdmissionOutcome::ReplyWriterUnavailable, ); }
         assert!(route.is_active());
         assert!(!route.is_reply_writable());
         assert!(progress_rx.try_recv().is_err());
@@ -18679,10 +18027,7 @@ mod tests {
         assert!(!flushed_control.flush());
         assert_eq!(flushed.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert_eq!(flushed.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert!(
-            flushed_identity.same_delivery_occurrence(flushed.identity()),
-            "terminal polling must not mutate the immutable completion identity"
-        );
+        assertion_rows! { assert!( flushed_identity.same_delivery_occurrence(flushed.identity()), "terminal polling must not mutate the immutable completion identity" ); }
 
         let (mut closed_control, mut closed) = NetworkReplyFlushAckTestFixture::new();
         let closed_identity = closed.identity().clone();
@@ -18723,16 +18068,8 @@ mod tests {
         assert!(first.identity().is_authenticated_via(&authenticated_source));
         assert!(first.identity().ticket_rank() >= 1);
         assert_eq!(first.identity().reply_writer_timeout_attempt(), 0);
-        assert_eq!(
-            first.identity().ticket_stream_wire_bytes(),
-            ncore::encoded_payload_len(&post.data)
-                .expect("test reply payload must have a canonical Norito encoding")
-                .max(1)
-        );
-        assert!(
-            !first.identity().same_ticket_identity(second.identity()),
-            "separate synthetic actors cannot alias an opaque ticket"
-        );
+        assertion_rows! { assert_eq!( first.identity().ticket_stream_wire_bytes(), ncore::encoded_payload_len(&post.data) .expect("test reply payload must have a canonical Norito encoding") .max(1) ); }
+        assertion_rows! { assert!( !first.identity().same_ticket_identity(second.identity()), "separate synthetic actors cannot alias an opaque ticket" ); }
         assert!(first_control.flush());
         assert!(second_control.close());
     }
@@ -18754,17 +18091,11 @@ mod tests {
 
         let mut missing_attempt_ticket = completion.identity().ticket.clone();
         missing_attempt_ticket.shape.reply_writer_timeout_attempt = None;
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(missing_attempt_ticket).is_none(),
-            "reply flush identity construction must reject a missing timeout generation"
-        );
+        assertion_rows! { assert!( NetworkReplyFlushIdentity::from_admitted_ticket(missing_attempt_ticket).is_none(), "reply flush identity construction must reject a missing timeout generation" ); }
 
         let mut broadcast_ticket = completion.identity().ticket.clone();
         broadcast_ticket.shape.broadcast = true;
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(broadcast_ticket).is_none(),
-            "reply flush identity construction must reject a broadcast-shaped ticket"
-        );
+        assertion_rows! { assert!( NetworkReplyFlushIdentity::from_admitted_ticket(broadcast_ticket).is_none(), "reply flush identity construction must reject a broadcast-shaped ticket" ); }
 
         let mut wrong_authority_ticket = completion.identity().ticket.clone();
         wrong_authority_ticket.shape.authority = Some(ProgressAuthorityIdentity::Reply(
@@ -18773,18 +18104,12 @@ mod tests {
                 .connection_tenure_ordinal()
                 .wrapping_add(1),
         ));
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(wrong_authority_ticket).is_none(),
-            "reply flush identity construction must reject the wrong shape authority"
-        );
+        assertion_rows! { assert!( NetworkReplyFlushIdentity::from_admitted_ticket(wrong_authority_ticket).is_none(), "reply flush identity construction must reject the wrong shape authority" ); }
 
         let mut wrong_source_ticket = completion.identity().ticket.clone();
         wrong_source_ticket.source.target =
             Some(PeerId::from(KeyPair::random().public_key().clone()));
-        assert!(
-            NetworkReplyFlushIdentity::from_admitted_ticket(wrong_source_ticket).is_none(),
-            "reply flush identity construction must reject the wrong authenticated source"
-        );
+        assertion_rows! { assert!( NetworkReplyFlushIdentity::from_admitted_ticket(wrong_source_ticket).is_none(), "reply flush identity construction must reject the wrong authenticated source" ); }
     }
 
     #[test]
@@ -18820,20 +18145,8 @@ mod tests {
             priority: Priority::High,
         };
 
-        assert!(matches!(
-            handle.post_reply_recoverable(post(origin_b.clone(), 0), &route_a, None),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
-        assert!(matches!(
-            foreign_handle.post_reply_recoverable(post(origin_a.clone(), 1), &route_a, None),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable(post(origin_b.clone(), 0), &route_a, None), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
+        assertion_rows! { assert!(matches!( foreign_handle.post_reply_recoverable(post(origin_a.clone(), 1), &route_a, None), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
 
         handle
             .post_reply_recoverable(post(origin_a, 2), &route_a, None)
@@ -18848,17 +18161,7 @@ mod tests {
             other => panic!("second origin behind one hub must wait at rank one: {other:?}"),
         };
         assert_eq!(route_a.source_key(), route_b.source_key());
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                post(origin_b.clone(), 3),
-                &equal_ordinal_different_tenure_b,
-                Some(ticket),
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable( post(origin_b.clone(), 3), &equal_ordinal_different_tenure_b, Some(ticket), ), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
 
         let reconnect_ticket =
             match handle.post_reply_recoverable(post(origin_b.clone(), 3), &route_b, None) {
@@ -18869,17 +18172,7 @@ mod tests {
                 }) => ticket,
                 other => panic!("same source must regain rank one after collision: {other:?}"),
             };
-        assert!(matches!(
-            handle.post_reply_recoverable(
-                post(origin_b.clone(), 3),
-                &reconnected_b,
-                Some(reconnect_ticket),
-            ),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable( post(origin_b.clone(), 3), &reconnected_b, Some(reconnect_ticket), ), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
 
         let request_ticket =
             match handle.post_reply_recoverable(post(origin_b.clone(), 4), &route_b, None) {
@@ -18890,13 +18183,7 @@ mod tests {
                 }) => ticket,
                 other => panic!("same source remains fairly queued: {other:?}"),
             };
-        assert!(matches!(
-            handle.post_reply_recoverable(post(origin_b, 5), &route_b, Some(request_ticket)),
-            Err(NetworkActorAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_reply_recoverable(post(origin_b, 5), &route_b, Some(request_ticket)), Err(NetworkActorAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
         drop(
             progress_rx
                 .try_recv()
@@ -18908,11 +18195,7 @@ mod tests {
     fn subscribe_with_filter_returns_error_when_closed() {
         let handle = NetworkBaseHandle::<DummyMsg, ChaCha20Poly1305>::closed_for_tests();
         let (tx, _rx) = mpsc::channel(1);
-        assert!(
-            handle
-                .subscribe_to_peers_messages_with_filter(tx, SubscriberFilter::All)
-                .is_err()
-        );
+        assertion_rows! { assert!( handle .subscribe_to_peers_messages_with_filter(tx, SubscriberFilter::All) .is_err() ); }
     }
 
     #[test]
@@ -19476,13 +18759,7 @@ mod tests {
             .await
             .expect("service work should enter its bounded queue");
 
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), reply_rx)
-                .await
-                .expect("safety flood must not starve service work")
-                .expect("network actor must answer inbound admission"),
-            "loopback admission should be allowed by the default test policy"
-        );
+        assertion_rows! { assert!( tokio::time::timeout(Duration::from_secs(1), reply_rx) .await .expect("safety flood must not starve service work") .expect("network actor must answer inbound admission"), "loopback admission should be allowed by the default test policy" ); }
         shutdown.send();
         tokio::time::timeout(Duration::from_secs(1), actor)
             .await
@@ -19533,10 +18810,7 @@ mod tests {
             .expect("topology flood must start")
             .expect("topology flood task must stay alive");
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !actor.is_finished(),
-            "network actor exited before shutdown was requested"
-        );
+        assertion_rows! { assert!( !actor.is_finished(), "network actor exited before shutdown was requested" ); }
 
         shutdown.send();
         let stopped_while_flooding = tokio::time::timeout(Duration::from_secs(5), &mut actor).await;
@@ -19588,17 +18862,9 @@ mod tests {
             .expect("service fixture must fit its queue");
 
         assert_eq!(network.drain_service_messages(SERVICE_MESSAGE_BUDGET), 1);
-        assert!(
-            reply_receiver
-                .try_recv()
-                .expect("admission reply must be produced before bulk work")
-        );
+        assertion_rows! { assert!( reply_receiver .try_recv() .expect("admission reply must be produced before bulk work") ); }
         assert!(network.incoming_pending.contains(&conn_id));
-        assert_eq!(
-            network.network_message_high_receiver.len(),
-            NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
-            "service pre-drain must run before any saturated high-queue batch"
-        );
+        assertion_rows! { assert_eq!( network.network_message_high_receiver.len(), NETWORK_HIGH_ACTOR_DRAIN_SATURATED, "service pre-drain must run before any saturated high-queue batch" ); }
     }
 
     #[test]
@@ -19613,24 +18879,15 @@ mod tests {
         );
         network.max_total_connections = Some(1);
         network.incoming_pending.insert(conn_id);
-        assert!(
-            network.exceeds_caps(),
-            "pending handshake must consume the cap"
-        );
+        assertion_rows! { assert!( network.exceeds_caps(), "pending handshake must consume the cap" ); }
 
         network.peer_terminated(Terminated {
             peer: Some(peer),
             conn_id,
         });
 
-        assert!(
-            !network.incoming_pending.contains(&conn_id),
-            "an authenticated connection rejected before activation must not leak its pending slot"
-        );
-        assert!(
-            !network.exceeds_caps(),
-            "the released pending slot must be available to a later connection"
-        );
+        assertion_rows! { assert!( !network.incoming_pending.contains(&conn_id), "an authenticated connection rejected before activation must not leak its pending slot" ); }
+        assertion_rows! { assert!( !network.exceeds_caps(), "the released pending slot must be available to a later connection" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -19686,14 +18943,8 @@ mod tests {
             .and_then(|by_address| by_address.get(&key))
             .cloned()
             .expect("the original reconnect schedule remains installed");
-        assert_eq!(
-            after_duplicate, first_schedule,
-            "a duplicate configured-target notice must not invoke the scheduler again; that same scheduler call owns both backoff advancement and metrics"
-        );
-        assert!(
-            network.reply_route_tenures.contains_key(&conn_id),
-            "duplicate rejection is exercised while receiver ownership keeps the terminated tenure present"
-        );
+        assertion_rows! { assert_eq!( after_duplicate, first_schedule, "a duplicate configured-target notice must not invoke the scheduler again; that same scheduler call owns both backoff advancement and metrics" ); }
+        assertion_rows! { assert!( network.reply_route_tenures.contains_key(&conn_id), "duplicate rejection is exercised while receiver ownership keeps the terminated tenure present" ); }
 
         delivery_drain.close_producer();
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -19724,10 +18975,7 @@ mod tests {
             reply,
         });
 
-        assert!(
-            !network.incoming_pending.contains(&conn_id),
-            "a requester cancelled at the admission boundary must not leak capacity"
-        );
+        assertion_rows! { assert!( !network.incoming_pending.contains(&conn_id), "a requester cancelled at the admission boundary must not leak capacity" ); }
     }
 
     #[test]
@@ -19754,14 +19002,8 @@ mod tests {
 
         let guard = InboundReservationGuard::new(733, sender);
         drop(guard);
-        assert!(matches!(
-            receiver.recv().await,
-            Some(ServiceMessage::InboundCancelled(1))
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await,
-            Ok(Some(ServiceMessage::InboundCancelled(733)))
-        ));
+        assertion_rows! { assert!(matches!( receiver.recv().await, Some(ServiceMessage::InboundCancelled(1)) )); }
+        assertion_rows! { assert!(matches!( tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await, Ok(Some(ServiceMessage::InboundCancelled(733))) )); }
     }
 
     #[test]
@@ -19798,14 +19040,7 @@ mod tests {
         }
 
         assert_eq!(network.peers.len(), 1);
-        assert_eq!(
-            network
-                .peers
-                .get(live_peer.id())
-                .expect("the admitted peer must remain connected")
-                .conn_id,
-            live_conn_id
-        );
+        assertion_rows! { assert_eq!( network .peers .get(live_peer.id()) .expect("the admitted peer must remain connected") .conn_id, live_conn_id ); }
         assert!(network.terminating_connections.is_empty());
         assert!(network.incoming_pending.is_empty());
     }
@@ -19836,19 +19071,9 @@ mod tests {
         network.disconnect_peer(old_peer.id());
         assert!(network.peers.is_empty());
         assert!(network.terminating_connections.contains(&old_conn_id));
-        assert!(
-            old_receivers.termination_requested(),
-            "disconnect must explicitly cancel a writer that may be pinned by a non-reader"
-        );
-        assert_eq!(
-            network.peer_reputations.score(old_peer.id()),
-            0,
-            "proactive disconnect must balance the accepted-generation reputation"
-        );
-        assert!(
-            network.exceeds_caps(),
-            "disconnect must not recycle a source-owner slot before actor teardown"
-        );
+        assertion_rows! { assert!( old_receivers.termination_requested(), "disconnect must explicitly cancel a writer that may be pinned by a non-reader" ); }
+        assertion_rows! { assert_eq!( network.peer_reputations.score(old_peer.id()), 0, "proactive disconnect must balance the accepted-generation reputation" ); }
+        assertion_rows! { assert!( network.exceeds_caps(), "disconnect must not recycle a source-owner slot before actor teardown" ); }
 
         let (rejected_tx, mut rejected_rx) = tokio::sync::oneshot::channel();
         network.handle_service_message(ServiceMessage::InboundAsk {
@@ -19919,12 +19144,7 @@ mod tests {
             old_conn_id,
             0,
         );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_conn_id, Arc::clone(&old_reply_tenure))
-                .is_none()
-        );
+        assertion_rows! { assert!( network .reply_route_tenures .insert(old_conn_id, Arc::clone(&old_reply_tenure)) .is_none() ); }
         network.next_reply_connection_ordinal = 1;
         network.next_reply_delivery_ordinal = 1;
         let old_reply_route = NetworkReplyRoute::new(semantic_origin.clone(), old_reply_tenure, 0);
@@ -20013,43 +19233,17 @@ mod tests {
             new_reply_tenure,
             network.next_reply_delivery_ordinal,
         );
-        assert!(
-            old_reply_route.is_active(),
-            "replacement keeps authenticated local deliveries valid until termination drains"
-        );
-        assert!(
-            !old_reply_route.is_reply_writable(),
-            "replacement closes the predecessor writer immediately"
-        );
-        assert_eq!(
-            old_reply_waiter.rank(),
-            None,
-            "replacement cancellation removes caller-held old-tenure ranks"
-        );
+        assertion_rows! { assert!( old_reply_route.is_active(), "replacement keeps authenticated local deliveries valid until termination drains" ); }
+        assertion_rows! { assert!( !old_reply_route.is_reply_writable(), "replacement closes the predecessor writer immediately" ); }
+        assertion_rows! { assert_eq!( old_reply_waiter.rank(), None, "replacement cancellation removes caller-held old-tenure ranks" ); }
         assert!(new_reply_route.is_active());
-        assert_eq!(
-            new_reply_route.source_update_from(&old_reply_route),
-            Ok(NetworkReplyRouteSourceUpdate::Reconnected)
-        );
+        assertion_rows! { assert_eq!( new_reply_route.source_update_from(&old_reply_route), Ok(NetworkReplyRouteSourceUpdate::Reconnected) ); }
         assert_eq!(new_reply_route.source_key(), old_reply_route.source_key());
         assert!(network.terminating_connections.contains(&old_conn_id));
-        assert!(
-            old_receivers.termination_requested(),
-            "the replaced connection must release any blocked writer and its progress lease"
-        );
-        assert!(
-            !new_receivers.termination_requested(),
-            "replacement must not inherit its predecessor's cancellation"
-        );
-        assert!(
-            new_receivers.try_recv_any().is_ok(),
-            "peer-owned deferred progress must remain queued on the replacement connection"
-        );
-        assert_eq!(
-            network.peer_reputations.score(peer.id()),
-            1,
-            "replacement must exchange, rather than accumulate, one live-connection score"
-        );
+        assertion_rows! { assert!( old_receivers.termination_requested(), "the replaced connection must release any blocked writer and its progress lease" ); }
+        assertion_rows! { assert!( !new_receivers.termination_requested(), "replacement must not inherit its predecessor's cancellation" ); }
+        assertion_rows! { assert!( new_receivers.try_recv_any().is_ok(), "peer-owned deferred progress must remain queued on the replacement connection" ); }
+        assertion_rows! { assert_eq!( network.peer_reputations.score(peer.id()), 1, "replacement must exchange, rather than accumulate, one live-connection score" ); }
         assert!(!network.incoming_active.contains(&old_conn_id));
         assert!(network.incoming_active.contains(&new_conn_id));
         assert!(network.exceeds_caps());
@@ -20060,25 +19254,10 @@ mod tests {
         });
         assert!(!old_reply_route.is_active());
         assert!(network.terminating_connections.is_empty());
-        assert_eq!(
-            network.peers[peer.id()].conn_id,
-            new_conn_id,
-            "stale predecessor termination must not remove the replacement"
-        );
-        assert!(
-            new_reply_route.is_active(),
-            "stale connection termination must not cancel the replacement tenure's reply route"
-        );
-        assert!(
-            network
-                .reply_route_tenures
-                .get(&new_conn_id)
-                .is_some_and(|tenure| Arc::ptr_eq(tenure, &new_reply_route.tenure))
-        );
-        assert!(
-            network.retry_backoff.is_empty(),
-            "a retired outbound connection must not reintroduce backoff while its replacement is live"
-        );
+        assertion_rows! { assert_eq!( network.peers[peer.id()].conn_id, new_conn_id, "stale predecessor termination must not remove the replacement" ); }
+        assertion_rows! { assert!( new_reply_route.is_active(), "stale connection termination must not cancel the replacement tenure's reply route" ); }
+        assertion_rows! { assert!( network .reply_route_tenures .get(&new_conn_id) .is_some_and(|tenure| Arc::ptr_eq(tenure, &new_reply_route.tenure)) ); }
+        assertion_rows! { assert!( network.retry_backoff.is_empty(), "a retired outbound connection must not reintroduce backoff while its replacement is live" ); }
         assert!(!network.exceeds_caps());
 
         network.peer_terminated(Terminated {
@@ -20088,10 +19267,7 @@ mod tests {
         assert!(network.peers.is_empty());
         assert!(network.terminating_connections.is_empty());
         assert!(network.incoming_active.is_empty());
-        assert!(
-            !new_reply_route.is_active(),
-            "replacement-connection termination cancels its exact reply route"
-        );
+        assertion_rows! { assert!( !new_reply_route.is_active(), "replacement-connection termination cancels its exact reply route" ); }
         assert!(!network.reply_route_tenures.contains_key(&new_conn_id));
         assert_eq!(network.peer_reputations.score(peer.id()), 0);
         drop((old_reply_waiter, old_reply_lease));
@@ -20147,15 +19323,7 @@ mod tests {
         let old_route = NetworkReplyRoute::new(peer.id().clone(), old_tenure, 0);
         let frame = dummy_relay_frame(peer.id().clone(), peer.id(), Priority::High);
         let mut delivered = PeerMessage::new_for_connection(peer.clone(), frame, 1, old_conn_id);
-        assert!(
-            old_senders
-                .transfer_before_send_for_test(
-                    &mut delivered,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await
-        );
+        assertion_rows! { assert!( old_senders .transfer_before_send_for_test( &mut delivered, message::Topic::Other, Priority::High, ) .await ); }
         delivered.set_reply_route(old_route.clone());
         let (_origin, _authenticated_via, _payload, _bytes, retained_route, receiver_guard) =
             delivered.into_parts_with_reply_route();
@@ -20232,12 +19400,7 @@ mod tests {
                 connection_id,
                 connection_ordinal,
             );
-            assert!(
-                actor
-                    .reply_route_tenures
-                    .insert(connection_id, Arc::clone(&tenure))
-                    .is_none()
-            );
+            assertion_rows! { assert!( actor .reply_route_tenures .insert(connection_id, Arc::clone(&tenure)) .is_none() ); }
             let route = NetworkReplyRoute::new(semantic_target, tenure, connection_ordinal);
             let authority = ProgressDeliveryAuthority::Reply(route.clone());
             let source = ActorProgressSource {
@@ -20296,24 +19459,10 @@ mod tests {
         assert_eq!(independent_waiter.rank(), Some(1));
 
         drop(first_actor);
-        assert!(
-            !first_route.is_active(),
-            "actor drop must revoke every externally retained route tenure"
-        );
-        assert_eq!(
-            first_waiter.rank(),
-            None,
-            "actor drop must remove every waiter authorized by its retired tenures"
-        );
-        assert!(
-            independent_route.is_active(),
-            "another actor's source tenure must not inherit teardown"
-        );
-        assert_eq!(
-            independent_waiter.rank(),
-            Some(1),
-            "another actor's source waiter must keep its independent rank"
-        );
+        assertion_rows! { assert!( !first_route.is_active(), "actor drop must revoke every externally retained route tenure" ); }
+        assertion_rows! { assert_eq!( first_waiter.rank(), None, "actor drop must remove every waiter authorized by its retired tenures" ); }
+        assertion_rows! { assert!( independent_route.is_active(), "another actor's source tenure must not inherit teardown" ); }
+        assertion_rows! { assert_eq!( independent_waiter.rank(), Some(1), "another actor's source waiter must keep its independent rank" ); }
 
         drop(independent_actor);
         assert!(!independent_route.is_active());
@@ -20362,15 +19511,7 @@ mod tests {
             dummy_relay_frame(network.self_id.clone(), peer.id(), Priority::High),
             1,
         );
-        assert!(
-            old_senders
-                .transfer_before_send_for_test(
-                    &mut retained_old_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await
-        );
+        assertion_rows! { assert!( old_senders .transfer_before_send_for_test( &mut retained_old_message, message::Topic::Other, Priority::High, ) .await ); }
         let (_peer, _authenticated_via, _payload, _bytes, retained_old_guard) =
             retained_old_message.into_parts();
         // Model transport teardown after the admitted message has already
@@ -20396,10 +19537,7 @@ mod tests {
             scion_supported: false,
             trust_gossip: true,
         });
-        assert!(
-            old_receivers.termination_requested(),
-            "replacement must tear down the predecessor connection"
-        );
+        assertion_rows! { assert!( old_receivers.termination_requested(), "replacement must tear down the predecessor connection" ); }
         let new_senders = new_sender_rx
             .try_recv()
             .expect("replacement receives the PeerId-keyed dispatch owner");
@@ -20408,28 +19546,10 @@ mod tests {
             dummy_relay_frame(network.self_id.clone(), peer.id(), Priority::High),
             1,
         );
-        assert!(
-            !new_senders
-                .transfer_before_send_for_test(
-                    &mut replacement_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await,
-            "a reconnect must not mint another high-lane count share while old work remains"
-        );
+        assertion_rows! { assert!( !new_senders .transfer_before_send_for_test( &mut replacement_message, message::Topic::Other, Priority::High, ) .await, "a reconnect must not mint another high-lane count share while old work remains" ); }
 
         drop(retained_old_guard);
-        assert!(
-            new_senders
-                .transfer_before_send_for_test(
-                    &mut replacement_message,
-                    message::Topic::Other,
-                    Priority::High,
-                )
-                .await,
-            "the replacement advances as soon as the prior connection's terminal guard drops"
-        );
+        assertion_rows! { assert!( new_senders .transfer_before_send_for_test( &mut replacement_message, message::Topic::Other, Priority::High, ) .await, "the replacement advances as soon as the prior connection's terminal guard drops" ); }
     }
 
     #[test]
@@ -20469,10 +19589,7 @@ mod tests {
         assert!(network.exceeds_caps());
         assert!(receivers.termination_requested());
         assert_eq!(network.peer_reputations.score(peer.id()), 0);
-        assert!(matches!(
-            peer_message_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( peer_message_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
 
         network.peer_terminated(Terminated {
             peer: Some(peer.clone()),
@@ -20480,10 +19597,7 @@ mod tests {
         });
         assert!(network.terminating_connections.is_empty());
         assert!(!network.exceeds_caps());
-        assert!(
-            network.retry_backoff.is_empty(),
-            "rejected inbound identity churn must not accumulate redial state"
-        );
+        assertion_rows! { assert!( network.retry_backoff.is_empty(), "rejected inbound identity churn must not accumulate redial state" ); }
         assert_eq!(network.peer_reputations.score(peer.id()), 0);
     }
 
@@ -20526,21 +19640,14 @@ mod tests {
             trust_gossip: true,
         });
         assert!(first_receivers.termination_requested());
-        assert!(matches!(
-            first_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( first_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
         assert!(!network.peers.contains_key(peer.id()));
         network.peer_terminated(Terminated {
             peer: Some(peer.clone()),
             conn_id: first_conn_id,
         });
 
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .install_protected_sources(HashSet::new())
-        );
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .install_protected_sources(HashSet::new()) ); }
         let second_conn_id = 82;
         network.incoming_pending.insert(second_conn_id);
         let (second_handle, second_receivers) =
@@ -20648,18 +19755,12 @@ mod tests {
             trust_gossip: true,
         });
 
-        assert!(matches!(
-            peer_message_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( peer_message_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
         assert!(receivers.termination_requested());
         assert!(network.terminating_connections.contains(&conn_id));
         assert!(!network.peers.contains_key(hub.id()));
         assert_eq!(network.current_topology, HashSet::from([validator]));
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "over-capacity hub admission must leave the prior assist selection unchanged"
-        );
+        assertion_rows! { assert!( network.relay_hub_peer.is_none(), "over-capacity hub admission must leave the prior assist selection unchanged" ); }
     }
 
     #[test]
@@ -20818,10 +19919,7 @@ mod tests {
                 stale_conn_id,
             ))
             .await;
-        assert!(
-            !network.last_active.contains_key(peer.id()),
-            "a queued predecessor message must be dropped before it mutates peer state"
-        );
+        assertion_rows! { assert!( !network.last_active.contains_key(peer.id()), "a queued predecessor message must be dropped before it mutates peer state" ); }
 
         network
             .peer_message(PeerMessage::new_for_connection(
@@ -20831,10 +19929,7 @@ mod tests {
                 current_conn_id,
             ))
             .await;
-        assert!(
-            network.last_active.contains_key(peer.id()),
-            "the exact current authenticated tenure must remain serviceable"
-        );
+        assertion_rows! { assert!( network.last_active.contains_key(peer.id()), "the exact current authenticated tenure must remain serviceable" ); }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -20875,10 +19970,7 @@ mod tests {
                 draining_conn_id,
             ))
             .await;
-        assert!(
-            network.last_active.contains_key(peer.id()),
-            "authenticated progress queued before replacement must survive the connection change"
-        );
+        assertion_rows! { assert!( network.last_active.contains_key(peer.id()), "authenticated progress queued before replacement must survive the connection change" ); }
     }
 
     fn trust_skip_count(_: &str, _: &str) -> u64 {
@@ -20928,10 +20020,7 @@ mod tests {
         let Some(network) = bare_network() else {
             return;
         };
-        assert_eq!(
-            network.topology_update_interval,
-            iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD
-        );
+        assertion_rows! { assert_eq!( network.topology_update_interval, iroha_config::parameters::defaults::network::PEER_GOSSIP_PERIOD ); }
     }
 
     #[test]
@@ -20962,17 +20051,8 @@ mod tests {
 
         network.update_topology();
 
-        assert!(
-            !network.pending_connects.is_empty(),
-            "pending connects should be scheduled for new topology peers"
-        );
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .all(|(when, _)| *when >= delay_until),
-            "scheduled connect attempts must honor startup delay"
-        );
+        assertion_rows! { assert!( !network.pending_connects.is_empty(), "pending connects should be scheduled for new topology peers" ); }
+        assertion_rows! { assert!( network .pending_connects .iter() .all(|(when, _)| *when >= delay_until), "scheduled connect attempts must honor startup delay" ); }
     }
 
     #[test]
@@ -20988,14 +20068,8 @@ mod tests {
 
         network.set_current_topology(UpdateTopology([peer_id.clone()].into_iter().collect()));
 
-        assert!(
-            network.current_topology.contains(&peer_id),
-            "topology should retain peers from update"
-        );
-        assert!(
-            network.current_topology.contains(&trusted_id),
-            "trusted observers should remain connected across topology updates"
-        );
+        assertion_rows! { assert!( network.current_topology.contains(&peer_id), "topology should retain peers from update" ); }
+        assertion_rows! { assert!( network.current_topology.contains(&trusted_id), "trusted observers should remain connected across topology updates" ); }
     }
 
     #[test]
@@ -21016,11 +20090,7 @@ mod tests {
         network.set_current_topology(UpdateTopology(oversized));
 
         assert_eq!(network.current_topology, HashSet::from([retained]));
-        assert_eq!(
-            network.relay_hub_peer,
-            Some(retained_hub),
-            "a rejected topology snapshot must not partially clear assist state"
-        );
+        assertion_rows! { assert_eq!( network.relay_hub_peer, Some(retained_hub), "a rejected topology snapshot must not partially clear assist state" ); }
         assert_eq!(network.reliable_actor_target_capacity(), 2);
     }
 
@@ -21050,11 +20120,7 @@ mod tests {
             validator_dial_roster: HashSet::from([self_id.clone(), candidate.clone()]),
         });
 
-        assert_eq!(
-            network.validator_dial_scheduler.role(&self_id, &candidate),
-            ValidatorDialRole::Unmanaged,
-            "a rejected membership snapshot must roll back its ownership roster"
-        );
+        assertion_rows! { assert_eq!( network.validator_dial_scheduler.role(&self_id, &candidate), ValidatorDialRole::Unmanaged, "a rejected membership snapshot must roll back its ownership roster" ); }
         assert!(network.pending_reply_source_authority.is_empty());
     }
 
@@ -21128,30 +20194,14 @@ mod tests {
         network.set_current_topology(UpdateTopology(HashSet::from([desired_source.clone()])));
 
         assert!(!network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([old_source.id().clone()])
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([desired_source.clone()]))
-        );
-        assert!(
-            !network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
+        assertion_rows! { assert_eq!( network.requested_topology, HashSet::from([old_source.id().clone()]) ); }
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([desired_source.clone()])) ); }
+        assertion_rows! { assert!( !network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
         assert!(old_receivers.termination_requested());
         assert!(!network.peers.contains_key(old_source.id()));
         assert!(network.pending_connects.is_empty());
         assert!(!network.retry_backoff.contains_key(old_source.id()));
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .source_credits(&desired_source, 1)
-                .is_none(),
-            "B cannot publish while A's retained route still owns the only source slot"
-        );
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .source_credits(&desired_source, 1) .is_none(), "B cannot publish while A's retained route still owns the only source slot" ); }
 
         // `request_termination` is only the writer-side signal. Model the
         // peer task's exact terminal notice as well so the actor can retire
@@ -21181,32 +20231,19 @@ mod tests {
             trust_gossip: true,
         });
         assert!(reconnect_receivers.termination_requested());
-        assert!(matches!(
-            reconnect_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( reconnect_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
         network.peer_terminated(Terminated {
             peer: Some(old_source.clone()),
             conn_id: reconnect_conn_id,
         });
-        assert!(
-            !network.retry_backoff.contains_key(old_source.id()),
-            "the obsolete outbound attempt cannot recreate A's redial state"
-        );
+        assertion_rows! { assert!( !network.retry_backoff.contains_key(old_source.id()), "the obsolete outbound attempt cannot recreate A's redial state" ); }
 
         drop(retained_route);
         assert!(network.retry_pending_reply_source_authority());
         assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([desired_source.clone()])
-        );
+        assertion_rows! { assert_eq!( network.requested_topology, HashSet::from([desired_source.clone()]) ); }
         assert!(network.current_topology.contains(&desired_source));
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
     }
 
     #[test]
@@ -21230,27 +20267,14 @@ mod tests {
 
         network.set_current_topology(UpdateTopology(HashSet::from([source_b.clone()])));
         assert!(!network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([source_b.clone()]))
-        );
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([source_b.clone()])) ); }
 
         network.set_current_topology(UpdateTopology(HashSet::from([source_a.clone()])));
         assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([source_a.clone()])
-        );
+        assertion_rows! { assert_eq!( network.requested_topology, HashSet::from([source_a.clone()]) ); }
         assert_eq!(network.current_topology, HashSet::from([source_a.clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([source_a]))
-        );
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([source_a])) ); }
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
         drop(retained_a);
     }
 
@@ -21273,15 +20297,9 @@ mod tests {
         network.set_current_topology(UpdateTopology(HashSet::from([overflow_a, overflow_b])));
 
         assert!(network.pending_reply_source_authority.is_empty());
-        assert_eq!(
-            network.requested_topology,
-            HashSet::from([retained.clone()])
-        );
+        assertion_rows! { assert_eq!( network.requested_topology, HashSet::from([retained.clone()]) ); }
         assert_eq!(network.current_topology, HashSet::from([retained.clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([retained]))
-        );
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([retained])) ); }
     }
 
     #[test]
@@ -21304,10 +20322,7 @@ mod tests {
         network.update_topology();
 
         assert_eq!(network.current_topology, HashSet::from([validator]));
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "a rejected assist refresh must not install only the hub half of the transition"
-        );
+        assertion_rows! { assert!( network.relay_hub_peer.is_none(), "a rejected assist refresh must not install only the hub half of the transition" ); }
     }
 
     #[test]
@@ -21401,27 +20416,11 @@ mod tests {
             trust_gossip: true,
         });
         assert!(first_b_receivers.termination_requested());
-        assert!(matches!(
-            first_b_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert_eq!(
-            network.pending_configured_hub_source,
-            Some(hub_b.id().clone())
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub_b.id().clone()]))
-        );
-        assert!(
-            !network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
-        assert!(
-            !network.retry_backoff.contains_key(hub_a.id()),
-            "staging B retires the stale A redial state"
-        );
+        assertion_rows! { assert!(matches!( first_b_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
+        assertion_rows! { assert_eq!( network.pending_configured_hub_source, Some(hub_b.id().clone()) ); }
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([hub_b.id().clone()])) ); }
+        assertion_rows! { assert!( !network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
+        assertion_rows! { assert!( !network.retry_backoff.contains_key(hub_a.id()), "staging B retires the stale A redial state" ); }
         network.peer_terminated(Terminated {
             peer: Some(hub_b.clone()),
             conn_id: first_b_conn_id,
@@ -21445,34 +20444,18 @@ mod tests {
             trust_gossip: true,
         });
         assert!(replayed_a_receivers.termination_requested());
-        assert!(matches!(
-            replayed_a_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert_eq!(
-            network.pending_configured_hub_source,
-            Some(hub_b.id().clone())
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub_b.id().clone()]))
-        );
+        assertion_rows! { assert!(matches!( replayed_a_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
+        assertion_rows! { assert_eq!( network.pending_configured_hub_source, Some(hub_b.id().clone()) ); }
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([hub_b.id().clone()])) ); }
         assert!(!network.peers.contains_key(hub_a.id()));
         network.peer_terminated(Terminated {
             peer: Some(hub_a.clone()),
             conn_id: replayed_a_conn_id,
         });
-        assert!(
-            !network.retry_backoff.contains_key(hub_a.id()),
-            "an obsolete authenticated A replay cannot recreate A's redial state"
-        );
+        assertion_rows! { assert!( !network.retry_backoff.contains_key(hub_a.id()), "an obsolete authenticated A replay cannot recreate A's redial state" ); }
 
         drop(retained_hub_a_route);
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
 
         let second_b_conn_id = 3_113;
         network.incoming_pending.insert(second_b_conn_id);
@@ -21494,16 +20477,9 @@ mod tests {
         assert!(!second_b_receivers.termination_requested());
         assert_eq!(network.pending_configured_hub_source, None);
         assert_eq!(network.relay_hub_peer, Some(hub_b.id().clone()));
-        assert_eq!(
-            network.current_topology,
-            HashSet::from([hub_b.id().clone()])
-        );
+        assertion_rows! { assert_eq!( network.current_topology, HashSet::from([hub_b.id().clone()]) ); }
         assert_eq!(network.peers[hub_b.id()].conn_id, second_b_conn_id);
-        assert!(
-            network
-                .inbound_frame_byte_budgets
-                .protected_source_geometry_fits()
-        );
+        assertion_rows! { assert!( network .inbound_frame_byte_budgets .protected_source_geometry_fits() ); }
     }
 
     #[test]
@@ -21550,23 +20526,7 @@ mod tests {
             ),
         ]));
 
-        assert_eq!(
-            network.peer_capabilities,
-            HashMap::from([
-                (
-                    retained_peer,
-                    message::PeerTransportCapabilities {
-                        scion_supported: true,
-                    },
-                ),
-                (
-                    outside_topology.clone(),
-                    message::PeerTransportCapabilities {
-                        scion_supported: true,
-                    },
-                ),
-            ])
-        );
+        assertion_rows! { assert_eq!( network.peer_capabilities, HashMap::from([ ( retained_peer, message::PeerTransportCapabilities { scion_supported: true, }, ), ( outside_topology.clone(), message::PeerTransportCapabilities { scion_supported: true, }, ), ]) ); }
         assert!(!network.peer_capabilities.contains_key(&omitted_peer));
         assert!(network.peer_capabilities.contains_key(&outside_topology));
 
@@ -21600,10 +20560,7 @@ mod tests {
         assert_eq!(topology_first.peer_capabilities, expected);
 
         caps_first.set_current_topology(message::UpdateTopology(HashSet::new()));
-        assert_eq!(
-            caps_first.peer_capabilities, expected,
-            "an independently ordered topology snapshot must not erase the latest capability snapshot"
-        );
+        assertion_rows! { assert_eq!( caps_first.peer_capabilities, expected, "an independently ordered topology snapshot must not erase the latest capability snapshot" ); }
     }
 
     #[test]
@@ -21618,10 +20575,7 @@ mod tests {
 
         network.set_current_topology(UpdateTopology(HashSet::new()));
 
-        assert!(
-            network.current_topology.is_empty(),
-            "empty topology updates should remain empty even with trusted observers"
-        );
+        assertion_rows! { assert!( network.current_topology.is_empty(), "empty topology updates should remain empty even with trusted observers" ); }
     }
 
     #[test]
@@ -21640,19 +20594,9 @@ mod tests {
 
         network.process_pending_connects();
 
-        assert!(
-            network.connecting_peers.is_empty(),
-            "startup delay should prevent immediate dial attempts"
-        );
-        assert_eq!(
-            network.pending_connects.len(),
-            1,
-            "connect attempt should be rescheduled"
-        );
-        assert!(
-            network.pending_connects[0].0 >= delay_until,
-            "rescheduled connect should honor startup delay"
-        );
+        assertion_rows! { assert!( network.connecting_peers.is_empty(), "startup delay should prevent immediate dial attempts" ); }
+        assertion_rows! { assert_eq!( network.pending_connects.len(), 1, "connect attempt should be rescheduled" ); }
+        assertion_rows! { assert!( network.pending_connects[0].0 >= delay_until, "rescheduled connect should honor startup delay" ); }
     }
 
     #[test]
@@ -21699,17 +20643,8 @@ mod tests {
 
         network.process_pending_connects();
 
-        assert_eq!(
-            network.connecting_peers.len(),
-            1,
-            "a due outbound dial must not create a second in-flight connection"
-        );
-        assert!(
-            network.pending_connects.iter().any(|(_, pending)| {
-                pending.id() == due.id() && pending.address() == due.address()
-            }),
-            "the capped dial must remain fairly scheduled for a later free slot"
-        );
+        assertion_rows! { assert_eq!( network.connecting_peers.len(), 1, "a due outbound dial must not create a second in-flight connection" ); }
+        assertion_rows! { assert!( network.pending_connects.iter().any(|(_, pending)| { pending.id() == due.id() && pending.address() == due.address() }), "the capped dial must remain fairly scheduled for a later free slot" ); }
     }
 
     #[test]
@@ -21732,11 +20667,7 @@ mod tests {
             .push((target_id.clone(), target_addr.clone()));
 
         assert!(network.trigger_reconnect_for_peer(&target_id));
-        assert_eq!(
-            network.connecting_peers.len(),
-            1,
-            "a missing-session reconnect must not bypass the total cap"
-        );
+        assertion_rows! { assert_eq!( network.connecting_peers.len(), 1, "a missing-session reconnect must not bypass the total cap" ); }
         assert!(network.is_scheduled(&target_id, &target_addr));
     }
 
@@ -21811,21 +20742,9 @@ mod tests {
 
     #[test]
     fn deferred_wire_counting_distinguishes_exact_maximum_from_failure() {
-        assert_eq!(
-            admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX),
-            Some(usize::MAX),
-            "an exact representable maximum is not an error sentinel"
-        );
-        assert_eq!(
-            admitted_deferred_wire_bytes(Err(ncore::Error::LengthMismatch), usize::MAX),
-            None,
-            "counting failure must be rejected even at maximum configuration"
-        );
-        assert_eq!(
-            admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX - 1),
-            None,
-            "a successfully counted oversized frame is rejected"
-        );
+        assertion_rows! { assert_eq!( admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX), Some(usize::MAX), "an exact representable maximum is not an error sentinel" ); }
+        assertion_rows! { assert_eq!( admitted_deferred_wire_bytes(Err(ncore::Error::LengthMismatch), usize::MAX), None, "counting failure must be rejected even at maximum configuration" ); }
+        assertion_rows! { assert_eq!( admitted_deferred_wire_bytes(Ok(usize::MAX), usize::MAX - 1), None, "a successfully counted oversized frame is rejected" ); }
     }
 
     #[test]
@@ -21860,10 +20779,7 @@ mod tests {
                 Some(connection_id),
                 now + Duration::from_millis(connection_id),
             );
-            assert_eq!(
-                outcome.enqueued, false,
-                "ordinary progress must never discard an already admitted safety witness"
-            );
+            assertion_rows! { assert_eq!( outcome.enqueued, false, "ordinary progress must never discard an already admitted safety witness" ); }
         }
 
         let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(20));
@@ -21882,19 +20798,10 @@ mod tests {
                 Some(connection_id),
                 now + Duration::from_millis(20 + connection_id),
             );
-            assert_eq!(
-                outcome.enqueued,
-                connection_id == 1,
-                "later progress cannot evict its admitted FIFO predecessor"
-            );
+            assertion_rows! { assert_eq!( outcome.enqueued, connection_id == 1, "later progress cannot evict its admitted FIFO predecessor" ); }
         }
         assert_eq!(queue.by_peer[&peer_id].len(), 1);
-        assert_eq!(
-            queue.by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1))
-        );
+        assertion_rows! { assert_eq!( queue.by_peer[&peer_id] .front() .map(|entry| entry.bound_connection_id), Some(Some(1)) ); }
     }
 
     #[test]
@@ -21928,30 +20835,8 @@ mod tests {
             })
             .count();
         assert_eq!(admitted_bulk, 4);
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::Consensus,
-                    Some(100),
-                    now + Duration::from_millis(100),
-                )
-                .enqueued,
-            "bulk progress must leave an isolated lane slot"
-        );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(101),
-                    now + Duration::from_millis(101),
-                )
-                .enqueued,
-            "bulk progress must leave an isolated safety slot"
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::Consensus, Some(100), now + Duration::from_millis(100), ) .enqueued, "bulk progress must leave an isolated lane slot" ); }
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::ConsensusSafety, Some(101), now + Duration::from_millis(101), ) .enqueued, "bulk progress must leave an isolated safety slot" ); }
     }
 
     #[test]
@@ -21983,29 +20868,8 @@ mod tests {
         )
         .expect("test deferred geometry must be valid");
 
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
-        assert!(
-            !queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(2),
-                    now + Duration::from_millis(2),
-                )
-                .enqueued,
-            "safety must not borrow the disjoint ordinary progress reserve"
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::ConsensusSafety, Some(1), now + Duration::from_millis(1), ) .enqueued ); }
+        assertion_rows! { assert!( !queue .enqueue( peer_id.clone(), frame(), message::Topic::ConsensusSafety, Some(2), now + Duration::from_millis(2), ) .enqueued, "safety must not borrow the disjoint ordinary progress reserve" ); }
 
         let progress = queue.enqueue(
             peer_id.clone(),
@@ -22018,19 +20882,8 @@ mod tests {
         assert_eq!(progress.overflow, 0);
         assert_eq!(queue.safety_by_peer[&peer_id].len(), 1);
         assert_eq!(queue.by_peer[&peer_id].len(), 1);
-        assert_eq!(
-            queue.safety_by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1)),
-            "the admitted safety witness must coexist with ordinary progress"
-        );
-        assert_eq!(
-            queue.by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(3))
-        );
+        assertion_rows! { assert_eq!( queue.safety_by_peer[&peer_id] .front() .map(|entry| entry.bound_connection_id), Some(Some(1)), "the admitted safety witness must coexist with ordinary progress" ); }
+        assertion_rows! { assert_eq!( queue.by_peer[&peer_id] .front() .map(|entry| entry.bound_connection_id), Some(Some(3)) ); }
     }
 
     #[test]
@@ -22050,17 +20903,7 @@ mod tests {
             )
         };
 
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::Other,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::Other, Some(1), now, ) .enqueued ); }
         let safety = queue.enqueue(
             peer_id.clone(),
             frame(),
@@ -22075,13 +20918,7 @@ mod tests {
 
         let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(2));
         assert_eq!(expired, 0);
-        assert_eq!(
-            queued
-                .iter()
-                .map(|entry| entry.bound_connection_id)
-                .collect::<Vec<_>>(),
-            vec![Some(2)]
-        );
+        assertion_rows! { assert_eq!( queued .iter() .map(|entry| entry.bound_connection_id) .collect::<Vec<_>>(), vec![Some(2)] ); }
     }
 
     #[test]
@@ -22101,35 +20938,9 @@ mod tests {
             )
         };
 
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            !queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::TxGossip,
-                    Some(2),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued,
-            "caller-selected priority must not turn gossip into protected progress"
-        );
-        assert_eq!(
-            queue.safety_by_peer[&peer_id]
-                .front()
-                .map(|entry| entry.bound_connection_id),
-            Some(Some(1))
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::ConsensusSafety, Some(1), now, ) .enqueued ); }
+        assertion_rows! { assert!( !queue .enqueue( peer_id.clone(), frame(), message::Topic::TxGossip, Some(2), now + Duration::from_millis(1), ) .enqueued, "caller-selected priority must not turn gossip into protected progress" ); }
+        assertion_rows! { assert_eq!( queue.safety_by_peer[&peer_id] .front() .map(|entry| entry.bound_connection_id), Some(Some(1)) ); }
     }
 
     #[test]
@@ -22150,36 +20961,13 @@ mod tests {
         };
 
         for generation in 1..=8 {
-            assert!(
-                queue
-                    .enqueue(
-                        peer_id.clone(),
-                        frame(Priority::High),
-                        message::Topic::ConsensusSafety,
-                        Some(generation),
-                        now + Duration::from_millis(generation),
-                    )
-                    .enqueued
-            );
+            assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(Priority::High), message::Topic::ConsensusSafety, Some(generation), now + Duration::from_millis(generation), ) .enqueued ); }
         }
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(Priority::High),
-                    message::Topic::BlockSync,
-                    Some(99),
-                    now + Duration::from_millis(9),
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(Priority::High), message::Topic::BlockSync, Some(99), now + Duration::from_millis(9), ) .enqueued ); }
 
         let (mut ordered, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(10));
         assert_eq!(expired, 0);
-        assert_eq!(
-            ordered[DEFERRED_SAFETY_BURST_MAX as usize].bound_connection_id,
-            Some(99)
-        );
+        assertion_rows! { assert_eq!( ordered[DEFERRED_SAFETY_BURST_MAX as usize].bound_connection_id, Some(99) ); }
 
         // Persisting the exact debt across a backpressured flush makes the
         // ordinary witness first on the next attempt; a new safety arrival
@@ -22191,12 +20979,7 @@ mod tests {
         }
         queue.restore_peer(peer_id.clone(), ordered);
         let (ordered_again, _) = queue.take_peer(&peer_id, now + Duration::from_millis(11));
-        assert_eq!(
-            ordered_again
-                .front()
-                .and_then(|entry| entry.bound_connection_id),
-            Some(99)
-        );
+        assertion_rows! { assert_eq!( ordered_again .front() .and_then(|entry| entry.bound_connection_id), Some(99) ); }
     }
 
     #[test]
@@ -22242,25 +21025,9 @@ mod tests {
 
         network.set_current_topology(UpdateTopology(HashSet::from([retained_peer.clone()])));
 
-        assert!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .contains_key(&retained_peer)
-        );
-        assert!(
-            !network
-                .deferred_send_queue
-                .by_peer
-                .contains_key(&removed_peer)
-        );
-        assert!(
-            !network
-                .deferred_send_queue
-                .safety_by_peer
-                .contains_key(&removed_peer),
-            "explicit topology removal is the cancellation witness for progress owned by that target"
-        );
+        assertion_rows! { assert!( network .deferred_send_queue .by_peer .contains_key(&retained_peer) ); }
+        assertion_rows! { assert!( !network .deferred_send_queue .by_peer .contains_key(&removed_peer) ); }
+        assertion_rows! { assert!( !network .deferred_send_queue .safety_by_peer .contains_key(&removed_peer), "explicit topology removal is the cancellation witness for progress owned by that target" ); }
         let retained_bytes = DeferredPeerFrameQueue::retained_wire_bytes(
             &network.deferred_send_queue.by_peer[&retained_peer],
         )
@@ -22311,10 +21078,7 @@ mod tests {
         );
         assert_eq!(outcome_one.overflow, 0);
         assert_eq!(outcome_two.overflow, 0);
-        assert_eq!(
-            outcome_three.overflow, 1,
-            "queue cap should evict oldest entry"
-        );
+        assertion_rows! { assert_eq!( outcome_three.overflow, 1, "queue cap should evict oldest entry" ); }
 
         let (queued_before_ttl, expired_before_ttl) =
             queue.take_peer(&peer_id, now + Duration::from_millis(3));
@@ -22337,10 +21101,7 @@ mod tests {
         let (queued_after_ttl, expired_after_ttl) =
             ttl_queue.take_peer(&peer_id, now + Duration::from_millis(20));
         assert_eq!(queued_after_ttl.len(), 0);
-        assert_eq!(
-            expired_after_ttl, 1,
-            "expired entries should be dropped on flush"
-        );
+        assertion_rows! { assert_eq!( expired_after_ttl, 1, "expired entries should be dropped on flush" ); }
     }
 
     #[test]
@@ -22357,25 +21118,12 @@ mod tests {
             Priority::High,
             RouteMsg::Lane,
         );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame,
-                    message::Topic::Consensus,
-                    Some(7),
-                    now,
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame, message::Topic::Consensus, Some(7), now, ) .enqueued ); }
 
         let (retained, expired) = queue.take_peer(&peer_id, now + Duration::from_secs(60));
         assert_eq!(expired, 0);
         assert_eq!(retained.len(), 1);
-        assert_eq!(
-            retained.front().and_then(|entry| entry.bound_connection_id),
-            Some(7)
-        );
+        assertion_rows! { assert_eq!( retained.front().and_then(|entry| entry.bound_connection_id), Some(7) ); }
         queue.restore_peer(peer_id.clone(), retained);
         assert_eq!(queue.remove_peer(&peer_id), 1);
         let (cancelled, expired) = queue.take_peer(&peer_id, now + Duration::from_secs(61));
@@ -22431,10 +21179,7 @@ mod tests {
         );
         assert_eq!(outcome_one.overflow, 0);
         assert_eq!(outcome_two.overflow, 0);
-        assert_eq!(
-            outcome_three.overflow, 1,
-            "byte cap should evict the oldest queued frame"
-        );
+        assertion_rows! { assert_eq!( outcome_three.overflow, 1, "byte cap should evict the oldest queued frame" ); }
 
         let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(3));
         assert_eq!(expired, 0);
@@ -22443,11 +21188,7 @@ mod tests {
             .map(|entry| entry.bound_connection_id)
             .collect();
         assert_eq!(kept_connection_bindings, vec![Some(2), Some(3)]);
-        assert!(
-            DeferredPeerFrameQueue::retained_wire_bytes(&queued)
-                .is_some_and(|retained| retained <= sample_bytes.saturating_mul(2)),
-            "retained bytes should stay within the configured cap"
-        );
+        assertion_rows! { assert!( DeferredPeerFrameQueue::retained_wire_bytes(&queued) .is_some_and(|retained| retained <= sample_bytes.saturating_mul(2)), "retained bytes should stay within the configured cap" ); }
 
         let mut oversized_queue =
             DeferredPeerFrameQueue::<Vec<u8>>::new(8, sample_bytes, Duration::from_secs(1));
@@ -22462,10 +21203,7 @@ mod tests {
         let large_bytes =
             crate::frame_queue_charge(crate::peer::data_message_wire_len(&large_frame))
                 .expect("large deferred fixture stream charge");
-        assert!(
-            large_bytes > sample_bytes,
-            "test must exercise a single frame larger than the byte cap"
-        );
+        assertion_rows! { assert!( large_bytes > sample_bytes, "test must exercise a single frame larger than the byte cap" ); }
         let oversized_outcome = oversized_queue.enqueue(
             peer_id.clone(),
             large_frame,
@@ -22473,15 +21211,7 @@ mod tests {
             Some(8),
             now + Duration::from_millis(1),
         );
-        assert_eq!(
-            oversized_outcome,
-            DeferredEnqueueOutcome {
-                expired: 0,
-                overflow: 1,
-                enqueued: false,
-            },
-            "a frame larger than the byte cap must be rejected"
-        );
+        assertion_rows! { assert_eq!( oversized_outcome, DeferredEnqueueOutcome { expired: 0, overflow: 1, enqueued: false, }, "a frame larger than the byte cap must be rejected" ); }
         let (oversized_queued, oversized_expired) =
             oversized_queue.take_peer(&peer_id, now + Duration::from_millis(2));
         assert_eq!(oversized_expired, 0);
@@ -22498,10 +21228,7 @@ mod tests {
             now + Duration::from_millis(3),
         );
         assert!(!fresh_outcome.enqueued);
-        assert!(
-            !oversized_queue.safety_by_peer.contains_key(&fresh_peer),
-            "rejecting an oversized safety frame must not allocate peer queue state"
-        );
+        assertion_rows! { assert!( !oversized_queue.safety_by_peer.contains_key(&fresh_peer), "rejecting an oversized safety frame must not allocate peer queue state" ); }
     }
 
     #[test]
@@ -22527,28 +21254,8 @@ mod tests {
         let mut queue =
             DeferredPeerFrameQueue::<DummyMsg>::new(8, byte_cap, Duration::from_secs(1));
 
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::ConsensusSafety,
-                    Some(1),
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            queue
-                .enqueue(
-                    peer_id.clone(),
-                    frame(),
-                    message::Topic::BlockSync,
-                    Some(2),
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::ConsensusSafety, Some(1), now, ) .enqueued ); }
+        assertion_rows! { assert!( queue .enqueue( peer_id.clone(), frame(), message::Topic::BlockSync, Some(2), now + Duration::from_millis(1), ) .enqueued ); }
         let replacement = queue.enqueue(
             peer_id.clone(),
             frame(),
@@ -22575,17 +21282,8 @@ mod tests {
 
         let (queued, expired) = queue.take_peer(&peer_id, now + Duration::from_millis(4));
         assert_eq!(expired, 0);
-        assert_eq!(
-            DeferredPeerFrameQueue::retained_wire_bytes(&queued),
-            Some(byte_cap)
-        );
-        assert_eq!(
-            queued
-                .iter()
-                .map(|entry| entry.bound_connection_id)
-                .collect::<Vec<_>>(),
-            vec![Some(1), Some(2)]
-        );
+        assertion_rows! { assert_eq!( DeferredPeerFrameQueue::retained_wire_bytes(&queued), Some(byte_cap) ); }
+        assertion_rows! { assert_eq!( queued .iter() .map(|entry| entry.bound_connection_id) .collect::<Vec<_>>(), vec![Some(1), Some(2)] ); }
     }
 
     #[test]
@@ -22640,14 +21338,7 @@ mod tests {
             Some(2),
             now + Duration::from_millis(2),
         );
-        assert_eq!(
-            overflow,
-            DeferredEnqueueOutcome {
-                expired: 0,
-                overflow: 1,
-                enqueued: false,
-            }
-        );
+        assertion_rows! { assert_eq!( overflow, DeferredEnqueueOutcome { expired: 0, overflow: 1, enqueued: false, } ); }
 
         assert!(queue.by_peer.contains_key(&peers[0]));
         assert!(queue.by_peer.contains_key(&peers[1]));
@@ -22709,19 +21400,13 @@ mod tests {
         assert!(queue.by_peer.contains_key(&peers[1]));
         assert!(!queue.by_peer.contains_key(&peers[2]));
 
-        assert!(
-            enqueue(&mut queue, 3, message::Topic::ConsensusSafety).enqueued,
-            "safety must use the additive reserve without evicting ordinary ownership"
-        );
+        assertion_rows! { assert!( enqueue(&mut queue, 3, message::Topic::ConsensusSafety).enqueued, "safety must use the additive reserve without evicting ordinary ownership" ); }
         let second_safety = enqueue(&mut queue, 4, message::Topic::ConsensusSafety);
         assert!(!second_safety.enqueued);
         assert_eq!(second_safety.overflow, 1);
         assert!(queue.by_peer.contains_key(&peers[0]));
         assert!(queue.by_peer.contains_key(&peers[1]));
-        assert!(
-            queue.safety_by_peer.contains_key(&peers[3]),
-            "new safety work must not discard an already admitted safety witness"
-        );
+        assertion_rows! { assert!( queue.safety_by_peer.contains_key(&peers[3]), "new safety work must not discard an already admitted safety witness" ); }
         for peer in &peers[4..=6] {
             assert!(!queue.safety_by_peer.contains_key(peer));
         }
@@ -22754,11 +21439,7 @@ mod tests {
         )
         .expect("valid aggregate deferred geometry");
         let now = tokio::time::Instant::now();
-        assert!(
-            queue
-                .enqueue(peer.clone(), frame, message::Topic::Other, Some(7), now,)
-                .enqueued
-        );
+        assertion_rows! { assert!( queue .enqueue(peer.clone(), frame, message::Topic::Other, Some(7), now,) .enqueued ); }
         assert_eq!(queue.aggregate_budget.retained_total(), frame_bytes);
 
         let (taken, expired) = queue.take_peer(&peer, now + Duration::from_millis(1));
@@ -22806,31 +21487,11 @@ mod tests {
             Priority::Low,
             DummyMsg,
         );
-        assert!(
-            network.send_frame_to_peer(&peer_id, frame, message::Topic::Other),
-            "frame should be deferred when peer session is missing"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .map(VecDeque::len),
-            Some(1),
-            "missing-session send should enqueue exactly one deferred frame"
-        );
-        assert!(
-            !network.pending_connects.is_empty() || !network.connecting_peers.is_empty(),
-            "missing-session defer should schedule reconnect work"
-        );
-        assert!(
-            deferred_send_enqueued_count() >= deferred_before.saturating_add(1),
-            "deferred send counter should increment"
-        );
-        assert!(
-            session_reconnect_total() >= reconnect_before.saturating_add(1),
-            "reconnect counter should increment"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer(&peer_id, frame, message::Topic::Other), "frame should be deferred when peer session is missing" ); }
+        assertion_rows! { assert_eq!( network .deferred_send_queue .by_peer .get(&peer_id) .map(VecDeque::len), Some(1), "missing-session send should enqueue exactly one deferred frame" ); }
+        assertion_rows! { assert!( !network.pending_connects.is_empty() || !network.connecting_peers.is_empty(), "missing-session defer should schedule reconnect work" ); }
+        assertion_rows! { assert!( deferred_send_enqueued_count() >= deferred_before.saturating_add(1), "deferred send counter should increment" ); }
+        assertion_rows! { assert!( session_reconnect_total() >= reconnect_before.saturating_add(1), "reconnect counter should increment" ); }
     }
 
     #[test]
@@ -22848,17 +21509,9 @@ mod tests {
             DummyMsg,
         );
 
-        assert!(
-            !network.send_frame_to_peer(&peer_id, frame, message::Topic::Other),
-            "a target outside the admitted topology must be rejected"
-        );
+        assertion_rows! { assert!( !network.send_frame_to_peer(&peer_id, frame, message::Topic::Other), "a target outside the admitted topology must be rejected" ); }
         assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
-        assert!(
-            !network
-                .deferred_send_queue
-                .safety_by_peer
-                .contains_key(&peer_id)
-        );
+        assertion_rows! { assert!( !network .deferred_send_queue .safety_by_peer .contains_key(&peer_id) ); }
     }
 
     #[test]
@@ -22911,29 +21564,16 @@ mod tests {
             Priority::High,
             DummyMsg,
         );
-        assert!(
-            network.send_frame_to_peer(&peer_id, frame, message::Topic::Consensus),
-            "bounded admission should retain missing-session consensus progress"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer(&peer_id, frame, message::Topic::Consensus), "bounded admission should retain missing-session consensus progress" ); }
         let entries = network
             .deferred_send_queue
             .by_peer
             .get(&peer_id)
             .expect("missing-session consensus progress should be retained");
         assert_eq!(entries.len(), 1);
-        assert_eq!(
-            entries.front().and_then(|entry| entry.bound_connection_id),
-            None
-        );
-        assert_eq!(
-            deferred_send_enqueued_count(),
-            deferred_before.saturating_add(1),
-            "retaining consensus progress should increment the deferred-send counter"
-        );
-        assert!(
-            session_reconnect_total() >= reconnect_before.saturating_add(1),
-            "missing-session consensus sends should schedule reconnect work"
-        );
+        assertion_rows! { assert_eq!( entries.front().and_then(|entry| entry.bound_connection_id), None ); }
+        assertion_rows! { assert_eq!( deferred_send_enqueued_count(), deferred_before.saturating_add(1), "retaining consensus progress should increment the deferred-send counter" ); }
+        assertion_rows! { assert!( session_reconnect_total() >= reconnect_before.saturating_add(1), "missing-session consensus sends should schedule reconnect work" ); }
     }
 
     #[test]
@@ -22965,10 +21605,7 @@ mod tests {
             Priority::High,
             RouteMsg::Lane,
         );
-        assert!(
-            network.send_frame_to_peer(&peer_id, lane, message::Topic::Consensus),
-            "consensus traffic is reliable progress"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer(&peer_id, lane, message::Topic::Consensus), "consensus traffic is reliable progress" ); }
 
         let control = RelayMessage::new(
             network.self_id.clone(),
@@ -22977,20 +21614,14 @@ mod tests {
             Priority::High,
             RouteMsg::Control,
         );
-        assert!(
-            !network.send_frame_to_peer(&peer_id, control, message::Topic::Control),
-            "general control must stay lossy when no authenticated session exists"
-        );
+        assertion_rows! { assert!( !network.send_frame_to_peer(&peer_id, control, message::Topic::Control), "general control must stay lossy when no authenticated session exists" ); }
         let entries = network
             .deferred_send_queue
             .by_peer
             .get(&peer_id)
             .expect("consensus frame should remain retained");
         assert_eq!(entries.len(), 1);
-        assert!(matches!(
-            entries.front().map(|entry| entry.frame.payload),
-            Some(RouteMsg::Lane)
-        ));
+        assertion_rows! { assert!(matches!( entries.front().map(|entry| entry.frame.payload), Some(RouteMsg::Lane) )); }
     }
 
     #[test]
@@ -23033,18 +21664,7 @@ mod tests {
             Priority::High,
             DeferredProgressMsg::Chunk(1),
         );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    occupied,
-                    message::Topic::ConsensusChunk,
-                    None,
-                    now,
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( network .deferred_send_queue .enqueue( peer_id.clone(), occupied, message::Topic::ConsensusChunk, None, now, ) .enqueued ); }
 
         let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
         let actor_lease = actor_budget
@@ -23063,27 +21683,10 @@ mod tests {
             .dispatch_reliable_actor_message(admitted)
             .expect_err("peer mailbox admission must not retire actor ownership");
         assert_eq!(actor_budget.retained().total, 1);
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .map_or(0, VecDeque::len),
-            1,
-            "actor-owned progress must not duplicate itself into deferred ownership"
-        );
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("synthetic writer must receive actor-owned progress")
-                .payload,
-            DeferredProgressMsg::Lane(99)
-        );
+        assertion_rows! { assert_eq!( network .deferred_send_queue .by_peer .get(&peer_id) .map_or(0, VecDeque::len), 1, "actor-owned progress must not duplicate itself into deferred ownership" ); }
+        assertion_rows! { assert_eq!( receivers .try_recv_any_and_acknowledge_flush() .expect("synthetic writer must receive actor-owned progress") .payload, DeferredProgressMsg::Lane(99) ); }
 
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "only a successful writer flush may retire actor ownership"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "only a successful writer flush may retire actor ownership" ); }
         assert_eq!(actor_budget.retained().total, 0);
     }
 
@@ -23128,23 +21731,10 @@ mod tests {
             .expect_err("peer-writer admission alone cannot complete the reply");
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
         tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("peer writer receives and flushes the exact reply")
-                .payload,
-            DeferredProgressMsg::Lane(77)
-        );
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::Pending,
-            "only the network actor may publish its observed writer flush"
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("peer writer receives and flushes the exact reply") .payload, DeferredProgressMsg::Lane(77) ); }
+        assertion_rows! { assert_eq!( completion.poll(), NetworkReplyFlushAckStatus::Pending, "only the network actor may publish its observed writer flush" ); }
 
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "a ready flush acknowledgement must win at the exact deadline"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "a ready flush acknowledgement must win at the exact deadline" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert!(route.is_reply_writable());
@@ -23186,21 +21776,12 @@ mod tests {
         let retained = network
             .dispatch_reliable_actor_message(admitted)
             .expect_err("peer-writer admission awaits completion");
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("old writer publishes the exact full-flush witness")
-                .payload,
-            DeferredProgressMsg::Lane(82)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("old writer publishes the exact full-flush witness") .payload, DeferredProgressMsg::Lane(82) ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
 
         tenure.cancel();
         assert!(!route.is_active());
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an already-published exact flush must win route retirement"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "an already-published exact flush must win route retirement" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
@@ -23243,13 +21824,7 @@ mod tests {
         let retained = network
             .dispatch_reliable_actor_message(admitted)
             .expect_err("old peer writer owns the exact occurrence");
-        assert_eq!(
-            old_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("old writer publishes the exact full-flush witness")
-                .payload,
-            DeferredProgressMsg::Lane(83)
-        );
+        assertion_rows! { assert_eq!( old_receivers .try_recv_any_and_acknowledge_flush() .expect("old writer publishes the exact full-flush witness") .payload, DeferredProgressMsg::Lane(83) ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
 
         let (replacement_handle, replacement_receivers) =
@@ -23263,30 +21838,13 @@ mod tests {
             true,
         );
         tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an already-published exact flush must win replacement and deadline observation"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "an already-published exact flush must win replacement and deadline observation" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
+        assertion_rows! { assert_eq!( network .peers .get(&delivery_peer) .expect("replacement remains current") .conn_id, replacement_connection_id ); }
 
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, old_connection_id),
-            "an obsolete timeout cannot terminate the replacement after flush"
-        );
+        assertion_rows! { assert!( !network.expire_reply_writer_occurrence(&route, old_connection_id), "an obsolete timeout cannot terminate the replacement after flush" ); }
         assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
+        assertion_rows! { assert!( !network .terminating_connections .contains(&replacement_connection_id) ); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -23329,20 +21887,7 @@ mod tests {
             .expect_err("peer-writer admission awaits completion");
 
         tokio::time::advance(network.reply_writer_flush_timeout).await;
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        peer_receivers
-                            .try_recv_any_and_acknowledge_flush()
-                            .expect("writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(85)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe a deadline-gap flush"
-        );
+        assertion_rows! { assert!( network .dispatch_reliable_actor_message_inner(retained, || { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("writer publishes after the optimistic poll") .payload, DeferredProgressMsg::Lane(85) ); }) .is_ok(), "the terminal fence must observe a deadline-gap flush" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert!(route.is_reply_writable());
         assert!(!peer_receivers.termination_requested());
@@ -23398,37 +21943,13 @@ mod tests {
             replacement_handle,
             true,
         );
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        old_receivers
-                            .try_recv_consensus_and_acknowledge_flush()
-                            .expect("old writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(86)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe a replacement-gap flush"
-        );
+        assertion_rows! { assert!( network .dispatch_reliable_actor_message_inner(retained, || { assert_eq!( old_receivers .try_recv_consensus_and_acknowledge_flush() .expect("old writer publishes after the optimistic poll") .payload, DeferredProgressMsg::Lane(86) ); }) .is_ok(), "the terminal fence must observe a replacement-gap flush" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert!(route.is_reply_writable());
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
+        assertion_rows! { assert_eq!( network .peers .get(&delivery_peer) .expect("replacement remains current") .conn_id, replacement_connection_id ); }
         assert!(!old_receivers.termination_requested());
         assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
+        assertion_rows! { assert!( !network .terminating_connections .contains(&replacement_connection_id) ); }
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
 
@@ -23470,20 +21991,7 @@ mod tests {
 
         tenure.cancel();
         assert!(!route.is_active());
-        assert!(
-            network
-                .dispatch_reliable_actor_message_inner(retained, || {
-                    assert_eq!(
-                        peer_receivers
-                            .try_recv_any_and_acknowledge_flush()
-                            .expect("writer publishes after the optimistic poll")
-                            .payload,
-                        DeferredProgressMsg::Lane(87)
-                    );
-                })
-                .is_ok(),
-            "the terminal fence must observe an inactive-route-gap flush"
-        );
+        assertion_rows! { assert!( network .dispatch_reliable_actor_message_inner(retained, || { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("writer publishes after the optimistic poll") .payload, DeferredProgressMsg::Lane(87) ); }) .is_ok(), "the terminal fence must observe an inactive-route-gap flush" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert!(!peer_receivers.termination_requested());
         assert!(!network.terminating_connections.contains(&connection_id));
@@ -23501,10 +22009,7 @@ mod tests {
             },
         )]);
         assert!(ready_sender.send(()).is_ok());
-        assert!(exact_reply_flush_wins_terminal_fence(
-            &mut ready,
-            Some(&exact_target)
-        ));
+        assertion_rows! { assert!(exact_reply_flush_wins_terminal_fence( &mut ready, Some(&exact_target) )); }
         assert!(ready.is_empty());
 
         let (late_sender, late_receiver) = tokio::sync::oneshot::channel();
@@ -23514,15 +22019,9 @@ mod tests {
                 receiver: late_receiver,
             },
         )]);
-        assert!(!exact_reply_flush_wins_terminal_fence(
-            &mut late,
-            Some(&exact_target)
-        ));
+        assertion_rows! { assert!(!exact_reply_flush_wins_terminal_fence( &mut late, Some(&exact_target) )); }
         assert!(late.is_empty());
-        assert!(
-            late_sender.send(()).is_err(),
-            "a writer which loses the terminal close cannot publish success"
-        );
+        assertion_rows! { assert!( late_sender.send(()).is_err(), "a writer which loses the terminal close cannot publish success" ); }
 
         let (topology_sender, topology_receiver) = tokio::sync::oneshot::channel();
         let mut topology = HashMap::from([(
@@ -23533,18 +22032,8 @@ mod tests {
         )]);
         assert!(!exact_reply_flush_wins_terminal_fence(&mut topology, None));
         assert_eq!(topology.len(), 1);
-        assert!(
-            topology_sender.send(()).is_ok(),
-            "topology traffic must not enter the exact-reply terminal fence"
-        );
-        assert!(matches!(
-            topology
-                .get_mut(&exact_target)
-                .expect("topology receiver remains owned")
-                .receiver
-                .try_recv(),
-            Ok(())
-        ));
+        assertion_rows! { assert!( topology_sender.send(()).is_ok(), "topology traffic must not enter the exact-reply terminal fence" ); }
+        assertion_rows! { assert!(matches!( topology .get_mut(&exact_target) .expect("topology receiver remains owned") .receiver .try_recv(), Ok(()) )); }
     }
 
     #[tokio::test(start_paused = true)]
@@ -23587,13 +22076,7 @@ mod tests {
 
         tenure.cancel();
         assert!(!route.is_active());
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer publishes while the cancelled item is queued")
-                .payload,
-            DeferredProgressMsg::Lane(88)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("writer publishes while the cancelled item is queued") .payload, DeferredProgressMsg::Lane(88) ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
         assert_eq!(pending.release_cancelled_targets(), 1);
         assert_eq!(pending.len(), 0);
@@ -23641,13 +22124,7 @@ mod tests {
         let mut pending = ReliableActorPending::new(4);
         pending.push_back(retained);
 
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer publishes while the shutdown-owned item is queued")
-                .payload,
-            DeferredProgressMsg::Lane(89)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("writer publishes while the shutdown-owned item is queued") .payload, DeferredProgressMsg::Lane(89) ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
         drop(pending);
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
@@ -23712,26 +22189,12 @@ mod tests {
                 replacement_handle,
                 true,
             );
-            assert!(
-                network.dispatch_reliable_actor_message(retained).is_ok(),
-                "an empty or closed acknowledgement cannot retain a stale exact route"
-            );
+            assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "an empty or closed acknowledgement cannot retain a stale exact route" ); }
             assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Closed);
             assert!(!route.is_reply_writable());
-            assert_eq!(
-                network
-                    .peers
-                    .get(&delivery_peer)
-                    .expect("replacement remains current")
-                    .conn_id,
-                replacement_connection_id
-            );
+            assertion_rows! { assert_eq!( network .peers .get(&delivery_peer) .expect("replacement remains current") .conn_id, replacement_connection_id ); }
             assert!(!replacement_receivers.termination_requested());
-            assert!(
-                !network
-                    .terminating_connections
-                    .contains(&replacement_connection_id)
-            );
+            assertion_rows! { assert!( !network .terminating_connections .contains(&replacement_connection_id) ); }
             assert_eq!(handle.network_actor_progress_budget.retained(), 0);
             drop(old_receivers);
         }
@@ -23777,15 +22240,8 @@ mod tests {
 
         tokio::time::advance(network.reply_writer_flush_timeout).await;
         drop(peer_receivers);
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "an expired occurrence must not evade timeout via a closed writer receiver"
-        );
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::TimedOut,
-            "only a published successful flush may win at the deadline"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "an expired occurrence must not evade timeout via a closed writer receiver" ); }
+        assertion_rows! { assert_eq!( completion.poll(), NetworkReplyFlushAckStatus::TimedOut, "only a published successful flush may win at the deadline" ); }
         assert!(!route.is_reply_writable());
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
@@ -23838,13 +22294,7 @@ mod tests {
             .expect_err("attempt one owns twice the base timeout");
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Pending);
         assert!(route.is_reply_writable());
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("writer flushes between base and doubled deadline")
-                .payload,
-            DeferredProgressMsg::Lane(81)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("writer flushes between base and doubled deadline") .payload, DeferredProgressMsg::Lane(81) ); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::Flushed);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
@@ -23852,19 +22302,9 @@ mod tests {
 
     #[test]
     fn adaptive_reply_timeout_scaling_handles_extreme_duration_without_panicking() {
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::from_millis(1), 32),
-            Duration::from_millis(1_u64 << 32),
-            "u8 attempts must not saturate merely because a u32 multiplier cannot encode them"
-        );
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::MAX, 1),
-            Duration::MAX
-        );
-        assert_eq!(
-            scaled_reply_writer_flush_timeout(Duration::from_millis(u64::MAX), u8::MAX),
-            Duration::MAX
-        );
+        assertion_rows! { assert_eq!( scaled_reply_writer_flush_timeout(Duration::from_millis(1), 32), Duration::from_millis(1_u64 << 32), "u8 attempts must not saturate merely because a u32 multiplier cannot encode them" ); }
+        assertion_rows! { assert_eq!( scaled_reply_writer_flush_timeout(Duration::MAX, 1), Duration::MAX ); }
+        assertion_rows! { assert_eq!( scaled_reply_writer_flush_timeout(Duration::from_millis(u64::MAX), u8::MAX), Duration::MAX ); }
         let now = tokio::time::Instant::now();
         let deadline = ExactReplyWriterDeadline {
             admitted_at: now,
@@ -23913,12 +22353,7 @@ mod tests {
         );
         let tenure =
             test_reply_tenure(&network.reply_route_owner, delivery_peer, connection_id, 33);
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
+        assertion_rows! { assert!( network .reply_route_tenures .insert(connection_id, Arc::clone(&tenure)) .is_none() ); }
         let route = NetworkReplyRoute::new(semantic_target.clone(), tenure, 48);
         let mut completion = handle
             .post_reply_recoverable_with_flush_ack(
@@ -23932,10 +22367,7 @@ mod tests {
             )
             .expect("reply enters actor ownership")
             .expect("new reply admission returns one completion");
-        assert!(
-            handle.network_actor_progress_budget.retained() > 0,
-            "actor admission must retain the exact reply bytes"
-        );
+        assertion_rows! { assert!( handle.network_actor_progress_budget.retained() > 0, "actor admission must retain the exact reply bytes" ); }
         let admitted = progress_rx.try_recv().expect("admitted reply actor item");
         let retained = network
             .dispatch_reliable_actor_message(admitted)
@@ -23950,20 +22382,10 @@ mod tests {
         assert!(!peer_receivers.termination_requested());
 
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(
-            network.dispatch_reliable_actor_message(retained).is_ok(),
-            "expired occurrence must release the actor owner"
-        );
+        assertion_rows! { assert!( network.dispatch_reliable_actor_message(retained).is_ok(), "expired occurrence must release the actor owner" ); }
         assert_eq!(completion.poll(), NetworkReplyFlushAckStatus::TimedOut);
-        assert_eq!(
-            completion.poll(),
-            NetworkReplyFlushAckStatus::TimedOut,
-            "timeout completion must remain terminal and never become flushed"
-        );
-        assert!(
-            route.is_active(),
-            "delivery authority drains separately from writer authority"
-        );
+        assertion_rows! { assert_eq!( completion.poll(), NetworkReplyFlushAckStatus::TimedOut, "timeout completion must remain terminal and never become flushed" ); }
+        assertion_rows! { assert!( route.is_active(), "delivery authority drains separately from writer authority" ); }
         assert!(!route.is_reply_writable());
         assert!(peer_receivers.termination_requested());
         assert!(network.terminating_connections.contains(&connection_id));
@@ -24032,23 +22454,11 @@ mod tests {
         assert!(!peer_receivers.termination_requested());
         assert!(handle.network_actor_progress_budget.retained() > 0);
 
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("drain the prefilled topology writer slot")
-                .payload,
-            DeferredProgressMsg::Lane(1)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("drain the prefilled topology writer slot") .payload, DeferredProgressMsg::Lane(1) ); }
         let retained = network
             .dispatch_reliable_actor_message(retained)
             .expect_err("writer admission still awaits its flush");
-        assert_eq!(
-            peer_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("flush the topology actor occurrence")
-                .payload,
-            DeferredProgressMsg::Lane(79)
-        );
+        assertion_rows! { assert_eq!( peer_receivers .try_recv_any_and_acknowledge_flush() .expect("flush the topology actor occurrence") .payload, DeferredProgressMsg::Lane(79) ); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
     }
@@ -24068,12 +22478,7 @@ mod tests {
             old_connection_id,
             34,
         );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(old_connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
+        assertion_rows! { assert!( network .reply_route_tenures .insert(old_connection_id, Arc::clone(&tenure)) .is_none() ); }
         let route = NetworkReplyRoute::new(semantic_target, tenure, 49);
         let (replacement_handle, replacement_receivers) =
             crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
@@ -24086,25 +22491,11 @@ mod tests {
             true,
         );
 
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, old_connection_id),
-            "a stale timeout must not remove a replacement connection"
-        );
+        assertion_rows! { assert!( !network.expire_reply_writer_occurrence(&route, old_connection_id), "a stale timeout must not remove a replacement connection" ); }
         assert!(!route.is_reply_writable());
-        assert_eq!(
-            network
-                .peers
-                .get(&delivery_peer)
-                .expect("replacement remains current")
-                .conn_id,
-            replacement_connection_id
-        );
+        assertion_rows! { assert_eq!( network .peers .get(&delivery_peer) .expect("replacement remains current") .conn_id, replacement_connection_id ); }
         assert!(!replacement_receivers.termination_requested());
-        assert!(
-            !network
-                .terminating_connections
-                .contains(&replacement_connection_id)
-        );
+        assertion_rows! { assert!( !network .terminating_connections .contains(&replacement_connection_id) ); }
     }
 
     #[tokio::test(start_paused = true)]
@@ -24121,12 +22512,7 @@ mod tests {
             connection_id,
             35,
         );
-        assert!(
-            network
-                .reply_route_tenures
-                .insert(connection_id, Arc::clone(&tenure))
-                .is_none()
-        );
+        assertion_rows! { assert!( network .reply_route_tenures .insert(connection_id, Arc::clone(&tenure)) .is_none() ); }
         let route = NetworkReplyRoute::new(semantic_target, tenure, 50);
         let (peer_handle, peer_receivers) =
             crate::peer::handles::test_peer_handle::<WireMessage<DeferredProgressMsg>>(1);
@@ -24142,14 +22528,8 @@ mod tests {
         assert!(network.expire_reply_writer_occurrence(&route, connection_id));
         let terminating_after_first = network.terminating_connections.len();
         let pending_connects_after_first = network.pending_connects.len();
-        assert!(
-            !network.expire_reply_writer_occurrence(&route, connection_id),
-            "the same timeout cannot cancel its connection twice"
-        );
-        assert_eq!(
-            network.terminating_connections.len(),
-            terminating_after_first
-        );
+        assertion_rows! { assert!( !network.expire_reply_writer_occurrence(&route, connection_id), "the same timeout cannot cancel its connection twice" ); }
+        assertion_rows! { assert_eq!( network.terminating_connections.len(), terminating_after_first ); }
         assert_eq!(network.pending_connects.len(), pending_connects_after_first);
         assert!(peer_receivers.termination_requested());
         assert!(!route.is_reply_writable());
@@ -24207,13 +22587,7 @@ mod tests {
         let retained = network
             .dispatch_reliable_actor_message(retained)
             .expect_err("writer admission must retain the actor lease until flush");
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("replacement writer connection receives the retained intent")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
+        assertion_rows! { assert_eq!( receivers .try_recv_any_and_acknowledge_flush() .expect("replacement writer connection receives the retained intent") .payload, DeferredProgressMsg::Lane(7) ); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(actor_budget.retained().total, 0);
     }
@@ -24268,17 +22642,8 @@ mod tests {
         let retained = network
             .dispatch_reliable_actor_message(retained)
             .expect_err("closed old acknowledgement must retry on the replacement writer");
-        assert_eq!(
-            new_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("replacement writer receives exactly one retry")
-                .payload,
-            DeferredProgressMsg::Lane(17)
-        );
-        assert!(matches!(
-            new_receivers.try_recv_any(),
-            Err(TryRecvError::Empty)
-        ));
+        assertion_rows! { assert_eq!( new_receivers .try_recv_any_and_acknowledge_flush() .expect("replacement writer receives exactly one retry") .payload, DeferredProgressMsg::Lane(17) ); }
+        assertion_rows! { assert!(matches!( new_receivers.try_recv_any(), Err(TryRecvError::Empty) )); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(actor_budget.retained().total, 0);
     }
@@ -24318,22 +22683,14 @@ mod tests {
             ));
         }
 
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            0,
-            "mailbox admission is not yet a writer flush"
-        );
+        assertion_rows! { assert_eq!( network.retry_reliable_actor_messages(&mut pending, 2), 0, "mailbox admission is not yet a writer flush" ); }
         assert_eq!(pending.len(), 2);
         assert_eq!(actor_budget.retained().total, 2);
         let delivered = receivers
             .try_recv_any_and_acknowledge_flush()
             .expect("responsive peer writer receives the retained progress frame");
         assert_eq!(delivered.payload, DeferredProgressMsg::Lane(2));
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            1,
-            "the responsive writer flush must complete behind a partitioned source"
-        );
+        assertion_rows! { assert_eq!( network.retry_reliable_actor_messages(&mut pending, 2), 1, "the responsive writer flush must complete behind a partitioned source" ); }
         assert_eq!(pending.len(), 1);
         assert_eq!(actor_budget.retained().total, 1);
     }
@@ -24417,19 +22774,9 @@ mod tests {
             live_lease,
         ));
 
-        assert_eq!(
-            network.retry_reliable_actor_messages(&mut pending, 2),
-            0,
-            "one retained retry is serviced before the live source receives the next RR rank, but writer admission is not completion"
-        );
+        assertion_rows! { assert_eq!( network.retry_reliable_actor_messages(&mut pending, 2), 0, "one retained retry is serviced before the live source receives the next RR rank, but writer admission is not completion" ); }
         assert_eq!(pending.len(), 2);
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("responsive source must reach the peer queue")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
+        assertion_rows! { assert_eq!( receivers .try_recv_any_and_acknowledge_flush() .expect("responsive source must reach the peer queue") .payload, DeferredProgressMsg::Lane(2) ); }
         assert_eq!(network.retry_reliable_actor_messages(&mut pending, 2), 1);
         assert_eq!(pending.len(), 1);
     }
@@ -24470,13 +22817,7 @@ mod tests {
             .dispatch_reliable_actor_message(retained)
             .expect_err("writer admission still awaits a flush acknowledgement");
         assert_eq!(actor_budget.retained().total, 1);
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("peer writer owns the retried progress frame")
-                .payload,
-            DeferredProgressMsg::Lane(9)
-        );
+        assertion_rows! { assert_eq!( receivers .try_recv_any_and_acknowledge_flush() .expect("peer writer owns the retried progress frame") .payload, DeferredProgressMsg::Lane(9) ); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(actor_budget.retained().total, 0);
     }
@@ -24503,24 +22844,7 @@ mod tests {
         network.current_topology = HashSet::from([blocked_peer.clone(), live_peer]);
         network.deferred_send_queue =
             DeferredPeerFrameQueue::new(1, usize::MAX, Duration::from_secs(60));
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    blocked_peer.clone(),
-                    RelayMessage::new(
-                        network.self_id.clone(),
-                        RelayTarget::Direct(blocked_peer.clone()),
-                        DEFAULT_RELAY_TTL,
-                        Priority::High,
-                        DeferredProgressMsg::Lane(1),
-                    ),
-                    message::Topic::Consensus,
-                    None,
-                    tokio::time::Instant::now(),
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( network .deferred_send_queue .enqueue( blocked_peer.clone(), RelayMessage::new( network.self_id.clone(), RelayTarget::Direct(blocked_peer.clone()), DEFAULT_RELAY_TTL, Priority::High, DeferredProgressMsg::Lane(1), ), message::Topic::Consensus, None, tokio::time::Instant::now(), ) .enqueued ); }
 
         let actor_budget = NetworkActorByteBudget::new(1, 0).expect("test actor owner");
         let admitted = AdmittedNetworkMessage::new(
@@ -24535,13 +22859,7 @@ mod tests {
         let retained = network
             .dispatch_reliable_actor_message(admitted)
             .expect_err("the saturated target must remain in the broadcast cursor");
-        assert_eq!(
-            receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("the live peer writer receives the first fanout attempt")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
+        assertion_rows! { assert_eq!( receivers .try_recv_any_and_acknowledge_flush() .expect("the live peer writer receives the first fanout attempt") .payload, DeferredProgressMsg::Lane(2) ); }
 
         let (prefilled, _) = network
             .deferred_send_queue
@@ -24561,24 +22879,10 @@ mod tests {
             .dispatch_reliable_actor_message(retained)
             .expect_err("new target writer admission still awaits its flush");
         assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert_eq!(
-            blocked_receivers
-                .try_recv_any_and_acknowledge_flush()
-                .expect("only the previously unavailable target receives the retry")
-                .payload,
-            DeferredProgressMsg::Lane(2)
-        );
+        assertion_rows! { assert_eq!( blocked_receivers .try_recv_any_and_acknowledge_flush() .expect("only the previously unavailable target receives the retry") .payload, DeferredProgressMsg::Lane(2) ); }
         assert!(network.dispatch_reliable_actor_message(retained).is_ok());
         assert_eq!(actor_budget.retained().total, 0);
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&blocked_peer)
-                .map_or(0, VecDeque::len),
-            0,
-            "actor-owned retry must never duplicate into the deferred queue"
-        );
+        assertion_rows! { assert_eq!( network .deferred_send_queue .by_peer .get(&blocked_peer) .map_or(0, VecDeque::len), 0, "actor-owned retry must never duplicate into the deferred queue" ); }
     }
 
     #[test]
@@ -24648,12 +22952,7 @@ mod tests {
         let first_live = progress_rx
             .try_recv()
             .expect("responsive target receives the first broadcast");
-        assert_eq!(
-            first_live
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&live_peer)
-        );
+        assertion_rows! { assert_eq!( first_live .progress_source() .and_then(|source| source.target.as_ref()), Some(&live_peer) ); }
         drop(first_live);
 
         let (second_ticket, second_rank) = match handle.broadcast_recoverable(broadcast(2), None) {
@@ -24671,12 +22970,7 @@ mod tests {
         let second_live = progress_rx
             .try_recv()
             .expect("blocked target must not prevent later responsive fanout");
-        assert_eq!(
-            second_live
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&live_peer)
-        );
+        assertion_rows! { assert_eq!( second_live .progress_source() .and_then(|source| source.target.as_ref()), Some(&live_peer) ); }
         drop(second_live);
 
         drop(direct_lease);
@@ -24721,27 +23015,14 @@ mod tests {
         handle
             .broadcast_recoverable(broadcast(1), None)
             .expect("identical canonical retry shares the existing owner");
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( progress_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
         let distinct_ticket = match handle.broadcast_recoverable(broadcast(2), None) {
             Err(NetworkBroadcastAdmissionError::Backpressured {
                 ticket, rank: 1, ..
             }) => ticket,
             _ => panic!("distinct digest must retain independent target ownership"),
         };
-        assert!(matches!(
-            handle.post_recoverable(
-                Post {
-                    data: DeferredProgressMsg::Lane(1),
-                    peer_id: target,
-                    priority: Priority::High,
-                },
-                None,
-            ),
-            Err(NetworkActorAdmissionError::Backpressured { .. })
-        ));
+        assertion_rows! { assert!(matches!( handle.post_recoverable( Post { data: DeferredProgressMsg::Lane(1), peer_id: target, priority: Priority::High, }, None, ), Err(NetworkActorAdmissionError::Backpressured { .. }) )); }
         drop(first);
         handle
             .broadcast_recoverable(broadcast(2), Some(distinct_ticket))
@@ -24823,10 +23104,7 @@ mod tests {
             Err(NetworkBroadcastAdmissionError::Backpressured { ticket, .. }) => ticket,
             _ => panic!("an old target snapshot must not acquire an added membership"),
         };
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( progress_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
         let added_residual = match handle.broadcast_recoverable(
             Broadcast {
                 data: DeferredProgressMsg::Lane(9),
@@ -24840,12 +23118,7 @@ mod tests {
         let added_child = progress_rx
             .try_recv()
             .expect("fresh fanout includes the newly accepted membership");
-        assert_eq!(
-            added_child
-                .progress_source()
-                .and_then(|source| source.target.as_ref()),
-            Some(&added)
-        );
+        assertion_rows! { assert_eq!( added_child .progress_source() .and_then(|source| source.target.as_ref()), Some(&added) ); }
         drop((added_child, added_residual));
         let removed = {
             let mut shared = handle
@@ -24906,10 +23179,7 @@ mod tests {
         handle
             .broadcast_recoverable(message, Some(old_ticket))
             .expect("delayed removed-tenure retry is an exact cancellation no-op");
-        assert!(matches!(
-            progress_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( progress_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty) )); }
         drop(new_child);
     }
 
@@ -25001,26 +23271,10 @@ mod tests {
             _ => panic!("a requested topology is not actor-accepted authority"),
         };
         assert!(empty_ticket.awaiting_topology_snapshot());
-        assert_eq!(
-            empty_ticket.pending_targets(),
-            0,
-            "no target count is invented before actor topology acceptance"
-        );
+        assertion_rows! { assert_eq!( empty_ticket.pending_targets(), 0, "no target count is invented before actor topology acceptance" ); }
         let (other_handle, _safety_rx, _progress_rx, _high_rx, _low_rx) =
             handle_with_network_receivers::<DeferredProgressMsg>();
-        assert!(matches!(
-            other_handle.broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(1),
-                    priority: Priority::High,
-                },
-                Some(empty_ticket),
-            ),
-            Err(NetworkBroadcastAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( other_handle.broadcast_recoverable( Broadcast { data: DeferredProgressMsg::Lane(1), priority: Priority::High, }, Some(empty_ticket), ), Err(NetworkBroadcastAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
         let original_state = handle
             .network_actor_progress_budget
             .state
@@ -25074,10 +23328,7 @@ mod tests {
             .try_recv()
             .expect("exact target child remains live for the close race");
         drop(closed_owned_progress_rx);
-        assert!(matches!(
-            closed_owned_handle.broadcast_recoverable(closed_owned_message, None),
-            Err(NetworkBroadcastAdmissionError::Closed { .. })
-        ));
+        assertion_rows! { assert!(matches!( closed_owned_handle.broadcast_recoverable(closed_owned_message, None), Err(NetworkBroadcastAdmissionError::Closed { .. }) )); }
         drop(closed_owned_child);
 
         let target = PeerId::from(KeyPair::random().public_key().clone());
@@ -25128,29 +23379,14 @@ mod tests {
             _ => panic!("blocked target must return an aggregate with one live waiter"),
         };
         assert_eq!(nonempty_ticket.pending_targets(), 1);
-        assert!(matches!(
-            other_handle.broadcast_recoverable(
-                Broadcast {
-                    data: DeferredProgressMsg::Lane(12),
-                    priority: Priority::High,
-                },
-                Some(nonempty_ticket),
-            ),
-            Err(NetworkBroadcastAdmissionError::Rejected {
-                reason: NetworkActorAdmissionRejection::InvalidTicket,
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( other_handle.broadcast_recoverable( Broadcast { data: DeferredProgressMsg::Lane(12), priority: Priority::High, }, Some(nonempty_ticket), ), Err(NetworkBroadcastAdmissionError::Rejected { reason: NetworkActorAdmissionRejection::InvalidTicket, .. }) )); }
         let original_state = handle
             .network_actor_progress_budget
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(original_state.waiter_count, 0);
-        assert_eq!(
-            original_state.retained_items, 1,
-            "invalid aggregate cleanup must leave the direct owner intact"
-        );
+        assertion_rows! { assert_eq!( original_state.retained_items, 1, "invalid aggregate cleanup must leave the direct owner intact" ); }
         drop(original_state);
         drop(direct_lease);
         assert_eq!(handle.network_actor_progress_budget.retained(), 0);
@@ -25198,11 +23434,7 @@ mod tests {
         );
         network.current_topology.insert(validator.clone());
 
-        assert_eq!(
-            network.reliable_broadcast_targets(),
-            Some(VecDeque::from([validator])),
-            "an arbitrary authenticated observer is not part of the protocol fanout snapshot"
-        );
+        assertion_rows! { assert_eq!( network.reliable_broadcast_targets(), Some(VecDeque::from([validator])), "an arbitrary authenticated observer is not part of the protocol fanout snapshot" ); }
         assert!(!network.current_topology.contains(&observer));
     }
 
@@ -25228,14 +23460,8 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "successful flush should remove the peer queue"
-        );
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "successful flush should remove the peer queue" ); }
         let received = receivers
             .try_recv_high_control()
             .expect("unbound frame should be sent to the current peer session");
@@ -25268,15 +23494,9 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
         assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "stale entries should be dropped instead of restored"
-        );
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "stale entries should be dropped instead of restored" ); }
     }
 
     #[test]
@@ -25296,36 +23516,10 @@ mod tests {
             handle,
             true,
         );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    RelayMessage::new(
-                        network.self_id.clone(),
-                        RelayTarget::Direct(peer_id.clone()),
-                        DEFAULT_RELAY_TTL,
-                        Priority::High,
-                        DeferredProgressMsg::Lane(7),
-                    ),
-                    message::Topic::Consensus,
-                    Some(7),
-                    tokio::time::Instant::now(),
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( network .deferred_send_queue .enqueue( peer_id.clone(), RelayMessage::new( network.self_id.clone(), RelayTarget::Direct(peer_id.clone()), DEFAULT_RELAY_TTL, Priority::High, DeferredProgressMsg::Lane(7), ), message::Topic::Consensus, Some(7), tokio::time::Instant::now(), ) .enqueued ); }
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert_eq!(
-            receivers
-                .try_recv_any()
-                .expect("reliable frame bound to the old connection must reach the replacement")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
+        assertion_rows! { assert_eq!( receivers .try_recv_any() .expect("reliable frame bound to the old connection must reach the replacement") .payload, DeferredProgressMsg::Lane(7) ); }
     }
 
     #[test]
@@ -25364,10 +23558,7 @@ mod tests {
             now + Duration::from_millis(1),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Backpressured(9)
-        ));
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Backpressured(9) )); }
         let entries = network
             .deferred_send_queue
             .by_peer
@@ -25404,84 +23595,17 @@ mod tests {
         insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 10, handle, true);
 
         let now = tokio::time::Instant::now();
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    relay_frame(
-                        network.self_id.clone(),
-                        &peer_id,
-                        Priority::High,
-                        DeferredProgressMsg::Safety(1),
-                    ),
-                    message::Topic::ConsensusSafety,
-                    None,
-                    now,
-                )
-                .enqueued
-        );
-        assert!(
-            network
-                .deferred_send_queue
-                .enqueue(
-                    peer_id.clone(),
-                    relay_frame(
-                        network.self_id.clone(),
-                        &peer_id,
-                        Priority::High,
-                        DeferredProgressMsg::BlockSync(2),
-                    ),
-                    message::Topic::BlockSync,
-                    None,
-                    now + Duration::from_millis(1),
-                )
-                .enqueued
-        );
+        assertion_rows! { assert!( network .deferred_send_queue .enqueue( peer_id.clone(), relay_frame( network.self_id.clone(), &peer_id, Priority::High, DeferredProgressMsg::Safety(1), ), message::Topic::ConsensusSafety, None, now, ) .enqueued ); }
+        assertion_rows! { assert!( network .deferred_send_queue .enqueue( peer_id.clone(), relay_frame( network.self_id.clone(), &peer_id, Priority::High, DeferredProgressMsg::BlockSync(2), ), message::Topic::BlockSync, None, now + Duration::from_millis(1), ) .enqueued ); }
 
-        assert_eq!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Backpressured(10)
-        );
-        assert!(matches!(
-            receivers.try_recv_high_control(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::BlockSync(2),
-                ..
-            })
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "the successfully posted progress witness must leave the deferred queue"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .safety_by_peer
-                .get(&peer_id)
-                .map(VecDeque::len),
-            Some(1),
-            "the blocked safety frame must retain exact ownership"
-        );
+        assertion_rows! { assert_eq!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Backpressured(10) ); }
+        assertion_rows! { assert!(matches!( receivers.try_recv_high_control(), Ok(RelayMessage { payload: DeferredProgressMsg::BlockSync(2), .. }) )); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "the successfully posted progress witness must leave the deferred queue" ); }
+        assertion_rows! { assert_eq!( network .deferred_send_queue .safety_by_peer .get(&peer_id) .map(VecDeque::len), Some(1), "the blocked safety frame must retain exact ownership" ); }
 
-        assert!(matches!(
-            receivers.try_recv_consensus_safety(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::Safety(0),
-                ..
-            })
-        ));
-        assert_eq!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        );
-        assert!(matches!(
-            receivers.try_recv_consensus_safety(),
-            Ok(RelayMessage {
-                payload: DeferredProgressMsg::Safety(1),
-                ..
-            })
-        ));
+        assertion_rows! { assert!(matches!( receivers.try_recv_consensus_safety(), Ok(RelayMessage { payload: DeferredProgressMsg::Safety(0), .. }) )); }
+        assertion_rows! { assert_eq!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed ); }
+        assertion_rows! { assert!(matches!( receivers.try_recv_consensus_safety(), Ok(RelayMessage { payload: DeferredProgressMsg::Safety(1), .. }) )); }
     }
 
     #[test]
@@ -25504,14 +23628,7 @@ mod tests {
             .expect("test peer queue prefill should succeed");
         insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 55, handle);
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "full live peer queue should defer the retry"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "full live peer queue should defer the retry" ); }
 
         let connection_binding = network
             .deferred_send_queue
@@ -25519,11 +23636,7 @@ mod tests {
             .get(&peer_id)
             .and_then(|entries| entries.back())
             .map(|entry| entry.bound_connection_id);
-        assert_eq!(
-            connection_binding,
-            Some(Some(55)),
-            "live-session retry must remain tied to the connection that backpressured"
-        );
+        assertion_rows! { assert_eq!( connection_binding, Some(Some(55)), "live-session retry must remain tied to the connection that backpressured" ); }
     }
 
     #[test]
@@ -25546,11 +23659,7 @@ mod tests {
             .expect("test peer queue prefill should succeed");
         insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 56, handle);
 
-        assert!(network.send_frame_to_peer(
-            &peer_id,
-            dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-            message::Topic::Other,
-        ));
+        assertion_rows! { assert!(network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, )); }
         assert!(network.deferred_send_queue.retry_members.contains(&peer_id));
         let _prefill = receivers
             .try_recv_high_control()
@@ -25558,10 +23667,7 @@ mod tests {
 
         network.retry_deferred_frames();
 
-        assert!(
-            receivers.try_recv_high_control().is_ok(),
-            "the retry clock must deliver retained work without another outbound post"
-        );
+        assertion_rows! { assert!( receivers.try_recv_high_control().is_ok(), "the retry clock must deliver retained work without another outbound post" ); }
         assert!(!network.deferred_send_queue.by_peer.contains_key(&peer_id));
         assert!(!network.deferred_send_queue.retry_members.contains(&peer_id));
     }
@@ -25588,19 +23694,10 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
         assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "expired deferred entries should be removed during flush"
-        );
-        assert!(
-            deferred_send_dropped_count() >= dropped_before.saturating_add(1),
-            "expired flush should increment the deferred-drop counter"
-        );
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "expired deferred entries should be removed during flush" ); }
+        assertion_rows! { assert!( deferred_send_dropped_count() >= dropped_before.saturating_add(1), "expired flush should increment the deferred-drop counter" ); }
     }
 
     #[test]
@@ -25623,18 +23720,8 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be posted after queued frames flush"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "successful send should leave no deferred queue"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "current frame should be posted after queued frames flush" ); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "successful send should leave no deferred queue" ); }
         let first = receivers
             .try_recv_other()
             .expect("queued frame should be posted first");
@@ -25682,14 +23769,7 @@ mod tests {
             now + Duration::from_millis(1),
         );
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be deferred when deferred flush hits backpressure"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "current frame should be deferred when deferred flush hits backpressure" ); }
         let entries = network
             .deferred_send_queue
             .by_peer
@@ -25739,40 +23819,17 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "current frame should be deferred after flush removes a closed session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed deferred flush should remove the peer"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "current frame should be deferred after flush removes a closed session" ); }
+        assertion_rows! { assert!( !network.peers.contains_key(&peer_id), "closed deferred flush should remove the peer" ); }
         let entries = network
             .deferred_send_queue
             .by_peer
             .get(&peer_id)
             .expect("both unsent frames should be queued for the next session");
         assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.bound_connection_id.is_none())
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.frame.priority)
-                .collect::<Vec<_>>(),
-            vec![Priority::Low, Priority::High]
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "closed-session flush should schedule reconnect work"
-        );
+        assertion_rows! { assert!( entries .iter() .all(|entry| entry.bound_connection_id.is_none()) ); }
+        assertion_rows! { assert_eq!( entries .iter() .map(|entry| entry.frame.priority) .collect::<Vec<_>>(), vec![Priority::Low, Priority::High] ); }
+        assertion_rows! { assert!( !network.pending_connects.is_empty(), "closed-session flush should schedule reconnect work" ); }
     }
 
     #[test]
@@ -25799,10 +23856,7 @@ mod tests {
             now + Duration::from_millis(1),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::PeerMissing
-        ));
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::PeerMissing )); }
         let connection_bindings: Vec<Option<ConnectionId>> = network
             .deferred_send_queue
             .by_peer
@@ -25811,11 +23865,7 @@ mod tests {
             .iter()
             .map(|entry| entry.bound_connection_id)
             .collect();
-        assert_eq!(
-            connection_bindings,
-            vec![None, Some(77)],
-            "unposted frames should stay queued in their original order"
-        );
+        assertion_rows! { assert_eq!( connection_bindings, vec![None, Some(77)], "unposted frames should stay queued in their original order" ); }
     }
 
     #[test]
@@ -25852,34 +23902,17 @@ mod tests {
             now + Duration::from_millis(1),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::PeerMissing
-        ));
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed peer handle should remove the peer"
-        );
-        assert!(
-            !network.incoming_active.contains(&88),
-            "closed peer handle should clear incoming activity"
-        );
-        assert!(
-            !network.last_active.contains_key(&peer_id),
-            "closed peer handle should clear last-active state"
-        );
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::PeerMissing )); }
+        assertion_rows! { assert!( !network.peers.contains_key(&peer_id), "closed peer handle should remove the peer" ); }
+        assertion_rows! { assert!( !network.incoming_active.contains(&88), "closed peer handle should clear incoming activity" ); }
+        assertion_rows! { assert!( !network.last_active.contains_key(&peer_id), "closed peer handle should clear last-active state" ); }
         let entries = network
             .deferred_send_queue
             .by_peer
             .get(&peer_id)
             .expect("all unsent deferred frames should be restored for a future session");
         assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.bound_connection_id.is_none()),
-            "all unsent entries must be unbound after the old session is removed"
-        );
+        assertion_rows! { assert!( entries .iter() .all(|entry| entry.bound_connection_id.is_none()), "all unsent entries must be unbound after the old session is removed" ); }
     }
 
     #[test]
@@ -25910,32 +23943,10 @@ mod tests {
             )]),
         );
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "closed live peer should defer the retry for a future session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "closed peer handle should remove the live peer"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .and_then(|entries| entries.front())
-                .map(|entry| entry.bound_connection_id),
-            Some(None),
-            "retry should not be tied to the closed transport tenure"
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "closed live peer should schedule reconnect work when it remains in topology"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "closed live peer should defer the retry for a future session" ); }
+        assertion_rows! { assert!( !network.peers.contains_key(&peer_id), "closed peer handle should remove the live peer" ); }
+        assertion_rows! { assert_eq!( network .deferred_send_queue .by_peer .get(&peer_id) .and_then(|entries| entries.front()) .map(|entry| entry.bound_connection_id), Some(None), "retry should not be tied to the closed transport tenure" ); }
+        assertion_rows! { assert!( !network.pending_connects.is_empty(), "closed live peer should schedule reconnect work when it remains in topology" ); }
     }
 
     #[test]
@@ -25965,22 +23976,10 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "capability-skipped frames should not be restored"
-        );
-        assert!(
-            network.peers.contains_key(&peer_id),
-            "capability skip should not drop an otherwise live peer"
-        );
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "capability skip metric should increment"
-        );
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "capability-skipped frames should not be restored" ); }
+        assertion_rows! { assert!( network.peers.contains_key(&peer_id), "capability skip should not drop an otherwise live peer" ); }
+        assertion_rows! { assert!( trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1), "capability skip metric should increment" ); }
     }
 
     #[test]
@@ -26010,19 +24009,10 @@ mod tests {
             tokio::time::Instant::now(),
         );
 
-        assert!(matches!(
-            network.flush_deferred_frames_for_peer(&peer_id),
-            DeferredFlushOutcome::Flushed
-        ));
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "locally skipped trust-gossip frames should not be restored"
-        );
+        assertion_rows! { assert!(matches!( network.flush_deferred_frames_for_peer(&peer_id), DeferredFlushOutcome::Flushed )); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "locally skipped trust-gossip frames should not be restored" ); }
         assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "local capability skip metric should increment"
-        );
+        assertion_rows! { assert!( trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1), "local capability skip metric should increment" ); }
     }
 
     #[test]
@@ -26039,32 +24029,11 @@ mod tests {
         insert_ref_peer(&mut network, peer_id.clone(), peer_addr, 96, handle, false);
         let skipped_before = trust_gossip_skipped_capability_off_count();
 
-        assert!(
-            !network.send_frame_to_peer(
-                &peer_id,
-                relay_frame(
-                    network.self_id.clone(),
-                    &peer_id,
-                    Priority::High,
-                    TopicMsg::Trust,
-                ),
-                message::Topic::TrustGossip,
-            ),
-            "live trust-gossip send should be skipped when peer lacks capability"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&peer_id),
-            "capability skip should not defer the live frame"
-        );
+        assertion_rows! { assert!( !network.send_frame_to_peer( &peer_id, relay_frame( network.self_id.clone(), &peer_id, Priority::High, TopicMsg::Trust, ), message::Topic::TrustGossip, ), "live trust-gossip send should be skipped when peer lacks capability" ); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&peer_id), "capability skip should not defer the live frame" ); }
         assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
-        assert!(
-            network.peers.contains_key(&peer_id),
-            "capability skip should keep the live peer"
-        );
-        assert!(
-            trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1),
-            "live capability skip metric should increment"
-        );
+        assertion_rows! { assert!( network.peers.contains_key(&peer_id), "capability skip should keep the live peer" ); }
+        assertion_rows! { assert!( trust_gossip_skipped_capability_off_count() >= skipped_before.saturating_add(1), "live capability skip metric should increment" ); }
     }
 
     #[test]
@@ -26103,36 +24072,11 @@ mod tests {
         );
         let overflows_before = post_overflow_count();
 
-        assert!(
-            network.send_frame_to_peer(
-                &peer_id,
-                dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High),
-                message::Topic::Other,
-            ),
-            "overflow disconnect policy should defer the retry for a future session"
-        );
-        assert!(
-            !network.peers.contains_key(&peer_id),
-            "overflow disconnect policy should remove the peer"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .by_peer
-                .get(&peer_id)
-                .and_then(|entries| entries.front())
-                .map(|entry| entry.bound_connection_id),
-            Some(None),
-            "retry after overflow disconnect should not keep the old connection binding"
-        );
-        assert!(
-            !network.pending_connects.is_empty(),
-            "overflow disconnect should schedule reconnect work"
-        );
-        assert!(
-            post_overflow_count() >= overflows_before.saturating_add(1),
-            "overflow counter should increment"
-        );
+        assertion_rows! { assert!( network.send_frame_to_peer( &peer_id, dummy_relay_frame(network.self_id.clone(), &peer_id, Priority::High), message::Topic::Other, ), "overflow disconnect policy should defer the retry for a future session" ); }
+        assertion_rows! { assert!( !network.peers.contains_key(&peer_id), "overflow disconnect policy should remove the peer" ); }
+        assertion_rows! { assert_eq!( network .deferred_send_queue .by_peer .get(&peer_id) .and_then(|entries| entries.front()) .map(|entry| entry.bound_connection_id), Some(None), "retry after overflow disconnect should not keep the old connection binding" ); }
+        assertion_rows! { assert!( !network.pending_connects.is_empty(), "overflow disconnect should schedule reconnect work" ); }
+        assertion_rows! { assert!( post_overflow_count() >= overflows_before.saturating_add(1), "overflow counter should increment" ); }
     }
 
     #[test]
@@ -26143,18 +24087,8 @@ mod tests {
         };
 
         let self_id = network.self_id.clone();
-        assert!(
-            !network.send_frame_to_peer(
-                &self_id,
-                dummy_relay_frame(network.self_id.clone(), &self_id, Priority::Low),
-                message::Topic::Other,
-            ),
-            "self-directed direct frames should not be sent"
-        );
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&self_id),
-            "self-directed direct frames should not be deferred"
-        );
+        assertion_rows! { assert!( !network.send_frame_to_peer( &self_id, dummy_relay_frame(network.self_id.clone(), &self_id, Priority::Low), message::Topic::Other, ), "self-directed direct frames should not be sent" ); }
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&self_id), "self-directed direct frames should not be deferred" ); }
     }
 
     #[test]
@@ -26205,10 +24139,7 @@ mod tests {
             RelayTarget::Direct(target) => assert_eq!(target, target_id),
             RelayTarget::Broadcast => panic!("expected direct relay target"),
         }
-        assert!(
-            !network.deferred_send_queue.by_peer.contains_key(&target_id),
-            "hub-routed post should not also defer against the unconnected target"
-        );
+        assertion_rows! { assert!( !network.deferred_send_queue.by_peer.contains_key(&target_id), "hub-routed post should not also defer against the unconnected target" ); }
     }
 
     #[test]
@@ -26260,10 +24191,7 @@ mod tests {
             RelayTarget::Direct(target) => assert_eq!(target, target_id),
             RelayTarget::Broadcast => panic!("expected direct relay target"),
         }
-        assert!(matches!(
-            hub_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( hub_receivers.try_recv_other(), Err(TryRecvError::Empty) )); }
     }
 
     #[test]
@@ -26360,10 +24288,7 @@ mod tests {
             message::Topic::Other,
         );
 
-        assert!(matches!(
-            incoming_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( incoming_receivers.try_recv_other(), Err(TryRecvError::Empty) )); }
         let received = other_receivers
             .try_recv_other()
             .expect("broadcast should be forwarded to peers other than the sender");
@@ -26433,15 +24358,8 @@ mod tests {
         network.current_topology.insert(hub_id);
         network.relay_trusted_peers.insert(trusted_other);
 
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&target),
-            None,
-            "configured hubs outside the trusted relay set should not be selected"
-        );
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "untrusted configured hub should leave no selected relay hub"
-        );
+        assertion_rows! { assert_eq!( network.relay_route_for_unconnected_post_target(&target), None, "configured hubs outside the trusted relay set should not be selected" ); }
+        assertion_rows! { assert!( network.relay_hub_peer.is_none(), "untrusted configured hub should leave no selected relay hub" ); }
     }
 
     #[test]
@@ -26469,10 +24387,7 @@ mod tests {
         network.relay_mode = iroha_config::parameters::actual::RelayMode::Disabled;
 
         assert_eq!(network.ensure_hub_peer(), None);
-        assert!(
-            network.relay_hub_peer.is_none(),
-            "relay hub selection should be cleared outside relay modes"
-        );
+        assertion_rows! { assert!( network.relay_hub_peer.is_none(), "relay hub selection should be cleared outside relay modes" ); }
     }
 
     #[test]
@@ -26500,24 +24415,9 @@ mod tests {
 
         assert!(network.relay_hub_peer.is_none());
         assert!(network.current_topology.is_empty());
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .any(|(_, candidate)| candidate == &hub),
-            "address resolution should schedule the configured trusted hub"
-        );
-        assert!(
-            network
-                .pending_connects
-                .iter()
-                .all(|(_, candidate)| candidate.id() != arbitrary.id()),
-            "spoke startup must not dial an arbitrary resolved peer"
-        );
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::new())
-        );
+        assertion_rows! { assert!( network .pending_connects .iter() .any(|(_, candidate)| candidate == &hub), "address resolution should schedule the configured trusted hub" ); }
+        assertion_rows! { assert!( network .pending_connects .iter() .all(|(_, candidate)| candidate.id() != arbitrary.id()), "spoke startup must not dial an arbitrary resolved peer" ); }
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::new()) ); }
 
         let arbitrary_conn_id = 45_708;
         network.incoming_pending.insert(arbitrary_conn_id);
@@ -26536,15 +24436,9 @@ mod tests {
             trust_gossip: true,
         });
         assert!(arbitrary_receivers.termination_requested());
-        assert!(matches!(
-            arbitrary_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( arbitrary_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
         assert!(!network.peers.contains_key(arbitrary.id()));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::new())
-        );
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::new()) ); }
 
         let wrong_role_conn_id = 45_709;
         network.incoming_pending.insert(wrong_role_conn_id);
@@ -26563,10 +24457,7 @@ mod tests {
             trust_gossip: true,
         });
         assert!(wrong_role_receivers.termination_requested());
-        assert!(matches!(
-            wrong_role_receiver.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assertion_rows! { assert!(matches!( wrong_role_receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed) )); }
         assert!(network.relay_hub_peer.is_none());
 
         let hub_conn_id = 45_710;
@@ -26590,10 +24481,7 @@ mod tests {
         assert!(!hub_receivers.termination_requested());
         assert_eq!(network.relay_hub_peer, Some(hub.id().clone()));
         assert_eq!(network.current_topology, HashSet::from([hub.id().clone()]));
-        assert_eq!(
-            network.inbound_frame_byte_budgets.protected_sources(),
-            Some(HashSet::from([hub.id().clone()]))
-        );
+        assertion_rows! { assert_eq!( network.inbound_frame_byte_budgets.protected_sources(), Some(HashSet::from([hub.id().clone()])) ); }
     }
 
     #[test]
@@ -26615,14 +24503,8 @@ mod tests {
             .insert(trusted_peer.id().clone());
 
         assert!(network.is_configured_hub_peer(&trusted_peer, RelayRole::Hub));
-        assert!(
-            !network.is_configured_hub_peer(&untrusted_peer, RelayRole::Hub),
-            "trusted relay allowlist should override address-only hub matching"
-        );
-        assert!(
-            !network.is_configured_hub_peer(&trusted_peer, RelayRole::Spoke),
-            "non-hub relay roles should not be treated as configured hubs"
-        );
+        assertion_rows! { assert!( !network.is_configured_hub_peer(&untrusted_peer, RelayRole::Hub), "trusted relay allowlist should override address-only hub matching" ); }
+        assertion_rows! { assert!( !network.is_configured_hub_peer(&trusted_peer, RelayRole::Spoke), "non-hub relay roles should not be treated as configured hubs" ); }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26711,10 +24593,7 @@ mod tests {
             ))
             .await;
 
-        assert!(matches!(
-            target_receivers.try_recv_other(),
-            Err(TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( target_receivers.try_recv_other(), Err(TryRecvError::Empty) )); }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26803,13 +24682,7 @@ mod tests {
             message::Topic::Consensus,
             message::SubscriberRoute::General,
         );
-        assert_eq!(
-            lane_capacity,
-            capacity
-                .checked_sub(2)
-                .expect("deferred geometry reserves safety and bulk slots"),
-            "a lane flood must leave one exact service rank for safety and bulk progress"
-        );
+        assertion_rows! { assert_eq!( lane_capacity, capacity .checked_sub(2) .expect("deferred geometry reserves safety and bulk slots"), "a lane flood must leave one exact service rank for safety and bulk progress" ); }
         let attempts = capacity.saturating_add(8);
         let mut accepted = 0usize;
         let mut rejected = 0usize;
@@ -26828,25 +24701,14 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            accepted, lane_capacity,
-            "bounded lane admission must stop at its exact class-isolated capacity"
-        );
-        assert_eq!(
-            rejected,
-            attempts.saturating_sub(lane_capacity),
-            "every lane attempt beyond its reserved share must report failure"
-        );
+        assertion_rows! { assert_eq!( accepted, lane_capacity, "bounded lane admission must stop at its exact class-isolated capacity" ); }
+        assertion_rows! { assert_eq!( rejected, attempts.saturating_sub(lane_capacity), "every lane attempt beyond its reserved share must report failure" ); }
         {
             let entries = network.deferred_send_queue.by_peer.get(&peer_id).expect(
                 "accepted progress frames should remain source-owned by the deferred queue",
             );
             assert_eq!(entries.len(), lane_capacity);
-            assert!(
-                entries
-                    .iter()
-                    .all(|entry| entry.bound_connection_id.is_none())
-            );
+            assertion_rows! { assert!( entries .iter() .all(|entry| entry.bound_connection_id.is_none()) ); }
         }
 
         for topic in [message::Topic::BlockSync, message::Topic::ConsensusSafety] {
@@ -26857,10 +24719,7 @@ mod tests {
                 Priority::High,
                 DummyMsg,
             );
-            assert!(
-                network.send_frame_to_peer(&peer_id, frame, topic),
-                "the count ranks reserved from the lane flood must admit {topic:?}"
-            );
+            assertion_rows! { assert!( network.send_frame_to_peer(&peer_id, frame, topic), "the count ranks reserved from the lane flood must admit {topic:?}" ); }
         }
         let (retained, _, safety_retained, _) = network
             .deferred_send_queue
@@ -26868,16 +24727,8 @@ mod tests {
             .expect("class-isolated progress entries remain accounted");
         assert_eq!(retained, capacity);
         assert_eq!(safety_retained, 1);
-        assert_eq!(
-            network.deferred_send_queue.by_peer[&peer_id].len(),
-            capacity.saturating_sub(1)
-        );
-        assert!(
-            network.deferred_send_queue.by_peer[&peer_id]
-                .iter()
-                .chain(network.deferred_send_queue.safety_by_peer[&peer_id].iter())
-                .all(|entry| entry.bound_connection_id.is_none())
-        );
+        assertion_rows! { assert_eq!( network.deferred_send_queue.by_peer[&peer_id].len(), capacity.saturating_sub(1) ); }
+        assertion_rows! { assert!( network.deferred_send_queue.by_peer[&peer_id] .iter() .chain(network.deferred_send_queue.safety_by_peer[&peer_id].iter()) .all(|entry| entry.bound_connection_id.is_none()) ); }
 
         let overflow = RelayMessage::new(
             network.self_id.clone(),
@@ -26886,36 +24737,11 @@ mod tests {
             Priority::High,
             DummyMsg,
         );
-        assert!(
-            !network.send_frame_to_peer(&peer_id, overflow, message::Topic::Consensus),
-            "no progress class may exceed the full aggregate count owner"
-        );
-        assert_eq!(
-            network
-                .deferred_send_queue
-                .peer_retained(&peer_id)
-                .map(|(retained, _, _, _)| retained),
-            Some(capacity),
-            "overflow must preserve every previously admitted progress witness"
-        );
-        assert!(
-            network.pending_connects.len() <= 1,
-            "consensus burst should not schedule duplicate reconnect attempts"
-        );
-        assert!(
-            network
-                .connecting_peers
-                .values()
-                .filter(|peer| peer.id() == &peer_id)
-                .count()
-                <= 1,
-            "consensus burst should not spawn duplicate active reconnects"
-        );
-        assert_eq!(
-            session_reconnect_total(),
-            reconnect_before.saturating_add(1),
-            "consensus burst should trigger one reconnect per unsatisfied peer session"
-        );
+        assertion_rows! { assert!( !network.send_frame_to_peer(&peer_id, overflow, message::Topic::Consensus), "no progress class may exceed the full aggregate count owner" ); }
+        assertion_rows! { assert_eq!( network .deferred_send_queue .peer_retained(&peer_id) .map(|(retained, _, _, _)| retained), Some(capacity), "overflow must preserve every previously admitted progress witness" ); }
+        assertion_rows! { assert!( network.pending_connects.len() <= 1, "consensus burst should not schedule duplicate reconnect attempts" ); }
+        assertion_rows! { assert!( network .connecting_peers .values() .filter(|peer| peer.id() == &peer_id) .count() <= 1, "consensus burst should not spawn duplicate active reconnects" ); }
+        assertion_rows! { assert_eq!( session_reconnect_total(), reconnect_before.saturating_add(1), "consensus burst should trigger one reconnect per unsatisfied peer session" ); }
     }
 
     #[test]
@@ -26923,18 +24749,7 @@ mod tests {
         let ip = IpAddr::from([10, 0, 0, 1]);
         let mut prefix = HashMap::new();
         let mut ip_buckets = HashMap::new();
-        assert!(
-            allow_ip_with_policy(
-                &[],
-                &[],
-                true,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                ip
-            ),
-            "allowlist-only toggle must not block IPs when no CIDR allowlist is configured"
-        );
+        assertion_rows! { assert!( allow_ip_with_policy( &[], &[], true, default_accept_params(), &mut prefix, &mut ip_buckets, ip ), "allowlist-only toggle must not block IPs when no CIDR allowlist is configured" ); }
     }
 
     #[test]
@@ -26944,30 +24759,8 @@ mod tests {
         let allow = parse_cidrs(&vec!["10.0.0.0/24".to_string()]);
         let mut prefix = HashMap::new();
         let mut ip_buckets = HashMap::new();
-        assert!(
-            allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                ip
-            ),
-            "IP inside allowlist CIDR should be accepted"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                other
-            ),
-            "IP outside allowlist CIDR should be rejected"
-        );
+        assertion_rows! { assert!( allow_ip_with_policy( &allow, &[], false, default_accept_params(), &mut prefix, &mut ip_buckets, ip ), "IP inside allowlist CIDR should be accepted" ); }
+        assertion_rows! { assert!( !allow_ip_with_policy( &allow, &[], false, default_accept_params(), &mut prefix, &mut ip_buckets, other ), "IP outside allowlist CIDR should be rejected" ); }
     }
 
     #[test]
@@ -26978,30 +24771,8 @@ mod tests {
         let mut prefix = HashMap::new();
         let mut ip_buckets = HashMap::new();
 
-        assert!(
-            allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                inside
-            ),
-            "IPv6 address inside the /64 should be accepted"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &allow,
-                &[],
-                false,
-                default_accept_params(),
-                &mut prefix,
-                &mut ip_buckets,
-                outside
-            ),
-            "IPv6 address outside the /64 should be rejected"
-        );
+        assertion_rows! { assert!( allow_ip_with_policy( &allow, &[], false, default_accept_params(), &mut prefix, &mut ip_buckets, inside ), "IPv6 address inside the /64 should be accepted" ); }
+        assertion_rows! { assert!( !allow_ip_with_policy( &allow, &[], false, default_accept_params(), &mut prefix, &mut ip_buckets, outside ), "IPv6 address outside the /64 should be rejected" ); }
     }
 
     #[test]
@@ -27010,30 +24781,8 @@ mod tests {
         let mut ip_buckets = HashMap::new();
         let params = accept_params_with(8, Duration::from_secs(1), Some(1.0), Some(5.0));
 
-        assert!(
-            allow_ip_with_policy(
-                &[],
-                &[],
-                false,
-                params,
-                &mut prefix,
-                &mut ip_buckets,
-                IpAddr::from([192, 168, 10, 1])
-            ),
-            "first connection in prefix should pass"
-        );
-        assert!(
-            !allow_ip_with_policy(
-                &[],
-                &[],
-                false,
-                params,
-                &mut prefix,
-                &mut ip_buckets,
-                IpAddr::from([192, 168, 10, 2])
-            ),
-            "second connection in prefix should be throttled by prefix bucket before per-IP bucket"
-        );
+        assertion_rows! { assert!( allow_ip_with_policy( &[], &[], false, params, &mut prefix, &mut ip_buckets, IpAddr::from([192, 168, 10, 1]) ), "first connection in prefix should pass" ); }
+        assertion_rows! { assert!( !allow_ip_with_policy( &[], &[], false, params, &mut prefix, &mut ip_buckets, IpAddr::from([192, 168, 10, 2]) ), "second connection in prefix should be throttled by prefix bucket before per-IP bucket" ); }
     }
 
     #[tokio::test(start_paused = true)]
@@ -27044,30 +24793,11 @@ mod tests {
         let ip_a = IpAddr::from([10, 0, 0, 1]);
         let ip_b = IpAddr::from([10, 0, 1, 1]);
 
-        assert!(allow_ip_with_policy(
-            &[],
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip_a
-        ));
+        assertion_rows! { assert!(allow_ip_with_policy( &[], &[], false, params, &mut prefix, &mut ip_buckets, ip_a )); }
         assert_eq!(prefix.len(), 1);
         tokio::time::advance(Duration::from_millis(10)).await;
-        assert!(allow_ip_with_policy(
-            &[],
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip_b
-        ));
-        assert!(
-            prefix.len() <= 1 && ip_buckets.len() <= 1,
-            "idle buckets should be evicted before inserting new ones"
-        );
+        assertion_rows! { assert!(allow_ip_with_policy( &[], &[], false, params, &mut prefix, &mut ip_buckets, ip_b )); }
+        assertion_rows! { assert!( prefix.len() <= 1 && ip_buckets.len() <= 1, "idle buckets should be evicted before inserting new ones" ); }
     }
 
     #[test]
@@ -27078,19 +24808,8 @@ mod tests {
         let mut ip_buckets = HashMap::new();
         let params = accept_params_with(1, Duration::from_secs(30), Some(1.0), Some(1.0));
 
-        assert!(allow_ip_with_policy(
-            &allow,
-            &[],
-            false,
-            params,
-            &mut prefix,
-            &mut ip_buckets,
-            ip
-        ));
-        assert!(
-            prefix.is_empty() && ip_buckets.is_empty(),
-            "allowlisted IPs should bypass throttle buckets entirely"
-        );
+        assertion_rows! { assert!(allow_ip_with_policy( &allow, &[], false, params, &mut prefix, &mut ip_buckets, ip )); }
+        assertion_rows! { assert!( prefix.is_empty() && ip_buckets.is_empty(), "allowlisted IPs should bypass throttle buckets entirely" ); }
     }
 
     #[test]
@@ -27112,14 +24831,8 @@ mod tests {
             );
         }
 
-        assert!(
-            prefix.len() <= 1 && ip_buckets.len() <= 1,
-            "bucket map must stay within configured cap"
-        );
-        assert!(
-            accept_bucket_evictions_count() > evicted_before,
-            "evictions counter should increase when cap forces churn"
-        );
+        assertion_rows! { assert!( prefix.len() <= 1 && ip_buckets.len() <= 1, "bucket map must stay within configured cap" ); }
+        assertion_rows! { assert!( accept_bucket_evictions_count() > evicted_before, "evictions counter should increase when cap forces churn" ); }
     }
 
     #[test]
@@ -27143,10 +24856,7 @@ mod tests {
         });
 
         let after = trust_skip_count("send", "local_capability_off");
-        assert!(
-            after >= before + 2,
-            "post + broadcast should both be skipped when trust gossip is disabled (before={before}, after={after})"
-        );
+        assertion_rows! { assert!( after >= before + 2, "post + broadcast should both be skipped when trust gossip is disabled (before={before}, after={after})" ); }
     }
 
     #[test]
@@ -27164,10 +24874,7 @@ mod tests {
         });
         let after = trust_skip_count("send", "local_capability_off");
 
-        assert_eq!(
-            before, after,
-            "peer gossip should not bump trust-gossip skip counters"
-        );
+        assertion_rows! { assert_eq!( before, after, "peer gossip should not bump trust-gossip skip counters" ); }
     }
 
     async fn assert_trust_gossip_receive_skipped(
@@ -27245,10 +24952,7 @@ mod tests {
 
         network.peer_message(msg).await;
 
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-            "mismatched origin should be dropped when not relaying from the hub"
-        );
+        assertion_rows! { assert!( matches!(rx.try_recv(), Err(TryRecvError::Empty)), "mismatched origin should be dropped when not relaying from the hub" ); }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27280,11 +24984,7 @@ mod tests {
         network.peer_message(msg).await;
 
         let received = rx.try_recv().expect("expected relay message");
-        assert_eq!(
-            received.peer.id(),
-            &origin,
-            "origin should be preserved when relaying through the hub"
-        );
+        assertion_rows! { assert_eq!( received.peer.id(), &origin, "origin should be preserved when relaying through the hub" ); }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27314,10 +25014,7 @@ mod tests {
             .peer_message(PeerMessage::new(hub_peer, forged, 1))
             .await;
 
-        assert!(
-            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-            "a selected hub must not acquire semantic-origin signing authority"
-        );
+        assertion_rows! { assert!( matches!(rx.try_recv(), Err(TryRecvError::Empty)), "a selected hub must not acquire semantic-origin signing authority" ); }
     }
 
     #[test]
@@ -27380,11 +25077,7 @@ mod tests {
             .relay_role = RelayRole::Hub;
         network.relay_hub_peer = Some(hub_id.clone());
 
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&target),
-            Some(hub_id),
-            "spoke mode should route unknown direct targets through the selected hub"
-        );
+        assertion_rows! { assert_eq!( network.relay_route_for_unconnected_post_target(&target), Some(hub_id), "spoke mode should route unknown direct targets through the selected hub" ); }
     }
 
     #[test]
@@ -27403,11 +25096,7 @@ mod tests {
             .push((hub_id.clone(), hub_addr));
         network.current_topology.insert(hub_id.clone());
 
-        assert_eq!(
-            network.relay_route_for_unconnected_post_target(&hub_id),
-            None,
-            "posts addressed to the hub itself should stay on the direct path"
-        );
+        assertion_rows! { assert_eq!( network.relay_route_for_unconnected_post_target(&hub_id), None, "posts addressed to the hub itself should stay on the direct path" ); }
     }
 
     #[test]
@@ -27426,14 +25115,8 @@ mod tests {
         network.low_bytes_buckets = low_bytes;
         network.clear_low_buckets(&peer_id);
 
-        assert!(
-            !network.low_buckets.contains_key(&peer_id),
-            "per-peer token bucket should be removed"
-        );
-        assert!(
-            !network.low_bytes_buckets.contains_key(&peer_id),
-            "per-peer byte bucket should be removed"
-        );
+        assertion_rows! { assert!( !network.low_buckets.contains_key(&peer_id), "per-peer token bucket should be removed" ); }
+        assertion_rows! { assert!( !network.low_bytes_buckets.contains_key(&peer_id), "per-peer byte bucket should be removed" ); }
     }
 
     #[test]
@@ -27445,11 +25128,7 @@ mod tests {
         let (overlap_tx, mut overlap_rx) = mpsc::channel(1);
         network.subscribe_to_peers_messages(Subscriber::new(first_tx, SubscriberFilter::All, 1));
         network.subscribe_to_peers_messages(Subscriber::new(overlap_tx, SubscriberFilter::All, 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages.len(),
-            1,
-            "overlapping reliable filters must never create a fan-out clone obligation"
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages.len(), 1, "overlapping reliable filters must never create a fan-out clone obligation" ); }
 
         let peer = Peer::new(
             socket_addr!(127.0.0.1:2122),
@@ -27463,20 +25142,14 @@ mod tests {
             Arc::clone(&budget),
         );
         assert_eq!(budget.retained_total(), 1);
-        assert!(
-            msg.try_clone_retained().is_none(),
-            "the adversarial fixture leaves no bytes for a second retained copy"
-        );
+        assertion_rows! { assert!( msg.try_clone_retained().is_none(), "the adversarial fixture leaves no bytes for a second retained copy" ); }
         network.dispatch_to_subscribers(msg);
 
         let received = first_rx
             .try_recv()
             .expect("the first reliable owner receives the exact original");
         assert_eq!(received.payload, DeferredProgressMsg::Lane(41));
-        assert!(matches!(
-            overlap_rx.try_recv(),
-            Err(TryRecvError::Disconnected)
-        ));
+        assertion_rows! { assert!(matches!( overlap_rx.try_recv(), Err(TryRecvError::Disconnected) )); }
         assert_eq!(budget.retained_total(), 1);
         drop(received);
         assert_eq!(budget.retained_total(), 0);
@@ -27502,10 +25175,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
 
-        assert_eq!(
-            rx.try_recv().expect("retained route delivery").payload,
-            DeferredProgressMsg::BlockSync(17)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("retained route delivery").payload, DeferredProgressMsg::BlockSync(17) ); }
         assert!(network.unrouted_reliable_deliveries.is_empty());
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
@@ -27539,10 +25209,7 @@ mod tests {
                 1,
             ));
         }
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            2
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 2 ); }
 
         drop(first_rx);
         let (replacement_tx, mut replacement_rx) = mpsc::channel(2);
@@ -27553,18 +25220,9 @@ mod tests {
         ));
 
         for tag in 1..=2 {
-            assert_eq!(
-                replacement_rx
-                    .try_recv()
-                    .expect("replacement receives exact retained suffix")
-                    .payload,
-                DeferredProgressMsg::BlockSync(tag)
-            );
+            assertion_rows! { assert_eq!( replacement_rx .try_recv() .expect("replacement receives exact retained suffix") .payload, DeferredProgressMsg::BlockSync(tag) ); }
         }
-        assert!(matches!(
-            replacement_rx.try_recv(),
-            Err(TryRecvError::Empty)
-        ));
+        assertion_rows! { assert!(matches!( replacement_rx.try_recv(), Err(TryRecvError::Empty) )); }
         assert!(network.unrouted_reliable_deliveries.is_empty());
         assert_eq!(network.subscribers_to_peers_messages.len(), 1);
     }
@@ -27588,11 +25246,7 @@ mod tests {
 
         network.dispatch_to_subscribers(msg);
 
-        assert_eq!(
-            network.subscribers_to_peers_messages.len(),
-            1,
-            "subscriber should be retained when queue is full"
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages.len(), 1, "subscriber should be retained when queue is full" ); }
         let first = rx.try_recv().expect("expected buffered message");
         let PeerMessage {
             payload: DummyMsg, ..
@@ -27617,24 +25271,12 @@ mod tests {
 
         network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Lane, 1));
         network.dispatch_to_subscribers(PeerMessage::new(peer.clone(), RouteMsg::Control, 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 1,
-            "only consensus progress may occupy the bounded progress backlog"
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 1, "only consensus progress may occupy the bounded progress backlog" ); }
 
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            RouteMsg::Control
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("prefilled delivery").payload, RouteMsg::Control ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("retained consensus progress").payload,
-            RouteMsg::Lane
-        );
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            0
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("retained consensus progress").payload, RouteMsg::Lane ); }
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 0 ); }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
@@ -27664,19 +25306,10 @@ mod tests {
                 1,
             ));
         }
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len,
-            2
-        );
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 2 ); }
+        assertion_rows! { assert_eq!( rx.try_recv().expect("prefilled delivery").payload, DeferredProgressMsg::BlockSync(0) ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("oldest retained progress").payload,
-            DeferredProgressMsg::BlockSync(1)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("oldest retained progress").payload, DeferredProgressMsg::BlockSync(1) ); }
 
         network.dispatch_to_subscribers(PeerMessage::new(
             peer,
@@ -27684,18 +25317,9 @@ mod tests {
             1,
         ));
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv().expect("second retained progress").payload,
-            DeferredProgressMsg::BlockSync(2),
-            "fresh progress must not barge ahead of the retained FIFO predecessor"
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("second retained progress").payload, DeferredProgressMsg::BlockSync(2), "fresh progress must not barge ahead of the retained FIFO predecessor" ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("fresh progress eventually follows")
-                .payload,
-            DeferredProgressMsg::BlockSync(3)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv() .expect("fresh progress eventually follows") .payload, DeferredProgressMsg::BlockSync(3) ); }
     }
 
     #[test]
@@ -27724,21 +25348,10 @@ mod tests {
 
         network.current_topology.clear();
         network.flush_safety_subscribers();
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 1,
-            "topology rotation must not orphan an already admitted reliable delivery"
-        );
-        assert_eq!(
-            rx.try_recv().expect("prefilled item remains first").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 1, "topology rotation must not orphan an already admitted reliable delivery" ); }
+        assertion_rows! { assert_eq!( rx.try_recv().expect("prefilled item remains first").payload, DeferredProgressMsg::BlockSync(0) ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("old-round progress survives the topology change")
-                .payload,
-            DeferredProgressMsg::Lane(7)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv() .expect("old-round progress survives the topology change") .payload, DeferredProgressMsg::Lane(7) ); }
     }
 
     #[test]
@@ -27768,30 +25381,13 @@ mod tests {
             ));
         }
         network.dispatch_to_subscribers(PeerMessage::new(peer, DeferredProgressMsg::Lane(99), 1));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].progress_pending_len, 65,
-            "all byte-admitted bulk work and the independent lane witness must remain retained"
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].progress_pending_len, 65, "all byte-admitted bulk work and the independent lane witness must remain retained" ); }
 
-        assert_eq!(
-            rx.try_recv().expect("prefilled delivery").payload,
-            DeferredProgressMsg::BlockSync(0)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("prefilled delivery").payload, DeferredProgressMsg::BlockSync(0) ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("bulk queue gets its existing turn")
-                .payload,
-            DeferredProgressMsg::Chunk(1)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv() .expect("bulk queue gets its existing turn") .payload, DeferredProgressMsg::Chunk(1) ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("lane queue receives the next fair turn")
-                .payload,
-            DeferredProgressMsg::Lane(99),
-            "a chunk flood must not starve a consensus-lane progress witness"
-        );
+        assertion_rows! { assert_eq!( rx.try_recv() .expect("lane queue receives the next fair turn") .payload, DeferredProgressMsg::Lane(99), "a chunk flood must not starve a consensus-lane progress witness" ); }
     }
 
     #[test]
@@ -27829,25 +25425,14 @@ mod tests {
         }
         network.dispatch_to_subscribers(PeerMessage::new(honest.clone(), SafetyMsg(99), 1));
 
-        assert_eq!(
-            rx.try_recv().expect("prefilled message").payload,
-            SafetyMsg(0)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv().expect("prefilled message").payload, SafetyMsg(0) ); }
         network.flush_safety_subscribers();
-        assert_eq!(
-            rx.try_recv()
-                .expect("attacker's byte-bounded backlog turn")
-                .payload,
-            SafetyMsg(1)
-        );
+        assertion_rows! { assert_eq!( rx.try_recv() .expect("attacker's byte-bounded backlog turn") .payload, SafetyMsg(1) ); }
         network.flush_safety_subscribers();
         let delivered = rx.try_recv().expect("honest peer must retain its turn");
         assert_eq!(delivered.peer.id(), honest.id());
         assert_eq!(delivered.payload, SafetyMsg(99));
-        assert_eq!(
-            network.subscribers_to_peers_messages[0].safety_pending_len, 7,
-            "the retained attacker suffix remains byte-owned after the honest source gets service"
-        );
+        assertion_rows! { assert_eq!( network.subscribers_to_peers_messages[0].safety_pending_len, 7, "the retained attacker suffix remains byte-owned after the honest source gets service" ); }
     }
 
     #[test]
@@ -27870,10 +25455,7 @@ mod tests {
         network.dispatch_to_subscribers(PeerMessage::new(peer, TopicMsg::Peer, 1));
         let after = subscriber_unrouted_count();
 
-        assert!(
-            after >= before + 1,
-            "unmatched topics should increment the unrouted counter"
-        );
+        assertion_rows! { assert!( after >= before + 1, "unmatched topics should increment the unrouted counter" ); }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
@@ -27891,22 +25473,10 @@ mod tests {
         let after_consensus = subscriber_queue_full_consensus_count();
         let after_chunks = subscriber_queue_full_consensus_chunk_count();
 
-        assert!(
-            after_total >= before_total + 4,
-            "queue-full counter should increase by at least the increment"
-        );
-        assert!(
-            after_safety >= before_safety + 1,
-            "safety drops must not be merged into ordinary consensus metrics"
-        );
-        assert!(
-            after_consensus >= before_consensus + 2,
-            "queue-full per-topic counter should track consensus drops"
-        );
-        assert!(
-            after_chunks >= before_chunks + 1,
-            "queue-full per-topic counter should track consensus chunk drops"
-        );
+        assertion_rows! { assert!( after_total >= before_total + 4, "queue-full counter should increase by at least the increment" ); }
+        assertion_rows! { assert!( after_safety >= before_safety + 1, "safety drops must not be merged into ordinary consensus metrics" ); }
+        assertion_rows! { assert!( after_consensus >= before_consensus + 2, "queue-full per-topic counter should track consensus drops" ); }
+        assertion_rows! { assert!( after_chunks >= before_chunks + 1, "queue-full per-topic counter should track consensus chunk drops" ); }
     }
 
     include!("network/queue_depth_tests.rs");
@@ -27928,14 +25498,8 @@ mod tests {
 
         network.process_pending_connects();
 
-        assert!(
-            network.pending_connects.is_empty(),
-            "pending connects for peers outside topology should be dropped"
-        );
-        assert!(
-            network.connecting_peers.is_empty(),
-            "connect should not be attempted for peers outside topology"
-        );
+        assertion_rows! { assert!( network.pending_connects.is_empty(), "pending connects for peers outside topology should be dropped" ); }
+        assertion_rows! { assert!( network.connecting_peers.is_empty(), "connect should not be attempted for peers outside topology" ); }
     }
 }
 

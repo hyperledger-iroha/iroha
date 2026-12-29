@@ -93,6 +93,39 @@ use super::*;
 use crate::{RecordSoranetPrivacyEventDto, RecordSoranetPrivacyShareDto};
 use crate::{routing::handle_v1_sumeragi_commit_qcs, utils::extractors::NoritoJson};
 
+async fn response_bytes(
+    response: axum::response::Response,
+    context: &'static str,
+) -> axum::body::Bytes {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect(context)
+}
+
+async fn response_bytes_unwrap(response: axum::response::Response) -> axum::body::Bytes {
+    http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes()
+}
+
+fn header_text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn test_peer(address: &str, keypair: &KeyPair) -> Peer {
+    Peer::new(
+        address.parse().expect("valid test peer address"),
+        keypair.public_key().clone(),
+    )
+}
+
+fn account_fixture(seed: u8, context: &'static str) -> (KeyPair, AccountId) {
+    let keypair = checked_torii_test_keypair_from_seed_byte(seed, Algorithm::Ed25519, context);
+    let account = AccountId::new(keypair.public_key().clone());
+    (keypair, account)
+}
+
 fn query_conversion_message(err: &Error) -> Option<&str> {
     match err {
         Error::Query(ValidationFail::QueryFailed(
@@ -298,15 +331,18 @@ fn seed_asset_definition_for_test(
     let mut block = app.state.block(header);
     let mut tx = block.transaction();
 
-    let balance_scope_policy = if asset_definition_requires_restricted_balance_policy_for_test(
-        app,
-        owning_domain,
-    ) {
-        AssetBalancePolicy::DataspaceRestricted
-    } else {
-        AssetBalancePolicy::Global
-    };
-    let asset_definition = iroha_data_model::asset::AssetDefinition::numeric(asset_definition_id.clone(), "asset-definition".to_owned(), balance_scope_policy, owning_domain.cloned());
+    let balance_scope_policy =
+        if asset_definition_requires_restricted_balance_policy_for_test(app, owning_domain) {
+            AssetBalancePolicy::DataspaceRestricted
+        } else {
+            AssetBalancePolicy::Global
+        };
+    let asset_definition = iroha_data_model::asset::AssetDefinition::numeric(
+        asset_definition_id.clone(),
+        "asset-definition".to_owned(),
+        balance_scope_policy,
+        owning_domain.cloned(),
+    );
 
     Register::asset_definition(asset_definition)
         .execute(&ALICE_ID, &mut tx)
@@ -429,9 +465,9 @@ pub(crate) fn configure_private_ingress_routes_for_test(
     let app_mut = Arc::get_mut(app).expect("unique app state");
     let (online_tx, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::new());
     online_tx
-        .send(std::collections::HashSet::from([Peer::new(
-            "127.0.0.1:12001".parse().expect("valid local address"),
-            local_peer_keypair.public_key().clone(),
+        .send(std::collections::HashSet::from([test_peer(
+            "127.0.0.1:12001",
+            &local_peer_keypair,
         )]))
         .expect("online peers update should succeed");
     app_mut.online_peers = OnlinePeersProvider::new(online_rx);
@@ -546,9 +582,9 @@ pub(crate) fn configure_private_ingress_with_offline_foreign_route_for_test(
     let app_mut = Arc::get_mut(app).expect("unique app state");
     let (online_tx, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::new());
     online_tx
-        .send(std::collections::HashSet::from([Peer::new(
-            "127.0.0.1:12001".parse().expect("valid local address"),
-            local_peer_keypair.public_key().clone(),
+        .send(std::collections::HashSet::from([test_peer(
+            "127.0.0.1:12001",
+            &local_peer_keypair,
         )]))
         .expect("online peers update should succeed");
     app_mut.online_peers = OnlinePeersProvider::new(online_rx);
@@ -1482,65 +1518,23 @@ fn signed_app_headers_for_network(
         body,
         timestamp_ms,
         &nonce,
-    );
+    )
+    .expect("canonical test request is within V1 limits");
     let signature =
         checked_torii_test_signature(key_pair, &message, "sign Torii signed-app-header fixture");
     let mut headers = HeaderMap::new();
     headers.insert(
         crate::HEADER_ACCOUNT,
-        account.to_string().parse().expect("account header"),
-    );
-    headers.insert(
-        crate::HEADER_SIGNATURE,
-        crate::signature_header_value(&signature)
+        account
+            .to_canonical_hex()
+            .expect("canonical account header")
             .parse()
-            .expect("signature header"),
-    );
-    headers.insert(
-        crate::HEADER_TIMESTAMP_MS,
-        timestamp_ms.to_string().parse().expect("timestamp header"),
-    );
-    headers.insert(crate::HEADER_NONCE, nonce.parse().expect("nonce header"));
-    headers
-}
-
-pub(crate) fn signed_network_app_headers(
-    network_id: &NetworkId,
-    account: &AccountId,
-    key_pair: &KeyPair,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-    body: &[u8],
-) -> HeaderMap {
-    static TEST_NONCE_SEQ: LazyLock<std::sync::atomic::AtomicU64> =
-        LazyLock::new(|| std::sync::atomic::AtomicU64::new(0));
-    let timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock")
-        .as_millis() as u64;
-    let nonce_seq = TEST_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nonce = format!("lib-network-test-{timestamp_ms}-{nonce_seq}");
-    let message = crate::canonical_network_request_signature_message(
-        network_id,
-        method,
-        uri,
-        body,
-        timestamp_ms,
-        &nonce,
-    );
-    let signature = checked_torii_test_signature(
-        key_pair,
-        &message,
-        "sign exact-network Torii request fixture",
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        crate::HEADER_ACCOUNT,
-        account.to_string().parse().expect("account header"),
+            .expect("account header"),
     );
     headers.insert(
         crate::HEADER_SIGNATURE,
         crate::signature_header_value(&signature)
+            .expect("encode valid signature header")
             .parse()
             .expect("signature header"),
     );
@@ -1588,17 +1582,7 @@ pub(crate) fn checked_torii_test_account_id(seed: u8, context: &'static str) -> 
     )
 }
 
-#[test]
-fn checked_torii_test_keypair_rejects_all_zero_seed_material() {
-    assert!(
-        KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-        "checked Torii fixtures must reject invalid Ed25519 seed material"
-    );
-    assert!(
-        KeyPair::try_from_seed(vec![0; 32], Algorithm::Secp256k1).is_err(),
-        "checked Torii fixtures must reject invalid secp256k1 seed material"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0103, "checked_torii_test_keypair_rejects_all_zero_seed_material", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "889bee2cb43f1185f17e75b726d05f8465aa41d2a7bdd2c1a469b3e8324e8e49", "a5641055bad44c8eae588d675cd3a744c0722a007c974a24de50e7f4d730b741", 2 => { assert!( KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(), "checked Torii fixtures must reject invalid Ed25519 seed material" ); assert!( KeyPair::try_from_seed(vec![0; 32], Algorithm::Secp256k1).is_err(), "checked Torii fixtures must reject invalid secp256k1 seed material" ); });
 
 fn checked_torii_test_transaction(
     builder: TransactionBuilder,
@@ -1620,39 +1604,7 @@ fn checked_torii_test_block_signature(
     )
 }
 
-#[test]
-fn checked_torii_test_block_signature_verifies_and_rejects_wrong_key() {
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xb1,
-        Algorithm::BlsNormal,
-        "derive Torii block signature fixture key",
-    );
-    let header = BlockHeader::new(
-        NonZeroU64::new(9).expect("nonzero height"),
-        None,
-        None,
-        None,
-        0,
-        0,
-    );
-    let signature =
-        checked_torii_test_block_signature(0, &keypair, &header, "sign Torii block fixture");
-
-    signature
-        .signature()
-        .verify_hash(keypair.public_key(), header.hash())
-        .expect("checked Torii block fixture signature verifies");
-
-    let wrong_key = checked_torii_test_keypair_from_seed_byte(
-        0xb2,
-        Algorithm::BlsNormal,
-        "derive wrong Torii block signature fixture key",
-    );
-    signature
-        .signature()
-        .verify_hash(wrong_key.public_key(), header.hash())
-        .expect_err("checked Torii block fixture signature rejects wrong key");
-}
+torii_logical_case!(#[test] sync torii_case_0104, "checked_torii_test_block_signature_verifies_and_rejects_wrong_key", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "851b93f1442edc09de97d851a6f21efc65460eccd01c9d2e51ecd6783f586954", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let keypair = checked_torii_test_keypair_from_seed_byte( 0xb1, Algorithm::BlsNormal, "derive Torii block signature fixture key", ); let header = BlockHeader::new( NonZeroU64::new(9).expect("nonzero height"), None, None, None, 0, 0, ); let signature = checked_torii_test_block_signature(0, &keypair, &header, "sign Torii block fixture"); signature .signature() .verify_hash(keypair.public_key(), header.hash()) .expect("checked Torii block fixture signature verifies"); let wrong_key = checked_torii_test_keypair_from_seed_byte( 0xb2, Algorithm::BlsNormal, "derive wrong Torii block signature fixture key", ); signature .signature() .verify_hash(wrong_key.public_key(), header.hash()) .expect_err("checked Torii block fixture signature rejects wrong key"); });
 
 fn mk_app_state_for_tests_with_world_and_options(
     world: World,
@@ -2170,237 +2122,17 @@ pub async fn mk_norito_rpc_test_harness(
     (app, metrics)
 }
 
-#[tokio::test]
-async fn runtime_handlers_ok_without_token_and_rate_limit() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
+torii_logical_case!(#[tokio::test] async torii_case_0105, "runtime_handlers_ok_without_token_and_rate_limit", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "32c352904628650df8a3da80e7da7a67365bc395b29ce96d30803abe0c808044", "2bfb4b5b5d44d6bbb5ade47791ce4fd785142ea2cc0f17d09f28384c1301ab11", 5 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let resp = super::handler_runtime_abi_active( State(app.clone()), headers.clone(), crate::loopback_connect_info(), None, ) .await .expect("ok"); assert_eq!(resp.status(), axum::http::StatusCode::OK); let bytes = response_bytes(resp, "body").await; let active: crate::runtime::RuntimeAbiActiveResponse = norito::json::from_slice(&bytes).expect("decode json"); assert_eq!(active.abi_version, 1); let resp = super::handler_runtime_abi_hash(State(app), headers, crate::loopback_connect_info(), None) .await .expect("ok"); assert_eq!(resp.status(), axum::http::StatusCode::OK); let bytes = response_bytes(resp, "body").await; let hash: crate::runtime::RuntimeAbiHashResponse = norito::json::from_slice(&bytes).expect("decode json"); assert_eq!(hash.policy, "V1"); assert_eq!(hash.abi_hash_hex.len(), 64); });
 
-    // Active ABI version
-    let resp = super::handler_runtime_abi_active(
-        State(app.clone()),
-        headers.clone(),
-        crate::loopback_connect_info(),
-        None,
-    )
-    .await
-    .expect("ok");
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let active: crate::runtime::RuntimeAbiActiveResponse =
-        norito::json::from_slice(&bytes).expect("decode json");
-    assert_eq!(active.abi_version, 1);
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0106, "explorer_transaction_detail_not_found_returns_json_response", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "096818999355768c7a7c062f2dfd17130638efb08099120fc11a5ddf08b7d63b", "aa6a70ba108fb9dd6e21897009fd4fbabfa9ecc171dbdddcffd4df72696a9aaa", 2 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let missing_hash = "00".repeat(32); let response = super::handler_explorer_transaction_detail( State(app), headers, crate::loopback_connect_info(), axum::extract::Path(missing_hash), ) .await .expect("explorer detail handler should map errors to HTTP responses"); assert_eq!(response.status(), StatusCode::NOT_FOUND); assert_eq!( header_text(response.headers(), axum::http::header::CONTENT_TYPE), Some("application/json") ); let bytes = response_bytes(response, "response body").await; let _payload: norito::json::Value = norito::json::from_slice(&bytes).expect("json error payload"); });
 
-    // ABI hash
-    let resp =
-        super::handler_runtime_abi_hash(State(app), headers, crate::loopback_connect_info(), None)
-            .await
-            .expect("ok");
-    assert_eq!(resp.status(), axum::http::StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    let hash: crate::runtime::RuntimeAbiHashResponse =
-        norito::json::from_slice(&bytes).expect("decode json");
-    assert_eq!(hash.policy, "V1");
-    assert_eq!(hash.abi_hash_hex.len(), 64);
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0107, "explorer_instruction_detail_not_found_returns_json_response", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "bb79f21875183adb09d8ad3622d4116c52a876a11fa27cc94d0eb3239ffe5dff", "aa6a70ba108fb9dd6e21897009fd4fbabfa9ecc171dbdddcffd4df72696a9aaa", 2 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let missing_hash = "00".repeat(32); let response = super::handler_explorer_instruction_detail( State(app), headers, crate::loopback_connect_info(), axum::extract::Path((missing_hash, 0)), ) .await .expect("explorer instruction detail handler should map errors to HTTP responses"); assert_eq!(response.status(), StatusCode::NOT_FOUND); assert_eq!( header_text(response.headers(), axum::http::header::CONTENT_TYPE), Some("application/json") ); let bytes = response_bytes(response, "response body").await; let _payload: norito::json::Value = norito::json::from_slice(&bytes).expect("json error payload"); });
 
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn explorer_transaction_detail_not_found_returns_json_response() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-    let missing_hash = "00".repeat(32);
+torii_logical_case!(#[cfg(feature = "telemetry")] #[tokio::test] async torii_case_0108, "debug_witness_returns_json_body", "702a1fa43c657f79f836777f4249418cb34cf7c70d87b44d8b986038c4c76093", "f55efdd2942ed0b09de570897eeb9c988bc596bb22e46d9828ee9f0aeb344f85", "4cadeab1d7326bbabdcb5c7266cb8af8019c6313ccfa9131fa4719a34f28bee9", 2 => { let app = mk_app_state_for_tests(); let headers = HeaderMap::new(); let accept = Some(crate::utils::extractors::ExtractAccept( HeaderValue::from_static("application/json"), )); let resp = super::handler_debug_witness(State(app), headers, crate::loopback_connect_info(), accept) .await .expect("debug witness response"); assert_eq!(resp.status(), StatusCode::OK); let content_type = resp .headers() .get(axum::http::header::CONTENT_TYPE) .expect("content type header"); assert_eq!(content_type, "application/json"); let bytes = response_bytes(resp, "response body").await; let _parsed: norito::json::Value = norito::json::from_slice(&bytes).expect("valid json"); });
 
-    let response = super::handler_explorer_transaction_detail(
-        State(app),
-        headers,
-        crate::loopback_connect_info(),
-        axum::extract::Path(missing_hash),
-    )
-    .await
-    .expect("explorer detail handler should map errors to HTTP responses");
+torii_logical_case!(#[tokio::test] async torii_case_0109, "torii_tx_rate_uses_config_and_queue_default", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "196c70f34bb7d8c66777e4a96eeb39075b8c84bb579b87ae22a0c62c832d52fb", "fe04564bd33e9a6e91d79a1e0e35892c901154bb38204fd14d5a8a11706dc006", 3 => { let mut cfg = crate::test_utils::mk_minimal_root_cfg(); cfg.torii.tx_rate_per_authority_per_sec = Some(NonZeroU32::new(123).expect("nonzero tx rate")); cfg.torii.tx_burst_per_authority = Some(NonZeroU32::new(456).expect("nonzero tx burst")); cfg.torii.api_high_load_tx_threshold = None; let (kiso, _child) = KisoHandle::start(cfg.clone()); let kura = Kura::blank_kura_for_testing(); let query = LiveQueryStore::start_test(); let state = Arc::new(IrohaState::new_for_testing( World::default(), kura.clone(), query, )); let queue_cfg = iroha_config::parameters::actual::Queue { capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"), capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"), transaction_time_to_live: Duration::from_secs(60), ..Default::default() }; let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0; let queue = Arc::new(Queue::from_config(queue_cfg, queue_events)); let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default()); let _ = peers_tx; let torii = Torii::new_with_handle( ChainId::from("tx-rate-test"), signed_query_test_network_id(), kiso, cfg.torii.clone(), queue, tokio::sync::broadcast::channel(1).0, LiveQueryStore::start_test(), kura, state, cfg.common.key_pair.clone(), OnlinePeersProvider::new(peers_rx), None, routing::MaybeTelemetry::disabled(), ); assert_eq!(torii.tx_rate_per_authority_per_sec.unwrap().get(), 123); assert_eq!(torii.tx_burst_per_authority.unwrap().get(), 456); assert_eq!(torii.high_load_tx_threshold, 50); });
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/json")
-    );
-
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
-    let _payload: norito::json::Value =
-        norito::json::from_slice(&bytes).expect("json error payload");
-}
-
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn explorer_instruction_detail_not_found_returns_json_response() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-    let missing_hash = "00".repeat(32);
-
-    let response = super::handler_explorer_instruction_detail(
-        State(app),
-        headers,
-        crate::loopback_connect_info(),
-        axum::extract::Path((missing_hash, 0)),
-    )
-    .await
-    .expect("explorer instruction detail handler should map errors to HTTP responses");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/json")
-    );
-
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
-    let _payload: norito::json::Value =
-        norito::json::from_slice(&bytes).expect("json error payload");
-}
-
-#[cfg(feature = "telemetry")]
-#[tokio::test]
-async fn debug_witness_returns_json_body() {
-    let app = mk_app_state_for_tests();
-    let headers = HeaderMap::new();
-    let accept = Some(crate::utils::extractors::ExtractAccept(
-        HeaderValue::from_static("application/json"),
-    ));
-
-    let resp =
-        super::handler_debug_witness(State(app), headers, crate::loopback_connect_info(), accept)
-            .await
-            .expect("debug witness response");
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let content_type = resp
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .expect("content type header");
-    assert_eq!(content_type, "application/json");
-
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("response body");
-    let _parsed: norito::json::Value = norito::json::from_slice(&bytes).expect("valid json");
-}
-
-#[tokio::test]
-async fn torii_tx_rate_uses_config_and_queue_default() {
-    let mut cfg = crate::test_utils::mk_minimal_root_cfg();
-    cfg.torii.tx_rate_per_authority_per_sec = Some(NonZeroU32::new(123).expect("nonzero tx rate"));
-    cfg.torii.tx_burst_per_authority = Some(NonZeroU32::new(456).expect("nonzero tx burst"));
-    cfg.torii.api_high_load_tx_threshold = None;
-
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(IrohaState::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue {
-        capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"),
-        capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"),
-        transaction_time_to_live: Duration::from_secs(60),
-        ..Default::default()
-    };
-    let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(Queue::from_config(queue_cfg, queue_events));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-    let torii = Torii::new_with_handle(
-        ChainId::from("tx-rate-test"),
-        signed_query_test_network_id(),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        OnlinePeersProvider::new(peers_rx),
-        None,
-        routing::MaybeTelemetry::disabled(),
-    );
-
-    assert_eq!(torii.tx_rate_per_authority_per_sec.unwrap().get(), 123);
-    assert_eq!(torii.tx_burst_per_authority.unwrap().get(), 456);
-    assert_eq!(torii.high_load_tx_threshold, 50);
-}
-
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn torii_ram_lfe_uses_config_runtime() {
-    let mut cfg = crate::test_utils::mk_minimal_root_cfg();
-    let signer =
-        checked_torii_test_ed25519_keypair(0x9f, "derive Torii RAM-LFE config signer fixture key");
-    cfg.torii.ram_lfe = Some(iroha_config::parameters::actual::ToriiRamLfe {
-        programs: vec![iroha_config::parameters::actual::ToriiRamLfeProgram {
-            program_id: "phone_retail".parse().expect("program id"),
-            secret: iroha_crypto::RamLfeSecret::try_from(vec![0x01, 0x02, 0x03, 0x04])
-                .expect("valid RAM-LFE test secret"),
-            hidden_program: iroha_crypto::default_bfv_programmed_hidden_program(),
-            signer_private_key: signer.private_key().clone(),
-            receipt_ttl: Some(Duration::from_secs(30)),
-        }],
-    });
-
-    let (kiso, _child) = KisoHandle::start(cfg.clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = Arc::new(IrohaState::new_for_testing(
-        World::default(),
-        kura.clone(),
-        query,
-    ));
-    let queue_cfg = iroha_config::parameters::actual::Queue {
-        capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"),
-        capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"),
-        transaction_time_to_live: Duration::from_secs(60),
-        ..Default::default()
-    };
-    let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0;
-    let queue = Arc::new(Queue::from_config(queue_cfg, queue_events));
-    let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
-    let _ = peers_tx;
-
-    let torii = Torii::new_with_handle(
-        ChainId::from("identifier-resolver-config-test"),
-        signed_query_test_network_id(),
-        kiso,
-        cfg.torii.clone(),
-        queue,
-        tokio::sync::broadcast::channel(1).0,
-        LiveQueryStore::start_test(),
-        kura,
-        state,
-        cfg.common.key_pair.clone(),
-        OnlinePeersProvider::new(peers_rx),
-        None,
-        routing::MaybeTelemetry::disabled(),
-    );
-
-    assert!(
-        torii.identifier_resolver.is_some(),
-        "Torii should build an in-process identifier resolver from config"
-    );
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0110, "torii_ram_lfe_uses_config_runtime", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "f6fce2580dc882a99584ed32c002cd2a26f8cf7e445a076fb3a5265e6515ded6", "05f4757b79e7ea805cfdf23f3dc9a6823f3eb3d25cb73a4f6abf7fdef66f5bd7", 1 => { let mut cfg = crate::test_utils::mk_minimal_root_cfg(); let signer = checked_torii_test_ed25519_keypair(0x9f, "derive Torii RAM-LFE config signer fixture key"); cfg.torii.ram_lfe = Some(iroha_config::parameters::actual::ToriiRamLfe { programs: vec![iroha_config::parameters::actual::ToriiRamLfeProgram { program_id: "phone_retail".parse().expect("program id"), secret: iroha_crypto::RamLfeSecret::try_from(vec![0x01, 0x02, 0x03, 0x04]) .expect("valid RAM-LFE test secret"), hidden_program: iroha_crypto::default_bfv_programmed_hidden_program(), signer_private_key: signer.private_key().clone(), receipt_ttl: Some(Duration::from_secs(30)), }], }); let (kiso, _child) = KisoHandle::start(cfg.clone()); let kura = Kura::blank_kura_for_testing(); let query = LiveQueryStore::start_test(); let state = Arc::new(IrohaState::new_for_testing( World::default(), kura.clone(), query, )); let queue_cfg = iroha_config::parameters::actual::Queue { capacity: NonZeroUsize::new(100).expect("queue capacity non-zero"), capacity_per_user: NonZeroUsize::new(100).expect("queue per-user capacity non-zero"), transaction_time_to_live: Duration::from_secs(60), ..Default::default() }; let queue_events: iroha_core::EventsSender = tokio::sync::broadcast::channel(1).0; let queue = Arc::new(Queue::from_config(queue_cfg, queue_events)); let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default()); let _ = peers_tx; let torii = Torii::new_with_handle( ChainId::from("identifier-resolver-config-test"), signed_query_test_network_id(), kiso, cfg.torii.clone(), queue, tokio::sync::broadcast::channel(1).0, LiveQueryStore::start_test(), kura, state, cfg.common.key_pair.clone(), OnlinePeersProvider::new(peers_rx), None, routing::MaybeTelemetry::disabled(), ); assert!( torii.identifier_resolver.is_some(), "Torii should build an in-process identifier resolver from config" ); });
 
 fn versioned_signed_for_test(tx: &SignedTransaction) -> JsonOrNoritoVersioned<SignedTransaction> {
     JsonOrNoritoVersioned(tx.clone())
@@ -2474,6 +2206,21 @@ fn install_single_slot_transaction_queue(app: &mut SharedAppState) {
     app_mut.high_load_tx_threshold = usize::MAX;
 }
 
+fn log_transaction_for_test(
+    network_id: NetworkId,
+    authority: AccountId,
+    keypair: &KeyPair,
+    message: &str,
+) -> SignedTransaction {
+    TransactionBuilder::new(
+        network_id,
+        authority,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, message.to_owned())])
+    .sign(keypair.private_key())
+}
+
 fn transaction_with_invalid_signature_for_test(mut tx: SignedTransaction) -> SignedTransaction {
     let mut signature = tx.signature().payload().payload().to_vec();
     let last = signature
@@ -2486,344 +2233,14 @@ fn transaction_with_invalid_signature_for_test(mut tx: SignedTransaction) -> Sig
     tx
 }
 
-#[tokio::test]
-async fn handler_post_transaction_uses_tx_rate_limiter() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut = Arc::get_mut(&mut app).expect("unique app state");
-        app_mut.high_load_tx_threshold = usize::MAX;
-        app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
-        app_mut.fee_policy = FeePolicy::Disabled;
-    }
+torii_logical_case!(#[tokio::test] async torii_case_0111, "handler_post_transaction_uses_tx_rate_limiter", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "4114840849d72a81c5813fd60e665e7cffb6728f9741e289ce291d32244c5e57", "1273e76dfa9a47e5705aaa8326d294d7f7517a067d9e1d509404eea41c2325ce", 6 => { let mut app = mk_app_state_for_tests(); { let app_mut = Arc::get_mut(&mut app).expect("unique app state"); app_mut.high_load_tx_threshold = usize::MAX; app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1)); app_mut.fee_policy = FeePolicy::Disabled; } let (keypair, authority) = account_fixture(0xc1, "derive post-transaction rate-limit fixture key"); let network_id = *app.state.network_id_ref(); let tx1 = log_transaction_for_test(network_id, authority.clone(), &keypair, "rate-limit-1"); let tx2 = log_transaction_for_test(network_id, authority, &keypair, "rate-limit-2"); let headers = HeaderMap::new(); let submitted_hash = tx1.hash().to_string(); let ok = super::handler_post_transaction( State(app.clone()), headers.clone(), None, versioned_signed_for_test(&tx1), ) .await .expect("accepted"); let ok_response = ok.into_response(); assert_eq!(ok_response.status(), StatusCode::ACCEPTED); let hash_header = header_text(ok_response.headers(), "x-iroha-transaction-hash") .expect("transaction hash header must be present"); assert_eq!(hash_header, submitted_hash); let lane_header = header_text(ok_response.headers(), "x-iroha-route-lane-id") .expect("route lane header must be present"); let dataspace_header = header_text(ok_response.headers(), "x-iroha-route-dataspace-id") .expect("route dataspace header must be present"); let routed_by = header_text(ok_response.headers(), "x-iroha-routed-by") .expect("routed-by header must be present"); assert!(!lane_header.trim().is_empty()); assert!(!dataspace_header.trim().is_empty()); assert_eq!(routed_by, "local"); let err = match super::handler_post_transaction( State(app), headers, None, versioned_signed_for_test(&tx2), ) .await { Ok(_) => panic!("expected rate limit"), Err(err) => err, }; assert_eq!(err.into_response().status(), StatusCode::TOO_MANY_REQUESTS); });
 
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc1,
-        Algorithm::Ed25519,
-        "derive post-transaction rate-limit fixture key",
-    );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let network_id = *app.state.network_id_ref();
-    let tx1 = TransactionBuilder::new(
-        network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "rate-limit-1".to_string())])
-    .sign(keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        network_id,
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "rate-limit-2".to_string())])
-    .sign(keypair.private_key());
-    let headers = HeaderMap::new();
-    let submitted_hash = tx1.hash().to_string();
+torii_logical_case!(#[tokio::test] async torii_case_0112, "handler_post_transaction_reports_full_queue_before_rate_limit", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "731637aee66793e8bac9fe3ddc08e8a505ce37e2ec004849c79ea9da3a329618", "0670d456c7691de7e66ed5aebc8d7586b6ac7b3d846e7a025634c2b8e56cfe1a", 3 => { let mut app = mk_app_state_for_tests(); { let app_mut = Arc::get_mut(&mut app).expect("unique app state"); app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1)); app_mut.fee_policy = FeePolicy::Disabled; } install_single_slot_transaction_queue(&mut app); let (keypair, authority) = account_fixture(0xce, "derive queue-before-rate-limit fixture key"); let network_id = *app.state.network_id_ref(); let tx1 = log_transaction_for_test( network_id, authority.clone(), &keypair, "queue-before-rate-1", ); let tx2 = log_transaction_for_test(network_id, authority, &keypair, "queue-before-rate-2"); let mut headers = HeaderMap::new(); headers.insert("x-api-token", HeaderValue::from_static("queue-before-rate")); let first = super::handler_post_transaction( State(app.clone()), headers.clone(), None, versioned_signed_for_test(&tx1), ) .await .expect("first transaction should fill the queue") .into_response(); assert_eq!(first.status(), StatusCode::ACCEPTED); let err = match super::handler_post_transaction( State(app.clone()), headers, None, versioned_signed_for_test(&tx2), ) .await { Ok(_) => panic!("expected queue full before token rate limit"), Err(err) => err, }; let response = err.into_response(); assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS); assert_eq!( header_text(response.headers(), "x-iroha-reject-code"), Some("PRTRY:QUEUE_FULL") ); });
 
-    let ok = super::handler_post_transaction(
-        State(app.clone()),
-        headers.clone(),
-        None,
-        versioned_signed_for_test(&tx1),
-    )
-    .await
-    .expect("accepted");
-    let ok_response = ok.into_response();
-    assert_eq!(ok_response.status(), StatusCode::ACCEPTED);
-    let hash_header = ok_response
-        .headers()
-        .get("x-iroha-transaction-hash")
-        .and_then(|value| value.to_str().ok())
-        .expect("transaction hash header must be present");
-    assert_eq!(hash_header, submitted_hash);
-    let lane_header = ok_response
-        .headers()
-        .get("x-iroha-route-lane-id")
-        .and_then(|value| value.to_str().ok())
-        .expect("route lane header must be present");
-    let dataspace_header = ok_response
-        .headers()
-        .get("x-iroha-route-dataspace-id")
-        .and_then(|value| value.to_str().ok())
-        .expect("route dataspace header must be present");
-    let routed_by = ok_response
-        .headers()
-        .get("x-iroha-routed-by")
-        .and_then(|value| value.to_str().ok())
-        .expect("routed-by header must be present");
-    assert!(!lane_header.trim().is_empty());
-    assert!(!dataspace_header.trim().is_empty());
-    assert_eq!(routed_by, "local");
+torii_logical_case!(#[tokio::test] async torii_case_0113, "handler_post_transaction_uses_authenticated_api_token_rate_limit_key", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "1eaa748c19b81efed4a9cf23a5682f56bc25ee753c7806866e82b04eafdd0b3c", "73d99659e8611051f34b1cf4835f2a466428e5fa6b3343464e3d7da1be9994fa", 2 => { let mut app = mk_app_state_for_tests(); { let app_mut = Arc::get_mut(&mut app).expect("unique app state"); app_mut.high_load_tx_threshold = usize::MAX; app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1)); app_mut.fee_policy = FeePolicy::Disabled; app_mut.require_api_token = true; app_mut.api_tokens_set = Arc::new(HashSet::from(["shared-token".to_owned()])); } let first_keypair = checked_torii_test_keypair_from_seed_byte( 0xc2, Algorithm::Ed25519, "derive first post-transaction API-token fixture key", ); let second_keypair = checked_torii_test_keypair_from_seed_byte( 0xc3, Algorithm::Ed25519, "derive second post-transaction API-token fixture key", ); let network_id = *app.state.network_id_ref(); let tx1 = log_transaction_for_test( network_id, AccountId::new(first_keypair.public_key().clone()), &first_keypair, "token-rate-limit-1", ); let tx2 = log_transaction_for_test( network_id, AccountId::new(second_keypair.public_key().clone()), &second_keypair, "token-rate-limit-2", ); let mut headers = HeaderMap::new(); headers.insert("x-api-token", HeaderValue::from_static("shared-token")); let first = super::handler_post_transaction( State(app.clone()), headers.clone(), None, versioned_signed_for_test(&tx1), ) .await .expect("first token-keyed transaction accepted") .into_response(); assert_eq!(first.status(), StatusCode::ACCEPTED); let err = match super::handler_post_transaction( State(app), headers, None, versioned_signed_for_test(&tx2), ) .await { Ok(_) => panic!("expected shared token rate limit"), Err(err) => err, }; assert_eq!(err.into_response().status(), StatusCode::TOO_MANY_REQUESTS); });
 
-    let err = match super::handler_post_transaction(
-        State(app),
-        headers,
-        None,
-        versioned_signed_for_test(&tx2),
-    )
-    .await
-    {
-        Ok(_) => panic!("expected rate limit"),
-        Err(err) => err,
-    };
-    assert_eq!(err.into_response().status(), StatusCode::TOO_MANY_REQUESTS);
-}
+torii_logical_case!(#[tokio::test] async torii_case_0114, "handler_post_transaction_reuses_resolved_route_for_enqueue", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "76eb1ddb59035750157665fe75300e0e85c20c09610dfcc8d7e52ac2bd5ffc9d", "33b6835c949b70286c4c295f1134593cab92ec5e64dc1c176d8121f18387f884", 3 => { let mut app = mk_app_state_for_tests(); let route_calls = install_counting_route_queue(&mut app); let (keypair, authority) = account_fixture(0xc4, "derive post-transaction route-cache fixture key"); let transaction = log_transaction_for_test( *app.state.network_id_ref(), authority, &keypair, "route-cache-submit", ); let response = super::handler_post_transaction( State(app.clone()), HeaderMap::new(), None, versioned_signed_for_test(&transaction), ) .await .expect("accepted") .into_response(); assert_eq!(response.status(), StatusCode::ACCEPTED); assert_eq!(app.queue.active_len(), 1); assert_eq!( route_calls.load(Ordering::Relaxed), 1, "handler should route once and pass the resolved decision into queue push" ); });
 
-#[tokio::test]
-async fn handler_post_transaction_reports_full_queue_before_rate_limit() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut = Arc::get_mut(&mut app).expect("unique app state");
-        app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
-        app_mut.fee_policy = FeePolicy::Disabled;
-    }
-    install_single_slot_transaction_queue(&mut app);
+torii_logical_case!(#[tokio::test] async torii_case_0115, "handler_post_transaction_entrypoint_accepts_external_entrypoint", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "17a3f553976f644d81f79deff0b8cde580ea115ee3a430a29c2467e868a2305c", "378e9bb8e5f332e4473f9653ff077d2002b8ef2c70f40c2889bdaaaa2bd67f3f", 3 => { let mut app = mk_app_state_for_tests(); Arc::get_mut(&mut app) .expect("unique app state") .high_load_tx_threshold = usize::MAX; let (keypair, authority) = account_fixture(0xc5, "derive entrypoint external fixture key"); let transaction = log_transaction_for_test( *app.state.network_id_ref(), authority, &keypair, "entrypoint-submit", ); let entrypoint = TransactionEntrypoint::External(transaction); let response = super::handler_post_transaction_entrypoint( State(app.clone()), HeaderMap::new(), None, versioned_entrypoint_for_test(entrypoint), ) .await .expect("accepted") .into_response(); assert_eq!(response.status(), StatusCode::ACCEPTED); let entrypoint_hash = header_text(response.headers(), "x-iroha-entrypoint-hash") .expect("entrypoint hash header must be present"); let tx_hash = header_text(response.headers(), "x-iroha-transaction-hash") .expect("transaction hash header must be present"); assert_eq!(tx_hash, entrypoint_hash); assert_eq!(app.queue.active_len(), 1); });
 
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xce,
-        Algorithm::Ed25519,
-        "derive queue-before-rate-limit fixture key",
-    );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let network_id = *app.state.network_id_ref();
-    let tx1 = TransactionBuilder::new(
-        network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "queue-before-rate-1".to_string())])
-    .sign(keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        network_id,
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "queue-before-rate-2".to_string())])
-    .sign(keypair.private_key());
-    let mut headers = HeaderMap::new();
-    headers.insert("x-api-token", HeaderValue::from_static("queue-before-rate"));
-
-    let first = super::handler_post_transaction(
-        State(app.clone()),
-        headers.clone(),
-        None,
-        versioned_signed_for_test(&tx1),
-    )
-    .await
-    .expect("first transaction should fill the queue")
-    .into_response();
-    assert_eq!(first.status(), StatusCode::ACCEPTED);
-
-    let err = match super::handler_post_transaction(
-        State(app.clone()),
-        headers,
-        None,
-        versioned_signed_for_test(&tx2),
-    )
-    .await
-    {
-        Ok(_) => panic!("expected queue full before token rate limit"),
-        Err(err) => err,
-    };
-    let response = err.into_response();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        response
-            .headers()
-            .get("x-iroha-reject-code")
-            .and_then(|value| value.to_str().ok()),
-        Some("PRTRY:QUEUE_FULL")
-    );
-}
-
-#[tokio::test]
-async fn handler_post_transaction_uses_authenticated_api_token_rate_limit_key() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let app_mut = Arc::get_mut(&mut app).expect("unique app state");
-        app_mut.high_load_tx_threshold = usize::MAX;
-        app_mut.tx_rate_limiter = limits::RateLimiter::new(Some(1), Some(1));
-        app_mut.fee_policy = FeePolicy::Disabled;
-        app_mut.require_api_token = true;
-        app_mut.api_tokens_set = Arc::new(HashSet::from(["shared-token".to_owned()]));
-    }
-
-    let first_keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc2,
-        Algorithm::Ed25519,
-        "derive first post-transaction API-token fixture key",
-    );
-    let second_keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc3,
-        Algorithm::Ed25519,
-        "derive second post-transaction API-token fixture key",
-    );
-    let network_id = *app.state.network_id_ref();
-    let tx1 = TransactionBuilder::new(
-        network_id,
-        AccountId::new(first_keypair.public_key().clone()),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "token-rate-limit-1".to_string())])
-    .sign(first_keypair.private_key());
-    let tx2 = TransactionBuilder::new(
-        network_id,
-        AccountId::new(second_keypair.public_key().clone()),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "token-rate-limit-2".to_string())])
-    .sign(second_keypair.private_key());
-    let mut headers = HeaderMap::new();
-    headers.insert("x-api-token", HeaderValue::from_static("shared-token"));
-
-    let first = super::handler_post_transaction(
-        State(app.clone()),
-        headers.clone(),
-        None,
-        versioned_signed_for_test(&tx1),
-    )
-    .await
-    .expect("first token-keyed transaction accepted")
-    .into_response();
-    assert_eq!(first.status(), StatusCode::ACCEPTED);
-
-    let err = match super::handler_post_transaction(
-        State(app),
-        headers,
-        None,
-        versioned_signed_for_test(&tx2),
-    )
-    .await
-    {
-        Ok(_) => panic!("expected shared token rate limit"),
-        Err(err) => err,
-    };
-    assert_eq!(err.into_response().status(), StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[tokio::test]
-async fn handler_post_transaction_reuses_resolved_route_for_enqueue() {
-    let mut app = mk_app_state_for_tests();
-    let route_calls = install_counting_route_queue(&mut app);
-
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc4,
-        Algorithm::Ed25519,
-        "derive post-transaction route-cache fixture key",
-    );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        *app.state.network_id_ref(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "route-cache-submit".to_string())])
-    .sign(keypair.private_key());
-
-    let response = super::handler_post_transaction(
-        State(app.clone()),
-        HeaderMap::new(),
-        None,
-        versioned_signed_for_test(&transaction),
-    )
-    .await
-    .expect("accepted")
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(app.queue.active_len(), 1);
-    assert_eq!(
-        route_calls.load(Ordering::Relaxed),
-        1,
-        "handler should route once and pass the resolved decision into queue push"
-    );
-}
-
-#[tokio::test]
-async fn handler_post_transaction_entrypoint_accepts_external_entrypoint() {
-    let mut app = mk_app_state_for_tests();
-    Arc::get_mut(&mut app)
-        .expect("unique app state")
-        .high_load_tx_threshold = usize::MAX;
-
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc5,
-        Algorithm::Ed25519,
-        "derive entrypoint external fixture key",
-    );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        *app.state.network_id_ref(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(Level::INFO, "entrypoint-submit".to_string())])
-    .sign(keypair.private_key());
-    let entrypoint = TransactionEntrypoint::External(transaction);
-
-    let response = super::handler_post_transaction_entrypoint(
-        State(app.clone()),
-        HeaderMap::new(),
-        None,
-        versioned_entrypoint_for_test(entrypoint),
-    )
-    .await
-    .expect("accepted")
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let entrypoint_hash = response
-        .headers()
-        .get("x-iroha-entrypoint-hash")
-        .and_then(|value| value.to_str().ok())
-        .expect("entrypoint hash header must be present");
-    let tx_hash = response
-        .headers()
-        .get("x-iroha-transaction-hash")
-        .and_then(|value| value.to_str().ok())
-        .expect("transaction hash header must be present");
-    assert_eq!(tx_hash, entrypoint_hash);
-    assert_eq!(app.queue.active_len(), 1);
-}
-
-#[tokio::test]
-async fn handler_post_transaction_entrypoint_reuses_resolved_route_for_enqueue() {
-    let mut app = mk_app_state_for_tests();
-    let route_calls = install_counting_route_queue(&mut app);
-
-    let keypair = checked_torii_test_keypair_from_seed_byte(
-        0xc6,
-        Algorithm::Ed25519,
-        "derive entrypoint route-cache fixture key",
-    );
-    let authority = AccountId::new(keypair.public_key().clone());
-    let transaction = TransactionBuilder::new(
-        *app.state.network_id_ref(),
-        authority,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_instructions([Log::new(
-        Level::INFO,
-        "entrypoint-route-cache-submit".to_string(),
-    )])
-    .sign(keypair.private_key());
-    let entrypoint = TransactionEntrypoint::External(transaction);
-
-    let response = super::handler_post_transaction_entrypoint(
-        State(app.clone()),
-        HeaderMap::new(),
-        None,
-        versioned_entrypoint_for_test(entrypoint),
-    )
-    .await
-    .expect("accepted")
-    .into_response();
-
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(app.queue.active_len(), 1);
-    assert_eq!(
-        route_calls.load(Ordering::Relaxed),
-        1,
-        "entrypoint handler should route once and pass the resolved decision into queue push"
-    );
-}
+torii_logical_case!(#[tokio::test] async torii_case_0116, "handler_post_transaction_entrypoint_reuses_resolved_route_for_enqueue", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "034a96dcdeb5ad7b159981d1f0f557413523a443efe944f9839fc3e6a6dce93b", "f74bcc0e967a22857b27ef6bc898d7b6328c5dba1edffda3cc8ef3cad16210d3", 3 => { let mut app = mk_app_state_for_tests(); let route_calls = install_counting_route_queue(&mut app); let (keypair, authority) = account_fixture(0xc6, "derive entrypoint route-cache fixture key"); let transaction = log_transaction_for_test( *app.state.network_id_ref(), authority, &keypair, "entrypoint-route-cache-submit", ); let entrypoint = TransactionEntrypoint::External(transaction); let response = super::handler_post_transaction_entrypoint( State(app.clone()), HeaderMap::new(), None, versioned_entrypoint_for_test(entrypoint), ) .await .expect("accepted") .into_response(); assert_eq!(response.status(), StatusCode::ACCEPTED); assert_eq!(app.queue.active_len(), 1); assert_eq!( route_calls.load(Ordering::Relaxed), 1, "entrypoint handler should route once and pass the resolved decision into queue push" ); });

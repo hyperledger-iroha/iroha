@@ -3340,6 +3340,10 @@ impl StateTelemetry {
                 .with_label_values(&[domain_label.as_str(), action])
                 .inc();
             self.metrics
+                .kaigi_relay_manifest_updates_by_domain_total
+                .with_label_values(&[domain_label.as_str()])
+                .inc();
+            self.metrics
                 .kaigi_relay_manifest_hop_count
                 .with_label_values(&[domain_label.as_str()])
                 .observe(u64_to_f64(u64::from(hop_count)));
@@ -3354,6 +3358,10 @@ impl StateTelemetry {
             self.metrics
                 .kaigi_relay_failover_total
                 .with_label_values(&[domain_label.as_str(), call_label.as_str()])
+                .inc();
+            self.metrics
+                .kaigi_relay_failovers_by_domain_total
+                .with_label_values(&[domain_label.as_str()])
                 .inc();
             self.metrics
                 .kaigi_relay_failover_hop_count
@@ -3376,6 +3384,10 @@ impl StateTelemetry {
             self.metrics
                 .kaigi_relay_health_reports_total
                 .with_label_values(&[domain_label.as_str(), status_label])
+                .inc();
+            self.metrics
+                .kaigi_relay_health_reports_by_domain_total
+                .with_label_values(&[domain_label.as_str()])
                 .inc();
             self.metrics
                 .kaigi_relay_health_state
@@ -5424,6 +5436,16 @@ impl From<&DaPinIntentValidationError> for PinIntentSpoolReason {
     }
 }
 
+// Keep the hot-path enablement branch identical across leaf observations.  The
+// expression is expanded in place, so this adds no allocation or dispatch.
+macro_rules! record_if_enabled {
+    ($telemetry:expr => $observation:expr $(,)?) => {
+        if $telemetry.enabled.load(Ordering::Relaxed) {
+            $observation;
+        }
+    };
+}
+
 impl Telemetry {
     #[inline]
     fn default_micropayment_samples() -> MicropaymentSampleStore {
@@ -5505,9 +5527,7 @@ impl Telemetry {
 
     /// Record one bounded Musubi finalized-query cursor failure.
     pub fn record_musubi_cursor_failure(&self, reason: MusubiCursorFailureReasonV1) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.musubi.inc_cursor_failure(reason);
-        }
+        record_if_enabled!(self => self.metrics.musubi.inc_cursor_failure(reason));
     }
 
     /// Enable telemetry observations at runtime.
@@ -5523,30 +5543,22 @@ impl Telemetry {
     }
     /// Record `NEW_VIEW` publish (counter placeholder; wired later).
     pub fn inc_new_view_publish(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_new_view_publish_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_new_view_publish_total.inc());
     }
 
     /// Record `NEW_VIEW` received (counter placeholder; wired later).
     pub fn inc_new_view_recv(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_new_view_recv_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_new_view_recv_total.inc());
     }
 
     /// Record `NEW_VIEW` dropped because the peer holds a conflicting lock.
     pub fn inc_new_view_dropped_by_lock(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_new_view_dropped_by_lock_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_new_view_dropped_by_lock_total.inc());
     }
 
     /// Record commit-conflict detection (safety recovery).
     pub fn inc_commit_conflict_detected(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_commit_conflict_detected_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_commit_conflict_detected_total.inc());
     }
 
     /// Record the outcome of planning a missing-block fetch on QC-first arrival.
@@ -5580,145 +5592,83 @@ impl Telemetry {
 
     /// Record that a block-sync QC was quarantined due to missing context.
     pub fn inc_blocksync_qc_quarantine(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.blocksync_qc_quarantine_total.inc();
+        record_if_enabled!(self => self.metrics.blocksync_qc_quarantine_total.inc());
     }
 
     /// Record that a quarantined block-sync QC was revalidated.
     pub fn inc_blocksync_qc_revalidated(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.blocksync_qc_revalidated_total.inc();
+        record_if_enabled!(self => self.metrics.blocksync_qc_revalidated_total.inc());
     }
 
     /// Record a permanent block-sync QC drop grouped by reason.
     pub fn inc_blocksync_qc_final_drop(&self, reason: &'static str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .blocksync_qc_final_drop_total
-            .with_label_values(&[reason])
-            .inc();
+        record_if_enabled!(self => self.metrics.blocksync_qc_final_drop_total.with_label_values(&[reason]).inc());
     }
 
     /// Record that a QC was deferred due to missing payload.
     pub fn inc_qc_deferred_missing_payload(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.qc_deferred_missing_payload_total.inc();
+        record_if_enabled!(self => self.metrics.qc_deferred_missing_payload_total.inc());
     }
 
     /// Record that a deferred QC was resolved.
     pub fn inc_qc_deferred_resolved(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.qc_deferred_resolved_total.inc();
+        record_if_enabled!(self => self.metrics.qc_deferred_resolved_total.inc());
     }
 
     /// Record that a deferred QC expired.
     pub fn inc_qc_deferred_expired(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.qc_deferred_expired_total.inc();
+        record_if_enabled!(self => self.metrics.qc_deferred_expired_total.inc());
     }
 
     /// Record a consensus defer caused by an empty commit topology.
     pub fn inc_consensus_empty_commit_topology_defer(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .consensus_empty_commit_topology_defer_total
-            .inc();
+        record_if_enabled!(self => self.metrics.consensus_empty_commit_topology_defer_total.inc());
     }
 
     /// Record an empty-topology recovery escalation to forced view change.
     pub fn inc_consensus_empty_commit_topology_escalation(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .consensus_empty_commit_topology_escalation_total
-            .inc();
+        record_if_enabled!(self => self.metrics.consensus_empty_commit_topology_escalation_total.inc());
     }
 
     /// Record a transition in the bounded consensus recovery state machine.
     pub fn inc_consensus_recovery_state_transition(&self, state: &'static str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .consensus_recovery_state_transitions_total
-            .with_label_values(&[state])
-            .inc();
+        record_if_enabled!(self => self.metrics.consensus_recovery_state_transitions_total.with_label_values(&[state]).inc());
     }
 
     /// Record deterministic hard-cap escalations for height-scoped missing-block recovery.
     pub fn inc_consensus_missing_block_height_escalation(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .consensus_missing_block_height_escalation_total
-            .inc();
+        record_if_enabled!(self => self.metrics.consensus_missing_block_height_escalation_total.inc());
     }
 
     /// Record sidecar mismatch quarantines in fail-closed mode.
     pub fn inc_consensus_sidecar_quarantine(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.consensus_sidecar_quarantine_total.inc();
+        record_if_enabled!(self => self.metrics.consensus_sidecar_quarantine_total.inc());
     }
 
     /// Record sidecar mismatch final drops after retry/TTL bounds.
     pub fn inc_consensus_sidecar_final_drop(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.consensus_sidecar_final_drop_total.inc();
+        record_if_enabled!(self => self.metrics.consensus_sidecar_final_drop_total.inc());
     }
 
     /// Record range-pull escalation attempts.
     pub fn inc_blocksync_range_pull_escalation(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.blocksync_range_pull_escalation_total.inc();
+        record_if_enabled!(self => self.metrics.blocksync_range_pull_escalation_total.inc());
     }
 
     /// Record range-pull recovery success.
     pub fn inc_blocksync_range_pull_success(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.blocksync_range_pull_success_total.inc();
+        record_if_enabled!(self => self.metrics.blocksync_range_pull_success_total.inc());
     }
 
     /// Record range-pull recovery expiry/failure.
     pub fn inc_blocksync_range_pull_failure(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics.blocksync_range_pull_failure_total.inc();
+        record_if_enabled!(self => self.metrics.blocksync_range_pull_failure_total.inc());
     }
 
     /// Observe how long a recovery round stayed stuck before making progress/escalating.
     #[allow(clippy::cast_precision_loss)]
     pub fn observe_consensus_recovery_stuck_round(&self, age: Duration) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .consensus_recovery_stuck_round_seconds
-            .observe(age.as_secs_f64());
+        record_if_enabled!(self => self.metrics.consensus_recovery_stuck_round_seconds.observe(age.as_secs_f64()));
     }
 
     #[inline]
@@ -5782,35 +5732,17 @@ impl Telemetry {
 
     /// Record the outcome of the DA manifest guard for a block payload.
     pub fn note_da_manifest_guard(&self, result: ManifestGuardResult, reason: ManifestGuardReason) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_da_manifest_guard_total
-            .with_label_values(&[result.label(), reason.label()])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_da_manifest_guard_total.with_label_values(&[result.label(), reason.label()]).inc());
     }
 
     /// Record the outcome of the DA manifest cache lookup.
     pub fn note_da_manifest_cache(&self, result: CacheResult) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_da_manifest_cache_total
-            .with_label_values(&[result.label()])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_da_manifest_cache_total.with_label_values(&[result.label()]).inc());
     }
 
     /// Record the outcome of the DA spool cache lookup.
     pub fn note_da_spool_cache(&self, kind: DaSpoolCacheKind, result: CacheResult) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_da_spool_cache_total
-            .with_label_values(&[kind.label(), result.label()])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_da_spool_cache_total.with_label_values(&[kind.label(), result.label()]).inc());
     }
 
     /// Record how a DA pin intent from the spool was handled.
@@ -5819,24 +5751,12 @@ impl Telemetry {
         result: PinIntentSpoolResult,
         reason: PinIntentSpoolReason,
     ) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_da_pin_intent_spool_total
-            .with_label_values(&[result.label(), reason.label()])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_da_pin_intent_spool_total.with_label_values(&[result.label(), reason.label()]).inc());
     }
 
     /// Record a QC validation error grouped by reason.
     pub fn note_qc_validation_error(&self, reason: &'static str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_qc_validation_errors_total
-            .with_label_values(&[reason])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_qc_validation_errors_total.with_label_values(&[reason]).inc());
     }
 
     /// Record a validation-gate reject grouped by reason before voting.
@@ -5876,34 +5796,17 @@ impl Telemetry {
 
     /// Record which roster source was used for a block-sync update.
     pub fn note_block_sync_roster_source(&self, source: &str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_block_sync_roster_source_total
-            .with_label_values(&[source])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_block_sync_roster_source_total.with_label_values(&[source]).inc());
     }
 
     /// Record why a block-sync update was dropped due to roster validation.
     pub fn note_block_sync_roster_drop(&self, reason: &str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_block_sync_roster_drop_total
-            .with_label_values(&[reason])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_block_sync_roster_drop_total.with_label_values(&[reason]).inc());
     }
 
     /// Record that a block-sync `ShareBlocks` batch was dropped as unsolicited.
     pub fn note_block_sync_unsolicited_share_blocks_drop(&self) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_block_sync_share_blocks_unsolicited_total
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_block_sync_share_blocks_unsolicited_total.inc());
     }
 
     /// Record a view-change trigger grouped by cause.
@@ -5943,13 +5846,7 @@ impl Telemetry {
 
     /// Record an invalid-signature drop grouped by message kind and whether it was logged or throttled.
     pub fn inc_invalid_signature(&self, kind: &'static str, outcome: &'static str) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.metrics
-            .sumeragi_invalid_signature_total
-            .with_label_values(&[kind, outcome])
-            .inc();
+        record_if_enabled!(self => self.metrics.sumeragi_invalid_signature_total.with_label_values(&[kind, outcome]).inc());
     }
 
     /// Record an AXT policy rejection grouped by lane id and reason.
@@ -5975,24 +5872,14 @@ impl Telemetry {
     ///
     /// Canonical `event` labels: `cache_hit` and `cache_miss`.
     pub fn note_axt_policy_snapshot_cache_event(&self, event: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .axt_policy_snapshot_cache_events_total
-                .with_label_values(&[event])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.axt_policy_snapshot_cache_events_total.with_label_values(&[event]).inc());
     }
 
     /// Record an AXT proof cache event grouped by label.
     ///
     /// Canonical `event` labels: `hit`, `miss`, `expired`, `cleared`, `pruned`.
     pub fn note_axt_proof_cache_event(&self, event: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .axt_proof_cache_events_total
-                .with_label_values(&[event])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.axt_proof_cache_events_total.with_label_values(&[event]).inc());
     }
 
     /// Publish the current AXT proof cache state for a dataspace.
@@ -6056,16 +5943,12 @@ impl Telemetry {
 
     /// Record a consensus message sent over the network (votes and QCs).
     pub fn note_consensus_message_sent(&self, msg: &BlockMessage) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.record_consensus_message(msg, true);
-        }
+        record_if_enabled!(self => self.record_consensus_message(msg, true));
     }
 
     /// Record a consensus message received from the network (votes and QCs).
     pub fn note_consensus_message_received(&self, msg: &BlockMessage) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.record_consensus_message(msg, false);
-        }
+        record_if_enabled!(self => self.record_consensus_message(msg, false));
     }
 
     fn record_consensus_message(&self, msg: &BlockMessage, sent: bool) {
@@ -6112,11 +5995,7 @@ impl Telemetry {
 
     /// Update gauges tracking missing-block retry posture.
     pub fn set_missing_block_retry_window_ms(&self, retry_window_ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_missing_block_retry_window_ms
-                .set(retry_window_ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_missing_block_retry_window_ms.set(retry_window_ms));
     }
 
     /// Update gauges tracking inflight missing-block requests.
@@ -6139,19 +6018,12 @@ impl Telemetry {
 
     /// Increment when a Witness-availability QC is assembled (placeholder counter).
     pub fn inc_wa_qc_assembled(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_wa_qc_assembled_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_wa_qc_assembled_total.inc());
     }
 
     /// Increment VRF commit/reveal reject counter labeled by reason.
     pub fn inc_vrf_reject_by_reason(&self, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_vrf_rejects_total_by_reason
-                .with_label_values(&[reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_vrf_rejects_total_by_reason.with_label_values(&[reason]).inc());
     }
 
     /// Record a consensus membership mismatch against a peer for the given height/view.
@@ -6206,30 +6078,22 @@ impl Telemetry {
 
     /// Set highest QC height. Placeholder uses existing gauge for visibility.
     pub fn set_highest_qc_height(&self, h: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_highest_qc_height.set(h);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_highest_qc_height.set(h));
     }
 
     /// Set current leader index. Placeholder; currently unused.
     pub fn set_leader_index(&self, idx: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_leader_index.set(idx);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_leader_index.set(idx));
     }
 
     /// Set locked QC height.
     pub fn set_locked_qc_height(&self, h: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_locked_qc_height.set(h);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_locked_qc_height.set(h));
     }
 
     /// Set locked QC view.
     pub fn set_locked_qc_view(&self, v: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_locked_qc_view.set(v);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_locked_qc_view.set(v));
     }
 
     /// Update gauges that track transaction queue load and saturation as observed by consensus.
@@ -6304,12 +6168,7 @@ impl Telemetry {
 
     /// Increment Torii pre-auth rejection counter for the provided reason label.
     pub fn inc_torii_pre_auth_reject(&self, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_pre_auth_reject_total
-                .with_label_values(&[reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_pre_auth_reject_total.with_label_values(&[reason]).inc());
     }
 
     /// Increment Torii operator auth event counters.
@@ -6319,16 +6178,12 @@ impl Telemetry {
         result: &'static str,
         reason: &'static str,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_operator_auth(action, result, reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_operator_auth(action, result, reason));
     }
 
     /// Increment Torii operator auth lockout counters.
     pub fn inc_torii_operator_auth_lockout(&self, action: &'static str, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_operator_auth_lockout(action, reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_operator_auth_lockout(action, reason));
     }
 
     /// Record a signature-limit rejection with the observed count and configured cap.
@@ -6351,26 +6206,17 @@ impl Telemetry {
 
     /// Record a rejection when NTS is unhealthy for time-sensitive admission.
     pub fn inc_torii_nts_unhealthy_reject(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_nts_unhealthy_reject_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_nts_unhealthy_reject_total.inc());
     }
 
     /// Record a rejection of a transaction directly signed by a multisig account.
     pub fn inc_torii_multisig_direct_sign_reject(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_multisig_direct_sign_reject_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_multisig_direct_sign_reject_total.inc());
     }
 
     /// Increment Torii `SoraFS` admission counter for the given result/reason pair.
     pub fn inc_torii_sorafs_admission(&self, result: &'static str, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_sorafs_admission_total
-                .with_label_values(&[result, reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_sorafs_admission_total.with_label_values(&[result, reason]).inc());
     }
 
     /// Record an SNS registrar outcome grouped by result and suffix.
@@ -6380,45 +6226,32 @@ impl Telemetry {
 
     /// Record an invalid Torii address observation labeled by endpoint + reason.
     pub fn inc_torii_address_invalid(&self, endpoint: &'static str, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_address_invalid(endpoint, reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_address_invalid(endpoint, reason));
     }
 
     /// Record the domain kind observed for a successfully parsed address.
     pub fn inc_torii_address_domain(&self, endpoint: &'static str, domain_kind: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_address_domain(endpoint, domain_kind);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_address_domain(endpoint, domain_kind));
     }
 
     /// Record the `account literal` selection emitted by a Torii endpoint.
     pub fn inc_torii_account_literal(&self, endpoint: &'static str, format: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_account_literal(endpoint, format);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_account_literal(endpoint, format));
     }
 
     /// Record a Norito-RPC gate observation grouped by rollout stage and outcome.
     pub fn inc_torii_norito_rpc_gate(&self, stage: &'static str, outcome: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_norito_rpc_gate(stage, outcome);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_norito_rpc_gate(stage, outcome));
     }
 
     /// Record a Torii Local-12 selector collision categorized by endpoint + kind.
     pub fn inc_torii_address_collision(&self, endpoint: &'static str, kind: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_address_collision(endpoint, kind);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_address_collision(endpoint, kind));
     }
 
     /// Record a Torii Local-12 selector collision grouped by endpoint + domain.
     pub fn inc_torii_address_collision_domain(&self, endpoint: &'static str, domain: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .inc_torii_address_collision_domain(endpoint, domain);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_address_collision_domain(endpoint, domain));
     }
 
     /// Record a DA rent quote projection for observability.
@@ -6429,24 +6262,17 @@ impl Telemetry {
         gib_months: u64,
         rent_quote: &DaRentQuote,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_da_rent_quote(cluster_label, storage_label, gib_months, rent_quote);
-        }
+        record_if_enabled!(self => self.metrics.record_da_rent_quote(cluster_label, storage_label, gib_months, rent_quote));
     }
 
     /// Observe the latency of DA chunking performed by Torii.
     pub fn observe_da_chunking_seconds(&self, seconds: f64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.observe_da_chunking_seconds(seconds);
-        }
+        record_if_enabled!(self => self.metrics.observe_da_chunking_seconds(seconds));
     }
 
     /// Record a Torii DA spool batch write outcome.
     pub fn record_torii_da_spool_batch(&self, outcome: &'static str, write_ms: f64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_torii_da_spool_batch(outcome, write_ms);
-        }
+        record_if_enabled!(self => self.metrics.record_torii_da_spool_batch(outcome, write_ms));
     }
 
     /// Record Torii DA spool artifact outcomes.
@@ -6456,17 +6282,12 @@ impl Telemetry {
         outcome: &'static str,
         count: u64,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_torii_da_spool_artifact(kind, outcome, count);
-        }
+        record_if_enabled!(self => self.metrics.record_torii_da_spool_artifact(kind, outcome, count));
     }
 
     /// Set the current Torii DA spool queue depth.
     pub fn set_torii_da_spool_queue_depth(&self, depth: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.set_torii_da_spool_queue_depth(depth);
-        }
+        record_if_enabled!(self => self.metrics.set_torii_da_spool_queue_depth(depth));
     }
 
     /// Record the result of a DA receipt ingestion attempt.
@@ -6478,29 +6299,17 @@ impl Telemetry {
         outcome: &str,
         cursor_advanced: bool,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_da_receipt_outcome(
-                lane_id,
-                epoch,
-                sequence,
-                outcome,
-                cursor_advanced,
-            );
-        }
+        record_if_enabled!(self => self.metrics.record_da_receipt_outcome(lane_id, epoch, sequence, outcome, cursor_advanced,));
     }
 
     /// Update the highest-seen DA receipt cursor for a lane/epoch.
     pub fn set_da_receipt_cursor(&self, lane_id: u32, epoch: u64, sequence: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.set_da_receipt_cursor(lane_id, epoch, sequence);
-        }
+        record_if_enabled!(self => self.metrics.set_da_receipt_cursor(lane_id, epoch, sequence));
     }
 
     /// Remove DA receipt metric state owned by retired lanes.
     pub fn prune_da_receipt_lanes(&self, lane_ids: impl IntoIterator<Item = u32>) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.prune_da_receipt_lanes(lane_ids);
-        }
+        record_if_enabled!(self => self.metrics.prune_da_receipt_lanes(lane_ids));
     }
 
     /// Record a DA shard cursor event with lane/shard labels.
@@ -6511,10 +6320,7 @@ impl Telemetry {
         shard_id: u32,
         block_height: u64,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_da_shard_cursor_event(event, lane_id, shard_id, block_height);
-        }
+        record_if_enabled!(self => self.metrics.record_da_shard_cursor_event(event, lane_id, shard_id, block_height));
     }
 
     /// Record a DA shard cursor violation derived from the supplied error.
@@ -6536,17 +6342,12 @@ impl Telemetry {
 
     /// Record the shard cursor lag measured in blocks.
     pub fn record_da_shard_cursor_lag(&self, lane_id: u32, shard_id: u32, lag_blocks: i64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .set_da_shard_cursor_lag(lane_id, shard_id, lag_blocks);
-        }
+        record_if_enabled!(self => self.metrics.set_da_shard_cursor_lag(lane_id, shard_id, lag_blocks));
     }
 
     /// Record the projected `SoraFS` fee for `provider`.
     pub fn record_sorafs_fee_projection(&self, provider: &str, fee: &Quantity) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_fee_projection(provider, fee);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_fee_projection(provider, fee));
     }
 
     /// Record `SoraFS` egress counters and observer drift for `provider`.
@@ -6557,14 +6358,7 @@ impl Telemetry {
         gateway_bytes: Option<u64>,
         orchestrator_bytes: Option<u64>,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_egress_reconciliation(
-                provider,
-                billing_bytes,
-                gateway_bytes,
-                orchestrator_bytes,
-            );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_egress_reconciliation(provider, billing_bytes, gateway_bytes, orchestrator_bytes,));
     }
 
     /// Record the latest accepted `SoraFS` reputation snapshot metrics.
@@ -6574,38 +6368,23 @@ impl Telemetry {
         observed_at_unix: u64,
         provider_scores: &[(&str, u16, bool)],
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_reputation_snapshot(
-                generated_at_unix,
-                observed_at_unix,
-                provider_scores,
-            );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_reputation_snapshot(generated_at_unix, observed_at_unix, provider_scores,));
     }
 
     /// Record one `SoraFS` orderbook API response for a routed endpoint.
     pub fn record_sorafs_orderbook_api_request(&self, route: &str, is_error: bool) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_orderbook_api_request(route, is_error);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_orderbook_api_request(route, is_error));
     }
 
     /// Mark the finalized `SoraFS` orderbook projection unready while
     /// retaining the last complete metric values for diagnosis.
     pub fn mark_sorafs_orderbook_finalized_projection_unready(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .mark_sorafs_orderbook_finalized_projection_unready();
-        }
+        record_if_enabled!(self => self.metrics.mark_sorafs_orderbook_finalized_projection_unready());
     }
 
     /// Record one fail-closed finalized `SoraFS` orderbook projection failure.
     pub fn record_sorafs_orderbook_finalized_projection_failure(&self, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_orderbook_finalized_projection_failure(reason);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_orderbook_finalized_projection_failure(reason));
     }
 
     /// Publish one complete finalized `SoraFS` orderbook metric projection.
@@ -6641,18 +6420,12 @@ impl Telemetry {
 
     /// Record one authenticated `SoraFS` gateway-compliance control response.
     pub fn record_sorafs_gateway_compliance_request(&self, operation: &str, outcome: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_gateway_compliance_request(operation, outcome);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gateway_compliance_request(operation, outcome));
     }
 
     /// Record one `SoraFS` gateway-compliance failure.
     pub fn record_sorafs_gateway_compliance_failure(&self, surface: &str, class: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_gateway_compliance_failure(surface, class);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gateway_compliance_failure(surface, class));
     }
 
     /// Record one `SoraFS` gateway-compliance serving decision.
@@ -6662,14 +6435,7 @@ impl Telemetry {
         disposition: &str,
         source: &str,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_gateway_compliance_serving_decision(
-                    subject_kind,
-                    disposition,
-                    source,
-                );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gateway_compliance_serving_decision(subject_kind, disposition, source,));
     }
 
     /// Publish one complete `SoraFS` gateway-compliance serving-catalog snapshot.
@@ -6679,21 +6445,12 @@ impl Telemetry {
         valid_until_unix: Option<u64>,
         ready: bool,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_gateway_compliance_serving_catalog(
-                    sequence,
-                    valid_until_unix,
-                    ready,
-                );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gateway_compliance_serving_catalog(sequence, valid_until_unix, ready,));
     }
 
     /// Mark the `SoraFS` gateway-compliance serving policy unavailable.
     pub fn mark_sorafs_gateway_compliance_unready(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.mark_sorafs_gateway_compliance_unready();
-        }
+        record_if_enabled!(self => self.metrics.mark_sorafs_gateway_compliance_unready());
     }
 
     /// Publish one complete, reconciled `SoraFS` reserve projection.
@@ -6701,49 +6458,32 @@ impl Telemetry {
         &self,
         projection: &SorafsReserveFinalizedProjection,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_reserve_finalized_projection(projection);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_reserve_finalized_projection(projection));
     }
 
     /// Mark the finalized `SoraFS` reserve projection unavailable.
     pub fn mark_sorafs_reserve_finalized_projection_unready(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .mark_sorafs_reserve_finalized_projection_unready();
-        }
+        record_if_enabled!(self => self.metrics.mark_sorafs_reserve_finalized_projection_unready());
     }
 
     /// Record one failed finalized `SoraFS` reserve projection attempt.
     pub fn record_sorafs_reserve_finalized_projection_failure(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_reserve_finalized_projection_failure();
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_reserve_finalized_projection_failure());
     }
 
     /// Record one `SoraFS` reserve service request outcome.
     pub fn record_sorafs_reserve_service_request(&self, route: &str, result: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_reserve_service_request(route, result);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_reserve_service_request(route, result));
     }
 
     /// Increment one `SoraFS` reserve service rate-limit counter.
     pub fn inc_sorafs_reserve_service_rate_limit(&self, route: &str, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .inc_sorafs_reserve_service_rate_limit(route, reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_reserve_service_rate_limit(route, reason));
     }
 
     /// Increment the `SoraFS` dispute counter for the provided result label.
     pub fn inc_sorafs_disputes(&self, result: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_sorafs_disputes(result);
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_disputes(result));
     }
 
     /// Record a `SoraFS` micropayment usage sample for the given provider.
@@ -6862,25 +6602,13 @@ impl Telemetry {
         tier: Option<&str>,
         latency_ms: Option<f64>,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_proof_stream_event(
-                kind,
-                result,
-                reason,
-                provider_id,
-                tier,
-                latency_ms,
-            );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_proof_stream_event(kind, result, reason, provider_id, tier, latency_ms,));
     }
 
     /// Record proof-health alert telemetry for a provider.
     #[cfg(feature = "telemetry")]
     pub fn record_sorafs_proof_health_alert(&self, alert: &SorafsProofHealthAlert) {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        emit_sorafs_proof_health_alert(&self.metrics, alert);
+        record_if_enabled!(self => emit_sorafs_proof_health_alert(&self.metrics, alert));
     }
 
     #[cfg(not(feature = "telemetry"))]
@@ -6892,9 +6620,7 @@ impl Telemetry {
 
     /// Increment canonical active-request accounting for a SoraFS gateway route.
     pub fn start_sorafs_gateway_request(&self, labels: SorafsGatewayRequestMetricLabels<'_>) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.start_sorafs_gateway_request(labels);
-        }
+        record_if_enabled!(self => self.metrics.start_sorafs_gateway_request(labels));
     }
 
     /// Complete canonical request accounting and record the response/TTFB metrics.
@@ -6903,10 +6629,7 @@ impl Telemetry {
         labels: SorafsGatewayResponseMetricLabels<'_>,
         ttfb: Duration,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .finish_sorafs_gateway_request(labels, ttfb.as_secs_f64() * 1000.0);
-        }
+        record_if_enabled!(self => self.metrics.finish_sorafs_gateway_request(labels, ttfb.as_secs_f64() * 1000.0));
     }
 
     /// Record one canonical SoraFS gateway proof-verification outcome.
@@ -6940,61 +6663,37 @@ impl Telemetry {
         tier: Option<&str>,
         latency_ms: Option<f64>,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_chunk_range(
-                endpoint,
-                status,
-                bytes,
-                chunker,
-                profile,
-                provider_id,
-                tier,
-                latency_ms,
-            );
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_chunk_range(endpoint, status, bytes, chunker, profile, provider_id, tier, latency_ms,));
     }
 
     /// Update the provider range capability gauge.
     pub fn set_sorafs_provider_range_capability(&self, feature: &str, count: i64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .set_sorafs_provider_range_capability(feature, count);
-        }
+        record_if_enabled!(self => self.metrics.set_sorafs_provider_range_capability(feature, count));
     }
 
     /// Increment the committed routing-authority cache outcome counter.
     pub fn inc_sorafs_routing_authority_cache(&self, outcome: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_sorafs_routing_authority_cache(outcome);
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_routing_authority_cache(outcome));
     }
 
     /// Increment the range fetch throttle counter for `reason`.
     pub fn inc_sorafs_range_fetch_throttle(&self, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_sorafs_range_fetch_throttle(reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_range_fetch_throttle(reason));
     }
 
     /// Increment the active range fetch concurrency gauge.
     pub fn inc_sorafs_range_fetch_concurrency(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_sorafs_range_fetch_concurrency();
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_range_fetch_concurrency());
     }
 
     /// Decrement the active range fetch concurrency gauge.
     pub fn dec_sorafs_range_fetch_concurrency(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.dec_sorafs_range_fetch_concurrency();
-        }
+        record_if_enabled!(self => self.metrics.dec_sorafs_range_fetch_concurrency());
     }
 
     /// Record a GAR policy violation observed by the gateway.
     pub fn record_sorafs_gar_violation(&self, reason: &str, detail: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_gar_violation(reason, detail);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gar_violation(reason, detail));
     }
 
     /// Record a deterministic gateway refusal emitted by Torii.
@@ -7006,10 +6705,7 @@ impl Telemetry {
         provider_id: &str,
         scope: &str,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_gateway_refusal(status, reason, profile, provider_id, scope);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_gateway_refusal(status, reason, profile, provider_id, scope));
     }
 
     /// Publish metadata about the canonical `SoraFS` gateway fixture bundle.
@@ -7020,38 +6716,22 @@ impl Telemetry {
         digest_hex: &str,
         released_at_unix: u64,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.set_sorafs_gateway_fixture_metadata(
-                version,
-                profile,
-                digest_hex,
-                released_at_unix,
-            );
-        }
+        record_if_enabled!(self => self.metrics.set_sorafs_gateway_fixture_metadata(version, profile, digest_hex, released_at_unix,));
     }
 
     /// Observe encoder-to-ingest latency for an incoming Taikai segment.
     pub fn observe_taikai_ingest_latency(&self, cluster: &str, stream: &str, latency_ms: u32) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .observe_taikai_ingest_latency(cluster, stream, latency_ms);
-        }
+        record_if_enabled!(self => self.metrics.observe_taikai_ingest_latency(cluster, stream, latency_ms));
     }
 
     /// Observe live-edge drift for an incoming Taikai segment (signed gauge + absolute histogram).
     pub fn observe_taikai_live_edge_drift(&self, cluster: &str, stream: &str, drift_ms: i32) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .observe_taikai_live_edge_drift(cluster, stream, drift_ms);
-        }
+        record_if_enabled!(self => self.metrics.observe_taikai_live_edge_drift(cluster, stream, drift_ms));
     }
 
     /// Increment Taikai ingest error counters grouped by cluster/stream/reason.
     pub fn inc_taikai_ingest_error(&self, cluster: &str, stream: &str, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .inc_taikai_ingest_error(cluster, stream, reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_taikai_ingest_error(cluster, stream, reason));
     }
 
     /// Record a Taikai alias rotation accepted via `/v1/da/ingest`.
@@ -7106,22 +6786,12 @@ impl Telemetry {
 
     /// Increment Torii active connection gauge for the provided scheme label.
     pub fn inc_torii_active_conn(&self, scheme: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_active_connections_total
-                .with_label_values(&[scheme])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_active_connections_total.with_label_values(&[scheme]).inc());
     }
 
     /// Decrement Torii active connection gauge for the provided scheme label.
     pub fn dec_torii_active_conn(&self, scheme: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_active_connections_total
-                .with_label_values(&[scheme])
-                .dec();
-        }
+        record_if_enabled!(self => self.metrics.torii_active_connections_total.with_label_values(&[scheme]).dec());
     }
 
     /// Increment background-post enqueued counter labeled by kind {Post,Broadcast}
@@ -7141,22 +6811,12 @@ impl Telemetry {
 
     /// Increment background-post overflow counter labeled by kind {Post,Broadcast}
     pub fn inc_bg_post_overflow(&self, kind: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_bg_post_overflow_total
-                .with_label_values(&[kind])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_bg_post_overflow_total.with_label_values(&[kind]).inc());
     }
 
     /// Increment background-post drop counter labeled by kind {Post,Broadcast}
     pub fn inc_bg_post_drop(&self, kind: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_bg_post_drop_total
-                .with_label_values(&[kind])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_bg_post_drop_total.with_label_values(&[kind]).inc());
     }
 
     /// Increment per-peer background-post queue depth for Post tasks.
@@ -7197,12 +6857,7 @@ impl Telemetry {
 
     /// Observe background-post age in milliseconds for a given kind {Post,Broadcast}.
     pub fn observe_bg_post_age_ms(&self, kind: &'static str, ms: f64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_bg_post_age_ms
-                .with_label_values(&[kind])
-                .observe(ms.max(0.0));
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_bg_post_age_ms.with_label_values(&[kind]).observe(ms.max(0.0)));
     }
 
     /// Set `NEW_VIEW` receipts count for a specific (height, view)
@@ -7219,9 +6874,7 @@ impl Telemetry {
 
     /// Set current RBC sessions active gauge.
     pub fn set_rbc_sessions_active(&self, active: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_sessions_active.set(active);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_sessions_active.set(active));
     }
 
     /// Increment RBC sessions pruned counter by `delta`.
@@ -7235,25 +6888,17 @@ impl Telemetry {
 
     /// Increment RBC targeted INIT repair requests counter.
     pub fn inc_rbc_init_requests(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_init_requests_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_init_requests_total.inc());
     }
 
     /// Increment RBC targeted chunk repair requests counter.
     pub fn inc_rbc_chunk_requests(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_chunk_requests_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_chunk_requests_total.inc());
     }
 
     /// Add to the total number of encoded chunk indices requested via targeted repair.
     pub fn add_rbc_requested_chunks(&self, count: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_rbc_requested_chunks_total
-                .inc_by(count);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_requested_chunks_total.inc_by(count));
     }
 
     /// Add initial RBC chunk target counters grouped by encoding/fanout policy.
@@ -7290,36 +6935,22 @@ impl Telemetry {
 
     /// Increment RBC targeted-repair fallback counter labeled by kind.
     pub fn inc_rbc_repair_fallback(&self, kind: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_rbc_repair_fallback_total
-                .with_label_values(&[kind])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_repair_fallback_total.with_label_values(&[kind]).inc());
     }
 
     /// Increment RBC READY broadcasts counter.
     pub fn inc_rbc_ready_broadcasts(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_ready_broadcasts_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_ready_broadcasts_total.inc());
     }
 
     /// Increment RBC rebroadcast skip counter labeled by kind (payload|ready).
     pub fn inc_rbc_rebroadcast_skipped(&self, kind: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_rbc_rebroadcast_skipped_total
-                .with_label_values(&[kind])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_rebroadcast_skipped_total.with_label_values(&[kind]).inc());
     }
 
     /// Increment RBC DELIVER broadcasts counter.
     pub fn inc_rbc_deliver_broadcasts(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_deliver_broadcasts_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_deliver_broadcasts_total.inc());
     }
 
     /// Add to RBC payload bytes delivered (cumulative gauge).
@@ -7337,34 +6968,22 @@ impl Telemetry {
 
     /// Add to the cumulative RS16 stripes reconstructed from parity.
     pub fn add_rbc_reconstructed_stripes(&self, count: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_rbc_reconstructed_stripes_total
-                .inc_by(count);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_reconstructed_stripes_total.inc_by(count));
     }
 
     /// Observe RBC seed/preprocessing latency in milliseconds.
     pub fn observe_rbc_seed_latency(&self, duration: Duration) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_rbc_seed_latency_ms
-                .observe(duration.as_secs_f64() * 1_000.0);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_seed_latency_ms.observe(duration.as_secs_f64() * 1_000.0));
     }
 
     /// Increment counter for RBC DELIVER deferrals waiting on READY quorum.
     pub fn inc_rbc_deliver_defer_ready(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_deliver_defer_ready_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_deliver_defer_ready_total.inc());
     }
 
     /// Increment counter for RBC DELIVER deferrals waiting on missing chunks.
     pub fn inc_rbc_deliver_defer_chunks(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_rbc_deliver_defer_chunks_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_rbc_deliver_defer_chunks_total.inc());
     }
 
     /// Increment RBC mismatch counter for the given peer and mismatch kind.
@@ -7445,9 +7064,7 @@ impl Telemetry {
 
     /// Increment availability vote ingestion counter.
     pub fn inc_da_vote_ingested(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_da_votes_ingested_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_da_votes_ingested_total.inc());
     }
 
     /// Observe QC assembly latency in milliseconds for the provided kind (e.g., `availability`).
@@ -7467,12 +7084,7 @@ impl Telemetry {
 
     /// Increment kura persistence failure counter labeled by outcome.
     pub fn inc_kura_store_failure(&self, outcome: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_kura_store_failures_total
-                .with_label_values(&[outcome])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_kura_store_failures_total.with_label_values(&[outcome]).inc());
     }
 
     /// Record the most recent kura persistence retry attempt/backoff.
@@ -7489,21 +7101,12 @@ impl Telemetry {
 
     /// Increment proposal deferral counter when the pacemaker stops due to queue backpressure.
     pub fn inc_pacemaker_backpressure_deferrals(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_backpressure_deferrals_total
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_backpressure_deferrals_total.inc());
     }
 
     /// Increment pacemaker backpressure deferral counter for the supplied reason label.
     pub fn inc_pacemaker_backpressure_deferral_reason(&self, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_backpressure_deferrals_by_reason_total
-                .with_label_values(&[reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_backpressure_deferrals_by_reason_total.with_label_values(&[reason]).inc());
     }
 
     /// Observe the duration (ms) of a pacemaker backpressure deferral window.
@@ -7523,22 +7126,12 @@ impl Telemetry {
 
     /// Set whether a pacemaker backpressure deferral is currently active.
     pub fn set_pacemaker_backpressure_deferral_active(&self, reason: &'static str, active: bool) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_backpressure_deferral_active
-                .with_label_values(&[reason])
-                .set(u64::from(active));
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_backpressure_deferral_active.with_label_values(&[reason]).set(u64::from(active)));
     }
 
     /// Record the age (ms) of the current pacemaker backpressure deferral window.
     pub fn set_pacemaker_backpressure_deferral_age_ms(&self, reason: &'static str, age_ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_backpressure_deferral_age_ms
-                .with_label_values(&[reason])
-                .set(age_ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_backpressure_deferral_age_ms.with_label_values(&[reason]).set(age_ms));
     }
 
     /// Observe pacemaker evaluation duration (ms).
@@ -7790,19 +7383,13 @@ impl Telemetry {
         retained_manifests: u64,
         live_content_bytes: u64,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_pin_resource_usage(retained_manifests, live_content_bytes);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_pin_resource_usage(retained_manifests, live_content_bytes));
     }
 
     /// Record `SoraFS` alias cache observations exposed by Torii.
     #[cfg(feature = "telemetry")]
     pub fn record_sorafs_alias_cache(&self, result: &str, reason: &str, age_secs: f64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_sorafs_alias_cache(result, reason, age_secs);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_alias_cache(result, reason, age_secs));
     }
 
     /// Record cardinality-safe HTTP request metrics for Torii.
@@ -7944,9 +7531,7 @@ impl Telemetry {
 
     /// Record an API-token-gated Torii endpoint hit without exposing token material.
     pub fn inc_torii_api_token_hit(&self, endpoint: &str, token_state: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_api_token_hit(endpoint, token_state);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_api_token_hit(endpoint, token_state));
     }
 
     /// Record metrics for the content gateway path.
@@ -7975,25 +7560,17 @@ impl Telemetry {
         bytes: u64,
         duration: Duration,
     ) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_torii_proof_request(endpoint, outcome, bytes, duration);
-        }
+        record_if_enabled!(self => self.metrics.record_torii_proof_request(endpoint, outcome, bytes, duration));
     }
 
     /// Record explorer endpoint request metrics.
     pub fn record_torii_explorer_request(&self, endpoint: &str, outcome: &str, duration: Duration) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .record_torii_explorer_request(endpoint, outcome, duration);
-        }
+        record_if_enabled!(self => self.metrics.record_torii_explorer_request(endpoint, outcome, duration));
     }
 
     /// Increment proof cache hit counter for the provided endpoint.
     pub fn inc_torii_proof_cache_hit(&self, endpoint: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_proof_cache_hit(endpoint);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_proof_cache_hit(endpoint));
     }
 
     /// Record scheme-level Torii request latency and failure counters.
@@ -8020,16 +7597,12 @@ impl Telemetry {
 
     /// Record a rejected attachment during Torii sanitization.
     pub fn inc_torii_attachment_reject(&self, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_torii_attachment_reject(reason);
-        }
+        record_if_enabled!(self => self.metrics.inc_torii_attachment_reject(reason));
     }
 
     /// Record attachment sanitization latency in milliseconds.
     pub fn observe_torii_attachment_sanitize_ms(&self, millis: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.observe_torii_attachment_sanitize_ms(millis);
-        }
+        record_if_enabled!(self => self.metrics.observe_torii_attachment_sanitize_ms(millis));
     }
 
     /// Observe attachment size/latency for the background prover.
@@ -8054,37 +7627,27 @@ impl Telemetry {
 
     /// Increment the TTL GC counter for the background prover by `deleted` entries.
     pub fn inc_torii_zk_prover_gc(&self, deleted: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_zk_prover_gc_total.inc_by(deleted);
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_prover_gc_total.inc_by(deleted));
     }
 
     /// Set the number of background prover attachments currently in flight.
     pub fn set_torii_zk_prover_inflight(&self, inflight: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_zk_prover_inflight.set(inflight);
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_prover_inflight.set(inflight));
     }
 
     /// Set the number of background prover attachments pending processing.
     pub fn set_torii_zk_prover_pending(&self, pending: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_zk_prover_pending.set(pending);
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_prover_pending.set(pending));
     }
 
     /// Set the number of IVM prove helper jobs currently proving.
     pub fn set_torii_zk_ivm_prove_inflight(&self, inflight: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_zk_ivm_prove_inflight.set(inflight);
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_ivm_prove_inflight.set(inflight));
     }
 
     /// Set the number of IVM prove helper jobs queued (waiting for an inflight slot).
     pub fn set_torii_zk_ivm_prove_queued(&self, queued: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.torii_zk_ivm_prove_queued.set(queued);
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_ivm_prove_queued.set(queued));
     }
 
     /// Record bytes processed and duration for the last background prover scan.
@@ -8097,79 +7660,49 @@ impl Telemetry {
 
     /// Increment the background prover budget exhaustion counter.
     pub fn inc_torii_zk_prover_budget_exhausted(&self, reason: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_zk_prover_budget_exhausted_total
-                .with_label_values(&[reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_zk_prover_budget_exhausted_total.with_label_values(&[reason]).inc());
     }
 
     /// Increment the in-flight proof stream gauge for `kind`.
     #[cfg(feature = "telemetry")]
     pub fn inc_sorafs_proof_stream_inflight(&self, kind: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.inc_sorafs_proof_stream_inflight(kind);
-        }
+        record_if_enabled!(self => self.metrics.inc_sorafs_proof_stream_inflight(kind));
     }
 
     /// Decrement the in-flight proof stream gauge for `kind`.
     #[cfg(feature = "telemetry")]
     pub fn dec_sorafs_proof_stream_inflight(&self, kind: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.dec_sorafs_proof_stream_inflight(kind);
-        }
+        record_if_enabled!(self => self.metrics.dec_sorafs_proof_stream_inflight(kind));
     }
 
     /// Update TLS state gauges exposed by Torii.
     pub fn set_sorafs_tls_state(&self, ech_enabled: bool, expiry: Option<Duration>) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.set_sorafs_tls_state(ech_enabled, expiry);
-        }
+        record_if_enabled!(self => self.metrics.set_sorafs_tls_state(ech_enabled, expiry));
     }
 
     /// Record the outcome of a TLS renewal attempt.
     pub fn record_sorafs_tls_renewal(&self, result: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.record_sorafs_tls_renewal(result);
-        }
+        record_if_enabled!(self => self.metrics.record_sorafs_tls_renewal(result));
     }
 
     /// Update the gauge tracking the active `SoraFS` gateway fixture version.
     pub fn set_sorafs_gateway_fixture_version(&self, version: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.set_sorafs_gateway_fixture_version(version);
-        }
+        record_if_enabled!(self => self.metrics.set_sorafs_gateway_fixture_version(version));
     }
 
     /// Increment Torii contract error counter for the provided endpoint label.
     pub fn inc_torii_contract_error(&self, endpoint: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_contract_errors_total
-                .with_label_values(&[endpoint])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_contract_errors_total.with_label_values(&[endpoint]).inc());
     }
 
     /// Increment Torii contract throttle counter for the provided endpoint label.
     pub fn inc_torii_contract_throttle(&self, endpoint: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_contract_throttled_total
-                .with_label_values(&[endpoint])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_contract_throttled_total.with_label_values(&[endpoint]).inc());
     }
 
     /// Increment Torii proof throttle counter for the provided endpoint label.
     pub fn inc_torii_proof_throttle(&self, endpoint: &'static str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .torii_proof_throttled_total
-                .with_label_values(&[endpoint])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.torii_proof_throttled_total.with_label_values(&[endpoint]).inc());
     }
 
     #[cfg(not(feature = "telemetry"))]
@@ -8362,16 +7895,12 @@ impl Telemetry {
 
     /// Set pacemaker current backoff window (ms)
     pub fn set_pacemaker_backoff_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_pacemaker_backoff_ms.set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_backoff_ms.set(ms));
     }
 
     /// Set pacemaker RTT floor (ms)
     pub fn set_pacemaker_rtt_floor_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_pacemaker_rtt_floor_ms.set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_rtt_floor_ms.set(ms));
     }
 
     /// Set static pacemaker config gauges: multipliers and max backoff
@@ -8391,28 +7920,17 @@ impl Telemetry {
 
     /// Set pacemaker jitter band config (permille)
     pub fn set_pacemaker_jitter_permille(&self, permille: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_jitter_frac_permille
-                .set(permille);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_jitter_frac_permille.set(permille));
     }
 
     /// Set pacemaker jitter magnitude (ms)
     pub fn set_pacemaker_jitter_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_pacemaker_jitter_ms.set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_jitter_ms.set(ms));
     }
 
     /// Observe per-phase latency in milliseconds (labeled by `phase`).
     pub fn observe_phase_latency_ms(&self, phase: &'static str, ms: f64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_phase_latency_ms
-                .with_label_values(&[phase])
-                .observe(ms.max(0.0));
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_phase_latency_ms.with_label_values(&[phase]).observe(ms.max(0.0)));
     }
 
     /// Record the per-phase EMA latency (milliseconds) for the given `phase`.
@@ -8440,33 +7958,21 @@ impl Telemetry {
 
     /// Set elapsed time in current consensus round (ms)
     pub fn set_pacemaker_round_elapsed_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_pacemaker_round_elapsed_ms.set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_round_elapsed_ms.set(ms));
     }
 
     /// Set current view-timeout target window (ms)
     pub fn set_pacemaker_view_timeout_target_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_view_timeout_target_ms
-                .set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_view_timeout_target_ms.set(ms));
     }
 
     /// Set remaining time until current view-timeout elapses (ms)
     pub fn set_pacemaker_view_timeout_remaining_ms(&self, ms: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_pacemaker_view_timeout_remaining_ms
-                .set(ms);
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_pacemaker_view_timeout_remaining_ms.set(ms));
     }
     /// Increase dropped messages metric
     pub fn inc_dropped_messages(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.dropped_messages.inc();
-        }
+        record_if_enabled!(self => self.metrics.dropped_messages.inc());
     }
 
     /// Increase dropped block messages metric (consensus path)
@@ -8489,44 +7995,32 @@ impl Telemetry {
 
     /// Set view changes metrics
     pub fn set_view_changes(&self, value: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.view_changes.set(value);
-        }
+        record_if_enabled!(self => self.metrics.view_changes.set(value));
     }
 
     /// Increment counter: votes accepted at proxy tail
     pub fn inc_tail_vote(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_tail_votes_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_tail_votes_total.inc());
     }
 
     /// Increment counter: widen-before-rotate events
     pub fn inc_widen_before_rotate(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_widen_before_rotate_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_widen_before_rotate_total.inc());
     }
 
     /// Increment counter: view-change suggestions
     pub fn inc_view_change_suggest(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_view_change_suggest_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_view_change_suggest_total.inc());
     }
 
     /// Increment counter: view-change installs
     pub fn inc_view_change_install(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_view_change_install_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_view_change_install_total.inc());
     }
 
     /// Increment counter: view-change rotations after proposal gaps.
     pub fn inc_proposal_gap(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_proposal_gap_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_proposal_gap_total.inc());
     }
 
     fn inc_view_change_proof_gauge(&self, outcome: &'static str) {
@@ -8595,30 +8089,22 @@ impl Telemetry {
 
     /// Increment counter when this node emits a VRF commit.
     pub fn inc_vrf_commit_emitted(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_vrf_commits_emitted_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_vrf_commits_emitted_total.inc());
     }
 
     /// Increment counter when this node emits a VRF reveal.
     pub fn inc_vrf_reveal_emitted(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_vrf_reveals_emitted_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_vrf_reveals_emitted_total.inc());
     }
 
     /// Increment counter when this node accepts a late VRF reveal.
     pub fn inc_vrf_reveal_late(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_vrf_reveals_late_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_vrf_reveals_late_total.inc());
     }
 
     /// Increment gossip fallback counter when redundant plan exhausts collectors.
     pub fn inc_gossip_fallback(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_gossip_fallback_total.inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_gossip_fallback_total.inc());
     }
 
     /// Set gossip fallback counter (best-effort, used for status snapshot alignment).
@@ -8635,39 +8121,22 @@ impl Telemetry {
 
     /// Increment counter when `BlockCreated` violates the locked QC gate.
     pub fn inc_block_created_dropped_by_lock(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_block_created_dropped_by_lock_total
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_block_created_dropped_by_lock_total.inc());
     }
 
     /// Increment counter when `BlockCreated` fails hint validation.
     pub fn inc_block_created_hint_mismatch(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_block_created_hint_mismatch_total
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_block_created_hint_mismatch_total.inc());
     }
 
     /// Increment counter when `BlockCreated` fails proposal validation.
     pub fn inc_block_created_proposal_mismatch(&self) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_block_created_proposal_mismatch_total
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_block_created_proposal_mismatch_total.inc());
     }
 
     /// Increment counter for consensus message drops/deferrals labeled by kind/outcome/reason.
     pub fn note_consensus_message_handling(&self, kind: &str, outcome: &str, reason: &str) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics
-                .sumeragi_consensus_message_handling_total
-                .with_label_values(&[kind, outcome, reason])
-                .inc();
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_consensus_message_handling_total.with_label_values(&[kind, outcome, reason]).inc());
     }
 
     /// Record the active epoch scheduling parameters (length and commit/reveal offsets).
@@ -8701,9 +8170,7 @@ impl Telemetry {
 
     /// Observe certificate size distribution (number of signatures)
     pub fn observe_cert_size(&self, size: u64) {
-        if self.enabled.load(Ordering::Relaxed) {
-            self.metrics.sumeragi_cert_size.observe(u64_to_f64(size));
-        }
+        record_if_enabled!(self => self.metrics.sumeragi_cert_size.observe(u64_to_f64(size)));
     }
 
     /// Record the latest commit-signature counts (present vs counted vs set-B vs required).
@@ -9738,6 +9205,50 @@ mod tests {
         PeerId::new(checked_keypair().public_key().clone())
     }
 
+    /// Assert a scalar telemetry metric without repeating its accessor boilerplate.
+    macro_rules! assert_metric_eq {
+        ($metric:expr => $expected:expr $(,)?) => {
+            assert_eq!($metric.get(), $expected);
+        };
+        ($metric:expr => $expected:expr, $($message:tt)+) => {
+            assert_eq!($metric.get(), $expected, $($message)+);
+        };
+    }
+
+    /// Assert a labeled telemetry metric without repeating its accessor boilerplate.
+    macro_rules! assert_labeled_metric_eq {
+        ($metric:expr, $labels:expr => $expected:expr $(,)?) => {
+            assert_eq!($metric.with_label_values($labels).get(), $expected);
+        };
+        ($metric:expr, $labels:expr => $expected:expr, $($message:tt)+) => {
+            assert_eq!(
+                $metric.with_label_values($labels).get(),
+                $expected,
+                $($message)+
+            );
+        };
+    }
+
+    /// Assert a histogram observation count through the shared telemetry test harness.
+    macro_rules! assert_histogram_count_eq {
+        ($histogram:expr => $expected:expr $(,)?) => {
+            assert_eq!($histogram.get_sample_count(), $expected);
+        };
+        ($histogram:expr => $expected:expr, $($message:tt)+) => {
+            assert_eq!($histogram.get_sample_count(), $expected, $($message)+);
+        };
+    }
+
+    /// Assert a histogram observation sum through the shared telemetry test harness.
+    macro_rules! assert_histogram_sum_eq {
+        ($histogram:expr => $expected:expr $(,)?) => {
+            assert_eq!($histogram.get_sample_sum(), $expected);
+        };
+        ($histogram:expr => $expected:expr, $($message:tt)+) => {
+            assert_eq!($histogram.get_sample_sum(), $expected, $($message)+);
+        };
+    }
+
     #[test]
     fn torii_http_metrics_expose_only_stable_route_labels() {
         let metrics = Arc::new(Metrics::default());
@@ -9756,52 +9267,9 @@ mod tests {
             Some(96),
         );
 
-        assert_eq!(
-            metrics
-                .torii_http_requests_total
-                .with_label_values(&[
-                    "offline.operation",
-                    "/v1/offline/operations/{operation_id}",
-                    "public",
-                    "json",
-                    "offline_operation_not_found",
-                    "application/json",
-                    "GET",
-                    "404",
-                ])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_http_request_bytes_total
-                .with_label_values(&[
-                    "offline.operation",
-                    "/v1/offline/operations/{operation_id}",
-                    "public",
-                    "json",
-                    "application/json",
-                    "GET",
-                ])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .torii_http_response_bytes_total
-                .with_label_values(&[
-                    "offline.operation",
-                    "/v1/offline/operations/{operation_id}",
-                    "public",
-                    "json",
-                    "offline_operation_not_found",
-                    "application/json",
-                    "GET",
-                    "404",
-                ])
-                .get(),
-            96
-        );
+        assert_labeled_metric_eq!(metrics.torii_http_requests_total, &["offline.operation", "/v1/offline/operations/{operation_id}", "public", "json", "offline_operation_not_found", "application/json", "GET", "404",] => 1);
+        assert_labeled_metric_eq!(metrics.torii_http_request_bytes_total, &["offline.operation", "/v1/offline/operations/{operation_id}", "public", "json", "application/json", "GET",] => 0);
+        assert_labeled_metric_eq!(metrics.torii_http_response_bytes_total, &["offline.operation", "/v1/offline/operations/{operation_id}", "public", "json", "offline_operation_not_found", "application/json", "GET", "404",] => 96);
 
         let exposition = metrics.try_to_string().expect("encode metrics");
         assert!(exposition.contains("route_id=\"offline.operation\""));
@@ -9838,7 +9306,7 @@ mod tests {
 
         telemetry.observe_torii_lane_admission_latency("transaction", LaneId::SINGLE, 0.25);
 
-        assert_eq!(histogram.get_sample_count(), before + 1);
+        assert_histogram_count_eq!(histogram => before + 1);
     }
 
     #[test]
@@ -9857,7 +9325,7 @@ mod tests {
             Duration::from_micros(25),
         );
 
-        assert_eq!(histogram.get_sample_count(), before + 1);
+        assert_histogram_count_eq!(histogram => before + 1);
     }
 
     #[test]
@@ -9867,14 +9335,14 @@ mod tests {
 
         telemetry.record_sorafs_pin_resource_usage(17, 4_096);
 
-        assert_eq!(metrics.torii_sorafs_pin_retained_manifests.get(), 17);
-        assert_eq!(metrics.torii_sorafs_pin_live_content_bytes.get(), 4_096);
+        assert_metric_eq!(metrics.torii_sorafs_pin_retained_manifests => 17);
+        assert_metric_eq!(metrics.torii_sorafs_pin_live_content_bytes => 4_096);
 
         telemetry.disable();
         telemetry.record_sorafs_pin_resource_usage(23, 8_192);
 
-        assert_eq!(metrics.torii_sorafs_pin_retained_manifests.get(), 17);
-        assert_eq!(metrics.torii_sorafs_pin_live_content_bytes.get(), 4_096);
+        assert_metric_eq!(metrics.torii_sorafs_pin_retained_manifests => 17);
+        assert_metric_eq!(metrics.torii_sorafs_pin_live_content_bytes => 4_096);
     }
 
     #[test]
@@ -9885,23 +9353,11 @@ mod tests {
 
         telemetry.record_sorafs_orderbook_api_request(route, true);
 
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_api_requests_total
-                .with_label_values(&["orders", "error"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_orderbook_api_requests_total, &["orders", "error"] => 1);
 
         telemetry.disable();
         telemetry.record_sorafs_orderbook_api_request(route, true);
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_api_requests_total
-                .with_label_values(&["orders", "error"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_orderbook_api_requests_total, &["orders", "error"] => 1);
     }
 
     #[test]
@@ -9921,38 +9377,16 @@ mod tests {
             12,
             11,
         );
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_finalized_projection_ready
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.torii_sorafs_orderbook_finalized_projection_ready => 1);
 
         telemetry.record_sorafs_orderbook_finalized_projection_failure("query_failed");
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_finalized_projection_ready
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_finalized_projection_failures_total
-                .with_label_values(&["query_failed"])
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.torii_sorafs_orderbook_finalized_projection_ready => 0);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_orderbook_finalized_projection_failures_total, &["query_failed"] => 1);
 
         telemetry.disable();
         telemetry.mark_sorafs_orderbook_finalized_projection_unready();
         telemetry.record_sorafs_orderbook_finalized_projection_failure("query_failed");
-        assert_eq!(
-            metrics
-                .torii_sorafs_orderbook_finalized_projection_failures_total
-                .with_label_values(&["query_failed"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_orderbook_finalized_projection_failures_total, &["query_failed"] => 1);
     }
 
     #[test]
@@ -9973,63 +9407,23 @@ mod tests {
             true,
         );
 
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_requests_total
-                .with_label_values(&["promote", "success"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_serving_decisions_total
-                .with_label_values(&["manifest_digest", "deny", "legal_safety_hold"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_failures_total
-                .with_label_values(&["serving", "expired_catalog"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_serving_catalog_sequence
-                .get(),
-            42
-        );
-        assert_eq!(metrics.torii_sorafs_gateway_compliance_ready.get(), 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_gateway_compliance_requests_total, &["promote", "success"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_gateway_compliance_serving_decisions_total, &["manifest_digest", "deny", "legal_safety_hold"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_gateway_compliance_failures_total, &["serving", "expired_catalog"] => 1);
+        assert_metric_eq!(metrics.torii_sorafs_gateway_compliance_serving_catalog_sequence => 42);
+        assert_metric_eq!(metrics.torii_sorafs_gateway_compliance_ready => 1);
 
         telemetry.mark_sorafs_gateway_compliance_unready();
-        assert_eq!(metrics.torii_sorafs_gateway_compliance_ready.get(), 0);
+        assert_metric_eq!(metrics.torii_sorafs_gateway_compliance_ready => 0);
 
         telemetry.disable();
         telemetry.record_sorafs_gateway_compliance_request("promote", "success");
         telemetry.record_sorafs_gateway_compliance_failure("serving", "expired_catalog");
         telemetry.record_sorafs_gateway_compliance_serving_catalog(Some(84), None, true);
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_requests_total
-                .with_label_values(&["promote", "success"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_failures_total
-                .with_label_values(&["serving", "expired_catalog"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_gateway_compliance_serving_catalog_sequence
-                .get(),
-            42
-        );
-        assert_eq!(metrics.torii_sorafs_gateway_compliance_ready.get(), 0);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_gateway_compliance_requests_total, &["promote", "success"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_gateway_compliance_failures_total, &["serving", "expired_catalog"] => 1);
+        assert_metric_eq!(metrics.torii_sorafs_gateway_compliance_serving_catalog_sequence => 42);
+        assert_metric_eq!(metrics.torii_sorafs_gateway_compliance_ready => 0);
     }
 
     #[test]
@@ -10047,18 +9441,8 @@ mod tests {
             custody_counts: [1, 2, 1],
             chain_reconciled_counts: [2, 1],
         });
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_height
-                .get(),
-            42
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_ready
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_height => 42);
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_ready => 1);
         telemetry.record_sorafs_reserve_service_request("top_up", "accepted");
         telemetry.inc_sorafs_reserve_service_rate_limit("top_up", "ingress");
         telemetry.record_sorafs_reserve_service_request(
@@ -10069,48 +9453,14 @@ mod tests {
             "attacker-controlled-route",
             "attacker-controlled-reason",
         );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_requests_total
-                .with_label_values(&["top_up", "accepted"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_rate_limit_total
-                .with_label_values(&["top_up", "ingress"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_requests_total
-                .with_label_values(&["unknown", "unknown"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_rate_limit_total
-                .with_label_values(&["unknown", "unknown"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_requests_total, &["top_up", "accepted"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_rate_limit_total, &["top_up", "ingress"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_requests_total, &["unknown", "unknown"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_rate_limit_total, &["unknown", "unknown"] => 1);
 
         telemetry.record_sorafs_reserve_finalized_projection_failure();
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_ready
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_failure_total
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_ready => 0);
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_failure_total => 1);
 
         telemetry.disable();
         telemetry.record_sorafs_reserve_finalized_projection(&SorafsReserveFinalizedProjection {
@@ -10127,32 +9477,10 @@ mod tests {
         telemetry.record_sorafs_reserve_finalized_projection_failure();
         telemetry.record_sorafs_reserve_service_request("top_up", "accepted");
         telemetry.inc_sorafs_reserve_service_rate_limit("top_up", "ingress");
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_height
-                .get(),
-            42
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_finalized_projection_failure_total
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_requests_total
-                .with_label_values(&["top_up", "accepted"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_reserve_service_rate_limit_total
-                .with_label_values(&["top_up", "ingress"])
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_height => 42);
+        assert_metric_eq!(metrics.torii_sorafs_reserve_finalized_projection_failure_total => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_requests_total, &["top_up", "accepted"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_reserve_service_rate_limit_total, &["top_up", "ingress"] => 1);
     }
 
     #[test]
@@ -10162,27 +9490,9 @@ mod tests {
 
         telemetry.observe_torii_query_snapshot("stored", Some(7.5), &[11, 13]);
 
-        assert_eq!(
-            metrics
-                .torii_query_snapshot_requests
-                .with_label_values(&["stored"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_query_snapshot_first_batch_ms
-                .with_label_values(&["stored"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_query_snapshot_gas_consumed_units_total
-                .with_label_values(&["stored"])
-                .get(),
-            24
-        );
+        assert_labeled_metric_eq!(metrics.torii_query_snapshot_requests, &["stored"] => 1);
+        assert_histogram_count_eq!(metrics.torii_query_snapshot_first_batch_ms.with_label_values(&["stored"]) => 1);
+        assert_labeled_metric_eq!(metrics.torii_query_snapshot_gas_consumed_units_total, &["stored"] => 24);
     }
 
     #[tokio::test]
@@ -10265,10 +9575,10 @@ mod tests {
 
         telemetry.set_commit_signature_totals(5, 3, 2, 4);
 
-        assert_eq!(metrics.sumeragi_commit_signatures_present.get(), 5);
-        assert_eq!(metrics.sumeragi_commit_signatures_counted.get(), 3);
-        assert_eq!(metrics.sumeragi_commit_signatures_set_b.get(), 2);
-        assert_eq!(metrics.sumeragi_commit_signatures_required.get(), 4);
+        assert_metric_eq!(metrics.sumeragi_commit_signatures_present => 5);
+        assert_metric_eq!(metrics.sumeragi_commit_signatures_counted => 3);
+        assert_metric_eq!(metrics.sumeragi_commit_signatures_set_b => 2);
+        assert_metric_eq!(metrics.sumeragi_commit_signatures_required => 4);
     }
 
     #[test]
@@ -10278,7 +9588,7 @@ mod tests {
 
         telemetry.observe_da_chunking_seconds(0.25);
 
-        assert_eq!(metrics.torii_da_chunking_seconds.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.torii_da_chunking_seconds => 1);
     }
 
     #[test]
@@ -10314,11 +9624,11 @@ mod tests {
 
         telemetry.set_commit_qc_summary(&cert);
 
-        assert_eq!(metrics.sumeragi_commit_qc_height.get(), 42);
-        assert_eq!(metrics.sumeragi_commit_qc_view.get(), 7);
-        assert_eq!(metrics.sumeragi_commit_qc_epoch.get(), 1);
-        assert_eq!(metrics.sumeragi_commit_qc_signatures_total.get(), 0);
-        assert_eq!(metrics.sumeragi_commit_qc_validator_set_len.get(), 2);
+        assert_metric_eq!(metrics.sumeragi_commit_qc_height => 42);
+        assert_metric_eq!(metrics.sumeragi_commit_qc_view => 7);
+        assert_metric_eq!(metrics.sumeragi_commit_qc_epoch => 1);
+        assert_metric_eq!(metrics.sumeragi_commit_qc_signatures_total => 0);
+        assert_metric_eq!(metrics.sumeragi_commit_qc_validator_set_len => 2);
     }
 
     #[test]
@@ -10330,23 +9640,11 @@ mod tests {
         telemetry.record_isi_success("register_domain");
         telemetry.record_isi_time("register_domain", Duration::from_millis(42));
 
-        assert_eq!(
-            metrics
-                .isi
-                .with_label_values(&["register_domain", "total"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .isi
-                .with_label_values(&["register_domain", "success"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.isi, &["register_domain", "total"] => 1);
+        assert_labeled_metric_eq!(metrics.isi, &["register_domain", "success"] => 1);
         let histogram = metrics.isi_times.with_label_values(&["register_domain"]);
-        assert_eq!(histogram.get_sample_count(), 1);
-        assert_eq!(histogram.get_sample_sum(), 42.0);
+        assert_histogram_count_eq!(histogram => 1);
+        assert_histogram_sum_eq!(histogram => 42.0);
     }
 
     #[test]
@@ -10358,22 +9656,10 @@ mod tests {
         telemetry.record_isi_success("register_domain");
         telemetry.record_isi_time("register_domain", Duration::from_millis(42));
 
-        assert_eq!(
-            metrics
-                .isi
-                .with_label_values(&["register_domain", "total"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .isi
-                .with_label_values(&["register_domain", "success"])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.isi, &["register_domain", "total"] => 0);
+        assert_labeled_metric_eq!(metrics.isi, &["register_domain", "success"] => 0);
         let histogram = metrics.isi_times.with_label_values(&["register_domain"]);
-        assert_eq!(histogram.get_sample_count(), 0);
+        assert_histogram_count_eq!(histogram => 0);
     }
 
     #[test]
@@ -10384,13 +9670,7 @@ mod tests {
         telemetry.note_block_sync_roster_source("commit_roster_journal");
         telemetry.note_block_sync_roster_source("commit_roster_journal");
 
-        assert_eq!(
-            metrics
-                .sumeragi_block_sync_roster_source_total
-                .with_label_values(&["commit_roster_journal"])
-                .get(),
-            2
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_block_sync_roster_source_total, &["commit_roster_journal"] => 2);
     }
 
     #[test]
@@ -10401,13 +9681,7 @@ mod tests {
         telemetry.note_view_change_cause("validation_reject");
         telemetry.note_view_change_cause("validation_reject");
 
-        assert_eq!(
-            metrics
-                .sumeragi_view_change_cause_total
-                .with_label_values(&["validation_reject"])
-                .get(),
-            2
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_view_change_cause_total, &["validation_reject"] => 2);
         let ts = metrics
             .sumeragi_view_change_cause_last_timestamp_ms
             .with_label_values(&["validation_reject"])
@@ -10425,13 +9699,7 @@ mod tests {
 
         telemetry.note_block_sync_roster_drop("missing");
 
-        assert_eq!(
-            metrics
-                .sumeragi_block_sync_roster_drop_total
-                .with_label_values(&["missing"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_block_sync_roster_drop_total, &["missing"] => 1);
     }
 
     #[test]
@@ -10442,13 +9710,7 @@ mod tests {
         telemetry.note_consensus_message_handling("block_created", "dropped", "hint_mismatch");
         telemetry.note_consensus_message_handling("block_created", "dropped", "hint_mismatch");
 
-        assert_eq!(
-            metrics
-                .sumeragi_consensus_message_handling_total
-                .with_label_values(&["block_created", "dropped", "hint_mismatch"])
-                .get(),
-            2
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_consensus_message_handling_total, &["block_created", "dropped", "hint_mismatch"] => 2);
     }
 
     #[test]
@@ -10459,12 +9721,7 @@ mod tests {
         telemetry.note_block_sync_unsolicited_share_blocks_drop();
         telemetry.note_block_sync_unsolicited_share_blocks_drop();
 
-        assert_eq!(
-            metrics
-                .sumeragi_block_sync_share_blocks_unsolicited_total
-                .get(),
-            2
-        );
+        assert_metric_eq!(metrics.sumeragi_block_sync_share_blocks_unsolicited_total => 2);
     }
 
     #[test]
@@ -10513,17 +9770,14 @@ mod tests {
             std::time::Duration::from_secs(5),
         );
 
-        assert_eq!(metrics.tx_gossip_frame_cap_bytes.get(), 2_048);
-        assert_eq!(metrics.tx_gossip_public_target_cap.get(), 3);
-        assert_eq!(metrics.tx_gossip_restricted_target_cap.get(), 0);
-        assert_eq!(metrics.tx_gossip_public_target_reshuffle_ms.get(), 2_000);
-        assert_eq!(
-            metrics.tx_gossip_restricted_target_reshuffle_ms.get(),
-            5_000
-        );
-        assert_eq!(metrics.tx_gossip_restricted_public_policy.get(), 0);
-        assert_eq!(metrics.tx_gossip_drop_unknown_dataspace.get(), 1);
-        assert_eq!(metrics.tx_gossip_restricted_fallback.get(), 1);
+        assert_metric_eq!(metrics.tx_gossip_frame_cap_bytes => 2_048);
+        assert_metric_eq!(metrics.tx_gossip_public_target_cap => 3);
+        assert_metric_eq!(metrics.tx_gossip_restricted_target_cap => 0);
+        assert_metric_eq!(metrics.tx_gossip_public_target_reshuffle_ms => 2_000);
+        assert_metric_eq!(metrics.tx_gossip_restricted_target_reshuffle_ms => 5_000);
+        assert_metric_eq!(metrics.tx_gossip_restricted_public_policy => 0);
+        assert_metric_eq!(metrics.tx_gossip_drop_unknown_dataspace => 1);
+        assert_metric_eq!(metrics.tx_gossip_restricted_fallback => 1);
         let caps = metrics
             .tx_gossip_caps
             .read()
@@ -10795,23 +10049,13 @@ mod tests {
             .with_label_values(&["requested"])
             .get();
         assert_eq!(requested, 1);
-        assert_eq!(
-            metrics
-                .sumeragi_missing_block_fetch_targets
-                .get_sample_sum(),
-            3.0
-        );
+        assert_histogram_sum_eq!(metrics.sumeragi_missing_block_fetch_targets => 3.0);
         let targets = metrics
             .sumeragi_missing_block_fetch_target_total
             .with_label_values(&["signers"])
             .get();
         assert_eq!(targets, 1);
-        assert_eq!(
-            metrics
-                .sumeragi_missing_block_fetch_dwell_ms
-                .get_sample_sum(),
-            25.0
-        );
+        assert_histogram_sum_eq!(metrics.sumeragi_missing_block_fetch_dwell_ms => 25.0);
     }
 
     #[test]
@@ -10823,24 +10067,11 @@ mod tests {
 
         telemetry.note_validation_reject("prev_height", 7, 3);
 
-        assert_eq!(
-            metrics
-                .sumeragi_validation_reject_total
-                .with_label_values(&["prev_height"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics.sumeragi_validation_reject_last_reason.get(),
-            4,
-            "prev_height should map to code 4"
-        );
-        assert_eq!(metrics.sumeragi_validation_reject_last_height.get(), 7);
-        assert_eq!(metrics.sumeragi_validation_reject_last_view.get(), 3);
-        assert_eq!(
-            metrics.sumeragi_validation_reject_last_timestamp_ms.get(),
-            1500
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_validation_reject_total, &["prev_height"] => 1);
+        assert_metric_eq!(metrics.sumeragi_validation_reject_last_reason => 4, "prev_height should map to code 4");
+        assert_metric_eq!(metrics.sumeragi_validation_reject_last_height => 7);
+        assert_metric_eq!(metrics.sumeragi_validation_reject_last_view => 3);
+        assert_metric_eq!(metrics.sumeragi_validation_reject_last_timestamp_ms => 1500);
     }
 
     #[test]
@@ -10849,7 +10080,7 @@ mod tests {
         let telemetry = Telemetry::new(metrics.clone(), true);
         telemetry.set_missing_block_retry_window_ms(250);
 
-        assert_eq!(metrics.sumeragi_missing_block_retry_window_ms.get(), 250);
+        assert_metric_eq!(metrics.sumeragi_missing_block_retry_window_ms => 250);
     }
 
     #[test]
@@ -10859,8 +10090,8 @@ mod tests {
 
         telemetry.set_missing_block_inflight(2, 75);
 
-        assert_eq!(metrics.sumeragi_missing_block_requests.get(), 2);
-        assert_eq!(metrics.sumeragi_missing_block_oldest_ms.get(), 75);
+        assert_metric_eq!(metrics.sumeragi_missing_block_requests => 2);
+        assert_metric_eq!(metrics.sumeragi_missing_block_oldest_ms => 75);
     }
 
     #[test]
@@ -10870,14 +10101,8 @@ mod tests {
 
         telemetry.observe_missing_block_dwell(Duration::from_millis(12));
 
-        assert_eq!(
-            metrics.sumeragi_missing_block_dwell_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics.sumeragi_missing_block_dwell_ms.get_sample_sum(),
-            12.0
-        );
+        assert_histogram_count_eq!(metrics.sumeragi_missing_block_dwell_ms => 1);
+        assert_histogram_sum_eq!(metrics.sumeragi_missing_block_dwell_ms => 12.0);
     }
 
     #[test]
@@ -10888,20 +10113,8 @@ mod tests {
         telemetry.inc_kura_store_failure("retry");
         telemetry.inc_kura_store_failure("abort");
 
-        assert_eq!(
-            metrics
-                .sumeragi_kura_store_failures_total
-                .with_label_values(&["retry"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_kura_store_failures_total
-                .with_label_values(&["abort"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_kura_store_failures_total, &["retry"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_kura_store_failures_total, &["abort"] => 1);
     }
 
     #[test]
@@ -10911,14 +10124,14 @@ mod tests {
 
         telemetry.set_kura_store_retry(2, 40);
 
-        assert_eq!(metrics.sumeragi_kura_store_last_retry_attempt.get(), 2);
-        assert_eq!(metrics.sumeragi_kura_store_last_retry_backoff_ms.get(), 40);
+        assert_metric_eq!(metrics.sumeragi_kura_store_last_retry_attempt => 2);
+        assert_metric_eq!(metrics.sumeragi_kura_store_last_retry_backoff_ms => 40);
 
         let disabled = Telemetry::new(metrics.clone(), false);
         disabled.set_kura_store_retry(5, 99);
 
-        assert_eq!(metrics.sumeragi_kura_store_last_retry_attempt.get(), 2);
-        assert_eq!(metrics.sumeragi_kura_store_last_retry_backoff_ms.get(), 40);
+        assert_metric_eq!(metrics.sumeragi_kura_store_last_retry_attempt => 2);
+        assert_metric_eq!(metrics.sumeragi_kura_store_last_retry_backoff_ms => 40);
     }
 
     #[test]
@@ -10933,21 +10146,11 @@ mod tests {
             sequence: 3,
             kind: crate::sumeragi::da::ManifestGateKind::HashMismatch,
         }));
-        assert_eq!(metrics.sumeragi_da_gate_last_reason.get(), 4);
+        assert_metric_eq!(metrics.sumeragi_da_gate_last_reason => 4);
         telemetry.set_da_gate_last_reason(None);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_gate_block_total
-                .with_label_values(&["missing_local_data"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics.sumeragi_da_gate_last_reason.get(),
-            0,
-            "clearing the gate reason should reset the gauge to zero"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_da_gate_block_total, &["missing_local_data"] => 1);
+        assert_metric_eq!(metrics.sumeragi_da_gate_last_reason => 0, "clearing the gate reason should reset the gauge to zero");
     }
 
     #[test]
@@ -10958,21 +10161,9 @@ mod tests {
         telemetry.note_da_gate_satisfaction(GateSatisfaction::MissingDataRecovered);
         telemetry.note_da_gate_satisfaction(GateSatisfaction::ManifestGuardRecovered);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_gate_satisfied_total
-                .with_label_values(&["missing_data_recovered"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_gate_satisfied_total
-                .with_label_values(&["manifest_guard_recovered"])
-                .get(),
-            1
-        );
-        assert_eq!(metrics.sumeragi_da_gate_last_satisfied.get(), 2);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_gate_satisfied_total, &["missing_data_recovered"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_gate_satisfied_total, &["manifest_guard_recovered"] => 1);
+        assert_metric_eq!(metrics.sumeragi_da_gate_last_satisfied => 2);
     }
 
     #[test]
@@ -10984,20 +10175,8 @@ mod tests {
         telemetry
             .note_da_manifest_guard(ManifestGuardResult::Rejected, ManifestGuardReason::Missing);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_manifest_guard_total
-                .with_label_values(&["allowed", "ok"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_manifest_guard_total
-                .with_label_values(&["rejected", "missing"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_da_manifest_guard_total, &["allowed", "ok"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_manifest_guard_total, &["rejected", "missing"] => 1);
     }
 
     #[test]
@@ -11009,27 +10188,9 @@ mod tests {
         telemetry.note_da_spool_cache(DaSpoolCacheKind::Commitments, CacheResult::Hit);
         telemetry.note_da_spool_cache(DaSpoolCacheKind::Receipts, CacheResult::Hit);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_spool_cache_total
-                .with_label_values(&["commitments", "miss"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_spool_cache_total
-                .with_label_values(&["commitments", "hit"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_spool_cache_total
-                .with_label_values(&["receipts", "hit"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_da_spool_cache_total, &["commitments", "miss"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_spool_cache_total, &["commitments", "hit"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_spool_cache_total, &["receipts", "hit"] => 1);
     }
 
     #[test]
@@ -11039,27 +10200,9 @@ mod tests {
 
         telemetry.add_rbc_initial_chunk_targets("rs16", "data_plus_one", 10, 7, 3);
 
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_initial_chunk_targets_total
-                .with_label_values(&["rs16", "data_plus_one", "planned"])
-                .get(),
-            10
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_initial_chunk_targets_total
-                .with_label_values(&["rs16", "data_plus_one", "posted"])
-                .get(),
-            7
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_initial_chunk_targets_total
-                .with_label_values(&["rs16", "data_plus_one", "skipped"])
-                .get(),
-            3
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_initial_chunk_targets_total, &["rs16", "data_plus_one", "planned"] => 10);
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_initial_chunk_targets_total, &["rs16", "data_plus_one", "posted"] => 7);
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_initial_chunk_targets_total, &["rs16", "data_plus_one", "skipped"] => 3);
     }
 
     #[test]
@@ -11070,20 +10213,8 @@ mod tests {
         telemetry.note_da_manifest_cache(CacheResult::Miss);
         telemetry.note_da_manifest_cache(CacheResult::Hit);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_manifest_cache_total
-                .with_label_values(&["miss"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_manifest_cache_total
-                .with_label_values(&["hit"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_da_manifest_cache_total, &["miss"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_manifest_cache_total, &["hit"] => 1);
     }
 
     #[test]
@@ -11105,34 +10236,10 @@ mod tests {
         telemetry.note_da_pin_intent_spool(PinIntentSpoolResult::Dropped, oversized_reason);
         telemetry.note_da_pin_intent_spool(PinIntentSpoolResult::Kept, PinIntentSpoolReason::Kept);
 
-        assert_eq!(
-            metrics
-                .sumeragi_da_pin_intent_spool_total
-                .with_label_values(&["dropped", "zero_manifest"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_pin_intent_spool_total
-                .with_label_values(&["dropped", "sealed_duplicate"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_pin_intent_spool_total
-                .with_label_values(&["dropped", "bundle_too_large"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_da_pin_intent_spool_total
-                .with_label_values(&["kept", "kept"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_da_pin_intent_spool_total, &["dropped", "zero_manifest"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_pin_intent_spool_total, &["dropped", "sealed_duplicate"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_pin_intent_spool_total, &["dropped", "bundle_too_large"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_da_pin_intent_spool_total, &["kept", "kept"] => 1);
     }
 
     #[test]
@@ -11142,20 +10249,8 @@ mod tests {
 
         telemetry.note_qc_validation_error("invalid_signature");
 
-        assert_eq!(
-            metrics
-                .sumeragi_qc_validation_errors_total
-                .with_label_values(&["invalid_signature"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_qc_validation_errors_total
-                .with_label_values(&["missing_votes"])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_qc_validation_errors_total, &["invalid_signature"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_qc_validation_errors_total, &["missing_votes"] => 0);
     }
 
     #[test]
@@ -11171,10 +10266,10 @@ mod tests {
         let counted = metrics
             .sumeragi_qc_signer_counts
             .with_label_values(&["commit", "counted"]);
-        assert_eq!(present.get_sample_count(), 1);
-        assert_eq!(present.get_sample_sum(), 5.0);
-        assert_eq!(counted.get_sample_count(), 1);
-        assert_eq!(counted.get_sample_sum(), 3.0);
+        assert_histogram_count_eq!(present => 1);
+        assert_histogram_sum_eq!(present => 5.0);
+        assert_histogram_count_eq!(counted => 1);
+        assert_histogram_sum_eq!(counted => 3.0);
     }
 
     #[test]
@@ -11185,20 +10280,8 @@ mod tests {
         telemetry.inc_invalid_signature("vote", "logged");
         telemetry.inc_invalid_signature("vote", "throttled");
 
-        assert_eq!(
-            metrics
-                .sumeragi_invalid_signature_total
-                .with_label_values(&["vote", "logged"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_invalid_signature_total
-                .with_label_values(&["vote", "throttled"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_invalid_signature_total, &["vote", "logged"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_invalid_signature_total, &["vote", "throttled"] => 1);
     }
 
     #[test]
@@ -11208,24 +10291,11 @@ mod tests {
         let lane = LaneId::new(3);
 
         telemetry.note_axt_policy_reject(lane, AxtRejectReason::Lane, 7);
-        assert_eq!(
-            metrics
-                .axt_policy_reject_total
-                .with_label_values(&["3", "lane"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.axt_policy_reject_total, &["3", "lane"] => 1);
 
         telemetry.disable();
         telemetry.note_axt_policy_reject(lane, AxtRejectReason::Manifest, 7);
-        assert_eq!(
-            metrics
-                .axt_policy_reject_total
-                .with_label_values(&["3", "manifest"])
-                .get(),
-            0,
-            "disabled telemetry must not record additional rejects"
-        );
+        assert_labeled_metric_eq!(metrics.axt_policy_reject_total, &["3", "manifest"] => 0, "disabled telemetry must not record additional rejects");
     }
 
     #[test]
@@ -11286,24 +10356,11 @@ mod tests {
         let telemetry = Telemetry::new(metrics.clone(), true);
 
         telemetry.note_axt_policy_snapshot_cache_event("cache_hit");
-        assert_eq!(
-            metrics
-                .axt_policy_snapshot_cache_events_total
-                .with_label_values(&["cache_hit"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.axt_policy_snapshot_cache_events_total, &["cache_hit"] => 1);
 
         telemetry.disable();
         telemetry.note_axt_policy_snapshot_cache_event("cache_miss");
-        assert_eq!(
-            metrics
-                .axt_policy_snapshot_cache_events_total
-                .with_label_values(&["cache_miss"])
-                .get(),
-            0,
-            "disabled telemetry must not record cache misses"
-        );
+        assert_labeled_metric_eq!(metrics.axt_policy_snapshot_cache_events_total, &["cache_miss"] => 0, "disabled telemetry must not record cache misses");
     }
 
     #[test]
@@ -11312,24 +10369,11 @@ mod tests {
         let telemetry = Telemetry::new(metrics.clone(), true);
 
         telemetry.note_axt_proof_cache_event("hit");
-        assert_eq!(
-            metrics
-                .axt_proof_cache_events_total
-                .with_label_values(&["hit"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.axt_proof_cache_events_total, &["hit"] => 1);
 
         telemetry.disable();
         telemetry.note_axt_proof_cache_event("miss");
-        assert_eq!(
-            metrics
-                .axt_proof_cache_events_total
-                .with_label_values(&["miss"])
-                .get(),
-            0,
-            "disabled telemetry must not record cache misses"
-        );
+        assert_labeled_metric_eq!(metrics.axt_proof_cache_events_total, &["miss"] => 0, "disabled telemetry must not record cache misses");
     }
 
     #[test]
@@ -11341,22 +10385,10 @@ mod tests {
         let labels = ["5", "miss", &hex::encode(manifest_root), "7"];
 
         telemetry.set_axt_proof_cache_state(dsid, "miss", manifest_root, 7, Some(30));
-        assert_eq!(
-            metrics
-                .axt_proof_cache_state
-                .with_label_values(&labels)
-                .get(),
-            30
-        );
+        assert_labeled_metric_eq!(metrics.axt_proof_cache_state, &labels => 30);
 
         telemetry.clear_axt_proof_cache_state(dsid, "miss", manifest_root, 7);
-        assert_eq!(
-            metrics
-                .axt_proof_cache_state
-                .with_label_values(&labels)
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.axt_proof_cache_state, &labels => 0);
     }
 
     #[test]
@@ -11387,13 +10419,7 @@ mod tests {
         assert_eq!(entry.verified_slot, 4);
         assert_eq!(entry.expiry_slot, None);
 
-        assert_eq!(
-            metrics
-                .axt_proof_cache_state
-                .with_label_values(&labels)
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.axt_proof_cache_state, &labels => 0);
     }
 
     #[test]
@@ -11431,15 +10457,11 @@ mod tests {
 
         let expected = snapshot.version;
 
-        assert_eq!(metrics.axt_policy_snapshot_version.get(), expected);
+        assert_metric_eq!(metrics.axt_policy_snapshot_version => expected);
 
         telemetry.disable();
         telemetry.set_axt_policy_snapshot_version(&AxtPolicySnapshot::default());
-        assert_eq!(
-            metrics.axt_policy_snapshot_version.get(),
-            expected,
-            "disabled telemetry must not change the recorded version"
-        );
+        assert_metric_eq!(metrics.axt_policy_snapshot_version => expected, "disabled telemetry must not change the recorded version");
     }
 
     struct SystemUnderTest {
@@ -11553,13 +10575,7 @@ mod tests {
 
         let lane_label = lane_id.as_u32().to_string();
         let dataspace_label = dataspace_id.as_u64().to_string();
-        assert_eq!(
-            metrics
-                .lane_relay_emergency_override_total
-                .with_label_values(&[lane_label.as_str(), dataspace_label.as_str(), "applied",])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.lane_relay_emergency_override_total, &[lane_label.as_str(), dataspace_label.as_str(), "applied",] => 1);
     }
 
     #[test]
@@ -11573,13 +10589,7 @@ mod tests {
 
         let lane_label = lane_id.as_u32().to_string();
         let dataspace_label = dataspace_id.as_u64().to_string();
-        assert_eq!(
-            metrics
-                .lane_relay_emergency_override_total
-                .with_label_values(&[lane_label.as_str(), dataspace_label.as_str(), "missing",])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.lane_relay_emergency_override_total, &[lane_label.as_str(), dataspace_label.as_str(), "missing",] => 0);
     }
 
     #[test]
@@ -11594,13 +10604,7 @@ mod tests {
 
         let lane_label = lane_id.as_u32().to_string();
         let dataspace_label = dataspace_id.as_u64().to_string();
-        assert_eq!(
-            metrics
-                .lane_relay_emergency_override_total
-                .with_label_values(&[lane_label.as_str(), dataspace_label.as_str(), "missing",])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.lane_relay_emergency_override_total, &[lane_label.as_str(), dataspace_label.as_str(), "missing",] => 0);
     }
 
     #[test]
@@ -11661,34 +10665,10 @@ mod tests {
         telemetry.observe_ivm_exec_ms(lane, 9.0);
         telemetry.inc_amx_abort(lane, "prepare");
 
-        assert_eq!(
-            metrics
-                .amx_prepare_ms
-                .with_label_values(&["7"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .amx_commit_ms
-                .with_label_values(&["7"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .ivm_exec_ms
-                .with_label_values(&["7"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .amx_abort_total
-                .with_label_values(&["7", "prepare"])
-                .get(),
-            1
-        );
+        assert_histogram_count_eq!(metrics.amx_prepare_ms.with_label_values(&["7"]) => 1);
+        assert_histogram_count_eq!(metrics.amx_commit_ms.with_label_values(&["7"]) => 1);
+        assert_histogram_count_eq!(metrics.ivm_exec_ms.with_label_values(&["7"]) => 1);
+        assert_labeled_metric_eq!(metrics.amx_abort_total, &["7", "prepare"] => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -11735,52 +10715,16 @@ mod tests {
         };
         telemetry.record_sorafs_proof_health_alert(&alert);
         let provider_hex = hex::encode(provider_id.as_bytes());
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_alerts_total
-                .with_label_values(&[provider_hex.as_str(), "pdp", "penalty_applied"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_pdp_failures
-                .with_label_values(&[provider_hex.as_str()])
-                .get(),
-            i64::from(alert.pdp_failures)
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_potr_breaches
-                .with_label_values(&[provider_hex.as_str()])
-                .get(),
-            i64::from(alert.potr_breaches)
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_alerts_total, &[provider_hex.as_str(), "pdp", "penalty_applied"] => 1);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_pdp_failures, &[provider_hex.as_str()] => i64::from(alert.pdp_failures));
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_potr_breaches, &[provider_hex.as_str()] => i64::from(alert.potr_breaches));
         let penalty_nano = u64::try_from(
             quantity_to_nano_saturating(&alert.penalty_applied).min(u128::from(u64::MAX)),
         )
         .expect("clamped");
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_penalty_nano
-                .with_label_values(&[provider_hex.as_str()])
-                .get(),
-            penalty_nano
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_window_end_epoch
-                .with_label_values(&[provider_hex.as_str()])
-                .get(),
-            alert.window_end_epoch
-        );
-        assert_eq!(
-            metrics
-                .torii_sorafs_proof_health_cooldown
-                .with_label_values(&[provider_hex.as_str()])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_penalty_nano, &[provider_hex.as_str()] => penalty_nano);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_window_end_epoch, &[provider_hex.as_str()] => alert.window_end_epoch);
+        assert_labeled_metric_eq!(metrics.torii_sorafs_proof_health_cooldown, &[provider_hex.as_str()] => 0);
     }
 
     #[cfg(feature = "telemetry")]
@@ -11809,62 +10753,14 @@ mod tests {
 
         telemetry.record_confidential_tree_stats(&asset_id, initial);
 
-        assert_eq!(
-            metrics
-                .confidential_tree_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.commitments
-        );
-        assert_eq!(
-            metrics
-                .confidential_tree_depth
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.tree_depth
-        );
-        assert_eq!(
-            metrics
-                .confidential_root_history_entries
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.root_history
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_checkpoints
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.frontier_checkpoints
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_height
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.last_checkpoint_height
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            initial.last_checkpoint_commitments
-        );
-        assert_eq!(
-            metrics
-                .confidential_root_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.confidential_tree_commitments, &[label.as_str()] => initial.commitments);
+        assert_labeled_metric_eq!(metrics.confidential_tree_depth, &[label.as_str()] => initial.tree_depth);
+        assert_labeled_metric_eq!(metrics.confidential_root_history_entries, &[label.as_str()] => initial.root_history);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_checkpoints, &[label.as_str()] => initial.frontier_checkpoints);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_height, &[label.as_str()] => initial.last_checkpoint_height);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_commitments, &[label.as_str()] => initial.last_checkpoint_commitments);
+        assert_labeled_metric_eq!(metrics.confidential_root_evictions_total, &[label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_evictions_total, &[label.as_str()] => 0);
 
         let updated = ConfidentialTreeStats {
             commitments: 64,
@@ -11879,62 +10775,14 @@ mod tests {
 
         telemetry.record_confidential_tree_stats(&asset_id, updated);
 
-        assert_eq!(
-            metrics
-                .confidential_tree_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.commitments
-        );
-        assert_eq!(
-            metrics
-                .confidential_tree_depth
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.tree_depth
-        );
-        assert_eq!(
-            metrics
-                .confidential_root_history_entries
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.root_history
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_checkpoints
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.frontier_checkpoints
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_height
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.last_checkpoint_height
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.last_checkpoint_commitments
-        );
-        assert_eq!(
-            metrics
-                .confidential_root_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.root_evictions
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            updated.frontier_evictions
-        );
+        assert_labeled_metric_eq!(metrics.confidential_tree_commitments, &[label.as_str()] => updated.commitments);
+        assert_labeled_metric_eq!(metrics.confidential_tree_depth, &[label.as_str()] => updated.tree_depth);
+        assert_labeled_metric_eq!(metrics.confidential_root_history_entries, &[label.as_str()] => updated.root_history);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_checkpoints, &[label.as_str()] => updated.frontier_checkpoints);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_height, &[label.as_str()] => updated.last_checkpoint_height);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_commitments, &[label.as_str()] => updated.last_checkpoint_commitments);
+        assert_labeled_metric_eq!(metrics.confidential_root_evictions_total, &[label.as_str()] => updated.root_evictions);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_evictions_total, &[label.as_str()] => updated.frontier_evictions);
     }
 
     #[cfg(feature = "telemetry")]
@@ -11961,41 +10809,11 @@ mod tests {
 
         telemetry.record_confidential_tree_stats(&asset_id, stats);
 
-        assert_eq!(
-            metrics
-                .confidential_tree_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .confidential_root_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_evictions_total
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_height
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .confidential_frontier_last_commitments
-                .with_label_values(&[label.as_str()])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.confidential_tree_commitments, &[label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.confidential_root_evictions_total, &[label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_evictions_total, &[label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_height, &[label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.confidential_frontier_last_commitments, &[label.as_str()] => 0);
     }
 
     #[cfg(feature = "telemetry")]
@@ -12012,23 +10830,11 @@ mod tests {
 
         metrics.set_confidential_gas_schedule(&gas);
 
-        assert_eq!(metrics.confidential_gas_base_verify.get(), gas.proof_base);
-        assert_eq!(
-            metrics.confidential_gas_per_public_input.get(),
-            gas.per_public_input
-        );
-        assert_eq!(
-            metrics.confidential_gas_per_proof_byte.get(),
-            gas.per_proof_byte
-        );
-        assert_eq!(
-            metrics.confidential_gas_per_nullifier.get(),
-            gas.per_nullifier
-        );
-        assert_eq!(
-            metrics.confidential_gas_per_commitment.get(),
-            gas.per_commitment
-        );
+        assert_metric_eq!(metrics.confidential_gas_base_verify => gas.proof_base);
+        assert_metric_eq!(metrics.confidential_gas_per_public_input => gas.per_public_input);
+        assert_metric_eq!(metrics.confidential_gas_per_proof_byte => gas.per_proof_byte);
+        assert_metric_eq!(metrics.confidential_gas_per_nullifier => gas.per_nullifier);
+        assert_metric_eq!(metrics.confidential_gas_per_commitment => gas.per_commitment);
     }
 
     #[cfg(feature = "telemetry")]
@@ -12037,9 +10843,9 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         telemetry.set_confidential_gas_usage(42, 84);
-        assert_eq!(metrics.confidential_gas_tx_used.get(), 42);
-        assert_eq!(metrics.confidential_gas_block_used.get(), 84);
-        assert_eq!(metrics.confidential_gas_total.get(), 42);
+        assert_metric_eq!(metrics.confidential_gas_tx_used => 42);
+        assert_metric_eq!(metrics.confidential_gas_block_used => 84);
+        assert_metric_eq!(metrics.confidential_gas_total => 42);
     }
 
     #[cfg(feature = "telemetry")]
@@ -12052,11 +10858,11 @@ mod tests {
                 .parse::<Quantity>()
                 .expect("canonical block fee quantity"),
         );
-        assert_eq!(metrics.block_fee_total_units.get(), 42);
-        assert_eq!(metrics.block_fee_total_scale.get(), 3);
+        assert_metric_eq!(metrics.block_fee_total_units => 42);
+        assert_metric_eq!(metrics.block_fee_total_scale => 3);
         telemetry.reset_block_fee_units();
-        assert_eq!(metrics.block_fee_total_units.get(), 0);
-        assert_eq!(metrics.block_fee_total_scale.get(), 0);
+        assert_metric_eq!(metrics.block_fee_total_units => 0);
+        assert_metric_eq!(metrics.block_fee_total_scale => 0);
     }
 
     #[test]
@@ -12096,13 +10902,7 @@ mod tests {
         let manifest_view = world.space_directory_manifests.view();
         telemetry.seed_space_directory_manifests(&manifest_view);
 
-        assert_eq!(
-            metrics
-                .nexus_space_directory_active_manifests
-                .with_label_values(&["cbdc", "11", "CBDC lane profile"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_space_directory_active_manifests, &["cbdc", "11", "CBDC lane profile"] => 1);
 
         let revoked = SpaceDirectoryEvent::ManifestRevoked(SpaceDirectoryManifestRevoked {
             dataspace,
@@ -12113,29 +10913,11 @@ mod tests {
         });
         telemetry.on_space_directory_event(&revoked);
 
-        assert_eq!(
-            metrics
-                .nexus_space_directory_active_manifests
-                .with_label_values(&["cbdc", "11", "CBDC lane profile"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .nexus_space_directory_revocations_total
-                .with_label_values(&["cbdc", "11", "fraud"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_space_directory_active_manifests, &["cbdc", "11", "CBDC lane profile"] => 0);
+        assert_labeled_metric_eq!(metrics.nexus_space_directory_revocations_total, &["cbdc", "11", "fraud"] => 1);
 
         telemetry.record_space_directory_revision(dataspace);
-        assert_eq!(
-            metrics
-                .nexus_space_directory_revision_total
-                .with_label_values(&["cbdc", "11"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_space_directory_revision_total, &["cbdc", "11"] => 1);
     }
 
     #[test]
@@ -12250,22 +11032,16 @@ mod tests {
         telemetry.on_social_event(&SocialEvent::EscrowCreated(ViralEscrowCreated {
             escrow: escrow.clone(),
         }));
-        assert_eq!(metrics.social_open_escrows.get(), 1);
+        assert_metric_eq!(metrics.social_open_escrows => 1);
 
         telemetry.on_social_event(&SocialEvent::EscrowCancelled(ViralEscrowCancelled {
             escrow,
             cancelled_at_ms: 20,
         }));
-        assert_eq!(metrics.social_open_escrows.get(), 0);
+        assert_metric_eq!(metrics.social_open_escrows => 0);
 
         record_social_rejection(&telemetry, "duplicate_escrow");
-        assert_eq!(
-            metrics
-                .social_rejections_total
-                .with_label_values(&["duplicate_escrow"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.social_rejections_total, &["duplicate_escrow"] => 1);
     }
 
     #[test]
@@ -12281,8 +11057,8 @@ mod tests {
             4_500,
         );
 
-        assert_eq!(metrics.oracle_twap_window_seconds.get(), 75);
-        assert_eq!(metrics.oracle_haircut_basis_points.get(), 150);
+        assert_metric_eq!(metrics.oracle_twap_window_seconds => 75);
+        assert_metric_eq!(metrics.oracle_haircut_basis_points => 150);
         assert!((metrics.oracle_price_local_per_xor.get() - 12.5).abs() < f64::EPSILON);
         assert!(
             (metrics.oracle_staleness_seconds.get() - 4.5).abs() < f64::EPSILON,
@@ -12326,7 +11102,7 @@ mod tests {
             .oracle_aggregation_duration_ms
             .get_metric_with_label_values(&[feed_id.as_str()])
             .expect("histogram present");
-        assert_eq!(histogram.get_sample_count(), 1);
+        assert_histogram_count_eq!(histogram => 1);
         assert!(
             histogram.get_sample_sum() >= 12.0,
             "histogram sum should record latency"
@@ -12399,14 +11175,7 @@ mod tests {
             serialized.contains("mitigation"),
             "audit event should propagate mitigation link"
         );
-        assert_eq!(
-            telemetry
-                .metrics
-                .nexus_audit_outcome_total
-                .with_label_values(&["TRACE-TEST", "fail"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(telemetry.metrics.nexus_audit_outcome_total, &["TRACE-TEST", "fail"] => 1);
         assert!(
             telemetry
                 .metrics
@@ -12427,19 +11196,10 @@ mod tests {
             max_audio_jitter_ms: 9,
         };
         telemetry.record_encode_stats(&encode_stats);
-        assert_eq!(
-            metrics.streaming_encode_dropped_layers_total.get(),
-            u64::from(encode_stats.dropped_layers)
-        );
-        assert_eq!(metrics.streaming_encode_latency_ms.get_sample_count(), 1);
-        assert_eq!(
-            metrics.streaming_encode_audio_jitter_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics.streaming_encode_audio_max_jitter_ms.get(),
-            u64::from(encode_stats.max_audio_jitter_ms)
-        );
+        assert_metric_eq!(metrics.streaming_encode_dropped_layers_total => u64::from(encode_stats.dropped_layers));
+        assert_histogram_count_eq!(metrics.streaming_encode_latency_ms => 1);
+        assert_histogram_count_eq!(metrics.streaming_encode_audio_jitter_ms => 1);
+        assert_metric_eq!(metrics.streaming_encode_audio_max_jitter_ms => u64::from(encode_stats.max_audio_jitter_ms));
     }
 
     #[cfg(feature = "telemetry")]
@@ -12453,17 +11213,11 @@ mod tests {
             max_av_drift_ms: 11,
         };
         telemetry.record_decode_stats(&decode_stats);
-        assert_eq!(
-            metrics.streaming_decode_dropped_frames_total.get(),
-            u64::from(decode_stats.dropped_frames)
-        );
-        assert_eq!(metrics.streaming_decode_buffer_ms.get_sample_count(), 1);
-        assert_eq!(metrics.streaming_decode_max_queue_ms.get_sample_count(), 1);
-        assert_eq!(metrics.streaming_decode_av_drift_ms.get_sample_count(), 1);
-        assert_eq!(
-            metrics.streaming_decode_max_drift_ms.get(),
-            u64::from(decode_stats.max_av_drift_ms)
-        );
+        assert_metric_eq!(metrics.streaming_decode_dropped_frames_total => u64::from(decode_stats.dropped_frames));
+        assert_histogram_count_eq!(metrics.streaming_decode_buffer_ms => 1);
+        assert_histogram_count_eq!(metrics.streaming_decode_max_queue_ms => 1);
+        assert_histogram_count_eq!(metrics.streaming_decode_av_drift_ms => 1);
+        assert_metric_eq!(metrics.streaming_decode_max_drift_ms => u64::from(decode_stats.max_av_drift_ms));
     }
 
     #[cfg(feature = "telemetry")]
@@ -12476,18 +11230,9 @@ mod tests {
             datagram_reinjects: 6,
         };
         telemetry.record_network_stats(&network_stats);
-        assert_eq!(
-            metrics.streaming_network_fec_repairs_total.get(),
-            u64::from(network_stats.fec_repairs)
-        );
-        assert_eq!(
-            metrics.streaming_network_fec_failures_total.get(),
-            u64::from(network_stats.fec_failures)
-        );
-        assert_eq!(
-            metrics.streaming_network_datagram_reinjects_total.get(),
-            u64::from(network_stats.datagram_reinjects)
-        );
+        assert_metric_eq!(metrics.streaming_network_fec_repairs_total => u64::from(network_stats.fec_repairs));
+        assert_metric_eq!(metrics.streaming_network_fec_failures_total => u64::from(network_stats.fec_failures));
+        assert_metric_eq!(metrics.streaming_network_datagram_reinjects_total => u64::from(network_stats.datagram_reinjects));
     }
 
     #[cfg(feature = "telemetry")]
@@ -12503,29 +11248,14 @@ mod tests {
             violation_count: 3,
         };
         telemetry.record_sync_diagnostics(&sync_diagnostics);
-        assert_eq!(metrics.streaming_audio_jitter_ms.get_sample_count(), 1);
-        assert_eq!(
-            metrics.streaming_audio_max_jitter_ms.get(),
-            u64::from(sync_diagnostics.max_audio_jitter_ms)
-        );
-        assert_eq!(metrics.streaming_av_drift_ms.get_sample_count(), 1);
-        assert_eq!(
-            metrics.streaming_av_max_drift_ms.get(),
-            u64::from(sync_diagnostics.max_av_drift_ms)
-        );
-        assert_eq!(
-            metrics.streaming_av_drift_ewma_ms.get(),
-            i64::from(sync_diagnostics.ewma_av_drift_ms)
-        );
-        assert_eq!(
-            metrics.streaming_av_sync_window_ms.get(),
-            u64::from(sync_diagnostics.window_ms)
-        );
-        assert_eq!(
-            metrics.streaming_av_sync_violation_total.get(),
-            u64::from(sync_diagnostics.violation_count)
-        );
-        assert_eq!(metrics.streaming_network_rtt_ms.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.streaming_audio_jitter_ms => 1);
+        assert_metric_eq!(metrics.streaming_audio_max_jitter_ms => u64::from(sync_diagnostics.max_audio_jitter_ms));
+        assert_histogram_count_eq!(metrics.streaming_av_drift_ms => 1);
+        assert_metric_eq!(metrics.streaming_av_max_drift_ms => u64::from(sync_diagnostics.max_av_drift_ms));
+        assert_metric_eq!(metrics.streaming_av_drift_ewma_ms => i64::from(sync_diagnostics.ewma_av_drift_ms));
+        assert_metric_eq!(metrics.streaming_av_sync_window_ms => u64::from(sync_diagnostics.window_ms));
+        assert_metric_eq!(metrics.streaming_av_sync_violation_total => u64::from(sync_diagnostics.violation_count));
+        assert_histogram_count_eq!(metrics.streaming_network_rtt_ms => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -12536,8 +11266,8 @@ mod tests {
             decoder_milliwatts: 870,
         };
         telemetry.record_energy_stats(&energy_stats);
-        assert_eq!(metrics.streaming_energy_encoder_mw.get_sample_count(), 1);
-        assert_eq!(metrics.streaming_energy_decoder_mw.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.streaming_energy_encoder_mw => 1);
+        assert_histogram_count_eq!(metrics.streaming_energy_decoder_mw => 1);
     }
 
     #[test]
@@ -12558,42 +11288,12 @@ mod tests {
         telemetry.inc_soranet_provision_failure();
         telemetry.inc_soranet_provision_queue_drop("full");
         telemetry.inc_soranet_provision_queue_drop("disconnected");
-        assert_eq!(
-            metrics
-                .storage_budget_bytes_used
-                .with_label_values(&["soranet_spool"])
-                .get(),
-            64
-        );
-        assert_eq!(
-            metrics
-                .storage_budget_bytes_limit
-                .with_label_values(&["soranet_spool"])
-                .get(),
-            128
-        );
-        assert_eq!(
-            metrics
-                .storage_budget_exceeded_total
-                .with_label_values(&["soranet_spool"])
-                .get(),
-            1
-        );
-        assert_eq!(metrics.streaming_soranet_provision_fail_total.get(), 1);
-        assert_eq!(
-            metrics
-                .streaming_soranet_provision_queue_drop_total
-                .with_label_values(&["full"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .streaming_soranet_provision_queue_drop_total
-                .with_label_values(&["disconnected"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.storage_budget_bytes_used, &["soranet_spool"] => 64);
+        assert_labeled_metric_eq!(metrics.storage_budget_bytes_limit, &["soranet_spool"] => 128);
+        assert_labeled_metric_eq!(metrics.storage_budget_exceeded_total, &["soranet_spool"] => 1);
+        assert_metric_eq!(metrics.streaming_soranet_provision_fail_total => 1);
+        assert_labeled_metric_eq!(metrics.streaming_soranet_provision_queue_drop_total, &["full"] => 1);
+        assert_labeled_metric_eq!(metrics.streaming_soranet_provision_queue_drop_total, &["disconnected"] => 1);
     }
 
     #[test]
@@ -12615,16 +11315,10 @@ mod tests {
         st.set_pipeline_detached_merged(LaneId::SINGLE, 2);
         st.set_pipeline_detached_fallback(LaneId::SINGLE, 1);
         st.set_pipeline_detached_fallback_reason(LaneId::SINGLE, "fee_postprocessing", 1);
-        assert_eq!(metrics.pipeline_detached_prepared.get(), 3);
-        assert_eq!(metrics.pipeline_detached_merged.get(), 2);
-        assert_eq!(metrics.pipeline_detached_fallback.get(), 1);
-        assert_eq!(
-            metrics
-                .pipeline_detached_fallback_reason
-                .with_label_values(&["fee_postprocessing"])
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.pipeline_detached_prepared => 3);
+        assert_metric_eq!(metrics.pipeline_detached_merged => 2);
+        assert_metric_eq!(metrics.pipeline_detached_fallback => 1);
+        assert_labeled_metric_eq!(metrics.pipeline_detached_fallback_reason, &["fee_postprocessing"] => 1);
     }
 
     #[test]
@@ -12635,8 +11329,8 @@ mod tests {
 
         st.set_pipeline_dag(LaneId::SINGLE, 7, 3);
 
-        assert_eq!(metrics.pipeline_dag_vertices.get(), 7);
-        assert_eq!(metrics.pipeline_dag_edges.get(), 3);
+        assert_metric_eq!(metrics.pipeline_dag_vertices => 7);
+        assert_metric_eq!(metrics.pipeline_dag_edges => 3);
     }
 
     #[test]
@@ -12648,21 +11342,9 @@ mod tests {
         st.inc_pipeline_access_set_source(AccessSetSource::PrepassMerge, 1);
         st.set_pipeline_conflict_rate_bps(LaneId::SINGLE, 250);
 
-        assert_eq!(
-            metrics
-                .pipeline_access_set_source_total
-                .with_label_values(&["manifest_hints"])
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .pipeline_access_set_source_total
-                .with_label_values(&["prepass_merge"])
-                .get(),
-            1
-        );
-        assert_eq!(metrics.pipeline_conflict_rate_bps.get(), 250);
+        assert_labeled_metric_eq!(metrics.pipeline_access_set_source_total, &["manifest_hints"] => 2);
+        assert_labeled_metric_eq!(metrics.pipeline_access_set_source_total, &["prepass_merge"] => 1);
+        assert_metric_eq!(metrics.pipeline_conflict_rate_bps => 250);
     }
 
     #[test]
@@ -12691,20 +11373,8 @@ mod tests {
         telemetry.note_consensus_message_sent(&vote_msg);
         telemetry.note_consensus_message_received(&vote_msg);
 
-        assert_eq!(
-            metrics
-                .sumeragi_votes_sent_total
-                .with_label_values(&[super::PHASE_PREPARE])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_votes_received_total
-                .with_label_values(&[super::PHASE_PREPARE])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_votes_sent_total, &[super::PHASE_PREPARE] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_votes_received_total, &[super::PHASE_PREPARE] => 1);
 
         let qc_hash = HashOf::<iroha_data_model::block::Header>::from_untyped_unchecked(
             Hash::prehashed([0x22; Hash::LENGTH]),
@@ -12734,20 +11404,8 @@ mod tests {
         telemetry.note_consensus_message_sent(&qc_msg);
         telemetry.note_consensus_message_received(&qc_msg);
 
-        assert_eq!(
-            metrics
-                .sumeragi_qc_sent_total
-                .with_label_values(&[super::PHASE_COMMIT])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_qc_received_total
-                .with_label_values(&[super::PHASE_COMMIT])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_qc_sent_total, &[super::PHASE_COMMIT] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_qc_received_total, &[super::PHASE_COMMIT] => 1);
     }
 
     #[test]
@@ -12781,43 +11439,13 @@ mod tests {
         );
 
         let lane_label = LaneId::SINGLE.as_u32().to_string();
-        assert_eq!(
-            metrics
-                .nexus_scheduler_lane_teu_capacity
-                .with_label_values(&[lane_label.as_str()])
-                .get(),
-            128
-        );
-        assert_eq!(
-            metrics
-                .nexus_scheduler_lane_trigger_level
-                .with_label_values(&[lane_label.as_str()])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_teu_capacity, &[lane_label.as_str()] => 128);
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_trigger_level, &[lane_label.as_str()] => 1);
         for (bucket, value) in lane_update.buckets.iter() {
-            assert_eq!(
-                metrics
-                    .nexus_scheduler_lane_teu_slot_breakdown
-                    .with_label_values(&[lane_label.as_str(), bucket])
-                    .get(),
-                value
-            );
+            assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_teu_slot_breakdown, &[lane_label.as_str(), bucket] => value);
         }
-        assert_eq!(
-            metrics
-                .nexus_scheduler_lane_teu_deferral_total
-                .with_label_values(&[lane_label.as_str(), "cap_exceeded"])
-                .get(),
-            3
-        );
-        assert_eq!(
-            metrics
-                .nexus_scheduler_must_serve_truncations_total
-                .with_label_values(&[lane_label.as_str()])
-                .get(),
-            2
-        );
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_teu_deferral_total, &[lane_label.as_str(), "cap_exceeded"] => 3);
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_must_serve_truncations_total, &[lane_label.as_str()] => 2);
 
         let lane_snapshots = metrics
             .nexus_scheduler_lane_teu_status
@@ -12832,13 +11460,7 @@ mod tests {
         assert_eq!(snapshot.must_serve_truncations, 2);
 
         let ds_label = DataSpaceId::UNIVERSAL.as_u64().to_string();
-        assert_eq!(
-            metrics
-                .nexus_scheduler_dataspace_teu_backlog
-                .with_label_values(&[lane_label.as_str(), ds_label.as_str()])
-                .get(),
-            5
-        );
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_dataspace_teu_backlog, &[lane_label.as_str(), ds_label.as_str()] => 5);
         let ds_snapshots = metrics
             .nexus_scheduler_dataspace_teu_status
             .read()
@@ -12914,28 +11536,10 @@ mod tests {
 
         let lane_label = LaneId::SINGLE.as_u32().to_string();
         let ds_label = DataSpaceId::UNIVERSAL.as_u64().to_string();
-        assert_eq!(
-            metrics
-                .nexus_scheduler_lane_teu_capacity
-                .with_label_values(&[lane_label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .nexus_scheduler_lane_teu_deferral_total
-                .with_label_values(&[lane_label.as_str(), "cap_exceeded"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .nexus_scheduler_dataspace_teu_backlog
-                .with_label_values(&[lane_label.as_str(), ds_label.as_str()])
-                .get(),
-            0
-        );
-        assert_eq!(metrics.pipeline_layer_count.get(), 0);
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_teu_capacity, &[lane_label.as_str()] => 0);
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_lane_teu_deferral_total, &[lane_label.as_str(), "cap_exceeded"] => 0);
+        assert_labeled_metric_eq!(metrics.nexus_scheduler_dataspace_teu_backlog, &[lane_label.as_str(), ds_label.as_str()] => 0);
+        assert_metric_eq!(metrics.pipeline_layer_count => 0);
     }
 
     #[test]
@@ -12945,9 +11549,9 @@ mod tests {
         let tel = Telemetry::new(metrics.clone(), true);
 
         // Ensure initial values are zero
-        assert_eq!(metrics.sumeragi_new_view_publish_total.get(), 0);
-        assert_eq!(metrics.sumeragi_new_view_recv_total.get(), 0);
-        assert_eq!(metrics.sumeragi_highest_qc_height.get(), 0);
+        assert_metric_eq!(metrics.sumeragi_new_view_publish_total => 0);
+        assert_metric_eq!(metrics.sumeragi_new_view_recv_total => 0);
+        assert_metric_eq!(metrics.sumeragi_highest_qc_height => 0);
 
         // Increment publish twice and receive three times
         tel.inc_new_view_publish();
@@ -12956,22 +11560,16 @@ mod tests {
         tel.inc_new_view_recv();
         tel.inc_new_view_recv();
 
-        assert_eq!(metrics.sumeragi_new_view_publish_total.get(), 2);
-        assert_eq!(metrics.sumeragi_new_view_recv_total.get(), 3);
+        assert_metric_eq!(metrics.sumeragi_new_view_publish_total => 2);
+        assert_metric_eq!(metrics.sumeragi_new_view_recv_total => 3);
 
         // Record per-(height,view) receipt count
         tel.set_new_view_receipts(7, 3, 5);
-        assert_eq!(
-            metrics
-                .sumeragi_new_view_receipts_by_hv
-                .with_label_values(&["7", "3"])
-                .get(),
-            5
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_new_view_receipts_by_hv, &["7", "3"] => 5);
 
         // Set highest QC height
         tel.set_highest_qc_height(64);
-        assert_eq!(metrics.sumeragi_highest_qc_height.get(), 64);
+        assert_metric_eq!(metrics.sumeragi_highest_qc_height => 64);
     }
 
     #[cfg(feature = "telemetry")]
@@ -12984,28 +11582,28 @@ mod tests {
         record_state_tx_queue_backpressure(
             &telemetry, 12, 64, 1_024, 2_048, false, false, false, 500,
         );
-        assert_eq!(metrics.sumeragi_tx_queue_depth.get(), 12);
-        assert_eq!(metrics.sumeragi_tx_queue_capacity.get(), 64);
-        assert_eq!(metrics.sumeragi_tx_queue_retained_bytes.get(), 1_024);
-        assert_eq!(metrics.sumeragi_tx_queue_max_retained_bytes.get(), 2_048);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated.get(), 0);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_count.get(), 0);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_bytes.get(), 0);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_age.get(), 0);
-        assert_eq!(metrics.sumeragi_tx_queue_oldest_queued_age_ms.get(), 500);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_depth => 12);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_capacity => 64);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_retained_bytes => 1_024);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_max_retained_bytes => 2_048);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated => 0);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_count => 0);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_bytes => 0);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_age => 0);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_oldest_queued_age_ms => 500);
 
         record_state_tx_queue_backpressure(
             &telemetry, 63, 64, 2_048, 2_048, false, true, true, 7_500,
         );
-        assert_eq!(metrics.sumeragi_tx_queue_depth.get(), 63);
-        assert_eq!(metrics.sumeragi_tx_queue_capacity.get(), 64);
-        assert_eq!(metrics.sumeragi_tx_queue_retained_bytes.get(), 2_048);
-        assert_eq!(metrics.sumeragi_tx_queue_max_retained_bytes.get(), 2_048);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated.get(), 1);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_count.get(), 0);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_bytes.get(), 1);
-        assert_eq!(metrics.sumeragi_tx_queue_saturated_by_age.get(), 1);
-        assert_eq!(metrics.sumeragi_tx_queue_oldest_queued_age_ms.get(), 7_500);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_depth => 63);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_capacity => 64);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_retained_bytes => 2_048);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_max_retained_bytes => 2_048);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated => 1);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_count => 0);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_bytes => 1);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_saturated_by_age => 1);
+        assert_metric_eq!(metrics.sumeragi_tx_queue_oldest_queued_age_ms => 7_500);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13017,9 +11615,9 @@ mod tests {
         let telemetry = Telemetry::new(metrics.clone(), true);
 
         telemetry.record_pending_block_metrics(12, 4, 1);
-        assert_eq!(metrics.sumeragi_pending_blocks_total.get(), 12);
-        assert_eq!(metrics.sumeragi_pending_blocks_blocking.get(), 4);
-        assert_eq!(metrics.sumeragi_commit_inflight_queue_depth.get(), 1);
+        assert_metric_eq!(metrics.sumeragi_pending_blocks_total => 12);
+        assert_metric_eq!(metrics.sumeragi_pending_blocks_blocking => 4);
+        assert_metric_eq!(metrics.sumeragi_commit_inflight_queue_depth => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13032,8 +11630,8 @@ mod tests {
         let seed = [0xAB; 32];
 
         telemetry.set_prf_context(Some(seed), 42, 3);
-        assert_eq!(metrics.sumeragi_prf_height.get(), 42);
-        assert_eq!(metrics.sumeragi_prf_view.get(), 3);
+        assert_metric_eq!(metrics.sumeragi_prf_height => 42);
+        assert_metric_eq!(metrics.sumeragi_prf_view => 3);
         let stored = metrics
             .sumeragi_prf_epoch_seed_hex
             .read()
@@ -13043,8 +11641,8 @@ mod tests {
         assert_eq!(stored.as_deref(), Some(expected.as_str()));
 
         telemetry.set_prf_context(None, 0, 0);
-        assert_eq!(metrics.sumeragi_prf_height.get(), 0);
-        assert_eq!(metrics.sumeragi_prf_view.get(), 0);
+        assert_metric_eq!(metrics.sumeragi_prf_height => 0);
+        assert_metric_eq!(metrics.sumeragi_prf_view => 0);
         assert!(
             metrics
                 .sumeragi_prf_epoch_seed_hex
@@ -13063,17 +11661,17 @@ mod tests {
         let telemetry = StateTelemetry::new(metrics.clone(), true);
 
         record_state_tiered_snapshot(&telemetry, 7, 3, 512, 2, 1024, 1, 2, 3, 2048, 4, 512);
-        assert_eq!(metrics.state_tiered_last_snapshot_index.get(), 7);
-        assert_eq!(metrics.state_tiered_hot_entries.get(), 3);
-        assert_eq!(metrics.state_tiered_hot_bytes.get(), 512);
-        assert_eq!(metrics.state_tiered_cold_entries.get(), 2);
-        assert_eq!(metrics.state_tiered_cold_bytes.get(), 1024);
-        assert_eq!(metrics.state_tiered_hot_promotions.get(), 1);
-        assert_eq!(metrics.state_tiered_hot_demotions.get(), 2);
-        assert_eq!(metrics.state_tiered_hot_grace_overflow_keys.get(), 3);
-        assert_eq!(metrics.state_tiered_hot_grace_overflow_bytes.get(), 2048);
-        assert_eq!(metrics.state_tiered_cold_reused_entries.get(), 4);
-        assert_eq!(metrics.state_tiered_cold_reused_bytes.get(), 512);
+        assert_metric_eq!(metrics.state_tiered_last_snapshot_index => 7);
+        assert_metric_eq!(metrics.state_tiered_hot_entries => 3);
+        assert_metric_eq!(metrics.state_tiered_hot_bytes => 512);
+        assert_metric_eq!(metrics.state_tiered_cold_entries => 2);
+        assert_metric_eq!(metrics.state_tiered_cold_bytes => 1024);
+        assert_metric_eq!(metrics.state_tiered_hot_promotions => 1);
+        assert_metric_eq!(metrics.state_tiered_hot_demotions => 2);
+        assert_metric_eq!(metrics.state_tiered_hot_grace_overflow_keys => 3);
+        assert_metric_eq!(metrics.state_tiered_hot_grace_overflow_bytes => 2048);
+        assert_metric_eq!(metrics.state_tiered_cold_reused_entries => 4);
+        assert_metric_eq!(metrics.state_tiered_cold_reused_bytes => 512);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13087,27 +11685,9 @@ mod tests {
         telemetry.record_storage_budget_usage("kura", 512, 2048);
         telemetry.inc_storage_budget_exceeded("kura");
 
-        assert_eq!(
-            metrics
-                .storage_budget_bytes_used
-                .with_label_values(&["kura"])
-                .get(),
-            512
-        );
-        assert_eq!(
-            metrics
-                .storage_budget_bytes_limit
-                .with_label_values(&["kura"])
-                .get(),
-            2048
-        );
-        assert_eq!(
-            metrics
-                .storage_budget_exceeded_total
-                .with_label_values(&["kura"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.storage_budget_bytes_used, &["kura"] => 512);
+        assert_labeled_metric_eq!(metrics.storage_budget_bytes_limit, &["kura"] => 2048);
+        assert_labeled_metric_eq!(metrics.storage_budget_exceeded_total, &["kura"] => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13123,34 +11703,10 @@ mod tests {
         telemetry.add_storage_da_churn_bytes("kura", "evicted", 1024);
         telemetry.add_storage_da_churn_bytes("kura", "rehydrated", 512);
 
-        assert_eq!(
-            metrics
-                .storage_da_cache_total
-                .with_label_values(&["kura", "hit"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .storage_da_cache_total
-                .with_label_values(&["kura", "miss"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .storage_da_churn_bytes_total
-                .with_label_values(&["kura", "evicted"])
-                .get(),
-            1024
-        );
-        assert_eq!(
-            metrics
-                .storage_da_churn_bytes_total
-                .with_label_values(&["kura", "rehydrated"])
-                .get(),
-            512
-        );
+        assert_labeled_metric_eq!(metrics.storage_da_cache_total, &["kura", "hit"] => 1);
+        assert_labeled_metric_eq!(metrics.storage_da_cache_total, &["kura", "miss"] => 1);
+        assert_labeled_metric_eq!(metrics.storage_da_churn_bytes_total, &["kura", "evicted"] => 1024);
+        assert_labeled_metric_eq!(metrics.storage_da_churn_bytes_total, &["kura", "rehydrated"] => 512);
     }
 
     #[test]
@@ -13170,32 +11726,14 @@ mod tests {
             None,
             crate::state::GovernanceProposalStatus::Proposed,
         );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["proposed"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["proposed"] => 1);
 
         telemetry.record_governance_proposal_transition(
             Some(crate::state::GovernanceProposalStatus::Proposed),
             crate::state::GovernanceProposalStatus::Approved,
         );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["proposed"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["approved"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["proposed"] => 0);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["approved"] => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13209,34 +11747,10 @@ mod tests {
         telemetry.record_governance_proposal_transition(None, GPS::Proposed);
         telemetry.seed_governance_proposal_statuses([GPS::Approved, GPS::Approved, GPS::Rejected]);
 
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["proposed"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["approved"])
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["rejected"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["enacted"])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["proposed"] => 0);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["approved"] => 2);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["rejected"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["enacted"] => 0);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13259,38 +11773,14 @@ mod tests {
         telemetry.ingest_data_event(&DataEvent::Governance(GovernanceEvent::ProposalApproved(
             GovernanceProposalApproved { id: proposal_id },
         )));
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["proposed"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["approved"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["proposed"] => 0);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["approved"] => 1);
 
         telemetry.ingest_data_event(&DataEvent::Governance(GovernanceEvent::ProposalEnacted(
             GovernanceProposalEnacted { id: proposal_id },
         )));
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["approved"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .governance_proposals_status
-                .with_label_values(&["enacted"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["approved"] => 0);
+        assert_labeled_metric_eq!(metrics.governance_proposals_status, &["enacted"] => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13316,10 +11806,10 @@ mod tests {
             },
         ));
 
-        assert_eq!(metrics.governance_council_members.get(), 3);
-        assert_eq!(metrics.governance_council_alternates.get(), 1);
-        assert_eq!(metrics.governance_council_candidates.get(), 5);
-        assert_eq!(metrics.governance_council_epoch.get(), 4);
+        assert_metric_eq!(metrics.governance_council_members => 3);
+        assert_metric_eq!(metrics.governance_council_alternates => 1);
+        assert_metric_eq!(metrics.governance_council_candidates => 5);
+        assert_metric_eq!(metrics.governance_council_epoch => 4);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13358,27 +11848,9 @@ mod tests {
             },
         )));
 
-        assert_eq!(
-            metrics
-                .governance_bond_events_total
-                .with_label_values(&["lock_created"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_bond_events_total
-                .with_label_values(&["lock_extended"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_bond_events_total
-                .with_label_values(&["lock_unlocked"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_bond_events_total, &["lock_created"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_bond_events_total, &["lock_extended"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_bond_events_total, &["lock_unlocked"] => 1);
     }
 
     #[cfg(feature = "telemetry")]
@@ -13395,20 +11867,8 @@ mod tests {
         telemetry
             .record_citizen_service_event(CitizenServiceEvent::Misconduct, &Quantity::from(10_u64));
 
-        assert_eq!(
-            metrics
-                .governance_citizen_service_events_total
-                .with_label_values(&["decline"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_citizen_service_events_total
-                .with_label_values(&["misconduct"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_citizen_service_events_total, &["decline"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_citizen_service_events_total, &["misconduct"] => 1);
     }
 
     #[test]
@@ -13420,34 +11880,10 @@ mod tests {
         telemetry.record_protected_namespace_enforcement("rejected");
         telemetry.record_manifest_quorum_enforcement("satisfied");
         telemetry.record_manifest_quorum_enforcement("rejected");
-        assert_eq!(
-            metrics
-                .governance_protected_namespace_total
-                .with_label_values(&["allowed"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_protected_namespace_total
-                .with_label_values(&["rejected"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_manifest_quorum_total
-                .with_label_values(&["satisfied"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_manifest_quorum_total
-                .with_label_values(&["rejected"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_protected_namespace_total, &["allowed"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_protected_namespace_total, &["rejected"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_manifest_quorum_total, &["satisfied"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_manifest_quorum_total, &["rejected"] => 1);
 
         telemetry.record_manifest_activation(None, "manifest_inserted");
         let activation = GovernanceManifestActivation {
@@ -13459,20 +11895,8 @@ mod tests {
             activated_at_ms: 42,
         };
         telemetry.record_manifest_activation(Some(activation.clone()), "instance_bound");
-        assert_eq!(
-            metrics
-                .governance_manifest_activations_total
-                .with_label_values(&["manifest_inserted"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .governance_manifest_activations_total
-                .with_label_values(&["instance_bound"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.governance_manifest_activations_total, &["manifest_inserted"] => 1);
+        assert_labeled_metric_eq!(metrics.governance_manifest_activations_total, &["instance_bound"] => 1);
         let recent = metrics
             .governance_manifest_recent
             .read()
@@ -13631,12 +12055,12 @@ mod tests {
 
         let metrics = sut.telemetry.metrics().await;
 
-        assert_eq!(metrics.block_height.get(), 0);
-        assert_eq!(metrics.last_commit_time_ms.get(), 0);
-        assert_eq!(metrics.last_block_committed_at_ms.get(), 0);
-        assert_eq!(metrics.last_non_empty_block_committed_at_ms.get(), 0);
-        assert_eq!(metrics.domains.get(), 0);
-        assert_eq!(metrics.connected_peers.get(), 0);
+        assert_metric_eq!(metrics.block_height => 0);
+        assert_metric_eq!(metrics.last_commit_time_ms => 0);
+        assert_metric_eq!(metrics.last_block_committed_at_ms => 0);
+        assert_metric_eq!(metrics.last_non_empty_block_committed_at_ms => 0);
+        assert_metric_eq!(metrics.domains => 0);
+        assert_metric_eq!(metrics.connected_peers => 0);
     }
 
     #[tokio::test]
@@ -13690,8 +12114,8 @@ mod tests {
         tel.set_view_changes(42);
         // Force a sync; actor should no-op when disabled
         let m = tel.metrics().await;
-        assert_eq!(m.dropped_messages.get(), 0);
-        assert_eq!(m.view_changes.get(), 0);
+        assert_metric_eq!(m.dropped_messages => 0);
+        assert_metric_eq!(m.view_changes => 0);
     }
 
     #[test]
@@ -13701,12 +12125,9 @@ mod tests {
         tel.set_pacemaker_round_elapsed_ms(111);
         tel.set_pacemaker_view_timeout_target_ms(222);
         tel.set_pacemaker_view_timeout_remaining_ms(33);
-        assert_eq!(metrics.sumeragi_pacemaker_round_elapsed_ms.get(), 111);
-        assert_eq!(metrics.sumeragi_pacemaker_view_timeout_target_ms.get(), 222);
-        assert_eq!(
-            metrics.sumeragi_pacemaker_view_timeout_remaining_ms.get(),
-            33
-        );
+        assert_metric_eq!(metrics.sumeragi_pacemaker_round_elapsed_ms => 111);
+        assert_metric_eq!(metrics.sumeragi_pacemaker_view_timeout_target_ms => 222);
+        assert_metric_eq!(metrics.sumeragi_pacemaker_view_timeout_remaining_ms => 33);
     }
 
     #[test]
@@ -13721,34 +12142,10 @@ mod tests {
             Duration::from_millis(15),
         );
 
-        assert_eq!(
-            metrics
-                .sumeragi_pacemaker_backpressure_deferrals_by_reason_total
-                .with_label_values(&["queue_saturated"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_pacemaker_backpressure_deferral_active
-                .with_label_values(&["queue_saturated"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_pacemaker_backpressure_deferral_age_ms
-                .with_label_values(&["queue_saturated"])
-                .get(),
-            42
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_pacemaker_backpressure_deferral_duration_ms
-                .with_label_values(&["queue_saturated"])
-                .get_sample_count(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_pacemaker_backpressure_deferrals_by_reason_total, &["queue_saturated"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_pacemaker_backpressure_deferral_active, &["queue_saturated"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_pacemaker_backpressure_deferral_age_ms, &["queue_saturated"] => 42);
+        assert_histogram_count_eq!(metrics.sumeragi_pacemaker_backpressure_deferral_duration_ms.with_label_values(&["queue_saturated"]) => 1);
     }
 
     #[test]
@@ -13757,8 +12154,8 @@ mod tests {
         let tel = Telemetry::new(Arc::clone(&metrics), true);
         tel.observe_pacemaker_eval_ms(Duration::from_millis(3));
         tel.observe_pacemaker_propose_ms(Duration::from_millis(5));
-        assert_eq!(metrics.sumeragi_pacemaker_eval_ms.get_sample_count(), 1);
-        assert_eq!(metrics.sumeragi_pacemaker_propose_ms.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.sumeragi_pacemaker_eval_ms => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_pacemaker_propose_ms => 1);
     }
 
     #[test]
@@ -13771,48 +12168,12 @@ mod tests {
         tel.observe_commit_stage_ms(CommitStage::KuraStore, 7);
         tel.observe_commit_stage_ms(CommitStage::StateApply, 9);
         tel.observe_commit_stage_ms(CommitStage::StateCommit, 11);
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["qc_verify"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["persist"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["block_sync"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["kura_store"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["state_apply"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_stage_ms
-                .with_label_values(&["state_commit"])
-                .get_sample_count(),
-            1
-        );
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["qc_verify"]) => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["persist"]) => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["block_sync"]) => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["kura_store"]) => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["state_apply"]) => 1);
+        assert_histogram_count_eq!(metrics.sumeragi_commit_stage_ms.with_label_values(&["state_commit"]) => 1);
     }
 
     #[test]
@@ -13821,16 +12182,10 @@ mod tests {
         let telemetry = StateTelemetry::new(Arc::clone(&metrics), true);
         telemetry
             .observe_state_commit_write_lock(Duration::from_millis(12), Duration::from_millis(34));
-        assert_eq!(
-            metrics.state_commit_write_lock_wait_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics.state_commit_write_lock_hold_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(metrics.state_commit_view_lock_wait_ms.get_sample_count(), 1);
-        assert_eq!(metrics.state_commit_view_lock_hold_ms.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.state_commit_write_lock_wait_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_write_lock_hold_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_view_lock_wait_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_view_lock_hold_ms => 1);
     }
 
     #[test]
@@ -13839,16 +12194,10 @@ mod tests {
         let telemetry = StateTelemetry::new(Arc::clone(&metrics), true);
         telemetry
             .observe_state_commit_view_lock(Duration::from_millis(12), Duration::from_millis(34));
-        assert_eq!(
-            metrics.state_commit_write_lock_wait_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics.state_commit_write_lock_hold_ms.get_sample_count(),
-            1
-        );
-        assert_eq!(metrics.state_commit_view_lock_wait_ms.get_sample_count(), 1);
-        assert_eq!(metrics.state_commit_view_lock_hold_ms.get_sample_count(), 1);
+        assert_histogram_count_eq!(metrics.state_commit_write_lock_wait_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_write_lock_hold_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_view_lock_wait_ms => 1);
+        assert_histogram_count_eq!(metrics.state_commit_view_lock_hold_ms => 1);
     }
 
     #[test]
@@ -13858,27 +12207,9 @@ mod tests {
         tel.inc_view_change_proof_accepted();
         tel.inc_view_change_proof_stale();
         tel.inc_view_change_proof_rejected();
-        assert_eq!(
-            metrics
-                .sumeragi_view_change_proof_total
-                .with_label_values(&["accepted"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_view_change_proof_total
-                .with_label_values(&["stale"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_view_change_proof_total
-                .with_label_values(&["rejected"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_view_change_proof_total, &["accepted"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_view_change_proof_total, &["stale"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_view_change_proof_total, &["rejected"] => 1);
     }
 
     #[test]
@@ -13886,7 +12217,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let tel = Telemetry::new(Arc::clone(&metrics), true);
         tel.inc_proposal_gap();
-        assert_eq!(metrics.sumeragi_proposal_gap_total.get(), 1);
+        assert_metric_eq!(metrics.sumeragi_proposal_gap_total => 1);
     }
 
     #[tokio::test]
@@ -13944,11 +12275,7 @@ mod tests {
             metrics.ivm_cache_decode_time_ns_total.get() >= stats0.decode_time_ns_total,
             "decode time counter must not regress"
         );
-        assert_eq!(
-            metrics.ivm_cache_decode_failures.get(),
-            stats0.decode_failures,
-            "decode failures should not increase on successful decode"
-        );
+        assert_metric_eq!(metrics.ivm_cache_decode_failures => stats0.decode_failures, "decode failures should not increase on successful decode");
     }
 
     #[tokio::test]
@@ -13962,34 +12289,10 @@ mod tests {
         tel.inc_bg_post_enqueued("Post");
         tel.inc_bg_post_overflow("Post");
         tel.inc_bg_post_drop("Post");
-        assert_eq!(
-            metrics
-                .sumeragi_post_to_peer_total
-                .with_label_values(&[peer.to_string().as_str()])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_bg_post_enqueued_total
-                .with_label_values(&["Post"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_bg_post_overflow_total
-                .with_label_values(&["Post"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_bg_post_drop_total
-                .with_label_values(&["Post"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_post_to_peer_total, &[peer.to_string().as_str()] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_bg_post_enqueued_total, &["Post"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_bg_post_overflow_total, &["Post"] => 1);
+        assert_labeled_metric_eq!(metrics.sumeragi_bg_post_drop_total, &["Post"] => 1);
     }
 
     #[tokio::test]
@@ -14005,21 +12308,9 @@ mod tests {
         sut.online_peers_tx.send(peers.clone()).unwrap();
         let metrics = sut.telemetry.metrics_fresh().await;
 
-        assert_eq!(metrics.connected_peers.get(), 2);
-        assert_eq!(
-            metrics
-                .p2p_peer_churn_total
-                .with_label_values(&["connected"])
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .p2p_peer_churn_total
-                .with_label_values(&["disconnected"])
-                .get(),
-            0
-        );
+        assert_metric_eq!(metrics.connected_peers => 2);
+        assert_labeled_metric_eq!(metrics.p2p_peer_churn_total, &["connected"] => 2);
+        assert_labeled_metric_eq!(metrics.p2p_peer_churn_total, &["disconnected"] => 0);
 
         // Remove one peer and ensure churn metrics capture the disconnect event.
         let mut remaining = peers.clone();
@@ -14028,33 +12319,15 @@ mod tests {
         }
         sut.online_peers_tx.send(remaining.clone()).unwrap();
         let metrics = sut.telemetry.metrics_fresh().await;
-        assert_eq!(metrics.connected_peers.get(), remaining.len() as u64);
-        assert_eq!(
-            metrics
-                .p2p_peer_churn_total
-                .with_label_values(&["connected"])
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .p2p_peer_churn_total
-                .with_label_values(&["disconnected"])
-                .get(),
-            1
-        );
+        assert_metric_eq!(metrics.connected_peers => remaining.len() as u64);
+        assert_labeled_metric_eq!(metrics.p2p_peer_churn_total, &["connected"] => 2);
+        assert_labeled_metric_eq!(metrics.p2p_peer_churn_total, &["disconnected"] => 1);
 
         // Finally, drop all peers to observe another disconnect increment.
         sut.online_peers_tx.send(HashSet::new()).unwrap();
         let metrics = sut.telemetry.metrics_fresh().await;
-        assert_eq!(metrics.connected_peers.get(), 0);
-        assert_eq!(
-            metrics
-                .p2p_peer_churn_total
-                .with_label_values(&["disconnected"])
-                .get(),
-            2
-        );
+        assert_metric_eq!(metrics.connected_peers => 0);
+        assert_labeled_metric_eq!(metrics.p2p_peer_churn_total, &["disconnected"] => 2);
     }
 
     #[tokio::test]
@@ -14102,7 +12375,7 @@ mod tests {
         peers_tx.send(peers).unwrap();
 
         let metrics = telemetry.metrics().await;
-        assert_eq!(metrics.connected_peers.get(), 0);
+        assert_metric_eq!(metrics.connected_peers => 0);
     }
 
     #[tokio::test]
@@ -14119,11 +12392,11 @@ mod tests {
         sut.report_commit_block(&block.as_ref().header()).await;
 
         let metrics = sut.telemetry.metrics_fresh().await;
-        assert_eq!(metrics.block_height.get(), 1);
-        assert_eq!(metrics.block_height_non_empty.get(), 1);
-        assert_eq!(metrics.last_commit_time_ms.get(), 0); // zero for genesis
-        assert_eq!(metrics.last_block_committed_at_ms.get(), 100);
-        assert_eq!(metrics.last_non_empty_block_committed_at_ms.get(), 100);
+        assert_metric_eq!(metrics.block_height => 1);
+        assert_metric_eq!(metrics.block_height_non_empty => 1);
+        assert_metric_eq!(metrics.last_commit_time_ms => 0); // zero for genesis
+        assert_metric_eq!(metrics.last_block_committed_at_ms => 100);
+        assert_metric_eq!(metrics.last_non_empty_block_committed_at_ms => 100);
 
         let first_accepted = metrics.txs.with_label_values(&["accepted"]).get();
         let first_rejected = metrics.txs.with_label_values(&["rejected"]).get();
@@ -14138,21 +12411,13 @@ mod tests {
         sut.report_commit_block(&block.as_ref().header()).await;
 
         let metrics = sut.telemetry.metrics_fresh().await;
-        assert_eq!(metrics.block_height.get(), 2);
-        assert_eq!(metrics.block_height_non_empty.get(), 2);
-        assert_eq!(metrics.last_commit_time_ms.get(), 150 - CORRECTION);
-        assert_eq!(metrics.last_block_committed_at_ms.get(), 250);
-        assert_eq!(metrics.last_non_empty_block_committed_at_ms.get(), 250);
-        assert_eq!(
-            metrics.slot_duration_ms_latest.get(),
-            150 - CORRECTION,
-            "slot-duration gauge should mirror last commit latency"
-        );
-        assert_eq!(
-            metrics.slot_duration_ms.get_sample_count(),
-            2,
-            "slot-duration histogram should record each reported block"
-        );
+        assert_metric_eq!(metrics.block_height => 2);
+        assert_metric_eq!(metrics.block_height_non_empty => 2);
+        assert_metric_eq!(metrics.last_commit_time_ms => 150 - CORRECTION);
+        assert_metric_eq!(metrics.last_block_committed_at_ms => 250);
+        assert_metric_eq!(metrics.last_non_empty_block_committed_at_ms => 250);
+        assert_metric_eq!(metrics.slot_duration_ms_latest => 150 - CORRECTION, "slot-duration gauge should mirror last commit latency");
+        assert_histogram_count_eq!(metrics.slot_duration_ms => 2, "slot-duration histogram should record each reported block");
         let accepted = metrics.txs.with_label_values(&["accepted"]).get();
         let rejected = metrics.txs.with_label_values(&["rejected"]).get();
         let total = metrics.txs.with_label_values(&["total"]).get();
@@ -14171,13 +12436,13 @@ mod tests {
         sut.report_commit_block(&block.as_ref().header()).await;
 
         let metrics = sut.telemetry.metrics_fresh().await;
-        assert_eq!(metrics.block_height.get(), 3);
-        assert_eq!(metrics.block_height_non_empty.get(), 3);
-        assert_eq!(metrics.last_commit_time_ms.get(), 170 - CORRECTION);
-        assert_eq!(metrics.last_block_committed_at_ms.get(), 420);
-        assert_eq!(metrics.last_non_empty_block_committed_at_ms.get(), 420);
-        assert_eq!(metrics.slot_duration_ms_latest.get(), 170 - CORRECTION);
-        assert_eq!(metrics.slot_duration_ms.get_sample_count(), 3);
+        assert_metric_eq!(metrics.block_height => 3);
+        assert_metric_eq!(metrics.block_height_non_empty => 3);
+        assert_metric_eq!(metrics.last_commit_time_ms => 170 - CORRECTION);
+        assert_metric_eq!(metrics.last_block_committed_at_ms => 420);
+        assert_metric_eq!(metrics.last_non_empty_block_committed_at_ms => 420);
+        assert_metric_eq!(metrics.slot_duration_ms_latest => 170 - CORRECTION);
+        assert_histogram_count_eq!(metrics.slot_duration_ms => 3);
     }
 
     #[tokio::test]
@@ -14257,7 +12522,7 @@ mod tests {
         let block = sut.commit_block(block);
         sut.report_commit_block(&block.as_ref().header()).await;
         let metrics = sut.telemetry.metrics().await;
-        assert_eq!(metrics.last_commit_time_ms.get(), 0);
+        assert_metric_eq!(metrics.last_commit_time_ms => 0);
         assert!(
             (metrics.da_quorum_ratio.get() - 1.0).abs() < f64::EPSILON,
             "expected quorum ratio to start at 1.0"
@@ -14270,19 +12535,12 @@ mod tests {
         let block = sut.commit_block(block);
         sut.report_commit_block(&block.as_ref().header()).await;
         let metrics = sut.telemetry.metrics().await;
-        assert_eq!(metrics.last_commit_time_ms.get(), 150 - CORRECTION);
+        assert_metric_eq!(metrics.last_commit_time_ms => 150 - CORRECTION);
         assert!(
             (metrics.da_quorum_ratio.get() - 0.5).abs() < 1e-9,
             "expected quorum ratio of 0.5 after one reschedule"
         );
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_da_reschedule_by_mode_total
-                .with_label_values(&["npos"])
-                .get(),
-            1,
-            "mode-tagged DA reschedule counter should increment"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_da_reschedule_by_mode_total, &["npos"] => 1, "mode-tagged DA reschedule counter should increment");
     }
 
     #[tokio::test]
@@ -14292,14 +12550,7 @@ mod tests {
         sut.telemetry.inc_rbc_abort("npos");
 
         let metrics = sut.telemetry.metrics().await;
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_abort_total
-                .with_label_values(&["npos"])
-                .get(),
-            1,
-            "mode-tagged RBC abort counter should increment"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_abort_total, &["npos"] => 1, "mode-tagged RBC abort counter should increment");
     }
 
     #[tokio::test]
@@ -14319,22 +12570,8 @@ mod tests {
         sut.telemetry.inc_rbc_rebroadcast_skipped("payload");
         sut.telemetry.inc_rbc_rebroadcast_skipped("ready");
 
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_rebroadcast_skipped_total
-                .with_label_values(&["payload"])
-                .get(),
-            payload_base + 1,
-            "payload rebroadcast skip counter should increment"
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_rbc_rebroadcast_skipped_total
-                .with_label_values(&["ready"])
-                .get(),
-            ready_base + 1,
-            "READY rebroadcast skip counter should increment"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_rebroadcast_skipped_total, &["payload"] => payload_base + 1, "payload rebroadcast skip counter should increment");
+        assert_labeled_metric_eq!(metrics.sumeragi_rbc_rebroadcast_skipped_total, &["ready"] => ready_base + 1, "READY rebroadcast skip counter should increment");
     }
 
     #[tokio::test]
@@ -14355,22 +12592,8 @@ mod tests {
         sut.telemetry
             .note_commit_pipeline_tick(PERMISSIONED_TAG, true);
 
-        assert_eq!(
-            metrics
-                .sumeragi_commit_pipeline_tick_total
-                .with_label_values(&[PERMISSIONED_TAG, "idle"])
-                .get(),
-            baseline_idle + 1,
-            "idle outcome counter must advance"
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_commit_pipeline_tick_total
-                .with_label_values(&[PERMISSIONED_TAG, "active"])
-                .get(),
-            baseline_active + 1,
-            "active outcome counter must advance"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_commit_pipeline_tick_total, &[PERMISSIONED_TAG, "idle"] => baseline_idle + 1, "idle outcome counter must advance");
+        assert_labeled_metric_eq!(metrics.sumeragi_commit_pipeline_tick_total, &[PERMISSIONED_TAG, "active"] => baseline_active + 1, "active outcome counter must advance");
     }
 
     #[tokio::test]
@@ -14389,22 +12612,8 @@ mod tests {
         sut.telemetry.inc_prevote_timeout(PERMISSIONED_TAG);
         sut.telemetry.inc_prevote_timeout(NPOS_TAG);
 
-        assert_eq!(
-            metrics
-                .sumeragi_prevote_timeout_total
-                .with_label_values(&[PERMISSIONED_TAG])
-                .get(),
-            baseline_permissioned + 1,
-            "prevote timeout metric should increment for the Iroha 2 mode tag"
-        );
-        assert_eq!(
-            metrics
-                .sumeragi_prevote_timeout_total
-                .with_label_values(&[NPOS_TAG])
-                .get(),
-            baseline_npos + 1,
-            "prevote timeout metric should increment for the NPoS mode tag"
-        );
+        assert_labeled_metric_eq!(metrics.sumeragi_prevote_timeout_total, &[PERMISSIONED_TAG] => baseline_permissioned + 1, "prevote timeout metric should increment for the Iroha 2 mode tag");
+        assert_labeled_metric_eq!(metrics.sumeragi_prevote_timeout_total, &[NPOS_TAG] => baseline_npos + 1, "prevote timeout metric should increment for the NPoS mode tag");
     }
 
     #[tokio::test]
@@ -14447,10 +12656,10 @@ mod tests {
         sut.force_sync().await;
         let metrics = sut.telemetry.metrics().await;
         let depth = &metrics.p2p_queue_depth;
-        assert_eq!(depth.with_label_values(&["Safety"]).get(), 3);
-        assert_eq!(depth.with_label_values(&["Progress"]).get(), 5);
-        assert_eq!(depth.with_label_values(&["High"]).get(), 12);
-        assert_eq!(depth.with_label_values(&["Low"]).get(), 7);
+        assert_labeled_metric_eq!(depth, &["Safety"] => 3);
+        assert_labeled_metric_eq!(depth, &["Progress"] => 5);
+        assert_labeled_metric_eq!(depth, &["High"] => 12);
+        assert_labeled_metric_eq!(depth, &["Low"] => 7);
     }
 
     #[tokio::test]
@@ -14685,18 +12894,18 @@ mod tests {
         let counter = metrics
             .sumeragi_membership_mismatch_total
             .with_label_values(&[peer_label.as_str(), "0", "0"]);
-        assert_eq!(counter.get(), 0);
+        assert_metric_eq!(counter => 0);
 
         telemetry.note_membership_mismatch(&peer_id, 0, 0);
-        assert_eq!(counter.get(), 1);
+        assert_metric_eq!(counter => 1);
 
         let gauge = metrics
             .sumeragi_membership_mismatch_active
             .with_label_values(&[peer_label.as_str()]);
-        assert_eq!(gauge.get(), 1);
+        assert_metric_eq!(gauge => 1);
 
         telemetry.clear_membership_mismatch(&peer_id);
-        assert_eq!(gauge.get(), 0);
+        assert_metric_eq!(gauge => 0);
     }
 
     #[test]
@@ -14710,10 +12919,10 @@ mod tests {
         let counter = metrics
             .sumeragi_rbc_mismatch_total
             .with_label_values(&[peer_label.as_str(), kind.label()]);
-        assert_eq!(counter.get(), 0);
+        assert_metric_eq!(counter => 0);
 
         telemetry.inc_rbc_mismatch(&peer_id, kind);
-        assert_eq!(counter.get(), 1);
+        assert_metric_eq!(counter => 1);
     }
 
     #[test]
@@ -14722,13 +12931,13 @@ mod tests {
         let telemetry = Telemetry::new(Arc::clone(&metrics), true);
         let hash = [0xABu8; 32];
         telemetry.set_membership_view_hash(12, 3, 5, hash);
-        assert_eq!(metrics.sumeragi_membership_height.get(), 12);
-        assert_eq!(metrics.sumeragi_membership_view.get(), 3);
-        assert_eq!(metrics.sumeragi_membership_epoch.get(), 5);
+        assert_metric_eq!(metrics.sumeragi_membership_height => 12);
+        assert_metric_eq!(metrics.sumeragi_membership_view => 3);
+        assert_metric_eq!(metrics.sumeragi_membership_epoch => 5);
         let mut truncated = [0u8; 8];
         truncated.copy_from_slice(&hash[..8]);
         let expected = u64::from_be_bytes(truncated);
-        assert_eq!(metrics.sumeragi_membership_view_hash.get(), expected);
+        assert_metric_eq!(metrics.sumeragi_membership_view_hash => expected);
     }
 
     #[test]
@@ -14737,210 +12946,57 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let telemetry = Telemetry::new(Arc::clone(&metrics), true);
         telemetry.inc_torii_pre_auth_reject("rate");
-        assert_eq!(
-            metrics
-                .torii_pre_auth_reject_total
-                .with_label_values(&["rate"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_pre_auth_reject_total, &["rate"] => 1);
         telemetry.inc_torii_operator_auth("gate", "allowed", "session");
-        assert_eq!(
-            metrics
-                .torii_operator_auth_total
-                .with_label_values(&["gate", "allowed", "session"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_operator_auth_total, &["gate", "allowed", "session"] => 1);
         telemetry.inc_torii_operator_auth_lockout("gate", "invalid_session");
-        assert_eq!(
-            metrics
-                .torii_operator_auth_lockout_total
-                .with_label_values(&["gate", "invalid_session"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_operator_auth_lockout_total, &["gate", "invalid_session"] => 1);
         telemetry.inc_torii_active_conn("http");
-        assert_eq!(
-            metrics
-                .torii_active_connections_total
-                .with_label_values(&["http"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_active_connections_total, &["http"] => 1);
         telemetry.dec_torii_active_conn("http");
-        assert_eq!(
-            metrics
-                .torii_active_connections_total
-                .with_label_values(&["http"])
-                .get(),
-            0
-        );
+        assert_labeled_metric_eq!(metrics.torii_active_connections_total, &["http"] => 0);
 
         telemetry.inc_torii_signature_limit_reject(5, 3, "single");
-        assert_eq!(metrics.torii_signature_limit_total.get(), 1);
-        assert_eq!(
-            metrics
-                .torii_signature_limit_by_authority_total
-                .with_label_values(&["single"])
-                .get(),
-            1
-        );
-        assert_eq!(metrics.torii_signature_limit_last_count.get(), 5);
-        assert_eq!(metrics.torii_signature_limit_max.get(), 3);
+        assert_metric_eq!(metrics.torii_signature_limit_total => 1);
+        assert_labeled_metric_eq!(metrics.torii_signature_limit_by_authority_total, &["single"] => 1);
+        assert_metric_eq!(metrics.torii_signature_limit_last_count => 5);
+        assert_metric_eq!(metrics.torii_signature_limit_max => 3);
         telemetry.inc_torii_nts_unhealthy_reject();
-        assert_eq!(metrics.torii_nts_unhealthy_reject_total.get(), 1);
+        assert_metric_eq!(metrics.torii_nts_unhealthy_reject_total => 1);
         telemetry.inc_torii_multisig_direct_sign_reject();
-        assert_eq!(metrics.torii_multisig_direct_sign_reject_total.get(), 1);
+        assert_metric_eq!(metrics.torii_multisig_direct_sign_reject_total => 1);
         telemetry.inc_torii_attachment_reject("type");
-        assert_eq!(
-            metrics
-                .torii_attachment_reject_total
-                .with_label_values(&["type"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_attachment_reject_total, &["type"] => 1);
         telemetry.observe_torii_attachment_sanitize_ms(12);
-        assert_eq!(
-            metrics
-                .torii_attachment_sanitize_ms
-                .with_label_values::<&str>(&[])
-                .get_sample_count(),
-            1
-        );
+        assert_histogram_count_eq!(metrics.torii_attachment_sanitize_ms.with_label_values::<&str>(&[]) => 1);
         telemetry.inc_sns_registrar_status("ok", "sora");
-        assert_eq!(
-            metrics
-                .sns_registrar_status_total
-                .with_label_values(&["ok", "sora"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sns_registrar_status_total, &["ok", "sora"] => 1);
         telemetry.inc_torii_api_token_hit("v1/sccp/capabilities", "present");
-        assert_eq!(
-            metrics
-                .torii_api_token_hits_total
-                .with_label_values(&["v1/sccp/capabilities", "present"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.torii_api_token_hits_total, &["v1/sccp/capabilities", "present"] => 1);
         telemetry.disable();
         telemetry.inc_torii_api_token_hit("v1/sccp/capabilities", "present");
-        assert_eq!(
-            metrics
-                .torii_api_token_hits_total
-                .with_label_values(&["v1/sccp/capabilities", "present"])
-                .get(),
-            1,
-            "disabled telemetry must not record additional API-token hits"
-        );
+        assert_labeled_metric_eq!(metrics.torii_api_token_hits_total, &["v1/sccp/capabilities", "present"] => 1, "disabled telemetry must not record additional API-token hits");
         telemetry.inc_torii_signature_limit_reject(10, 7, "single");
-        assert_eq!(
-            metrics.torii_signature_limit_total.get(),
-            1,
-            "disabled telemetry must not record additional signature-limit increments"
-        );
-        assert_eq!(
-            metrics
-                .torii_signature_limit_by_authority_total
-                .with_label_values(&["single"])
-                .get(),
-            1,
-            "disabled telemetry must not record labeled signature-limit increments"
-        );
-        assert_eq!(
-            metrics.torii_signature_limit_last_count.get(),
-            5,
-            "disabled telemetry must not update the last-count gauge"
-        );
+        assert_metric_eq!(metrics.torii_signature_limit_total => 1, "disabled telemetry must not record additional signature-limit increments");
+        assert_labeled_metric_eq!(metrics.torii_signature_limit_by_authority_total, &["single"] => 1, "disabled telemetry must not record labeled signature-limit increments");
+        assert_metric_eq!(metrics.torii_signature_limit_last_count => 5, "disabled telemetry must not update the last-count gauge");
         telemetry.inc_torii_nts_unhealthy_reject();
-        assert_eq!(
-            metrics.torii_nts_unhealthy_reject_total.get(),
-            1,
-            "disabled telemetry must not record additional NTS rejects"
-        );
+        assert_metric_eq!(metrics.torii_nts_unhealthy_reject_total => 1, "disabled telemetry must not record additional NTS rejects");
         telemetry.inc_torii_multisig_direct_sign_reject();
-        assert_eq!(
-            metrics.torii_multisig_direct_sign_reject_total.get(),
-            1,
-            "disabled telemetry must not record additional direct-sign rejects"
-        );
+        assert_metric_eq!(metrics.torii_multisig_direct_sign_reject_total => 1, "disabled telemetry must not record additional direct-sign rejects");
         telemetry.inc_torii_operator_auth("gate", "denied", "missing_session");
-        assert_eq!(
-            metrics
-                .torii_operator_auth_total
-                .with_label_values(&["gate", "allowed", "session"])
-                .get(),
-            1,
-            "disabled telemetry must not record operator auth events"
-        );
+        assert_labeled_metric_eq!(metrics.torii_operator_auth_total, &["gate", "allowed", "session"] => 1, "disabled telemetry must not record operator auth events");
         telemetry.inc_torii_operator_auth_lockout("gate", "missing_session");
-        assert_eq!(
-            metrics
-                .torii_operator_auth_lockout_total
-                .with_label_values(&["gate", "invalid_session"])
-                .get(),
-            1,
-            "disabled telemetry must not record operator auth lockouts"
-        );
+        assert_labeled_metric_eq!(metrics.torii_operator_auth_lockout_total, &["gate", "invalid_session"] => 1, "disabled telemetry must not record operator auth lockouts");
         telemetry.inc_torii_attachment_reject("type");
-        assert_eq!(
-            metrics
-                .torii_attachment_reject_total
-                .with_label_values(&["type"])
-                .get(),
-            1,
-            "disabled telemetry must not record attachment rejects"
-        );
+        assert_labeled_metric_eq!(metrics.torii_attachment_reject_total, &["type"] => 1, "disabled telemetry must not record attachment rejects");
         telemetry.observe_torii_attachment_sanitize_ms(7);
-        assert_eq!(
-            metrics
-                .torii_attachment_sanitize_ms
-                .with_label_values::<&str>(&[])
-                .get_sample_count(),
-            1,
-            "disabled telemetry must not record attachment sanitize latency"
-        );
+        assert_histogram_count_eq!(metrics.torii_attachment_sanitize_ms.with_label_values::<&str>(&[]) => 1, "disabled telemetry must not record attachment sanitize latency");
         telemetry.inc_sns_registrar_status("ok", "sora");
-        assert_eq!(
-            metrics
-                .sns_registrar_status_total
-                .with_label_values(&["ok", "sora"])
-                .get(),
-            2,
-            "SNS registrar status must continue to track handler outcomes even when periodic telemetry is disabled"
-        );
+        assert_labeled_metric_eq!(metrics.sns_registrar_status_total, &["ok", "sora"] => 2, "SNS registrar status must continue to track handler outcomes even when periodic telemetry is disabled");
     }
 
-    #[test]
-    fn multisig_direct_sign_rejection_metrics_recorded() {
-        let metrics = Arc::new(Metrics::default());
-        let telemetry = StateTelemetry::new(Arc::clone(&metrics), true);
-
-        record_social_rejection(&telemetry, "multisig_direct_sign");
-        assert_eq!(
-            metrics
-                .social_rejections_total
-                .with_label_values(&["multisig_direct_sign"])
-                .get(),
-            1
-        );
-        assert_eq!(metrics.multisig_direct_sign_reject_total.get(), 1);
-
-        record_social_rejection(&telemetry, "other_reason");
-        assert_eq!(
-            metrics
-                .social_rejections_total
-                .with_label_values(&["other_reason"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics.multisig_direct_sign_reject_total.get(),
-            1,
-            "counter should not increment for unrelated social rejections"
-        );
-    }
+    include!("telemetry/kaigi_and_multisig_metric_tests.rs");
 
     #[test]
     fn sm_syscall_counters_respect_enablement() {
@@ -14948,33 +13004,14 @@ mod tests {
         let telemetry = StateTelemetry::new(Arc::clone(&metrics), true);
 
         telemetry.note_sm_syscall_success("hash", "-");
-        assert_eq!(
-            metrics
-                .sm_syscall_total
-                .with_label_values(&["hash", "-"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sm_syscall_total, &["hash", "-"] => 1);
 
         telemetry.note_sm_syscall_failure("hash", "-", "disabled");
-        assert_eq!(
-            metrics
-                .sm_syscall_failures_total
-                .with_label_values(&["hash", "-", "disabled"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.sm_syscall_failures_total, &["hash", "-", "disabled"] => 1);
 
         telemetry.disable();
         telemetry.note_sm_syscall_success("hash", "-");
-        assert_eq!(
-            metrics
-                .sm_syscall_total
-                .with_label_values(&["hash", "-"])
-                .get(),
-            1,
-            "disabled telemetry must not record additional successes"
-        );
+        assert_labeled_metric_eq!(metrics.sm_syscall_total, &["hash", "-"] => 1, "disabled telemetry must not record additional successes");
     }
 
     #[test]
@@ -14984,40 +13021,14 @@ mod tests {
 
         telemetry.record_subscription_billing_attempt("usage");
         telemetry.record_subscription_billing_outcome("usage", "paid");
-        assert_eq!(
-            metrics
-                .subscription_billing_attempts_total
-                .with_label_values(&["usage"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .subscription_billing_outcomes_total
-                .with_label_values(&["usage", "paid"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.subscription_billing_attempts_total, &["usage"] => 1);
+        assert_labeled_metric_eq!(metrics.subscription_billing_outcomes_total, &["usage", "paid"] => 1);
 
         telemetry.disable();
         telemetry.record_subscription_billing_attempt("fixed");
         telemetry.record_subscription_billing_outcome("fixed", "failed");
-        assert_eq!(
-            metrics
-                .subscription_billing_attempts_total
-                .with_label_values(&["fixed"])
-                .get(),
-            0,
-            "disabled telemetry must not record attempts"
-        );
-        assert_eq!(
-            metrics
-                .subscription_billing_outcomes_total
-                .with_label_values(&["fixed", "failed"])
-                .get(),
-            0,
-            "disabled telemetry must not record outcomes"
-        );
+        assert_labeled_metric_eq!(metrics.subscription_billing_attempts_total, &["fixed"] => 0, "disabled telemetry must not record attempts");
+        assert_labeled_metric_eq!(metrics.subscription_billing_outcomes_total, &["fixed", "failed"] => 0, "disabled telemetry must not record outcomes");
     }
 
     #[test]
@@ -15040,7 +13051,7 @@ mod tests {
 
         telemetry.set_nexus_enabled(false);
 
-        assert_eq!(metrics.nexus_lane_configured_total.get(), 0);
+        assert_metric_eq!(metrics.nexus_lane_configured_total => 0);
         let lane_block_height = metrics.nexus_lane_block_height.collect();
         assert!(
             lane_block_height
@@ -15099,40 +13110,14 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(Arc::clone(&metrics), true);
         telemetry.note_settlement_success("dvp");
-        assert_eq!(
-            metrics
-                .settlement_events_total
-                .with_label_values(&["dvp", "success", "-"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.settlement_events_total, &["dvp", "success", "-"] => 1);
         telemetry.note_settlement_failure("pvp", "insufficient_funds");
-        assert_eq!(
-            metrics
-                .settlement_events_total
-                .with_label_values(&["pvp", "failure", "insufficient_funds"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.settlement_events_total, &["pvp", "failure", "insufficient_funds"] => 1);
         telemetry.disable();
         telemetry.note_settlement_success("dvp");
         telemetry.note_settlement_failure("pvp", "insufficient_funds");
-        assert_eq!(
-            metrics
-                .settlement_events_total
-                .with_label_values(&["dvp", "success", "-"])
-                .get(),
-            1,
-            "disabled telemetry must not record additional successes"
-        );
-        assert_eq!(
-            metrics
-                .settlement_events_total
-                .with_label_values(&["pvp", "failure", "insufficient_funds"])
-                .get(),
-            1,
-            "disabled telemetry must not record additional failures"
-        );
+        assert_labeled_metric_eq!(metrics.settlement_events_total, &["dvp", "success", "-"] => 1, "disabled telemetry must not record additional successes");
+        assert_labeled_metric_eq!(metrics.settlement_events_total, &["pvp", "failure", "insufficient_funds"] => 1, "disabled telemetry must not record additional failures");
     }
 
     #[test]
@@ -15153,13 +13138,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(
-            metrics
-                .settlement_finality_events_total
-                .with_label_values(&["dvp", "success", "delivery_only"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.settlement_finality_events_total, &["dvp", "success", "delivery_only"] => 1);
 
         let pvp_id: SettlementId = "fx-1".parse().expect("settlement id");
         let pvp_plan = SettlementPlan::new(
@@ -15175,20 +13154,8 @@ mod tests {
             false,
             Some(42),
         );
-        assert_eq!(
-            metrics
-                .settlement_finality_events_total
-                .with_label_values(&["pvp", "failure", "primary_only"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .settlement_fx_window_ms
-                .with_label_values(&["pvp", "delivery_then_payment", "commit_first_leg"])
-                .get_sample_count(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.settlement_finality_events_total, &["pvp", "failure", "primary_only"] => 1);
+        assert_histogram_count_eq!(metrics.settlement_fx_window_ms.with_label_values(&["pvp", "delivery_then_payment", "commit_first_leg"]) => 1);
 
         let snapshot = crate::sumeragi::status::settlement_snapshot();
         assert_eq!(snapshot.dvp.success_total, 1);
@@ -15270,32 +13237,14 @@ mod tests {
             None,
             &PublicLaneValidatorStatus::PendingActivation(0),
         );
-        assert_eq!(
-            metrics
-                .nexus_public_lane_validator_total
-                .with_label_values(&["5", "pending"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_public_lane_validator_total, &["5", "pending"] => 1);
         telemetry.record_public_lane_validator_status(
             lane,
             Some(&PublicLaneValidatorStatus::PendingActivation(0)),
             &PublicLaneValidatorStatus::Active,
         );
-        assert_eq!(
-            metrics
-                .nexus_public_lane_validator_total
-                .with_label_values(&["5", "pending"])
-                .get(),
-            0
-        );
-        assert_eq!(
-            metrics
-                .nexus_public_lane_validator_total
-                .with_label_values(&["5", "active"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_public_lane_validator_total, &["5", "pending"] => 0);
+        assert_labeled_metric_eq!(metrics.nexus_public_lane_validator_total, &["5", "active"] => 1);
 
         telemetry.increase_public_lane_bonded(lane, &Quantity::from(1_000_u32));
         telemetry.decrease_public_lane_bonded(lane, &Quantity::from(250_u32));
@@ -15331,13 +13280,7 @@ mod tests {
         );
 
         telemetry.record_public_lane_slash(lane);
-        assert_eq!(
-            metrics
-                .nexus_public_lane_slash_total
-                .with_label_values(&["5"])
-                .get(),
-            1
-        );
+        assert_labeled_metric_eq!(metrics.nexus_public_lane_slash_total, &["5"] => 1);
     }
 
     #[test]
@@ -15350,44 +13293,16 @@ mod tests {
             StatusCode::OK,
             Duration::from_millis(25),
         );
-        assert_eq!(
-            metrics
-                .torii_request_duration_seconds
-                .with_label_values(&["norito_rpc"])
-                .get_sample_count(),
-            1,
-            "latency histogram should capture successful request"
-        );
-        assert_eq!(
-            metrics
-                .torii_request_failures_total
-                .with_label_values(&["norito_rpc", "500"])
-                .get(),
-            0,
-            "successes should not increment failure counters"
-        );
+        assert_histogram_count_eq!(metrics.torii_request_duration_seconds.with_label_values(&["norito_rpc"]) => 1, "latency histogram should capture successful request");
+        assert_labeled_metric_eq!(metrics.torii_request_failures_total, &["norito_rpc", "500"] => 0, "successes should not increment failure counters");
 
         telemetry.observe_torii_request_by_scheme(
             "norito_rpc",
             StatusCode::INTERNAL_SERVER_ERROR,
             Duration::from_millis(10),
         );
-        assert_eq!(
-            metrics
-                .torii_request_duration_seconds
-                .with_label_values(&["norito_rpc"])
-                .get_sample_count(),
-            2,
-            "latency histogram should record every observation"
-        );
-        assert_eq!(
-            metrics
-                .torii_request_failures_total
-                .with_label_values(&["norito_rpc", "500"])
-                .get(),
-            1,
-            "5xx responses must increment failure counters"
-        );
+        assert_histogram_count_eq!(metrics.torii_request_duration_seconds.with_label_values(&["norito_rpc"]) => 2, "latency histogram should record every observation");
+        assert_labeled_metric_eq!(metrics.torii_request_failures_total, &["norito_rpc", "500"] => 1, "5xx responses must increment failure counters");
     }
 
     #[test]
@@ -15401,22 +13316,8 @@ mod tests {
             Duration::from_millis(25),
         );
 
-        assert_eq!(
-            metrics
-                .torii_explorer_requests_total
-                .with_label_values(&["/v1/explorer/transactions", "ok"])
-                .get(),
-            1,
-            "explorer request counter should increment for each wrapper call"
-        );
-        assert_eq!(
-            metrics
-                .torii_explorer_request_duration_seconds
-                .with_label_values(&["/v1/explorer/transactions", "ok"])
-                .get_sample_count(),
-            1,
-            "explorer request latency histogram should record wrapper observations"
-        );
+        assert_labeled_metric_eq!(metrics.torii_explorer_requests_total, &["/v1/explorer/transactions", "ok"] => 1, "explorer request counter should increment for each wrapper call");
+        assert_histogram_count_eq!(metrics.torii_explorer_request_duration_seconds.with_label_values(&["/v1/explorer/transactions", "ok"]) => 1, "explorer request latency histogram should record wrapper observations");
     }
 
     include!("telemetry/genesis_commit_time_test.rs");

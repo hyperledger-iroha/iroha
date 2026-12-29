@@ -1,3 +1,15 @@
+macro_rules! privacy_adversarial_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 #[test]
 fn public_balance_scope_never_accepts_universal_as_a_partition() {
     let limits = PrivacyConsensusLimitsV1::taira_default();
@@ -20,11 +32,7 @@ fn public_balance_scope_never_accepts_universal_as_a_partition() {
             }
             _ => unreachable!("test protocol list is closed"),
         }
-        assert_eq!(
-            statement.validate(&limits),
-            Err(PrivacyStatementValidationError::UniversalPublicBalanceScope),
-            "{protocol:?} accepted the coordinator as a balance partition",
-        );
+        privacy_adversarial_exact_check!(eq => statement.validate(&limits), Err(PrivacyStatementValidationError::UniversalPublicBalanceScope), "{protocol:?} accepted the coordinator as a balance partition",);
     }
 }
 
@@ -47,44 +55,12 @@ fn bootle_lantern_disclosures_are_fixed_direct_and_canonically_ordered() {
         f(statement);
         value.validate(&limits)
     };
-    assert!(matches!(
-        mutate(|statement| statement.issuer_policy_epoch = 0),
-        Err(PrivacyStatementValidationError::ZeroEpoch {
-            field: PrivacyEpochFieldV1::IssuerPolicy
-        })
-    ));
-    assert!(matches!(
-        mutate(|statement| {
-            statement.issuer_policy_record_digest =
-                PrivacyBootleLanternIssuerPolicyDigestV1::new([0; 32])
-        }),
-        Err(PrivacyStatementValidationError::ZeroTypedField {
-            field: PrivacyTypedFieldV1::IssuerPolicyRecordDigest
-        })
-    ));
-    assert!(matches!(
-        mutate(|statement| statement.disclosures.swap(0, 1)),
-        Err(PrivacyStatementValidationError::BootleLanternDisclosuresNotStrictlyIncreasing)
-    ));
-    assert!(matches!(
-        mutate(|statement| statement.disclosures[1].index = 8),
-        Err(PrivacyStatementValidationError::BootleLanternDisclosureIndexOutOfBounds { index: 8 })
-    ));
-    assert!(matches!(
-        mutate(|statement| statement.disclosures[1].index = statement.disclosures[0].index),
-        Err(PrivacyStatementValidationError::BootleLanternDisclosuresNotStrictlyIncreasing)
-    ));
-    assert!(matches!(
-        mutate(|statement| {
-            statement.disclosures = (0_u8..=8)
-                .map(|index| BootleLanternDisclosedAttributeV1 {
-                    index,
-                    value: BootleLanternAttributeValueV1::new([index; 8]),
-                })
-                .collect()
-        }),
-        Err(PrivacyStatementValidationError::TooManyBootleLanternDisclosures { count: 9, max: 8 })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| statement.issuer_policy_epoch = 0), Err(PrivacyStatementValidationError::ZeroEpoch { field: PrivacyEpochFieldV1::IssuerPolicy }) ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| { statement.issuer_policy_record_digest = PrivacyBootleLanternIssuerPolicyDigestV1::new([0; 32]) }), Err(PrivacyStatementValidationError::ZeroTypedField { field: PrivacyTypedFieldV1::IssuerPolicyRecordDigest }) ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| statement.disclosures.swap(0, 1)), Err(PrivacyStatementValidationError::BootleLanternDisclosuresNotStrictlyIncreasing) ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| statement.disclosures[1].index = 8), Err(PrivacyStatementValidationError::BootleLanternDisclosureIndexOutOfBounds { index: 8 }) ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| statement.disclosures[1].index = statement.disclosures[0].index), Err(PrivacyStatementValidationError::BootleLanternDisclosuresNotStrictlyIncreasing) ));
+    privacy_adversarial_exact_check!(bool => matches!( mutate(|statement| { statement.disclosures = (0_u8..=8) .map(|index| BootleLanternDisclosedAttributeV1 { index, value: BootleLanternAttributeValueV1::new([index; 8]), }) .collect() }), Err(PrivacyStatementValidationError::TooManyBootleLanternDisclosures { count: 9, max: 8 }) ));
 
     let mut all_boundaries = base;
     let PrivacyStatementV1::IrohaBootleLanternAnoncredV1(statement) = &mut all_boundaries else {
@@ -113,12 +89,7 @@ fn zk_ace_policy_record_is_canonical_self_digested_and_roundtrips() {
         PrivacyZkAcePolicyLifecycleV1::Active,
     );
     record.validate_initial().expect("canonical initial policy");
-    assert_eq!(
-        record
-            .compute_record_digest()
-            .expect("recompute canonical policy digest"),
-        record.record_digest
-    );
+    privacy_adversarial_exact_check!(eq => record .compute_record_digest() .expect("recompute canonical policy digest"), record.record_digest);
 
     let encoded = norito::to_bytes(&record).expect("encode ZK-ACE policy");
     let decoded: PrivacyZkAcePolicyRecordV1 =
@@ -139,17 +110,11 @@ fn zk_ace_policy_record_is_canonical_self_digested_and_roundtrips() {
         .strip_suffix('}')
         .expect("policy JSON is a top-level object");
     let unknown_field = format!("{object_prefix},\"unexpected_policy_alias\":true}}");
-    assert!(
-        norito::json::from_json::<PrivacyZkAcePolicyRecordV1>(&unknown_field).is_err(),
-        "unknown JSON fields must not create an alternate first-release policy encoding"
-    );
+    privacy_adversarial_exact_check!(bool => norito::json::from_json::<PrivacyZkAcePolicyRecordV1>(&unknown_field).is_err(), "unknown JSON fields must not create an alternate first-release policy encoding");
 
     let mut zero_digest = record.clone();
     zero_digest.record_digest = PrivacyZkAcePolicyRecordDigestV1::new([0; 32]);
-    assert_eq!(
-        zero_digest.validate(),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroRecordDigest)
-    );
+    privacy_adversarial_exact_check!(eq => zero_digest.validate(), Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroRecordDigest));
 
     let mut tamperings = Vec::new();
     let mut tampered = record.clone();
@@ -178,10 +143,7 @@ fn zk_ace_policy_record_is_canonical_self_digested_and_roundtrips() {
     tampered.lifecycle = PrivacyZkAcePolicyLifecycleV1::Revoked;
     tamperings.push(tampered);
     for tampered in tamperings {
-        assert_eq!(
-            tampered.validate(),
-            Err(PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch)
-        );
+        privacy_adversarial_exact_check!(eq => tampered.validate(), Err(PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch));
     }
 }
 
@@ -210,61 +172,11 @@ fn assert_zk_ace_policy_scalar_boundaries(
     digest: PrivacyPolicyDigestV1,
     allowlist: &[AccountId],
 ) {
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            PrivacyPolicyIdV1::new([0; 32]),
-            identity,
-            digest,
-            1,
-            allowlist.to_vec(),
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroPolicyId)
-    );
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            PrivacyCommitmentV1::new([0; 32]),
-            digest,
-            1,
-            allowlist.to_vec(),
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroIdentityCommitment)
-    );
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            PrivacyPolicyDigestV1::new([0; 32]),
-            1,
-            allowlist.to_vec(),
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroPolicyDigest)
-    );
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            digest,
-            0,
-            allowlist.to_vec(),
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroAuthorizationEpoch)
-    );
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            digest,
-            1,
-            Vec::new(),
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::EmptySourceAllowlist)
-    );
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( PrivacyPolicyIdV1::new([0; 32]), identity, digest, 1, allowlist.to_vec(), PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroPolicyId));
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, PrivacyCommitmentV1::new([0; 32]), digest, 1, allowlist.to_vec(), PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroIdentityCommitment));
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, PrivacyPolicyDigestV1::new([0; 32]), 1, allowlist.to_vec(), PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroPolicyDigest));
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, digest, 0, allowlist.to_vec(), PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::ZeroAuthorizationEpoch));
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, digest, 1, Vec::new(), PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::EmptySourceAllowlist));
 }
 
 fn assert_zk_ace_policy_allowlist_and_origin_boundaries(
@@ -274,63 +186,22 @@ fn assert_zk_ace_policy_allowlist_and_origin_boundaries(
     allowlist: &[AccountId],
 ) {
     let over_limit = vec![account(20); PRIVACY_ZK_ACE_MAX_SOURCE_ACCOUNTS_V1 + 1];
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            digest,
-            1,
-            over_limit,
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(
-            PrivacyZkAcePolicyRecordValidationErrorV1::SourceAllowlistTooLarge {
-                actual: PRIVACY_ZK_ACE_MAX_SOURCE_ACCOUNTS_V1 + 1,
-                max: PRIVACY_ZK_ACE_MAX_SOURCE_ACCOUNTS_V1,
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, digest, 1, over_limit, PrivacyZkAcePolicyLifecycleV1::Active, ), Err( PrivacyZkAcePolicyRecordValidationErrorV1::SourceAllowlistTooLarge { actual: PRIVACY_ZK_ACE_MAX_SOURCE_ACCOUNTS_V1 + 1, max: PRIVACY_ZK_ACE_MAX_SOURCE_ACCOUNTS_V1, } ));
 
     let mut reversed = allowlist.to_vec();
     reversed.reverse();
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            digest,
-            1,
-            reversed,
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalSourceAllowlist)
-    );
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, digest, 1, reversed, PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalSourceAllowlist));
     let duplicate = vec![allowlist[0].clone(), allowlist[0].clone()];
-    assert_eq!(
-        construct_zk_ace_policy_for_test(
-            policy_id,
-            identity,
-            digest,
-            1,
-            duplicate,
-            PrivacyZkAcePolicyLifecycleV1::Active,
-        ),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalSourceAllowlist)
-    );
+    privacy_adversarial_exact_check!(eq => construct_zk_ace_policy_for_test( policy_id, identity, digest, 1, duplicate, PrivacyZkAcePolicyLifecycleV1::Active, ), Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalSourceAllowlist));
 
     let noncanonical_epoch = zk_ace_policy(2, 11, PrivacyZkAcePolicyLifecycleV1::Active);
-    assert_eq!(
-        noncanonical_epoch.validate_initial(),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalInitialEpoch { actual: 2 })
-    );
+    privacy_adversarial_exact_check!(eq => noncanonical_epoch.validate_initial(), Err(PrivacyZkAcePolicyRecordValidationErrorV1::NonCanonicalInitialEpoch { actual: 2 }));
     let initially_revoked = zk_ace_policy(
         PRIVACY_ZK_ACE_POLICY_INITIAL_EPOCH_V1,
         11,
         PrivacyZkAcePolicyLifecycleV1::Revoked,
     );
-    assert_eq!(
-        initially_revoked.validate_initial(),
-        Err(PrivacyZkAcePolicyRecordValidationErrorV1::InitialPolicyNotActive)
-    );
+    privacy_adversarial_exact_check!(eq => initially_revoked.validate_initial(), Err(PrivacyZkAcePolicyRecordValidationErrorV1::InitialPolicyNotActive));
 }
 
 #[test]
@@ -352,68 +223,31 @@ fn zk_ace_rotation_rejects_replays_skips_noops_and_terminal_policies() {
 
     let mut invalid_current = current.clone();
     invalid_current.record_digest = PrivacyZkAcePolicyRecordDigestV1::new(raw(90));
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&invalid_current, &successor),
-        Err(
-            PrivacyZkAcePolicyTransitionValidationErrorV1::InvalidCurrent(
-                PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch
-            )
-        )
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&invalid_current, &successor), Err( PrivacyZkAcePolicyTransitionValidationErrorV1::InvalidCurrent( PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch ) ));
     let mut invalid_successor = successor.clone();
     invalid_successor.record_digest = PrivacyZkAcePolicyRecordDigestV1::new(raw(91));
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&current, &invalid_successor),
-        Err(
-            PrivacyZkAcePolicyTransitionValidationErrorV1::InvalidSuccessor(
-                PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch
-            )
-        )
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&current, &invalid_successor), Err( PrivacyZkAcePolicyTransitionValidationErrorV1::InvalidSuccessor( PrivacyZkAcePolicyRecordValidationErrorV1::RecordDigestMismatch ) ));
 
     let mut different_policy = successor.clone();
     different_policy.policy_id = PrivacyPolicyIdV1::new(raw(92));
     redigest_zk_ace_policy(&mut different_policy);
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&current, &different_policy),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::PolicyIdMismatch)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&current, &different_policy), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::PolicyIdMismatch));
 
     for epoch in [1, 3] {
         let candidate = zk_ace_policy(epoch, 21, PrivacyZkAcePolicyLifecycleV1::Active);
-        assert!(matches!(
-            validate_zk_ace_policy_rotation_v1(&current, &candidate),
-            Err(
-                PrivacyZkAcePolicyTransitionValidationErrorV1::NonCanonicalSuccessorEpoch {
-                    expected: 2,
-                    actual
-                }
-            ) if actual == epoch
-        ));
+        privacy_adversarial_exact_check!(bool => matches!( validate_zk_ace_policy_rotation_v1(&current, &candidate), Err( PrivacyZkAcePolicyTransitionValidationErrorV1::NonCanonicalSuccessorEpoch { expected: 2, actual } ) if actual == epoch ));
     }
 
     let revoked_successor = zk_ace_policy(2, 21, PrivacyZkAcePolicyLifecycleV1::Revoked);
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&current, &revoked_successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RotationSuccessorNotActive)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&current, &revoked_successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RotationSuccessorNotActive));
     let no_op = zk_ace_policy(2, 11, PrivacyZkAcePolicyLifecycleV1::Active);
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&current, &no_op),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::IdentityCommitmentUnchanged)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&current, &no_op), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::IdentityCommitmentUnchanged));
 
     let revoked_current = zk_ace_policy(1, 11, PrivacyZkAcePolicyLifecycleV1::Revoked);
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&revoked_current, &successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::CurrentNotActive)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&revoked_current, &successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::CurrentNotActive));
     let max_epoch = zk_ace_policy(u64::MAX, 11, PrivacyZkAcePolicyLifecycleV1::Active);
     let max_successor = zk_ace_policy(u64::MAX, 21, PrivacyZkAcePolicyLifecycleV1::Active);
-    assert_eq!(
-        validate_zk_ace_policy_rotation_v1(&max_epoch, &max_successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::EpochOverflow)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_rotation_v1(&max_epoch, &max_successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::EpochOverflow));
 }
 
 #[test]
@@ -424,10 +258,7 @@ fn zk_ace_revocation_is_one_step_terminal_and_content_preserving() {
         .expect("canonical one-epoch revocation");
 
     let active_successor = zk_ace_policy(2, 11, PrivacyZkAcePolicyLifecycleV1::Active);
-    assert_eq!(
-        validate_zk_ace_policy_revocation_v1(&current, &active_successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RevocationSuccessorNotRevoked)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_revocation_v1(&current, &active_successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RevocationSuccessorNotRevoked));
 
     let mut mutations = Vec::new();
     let mut changed_identity = successor.clone();
@@ -451,52 +282,27 @@ fn zk_ace_revocation_is_one_step_terminal_and_content_preserving() {
     redigest_zk_ace_policy(&mut changed_allowlist);
     mutations.push(changed_allowlist);
     for mutation in mutations {
-        assert_eq!(
-            validate_zk_ace_policy_revocation_v1(&current, &mutation),
-            Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RevocationContentsChanged)
-        );
+        privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_revocation_v1(&current, &mutation), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::RevocationContentsChanged));
     }
 
     let mut different_policy = successor.clone();
     different_policy.policy_id = PrivacyPolicyIdV1::new(raw(92));
     redigest_zk_ace_policy(&mut different_policy);
-    assert_eq!(
-        validate_zk_ace_policy_revocation_v1(&current, &different_policy),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::PolicyIdMismatch)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_revocation_v1(&current, &different_policy), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::PolicyIdMismatch));
     for epoch in [1, 3] {
         let candidate = zk_ace_policy(epoch, 11, PrivacyZkAcePolicyLifecycleV1::Revoked);
-        assert!(matches!(
-            validate_zk_ace_policy_revocation_v1(&current, &candidate),
-            Err(
-                PrivacyZkAcePolicyTransitionValidationErrorV1::NonCanonicalSuccessorEpoch {
-                    expected: 2,
-                    actual
-                }
-            ) if actual == epoch
-        ));
+        privacy_adversarial_exact_check!(bool => matches!( validate_zk_ace_policy_revocation_v1(&current, &candidate), Err( PrivacyZkAcePolicyTransitionValidationErrorV1::NonCanonicalSuccessorEpoch { expected: 2, actual } ) if actual == epoch ));
     }
     let revoked_current = zk_ace_policy(1, 11, PrivacyZkAcePolicyLifecycleV1::Revoked);
-    assert_eq!(
-        validate_zk_ace_policy_revocation_v1(&revoked_current, &successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::CurrentNotActive)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_revocation_v1(&revoked_current, &successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::CurrentNotActive));
     let max_epoch = zk_ace_policy(u64::MAX, 11, PrivacyZkAcePolicyLifecycleV1::Active);
     let max_successor = zk_ace_policy(u64::MAX, 11, PrivacyZkAcePolicyLifecycleV1::Revoked);
-    assert_eq!(
-        validate_zk_ace_policy_revocation_v1(&max_epoch, &max_successor),
-        Err(PrivacyZkAcePolicyTransitionValidationErrorV1::EpochOverflow)
-    );
+    privacy_adversarial_exact_check!(eq => validate_zk_ace_policy_revocation_v1(&max_epoch, &max_successor), Err(PrivacyZkAcePolicyTransitionValidationErrorV1::EpochOverflow));
 }
 
 fn assert_bootle_lantern_policy_roundtrip(record: &BootleLanternIssuerPolicyV1) {
     record.validate_initial().expect("canonical initial record");
-    assert_eq!(
-        record
-            .computed_record_digest()
-            .expect("canonical record digest"),
-        record.record_digest
-    );
+    privacy_adversarial_exact_check!(eq => record .computed_record_digest() .expect("canonical record digest"), record.record_digest);
     let encoded = norito::to_bytes(record).expect("encode policy");
     let decoded: BootleLanternIssuerPolicyV1 =
         norito::decode_from_bytes(&encoded).expect("decode policy");
@@ -509,71 +315,28 @@ fn assert_bootle_lantern_policy_roundtrip(record: &BootleLanternIssuerPolicyV1) 
         .strip_suffix('}')
         .expect("policy JSON is a top-level object");
     let unknown_field = format!("{object_prefix},\"legacy_policy_alias\":true}}");
-    assert!(
-        norito::json::from_json::<BootleLanternIssuerPolicyV1>(&unknown_field).is_err(),
-        "unknown JSON fields must not create an alternate first-release policy encoding"
-    );
+    privacy_adversarial_exact_check!(bool => norito::json::from_json::<BootleLanternIssuerPolicyV1>(&unknown_field).is_err(), "unknown JSON fields must not create an alternate first-release policy encoding");
 }
 
 fn assert_bootle_lantern_matrix_boundaries(record: &BootleLanternIssuerPolicyV1) {
     let mut invalid = record.clone();
     invalid.issuer_public_matrix.entries.pop();
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidIssuerMatrixEntryCount {
-                count: 63,
-                expected: 64
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidIssuerMatrixEntryCount { count: 63, expected: 64 } ) ));
     invalid = record.clone();
     invalid.issuer_public_matrix.entries[0].coefficients.pop();
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount {
-                polynomial: 0,
-                count: 63,
-                expected: 64
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount { polynomial: 0, count: 63, expected: 64 } ) ));
     invalid = record.clone();
     invalid.issuer_public_matrix.entries[0].coefficients[0] = BOOTLE_LANTERN_APPLICATION_MODULUS_V1;
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient {
-                row: 0,
-                column: 0,
-                coefficient: 0,
-                value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient { row: 0, column: 0, coefficient: 0, value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1 } ) ));
     invalid = record.clone();
     for polynomial in &mut invalid.issuer_public_matrix.entries {
         polynomial.coefficients.fill(0);
     }
-    assert_eq!(
-        invalid.validate(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::AllZeroIssuerMatrix)
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err(BootleLanternIssuerPolicyValidationErrorV1::AllZeroIssuerMatrix));
     invalid = record.clone();
     invalid.issuer_public_matrix.entries[1].coefficients[7] ^= 1;
     redigest_bootle_lantern_policy(&mut invalid);
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidR512MultiplicationMatrix {
-                row: 0,
-                column: 1,
-                coefficient: 7,
-                ..
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidR512MultiplicationMatrix { row: 0, column: 1, coefficient: 7, .. } ) ));
 
     let mut monomial_first_column: [BootleLanternPolynomialV1;
         BOOTLE_LANTERN_ISSUER_MATRIX_DIMENSION_V1] =
@@ -586,15 +349,7 @@ fn assert_bootle_lantern_matrix_boundaries(record: &BootleLanternIssuerPolicyV1)
         BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(&monomial_first_column)
             .expect("canonical monomial multiplication matrix shape");
     redigest_bootle_lantern_policy(&mut invalid);
-    assert_eq!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::SparseIssuerPublicKey {
-                nonzero_coefficients: 1,
-                minimum: 256,
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::SparseIssuerPublicKey { nonzero_coefficients: 1, minimum: 256, } ));
 
     let mut sparse_first_column: [BootleLanternPolynomialV1;
         BOOTLE_LANTERN_ISSUER_MATRIX_DIMENSION_V1] =
@@ -613,21 +368,10 @@ fn assert_bootle_lantern_matrix_boundaries(record: &BootleLanternIssuerPolicyV1)
         BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(&sparse_first_column)
             .expect("canonical sparse multiplication matrix shape");
     redigest_bootle_lantern_policy(&mut invalid);
-    assert_eq!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::SparseIssuerPublicKey {
-                nonzero_coefficients: 255,
-                minimum: 256,
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::SparseIssuerPublicKey { nonzero_coefficients: 255, minimum: 256, } ));
     invalid = record.clone();
     invalid.issuer_parameter_digest.0[0] ^= 1;
-    assert_eq!(
-        invalid.validate(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::IssuerParameterDigestMismatch)
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err(BootleLanternIssuerPolicyValidationErrorV1::IssuerParameterDigestMismatch));
 }
 
 fn dense_bootle_first_column()
@@ -664,31 +408,10 @@ fn bootle_lantern_r512_matrix_constructor_is_exact_and_mutation_closed() {
     let first_column = dense_bootle_first_column();
     let mut short_first_column = first_column.clone();
     short_first_column[7].coefficients.pop();
-    assert!(matches!(
-        BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(&short_first_column),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount {
-                polynomial: 56,
-                count: 63,
-                expected: 64,
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(&short_first_column), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount { polynomial: 56, count: 63, expected: 64, } ) ));
     let mut noncanonical_first_column = first_column.clone();
     noncanonical_first_column[7].coefficients[63] = BOOTLE_LANTERN_APPLICATION_MODULUS_V1;
-    assert!(matches!(
-        BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(
-            &noncanonical_first_column
-        ),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient {
-                row: 7,
-                column: 0,
-                coefficient: 63,
-                value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1,
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1( &noncanonical_first_column ), Err( BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient { row: 7, column: 0, coefficient: 63, value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1, } ) ));
     let matrix = BootleLanternIssuerPublicMatrixV1::from_r512_first_column_blocks_v1(&first_column)
         .expect("canonical dense degree-512 public-key matrix");
     matrix
@@ -699,40 +422,13 @@ fn bootle_lantern_r512_matrix_constructor_is_exact_and_mutation_closed() {
     let degree = BOOTLE_LANTERN_RING_DEGREE_V1;
     let mut wrong_entry_count = matrix.clone();
     wrong_entry_count.entries.pop();
-    assert!(matches!(
-        wrong_entry_count.validate_r512_multiplication_structure_v1(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidIssuerMatrixEntryCount {
-                count: 63,
-                expected: 64,
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( wrong_entry_count.validate_r512_multiplication_structure_v1(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidIssuerMatrixEntryCount { count: 63, expected: 64, } ) ));
     let mut wrong_coefficient_count = matrix.clone();
     wrong_coefficient_count.entries[63].coefficients.pop();
-    assert!(matches!(
-        wrong_coefficient_count.validate_r512_multiplication_structure_v1(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount {
-                polynomial: 63,
-                count: 63,
-                expected: 64,
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( wrong_coefficient_count.validate_r512_multiplication_structure_v1(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidPolynomialCoefficientCount { polynomial: 63, count: 63, expected: 64, } ) ));
     let mut noncanonical = matrix.clone();
     noncanonical.entries[63].coefficients[63] = BOOTLE_LANTERN_APPLICATION_MODULUS_V1;
-    assert!(matches!(
-        noncanonical.validate_r512_multiplication_structure_v1(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient {
-                row: 7,
-                column: 7,
-                coefficient: 63,
-                value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1,
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( noncanonical.validate_r512_multiplication_structure_v1(), Err( BootleLanternIssuerPolicyValidationErrorV1::NonCanonicalMatrixCoefficient { row: 7, column: 7, coefficient: 63, value: BOOTLE_LANTERN_APPLICATION_MODULUS_V1, } ) ));
     let all_zero = BootleLanternIssuerPublicMatrixV1 {
         entries: vec![
             BootleLanternPolynomialV1 {
@@ -741,10 +437,7 @@ fn bootle_lantern_r512_matrix_constructor_is_exact_and_mutation_closed() {
             dimension * dimension
         ],
     };
-    assert_eq!(
-        all_zero.validate_r512_multiplication_structure_v1(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::AllZeroIssuerMatrix)
-    );
+    privacy_adversarial_exact_check!(eq => all_zero.validate_r512_multiplication_structure_v1(), Err(BootleLanternIssuerPolicyValidationErrorV1::AllZeroIssuerMatrix));
 
     let mut dependent_blocks = 0_usize;
     for row in 0..dimension {
@@ -756,51 +449,21 @@ fn bootle_lantern_r512_matrix_constructor_is_exact_and_mutation_closed() {
             }
             dependent_blocks += 1;
             if row >= column {
-                assert_eq!(
-                    actual,
-                    &first_column[row - column].coefficients,
-                    "lower-triangular block B[{row}][{column}] did not reuse H_{}",
-                    row - column
-                );
+                privacy_adversarial_exact_check!(eq => actual, &first_column[row - column].coefficients, "lower-triangular block B[{row}][{column}] did not reuse H_{}", row - column);
             } else {
                 let source = &first_column[row + dimension - column].coefficients;
                 let expected = negacyclic_basis_shift(source, 1);
-                assert_eq!(
-                    actual,
-                    &expected,
-                    "upper-triangular block B[{row}][{column}] is not Y times H_{}",
-                    row + dimension - column
-                );
-                assert_eq!(
-                    actual[0],
-                    BOOTLE_LANTERN_APPLICATION_MODULUS_V1 - source[degree - 1],
-                    "upper block wrap coefficient did not negate modulo 12289"
-                );
-                assert_eq!(
-                    actual[17], source[16],
-                    "upper block non-wrap coefficient did not shift by one"
-                );
+                privacy_adversarial_exact_check!(eq => actual, &expected, "upper-triangular block B[{row}][{column}] is not Y times H_{}", row + dimension - column);
+                privacy_adversarial_exact_check!(eq => actual[0], BOOTLE_LANTERN_APPLICATION_MODULUS_V1 - source[degree - 1], "upper block wrap coefficient did not negate modulo 12289");
+                privacy_adversarial_exact_check!(eq => actual[17], source[16], "upper block non-wrap coefficient did not shift by one");
             }
         }
     }
-    assert_eq!(
-        dependent_blocks, 56,
-        "every dependent block must be checked"
-    );
+    privacy_adversarial_exact_check!(eq => dependent_blocks, 56, "every dependent block must be checked");
 
     let mut stale_dependents = matrix.clone();
     stale_dependents.entries[3 * dimension].coefficients[5] ^= 1;
-    assert!(matches!(
-        stale_dependents.validate_r512_multiplication_structure_v1(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidR512MultiplicationMatrix {
-                row: 0,
-                column: 5,
-                coefficient: 6,
-                ..
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( stale_dependents.validate_r512_multiplication_structure_v1(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidR512MultiplicationMatrix { row: 0, column: 5, coefficient: 6, .. } ) ));
 
     let mut h = vec![0_u16; dimension * degree];
     for block in 0..dimension {
@@ -820,50 +483,25 @@ fn bootle_lantern_r512_matrix_constructor_is_exact_and_mutation_closed() {
                 through_blocks[output_block + dimension * coefficient] = product[coefficient];
             }
         }
-        assert_eq!(
-            through_blocks, direct,
-            "R512 multiplication mismatch for basis vector X^{basis}"
-        );
+        privacy_adversarial_exact_check!(eq => through_blocks, direct, "R512 multiplication mismatch for basis vector X^{basis}");
     }
 }
 
 fn assert_bootle_lantern_allowed_value_boundaries(record: &BootleLanternIssuerPolicyV1) {
     let mut invalid = record.clone();
     invalid.allowed_values.pop();
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::InvalidAllowedValueRuleCount {
-                count: 7,
-                expected: 8
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::InvalidAllowedValueRuleCount { count: 7, expected: 8 } ) ));
     invalid = record.clone();
     invalid.allowed_values[0]
         .values
         .push(BootleLanternAttributeValueV1::new([1; 8]));
-    assert_eq!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::AllowedValuesForOptionalAttribute {
-                index: 0
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::AllowedValuesForOptionalAttribute { index: 0 } ));
     invalid = record.clone();
     invalid.allowed_values[1].values = vec![
         BootleLanternAttributeValueV1::new([2; 8]),
         BootleLanternAttributeValueV1::new([2; 8]),
     ];
-    assert_eq!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::AllowedValuesNotStrictlyIncreasing {
-                index: 1
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::AllowedValuesNotStrictlyIncreasing { index: 1 } ));
     invalid = record.clone();
     invalid.allowed_values[1].values =
         vec![
@@ -871,28 +509,13 @@ fn assert_bootle_lantern_allowed_value_boundaries(record: &BootleLanternIssuerPo
             usize::try_from(BOOTLE_LANTERN_MAX_ALLOWED_VALUES_PER_ATTRIBUTE_V1 + 1)
                 .expect("test bound fits usize")
         ];
-    assert!(matches!(
-        invalid.validate(),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::TooManyAllowedValues {
-                index: 1,
-                count: 33,
-                max: 32
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( invalid.validate(), Err( BootleLanternIssuerPolicyValidationErrorV1::TooManyAllowedValues { index: 1, count: 33, max: 32 } ) ));
     invalid = record.clone();
     invalid.record_digest = PrivacyBootleLanternIssuerPolicyDigestV1::new([0; 32]);
-    assert_eq!(
-        invalid.validate(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::ZeroRecordDigest)
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err(BootleLanternIssuerPolicyValidationErrorV1::ZeroRecordDigest));
     invalid = record.clone();
     invalid.record_digest = PrivacyBootleLanternIssuerPolicyDigestV1::new(raw(199));
-    assert_eq!(
-        invalid.validate(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::RecordDigestMismatch)
-    );
+    privacy_adversarial_exact_check!(eq => invalid.validate(), Err(BootleLanternIssuerPolicyValidationErrorV1::RecordDigestMismatch));
 }
 
 fn assert_bootle_lantern_policy_rotation_boundaries(record: &BootleLanternIssuerPolicyV1) {
@@ -907,23 +530,11 @@ fn assert_bootle_lantern_policy_rotation_boundaries(record: &BootleLanternIssuer
     let mut non_consecutive = successor.clone();
     non_consecutive.epoch = 3;
     redigest_bootle_lantern_policy(&mut non_consecutive);
-    assert!(matches!(
-        non_consecutive.validate_successor(record),
-        Err(
-            BootleLanternIssuerPolicyValidationErrorV1::NonConsecutiveEpoch {
-                previous: 1,
-                next: 3,
-                expected: 2
-            }
-        )
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( non_consecutive.validate_successor(record), Err( BootleLanternIssuerPolicyValidationErrorV1::NonConsecutiveEpoch { previous: 1, next: 3, expected: 2 } ) ));
     let mut unchanged = record.clone();
     unchanged.epoch = 2;
     redigest_bootle_lantern_policy(&mut unchanged);
-    assert_eq!(
-        unchanged.validate_successor(record),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::UnchangedRotation)
-    );
+    privacy_adversarial_exact_check!(eq => unchanged.validate_successor(record), Err(BootleLanternIssuerPolicyValidationErrorV1::UnchangedRotation));
     let mut revoked = record.clone();
     revoked.epoch = 2;
     revoked.lifecycle = BootleLanternIssuerPolicyLifecycleV1::Revoked;
@@ -934,29 +545,17 @@ fn assert_bootle_lantern_policy_rotation_boundaries(record: &BootleLanternIssuer
     let mut revocation_with_rotation = revoked.clone();
     revocation_with_rotation.required_disclosure_bitmap ^= 1;
     redigest_bootle_lantern_policy(&mut revocation_with_rotation);
-    assert_eq!(
-        revocation_with_rotation.validate_revocation_successor(record),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::RevocationMustPreservePolicy)
-    );
-    assert_eq!(
-        revoked.validate_successor(&revoked),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::PolicyAlreadyRevoked)
-    );
+    privacy_adversarial_exact_check!(eq => revocation_with_rotation.validate_revocation_successor(record), Err(BootleLanternIssuerPolicyValidationErrorV1::RevocationMustPreservePolicy));
+    privacy_adversarial_exact_check!(eq => revoked.validate_successor(&revoked), Err(BootleLanternIssuerPolicyValidationErrorV1::PolicyAlreadyRevoked));
 
     let mut wrong_initial_epoch = record.clone();
     wrong_initial_epoch.epoch = 2;
     redigest_bootle_lantern_policy(&mut wrong_initial_epoch);
-    assert_eq!(
-        wrong_initial_epoch.validate_initial(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::InvalidInitialEpoch { epoch: 2 })
-    );
+    privacy_adversarial_exact_check!(eq => wrong_initial_epoch.validate_initial(), Err(BootleLanternIssuerPolicyValidationErrorV1::InvalidInitialEpoch { epoch: 2 }));
     let mut revoked_initial = record.clone();
     revoked_initial.lifecycle = BootleLanternIssuerPolicyLifecycleV1::Revoked;
     redigest_bootle_lantern_policy(&mut revoked_initial);
-    assert_eq!(
-        revoked_initial.validate_initial(),
-        Err(BootleLanternIssuerPolicyValidationErrorV1::InitialPolicyMustBeActive)
-    );
+    privacy_adversarial_exact_check!(eq => revoked_initial.validate_initial(), Err(BootleLanternIssuerPolicyValidationErrorV1::InitialPolicyMustBeActive));
 }
 
 #[test]
@@ -974,10 +573,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         unreachable!()
     };
     statement.actions.clear();
-    assert!(matches!(
-        orchard.validate(limits),
-        Err(PrivacyStatementValidationError::InvalidOrchardActionCount { count: 0, max: 2 })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( orchard.validate(limits), Err(PrivacyStatementValidationError::InvalidOrchardActionCount { count: 0, max: 2 }) ));
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
     let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
@@ -988,10 +584,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         orchard_action(120),
         orchard_action(130),
     ];
-    assert!(matches!(
-        orchard.validate(limits),
-        Err(PrivacyStatementValidationError::InvalidOrchardActionCount { count: 3, max: 2 })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( orchard.validate(limits), Err(PrivacyStatementValidationError::InvalidOrchardActionCount { count: 3, max: 2 }) ));
 
     for malformed_len in [
         ORCHARD_ENCRYPTED_NOTE_BYTES_V1 - 1,
@@ -1004,10 +597,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         statement.actions[0]
             .encrypted_note
             .resize(malformed_len, 0xA5);
-        assert!(matches!(
-            orchard.validate(limits),
-            Err(PrivacyStatementValidationError::InvalidOrchardEncryptedNoteSize { index: 0, .. })
-        ));
+        privacy_adversarial_exact_check!(bool => matches!( orchard.validate(limits), Err(PrivacyStatementValidationError::InvalidOrchardEncryptedNoteSize { index: 0, .. }) ));
     }
     for malformed_len in [
         ORCHARD_OUTGOING_CIPHERTEXT_BYTES_V1 - 1,
@@ -1020,15 +610,7 @@ fn assert_orchard_count_and_ciphertext_boundaries(limits: &PrivacyConsensusLimit
         statement.actions[0]
             .outgoing_ciphertext
             .resize(malformed_len, 0xA5);
-        assert!(matches!(
-            orchard.validate(limits),
-            Err(
-                PrivacyStatementValidationError::InvalidOrchardOutgoingCiphertextSize {
-                    index: 0,
-                    ..
-                }
-            )
-        ));
+        privacy_adversarial_exact_check!(bool => matches!( orchard.validate(limits), Err( PrivacyStatementValidationError::InvalidOrchardOutgoingCiphertextSize { index: 0, .. } ) ));
     }
 }
 
@@ -1039,10 +621,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
     };
     statement.actions.push(orchard_action(120));
     statement.actions[1].nullifier = statement.actions[0].nullifier;
-    assert_eq!(
-        orchard.validate(limits),
-        Err(PrivacyStatementValidationError::DuplicateOrchardNullifier { index: 1 })
-    );
+    privacy_adversarial_exact_check!(eq => orchard.validate(limits), Err(PrivacyStatementValidationError::DuplicateOrchardNullifier { index: 1 }));
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
     let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
@@ -1050,10 +629,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
     };
     statement.actions.push(orchard_action(120));
     statement.actions[1].note_commitment = statement.actions[0].note_commitment;
-    assert_eq!(
-        orchard.validate(limits),
-        Err(PrivacyStatementValidationError::DuplicateOrchardNoteCommitment { index: 1 })
-    );
+    privacy_adversarial_exact_check!(eq => orchard.validate(limits), Err(PrivacyStatementValidationError::DuplicateOrchardNoteCommitment { index: 1 }));
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
     let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
@@ -1063,15 +639,7 @@ fn assert_orchard_uniqueness_and_balance_boundaries(limits: &PrivacyConsensusLim
         direction: PrivacyValueBalanceDirectionV1::OutOfPool,
         amount: ORCHARD_MAX_VALUE_BALANCE_V1 + 1,
     };
-    assert_eq!(
-        orchard.validate(limits),
-        Err(
-            PrivacyStatementValidationError::OrchardValueBalanceOutOfRange {
-                amount: ORCHARD_MAX_VALUE_BALANCE_V1 + 1,
-                max: ORCHARD_MAX_VALUE_BALANCE_V1,
-            }
-        )
-    );
+    privacy_adversarial_exact_check!(eq => orchard.validate(limits), Err( PrivacyStatementValidationError::OrchardValueBalanceOutOfRange { amount: ORCHARD_MAX_VALUE_BALANCE_V1 + 1, max: ORCHARD_MAX_VALUE_BALANCE_V1, } ));
 
     let mut orchard = statement_for(PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
     let PrivacyStatementV1::OrchardHalo2ActionsV1(statement) = &mut orchard else {
@@ -1091,40 +659,21 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
         unreachable!()
     };
     statement.inputs = vec![fcmp_input(121), fcmp_input(122), fcmp_input(123)];
-    assert!(matches!(
-        fcmp.validate(limits),
-        Err(PrivacyStatementValidationError::InvalidFcmpInputCount {
-            count: 3,
-            max: FCMP_MAX_INPUTS_V1
-        })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( fcmp.validate(limits), Err(PrivacyStatementValidationError::InvalidFcmpInputCount { count: 3, max: FCMP_MAX_INPUTS_V1 }) ));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
     let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
         unreachable!()
     };
     statement.output_set_root.layers = 0;
-    assert!(matches!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::InvalidFcmpTreeRoot(
-            PrivacyFcmpTreeRootValidationErrorV1::InvalidLayerCount { layers: 0, .. }
-        ))
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( fcmp.validate(&limits), Err(PrivacyStatementValidationError::InvalidFcmpTreeRoot( PrivacyFcmpTreeRootValidationErrorV1::InvalidLayerCount { layers: 0, .. } )) ));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
     let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
         unreachable!()
     };
     statement.inputs[0].rerandomization_commitment = [0; 32];
-    assert_eq!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::InvalidFcmpInput {
-            index: 0,
-            source: PrivacyFcmpInputValidationErrorV1::ZeroComponent {
-                component: PrivacyFcmpInputComponentV1::RerandomizationCommitment,
-            },
-        })
-    );
+    privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::InvalidFcmpInput { index: 0, source: PrivacyFcmpInputValidationErrorV1::ZeroComponent { component: PrivacyFcmpInputComponentV1::RerandomizationCommitment, }, }));
 
     for duplicate_key_image in [true, false] {
         let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
@@ -1134,16 +683,10 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
         statement.inputs.push(fcmp_input(141));
         if duplicate_key_image {
             statement.inputs[1].key_image = statement.inputs[0].key_image;
-            assert_eq!(
-                fcmp.validate(&limits),
-                Err(PrivacyStatementValidationError::DuplicateFcmpKeyImage { index: 1 })
-            );
+            privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::DuplicateFcmpKeyImage { index: 1 }));
         } else {
             statement.inputs[1].pseudo_out = statement.inputs[0].pseudo_out;
-            assert_eq!(
-                fcmp.validate(&limits),
-                Err(PrivacyStatementValidationError::DuplicateFcmpPseudoOut { index: 1 })
-            );
+            privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::DuplicateFcmpPseudoOut { index: 1 }));
         }
     }
 
@@ -1152,15 +695,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
         unreachable!()
     };
     statement.outputs[0].amount_commitment = [0; 32];
-    assert_eq!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::InvalidFcmpOutput {
-            index: 0,
-            source: PrivacyFcmpOutputTupleValidationErrorV1::ZeroComponent {
-                component: PrivacyFcmpOutputComponentV1::AmountCommitment,
-            },
-        })
-    );
+    privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::InvalidFcmpOutput { index: 0, source: PrivacyFcmpOutputTupleValidationErrorV1::ZeroComponent { component: PrivacyFcmpOutputComponentV1::AmountCommitment, }, }));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
     let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
@@ -1170,52 +705,35 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     statement
         .encrypted_outputs
         .push(statement.encrypted_outputs[0].clone());
-    assert_eq!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::DuplicateFcmpOutputId { index: 1 })
-    );
+    privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::DuplicateFcmpOutputId { index: 1 }));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
     let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
         unreachable!()
     };
     statement.encrypted_outputs[0].output_id = fcmp_output(222).output_id();
-    assert_eq!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::FcmpEncryptedOutputIdMismatch { index: 0 })
-    );
+    privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::FcmpEncryptedOutputIdMismatch { index: 0 }));
 
     let mut fcmp = statement_for(PrivacyProtocolIdV1::MoneroFcmpPlusPlusV1);
     let PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) = &mut fcmp else {
         unreachable!()
     };
     statement.encrypted_outputs.clear();
-    assert_eq!(
-        fcmp.validate(&limits),
-        Err(PrivacyStatementValidationError::MissingEncryptedOutput)
-    );
+    privacy_adversarial_exact_check!(eq => fcmp.validate(&limits), Err(PrivacyStatementValidationError::MissingEncryptedOutput));
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
     let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
         unreachable!()
     };
     statement.action_digest = PrivacyActionDigestV1::new([0; 32]);
-    assert_eq!(
-        ivm.validate(&limits),
-        Err(PrivacyStatementValidationError::ZeroTypedField {
-            field: PrivacyTypedFieldV1::ActionDigest,
-        })
-    );
+    privacy_adversarial_exact_check!(eq => ivm.validate(&limits), Err(PrivacyStatementValidationError::ZeroTypedField { field: PrivacyTypedFieldV1::ActionDigest, }));
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
     let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
         unreachable!()
     };
     statement.action_digest.0[0] ^= 1;
-    assert_eq!(
-        ivm.validate(&limits),
-        Err(PrivacyStatementValidationError::ActionDigestMismatch)
-    );
+    privacy_adversarial_exact_check!(eq => ivm.validate(&limits), Err(PrivacyStatementValidationError::ActionDigestMismatch));
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
     let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
@@ -1225,14 +743,7 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     statement.action_digest = statement
         .computed_action_digest()
         .expect("recompute mismatched-epoch action digest");
-    assert_eq!(
-        ivm.validate(&limits),
-        Err(PrivacyStatementValidationError::EpochBindingMismatch {
-            field: PrivacyEpochFieldV1::Execution,
-            root_epoch: 15,
-            bound_epoch: 16,
-        })
-    );
+    privacy_adversarial_exact_check!(eq => ivm.validate(&limits), Err(PrivacyStatementValidationError::EpochBindingMismatch { field: PrivacyEpochFieldV1::Execution, root_epoch: 15, bound_epoch: 16, }));
 
     let mut ivm = statement_for(PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1);
     let PrivacyStatementV1::IrohaIvmPrivateNoteStarkV1(statement) = &mut ivm else {
@@ -1242,50 +753,28 @@ fn assert_other_private_transfer_shape_boundaries(limits: &PrivacyConsensusLimit
     statement.action_digest = statement
         .computed_action_digest()
         .expect("recompute oversized-input action digest");
-    assert!(matches!(
-        ivm.validate(limits),
-        Err(PrivacyStatementValidationError::TooManyNullifiers {
-            count: 3,
-            max: IVM_PRIVATE_NOTE_MAX_INPUTS_V1
-        })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( ivm.validate(limits), Err(PrivacyStatementValidationError::TooManyNullifiers { count: 3, max: IVM_PRIVATE_NOTE_MAX_INPUTS_V1 }) ));
 
     let mut pq = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
     let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut pq else {
         unreachable!()
     };
     statement.output_commitments = vec![commitment(130), commitment(131), commitment(132)];
-    assert!(matches!(
-        pq.validate(limits),
-        Err(PrivacyStatementValidationError::TooManyCommitments {
-            count: 3,
-            max: PQ_MASP_MAX_OUTPUTS_V1
-        })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( pq.validate(limits), Err(PrivacyStatementValidationError::TooManyCommitments { count: 3, max: PQ_MASP_MAX_OUTPUTS_V1 }) ));
 
     let mut pq = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
     let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut pq else {
         unreachable!()
     };
     statement.authorization_epoch += 1;
-    assert_eq!(
-        pq.validate(&limits),
-        Err(PrivacyStatementValidationError::EpochBindingMismatch {
-            field: PrivacyEpochFieldV1::Authorization,
-            root_epoch: 17,
-            bound_epoch: 18,
-        })
-    );
+    privacy_adversarial_exact_check!(eq => pq.validate(&limits), Err(PrivacyStatementValidationError::EpochBindingMismatch { field: PrivacyEpochFieldV1::Authorization, root_epoch: 17, bound_epoch: 18, }));
 
     let mut malformed = statement_for(PrivacyProtocolIdV1::PqMaspStarkV0);
     let PrivacyStatementV1::PqMaspStarkV0(statement) = &mut malformed else {
         unreachable!()
     };
     statement.encrypted_outputs[0].recipient = PrivacyRecipientIdV1::new([0; 32]);
-    assert!(matches!(
-        malformed.validate(limits),
-        Err(PrivacyStatementValidationError::ZeroEncryptedOutputRecipient { index: 0 })
-    ));
+    privacy_adversarial_exact_check!(bool => matches!( malformed.validate(limits), Err(PrivacyStatementValidationError::ZeroEncryptedOutputRecipient { index: 0 }) ));
 }
 
 #[test]
@@ -1306,14 +795,8 @@ fn private_ivm_encrypted_output_codec_is_exact_and_fail_closed() {
         unreachable!()
     };
     let ciphertext = statement.encrypted_outputs[0].ciphertext.clone();
-    assert_eq!(
-        ciphertext.len(),
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-    );
-    assert_eq!(
-        ciphertext.get(..4),
-        Some(PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_MAGIC_V1.as_slice())
-    );
+    privacy_adversarial_exact_check!(eq => ciphertext.len(), PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1);
+    privacy_adversarial_exact_check!(eq => ciphertext.get(..4), Some(PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_MAGIC_V1.as_slice()));
 
     let mut malformed = Vec::new();
     let mut truncated = ciphertext.clone();
@@ -1341,12 +824,7 @@ fn private_ivm_encrypted_output_codec_is_exact_and_fail_closed() {
         statement.action_digest = statement
             .computed_action_digest()
             .expect("recompute malformed-codec action digest");
-        assert_eq!(
-            ivm.validate(&PrivacyConsensusLimitsV1::taira_default()),
-            Err(
-                PrivacyStatementValidationError::InvalidIvmPrivateEncryptedOutputCodec { index: 0 }
-            )
-        );
+        privacy_adversarial_exact_check!(eq => ivm.validate(&PrivacyConsensusLimitsV1::taira_default()), Err( PrivacyStatementValidationError::InvalidIvmPrivateEncryptedOutputCodec { index: 0 } ));
     }
 }
 
@@ -1396,10 +874,7 @@ fn lifecycle_edges_preserve_history_and_retirement_is_terminal() {
             state_since_height: 4,
         }),
     ] {
-        assert_eq!(
-            proposed.validate_transition_to(&mismatched_active),
-            Err(PrivacyLifecycleTransitionError::InvalidTransition)
-        );
+        privacy_adversarial_exact_check!(eq => proposed.validate_transition_to(&mismatched_active), Err(PrivacyLifecycleTransitionError::InvalidTransition));
     }
     active
         .validate_transition_to(&suspended)
@@ -1439,19 +914,8 @@ fn activation_effective_height_uses_active_lifecycle_payload() {
         state_since_height: 5,
     });
 
-    assert_eq!(
-        envelope.validate_against_activation(&activation, &limits, 4),
-        Err(
-            PrivacyProofEnvelopeValidationError::ActivationNotEffective {
-                current_height: 4,
-                effective_height: 5,
-            }
-        )
-    );
-    assert_eq!(
-        envelope.validate_against_activation(&activation, &limits, 5),
-        Ok(())
-    );
+    privacy_adversarial_exact_check!(eq => envelope.validate_against_activation(&activation, &limits, 4), Err( PrivacyProofEnvelopeValidationError::ActivationNotEffective { current_height: 4, effective_height: 5, } ));
+    privacy_adversarial_exact_check!(eq => envelope.validate_against_activation(&activation, &limits, 5), Ok(()));
 }
 
 #[test]
@@ -1506,34 +970,22 @@ fn envelopes_fail_closed_on_every_binding_and_resource_mutation() {
     let mut governed = activation(&base);
     base.validate_against_activation(&governed, &limits, 2)
         .expect("active matching activation");
-    assert!(
-        base.validate_against_activation(&governed, &limits, 1)
-            .is_err()
-    );
+    privacy_adversarial_exact_check!(bool => base.validate_against_activation(&governed, &limits, 1) .is_err());
     governed.parameter_digest = PrivacyParameterDigestV1::new(raw(222));
-    assert!(
-        base.validate_against_activation(&governed, &limits, 2)
-            .is_err()
-    );
+    privacy_adversarial_exact_check!(bool => base.validate_against_activation(&governed, &limits, 2) .is_err());
     governed = activation(&base);
     governed.lifecycle = PrivacyProtocolLifecycleV1::Suspended(PrivacySuspendedLifecycleV1 {
         proposed_at_height: 1,
         activated_at_height: 2,
         state_since_height: 3,
     });
-    assert!(
-        base.validate_against_activation(&governed, &limits, 3)
-            .is_err()
-    );
+    privacy_adversarial_exact_check!(bool => base.validate_against_activation(&governed, &limits, 3) .is_err());
     governed = activation(&base);
     governed.protocol_limits =
         PrivacyProtocolActivationLimitsV1::VeRangeTransparentRangeV1(VeRangeActivationLimitsV1 {
             max_aggregation_count: 1,
         });
-    assert!(
-        base.validate_against_activation(&governed, &limits, 2)
-            .is_err()
-    );
+    privacy_adversarial_exact_check!(bool => base.validate_against_activation(&governed, &limits, 2) .is_err());
 
     let framed = norito::to_bytes(&base).expect("frame envelope");
     let mut truncated = framed.clone();

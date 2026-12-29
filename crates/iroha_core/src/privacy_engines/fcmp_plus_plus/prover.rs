@@ -5,12 +5,10 @@
 //! construction, both arithmetic-circuit proofs, SAL, root-blind proof, and
 //! IFC1 framing are all produced here; callers cannot inject opaque
 //! precomputed circuit witnesses.
-
 use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, edwards::EdwardsPoint, scalar::Scalar};
 use p256::elliptic_curve::subtle::{Choice, ConstantTimeEq as _};
 use rand_core_06::{CryptoRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
-
 use super::{
     FCMP_LAYER_ONE_LEN_V1, FCMP_LAYER_TWO_LEN_V1, FCMP_MAX_TREE_LAYERS_V1,
     FCMP_PROOF_WIRE_HEADER_BYTES_V1, FcmpNativeErrorV1, FcmpOutputCommitmentOpeningV1,
@@ -40,10 +38,8 @@ use super::{
     sal::{generator_t, generator_u, generator_v, prove_fcmp_sal_with_checked_rng_v1},
     wire::{FCMP_PROOF_WIRE_MAGIC_V1, fcmp_plus_plus_wire_size_v1, ipa_rows},
 };
-
 const MAX_PROVER_SCALAR_ATTEMPTS_V1: usize = 128;
 const MAX_MEMBERSHIP_PROVER_RESTARTS_V1: usize = 128;
-
 fn zeroizing_digest_buffer(
     exact_capacity: usize,
 ) -> Result<Zeroizing<Vec<[u8; 32]>>, FcmpNativeErrorV1> {
@@ -56,7 +52,6 @@ fn zeroizing_digest_buffer(
     }
     Ok(Zeroizing::new(values))
 }
-
 fn ct_slice_contains_by<T, U>(
     values: &[T],
     target: &U,
@@ -68,7 +63,6 @@ fn ct_slice_contains_by<T, U>(
     }
     found
 }
-
 fn ct_has_duplicate_by<T>(values: &[T], mut equal: impl FnMut(&T, &T) -> Choice) -> Choice {
     let mut duplicate = Choice::from(0);
     for (index, left) in values.iter().enumerate() {
@@ -78,7 +72,6 @@ fn ct_has_duplicate_by<T>(values: &[T], mut equal: impl FnMut(&T, &T) -> Choice)
     }
     duplicate
 }
-
 /// Compare every element when the public slice lengths agree.
 fn ct_equal_slices_by<T>(
     left: &[T],
@@ -94,7 +87,6 @@ fn ct_equal_slices_by<T>(
     }
     all_equal
 }
-
 fn ct_all_match_by<T, U>(
     values: &[T],
     expected: &U,
@@ -106,7 +98,6 @@ fn ct_all_match_by<T, U>(
     }
     all_match
 }
-
 /// Require an already allocated slot before a private value is constructed.
 ///
 /// Calling this immediately before sampling/preparing and pushing a secret
@@ -122,7 +113,6 @@ fn require_preallocated_push(
     }
     Ok(())
 }
-
 /// Compare every fixed-size digest pair without early exit.
 ///
 /// The slice length is public transaction shape. Digest contents can identify
@@ -133,13 +123,11 @@ fn ct_has_duplicate_digests(values: &[[u8; 32]]) -> bool {
         left.as_slice().ct_eq(right.as_slice())
     }))
 }
-
 fn ct_digest_slice_contains(values: &[[u8; 32]], target: &[u8; 32]) -> bool {
     bool::from(ct_slice_contains_by(values, target, |value, target| {
         value.as_slice().ct_eq(target.as_slice())
     }))
 }
-
 // `hash_{selene,helios}` and `decode(..., false)` both guarantee nonidentity,
 // so the identity arm inside point encoding has a fixed outcome here. The
 // encoded-byte comparison itself examines all 32 bytes.
@@ -148,32 +136,27 @@ fn ct_selene_point_eq(left: &SelenePoint, right: &SelenePoint) -> bool {
     let right = Zeroizing::new(right.encode());
     bool::from(left.as_slice().ct_eq(right.as_slice()))
 }
-
 fn ct_helios_point_eq(left: &HeliosPoint, right: &HeliosPoint) -> bool {
     let left = Zeroizing::new(left.encode());
     let right = Zeroizing::new(right.encode());
     bool::from(left.as_slice().ct_eq(right.as_slice()))
 }
-
 fn ct_field25519_slice_contains(values: &[Field25519], target: Field25519) -> bool {
     bool::from(ct_slice_contains_by(values, &target, |value, target| {
         (*value - *target).ct_is_zero()
     }))
 }
-
 fn ct_helioselene_slice_contains(values: &[HelioseleneField], target: HelioseleneField) -> bool {
     bool::from(ct_slice_contains_by(values, &target, |value, target| {
         (*value - *target).ct_is_zero()
     }))
 }
-
 enum AdditionalBranch {
     /// A branch of Selene x-coordinates which hashes to Helios.
     ToHelios(Vec<HelioseleneField>),
     /// A branch of Helios x-coordinates which hashes to Selene.
     ToSelene(Vec<Field25519>),
 }
-
 impl Zeroize for AdditionalBranch {
     fn zeroize(&mut self) {
         match self {
@@ -182,13 +165,11 @@ impl Zeroize for AdditionalBranch {
         }
     }
 }
-
 impl Drop for AdditionalBranch {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn duplicate_zeroizing_slice<T>(values: &[T]) -> Zeroizing<Vec<T>>
 where
@@ -198,7 +179,6 @@ where
     duplicate.extend_from_slice(values);
     duplicate
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn duplicate_zeroizing_nested_slices<T>(values: &[Vec<T>]) -> Zeroizing<Vec<Vec<T>>>
 where
@@ -211,7 +191,6 @@ where
     }
     duplicate
 }
-
 #[cfg(test)]
 impl AdditionalBranch {
     fn duplicate_for_test(&self) -> Self {
@@ -227,7 +206,6 @@ impl AdditionalBranch {
         }
     }
 }
-
 /// Caller-selected rerandomization witness for one authoritative FCMP++
 /// public input.
 ///
@@ -240,7 +218,6 @@ pub struct FcmpInputRerandomizationV1 {
     rerandomization_blind: Scalar,
     commitment: Scalar,
 }
-
 impl FcmpInputRerandomizationV1 {
     /// Decode four canonical non-zero Ed25519 scalars.
     pub fn new(
@@ -266,7 +243,6 @@ impl FcmpInputRerandomizationV1 {
             commitment: decode(&commitment)?,
         })
     }
-
     #[cfg(test)]
     fn duplicate_for_test(&self) -> Self {
         let output = Zeroizing::new(self.output);
@@ -281,7 +257,6 @@ impl FcmpInputRerandomizationV1 {
         }
     }
 }
-
 impl Zeroize for FcmpInputRerandomizationV1 {
     fn zeroize(&mut self) {
         self.output.zeroize();
@@ -290,13 +265,11 @@ impl Zeroize for FcmpInputRerandomizationV1 {
         self.commitment.zeroize();
     }
 }
-
 impl Drop for FcmpInputRerandomizationV1 {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 impl core::fmt::Debug for FcmpInputRerandomizationV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -304,7 +277,6 @@ impl core::fmt::Debug for FcmpInputRerandomizationV1 {
             .finish_non_exhaustive()
     }
 }
-
 /// Secret input and complete tree path for the native FCMP++ prover.
 ///
 /// `additional_branches[0]` is the second-layer Helios branch (up to 18
@@ -320,7 +292,6 @@ pub struct FcmpProverInputV1 {
     leaves: Vec<FcmpOutputTupleV1>,
     additional_branches: Vec<AdditionalBranch>,
 }
-
 impl Zeroize for FcmpProverInputV1 {
     fn zeroize(&mut self) {
         self.output.zeroize();
@@ -331,13 +302,11 @@ impl Zeroize for FcmpProverInputV1 {
         self.additional_branches.zeroize();
     }
 }
-
 impl Drop for FcmpProverInputV1 {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 impl core::fmt::Debug for FcmpProverInputV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -347,7 +316,6 @@ impl core::fmt::Debug for FcmpProverInputV1 {
             .finish_non_exhaustive()
     }
 }
-
 impl FcmpProverInputV1 {
     /// Validate one output opening, caller-selected pseudo-out commitment
     /// rerandomization, and alternating tree path.
@@ -434,7 +402,6 @@ impl FcmpProverInputV1 {
             additional_branches: decoded,
         })
     }
-
     #[cfg(test)]
     fn duplicate_for_test(&self) -> Self {
         let output = Zeroizing::new(self.output);
@@ -456,13 +423,11 @@ impl FcmpProverInputV1 {
             additional_branches: core::mem::take(&mut *additional_branches),
         }
     }
-
     /// Number of layers represented by this path.
     pub fn layers(&self) -> Result<u8, FcmpNativeErrorV1> {
         u8::try_from(self.additional_branches.len() + 1)
             .map_err(|_| FcmpNativeErrorV1::ArithmeticInvariant)
     }
-
     /// Derive the complete authoritative O~/I~/R/C~/L public relation before
     /// hashing the typed transaction statement.
     pub fn public_input(&self) -> Result<FcmpProofInputPublicV1, FcmpNativeErrorV1> {
@@ -489,7 +454,6 @@ impl FcmpProverInputV1 {
             key_image.compress().to_bytes(),
         )
     }
-
     /// Borrow the complete canonical origin set used by a non-shipping release
     /// fixture.
     ///
@@ -502,31 +466,26 @@ impl FcmpProverInputV1 {
         &self.leaves
     }
 }
-
 /// Complete result of native FCMP++ proving.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FcmpProvedBundleV1 {
     proof_wire: Vec<u8>,
     public_inputs: Vec<FcmpProofInputPublicV1>,
 }
-
 impl FcmpProvedBundleV1 {
     /// Canonical IFC1 proof bytes.
     pub fn proof_wire(&self) -> &[u8] {
         &self.proof_wire
     }
-
     /// Authoritative public input relations generated with the proof.
     pub fn public_inputs(&self) -> &[FcmpProofInputPublicV1] {
         &self.public_inputs
     }
-
     /// Consume the bundle.
     pub fn into_parts(self) -> (Vec<u8>, Vec<FcmpProofInputPublicV1>) {
         (self.proof_wire, self.public_inputs)
     }
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fcmp_fixture_spendable_output_from_scalars_v1(
     spend_x: Scalar,
@@ -547,7 +506,6 @@ fn fcmp_fixture_spendable_output_from_scalars_v1(
     )?;
     Ok((output, spend_x.to_bytes(), output_y.to_bytes()))
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fcmp_fixture_spendable_output_v1(
     spend_x: u64,
@@ -564,7 +522,6 @@ fn fcmp_fixture_spendable_output_v1(
         Scalar::from(commitment_mask),
     )
 }
-
 #[cfg(test)]
 pub(crate) fn fcmp_test_spendable_output_v1(
     spend_x: u64,
@@ -576,7 +533,6 @@ pub(crate) fn fcmp_test_spendable_output_v1(
     fcmp_fixture_spendable_output_v1(spend_x, output_y, linking, amount, commitment_mask)
         .expect("non-zero test scalars construct canonical FCMP++ points")
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fcmp_fixture_output_opening_v1(
     output_key: u64,
@@ -598,7 +554,6 @@ fn fcmp_fixture_output_opening_v1(
     )?;
     FcmpOutputCommitmentOpeningV1::new(output, amount, mask.to_bytes())
 }
-
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn fcmp_fixture_rerandomization_v1(
     output: u64,
@@ -613,7 +568,6 @@ fn fcmp_fixture_rerandomization_v1(
         Scalar::from(commitment).to_bytes(),
     )
 }
-
 /// Build the canonical deterministic FCMP++ release fixture.
 ///
 /// The maximum fixture binds two inputs, four strictly-positive outputs, and
@@ -647,13 +601,11 @@ pub(crate) fn fcmp_release_fixture_v1(
         )?;
         return Ok((vec![input], vec![new_output], root));
     }
-
     let (output_1, spend_x_1, output_y_1) =
         fcmp_fixture_spendable_output_v1(401, 409, 431, INPUT_AMOUNT, 149)?;
     let (output_2, spend_x_2, output_y_2) =
         fcmp_fixture_spendable_output_v1(419, 421, 433, INPUT_AMOUNT, 157)?;
     let mut leaves = Zeroizing::new(vec![output_1, output_2]);
-
     let mut leaf_coordinates = Vec::with_capacity(6 * leaves.len());
     for leaf in leaves.iter() {
         let (output_key, linking_tag_generator, amount_commitment) = leaf.components();
@@ -689,7 +641,6 @@ pub(crate) fn fcmp_release_fixture_v1(
             .ok_or(FcmpNativeErrorV1::ArithmeticInvariant)?
             .encode(),
     )?;
-
     let mut first_leaves = duplicate_zeroizing_slice(&leaves);
     let mut first_branches = duplicate_zeroizing_nested_slices(&branches);
     let first_input = FcmpProverInputV1::new(
@@ -709,7 +660,6 @@ pub(crate) fn fcmp_release_fixture_v1(
         core::mem::take(&mut *branches),
     )?;
     let inputs = vec![first_input, second_input];
-
     // Input masks plus their pseudo-out rerandomizations total 636. These
     // four masks preserve the aggregate while positive amounts total 10.
     let outputs = vec![
@@ -720,7 +670,6 @@ pub(crate) fn fcmp_release_fixture_v1(
     ];
     Ok((inputs, outputs, root))
 }
-
 /// Build a maximum-shape fixture whose first canonical branch does not resolve
 /// to the supplied authoritative root.
 ///
@@ -767,12 +716,10 @@ pub(crate) fn fcmp_release_invalid_path_fixture_v1() -> Result<
     }
     Ok((inputs, outputs, root))
 }
-
 enum RootValues {
     C1(Vec<Field25519>),
     C2(Vec<HelioseleneField>),
 }
-
 fn root_values_ct_eq(left: &RootValues, right: &RootValues) -> Choice {
     // Variant and length are fixed by the public layer count. Only coordinate
     // contents are private, and equal-shape roots always scan every one.
@@ -786,13 +733,11 @@ fn root_values_ct_eq(left: &RootValues, right: &RootValues) -> Choice {
         _ => Choice::from(0),
     }
 }
-
 fn all_paths_share_root(paths: &[PathValues], shared_root: &RootValues) -> bool {
     bool::from(ct_all_match_by(paths, shared_root, |path, shared_root| {
         root_values_ct_eq(&path.root, shared_root)
     }))
 }
-
 impl Zeroize for RootValues {
     fn zeroize(&mut self) {
         match self {
@@ -801,19 +746,16 @@ impl Zeroize for RootValues {
         }
     }
 }
-
 impl Drop for RootValues {
     fn drop(&mut self) {
         self.zeroize();
     }
 }
-
 struct PathValues {
     c1_non_root: Vec<Vec<Field25519>>,
     c2_non_root: Vec<Vec<HelioseleneField>>,
     root: RootValues,
 }
-
 impl Drop for PathValues {
     fn drop(&mut self) {
         self.c1_non_root.zeroize();
@@ -821,13 +763,11 @@ impl Drop for PathValues {
         self.root.zeroize();
     }
 }
-
 #[derive(Clone)]
 struct TranscriptedPath {
     c1_non_root: Vec<Vec<Variable>>,
     c2_non_root: Vec<Vec<Variable>>,
 }
-
 fn parse_path(
     input: &FcmpProverInputV1,
     root: FcmpTreeRootV1,
@@ -849,7 +789,6 @@ fn parse_path(
     let private_branch_capacity = input.additional_branches.len().saturating_add(1);
     let mut c1_non_root = Zeroizing::new(Vec::with_capacity(private_branch_capacity));
     let mut c2_non_root = Zeroizing::new(Vec::with_capacity(private_branch_capacity));
-
     if input.additional_branches.is_empty() {
         let expected = SelenePoint::decode(root.point(), false)?;
         let matches_expected = Option::as_ref(&current_c1)
@@ -864,7 +803,6 @@ fn parse_path(
         });
     }
     c1_non_root.push(core::mem::take(&mut *leaves));
-
     let last = input.additional_branches.len() - 1;
     let mut root_values = None;
     for (index, branch) in input.additional_branches.iter().enumerate() {
@@ -913,7 +851,6 @@ fn parse_path(
             }
         }
     }
-
     let matches_root = match root.curve() {
         FcmpTreeCurveV1::Selene => {
             let expected = SelenePoint::decode(root.point(), false)?;
@@ -935,7 +872,6 @@ fn parse_path(
         root: root_values.ok_or(FcmpNativeErrorV1::ArithmeticInvariant)?,
     })
 }
-
 fn random_proof_scalar<F: ProofScalar>(
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<F, FcmpNativeErrorV1> {
@@ -948,13 +884,11 @@ fn random_proof_scalar<F: ProofScalar>(
     }
     Err(FcmpNativeErrorV1::ProverRandomnessExhausted)
 }
-
 struct PreparedEdBlind {
     decomposition: Vec<u64>,
     divisor: NormalizedDivisor<Field25519>,
     coordinates: (Field25519, Field25519),
 }
-
 impl Drop for PreparedEdBlind {
     fn drop(&mut self) {
         self.decomposition.zeroize();
@@ -962,7 +896,6 @@ impl Drop for PreparedEdBlind {
         self.coordinates.1.zeroize();
     }
 }
-
 fn prepare_ed_blind(
     generator: EdwardsPoint,
     scalar: Scalar,
@@ -978,14 +911,12 @@ fn prepare_ed_blind(
         coordinates,
     })
 }
-
 struct PreparedSeleneBlind {
     scalar: Field25519,
     decomposition: Vec<u64>,
     divisor: NormalizedDivisor<HelioseleneField>,
     point: SelenePoint,
 }
-
 impl Drop for PreparedSeleneBlind {
     fn drop(&mut self) {
         self.scalar.zeroize();
@@ -993,7 +924,6 @@ impl Drop for PreparedSeleneBlind {
         self.point.zeroize();
     }
 }
-
 fn prepare_selene_blind(scalar: Field25519) -> Result<PreparedSeleneBlind, FcmpNativeErrorV1> {
     let decomposition = scalar_decomposition(scalar, CYCLE_DLOG_PARAMETERS.scalar_bits)?;
     let generator = selene_bp_generators().h;
@@ -1007,14 +937,12 @@ fn prepare_selene_blind(scalar: Field25519) -> Result<PreparedSeleneBlind, FcmpN
         point,
     })
 }
-
 struct PreparedHeliosBlind {
     scalar: HelioseleneField,
     decomposition: Vec<u64>,
     divisor: NormalizedDivisor<Field25519>,
     point: HeliosPoint,
 }
-
 impl Drop for PreparedHeliosBlind {
     fn drop(&mut self) {
         self.scalar.zeroize();
@@ -1022,7 +950,6 @@ impl Drop for PreparedHeliosBlind {
         self.point.zeroize();
     }
 }
-
 fn prepare_helios_blind(
     scalar: HelioseleneField,
 ) -> Result<PreparedHeliosBlind, FcmpNativeErrorV1> {
@@ -1038,20 +965,17 @@ fn prepare_helios_blind(
         point,
     })
 }
-
 fn commitment_index(variable: Variable) -> Result<usize, FcmpNativeErrorV1> {
     match variable {
         Variable::CG { commitment, .. } => Ok(commitment),
         _ => Err(FcmpNativeErrorV1::ArithmeticInvariant),
     }
 }
-
 struct PreparedInput {
     public: FcmpProofInputPublicV1,
     sal: super::FcmpSalProofV1,
     transcripted: TranscriptedInput,
 }
-
 fn prove_fcmp_plus_plus_once_v1(
     rng: &mut (impl RngCore + CryptoRng),
     context_hash: [u8; 32],
@@ -1110,7 +1034,6 @@ fn prove_fcmp_plus_plus_once_v1(
     if !all_paths_share_root(&paths, shared_root) {
         return Err(FcmpNativeErrorV1::RootMismatch);
     }
-
     let (c1_rows, c2_rows) = ipa_rows(inputs.len(), layers)?;
     let c1_generators = <SeleneSuite as ProofSuite>::generators().reduce(c1_rows)?;
     let c2_generators = <HeliosSuite as ProofSuite>::generators().reduce(c2_rows)?;
@@ -1134,7 +1057,6 @@ fn prove_fcmp_plus_plus_once_v1(
     let mut c2_branch_masks = Zeroizing::new(Vec::with_capacity(c2_rows));
     let mut selene_blinds = Vec::with_capacity(c1_non_root_count);
     let mut helios_blinds = Vec::with_capacity(c2_non_root_count);
-
     for path in &paths {
         let mut c1_non_root = Vec::with_capacity(path.c1_non_root.len());
         for branch in &path.c1_non_root {
@@ -1178,7 +1100,6 @@ fn prove_fcmp_plus_plus_once_v1(
             .first()
             .ok_or(FcmpNativeErrorV1::ArithmeticInvariant)?,
     )?;
-
     let mut prepared_inputs = Vec::with_capacity(inputs.len());
     let mut generated_pseudo_outs = zeroizing_digest_buffer(inputs.len())?;
     for input in inputs {
@@ -1189,7 +1110,6 @@ fn prove_fcmp_plus_plus_once_v1(
         let r_i = input.rerandomization.linking;
         let r_r_i = input.rerandomization.rerandomization_blind;
         let r_c = input.rerandomization.commitment;
-
         let output_blind = prepare_ed_blind(generator_t(), -r_o)?;
         let input_blind_u = prepare_ed_blind(generator_u(), -r_i)?;
         let input_blind_v = prepare_ed_blind(generator_v(), -r_i)?;
@@ -1204,7 +1124,6 @@ fn prove_fcmp_plus_plus_once_v1(
             Zeroizing::new([input_blind_v.coordinates.0, input_blind_v.coordinates.1]);
         let commitment_padding =
             Zeroizing::new([commitment_coordinates.0, commitment_coordinates.1]);
-
         let (output_blind_claim, output_variables) = c1_tape.append_claimed_point(
             ED25519_DLOG_PARAMETERS,
             &output_blind.decomposition,
@@ -1275,7 +1194,6 @@ fn prove_fcmp_plus_plus_once_v1(
     if ct_has_duplicate_digests(&generated_pseudo_outs) {
         return Err(FcmpNativeErrorV1::DuplicatePseudoOut);
     }
-
     // The first proof field opens Helios branch blinds; the second opens
     // Selene branch blinds.
     let mut c1_blind_claims = Vec::with_capacity(helios_blinds.len());
@@ -1318,7 +1236,6 @@ fn prove_fcmp_plus_plus_once_v1(
                 .0,
         );
     }
-
     if c1_tape.commitment_count() > c1_rows || c2_tape.commitment_count() > c2_rows {
         return Err(FcmpNativeErrorV1::ArithmeticInvariant);
     }
@@ -1344,7 +1261,6 @@ fn prove_fcmp_plus_plus_once_v1(
         c1_tape.commitments_and_openings::<SeleneSuite>(c1_generators, c1_masks.as_slice())?;
     let (c2_commitments, c2_openings) =
         c2_tape.commitments_and_openings::<HeliosSuite>(c2_generators, c2_masks.as_slice())?;
-
     let (root_blind_commitment, root_nonce_c1, root_nonce_c2) = match root.curve() {
         FcmpTreeCurveV1::Selene => {
             let nonce = random_proof_scalar::<Field25519>(rng)?;
@@ -1380,7 +1296,6 @@ fn prove_fcmp_plus_plus_once_v1(
         return Err(FcmpNativeErrorV1::DuplicateKeyImage);
     }
     super::verify_fcmp_commitment_balance_v1(&public_inputs, &new_outputs)?;
-
     let context = membership_context(root, &public_inputs, root_blind_commitment)?;
     let mut transcript = ProverTranscript::new(context);
     transcript.write_commitments::<SeleneSuite>(c1_commitments.clone(), Vec::new());
@@ -1399,7 +1314,6 @@ fn prove_fcmp_plus_plus_once_v1(
             .encode()
         }
     };
-
     let mut c1_circuit = Circuit::<SeleneSuite>::prove(c1_openings, c1_rows)?;
     let mut c2_circuit = Circuit::<HeliosSuite>::prove(c2_openings, c2_rows)?;
     let mut c1_dlog_challenge = None;
@@ -1441,7 +1355,6 @@ fn prove_fcmp_plus_plus_once_v1(
     if c1_commitment_openings.next().is_some() || c2_commitment_openings.next().is_some() {
         return Err(FcmpNativeErrorV1::ArithmeticInvariant);
     }
-
     let expected_c1_muls = inputs
         .len()
         .checked_mul(
@@ -1482,7 +1395,6 @@ fn prove_fcmp_plus_plus_once_v1(
     )?;
     let circuit_proof = transcript.complete();
     let range_proof = prove_fcmp_range_with_checked_rng_v1(rng, context_hash, new_output_openings)?;
-
     let expected_wire_len =
         fcmp_plus_plus_wire_size_v1(inputs.len(), root.layers(), new_outputs.len())?;
     let mut proof_wire = Vec::with_capacity(expected_wire_len);
@@ -1516,7 +1428,6 @@ fn prove_fcmp_plus_plus_once_v1(
         public_inputs,
     })
 }
-
 fn retry_membership_prover<T>(
     mut prove_once: impl FnMut() -> Result<T, FcmpNativeErrorV1>,
 ) -> Result<T, FcmpNativeErrorV1> {
@@ -1537,12 +1448,10 @@ fn retry_membership_prover<T>(
     }
     Err(FcmpNativeErrorV1::MembershipProverRestartExhausted)
 }
-
 struct FcmpProverPreflightV1 {
     new_outputs: Vec<FcmpOutputTupleV1>,
     public_inputs: Vec<FcmpProofInputPublicV1>,
 }
-
 fn preflight_fcmp_plus_plus_v1(
     inputs: &[FcmpProverInputV1],
     new_output_openings: &[FcmpOutputCommitmentOpeningV1],
@@ -1562,7 +1471,6 @@ fn preflight_fcmp_plus_plus_v1(
             max: super::FCMP_MAX_OUTPUTS_NATIVE_V1,
         });
     }
-
     let mut spent_outputs = zeroizing_digest_buffer(inputs.len())?;
     let mut key_images = zeroizing_digest_buffer(inputs.len())?;
     let mut public_inputs = Vec::with_capacity(inputs.len());
@@ -1587,7 +1495,6 @@ fn preflight_fcmp_plus_plus_v1(
     if !all_paths_share_root(&paths, shared_root) {
         return Err(FcmpNativeErrorV1::RootMismatch);
     }
-
     let mut pseudo_outs = zeroizing_digest_buffer(public_inputs.len())?;
     for public in &public_inputs {
         pseudo_outs.push(public.pseudo_out);
@@ -1607,13 +1514,11 @@ fn preflight_fcmp_plus_plus_v1(
         return Err(FcmpNativeErrorV1::DuplicateOutput);
     }
     super::verify_fcmp_commitment_balance_v1(&public_inputs, &new_outputs)?;
-
     Ok(FcmpProverPreflightV1 {
         new_outputs,
         public_inputs,
     })
 }
-
 /// Prove a complete first-release FCMP++ statement in native Rust.
 ///
 /// Each input supplies its statement-visible rerandomization witness; all
@@ -1656,12 +1561,10 @@ pub fn prove_fcmp_plus_plus_v1(
     .map_err(|_| FcmpNativeErrorV1::ProverSelfCheckFailed)?;
     Ok(bundle)
 }
-
 #[cfg(test)]
 mod tests {
     use rand_08::{SeedableRng as _, rngs::StdRng};
     use sha2::{Digest as _, Sha256};
-
     use super::*;
     use crate::privacy_engines::fcmp_plus_plus::{
         FCMP_MAX_INPUTS_NATIVE_V1, FCMP_MAX_OUTPUTS_NATIVE_V1, FCMP_MAX_PROOF_WIRE_BYTES_V1,
@@ -1670,54 +1573,42 @@ mod tests {
         field::{encode_field25519_scalar, encode_helioselene_scalar, hash_helios, hash_selene},
         output_from_multiples, verify_fcmp_plus_plus_v1, verify_fcmp_transaction_v1,
     };
-
     const TEST_AMOUNT: u64 = 5;
-
     #[derive(Default)]
     struct ZeroRng {
         calls: usize,
     }
-
     impl RngCore for ZeroRng {
         fn next_u32(&mut self) -> u32 {
             0
         }
-
         fn next_u64(&mut self) -> u64 {
             0
         }
-
         fn fill_bytes(&mut self, destination: &mut [u8]) {
             destination.fill(0);
         }
-
         fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand_core_06::Error> {
             self.calls += 1;
             destination.fill(0);
             Ok(())
         }
     }
-
     impl CryptoRng for ZeroRng {}
-
     struct PeriodicRng {
         period: usize,
         cursor: usize,
     }
-
     impl RngCore for PeriodicRng {
         fn next_u32(&mut self) -> u32 {
             panic!("FCMP++ public prover must reject the periodic prefix")
         }
-
         fn next_u64(&mut self) -> u64 {
             panic!("FCMP++ public prover must reject the periodic prefix")
         }
-
         fn fill_bytes(&mut self, _destination: &mut [u8]) {
             panic!("FCMP++ public prover must use fallible entropy")
         }
-
         fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand_core_06::Error> {
             for byte in destination {
                 *byte = ((self.cursor % self.period) as u8)
@@ -1728,9 +1619,7 @@ mod tests {
             Ok(())
         }
     }
-
     impl CryptoRng for PeriodicRng {}
-
     fn spendable_output(
         x: Scalar,
         y: Scalar,
@@ -1741,7 +1630,6 @@ mod tests {
             .expect("valid output")
             .0
     }
-
     fn output_opening(
         output_key: u64,
         linking: u64,
@@ -1751,7 +1639,6 @@ mod tests {
         fcmp_fixture_output_opening_v1(output_key, linking, amount, mask)
             .expect("valid output opening")
     }
-
     fn rerandomization(
         output: u64,
         linking: u64,
@@ -1761,7 +1648,6 @@ mod tests {
         fcmp_fixture_rerandomization_v1(output, linking, blind, commitment)
             .expect("canonical test rerandomization")
     }
-
     fn one_layer_fixture() -> (
         FcmpProverInputV1,
         FcmpOutputCommitmentOpeningV1,
@@ -1773,7 +1659,6 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         (inputs.remove(0), outputs.remove(0), root)
     }
-
     fn maximum_bound_fixture() -> (
         Vec<FcmpProverInputV1>,
         Vec<FcmpOutputCommitmentOpeningV1>,
@@ -1781,7 +1666,6 @@ mod tests {
     ) {
         fcmp_release_fixture_v1(true).expect("maximum-bound release fixture")
     }
-
     #[test]
     fn prover_witness_debug_is_redacted_and_explicit_zeroize_covers_the_full_path() {
         let (mut input, _new_output, _root) = one_layer_fixture();
@@ -1800,7 +1684,6 @@ mod tests {
                 "witness debug exposed {secret_field}"
             );
         }
-
         input.additional_branches = vec![
             AdditionalBranch::ToHelios(vec![HelioseleneField::ONE]),
             AdditionalBranch::ToSelene(vec![Field25519::ONE]),
@@ -1816,7 +1699,6 @@ mod tests {
         assert!(input.leaves.is_empty());
         assert!(input.additional_branches.is_empty());
     }
-
     #[test]
     fn constant_work_scan_primitives_visit_every_element_and_pair() {
         let values = [11_u8, 22, 33, 44, 55];
@@ -1829,7 +1711,6 @@ mod tests {
             assert_eq!(bool::from(found), expected);
             assert_eq!(comparisons.get(), values.len());
         }
-
         let duplicate_cases = [
             ([7_u8, 7, 2, 3, 4], true),
             ([0_u8, 7, 7, 3, 4], true),
@@ -1846,7 +1727,6 @@ mod tests {
             assert_eq!(bool::from(duplicate), expected);
             assert_eq!(comparisons.get(), expected_pairs);
         }
-
         for mismatch in [Some(0_usize), Some(2), Some(4), None] {
             let mut candidates = [9_u8; 5];
             if let Some(index) = mismatch {
@@ -1860,7 +1740,6 @@ mod tests {
             assert_eq!(bool::from(all_match), mismatch.is_none());
             assert_eq!(comparisons.get(), candidates.len());
         }
-
         let left = [5_u8; 5];
         for mismatch in [Some(0_usize), Some(2), Some(4), None] {
             let mut right = left;
@@ -1876,7 +1755,6 @@ mod tests {
             assert_eq!(comparisons.get(), left.len());
         }
     }
-
     #[test]
     fn typed_membership_and_duplicate_scans_cover_every_position() {
         let digests = [[1_u8; 32], [2_u8; 32], [3_u8; 32], [4_u8; 32], [5_u8; 32]];
@@ -1888,7 +1766,6 @@ mod tests {
         ] {
             assert_eq!(ct_digest_slice_contains(&digests, &target), expected);
         }
-
         for (duplicate_pair, expected) in [
             (Some((0_usize, 1_usize)), true),
             (Some((1, 2)), true),
@@ -1901,7 +1778,6 @@ mod tests {
             }
             assert_eq!(ct_has_duplicate_digests(&candidates), expected);
         }
-
         let field_target = Field25519::ONE + Field25519::ONE;
         for target_index in [0, FCMP_LAYER_ONE_LEN_V1 / 2, FCMP_LAYER_ONE_LEN_V1 - 1] {
             let mut padded = vec![Field25519::ONE; FCMP_LAYER_ONE_LEN_V1];
@@ -1912,7 +1788,6 @@ mod tests {
             &vec![Field25519::ONE; FCMP_LAYER_ONE_LEN_V1],
             field_target,
         ));
-
         let helioselene_target = HelioseleneField::ONE + HelioseleneField::ONE;
         for target_index in [0, FCMP_LAYER_TWO_LEN_V1 / 2, FCMP_LAYER_TWO_LEN_V1 - 1] {
             let mut padded = vec![HelioseleneField::ONE; FCMP_LAYER_TWO_LEN_V1];
@@ -1924,7 +1799,6 @@ mod tests {
             helioselene_target,
         ));
     }
-
     #[test]
     fn hidden_leaf_membership_and_duplicates_cover_first_middle_last_and_absent() {
         let xs = [101_u64, 103, 107, 109, 113];
@@ -1937,7 +1811,6 @@ mod tests {
                 Scalar::from(163_u64 + u64::try_from(index).expect("index")),
             )
         });
-
         for target_index in [0_usize, 2, 4] {
             FcmpProverInputV1::new(
                 leaves[target_index],
@@ -1949,7 +1822,6 @@ mod tests {
             )
             .expect("hidden output at any position is accepted");
         }
-
         let absent_x = Scalar::from(193_u64);
         let absent_y = Scalar::from(197_u64);
         let absent = spendable_output(
@@ -1969,7 +1841,6 @@ mod tests {
             ),
             Err(FcmpNativeErrorV1::ArithmeticInvariant)
         ));
-
         for duplicate_pair in [(0_usize, 1_usize), (1, 2), (3, 4)] {
             let mut candidates = leaves;
             candidates[duplicate_pair.1] = candidates[duplicate_pair.0];
@@ -1986,7 +1857,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn shared_root_scan_covers_first_middle_last_and_absent_mismatches() {
         let root_coordinates = [Field25519::ONE; 5];
@@ -2009,7 +1879,6 @@ mod tests {
                 mismatch.is_none()
             );
         }
-
         for mismatch in [Some(0_usize), Some(2), Some(4), None] {
             let mut coordinates = root_coordinates;
             if let Some(index) = mismatch {
@@ -2021,7 +1890,6 @@ mod tests {
                 mismatch.is_none()
             );
         }
-
         let c2_coordinates = [HelioseleneField::ONE; 5];
         let c2_shared_root = RootValues::C2(c2_coordinates.to_vec());
         for mismatch in [Some(0_usize), Some(2), Some(4), None] {
@@ -2036,7 +1904,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn private_push_guard_forbids_vector_growth() {
         let mut values = Vec::with_capacity(3);
@@ -2051,7 +1918,6 @@ mod tests {
             Err(FcmpNativeErrorV1::ArithmeticInvariant)
         );
     }
-
     #[test]
     fn maximum_compiled_shape_has_canonical_paths_and_exact_resource_bound() {
         let (inputs, outputs, root) = maximum_bound_fixture();
@@ -2075,7 +1941,6 @@ mod tests {
             FCMP_MAX_PROOF_WIRE_BYTES_V1
         );
     }
-
     #[test]
     fn malicious_zero_rng_exhausts_a_fixed_bound_instead_of_hanging() {
         let mut rng = ZeroRng::default();
@@ -2086,7 +1951,6 @@ mod tests {
         assert_eq!(rng.calls, MAX_PROVER_SCALAR_ATTEMPTS_V1);
         assert_eq!(MAX_PROVER_SCALAR_ATTEMPTS_V1, 128);
     }
-
     #[test]
     fn membership_prover_retries_only_prover_honest_aborts_at_a_fixed_bound() {
         let mut attempts = 0;
@@ -2104,7 +1968,6 @@ mod tests {
         .expect("sixth attempt succeeds");
         assert_eq!(recovered, 17);
         assert_eq!(attempts, 6);
-
         for retryable in [
             FcmpNativeErrorV1::TranscriptChallengeExhausted,
             FcmpNativeErrorV1::DlogChallengeExhausted,
@@ -2122,7 +1985,6 @@ mod tests {
             );
             assert_eq!(attempts, MAX_MEMBERSHIP_PROVER_RESTARTS_V1);
         }
-
         for non_retryable in [
             FcmpNativeErrorV1::ArithmeticInvariant,
             FcmpNativeErrorV1::CircuitEquation,
@@ -2138,7 +2000,6 @@ mod tests {
             assert_eq!(attempts, 1);
         }
     }
-
     #[test]
     #[ignore = "manual release resource audit; run under `/usr/bin/time -l` for peak RSS"]
     fn maximum_compiled_shape_release_resource_audit() {
@@ -2151,13 +2012,11 @@ mod tests {
         let setup_ms = setup_started.elapsed().as_millis();
         let context = [0xa5_u8; 32];
         let mut rng = StdRng::seed_from_u64(0xfcff_ff01);
-
         let prove_started = std::time::Instant::now();
         let bundle = prove_fcmp_plus_plus_v1(&mut rng, context, &inputs, &output_openings, root)
             .expect("maximum-bound native proof");
         let prove_ms = prove_started.elapsed().as_millis();
         assert_eq!(bundle.proof_wire().len(), FCMP_MAX_PROOF_WIRE_BYTES_V1);
-
         let outputs = output_openings
             .iter()
             .map(FcmpOutputCommitmentOpeningV1::output)
@@ -2181,7 +2040,6 @@ mod tests {
             outputs.len(),
         );
     }
-
     #[test]
     fn membership_rng_unavailability_fails_without_calling_infallible_rng_methods() {
         assert_eq!(
@@ -2189,7 +2047,6 @@ mod tests {
             Err(FcmpNativeErrorV1::RandomnessUnavailable)
         );
     }
-
     #[test]
     fn public_prover_rejects_unavailable_and_short_period_entropy_before_proving() {
         let context = [0x90_u8; 32];
@@ -2204,7 +2061,6 @@ mod tests {
             ),
             Err(FcmpNativeErrorV1::RandomnessUnavailable)
         );
-
         for period in [1, 2, 4, 8, 16, 32] {
             let mut rng = PeriodicRng { period, cursor: 0 };
             assert_eq!(
@@ -2220,7 +2076,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn deterministic_preflight_errors_take_precedence_over_entropy_failure() {
         let context = [0x90_u8; 32];
@@ -2232,7 +2087,6 @@ mod tests {
                 max: FCMP_MAX_INPUTS_NATIVE_V1,
             })
         );
-
         let unbalanced_output = output_opening(43, 47, TEST_AMOUNT, 999);
         assert_eq!(
             prove_fcmp_plus_plus_v1(
@@ -2245,7 +2099,6 @@ mod tests {
             Err(FcmpNativeErrorV1::CommitmentBalanceEquation)
         );
     }
-
     #[test]
     fn native_one_layer_prover_round_trips_end_to_end() {
         let context = [0x91_u8; 32];
@@ -2298,7 +2151,6 @@ mod tests {
             root,
         )
         .expect("complete native transaction verifies");
-
         let range_size = super::super::fcmp_range_proof_size_v1(1).expect("range proof size");
         let range_start = bundle.proof_wire().len() - range_size;
         for offset in [
@@ -2332,7 +2184,6 @@ mod tests {
             )
             .is_err()
         );
-
         let mut mutation = bundle.proof_wire().to_vec();
         let middle = mutation.len() / 2;
         mutation[middle] ^= 1;
@@ -2357,7 +2208,6 @@ mod tests {
             .is_err()
         );
     }
-
     #[test]
     fn native_two_layer_prover_exercises_alternating_curve_path() {
         let context = [0x92_u8; 32];
@@ -2375,7 +2225,6 @@ mod tests {
         assert_eq!(frontier.root.layers(), 2);
         assert_eq!(frontier.active_outputs, vec![output]);
         assert_eq!(frontier.levels.len(), 1);
-
         let mut coordinates = Vec::new();
         let (output_key, linking_tag_generator, commitment) = output.components();
         for point in [output_key, linking_tag_generator, commitment] {
@@ -2418,7 +2267,6 @@ mod tests {
         )
         .expect("two-layer native proof verifies");
     }
-
     #[test]
     fn native_two_input_prover_round_trips_at_the_compiled_bound() {
         let context = [0x93_u8; 32];
@@ -2467,7 +2315,6 @@ mod tests {
         );
         verify_fcmp_plus_plus_v1(context, bundle.proof_wire(), bundle.public_inputs(), root)
             .expect("two-input proof verifies");
-
         let mut duplicate_key_image = bundle.public_inputs().to_vec();
         duplicate_key_image[1].key_image = duplicate_key_image[0].key_image;
         assert_eq!(
@@ -2481,7 +2328,6 @@ mod tests {
             Err(FcmpNativeErrorV1::DuplicatePseudoOut)
         );
     }
-
     #[test]
     fn prover_rejects_duplicate_outputs_key_images_and_input_overflow_preflight() {
         let x = Scalar::from(163_u64);
@@ -2502,7 +2348,6 @@ mod tests {
             ),
             Err(FcmpNativeErrorV1::DuplicateOutput)
         ));
-
         let second = spendable_output(
             x,
             Scalar::from(181_u64),
@@ -2571,7 +2416,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn prover_paths_reject_reordered_omitted_and_duplicated_layers() {
         let x = Scalar::from(193_u64);
@@ -2590,7 +2434,6 @@ mod tests {
         assert_eq!(frontier.active_outputs, vec![output]);
         assert_eq!(frontier.levels.len(), 2);
         assert!(frontier.levels[0].is_empty());
-
         let mut coordinates = Vec::new();
         let (output_key, linking_tag_generator, commitment) = output.components();
         for point in [output_key, linking_tag_generator, commitment] {
@@ -2605,7 +2448,6 @@ mod tests {
         second_branch.push(encode_field25519_scalar(
             active_helios.x().expect("nonidentity second layer"),
         ));
-
         let valid = FcmpProverInputV1::new(
             output,
             x.to_bytes(),
@@ -2616,21 +2458,18 @@ mod tests {
         )
         .expect("canonical path");
         parse_path(&valid, frontier.root).expect("canonical path resolves");
-
         let mut reordered = valid.duplicate_for_test();
         reordered.additional_branches.swap(0, 1);
         assert!(matches!(
             parse_path(&reordered, frontier.root),
             Err(FcmpNativeErrorV1::ArithmeticInvariant)
         ));
-
         let mut omitted = valid.duplicate_for_test();
         omitted.additional_branches.remove(0);
         assert!(matches!(
             parse_path(&omitted, frontier.root),
             Err(FcmpNativeErrorV1::ProofHeaderMismatch)
         ));
-
         let mut duplicated = valid.duplicate_for_test();
         duplicated
             .additional_branches

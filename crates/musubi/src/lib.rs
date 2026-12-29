@@ -12,6 +12,7 @@ mod lockfile;
 pub mod manifest;
 mod output;
 mod package;
+mod platform_fs;
 pub mod publication_runtime;
 pub mod publish;
 pub mod registry;

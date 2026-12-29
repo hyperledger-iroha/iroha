@@ -1,5 +1,5 @@
 //! Quick-and-dirty benchmark to compare Norito GPU compression against the CPU fallback.
-//! Run with `cargo run --release -p norito --example gpu_threshold` on a host
+//! Run with `cargo run --release -p norito --example gpu_threshold --features dev-tools` on a host
 //! that has Metal (Apple Silicon) or CUDA kernels available.
 
 use std::{

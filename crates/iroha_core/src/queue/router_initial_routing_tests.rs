@@ -29,12 +29,7 @@ fn asset_definition_alias_dataspace_permission_grant_routes_by_scope() {
         ))],
     );
 
-    assert_eq!(
-        router
-            .try_route_without_state(&tx)
-            .expect("asset alias permission should route without world state"),
-        Some(RoutingDecision::new(lane_id, dataspace_id))
-    );
+    assertion_rows! { assert_eq!( router .try_route_without_state(&tx) .expect("asset alias permission should route without world state"), Some(RoutingDecision::new(lane_id, dataspace_id)) ); }
 }
 
 
@@ -206,47 +201,10 @@ fn default_route_elastic_candidates_require_autoscale_metadata() {
 
     let valid_lane_catalog = lane_catalog_from_configs(vec![default_lane_config(), valid]);
 
-    assert_eq!(
-        default_route_elastic_candidates(&policy, &valid_lane_catalog, None),
-        vec![LaneId::SINGLE]
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &valid_lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 9,
-                current_height: None,
-            }),
-        ),
-        vec![LaneId::SINGLE, LaneId::new(1)]
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &valid_lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 9,
-                current_height: Some(6),
-            }),
-        ),
-        vec![LaneId::SINGLE],
-        "future-created elastic lanes must fail closed until their creation height is committed"
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &valid_lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 9,
-                current_height: Some(7),
-            }),
-        ),
-        vec![LaneId::SINGLE, LaneId::new(1)]
-    );
+    assertion_rows! { assert_eq!( default_route_elastic_candidates(&policy, &valid_lane_catalog, None), vec![LaneId::SINGLE] ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &valid_lane_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 9, current_height: None, }), ), vec![LaneId::SINGLE, LaneId::new(1)] ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &valid_lane_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 9, current_height: Some(6), }), ), vec![LaneId::SINGLE], "future-created elastic lanes must fail closed until their creation height is committed" ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &valid_lane_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 9, current_height: Some(7), }), ), vec![LaneId::SINGLE, LaneId::new(1)] ); }
 
     let corrupted_lane_catalog = lane_catalog_from_configs(vec![
         default_lane_config(),
@@ -259,19 +217,7 @@ fn default_route_elastic_candidates_require_autoscale_metadata() {
         false_managed,
         restricted_lane,
     ]);
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &corrupted_lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 9,
-                current_height: None,
-            }),
-        ),
-        vec![LaneId::SINGLE],
-        "corrupted lanes inside the active elastic range must fail closed to the base default lane"
-    );
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &corrupted_lane_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 9, current_height: None, }), ), vec![LaneId::SINGLE], "corrupted lanes inside the active elastic range must fail closed to the base default lane" ); }
 
     let mismatched_default_catalog = lane_catalog_from_configs(vec![
         LaneConfig {
@@ -280,18 +226,7 @@ fn default_route_elastic_candidates_require_autoscale_metadata() {
         },
         autoscale_elastic_lane_config(LaneId::new(1), DataSpaceId::UNIVERSAL, 7),
     ]);
-    assert!(
-        default_route_elastic_candidates(
-            &policy,
-            &mismatched_default_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 8,
-                current_height: None,
-            }),
-        )
-        .is_empty()
-    );
+    assertion_rows! { assert!( default_route_elastic_candidates( &policy, &mismatched_default_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 8, current_height: None, }), ) .is_empty() ); }
 }
 
 #[test]
@@ -305,51 +240,15 @@ fn default_route_elastic_candidates_reshard_away_after_drain_close() {
     attach_valid_drain_state(&mut draining, 10);
     let catalog = lane_catalog_from_configs(vec![default_lane_config(), draining.clone()]);
 
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 2,
-                current_height: Some(10),
-            }),
-        ),
-        vec![LaneId::SINGLE, LaneId::new(1)],
-        "pre-close proposal heights remain valid for delayed work"
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 2,
-                current_height: Some(11),
-            }),
-        ),
-        vec![LaneId::SINGLE],
-        "new work must be re-sharded before hashing can select the closed lane"
-    );
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 2, current_height: Some(10), }), ), vec![LaneId::SINGLE, LaneId::new(1)], "pre-close proposal heights remain valid for delayed work" ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 2, current_height: Some(11), }), ), vec![LaneId::SINGLE], "new work must be re-sharded before hashing can select the closed lane" ); }
 
     draining.metadata.insert(
         AUTOSCALE_META_DRAIN_STATE.to_owned(),
         "not-canonical-hex".to_owned(),
     );
     let malformed = lane_catalog_from_configs(vec![default_lane_config(), draining]);
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &malformed,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 2,
-                current_height: Some(10),
-            }),
-        ),
-        vec![LaneId::SINGLE],
-        "malformed drain metadata must fail closed before shard selection"
-    );
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &malformed, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 2, current_height: Some(10), }), ), vec![LaneId::SINGLE], "malformed drain metadata must fail closed before shard selection" ); }
 }
 
 #[test]
@@ -366,34 +265,9 @@ fn default_route_elastic_candidates_apply_autoscale_range_when_available() {
         autoscale_elastic_lane_config(LaneId::new(8), DataSpaceId::UNIVERSAL, 7),
     ]);
 
-    assert_eq!(
-        default_route_elastic_candidates(&policy, &lane_catalog, None),
-        vec![LaneId::SINGLE]
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 1,
-                max_lanes: 8,
-                current_height: None,
-            }),
-        ),
-        vec![LaneId::SINGLE, LaneId::new(1), LaneId::new(7)]
-    );
-    assert_eq!(
-        default_route_elastic_candidates(
-            &policy,
-            &lane_catalog,
-            Some(AutoscaleElasticRange {
-                min_lanes: 2,
-                max_lanes: 7,
-                current_height: None,
-            }),
-        ),
-        vec![LaneId::SINGLE]
-    );
+    assertion_rows! { assert_eq!( default_route_elastic_candidates(&policy, &lane_catalog, None), vec![LaneId::SINGLE] ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &lane_catalog, Some(AutoscaleElasticRange { min_lanes: 1, max_lanes: 8, current_height: None, }), ), vec![LaneId::SINGLE, LaneId::new(1), LaneId::new(7)] ); }
+    assertion_rows! { assert_eq!( default_route_elastic_candidates( &policy, &lane_catalog, Some(AutoscaleElasticRange { min_lanes: 2, max_lanes: 7, current_height: None, }), ), vec![LaneId::SINGLE] ); }
 }
 
 #[test]
@@ -414,11 +288,7 @@ fn routable_lane_ids_for_nexus_at_height_ignores_unrouted_same_dataspace_sidecar
     ]);
     let nexus = nexus_with_routing(policy, lane_catalog, DataSpaceCatalog::default());
 
-    assert_eq!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 1),
-        BTreeSet::from([LaneId::SINGLE]),
-        "active same-dataspace lanes that no policy path can select must not enable lookahead"
-    );
+    assertion_rows! { assert_eq!( routable_lane_ids_for_nexus_at_height(&nexus, 1), BTreeSet::from([LaneId::SINGLE]), "active same-dataspace lanes that no policy path can select must not enable lookahead" ); }
 }
 
 #[test]
@@ -447,11 +317,7 @@ fn routable_lane_ids_for_nexus_at_height_includes_explicit_rule_sidecar() {
     ]);
     let nexus = nexus_with_routing(policy, lane_catalog, DataSpaceCatalog::default());
 
-    assert_eq!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 1),
-        BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]),
-        "explicit rules make an otherwise sidecar lane reachable"
-    );
+    assertion_rows! { assert_eq!( routable_lane_ids_for_nexus_at_height(&nexus, 1), BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]), "explicit rules make an otherwise sidecar lane reachable" ); }
 }
 
 #[test]
@@ -470,16 +336,8 @@ fn routable_lane_ids_for_nexus_at_height_respects_autoscale_created_height() {
     nexus.autoscale.min_lanes = nonzero!(1_u32);
     nexus.autoscale.max_lanes = nonzero!(4_u32);
 
-    assert_eq!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 6),
-        BTreeSet::from([LaneId::SINGLE]),
-        "future-created autoscale lanes must not be policy-reachable yet"
-    );
-    assert_eq!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 7),
-        BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]),
-        "autoscale lanes become policy-reachable once their creation height is committed"
-    );
+    assertion_rows! { assert_eq!( routable_lane_ids_for_nexus_at_height(&nexus, 6), BTreeSet::from([LaneId::SINGLE]), "future-created autoscale lanes must not be policy-reachable yet" ); }
+    assertion_rows! { assert_eq!( routable_lane_ids_for_nexus_at_height(&nexus, 7), BTreeSet::from([LaneId::SINGLE, LaneId::new(1)]), "autoscale lanes become policy-reachable once their creation height is committed" ); }
 }
 
 #[test]
@@ -499,10 +357,7 @@ fn routable_lane_ids_for_nexus_at_height_rejects_autoscale_owned_default_anchor(
     nexus.autoscale.min_lanes = nonzero!(1_u32);
     nexus.autoscale.max_lanes = nonzero!(4_u32);
 
-    assert!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 1).is_empty(),
-        "an autoscale-owned default anchor must not make corrupted no-target routing reachable"
-    );
+    assertion_rows! { assert!( routable_lane_ids_for_nexus_at_height(&nexus, 1).is_empty(), "an autoscale-owned default anchor must not make corrupted no-target routing reachable" ); }
 }
 
 #[test]
@@ -534,9 +389,5 @@ fn routable_lane_ids_for_nexus_at_height_rejects_off_default_autoscale_owned_rul
     nexus.autoscale.min_lanes = nonzero!(1_u32);
     nexus.autoscale.max_lanes = nonzero!(4_u32);
 
-    assert_eq!(
-        routable_lane_ids_for_nexus_at_height(&nexus, 1),
-        BTreeSet::from([LaneId::SINGLE]),
-        "off-default autoscale-owned explicit rule lanes must not inflate proposal lookahead reachability"
-    );
+    assertion_rows! { assert_eq!( routable_lane_ids_for_nexus_at_height(&nexus, 1), BTreeSet::from([LaneId::SINGLE]), "off-default autoscale-owned explicit rule lanes must not inflate proposal lookahead reachability" ); }
 }

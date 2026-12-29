@@ -8,10 +8,7 @@ fn ncb_view_str_u32_truncation_detected() {
     let mut body = norito::columnar::encode_ncb_u64_str_u32_bool(&rows);
     body.pop();
     let res = norito::columnar::view_ncb_u64_str_u32_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }
 
 #[test]
@@ -23,8 +20,5 @@ fn ncb_view_bytes_u32_truncation_detected() {
     let mut body = norito::columnar::encode_ncb_u64_bytes_u32_bool(&rows);
     body.pop();
     let res = norito::columnar::view_ncb_u64_bytes_u32_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::LengthMismatch));
-    }
+    assert!(matches!(res, Err(Error::LengthMismatch)));
 }

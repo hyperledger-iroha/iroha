@@ -43,7 +43,7 @@ while (($#)); do
     esac
 done
 
-cargo bench -p iroha_crypto --bench gost_sign --features gost -- --noplot
+cargo bench -p iroha_crypto --bench gost_sign --features dev-tools --features gost -- --noplot
 
 summary_args=(
     --criterion-dir target/criterion

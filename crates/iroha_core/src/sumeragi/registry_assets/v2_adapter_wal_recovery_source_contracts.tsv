@@ -1,0 +1,62 @@
+adapter-wal-recovery-001	kura: &Kura
+adapter-wal-recovery-001	ledger_root: &std::path::Path
+adapter-wal-recovery-001	serve_payload_root: &std::path::Path
+adapter-wal-recovery-001	body_root: &std::path::Path
+adapter-wal-recovery-001	body_signature_policy:
+adapter-wal-recovery-002	V2BodyStore::open_with_policy
+adapter-wal-recovery-002	body_root:
+adapter-wal-recovery-003	#[derive(Clone)]
+adapter-wal-recovery-003	fn candidate(
+adapter-wal-recovery-003	fn effect(
+adapter-wal-recovery-003	fn installed_effect(
+adapter-wal-recovery-003	fn pending(
+adapter-wal-recovery-003	fn locator(
+adapter-wal-recovery-003	fn into_parts(
+adapter-wal-recovery-003	fn bytes(
+adapter-wal-recovery-003	fn ordinal(
+adapter-wal-recovery-003	RuntimeLifecycleOrdinalSource
+adapter-wal-recovery-004	WalRecordV2::ProposalIntent(candidate) if candidate == proposal
+adapter-wal-recovery-004	reducer::SignableMessage::Proposal(awaiting)
+adapter-wal-recovery-004	SignRequest::Proposal(proposal)
+adapter-wal-recovery-004	WalRecordV2::TimeoutIntent(candidate) if candidate == vote
+adapter-wal-recovery-004	reducer::SignableMessage::TimeoutVote(awaiting)
+adapter-wal-recovery-004	SignRequest::TimeoutVote(vote)
+adapter-wal-recovery-004	self.wal.recovered_records().iter().rev()
+adapter-wal-recovery-004	self.authenticate_recovered_wal_frame(frame)
+adapter-wal-recovery-004	startup_effects.as_slice() != [expected.clone()]
+adapter-wal-recovery-005	manifest: None
+adapter-wal-recovery-005	certified_sources: expected_sources
+adapter-wal-recovery-005	certificate: Some(certificate.clone())
+adapter-wal-recovery-005	self.wal.recovered_records().iter().rev()
+adapter-wal-recovery-005	self.authenticate_recovered_wal_frame(frame)
+adapter-wal-recovery-005	WalRecordV2::Decision(candidate) if candidate == certificate
+adapter-wal-recovery-005	startup_effects.as_slice() != [expected.clone()]
+adapter-wal-recovery-006	validation_authority,
+adapter-wal-recovery-006	RecoveredWalStartupAuthorityV1::PhaseVote(recovered_vote)
+adapter-wal-recovery-006	RecoveredWalStartupAuthorityV1::ControlSign(control)
+adapter-wal-recovery-006	RecoveredWalStartupAuthorityV1::DecisionFetch(fetch)
+adapter-wal-recovery-006	debug_assert!(self.effects.is_empty())
+adapter-wal-recovery-007	SignRequest::Proposal(proposal)
+adapter-wal-recovery-007	ReplayWalRoleV1::PROPOSAL_INTENT
+adapter-wal-recovery-007	LifecycleStageKind::SignProposal
+adapter-wal-recovery-007	SignRequest::TimeoutVote(vote)
+adapter-wal-recovery-007	ReplayWalRoleV1::TIMEOUT_INTENT
+adapter-wal-recovery-007	LifecycleStageKind::SignTimeoutVote
+adapter-wal-recovery-008	enum RecoveredWalRegistrySlotV1
+adapter-wal-recovery-008	PhaseVote(ConcreteWorkAddress)
+adapter-wal-recovery-008	ControlSign(ConcreteWorkAddress)
+adapter-wal-recovery-008	DecisionFetch(ConcreteWorkAddress)
+adapter-wal-recovery-008	DurableRecoveredWalControlSign
+adapter-wal-recovery-008	DurableRecoveredWalDecisionFetch
+adapter-wal-recovery-008	exactly_covers_recovered_ready_work_and_wal_authority
+adapter-wal-recovery-009	struct AuthenticatedRecoveredWalControlProjection
+adapter-wal-recovery-009	struct DurableRecoveredWalControlSignCarrierV1
+adapter-wal-recovery-009	struct AuthenticatedRecoveredWalDecisionFetchProjection
+adapter-wal-recovery-009	struct DurableRecoveredWalDecisionFetchCarrierV1
+adapter-wal-recovery-009	there is no parts API
+adapter-wal-recovery-010	RecoveredWalDecisionFetch
+adapter-wal-recovery-010	sealed Decision-Fetch startup authority
+adapter-wal-recovery-010	exact semantically revalidated BodyFrame marker
+adapter-wal-recovery-010	return Err((AdapterError::RecoveredStartupEffectMismatch, self))
+adapter-wal-recovery-011	WalReplayActionV1::FetchDecision
+adapter-wal-recovery-011	certified_sources[..index].contains(source)

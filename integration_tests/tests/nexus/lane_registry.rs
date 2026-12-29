@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use eyre::Result;
 use iroha_config::parameters::actual::{GovernanceCatalog, GovernanceModule, LaneRegistry};
-use iroha_core::governance::manifest::LaneManifestRegistry;
+use iroha_core::governance::manifest::{LaneManifestRegistry, LaneManifestStatus};
 use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId, LaneStorageProfile};
 use nonzero_ext::nonzero;
 
@@ -14,6 +14,37 @@ fn fixtures_path(relative: &str) -> PathBuf {
         .parent()
         .expect("workspace root exists")
         .join(relative)
+}
+
+fn assert_manifest_status(
+    status: &LaneManifestStatus,
+    file_name: &str,
+    governance: &str,
+    protected_namespace: &str,
+) {
+    let path = status
+        .manifest_path
+        .as_ref()
+        .expect("lane manifest should load");
+    assert!(
+        path.file_name().is_some_and(|name| name == file_name),
+        "expected {file_name} manifest file",
+    );
+    let rules = status.rules().expect("lane manifest rules parsed");
+    assert_eq!(
+        (rules.validators.len(), rules.validator_bindings.len()),
+        (2, 2),
+        "fixture manifest should expose its validator roster and explicit peer bindings"
+    );
+    assert_eq!(rules.quorum, Some(2));
+    assert_eq!(status.governance.as_deref(), Some(governance));
+    assert!(
+        rules
+            .protected_namespaces
+            .iter()
+            .any(|namespace| namespace.as_ref() == protected_namespace),
+        "manifest should protect the `{protected_namespace}` namespace",
+    );
 }
 
 #[test]
@@ -64,86 +95,22 @@ fn lane_manifest_registry_loads_fixture_manifests() -> Result<()> {
     let governance_status = registry
         .status(LaneId::new(1))
         .expect("governance lane status present");
-    let governance_path = governance_status
-        .manifest_path
-        .as_ref()
-        .expect("governance manifest should load");
-    assert!(
-        governance_path
-            .file_name()
-            .is_some_and(|name| name == "governance.manifest.json"),
-        "expected governance manifest file",
+    assert_manifest_status(
+        governance_status,
+        "governance.manifest.json",
+        "parliament",
+        "apps",
     );
     let governance_rules = governance_status.rules().expect("governance rules parsed");
-    assert_eq!(
-        governance_rules.validators.len(),
-        2,
-        "fixture governance manifest should expose the configured validator roster"
-    );
-    assert_eq!(
-        governance_rules.validator_bindings.len(),
-        2,
-        "fixture governance manifest should expose explicit validator-to-peer bindings"
-    );
-    assert_eq!(governance_rules.quorum, Some(2));
-    assert!(
-        governance_status
-            .governance
-            .as_deref()
-            .is_some_and(|id| id == "parliament"),
-        "governance lane should advertise the configured module",
-    );
     assert!(
         governance_rules.hooks.runtime_upgrade.is_some(),
         "governance manifest should surface runtime upgrade hook",
-    );
-    assert!(
-        governance_rules
-            .protected_namespaces
-            .iter()
-            .any(|ns| ns.as_ref() == "apps"),
-        "governance manifest should protect the `apps` namespace",
     );
 
     let zk_status = registry
         .status(LaneId::new(2))
         .expect("zk lane status present");
-    let zk_path = zk_status
-        .manifest_path
-        .as_ref()
-        .expect("zk manifest should load from cache");
-    assert!(
-        zk_path
-            .file_name()
-            .is_some_and(|name| name == "zk.manifest.json"),
-        "expected zk manifest file",
-    );
-    let zk_rules = zk_status.rules().expect("zk rules parsed");
-    assert_eq!(
-        zk_rules.validators.len(),
-        2,
-        "fixture zk manifest should expose the configured validator roster"
-    );
-    assert_eq!(
-        zk_rules.validator_bindings.len(),
-        2,
-        "fixture zk manifest should expose explicit validator-to-peer bindings"
-    );
-    assert_eq!(zk_rules.quorum, Some(2));
-    assert!(
-        zk_status
-            .governance
-            .as_deref()
-            .is_some_and(|id| id == "council"),
-        "overlay should provide the council governance module",
-    );
-    assert!(
-        zk_rules
-            .protected_namespaces
-            .iter()
-            .any(|ns| ns.as_ref() == "confidential"),
-        "zk manifest should protect the `confidential` namespace",
-    );
+    assert_manifest_status(zk_status, "zk.manifest.json", "council", "confidential");
     assert_eq!(
         zk_status.privacy_commitments().len(),
         1,

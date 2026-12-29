@@ -172,24 +172,20 @@ impl Kura {
             let block_index = store.read_block_index(index)?;
             if !block_index.is_evicted() {
                 let path = store.da_block_path(u64::try_from(height.get())?);
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "cannot remove a DA sidecar for a block whose canonical body is still inline",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidInput,
+                    "cannot remove a DA sidecar for a block whose canonical body is still inline",
                 ));
             }
             let height = u64::try_from(height.get())?;
             let path = store.da_block_path(height);
             let before_bytes = Self::file_len_or_zero(&path)?;
             if before_bytes == 0 {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "cannot remove an absent evicted-block DA sidecar",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::NotFound,
+                    "cannot remove an absent evicted-block DA sidecar",
                 ));
             }
             let accounting_mutation = self.begin_total_disk_usage_mutation();
@@ -304,7 +300,7 @@ impl Kura {
         let accounting_mutation = self.begin_total_disk_usage_mutation();
         let before_bytes = self.native_amx_evidence_tracked_bytes_locked(&namespace)?;
         Self::remove_bound_progress_temp_if_present(&namespace, &path)
-            .map_err(|error| Error::IO(error, path.clone()))?;
+            .map_err(io_error_at(&path))?;
         self.sync_native_amx_evidence_namespace(
             &namespace,
             NativeAmxParticipantApplicationManifestArtifactV1::FORMAT_LABEL,
@@ -539,9 +535,10 @@ impl Kura {
             .read_commit_marker()?
             .map(|marker| marker.count)
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(ErrorKind::NotFound, "canonical commit marker is missing"),
-                    path,
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::NotFound,
+                    "canonical commit marker is missing",
                 )
             })
     }
@@ -552,12 +549,10 @@ impl Kura {
         let index_len = store.index_file_len()?;
         let hashes_len = store.hashes_file_len()?;
         if index_len % BlockIndex::SIZE != 0 || hashes_len % SIZE_OF_BLOCK_HASH != 0 {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "cannot publish a test marker for a partial canonical journal",
-                ),
-                store.path_to_blockchain.clone(),
+            return Err(io_error_kind_at(
+                &store.path_to_blockchain,
+                ErrorKind::InvalidData,
+                "cannot publish a test marker for a partial canonical journal",
             ));
         }
         let index_count = index_len / BlockIndex::SIZE;
@@ -567,9 +562,10 @@ impl Kura {
         }
         store.write_commit_marker(index_count)?;
         let marker = store.read_commit_marker()?.ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "published commit marker is missing"),
-                store.commit_marker_path(),
+            io_error_kind_at(
+                &(store.commit_marker_path()),
+                ErrorKind::NotFound,
+                "published commit marker is missing",
             )
         })?;
         store.validate_commit_marker_tip(&marker, hashes_count)?;
@@ -626,13 +622,10 @@ impl Kura {
     ) -> Result<()> {
         self.ensure_durable_block_at_height(manifest.height, manifest.block_hash)?;
         let path = self.commit_manifest_path(manifest.height);
-        let dir = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::other("manifest path has no parent"),
-                path.clone(),
-            )
-        })?;
-        std::fs::create_dir_all(dir).map_err(|err| Error::IO(err, dir.to_path_buf()))?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| io_other_at(&path, "manifest path has no parent"))?;
+        std::fs::create_dir_all(dir).map_err(io_error_at(&dir))?;
         std::fs::write(&path, manifest.encode()).map_err(|err| Error::IO(err, path))
     }
 
@@ -669,9 +662,10 @@ impl Kura {
     ) -> Result<()> {
         let path = self.wsv_checkpoint_path(height);
         let Some(mut checkpoint) = Self::decode_wsv_checkpoint_at(&path)? else {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "WSV checkpoint is missing"),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "WSV checkpoint is missing",
             ));
         };
         checkpoint.state_hash = state_hash;
@@ -705,16 +699,14 @@ impl Kura {
         artifact: V2FinalityArtifact,
     ) -> Result<()> {
         let path = self.v2_finality_artifact_path(height);
-        let dir = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::other("v2 finality path has no parent"),
-                path.clone(),
-            )
-        })?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| io_other_at(&path, "v2 finality path has no parent"))?;
         let Some((mut record, _)) = self.decode_v2_finality_record_at(&path, dir)? else {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "v2 finality sidecar is missing"),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "v2 finality sidecar is missing",
             ));
         };
         record.artifact = artifact;
@@ -827,12 +819,8 @@ impl BlockStore {
         path: &Path,
         missing_reason: &'static str,
     ) -> Result<Vec<u8>> {
-        Self::read_bounded_commit_marker_bytes(path)?.ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, missing_reason),
-                path.to_path_buf(),
-            )
-        })
+        Self::read_bounded_commit_marker_bytes(path)?
+            .ok_or_else(|| io_error_kind_at(&path, ErrorKind::NotFound, missing_reason))
     }
 
     fn maybe_fail_commit_marker_after_temp_sync(&self, temporary_path: &Path) -> Result<()> {
@@ -841,9 +829,9 @@ impl BlockStore {
             .fail_next_commit_marker_after_temp_sync
             .swap(false, Ordering::AcqRel)
         {
-            return Err(Error::IO(
-                std::io::Error::other("injected crash after deterministic commit-marker temp sync"),
-                temporary_path.to_path_buf(),
+            return Err(io_other_at(
+                &temporary_path,
+                "injected crash after deterministic commit-marker temp sync",
             ));
         }
         #[cfg(not(test))]

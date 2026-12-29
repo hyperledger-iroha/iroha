@@ -704,7 +704,7 @@ normalization, quotient-trial, remainder, and probe cells explicitly. Thus a
 backend cannot make an uncharged algorithmic pass by selecting a different
 bigint representation.
 
-Release calibration uses `cargo bench -p ivm --bench gas_calibration`. The
+Release calibration uses `cargo bench -p ivm --bench gas_calibration --features dev-tools`. The
 `ivm-numeric-limb-cal` benchmark pins the formula's work denominator in every
 benchmark ID for one through eight input limbs, products through sixteen
 limbs, division/remainder, scale-28 rounded division, and minimum/maximum

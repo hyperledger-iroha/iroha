@@ -87,16 +87,313 @@ fn parse(source: &str) -> Result<kd_ast::Program, String> {
     parse_source(source)
 }
 
-#[test]
-fn create_compiler() {
-    let _c = Compiler::new();
+#[derive(Clone, Copy)]
+enum CaseCompiler {
+    Production,
+    Test,
+}
+
+impl CaseCompiler {
+    fn build(self) -> Compiler {
+        match self {
+            Self::Production => Compiler::new(),
+            Self::Test => test_compiler(),
+        }
+    }
+}
+
+struct CompileCase {
+    id: &'static str,
+    source: &'static str,
+    compiler: CaseCompiler,
+}
+
+struct CompileRejectionCase {
+    id: &'static str,
+    source: &'static str,
+    compiler: CaseCompiler,
+    required: &'static [&'static str],
+    alternatives: &'static [&'static str],
+}
+
+struct SemanticRejectionCase {
+    id: &'static str,
+    source: &'static str,
+    code: Option<&'static str>,
+    message: &'static str,
+}
+
+struct VmResultCase {
+    id: &'static str,
+    source: &'static str,
+    entrypoint: &'static str,
+    expected: i64,
+}
+
+struct ParseRejectionCase {
+    id: &'static str,
+    source: &'static str,
+    required: &'static [&'static str],
+}
+
+struct SemanticSuccessCase {
+    id: &'static str,
+    source: &'static str,
+    require_nonempty_first_function: bool,
+}
+
+#[rustfmt::skip]
+const COMPILE_CASES: &[CompileCase] = &[
+    CompileCase { id: "string_equality_compiles", source: "seiyaku StringEquality { view fn f() { let _x = \"hi\" == \"hi\"; } }", compiler: CaseCompiler::Production },
+    CompileCase { id: "irohaswap_sample_compiles", source: include_str!("../../kotodama_lang/src/samples/irohaswap.ko"), compiler: CaseCompiler::Test },
+    CompileCase { id: "prediction_market_demo_compiles", source: include_str!("../../../demo/prediction_market.ko"), compiler: CaseCompiler::Test },
+    CompileCase { id: "quantity_arithmetic_compiles_without_implicit_conversion", source: include_str!("fixtures/kotodama_integration_v1/quantity_arithmetic_compiles_without_implicit_conversion_01.ko"), compiler: CaseCompiler::Production },
+    CompileCase { id: "fractional_quantity_literal_is_accepted_contextually", source: include_str!("fixtures/kotodama_integration_v1/fractional_quantity_literal_is_accepted_contextually_01.ko"), compiler: CaseCompiler::Production },
+    CompileCase { id: "pointer_constructors_compile", source: include_str!("fixtures/kotodama_integration_v1/pointer_constructors_compile_01.ko"), compiler: CaseCompiler::Test },
+    CompileCase { id: "public_function_with_permission_is_allowed", source: include_str!("fixtures/kotodama_integration_v1/public_function_with_permission_is_allowed_01.ko"), compiler: CaseCompiler::Production },
+    CompileCase { id: "compile_unary_ops", source: "seiyaku UnaryOps { view fn f(int a, bool b) { let c = -a; let d = !b; } }", compiler: CaseCompiler::Production },
+];
+
+#[rustfmt::skip]
+const COMPILE_REJECTION_CASES: &[CompileRejectionCase] = &[
+    CompileRejectionCase { id: "compile_stub", source: "ADD 1, 2", compiler: CaseCompiler::Production, required: &[], alternatives: &[] },
+    CompileRejectionCase { id: "negative_quantity_conversion_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/negative_quantity_conversion_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["E_NEGATIVE_QUANTITY"], alternatives: &[] },
+    CompileRejectionCase { id: "implicit_quantity_to_int_conversion_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/implicit_quantity_to_int_conversion_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["expected int, got quantity"], alternatives: &[] },
+    CompileRejectionCase { id: "public_function_without_authorization_rejected", source: include_str!("fixtures/kotodama_integration_v1/public_function_without_authorization_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["authorize"], alternatives: &[] },
+    CompileRejectionCase { id: "register_peer_requires_permission", source: include_str!("fixtures/kotodama_integration_v1/register_peer_requires_permission_01.ko"), compiler: CaseCompiler::Production, required: &["authorize"], alternatives: &[] },
+    CompileRejectionCase { id: "register_account_requires_permission", source: include_str!("fixtures/kotodama_integration_v1/register_account_requires_permission_01.ko"), compiler: CaseCompiler::Production, required: &["authorize"], alternatives: &[] },
+    CompileRejectionCase { id: "trigger_management_requires_permission", source: include_str!("fixtures/kotodama_integration_v1/trigger_management_requires_permission_01.ko"), compiler: CaseCompiler::Production, required: &["authorize"], alternatives: &[] },
+    CompileRejectionCase { id: "removed_in_memory_map_type_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/removed_in_memory_map_type_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &[], alternatives: &["Map", "unknown type"] },
+    CompileRejectionCase { id: "raw_query_and_authority_sysvar_helpers_are_not_source_apis/query", source: include_str!("fixtures/kotodama_integration_v1/raw_query_and_authority_sysvar_helpers_are_not_source_apis_01.ko"), compiler: CaseCompiler::Test, required: &["query_execute_norito"], alternatives: &[] },
+    CompileRejectionCase { id: "raw_query_and_authority_sysvar_helpers_are_not_source_apis/authority", source: "seiyaku RawAuthority { view fn caller() -> AccountId { return sysvar_authority(); } }", compiler: CaseCompiler::Test, required: &["sysvar_authority"], alternatives: &[] },
+    CompileRejectionCase { id: "dynamic_state_map_take_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/dynamic_state_map_take_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["E_UNBOUNDED_ITERATION", "literal"], alternatives: &[] },
+    CompileRejectionCase { id: "dynamic_state_map_range_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/dynamic_state_map_range_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["E_UNBOUNDED_ITERATION", "literal"], alternatives: &[] },
+    CompileRejectionCase { id: "indirect_sensitive_calls_require_permission", source: include_str!("fixtures/kotodama_integration_v1/indirect_sensitive_calls_require_permission_01.ko"), compiler: CaseCompiler::Production, required: &["authorize"], alternatives: &[] },
+    CompileRejectionCase { id: "while_loops_are_rejected_in_v1", source: include_str!("fixtures/kotodama_integration_v1/while_loops_are_rejected_in_v1_01.ko"), compiler: CaseCompiler::Production, required: &["while"], alternatives: &[] },
+    CompileRejectionCase { id: "compile_pubkgen_and_valcom", source: "seiyaku Commitments { view fn main() -> (int, int) { let p = crypto::pubkgen(9); let c = crypto::valcom(left: 9, right: 4); return (p, c); } }", compiler: CaseCompiler::Production, required: &["crypto::pubkgen"], alternatives: &[] },
+    CompileRejectionCase { id: "raw_json_codec_aliases_are_rejected", source: include_str!("fixtures/kotodama_integration_v1/raw_json_codec_aliases_are_rejected_01.ko"), compiler: CaseCompiler::Production, required: &[], alternatives: &["decode_json", "unknown"] },
+    CompileRejectionCase { id: "compile_and_run_poseidon_register_forms", source: include_str!("fixtures/kotodama_integration_v1/compile_and_run_poseidon_register_forms_01.ko"), compiler: CaseCompiler::Production, required: &[], alternatives: &["crypto::poseidon2", "crypto::poseidon6"] },
+    CompileRejectionCase { id: "unbounded_state_map_iteration_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/unbounded_state_map_iteration_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &["StateMap iteration requires `.take(N)` or `.range(start, end)`"], alternatives: &[] },
+    CompileRejectionCase { id: "unbounded_state_map_iteration_cannot_infer_a_limit", source: include_str!("fixtures/kotodama_integration_v1/unbounded_state_map_iteration_cannot_infer_a_limit_01.ko"), compiler: CaseCompiler::Production, required: &["StateMap iteration requires `.take(N)` or `.range(start, end)`"], alternatives: &[] },
+    CompileRejectionCase { id: "map_new_is_rejected_in_v1", source: "module RemovedMap { fn make() -> int { return Map::new(); } }", compiler: CaseCompiler::Production, required: &["Map"], alternatives: &[] },
+    CompileRejectionCase { id: "raw_pointer_codec_alias_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/raw_pointer_codec_alias_is_rejected_01.ko"), compiler: CaseCompiler::Production, required: &[], alternatives: &["pointer_to_norito", "unknown"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/account_id_bytes", source: r#"seiyaku C { fn f(bytes value) { let _x = AccountId::parse(value); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/json_bytes", source: r#"seiyaku C { fn f(bytes value) { let _x = Json::parse(value); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/name_bytes", source: r#"seiyaku C { fn f(bytes value) { let _x = Name::parse(value); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/name_name", source: r#"seiyaku C { fn f(Name value) { let _x = Name::parse(value); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/account_method", source: r#"seiyaku C { fn f(string value) { let _x = value.account_id(); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/name_method", source: r#"seiyaku C { fn f(string value) { let _x = value.name(); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/json_method", source: r#"seiyaku C { fn f(string value) { let _x = value.json(); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/blob_method", source: r#"seiyaku C { fn f(bytes value) { let _x = value.blob(); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/norito_method", source: r#"seiyaku C { fn f(bytes value) { let _x = value.norito_bytes(); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/blob_builtin", source: r#"seiyaku C { fn f() { let _x = blob("raw"); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+    CompileRejectionCase { id: "pointer_constructors_reject_implicit_conversions_and_method_aliases/norito_builtin", source: r#"seiyaku C { fn f() { let _x = norito_bytes("raw"); } }"#, compiler: CaseCompiler::Production, required: &[], alternatives: &["expects string", "method aliases were removed", "compiler-internal", "unknown function or builtin"] },
+];
+
+#[rustfmt::skip]
+const SEMANTIC_REJECTION_CASES: &[SemanticRejectionCase] = &[
+    SemanticRejectionCase { id: "decimal_literal_rejects_int_annotation", source: include_str!("fixtures/kotodama_integration_v1/decimal_literal_rejects_int_annotation_01.ko"), code: Some("E_TYPE_ANNOTATION_MISMATCH"), message: "expected int, got decimal" },
+    SemanticRejectionCase { id: "semantic_rejects_extended_sysvar_helper_args", source: r#"module InvalidContext { fn f() { let _chain = context::chain_id(1); } }"#, code: None, message: "chain_id expects no arguments" },
+    SemanticRejectionCase { id: "semantic_rejects_extended_query_and_authority_sysvar_helper_args/query", source: r#"module InvalidQuery { fn f() { let _response = query_execute_norito(1); } }"#, code: None, message: "query_execute_norito" },
+    SemanticRejectionCase { id: "semantic_rejects_extended_query_and_authority_sysvar_helper_args/authority", source: r#"module InvalidAuthority { fn f() { let _caller = sysvar_authority(1); } }"#, code: None, message: "sysvar_authority" },
+    SemanticRejectionCase { id: "semantic_rejects_typed_query_get_helper_args/account", source: r#"module InvalidQuery { fn f() { let _account = ledger::query::account(1); } }"#, code: None, message: "ledger::query::account" },
+    SemanticRejectionCase { id: "semantic_rejects_typed_query_get_helper_args/instance", source: r#"module InvalidQuery { fn f() { let _instance = ledger::query::seiyaku_instance(1); } }"#, code: None, message: "ledger::query::seiyaku_instance" },
+    SemanticRejectionCase { id: "semantic_rejects_zk_vrf_read_helper_args", source: r#"module InvalidVrfRequest { fn f() { let _seed = crypto::vrf::epoch_seed(1); } }"#, code: None, message: "crypto::vrf::epoch_seed expects (bytes) pointer to NoritoBytes VrfEpochSeedRequest" },
+    SemanticRejectionCase { id: "semantic_rejects_state_introspection_helper_args", source: r#"seiyaku C { fn f() { let prefix = Name::parse("Orders").path(0); let _keys = state::keys(path: prefix, offset: 0, limit: b"bad"); } }"#, code: None, message: "state::keys expects (bytes StatePath, int offset, int limit)" },
+    SemanticRejectionCase { id: "semantic_rejects_legacy_name_state_path_carriers", source: r#"seiyaku C { fn f() { let _keys = state::keys(path: Name::parse("Orders"), offset: 0, limit: 1); } }"#, code: Some("K2003"), message: "state::keys expects (bytes StatePath, int offset, int limit)" },
+    SemanticRejectionCase { id: "semantic_rejects_extended_hash_non_bytes_arg", source: r#"module InvalidHash { fn f() { let digest = crypto::keccak256(1); } }"#, code: None, message: "crypto::keccak256 expects (bytes)" },
+    SemanticRejectionCase { id: "for_each_map_mutation_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/for_each_map_mutation_is_rejected_01.ko"), code: Some("E_ITER_MUTATION"), message: "" },
+    SemanticRejectionCase { id: "semantic_type_error", source: "module InvalidArithmetic { fn bad() { let a = 1 + \"hi\"; } }", code: None, message: "operator Add is not defined for int and string" },
+    SemanticRejectionCase { id: "invalid_numeric_on_struct_reports_error", source: include_str!("fixtures/kotodama_integration_v1/invalid_numeric_on_struct_reports_error_01.ko"), code: None, message: "unknown field '0' on struct A" },
+    SemanticRejectionCase { id: "invalid_named_on_tuple_reports_error", source: include_str!("fixtures/kotodama_integration_v1/invalid_named_on_tuple_reports_error_01.ko"), code: None, message: "unknown field 'a' on tuple" },
+    SemanticRejectionCase { id: "invalid_numeric_tuple_index_reports_error", source: include_str!("fixtures/kotodama_integration_v1/invalid_numeric_tuple_index_reports_error_01.ko"), code: None, message: "tuple index 3 out of bounds" },
+    SemanticRejectionCase { id: "tuple_index_on_non_tuple_reports_type", source: include_str!("fixtures/kotodama_integration_v1/tuple_index_on_non_tuple_reports_type_01.ko"), code: None, message: "tuple index on non-tuple type struct A" },
+    SemanticRejectionCase { id: "tuple_index_on_non_tuple_int_reports_type", source: include_str!("fixtures/kotodama_integration_v1/tuple_index_on_non_tuple_int_reports_type_01.ko"), code: None, message: "tuple index on non-tuple type int" },
+    SemanticRejectionCase { id: "unknown_field_on_struct_reports_available_fields", source: include_str!("fixtures/kotodama_integration_v1/unknown_field_on_struct_reports_available_fields_01.ko"), code: None, message: "unknown field 'z' on struct A (available: x, y)" },
+    SemanticRejectionCase { id: "invalid_named_on_non_struct_reports_error", source: include_str!("fixtures/kotodama_integration_v1/invalid_named_on_non_struct_reports_error_01.ko"), code: None, message: "unknown field 'foo' on type int" },
+    SemanticRejectionCase { id: "invalid_indexing_on_non_map_reports_error", source: include_str!("fixtures/kotodama_integration_v1/invalid_indexing_on_non_map_reports_error_01.ko"), code: None, message: "indexing not supported on this type" },
+    SemanticRejectionCase { id: "range_end_less_than_start_rejected", source: include_str!("fixtures/kotodama_integration_v1/range_end_less_than_start_rejected_01.ko"), code: None, message: "end >= start" },
+    SemanticRejectionCase { id: "range_non_integer_args_rejected", source: include_str!("fixtures/kotodama_integration_v1/range_non_integer_args_rejected_01.ko"), code: None, message: "range(start, end)" },
+    SemanticRejectionCase { id: "parse_register_asset_rejects_bare_name_literal", source: include_str!("fixtures/kotodama_integration_v1/parse_register_asset_rejects_bare_name_literal_01.ko"), code: None, message: "AssetDefinitionId" },
+    SemanticRejectionCase { id: "in_memory_map_methods_are_rejected", source: include_str!("fixtures/kotodama_integration_v1/in_memory_map_methods_are_rejected_01.ko"), code: None, message: "Map" },
+    SemanticRejectionCase { id: "ephemeral_keys_take2_helper_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/ephemeral_keys_take2_helper_is_rejected_01.ko"), code: None, message: "Map" },
+    SemanticRejectionCase { id: "ephemeral_keys_values_take2_helper_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/ephemeral_keys_values_take2_helper_is_rejected_01.ko"), code: None, message: "Map" },
+    SemanticRejectionCase { id: "semantic_return_value_without_declared_type_is_rejected", source: "module ReturnMismatch { fn f() { return 1; } }", code: Some("K2003"), message: "declared return type" },
+];
+
+#[rustfmt::skip]
+const VM_RESULT_CASES: &[VmResultCase] = &[
+    VmResultCase { id: "tuple_destructure_and_field_access", source: "seiyaku TupleDestructure { view fn sum() -> int { let (a,b) = (3,4); let c = (1,2).1; return a + b + c; } }", entrypoint: "sum", expected: 9 },
+    VmResultCase { id: "tuple_var_member_access", source: "seiyaku TupleMember { view fn f() -> int { let t = (5,6); return t.0 + t.1; } }", entrypoint: "f", expected: 11 },
+    VmResultCase { id: "call_function_with_tuple_return", source: include_str!("fixtures/kotodama_integration_v1/call_function_with_tuple_return_01.ko"), entrypoint: "main", expected: 56 },
+    VmResultCase { id: "state_allocations_do_not_clobber_params", source: include_str!("fixtures/kotodama_integration_v1/state_allocations_do_not_clobber_params_01.ko"), entrypoint: "main", expected: 42 },
+    VmResultCase { id: "triple_nested_struct_field_access", source: include_str!("fixtures/kotodama_integration_v1/triple_nested_struct_field_access_01.ko"), entrypoint: "f", expected: 5 },
+    VmResultCase { id: "triple_nested_struct_field_mixed_named_numeric_access", source: include_str!("fixtures/kotodama_integration_v1/triple_nested_struct_field_mixed_named_numeric_access_01.ko"), entrypoint: "f", expected: 7 },
+    VmResultCase { id: "method_call_sugar_receiver_and_arg", source: include_str!("fixtures/kotodama_integration_v1/method_call_sugar_receiver_and_arg_01.ko"), entrypoint: "main", expected: 12 },
+    VmResultCase { id: "compile_and_run_modulo", source: "seiyaku Modulo { view fn main() -> int { return 17 % 5; } }", entrypoint: "main", expected: 2 },
+];
+
+#[rustfmt::skip]
+const PARSE_REJECTION_CASES: &[ParseRejectionCase] = &[
+    ParseRejectionCase { id: "parse_for_each_map_and_builtins", source: include_str!("fixtures/kotodama_integration_v1/parse_for_each_map_and_builtins_01.ko"), required: &["StateMap iteration requires `.take(N)` or `.range(start, end)`"] },
+    ParseRejectionCase { id: "c_style_for_loop_is_rejected", source: "module Loops { fn f() { for var i = 0; i < 3; i = i + 1 { let x = i; } } }", required: &[] },
+    ParseRejectionCase { id: "removed_bounded_attribute_is_rejected", source: include_str!("fixtures/kotodama_integration_v1/removed_bounded_attribute_is_rejected_01.ko"), required: &[] },
+    ParseRejectionCase { id: "parse_error", source: "module Broken { fn bad(", required: &["identifier", "module Broken { fn bad("] },
+    ParseRejectionCase { id: "statement_call_sugar_is_rejected/helper", source: "seiyaku C { fn f() { call helper(); } fn helper() {} }", required: &["call"] },
+    ParseRejectionCase { id: "statement_call_sugar_is_rejected/expression", source: "seiyaku C { fn f() { call 1; } }", required: &["call"] },
+];
+
+#[rustfmt::skip]
+const SEMANTIC_SUCCESS_CASES: &[SemanticSuccessCase] = &[
+    SemanticSuccessCase { id: "literal_range_for_loop_is_bounded", source: "module Loops { fn f() { for x in range(6) { let y = x; } } }", require_nonempty_first_function: false },
+    SemanticSuccessCase { id: "state_map_take_two_is_bounded", source: include_str!("fixtures/kotodama_integration_v1/state_map_take_two_is_bounded_01.ko"), require_nonempty_first_function: false },
+    SemanticSuccessCase { id: "parse_and_type_bounded_map_take_one_ok", source: include_str!("fixtures/kotodama_integration_v1/parse_and_type_bounded_map_take_one_ok_01.ko"), require_nonempty_first_function: true },
+    SemanticSuccessCase { id: "semantic_typed_pointers_and_authority", source: include_str!("fixtures/kotodama_integration_v1/semantic_typed_pointers_and_authority_01.ko"), require_nonempty_first_function: false },
+    SemanticSuccessCase { id: "parse_and_type_bounded_map_take_one", source: include_str!("fixtures/kotodama_integration_v1/parse_and_type_bounded_map_take_one_01.ko"), require_nonempty_first_function: true },
+    SemanticSuccessCase { id: "lexer_block_comments_and_number_literals", source: include_str!("fixtures/kotodama_integration_v1/lexer_block_comments_and_number_literals_01.ko"), require_nonempty_first_function: false },
+    SemanticSuccessCase { id: "compound_assignments_typecheck", source: r#"module Compound { fn f() { var x = 1; x += 2; x *= 3; x /= 2; x %= 2; } }"#, require_nonempty_first_function: false },
+];
+
+fn run_compile_cases(cases: &[CompileCase]) {
+    for case in cases {
+        let code = case
+            .compiler
+            .build()
+            .compile_source(case.source)
+            .unwrap_or_else(|error| panic!("{} should compile: {error}", case.id));
+        assert!(!code.is_empty(), "{} produced an empty artifact", case.id);
+    }
+}
+
+fn run_compile_rejection_cases(cases: &[CompileRejectionCase]) {
+    for case in cases {
+        let error = match case.compiler.build().compile_source(case.source) {
+            Ok(_) => panic!("{} should be rejected", case.id),
+            Err(error) => error,
+        };
+        for expected in case.required {
+            assert!(
+                error.contains(expected),
+                "{}: expected `{expected}`, got {error}",
+                case.id
+            );
+        }
+        assert!(
+            case.alternatives.is_empty()
+                || case
+                    .alternatives
+                    .iter()
+                    .any(|expected| error.contains(expected)),
+            "{}: expected one of {:?}, got {error}",
+            case.id,
+            case.alternatives,
+        );
+    }
+}
+
+fn run_semantic_rejection_cases(cases: &[SemanticRejectionCase]) {
+    for case in cases {
+        let program =
+            parse(case.source).unwrap_or_else(|error| panic!("{} should parse: {error}", case.id));
+        let error = match analyze(&program) {
+            Ok(_) => panic!("{} should be rejected", case.id),
+            Err(error) => error,
+        };
+        if let Some(code) = case.code {
+            assert_eq!(error.code(), code, "{} diagnostic code", case.id);
+        }
+        assert!(
+            error.message().contains(case.message),
+            "{}: expected `{}`, got {}",
+            case.id,
+            case.message,
+            error.message(),
+        );
+    }
+}
+
+fn run_vm_result_cases(cases: &[VmResultCase]) {
+    for case in cases {
+        let code = Compiler::new()
+            .compile_source(case.source)
+            .unwrap_or_else(|error| panic!("{} should compile: {error}", case.id));
+        let mut vm = ivm::IVM::new(u64::MAX);
+        vm.load_program(&code)
+            .unwrap_or_else(|error| panic!("{} should load: {error:?}", case.id));
+        common::select_kotodama_entrypoint(&mut vm, &code, case.entrypoint);
+        vm.run()
+            .unwrap_or_else(|error| panic!("{} should execute: {error:?}", case.id));
+        assert_eq!(
+            common::decode_i64_register(&vm, 10),
+            case.expected,
+            "{} result",
+            case.id,
+        );
+    }
+}
+
+fn run_parse_rejection_cases(cases: &[ParseRejectionCase]) {
+    for case in cases {
+        let error = match parse(case.source) {
+            Ok(_) => panic!("{} unexpectedly parsed", case.id),
+            Err(error) => error,
+        };
+        for expected in case.required {
+            assert!(
+                error.contains(expected),
+                "{}: expected `{expected}`, got {error}",
+                case.id
+            );
+        }
+    }
+}
+
+fn run_semantic_success_cases(cases: &[SemanticSuccessCase]) {
+    for case in cases {
+        let program =
+            parse(case.source).unwrap_or_else(|error| panic!("{} should parse: {error}", case.id));
+        let typed = analyze(&program)
+            .unwrap_or_else(|error| panic!("{} should type-check: {error}", case.id));
+        if case.require_nonempty_first_function {
+            let ivm::kotodama::semantic::TypedItem::Function(function) = &typed.items[0];
+            assert!(!function.body.statements.is_empty(), "{} body", case.id);
+        }
+    }
 }
 
 #[test]
-fn compile_stub() {
-    let compiler = Compiler::new();
-    let result = compiler.compile_source("ADD 1, 2");
-    assert!(result.is_err(), "compiler should reject invalid source");
+fn compile_case_registry() {
+    run_compile_cases(COMPILE_CASES);
+}
+
+#[test]
+fn compile_rejection_case_registry() {
+    run_compile_rejection_cases(COMPILE_REJECTION_CASES);
+}
+
+#[test]
+fn semantic_rejection_case_registry() {
+    run_semantic_rejection_cases(SEMANTIC_REJECTION_CASES);
+}
+
+#[test]
+fn vm_result_case_registry() {
+    run_vm_result_cases(VM_RESULT_CASES);
+}
+
+#[test]
+fn parse_rejection_case_registry() {
+    run_parse_rejection_cases(PARSE_REJECTION_CASES);
+}
+
+#[test]
+fn semantic_success_case_registry() {
+    run_semantic_success_cases(SEMANTIC_SUCCESS_CASES);
+}
+
+#[test]
+fn create_compiler() {
+    let _c = Compiler::new();
 }
 
 #[test]
@@ -183,182 +480,6 @@ fn bytes_type_is_accepted_and_roundtrips_through_semantics() {
 }
 
 #[test]
-fn string_equality_compiles() {
-    let src = "seiyaku StringEquality { view fn f() { let _x = \"hi\" == \"hi\"; } }";
-    let code = Compiler::new()
-        .compile_source(src)
-        .expect("string equality should compile");
-    assert!(!code.is_empty());
-}
-
-#[test]
-fn irohaswap_sample_compiles() {
-    let src = include_str!("../../kotodama_lang/src/samples/irohaswap.ko");
-    let code = test_compiler()
-        .compile_source(src)
-        .expect("irohaswap sample should compile");
-    assert!(!code.is_empty());
-}
-
-#[test]
-fn prediction_market_demo_compiles() {
-    let src = include_str!("../../../demo/prediction_market.ko");
-    let code = test_compiler()
-        .compile_source(src)
-        .expect("prediction market demo should compile");
-    assert!(!code.is_empty());
-}
-
-#[test]
-fn tuple_destructure_and_field_access() {
-    // Destructure a tuple literal into (a,b) and sum; also exercise direct field access `(1,2).1`
-    let src = "seiyaku TupleDestructure { view fn sum() -> int { let (a,b) = (3,4); let c = (1,2).1; return a + b + c; } }";
-    let code = Compiler::new()
-        .compile_source(src)
-        .expect("compile tuple destructure");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "sum");
-    match vm.run() {
-        Ok(_) => {
-            eprintln!("tuple_destructure_and_field_access r10={}", vm.register(10));
-            assert_eq!(common::decode_i64_register(&vm, 10), 3 + 4 + 2);
-        }
-        Err(e) => {
-            panic!("vm run error: {e:?}");
-        }
-    }
-}
-
-#[test]
-fn tuple_var_member_access() {
-    // Bind a tuple to a name and use member access on it.
-    let src = "seiyaku TupleMember { view fn f() -> int { let t = (5,6); return t.0 + t.1; } }";
-    let code = Compiler::new()
-        .compile_source(src)
-        .expect("compile tuple var member");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "f");
-    match vm.run() {
-        Ok(_) => {
-            eprintln!("tuple_var_member_access r10={}", vm.register(10));
-            assert_eq!(common::decode_i64_register(&vm, 10), 11);
-        }
-        Err(e) => panic!("vm run error: {e:?}"),
-    }
-}
-
-#[test]
-fn call_function_with_tuple_return() {
-    let src = r#"
-        seiyaku TupleCall {
-            fn pair(int x) -> (int, int) { return (x, x + 1); }
-            view fn main() -> int {
-                let (a, b) = pair(7);
-                return a * b;
-            }
-        }
-    "#;
-    let code = Compiler::new()
-        .compile_source(src)
-        .expect("compile tuple-returning call");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).expect("load program");
-    common::select_kotodama_entrypoint(&mut vm, &code, "main");
-    vm.run().expect("run tuple call");
-    assert_eq!(common::decode_i64_register(&vm, 10), 56);
-}
-
-#[test]
-fn quantity_arithmetic_compiles_without_implicit_conversion() {
-    let src = r#"
-        seiyaku QuantityArithmetic {
-            view fn main() -> quantity {
-                let quantity a = 9_000_000_000;
-                let decimal factor = 2;
-                let quantity b = a * factor;
-                let quantity c = b / factor;
-                return c;
-            }
-        }
-    "#;
-    Compiler::new()
-        .compile_source(src)
-        .expect("compile quantity arithmetic");
-}
-
-#[test]
-fn negative_quantity_conversion_is_rejected() {
-    let src = r#"
-        seiyaku NegativeQuantity {
-            fn main() -> quantity {
-                let quantity a = -1;
-                return a;
-            }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("negative quantity literal should fail");
-    assert!(err.to_string().contains("E_NEGATIVE_QUANTITY"), "{err}");
-}
-
-#[test]
-fn fractional_quantity_literal_is_accepted_contextually() {
-    let src = r#"
-        seiyaku DecimalQuantity {
-            view fn main() -> bool {
-                let quantity a = 1.50;
-                return a == a;
-            }
-        }
-    "#;
-    Compiler::new()
-        .compile_source(src)
-        .expect("fractional quantity literal should compile in quantity context");
-}
-
-#[test]
-fn decimal_literal_rejects_int_annotation() {
-    let prog = parse(
-        r#"
-        module InvalidDecimalAnnotation {
-            fn main() -> int {
-                let int a = 1.5;
-                return a;
-            }
-        }
-        "#,
-    )
-    .expect("parse decimal literal");
-    let err = analyze(&prog).expect_err("expected decimal literal type error");
-    assert_eq!(err.code(), "E_TYPE_ANNOTATION_MISMATCH");
-    assert!(
-        err.message().contains("expected int, got decimal"),
-        "unexpected error message: {}",
-        err.message()
-    );
-}
-
-#[test]
-fn implicit_quantity_to_int_conversion_is_rejected() {
-    let src = r#"
-        seiyaku NoImplicitQuantityCast {
-            fn main() -> int {
-                let quantity a = 9_000_000_000;
-                let int c = a;
-                return c;
-            }
-        }
-    "#;
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("implicit quantity-to-int conversion must fail");
-    assert!(error.contains("expected int, got quantity"), "{error}");
-}
-
-#[test]
 fn assert_builtin_obeys_truthiness() {
     let compiler = test_compiler();
 
@@ -403,203 +524,10 @@ fn many_string_literals_load_under_wide_guard() {
 }
 
 #[test]
-fn pointer_constructors_compile() {
-    let src = r#"
-        seiyaku ConstructorDemo {
-            kotoage fn run() authorize("Admin") {
-                let alice = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
-                let bob = AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76");
-                let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
-                ledger::account::set_detail(account: context::authority(), key: Name::parse("cursor"), value: Json::parse("{\"query\":\"sc_dummy\",\"cursor\":1}"));
-                ledger::asset::transfer(source: alice, destination: bob, asset_definition: asset, amount: 1, dataspace: DataSpaceId::parse("0"));
-            }
-        }
-    "#;
-    test_compiler()
-        .compile_source(src)
-        .expect("compile typed pointer constructors");
-}
-
-#[test]
-fn public_function_without_authorization_rejected() {
-    let src = r#"
-        seiyaku PermissionDemo {
-            kotoage fn run() {
-                ledger::asset::transfer(source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), destination: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1, dataspace: DataSpaceId::parse("0"));
-            }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("missing permission should be rejected");
-    assert!(
-        err.contains("authorize"),
-        "error should mention missing authorization: {err}"
-    );
-}
-
-#[test]
-fn register_peer_requires_permission() {
-    let src = r#"
-        seiyaku PermissionDemo {
-            kotoage fn add() {
-                ledger::peer::register(Json::parse("{\"address\":\"127.0.0.1:1337\"}"));
-            }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("missing permission should be rejected");
-    assert!(
-        err.contains("authorize"),
-        "error should mention missing authorization for peer registration: {err}"
-    );
-}
-
-#[test]
-fn register_account_requires_permission() {
-    let src = r#"
-        seiyaku PermissionDemo {
-            kotoage fn add() {
-                ledger::account::register(AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"));
-            }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("missing permission should be rejected");
-    assert!(
-        err.contains("authorize"),
-        "error should mention missing authorization for account registration: {err}"
-    );
-}
-
-#[test]
-fn trigger_management_requires_permission() {
-    let src = r#"
-        seiyaku PermissionDemo {
-            kotoage fn add() {
-                ledger::trigger::register(Json::parse("{\"id\":\"t1\"}"));
-                ledger::trigger::set_enabled(Name::parse("t1"), 1);
-            }
-        }
-    "#;
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("missing permission should be rejected");
-    assert!(
-        err.contains("authorize"),
-        "error should mention missing authorization for trigger operations: {err}"
-    );
-}
-
-#[test]
-fn public_function_with_permission_is_allowed() {
-    let src = r#"
-        seiyaku PermissionDemo {
-            kotoage fn run() authorize("Admin") {
-                ledger::asset::transfer(source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), destination: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1, dataspace: DataSpaceId::parse("0"));
-            }
-        }
-    "#;
-    Compiler::new()
-        .compile_source(src)
-        .expect("permission attribute should allow privileged call");
-}
-
-#[test]
-fn removed_in_memory_map_type_is_rejected() {
-    let src = r#"
-        seiyaku Demo {
-            state Map<string, int> detail;
-
-            view fn main() {}
-        }
-    "#;
-
-    let err = Compiler::new()
-        .compile_source(src)
-        .expect_err("in-memory Map must be rejected");
-    assert!(
-        err.contains("Map") || err.contains("unknown type"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn parse_for_each_map_and_builtins() {
-    let src = r#"
-        seiyaku StateIteration {
-            state StateMap<int, int> values;
-            view fn f() { for (k, v) in (values) { let seen = v; } }
-        }
-    "#;
-    let err = parse(src).expect_err("bare StateMap iteration must be rejected");
-    assert!(
-        err.contains("StateMap iteration requires `.take(N)` or `.range(start, end)`"),
-        "error hint should mention the canonical bounded helpers: {err}"
-    );
-}
-
-#[test]
-fn c_style_for_loop_is_rejected() {
-    let src = "module Loops { fn f() { for var i = 0; i < 3; i = i + 1 { let x = i; } } }";
-    parse(src).expect_err("V1 only accepts compiler-proven bounded iterator loops");
-}
-
-#[test]
-fn literal_range_for_loop_is_bounded() {
-    let src = "module Loops { fn f() { for x in range(6) { let y = x; } } }";
-    let prog = parse(src).expect("parse should succeed");
-    analyze(&prog).expect("a literal range within the V1 bound must type-check");
-}
-
-#[test]
-fn state_map_take_two_is_bounded() {
-    let src = r#"
-        seiyaku StateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (k, v) in values.take(2) { let z = k; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    analyze(&prog).expect("StateMap take(2) is compiler-bounded");
-}
-
-#[test]
-fn removed_bounded_attribute_is_rejected() {
-    let src = r#"
-        seiyaku StateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (k, v) in values #[bounded(1)] { let z = k; } }
-        }
-    "#;
-    parse(src).expect_err("legacy bounded attributes are not V1 syntax");
-}
-
-#[test]
-fn parse_and_type_bounded_map_take_one_ok() {
-    let src = r#"
-        seiyaku StateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (k, v) in values.take(1) { let z = k; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let typed = analyze(&prog).expect("analyze");
-    let ivm::kotodama::semantic::TypedItem::Function(func) = &typed.items[0];
-    assert!(!func.body.statements.is_empty());
-}
-
-#[test]
 fn compile_domain_literal_emits_tlv_domainid() {
-    let src = r#"
-        seiyaku DomainLiteral {
-            view fn get() -> DomainId {
-                return DomainId::parse("wonderland.universal");
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/compile_domain_literal_emits_tlv_domainid_01.ko"
+    );
     let compiler = Compiler::new();
     let bytes = compiler.compile_source(src).expect("compile ok");
     assert!(
@@ -611,13 +539,9 @@ fn compile_domain_literal_emits_tlv_domainid() {
 #[test]
 fn compile_register_domain_emits_syscall_0x10() {
     use ivm::encoding;
-    let src = r#"
-        seiyaku RegisterDomain {
-            kotoage fn register() authorize("Admin") {
-                ledger::domain::register(DomainId::parse("wonderland.universal"));
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/compile_register_domain_emits_syscall_0x10_01.ko"
+    );
     let compiler = Compiler::new();
     let bytes = compiler.compile_source(src).expect("compile ok");
     // Expected sys encoding for SCALL with imm8=0x10 (SYSCALL_REGISTER_DOMAIN)
@@ -632,13 +556,9 @@ fn compile_register_domain_emits_syscall_0x10() {
 #[test]
 fn compile_zk_verify_batch_emits_syscall_0x64() {
     // Ensure the Kotodama intrinsic lowers to SCALL 0x64.
-    let src = r#"
-        seiyaku VerifyBatch {
-            kotoage fn verify(bytes p) authorize("ZkVerifier") {
-                crypto::zk::verify_batch(p);
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/compile_zk_verify_batch_emits_syscall_0x64_01.ko"
+    );
     let compiler = Compiler::new();
     let bytes = compiler.compile_source(src).expect("compile ok");
     let word = encoding::wide::encode_sys(instruction::wide::system::SCALL, 0x64);
@@ -652,34 +572,12 @@ fn compile_zk_verify_batch_emits_syscall_0x64() {
 #[test]
 fn compile_blob_literal_emits_tlv_blob() {
     // Ensure a bytes literal emits the canonical bytes TLV (wire type 0x0006).
-    let src = r#"
-        seiyaku BlobLiteral {
-            view fn get() -> bytes {
-                return b"hello";
-            }
-        }
-    "#;
+    let src =
+        include_str!("fixtures/kotodama_integration_v1/compile_blob_literal_emits_tlv_blob_01.ko");
     let bytes = Compiler::new().compile_source(src).expect("compile ok");
     assert!(
         bytes.windows(2).any(|w| w == [0x00, 0x06]),
         "expected bytes TLV type (0x0006) in compiled artifact"
-    );
-}
-
-#[test]
-fn semantic_typed_pointers_and_authority() {
-    let src = r#"
-        seiyaku TypedPointers {
-            kotoage fn f() authorize("Admin") {
-                ledger::account::set_detail(account: context::authority(), key: Name::parse("k"), value: Json::parse("1"));
-            }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let res = analyze(&prog);
-    assert!(
-        res.is_ok(),
-        "semantics should accept typed pointers + authority"
     );
 }
 
@@ -730,17 +628,9 @@ fn compile_emits_block_height_syscall() {
 
 #[test]
 fn compile_emits_extended_sysvar_helpers() {
-    let src = r#"
-        seiyaku Context {
-          view fn f() -> (int, bytes, bytes, bytes) {
-            let block_time = context::block_time_ms();
-            let chain = context::chain_id();
-            let contract_address = context::seiyaku_address();
-            let name = context::kotoage();
-            return (block_time, chain, contract_address, name);
-          }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/compile_emits_extended_sysvar_helpers_01.ko"
+    );
     let code = Compiler::new().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
@@ -765,78 +655,9 @@ fn compile_emits_extended_sysvar_helpers() {
 }
 
 #[test]
-fn semantic_rejects_extended_sysvar_helper_args() {
-    let prog = parse(r#"module InvalidContext { fn f() { let _chain = context::chain_id(1); } }"#)
-        .unwrap();
-    let err = analyze(&prog).expect_err("expected sysvar arity error");
-    assert!(
-        err.message().contains("chain_id expects no arguments"),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
-fn raw_query_and_authority_sysvar_helpers_are_not_source_apis() {
-    let src = r#"
-        seiyaku RawQuery {
-          view fn query(bytes payload) -> bytes {
-            return query_execute_norito(payload);
-          }
-        }
-    "#;
-    let error = test_compiler()
-        .compile_source(src)
-        .expect_err("raw query bridge must be rejected");
-    assert!(error.contains("query_execute_norito"));
-
-    let raw_authority =
-        r#"seiyaku RawAuthority { view fn caller() -> AccountId { return sysvar_authority(); } }"#;
-    let error = test_compiler()
-        .compile_source(raw_authority)
-        .expect_err("direct sysvar helper must be rejected");
-    assert!(error.contains("sysvar_authority"));
-}
-
-#[test]
-fn semantic_rejects_extended_query_and_authority_sysvar_helper_args() {
-    let prog =
-        parse(r#"module InvalidQuery { fn f() { let _response = query_execute_norito(1); } }"#)
-            .unwrap();
-    let err = analyze(&prog).expect_err("expected query payload type error");
-    assert!(
-        err.message().contains("query_execute_norito"),
-        "unexpected error: {}",
-        err.message()
-    );
-
-    let prog =
-        parse(r#"module InvalidAuthority { fn f() { let _caller = sysvar_authority(1); } }"#)
-            .unwrap();
-    let err = analyze(&prog).expect_err("expected sysvar arity error");
-    assert!(
-        err.message().contains("sysvar_authority"),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
 fn compile_emits_core_query_get_helpers() {
-    let src = r#"
-      seiyaku Queries {
-        view fn read() -> bytes {
-            let account = ledger::query::account(context::authority());
-            let definition = ledger::query::asset_definition(AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"));
-            let domain = ledger::query::domain(DomainId::parse("wonderland.universal"));
-            let nft = ledger::query::nft(NftId::parse("n0$wonderland.universal"));
-            let parameter = ledger::query::parameter(Name::parse("block.max_transactions"));
-            let manifest = ledger::query::seiyaku_manifest(b"hash");
-            let instance = ledger::query::seiyaku_instance(Name::parse("router::universal"));
-            return instance;
-        }
-      }
-    "#;
+    let src =
+        include_str!("fixtures/kotodama_integration_v1/compile_emits_core_query_get_helpers_01.ko");
     let code = test_compiler().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
@@ -924,41 +745,9 @@ fn manifest_includes_exact_access_hints_for_static_typed_query_get_helpers() {
 }
 
 #[test]
-fn semantic_rejects_typed_query_get_helper_args() {
-    let prog =
-        parse(r#"module InvalidQuery { fn f() { let _account = ledger::query::account(1); } }"#)
-            .unwrap();
-    let err = analyze(&prog).expect_err("expected account query key type error");
-    assert!(
-        err.message().contains("ledger::query::account"),
-        "unexpected error: {}",
-        err.message()
-    );
-
-    let prog = parse(
-        r#"module InvalidQuery { fn f() { let _instance = ledger::query::seiyaku_instance(1); } }"#,
-    )
-    .unwrap();
-    let err = analyze(&prog).expect_err("expected contract instance query key type error");
-    assert!(
-        err.message().contains("ledger::query::seiyaku_instance"),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
 fn compile_emits_zk_vrf_read_helpers() {
-    let src = r#"
-        seiyaku ReadHelpers {
-          view fn read() -> bytes {
-            let roots = crypto::zk::roots(b"roots");
-            let tally = ledger::governance::tally(b"tally");
-            let seed = crypto::vrf::epoch_seed(b"seed");
-            return seed;
-          }
-        }
-    "#;
+    let src =
+        include_str!("fixtures/kotodama_integration_v1/compile_emits_zk_vrf_read_helpers_01.ko");
     let code = test_compiler().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
@@ -1035,34 +824,10 @@ fn manifest_includes_exact_access_hints_for_static_zk_read_requests() {
 }
 
 #[test]
-fn semantic_rejects_zk_vrf_read_helper_args() {
-    let prog =
-        parse(r#"module InvalidVrfRequest { fn f() { let _seed = crypto::vrf::epoch_seed(1); } }"#)
-            .unwrap();
-    let err = analyze(&prog).expect_err("expected vrf seed payload type error");
-    assert!(
-        err.message().contains(
-            "crypto::vrf::epoch_seed expects (bytes) pointer to NoritoBytes VrfEpochSeedRequest"
-        ),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
 fn compile_emits_state_introspection_helpers() {
-    let src = r#"
-        seiyaku StateIntrospection {
-        view fn f() -> (bytes, bool, int, int) {
-            let prefix = Name::parse("Orders").path(0);
-            let keys = state::keys(path: prefix, offset: 0, limit: 2);
-            let present = state::contains(prefix);
-            let len = state::len(prefix);
-            let count = state::count(prefix);
-            return (keys, present, len, count);
-        }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/compile_emits_state_introspection_helpers_01.ko"
+    );
     let code = Compiler::new().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let code_region = &code[off..];
@@ -1081,51 +846,9 @@ fn compile_emits_state_introspection_helpers() {
 }
 
 #[test]
-fn semantic_rejects_state_introspection_helper_args() {
-    let prog = parse(
-        r#"seiyaku C { fn f() { let prefix = Name::parse("Orders").path(0); let _keys = state::keys(path: prefix, offset: 0, limit: b"bad"); } }"#,
-    )
-    .unwrap();
-    let err = analyze(&prog).expect_err("expected state_keys type error");
-    assert!(
-        err.message()
-            .contains("state::keys expects (bytes StatePath, int offset, int limit)"),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
-fn semantic_rejects_legacy_name_state_path_carriers() {
-    // `Name` is retained here only as an explicit negative ABI fixture. V1
-    // durable-state calls require `bytes` containing canonical Norito
-    // `StatePath`, even though ordinary business identifiers remain `Name`.
-    let prog = parse(
-        r#"seiyaku C { fn f() { let _keys = state::keys(path: Name::parse("Orders"), offset: 0, limit: 1); } }"#,
-    )
-    .unwrap();
-    let err = analyze(&prog).expect_err("legacy Name state path must be rejected");
-    assert_eq!(err.code(), "K2003");
-    assert!(
-        err.message()
-            .contains("state::keys expects (bytes StatePath, int offset, int limit)"),
-        "unexpected error: {}",
-        err.message()
-    );
-}
-
-#[test]
 fn compile_emits_extended_hash_syscalls() {
-    let src = r#"
-        seiyaku HashFunctions {
-        view fn f(bytes payload) -> Json {
-            let b = crypto::blake2b256(payload);
-            let k = crypto::keccak256(payload);
-            let i = crypto::iroha_hash(payload);
-            return json { blake2b: b, keccak: k, iroha: i };
-        }
-        }
-    "#;
+    let src =
+        include_str!("fixtures/kotodama_integration_v1/compile_emits_extended_hash_syscalls_01.ko");
     let code = Compiler::new().compile_source(src).expect("compile");
     let (_, off) = parse_meta_offset(&code).unwrap();
     let mut words = Vec::new();
@@ -1143,18 +866,6 @@ fn compile_emits_extended_hash_syscalls() {
         let want = encoding::wide::encode_sys(scall, syscall as u8);
         assert!(words.contains(&want), "{name} syscall not found");
     }
-}
-
-#[test]
-fn semantic_rejects_extended_hash_non_bytes_arg() {
-    let prog =
-        parse(r#"module InvalidHash { fn f() { let digest = crypto::keccak256(1); } }"#).unwrap();
-    let err = analyze(&prog).expect_err("expected type error");
-    assert!(
-        err.message().contains("crypto::keccak256 expects (bytes)"),
-        "unexpected error: {}",
-        err.message()
-    );
 }
 
 #[test]
@@ -1177,42 +888,6 @@ fn compile_emits_resolve_account_alias_syscall() {
 }
 
 #[test]
-fn parse_and_type_bounded_map_take_one() {
-    let src = r#"
-        seiyaku BoundedStateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (key, value) in values.take(1) { let seen = key; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let typed = analyze(&prog).expect("analyze");
-    let ivm::kotodama::semantic::TypedItem::Function(func) = &typed.items[0];
-    assert!(!func.body.statements.is_empty());
-}
-
-#[test]
-fn for_each_map_mutation_is_rejected() {
-    // Mutation of the iterated map inside the loop must be rejected.
-    let src = r#"
-        seiyaku MutatingStateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (key, value) in values.take(1) { values[0] = 1; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let err = analyze(&prog).expect_err("should reject mutation during iteration");
-    assert_eq!(err.code(), "E_ITER_MUTATION");
-}
-
-#[test]
-fn parse_error() {
-    let src = "module Broken { fn bad("; // incomplete
-    let err = parse(src).unwrap_err();
-    assert!(err.contains("identifier"));
-    assert!(err.contains("module Broken { fn bad("));
-}
-
-#[test]
 fn semantic_simple_add() {
     let src = "module Arithmetic { fn add(int a, int b) { let c = a + b; } }";
     let prog = parse(src).expect("parse failed");
@@ -1224,19 +899,6 @@ fn semantic_simple_add() {
     } else {
         panic!("expected let statement");
     }
-}
-
-#[test]
-fn semantic_type_error() {
-    let src = "module InvalidArithmetic { fn bad() { let a = 1 + \"hi\"; } }";
-    let prog = parse(src).expect("parse failed");
-    let err = analyze(&prog).unwrap_err();
-    assert!(
-        err.message()
-            .contains("operator Add is not defined for int and string"),
-        "{}",
-        err.message()
-    );
 }
 
 #[test]
@@ -1272,23 +934,6 @@ fn compile_and_run_add() {
 }
 
 #[test]
-fn state_allocations_do_not_clobber_params() {
-    let src = r#"
-        seiyaku StateAllocation {
-            state StateMap<int, int> values;
-            fn id(int x) -> int { return x; }
-            view fn main() -> int { return id(42); }
-        }
-    "#;
-    let code = Compiler::new().compile_source(src).expect("compile failed");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "main");
-    vm.run().expect("execution failed");
-    assert_eq!(common::decode_i64_register(&vm, 10), 42);
-}
-
-#[test]
 fn compile_builtin_create_nfts_and_set_detail() {
     let src = "seiyaku CanonicalHostCalls { kotoage fn main() authorize(\"Admin\") { ledger::nft::create_for_all_users(); ledger::account::set_detail(account: context::authority(), key: Name::parse(\"cursor\"), value: Json::parse(\"{\\\"query\\\":\\\"sc_dummy\\\",\\\"cursor\\\":1}\")); } }";
     let code = test_compiler().compile_source(src).expect("compile failed");
@@ -1310,31 +955,11 @@ fn compile_builtin_create_nfts_and_set_detail() {
 }
 
 #[test]
-fn statement_call_sugar_is_rejected() {
-    for src in [
-        "seiyaku C { fn f() { call helper(); } fn helper() {} }",
-        "seiyaku C { fn f() { call 1; } }",
-    ] {
-        let err = parse(src).expect_err("statement-level call sugar must be rejected");
-        assert!(err.contains("call"), "unexpected parse error: {err}");
-    }
-}
-
-#[test]
 fn pointer_constructors_accept_string_variables() {
     // Use variables bound to string literals; constructors should work
-    let src = r#"
-        seiyaku PointerConstructors {
-          kotoage fn main() authorize("PointerConstructors") {
-            let did = "wonderland.universal";
-            let aid = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
-            let key = "cursor";
-            let val = "{\"query\":\"sc_dummy\",\"cursor\":1}";
-            ledger::account::set_detail(account: AccountId::parse(aid), key: Name::parse(key), value: Json::parse(val));
-            ledger::domain::transfer(source: context::authority(), domain: DomainId::parse(did), destination: AccountId::parse(aid));
-          }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/pointer_constructors_accept_string_variables_01.ko"
+    );
     let code = ivm::KotodamaCompiler::new()
         .compile_source(src)
         .expect("compile pointer from vars");
@@ -1355,216 +980,6 @@ fn pointer_constructors_accept_string_variables() {
 }
 
 #[test]
-fn pointer_constructors_reject_implicit_conversions_and_method_aliases() {
-    for source in [
-        r#"seiyaku C { fn f(bytes value) { let _x = AccountId::parse(value); } }"#,
-        r#"seiyaku C { fn f(bytes value) { let _x = Json::parse(value); } }"#,
-        r#"seiyaku C { fn f(bytes value) { let _x = Name::parse(value); } }"#,
-        r#"seiyaku C { fn f(Name value) { let _x = Name::parse(value); } }"#,
-        r#"seiyaku C { fn f(string value) { let _x = value.account_id(); } }"#,
-        r#"seiyaku C { fn f(string value) { let _x = value.name(); } }"#,
-        r#"seiyaku C { fn f(string value) { let _x = value.json(); } }"#,
-        r#"seiyaku C { fn f(bytes value) { let _x = value.blob(); } }"#,
-        r#"seiyaku C { fn f(bytes value) { let _x = value.norito_bytes(); } }"#,
-        r#"seiyaku C { fn f() { let _x = blob("raw"); } }"#,
-        r#"seiyaku C { fn f() { let _x = norito_bytes("raw"); } }"#,
-    ] {
-        let error = Compiler::new()
-            .compile_source(source)
-            .expect_err("non-canonical pointer conversion must be rejected");
-        assert!(
-            error.contains("expects string")
-                || error.contains("method aliases were removed")
-                || error.contains("compiler-internal")
-                || error.contains("unknown function or builtin"),
-            "unexpected error: {error}"
-        );
-    }
-}
-
-#[test]
-fn triple_nested_struct_field_access() {
-    // Deeply nested struct fields: d.c.b.a.x
-    let src = r#"
-        seiyaku NestedStructFields {
-        struct A { int x }
-        struct B { A a }
-        struct C { B b }
-        struct D { C c }
-        view fn f() -> int {
-            let a = A { x: 5 };
-            let b = B { a };
-            let c = C { b };
-            let d = D { c };
-            return d.c.b.a.x;
-        }
-        }
-    "#;
-    let code = ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile triple nested access");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "f");
-    vm.run().expect("execute");
-    assert_eq!(common::decode_i64_register(&vm, 10), 5);
-}
-
-#[test]
-fn triple_nested_struct_field_mixed_named_numeric_access() {
-    // Mixed access: d.c.0.a.x where D { (B, int) c }
-    let src = r#"
-        seiyaku MixedStructTupleFields {
-        struct A { int x }
-        struct B { A a }
-        struct D { (B, int) c }
-        view fn f() -> int {
-            let a = A { x: 7 };
-            let b = B { a };
-            let d = D { c: (b, 99) };
-            return d.c.0.a.x;
-        }
-        }
-    "#;
-    let code = ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile mixed named/numeric access");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "f");
-    vm.run().expect("execute");
-    assert_eq!(common::decode_i64_register(&vm, 10), 7);
-}
-
-#[test]
-fn invalid_numeric_on_struct_reports_error() {
-    let src = r#"
-        module InvalidStructIndex {
-        struct A { int x }
-        fn f() { let a = A { x: 1 }; let v = a.0; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(err.message().contains("unknown field '0' on struct A"));
-}
-
-#[test]
-fn invalid_named_on_tuple_reports_error() {
-    let src = r#"
-        module InvalidTupleField {
-        fn f() { let t = (1,2); let v = t.a; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(err.message().contains("unknown field 'a' on tuple"));
-}
-
-#[test]
-fn invalid_numeric_tuple_index_reports_error() {
-    let src = r#"
-        module InvalidTupleIndex {
-        fn f() { let t = (1,2); let v = t.3; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(err.message().contains("tuple index 3 out of bounds"));
-}
-
-#[test]
-fn tuple_index_on_non_tuple_reports_type() {
-    let src = r#"
-        module InvalidStructTupleIndex {
-        struct A { int x }
-        fn f() { let s = A { x: 1 }; let v = s.0; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(
-        err.message()
-            .contains("tuple index on non-tuple type struct A")
-    );
-}
-
-#[test]
-fn tuple_index_on_non_tuple_int_reports_type() {
-    let src = r#"
-        module InvalidScalarTupleIndex {
-        fn f() { let n = 1; let v = n.0; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(err.message().contains("tuple index on non-tuple type int"));
-}
-
-#[test]
-fn unknown_field_on_struct_reports_available_fields() {
-    let src = r#"
-        module UnknownStructField {
-        struct A { int x, int y }
-        fn f() { let a = A { x: 1, y: 2 }; let v = a.z; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(
-        err.message()
-            .contains("unknown field 'z' on struct A (available: x, y)")
-    );
-}
-
-#[test]
-fn invalid_named_on_non_struct_reports_error() {
-    let src = r#"
-        module InvalidScalarField {
-        fn f() { let n = 1; let v = n.foo; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(err.message().contains("unknown field 'foo' on type int"));
-}
-
-#[test]
-fn invalid_indexing_on_non_map_reports_error() {
-    let src = r#"
-        module InvalidStructIndexing {
-        struct A { int x }
-        fn f() { let a = A { x: 1 }; let v = a[0]; }
-        }
-    "#;
-    let prog = parse(src).expect("parse ok");
-    let err = analyze(&prog).expect_err("expected error");
-    assert!(
-        err.message()
-            .contains("indexing not supported on this type")
-    );
-}
-
-#[test]
-fn method_call_sugar_receiver_and_arg() {
-    // a.method(b) sugar: receiver prepended as first arg
-    let src = r#"
-        seiyaku MethodCallSugar {
-        fn add(int x, int y) -> int { return x + y; }
-        view fn main() -> int { return (5).add(7); }
-        }
-    "#;
-    let code = ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect("compile method sugar");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "main");
-    vm.run().expect("execute");
-    assert_eq!(common::decode_i64_register(&vm, 10), 12);
-}
-
-#[test]
 fn semantic_type_enforcement_for_typed_syscalls() {
     use ivm::kotodama::parser::parse;
     // Wrong types should fail
@@ -1575,74 +990,6 @@ fn semantic_type_enforcement_for_typed_syscalls() {
     assert!(analyze(&bad).is_err());
     let bad2 = parse("module InvalidDetail { fn f() { ledger::account::set_detail(account: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), key: Json::parse(\"1\"), value: Name::parse(\"k\")); } }").unwrap();
     assert!(analyze(&bad2).is_err());
-}
-
-#[test]
-fn range_end_less_than_start_rejected() {
-    let src = r#"
-        seiyaku InvalidStateRange {
-            state StateMap<int, int> values;
-            fn f() { for (key, value) in values.range(5, 2) { let seen = value; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let err = analyze(&prog).expect_err("expected end<start rejection");
-    assert!(err.message().contains("end >= start"));
-}
-
-#[test]
-fn range_non_integer_args_rejected() {
-    let src = r#"
-        seiyaku InvalidStateRangeTypes {
-            state StateMap<int, int> values;
-            fn f() { for (key, value) in values.range("a", "b") { let seen = value; } }
-        }
-    "#;
-    let prog = parse(src).expect("parse");
-    let err = analyze(&prog).expect_err("expected non-integer rejection");
-    assert!(err.message().contains("range(start, end)"));
-}
-
-#[test]
-fn dynamic_state_map_take_is_rejected() {
-    let src = r#"
-        seiyaku DynamicTake {
-        state StateMap<int, int> values;
-        fn bounded_take_sum(int n) -> int {
-            var acc = 0;
-            for (key, value) in values.take(n) { acc = acc + value; }
-            return acc;
-        }
-        }
-    "#;
-    let err = ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect_err("dynamic state-map bounds must be rejected");
-    assert!(
-        err.contains("E_UNBOUNDED_ITERATION") && err.contains("literal"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn dynamic_state_map_range_is_rejected() {
-    let src = r#"
-        seiyaku DynamicRange {
-        state StateMap<int, int> values;
-        fn bounded_range_sum(int start, int end) -> int {
-            var acc = 0;
-            for (key, value) in values.range(start, end) { acc = acc + value; }
-            return acc;
-        }
-        }
-    "#;
-    let err = ivm::KotodamaCompiler::new()
-        .compile_source(src)
-        .expect_err("dynamic state-map bounds must be rejected");
-    assert!(
-        err.contains("E_UNBOUNDED_ITERATION") && err.contains("literal"),
-        "unexpected error: {err}"
-    );
 }
 
 #[test]
@@ -1657,18 +1004,6 @@ fn compile_typed_nft_syscalls() {
     let has = |imm: u8| code_bytes.windows(4).any(|w| w == pat(imm));
     assert!(has(syscalls::SYSCALL_NFT_MINT_ASSET as u8));
     assert!(has(syscalls::SYSCALL_NFT_TRANSFER_ASSET as u8));
-}
-
-#[test]
-fn compile_and_run_modulo() {
-    // Return a % b
-    let src = "seiyaku Modulo { view fn main() -> int { return 17 % 5; } }";
-    let code = Compiler::new().compile_source(src).expect("compile modulo");
-    let mut vm = ivm::IVM::new(u64::MAX);
-    vm.load_program(&code).unwrap();
-    common::select_kotodama_entrypoint(&mut vm, &code, "main");
-    vm.run().expect("execute");
-    assert_eq!(common::decode_i64_register(&vm, 10), 17 % 5);
 }
 
 #[test]
@@ -1722,25 +1057,9 @@ fn manifest_code_hash_reflects_literals() {
 fn manifest_includes_entrypoints_and_features() {
     use iroha_data_model::smart_contract::manifest::EntryPointKind;
 
-    let src = r#"
-        seiyaku Demo {
-            state int counter;
-
-            hajimari() {
-                counter = 0;
-            }
-
-            kotoage fn run() authorize("Admin") {
-                let current = counter;
-                let next = current + 1;
-                if current > 0 {
-                    debug::info("counter tick");
-                } else {
-                    debug::info("counter fresh");
-                }
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/manifest_includes_entrypoints_and_features_01.ko"
+    );
     let (code, manifest) = Compiler::new()
         .compile_source_with_manifest(src)
         .expect("compile manifest with entrypoints");
@@ -1772,17 +1091,9 @@ fn manifest_includes_entrypoints_and_features() {
 fn manifest_includes_trigger_descriptors() {
     use iroha_data_model::{events::EventFilterBox, trigger::action::Repeats};
 
-    let src = r#"
-        seiyaku Demo {
-            kotoage fn run() authorize("Trigger") {}
-
-            trigger wake -> run {
-                on time pre_commit;
-                repeats 2;
-                metadata { tag: "alpha"; }
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/manifest_includes_trigger_descriptors_01.ko"
+    );
     let (_code, manifest) = Compiler::new()
         .compile_source_with_manifest(src)
         .expect("compile manifest with triggers");
@@ -1807,16 +1118,9 @@ fn manifest_includes_isi_access_hints_for_static_targets() {
     };
 
     let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-    let src = r#"
-        seiyaku StaticAssetAccess {
-        kotoage fn main() authorize("MintAndBurn") {
-            let acc = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
-            let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
-            ledger::asset::mint(account: acc, asset_definition: asset, amount: 1);
-            ledger::asset::burn(account: acc, asset_definition: asset, amount: 1);
-        }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/manifest_includes_isi_access_hints_for_static_targets_01.ko"
+    );
     let (_code, manifest) = Compiler::new()
         .compile_source_with_manifest(src)
         .expect("compile manifest with ISI hints");
@@ -1859,17 +1163,9 @@ fn manifest_includes_isi_access_hints_for_static_targets() {
 
 #[test]
 fn production_manifest_accepts_authority_placeholder_isi_access() {
-    let src = r#"
-        seiyaku AuthorityDomainTransfer {
-        kotoage fn main() authorize("TransferDomain") {
-            ledger::domain::transfer(
-                source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-                domain: DomainId::parse("wonderland.universal"),
-                destination: context::authority(),
-            );
-        }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/production_manifest_accepts_authority_placeholder_isi_access_01.ko"
+    );
     let (_code, manifest) = Compiler::new()
         .compile_source_with_manifest(src)
         .expect("production compile must accept authority placeholder access");
@@ -1909,13 +1205,9 @@ fn production_manifest_accepts_authority_placeholder_isi_access() {
 
 #[test]
 fn production_manifest_accepts_parameter_dependent_isi_access_with_coarse_hints() {
-    let src = r#"
-        seiyaku Test {
-            kotoage fn move(AccountId from, AccountId to, AssetDefinitionId asset, quantity amount, DataSpaceId space) authorize("Admin") {
-                ledger::asset::transfer(source: from, destination: to, asset_definition: asset, amount: amount, dataspace: space);
-            }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/production_manifest_accepts_parameter_dependent_isi_access_with_coarse_hints_01.ko"
+    );
     let (_code, manifest) = Compiler::new()
         .compile_source_with_manifest(src)
         .expect("parameter-dependent asset transfers have bounded coarse hints");
@@ -1967,90 +1259,16 @@ fn source_localization_blocks_are_rejected() {
 }
 
 #[test]
-fn lexer_block_comments_and_number_literals() {
-    // Block comments and hex/binary/underscored numbers
-    let src = r#"
-        module Literals {
-          fn f() {
-            /* comment */
-            let a = 0x10;
-            let b = 0b1010;
-            let c = 10_000;
-          }
-        }
-    "#;
-    let prog = parse(src).expect("parse with comments and literals");
-    let _typed = analyze(&prog).expect("analyze literals");
-}
-
-#[test]
-fn compound_assignments_typecheck() {
-    // x +=, -=, *=, /=, %= should typecheck and rebind SSA name
-    let src = r#"module Compound { fn f() { var x = 1; x += 2; x *= 3; x /= 2; x %= 2; } }"#;
-    let prog = parse(src).expect("parse compound assigns");
-    let _typed = analyze(&prog).expect("analyze compound assigns");
-}
-
-#[test]
 fn canonical_host_calls_typecheck_and_removed_map_does_not() {
-    let src = r#"
-        seiyaku Transfer {
-          kotoage fn f() authorize("Admin") {
-            ledger::asset::transfer(source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), destination: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1, dataspace: DataSpaceId::parse("0"));
-          }
-        }
-    "#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/canonical_host_calls_typecheck_and_removed_map_does_not_01.ko"
+    );
     let prog = parse(src).expect("parse ledger::asset::transfer");
     analyze(&prog).expect("analyze ledger::asset::transfer");
 
     let src2 = "module RemovedMap { fn make() -> int { return std::map::new(); } }";
     let prog2 = parse(src2).expect("parse std::map::new");
     analyze(&prog2).expect_err("in-memory map constructors are removed from V1");
-}
-
-#[test]
-fn indirect_sensitive_calls_require_permission() {
-    let src = r#"
-        seiyaku Permission {
-          fn helper() {
-            ledger::asset::transfer(source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), destination: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"), asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), amount: 1, dataspace: DataSpaceId::parse("0"));
-        }
-
-        kotoage fn public_entry() {
-            helper();
-        }
-        }
-    "#;
-    let err = Compiler::new().compile_source(src).unwrap_err();
-    assert!(
-        err.contains("authorize"),
-        "expected authorization error, got {err}"
-    );
-}
-
-#[test]
-fn while_loops_are_rejected_in_v1() {
-    let src = r#"
-        seiyaku Counter {
-            state int counter;
-
-            hajimari() {
-                counter = 0;
-            }
-
-            kotoage fn bump(int times) authorize("Admin") {
-                var i = 0;
-                while i < times {
-                    counter = counter + 1;
-                    i = i + 1;
-                }
-            }
-        }
-    "#;
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("while loops must be rejected");
-    assert!(error.contains("while"), "unexpected error: {error}");
 }
 
 #[test]
@@ -2080,14 +1298,9 @@ fn nested_ternary_types() {
 
 #[test]
 fn build_options_control_header_and_source_meta_is_unavailable() {
-    let src = r#"
-seiyaku MyC {
-  hajimari() {
-    let _digest = crypto::iroha_hash(b"build-options");
-    let a = 1;
-  }
-}
-"#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/build_options_control_header_and_source_meta_is_unavailable_01.ko"
+    );
     let code = Compiler::new_with_options(ivm::kotodama::compiler::CompilerOptions {
         max_cycles: 1234,
         ..Default::default()
@@ -2113,17 +1326,9 @@ fn removed_in_memory_map_indexing_is_rejected() {
 
 #[test]
 fn branch_lowering_uses_compact_conditional_and_one_relaxed_transfer() {
-    let src = r#"
-seiyaku Branches {
-    view fn branch(bool b) -> int {
-        if b {
-            return 1;
-        } else {
-            return 2;
-        }
-    }
-}
-"#;
+    let src = include_str!(
+        "fixtures/kotodama_integration_v1/branch_lowering_uses_compact_conditional_and_one_relaxed_transfer_01.ko"
+    );
     let (code, _manifest, report) = Compiler::new()
         .compile_source_with_manifest_and_report(src)
         .expect("compile simple branch");
@@ -2212,15 +1417,6 @@ fn compile_poseidon2_and_assert_eq() {
 }
 
 #[test]
-fn compile_pubkgen_and_valcom() {
-    let src = "seiyaku Commitments { view fn main() -> (int, int) { let p = crypto::pubkgen(9); let c = crypto::valcom(left: 9, right: 4); return (p, c); } }";
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("toy public-key and public scalar commitment APIs must fail closed");
-    assert!(error.contains("crypto::pubkgen"));
-}
-
-#[test]
 fn public_scalar_valcom_is_rejected_even_without_pubkgen() {
     let src = "module Commitment { fn main(int a, int b) -> int { return crypto::valcom(left: a, right: b); } }";
     let error = Compiler::new_with_options(CompilerOptions {
@@ -2292,80 +1488,6 @@ fn typed_json_access_spills_are_handled() {
         .expect("spawn typed Json spill test")
         .join()
         .expect("typed Json spill test thread");
-}
-
-#[test]
-fn raw_json_codec_aliases_are_rejected() {
-    let src = r#"
-        seiyaku RemovedCodecAliases {
-            view fn main(bytes payload) -> Json {
-                return decode_json(payload);
-            }
-        }
-    "#;
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("raw JSON codec aliases are not part of Kotodama V1");
-    assert!(
-        error.contains("decode_json") || error.contains("unknown"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn compile_and_run_poseidon_register_forms() {
-    let src = r#"
-seiyaku PoseidonForms {
-    view fn main() -> (int, int) {
-        let pair = crypto::poseidon2(left: 123456789, right: 987654321);
-        let sextet = crypto::poseidon6(a: 3, b: 5, c: 8, d: 13, e: 21, f: 34);
-        return (pair, sextet);
-    }
-}
-"#;
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("truncated Poseidon register forms must remain VM-internal");
-    assert!(error.contains("crypto::poseidon2") || error.contains("crypto::poseidon6"));
-}
-
-#[test]
-fn unbounded_state_map_iteration_is_rejected() {
-    let src = r#"
-        seiyaku UnboundedStateIteration {
-            state StateMap<int, int> values;
-            view fn f() { for (key, value) in (values) { let seen = value; } }
-        }
-    "#;
-    let err = Compiler::new().compile_source(src).unwrap_err();
-    assert!(
-        err.contains("StateMap iteration requires `.take(N)` or `.range(start, end)`"),
-        "{err}"
-    );
-}
-
-#[test]
-fn unbounded_state_map_iteration_cannot_infer_a_limit() {
-    let src = r#"
-        seiyaku MissingStateIterationLimit {
-            state StateMap<int, int> values;
-            view fn sum() { for (key, value) in (values) { let seen = key; } }
-        }
-    "#;
-    let err = Compiler::new().compile_source(src).unwrap_err();
-    assert!(
-        err.contains("StateMap iteration requires `.take(N)` or `.range(start, end)`"),
-        "{err}"
-    );
-}
-
-#[test]
-fn map_new_is_rejected_in_v1() {
-    let src = "module RemovedMap { fn make() -> int { return Map::new(); } }";
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("in-memory Map allocation must not compile in V1");
-    assert!(error.contains("Map"), "unexpected error: {error}");
 }
 
 #[test]
@@ -2563,13 +1685,7 @@ fn parse_burn_asset_builtin() {
 #[test]
 fn parse_register_asset_builtin() {
     use ivm::kotodama::ir::Instr;
-    let src = r#"
-        module RegisterAssetHelpers {
-            fn f() {
-                ledger::asset::register(asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"), name: "X", scale: 1, mintable: 0);
-            }
-        }
-    "#;
+    let src = include_str!("fixtures/kotodama_integration_v1/parse_register_asset_builtin_01.ko");
     let prog = parse(src).expect("parse failed");
     let typed = analyze(&prog).expect("semantic analysis failed");
     let ir = ivm::kotodama::ir::lower(&typed).expect("lower");
@@ -2584,19 +1700,7 @@ fn parse_register_asset_builtin() {
 #[test]
 fn parse_create_new_asset_builtin() {
     use ivm::kotodama::ir::Instr;
-    let src = r#"
-        module CreateAssetHelpers {
-            fn f() {
-                ledger::asset::create(
-                    asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
-                    name: "X",
-                    scale: 1,
-                    owner: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-                    mintable: 0
-                );
-            }
-        }
-    "#;
+    let src = include_str!("fixtures/kotodama_integration_v1/parse_create_new_asset_builtin_01.ko");
     let prog = parse(src).expect("parse failed");
     let typed = analyze(&prog).expect("semantic analysis failed");
     let ir = ivm::kotodama::ir::lower(&typed).expect("lower");
@@ -2605,21 +1709,6 @@ fn parse_create_new_asset_builtin() {
         instrs
             .iter()
             .any(|i| matches!(i, Instr::CreateNewAsset { .. }))
-    );
-}
-
-#[test]
-fn parse_register_asset_rejects_bare_name_literal() {
-    let src = r#"
-        module InvalidAssetRegistration {
-            fn f() { ledger::asset::register(asset_definition: "x", name: "X", scale: 1, mintable: 0); }
-        }
-    "#;
-    let prog = parse(src).expect("parse failed");
-    let err = analyze(&prog).expect_err("bare asset names should be rejected");
-    assert!(
-        err.message().contains("AssetDefinitionId"),
-        "unexpected semantic error: {err:?}"
     );
 }
 
@@ -2680,40 +1769,10 @@ fn compile_kotodama_samples_supported() {
 }
 
 #[test]
-fn compile_unary_ops() {
-    let src = "seiyaku UnaryOps { view fn f(int a, bool b) { let c = -a; let d = !b; } }";
-    Compiler::new()
-        .compile_source(src)
-        .expect("compile unary ops");
-}
-
-#[test]
-fn in_memory_map_methods_are_rejected() {
-    let src = r#"
-        module RemovedMapMethods {
-            fn f(Map<int, int> m) {
-                let a = m.contains(1);
-                let b = m.ensure(2);
-            }
-        }
-    "#;
-    let prog = parse(src).expect("parse map methods");
-    let error = analyze(&prog).expect_err("in-memory Map methods must be rejected");
-    assert!(
-        error.message().contains("Map"),
-        "unexpected error: {error:?}"
-    );
-}
-
-#[test]
 fn ir_lower_contains_method_state_map() {
     use ivm::kotodama::ir::Instr;
-    let src = r#"
-        seiyaku StateContains {
-            state StateMap<int, int> m;
-            view fn f(int k) -> bool { return m.contains(k); }
-        }
-    "#;
+    let src =
+        include_str!("fixtures/kotodama_integration_v1/ir_lower_contains_method_state_map_01.ko");
     let prog = parse(src).expect("parse contains");
     let typed = analyze(&prog).expect("analyze contains");
     let ir = ivm::kotodama::ir::lower(&typed).expect("lower");
@@ -2735,51 +1794,9 @@ fn ir_lower_contains_method_state_map() {
 }
 
 #[test]
-fn ephemeral_keys_take2_helper_is_rejected() {
-    let src = r#"
-        module RemovedMapIteration {
-            fn g(Map<int, int> m) -> int { return keys_take2(m, 0, 1); }
-        }
-    "#;
-    let prog = parse(src).expect("parse keys_take2");
-    let error = analyze(&prog).expect_err("ephemeral map helpers must be rejected");
-    assert!(
-        error.message().contains("Map"),
-        "unexpected error: {error:?}"
-    );
-}
-
-#[test]
-fn ephemeral_keys_values_take2_helper_is_rejected() {
-    let src = r#"
-        module RemovedMapEntries {
-            fn f(Map<int, int> m) {
-                let t = std::map::keys_values_take2(m, 0, 1);
-                let a = t.0;
-                let b = t.1;
-            }
-        }
-    "#;
-    let prog = parse(src).expect("parse keys_values_take2");
-    let error = analyze(&prog).expect_err("ephemeral map helpers must be rejected");
-    assert!(
-        error.message().contains("Map"),
-        "unexpected error: {error:?}"
-    );
-}
-
-#[test]
 fn ir_tuple_pack_and_get_general() {
     use ivm::kotodama::ir::Instr;
-    let src = r#"
-        module Tuples {
-            fn f(int a, int b) {
-                let t = (a, b);
-                let x = t.0;
-                let y = t.1;
-            }
-        }
-    "#;
+    let src = include_str!("fixtures/kotodama_integration_v1/ir_tuple_pack_and_get_general_01.ko");
     let prog = parse(src).expect("parse tuple pack/get");
     let typed = analyze(&prog).expect("analyze tuple pack/get");
     let ir = ivm::kotodama::ir::lower(&typed).expect("lower");
@@ -2815,14 +1832,7 @@ fn ir_tuple_pack_and_get_general() {
 
 #[test]
 fn typed_vrf_syscalls_are_present() {
-    let src = r#"
-        seiyaku VrfVerification {
-            view fn main(bytes input, bytes public_key, bytes proof, bytes batch) {
-                let _out = crypto::vrf::verify(request: input);
-                let _batch = crypto::vrf::verify_batch(batch);
-            }
-        }
-    "#;
+    let src = include_str!("fixtures/kotodama_integration_v1/typed_vrf_syscalls_are_present_01.ko");
     let code = ivm::KotodamaCompiler::new()
         .compile_source(src)
         .expect("compile vrf intrinsic");
@@ -2836,24 +1846,6 @@ fn typed_vrf_syscalls_are_present() {
     };
     assert!(has(syscalls::SYSCALL_VRF_VERIFY as u8));
     assert!(has(syscalls::SYSCALL_VRF_VERIFY_BATCH as u8));
-}
-
-#[test]
-fn raw_pointer_codec_alias_is_rejected() {
-    let src = r#"
-        seiyaku RemovedPointerCodec {
-            view fn main(bytes value) {
-                let _encoded = pointer_to_norito(value);
-            }
-        }
-    "#;
-    let error = Compiler::new()
-        .compile_source(src)
-        .expect_err("raw pointer codec aliases are not part of Kotodama V1");
-    assert!(
-        error.contains("pointer_to_norito") || error.contains("unknown"),
-        "unexpected error: {error}"
-    );
 }
 
 #[test]
@@ -2927,13 +1919,4 @@ fn raw_axt_intrinsics_are_rejected() {
             || error.contains("unknown"),
         "unexpected error: {error}"
     );
-}
-
-#[test]
-fn semantic_return_value_without_declared_type_is_rejected() {
-    let src = "module ReturnMismatch { fn f() { return 1; } }";
-    let prog = parse(src).expect("parse");
-    let err = analyze(&prog).unwrap_err();
-    assert_eq!(err.code(), "K2003");
-    assert!(err.message().contains("declared return type"));
 }

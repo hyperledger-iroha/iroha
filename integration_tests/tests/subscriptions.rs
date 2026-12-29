@@ -123,6 +123,146 @@ async fn tick_block(client: &Client) -> Result<()> {
     Ok(())
 }
 
+async fn submit_instruction(client: &Client, instruction: InstructionBox) -> Result<()> {
+    let client = client.clone();
+    spawn_blocking(move || {
+        client.submit_blocking(
+            instruction,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+    })
+    .await??;
+    Ok(())
+}
+
+async fn query_subscription_state(client: &Client, nft_id: &NftId) -> Result<SubscriptionState> {
+    let client = client.clone();
+    let nft_id = nft_id.clone();
+    spawn_blocking(move || subscription_state_for_nft(&client, &nft_id)).await?
+}
+
+async fn query_asset_value(client: &Client, asset_id: &AssetId) -> Result<Quantity> {
+    let client = client.clone();
+    let asset_id = asset_id.clone();
+    spawn_blocking(move || asset_value(&client, &asset_id)).await?
+}
+
+fn subscription_poll_delay(network: &sandbox::SerializedNetwork) -> Duration {
+    std::cmp::max(
+        Duration::from_millis(200),
+        network
+            .block_cadence()
+            .checked_div(2)
+            .unwrap_or_else(|| network.block_cadence()),
+    )
+}
+
+async fn seed_subscription(
+    network: &sandbox::SerializedNetwork,
+    client: &Client,
+    plan: SubscriptionPlan,
+    state: SubscriptionState,
+    nft_id: &NftId,
+    initial_balance: &Quantity,
+    grant_transfer: bool,
+) -> Result<AssetId> {
+    let charge_def_id = match &plan.pricing {
+        SubscriptionPricing::Fixed(pricing) => pricing.asset_definition.clone(),
+        SubscriptionPricing::Usage(pricing) => pricing.asset_definition.clone(),
+    };
+    let plan_id = state.plan_id.clone();
+    let provider = state.provider.clone();
+    let subscriber = state.subscriber.clone();
+
+    for definition_id in [&charge_def_id, &plan_id] {
+        submit_instruction(
+            client,
+            Register::asset_definition(
+                AssetDefinition::numeric((*definition_id).clone())
+                    .with_name(definition_id.name().to_string()),
+            )
+            .into(),
+        )
+        .await?;
+    }
+    submit_instruction(
+        client,
+        SetKeyValue::asset_definition(
+            plan_id,
+            SUBSCRIPTION_PLAN_METADATA_KEY.parse()?,
+            Json::new(plan),
+        )
+        .into(),
+    )
+    .await?;
+
+    let asset_id = AssetId::new(charge_def_id, subscriber.clone());
+    submit_instruction(
+        client,
+        Mint::asset_quantity(initial_balance.clone(), asset_id.clone()).into(),
+    )
+    .await?;
+    if grant_transfer {
+        let subscriber_client = network
+            .peer()
+            .client_for(&subscriber, BOB_KEYPAIR.private_key().clone());
+        let permission: Permission =
+            iroha_executor_data_model::permission::asset::CanTransferAsset {
+                asset: asset_id.clone(),
+            }
+            .into();
+        submit_instruction(
+            &subscriber_client,
+            Grant::account_permission(permission, provider.clone()).into(),
+        )
+        .await?;
+    }
+
+    let mut metadata = Metadata::default();
+    metadata.insert(SUBSCRIPTION_METADATA_KEY.parse()?, Json::new(state));
+    submit_instruction(
+        client,
+        Register::nft(Nft::new(nft_id.clone(), metadata)).into(),
+    )
+    .await?;
+    submit_instruction(
+        client,
+        Transfer::nft(provider, nft_id.clone(), subscriber).into(),
+    )
+    .await?;
+    Ok(asset_id)
+}
+
+async fn register_billing_trigger(
+    client: &Client,
+    trigger_id: &TriggerId,
+    nft_id: &NftId,
+    provider: &AccountId,
+    start_time: Duration,
+) -> Result<()> {
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?,
+        Json::new(SubscriptionTriggerRef {
+            subscription_nft_id: nft_id.clone(),
+        }),
+    );
+    let action = Action::new(
+        Executable::Ivm(ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL)),
+        Repeats::Exactly(1),
+        provider.clone(),
+        TimeEventFilter::new(ExecutionTime::Schedule(TimeSchedule::starting_at(
+            start_time,
+        ))),
+    )
+    .with_metadata(metadata);
+    submit_instruction(
+        client,
+        Register::trigger(Trigger::new(trigger_id.clone(), action)).into(),
+    )
+    .await
+}
+
 async fn wait_for_invoice_status(
     client: &Client,
     nft_id: &NftId,
@@ -356,64 +496,6 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                     asset_definition: charge_def_id.clone(),
                 }),
             };
-            let plan_key: Name = SUBSCRIPTION_PLAN_METADATA_KEY.parse()?;
-            spawn_blocking({
-                let client = client.clone();
-                let plan_id = plan_id.clone();
-                let plan_key = plan_key.clone();
-                let plan = plan.clone();
-                move || {
-                    client.submit_blocking(
-                        SetKeyValue::asset_definition(plan_id, plan_key, Json::new(plan)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
-            let asset_id = AssetId::new(charge_def_id.clone(), subscriber.clone());
-            let mint_amount = initial_balance.clone();
-            spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                let amount = mint_amount;
-                move || {
-                    client.submit_blocking(
-                        Mint::asset_quantity(amount, asset_id),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            let bob_client = network
-                .peer()
-                .client_for(&subscriber, BOB_KEYPAIR.private_key().clone());
-            let transfer_permission: Permission =
-                iroha_executor_data_model::permission::asset::CanTransferAsset {
-                    asset: asset_id.clone(),
-                }
-                .into();
-            spawn_blocking({
-                let client = bob_client.clone();
-                let provider = provider.clone();
-                move || {
-                    client.submit_blocking(
-                        Grant::account_permission(transfer_permission, provider),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -428,40 +510,16 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit_blocking(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit_blocking(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
+            let asset_id = seed_subscription(
+                network,
+                &client,
+                plan,
+                subscription_state,
+                &nft_id,
+                &initial_balance,
+                true,
+            )
+            .await?;
 
             let usage_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
             let usage_action = Action::new(
@@ -494,27 +552,15 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 unit_key: unit_key.clone(),
                 delta: usage_delta.clone(),
             };
-            spawn_blocking({
-                let client = client.clone();
-                let usage_trigger_id = usage_trigger_id.clone();
-                move || {
-                    client.submit_blocking(
-                        ExecuteTrigger::new(usage_trigger_id).with_args(usage_args),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
+            submit_instruction(
+                &client,
+                ExecuteTrigger::new(usage_trigger_id)
+                    .with_args(usage_args)
+                    .into(),
+            )
+            .await?;
 
-            let usage_state = spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                move || subscription_state_for_nft(&client, &nft_id)
-            })
-            .await??;
+            let usage_state = query_subscription_state(&client, &nft_id).await?;
             assert_eq!(
                 usage_state.usage_accumulated.get(&unit_key),
                 Some(&usage_delta)
@@ -554,20 +600,13 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
             })
             .await??;
 
-            let poll_delay = std::cmp::max(
-                Duration::from_millis(200),
-                network
-                    .block_cadence()
-                    .checked_div(2)
-                    .unwrap_or_else(|| network.block_cadence()),
-            );
             let invoice = wait_for_invoice_status(
                 &client,
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Paid,
                 network.sync_timeout(),
-                poll_delay,
+                subscription_poll_delay(network),
             )
             .await?;
 
@@ -577,12 +616,7 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
             assert_eq!(invoice.period_start_ms, start_ms - period_ms);
             assert_eq!(invoice.period_end_ms, start_ms);
 
-            let billed_state = spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                move || subscription_state_for_nft(&client, &nft_id)
-            })
-            .await??;
+            let billed_state = query_subscription_state(&client, &nft_id).await?;
             assert_eq!(billed_state.status, SubscriptionStatus::Active);
             assert_eq!(billed_state.failure_count, 0);
             assert_eq!(billed_state.next_charge_ms, start_ms + period_ms);
@@ -590,12 +624,7 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
             assert_eq!(billed_state.current_period_end_ms, start_ms + period_ms);
             assert!(!billed_state.usage_accumulated.contains_key(&unit_key));
 
-            let final_balance = spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                move || asset_value(&client, &asset_id)
-            })
-            .await??;
+            let final_balance = query_asset_value(&client, &asset_id).await?;
             let expected_balance = initial_balance
                 .checked_sub(&amount)
                 .expect("balance should cover usage bill");
@@ -689,64 +718,6 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
                     asset_definition: charge_def_id.clone(),
                 }),
             };
-            let plan_key: Name = SUBSCRIPTION_PLAN_METADATA_KEY.parse()?;
-            spawn_blocking({
-                let client = client.clone();
-                let plan_id = plan_id.clone();
-                let plan_key = plan_key.clone();
-                let plan = plan.clone();
-                move || {
-                    client.submit_blocking(
-                        SetKeyValue::asset_definition(plan_id, plan_key, Json::new(plan)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
-            let asset_id = AssetId::new(charge_def_id.clone(), subscriber.clone());
-            let mint_amount = initial_balance.clone();
-            spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                let amount = mint_amount;
-                move || {
-                    client.submit_blocking(
-                        Mint::asset_quantity(amount, asset_id),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            let bob_client = network
-                .peer()
-                .client_for(&subscriber, BOB_KEYPAIR.private_key().clone());
-            let transfer_permission: Permission =
-                iroha_executor_data_model::permission::asset::CanTransferAsset {
-                    asset: asset_id.clone(),
-                }
-                .into();
-            spawn_blocking({
-                let client = bob_client.clone();
-                let provider = provider.clone();
-                move || {
-                    client.submit_blocking(
-                        Grant::account_permission(transfer_permission, provider),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -761,56 +732,14 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit_blocking(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit_blocking(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
-            let billing_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL);
-            let mut trigger_metadata = Metadata::default();
-            let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?;
-            trigger_metadata.insert(
-                trigger_ref_key,
-                Json::new(SubscriptionTriggerRef {
-                    subscription_nft_id: nft_id.clone(),
-                }),
-            );
-            let schedule = TimeSchedule::starting_at(start_time);
-            let billing_action = Action::new(
-                Executable::Ivm(billing_program),
-                Repeats::Exactly(1),
-                provider.clone(),
-                TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
+            let asset_id = seed_subscription(
+                network,
+                &client,
+                plan,
+                subscription_state,
+                &nft_id,
+                &initial_balance,
+                true,
             )
             .expect("trigger action fixture satisfies validation invariants")
             .with_metadata(trigger_metadata);
@@ -830,20 +759,13 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
             })
             .await??;
 
-            let poll_delay = std::cmp::max(
-                Duration::from_millis(200),
-                network
-                    .block_cadence()
-                    .checked_div(2)
-                    .unwrap_or_else(|| network.block_cadence()),
-            );
             let invoice = wait_for_invoice_status(
                 &client,
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Paid,
                 network.sync_timeout(),
-                poll_delay,
+                subscription_poll_delay(network),
             )
             .await?;
 
@@ -852,23 +774,13 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
             assert_eq!(invoice.period_start_ms, start_ms);
             assert_eq!(invoice.period_end_ms, start_ms + period_ms);
 
-            let billed_state = spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                move || subscription_state_for_nft(&client, &nft_id)
-            })
-            .await??;
+            let billed_state = query_subscription_state(&client, &nft_id).await?;
             assert_eq!(billed_state.status, SubscriptionStatus::Active);
             assert_eq!(billed_state.current_period_start_ms, start_ms);
             assert_eq!(billed_state.current_period_end_ms, start_ms + period_ms);
             assert_eq!(billed_state.next_charge_ms, start_ms + period_ms);
 
-            let final_balance = spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                move || asset_value(&client, &asset_id)
-            })
-            .await??;
+            let final_balance = query_asset_value(&client, &asset_id).await?;
             let expected_balance = initial_balance
                 .checked_sub(&amount)
                 .expect("balance should cover fixed bill");
@@ -963,42 +875,6 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                     asset_definition: charge_def_id.clone(),
                 }),
             };
-            let plan_key: Name = SUBSCRIPTION_PLAN_METADATA_KEY.parse()?;
-            spawn_blocking({
-                let client = client.clone();
-                let plan_id = plan_id.clone();
-                let plan_key = plan_key.clone();
-                let plan = plan.clone();
-                move || {
-                    client.submit_blocking(
-                        SetKeyValue::asset_definition(plan_id, plan_key, Json::new(plan)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
-            let asset_id = AssetId::new(charge_def_id.clone(), subscriber.clone());
-            let mint_amount = initial_balance.clone();
-            spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                let amount = mint_amount;
-                move || {
-                    client.submit_blocking(
-                        Mint::asset_quantity(amount, asset_id),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -1013,56 +889,14 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit_blocking(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit_blocking(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-
-            let billing_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL);
-            let mut trigger_metadata = Metadata::default();
-            let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?;
-            trigger_metadata.insert(
-                trigger_ref_key,
-                Json::new(SubscriptionTriggerRef {
-                    subscription_nft_id: nft_id.clone(),
-                }),
-            );
-            let schedule = TimeSchedule::starting_at(start_time);
-            let billing_action = Action::new(
-                Executable::Ivm(billing_program),
-                Repeats::Exactly(1),
-                provider.clone(),
-                TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
+            let asset_id = seed_subscription(
+                network,
+                &client,
+                plan,
+                subscription_state,
+                &nft_id,
+                &initial_balance,
+                false,
             )
             .expect("trigger action fixture satisfies validation invariants")
             .with_metadata(trigger_metadata);
@@ -1082,20 +916,13 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
             })
             .await??;
 
-            let poll_delay = std::cmp::max(
-                Duration::from_millis(200),
-                network
-                    .block_cadence()
-                    .checked_div(2)
-                    .unwrap_or_else(|| network.block_cadence()),
-            );
             let invoice = wait_for_invoice_status(
                 &client,
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Failed,
                 network.sync_timeout(),
-                poll_delay,
+                subscription_poll_delay(network),
             )
             .await?;
 
@@ -1105,12 +932,7 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
             assert_eq!(invoice.period_start_ms, start_ms - period_ms);
             assert_eq!(invoice.period_end_ms, start_ms);
 
-            let billed_state = spawn_blocking({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                move || subscription_state_for_nft(&client, &nft_id)
-            })
-            .await??;
+            let billed_state = query_subscription_state(&client, &nft_id).await?;
             assert_eq!(billed_state.status, SubscriptionStatus::PastDue);
             assert_eq!(billed_state.failure_count, 1);
             assert_eq!(
@@ -1118,12 +940,7 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                 invoice.attempted_at_ms.saturating_add(retry_backoff_ms)
             );
 
-            let final_balance = spawn_blocking({
-                let client = client.clone();
-                let asset_id = asset_id.clone();
-                move || asset_value(&client, &asset_id)
-            })
-            .await??;
+            let final_balance = query_asset_value(&client, &asset_id).await?;
             assert_eq!(final_balance, initial_balance);
 
             Ok(())

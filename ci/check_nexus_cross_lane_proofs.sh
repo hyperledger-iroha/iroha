@@ -89,7 +89,7 @@ release_gate_boundary "nexus-cross-lane-pr:harness:before" || exit $?
 run_cargo test --locked --offline -p iroha --lib \
   batch_verification_ -- --nocapture
 run_cargo test --locked --offline -p iroha --lib \
-  get_sumeragi_status_wire_rejects_ -- --nocapture
+  get_sumeragi_status_rejects_ -- --nocapture
 run_cargo test --locked --offline -p iroha --lib \
   get_cross_lane_transfer_proofs_ -- --nocapture
 IROHA_FAIL_ON_SANDBOX_SKIP=1 \

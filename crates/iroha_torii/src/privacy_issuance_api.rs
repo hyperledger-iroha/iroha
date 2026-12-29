@@ -1999,6 +1999,12 @@ pub fn bootle_lantern_issuance_router_v1(
 
 #[cfg(test)]
 mod tests {
+    macro_rules! privacy_issuance_exact_check {
+        (bool => $($args:tt)+) => { assert!($($args)+) };
+        (eq => $($args:tt)+) => { assert_eq!($($args)+) };
+        (ne => $($args:tt)+) => { assert_ne!($($args)+) };
+    }
+
     use std::{
         collections::VecDeque,
         sync::{
@@ -2288,10 +2294,7 @@ mod tests {
         ) -> Result<BootleLanternBlindIssuanceResponseV1, BootleLanternIssuerCryptoProviderErrorV1>
         {
             self.issue_calls.fetch_add(1, Ordering::SeqCst);
-            assert!(
-                !self.panic_issue.load(Ordering::SeqCst),
-                "injected issuer-provider panic"
-            );
+            privacy_issuance_exact_check!(bool => !self.panic_issue.load(Ordering::SeqCst), "injected issuer-provider panic");
             if self.reject_issue.load(Ordering::SeqCst) {
                 return Err(BootleLanternIssuerCryptoProviderErrorV1::Unavailable);
             }
@@ -2585,18 +2588,12 @@ mod tests {
         assert_eq!(valid_config().validate(), Ok(()));
         let mut zero = valid_config();
         zero.max_inflight = 0;
-        assert_eq!(
-            zero.validate(),
-            Err(BootleLanternIssuanceApiErrorV1::ConfigurationInvalid)
-        );
+        privacy_issuance_exact_check!(eq => zero.validate(), Err(BootleLanternIssuanceApiErrorV1::ConfigurationInvalid));
         let mut excessive = valid_config();
         excessive.max_inflight =
             iroha_config::parameters::defaults::torii::privacy_bootle_lantern_issuer::MAX_INFLIGHT_HARD
                 + 1;
-        assert_eq!(
-            excessive.validate(),
-            Err(BootleLanternIssuanceApiErrorV1::ConfigurationInvalid)
-        );
+        privacy_issuance_exact_check!(eq => excessive.validate(), Err(BootleLanternIssuanceApiErrorV1::ConfigurationInvalid));
     }
 
     #[test]
@@ -2604,13 +2601,7 @@ mod tests {
         let headers = exact_transport_headers(0);
         assert_eq!(validate_transport_headers_v1(&headers, 0), Ok(()));
         let issue_headers = exact_transport_headers(BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1);
-        assert_eq!(
-            validate_transport_headers_v1(
-                &issue_headers,
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            ),
-            Ok(())
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1( &issue_headers, BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ), Ok(()));
 
         for malformed in [
             "Application/X-Norito",
@@ -2621,11 +2612,7 @@ mod tests {
             let mut headers = exact_transport_headers(0);
             if let Ok(value) = HeaderValue::from_str(malformed) {
                 headers.insert(CONTENT_TYPE, value);
-                assert_eq!(
-                    validate_transport_headers_v1(&headers, 0),
-                    Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType),
-                    "accepted malformed content type {malformed:?}"
-                );
+                privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&headers, 0), Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType), "accepted malformed content type {malformed:?}");
             }
         }
 
@@ -2634,17 +2621,11 @@ mod tests {
             CONTENT_TYPE,
             HeaderValue::from_static(BOOTLE_LANTERN_ISSUANCE_CONTENT_TYPE_V1),
         );
-        assert_eq!(
-            validate_transport_headers_v1(&duplicate, 0),
-            Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&duplicate, 0), Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType));
 
         let mut encoded = exact_transport_headers(0);
         encoded.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
-        assert_eq!(
-            validate_transport_headers_v1(&encoded, 0),
-            Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&encoded, 0), Err(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType));
 
         for malformed in [
             "*/*",
@@ -2656,102 +2637,54 @@ mod tests {
                 ACCEPT,
                 HeaderValue::from_str(malformed).expect("test Accept header"),
             );
-            assert_eq!(
-                validate_transport_headers_v1(&headers, 0),
-                Err(BootleLanternIssuanceApiErrorV1::NotAcceptable),
-                "accepted noncanonical Accept {malformed:?}"
-            );
+            privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&headers, 0), Err(BootleLanternIssuanceApiErrorV1::NotAcceptable), "accepted noncanonical Accept {malformed:?}");
         }
         let mut missing_accept = exact_transport_headers(0);
         missing_accept.remove(ACCEPT);
-        assert_eq!(
-            validate_transport_headers_v1(&missing_accept, 0),
-            Err(BootleLanternIssuanceApiErrorV1::NotAcceptable)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&missing_accept, 0), Err(BootleLanternIssuanceApiErrorV1::NotAcceptable));
         let mut duplicate_accept = exact_transport_headers(0);
         duplicate_accept.append(
             ACCEPT,
             HeaderValue::from_static(BOOTLE_LANTERN_ISSUANCE_CONTENT_TYPE_V1),
         );
-        assert_eq!(
-            validate_transport_headers_v1(&duplicate_accept, 0),
-            Err(BootleLanternIssuanceApiErrorV1::NotAcceptable)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&duplicate_accept, 0), Err(BootleLanternIssuanceApiErrorV1::NotAcceptable));
 
         for malformed in ["00", "+0", " 0", "0, 0", "-1"] {
             let mut headers = exact_transport_headers(0);
             if let Ok(value) = HeaderValue::from_str(malformed) {
                 headers.insert(CONTENT_LENGTH, value);
-                assert_eq!(
-                    validate_transport_headers_v1(&headers, 0),
-                    Err(BootleLanternIssuanceApiErrorV1::InvalidRequest),
-                    "accepted noncanonical Content-Length {malformed:?}"
-                );
+                privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&headers, 0), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest), "accepted noncanonical Content-Length {malformed:?}");
             }
         }
         let mut missing_length = exact_transport_headers(0);
         missing_length.remove(CONTENT_LENGTH);
-        assert_eq!(
-            validate_transport_headers_v1(&missing_length, 0),
-            Err(BootleLanternIssuanceApiErrorV1::InvalidRequest)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&missing_length, 0), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest));
         let mut duplicate_length = exact_transport_headers(0);
         duplicate_length.append(CONTENT_LENGTH, HeaderValue::from_static("0"));
-        assert_eq!(
-            validate_transport_headers_v1(&duplicate_length, 0),
-            Err(BootleLanternIssuanceApiErrorV1::InvalidRequest)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&duplicate_length, 0), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest));
         let mut ambiguous_framing = exact_transport_headers(0);
         ambiguous_framing.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-        assert_eq!(
-            validate_transport_headers_v1(&ambiguous_framing, 0),
-            Err(BootleLanternIssuanceApiErrorV1::InvalidRequest)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&ambiguous_framing, 0), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest));
 
         let mut oversized_authorize = exact_transport_headers(0);
         oversized_authorize.insert(CONTENT_LENGTH, HeaderValue::from_static("1"));
-        assert_eq!(
-            validate_transport_headers_v1(&oversized_authorize, 0),
-            Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&oversized_authorize, 0), Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge));
         let mut oversized_issue =
             exact_transport_headers(BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1);
         oversized_issue.insert(CONTENT_LENGTH, HeaderValue::from_static("71897"));
-        assert_eq!(
-            validate_transport_headers_v1(
-                &oversized_issue,
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1( &oversized_issue, BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ), Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge));
         let mut undersized_issue =
             exact_transport_headers(BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1);
         undersized_issue.insert(CONTENT_LENGTH, HeaderValue::from_static("71895"));
-        assert_eq!(
-            validate_transport_headers_v1(
-                &undersized_issue,
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::InvalidRequest)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1( &undersized_issue, BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest));
         oversized_issue.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-        assert_eq!(
-            validate_transport_headers_v1(
-                &oversized_issue,
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::InvalidRequest),
-            "ambiguous CL/TE framing is malformed even when CL is oversized"
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1( &oversized_issue, BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ), Err(BootleLanternIssuanceApiErrorV1::InvalidRequest), "ambiguous CL/TE framing is malformed even when CL is oversized");
         let mut overflowing_length = exact_transport_headers(0);
         overflowing_length.insert(
             CONTENT_LENGTH,
             HeaderValue::from_static("184467440737095516160"),
         );
-        assert_eq!(
-            validate_transport_headers_v1(&overflowing_length, 0),
-            Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge)
-        );
+        privacy_issuance_exact_check!(eq => validate_transport_headers_v1(&overflowing_length, 0), Err(BootleLanternIssuanceApiErrorV1::PayloadTooLarge));
     }
 
     #[test]
@@ -2778,17 +2711,10 @@ mod tests {
     fn bearer_parser_accepts_only_one_canonical_nonempty_base64url_value() {
         let mut canonical = bearer_headers("Bearer YQ");
         mark_authorization_sensitive_v1(&mut canonical);
-        assert!(
-            canonical
-                .get(AUTHORIZATION)
-                .is_some_and(HeaderValue::is_sensitive)
-        );
+        privacy_issuance_exact_check!(bool => canonical .get(AUTHORIZATION) .is_some_and(HeaderValue::is_sensitive));
         let credential = parse_bearer_v1(&canonical).expect("canonical bearer");
         assert_eq!(credential.as_bytes(), b"a");
-        assert_eq!(
-            format!("{credential:?}"),
-            "BootleLanternIssuanceCredentialV1([REDACTED])"
-        );
+        privacy_issuance_exact_check!(eq => format!("{credential:?}"), "BootleLanternIssuanceCredentialV1([REDACTED])");
 
         for malformed in [
             "Bearer ",
@@ -2798,97 +2724,41 @@ mod tests {
             "Bearer Y Q",
             "Basic YQ",
         ] {
-            assert_eq!(
-                parse_bearer_v1(&bearer_headers(malformed)).unwrap_err(),
-                BootleLanternIssuanceApiErrorV1::Unauthorized,
-                "accepted malformed bearer {malformed:?}"
-            );
+            privacy_issuance_exact_check!(eq => parse_bearer_v1(&bearer_headers(malformed)).unwrap_err(), BootleLanternIssuanceApiErrorV1::Unauthorized, "accepted malformed bearer {malformed:?}");
         }
 
         let encoded_max = BOOTLE_LANTERN_ISSUANCE_AUTHENTICATION_MAX_BYTES_V1
             .div_ceil(3)
             .saturating_mul(4);
         let oversized = format!("Bearer {}", "A".repeat(encoded_max + 1));
-        assert_eq!(
-            parse_bearer_v1(&bearer_headers(&oversized)).unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::Unauthorized
-        );
+        privacy_issuance_exact_check!(eq => parse_bearer_v1(&bearer_headers(&oversized)).unwrap_err(), BootleLanternIssuanceApiErrorV1::Unauthorized);
 
         let mut duplicate = bearer_headers("Bearer YQ");
         duplicate.append(AUTHORIZATION, HeaderValue::from_static("Bearer Yg"));
         mark_authorization_sensitive_v1(&mut duplicate);
-        assert!(
-            duplicate
-                .get_all(AUTHORIZATION)
-                .iter()
-                .all(HeaderValue::is_sensitive)
-        );
-        assert_eq!(
-            parse_bearer_v1(&duplicate).unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::Unauthorized
-        );
+        privacy_issuance_exact_check!(bool => duplicate .get_all(AUTHORIZATION) .iter() .all(HeaderValue::is_sensitive));
+        privacy_issuance_exact_check!(eq => parse_bearer_v1(&duplicate).unwrap_err(), BootleLanternIssuanceApiErrorV1::Unauthorized);
     }
 
     #[tokio::test]
     async fn exact_body_collector_rejects_every_truncation_and_extension() {
         assert!(collect_exact_body_v1(Body::empty(), 0).await.is_ok());
-        assert_eq!(
-            collect_exact_body_v1(Body::from(vec![0_u8]), 0)
-                .await
-                .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::PayloadTooLarge
-        );
+        privacy_issuance_exact_check!(eq => collect_exact_body_v1(Body::from(vec![0_u8]), 0) .await .unwrap_err(), BootleLanternIssuanceApiErrorV1::PayloadTooLarge);
 
         let exact = vec![0xA5; BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1];
-        assert_eq!(
-            collect_exact_body_v1(
-                Body::from(exact.clone()),
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            )
-            .await
-            .expect("exact issue body")
-            .len(),
-            BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1
-        );
-        assert_eq!(
-            collect_exact_body_v1(
-                Body::from(exact[..exact.len() - 1].to_vec()),
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            )
-            .await
-            .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::InvalidRequest
-        );
+        privacy_issuance_exact_check!(eq => collect_exact_body_v1( Body::from(exact.clone()), BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ) .await .expect("exact issue body") .len(), BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1);
+        privacy_issuance_exact_check!(eq => collect_exact_body_v1( Body::from(exact[..exact.len() - 1].to_vec()), BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ) .await .unwrap_err(), BootleLanternIssuanceApiErrorV1::InvalidRequest);
         let extended = vec![0xA5; BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1 + 1];
-        assert_eq!(
-            collect_exact_body_v1(
-                Body::from(extended),
-                BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1,
-            )
-            .await
-            .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::PayloadTooLarge
-        );
+        privacy_issuance_exact_check!(eq => collect_exact_body_v1( Body::from(extended), BOOTLE_LANTERN_ISSUANCE_ISSUE_REQUEST_BYTES_V1, ) .await .unwrap_err(), BootleLanternIssuanceApiErrorV1::PayloadTooLarge);
     }
 
     #[test]
     fn disabled_response_is_stable_and_hardened() {
         let response = bootle_lantern_issuance_unavailable_response_v1();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            response.headers().get(CACHE_CONTROL),
-            Some(&HeaderValue::from_static(
-                "no-store, no-cache, must-revalidate"
-            ))
-        );
-        assert_eq!(
-            response.headers().get(PRAGMA),
-            Some(&HeaderValue::from_static("no-cache"))
-        );
-        assert_eq!(
-            response.headers().get(X_CONTENT_TYPE_OPTIONS),
-            Some(&HeaderValue::from_static("nosniff"))
-        );
+        privacy_issuance_exact_check!(eq => response.headers().get(CACHE_CONTROL), Some(&HeaderValue::from_static( "no-store, no-cache, must-revalidate" )));
+        privacy_issuance_exact_check!(eq => response.headers().get(PRAGMA), Some(&HeaderValue::from_static("no-cache")));
+        privacy_issuance_exact_check!(eq => response.headers().get(X_CONTENT_TYPE_OPTIONS), Some(&HeaderValue::from_static("nosniff")));
         assert!(response.headers().get(RETRY_AFTER).is_none());
     }
 
@@ -2899,57 +2769,23 @@ mod tests {
         authorization_bytes[..4].copy_from_slice(b"ILA1");
         let response = success_response_v1(authorization_bytes);
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_LENGTH),
-            Some(&HeaderValue::from_static("320"))
-        );
+        privacy_issuance_exact_check!(eq => response.headers().get(CONTENT_LENGTH), Some(&HeaderValue::from_static("320")));
         let mut issuance_bytes = vec![0_u8; BOOTLE_LANTERN_ISSUANCE_ISSUE_RESPONSE_BYTES_V1];
         issuance_bytes[..4].copy_from_slice(b"ILR1");
         let response = success_response_v1(issuance_bytes);
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_LENGTH),
-            Some(&HeaderValue::from_static("3176"))
-        );
-        assert_eq!(
-            success_response_v1(vec![
-                0_u8;
-                BOOTLE_LANTERN_ISSUANCE_AUTHORIZATION_RESPONSE_BYTES_V1
-            ])
-            .status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a correct-length authorization response with non-ILA1 magic must never leave Torii",
-        );
-        assert_eq!(
-            success_response_v1(vec![0_u8; BOOTLE_LANTERN_ISSUANCE_ISSUE_RESPONSE_BYTES_V1])
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a correct-length issuance response with non-ILR1 magic must never leave Torii",
-        );
-        assert_eq!(
-            error_response_v1(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType).status(),
-            StatusCode::UNSUPPORTED_MEDIA_TYPE
-        );
-        assert_eq!(
-            error_response_v1(BootleLanternIssuanceApiErrorV1::NotAcceptable).status(),
-            StatusCode::NOT_ACCEPTABLE
-        );
-        assert_eq!(
-            error_response_v1(BootleLanternIssuanceApiErrorV1::PayloadTooLarge).status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
+        privacy_issuance_exact_check!(eq => response.headers().get(CONTENT_LENGTH), Some(&HeaderValue::from_static("3176")));
+        privacy_issuance_exact_check!(eq => success_response_v1(vec![ 0_u8; BOOTLE_LANTERN_ISSUANCE_AUTHORIZATION_RESPONSE_BYTES_V1 ]) .status(), StatusCode::SERVICE_UNAVAILABLE, "a correct-length authorization response with non-ILA1 magic must never leave Torii",);
+        privacy_issuance_exact_check!(eq => success_response_v1(vec![0_u8; BOOTLE_LANTERN_ISSUANCE_ISSUE_RESPONSE_BYTES_V1]) .status(), StatusCode::SERVICE_UNAVAILABLE, "a correct-length issuance response with non-ILR1 magic must never leave Torii",);
+        privacy_issuance_exact_check!(eq => error_response_v1(BootleLanternIssuanceApiErrorV1::UnsupportedMediaType).status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        privacy_issuance_exact_check!(eq => error_response_v1(BootleLanternIssuanceApiErrorV1::NotAcceptable).status(), StatusCode::NOT_ACCEPTABLE);
+        privacy_issuance_exact_check!(eq => error_response_v1(BootleLanternIssuanceApiErrorV1::PayloadTooLarge).status(), StatusCode::PAYLOAD_TOO_LARGE);
         let unauthorized = error_response_v1(BootleLanternIssuanceApiErrorV1::Unauthorized);
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            unauthorized.headers().get(WWW_AUTHENTICATE),
-            Some(&HeaderValue::from_static(WWW_AUTHENTICATE_VALUE_V1))
-        );
+        privacy_issuance_exact_check!(eq => unauthorized.headers().get(WWW_AUTHENTICATE), Some(&HeaderValue::from_static(WWW_AUTHENTICATE_VALUE_V1)));
         let throttled = error_response_v1(BootleLanternIssuanceApiErrorV1::TooManyRequests);
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            throttled.headers().get(RETRY_AFTER),
-            Some(&HeaderValue::from_static("1"))
-        );
+        privacy_issuance_exact_check!(eq => throttled.headers().get(RETRY_AFTER), Some(&HeaderValue::from_static("1")));
         let throttled_bytes = throttled
             .into_body()
             .collect()
@@ -2962,10 +2798,7 @@ mod tests {
         assert!(throttled_envelope.details.is_none());
 
         let typed = error_response_v1(BootleLanternIssuanceApiErrorV1::InvalidRequest);
-        assert_eq!(
-            typed.headers().get(CONTENT_TYPE),
-            Some(&HeaderValue::from_static("application/x-norito"))
-        );
+        privacy_issuance_exact_check!(eq => typed.headers().get(CONTENT_TYPE), Some(&HeaderValue::from_static("application/x-norito")));
         let bytes = typed
             .into_body()
             .collect()
@@ -2977,10 +2810,7 @@ mod tests {
         assert_eq!(envelope.code(), "privacy_issuance_invalid_request");
 
         let unacceptable = error_response_v1(BootleLanternIssuanceApiErrorV1::NotAcceptable);
-        assert_eq!(
-            unacceptable.headers().get(CONTENT_TYPE),
-            Some(&HeaderValue::from_static("application/json"))
-        );
+        privacy_issuance_exact_check!(eq => unacceptable.headers().get(CONTENT_TYPE), Some(&HeaderValue::from_static("application/json")));
     }
 
     #[test]
@@ -2993,10 +2823,7 @@ mod tests {
             .get("bodies")
             .and_then(norito::json::Value::as_object)
             .expect("fixture bodies object");
-        assert_eq!(
-            bodies.get("pattern").and_then(norito::json::Value::as_str),
-            Some("byte-at-index-equals-index-modulo-256-with-canonical-wire-magics"),
-        );
+        privacy_issuance_exact_check!(eq => bodies.get("pattern").and_then(norito::json::Value::as_str), Some("byte-at-index-equals-index-modulo-256-with-canonical-wire-magics"),);
         let cases: [(&str, &str, usize, &[(usize, &[u8])]); 3] = [
             (
                 "authorization_response",
@@ -3025,26 +2852,14 @@ mod tests {
                 .get(name)
                 .and_then(norito::json::Value::as_object)
                 .unwrap_or_else(|| panic!("fixture body row {name}"));
-            assert_eq!(
-                row.get("wire").and_then(norito::json::Value::as_str),
-                Some(wire),
-            );
-            assert_eq!(
-                row.get("length_bytes")
-                    .and_then(norito::json::Value::as_u64),
-                u64::try_from(expected_len).ok(),
-            );
+            privacy_issuance_exact_check!(eq => row.get("wire").and_then(norito::json::Value::as_str), Some(wire),);
+            privacy_issuance_exact_check!(eq => row.get("length_bytes") .and_then(norito::json::Value::as_u64), u64::try_from(expected_len).ok(),);
             let bytes = fixture_pattern_v1(expected_len, magics);
             for (offset, magic) in magics {
                 assert_eq!(bytes.get(*offset..*offset + magic.len()), Some(*magic),);
             }
             let digest = hex::encode(Sha256::digest(&bytes));
-            assert_eq!(
-                row.get("pattern_sha256_hex")
-                    .and_then(norito::json::Value::as_str),
-                Some(digest.as_str()),
-                "fixture body row {name} digest",
-            );
+            privacy_issuance_exact_check!(eq => row.get("pattern_sha256_hex") .and_then(norito::json::Value::as_str), Some(digest.as_str()), "fixture body row {name} digest",);
         }
     }
 
@@ -3111,42 +2926,17 @@ mod tests {
             };
             let response = error_response_v1(error);
             assert_eq!(u64::from(response.status().as_u16()), status);
-            assert_eq!(
-                response
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected_media_type),
-                "fixture status {status} content type",
-            );
+            privacy_issuance_exact_check!(eq => response .headers() .get(CONTENT_TYPE) .and_then(|value| value.to_str().ok()), Some(expected_media_type), "fixture status {status} content type",);
             let expected_retry = row
                 .get("retry_after_seconds")
                 .and_then(norito::json::Value::as_u64)
                 .map(|seconds| seconds.to_string());
-            assert_eq!(
-                response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok()),
-                expected_retry.as_deref(),
-                "fixture status {status} Retry-After",
-            );
+            privacy_issuance_exact_check!(eq => response .headers() .get(RETRY_AFTER) .and_then(|value| value.to_str().ok()), expected_retry.as_deref(), "fixture status {status} Retry-After",);
             let expected_www_authenticate = row
                 .get("www_authenticate")
                 .and_then(norito::json::Value::as_str);
-            assert_eq!(
-                response
-                    .headers()
-                    .get(WWW_AUTHENTICATE)
-                    .and_then(|value| value.to_str().ok()),
-                expected_www_authenticate,
-                "fixture status {status} WWW-Authenticate",
-            );
-            assert_eq!(
-                expected_www_authenticate,
-                (status == 401).then_some(fixture_www_authenticate),
-                "only 401 may carry the canonical issuance challenge",
-            );
+            privacy_issuance_exact_check!(eq => response .headers() .get(WWW_AUTHENTICATE) .and_then(|value| value.to_str().ok()), expected_www_authenticate, "fixture status {status} WWW-Authenticate",);
+            privacy_issuance_exact_check!(eq => expected_www_authenticate, (status == 401).then_some(fixture_www_authenticate), "only 401 may carry the canonical issuance challenge",);
 
             let actual_body = response
                 .into_body()
@@ -3154,11 +2944,7 @@ mod tests {
                 .await
                 .expect("collect fixture error response")
                 .to_bytes();
-            assert_eq!(
-                actual_body.as_ref(),
-                expected_body.as_slice(),
-                "fixture status {status} body bytes",
-            );
+            privacy_issuance_exact_check!(eq => actual_body.as_ref(), expected_body.as_slice(), "fixture status {status} body bytes",);
             assert!(u64::try_from(actual_body.len()).is_ok_and(|len| len <= maximum_body_bytes));
             if expected_media_type == BOOTLE_LANTERN_ISSUANCE_CONTENT_TYPE_V1 {
                 let envelope: iroha_torii_shared::ErrorEnvelope =
@@ -3176,22 +2962,14 @@ mod tests {
         let second_permit = admission
             .try_acquire_global()
             .expect("second global permit");
-        assert_eq!(
-            admission.try_acquire_global().unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::TooManyRequests
-        );
+        privacy_issuance_exact_check!(eq => admission.try_acquire_global().unwrap_err(), BootleLanternIssuanceApiErrorV1::TooManyRequests);
 
         let fixture = native_operation_fixture();
         let first_key = validation_lease_key_v1(&fixture.authorization);
         let first_lease = admission
             .try_acquire_validation(&first_permit, first_key)
             .expect("first authorization lease");
-        assert_eq!(
-            admission
-                .try_acquire_validation(&second_permit, first_key)
-                .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::StateConflict
-        );
+        privacy_issuance_exact_check!(eq => admission .try_acquire_validation(&second_permit, first_key) .unwrap_err(), BootleLanternIssuanceApiErrorV1::StateConflict);
 
         let mut second_authorization_rng = TestRng::seeded(0x243f_6a88_85a3_08d3);
         let second_authorization =
@@ -3206,10 +2984,7 @@ mod tests {
                 &mut second_authorization_rng,
             )
             .expect("distinct authorization candidate");
-        assert_ne!(
-            second_authorization.authorization_id(),
-            fixture.authorization.authorization_id()
-        );
+        privacy_issuance_exact_check!(ne => second_authorization.authorization_id(), fixture.authorization.authorization_id());
         let second_lease = admission
             .try_acquire_validation(
                 &second_permit,
@@ -3252,13 +3027,7 @@ mod tests {
         let _lease = admission
             .try_acquire_validation(&first_permit, key)
             .expect("first request lease");
-        assert_eq!(
-            admission
-                .try_acquire_validation(&second_permit, key)
-                .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::StateConflict,
-            "request-digest substitution must not bypass the per-authorization lease"
-        );
+        privacy_issuance_exact_check!(eq => admission .try_acquire_validation(&second_permit, key) .unwrap_err(), BootleLanternIssuanceApiErrorV1::StateConflict, "request-digest substitution must not bypass the per-authorization lease");
     }
 
     #[test]
@@ -3266,18 +3035,7 @@ mod tests {
         let fixture = native_operation_fixture();
         let admission = IssuanceAdmissionV1::new(1);
         let permit = admission.try_acquire_global().expect("global permit");
-        assert_eq!(
-            bind_authenticated_issue_and_acquire_validation_lease_v1(
-                &admission,
-                &permit,
-                Err(BootleLanternIssuanceApiErrorV1::Unauthorized),
-                &fixture.authorization,
-                fixture.snapshot.committed_height,
-                16,
-            )
-            .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::Unauthorized
-        );
+        privacy_issuance_exact_check!(eq => bind_authenticated_issue_and_acquire_validation_lease_v1( &admission, &permit, Err(BootleLanternIssuanceApiErrorV1::Unauthorized), &fixture.authorization, fixture.snapshot.committed_height, 16, ) .unwrap_err(), BootleLanternIssuanceApiErrorV1::Unauthorized);
         assert_eq!(admission.validation_leases.active_count(), 0);
 
         let principal = BootleLanternIssuanceAuthenticatedPrincipalV1 {
@@ -3285,21 +3043,7 @@ mod tests {
             issued_at_height: fixture.snapshot.committed_height,
             expires_at_height: fixture.authorization.expires_at_height(),
         };
-        assert_eq!(
-            bind_authenticated_issue_and_acquire_validation_lease_v1(
-                &admission,
-                &permit,
-                Ok(BootleLanternIssuanceAuthenticatedPrincipalV1 {
-                    principal_digest: raw(0xF1),
-                    ..principal
-                }),
-                &fixture.authorization,
-                fixture.snapshot.committed_height,
-                16,
-            )
-            .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::Unauthorized
-        );
+        privacy_issuance_exact_check!(eq => bind_authenticated_issue_and_acquire_validation_lease_v1( &admission, &permit, Ok(BootleLanternIssuanceAuthenticatedPrincipalV1 { principal_digest: raw(0xF1), ..principal }), &fixture.authorization, fixture.snapshot.committed_height, 16, ) .unwrap_err(), BootleLanternIssuanceApiErrorV1::Unauthorized);
         assert_eq!(admission.validation_leases.active_count(), 0);
         let (_principal, lease) = bind_authenticated_issue_and_acquire_validation_lease_v1(
             &admission,
@@ -3325,10 +3069,7 @@ mod tests {
             let _lease = admission.try_acquire_validation(&permit, key)?;
             Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable)
         })();
-        assert_eq!(
-            result,
-            Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable)
-        );
+        privacy_issuance_exact_check!(eq => result, Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable));
         assert_eq!(admission.validation_leases.active_count(), 0);
         drop(permit);
 
@@ -3362,11 +3103,7 @@ mod tests {
             .await
             .expect("blocking operation must start before cancellation");
         task.abort();
-        assert_eq!(
-            admission.try_acquire_global().unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::TooManyRequests,
-            "request cancellation must not detach capacity from running crypto"
-        );
+        privacy_issuance_exact_check!(eq => admission.try_acquire_global().unwrap_err(), BootleLanternIssuanceApiErrorV1::TooManyRequests, "request cancellation must not detach capacity from running crypto");
 
         release_tx.send(()).expect("release blocking operation");
         let _reacquired = tokio::time::timeout(Duration::from_secs(30), async {
@@ -3388,14 +3125,7 @@ mod tests {
     async fn blocking_panic_is_contained_and_releases_global_capacity() {
         let admission = IssuanceAdmissionV1::new(1);
         let permit = admission.try_acquire_global().expect("panic-path permit");
-        assert_eq!(
-            execute_admitted_blocking_v1(permit, move |_| {
-                panic!("injected admitted blocking panic");
-            })
-            .await
-            .unwrap_err(),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => execute_admitted_blocking_v1(permit, move |_| { panic!("injected admitted blocking panic"); }) .await .unwrap_err(), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
         assert!(admission.try_acquire_global().is_ok());
     }
 
@@ -3403,22 +3133,14 @@ mod tests {
     fn registry_startup_rejects_missing_unexpected_and_stale_providers_before_resolve() {
         let config = valid_config();
         let bindings = provider_bindings();
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(&config, None, &bindings)
-                .expect_err("missing registry"),
-            BootleLanternIssuanceApiErrorV1::ProviderMissing
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve(&config, None, &bindings) .expect_err("missing registry"), BootleLanternIssuanceApiErrorV1::ProviderMissing);
 
         let unexpected = Arc::new(StartupRegistry::new(
             "hsm://iroha/privacy/unexpected-primary",
             [],
             false,
         ));
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(&config, Some(unexpected.clone()), &bindings,)
-                .expect_err("unexpected registry"),
-            BootleLanternIssuanceApiErrorV1::ProviderMismatch
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve(&config, Some(unexpected.clone()), &bindings,) .expect_err("unexpected registry"), BootleLanternIssuanceApiErrorV1::ProviderMismatch);
         assert_eq!(unexpected.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(unexpected.resolve_calls.load(Ordering::SeqCst), 0);
 
@@ -3430,11 +3152,7 @@ mod tests {
             )],
             false,
         ));
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(&config, Some(stale.clone()), &bindings)
-                .expect_err("stale registry"),
-            BootleLanternIssuanceApiErrorV1::ProviderMismatch
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve(&config, Some(stale.clone()), &bindings) .expect_err("stale registry"), BootleLanternIssuanceApiErrorV1::ProviderMismatch);
         assert_eq!(stale.qualification_calls.load(Ordering::SeqCst), 1);
         assert_eq!(stale.resolve_calls.load(Ordering::SeqCst), 0);
     }
@@ -3443,25 +3161,13 @@ mod tests {
     fn registry_qualification_and_resolve_panics_are_contained() {
         let config = valid_config();
         let bindings = provider_bindings();
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(
-                &config,
-                Some(Arc::new(PanicHandleRegistry)),
-                &bindings,
-            )
-            .expect_err("handle panic must be contained"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve( &config, Some(Arc::new(PanicHandleRegistry)), &bindings, ) .expect_err("handle panic must be contained"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
         let qualification_panic = Arc::new(StartupRegistry::new(
             config.runtime_provider_registry_handle.clone(),
             [],
             false,
         ));
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(&config, Some(qualification_panic), &bindings,)
-                .expect_err("qualification panic must be contained"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve(&config, Some(qualification_panic), &bindings,) .expect_err("qualification panic must be contained"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
 
         let expected = BootleLanternIssuanceRuntimeProviderQualificationV1::new(
             config.runtime_provider_registry_revision,
@@ -3472,11 +3178,7 @@ mod tests {
             [expected],
             false,
         ));
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(&config, Some(resolve_panic), &bindings)
-                .expect_err("resolve panic must be contained"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve(&config, Some(resolve_panic), &bindings) .expect_err("resolve panic must be contained"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
     }
 
     #[test]
@@ -3495,15 +3197,7 @@ mod tests {
             [expected, drifted],
             true,
         ));
-        assert_eq!(
-            QualifiedProviderRegistryV1::resolve(
-                &config,
-                Some(registry.clone()),
-                &provider_bindings(),
-            )
-            .expect_err("qualification drift"),
-            BootleLanternIssuanceApiErrorV1::ProviderDrift
-        );
+        privacy_issuance_exact_check!(eq => QualifiedProviderRegistryV1::resolve( &config, Some(registry.clone()), &provider_bindings(), ) .expect_err("qualification drift"), BootleLanternIssuanceApiErrorV1::ProviderDrift);
         assert_eq!(registry.qualification_calls.load(Ordering::SeqCst), 2);
         assert_eq!(registry.resolve_calls.load(Ordering::SeqCst), 1);
     }
@@ -3516,33 +3210,9 @@ mod tests {
         register_fixture_authorization(&store, fixture);
         let registry = operation_registry([]);
 
-        assert_eq!(
-            prepare_and_register_authorization_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                fixture.authorization.requester_authorization_digest(),
-                fixture.authorization.expires_at_height(),
-                u64::MAX,
-            )
-            .expect_err("four repeated identifier collisions must fail closed"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
-        assert_eq!(
-            provider.prepare_calls.load(Ordering::SeqCst),
-            usize::try_from(MAX_BOOTLE_LANTERN_AUTHORIZATION_ID_ATTEMPTS_V1)
-                .expect("fixed attempt count fits usize")
-        );
-        assert_eq!(
-            store.preflight_v1(
-                fixture.authorization.authorization_id(),
-                fixture.authorization.authorization_digest(),
-                raw(0x91),
-                fixture.snapshot.committed_height,
-            ),
-            Ok(BootleLanternIssuancePreflightV1::Fresh)
-        );
+        privacy_issuance_exact_check!(eq => prepare_and_register_authorization_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, fixture.authorization.requester_authorization_digest(), fixture.authorization.expires_at_height(), u64::MAX, ) .expect_err("four repeated identifier collisions must fail closed"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
+        privacy_issuance_exact_check!(eq => provider.prepare_calls.load(Ordering::SeqCst), usize::try_from(MAX_BOOTLE_LANTERN_AUTHORIZATION_ID_ATTEMPTS_V1) .expect("fixed attempt count fits usize"));
+        privacy_issuance_exact_check!(eq => store.preflight_v1( fixture.authorization.authorization_id(), fixture.authorization.authorization_digest(), raw(0x91), fixture.snapshot.committed_height, ), Ok(BootleLanternIssuancePreflightV1::Fresh));
     }
 
     #[test]
@@ -3561,11 +3231,7 @@ mod tests {
             u64::MAX,
         )
         .expect("one registered authorization");
-        assert_eq!(
-            BootleLanternIssuanceAuthorizationV1::decode_exact(&authorization_bytes)
-                .expect("canonical registered authorization"),
-            fixture.authorization
-        );
+        privacy_issuance_exact_check!(eq => BootleLanternIssuanceAuthorizationV1::decode_exact(&authorization_bytes) .expect("canonical registered authorization"), fixture.authorization);
 
         let first = issue_registered_request_v1(
             &IssuanceLinearizationGuardV1::provider_only(&registry),
@@ -3631,19 +3297,7 @@ mod tests {
             raw(0xD3),
         );
         let drift_registry = operation_registry([expected, drifted]);
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&drift_registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("cached response must recheck qualification before return"),
-            BootleLanternIssuanceApiErrorV1::ProviderDrift
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&drift_registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("cached response must recheck qualification before return"), BootleLanternIssuanceApiErrorV1::ProviderDrift);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 1);
     }
@@ -3659,19 +3313,7 @@ mod tests {
         register_fixture_authorization(&store, fixture);
         let registry = operation_registry([]);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("substituted provider digest"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("substituted provider digest"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 0);
         let request = BootleLanternBlindIssuanceRequestV1::decode_exact(
@@ -3679,15 +3321,7 @@ mod tests {
             u32::try_from(BLIND_ISSUANCE_REQUEST_BYTES_V1).expect("fixed request length fits u32"),
         )
         .expect("canonical fixture request");
-        assert_eq!(
-            store.preflight_v1(
-                fixture.authorization.authorization_id(),
-                fixture.authorization.authorization_digest(),
-                request.request_digest(),
-                fixture.snapshot.committed_height,
-            ),
-            Ok(BootleLanternIssuancePreflightV1::Fresh)
-        );
+        privacy_issuance_exact_check!(eq => store.preflight_v1( fixture.authorization.authorization_id(), fixture.authorization.authorization_digest(), request.request_digest(), fixture.snapshot.committed_height, ), Ok(BootleLanternIssuancePreflightV1::Fresh));
     }
 
     #[test]
@@ -3699,35 +3333,11 @@ mod tests {
         register_fixture_authorization(&store, fixture);
         let registry = operation_registry([]);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("post-claim provider failure"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("post-claim provider failure"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 1);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("failed authorization can never return to fresh"),
-            BootleLanternIssuanceApiErrorV1::StateConflict
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("failed authorization can never return to fresh"), BootleLanternIssuanceApiErrorV1::StateConflict);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 1);
     }
@@ -3741,33 +3351,9 @@ mod tests {
         register_fixture_authorization(&store, fixture);
         let registry = operation_registry([]);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("provider panic must be contained"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("provider panic must be contained"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
         provider.panic_issue.store(false, Ordering::SeqCst);
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("panic-claimed authorization must never return to fresh"),
-            BootleLanternIssuanceApiErrorV1::StateConflict
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("panic-claimed authorization must never return to fresh"), BootleLanternIssuanceApiErrorV1::StateConflict);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -3788,35 +3374,11 @@ mod tests {
         );
         let registry = operation_registry([expected, expected, expected, expected, drifted]);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&registry),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("post-claim qualification drift"),
-            BootleLanternIssuanceApiErrorV1::ProviderDrift
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&registry), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("post-claim qualification drift"), BootleLanternIssuanceApiErrorV1::ProviderDrift);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 0);
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&operation_registry([])),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("drifted claim is terminally failed"),
-            BootleLanternIssuanceApiErrorV1::StateConflict
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&operation_registry([])), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("drifted claim is terminally failed"), BootleLanternIssuanceApiErrorV1::StateConflict);
     }
 
     #[test]
@@ -3830,15 +3392,7 @@ mod tests {
             u32::try_from(BLIND_ISSUANCE_REQUEST_BYTES_V1).expect("fixed request length fits u32"),
         )
         .expect("canonical fixture request");
-        assert_eq!(
-            store.claim_v1(
-                fixture.authorization.authorization_id(),
-                fixture.authorization.authorization_digest(),
-                request.request_digest(),
-                fixture.snapshot.committed_height,
-            ),
-            Ok(BootleLanternIssuanceClaimV1::Fresh)
-        );
+        privacy_issuance_exact_check!(eq => store.claim_v1( fixture.authorization.authorization_id(), fixture.authorization.authorization_digest(), request.request_digest(), fixture.snapshot.committed_height, ), Ok(BootleLanternIssuanceClaimV1::Fresh));
         let mut response_rng = TestRng::seeded(0xa54f_f53a_5f1d_36f1);
         let mut substituted_response =
             issuer_issue_validated_blind_issuance_request_encoded_with_rng_v1(
@@ -3867,19 +3421,7 @@ mod tests {
             )
             .expect("store accepts structurally canonical request-bound response bytes");
 
-        assert_eq!(
-            issue_registered_request_v1(
-                &IssuanceLinearizationGuardV1::provider_only(&operation_registry([])),
-                &provider,
-                &store,
-                &fixture.snapshot,
-                &fixture.authorization,
-                &fixture.request_bytes,
-                u64::MAX,
-            )
-            .expect_err("corrupt cached response"),
-            BootleLanternIssuanceApiErrorV1::DurableStateUnavailable
-        );
+        privacy_issuance_exact_check!(eq => issue_registered_request_v1( &IssuanceLinearizationGuardV1::provider_only(&operation_registry([])), &provider, &store, &fixture.snapshot, &fixture.authorization, &fixture.request_bytes, u64::MAX, ) .expect_err("corrupt cached response"), BootleLanternIssuanceApiErrorV1::DurableStateUnavailable);
         assert_eq!(provider.validate_calls.load(Ordering::SeqCst), 0);
         assert_eq!(provider.issue_calls.load(Ordering::SeqCst), 0);
     }
@@ -3916,10 +3458,7 @@ mod tests {
                 ..valid
             },
         ] {
-            assert_eq!(
-                validate_authenticated_principal_v1(invalid, 10),
-                Err(BootleLanternIssuanceApiErrorV1::Unauthorized)
-            );
+            privacy_issuance_exact_check!(eq => validate_authenticated_principal_v1(invalid, 10), Err(BootleLanternIssuanceApiErrorV1::Unauthorized));
         }
     }
 
@@ -3928,82 +3467,29 @@ mod tests {
         let fixture = native_operation_fixture();
         let registry = operation_registry([]);
         let guard = IssuanceLinearizationGuardV1::provider_only(&registry);
-        assert_eq!(
-            guard.assert_current(
-                &fixture.snapshot,
-                fixture.snapshot.committed_height,
-                Some(fixture.snapshot.committed_height),
-                fixture.snapshot.committed_height,
-            ),
-            Ok(fixture.snapshot.committed_height)
-        );
-        assert_eq!(
-            guard.assert_current(
-                &fixture.snapshot,
-                fixture.snapshot.committed_height + 1,
-                None,
-                u64::MAX,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::PolicyUnavailable)
-        );
-        assert_eq!(
-            guard.assert_current(
-                &fixture.snapshot,
-                fixture.snapshot.committed_height,
-                None,
-                fixture.snapshot.committed_height - 1,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::Unauthorized)
-        );
-        assert_eq!(
-            guard.assert_current(
-                &fixture.snapshot,
-                fixture.snapshot.committed_height,
-                Some(fixture.snapshot.committed_height - 1),
-                u64::MAX,
-            ),
-            Err(BootleLanternIssuanceApiErrorV1::StateConflict)
-        );
+        privacy_issuance_exact_check!(eq => guard.assert_current( &fixture.snapshot, fixture.snapshot.committed_height, Some(fixture.snapshot.committed_height), fixture.snapshot.committed_height, ), Ok(fixture.snapshot.committed_height));
+        privacy_issuance_exact_check!(eq => guard.assert_current( &fixture.snapshot, fixture.snapshot.committed_height + 1, None, u64::MAX, ), Err(BootleLanternIssuanceApiErrorV1::PolicyUnavailable));
+        privacy_issuance_exact_check!(eq => guard.assert_current( &fixture.snapshot, fixture.snapshot.committed_height, None, fixture.snapshot.committed_height - 1, ), Err(BootleLanternIssuanceApiErrorV1::Unauthorized));
+        privacy_issuance_exact_check!(eq => guard.assert_current( &fixture.snapshot, fixture.snapshot.committed_height, Some(fixture.snapshot.committed_height - 1), u64::MAX, ), Err(BootleLanternIssuanceApiErrorV1::StateConflict));
     }
 
     #[test]
     fn authenticator_panic_is_contained_without_exposing_the_credential() {
         let credential = BootleLanternIssuanceCredentialV1::new(b"runtime-secret".to_vec());
-        assert_eq!(
-            call_authenticator_v1(
-                &PanicAuthenticator,
-                credential.as_bytes(),
-                BootleLanternIssuanceActionV1::Issue,
-                raw(0xA1),
-                10,
-            )
-            .expect_err("authenticator panic must be contained"),
-            BootleLanternIssuanceApiErrorV1::ProviderUnavailable
-        );
-        assert_eq!(
-            format!("{credential:?}"),
-            "BootleLanternIssuanceCredentialV1([REDACTED])"
-        );
+        privacy_issuance_exact_check!(eq => call_authenticator_v1( &PanicAuthenticator, credential.as_bytes(), BootleLanternIssuanceActionV1::Issue, raw(0xA1), 10, ) .expect_err("authenticator panic must be contained"), BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
+        privacy_issuance_exact_check!(eq => format!("{credential:?}"), "BootleLanternIssuanceCredentialV1([REDACTED])");
     }
 
     #[test]
     fn provider_authorization_output_must_match_every_expected_field() {
         let principal = raw(0x81);
-        assert_eq!(
-            validate_authorization_output_fields_v1(principal, 20, 36, principal, 20, 36),
-            Ok(())
-        );
+        privacy_issuance_exact_check!(eq => validate_authorization_output_fields_v1(principal, 20, 36, principal, 20, 36), Ok(()));
         for actual in [
             (raw(0x82), 20, 36),
             (principal, 19, 36),
             (principal, 20, 35),
         ] {
-            assert_eq!(
-                validate_authorization_output_fields_v1(
-                    actual.0, actual.1, actual.2, principal, 20, 36,
-                ),
-                Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable)
-            );
+            privacy_issuance_exact_check!(eq => validate_authorization_output_fields_v1( actual.0, actual.1, actual.2, principal, 20, 36, ), Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable));
         }
     }
 
@@ -4015,29 +3501,17 @@ mod tests {
             BootleLanternIssuanceStoreErrorV1::Busy,
             BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed,
         ] {
-            assert_eq!(
-                map_store_replay_error_v1(error),
-                BootleLanternIssuanceApiErrorV1::StateConflict
-            );
+            privacy_issuance_exact_check!(eq => map_store_replay_error_v1(error), BootleLanternIssuanceApiErrorV1::StateConflict);
         }
         for error in [
             BootleLanternIssuanceErrorV1::AuthorizationBindingMismatch,
             BootleLanternIssuanceErrorV1::AuthorizationWireInvalid,
             BootleLanternIssuanceErrorV1::BlindRequestWireInvalid,
         ] {
-            assert_eq!(
-                BootleLanternIssuerCryptoProviderErrorV1::from(error),
-                BootleLanternIssuerCryptoProviderErrorV1::InvalidRequest
-            );
+            privacy_issuance_exact_check!(eq => BootleLanternIssuerCryptoProviderErrorV1::from(error), BootleLanternIssuerCryptoProviderErrorV1::InvalidRequest);
         }
-        assert_eq!(
-            map_store_replay_error_v1(BootleLanternIssuanceStoreErrorV1::Corrupt),
-            BootleLanternIssuanceApiErrorV1::DurableStateUnavailable
-        );
-        assert_eq!(
-            map_provider_error_v1(BootleLanternIssuerCryptoProviderErrorV1::PolicyMismatch),
-            BootleLanternIssuanceApiErrorV1::PolicyUnavailable
-        );
+        privacy_issuance_exact_check!(eq => map_store_replay_error_v1(BootleLanternIssuanceStoreErrorV1::Corrupt), BootleLanternIssuanceApiErrorV1::DurableStateUnavailable);
+        privacy_issuance_exact_check!(eq => map_provider_error_v1(BootleLanternIssuerCryptoProviderErrorV1::PolicyMismatch), BootleLanternIssuanceApiErrorV1::PolicyUnavailable);
     }
 
     #[test]

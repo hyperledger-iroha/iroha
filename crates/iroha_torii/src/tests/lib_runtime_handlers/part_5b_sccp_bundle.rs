@@ -250,46 +250,4 @@ fn app_with_indexed_sccp_message_for_test(
     (app, message_id, artifact)
 }
 
-#[tokio::test]
-async fn sccp_bundle_endpoint_uses_exact_v2_artifact_and_authoritative_index() {
-    let (app, message_id, expected_artifact) = app_with_indexed_sccp_message_for_test(true);
-    let message_id_hex = hex::encode(message_id);
-    let bundle_response = routing::handle_v1_sccp_message_bundle(
-        Arc::clone(&app.state),
-        message_id_hex.clone(),
-        utils::ResponseFormat::Json,
-        acquire_query_admission(app.as_ref(), true)
-            .await
-            .expect("acquire bundle test admission"),
-    )
-    .await
-    .expect("indexed bundle response");
-    let bundle_bytes = axum::body::to_bytes(bundle_response.into_body(), usize::MAX)
-        .await
-        .expect("bundle body");
-    let bundle = norito::json::from_slice::<iroha_sccp::TairaSccpMessageProofV1>(&bundle_bytes)
-        .expect("typed bundle JSON");
-    assert_eq!(bundle.commitment.message_id, message_id);
-    assert!(iroha_sccp::verify_message_bundle_structure(&bundle));
-    let verified_finality =
-        iroha_sccp::verified_sccp_message_taira_finality_proof_cryptographically_self_consistent(
-            &bundle,
-        )
-        .expect("bundle carries a cryptographically self-consistent exact-v2 proof");
-    assert_eq!(verified_finality.finality_artifact, expected_artifact);
-
-    let request_error = routing::handle_v1_sccp_proof_request(
-        Arc::clone(&app.state),
-        message_id_hex,
-        utils::ResponseFormat::Json,
-        acquire_query_admission(app.as_ref(), true)
-            .await
-            .expect("acquire proof-request test admission"),
-    )
-    .await
-    .expect_err("proof request must require its historical governed route");
-    let Error::Query(ValidationFail::InternalError(message)) = request_error else {
-        panic!("unexpected missing-route error: {request_error}");
-    };
-    assert!(message.contains("retained destination binding"));
-}
+torii_logical_case!(#[tokio::test] async torii_case_0299, "sccp_bundle_endpoint_uses_exact_v2_artifact_and_authoritative_index", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "7a99c11158a460fb4204c662b46a29fb16b976dfd5541972302450c2b0572660", "46b028757bc5070dc23973672dfdc7435c31adc67c9b3ed88b3845f757f3f71c", 4 => { let (app, message_id, expected_artifact) = app_with_indexed_sccp_message_for_test(true); let message_id_hex = hex::encode(message_id); let bundle_response = routing::handle_v1_sccp_message_bundle( Arc::clone(&app.state), message_id_hex.clone(), utils::ResponseFormat::Json, acquire_query_admission(app.as_ref(), true) .await .expect("acquire bundle test admission"), ) .await .expect("indexed bundle response"); let bundle_bytes = response_bytes(bundle_response, "bundle body").await; let bundle = norito::json::from_slice::<iroha_sccp::TairaSccpMessageProofV1>(&bundle_bytes) .expect("typed bundle JSON"); assert_eq!(bundle.commitment.message_id, message_id); assert!(iroha_sccp::verify_message_bundle_structure(&bundle)); let verified_finality = iroha_sccp::verified_sccp_message_taira_finality_proof_cryptographically_self_consistent( &bundle, ) .expect("bundle carries a cryptographically self-consistent exact-v2 proof"); assert_eq!(verified_finality.finality_artifact, expected_artifact); let request_error = routing::handle_v1_sccp_proof_request( Arc::clone(&app.state), message_id_hex, utils::ResponseFormat::Json, acquire_query_admission(app.as_ref(), true) .await .expect("acquire proof-request test admission"), ) .await .expect_err("proof request must require its historical governed route"); let Error::Query(ValidationFail::InternalError(message)) = request_error else { panic!("unexpected missing-route error: {request_error}"); }; assert!(message.contains("retained destination binding")); });

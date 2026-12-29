@@ -135,10 +135,7 @@ impl PendingControlSidecarLimits {
     }
 
     fn invalid_config(store_root: &Path, message: &'static str) -> Error {
-        Error::IO(
-            std::io::Error::new(ErrorKind::InvalidInput, message),
-            store_root.to_path_buf(),
-        )
+        io_error_kind_at(&store_root, ErrorKind::InvalidInput, message)
     }
 
     const fn merge_bytes_within_limit(self, bytes: usize) -> bool {

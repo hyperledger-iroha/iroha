@@ -20,12 +20,7 @@ fn certified_lane_predecessor_rejects_nonzero_height_without_descriptor_hash() {
         session.proposal.descriptor.computed_descriptor_hash();
     session.proposal.proposal_hash = session.proposal.computed_proposal_hash();
 
-    assert!(
-        !state.certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached(
-            &session.proposal,
-        ),
-        "a nonzero predecessor height without its exact descriptor hash must fail closed",
-    );
+    state_test_check!(bool => !state.certified_lane_block_predecessor_is_applied_or_snapshot_anchored_cached( &session.proposal, ), "a nonzero predecessor height without its exact descriptor hash must fail closed",);
 }
 
 #[test]
@@ -50,12 +45,7 @@ fn autonomous_lane_predecessor_rejects_hash_only_absence_and_accepts_exact_wsv_f
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
-    assert!(
-        !state.certified_autonomous_lane_block_predecessor_is_globally_applied_cached(
-            &session.proposal,
-        ),
-        "an autonomous successor cannot treat missing economic evidence as application",
-    );
+    state_test_check!(bool => !state.certified_autonomous_lane_block_predecessor_is_globally_applied_cached( &session.proposal, ), "an autonomous successor cannot treat missing economic evidence as application",);
 
     let (key, payload) = State::encode_merge_lane_frontier_marker(AppliedMergeLaneFrontierMarker {
         version: 1,
@@ -73,12 +63,7 @@ fn autonomous_lane_predecessor_rejects_hash_only_absence_and_accepts_exact_wsv_f
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
-    assert!(
-        state.certified_autonomous_lane_block_predecessor_is_globally_applied_cached(
-            &session.proposal,
-        ),
-        "the exact replicated route/incarnation/height/hash frontier authorizes its successor",
-    );
+    state_test_check!(bool => state.certified_autonomous_lane_block_predecessor_is_globally_applied_cached( &session.proposal, ), "the exact replicated route/incarnation/height/hash frontier authorizes its successor",);
 }
 
 #[test]
@@ -113,12 +98,7 @@ fn autonomous_lane_predecessor_rejects_conflicting_or_malformed_wsv_frontier() {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
-    assert!(
-        !conflicting.certified_autonomous_lane_block_predecessor_is_globally_applied_cached(
-            &session.proposal,
-        ),
-        "a same-height conflicting descriptor must fail closed",
-    );
+    state_test_check!(bool => !conflicting.certified_autonomous_lane_block_predecessor_is_globally_applied_cached( &session.proposal, ), "a same-height conflicting descriptor must fail closed",);
 
     let mut malformed_world = World::default();
     malformed_world
@@ -129,17 +109,8 @@ fn autonomous_lane_predecessor_rejects_conflicting_or_malformed_wsv_frontier() {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
-    assert!(
-        !malformed.certified_autonomous_lane_block_predecessor_is_globally_applied_cached(
-            &session.proposal,
-        ),
-        "malformed replicated evidence must fail closed",
-    );
-    assert_eq!(
-        descriptor.previous_lane_block_height.checked_add(1),
-        Some(descriptor.lane_block_height),
-        "the negative controls must isolate evidence identity rather than continuity",
-    );
+    state_test_check!(bool => !malformed.certified_autonomous_lane_block_predecessor_is_globally_applied_cached( &session.proposal, ), "malformed replicated evidence must fail closed",);
+    state_test_check!(eq => descriptor.previous_lane_block_height.checked_add(1), Some(descriptor.lane_block_height), "the negative controls must isolate evidence identity rather than continuity",);
 }
 
 #[test]
@@ -168,8 +139,5 @@ fn ready_bearing_certificate_never_enters_ordinary_receipt_repair() {
     .expect("decode autonomous fixture bundle")
     .certified;
     assert!(autonomous.prepare_qc.payload_availability_qc.is_some());
-    assert!(
-        State::ordinary_application_receipt_repair_session(autonomous).is_none(),
-        "READY-bearing autonomous execution must wait for its exact merge-carrier receipt",
-    );
+    state_test_check!(bool => State::ordinary_application_receipt_repair_session(autonomous).is_none(), "READY-bearing autonomous execution must wait for its exact merge-carrier receipt",);
 }

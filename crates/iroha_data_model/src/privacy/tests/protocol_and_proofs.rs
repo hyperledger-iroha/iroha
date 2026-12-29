@@ -1,3 +1,15 @@
+macro_rules! privacy_protocol_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::str::FromStr as _;
 
 use hex_literal::hex;
@@ -170,55 +182,24 @@ where
         + 'static,
 {
     let derived_schema_hash = norito::core::schema_hash_for_name(schema_name);
-    assert_eq!(
-        derived_schema_hash, expected_schema_hash,
-        "permanent schema-name KAT changed for {schema_name}"
-    );
-    assert_eq!(
-        <T as norito::NoritoSerialize>::schema_hash(),
-        expected_schema_hash
-    );
-    assert_eq!(
-        <T as norito::NoritoDeserialize<'static>>::schema_hash(),
-        expected_schema_hash
-    );
+    privacy_protocol_exact_check!(eq => derived_schema_hash, expected_schema_hash, "permanent schema-name KAT changed for {schema_name}");
+    privacy_protocol_exact_check!(eq => <T as norito::NoritoSerialize>::schema_hash(), expected_schema_hash);
+    privacy_protocol_exact_check!(eq => <T as norito::NoritoDeserialize<'static>>::schema_hash(), expected_schema_hash);
 
     let legacy_type_name_hash = norito::core::type_name_schema_hash::<T>();
-    assert_ne!(
-        legacy_type_name_hash, expected_schema_hash,
-        "permanent public schema must not fall back to the Rust type name"
-    );
+    privacy_protocol_exact_check!(ne => legacy_type_name_hash, expected_schema_hash, "permanent public schema must not fall back to the Rust type name");
 
     let canonical = norito::encode_canonical(value).expect("encode permanent-schema frame");
-    assert_eq!(
-        &canonical[6..22],
-        expected_schema_hash.as_slice(),
-        "canonical frame header must carry the permanent schema identity"
-    );
-    assert_eq!(
-        norito::decode_canonical::<T>(&canonical).expect("decode permanent-schema frame"),
-        *value
-    );
+    privacy_protocol_exact_check!(eq => &canonical[6..22], expected_schema_hash.as_slice(), "canonical frame header must carry the permanent schema identity");
+    privacy_protocol_exact_check!(eq => norito::decode_canonical::<T>(&canonical).expect("decode permanent-schema frame"), *value);
 
     let mut legacy_header = canonical.clone();
     legacy_header[6..22].copy_from_slice(&legacy_type_name_hash);
-    assert!(
-        matches!(
-            norito::decode_canonical::<T>(&legacy_header),
-            Err(norito::Error::SchemaMismatch)
-        ),
-        "the pre-release Rust type-name wire must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => matches!( norito::decode_canonical::<T>(&legacy_header), Err(norito::Error::SchemaMismatch) ), "the pre-release Rust type-name wire must fail closed");
 
     let mut forged_header = canonical;
     forged_header[6] ^= 0x80;
-    assert!(
-        matches!(
-            norito::decode_canonical::<T>(&forged_header),
-            Err(norito::Error::SchemaMismatch)
-        ),
-        "an unknown schema identity must fail before payload decoding"
-    );
+    privacy_protocol_exact_check!(bool => matches!( norito::decode_canonical::<T>(&forged_header), Err(norito::Error::SchemaMismatch) ), "an unknown schema identity must fail before payload decoding");
 }
 
 #[test]
@@ -399,18 +380,12 @@ fn protocol_ids_keep_closed_norito_discriminants() {
     for (expected, protocol) in PrivacyProtocolIdV1::ALL.into_iter().enumerate() {
         let encoded = protocol.encode();
         assert_eq!(encoded, u32::try_from(expected).unwrap().to_le_bytes());
-        assert_eq!(
-            PrivacyProtocolIdV1::decode(&mut encoded.as_slice()).expect("decode protocol"),
-            protocol
-        );
+        privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::decode(&mut encoded.as_slice()).expect("decode protocol"), protocol);
     }
     let protocol_count =
         u32::try_from(PrivacyProtocolIdV1::COUNT).expect("protocol count fits u32");
     for unknown in [protocol_count, 99, u32::MAX] {
-        assert!(
-            PrivacyProtocolIdV1::decode(&mut unknown.to_le_bytes().as_slice()).is_err(),
-            "unknown protocol discriminant {unknown} must fail"
-        );
+        privacy_protocol_exact_check!(bool => PrivacyProtocolIdV1::decode(&mut unknown.to_le_bytes().as_slice()).is_err(), "unknown protocol discriminant {unknown} must fail");
     }
 }
 
@@ -465,16 +440,8 @@ fn protocol_ids_have_unique_exact_external_labels() {
     for (index, (protocol, label)) in expected.into_iter().enumerate() {
         assert_eq!(PrivacyProtocolIdV1::ALL[index], protocol);
         assert_eq!(protocol.canonical_label(), label);
-        assert_eq!(
-            PrivacyProtocolIdV1::from_canonical_label(label),
-            Some(protocol)
-        );
-        assert!(
-            PrivacyProtocolIdV1::ALL[..index]
-                .iter()
-                .all(|prior| prior.canonical_label() != label),
-            "duplicate privacy protocol label {label}"
-        );
+        privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::from_canonical_label(label), Some(protocol));
+        privacy_protocol_exact_check!(bool => PrivacyProtocolIdV1::ALL[..index] .iter() .all(|prior| prior.canonical_label() != label), "duplicate privacy protocol label {label}");
     }
 }
 
@@ -483,30 +450,15 @@ fn active_and_retired_protocol_labels_share_one_exact_reservation_namespace() {
     let mut reserved = std::collections::BTreeSet::new();
     for protocol in PrivacyProtocolIdV1::ALL {
         let label = protocol.canonical_label();
-        assert!(
-            privacy_protocol_label_is_reserved_v1(label),
-            "active label {label} must be reserved"
-        );
+        privacy_protocol_exact_check!(bool => privacy_protocol_label_is_reserved_v1(label), "active label {label} must be reserved");
         assert!(reserved.insert(label), "duplicate active label {label}");
     }
     for label in PRIVACY_RETIRED_PROTOCOL_LABELS_V1 {
-        assert!(
-            PrivacyProtocolIdV1::from_canonical_label(label).is_none(),
-            "retired label {label} must not become active"
-        );
-        assert!(
-            privacy_protocol_label_is_reserved_v1(label),
-            "retired label {label} must remain reserved"
-        );
-        assert!(
-            reserved.insert(label),
-            "retired label {label} overlaps another reservation"
-        );
+        privacy_protocol_exact_check!(bool => PrivacyProtocolIdV1::from_canonical_label(label).is_none(), "retired label {label} must not become active");
+        privacy_protocol_exact_check!(bool => privacy_protocol_label_is_reserved_v1(label), "retired label {label} must remain reserved");
+        privacy_protocol_exact_check!(bool => reserved.insert(label), "retired label {label} overlaps another reservation");
     }
-    assert_eq!(
-        reserved.len(),
-        PrivacyProtocolIdV1::COUNT + PRIVACY_RETIRED_PROTOCOL_LABELS_V1.len()
-    );
+    privacy_protocol_exact_check!(eq => reserved.len(), PrivacyProtocolIdV1::COUNT + PRIVACY_RETIRED_PROTOCOL_LABELS_V1.len());
 
     for label in reserved {
         for near_miss in [
@@ -516,10 +468,7 @@ fn active_and_retired_protocol_labels_share_one_exact_reservation_namespace() {
             format!("{label} "),
             label.to_ascii_uppercase(),
         ] {
-            assert!(
-                !privacy_protocol_label_is_reserved_v1(&near_miss),
-                "near-miss label {near_miss:?} must not alias {label:?}"
-            );
+            privacy_protocol_exact_check!(bool => !privacy_protocol_label_is_reserved_v1(&near_miss), "near-miss label {near_miss:?} must not alias {label:?}");
         }
     }
 }
@@ -549,10 +498,7 @@ fn protocol_id_parser_rejects_aliases_retired_ids_and_noncanonical_text() {
         "iroha\u{ff0f}zk-ams-v1",
         "iroh\u{0430}-zk-ams-v1",
     ] {
-        assert!(
-            PrivacyProtocolIdV1::from_canonical_label(label).is_none(),
-            "non-canonical protocol label {label:?} must fail"
-        );
+        privacy_protocol_exact_check!(bool => PrivacyProtocolIdV1::from_canonical_label(label).is_none(), "non-canonical protocol label {label:?} must fail");
     }
 }
 
@@ -562,30 +508,13 @@ fn assert_protocol_json_labels_roundtrip() {
             "{{\"protocol\":\"{}\",\"value\":null}}",
             protocol.canonical_label()
         );
-        assert_eq!(
-            norito::json::to_json(&protocol).expect("serialize protocol id"),
-            expected
-        );
-        assert_eq!(
-            norito::json::from_json::<PrivacyProtocolIdV1>(&expected)
-                .expect("deserialize protocol id"),
-            protocol
-        );
+        privacy_protocol_exact_check!(eq => norito::json::to_json(&protocol).expect("serialize protocol id"), expected);
+        privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyProtocolIdV1>(&expected) .expect("deserialize protocol id"), protocol);
 
         let limits = protocol_limits(protocol);
         let limits_json = norito::json::to_json(&limits).expect("serialize protocol limits");
-        assert!(
-            limits_json.starts_with(&format!(
-                "{{\"protocol\":\"{}\",\"limits\":",
-                protocol.canonical_label()
-            )),
-            "unexpected activation-limit label: {limits_json}"
-        );
-        assert_eq!(
-            norito::json::from_json::<PrivacyProtocolActivationLimitsV1>(&limits_json)
-                .expect("deserialize protocol limits"),
-            limits
-        );
+        privacy_protocol_exact_check!(bool => limits_json.starts_with(&format!( "{{\"protocol\":\"{}\",\"limits\":", protocol.canonical_label() )), "unexpected activation-limit label: {limits_json}");
+        privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyProtocolActivationLimitsV1>(&limits_json) .expect("deserialize protocol limits"), limits);
     }
 }
 
@@ -627,15 +556,8 @@ fn assert_proof_system_json_labels_roundtrip() {
     ];
     for (value, label) in proof_systems {
         let expected = format!("{{\"proof_system\":\"{label}\",\"value\":null}}");
-        assert_eq!(
-            norito::json::to_json(&value).expect("serialize proof-system id"),
-            expected
-        );
-        assert_eq!(
-            norito::json::from_json::<PrivacyProofSystemIdV1>(&expected)
-                .expect("deserialize proof-system id"),
-            value
-        );
+        privacy_protocol_exact_check!(eq => norito::json::to_json(&value).expect("serialize proof-system id"), expected);
+        privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyProofSystemIdV1>(&expected) .expect("deserialize proof-system id"), value);
     }
 }
 
@@ -671,14 +593,8 @@ fn assert_engine_json_labels_roundtrip() {
     ];
     for (value, label) in engines {
         let expected = format!("{{\"engine\":\"{label}\",\"value\":null}}");
-        assert_eq!(
-            norito::json::to_json(&value).expect("serialize engine id"),
-            expected
-        );
-        assert_eq!(
-            norito::json::from_json::<PrivacyEngineIdV1>(&expected).expect("deserialize engine id"),
-            value
-        );
+        privacy_protocol_exact_check!(eq => norito::json::to_json(&value).expect("serialize engine id"), expected);
+        privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyEngineIdV1>(&expected).expect("deserialize engine id"), value);
     }
 }
 
@@ -706,15 +622,8 @@ fn assert_unavailable_reason_json_labels_roundtrip() {
         ),
     ];
     for (value, expected) in unavailable {
-        assert_eq!(
-            norito::json::to_json(&value).expect("serialize unavailable reason"),
-            expected
-        );
-        assert_eq!(
-            norito::json::from_json::<PrivacyCompiledProfileUnavailableReasonV1>(expected)
-                .expect("deserialize unavailable reason"),
-            value
-        );
+        privacy_protocol_exact_check!(eq => norito::json::to_json(&value).expect("serialize unavailable reason"), expected);
+        privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyCompiledProfileUnavailableReasonV1>(expected) .expect("deserialize unavailable reason"), value);
     }
 }
 
@@ -724,19 +633,13 @@ fn privacy_public_json_labels_are_exact_and_roundtrip() {
     assert_proof_system_json_labels_roundtrip();
     assert_engine_json_labels_roundtrip();
     assert_unavailable_reason_json_labels_roundtrip();
-    assert_eq!(
-        norito::json::to_json(&PrivacyAssuranceV1::Experimental).expect("serialize assurance"),
-        "{\"assurance\":\"experimental\",\"value\":null}"
-    );
+    privacy_protocol_exact_check!(eq => norito::json::to_json(&PrivacyAssuranceV1::Experimental).expect("serialize assurance"), "{\"assurance\":\"experimental\",\"value\":null}");
     let lifecycle = PrivacyProtocolLifecycleV1::Active(PrivacyActiveLifecycleV1 {
         proposed_at_height: 1,
         activated_at_height: 2,
         state_since_height: 2,
     });
-    assert_eq!(
-        norito::json::to_json(&lifecycle).expect("serialize lifecycle"),
-        "{\"state\":\"active\",\"record\":{\"proposed_at_height\":1,\"activated_at_height\":2,\"state_since_height\":2}}"
-    );
+    privacy_protocol_exact_check!(eq => norito::json::to_json(&lifecycle).expect("serialize lifecycle"), "{\"state\":\"active\",\"record\":{\"proposed_at_height\":1,\"activated_at_height\":2,\"state_since_height\":2}}");
 }
 
 #[test]
@@ -756,10 +659,7 @@ fn privacy_public_json_rejects_aliases_case_whitespace_confusables_and_unknown_f
         "unknown",
     ] {
         let json = format!("{{\"protocol\":\"{hostile}\",\"value\":null}}");
-        assert!(
-            norito::json::from_json::<PrivacyProtocolIdV1>(&json).is_err(),
-            "hostile protocol JSON {json} must fail"
-        );
+        privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyProtocolIdV1>(&json).is_err(), "hostile protocol JSON {json} must fail");
     }
     for hostile in [
         "{\"protocol\":\"anonymous-pgc-k-out-of-n-v1\",\"value\":null,\"extra\":1}",
@@ -816,25 +716,16 @@ fn assert_capability_snapshot_json_adversaries(
     canonical: &str,
 ) {
     let unknown = canonical.replacen('{', "{\"unknown\":true,", 1);
-    assert!(
-        norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&unknown).is_err(),
-        "unknown top-level field must fail"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&unknown).is_err(), "unknown top-level field must fail");
     let duplicate = canonical.replacen('{', "{\"version\":1,", 1);
-    assert!(
-        norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&duplicate).is_err(),
-        "duplicate top-level field must fail"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&duplicate).is_err(), "duplicate top-level field must fail");
 
     let assurance_alias = canonical.replacen(
         "\"assurance\":\"experimental\"",
         "\"assurance\":\"production\"",
         1,
     );
-    assert!(
-        norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&assurance_alias).is_err(),
-        "non-Experimental assurance must fail"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&assurance_alias).is_err(), "non-Experimental assurance must fail");
 
     let pgc_profile = available_pgc_profile(snapshot);
     let parameter_json =
@@ -844,53 +735,32 @@ fn assert_capability_snapshot_json_adversaries(
         "\"parameter_id\":[1]",
         1,
     );
-    assert!(
-        norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&malformed_fixed_bytes).is_err(),
-        "wrong-length fixed bytes must fail"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&malformed_fixed_bytes).is_err(), "wrong-length fixed bytes must fail");
     let out_of_range_fixed_bytes = canonical.replacen(
         &format!("\"parameter_id\":{parameter_json}"),
         "\"parameter_id\":[256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]",
         1,
     );
-    assert!(
-        norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&out_of_range_fixed_bytes).is_err(),
-        "out-of-range fixed byte must fail"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCapabilitySnapshotV1>(&out_of_range_fixed_bytes).is_err(), "out-of-range fixed byte must fail");
 }
 
 fn assert_capability_snapshot_structural_adversaries(snapshot: PrivacyCapabilitySnapshotV1) {
     let mut missing = snapshot.clone();
     missing.protocols.pop();
-    assert!(matches!(
-        missing.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolCount { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( missing.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolCount { .. }) ));
 
     let mut duplicate_row = snapshot.clone();
     duplicate_row.protocols[2] = duplicate_row.protocols[1];
-    assert!(matches!(
-        duplicate_row.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolOrder { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( duplicate_row.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolOrder { .. }) ));
 
     let mut reordered = snapshot.clone();
     reordered.protocols.swap(0, 1);
-    assert!(matches!(
-        reordered.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolOrder { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( reordered.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolOrder { .. }) ));
 
     let mut embedded_id_mismatch = snapshot.clone();
     embedded_id_mismatch.protocols[2].compiled_profile =
         PrivacyCompiledProfileResultV1::Available(available_pgc_profile(&snapshot));
-    assert!(matches!(
-        embedded_id_mismatch.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow {
-            source: PrivacyCapabilityRowValidationErrorV1::CompiledProfileProtocolMismatch { .. },
-            ..
-        })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( embedded_id_mismatch.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow { source: PrivacyCapabilityRowValidationErrorV1::CompiledProfileProtocolMismatch { .. }, .. }) ));
 
     let mut activation_profile_mismatch = snapshot.clone();
     activation_profile_mismatch.protocols[1]
@@ -898,27 +768,13 @@ fn assert_capability_snapshot_structural_adversaries(snapshot: PrivacyCapability
         .as_mut()
         .expect("PGC activation")
         .parameter_digest = PrivacyParameterDigestV1::new(raw(250));
-    assert!(matches!(
-        activation_profile_mismatch.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow {
-            source: PrivacyCapabilityRowValidationErrorV1::ActivationProfileMismatch {
-                field: PrivacyCapabilityBindingFieldV1::ParameterDigest,
-            },
-            ..
-        })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( activation_profile_mismatch.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow { source: PrivacyCapabilityRowValidationErrorV1::ActivationProfileMismatch { field: PrivacyCapabilityBindingFieldV1::ParameterDigest, }, .. }) ));
 
     let mut unavailable_activation = snapshot;
     unavailable_activation.protocols[2].activation = Some(activation(&envelope(statement_for(
         PrivacyProtocolIdV1::VeRangeTransparentRangeV1,
     ))));
-    assert!(matches!(
-        unavailable_activation.validate(),
-        Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow {
-            source: PrivacyCapabilityRowValidationErrorV1::UnavailableActivation { .. },
-            ..
-        })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( unavailable_activation.validate(), Err(PrivacyCapabilitySnapshotValidationErrorV1::ProtocolRow { source: PrivacyCapabilityRowValidationErrorV1::UnavailableActivation { .. }, .. }) ));
 }
 
 #[test]
@@ -934,13 +790,7 @@ fn compiled_profile_catalog_roundtrips_and_has_no_governance_projection() {
     let catalog = compiled_profile_catalog();
     catalog.validate().expect("valid compiled-profile catalog");
     assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT);
-    assert!(
-        catalog
-            .protocols
-            .iter()
-            .map(|row| row.protocol_id)
-            .eq(PrivacyProtocolIdV1::ALL)
-    );
+    privacy_protocol_exact_check!(bool => catalog .protocols .iter() .map(|row| row.protocol_id) .eq(PrivacyProtocolIdV1::ALL));
 
     let archive = norito::to_bytes(&catalog).expect("encode catalog");
     let decoded: PrivacyCompiledProfileCatalogV1 =
@@ -960,22 +810,13 @@ fn compiled_profile_catalog_roundtrips_and_has_no_governance_projection() {
         "activation_state",
         "manifest_digest",
     ] {
-        assert!(
-            !json.contains(governance_field),
-            "local catalog must not project governance field {governance_field}"
-        );
+        privacy_protocol_exact_check!(bool => !json.contains(governance_field), "local catalog must not project governance field {governance_field}");
     }
 
     let unknown = json.replacen('{', "{\"committed_height\":0,", 1);
-    assert!(
-        norito::json::from_json::<PrivacyCompiledProfileCatalogV1>(&unknown).is_err(),
-        "a governance-shaped field must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCompiledProfileCatalogV1>(&unknown).is_err(), "a governance-shaped field must fail closed");
     let duplicate = json.replacen('{', "{\"version\":1,", 1);
-    assert!(
-        norito::json::from_json::<PrivacyCompiledProfileCatalogV1>(&duplicate).is_err(),
-        "duplicate top-level field must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyCompiledProfileCatalogV1>(&duplicate).is_err(), "duplicate top-level field must fail closed");
 }
 
 #[test]
@@ -984,38 +825,20 @@ fn compiled_profile_catalog_rejects_missing_duplicate_reordered_and_mutated_rows
 
     let mut missing = catalog.clone();
     missing.protocols.pop();
-    assert!(matches!(
-        missing.validate(),
-        Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolCount { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( missing.validate(), Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolCount { .. }) ));
 
     let mut duplicate = catalog.clone();
     duplicate.protocols[2] = duplicate.protocols[1];
-    assert!(matches!(
-        duplicate.validate(),
-        Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolOrder { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( duplicate.validate(), Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolOrder { .. }) ));
 
     let mut reordered = catalog.clone();
     reordered.protocols.swap(0, 1);
-    assert!(matches!(
-        reordered.validate(),
-        Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolOrder { .. })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( reordered.validate(), Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolOrder { .. }) ));
 
     let mut profile_id_mismatch = catalog.clone();
     profile_id_mismatch.protocols[2].compiled_profile =
         profile_id_mismatch.protocols[1].compiled_profile;
-    assert!(matches!(
-            profile_id_mismatch.validate(),
-            Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolRow {
-                source:
-                    PrivacyCompiledProfileCatalogRowValidationErrorV1::CompiledProfileProtocolMismatch {
-                        ..
-                    },
-                ..
-            })
-        ));
+    privacy_protocol_exact_check!(bool => matches!( profile_id_mismatch.validate(), Err(PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolRow { source: PrivacyCompiledProfileCatalogRowValidationErrorV1::CompiledProfileProtocolMismatch { .. }, .. }) ));
 
     let mut binding_mutation = catalog;
     let PrivacyCompiledProfileResultV1::Available(profile) =
@@ -1024,27 +847,14 @@ fn compiled_profile_catalog_rejects_missing_duplicate_reordered_and_mutated_rows
         panic!("PGC fixture must have a compiled profile");
     };
     profile.parameter_digest = PrivacyParameterDigestV1::new([0; 32]);
-    assert!(matches!(
-        binding_mutation.validate(),
-        Err(
-            PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolRow {
-                source: PrivacyCompiledProfileCatalogRowValidationErrorV1::CompiledProfile(
-                    PrivacyCompiledProfileSnapshotValidationErrorV1::ZeroParameterDigest
-                ),
-                ..
-            }
-        )
-    ));
+    privacy_protocol_exact_check!(bool => matches!( binding_mutation.validate(), Err( PrivacyCompiledProfileCatalogValidationErrorV1::ProtocolRow { source: PrivacyCompiledProfileCatalogRowValidationErrorV1::CompiledProfile( PrivacyCompiledProfileSnapshotValidationErrorV1::ZeroParameterDigest ), .. } ) ));
 }
 
 #[test]
 fn canonical_compiled_profile_catalog_validator_is_bounded_and_fail_closed() {
     use PrivacyCompiledProfileCatalogArchiveValidationStatusV1 as Status;
 
-    assert_eq!(
-        PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1,
-        256 * 1024
-    );
+    privacy_protocol_exact_check!(eq => PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1, 256 * 1024);
     assert_eq!(Status::Valid.code(), 0);
     assert_eq!(Status::NullPointer.code(), 1);
     assert_eq!(Status::Empty.code(), 2);
@@ -1057,64 +867,32 @@ fn canonical_compiled_profile_catalog_validator_is_bounded_and_fail_closed() {
 
     let catalog = compiled_profile_catalog();
     let archive = norito::encode_canonical(&catalog).expect("canonical catalog archive");
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(&archive),
-        Status::Valid
-    );
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(&[]),
-        Status::Empty
-    );
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(&vec![
-            0;
-            PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1
-                + 1
-        ]),
-        Status::ArchiveTooLarge
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1(&archive), Status::Valid);
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1(&[]), Status::Empty);
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1(&vec![ 0; PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES_V1 + 1 ]), Status::ArchiveTooLarge);
 
     for truncated in [
         &archive[..archive.len() - 1],
         &archive[1..],
         &archive[..archive.len() / 2],
     ] {
-        assert_ne!(
-            validate_privacy_compiled_profile_catalog_archive_v1(truncated),
-            Status::Valid
-        );
+        privacy_protocol_exact_check!(ne => validate_privacy_compiled_profile_catalog_archive_v1(truncated), Status::Valid);
     }
     let mut trailing = archive.clone();
     trailing.push(0);
-    assert_ne!(
-        validate_privacy_compiled_profile_catalog_archive_v1(&trailing),
-        Status::Valid
-    );
+    privacy_protocol_exact_check!(ne => validate_privacy_compiled_profile_catalog_archive_v1(&trailing), Status::Valid);
 
     let mut wrong_schema = archive.clone();
     wrong_schema[6] ^= 0x80;
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(&wrong_schema),
-        Status::SchemaMismatch
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1(&wrong_schema), Status::SchemaMismatch);
 
     let mut reordered = catalog.clone();
     reordered.protocols.swap(0, 1);
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(
-            &norito::encode_canonical(&reordered).expect("canonical reordered catalog")
-        ),
-        Status::InvalidCatalog
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1( &norito::encode_canonical(&reordered).expect("canonical reordered catalog") ), Status::InvalidCatalog);
 
     let mut duplicate = catalog.clone();
     duplicate.protocols[2] = duplicate.protocols[1];
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(
-            &norito::encode_canonical(&duplicate).expect("canonical duplicate catalog")
-        ),
-        Status::InvalidCatalog
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1( &norito::encode_canonical(&duplicate).expect("canonical duplicate catalog") ), Status::InvalidCatalog);
 
     let mut mutation = catalog.clone();
     let PrivacyCompiledProfileResultV1::Available(profile) =
@@ -1123,21 +901,11 @@ fn canonical_compiled_profile_catalog_validator_is_bounded_and_fail_closed() {
         panic!("PGC fixture must have a compiled profile");
     };
     profile.verifier_digest = PrivacyVerifierDigestV1::new([0; 32]);
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(
-            &norito::encode_canonical(&mutation).expect("canonical mutated catalog")
-        ),
-        Status::InvalidCatalog
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1( &norito::encode_canonical(&mutation).expect("canonical mutated catalog") ), Status::InvalidCatalog);
 
     let mut excessive_rows = catalog;
     excessive_rows.protocols.push(excessive_rows.protocols[0]);
-    assert_eq!(
-        validate_privacy_compiled_profile_catalog_archive_v1(
-            &norito::encode_canonical(&excessive_rows).expect("canonical excessive catalog")
-        ),
-        Status::DecodeResourceLimit
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_compiled_profile_catalog_archive_v1( &norito::encode_canonical(&excessive_rows).expect("canonical excessive catalog") ), Status::DecodeResourceLimit);
 }
 
 #[test]
@@ -1158,57 +926,32 @@ fn canonical_capability_archive_validator_is_bounded_typed_and_fail_closed() {
 
     let manifest = exact12_capability_manifest();
     let archive = norito::encode_canonical(&manifest).expect("canonical capability archive");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&archive),
-        Status::Valid
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&archive), Status::Valid);
 
     assert_eq!(validate_privacy_capability_archive_v1(&[]), Status::Empty);
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&vec![
-            0;
-            PRIVACY_CAPABILITY_ARCHIVE_MAX_BYTES_V1 + 1
-        ]),
-        Status::ArchiveTooLarge
-    );
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&archive[..archive.len() - 1]),
-        Status::MalformedArchive
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&vec![ 0; PRIVACY_CAPABILITY_ARCHIVE_MAX_BYTES_V1 + 1 ]), Status::ArchiveTooLarge);
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&archive[..archive.len() - 1]), Status::MalformedArchive);
 
     let mut wrong_schema = archive.clone();
     wrong_schema[6] ^= 0x80;
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&wrong_schema),
-        Status::SchemaMismatch
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&wrong_schema), Status::SchemaMismatch);
 
     // Preserve a valid CRC over a one-byte payload while substituting the
     // expected manifest schema. Header-only validation used to accept this
     // exact adversary; the typed decoder must reject it.
     let mut one_byte_fake = norito::encode_canonical(&0_u8).expect("canonical one-byte value");
     one_byte_fake[6..22].copy_from_slice(&archive[6..22]);
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&one_byte_fake),
-        Status::MalformedArchive
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&one_byte_fake), Status::MalformedArchive);
 
     let legacy_snapshot =
         norito::encode_canonical(&capability_snapshot()).expect("canonical legacy snapshot");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&legacy_snapshot),
-        Status::SchemaMismatch,
-        "the manifest validator must reject the old snapshot schema outright"
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&legacy_snapshot), Status::SchemaMismatch, "the manifest validator must reject the old snapshot schema outright");
 
     let mut reordered = manifest.clone();
     reordered.protocols.swap(0, 1);
     let reordered =
         norito::encode_canonical(&reordered).expect("canonical reordered manifest bytes");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&reordered),
-        Status::InvalidManifest
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&reordered), Status::InvalidManifest);
 
     let mut profile_mutation = manifest.clone();
     let PrivacyCompiledProfileResultV1::Available(profile) =
@@ -1219,10 +962,7 @@ fn canonical_capability_archive_validator_is_bounded_typed_and_fail_closed() {
     profile.parameter_digest = PrivacyParameterDigestV1::new([0; 32]);
     let profile_mutation =
         norito::encode_canonical(&profile_mutation).expect("canonical invalid-profile bytes");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&profile_mutation),
-        Status::InvalidManifest
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&profile_mutation), Status::InvalidManifest);
 
     let mut activation_mutation = manifest.clone();
     activation_mutation.protocols[1]
@@ -1232,19 +972,13 @@ fn canonical_capability_archive_validator_is_bounded_typed_and_fail_closed() {
         .parameter_digest = PrivacyParameterDigestV1::new(raw(250));
     let activation_mutation = norito::encode_canonical(&activation_mutation)
         .expect("canonical activation-mismatch bytes");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&activation_mutation),
-        Status::InvalidManifest
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&activation_mutation), Status::InvalidManifest);
 
     let mut excessive_rows = manifest;
     excessive_rows.protocols.push(excessive_rows.protocols[0]);
     let excessive_rows =
         norito::encode_canonical(&excessive_rows).expect("canonical excessive-row bytes");
-    assert_eq!(
-        validate_privacy_capability_archive_v1(&excessive_rows),
-        Status::DecodeResourceLimit
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_capability_archive_v1(&excessive_rows), Status::DecodeResourceLimit);
 }
 
 #[test]
@@ -1255,47 +989,21 @@ fn all_protocol_mappings_and_typed_variants_are_exact() {
         assert_eq!(statement.protocol_id(), protocol);
         let proof = proof_for(protocol);
         assert_eq!(proof.protocol_id(), protocol);
-        assert_eq!(
-            statement_variant_name(&statement),
-            protocol.canonical_typed_variant_label()
-        );
-        assert_eq!(
-            proof_variant_name(&proof),
-            protocol.canonical_typed_variant_label()
-        );
-        assert_eq!(
-            protocol_limits(protocol).protocol_id(),
-            protocol,
-            "activation limits must carry the same closed protocol tag"
-        );
+        privacy_protocol_exact_check!(eq => statement_variant_name(&statement), protocol.canonical_typed_variant_label());
+        privacy_protocol_exact_check!(eq => proof_variant_name(&proof), protocol.canonical_typed_variant_label());
+        privacy_protocol_exact_check!(eq => protocol_limits(protocol).protocol_id(), protocol, "activation limits must carry the same closed protocol tag");
     }
-    assert_eq!(
-        PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_proof_system(),
-        PrivacyProofSystemIdV1::IrohaVeRangeP256
-    );
-    assert_eq!(
-        PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0.expected_proof_system(),
-        PrivacyProofSystemIdV1::JindoPolynomialCommitment
-    );
-    assert_eq!(
-        PrivacyProtocolIdV1::IrohaZkAmsV1.expected_proof_system(),
-        PrivacyProofSystemIdV1::ZkAmsMaskedRelaxedSpartanT256Ristretto255Sha3_512
-    );
-    assert_eq!(
-        PrivacyProtocolIdV1::IrohaZkAmsV1.expected_engine(),
-        PrivacyEngineIdV1::NativeZkAmsMaskedRelaxedSpartanT256Ristretto255
-    );
+    privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::VeRangeTransparentRangeV1.expected_proof_system(), PrivacyProofSystemIdV1::IrohaVeRangeP256);
+    privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0.expected_proof_system(), PrivacyProofSystemIdV1::JindoPolynomialCommitment);
+    privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::IrohaZkAmsV1.expected_proof_system(), PrivacyProofSystemIdV1::ZkAmsMaskedRelaxedSpartanT256Ristretto255Sha3_512);
+    privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::IrohaZkAmsV1.expected_engine(), PrivacyEngineIdV1::NativeZkAmsMaskedRelaxedSpartanT256Ristretto255);
     for protocol in [
         PrivacyProtocolIdV1::ZkAcePqAuthorizationV0,
         PrivacyProtocolIdV1::IrohaZkX509StarkP256V0,
         PrivacyProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
         PrivacyProtocolIdV1::PqMaspStarkV0,
     ] {
-        assert_eq!(
-            protocol.expected_proof_system(),
-            PrivacyProofSystemIdV1::StarkFriSha256Goldilocks,
-            "{protocol:?} must identify the SHA-256 transcript/Merkle STARK"
-        );
+        privacy_protocol_exact_check!(eq => protocol.expected_proof_system(), PrivacyProofSystemIdV1::StarkFriSha256Goldilocks, "{protocol:?} must identify the SHA-256 transcript/Merkle STARK");
     }
 }
 
@@ -1315,20 +1023,14 @@ fn exact12_typed_fixture_bundle_is_byte_complete_bounded_and_mutation_closed() {
     assert_eq!(bundle.version, 1);
     assert_eq!(bundle.rows.len(), PrivacyProtocolIdV1::COUNT);
     assert!(archive.len() <= PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1);
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&archive),
-        Status::Valid
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&archive), Status::Valid);
 
     for (row, expected_protocol) in bundle.rows.iter().zip(PrivacyProtocolIdV1::ALL) {
         assert_eq!(row.protocol_id, expected_protocol);
         let statement: PrivacyStatementV1 =
             norito::decode_from_bytes(&row.statement_norito).expect("typed statement");
         assert_eq!(statement.protocol_id(), expected_protocol);
-        assert_eq!(
-            norito::encode_canonical(&statement).expect("canonical statement"),
-            row.statement_norito
-        );
+        privacy_protocol_exact_check!(eq => norito::encode_canonical(&statement).expect("canonical statement"), row.statement_norito);
 
         let envelope: PrivacyProofEnvelopeV1 =
             norito::decode_from_bytes(&row.envelope_norito).expect("typed envelope");
@@ -1337,43 +1039,25 @@ fn exact12_typed_fixture_bundle_is_byte_complete_bounded_and_mutation_closed() {
         envelope
             .validate_with_limits(&PrivacyConsensusLimitsV1::default())
             .expect("intrinsically valid sample envelope");
-        assert_eq!(
-            norito::encode_canonical(&envelope).expect("canonical envelope"),
-            row.envelope_norito
-        );
+        privacy_protocol_exact_check!(eq => norito::encode_canonical(&envelope).expect("canonical envelope"), row.envelope_norito);
 
-        assert_eq!(
-            row.submit_proof_wire_id,
-            SubmitPrivacyProofV1::WIRE_ID,
-            "fixture must bind the only first-release submission wire id"
-        );
+        privacy_protocol_exact_check!(eq => row.submit_proof_wire_id, SubmitPrivacyProofV1::WIRE_ID, "fixture must bind the only first-release submission wire id");
         let submission: SubmitPrivacyProofV1 =
             norito::decode_from_bytes(&row.submit_proof_instruction_norito)
                 .expect("typed SubmitPrivacyProofV1 instruction");
         assert_eq!(submission.envelope, envelope);
-        assert_eq!(
-            norito::encode_canonical(&submission).expect("canonical submission instruction"),
-            row.submit_proof_instruction_norito
-        );
+        privacy_protocol_exact_check!(eq => norito::encode_canonical(&submission).expect("canonical submission instruction"), row.submit_proof_instruction_norito);
 
         let unsigned_builder =
             TransactionBuilder::decode_payload(&row.unsigned_transaction_payload_norito)
                 .expect("canonical unsigned transaction payload");
         let unsigned_payload = unsigned_builder.payload().clone();
-        assert_eq!(
-            unsigned_payload
-                .privacy_transaction_intent_projection_bytes_v1()
-                .expect("canonical normalized privacy projection"),
-            row.transaction_intent_projection_norito
-        );
+        privacy_protocol_exact_check!(eq => unsigned_payload .privacy_transaction_intent_projection_bytes_v1() .expect("canonical normalized privacy projection"), row.transaction_intent_projection_norito);
         let intent = unsigned_payload
             .validate_privacy_transaction_intent_binding_v1()
             .expect("exactly one transaction-bound privacy submission");
         assert_eq!(intent.as_bytes(), &row.transaction_intent_digest);
-        assert_ne!(
-            row.transaction_intent_projection_norito, row.unsigned_transaction_payload_norito,
-            "the signed payload must retain proof bytes while the intent projection removes them"
-        );
+        privacy_protocol_exact_check!(ne => row.transaction_intent_projection_norito, row.unsigned_transaction_payload_norito, "the signed payload must retain proof bytes while the intent projection removes them");
 
         let signed =
             SignedTransaction::decode_all_versioned(&row.signed_transaction_versioned_norito)
@@ -1382,145 +1066,90 @@ fn exact12_typed_fixture_bundle_is_byte_complete_bounded_and_mutation_closed() {
             .verify_signature()
             .expect("deterministic fixture signature");
         assert_eq!(signed.payload(), &unsigned_payload);
-        assert_eq!(
-            signed.encode_versioned(),
-            row.signed_transaction_versioned_norito
-        );
+        privacy_protocol_exact_check!(eq => signed.encode_versioned(), row.signed_transaction_versioned_norito);
         assert_eq!(signed.hash().as_ref(), &row.signed_transaction_hash);
     }
 
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&[]),
-        Status::Empty
-    );
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&vec![
-            0;
-            PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1
-                + 1
-        ]),
-        Status::ArchiveTooLarge
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&[]), Status::Empty);
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&vec![ 0; PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1 + 1 ]), Status::ArchiveTooLarge);
 
     let truncated = &archive[..archive.len() - 1];
-    assert!(
-        !validate_privacy_exact12_fixture_bundle_v1(truncated).is_valid(),
-        "truncated outer archive must reject"
-    );
+    privacy_protocol_exact_check!(bool => !validate_privacy_exact12_fixture_bundle_v1(truncated).is_valid(), "truncated outer archive must reject");
     let mut trailing = archive.clone();
     trailing.push(0);
-    assert!(
-        !validate_privacy_exact12_fixture_bundle_v1(&trailing).is_valid(),
-        "trailing outer bytes must reject"
-    );
+    privacy_protocol_exact_check!(bool => !validate_privacy_exact12_fixture_bundle_v1(&trailing).is_valid(), "trailing outer bytes must reject");
 
     let mut wrong_version = bundle.clone();
     wrong_version.version = 2;
     let wrong_version =
         norito::encode_canonical(&wrong_version).expect("canonical wrong-version mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&wrong_version),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&wrong_version), Status::InvalidBundle);
 
     let mut reordered = bundle.clone();
     reordered.rows.swap(0, 1);
     let reordered = norito::encode_canonical(&reordered).expect("canonical reordered mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&reordered),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&reordered), Status::InvalidBundle);
 
     let mut cross_protocol = bundle.clone();
     cross_protocol.rows[0].protocol_id = PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1;
     let cross_protocol =
         norito::encode_canonical(&cross_protocol).expect("canonical cross-protocol mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&cross_protocol),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&cross_protocol), Status::InvalidBundle);
 
     let mut stale_statement = bundle.clone();
     stale_statement.rows[0].statement_norito[0] ^= 1;
     let stale_statement =
         norito::encode_canonical(&stale_statement).expect("canonical stale-statement mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_statement),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_statement), Status::InvalidBundle);
 
     let mut stale_envelope = bundle.clone();
     let final_byte = stale_envelope.rows[11].envelope_norito.len() - 1;
     stale_envelope.rows[11].envelope_norito[final_byte] ^= 1;
     let stale_envelope =
         norito::encode_canonical(&stale_envelope).expect("canonical stale-envelope mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_envelope),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_envelope), Status::InvalidBundle);
 
     let mut wrong_wire_id = bundle.clone();
     wrong_wire_id.rows[0].submit_proof_wire_id.push('x');
     let wrong_wire_id =
         norito::encode_canonical(&wrong_wire_id).expect("canonical wrong-wire-id mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&wrong_wire_id),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&wrong_wire_id), Status::InvalidBundle);
 
     let mut stale_instruction = bundle.clone();
     stale_instruction.rows[1].submit_proof_instruction_norito[0] ^= 1;
     let stale_instruction =
         norito::encode_canonical(&stale_instruction).expect("canonical stale-instruction mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_instruction),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_instruction), Status::InvalidBundle);
 
     let mut stale_projection = bundle.clone();
     stale_projection.rows[2].transaction_intent_projection_norito[0] ^= 1;
     let stale_projection =
         norito::encode_canonical(&stale_projection).expect("canonical stale-projection mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_projection),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_projection), Status::InvalidBundle);
 
     let mut stale_intent = bundle.clone();
     stale_intent.rows[3].transaction_intent_digest[0] ^= 1;
     let stale_intent =
         norito::encode_canonical(&stale_intent).expect("canonical stale-intent mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_intent),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_intent), Status::InvalidBundle);
 
     let mut stale_unsigned = bundle.clone();
     stale_unsigned.rows[4].unsigned_transaction_payload_norito[0] ^= 1;
     let stale_unsigned = norito::encode_canonical(&stale_unsigned)
         .expect("canonical stale-unsigned-payload mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_unsigned),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_unsigned), Status::InvalidBundle);
 
     let mut stale_signed = bundle.clone();
     stale_signed.rows[5].signed_transaction_versioned_norito[0] ^= 1;
     let stale_signed = norito::encode_canonical(&stale_signed)
         .expect("canonical stale-signed-transaction mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_signed),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_signed), Status::InvalidBundle);
 
     let mut stale_transaction_hash = bundle;
     stale_transaction_hash.rows[6].signed_transaction_hash[0] ^= 1;
     let stale_transaction_hash = norito::encode_canonical(&stale_transaction_hash)
         .expect("canonical stale-transaction-hash mutation");
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&stale_transaction_hash),
-        Status::InvalidBundle
-    );
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&stale_transaction_hash), Status::InvalidBundle);
 }
 
 #[test]
@@ -1566,66 +1195,32 @@ fn exact12_checked_in_fixture_bundle_is_canonical_and_current() {
 
     let encoded =
         include_str!("../../../../../fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64");
-    assert_eq!(
-        encoded.bytes().filter(|byte| *byte == b'\n').count(),
-        1,
-        "exact12 base64 fixture must contain exactly one terminal LF",
-    );
+    privacy_protocol_exact_check!(eq => encoded.bytes().filter(|byte| *byte == b'\n').count(), 1, "exact12 base64 fixture must contain exactly one terminal LF",);
     let payload = encoded
         .strip_suffix('\n')
         .expect("exact12 base64 fixture must end with exactly one LF");
-    assert!(
-        !payload.is_empty(),
-        "exact12 base64 fixture must not be empty"
-    );
-    assert!(
-        !payload.bytes().any(|byte| byte.is_ascii_whitespace()),
-        "exact12 base64 fixture must be a single unwrapped line"
-    );
+    privacy_protocol_exact_check!(bool => !payload.is_empty(), "exact12 base64 fixture must not be empty");
+    privacy_protocol_exact_check!(bool => !payload.bytes().any(|byte| byte.is_ascii_whitespace()), "exact12 base64 fixture must be a single unwrapped line");
 
     let archive = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .expect("exact12 fixture must use STANDARD base64");
-    assert!(
-        archive.len() <= PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1,
-        "decoded exact12 fixture exceeds the native archive ceiling"
-    );
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD.encode(&archive),
-        payload,
-        "exact12 fixture must use the canonical padded base64 spelling"
-    );
+    privacy_protocol_exact_check!(bool => archive.len() <= PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1, "decoded exact12 fixture exceeds the native archive ceiling");
+    privacy_protocol_exact_check!(eq => base64::engine::general_purpose::STANDARD.encode(&archive), payload, "exact12 fixture must use the canonical padded base64 spelling");
 
     let expected = privacy_exact12_fixture_bundle_bytes_v1().expect("compiled exact12 fixture");
-    assert_eq!(
-        archive, expected,
-        "checked-in exact12 archive must be regenerated from compiled Rust types"
-    );
-    assert_eq!(
-        validate_privacy_exact12_fixture_bundle_v1(&archive),
-        PrivacyExact12FixtureBundleValidationStatusV1::Valid
-    );
+    privacy_protocol_exact_check!(eq => archive, expected, "checked-in exact12 archive must be regenerated from compiled Rust types");
+    privacy_protocol_exact_check!(eq => validate_privacy_exact12_fixture_bundle_v1(&archive), PrivacyExact12FixtureBundleValidationStatusV1::Valid);
 }
 
 #[test]
 fn exact12_cross_sdk_matrix_binds_registry_routes_and_typed_envelopes() {
     let matrix = include_str!("../../../../../fixtures/privacy/exact12_v1.tsv");
     let generated = privacy_exact12_matrix_bytes_v1().expect("generate compiled exact12 matrix");
-    assert_eq!(
-        matrix.as_bytes(),
-        generated,
-        "checked-in exact12 matrix must be regenerated from compiled typed semantics"
-    );
+    privacy_protocol_exact_check!(eq => matrix.as_bytes(), generated, "checked-in exact12 matrix must be regenerated from compiled typed semantics");
     assert!(matrix.ends_with('\n'), "matrix must end with one LF");
     assert!(!matrix.contains('\r'), "matrix must use canonical LF lines");
-    assert!(
-        matrix
-            .strip_suffix('\n')
-            .expect("terminal LF")
-            .lines()
-            .all(|line| !line.is_empty()),
-        "matrix must not contain empty rows"
-    );
+    privacy_protocol_exact_check!(bool => matrix .strip_suffix('\n') .expect("terminal LF") .lines() .all(|line| !line.is_empty()), "matrix must not contain empty rows");
 
     let mut matrix_version = None;
     let mut registry_sha256 = None;
@@ -1639,16 +1234,10 @@ fn exact12_cross_sdk_matrix_binds_registry_routes_and_typed_envelopes() {
         let fields = line.split('\t').collect::<Vec<_>>();
         match fields.as_slice() {
             ["matrix-version", version] => {
-                assert!(
-                    matrix_version.replace(*version).is_none(),
-                    "duplicate version"
-                );
+                privacy_protocol_exact_check!(bool => matrix_version.replace(*version).is_none(), "duplicate version");
             }
             ["registry-sha256", digest] => {
-                assert!(
-                    registry_sha256.replace(*digest).is_none(),
-                    "duplicate registry digest"
-                );
+                privacy_protocol_exact_check!(bool => registry_sha256.replace(*digest).is_none(), "duplicate registry digest");
             }
             ["protocol", index, label, statement_variant, proof_variant] => {
                 protocols.push((
@@ -1696,20 +1285,14 @@ fn exact12_cross_sdk_matrix_binds_registry_routes_and_typed_envelopes() {
         assert_eq!(index, expected_index);
         assert_eq!(label, protocol.canonical_label());
         assert_eq!(semantic.protocol_id, protocol);
-        assert_eq!(
-            PrivacyProtocolIdV1::from_canonical_label(label),
-            Some(protocol)
-        );
+        privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::from_canonical_label(label), Some(protocol));
         assert!(unique_labels.insert(label), "duplicate protocol label");
         assert_eq!(semantic.statement_variant, expected_statement_variant);
         assert_eq!(semantic.proof_variant, expected_proof_variant);
         registry_preimage.push_str(label);
         registry_preimage.push('\n');
     }
-    assert_eq!(
-        hex::encode(Sha256::digest(registry_preimage.as_bytes())),
-        registry_sha256.expect("registry digest")
-    );
+    privacy_protocol_exact_check!(eq => hex::encode(Sha256::digest(registry_preimage.as_bytes())), registry_sha256.expect("registry digest"));
 
     for (semantic, row) in semantic_rows.iter().zip(typed_envelopes) {
         let (
@@ -1719,42 +1302,22 @@ fn exact12_cross_sdk_matrix_binds_registry_routes_and_typed_envelopes() {
             expected_statement_digest,
             expected_envelope_sha256,
         ) = row;
-        assert_eq!(
-            PrivacyProtocolIdV1::from_canonical_label(label),
-            Some(semantic.protocol_id)
-        );
+        privacy_protocol_exact_check!(eq => PrivacyProtocolIdV1::from_canonical_label(label), Some(semantic.protocol_id));
         assert_eq!(semantic.statement_variant, expected_statement_variant);
         assert_eq!(semantic.proof_variant, expected_proof_variant);
         for expected_digest in [expected_statement_digest, expected_envelope_sha256] {
             assert_eq!(expected_digest.len(), 64);
-            assert!(
-                expected_digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-                "typed envelope digest must be canonical lowercase hex"
-            );
-            assert!(
-                expected_digest.bytes().any(|byte| byte != b'0'),
-                "typed envelope digest must not be the zero placeholder"
-            );
+            privacy_protocol_exact_check!(bool => expected_digest .bytes() .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "typed envelope digest must be canonical lowercase hex");
+            privacy_protocol_exact_check!(bool => expected_digest.bytes().any(|byte| byte != b'0'), "typed envelope digest must not be the zero placeholder");
         }
-        assert_eq!(
-            hex::encode(semantic.statement_digest),
-            expected_statement_digest
-        );
-        assert_eq!(
-            hex::encode(semantic.envelope_sha256),
-            expected_envelope_sha256
-        );
+        privacy_protocol_exact_check!(eq => hex::encode(semantic.statement_digest), expected_statement_digest);
+        privacy_protocol_exact_check!(eq => hex::encode(semantic.envelope_sha256), expected_envelope_sha256);
     }
 
     let mut unique_retired = std::collections::BTreeSet::new();
     for label in retired {
         assert!(unique_retired.insert(label), "duplicate retired label");
-        assert!(
-            PrivacyProtocolIdV1::from_canonical_label(label).is_none(),
-            "retired label {label:?} must remain unrepresentable"
-        );
+        privacy_protocol_exact_check!(bool => PrivacyProtocolIdV1::from_canonical_label(label).is_none(), "retired label {label:?} must remain unrepresentable");
     }
 }
 
@@ -1762,30 +1325,10 @@ fn exact12_cross_sdk_matrix_binds_registry_routes_and_typed_envelopes() {
 fn exact12_compiled_semantics_are_closed_unique_and_context_bound() {
     let rows = privacy_exact12_typed_envelope_rows_v1().expect("compiled exact12 semantics");
     assert_eq!(rows.len(), PrivacyProtocolIdV1::COUNT);
-    assert_eq!(
-        rows.iter().map(|row| row.protocol_id).collect::<Vec<_>>(),
-        PrivacyProtocolIdV1::ALL.to_vec()
-    );
-    assert!(rows.iter().all(|row| {
-        row.statement_variant == row.protocol_id.canonical_typed_variant_label()
-            && row.proof_variant == row.protocol_id.canonical_typed_variant_label()
-            && row.statement_digest != [0; 32]
-            && row.envelope_sha256 != [0; 32]
-    }));
-    assert_eq!(
-        rows.iter()
-            .map(|row| row.statement_digest)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        PrivacyProtocolIdV1::COUNT
-    );
-    assert_eq!(
-        rows.iter()
-            .map(|row| row.envelope_sha256)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        PrivacyProtocolIdV1::COUNT
-    );
+    privacy_protocol_exact_check!(eq => rows.iter().map(|row| row.protocol_id).collect::<Vec<_>>(), PrivacyProtocolIdV1::ALL.to_vec());
+    privacy_protocol_exact_check!(bool => rows.iter().all(|row| { row.statement_variant == row.protocol_id.canonical_typed_variant_label() && row.proof_variant == row.protocol_id.canonical_typed_variant_label() && row.statement_digest != [0; 32] && row.envelope_sha256 != [0; 32] }));
+    privacy_protocol_exact_check!(eq => rows.iter() .map(|row| row.statement_digest) .collect::<std::collections::BTreeSet<_>>() .len(), PrivacyProtocolIdV1::COUNT);
+    privacy_protocol_exact_check!(eq => rows.iter() .map(|row| row.envelope_sha256) .collect::<std::collections::BTreeSet<_>>() .len(), PrivacyProtocolIdV1::COUNT);
 
     let mut mutated = statement_for(PrivacyProtocolIdV1::ZkAcePqAuthorizationV0);
     let PrivacyStatementV1::ZkAcePqAuthorizationV0(statement) = &mut mutated else {
@@ -1797,10 +1340,7 @@ fn exact12_compiled_semantics_are_closed_unique_and_context_bound() {
         norito::encode_canonical(&envelope(mutated)).expect("mutated canonical envelope"),
     )
     .into();
-    assert_ne!(
-        *mutated_statement_digest.as_bytes(),
-        rows[0].statement_digest
-    );
+    privacy_protocol_exact_check!(ne => *mutated_statement_digest.as_bytes(), rows[0].statement_digest);
     assert_ne!(mutated_envelope_sha256, rows[0].envelope_sha256);
 }
 
@@ -1860,10 +1400,7 @@ fn all_statements_and_envelopes_roundtrip_and_validate() {
         let decoded_statement: PrivacyStatementV1 =
             norito::decode_from_bytes(&statement_bytes).expect("decode statement");
         assert_eq!(decoded_statement, statement);
-        assert_eq!(
-            decoded_statement.digest().expect("decoded digest"),
-            statement.digest().expect("original digest")
-        );
+        privacy_protocol_exact_check!(eq => decoded_statement.digest().expect("decoded digest"), statement.digest().expect("original digest"));
 
         let envelope = envelope(statement);
         envelope
@@ -1926,10 +1463,7 @@ fn zk_ams_envelope_requires_the_proof_variant_for_its_exact_action() {
     batch_envelope.proof = PrivacyProofV1::IrohaZkAmsV1(
         IrohaZkAmsProofV1::Ristretto255LsagProvisionAccount(PrivacyProofBytesV1::new(vec![1])),
     );
-    assert!(matches!(
-        batch_envelope.validate_with_limits(&limits),
-        Err(PrivacyProofEnvelopeValidationError::ZkAmsActionProofMismatch)
-    ));
+    privacy_protocol_exact_check!(bool => matches!( batch_envelope.validate_with_limits(&limits), Err(PrivacyProofEnvelopeValidationError::ZkAmsActionProofMismatch) ));
 
     let provision_statement = zk_ams_provision_statement(16);
     let mut provision_envelope = envelope(provision_statement);
@@ -1939,10 +1473,7 @@ fn zk_ams_envelope_requires_the_proof_variant_for_its_exact_action() {
     provision_envelope.proof = PrivacyProofV1::IrohaZkAmsV1(
         IrohaZkAmsProofV1::MaskedRelaxedSpartanBatchAdmission(PrivacyProofBytesV1::new(vec![1])),
     );
-    assert!(matches!(
-        provision_envelope.validate_with_limits(&limits),
-        Err(PrivacyProofEnvelopeValidationError::ZkAmsActionProofMismatch)
-    ));
+    privacy_protocol_exact_check!(bool => matches!( provision_envelope.validate_with_limits(&limits), Err(PrivacyProofEnvelopeValidationError::ZkAmsActionProofMismatch) ));
 }
 
 #[test]
@@ -1952,10 +1483,7 @@ fn p256_wire_types_are_exact_width_and_closed() {
     assert_fixed_width_norito(&point, point.as_bytes());
     let encoded = point.encode();
     assert_eq!(encoded.len(), 34);
-    assert_eq!(
-        PrivacyP256PointV1::decode(&mut encoded.as_slice()).expect("decode exact point"),
-        point
-    );
+    privacy_protocol_exact_check!(eq => PrivacyP256PointV1::decode(&mut encoded.as_slice()).expect("decode exact point"), point);
     assert!(PrivacyP256PointV1::decode(&mut [0x02; 32].as_slice()).is_err());
     assert!(PrivacyP256PointV1::decode(&mut [0x02; 34].as_slice()).is_err());
 
@@ -1981,11 +1509,7 @@ fn zk_ams_ristretto_wire_types_and_action_tags_are_closed() {
     assert_fixed_width_norito(&key_image, key_image.as_bytes());
     let encoded = seed_key.encode();
     assert_eq!(encoded.len(), 33);
-    assert_eq!(
-        PrivacyZkAmsSeedPublicKeyV1::decode(&mut encoded.as_slice())
-            .expect("decode exact seed key"),
-        seed_key
-    );
+    privacy_protocol_exact_check!(eq => PrivacyZkAmsSeedPublicKeyV1::decode(&mut encoded.as_slice()) .expect("decode exact seed key"), seed_key);
     assert!(PrivacyZkAmsSeedPublicKeyV1::decode(&mut [9; 31].as_slice()).is_err());
     assert!(PrivacyZkAmsSeedPublicKeyV1::decode(&mut [9; 33].as_slice()).is_err());
 
@@ -2004,27 +1528,15 @@ fn context_rejects_zero_network_id_and_invalid_action_indexes() {
     let limits = PrivacyConsensusLimitsV1::taira_default();
     let mut value = context();
     value.network_id = network_id(0);
-    assert_eq!(
-        value.validate(&limits),
-        Err(PrivacyStatementValidationError::ZeroNetworkId)
-    );
+    privacy_protocol_exact_check!(eq => value.validate(&limits), Err(PrivacyStatementValidationError::ZeroNetworkId));
 
     value = context();
     value.action_index = 1;
-    assert!(matches!(
-        value.validate(&limits),
-        Err(PrivacyStatementValidationError::ActionIndexOutOfBounds {
-            index: 1,
-            max_actions: 1
-        })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( value.validate(&limits), Err(PrivacyStatementValidationError::ActionIndexOutOfBounds { index: 1, max_actions: 1 }) ));
 
     value = context();
     value.transaction_intent_digest = PrivacyTransactionIntentDigestV1::new([0; 32]);
-    assert_eq!(
-        value.validate(&limits),
-        Err(PrivacyStatementValidationError::ZeroTransactionIntentDigest)
-    );
+    privacy_protocol_exact_check!(eq => value.validate(&limits), Err(PrivacyStatementValidationError::ZeroTransactionIntentDigest));
 }
 
 #[test]
@@ -2038,25 +1550,15 @@ fn native_consensus_binding_roundtrips_only_in_the_canonical_wire_shape() {
         .expect("binding matches its statement context");
 
     let canonical = norito::encode_canonical(&binding).expect("encode canonical binding");
-    assert_eq!(
-        norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&canonical)
-            .expect("decode canonical binding"),
-        binding
-    );
+    privacy_protocol_exact_check!(eq => norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&canonical) .expect("decode canonical binding"), binding);
 
     let mut truncated = canonical.clone();
     truncated.pop();
-    assert!(
-        norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&truncated).is_err(),
-        "truncated binding must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&truncated).is_err(), "truncated binding must fail closed");
 
     let mut trailing = canonical;
     trailing.push(0);
-    assert!(
-        norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&trailing).is_err(),
-        "trailing binding bytes must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&trailing).is_err(), "trailing binding bytes must fail closed");
 
     let alternate_flags =
         norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -2064,29 +1566,13 @@ fn native_consensus_binding_roundtrips_only_in_the_canonical_wire_shape() {
         let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
         norito::core::to_bytes(&binding).expect("encode alternate-layout binding")
     };
-    assert_ne!(
-        alternate,
-        norito::encode_canonical(&binding).expect("canonical")
-    );
-    assert!(matches!(
-        norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&alternate),
-        Err(norito::Error::NonCanonicalEncoding)
-    ));
+    privacy_protocol_exact_check!(ne => alternate, norito::encode_canonical(&binding).expect("canonical"));
+    privacy_protocol_exact_check!(bool => matches!( norito::decode_canonical::<PrivacyNativeConsensusBindingV1>(&alternate), Err(norito::Error::NonCanonicalEncoding) ));
 
     let json = norito::json::to_json(&binding).expect("encode binding JSON");
-    assert_eq!(
-        norito::json::from_json::<PrivacyNativeConsensusBindingV1>(&json)
-            .expect("decode canonical binding JSON"),
-        binding
-    );
+    privacy_protocol_exact_check!(eq => norito::json::from_json::<PrivacyNativeConsensusBindingV1>(&json) .expect("decode canonical binding JSON"), binding);
     let prefix = json.strip_suffix('}').expect("binding JSON is an object");
-    assert!(
-        norito::json::from_json::<PrivacyNativeConsensusBindingV1>(&format!(
-            "{prefix},\"legacy_genesis\":true}}"
-        ))
-        .is_err(),
-        "unknown legacy JSON fields must fail closed"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyNativeConsensusBindingV1>(&format!( "{prefix},\"legacy_genesis\":true}}" )) .is_err(), "unknown legacy JSON fields must fail closed");
 }
 
 #[test]
@@ -2135,26 +1621,16 @@ fn native_consensus_binding_digest_changes_on_every_consensus_axis() {
     mutations.push(("engine_manifest_digest", mutated));
 
     for (axis, mutation) in mutations {
-        assert_ne!(
-            mutation.digest().expect("digest binding mutation"),
-            expected,
-            "changing {axis} must change the native consensus-binding digest"
-        );
+        privacy_protocol_exact_check!(ne => mutation.digest().expect("digest binding mutation"), expected, "changing {axis} must change the native consensus-binding digest");
     }
 }
 
 #[test]
 fn native_consensus_binding_rejects_zero_or_mismatched_network_identity() {
     let limits = PrivacyConsensusLimitsV1::taira_default();
-    assert_eq!(
-        PrivacyNativeConsensusBindingV1::new(&context(), [0; 32], &limits),
-        Err(PrivacyNativeConsensusBindingValidationErrorV1::ZeroGenesisHash)
-    );
+    privacy_protocol_exact_check!(eq => PrivacyNativeConsensusBindingV1::new(&context(), [0; 32], &limits), Err(PrivacyNativeConsensusBindingValidationErrorV1::ZeroGenesisHash));
 
-    assert_eq!(
-        PrivacyNativeConsensusBindingV1::new(&context(), raw(201), &limits),
-        Err(PrivacyNativeConsensusBindingValidationErrorV1::NetworkGenesisMismatch)
-    );
+    privacy_protocol_exact_check!(eq => PrivacyNativeConsensusBindingV1::new(&context(), raw(201), &limits), Err(PrivacyNativeConsensusBindingValidationErrorV1::NetworkGenesisMismatch));
 }
 
 #[test]
@@ -2231,19 +1707,12 @@ fn native_consensus_binding_rejects_every_statement_context_substitution() {
     ));
 
     for (axis, substituted, expected) in substitutions {
-        assert_eq!(
-            binding.validate_against_context(&substituted, &limits),
-            Err(expected),
-            "substituted {axis} must fail closed"
-        );
+        privacy_protocol_exact_check!(eq => binding.validate_against_context(&substituted, &limits), Err(expected), "substituted {axis} must fail closed");
     }
 
     let mut zero_genesis = binding;
     zero_genesis.genesis_hash = [0; 32];
-    assert_eq!(
-        zero_genesis.validate_against_context(&context(), &limits),
-        Err(PrivacyNativeConsensusBindingValidationErrorV1::ZeroGenesisHash)
-    );
+    privacy_protocol_exact_check!(eq => zero_genesis.validate_against_context(&context(), &limits), Err(PrivacyNativeConsensusBindingValidationErrorV1::ZeroGenesisHash));
 }
 
 #[test]
@@ -2253,12 +1722,7 @@ fn privacy_context_statement_proof_and_envelope_json_are_closed() {
     let context_prefix = context_json
         .strip_suffix('}')
         .expect("privacy context JSON is an object");
-    assert!(
-        norito::json::from_json::<PrivacyStatementContextV1>(&format!(
-            "{context_prefix},\"legacy_context\":true}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyStatementContextV1>(&format!( "{context_prefix},\"legacy_context\":true}}" )) .is_err());
 
     let envelope = envelope(statement_for(
         PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1,
@@ -2270,35 +1734,20 @@ fn privacy_context_statement_proof_and_envelope_json_are_closed() {
     let envelope_prefix = envelope_json
         .strip_suffix('}')
         .expect("privacy envelope JSON is an object");
-    assert!(
-        norito::json::from_json::<PrivacyProofEnvelopeV1>(&format!(
-            "{envelope_prefix},\"legacy_envelope\":true}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyProofEnvelopeV1>(&format!( "{envelope_prefix},\"legacy_envelope\":true}}" )) .is_err());
 
     let statement_json =
         norito::json::to_json(&envelope.statement).expect("encode typed statement JSON");
     let statement_prefix = statement_json
         .strip_suffix('}')
         .expect("typed statement JSON is an object");
-    assert!(
-        norito::json::from_json::<PrivacyStatementV1>(&format!(
-            "{statement_prefix},\"legacy_statement\":true}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyStatementV1>(&format!( "{statement_prefix},\"legacy_statement\":true}}" )) .is_err());
 
     let proof_json = norito::json::to_json(&envelope.proof).expect("encode typed proof JSON");
     let proof_prefix = proof_json
         .strip_suffix('}')
         .expect("typed proof JSON is an object");
-    assert!(
-        norito::json::from_json::<PrivacyProofV1>(&format!(
-            "{proof_prefix},\"legacy_proof\":true}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyProofV1>(&format!( "{proof_prefix},\"legacy_proof\":true}}" )) .is_err());
 }
 
 #[test]
@@ -2311,10 +1760,7 @@ fn first_release_statements_reject_nested_unknown_json_fields() {
             .strip_suffix("}}")
             .expect("tagged statement ends with nested and outer objects");
         let hostile = format!("{nested_prefix},\"legacy_transfer\":true}}}}");
-        assert!(
-            norito::json::from_json::<PrivacyStatementV1>(&hostile).is_err(),
-            "nested unknown field must fail for {protocol_id:?}"
-        );
+        privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyStatementV1>(&hostile).is_err(), "nested unknown field must fail for {protocol_id:?}");
     }
     for (protocol_id, removed_field) in [
         (PrivacyProtocolIdV1::ZkAcePqAuthorizationV0, "fee"),
@@ -2339,10 +1785,7 @@ fn first_release_statements_reject_nested_unknown_json_fields() {
             .strip_suffix("}}")
             .expect("tagged statement ends with nested and outer objects");
         let hostile = format!("{nested_prefix},\"{removed_field}\":null}}}}");
-        assert!(
-            norito::json::from_json::<PrivacyStatementV1>(&hostile).is_err(),
-            "removed caller-selected field `{removed_field}` must not decode"
-        );
+        privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyStatementV1>(&hostile).is_err(), "removed caller-selected field `{removed_field}` must not decode");
     }
 
     let authorization = norito::json::to_json(&PrivacyPqAuthorizationProfileV1::MlDsa65)
@@ -2350,12 +1793,7 @@ fn first_release_statements_reject_nested_unknown_json_fields() {
     let authorization_prefix = authorization
         .strip_suffix('}')
         .expect("PQ authorization profile is an object");
-    assert!(
-        norito::json::from_json::<PrivacyPqAuthorizationProfileV1>(&format!(
-            "{authorization_prefix},\"legacy\":null}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyPqAuthorizationProfileV1>(&format!( "{authorization_prefix},\"legacy\":null}}" )) .is_err());
 
     let encryption =
         norito::json::to_json(&PrivacyPqNoteEncryptionProfileV1::MlKem768XChaCha20Poly1305)
@@ -2363,25 +1801,14 @@ fn first_release_statements_reject_nested_unknown_json_fields() {
     let encryption_prefix = encryption
         .strip_suffix('}')
         .expect("PQ note-encryption profile is an object");
-    assert!(
-        norito::json::from_json::<PrivacyPqNoteEncryptionProfileV1>(&format!(
-            "{encryption_prefix},\"legacy\":null}}"
-        ))
-        .is_err()
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyPqNoteEncryptionProfileV1>(&format!( "{encryption_prefix},\"legacy\":null}}" )) .is_err());
 
     let encrypted_note =
         norito::json::to_json(&encrypted_output(31, 32)).expect("encode encrypted note");
     let encrypted_note_prefix = encrypted_note
         .strip_suffix('}')
         .expect("encrypted note is an object");
-    assert!(
-        norito::json::from_json::<PrivacyEncryptedOutputV1>(&format!(
-            "{encrypted_note_prefix},\"legacy_ciphertext\":null}}"
-        ))
-        .is_err(),
-        "nested private-note encrypted output must reject unknown fields"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyEncryptedOutputV1>(&format!( "{encrypted_note_prefix},\"legacy_ciphertext\":null}}" )) .is_err(), "nested private-note encrypted output must reject unknown fields");
 
     let output = fcmp_output(33);
     let fcmp_encrypted_output = PrivacyFcmpEncryptedOutputV1 {
@@ -2395,31 +1822,19 @@ fn first_release_statements_reject_nested_unknown_json_fields() {
     let fcmp_encrypted_output_prefix = fcmp_encrypted_output_json
         .strip_suffix('}')
         .expect("FCMP++ encrypted output is an object");
-    assert!(
-        norito::json::from_json::<PrivacyFcmpEncryptedOutputV1>(&format!(
-            "{fcmp_encrypted_output_prefix},\"legacy_output_id\":null}}"
-        ))
-        .is_err(),
-        "nested FCMP++ encrypted output must reject unknown fields"
-    );
+    privacy_protocol_exact_check!(bool => norito::json::from_json::<PrivacyFcmpEncryptedOutputV1>(&format!( "{fcmp_encrypted_output_prefix},\"legacy_output_id\":null}}" )) .is_err(), "nested FCMP++ encrypted output must reject unknown fields");
 }
 
 #[test]
 fn taira_consensus_limits_reject_zero_overflow_and_inconsistent_profiles() {
     let defaults = PrivacyConsensusLimitsV1::taira_default();
     defaults.validate().expect("Taira defaults");
-    assert_eq!(
-        defaults.max_actions_per_transaction,
-        TAIRA_PRIVACY_MAX_ACTIONS_PER_TRANSACTION_V1
-    );
+    privacy_protocol_exact_check!(eq => defaults.max_actions_per_transaction, TAIRA_PRIVACY_MAX_ACTIONS_PER_TRANSACTION_V1);
     assert_eq!(defaults.max_proof_bytes_per_action, 9 * 1024 * 1024);
     assert_eq!(defaults.max_action_bytes, 9 * 1024 * 1024);
     assert_eq!(defaults.max_privacy_bytes_per_transaction, 9 * 1024 * 1024);
     assert_eq!(defaults.max_privacy_bytes_per_block, 18 * 1024 * 1024);
-    assert_eq!(
-        defaults.max_commitments_per_action,
-        TAIRA_PRIVACY_MAX_COMMITMENTS_PER_ACTION_V1
-    );
+    privacy_protocol_exact_check!(eq => defaults.max_commitments_per_action, TAIRA_PRIVACY_MAX_COMMITMENTS_PER_ACTION_V1);
 
     let invalid = [
         {
@@ -2484,10 +1899,7 @@ fn taira_consensus_limits_reject_zero_overflow_and_inconsistent_profiles() {
         },
     ];
     for value in invalid {
-        assert!(
-            value.validate().is_err(),
-            "mutated limits must fail: {value:?}"
-        );
+        privacy_protocol_exact_check!(bool => value.validate().is_err(), "mutated limits must fail: {value:?}");
     }
 
     let hard_maximum_mutations: [(PrivacyLimitFieldV1, u32, fn(&mut PrivacyConsensusLimitsV1)); 4] = [
@@ -2515,14 +1927,7 @@ fn taira_consensus_limits_reject_zero_overflow_and_inconsistent_profiles() {
     for (field, hard_max, mutate) in hard_maximum_mutations {
         let mut value = defaults;
         mutate(&mut value);
-        assert_eq!(
-            value.validate(),
-            Err(PrivacyConsensusLimitsValidationError::ExceedsHardMaximum {
-                field,
-                value: hard_max + 1,
-                hard_max,
-            })
-        );
+        privacy_protocol_exact_check!(eq => value.validate(), Err(PrivacyConsensusLimitsValidationError::ExceedsHardMaximum { field, value: hard_max + 1, hard_max, }));
     }
 }
 
@@ -2535,13 +1940,7 @@ fn privacy_proof_payload_admits_exact_nine_mib_and_rejects_cap_plus_one() {
     proof.validate(&limits).expect("exact 9 MiB proof payload");
 
     proof.bytes.push(0x5A);
-    assert_eq!(
-        proof.validate(&limits),
-        Err(PrivacyProofValidationError::TooLarge {
-            bytes: u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) + 1,
-            max: TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1,
-        })
-    );
+    privacy_protocol_exact_check!(eq => proof.validate(&limits), Err(PrivacyProofValidationError::TooLarge { bytes: u64::from(TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1) + 1, max: TAIRA_PRIVACY_MAX_PROOF_BYTES_PER_ACTION_V1, }));
 }
 
 type ConsensusLimitMutationV1 = (PrivacyLimitFieldV1, fn(&mut PrivacyConsensusLimitsV1));
@@ -2562,10 +1961,7 @@ fn consensus_limit_tightening_is_strict_and_rejects_every_component_increase() {
     };
     current.validate().expect("lower valid current profile");
 
-    assert!(matches!(
-        current.validate_tightening_to(&current),
-        Err(PrivacyConsensusLimitsTighteningErrorV1::NoChange)
-    ));
+    privacy_protocol_exact_check!(bool => matches!( current.validate_tightening_to(&current), Err(PrivacyConsensusLimitsTighteningErrorV1::NoChange) ));
     let mut strict = current;
     strict.retained_root_count -= 1;
     current
@@ -2612,35 +2008,15 @@ fn consensus_limit_tightening_is_strict_and_rejects_every_component_increase() {
             .validate_tightening_to(&candidate)
             .expect_err("an increased component must fail closed");
         if field == PrivacyLimitFieldV1::ActionsPerTransaction {
-            assert!(matches!(
-                error,
-                PrivacyConsensusLimitsTighteningErrorV1::InvalidNext(
-                    PrivacyConsensusLimitsValidationError::ExceedsHardMaximum {
-                        field: PrivacyLimitFieldV1::ActionsPerTransaction,
-                        ..
-                    }
-                )
-            ));
+            privacy_protocol_exact_check!(bool => matches!( error, PrivacyConsensusLimitsTighteningErrorV1::InvalidNext( PrivacyConsensusLimitsValidationError::ExceedsHardMaximum { field: PrivacyLimitFieldV1::ActionsPerTransaction, .. } ) ));
         } else {
-            assert!(matches!(
-                error,
-                PrivacyConsensusLimitsTighteningErrorV1::Increase {
-                    field: actual,
-                    ..
-                } if actual == field
-            ));
+            privacy_protocol_exact_check!(bool => matches!( error, PrivacyConsensusLimitsTighteningErrorV1::Increase { field: actual, .. } if actual == field ));
         }
     }
 
     let mut mixed = strict;
     mixed.max_actions_per_block += 1;
-    assert!(matches!(
-        current.validate_tightening_to(&mixed),
-        Err(PrivacyConsensusLimitsTighteningErrorV1::Increase {
-            field: PrivacyLimitFieldV1::ActionsPerBlock,
-            ..
-        })
-    ));
+    privacy_protocol_exact_check!(bool => matches!( current.validate_tightening_to(&mixed), Err(PrivacyConsensusLimitsTighteningErrorV1::Increase { field: PrivacyLimitFieldV1::ActionsPerBlock, .. }) ));
 }
 
 #[test]
@@ -2681,43 +2057,22 @@ fn consensus_policy_schedule_enforces_exact_notice_and_snapshot_boundaries() {
             ..valid
         },
     ] {
-        assert!(
-            invalid.validate_against(&current_limits).is_err(),
-            "invalid schedule must reject: {invalid:?}"
-        );
+        privacy_protocol_exact_check!(bool => invalid.validate_against(&current_limits).is_err(), "invalid schedule must reject: {invalid:?}");
     }
 
     let policy = PrivacyConsensusPolicyV1 {
         current_limits,
         pending_tightening: Some(valid),
     };
-    assert!(matches!(
-        policy.validate_at_committed_height(99),
-        Err(
-            PrivacyPolicyValidationErrorV1::PendingScheduledAfterCommitted {
-                scheduled_at_height: 100,
-                committed_height: 99
-            }
-        )
-    ));
+    privacy_protocol_exact_check!(bool => matches!( policy.validate_at_committed_height(99), Err( PrivacyPolicyValidationErrorV1::PendingScheduledAfterCommitted { scheduled_at_height: 100, committed_height: 99 } ) ));
     policy
         .validate_at_committed_height(100)
         .expect("schedule exists in its admitting committed block");
     policy
         .validate_at_committed_height(valid.effective_at_height - 1)
         .expect("effective E remains pending in committed E-1");
-    assert!(matches!(
-        policy.validate_at_committed_height(valid.effective_at_height),
-        Err(PrivacyPolicyValidationErrorV1::PendingNotFuture {
-            effective_at_height,
-            committed_height
-        }) if effective_at_height == valid.effective_at_height
-            && committed_height == valid.effective_at_height
-    ));
-    assert_eq!(
-        policy.admission_retained_root_count(),
-        next_limits.retained_root_count
-    );
+    privacy_protocol_exact_check!(bool => matches!( policy.validate_at_committed_height(valid.effective_at_height), Err(PrivacyPolicyValidationErrorV1::PendingNotFuture { effective_at_height, committed_height }) if effective_at_height == valid.effective_at_height && committed_height == valid.effective_at_height ));
+    privacy_protocol_exact_check!(eq => policy.admission_retained_root_count(), next_limits.retained_root_count);
 }
 
 #[test]
@@ -2739,52 +2094,10 @@ fn protocol_limit_schedule_rejects_bad_timing_mismatch_increase_and_noop() {
         .validate_against(&current)
         .expect("exact delayed protocol tightening");
 
-    assert!(matches!(
-        PrivacyProtocolLimitsTighteningV1 {
-            next_limits: current,
-            ..valid
-        }
-        .validate_against(&current),
-        Err(PrivacyProtocolLimitsTighteningValidationErrorV1::NoChange)
-    ));
-    assert!(matches!(
-        PrivacyProtocolLimitsTighteningV1 {
-            effective_at_height: valid.effective_at_height - 1,
-            ..valid
-        }
-        .validate_against(&current),
-        Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Schedule(
-            PrivacyPolicyValidationErrorV1::LeadTimeTooShort { .. }
-        ))
-    ));
-    assert!(matches!(
-        PrivacyProtocolLimitsTighteningV1 {
-            next_limits: PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1(
-                OrchardActivationLimitsV1 {
-                    max_action_count: 1,
-                }
-            ),
-            ..valid
-        }
-        .validate_against(&current),
-        Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Limits(
-            PrivacyProtocolActivationLimitsValidationError::ProtocolMismatch { .. }
-        ))
-    ));
+    privacy_protocol_exact_check!(bool => matches!( PrivacyProtocolLimitsTighteningV1 { next_limits: current, ..valid } .validate_against(&current), Err(PrivacyProtocolLimitsTighteningValidationErrorV1::NoChange) ));
+    privacy_protocol_exact_check!(bool => matches!( PrivacyProtocolLimitsTighteningV1 { effective_at_height: valid.effective_at_height - 1, ..valid } .validate_against(&current), Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Schedule( PrivacyPolicyValidationErrorV1::LeadTimeTooShort { .. } )) ));
+    privacy_protocol_exact_check!(bool => matches!( PrivacyProtocolLimitsTighteningV1 { next_limits: PrivacyProtocolActivationLimitsV1::OrchardHalo2ActionsV1( OrchardActivationLimitsV1 { max_action_count: 1, } ), ..valid } .validate_against(&current), Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Limits( PrivacyProtocolActivationLimitsValidationError::ProtocolMismatch { .. } )) ));
 
     let lower_current = next;
-    assert!(matches!(
-        PrivacyProtocolLimitsTighteningV1 {
-            next_limits: current,
-            ..valid
-        }
-        .validate_against(&lower_current),
-        Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Limits(
-            PrivacyProtocolActivationLimitsValidationError::ExceedsConfiguredCeiling {
-                field: PrivacyActivationLimitFieldV1::VeRangeAggregationCount,
-                value: 8,
-                ceiling: 7
-            }
-        ))
-    ));
+    privacy_protocol_exact_check!(bool => matches!( PrivacyProtocolLimitsTighteningV1 { next_limits: current, ..valid } .validate_against(&lower_current), Err(PrivacyProtocolLimitsTighteningValidationErrorV1::Limits( PrivacyProtocolActivationLimitsValidationError::ExceedsConfiguredCeiling { field: PrivacyActivationLimitFieldV1::VeRangeAggregationCount, value: 8, ceiling: 7 } )) ));
 }

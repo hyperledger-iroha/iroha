@@ -573,11 +573,9 @@ impl Kura {
             height,
             "roster sidecar",
         ) {
-            return Err(Error::IO(
-                std::io::Error::other(format!(
-                    "failed to truncate roster sidecars to canonical height {height}"
-                )),
-                index_path,
+            return Err(io_other_at(
+                &index_path,
+                format!("failed to truncate roster sidecars to canonical height {height}"),
             ));
         }
         Ok(())

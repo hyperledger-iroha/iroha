@@ -68,6 +68,50 @@ const GOVERNANCE_FIXTURE_PUBLIC_KEY_FINGERPRINT_SHA256: &str =
     "1a09a6a1b85cec77787ba6ce26f18500a2434865cee04d79c69a481888f52fff";
 const REFERENCE_SDK_INVENTORY_SCHEMA: &str = "sorafs.reference_sdk.validation_fixture_inventory.v1";
 const REFERENCE_SDK_INVENTORY_SCOPE: &str = "sorafs_v1_release";
+const GOVERNANCE_SDK_INVENTORY_SPECS_SCHEMA: &str =
+    "sorafs.generate_por_fixtures.governance_sdk_inventory_specs.v1";
+const REFERENCE_SDK_INVENTORY_SPECS_SCHEMA: &str =
+    "sorafs.generate_por_fixtures.reference_sdk_inventory_specs.v1";
+const GOVERNANCE_SDK_INVENTORY_SPECS_JSON: &str =
+    include_str!("../../fixtures/generate_por/governance_sdk_inventory_specs_v1.json");
+const REFERENCE_SDK_INVENTORY_SPECS_JSON: &str =
+    include_str!("../../fixtures/generate_por/reference_sdk_inventory_specs_v1.json");
+
+#[derive(norito::JsonDeserialize)]
+struct OrderedInventorySpecsV1 {
+    schema: String,
+    payload_fields: Vec<String>,
+    outcome_fields: Vec<String>,
+    payloads: Vec<Vec<String>>,
+    outcomes: Vec<Vec<String>>,
+}
+
+fn load_ordered_inventory_specs(
+    json: &str,
+    expected_schema: &str,
+    payload: &[&str],
+    outcome: &[&str],
+    payload_len: usize,
+    outcome_len: usize,
+) -> Result<OrderedInventorySpecsV1, Box<dyn Error>> {
+    let specs: OrderedInventorySpecsV1 = norito::json::from_str(json)?;
+    let valid = |fields: &[String], rows: &[Vec<String>], expected: &[&str], count| {
+        fields
+            .iter()
+            .map(String::as_str)
+            .eq(expected.iter().copied())
+            && rows.len() == count
+            && rows.iter().all(|row| row.len() == expected.len())
+    };
+    if specs.schema != expected_schema
+        || !valid(&specs.payload_fields, &specs.payloads, payload, payload_len)
+        || !valid(&specs.outcome_fields, &specs.outcomes, outcome, outcome_len)
+    {
+        return Err(format!("invalid embedded inventory specification `{expected_schema}`").into());
+    }
+    Ok(specs)
+}
+
 const DEFAULT_FIXTURES_ROOT: &str = "fixtures/sorafs_manifest";
 
 fn require_secure_fixture_filesystem() -> io::Result<()> {
@@ -2850,162 +2894,40 @@ fn write_expected_validation_outcome(
 }
 
 fn write_governance_sdk_fixture_inventory(gov_dir: &Path) -> Result<(), Box<dyn Error>> {
-    const PAYLOAD_SPECS: [(&str, &str, &str, &str); 17] = [
-        (
-            "dag_block_0_v1.json",
-            "governance_dag_block",
-            "json",
-            "valid",
-        ),
-        (
-            "dag_block_0_v1.to",
-            "governance_dag_block",
-            "norito",
-            "valid",
-        ),
-        (
-            "dag_block_1_bad_predecessor_v1.json",
-            "governance_dag_block",
-            "json",
-            "valid",
-        ),
-        (
-            "dag_block_1_bad_predecessor_v1.to",
-            "governance_dag_block",
-            "norito",
-            "valid",
-        ),
-        (
-            "dag_block_1_v1.json",
-            "governance_dag_block",
-            "json",
-            "valid",
-        ),
-        (
-            "dag_block_1_v1.to",
-            "governance_dag_block",
-            "norito",
-            "valid",
-        ),
-        (
-            "dag_block_bad_signature_v1.json",
-            "governance_dag_block",
-            "json",
-            "invalid_signature",
-        ),
-        (
-            "dag_block_bad_signature_v1.to",
-            "governance_dag_block",
-            "norito",
-            "invalid_signature",
-        ),
-        (
-            "dag_block_trailing_bytes_v1.to",
-            "governance_dag_block",
-            "norito",
-            "noncanonical_trailing_bytes",
-        ),
-        (
-            "dag_head_bad_predecessor_v1.json",
-            "governance_dag_head",
-            "json",
-            "valid",
-        ),
-        (
-            "dag_head_bad_predecessor_v1.to",
-            "governance_dag_head",
-            "norito",
-            "valid",
-        ),
-        (
-            "dag_head_bad_signature_v1.json",
-            "governance_dag_head",
-            "json",
-            "invalid_signature",
-        ),
-        (
-            "dag_head_bad_signature_v1.to",
-            "governance_dag_head",
-            "norito",
-            "invalid_signature",
-        ),
-        ("dag_head_v1.json", "governance_dag_head", "json", "valid"),
-        ("dag_head_v1.to", "governance_dag_head", "norito", "valid"),
-        ("node_v1.json", "governance_log_node", "json", "valid"),
-        ("node_v1.to", "governance_log_node", "norito", "valid"),
-    ];
-    const OUTCOME_SPECS: [(&str, &str, &str, &str); 8] = [
-        (
-            "dag_block_bad_signature_validation_outcome_v1.json",
-            "block_bad_signature",
-            "Error",
-            "SFS-SIG-006",
-        ),
-        (
-            "dag_block_cid_mismatch_validation_outcome_v1.json",
-            "block_expected_cid_mismatch",
-            "Error",
-            "SFS-GOV-004",
-        ),
-        (
-            "dag_block_trailing_bytes_validation_outcome_v1.json",
-            "block_noncanonical_trailing_bytes",
-            "Error",
-            "SFS-NORITO-001",
-        ),
-        (
-            "dag_block_validation_outcome_v1.json",
-            "block_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "dag_head_bad_predecessor_validation_outcome_v1.json",
-            "head_bad_predecessor",
-            "Error",
-            "SFS-GOV-006",
-        ),
-        (
-            "dag_head_bad_signature_validation_outcome_v1.json",
-            "head_bad_signature",
-            "Error",
-            "SFS-SIG-007",
-        ),
-        (
-            "dag_head_reordered_validation_outcome_v1.json",
-            "head_reordered_blocks",
-            "Error",
-            "SFS-GOV-006",
-        ),
-        (
-            "dag_head_validation_outcome_v1.json",
-            "head_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-    ];
+    let specs = load_ordered_inventory_specs(
+        GOVERNANCE_SDK_INVENTORY_SPECS_JSON,
+        GOVERNANCE_SDK_INVENTORY_SPECS_SCHEMA,
+        &["path", "kind", "encoding", "signature_expectation"],
+        &["path", "scenario", "status", "code"],
+        17,
+        8,
+    )?;
 
-    let mut payloads = Vec::with_capacity(PAYLOAD_SPECS.len());
-    for (path, kind, encoding, signature_expectation) in PAYLOAD_SPECS {
-        let (byte_length, digest) = governance_sdk_fixture_binding(&gov_dir.join(path))?;
+    let mut payloads = Vec::with_capacity(specs.payloads.len());
+    for row in specs.payloads {
+        let [path, kind, encoding, signature_expectation] =
+            row.try_into().expect("validated governance payload width");
+        let (byte_length, digest) = governance_sdk_fixture_binding(&gov_dir.join(&path))?;
         payloads.push(GovernanceSdkPayloadInventoryEntryV1 {
-            path: path.to_owned(),
-            kind: kind.to_owned(),
-            encoding: encoding.to_owned(),
-            signature_expectation: signature_expectation.to_owned(),
+            path,
+            kind,
+            encoding,
+            signature_expectation,
             byte_length,
             sha256: digest,
         });
     }
 
-    let mut outcomes = Vec::with_capacity(OUTCOME_SPECS.len());
-    for (path, scenario, status, code) in OUTCOME_SPECS {
-        let (byte_length, digest) = governance_sdk_fixture_binding(&gov_dir.join(path))?;
+    let mut outcomes = Vec::with_capacity(specs.outcomes.len());
+    for row in specs.outcomes {
+        let [path, scenario, status, code] =
+            row.try_into().expect("validated governance outcome width");
+        let (byte_length, digest) = governance_sdk_fixture_binding(&gov_dir.join(&path))?;
         outcomes.push(GovernanceSdkOutcomeInventoryEntryV1 {
-            path: path.to_owned(),
-            scenario: scenario.to_owned(),
-            status: status.to_owned(),
-            code: code.to_owned(),
+            path,
+            scenario,
+            status,
+            code,
             byte_length,
             sha256: digest,
         });
@@ -3326,814 +3248,50 @@ fn write_reference_sdk_bundle_outcomes(
 }
 
 fn write_reference_sdk_fixture_inventory(fixtures_root: &Path) -> Result<(), Box<dyn Error>> {
-    const PAYLOAD_SPECS: &[(&str, &str, &str, &str, &str)] = &[
-        (
-            "appeal_finance/cancel_asset_lock_v1.json",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "json",
-            "valid",
-        ),
-        (
-            "appeal_finance/cancel_asset_lock_v1.to",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "norito",
-            "valid",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_legacy_missing_expected_v1.json",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "json",
-            "invalid_missing_expected_remaining_amount",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_legacy_missing_expected_v1.to",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "norito",
-            "invalid_missing_expected_remaining_amount",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_nested_escrow_id_v1.to",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "norito",
-            "invalid_nested_escrow_id",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_noncanonical_quantity_v1.json",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "json",
-            "invalid_noncanonical_quantity",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_zero_expected_v1.json",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "json",
-            "invalid_zero_expected_remaining_amount",
-        ),
-        (
-            "appeal_finance/negative/cancel_asset_lock_zero_expected_v1.to",
-            "appeal_finance",
-            "cancel_asset_lock",
-            "norito",
-            "invalid_zero_expected_remaining_amount",
-        ),
-        (
-            "governance/dag_block_0_v1.json",
-            "governance_dag",
-            "governance_dag_block",
-            "json",
-            "valid",
-        ),
-        (
-            "governance/dag_block_0_v1.to",
-            "governance_dag",
-            "governance_dag_block",
-            "norito",
-            "valid",
-        ),
-        (
-            "governance/dag_block_1_bad_predecessor_v1.json",
-            "governance_dag",
-            "governance_dag_block",
-            "json",
-            "chain_invalid_predecessor",
-        ),
-        (
-            "governance/dag_block_1_bad_predecessor_v1.to",
-            "governance_dag",
-            "governance_dag_block",
-            "norito",
-            "chain_invalid_predecessor",
-        ),
-        (
-            "governance/dag_block_1_v1.json",
-            "governance_dag",
-            "governance_dag_block",
-            "json",
-            "valid",
-        ),
-        (
-            "governance/dag_block_1_v1.to",
-            "governance_dag",
-            "governance_dag_block",
-            "norito",
-            "valid",
-        ),
-        (
-            "governance/dag_block_bad_signature_v1.json",
-            "governance_dag",
-            "governance_dag_block",
-            "json",
-            "invalid_signature",
-        ),
-        (
-            "governance/dag_block_bad_signature_v1.to",
-            "governance_dag",
-            "governance_dag_block",
-            "norito",
-            "invalid_signature",
-        ),
-        (
-            "governance/dag_block_trailing_bytes_v1.to",
-            "governance_dag",
-            "governance_dag_block",
-            "norito",
-            "noncanonical_trailing_bytes",
-        ),
-        (
-            "governance/dag_head_bad_predecessor_v1.json",
-            "governance_dag",
-            "governance_dag_head",
-            "json",
-            "chain_invalid_predecessor",
-        ),
-        (
-            "governance/dag_head_bad_predecessor_v1.to",
-            "governance_dag",
-            "governance_dag_head",
-            "norito",
-            "chain_invalid_predecessor",
-        ),
-        (
-            "governance/dag_head_bad_signature_v1.json",
-            "governance_dag",
-            "governance_dag_head",
-            "json",
-            "invalid_signature",
-        ),
-        (
-            "governance/dag_head_bad_signature_v1.to",
-            "governance_dag",
-            "governance_dag_head",
-            "norito",
-            "invalid_signature",
-        ),
-        (
-            "governance/dag_head_v1.json",
-            "governance_dag",
-            "governance_dag_head",
-            "json",
-            "valid",
-        ),
-        (
-            "governance/dag_head_v1.to",
-            "governance_dag",
-            "governance_dag_head",
-            "norito",
-            "valid",
-        ),
-        (
-            "governance/node_v1.json",
-            "governance_dag",
-            "governance_log_node",
-            "json",
-            "valid",
-        ),
-        (
-            "governance/node_v1.to",
-            "governance_dag",
-            "governance_log_node",
-            "norito",
-            "valid",
-        ),
-        (
-            "moderation/governance_node_v1.json",
-            "moderation",
-            "moderation_ballot_governance_node",
-            "json",
-            "valid",
-        ),
-        (
-            "moderation/governance_node_v1.to",
-            "moderation",
-            "moderation_ballot_governance_node",
-            "norito",
-            "valid",
-        ),
-        (
-            "orderbook/negative/order_request_bad_signature_v1.json",
-            "orderbook",
-            "orderbook_order_request",
-            "json",
-            "invalid_signature",
-        ),
-        (
-            "orderbook/negative/order_request_bad_signature_v1.to",
-            "orderbook",
-            "orderbook_order_request",
-            "norito",
-            "invalid_signature",
-        ),
-        (
-            "orderbook/negative/order_request_trailing_bytes_v1.to",
-            "orderbook",
-            "orderbook_order_request",
-            "norito",
-            "noncanonical_trailing_bytes",
-        ),
-        (
-            "orderbook/order_cancel_v1.json",
-            "orderbook",
-            "orderbook_order_cancel",
-            "json",
-            "valid",
-        ),
-        (
-            "orderbook/order_cancel_v1.to",
-            "orderbook",
-            "orderbook_order_cancel",
-            "norito",
-            "valid",
-        ),
-        (
-            "orderbook/order_request_v1.json",
-            "orderbook",
-            "orderbook_order_request",
-            "json",
-            "valid",
-        ),
-        (
-            "orderbook/order_request_v1.to",
-            "orderbook",
-            "orderbook_order_request",
-            "norito",
-            "valid",
-        ),
-        (
-            "orderbook/settlement_channel_v1.json",
-            "orderbook",
-            "orderbook_settlement_channel",
-            "json",
-            "valid",
-        ),
-        (
-            "orderbook/settlement_channel_v1.to",
-            "orderbook",
-            "orderbook_settlement_channel",
-            "norito",
-            "valid",
-        ),
-        (
-            "orderbook/settlement_receipt_v1.json",
-            "orderbook",
-            "orderbook_settlement_receipt",
-            "json",
-            "valid",
-        ),
-        (
-            "orderbook/settlement_receipt_v1.to",
-            "orderbook",
-            "orderbook_settlement_receipt",
-            "norito",
-            "valid",
-        ),
-        (
-            "orderbook/trade_event_v1.json",
-            "orderbook",
-            "orderbook_trade_event",
-            "json",
-            "valid",
-        ),
-        (
-            "orderbook/trade_event_v1.to",
-            "orderbook",
-            "orderbook_trade_event",
-            "norito",
-            "valid",
-        ),
-        (
-            "pdp/challenge_v1.json",
-            "pdp",
-            "pdp_challenge",
-            "json",
-            "valid",
-        ),
-        (
-            "pdp/challenge_v1.to",
-            "pdp",
-            "pdp_challenge",
-            "norito",
-            "valid",
-        ),
-        (
-            "pdp/commitment_v1.json",
-            "pdp",
-            "pdp_commitment",
-            "json",
-            "valid",
-        ),
-        (
-            "pdp/commitment_v1.to",
-            "pdp",
-            "pdp_commitment",
-            "norito",
-            "valid",
-        ),
-        (
-            "pdp/negative/duplicate_hot_leaf_challenge_v1.json",
-            "pdp",
-            "pdp_challenge",
-            "json",
-            "invalid_duplicate_hot_leaf",
-        ),
-        (
-            "pdp/negative/duplicate_hot_leaf_challenge_v1.to",
-            "pdp",
-            "pdp_challenge",
-            "norito",
-            "invalid_duplicate_hot_leaf",
-        ),
-        (
-            "pdp/negative/late_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_late_proof",
-        ),
-        (
-            "pdp/negative/late_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_late_proof",
-        ),
-        (
-            "pdp/negative/missing_hot_leaf_path_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_missing_hot_leaf_path",
-        ),
-        (
-            "pdp/negative/missing_hot_leaf_path_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_missing_hot_leaf_path",
-        ),
-        (
-            "pdp/negative/missing_segment_path_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_missing_segment_path",
-        ),
-        (
-            "pdp/negative/missing_segment_path_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_missing_segment_path",
-        ),
-        (
-            "pdp/negative/missing_signature_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_missing_signature",
-        ),
-        (
-            "pdp/negative/missing_signature_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_missing_signature",
-        ),
-        (
-            "pdp/negative/wrong_manifest_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_manifest_binding",
-        ),
-        (
-            "pdp/negative/wrong_manifest_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_manifest_binding",
-        ),
-        (
-            "pdp/negative/wrong_path_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_merkle_path",
-        ),
-        (
-            "pdp/negative/wrong_path_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_merkle_path",
-        ),
-        (
-            "pdp/negative/wrong_provider_proof_v1.json",
-            "pdp",
-            "pdp_proof",
-            "json",
-            "invalid_provider_binding",
-        ),
-        (
-            "pdp/negative/wrong_provider_proof_v1.to",
-            "pdp",
-            "pdp_proof",
-            "norito",
-            "invalid_provider_binding",
-        ),
-        ("pdp/proof_v1.json", "pdp", "pdp_proof", "json", "valid"),
-        ("pdp/proof_v1.to", "pdp", "pdp_proof", "norito", "valid"),
-        (
-            "por/challenge_v1.json",
-            "por",
-            "por_challenge",
-            "json",
-            "valid",
-        ),
-        (
-            "por/challenge_v1.to",
-            "por",
-            "por_challenge",
-            "norito",
-            "valid",
-        ),
-        ("por/proof_v1.json", "por", "por_proof", "json", "valid"),
-        ("por/proof_v1.to", "por", "por_proof", "norito", "valid"),
-        (
-            "por/verdict_v1.json",
-            "por",
-            "por_audit_verdict",
-            "json",
-            "valid",
-        ),
-        (
-            "por/verdict_v1.to",
-            "por",
-            "por_audit_verdict",
-            "norito",
-            "valid",
-        ),
-        (
-            "potr/receipt_v1.json",
-            "potr",
-            "potr_receipt",
-            "json",
-            "valid",
-        ),
-        (
-            "potr/receipt_v1.to",
-            "potr",
-            "potr_receipt",
-            "norito",
-            "valid",
-        ),
-        (
-            "provider_admission/advert_v1.json",
-            "routing",
-            "provider_advert",
-            "json",
-            "valid",
-        ),
-        (
-            "provider_admission/advert_v1.to",
-            "routing",
-            "provider_advert",
-            "norito",
-            "valid",
-        ),
-        (
-            "provider_admission/envelope_v1.json",
-            "routing",
-            "provider_admission_envelope",
-            "json",
-            "valid",
-        ),
-        (
-            "provider_admission/envelope_v1.to",
-            "routing",
-            "provider_admission_envelope",
-            "norito",
-            "valid",
-        ),
-        (
-            "repair/negative/task_manifest_mismatch_v1.json",
-            "repair",
-            "repair_task_record",
-            "json",
-            "invalid_manifest_binding",
-        ),
-        (
-            "repair/negative/task_manifest_mismatch_v1.to",
-            "repair",
-            "repair_task_record",
-            "norito",
-            "invalid_manifest_binding",
-        ),
-        (
-            "repair/negative/task_provider_unassigned_v1.json",
-            "repair",
-            "repair_task_record",
-            "json",
-            "invalid_provider_assignment",
-        ),
-        (
-            "repair/negative/task_provider_unassigned_v1.to",
-            "repair",
-            "repair_task_record",
-            "norito",
-            "invalid_provider_assignment",
-        ),
-        (
-            "repair/task_v1.json",
-            "repair",
-            "repair_task_record",
-            "json",
-            "valid",
-        ),
-        (
-            "repair/task_v1.to",
-            "repair",
-            "repair_task_record",
-            "norito",
-            "valid",
-        ),
-        (
-            "replication_order/order_v1.json",
-            "routing",
-            "replication_order",
-            "json",
-            "valid",
-        ),
-        (
-            "replication_order/order_v1.to",
-            "routing",
-            "replication_order",
-            "norito",
-            "valid",
-        ),
-    ];
-    const OUTCOME_SPECS: &[(&str, &str, &str, &str, &str)] = &[
-        (
-            "governance/dag_block_bad_signature_validation_outcome_v1.json",
-            "governance_dag",
-            "block_bad_signature",
-            "Error",
-            "SFS-SIG-006",
-        ),
-        (
-            "governance/dag_block_cid_mismatch_validation_outcome_v1.json",
-            "governance_dag",
-            "block_expected_cid_mismatch",
-            "Error",
-            "SFS-GOV-004",
-        ),
-        (
-            "governance/dag_block_trailing_bytes_validation_outcome_v1.json",
-            "governance_dag",
-            "block_noncanonical_trailing_bytes",
-            "Error",
-            "SFS-NORITO-001",
-        ),
-        (
-            "governance/dag_block_validation_outcome_v1.json",
-            "governance_dag",
-            "block_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "governance/dag_head_bad_predecessor_validation_outcome_v1.json",
-            "governance_dag",
-            "head_bad_predecessor",
-            "Error",
-            "SFS-GOV-006",
-        ),
-        (
-            "governance/dag_head_bad_signature_validation_outcome_v1.json",
-            "governance_dag",
-            "head_bad_signature",
-            "Error",
-            "SFS-SIG-007",
-        ),
-        (
-            "governance/dag_head_reordered_validation_outcome_v1.json",
-            "governance_dag",
-            "head_reordered_blocks",
-            "Error",
-            "SFS-GOV-006",
-        ),
-        (
-            "governance/dag_head_validation_outcome_v1.json",
-            "governance_dag",
-            "head_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "moderation/governance_node_validation_outcome_v1.json",
-            "moderation",
-            "moderation_ballot_governance_node_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "orderbook/negative/order_request_bad_signature_validation_outcome_v1.json",
-            "orderbook",
-            "order_request_bad_signature",
-            "Error",
-            "SFS-SIG-007",
-        ),
-        (
-            "orderbook/negative/order_request_trailing_bytes_validation_outcome_v1.json",
-            "orderbook",
-            "order_request_noncanonical_trailing_bytes",
-            "Error",
-            "SFS-NORITO-001",
-        ),
-        (
-            "orderbook/order_request_validation_outcome_v1.json",
-            "orderbook",
-            "order_request_valid",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "pdp/bundle_validation_outcome_v1.json",
-            "pdp",
-            "pdp_bundle_valid",
-            "Ok",
-            "SFS-PDP-DIAG-000",
-        ),
-        (
-            "pdp/negative/duplicate_hot_leaf_challenge_validation_outcome_v1.json",
-            "pdp",
-            "duplicate_hot_leaf_challenge",
-            "Error",
-            "SFS-PDP-001",
-        ),
-        (
-            "pdp/negative/late_proof_validation_outcome_v1.json",
-            "pdp",
-            "late_proof",
-            "Error",
-            "SFS-POL-002",
-        ),
-        (
-            "pdp/negative/missing_hot_leaf_path_proof_validation_outcome_v1.json",
-            "pdp",
-            "missing_hot_leaf_path",
-            "Error",
-            "SFS-PDP-001",
-        ),
-        (
-            "pdp/negative/missing_segment_path_proof_validation_outcome_v1.json",
-            "pdp",
-            "missing_segment_path",
-            "Error",
-            "SFS-PDP-001",
-        ),
-        (
-            "pdp/negative/missing_signature_proof_validation_outcome_v1.json",
-            "pdp",
-            "missing_proof_signature",
-            "Error",
-            "SFS-SIG-008",
-        ),
-        (
-            "pdp/negative/wrong_manifest_proof_validation_outcome_v1.json",
-            "pdp",
-            "wrong_manifest",
-            "Error",
-            "SFS-PDP-003",
-        ),
-        (
-            "pdp/negative/wrong_path_proof_validation_outcome_v1.json",
-            "pdp",
-            "wrong_merkle_path",
-            "Error",
-            "SFS-PDP-003",
-        ),
-        (
-            "pdp/negative/wrong_provider_proof_validation_outcome_v1.json",
-            "pdp",
-            "wrong_provider",
-            "Error",
-            "SFS-PDP-003",
-        ),
-        (
-            "reference_sdk/appeal_finance_cancel_asset_lock_positive_validation_outcome_v1.json",
-            "appeal_finance",
-            "appeal_finance_cancel_asset_lock_positive",
-            "Ok",
-            "SFS-OK-000",
-        ),
-        (
-            "reference_sdk/appeal_finance_cancel_asset_lock_zero_expected_negative_validation_outcome_v1.json",
-            "appeal_finance",
-            "appeal_finance_cancel_asset_lock_zero_expected_negative",
-            "Error",
-            "SFS-VAL-001",
-        ),
-        (
-            "reference_sdk/bundle_heterogeneous_positive_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_heterogeneous_positive",
-            "Ok",
-            "SFS-PDP-DIAG-000",
-        ),
-        (
-            "reference_sdk/bundle_orderbook_bad_signature_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_orderbook_bad_signature_negative",
-            "Error",
-            "SFS-BND-001",
-        ),
-        (
-            "reference_sdk/bundle_orderbook_trailing_bytes_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_orderbook_trailing_bytes_negative",
-            "Error",
-            "SFS-BND-001",
-        ),
-        (
-            "reference_sdk/bundle_pdp_duplicate_hot_leaf_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_pdp_duplicate_hot_leaf_negative",
-            "Error",
-            "SFS-BND-001",
-        ),
-        (
-            "reference_sdk/bundle_pdp_missing_signature_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_pdp_missing_signature_negative",
-            "Error",
-            "SFS-BND-001",
-        ),
-        (
-            "reference_sdk/bundle_pdp_wrong_provider_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_pdp_wrong_provider_negative",
-            "Error",
-            "SFS-BND-001",
-        ),
-        (
-            "reference_sdk/bundle_repair_manifest_mismatch_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_repair_manifest_mismatch_negative",
-            "Error",
-            "SFS-BND-002",
-        ),
-        (
-            "reference_sdk/bundle_repair_provider_unassigned_negative_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_repair_provider_unassigned_negative",
-            "Error",
-            "SFS-BND-003",
-        ),
-        (
-            "reference_sdk/bundle_routing_admission_positive_validation_outcome_v1.json",
-            "reference_sdk",
-            "bundle_routing_admission_positive",
-            "Ok",
-            "SFS-OK-000",
-        ),
-    ];
+    let specs = load_ordered_inventory_specs(
+        REFERENCE_SDK_INVENTORY_SPECS_JSON,
+        REFERENCE_SDK_INVENTORY_SPECS_SCHEMA,
+        &["path", "domain", "kind", "encoding", "expectation"],
+        &["path", "domain", "scenario", "status", "code"],
+        82,
+        32,
+    )?;
 
-    if PAYLOAD_SPECS.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-        || OUTCOME_SPECS.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-    {
+    let paths_sorted = |rows: &[Vec<String>]| {
+        rows.windows(2)
+            .all(|pair| pair[0][0].as_str() < pair[1][0].as_str())
+    };
+    if !paths_sorted(&specs.payloads) || !paths_sorted(&specs.outcomes) {
         return Err("reference SDK fixture inventory paths must be unique and sorted".into());
     }
 
-    let mut payloads = Vec::with_capacity(PAYLOAD_SPECS.len());
-    for (path, domain, kind, encoding, expectation) in PAYLOAD_SPECS {
-        let (byte_length, digest) = governance_sdk_fixture_binding(&fixtures_root.join(path))?;
+    let mut payloads = Vec::with_capacity(specs.payloads.len());
+    for row in specs.payloads {
+        let [path, domain, kind, encoding, expectation] =
+            row.try_into().expect("validated reference payload width");
+        let (byte_length, digest) = governance_sdk_fixture_binding(&fixtures_root.join(&path))?;
         payloads.push(ReferenceSdkPayloadInventoryEntryV1 {
-            path: (*path).to_owned(),
-            domain: (*domain).to_owned(),
-            kind: (*kind).to_owned(),
-            encoding: (*encoding).to_owned(),
-            expectation: (*expectation).to_owned(),
+            path,
+            domain,
+            kind,
+            encoding,
+            expectation,
             byte_length,
             sha256: digest,
         });
     }
 
-    let mut outcomes = Vec::with_capacity(OUTCOME_SPECS.len());
-    for (path, domain, scenario, status, code) in OUTCOME_SPECS {
-        let (byte_length, digest) = governance_sdk_fixture_binding(&fixtures_root.join(path))?;
+    let mut outcomes = Vec::with_capacity(specs.outcomes.len());
+    for row in specs.outcomes {
+        let [path, domain, scenario, status, code] =
+            row.try_into().expect("validated reference outcome width");
+        let (byte_length, digest) = governance_sdk_fixture_binding(&fixtures_root.join(&path))?;
         outcomes.push(ReferenceSdkOutcomeInventoryEntryV1 {
-            path: (*path).to_owned(),
-            domain: (*domain).to_owned(),
-            scenario: (*scenario).to_owned(),
-            status: (*status).to_owned(),
-            code: (*code).to_owned(),
+            path,
+            domain,
+            scenario,
+            status,
+            code,
             byte_length,
             sha256: digest,
         });

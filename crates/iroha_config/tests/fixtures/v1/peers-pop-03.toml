@@ -1,0 +1,8 @@
+
+trusted_peers = [
+  "{base_pk}@127.0.0.1:1338",
+]
+
+[[trusted_peers_pop]]
+public_key = "{base_pk}"
+pop_hex = "not-hex"

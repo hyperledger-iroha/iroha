@@ -1,31 +1,107 @@
 # Roadmap
 
-Last updated: 2026-08-12
+Last updated: 2026-08-15
 
 This roadmap is the public, high-level view of current Hyperledger Iroha work.
 Completed history lives in [`status.md`](./status.md).
 
 ## Build-efficiency closeout
 
-- Preserve the reviewed 5,067,263-line first-party Rust baseline and the
-  4,560,536-line ten-percent ceiling. The current 5,014,603-line ratchet leaves
-  a 454,067-line gap; do not redefine the baseline, count moved test code as a
-  physical reduction, or weaken required runtime, security, consensus, SDK, or
-  release-evidence behavior to close it.
-- Add the new source and fixture files to the eventual signed commit, then rerun
-  the strict SDK source-closure guard from the tracked candidate. Keep the
-  staged merge-resolution layer and unstaged optimization layer reviewable
-  until that signed commit is prepared.
-- Obtain the reviewed workspace lockfile that matches the merged manifests
-  without locally regenerating `Cargo.lock`. From that immutable candidate, run
-  the full locked workspace build and tests, strict all-target/all-feature
-  Clippy, ABI and canonical wire goldens, focused Sumeragi/Kura recovery suites,
-  and representative four-validator deterministic consensus tests.
+- Preserve the achieved 4,523,486-line candidate and the fixed 5,067,263-line
+  provenance baseline. The mandatory 4,540,000 ceiling is complete with 16,514
+  lines of headroom; PR and release gates now enforce it with zero source-budget
+  findings. Do not raise the converged 4,540,000 ratchet, count Rust file moves
+  as reductions, or weaken the source-bound logical registries. The 4,500,000
+  working target is an optional non-blocking follow-up, currently 23,486 lines
+  away.
+- Add every new source, package-local inventory, guard and fixture to the
+  eventual signed commit, then rerun the strict source-closure and logical
+  registry guards from that tracked candidate. Keep the current tracked
+  modifications and untracked optimization assets intact and reviewable until
+  the signed commit is prepared.
+- Obtain the reviewed external Cargo v4 lock and complete offline Cargo cache
+  that match the merged manifests without locally regenerating `Cargo.lock`.
+  Package them with `scripts/qualify_authenticated_cargo_inputs.py`, upload the
+  deterministic immutable bundle, and independently publish its numeric
+  artifact ID, exact digests, and reviewer in the qualification record. From
+  that clean immutable candidate, run the full locked workspace build and
+  tests, strict all-target/all-feature Clippy, ABI and canonical wire goldens,
+  focused Sumeragi/Kura recovery suites, and representative four-validator
+  deterministic consensus tests.
 - Capture comparable `valid: true` cold/warm and compiler-work reports for the
-  baseline and candidate with identical source, lock, toolchain, arguments,
-  environment, and host. Expand compile-unit coverage beyond the current
-  data-model graph to the daemon, CLI, and workspace release lanes before
-  claiming reduced compiler work or runtime performance neutrality.
+  baseline and candidate. Each revision must bind one internally consistent
+  source, manifest, and authenticated-lock identity; compare them on the same
+  host, toolchain, job count, environment, and arguments even when reviewed
+  locks differ between revisions. Qualify all four now-wired compile-unit
+  lanes—data model, daemon, CLI, and workspace release—before claiming reduced
+  compiler work or runtime performance neutrality; every baseline is currently
+  fail-closed as `pending`. The fixed 48-capture runner and strict schema-v4
+  comparator are present, but they deliberately stop with
+  `profile_evidence.kernel_write_isolation_unavailable` before session creation
+  or Cargo. Implement and independently review the required Linux
+  subreaper/dumpability/Landlock/seccomp helper before removing that blocker;
+  parent-side mode bits and post-run hashes alone cannot authenticate inputs
+  against transient same-UID build-child writes.
+- Keep the new Linux isolation v1 contract, pending qualification record, fake
+  exact-source worker, and Sumeragi formal plan execution-disabled. They reserve
+  shapes for review but supply no authority, C helper, rootfs, CLI, process
+  launcher, realm, or workflow path, and current v1 handoffs never execute
+  them. Before wiring any import, download, or job, provision a prebuilt
+  independently reviewed Linux helper/rootfs and implement and review the
+  atomic durable successor authority.
+- Operate and independently review the implemented deterministic Sumeragi
+  formal packer/inspector/download qualifier for its excluded manifest/lock,
+  pinned Java, TLAPS/TLC, Apalache and Verus payloads, offline Cargo cache and
+  Rustup tree; retain the exact ZIP and publish only the resulting external
+  candidate Q. Keep Q outside its measured source S to avoid source-manifest
+  self-reference, and use the audited disjoint control checkout C plus S with
+  the shared `python3 -I -S` handoff preparer and a private `0700` output
+  parent. The resulting data-only receipt retains
+  `kernel_write_isolation_unavailable` with every activity flag false. Then
+  implement the missing private exact-source executor. The current preflight
+  authenticates the checked source-side contract, retains blocker evidence,
+  rejects `qualified`, and starts no workload. Treat
+  `.github/workflows/nightly_sumeragi_formal.yml` only as diagnostic and
+  non-qualifying because it installs and runs tools outside that authenticated
+  pending corridor. Likewise,
+  operate and review both deterministic Nexus schema-v2 lock/cache/toolchain
+  bundle qualifiers and their distinct numeric artifact coordinates. Keep the
+  resulting external qualification Q outside its measured source S to avoid a
+  source-manifest self-reference, then use the audited control checkout C and
+  S to prepare one blocked data-only handoff per cross-dataspace/cross-lane
+  suite. The preparer is present, but every handoff retains
+  `kernel_write_isolation_unavailable`; implement and independently review a
+  successor isolation-attested schema and one disposable exact-source executor
+  per suite. The checked qualification stays pending, and its jobs still reject
+  `qualified` before any tool, Cargo, test, or network activity. Complete the
+  separate pending nightly-2025-05-08/cargo-fuzz 0.13.2 corridor: independently
+  review and operate the implemented deterministic full-source manifest,
+  packer, reusable inspector, and real numeric Actions-artifact qualifier for
+  both fuzz v4 locks, normalized Cargo cache, full Rustup nightly tree plus
+  Cargo/rustc/rustdoc, Rustup and cargo-fuzz executables. Retain the exact inner
+  ZIP outside Actions retention and record only an independently reviewed
+  external candidate Q; no payload, artifact coordinate, or review evidence is
+  currently claimed. Keep fuzz Q outside its measured S and use the same
+  audited C/measured S, mandatory `python3 -I -S`, and private `0700` handoff
+  path. That receipt also retains `kernel_write_isolation_unavailable` and all
+  activity flags false. Then implement the reserved clean exact-source, private
+  offline executor with no network or Cargo install and with every extraction,
+  source, tool, target-lease and per-target transcript checkpoint. The checked
+  fuzz record is intentionally all-null `pending`, and its execution-free
+  preflight rejects `qualified` before artifact/tool discovery; do not enable a
+  runner piecemeal. These four jobs remain fail closed, so
+  ordinary workspace lock and profile qualification alone cannot make the PR
+  or release workflow green.
+- Qualify and execute the fixed `four-validator-release-v1` consensus suite.
+  Its multi-command authenticated adapter now owns one exact-commit snapshot,
+  reviewed external lock/cache, private tool/cache/HOME/tmp and target
+  lifecycle; three release program builds; two JSON no-run integration-target
+  builds; a held read-only five-executable bundle; twelve bounded direct test
+  harness invocations; and exact 4 passed / 0 failed / 0 skipped evidence for
+  the pinned four-validator NPoS/DA/RBC scenarios. The workflow and static
+  preflight remain fail-closed before Cargo/network while the external input
+  qualification is pending. Once those reviewed inputs exist, capture the real
+  runtime report and retain it with the exact-SHA release evidence.
 
 ## Exact network identity completion
 
@@ -899,7 +975,7 @@ modules and `525/525` focused `G-UNIT` entries. Its canonical 526-line TSV has
 SHA-256
 `dc428b5bb9054495ef88aacd5b07a0f932ba2ada9da0c015dc45f36edbdf1352`.
 The separate canonical production module/test TSV has SHA-256
-`07da36398f20bccca0d535ebad55cf21c1239e1773369ba063af7bed643eb9bf`;
+`327e13cc5b9853ec8a36d3c0e8b1805bb3c33ebe0dc923be87ffd502859b3a21`;
 the newest rows bind crash-safe autonomous lifecycle terminal completion,
 startup reconciliation before lane-work activation, and the exact pre-mutation
 terminal-sweep partition. The duplicate inline V2 core network simulations
@@ -929,7 +1005,7 @@ The Rust-owned protocol-4 grouped fixture contains 55 negative controls and
 hashes to
 `48be8e2e0df144d17168210da02bdbbbe9e027e9a0071327286d62364c300ebb`;
 its grouped and diagnostics suite-source manifests hash to
-`86dd4b10f7e5274567ced410c1008681213b9de98f44186e7e9e94a47fa4a8d3`
+`6b647cdadef8f6c505d3588f2257b991390cb8cbb6a64f3168c64597f1b3293e`
 and
 `79ebd39ff5a534079b9c62daa1d45d8d78b7546d48601d6a0008948f604cb378`;
 the synchronized 48-line wire TSV hashes to
@@ -1009,7 +1085,7 @@ The remaining work is evidence-driven and must stay in order:
   fixture SHA-256
   `48be8e2e0df144d17168210da02bdbbbe9e027e9a0071327286d62364c300ebb`,
   grouped/diagnostics suite-source manifest SHA-256 values
-  `86dd4b10f7e5274567ced410c1008681213b9de98f44186e7e9e94a47fa4a8d3`
+  `6b647cdadef8f6c505d3588f2257b991390cb8cbb6a64f3168c64597f1b3293e`
   and
   `79ebd39ff5a534079b9c62daa1d45d8d78b7546d48601d6a0008948f604cb378`,
   and wire-TSV SHA-256

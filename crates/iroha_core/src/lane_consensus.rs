@@ -5606,6 +5606,19 @@ mod tests {
 
     use super::*;
 
+    // Keep each unchanged consensus assertion payload as one declarative case row.
+    macro_rules! lane_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     fn checked_bls_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
             .expect("generate checked lane block BLS fixture keypair")
@@ -5743,18 +5756,11 @@ mod tests {
             changed.final_frontier.native_application = None;
             changed
         };
-        assert_ne!(
-            body.signature_preimage(),
-            without_native.signature_preimage(),
-            "missing Native evidence must change the committee-signed body"
-        );
+        lane_check!(ne => body.signature_preimage(), without_native.signature_preimage(), "missing Native evidence must change the committee-signed body");
 
         let mut changed = body.clone();
         changed.final_frontier.lane_incarnation = Hash::new(b"stale-drain-incarnation");
-        assert_eq!(
-            validate_lane_drain_certificate_body(&changed),
-            Err(LaneDrainCertificateError::FrontierRouteMismatch)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&changed), Err(LaneDrainCertificateError::FrontierRouteMismatch));
 
         changed = body.clone();
         changed
@@ -5763,17 +5769,11 @@ mod tests {
             .as_mut()
             .expect("Native fixture")
             .manifest_artifact_hash = Hash::prehashed([0; Hash::LENGTH]);
-        assert_eq!(
-            validate_lane_drain_certificate_body(&changed),
-            Err(LaneDrainCertificateError::InvalidFrontierEvidence)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&changed), Err(LaneDrainCertificateError::InvalidFrontierEvidence));
 
         changed = body;
         changed.final_frontier.unresolved_evidence_root = Hash::new(b"unresolved-lane-work");
-        assert_eq!(
-            validate_lane_drain_certificate_body(&changed),
-            Err(LaneDrainCertificateError::UnresolvedEvidence)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&changed), Err(LaneDrainCertificateError::UnresolvedEvidence));
     }
 
     #[test]
@@ -5800,14 +5800,7 @@ mod tests {
         assert_eq!(certificate.body, body);
         assert_eq!(certificate.validator_set, validator_set);
         assert_eq!(certificate.signer_proofs.len(), 3);
-        assert_eq!(
-            certificate
-                .signers_bitmap
-                .iter()
-                .map(|byte| byte.count_ones())
-                .sum::<u32>(),
-            3
-        );
+        lane_check!(eq => certificate .signers_bitmap .iter() .map(|byte| byte.count_ones()) .sum::<u32>(), 3);
 
         let encoded = certificate.encode();
         let decoded = LaneDrainCertificateV1::decode(&mut encoded.as_slice())
@@ -5843,15 +5836,9 @@ mod tests {
             LaneDrainVoteV1::new_signed(advanced.clone(), peer(signer), signer.private_key())
                 .expect("valid refreshed drain vote");
 
-        assert_eq!(
-            state.insert_vote(refreshed_vote.clone(), now + Duration::from_secs(1)),
-            Ok(true)
-        );
+        lane_check!(eq => state.insert_vote(refreshed_vote.clone(), now + Duration::from_secs(1)), Ok(true));
         assert_eq!(state.active_body(), Some(&advanced));
-        assert_eq!(
-            state.votes().get(&refreshed_vote.signer),
-            Some(&refreshed_vote)
-        );
+        lane_check!(eq => state.votes().get(&refreshed_vote.signer), Some(&refreshed_vote));
         assert!(state.remote_equivocators.is_empty());
     }
 
@@ -5890,17 +5877,11 @@ mod tests {
             let conflicting_vote =
                 LaneDrainVoteV1::new_signed(conflict, peer(signer), signer.private_key())
                     .expect("structurally valid conflicting drain vote");
-            assert_eq!(
-                state.insert_vote(conflicting_vote, now + Duration::from_secs(1)),
-                Err("signer equivocated or regressed across drain bodies")
-            );
+            lane_check!(eq => state.insert_vote(conflicting_vote, now + Duration::from_secs(1)), Err("signer equivocated or regressed across drain bodies"));
             assert!(state.votes().is_empty());
 
             state.retain_body(Some(body.clone()));
-            assert_eq!(
-                state.insert_vote(initial_vote, now + Duration::from_secs(2)),
-                Err("signer already equivocated for this drain intent")
-            );
+            lane_check!(eq => state.insert_vote(initial_vote, now + Duration::from_secs(2)), Err("signer already equivocated for this drain intent"));
             assert!(state.votes().is_empty());
         }
     }
@@ -5922,27 +5903,15 @@ mod tests {
             let vote =
                 LaneDrainVoteV1::new_signed(body.clone(), peer(signer), signer.private_key())
                     .expect("valid under-quorum drain vote");
-            assert_eq!(
-                state.insert_vote(
-                    vote,
-                    now + Duration::from_secs(u64::try_from(offset).expect("offset fits")),
-                ),
-                Ok(true)
-            );
+            lane_check!(eq => state.insert_vote( vote, now + Duration::from_secs(u64::try_from(offset).expect("offset fits")), ), Ok(true));
         }
         let under_quorum = state.votes().values().cloned().collect::<Vec<_>>();
-        assert_eq!(
-            aggregate_lane_drain_votes(body.clone(), validator_set.clone(), &under_quorum),
-            Err(LaneDrainCertificateError::QuorumNotMet)
-        );
+        lane_check!(eq => aggregate_lane_drain_votes(body.clone(), validator_set.clone(), &under_quorum), Err(LaneDrainCertificateError::QuorumNotMet));
 
         let quorum_vote =
             LaneDrainVoteV1::new_signed(body.clone(), peer(&keys[2]), keys[2].private_key())
                 .expect("valid quorum drain vote");
-        assert_eq!(
-            state.insert_vote(quorum_vote, now + Duration::from_secs(2)),
-            Ok(true)
-        );
+        lane_check!(eq => state.insert_vote(quorum_vote, now + Duration::from_secs(2)), Ok(true));
         let quorum_votes = state.votes().values().cloned().collect::<Vec<_>>();
         let certificate = aggregate_lane_drain_votes(body, validator_set, &quorum_votes)
             .expect("exact quorum seals a drain certificate");
@@ -5972,10 +5941,7 @@ mod tests {
             .into_iter()
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            lane_drain_vote_recipients(&lane_committee, &global_committee, local_peer),
-            expected
-        );
+        lane_check!(eq => lane_drain_vote_recipients(&lane_committee, &global_committee, local_peer), expected);
     }
 
     #[test]
@@ -5991,12 +5957,7 @@ mod tests {
         let vote = LaneDrainVoteV1::new_signed(body, peer(&keys[0]), keys[0].private_key())
             .expect("maximum-committee drain vote is valid");
         let encoded = norito::to_bytes(&vote).expect("drain vote encodes");
-        assert!(
-            encoded.len() <= MAX_LANE_DRAIN_VOTE_BYTES,
-            "maximum-committee drain vote uses {} bytes, above its {}-byte envelope",
-            encoded.len(),
-            MAX_LANE_DRAIN_VOTE_BYTES
-        );
+        lane_check!(bool => encoded.len() <= MAX_LANE_DRAIN_VOTE_BYTES, "maximum-committee drain vote uses {} bytes, above its {}-byte envelope", encoded.len(), MAX_LANE_DRAIN_VOTE_BYTES);
     }
 
     #[test]
@@ -6022,12 +5983,7 @@ mod tests {
             .expect("maximum-committee drain certificate is valid");
         let encoded = norito::to_bytes(&certificate).expect("drain certificate encodes");
 
-        assert!(
-            encoded.len() <= MAX_LANE_DRAIN_CERTIFICATE_BYTES,
-            "maximum-committee drain certificate uses {} bytes, above its {}-byte envelope",
-            encoded.len(),
-            MAX_LANE_DRAIN_CERTIFICATE_BYTES
-        );
+        lane_check!(bool => encoded.len() <= MAX_LANE_DRAIN_CERTIFICATE_BYTES, "maximum-committee drain certificate uses {} bytes, above its {}-byte envelope", encoded.len(), MAX_LANE_DRAIN_CERTIFICATE_BYTES);
         validate_lane_drain_certificate(&certificate)
             .expect("maximum-committee certificate verifies from its own evidence");
     }
@@ -6077,11 +6033,7 @@ mod tests {
         forged.body.final_frontier.lane_block_descriptor_hash = Some(Hash::new(b"wrong-final-tip"));
         forged_bodies.push(forged);
         for forged in forged_bodies {
-            assert_eq!(
-                validate_lane_drain_certificate(&forged),
-                Err(LaneDrainCertificateError::InvalidAggregateSignature),
-                "every consensus-field mutation must invalidate the aggregate signature"
-            );
+            lane_check!(eq => validate_lane_drain_certificate(&forged), Err(LaneDrainCertificateError::InvalidAggregateSignature), "every consensus-field mutation must invalidate the aggregate signature");
         }
 
         let mut wrong_committee = certificate.clone();
@@ -6089,10 +6041,7 @@ mod tests {
             .validator_set
             .pop()
             .expect("certificate carries the four-validator committee");
-        assert_eq!(
-            validate_lane_drain_certificate(&wrong_committee),
-            Err(LaneDrainCertificateError::InvalidValidatorSet)
-        );
+        lane_check!(eq => validate_lane_drain_certificate(&wrong_committee), Err(LaneDrainCertificateError::InvalidValidatorSet));
 
         let mut under_quorum = certificate.clone();
         let removed_index = usize::try_from(
@@ -6104,74 +6053,39 @@ mod tests {
         )
         .expect("signer index fits");
         under_quorum.signers_bitmap[removed_index / 8] &= !(1_u8 << (removed_index % 8));
-        assert_eq!(
-            validate_lane_drain_certificate(&under_quorum),
-            Err(LaneDrainCertificateError::QuorumNotMet)
-        );
+        lane_check!(eq => validate_lane_drain_certificate(&under_quorum), Err(LaneDrainCertificateError::QuorumNotMet));
 
         let mut padded = certificate.clone();
         padded.signers_bitmap[0] |= 1_u8 << 7;
-        assert_eq!(
-            validate_lane_drain_certificate(&padded),
-            Err(LaneDrainCertificateError::InvalidBitmap)
-        );
+        lane_check!(eq => validate_lane_drain_certificate(&padded), Err(LaneDrainCertificateError::InvalidBitmap));
 
         let mut oversized_vote = votes[0].clone();
         oversized_vote.bls_signature = vec![0_u8; MAX_LANE_DRAIN_VOTE_BYTES];
-        assert_eq!(
-            oversized_vote.validate_ingress(),
-            Err(LaneDrainCertificateError::VoteTooLarge)
-        );
+        lane_check!(eq => oversized_vote.validate_ingress(), Err(LaneDrainCertificateError::VoteTooLarge));
         let mut forged_pop = votes[0].clone();
         forged_pop.proof_of_possession[0] ^= 0x80;
-        assert_eq!(
-            forged_pop.validate_ingress(),
-            Err(LaneDrainCertificateError::InvalidProofOfPossession)
-        );
+        lane_check!(eq => forged_pop.validate_ingress(), Err(LaneDrainCertificateError::InvalidProofOfPossession));
 
-        assert_eq!(
-            aggregate_lane_drain_votes(
-                body.clone(),
-                validator_set.clone(),
-                &[votes[0].clone(), votes[0].clone(), votes[1].clone()],
-            ),
-            Err(LaneDrainCertificateError::DuplicateSigner)
-        );
+        lane_check!(eq => aggregate_lane_drain_votes( body.clone(), validator_set.clone(), &[votes[0].clone(), votes[0].clone(), votes[1].clone()], ), Err(LaneDrainCertificateError::DuplicateSigner));
         let mut conflicting_vote = votes[2].clone();
         conflicting_vote.body.final_frontier.lane_block_height = 6;
         conflicting_vote
             .body
             .final_frontier
             .lane_block_descriptor_hash = Some(Hash::new(b"conflicting-final-tip"));
-        assert_eq!(
-            aggregate_lane_drain_votes(
-                body,
-                validator_set,
-                &[votes[0].clone(), votes[1].clone(), conflicting_vote],
-            ),
-            Err(LaneDrainCertificateError::BodyMismatch)
-        );
+        lane_check!(eq => aggregate_lane_drain_votes( body, validator_set, &[votes[0].clone(), votes[1].clone(), conflicting_vote], ), Err(LaneDrainCertificateError::BodyMismatch));
 
         let (mut malformed, _) = lane_drain_fixture(&keys);
         malformed.final_frontier.lane_block_height = 0;
-        assert_eq!(
-            validate_lane_drain_certificate_body(&malformed),
-            Err(LaneDrainCertificateError::FrontierRegression)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&malformed), Err(LaneDrainCertificateError::FrontierRegression));
         malformed.final_frontier.lane_block_height = 5;
         malformed.final_frontier.lane_block_descriptor_hash = None;
-        assert_eq!(
-            validate_lane_drain_certificate_body(&malformed),
-            Err(LaneDrainCertificateError::FrontierHashMismatch)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&malformed), Err(LaneDrainCertificateError::FrontierHashMismatch));
         let (mut noncanonical_committee, _) = lane_drain_fixture(&keys);
         noncanonical_committee.intent.validator_set.swap(0, 1);
         noncanonical_committee.intent.validator_set_hash =
             HashOf::new(&noncanonical_committee.intent.validator_set);
-        assert_eq!(
-            validate_lane_drain_certificate_body(&noncanonical_committee),
-            Err(LaneDrainCertificateError::InvalidIntent)
-        );
+        lane_check!(eq => validate_lane_drain_certificate_body(&noncanonical_committee), Err(LaneDrainCertificateError::InvalidIntent));
     }
 
     fn aligned_validator_pops(validator_set: &[PeerId], keypairs: &[KeyPair]) -> Vec<Vec<u8>> {
@@ -6412,44 +6326,25 @@ mod tests {
         let attached = hint_free
             .attach_global_hint_exact(replacement_hint, network_id, epoch)
             .expect("the finalized hint does not change authenticated payload identity");
-        assert_eq!(
-            attached.origin_proposal.payload_block_hint,
-            Some(replacement_hint)
-        );
+        lane_check!(eq => attached.origin_proposal.payload_block_hint, Some(replacement_hint));
         assert_eq!(attached.payload_hash, payload_hash);
         assert_eq!(attached.producer_signature, producer_signature);
         assert_eq!(attached.reservation_keys.encode(), reservation_bytes);
-        assert_eq!(
-            payload.attach_global_hint_exact(replacement_hint, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint),
-            "an already hinted payload cannot be rebound to another carrier"
-        );
+        lane_check!(eq => payload.attach_global_hint_exact(replacement_hint, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint), "an already hinted payload cannot be rebound to another carrier");
         let mut zero_height = replacement_hint;
         zero_height.proposal_height = 0;
-        assert_eq!(
-            hint_free.attach_global_hint_exact(zero_height, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint)
-        );
+        lane_check!(eq => hint_free.attach_global_hint_exact(zero_height, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint));
         let mut zero_hash = replacement_hint;
         zero_hash.proposal_block_hash =
             HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0; Hash::LENGTH]));
-        assert_eq!(
-            hint_free.attach_global_hint_exact(zero_hash, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint)
-        );
+        lane_check!(eq => hint_free.attach_global_hint_exact(zero_hash, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint));
 
         let mut legacy = payload.clone();
         legacy.version = 1;
-        assert_eq!(
-            legacy.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::UnsupportedVersion)
-        );
+        lane_check!(eq => legacy.validate(network_id, epoch), Err(LaneAutonomousArtifactError::UnsupportedVersion));
         let mut unknown = payload;
         unknown.version = LANE_EXECUTABLE_PAYLOAD_VERSION_V2 + 1;
-        assert_eq!(
-            unknown.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::UnsupportedVersion)
-        );
+        lane_check!(eq => unknown.validate(network_id, epoch), Err(LaneAutonomousArtifactError::UnsupportedVersion));
     }
 
     #[test]
@@ -6461,11 +6356,7 @@ mod tests {
         ];
         let (network_id, epoch, payload) = autonomous_payload_fixture(&keypairs);
         let descriptor = &payload.origin_proposal.descriptor;
-        assert_eq!(
-            deterministic_lane_author(&descriptor.validator_set, descriptor.lane_block_height),
-            Some(&payload.producer),
-            "the positive fixture must rotate to the exact lane-height author",
-        );
+        lane_check!(eq => deterministic_lane_author(&descriptor.validator_set, descriptor.lane_block_height), Some(&payload.producer), "the positive fixture must rotate to the exact lane-height author",);
 
         let wrong_key = keypairs
             .iter()
@@ -6480,11 +6371,7 @@ mod tests {
             .expect("wrong lane author can still make a cryptographically valid signature")
             .payload()
             .to_vec();
-        assert_eq!(
-            wrong_author.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ProducerNotDeterministicAuthor),
-            "committee membership and a valid signature must not confer slot authorship",
-        );
+        lane_check!(eq => wrong_author.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ProducerNotDeterministicAuthor), "committee membership and a valid signature must not confer slot authorship",);
 
         let mut hint_free = payload.clone();
         hint_free.origin_proposal.payload_block_hint = None;
@@ -6534,30 +6421,10 @@ mod tests {
             let alternate_flags =
                 norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
             let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            assert_eq!(
-                autonomous_lane_payload_envelope(&payload, network_id, epoch)
-                    .expect("encode envelope under alternate ambient layout"),
-                envelope,
-                "autonomous envelope bytes must ignore the caller's ambient Norito layout"
-            );
-            assert_eq!(
-                decode_autonomous_lane_payload_envelope(&envelope, network_id, epoch)
-                    .expect("decode canonical envelope under alternate ambient layout"),
-                payload
-            );
-            assert_eq!(
-                payload
-                    .computed_payload_hash()
-                    .expect("compute payload identity under alternate ambient layout"),
-                payload_hash
-            );
-            assert_eq!(
-                payload
-                    .producer_signature_preimage()
-                    .expect("producer signature preimage encodes under alternate ambient layout"),
-                producer_preimage,
-                "producer signature identity must ignore the caller's ambient Norito layout"
-            );
+            lane_check!(eq => autonomous_lane_payload_envelope(&payload, network_id, epoch) .expect("encode envelope under alternate ambient layout"), envelope, "autonomous envelope bytes must ignore the caller's ambient Norito layout");
+            lane_check!(eq => decode_autonomous_lane_payload_envelope(&envelope, network_id, epoch) .expect("decode canonical envelope under alternate ambient layout"), payload);
+            lane_check!(eq => payload .computed_payload_hash() .expect("compute payload identity under alternate ambient layout"), payload_hash);
+            lane_check!(eq => payload .producer_signature_preimage() .expect("producer signature preimage encodes under alternate ambient layout"), producer_preimage, "producer signature identity must ignore the caller's ambient Norito layout");
         }
 
         let producer_key = keypairs
@@ -6584,10 +6451,7 @@ mod tests {
             producer_key.private_key(),
         )
         .expect("construct independently valid nonzero-view payload");
-        assert_eq!(
-            autonomous_lane_payload_envelope(&nonzero_view_payload, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint)
-        );
+        lane_check!(eq => autonomous_lane_payload_envelope(&nonzero_view_payload, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint));
         let nonzero_view_descriptor = &nonzero_view_payload.origin_proposal.descriptor;
         let mut nonzero_view_envelope = envelope.clone();
         nonzero_view_envelope.lane_block_view = nonzero_view_descriptor.lane_block_view;
@@ -6597,24 +6461,15 @@ mod tests {
         nonzero_view_envelope.producer = nonzero_view_payload.producer.clone();
         nonzero_view_envelope.canonical_payload =
             norito::to_bytes(&nonzero_view_payload).expect("nonzero-view payload encodes");
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&nonzero_view_envelope, network_id, epoch,),
-            Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&nonzero_view_envelope, network_id, epoch,), Err(LaneAutonomousArtifactError::InvalidGlobalAnchorHint));
 
         let mut legacy_envelope = envelope.clone();
         legacy_envelope.version = 0;
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&legacy_envelope, network_id, epoch),
-            Err(LaneAutonomousArtifactError::UnsupportedVersion)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&legacy_envelope, network_id, epoch), Err(LaneAutonomousArtifactError::UnsupportedVersion));
 
         let mut field_substitution = envelope.clone();
         field_substitution.descriptor_hash = Hash::new(b"substituted-envelope-descriptor");
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&field_substitution, network_id, epoch),
-            Err(LaneAutonomousArtifactError::PayloadEnvelopeMismatch)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&field_substitution, network_id, epoch), Err(LaneAutonomousArtifactError::PayloadEnvelopeMismatch));
 
         let mut substituted_reservations = payload.reservation_keys.clone();
         substituted_reservations[0].reservation_owner_hash =
@@ -6634,34 +6489,22 @@ mod tests {
         let mut body_substitution = envelope.clone();
         body_substitution.canonical_payload =
             norito::to_bytes(&substituted_payload).expect("substituted payload encodes");
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&body_substitution, network_id, epoch),
-            Err(LaneAutonomousArtifactError::PayloadEnvelopeMismatch)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&body_substitution, network_id, epoch), Err(LaneAutonomousArtifactError::PayloadEnvelopeMismatch));
 
         let mut trailing = envelope.clone();
         trailing.canonical_payload.push(0);
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&trailing, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidCanonicalPayloadEncoding)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&trailing, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidCanonicalPayloadEncoding));
 
         let mut noncanonical = envelope.clone();
         noncanonical.canonical_payload =
             norito::to_compressed_bytes(&payload, Some(norito::CompressionConfig::default()))
                 .expect("alternate valid payload framing encodes");
         assert_ne!(noncanonical.canonical_payload, envelope.canonical_payload);
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&noncanonical, network_id, epoch),
-            Err(LaneAutonomousArtifactError::InvalidCanonicalPayloadEncoding)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&noncanonical, network_id, epoch), Err(LaneAutonomousArtifactError::InvalidCanonicalPayloadEncoding));
 
         let mut oversized = envelope;
         oversized.canonical_payload = vec![0; MAX_MERGE_EXECUTION_AUTONOMOUS_SOURCE_BYTES + 1];
-        assert_eq!(
-            decode_autonomous_lane_payload_envelope(&oversized, network_id, epoch),
-            Err(LaneAutonomousArtifactError::PayloadEnvelopeByteLimitExceeded)
-        );
+        lane_check!(eq => decode_autonomous_lane_payload_envelope(&oversized, network_id, epoch), Err(LaneAutonomousArtifactError::PayloadEnvelopeByteLimitExceeded));
     }
 
     fn durable_new_view_certificate(
@@ -6755,15 +6598,7 @@ mod tests {
             .expect("availability QC")
             .body
             .executable_payload_hash = Hash::new(b"wrong-availability-payload");
-        assert_eq!(
-            validate_lane_payload_availability_certificate(
-                &wrong_payload,
-                &payload,
-                network_id,
-                epoch,
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityMismatch)
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate( &wrong_payload, &payload, network_id, epoch, ), Err(LaneAutonomousArtifactError::AvailabilityMismatch));
         let mut forged = durable.clone();
         forged
             .certificate
@@ -6771,21 +6606,10 @@ mod tests {
             .as_mut()
             .expect("availability QC")
             .bls_aggregate_signature[0] ^= 1;
-        assert_eq!(
-            validate_lane_payload_availability_certificate(&forged, &payload, network_id, epoch,),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityCertificate)
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate(&forged, &payload, network_id, epoch,), Err(LaneAutonomousArtifactError::InvalidAvailabilityCertificate));
         let mut forged_prepare = durable;
         forged_prepare.certificate.bls_aggregate_signature[0] ^= 1;
-        assert_eq!(
-            validate_lane_payload_availability_certificate(
-                &forged_prepare,
-                &payload,
-                network_id,
-                epoch,
-            ),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityCertificate)
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate( &forged_prepare, &payload, network_id, epoch, ), Err(LaneAutonomousArtifactError::InvalidAvailabilityCertificate));
     }
 
     #[test]
@@ -6832,26 +6656,15 @@ mod tests {
             .collect::<Vec<_>>();
         let availability_body = ready_votes[0].body.clone();
         let validator_set = payload.origin_proposal.descriptor.validator_set.clone();
-        assert!(
-            norito::to_bytes(&availability_body)
-                .expect("availability body encodes")
-                .len()
-                <= MAX_LANE_PAYLOAD_AVAILABILITY_BODY_BYTES
-        );
+        lane_check!(bool => norito::to_bytes(&availability_body) .expect("availability body encodes") .len() <= MAX_LANE_PAYLOAD_AVAILABILITY_BODY_BYTES);
 
         let mut oversized_body = availability_body.clone();
         oversized_body.validator_count =
             u32::try_from(MAX_LANE_BLOCK_VALIDATORS + 1).expect("hard cap fits u32");
-        assert_eq!(
-            validate_lane_payload_availability_body_shape(&oversized_body),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityBody)
-        );
+        lane_check!(eq => validate_lane_payload_availability_body_shape(&oversized_body), Err(LaneAutonomousArtifactError::InvalidAvailabilityBody));
         let mut oversized_domain = availability_body.clone();
         oversized_domain.qc_mode_tag = "x".repeat(MAX_LANE_PAYLOAD_AVAILABILITY_BODY_BYTES + 1);
-        assert_eq!(
-            validate_lane_payload_availability_body_shape(&oversized_domain),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityBody)
-        );
+        lane_check!(eq => validate_lane_payload_availability_body_shape(&oversized_domain), Err(LaneAutonomousArtifactError::InvalidAvailabilityBody));
         let mut lane_height_above_proposal = availability_body.clone();
         lane_height_above_proposal.proposal_height = lane_height_above_proposal
             .lane_block_height
@@ -6859,14 +6672,7 @@ mod tests {
         validate_lane_payload_availability_body_shape(&lane_height_above_proposal)
             .expect("availability coordinates use independent global and lane-local heights");
 
-        assert_eq!(
-            aggregate_lane_payload_availability_votes(
-                availability_body.clone(),
-                validator_set.clone(),
-                &[ready_votes[0].clone(), ready_votes[0].clone()],
-            ),
-            Err(LaneAutonomousArtifactError::DuplicateAvailabilitySigner)
-        );
+        lane_check!(eq => aggregate_lane_payload_availability_votes( availability_body.clone(), validator_set.clone(), &[ready_votes[0].clone(), ready_votes[0].clone()], ), Err(LaneAutonomousArtifactError::DuplicateAvailabilitySigner));
 
         let qc = aggregate_lane_payload_availability_votes(
             availability_body,
@@ -6874,43 +6680,26 @@ mod tests {
             &ready_votes,
         )
         .expect("valid READY QC");
-        assert!(
-            norito::to_bytes(&qc)
-                .expect("availability QC encodes")
-                .len()
-                <= MAX_LANE_PAYLOAD_AVAILABILITY_QC_BYTES
-        );
+        lane_check!(bool => norito::to_bytes(&qc) .expect("availability QC encodes") .len() <= MAX_LANE_PAYLOAD_AVAILABILITY_QC_BYTES);
 
         let mut trailing_bit = qc.clone();
         *trailing_bit
             .signers_bitmap
             .last_mut()
             .expect("fixture signer bitmap") |= 0b1000_0000;
-        assert_eq!(
-            validate_lane_payload_availability_qc(&trailing_bit),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityBitmap)
-        );
+        lane_check!(eq => validate_lane_payload_availability_qc(&trailing_bit), Err(LaneAutonomousArtifactError::InvalidAvailabilityBitmap));
 
         let mut below_quorum = qc.clone();
         below_quorum.signers_bitmap = vec![0b0000_0001];
-        assert_eq!(
-            validate_lane_payload_availability_qc(&below_quorum),
-            Err(LaneAutonomousArtifactError::AvailabilityQuorumNotMet)
-        );
+        lane_check!(eq => validate_lane_payload_availability_qc(&below_quorum), Err(LaneAutonomousArtifactError::AvailabilityQuorumNotMet));
 
         let mut duplicate_roster = qc.clone();
         duplicate_roster.validator_set[1] = duplicate_roster.validator_set[0].clone();
-        assert_eq!(
-            validate_lane_payload_availability_qc(&duplicate_roster),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityBody)
-        );
+        lane_check!(eq => validate_lane_payload_availability_qc(&duplicate_roster), Err(LaneAutonomousArtifactError::InvalidAvailabilityBody));
 
         let mut invalid_pop = qc;
         invalid_pop.validator_set_pops[0][0] ^= 1;
-        assert_eq!(
-            validate_lane_payload_availability_qc(&invalid_pop),
-            Err(LaneAutonomousArtifactError::InvalidAvailabilityPop)
-        );
+        lane_check!(eq => validate_lane_payload_availability_qc(&invalid_pop), Err(LaneAutonomousArtifactError::InvalidAvailabilityPop));
     }
 
     #[test]
@@ -6934,10 +6723,7 @@ mod tests {
         let mut oversized_mode_tag = new_view.certificate.body.clone();
         oversized_mode_tag.qc_mode_tag =
             "x".repeat(MAX_LANE_NEW_VIEW_QC_MODE_TAG_BYTES.saturating_add(1));
-        assert_eq!(
-            validate_lane_block_new_view_body(&oversized_mode_tag),
-            Err(LaneAutonomousArtifactError::InvalidNewViewBody)
-        );
+        lane_check!(eq => validate_lane_block_new_view_body(&oversized_mode_tag), Err(LaneAutonomousArtifactError::InvalidNewViewBody));
         validate_lane_block_new_view_transition(
             &source, &target, &payload, &new_view, network_id, epoch,
         )
@@ -6976,11 +6762,7 @@ mod tests {
         )
         .expect("next-view exact availability QC");
         let durable = DurableLanePayloadAvailabilityCertificateV1 { certificate };
-        assert_eq!(
-            validate_lane_payload_availability_certificate(&durable, &payload, network_id, epoch,),
-            Err(LaneAutonomousArtifactError::AvailabilityMismatch),
-            "NewView is only a transport cursor and must not create a second READY subject",
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate(&durable, &payload, network_id, epoch,), Err(LaneAutonomousArtifactError::AvailabilityMismatch), "NewView is only a transport cursor and must not create a second READY subject",);
 
         let mut stale_origin = durable.clone();
         stale_origin
@@ -6990,15 +6772,7 @@ mod tests {
             .expect("availability QC")
             .body
             .origin_proposal_hash = Hash::new(b"stale-origin-rebinding");
-        assert_eq!(
-            validate_lane_payload_availability_certificate(
-                &stale_origin,
-                &payload,
-                network_id,
-                epoch,
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityMismatch)
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate( &stale_origin, &payload, network_id, epoch, ), Err(LaneAutonomousArtifactError::AvailabilityMismatch));
 
         let mut stale_incarnation = durable.clone();
         stale_incarnation
@@ -7008,15 +6782,7 @@ mod tests {
             .expect("availability QC")
             .body
             .lane_incarnation = Hash::new(b"recreated-lane-incarnation");
-        assert_eq!(
-            validate_lane_payload_availability_certificate(
-                &stale_incarnation,
-                &payload,
-                network_id,
-                epoch,
-            ),
-            Err(LaneAutonomousArtifactError::AvailabilityMismatch)
-        );
+        lane_check!(eq => validate_lane_payload_availability_certificate( &stale_incarnation, &payload, network_id, epoch, ), Err(LaneAutonomousArtifactError::AvailabilityMismatch));
 
         let unrelated = {
             let mut proposal = target.clone();
@@ -7026,19 +6792,11 @@ mod tests {
             proposal.proposal_hash = proposal.computed_proposal_hash();
             proposal
         };
-        assert_eq!(
-            lane_payload_availability_body(&payload, &unrelated, network_id, epoch,),
-            Err(LaneAutonomousArtifactError::AvailabilityMismatch)
-        );
+        lane_check!(eq => lane_payload_availability_body(&payload, &unrelated, network_id, epoch,), Err(LaneAutonomousArtifactError::AvailabilityMismatch));
 
         let skipped = retarget_lane_block_proposal_exact_view(&source, 2)
             .expect("canonical but unauthorized skipped-view proposal");
-        assert_eq!(
-            validate_lane_block_new_view_transition(
-                &source, &skipped, &payload, &new_view, network_id, epoch,
-            ),
-            Err(LaneAutonomousArtifactError::InvalidNewViewBody)
-        );
+        lane_check!(eq => validate_lane_block_new_view_transition( &source, &skipped, &payload, &new_view, network_id, epoch, ), Err(LaneAutonomousArtifactError::InvalidNewViewBody));
     }
 
     #[test]
@@ -7063,10 +6821,7 @@ mod tests {
             .expect("authorize exact durable payload");
 
         let unsigned_prepare = signed_vote(&proposal.vote_body(CertPhase::Prepare), &keypairs[0]);
-        assert_eq!(
-            cache.insert_vote(unsigned_prepare, None),
-            Err(LaneBlockSessionError::AvailabilityMismatch)
-        );
+        lane_check!(eq => cache.insert_vote(unsigned_prepare, None), Err(LaneBlockSessionError::AvailabilityMismatch));
 
         for nonce in 0_u8..32 {
             let proposal_hash =
@@ -7095,18 +6850,10 @@ mod tests {
                 signer: peer(&keypairs[0]),
                 bls_signature: vec![0; LANE_BLS_PROOF_BYTES],
             };
-            assert_eq!(
-                cache.insert_vote(vote, None),
-                Err(LaneBlockSessionError::AvailabilityNotAuthorized)
-            );
+            lane_check!(eq => cache.insert_vote(vote, None), Err(LaneBlockSessionError::AvailabilityNotAuthorized));
         }
         assert_eq!(cache.len(), 1);
-        assert_eq!(
-            cache
-                .get(&key)
-                .and_then(|session| session.payload_availability_body.as_ref()),
-            Some(&availability_body)
-        );
+        lane_check!(eq => cache .get(&key) .and_then(|session| session.payload_availability_body.as_ref()), Some(&availability_body));
 
         for keypair in &keypairs {
             cache
@@ -7127,24 +6874,11 @@ mod tests {
 
     #[test]
     fn autonomous_payload_body_cap_reserves_consensus_envelope_headroom() {
-        assert_eq!(
-            MAX_LANE_EXECUTABLE_PAYLOAD_BYTES * 2,
-            MAX_MERGE_EXECUTION_SOURCE_BUNDLE_BYTES,
-            "an executable payload must leave half of its source bundle for authenticated proof material"
-        );
-        assert_eq!(
-            MAX_LANE_EXECUTABLE_PAYLOAD_BYTES + LANE_EXECUTABLE_ENVELOPE_HEADROOM_BYTES,
-            iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONSENSUS.get(),
-        );
-        assert!(lane_executable_payload_body_within_limit(
-            MAX_LANE_EXECUTABLE_PAYLOAD_BYTES - 1
-        ));
-        assert!(lane_executable_payload_body_within_limit(
-            MAX_LANE_EXECUTABLE_PAYLOAD_BYTES
-        ));
-        assert!(!lane_executable_payload_body_within_limit(
-            MAX_LANE_EXECUTABLE_PAYLOAD_BYTES + 1
-        ));
+        lane_check!(eq => MAX_LANE_EXECUTABLE_PAYLOAD_BYTES * 2, MAX_MERGE_EXECUTION_SOURCE_BUNDLE_BYTES, "an executable payload must leave half of its source bundle for authenticated proof material");
+        lane_check!(eq => MAX_LANE_EXECUTABLE_PAYLOAD_BYTES + LANE_EXECUTABLE_ENVELOPE_HEADROOM_BYTES, iroha_config::parameters::defaults::network::MAX_FRAME_BYTES_CONSENSUS.get(),);
+        lane_check!(bool => lane_executable_payload_body_within_limit( MAX_LANE_EXECUTABLE_PAYLOAD_BYTES - 1 ));
+        lane_check!(bool => lane_executable_payload_body_within_limit( MAX_LANE_EXECUTABLE_PAYLOAD_BYTES ));
+        lane_check!(bool => !lane_executable_payload_body_within_limit( MAX_LANE_EXECUTABLE_PAYLOAD_BYTES + 1 ));
     }
 
     #[test]
@@ -7185,10 +6919,7 @@ mod tests {
 
         let mut misaligned = payload;
         misaligned.native_amx_receipts.push(None);
-        assert_eq!(
-            misaligned.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch)
-        );
+        lane_check!(eq => misaligned.validate(network_id, epoch), Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch));
     }
 
     #[test]
@@ -7202,74 +6933,44 @@ mod tests {
 
         let mut missing_reservation = payload.clone();
         missing_reservation.reservation_keys.clear();
-        assert_eq!(
-            missing_reservation.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ReservationMismatch)
-        );
+        lane_check!(eq => missing_reservation.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ReservationMismatch));
         let mut extra_reservation = payload.clone();
         extra_reservation
             .reservation_keys
             .push(payload.reservation_keys[0]);
-        assert_eq!(
-            extra_reservation.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ReservationMismatch)
-        );
+        lane_check!(eq => extra_reservation.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ReservationMismatch));
         let mut zero_owner = payload.clone();
         zero_owner.reservation_keys[0].reservation_owner_hash = Hash::prehashed([0; Hash::LENGTH]);
-        assert_eq!(
-            zero_owner.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ReservationMismatch)
-        );
+        lane_check!(eq => zero_owner.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ReservationMismatch));
         let mut zero_proposal_identity = payload.clone();
         zero_proposal_identity.reservation_keys[0].proposal_identity_hash =
             Hash::prehashed([0; Hash::LENGTH]);
-        assert_eq!(
-            zero_proposal_identity.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ReservationMismatch)
-        );
+        lane_check!(eq => zero_proposal_identity.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ReservationMismatch));
         let mut unsupported_reservation_version = payload.clone();
         unsupported_reservation_version.reservation_keys[0].version =
             LaneQueueReservationKeyV2::VERSION + 1;
-        assert_eq!(
-            unsupported_reservation_version.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::ReservationMismatch)
-        );
+        lane_check!(eq => unsupported_reservation_version.validate(network_id, epoch), Err(LaneAutonomousArtifactError::ReservationMismatch));
 
         let mut missing_plan = payload.clone();
         missing_plan.routing_plans.clear();
-        assert_eq!(
-            missing_plan.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::RoutingPlanMismatch)
-        );
+        lane_check!(eq => missing_plan.validate(network_id, epoch), Err(LaneAutonomousArtifactError::RoutingPlanMismatch));
         let mut extra_plan = payload.clone();
         extra_plan
             .routing_plans
             .push(payload.routing_plans[0].clone());
-        assert_eq!(
-            extra_plan.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::RoutingPlanMismatch)
-        );
+        lane_check!(eq => extra_plan.validate(network_id, epoch), Err(LaneAutonomousArtifactError::RoutingPlanMismatch));
         let mut cross_bound_plan = payload.clone();
         cross_bound_plan.routing_plans[0] = RoutingPlan::single(
             crate::queue::RoutingDecision::new(LaneId::new(99), DataSpaceId::new(101)),
         );
-        assert_eq!(
-            cross_bound_plan.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::RoutingPlanMismatch)
-        );
+        lane_check!(eq => cross_bound_plan.validate(network_id, epoch), Err(LaneAutonomousArtifactError::RoutingPlanMismatch));
 
         let mut missing_receipt_slot = payload.clone();
         missing_receipt_slot.native_amx_receipts.clear();
-        assert_eq!(
-            missing_receipt_slot.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch)
-        );
+        lane_check!(eq => missing_receipt_slot.validate(network_id, epoch), Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch));
         let mut extra_receipt_slot = payload.clone();
         extra_receipt_slot.native_amx_receipts.push(None);
-        assert_eq!(
-            extra_receipt_slot.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch)
-        );
+        lane_check!(eq => extra_receipt_slot.validate(network_id, epoch), Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch));
 
         let descriptor = payload.origin_proposal.descriptor.clone();
         let mut forged_receipt = payload;
@@ -7287,10 +6988,7 @@ mod tests {
             coordinator_proposal_hash: forged_receipt.origin_proposal.proposal_hash,
             legs: Vec::new(),
         });
-        assert_eq!(
-            forged_receipt.validate(network_id, epoch),
-            Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch)
-        );
+        lane_check!(eq => forged_receipt.validate(network_id, epoch), Err(LaneAutonomousArtifactError::NativeAmxReceiptMismatch));
     }
 
     #[test]
@@ -7332,10 +7030,7 @@ mod tests {
         validator_set: &[PeerId],
         lane_block_height: u64,
     ) -> LaneBlockProposalV1 {
-        assert!(
-            lane_block_height > 1,
-            "fixture lane block height needs a predecessor"
-        );
+        lane_check!(bool => lane_block_height > 1, "fixture lane block height needs a predecessor");
         let tag = u8::try_from(lane_block_height).unwrap_or(u8::MAX);
         let mut descriptor = LaneBlockDescriptorV1 {
             lane_id: LaneId::new(7),
@@ -7451,10 +7146,7 @@ mod tests {
         assert_eq!(body.proposal_hash, proposal.proposal_hash);
         assert_eq!(body.descriptor_hash, proposal.descriptor.descriptor_hash);
         assert_eq!(body.validator_set_hash, HashOf::new(&validator_set));
-        assert_eq!(
-            body.accepted_transaction_hashes,
-            proposal.descriptor.accepted_transaction_hashes
-        );
+        lane_check!(eq => body.accepted_transaction_hashes, proposal.descriptor.accepted_transaction_hashes);
     }
 
     #[test]
@@ -7503,10 +7195,7 @@ mod tests {
         zero_proposal_height.descriptor.descriptor_hash =
             zero_proposal_height.descriptor.computed_descriptor_hash();
         zero_proposal_height.proposal_hash = zero_proposal_height.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&zero_proposal_height),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&zero_proposal_height), Err(LaneBlockProposalIngressError::InvalidBody));
 
         let mut predecessor_gap = proposal.clone();
         predecessor_gap.descriptor.previous_lane_block_height =
@@ -7514,18 +7203,10 @@ mod tests {
         predecessor_gap.descriptor.descriptor_hash =
             predecessor_gap.descriptor.computed_descriptor_hash();
         predecessor_gap.proposal_hash = predecessor_gap.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&predecessor_gap),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&predecessor_gap), Err(LaneBlockProposalIngressError::InvalidBody));
 
         let mut missing_predecessor_hash = proposal.clone();
-        assert!(
-            missing_predecessor_hash
-                .descriptor
-                .previous_lane_block_height
-                > 0
-        );
+        lane_check!(bool => missing_predecessor_hash .descriptor .previous_lane_block_height > 0);
         missing_predecessor_hash
             .descriptor
             .previous_lane_block_descriptor_hash = None;
@@ -7533,11 +7214,7 @@ mod tests {
             .descriptor
             .computed_descriptor_hash();
         missing_predecessor_hash.proposal_hash = missing_predecessor_hash.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&missing_predecessor_hash),
-            Err(LaneBlockProposalIngressError::InvalidBody),
-            "a non-genesis lane block must bind its exact predecessor descriptor"
-        );
+        lane_check!(eq => validate_lane_block_proposal(&missing_predecessor_hash), Err(LaneBlockProposalIngressError::InvalidBody), "a non-genesis lane block must bind its exact predecessor descriptor");
 
         let mut overflowing_predecessor = proposal.clone();
         overflowing_predecessor.descriptor.proposal_height = u64::MAX;
@@ -7549,10 +7226,7 @@ mod tests {
             .descriptor
             .computed_descriptor_hash();
         overflowing_predecessor.proposal_hash = overflowing_predecessor.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&overflowing_predecessor),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&overflowing_predecessor), Err(LaneBlockProposalIngressError::InvalidBody));
     }
 
     #[test]
@@ -7568,10 +7242,7 @@ mod tests {
 
         let mut empty_work = proposal.clone();
         empty_work.descriptor.accepted_candidate_indices.clear();
-        assert_eq!(
-            validate_lane_block_proposal(&empty_work),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&empty_work), Err(LaneBlockProposalIngressError::InvalidBody));
 
         let mut predecessor_at_genesis = proposal.clone();
         predecessor_at_genesis.descriptor.proposal_height = 1;
@@ -7580,30 +7251,20 @@ mod tests {
         predecessor_at_genesis.descriptor.descriptor_hash =
             predecessor_at_genesis.descriptor.computed_descriptor_hash();
         predecessor_at_genesis.proposal_hash = predecessor_at_genesis.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&predecessor_at_genesis),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&predecessor_at_genesis), Err(LaneBlockProposalIngressError::InvalidBody));
 
         let mut noncanonical = proposal.clone();
         noncanonical.descriptor.validator_set.reverse();
         noncanonical.descriptor.validator_set_hash =
             HashOf::new(&noncanonical.descriptor.validator_set);
-        assert_eq!(
-            validate_lane_block_proposal(&noncanonical),
-            Err(LaneBlockProposalIngressError::ValidatorSetNotCanonical)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&noncanonical), Err(LaneBlockProposalIngressError::ValidatorSetNotCanonical));
 
         let mut lowered_quorum = proposal.clone();
         lowered_quorum.descriptor.min_quorum -= 1;
         lowered_quorum.descriptor.descriptor_hash =
             lowered_quorum.descriptor.computed_descriptor_hash();
         lowered_quorum.proposal_hash = lowered_quorum.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&lowered_quorum),
-            Err(LaneBlockProposalIngressError::InvalidBody),
-            "a self-consistent proposal must not lower the canonical committee threshold"
-        );
+        lane_check!(eq => validate_lane_block_proposal(&lowered_quorum), Err(LaneBlockProposalIngressError::InvalidBody), "a self-consistent proposal must not lower the canonical committee threshold");
 
         let mut duplicate = proposal.clone();
         duplicate.descriptor.validator_set =
@@ -7611,10 +7272,7 @@ mod tests {
         duplicate.descriptor.validator_count = 2;
         duplicate.descriptor.min_quorum = 2;
         duplicate.descriptor.validator_set_hash = HashOf::new(&duplicate.descriptor.validator_set);
-        assert_eq!(
-            validate_lane_block_proposal(&duplicate),
-            Err(LaneBlockProposalIngressError::DuplicateValidator)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&duplicate), Err(LaneBlockProposalIngressError::DuplicateValidator));
     }
 
     #[test]
@@ -7653,20 +7311,14 @@ mod tests {
             .push(Hash::new(b"above-global-merge-entrypoint-ceiling"));
         above_limit.descriptor.descriptor_hash = above_limit.descriptor.computed_descriptor_hash();
         above_limit.proposal_hash = above_limit.computed_proposal_hash();
-        assert_eq!(
-            validate_lane_block_proposal(&above_limit),
-            Err(LaneBlockProposalIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&above_limit), Err(LaneBlockProposalIngressError::InvalidBody));
 
         let mut oversized_vote = vote_body(&validator_set);
         oversized_vote.accepted_candidate_indices =
             above_limit.descriptor.accepted_candidate_indices;
         oversized_vote.accepted_transaction_hashes =
             above_limit.descriptor.accepted_transaction_hashes;
-        assert_eq!(
-            validate_lane_block_vote_body_shape(&oversized_vote),
-            Err(LaneBlockVoteIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_vote_body_shape(&oversized_vote), Err(LaneBlockVoteIngressError::InvalidBody));
     }
 
     #[test]
@@ -7683,24 +7335,15 @@ mod tests {
         let mut validator_hash_drift = proposal.clone();
         validator_hash_drift.descriptor.validator_set_hash =
             HashOf::from_untyped_unchecked(Hash::prehashed([0x70; Hash::LENGTH]));
-        assert_eq!(
-            validate_lane_block_proposal(&validator_hash_drift),
-            Err(LaneBlockProposalIngressError::ValidatorSetHashMismatch)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&validator_hash_drift), Err(LaneBlockProposalIngressError::ValidatorSetHashMismatch));
 
         let mut descriptor_hash_drift = proposal.clone();
         descriptor_hash_drift.descriptor.descriptor_hash = Hash::prehashed([0x71; Hash::LENGTH]);
-        assert_eq!(
-            validate_lane_block_proposal(&descriptor_hash_drift),
-            Err(LaneBlockProposalIngressError::DescriptorHashMismatch)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&descriptor_hash_drift), Err(LaneBlockProposalIngressError::DescriptorHashMismatch));
 
         let mut proposal_hash_drift = proposal;
         proposal_hash_drift.proposal_hash = Hash::prehashed([0x72; Hash::LENGTH]);
-        assert_eq!(
-            validate_lane_block_proposal(&proposal_hash_drift),
-            Err(LaneBlockProposalIngressError::ProposalHashMismatch)
-        );
+        lane_check!(eq => validate_lane_block_proposal(&proposal_hash_drift), Err(LaneBlockProposalIngressError::ProposalHashMismatch));
     }
 
     #[test]
@@ -7736,37 +7379,21 @@ mod tests {
             bls_signature: vote.bls_signature.clone(),
         };
         let legacy_bytes = legacy.encode();
-        assert!(
-            LaneBlockVoteV1::decode(&mut legacy_bytes.as_slice()).is_err(),
-            "the former vote layout without an explicit READY field must fail closed"
-        );
+        lane_check!(bool => LaneBlockVoteV1::decode(&mut legacy_bytes.as_slice()).is_err(), "the former vote layout without an explicit READY field must fail closed");
 
         let mut value =
             norito::json::to_value(&vote).expect("encode vote with explicit None READY vote");
         {
             let fields = value.as_object_mut().expect("lane vote JSON object");
-            assert_eq!(
-                fields.get("payload_availability_vote"),
-                Some(&norito::json::Value::Null),
-                "None must remain an explicit wire field"
-            );
+            lane_check!(eq => fields.get("payload_availability_vote"), Some(&norito::json::Value::Null), "None must remain an explicit wire field");
         }
         let decoded = norito::json::from_value::<LaneBlockVoteV1>(value.clone())
             .expect("explicit None READY vote must round-trip");
         assert_eq!(decoded, vote);
         assert_eq!(decoded.payload_availability_vote, None);
 
-        assert!(
-            value
-                .as_object_mut()
-                .expect("lane vote JSON object")
-                .remove("payload_availability_vote")
-                .is_some()
-        );
-        assert!(
-            norito::json::from_value::<LaneBlockVoteV1>(value).is_err(),
-            "a lane vote omitting payload_availability_vote must fail closed"
-        );
+        lane_check!(bool => value .as_object_mut() .expect("lane vote JSON object") .remove("payload_availability_vote") .is_some());
+        lane_check!(bool => norito::json::from_value::<LaneBlockVoteV1>(value).is_err(), "a lane vote omitting payload_availability_vote must fail closed");
     }
 
     #[test]
@@ -7795,16 +7422,10 @@ mod tests {
         let mut zero_proposal_body = vote_body(&highest_qc.validator_set);
         zero_proposal_body.proposal_height = 0;
         let zero_proposal_vote = signed_vote(&zero_proposal_body, &keys[0]);
-        assert_eq!(
-            zero_proposal_vote.validate_ingress(CertPhase::Prepare),
-            Err(LaneBlockVoteIngressError::InvalidBody)
-        );
+        lane_check!(eq => zero_proposal_vote.validate_ingress(CertPhase::Prepare), Err(LaneBlockVoteIngressError::InvalidBody));
         let mut zero_proposal_qc = highest_qc.clone();
         zero_proposal_qc.body.proposal_height = 0;
-        assert_eq!(
-            validate_lane_block_qc(&zero_proposal_qc),
-            Err(LaneBlockQcIngressError::InvalidBody)
-        );
+        lane_check!(eq => validate_lane_block_qc(&zero_proposal_qc), Err(LaneBlockQcIngressError::InvalidBody));
     }
 
     #[test]
@@ -7817,29 +7438,17 @@ mod tests {
         let body = vote_body(&validator_set);
         let vote = signed_vote(&body, &bls);
 
-        assert_eq!(
-            vote.validate_ingress(CertPhase::Commit),
-            Err(LaneBlockVoteIngressError::PhaseMismatch {
-                expected: CertPhase::Commit,
-                actual: CertPhase::Prepare,
-            })
-        );
+        lane_check!(eq => vote.validate_ingress(CertPhase::Commit), Err(LaneBlockVoteIngressError::PhaseMismatch { expected: CertPhase::Commit, actual: CertPhase::Prepare, }));
         vote.validate_ingress(CertPhase::Prepare)
             .expect("valid signed lane block vote should not depend on transport sender");
 
         let mut non_bls = signed_vote(&body, &ed25519);
         non_bls.signer = peer(&ed25519);
-        assert_eq!(
-            non_bls.validate_ingress(CertPhase::Prepare),
-            Err(LaneBlockVoteIngressError::SignerNotBlsNormal)
-        );
+        lane_check!(eq => non_bls.validate_ingress(CertPhase::Prepare), Err(LaneBlockVoteIngressError::SignerNotBlsNormal));
 
         let mut bad_signature = vote;
         bad_signature.bls_signature = signed_vote(&body, &other).bls_signature;
-        assert_eq!(
-            bad_signature.validate_ingress(CertPhase::Prepare),
-            Err(LaneBlockVoteIngressError::InvalidSignature)
-        );
+        lane_check!(eq => bad_signature.validate_ingress(CertPhase::Prepare), Err(LaneBlockVoteIngressError::InvalidSignature));
     }
 
     #[test]
@@ -7903,10 +7512,7 @@ mod tests {
 
         let mut high_padding_bit = qc;
         high_padding_bit.signers_bitmap[1] |= 0b1000_0000;
-        assert_eq!(
-            validate_lane_block_qc(&high_padding_bit),
-            Err(LaneBlockQcIngressError::SignerBitmapOutOfRange)
-        );
+        lane_check!(eq => validate_lane_block_qc(&high_padding_bit), Err(LaneBlockQcIngressError::SignerBitmapOutOfRange));
     }
 
     #[test]
@@ -7954,24 +7560,15 @@ mod tests {
 
         let mut missing_pop = pops.clone();
         missing_pop.remove(vote_a.signer.public_key());
-        assert_eq!(
-            validate_lane_block_qc_aggregate(&qc, &missing_pop),
-            Err(LaneBlockQcIngressError::SignerPopMissing)
-        );
+        lane_check!(eq => validate_lane_block_qc_aggregate(&qc, &missing_pop), Err(LaneBlockQcIngressError::SignerPopMissing));
 
         let mut invalid_pop = pops.clone();
         invalid_pop.insert(vote_a.signer.public_key().clone(), vec![0xA5; 96]);
-        assert_eq!(
-            validate_lane_block_qc_aggregate(&qc, &invalid_pop),
-            Err(LaneBlockQcIngressError::SignerPopInvalid)
-        );
+        lane_check!(eq => validate_lane_block_qc_aggregate(&qc, &invalid_pop), Err(LaneBlockQcIngressError::SignerPopInvalid));
 
         let mut forged_signature = qc;
         forged_signature.bls_aggregate_signature[0] ^= 0x01;
-        assert_eq!(
-            validate_lane_block_qc_aggregate(&forged_signature, &pops),
-            Err(LaneBlockQcIngressError::AggregateSignatureInvalid)
-        );
+        lane_check!(eq => validate_lane_block_qc_aggregate(&forged_signature, &pops), Err(LaneBlockQcIngressError::AggregateSignatureInvalid));
     }
 
     #[test]
@@ -7997,38 +7594,23 @@ mod tests {
         let mut hash_drift = qc.clone();
         hash_drift.validator_set_hash =
             HashOf::from_untyped_unchecked(Hash::prehashed([0x81; Hash::LENGTH]));
-        assert_eq!(
-            validate_lane_block_qc(&hash_drift),
-            Err(LaneBlockQcIngressError::ValidatorSetHashMismatch)
-        );
+        lane_check!(eq => validate_lane_block_qc(&hash_drift), Err(LaneBlockQcIngressError::ValidatorSetHashMismatch));
 
         let mut short_bitmap = qc.clone();
         short_bitmap.signers_bitmap.clear();
-        assert_eq!(
-            validate_lane_block_qc(&short_bitmap),
-            Err(LaneBlockQcIngressError::SignerBitmapLengthMismatch)
-        );
+        lane_check!(eq => validate_lane_block_qc(&short_bitmap), Err(LaneBlockQcIngressError::SignerBitmapLengthMismatch));
 
         let mut out_of_range = qc.clone();
         out_of_range.signers_bitmap = vec![0b0000_1111];
-        assert_eq!(
-            validate_lane_block_qc(&out_of_range),
-            Err(LaneBlockQcIngressError::SignerBitmapOutOfRange)
-        );
+        lane_check!(eq => validate_lane_block_qc(&out_of_range), Err(LaneBlockQcIngressError::SignerBitmapOutOfRange));
 
         let mut below_quorum = qc.clone();
         below_quorum.signers_bitmap = vec![0b0000_0001];
-        assert_eq!(
-            validate_lane_block_qc(&below_quorum),
-            Err(LaneBlockQcIngressError::QuorumNotMet)
-        );
+        lane_check!(eq => validate_lane_block_qc(&below_quorum), Err(LaneBlockQcIngressError::QuorumNotMet));
 
         let mut missing_signature = qc;
         missing_signature.bls_aggregate_signature.clear();
-        assert_eq!(
-            validate_lane_block_qc(&missing_signature),
-            Err(LaneBlockQcIngressError::AggregateSignatureMissing)
-        );
+        lane_check!(eq => validate_lane_block_qc(&missing_signature), Err(LaneBlockQcIngressError::AggregateSignatureMissing));
     }
 
     #[test]
@@ -8054,18 +7636,9 @@ mod tests {
         let key = LaneBlockSessionKey::from_proposal(&proposal);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_vote(vote_a.clone(), Some(&vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc(qc),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_vote(vote_a.clone(), Some(&vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc(qc), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         let session = cache.get(&key).expect("session cached");
         assert_eq!(session.proposal.as_ref(), Some(&proposal));
@@ -8091,26 +7664,10 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache
-                .get(&key)
-                .expect("session cached")
-                .prepare_qc
-                .is_none(),
-            "below-quorum prepare votes must not seal a QC"
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache .get(&key) .expect("session cached") .prepare_qc .is_none(), "below-quorum prepare votes must not seal a QC");
+        lane_check!(eq => cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let prepare_qc = cache
             .get(&key)
             .expect("session cached")
@@ -8121,18 +7678,9 @@ mod tests {
         validate_lane_block_qc_aggregate(prepare_qc, &pops)
             .expect("sealed prepare QC aggregate verifies");
 
-        assert_eq!(
-            cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.get(&key).expect("session cached").commit_qc.is_none(),
-            "below-quorum commit votes must not seal a QC"
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote_b.clone(), Some(&commit_vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.get(&key).expect("session cached").commit_qc.is_none(), "below-quorum commit votes must not seal a QC");
+        lane_check!(eq => cache.insert_vote(commit_vote_b.clone(), Some(&commit_vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let commit_qc = cache
             .get(&key)
             .expect("session cached")
@@ -8143,24 +7691,12 @@ mod tests {
         validate_lane_block_qc_aggregate(commit_qc, &pops)
             .expect("sealed commit QC aggregate verifies");
 
-        assert!(
-            cache
-                .drain_newly_sealed_qcs_matching(&BTreeSet::new())
-                .is_empty(),
-            "a closed protocol gate must leave sealed QC fanout pending"
-        );
+        lane_check!(bool => cache .drain_newly_sealed_qcs_matching(&BTreeSet::new()) .is_empty(), "a closed protocol gate must leave sealed QC fanout pending");
         let sealed = cache.drain_newly_sealed_qcs();
-        assert_eq!(
-            sealed.len(),
-            2,
-            "sealed prepare and commit QCs should be drained once"
-        );
+        lane_check!(eq => sealed.len(), 2, "sealed prepare and commit QCs should be drained once");
         assert_eq!(sealed[0].body.phase, CertPhase::Prepare);
         assert_eq!(sealed[1].body.phase, CertPhase::Commit);
-        assert!(
-            cache.drain_newly_sealed_qcs().is_empty(),
-            "drained sealed QCs must not be emitted again"
-        );
+        lane_check!(bool => cache.drain_newly_sealed_qcs().is_empty(), "drained sealed QCs must not be emitted again");
     }
 
     #[test]
@@ -8178,37 +7714,14 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.drain_committed_sessions().is_empty(),
-            "prepare QC alone is not enough to execute a lane block"
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote_b.clone(), Some(&commit_vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.drain_committed_sessions().is_empty(), "prepare QC alone is not enough to execute a lane block");
+        lane_check!(eq => cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(commit_vote_b.clone(), Some(&commit_vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
-        assert!(
-            cache
-                .drain_committed_sessions_up_to_matching(usize::MAX, &BTreeSet::new())
-                .is_empty(),
-            "a closed protocol gate must retain the complete session"
-        );
+        lane_check!(bool => cache .drain_committed_sessions_up_to_matching(usize::MAX, &BTreeSet::new()) .is_empty(), "a closed protocol gate must retain the complete session");
         let committed = cache.drain_committed_sessions();
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].proposal, proposal);
@@ -8218,10 +7731,7 @@ mod tests {
             .expect("drained prepare QC verifies");
         validate_lane_block_qc_aggregate(&committed[0].commit_qc, &pops)
             .expect("drained commit QC verifies");
-        assert!(
-            cache.drain_committed_sessions().is_empty(),
-            "committed sessions must be drained once"
-        );
+        lane_check!(bool => cache.drain_committed_sessions().is_empty(), "committed sessions must be drained once");
     }
 
     #[test]
@@ -8235,14 +7745,8 @@ mod tests {
         validator_set.sort();
         let proposal_a = lane_block_proposal_at_height(&validator_set, 13);
         let proposal_b = conflicting_lane_block_proposal_next_view(proposal_a.clone(), 0x51);
-        assert_eq!(
-            proposal_a.descriptor.lane_block_height,
-            proposal_b.descriptor.lane_block_height
-        );
-        assert_ne!(
-            proposal_a.descriptor.lane_block_view,
-            proposal_b.descriptor.lane_block_view
-        );
+        lane_check!(eq => proposal_a.descriptor.lane_block_height, proposal_b.descriptor.lane_block_height);
+        lane_check!(ne => proposal_a.descriptor.lane_block_view, proposal_b.descriptor.lane_block_view);
         assert_ne!(proposal_a.proposal_hash, proposal_b.proposal_hash);
 
         let signer = &keys[0];
@@ -8257,78 +7761,21 @@ mod tests {
             signed_vote(&proposal_b.vote_body(CertPhase::Prepare), &keys[1]);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal_a),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal_b.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(
-                prepare_a_same_signer.clone(),
-                Some(&prepare_a_same_signer.signer)
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(
-                prepare_a_other_signer.clone(),
-                Some(&prepare_a_other_signer.signer)
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_b_same_signer, Some(&commit_b_same_signer.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "prepare votes may move to a later lane view before any commit lock is taken"
-        );
-        assert_eq!(
-            cache.insert_vote(
-                prepare_b_other_signer.clone(),
-                Some(&prepare_b_other_signer.signer)
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(commit_a.clone(), Some(&commit_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal_a), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal_b.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote( prepare_a_same_signer.clone(), Some(&prepare_a_same_signer.signer) ), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote( prepare_a_other_signer.clone(), Some(&prepare_a_other_signer.signer) ), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_b_same_signer, Some(&commit_b_same_signer.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted), "prepare votes may move to a later lane view before any commit lock is taken");
+        lane_check!(eq => cache.insert_vote( prepare_b_other_signer.clone(), Some(&prepare_b_other_signer.signer) ), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(commit_a.clone(), Some(&commit_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let duplicate_snapshot = cache.clone();
-        assert_eq!(
-            cache.insert_vote(commit_a.clone(), Some(&commit_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate)
-        );
-        assert_eq!(
-            cache, duplicate_snapshot,
-            "duplicate commit votes must not mutate replay state or signer locks"
-        );
-        assert_eq!(
-            cache.can_accept_vote(&commit_b_same_signer, Some(&commit_b_same_signer.signer)),
-            Err(LaneBlockSessionError::ConflictingVote)
-        );
+        lane_check!(eq => cache.insert_vote(commit_a.clone(), Some(&commit_a.signer)), Ok(LaneBlockSessionInsertOutcome::Duplicate));
+        lane_check!(eq => cache, duplicate_snapshot, "duplicate commit votes must not mutate replay state or signer locks");
+        lane_check!(eq => cache.can_accept_vote(&commit_b_same_signer, Some(&commit_b_same_signer.signer)), Err(LaneBlockSessionError::ConflictingVote));
         let rejected_snapshot = cache.clone();
-        assert_eq!(
-            cache.insert_vote(
-                commit_b_same_signer.clone(),
-                Some(&commit_b_same_signer.signer)
-            ),
-            Err(LaneBlockSessionError::ConflictingVote),
-            "a signer must not commit-vote two payloads for the same lane height"
-        );
-        assert_eq!(
-            cache, rejected_snapshot,
-            "rejected commit votes must not mutate replay state or signer locks"
-        );
-        assert_eq!(
-            cache.insert_vote(
-                commit_b_other_signer.clone(),
-                Some(&commit_b_other_signer.signer)
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "other validators remain free to commit the later view"
-        );
+        lane_check!(eq => cache.insert_vote( commit_b_same_signer.clone(), Some(&commit_b_same_signer.signer) ), Err(LaneBlockSessionError::ConflictingVote), "a signer must not commit-vote two payloads for the same lane height");
+        lane_check!(eq => cache, rejected_snapshot, "rejected commit votes must not mutate replay state or signer locks");
+        lane_check!(eq => cache.insert_vote( commit_b_other_signer.clone(), Some(&commit_b_other_signer.signer) ), Ok(LaneBlockSessionInsertOutcome::Inserted), "other validators remain free to commit the later view");
     }
 
     #[test]
@@ -8387,45 +7834,17 @@ mod tests {
                 .expect("conflicting commit QC with quorum intersection");
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal_a),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal_b),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc(prepare_qc_a),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc(prepare_qc_b),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc(commit_qc_a.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal_a), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal_b), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc(prepare_qc_a), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc(prepare_qc_b), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc(commit_qc_a.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let duplicate_snapshot = cache.clone();
-        assert_eq!(
-            cache.insert_qc(commit_qc_a),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate)
-        );
-        assert_eq!(
-            cache, duplicate_snapshot,
-            "duplicate commit QCs must not mutate replay state or signer locks"
-        );
+        lane_check!(eq => cache.insert_qc(commit_qc_a), Ok(LaneBlockSessionInsertOutcome::Duplicate));
+        lane_check!(eq => cache, duplicate_snapshot, "duplicate commit QCs must not mutate replay state or signer locks");
         let rejected_snapshot = cache.clone();
-        assert_eq!(
-            cache.insert_qc(commit_qc_b),
-            Err(LaneBlockSessionError::ConflictingVote),
-            "overlapping commit-QC signers must not certify two lane payloads at one height"
-        );
-        assert_eq!(
-            cache, rejected_snapshot,
-            "rejected commit QCs must not mutate replay state or signer locks"
-        );
+        lane_check!(eq => cache.insert_qc(commit_qc_b), Err(LaneBlockSessionError::ConflictingVote), "overlapping commit-QC signers must not certify two lane payloads at one height");
+        lane_check!(eq => cache, rejected_snapshot, "rejected commit QCs must not mutate replay state or signer locks");
     }
 
     #[test]
@@ -8455,23 +7874,11 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
         assert!(cache.drain_committed_sessions().is_empty());
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.drain_newly_sealed_qcs().is_empty(),
-            "inbound QCs must not become transport broadcast work"
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.drain_newly_sealed_qcs().is_empty(), "inbound QCs must not become transport broadcast work");
 
         let committed = cache.drain_committed_sessions();
         assert_eq!(committed.len(), 1);
@@ -8505,27 +7912,15 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.drain_commit_vote_requests_for(&signer).is_empty(),
-            "prepare QC without proposal must not request a commit vote"
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.drain_commit_vote_requests_for(&signer).is_empty(), "prepare QC without proposal must not request a commit vote");
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         let requests = cache.drain_commit_vote_requests_for(&signer);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].proposal, proposal);
         assert_eq!(requests[0].prepare_qc, prepare_qc);
-        assert!(
-            cache.drain_commit_vote_requests_for(&signer).is_empty(),
-            "commit vote requests must drain once"
-        );
+        lane_check!(bool => cache.drain_commit_vote_requests_for(&signer).is_empty(), "commit vote requests must drain once");
     }
 
     #[test]
@@ -8543,36 +7938,13 @@ mod tests {
         let prepare_vote = signed_vote(&prepare_body, &keys[2]);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.local_prepare_vote_proposals_for(&signer),
-            vec![proposal.clone()],
-            "first local prepare vote scan should expose the cached proposal"
-        );
-        assert!(
-            cache.local_prepare_vote_needed_for(&proposal, &signer),
-            "cached proposal without a local prepare vote should request local signing"
-        );
-        assert_eq!(
-            cache.local_prepare_vote_proposals_for(&signer),
-            vec![proposal.clone()],
-            "prepare vote scans must be non-consuming so readiness retries can poll"
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.local_prepare_vote_proposals_for(&signer).is_empty(),
-            "an already cached local prepare vote must not be requested again"
-        );
-        assert!(
-            !cache.local_prepare_vote_needed_for(&proposal, &signer),
-            "cached local prepare vote should suppress duplicate inbound signing"
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.local_prepare_vote_proposals_for(&signer), vec![proposal.clone()], "first local prepare vote scan should expose the cached proposal");
+        lane_check!(bool => cache.local_prepare_vote_needed_for(&proposal, &signer), "cached proposal without a local prepare vote should request local signing");
+        lane_check!(eq => cache.local_prepare_vote_proposals_for(&signer), vec![proposal.clone()], "prepare vote scans must be non-consuming so readiness retries can poll");
+        lane_check!(eq => cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.local_prepare_vote_proposals_for(&signer).is_empty(), "an already cached local prepare vote must not be requested again");
+        lane_check!(bool => !cache.local_prepare_vote_needed_for(&proposal, &signer), "cached local prepare vote should suppress duplicate inbound signing");
     }
 
     #[test]
@@ -8601,31 +7973,15 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let requests = cache.local_commit_vote_requests_for(&signer);
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].proposal, proposal);
         assert_eq!(requests[0].prepare_qc, prepare_qc);
-        assert_eq!(
-            cache.local_commit_vote_requests_for(&signer).len(),
-            1,
-            "commit vote scans must be non-consuming so readiness retries can poll"
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.local_commit_vote_requests_for(&signer).is_empty(),
-            "an already cached local commit vote must not be requested again"
-        );
+        lane_check!(eq => cache.local_commit_vote_requests_for(&signer).len(), 1, "commit vote scans must be non-consuming so readiness retries can poll");
+        lane_check!(eq => cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.local_commit_vote_requests_for(&signer).is_empty(), "an already cached local commit vote must not be requested again");
     }
 
     #[test]
@@ -8655,32 +8011,12 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.proposals_without_commit_qc(),
-            vec![proposal.clone()],
-            "uncertified cached proposals should remain eligible for lane-committee fanout"
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.proposals_without_commit_qc(),
-            vec![proposal],
-            "prepared sessions still need proposal fanout until commit QC arrives"
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.proposals_without_commit_qc().is_empty(),
-            "committed sessions should not keep rebroadcasting proposals"
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.proposals_without_commit_qc(), vec![proposal.clone()], "uncertified cached proposals should remain eligible for lane-committee fanout");
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.proposals_without_commit_qc(), vec![proposal], "prepared sessions still need proposal fanout until commit QC arrives");
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.proposals_without_commit_qc().is_empty(), "committed sessions should not keep rebroadcasting proposals");
     }
 
     #[test]
@@ -8721,48 +8057,16 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.local_vote_rebroadcast_artifacts_for(&signer),
-            vec![(proposal.clone(), prepare_vote_a.clone())],
-            "local prepare vote should remain eligible for retry until prepare QC arrives"
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.local_vote_rebroadcast_artifacts_for(&signer), vec![(proposal.clone(), prepare_vote_a.clone())], "local prepare vote should remain eligible for retry until prepare QC arrives");
 
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.local_vote_rebroadcast_artifacts_for(&signer),
-            Vec::new(),
-            "prepare vote retry should stop after prepare QC arrives"
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.local_vote_rebroadcast_artifacts_for(&signer),
-            vec![(proposal, commit_vote_a)],
-            "local commit vote should remain eligible for retry until commit QC arrives"
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache
-                .local_vote_rebroadcast_artifacts_for(&signer)
-                .is_empty(),
-            "committed sessions should not keep rebroadcasting local votes"
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.local_vote_rebroadcast_artifacts_for(&signer), Vec::new(), "prepare vote retry should stop after prepare QC arrives");
+        lane_check!(eq => cache.insert_vote(commit_vote_a.clone(), Some(&commit_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.local_vote_rebroadcast_artifacts_for(&signer), vec![(proposal, commit_vote_a)], "local commit vote should remain eligible for retry until commit QC arrives");
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache .local_vote_rebroadcast_artifacts_for(&signer) .is_empty(), "committed sessions should not keep rebroadcasting local votes");
     }
 
     #[test]
@@ -8798,37 +8102,14 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.qcs_for_incomplete_sessions().is_empty(),
-            "proposal-only sessions should not rebroadcast QCs"
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.qcs_for_incomplete_sessions(),
-            vec![prepare_qc.clone()],
-            "prepared sessions should rebroadcast prepare QC until commit QC arrives"
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.qcs_for_incomplete_sessions(),
-            vec![prepare_qc, commit_qc],
-            "committed-but-undrained sessions should rebroadcast both QCs"
-        );
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.qcs_for_incomplete_sessions().is_empty(), "proposal-only sessions should not rebroadcast QCs");
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.qcs_for_incomplete_sessions(), vec![prepare_qc.clone()], "prepared sessions should rebroadcast prepare QC until commit QC arrives");
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.qcs_for_incomplete_sessions(), vec![prepare_qc, commit_qc], "committed-but-undrained sessions should rebroadcast both QCs");
         assert_eq!(cache.drain_committed_sessions().len(), 1);
-        assert!(
-            cache.qcs_for_incomplete_sessions().is_empty(),
-            "drained committed sessions should stop rebroadcasting QCs"
-        );
+        lane_check!(bool => cache.qcs_for_incomplete_sessions().is_empty(), "drained committed sessions should stop rebroadcasting QCs");
     }
 
     #[test]
@@ -8855,51 +8136,18 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut nonmember_cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            nonmember_cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            nonmember_cache.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            nonmember_cache
-                .drain_commit_vote_requests_for(&peer(&outsider))
-                .is_empty(),
-            "non-committee signer must not receive a commit vote request"
-        );
-        assert!(
-            nonmember_cache
-                .drain_commit_vote_requests_for(&peer(&outsider))
-                .is_empty(),
-            "skipped non-member requests must not repeat"
-        );
+        lane_check!(eq => nonmember_cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => nonmember_cache.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => nonmember_cache .drain_commit_vote_requests_for(&peer(&outsider)) .is_empty(), "non-committee signer must not receive a commit vote request");
+        lane_check!(bool => nonmember_cache .drain_commit_vote_requests_for(&peer(&outsider)) .is_empty(), "skipped non-member requests must not repeat");
 
         let commit_body = proposal.vote_body(CertPhase::Commit);
         let existing_commit_vote = signed_vote(&commit_body, &keys[2]);
         let mut existing_vote_cache = LaneBlockSessionCache::new(4);
-        assert_eq!(
-            existing_vote_cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            existing_vote_cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            existing_vote_cache.insert_vote(
-                existing_commit_vote.clone(),
-                Some(&existing_commit_vote.signer)
-            ),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            existing_vote_cache
-                .drain_commit_vote_requests_for(&existing_commit_vote.signer)
-                .is_empty(),
-            "an already cached local commit vote must not be requested again"
-        );
+        lane_check!(eq => existing_vote_cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => existing_vote_cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => existing_vote_cache.insert_vote( existing_commit_vote.clone(), Some(&existing_commit_vote.signer) ), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => existing_vote_cache .drain_commit_vote_requests_for(&existing_commit_vote.signer) .is_empty(), "an already cached local commit vote must not be requested again");
     }
 
     #[test]
@@ -8929,36 +8177,15 @@ mod tests {
         let pops = signer_pops(&keys);
 
         let mut proposal_first = LaneBlockSessionCache::new(4);
-        assert_eq!(
-            proposal_first.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            proposal_first.insert_qc_with_pops(prepare_qc.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            proposal_first.drain_committed_sessions().is_empty(),
-            "one QC plus proposal is still incomplete"
-        );
+        lane_check!(eq => proposal_first.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => proposal_first.insert_qc_with_pops(prepare_qc.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => proposal_first.drain_committed_sessions().is_empty(), "one QC plus proposal is still incomplete");
 
         let mut qcs_first = LaneBlockSessionCache::new(4);
-        assert_eq!(
-            qcs_first.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            qcs_first.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            qcs_first.drain_committed_sessions().is_empty(),
-            "QCs without the proposal are not executable"
-        );
-        assert_eq!(
-            qcs_first.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => qcs_first.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => qcs_first.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => qcs_first.drain_committed_sessions().is_empty(), "QCs without the proposal are not executable");
+        lane_check!(eq => qcs_first.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
         assert_eq!(qcs_first.drain_committed_sessions().len(), 1);
     }
 
@@ -8995,34 +8222,14 @@ mod tests {
             &[prepare_vote_b, prepare_vote_c, prepare_vote_d],
         )
         .expect("prepare QC from alternate quorum");
-        assert_ne!(
-            prepare_qc_ab, prepare_qc_bc,
-            "alternate quorum fixtures must produce distinct QC bytes"
-        );
+        lane_check!(ne => prepare_qc_ab, prepare_qc_bc, "alternate quorum fixtures must produce distinct QC bytes");
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc_ab.clone(), &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc_bc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate),
-            "a different valid aggregate over the same body is equivalent certificate evidence"
-        );
-        assert_eq!(
-            cache
-                .get(&key)
-                .expect("session remains cached")
-                .prepare_qc
-                .as_ref(),
-            Some(&prepare_qc_ab)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc_ab.clone(), &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc_bc, &pops), Ok(LaneBlockSessionInsertOutcome::Duplicate), "a different valid aggregate over the same body is equivalent certificate evidence");
+        lane_check!(eq => cache .get(&key) .expect("session remains cached") .prepare_qc .as_ref(), Some(&prepare_qc_ab));
     }
 
     #[test]
@@ -9063,33 +8270,12 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(drift_commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.drain_committed_sessions().is_empty(),
-            "proposal reconciliation must drop body-drifted orphan commit QCs"
-        );
-        assert!(
-            cache
-                .get(&key)
-                .expect("proposal session remains cached")
-                .commit_qc
-                .is_none()
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(drift_commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.drain_committed_sessions().is_empty(), "proposal reconciliation must drop body-drifted orphan commit QCs");
+        lane_check!(bool => cache .get(&key) .expect("proposal session remains cached") .commit_qc .is_none());
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
         assert_eq!(cache.drain_committed_sessions().len(), 1);
     }
 
@@ -9106,27 +8292,11 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_vote(vote_a.clone(), Some(&vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(vote_b.clone(), Some(&vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache
-                .get(&key)
-                .expect("orphan session cached")
-                .prepare_qc
-                .is_none(),
-            "orphan votes cannot seal before the proposal binds the validator set"
-        );
+        lane_check!(eq => cache.insert_vote(vote_a.clone(), Some(&vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(vote_b.clone(), Some(&vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache .get(&key) .expect("orphan session cached") .prepare_qc .is_none(), "orphan votes cannot seal before the proposal binds the validator set");
 
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let prepare_qc = cache
             .get(&key)
             .expect("proposal session cached")
@@ -9151,42 +8321,16 @@ mod tests {
         validator_set.sort();
         let proposal = lane_block_proposal(&validator_set);
         let conflicting = retag_lane_block_proposal_payload(proposal.clone(), 0x88);
-        assert_ne!(
-            conflicting.proposal_hash, proposal.proposal_hash,
-            "fixture must keep the lane slot while changing the proposal identity"
-        );
+        lane_check!(ne => conflicting.proposal_hash, proposal.proposal_hash, "fixture must keep the lane slot while changing the proposal identity");
         let key = LaneBlockSessionKey::from_proposal(&proposal);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.can_accept_proposal(&proposal),
-            Ok(()),
-            "empty cache should preflight the canonical proposal"
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.can_accept_proposal(&proposal),
-            Ok(()),
-            "duplicate proposal should remain admissible for replay/broadcast"
-        );
-        assert_eq!(
-            cache.can_accept_proposal(&conflicting),
-            Err(LaneBlockSessionError::ConflictingProposal),
-            "same-slot conflicting proposal must fail preflight"
-        );
+        lane_check!(eq => cache.can_accept_proposal(&proposal), Ok(()), "empty cache should preflight the canonical proposal");
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.can_accept_proposal(&proposal), Ok(()), "duplicate proposal should remain admissible for replay/broadcast");
+        lane_check!(eq => cache.can_accept_proposal(&conflicting), Err(LaneBlockSessionError::ConflictingProposal), "same-slot conflicting proposal must fail preflight");
         assert_eq!(cache.len(), 1);
-        assert_eq!(
-            cache
-                .get(&key)
-                .expect("original session remains cached")
-                .proposal
-                .as_ref(),
-            Some(&proposal),
-            "failed preflight must not mutate the cached proposal"
-        );
+        lane_check!(eq => cache .get(&key) .expect("original session remains cached") .proposal .as_ref(), Some(&proposal), "failed preflight must not mutate the cached proposal");
     }
 
     #[test]
@@ -9205,33 +8349,15 @@ mod tests {
         let mut drift_body = body;
         drift_body.descriptor_hash = Hash::prehashed([0xE1; Hash::LENGTH]);
         let drift_vote = signed_vote(&drift_body, &keys[0]);
-        assert_ne!(
-            drift_vote, vote,
-            "fixture must keep the same signer and session key while changing the vote body"
-        );
+        lane_check!(ne => drift_vote, vote, "fixture must keep the same signer and session key while changing the vote body");
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.can_accept_vote(&drift_vote, Some(&drift_vote.signer)),
-            Ok(()),
-            "empty cache should preflight an orphan vote"
-        );
-        assert_eq!(
-            cache.insert_vote(drift_vote.clone(), Some(&drift_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.can_accept_vote(&vote, Some(&vote.signer)),
-            Err(LaneBlockSessionError::ConflictingVote),
-            "same-signer conflicting vote must fail preflight"
-        );
+        lane_check!(eq => cache.can_accept_vote(&drift_vote, Some(&drift_vote.signer)), Ok(()), "empty cache should preflight an orphan vote");
+        lane_check!(eq => cache.insert_vote(drift_vote.clone(), Some(&drift_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.can_accept_vote(&vote, Some(&vote.signer)), Err(LaneBlockSessionError::ConflictingVote), "same-signer conflicting vote must fail preflight");
         let session = cache.get(&key).expect("orphan vote session remains cached");
         assert_eq!(session.prepare_votes.len(), 1);
-        assert_eq!(
-            session.prepare_votes.get(&drift_vote.signer),
-            Some(&drift_vote),
-            "failed preflight must not overwrite the cached orphan vote"
-        );
+        lane_check!(eq => session.prepare_votes.get(&drift_vote.signer), Some(&drift_vote), "failed preflight must not overwrite the cached orphan vote");
     }
 
     #[test]
@@ -9250,20 +8376,12 @@ mod tests {
 
         assert!(!cache.contains_proposal(&proposal));
         assert!(!cache.contains_vote(&vote));
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(vote.clone(), Some(&vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(vote.clone(), Some(&vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         assert!(cache.contains_proposal(&proposal));
         assert!(cache.contains_vote(&vote));
-        assert!(
-            !cache.contains_proposal(&retag_lane_block_proposal_payload(proposal.clone(), 0x91))
-        );
+        lane_check!(bool => !cache.contains_proposal(&retag_lane_block_proposal_payload(proposal.clone(), 0x91)));
         let mut conflicting_body = body;
         conflicting_body.descriptor_hash = Hash::prehashed([0x92; Hash::LENGTH]);
         let conflicting_vote = signed_vote(&conflicting_body, &keys[0]);
@@ -9292,35 +8410,13 @@ mod tests {
         let key = LaneBlockSessionKey::from_proposal(&proposal);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         assert!(!cache.contains_proposal(&hinted));
-        assert!(
-            cache.contains_proposal_identity(&hinted),
-            "advisory payload hints must not change the cached consensus identity"
-        );
-        assert!(
-            cache.can_accept_proposal(&hinted).is_ok(),
-            "hint-only duplicate must pass preflight"
-        );
-        assert_eq!(
-            cache.insert_proposal(hinted.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "a newly learned hint should wake repair paths"
-        );
-        assert_eq!(
-            cache
-                .get(&key)
-                .and_then(|session| session.proposal.as_ref())
-                .and_then(|proposal| proposal.payload_block_hint.as_ref()),
-            hinted.payload_block_hint.as_ref()
-        );
-        assert_eq!(
-            cache.insert_proposal(hinted),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate)
-        );
+        lane_check!(bool => cache.contains_proposal_identity(&hinted), "advisory payload hints must not change the cached consensus identity");
+        lane_check!(bool => cache.can_accept_proposal(&hinted).is_ok(), "hint-only duplicate must pass preflight");
+        lane_check!(eq => cache.insert_proposal(hinted.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted), "a newly learned hint should wake repair paths");
+        lane_check!(eq => cache .get(&key) .and_then(|session| session.proposal.as_ref()) .and_then(|proposal| proposal.payload_block_hint.as_ref()), hinted.payload_block_hint.as_ref());
+        lane_check!(eq => cache.insert_proposal(hinted), Ok(LaneBlockSessionInsertOutcome::Duplicate));
     }
 
     #[test]
@@ -9360,34 +8456,19 @@ mod tests {
         let key = LaneBlockSessionKey::from_proposal(&proposal);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
         cache
             .sessions
             .get_mut(&key)
             .expect("session")
             .pending_committed_session_drain = false;
 
-        assert_eq!(
-            cache.insert_proposal(hinted.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(hinted.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let committed = cache.drain_committed_sessions();
         assert_eq!(committed.len(), 1);
-        assert_eq!(
-            committed[0].proposal.payload_block_hint,
-            hinted.payload_block_hint
-        );
+        lane_check!(eq => committed[0].proposal.payload_block_hint, hinted.payload_block_hint);
     }
 
     #[test]
@@ -9404,14 +8485,8 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_qc_with_pops(qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache.drain_newly_sealed_qcs().is_empty(),
-            "inbound QCs should not be treated as locally sealed transport work"
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache.drain_newly_sealed_qcs().is_empty(), "inbound QCs should not be treated as locally sealed transport work");
     }
 
     #[test]
@@ -9430,35 +8505,17 @@ mod tests {
         let outsider_vote = signed_vote(&body, &outsider);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate)
-        );
-        assert_eq!(
-            cache.insert_vote(vote.clone(), Some(&vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(vote.clone(), Some(&vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Duplicate)
-        );
-        assert_eq!(
-            cache.insert_vote(outsider_vote, None),
-            Err(LaneBlockSessionError::VoteSignerNotInValidatorSet)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Duplicate));
+        lane_check!(eq => cache.insert_vote(vote.clone(), Some(&vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(vote.clone(), Some(&vote.signer)), Ok(LaneBlockSessionInsertOutcome::Duplicate));
+        lane_check!(eq => cache.insert_vote(outsider_vote, None), Err(LaneBlockSessionError::VoteSignerNotInValidatorSet));
 
         let mut conflicting = proposal;
         conflicting.descriptor.subject_hash = Hash::prehashed([0xB0; Hash::LENGTH]);
         conflicting.descriptor.descriptor_hash = conflicting.descriptor.computed_descriptor_hash();
         conflicting.proposal_hash = conflicting.computed_proposal_hash();
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Err(LaneBlockSessionError::ConflictingProposal));
     }
 
     #[test]
@@ -9490,40 +8547,20 @@ mod tests {
         different_incarnation.proposal_hash = different_incarnation.computed_proposal_hash();
 
         let mut cache = LaneBlockSessionCache::new(8);
-        assert_eq!(
-            cache.insert_proposal(proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         for replay in [&later_height, &different_route, &different_incarnation] {
-            assert_eq!(
-                cache.can_accept_proposal(replay),
-                Err(LaneBlockSessionError::EntrypointAlreadyClaimed)
-            );
-            assert_eq!(
-                cache.insert_proposal(replay.clone()),
-                Err(LaneBlockSessionError::EntrypointAlreadyClaimed)
-            );
+            lane_check!(eq => cache.can_accept_proposal(replay), Err(LaneBlockSessionError::EntrypointAlreadyClaimed));
+            lane_check!(eq => cache.insert_proposal(replay.clone()), Err(LaneBlockSessionError::EntrypointAlreadyClaimed));
         }
 
         let next_view =
             retarget_lane_block_proposal_view(&proposal, proposal.descriptor.lane_block_view + 1)
                 .expect("exact NewView successor");
-        assert_eq!(
-            cache.insert_proposal(next_view),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "an exact view transition must retain the immutable payload claim"
-        );
+        lane_check!(eq => cache.insert_proposal(next_view), Ok(LaneBlockSessionInsertOutcome::Inserted), "an exact view transition must retain the immutable payload claim");
 
         let mut reordered = LaneBlockSessionCache::new(8);
-        assert_eq!(
-            reordered.insert_proposal(later_height.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            reordered.insert_proposal(proposal.clone()),
-            Err(LaneBlockSessionError::EntrypointAlreadyClaimed),
-            "arrival order must not permit the same entrypoint in two live heights"
-        );
+        lane_check!(eq => reordered.insert_proposal(later_height.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => reordered.insert_proposal(proposal.clone()), Err(LaneBlockSessionError::EntrypointAlreadyClaimed), "arrival order must not permit the same entrypoint in two live heights");
 
         let removed = reordered.retain_sessions_for_admissible_lanes(
             |_lane_id, _dataspace_id, _incarnation, lane_height, _proposal_height| {
@@ -9531,11 +8568,7 @@ mod tests {
             },
         );
         assert_eq!(removed, 1);
-        assert_eq!(
-            reordered.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "pruning the former live session must release its entrypoint claims"
-        );
+        lane_check!(eq => reordered.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted), "pruning the former live session must release its entrypoint claims");
     }
 
     #[test]
@@ -9556,30 +8589,13 @@ mod tests {
         let mut cache = LaneBlockSessionCache::new(4);
 
         assert_ne!(recovered.proposal_hash, conflicting.proposal_hash);
-        assert_eq!(
-            cache.insert_vote(recovered_vote.clone(), Some(&recovered_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(conflicting),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_vote(recovered_vote.clone(), Some(&recovered_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(conflicting), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         assert!(cache.get(&conflicting_key).is_none());
-        assert_eq!(
-            cache
-                .get(&recovered_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&recovered)
-        );
-        assert!(
-            cache.contains_vote(&recovered_vote),
-            "orphan artifacts for the recovered proposal should be reconciled after slot replacement"
-        );
+        lane_check!(eq => cache .get(&recovered_key) .and_then(|session| session.proposal.as_ref()), Some(&recovered));
+        lane_check!(bool => cache.contains_vote(&recovered_vote), "orphan artifacts for the recovered proposal should be reconciled after slot replacement");
     }
 
     #[test]
@@ -9614,28 +8630,11 @@ mod tests {
         let key = LaneBlockSessionKey::from_proposal(&first);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(first),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(vote.clone(), Some(&vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_replanned_proposal_replacing_uncommitted_conflict(canonical.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache
-                .get(&key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&canonical)
-        );
-        assert!(
-            cache.contains_vote(&vote),
-            "global hint normalization must preserve signatures over the unchanged lane subject",
-        );
+        lane_check!(eq => cache.insert_proposal(first), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(vote.clone(), Some(&vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_replanned_proposal_replacing_uncommitted_conflict(canonical.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache .get(&key) .and_then(|session| session.proposal.as_ref()), Some(&canonical));
+        lane_check!(bool => cache.contains_vote(&vote), "global hint normalization must preserve signatures over the unchanged lane subject",);
     }
 
     #[test]
@@ -9655,34 +8654,13 @@ mod tests {
         let mut cache = LaneBlockSessionCache::new(4);
 
         assert_ne!(proposal.proposal_hash, conflicting.proposal_hash);
-        assert_eq!(
-            cache.insert_vote(proposal_vote.clone(), Some(&proposal_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.can_accept_proposal(&proposal),
-            Err(LaneBlockSessionError::ConflictingProposal),
-            "one committee member must not select a conflicting live proposal"
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
+        lane_check!(eq => cache.insert_vote(proposal_vote.clone(), Some(&proposal_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.can_accept_proposal(&proposal), Err(LaneBlockSessionError::ConflictingProposal), "one committee member must not select a conflicting live proposal");
+        lane_check!(eq => cache.insert_proposal(proposal), Err(LaneBlockSessionError::ConflictingProposal));
 
-        assert_eq!(
-            cache
-                .get(&conflicting_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&conflicting)
-        );
-        assert!(
-            cache.contains_vote(&proposal_vote),
-            "rejected displacement must not erase the bounded orphan vote evidence"
-        );
+        lane_check!(eq => cache .get(&conflicting_key) .and_then(|session| session.proposal.as_ref()), Some(&conflicting));
+        lane_check!(bool => cache.contains_vote(&proposal_vote), "rejected displacement must not erase the bounded orphan vote evidence");
     }
 
     #[test]
@@ -9703,31 +8681,12 @@ mod tests {
         let signer = prepare_vote.signer.clone();
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote, Some(&signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote, Some(&signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
-        assert_eq!(
-            cache
-                .get(&recovered_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&recovered),
-            "durable canonical recovery must replace a speculative same-slot prepare vote"
-        );
-        assert_eq!(
-            cache.get(&conflicting_key),
-            None,
-            "prepare-only sibling state must not keep canonical recovery in a retry loop"
-        );
+        lane_check!(eq => cache .get(&recovered_key) .and_then(|session| session.proposal.as_ref()), Some(&recovered), "durable canonical recovery must replace a speculative same-slot prepare vote");
+        lane_check!(eq => cache.get(&conflicting_key), None, "prepare-only sibling state must not keep canonical recovery in a retry loop");
     }
 
     #[test]
@@ -9751,26 +8710,12 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered), Err(LaneBlockSessionError::ConflictingProposal));
 
         assert!(cache.get(&recovered_key).is_none());
-        assert_eq!(
-            cache
-                .get(&conflicting_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&conflicting)
-        );
+        lane_check!(eq => cache .get(&conflicting_key) .and_then(|session| session.proposal.as_ref()), Some(&conflicting));
     }
 
     #[test]
@@ -9794,35 +8739,14 @@ mod tests {
         let signer = commit_vote.signer.clone();
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_vote(commit_vote, Some(&signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered),
-            Err(LaneBlockSessionError::ConflictingProposal),
-            "canonical recovery must fail closed when the sibling carries a commit vote"
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_a.clone(), Some(&prepare_vote_a.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(prepare_vote_b.clone(), Some(&prepare_vote_b.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_vote(commit_vote, Some(&signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered), Err(LaneBlockSessionError::ConflictingProposal), "canonical recovery must fail closed when the sibling carries a commit vote");
 
         assert!(cache.get(&recovered_key).is_none());
-        assert_eq!(
-            cache
-                .get(&conflicting_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&conflicting)
-        );
+        lane_check!(eq => cache .get(&conflicting_key) .and_then(|session| session.proposal.as_ref()), Some(&conflicting));
     }
 
     #[test]
@@ -9855,30 +8779,13 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(conflicting.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(prepare_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_qc_with_pops(commit_qc, &pops), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_recovered_proposal_replacing_uncommitted_conflict(recovered), Err(LaneBlockSessionError::ConflictingProposal));
 
         assert!(cache.get(&recovered_key).is_none());
-        assert_eq!(
-            cache
-                .get(&conflicting_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&conflicting)
-        );
+        lane_check!(eq => cache .get(&conflicting_key) .and_then(|session| session.proposal.as_ref()), Some(&conflicting));
     }
 
     #[test]
@@ -9895,16 +8802,8 @@ mod tests {
         let pops = signer_pops(&keys);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_qc_with_pops(qc, &pops),
-            Err(LaneBlockSessionError::InvalidQc(
-                LaneBlockQcIngressError::AggregateSignatureInvalid
-            ))
-        );
-        assert!(
-            cache.is_empty(),
-            "forged aggregate QC must not populate the lane-block cache"
-        );
+        lane_check!(eq => cache.insert_qc_with_pops(qc, &pops), Err(LaneBlockSessionError::InvalidQc( LaneBlockQcIngressError::AggregateSignatureInvalid )));
+        lane_check!(bool => cache.is_empty(), "forged aggregate QC must not populate the lane-block cache");
     }
 
     #[test]
@@ -9923,30 +8822,10 @@ mod tests {
         let drift_vote = signed_vote(&drift_body, &keys[0]);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_vote(drift_vote.clone(), Some(&drift_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache
-                .get(&key)
-                .expect("orphan session exists")
-                .prepare_votes
-                .len(),
-            1
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert!(
-            cache
-                .get(&key)
-                .expect("proposal session exists")
-                .prepare_votes
-                .is_empty(),
-            "proposal reconciliation must drop orphan votes whose body drifted"
-        );
+        lane_check!(eq => cache.insert_vote(drift_vote.clone(), Some(&drift_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache .get(&key) .expect("orphan session exists") .prepare_votes .len(), 1);
+        lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(bool => cache .get(&key) .expect("proposal session exists") .prepare_votes .is_empty(), "proposal reconciliation must drop orphan votes whose body drifted");
     }
 
     #[test]
@@ -9961,14 +8840,8 @@ mod tests {
         let mut cache = LaneBlockSessionCache::new(1);
 
         assert!(cache.is_empty());
-        assert_eq!(
-            cache.insert_proposal(proposal_a),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(proposal_b),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(proposal_a), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(proposal_b), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         assert_eq!(cache.len(), 1);
         assert!(cache.get(&key_a).is_none());
@@ -10038,17 +8911,7 @@ mod tests {
             .insert_vote(commit_vote.clone(), Some(&commit_vote.signer))
             .expect("protect losing carrier with a Commit vote");
 
-        assert_eq!(
-            cache.retire_uncommitted_global_anchors_except(
-                retained.descriptor.proposal_height,
-                retained
-                    .payload_block_hint
-                    .as_ref()
-                    .expect("retained carrier hint")
-                    .proposal_block_hash,
-            ),
-            1
-        );
+        lane_check!(eq => cache.retire_uncommitted_global_anchors_except( retained.descriptor.proposal_height, retained .payload_block_hint .as_ref() .expect("retained carrier hint") .proposal_block_hash, ), 1);
 
         assert!(cache.get(&retained_key).is_some());
         assert!(cache.get(&losing_key).is_none());
@@ -10118,19 +8981,8 @@ mod tests {
             .expect("canonical rollover succeeds");
 
         assert!(cache.contains_vote(&remote_vote));
-        assert_eq!(
-            cache
-                .get(&partial_key)
-                .and_then(|session| session.proposal.as_ref()),
-            Some(&canonical_partial),
-            "rollover must normalize the advisory hint to the exact Kura anchor"
-        );
-        assert!(
-            cache
-                .get(&prepared_key)
-                .is_some_and(|session| session.prepare_qc.is_some()),
-            "a canonical PrepareQC must survive fast global-height rollover"
-        );
+        lane_check!(eq => cache .get(&partial_key) .and_then(|session| session.proposal.as_ref()), Some(&canonical_partial), "rollover must normalize the advisory hint to the exact Kura anchor");
+        lane_check!(bool => cache .get(&prepared_key) .is_some_and(|session| session.prepare_qc.is_some()), "a canonical PrepareQC must survive fast global-height rollover");
         assert_eq!(cache.commit_vote_lock_len(), lock_count);
     }
 
@@ -10217,15 +9069,7 @@ mod tests {
         }
         let before = cache.clone();
 
-        assert_eq!(
-            cache.retain_canonical_rollover_evidence(
-                4,
-                |_, lane_height| (lane_height == 13).then(|| canonical.clone()),
-                |_, _, _, _| true,
-                |_, _, _, _| true,
-            ),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
+        lane_check!(eq => cache.retain_canonical_rollover_evidence( 4, |_, lane_height| (lane_height == 13).then(|| canonical.clone()), |_, _, _, _| true, |_, _, _, _| true, ), Err(LaneBlockSessionError::ConflictingProposal));
         assert_eq!(cache, before, "conflict preflight must be mutation-free");
     }
 
@@ -10253,26 +9097,12 @@ mod tests {
             }
         }
         assert_eq!(cache.commit_vote_lock_len(), 3);
-        assert_eq!(
-            cache.retain_sessions_for_admissible_lanes(|_, _, _, _, _| false),
-            1
-        );
+        lane_check!(eq => cache.retain_sessions_for_admissible_lanes(|_, _, _, _, _| false), 1);
         assert!(cache.is_empty());
         let before = cache.clone();
 
-        assert_eq!(
-            cache.retain_canonical_rollover_evidence(
-                4,
-                |_, lane_height| (lane_height == 13).then(|| canonical.clone()),
-                |_, _, _, _| true,
-                |_, _, _, _| true,
-            ),
-            Err(LaneBlockSessionError::ConflictingProposal)
-        );
-        assert_eq!(
-            cache, before,
-            "surviving quorum commit locks must make conflict preflight mutation-free"
-        );
+        lane_check!(eq => cache.retain_canonical_rollover_evidence( 4, |_, lane_height| (lane_height == 13).then(|| canonical.clone()), |_, _, _, _| true, |_, _, _, _| true, ), Err(LaneBlockSessionError::ConflictingProposal));
+        lane_check!(eq => cache, before, "surviving quorum commit locks must make conflict preflight mutation-free");
     }
 
     #[test]
@@ -10303,46 +9133,20 @@ mod tests {
             retag_lane_block_proposal_payload(inactive_proposal.clone(), 0xE0);
         assert_eq!(inactive_key.lane_id, inactive_lane);
         assert_eq!(inactive_key.dataspace_id, inactive_dataspace);
-        assert_eq!(
-            inactive_key.lane_block_height,
-            LaneBlockSessionKey::from_proposal(&conflicting_inactive_proposal).lane_block_height
-        );
-        assert_ne!(
-            inactive_proposal.proposal_hash,
-            conflicting_inactive_proposal.proposal_hash
-        );
+        lane_check!(eq => inactive_key.lane_block_height, LaneBlockSessionKey::from_proposal(&conflicting_inactive_proposal).lane_block_height);
+        lane_check!(ne => inactive_proposal.proposal_hash, conflicting_inactive_proposal.proposal_hash);
         let mut cache = LaneBlockSessionCache::new(4);
 
-        assert_eq!(
-            cache.insert_proposal(active_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(inactive_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(active_proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.insert_proposal(inactive_proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         assert_eq!(cache.len(), 2);
 
-        assert_eq!(
-            cache.retain_sessions_for_admissible_lanes(
-                |lane_id, dataspace_id, lane_incarnation, lane_block_height, _proposal_height| {
-                    lane_id == active_lane
-                        && dataspace_id == active_dataspace
-                        && lane_incarnation == active_proposal.descriptor.lane_incarnation
-                        && lane_block_height > 12
-                },
-            ),
-            1
-        );
+        lane_check!(eq => cache.retain_sessions_for_admissible_lanes( |lane_id, dataspace_id, lane_incarnation, lane_block_height, _proposal_height| { lane_id == active_lane && dataspace_id == active_dataspace && lane_incarnation == active_proposal.descriptor.lane_incarnation && lane_block_height > 12 }, ), 1);
 
         assert_eq!(cache.len(), 1);
         assert!(cache.get(&active_key).is_some());
         assert!(cache.get(&inactive_key).is_none());
-        assert_eq!(
-            cache.insert_proposal(conflicting_inactive_proposal),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "pruning an inactive session must also release its slot claim"
-        );
+        lane_check!(eq => cache.insert_proposal(conflicting_inactive_proposal), Ok(LaneBlockSessionInsertOutcome::Inserted), "pruning an inactive session must also release its slot claim");
     }
 
     #[test]
@@ -10364,79 +9168,31 @@ mod tests {
         let mut cache = LaneBlockSessionCache::new(8);
 
         for proposal in [&loser, &winner] {
-            assert_eq!(
-                cache.insert_proposal(proposal.clone()),
-                Ok(LaneBlockSessionInsertOutcome::Inserted)
-            );
+            lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
             for signer in &keys {
                 let vote = signed_vote(&proposal.vote_body(CertPhase::Prepare), signer);
-                assert_eq!(
-                    cache.insert_vote(vote.clone(), Some(&vote.signer)),
-                    Ok(LaneBlockSessionInsertOutcome::Inserted)
-                );
+                lane_check!(eq => cache.insert_vote(vote.clone(), Some(&vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
             }
         }
-        assert!(cache.get(&loser_key).is_some_and(|session| {
-            session.prepare_qc.is_some()
-                && session.commit_votes.is_empty()
-                && session.commit_qc.is_none()
-        }));
+        lane_check!(bool => cache.get(&loser_key).is_some_and(|session| { session.prepare_qc.is_some() && session.commit_votes.is_empty() && session.commit_qc.is_none() }));
 
-        assert_eq!(
-            cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner),
-            1
-        );
+        lane_check!(eq => cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner), 1);
         assert!(cache.get(&loser_key).is_none());
         assert!(cache.get(&winner_key).is_some());
-        assert!(
-            cache
-                .proposals_without_commit_qc()
-                .iter()
-                .all(|proposal| proposal.proposal_hash == winner.proposal_hash)
-        );
-        assert!(
-            cache
-                .qcs_for_incomplete_sessions()
-                .iter()
-                .all(|qc| qc.body.proposal_hash == winner.proposal_hash)
-        );
-        assert!(
-            cache
-                .local_vote_rebroadcast_artifacts_for(&peer(&keys[0]))
-                .iter()
-                .all(|(proposal, _)| proposal.proposal_hash == winner.proposal_hash)
-        );
-        assert_eq!(
-            cache.insert_proposal(loser.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted),
-            "pruning must release the losing view's proposal slot"
-        );
-        assert_eq!(
-            cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner),
-            1
-        );
+        lane_check!(bool => cache .proposals_without_commit_qc() .iter() .all(|proposal| proposal.proposal_hash == winner.proposal_hash));
+        lane_check!(bool => cache .qcs_for_incomplete_sessions() .iter() .all(|qc| qc.body.proposal_hash == winner.proposal_hash));
+        lane_check!(bool => cache .local_vote_rebroadcast_artifacts_for(&peer(&keys[0])) .iter() .all(|(proposal, _)| proposal.proposal_hash == winner.proposal_hash));
+        lane_check!(eq => cache.insert_proposal(loser.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted), "pruning must release the losing view's proposal slot");
+        lane_check!(eq => cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner), 1);
 
-        assert_eq!(
-            cache.insert_proposal(protected.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_proposal(protected.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
         for signer in &keys {
             let prepare_vote = signed_vote(&protected.vote_body(CertPhase::Prepare), signer);
-            assert_eq!(
-                cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)),
-                Ok(LaneBlockSessionInsertOutcome::Inserted)
-            );
+            lane_check!(eq => cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
         }
         let commit_vote = signed_vote(&protected.vote_body(CertPhase::Commit), &keys[2]);
-        assert_eq!(
-            cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner),
-            0,
-            "conflicting commit evidence must be retained for safety and diagnostics"
-        );
+        lane_check!(eq => cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
+        lane_check!(eq => cache.prune_uncommitted_sessions_conflicting_with_canonical_proposal(&winner), 0, "conflicting commit evidence must be retained for safety and diagnostics");
         assert!(cache.get(&protected_key).is_some());
     }
 
@@ -10459,27 +9215,18 @@ mod tests {
                 view,
                 u8::try_from(view).expect("fixture view fits u8"),
             );
-            assert_eq!(
-                cache.insert_proposal(proposal.clone()),
-                Ok(LaneBlockSessionInsertOutcome::Inserted)
-            );
+            lane_check!(eq => cache.insert_proposal(proposal.clone()), Ok(LaneBlockSessionInsertOutcome::Inserted));
             siblings.push(proposal);
         }
 
         for proposal in [&siblings[0], &siblings[1]] {
             for signer in &keys[..3] {
                 let prepare_vote = signed_vote(&proposal.vote_body(CertPhase::Prepare), signer);
-                assert_eq!(
-                    cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)),
-                    Ok(LaneBlockSessionInsertOutcome::Inserted)
-                );
+                lane_check!(eq => cache.insert_vote(prepare_vote.clone(), Some(&prepare_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
             }
         }
         let commit_vote = signed_vote(&siblings[0].vote_body(CertPhase::Commit), &keys[0]);
-        assert_eq!(
-            cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_vote(commit_vote.clone(), Some(&commit_vote.signer)), Ok(LaneBlockSessionInsertOutcome::Inserted));
         let commit_body = siblings[1].vote_body(CertPhase::Commit);
         let commit_votes = [
             signed_vote(&commit_body, &keys[1]),
@@ -10489,10 +9236,7 @@ mod tests {
         let commit_qc =
             aggregate_lane_block_votes_to_qc(commit_body, validator_set.clone(), &commit_votes)
                 .expect("disjoint-signer commit QC");
-        assert_eq!(
-            cache.insert_qc(commit_qc),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
+        lane_check!(eq => cache.insert_qc(commit_qc), Ok(LaneBlockSessionInsertOutcome::Inserted));
 
         let canonical_key = LaneBlockSessionKey::from_proposal(&siblings[2]);
         let canonical = BTreeSet::from([canonical_key]);
@@ -10510,17 +9254,10 @@ mod tests {
                 view,
                 u8::try_from(view).expect("fixture view fits u8"),
             );
-            assert_eq!(
-                cache.insert_proposal(proposal),
-                Ok(LaneBlockSessionInsertOutcome::Inserted)
-            );
+            lane_check!(eq => cache.insert_proposal(proposal), Ok(LaneBlockSessionInsertOutcome::Inserted));
         }
 
-        assert_eq!(
-            cache.prune_excess_speculative_siblings(2, &canonical),
-            96,
-            "only two ordinary siblings per proposal-height route context may remain"
-        );
+        lane_check!(eq => cache.prune_excess_speculative_siblings(2, &canonical), 96, "only two ordinary siblings per proposal-height route context may remain");
         let first_height_views = cache
             .sessions
             .iter()
@@ -10541,14 +9278,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(second_height_views, BTreeSet::from([101, 102]));
 
-        assert_eq!(
-            cache.prune_uncommitted_sessions_below_proposal_view(
-                base.descriptor.proposal_height,
-                99,
-                &canonical,
-            ),
-            1
-        );
+        lane_check!(eq => cache.prune_uncommitted_sessions_below_proposal_view( base.descriptor.proposal_height, 99, &canonical, ), 1);
         let first_height_views = cache
             .sessions
             .iter()
@@ -10557,182 +9287,12 @@ mod tests {
                     .then_some(key.lane_block_view)
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            first_height_views,
-            BTreeSet::from([0, 1, 2, 99]),
-            "view pruning must preserve canonical and commit-evidence siblings"
-        );
+        lane_check!(eq => first_height_views, BTreeSet::from([0, 1, 2, 99]), "view pruning must preserve canonical and commit-evidence siblings");
     }
 
     include!("lane_consensus/session_capacity_tests.rs");
 
     include!("lane_consensus/commit_vote_lock_incarnation_test.rs");
-
-    #[test]
-    fn lane_block_session_cache_reports_undrained_committed_admissible_lanes() {
-        let keys = [checked_bls_keypair(1), checked_bls_keypair(2)];
-        let mut validator_set = keys.iter().map(peer).collect::<Vec<_>>();
-        validator_set.sort();
-        let pending_lane = LaneId::new(7);
-        let pending_dataspace = DataSpaceId::new(11);
-        let drained_lane = LaneId::new(8);
-        let drained_dataspace = DataSpaceId::new(12);
-        let inactive_lane = LaneId::new(9);
-        let inactive_dataspace = DataSpaceId::new(13);
-        let pending_proposal = rebind_lane_block_proposal_route(
-            lane_block_proposal_at_height(&validator_set, 13),
-            pending_lane,
-            pending_dataspace,
-        );
-        let drained_proposal = retag_lane_block_proposal_payload(
-            rebind_lane_block_proposal_route(
-                lane_block_proposal_at_height(&validator_set, 14),
-                drained_lane,
-                drained_dataspace,
-            ),
-            0x80,
-        );
-        let inactive_proposal = retag_lane_block_proposal_payload(
-            rebind_lane_block_proposal_route(
-                lane_block_proposal_at_height(&validator_set, 15),
-                inactive_lane,
-                inactive_dataspace,
-            ),
-            0xC0,
-        );
-        let prepare_body = drained_proposal.vote_body(CertPhase::Prepare);
-        let prepare_vote_a = signed_vote(&prepare_body, &keys[0]);
-        let prepare_vote_b = signed_vote(&prepare_body, &keys[1]);
-        let prepare_qc = aggregate_lane_block_votes_to_qc(
-            prepare_body,
-            drained_proposal.descriptor.validator_set.clone(),
-            &[prepare_vote_a, prepare_vote_b],
-        )
-        .expect("prepare QC");
-        let commit_body = drained_proposal.vote_body(CertPhase::Commit);
-        let commit_vote_a = signed_vote(&commit_body, &keys[0]);
-        let commit_vote_b = signed_vote(&commit_body, &keys[1]);
-        let commit_qc = aggregate_lane_block_votes_to_qc(
-            commit_body,
-            drained_proposal.descriptor.validator_set.clone(),
-            &[commit_vote_a, commit_vote_b],
-        )
-        .expect("commit QC");
-        let pops = signer_pops(&keys);
-        let mut cache = LaneBlockSessionCache::new(4);
-
-        assert_eq!(
-            cache.insert_proposal(pending_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(drained_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(prepare_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_qc_with_pops(commit_qc, &pops),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-        assert_eq!(
-            cache.insert_proposal(inactive_proposal.clone()),
-            Ok(LaneBlockSessionInsertOutcome::Inserted)
-        );
-
-        let admissible_pending = cache.pending_lane_ids_for_admissible_lanes(
-            |lane_id, dataspace_id, lane_incarnation, lane_block_height, _proposal_height| {
-                (lane_id == pending_lane
-                    && dataspace_id == pending_dataspace
-                    && lane_incarnation == pending_proposal.descriptor.lane_incarnation
-                    && lane_block_height == pending_proposal.descriptor.lane_block_height)
-                    || (lane_id == drained_lane
-                        && dataspace_id == drained_dataspace
-                        && lane_incarnation == drained_proposal.descriptor.lane_incarnation
-                        && lane_block_height == drained_proposal.descriptor.lane_block_height)
-            },
-        );
-        assert_eq!(
-            admissible_pending,
-            BTreeSet::from([drained_lane]),
-            "only commit-certified sessions should block their lanes before drain"
-        );
-
-        let admissible_inflight_before_drain = cache.inflight_lane_ids_for_admissible_lanes(
-            |lane_id,
-             dataspace_id,
-             lane_incarnation,
-             lane_block_height,
-             _proposal_height,
-             _has_consensus_evidence| {
-                (lane_id == pending_lane
-                    && dataspace_id == pending_dataspace
-                    && lane_incarnation == pending_proposal.descriptor.lane_incarnation
-                    && lane_block_height == pending_proposal.descriptor.lane_block_height)
-                    || (lane_id == drained_lane
-                        && dataspace_id == drained_dataspace
-                        && lane_incarnation == drained_proposal.descriptor.lane_incarnation
-                        && lane_block_height == drained_proposal.descriptor.lane_block_height)
-            },
-        );
-        assert_eq!(
-            admissible_inflight_before_drain,
-            BTreeSet::from([pending_lane, drained_lane]),
-            "in-flight proposal planning should block both uncertified and commit-certified sessions before drain"
-        );
-
-        assert_eq!(cache.drain_committed_sessions().len(), 1);
-        let admissible_after_drain = cache.pending_lane_ids_for_admissible_lanes(
-            |lane_id, dataspace_id, lane_incarnation, lane_block_height, _proposal_height| {
-                (lane_id == pending_lane
-                    && dataspace_id == pending_dataspace
-                    && lane_incarnation == pending_proposal.descriptor.lane_incarnation
-                    && lane_block_height == pending_proposal.descriptor.lane_block_height)
-                    || (lane_id == drained_lane
-                        && dataspace_id == drained_dataspace
-                        && lane_incarnation == drained_proposal.descriptor.lane_incarnation
-                        && lane_block_height == drained_proposal.descriptor.lane_block_height)
-                    || (lane_id == inactive_lane
-                        && dataspace_id == inactive_dataspace
-                        && lane_incarnation == inactive_proposal.descriptor.lane_incarnation
-                        && lane_block_height == inactive_proposal.descriptor.lane_block_height)
-            },
-        );
-        assert_eq!(
-            admissible_after_drain,
-            BTreeSet::new(),
-            "drained committed and uncertified sessions should not block proposal retries"
-        );
-
-        let admissible_inflight_after_drain = cache.inflight_lane_ids_for_admissible_lanes(
-            |lane_id,
-             dataspace_id,
-             lane_incarnation,
-             lane_block_height,
-             _proposal_height,
-             _has_consensus_evidence| {
-                (lane_id == pending_lane
-                    && dataspace_id == pending_dataspace
-                    && lane_incarnation == pending_proposal.descriptor.lane_incarnation
-                    && lane_block_height == pending_proposal.descriptor.lane_block_height)
-                    || (lane_id == drained_lane
-                        && dataspace_id == drained_dataspace
-                        && lane_incarnation == drained_proposal.descriptor.lane_incarnation
-                        && lane_block_height == drained_proposal.descriptor.lane_block_height)
-                    || (lane_id == inactive_lane
-                        && dataspace_id == inactive_dataspace
-                        && lane_incarnation == inactive_proposal.descriptor.lane_incarnation
-                        && lane_block_height == inactive_proposal.descriptor.lane_block_height)
-            },
-        );
-        assert_eq!(
-            admissible_inflight_after_drain,
-            BTreeSet::from([pending_lane, inactive_lane]),
-            "drained committed sessions should leave the in-flight set after drain"
-        );
-    }
 
     // Backpressure and adversarial vote-set tests retain their stable libtest paths.
     include!("lane_consensus/backpressure_and_vote_set_tests.rs");

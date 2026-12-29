@@ -331,6 +331,7 @@ def minimal_environment(
     rustup_home: Path,
     state_dir: Path,
     rustc: Path,
+    sealed_revision: str,
 ) -> dict[str, str]:
     """Return the closed environment used by profiler child commands."""
 
@@ -343,6 +344,7 @@ def minimal_environment(
         rustup_home,
         state_dir,
         rustc,
+        sealed_revision,
     )
 
 
@@ -682,9 +684,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             state.rustup_home,
             state.root,
             Path(ISOLATION.tool_invocation_path(rustc_identity)),
+            revision,
         )
-        environment["IROHA_GIT_COMMIT_HASH"] = revision
-        environment["VERGEN_GIT_SHA"] = revision
         ISOLATION.expose_private_tools(
             state,
             {"cargo": cargo_identity, "git": git_identity, "rustc": rustc_identity},

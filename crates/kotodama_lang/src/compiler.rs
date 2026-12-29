@@ -1797,6 +1797,23 @@ impl Default for CompilerOptions {
     }
 }
 
+/// Keep internal logical cases individually identified without expanding each
+/// one into a separate libtest wrapper and compile unit.
+#[cfg(test)]
+macro_rules! internal_test_registry {
+    ($registry:ident { $(case $case_id:ident => $body:block),+ $(,)? }) => {
+        #[test]
+        fn $registry() {
+            $(
+                {
+                    eprintln!("running internal case `{}`", stringify!($case_id));
+                    $body
+                }
+            )+
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -1805,6 +1822,7 @@ mod tests {
     use iroha_data_model::{
         DomainId,
         asset::{AssetBalanceScope, id::AssetDefinitionId},
+        smart_contract::manifest::EntrypointDescriptor,
     };
 
     use super::{
@@ -1840,6 +1858,21 @@ mod tests {
             mode: CompilerMode::Test,
             ..CompilerOptions::default()
         })
+    }
+
+    fn find_entrypoint<'a>(
+        entrypoints: &'a [EntrypointDescriptor],
+        name: &str,
+    ) -> &'a EntrypointDescriptor {
+        entrypoints
+            .iter()
+            .find(|entrypoint| entrypoint.name == name)
+            .unwrap_or_else(|| panic!("missing {name} entrypoint"))
+    }
+
+    fn assert_access_hints_complete(entrypoint: &EntrypointDescriptor) {
+        assert_eq!(entrypoint.access_hints_complete, Some(true));
+        assert!(entrypoint.access_hints_skipped.is_empty());
     }
 
     fn canonical_norito_hex<T: norito::NoritoSerialize>(value: &T) -> String {
@@ -1960,6 +1993,162 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum RejectionContext {
+        Default,
+        Privacy,
+        Zk,
+    }
+
+    struct SemanticRejectionCase {
+        id: &'static str,
+        source: &'static str,
+        context: RejectionContext,
+        code: Option<&'static str>,
+        message: &'static str,
+        exact_message: bool,
+    }
+
+    #[rustfmt::skip]
+    const SEMANTIC_REJECTION_CASES: &[SemanticRejectionCase] = &[
+        SemanticRejectionCase { id: "escrow_builtins_reject_invalid_arguments/open_offer", source: include_str!("compiler/fixtures/v1/c016.ko"), context: RejectionContext::Default, code: None, message: "ledger::escrow::open_offer expects (Name, AssetDefinitionId, quantity[, bytes evidence_hashes])", exact_message: false },
+        SemanticRejectionCase { id: "escrow_builtins_reject_invalid_arguments/accept", source: include_str!("compiler/fixtures/v1/c017.ko"), context: RejectionContext::Default, code: None, message: "ledger::escrow::accept expects (Name)", exact_message: false },
+        SemanticRejectionCase { id: "escrow_builtins_reject_invalid_arguments/open_dispute", source: include_str!("compiler/fixtures/v1/c018.ko"), context: RejectionContext::Default, code: None, message: "ledger::escrow::open_dispute expects (Name[, bytes evidence_hashes])", exact_message: false },
+        SemanticRejectionCase { id: "escrow_builtins_reject_invalid_arguments/resolve_dispute", source: include_str!("compiler/fixtures/v1/c019.ko"), context: RejectionContext::Default, code: None, message: "ledger::escrow::resolve_dispute expects (Name, quantity, quantity[, bytes evidence_hashes])", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/add_signatory", source: include_str!("compiler/fixtures/v1/c021.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::add_signatory expects (AccountId, Json)", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/quorum_type", source: include_str!("compiler/fixtures/v1/c022.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::set_quorum expects (AccountId, int)", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/quorum_zero", source: include_str!("compiler/fixtures/v1/c023.ko"), context: RejectionContext::Default, code: None, message: "account quorum must be in the protocol range 1..=65535", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/quorum_negative", source: include_str!("compiler/fixtures/v1/c024.ko"), context: RejectionContext::Default, code: None, message: "account quorum must be in the protocol range 1..=65535", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/quorum_large", source: include_str!("compiler/fixtures/v1/c025.ko"), context: RejectionContext::Default, code: None, message: "account quorum must be in the protocol range 1..=65535", exact_message: false },
+        SemanticRejectionCase { id: "account_multisig_admin_builtins_reject_invalid_arguments/quorum_expression", source: include_str!("compiler/fixtures/v1/c026.ko"), context: RejectionContext::Default, code: None, message: "account quorum must be in the protocol range 1..=65535", exact_message: false },
+        SemanticRejectionCase { id: "account_balance_query_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c027.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::balance expects (AccountId, AssetDefinitionId)", exact_message: false },
+        SemanticRejectionCase { id: "set_account_detail_builtin_rejects_invalid_arguments/arity", source: include_str!("compiler/fixtures/v1/c028.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::set_detail expects (AccountId, Name, Json)", exact_message: false },
+        SemanticRejectionCase { id: "set_account_detail_builtin_rejects_invalid_arguments/value", source: include_str!("compiler/fixtures/v1/c029.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::set_detail expects (AccountId, Name, Json)", exact_message: false },
+        SemanticRejectionCase { id: "native_asset_operation_builtins_reject_invalid_arguments/transfer", source: include_str!("compiler/fixtures/v1/c030.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::transfer expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)", exact_message: false },
+        SemanticRejectionCase { id: "native_asset_operation_builtins_reject_invalid_arguments/mint", source: include_str!("compiler/fixtures/v1/c031.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::mint expects (AccountId, AssetDefinitionId, quantity)", exact_message: false },
+        SemanticRejectionCase { id: "native_asset_operation_builtins_reject_invalid_arguments/burn", source: include_str!("compiler/fixtures/v1/c032.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::burn expects (AccountId, AssetDefinitionId, quantity)", exact_message: false },
+        SemanticRejectionCase { id: "nft_asset_operation_builtins_reject_invalid_arguments/mint", source: include_str!("compiler/fixtures/v1/c033.ko"), context: RejectionContext::Default, code: None, message: "ledger::nft::mint expects (NftId, AccountId)", exact_message: false },
+        SemanticRejectionCase { id: "nft_asset_operation_builtins_reject_invalid_arguments/metadata", source: include_str!("compiler/fixtures/v1/c034.ko"), context: RejectionContext::Default, code: None, message: "ledger::nft::set_metadata expects (NftId, Name, Json)", exact_message: false },
+        SemanticRejectionCase { id: "nft_asset_operation_builtins_reject_invalid_arguments/burn", source: include_str!("compiler/fixtures/v1/c035.ko"), context: RejectionContext::Default, code: None, message: "ledger::nft::burn expects (NftId)", exact_message: false },
+        SemanticRejectionCase { id: "nft_asset_operation_builtins_reject_invalid_arguments/transfer", source: include_str!("compiler/fixtures/v1/c036.ko"), context: RejectionContext::Default, code: None, message: "ledger::nft::transfer expects (AccountId, NftId, AccountId)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/register_domain", source: include_str!("compiler/fixtures/v1/c037.ko"), context: RejectionContext::Default, code: None, message: "ledger::domain::register expects (DomainId)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/register_account", source: include_str!("compiler/fixtures/v1/c038.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::register expects (AccountId)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/unregister_asset", source: include_str!("compiler/fixtures/v1/c039.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::unregister expects (AssetDefinitionId)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/register_asset", source: include_str!("compiler/fixtures/v1/c040.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::register expects (AssetDefinitionId, string, int, int)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/create_asset", source: include_str!("compiler/fixtures/v1/c041.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::create expects (AssetDefinitionId, string, int, AccountId, int)", exact_message: false },
+        SemanticRejectionCase { id: "lifecycle_builtins_reject_invalid_arguments/transfer_domain", source: include_str!("compiler/fixtures/v1/c042.ko"), context: RejectionContext::Default, code: None, message: "ledger::domain::transfer expects (AccountId, DomainId, AccountId)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/register_peer", source: include_str!("compiler/fixtures/v1/c045.ko"), context: RejectionContext::Default, code: None, message: "ledger::peer::register expects (Json)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/register_trigger", source: include_str!("compiler/fixtures/v1/c046.ko"), context: RejectionContext::Default, code: None, message: "ledger::trigger::register expects (Json)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/unregister_trigger", source: include_str!("compiler/fixtures/v1/c047.ko"), context: RejectionContext::Default, code: None, message: "ledger::trigger::unregister expects (Name)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/enable_trigger", source: include_str!("compiler/fixtures/v1/c048.ko"), context: RejectionContext::Default, code: None, message: "ledger::trigger::set_enabled expects (Name, int)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/create_role", source: include_str!("compiler/fixtures/v1/c049.ko"), context: RejectionContext::Default, code: None, message: "ledger::role::create expects (Name, Json)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/delete_role", source: include_str!("compiler/fixtures/v1/c050.ko"), context: RejectionContext::Default, code: None, message: "ledger::role::delete expects (Name)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/grant_role", source: include_str!("compiler/fixtures/v1/c051.ko"), context: RejectionContext::Default, code: None, message: "ledger::role::grant expects (AccountId, Name)", exact_message: false },
+        SemanticRejectionCase { id: "role_permission_peer_trigger_builtins_reject_invalid_arguments/revoke_permission", source: include_str!("compiler/fixtures/v1/c052.ko"), context: RejectionContext::Default, code: None, message: "ledger::permission::revoke expects (AccountId, Name|Json)", exact_message: false },
+        SemanticRejectionCase { id: "public_input_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c054.ko"), context: RejectionContext::Default, code: None, message: "context::public_input expects (Name)", exact_message: false },
+        SemanticRejectionCase { id: "assertion_logging_builtins_reject_invalid_arguments/assert", source: include_str!("compiler/fixtures/v1/c057.ko"), context: RejectionContext::Privacy, code: None, message: "test::assert expects (bool) or (bool, string|int)", exact_message: false },
+        SemanticRejectionCase { id: "assertion_logging_builtins_reject_invalid_arguments/require", source: include_str!("compiler/fixtures/v1/c058.ko"), context: RejectionContext::Privacy, code: None, message: "require expects a declared error variant as its second argument", exact_message: false },
+        SemanticRejectionCase { id: "assertion_logging_builtins_reject_invalid_arguments/debug", source: include_str!("compiler/fixtures/v1/c059.ko"), context: RejectionContext::Privacy, code: None, message: "debug::info expects (string|int)", exact_message: false },
+        SemanticRejectionCase { id: "assertion_logging_builtins_reject_invalid_arguments/assert_eq", source: include_str!("compiler/fixtures/v1/c060.ko"), context: RejectionContext::Privacy, code: None, message: "test::assert_eq expects two int args", exact_message: false },
+        SemanticRejectionCase { id: "privacy_output_builtins_reject_invalid_arguments/private_input", source: include_str!("compiler/fixtures/v1/c062.ko"), context: RejectionContext::Zk, code: None, message: "crypto::private_input expects (int index)", exact_message: false },
+        SemanticRejectionCase { id: "privacy_output_builtins_reject_invalid_arguments/commit_output", source: include_str!("compiler/fixtures/v1/c063.ko"), context: RejectionContext::Zk, code: None, message: "crypto::commit_output expects no arguments", exact_message: false },
+        SemanticRejectionCase { id: "fastpq_batch_apply_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c064.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::batch::apply expects (bytes) Norito TransferAssetBatch", exact_message: false },
+        SemanticRejectionCase { id: "fastpq_batch_boundary_builtins_reject_invalid_arguments/begin_arity", source: include_str!("compiler/fixtures/v1/c066.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::batch::begin expects ()", exact_message: false },
+        SemanticRejectionCase { id: "fastpq_batch_boundary_builtins_reject_invalid_arguments/end_arity", source: include_str!("compiler/fixtures/v1/c067.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::batch::end expects ()", exact_message: false },
+        SemanticRejectionCase { id: "fastpq_batch_boundary_builtins_reject_invalid_arguments/begin_type", source: include_str!("compiler/fixtures/v1/c068.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::batch::begin expects ()", exact_message: false },
+        SemanticRejectionCase { id: "fastpq_batch_boundary_builtins_reject_invalid_arguments/end_type", source: include_str!("compiler/fixtures/v1/c069.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::batch::end expects ()", exact_message: false },
+        SemanticRejectionCase { id: "transfer_batch_builtin_rejects_invalid_arguments/empty", source: include_str!("compiler/fixtures/v1/c071.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::transfer_batch expects at least one entry", exact_message: false },
+        SemanticRejectionCase { id: "transfer_batch_builtin_rejects_invalid_arguments/entry", source: include_str!("compiler/fixtures/v1/c072.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::transfer_batch expects (AccountId, AccountId, AssetDefinitionId, quantity) tuple entries", exact_message: false },
+        SemanticRejectionCase { id: "verify_proof_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c074.ko"), context: RejectionContext::Default, code: None, message: "crypto::verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope", exact_message: false },
+        SemanticRejectionCase { id: "prove_execution_builtin_rejects_arguments", source: include_str!("compiler/fixtures/v1/c076.ko"), context: RejectionContext::Default, code: None, message: "crypto::prove_execution expects no arguments", exact_message: false },
+        SemanticRejectionCase { id: "vrf_builtins_reject_invalid_arguments/retired", source: include_str!("compiler/fixtures/v1/c078.ko"), context: RejectionContext::Default, code: Some("E_RETIRED_VRF_VERIFY_ARGS"), message: "four-register VRF verify form is retired", exact_message: false },
+        SemanticRejectionCase { id: "vrf_builtins_reject_invalid_arguments/verify", source: include_str!("compiler/fixtures/v1/c079.ko"), context: RejectionContext::Default, code: None, message: "crypto::vrf::verify expects one bytes-encoded VrfVerifyRequest", exact_message: false },
+        SemanticRejectionCase { id: "vrf_builtins_reject_invalid_arguments/batch", source: include_str!("compiler/fixtures/v1/c080.ko"), context: RejectionContext::Default, code: None, message: "crypto::vrf::verify_batch expects (bytes)", exact_message: false },
+        SemanticRejectionCase { id: "zk_verify_builtins_reject_invalid_arguments/batch", source: include_str!("compiler/fixtures/v1/c082.ko"), context: RejectionContext::Default, code: None, message: "crypto::zk::verify_batch expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT", exact_message: false },
+        SemanticRejectionCase { id: "zk_verify_builtins_reject_invalid_arguments/tally", source: include_str!("compiler/fixtures/v1/c083.ko"), context: RejectionContext::Default, code: None, message: "ledger::governance::verify_tally expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT", exact_message: false },
+        SemanticRejectionCase { id: "inline_submit_ballot_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c084.ko"), context: RejectionContext::Default, code: None, message: "ledger::governance::build_submit_ballot expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)", exact_message: false },
+        SemanticRejectionCase { id: "hash_builtins_reject_invalid_arguments/sha256", source: include_str!("compiler/fixtures/v1/c089.ko"), context: RejectionContext::Default, code: None, message: "crypto::sha256 expects (bytes) argument pointing to INPUT TLV", exact_message: false },
+        SemanticRejectionCase { id: "hash_builtins_reject_invalid_arguments/sm3", source: include_str!("compiler/fixtures/v1/c090.ko"), context: RejectionContext::Default, code: None, message: "crypto::sm3 expects (bytes) argument pointing to INPUT TLV", exact_message: false },
+        SemanticRejectionCase { id: "crypto_builtins_reject_invalid_arguments/missing_named", source: include_str!("compiler/fixtures/v1/c092.ko"), context: RejectionContext::Default, code: Some("E_MISSING_NAMED_ARGUMENT"), message: "", exact_message: false },
+        SemanticRejectionCase { id: "crypto_builtins_reject_invalid_arguments/sm2_distid", source: include_str!("compiler/fixtures/v1/c093.ko"), context: RejectionContext::Default, code: None, message: "crypto::sm2::verify optional distid must be provided as bytes pointer", exact_message: false },
+        SemanticRejectionCase { id: "crypto_builtins_reject_invalid_arguments/signature_scheme", source: include_str!("compiler/fixtures/v1/c094.ko"), context: RejectionContext::Default, code: None, message: "crypto::verify_signature expects scheme code as int", exact_message: false },
+        SemanticRejectionCase { id: "crypto_builtins_reject_invalid_arguments/sm4_gcm", source: include_str!("compiler/fixtures/v1/c095.ko"), context: RejectionContext::Default, code: None, message: "crypto::sm4_gcm::seal expects (bytes, bytes, bytes, bytes)", exact_message: false },
+        SemanticRejectionCase { id: "crypto_builtins_reject_invalid_arguments/sm4_ccm", source: include_str!("compiler/fixtures/v1/c096.ko"), context: RejectionContext::Default, code: None, message: "crypto::sm4_ccm::seal optional tag length must be int", exact_message: false },
+        SemanticRejectionCase { id: "public_scalar_valcom_is_rejected", source: include_str!("compiler/fixtures/v1/c097.ko"), context: RejectionContext::Zk, code: Some("K2003"), message: "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments", exact_message: true },
+        SemanticRejectionCase { id: "resolve_account_alias_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c104.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::resolve_alias expects (string|bytes)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/availability", source: include_str!("compiler/fixtures/v1/c111.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/daily", source: include_str!("compiler/fixtures/v1/c112.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/holding", source: include_str!("compiler/fixtures/v1/c113.ko"), context: RejectionContext::Default, code: None, message: "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/propose", source: include_str!("compiler/fixtures/v1/c114.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::recovery::propose expects (string, AccountId)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/approve", source: include_str!("compiler/fixtures/v1/c115.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::recovery::approve expects (string)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/cancel", source: include_str!("compiler/fixtures/v1/c116.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::recovery::cancel expects (string)", exact_message: false },
+        SemanticRejectionCase { id: "native_control_and_recovery_builtins_reject_wrong_types_and_arity/finalize", source: include_str!("compiler/fixtures/v1/c117.ko"), context: RejectionContext::Default, code: None, message: "ledger::account::recovery::finalize expects (string)", exact_message: false },
+        SemanticRejectionCase { id: "create_nfts_for_all_users_builtin_rejects_invalid_arguments", source: include_str!("compiler/fixtures/v1/c119.ko"), context: RejectionContext::Default, code: None, message: "ledger::nft::create_for_all_users expects no arguments", exact_message: false },
+    ];
+
+    fn run_semantic_rejection_cases(cases: &[SemanticRejectionCase]) {
+        for case in cases {
+            let parsed = parse(case.source)
+                .unwrap_or_else(|error| panic!("{} should parse: {error}", case.id));
+            let result = match case.context {
+                RejectionContext::Default => analyze(&parsed),
+                RejectionContext::Privacy => {
+                    semantic::SemanticContext::with_capabilities(false, true).analyze(&parsed)
+                }
+                RejectionContext::Zk => {
+                    semantic::SemanticContext::with_capabilities(true, false).analyze(&parsed)
+                }
+            };
+            let error = match result {
+                Ok(_) => panic!("{} should be rejected", case.id),
+                Err(error) => error,
+            };
+            if let Some(code) = case.code {
+                assert_eq!(error.code, code, "{} diagnostic code", case.id);
+            }
+            let matches = if case.exact_message {
+                error.message == case.message
+            } else {
+                error.message.contains(case.message)
+            };
+            assert!(
+                matches,
+                "{}: expected diagnostic message `{}`, got `{}`",
+                case.id, case.message, error.message
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_rejection_case_registry() {
+        run_semantic_rejection_cases(SEMANTIC_REJECTION_CASES);
+    }
+
+    struct InternalSourceNameCase {
+        id: &'static str,
+        names: &'static [&'static str],
+    }
+
+    #[rustfmt::skip]
+    const INTERNAL_SOURCE_NAME_CASES: &[InternalSourceNameCase] = &[
+        InternalSourceNameCase { id: "allocation_and_heap_controls_are_not_source_apis", names: &["alloc", "grow_heap", "memory::alloc", "memory::grow_heap"] },
+        InternalSourceNameCase { id: "raw_memory_merkle_controls_are_not_source_apis", names: &["get_merkle_path", "get_merkle_compact", "get_register_merkle_compact", "memory::get_merkle_path", "memory::get_merkle_compact", "memory::get_register_merkle_compact"] },
+        InternalSourceNameCase { id: "direct_codec_numeric_builtins_are_not_source_apis", names: &["json_get_int_direct", "json_get_numeric_direct", "json_get_json_direct", "json_get_name_direct", "json_get_account_id_direct", "json_get_asset_definition_id_direct", "json_get_nft_id_direct", "json_get_blob_hex_direct", "json_set_int_direct", "json_set_account_id_direct", "build_path_key_norito_direct", "schema_info_direct", "encode_schema_direct", "decode_schema_direct", "schema_encode_direct", "schema_decode_direct", "numeric_to_int_direct", "numeric_add_direct", "numeric_sub_direct", "numeric_mul_direct", "numeric_div_direct", "numeric_rem_direct", "numeric_neg_direct", "numeric_eq_direct", "numeric_ne_direct", "numeric_lt_direct", "numeric_le_direct", "numeric_gt_direct", "numeric_ge_direct"] },
+        InternalSourceNameCase { id: "schema_codec_builtins_are_not_source_apis", names: &["encode_schema", "decode_schema", "schema_info", "codec::schema::encode", "codec::schema::decode", "codec::schema::info"] },
+        InternalSourceNameCase { id: "raw_codec_builtins_are_not_a_source_api", names: &["encode_int", "decode_int", "encode_json", "decode_json", "codec::encode_i64", "codec::decode_i64", "codec::encode_json", "codec::decode_json"] },
+        InternalSourceNameCase { id: "truncated_scalar_crypto_and_ephemeral_nullifiers_are_not_source_apis", names: &["crypto::poseidon2", "crypto::poseidon6", "crypto::pubkgen", "crypto::use_nullifier"] },
+        InternalSourceNameCase { id: "raw_name_decode_builtin_is_not_a_source_api", names: &["name_decode", "codec::decode_name"] },
+        InternalSourceNameCase { id: "runtime_execution_controls_are_not_source_apis", names: &["set_execution_depth", "ledger::parameters::set_execution_depth"] },
+    ];
+
+    #[test]
+    fn internal_source_name_case_registry() {
+        for case in INTERNAL_SOURCE_NAME_CASES {
+            assert!(!case.id.is_empty());
+            assert_internal_source_names_rejected(case.names);
+        }
+    }
+
     fn assert_no_global_access_key(keys: &[String]) {
         assert!(
             keys.iter().all(|key| key != GLOBAL_WILDCARD_KEY),
@@ -2012,8 +2201,8 @@ mod tests {
         (access_set, skips)
     }
 
-    #[test]
-    fn ir_access_classification_is_registry_backed_and_fail_closed() {
+    internal_test_registry!(compiler_internal_cases_01 {
+        case ir_access_classification_is_registry_backed_and_fail_closed => {
         let temp = ir::Temp(0);
         assert_eq!(
             classify_ir_access(&ir::Instr::ResolveAccountAlias {
@@ -2084,10 +2273,9 @@ mod tests {
             classify_ir_access(&ir::Instr::SetExecutionDepth { value: temp }),
             IrAccessClass::None
         );
-    }
+            },
 
-    #[test]
-    fn unresolved_world_ir_uses_read_or_write_appropriate_wildcards() {
+        case unresolved_world_ir_uses_read_or_write_appropriate_wildcards => {
         let temp = ir::Temp(0);
         let (access, skips) = unresolved_world_access(&ir::Instr::ResolveAccountAlias {
             dest: temp,
@@ -2121,10 +2309,9 @@ mod tests {
             IndexSet::from([GLOBAL_WILDCARD_KEY.to_owned()])
         );
         assert_eq!(skips, IndexSet::from([HINT_SKIP_OPAQUE_ISI.to_owned()]));
-    }
+            },
 
-    #[test]
-    fn dynamic_state_fallback_preserves_registry_read_write_class() {
+        case dynamic_state_fallback_preserves_registry_read_write_class => {
         let temp = ir::Temp(0);
         let program = ir::Program {
             functions: vec![
@@ -2177,7 +2364,8 @@ mod tests {
                 IndexSet::from([HINT_SKIP_DYNAMIC_STATE_PATH.to_owned()]),
             ]
         );
-    }
+            }
+    });
 
     fn canonical_numeric_state_key(base: &str, kind: ir::DataRefKind, value: &str) -> String {
         let encoded = super::encode_pointer_tlv_bytes(kind, value)
@@ -2215,8 +2403,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn pointer_types_cover_all_data_ref_kinds() {
+    internal_test_registry!(compiler_internal_cases_02 {
+        case pointer_types_cover_all_data_ref_kinds => {
         use super::ir::DataRefKind::*;
         let cases = [
             (Account, PointerType::AccountId),
@@ -2246,10 +2434,9 @@ mod tests {
                 "DataRefKind::{kind:?} should map to PointerType::{expected:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn axt_descriptor_literal_encoding_enforces_host_invariants() {
+        case axt_descriptor_literal_encoding_enforces_host_invariants => {
         use iroha_data_model::nexus::DataSpaceId;
 
         use crate::axt::{AxtDescriptor, AxtTouchSpec};
@@ -2338,10 +2525,9 @@ mod tests {
                 "access-hint decoding must reject host-invalid descriptor: {descriptor:?}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn capability_pointer_encoding_rejects_context_free_faults() {
+        case capability_pointer_encoding_rejects_context_free_faults => {
         use iroha_data_model::nexus::{DataSpaceId, LaneId};
 
         use crate::axt::{AssetHandle, GroupBinding, HandleBudget, HandleSubject, ProofBlob};
@@ -2439,10 +2625,9 @@ mod tests {
             super::encode_pointer_tlv_bytes(ir::DataRefKind::ProofBlob, &empty_proof_literal)
                 .is_none()
         );
-    }
+            },
 
-    #[test]
-    fn instruction_access_hints_reject_alternate_layout_independent_of_ambient_flags() {
+        case instruction_access_hints_reject_alternate_layout_independent_of_ambient_flags => {
         let instruction =
             iroha_data_model::isi::InstructionBox::from(iroha_data_model::isi::Log::new(
                 iroha_data_model::Level::INFO,
@@ -2471,10 +2656,9 @@ mod tests {
         assert!(super::access_for_instruction_literal(&canonical_literal).is_some());
         assert!(super::decode_instruction_box_literal(&alternate_literal).is_none());
         assert!(super::access_for_instruction_literal(&alternate_literal).is_none());
-    }
+            },
 
-    #[test]
-    fn instruction_access_hints_do_not_unwrap_prewrapped_norito_tlvs() {
+        case instruction_access_hints_do_not_unwrap_prewrapped_norito_tlvs => {
         let instruction =
             iroha_data_model::isi::InstructionBox::from(iroha_data_model::isi::Log::new(
                 iroha_data_model::Level::INFO,
@@ -2498,10 +2682,9 @@ mod tests {
         );
         assert!(super::decode_instruction_box_literal(&prewrapped_literal).is_none());
         assert!(super::access_for_instruction_literal(&prewrapped_literal).is_none());
-    }
+            },
 
-    #[test]
-    fn instruction_access_hints_reject_direct_concrete_instruction_frames() {
+        case instruction_access_hints_reject_direct_concrete_instruction_frames => {
         use iroha_data_model::{
             isi::{InstructionBox, zk::SubmitBallot},
             proof::{ProofAttachment, ProofBox, VerifyingKeyId},
@@ -2525,10 +2708,9 @@ mod tests {
         let boxed_literal = canonical_norito_hex(&InstructionBox::from(submit));
         assert!(super::decode_instruction_box_literal(&boxed_literal).is_some());
         assert!(super::access_for_instruction_literal(&boxed_literal).is_some());
-    }
+            },
 
-    #[test]
-    fn codegen_rejects_noncanonical_or_invalid_literal_axt_touch_manifests() {
+        case codegen_rejects_noncanonical_or_invalid_literal_axt_touch_manifests => {
         use crate::axt::TouchManifest;
 
         let invalid = TouchManifest {
@@ -2566,10 +2748,9 @@ mod tests {
                 "unexpected compiler error: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn codegen_rejects_noncanonical_or_invalid_literal_remote_spend_intents() {
+        case codegen_rejects_noncanonical_or_invalid_literal_remote_spend_intents => {
         use iroha_data_model::nexus::DataSpaceId;
 
         use crate::axt::{RemoteSpendIntent, SpendOp};
@@ -2621,10 +2802,9 @@ mod tests {
                 "unexpected compiler error: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn shared_host_requests_drive_canonical_roots_tally_and_vrf_access_hints() {
+        case shared_host_requests_drive_canonical_roots_tally_and_vrf_access_hints => {
         use ivm_abi::host_payload::{RootsGetRequest, VoteGetTallyRequest, VrfEpochSeedRequest};
 
         let asset: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -2732,17 +2912,15 @@ mod tests {
             None
         );
         assert!(access.reads.is_empty() && access.writes.is_empty());
-    }
+            },
 
-    #[test]
-    fn default_max_cycles_matches_pipeline_bound() {
+        case default_max_cycles_matches_pipeline_bound => {
         let opts = CompilerOptions::default();
         assert_eq!(opts.max_cycles, DEFAULT_MAX_CYCLES);
         assert!(opts.max_cycles > 0);
-    }
+            },
 
-    #[test]
-    fn expression_and_named_call_sugar_emit_identical_executable_bytecode() {
+        case expression_and_named_call_sugar_emit_identical_executable_bytecode => {
         fn executable_code(source: &str) -> Vec<u8> {
             let artifact = Compiler::new()
                 .compile_source(source)
@@ -2771,10 +2949,9 @@ mod tests {
             named, positional,
             "named-call sugar must be erased before executable code generation"
         );
-    }
+            },
 
-    #[test]
-    fn source_metadata_changes_sidecars_but_not_optimized_ir_or_artifact_bytes() {
+        case source_metadata_changes_sidecars_but_not_optimized_ir_or_artifact_bytes => {
         let source_text = "seiyaku MetadataFree { view fn answer(int value) -> int { value + 1 } }";
         let source = crate::source::SourceFile::new(
             crate::source::SourceId(73),
@@ -2836,18 +3013,16 @@ mod tests {
                 .iter()
                 .all(|entry| { entry.source.source_id == 0 && entry.source.source_path.is_none() })
         );
-    }
+            },
 
-    #[test]
-    fn compiler_api_rejects_bare_fragments_and_implicit_main() {
+        case compiler_api_rejects_bare_fragments_and_implicit_main => {
         let error = Compiler::new()
             .compile_source("fn main() {}")
             .expect_err("deployable source requires a named source unit");
         assert!(error.contains("exactly one"), "unexpected error: {error}");
-    }
+            },
 
-    #[test]
-    fn selected_max_cycles_is_embedded_in_artifact() {
+        case selected_max_cycles_is_embedded_in_artifact => {
         let opts = CompilerOptions {
             max_cycles: 42,
             ..CompilerOptions::default()
@@ -2857,10 +3032,9 @@ mod tests {
         let code = compiler.compile_source(src).expect("compile");
         let parsed = ProgramMetadata::parse(&code).expect("parse meta");
         assert_eq!(parsed.metadata.max_cycles, 42);
-    }
+            },
 
-    #[test]
-    fn zero_max_cycles_is_rejected_before_artifact_generation() {
+        case zero_max_cycles_is_rejected_before_artifact_generation => {
         let compiler = Compiler::new_with_options(CompilerOptions {
             max_cycles: 0,
             ..CompilerOptions::default()
@@ -2873,7 +3047,8 @@ mod tests {
             error.contains("max_cycles ceiling must be greater than zero"),
             "unexpected error: {error}"
         );
-    }
+            }
+    });
 
     #[test]
     fn loop_phi_lowering_is_deterministic() {
@@ -2886,8 +3061,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn emit_addi_zero_uses_addi_copy() {
+    internal_test_registry!(compiler_internal_cases_03 {
+        case emit_addi_zero_uses_addi_copy => {
         let mut code = Vec::new();
         emit_addi(&mut code, 5, 7, 0);
         assert_eq!(code.len(), 4);
@@ -2896,10 +3071,9 @@ mod tests {
             word,
             encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 5, 7, 0)
         );
-    }
+            },
 
-    #[test]
-    fn emit_addi_combines_a_small_immediate_with_the_initial_copy() {
+        case emit_addi_combines_a_small_immediate_with_the_initial_copy => {
         let mut code = Vec::new();
         emit_addi(&mut code, 5, 7, 42);
         assert_eq!(code.len(), 4);
@@ -2908,19 +3082,33 @@ mod tests {
             word,
             encoding::wide::encode_ri(instruction::wide::arithmetic::ADDI, 5, 7, 42)
         );
+            }
+    });
+
+    enum IndexedMemoryAccess {
+        Load,
+        Store,
     }
 
-    #[test]
-    fn emit_load64_uses_bounded_indexed_offset() {
+    fn assert_uses_bounded_indexed_offset(access: IndexedMemoryAccess) {
         let mut code = Vec::new();
         let fixups = LiteralFixups::default();
         let offset = WIDE_IMM_MAX as i64 + 1;
-        emit_load64(&mut code, &fixups, 5, 6, offset, None).expect("emit load64");
+        match access {
+            IndexedMemoryAccess::Load => {
+                emit_load64(&mut code, &fixups, 5, 6, offset, None).expect("emit load64");
+            }
+            IndexedMemoryAccess::Store => {
+                emit_store64(&mut code, &fixups, 6, 5, offset, 7).expect("emit store64");
+            }
+        }
         let recorded = fixups.into_inner();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, 0);
-        assert_eq!(recorded[0].1, super::LITERAL_SHIFT_REG);
-        assert_eq!((recorded[0].2).0, DataKind::I64);
+        if matches!(access, IndexedMemoryAccess::Load) {
+            assert_eq!(recorded[0].0, 0);
+            assert_eq!(recorded[0].1, super::LITERAL_SHIFT_REG);
+            assert_eq!((recorded[0].2).0, DataKind::I64);
+        }
         patch_indexed_literal_load(
             &mut code,
             recorded[0].0,
@@ -2943,54 +3131,30 @@ mod tests {
         );
         assert_eq!(
             instruction::wide::opcode(words[2]),
-            instruction::wide::memory::LOAD64
+            match access {
+                IndexedMemoryAccess::Load => instruction::wide::memory::LOAD64,
+                IndexedMemoryAccess::Store => instruction::wide::memory::STORE64,
+            }
         );
     }
 
-    #[test]
-    fn emit_store64_uses_bounded_indexed_offset() {
-        let mut code = Vec::new();
-        let fixups = LiteralFixups::default();
-        let offset = WIDE_IMM_MAX as i64 + 1;
-        emit_store64(&mut code, &fixups, 6, 5, offset, 7).expect("emit store64");
-        let recorded = fixups.into_inner();
-        assert_eq!(recorded.len(), 1);
-        patch_indexed_literal_load(
-            &mut code,
-            recorded[0].0,
-            recorded[0].1,
-            0,
-            ivm_abi::metadata::LiteralKindV1::I64,
-        );
-        let words = code
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(words.len(), 3);
-        assert_eq!(
-            instruction::wide::opcode(words[0]),
-            instruction::wide::memory::LDI64
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[1]),
-            instruction::wide::arithmetic::ADD
-        );
-        assert_eq!(
-            instruction::wide::opcode(words[2]),
-            instruction::wide::memory::STORE64
-        );
-    }
+    internal_test_registry!(compiler_internal_cases_04 {
+        case emit_load64_uses_bounded_indexed_offset => {
+        assert_uses_bounded_indexed_offset(IndexedMemoryAccess::Load);
+            },
 
-    #[test]
-    fn stack_slot_offsets_do_not_truncate_large_offsets() {
+        case emit_store64_uses_bounded_indexed_offset => {
+        assert_uses_bounded_indexed_offset(IndexedMemoryAccess::Store);
+            },
+
+        case stack_slot_offsets_do_not_truncate_large_offsets => {
         let offset = i16::MAX as usize + 2048;
         let bytes = stack_slot_offset_bytes(8, offset);
         assert_eq!(bytes, 8i64 + offset as i64);
         assert!(bytes > i16::MAX as i64);
-    }
+            },
 
-    #[test]
-    fn stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes() {
+        case stack_frame_alignment_is_checked_and_includes_odd_eight_byte_prefixes => {
         for (unpadded, expected) in [(0, 0), (8, 16), (16, 16), (24, 32), (4097, 4112)] {
             assert_eq!(
                 checked_align_stack_frame_size(unpadded),
@@ -2999,10 +3163,9 @@ mod tests {
             );
         }
         assert!(checked_align_stack_frame_size(usize::MAX).is_err());
-    }
+            },
 
-    #[test]
-    fn indexed_literal_fixup_is_one_word() {
+        case indexed_literal_fixup_is_one_word => {
         let mut code = Vec::new();
         let start = reserve_word(&mut code);
         patch_literal_load(&mut code, start, 5, u16::MAX);
@@ -3012,10 +3175,9 @@ mod tests {
         assert_eq!(op, instruction::wide::memory::LDLIT);
         assert_eq!(rd, 5);
         assert_eq!(index, u16::MAX);
-    }
+            },
 
-    #[test]
-    fn far_jump_fixup_uses_one_word_signed24_transfer() {
+        case far_jump_fixup_uses_one_word_signed24_transfer => {
         let mut code = Vec::new();
         let start = super::reserve_word(&mut code);
         super::patch_jump_transfer(&mut code, start, 200_000).expect("patch far jump");
@@ -3026,10 +3188,9 @@ mod tests {
             instruction::wide::control::JMP
         );
         assert_eq!(instruction::wide::imm24(word), 50_000);
-    }
+            },
 
-    #[test]
-    fn trampoline_jump_is_always_non_linking_and_range_checked() {
+        case trampoline_jump_is_always_non_linking_and_range_checked => {
         let mut code = vec![0_u8; 4];
         super::patch_trampoline_jump(&mut code, 0, 4).expect("patch near trampoline hop");
         let word = u32::from_le_bytes(code.try_into().unwrap());
@@ -3045,10 +3206,9 @@ mod tests {
         let error = super::patch_trampoline_jump(&mut code, 0, first_out_of_range)
             .expect_err("trampoline hops beyond signed24 must fail closed");
         assert!(error.contains("signed 24-bit word range"), "{error}");
-    }
+            },
 
-    #[test]
-    fn near_call_fixup_is_one_word_jal() {
+        case near_call_fixup_is_one_word_jal => {
         let mut code = Vec::new();
         let start = super::reserve_word(&mut code);
         super::patch_call_transfer(&mut code, start, start + 16).expect("patch near call");
@@ -3059,10 +3219,9 @@ mod tests {
             call_word,
             super::encode_jal(1, 16).expect("encode short call")
         );
-    }
+            },
 
-    #[test]
-    fn far_call_fixup_uses_one_word_signed24_transfer() {
+        case far_call_fixup_uses_one_word_signed24_transfer => {
         let mut code = Vec::new();
         let start = super::reserve_word(&mut code);
         super::patch_call_transfer(&mut code, start, 200_000).expect("patch far call");
@@ -3073,10 +3232,9 @@ mod tests {
             instruction::wide::control::JALS
         );
         assert_eq!(instruction::wide::imm24(word), 50_000);
-    }
+            },
 
-    #[test]
-    fn transfer_beyond_signed24_is_deferred_instead_of_rejected() {
+        case transfer_beyond_signed24_is_deferred_instead_of_rejected => {
         let mut code = Vec::new();
         let at = reserve_word(&mut code);
         let target = (0x80_0000usize + 1) * 4;
@@ -3093,10 +3251,9 @@ mod tests {
             u32::from_le_bytes(code.try_into().unwrap()),
             super::encode_nop()
         );
-    }
+            },
 
-    #[test]
-    fn ordinary_control_relaxation_is_byte_identical() {
+        case ordinary_control_relaxation_is_byte_identical => {
         let mut code = Vec::new();
         push_word(&mut code, encode_jal(0, 8).expect("short jump must encode"));
         push_word(&mut code, encode_nop());
@@ -3110,10 +3267,9 @@ mod tests {
         assert!(offsets.islands.is_empty());
         assert_eq!(offsets.entry(8), 8);
         assert_eq!(offsets.instruction(8), 8);
-    }
+            },
 
-    #[test]
-    fn trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups() {
+        case trampoline_relaxation_rejects_duplicate_or_out_of_image_fixups => {
         let code = encoding::wide::encode_halt().to_le_bytes().to_vec();
         let duplicate = DeferredTransfer {
             at: 0,
@@ -3138,10 +3294,9 @@ mod tests {
             .expect_err("out-of-image target must fail")
             .contains("outside")
         );
-    }
+            },
 
-    #[test]
-    fn deferred_far_jump_uses_sparse_direct_trampoline_chain() {
+        case deferred_far_jump_uses_sparse_direct_trampoline_chain => {
         let mut code = Vec::new();
         let source = reserve_word(&mut code);
         for _ in 0..31 {
@@ -3190,10 +3345,9 @@ mod tests {
                 instruction::wide::control::JR | instruction::wide::control::JALR
             )
         }));
-    }
+            },
 
-    #[test]
-    fn deferred_far_call_links_once_and_trampolines_without_relinking() {
+        case deferred_far_call_links_once_and_trampolines_without_relinking => {
         let mut code = Vec::new();
         let source = reserve_word(&mut code);
         for _ in 0..23 {
@@ -3228,16 +3382,14 @@ mod tests {
                 "trampoline hops must preserve the original return address"
             );
         }
-    }
+            },
 
-    #[test]
-    fn indexed_literal_count_accepts_full_u16_domain() {
+        case indexed_literal_count_accepts_full_u16_domain => {
         assert!(super::validate_literal_count(usize::from(u16::MAX) + 1).is_ok());
         assert!(super::validate_literal_count(usize::from(u16::MAX) + 2).is_err());
-    }
+            },
 
-    #[test]
-    fn literal_and_call_heavy_minimal_program_has_no_stub_padding() {
+        case literal_and_call_heavy_minimal_program_has_no_stub_padding => {
         let source = include_str!("compiler/fixtures/v1/c004.ko");
         let (bytes, _manifest, report) = test_mode_compiler()
             .compile_source_with_manifest_and_report(source)
@@ -3276,10 +3428,9 @@ mod tests {
             "minimal literal/call code unexpectedly retained relocation padding: {} bytes",
             code.len()
         );
-    }
+            },
 
-    #[test]
-    fn parameterized_entrypoint_emits_one_argument_record_decode() {
+        case parameterized_entrypoint_emits_one_argument_record_decode => {
         let source = include_str!("compiler/fixtures/v1/c005.ko");
         let bytes = test_mode_compiler()
             .compile_source(source)
@@ -3315,10 +3466,9 @@ mod tests {
             instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
                 || !typed_getters.contains(&encoding::wide::decode_syscallx(*word))
         }));
-    }
+            },
 
-    #[test]
-    fn sum_type_join_fallbacks_do_not_become_false_constant_facts() {
+        case sum_type_join_fallbacks_do_not_become_false_constant_facts => {
         let source = include_str!("compiler/fixtures/v1/c006.ko");
         let bytes = test_mode_compiler()
             .compile_source(source)
@@ -3336,10 +3486,9 @@ mod tests {
             add_count, 1,
             "dynamic Option/Result joins must retain the checked source addition"
         );
-    }
+            },
 
-    #[test]
-    fn mint_trigger_takes_amount_from_one_typed_argument_record() {
+        case mint_trigger_takes_amount_from_one_typed_argument_record => {
         let source = include_str!("samples/mint_rose_trigger.ko");
         let output = test_mode_compiler()
             .compile_source_output(source, None)
@@ -3386,7 +3535,8 @@ mod tests {
             instruction::wide::opcode(*word) != instruction::wide::system::SYSTEM
                 || encoding::wide::decode_syscallx(*word) != syscalls::SYSCALL_JSON_GET_QUANTITY
         }));
-    }
+            }
+    });
 
     fn call_graph_function(name: &str, instructions: Vec<ir::Instr>) -> ir::Function {
         ir::Function {
@@ -3410,8 +3560,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn access_hints_propagate_transitively_through_helper_calls() {
+    internal_test_registry!(compiler_internal_cases_05 {
+        case access_hints_propagate_transitively_through_helper_calls => {
         let program = ir::Program {
             functions: vec![
                 call_graph_function("entry", vec![direct_call("middle")]),
@@ -3441,10 +3591,9 @@ mod tests {
                 "callee incompleteness must propagate to caller {index}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn access_hint_fixed_point_handles_recursive_ir_cycles() {
+        case access_hint_fixed_point_handles_recursive_ir_cycles => {
         let program = ir::Program {
             functions: vec![
                 call_graph_function("left", vec![direct_call("right")]),
@@ -3462,10 +3611,9 @@ mod tests {
             assert!(access.reads.contains("state:left"));
             assert!(access.writes.contains("state:right"));
         }
-    }
+            },
 
-    #[test]
-    fn unresolved_and_indirect_calls_are_conservative() {
+        case unresolved_and_indirect_calls_are_conservative => {
         let program = ir::Program {
             functions: vec![
                 call_graph_function("unresolved", vec![direct_call("missing")]),
@@ -3492,10 +3640,9 @@ mod tests {
         }
         assert!(hint_skips[0].contains(super::HINT_SKIP_INTERNAL_CALL_TARGET));
         assert!(hint_skips[1].contains(super::HINT_SKIP_CONTRACT_CALL_TARGET));
-    }
+            },
 
-    #[test]
-    fn entrypoint_hints_include_access_hidden_behind_helper_chain() {
+        case entrypoint_hints_include_access_hidden_behind_helper_chain => {
         let source = include_str!("compiler/fixtures/v1/c007.ko");
         let output = test_mode_compiler()
             .compile_source_output(source, None)
@@ -3515,12 +3662,10 @@ mod tests {
             .expect("run entrypoint");
 
         assert!(run.write_keys.contains(&"state:counter".to_owned()));
-        assert_eq!(run.access_hints_complete, Some(true));
-        assert!(run.access_hints_skipped.is_empty());
-    }
+        assert_access_hints_complete(&run);
+            },
 
-    #[test]
-    fn entrypoint_hints_inherit_helper_incompleteness() {
+        case entrypoint_hints_inherit_helper_incompleteness => {
         let source = include_str!("compiler/fixtures/v1/c008.ko");
         let output = test_mode_compiler()
             .compile_source_output(source, None)
@@ -3544,10 +3689,9 @@ mod tests {
             run.access_hints_skipped
                 .contains(&super::HINT_SKIP_DYNAMIC_STATE_PATH.to_owned())
         );
-    }
+            },
 
-    #[test]
-    fn unknown_state_path_call_before_literal_keeps_helper_hints_conservative() {
+        case unknown_state_path_call_before_literal_keeps_helper_hints_conservative => {
         let source = include_str!("compiler/fixtures/v1/c009.ko");
         let output = test_mode_compiler()
             .compile_source_output(source, None)
@@ -3575,16 +3719,14 @@ mod tests {
                     .contains(&super::HINT_SKIP_DYNAMIC_STATE_PATH.to_owned())
             );
         }
-    }
+            },
 
-    #[test]
-    fn encode_addi_rejects_out_of_range_immediate() {
+        case encode_addi_rejects_out_of_range_immediate => {
         let imm = (WIDE_IMM_MAX + 1) as i16;
         assert!(super::encode_addi(1, 1, imm).is_err());
-    }
+            },
 
-    #[test]
-    fn parallel_abi_moves_preserve_cycles_and_are_deterministic() {
+        case parallel_abi_moves_preserve_cycles_and_are_deterministic => {
         let moves = vec![(10, 11), (11, 12), (12, 10), (13, 14)];
         let mut code = Vec::new();
         emit_parallel_register_moves(&mut code, moves.clone(), 27)
@@ -3611,10 +3753,9 @@ mod tests {
         assert_eq!(registers[11], 12);
         assert_eq!(registers[12], 10);
         assert_eq!(registers[13], 14);
-    }
+            },
 
-    #[test]
-    fn private_numeric_valcom_staging_preserves_cross_aliased_operands() {
+        case private_numeric_valcom_staging_preserves_cross_aliased_operands => {
         let mut code = Vec::new();
         emit_private_numeric_valcom_arguments(&mut code, 11, 10, 29)
             .expect("stage cross-aliased private commitment operands");
@@ -3632,10 +3773,9 @@ mod tests {
         }
         assert_eq!(registers[10], 202);
         assert_eq!(registers[11], 101);
-    }
+            },
 
-    #[test]
-    fn get_private_input_staging_preserves_index_aliased_with_kind_register() {
+        case get_private_input_staging_preserves_index_aliased_with_kind_register => {
         for kind in [
             ivm_abi::private_input::PrivateInputKindV1::Int,
             ivm_abi::private_input::PrivateInputKindV1::Decimal,
@@ -3658,10 +3798,9 @@ mod tests {
             assert_eq!(registers[10], 37);
             assert_eq!(registers[11], kind.tag());
         }
-    }
+            },
 
-    #[test]
-    fn private_numeric_staging_rejects_reserved_scratch_aliases_without_emitting_code() {
+        case private_numeric_staging_rejects_reserved_scratch_aliases_without_emitting_code => {
         let mut commitment_code = Vec::new();
         let commitment_error =
             emit_private_numeric_valcom_arguments(&mut commitment_code, 29, 10, 29)
@@ -3679,60 +3818,51 @@ mod tests {
         .expect_err("private-input index must not alias staging scratch");
         assert!(private_input_error.contains("reserved scratch register"));
         assert!(private_input_code.is_empty());
-    }
+            },
 
-    #[test]
-    fn encode_load64_rejects_out_of_range_offset() {
+        case encode_load64_rejects_out_of_range_offset => {
         let imm = (WIDE_IMM_MAX + 1) as i16;
         assert!(super::encode_load64_rv(1, 2, imm).is_err());
-    }
+            },
 
-    #[test]
-    fn encode_store64_rejects_out_of_range_offset() {
+        case encode_store64_rejects_out_of_range_offset => {
         let imm = (WIDE_IMM_MAX + 1) as i16;
         assert!(super::encode_store64_rv(1, 2, imm).is_err());
-    }
+            },
 
-    #[test]
-    fn encode_branch_rejects_unaligned_offsets() {
+        case encode_branch_rejects_unaligned_offsets => {
         assert!(super::encode_branch_rv(0x0, 1, 2, 2).is_err());
-    }
+            },
 
-    #[test]
-    fn encode_jal_rejects_unaligned_offsets() {
+        case encode_jal_rejects_unaligned_offsets => {
         assert!(super::encode_jal(0, 2).is_err());
-    }
+            },
 
-    #[test]
-    fn emit_load64_requires_scratch_when_rd_equals_base() {
+        case emit_load64_requires_scratch_when_rd_equals_base => {
         let mut code = Vec::new();
         let fixups = LiteralFixups::default();
         let err = emit_load64(&mut code, &fixups, 5, 5, 0, None).unwrap_err();
         assert!(err.contains("emit_load64 requires scratch"));
-    }
+            },
 
-    #[test]
-    fn emit_store64_requires_distinct_scratch() {
+        case emit_store64_requires_distinct_scratch => {
         let mut code = Vec::new();
         let fixups = LiteralFixups::default();
         let err = emit_store64(&mut code, &fixups, 5, 6, 256, 5).unwrap_err();
         assert!(err.contains("emit_store64 scratch"));
-    }
+            },
 
-    #[test]
-    fn decode_hex_or_raw_bytes_accepts_hex_prefix() {
+        case decode_hex_or_raw_bytes_accepts_hex_prefix => {
         let bytes = super::decode_hex_or_raw_bytes("0x0a0b").expect("hex literal");
         assert_eq!(bytes, vec![0x0a, 0x0b]);
-    }
+            },
 
-    #[test]
-    fn decode_hex_or_raw_bytes_preserves_raw_text() {
+        case decode_hex_or_raw_bytes_preserves_raw_text => {
         let bytes = super::decode_hex_or_raw_bytes("raw").expect("raw literal");
         assert_eq!(bytes, b"raw".to_vec());
-    }
+            },
 
-    #[test]
-    fn unary_neg_emits_exact_int_syscall() {
+        case unary_neg_emits_exact_int_syscall => {
         let src = include_str!("compiler/fixtures/v1/c010.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler.compile_source(src).expect("compile neg");
@@ -3748,10 +3878,9 @@ mod tests {
             }
         }
         assert!(found, "expected INT_NEG syscall in compiled code");
-    }
+            },
 
-    #[test]
-    fn signed_comparison_plans_match_i64_ordering_boundaries() {
+        case signed_comparison_plans_match_i64_ordering_boundaries => {
         let values = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
         for op in [BinaryOp::Lt, BinaryOp::Le, BinaryOp::Gt, BinaryOp::Ge] {
             for left in values {
@@ -3791,10 +3920,9 @@ mod tests {
                 }
             }
         }
-    }
+            },
 
-    #[test]
-    fn adaptive_int_comparisons_use_exact_numeric_syscalls() {
+        case adaptive_int_comparisons_use_exact_numeric_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c011.ko");
         let bytes = test_mode_compiler()
             .compile_source(src)
@@ -3833,10 +3961,9 @@ mod tests {
             }),
             "adaptive int pointers must never enter scalar signed comparison opcodes"
         );
-    }
+            },
 
-    #[test]
-    fn logical_operators_emit_control_flow_instead_of_eager_bitwise_ops() {
+        case logical_operators_emit_control_flow_instead_of_eager_bitwise_ops => {
         let src = include_str!("compiler/fixtures/v1/c012.ko");
         let bytes = test_mode_compiler()
             .compile_source(src)
@@ -3863,10 +3990,9 @@ mod tests {
             !opcodes.contains(&instruction::wide::arithmetic::OR),
             "logical || must not compile to eager bitwise OR"
         );
-    }
+            },
 
-    #[test]
-    fn get_quantity_emits_typed_option_quantity_syscall() {
+        case get_quantity_emits_typed_option_quantity_syscall => {
         let src = include_str!("compiler/fixtures/v1/c013.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler.compile_source(src).expect("compile get_quantity");
@@ -3879,10 +4005,9 @@ mod tests {
                 .any(|window| window == needle),
             "expected JSON_GET_QUANTITY syscall in compiled code"
         );
-    }
+            },
 
-    #[test]
-    fn get_asset_definition_id_emits_asset_definition_syscall() {
+        case get_asset_definition_id_emits_asset_definition_syscall => {
         let src = include_str!("compiler/fixtures/v1/c014.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler
@@ -3900,7 +4025,8 @@ mod tests {
                 .any(|window| window == needle),
             "expected JSON_GET_ASSET_DEFINITION_ID syscall in compiled code"
         );
-    }
+            }
+    });
 
     #[test]
     fn native_escrow_builtins_emit_escrow_syscalls() {
@@ -3945,8 +4071,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_escrow_builtins_report_literal_access_hints() {
+    internal_test_registry!(compiler_internal_cases_06 {
+        case native_escrow_builtins_report_literal_access_hints => {
         let asset_def = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let src = format!(
             r#"
@@ -3997,46 +4123,11 @@ kotoage fn main() authorize("EscrowAdmin") {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
+            },
 
-    #[test]
-    fn escrow_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c016.ko"),
-                "ledger::escrow::open_offer expects (Name, AssetDefinitionId, quantity[, bytes evidence_hashes])",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c017.ko"),
-                "ledger::escrow::accept expects (Name)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c018.ko"),
-                "ledger::escrow::open_dispute expects (Name[, bytes evidence_hashes])",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c019.ko"),
-                "ledger::escrow::resolve_dispute expects (Name, quantity, quantity[, bytes evidence_hashes])",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse invalid escrow source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject escrow args");
-            assert!(
-                err.message.contains(expected),
-                "expected error containing {expected:?}, got {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn soracloud_envelopes_and_host_calls_are_not_source_apis() {
+        case soracloud_envelopes_and_host_calls_are_not_source_apis => {
         for source in [
             "fn main(SoracloudRequest request) {}",
             "fn main(SoracloudResponse response) {}",
@@ -4064,10 +4155,9 @@ kotoage fn main() authorize("EscrowAdmin") {{
             "soracloud::read_config",
             "soracloud::read_secret_envelope",
         ]);
-    }
+            },
 
-    #[test]
-    fn static_account_multisig_admin_builtins_emit_exact_account_hints() {
+        case static_account_multisig_admin_builtins_emit_exact_account_hints => {
         let account = sample_account_literal();
         let src = format!(
             r#"
@@ -4122,10 +4212,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         assert!(!hints.write_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn dynamic_account_quorum_emits_checked_conversion_and_scoped_account_hints() {
+        case dynamic_account_quorum_emits_checked_conversion_and_scoped_account_hints => {
         let src = include_str!("compiler/fixtures/v1/c020.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -4160,49 +4249,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         assert!(hints.write_keys.contains(&ACCOUNT_WILDCARD_KEY.to_string()));
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn account_multisig_admin_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c021.ko"),
-                "ledger::account::add_signatory expects (AccountId, Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c022.ko"),
-                "ledger::account::set_quorum expects (AccountId, int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c023.ko"),
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c024.ko"),
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c025.ko"),
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c026.ko"),
-                "account quorum must be in the protocol range 1..=65535",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject account admin args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn account_balance_query_builtin_emits_balance_syscall_and_exact_reads() {
+        case account_balance_query_builtin_emits_balance_syscall_and_exact_reads => {
         let account = sample_account_literal();
         let asset_definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let src = format!(
@@ -4237,12 +4286,8 @@ view fn read() -> quantity {{
         );
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
-        assert_eq!(read.access_hints_complete, Some(true));
-        assert!(read.access_hints_skipped.is_empty());
+        let read = find_entrypoint(&entrypoints, "read");
+        assert_access_hints_complete(read);
         assert!(read.write_keys.is_empty());
         assert!(read.read_keys.contains(&format!("account:{account}")));
         assert!(
@@ -4253,23 +4298,9 @@ view fn read() -> quantity {{
             read.read_keys
                 .contains(&format!("asset_def:{asset_definition}"))
         );
-    }
+            },
 
-    #[test]
-    fn account_balance_query_builtin_rejects_invalid_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c027.ko")).expect("parse source");
-        let err =
-            analyze(&parsed).expect_err("semantic analysis should reject account balance args");
-        assert!(
-            err.message
-                .contains("ledger::asset::balance expects (AccountId, AssetDefinitionId)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn set_account_detail_builtin_emits_syscall_and_exact_access() {
+        case set_account_detail_builtin_emits_syscall_and_exact_access => {
         let account = sample_account_literal();
         let src = format!(
             r#"
@@ -4330,30 +4361,8 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
-
-    #[test]
-    fn set_account_detail_builtin_rejects_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c028.ko"),
-                "ledger::account::set_detail expects (AccountId, Name, Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c029.ko"),
-                "ledger::account::set_detail expects (AccountId, Name, Json)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject account detail args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
+            }
+    });
 
     #[test]
     fn native_asset_operation_builtins_emit_syscalls_and_exact_access() {
@@ -4474,35 +4483,8 @@ kotoage fn main() authorize("CompilerFixture") {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
     }
 
-    #[test]
-    fn native_asset_operation_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c030.ko"),
-                "ledger::asset::transfer expects (AccountId, AccountId, AssetDefinitionId, quantity, DataSpaceId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c031.ko"),
-                "ledger::asset::mint expects (AccountId, AssetDefinitionId, quantity)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c032.ko"),
-                "ledger::asset::burn expects (AccountId, AssetDefinitionId, quantity)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject asset operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn nft_asset_operation_builtins_emit_syscalls_and_exact_access() {
+    internal_test_registry!(compiler_internal_cases_07 {
+        case nft_asset_operation_builtins_emit_syscalls_and_exact_access => {
         let owner = sample_account_id();
         let recipient = sample_account_id_alt();
         let owner_literal = owner.to_string();
@@ -4588,41 +4570,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn nft_asset_operation_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c033.ko"),
-                "ledger::nft::mint expects (NftId, AccountId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c034.ko"),
-                "ledger::nft::set_metadata expects (NftId, Name, Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c035.ko"),
-                "ledger::nft::burn expects (NftId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c036.ko"),
-                "ledger::nft::transfer expects (AccountId, NftId, AccountId)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject NFT operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn lifecycle_builtins_emit_syscalls_and_exact_access() {
+        case lifecycle_builtins_emit_syscalls_and_exact_access => {
         let owner = sample_account_id();
         let recipient = sample_account_id_alt();
         let owner_literal = owner.to_string();
@@ -4733,49 +4683,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn lifecycle_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c037.ko"),
-                "ledger::domain::register expects (DomainId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c038.ko"),
-                "ledger::account::register expects (AccountId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c039.ko"),
-                "ledger::asset::unregister expects (AssetDefinitionId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c040.ko"),
-                "ledger::asset::register expects (AssetDefinitionId, string, int, int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c041.ko"),
-                "ledger::asset::create expects (AssetDefinitionId, string, int, AccountId, int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c042.ko"),
-                "ledger::domain::transfer expects (AccountId, DomainId, AccountId)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed)
-                .expect_err("semantic analysis should reject lifecycle operation args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn peer_trigger_management_builtins_emit_syscalls() {
+        case peer_trigger_management_builtins_emit_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c043.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler
@@ -4807,10 +4717,9 @@ kotoage fn main() authorize("CompilerFixture") {{
                 "expected {label} syscall in compiled code"
             );
         }
-    }
+            },
 
-    #[test]
-    fn peer_trigger_management_builtins_report_exact_trigger_access() {
+        case peer_trigger_management_builtins_report_exact_trigger_access => {
         let src = include_str!("compiler/fixtures/v1/c044.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest) = compiler
@@ -4824,10 +4733,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         assert!(hints.write_keys.contains(&trigger_key));
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn role_permission_management_builtins_emit_syscalls_and_exact_access() {
+        case role_permission_management_builtins_emit_syscalls_and_exact_access => {
         let account = sample_account_id();
         let account_literal = account.to_string();
         let src = format!(
@@ -4903,57 +4811,9 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
         assert!(!hints.read_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
-    }
+            },
 
-    #[test]
-    fn role_permission_peer_trigger_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c045.ko"),
-                "ledger::peer::register expects (Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c046.ko"),
-                "ledger::trigger::register expects (Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c047.ko"),
-                "ledger::trigger::unregister expects (Name)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c048.ko"),
-                "ledger::trigger::set_enabled expects (Name, int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c049.ko"),
-                "ledger::role::create expects (Name, Json)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c050.ko"),
-                "ledger::role::delete expects (Name)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c051.ko"),
-                "ledger::role::grant expects (AccountId, Name)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c052.ko"),
-                "ledger::permission::revoke expects (AccountId, Name|Json)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed)
-                .expect_err("semantic analysis should reject management helper args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn public_input_builtin_emits_public_input_syscall_and_complete_access() {
+        case public_input_builtin_emits_public_input_syscall_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c053.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -4984,30 +4844,14 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let read_input = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_input")
-            .expect("read_input entrypoint");
+        let read_input = find_entrypoint(&entrypoints, "read_input");
         assert_ne!(read_input.access_hints_complete, Some(false));
         assert!(read_input.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&read_input.read_keys);
         assert!(read_input.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn public_input_builtin_rejects_invalid_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c054.ko")).expect("parse source");
-        let err =
-            analyze(&parsed).expect_err("semantic analysis should reject public input key type");
-        assert!(
-            err.message.contains("context::public_input expects (Name)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn debug_info_emits_the_single_v1_debug_syscall_and_complete_access() {
+        case debug_info_emits_the_single_v1_debug_syscall_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c055.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -5052,18 +4896,14 @@ kotoage fn main() authorize("CompilerFixture") {{
         );
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let inspect = entrypoints
-            .iter()
-            .find(|entry| entry.name == "inspect")
-            .expect("inspect entrypoint");
+        let inspect = find_entrypoint(&entrypoints, "inspect");
         assert_ne!(inspect.access_hints_complete, Some(false));
         assert!(inspect.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&inspect.read_keys);
         assert!(inspect.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn debug_surface_rejects_raw_variants_and_invalid_info_arguments() {
+        case debug_surface_rejects_raw_variants_and_invalid_info_arguments => {
         for call in [
             "debug::print_i64(1)",
             "debug::log(b\"raw\")",
@@ -5082,10 +4922,9 @@ kotoage fn main() authorize("CompilerFixture") {{
                 "unexpected diagnostic for `{call}`: {err}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn assertion_logging_builtins_emit_abort_and_log_syscalls() {
+        case assertion_logging_builtins_emit_abort_and_log_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c056.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -5110,50 +4949,14 @@ kotoage fn main() authorize("CompilerFixture") {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let inspect = entrypoints
-            .iter()
-            .find(|entry| entry.name == "inspect")
-            .expect("inspect entrypoint");
+        let inspect = find_entrypoint(&entrypoints, "inspect");
         assert_ne!(inspect.access_hints_complete, Some(false));
         assert!(inspect.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&inspect.read_keys);
         assert!(inspect.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn assertion_logging_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c057.ko"),
-                "test::assert expects (bool) or (bool, string|int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c058.ko"),
-                "require expects a declared error variant as its second argument",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c059.ko"),
-                "debug::info expects (string|int)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c060.ko"),
-                "test::assert_eq expects two int args",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = semantic::SemanticContext::with_capabilities(false, true)
-                .analyze(&parsed)
-                .expect_err("semantic analysis should reject invalid args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_output_builtins_emit_runtime_syscalls() {
+        case privacy_output_builtins_emit_runtime_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c061.ko");
         let compiler = Compiler::new_with_options(CompilerOptions {
             force_zk: true,
@@ -5187,34 +4990,9 @@ kotoage fn main() authorize("CompilerFixture") {{
                 "expected {label} syscall in compiled code"
             );
         }
-    }
+            },
 
-    #[test]
-    fn privacy_output_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c062.ko"),
-                "crypto::private_input expects (int index)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c063.ko"),
-                "crypto::commit_output expects no arguments",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = semantic::SemanticContext::with_capabilities(true, false)
-                .analyze(&parsed)
-                .expect_err("ZK semantic analysis should reject invalid args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn compiler_internal_seiyaku_lifecycle_operations_are_not_source_apis() {
+        case compiler_internal_seiyaku_lifecycle_operations_are_not_source_apis => {
         assert_internal_source_names_rejected(&[
             "deactivate_contract_instance",
             "remove_smart_contract_bytes",
@@ -5248,7 +5026,8 @@ kotoage fn main() authorize("CompilerFixture") {{
                 "lifecycle operation `{name}` was rejected for the wrong reason: {error}"
             );
         }
-    }
+            }
+    });
 
     #[test]
     fn fastpq_batch_apply_builtin_emits_batch_apply_syscall_and_exact_access() {
@@ -5314,12 +5093,8 @@ kotoage fn apply_batch() authorize("Admin") {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let apply_batch = entrypoints
-            .iter()
-            .find(|entry| entry.name == "apply_batch")
-            .expect("apply_batch entrypoint");
-        assert_eq!(apply_batch.access_hints_complete, Some(true));
-        assert!(apply_batch.access_hints_skipped.is_empty());
+        let apply_batch = find_entrypoint(&entrypoints, "apply_batch");
+        assert_access_hints_complete(apply_batch);
         assert_no_global_access_key(&apply_batch.read_keys);
         assert_no_global_access_key(&apply_batch.write_keys);
         for account in [&from, &to] {
@@ -5340,20 +5115,8 @@ kotoage fn apply_batch() authorize("Admin") {{
         }
     }
 
-    #[test]
-    fn fastpq_batch_apply_builtin_rejects_invalid_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c064.ko")).expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject batch payload type");
-        assert!(
-            err.message
-                .contains("ledger::asset::batch::apply expects (bytes) Norito TransferAssetBatch"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn fastpq_batch_boundary_builtins_emit_boundary_syscalls_and_complete_access() {
+    internal_test_registry!(compiler_internal_cases_08 {
+        case fastpq_batch_boundary_builtins_emit_boundary_syscalls_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c065.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -5400,45 +5163,13 @@ kotoage fn apply_batch() authorize("Admin") {{
         );
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let batch = entrypoints
-            .iter()
-            .find(|entry| entry.name == "batch")
-            .expect("batch entrypoint");
+        let batch = find_entrypoint(&entrypoints, "batch");
         assert_ne!(batch.access_hints_complete, Some(false));
         assert!(batch.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&batch.read_keys);
         assert!(batch.write_keys.is_empty());
-    }
-
-    #[test]
-    fn fastpq_batch_boundary_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c066.ko"),
-                "ledger::asset::batch::begin expects ()",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c067.ko"),
-                "ledger::asset::batch::end expects ()",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c068.ko"),
-                "ledger::asset::batch::begin expects ()",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c069.ko"),
-                "ledger::asset::batch::end expects ()",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject boundary args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
+            }
+    });
 
     #[test]
     fn transfer_batch_builtin_lowers_entries_between_boundaries() {
@@ -5469,31 +5200,8 @@ kotoage fn apply_batch() authorize("Admin") {{
         assert_eq!(ends, 2, "expected direct and call-sugar batch end");
     }
 
-    #[test]
-    fn transfer_batch_builtin_rejects_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c071.ko"),
-                "ledger::asset::transfer_batch expects at least one entry",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c072.ko"),
-                "ledger::asset::transfer_batch expects (AccountId, AccountId, AssetDefinitionId, quantity) tuple entries",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse invalid transfer_batch source");
-            let err =
-                analyze(&parsed).expect_err("semantic analysis should reject transfer_batch args");
-            assert!(
-                err.message.contains(expected),
-                "expected error containing {expected:?}, got {}",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn axt_capabilities_and_host_calls_are_not_source_apis() {
+    internal_test_registry!(compiler_internal_cases_09 {
+        case axt_capabilities_and_host_calls_are_not_source_apis => {
         for source in [
             "fn main(AxtDescriptor value) {}",
             "fn main(AssetHandle value) {}",
@@ -5515,10 +5223,9 @@ kotoage fn apply_batch() authorize("Admin") {{
             "axt::use_asset_handle",
             "axt::commit",
         ]);
-    }
+            },
 
-    #[test]
-    fn opaque_pointer_abi_types_are_not_source_types() {
+        case opaque_pointer_abi_types_are_not_source_types => {
         for type_name in ["Domain", "Blob", "NoritoBytes", "Opaque"] {
             let source = format!(
                 "seiyaku CompilerFixture {{ view fn inspect({type_name} value) -> int {{ return 0; }} }}"
@@ -5542,10 +5249,9 @@ kotoage fn apply_batch() authorize("Admin") {{
             "soracloud_request",
             "soracloud_response",
         ]);
-    }
+            },
 
-    #[test]
-    fn verify_proof_builtin_emits_verify_proof_syscall_and_complete_access() {
+        case verify_proof_builtin_emits_verify_proof_syscall_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c073.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -5573,31 +5279,14 @@ kotoage fn apply_batch() authorize("Admin") {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let check = entrypoints
-            .iter()
-            .find(|entry| entry.name == "check")
-            .expect("check entrypoint");
+        let check = find_entrypoint(&entrypoints, "check");
         assert_ne!(check.access_hints_complete, Some(false));
         assert!(check.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&check.read_keys);
         assert!(check.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn verify_proof_builtin_rejects_invalid_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c074.ko")).expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject proof payload type");
-        assert!(
-            err.message.contains(
-                "crypto::verify_proof expects (bytes) pointer to NoritoBytes OpenVerifyEnvelope"
-            ),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn prove_execution_builtin_emits_prove_execution_syscall_and_complete_access() {
+        case prove_execution_builtin_emits_prove_execution_syscall_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c075.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -5617,99 +5306,14 @@ kotoage fn apply_batch() authorize("Admin") {{
             "expected PROVE_EXECUTION syscall in compiled code"
         );
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let proof = entrypoints
-            .iter()
-            .find(|entry| entry.name == "proof")
-            .expect("proof entrypoint");
+        let proof = find_entrypoint(&entrypoints, "proof");
         assert_ne!(proof.access_hints_complete, Some(false));
         assert!(proof.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&proof.read_keys);
         assert!(proof.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn prove_execution_builtin_rejects_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c076.ko")).expect("parse source");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject proof arguments");
-        assert!(
-            err.message
-                .contains("crypto::prove_execution expects no arguments"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn allocation_and_heap_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "alloc",
-            "grow_heap",
-            "memory::alloc",
-            "memory::grow_heap",
-        ]);
-    }
-
-    #[test]
-    fn raw_memory_merkle_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "get_merkle_path",
-            "get_merkle_compact",
-            "get_register_merkle_compact",
-            "memory::get_merkle_path",
-            "memory::get_merkle_compact",
-            "memory::get_register_merkle_compact",
-        ]);
-    }
-
-    #[test]
-    fn direct_codec_numeric_builtins_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "json_get_int_direct",
-            "json_get_numeric_direct",
-            "json_get_json_direct",
-            "json_get_name_direct",
-            "json_get_account_id_direct",
-            "json_get_asset_definition_id_direct",
-            "json_get_nft_id_direct",
-            "json_get_blob_hex_direct",
-            "json_set_int_direct",
-            "json_set_account_id_direct",
-            "build_path_key_norito_direct",
-            "schema_info_direct",
-            "encode_schema_direct",
-            "decode_schema_direct",
-            "schema_encode_direct",
-            "schema_decode_direct",
-            "numeric_to_int_direct",
-            "numeric_add_direct",
-            "numeric_sub_direct",
-            "numeric_mul_direct",
-            "numeric_div_direct",
-            "numeric_rem_direct",
-            "numeric_neg_direct",
-            "numeric_eq_direct",
-            "numeric_ne_direct",
-            "numeric_lt_direct",
-            "numeric_le_direct",
-            "numeric_gt_direct",
-            "numeric_ge_direct",
-        ]);
-    }
-
-    #[test]
-    fn schema_codec_builtins_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "encode_schema",
-            "decode_schema",
-            "schema_info",
-            "codec::schema::encode",
-            "codec::schema::decode",
-            "codec::schema::info",
-        ]);
-    }
-
-    #[test]
-    fn vrf_builtins_emit_vrf_syscalls() {
+        case vrf_builtins_emit_vrf_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c077.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler.compile_source(src).expect("compile VRF helpers");
@@ -5783,42 +5387,9 @@ kotoage fn apply_batch() authorize("Admin") {{
                 "NORMALIZE_NORITO_BYTES must immediately precede VRF syscall {operation:#x}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn vrf_builtins_reject_invalid_arguments() {
-        for (src, expected_code, expected_message) in [
-            (
-                include_str!("compiler/fixtures/v1/c078.ko"),
-                Some("E_RETIRED_VRF_VERIFY_ARGS"),
-                "four-register VRF verify form is retired",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c079.ko"),
-                None,
-                "crypto::vrf::verify expects one bytes-encoded VrfVerifyRequest",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c080.ko"),
-                None,
-                "crypto::vrf::verify_batch expects (bytes)",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject VRF args");
-            if let Some(expected_code) = expected_code {
-                assert_eq!(err.code, expected_code);
-            }
-            assert!(
-                err.message.contains(expected_message),
-                "expected `{expected_message}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn zk_verify_builtins_emit_verify_syscalls() {
+        case zk_verify_builtins_emit_verify_syscalls => {
         let src = include_str!("compiler/fixtures/v1/c081.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler
@@ -5855,32 +5426,9 @@ kotoage fn apply_batch() authorize("Admin") {{
                 "expected {label} syscall in compiled code"
             );
         }
-    }
+            },
 
-    #[test]
-    fn zk_verify_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c082.ko"),
-                "crypto::zk::verify_batch expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c083.ko"),
-                "ledger::governance::verify_tally expects (bytes) where the argument is a pointer to NoritoBytes TLV in INPUT",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject ZK verify args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn inline_submit_ballot_builtin_lowers_to_ir() {
+        case inline_submit_ballot_builtin_lowers_to_ir => {
         let nullifier = "\\x00".repeat(32);
         let src = format!(
             r#"
@@ -5912,10 +5460,9 @@ fn main() {{
                 .any(|instr| matches!(instr, ir::Instr::BuildSubmitBallotInline { .. })),
             "expected BuildSubmitBallotInline IR"
         );
-    }
+            },
 
-    #[test]
-    fn inline_submit_ballot_requires_a_canonical_governance_selector() {
+        case inline_submit_ballot_requires_a_canonical_governance_selector => {
         let nullifier = "\\x00".repeat(32);
         let source = |selector: &str| {
             format!(
@@ -5963,10 +5510,9 @@ fn main() {{
                 "case={case}: unexpected diagnostic: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn noncanonical_inline_submit_ballot_cannot_seed_access_hints() {
+        case noncanonical_inline_submit_ballot_cannot_seed_access_hints => {
         let election_id = ir::Temp(0);
         let ciphertext = ir::Temp(1);
         let nullifier = ir::Temp(2);
@@ -6023,21 +5569,8 @@ fn main() {{
                 "noncanonical selector {selector:?} must not produce an instruction literal or access hints"
             );
         }
-    }
-
-    #[test]
-    fn inline_submit_ballot_builtin_rejects_invalid_arguments() {
-        let src = include_str!("compiler/fixtures/v1/c084.ko");
-        let expected = "ledger::governance::build_submit_ballot expects (string election_id, bytes ciphertext, bytes nullifier32, string backend, bytes proof, bytes vk)";
-        let parsed = parse(src).expect("parse invalid inline builder source");
-        let err =
-            analyze(&parsed).expect_err("semantic analysis should reject inline builder args");
-        assert!(
-            err.message.contains(expected),
-            "expected error containing {expected:?}, got {}",
-            err.message
-        );
-    }
+            }
+    });
 
     #[test]
     fn vendor_bridge_and_subscription_builtins_emit_syscalls() {
@@ -6110,8 +5643,8 @@ fn main() {{
         }
     }
 
-    #[test]
-    fn vendor_bridge_and_subscription_builtins_reject_invalid_arguments() {
+    internal_test_registry!(compiler_internal_cases_10 {
+        case vendor_bridge_and_subscription_builtins_reject_invalid_arguments => {
         for (src, expected) in [
             (
                 include_str!("compiler/fixtures/v1/c086.ko"),
@@ -6137,10 +5670,9 @@ fn main() {{
             "execute_query",
             "ledger::query::execute_raw",
         ]);
-    }
+            },
 
-    #[test]
-    fn raw_contract_calls_are_not_a_source_api() {
+        case raw_contract_calls_are_not_a_source_api => {
         for call in [
             r#"contract::call(contract: target, entrypoint: "settle", arguments: payload)"#,
             r#"seiyaku::call(contract: target, entrypoint: "settle", arguments: payload)"#,
@@ -6163,10 +5695,9 @@ fn main() {{
                 "unexpected raw-call error: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn hash_builtins_emit_hash_syscalls_and_complete_access() {
+        case hash_builtins_emit_hash_syscalls_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c088.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -6202,40 +5733,14 @@ fn main() {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let digest = entrypoints
-            .iter()
-            .find(|entry| entry.name == "digest")
-            .expect("digest entrypoint");
+        let digest = find_entrypoint(&entrypoints, "digest");
         assert_ne!(digest.access_hints_complete, Some(false));
         assert!(digest.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&digest.read_keys);
         assert!(digest.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn hash_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c089.ko"),
-                "crypto::sha256 expects (bytes) argument pointing to INPUT TLV",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c090.ko"),
-                "crypto::sm3 expects (bytes) argument pointing to INPUT TLV",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject hash args");
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                err.message
-            );
-        }
-    }
-
-    #[test]
-    fn crypto_builtins_emit_signature_and_sm4_syscalls_and_complete_access() {
+        case crypto_builtins_emit_signature_and_sm4_syscalls_and_complete_access => {
         let src = include_str!("compiler/fixtures/v1/c091.ko");
         let compiler = test_mode_compiler();
         let (bytes, manifest) = compiler
@@ -6271,94 +5776,14 @@ fn main() {{
         }
 
         let entrypoints = manifest.entrypoints.expect("entrypoints must be present");
-        let crypt = entrypoints
-            .iter()
-            .find(|entry| entry.name == "crypt")
-            .expect("crypt entrypoint");
+        let crypt = find_entrypoint(&entrypoints, "crypt");
         assert_ne!(crypt.access_hints_complete, Some(false));
         assert!(crypt.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&crypt.read_keys);
         assert!(crypt.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn crypto_builtins_reject_invalid_arguments() {
-        for (src, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c092.ko"),
-                "E_MISSING_NAMED_ARGUMENT",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c093.ko"),
-                "crypto::sm2::verify optional distid must be provided as bytes pointer",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c094.ko"),
-                "crypto::verify_signature expects scheme code as int",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c095.ko"),
-                "crypto::sm4_gcm::seal expects (bytes, bytes, bytes, bytes)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c096.ko"),
-                "crypto::sm4_ccm::seal optional tag length must be int",
-            ),
-        ] {
-            let parsed = parse(src).expect("parse source");
-            let err = analyze(&parsed).expect_err("semantic analysis should reject crypto args");
-            if expected.starts_with("E_") {
-                assert_eq!(err.code, expected, "unexpected diagnostic: {err:?}");
-            } else {
-                assert!(
-                    err.message.contains(expected),
-                    "expected `{expected}`, got `{}`",
-                    err.message
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn raw_codec_builtins_are_not_a_source_api() {
-        assert_internal_source_names_rejected(&[
-            "encode_int",
-            "decode_int",
-            "encode_json",
-            "decode_json",
-            "codec::encode_i64",
-            "codec::decode_i64",
-            "codec::encode_json",
-            "codec::decode_json",
-        ]);
-    }
-
-    #[test]
-    fn truncated_scalar_crypto_and_ephemeral_nullifiers_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "crypto::poseidon2",
-            "crypto::poseidon6",
-            "crypto::pubkgen",
-            "crypto::use_nullifier",
-        ]);
-    }
-
-    #[test]
-    fn public_scalar_valcom_is_rejected() {
-        let src = include_str!("compiler/fixtures/v1/c097.ko");
-        let parsed = parse(src).expect("parse public valcom source");
-        let error = semantic::SemanticContext::with_zk_enabled(true)
-            .analyze(&parsed)
-            .expect_err("public scalar valcom must fail closed");
-        assert_eq!(error.code, "K2003");
-        assert_eq!(
-            error.message,
-            "crypto::valcom expects two typed Secret<int|decimal|quantity> arguments"
-        );
-    }
-
-    #[test]
-    fn retired_numeric_helper_surface_is_rejected() {
+        case retired_numeric_helper_surface_is_rejected => {
         for call in [
             "numeric::neg(1)",
             "numeric::to_i64(1)",
@@ -6389,10 +5814,9 @@ fn main() {{
         test_mode_compiler()
             .compile_source(canonical)
             .expect("canonical V1 wrapping helpers must not match retired-helper diagnostics");
-    }
+            },
 
-    #[test]
-    fn numeric_operators_emit_the_nominal_v1_syscall_families() {
+        case numeric_operators_emit_the_nominal_v1_syscall_families => {
         let source = include_str!("compiler/fixtures/v1/c099.ko");
         let artifact = test_mode_compiler()
             .compile_source(source)
@@ -6412,15 +5836,9 @@ fn main() {{
                 "missing V1 numeric syscall {syscall:#x}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn raw_name_decode_builtin_is_not_a_source_api() {
-        assert_internal_source_names_rejected(&["name_decode", "codec::decode_name"]);
-    }
-
-    #[test]
-    fn raw_pointer_codec_plumbing_is_not_a_source_api() {
+        case raw_pointer_codec_plumbing_is_not_a_source_api => {
         assert_internal_source_names_rejected(&[
             "tlv_eq",
             "tlv_len",
@@ -6453,10 +5871,9 @@ fn main() {{
                 "path helper `{name}` did not retain its canonical rejection: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn bytes_len_emits_only_the_typed_tlv_length_path_and_complete_access() {
+        case bytes_len_emits_only_the_typed_tlv_length_path_and_complete_access => {
         let source = include_str!("compiler/fixtures/v1/c100.ko");
         let (artifact, manifest) = test_mode_compiler()
             .compile_source_with_manifest(source)
@@ -6488,10 +5905,9 @@ fn main() {{
         assert!(entrypoint.access_hints_skipped.is_empty());
         assert_test_mode_override_read(&entrypoint.read_keys);
         assert!(entrypoint.write_keys.is_empty());
-    }
+            },
 
-    #[test]
-    fn bytes_len_rejects_wrong_types_flat_aliases_and_raw_codec_names() {
+        case bytes_len_rejects_wrong_types_flat_aliases_and_raw_codec_names => {
         for ty in ["Json", "Name", "AccountId", "string", "int"] {
             let source = format!(
                 "seiyaku CompilerFixture {{ view fn probe({ty} value) -> int {{ return bytes::len(value); }} }}"
@@ -6527,10 +5943,9 @@ fn main() {{
                 "helper `{name}` was rejected for the wrong reason: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn account_id_alias_literal_emits_resolve_account_alias_syscall() {
+        case account_id_alias_literal_emits_resolve_account_alias_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c101.ko"))
@@ -6547,10 +5962,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for alias shorthand"
         );
-    }
+            },
 
-    #[test]
-    fn account_id_domain_qualified_alias_literal_emits_resolve_account_alias_syscall() {
+        case account_id_domain_qualified_alias_literal_emits_resolve_account_alias_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c102.ko"))
@@ -6567,10 +5981,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for domain-qualified alias shorthand"
         );
-    }
+            },
 
-    #[test]
-    fn resolve_account_alias_builtin_emits_syscall() {
+        case resolve_account_alias_builtin_emits_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c103.ko"))
@@ -6587,23 +6000,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for builtin alias resolution"
         );
-    }
+            },
 
-    #[test]
-    fn resolve_account_alias_builtin_rejects_invalid_arguments() {
-        let parsed = parse(include_str!("compiler/fixtures/v1/c104.ko"))
-            .expect("parse invalid alias resolution");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject alias arg type");
-        assert!(
-            err.message
-                .contains("ledger::account::resolve_alias expects (string|bytes)"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn public_context_builtins_emit_syscalls() {
+        case public_context_builtins_emit_syscalls => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c105.ko"))
@@ -6653,10 +6052,9 @@ fn main() {{
                 "expected {label} syscall"
             );
         }
-    }
+            },
 
-    #[test]
-    fn public_context_builtins_reject_invalid_arguments() {
+        case public_context_builtins_reject_invalid_arguments => {
         for (source, expected) in [
             (
                 include_str!("compiler/fixtures/v1/c106.ko"),
@@ -6685,10 +6083,9 @@ fn main() {{
         }
 
         assert_internal_source_names_rejected(&["sysvar_authority"]);
-    }
+            },
 
-    #[test]
-    fn native_control_and_recovery_builtins_emit_typed_syscalls() {
+        case native_control_and_recovery_builtins_emit_typed_syscalls => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c110.ko"))
@@ -6731,53 +6128,9 @@ fn main() {{
                 "expected {label} syscall"
             );
         }
-    }
+            },
 
-    #[test]
-    fn native_control_and_recovery_builtins_reject_wrong_types_and_arity() {
-        for (source, expected) in [
-            (
-                include_str!("compiler/fixtures/v1/c111.ko"),
-                "ledger::asset::set_transfer_availability expects (AccountId, AssetDefinitionId, int, bool, bool, Option<string>)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c112.ko"),
-                "ledger::asset::set_transfer_daily_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c113.ko"),
-                "ledger::asset::set_holding_limit expects (AccountId, AssetDefinitionId, Option<quantity>)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c114.ko"),
-                "ledger::account::recovery::propose expects (string, AccountId)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c115.ko"),
-                "ledger::account::recovery::approve expects (string)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c116.ko"),
-                "ledger::account::recovery::cancel expects (string)",
-            ),
-            (
-                include_str!("compiler/fixtures/v1/c117.ko"),
-                "ledger::account::recovery::finalize expects (string)",
-            ),
-        ] {
-            let parsed = parse(source).expect("parse invalid native control/recovery call");
-            let error = analyze(&parsed)
-                .expect_err("semantic analysis must reject invalid native control/recovery call");
-            assert!(
-                error.message.contains(expected),
-                "expected `{expected}`, got `{}`",
-                error.message
-            );
-        }
-    }
-
-    #[test]
-    fn create_nfts_for_all_users_builtin_emits_syscall() {
+        case create_nfts_for_all_users_builtin_emits_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c118.ko"))
@@ -6795,31 +6148,9 @@ fn main() {{
             code.windows(needle.len()).any(|window| window == needle),
             "expected CREATE_NFTS_FOR_ALL_USERS syscall"
         );
-    }
+            },
 
-    #[test]
-    fn create_nfts_for_all_users_builtin_rejects_invalid_arguments() {
-        let source = include_str!("compiler/fixtures/v1/c119.ko");
-        let parsed = parse(source).expect("parse invalid create-for-all-users call");
-        let err = analyze(&parsed).expect_err("semantic analysis should reject unexpected args");
-        assert!(
-            err.message
-                .contains("ledger::nft::create_for_all_users expects no arguments"),
-            "unexpected semantic error: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn runtime_execution_controls_are_not_source_apis() {
-        assert_internal_source_names_rejected(&[
-            "set_execution_depth",
-            "ledger::parameters::set_execution_depth",
-        ]);
-    }
-
-    #[test]
-    fn resolve_account_alias_invalid_literal_emits_syscall() {
+        case resolve_account_alias_invalid_literal_emits_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c120.ko"))
@@ -6836,10 +6167,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for malformed builtin alias literals"
         );
-    }
+            },
 
-    #[test]
-    fn resolve_account_alias_domain_qualified_builtin_emits_syscall() {
+        case resolve_account_alias_domain_qualified_builtin_emits_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c121.ko"))
@@ -6856,10 +6186,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for domain-qualified builtin"
         );
-    }
+            },
 
-    #[test]
-    fn resolve_account_alias_invalid_domain_qualified_literal_emits_syscall() {
+        case resolve_account_alias_invalid_domain_qualified_literal_emits_syscall => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c122.ko"))
@@ -6876,10 +6205,9 @@ fn main() {{
                 .any(|window| window == needle),
             "expected RESOLVE_ACCOUNT_ALIAS syscall for malformed domain-qualified builtin alias literals"
         );
-    }
+            },
 
-    #[test]
-    fn account_id_canonical_literal_stays_static_without_alias_resolution() {
+        case account_id_canonical_literal_stays_static_without_alias_resolution => {
         let canonical = iroha_data_model::account::AccountId::new(
             "ed0120A98BAFB0663CE08D75EBD506FEC38A84E576A7C9B0897693ED4B04FD9EF2D18D"
                 .parse()
@@ -6918,10 +6246,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 .any(|window| window == static_tlv),
             "canonical AccountId literals should be embedded as static TLVs"
         );
-    }
+            },
 
-    #[test]
-    fn account_id_invalid_alias_shaped_literal_compiles_for_runtime_resolution() {
+        case account_id_invalid_alias_shaped_literal_compiles_for_runtime_resolution => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c123.ko"))
@@ -6938,10 +6265,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 .any(|window| window == resolve),
             "alias-shaped literals should defer validation to runtime resolution"
         );
-    }
+            },
 
-    #[test]
-    fn account_id_invalid_domain_qualified_alias_shaped_literal_compiles_for_runtime_resolution() {
+        case account_id_invalid_domain_qualified_alias_shaped_literal_compiles_for_runtime_resolution => {
         let compiler = test_mode_compiler();
         let bytes = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c124.ko"))
@@ -6958,10 +6284,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 .any(|window| window == resolve),
             "invalid domain-qualified alias-shaped literals should defer validation to runtime resolution"
         );
-    }
+            },
 
-    #[test]
-    fn account_id_invalid_non_alias_literal_fails_compile_time_encoding() {
+        case account_id_invalid_non_alias_literal_fails_compile_time_encoding => {
         let compiler = test_mode_compiler();
         let err = compiler
             .compile_source(include_str!("compiler/fixtures/v1/c125.ko"))
@@ -6974,10 +6299,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             err.contains("merchant"),
             "expected failing literal in error, got: {err}"
         );
-    }
+            },
 
-    #[test]
-    fn detect_vector_usage_includes_vector_gated_crypto_ops() {
+        case detect_vector_usage_includes_vector_gated_crypto_ops => {
         let ops = [
             instruction::wide::crypto::SHA256BLOCK,
             instruction::wide::crypto::AESENC,
@@ -6991,10 +6315,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 "expected vector usage for opcode {op:#04x}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn detect_zk_usage_includes_zk_ops() {
+        case detect_zk_usage_includes_zk_ops => {
         let ops = [
             instruction::wide::zk::ASSERT,
             instruction::wide::zk::ASSERT_EQ,
@@ -7008,10 +6331,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 "expected zk usage for opcode {op:#04x}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn require_exports_stable_error_code_and_uses_contract_abort_syscall() {
+        case require_exports_stable_error_code_and_uses_contract_abort_syscall => {
         let src = include_str!("compiler/fixtures/v1/c126.ko");
         let compiler = test_mode_compiler();
         let output = compiler
@@ -7064,10 +6386,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             !found_zk_assert,
             "require should not emit ZK ASSERT/ASSERT_EQ opcodes"
         );
-    }
+            },
 
-    #[test]
-    fn assert_compiles_without_zk_mode_and_uses_abort_syscall() {
+        case assert_compiles_without_zk_mode_and_uses_abort_syscall => {
         let src = include_str!("compiler/fixtures/v1/c127.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler.compile_source(src).expect("compile assert");
@@ -7098,10 +6419,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             !found_zk_assert,
             "assert should not emit ZK ASSERT/ASSERT_EQ opcodes"
         );
-    }
+            },
 
-    #[test]
-    fn assert_eq_compiles_without_zk_mode_and_uses_abort_syscall() {
+        case assert_eq_compiles_without_zk_mode_and_uses_abort_syscall => {
         let src = include_str!("compiler/fixtures/v1/c128.ko");
         let compiler = test_mode_compiler();
         let bytes = compiler.compile_source(src).expect("compile assert_eq");
@@ -7132,20 +6452,18 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             !found_zk_assert,
             "assert_eq should not emit ZK ASSERT/ASSERT_EQ opcodes"
         );
-    }
+            },
 
-    #[test]
-    fn source_meta_cannot_override_build_configuration() {
+        case source_meta_cannot_override_build_configuration => {
         let src = include_str!("compiler/fixtures/v1/c129.ko");
         let compiler = Compiler::new();
         let err = compiler
             .compile_source(src)
             .expect_err("source policy must be rejected");
         assert!(err.contains("source-level `meta { ... }` is not supported"));
-    }
+            },
 
-    #[test]
-    fn production_rejects_test_only_assertions() {
+        case production_rejects_test_only_assertions => {
         for assertion in [
             "test::assert(true);",
             "test::assert_eq(actual: 1, expected: 1);",
@@ -7165,10 +6483,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 .compile_source(&source)
                 .expect("test mode should enable assertion builtins");
         }
-    }
+            },
 
-    #[test]
-    fn vector_length_is_compiler_owned() {
+        case vector_length_is_compiler_owned => {
         for expression in ["runtime::set_vector_length(8)", "setvl(8)"] {
             let src = format!(
                 r#"seiyaku Test {{
@@ -7184,10 +6501,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
                 "unexpected vector-control error: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_from_state_only_contract() {
+        case manifest_access_set_hints_from_state_only_contract => {
         let src = include_str!("compiler/fixtures/v1/c130.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7198,10 +6514,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             .expect("expected access_set_hints");
         assert_eq!(hints.read_keys, vec![STATE_WILDCARD_KEY.to_string()]);
         assert_eq!(hints.write_keys, vec![STATE_WILDCARD_KEY.to_string()]);
-    }
+            },
 
-    #[test]
-    fn zero_arg_public_entrypoint_retains_scalar_state_hints() {
+        case zero_arg_public_entrypoint_retains_scalar_state_hints => {
         let src = include_str!("compiler/fixtures/v1/c131.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7218,18 +6533,13 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
         );
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
+        let run = find_entrypoint(&entrypoints, "run");
         assert_eq!(run.read_keys, vec!["state:counter".to_string()]);
         assert!(run.write_keys.is_empty());
-        assert_eq!(run.access_hints_complete, Some(true));
-        assert!(run.access_hints_skipped.is_empty());
-    }
+        assert_access_hints_complete(run);
+            },
 
-    #[test]
-    fn whole_program_dce_excludes_dead_private_dynamic_access_hints() {
+        case whole_program_dce_excludes_dead_private_dynamic_access_hints => {
         let src = include_str!("compiler/fixtures/v1/c132.ko");
         let (_bytes, manifest, report) = Compiler::new()
             .compile_source_with_manifest_and_report(src)
@@ -7247,10 +6557,9 @@ view fn account() -> AccountId {{ return AccountId::parse("{canonical}"); }}
             hints.dynamic_reads.is_empty(),
             "a dynamic read in removed private code must not constrain scheduler metadata: {hints:?}"
         );
-    }
+            },
 
-    #[test]
-    fn unreachable_scans_in_retained_functions_emit_no_dynamic_hints() {
+        case unreachable_scans_in_retained_functions_emit_no_dynamic_hints => {
         for body in [
             include_str!("compiler/fixtures/v1/c133.ko"),
             include_str!("compiler/fixtures/v1/c134.ko"),
@@ -7279,10 +6588,9 @@ seiyaku ReachableHintControlFlow {{
                 "a scan with no reachable bytecode must not emit a dynamic hint"
             );
         }
-    }
+            },
 
-    #[test]
-    fn expression_nested_scans_retain_post_optimization_provenance() {
+        case expression_nested_scans_retain_post_optimization_provenance => {
         let cases = [
             (
                 include_str!("compiler/fixtures/v1/c137.ko"),
@@ -7315,10 +6623,9 @@ seiyaku ReachableHintControlFlow {{
                 .collect::<Vec<_>>();
             assert_eq!(actual, vec![expected]);
         }
-    }
+            },
 
-    #[test]
-    fn optimized_ir_dynamic_provenance_must_match_the_emitted_state_schema() {
+        case optimized_ir_dynamic_provenance_must_match_the_emitted_state_schema => {
         use iroha_data_model::smart_contract::manifest::DynamicAccessHint;
 
         fn state_keys(hint: Option<DynamicAccessHint>) -> ir::Instr {
@@ -7405,10 +6712,9 @@ seiyaku ReachableHintControlFlow {{
             assert!(error.starts_with("K3098:"), "{error}");
             assert!(error.contains(expected), "{error}");
         }
-    }
+            },
 
-    #[test]
-    fn bounded_state_map_scans_emit_exact_dynamic_read_hints() {
+        case bounded_state_map_scans_emit_exact_dynamic_read_hints => {
         let src = include_str!("compiler/fixtures/v1/c139.ko");
         let (_bytes, manifest) = Compiler::new()
             .compile_source_with_manifest(src)
@@ -7441,10 +6747,9 @@ seiyaku ReachableHintControlFlow {{
             hints.dynamic_writes.is_empty(),
             "first-release scan hints never infer dynamic writes"
         );
-    }
+            },
 
-    #[test]
-    fn zero_length_state_map_scans_are_exact_bytecode_no_ops() {
+        case zero_length_state_map_scans_are_exact_bytecode_no_ops => {
         let baseline = include_str!("compiler/fixtures/v1/c140.ko");
         let (baseline_artifact, baseline_manifest) = Compiler::new()
             .compile_source_with_manifest(baseline)
@@ -7482,10 +6787,9 @@ seiyaku ZeroScanNoOp {{
                 "{iterator} must emit no dynamic-access hint"
             );
         }
-    }
+            },
 
-    #[test]
-    fn free_calls_cannot_forge_state_map_scan_provenance() {
+        case free_calls_cannot_forge_state_map_scan_provenance => {
         for iterator in ["take(Names, 2)", "range(Names, 0, 2)"] {
             let source = format!(
                 r#"
@@ -7512,10 +6816,9 @@ seiyaku ExactScanProvenance {{
                 "{iterator}: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn entrypoint_hints_distinguish_dynamic_and_literal_state_map_paths() {
+        case entrypoint_hints_distinguish_dynamic_and_literal_state_map_paths => {
         let src = include_str!("compiler/fixtures/v1/c141.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7529,14 +6832,8 @@ seiyaku ExactScanProvenance {{
         assert!(hints.read_keys.contains(&literal_key), "{hints:?}");
         assert!(hints.write_keys.is_empty());
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read_dyn = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_dyn")
-            .expect("read_dyn entrypoint");
-        let read_lit = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read_lit")
-            .expect("read_lit entrypoint");
+        let read_dyn = find_entrypoint(&entrypoints, "read_dyn");
+        let read_lit = find_entrypoint(&entrypoints, "read_lit");
         assert_eq!(read_dyn.read_keys, vec![STATE_WILDCARD_KEY.to_string()]);
         assert!(read_dyn.write_keys.is_empty());
         assert_eq!(read_dyn.access_hints_complete, Some(false));
@@ -7546,12 +6843,10 @@ seiyaku ExactScanProvenance {{
         );
         assert_eq!(read_lit.read_keys, vec![literal_key]);
         assert!(read_lit.write_keys.is_empty());
-        assert_eq!(read_lit.access_hints_complete, Some(true));
-        assert!(read_lit.access_hints_skipped.is_empty());
-    }
+        assert_access_hints_complete(read_lit);
+            },
 
-    #[test]
-    fn manifest_build_rejects_dynamic_state_iteration_bounds() {
+        case manifest_build_rejects_dynamic_state_iteration_bounds => {
         let src = include_str!("compiler/fixtures/v1/c142.ko");
         let error = Compiler::new()
             .compile_source_with_manifest(src)
@@ -7561,10 +6856,9 @@ seiyaku ExactScanProvenance {{
             error.contains("requires a non-negative int literal"),
             "{error}"
         );
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_preserve_state_wildcard_for_dynamic_state_path() {
+        case manifest_access_set_hints_preserve_state_wildcard_for_dynamic_state_path => {
         let src = include_str!("compiler/fixtures/v1/c143.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest) = compiler
@@ -7578,20 +6872,16 @@ seiyaku ExactScanProvenance {{
         assert!(hints.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
         assert!(hints.write_keys.is_empty());
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
+        let read = find_entrypoint(&entrypoints, "read");
         assert_no_global_access_key(&read.read_keys);
         assert_no_global_access_key(&read.write_keys);
         assert!(read.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
         assert!(read.write_keys.is_empty());
         assert_eq!(read.access_hints_complete, Some(false));
         assert!(!read.access_hints_skipped.is_empty());
-    }
+            },
 
-    #[test]
-    fn manifest_compilation_rejects_raw_call_contract() {
+        case manifest_compilation_rejects_raw_call_contract => {
         let src = include_str!("compiler/fixtures/v1/c144.ko");
         let error = test_mode_compiler()
             .compile_source_with_manifest(src)
@@ -7600,19 +6890,17 @@ seiyaku ExactScanProvenance {{
             error.contains("K1001") || error.contains("unknown function or builtin"),
             "{error}"
         );
-    }
+            },
 
-    #[test]
-    fn compile_native_json_object_with_exact_int_and_pointer_values() {
+        case compile_native_json_object_with_exact_int_and_pointer_values => {
         let src = include_str!("compiler/fixtures/v1/c145.ko");
         let compiler = Compiler::new();
         compiler
             .compile_source_with_manifest(src)
             .expect("compile json object builders");
-    }
+            },
 
-    #[test]
-    fn native_json_construction_emits_one_extended_build_syscall() {
+        case native_json_construction_emits_one_extended_build_syscall => {
         let source = include_str!("compiler/fixtures/v1/c146.ko");
         let bytes = test_mode_compiler()
             .compile_source(source)
@@ -7643,10 +6931,9 @@ seiyaku ExactScanProvenance {{
                     || instruction::wide::imm8(*word) as u8 as u32 != retired
             }));
         }
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_register_trigger_from_json() {
+        case manifest_access_set_hints_include_register_trigger_from_json => {
         let src = include_str!("compiler/fixtures/v1/c147.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7661,10 +6948,9 @@ seiyaku ExactScanProvenance {{
         ];
         assert_eq!(hints.read_keys, expected);
         assert_eq!(hints.write_keys, expected);
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_nft_set_metadata_literal() {
+        case manifest_access_set_hints_include_nft_set_metadata_literal => {
         let src = include_str!("compiler/fixtures/v1/c148.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7685,16 +6971,11 @@ seiyaku ExactScanProvenance {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata() {
+        case manifest_access_set_hints_include_coarse_key_for_dynamic_nft_set_metadata => {
         let src = include_str!("compiler/fixtures/v1/c149.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7709,16 +6990,11 @@ seiyaku ExactScanProvenance {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "set_metadata")
-            .expect("set_metadata entrypoint");
-        assert_eq!(entry.access_hints_complete, Some(true));
-        assert!(entry.access_hints_skipped.is_empty());
-    }
+        let entry = find_entrypoint(&entrypoints, "set_metadata");
+        assert_access_hints_complete(entry);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_coarse_key_for_dynamic_nft_mint() {
+        case manifest_access_set_hints_include_coarse_key_for_dynamic_nft_mint => {
         let src = include_str!("compiler/fixtures/v1/c150.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -7733,16 +7009,11 @@ seiyaku ExactScanProvenance {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "mint")
-            .expect("mint entrypoint");
-        assert_eq!(entry.access_hints_complete, Some(true));
-        assert!(entry.access_hints_skipped.is_empty());
-    }
+        let entry = find_entrypoint(&entrypoints, "mint");
+        assert_access_hints_complete(entry);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_asset_registration_literals() {
+        case manifest_access_set_hints_include_asset_registration_literals => {
         use iroha_data_model::asset::id::{AssetDefinitionId, AssetId};
 
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
@@ -7790,16 +7061,11 @@ kotoage fn main() authorize("AssetAdmin") {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_authority_placeholders() {
+        case manifest_access_set_hints_include_authority_placeholders => {
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let src = format!(
             r#"
@@ -7853,16 +7119,11 @@ kotoage fn main() authorize("AssetAdmin") {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_propagate_context_authority_bindings() {
+        case manifest_access_set_hints_propagate_context_authority_bindings => {
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let source = format!(
             r#"
@@ -7911,21 +7172,16 @@ kotoage fn main() authorize("AssetAdmin") {{
         assert!(!hints.write_keys.contains(&GLOBAL_WILDCARD_KEY.to_string()));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
         assert!(main.read_keys.contains(&AUTHORITY_ACCOUNT_KEY.to_owned()));
         assert!(main.read_keys.contains(&authority_asset));
         assert!(main.write_keys.contains(&authority_asset));
         assert!(main.read_keys.contains(&authority_detail));
         assert!(main.write_keys.contains(&authority_detail));
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_inline_ballot_vendor_payload() {
+        case manifest_access_set_hints_include_inline_ballot_vendor_payload => {
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(include_str!("samples/zk_vote_ballot.ko"))
@@ -7946,20 +7202,16 @@ kotoage fn main() authorize("AssetAdmin") {{
         assert_conservative_ledger_read(&hints.read_keys, &hints.write_keys);
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let demo = entrypoints
-            .iter()
-            .find(|entry| entry.name == "demo")
-            .expect("demo entrypoint");
+        let demo = find_entrypoint(&entrypoints, "demo");
         assert_eq!(demo.access_hints_complete, Some(false));
         assert_eq!(
             demo.access_hints_skipped,
             vec![HINT_SKIP_OPAQUE_ISI.to_owned()],
             "opaque proof envelopes require a conservative read wildcard even when the ballot instruction payload is exact"
         );
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_transfer_domain_literal() {
+        case manifest_access_set_hints_include_transfer_domain_literal => {
         use iroha_data_model::domain::DomainId;
 
         let from_literal = sample_account_literal();
@@ -7982,286 +7234,59 @@ kotoage fn main() authorize("AssetAdmin") {{
         assert!(hints.read_keys.contains(&format!("account:{to}")));
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        let main = find_entrypoint(&entrypoints, "main");
+        assert_access_hints_complete(main);
+            }
+    });
 
-    #[test]
-    fn manifest_access_set_hints_conservatively_serialize_alias_shorthand_account_id() {
+    fn assert_alias_transfer_hints_are_complete(destination: &str) {
         let from_literal = sample_account_literal();
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
+        let source = format!(
             r#"
 seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
+kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: {destination}, asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
 }}
 "#
         );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
+        let (_bytes, manifest) = test_mode_compiler()
+            .compile_source_with_manifest(&source)
             .expect("compile manifest");
         let hints = manifest
             .access_set_hints
             .expect("expected access_set_hints");
         assert_no_global_access_key(&hints.read_keys);
         assert_no_global_access_key(&hints.write_keys);
-
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
+        let main = find_entrypoint(&entrypoints, "main");
         assert_no_global_access_key(&main.read_keys);
         assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
+        assert_access_hints_complete(main);
     }
 
+    #[rustfmt::skip]
+    const ALIAS_TRANSFER_HINT_CASES: &[(&str, &str)] = &[
+        ("manifest_access_set_hints_conservatively_serialize_alias_shorthand_account_id/alias_transfer", r#"AccountId::parse("merchant@paynet")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_invalid_alias_shorthand_account_id_transfer/alias_transfer", r#"AccountId::parse("merchant@")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_alias_shorthand_account_id/alias_transfer", r#"AccountId::parse("merchant@bank.paynet")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_alias_shorthand_account_id_transfer/alias_transfer", r#"AccountId::parse("merchant@bank.")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_resolve_account_alias_builtin_transfer/alias_transfer", r#"ledger::account::resolve_alias("merchant@paynet")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_invalid_resolve_account_alias_builtin_transfer/alias_transfer", r#"ledger::account::resolve_alias("merchant@")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_resolve_account_alias_builtin_transfer/alias_transfer", r#"ledger::account::resolve_alias("merchant@bank.paynet")"#),
+        ("manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_resolve_account_alias_builtin_transfer/alias_transfer", r#"ledger::account::resolve_alias("merchant@bank.")"#),
+    ];
+
     #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_alias_shorthand_account_id_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
+    fn alias_transfer_hint_case_registry() {
+        let mut seen = std::collections::BTreeSet::new();
+        for &(id, destination) in ALIAS_TRANSFER_HINT_CASES {
+            assert!(seen.insert(id), "duplicate alias transfer hint case: {id}");
+            assert_alias_transfer_hints_are_complete(destination);
+        }
     }
 
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_alias_shorthand_account_id()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@bank.paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_alias_shorthand_account_id_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: AccountId::parse("merchant@bank."), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_resolve_account_alias_builtin_transfer() {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_domain_qualified_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@bank.paynet"), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_omit_global_wildcard_for_invalid_domain_qualified_resolve_account_alias_builtin_transfer()
-     {
-        let from_literal = sample_account_literal();
-        let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-        let src = format!(
-            r#"
-seiyaku CompilerFixture {{
-kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: AccountId::parse("{from_literal}"), destination: ledger::account::resolve_alias("merchant@bank."), asset_definition: AssetDefinitionId::parse("{asset_literal}"), amount: 1, dataspace: DataSpaceId::parse("0")); }}
-}}
-"#
-        );
-
-        let compiler = test_mode_compiler();
-        let (_bytes, manifest) = compiler
-            .compile_source_with_manifest(&src)
-            .expect("compile manifest");
-        let hints = manifest
-            .access_set_hints
-            .expect("expected access_set_hints");
-        assert_no_global_access_key(&hints.read_keys);
-        assert_no_global_access_key(&hints.write_keys);
-
-        let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
-        assert_no_global_access_key(&main.read_keys);
-        assert_no_global_access_key(&main.write_keys);
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
-
-    #[test]
-    fn manifest_access_set_hints_preserve_coarse_asset_keys_for_dynamic_asset_contract() {
+    internal_test_registry!(compiler_internal_cases_11 {
+        case manifest_access_set_hints_preserve_coarse_asset_keys_for_dynamic_asset_contract => {
         let src = include_str!("compiler/fixtures/v1/c151.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest) = compiler
@@ -8277,22 +7302,17 @@ kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: Acc
             assert!(hints.write_keys.iter().any(|actual| actual == key));
         }
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
+        let main = find_entrypoint(&entrypoints, "move");
         assert_no_global_access_key(&main.read_keys);
         assert_no_global_access_key(&main.write_keys);
         for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
             assert!(main.read_keys.iter().any(|actual| actual == key));
             assert!(main.write_keys.iter().any(|actual| actual == key));
         }
-        assert_eq!(main.access_hints_complete, Some(true));
-        assert!(main.access_hints_skipped.is_empty());
-    }
+        assert_access_hints_complete(main);
+            },
 
-    #[test]
-    fn manifest_access_set_hints_preserve_global_wildcard_for_opaque_host_calls() {
+        case manifest_access_set_hints_preserve_global_wildcard_for_opaque_host_calls => {
         let src = include_str!("compiler/fixtures/v1/c152.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest) = compiler
@@ -8309,10 +7329,7 @@ kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: Acc
                 .any(|key| key == GLOBAL_WILDCARD_KEY)
         );
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
+        let register = find_entrypoint(&entrypoints, "register");
         assert!(
             register
                 .read_keys
@@ -8327,10 +7344,9 @@ kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: Acc
         );
         assert_eq!(register.access_hints_complete, Some(false));
         assert!(!register.access_hints_skipped.is_empty());
-    }
+            },
 
-    #[test]
-    fn internal_lifecycle_access_derivation_decodes_typed_requests() {
+        case internal_lifecycle_access_derivation_decodes_typed_requests => {
         let code_hash = iroha_crypto::Hash::new(b"kotodama lifecycle access hints");
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
@@ -8424,10 +7440,9 @@ kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: Acc
                 access.writes
             );
         }
-    }
+            },
 
-    #[test]
-    fn ephemeral_u64_nullifier_helper_is_rejected_from_source() {
+        case ephemeral_u64_nullifier_helper_is_rejected_from_source => {
         let src = include_str!("compiler/fixtures/v1/c153.ko");
         let compiler = Compiler::new_with_options(CompilerOptions {
             force_zk: true,
@@ -8444,10 +7459,9 @@ kotoage fn main() authorize("AssetAdmin") {{ ledger::asset::transfer(source: Acc
             !error.contains("E_INTERNAL_BUILTIN"),
             "removed nullifier compiler metadata still influenced resolution: {error}"
         );
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_static_peer_helpers() {
+        case manifest_access_set_hints_include_static_peer_helpers => {
         let public_key = "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774";
         let peer = iroha_data_model::peer::PeerId::from(
             public_key
@@ -8469,55 +7483,42 @@ seiyaku Test {{
             .compile_source_with_manifest(&src)
             .expect("static peer helpers should have complete access hints");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let peers = entrypoints
-            .iter()
-            .find(|entry| entry.name == "peers")
-            .expect("peers entrypoint");
+        let peers = find_entrypoint(&entrypoints, "peers");
         let peer_key = format!("peer:{peer}");
-        assert_eq!(peers.access_hints_complete, Some(true));
-        assert!(peers.access_hints_skipped.is_empty());
+        assert_access_hints_complete(peers);
         assert_no_global_access_key(&peers.read_keys);
         assert_no_global_access_key(&peers.write_keys);
         assert_eq!(peers.read_keys, std::slice::from_ref(&peer_key));
         assert_eq!(peers.write_keys, [peer_key]);
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_subscription_helpers() {
+        case manifest_access_set_hints_include_subscription_helpers => {
         let src = include_str!("compiler/fixtures/v1/c154.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(src)
             .expect("subscription helpers should have complete access hints");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let subscription = entrypoints
-            .iter()
-            .find(|entry| entry.name == "subscription")
-            .expect("subscription entrypoint");
+        let subscription = find_entrypoint(&entrypoints, "subscription");
         let keys = [
             "subscription:trigger_context:bill".to_owned(),
             "subscription:trigger_context:usage".to_owned(),
         ];
-        assert_eq!(subscription.access_hints_complete, Some(true));
-        assert!(subscription.access_hints_skipped.is_empty());
+        assert_access_hints_complete(subscription);
         assert_no_global_access_key(&subscription.read_keys);
         assert_no_global_access_key(&subscription.write_keys);
         assert_eq!(subscription.read_keys, keys);
         assert_eq!(subscription.write_keys, keys);
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_make_adversarial_static_host_payloads_conservative() {
+        case manifest_access_set_hints_make_adversarial_static_host_payloads_conservative => {
         let src = include_str!("compiler/fixtures/v1/c155.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(src)
             .expect("test mode should report incomplete host access hints");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "bad_peer")
-            .expect("entrypoint");
+        let entry = find_entrypoint(&entrypoints, "bad_peer");
         assert_eq!(entry.access_hints_complete, Some(false));
         assert_eq!(
             entry.read_keys,
@@ -8551,10 +7552,9 @@ seiyaku Test {{
             production_entry.access_hints_skipped,
             entry.access_hints_skipped
         );
-    }
+            },
 
-    #[test]
-    fn manifest_trigger_decl_sets_authority() {
+        case manifest_trigger_decl_sets_authority => {
         use iroha_data_model::account::{AccountId, ParsedAccountId};
 
         let authority_literal = sample_account_literal();
@@ -8574,10 +7574,7 @@ seiyaku Test {{
             .compile_source_with_manifest(&src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
+        let run = find_entrypoint(&entrypoints, "run");
         assert_eq!(run.triggers.len(), 1);
         let trigger = &run.triggers[0];
         assert_eq!(trigger.id.to_string(), "wake");
@@ -8589,7 +7586,8 @@ seiyaku Test {{
                     .expect("authority literal"),
             )
         );
-    }
+            }
+    });
 
     #[test]
     fn manifest_trigger_decl_preserves_namespaced_callback() {
@@ -8599,28 +7597,22 @@ seiyaku Test {{
             .compile_source_with_manifest(src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let arm = entrypoints
-            .iter()
-            .find(|entry| entry.name == "arm")
-            .expect("arm entrypoint");
+        let arm = find_entrypoint(&entrypoints, "arm");
         assert_eq!(arm.triggers.len(), 1);
         let callback = &arm.triggers[0].callback;
         assert_eq!(callback.namespace.as_deref(), Some("callee"));
         assert_eq!(callback.entrypoint, "run");
     }
 
-    #[test]
-    fn trigger_callback_dispatches_only_through_cntr_entry_pc() {
+    internal_test_registry!(compiler_internal_cases_12 {
+        case trigger_callback_dispatches_only_through_cntr_entry_pc => {
         let src = include_str!("compiler/fixtures/v1/c157.ko");
         let compiler = Compiler::new();
         let (bytes, manifest) = compiler
             .compile_source_with_manifest(src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
+        let run = find_entrypoint(&entrypoints, "run");
         let parsed = ivm_abi::metadata::ProgramMetadata::parse(&bytes).expect("parse metadata");
         let embedded = parsed
             .contract_interface
@@ -8642,20 +7634,16 @@ seiyaku Test {{
             "raw PC 0 must not dispatch a trigger callback"
         );
         assert_eq!(run.name, "run");
-    }
+            },
 
-    #[test]
-    fn source_order_and_main_name_do_not_select_raw_dispatch() {
+        case source_order_and_main_name_do_not_select_raw_dispatch => {
         let src = include_str!("compiler/fixtures/v1/c158.ko");
         let (bytes, manifest) = Compiler::new()
             .compile_source_with_manifest(src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
         assert_eq!(entrypoints.len(), 3);
-        let main = entrypoints
-            .iter()
-            .find(|entry| entry.name == "main")
-            .expect("main entrypoint");
+        let main = find_entrypoint(&entrypoints, "main");
         assert_eq!(main.name, "main");
 
         let parsed = ivm_abi::metadata::ProgramMetadata::parse(&bytes).expect("parse metadata");
@@ -8714,12 +7702,13 @@ seiyaku Test {{
             instruction::wide::control::HALT,
             "raw PC 0 must not imply a `main` entrypoint"
         );
-    }
+            }
+    });
 
     include!("compiler/tests/staged_mint_access_hints.rs");
 
-    #[test]
-    fn manifest_trigger_decl_lowers_structured_data_filter() {
+    internal_test_registry!(compiler_internal_cases_13 {
+        case manifest_trigger_decl_lowers_structured_data_filter => {
         use iroha_data_model::events::{
             EventFilterBox,
             data::{
@@ -8750,10 +7739,7 @@ seiyaku Test {{
             .compile_source_with_manifest(&src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
+        let run = find_entrypoint(&entrypoints, "run");
         assert_eq!(run.triggers.len(), 1);
         assert_eq!(
             run.triggers[0].filter,
@@ -8763,10 +7749,9 @@ seiyaku Test {{
                     .for_asset_definition(asset_definition),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn manifest_trigger_decl_lowers_structured_data_filters_for_core_families() {
+        case manifest_trigger_decl_lowers_structured_data_filters_for_core_families => {
         use iroha_data_model::{
             DomainId,
             account::{AccountId, ParsedAccountId},
@@ -9009,17 +7994,13 @@ seiyaku Test {{
                 .compile_source_with_manifest(&src)
                 .expect("compile manifest");
             let entrypoints = manifest.entrypoints.expect("entrypoints present");
-            let run = entrypoints
-                .iter()
-                .find(|entry| entry.name == "run")
-                .expect("run entrypoint");
+            let run = find_entrypoint(&entrypoints, "run");
             assert_eq!(run.triggers.len(), 1);
             assert_eq!(run.triggers[0].filter, expected_filter);
         }
-    }
+            },
 
-    #[test]
-    fn manifest_trigger_decl_lowers_pipeline_filter() {
+        case manifest_trigger_decl_lowers_pipeline_filter => {
         use iroha_data_model::events::{
             EventFilterBox,
             pipeline::{BlockEventFilter, BlockStatus, PipelineEventFilterBox},
@@ -9031,10 +8012,7 @@ seiyaku Test {{
             .compile_source_with_manifest(src)
             .expect("compile manifest");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let run = entrypoints
-            .iter()
-            .find(|entry| entry.name == "run")
-            .expect("run entrypoint");
+        let run = find_entrypoint(&entrypoints, "run");
         assert_eq!(run.triggers.len(), 1);
         assert_eq!(
             run.triggers[0].filter,
@@ -9042,10 +8020,9 @@ seiyaku Test {{
                 BlockEventFilter::new().for_status(BlockStatus::Approved),
             ))
         );
-    }
+            },
 
-    #[test]
-    fn access_hint_diagnostics_report_isi_wildcards() {
+        case access_hint_diagnostics_report_isi_wildcards => {
         let src = include_str!("compiler/fixtures/v1/c162.ko");
         let compiler = test_mode_compiler();
         let (_bytes, _manifest, diag) = compiler
@@ -9053,10 +8030,9 @@ seiyaku Test {{
             .expect("compile manifest");
         assert!(diag.isi_wildcards > 0);
         assert_eq!(diag.state_wildcards, 0);
-    }
+            },
 
-    #[test]
-    fn access_hint_diagnostics_report_literal_trigger_spec_decode_failures() {
+        case access_hint_diagnostics_report_literal_trigger_spec_decode_failures => {
         let src = include_str!("compiler/fixtures/v1/c163.ko");
         let compiler = test_mode_compiler();
         let (_bytes, manifest, diag) = compiler
@@ -9068,29 +8044,22 @@ seiyaku Test {{
         assert!(!diag.is_empty());
 
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
+        let register = find_entrypoint(&entrypoints, "register");
         assert_eq!(register.access_hints_complete, Some(false));
         assert_eq!(
             register.access_hints_skipped,
             vec![HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE.to_string()]
         );
-    }
+            },
 
-    #[test]
-    fn production_accepts_dynamic_state_path_access_fallback() {
+        case production_accepts_dynamic_state_path_access_fallback => {
         let src = include_str!("compiler/fixtures/v1/c164.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(src)
             .expect("dynamic state fallback should be deployable in production");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let read = entrypoints
-            .iter()
-            .find(|entry| entry.name == "read")
-            .expect("read entrypoint");
+        let read = find_entrypoint(&entrypoints, "read");
         assert_no_global_access_key(&read.read_keys);
         assert_no_global_access_key(&read.write_keys);
         assert!(read.read_keys.iter().any(|key| key == STATE_WILDCARD_KEY));
@@ -9100,10 +8069,9 @@ seiyaku Test {{
             read.access_hints_skipped,
             vec![HINT_SKIP_DYNAMIC_STATE_PATH.to_string()]
         );
-    }
+            },
 
-    #[test]
-    fn production_rejects_literal_trigger_spec_decode_failures_with_hint() {
+        case production_rejects_literal_trigger_spec_decode_failures_with_hint => {
         let src = include_str!("compiler/fixtures/v1/c165.ko");
         let compiler = Compiler::new();
         let err = compiler
@@ -9111,10 +8079,9 @@ seiyaku Test {{
             .expect_err("production should reject undecodable literal trigger specs");
         assert!(err.contains("E_ACCESS_INCOMPLETE"));
         assert!(err.contains(HINT_SKIP_LITERAL_TRIGGER_SPEC_DECODE));
-    }
+            },
 
-    #[test]
-    fn production_rejects_raw_call_contract_surface() {
+        case production_rejects_raw_call_contract_surface => {
         let src = include_str!("compiler/fixtures/v1/c166.ko");
         let error = Compiler::new()
             .compile_source_with_manifest(src)
@@ -9123,10 +8090,9 @@ seiyaku Test {{
             error.contains("K1001") || error.contains("unknown function or builtin"),
             "{error}"
         );
-    }
+            },
 
-    #[test]
-    fn production_contract_invoke_quantity2_is_typed_and_conservative() {
+        case production_contract_invoke_quantity2_is_typed_and_conservative => {
         let src = include_str!("compiler/fixtures/v1/c167.ko");
         let (bytes, manifest) = Compiler::new()
             .compile_source_with_manifest(src)
@@ -9155,10 +8121,9 @@ seiyaku Test {{
             entry.access_hints_skipped,
             [HINT_SKIP_CONTRACT_CALL_TARGET.to_owned()]
         );
-    }
+            },
 
-    #[test]
-    fn production_contract_invoke_quantity2_rejects_dynamic_schema_selectors() {
+        case production_contract_invoke_quantity2_rejects_dynamic_schema_selectors => {
         for (source_fragment, expected) in [
             (
                 "entrypoint: selector, returns: \"quantity\"",
@@ -9192,20 +8157,16 @@ seiyaku Test {{
                 .expect_err("dynamic or unsupported nested-call schema must fail closed");
             assert!(error.contains(expected), "{error}");
         }
-    }
+            },
 
-    #[test]
-    fn production_accepts_opaque_isi_access_fallback() {
+        case production_accepts_opaque_isi_access_fallback => {
         let src = include_str!("compiler/fixtures/v1/c168.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
             .compile_source_with_manifest(src)
             .expect("opaque ISI fallback should be deployable in production");
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let register = entrypoints
-            .iter()
-            .find(|entry| entry.name == "register")
-            .expect("register entrypoint");
+        let register = find_entrypoint(&entrypoints, "register");
         assert!(
             register
                 .read_keys
@@ -9223,10 +8184,9 @@ seiyaku Test {{
             register.access_hints_skipped,
             vec![HINT_SKIP_OPAQUE_ISI.to_string()]
         );
-    }
+            },
 
-    #[test]
-    fn production_preserves_dynamic_asset_definition_transfer_coarse_hints() {
+        case production_preserves_dynamic_asset_definition_transfer_coarse_hints => {
         let src = include_str!("compiler/fixtures/v1/c169.ko");
 
         let compiler = Compiler::new();
@@ -9241,22 +8201,17 @@ seiyaku Test {{
             assert!(hints.write_keys.iter().any(|actual| actual == key));
         }
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let move_entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
+        let move_entry = find_entrypoint(&entrypoints, "move");
         assert_no_global_access_key(&move_entry.read_keys);
         assert_no_global_access_key(&move_entry.write_keys);
         for key in [super::ASSET_WILDCARD_KEY, super::ASSET_DEF_WILDCARD_KEY] {
             assert!(move_entry.read_keys.iter().any(|actual| actual == key));
             assert!(move_entry.write_keys.iter().any(|actual| actual == key));
         }
-        assert_eq!(move_entry.access_hints_complete, Some(true));
-        assert!(move_entry.access_hints_skipped.is_empty());
-    }
+        assert_access_hints_complete(move_entry);
+            },
 
-    #[test]
-    fn production_accepts_fixed_asset_dynamic_account_transfer_hints() {
+        case production_accepts_fixed_asset_dynamic_account_transfer_hints => {
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let src = format!(
             r#"
@@ -9302,16 +8257,11 @@ seiyaku Test {{
                 .contains(&format!("asset_def:{asset_literal}"))
         );
         let entrypoints = manifest.entrypoints.expect("entrypoints present");
-        let move_entry = entrypoints
-            .iter()
-            .find(|entry| entry.name == "move")
-            .expect("move entrypoint");
-        assert_eq!(move_entry.access_hints_complete, Some(true));
-        assert!(move_entry.access_hints_skipped.is_empty());
-    }
+        let move_entry = find_entrypoint(&entrypoints, "move");
+        assert_access_hints_complete(move_entry);
+            },
 
-    #[test]
-    fn production_propagates_asset_definition_helper_return_into_access_hints() {
+        case production_propagates_asset_definition_helper_return_into_access_hints => {
         let asset_literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let src = format!(
             r#"
@@ -9356,20 +8306,18 @@ seiyaku Test {{
                 .write_keys
                 .contains(&format!("asset_def:{asset_literal}"))
         );
-    }
+            },
 
-    #[test]
-    fn explicit_global_wildcards_are_rejected() {
+        case explicit_global_wildcards_are_rejected => {
         let src = include_str!("compiler/fixtures/v1/c170.ko");
         let compiler = Compiler::new();
         let err = compiler
             .compile_source_with_manifest(src)
             .expect_err("manual access hints should be rejected");
         assert!(err.contains("access metadata is generated by the compiler"));
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_rejects_explicit_access() {
+        case manifest_access_set_hints_rejects_explicit_access => {
         let account_literal = sample_account_literal();
         let account_key = format!("account:{account_literal}");
         let src = format!(
@@ -9393,10 +8341,9 @@ seiyaku Test {{
             .compile_source_with_manifest(&src)
             .expect_err("manual access hints should be rejected");
         assert!(err.contains("access metadata is generated by the compiler"));
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_literal_map_keys() {
+        case manifest_access_set_hints_include_literal_map_keys => {
         let src = include_str!("compiler/fixtures/v1/c171.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -9408,10 +8355,9 @@ seiyaku Test {{
         let literal_key = canonical_numeric_state_key("Foo", ir::DataRefKind::Int, "1");
         assert_eq!(hints.read_keys, vec![literal_key.clone()]);
         assert_eq!(hints.write_keys, vec![literal_key]);
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_use_norito_i64_for_bool_map_keys() {
+        case manifest_access_set_hints_use_norito_i64_for_bool_map_keys => {
         let src = include_str!("compiler/fixtures/v1/c172.ko");
         let (_bytes, manifest) = Compiler::new()
             .compile_source_with_manifest(src)
@@ -9421,10 +8367,9 @@ seiyaku Test {{
         let literal_key = format!("state:Foo/{}", hex::encode(encoded));
         assert!(hints.read_keys.contains(&literal_key), "{hints:?}");
         assert!(hints.write_keys.contains(&literal_key), "{hints:?}");
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_support_canonical_quantity_map_keys() {
+        case manifest_access_set_hints_support_canonical_quantity_map_keys => {
         let src = include_str!("compiler/fixtures/v1/c173.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -9443,10 +8388,9 @@ seiyaku Test {{
             1,
             "7.00 and 7 must canonicalize to the same quantity key"
         );
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_literal_pointer_map_keys() {
+        case manifest_access_set_hints_include_literal_pointer_map_keys => {
         let src = include_str!("compiler/fixtures/v1/c174.ko");
         let compiler = Compiler::new();
         let (_bytes, manifest) = compiler
@@ -9462,10 +8406,9 @@ seiyaku Test {{
         let expected = format!("state:{path}");
         assert!(hints.read_keys.contains(&expected));
         assert!(hints.write_keys.contains(&expected));
-    }
+            },
 
-    #[test]
-    fn manifest_access_set_hints_include_create_trigger() {
+        case manifest_access_set_hints_include_create_trigger => {
         use std::str::FromStr;
 
         use iroha_data_model::{
@@ -9512,30 +8455,27 @@ seiyaku Test {{
         assert!(hints.read_keys.contains(&trigger_key));
         assert!(hints.write_keys.contains(&trigger_key));
         assert!(hints.write_keys.contains(&repetitions_key));
-    }
+            },
 
-    #[test]
-    fn state_path_for_norito_key_uses_reversible_canonical_hex() {
+        case state_path_for_norito_key_uses_reversible_canonical_hex => {
         let base = "Map";
         let raw = "0x6162";
         assert_eq!(
             super::state_path_for_norito_key(base, raw).as_deref(),
             Some("Map/6162")
         );
-    }
+            },
 
-    #[test]
-    fn state_codegen_rejects_legacy_name_literal_carrier() {
+        case state_codegen_rejects_legacy_name_literal_carrier => {
         let path = ir::Temp(0);
         let strings = HashMap::from([((0, path), "legacy".to_owned())]);
         let kinds = HashMap::from([((0, path), ir::DataRefKind::Name)]);
         let error = super::state_path_literal_data_key(0, path, &strings, &kinds)
             .expect_err("Name must not remain a state-path carrier");
         assert!(error.contains("expected NoritoBytes(StatePath)"), "{error}");
-    }
+            },
 
-    #[test]
-    fn entry_spills_use_stack_frame() {
+        case entry_spills_use_stack_frame => {
         // The compiler pipeline may use a few MiB of stack in debug builds; run this test on a
         // larger stack so it doesn't depend on the test harness' thread stack size.
         std::thread::Builder::new()
@@ -9575,7 +8515,8 @@ seiyaku Test {{
             .expect("spawn large-stack test thread")
             .join()
             .expect("test thread panicked");
-    }
+            }
+    });
 }
 
 /// Convenience wrapper for encoding `rd = rs1 + rs2` using the canonical wide layout.
@@ -9703,8 +8644,8 @@ pub fn encode_jal(rd: u8, imm: i32) -> Result<u32, String> {
 mod test_mode_tests {
     use super::*;
 
-    #[test]
-    fn production_mode_rejects_test_functions_instead_of_stripping_them() {
+    internal_test_registry!(compiler_internal_cases_14 {
+        case production_mode_rejects_test_functions_instead_of_stripping_them => {
         let src = include_str!("compiler/fixtures/v1/c175.ko");
 
         let production = Compiler::new_with_options(CompilerOptions::default());
@@ -9767,10 +8708,9 @@ mod test_mode_tests {
             production_metadata.contract_interface.is_some(),
             "production contracts must retain their CNTR interface"
         );
-    }
+            },
 
-    #[test]
-    fn test_mode_public_entrypoints_report_the_injected_override_state_read() {
+        case test_mode_public_entrypoints_report_the_injected_override_state_read => {
         let test_mode = Compiler::new_with_options(CompilerOptions {
             mode: CompilerMode::Test,
             ..CompilerOptions::default()
@@ -9793,10 +8733,9 @@ mod test_mode_tests {
         );
         assert!(run.write_keys.is_empty());
         assert_eq!(run.access_hints_complete, Some(true));
-    }
+            },
 
-    #[test]
-    fn production_rejects_tests_before_resolving_test_only_helpers() {
+        case production_rejects_tests_before_resolving_test_only_helpers => {
         let test_only_call_src = include_str!("compiler/fixtures/v1/c176.ko");
 
         let production = Compiler::new_with_options(CompilerOptions::default());
@@ -9819,7 +8758,8 @@ mod test_mode_tests {
             error.contains("unknown function or builtin `require_authority`"),
             "unexpected error: {error}"
         );
-    }
+            }
+    });
 
     #[test]
     fn test_mode_helpers_emit_private_scallx_syscalls() {
@@ -9866,8 +8806,8 @@ mod test_mode_tests {
         }
     }
 
-    #[test]
-    fn implicit_first_release_prelude_helpers_fail_closed() {
+    internal_test_registry!(compiler_internal_cases_15 {
+        case implicit_first_release_prelude_helpers_fail_closed => {
         for (name, call) in [
             (
                 "require_authority",
@@ -9893,10 +8833,9 @@ mod test_mode_tests {
                 "unexpected error for {name}: {error}"
             );
         }
-    }
+            },
 
-    #[test]
-    fn decimal_operators_use_extended_nominal_syscalls() {
+        case decimal_operators_use_extended_nominal_syscalls => {
         let source = include_str!("compiler/fixtures/v1/c178.ko");
         let code = Compiler::new()
             .compile_source(source)
@@ -9912,7 +8851,8 @@ mod test_mode_tests {
                 "missing extended decimal syscall {syscall:#x}"
             );
         }
-    }
+            }
+    });
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -10006,8 +8946,8 @@ mod test_mode_tests {
         );
     }
 
-    #[test]
-    fn ordinary_struct_entrypoint_names_come_from_the_exact_abi_schema() {
+    internal_test_registry!(compiler_internal_cases_16 {
+        case ordinary_struct_entrypoint_names_come_from_the_exact_abi_schema => {
         let source = include_str!("compiler/fixtures/v1/c180.ko");
         let artifact = Compiler::new()
             .compile_source(source)
@@ -10057,10 +8997,9 @@ mod test_mode_tests {
             entrypoint.return_type.as_deref(),
             Some(return_type.as_str())
         );
-    }
+            },
 
-    #[test]
-    fn quantity_div_round_uses_one_extended_nominal_syscall() {
+        case quantity_div_round_uses_one_extended_nominal_syscall => {
         let source = include_str!("compiler/fixtures/v1/c181.ko");
         let code = Compiler::new()
             .compile_source(source)
@@ -10074,7 +9013,8 @@ mod test_mode_tests {
             1,
             "dynamic rounded division must lower to one extended quantity syscall"
         );
-    }
+            }
+    });
 
     #[test]
     fn manifest_state_descriptors_use_canonical_type_names() {
@@ -10129,8 +9069,8 @@ mod test_mode_tests {
         source
     }
 
-    #[test]
-    fn compiler_enforces_the_exact_runtime_state_schema_node_limit() {
+    internal_test_registry!(compiler_internal_cases_17 {
+        case compiler_enforces_the_exact_runtime_state_schema_node_limit => {
         Compiler::new()
             .compile_source(&wide_durable_state_source(
                 ivm_abi::state_value::MAX_STATE_VALUE_NODES - 1,
@@ -10150,10 +9090,9 @@ mod test_mode_tests {
             ),
             "unexpected compiler error: {error}"
         );
-    }
+            },
 
-    #[test]
-    fn used_state_reports_the_exact_runtime_schema_limit_before_lowering() {
+        case used_state_reports_the_exact_runtime_schema_limit_before_lowering => {
         let error = Compiler::new()
             .compile_source(&wide_durable_state_source(
                 ivm_abi::state_value::MAX_STATE_VALUE_NODES,
@@ -10170,10 +9109,9 @@ mod test_mode_tests {
             !error.contains("durable state value is not encodable"),
             "the generic lowering error must not hide the exact CNTR limit: {error}"
         );
-    }
+            },
 
-    #[test]
-    fn lowering_time_abi_schemas_ignore_ambient_norito_flags() {
+        case lowering_time_abi_schemas_ignore_ambient_norito_flags => {
         let source = include_str!("compiler/fixtures/v1/c183.ko");
         let canonical = {
             let _ambient =
@@ -10283,10 +9221,9 @@ mod test_mode_tests {
             )
             .is_ok()
         }));
-    }
+            },
 
-    #[test]
-    fn contract_identity_is_preserved_in_artifact_and_manifest() {
+        case contract_identity_is_preserved_in_artifact_and_manifest => {
         let source = include_str!("compiler/fixtures/v1/c184.ko");
 
         let (artifact, manifest) = Compiler::new()
@@ -10299,10 +9236,9 @@ mod test_mode_tests {
 
         assert_eq!(interface.seiyaku_name, "Treasury");
         assert_eq!(manifest.seiyaku_name.as_deref(), Some("Treasury"));
-    }
+            },
 
-    #[test]
-    fn user_facing_type_first_counter_example_compiles_as_a_complete_contract() {
+        case user_facing_type_first_counter_example_compiles_as_a_complete_contract => {
         let source = include_str!("compiler/fixtures/v1/c185.ko");
 
         let (artifact, manifest) = Compiler::new()
@@ -10340,10 +9276,9 @@ mod test_mode_tests {
         );
         assert_eq!(manifest.seiyaku_name.as_deref(), Some("Counter"));
         assert!(manifest.abi_hash.is_some());
-    }
+            },
 
-    #[test]
-    fn leaf_identity_emits_no_frame_or_stack_traffic() {
+        case leaf_identity_emits_no_frame_or_stack_traffic => {
         let source = include_str!("compiler/fixtures/v1/c186.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10372,10 +9307,9 @@ mod test_mode_tests {
             instruction::wide::opcode(word),
             instruction::wide::control::JALR
         );
-    }
+            },
 
-    #[test]
-    fn call_local_values_avoid_callee_save_and_spill_stack_traffic() {
+        case call_local_values_avoid_callee_save_and_spill_stack_traffic => {
         let source = include_str!("compiler/fixtures/v1/c187.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10413,10 +9347,9 @@ mod test_mode_tests {
             .filter(|word| instruction::wide::opcode(**word) == instruction::wide::memory::STORE64)
             .count();
         assert_eq!((loads, stores), (1, 1), "{words:08x?}");
-    }
+            },
 
-    #[test]
-    fn whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers() {
+        case whole_program_dce_removes_unused_private_code_and_extra_dispatch_wrappers => {
         let source = include_str!("compiler/fixtures/v1/c188.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10469,10 +9402,9 @@ mod test_mode_tests {
             1 + function_words + 2 * entrypoint_count,
             "code must contain only PC-zero HALT, reachable function bodies, and one call/HALT dispatch wrapper per public entrypoint"
         );
-    }
+            },
 
-    #[test]
-    fn whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets() {
+        case whole_program_dce_preserves_lifecycle_trigger_helpers_and_cntr_targets => {
         let source = include_str!("compiler/fixtures/v1/c189.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10561,10 +9493,9 @@ mod test_mode_tests {
                 instruction::wide::control::HALT
             );
         }
-    }
+            },
 
-    #[test]
-    fn split_spill_cluster_reloads_once_and_reuses_a_real_register() {
+        case split_spill_cluster_reloads_once_and_reuses_a_real_register => {
         let source = include_str!("compiler/fixtures/v1/c190.ko");
 
         let parsed = crate::parser::parse(source).expect("parse split-spill fixture");
@@ -10656,10 +9587,9 @@ mod test_mode_tests {
             arithmetic_uses >= 3,
             "the split register must feed every clustered checked numeric syscall: {words:08x?}"
         );
-    }
+            },
 
-    #[test]
-    fn structured_branches_use_two_words_and_fuse_signed_comparisons() {
+        case structured_branches_use_two_words_and_fuse_signed_comparisons => {
         let source = include_str!("compiler/fixtures/v1/c191.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10756,10 +9686,9 @@ mod test_mode_tests {
             }),
             "the fused scalar comparison must not also materialize an SLT boolean: {copied_length:08x?}"
         );
-    }
+            },
 
-    #[test]
-    fn compact_branch_layout_splits_merge_heavy_and_backward_edges() {
+        case compact_branch_layout_splits_merge_heavy_and_backward_edges => {
         let branch = |label, then_bb, else_bb| ir::BasicBlock {
             label: ir::Label(label),
             instrs: Vec::new(),
@@ -10838,10 +9767,9 @@ mod test_mode_tests {
             backward_only.blocks[2].terminator,
             ir::Terminator::Jump(ir::Label(0))
         );
-    }
+            },
 
-    #[test]
-    fn valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words() {
+        case valid_many_diamond_and_bounded_backedge_sources_keep_conditionals_two_words => {
         let mut source = String::from(include_str!("compiler/fixtures/v1/c192.ko"));
         for value in 1..=64 {
             source.push_str(&format!(
@@ -10894,10 +9822,9 @@ mod test_mode_tests {
             }
             assert!(conditional_count > 0, "{name} must retain conditional CFGs");
         }
-    }
+            },
 
-    #[test]
-    fn compile_report_excludes_dead_and_unreachable_instructions() {
+        case compile_report_excludes_dead_and_unreachable_instructions => {
         let source = include_str!("compiler/fixtures/v1/c194.ko");
 
         let (artifact, _manifest, report) = Compiler::new()
@@ -10919,10 +9846,9 @@ mod test_mode_tests {
             answer.bytecode_words, 2,
             "only the returned literal load and leaf return should remain; report={answer:?}; words={words:08x?}"
         );
-    }
+            },
 
-    #[test]
-    fn compile_report_sidecars_are_hash_bound_and_preserve_locations() {
+        case compile_report_sidecars_are_hash_bound_and_preserve_locations => {
         let source = include_str!("compiler/fixtures/v1/c195.ko");
         let (_artifact, _manifest, mut report) = Compiler::new()
             .compile_source_with_manifest_and_report(source)
@@ -10985,10 +9911,9 @@ mod test_mode_tests {
             Some("contracts/sidecar.ko")
         );
         assert!(budget["entries"][0]["line"].as_u64().is_some());
-    }
+            },
 
-    #[test]
-    fn legacy_source_facade_cannot_bypass_canonical_resolution_audits() {
+        case legacy_source_facade_cannot_bypass_canonical_resolution_audits => {
         let source = include_str!("compiler/fixtures/v1/c196.ko");
         let compiler = Compiler::new();
         let diagnostics = crate::session::CompilerSession::new(compiler.opts.clone())
@@ -11017,7 +9942,8 @@ mod test_mode_tests {
             diagnostics.render_human(),
             "the convenience facade must preserve the canonical structured diagnostic"
         );
-    }
+            }
+    });
 }
 
 impl Compiler {

@@ -74,6 +74,29 @@ def test_unknown_manifest_key_fails_closed(tmp_path: Path) -> None:
         checker.validate_manifest(tmp_path, copied_manifest)
 
 
+def test_historical_manifest_identity_fails_closed(tmp_path: Path) -> None:
+    copied_manifest = _copy_fixture_tree(tmp_path)
+    payload = json.loads(copied_manifest.read_text(encoding="utf-8"))
+    payload["fixtures_sha256"] = "0" * 64
+    copied_manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(checker.ValidationError, match="manifest byte identity"):
+        checker.validate_manifest(tmp_path, copied_manifest)
+
+
+def test_live_retained_template_inventory_fails_closed(tmp_path: Path) -> None:
+    copied_manifest = _copy_fixture_tree(tmp_path)
+    compiler = tmp_path / "crates/kotodama_lang/src/compiler.rs"
+    compiler.write_text(
+        compiler.read_text(encoding="utf-8")
+        + '\nconst _UNREVIEWED_TEMPLATE: &str = r#"\nunreviewed\n"#;\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(checker.ValidationError, match="live retained multiline"):
+        checker.validate_manifest(tmp_path, copied_manifest)
+
+
 def test_repository_paths_cannot_escape_the_root() -> None:
     with pytest.raises(checker.ValidationError, match="repository-relative"):
         checker._relative_path("../escape.ko", "test.path")

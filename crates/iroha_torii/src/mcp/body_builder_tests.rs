@@ -58,8 +58,14 @@ fn build_accounts_onboard_plan_body_accepts_only_secret_free_intent() {
 
 #[test]
 fn sponsored_onboarding_plan_is_read_only_and_apply_is_write() {
-    assert_eq!(iroha_accounts_onboard_plan_tool().effect, ToolEffect::Read);
-    assert_eq!(iroha_accounts_onboard_tool().effect, ToolEffect::Write);
+    assert_eq!(
+        static_manual_tool_for_test("iroha.accounts.onboard.plan").effect,
+        ToolEffect::Read
+    );
+    assert_eq!(
+        static_manual_tool_for_test("iroha.accounts.onboard").effect,
+        ToolEffect::Write
+    );
 }
 
 #[test]

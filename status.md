@@ -1,6 +1,162 @@
 # Status
 
-Last updated: 2026-08-12
+Last updated: 2026-08-15
+
+## 2026-08-15 Build-efficiency source closeout
+
+- The immutable 5,067,263-line first-party Rust provenance baseline now closes
+  at 4,523,486 lines: a 543,777-line reduction and 16,514 lines of headroom
+  below the mandatory 4,540,000 ceiling. `ci/source_file_budget.json` retains
+  the fixed baseline, 4,540,000 closeout ceiling, and 4,500,000 non-blocking
+  working target; its no-growth ratchet has converged to 4,540,000. The strict
+  objective report has zero findings, and both PR and exact-SHA release
+  workflows require it.
+- The reviewed conflict reconciliation carries current production semantics
+  through `c2599ce52c4f66162bbebfb99961e04c63b10410` while retaining the compact,
+  source-bound test layouts. It restores the upstream bounded-I/O, canonical
+  validation, staking-ownership, Torii authentication/routing, Sumeragi
+  split-parent, and query-current-memory seams; retires unreachable MKHE and
+  confidential-spool implementations; and reauthenticates changed assertion
+  streams and logical registries. These are static/source results only—the
+  authenticated Cargo and runtime qualifications below remain outstanding.
+- Source-bound registries preserve the final high-volume test closures without
+  Rust file splitting. In particular, Kura authenticates 868 accepted logical
+  cases from 869 current cases, 4,301 assertions, 223 exact operational libtest
+  selector identifiers, six byte-literal source-inspected wrappers, all 87
+  source owners, and a 50,427-line reduction. The SoraFS reputation runtime
+  authenticates 70 cases, 767 ordered
+  outcomes, all recursive companions and production residual, and a 3,665-line
+  reduction. Dedicated mutation suites, macro-shape checks, rustfmt, source
+  replay, workflow-contract tests, YAML parsing, and diff hygiene pass.
+- The original dirty donor is now sealed independently rather than inferred
+  from its branch name: `ci/build_efficiency_donor_provenance.json` pins donor
+  HEAD `d130c985b46ff8beb99c20b25b36bbdeb506e4c9`, all 13,420 paths,
+  311,323,398 bytes, 719 deletions, and aggregate SHA-256
+  `bfa44a295e8ea51906205e4510f2a1b2b3e474989d6f7dbd513ebb4b206a03dc`.
+  The execution-free guard validates the frozen manifest without requiring the
+  donor checkout and can additionally compare a live donor read-only.
+- The execution-free dependency graph, feature-hygiene and target-inventory
+  ratchets pass. Cargo-bearing build, test, Clippy and coverage lanes are wired
+  through cross-platform authenticated runners that fetch one immutable
+  lock/offline-cache artifact, verify the qualification and full cache tree,
+  use a private offline copy and clean exact-commit source snapshot, and seal
+  pre/post evidence. They remain deliberately fail-closed because the
+  independently reviewed external Cargo v4 lock/cache bundle, exact manifest
+  digest, numeric artifact identity and reviewer fields in
+  `ci/authenticated_cargo_lock.json` are still pending. Independently reviewed
+  schema-v3 compile-unit baselines and schema-v4 cold/warm profile evidence are
+  pending as well. No local `Cargo.lock` was generated or trusted, and this
+  closeout does not claim Rust compilation, compiler-work reduction, runtime
+  performance, or runtime qualification before those operator steps.
+- The authenticated corridor now fails closed on missing evidence, streams the
+  reviewed lock/cache artifact through bounded temporary files, binds Windows
+  qualification bytes to the exact commit/index entry, and authenticates every
+  Rustup-selected supplemental tool used by format, Clippy, documentation and
+  coverage lanes. The four PR prebuilt executables carry a canonical manifest
+  that pins their byte hashes, source commit and exact lock/cache qualification;
+  every consumer verifies it before execution. Compile-unit baseline review is
+  likewise a two-pass flow whose qualifier downloads the real numeric Actions
+  artifact and rejects a local ZIP paired with an unrelated coordinate.
+- Qualifying the ordinary workspace lock and compile-unit records is necessary
+  but does not by itself make either workflow green. The PR Sumeragi formal
+  lane now has an execution-free pending adapter that authenticates its exact
+  generated manifest, independent harness lock, and checked repository tool
+  pins, retains blocker evidence, and starts no formal tool or Cargo process.
+  Its new deterministic qualifier derives the complete clean-source identity,
+  packages and reauthenticates the formal workspace, normalized cache, pinned
+  Rustup tree and formal-tool payloads, and binds the real downloaded numeric
+  Actions artifact to an exclusive external candidate. No reviewed payload or
+  candidate is claimed here. The reviewed data-only handoff preparer now keeps
+  formal Q outside its measured source to avoid self-reference, authenticates
+  a disjoint audited control checkout C and measured source checkout S, and
+  exclusively publishes into a private `0700` output parent. The receipt keeps
+  `kernel_write_isolation_unavailable` and every activity flag false; a private
+  isolated exact-source executor is still required before the checked adapter
+  may accept `qualified`. The separate
+  `.github/workflows/nightly_sumeragi_formal.yml` lane remains diagnostic and
+  non-qualifying because it installs and runs tools outside the authenticated
+  pending corridor. The release fuzz
+  lane now has a distinct pending schema and
+  execution-free preflight for nightly-2025-05-08/cargo-fuzz 0.13.2. It pins
+  the two excluded manifests and twelve-target inventory, reserves null
+  identities for both v4 locks, normalized cache, complete Rustup nightly tree,
+  embedded Cargo/rustc/rustdoc, Rustup and cargo-fuzz executables, source
+  manifest, numeric artifact and reviewer, and retains evidence with every
+  artifact/tool/network/workload flag false. The workflow proves exact HEAD,
+  workflow SHA and a clean checkout first; no Cargo install or fuzz tool can be
+  reached. The execution-free qualifier now derives the full exact clean-source
+  identity through the shared source helper, deterministically packages the
+  fixed locks/cache/toolchain/tool layout, downloads the real sole-member
+  numeric Actions artifact, reauthenticates it through a reusable inspector,
+  and exclusively emits a schema-closed external candidate. It has static
+  coverage for deterministic build/inspection identity, bounded archive shape,
+  candidate closure, exact-coordinate download, and source dirty/untracked,
+  wrong-commit, gitlink, hard-link, and mutation cases. No reviewed payload,
+  artifact coordinate, reviewer decision, or qualified checked record is
+  claimed. The same reviewed preparer now applies the external-Q/self-reference
+  and disjoint C/S custody model to fuzz, binds selected source blobs, and emits
+  only a private `0700` blocked receipt with all activity flags false. A
+  `qualified` record remains explicitly unsupported by the runner until the
+  exact-source offline executor with
+  extraction/source/tool/target/transcript checkpoints is independently
+  implemented and reviewed. The two PR Nexus jobs now share
+  an execution-free pending preflight that authenticates distinct
+  cross-dataspace and cross-lane source inventories and suite contracts, emits
+  separate blocker evidence with all execution flags false, and rejects a
+  qualified state. Its schema-v2 input qualifier now builds and inspects two
+  deterministic suite-specific lock/cache/Rust-toolchain bundles, authenticates
+  their distinct numeric `hyperledger/iroha` artifact coordinates, and emits a
+  shared external candidate while leaving execution unreachable. A separate
+  data-only preparer now keeps that external qualification Q out of the source
+  tree to avoid self-reference, authenticates a disjoint audited control
+  checkout C and measured source checkout S, and emits an exclusive blocked
+  handoff for either suite. The handoff retains
+  `kernel_write_isolation_unavailable` with every execution flag false;
+  independently reviewed payloads, a successor isolation-attested schema and
+  distinct disposable exact-source executors are required before either Nexus
+  suite may run. The checked record remains pending and the jobs still reject
+  `qualified`. Those four jobs remain explicit
+  unconditional fail-closed gates rather than silently running outside the
+  authenticated corridor. The current workflows
+  also capture only one cold compile-unit report per lane; the performance
+  claim remains pending the separately required alternating
+  three-cold/three-warm, four-lane baseline and candidate comparison.
+- Representative consensus release coverage is now explicit rather than
+  inferred from the workspace test lane. The authenticated runner has a fixed,
+  mutually exclusive `four-validator-release-v1` suite: one exact-commit
+  snapshot/cache/Rustup/HOME/tmp/target lifecycle performs three release
+  program builds and two JSON no-run test builds, seals three programs plus two
+  test harnesses into a held read-only executable bundle, then makes twelve
+  bounded direct harness invocations for the exact three autoscale/recovery
+  tests and rotating-validator Native AMX test. Its release-only environment
+  requires four-validator NPoS, DA/RBC, real network startup, no reentrant
+  builds, one test thread, and exact 4 passed / 0 failed / 0 skipped transcript
+  evidence; source, lock, cache, tool, snapshot, target, bundle and executable
+  identities are checked across a chained boundary receipt. The execution-free
+  preflight and workflow remain blocked before Cargo/network while the reviewed
+  external lock/cache qualification is pending. This is runnable machinery,
+  not a runtime pass.
+- The intended four-lane performance comparison now has a fixed 48-capture
+  baseline/candidate cold/warm schedule, role-specific reviewed Cargo caches,
+  retained cold-to-warm state receipts, and a strict structural comparator.
+  It is intentionally not executable as qualifying evidence yet: after
+  strictly loading both qualification records, the runner stops before host
+  discovery, filesystem traversal, session creation, or Cargo with
+  `profile_evidence.kernel_write_isolation_unavailable`. A same-UID build
+  child could otherwise transiently rewrite authenticated source, tools, or
+  dependencies and restore them before parent-side hashes are checked.
+  Schema-v4 comparisons therefore remain `valid: false` until a separately
+  reviewed Linux subreaper/dumpability/Landlock/seccomp boundary is implemented
+  and authenticated; no cold/warm performance or RSS claim is made.
+- The execution-disabled Linux v1 contract and pending record now reserve
+  provision/request/entry/terminal shapes, but provide no authority, C helper,
+  rootfs, or workflow integration. The fake exact-source worker and fixed
+  Sumeragi formal plan are library/test-only: they have no CLI, process
+  launcher, or realm implementation, and current v1 handoffs never execute
+  them. Static mutation coverage is required exactly once in the PR and release
+  Python suites. Production remains blocked pending a prebuilt independently
+  reviewed Linux helper/rootfs and atomic durable successor authority; no job,
+  import, download, or execution path was wired.
 
 ## 2026-08-12 Sumeragi opened WAL-directory capability
 
@@ -366,11 +522,10 @@ Last updated: 2026-08-12
   signed release candidate.
 - Reproducible profiling, dependency-budget, compile-unit, aggregate source,
   generated-asset, and Kotodama fixture guards are now wired into the source-only
-  CI surface. The aggregate Rust baseline remains the task-start revision at
-  5,067,263 lines, with the mandatory ten-percent ceiling at 4,560,536. The
-  current tree is 5,014,603 lines, a 52,660-line reduction, and the ratchet is
-  pinned to that exact value. The objective is not complete: 454,067 additional
-  lines must be removed without weakening required behavior.
+  CI surface. At this 2026-08-12 checkpoint, the aggregate Rust baseline was
+  5,067,263 lines, the then-current tree was 5,014,603 lines, and the objective
+  remained incomplete. The superseding 2026-08-15 closeout at the top of this
+  file records the final 4,523,486-line candidate and enforced 4,540,000 ceiling.
 - The permanently unavailable first-release MKHE implementation was reduced to
   a 334-line fail-closed governance facade after proving that 254 retired
   low-level exports had no external tracked consumers. The 44-field manifest,
@@ -3585,9 +3740,11 @@ Last updated: 2026-08-12
   force the complete lane matrix. The release workflow remains the
   full-workspace, all-target, all-feature backstop.
 - Added exact source-size, compile-unit, feature-ownership, and generated-file
-  guards. The data-model library baseline is 41 workspace compile units with a
-  ratchet limit of 44; the source guard checks every eligible file with 223
-  exact no-growth legacy exceptions. The generated-file registry currently owns 34
+  guards. At this historical checkpoint the data-model library baseline was 41
+  workspace compile units with a ratchet limit of 44, and the source guard used
+  223 no-growth exceptions. The 2026-08-13 closeout supersedes those figures:
+  all four compile-unit baselines now fail closed as pending, and the source
+  guard has 208 exact exceptions. The generated-file registry currently owns 34
   reproducible outputs, while tracked build caches, package debris, duplicate
   JavaScript distributions, and stale generated bindings were removed.
 - Moved Norito-RPC fixture implementation out of the broad `xtask` module and
@@ -66709,7 +66866,7 @@ must not be read as current operator guidance.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-kotlin-fixture-gen CARGO_INCREMENTAL=0 cargo check -j 1 -p kotlin-fixture-gen`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-xtask-da CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha --example nexus_app_transfer demo_connect_transport_uses_checked_wallet_signing -- --format terse`
     (`1` passed, `3` filtered out)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-xtask-da CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example gen_pin_snapshot council_envelope_uses_checked_signature_and_verifies -- --format terse`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-xtask-da CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example gen_pin_snapshot --features dev-tools council_envelope_uses_checked_signature_and_verifies -- --format terse`
     (`1` passed, `1` filtered out)
 
 ## 2026-07-01 Sumeragi unbounded quantifier scan guard
@@ -165848,9 +166005,10 @@ evidence outstanding.
 
 ## 2026-06-24 BFV release-audit package digest pairing
 
-- Added `bfv_full_bootstrap_release_audit_package_and_digest_for_artifacts_v1`,
-  which returns the canonical governed-artifact release-audit package and the
-  caller-pinned package digest derived from that same validated package.
+- The current reconciled path uses
+  `build_bfv_full_bootstrap_release_audit_package_v1` and consumes its package
+  plus `digests.package_digest`, preserving the canonical governed-artifact
+  package/digest pairing without the retired one-shot wrapper.
 - Routed data-model release-audit fixtures through the crypto paired helper, and
   kept Torii/Core production-path release-audit fixtures on paired external-review
   package/digest construction where runtime prover admission rejects
@@ -208004,8 +208162,8 @@ only the GET readbacks remain public.
   - `rustfmt --edition 2024 crates/iroha_core/benches/queries.rs crates/iroha_core/benches/blocks/common.rs`
   - `rg -n -P "(?:^|[^A-Za-z0-9_])Signature::new\\(|SignatureOf::new\\(|SignatureOf::from_hash\\(|(?:^|[^A-Za-z0-9_])KeyPair::from_seed\\(" crates/iroha_core/benches/queries.rs crates/iroha_core/benches/blocks/common.rs`
     (no matches)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-governance CARGO_INCREMENTAL=0 cargo check -j 1 -p iroha_core --bench queries --bench apply_blocks --bench validate_blocks --example apply_blocks --example validate_blocks`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-governance CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --bench queries --bench apply_blocks --bench validate_blocks --example apply_blocks --example validate_blocks --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-governance CARGO_INCREMENTAL=0 cargo check -j 1 -p iroha_core --bench queries --features dev-tools --bench apply_blocks --features dev-tools --bench validate_blocks --features dev-tools --example apply_blocks --features dev-tools --example validate_blocks --features dev-tools`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-governance CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --bench queries --features dev-tools --bench apply_blocks --features dev-tools --bench validate_blocks --features dev-tools --example apply_blocks --features dev-tools --example validate_blocks --features dev-tools --no-deps -- -D warnings`
   - `rustfmt --check --edition 2024 crates/iroha_core/benches/queries.rs crates/iroha_core/benches/blocks/common.rs`
   - `git diff --check -- crates/iroha_core/benches/queries.rs crates/iroha_core/benches/blocks/common.rs status.md roadmap.md specs/engineering_backlog.md`
 
@@ -216758,9 +216916,9 @@ only the GET readbacks remain public.
 - Added example-local regressions proving the checked fixture transaction
   signature verifies and the checked fixture block signing path succeeds.
 - Validation:
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-parity-fixtures-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example generate_parity_fixtures -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-parity-fixtures-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example generate_parity_fixtures --features dev-tools -- --nocapture`
     (`2` passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-parity-fixtures-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example generate_parity_fixtures --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-parity-fixtures-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example generate_parity_fixtures --features dev-tools --no-deps -- -D warnings`
   - `rustfmt --check crates/iroha_core/examples/generate_parity_fixtures.rs`
 
 ## 2026-06-13 SoraFS manifest alias-proof fixture checked signing
@@ -216823,9 +216981,9 @@ only the GET readbacks remain public.
   proof bundle and parse the generated council envelope JSON before verifying
   its signature against the manifest digest.
 - Validation:
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-pin-snapshot-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example gen_pin_snapshot -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-pin-snapshot-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example gen_pin_snapshot --features dev-tools -- --nocapture`
     (`2` passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-pin-snapshot-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example gen_pin_snapshot --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-pin-snapshot-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example gen_pin_snapshot --features dev-tools --no-deps -- -D warnings`
   - `rustfmt --check crates/iroha_core/examples/gen_pin_snapshot.rs`
 
 ## 2026-06-13 Torii routing fixture checked signing
@@ -216899,9 +217057,9 @@ only the GET readbacks remain public.
 - Factored transaction construction into a shared helper and added an
   example-local regression proving the checked signature verifies.
 - Validation:
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tx-size-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example tx_size -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tx-size-signing CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core --example tx_size --features dev-tools -- --nocapture`
     (`2` passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tx-size-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example tx_size --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tx-size-signing CARGO_INCREMENTAL=0 cargo clippy -j 1 -p iroha_core --example tx_size --features dev-tools --no-deps -- -D warnings`
   - `rustfmt --check crates/iroha_core/examples/tx_size.rs`
 
 ## 2026-06-13 Confidential wallet fixture exporter checked signing
@@ -272182,9 +272340,9 @@ only the GET readbacks remain public.
     `kura_budget_check_scales_with_pending_depth`,
     `heavy_world_commit_bench_helper_commits_accounts`, and
     `kura_background_eviction_retry_latency_threshold` all passed.
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kura-wsv-validation CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench state --no-run`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kura-wsv-validation CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench state --features dev-tools --no-run`
     (`state` bench executable built in `59m 11s`)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kura-wsv-validation CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench kura --no-run`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kura-wsv-validation CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench kura --features dev-tools --no-run`
     (`kura` bench executable built in `42m 10s`)
 
 ## 2026-06-07 Sumeragi RBC delivered finality certified source-stack matching
@@ -273916,7 +274074,7 @@ only the GET readbacks remain public.
     (`1` passed, `6992` filtered out)
   - `CARGO_INCREMENTAL=0 cargo test -j 1 -p iroha_core budget --lib -- --nocapture`
     (`92` passed, `6895` filtered out)
-  - `CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench kura --no-run`
+  - `CARGO_INCREMENTAL=0 cargo bench -j 1 -p iroha_core --features bench --bench kura --features dev-tools --no-run`
     (`target/release/deps/kura-e716fef8f5400e47`)
 
 ## 2026-06-07 IVM WSV checkpoint durable-state dedupe
@@ -273937,7 +274095,7 @@ only the GET readbacks remain public.
     (`1` passed, `3` filtered out)
   - `CARGO_INCREMENTAL=0 cargo test -j 1 -p ivm --test wsv_state_overlay -- --nocapture`
     (`4` passed)
-  - `CARGO_INCREMENTAL=0 cargo bench -j 1 -p ivm --bench bench_wsv --no-run`
+  - `CARGO_INCREMENTAL=0 cargo bench -j 1 -p ivm --bench bench_wsv --features dev-tools --no-run`
     (compiled `target/release/deps/bench_wsv-5e2586229ba1cf8f`)
 
 ## 2026-06-07 JS host signing fallible route
@@ -291297,7 +291455,7 @@ only the GET readbacks remain public.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-job-id cargo clippy -p izanami --no-deps -- -D warnings`
     (passed; emitted the known unrelated `iroha_sccp` unused-constant warning)
   - `rustfmt --edition 2024 --check crates/iroha_core/examples/memory.rs`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-job-id cargo check -p iroha_core --example memory`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-job-id cargo check -p iroha_core --example memory --features dev-tools`
     (passed)
 
 ## 2026-06-05 Test-network deterministic peer selection
@@ -299940,11 +300098,11 @@ only the GET readbacks remain public.
   measurement code.
 - Validation:
   - `rustfmt --edition 2024 crates/iroha_core/examples/tx_size.rs crates/iroha_core/examples/memory.rs`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo test -p iroha_core --example tx_size --example memory checked_default_generation -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo test -p iroha_core --example tx_size --features dev-tools --example memory --features dev-tools checked_default_generation -- --nocapture`
     (`2` example tests passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo check -p iroha_core --example tx_size --example memory`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo check -p iroha_core --example tx_size --features dev-tools --example memory --features dev-tools`
     (passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo clippy -p iroha_core --example tx_size --example memory --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-core-examples-rng cargo clippy -p iroha_core --example tx_size --features dev-tools --example memory --features dev-tools --no-deps -- -D warnings`
     (passed)
 
 ## 2026-06-04 Custom data-model sample checked random key generation
@@ -299973,12 +300131,12 @@ only the GET readbacks remain public.
   localnet genesis key is preserved.
 - Validation:
   - `rustfmt --edition 2024 crates/iroha_kagami/examples/taira_kaigi_localnet.rs`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo test -p iroha_kagami --example taira_kaigi_localnet localnet_seed_derives_checked_genesis_key_contract_as_kagami_localnet -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo test -p iroha_kagami --example taira_kaigi_localnet --features dev-tools localnet_seed_derives_checked_genesis_key_contract_as_kagami_localnet -- --nocapture`
     (`1` example test passed; emitted the existing unrelated `iroha_sccp`
     unused-constant warnings while compiling dependencies)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo check -p iroha_kagami --example taira_kaigi_localnet`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo check -p iroha_kagami --example taira_kaigi_localnet --features dev-tools`
     (passed; emitted the existing unrelated `iroha_sccp` warnings)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo clippy -p iroha_kagami --example taira_kaigi_localnet --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kagami-taira-rng cargo clippy -p iroha_kagami --example taira_kaigi_localnet --features dev-tools --no-deps -- -D warnings`
     (passed; emitted the existing unrelated `iroha_sccp` warnings)
 
 ## 2026-06-04 Multisig register checked anchor-account generation
@@ -300065,7 +300223,7 @@ only the GET readbacks remain public.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo test -p iroha --example tutorial tutorial_key_generation_uses_checked_default_keypair -- --nocapture`
     (`1` example test passed; emitted the existing unrelated `iroha_sccp`
     warnings)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo test -p iroha_data_model --example compressed_vectors --example decode_signed_block uses_checked -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo test -p iroha_data_model --example compressed_vectors --features dev-tools --example decode_signed_block --features dev-tools uses_checked -- --nocapture`
     (`2` example tests passed)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo test -p iroha_torii_shared --example permissions_preimage deterministic_wallet_keypair_uses_checked_ed25519_derivation -- --nocapture`
     (`1` example test passed)
@@ -300077,8 +300235,8 @@ only the GET readbacks remain public.
     (passed; emitted the existing unrelated `iroha_sccp` warnings)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo clippy -p iroha --example tutorial --no-deps -- -D warnings`
     (passed; emitted the existing unrelated `iroha_sccp` warnings)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo check -p iroha_data_model --example compressed_vectors --example decode_signed_block`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo clippy -p iroha_data_model --example compressed_vectors --example decode_signed_block --no-deps -- -D warnings`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo check -p iroha_data_model --example compressed_vectors --features dev-tools --example decode_signed_block --features dev-tools`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo clippy -p iroha_data_model --example compressed_vectors --features dev-tools --example decode_signed_block --features dev-tools --no-deps -- -D warnings`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo check -p iroha_torii_shared --example permissions_preimage`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-examples-rng cargo clippy -p iroha_torii_shared --example permissions_preimage --no-deps -- -D warnings`
 
@@ -303115,7 +303273,7 @@ only the GET readbacks remain public.
     (passed)
   - `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-halo2-adapter-check cargo check -p iroha_core --features zk-halo2-ipa-poseidon`
     (passed)
-  - `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-halo2-adapter-check cargo check -p iroha_core --bench zk_poseidon --features zk-halo2-ipa-poseidon`
+  - `CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-halo2-adapter-check cargo check -p iroha_core --bench zk_poseidon --features dev-tools --features zk-halo2-ipa-poseidon`
     (passed)
   - `cargo tree -p iroha_core --features zk-halo2-ipa-poseidon | rg -n "halo2_gadgets|halo2_proofs v0\.3" || true`
     (no matches)
@@ -304708,7 +304866,7 @@ commands below record the historical implementation only.
     (`23` passed)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo test -p iroha_crypto --test pqc_batch -- --nocapture`
     (`2` passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo check -p iroha_crypto --bench ed25519_hotpaths`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo check -p iroha_crypto --bench ed25519_hotpaths --features dev-tools`
     (passed)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo test -p iroha_crypto -- --nocapture`
     (passed: `478` lib tests passed, `1` lib test ignored, all default
@@ -304771,7 +304929,7 @@ commands below record the historical implementation only.
     (passed)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo check -p iroha --example dev_key_material`
     (passed)
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo check -p iroha_core --example gen_pin_snapshot`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-operator-checked-key2 cargo check -p iroha_core --example gen_pin_snapshot --features dev-tools`
     (passed)
   - `git diff --check` (passed)
   - `git diff --exit-code -- Cargo.lock` (passed)
@@ -306112,7 +306270,7 @@ commands below record the historical implementation only.
 - Validation passed:
   - `rustfmt --edition 2024 crates/iroha_core/src/zk.rs crates/iroha_core/benches/zk_poseidon.rs`
   - `cargo tree -p iroha_core --features zk-halo2-ipa-poseidon | rg -n "halo2_gadgets|halo2_proofs v0\.3" || true`
-  - `cargo check -p iroha_core --bench zk_poseidon --features zk-halo2-ipa-poseidon`
+  - `cargo check -p iroha_core --bench zk_poseidon --features dev-tools --features zk-halo2-ipa-poseidon`
   - `cargo check -p iroha_core --features zk-halo2-ipa-poseidon`
 - Validation not run:
   - Full workspace build/test; the change is scoped to the `iroha_core`
@@ -387374,7 +387532,7 @@ commands below record the historical implementation only.
   `CARGO_TARGET_DIR=target/codex-autoscale-params CARGO_BUILD_JOBS=2 cargo test -p integration_tests --test consensus_and_da max_queue_size_for_phase_counts_all_matching_statuses_without_summing -- --nocapture`,
   `CARGO_TARGET_DIR=target/codex-autoscale-params CARGO_BUILD_JOBS=2 cargo clippy -p integration_tests --test consensus_and_da -- -D warnings`,
   and
-  `CARGO_TARGET_DIR=/tmp/iroha-codex-current-validate cargo clippy -p iroha_kagami --example taira_kaigi_localnet -- -D warnings`.
+  `CARGO_TARGET_DIR=/tmp/iroha-codex-current-validate cargo clippy -p iroha_kagami --example taira_kaigi_localnet --features dev-tools -- -D warnings`.
 - Hygiene is green with
   `rustfmt --edition 2024 --check crates/iroha/src/client.rs crates/iroha_core/src/state.rs integration_tests/tests/nexus/autoscale_localnet.rs`,
   `cargo fmt --all -- --check`, `git diff --check`, and
@@ -388696,7 +388854,7 @@ commands below record the historical implementation only.
 - Validation: `cargo check -p iroha_data_model`,
   `cargo check -p iroha_config`, `cargo check -p iroha_core`,
   `cargo check -p iroha_torii`, `cargo check -p iroha_torii --tests`,
-  `cargo check -p iroha_core --bench queries`,
+  `cargo check -p iroha_core --bench queries --features dev-tools`,
   `cargo test -p iroha_data_model query_response_roundtrip -- --nocapture`,
   `cargo test -p iroha_core --lib stored_unsorted_bounded_cursor_materializes_owned_tail_without_exact_count -- --nocapture`,
   `cargo test -p iroha_torii generic_query -- --nocapture`,
@@ -392047,30 +392205,30 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-transfer-slice cargo test -p iroha_data_model transfer_ -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-transfer-slice cargo test -p iroha_data_model mint_burn -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-transfer-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-transfer-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-transfer-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-kv-slice cargo test -p iroha_data_model key_value -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-kv-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kv-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-kv-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo test -p iroha_data_model grant_revoke -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo test -p iroha_data_model signatory_quorum -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo test -p iroha_data_model trigger_upgrade_custom -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo test -p iroha_data_model set_parameter -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-grant-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-register-slice cargo test -p iroha_data_model register_unregister -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-register-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-register-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-register-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model asset_transfer_control -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model asset_alias -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model account_alias -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model contract_alias -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model account_recovery -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model ram_lfe -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model identifier -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model consensus_key -- --nocapture`
@@ -392100,7 +392258,7 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model governance -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model soracloud -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo test -p iroha_data_model registry -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-asset-control-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
 
 ## 2026-05-06 Instruction Payload Slice Decode
 
@@ -392120,10 +392278,10 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-registry-slice cargo test -p iroha_data_model instruction_box -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-registry-slice cargo test -p iroha_data_model registry -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-registry-slice cargo test -p iroha_data_model transaction::signed::tests:: -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-registry-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-registry-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-runtime-upgrade-slice cargo test -p iroha_data_model runtime_upgrade -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-runtime-upgrade-slice cargo test -p iroha_data_model sns -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-runtime-upgrade-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-runtime-upgrade-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `git diff --check`
 
 ## 2026-05-06 Izanami Admission-Decode Gate Rerun
@@ -392225,7 +392383,7 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-executionstep-slice cargo test -p iroha_data_model execution_step_decode_from_slice -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-executionstep-slice cargo test -p iroha_data_model signed_transaction_decode_from_slice -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-executionstep-slice cargo test -p iroha_data_model transaction::signed::tests:: -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-executionstep-check cargo check -p iroha_data_model --bench chain_wire`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-executionstep-check cargo check -p iroha_data_model --bench chain_wire --features dev-tools`
 
 ## 2026-05-06 Izanami 20k return gate
 
@@ -392386,7 +392544,7 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-slice cargo test -p iroha_data_model instruction_box_decode_from_slice_accepts_misaligned_borrowed_pair -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-slice cargo test -p iroha_data_model norito_roundtrip_trait_object_deserialize -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-slice cargo test -p iroha_data_model instruction_box -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `git diff --check`
 
 ## 2026-05-05 Norito Parallel Sequence Decode Wiring
@@ -394073,7 +394231,7 @@ commands below record the historical implementation only.
   bad Ed25519 signatures, and singleton batch-precheck equivalence with normal
   single-transaction signature verification.
 - Final Criterion hot-path numbers from
-  `cargo bench -p iroha_crypto --bench ed25519_hotpaths`:
+  `cargo bench -p iroha_crypto --bench ed25519_hotpaths --features dev-tools`:
   warm parse `34.783-34.903 ns`, 256-key parse loop
   `19.673-19.982 us`, single verify cache path `318.93-319.71 ns`,
   exact 32-byte verify cache hit `35.167-35.245 ns`, preparsed batch verify
@@ -394240,7 +394398,7 @@ commands below record the historical implementation only.
   --lib -- --nocapture` after refreshing the authority digest golden vector and
   making the metadata test expect the canonical finalized transcript.
 - Post-change Criterion baseline from `cargo bench -p iroha_core --features
-  zk-halo2,zk-halo2-ipa --bench crypto_hotpaths`: Poseidon `hash_bytes`
+  zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools`: Poseidon `hash_bytes`
   32/128/512/4096 bytes = `56.259-59.903 us`, `173.68-187.74 us`,
   `647.19-697.40 us`, `5.9642-6.8346 ms`; streaming hasher
   32/128/512/4096 bytes = `56.319-57.692 us`, `169.98-173.16 us`,
@@ -394253,7 +394411,7 @@ commands below record the historical implementation only.
   fastpq_prover compute_poseidon_digest_matches_canonical_encoded_preimage
   --lib -- --nocapture`, `cargo test -p iroha_core
   poseidon_digest_matches_known_vector --lib -- --nocapture`, and `cargo bench
-  -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths
+  -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools
   --no-run`.
 
 ## 2026-05-02 Android Sora VPN native lease SDK surface
@@ -395241,10 +395399,10 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo test -p iroha_data_model dyn_encode --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo test -p iroha_data_model record_sccp_message_registry_roundtrip_preserves_payload_bytes --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo check -p iroha_data_model --bench decode_registry`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo check -p iroha_data_model --bench chain_wire`
-  - `cargo check -p iroha_crypto --bench ed25519_hotpaths`
-  - `cargo check -p iroha_core --bench crypto_hotpaths`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-instruction-hotpath cargo check -p iroha_data_model --bench chain_wire --features dev-tools`
+  - `cargo check -p iroha_crypto --bench ed25519_hotpaths --features dev-tools`
+  - `cargo check -p iroha_core --bench crypto_hotpaths --features dev-tools`
   - `RUSTFLAGS='-A missing-copy-implementations' cargo test -p iroha_data_model borrowed_instruction_pair_decodes_without_owned_payload -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo test -p norito encode_seq_payloads --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
@@ -395252,12 +395410,12 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo check -p norito`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo test -p iroha_primitives encoded_len_exact --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-onebuf cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo test -p iroha_primitives encoded_len_exact --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-vec-slice cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-constvec-hints cargo test -p iroha_primitives encoded_len_exact --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-constvec-hints cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo test -p norito encode_seq_payloads --lib -- --nocapture`
@@ -395265,30 +395423,30 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-packed-direct cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo test -p norito collection_decoders_handle_u8_element_sequences_directly --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo test -p norito collection_and_map_encoded_lengths_match_payloads --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-collection-direct cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo test -p norito packed_maps_keep_key_then_value_payload_layout --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-direct cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo test -p norito collection_and_map_encoded_lengths_match_payloads --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo test -p norito encode_seq_payloads --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-map-nonpacked cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo test -p norito array_and_tuple_serialization_use_compact_element_lengths --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo test -p norito serialize_owned --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-tuple-array cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p norito string_and_result_lengths_match_compact_payloads --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p norito serialize_owned --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p norito option_roundtrip_respects_compact_flags --lib -- --nocapture`
@@ -395297,7 +395455,7 @@ commands below record the historical implementation only.
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p norito --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p iroha_primitives packed_seq --lib -- --nocapture`
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo test -p iroha_data_model instruction_box --lib -- --nocapture`
-  - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo check -p iroha_data_model --bench decode_registry`
+  - `CARGO_TARGET_DIR=/tmp/iroha-codex-string-result cargo check -p iroha_data_model --bench decode_registry --features dev-tools`
   - `cargo fmt --check --package norito --package iroha_data_model --package iroha_primitives`
   - `git diff --check`
 - Validation notes: the unsuppressed broader
@@ -395573,9 +395731,9 @@ commands below record the historical implementation only.
   - `cargo test -p iroha_core fastpq:: --lib -- --nocapture`
   - `cargo test -p fastpq_prover compute_poseidon_digest_matches_canonical_encoded_preimage --lib -- --nocapture`
   - `cargo test -p iroha_crypto parse_public_key_cache --lib -- --nocapture`
-  - `cargo check -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths`
-  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths -- crypto_hotpaths/poseidon/hash2_u64`
-  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths -- crypto_hotpaths/poseidon/hash_u64_words_bytes`
+  - `cargo check -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools`
+  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools -- crypto_hotpaths/poseidon/hash2_u64`
+  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools -- crypto_hotpaths/poseidon/hash_u64_words_bytes`
 - A small unrelated `crates/ivm/src/mock_wsv.rs` gas-accounting compile fix was
   applied while validating the benchmark target: `BUILD_PATH_MAP_KEY` now keeps
   the decoded `Name` payload length in scope before returning `schema_gas`.
@@ -398295,7 +398453,7 @@ commands below record the historical implementation only.
   - `RUST_TEST_THREADS=1 CARGO_TARGET_DIR=/tmp/iroha-codex-jsonstage1-cuda JSONSTAGE1_CUDA_ARCH=-arch=sm_86 JSONSTAGE1_CUDA_REQUIRE=1 cargo test -p jsonstage1_cuda --features cuda-kernel -- --nocapture` (`13` passed)
   - `RUST_TEST_THREADS=1 CARGO_TARGET_DIR=/tmp/iroha-codex-norito-gpu GPUZSTD_CUDA_ARCH=-arch=sm_86 GPUZSTD_CUDA_REQUIRE=1 cargo test -p norito gpu_zstd --features gpu-compression -- --nocapture` and `required_cuda_backend_is_registered_when_requested` (passed; existing `struct_index_random_x86.rs` unused-parens warning remains)
   - `CARGO_TARGET_DIR=/tmp/iroha-codex-norito-stage1 JSONSTAGE1_CUDA_ARCH=-arch=sm_86 cargo build -p jsonstage1_cuda --features cuda-kernel`, then `RUST_TEST_THREADS=1 CARGO_TARGET_DIR=/tmp/iroha-codex-norito-stage1 JSONSTAGE1_CUDA_ARCH=-arch=sm_86 JSONSTAGE1_CUDA_REQUIRE=1 cargo test -p norito stage1_helper --features cuda-stage1,stage1-validate -- --nocapture` and `cuda_stage1_backend_matches_scalar_when_required_or_available` (passed)
-  - `cargo run -p norito --example gpu_threshold --release --features gpu-compression -- --json` with the CUDA zstd helper built in release mode, and `cargo run -p norito --example stage1_cutover --release --features bench-internal,cuda-stage1,stage1-validate` with the JSON Stage-1 helper built in release mode, captured the cutoff data above.
+  - `cargo run -p norito --example gpu_threshold --features dev-tools --release --features gpu-compression -- --json` with the CUDA zstd helper built in release mode, and `cargo run -p norito --example stage1_cutover --features dev-tools --release --features bench-internal,cuda-stage1,stage1-validate` with the JSON Stage-1 helper built in release mode, captured the cutoff data above.
 
 ## 2026-04-25 Norito CUDA GPU helpers
 
@@ -399292,9 +399450,9 @@ trees fail closed.
   - `cargo test -p iroha_core fastpq:: --lib -- --nocapture`
   - `cargo test -p fastpq_prover compute_poseidon_digest_matches_canonical_encoded_preimage --lib -- --nocapture`
   - `cargo test -p iroha_crypto parse_public_key_cache --lib -- --nocapture`
-  - `cargo check -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths`
-  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths -- crypto_hotpaths/poseidon/hash2_u64`
-  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths -- crypto_hotpaths/poseidon/hash_u64_words_bytes`
+  - `cargo check -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools`
+  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools -- crypto_hotpaths/poseidon/hash2_u64`
+  - `CARGO_TARGET_DIR=target/codex-core-scallx cargo bench -p iroha_core --features zk-halo2,zk-halo2-ipa --bench crypto_hotpaths --features dev-tools -- crypto_hotpaths/poseidon/hash_u64_words_bytes`
 - A small unrelated `crates/ivm/src/mock_wsv.rs` gas-accounting compile fix was
   applied while validating the benchmark target: `BUILD_PATH_MAP_KEY` now keeps
   the decoded `Name` payload length in scope before returning `schema_gas`.

@@ -38,7 +38,7 @@
 
     #[test]
     fn main_log19_query_union_handles_wraparound_and_adversarial_residues() {
-        let common_lde_size = 1_usize << ZK_X509_MAIN_COMMON_LDE_LOG2_V1;
+        let common_lde_size = 1_usize << MAIN_LDE_LOG2;
         let wraparound = core::array::from_fn::<_, QUERY_COUNT, _>(|index| {
             common_lde_size - 1 - index * P256_MAIN_LOG19_NEXT_STRIDE_V1
         });
@@ -87,7 +87,7 @@
         ));
 
         let mut out_of_range = canonical;
-        out_of_range[0] = 1_usize << ZK_X509_MAIN_COMMON_LDE_LOG2_V1;
+        out_of_range[0] = 1_usize << MAIN_LDE_LOG2;
         assert!(matches!(
             MainLog19VerifierQueryScheduleV1::from_query_coordinates_v1(&out_of_range),
             Err(ZkX509StarkErrorV1::TraceOpening)
@@ -245,7 +245,7 @@
         )
         .expect("closed log8 verifier source");
         assert!(core::ptr::eq(source.fixed, &fixed));
-        assert_eq!(source.registrations.len(), P256_SIGNATURE_COUNT_V1);
+        assert_eq!(source.registrations.len(), P256_SIGNATURES);
 
         let base = [F::ZERO; P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1];
         let aux = [F::ZERO; P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1];
@@ -257,7 +257,7 @@
         };
         let common_root =
             goldilocks_primitive_root_v1(layout.common_lde_log2).expect("MAIN common root");
-        for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        for signature in 0..P256_SIGNATURES {
             let registration = source.registrations[signature].main;
             let query_index = 17 + signature;
             let next_query_index = source
@@ -293,7 +293,7 @@
                 .iter()
                 .map(BTreeMap::len)
                 .sum::<usize>(),
-            P256_SIGNATURE_COUNT_V1 * 2
+            P256_SIGNATURES * 2
         );
     }
 
@@ -582,11 +582,11 @@
             .expect("all scalar fixed polynomials");
         assert_eq!(
             streamed_fixed,
-            P256_SIGNATURE_COUNT_V1 * P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1
+            P256_SIGNATURES * P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1
         );
 
         let root = goldilocks_primitive_root_v1(layout.common_lde_log2).expect("MAIN common root");
-        for signature in 0..P256_SIGNATURE_COUNT_V1 {
+        for signature in 0..P256_SIGNATURES {
             let registration = verifier.registrations[signature].main;
             let query_index = 43 + signature;
             let next_query_index = verifier
@@ -1939,10 +1939,10 @@
                 .any(|residue| *residue != F::ZERO)
         );
 
-        let sink = bindings[P256_SIGNATURE_COUNT_V1];
+        let sink = bindings[P256_SIGNATURES];
         let sink_residues = evaluate_main_p256_log16_zero_opening_v1(&mut verifier, sink.main, 1)
             .expect("canonical sink terminal residues");
-        let sink_fixed = verifier.fixed_openings[P256_SIGNATURE_COUNT_V1][&1].clone();
+        let sink_fixed = verifier.fixed_openings[P256_SIGNATURES][&1].clone();
         let sink_base = vec![F::ZERO; sink.main.segment.base_width];
         let sink_aux = vec![F::ZERO; sink.main.segment.aux_width];
         let sink_opening = RegisteredOpenedRowsV1 {

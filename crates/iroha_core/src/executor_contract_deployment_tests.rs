@@ -45,13 +45,9 @@ fn contract_deployment_bootstrap_recognizer_is_exact_and_plain_only() {
     let world = World::new();
 
     let sign = |instructions: Vec<InstructionBox>| {
-        TransactionBuilder::new(
-            network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Instructions(instructions.into()))
-        .sign(keypair.private_key())
+        authority_transaction_builder(network_id, authority.clone())
+            .with_executable(Executable::Instructions(instructions.into()))
+            .sign(keypair.private_key())
     };
     let exact = contract_deployment_bootstrap_instructions(
         &authority,
@@ -223,20 +219,16 @@ fn contract_deployment_bootstrap_recognizer_is_exact_and_plain_only() {
         "atomic deployment must require an authority that existed before the transaction"
     );
 
-    let proved_transaction = TransactionBuilder::new(
-        network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::IvmProved(
-        iroha_data_model::transaction::IvmProved {
-            bytecode: IvmBytecode::from_compiled(vec![0x00]),
-            overlay: exact.into(),
-            events_commitment: Hash::new(b"bootstrap proved events"),
-            gas_policy_commitment: Hash::new(b"bootstrap proved gas"),
-        },
-    ))
-    .sign(keypair.private_key());
+    let proved_transaction = authority_transaction_builder(network_id, authority.clone())
+        .with_executable(Executable::IvmProved(
+            iroha_data_model::transaction::IvmProved {
+                bytecode: IvmBytecode::from_compiled(vec![0x00]),
+                overlay: exact.into(),
+                events_commitment: Hash::new(b"bootstrap proved events"),
+                gas_policy_commitment: Hash::new(b"bootstrap proved gas"),
+            },
+        ))
+        .sign(keypair.private_key());
     assert!(!allows_contract_deployment_self_bootstrap(
         &world.view(),
         &authority,
@@ -264,19 +256,10 @@ fn initial_executor_bootstraps_missing_deployment_authority_and_meters_grant() {
         contract_upload_instruction(code_hash, 0),
     );
     let expected_gas = crate::gas::meter_instructions(&instructions);
-    let state = State::new_with_chain(
-        World::new(),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        chain,
-    );
-    let transaction = TransactionBuilder::new(
-        state.network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(instructions.into()))
-    .sign(keypair.private_key());
+    let state = test_state_with_chain(World::new(), chain);
+    let transaction = authority_transaction_builder(state.network_id, authority.clone())
+        .with_executable(Executable::Instructions(instructions.into()))
+        .sign(keypair.private_key());
     assert!(allows_contract_deployment_self_bootstrap(
         state.view().world(),
         &authority,
@@ -333,19 +316,10 @@ fn default_user_provided_executor_bootstraps_missing_deployment_authority() {
         contract_deployment_permission(),
         contract_upload_instruction(code_hash, 0),
     );
-    let state = State::new_with_chain(
-        World::new(),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        chain,
-    );
-    let transaction = TransactionBuilder::new(
-        state.network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(instructions.into()))
-    .sign(keypair.private_key());
+    let state = test_state_with_chain(World::new(), chain);
+    let transaction = authority_transaction_builder(state.network_id, authority.clone())
+        .with_executable(Executable::Instructions(instructions.into()))
+        .sign(keypair.private_key());
     assert!(allows_contract_deployment_self_bootstrap(
         state.view().world(),
         &authority,
@@ -413,27 +387,18 @@ fn default_user_provided_executor_rejects_existing_bootstrap_before_grant_dispat
     let chain = ChainId::from("contract-deployment-bootstrap-user-provided-replay");
     let code_hash = Hash::new(b"default user-provided deployment bootstrap replay");
     let account = Account::new(authority.clone()).build(&authority);
-    let state = State::new_with_chain(
-        World::with([], [account], []),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        chain,
-    );
-    let transaction = TransactionBuilder::new(
-        state.network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        contract_deployment_bootstrap_instructions(
-            &authority,
-            Account::new(authority.clone()),
-            contract_deployment_permission(),
-            contract_upload_instruction(code_hash, 0),
-        )
-        .into(),
-    ))
-    .sign(keypair.private_key());
+    let state = test_state_with_chain(World::with([], [account], []), chain);
+    let transaction = authority_transaction_builder(state.network_id, authority.clone())
+        .with_executable(Executable::Instructions(
+            contract_deployment_bootstrap_instructions(
+                &authority,
+                Account::new(authority.clone()),
+                contract_deployment_permission(),
+                contract_upload_instruction(code_hash, 0),
+            )
+            .into(),
+        ))
+        .sign(keypair.private_key());
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     assert!(!allows_contract_deployment_self_bootstrap(
         &block.world,
@@ -526,19 +491,10 @@ fn default_user_provided_executor_rejects_noncanonical_bootstrap_without_committ
         ("malformed same-name grant", malformed, 1),
         ("reordered prefix", reordered, 2),
     ] {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            query::store::LiveQueryStore::start_test(),
-            chain.clone(),
-        );
-        let transaction = TransactionBuilder::new(
-            state.network_id,
-            authority.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::Instructions(instructions.into()))
-        .sign(keypair.private_key());
+        let state = test_state_with_chain(World::new(), chain.clone());
+        let transaction = authority_transaction_builder(state.network_id, authority.clone())
+            .with_executable(Executable::Instructions(instructions.into()))
+            .sign(keypair.private_key());
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
         assert!(
             !allows_contract_deployment_self_bootstrap(&block.world, &authority, &transaction),
@@ -596,11 +552,7 @@ fn default_user_provided_executor_rejects_noncanonical_bootstrap_without_committ
 fn user_provided_borrowed_overlay_rejects_deployment_permission_before_runtime_dispatch() {
     let authority = checked_account_id();
     let account = Account::new(authority.clone()).build(&authority);
-    let state = State::new_for_testing(
-        World::with([], [account], []),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-    );
+    let state = state_for_executor_testing(World::with([], [account], []));
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     let mut state_transaction = block.transaction();
     let instruction: InstructionBox =
@@ -640,27 +592,18 @@ fn initial_executor_denies_preexisting_deployment_self_grant_without_state_chang
     let chain = ChainId::from("contract-deployment-bootstrap-existing");
     let code_hash = Hash::new(b"contract deployment bootstrap existing authority");
     let account = Account::new(authority.clone()).build(&authority);
-    let state = State::new_with_chain(
-        World::with([], [account], []),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-        chain,
-    );
-    let transaction = TransactionBuilder::new(
-        state.network_id,
-        authority.clone(),
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-    )
-    .with_executable(Executable::Instructions(
-        contract_deployment_bootstrap_instructions(
-            &authority,
-            Account::new(authority.clone()),
-            contract_deployment_permission(),
-            contract_upload_instruction(code_hash, 0),
-        )
-        .into(),
-    ))
-    .sign(keypair.private_key());
+    let state = test_state_with_chain(World::with([], [account], []), chain);
+    let transaction = authority_transaction_builder(state.network_id, authority.clone())
+        .with_executable(Executable::Instructions(
+            contract_deployment_bootstrap_instructions(
+                &authority,
+                Account::new(authority.clone()),
+                contract_deployment_permission(),
+                contract_upload_instruction(code_hash, 0),
+            )
+            .into(),
+        ))
+        .sign(keypair.private_key());
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     assert!(!allows_contract_deployment_self_bootstrap(
         &block.world,
@@ -708,11 +651,7 @@ fn initial_executor_denies_deployment_permission_grant_revoke_and_malformed_payl
     world
         .account_permissions
         .insert(authority.clone(), BTreeSet::from([canonical.clone()]));
-    let state = State::new_for_testing(
-        world,
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-    );
+    let state = state_for_executor_testing(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     let mut state_transaction = block.transaction();
     assert!(
@@ -760,11 +699,7 @@ fn initial_executor_denies_deployment_permission_grant_revoke_and_malformed_payl
 fn initial_executor_denies_post_genesis_governed_offline_self_grants() {
     let authority = checked_account_id();
     let account = Account::new(authority.clone()).build(&authority);
-    let state = State::new_for_testing(
-        World::with([], [account], []),
-        Kura::blank_kura_for_testing(),
-        query::store::LiveQueryStore::start_test(),
-    );
+    let state = state_for_executor_testing(World::with([], [account], []));
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0));
     let mut state_transaction = block.transaction();
 

@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PRODUCTION_LIMIT = 5_000
 DEFAULT_TEST_LIMIT = 3_000
 SOURCE_SUFFIXES = frozenset(
@@ -52,9 +52,9 @@ class AggregateRustBudget:
     """Repository-wide first-party Rust line budget."""
 
     baseline: int
-    ceiling: int
+    closeout_ceiling: int
     ratchet_ceiling: int
-    working_target: int | None
+    working_target: int
 
 
 @dataclass(frozen=True)
@@ -76,7 +76,7 @@ class Finding:
     message: str
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Check tracked and non-ignored untracked source files against "
@@ -105,11 +105,19 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--require-objective",
+        action="store_true",
+        help=(
+            "Fail unless the repository-wide Rust total is at or below the "
+            "reviewed closeout ceiling. Transitional checks omit this flag."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Write a machine-readable report; use `-` for stdout.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def canonical_prefix(prefix: str) -> str:
@@ -175,44 +183,60 @@ def load_budget(path: Path) -> Budget:
             "aggregate_rust must be a JSON object; the repository-wide "
             "Rust reduction contract is mandatory"
         )
+    aggregate_fields = {
+        "baseline",
+        "closeout_ceiling",
+        "ratchet_ceiling",
+        "working_target",
+    }
+    if set(raw_aggregate) != aggregate_fields:
+        missing = sorted(aggregate_fields - set(raw_aggregate))
+        unexpected = sorted(set(raw_aggregate) - aggregate_fields)
+        raise ValueError(
+            "aggregate_rust fields must be exactly "
+            f"{sorted(aggregate_fields)!r}; missing={missing!r}, "
+            f"unexpected={unexpected!r}"
+        )
     baseline = parse_non_negative_int(
-        raw_aggregate.get("baseline"), "aggregate_rust.baseline"
+        raw_aggregate["baseline"], "aggregate_rust.baseline"
     )
-    ceiling = parse_non_negative_int(
-        raw_aggregate.get("ceiling"), "aggregate_rust.ceiling"
+    closeout_ceiling = parse_non_negative_int(
+        raw_aggregate["closeout_ceiling"], "aggregate_rust.closeout_ceiling"
     )
     ratchet_ceiling = parse_non_negative_int(
-        raw_aggregate.get("ratchet_ceiling", ceiling),
-        "aggregate_rust.ratchet_ceiling",
+        raw_aggregate["ratchet_ceiling"], "aggregate_rust.ratchet_ceiling"
     )
-    raw_working_target = raw_aggregate.get("working_target")
-    working_target = (
-        None
-        if raw_working_target is None
-        else parse_non_negative_int(
-            raw_working_target, "aggregate_rust.working_target"
-        )
+    working_target = parse_non_negative_int(
+        raw_aggregate["working_target"], "aggregate_rust.working_target"
     )
-    if baseline == 0 or ceiling == 0:
-        raise ValueError("aggregate_rust baseline and ceiling must be greater than zero")
-    if ceiling > baseline:
-        raise ValueError("aggregate_rust.ceiling must not exceed its baseline")
-    if ceiling * 10 > baseline * 9:
+    if 0 in (baseline, closeout_ceiling, ratchet_ceiling, working_target):
+        raise ValueError("aggregate_rust budgets must be greater than zero")
+    if closeout_ceiling > baseline:
         raise ValueError(
-            "aggregate_rust.ceiling must require at least a 10% reduction "
-            "from its baseline"
+            "aggregate_rust.closeout_ceiling must not exceed its baseline"
         )
-    if ratchet_ceiling < ceiling:
+    if closeout_ceiling * 10 > baseline * 9:
         raise ValueError(
-            "aggregate_rust.ratchet_ceiling must not be below its ceiling"
+            "aggregate_rust.closeout_ceiling must require at least a 10% "
+            "reduction from its baseline"
         )
-    if working_target is not None and working_target > ceiling:
+    if ratchet_ceiling < closeout_ceiling:
         raise ValueError(
-            "aggregate_rust.working_target must not exceed its ceiling"
+            "aggregate_rust.ratchet_ceiling must not be below its "
+            "closeout_ceiling"
+        )
+    if ratchet_ceiling > baseline:
+        raise ValueError(
+            "aggregate_rust.ratchet_ceiling must not exceed its baseline"
+        )
+    if working_target > closeout_ceiling:
+        raise ValueError(
+            "aggregate_rust.working_target must not exceed its "
+            "closeout_ceiling"
         )
     aggregate_rust = AggregateRustBudget(
         baseline=baseline,
-        ceiling=ceiling,
+        closeout_ceiling=closeout_ceiling,
         ratchet_ceiling=ratchet_ceiling,
         working_target=working_target,
     )
@@ -313,7 +337,18 @@ def limit_for(path: str, budget: Budget) -> int:
     return budget.test_limit if is_test_path(path) else budget.production_limit
 
 
-def evaluate(counts: dict[str, int], budget: Budget) -> list[Finding]:
+def rust_line_count(counts: dict[str, int]) -> int:
+    """Return the aggregate logical lines in governed Rust sources."""
+
+    return sum(lines for path, lines in counts.items() if path.endswith(".rs"))
+
+
+def evaluate(
+    counts: dict[str, int],
+    budget: Budget,
+    *,
+    require_objective: bool = False,
+) -> list[Finding]:
     """Compare observed line counts with exact ratcheting exceptions."""
     findings: list[Finding] = []
     for path, lines in sorted(counts.items()):
@@ -352,15 +387,24 @@ def evaluate(counts: dict[str, int], budget: Budget) -> list[Finding]:
     for path in sorted(set(budget.exceptions) - set(counts)):
         findings.append(Finding(path, "stale exception for a missing or excluded source"))
     if budget.aggregate_rust is not None:
-        rust_lines = sum(
-            lines for path, lines in counts.items() if path.endswith(".rs")
-        )
+        rust_lines = rust_line_count(counts)
         if rust_lines > budget.aggregate_rust.ratchet_ceiling:
             findings.append(
                 Finding(
                     "<aggregate Rust>",
                     f"{rust_lines} lines exceeds the aggregate ratchet "
                     f"{budget.aggregate_rust.ratchet_ceiling}",
+                )
+            )
+        if (
+            require_objective
+            and rust_lines > budget.aggregate_rust.closeout_ceiling
+        ):
+            findings.append(
+                Finding(
+                    "<aggregate Rust objective>",
+                    f"{rust_lines} lines exceeds the closeout ceiling "
+                    f"{budget.aggregate_rust.closeout_ceiling}",
                 )
             )
     return findings
@@ -397,15 +441,22 @@ def baseline_payload(
         "exceptions": exceptions,
     }
     if aggregate_rust is not None:
+        observed_rust_lines = rust_line_count(counts)
+        if observed_rust_lines > aggregate_rust.ratchet_ceiling:
+            raise ValueError(
+                "refusing to raise aggregate Rust ratchet from "
+                f"{aggregate_rust.ratchet_ceiling} to {observed_rust_lines} lines"
+            )
+        next_ratchet = max(
+            observed_rust_lines,
+            aggregate_rust.closeout_ceiling,
+        )
         payload["aggregate_rust"] = {
             "baseline": aggregate_rust.baseline,
-            "ceiling": aggregate_rust.ceiling,
-            "ratchet_ceiling": aggregate_rust.ratchet_ceiling,
+            "closeout_ceiling": aggregate_rust.closeout_ceiling,
+            "ratchet_ceiling": next_ratchet,
+            "working_target": aggregate_rust.working_target,
         }
-        if aggregate_rust.working_target is not None:
-            payload["aggregate_rust"]["working_target"] = (
-                aggregate_rust.working_target
-            )
     return payload
 
 
@@ -419,8 +470,14 @@ def write_json(payload: dict[str, Any], target: Path) -> None:
     target.write_text(rendered, encoding="utf-8")
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.write_baseline and args.require_objective:
+        print(
+            "ERROR: --write-baseline and --require-objective are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
     root = args.root.resolve()
     baseline_path = (
         args.baseline
@@ -471,43 +528,45 @@ def main() -> int:
             tracked_paths(root),
             budget.excluded_prefixes,
         )
-        findings = evaluate(counts, budget)
+        findings = evaluate(
+            counts,
+            budget,
+            require_objective=args.require_objective,
+        )
     except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as err:
         print(f"ERROR: source file budget check failed: {err}", file=sys.stderr)
         return 2
 
+    rust_lines = rust_line_count(counts)
+    assert budget.aggregate_rust is not None
+    objective_met = rust_lines <= budget.aggregate_rust.closeout_ceiling
     report = {
         "schema_version": SCHEMA_VERSION,
         "checked_files": len(counts),
         "exception_files": len(budget.exceptions),
         "production_limit": budget.production_limit,
         "test_limit": budget.test_limit,
-        "rust_lines": sum(
-            lines for path, lines in counts.items() if path.endswith(".rs")
-        ),
+        "rust_lines": rust_lines,
+        "objective_met": objective_met,
         "findings": [
             {"path": finding.path, "message": finding.message}
             for finding in findings
         ],
     }
-    if budget.aggregate_rust is not None:
-        rust_lines = report["rust_lines"]
-        assert isinstance(rust_lines, int)
-        report["aggregate_rust"] = {
-            "baseline": budget.aggregate_rust.baseline,
-            "ceiling": budget.aggregate_rust.ceiling,
-            "ratchet_ceiling": budget.aggregate_rust.ratchet_ceiling,
-            "working_target": budget.aggregate_rust.working_target,
-            "reduction_from_baseline": budget.aggregate_rust.baseline - rust_lines,
-            "objective_met": rust_lines <= budget.aggregate_rust.ceiling,
-            "gap_to_ceiling": max(0, rust_lines - budget.aggregate_rust.ceiling),
-            "headroom_to_ratchet": budget.aggregate_rust.ratchet_ceiling - rust_lines,
-            "gap_to_working_target": (
-                None
-                if budget.aggregate_rust.working_target is None
-                else rust_lines - budget.aggregate_rust.working_target
-            ),
-        }
+    report["aggregate_rust"] = {
+        "baseline": budget.aggregate_rust.baseline,
+        "closeout_ceiling": budget.aggregate_rust.closeout_ceiling,
+        "ratchet_ceiling": budget.aggregate_rust.ratchet_ceiling,
+        "working_target": budget.aggregate_rust.working_target,
+        "reduction_from_baseline": budget.aggregate_rust.baseline - rust_lines,
+        "gap_to_closeout": max(
+            0, rust_lines - budget.aggregate_rust.closeout_ceiling
+        ),
+        "headroom_to_ratchet": budget.aggregate_rust.ratchet_ceiling - rust_lines,
+        "gap_to_working_target": max(
+            0, rust_lines - budget.aggregate_rust.working_target
+        ),
+    }
     human_stream = (
         sys.stderr if args.json_out is not None and args.json_out == Path("-") else sys.stdout
     )
@@ -517,17 +576,16 @@ def main() -> int:
         f"findings={len(findings)}",
         file=human_stream,
     )
-    if budget.aggregate_rust is not None:
-        aggregate_report = report["aggregate_rust"]
-        print(
-            "aggregate_rust: "
-            f"baseline={aggregate_report['baseline']} "
-            f"goal={aggregate_report['ceiling']} "
-            f"ratchet={aggregate_report['ratchet_ceiling']} "
-            f"objective_met={str(aggregate_report['objective_met']).lower()} "
-            f"gap={aggregate_report['gap_to_ceiling']}",
-            file=human_stream,
-        )
+    aggregate_report = report["aggregate_rust"]
+    print(
+        "aggregate_rust: "
+        f"baseline={aggregate_report['baseline']} "
+        f"closeout={aggregate_report['closeout_ceiling']} "
+        f"ratchet={aggregate_report['ratchet_ceiling']} "
+        f"objective_met={str(objective_met).lower()} "
+        f"gap={aggregate_report['gap_to_closeout']}",
+        file=human_stream,
+    )
     for finding in findings:
         print(f"ERROR: {finding.path}: {finding.message}", file=human_stream)
 

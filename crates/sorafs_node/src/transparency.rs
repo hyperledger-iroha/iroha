@@ -1,5 +1,18 @@
 //! Local SFM-4c transparency aggregate worker helpers.
 
+#[cfg(test)]
+macro_rules! transparency_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -5702,11 +5715,7 @@ mod tests {
             &mut input,
         )
         .expect("reserve-ledger wire fixture decodes");
-        assert_eq!(
-            event.encode(),
-            encoded,
-            "reserve-ledger mirror must remain byte-identical to canonical event encoding"
-        );
+        transparency_exact_check!(eq => event.encode(), encoded, "reserve-ledger mirror must remain byte-identical to canonical event encoding");
         event
     }
 
@@ -6355,10 +6364,7 @@ mod tests {
     fn qualified_prf_provider_rejects_missing_substituted_test_and_stale_adapters() {
         let error = QualifiedPrivacyCyclePrfProviderV1::try_new(test_prf_provider_binding(), None)
             .expect_err("enabled production PRF must reject a missing provider");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::MissingProvider
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::MissingProvider);
 
         let substituted = Arc::new(QualifiedTestPrfProvider::new(
             "threshold-prf:transparency:secondary",
@@ -6369,10 +6375,7 @@ mod tests {
             Some(injected),
         )
         .expect_err("a substituted PRF provider must fail before qualification");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider);
         assert_eq!(substituted.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(substituted.derive_calls.load(Ordering::SeqCst), 0);
 
@@ -6383,10 +6386,7 @@ mod tests {
             Some(injected),
         )
         .expect_err("test-marked PRF provider must fail before qualification");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle);
         assert_eq!(test_marked.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(test_marked.derive_calls.load(Ordering::SeqCst), 0);
 
@@ -6398,10 +6398,7 @@ mod tests {
             Some(injected),
         )
         .expect_err("stale PRF provider must fail startup qualification");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale);
         assert!(!error.to_string().contains("must-never-escape"));
         assert!(!format!("{error:?}").contains("must-never-escape"));
         assert_eq!(stale.derive_calls.load(Ordering::SeqCst), 0);
@@ -6414,10 +6411,7 @@ mod tests {
             Some(injected),
         )
         .expect_err("zero PRF qualification revision must fail closed");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::InvalidQualification
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::InvalidQualification);
         assert!(!TransparencyRuntimeProviderQualificationV1::new(1, [0; 32]).is_valid());
 
         let mismatched = Arc::new(QualifiedTestPrfProvider::new(TEST_PRF_PROVIDER_HANDLE));
@@ -6428,10 +6422,7 @@ mod tests {
             Some(injected),
         )
         .expect_err("a valid but unconfigured PRF revision must fail startup");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch);
         assert_eq!(mismatched.derive_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -6462,10 +6453,7 @@ mod tests {
             .expect_err("policy drift before use must fail closed");
         assert_eq!(error, PrivacyCyclePrfProviderErrorV1::Unavailable);
         assert_eq!(provider.derive_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            qualified.revalidate(),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged)
-        );
+        transparency_exact_check!(eq => qualified.revalidate(), Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged));
 
         let provider = Arc::new(QualifiedTestPrfProvider::new(TEST_PRF_PROVIDER_HANDLE));
         let injected: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = provider.clone();
@@ -6490,10 +6478,7 @@ mod tests {
     fn qualified_release_anchor_rejects_invalid_adapters_before_state_access() {
         let error = QualifiedPrivacyReleaseAnchorV1::try_new(test_release_anchor_binding(), None)
             .expect_err("enabled finalized anchor must reject a missing provider");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::MissingProvider
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::MissingProvider);
 
         let test_marked = Arc::new(QualifiedTestReleaseAnchor::new(
             "mock:governance-dag:primary",
@@ -6502,10 +6487,7 @@ mod tests {
         let error =
             QualifiedPrivacyReleaseAnchorV1::try_new(test_release_anchor_binding(), Some(injected))
                 .expect_err("test-marked finalized anchor must fail before state access");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle);
         assert_eq!(test_marked.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(test_marked.head_calls.load(Ordering::SeqCst), 0);
         assert_eq!(test_marked.compare_and_set_calls.load(Ordering::SeqCst), 0);
@@ -6516,10 +6498,7 @@ mod tests {
         let error =
             QualifiedPrivacyReleaseAnchorV1::try_new(test_release_anchor_binding(), Some(injected))
                 .expect_err("stale finalized anchor must fail startup qualification");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale);
         assert!(!error.to_string().contains("must-never-escape"));
         assert!(!format!("{error:?}").contains("must-never-escape"));
         assert_eq!(stale.head_calls.load(Ordering::SeqCst), 0);
@@ -6530,10 +6509,7 @@ mod tests {
         let error =
             QualifiedPrivacyReleaseAnchorV1::try_new(test_release_anchor_binding(), Some(injected))
                 .expect_err("a valid but unconfigured anchor revision must fail startup");
-        assert_eq!(
-            error,
-            TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch
-        );
+        transparency_exact_check!(eq => error, TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch);
         assert_eq!(mismatched.head_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -6596,61 +6572,25 @@ mod tests {
         assert_eq!(error, PrivacyReleaseAnchorErrorV1::Unavailable);
         assert_eq!(provider.compare_and_set_calls.load(Ordering::SeqCst), 1);
         assert_eq!(provider.qualification_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            qualified.revalidate(),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged)
-        );
+        transparency_exact_check!(eq => qualified.revalidate(), Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged));
     }
 
     #[test]
     fn transparency_runtime_provider_handles_are_bounded_and_not_test_marked() {
-        assert_eq!(
-            TransparencyRuntimeProviderBindingV1::try_new(TEST_PRF_PROVIDER_HANDLE, 0, [0xC7; 32],),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredQualification)
-        );
-        assert_eq!(
-            TransparencyRuntimeProviderBindingV1::try_new(TEST_PRF_PROVIDER_HANDLE, 1, [0; 32],),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredQualification)
-        );
-        assert_eq!(
-            validate_transparency_runtime_provider_handle("", true),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle)
-        );
-        assert_eq!(
-            validate_transparency_runtime_provider_handle("kms:test:transparency", true),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle)
-        );
-        assert_eq!(
-            validate_transparency_runtime_provider_handle(
-                "https://operator:secret@lease.example?token=credential",
-                true,
-            ),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle)
-        );
+        transparency_exact_check!(eq => TransparencyRuntimeProviderBindingV1::try_new(TEST_PRF_PROVIDER_HANDLE, 0, [0xC7; 32],), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredQualification));
+        transparency_exact_check!(eq => TransparencyRuntimeProviderBindingV1::try_new(TEST_PRF_PROVIDER_HANDLE, 1, [0; 32],), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredQualification));
+        transparency_exact_check!(eq => validate_transparency_runtime_provider_handle("", true), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle));
+        transparency_exact_check!(eq => validate_transparency_runtime_provider_handle("kms:test:transparency", true), Err(TransparencyRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle));
+        transparency_exact_check!(eq => validate_transparency_runtime_provider_handle( "https://operator:secret@lease.example?token=credential", true, ), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle));
         for invalid in [
             "https://lease.example/source?token=credential",
             "https://lease.example/source#fragment",
             "https://lease.example/%73ource",
         ] {
-            assert_eq!(
-                validate_transparency_runtime_provider_handle(invalid, true),
-                Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle)
-            );
+            transparency_exact_check!(eq => validate_transparency_runtime_provider_handle(invalid, true), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle));
         }
-        assert_eq!(
-            validate_transparency_runtime_provider_handle(
-                "sealed://sorafs/transparency/dummy",
-                true,
-            ),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle)
-        );
-        assert_eq!(
-            validate_transparency_runtime_provider_handle(
-                &"a".repeat(iroha_config::parameters::PRODUCTION_RUNTIME_HANDLE_MAX_BYTES + 1),
-                false,
-            ),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidProviderHandle)
-        );
+        transparency_exact_check!(eq => validate_transparency_runtime_provider_handle( "sealed://sorafs/transparency/dummy", true, ), Err(TransparencyRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle));
+        transparency_exact_check!(eq => validate_transparency_runtime_provider_handle( &"a".repeat(iroha_config::parameters::PRODUCTION_RUNTIME_HANDLE_MAX_BYTES + 1), false, ), Err(TransparencyRuntimeProviderQualificationErrorV1::InvalidProviderHandle));
         validate_transparency_runtime_provider_handle(
             "sealed://sorafs/contest/transparency-production",
             true,
@@ -6666,12 +6606,7 @@ mod tests {
             0,
         )
         .expect_err("enabled leader leasing must reject a missing provider");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                TransparencyRuntimeProviderQualificationErrorV1::MissingProvider
-            )
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::MissingProvider ));
 
         let substituted = Arc::new(QualifiedTestLeaderLeaseProvider::new(
             "sealed-cas:transparency:secondary",
@@ -6683,12 +6618,7 @@ mod tests {
             0,
         )
         .expect_err("substituted leader-lease provider must fail before qualification");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider
-            )
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider ));
         assert_eq!(substituted.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(substituted.acquire_calls.load(Ordering::SeqCst), 0);
 
@@ -6702,12 +6632,7 @@ mod tests {
             0,
         )
         .expect_err("test-marked leader-lease provider must fail before qualification");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle
-            )
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle ));
         assert_eq!(test_marked.qualification_calls.load(Ordering::SeqCst), 0);
         assert_eq!(test_marked.acquire_calls.load(Ordering::SeqCst), 0);
     }
@@ -6725,12 +6650,7 @@ mod tests {
             0,
         )
         .expect_err("stale leader-lease provider must fail startup qualification");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale
-            )
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale ));
         assert!(!error.to_string().contains("must-never-escape"));
         assert!(!format!("{error:?}").contains("must-never-escape"));
         assert_eq!(stale.acquire_calls.load(Ordering::SeqCst), 0);
@@ -6746,12 +6666,7 @@ mod tests {
             0,
         )
         .expect_err("unconfigured leader-lease revision must fail startup");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch
-            )
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch ));
         assert_eq!(mismatched.acquire_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -6787,12 +6702,7 @@ mod tests {
             .acquire(test_leader_lease_scope(0xE2), 220, 260)
             .expect("acquire above the restored floor");
         assert_eq!(grant.fencing_token(), 42);
-        assert_eq!(
-            qualified
-                .restore_fencing_floor(42)
-                .expect_err("a live wrapper cannot be reseeded"),
-            TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken
-        );
+        transparency_exact_check!(eq => qualified .restore_fencing_floor(42) .expect_err("a live wrapper cannot be reseeded"), TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken);
     }
 
     #[test]
@@ -6807,10 +6717,7 @@ mod tests {
             u64::MAX,
         )
         .expect_err("maximum fencing floor cannot issue a strictly greater token");
-        assert_eq!(
-            error,
-            TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken
-        );
+        transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken);
         assert_eq!(provider.qualification_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -6827,45 +6734,26 @@ mod tests {
             .expect("acquire exact leader lease");
         assert_eq!(acquired.version(), TRANSPARENCY_LEADER_LEASE_VERSION_V1);
         assert_eq!(acquired.scope(), scope);
-        assert_eq!(
-            acquired.scope().cycle_id(),
-            privacy_aggregate_cycle_id(
-                scope.query_id(),
-                scope.window().cycle_start_unix,
-                scope.window().cycle_end_unix,
-            )
-        );
+        transparency_exact_check!(eq => acquired.scope().cycle_id(), privacy_aggregate_cycle_id( scope.query_id(), scope.window().cycle_start_unix, scope.window().cycle_end_unix, ));
         assert_eq!(acquired.fencing_token(), 8);
         assert_eq!(acquired.issued_at_unix(), 220);
         assert_eq!(acquired.expires_at_unix(), 260);
         assert_eq!(acquired.provider_binding(), &test_leader_lease_binding(1));
-        assert_eq!(
-            qualified.acquire(scope, 221, 270),
-            Err(TransparencyLeaderLeaseErrorV1::ActiveLeaseExists)
-        );
+        transparency_exact_check!(eq => qualified.acquire(scope, 221, 270), Err(TransparencyLeaderLeaseErrorV1::ActiveLeaseExists));
         assert_eq!(provider.acquire_calls.load(Ordering::SeqCst), 1);
 
         let wrong_holder = test_leader_lease_scope(0x12);
-        assert_eq!(
-            qualified.validate_for_use(wrong_holder, 222),
-            Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(wrong_holder, 222), Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch));
         let mut wrong_cycle_id = scope;
         wrong_cycle_id.cycle_id = [0xF2; 16];
-        assert_eq!(
-            qualified.validate_for_use(wrong_cycle_id, 222),
-            Err(TransparencyLeaderLeaseErrorV1::InvalidScope)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(wrong_cycle_id, 222), Err(TransparencyLeaderLeaseErrorV1::InvalidScope));
         let wrong_query = TransparencyLeaderLeaseScopeV1::try_new(
             [0xB1; 32],
             scope.window(),
             scope.holder_identity(),
         )
         .expect("valid distinct query scope");
-        assert_eq!(
-            qualified.validate_for_use(wrong_query, 223),
-            Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(wrong_query, 223), Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch));
         let wrong_window = TransparencyLeaderLeaseScopeV1::try_new(
             scope.query_id(),
             PrivacyAggregateCycleWindow {
@@ -6876,20 +6764,9 @@ mod tests {
             scope.holder_identity(),
         )
         .expect("valid distinct cycle scope");
-        assert_eq!(
-            qualified.validate_for_use(wrong_window, 224),
-            Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch)
-        );
-        assert_eq!(
-            qualified
-                .validate_for_use(scope, 225)
-                .expect("validate exact active lease"),
-            acquired
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 224),
-            Err(TransparencyLeaderLeaseErrorV1::ObservationTimeRollback)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(wrong_window, 224), Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch));
+        transparency_exact_check!(eq => qualified .validate_for_use(scope, 225) .expect("validate exact active lease"), acquired);
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 224), Err(TransparencyLeaderLeaseErrorV1::ObservationTimeRollback));
     }
 
     #[test]
@@ -6902,10 +6779,7 @@ mod tests {
         let acquired = qualified
             .acquire(scope, 220, 260)
             .expect("acquire exact leader lease");
-        assert_eq!(
-            qualified.renew(scope, 230, 250),
-            Err(TransparencyLeaderLeaseErrorV1::LeaseValidityRollback)
-        );
+        transparency_exact_check!(eq => qualified.renew(scope, 230, 250), Err(TransparencyLeaderLeaseErrorV1::LeaseValidityRollback));
         assert_eq!(provider.renew_calls.load(Ordering::SeqCst), 0);
         let renewed = qualified
             .renew(scope, 230, 300)
@@ -6917,10 +6791,7 @@ mod tests {
         assert_eq!(qualified.fencing_floor().expect("renewed floor"), 9);
 
         let wrong_holder = test_leader_lease_scope(0x12);
-        assert_eq!(
-            qualified.release(wrong_holder, 240),
-            Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch)
-        );
+        transparency_exact_check!(eq => qualified.release(wrong_holder, 240), Err(TransparencyLeaderLeaseErrorV1::ScopeMismatch));
         let receipt = qualified
             .release(scope, 240)
             .expect("release exact leader lease");
@@ -6930,14 +6801,8 @@ mod tests {
         assert_eq!(receipt.fencing_token(), renewed.fencing_token());
         assert_eq!(receipt.released_at_unix(), 240);
         assert_eq!(receipt.provider_binding(), &test_leader_lease_binding(1));
-        assert_eq!(
-            qualified.validate_for_use(scope, 241),
-            Err(TransparencyLeaderLeaseErrorV1::NoActiveLease)
-        );
-        assert_eq!(
-            qualified.release(scope, 242),
-            Err(TransparencyLeaderLeaseErrorV1::NoActiveLease)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 241), Err(TransparencyLeaderLeaseErrorV1::NoActiveLease));
+        transparency_exact_check!(eq => qualified.release(scope, 242), Err(TransparencyLeaderLeaseErrorV1::NoActiveLease));
         assert_eq!(provider.release_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -6950,10 +6815,7 @@ mod tests {
         let scope = test_leader_lease_scope(0x21);
 
         let first = qualified.acquire(scope, 220, 250).expect("first lease");
-        assert_eq!(
-            qualified.validate_for_use(scope, 250),
-            Err(TransparencyLeaderLeaseErrorV1::LeaseExpired)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 250), Err(TransparencyLeaderLeaseErrorV1::LeaseExpired));
         let second = qualified
             .acquire(scope, 250, 280)
             .expect("replace expired lease");
@@ -6964,18 +6826,9 @@ mod tests {
         provider
             .forced_fencing_token
             .store(renewed.fencing_token(), Ordering::SeqCst);
-        assert_eq!(
-            qualified.renew(scope, 270, 330),
-            Err(TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken)
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 271),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
-        assert_eq!(
-            qualified.acquire(scope, 329, 360),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
+        transparency_exact_check!(eq => qualified.renew(scope, 270, 330), Err(TransparencyLeaderLeaseErrorV1::NonMonotonicFencingToken));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 271), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
+        transparency_exact_check!(eq => qualified.acquire(scope, 329, 360), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
         let recovered = qualified
             .acquire(scope, 330, 360)
             .expect("recover only after the rejected replay grant expires");
@@ -6991,20 +6844,9 @@ mod tests {
         let scope = test_leader_lease_scope(0x31);
 
         provider.ambiguous_operation.store(1, Ordering::SeqCst);
-        assert_eq!(
-            qualified.acquire(scope, 220, 260),
-            Err(TransparencyLeaderLeaseErrorV1::Provider(
-                TransparencyLeaderLeaseProviderErrorV1::Ambiguous
-            ))
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 230),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
-        assert_eq!(
-            qualified.acquire(scope, 259, 280),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
+        transparency_exact_check!(eq => qualified.acquire(scope, 220, 260), Err(TransparencyLeaderLeaseErrorV1::Provider( TransparencyLeaderLeaseProviderErrorV1::Ambiguous )));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 230), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
+        transparency_exact_check!(eq => qualified.acquire(scope, 259, 280), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
         let after_ambiguous = qualified
             .acquire(scope, 260, 300)
             .expect("recover after ambiguous acquisition expiry");
@@ -7012,14 +6854,8 @@ mod tests {
         provider
             .invalid_response_operation
             .store(2, Ordering::SeqCst);
-        assert_eq!(
-            qualified.renew(scope, 270, 320),
-            Err(TransparencyLeaderLeaseErrorV1::InvalidGrant)
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 271),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
+        transparency_exact_check!(eq => qualified.renew(scope, 270, 320), Err(TransparencyLeaderLeaseErrorV1::InvalidGrant));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 271), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
         let after_malformed = qualified
             .acquire(scope, 320, 350)
             .expect("recover after malformed renewal response expiry");
@@ -7037,24 +6873,13 @@ mod tests {
             .acquire(scope, 220, 260)
             .expect("acquire original provider-revision lease");
         provider.revision.store(2, Ordering::SeqCst);
-        assert_eq!(
-            qualified.validate_for_use(scope, 230),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged.into())
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 230), Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged.into()));
         provider.revision.store(1, Ordering::SeqCst);
-        assert_eq!(
-            qualified.validate_for_use(scope, 231),
-            Err(TransparencyLeaderLeaseErrorV1::ProviderLineagePoisoned)
-        );
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 231), Err(TransparencyLeaderLeaseErrorV1::ProviderLineagePoisoned));
         provider.revision.store(2, Ordering::SeqCst);
 
         let rotated = qualify_test_leader_lease_provider(&provider, 2, original.fencing_token());
-        assert_eq!(
-            rotated.acquire(scope, 231, 270),
-            Err(TransparencyLeaderLeaseErrorV1::Provider(
-                TransparencyLeaderLeaseProviderErrorV1::Conflict
-            ))
-        );
+        transparency_exact_check!(eq => rotated.acquire(scope, 231, 270), Err(TransparencyLeaderLeaseErrorV1::Provider( TransparencyLeaderLeaseProviderErrorV1::Conflict )));
         let post_rotation = rotated
             .acquire(scope, 260, 300)
             .expect("fail over after prior-revision lease expiry");
@@ -7068,30 +6893,13 @@ mod tests {
         ));
         let qualified = qualify_test_leader_lease_provider(&provider, 1, 0);
         let scope = test_leader_lease_scope(0x33);
-        assert_eq!(
-            TransparencyLeaderLeaseReleaseReceiptV1::try_new(
-                [0xA1; 32],
-                scope,
-                1,
-                scope.window().due_at_unix - 1,
-                test_leader_lease_binding(1),
-            ),
-            Err(TransparencyLeaderLeaseErrorV1::InvalidReleaseReceipt)
-        );
+        transparency_exact_check!(eq => TransparencyLeaderLeaseReleaseReceiptV1::try_new( [0xA1; 32], scope, 1, scope.window().due_at_unix - 1, test_leader_lease_binding(1), ), Err(TransparencyLeaderLeaseErrorV1::InvalidReleaseReceipt));
         let original = qualified
             .acquire(scope, 220, 260)
             .expect("acquire lease for release checks");
         provider.ambiguous_operation.store(3, Ordering::SeqCst);
-        assert_eq!(
-            qualified.release(scope, 230),
-            Err(TransparencyLeaderLeaseErrorV1::Provider(
-                TransparencyLeaderLeaseProviderErrorV1::Ambiguous
-            ))
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 231),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
+        transparency_exact_check!(eq => qualified.release(scope, 230), Err(TransparencyLeaderLeaseErrorV1::Provider( TransparencyLeaderLeaseProviderErrorV1::Ambiguous )));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 231), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
         let after_ambiguous_release = qualified
             .acquire(scope, 260, 300)
             .expect("recover only after an ambiguously released lease expires");
@@ -7100,14 +6908,8 @@ mod tests {
         provider
             .invalid_response_operation
             .store(3, Ordering::SeqCst);
-        assert_eq!(
-            qualified.release(scope, 270),
-            Err(TransparencyLeaderLeaseErrorV1::InvalidReleaseReceipt)
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 271),
-            Err(TransparencyLeaderLeaseErrorV1::IndeterminateState)
-        );
+        transparency_exact_check!(eq => qualified.release(scope, 270), Err(TransparencyLeaderLeaseErrorV1::InvalidReleaseReceipt));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 271), Err(TransparencyLeaderLeaseErrorV1::IndeterminateState));
         let recovered = qualified
             .acquire(scope, 300, 340)
             .expect("recover after malformed release receipt expiry");
@@ -7127,14 +6929,8 @@ mod tests {
         provider
             .drift_during_operation
             .store(true, Ordering::SeqCst);
-        assert_eq!(
-            qualified.renew(scope, 230, 300),
-            Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged.into())
-        );
-        assert_eq!(
-            qualified.validate_for_use(scope, 231),
-            Err(TransparencyLeaderLeaseErrorV1::ProviderLineagePoisoned)
-        );
+        transparency_exact_check!(eq => qualified.renew(scope, 230, 300), Err(TransparencyRuntimeProviderQualificationErrorV1::IdentityOrPolicyChanged.into()));
+        transparency_exact_check!(eq => qualified.validate_for_use(scope, 231), Err(TransparencyLeaderLeaseErrorV1::ProviderLineagePoisoned));
     }
 
     #[test]
@@ -7181,21 +6977,11 @@ mod tests {
 
         let (winner, winner_scope, winner_grant, loser, loser_scope) = match (result_a, result_b) {
             (Ok(grant), Err(error)) => {
-                assert_eq!(
-                    error,
-                    TransparencyLeaderLeaseErrorV1::Provider(
-                        TransparencyLeaderLeaseProviderErrorV1::Conflict
-                    )
-                );
+                transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::Provider( TransparencyLeaderLeaseProviderErrorV1::Conflict ));
                 (replica_a, scope_a, grant, replica_b, scope_b)
             }
             (Err(error), Ok(grant)) => {
-                assert_eq!(
-                    error,
-                    TransparencyLeaderLeaseErrorV1::Provider(
-                        TransparencyLeaderLeaseProviderErrorV1::Conflict
-                    )
-                );
+                transparency_exact_check!(eq => error, TransparencyLeaderLeaseErrorV1::Provider( TransparencyLeaderLeaseProviderErrorV1::Conflict ));
                 (replica_b, scope_b, grant, replica_a, scope_a)
             }
             outcome => panic!("exactly one replica must acquire the lease: {outcome:?}"),
@@ -7208,10 +6994,7 @@ mod tests {
             .acquire(loser_scope, 231, 270)
             .expect("losing replica acquires after explicit release");
         assert!(failover.fencing_token() > winner_grant.fencing_token());
-        assert_ne!(
-            failover.scope().holder_identity(),
-            winner_scope.holder_identity()
-        );
+        transparency_exact_check!(ne => failover.scope().holder_identity(), winner_scope.holder_identity());
     }
 
     #[test]
@@ -7230,14 +7013,7 @@ mod tests {
 
         let sample_a = sample(b"aggregate-a/metric-a");
         assert_eq!(sample_a, sample(b"aggregate-a/metric-a"));
-        assert_ne!(
-            (sample_a, sample(b"aggregate-a/metric-b")),
-            (
-                sample(b"aggregate-b/metric-a"),
-                sample(b"aggregate-b/metric-b")
-            ),
-            "independent contexts must not collapse to one repeated sample pair"
-        );
+        transparency_exact_check!(ne => (sample_a, sample(b"aggregate-a/metric-b")), ( sample(b"aggregate-b/metric-a"), sample(b"aggregate-b/metric-b") ), "independent contexts must not collapse to one repeated sample pair");
     }
 
     #[test]
@@ -7252,13 +7028,7 @@ mod tests {
         assert_eq!(law.continuation_denominator, 2);
         assert_eq!(law.zero_numerator, 1);
         assert_eq!(law.zero_denominator, 3);
-        assert_ne!(
-            (law.zero_numerator, law.zero_denominator,),
-            (
-                law.continuation_denominator - law.continuation_numerator,
-                law.continuation_denominator,
-            )
-        );
+        transparency_exact_check!(ne => (law.zero_numerator, law.zero_denominator,), ( law.continuation_denominator - law.continuation_numerator, law.continuation_denominator, ));
     }
 
     #[test]
@@ -7325,11 +7095,7 @@ mod tests {
         assert_eq!(sample(positive_context, u64::MAX), u64::MAX);
         assert_eq!(sample(negative_context, 0), 0);
         let law = exact_discrete_laplace_law(1, 1, 1).expect("representable exact law");
-        assert!(
-            law.continuation_numerator > 0
-                && law.continuation_numerator < law.continuation_denominator,
-            "every finite latent tail length has nonzero probability"
-        );
+        transparency_exact_check!(bool => law.continuation_numerator > 0 && law.continuation_numerator < law.continuation_denominator, "every finite latent tail length has nonzero probability");
     }
 
     #[test]
@@ -7354,10 +7120,7 @@ mod tests {
         dimensioned_config(32)
             .validate()
             .expect("bounded whole-release sampler workload");
-        assert!(matches!(
-            dimensioned_config(40).validate(),
-            Err(PrivacyAggregateWorkerError::NoiseReleaseComplexityExceedsResourceLimit { .. })
-        ));
+        transparency_exact_check!(bool => matches!( dimensioned_config(40).validate(), Err(PrivacyAggregateWorkerError::NoiseReleaseComplexityExceedsResourceLimit { .. }) ));
     }
 
     #[test]
@@ -7376,10 +7139,7 @@ mod tests {
             Some(10),
         )
         .expect("clip contributions");
-        assert_eq!(
-            metrics.get("moderation_actions"),
-            Some(&("count".to_string(), 17))
-        );
+        transparency_exact_check!(eq => metrics.get("moderation_actions"), Some(&("count".to_string(), 17)));
     }
 
     #[test]
@@ -7414,29 +7174,13 @@ mod tests {
 
         assert_eq!(aggregates.len(), config.populations.len());
         assert_eq!(aggregates[0].population_label, "jurisdiction-a");
-        assert_eq!(
-            aggregates[0]
-                .metrics
-                .iter()
-                .map(|metric| (metric.key.as_str(), metric.unit.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("moderation_actions", "count")]
-        );
+        transparency_exact_check!(eq => aggregates[0] .metrics .iter() .map(|metric| (metric.key.as_str(), metric.unit.as_str())) .collect::<Vec<_>>(), vec![("moderation_actions", "count")]);
     }
 
     #[test]
     fn privacy_cycle_rejects_replay_overlap_and_metric_schema_differencing() {
         let event = privacy_event("event-a", 110);
-        assert!(matches!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &privacy_config(),
-                Some(privacy_prf_input([0x5A; 32])),
-                &[event.clone(), event.clone()],
-            ),
-            Err(PrivacyAggregateWorkerError::DuplicateSourceEvent)
-        ));
+        transparency_exact_check!(bool => matches!( build_privacy_aggregates_from_source_events( 100, 200, &privacy_config(), Some(privacy_prf_input([0x5A; 32])), &[event.clone(), event.clone()], ), Err(PrivacyAggregateWorkerError::DuplicateSourceEvent) ));
 
         let mut overlap_config = privacy_config();
         overlap_config
@@ -7449,33 +7193,7 @@ mod tests {
         other_population.subject_digest = event.subject_digest;
         other_population.population_label = "jurisdiction-b".to_string();
         other_population.population_digest = [0xB0; 32];
-        assert!(matches!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &overlap_config,
-                Some({
-                    let request = PrivacyCyclePrfRequestV1::new(
-                        overlap_config.query_id,
-                        overlap_config.policy_digest,
-                        privacy_population_inventory_digest(&overlap_config.populations),
-                        privacy_metric_schema_digest(&overlap_config.metrics),
-                        PrivacyAggregateCycleWindow {
-                            cycle_start_unix: 100,
-                            cycle_end_unix: 200,
-                            due_at_unix: 200,
-                        },
-                    )
-                    .expect("overlap config request");
-                    PrivacyCyclePrfInputV1::new(
-                        request,
-                        PrivacyCyclePrfOutputV1::new([0x5A; 32]).expect("valid overlap PRF output"),
-                    )
-                }),
-                &[event.clone(), other_population],
-            ),
-            Err(PrivacyAggregateWorkerError::SubjectPopulationOverlap)
-        ));
+        transparency_exact_check!(bool => matches!( build_privacy_aggregates_from_source_events( 100, 200, &overlap_config, Some({ let request = PrivacyCyclePrfRequestV1::new( overlap_config.query_id, overlap_config.policy_digest, privacy_population_inventory_digest(&overlap_config.populations), privacy_metric_schema_digest(&overlap_config.metrics), PrivacyAggregateCycleWindow { cycle_start_unix: 100, cycle_end_unix: 200, due_at_unix: 200, }, ) .expect("overlap config request"); PrivacyCyclePrfInputV1::new( request, PrivacyCyclePrfOutputV1::new([0x5A; 32]).expect("valid overlap PRF output"), ) }), &[event.clone(), other_population], ), Err(PrivacyAggregateWorkerError::SubjectPopulationOverlap) ));
 
         let mut mismatched_schema = privacy_event("event-b", 120);
         mismatched_schema
@@ -7485,16 +7203,7 @@ mod tests {
                 value: 1,
                 unit: "count".to_string(),
             });
-        assert!(matches!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &privacy_config(),
-                Some(privacy_prf_input([0x5A; 32])),
-                &[event, mismatched_schema],
-            ),
-            Err(PrivacyAggregateWorkerError::MetricSchemaMismatch)
-        ));
+        transparency_exact_check!(bool => matches!( build_privacy_aggregates_from_source_events( 100, 200, &privacy_config(), Some(privacy_prf_input([0x5A; 32])), &[event, mismatched_schema], ), Err(PrivacyAggregateWorkerError::MetricSchemaMismatch) ));
     }
 
     #[test]
@@ -7502,31 +7211,14 @@ mod tests {
         let events = (0..=PRIVACY_AGGREGATE_MAX_SOURCE_EVENTS_V1)
             .map(|index| privacy_event(&format!("event-{index:04}"), 110))
             .collect::<Vec<_>>();
-        assert_eq!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &privacy_config(),
-                Some(privacy_prf_input([0x5A; 32])),
-                &events,
-            ),
-            Err(PrivacyAggregateWorkerError::TooManySourceEvents {
-                count: PRIVACY_AGGREGATE_MAX_SOURCE_EVENTS_V1 + 1,
-                max: PRIVACY_AGGREGATE_MAX_SOURCE_EVENTS_V1,
-            })
-        );
+        transparency_exact_check!(eq => build_privacy_aggregates_from_source_events( 100, 200, &privacy_config(), Some(privacy_prf_input([0x5A; 32])), &events, ), Err(PrivacyAggregateWorkerError::TooManySourceEvents { count: PRIVACY_AGGREGATE_MAX_SOURCE_EVENTS_V1 + 1, max: PRIVACY_AGGREGATE_MAX_SOURCE_EVENTS_V1, }));
     }
 
     #[test]
     fn privacy_source_event_requires_subject_digest() {
         let mut event = privacy_event("event-a", 110);
         event.subject_digest = [0; 32];
-        assert_eq!(
-            event.validate(),
-            Err(PrivacyAggregateWorkerError::MissingDigest {
-                field: "subject_digest",
-            })
-        );
+        transparency_exact_check!(eq => event.validate(), Err(PrivacyAggregateWorkerError::MissingDigest { field: "subject_digest", }));
     }
 
     #[test]
@@ -7537,10 +7229,7 @@ mod tests {
             crate::GovernanceSubmissionOriginV1::AppealFinanceReport,
         ));
 
-        assert_eq!(
-            event.validate(),
-            Err(PrivacyAggregateWorkerError::InvalidSourceEventProvenance)
-        );
+        transparency_exact_check!(eq => event.validate(), Err(PrivacyAggregateWorkerError::InvalidSourceEventProvenance));
     }
 
     #[test]
@@ -7575,23 +7264,14 @@ mod tests {
             std::slice::from_ref(&without_provenance),
         )
         .expect("unattributed source set hashes");
-        assert_ne!(
-            changed_commitment, source_commitment,
-            "authenticated ingress identity must be part of the public source commitment"
-        );
+        transparency_exact_check!(ne => changed_commitment, source_commitment, "authenticated ingress identity must be part of the public source commitment");
     }
 
     #[test]
     fn privacy_source_event_enforces_text_and_metric_bounds() {
         let mut event = privacy_event("event-a", 110);
         event.event_id = "x".repeat(MODERATION_LEDGER_MAX_PUBLIC_TEXT_BYTES_V1 + 1);
-        assert_eq!(
-            event.validate(),
-            Err(PrivacyAggregateWorkerError::TextTooLong {
-                field: "event_id",
-                max: MODERATION_LEDGER_MAX_PUBLIC_TEXT_BYTES_V1,
-            })
-        );
+        transparency_exact_check!(eq => event.validate(), Err(PrivacyAggregateWorkerError::TextTooLong { field: "event_id", max: MODERATION_LEDGER_MAX_PUBLIC_TEXT_BYTES_V1, }));
 
         let mut event = privacy_event("event-a", 110);
         event.metrics = (0..=MODERATION_PRIVACY_MAX_METRICS_V1)
@@ -7601,13 +7281,7 @@ mod tests {
                 unit: "count".to_string(),
             })
             .collect();
-        assert_eq!(
-            event.validate(),
-            Err(PrivacyAggregateWorkerError::TooManySourceMetrics {
-                count: MODERATION_PRIVACY_MAX_METRICS_V1 + 1,
-                max: MODERATION_PRIVACY_MAX_METRICS_V1,
-            })
-        );
+        transparency_exact_check!(eq => event.validate(), Err(PrivacyAggregateWorkerError::TooManySourceMetrics { count: MODERATION_PRIVACY_MAX_METRICS_V1 + 1, max: MODERATION_PRIVACY_MAX_METRICS_V1, }));
     }
 
     #[test]
@@ -7628,10 +7302,7 @@ mod tests {
         let mut second = privacy_event("event-b", 120);
         second.metrics[0].value = u64::MAX;
 
-        assert_eq!(
-            build_privacy_aggregates_from_source_events(100, 200, &config, None, &[first, second],),
-            Err(PrivacyAggregateWorkerError::MetricArithmeticOverflow)
-        );
+        transparency_exact_check!(eq => build_privacy_aggregates_from_source_events(100, 200, &config, None, &[first, second],), Err(PrivacyAggregateWorkerError::MetricArithmeticOverflow));
     }
 
     #[test]
@@ -7666,22 +7337,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &config,
-                Some(privacy_prf_input([0x5A; 32])),
-                &[first, second],
-            ),
-            Err(
-                PrivacyAggregateWorkerError::NoiseParametersExceedResourceLimit {
-                    epsilon_numerator: 1,
-                    epsilon_denominator: 300,
-                    sensitivity: 40,
-                }
-            )
-        );
+        transparency_exact_check!(eq => build_privacy_aggregates_from_source_events( 100, 200, &config, Some(privacy_prf_input([0x5A; 32])), &[first, second], ), Err( PrivacyAggregateWorkerError::NoiseParametersExceedResourceLimit { epsilon_numerator: 1, epsilon_denominator: 300, sensitivity: 40, } ));
     }
 
     #[test]
@@ -7734,13 +7390,7 @@ mod tests {
         assert_eq!(first.sequence, 1);
         assert_eq!(second.sequence, 2);
         assert_eq!(second.previous_charge_digest, Some(first.charge_digest));
-        assert_eq!(
-            (
-                second.cumulative_epsilon_numerator,
-                second.cumulative_epsilon_denominator
-            ),
-            (1, 1)
-        );
+        transparency_exact_check!(eq => ( second.cumulative_epsilon_numerator, second.cumulative_epsilon_denominator ), (1, 1));
         ledger.validate().expect("ledger validates");
 
         let encoded = norito::to_bytes(&ledger).expect("budget ledger encodes");
@@ -7750,10 +7400,7 @@ mod tests {
         decoded.validate().expect("restored ledger validates");
 
         let before = ledger.clone();
-        assert_eq!(
-            ledger.charge(privacy_budget_policy(), [0x03; 16], 202, 1, 2),
-            Err(PrivacyCompositionBudgetError::BudgetExhausted)
-        );
+        transparency_exact_check!(eq => ledger.charge(privacy_budget_policy(), [0x03; 16], 202, 1, 2), Err(PrivacyCompositionBudgetError::BudgetExhausted));
         assert_eq!(ledger, before, "failed charges must be atomic");
     }
 
@@ -7764,40 +7411,25 @@ mod tests {
             .charge(privacy_budget_policy(), [0x01; 16], 200, 1, 4)
             .expect("budget charge");
         let before = ledger.clone();
-        assert_eq!(
-            ledger.charge(privacy_budget_policy(), [0x01; 16], 201, 1, 4),
-            Err(PrivacyCompositionBudgetError::DuplicateCycle)
-        );
+        transparency_exact_check!(eq => ledger.charge(privacy_budget_policy(), [0x01; 16], 201, 1, 4), Err(PrivacyCompositionBudgetError::DuplicateCycle));
         assert_eq!(ledger, before);
 
         let mut conflicting_policy = privacy_budget_policy();
         conflicting_policy.max_publications = 3;
-        assert_eq!(
-            ledger.charge(conflicting_policy, [0x02; 16], 201, 1, 4),
-            Err(PrivacyCompositionBudgetError::PolicyConflict)
-        );
+        transparency_exact_check!(eq => ledger.charge(conflicting_policy, [0x02; 16], 201, 1, 4), Err(PrivacyCompositionBudgetError::PolicyConflict));
         assert_eq!(ledger, before);
 
         let mut tampered = ledger.clone();
         tampered.chains[0].charges[0].cumulative_epsilon_numerator = 2;
-        assert_eq!(
-            tampered.validate(),
-            Err(PrivacyCompositionBudgetError::InvalidChargeChain)
-        );
+        transparency_exact_check!(eq => tampered.validate(), Err(PrivacyCompositionBudgetError::InvalidChargeChain));
         let mut tampered = ledger;
         tampered.chains[0].charges[0].charge_digest[0] ^= 1;
-        assert_eq!(
-            tampered.validate(),
-            Err(PrivacyCompositionBudgetError::InvalidChargeChain)
-        );
+        transparency_exact_check!(eq => tampered.validate(), Err(PrivacyCompositionBudgetError::InvalidChargeChain));
 
         let mut truncated =
             norito::to_bytes(&before).expect("encode valid privacy budget checkpoint");
         truncated.pop();
-        assert!(
-            norito::decode_from_bytes::<PrivacyCompositionBudgetLedgerV1>(&truncated).is_err(),
-            "truncated privacy budget checkpoint must fail closed"
-        );
+        transparency_exact_check!(bool => norito::decode_from_bytes::<PrivacyCompositionBudgetLedgerV1>(&truncated).is_err(), "truncated privacy budget checkpoint must fail closed");
     }
 
     fn privacy_release_record(
@@ -7885,19 +7517,11 @@ mod tests {
             privacy_release_record(200, 300, 0x61, delay_first.publication_block_hash);
         changed_delay.publish_delay_seconds = 10;
         changed_delay.due_at_unix = 310;
-        assert_eq!(
-            delay_ledger
-                .append(changed_delay)
-                .expect_err("publish delay is immutable for a query lineage"),
-            PrivacyReleaseLedgerErrorV1::InvalidRecord
-        );
+        transparency_exact_check!(eq => delay_ledger .append(changed_delay) .expect_err("publish delay is immutable for a query lineage"), PrivacyReleaseLedgerErrorV1::InvalidRecord);
 
         let mut tampered = ledger;
         tampered.records[0].private_source_digest[0] ^= 1;
-        assert_eq!(
-            tampered.validate(),
-            Err(PrivacyReleaseLedgerErrorV1::InvalidRecord)
-        );
+        transparency_exact_check!(eq => tampered.validate(), Err(PrivacyReleaseLedgerErrorV1::InvalidRecord));
     }
 
     #[test]
@@ -7922,10 +7546,7 @@ mod tests {
         assert_eq!(request.version(), PRIVACY_CYCLE_PRF_REQUEST_VERSION_V1);
         assert_eq!(request.query_id(), config.query_id);
         assert_eq!(request.policy_digest(), [0xC0; 32]);
-        assert_eq!(
-            request.cycle_id(),
-            privacy_aggregate_cycle_id(config.query_id, 100, 200)
-        );
+        transparency_exact_check!(eq => request.cycle_id(), privacy_aggregate_cycle_id(config.query_id, 100, 200));
         assert_eq!(request.cycle_start_unix(), 100);
         assert_eq!(request.cycle_end_unix(), 200);
 
@@ -7965,16 +7586,7 @@ mod tests {
         )
         .expect("changed operational due time");
         assert_eq!(request, changed_due);
-        assert_eq!(
-            PrivacyCyclePrfRequestV1::new(
-                [0; 32],
-                [0xC0; 32],
-                population_inventory_digest,
-                metric_schema_digest,
-                window,
-            ),
-            Err(PrivacyCyclePrfRequestErrorV1::MissingQueryId)
-        );
+        transparency_exact_check!(eq => PrivacyCyclePrfRequestV1::new( [0; 32], [0xC0; 32], population_inventory_digest, metric_schema_digest, window, ), Err(PrivacyCyclePrfRequestErrorV1::MissingQueryId));
     }
 
     #[test]
@@ -8003,23 +7615,10 @@ mod tests {
         assert_eq!(first.len(), 1);
         let aggregate = &first[0];
         let expected_commitment = privacy_prf_input([0x5A; 32]).commitment();
-        assert_eq!(
-            aggregate.noise_source,
-            ModerationPrivacyNoiseSourceV1::ThresholdPrf(expected_commitment)
-        );
-        assert!(
-            aggregate
-                .metadata
-                .iter()
-                .all(|item| item.value != hex::encode([0x5A; 32]))
-        );
+        transparency_exact_check!(eq => aggregate.noise_source, ModerationPrivacyNoiseSourceV1::ThresholdPrf(expected_commitment));
+        transparency_exact_check!(bool => aggregate .metadata .iter() .all(|item| item.value != hex::encode([0x5A; 32])));
         let encoded = norito::to_bytes(aggregate).expect("encode aggregate");
-        assert!(
-            !encoded
-                .windows(32)
-                .any(|window| window == [0x5A; 32].as_slice()),
-            "runtime threshold-PRF output must not enter the public aggregate"
-        );
+        transparency_exact_check!(bool => !encoded .windows(32) .any(|window| window == [0x5A; 32].as_slice()), "runtime threshold-PRF output must not enter the public aggregate");
 
         let changed = build_privacy_aggregates_from_source_events(
             100,
@@ -8029,10 +7628,7 @@ mod tests {
             &events,
         )
         .expect("build with changed runtime output");
-        assert_ne!(
-            changed[0].noise_source, aggregate.noise_source,
-            "the opaque public commitment must bind the runtime PRF output"
-        );
+        transparency_exact_check!(ne => changed[0].noise_source, aggregate.noise_source, "the opaque public commitment must bind the runtime PRF output");
     }
 
     #[test]
@@ -8055,37 +7651,16 @@ mod tests {
             wrong_request,
             PrivacyCyclePrfOutputV1::new([0x5A; 32]).expect("valid provider output"),
         );
-        assert_eq!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &privacy_config(),
-                Some(wrong_binding),
-                &events,
-            ),
-            Err(PrivacyAggregateWorkerError::CyclePrfBindingMismatch)
-        );
+        transparency_exact_check!(eq => build_privacy_aggregates_from_source_events( 100, 200, &privacy_config(), Some(wrong_binding), &events, ), Err(PrivacyAggregateWorkerError::CyclePrfBindingMismatch));
 
         let mut wrong_commitment = privacy_prf_input([0x5A; 32]);
         wrong_commitment.commitment.commitment[0] ^= 1;
-        assert_eq!(
-            build_privacy_aggregates_from_source_events(
-                100,
-                200,
-                &privacy_config(),
-                Some(wrong_commitment),
-                &events,
-            ),
-            Err(PrivacyAggregateWorkerError::CyclePrfCommitmentMismatch)
-        );
+        transparency_exact_check!(eq => build_privacy_aggregates_from_source_events( 100, 200, &privacy_config(), Some(wrong_commitment), &events, ), Err(PrivacyAggregateWorkerError::CyclePrfCommitmentMismatch));
 
         let input = privacy_prf_input([0x5A; 32]);
         let debug = format!("{input:?}");
         assert!(debug.contains("output: \"<redacted>\""));
-        assert!(
-            !debug.contains(&format!("{:?}", [0x5A; 32])),
-            "runtime threshold-PRF output must not enter Debug/log output"
-        );
+        transparency_exact_check!(bool => !debug.contains(&format!("{:?}", [0x5A; 32])), "runtime threshold-PRF output must not enter Debug/log output");
     }
 
     #[test]
@@ -8115,10 +7690,7 @@ mod tests {
         .expect("build second replica output");
 
         assert_eq!(first, second);
-        assert_eq!(
-            norito::to_bytes(&first).expect("encode first replica output"),
-            norito::to_bytes(&second).expect("encode second replica output")
-        );
+        transparency_exact_check!(eq => norito::to_bytes(&first).expect("encode first replica output"), norito::to_bytes(&second).expect("encode second replica output"));
     }
 
     #[test]
@@ -8143,10 +7715,7 @@ mod tests {
         )
         .expect("build suppression-only aggregate");
         assert_eq!(aggregates.len(), 1);
-        assert_eq!(
-            aggregates[0].noise_source,
-            ModerationPrivacyNoiseSourceV1::SuppressionOnly
-        );
+        transparency_exact_check!(eq => aggregates[0].noise_source, ModerationPrivacyNoiseSourceV1::SuppressionOnly);
     }
 
     #[test]
@@ -8164,14 +7733,7 @@ mod tests {
         )
         .expect_err("unbounded expected sampler work must fail");
 
-        assert_eq!(
-            error,
-            PrivacyAggregateWorkerError::NoiseParametersExceedResourceLimit {
-                epsilon_numerator: 1,
-                epsilon_denominator: 10_000,
-                sensitivity: 2,
-            }
-        );
+        transparency_exact_check!(eq => error, PrivacyAggregateWorkerError::NoiseParametersExceedResourceLimit { epsilon_numerator: 1, epsilon_denominator: 10_000, sensitivity: 2, });
     }
 
     #[test]
@@ -8185,21 +7747,11 @@ mod tests {
         let error = config
             .validate()
             .expect_err("worker-owned commitment key must be reserved");
-        assert_eq!(
-            error,
-            PrivacyAggregateWorkerError::ReservedMetadataKey {
-                key: MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1,
-            }
-        );
+        transparency_exact_check!(eq => error, PrivacyAggregateWorkerError::ReservedMetadataKey { key: MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1, });
 
         let mut missing_policy = privacy_config();
         missing_policy.policy_digest = [0; 32];
-        assert_eq!(
-            missing_policy.validate(),
-            Err(PrivacyAggregateWorkerError::MissingDigest {
-                field: "policy_digest",
-            })
-        );
+        transparency_exact_check!(eq => missing_policy.validate(), Err(PrivacyAggregateWorkerError::MissingDigest { field: "policy_digest", }));
     }
 
     #[test]
@@ -8211,26 +7763,15 @@ mod tests {
         assert_eq!(gar_entry.event_id, "gar:6761722d726563656970742d30303031");
         assert_eq!(gar_entry.occurred_at_unix, 1_800_000_010);
         assert_eq!(gar_entry.policy_digest, Some([0xAB; 32]));
-        assert_eq!(
-            gar_entry.payload_digest,
-            *blake3::hash(&norito::to_bytes(&gar_receipt).expect("encode gar")).as_bytes()
-        );
+        transparency_exact_check!(eq => gar_entry.payload_digest, *blake3::hash(&norito::to_bytes(&gar_receipt).expect("encode gar")).as_bytes());
         gar_entry.validate().expect("gar entry validates");
 
         let moderation_event = moderation_governance_event_fixture();
         let moderation_entry = moderation_ballot_governance_event_source_entry(&moderation_event)
             .expect("moderation source entry");
-        assert_eq!(
-            moderation_entry.kind,
-            ModerationLedgerEntryKindV1::ModerationAction
-        );
+        transparency_exact_check!(eq => moderation_entry.kind, ModerationLedgerEntryKindV1::ModerationAction);
         assert_eq!(moderation_entry.occurred_at_unix, 1_800_000_030);
-        assert!(
-            moderation_entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "winning_choice" && item.value == "overturn")
-        );
+        transparency_exact_check!(bool => moderation_entry .metadata .iter() .any(|item| item.key == "winning_choice" && item.value == "overturn"));
         moderation_entry
             .validate()
             .expect("moderation entry validates");
@@ -8238,10 +7779,7 @@ mod tests {
         let report = appeal_finance_report_fixture();
         let report_entry =
             appeal_finance_report_source_entry(&report).expect("appeal report source entry");
-        assert_eq!(
-            report_entry.kind,
-            ModerationLedgerEntryKindV1::AppealOutcome
-        );
+        transparency_exact_check!(eq => report_entry.kind, ModerationLedgerEntryKindV1::AppealOutcome);
         assert_eq!(report_entry.policy_digest, Some([0xA7; 32]));
         assert_eq!(report_entry.subject, "case-42");
         report_entry
@@ -8251,33 +7789,13 @@ mod tests {
         let receipt = appeal_finance_settlement_receipt_fixture();
         let receipt_entry = appeal_finance_settlement_receipt_source_entry(&receipt)
             .expect("appeal settlement source entry");
-        assert_eq!(
-            receipt_entry.kind,
-            ModerationLedgerEntryKindV1::AppealOutcome
-        );
+        transparency_exact_check!(eq => receipt_entry.kind, ModerationLedgerEntryKindV1::AppealOutcome);
         assert_eq!(receipt_entry.policy_digest, Some([0x44; 32]));
         assert_eq!(receipt_entry.subject, "case-42:drawdown_non_refund");
-        assert_eq!(
-            receipt_entry.event_id,
-            format!(
-                "appeal-finance-settlement:{}:{}:{}",
-                hex::encode(receipt.receipt_id),
-                receipt.finalized_block_height,
-                hex::encode(receipt.finalized_block_hash)
-            )
-        );
-        assert!(receipt_entry.metadata.iter().any(|item| {
-            item.key == "appeal_finance_policy_digest_hex"
-                && item.value == hex::encode(receipt.appeal_finance_policy_digest)
-        }));
-        assert!(receipt_entry.metadata.iter().any(|item| {
-            item.key == "finalized_block_height"
-                && item.value == receipt.finalized_block_height.to_string()
-        }));
-        assert!(receipt_entry.metadata.iter().any(|item| {
-            item.key == "finalized_block_hash_hex"
-                && item.value == hex::encode(receipt.finalized_block_hash)
-        }));
+        transparency_exact_check!(eq => receipt_entry.event_id, format!( "appeal-finance-settlement:{}:{}:{}", hex::encode(receipt.receipt_id), receipt.finalized_block_height, hex::encode(receipt.finalized_block_hash) ));
+        transparency_exact_check!(bool => receipt_entry.metadata.iter().any(|item| { item.key == "appeal_finance_policy_digest_hex" && item.value == hex::encode(receipt.appeal_finance_policy_digest) }));
+        transparency_exact_check!(bool => receipt_entry.metadata.iter().any(|item| { item.key == "finalized_block_height" && item.value == receipt.finalized_block_height.to_string() }));
+        transparency_exact_check!(bool => receipt_entry.metadata.iter().any(|item| { item.key == "finalized_block_hash_hex" && item.value == hex::encode(receipt.finalized_block_hash) }));
         receipt_entry
             .validate()
             .expect("appeal settlement entry validates");
@@ -8296,14 +7814,8 @@ mod tests {
             appeal_finance_settlement_receipt_source_entry(&changed_height_receipt)
                 .expect("changed finalized height remains structurally valid");
         assert_ne!(changed_height_entry.event_id, receipt_entry.event_id);
-        assert_ne!(
-            changed_height_entry.payload_digest,
-            receipt_entry.payload_digest
-        );
-        assert_ne!(
-            changed_height_entry.summary_digest,
-            receipt_entry.summary_digest
-        );
+        transparency_exact_check!(ne => changed_height_entry.payload_digest, receipt_entry.payload_digest);
+        transparency_exact_check!(ne => changed_height_entry.summary_digest, receipt_entry.summary_digest);
 
         let mut changed_hash_receipt = receipt;
         changed_hash_receipt.finalized_block_hash[0] ^= 0x01;
@@ -8311,14 +7823,8 @@ mod tests {
             appeal_finance_settlement_receipt_source_entry(&changed_hash_receipt)
                 .expect("changed finalized hash remains structurally valid");
         assert_ne!(changed_hash_entry.event_id, receipt_entry.event_id);
-        assert_ne!(
-            changed_hash_entry.payload_digest,
-            receipt_entry.payload_digest
-        );
-        assert_ne!(
-            changed_hash_entry.summary_digest,
-            receipt_entry.summary_digest
-        );
+        transparency_exact_check!(ne => changed_hash_entry.payload_digest, receipt_entry.payload_digest);
+        transparency_exact_check!(ne => changed_hash_entry.summary_digest, receipt_entry.summary_digest);
     }
 
     #[test]
@@ -8336,73 +7842,24 @@ mod tests {
                 .as_bytes(),
         );
 
-        assert_eq!(
-            entry.event_id,
-            format!(
-                "reserve-ledger:{}:{}:{}:{}",
-                event.sequence, event.block_height, expected_block_hash, event.event_index
-            )
-        );
+        transparency_exact_check!(eq => entry.event_id, format!( "reserve-ledger:{}:{}:{}:{}", event.sequence, event.block_height, expected_block_hash, event.event_index ));
         assert_eq!(entry.occurred_at_unix, 1_800_000_123);
-        assert_eq!(
-            entry.kind,
-            ModerationLedgerEntryKindV1::Custom("sorafs_reserve_movement_approved".to_string())
-        );
+        transparency_exact_check!(eq => entry.kind, ModerationLedgerEntryKindV1::Custom("sorafs_reserve_movement_approved".to_string()));
         assert_eq!(entry.policy_digest, Some(*event.event.policy_digest()));
-        assert_eq!(
-            entry.subject,
-            format!("reserve-provider:{expected_provider_id}")
-        );
-        assert!(
-            entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "block_hash_hex" && item.value == expected_block_hash)
-        );
-        assert!(
-            entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "event_kind" && item.value == "movement_approved")
-        );
-        assert!(
-            entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "operation_id_hex"
-                    && item.value == hex::encode([0xC3; 32]))
-        );
-        assert!(
-            entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "authority_account_digest_hex")
-        );
-        assert!(
-            entry
-                .metadata
-                .iter()
-                .all(|item| item.value != event.event.authority().to_string()),
-            "raw authority account must not enter public transparency metadata"
-        );
+        transparency_exact_check!(eq => entry.subject, format!("reserve-provider:{expected_provider_id}"));
+        transparency_exact_check!(bool => entry .metadata .iter() .any(|item| item.key == "block_hash_hex" && item.value == expected_block_hash));
+        transparency_exact_check!(bool => entry .metadata .iter() .any(|item| item.key == "event_kind" && item.value == "movement_approved"));
+        transparency_exact_check!(bool => entry .metadata .iter() .any(|item| item.key == "operation_id_hex" && item.value == hex::encode([0xC3; 32])));
+        transparency_exact_check!(bool => entry .metadata .iter() .any(|item| item.key == "authority_account_digest_hex"));
+        transparency_exact_check!(bool => entry .metadata .iter() .all(|item| item.value != event.event.authority().to_string()), "raw authority account must not enter public transparency metadata");
         let canonical = event.encode();
-        assert_eq!(
-            entry.payload_digest,
-            reserve_source_payload_digest(
-                "reserve_finalized_event",
-                &[("canonical_event", canonical.as_slice())],
-            )
-        );
+        transparency_exact_check!(eq => entry.payload_digest, reserve_source_payload_digest( "reserve_finalized_event", &[("canonical_event", canonical.as_slice())], ));
         entry.validate().expect("derived entry validates");
 
         let replica =
             reserve_finalized_event_source_entry(&event).expect("second replica source entry");
         assert_eq!(replica, entry);
-        assert_eq!(
-            replica.encode(),
-            entry.encode(),
-            "replicas must emit byte-identical source entries"
-        );
+        transparency_exact_check!(eq => replica.encode(), entry.encode(), "replicas must emit byte-identical source entries");
 
         let mut competing_fork = event.clone();
         competing_fork.block_hash[0] ^= 0xFF;
@@ -8417,17 +7874,8 @@ mod tests {
         let policy = reserve_finalized_event_fixture(SorafsReserveLedgerEventKind::PolicyActivated);
         let policy_entry =
             reserve_finalized_event_source_entry(&policy).expect("policy activation source");
-        assert_eq!(
-            policy_entry.kind,
-            ModerationLedgerEntryKindV1::Custom("sorafs_reserve_policy_activated".to_string())
-        );
-        assert_eq!(
-            policy_entry.subject,
-            format!(
-                "reserve-policy:{}",
-                hex::encode(policy.event.policy_digest())
-            )
-        );
+        transparency_exact_check!(eq => policy_entry.kind, ModerationLedgerEntryKindV1::Custom("sorafs_reserve_policy_activated".to_string()));
+        transparency_exact_check!(eq => policy_entry.subject, format!( "reserve-policy:{}", hex::encode(policy.event.policy_digest()) ));
 
         for kind in [
             SorafsReserveLedgerEventKind::AppealAccepted,
@@ -8436,10 +7884,7 @@ mod tests {
             let appeal = reserve_finalized_event_fixture(kind);
             let appeal_entry =
                 reserve_finalized_event_source_entry(&appeal).expect("appeal outcome source");
-            assert_eq!(
-                appeal_entry.kind,
-                ModerationLedgerEntryKindV1::AppealOutcome
-            );
+            transparency_exact_check!(eq => appeal_entry.kind, ModerationLedgerEntryKindV1::AppealOutcome);
         }
     }
 
@@ -8518,13 +7963,7 @@ mod tests {
         malformed.push(reserve_finalized_event_from_wire_fixture(&malformed_policy));
 
         for event in malformed {
-            assert!(
-                matches!(
-                    reserve_finalized_event_source_entry(&event),
-                    Err(TransparencySourceEntryAdapterError::InvalidReserveFinalizedEvent { .. })
-                ),
-                "malformed event unexpectedly accepted: {event:?}"
-            );
+            transparency_exact_check!(bool => matches!( reserve_finalized_event_source_entry(&event), Err(TransparencySourceEntryAdapterError::InvalidReserveFinalizedEvent { .. }) ), "malformed event unexpectedly accepted: {event:?}");
         }
     }
 
@@ -8534,28 +7973,19 @@ mod tests {
         receipt.receipt_id = [0; 16];
         let err = gar_enforcement_receipt_source_entry(&receipt)
             .expect_err("zero GAR receipt id rejected");
-        assert!(matches!(
-            err,
-            TransparencySourceEntryAdapterError::InvalidGarReceipt { .. }
-        ));
+        transparency_exact_check!(bool => matches!( err, TransparencySourceEntryAdapterError::InvalidGarReceipt { .. } ));
 
         let mut event = moderation_governance_event_fixture();
         event.tally = None;
         let err = moderation_ballot_governance_event_source_entry(&event)
             .expect_err("invalid moderation event rejected");
-        assert!(matches!(
-            err,
-            TransparencySourceEntryAdapterError::InvalidModerationEvent { .. }
-        ));
+        transparency_exact_check!(bool => matches!( err, TransparencySourceEntryAdapterError::InvalidModerationEvent { .. } ));
 
         let mut report = appeal_finance_report_fixture();
         report.report_id = [0; 16];
         let err = appeal_finance_report_source_entry(&report)
             .expect_err("invalid appeal report rejected");
-        assert!(matches!(
-            err,
-            TransparencySourceEntryAdapterError::InvalidAppealFinanceReport { .. }
-        ));
+        transparency_exact_check!(bool => matches!( err, TransparencySourceEntryAdapterError::InvalidAppealFinanceReport { .. } ));
 
         let mut zero_height = appeal_finance_settlement_receipt_fixture();
         zero_height.finalized_block_height = 0;
@@ -8564,10 +7994,7 @@ mod tests {
         for receipt in [zero_height, zero_hash] {
             let err = appeal_finance_settlement_receipt_source_entry(&receipt)
                 .expect_err("invalid finalized cursor rejected");
-            assert!(matches!(
-                err,
-                TransparencySourceEntryAdapterError::InvalidAppealFinanceSettlementReceipt { .. }
-            ));
+            transparency_exact_check!(bool => matches!( err, TransparencySourceEntryAdapterError::InvalidAppealFinanceSettlementReceipt { .. } ));
         }
     }
 
@@ -8613,30 +8040,9 @@ mod tests {
         .expect("build source ledger entries");
 
         assert_eq!(entries.len(), 4);
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.subject.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "appeal-case-1",
-                "gar-receipt-1",
-                "hold-case-1",
-                "redaction-case-1"
-            ]
-        );
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.sequence)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|entry| entry.version == MODERATION_LEDGER_ENTRY_VERSION_V1)
-        );
+        transparency_exact_check!(eq => entries .iter() .map(|entry| entry.subject.as_str()) .collect::<Vec<_>>(), vec![ "appeal-case-1", "gar-receipt-1", "hold-case-1", "redaction-case-1" ]);
+        transparency_exact_check!(eq => entries .iter() .map(|entry| entry.sequence) .collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        transparency_exact_check!(bool => entries .iter() .all(|entry| entry.version == MODERATION_LEDGER_ENTRY_VERSION_V1));
         assert!(entries.iter().all(|entry| entry.cycle_id == cycle_id));
         assert!(entries.iter().all(|entry| entry.validate().is_ok()));
         let ids = entries

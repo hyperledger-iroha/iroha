@@ -2,6 +2,12 @@
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -212,10 +218,7 @@ mod tests {
         expected.sort();
         assert_eq!(names, expected);
         for slot in &store.slots {
-            assert_eq!(
-                slot.handle.metadata().expect("slot metadata").len(),
-                store.layout.slot_file_bytes
-            );
+            assertion_rows! { assert_eq!( slot.handle.metadata().expect("slot metadata").len(), store.layout.slot_file_bytes ); }
         }
     }
 
@@ -245,12 +248,7 @@ mod tests {
                     .expect_err("retained reader slot descriptor must reject writes");
             assert_ne!(error.kind(), io::ErrorKind::Interrupted);
         }
-        assert!(
-            read_only_store
-                .compare_and_swap(&read_only_predecessor, b"forbidden")
-                .is_err(),
-            "a store reopened through read-only descriptors must not commit"
-        );
+        assertion_rows! { assert!( read_only_store .compare_and_swap(&read_only_predecessor, b"forbidden") .is_err(), "a store reopened through read-only descriptors must not commit" ); }
         let snapshot = reader_root
             .load_existing_two_slot_store_v1(config)
             .expect("load existing store through a read-only capability");
@@ -262,14 +260,8 @@ mod tests {
             .load_existing_two_slot_store_v1(absent.clone())
             .expect_err("read-only loading must not initialize an absent store");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(
-            !temp.path().join(&absent.store_name).exists(),
-            "read-only loading must not create the requested store"
-        );
-        assert!(
-            !temp.path().join(two_slot_init_lock_name(&absent)).exists(),
-            "read-only loading must not create an initializer lock"
-        );
+        assertion_rows! { assert!( !temp.path().join(&absent.store_name).exists(), "read-only loading must not create the requested store" ); }
+        assertion_rows! { assert!( !temp.path().join(two_slot_init_lock_name(&absent)).exists(), "read-only loading must not create an initializer lock" ); }
     }
 
     #[test]
@@ -287,32 +279,15 @@ mod tests {
             .open_or_create_two_slot_store_v1(existing_config, b"replacement")
             .expect_err("read-only root must not return a mutable existing store");
         assert_eq!(existing_error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            writable_root.child_names().expect("re-enumerate test root"),
-            before,
-            "read-only open must not create an initializer or staging artifact"
-        );
-        assert_eq!(
-            existing_store
-                .load()
-                .expect("reload existing store")
-                .payload(),
-            b"existing",
-            "read-only open must not mutate the existing store"
-        );
+        assertion_rows! { assert_eq!( writable_root.child_names().expect("re-enumerate test root"), before, "read-only open must not create an initializer or staging artifact" ); }
+        assertion_rows! { assert_eq!( existing_store .load() .expect("reload existing store") .payload(), b"existing", "read-only open must not mutate the existing store" ); }
 
         let absent_config = two_slot_config("absent-store");
         let absent_error = read_only_root
             .open_or_create_two_slot_store_v1(absent_config, b"initial")
             .expect_err("read-only root must not initialize an absent store");
         assert_eq!(absent_error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            writable_root
-                .child_names()
-                .expect("enumerate after rejection"),
-            before,
-            "read-only initialization must not create an init lock, stage, or canonical store"
-        );
+        assertion_rows! { assert_eq!( writable_root .child_names() .expect("enumerate after rejection"), before, "read-only initialization must not create an init lock, stage, or canonical store" ); }
     }
 
     #[test]
@@ -332,14 +307,7 @@ mod tests {
         }
         assert_eq!(snapshot.generation(), 1_026);
         assert_eq!(store.load().expect("load final update"), snapshot);
-        assert_eq!(
-            store
-                .directory
-                .child_names_bounded(2)
-                .expect("bounded inventory")
-                .len(),
-            2
-        );
+        assertion_rows! { assert_eq!( store .directory .child_names_bounded(2) .expect("bounded inventory") .len(), 2 ); }
         let logical_bytes = store
             .slots
             .iter()
@@ -403,10 +371,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("load after {fault_label}: {error}"));
             assert_eq!(snapshot.generation(), 1, "fault label {fault_label}");
             assert_eq!(snapshot.payload(), b"initial", "fault label {fault_label}");
-            assert!(
-                root_two_slot_stage_names(&root, &config).is_empty(),
-                "recovery must preserve stages in lost+found after {fault_label}"
-            );
+            assertion_rows! { assert!( root_two_slot_stage_names(&root, &config).is_empty(), "recovery must preserve stages in lost+found after {fault_label}" ); }
         }
     }
 
@@ -470,10 +435,7 @@ mod tests {
         let second_store = root
             .open_or_create_two_slot_store_v1(config, b"old")
             .expect("reopen with independent handles");
-        assert!(!Arc::ptr_eq(
-            &first_store.slots[0].handle,
-            &second_store.slots[0].handle
-        ));
+        assertion_rows! { assert!(!Arc::ptr_eq( &first_store.slots[0].handle, &second_store.slots[0].handle )); }
         let expected = first_store.load().expect("load predecessor");
         let barrier = Arc::new(Barrier::new(3));
         let mut writers = Vec::new();
@@ -514,10 +476,7 @@ mod tests {
 
         let process_guard = store.process_lock.lock().expect("hold process lock");
         assert!(matches!(store.try_load(), Err(TwoSlotTryErrorV1::Busy)));
-        assert!(matches!(
-            store.try_compare_and_swap(&expected, b"new"),
-            Err(TwoSlotTryErrorV1::Busy)
-        ));
+        assertion_rows! { assert!(matches!( store.try_compare_and_swap(&expected, b"new"), Err(TwoSlotTryErrorV1::Busy) )); }
         drop(process_guard);
 
         let blocker = fs::OpenOptions::new()
@@ -527,10 +486,7 @@ mod tests {
             .expect("open independent blocker handle");
         fs::File::lock(&blocker).expect("hold operating-system lock");
         assert!(matches!(store.try_load(), Err(TwoSlotTryErrorV1::Busy)));
-        assert!(matches!(
-            store.try_compare_and_swap(&expected, b"new"),
-            Err(TwoSlotTryErrorV1::Busy)
-        ));
+        assertion_rows! { assert!(matches!( store.try_compare_and_swap(&expected, b"new"), Err(TwoSlotTryErrorV1::Busy) )); }
         fs::File::unlock(&blocker).expect("release operating-system lock");
         assert_eq!(store.try_load().expect("load after lock release"), expected);
     }
@@ -557,22 +513,9 @@ mod tests {
         assert_eq!(committed.generation(), 2);
         assert_eq!(committed.payload(), b"committed");
 
-        assert_eq!(
-            second_store
-                .try_compare_and_swap(&expected, b"committed")
-                .expect("recognize exact replay"),
-            TwoSlotCasOutcomeV1::Stored(committed.clone())
-        );
-        assert_eq!(
-            second_store
-                .try_compare_and_swap(&expected, b"different")
-                .expect("report stale predecessor"),
-            TwoSlotCasOutcomeV1::Conflict(committed.clone())
-        );
-        assert_eq!(
-            first_store.try_load().expect("load after conflict"),
-            committed
-        );
+        assertion_rows! { assert_eq!( second_store .try_compare_and_swap(&expected, b"committed") .expect("recognize exact replay"), TwoSlotCasOutcomeV1::Stored(committed.clone()) ); }
+        assertion_rows! { assert_eq!( second_store .try_compare_and_swap(&expected, b"different") .expect("report stale predecessor"), TwoSlotCasOutcomeV1::Conflict(committed.clone()) ); }
+        assertion_rows! { assert_eq!( first_store.try_load().expect("load after conflict"), committed ); }
     }
 
     #[test]
@@ -643,40 +586,17 @@ mod tests {
             second.release().expect("release second init lock");
         });
         started_rx.recv().expect("waiter started");
-        assert_eq!(
-            acquired_rx.recv_timeout(Duration::from_millis(150)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "independent init-lock handle must block"
-        );
+        assertion_rows! { assert_eq!( acquired_rx.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout), "independent init-lock handle must block" ); }
         first.release().expect("release first init lock");
-        assert_eq!(
-            acquired_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("second lock acquires after handoff"),
-            first_identity
-        );
+        assertion_rows! { assert_eq!( acquired_rx .recv_timeout(Duration::from_secs(5)) .expect("second lock acquires after handoff"), first_identity ); }
         waiter.join().expect("init-lock waiter did not panic");
     }
 
     #[test]
     fn two_slot_bounded_initialization_times_out_and_recovers_after_lock_release() {
-        assert!(
-            TwoSlotInitializationWaitV1::try_new(Duration::ZERO, Duration::from_millis(1)).is_err()
-        );
-        assert!(
-            TwoSlotInitializationWaitV1::try_new(
-                Duration::from_secs(301),
-                Duration::from_millis(1),
-            )
-            .is_err()
-        );
-        assert!(
-            TwoSlotInitializationWaitV1::try_new(
-                Duration::from_millis(5),
-                Duration::from_millis(6),
-            )
-            .is_err()
-        );
+        assertion_rows! { assert!( TwoSlotInitializationWaitV1::try_new(Duration::ZERO, Duration::from_millis(1)).is_err() ); }
+        assertion_rows! { assert!( TwoSlotInitializationWaitV1::try_new( Duration::from_secs(301), Duration::from_millis(1), ) .is_err() ); }
+        assertion_rows! { assert!( TwoSlotInitializationWaitV1::try_new( Duration::from_millis(5), Duration::from_millis(6), ) .is_err() ); }
 
         let temp = tempdir().expect("tempdir");
         let root = test_root(temp.path());
@@ -699,10 +619,7 @@ mod tests {
         let recovered = root
             .open_or_create_two_slot_store_v1_bounded(config, b"initial", wait)
             .expect("initialize after release");
-        assert_eq!(
-            recovered.load().expect("load recovered store").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( recovered.load().expect("load recovered store").payload(), b"initial" ); }
     }
 
     #[test]
@@ -723,10 +640,7 @@ mod tests {
             .open_or_create_two_slot_store_v1_bounded(config, b"initial", wait)
             .expect("bounded initializer acquires after handoff");
         releaser.join().expect("releaser did not panic");
-        assert_eq!(
-            store.load().expect("load initialized store").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( store.load().expect("load initialized store").payload(), b"initial" ); }
     }
 
     #[test]
@@ -762,10 +676,7 @@ mod tests {
                 }
                 Ok(guard) => drop(guard),
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "blocked load did not reach its per-store OS-lock wait"
-            );
+            assertion_rows! { assert!( std::time::Instant::now() < deadline, "blocked load did not reach its per-store OS-lock wait" ); }
             thread::yield_now();
         }
         let (independent_tx, independent_rx) = mpsc::channel();
@@ -784,13 +695,7 @@ mod tests {
             .join()
             .expect("independent waiter did not panic");
         assert_eq!(blocked_result.payload(), b"blocked");
-        assert_eq!(
-            independent_result
-                .expect("unrelated store progresses before blocker release")
-                .expect("independent load succeeds")
-                .payload(),
-            b"independent"
-        );
+        assertion_rows! { assert_eq!( independent_result .expect("unrelated store progresses before blocker release") .expect("independent load succeeds") .payload(), b"independent" ); }
     }
 
     #[test]
@@ -803,12 +708,7 @@ mod tests {
         let snapshot = store.load().expect("load empty payload");
         assert_eq!(snapshot.generation(), 1);
         assert!(snapshot.payload().is_empty());
-        assert_eq!(
-            store
-                .compare_and_swap(&snapshot, b"")
-                .expect("empty exact no-op"),
-            snapshot
-        );
+        assertion_rows! { assert_eq!( store .compare_and_swap(&snapshot, b"") .expect("empty exact no-op"), snapshot ); }
     }
 
     #[test]
@@ -874,10 +774,7 @@ mod tests {
             .compare_and_swap(&foreign, b"substitute")
             .expect_err("foreign snapshot must not authorize CAS");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            right.load().expect("right store unchanged").payload(),
-            b"right"
-        );
+        assertion_rows! { assert_eq!( right.load().expect("right store unchanged").payload(), b"right" ); }
     }
 
     #[test]
@@ -895,17 +792,8 @@ mod tests {
             .expect("corrupt immutable reserved byte");
         store.slots[0].handle.sync_all().expect("sync corruption");
         assert!(store.load().is_err());
-        assert!(
-            root.open_or_create_two_slot_store_v1(config.clone(), b"replacement")
-                .is_err(),
-            "invalid canonical must never be overwritten"
-        );
-        assert_eq!(
-            root.open_directory(OsStr::new(&config.store_name))
-                .expect("canonical remains present")
-                .identity,
-            identity
-        );
+        assertion_rows! { assert!( root.open_or_create_two_slot_store_v1(config.clone(), b"replacement") .is_err(), "invalid canonical must never be overwritten" ); }
+        assertion_rows! { assert_eq!( root.open_directory(OsStr::new(&config.store_name)) .expect("canonical remains present") .identity, identity ); }
     }
 
     #[test]
@@ -973,13 +861,7 @@ mod tests {
             },
         );
         if let Ok(store) = result {
-            assert_eq!(
-                store
-                    .load()
-                    .expect("only the exact original may be trusted")
-                    .payload(),
-                b"initial"
-            );
+            assertion_rows! { assert_eq!( store .load() .expect("only the exact original may be trusted") .payload(), b"initial" ); }
         }
         let stage_name = substituted_stage_name.expect("substitution hook ran");
         let mut candidates = vec![
@@ -1037,15 +919,9 @@ mod tests {
             .open_directory(OsStr::new(&hard_link_config.store_name))
             .is_ok()
         {
-            assert!(
-                try_load_test_canonical(&hard_link_root, &hard_link_config).is_err(),
-                "hard-linked promotion target must never be trusted"
-            );
+            assertion_rows! { assert!( try_load_test_canonical(&hard_link_root, &hard_link_config).is_err(), "hard-linked promotion target must never be trusted" ); }
         }
-        assert_eq!(
-            root_two_slot_stage_names(&hard_link_root, &hard_link_config).len(),
-            1
-        );
+        assertion_rows! { assert_eq!( root_two_slot_stage_names(&hard_link_root, &hard_link_config).len(), 1 ); }
     }
 
     #[test]
@@ -1069,17 +945,11 @@ mod tests {
         let store = root
             .open_or_create_two_slot_store_v1(config.clone(), b"initial")
             .expect("preserve partial stages and continue");
-        assert_eq!(
-            store.load().expect("load initialized store").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( store.load().expect("load initialized store").payload(), b"initial" ); }
         assert!(root_two_slot_stage_names(&root, &config).is_empty());
         let mut names = lost.child_names().expect("lost+found inventory");
         names.sort();
-        assert_eq!(
-            names,
-            ["entry-v1-0000", "entry-v1-0001", "entry-v1-0002"].map(OsString::from)
-        );
+        assertion_rows! { assert_eq!( names, ["entry-v1-0000", "entry-v1-0001", "entry-v1-0002"].map(OsString::from) ); }
     }
 
     #[test]
@@ -1104,15 +974,9 @@ mod tests {
             .open_or_create_two_slot_store_v1(config.clone(), b"initial")
             .expect_err("saturated lost+found must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(
-            lost.child_names().expect("lost+found remains full").len(),
-            16
-        );
+        assertion_rows! { assert_eq!( lost.child_names().expect("lost+found remains full").len(), 16 ); }
         assert_eq!(root_two_slot_stage_names(&root, &config), vec![stage_name]);
-        assert!(
-            root.open_directory(OsStr::new(&config.store_name)).is_err(),
-            "canonical must not be installed after failed preservation"
-        );
+        assertion_rows! { assert!( root.open_directory(OsStr::new(&config.store_name)).is_err(), "canonical must not be installed after failed preservation" ); }
     }
 
     #[test]
@@ -1142,10 +1006,7 @@ mod tests {
             .expect("valid canonical remains available");
         assert_eq!(reopened.load().expect("load canonical"), advanced);
         assert_eq!(root_two_slot_stage_names(&root, &config), vec![stage_name]);
-        assert_eq!(
-            lost.child_names().expect("lost+found stays bounded").len(),
-            16
-        );
+        assertion_rows! { assert_eq!( lost.child_names().expect("lost+found stays bounded").len(), 16 ); }
     }
 
     #[test]
@@ -1164,10 +1025,7 @@ mod tests {
             .expect_err("uppercase stage namespace must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(temp.path().join(&name).is_dir());
-        assert!(
-            root.open_directory(OsStr::new(&config.store_name)).is_err(),
-            "canonical remains absent"
-        );
+        assertion_rows! { assert!( root.open_directory(OsStr::new(&config.store_name)).is_err(), "canonical remains absent" ); }
     }
 
     #[test]
@@ -1183,10 +1041,7 @@ mod tests {
         let store = root
             .open_or_create_two_slot_store_v1(config, b"initial")
             .expect("nonempty lost+found is not a global stop");
-        assert_eq!(
-            store.load().expect("load clean store").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( store.load().expect("load clean store").payload(), b"initial" ); }
     }
 
     #[test]
@@ -1199,11 +1054,7 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))
             .expect("make sentinel private");
-        assert!(
-            file_root
-                .open_or_create_two_slot_store_v1(file_config, b"initial")
-                .is_err()
-        );
+        assertion_rows! { assert!( file_root .open_or_create_two_slot_store_v1(file_config, b"initial") .is_err() ); }
         assert_eq!(fs::read(&file_path).expect("sentinel remains"), b"sentinel");
 
         let directory_temp = tempdir().expect("tempdir");
@@ -1212,15 +1063,8 @@ mod tests {
         let directory_path = directory_temp.path().join(&directory_config.store_name);
         fs::create_dir(&directory_path).expect("preoccupy canonical directory");
         fs::write(directory_path.join("sentinel"), b"keep").expect("write sentinel child");
-        assert!(
-            directory_root
-                .open_or_create_two_slot_store_v1(directory_config, b"initial")
-                .is_err()
-        );
-        assert_eq!(
-            fs::read(directory_path.join("sentinel")).expect("sentinel child remains"),
-            b"keep"
-        );
+        assertion_rows! { assert!( directory_root .open_or_create_two_slot_store_v1(directory_config, b"initial") .is_err() ); }
+        assertion_rows! { assert_eq!( fs::read(directory_path.join("sentinel")).expect("sentinel child remains"), b"keep" ); }
     }
 
     #[test]
@@ -1236,18 +1080,8 @@ mod tests {
             .join(two_slot_init_lock_name(&hard_link_config));
         let alias_path = hard_link_temp.path().join("init-lock-alias");
         fs::hard_link(&lock_path, &alias_path).expect("hard-link init lock");
-        assert!(
-            hard_link_root
-                .open_or_create_two_slot_store_v1(hard_link_config, b"initial")
-                .is_err()
-        );
-        assert_eq!(
-            hard_link_store
-                .load()
-                .expect("already-open exact store remains readable")
-                .payload(),
-            b"initial"
-        );
+        assertion_rows! { assert!( hard_link_root .open_or_create_two_slot_store_v1(hard_link_config, b"initial") .is_err() ); }
+        assertion_rows! { assert_eq!( hard_link_store .load() .expect("already-open exact store remains readable") .payload(), b"initial" ); }
         assert!(lock_path.exists());
         assert!(alias_path.exists());
 
@@ -1266,19 +1100,8 @@ mod tests {
         #[cfg(unix)]
         fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600))
             .expect("make replacement init lock private");
-        assert!(
-            substitution_root
-                .open_or_create_two_slot_store_v1(substitution_config, b"initial")
-                .is_err(),
-            "canonical headers bind the original init-lock identity"
-        );
-        assert_eq!(
-            substitution_store
-                .load()
-                .expect("already-open exact store remains readable")
-                .payload(),
-            b"initial"
-        );
+        assertion_rows! { assert!( substitution_root .open_or_create_two_slot_store_v1(substitution_config, b"initial") .is_err(), "canonical headers bind the original init-lock identity" ); }
+        assertion_rows! { assert_eq!( substitution_store .load() .expect("already-open exact store remains readable") .payload(), b"initial" ); }
         assert!(lock_path.exists());
         assert!(preserved_path.exists());
     }
@@ -1526,10 +1349,7 @@ mod tests {
             let _: io::Result<()> = store.with_exclusive_lock(|_| panic!("poison process lock"));
         }));
         assert!(process_panic.is_err());
-        assert_eq!(
-            store.load().expect("recover process lock").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( store.load().expect("recover process lock").payload(), b"initial" ); }
         assert!(store.process_lock.is_poisoned());
         match store.try_load() {
             Err(TwoSlotTryErrorV1::Io(error)) => {
@@ -1557,10 +1377,7 @@ mod tests {
         let recovered = init_root
             .open_or_create_two_slot_store_v1(init_config, b"initial")
             .expect("recover init lock and partial stage");
-        assert_eq!(
-            recovered.load().expect("load recovered init").payload(),
-            b"initial"
-        );
+        assertion_rows! { assert_eq!( recovered.load().expect("load recovered init").payload(), b"initial" ); }
     }
 
     #[cfg(target_os = "linux")]
@@ -1673,10 +1490,7 @@ mod tests {
         )
         .expect_err("equal-length ACL-name substitution must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert!(
-            snapshots.is_empty(),
-            "both snapshots in every retry are read"
-        );
+        assertion_rows! { assert!( snapshots.is_empty(), "both snapshots in every retry are read" ); }
     }
 
     #[cfg(windows)]
@@ -1685,12 +1499,7 @@ mod tests {
         let temp = tempdir().expect("tempdir");
         let mut root = test_root(temp.path());
         root.owner_sid[0] ^= 1;
-        assert_eq!(
-            root.verify()
-                .expect_err("substituted pinned owner SID must fail closed")
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assertion_rows! { assert_eq!( root.verify() .expect_err("substituted pinned owner SID must fail closed") .kind(), io::ErrorKind::PermissionDenied ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1763,12 +1572,7 @@ mod tests {
         let name = install_linux_default_acl(&child.handle);
         let result = child.verify();
         remove_linux_default_acl(&child.handle, &name);
-        assert_eq!(
-            result
-                .expect_err("post-capture descendant ACL must fail closed")
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assertion_rows! { assert_eq!( result .expect_err("post-capture descendant ACL must fail closed") .kind(), io::ErrorKind::PermissionDenied ); }
     }
 
     #[cfg(target_os = "macos")]
@@ -1784,12 +1588,7 @@ mod tests {
         change_macos_acl(&child_path, "+a", Some("everyone allow add_file"));
         let result = child.verify();
         change_macos_acl(&child_path, "-RN", None);
-        assert_eq!(
-            result
-                .expect_err("post-capture descendant ACL must fail closed")
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assertion_rows! { assert_eq!( result .expect_err("post-capture descendant ACL must fail closed") .kind(), io::ErrorKind::PermissionDenied ); }
     }
 
     #[test]
@@ -1811,10 +1610,7 @@ mod tests {
             )
             .expect_err("identity substitution must fail");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read target"),
-            b"other"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read target"), b"other" ); }
     }
 
     #[test]
@@ -1833,10 +1629,7 @@ mod tests {
             ExpectedFile::Identity(snapshot.binding()),
         )
         .expect("exact-byte retry is a verified no-op");
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read exact state"),
-            b"unchanged"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read exact state"), b"unchanged" ); }
         assert!(!temp.path().join(".state.tmp-1-9").exists());
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(!temp.path().join(".state.retained-v1-0000").exists());
@@ -1858,16 +1651,9 @@ mod tests {
             ExpectedFile::Identity(predecessor.binding()),
         )
         .expect("replace the exact existing destination");
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read successor"),
-            b"successor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read successor"), b"successor" ); }
         assert!(!temp.path().join(".state.tmp-1-10").exists());
-        assert_eq!(
-            fs::read(temp.path().join(".state.retained-v1-0000"))
-                .expect("read exact retained predecessor"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".state.retained-v1-0000")) .expect("read exact retained predecessor"), b"predecessor" ); }
         let successor = root
             .read_file(OsStr::new("state"), 32)
             .expect("retain first successor");
@@ -1878,11 +1664,7 @@ mod tests {
             ExpectedFile::Identity(successor.binding()),
         )
         .expect("use the next bounded retained-generation slot");
-        assert_eq!(
-            fs::read(temp.path().join(".state.retained-v1-0001"))
-                .expect("read second retained predecessor"),
-            b"successor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".state.retained-v1-0001")) .expect("read second retained predecessor"), b"successor" ); }
     }
 
     #[cfg(windows)]
@@ -1904,10 +1686,7 @@ mod tests {
             )
             .expect_err("Windows changed-target replacement must fail before mutation");
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read untouched predecessor"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read untouched predecessor"), b"predecessor" ); }
         assert!(!temp.path().join(".state.tmp-1-10").exists());
         assert!(!temp.path().join(".state.retained-v1-0000").exists());
     }
@@ -1941,18 +1720,9 @@ mod tests {
             )
             .expect_err("exchange must detect the substituted predecessor");
         assert!(error.to_string().contains("substituted during exchange"));
-        assert_eq!(
-            fs::read(&target).expect("read target"),
-            b"prepared-successor"
-        );
-        assert_eq!(
-            fs::read(&temporary).expect("read preserved replacement"),
-            b"racing-replacement"
-        );
-        assert_eq!(
-            fs::read(&detached).expect("read detached predecessor"),
-            b"expected-predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(&target).expect("read target"), b"prepared-successor" ); }
+        assertion_rows! { assert_eq!( fs::read(&temporary).expect("read preserved replacement"), b"racing-replacement" ); }
+        assertion_rows! { assert_eq!( fs::read(&detached).expect("read detached predecessor"), b"expected-predecessor" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1982,18 +1752,9 @@ mod tests {
             |directory| directory.sync_all(),
         )
         .expect_err("promoted identity substitution must fail closed");
-        assert_eq!(
-            fs::read(&target).expect("read target"),
-            b"racing-replacement"
-        );
-        assert_eq!(
-            fs::read(&temporary).expect("read preserved predecessor"),
-            b"predecessor"
-        );
-        assert_eq!(
-            fs::read(&detached_prepared).expect("read detached prepared bytes"),
-            b"prepared-successor"
-        );
+        assertion_rows! { assert_eq!( fs::read(&target).expect("read target"), b"racing-replacement" ); }
+        assertion_rows! { assert_eq!( fs::read(&temporary).expect("read preserved predecessor"), b"predecessor" ); }
+        assertion_rows! { assert_eq!( fs::read(&detached_prepared).expect("read detached prepared bytes"), b"prepared-successor" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2023,14 +1784,8 @@ mod tests {
         )
         .expect_err("exclusive retention must reject a populated destination");
         assert_eq!(fs::read(&target).expect("read target"), b"successor");
-        assert_eq!(
-            fs::read(&temporary).expect("read preserved predecessor"),
-            b"predecessor"
-        );
-        assert_eq!(
-            fs::read(&retained).expect("read prepopulated slot"),
-            b"prepopulated-slot"
-        );
+        assertion_rows! { assert_eq!( fs::read(&temporary).expect("read preserved predecessor"), b"predecessor" ); }
+        assertion_rows! { assert_eq!( fs::read(&retained).expect("read prepopulated slot"), b"prepopulated-slot" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2060,14 +1815,8 @@ mod tests {
         )
         .expect_err("post-check hard link must stop retention");
         assert_eq!(fs::read(&target).expect("read target"), b"successor-bytes");
-        assert_eq!(
-            fs::read(&temporary).expect("read exchanged predecessor"),
-            b"predecessor-bytes"
-        );
-        assert_eq!(
-            fs::read(&external).expect("read external predecessor link"),
-            b"predecessor-bytes"
-        );
+        assertion_rows! { assert_eq!( fs::read(&temporary).expect("read exchanged predecessor"), b"predecessor-bytes" ); }
+        assertion_rows! { assert_eq!( fs::read(&external).expect("read external predecessor link"), b"predecessor-bytes" ); }
     }
 
     #[test]
@@ -2101,10 +1850,7 @@ mod tests {
         std::os::unix::fs::symlink(temp.path().join("outside"), temp.path().join("child"))
             .expect("create child symlink");
         let root = test_root(temp.path());
-        assert!(
-            root.open_directory(OsStr::new("child")).is_err(),
-            "no-follow traversal must reject symlinks"
-        );
+        assertion_rows! { assert!( root.open_directory(OsStr::new("child")).is_err(), "no-follow traversal must reject symlinks" ); }
     }
 
     #[test]
@@ -2121,11 +1867,7 @@ mod tests {
                 |_directory| Err(io::Error::other("injected directory sync failure")),
             )
             .expect_err("directory sync failure must propagate");
-        assert!(
-            error
-                .to_string()
-                .contains("injected directory sync failure")
-        );
+        assertion_rows! { assert!( error .to_string() .contains("injected directory sync failure") ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2157,15 +1899,8 @@ mod tests {
         )
         .expect_err("exchange directory sync failure must propagate");
         assert_eq!(sync_calls.get(), 1);
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read successor"),
-            b"successor"
-        );
-        assert_eq!(
-            fs::read(temp.path().join(".state.tmp-1-30"))
-                .expect("read preserved predecessor temporary"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read successor"), b"successor" ); }
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".state.tmp-1-30")) .expect("read preserved predecessor temporary"), b"predecessor" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2197,15 +1932,8 @@ mod tests {
         )
         .expect_err("retention directory sync failure must propagate");
         assert_eq!(sync_calls.get(), 2);
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read successor"),
-            b"successor"
-        );
-        assert_eq!(
-            fs::read(temp.path().join(".state.retained-v1-0000"))
-                .expect("read retained predecessor"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read successor"), b"successor" ); }
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".state.retained-v1-0000")) .expect("read retained predecessor"), b"predecessor" ); }
         assert!(!temp.path().join(".state.tmp-1-31").exists());
     }
 
@@ -2236,10 +1964,7 @@ mod tests {
             .expect_err("saturated retention must fail before creating a successor");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains("offline"));
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read unchanged predecessor"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read unchanged predecessor"), b"predecessor" ); }
         assert!(!temp.path().join(".state.tmp-1-32").exists());
     }
 
@@ -2273,10 +1998,7 @@ mod tests {
             .expect_err("aggregate retention bound must fail before exchange");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains("aggregate bound"));
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read unchanged predecessor"),
-            b"predecessor"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read unchanged predecessor"), b"predecessor" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2297,35 +2019,16 @@ mod tests {
             .expect_err("file sync failure must stop before rename");
         assert!(error.to_string().contains("injected file sync failure"));
         assert!(!temp.path().join("state").exists());
-        assert_eq!(
-            fs::read(temp.path().join(temporary_name))
-                .expect("failed transaction temporary remains recoverable"),
-            b"preserved-for-recovery"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(temporary_name)) .expect("failed transaction temporary remains recoverable"), b"preserved-for-recovery" ); }
     }
 
     #[test]
     fn atomic_temp_candidate_classifier_is_target_exact_and_fail_closed() {
-        assert!(super::is_atomic_temp_candidate_for(
-            ".state.tmp-42000-1",
-            "state"
-        ));
-        assert!(super::is_atomic_temp_candidate_for(
-            ".state.tmp-malformed",
-            "state"
-        ));
-        assert!(!super::is_atomic_temp_candidate_for(
-            ".other.tmp-42000-1",
-            "state"
-        ));
-        assert!(!super::is_atomic_temp_candidate_for(
-            ".stateful.tmp-42000-1",
-            "state"
-        ));
-        assert!(!super::is_atomic_temp_candidate_for(
-            "state.tmp-42000-1",
-            "state"
-        ));
+        assertion_rows! { assert!(super::is_atomic_temp_candidate_for( ".state.tmp-42000-1", "state" )); }
+        assertion_rows! { assert!(super::is_atomic_temp_candidate_for( ".state.tmp-malformed", "state" )); }
+        assertion_rows! { assert!(!super::is_atomic_temp_candidate_for( ".other.tmp-42000-1", "state" )); }
+        assertion_rows! { assert!(!super::is_atomic_temp_candidate_for( ".stateful.tmp-42000-1", "state" )); }
+        assertion_rows! { assert!(!super::is_atomic_temp_candidate_for( "state.tmp-42000-1", "state" )); }
     }
 
     #[test]
@@ -2334,11 +2037,7 @@ mod tests {
         let root = test_root(temp.path());
         fs::write(temp.path().join(".state.tmp-42000-1"), b"stale").expect("seed stale temp");
         fs::write(temp.path().join(".other.tmp-42000-1"), b"other").expect("seed unrelated temp");
-        assert_eq!(
-            root.remove_atomic_temps_for("state")
-                .expect("recover matching temp"),
-            1
-        );
+        assertion_rows! { assert_eq!( root.remove_atomic_temps_for("state") .expect("recover matching temp"), 1 ); }
         assert!(!temp.path().join(".state.tmp-42000-1").exists());
         assert!(temp.path().join(".other.tmp-42000-1").exists());
     }
@@ -2351,17 +2050,10 @@ mod tests {
         fs::write(temp.path().join(".other.tmp-42000-2"), b"other").expect("seed rejected temp");
         fs::write(temp.path().join("retained"), b"retained").expect("seed retained file");
 
-        assert_eq!(
-            root.remove_atomic_temps_matching(3, |target| target == "state")
-                .expect("recover bounded allowed temp"),
-            1
-        );
+        assertion_rows! { assert_eq!( root.remove_atomic_temps_matching(3, |target| target == "state") .expect("recover bounded allowed temp"), 1 ); }
         assert!(!temp.path().join(".state.tmp-42000-1").exists());
         assert!(temp.path().join(".other.tmp-42000-2").exists());
-        assert_eq!(
-            fs::read(temp.path().join("retained")).expect("read retained file"),
-            b"retained"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("retained")).expect("read retained file"), b"retained" ); }
     }
 
     #[test]
@@ -2372,10 +2064,7 @@ mod tests {
         fs::write(temp.path().join("alpha"), b"a").expect("seed alpha");
         fs::write(temp.path().join("middle"), b"m").expect("seed middle");
 
-        assert_eq!(
-            root.child_names().expect("enumerate retained directory"),
-            ["alpha", "middle", "zeta"].map(OsString::from)
-        );
+        assertion_rows! { assert_eq!( root.child_names().expect("enumerate retained directory"), ["alpha", "middle", "zeta"].map(OsString::from) ); }
     }
 
     #[test]
@@ -2422,10 +2111,7 @@ mod tests {
             })
             .expect_err("a child created after the emptiness check must block removal");
         assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
-        assert_eq!(
-            fs::read(retained.join("racing-child")).expect("racing child remains"),
-            b"preserve me"
-        );
+        assertion_rows! { assert_eq!( fs::read(retained.join("racing-child")).expect("racing child remains"), b"preserve me" ); }
     }
 
     #[test]
@@ -2444,14 +2130,8 @@ mod tests {
 
         root.remove_file_binding(binding)
             .expect_err("exact removal must reject a substituted name");
-        assert_eq!(
-            fs::read(&target).expect("replacement remains"),
-            b"replacement"
-        );
-        assert_eq!(
-            fs::read(&original).expect("planned orphan remains detached"),
-            b"planned-orphan"
-        );
+        assertion_rows! { assert_eq!( fs::read(&target).expect("replacement remains"), b"replacement" ); }
+        assertion_rows! { assert_eq!( fs::read(&original).expect("planned orphan remains detached"), b"planned-orphan" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2522,19 +2202,9 @@ mod tests {
             Ok(())
         })
         .expect_err("post-check name substitution must fail after preserving both files");
-        assert_eq!(
-            fs::read(&detached).expect("checked inode remains detached"),
-            b"planned-orphan"
-        );
-        assert_eq!(
-            fs::read(temp.path().join(".quarantine").join("file-slot"))
-                .expect("replacement remains quarantined"),
-            b"replacement"
-        );
-        assert!(
-            !target.exists(),
-            "the raced name was isolated, not unlinked"
-        );
+        assertion_rows! { assert_eq!( fs::read(&detached).expect("checked inode remains detached"), b"planned-orphan" ); }
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".quarantine").join("file-slot")) .expect("replacement remains quarantined"), b"replacement" ); }
+        assertion_rows! { assert!( !target.exists(), "the raced name was isolated, not unlinked" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2560,14 +2230,8 @@ mod tests {
             Ok(())
         })
         .expect_err("exclusive isolation must reject a populated destination");
-        assert_eq!(
-            fs::read(temp.path().join("orphan")).expect("read unchanged source"),
-            b"planned-orphan"
-        );
-        assert_eq!(
-            fs::read(temp.path().join(".quarantine").join("file-slot")).expect("read destination"),
-            b"prepopulated"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("orphan")).expect("read unchanged source"), b"planned-orphan" ); }
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".quarantine").join("file-slot")).expect("read destination"), b"prepopulated" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2606,11 +2270,7 @@ mod tests {
         assert_eq!(source_syncs.get(), 1);
         assert_eq!(quarantine_syncs.get(), 1);
         assert!(!temp.path().join("orphan").exists());
-        assert_eq!(
-            fs::read(temp.path().join(".quarantine").join("file-slot"))
-                .expect("read preserved quarantined source"),
-            b"planned-orphan"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".quarantine").join("file-slot")) .expect("read preserved quarantined source"), b"planned-orphan" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2649,11 +2309,7 @@ mod tests {
         assert_eq!(source_syncs.get(), 1);
         assert_eq!(quarantine_syncs.get(), 1);
         assert!(!temp.path().join("orphan").exists());
-        assert_eq!(
-            fs::read(temp.path().join(".quarantine").join("file-slot"))
-                .expect("read preserved quarantined source"),
-            b"planned-orphan"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".quarantine").join("file-slot")) .expect("read preserved quarantined source"), b"planned-orphan" ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2683,13 +2339,7 @@ mod tests {
         )
         .expect_err("post-check directory substitution must preserve both directories");
         assert!(detached.is_dir(), "checked directory remains detached");
-        assert!(
-            temp.path()
-                .join(".quarantine")
-                .join("directory-slot")
-                .is_dir(),
-            "replacement directory remains quarantined"
-        );
+        assertion_rows! { assert!( temp.path() .join(".quarantine") .join("directory-slot") .is_dir(), "replacement directory remains quarantined" ); }
         assert!(!target.exists(), "the raced directory was never unlinked");
     }
 
@@ -2728,12 +2378,7 @@ mod tests {
         assert_eq!(source_syncs.get(), 1);
         assert_eq!(quarantine_syncs.get(), 1);
         assert!(!temp.path().join("orphan").exists());
-        assert!(
-            temp.path()
-                .join(".quarantine")
-                .join("directory-slot")
-                .is_dir()
-        );
+        assertion_rows! { assert!( temp.path() .join(".quarantine") .join("directory-slot") .is_dir() ); }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2769,20 +2414,11 @@ mod tests {
                 },
             )
             .expect_err("directory quarantine-parent sync failure must propagate");
-        assert!(
-            error
-                .to_string()
-                .contains("directory-quarantine sync failure")
-        );
+        assertion_rows! { assert!( error .to_string() .contains("directory-quarantine sync failure") ); }
         assert_eq!(source_syncs.get(), 1);
         assert_eq!(quarantine_syncs.get(), 1);
         assert!(!temp.path().join("orphan").exists());
-        assert!(
-            temp.path()
-                .join(".quarantine")
-                .join("directory-slot")
-                .is_dir()
-        );
+        assertion_rows! { assert!( temp.path() .join(".quarantine") .join("directory-slot") .is_dir() ); }
     }
 
     #[test]
@@ -2798,10 +2434,7 @@ mod tests {
 
         root.remove_empty_directory_binding(retained_binding)
             .expect_err("nonempty retained directory must not be removed");
-        assert_eq!(
-            fs::read(retained.join("state")).expect("read retained child"),
-            b"retained"
-        );
+        assertion_rows! { assert_eq!( fs::read(retained.join("state")).expect("read retained child"), b"retained" ); }
     }
 
     #[test]
@@ -2861,10 +2494,7 @@ mod tests {
             .verify()
             .expect_err("retained file substitution must fail closed");
         assert!(error.to_string().contains("substituted"));
-        assert_eq!(
-            fs::read(temp.path().join(".service.lock")).expect("read replacement"),
-            b"replacement"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join(".service.lock")).expect("read replacement"), b"replacement" ); }
     }
 
     #[test]
@@ -2873,20 +2503,10 @@ mod tests {
         fs::write(temp.path().join(".state.tmp-42000-7"), b"crash").expect("seed crash temporary");
         {
             let first = test_root(temp.path());
-            assert_eq!(
-                first
-                    .remove_atomic_temps_for("state")
-                    .expect("first restart recovery"),
-                1
-            );
+            assertion_rows! { assert_eq!( first .remove_atomic_temps_for("state") .expect("first restart recovery"), 1 ); }
         }
         let restarted = test_root(temp.path());
-        assert_eq!(
-            restarted
-                .remove_atomic_temps_for("state")
-                .expect("second restart recovery"),
-            0
-        );
+        assertion_rows! { assert_eq!( restarted .remove_atomic_temps_for("state") .expect("second restart recovery"), 0 ); }
         restarted
             .atomic_replace_current(
                 OsStr::new("state"),
@@ -2894,10 +2514,7 @@ mod tests {
                 b"restarted",
             )
             .expect("write after restart recovery");
-        assert_eq!(
-            fs::read(temp.path().join("state")).expect("read restarted state"),
-            b"restarted"
-        );
+        assertion_rows! { assert_eq!( fs::read(temp.path().join("state")).expect("read restarted state"), b"restarted" ); }
     }
 
     #[cfg(windows)]
@@ -2933,10 +2550,6 @@ mod tests {
         drop(opened);
 
         assert!(!moved.exists(), "the opened stale object must be deleted");
-        assert_eq!(
-            fs::read(&stale).expect("read replacement"),
-            b"name-replacement",
-            "a later pathname replacement must remain untouched"
-        );
+        assertion_rows! { assert_eq!( fs::read(&stale).expect("read replacement"), b"name-replacement", "a later pathname replacement must remain untouched" ); }
     }
 }

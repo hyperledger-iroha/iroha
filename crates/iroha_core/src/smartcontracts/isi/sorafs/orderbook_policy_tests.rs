@@ -32,18 +32,8 @@ fn policy_activation_is_permissioned_and_exactly_chained() {
         market_swap.market_id = [0xB5; 32];
         [gap, branch, market_swap]
     } {
-        assert!(
-            SetSorafsOrderbookPolicy::new(invalid.clone())
-                .execute(&authority, &mut stx)
-                .is_err()
-        );
-        assert_eq!(
-            read_policy(stx.world())
-                .expect("read unchanged policy")
-                .expect("policy")
-                .policy_digest,
-            first_digest
-        );
+        assertion_rows! { assert!( SetSorafsOrderbookPolicy::new(invalid.clone()) .execute(&authority, &mut stx) .is_err() ); }
+        assertion_rows! { assert_eq!( read_policy(stx.world()) .expect("read unchanged policy") .expect("policy") .policy_digest, first_digest ); }
     }
 
     let mut second = first;
@@ -53,11 +43,5 @@ fn policy_activation_is_permissioned_and_exactly_chained() {
     SetSorafsOrderbookPolicy::new(second.clone())
         .execute(&authority, &mut stx)
         .expect("exact successor activates");
-    assert_eq!(
-        read_policy(stx.world())
-            .expect("read successor")
-            .expect("policy")
-            .policy_digest,
-        second.digest().expect("digest successor")
-    );
+    assertion_rows! { assert_eq!( read_policy(stx.world()) .expect("read successor") .expect("policy") .policy_digest, second.digest().expect("digest successor") ); }
 }

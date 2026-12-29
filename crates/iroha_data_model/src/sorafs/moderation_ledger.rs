@@ -180,11 +180,7 @@ impl ModerationLedgerPolicyV1 {
     ///
     /// Returns a Norito encoding error if canonical serialization fails.
     pub fn digest(&self) -> Result<[u8; 32], norito::Error> {
-        let encoded = norito::encode_canonical(self)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_LEDGER_POLICY_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        canonical_digest(MODERATION_LEDGER_POLICY_DIGEST_DOMAIN_V1, self)
     }
 }
 
@@ -337,11 +333,7 @@ impl ModerationPoPRegistrySnapshotV1 {
     ///
     /// Returns an error when Norito cannot encode the snapshot.
     pub fn digest(&self) -> Result<[u8; 32], norito::Error> {
-        let encoded = norito::encode_canonical(self)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_POP_SNAPSHOT_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        canonical_digest(MODERATION_POP_SNAPSHOT_DIGEST_DOMAIN_V1, self)
     }
 }
 
@@ -510,12 +502,31 @@ impl ModerationAppealIntakeV1 {
     ///
     /// Returns an error when Norito cannot encode the intake.
     pub fn digest(&self) -> Result<[u8; 32], norito::Error> {
-        let encoded = norito::encode_canonical(self)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(MODERATION_APPEAL_INTAKE_DIGEST_DOMAIN_V1);
-        hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        canonical_digest(MODERATION_APPEAL_INTAKE_DIGEST_DOMAIN_V1, self)
     }
+}
+
+fn canonical_digest<T: norito::core::NoritoSerialize>(
+    domain: &[u8],
+    value: &T,
+) -> Result<[u8; 32], norito::Error> {
+    struct Blake3Writer<'a>(&'a mut blake3::Hasher);
+
+    impl std::io::Write for Blake3Writer<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    norito::core::write_canonical_to_writer(value, &mut Blake3Writer(&mut hasher))?;
+    Ok(*hasher.finalize().as_bytes())
 }
 
 fn validate_appeal_identifier(
@@ -2313,6 +2324,23 @@ mod tests {
         }
     }
 
+    fn select_panel(
+        intake: &ModerationAppealIntakeV1,
+        snapshot_digest: [u8; 32],
+        parent_anchor: [u8; 32],
+        candidates: &[ModerationJurorEligibilityRecordV1],
+    ) -> Result<ModerationPanelSelectionResultV1, ModerationSortitionError> {
+        sorafs_moderation_select_panel_v1(
+            intake.digest().unwrap(),
+            snapshot_digest,
+            parent_anchor,
+            candidates,
+            intake.panel_size,
+            intake.waitlist_size,
+            intake.quorum,
+        )
+    }
+
     #[test]
     fn policy_digest_and_case_roundtrip_are_stable() {
         let policy = policy();
@@ -2340,12 +2368,15 @@ mod tests {
         let intake = appeal_intake();
         let authority = account(12);
         let action = "canonical-repair-action".to_owned();
-        let expected = (
-            policy.digest().expect("policy digest"),
-            snapshot.digest().expect("snapshot digest"),
-            intake.digest().expect("appeal-intake digest"),
-            sorafs_repair_action_digest_v1(&authority, &action).expect("repair action digest"),
-        );
+        let identity_digests = || {
+            (
+                policy.digest().expect("policy digest"),
+                snapshot.digest().expect("snapshot digest"),
+                intake.digest().expect("appeal-intake digest"),
+                sorafs_repair_action_digest_v1(&authority, &action).expect("repair action digest"),
+            )
+        };
+        let expected = identity_digests();
         let canonical = norito::encode_canonical(&action).expect("canonical repair action");
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -2354,15 +2385,7 @@ mod tests {
             norito::to_bytes(&action).expect("ambient-layout repair action"),
             canonical
         );
-        assert_eq!(
-            (
-                policy.digest().expect("policy digest"),
-                snapshot.digest().expect("snapshot digest"),
-                intake.digest().expect("appeal-intake digest"),
-                sorafs_repair_action_digest_v1(&authority, &action).expect("repair action digest"),
-            ),
-            expected
-        );
+        assert_eq!(identity_digests(), expected);
     }
 
     #[cfg(feature = "json")]
@@ -2641,39 +2664,12 @@ mod tests {
             sortition_score(seed_digest, &grind_attempt),
             "account choice and randomized proof bytes must not change rank"
         );
-        let first = sorafs_moderation_select_panel_v1(
-            intake.digest().unwrap(),
-            snapshot_digest,
-            [0xB1; 32],
-            &candidates,
-            intake.panel_size,
-            intake.waitlist_size,
-            intake.quorum,
-        )
-        .unwrap();
+        let first = select_panel(&intake, snapshot_digest, [0xB1; 32], &candidates).unwrap();
         let mut reversed = candidates.clone();
         reversed.reverse();
-        let second = sorafs_moderation_select_panel_v1(
-            intake.digest().unwrap(),
-            snapshot_digest,
-            [0xB1; 32],
-            &reversed,
-            intake.panel_size,
-            intake.waitlist_size,
-            intake.quorum,
-        )
-        .unwrap();
+        let second = select_panel(&intake, snapshot_digest, [0xB1; 32], &reversed).unwrap();
         assert_eq!(first, second);
-        let later_anchor = sorafs_moderation_select_panel_v1(
-            intake.digest().unwrap(),
-            snapshot_digest,
-            [0xB2; 32],
-            &candidates,
-            intake.panel_size,
-            intake.waitlist_size,
-            intake.quorum,
-        )
-        .unwrap();
+        let later_anchor = select_panel(&intake, snapshot_digest, [0xB2; 32], &candidates).unwrap();
         assert_ne!(
             first.2, later_anchor.2,
             "post-registration parent anchors must produce distinct draw seeds"
@@ -2695,75 +2691,35 @@ mod tests {
         let mut duplicate_account = candidates.clone();
         duplicate_account[1].juror = duplicate_account[0].juror.clone();
         assert!(matches!(
-            sorafs_moderation_select_panel_v1(
-                intake.digest().unwrap(),
-                snapshot_digest,
-                [0xB1; 32],
-                &duplicate_account,
-                3,
-                2,
-                2,
-            ),
+            select_panel(&intake, snapshot_digest, [0xB1; 32], &duplicate_account),
             Err(ModerationSortitionError::DuplicateJuror { .. })
         ));
 
         let mut duplicate_person = candidates.clone();
         duplicate_person[1].nullifier = duplicate_person[0].nullifier;
         assert_eq!(
-            sorafs_moderation_select_panel_v1(
-                intake.digest().unwrap(),
-                snapshot_digest,
-                [0xB1; 32],
-                &duplicate_person,
-                3,
-                2,
-                2,
-            ),
+            select_panel(&intake, snapshot_digest, [0xB1; 32], &duplicate_person),
             Err(ModerationSortitionError::DuplicatePersonNullifier)
         );
 
         let mut observer = candidates.clone();
         observer[0].eligibility_class = ModerationJurorEligibilityClassV1::Observer;
         assert!(matches!(
-            sorafs_moderation_select_panel_v1(
-                intake.digest().unwrap(),
-                snapshot_digest,
-                [0xB1; 32],
-                &observer,
-                3,
-                2,
-                2,
-            ),
+            select_panel(&intake, snapshot_digest, [0xB1; 32], &observer),
             Err(ModerationSortitionError::InvalidCandidate { .. })
         ));
 
         let mut wrong_snapshot = candidates.clone();
         wrong_snapshot[0].pop_snapshot_digest = [0xCC; 32];
         assert!(matches!(
-            sorafs_moderation_select_panel_v1(
-                intake.digest().unwrap(),
-                snapshot_digest,
-                [0xB1; 32],
-                &wrong_snapshot,
-                3,
-                2,
-                2,
-            ),
+            select_panel(&intake, snapshot_digest, [0xB1; 32], &wrong_snapshot),
             Err(ModerationSortitionError::InvalidCandidate { .. })
         ));
 
         let mut mixed_scope = candidates.clone();
         mixed_scope[0].round_id = "round-2".to_owned();
         assert!(matches!(
-            sorafs_moderation_select_panel_v1(
-                intake.digest().unwrap(),
-                snapshot_digest,
-                [0xB1; 32],
-                &mixed_scope,
-                3,
-                2,
-                2,
-            ),
+            select_panel(&intake, snapshot_digest, [0xB1; 32], &mixed_scope),
             Err(ModerationSortitionError::InvalidCandidate { .. })
         ));
 

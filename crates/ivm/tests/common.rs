@@ -26,6 +26,91 @@ pub fn test_network_id(marker: u8) -> NetworkId {
     ))
 }
 
+/// Build the canonical pointer envelope used by IVM integration fixtures.
+pub fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
+    let payload = PointerType::from_u16(type_id)
+        .map(|pointer_type| payload_for_type(pointer_type, payload))
+        .unwrap_or_else(|| payload.to_vec());
+    make_raw_tlv(type_id, &payload)
+}
+
+/// Build a canonical pointer envelope from a concrete pointer type.
+pub fn make_pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
+    make_tlv(pointer_type as u16, payload)
+}
+
+/// Build a raw pointer envelope from a concrete pointer type.
+pub fn make_raw_pointer_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
+    make_raw_tlv(pointer_type as u16, payload)
+}
+
+/// Build a raw pointer envelope around an already encoded payload.
+pub fn make_raw_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut envelope = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
+    envelope.extend_from_slice(&type_id.to_be_bytes());
+    envelope.push(1);
+    envelope.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    envelope.extend_from_slice(payload);
+    envelope.extend_from_slice(iroha_crypto::Hash::new(payload).as_ref());
+    envelope
+}
+
+/// Encode one quantity pointer envelope for integration fixtures.
+pub fn make_quantity_tlv(amount: impl Into<iroha_primitives::numeric::Quantity>) -> Vec<u8> {
+    ivm::numeric_tlv::encode_quantity(&amount.into()).expect("encode quantity pointer envelope")
+}
+
+/// Encode one canonical account-id pointer envelope.
+pub fn make_account_tlv(account: &AccountId) -> Vec<u8> {
+    make_tlv(
+        PointerType::AccountId as u16,
+        account.to_string().as_bytes(),
+    )
+}
+
+/// Encode one account ID as a Norito-backed pointer envelope.
+pub fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
+    let payload = norito::to_bytes(account).expect("encode account into Norito");
+    make_raw_tlv(PointerType::AccountId as u16, &payload)
+}
+
+/// Encode one asset-definition ID as a Norito-backed pointer envelope.
+pub fn make_asset_definition_norito_tlv(asset_definition: &AssetDefinitionId) -> Vec<u8> {
+    let payload = norito::to_bytes(asset_definition).expect("encode asset definition into Norito");
+    make_raw_tlv(PointerType::AssetDefinitionId as u16, &payload)
+}
+
+/// Construct the universal account identity used by domain-shaped fixtures.
+pub fn test_account(_domain: DomainId, public_key: iroha_crypto::PublicKey) -> AccountId {
+    AccountId::new(public_key)
+}
+
+/// Parse a universal account fixture while validating its routing domain label.
+pub fn account(domain: &str, public_key: &str) -> AccountId {
+    let _domain = DomainId::try_new(domain, "universal").expect("domain id");
+    account_from_public_key(public_key)
+}
+
+/// Parse a domainless universal account fixture.
+pub fn account_from_public_key(public_key: &str) -> AccountId {
+    AccountId::new(public_key.parse().expect("public key"))
+}
+
+/// Return the canonical account shared by administration fixtures.
+pub fn sample_account() -> AccountId {
+    account(
+        "domain",
+        "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774",
+    )
+}
+
+/// Remove the single transport newline from a byte-preserving source fixture.
+pub fn exact_fixture(source: &'static str) -> &'static str {
+    source
+        .strip_suffix('\n')
+        .expect("checked-in source fixture must end with one transport newline")
+}
+
 /// Select a named Kotodama V1 entrypoint after loading its artifact.
 ///
 /// V1 artifacts deliberately begin with a non-dispatching `HALT`; raw VM tests

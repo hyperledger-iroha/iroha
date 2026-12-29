@@ -93,6 +93,7 @@ _CHECKER_COMPONENT_FILES = (
     "sumeragi_v2_proof_ledger_source_seal_contracts.py",
     "sumeragi_v2_proof_ledger_ingress_source_seal_contracts.py",
     "sumeragi_v2_proof_ledger_production_trace_contracts.py",
+    "sumeragi_v2_proof_ledger_production_trace_evidence_contracts.py",
     "sumeragi_v2_proof_ledger_serviced_candidate_contracts.py",
     "sumeragi_v2_proof_ledger_reply_writer_deadline_formal_contracts.py",
     "sumeragi_v2_proof_ledger_reply_writer_deadline_production_contracts.py",
@@ -100,11 +101,18 @@ _CHECKER_COMPONENT_FILES = (
     "sumeragi_v2_proof_ledger_shared_tlc_result_contracts.py",
     "sumeragi_v2_proof_ledger_locked_body_reproposal_contracts.py",
     "sumeragi_v2_proof_ledger_runtime_ingress_contracts.py",
+    "sumeragi_v2_proof_ledger_direct_serve_contracts.py",
+    "sumeragi_v2_proof_ledger_successor_production_recovery_contracts.py",
+    "sumeragi_v2_proof_ledger_successor_production_contracts.py",
     "sumeragi_v2_proof_ledger_successor_recovery_contracts.py",
+    "sumeragi_v2_proof_ledger_successor_recovery_source_contracts.py",
+    "sumeragi_v2_proof_ledger_successor_recovery_tail_contracts.py",
     "sumeragi_v2_proof_ledger_chain_inventory_contracts.py",
     "sumeragi_v2_proof_ledger_release_inventory_contracts.py",
     "sumeragi_v2_proof_ledger_proof_architecture_contracts.py",
+    "sumeragi_v2_proof_ledger_effect_capacity_tail_contracts.py",
     "sumeragi_v2_proof_ledger_effect_capacity_contracts.py",
+    "sumeragi_v2_proof_ledger_leader_wire_contracts.py",
     "sumeragi_v2_proof_ledger_timeout_vote_episode_contracts.py",
     "sumeragi_v2_proof_ledger_terminal_discharge_contracts.py",
 )
@@ -257,35 +265,35 @@ _TOTAL_GATE_BY_CLAIM = {
         "check_production_durable_intent_transition",
         "ProductionDurableIntentTraceProjection",
         "projection",
-        "0320ddf87bdf4f74f2e93c6f6b4ead2a8069795a6eff4ae38ca28a042aecaadc",
+        "53181aefd37cf11d692502f7d42505f63b2f5afb3f2e1fed2cd714781fd62921",
         "5d275488c2503e6a54a4e59af55d61b9f6426c1b8e8ac3dce855b119ce031a0b",
     ),
     "ProductionDecisionTraceRefinesRecoveryWitness": _total_gate(
         "check_production_decision_recovery_transition",
         "ProductionDecisionRecoveryTraceProjection",
         "projection",
-        "62cb1102e7e2b677eb52e69ad28dfa8c45947ba95c41da83ad5218ee48d9f908",
+        "ffdf0ccee5a60574c754fc446210bbd8d62fd5a000b57c94a4dd016505b4f5a8",
         "891f454eb2690d8f2dbf2fddcae2e9542f00abf3319bd10407e000c7eafb33e3",
     ),
     "ProductionSchedulerTraceRefinesProtectedOwnership": _total_gate(
         "check_production_scheduler_transition",
         "ProductionSchedulerTraceProjection",
         "projection",
-        "34ce86d0a15847918ec8bc9647814b2c3ed8a96c18598d65d36ea6e7a16d06fe",
+        "34961f16fe52504c3d40a47a71b36848d98ba2f4f2a1b7089f56199715f9f192",
         "3513296331943731e2b9026f5062ca44c6a55a018d5a06fb6c40fd260d55b80c",
     ),
     "ProductionIngressIdentityAndClassTraceRefinesProtectedOwnership": _total_gate(
         "check_production_ingress_transition",
         "ProductionIngressIdentityAndClassTraceProjection",
         "projection",
-        "302a4335da988b8297bcb65d8f65fd7bcc588b767f90e3002a5de1a5e6432096",
+        "0c582e6be4068ae817d211b2e88661e937cdcc790c597d7db6518678831e0f70",
         "0d397d9a9e6b1c39820d3e6f32f937105e12244d016cc38a3fbeeb42943d6ec8",
     ),
     "ProductionTwoStageRelayRetryTraceRefinesSourceFairness": _total_gate(
         "check_production_two_stage_relay_retry_transition",
         "ProductionTwoStageRelayRetryTraceProjection",
         "projection",
-        "b67898bd56184a18f6e8d744f0d028b3273116e9e5dd78564dbeeff41a4503de",
+        "b891a23a324ed757a630cbdf04eb095708e4870f977ccbd08ee9cddc318c8b94",
         "c9004849105539906b41ddc794a7e653b1f398bd90feee2950614ffc893a2013",
         production_visibility="pub",
     ),
@@ -293,7 +301,7 @@ _TOTAL_GATE_BY_CLAIM = {
         "check_production_reliable_flush_worker_transition",
         "ProductionReliableFlushTraceProjection",
         "projection",
-        "8a017078f1e533a669a6a32cf5f3e8f42d922be68750e76e79b6886e581da507",
+        "8ef97d93afe43536da0c1f202d82a815afcbf336dc44a0b1e7cd893f2fe67f95",
         "5de3456246952931dfdbb07413194551fe16c6f0443d0af296f8ca3cb242871d",
         parameters="projection: ProductionReliableFlushTraceProjection,",
         theorem_arguments="worker",
@@ -302,49 +310,49 @@ _TOTAL_GATE_BY_CLAIM = {
         "check_production_application_transition",
         "ProductionApplicationTraceProjection",
         "projection",
-        "c22847cd2ccf8b38b2f9370f5abfbcf167679c212d54b04f67064e52b181e23d",
+        "3cbbf12492f7d8321bc09b44611de9fdc7039bc4d3b1204c9d5e0500f9287e84",
         "8594558d4d300b240f5a20c64da1e2b1e8fa81c2c1e806d60e167b0d99a3cfef",
     ),
     "ProductionAppliedSuccessorTraceRefinesIndexedActivation": _total_gate(
         "check_production_applied_successor_transition",
         "ProductionAppliedSuccessorTraceProjection",
         "projection",
-        "44af4596ad08b139fc91e67c61026ef957884981e4dc15439668bd839822342c",
+        "40c3b6b2a2cd8c29cd052d3e02674d4fd499a5b9c26276989de584660de89caf",
         "8acd12d7da175cd6ed38f642a02efdf07f46a3cb4872c1d70af2172ae79d8c4e",
     ),
     "ProductionRecoveredSuccessorTraceRefinesIndexedActivation": _total_gate(
         "check_production_recovered_successor_transition",
         "ProductionRecoveredSuccessorTraceProjection",
         "projection",
-        "a4714b1f11466ac9a1a21ee5a7eaf121331a5f3204ea2f2a543e0a5fac26f1f7",
+        "fccbed6eb9504828c0aa5defa0d5c8836e31c349b40c467af55be53d3dd9065d",
         "50a0d0da2888e00f3cec597ab3970a3a7867f0b02af5d24b8fcd3fd851cd3e6d",
     ),
     "ProductionStartupFailureAndRestartRefinesIndexedLifecycle": _total_gate(
         "check_production_successor_startup_lifecycle_transition",
         "ProductionSuccessorStartupLifecycleProjection",
         "projection",
-        "ad65df93f40699b73a0dfe21015ef12eb89efaabd8932cb5acb33ba5669c2600",
+        "67211d94085fe082a88b8b0158c0719b745b4904799fe9577ce1798e294d5f58",
         "aa975311db894bffa6b3f1c12dbda80e353c828262fec27af4ffa23a40da47d8",
     ),
     "ProductionHistoricalCertificateTraceRefinesIndexedAsync": _total_gate(
         "check_production_historical_certificate_transition",
         "ProductionHistoricalCertificateTraceProjection",
         "projection",
-        "6318644a26870d0b82cb28ff43ac1b8533ccf7ce717c1ac48ea32bcfa8a159e1",
+        "2c9dde5255f25778a71a55f463980c2c2968348d9986a4da3b136d617445ebd4",
         "11f51069ff2243d39f2d0caaeceb1f365480c5e040da25e3cc985bb346338cb0",
     ),
     "ProductionHistoricalBodyPipelineTraceRefinesIndexedAsync": _total_gate(
         "check_production_historical_body_pipeline_transition",
         "ProductionHistoricalBodyPipelineTraceProjection",
         "projection",
-        "a5768d2c6194242dfeb4bb4014f7969365e065348ea5704137336353a58d45c1",
+        "31ab7281ee09af2b58e428f71628fd93031fa274ac6d483f65ae7895b379a151",
         "1151e50f401edaa446dc15e30dab4676b8c8dbca43f11ce7e84a2e8f93cb0f1f",
     ),
     "ProductionTerminalApplicationWithoutSuccessorActivationTraceRefinesIndexedTerminal": _total_gate(
         "check_production_terminal_application_transition",
         "ProductionTerminalApplicationWithoutSuccessorActivationProjection",
         "projection",
-        "437870b2c5dac55241dc35330ba4807e00a3bd4309939d4084a27e05cc25523b",
+        "e6d3a582cab12b1b72d48f9f0f9a6dd23debea0e6bbfeb28a0109930aefc01a8",
         "0ddc73ed009ec5cef2718b733c0659bebbaf2912df67c21ebe6cdde5d04965c7",
         production_return=(
             "Option<CheckedProductionTransition<"
@@ -357,7 +365,7 @@ _RELIABLE_FLUSH_APPLICATION_GATE = _total_gate(
     "check_production_reliable_flush_application_transition",
     "ProductionReliableFlushApplicationProjection",
     "projection",
-    "ee4907b7a369bb19840c0da5dc7712f1806a7bc6e80819879b74ff869ba91d81",
+    "a54c6bcbd87539a038384bad455db0db5943bbe2a9c94999e51c3f2d4846e860",
     "537c4cddae9c210d4f899e3949b07f3d6621f4df623feccbbc2e1a0af4eb7195",
     parameters="projection: ProductionReliableFlushApplicationProjection,",
     theorem_arguments="application",
@@ -366,7 +374,7 @@ _LEADER_WIRE_ADMISSION_GATE = _total_gate(
     "check_production_leader_wire_admission_transition",
     "ProductionLeaderWireAdmissionTraceProjection",
     "projection",
-    "318cf388efe2a8777d5a5c005aee114dc97017f75611683510780c4ecb891b5d",
+    "d1dfae92284e86531005c996f6653c36975b1abc44ef338b022ae2802201180a",
     "8590c7f5b987a3552bb2ec9d43858a13cb89223033adb6a08ac267c82bb94784",
 )
 _INGRESS_RESERVATION_MATERIALIZATION_GATE = _total_gate(
@@ -857,7 +865,7 @@ _RELIABLE_FLUSH_LINK_GATE = CrossToolTotalGateContract(
     theorem_arguments="worker, application",
     success_value="(worker, application)",
     production_item_sha256=(
-        "c9680942625bd8b187b6d1a4648332c7160a6c172d6c60cab6a5e057171efd7d"
+        "da84c7c036f6d18f1eb237be180d3ca5df909a35a89cab2840e41418524fd8a1"
     ),
     verus_item_sha256=(
         "df92a37dccee2e1edc4b5c54ddab64c8e20a55c04e4703ff190369dfdfdb652a"
@@ -2937,10 +2945,11 @@ def _require_qualified_rust_item(
     description: str,
     *,
     expected_attributes: tuple[str, ...] = (),
+    expected_impl_prefix: tuple[str, ...] = (),
 ) -> RustItem | None:
     """Return one method from the exact reviewed impl, rejecting lookalikes."""
 
-    expected_context = (("impl", impl_name),)
+    expected_context = ((*expected_impl_prefix, "impl", impl_name),)
     matching = [
         item
         for item in rust_items(source, item_name)
@@ -6481,12 +6490,20 @@ def _cross_tool_total_gate_payload(
             "signature"
         )
     if gate.success_value == "projection":
-        accepted_transition = "CheckedProductionTransition { projection }"
-    else:
         accepted_transition = (
-            "CheckedProductionTransition { "
-            f"projection: {gate.success_value}, "
-            "}"
+            "CheckedProductionTransition::unwitnessed(projection)"
+        )
+    else:
+        production_success = gate.success_value
+        if (
+            production_success.startswith("(")
+            and production_success.endswith(")")
+            and not production_success.endswith(",)")
+        ):
+            production_success = f"{production_success[:-1]},)"
+        accepted_transition = (
+            "CheckedProductionTransition::unwitnessed("
+            f"{production_success})"
         )
     expected_production_body = rust_code_tokens(
         f"""
@@ -7380,7 +7397,12 @@ def _cross_tool_checked_token_payload(
     expected_struct_header = rust_code_tokens(
         "pub struct CheckedProductionTransition<P>"
     )
-    expected_struct_body = rust_code_tokens("projection: P,")
+    expected_struct_body = rust_code_tokens(
+        """
+        projection: P,
+        first_release_witness: Option<ProductionInFlightFirstReleaseTransitionWitnessV1>,
+        """
+    )
     observed_attributes = tuple(
         rust_code_tokens(attribute) for attribute in struct.attributes
     )
@@ -7409,7 +7431,7 @@ def _cross_tool_checked_token_payload(
     ):
         raise ValueError(
             "cross-tool CheckedProductionTransition must remain a top-level "
-            "opaque non-Clone/non-Copy token with one private field"
+            "opaque non-Clone/non-Copy token with two private fields"
         )
     struct_sha256 = _rust_sealed_item_token_sha256(struct)
     if struct_sha256 != _CHECKED_PRODUCTION_TOKEN_STRUCT_SHA256:
@@ -7417,6 +7439,13 @@ def _cross_tool_checked_token_payload(
             "cross-tool CheckedProductionTransition does not match its exact "
             "reviewed token seal"
         )
+
+    witness_seams = _checked_token_witness_seam_payload(source)
+    constructor_sha256 = witness_seams["constructor_item_token_sha256"]
+    witness_binder_sha256 = witness_seams["witness_binder_item_token_sha256"]
+    witness_borrower_sha256 = witness_seams[
+        "witness_borrower_item_token_sha256"
+    ]
 
     borrowers = rust_items(source, "accepted_projection")
     if len(borrowers) != 1:
@@ -7637,7 +7666,7 @@ def _cross_tool_checked_token_payload(
         != rust_code_tokens(
             """
                 if production_in_flight_reservation_transition_kernel(projection) {
-                    Some(CheckedProductionTransition { projection })
+                    Some(CheckedProductionTransition::unwitnessed(projection))
                 } else {
                     None
                 }
@@ -7754,9 +7783,9 @@ def _cross_tool_checked_token_payload(
             """,
             """
                 if production_enter_view_uses_post_install_effective_lock_kernel(trace, enter_view) {
-                    Some(CheckedProductionTransition {
-                        projection: (trace, enter_view),
-                    })
+                    Some(CheckedProductionTransition::unwitnessed((
+                        trace, enter_view,
+                    )))
                 } else {
                     None
                 }
@@ -7771,7 +7800,7 @@ def _cross_tool_checked_token_payload(
             """,
             """
                 if production_body_ownership_preserves_effective_lock_kernel(projection) {
-                    Some(CheckedProductionTransition { projection })
+                    Some(CheckedProductionTransition::unwitnessed(projection))
                 } else {
                     None
                 }
@@ -7786,7 +7815,7 @@ def _cross_tool_checked_token_payload(
             """,
             """
                 if production_body_capacity_retirement_preserves_effective_lock_kernel(projection) {
-                    Some(CheckedProductionTransition { projection })
+                    Some(CheckedProductionTransition::unwitnessed(projection))
                 } else {
                     None
                 }
@@ -7801,7 +7830,7 @@ def _cross_tool_checked_token_payload(
             """,
             """
                 if production_body_service_refines_async_fairness_kernel(projection) {
-                    Some(CheckedProductionTransition { projection })
+                    Some(CheckedProductionTransition::unwitnessed(projection))
                 } else {
                     None
                 }
@@ -7846,15 +7875,20 @@ def _cross_tool_checked_token_payload(
         )
 
     source_tokens = rust_code_tokens(source)
-    constructor_count = _token_sequence_count(
+    direct_constructor_count = _token_sequence_count(
         source_tokens, ("CheckedProductionTransition", "{")
     )
-    if constructor_count != 24:
+    constructor_count = _token_sequence_count(
+        source_tokens,
+        ("CheckedProductionTransition", "::", "unwitnessed", "("),
+    )
+    if direct_constructor_count != 0 or constructor_count != 24:
         raise ValueError(
             "cross-tool opaque token closure must contain exactly twenty-four "
-            "checked constructors (eighteen total gates, four effective-lock gates, and "
-            "the outer reducer plus in-flight reservation transition gates); "
-            f"found {constructor_count}"
+            "private unwitnessed constructors (eighteen total gates, four "
+            "effective-lock gates, and the outer reducer plus in-flight "
+            "reservation transition gates), with no direct struct literals; "
+            f"found {constructor_count} private and {direct_constructor_count} direct"
         )
     structural = mask_rust_comments_and_literals(source)
     if re.search(
@@ -7913,6 +7947,9 @@ def _cross_tool_checked_token_payload(
         "source": _CHECKED_PRODUCTION_TOKEN_SOURCE,
         "source_sha256": source_sha256,
         "struct_item_token_sha256": struct_sha256,
+        "constructor_item_token_sha256": constructor_sha256,
+        "witness_binder_item_token_sha256": witness_binder_sha256,
+        "witness_borrower_item_token_sha256": witness_borrower_sha256,
         "borrower_item_token_sha256": borrower_sha256,
         "consumer_item_token_sha256": consumer_sha256,
         "in_flight_projection_item_token_sha256": in_flight_projection_sha256,
@@ -8363,6 +8400,15 @@ def _cross_tool_claim_checked_token_contract() -> dict[str, str]:
     return {
         "source": _CHECKED_PRODUCTION_TOKEN_SOURCE,
         "struct_item_token_sha256": _CHECKED_PRODUCTION_TOKEN_STRUCT_SHA256,
+        "constructor_item_token_sha256": (
+            _CHECKED_PRODUCTION_TOKEN_CONSTRUCTOR_SHA256
+        ),
+        "witness_binder_item_token_sha256": (
+            _CHECKED_PRODUCTION_TOKEN_WITNESS_BINDER_SHA256
+        ),
+        "witness_borrower_item_token_sha256": (
+            _CHECKED_PRODUCTION_TOKEN_WITNESS_BORROWER_SHA256
+        ),
         "borrower_item_token_sha256": _CHECKED_PRODUCTION_TOKEN_BORROWER_SHA256,
         "consumer_item_token_sha256": _CHECKED_PRODUCTION_TOKEN_CONSUMER_SHA256,
     }
@@ -9183,6 +9229,7 @@ def _cross_tool_evidence_errors(
 
 
 _execute_checker_component("sumeragi_v2_proof_ledger_production_trace_contracts.py")
+_execute_checker_component("sumeragi_v2_proof_ledger_production_trace_evidence_contracts.py")
 
 
 def build_release_evidence(
@@ -30923,6 +30970,7 @@ def _effect_capacity_mutation_runner_errors(
     return errors
 
 
+_execute_checker_component("sumeragi_v2_proof_ledger_effect_capacity_tail_contracts.py")
 _execute_checker_component("sumeragi_v2_proof_ledger_effect_capacity_contracts.py")
 
 
@@ -45455,6 +45503,7 @@ assert_eq!(
 
 _execute_checker_component("sumeragi_v2_proof_ledger_timeout_vote_episode_contracts.py")
 _execute_checker_component("sumeragi_v2_proof_ledger_runtime_ingress_contracts.py")
+_execute_checker_component("sumeragi_v2_proof_ledger_direct_serve_contracts.py")
 
 
 def _production_causal_fifo_source_fidelity_errors(
@@ -71978,9 +72027,11 @@ V2LaneWorkEffect::PostDurableLaneCertificate {
         "historical lane dispatch preserves every authenticated source route with its matching fair-ingress owner",
         errors,
     )
+    errors.extend(_postmerge_exact_output_strengthening_errors(repo_root))
     return errors
 
 
+_execute_checker_component("sumeragi_v2_proof_ledger_leader_wire_contracts.py")
 def _local_runner_service_contract_source_fidelity_errors(
     ledger: dict[str, Any],
     *,
@@ -71994,7 +72045,7 @@ def _local_runner_service_contract_source_fidelity_errors(
     unique `runtime-after-gst` trusted contract owns those propositions.
     """
 
-    errors = _exact_serve_runtime_episode_production_source_fidelity_errors(
+    errors = _direct_serve_predecessor_production_source_fidelity_errors(
         repo_root
     )
     errors.extend(
@@ -72204,10 +72255,12 @@ def _local_runner_service_contract_source_fidelity_errors(
     runner_path = (
         repo_root / "crates" / "iroha_core" / "src" / "sumeragi" / "v2_runner.rs"
     )
+    ordinary_runner_path = repo_root / "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_run_inner.rs"
+    pending_runner_path = repo_root / "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs"
     worker_path = (
         repo_root / "crates" / "iroha_core" / "src" / "sumeragi" / "v2_worker.rs"
     )
-    for path in (runner_path, worker_path):
+    for path in (runner_path, ordinary_runner_path, pending_runner_path, worker_path):
         if not path.is_file() or path.is_symlink():
             errors.append(
                 f"{path}: local-runner service production source must be a regular file"
@@ -72217,11 +72270,13 @@ def _local_runner_service_contract_source_fidelity_errors(
         if runner_path.is_file() and not runner_path.is_symlink()
         else ""
     )
+    ordinary_runner_source = ordinary_runner_path.read_text(encoding="utf-8") if ordinary_runner_path.is_file() and not ordinary_runner_path.is_symlink() else ""
+    pending_runner_source = pending_runner_path.read_text(encoding="utf-8") if pending_runner_path.is_file() and not pending_runner_path.is_symlink() else ""
     _loaded_worker_path, worker_source = _read_reviewed_rust_source(
         repo_root,
         "crates/iroha_core/src/sumeragi/v2_worker.rs",
         errors,
-        "local-runner service worker and reviewed test components",
+        "local-runner service production source",
     )
     runner_test_path, runner_test_source = _read_reviewed_rust_source(
         repo_root,
@@ -72255,9 +72310,7 @@ def _local_runner_service_contract_source_fidelity_errors(
 
     runner_items: dict[str, RustItem | None] = {}
     for item_name in (
-        "run_inner",
         "advance_executor",
-        "advance_pending_tip_recovery_executor",
         "outer_ingress_turns",
         "apply_bounded_sidecar_admissions",
         "dispatch_lane_work_effects",
@@ -72269,13 +72322,31 @@ def _local_runner_service_contract_source_fidelity_errors(
         _require_rust_item_context(
             runner_path,
             item,
-            (),
+            (("impl", "Iterator", "for", "OuterIngressTurns"),)
+            if item_name == "next" else (),
             f"local-runner service {item_name} production item",
             errors,
-            expected_attributes=("#[allow(clippy::too_many_lines)]",)
-            if item_name == "run_inner"
-            else (),
         )
+    ordinary_runner_items: dict[str, RustItem | None] = {}
+    for item_name in (
+        "service_retained_certified_response",
+        "service_certified_serve_barrier",
+        "run_lifecycle_active_height",
+    ):
+        item = _require_rust_item(
+            ordinary_runner_path, ordinary_runner_source, item_name, errors
+        )
+        ordinary_runner_items[item_name] = item
+    pending_runner_items: dict[str, RustItem | None] = {}
+    for item_name in (
+        "service_pending_certified_serve_barrier",
+        "run_pending_active_height",
+        "run_pending_kura_lifecycle_height",
+    ):
+        item = _require_rust_item(
+            pending_runner_path, pending_runner_source, item_name, errors
+        )
+        pending_runner_items[item_name] = item
     completion_item = _require_qualified_rust_item(
         worker_path,
         worker_source,
@@ -72284,23 +72355,41 @@ def _local_runner_service_contract_source_fidelity_errors(
         errors,
         "bounded local-runner completion service production item",
     )
-    sealed_items = {
-        **runner_items,
-        "ProductionV2Services::drain_completions": completion_item,
+    sealed_items: dict[str, tuple[Path, RustItem | None]] = {
+        **{f"runner::{name}": (runner_path, item) for name, item in runner_items.items()},
+        **{
+            f"ordinary::{name}": (ordinary_runner_path, item)
+            for name, item in ordinary_runner_items.items()
+        },
+        **{
+            f"pending::{name}": (pending_runner_path, item)
+            for name, item in pending_runner_items.items()
+        },
+        "worker::ProductionV2Services::drain_completions": (
+            worker_path,
+            completion_item,
+        ),
     }
     for item_name, expected_sha256 in (
         _PRODUCTION_LOCAL_RUNNER_SERVICE_ITEM_SHA256.items()
     ):
-        _require_rust_item_token_sha256(
-            runner_path if item_name != "ProductionV2Services::drain_completions" else worker_path,
-            sealed_items.get(item_name),
-            expected_sha256,
-            f"local-runner trusted-contract structural seam {item_name}",
-            errors,
-        )
+        sealed = sealed_items.get(item_name)
+        if sealed is None:
+            errors.append(
+                f"local-runner trusted-contract seal {item_name} has no production item"
+            )
+        else:
+            path, item = sealed
+            _require_rust_item_token_sha256(
+                path,
+                item,
+                expected_sha256,
+                f"local-runner trusted-contract structural seam {item_name}",
+                errors,
+            )
     selected_serve_regression_seal_keys = {
         "runner::CertifiedServeBarrierLivenessAction",
-        "runner::complete_certified_serve_episode_cannot_veto_pacemaker",
+        "runner::closed_certified_serve_predecessor_admission_cannot_veto_pacemaker",
         "worker::SelectedServeTimeoutRecoveryMode",
         "worker::SelectedServeLatePassiveFetch",
         "worker::SelectedServeTimeoutRecoveryFixture",
@@ -72424,18 +72513,15 @@ enum CertifiedServeBarrierLivenessAction {
         """
 fn service_certified_serve_barrier_liveness_turn<E>(
     recovering_interrupted_tip: bool,
-    older_runtime_episode_claimed: bool,
     mut service: impl FnMut(CertifiedServeBarrierLivenessAction) -> Result<(), E>,
 ) -> Result<(), E> {
     if !recovering_interrupted_tip {
         service(CertifiedServeBarrierLivenessAction::TimeoutVoteEpisode)?;
     }
     service(CertifiedServeBarrierLivenessAction::TimeoutRecoveryPrefix)?;
-    service_certified_serve_barrier_pacemaker_turn(
-        recovering_interrupted_tip,
-        older_runtime_episode_claimed,
-        || service(CertifiedServeBarrierLivenessAction::Pacemaker),
-    )
+    service_certified_serve_barrier_pacemaker_turn(recovering_interrupted_tip, || {
+        service(CertifiedServeBarrierLivenessAction::Pacemaker)
+    })
 }
 """,
         "selected-Serve liveness service must admit TimeoutVote, drain its retained prefix, and run the pacemaker in reviewed order",
@@ -72444,7 +72530,7 @@ fn service_certified_serve_barrier_liveness_turn<E>(
     selected_serve_regression = _require_rust_item(
         runner_test_path,
         runner_test_source,
-        "complete_certified_serve_episode_cannot_veto_pacemaker",
+        "closed_certified_serve_predecessor_admission_cannot_veto_pacemaker",
         errors,
     )
     _require_rust_item_context(
@@ -72459,7 +72545,7 @@ fn service_certified_serve_barrier_liveness_turn<E>(
         runner_test_path,
         selected_serve_regression,
         _PRODUCTION_SELECTED_SERVE_LIVENESS_REGRESSION_ITEM_SHA256[
-            "runner::complete_certified_serve_episode_cannot_veto_pacemaker"
+            "runner::closed_certified_serve_predecessor_admission_cannot_veto_pacemaker"
         ],
         "selected-Serve composed timeout-recovery regression",
         errors,
@@ -72467,36 +72553,34 @@ fn service_certified_serve_barrier_liveness_turn<E>(
     for sequence, description in (
         (
             """
-for older_runtime_episode_claimed in [true, false] {
-    service_certified_serve_barrier_pacemaker_turn(
-        false,
-        older_runtime_episode_claimed,
-        || {
-            calls.set(calls.get().saturating_add(1));
-            Ok::<(), ()>(())
-        },
-    )
-    .expect("live certified Serve barrier services one pacemaker turn");
-}
-assert_eq!(calls.get(), 2, "a Complete predecessor episode must service the pacemaker exactly like a newly claimed episode");
+service_certified_serve_barrier_pacemaker_turn(false, || {
+    calls.set(calls.get().saturating_add(1));
+    Ok::<(), ()>(())
+})
+.expect("live certified Serve barrier services one pacemaker turn");
+assert_eq!(
+    calls.get(),
+    1,
+    "a closed predecessor admission cannot veto the live pacemaker"
+);
 """,
-            "completed selected-Serve predecessor claims must retain the same bounded pacemaker turn",
+            "a closed selected-Serve predecessor admission must retain the bounded pacemaker turn",
         ),
         (
             """
-service_certified_serve_barrier_pacemaker_turn(false, false, || {
+service_certified_serve_barrier_pacemaker_turn(false, || {
     calls.set(calls.get().saturating_add(1));
     Err::<(), _>("typed pacemaker failure")
 })
 .expect_err("live runner propagates a typed pacemaker failure");
-assert_eq!(calls.get(), 3);
+assert_eq!(calls.get(), 2);
 
-service_certified_serve_barrier_pacemaker_turn(true, false, || {
+service_certified_serve_barrier_pacemaker_turn(true, || {
     calls.set(calls.get().saturating_add(1));
     Ok::<(), ()>(())
 })
 .expect("interrupted-tip recovery does not arm a fresh pacemaker");
-assert_eq!(calls.get(), 3);
+assert_eq!(calls.get(), 2);
 """,
             "selected-Serve pacemaker regression must propagate typed failure and suppress only interrupted-tip recovery",
         ),
@@ -72507,13 +72591,10 @@ assert_eq!(calls.get(), 3);
 let mut recovery =
     super::super::v2_worker::tests::SelectedServeTimeoutRecoveryFixture::new();
 for _ in 0..16 {
-    let older_runtime_episode_claimed = recovery
+    recovery
         .service_exact_serve_runtime_prefix()
         .expect("service the exact selected-Serve runtime prefix");
-    service_certified_serve_barrier_liveness_turn(
-        false,
-        older_runtime_episode_claimed,
-        |action| match action {
+    service_certified_serve_barrier_liveness_turn(false, |action| match action {
         CertifiedServeBarrierLivenessAction::TimeoutVoteEpisode => {
             recovery.service_timeout_vote_episode()
         }
@@ -72521,8 +72602,7 @@ for _ in 0..16 {
             recovery.service_timeout_recovery_prefix()
         }
         CertifiedServeBarrierLivenessAction::Pacemaker => recovery.service_pacemaker(),
-    },
-    )
+    })
     .expect("the selected-Serve suffix retains typed timeout recovery");
     if recovery.entered_view_one() {
         break;
@@ -72966,19 +73046,15 @@ let (runtime, startup_effects) = SerializedV2Runtime::new_with_lifecycle_ordinal
         (
             """
 let mut executor = V2EffectExecutor::with_runtime(
-    runtime,
-    BTreeMap::new(),
-    context.clone(),
-    services.local_peer.clone(),
-    Some(local_validator),
-    EffectQueueConfig::default(),
+    runtime, BTreeMap::new(), context.clone(), services.local_peer.clone(),
+    Some(local_validator), EffectQueueConfig::default(),
 )
 .expect("construct selected-Serve effect executor");
 let late_passive_fetch = match mode {
-    SelectedServeTimeoutRecoveryMode::TimeoutRecovery => {
-        executor
-            .arm_live_clocks(started_at)
-            .expect("arm selected-Serve timeout clocks");
+                SelectedServeTimeoutRecoveryMode::TimeoutRecovery => {
+                    executor
+                        .arm_live_clocks(crate::sumeragi::v2_lifecycle_coordinator::ProductionLifecycleLiveClockActivationPermitV1::for_test(), started_at,)
+                        .expect("arm selected-Serve timeout clocks");
         let timeout_owner = executor
             .freeze_due_timeout_owner_for_test(Instant::now())
             .expect("freeze the height-start timeout before later Serve ingress");
@@ -73046,7 +73122,7 @@ let round_timeout = match mode {
 SelectedServeTimeoutRecoveryMode::LatePassiveFetch => {
     let late_dispatch_at = Instant::now();
     executor
-        .arm_live_clocks(late_dispatch_at)
+        .arm_live_clocks(crate::sumeragi::v2_lifecycle_coordinator::ProductionLifecycleLiveClockActivationPermitV1::for_test(), late_dispatch_at,)
         .expect("arm non-due late-passive-Fetch clocks");
     let (body, payload, mut proposal) = proposal_body_and_payload(&context, &keys);
     let proposer_index = usize::try_from(proposal.proposer)
@@ -73157,11 +73233,11 @@ services,
         new_tokens = rust_code_tokens(selected_serve_new_for_mode.source)
         timeout_arm_positions = _token_sequence_positions(
             new_tokens,
-            rust_code_tokens("executor.arm_live_clocks(started_at)"),
+            rust_code_tokens("executor.arm_live_clocks(crate::sumeragi::v2_lifecycle_coordinator::ProductionLifecycleLiveClockActivationPermitV1::for_test(), started_at,)"),
         )
         late_arm_positions = _token_sequence_positions(
             new_tokens,
-            rust_code_tokens("executor.arm_live_clocks(late_dispatch_at)"),
+            rust_code_tokens("executor.arm_live_clocks(crate::sumeragi::v2_lifecycle_coordinator::ProductionLifecycleLiveClockActivationPermitV1::for_test(), late_dispatch_at,)"),
         )
         all_arm_positions = _token_sequence_positions(
             new_tokens,
@@ -73182,7 +73258,7 @@ services,
         late_mode_positions = _token_sequence_positions(
             new_tokens,
             rust_code_tokens(
-                "SelectedServeTimeoutRecoveryMode::LatePassiveFetch => {"
+                "SelectedServeTimeoutRecoveryMode::LatePassiveFetch =>"
             ),
         )
         serve_ingress_positions = _token_sequence_positions(
@@ -73241,26 +73317,21 @@ pub(in crate::sumeragi) fn service_exact_serve_runtime_prefix(
             self.executor.remaining_completion_capacity() != 0,
             barrier.scheduler_ordinal(),
         )?;
-    if let Some(witness) = self
+    let predecessor = self
         .executor
-        .exact_serve_predecessor_episode_witness(
+        .exact_serve_predecessor_observation(
             Instant::now(),
             barrier.scheduler_ordinal(),
             completion_evidence,
         )
-        .map_err(|error| error.to_string())?
-    {
-        let _ = self
-            .services
-            .observe_certified_serve_predecessor_episode_witness(barrier, witness)?;
-    }
-    let claimed = self
-        .services
-        .claim_certified_serve_runtime_episode(barrier)?;
-    if !claimed {
+        .map_err(|error| error.to_string())?;
+    if !predecessor.should_open_predecessor_admission() {
         self.assert_missing_proposal_serve_selected();
         return Ok(false);
     }
+    let predecessor_admission = self
+        .services
+        .open_certified_serve_predecessor_admission(barrier)?;
     let _ = self
         .services
         .drain_exact_serve_runtime_predecessor(
@@ -73274,23 +73345,18 @@ pub(in crate::sumeragi) fn service_exact_serve_runtime_prefix(
             self.executor.remaining_completion_capacity() != 0,
             barrier.scheduler_ordinal(),
         )?;
-    let predecessor_witness = self
+    let predecessor = self
         .executor
-        .exact_serve_predecessor_episode_witness(
+        .exact_serve_predecessor_observation(
             Instant::now(),
             barrier.scheduler_ordinal(),
             completion_evidence,
         )
         .map_err(|error| error.to_string())?;
-    if let Some(witness) = predecessor_witness {
-        let _ = self
-            .services
-            .observe_certified_serve_predecessor_episode_witness(barrier, witness)?;
-    }
-    if predecessor_witness.is_some()
+    if predecessor.has_runnable_predecessor()
         && self
             .services
-            .certified_serve_runtime_predecessor_capacity_available(barrier)?
+            .certified_serve_predecessor_capacity_available(barrier)?
     {
         self.executor
             .set_ingress_physical_cut(self.ingress.next_physical_admission_ordinal())
@@ -73306,29 +73372,23 @@ pub(in crate::sumeragi) fn service_exact_serve_runtime_prefix(
             self.executor.remaining_completion_capacity() != 0,
             barrier.scheduler_ordinal(),
         )?;
-    let predecessor_witness = self
+    let predecessor = self
         .executor
-        .exact_serve_predecessor_episode_witness(
+        .exact_serve_predecessor_observation(
             Instant::now(),
             barrier.scheduler_ordinal(),
             completion_evidence,
         )
         .map_err(|error| error.to_string())?;
-    if let Some(witness) = predecessor_witness {
-        let _ = self
-            .services
-            .observe_certified_serve_predecessor_episode_witness(barrier, witness)?;
-    }
-    let older_predecessor_remains = predecessor_witness.is_some();
-    self.services
-        .finish_certified_serve_runtime_episode_turn(barrier, older_predecessor_remains)?;
+    let _older_predecessor_remains = predecessor.has_runnable_predecessor();
+    predecessor_admission.finish()?;
     self.assert_missing_proposal_serve_selected();
     Ok(true)
 }
 """,
-        "selected-Serve exact runtime prefix must observe before claim, drain "
-        "the strict completion, service at most one witnessed capacity-gated "
-        "predecessor, then re-observe and finish using fresh non-consuming evidence",
+        "selected-Serve exact runtime prefix must open one direct-observation "
+        "admission, drain the strict completion, service at most one "
+        "capacity-gated predecessor, then re-observe and retire the move-only guard",
         errors,
     )
 
@@ -73344,17 +73404,17 @@ let mut late = self
     .expect("fixture owns one late passive Fetch");
 let fetch_ordinal = late.task.lifecycle_ordinal();
 assert!(
-    self.service_exact_serve_runtime_prefix()
-        .expect("complete the initially selected Serve predecessor episode")
+        self.service_exact_serve_runtime_prefix()
+        .expect("complete the initially selected Serve predecessor admission")
 );
 assert!(
     !self
         .service_exact_serve_runtime_prefix()
-        .expect("the passive Fetch alone cannot reopen the completed episode"),
+        .expect("the passive Fetch alone cannot reopen predecessor admission"),
     "transport-passive Fetch work is not runnable reducer progress"
 );
 """,
-            "the integrated late-Fetch regression must first seal a real selected-Serve episode Complete while passive Fetch work remains non-runnable",
+            "the integrated late-Fetch regression must first close a real selected-Serve predecessor admission while passive Fetch work remains non-runnable",
         ),
         (
             """
@@ -73370,11 +73430,11 @@ assert_eq!(
     CompletionDisposition::Accepted
 );
 assert!(
-    self.service_exact_serve_runtime_prefix()
-        .expect("the late BodyAvailable successor reopens the Serve episode")
+        self.service_exact_serve_runtime_prefix()
+        .expect("the late BodyAvailable successor opens predecessor admission")
 );
 """,
-            "a real accepted BodyAvailable completion must reopen the previously Complete selected-Serve episode",
+            "a real accepted BodyAvailable completion must open a fresh bounded selected-Serve predecessor admission",
         ),
         (
             """
@@ -73391,7 +73451,7 @@ assert_eq!(
 assert!(
     !self
         .service_exact_serve_runtime_prefix()
-        .expect("an incomplete Store cannot reopen the completed episode"),
+        .expect("an incomplete Store cannot open predecessor admission"),
     "active Store work remains passive until its tracked completion exists"
 );
 let stored = late
@@ -73432,7 +73492,7 @@ assert_eq!(
 assert!(
     !self
         .service_exact_serve_runtime_prefix()
-        .expect("an incomplete Validate cannot reopen the completed episode"),
+        .expect("an incomplete Validate cannot open predecessor admission"),
     "active Validate work remains passive until its tracked completion exists"
 );
 """,
@@ -73486,7 +73546,7 @@ assert!(
     "the rejected late body pipeline must terminate before Serve"
 );
 """,
-            "the ValidationFailed terminal must drain the original owner and leave the selected-Serve predecessor episode Complete again",
+            "the ValidationFailed terminal must drain the original owner and leave the selected-Serve predecessor admission closed again",
         ),
         (
             """
@@ -73801,7 +73861,6 @@ fn drop(&mut self) {
         """
 fn service_certified_serve_barrier_pacemaker_turn<E>(
     recovering_interrupted_tip: bool,
-    _older_runtime_episode_claimed: bool,
     service: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
     if recovering_interrupted_tip {
@@ -73811,177 +73870,159 @@ fn service_certified_serve_barrier_pacemaker_turn<E>(
 }
 """,
         "selected-Serve pacemaker service must remain independent of the "
-        "one-shot predecessor-episode claim",
+        "move-only predecessor admission",
         errors,
     )
-    run_inner = runner_items.get("run_inner")
-    if run_inner is not None:
-        _require_rust_token_sequence(
-            runner_path,
-            run_inner,
-            """
-services
-    .finish_certified_serve_runtime_episode_turn(
-        serve_barrier,
-        older_predecessor_remains,
+    retained_response = ordinary_runner_items.get(
+        "service_retained_certified_response"
     )
-    .map_err(V2RunnerError::Service)?;
-}
-service_certified_serve_barrier_liveness_turn(
-    recovering_interrupted_tip,
-    claimed_older_runtime_episode,
-    |action| match action {
-""",
-            "selected Serve must keep certificate escape inside the one-shot "
-            "claim and dispatch the complete timeout-recovery suffix through "
-            "the reviewed liveness service outside that claim",
+    ordinary_serve = ordinary_runner_items.get("service_certified_serve_barrier")
+    pending_serve = pending_runner_items.get(
+        "service_pending_certified_serve_barrier"
+    )
+    ordinary_active = ordinary_runner_items.get("run_lifecycle_active_height")
+    pending_active = pending_runner_items.get("run_pending_active_height")
+    pending_height = pending_runner_items.get("run_pending_kura_lifecycle_height")
+    for path, item, recovering in (
+        (ordinary_runner_path, ordinary_serve, "false"),
+        (pending_runner_path, pending_serve, "true"),
+    ):
+        _require_rust_token_sequence(
+            path,
+            item,
+            f"service_certified_serve_barrier_liveness_turn({recovering},",
+            "each modular selected-Serve barrier turn must dispatch its reviewed liveness suffix",
             errors,
         )
-        escape_tokens = rust_code_tokens(
-            "V2IngressDrainMode::CertifiedFenceEscape"
-        )
-        advance_tokens = rust_code_tokens(
-            "advance_pacemaker_once(&block_rx, &mut executor, &mut services)?"
-        )
-        if _token_sequence_count(rust_code_tokens(run_inner.source), escape_tokens) != 2:
-            errors.append(
-                f"{runner_path}:{run_inner.line}: exactly the retained response and exact-Serve episodes must admit certified fence-escape ingress"
-            )
-        if _token_sequence_count(rust_code_tokens(run_inner.source), advance_tokens) != 1:
-            errors.append(
-                f"{runner_path}:{run_inner.line}: the retained response episode must receive exactly one direct typed pacemaker turn"
-            )
-        _require_rust_token_sequence(
-            runner_path,
-            run_inner,
-            """
+    _require_rust_token_sequence(
+        ordinary_runner_path,
+        retained_response,
+        "advance_pacemaker_once(receiver, executor, services)?;",
+        "the retained response episode must receive exactly one direct typed pacemaker turn",
+        errors,
+    )
+    _require_rust_token_sequence(
+        ordinary_runner_path,
+        ordinary_serve,
+        """
 CertifiedServeBarrierLivenessAction::Pacemaker => {
-    advance_pacemaker_once(&block_rx, &mut executor, &mut services)
+    advance_pacemaker_once(receiver, executor, services)
 }
-},
-)?;
 """,
-            "the selected-Serve liveness suffix must end in exactly one typed pacemaker turn",
+        "the ordinary selected-Serve liveness suffix must end in one typed pacemaker turn",
+        errors,
+    )
+    for path, item, label in (
+        (ordinary_runner_path, retained_response, "retained response"),
+        (ordinary_runner_path, ordinary_serve, "selected Serve"),
+    ):
+        _require_rust_token_sequence(
+            path,
+            item,
+            "V2IngressDrainMode::CertifiedFenceEscape",
+            f"the ordinary {label} may admit exactly one certificate escape",
+            errors,
+            count=1,
+        )
+    _require_rust_token_sequence(
+        pending_runner_path,
+        pending_serve,
+        """
+CertifiedServeBarrierLivenessAction::TimeoutVoteEpisode
+| CertifiedServeBarrierLivenessAction::Pacemaker => {
+    output_guard.close_admission_for_restart();
+""",
+        "pending Kura may service only an already-owned timeout-recovery prefix",
+        errors,
+    )
+    for path, item, label in (
+        (ordinary_runner_path, ordinary_active, "ordinary"),
+        (pending_runner_path, pending_active, "pending Kura"),
+    ):
+        _require_rust_token_sequence(
+            path,
+            item,
+            "liveness_watchdog.poll(Instant::now());",
+            f"every {label} serialized height-loop iteration must poll liveness",
             errors,
         )
-
-    run_inner = runner_items.get("run_inner")
+        _require_rust_token_sequence(
+            path,
+            item,
+            "wake_rx.recv()",
+            f"the {label} serialized height loop may not block indefinitely",
+            errors,
+            count=0,
+        )
     _require_rust_token_sequence(
-        runner_path,
-        run_inner,
-        "liveness_watchdog.poll(Instant::now());",
-        "every serialized height-loop iteration must poll the liveness watchdog",
-        errors,
-    )
-    _require_rust_token_sequence(
-        runner_path,
-        run_inner,
-        "services.drain_completions(&mut executor)?;",
-        "every serialized height-loop iteration must service bounded completions",
-        errors,
-        count=2,
-    )
-    _require_rust_token_sequence(
-        runner_path,
-        run_inner,
-        "advance_executor(\n"
-        "    &block_rx,\n"
-        "    &mut executor,\n"
-        "    &mut services,\n"
-        "    control_queue_capacity,\n"
-        ")?;",
-        "the ordinary height path must invoke the bounded serialized runtime against the live ingress high-watermark",
-        errors,
-    )
-    _require_rust_token_sequence(
-        runner_path,
-        run_inner,
-        "advance_pending_tip_recovery_executor(\n"
-        "    &mut executor,\n"
-        "    &mut services,\n"
-        "    control_queue_capacity,\n"
-        ")?;",
-        "the interrupted-tip path must invoke its bounded serialized runtime",
+        ordinary_runner_path,
+        ordinary_active,
+        "drain_lifecycle_v2_ingress(",
+        "the ordinary loop must service the lifecycle Completion/Runtime/Ingress cursor at both bounded admission sites",
         errors,
         count=2,
     )
     _require_rust_token_sequence(
-        runner_path,
-        run_inner,
+        ordinary_runner_path,
+        ordinary_active,
+        "advance_executor(receiver, executor, services, control_queue_capacity)?;",
+        "the ordinary loop must retain its configured post-ingress runtime batch",
+        errors,
+    )
+    _require_rust_token_sequence(
+        ordinary_runner_path,
+        ordinary_active,
         "let _ = wake_rx.recv_timeout(IDLE_POLL);",
-        "the four explicit continue edges and the implicit loop tail must retain the finite local wake bound",
+        "the ordinary loop's four explicit continue edges and loop tail must remain finitely timed",
         errors,
         count=5,
     )
     _require_rust_token_sequence(
-        runner_path,
-        run_inner,
-        """
-if executor.durable_finality().is_none() && completions == 0 && advanced == 0 {
-    let remaining = recovery_deadline.remaining(Instant::now());
-    if !remaining.is_zero() {
-        let _ = wake_rx.recv_timeout(remaining.min(IDLE_POLL));
-    }
-}
-""",
-        "pending-tip recovery must wait only for the lesser of its remaining deadline and the finite local wake bound",
+        pending_runner_path,
+        pending_active,
+        "services.drain_completions(executor)?;",
+        "the no-clock pending loop must service its bounded asynchronous completions",
         errors,
-
     )
-    if run_inner is not None:
-        tokens = rust_code_tokens(run_inner.source)
-        continue_count = _token_sequence_count(tokens, ("continue", ";"))
-        directly_timed_continue_count = _token_sequence_count(
-            tokens,
-            rust_code_tokens(
-                "let _ = wake_rx.recv_timeout(IDLE_POLL); continue;"
-            ),
+    _require_rust_token_sequence(
+        pending_runner_path,
+        pending_active,
+        "let _ = wake_rx.recv_timeout(IDLE_POLL);",
+        "all three pending active-loop continue edges must remain finitely timed",
+        errors,
+        count=3,
+    )
+    for path, item, label in (
+        (ordinary_runner_path, ordinary_active, "ordinary"),
+        (pending_runner_path, pending_active, "pending Kura"),
+    ):
+        _require_rust_token_sequence(
+            path,
+            item,
+            ".try_begin_certified_serve_producer_episode()",
+            f"the {label} loop must acquire the exact producer exclusion episode",
+            errors,
         )
-        exact_admission_timed_handoff_continue_count = _token_sequence_count(
-            tokens,
-            rust_code_tokens(
-                """
-let Some(_certified_serve_producer_episode) = services
-    .try_begin_certified_serve_producer_episode()
-    .map_err(V2RunnerError::Service)?
-else {
-    let _ = wake_rx.recv_timeout(IDLE_POLL);
-    continue;
-};
-"""
-            ),
-        )
-        if (
-            continue_count != 4
-            or directly_timed_continue_count != 4
-            or exact_admission_timed_handoff_continue_count != 1
-        ):
-            errors.append(
-                f"{runner_path}:{run_inner.line}: all four explicit serialized "
-                "height-loop continue edges must be finitely timed, including "
-                "the queue-locked exact-admission handoff; "
-                f"continues={continue_count}, "
-                f"directly_timed={directly_timed_continue_count}, "
-                f"exact_timed_handoff={exact_admission_timed_handoff_continue_count}"
-            )
-        if _token_sequence_count(tokens, rust_code_tokens("wake_rx.recv()")):
-            errors.append(
-                f"{runner_path}:{run_inner.line}: serialized height loop may "
-                "not introduce an unbounded wake receive"
-            )
+    _require_rust_token_sequence(
+        pending_runner_path,
+        pending_height,
+        "pending.drive_apply_recovery_turn(&mut setup_runner, control_queue_capacity)?",
+        "closed pending recovery must use the bounded lifecycle-owned Apply turn",
+        errors,
+    )
+    _require_rust_token_sequence(
+        pending_runner_path,
+        pending_height,
+        "let _ = wake_rx.recv_timeout(remaining.min(IDLE_POLL));",
+        "closed pending recovery must wait only for the lesser of its remaining deadline and the finite local wake bound",
+        errors,
+    )
 
     _require_rust_token_sequence(
         runner_path,
         runner_items.get("advance_executor"),
         "for _ in 0..limit.max(1) {",
         "ordinary serialized runtime service must be a finite configured turn",
-        errors,
-    )
-    _require_rust_token_sequence(
-        runner_path,
-        runner_items.get("advance_pending_tip_recovery_executor"),
-        "for _ in 0..limit.max(1) {",
-        "tip-recovery runtime service must be a finite configured turn",
         errors,
     )
     errors += _outer_ingress_cursor_source_fidelity_errors(
@@ -74014,13 +74055,10 @@ else {
         worker_path,
         completion_item,
         """
-self.drain_completions_inner(
-    executor,
-    MAX_COMPLETION_DRAIN_BATCH,
-    CompletionDrainPolicy::Fair,
-)
+let outcome = self.drain_completions_with_lifecycle(executor)?;
+self.require_no_unowned_lifecycle_completion(executor, outcome)
 """,
-        "ordinary completion service must delegate to the fixed finite fair-policy scan",
+        "ordinary completion service must consume the composite lifecycle-aware drain without abandoning recovered ownership",
         errors,
     )
     return errors
@@ -74200,11 +74238,9 @@ if existing == *artifact {
     if !self
         .sync_bound_progress_sidecar(&existing_bound, "lane block application receipt")
     {
-        return Err(Error::IO(
-            std::io::Error::other(
-                "failed to make existing lane application receipt durable",
-            ),
-            data_path,
+        return Err(io_other_at(
+            &data_path,
+            "failed to make existing lane application receipt durable",
         ));
     }
     self.reconcile_post_wsv_lane_artifact_budget_for_receipt_locked(pending_canonical_bytes, artifact,)?;
@@ -74804,12 +74840,10 @@ if Self::autonomous_lane_block_attempt_coordinates(name).is_some()
 {
     continue;
 }
-return Err(Error::IO(
-    std::io::Error::new(
-        ErrorKind::InvalidData,
-        "lane retirement scan encountered an unknown artifact filename",
-    ),
-    path,
+return Err(io_error_kind_at(
+    &path,
+    ErrorKind::InvalidData,
+    "lane retirement scan encountered an unknown artifact filename",
 ));
 """,
             "live Native AMX retirement must reject every unexpected or legacy "
@@ -74995,12 +75029,10 @@ if Self::autonomous_lane_block_attempt_coordinates(name).is_some()
 {
     continue;
 }
-return Err(Error::IO(
-    std::io::Error::new(
-        ErrorKind::InvalidData,
-        "lane artifact archive contains an unexpected artifact",
-    ),
-    path,
+return Err(io_error_kind_at(
+    &path,
+    ErrorKind::InvalidData,
+    "lane artifact archive contains an unexpected artifact",
 ));
 """,
             "archived Native AMX GC must reject every unexpected or legacy "
@@ -75149,7 +75181,11 @@ if confirmed_snapshot != artifact_snapshot
     return errors
 
 
+_execute_checker_component("sumeragi_v2_proof_ledger_successor_production_recovery_contracts.py")
+_execute_checker_component("sumeragi_v2_proof_ledger_successor_production_contracts.py")
 _execute_checker_component("sumeragi_v2_proof_ledger_successor_recovery_contracts.py")
+_execute_checker_component("sumeragi_v2_proof_ledger_successor_recovery_source_contracts.py")
+_execute_checker_component("sumeragi_v2_proof_ledger_successor_recovery_tail_contracts.py")
 _execute_checker_component("sumeragi_v2_proof_ledger_chain_inventory_contracts.py")
 _execute_checker_component("sumeragi_v2_proof_ledger_release_inventory_contracts.py")
 

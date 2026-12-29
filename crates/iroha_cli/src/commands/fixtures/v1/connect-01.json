@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "session_id_base64": "AQID",
+  "state": "healthy",
+  "warning_watermark": 0.6,
+  "drop_watermark": 0.85,
+  "last_updated_ms": 123,
+  "app_to_wallet": {
+    "depth": 1,
+    "bytes": 64,
+    "oldest_sequence": null,
+    "newest_sequence": null,
+    "oldest_timestamp_ms": null,
+    "newest_timestamp_ms": null
+  },
+  "wallet_to_app": {
+    "depth": 0,
+    "bytes": 0,
+    "oldest_sequence": null,
+    "newest_sequence": null,
+    "oldest_timestamp_ms": null,
+    "newest_timestamp_ms": null
+  }

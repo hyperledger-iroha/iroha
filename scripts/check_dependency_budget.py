@@ -45,6 +45,10 @@ METRIC_KEYS = (
     "declared_dependency_edges",
     "declared_external_dependency_edges",
 )
+REQUIRED_METRIC_KEYS = tuple(
+    metric for metric in METRIC_KEYS if metric.startswith("required_")
+)
+REQUIRED_GRAPH_OBJECTIVE_KIND = "strict-required-graph-reduction-v1"
 
 DEFAULT_WATCHED_PACKAGES = (
     "cpal",
@@ -615,6 +619,55 @@ def load_budget_config(path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"scope `{scope_name}` limit `{metric}` must be a non-negative integer"
                 )
+
+    objective = config.get("required_graph_objective")
+    if not isinstance(objective, dict):
+        raise ValueError("required_graph_objective must be an object")
+    if objective.get("kind") != REQUIRED_GRAPH_OBJECTIVE_KIND:
+        raise ValueError(
+            "required_graph_objective.kind must be "
+            f"`{REQUIRED_GRAPH_OBJECTIVE_KIND}`"
+        )
+    baseline_commit = objective.get("baseline_commit")
+    if not isinstance(baseline_commit, str) or not baseline_commit:
+        raise ValueError("required_graph_objective.baseline_commit must be a string")
+    objective_scopes = objective.get("scopes")
+    if not isinstance(objective_scopes, dict):
+        raise ValueError("required_graph_objective.scopes must be an object")
+    missing_scopes = sorted(set(scopes).difference(objective_scopes))
+    unknown_scopes = sorted(set(objective_scopes).difference(scopes))
+    if missing_scopes or unknown_scopes:
+        details = []
+        if missing_scopes:
+            details.append(f"missing {', '.join(missing_scopes)}")
+        if unknown_scopes:
+            details.append(f"unknown {', '.join(unknown_scopes)}")
+        raise ValueError(
+            "required_graph_objective.scopes: " + "; ".join(details)
+        )
+    for scope_name, baseline_metrics in objective_scopes.items():
+        if not isinstance(baseline_metrics, dict):
+            raise ValueError(
+                f"required graph objective scope `{scope_name}` must be an object"
+            )
+        missing = sorted(set(REQUIRED_METRIC_KEYS).difference(baseline_metrics))
+        unknown = sorted(set(baseline_metrics).difference(REQUIRED_METRIC_KEYS))
+        if missing or unknown:
+            details = []
+            if missing:
+                details.append(f"missing {', '.join(missing)}")
+            if unknown:
+                details.append(f"unknown {', '.join(unknown)}")
+            raise ValueError(
+                f"required graph objective scope `{scope_name}`: "
+                + "; ".join(details)
+            )
+        for metric, baseline in baseline_metrics.items():
+            if isinstance(baseline, bool) or not isinstance(baseline, int) or baseline < 0:
+                raise ValueError(
+                    "required graph objective scope "
+                    f"`{scope_name}` metric `{metric}` must be a non-negative integer"
+                )
     return config
 
 
@@ -624,6 +677,7 @@ def build_source_report(
     """Build the stable evidence report and all budget violations."""
 
     denied = frozenset(config["denied_required_packages"])
+    required_objective = config["required_graph_objective"]
     violations: list[str] = []
     scope_reports: dict[str, Any] = {}
     for scope_name in sorted(config["scopes"]):
@@ -647,6 +701,32 @@ def build_source_report(
             violations.append(
                 f"{scope_name}: denied package `{package_name}` is required"
             )
+        required_baseline = required_objective["scopes"][scope_name]
+        required_growth: dict[str, dict[str, int]] = {}
+        required_reductions: dict[str, dict[str, int]] = {}
+        for metric in REQUIRED_METRIC_KEYS:
+            baseline = required_baseline[metric]
+            observed = metrics[metric]
+            if observed > baseline:
+                required_growth[metric] = {
+                    "observed": observed,
+                    "baseline": baseline,
+                }
+                violations.append(
+                    f"{scope_name}: {metric} {observed} grows above required-graph "
+                    f"baseline {baseline}"
+                )
+            elif observed < baseline:
+                required_reductions[metric] = {
+                    "observed": observed,
+                    "baseline": baseline,
+                    "reduction": baseline - observed,
+                }
+        if not required_reductions:
+            violations.append(
+                f"{scope_name}: no strict required-graph reduction from "
+                f"{required_objective['baseline_commit']}"
+            )
         scope_reports[scope_name] = {
             "roots": scope["roots"],
             "include_root_dev_dependencies": scope[
@@ -656,7 +736,18 @@ def build_source_report(
             "limits": scope["limits"],
             "over_budget": over_budget,
             "denied_required_packages_present": denied_present,
-            "within_budget": not over_budget and not denied_present,
+            "required_graph_baseline": required_baseline,
+            "required_graph_growth": required_growth,
+            "required_graph_reductions": required_reductions,
+            "required_graph_objective_met": (
+                not required_growth and bool(required_reductions)
+            ),
+            "within_budget": (
+                not over_budget
+                and not denied_present
+                and not required_growth
+                and bool(required_reductions)
+            ),
         }
 
     baseline = config.get("baseline", {})
@@ -679,6 +770,10 @@ def build_source_report(
         "baseline_manifest_fingerprint": baseline_fingerprint,
         "fingerprint_matches_baseline": baseline_fingerprint
         == graph.manifest_fingerprint,
+        "required_graph_objective": {
+            "kind": required_objective["kind"],
+            "baseline_commit": required_objective["baseline_commit"],
+        },
         "scopes": scope_reports,
         "within_budget": not violations,
     }
@@ -717,6 +812,11 @@ def write_source_human_report(
 ) -> None:
     print(f"measurement_kind={report['measurement_kind']}", file=stream)
     print(f"manifest_fingerprint={report['manifest_fingerprint']}", file=stream)
+    print(
+        "required_graph_baseline_commit="
+        f"{report['required_graph_objective']['baseline_commit']}",
+        file=stream,
+    )
     for scope_name, scope in report["scopes"].items():
         print(f"scope={scope_name}", file=stream)
         for metric in METRIC_KEYS:
@@ -725,6 +825,13 @@ def write_source_human_report(
                 f"limit={scope['limits'][metric]}",
                 file=stream,
             )
+        reduced = ",".join(sorted(scope["required_graph_reductions"])) or "-"
+        print(
+            "  required_graph_objective_met="
+            f"{str(scope['required_graph_objective_met']).lower()} "
+            f"strict_reductions={reduced}",
+            file=stream,
+        )
 
 
 def cargo_metadata_command(args: argparse.Namespace) -> list[str]:

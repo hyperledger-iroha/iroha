@@ -11,22 +11,13 @@ fn governance_stage_decisions_are_equal_and_mutually_exclusive() {
         quorum_bps: 6_667,
     };
 
-    assert!(record.record_decision(
-        first.clone(),
-        iroha_data_model::isi::governance::ParliamentDecision::Approve,
-    ));
-    assert!(record.record_decision(
-        first.clone(),
-        iroha_data_model::isi::governance::ParliamentDecision::Reject,
-    ));
+    state_test_check!(bool => record.record_decision( first.clone(), iroha_data_model::isi::governance::ParliamentDecision::Approve, ));
+    state_test_check!(bool => record.record_decision( first.clone(), iroha_data_model::isi::governance::ParliamentDecision::Reject, ));
     assert!(!record.approvers.contains(&first));
     assert!(record.rejections.contains(&first));
     assert_eq!(record.rejections.len(), 1);
 
-    assert!(record.record_decision(
-        second,
-        iroha_data_model::isi::governance::ParliamentDecision::Reject,
-    ));
+    state_test_check!(bool => record.record_decision( second, iroha_data_model::isi::governance::ParliamentDecision::Reject, ));
     assert!(u32::try_from(record.rejections.len()).unwrap_or(u32::MAX) >= record.required);
 }
 
@@ -169,16 +160,8 @@ fn fee_sponsor_safe_activation_height_preserves_later_request() {
     );
     let world = world.block();
 
-    assert_eq!(
-        fee_sponsor_revision_safe_activation_height(&world, &program_id, 2, 2, 9)
-            .expect("finite lease drains"),
-        9
-    );
-    assert_eq!(
-        fee_sponsor_revision_safe_activation_height(&world, &program_id, 2, 2, 2)
-            .expect("finite lease drains"),
-        6
-    );
+    state_test_check!(eq => fee_sponsor_revision_safe_activation_height(&world, &program_id, 2, 2, 9) .expect("finite lease drains"), 9);
+    state_test_check!(eq => fee_sponsor_revision_safe_activation_height(&world, &program_id, 2, 2, 2) .expect("finite lease drains"), 6);
 }
 
 #[test]
@@ -296,13 +279,7 @@ fn fee_sponsor_revision_activation_waits_for_old_lease_to_drain() {
         .get(&program_id)
         .expect("scheduled program exists");
     assert_eq!(deferred.active_revision, Some(1));
-    assert_eq!(
-        deferred.scheduled_activation,
-        Some(FeeSponsorProgramActivation {
-            revision: 2,
-            activate_at_height: 4,
-        })
-    );
+    state_test_check!(eq => deferred.scheduled_activation, Some(FeeSponsorProgramActivation { revision: 2, activate_at_height: 4, }));
     second_block.commit().expect("commit deferred activation");
 
     let third_header = BlockHeader::new(NonZeroU64::new(3).unwrap(), None, None, None, 0, 0);

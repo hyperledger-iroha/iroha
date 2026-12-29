@@ -67,7 +67,6 @@ iroha_data_model_derive = { path = "../iroha_data_model_derive" }
 iroha_primitives = { workspace = true }
 iroha_crypto = { workspace = true, default-features = false, features = ["consensus"] }
 iroha_macro = { workspace = true }
-error-stack = { workspace = true }
 iroha_version = { workspace = true, features = ["derive"] }
 iroha_schema = { workspace = true }
 iroha_ffi = { workspace = true, optional = true }
@@ -116,19 +115,18 @@ tempfile = { workspace = true }
 
 [[bench]]
 name = "time_event_filter"
+required-features = ["dev-tools"]
 harness = false
 
 
 [[bench]]
 name = "decode_registry"
-harness = false
-
-[[bench]]
-name = "enum_vs_trait"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "chain_wire"
+required-features = ["dev-tools"]
 harness = false
 
 [[test]]
@@ -174,3 +172,33 @@ path = "tests/grouped/group_01.rs"
 [[test]]
 name = "iroha_data_model_group_02"
 path = "tests/grouped/group_02.rs"
+
+[[example]]
+name = "account_address_vectors"
+path = "examples/account_address_vectors.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "address_vectors"
+path = "examples/address_vectors.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "compressed_vectors"
+path = "examples/compressed_vectors.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "decode_signed_block"
+path = "examples/decode_signed_block.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "gen_detached_fixture"
+path = "examples/gen_detached_fixture.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "oracle_kits"
+path = "examples/oracle_kits.rs"
+required-features = ["dev-tools"]

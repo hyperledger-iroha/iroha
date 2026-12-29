@@ -64,3 +64,8 @@ iroha_crypto = { workspace = true, features = ["consensus"], default-features = 
 iroha_test_samples = { workspace = true }
 
 tempfile = { workspace = true }
+
+[[example]]
+name = "sumeragi_v2_manifest_fingerprint"
+path = "examples/sumeragi_v2_manifest_fingerprint.rs"
+required-features = ["dev-tools"]

@@ -105,18 +105,26 @@ class SecurityCorporaReplayTests(unittest.TestCase):
         self.assertRegex(refreshed[0]["fingerprint"], r"^[0-9a-f]{64}$")
 
     def test_release_workflow_labels_fingerprints_and_fuzzing_separately(self) -> None:
-        """The release workflow does not present integrity replay as validation."""
+        """Integrity replay cannot impersonate unqualified fuzz execution."""
 
         workflow = WORKFLOW.read_text(encoding="utf-8")
         readme = (ROOT / "fuzz" / "README.md").read_text(encoding="utf-8")
         self.assertIn("name: Adversarial Norito and IVM fuzz gate", workflow)
         self.assertIn(
-            "cargo +nightly-2025-05-08 install cargo-fuzz", workflow
-        )
-        self.assertIn(
             "Verify immutable security-corpus integrity fingerprints", workflow
         )
-        self.assertIn("scripts/fuzz_smoke.sh --strict", workflow)
+        self.assertIn(
+            "Validate pending authenticated nightly fuzz inputs",
+            workflow,
+        )
+        self.assertIn(
+            "python3 scripts/run_authenticated_fuzz.py",
+            workflow,
+        )
+        self.assertIn("ci/authenticated_fuzz_inputs.json", workflow)
+        self.assertIn("Upload authenticated nightly fuzz preflight evidence", workflow)
+        self.assertNotIn("cargo +nightly-2025-05-08 install cargo-fuzz", workflow)
+        self.assertNotIn("scripts/fuzz_smoke.sh --strict", workflow)
         self.assertNotIn("--require-semantic", workflow)
         self.assertNotIn("automatically page", readme)
         self.assertIn("does not\n  create or label an issue", readme)

@@ -4,13 +4,9 @@
 //! T256 Hyrax commitment, sequential Nova folding, and one terminal Relaxed
 //! Spartan proof. A fresh full relaxed assignment masks every strict witness
 //! coordinate before Spartan's direct openings are released.
-
 #![allow(unexpected_cfgs)]
-
 use core::ops::{Deref, DerefMut};
-
 use thiserror::Error;
-
 use super::{
     VegaPointWireV1, VegaScalarWireV1, VegaT256ScalarV1 as Scalar,
     circuit::{CircuitAssignment, MAX_CIRCUIT_ROWS},
@@ -21,12 +17,10 @@ use super::{
     sumcheck::{CompressedUnivariate, SumcheckProof},
     transcript::VegaTranscriptV1,
 };
-
 pub(super) const MASKED_RELAXED_COMMITMENT_COLUMNS_V1: usize = 1024;
 pub(super) const MAX_MASKED_RELAXED_STRICT_INSTANCES_V1: usize = 8;
 const PROOF_VERSION_V1: u8 = 1;
 const RANDOM_HEALTH_RETRIES: usize = 16;
-
 /// Failure explicitly reported by an injected cryptographic random source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum MaskedRelaxedRandomErrorV1 {
@@ -34,13 +28,11 @@ pub enum MaskedRelaxedRandomErrorV1 {
     #[error("masked relaxed-R1CS cryptographic random source is unavailable")]
     Unavailable,
 }
-
 /// Fallible cryptographic byte source used by the masked composer.
 pub trait MaskedRelaxedRandomSourceV1 {
     /// Fill the complete destination or report unavailability.
     fn fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), MaskedRelaxedRandomErrorV1>;
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum MaskedRelaxedErrorV1 {
     #[error("masked relaxed-R1CS strict-instance count {actual} is outside 1..={max}")]
@@ -60,7 +52,6 @@ pub enum MaskedRelaxedErrorV1 {
     #[error(transparent)]
     Random(#[from] MaskedRelaxedRandomErrorV1),
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MaskedRelaxedDimensionsV1 {
     pub(super) variable_count: usize,
@@ -71,7 +62,6 @@ pub(super) struct MaskedRelaxedDimensionsV1 {
     pub(super) outer_sumcheck_rounds: usize,
     pub(super) inner_sumcheck_rounds: usize,
 }
-
 impl MaskedRelaxedDimensionsV1 {
     pub(super) fn from_shape(shape: &Shape) -> Result<Self, MaskedRelaxedErrorV1> {
         if shape.public_input_count() == 0
@@ -109,7 +99,6 @@ impl MaskedRelaxedDimensionsV1 {
                 .ok_or(MaskedRelaxedErrorV1::InvalidProfile)?,
         })
     }
-
     pub(super) fn proof_decode_limits(
         self,
         expected_instances: usize,
@@ -161,7 +150,6 @@ impl MaskedRelaxedDimensionsV1 {
         ))
     }
 }
-
 #[derive(
     Clone, Debug, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
 )]
@@ -170,7 +158,6 @@ impl MaskedRelaxedDimensionsV1 {
 pub(super) struct MaskedRelaxedCommitmentWireV1 {
     pub(super) points: Vec<VegaPointWireV1>,
 }
-
 #[derive(
     Clone, Debug, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
 )]
@@ -193,7 +180,6 @@ pub(super) struct MaskedRelaxedProofWireV1 {
     pub(super) error_opening: Vec<VegaScalarWireV1>,
     pub(super) error_opening_blinding: VegaScalarWireV1,
 }
-
 /// Producer-side masked Nova history before the terminal Spartan proof.
 ///
 /// The final folded witness remains inside a zeroizing wrapper. Public
@@ -209,35 +195,28 @@ pub(super) struct MaskedRelaxedPrecomputationV1 {
     pub(super) folded_instance: RelaxedInstance,
     folded_witness: SecretRelaxedWitness,
 }
-
 /// Own all caller-supplied circuit witnesses before the first fallible check.
 ///
 /// Processed witnesses are moved into narrower RAII owners; any unprocessed
 /// witness remains here and is erased on success, error, or unwind.
 struct SecretCircuitAssignmentsV1(Vec<CircuitAssignment>);
-
 impl SecretCircuitAssignmentsV1 {
     fn new(assignments: Vec<CircuitAssignment>) -> Self {
         Self(assignments)
     }
-
     fn len(&self) -> usize {
         self.0.len()
     }
-
     fn first(&self) -> Option<&CircuitAssignment> {
         self.0.first()
     }
-
     fn iter(&self) -> core::slice::Iter<'_, CircuitAssignment> {
         self.0.iter()
     }
-
     fn iter_mut(&mut self) -> core::slice::IterMut<'_, CircuitAssignment> {
         self.0.iter_mut()
     }
 }
-
 impl Drop for SecretCircuitAssignmentsV1 {
     fn drop(&mut self) {
         for assignment in &mut self.0 {
@@ -254,13 +233,11 @@ impl Drop for SecretCircuitAssignmentsV1 {
         }
     }
 }
-
 impl MaskedRelaxedPrecomputationV1 {
     pub(super) fn folded_witness(&self) -> &RelaxedWitness {
         &self.folded_witness
     }
 }
-
 pub(super) fn prove_masked_relaxed_v1<R: MaskedRelaxedRandomSourceV1>(
     domain: &'static [u8],
     context_frame: &[u8],
@@ -285,7 +262,6 @@ pub(super) fn prove_masked_relaxed_v1<R: MaskedRelaxedRandomSourceV1>(
         worker_count,
     )
 }
-
 /// Build the complete producer-side masked Nova history from strict circuit
 /// assignments. This is the canonical source of the transcript schedule used
 /// by plaintext KATs and by the encrypted Phase-II/III conformance oracle.
@@ -326,7 +302,6 @@ pub(super) fn precompute_masked_relaxed_v1<R: MaskedRelaxedRandomSourceV1>(
     let key = CommitmentKey::derive(commitment_key_label, MASKED_RELAXED_COMMITMENT_COLUMNS_V1)
         .and_then(|key| key.with_worker_count(worker_count))
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProfile)?;
-
     validate_random_health(random)?;
     let (mut folded_instance, folded_witness) =
         sample_relaxed_mask(random, &shape, &key, dimensions)?;
@@ -340,7 +315,6 @@ pub(super) fn precompute_masked_relaxed_v1<R: MaskedRelaxedRandomSourceV1>(
         composition_transcript(domain, context_frame, &shape, &public_inputs, dimensions)?;
     let mut strict_instances = Vec::with_capacity(assignments.len());
     let mut folds = Vec::with_capacity(assignments.len());
-
     for assignment in assignments.iter_mut() {
         let mut regular_witness = SecretWitness::new(Witness {
             values: core::mem::take(&mut assignment.witness),
@@ -390,7 +364,6 @@ pub(super) fn precompute_masked_relaxed_v1<R: MaskedRelaxedRandomSourceV1>(
         folded_witness,
     })
 }
-
 /// Finish one producer-side precomputation without exposing or copying its
 /// zeroized final folded witness.
 pub(super) fn prove_masked_relaxed_precomputation_v1(
@@ -412,7 +385,6 @@ pub(super) fn prove_masked_relaxed_precomputation_v1(
         worker_count,
     )
 }
-
 /// Finish a masked relaxed-R1CS proof from a publicly replayable fold history
 /// and the one final folded witness reconstructed by the PBS.
 ///
@@ -451,7 +423,6 @@ pub(super) fn prove_precomputed_masked_relaxed_v1(
         worker_count,
     )
 }
-
 #[allow(clippy::too_many_arguments)]
 fn prove_precomputed_masked_relaxed_inner_v1(
     domain: &'static [u8],
@@ -506,7 +477,6 @@ fn prove_precomputed_masked_relaxed_inner_v1(
             )
             .map_err(|_| MaskedRelaxedErrorV1::VerificationFailed)?;
     }
-
     shape
         .validate_relaxed_assignment(
             &folded_witness.values,
@@ -526,7 +496,6 @@ fn prove_precomputed_masked_relaxed_inner_v1(
     {
         return Err(MaskedRelaxedErrorV1::VerificationFailed);
     }
-
     let spartan = RelaxedSpartanProof::prove(
         shape,
         &key,
@@ -537,7 +506,6 @@ fn prove_precomputed_masked_relaxed_inner_v1(
     .map_err(|_| MaskedRelaxedErrorV1::InvalidProfile)?;
     let proof =
         MaskedRelaxedProofWireV1::from_protocol(mask_instance, strict_instances, folds, &spartan)?;
-
     // A native prover bug must never escape as a settlement-acceptable wire.
     verify_masked_relaxed_v1(
         domain,
@@ -549,7 +517,6 @@ fn prove_precomputed_masked_relaxed_inner_v1(
     )?;
     Ok(proof)
 }
-
 pub(super) fn verify_masked_relaxed_v1(
     domain: &'static [u8],
     context_frame: &[u8],
@@ -568,7 +535,6 @@ pub(super) fn verify_masked_relaxed_v1(
     )
     .map(|_| ())
 }
-
 /// Verify the complete masked fold proof and return the terminal relaxed
 /// instance derived by public replay.
 ///
@@ -616,7 +582,6 @@ pub(super) fn verify_and_replay_masked_relaxed_v1(
         .map_err(|_| MaskedRelaxedErrorV1::VerificationFailed)?;
     Ok(folded)
 }
-
 impl MaskedRelaxedProofWireV1 {
     fn from_protocol(
         mask: &RelaxedInstance,
@@ -687,7 +652,6 @@ impl MaskedRelaxedProofWireV1 {
             error_opening_blinding: VegaScalarWireV1::from_scalar(spartan.error_opening_blinding),
         })
     }
-
     pub(super) fn validate_shape(
         &self,
         dimensions: MaskedRelaxedDimensionsV1,
@@ -717,7 +681,6 @@ impl MaskedRelaxedProofWireV1 {
         }
         Ok(())
     }
-
     fn to_protocol(
         &self,
         strict_public_inputs: &[Vec<Scalar>],
@@ -784,7 +747,6 @@ impl MaskedRelaxedProofWireV1 {
         Ok((mask, strict, folds, spartan))
     }
 }
-
 impl MaskedRelaxedCommitmentWireV1 {
     fn from_commitment(commitment: &Commitment) -> Result<Self, MaskedRelaxedErrorV1> {
         Ok(Self {
@@ -797,7 +759,6 @@ impl MaskedRelaxedCommitmentWireV1 {
                 .map_err(|_| MaskedRelaxedErrorV1::InvalidProfile)?,
         })
     }
-
     fn to_commitment(&self) -> Result<Commitment, MaskedRelaxedErrorV1> {
         Commitment::from_points(
             self.points
@@ -810,7 +771,6 @@ impl MaskedRelaxedCommitmentWireV1 {
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProofEncoding)
     }
 }
-
 fn sample_relaxed_mask<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
     shape: &Shape,
@@ -871,7 +831,6 @@ fn sample_relaxed_mask<R: MaskedRelaxedRandomSourceV1>(
         },
     ))
 }
-
 /// Construct the sole masked-Nova composition transcript used by plaintext,
 /// encrypted, prover, and verifier paths.
 pub(super) fn masked_relaxed_composition_transcript_v1(
@@ -899,7 +858,6 @@ pub(super) fn masked_relaxed_composition_transcript_v1(
         dimensions,
     )
 }
-
 fn composition_transcript(
     domain: &'static [u8],
     context_frame: &[u8],
@@ -950,7 +908,6 @@ fn composition_transcript(
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProfile)?;
     Ok(transcript)
 }
-
 fn push_frame(output: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<(), MaskedRelaxedErrorV1> {
     output.push(tag);
     output.extend_from_slice(
@@ -961,7 +918,6 @@ fn push_frame(output: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<(), MaskedR
     output.extend_from_slice(value);
     Ok(())
 }
-
 fn sample_scalar<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
 ) -> Result<Scalar, MaskedRelaxedErrorV1> {
@@ -969,7 +925,6 @@ fn sample_scalar<R: MaskedRelaxedRandomSourceV1>(
     random.fill_bytes(wide.as_mut_slice())?;
     Ok(Scalar::from_uniform_le_bytes_ref(wide.as_array()))
 }
-
 fn sample_nonzero_scalar<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
 ) -> Result<Scalar, MaskedRelaxedErrorV1> {
@@ -981,7 +936,6 @@ fn sample_nonzero_scalar<R: MaskedRelaxedRandomSourceV1>(
     }
     Err(MaskedRelaxedErrorV1::DegenerateRandomness)
 }
-
 fn validate_random_health<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
 ) -> Result<(), MaskedRelaxedErrorV1> {
@@ -994,7 +948,6 @@ fn validate_random_health<R: MaskedRelaxedRandomSourceV1>(
     }
     Err(MaskedRelaxedErrorV1::DegenerateRandomness)
 }
-
 fn sample_scalars<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
     count: usize,
@@ -1005,7 +958,6 @@ fn sample_scalars<R: MaskedRelaxedRandomSourceV1>(
     }
     Ok(values.to_vec())
 }
-
 fn sample_nonzero_scalars<R: MaskedRelaxedRandomSourceV1>(
     random: &mut R,
     count: usize,
@@ -1016,7 +968,6 @@ fn sample_nonzero_scalars<R: MaskedRelaxedRandomSourceV1>(
     }
     Ok(values.to_vec())
 }
-
 fn validate_count(count: usize) -> Result<(), MaskedRelaxedErrorV1> {
     if count == 0 || count > MAX_MASKED_RELAXED_STRICT_INSTANCES_V1 {
         return Err(MaskedRelaxedErrorV1::InvalidInstanceCount {
@@ -1026,7 +977,6 @@ fn validate_count(count: usize) -> Result<(), MaskedRelaxedErrorV1> {
     }
     Ok(())
 }
-
 fn validate_worker_count(worker_count: usize) -> Result<(), MaskedRelaxedErrorV1> {
     if worker_count == 0 || worker_count > MAX_COMMITMENT_WORKERS {
         return Err(MaskedRelaxedErrorV1::InvalidWorkerCount {
@@ -1036,7 +986,6 @@ fn validate_worker_count(worker_count: usize) -> Result<(), MaskedRelaxedErrorV1
     }
     Ok(())
 }
-
 fn scalar_array_to_wire<const N: usize>(
     scalars: &[Scalar],
 ) -> Result<[VegaScalarWireV1; N], MaskedRelaxedErrorV1> {
@@ -1048,17 +997,14 @@ fn scalar_array_to_wire<const N: usize>(
         .try_into()
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProfile)
 }
-
 fn wire_to_scalar(scalar: VegaScalarWireV1) -> Result<Scalar, MaskedRelaxedErrorV1> {
     scalar
         .to_scalar()
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProofEncoding)
 }
-
 fn wire_to_scalars(scalars: &[VegaScalarWireV1]) -> Result<Vec<Scalar>, MaskedRelaxedErrorV1> {
     scalars.iter().copied().map(wire_to_scalar).collect()
 }
-
 fn wire_to_scalar_array<const N: usize>(
     scalars: &[VegaScalarWireV1; N],
 ) -> Result<[Scalar; N], MaskedRelaxedErrorV1> {
@@ -1066,33 +1012,26 @@ fn wire_to_scalar_array<const N: usize>(
         .try_into()
         .map_err(|_| MaskedRelaxedErrorV1::InvalidProofEncoding)
 }
-
 const MASKED_RELAXED_SCALAR_ENTROPY_BYTES_V1: usize = 64;
-
 fn clear_secret_byte_slice_v1(bytes: &mut [u8]) {
     let bytes = core::hint::black_box(bytes);
     bytes.fill(0);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let _ = core::hint::black_box(&mut *bytes);
 }
-
 /// Fixed-size entropy owner cleared on success, error, and unwind.
 struct SecretScalarEntropyV1([u8; MASKED_RELAXED_SCALAR_ENTROPY_BYTES_V1]);
-
 impl SecretScalarEntropyV1 {
     const fn zeroed() -> Self {
         Self([0; MASKED_RELAXED_SCALAR_ENTROPY_BYTES_V1])
     }
-
     fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.0
     }
-
     fn as_array(&self) -> &[u8; MASKED_RELAXED_SCALAR_ENTROPY_BYTES_V1] {
         &self.0
     }
 }
-
 impl Drop for SecretScalarEntropyV1 {
     fn drop(&mut self) {
         let bytes = core::hint::black_box(&mut self.0);
@@ -1106,23 +1045,18 @@ impl Drop for SecretScalarEntropyV1 {
         let _ = core::hint::black_box(&mut *bytes);
     }
 }
-
 struct SecretScalar(Scalar);
-
 impl SecretScalar {
     fn new(value: Scalar) -> Self {
         Self(value)
     }
 }
-
 impl Deref for SecretScalar {
     type Target = Scalar;
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 impl Drop for SecretScalar {
     fn drop(&mut self) {
         let value = core::hint::black_box(&mut self.0);
@@ -1136,9 +1070,7 @@ impl Drop for SecretScalar {
         let _ = core::hint::black_box(&mut *value);
     }
 }
-
 struct SecretScalars(Vec<Scalar>);
-
 fn clear_secret_scalar_slice_v1(values: &mut [Scalar]) {
     let values = core::hint::black_box(values);
     for value in values.iter_mut() {
@@ -1147,7 +1079,6 @@ fn clear_secret_scalar_slice_v1(values: &mut [Scalar]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     let _ = core::hint::black_box(&mut *values);
 }
-
 #[cfg(test)]
 std::thread_local! {
     static SECRET_ASSIGNMENT_WITNESS_ZEROIZED_DROPS_V1: core::cell::Cell<usize> = const {
@@ -1175,59 +1106,50 @@ std::thread_local! {
         core::cell::Cell::new(0)
     };
 }
-
 #[cfg(test)]
 fn secret_assignment_witness_zeroized_drop_count_v1() -> usize {
     SECRET_ASSIGNMENT_WITNESS_ZEROIZED_DROPS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn secret_scalar_entropy_zeroized_drop_count_v1() -> usize {
     SECRET_SCALAR_ENTROPY_ZEROIZED_DROPS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn secret_scalar_zeroized_drop_count_v1() -> usize {
     SECRET_SCALAR_ZEROIZED_DROPS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn secret_scalars_zeroized_drop_count_v1() -> usize {
     SECRET_SCALARS_ZEROIZED_DROPS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn secret_witness_zeroized_drop_count_v1() -> usize {
     SECRET_WITNESS_ZEROIZED_DROPS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn secret_relaxed_witness_zeroized_clear_count_v1() -> usize {
     SECRET_RELAXED_WITNESS_ZEROIZED_CLEARS_V1
         .try_with(core::cell::Cell::get)
         .unwrap_or(0)
 }
-
 #[cfg(test)]
 fn arm_error_after_strict_witness_handoff_v1() {
     let _ = STRICT_WITNESS_HANDOFF_FAULT_V1.try_with(|fault| fault.set(1));
 }
-
 #[cfg(test)]
 fn arm_panic_after_strict_witness_handoff_v1() {
     let _ = STRICT_WITNESS_HANDOFF_FAULT_V1.try_with(|fault| fault.set(2));
 }
-
 #[cfg(test)]
 fn maybe_fail_after_strict_witness_handoff_v1() -> Result<(), MaskedRelaxedErrorV1> {
     match STRICT_WITNESS_HANDOFF_FAULT_V1
@@ -1242,12 +1164,10 @@ fn maybe_fail_after_strict_witness_handoff_v1() -> Result<(), MaskedRelaxedError
         _ => unreachable!("strict witness handoff fault mode is bounded"),
     }
 }
-
 #[cfg(test)]
 fn arm_panic_after_precomputed_witness_handoff_v1() {
     let _ = PANIC_AFTER_PRECOMPUTED_WITNESS_HANDOFF_V1.try_with(|armed| armed.set(true));
 }
-
 #[cfg(test)]
 fn maybe_panic_after_precomputed_witness_handoff_v1() {
     let should_panic = PANIC_AFTER_PRECOMPUTED_WITNESS_HANDOFF_V1
@@ -1258,27 +1178,22 @@ fn maybe_panic_after_precomputed_witness_handoff_v1() {
         "injected panic after precomputed folded-witness handoff"
     );
 }
-
 impl SecretScalars {
     fn new(values: Vec<Scalar>) -> Self {
         Self(values)
     }
 }
-
 impl Deref for SecretScalars {
     type Target = Vec<Scalar>;
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 impl DerefMut for SecretScalars {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
-
 impl Drop for SecretScalars {
     fn drop(&mut self) {
         let values = core::hint::black_box(&mut self.0);
@@ -1292,23 +1207,18 @@ impl Drop for SecretScalars {
         let _ = core::hint::black_box(&mut *values);
     }
 }
-
 struct SecretWitness(Witness);
-
 impl SecretWitness {
     fn new(witness: Witness) -> Self {
         Self(witness)
     }
 }
-
 impl Deref for SecretWitness {
     type Target = Witness;
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 impl Drop for SecretWitness {
     fn drop(&mut self) {
         let witness = core::hint::black_box(&mut self.0);
@@ -1325,21 +1235,17 @@ impl Drop for SecretWitness {
         let _ = core::hint::black_box(&mut *witness);
     }
 }
-
 struct SecretRelaxedWitness(RelaxedWitness);
-
 impl SecretRelaxedWitness {
     fn new(witness: RelaxedWitness) -> Self {
         Self(witness)
     }
-
     fn replace(&mut self, witness: RelaxedWitness) {
         self.clear_secret();
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.0 = witness;
         let _ = core::hint::black_box(&mut self.0);
     }
-
     fn clear_secret(&mut self) {
         let witness = core::hint::black_box(&mut self.0);
         clear_secret_scalar_slice_v1(&mut witness.values);
@@ -1362,41 +1268,32 @@ impl SecretRelaxedWitness {
         let _ = core::hint::black_box(&mut *witness);
     }
 }
-
 impl Deref for SecretRelaxedWitness {
     type Target = RelaxedWitness;
-
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
 impl Drop for SecretRelaxedWitness {
     fn drop(&mut self) {
         self.clear_secret();
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vega::r1cs::SparseMatrix;
-
     const TEST_DOMAIN: &[u8] = b"iroha.test.masked-relaxed.precomputed";
     const TEST_CONTEXT: &[u8] = b"ordered-batch-context-v1";
     const TEST_KEY_LABEL: &[u8] = b"iroha.test.masked-relaxed.precomputed.key";
-
     struct ConstantRandom(u8);
-
     impl MaskedRelaxedRandomSourceV1 for ConstantRandom {
         fn fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), MaskedRelaxedRandomErrorV1> {
             destination.fill(self.0);
             Ok(())
         }
     }
-
     struct FailureRandom;
-
     impl MaskedRelaxedRandomSourceV1 for FailureRandom {
         fn fill_bytes(
             &mut self,
@@ -1405,18 +1302,14 @@ mod tests {
             Err(MaskedRelaxedRandomErrorV1::Unavailable)
         }
     }
-
     struct PanicRandom;
-
     impl MaskedRelaxedRandomSourceV1 for PanicRandom {
         fn fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), MaskedRelaxedRandomErrorV1> {
             destination[0] = 0xa5;
             panic!("injected entropy-source panic after a partial write");
         }
     }
-
     struct CounterRandom(u64);
-
     impl MaskedRelaxedRandomSourceV1 for CounterRandom {
         fn fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), MaskedRelaxedRandomErrorV1> {
             for chunk in destination.chunks_mut(8) {
@@ -1429,7 +1322,6 @@ mod tests {
             Ok(())
         }
     }
-
     struct PrecomputedFixture {
         shape: Shape,
         mask: RelaxedInstance,
@@ -1438,11 +1330,9 @@ mod tests {
         folded_instance: RelaxedInstance,
         folded_witness: RelaxedWitness,
     }
-
     fn s(value: u64) -> Scalar {
         Scalar::from_u64(value)
     }
-
     fn precomputed_test_shape() -> Shape {
         let variables = MASKED_RELAXED_COMMITMENT_COLUMNS_V1;
         let constraints = MASKED_RELAXED_COMMITMENT_COLUMNS_V1;
@@ -1457,7 +1347,6 @@ mod tests {
             .expect("canonical C");
         Shape::new(constraints, variables, 1, a, b, c).expect("valid test shape")
     }
-
     fn precomputed_fixture(values: &[u64]) -> PrecomputedFixture {
         let shape = precomputed_test_shape();
         let dimensions = MaskedRelaxedDimensionsV1::from_shape(&shape).expect("dimensions");
@@ -1528,7 +1417,6 @@ mod tests {
             folded_witness,
         }
     }
-
     fn strict_assignment(value: u64) -> CircuitAssignment {
         let shape = precomputed_test_shape();
         let mut witness = vec![Scalar::zero(); shape.variable_count()];
@@ -1549,7 +1437,6 @@ mod tests {
             .expect("strict test assignment satisfies W[0] * u = x[0]");
         assignment
     }
-
     #[test]
     fn random_health_rejects_unavailable_zero_and_constant_sources() {
         assert_eq!(
@@ -1567,7 +1454,6 @@ mod tests {
             Err(MaskedRelaxedErrorV1::DegenerateRandomness)
         );
     }
-
     #[test]
     fn scalar_entropy_owner_and_secret_scalar_clear_on_every_exit_class() {
         let entropy_before = secret_scalar_entropy_zeroized_drop_count_v1();
@@ -1576,7 +1462,6 @@ mod tests {
             secret_scalar_entropy_zeroized_drop_count_v1(),
             entropy_before + 1
         );
-
         let entropy_before = secret_scalar_entropy_zeroized_drop_count_v1();
         assert_eq!(
             sample_scalar(&mut FailureRandom),
@@ -1588,7 +1473,6 @@ mod tests {
             secret_scalar_entropy_zeroized_drop_count_v1(),
             entropy_before + 1
         );
-
         let entropy_before = secret_scalar_entropy_zeroized_drop_count_v1();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = sample_scalar(&mut PanicRandom);
@@ -1598,12 +1482,10 @@ mod tests {
             secret_scalar_entropy_zeroized_drop_count_v1(),
             entropy_before + 1
         );
-
         let scalar_before = secret_scalar_zeroized_drop_count_v1();
         drop(SecretScalar::new(s(9)));
         assert_eq!(secret_scalar_zeroized_drop_count_v1(), scalar_before + 1);
     }
-
     #[test]
     fn witness_owners_clear_after_precompute_error_and_unwind() {
         let assignment_before = secret_assignment_witness_zeroized_drop_count_v1();
@@ -1635,7 +1517,6 @@ mod tests {
             secret_relaxed_witness_zeroized_clear_count_v1(),
             relaxed_before + 1
         );
-
         let assignment_before = secret_assignment_witness_zeroized_drop_count_v1();
         let witness_before = secret_witness_zeroized_drop_count_v1();
         arm_error_after_strict_witness_handoff_v1();
@@ -1657,7 +1538,6 @@ mod tests {
             assignment_before + 1
         );
         assert_eq!(secret_witness_zeroized_drop_count_v1(), witness_before + 1);
-
         let assignment_before = secret_assignment_witness_zeroized_drop_count_v1();
         let witness_before = secret_witness_zeroized_drop_count_v1();
         arm_panic_after_strict_witness_handoff_v1();
@@ -1677,7 +1557,6 @@ mod tests {
             assignment_before + 1
         );
         assert_eq!(secret_witness_zeroized_drop_count_v1(), witness_before + 1);
-
         let assignment_before = secret_assignment_witness_zeroized_drop_count_v1();
         assert!(matches!(
             precompute_masked_relaxed_v1(
@@ -1696,7 +1575,6 @@ mod tests {
             secret_assignment_witness_zeroized_drop_count_v1(),
             assignment_before + 1
         );
-
         let assignment_before = secret_assignment_witness_zeroized_drop_count_v1();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = precompute_masked_relaxed_v1(
@@ -1713,7 +1591,6 @@ mod tests {
             secret_assignment_witness_zeroized_drop_count_v1(),
             assignment_before + 1
         );
-
         let fixture = precomputed_fixture(&[17]);
         let relaxed_before = secret_relaxed_witness_zeroized_clear_count_v1();
         assert_eq!(
@@ -1737,7 +1614,6 @@ mod tests {
             secret_relaxed_witness_zeroized_clear_count_v1(),
             relaxed_before + 1
         );
-
         let relaxed_before = secret_relaxed_witness_zeroized_clear_count_v1();
         arm_panic_after_precomputed_witness_handoff_v1();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1759,7 +1635,6 @@ mod tests {
             relaxed_before + 1
         );
     }
-
     #[test]
     fn precomputed_history_round_trips_and_binds_ordered_public_inputs() {
         let fixture = precomputed_fixture(&[3, 5]);
@@ -1806,7 +1681,6 @@ mod tests {
             .expect("canonical history replays"),
             fixture.folded_instance
         );
-
         let mut reordered = public_inputs.clone();
         reordered.swap(0, 1);
         assert_eq!(
@@ -1834,11 +1708,9 @@ mod tests {
             Err(MaskedRelaxedErrorV1::VerificationFailed)
         );
     }
-
     #[test]
     fn precomputed_history_rejects_splicing_and_final_witness_forgery() {
         let fixture = precomputed_fixture(&[7, 11]);
-
         let mut reordered_strict = fixture.strict.clone();
         reordered_strict.swap(0, 1);
         assert!(
@@ -1855,7 +1727,6 @@ mod tests {
             )
             .is_err()
         );
-
         let mut spliced_folds = fixture.folds.clone();
         spliced_folds.swap(0, 1);
         assert!(
@@ -1872,7 +1743,6 @@ mod tests {
             )
             .is_err()
         );
-
         assert_eq!(
             prove_precomputed_masked_relaxed_v1(
                 TEST_DOMAIN,
@@ -1887,7 +1757,6 @@ mod tests {
             ),
             Err(MaskedRelaxedErrorV1::InvalidProfile)
         );
-
         let mut forged_relation = fixture.folded_witness.clone();
         forged_relation.error[0] += Scalar::one();
         assert_eq!(
@@ -1904,7 +1773,6 @@ mod tests {
             ),
             Err(MaskedRelaxedErrorV1::UnsatisfiedWitness)
         );
-
         let mut forged_blinding = fixture.folded_witness.clone();
         forged_blinding.witness_blindings[0] += Scalar::one();
         assert_eq!(

@@ -1,9 +1,9 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "generated_at": "2026-08-12T02:34:01Z",
-  "root": "iroha",
-  "total_refs": 785,
-  "unique_vars": 200,
+  "generated_at": "2026-08-15T00:23:01Z",
+  "root": "iroha-finish-build-efficiency",
+  "total_refs": 746,
+  "unique_vars": 199,
   "variables": {
     "ANDROID_SDK_ROOT": {
       "counts": {
@@ -12,7 +12,7 @@
       "paths": [
         {
           "context": "if let Some(android_sdk_root) = std::env::var_os(\"ANDROID_SDK_ROOT\") {",
-          "line": 15385,
+          "line": 15797,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
         }
@@ -44,19 +44,19 @@
         },
         {
           "context": "let cargo = env::var_os(\"CARGO\")",
-          "line": 1425,
+          "line": 1308,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let cargo = env::var_os(\"CARGO\")",
-          "line": 1482,
+          "line": 1357,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let cargo = env::var_os(\"CARGO\")",
-          "line": 1536,
+          "line": 1403,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         }
@@ -130,7 +130,7 @@
       "paths": [
         {
           "context": "env!(\"CARGO_BIN_EXE_iroha\")",
-          "line": 51,
+          "line": 72,
           "path": "crates/iroha_cli/tests/cli_smoke.rs",
           "scope": "test"
         },
@@ -262,13 +262,13 @@
       "paths": [
         {
           "context": "BuildLine::from_bin_name(env!(\"CARGO_BIN_NAME\"))",
-          "line": 70,
+          "line": 102,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
         {
           "context": "#[command(name = env!(\"CARGO_BIN_NAME\"), version = env!(\"CARGO_PKG_VERSION\"), author)]",
-          "line": 403,
+          "line": 435,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
@@ -495,9 +495,9 @@
       "counts": {
         "bench": 2,
         "build": 6,
-        "example": 1,
+        "example": 2,
         "prod": 55,
-        "test": 264,
+        "test": 227,
         "tool": 6
       },
       "paths": [
@@ -509,25 +509,37 @@
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 314,
+          "line": 282,
           "path": "crates/connect_norito_bridge/src/bin/swift_parity_regen.rs",
           "scope": "prod"
         },
         {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 15664,
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "line": 21,
+          "path": "crates/connect_norito_bridge/src/kagemusha_bridge_tests/tests/recipient_fixture_owner.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let checked = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "line": 28,
+          "path": "crates/connect_norito_bridge/src/kagemusha_bridge_tests/tests/recipient_fixture_owner.rs",
+          "scope": "test"
+        },
+        {
+          "context": "connect_bridge_logical_case!(#[test] sync connect_bridge_case_0022, \"hardware_authorization_preparation_matches_shared_mobile_vector\", \"lib.rs\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"871f29d53aac376ca4f6e29d18225e4cb98f0203162bd8c2bc3023539b88cd27\", \"c132c2bf8151e118c8f91edaa33df93d8f6ca89d20f96e9ea74e0966680117bf\", 1 => { const VECTOR_PATH: &str = concat!( env!(\"CARGO_MANIFEST_DIR\"), \"/tests/fixtures/kagemusha_request_authorization_v2_hardware.hex\" ); let android = shared_request_authorization_preparation( KagemushaRequestAuthorizationPlatformV2::AndroidKeyMint, ); let ios = shared_request_authorization_preparation( KagemushaRequestAuthorizationPlatformV2::IosAppAttest, ); let actual = [ ( \"authority_public_key\", hex::encode(android.authority.expect_single_signatory().to_bytes().1), ), (\"registration_hash\", hex::encode(android.registration_hash)), ( \"android_preparation\", hex::encode(norito::to_bytes(&android).expect(\"encode Android preparation\")), ), ( \"android_signing_preimage\", hex::encode(android.signing_bytes().expect(\"Android signing preimage\")), ), ( \"ios_preparation\", hex::encode(norito::to_bytes(&ios).expect(\"encode iOS preparation\")), ), ( \"ios_client_data_hash\", hex::encode(ios.signing_bytes().expect(\"iOS clientDataHash\")), ), ]; let expected_text = std::fs::read_to_string(VECTOR_PATH).expect(\"read shared vector\"); let expected = expected_text .lines() .filter_map(|line| { let line = line.trim(); (!line.is_empty() && !line.starts_with('#')) .then(|| line.split_once('=')) .flatten() }) .collect::<std::collections::BTreeMap<_, _>>(); let mismatches = actual .iter() .filter(|(name, value)| expected.get(name).copied() != Some(value.as_str())) .map(|(name, value)| format!(\"{name}={value}\")) .collect::<Vec<_>>(); assert!( mismatches.is_empty(), \"shared mobile hardware-authorization vector drift:\\n{}\", mismatches.join(\"\\n\"), ); });",
+          "line": 15036,
           "path": "crates/connect_norito_bridge/src/lib.rs",
           "scope": "test"
         },
         {
-          "context": "let fixture_dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 16107,
+          "context": "connect_bridge_logical_case!(#[test] #[ignore = \"fixture regeneration is an explicit maintainer action\"] sync connect_bridge_case_0023, \"regenerate_recipient_receive_offer_v2_fixtures\", \"lib.rs\", \"2c20bcb2421671d55b2648421a80c85b01bc0fababa5c1e10e76028716a3c484\", \"afb7e4af6b07a4b02e1687f76fad2d7605916b889b276f6fbc59d6cc0b29bc47\", \"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\", 0 => { let offer = realistic_recipient_receive_offer_v2(1); let fresh_amount_request = recipient_offer_fresh_amount_request_v2(&offer); let publisher_key_pair = receiver_offer_publisher_key_pair_v1(); let publisher_public_key = publisher_key_pair.public_key().to_bytes().1.to_vec(); let fixture_dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")) .join(\"tests\") .join(\"fixtures\"); let fixtures = [ ( \"offline_recipient_receive_offer_v2.hex\", norito::to_bytes(&offer).expect(\"encode receiver offer\"), ), ( \"offline_recipient_payment_request_v2.hex\", norito::to_bytes(&offer.request).expect(\"encode recipient request\"), ), ( \"offline_recipient_payment_request_v2_fresh_amount.hex\", norito::to_bytes(&fresh_amount_request) .expect(\"encode fresh-amount recipient request\"), ), ( \"offline_recipient_registration_lineage_v2.hex\", norito::to_bytes(&offer.lineage).expect(\"encode recipient lineage\"), ), ( \"offline_recipient_checkpoint_envelope.hex\", offer .publisher_checkpoint_envelope .clone() .expect(\"receiver offer publisher envelope\"), ), ( \"offline_recipient_checkpoint_publisher_public_key.hex\", publisher_public_key, ), ( \"offline_recipient_trusted_checkpoint_v2.hex\", recipient_offer_trusted_checkpoint_v2(&offer).to_vec(), ), ]; for (name, bytes) in fixtures { std::fs::write(fixture_dir.join(name), fixture_hex(&bytes)) .expect(\"write receiver-offer fixture\"); } });",
+          "line": 15419,
           "path": "crates/connect_norito_bridge/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "fs::read(format!(\"{}/../../{}\", env!(\"CARGO_MANIFEST_DIR\"), path))",
-          "line": 169,
+          "line": 25,
           "path": "crates/connect_norito_bridge/src/sorafs_tests.rs",
           "scope": "test"
         },
@@ -574,8 +586,8 @@
           "scope": "test"
         },
         {
-          "context": "let fixture_path = std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 28212,
+          "context": "let fixture_path = client_test_expr!(value => std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")) .join(\"../..\") .join(\"fixtures/sorafs_gateway/policy_override/override.json\"));",
+          "line": 24372,
           "path": "crates/iroha/src/client.rs",
           "scope": "test"
         },
@@ -592,8 +604,8 @@
           "scope": "test"
         },
         {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 14247,
+          "context": "cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0026, \"direct_mode_documentation_fixture_satisfies_config_schema\", \"sorafs.rs\", 27, \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2\", \"158e287cff83be1992719d8a3517d51f5549d6501282dfa7d9836f9e9d3852c7\", \"374ac27da99cf02a1568ad651b658ff6ef3fab47fe77b13ce023524212ba4620\", 3 => { let fixture = include_str!(concat!( env!(\"CARGO_MANIFEST_DIR\"), \"/../../fixtures/documentation/sorafs_gateway_direct_mode.toml\" )); let config = assert_sorafs_config_snippet_is_schema_valid(fixture); assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60)); assert_eq!( config.gateway.rate_limit.ban, Some(Duration::from_secs(10 * 60)) ); assert!(config.gateway.direct_mode.is_some()); });",
+          "line": 13859,
           "path": "crates/iroha_cli/src/commands/sorafs.rs",
           "scope": "test"
         },
@@ -605,37 +617,37 @@
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1587,
+          "line": 1652,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 14933,
+          "line": 12720,
           "path": "crates/iroha_cli/src/soracloud.rs",
           "scope": "prod"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 176,
+          "line": 187,
           "path": "crates/iroha_cli/tests/cli_smoke.rs",
           "scope": "test"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 5542,
+          "line": 4641,
           "path": "crates/iroha_cli/tests/cli_smoke.rs",
           "scope": "test"
         },
         {
           "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 5201,
+          "line": 5049,
           "path": "crates/iroha_config/src/parameters/user.rs",
           "scope": "prod"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 32593,
+          "line": 29786,
           "path": "crates/iroha_config/src/parameters/user.rs",
           "scope": "test"
         },
@@ -653,25 +665,31 @@
         },
         {
           "context": "std::env::set_current_dir(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 15,
+          "line": 21,
           "path": "crates/iroha_config/tests/fastpq_queue_overrides.rs",
           "scope": "test"
         },
         {
           "context": "std::env::set_current_dir(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 45,
+          "line": 57,
           "path": "crates/iroha_config/tests/fixtures.rs",
           "scope": "test"
         },
         {
           "context": "let config_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 675,
+          "line": 626,
           "path": "crates/iroha_config/tests/fixtures.rs",
           "scope": "test"
         },
         {
           "context": "let config_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1609,
+          "line": 730,
+          "path": "crates/iroha_config/tests/fixtures.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let config_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "line": 1513,
           "path": "crates/iroha_config/tests/fixtures.rs",
           "scope": "test"
         },
@@ -791,91 +809,91 @@
         },
         {
           "context": "let repository_root = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1519,
+          "line": 1439,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "let repository_root = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1558,
+          "line": 1475,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "fs::canonicalize(Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\"))?;",
-          "line": 2585,
+          "line": 2468,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "let src = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\");",
-          "line": 25482,
+          "line": 20363,
           "path": "crates/iroha_core/src/block.rs",
           "scope": "test"
         },
         {
           "context": "std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/executor.to\");",
-          "line": 19156,
+          "line": 18999,
           "path": "crates/iroha_core/src/executor.rs",
           "scope": "test"
         },
         {
           "context": "std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/executor.to\");",
-          "line": 281,
+          "line": 279,
           "path": "crates/iroha_core/src/executor_contract_dispatch_tests.rs",
           "scope": "prod"
         },
         {
           "context": "let source_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\");",
-          "line": 5,
+          "line": 4,
           "path": "crates/iroha_core/src/smartcontracts/isi/asset/core_numeric_mutation_tests.rs",
           "scope": "prod"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 2681,
+          "line": 2464,
           "path": "crates/iroha_core/src/smartcontracts/isi/repo.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 2685,
+          "line": 2468,
           "path": "crates/iroha_core/src/smartcontracts/isi/repo.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 25595,
+          "line": 24400,
           "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 25604,
+          "line": 24409,
           "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 25613,
+          "line": 24418,
           "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 36837,
+          "line": 33382,
           "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
           "scope": "test"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../iroha_config/iroha_test_config.toml\");",
-          "line": 47371,
+          "line": 45265,
           "path": "crates/iroha_core/src/state.rs",
           "scope": "prod"
         },
         {
           "context": "let mut dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 3608,
+          "line": 3867,
           "path": "crates/iroha_core/src/streaming.rs",
           "scope": "test"
         },
@@ -893,13 +911,13 @@
         },
         {
           "context": "let fixture_path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(FIXTURE_PATH);",
-          "line": 133,
+          "line": 119,
           "path": "crates/iroha_core/tests/pin_registry.rs",
           "scope": "test"
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1601,
+          "line": 1444,
           "path": "crates/iroha_core/tests/pin_registry.rs",
           "scope": "test"
         },
@@ -1001,19 +1019,19 @@
         },
         {
           "context": "let fixture_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1110,
+          "line": 1020,
           "path": "crates/iroha_data_model/src/nexus/manifest.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1249,
+          "line": 1152,
           "path": "crates/iroha_data_model/src/nexus/manifest.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1259,
+          "line": 1161,
           "path": "crates/iroha_data_model/src/nexus/manifest.rs",
           "scope": "test"
         },
@@ -1025,7 +1043,7 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(FIXTURE_PATH)",
-          "line": 3012,
+          "line": 2776,
           "path": "crates/iroha_data_model/src/soranet/vpn.rs",
           "scope": "test"
         },
@@ -1090,68 +1108,8 @@
           "scope": "test"
         },
         {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 25,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 29,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 33,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 37,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 41,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 46,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 50,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 54,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 58,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 62,
-          "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
-          "scope": "test"
-        },
-        {
           "context": "let base = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 203,
+          "line": 175,
           "path": "crates/iroha_data_model/tests/oracle_reference_fixtures.rs",
           "scope": "test"
         },
@@ -1162,98 +1120,8 @@
           "scope": "test"
         },
         {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 55,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 59,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 63,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 67,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 71,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 75,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 79,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 88,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 92,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 96,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 100,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 104,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 108,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 112,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 116,
-          "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
-          "scope": "test"
-        },
-        {
           "context": "let base = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 2429,
+          "line": 2015,
           "path": "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs",
           "scope": "test"
         },
@@ -1265,49 +1133,31 @@
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/genesis.json\");",
-          "line": 87,
+          "line": 99,
           "path": "crates/iroha_genesis/src/genesis_tail_tests.rs",
           "scope": "prod"
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/genesis.json\");",
-          "line": 102,
+          "line": 114,
           "path": "crates/iroha_genesis/src/genesis_tail_tests.rs",
           "scope": "prod"
         },
         {
           "context": "let path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(relative_path);",
-          "line": 2587,
+          "line": 2601,
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\")",
+          "line": 4766,
           "path": "crates/iroha_genesis/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/genesis.json\");",
-          "line": 6392,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let repo_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 6418,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let repo_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 6477,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let repo_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 6576,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let repo_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 6656,
+          "line": 5059,
           "path": "crates/iroha_genesis/src/lib.rs",
           "scope": "test"
         },
@@ -1319,13 +1169,13 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 15462,
+          "line": 13950,
           "path": "crates/iroha_js_host/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "let manifest_path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 18597,
+          "line": 14827,
           "path": "crates/iroha_js_host/src/lib.rs",
           "scope": "test"
         },
@@ -1349,79 +1199,79 @@
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1618,
+          "line": 1536,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1648,
+          "line": 1566,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1698,
+          "line": 1616,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1723,
+          "line": 1641,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1737,
+          "line": 1653,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 1769,
+          "line": 1684,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let workspace_root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 2135,
+          "line": 2029,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 3451,
+          "line": 3262,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 3460,
+          "line": 3270,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
-          "line": 3479,
+          "line": 3287,
           "path": "crates/iroha_kagami/src/genesis/sign.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 615,
+          "line": 616,
           "path": "crates/iroha_kagami/src/localnet.rs",
           "scope": "prod"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 4394,
+          "line": 4398,
           "path": "crates/iroha_kagami/src/localnet.rs",
           "scope": "prod"
         },
         {
           "context": "|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")),",
-          "line": 4398,
+          "line": 4402,
           "path": "crates/iroha_kagami/src/localnet.rs",
           "scope": "prod"
         },
@@ -1445,7 +1295,7 @@
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/privacy/exact12_v1.tsv\");",
-          "line": 5191,
+          "line": 4972,
           "path": "crates/iroha_test_network/src/bin/taira_privacy_release_runner.rs",
           "scope": "test"
         },
@@ -1487,13 +1337,13 @@
         },
         {
           "context": "let fixture_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 704,
+          "line": 658,
           "path": "crates/iroha_torii/src/identifier_resolution.rs",
           "scope": "test"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 12610,
+          "line": 12690,
           "path": "crates/iroha_torii/src/soracloud.rs",
           "scope": "test"
         },
@@ -1504,20 +1354,26 @@
           "scope": "test"
         },
         {
-          "context": "let matrix_path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 29589,
+          "context": "sorafs_api_logical_case!(#[test] sync sorafs_api_case_0122, \"policy_matrix_fixture_matches_handlers\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"267ca5ea3bb4ff34393cbae96c85e30fcfe28bf85dc458c03acf6f5255a11324\", \"e3207a2e10c11c1ad510fd60d13a17065a9d73ffd05cae00ef0c7231aa9468fb\", 2 => { let matrix_path = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")) .join(\"../..\") .join(\"fixtures/sorafs_gateway/1.0.0/policy_matrix.json\"); let bytes = fs::read(&matrix_path).expect(\"read policy matrix fixture\"); let value: Value = norito::json::from_slice(&bytes).expect(\"parse policy matrix\"); let array = value .as_array() .expect(\"policy matrix must be an array of objects\"); let mut entries = HashMap::new(); for entry in array { let obj = entry .as_object() .expect(\"policy matrix entry must be an object\"); let id = obj .get(\"id\") .and_then(Value::as_str) .expect(\"policy matrix entry missing id\"); let status = obj .get(\"status\") .and_then(Value::as_u64) .and_then(|code| u16::try_from(code).ok()) .expect(\"policy matrix entry missing status\"); let error = obj.get(\"error\").and_then(Value::as_str).map(str::to_owned); entries.insert(id.to_string(), (status, error)); } let check_response = |id: &str, response: Response, entries: &HashMap<String, (u16, Option<String>)>| { let status = response.status().as_u16(); let body = response_json(response); let error = body.get(\"error\").and_then(Value::as_str).map(str::to_owned); let Some((expected_status, expected_error)) = entries.get(id) else { panic!(\"policy matrix entry {id} missing\"); }; assert_eq!(&status, expected_status, \"status mismatch for {id}\"); assert_eq!(&error, expected_error, \"error mismatch for {id}\"); }; check_response( \"B2\", gateway_policy_violation_response(PolicyViolation::ManifestEnvelopeMissing), &entries, ); check_response( \"B5\", gateway_policy_violation_response(PolicyViolation::ProviderNotAdmitted { provider_id: [0xBB; 32], }), &entries, ); check_response( \"D1\", gateway_compliance_denial_http_response(\"baseline\", [0xD1; 32]), &entries, ); });",
+          "line": 27724,
           "path": "crates/iroha_torii/src/sorafs/api.rs",
           "scope": "test"
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 42995,
+          "line": 34835,
           "path": "crates/iroha_torii/src/sorafs/api.rs",
           "scope": "test"
         },
         {
+          "context": "let mut pending = vec![std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\")];",
+          "line": 445,
+          "path": "crates/iroha_torii/src/tests/lib_routed_reads/routed_read_source_bounds.rs",
+          "scope": "test"
+        },
+        {
           "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 2374,
+          "line": 2229,
           "path": "crates/iroha_torii/src/zk_attachments.rs",
           "scope": "test"
         },
@@ -1529,7 +1385,7 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1554,
+          "line": 1391,
           "path": "crates/iroha_torii/tests/sorafs_discovery.rs",
           "scope": "test"
         },
@@ -1601,49 +1457,49 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 536,
+          "line": 567,
+          "path": "crates/irohad/src/main.rs",
+          "scope": "test"
+        },
+        {
+          "context": "irohad_main_logical_cases!(#[test] sync irohad_main_case_0074, \"build_line_env_override_takes_precedence\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"a396b1e7e0ddba69a62d608b8f401b0586975118c0ef25ab94bc4d861652bbc1\", \"d8b2398fc45bf3dc00a51534d50c9d7e6f64900e35affff5f56b4e6264afa2ad\", \"80abfdab833ac7455dc57cc4754812d68f13dd450fb18377b2e707d0963868b1\", 3 => { assert_eq!( resolve_build_line_from_env(Some(\"iroha2\".to_owned()), \"iroha3d\"), BuildLine::Iroha2 ); assert_eq!( resolve_build_line_from_env(Some(\"iroha3\".to_owned()), \"iroha3d\"), BuildLine::Iroha3 ); assert_eq!( resolve_build_line_from_env(Some(\"unknown\".to_owned()), \"iroha3d\"), BuildLine::Iroha3 ); }; #[test] sync irohad_main_case_0075, \"operator_signatures_allowlist_adds_node_key_when_enabled\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"ab7d7b4a5d4fafba5d925dea10a18da68c431c85e1619f11be38bd1cf42f36ac\", \"4230835f2bb3d0c234bf92fdcc619875c5c524bcbc1928a7fce60d318a221fcd\", \"82140944540bdeb065a7f38afb49a0660e533d14800985475a60330813abb424\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); let node_public_key = config.common.key_pair.public_key().clone(); config.torii.operator_signatures.allow_node_key = true; config.torii.operator_signatures.allowed_public_keys.clear(); ensure_operator_node_key_allowlisted(&mut config); assert!( config .torii .operator_signatures .allowed_public_keys .contains(&node_public_key), \"node public key should be allow-listed when allow_node_key is enabled\" ); }; #[test] sync irohad_main_case_0076, \"operator_signatures_allowlist_keeps_node_key_unique\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"468f559a2ea04c9401dd3d379a8fb90fb0150f09782e63d4e494d9fc911b6b18\", \"9065e96ad708baa39207298edfe89fc03d5d08492b2ee7bdb3f0a3fcf1bb6910\", \"8236a20ae1ba2e58e3ce9475b1340dcdcb1ade71f24627c71f583510e198f292\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); let node_public_key = config.common.key_pair.public_key().clone(); config.torii.operator_signatures.allow_node_key = true; config .torii .operator_signatures .allowed_public_keys .push(node_public_key.clone()); ensure_operator_node_key_allowlisted(&mut config); let count = config .torii .operator_signatures .allowed_public_keys .iter() .filter(|key| *key == &node_public_key) .count(); assert_eq!(count, 1, \"node public key should not be duplicated\"); }; #[test] sync irohad_main_case_0077, \"operator_signatures_allowlist_respects_disabled_node_key_flag\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"85cc150fec998ca3ee7407e6f63bd23c4911cf3b2a5190270e7cb2d4030b3338\", \"8fab7d444f645915fce355daa592acb4bddfd5ef7a2ad005293253dc28775dea\", \"ec22ba0e1508324c019781c92474a12a95b99771dd0a6d91751d3070bd50ed59\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); config.torii.operator_signatures.allow_node_key = false; config.torii.operator_signatures.allowed_public_keys.clear(); ensure_operator_node_key_allowlisted(&mut config); assert!( config .torii .operator_signatures .allowed_public_keys .is_empty(), \"allow-list should remain unchanged when allow_node_key is disabled\" ); }; #[test] sync irohad_main_case_0078, \"iroha2_disarms_soranet_streaming\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"f0972d44f5f52c97402c3fda4f818764a9981fad7bb7c31e0b153a8b75e62271\", \"a678285a80a25dbf7f080376aee3e31050ebd6f41cd32c6b4b2b4d454d116eee\", \"1af91b2b231b8c119ef6ac5fc148c9a5409bcaced4766bc0992215f36239917e\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); config.streaming.soranet.enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect(\"should sanitize\"); assert!(!config.streaming.soranet.enabled); }; #[test] sync irohad_main_case_0079, \"iroha2_disarms_nexus_flag_without_multilane\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"372379fda91f0525d3c43ae8057c4ea9be7a0182a57960a978fd5accd937e5b2\", \"540b12535d704496b3a73ff5463a9c4ca67551fd7865f3a9e464d3534561133b\", \"d38da1ab3bc8067450a2bf3d1f7088b6b1a203bfadf12cdb9b929cda4f5723a9\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); config.nexus.enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect(\"nexus flag should be disarmed\"); assert!(!config.nexus.enabled); }; #[test] sync irohad_main_case_0080, \"iroha2_disarms_sorafs_switches\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"dfa760e12f8c55e313a50ac2de806b65b7557bf3523dc69df3b0174384b1966d\", \"fe76fb512de7fbcf5f34b54dea6ef2e3cf35ba575659608117e0ae5c5cedad39\", \"85db7664e6608fdc1acb12dc35c6fc2480f1b813b332b0bebc75133a694d4ea4\", 2 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); config.torii.sorafs_storage.enabled = true; config.torii.sorafs_discovery.discovery_enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect(\"should sanitize\"); assert!(!config.torii.sorafs_storage.enabled); assert!(!config.torii.sorafs_discovery.discovery_enabled); }; #[test] sync irohad_main_case_0081, \"iroha2_rejects_multilane_catalog\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"780651d9b6b337e2995118030df7e05b0b96d47cac204fb069ba8202a8313777\", \"9a4e62e1fe28ad917f3eaf29647a0b44b8fadd4359a30969ea5635adb29a26a3\", \"c05e3a6d25e82e30811b75ec46e8a6c9ffe332c8f71578133f69d1392aad2cc3\", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); let catalog = LaneCatalog::new( NonZeroU32::new(2).expect(\"non-zero\"), vec![ LaneConfig::default(), LaneConfig { id: LaneId::new(1), dataspace_id: DataSpaceId::UNIVERSAL, alias: \"governance\".to_string(), description: Some(\"governance lane\".to_string()), ..LaneConfig::default() }, ], ) .expect(\"catalog\"); config.nexus.lane_catalog = catalog.clone(); config.nexus.lane_config = iroha_config::parameters::actual::LaneConfig::from_catalog(&catalog); let err = enforce_build_line(BuildLine::Iroha2, &mut config).expect_err(\"must fail\"); let rendered = format!(\"{err:?}\"); assert!(rendered.contains(\"Nexus\")); }; #[test] sync irohad_main_case_0082, \"iroha2_rejects_lane_overrides_without_nexus\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"90b00d9103ab8bc8ae964c5a2abab2e3e187c2a1e760dff2820cd1e3753d1345\", \"73b3f0252f178fd545f3aebd2b5726a491b0e99c2d09bd957b0f5ff53389b92a\", \"cf126815902a6145d641a77be7337c91d236cffcac2dbe6a38d19abb66780297\", 2 => { let err = Config::from_toml_source(TomlSource::inline(single_lane_override_config_table())) .expect_err(\"lane overrides should be rejected when nexus is disabled\"); let rendered = format!(\"{err:?}\"); assert!( rendered.contains(\"nexus.enabled\"), \"error should point at the required nexus flag: {rendered}\" ); assert!( rendered.contains(\"single-lane\"), \"error should mention single-lane boundary: {rendered}\" ); }; #[test] sync irohad_main_case_0083, \"sora_profile_enables_nexus_and_catalog\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"5ef48380a9978cd4aa2a3d8c6348506e6b081bbc5f138942302a0c14088b1a96\", \"320a14bf91c1fa231d319931107f702adeace39bbf179e252a1812339f1cbf39\", \"a589783f35d42a3a86427b23ed63f5a76731095cb9a6030b95ac70ab53b972ce\", 9 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect(\"default config\"); assert!(config.nexus.enabled); config.apply_sora_profile(); assert!(config.nexus.enabled); assert_eq!(config.nexus.lane_catalog.lane_count().get(), 3); assert_eq!(config.nexus.lane_config.entries().len(), 3); let lane_aliases: Vec<_> = config .nexus .lane_catalog .lanes() .iter() .map(|lane| lane.alias.as_str()) .collect(); assert_eq!(lane_aliases, [\"core\", \"governance\", \"zk\"]); assert!( config .nexus .lane_catalog .lanes() .iter() .all(|lane| lane.dataspace_id == DataSpaceId::UNIVERSAL), \"the Sora profile's logical lanes must share the universal physical dataspace\" ); let dataspace_aliases: Vec<_> = config .nexus .dataspace_catalog .entries() .iter() .map(|entry| entry.alias.as_str()) .collect(); assert_eq!(dataspace_aliases, [\"universal\"]); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); }; #[test] sync irohad_main_case_0084, \"config_router_requires_enabled_flag\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"475467ed08b7ef85cb0b50e15b3e05722543d2708822933eec70f7b73efb2d9c\", \"ab6ab2c9ccc63717f69c83b0fc61c6ff882a585a2267a5c7ea9bc9c30db0ced8\", \"7ae2491e0f90b140458462d5746ee0945327e239fe7bd06fc59f95e9952444f9\", 3 => { let err = Config::from_toml_source(TomlSource::inline(multilane_config_table(false))) .expect_err(\"multilane config should be rejected without nexus flag\"); assert!( format!(\"{err:?}\").contains(\"nexus.enabled\"), \"missing nexus-enabled hint: {err:?}\" ); let config = Config::from_toml_source(TomlSource::inline(multilane_config_table(true))) .expect(\"enabled multilane config\"); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); }; #[test] sync irohad_main_case_0085, \"nexus_profile_defaults_enable_flag\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"61dcad837bd0ac1c8dd99f74aaf13f5136610ae6ed096e264b501fc82a6bf1ab\", \"c79b345b77cee568b29fc0fcf3a37a2a9ddc5594ca298da54e39ba4a6079158d\", \"31c15d81ebaf249391b71ec8c891662fe112aaba62eb744fac8e44d305de2b1b\", 7 => { let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/nexus/config.toml\"); assert!( Config::from_toml_source( TomlSource::from_file(path.clone()).expect(\"read nexus defaults config\") ) .is_err(), \"the unprovisioned profile must not be a runnable node config\" ); let config = load_unprovisioned_profile_for_inspection(&path); assert!(config.nexus.enabled); assert_eq!(config.nexus.dataspace_catalog.entries().len(), 1); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); let lane_aliases: Vec<_> = config .nexus .lane_catalog .lanes() .iter() .map(|lane| lane.alias.as_str()) .collect(); assert_eq!(lane_aliases, [\"core\", \"governance\", \"zk\"]); let dataspace_aliases: Vec<_> = config .nexus .dataspace_catalog .entries() .iter() .map(|entry| entry.alias.as_str()) .collect(); assert_eq!(dataspace_aliases, [\"universal\"]); });",
+          "line": 11627,
           "path": "crates/irohad/src/main.rs",
           "scope": "test"
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/nexus/config.toml\");",
-          "line": 13536,
+          "line": 11631,
           "path": "crates/irohad/src/main.rs",
           "scope": "test"
         },
         {
-          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/nexus/config.toml\");",
-          "line": 13570,
+          "context": "irohad_main_logical_cases!(#[test] sync irohad_main_case_0093, \"high_priority_relay_subscribes_to_consensus_safety\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"a1e48dbe285db79041c6d0581f09b5f5c0d555cefb912d262b03c6ffa98f5b8e\", \"4a04fc8e4eb1a8fb6b844cb935c729f7bf5e226c1f3a33053bd2139f6ac6e4fe\", \"16a3857c31b5fcfe417dd338215177ca97494f2d728a19f88762deb50f1c58a4\", 1 => { use iroha_p2p::network::{SubscriberFilter, message::Topic}; irohad_main_exact_check!(eq => high_priority_relay_filter(), SubscriberFilter::topics([Topic::ConsensusSafety, Topic::Consensus, Topic::Control,])); }; #[test] sync irohad_main_case_0094, \"standard_launcher_does_not_derive_six_sorafs_authority_signers_from_node_key\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"1d349dafa175208bac63ff659df0591fbe5f73b2125173e26de83e9967b03e79\", \"361476ca37a79fd882bc2c8f09aed9c129657e088b604e73311ed66265f8b018\", \"bfdb3b05c0296c17798ef9cda6d5f63dc1c16c386b73707eb35deb6c412d5516\", 24 => { let dependencies = IrohaRuntimeDeps::default(); assert!(dependencies.sorafs_stream_token_signer.is_none()); assert!(dependencies.sorafs_proof_outcome_signer.is_none()); assert!(dependencies.sorafs_repair_transaction_signer.is_none()); assert!(dependencies.sorafs_reserve_transaction_signer.is_none()); assert!(dependencies.sorafs_orderbook_transaction_signer.is_none()); assert!(dependencies.sorafs_moderation_transaction_signer.is_none()); assert!(dependencies.sorafs_moderation_settlement_handoff.is_none()); assert!(dependencies.sorafs_moderation_publication_handoff.is_none()); assert!(dependencies.sorafs_moderation_panel_notification.is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_ipfs_authenticator .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_head_authenticator .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_checkpoint_store .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_appeal_finance_checkpoint_runtime .is_none()); assert!(dependencies.sorafs_evidence_viewer_webauthn.is_none()); assert!(dependencies.sorafs_evidence_viewer_grants.is_none()); assert!(dependencies.sorafs_evidence_viewer_receipt_signer.is_none()); assert!(dependencies.sorafs_evidence_viewer_erasure.is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_evidence_viewer_checkpoint_store .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_evidence_viewer_compaction_archive .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_moderation_panel_notification_archive .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_pop_credential_provider_registry .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_provider_ingest_checkpoint_runtime .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_provider_ingest_retention_authority .is_none()); assert!(dependencies.sorafs_reputation_retention_authority.is_none()); }; #[test] sync irohad_main_case_0095, \"governance_dag_service_accepts_exact_embedded_publisher_binding\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"091891969a3399a01d36dbb4e06512e4515d362a12b9ac46811fe0b152e7c4a9\", \"2e2675ff55b54b6e916961580264343d8fe9e50709306ee6dbfcbe2908c5bea2\", \"7d3f1aa65e07bc2a798c7707ff01bd66206d3afe4c0a7ec10daeda83649d123b\", 5 => { let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x51)); let public_key = signer.public_key_bytes(); let storage = governance_dag_service_storage(public_key); let runtime_deps = IrohaRuntimeDeps::default().with_sorafs_governance_dag_signer(signer); validate_governance_dag_service_publisher_binding( &storage, runtime_deps.sorafs_governance_dag_signer.as_deref(), ) .expect(\"service, producer configuration, and runtime signer must cross-bind\"); irohad_main_exact_check!(eq => storage.governance_dag_signer_handle.as_deref(), Some(GOVERNANCE_DAG_PUBLISHER_HANDLE)); assert_eq!(storage.governance_dag_signer_revision, Some(1)); irohad_main_exact_check!(eq => storage.governance_dag_signer_policy_digest, Some(GOVERNANCE_DAG_PUBLISHER_POLICY_DIGEST)); irohad_main_exact_check!(eq => storage.governance_dag_publisher_peer_id.as_deref(), Some(GOVERNANCE_DAG_PUBLISHER_PEER_ID)); assert!(storage.governance_dag_dir.is_some()); }; #[test] sync irohad_main_case_0096, \"disabled_governance_dag_service_leaves_shared_checkpoint_store_for_local_producer\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"5c0d7b3efbb231544748af4f98667558cc6fad6587c85701d0dae04abbe0d8a0\", \"4eeea74e8474edee75fbd1572f09163197b3c3c902525a280fe000094b9e29f7\", \"cd164b663845577a941f4d839052a772aa02e454395d8775461c2d18c6dae605\", 2 => { let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x57)); let mut storage = governance_dag_service_storage(signer.public_key_bytes()); storage.governance_dag_service.enabled = false; storage.governance_dag_service.publisher_public_key_hex = None; let runtime_deps = IrohaRuntimeDeps::default() .with_sorafs_governance_dag_signer(signer) .with_sorafs_governance_dag_checkpoint_store(Arc::new( GovernanceDagCheckpointBindingStore, )); let launch = resolve_governance_dag_service_launch(&storage, &runtime_deps) .expect(\"disabled public service must leave producer-owned roles available\"); irohad_main_exact_check!(bool => launch.is_none(), \"disabled public service must not start a supervised service\"); irohad_main_exact_check!(bool => runtime_deps .sorafs_governance_dag_checkpoint_store .is_some(), \"the same resolved checkpoint store remains available for NodeRuntimeDeps\"); }; #[test] sync irohad_main_case_0097, \"governance_dag_publisher_binding_signer_produces_valid_ed25519_signatures\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"9ad36749ccc55e98991972a6f798067a39810605e9a6f57d87562078f347e621\", \"0fec3fd5c8dc24ba0ed1c28603ecd8f2cdf5defe2c1d3aeb42271f5d40e8ee64\", \"3610fa331e5fa6907aa9a67cad9e9eb62479265b175eec2d099f82ffa3ac5cad\", 2 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x50); let payload = sorafs_node::governance_dag_key_transition_signing_payload_v1(1, 2, [0x50; 32]) .expect(\"governance key-transition payload\"); let purpose = sorafs_node::GovernanceDagSigningPurposeV1::KeyTransition; let signature = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload) .expect(\"sign payload\"); let repeated = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload) .expect(\"repeat signing\"); assert_eq!(signature, repeated); irohad_main_exact_check!(eq => sorafs_node::GovernanceDagRuntimeSigner::handle(&signer), GOVERNANCE_DAG_PUBLISHER_HANDLE); iroha_crypto::Signature::from_bytes(&signature) .verify(signer.key_pair.public_key(), &payload) .expect(\"deterministic Governance DAG signature must verify\"); }; #[test] sync irohad_main_case_0098, \"governance_dag_service_rejects_substituted_publisher_configuration\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"e8b42e1112df0910d26f27719f19dfa25b30793a63a22c4c4b1854e54f1c2259\", \"de0eb34dfbde8e4ea10186efcd47c49c07b51ed3e63a0c746eec4fdaaf0a1700\", \"310bfb5070723473784204421c451ef5219a7d2b5915c2006a7e7b5d93a45cbb\", 1 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x52); let producer_public_key = signer.public_key_bytes(); let mut storage = governance_dag_service_storage(producer_public_key); storage.governance_dag_service.publisher_public_key_hex = Some(hex::encode(governance_dag_publisher_public_key(0x53))); let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer)) .expect_err(\"substituted service publisher key must fail before state access\"); irohad_main_exact_check!(bool => error .to_string() .contains(\"does not match the embedded producer configuration\")); }; #[test] sync irohad_main_case_0099, \"governance_dag_service_rejects_missing_or_substituted_runtime_signer\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"56eae871e30dc30e78e16fe4047c1f7564b9ff8aa2d6673686244d16c9381dde\", \"25d92d64ae726e4961f3d657ced883a06fef72f952d6e6390c8e54b2637ff000\", \"c01d2f77e854298a00f1aaecaba713a340409d558c064a67d7681fdcc36ed9ca\", 2 => { let public_key = governance_dag_publisher_public_key(0x54); let storage = governance_dag_service_storage(public_key); let missing = resolve_governance_dag_service_launch(&storage, &IrohaRuntimeDeps::default()) .expect_err(\"missing embedded producer signer must fail before state access\"); irohad_main_exact_check!(bool => missing .to_string() .contains(\"requires the embedded producer runtime signer\")); let substituted = GovernanceDagPublisherBindingSigner::from_seed(0x55); let error = validate_governance_dag_service_publisher_binding(&storage, Some(&substituted)) .expect_err(\"substituted runtime signer must fail before state access\"); irohad_main_exact_check!(bool => error .to_string() .contains(\"does not match the embedded producer runtime signer\")); }; #[test] sync irohad_main_case_0100, \"governance_dag_service_rejects_missing_embedded_producer_configuration\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"6c92e688b63c01161f5d1f6033ab66a67f16ff4b001e2e690b43c364d0403c72\", \"af265d34998b7ed0760aa9f0c78e47c0ed77c66b9bae55f95af1645de3e36855\", \"c0cbd6123155bb8d7b7b7d2e39f300f06ebc0ca9dd4160cb642b284fae839f34\", 1 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x56); let public_key = signer.public_key_bytes(); let mut storage = governance_dag_service_storage(public_key); storage.governance_dag_publisher_public_key_hex = None; let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer)) .expect_err(\"missing embedded producer binding must fail before state access\"); irohad_main_exact_check!(bool => error .to_string() .contains(\"requires the embedded producer public-key binding\")); }; #[test] sync irohad_main_case_0101, \"repository_iroha3_dev_default_config_requests_no_runtime_providers\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"4387866d1c38e9858658f4de63a4039bc672581da0b96445069bd27f63f9b41d\", \"22b5b70bf983dfcd4aec6c84daa31a0d75afacb4ae9fea53ea80773cdd61e994\", \"a4a6056327c0a88fc40394d80bdfe048484edc6e16326d0a5341d34848134111\", 1 => { let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")) .join(\"../../defaults/kagami/iroha3-dev/config.toml\"); let config = load_unprovisioned_profile_for_inspection(&path); let bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config) .expect(\"project default provider bindings\"); irohad_main_exact_check!(bool => bindings.is_empty(), \"stock newcomer defaults must not require a deployment registry\"); }; #[test] sync irohad_main_case_0102, \"reputation_runtime_provider_presence_fails_closed_in_both_modes\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"dc0052842f40797005437035760e4b0ecd61c84e8b11c9c0db0a62a05ebfa939\", \"55e9a4fd484592cf9e2eb95490d8a43b9e7507c4234351f16a425fb2d34b5265\", \"57888605d3a91c23d1e15a233defd0344a1f0e1413ae19f735c81632ab0fb0bf\", 4 => { assert!(validate_reputation_runtime_provider_presence(false, [false; 4]).is_ok()); for provider_presence in [ [true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, false, true], ] { irohad_main_exact_check!(eq => validate_reputation_runtime_provider_presence(false, provider_presence), Err(\"disabled SoraFS reputation runtime rejects unexpected runtime providers\")); } irohad_main_exact_check!(bool => validate_reputation_runtime_provider_presence(true, [true; 4]).is_ok(), \"enabled reputation runtime passes presence validation before exact qualification\"); for (provider_presence, expected_error) in [ ( [false, true, true, true], \"enabled SoraFS reputation runtime requires an injected monotonic journal-checkpoint provider\", ), ( [true, false, true, true], \"enabled SoraFS reputation runtime requires an injected authenticated journal-transaction submitter\", ), ( [true, true, false, true], \"enabled SoraFS reputation runtime requires an injected external threshold signer\", ), ( [true, true, true, false], \"enabled SoraFS reputation runtime requires an injected authenticated Governance DAG adapter\", ), ] { irohad_main_exact_check!(eq => validate_reputation_runtime_provider_presence(true, provider_presence), Err(expected_error)); } }; #[test] sync irohad_main_case_0103, \"reputation_archive_presence_matches_runtime_enablement\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"2679fba47bfdcf373784a2b656b1cf29c1e5f6a2b3a5ea0568276a869e236d8c\", \"8182ea8973ae4df26786f8a103a55175b9a8a23b6280a78b0c172b19a5c1f6c0\", \"3edb85557dbed91db116871fa8961ac668c2296aea7b294bf3e3e4b0348fc4ab\", 4 => { assert!(validate_reputation_archive_presence(false, false).is_ok()); assert!(validate_reputation_archive_presence(true, true).is_ok()); irohad_main_exact_check!(eq => validate_reputation_archive_presence(true, false), Err( \"enabled SoraFS reputation runtime requires its daemon-owned archive before Sumeragi startup\" )); irohad_main_exact_check!(eq => validate_reputation_archive_presence(false, true), Err(\"disabled SoraFS reputation runtime rejects an unexpected Sumeragi archive\")); }; #[test] sync irohad_main_case_0104, \"provider_ingest_archive_presence_matches_runtime_enablement\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"7312fc3fdb2e295159de63bf8e707ae5ea60f9c5fef046ed9850ea2994d2f60a\", \"877e9b985cd485f901819647350bd3d26b7c5c74afbcde33ba1a8e7a5e8058c0\", \"791d4125870ed355447e0f7eadee93c3ff8b84439870dd272c9c0dd2669ce0e6\", 4 => { assert!(validate_provider_ingest_archive_presence(false, false).is_ok()); assert!(validate_provider_ingest_archive_presence(true, true).is_ok()); irohad_main_exact_check!(eq => validate_provider_ingest_archive_presence(true, false), Err( \"enabled SoraFS provider-ingest runtime requires its daemon-owned archive before Sumeragi startup\" )); irohad_main_exact_check!(eq => validate_provider_ingest_archive_presence(false, true), Err(\"disabled SoraFS provider-ingest runtime rejects an unexpected finalized archive\")); }; #[test] sync irohad_main_case_0105, \"provider_attestation_journal_remains_fail_closed_until_activation_is_qualified\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"9ea0834ed37adab4db4ab2bb0fe2f684c403c8b00cf434045d59c85fe8795f80\", \"ffe5470380e21e0f8575908ac5c56706f8bbd5877c0c1937315909da0ec2a62a\", \"8b0421fc05e5ca77c354b22227c370405ea44ef609f61e0bf720bfb697bb298d\", 3 => { assert!(validate_provider_attestation_journal_activation(false).is_ok()); irohad_main_exact_check!(eq => validate_provider_attestation_journal_activation(true), Err( \"SoraFS provider-attestation journal capture is not yet activation-qualified; the concrete finalized-archive scanner, bounded store initialization, rollback-resistant time, approval signer, and authenticated inventory must be wired before enabling it\" )); let startup = include_str!(\"main.rs\") .split_once(\"pub(crate) async fn start_with_runtime_deps\") .expect(\"runtime-dependency startup entry\") .1; let activation_gate = startup .find(\"validate_provider_attestation_journal_activation\") .expect(\"provider-attestation activation gate\"); let supervisor = startup .find(\"let mut supervisor = Supervisor::new()\") .expect(\"supervisor construction\"); irohad_main_exact_check!(bool => activation_gate < supervisor, \"an unqualified capture request must fail before any supervised child starts\"); }; #[test] sync irohad_main_case_0106, \"provider_ingest_archive_is_qualified_and_installed_before_runtime_startup\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"fc060f21a7e929f202f8778c525ba8cad2a9df07e02fd784ca789858c4b0196d\", \"9e8fb79f6e51a4bc1db3ce82c94a6a182bbec476450482928c2d6d14ba6af73d\", \"4ac4a2e3a59a593bc0255b136438084d31cb19e8b6a409ee548246aad62c8477\", 6 => { let source = include_str!(\"main.rs\"); let adapter_preflight = source .find(\"let sorafs_provider_ingest_preflight = match\") .expect(\"provider-ingest state-free adapter preflight\"); let preparation = source .find(\"prepare_provider_ingest_finalized_archive_v1\") .expect(\"provider-ingest archive preparation\"); let sumeragi_start = source .find(\"let (sumeragi, child) = SumeragiStartArgs\") .expect(\"Sumeragi startup\"); irohad_main_exact_check!(bool => adapter_preflight < preparation && preparation < sumeragi_start, \"external adapter preflight and archive qualification must fail closed before consensus starts\"); let node_state_open = source .find( \"let sorafs_node = sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps\", ) .expect(\"embedded SoraFS durable-state startup\"); let checkpoint_injection = source .find(\"with_provider_ingest_checkpoint_runtime\") .expect(\"provider-ingest checkpoint injection\"); irohad_main_exact_check!(bool => adapter_preflight < checkpoint_injection && checkpoint_injection < node_state_open, \"provider-ingest external adapters must be qualified before the checkpoint provider can reach NodeHandle or initialize the outbox\"); let provider_runtime_start = source .find(\"let sorafs_provider_ingest_runtime = if let Some\") .expect(\"provider-ingest runtime startup\"); irohad_main_exact_check!(bool => sumeragi_start < provider_runtime_start, \"the commit-capturing archive must be installed before its runtime reader starts\"); let sumeragi_wiring = &source[sumeragi_start..provider_runtime_start]; irohad_main_exact_check!(bool => sumeragi_wiring.contains(\"provider_ingest_finalized_archive:\"), \"Sumeragi startup must receive the exact prepared provider-ingest archive\"); let runtime_wiring = &source[provider_runtime_start..]; irohad_main_exact_check!(bool => runtime_wiring.contains(\"sorafs_provider_ingest_finalized_query\"), \"provider ingest must consume the archive-only finalized query\"); irohad_main_exact_check!(bool => runtime_wiring.contains(\"sorafs_provider_ingest_preflight\"), \"provider ingest must consume the opaque state-free preflight token\"); }; #[test] sync irohad_main_case_0107, \"enabled_reputation_runtime_has_no_validator_key_submitter_fallback\", \"main.rs\", \"sync\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"0ee9a4737f2ac412cb2d1b12164e27320500e0f98fdfc6662bcab7158bc10887\", \"57d7cbf4375e2c5317f805457a97fdc747aa1e72aa4f9c60393790816698cdf0\", \"a4c7220d2b281467472f134ee035145cf2fb62e518f173607e7c9d76112b672a\", 3 => { let reputation_startup = include_str!(\"main.rs\") .split_once( \"let sorafs_reputation_runtime = if let Some(reputation_config) = \\",
+          "line": 14406,
           "path": "crates/irohad/src/main.rs",
           "scope": "test"
         },
         {
-          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 16887,
-          "path": "crates/irohad/src/main.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1217,
+          "context": "broker_logical_case!(#[test] broker_case_0117, \"shipped_taira_validator_unit_owns_private_runtime_directory\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"c0eee398ef523cab842dc19914863067e1e36493f7b65e57953400543beadbbd\", \"70fa086d0cbb3ea10d097209abcdfe559ddc166cefa98f632e7a675050fdc160\", 1 => { let unit = include_str!(concat!( env!(\"CARGO_MANIFEST_DIR\"), \"/../../configs/soranexus/taira/taira-irohad.service\" )); for directive in [ \"User=iroha\", \"Group=iroha\", \"RuntimeDirectory=iroha\", \"RuntimeDirectoryMode=0700\", ] { assert!( unit.lines().any(|line| line == directive), \"shipped validator unit must contain {directive}\" ); } });",
+          "line": 31,
           "path": "crates/irohad/src/runtime_provider_broker/runtime_operation_tests.rs",
           "scope": "prod"
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 5531,
+          "line": 5217,
           "path": "crates/irohad/src/runtime_provider_registry.rs",
           "scope": "test"
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 18593,
+          "line": 19126,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 18600,
+          "line": 19133,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
@@ -1658,6 +1514,12 @@
           "line": 182,
           "path": "crates/ivm/build.rs",
           "scope": "build"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "line": 22,
+          "path": "crates/ivm/examples/numeric_v1_fixture.rs",
+          "scope": "example"
         },
         {
           "context": "let manifest_dir = env!(\"CARGO_MANIFEST_DIR\");",
@@ -1751,7 +1613,7 @@
         },
         {
           "context": "let samples_dir = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../kotodama_lang/src/samples\");",
-          "line": 2665,
+          "line": 1754,
           "path": "crates/ivm/tests/kotodama.rs",
           "scope": "test"
         },
@@ -1793,7 +1655,7 @@
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 21,
+          "line": 20,
           "path": "crates/ivm/tests/repository_ivm_artifacts.rs",
           "scope": "test"
         },
@@ -1817,7 +1679,7 @@
         },
         {
           "context": "let source_dir = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\");",
-          "line": 2072,
+          "line": 899,
           "path": "crates/kotodama_lang/src/diagnostic.rs",
           "scope": "test"
         },
@@ -1871,25 +1733,19 @@
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 353,
-          "path": "crates/norito/tests/ncb_enum_iter_samples.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 387,
+          "line": 85,
           "path": "crates/norito/tests/ncb_enum_iter_samples.rs",
           "scope": "test"
         },
         {
           "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(rel_path);",
-          "line": 553,
+          "line": 610,
           "path": "crates/norito/tests/ncb_enum_iter_samples.rs",
           "scope": "test"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"tests/data/enum_offsets_nested_window.hex\");",
-          "line": 664,
+          "line": 721,
           "path": "crates/norito/tests/ncb_enum_iter_samples.rs",
           "scope": "test"
         },
@@ -1901,19 +1757,19 @@
         },
         {
           "context": "let fixture_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 687,
+          "line": 557,
           "path": "crates/sorafs_car/src/bin/da_reconstruct.rs",
           "scope": "test"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 994,
+          "line": 864,
           "path": "crates/sorafs_car/src/bin/da_reconstruct.rs",
           "scope": "test"
         },
         {
           "context": "let committed_dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1081,
+          "line": 1034,
           "path": "crates/sorafs_car/src/bin/provider_admission_fixtures.rs",
           "scope": "test"
         },
@@ -1943,19 +1799,19 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 62,
+          "line": 55,
           "path": "crates/sorafs_car/tests/fetch_cli.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1011,
+          "line": 899,
           "path": "crates/sorafs_car/tests/fetch_cli.rs",
           "scope": "test"
         },
         {
           "context": "let fixture_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1139,
+          "line": 1019,
           "path": "crates/sorafs_car/tests/fetch_cli.rs",
           "scope": "test"
         },
@@ -1973,7 +1829,7 @@
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 204,
+          "line": 183,
           "path": "crates/sorafs_chunker/src/bin/export_vectors.rs",
           "scope": "prod"
         },
@@ -1991,13 +1847,13 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 3150,
+          "line": 2991,
           "path": "crates/sorafs_manifest/src/bin/sorafs-validate.rs",
           "scope": "test"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 6892,
+          "line": 6740,
           "path": "crates/sorafs_manifest/src/reference.rs",
           "scope": "test"
         },
@@ -2051,19 +1907,19 @@
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 7241,
+          "line": 7174,
           "path": "crates/sorafs_orchestrator/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 7375,
+          "line": 7283,
           "path": "crates/sorafs_orchestrator/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "let manifest_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 9239,
+          "line": 9002,
           "path": "crates/sorafs_orchestrator/src/lib.rs",
           "scope": "test"
         },
@@ -2075,14 +1931,20 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 2910,
+          "line": 2467,
           "path": "crates/sorafs_orchestrator/tests/sorafs_cli.rs",
           "scope": "test"
         },
         {
           "context": "let base = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 4247,
+          "line": 3465,
           "path": "crates/sorafs_orchestrator/tests/sorafs_cli.rs",
+          "scope": "test"
+        },
+        {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
+          "line": 8,
+          "path": "crates/sorafs_orchestrator/tests/sorafs_cli/pdp.rs",
           "scope": "test"
         },
         {
@@ -2123,7 +1985,7 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 1384,
+          "line": 1274,
           "path": "integration_tests/src/sorafs_gateway_conformance.rs",
           "scope": "test"
         },
@@ -2147,19 +2009,13 @@
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 74,
+          "line": 84,
           "path": "integration_tests/tests/kotodama_examples.rs",
           "scope": "test"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 121,
-          "path": "integration_tests/tests/kotodama_examples.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 170,
+          "line": 135,
           "path": "integration_tests/tests/kotodama_examples.rs",
           "scope": "test"
         },
@@ -2177,7 +2033,7 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 19,
+          "line": 64,
           "path": "integration_tests/tests/nexus/global_commit.rs",
           "scope": "test"
         },
@@ -2213,73 +2069,73 @@
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1581,
+          "line": 1492,
           "path": "mochi/mochi-core/src/compose.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1585,
+          "line": 1496,
           "path": "mochi/mochi-core/src/compose.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1589,
+          "line": 1500,
           "path": "mochi/mochi-core/src/compose.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1593,
+          "line": 1504,
           "path": "mochi/mochi-core/src/compose.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 1597,
+          "line": 1508,
           "path": "mochi/mochi-core/src/compose.rs",
           "scope": "test"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 112,
+          "line": 105,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "test"
         },
         {
           "context": "let manifest_dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 894,
+          "line": 839,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let manifest_dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1416,
+          "line": 1300,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1571,
+          "line": 1428,
           "path": "mochi/mochi-core/src/torii/tests_part1.rs",
           "scope": "prod"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1586,
+          "line": 1442,
           "path": "mochi/mochi-core/src/torii/tests_part1.rs",
           "scope": "prod"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1601,
+          "line": 1456,
           "path": "mochi/mochi-core/src/torii/tests_part1.rs",
           "scope": "prod"
         },
         {
           "context": "let root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
-          "line": 1616,
+          "line": 1470,
           "path": "mochi/mochi-core/src/torii/tests_part1.rs",
           "scope": "prod"
         },
@@ -2294,6 +2150,12 @@
           "line": 172,
           "path": "mochi/mochi-integration/tests/supervisor.rs",
           "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "line": 121,
+          "path": "mochi/mochi-ui-egui/src/gui.rs",
+          "scope": "prod"
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
@@ -2320,14 +2182,8 @@
           "scope": "prod"
         },
         {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "line": 141,
-          "path": "mochi/mochi-ui-egui/src/gui.rs",
-          "scope": "prod"
-        },
-        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 97,
+          "line": 91,
           "path": "tools/norito_codegen_exporter/src/norito_rpc.rs",
           "scope": "tool"
         },
@@ -2357,7 +2213,7 @@
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 14594,
+          "line": 14210,
           "path": "xtask/src/main.rs",
           "scope": "tool"
         },
@@ -2387,12 +2243,6 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 7,
-          "path": "xtask/tests/android_dashboard_parity_cli.rs",
-          "scope": "test"
-        },
-        {
-          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "line": 18,
           "path": "xtask/tests/codec_rans_tables.rs",
           "scope": "test"
@@ -2411,32 +2261,8 @@
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 8,
-          "path": "xtask/tests/ministry_agenda.rs",
-          "scope": "test"
-        },
-        {
-          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "line": 14,
           "path": "xtask/tests/soradns_cli.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 8,
-          "path": "xtask/tests/sorafs_fetch_fixture.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 11,
-          "path": "xtask/tests/soranet_bug_bounty.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 12,
-          "path": "xtask/tests/soranet_gateway_billing.rs",
           "scope": "test"
         },
         {
@@ -2449,48 +2275,6 @@
           "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "line": 25,
           "path": "xtask/tests/soranet_gateway_m2.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 10,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 77,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 131,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 202,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 306,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 356,
-          "path": "xtask/tests/soranet_pop_template.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace_root = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "line": 499,
-          "path": "xtask/tests/soranet_pop_template.rs",
           "scope": "test"
         },
         {
@@ -2514,7 +2298,7 @@
       "paths": [
         {
           "context": "let cargo_net_offline = std::env::var(\"CARGO_NET_OFFLINE\")",
-          "line": 3053,
+          "line": 2867,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -2528,19 +2312,19 @@
       "paths": [
         {
           "context": "crate_name: env!(\"CARGO_PKG_NAME\"),",
-          "line": 705,
+          "line": 665,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "crate_name: env!(\"CARGO_PKG_NAME\").to_owned(),",
-          "line": 720,
+          "line": 680,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "|| identity.crate_name != env!(\"CARGO_PKG_NAME\")",
-          "line": 787,
+          "line": 744,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
@@ -2561,37 +2345,37 @@
       "paths": [
         {
           "context": "map.insert(\"version\".into(), JsonValue::from(env!(\"CARGO_PKG_VERSION\")));",
-          "line": 5955,
+          "line": 5975,
           "path": "crates/iroha/src/client.rs",
           "scope": "prod"
         },
         {
           "context": "metadata.insert(\"version\".into(), Value::from(env!(\"CARGO_PKG_VERSION\")));",
-          "line": 5770,
+          "line": 5681,
           "path": "crates/iroha_cli/src/commands/sorafs.rs",
           "scope": "prod"
         },
         {
           "context": "#[command(name = env!(\"CARGO_BIN_NAME\"), version = env!(\"CARGO_PKG_VERSION\"), author)]",
-          "line": 403,
+          "line": 435,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
         {
           "context": "let client_version = env!(\"CARGO_PKG_VERSION\");",
-          "line": 1218,
+          "line": 1270,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
         {
           "context": "&[(\"version\", env!(\"CARGO_PKG_VERSION\"))],",
-          "line": 9999,
+          "line": 10146,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "test"
         },
         {
           "context": "let expected_version = env!(\"CARGO_PKG_VERSION\");",
-          "line": 600,
+          "line": 585,
           "path": "crates/iroha_cli/tests/cli_smoke.rs",
           "scope": "test"
         },
@@ -2603,19 +2387,19 @@
         },
         {
           "context": "env!(\"CARGO_PKG_VERSION\"),",
-          "line": 1840,
+          "line": 1741,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         },
         {
           "context": "let mut build_preimage = env!(\"CARGO_PKG_VERSION\").as_bytes().to_vec();",
-          "line": 5257,
+          "line": 2400,
           "path": "crates/iroha_core/src/sumeragi/v2_runner.rs",
           "scope": "prod"
         },
         {
           "context": "metadata.insert(\"version\".into(), Value::from(env!(\"CARGO_PKG_VERSION\")));",
-          "line": 4844,
+          "line": 4838,
           "path": "crates/iroha_js_host/src/lib.rs",
           "scope": "prod"
         },
@@ -2633,25 +2417,25 @@
         },
         {
           "context": "crate_version: env!(\"CARGO_PKG_VERSION\"),",
-          "line": 706,
+          "line": 666,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "crate_version: env!(\"CARGO_PKG_VERSION\").to_owned(),",
-          "line": 721,
+          "line": 681,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "|| identity.crate_version != env!(\"CARGO_PKG_VERSION\")",
-          "line": 788,
+          "line": 745,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "version: env!(\"CARGO_PKG_VERSION\").to_owned(),",
-          "line": 5600,
+          "line": 5548,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         },
@@ -2663,13 +2447,13 @@
         },
         {
           "context": "version = env!(\"CARGO_PKG_VERSION\"),",
-          "line": 1229,
+          "line": 854,
           "path": "crates/irohad/src/main.rs",
           "scope": "prod"
         },
         {
           "context": "version = env!(\"CARGO_PKG_VERSION\"),",
-          "line": 16438,
+          "line": 14171,
           "path": "crates/irohad/src/main.rs",
           "scope": "prod"
         },
@@ -2681,7 +2465,7 @@
         },
         {
           "context": "version = env!(\"CARGO_PKG_VERSION\"),",
-          "line": 116,
+          "line": 108,
           "path": "crates/musubi/src/command.rs",
           "scope": "prod"
         },
@@ -2693,19 +2477,19 @@
         },
         {
           "context": "const SORAFS_CLI_VERSION: &str = env!(\"CARGO_PKG_VERSION\");",
-          "line": 140,
+          "line": 177,
           "path": "crates/sorafs_orchestrator/src/bin/sorafs_cli.rs",
           "scope": "prod"
         },
         {
           "context": "const VERSION: &str = env!(\"CARGO_PKG_VERSION\");",
-          "line": 75,
+          "line": 72,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "tool"
         },
         {
           "context": "tool_version: format!(\"telemetry_schema_diff {}\", env!(\"CARGO_PKG_VERSION\")),",
-          "line": 252,
+          "line": 221,
           "path": "tools/telemetry-schema-diff/src/main.rs",
           "scope": "tool"
         }
@@ -2720,7 +2504,7 @@
       "paths": [
         {
           "context": "let target_dir = resolve_target_dir(&repo_root, env::var(\"CARGO_TARGET_DIR\").ok().as_deref());",
-          "line": 4420,
+          "line": 4424,
           "path": "crates/iroha_kagami/src/localnet.rs",
           "scope": "prod"
         },
@@ -2762,31 +2546,31 @@
         },
         {
           "context": "let target = std::env::var_os(\"CARGO_TARGET_DIR\")",
-          "line": 3171,
+          "line": 2977,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         },
         {
           "context": "let target_root = env::var_os(\"CARGO_TARGET_DIR\")",
-          "line": 942,
+          "line": 880,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let target_root = env::var_os(\"CARGO_TARGET_DIR\")",
-          "line": 1455,
+          "line": 1334,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let target_root = env::var_os(\"CARGO_TARGET_DIR\")",
-          "line": 1509,
+          "line": 1380,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let target_root = env::var_os(\"CARGO_TARGET_DIR\")",
-          "line": 1563,
+          "line": 1426,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
@@ -3000,7 +2784,7 @@
         },
         {
           "context": "option_env!(\"FASTPQ_METAL_LIB\")",
-          "line": 2680,
+          "line": 2480,
           "path": "crates/fastpq_prover/src/metal.rs",
           "scope": "prod"
         }
@@ -3090,13 +2874,13 @@
         },
         {
           "context": "option_env!(\"GIT_COMMIT_HASH\").unwrap_or(\"unknown\"),",
-          "line": 1841,
+          "line": 1742,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         },
         {
           "context": "option_env!(\"GIT_COMMIT_HASH\")",
-          "line": 5259,
+          "line": 2402,
           "path": "crates/iroha_core/src/sumeragi/v2_runner.rs",
           "scope": "prod"
         }
@@ -3167,37 +2951,37 @@
         },
         {
           "context": "if let Some(home) = std::env::var_os(\"HOME\") {",
-          "line": 15389,
+          "line": 15801,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
         },
         {
           "context": "std::env::var_os(\"HOME\").map(PathBuf::from),",
-          "line": 167,
+          "line": 170,
           "path": "crates/musubi/src/cache.rs",
           "scope": "prod"
         },
         {
           "context": "std::env::var_os(\"HOME\").map(PathBuf::from),",
-          "line": 184,
+          "line": 187,
           "path": "crates/musubi/src/cache.rs",
           "scope": "prod"
         },
         {
           "context": "let root = std::env::var_os(\"HOME\").map(PathBuf::from).map(|path| {",
-          "line": 3346,
+          "line": 3214,
           "path": "crates/musubi/src/command.rs",
           "scope": "prod"
         },
         {
           "context": "std::env::var_os(\"HOME\")",
-          "line": 3358,
+          "line": 3225,
           "path": "crates/musubi/src/command.rs",
           "scope": "prod"
         },
         {
           "context": "if let Some(home) = env::var_os(\"HOME\") {",
-          "line": 2416,
+          "line": 2259,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "tool"
         }
@@ -3254,7 +3038,7 @@
       "paths": [
         {
           "context": ".or_else(|_| std::env::var(\"IROHA_ALLOW_NET\"))",
-          "line": 7865,
+          "line": 7809,
           "path": "crates/izanami/src/chaos.rs",
           "scope": "test"
         }
@@ -3312,6 +3096,19 @@
         }
       ]
     },
+    "IROHA_CONNECT_RECIPIENT_FIXTURE_STAGE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let Some(raw_stage) = env::var_os(\"IROHA_CONNECT_RECIPIENT_FIXTURE_STAGE\") else {",
+          "line": 31,
+          "path": "crates/connect_norito_bridge/src/kagemusha_bridge_tests/tests/recipient_fixture_owner.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "IROHA_DA_SPOOL_DIR": {
       "counts": {
         "test": 1
@@ -3319,7 +3116,7 @@
       "paths": [
         {
           "context": "std::env::var_os(\"IROHA_DA_SPOOL_DIR\").map(std::path::PathBuf::from)",
-          "line": 28902,
+          "line": 27429,
           "path": "crates/iroha_core/src/state.rs",
           "scope": "test"
         }
@@ -3327,39 +3124,39 @@
     },
     "IROHA_DEBUG_GENESIS_PATH": {
       "counts": {
-        "test": 3
+        "prod": 3
       },
       "paths": [
         {
           "context": "let path = env::var(\"IROHA_DEBUG_GENESIS_PATH\")",
-          "line": 4263,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
+          "line": 635,
+          "path": "crates/iroha_genesis/src/genesis_manifest_tests.rs",
+          "scope": "prod"
         },
         {
           "context": "let path = env::var(\"IROHA_DEBUG_GENESIS_PATH\")",
-          "line": 4324,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
+          "line": 683,
+          "path": "crates/iroha_genesis/src/genesis_manifest_tests.rs",
+          "scope": "prod"
         },
         {
           "context": "let path = env::var(\"IROHA_DEBUG_GENESIS_PATH\")",
-          "line": 4355,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
+          "line": 708,
+          "path": "crates/iroha_genesis/src/genesis_manifest_tests.rs",
+          "scope": "prod"
         }
       ]
     },
     "IROHA_DEBUG_SIGNED_GENESIS_PATH": {
       "counts": {
-        "test": 1
+        "prod": 1
       },
       "paths": [
         {
           "context": "let path = env::var(\"IROHA_DEBUG_SIGNED_GENESIS_PATH\")",
-          "line": 4292,
-          "path": "crates/iroha_genesis/src/lib.rs",
-          "scope": "test"
+          "line": 657,
+          "path": "crates/iroha_genesis/src/genesis_manifest_tests.rs",
+          "scope": "prod"
         }
       ]
     },
@@ -3370,7 +3167,7 @@
       "paths": [
         {
           "context": "dpn_validator_release_commit: option_env!(\"IROHA_DPN_VALIDATOR_RELEASE_COMMIT\")",
-          "line": 5604,
+          "line": 5552,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         }
@@ -3383,7 +3180,7 @@
       "paths": [
         {
           "context": "if std::env::var_os(\"IROHA_DUMP_MANIFEST_JSON\").is_some() {",
-          "line": 1245,
+          "line": 1148,
           "path": "crates/iroha_data_model/src/nexus/manifest.rs",
           "scope": "test"
         }
@@ -3442,19 +3239,19 @@
         },
         {
           "context": "option_env!(\"IROHA_GIT_COMMIT_HASH\").unwrap_or(\"unknown\"),",
-          "line": 1842,
+          "line": 1743,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         },
         {
           "context": "option_env!(\"IROHA_GIT_COMMIT_HASH\")",
-          "line": 836,
+          "line": 843,
           "path": "crates/iroha_js_host/src/lib.rs",
           "scope": "prod"
         },
         {
-          "context": "option_env!(\"IROHA_GIT_COMMIT_HASH\").unwrap_or(\"unknown\")",
-          "line": 20077,
+          "context": "iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0134, \"lib.rs\", \"embedded_source_revision_reports_the_build_marker\", \"fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3\", \"c84936224d32f0993a1bcc56d8a4730ce77b13e0d787d075cc26bf98454886ce\", \"99acc4cdc4690e608558fe80c744d98453ac35ba9a4a7bf54040b65578a3b4a2\", \"b70e88fbf75a7c8495f1161cc6fd2d32f6e5dad197ca4e038870dbbf6dd7e7d9\", 1 => { assert_eq!( embedded_source_revision(), option_env!(\"IROHA_GIT_COMMIT_HASH\").unwrap_or(\"unknown\") ); });",
+          "line": 15266,
           "path": "crates/iroha_js_host/src/lib.rs",
           "scope": "test"
         },
@@ -3466,7 +3263,7 @@
         },
         {
           "context": "const BUILD_SOURCE_ID: Option<&str> = option_env!(\"IROHA_GIT_COMMIT_HASH\");",
-          "line": 166,
+          "line": 197,
           "path": "crates/irohad/src/main.rs",
           "scope": "prod"
         }
@@ -3479,19 +3276,19 @@
       "paths": [
         {
           "context": "if std::env::var(\"IROHA_INROU_LINUX_KVM\").ok().as_deref() != Some(\"1\") {",
-          "line": 19268,
+          "line": 19801,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "|| std::env::var(\"IROHA_INROU_LINUX_KVM\").ok().as_deref() != Some(\"1\")",
-          "line": 28907,
+          "line": 29109,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "|| std::env::var(\"IROHA_INROU_LINUX_KVM\").ok().as_deref() != Some(\"1\")",
-          "line": 29068,
+          "line": 29270,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         }
@@ -3504,13 +3301,13 @@
       "paths": [
         {
           "context": "let initrd_image = std::env::var(\"IROHA_INROU_LINUX_KVM_INITRD_IMAGE\")",
-          "line": 28918,
+          "line": 29120,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "let initrd_image = std::env::var(\"IROHA_INROU_LINUX_KVM_INITRD_IMAGE\")",
-          "line": 29079,
+          "line": 29281,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         }
@@ -3523,19 +3320,19 @@
       "paths": [
         {
           "context": "if std::env::var(\"IROHA_INROU_PORTABLE\").ok().as_deref() != Some(\"1\") {",
-          "line": 19330,
+          "line": 19863,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "|| std::env::var(\"IROHA_INROU_PORTABLE\").ok().as_deref() != Some(\"1\")",
-          "line": 28529,
+          "line": 28731,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "|| std::env::var(\"IROHA_INROU_PORTABLE\").ok().as_deref() != Some(\"1\")",
-          "line": 28715,
+          "line": 28917,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         }
@@ -3548,7 +3345,7 @@
       "paths": [
         {
           "context": "portable_vm_accel_from(std::env::var(\"IROHA_INROU_PORTABLE_ACCEL\").ok().as_deref())",
-          "line": 675,
+          "line": 845,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
         }
@@ -3562,7 +3359,7 @@
       "paths": [
         {
           "context": "let initrd_image = std::env::var(\"IROHA_INROU_PORTABLE_INITRD_IMAGE\")",
-          "line": 28540,
+          "line": 28742,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
@@ -3581,7 +3378,7 @@
       "paths": [
         {
           "context": "let external_entrypoint = std::env::var(\"IROHA_INROU_PORTABLE_SMOKE_ENTRYPOINT\")",
-          "line": 28726,
+          "line": 28928,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         }
@@ -3594,7 +3391,7 @@
       "paths": [
         {
           "context": "let external_healthcheck = std::env::var(\"IROHA_INROU_PORTABLE_SMOKE_HEALTHCHECK\")",
-          "line": 28728,
+          "line": 28930,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         }
@@ -3633,7 +3430,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IROHA_METRICS_PANIC_ON_DUPLICATE\")",
-          "line": 14575,
+          "line": 12103,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         },
@@ -3665,7 +3462,7 @@
       "paths": [
         {
           "context": "let Some(raw) = std::env::var(\"IROHA_REALISTIC_30TPS_LOAD_KIND\")",
-          "line": 552,
+          "line": 622,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -3678,7 +3475,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IROHA_REALISTIC_30TPS_LOG_LEVEL\").unwrap_or_else(|_| \"WARN\".into());",
-          "line": 2911,
+          "line": 2951,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -3691,7 +3488,7 @@
       "paths": [
         {
           "context": "let manifest = std::env::var(\"IROHA_RELEASE_SOURCE_MANIFEST_SHA256\")",
-          "line": 3037,
+          "line": 2852,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -3764,67 +3561,67 @@
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 568,
+          "line": 548,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 988,
+          "line": 956,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1070,
+          "line": 1031,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1187,
+          "line": 1139,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1330,
+          "line": 1269,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1455,
+          "line": 1383,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1580,
+          "line": 1499,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1714,
+          "line": 1621,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1815,
+          "line": 1712,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 1947,
+          "line": 1832,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 2106,
+          "line": 1977,
           "path": "crates/iroha_torii/tests/contracts_call_integration.rs",
           "scope": "test"
         },
@@ -3860,37 +3657,37 @@
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 19262,
+          "line": 19795,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 19324,
+          "line": 19857,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\")",
-          "line": 28528,
+          "line": 28730,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\")",
-          "line": 28714,
+          "line": 28916,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\")",
-          "line": 28906,
+          "line": 29108,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\")",
-          "line": 29067,
+          "line": 29269,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "test"
         },
@@ -3908,13 +3705,13 @@
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 16,
+          "line": 8,
           "path": "crates/ivm/tests/zk_roots_and_vote_syscalls.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "line": 50,
+          "line": 42,
           "path": "crates/ivm/tests/zk_roots_and_vote_syscalls.rs",
           "scope": "test"
         },
@@ -3970,7 +3767,7 @@
       "paths": [
         {
           "context": "env!(\"IROHA_SCCP_BUILD_FEATURES\")",
-          "line": 632,
+          "line": 595,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         }
@@ -3983,13 +3780,13 @@
       "paths": [
         {
           "context": "build_profile: env!(\"IROHA_SCCP_BUILD_PROFILE\"),",
-          "line": 708,
+          "line": 668,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "build_profile: env!(\"IROHA_SCCP_BUILD_PROFILE\").to_owned(),",
-          "line": 723,
+          "line": 683,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         }
@@ -4002,13 +3799,13 @@
       "paths": [
         {
           "context": "target_triple: env!(\"IROHA_SCCP_BUILD_TARGET\"),",
-          "line": 709,
+          "line": 669,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "target_triple: env!(\"IROHA_SCCP_BUILD_TARGET\").to_owned(),",
-          "line": 724,
+          "line": 684,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         }
@@ -4021,13 +3818,13 @@
       "paths": [
         {
           "context": "rustc_version: env!(\"IROHA_SCCP_RUSTC_VERSION\"),",
-          "line": 710,
+          "line": 670,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         },
         {
           "context": "rustc_version: env!(\"IROHA_SCCP_RUSTC_VERSION\").to_owned(),",
-          "line": 725,
+          "line": 685,
           "path": "crates/iroha_sccp/src/bin/sccp_release_evidence.rs",
           "scope": "prod"
         }
@@ -4040,7 +3837,7 @@
       "paths": [
         {
           "context": "if std::env::var_os(\"IROHA_SKIP_BIND_CHECKS\").is_none() {",
-          "line": 8140,
+          "line": 8081,
           "path": "crates/iroha_test_network/src/lib.rs",
           "scope": "test"
         }
@@ -4066,7 +3863,7 @@
       "paths": [
         {
           "context": "env::var_os(\"IROHA_STARTUP_TRACE\").is_some()",
-          "line": 169,
+          "line": 200,
           "path": "crates/irohad/src/main.rs",
           "scope": "prod"
         }
@@ -4092,7 +3889,7 @@
       "paths": [
         {
           "context": "let raw = std::env::var(\"IROHA_TAIRA_EVIDENCE_PATH\")",
-          "line": 3082,
+          "line": 2894,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -4105,13 +3902,13 @@
       "paths": [
         {
           "context": "if std::env::var_os(\"IROHA_TAIRA_KEEP_LOCALNET\").is_some() {",
-          "line": 3127,
+          "line": 2937,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         },
         {
           "context": "if std::env::var_os(\"IROHA_TAIRA_KEEP_LOCALNET\").is_some() {",
-          "line": 3136,
+          "line": 2946,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -4124,7 +3921,7 @@
       "paths": [
         {
           "context": "let seed = std::env::var(\"IROHA_TAIRA_SIM_SEED\")",
-          "line": 701,
+          "line": 659,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -4143,7 +3940,7 @@
         },
         {
           "context": "let build_profile = std::env::var(\"IROHA_TEST_BUILD_PROFILE\")",
-          "line": 3049,
+          "line": 2863,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -4151,36 +3948,37 @@
     },
     "IROHA_TEST_CLIENT_TTL_MS": {
       "counts": {
-        "test": 5
+        "debug": 1,
+        "test": 4
       },
       "paths": [
         {
           "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
-          "line": 2890,
+          "line": 2930,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         },
         {
-          "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
-          "line": 4139,
+          "context": "sumeragi_localnet_logical_case!(#[tokio::test(flavor = \"multi_thread\", worker_threads = 4)] #[allow(clippy::too_many_lines)] async_result sumeragi_localnet_case_0004, \"permissioned_localnet_reaches_100_blocks\", \"integration_tests/tests/sumeragi_localnet_smoke.rs\", \"0ff52e3f8b6aeab7e40f03cb4f15e855051715ab544e8c1e409e512d39f6cfe0\", \"5a6ba91fb2f243fe69c0f59391b663da1a9caef847434e0a525d3ee078887f62\", \"a7aff02f4b51b4e9e5daf010e5302436e495da894d7f095db2f20a68273cf8e5\", \"9bb7628011ac2e1c5527aa2d8115b55a9c3865111fc83ee16634888970e121ba\", 6 => { init_instruction_registry(); let _guard = LOCALNET_SMOKE_GUARD .get_or_init(|| Mutex::new(())) .lock() .await; let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\"); set_env_var( \"IROHA_TEST_CLIENT_TTL_MS\", SOAK_CLIENT_TTL.as_millis().to_string(), ); let builder = NetworkBuilder::new() .with_peers(4) .with_auto_populated_trusted_peers() .with_real_genesis_keypair() .with_block_cadence(SMOKE_PIPELINE_TIME) .with_genesis_instruction(SetParameter::new(Parameter::Block( BlockParameter::MaxTransactions(nonzero!(1_u64)), ))) .with_permissioned_consensus() .with_config_layer(|layer| { layer .write([\"network\", \"transaction_gossip_period_ms\"], 200_i64) .write([\"network\", \"transaction_gossip_public_target_cap\"], 3_i64) .write( [\"network\", \"transaction_gossip_restricted_target_cap\"], 3_i64, ) .write( [\"network\", \"transaction_gossip_restricted_fallback\"], \"public_overlay\", ) .write( [\"network\", \"transaction_gossip_restricted_public_payload\"], \"forward\", ) .write([\"network\", \"p2p_post_queue_cap\"], 8192_i64) .write([\"network\", \"p2p_queue_cap_high\"], 16384_i64) .write([\"network\", \"p2p_queue_cap_low\"], 65536_i64) .write([\"network\", \"disconnect_on_post_overflow\"], false) .write( [\"sumeragi\", \"advanced\", \"pacemaker\", \"max_backoff_ms\"], 2_000_i64, ) .write( [\"sumeragi\", \"advanced\", \"pacemaker\", \"rtt_floor_multiplier\"], 1_i64, ); }); let result: Result<()> = async { let Some(network) = sandbox::start_network_async_or_skip( builder, stringify!(permissioned_localnet_reaches_100_blocks), ) .await? else { return Ok(()); }; wait_for_status_responses(&network, Duration::from_secs(30)).await?; let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let baseline_height = baseline_statuses .iter() .map(|status| status.blocks) .min() .unwrap_or_default(); let warmup_height = baseline_height.saturating_add(1); for peer in network.peers() { let message = format!(\"localnet warmup block {}\", peer.mnemonic()); peer.client() .submit::<InstructionBox>(Log::new(Level::INFO, message).into(), iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None)) .wrap_err_with(|| { format!(\"failed to submit warmup log instruction to {}\", peer.mnemonic()) })?; } wait_for_converged_height(&network, warmup_height, Duration::from_secs(45)).await?; let warmup_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let baseline_height = warmup_statuses .iter() .map(|status| status.blocks) .min() .unwrap_or_default(); let target_blocks = if cfg!(debug_assertions) { 30_u64 } else { 100_u64 }; let target_height = baseline_height.saturating_add(target_blocks); let peers = network.peers(); ensure!(!peers.is_empty(), \"network must have at least one peer\"); let peer_count = peers.len(); let sequence_key = Name::from_str(\"tx_sequence\").expect(\"tx_sequence metadata key\"); let debug_multiplier = if cfg!(debug_assertions) { 3 } else { 1 }; let timeout = scale_duration( scale_duration(network.block_cadence(), target_blocks.saturating_mul(3)) .saturating_add(Duration::from_secs(30)), debug_multiplier, ); let per_block_timeout = scale_duration( scale_duration(network.block_cadence(), 8).saturating_add(Duration::from_secs(4)), debug_multiplier, ); let start = Instant::now(); let mut next_height = baseline_height; for idx in 0..target_blocks { let peer = &peers[usize::try_from(idx).unwrap_or(0) % peer_count]; let message = format!(\"localnet block {idx} via {}\", peer.mnemonic()); let mut metadata = Metadata::default(); metadata.insert(sequence_key.clone(), idx.saturating_add(1)); peer.client() .submit_with_metadata::<InstructionBox>( Log::new(Level::INFO, message).into(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), metadata, ) .wrap_err_with(|| { format!( \"failed to submit log instruction {idx} to {}\", peer.mnemonic() ) })?; next_height = next_height.saturating_add(1); let remaining = timeout.saturating_sub(start.elapsed()); let block_timeout = if remaining < per_block_timeout { remaining } else { per_block_timeout }; let deadline = Instant::now() + block_timeout; let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); let mut last_log = Instant::now() .checked_sub(STATUS_LOG_INTERVAL) .unwrap_or_else(Instant::now); loop { match collect_statuses(&network, STATUS_POLL_TIMEOUT).await { Ok(statuses) => { let snapshot: Vec<StatusSnapshot> = statuses.iter().map(StatusSnapshot::from_status).collect(); if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL { eprintln!( \"localnet status snapshot (target_height={next_height}): {snapshot:?}\" ); last_log = Instant::now(); } last_snapshot = snapshot; let max_height = statuses .iter() .map(|status| status.blocks) .max() .unwrap_or_default(); if max_height >= next_height { break; } if Instant::now() >= deadline { return Err(eyre!( \"height failed to reach {next_height} within {:?}: last_snapshot={last_snapshot:?}\", block_timeout )); } } Err(err) => { if Instant::now() >= deadline { return Err(eyre!( \"height failed to reach {next_height} within {:?}: last_snapshot={last_snapshot:?}, last_error={err:?}\", block_timeout )); } } } sleep(Duration::from_millis(200)).await; } } let remaining = timeout.saturating_sub(start.elapsed()); let catch_up_timeout = per_block_timeout.min(remaining); if catch_up_timeout > Duration::ZERO { let deadline = Instant::now() + catch_up_timeout; let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); let mut last_log = Instant::now() .checked_sub(STATUS_LOG_INTERVAL) .unwrap_or_else(Instant::now); loop { match collect_statuses(&network, STATUS_POLL_TIMEOUT).await { Ok(statuses) => { let snapshot: Vec<StatusSnapshot> = statuses.iter().map(StatusSnapshot::from_status).collect(); if snapshot != last_snapshot || last_log.elapsed() >= STATUS_LOG_INTERVAL { eprintln!( \"localnet catch-up snapshot (target_height={target_height}): {snapshot:?}\" ); last_log = Instant::now(); } last_snapshot = snapshot; if statuses .iter() .all(|status| status.blocks >= target_height) { break; } if Instant::now() >= deadline { return Err(eyre!( \"peers failed to catch up to {target_height} within {:?}: last_snapshot={last_snapshot:?}\", catch_up_timeout )); } } Err(err) => { if Instant::now() >= deadline { return Err(eyre!( \"peers failed to catch up to {target_height} within {:?}: last_snapshot={last_snapshot:?}, last_error={err:?}\", catch_up_timeout )); } } } sleep(Duration::from_millis(200)).await; } } let elapsed = start.elapsed(); ensure!( elapsed <= timeout, \"block production exceeded bound: elapsed={:?}\", elapsed ); let after_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; ensure!( after_statuses .iter() .all(|status| status.blocks >= target_height), \"not all peers reached target height {target_height}: {after_statuses:?}\" ); network.shutdown().await; Ok(()) } .await; if let Some(previous_ttl) = previous_ttl { set_env_var(\"IROHA_TEST_CLIENT_TTL_MS\", previous_ttl); } else { remove_env_var(\"IROHA_TEST_CLIENT_TTL_MS\"); } if sandbox::handle_result(result, stringify!(permissioned_localnet_reaches_100_blocks))? .is_none() { return Ok(()); } Ok(()) });",
+          "line": 3836,
+          "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
+          "scope": "debug"
+        },
+        {
+          "context": "sumeragi_localnet_external_case_body!(\"permissioned_localnet_soak_thousands\", \"integration_tests/tests/sumeragi_localnet_smoke.rs\", \"3855264c493649be21908f940dc2b21442cc1884ed9a77bac8a73d0e9cc58611\", \"732ab8a163aa81227b79cd1f2de827ee5c8a3baa36ed0d42f82d15216811770a\", \"aa3eac5bd530d06000f9e002201285cb6009ded2fad51310f9cee980ec35f775\", \"6cedada5f33fcaf4f9df2db6373a090fa4d04339c320b14920c61f025ca4c14d\", 3 => { init_instruction_registry(); let _guard = LOCALNET_SMOKE_GUARD .get_or_init(|| Mutex::new(())) .lock() .await; let soak_block_time_ms = env_or_default(\"IROHA_SOAK_BLOCK_TIME_MS\", SOAK_BLOCK_TIME_MS); let soak_commit_time_ms = env_or_default(\"IROHA_SOAK_COMMIT_TIME_MS\", SOAK_COMMIT_TIME_MS).max(soak_block_time_ms); let soak_max_secs_per_block = env_or_default_f64(\"IROHA_SOAK_MAX_SEC_PER_BLOCK\", 1.0); let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\"); // Extend TTL so early transactions do not expire during the soak run.",
+          "line": 3842,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         },
         {
-          "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
-          "line": 4400,
+          "context": "sumeragi_localnet_external_case_body!(\"permissioned_localnet_throughput_10k_tps\", \"integration_tests/tests/sumeragi_localnet_smoke.rs\", \"9e77807dddcf6ad9c059a4771045d822e33bf692e19609379ff6cb993f7014dd\", \"f429f5f6e4916c8dd0181b37ebfa15ee68d907c1a9d814277d9566d4eb6481d5\", \"66ad97553474d17c4fd49a318a43a246c503241429451ec1c25c3a242ff60109\", \"33b8e2cd32d431cd0a873d8c75998766006c01aa5bd91f6dcb45b9b321474ad7\", 13 => { init_instruction_registry(); let _guard = LOCALNET_SMOKE_GUARD .get_or_init(|| Mutex::new(())) .lock() .await; let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\"); set_env_var( \"IROHA_TEST_CLIENT_TTL_MS\", THROUGHPUT_CLIENT_TTL.as_millis().to_string(), ); let throughput_rbc_encoding = std::env::var(\"IROHA_THROUGHPUT_RBC_ENCODING\").unwrap_or_else(|_| \"plain\".to_owned()); let throughput_rbc_data_shards = env_or_default(\"IROHA_THROUGHPUT_RBC_DATA_SHARDS\", 4); let throughput_rbc_parity_shards = env_or_default(\"IROHA_THROUGHPUT_RBC_PARITY_SHARDS\", 2); let throughput_rbc_encoding_for_config = throughput_rbc_encoding.clone(); let builder = NetworkBuilder::new() .with_peers(7) .with_auto_populated_trusted_peers() .with_real_genesis_keypair() .with_block_cadence(THROUGHPUT_PIPELINE_TIME) .with_genesis_instruction(SetParameter::new(Parameter::Block( BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)), ))) .with_permissioned_consensus() .with_config_layer(move |layer| { let layer = layer .write( [\"sumeragi\", \"advanced\", \"rbc\", \"encoding\"], throughput_rbc_encoding_for_config.as_str(), ) .write([\"network\", \"transaction_gossip_period_ms\"], 200_i64) .write([\"network\", \"transaction_gossip_public_target_cap\"], 3_i64) .write( [\"network\", \"transaction_gossip_restricted_target_cap\"], 3_i64, ) .write( [\"network\", \"transaction_gossip_restricted_fallback\"], \"public_overlay\", ) .write( [\"network\", \"transaction_gossip_restricted_public_payload\"], \"forward\", ) .write([\"network\", \"p2p_post_queue_cap\"], 8192_i64) .write([\"network\", \"p2p_queue_cap_high\"], 16384_i64) .write([\"network\", \"p2p_queue_cap_low\"], 65536_i64) .write([\"network\", \"disconnect_on_post_overflow\"], false) // Keep the generated-load run focused on consensus/network stability. The",
+          "line": 3854,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         },
         {
-          "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
-          "line": 4676,
-          "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\");",
-          "line": 5350,
+          "context": "sumeragi_localnet_external_case_body!(\"npos_localnet_throughput_10k_tps\", \"integration_tests/tests/sumeragi_localnet_smoke.rs\", \"ee81675226e66e34b4950a1f0cffa163892c2ad7016e4583d0254110d0e07376\", \"712154f252bfc5764621c9b01cc18b2326838340b72c96a563d7ca08362d8ce6\", \"0b6b90548de29d13432c5f3aa52d799e1fa1e57e0b854ceffdb62ca97c82bb4a\", \"701865c09b3470dc626135dce224feac097033413faf562ff4339cab0a669cac\", 13 => { init_instruction_registry(); let _guard = LOCALNET_SMOKE_GUARD .get_or_init(|| Mutex::new(())) .lock() .await; let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\"); set_env_var( \"IROHA_TEST_CLIENT_TTL_MS\", THROUGHPUT_CLIENT_TTL.as_millis().to_string(), ); let npos_params = SumeragiNposParameters::default(); let builder = NetworkBuilder::new() .with_peers(7) .with_auto_populated_trusted_peers() .with_real_genesis_keypair() .with_block_cadence(THROUGHPUT_PIPELINE_TIME) .with_genesis_instruction(SetParameter::new(Parameter::Block( BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)), ))) .with_genesis_instruction(SetParameter::new(Parameter::Custom( npos_params.into_custom_parameter(), ))) .with_npos_consensus() .with_config_layer(|layer| { layer .write([\"network\", \"transaction_gossip_period_ms\"], 200_i64) .write([\"network\", \"transaction_gossip_public_target_cap\"], 3_i64) .write( [\"network\", \"transaction_gossip_restricted_target_cap\"], 3_i64, ) .write( [\"network\", \"transaction_gossip_restricted_fallback\"], \"public_overlay\", ) .write( [\"network\", \"transaction_gossip_restricted_public_payload\"], \"forward\", ) .write([\"network\", \"p2p_post_queue_cap\"], 8192_i64) .write([\"network\", \"p2p_queue_cap_high\"], 16384_i64) .write([\"network\", \"p2p_queue_cap_low\"], 65536_i64) .write([\"network\", \"disconnect_on_post_overflow\"], false) // Keep the generated-load run focused on consensus/network stability. The",
+          "line": 3867,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -4193,7 +3991,7 @@
       "paths": [
         {
           "context": "if let Ok(dump_path) = env::var(\"IROHA_TEST_DUMP_GENESIS\") {",
-          "line": 15483,
+          "line": 14485,
           "path": "crates/iroha_test_network/src/lib.rs",
           "scope": "test"
         }
@@ -4206,7 +4004,7 @@
       "paths": [
         {
           "context": "if let Ok(raw) = env::var(\"IROHA_TEST_NETWORK_PARALLELISM\")",
-          "line": 48,
+          "line": 42,
           "path": "integration_tests/tests/address_canonicalisation.rs",
           "scope": "test"
         }
@@ -4220,7 +4018,7 @@
       "paths": [
         {
           "context": "if std::env::var(\"IROHA_TEST_PREBUILD_DEFAULT_EXECUTOR\")",
-          "line": 511,
+          "line": 486,
           "path": "crates/iroha_test_network/src/config.rs",
           "scope": "test"
         },
@@ -4239,7 +4037,7 @@
       "paths": [
         {
           "context": "if let Ok(raw) = env::var(\"IROHA_TEST_SERIALIZE_NETWORKS\")",
-          "line": 43,
+          "line": 37,
           "path": "integration_tests/tests/address_canonicalisation.rs",
           "scope": "test"
         },
@@ -4272,13 +4070,13 @@
       "paths": [
         {
           "context": "std::env::var_os(\"IROHA_TEST_USE_DEFAULT_EXECUTOR\")?;",
-          "line": 19154,
+          "line": 18997,
           "path": "crates/iroha_core/src/executor.rs",
           "scope": "test"
         },
         {
           "context": "std::env::var_os(\"IROHA_TEST_USE_DEFAULT_EXECUTOR\")?;",
-          "line": 279,
+          "line": 277,
           "path": "crates/iroha_core/src/executor_contract_dispatch_tests.rs",
           "scope": "prod"
         }
@@ -4291,19 +4089,19 @@
       "paths": [
         {
           "context": "if let Some(artifact_root) = std::env::var_os(\"IROHA_THROUGHPUT_ARTIFACT_DIR\") {",
-          "line": 3740,
+          "line": 3780,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         },
         {
-          "context": "if let Some(artifact_root) = std::env::var_os(\"IROHA_THROUGHPUT_ARTIFACT_DIR\") {",
-          "line": 5296,
+          "context": ".write( [\"torii\", \"preauth_allow_cidrs\"], TomlValue::Array(vec![ TomlValue::String(\"127.0.0.0/8\".into()), TomlValue::String(\"::1/128\".into()), ]), ) .write( [\"torii\", \"api_rate_limit_bypass_cidrs\"], TomlValue::Array(vec![ TomlValue::String(\"127.0.0.0/8\".into()), TomlValue::String(\"::1/128\".into()), ]), ) .write([\"torii\", \"preauth_rate_per_ip_per_sec\"], 1_000_000_i64) .write([\"torii\", \"preauth_burst_per_ip\"], 2_000_000_i64) .write([\"torii\", \"query_rate_per_authority_per_sec\"], 0_i64) .write([\"torii\", \"query_burst_per_authority\"], 0_i64) .write([\"torii\", \"tx_rate_per_authority_per_sec\"], 0_i64) .write([\"torii\", \"tx_burst_per_authority\"], 0_i64) .write([\"torii\", \"api_high_load_tx_threshold\"], 262_144_i64); if throughput_rbc_encoding_for_config == \"rs16\" { let _ = layer .write( [\"sumeragi\", \"advanced\", \"rbc\", \"data_shards\"], i64::try_from(throughput_rbc_data_shards).unwrap_or(i64::MAX), ) .write( [\"sumeragi\", \"advanced\", \"rbc\", \"parity_shards\"], i64::try_from(throughput_rbc_parity_shards).unwrap_or(i64::MAX), ); } }); let result: Result<()> = async { let Some(network) = sandbox::start_network_async_or_skip( builder, stringify!(permissioned_localnet_throughput_10k_tps), ) .await? else { return Ok(()); }; let network_dir = network.env_dir().to_path_buf(); let http = HttpClient::new(); let mut artifacts = ThroughputArtifacts::default(); let run_result: Result<()> = async { wait_for_status_responses(&network, Duration::from_secs(30)).await?; let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let baseline_non_empty = baseline_statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let baseline_approved = baseline_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or_default(); let total_blocks_default = THROUGHPUT_WARMUP_BLOCKS.saturating_add(THROUGHPUT_STEADY_BLOCKS); let total_blocks = env_or_default(\"IROHA_THROUGHPUT_TARGET_BLOCKS\", total_blocks_default).max(1); let warmup_blocks = env_or_default( \"IROHA_THROUGHPUT_WARMUP_BLOCKS\", THROUGHPUT_WARMUP_BLOCKS, ) .min(total_blocks.saturating_sub(1).max(1)); let steady_blocks_default = total_blocks.saturating_sub(warmup_blocks).max(1); let steady_blocks = env_or_default( \"IROHA_THROUGHPUT_STEADY_BLOCKS\", steady_blocks_default, ) .max(1); let total_blocks = warmup_blocks.saturating_add(steady_blocks); let submit_batch = env_or_default(\"IROHA_THROUGHPUT_SUBMIT_BATCH\", THROUGHPUT_SUBMIT_BATCH).max(1); let submit_parallelism = env_or_default(\"IROHA_THROUGHPUT_PARALLELISM\", THROUGHPUT_SUBMIT_PARALLELISM) .max(1) .min(submit_batch); let submit_parallelism = usize::try_from(submit_parallelism) .wrap_err(\"submit parallelism exceeds host limits\")?; let queue_soft_limit = env_or_default( \"IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT\", THROUGHPUT_QUEUE_SOFT_LIMIT, ); let payload_bytes = env_or_default_usize( \"IROHA_THROUGHPUT_PAYLOAD_BYTES\", THROUGHPUT_PAYLOAD_BYTES, ) .max(32); let rng_seed = env_or_default(\"IROHA_THROUGHPUT_RNG_SEED\", THROUGHPUT_RNG_SEED); let warmup_target_height = baseline_non_empty.saturating_add(warmup_blocks); let steady_target_height = warmup_target_height.saturating_add(steady_blocks); let warmup_txs = warmup_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS); let steady_txs = steady_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS); let total_txs = warmup_txs.saturating_add(steady_txs); artifacts.recipe = Some(ThroughputArtifactRecipe { peers: network.peers().len() as u64, block_time_ms: THROUGHPUT_BLOCK_TIME_MS, commit_time_ms: THROUGHPUT_COMMIT_TIME_MS, block_max_txs: THROUGHPUT_BLOCK_MAX_TXS, warmup_blocks, steady_blocks, total_blocks, warmup_txs, steady_txs, total_txs, submit_batch, submit_parallelism: submit_parallelism as u64, queue_soft_limit, payload_bytes: payload_bytes as u64, load_kind: \"log\".to_owned(), transfer_accounts: 0, transfer_initial_balance: 0, transfer_max_amount: 0, ram_lfe_email_accounts: 0, ram_lfe_email_policy: String::new(), ram_lfe_program: String::new(), rng_seed, snapshot_mode: \"disabled\".to_owned(), snapshot_create_every_ms: 0, rbc_encoding: throughput_rbc_encoding.clone(), rbc_data_shards: throughput_rbc_data_shards, rbc_parity_shards: throughput_rbc_parity_shards, }); let slo_p95_ms = env_or_default(\"IROHA_THROUGHPUT_SLO_P95_MS\", THROUGHPUT_SLO_P95_MS); let slo_p99_ms = env_or_default(\"IROHA_THROUGHPUT_SLO_P99_MS\", THROUGHPUT_SLO_P99_MS); let slo_view_change_rate = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE\", THROUGHPUT_SLO_VIEW_CHANGE_RATE_MAX, ); let slo_backpressure_rate = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE\", THROUGHPUT_SLO_BACKPRESSURE_RATE_MAX, ); let slo_queue_saturation = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC\", THROUGHPUT_SLO_QUEUE_SAT_FRAC_MAX, ); artifacts.slo = Some(ThroughputArtifactSlo { commit_p95_ms: slo_p95_ms, commit_p99_ms: slo_p99_ms, view_change_rate_max: slo_view_change_rate, backpressure_rate_max: slo_backpressure_rate, queue_saturation_max: slo_queue_saturation, }); let submit_clients: Vec<_> = network.peers().iter().map(|peer| peer.client()).collect(); ensure!( !submit_clients.is_empty(), \"network must have at least one peer\" ); eprintln!( \"localnet throughput recipe: peers={}, block_time_ms={}, commit_time_ms={}, block_max_txs={}, warmup_blocks={}, steady_blocks={}, total_blocks={}, payload_bytes={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, rng_seed={}, rbc_encoding={}, rbc_data_shards={}, rbc_parity_shards={}, baseline_non_empty={}, baseline_approved={}\", network.peers().len(), THROUGHPUT_BLOCK_TIME_MS, THROUGHPUT_COMMIT_TIME_MS, THROUGHPUT_BLOCK_MAX_TXS, warmup_blocks, steady_blocks, total_blocks, payload_bytes, submit_batch, submit_parallelism, queue_soft_limit, rng_seed, throughput_rbc_encoding, throughput_rbc_data_shards, throughput_rbc_parity_shards, baseline_non_empty, baseline_approved, ); let warmup_submit_elapsed = submit_logs( 0, warmup_txs, &network, &submit_clients, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, rng_seed, ) .await?; let mut last_progress = Instant::now(); let mut last_min_non_empty = baseline_non_empty; let mut last_log = Instant::now() .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL) .unwrap_or_else(Instant::now); let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); loop { if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await { let min_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let max_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .max() .unwrap_or_default(); if min_non_empty > last_min_non_empty { last_min_non_empty = min_non_empty; last_progress = Instant::now(); } last_snapshot = statuses .iter() .map(StatusSnapshot::from_status) .collect(); if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL { eprintln!( \"localnet throughput warmup progress (target_non_empty={warmup_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}\" ); last_log = Instant::now(); } if statuses .iter() .all(|status| status.blocks_non_empty >= warmup_target_height) { break; } } if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD { return Err(eyre!( \"localnet throughput warmup stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={warmup_target_height}): last_snapshot={last_snapshot:?}\", THROUGHPUT_STALL_THRESHOLD )); } sleep(SOAK_STATUS_POLL_INTERVAL).await; } let warmup_metrics = collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?; let steady_start_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?; let steady_start_approved = steady_start_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or(baseline_approved); let steady_start = Instant::now(); let steady_submit_elapsed = submit_logs( warmup_txs, steady_txs, &network, &submit_clients, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, rng_seed, ) .await?; let mut samples: Vec<ThroughputSample> = Vec::new(); let mut last_progress = Instant::now(); let mut last_min_non_empty = warmup_target_height; let mut last_log = Instant::now() .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL) .unwrap_or_else(Instant::now); let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); loop { if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await { let sumeragi_statuses = collect_sumeragi_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?; let min_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let max_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .max() .unwrap_or_default(); if min_non_empty > last_min_non_empty { last_min_non_empty = min_non_empty; last_progress = Instant::now(); } let status_snapshots: Vec<StatusSnapshot> = statuses .iter() .map(StatusSnapshot::from_status) .collect(); let sumeragi_snapshots: Vec<SumeragiStatusSnapshot> = sumeragi_statuses .iter() .map(SumeragiStatusSnapshot::from_status) .collect(); let timestamp_ms = SystemTime::now() .duration_since(UNIX_EPOCH) .unwrap_or_default() .as_millis(); samples.push(ThroughputSample { phase: None, timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX), statuses: status_snapshots.clone(), sumeragi: sumeragi_snapshots, }); last_snapshot = status_snapshots; if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL { eprintln!( \"localnet throughput steady progress (target_non_empty={steady_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}\" ); last_log = Instant::now(); } if statuses .iter() .all(|status| status.blocks_non_empty >= steady_target_height) { break; } } if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD { return Err(eyre!( \"localnet throughput stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={steady_target_height}): last_snapshot={last_snapshot:?}\", THROUGHPUT_STALL_THRESHOLD )); } sleep(THROUGHPUT_SAMPLE_INTERVAL).await; } let steady_elapsed = steady_start.elapsed(); let after_statuses = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await?; let after_metrics = collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?; ensure!( after_statuses .iter() .all(|status| status.blocks_non_empty >= steady_target_height), \"not all peers reached target non-empty height {steady_target_height}: {after_statuses:?}\" ); let max_commit_time_ms = after_statuses .iter() .map(|status| status.commit_time_ms) .max() .unwrap_or_default(); let max_commit_time_allowed = THROUGHPUT_COMMIT_TIME_MS .saturating_mul(THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER); let mut min_commit_time_ms = u64::MAX; let mut sum_commit_time_ms = 0_u128; for status in &after_statuses { let value = status.commit_time_ms; min_commit_time_ms = min_commit_time_ms.min(value); sum_commit_time_ms = sum_commit_time_ms.saturating_add(u128::from(value)); } let avg_commit_time_ms = if after_statuses.is_empty() { 0_u64 } else { (sum_commit_time_ms / u128::from(after_statuses.len() as u64)) as u64 }; let min_commit_time_ms = if min_commit_time_ms == u64::MAX { 0_u64 } else { min_commit_time_ms }; let (commit_p95_ms, commit_p99_ms, commit_hist_count) = commit_time_quantiles(&warmup_metrics, &after_metrics); let commit_p95_ms = commit_p95_ms.unwrap_or_default(); let commit_p99_ms = commit_p99_ms.unwrap_or_default(); let committed_approved = after_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or(steady_start_approved) .saturating_sub(steady_start_approved); let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 { committed_approved as f64 / steady_elapsed.as_secs_f64() } else { 0.0 }; let submitted_tps = if steady_submit_elapsed.as_secs_f64() > 0.0 { steady_txs as f64 / steady_submit_elapsed.as_secs_f64() } else { 0.0 }; let (view_change_avg, view_change_max) = rate_summary( steady_start_statuses .iter() .map(|status| u64::from(status.view_changes)) .collect::<Vec<u64>>() .as_slice(), after_statuses .iter() .map(|status| u64::from(status.view_changes)) .collect::<Vec<u64>>() .as_slice(), steady_elapsed, ); let (backpressure_avg, backpressure_max) = rate_summary( warmup_metrics .iter() .map(|snapshot| { parse_prom_counter( &snapshot.payload, \"sumeragi_pacemaker_backpressure_deferrals_total\", ) .expect(\"metrics must expose pacemaker backpressure counter\") }) .collect::<Vec<u64>>() .as_slice(), after_metrics .iter() .map(|snapshot| { parse_prom_counter( &snapshot.payload, \"sumeragi_pacemaker_backpressure_deferrals_total\", ) .expect(\"metrics must expose pacemaker backpressure counter\") }) .collect::<Vec<u64>>() .as_slice(), steady_elapsed, ); let mut saturated_samples = 0_u64; let mut total_samples = 0_u64; let mut max_queue_depth = 0_u64; for sample in &samples { for status in &sample.sumeragi { total_samples = total_samples.saturating_add(1); if status.tx_queue_saturated { saturated_samples = saturated_samples.saturating_add(1); } max_queue_depth = max_queue_depth.max(status.tx_queue_depth); } } let queue_saturated_frac = if total_samples > 0 { saturated_samples as f64 / total_samples as f64 } else { 0.0 }; let metrics = ThroughputArtifactMetrics { submitted_tps, committed_tps, commit_p95_ms, commit_p99_ms, commit_hist_count, commit_time_ms_min: min_commit_time_ms, commit_time_ms_avg: avg_commit_time_ms, commit_time_ms_max: max_commit_time_ms, view_change_rate_avg: view_change_avg, view_change_rate_max: view_change_max, backpressure_rate_avg: backpressure_avg, backpressure_rate_max: backpressure_max, queue_saturated_frac, max_queue_depth, steady_elapsed_ms: steady_elapsed.as_millis() as u64, warmup_submit_elapsed_ms: warmup_submit_elapsed.as_millis() as u64, steady_submit_elapsed_ms: steady_submit_elapsed.as_millis() as u64, }; artifacts.metrics = Some(metrics); artifacts.samples = samples; artifacts.warmup_metrics = warmup_metrics; artifacts.after_metrics = after_metrics; eprintln!( \"localnet throughput metrics: peers={}, warmup_blocks={}, steady_blocks={}, warmup_txs={}, steady_txs={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, payload_bytes={}, warmup_submit_elapsed={:?}, steady_submit_elapsed={:?}, steady_elapsed={:?}, submitted_tps={:.2}, committed_tps={:.2}, commit_hist_count={}, commit_time_ms(min/avg/max/p95/p99)={}/{}/{}/{}/{}, view_change_rate(avg/max)={:.4}/{:.4}, backpressure_rate(avg/max)={:.4}/{:.4}, queue_saturated_frac={:.2}, max_queue_depth={}\", network.peers().len(), warmup_blocks, steady_blocks, warmup_txs, steady_txs, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, warmup_submit_elapsed, steady_submit_elapsed, steady_elapsed, submitted_tps, committed_tps, commit_hist_count, min_commit_time_ms, avg_commit_time_ms, max_commit_time_ms, commit_p95_ms, commit_p99_ms, view_change_avg, view_change_max, backpressure_avg, backpressure_max, queue_saturated_frac, max_queue_depth, ); ensure!( max_commit_time_ms <= max_commit_time_allowed, \"commit time exceeded target: max_commit_time_ms={max_commit_time_ms}, allowed={max_commit_time_allowed}\", ); if commit_hist_count > 0 { ensure!( commit_p95_ms <= slo_p95_ms, \"p95 commit time exceeded SLO: p95_ms={commit_p95_ms}, slo_p95_ms={slo_p95_ms}\", ); ensure!( commit_p99_ms <= slo_p99_ms, \"p99 commit time exceeded SLO: p99_ms={commit_p99_ms}, slo_p99_ms={slo_p99_ms}\", ); } if slo_view_change_rate > 0.0 { ensure!( view_change_max <= slo_view_change_rate, \"view change rate exceeded SLO: max_rate={view_change_max:.4}, slo_rate={slo_view_change_rate:.4}\", ); } if slo_backpressure_rate > 0.0 { ensure!( backpressure_max <= slo_backpressure_rate, \"backpressure deferral rate exceeded SLO: max_rate={backpressure_max:.4}, slo_rate={slo_backpressure_rate:.4}\", ); } if slo_queue_saturation > 0.0 { ensure!( queue_saturated_frac <= slo_queue_saturation, \"queue saturation exceeded SLO: fraction={queue_saturated_frac:.2}, slo={slo_queue_saturation:.2}\", ); } Ok(()) } .await; if let Err(err) = &run_result { artifacts.error = Some(err.to_string()); } if let Some(artifact_root) = std::env::var_os(\"IROHA_THROUGHPUT_ARTIFACT_DIR\") { let root = PathBuf::from(artifact_root); let peer_logs: Vec<PeerLogInfo> = network .peers() .iter() .enumerate() .map(|(index, peer)| PeerLogInfo { index: index as u64, mnemonic: peer.mnemonic().to_string(), stdout_log: peer .latest_stdout_log_path() .map(|path| path.to_string_lossy().to_string()), stderr_log: peer .latest_stderr_log_path() .map(|path| path.to_string_lossy().to_string()), }) .collect(); if let Err(err) = write_throughput_artifacts(&root, &network_dir, &peer_logs, &artifacts) { eprintln!(\"throughput artifact write failed: {err:?}\"); } } network.shutdown().await; run_result } .await; if let Some(previous_ttl) = previous_ttl { set_env_var(\"IROHA_TEST_CLIENT_TTL_MS\", previous_ttl); } else { remove_env_var(\"IROHA_TEST_CLIENT_TTL_MS\"); } if sandbox::handle_result(result, stringify!(permissioned_localnet_throughput_10k_tps))? .is_none() { return Ok(()); } Ok(()) })",
+          "line": 3859,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         },
         {
-          "context": "if let Some(artifact_root) = std::env::var_os(\"IROHA_THROUGHPUT_ARTIFACT_DIR\") {",
-          "line": 5936,
+          "context": ".write( [\"torii\", \"preauth_allow_cidrs\"], TomlValue::Array(vec![ TomlValue::String(\"127.0.0.0/8\".into()), TomlValue::String(\"::1/128\".into()), ]), ) .write( [\"torii\", \"api_rate_limit_bypass_cidrs\"], TomlValue::Array(vec![ TomlValue::String(\"127.0.0.0/8\".into()), TomlValue::String(\"::1/128\".into()), ]), ) .write([\"torii\", \"preauth_rate_per_ip_per_sec\"], 1_000_000_i64) .write([\"torii\", \"preauth_burst_per_ip\"], 2_000_000_i64) .write([\"torii\", \"query_rate_per_authority_per_sec\"], 0_i64) .write([\"torii\", \"query_burst_per_authority\"], 0_i64) .write([\"torii\", \"tx_rate_per_authority_per_sec\"], 0_i64) .write([\"torii\", \"tx_burst_per_authority\"], 0_i64) .write([\"torii\", \"api_high_load_tx_threshold\"], 262_144_i64); }); let result: Result<()> = async { let Some(network) = sandbox::start_network_async_or_skip( builder, stringify!(npos_localnet_throughput_10k_tps), ) .await? else { return Ok(()); }; let network_dir = network.env_dir().to_path_buf(); let http = HttpClient::new(); let mut artifacts = ThroughputArtifacts::default(); let run_result: Result<()> = async { wait_for_status_responses(&network, Duration::from_secs(30)).await?; let baseline_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let baseline_non_empty = baseline_statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let baseline_approved = baseline_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or_default(); let total_blocks_default = THROUGHPUT_WARMUP_BLOCKS.saturating_add(THROUGHPUT_STEADY_BLOCKS); let total_blocks = env_or_default(\"IROHA_THROUGHPUT_TARGET_BLOCKS\", total_blocks_default).max(1); let warmup_blocks = env_or_default( \"IROHA_THROUGHPUT_WARMUP_BLOCKS\", THROUGHPUT_WARMUP_BLOCKS, ) .min(total_blocks.saturating_sub(1).max(1)); let steady_blocks_default = total_blocks.saturating_sub(warmup_blocks).max(1); let steady_blocks = env_or_default(\"IROHA_THROUGHPUT_STEADY_BLOCKS\", steady_blocks_default) .max(1); let total_blocks = warmup_blocks.saturating_add(steady_blocks); let submit_batch = env_or_default(\"IROHA_THROUGHPUT_SUBMIT_BATCH\", THROUGHPUT_SUBMIT_BATCH).max(1); let submit_parallelism = env_or_default(\"IROHA_THROUGHPUT_PARALLELISM\", THROUGHPUT_SUBMIT_PARALLELISM) .max(1) .min(submit_batch); let submit_parallelism = usize::try_from(submit_parallelism) .wrap_err(\"submit parallelism exceeds host limits\")?; let queue_soft_limit = env_or_default( \"IROHA_THROUGHPUT_QUEUE_SOFT_LIMIT\", THROUGHPUT_QUEUE_SOFT_LIMIT, ); let payload_bytes = env_or_default_usize( \"IROHA_THROUGHPUT_PAYLOAD_BYTES\", THROUGHPUT_PAYLOAD_BYTES, ) .max(32); let rng_seed = env_or_default(\"IROHA_THROUGHPUT_RNG_SEED\", THROUGHPUT_RNG_SEED); let warmup_target_height = baseline_non_empty.saturating_add(warmup_blocks); let steady_target_height = warmup_target_height.saturating_add(steady_blocks); let warmup_txs = warmup_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS); let steady_txs = steady_blocks.saturating_mul(THROUGHPUT_BLOCK_MAX_TXS); let total_txs = warmup_txs.saturating_add(steady_txs); artifacts.recipe = Some(ThroughputArtifactRecipe { peers: network.peers().len() as u64, block_time_ms: THROUGHPUT_BLOCK_TIME_MS, commit_time_ms: THROUGHPUT_COMMIT_TIME_MS, block_max_txs: THROUGHPUT_BLOCK_MAX_TXS, warmup_blocks, steady_blocks, total_blocks, warmup_txs, steady_txs, total_txs, submit_batch, submit_parallelism: submit_parallelism as u64, queue_soft_limit, payload_bytes: payload_bytes as u64, load_kind: \"log\".to_owned(), transfer_accounts: 0, transfer_initial_balance: 0, transfer_max_amount: 0, ram_lfe_email_accounts: 0, ram_lfe_email_policy: String::new(), ram_lfe_program: String::new(), rng_seed, snapshot_mode: \"disabled\".to_owned(), snapshot_create_every_ms: 0, rbc_encoding: \"plain\".to_owned(), rbc_data_shards: 4, rbc_parity_shards: 2, }); let slo_p95_ms = env_or_default(\"IROHA_THROUGHPUT_SLO_P95_MS\", THROUGHPUT_NPOS_SLO_P95_MS); let slo_p99_ms = env_or_default(\"IROHA_THROUGHPUT_SLO_P99_MS\", THROUGHPUT_NPOS_SLO_P99_MS); let slo_view_change_rate = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE\", THROUGHPUT_NPOS_SLO_VIEW_CHANGE_RATE_MAX, ); let slo_backpressure_rate = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE\", THROUGHPUT_NPOS_SLO_BACKPRESSURE_RATE_MAX, ); let slo_queue_saturation = env_or_default_f64( \"IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC\", THROUGHPUT_NPOS_SLO_QUEUE_SAT_FRAC_MAX, ); artifacts.slo = Some(ThroughputArtifactSlo { commit_p95_ms: slo_p95_ms, commit_p99_ms: slo_p99_ms, view_change_rate_max: slo_view_change_rate, backpressure_rate_max: slo_backpressure_rate, queue_saturation_max: slo_queue_saturation, }); let submit_clients: Vec<_> = network.peers().iter().map(|peer| peer.client()).collect(); ensure!( !submit_clients.is_empty(), \"network must have at least one peer\" ); eprintln!( \"localnet throughput recipe: peers={}, block_time_ms={}, commit_time_ms={}, block_max_txs={}, warmup_blocks={}, steady_blocks={}, total_blocks={}, payload_bytes={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, rng_seed={}, baseline_non_empty={}, baseline_approved={}\", network.peers().len(), THROUGHPUT_BLOCK_TIME_MS, THROUGHPUT_COMMIT_TIME_MS, THROUGHPUT_BLOCK_MAX_TXS, warmup_blocks, steady_blocks, total_blocks, payload_bytes, submit_batch, submit_parallelism, queue_soft_limit, rng_seed, baseline_non_empty, baseline_approved, ); let warmup_submit_elapsed = submit_logs( 0, warmup_txs, &network, &submit_clients, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, rng_seed, ) .await?; let mut last_progress = Instant::now(); let mut last_min_non_empty = baseline_non_empty; let mut last_log = Instant::now() .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL) .unwrap_or_else(Instant::now); let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); loop { if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await { let min_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let max_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .max() .unwrap_or_default(); last_snapshot = statuses .iter() .map(StatusSnapshot::from_status) .collect(); if min_non_empty >= warmup_target_height { break; } if min_non_empty > last_min_non_empty { last_min_non_empty = min_non_empty; last_progress = Instant::now(); } if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL { last_log = Instant::now(); eprintln!( \"localnet throughput warmup progress (target_non_empty={warmup_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}\" ); } } if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD { bail!( \"localnet throughput warmup stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={warmup_target_height}): last_snapshot={last_snapshot:?}\", THROUGHPUT_STALL_THRESHOLD ); } sleep(THROUGHPUT_SAMPLE_INTERVAL).await; } let warmup_metrics = collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?; let steady_start_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let steady_submit_elapsed = submit_logs( warmup_txs, steady_txs, &network, &submit_clients, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, rng_seed, ) .await?; let steady_start = Instant::now(); let mut samples: Vec<ThroughputSample> = Vec::new(); let mut last_progress = Instant::now(); let mut last_min_non_empty = warmup_target_height; let mut last_log = Instant::now() .checked_sub(THROUGHPUT_PROGRESS_LOG_INTERVAL) .unwrap_or_else(Instant::now); let mut last_snapshot: Vec<StatusSnapshot> = Vec::new(); loop { if let Ok(statuses) = collect_statuses(&network, SOAK_STATUS_POLL_TIMEOUT).await { let min_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .min() .unwrap_or_default(); let max_non_empty = statuses .iter() .map(|status| status.blocks_non_empty) .max() .unwrap_or_default(); last_snapshot = statuses .iter() .map(StatusSnapshot::from_status) .collect(); if min_non_empty >= steady_target_height { break; } if min_non_empty > last_min_non_empty { last_min_non_empty = min_non_empty; last_progress = Instant::now(); } if last_log.elapsed() >= THROUGHPUT_PROGRESS_LOG_INTERVAL { last_log = Instant::now(); eprintln!( \"localnet throughput steady progress (target_non_empty={steady_target_height}, min_non_empty={min_non_empty}, max_non_empty={max_non_empty}): {last_snapshot:?}\" ); } } if last_progress.elapsed() >= THROUGHPUT_STALL_THRESHOLD { bail!( \"localnet throughput stalled for {:?} (min_non_empty={last_min_non_empty}, target_non_empty={steady_target_height}): last_snapshot={last_snapshot:?}\", THROUGHPUT_STALL_THRESHOLD ); } let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let sumeragi = collect_sumeragi_statuses(&network, STATUS_POLL_TIMEOUT).await?; let status_snapshots: Vec<StatusSnapshot> = statuses.iter().map(StatusSnapshot::from_status).collect(); let sumeragi_snapshots: Vec<SumeragiStatusSnapshot> = sumeragi .iter() .map(SumeragiStatusSnapshot::from_status) .collect(); let timestamp_ms = SystemTime::now() .duration_since(UNIX_EPOCH) .unwrap_or_default() .as_millis(); samples.push(ThroughputSample { phase: None, timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(u64::MAX), statuses: status_snapshots, sumeragi: sumeragi_snapshots, }); sleep(THROUGHPUT_SAMPLE_INTERVAL).await; } let steady_elapsed = steady_start.elapsed(); let after_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?; let after_metrics = collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?; let max_commit_time_ms = after_statuses .iter() .map(|status| status.commit_time_ms) .max() .unwrap_or_default(); let max_commit_time_allowed = THROUGHPUT_COMMIT_TIME_MS .saturating_mul(THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER); let mut min_commit_time_ms = u64::MAX; let mut sum_commit_time_ms = 0_u128; for status in &after_statuses { let value = status.commit_time_ms; min_commit_time_ms = min_commit_time_ms.min(value); sum_commit_time_ms = sum_commit_time_ms.saturating_add(u128::from(value)); } let avg_commit_time_ms = if after_statuses.is_empty() { 0_u64 } else { (sum_commit_time_ms / u128::from(after_statuses.len() as u64)) as u64 }; let min_commit_time_ms = if min_commit_time_ms == u64::MAX { 0_u64 } else { min_commit_time_ms }; let (commit_p95_ms, commit_p99_ms, commit_hist_count) = commit_time_quantiles(&warmup_metrics, &after_metrics); let commit_p95_ms = commit_p95_ms.unwrap_or_default(); let commit_p99_ms = commit_p99_ms.unwrap_or_default(); let steady_approved = after_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or_default() .saturating_sub( steady_start_statuses .iter() .map(|status| status.txs_approved) .min() .unwrap_or_default(), ); let committed_approved = steady_approved.saturating_sub(baseline_approved); let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 { committed_approved as f64 / steady_elapsed.as_secs_f64() } else { 0.0 }; let submitted_tps = if steady_submit_elapsed.as_secs_f64() > 0.0 { steady_txs as f64 / steady_submit_elapsed.as_secs_f64() } else { 0.0 }; let (view_change_avg, view_change_max) = rate_summary( steady_start_statuses .iter() .map(|status| u64::from(status.view_changes)) .collect::<Vec<u64>>() .as_slice(), after_statuses .iter() .map(|status| u64::from(status.view_changes)) .collect::<Vec<u64>>() .as_slice(), steady_elapsed, ); let (backpressure_avg, backpressure_max) = rate_summary( warmup_metrics .iter() .map(|snapshot| { parse_prom_counter( &snapshot.payload, \"sumeragi_pacemaker_backpressure_deferrals_total\", ) .expect(\"metrics must expose pacemaker backpressure counter\") }) .collect::<Vec<u64>>() .as_slice(), after_metrics .iter() .map(|snapshot| { parse_prom_counter( &snapshot.payload, \"sumeragi_pacemaker_backpressure_deferrals_total\", ) .expect(\"metrics must expose pacemaker backpressure counter\") }) .collect::<Vec<u64>>() .as_slice(), steady_elapsed, ); let mut saturated_samples = 0_u64; let mut total_samples = 0_u64; let mut max_queue_depth = 0_u64; for sample in &samples { for status in &sample.sumeragi { total_samples = total_samples.saturating_add(1); if status.tx_queue_saturated { saturated_samples = saturated_samples.saturating_add(1); } max_queue_depth = max_queue_depth.max(status.tx_queue_depth); } } let queue_saturated_frac = if total_samples > 0 { saturated_samples as f64 / total_samples as f64 } else { 0.0 }; let metrics = ThroughputArtifactMetrics { submitted_tps, committed_tps, commit_p95_ms, commit_p99_ms, commit_hist_count, commit_time_ms_min: min_commit_time_ms, commit_time_ms_avg: avg_commit_time_ms, commit_time_ms_max: max_commit_time_ms, view_change_rate_avg: view_change_avg, view_change_rate_max: view_change_max, backpressure_rate_avg: backpressure_avg, backpressure_rate_max: backpressure_max, queue_saturated_frac, max_queue_depth, steady_elapsed_ms: steady_elapsed.as_millis() as u64, warmup_submit_elapsed_ms: warmup_submit_elapsed.as_millis() as u64, steady_submit_elapsed_ms: steady_submit_elapsed.as_millis() as u64, }; artifacts.metrics = Some(metrics); artifacts.samples = samples; artifacts.warmup_metrics = warmup_metrics; artifacts.after_metrics = after_metrics; eprintln!( \"localnet throughput metrics: peers={}, warmup_blocks={}, steady_blocks={}, warmup_txs={}, steady_txs={}, submit_batch={}, submit_parallelism={}, queue_soft_limit={}, payload_bytes={}, warmup_submit_elapsed={:?}, steady_submit_elapsed={:?}, steady_elapsed={:?}, submitted_tps={:.2}, committed_tps={:.2}, commit_hist_count={}, commit_time_ms(min/avg/max/p95/p99)={}/{}/{}/{}/{}, view_change_rate(avg/max)={:.4}/{:.4}, backpressure_rate(avg/max)={:.4}/{:.4}, queue_saturated_frac={:.2}, max_queue_depth={}\", network.peers().len(), warmup_blocks, steady_blocks, warmup_txs, steady_txs, submit_batch, submit_parallelism, queue_soft_limit, payload_bytes, warmup_submit_elapsed, steady_submit_elapsed, steady_elapsed, submitted_tps, committed_tps, commit_hist_count, min_commit_time_ms, avg_commit_time_ms, max_commit_time_ms, commit_p95_ms, commit_p99_ms, view_change_avg, view_change_max, backpressure_avg, backpressure_max, queue_saturated_frac, max_queue_depth, ); ensure!( max_commit_time_ms <= max_commit_time_allowed, \"commit time exceeded target: max_commit_time_ms={max_commit_time_ms}, allowed={max_commit_time_allowed}\", ); if commit_hist_count > 0 { ensure!( commit_p95_ms <= slo_p95_ms, \"p95 commit time exceeded SLO: p95_ms={commit_p95_ms}, slo_p95_ms={slo_p95_ms}\", ); ensure!( commit_p99_ms <= slo_p99_ms, \"p99 commit time exceeded SLO: p99_ms={commit_p99_ms}, slo_p99_ms={slo_p99_ms}\", ); } if slo_view_change_rate > 0.0 { ensure!( view_change_max <= slo_view_change_rate, \"view change rate exceeded SLO: max_rate={view_change_max:.4}, slo_rate={slo_view_change_rate:.4}\", ); } if slo_backpressure_rate > 0.0 { ensure!( backpressure_max <= slo_backpressure_rate, \"backpressure deferral rate exceeded SLO: max_rate={backpressure_max:.4}, slo_rate={slo_backpressure_rate:.4}\", ); } if slo_queue_saturation > 0.0 { ensure!( queue_saturated_frac <= slo_queue_saturation, \"queue saturation exceeded SLO: fraction={queue_saturated_frac:.2}, slo={slo_queue_saturation:.2}\", ); } Ok(()) } .await; if let Err(err) = &run_result { artifacts.error = Some(err.to_string()); } if let Some(artifact_root) = std::env::var_os(\"IROHA_THROUGHPUT_ARTIFACT_DIR\") { let root = PathBuf::from(artifact_root); let peer_logs: Vec<PeerLogInfo> = network .peers() .iter() .enumerate() .map(|(index, peer)| PeerLogInfo { index: index as u64, mnemonic: peer.mnemonic().to_string(), stdout_log: peer .latest_stdout_log_path() .map(|path| path.to_string_lossy().to_string()), stderr_log: peer .latest_stderr_log_path() .map(|path| path.to_string_lossy().to_string()), }) .collect(); if let Err(err) = write_throughput_artifacts(&root, &network_dir, &peer_logs, &artifacts) { eprintln!(\"throughput artifact write failed: {err:?}\"); } } network.shutdown().await; run_result } .await; if let Some(previous_ttl) = previous_ttl { set_env_var(\"IROHA_TEST_CLIENT_TTL_MS\", previous_ttl); } else { remove_env_var(\"IROHA_TEST_CLIENT_TTL_MS\"); } if sandbox::handle_result(result, stringify!(npos_localnet_throughput_10k_tps))?.is_none() { return Ok(()); } Ok(()) })",
+          "line": 3872,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -4316,7 +4114,7 @@
       "paths": [
         {
           "context": "if let Ok(delay) = std::env::var(\"IROHA_THROUGHPUT_DELAY_MS\") {",
-          "line": 501,
+          "line": 571,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -4328,8 +4126,8 @@
       },
       "paths": [
         {
-          "context": "std::env::var(\"IROHA_THROUGHPUT_RBC_ENCODING\").unwrap_or_else(|_| \"plain\".to_owned());",
-          "line": 4682,
+          "context": "sumeragi_localnet_external_case_body!(\"permissioned_localnet_throughput_10k_tps\", \"integration_tests/tests/sumeragi_localnet_smoke.rs\", \"9e77807dddcf6ad9c059a4771045d822e33bf692e19609379ff6cb993f7014dd\", \"f429f5f6e4916c8dd0181b37ebfa15ee68d907c1a9d814277d9566d4eb6481d5\", \"66ad97553474d17c4fd49a318a43a246c503241429451ec1c25c3a242ff60109\", \"33b8e2cd32d431cd0a873d8c75998766006c01aa5bd91f6dcb45b9b321474ad7\", 13 => { init_instruction_registry(); let _guard = LOCALNET_SMOKE_GUARD .get_or_init(|| Mutex::new(())) .lock() .await; let previous_ttl = std::env::var_os(\"IROHA_TEST_CLIENT_TTL_MS\"); set_env_var( \"IROHA_TEST_CLIENT_TTL_MS\", THROUGHPUT_CLIENT_TTL.as_millis().to_string(), ); let throughput_rbc_encoding = std::env::var(\"IROHA_THROUGHPUT_RBC_ENCODING\").unwrap_or_else(|_| \"plain\".to_owned()); let throughput_rbc_data_shards = env_or_default(\"IROHA_THROUGHPUT_RBC_DATA_SHARDS\", 4); let throughput_rbc_parity_shards = env_or_default(\"IROHA_THROUGHPUT_RBC_PARITY_SHARDS\", 2); let throughput_rbc_encoding_for_config = throughput_rbc_encoding.clone(); let builder = NetworkBuilder::new() .with_peers(7) .with_auto_populated_trusted_peers() .with_real_genesis_keypair() .with_block_cadence(THROUGHPUT_PIPELINE_TIME) .with_genesis_instruction(SetParameter::new(Parameter::Block( BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)), ))) .with_permissioned_consensus() .with_config_layer(move |layer| { let layer = layer .write( [\"sumeragi\", \"advanced\", \"rbc\", \"encoding\"], throughput_rbc_encoding_for_config.as_str(), ) .write([\"network\", \"transaction_gossip_period_ms\"], 200_i64) .write([\"network\", \"transaction_gossip_public_target_cap\"], 3_i64) .write( [\"network\", \"transaction_gossip_restricted_target_cap\"], 3_i64, ) .write( [\"network\", \"transaction_gossip_restricted_fallback\"], \"public_overlay\", ) .write( [\"network\", \"transaction_gossip_restricted_public_payload\"], \"forward\", ) .write([\"network\", \"p2p_post_queue_cap\"], 8192_i64) .write([\"network\", \"p2p_queue_cap_high\"], 16384_i64) .write([\"network\", \"p2p_queue_cap_low\"], 65536_i64) .write([\"network\", \"disconnect_on_post_overflow\"], false) // Keep the generated-load run focused on consensus/network stability. The",
+          "line": 3854,
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
           "scope": "test"
         }
@@ -4342,7 +4140,7 @@
       "paths": [
         {
           "context": "|| std::env::var(\"IROHA_TORII_ALLOW_LIVE_ASSET_HOLDER_AGGREGATE\")",
-          "line": 72021,
+          "line": 54957,
           "path": "crates/iroha_torii/src/routing.rs",
           "scope": "test"
         }
@@ -4355,7 +4153,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IROHA_TORII_LOCAL_READ_FANOUT_COORDINATOR\")",
-          "line": 2590,
+          "line": 2389,
           "path": "crates/iroha_torii/src/lib.rs",
           "scope": "prod"
         }
@@ -4400,13 +4198,13 @@
       "paths": [
         {
           "context": "if let Some(env_tokens) = std::env::var_os(\"IROHA_TORII_OPENAPI_TOKENS\") {",
-          "line": 14238,
+          "line": 13875,
           "path": "xtask/src/main.rs",
           "scope": "tool"
         },
         {
           "context": "token_header = std::env::var(\"IROHA_TORII_OPENAPI_TOKENS\")",
-          "line": 14292,
+          "line": 13923,
           "path": "xtask/src/main.rs",
           "scope": "tool"
         }
@@ -4419,7 +4217,7 @@
       "paths": [
         {
           "context": "let Ok(raw) = std::env::var(\"IROHA_TORII_PUBLIC_DATASPACE_UPSTREAMS\") else {",
-          "line": 2549,
+          "line": 2348,
           "path": "crates/iroha_torii/src/lib.rs",
           "scope": "prod"
         }
@@ -4438,25 +4236,6 @@
         }
       ]
     },
-    "IVM_BIN": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let ivm_bin = env::var(\"IVM_BIN\")",
-          "line": 64,
-          "path": "integration_tests/tests/kotodama_examples.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let ivm_bin = env::var(\"IVM_BIN\")",
-          "line": 160,
-          "path": "integration_tests/tests/kotodama_examples.rs",
-          "scope": "test"
-        }
-      ]
-    },
     "IVM_COMPILER_DEBUG": {
       "counts": {
         "test": 1
@@ -4464,7 +4243,7 @@
       "paths": [
         {
           "context": "if cfg!(any(test, debug_assertions)) && std::env::var_os(\"IVM_COMPILER_DEBUG\").is_some() {",
-          "line": 18336,
+          "line": 17262,
           "path": "crates/kotodama_lang/src/compiler.rs",
           "scope": "test"
         }
@@ -4632,7 +4411,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IVM_DEBUG_METAL_SELFTEST\")",
-          "line": 744,
+          "line": 894,
           "path": "crates/ivm/src/vector.rs",
           "scope": "debug"
         }
@@ -4755,7 +4534,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IVM_FORCE_METAL_SELFTEST_FAIL\")",
-          "line": 731,
+          "line": 881,
           "path": "crates/ivm/src/vector.rs",
           "scope": "debug"
         }
@@ -4768,7 +4547,7 @@
       "paths": [
         {
           "context": "let ivm_tool = env::var(\"IVM_TOOL_BIN\")",
-          "line": 111,
+          "line": 125,
           "path": "integration_tests/tests/kotodama_examples.rs",
           "scope": "test"
         }
@@ -4781,7 +4560,7 @@
       "paths": [
         {
           "context": "std::env::var(\"IZANAMI_ALLOW_NET\")",
-          "line": 7864,
+          "line": 7808,
           "path": "crates/izanami/src/chaos.rs",
           "scope": "test"
         }
@@ -4815,7 +4594,8 @@
     },
     "JSONSTAGE1_CUDA_REQUIRE": {
       "counts": {
-        "test": 3
+        "prod": 1,
+        "test": 2
       },
       "paths": [
         {
@@ -4826,13 +4606,13 @@
         },
         {
           "context": "if std::env::var_os(\"JSONSTAGE1_CUDA_REQUIRE\").is_some() {",
-          "line": 2735,
-          "path": "crates/norito/src/core.rs",
-          "scope": "test"
+          "line": 60,
+          "path": "crates/norito/src/core/sequence_plan_helper_tests.rs",
+          "scope": "prod"
         },
         {
           "context": "if std::env::var_os(\"JSONSTAGE1_CUDA_REQUIRE\").is_some() {",
-          "line": 6198,
+          "line": 6303,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         }
@@ -4865,7 +4645,7 @@
         },
         {
           "context": "option_env!(\"KAGEMUSHA_BUILD_REVIEWED_SOURCE_CLOSURE\");",
-          "line": 230,
+          "line": 221,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         }
@@ -4878,13 +4658,13 @@
       "paths": [
         {
           "context": "option_env!(\"KAGEMUSHA_BUILD_REVIEWED_SOURCE_CLOSURE_SHA256\");",
-          "line": 232,
+          "line": 223,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "option_env!(\"KAGEMUSHA_BUILD_REVIEWED_SOURCE_CLOSURE_SHA256\").unwrap_or(\"unknown\"),",
-          "line": 1845,
+          "line": 1746,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         }
@@ -4897,13 +4677,13 @@
       "paths": [
         {
           "context": "const BUILD_SOURCE_COMMIT: Option<&str> = option_env!(\"KAGEMUSHA_BUILD_SOURCE_COMMIT\");",
-          "line": 227,
+          "line": 218,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "option_env!(\"KAGEMUSHA_BUILD_SOURCE_COMMIT\").unwrap_or(\"unknown\"),",
-          "line": 1843,
+          "line": 1744,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         }
@@ -4916,13 +4696,13 @@
       "paths": [
         {
           "context": "const BUILD_SOURCE_TREE_SHA256: Option<&str> = option_env!(\"KAGEMUSHA_BUILD_SOURCE_TREE_SHA256\");",
-          "line": 228,
+          "line": 219,
           "path": "crates/iroha_core/src/bin/kagemusha_recursive_spend_v4_bundle.rs",
           "scope": "prod"
         },
         {
           "context": "option_env!(\"KAGEMUSHA_BUILD_SOURCE_TREE_SHA256\").unwrap_or(\"unknown\"),",
-          "line": 1844,
+          "line": 1745,
           "path": "crates/iroha_core/src/smartcontracts/isi/offline/kagemusha_terminal_registry_v4.rs",
           "scope": "prod"
         }
@@ -4938,25 +4718,6 @@
           "line": 54,
           "path": "crates/iroha_core/build.rs",
           "scope": "build"
-        }
-      ]
-    },
-    "KOTO_BIN": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let koto_bin = env::var(\"KOTO_BIN\")",
-          "line": 54,
-          "path": "integration_tests/tests/kotodama_examples.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let koto_bin = env::var(\"KOTO_BIN\")",
-          "line": 151,
-          "path": "integration_tests/tests/kotodama_examples.rs",
-          "scope": "test"
         }
       ]
     },
@@ -5024,13 +4785,13 @@
       "paths": [
         {
           "context": "std::env::var_os(\"LOCALAPPDATA\").map(PathBuf::from),",
-          "line": 174,
+          "line": 177,
           "path": "crates/musubi/src/cache.rs",
           "scope": "prod"
         },
         {
           "context": "let root = std::env::var_os(\"LOCALAPPDATA\")",
-          "line": 3341,
+          "line": 3210,
           "path": "crates/musubi/src/command.rs",
           "scope": "prod"
         }
@@ -5056,7 +4817,7 @@
       "paths": [
         {
           "context": "std::env::var_os(\"MOCHI_DATA_ROOT\")",
-          "line": 5538,
+          "line": 5101,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         }
@@ -5082,7 +4843,7 @@
       "paths": [
         {
           "context": "if std::env::var_os(\"MOCHI_TEST_USE_INTERNAL_GENESIS\").is_some() {",
-          "line": 5196,
+          "line": 4785,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         }
@@ -5147,7 +4908,7 @@
       "paths": [
         {
           "context": "match std::env::var_os(\"NORITO_DISABLE_PACKED_STRUCT\") {",
-          "line": 379,
+          "line": 380,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         }
@@ -5173,7 +4934,7 @@
       "paths": [
         {
           "context": "std::env::var(\"NORITO_PAR_STAGE1_MIN\")",
-          "line": 6470,
+          "line": 6522,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         }
@@ -5199,7 +4960,7 @@
       "paths": [
         {
           "context": "std::env::var(\"NORITO_STAGE1_GPU_MIN_BYTES\")",
-          "line": 6504,
+          "line": 6556,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         }
@@ -5212,19 +4973,19 @@
       "paths": [
         {
           "context": "std::env::var_os(\"NORITO_TRACE\").is_some()",
-          "line": 157,
+          "line": 158,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "*ENABLED.get_or_init(|| std::env::var_os(\"NORITO_TRACE\").is_some())",
-          "line": 162,
+          "line": 163,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "let env_enabled = env::var_os(\"NORITO_TRACE\").is_some();",
-          "line": 178,
+          "line": 179,
           "path": "crates/norito/src/lib.rs",
           "scope": "test"
         }
@@ -5424,7 +5185,7 @@
       "paths": [
         {
           "context": "let mut search_roots = std::env::var_os(\"PATH\")",
-          "line": 15315,
+          "line": 15727,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
         },
@@ -5436,13 +5197,13 @@
         },
         {
           "context": "let path_var = env::var_os(\"PATH\")?;",
-          "line": 1389,
+          "line": 1277,
           "path": "mochi/mochi-core/src/supervisor.rs",
           "scope": "prod"
         },
         {
           "context": "let Some(path) = env::var_os(\"PATH\") else {",
-          "line": 1294,
+          "line": 1198,
           "path": "tools/sora-vpn-backend/src/main.rs",
           "scope": "tool"
         }
@@ -5455,7 +5216,7 @@
       "paths": [
         {
           "context": "std::env::var(\"PATHEXT\").unwrap_or_else(|_| \".COM;.EXE;.BAT;.CMD\".to_owned());",
-          "line": 15347,
+          "line": 15759,
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
         }
@@ -5468,7 +5229,7 @@
       "paths": [
         {
           "context": "if std::env::var_os(\"PRINT_SORACLES_FIXTURES\").is_some() {",
-          "line": 3635,
+          "line": 3329,
           "path": "crates/iroha_data_model/src/oracle/mod.rs",
           "scope": "test"
         }
@@ -5481,7 +5242,7 @@
       "paths": [
         {
           "context": "if std::env::var(\"PRINT_TORII_SPEC\").is_ok() {",
-          "line": 2370,
+          "line": 1408,
           "path": "crates/iroha_torii/src/openapi.rs",
           "scope": "test"
         }
@@ -5525,7 +5286,7 @@
         },
         {
           "context": "std::env::var(\"PROFILE\").wrap_err(\"PROFILE must be set by the release launcher\")?;",
-          "line": 3052,
+          "line": 2866,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -5551,7 +5312,7 @@
       "paths": [
         {
           "context": "match env::var(\"PYTHONPATH\") {",
-          "line": 5551,
+          "line": 4650,
           "path": "crates/iroha_cli/tests/cli_smoke.rs",
           "scope": "test"
         }
@@ -5564,7 +5325,7 @@
       "paths": [
         {
           "context": "if let Ok(path) = std::env::var(\"REPO_PROOF_DIGEST_OUT\") {",
-          "line": 2815,
+          "line": 2590,
           "path": "crates/iroha_core/src/smartcontracts/isi/repo.rs",
           "scope": "test"
         }
@@ -5577,7 +5338,7 @@
       "paths": [
         {
           "context": "if let Ok(path) = std::env::var(\"REPO_PROOF_SNAPSHOT_OUT\") {",
-          "line": 2803,
+          "line": 2578,
           "path": "crates/iroha_core/src/smartcontracts/isi/repo.rs",
           "scope": "test"
         }
@@ -5604,19 +5365,19 @@
       "paths": [
         {
           "context": "let original = env::var(\"RUST_LOG\").ok();",
-          "line": 12760,
+          "line": 12297,
           "path": "crates/iroha_test_network/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "let original = env::var(\"RUST_LOG\").ok();",
-          "line": 12777,
+          "line": 12313,
           "path": "crates/iroha_test_network/src/lib.rs",
           "scope": "test"
         },
         {
           "context": "if let Ok(filter) = std::env::var(\"RUST_LOG\") {",
-          "line": 2458,
+          "line": 2427,
           "path": "crates/izanami/src/chaos.rs",
           "scope": "prod"
         },
@@ -5634,7 +5395,7 @@
         },
         {
           "context": "if std::env::var_os(\"RUST_LOG\").is_none() {",
-          "line": 582,
+          "line": 549,
           "path": "integration_tests/tests/taira_public_localnet.rs",
           "scope": "test"
         }
@@ -5646,8 +5407,8 @@
       },
       "paths": [
         {
-          "context": "std::env::var(\"RUST_MIN_STACK\").as_deref(),",
-          "line": 793,
+          "context": "privacy_release_exact_check!(eq => std::env::var(\"RUST_MIN_STACK\").as_deref(), Ok(\"1048576\"), \"the child must exercise the release override under a hostile one-MiB default\");",
+          "line": 546,
           "path": "crates/iroha_core/src/privacy_release_evidence/tests.rs",
           "scope": "prod"
         }
@@ -5692,7 +5453,7 @@
       "paths": [
         {
           "context": "std::env::var(\"SORAFS_TORII_SKIP_INGEST_TESTS\").map_or(true, |value| value != \"1\")",
-          "line": 128,
+          "line": 140,
           "path": "crates/iroha_torii/tests/sorafs_discovery.rs",
           "scope": "test"
         }
@@ -5706,13 +5467,13 @@
       "paths": [
         {
           "context": "env::var(\"SORANET_VPN_INTERFACE\")",
-          "line": 2448,
+          "line": 2288,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "tool"
         },
         {
           "context": "let original = env::var_os(\"SORANET_VPN_INTERFACE\");",
-          "line": 3372,
+          "line": 3143,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "test"
         }
@@ -5725,7 +5486,7 @@
       "paths": [
         {
           "context": "env::var(\"SORANET_VPN_STATE_FILE\")",
-          "line": 2407,
+          "line": 2251,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "tool"
         }
@@ -5738,7 +5499,7 @@
       "paths": [
         {
           "context": "let Ok(dir) = std::env::var(\"SUMERAGI_ADVERSARIAL_ARTIFACT_DIR\") else {",
-          "line": 2343,
+          "line": 2192,
           "path": "integration_tests/tests/sumeragi_adversarial.rs",
           "scope": "test"
         }
@@ -5751,14 +5512,14 @@
       },
       "paths": [
         {
-          "context": "let env = std::env::var(\"SUMERAGI_BASELINE_ARTIFACT_DIR\").map_err(|_| {",
-          "line": 42,
+          "context": "std::env::var(\"SUMERAGI_BASELINE_ARTIFACT_DIR\").map_err(|_| {",
+          "line": 44,
           "path": "crates/build-support/src/bin/sumeragi_baseline_report.rs",
           "scope": "prod"
         },
         {
           "context": "let dir = match std::env::var(\"SUMERAGI_BASELINE_ARTIFACT_DIR\") {",
-          "line": 1206,
+          "line": 1092,
           "path": "integration_tests/tests/sumeragi_npos_performance.rs",
           "scope": "test"
         }
@@ -5770,8 +5531,8 @@
       },
       "paths": [
         {
-          "context": "let env = std::env::var(\"SUMERAGI_DA_ARTIFACT_DIR\").map_err(|_| {",
-          "line": 43,
+          "context": "[] => PathBuf::from(std::env::var(\"SUMERAGI_DA_ARTIFACT_DIR\").map_err(|_| {",
+          "line": 44,
           "path": "crates/build-support/src/bin/sumeragi_da_report.rs",
           "scope": "prod"
         }
@@ -5875,7 +5636,7 @@
       "paths": [
         {
           "context": "std::env::var(\"TEST_NETWORK_IROHAD_FEATURES\")",
-          "line": 232,
+          "line": 212,
           "path": "integration_tests/tests/nexus/cross_dataspace_zk_stark_localnet.rs",
           "scope": "test"
         },
@@ -5977,13 +5738,13 @@
       "paths": [
         {
           "context": "if let Ok(single) = std::env::var(\"TORII_OPENAPI_TOKEN\")",
-          "line": 14233,
+          "line": 13870,
           "path": "xtask/src/main.rs",
           "scope": "tool"
         },
         {
           "context": "let mut token_header = std::env::var(\"TORII_OPENAPI_TOKEN\")",
-          "line": 14288,
+          "line": 13919,
           "path": "xtask/src/main.rs",
           "scope": "tool"
         }
@@ -5996,7 +5757,7 @@
       "paths": [
         {
           "context": "if env::var_os(\"UPDATE_FIXTURES\").is_some() {",
-          "line": 132,
+          "line": 118,
           "path": "crates/iroha_core/tests/pin_registry.rs",
           "scope": "test"
         },
@@ -6028,13 +5789,13 @@
       "paths": [
         {
           "context": "cargo_features: option_env!(\"VERGEN_CARGO_FEATURES\")",
-          "line": 5607,
+          "line": 5555,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         },
         {
           "context": "const VERGEN_CARGO_FEATURES: &str = match option_env!(\"VERGEN_CARGO_FEATURES\") {",
-          "line": 21388,
+          "line": 16251,
           "path": "crates/irohad/src/main.rs",
           "scope": "test"
         }
@@ -6048,7 +5809,7 @@
       "paths": [
         {
           "context": "target_triple: option_env!(\"VERGEN_CARGO_TARGET_TRIPLE\")",
-          "line": 5610,
+          "line": 5558,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         },
@@ -6068,13 +5829,13 @@
       "paths": [
         {
           "context": "const VERGEN_GIT_SHA: &str = match option_env!(\"VERGEN_GIT_SHA\") {",
-          "line": 64,
+          "line": 74,
           "path": "crates/iroha_cli/src/main_shared.rs",
           "scope": "prod"
         },
         {
           "context": "git_commit_sha: option_env!(\"VERGEN_GIT_SHA\")",
-          "line": 5601,
+          "line": 5549,
           "path": "crates/iroha_telemetry/src/metrics.rs",
           "scope": "test"
         },
@@ -6086,7 +5847,7 @@
         },
         {
           "context": "const VERGEN_GIT_SHA: &str = match option_env!(\"VERGEN_GIT_SHA\") {",
-          "line": 21383,
+          "line": 16246,
           "path": "crates/irohad/src/main.rs",
           "scope": "test"
         }
@@ -6099,7 +5860,7 @@
       "paths": [
         {
           "context": "if let Some(root) = std::env::var_os(\"XDG_CACHE_HOME\") {",
-          "line": 180,
+          "line": 183,
           "path": "crates/musubi/src/cache.rs",
           "scope": "prod"
         }
@@ -6112,7 +5873,7 @@
       "paths": [
         {
           "context": "if let Some(runtime_dir) = env::var_os(\"XDG_RUNTIME_DIR\") {",
-          "line": 2413,
+          "line": 2256,
           "path": "tools/sora-vpn-helper/src/main.rs",
           "scope": "tool"
         }
@@ -6125,7 +5886,7 @@
       "paths": [
         {
           "context": "let root = std::env::var_os(\"XDG_STATE_HOME\")",
-          "line": 3354,
+          "line": 3221,
           "path": "crates/musubi/src/command.rs",
           "scope": "prod"
         }

@@ -27,10 +27,7 @@ fn runtime_from_handshake_preserves_puzzle_parameters() {
         .into();
 
     let runtime = runtime_from_handshake(handshake).expect("runtime");
-    assert!(
-        runtime.pow_required(),
-        "puzzle-enabled handshake must require PoW"
-    );
+    assertion_rows! { assert!( runtime.pow_required(), "puzzle-enabled handshake must require PoW" ); }
     let pow = runtime.pow_parameters();
     assert_eq!(pow.difficulty(), 6);
     let puzzle = runtime
@@ -51,12 +48,7 @@ fn runtime_from_handshake_rejects_invalid_pow_bounds() {
     let err = runtime_from_handshake(handshake).expect_err("invalid PoW bounds must fail");
     match err {
         Error::HandshakeSoranet(message) => {
-            assert!(
-                message.contains("PoW")
-                    && message.contains("max_future_skew")
-                    && message.contains("min_ttl"),
-                "expected PoW bounds validation failure, got {message}"
-            );
+            assertion_rows! { assert!( message.contains("PoW") && message.contains("max_future_skew") && message.contains("min_ttl"), "expected PoW bounds validation failure, got {message}" ); }
         }
         other => panic!("unexpected error type: {other:?}"),
     }
@@ -92,10 +84,7 @@ fn runtime_from_handshake_rejects_invalid_revocation_limits() {
     let err = runtime_from_handshake(handshake).expect_err("should fail");
     match err {
         Error::HandshakeSoranet(message) => {
-            assert!(
-                message.contains("revocation"),
-                "expected revocation validation failure, got {message}"
-            );
+            assertion_rows! { assert!( message.contains("revocation"), "expected revocation validation failure, got {message}" ); }
         }
         other => panic!("unexpected error type: {other:?}"),
     }
@@ -113,14 +102,7 @@ fn runtime_from_handshake_fails_closed_on_corrupt_revocation_snapshot() {
 
     let err = runtime_from_handshake(handshake)
         .expect_err("corrupt persistent replay state must fail startup");
-    assert!(
-        matches!(
-            err,
-            Error::HandshakeSoranet(ref message)
-                if message.contains("failed to load soranet revocation store")
-        ),
-        "unexpected error: {err:?}"
-    );
+    assertion_rows! { assert!( matches!( err, Error::HandshakeSoranet(ref message) if message.contains("failed to load soranet revocation store") ), "unexpected error: {err:?}" ); }
 }
 
 #[test]

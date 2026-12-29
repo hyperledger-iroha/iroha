@@ -1,83 +1,23 @@
-#[test]
-fn roster_sidecar_roundtrip_with_stake_snapshot() {
-    use iroha_config::base::WithOrigin;
-
-    let temp_dir = TempDir::new().unwrap();
-    let (kura, _count) = Kura::new(
-        &Config {
-            init_mode: InitMode::Strict,
-            store_dir: WithOrigin::inline(temp_dir.path().to_str().unwrap().into()),
-            max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-            blocks_in_memory: BLOCKS_IN_MEMORY,
-            debug_output_new_blocks: false,
-            merge_ledger_cache_capacity:
-                iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-            fsync_mode: iroha_config::kura::FsyncMode::Batched,
-            fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-            block_sync_roster_retention:
-                iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-            roster_sidecar_retention:
-                iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-            replica_advert: iroha_config::parameters::defaults::kura::REPLICA_ADVERT_POLICY,
-        },
-        &RuntimeLaneConfig::default(),
-    )
-    .unwrap();
-
-    let kp = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let peer = PeerId::new(kp.public_key().clone());
-    let roster = vec![peer];
-    let block_hash = store_dummy_blocks(&kura, 1)[0];
-    let signers_bitmap = vec![0b0000_0001];
-    let bls_aggregate_signature = vec![0xAC; 96];
-    let cert = Qc {
-        phase: Phase::Commit,
-        subject_block_hash: block_hash,
-        parent_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        post_state_root: iroha_crypto::Hash::prehashed([0u8; iroha_crypto::Hash::LENGTH]),
-        height: 1,
-        view: 0,
-        epoch: 0,
-        chain_order_hash: crate::sumeragi::consensus::default_chain_order_hash(),
-        rechain_seq: 0,
-        mode_tag: PERMISSIONED_TAG.to_string(),
-        highest_qc: None,
-        validator_set_hash: HashOf::new(&roster),
-        validator_set_hash_version: iroha_data_model::consensus::VALIDATOR_SET_HASH_VERSION_V1,
-        validator_set: roster.clone(),
-        aggregate: QcAggregate {
-            signers_bitmap: signers_bitmap.clone(),
-            bls_aggregate_signature: bls_aggregate_signature.clone(),
-        },
-    };
-    let stake_snapshot = crate::sumeragi::stake_snapshot::CommitStakeSnapshot {
-        validator_set_hash: HashOf::new(&roster),
-        entries: vec![crate::sumeragi::stake_snapshot::CommitStakeSnapshotEntry {
-            peer_id: roster[0].clone(),
-            stake: iroha_primitives::numeric::Quantity::from(10_u32),
-        }],
-    };
-    let sidecar = RosterSidecar::new(
-        1,
-        block_hash,
-        Some(cert.clone()),
-        None,
-        Some(stake_snapshot.clone()),
-    );
-
-    kura.write_roster_metadata(&sidecar);
-    let got = kura.read_roster_metadata(1).expect("sidecar exists");
-
-    assert_eq!(got.height, 1);
-    assert_eq!(got.block_hash, block_hash);
-    assert_eq!(got.format_label(), "roster.snapshot");
-    assert_eq!(got.stake_snapshot, Some(stake_snapshot));
-    assert_eq!(got.roster_snapshot(), Some(roster));
-}
+kura_logical_cases!(#[test] sync kura_case_0759, "roster_sidecar_roundtrip_with_stake_snapshot", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7b48cc803bbcec1071042d5be8c4a400bc37cc425c91fb9228ed011253a8ed3f", "a6ffe92a5939e43878cb2dd352911fa0dc33c86f331e4f3b20649832f6c7c7d8", "97d3436e381882397d60d125a53636f1ad6eb1996286d7f336d76b289a222b21", 5 => { let (_temp_dir, kura, _count) = open_temp_test_kura(BLOCKS_IN_MEMORY); let kp = checked_keypair_with_algorithm(Algorithm::BlsNormal); let peer = PeerId::new(kp.public_key().clone()); let roster = vec![peer]; let block_hash = store_dummy_blocks(&kura, 1)[0]; let signers_bitmap = vec![0b0000_0001]; let bls_aggregate_signature = vec![0xAC; 96]; let cert = commit_qc_fixture( block_hash, 1, 0, &roster, signers_bitmap.clone(), bls_aggregate_signature.clone(), ); let stake_snapshot = crate::sumeragi::stake_snapshot::CommitStakeSnapshot { validator_set_hash: HashOf::new(&roster), entries: vec![crate::sumeragi::stake_snapshot::CommitStakeSnapshotEntry { peer_id: roster[0].clone(), stake: iroha_primitives::numeric::Quantity::from(10_u32), }], }; let sidecar = RosterSidecar::new( 1, block_hash, Some(cert.clone()), None, Some(stake_snapshot.clone()), ); kura.write_roster_metadata(&sidecar); let got = kura.read_roster_metadata(1).expect("sidecar exists"); assert_eq!(got.height, 1); assert_eq!(got.block_hash, block_hash); assert_eq!(got.format_label(), "roster.snapshot"); assert_eq!(got.stake_snapshot, Some(stake_snapshot)); assert_eq!(got.roster_snapshot(), Some(roster)); });
 
 #[derive(Debug, Encode, Decode, PartialEq, Eq)]
 struct DummySidecar {
     height: u64,
+}
+
+fn read_dummy_sidecar(
+    height: u64,
+    data_path: &Path,
+    index_path: &Path,
+    kind: &str,
+) -> Option<DummySidecar> {
+    Kura::read_indexed_sidecar_from_paths(
+        height,
+        data_path,
+        index_path,
+        norito::decode_from_bytes::<DummySidecar>,
+        kind,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -141,15 +81,12 @@ fn strict_sidecar_retry_reissues_barriers_for_exact_existing_payload() {
 
         inject_failure();
         assert!(
-            !Kura::append_indexed_sidecar(
+            !append_always_height_one_sidecar(
                 &data_path,
                 &index_path,
                 1,
                 &payload,
-                "roster sidecar",
-                FsyncMode::Always,
-                None,
-                SidecarIndexOrigin::HeightOne,
+                "roster sidecar"
             ),
             "injected {label} barrier failure must reject the new strict write"
         );
@@ -166,28 +103,22 @@ fn strict_sidecar_retry_reissues_barriers_for_exact_existing_payload() {
 
         inject_failure();
         assert!(
-            !Kura::append_indexed_sidecar(
+            !append_always_height_one_sidecar(
                 &data_path,
                 &index_path,
                 1,
                 &payload,
-                "roster sidecar",
-                FsyncMode::Always,
-                None,
-                SidecarIndexOrigin::HeightOne,
+                "roster sidecar"
             ),
             "exact-existing retry must reissue and observe the {label} barrier failure"
         );
         assert!(
-            Kura::append_indexed_sidecar(
+            append_always_height_one_sidecar(
                 &data_path,
                 &index_path,
                 1,
                 &payload,
-                "roster sidecar",
-                FsyncMode::Always,
-                None,
-                SidecarIndexOrigin::HeightOne,
+                "roster sidecar"
             ),
             "retry must succeed once every strict barrier succeeds"
         );
@@ -211,15 +142,12 @@ fn initial_preindex_data_sync_failure_rolls_back_payload_before_retry() {
             let height_two = norito::to_bytes(&DummySidecar { height: 2 })
                 .expect("encode height-two dummy sidecar");
             assert!(
-                Kura::append_indexed_sidecar(
+                append_always_height_one_sidecar(
                     &data_path,
                     &index_path,
                     2,
                     &height_two,
-                    "initial-sync rollback sidecar",
-                    FsyncMode::Always,
-                    None,
-                    SidecarIndexOrigin::HeightOne,
+                    "initial-sync rollback sidecar"
                 ),
                 "prepare a height-one index placeholder"
             );
@@ -232,15 +160,12 @@ fn initial_preindex_data_sync_failure_rolls_back_payload_before_retry() {
 
         fail_next_indexed_sidecar_initial_data_sync_for_tests();
         assert!(
-            !Kura::append_indexed_sidecar(
+            !append_always_height_one_sidecar(
                 &data_path,
                 &index_path,
                 1,
                 &payload,
-                "initial-sync rollback sidecar",
-                FsyncMode::Always,
-                None,
-                SidecarIndexOrigin::HeightOne,
+                "initial-sync rollback sidecar"
             ),
             "an initial pre-index data barrier failure must reject the write"
         );
@@ -264,15 +189,12 @@ fn initial_preindex_data_sync_failure_rolls_back_payload_before_retry() {
         );
 
         assert!(
-            Kura::append_indexed_sidecar(
+            append_always_height_one_sidecar(
                 &data_path,
                 &index_path,
                 1,
                 &payload,
-                "initial-sync rollback sidecar",
-                FsyncMode::Always,
-                None,
-                SidecarIndexOrigin::HeightOne,
+                "initial-sync rollback sidecar"
             ),
             "retry must publish the payload exactly once"
         );
@@ -305,15 +227,12 @@ fn unindexed_crash_suffix_is_repaired_before_retry_or_append() {
         norito::to_bytes(&DummySidecar { height: 11 }).expect("encode replacement payload");
     let second = norito::to_bytes(&DummySidecar { height: 2 }).expect("encode second payload");
 
-    assert!(Kura::append_indexed_sidecar(
+    assert!(append_always_height_one_sidecar(
         &data_path,
         &index_path,
         1,
         &first,
-        "crash-tail repair sidecar",
-        FsyncMode::Always,
-        None,
-        SidecarIndexOrigin::HeightOne,
+        "crash-tail repair sidecar"
     ));
     let append_residue = |bytes: &[u8]| {
         let mut data = std::fs::OpenOptions::new()
@@ -325,15 +244,12 @@ fn unindexed_crash_suffix_is_repaired_before_retry_or_append() {
     };
 
     append_residue(b"unpublished-exact-retry");
-    assert!(Kura::append_indexed_sidecar(
+    assert!(append_always_height_one_sidecar(
         &data_path,
         &index_path,
         1,
         &first,
-        "crash-tail repair sidecar",
-        FsyncMode::Always,
-        None,
-        SidecarIndexOrigin::HeightOne,
+        "crash-tail repair sidecar"
     ));
     assert_eq!(
         fs::metadata(&data_path).expect("repaired data").len(),
@@ -342,15 +258,12 @@ fn unindexed_crash_suffix_is_repaired_before_retry_or_append() {
     );
 
     append_residue(b"unpublished-replacement");
-    assert!(Kura::append_indexed_sidecar(
+    assert!(append_always_height_one_sidecar(
         &data_path,
         &index_path,
         1,
         &replacement,
-        "crash-tail repair sidecar",
-        FsyncMode::Always,
-        None,
-        SidecarIndexOrigin::HeightOne,
+        "crash-tail repair sidecar"
     ));
     let after_replacement =
         u64::try_from(first.len() + replacement.len()).expect("replacement length fits u64");
@@ -361,15 +274,12 @@ fn unindexed_crash_suffix_is_repaired_before_retry_or_append() {
     );
 
     append_residue(b"unpublished-new-height");
-    assert!(Kura::append_indexed_sidecar(
+    assert!(append_always_height_one_sidecar(
         &data_path,
         &index_path,
         2,
         &second,
-        "crash-tail repair sidecar",
-        FsyncMode::Always,
-        None,
-        SidecarIndexOrigin::HeightOne,
+        "crash-tail repair sidecar"
     ));
     assert_eq!(
         fs::metadata(&data_path).expect("height-two data").len(),
@@ -403,9 +313,7 @@ fn progress_sidecar_mutation_rejects_symlinks_without_external_writes() {
     use std::os::unix::fs::symlink;
 
     for substitution in ["data", "index", "directory"] {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("init Kura");
+        let (_temp_dir, kura, _) = open_temp_test_kura("create temp dir", BLOCKS_IN_MEMORY);
         let root = kura.store_root();
         let sidecar_dir = root.join(format!("progress-{substitution}"));
         fs::create_dir_all(&sidecar_dir).expect("create progress namespace");
@@ -466,9 +374,8 @@ fn progress_sidecar_mutation_rejects_symlinks_without_external_writes() {
 fn bound_progress_directory_binding_allows_child_mutation_but_rejects_replacement() {
     use std::os::unix::fs::symlink;
 
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("init Kura");
+    let (temp_dir, config, kura, _) =
+        open_temp_test_kura_with_config("create temp dir", BLOCKS_IN_MEMORY);
     let sidecar_dir = kura.store_root().join("progress-directory-binding");
     fs::create_dir_all(&sidecar_dir).expect("create progress namespace");
     let data_path = sidecar_dir.join("progress.data");
@@ -517,9 +424,8 @@ fn bound_progress_directory_binding_allows_child_mutation_but_rejects_replacemen
 
 fn absent_progress_namespace_requires_every_directory_barrier() {
     for (label, failure) in strict_progress_sidecar_failure_modes().into_iter().skip(2) {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-        let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("init Kura");
+        let (temp_dir, config, kura, _) =
+            open_temp_test_kura_with_config("create temp dir", BLOCKS_IN_MEMORY);
         let sidecar_dir = kura
             .store_root()
             .join("blocks")
@@ -541,9 +447,7 @@ fn absent_progress_namespace_requires_every_directory_barrier() {
         );
     }
 
-    let temp_dir = TempDir::new().expect("create temp dir");
-    let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
-    let (kura, _) = Kura::new(&config, &RuntimeLaneConfig::default()).expect("init Kura");
+    let (_temp_dir, kura, _) = open_temp_test_kura("create temp dir", BLOCKS_IN_MEMORY);
     let sidecar_dir = kura
         .store_root()
         .join("blocks")
@@ -568,8 +472,7 @@ fn absent_progress_namespace_requires_every_directory_barrier() {
 #[cfg(unix)]
 fn progress_prepend_directory_failure_retries_without_corruption() {
     for (label, failure) in strict_progress_sidecar_failure_modes().into_iter().skip(2) {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
         let lane_config = RuntimeLaneConfig::default();
         let (kura, _) = Kura::new(&config, &lane_config).expect("init Kura");
         let sidecar_dir = kura
@@ -696,8 +599,7 @@ fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
     );
 
     let fixture = || {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
         let (kura, _) =
             Kura::new(&config, &RuntimeLaneConfig::default()).expect("init bound recovery Kura");
         let sidecar_dir = kura
@@ -2233,8 +2135,7 @@ fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
 
 fn direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries() {
     for include_current_receipt in [false, true] {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        let (temp_dir, config) = test_config("create temp dir", BLOCKS_IN_MEMORY);
         let lane_config = two_lane_runtime_config();
         let lane_id = LaneId::from(1);
         let lane_entry = lane_config.entry(lane_id).expect("lane entry");
@@ -2435,42 +2336,7 @@ fn direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries() {
 }
 
 mod progress_witness_durability {
-    #[test]
-    fn absent_progress_namespace_requires_every_directory_barrier() {
-        super::absent_progress_namespace_requires_every_directory_barrier();
-    }
-
-    #[test]
-    fn certified_lane_block_strict_retry_reissues_every_barrier() {
-        super::certified_lane_block_strict_retry_reissues_every_barrier();
-    }
-
-    #[test]
-    fn direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries() {
-        super::direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries();
-    }
-
-    #[test]
-    fn lane_block_application_receipt_strict_retry_reissues_every_barrier() {
-        super::lane_block_application_receipt_strict_retry_reissues_every_barrier();
-    }
-
-    #[test]
-    fn initial_preindex_data_sync_failure_rolls_back_payload_before_retry() {
-        super::initial_preindex_data_sync_failure_rolls_back_payload_before_retry();
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn bound_progress_recovery_handles_crash_phases_without_path_escape() {
-        super::bound_progress_recovery_handles_crash_phases_without_path_escape();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn progress_sidecar_mutation_rejects_symlinks_without_external_writes() {
-        super::progress_sidecar_mutation_rejects_symlinks_without_external_writes();
-    }
+    kura_logical_cases!(#[test] sync absent_progress_namespace_requires_every_directory_barrier, "absent_progress_namespace_requires_every_directory_barrier", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "088b4d38df21df859a8d7626c4d851d4454810b13663794925325c4d719892e1", "79c30c9ce9581c28010e7a3eb0c162d0ce7fb0a2ff7e5aa229dea1bfbc4299d3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::absent_progress_namespace_requires_every_directory_barrier(); }; #[test] sync certified_lane_block_strict_retry_reissues_every_barrier, "certified_lane_block_strict_retry_reissues_every_barrier", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "25ae369059f4e94a03fe8fb42f160d89b90b5c58115379a9fb85f29fdbbdfd4f", "fd34ff11b95bdd86b490aaa0ce960dbe542dc09894811f34795588a4cfd534b9", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::certified_lane_block_strict_retry_reissues_every_barrier(); }; #[test] sync direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries, "direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "883af653beec605e9b7303594d7e46af81639552f2d7225945e923d96b9340c8", "22925e7c8f91533457ca0d8dec0ca89a888f28d4518325cac6d2dec9d43e5a27", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::direct_receipt_snapshot_preserves_sparse_and_mixed_format_entries(); }; #[test] sync lane_block_application_receipt_strict_retry_reissues_every_barrier, "lane_block_application_receipt_strict_retry_reissues_every_barrier", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8acd799e50d247e96bce133abe4279ca142616b15e294a81d2011378371036f4", "d7641bf1a8b06a336e28e8cd0b668af09ab1f71da6f399feafe3c8e451983b85", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::lane_block_application_receipt_strict_retry_reissues_every_barrier(); }; #[test] sync initial_preindex_data_sync_failure_rolls_back_payload_before_retry, "initial_preindex_data_sync_failure_rolls_back_payload_before_retry", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3e3112d97fe4b8653cf33ae2514a4747041844bb5cb7b90543c27f29a4e354c4", "822c38a047403b369f41852d6d72eaa2074d7d458a3b7e96310a1b3eac804cf6", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::initial_preindex_data_sync_failure_rolls_back_payload_before_retry(); }; #[cfg(any(target_os = "linux", target_os = "macos"))] #[test] sync bound_progress_recovery_handles_crash_phases_without_path_escape, "bound_progress_recovery_handles_crash_phases_without_path_escape", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "f06f7b63ddc0304fda8c28c696ffc81ef429215b5540a7100a1b8fffa1343975", "aad7c3e813fb54dbae309590fcfb39325ac9b640ebb7b68cb11bdcaf47177886", "fda9f39891c4a2ddb865b0fc352438fff69144aa52bf87c75b881664751666b8", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::bound_progress_recovery_handles_crash_phases_without_path_escape(); }; #[cfg(unix)] #[test] sync progress_sidecar_mutation_rejects_symlinks_without_external_writes, "progress_sidecar_mutation_rejects_symlinks_without_external_writes", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "e282131731f36f4baadd8cb25af45896bb8c66b2647328260f7fb9f50a8b313f", "5ad6f28d78aa5280136315c7dbaf5d71ebbbefbde6ae8ae591ae3ffddbb81ff3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::progress_sidecar_mutation_rejects_symlinks_without_external_writes(); });
 
     #[cfg(unix)]
     #[test]
@@ -2478,428 +2344,7 @@ mod progress_witness_durability {
         super::bound_progress_directory_binding_allows_child_mutation_but_rejects_replacement();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn progress_prepend_directory_failure_retries_without_corruption() {
-        super::progress_prepend_directory_failure_retries_without_corruption();
-    }
-
-    #[test]
-    fn predecessor_application_receipt_fails_closed_while_durability_barrier_fails() {
-        super::predecessor_application_receipt_fails_closed_while_durability_barrier_fails();
-    }
-
-    #[test]
-    fn strict_sidecar_retry_reissues_barriers_for_exact_existing_payload() {
-        super::strict_sidecar_retry_reissues_barriers_for_exact_existing_payload();
-    }
-
-    #[test]
-    fn unindexed_crash_suffix_is_repaired_before_retry_or_append() {
-        super::unindexed_crash_suffix_is_repaired_before_retry_or_append();
-    }
+    kura_logical_cases!(#[cfg(unix)] #[test] sync progress_prepend_directory_failure_retries_without_corruption, "progress_prepend_directory_failure_retries_without_corruption", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "c7294f2201d62ded1886d00efe6534ef48dbcadbcee5064c06a78fb1dad0d37a", "33dd7a7ba3ec8f31a57caacbac3e14030fcbc297f8cf4e241e1a1cd78d81c179", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::progress_prepend_directory_failure_retries_without_corruption(); }; #[test] sync predecessor_application_receipt_fails_closed_while_durability_barrier_fails, "predecessor_application_receipt_fails_closed_while_durability_barrier_fails", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a14d535d58cc4a9569b9305f24600d51936c9f8330dfe269e849c181d58499e8", "bfeb70df5c1399b00568e3a49688359fe34c9de21be7e58c321a4eb98c4f602f", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::predecessor_application_receipt_fails_closed_while_durability_barrier_fails(); }; #[test] sync strict_sidecar_retry_reissues_barriers_for_exact_existing_payload, "strict_sidecar_retry_reissues_barriers_for_exact_existing_payload", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8962fff0aa2be8e4df2f26b8a50bf74e9fd4609ad56bc461e0cf8b1d85012714", "475f32e8648d641fcf98f35bb3fdc3c3af99dcbd8f2474de0904da4b1c5ce9e3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::strict_sidecar_retry_reissues_barriers_for_exact_existing_payload(); }; #[test] sync unindexed_crash_suffix_is_repaired_before_retry_or_append, "unindexed_crash_suffix_is_repaired_before_retry_or_append", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7c8dd3f535860d9bdeff40fa9159ce363d22ab66f8da72d20ccd4215862767ca", "1810505b5d0522f5b89e8f2c66f2a534256411478ae35022a747615b75af12d2", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { super::unindexed_crash_suffix_is_repaired_before_retry_or_append(); });
 }
 
-#[test]
-fn roster_sidecar_read_reissues_durability_barriers() {
-    let failure_modes: [(&str, fn()); 2] = [
-        ("index", fail_next_indexed_sidecar_index_sync_for_tests),
-        ("directory", fail_next_indexed_sidecar_dir_sync_for_tests),
-    ];
-    for (label, inject_failure) in failure_modes {
-        let kura = Kura::blank_kura_for_testing();
-        let block_hash = store_dummy_blocks(&kura, 1)[0];
-        let sidecar = RosterSidecar::new(1, block_hash, None, None, None);
-
-        inject_failure();
-        assert!(
-            !kura.write_roster_metadata(&sidecar),
-            "injected {label} failure must reject the strict roster write"
-        );
-        inject_failure();
-        assert!(
-            kura.read_roster_metadata(1).is_none(),
-            "page-cache bytes from a failed write must not be exposed when the fresh {label} barrier also fails"
-        );
-        let recovered = kura
-            .read_roster_metadata(1)
-            .expect("retry should expose the roster after all barriers succeed");
-        assert_eq!(recovered.height, sidecar.height);
-        assert_eq!(recovered.block_hash, sidecar.block_hash);
-        assert_eq!(recovered.commit_qc, sidecar.commit_qc);
-        assert_eq!(recovered.validator_checkpoint, sidecar.validator_checkpoint);
-        assert_eq!(recovered.stake_snapshot, sidecar.stake_snapshot);
-    }
-}
-
-#[test]
-fn sidecar_append_rejects_zero_height() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE);
-    let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE);
-    let payload = norito::to_bytes(&DummySidecar { height: 0 }).expect("encode sidecar");
-
-    assert!(
-        !Kura::append_indexed_sidecar(
-            &data_path,
-            &index_path,
-            0,
-            &payload,
-            "dummy sidecar",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::HeightOne,
-        ),
-        "height 0 should be rejected"
-    );
-    assert!(!data_path.exists(), "data file should not be created");
-    assert!(!index_path.exists(), "index file should not be created");
-}
-
-#[test]
-fn based_sidecar_index_handles_high_initial_height_and_sparse_recovery() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE);
-    let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE);
-    let high_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 1_000 + 37;
-    let payload = norito::to_bytes(&DummySidecar {
-        height: high_height,
-    })
-    .expect("encode high sidecar");
-
-    assert!(Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        high_height,
-        &payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    assert_eq!(
-        fs::metadata(&index_path).expect("index metadata").len(),
-        INDEXED_SIDECAR_BASE_HEADER_SIZE_U64 + PIPELINE_INDEX_ENTRY_SIZE_U64,
-        "a high first height must not allocate entries from height one"
-    );
-
-    let mut index = std::fs::File::open(&index_path).expect("open based index");
-    let index_len = index.metadata().expect("index metadata").len();
-    let layout =
-        SidecarIndexLayout::read_from(&mut index, index_len).expect("decode based index layout");
-    assert!(layout.is_based());
-    assert_eq!(layout.base_height, high_height);
-    assert_eq!(layout.height_range(), Some(high_height..=high_height));
-
-    let temp_index_path = index_path.with_extension("index.tmp");
-    fs::rename(&index_path, &temp_index_path).expect("stage index as recovery temp");
-    let recovered = Kura::read_indexed_sidecar_from_paths(
-        high_height,
-        &data_path,
-        &index_path,
-        norito::decode_from_bytes::<DummySidecar>,
-        "dummy lane sidecar",
-    )
-    .expect("recover based sidecar after reopening files");
-    assert_eq!(recovered.height, high_height);
-    assert!(
-        index_path.exists(),
-        "recovery should promote the temp index"
-    );
-    assert!(
-        !temp_index_path.exists(),
-        "promoted temp index should be gone"
-    );
-
-    let preceding_height = high_height - 1;
-    let preceding_payload = norito::to_bytes(&DummySidecar {
-        height: preceding_height,
-    })
-    .expect("encode preceding sidecar");
-    assert!(Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        preceding_height,
-        &preceding_payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    for expected_height in [preceding_height, high_height] {
-        let recovered = Kura::read_indexed_sidecar_from_paths(
-            expected_height,
-            &data_path,
-            &index_path,
-            norito::decode_from_bytes::<DummySidecar>,
-            "dummy lane sidecar",
-        )
-        .expect("read sidecar after bounded backward prepend");
-        assert_eq!(recovered.height, expected_height);
-    }
-
-    let sparse_height = high_height + 2;
-    let sparse_payload = norito::to_bytes(&DummySidecar {
-        height: sparse_height,
-    })
-    .expect("encode sparse sidecar");
-    assert!(Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        sparse_height,
-        &sparse_payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    assert!(
-        Kura::read_indexed_sidecar_from_paths(
-            high_height + 1,
-            &data_path,
-            &index_path,
-            norito::decode_from_bytes::<DummySidecar>,
-            "dummy lane sidecar",
-        )
-        .is_none(),
-        "the normal sparse gap should remain empty"
-    );
-    let recovered_sparse = Kura::read_indexed_sidecar_from_paths(
-        sparse_height,
-        &data_path,
-        &index_path,
-        norito::decode_from_bytes::<DummySidecar>,
-        "dummy lane sidecar",
-    )
-    .expect("read sparse based sidecar");
-    assert_eq!(recovered_sparse.height, sparse_height);
-    assert_eq!(
-        Kura::indexed_sidecar_height_range(&index_path, "dummy lane sidecar"),
-        Some(preceding_height..=sparse_height)
-    );
-    assert_eq!(
-        fs::metadata(&index_path).expect("index metadata").len(),
-        INDEXED_SIDECAR_BASE_HEADER_SIZE_U64 + 4 * PIPELINE_INDEX_ENTRY_SIZE_U64
-    );
-}
-
-#[test]
-fn based_sidecar_index_pruning_preserves_base_height() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE);
-    let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE);
-    let base_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 2 + 11;
-    let retention = NonZeroUsize::new(2).expect("non-zero retention");
-
-    for height in base_height..=base_height + 2 {
-        let payload = norito::to_bytes(&DummySidecar { height }).expect("encode based sidecar");
-        assert!(Kura::append_indexed_sidecar(
-            &data_path,
-            &index_path,
-            height,
-            &payload,
-            "dummy lane sidecar",
-            FsyncMode::Batched,
-            Some(retention),
-            SidecarIndexOrigin::FirstWrite,
-        ));
-    }
-
-    assert!(
-        Kura::read_indexed_sidecar_from_paths(
-            base_height,
-            &data_path,
-            &index_path,
-            norito::decode_from_bytes::<DummySidecar>,
-            "dummy lane sidecar",
-        )
-        .is_none(),
-        "pruning should clear the oldest based entry"
-    );
-    for height in base_height + 1..=base_height + 2 {
-        let sidecar = Kura::read_indexed_sidecar_from_paths(
-            height,
-            &data_path,
-            &index_path,
-            norito::decode_from_bytes::<DummySidecar>,
-            "dummy lane sidecar",
-        )
-        .expect("retained based sidecar");
-        assert_eq!(sidecar.height, height);
-    }
-
-    let mut index = std::fs::File::open(&index_path).expect("open pruned based index");
-    let index_len = index.metadata().expect("index metadata").len();
-    let layout =
-        SidecarIndexLayout::read_from(&mut index, index_len).expect("decode pruned based layout");
-    assert!(layout.is_based());
-    assert_eq!(layout.base_height, base_height);
-    assert_eq!(layout.entry_count, 3);
-    assert!(Kura::sidecar_index_sane_with_label(
-        &index_path,
-        fs::metadata(&data_path).expect("data metadata").len(),
-        "dummy lane sidecar",
-        "main",
-    ));
-}
-
-#[test]
-fn legacy_sidecar_index_keeps_normal_sparse_gaps_readable() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE);
-    let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE);
-    for height in [1_u64, 4] {
-        let payload = norito::to_bytes(&DummySidecar { height }).expect("encode legacy sidecar");
-        assert!(Kura::append_indexed_sidecar(
-            &data_path,
-            &index_path,
-            height,
-            &payload,
-            "dummy sidecar",
-            FsyncMode::Batched,
-            None,
-            SidecarIndexOrigin::HeightOne,
-        ));
-    }
-
-    assert_eq!(
-        fs::metadata(&index_path).expect("index metadata").len(),
-        4 * PIPELINE_INDEX_ENTRY_SIZE_U64,
-        "legacy indexes must retain their dense on-disk layout"
-    );
-    for missing_height in [2_u64, 3] {
-        assert!(
-            Kura::read_indexed_sidecar_from_paths(
-                missing_height,
-                &data_path,
-                &index_path,
-                norito::decode_from_bytes::<DummySidecar>,
-                "dummy sidecar",
-            )
-            .is_none()
-        );
-    }
-    let sidecar = Kura::read_indexed_sidecar_from_paths(
-        4,
-        &data_path,
-        &index_path,
-        norito::decode_from_bytes::<DummySidecar>,
-        "dummy sidecar",
-    )
-    .expect("read legacy sparse sidecar");
-    assert_eq!(sidecar.height, 4);
-}
-
-#[test]
-fn sidecar_append_rejects_oversized_gap_without_file_growth() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE);
-    let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE);
-    let first_payload =
-        norito::to_bytes(&DummySidecar { height: 1 }).expect("encode first sidecar");
-    assert!(Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        1,
-        &first_payload,
-        "dummy sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::HeightOne,
-    ));
-    let data_before = fs::read(&data_path).expect("read sidecar data");
-    let index_before = fs::read(&index_path).expect("read sidecar index");
-    let hostile_height = 2 + MAX_INDEXED_SIDECAR_GAP_ENTRIES + 1;
-    let hostile_payload = norito::to_bytes(&DummySidecar {
-        height: hostile_height,
-    })
-    .expect("encode hostile sidecar");
-
-    assert!(!Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        hostile_height,
-        &hostile_payload,
-        "dummy sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::HeightOne,
-    ));
-    assert_eq!(
-        fs::read(&data_path).expect("read sidecar data"),
-        data_before
-    );
-    assert_eq!(
-        fs::read(&index_path).expect("read sidecar index"),
-        index_before
-    );
-}
-
-#[test]
-fn based_sidecar_append_rejects_oversized_backward_gap_without_file_growth() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE);
-    let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE);
-    let first_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 3 + 17;
-    let first_payload = norito::to_bytes(&DummySidecar {
-        height: first_height,
-    })
-    .expect("encode first based sidecar");
-    assert!(Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        first_height,
-        &first_payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    let data_before = fs::read(&data_path).expect("read based sidecar data");
-    let index_before = fs::read(&index_path).expect("read based sidecar index");
-    let hostile_height = first_height - MAX_INDEXED_SIDECAR_GAP_ENTRIES - 1;
-    let hostile_payload = norito::to_bytes(&DummySidecar {
-        height: hostile_height,
-    })
-    .expect("encode hostile preceding sidecar");
-
-    assert!(!Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        hostile_height,
-        &hostile_payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    assert_eq!(
-        fs::read(&data_path).expect("read based sidecar data"),
-        data_before
-    );
-    assert_eq!(
-        fs::read(&index_path).expect("read based sidecar index"),
-        index_before
-    );
-}
-
-#[test]
-fn sidecar_append_rejects_max_height_before_creating_files() {
-    let temp_dir = TempDir::new().unwrap();
-    let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE);
-    let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE);
-    let payload = norito::to_bytes(&DummySidecar { height: u64::MAX }).expect("encode max sidecar");
-
-    assert!(!Kura::append_indexed_sidecar(
-        &data_path,
-        &index_path,
-        u64::MAX,
-        &payload,
-        "dummy lane sidecar",
-        FsyncMode::Batched,
-        None,
-        SidecarIndexOrigin::FirstWrite,
-    ));
-    assert!(!data_path.exists());
-    assert!(!index_path.exists());
-}
+kura_logical_cases!(#[test] sync kura_case_0771, "roster_sidecar_read_reissues_durability_barriers", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae8257a4684e098954e8bf2b8ac7350f9244deacac20f96bad1249af13afc636", "d8764bfb28df4ae1d5bcc6e47779ab46b544f91a7941ded3d936e1ccf6aa1f80", "c8f1c22be5ddbf49d8732c5f66a972ef6dbdf01b7270ee49e714a38d8c7866f2", 7 => { let failure_modes: [(&str, fn()); 2] = [ ("index", fail_next_indexed_sidecar_index_sync_for_tests), ("directory", fail_next_indexed_sidecar_dir_sync_for_tests), ]; for (label, inject_failure) in failure_modes { let kura = Kura::blank_kura_for_testing(); let block_hash = store_dummy_blocks(&kura, 1)[0]; let sidecar = RosterSidecar::new(1, block_hash, None, None, None); inject_failure(); assert!( !kura.write_roster_metadata(&sidecar), "injected {label} failure must reject the strict roster write" ); inject_failure(); assert!( kura.read_roster_metadata(1).is_none(), "page-cache bytes from a failed write must not be exposed when the fresh {label} barrier also fails" ); let recovered = kura .read_roster_metadata(1) .expect("retry should expose the roster after all barriers succeed"); assert_eq!(recovered.height, sidecar.height); assert_eq!(recovered.block_hash, sidecar.block_hash); assert_eq!(recovered.commit_qc, sidecar.commit_qc); assert_eq!(recovered.validator_checkpoint, sidecar.validator_checkpoint); assert_eq!(recovered.stake_snapshot, sidecar.stake_snapshot); } }; #[test] sync kura_case_0772, "sidecar_append_rejects_zero_height", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "448b32873a25ca3bc06c1438598bfea92327549b15284d4ed9e6be963f71fab6", "5686eb1e6a962a650c23079a0c53c8a4232e7784397aaeda11546cb5c1e66532", "1dab978f819cd23c92b528ab4a0344f3d75971c94d26c1774cb566d47d512122", 3 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE); let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE); let payload = norito::to_bytes(&DummySidecar { height: 0 }).expect("encode sidecar"); assert!( !append_batched_height_one_sidecar(&data_path, &index_path, 0, &payload, "dummy sidecar",), "height 0 should be rejected" ); assert!(!data_path.exists(), "data file should not be created"); assert!(!index_path.exists(), "index file should not be created"); }; #[test] sync kura_case_0773, "based_sidecar_index_handles_high_initial_height_and_sparse_recovery", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dbf663a4bd2cd3eb562908b2e3efde49455c8c6f1ada3936ef38595c86eacb1e", "5db92a7194c79093e330a01d63a39a8ea5b796faf00a8b857de5824718f132d4", "41ce16b818d835d28a5e9e474cbf59a9e4cb7631d2e82f9671686bca7284d6a3", 15 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE); let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE); let high_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 1_000 + 37; let payload = norito::to_bytes(&DummySidecar { height: high_height, }) .expect("encode high sidecar"); assert!(append_batched_first_write_sidecar( &data_path, &index_path, high_height, &payload, "dummy lane sidecar" )); assert_eq!( fs::metadata(&index_path).expect("index metadata").len(), INDEXED_SIDECAR_BASE_HEADER_SIZE_U64 + PIPELINE_INDEX_ENTRY_SIZE_U64, "a high first height must not allocate entries from height one" ); let mut index = std::fs::File::open(&index_path).expect("open based index"); let index_len = index.metadata().expect("index metadata").len(); let layout = SidecarIndexLayout::read_from(&mut index, index_len).expect("decode based index layout"); assert!(layout.is_based()); assert_eq!(layout.base_height, high_height); assert_eq!(layout.height_range(), Some(high_height..=high_height)); let temp_index_path = index_path.with_extension("index.tmp"); fs::rename(&index_path, &temp_index_path).expect("stage index as recovery temp"); let recovered = Kura::read_indexed_sidecar_from_paths( high_height, &data_path, &index_path, norito::decode_from_bytes::<DummySidecar>, "dummy lane sidecar", ) .expect("recover based sidecar after reopening files"); assert_eq!(recovered.height, high_height); assert!( index_path.exists(), "recovery should promote the temp index" ); assert!( !temp_index_path.exists(), "promoted temp index should be gone" ); let preceding_height = high_height - 1; let preceding_payload = norito::to_bytes(&DummySidecar { height: preceding_height, }) .expect("encode preceding sidecar"); assert!(append_batched_first_write_sidecar( &data_path, &index_path, preceding_height, &preceding_payload, "dummy lane sidecar" )); for expected_height in [preceding_height, high_height] { let recovered = Kura::read_indexed_sidecar_from_paths( expected_height, &data_path, &index_path, norito::decode_from_bytes::<DummySidecar>, "dummy lane sidecar", ) .expect("read sidecar after bounded backward prepend"); assert_eq!(recovered.height, expected_height); } let sparse_height = high_height + 2; let sparse_payload = norito::to_bytes(&DummySidecar { height: sparse_height, }) .expect("encode sparse sidecar"); assert!(append_batched_first_write_sidecar( &data_path, &index_path, sparse_height, &sparse_payload, "dummy lane sidecar" )); assert!( Kura::read_indexed_sidecar_from_paths( high_height + 1, &data_path, &index_path, norito::decode_from_bytes::<DummySidecar>, "dummy lane sidecar", ) .is_none(), "the normal sparse gap should remain empty" ); let recovered_sparse = Kura::read_indexed_sidecar_from_paths( sparse_height, &data_path, &index_path, norito::decode_from_bytes::<DummySidecar>, "dummy lane sidecar", ) .expect("read sparse based sidecar"); assert_eq!(recovered_sparse.height, sparse_height); assert_eq!( Kura::indexed_sidecar_height_range(&index_path, "dummy lane sidecar"), Some(preceding_height..=sparse_height) ); assert_eq!( fs::metadata(&index_path).expect("index metadata").len(), INDEXED_SIDECAR_BASE_HEADER_SIZE_U64 + 4 * PIPELINE_INDEX_ENTRY_SIZE_U64 ); }; #[test] sync kura_case_0774, "based_sidecar_index_pruning_preserves_base_height", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dfb65291d64ca0239f95b9c56bcc436c5c61c2e83e44a80680c215d04377362c", "ef6bf8d65e753c719f250efcd2cb5bd081797c01c14875483c6d6a0154cee488", "68ab10a7c4b4414acf7c719835922a857ea4c5e512882e36e5998187ee3e67ce", 7 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(LANE_ARTIFACT_FILES.0); let index_path = temp_dir.path().join(LANE_ARTIFACT_FILES.1); let base_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 2 + 11; let retention = NonZeroUsize::new(2).expect("non-zero retention"); for height in base_height..=base_height + 2 { let payload = norito::to_bytes(&DummySidecar { height }).expect("encode based sidecar"); assert!(Kura::append_indexed_sidecar( &data_path, &index_path, height, &payload, "dummy lane sidecar", FsyncMode::Batched, Some(retention), SidecarIndexOrigin::FirstWrite, )); } assert!( read_dummy_sidecar(base_height, &data_path, &index_path, "dummy lane sidecar").is_none(), "pruning should clear the oldest based entry" ); for height in base_height + 1..=base_height + 2 { let sidecar = read_dummy_sidecar(height, &data_path, &index_path, "dummy lane sidecar") .expect("retained based sidecar"); assert_eq!(sidecar.height, height); } let mut index = std::fs::File::open(&index_path).expect("open pruned based index"); let index_len = index.metadata().expect("index metadata").len(); let layout = SidecarIndexLayout::read_from(&mut index, index_len).expect("decode pruned based layout"); assert!(layout.is_based()); assert_eq!(layout.base_height, base_height); assert_eq!(layout.entry_count, 3); assert!(Kura::sidecar_index_sane_with_label( &index_path, file_size(&data_path, "data metadata"), "dummy lane sidecar", "main", )); }; #[test] sync kura_case_0775, "legacy_sidecar_index_keeps_normal_sparse_gaps_readable", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a9d21d0752afd5444aa4432cfd8856eb8e9d1bc61d8dc3efcf9d7a6b828a6549", "36c7dd93d09b3d777e05f8c45a69b115a07b67df0e8848084cc7debf32e37733", "4957f0d0bcf2d661ef702aa8e5f5cbafaf258bec618f0e3d47275c67cd6ab89f", 4 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE); let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE); for height in [1_u64, 4] { let payload = norito::to_bytes(&DummySidecar { height }).expect("encode legacy sidecar"); assert!(append_batched_height_one_sidecar( &data_path, &index_path, height, &payload, "dummy sidecar", )); } assert_eq!( file_size(&index_path, "index metadata"), 4 * PIPELINE_INDEX_ENTRY_SIZE_U64, "legacy indexes must retain their dense on-disk layout" ); for missing_height in [2_u64, 3] { assert!( read_dummy_sidecar(missing_height, &data_path, &index_path, "dummy sidecar").is_none() ); } let sidecar = read_dummy_sidecar(4, &data_path, &index_path, "dummy sidecar") .expect("read legacy sparse sidecar"); assert_eq!(sidecar.height, 4); }; #[test] sync kura_case_0776, "sidecar_append_rejects_oversized_gap_without_file_growth", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c77510c3d9ba8ec823c3dc7698ddc588f2eb73148de6eb8412b2735af95c41c1", "7248840400a729e379287875df03efdeb091fe17447bd6d5e0d4b0a99796eb7f", "2a399ace95131220f0ee37eacef030adae1e7934f02960bc1fe5b41aa3da13d5", 4 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(PIPELINE_SIDECARS_DATA_FILE); let index_path = temp_dir.path().join(PIPELINE_SIDECARS_INDEX_FILE); let first_payload = norito::to_bytes(&DummySidecar { height: 1 }).expect("encode first sidecar"); assert!(append_batched_height_one_sidecar( &data_path, &index_path, 1, &first_payload, "dummy sidecar" )); let data_before = fs::read(&data_path).expect("read sidecar data"); let index_before = fs::read(&index_path).expect("read sidecar index"); let hostile_height = 2 + MAX_INDEXED_SIDECAR_GAP_ENTRIES + 1; let hostile_payload = norito::to_bytes(&DummySidecar { height: hostile_height, }) .expect("encode hostile sidecar"); assert!(!append_batched_height_one_sidecar( &data_path, &index_path, hostile_height, &hostile_payload, "dummy sidecar" )); assert_eq!( fs::read(&data_path).expect("read sidecar data"), data_before ); assert_eq!( fs::read(&index_path).expect("read sidecar index"), index_before ); }; #[test] sync kura_case_0777, "based_sidecar_append_rejects_oversized_backward_gap_without_file_growth", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3af850e5bbc2efd38f58bc1aff1302aa7e80cf9bf29a45bbb7cbe43d7c0ed87a", "25783f2b4cd7e0646c91320a343eb7ee2054845dcd0c07849362040bd29d6744", "2adf5333bb9eeb62163637ad0f25a5ed155d4918da8d487b6dd88a69c3e8d0ca", 4 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(LANE_ARTIFACTS_DATA_FILE); let index_path = temp_dir.path().join(LANE_ARTIFACTS_INDEX_FILE); let first_height = MAX_INDEXED_SIDECAR_GAP_ENTRIES * 3 + 17; let first_payload = norito::to_bytes(&DummySidecar { height: first_height, }) .expect("encode first based sidecar"); assert!(append_batched_first_write_sidecar( &data_path, &index_path, first_height, &first_payload, "dummy lane sidecar" )); let data_before = fs::read(&data_path).expect("read based sidecar data"); let index_before = fs::read(&index_path).expect("read based sidecar index"); let hostile_height = first_height - MAX_INDEXED_SIDECAR_GAP_ENTRIES - 1; let hostile_payload = norito::to_bytes(&DummySidecar { height: hostile_height, }) .expect("encode hostile preceding sidecar"); assert!(!append_batched_first_write_sidecar( &data_path, &index_path, hostile_height, &hostile_payload, "dummy lane sidecar" )); assert_eq!( fs::read(&data_path).expect("read based sidecar data"), data_before ); assert_eq!( fs::read(&index_path).expect("read based sidecar index"), index_before ); }; #[test] sync kura_case_0778, "sidecar_append_rejects_max_height_before_creating_files", "crates/iroha_core/src/kura/tests/11_roster_and_progress_sidecars.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5589df6460343e818f877760cb2d3bb2e45cff4286d7e33c81f30f33433382b5", "dfb472c60f962aa42c13dd998a56661a22de7705ffb6c2e4fe66701447f5ad4f", "49e3e3732d604602c8117a1b540c5ecadba97e511563552cc24c02522eba40e7", 3 => { let temp_dir = TempDir::new().unwrap(); let data_path = temp_dir.path().join(LANE_ARTIFACT_FILES.0); let index_path = temp_dir.path().join(LANE_ARTIFACT_FILES.1); let payload = norito::to_bytes(&DummySidecar { height: u64::MAX }).expect("encode max sidecar"); assert!(!append_batched_first_write_sidecar( &data_path, &index_path, u64::MAX, &payload, "dummy lane sidecar", )); assert!(!data_path.exists()); assert!(!index_path.exists()); });

@@ -7,6 +7,7 @@
 
 mod trait_bounds;
 
+#[path = "../../iroha_derive_primitives/src/emitter_ext.rs"]
 mod emitter_ext;
 mod rename;
 
@@ -311,6 +312,8 @@ impl NoritoFieldAttrs {
         let mut default = false;
         let mut skip_serializing_if = false;
         let mut with = false;
+        let mut bounded_with = false;
+        let mut json = false;
         let mut flatten = false;
         let mut needs_size = false;
 
@@ -362,6 +365,11 @@ impl NoritoFieldAttrs {
                     }
                     skip_serializing_if = true;
                 } else if meta.path.is_ident("with") {
+                    if json {
+                        return Err(
+                            meta.error("`json` cannot be combined with `with` or `bounded_with`")
+                        );
+                    }
                     let lit: syn::LitStr = meta.value()?.parse()?;
                     syn::parse_str::<syn::Path>(&lit.value()).map_err(|err| {
                         meta.error(format!("invalid path `{}`: {err}", lit.value()))
@@ -370,6 +378,31 @@ impl NoritoFieldAttrs {
                         return Err(meta.error("duplicate `with` attribute"));
                     }
                     with = true;
+                } else if meta.path.is_ident("bounded_with") {
+                    if json {
+                        return Err(
+                            meta.error("`json` cannot be combined with `with` or `bounded_with`")
+                        );
+                    }
+                    let lit: syn::LitStr = meta.value()?.parse()?;
+                    syn::parse_str::<syn::Path>(&lit.value()).map_err(|err| {
+                        meta.error(format!("invalid path `{}`: {err}", lit.value()))
+                    })?;
+                    if bounded_with {
+                        return Err(meta.error("duplicate `bounded_with` attribute"));
+                    }
+                    bounded_with = true;
+                } else if meta.path.is_ident("json") {
+                    if with || bounded_with || json {
+                        return Err(
+                            meta.error("`json` cannot be combined with `with` or `bounded_with`")
+                        );
+                    }
+                    let lit: syn::LitStr = meta.value()?.parse()?;
+                    syn::parse_str::<syn::Path>(&lit.value()).map_err(|err| {
+                        meta.error(format!("invalid path `{}`: {err}", lit.value()))
+                    })?;
+                    json = true;
                 } else if meta.path.is_ident("flatten") {
                     if meta.input.peek(syn::token::Eq) || meta.input.peek(syn::token::Paren) {
                         return Err(meta.error("`flatten` does not take a value"));
@@ -998,6 +1031,58 @@ mod tests {
                 .to_string()
                 .contains("unknown `norito` field attribute")
         );
+    }
+
+    #[test]
+    fn bounded_and_combined_field_helpers_are_accepted_and_validated() {
+        let bounded: syn::Field = parse_quote! {
+            #[norito(
+                with = "helpers",
+                bounded_with = "helpers::serialize_bounded"
+            )]
+            value: u32
+        };
+        NoritoFieldAttrs::from_attributes(&bounded.attrs)
+            .expect("schema parsing must accept Norito's bounded writer helper");
+
+        let duplicate: syn::Field = parse_quote! {
+            #[norito(bounded_with = "helpers::first", bounded_with = "helpers::second")]
+            value: u32
+        };
+        let error = NoritoFieldAttrs::from_attributes(&duplicate.attrs)
+            .expect_err("duplicate bounded helper must reject");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate `bounded_with` attribute")
+        );
+
+        let combined: syn::Field = parse_quote! {
+            #[norito(json = "helpers")]
+            value: u32
+        };
+        NoritoFieldAttrs::from_attributes(&combined.attrs)
+            .expect("schema parsing must accept Norito's combined JSON helper");
+
+        let conflicting: [syn::Field; 2] = [
+            parse_quote! {
+                #[norito(with = "legacy", json = "helpers")]
+                value: u32
+            },
+            parse_quote! {
+                #[norito(json = "helpers", bounded_with = "legacy::serialize")]
+                value: u32
+            },
+        ];
+        for conflicting in conflicting {
+            let error = NoritoFieldAttrs::from_attributes(&conflicting.attrs)
+                .expect_err("combined helper modes must reject");
+            assert!(
+                error
+                    .to_string()
+                    .contains("`json` cannot be combined with `with` or `bounded_with`")
+            );
+        }
     }
 
     #[test]

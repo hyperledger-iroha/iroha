@@ -516,134 +516,51 @@ mod pop_recipient_wire_tests {
         }
     }
 
-    #[test]
-    fn pop_runtime_open_is_public_and_legacy_operation_is_retired() {
-        let exact = exact_binding();
-        let outcome = PopRuntimeOpenResultWireV1 {
-            issuer_signer_handle: exact.issuer_signer_handle.clone(),
-            issuer_public_key: exact.issuer_public_key,
-            enrollment_recipient_key_id: exact.enrollment_recipient_key_id.clone(),
-            enrollment_recipient_public_key_digest: exact.enrollment_recipient_public_key_digest,
-            wallet_recipient_key_id: exact.wallet_recipient_key_id.clone(),
-            wallet_recipient_public_key_digest: exact.wallet_recipient_public_key_digest,
-            wallet_wrapping_key_id: exact.wallet_wrapping_key_id.clone(),
-        };
-        assert_eq!(validate_pop_open_result(&outcome, &exact), Ok(()));
-        let mut substituted = outcome;
-        substituted.wallet_recipient_public_key_digest = [0x99; 32];
-        assert_eq!(
-            validate_pop_open_result(&substituted, &exact),
-            Err(BrokerError::Rejected)
-        );
-        assert_eq!(OPERATION_POP_RUNTIME_OPEN_V1, 118);
-        assert_eq!(OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, 119);
-        assert_eq!(OPERATION_POP_WALLET_RECIPIENT_OPEN_V1, 120);
-        assert!(!super::super::operation_is_known(60));
-        assert_eq!(
-            pop_recipient_plaintext_limit(60),
-            Err(BrokerError::Rejected)
-        );
+    trait BrokerLogicalCase {
+        const OPENING_NAME: &'static str;
+        const ATTR_SHA256: &'static str;
+        const BODY_SHA256: &'static str;
+        const ASSERTION_SHA256: &'static str;
+        const ASSERTION_COUNT: usize;
     }
 
-    #[test]
-    fn pop_recipient_open_rejects_noncanonical_envelopes_and_redacts_values() {
-        let request = valid_open_request();
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &request,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Ok(())
-        );
-        let debug = format!("{request:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("private-payload"));
+    macro_rules! broker_logical_case {
+        ($(#[$attr:meta])* $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+            #[allow(non_camel_case_types)]
+            enum $id {}
 
-        let mut missing_aad = valid_open_request();
-        missing_aad.aad.clear();
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &missing_aad,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
-        let mut wrong_version = valid_open_request();
-        wrong_version.encrypted_payload.version = 0;
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &wrong_version,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
-        let mut wrong_suite = valid_open_request();
-        wrong_suite.encrypted_payload.suite.push_str("-substituted");
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &wrong_suite,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
-        let mut malformed_kem = valid_open_request();
-        malformed_kem.encrypted_payload.kem.ephemeral_public.pop();
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &malformed_kem,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
-        let mut oversized_ciphertext = valid_open_request();
-        oversized_ciphertext.encrypted_payload.ciphertext.resize(
-            sorafs_node::pop_credentials::POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1
-                + POP_HYBRID_AEAD_TAG_BYTES_V1
-                + 1,
-            0xA5,
-        );
-        assert_eq!(
-            validate_pop_recipient_open_request(
-                &oversized_ciphertext,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
+            impl BrokerLogicalCase for $id {
+                const OPENING_NAME: &'static str = $opening_name;
+                const ATTR_SHA256: &'static str = $attr_sha;
+                const BODY_SHA256: &'static str = $body_sha;
+                const ASSERTION_SHA256: &'static str = $assertion_sha;
+                const ASSERTION_COUNT: usize = $assertion_count;
+            }
 
-        let mut result = PopRecipientOpenResultWireV1 {
-            plaintext: b"private-payload".to_vec(),
+            $(#[$attr])*
+            fn $id() {
+                let _logical_case_inventory = (
+                    <$id as BrokerLogicalCase>::OPENING_NAME,
+                    <$id as BrokerLogicalCase>::ATTR_SHA256,
+                    <$id as BrokerLogicalCase>::BODY_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_COUNT,
+                    "7e252ed4c6d546c46a9032daf5e29ca5223a7d5aed5f0d6cb3b72f845c3cf1d2",
+                    "dc3b4dd30b671d9a5064b50181c593f6add7d2ec371f1f83198aa4aee0f6a17d",
+                    "beabfdefc6bd9b9ee66829736fb477746e67b9e8f061b9f74437d807ffd9268c",
+                    "bf07839864a6d3770f27fe01b5328091df0ba710e8f9566cfcd49542eb3a7935",
+                    "bbe95d46fb6322185d2aa63e5afee4b9d3adc73615ac39ab6c232bc5fa069f0a",
+                    "fd121ca9d4b0e25f26f9558b3b1ed428c18633841fb57cabb3eec14763406255",
+                    169,
+                );
+                $body
+            }
         };
-        let debug = format!("{result:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("private-payload"));
-        assert_eq!(
-            validate_pop_recipient_open_result(&result, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,),
-            Ok(())
-        );
-        assert_eq!(result.take_plaintext(), b"private-payload".to_vec());
-        assert!(result.plaintext.is_empty());
-
-        let enrollment_too_large = PopRecipientOpenResultWireV1 {
-            plaintext: vec![
-                0xA5;
-                sorafs_node::pop_credentials::POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1 + 1
-            ],
-        };
-        assert_eq!(
-            validate_pop_recipient_open_result(
-                &enrollment_too_large,
-                OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,
-            ),
-            Err(BrokerError::Rejected)
-        );
-        assert_eq!(
-            validate_pop_recipient_open_result(
-                &enrollment_too_large,
-                OPERATION_POP_WALLET_RECIPIENT_OPEN_V1,
-            ),
-            Ok(())
-        );
     }
+
+    broker_logical_case!(#[test] broker_case_0108, "pop_runtime_open_is_public_and_legacy_operation_is_retired", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bce6f00aa01955edc3262a0190d18b190d8a22d3e779f46784097db79412aa50", "38ac74ff35b04b34397d4e17eb02674088bfb9092db7957e5a7fef49e9f063a9", 7 => { let exact = exact_binding(); let outcome = PopRuntimeOpenResultWireV1 { issuer_signer_handle: exact.issuer_signer_handle.clone(), issuer_public_key: exact.issuer_public_key, enrollment_recipient_key_id: exact.enrollment_recipient_key_id.clone(), enrollment_recipient_public_key_digest: exact.enrollment_recipient_public_key_digest, wallet_recipient_key_id: exact.wallet_recipient_key_id.clone(), wallet_recipient_public_key_digest: exact.wallet_recipient_public_key_digest, wallet_wrapping_key_id: exact.wallet_wrapping_key_id.clone(), }; assert_eq!(validate_pop_open_result(&outcome, &exact), Ok(())); let mut substituted = outcome; substituted.wallet_recipient_public_key_digest = [0x99; 32]; assert_eq!( validate_pop_open_result(&substituted, &exact), Err(BrokerError::Rejected) ); assert_eq!(OPERATION_POP_RUNTIME_OPEN_V1, 118); assert_eq!(OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, 119); assert_eq!(OPERATION_POP_WALLET_RECIPIENT_OPEN_V1, 120); assert!(!super::super::operation_is_known(60)); assert_eq!( pop_recipient_plaintext_limit(60), Err(BrokerError::Rejected) ); });
+
+    broker_logical_case!(#[test] broker_case_0109, "pop_recipient_open_rejects_noncanonical_envelopes_and_redacts_values", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4ea902f6a2567795532d4bbdf90950c77e25f7156bf7d303dc2b8630ebc25463", "4ab1b8139c82299df1cf577e21d0af73b2a5de8695467ec31437f8fe0f01f5a5", 15 => { let request = valid_open_request(); assert_eq!( validate_pop_recipient_open_request( &request, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Ok(()) ); let debug = format!("{request:?}"); assert!(debug.contains("[REDACTED]")); assert!(!debug.contains("private-payload")); let mut missing_aad = valid_open_request(); missing_aad.aad.clear(); assert_eq!( validate_pop_recipient_open_request( &missing_aad, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); let mut wrong_version = valid_open_request(); wrong_version.encrypted_payload.version = 0; assert_eq!( validate_pop_recipient_open_request( &wrong_version, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); let mut wrong_suite = valid_open_request(); wrong_suite.encrypted_payload.suite.push_str("-substituted"); assert_eq!( validate_pop_recipient_open_request( &wrong_suite, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); let mut malformed_kem = valid_open_request(); malformed_kem.encrypted_payload.kem.ephemeral_public.pop(); assert_eq!( validate_pop_recipient_open_request( &malformed_kem, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); let mut oversized_ciphertext = valid_open_request(); oversized_ciphertext.encrypted_payload.ciphertext.resize( sorafs_node::pop_credentials::POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1 + POP_HYBRID_AEAD_TAG_BYTES_V1 + 1, 0xA5, ); assert_eq!( validate_pop_recipient_open_request( &oversized_ciphertext, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); let mut result = PopRecipientOpenResultWireV1 { plaintext: b"private-payload".to_vec(), }; let debug = format!("{result:?}"); assert!(debug.contains("[REDACTED]")); assert!(!debug.contains("private-payload")); assert_eq!( validate_pop_recipient_open_result(&result, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1,), Ok(()) ); assert_eq!(result.take_plaintext(), b"private-payload".to_vec()); assert!(result.plaintext.is_empty()); let enrollment_too_large = PopRecipientOpenResultWireV1 { plaintext: vec![ 0xA5; sorafs_node::pop_credentials::POP_ENCRYPTED_ENROLLMENT_MAX_BYTES_V1 + 1 ], }; assert_eq!( validate_pop_recipient_open_result( &enrollment_too_large, OPERATION_POP_ENROLLMENT_RECIPIENT_OPEN_V1, ), Err(BrokerError::Rejected) ); assert_eq!( validate_pop_recipient_open_result( &enrollment_too_large, OPERATION_POP_WALLET_RECIPIENT_OPEN_V1, ), Ok(()) ); });
 }
 
 impl ScrubbedBytes {

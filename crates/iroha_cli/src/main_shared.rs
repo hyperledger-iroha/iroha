@@ -19,6 +19,7 @@ mod jurisdiction;
 mod list_support;
 mod nexus;
 mod offline;
+mod operator_key;
 mod runtime;
 mod soracloud;
 mod space_directory;
@@ -27,6 +28,15 @@ mod subscriptions;
 mod sumeragi;
 mod taira;
 mod zk; // ZK helpers (app API convenience) // IVM/ABI helpers
+
+#[cfg(test)]
+macro_rules! cli_case {
+    ($name:ident => $body:block) => {
+        #[test]
+        fn $name() $body
+    };
+}
+
 use clap::{ArgAction, CommandFactory, FromArgMatches, error::ErrorKind};
 use iroha_i18n::{Bundle, Localizer, detect_language};
 use iroha_version::BuildLine;
@@ -65,6 +75,28 @@ const VERGEN_GIT_SHA: &str = match option_env!("VERGEN_GIT_SHA") {
     Some(value) => value,
     None => "unknown",
 };
+
+// The first-release CLI accepts instruction JSON and bytecode through stdin. Sixty-four MiB is
+// above the default 10 MiB transaction wire limit (including JSON/base64 expansion) and matches
+// the largest configured signed-transaction corridor, while keeping a pipe from consuming
+// unbounded resident memory before semantic admission runs.
+const MAX_CLI_STDIN_BYTES_V1: usize = 64 * 1024 * 1024;
+// The transaction model admits at most 100,000 instructions. The aggregate allowance leaves ten
+// lexical values per instruction, while the allocation budget bounds typed decoding after the
+// allocation-free lexical preflight has accepted the document.
+const MAX_CLI_JSON_SEQUENCE_ELEMENTS_V1: usize = 100_000;
+const MAX_CLI_JSON_FIELD_BYTES_V1: usize = 16 * 1024 * 1024;
+const MAX_CLI_JSON_TOTAL_ELEMENTS_V1: usize = 1_000_000;
+const MAX_CLI_JSON_DECODE_ALLOCATION_BYTES_V1: usize = 128 * 1024 * 1024;
+const MAX_CLI_JSON_NESTING_DEPTH_V1: usize = 64;
+
+const CLI_JSON_DECODE_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::new(
+    MAX_CLI_JSON_SEQUENCE_ELEMENTS_V1,
+    MAX_CLI_JSON_FIELD_BYTES_V1,
+    MAX_CLI_JSON_TOTAL_ELEMENTS_V1,
+    MAX_CLI_JSON_DECODE_ALLOCATION_BYTES_V1,
+    MAX_CLI_JSON_NESTING_DEPTH_V1,
+);
 
 fn build_line() -> BuildLine {
     BuildLine::from_bin_name(env!("CARGO_BIN_NAME"))
@@ -407,6 +439,13 @@ struct Args {
     /// By default, `iroha` reads `client.toml`; runtime commands require it to be present and readable.
     #[arg(short, long, value_name("PATH"))]
     config: Option<PathBuf>,
+    /// Absolute path to an owner-only operator private-key file for operator reads.
+    ///
+    /// This runtime-only credential is never inferred from the account key, environment, or
+    /// client TOML. The selected node must allowlist its public key for the configured exact
+    /// NetworkId.
+    #[arg(long, value_name("ABSOLUTE_PATH"))]
+    operator_private_key_file: Option<PathBuf>,
     /// Print configuration details to stderr
     #[arg(short, long)]
     verbose: bool,
@@ -512,7 +551,15 @@ trait RunContext {
     fn println(&mut self, data: impl Display) -> Result<()>;
 
     fn client_from_config(&self) -> Client {
-        Client::new(self.config().clone())
+        let mut client = Client::new(self.config().clone());
+        if let Some(operator_key_pair) = self.operator_key_pair() {
+            client.set_operator_key_pair(operator_key_pair.clone());
+        }
+        client
+    }
+
+    fn operator_key_pair(&self) -> Option<&KeyPair> {
+        None
     }
 
     fn server_version(&self) -> Result<String> {
@@ -683,6 +730,7 @@ struct PrintJsonContext<W, E> {
     write: W,
     err_write: E,
     config: Config,
+    operator_key_pair: Option<KeyPair>,
     transaction_metadata: Option<Metadata>,
     fee_payment: FeePaymentArgs,
     input_instructions: bool,
@@ -698,6 +746,10 @@ impl<W: std::io::Write, E: std::io::Write> RunContext for PrintJsonContext<W, E>
 
     fn transaction_metadata(&self) -> Option<&Metadata> {
         self.transaction_metadata.as_ref()
+    }
+
+    fn operator_key_pair(&self) -> Option<&KeyPair> {
+        self.operator_key_pair.as_ref()
     }
 
     fn transaction_fee_payment(&self) -> Result<FeePaymentIntent> {
@@ -1349,7 +1401,7 @@ fn run_with_line(build_line: BuildLine) -> ReportResult<(), MainError> {
         }
     };
     if let Some(path) = config_path
-        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(raw) = read_cli_text_file_bounded(&path, "client configuration")
         && let Ok(value) = toml::from_str::<toml::Value>(&raw)
     {
         apply_transaction_overrides(&mut config, &value);
@@ -1370,11 +1422,23 @@ fn run_with_line(build_line: BuildLine) -> ReportResult<(), MainError> {
         );
     }
 
+    let operator_key_pair = args
+        .operator_private_key_file
+        .as_deref()
+        .map(operator_key::load_operator_key_pair)
+        .transpose()
+        .map_err(|error| {
+            Report::new(MainError::Config)
+                .attach("failed to load runtime operator signing key")
+                .attach(error.to_string())
+        })?;
+
     let output_format = effective_output_format(&args);
     let mut context = PrintJsonContext {
         write: io::stdout(),
         err_write: io::stderr(),
         config,
+        operator_key_pair,
         transaction_metadata: None,
         fee_payment: args.fee_payment,
         input_instructions: args.input,
@@ -1383,7 +1447,8 @@ fn run_with_line(build_line: BuildLine) -> ReportResult<(), MainError> {
         i18n: i18n.clone(),
     };
     if let Some(path) = args.metadata {
-        let str = fs::read_to_string(&path)
+        let str = read_cli_text_file_bounded(&path, "transaction metadata")
+            .into_report()
             .change_context(MainError::TransactionMetadata)
             .attach("failed to read to string")?;
         let metadata: Metadata = parse_json(&str)
@@ -3028,8 +3093,7 @@ mod asset {
                 }
             }
 
-            #[test]
-            fn numeric_spec_from_scale_validates_runtime_scale() {
+            cli_case!(numeric_spec_from_scale_validates_runtime_scale => {
                 assert_eq!(
                     numeric_spec_from_scale(None)
                         .expect("unconstrained spec")
@@ -3057,10 +3121,9 @@ mod asset {
                         .contains(&format!("between 0 and {MAX_DECIMAL_SCALE}")),
                     "{error:?}"
                 );
-            }
+            });
 
-            #[test]
-            fn register_alias_derives_from_name_domain_and_dataspace() {
+            cli_case!(register_alias_derives_from_name_domain_and_dataspace => {
                 let mut args = base_register_args();
                 args.alias_domain = Some("issuer".parse().expect("valid alias domain"));
                 args.alias_dataspace = Some("main".parse().expect("valid alias dataspace"));
@@ -3069,10 +3132,9 @@ mod asset {
                     .expect("alias should derive")
                     .expect("alias should be present");
                 assert_eq!(alias.as_ref(), "Rose#issuer.main");
-            }
+            });
 
-            #[test]
-            fn register_alias_derives_short_form_from_name_and_dataspace() {
+            cli_case!(register_alias_derives_short_form_from_name_and_dataspace => {
                 let mut args = base_register_args();
                 args.alias_dataspace = Some("main".parse().expect("valid alias dataspace"));
 
@@ -3080,7 +3142,7 @@ mod asset {
                     .expect("alias should derive")
                     .expect("alias should be present");
                 assert_eq!(alias.as_ref(), "Rose#main");
-            }
+            });
         }
     }
 
@@ -3311,8 +3373,7 @@ mod asset {
             assert_eq!(&asset_transfer.destination, to);
         }
 
-        #[test]
-        fn explicit_policy_rejects_ensure_destination_without_explicit_scope() {
+        cli_case!(explicit_policy_rejects_ensure_destination_without_explicit_scope => {
             let (args, to, asset_id) = sample_transfer_args(true);
             let policy = AccountAdmissionPolicy {
                 mode: AccountAdmissionMode::ExplicitOnly,
@@ -3325,10 +3386,9 @@ mod asset {
                     .contains("no longer infers a registration domain"),
                 "unexpected error: {err}"
             );
-        }
+        });
 
-        #[test]
-        fn implicit_policy_skips_register_instruction() {
+        cli_case!(implicit_policy_skips_register_instruction => {
             let (args, to, asset_id) = sample_transfer_args(true);
             let instructions = asset_transfer_instructions(
                 asset_id,
@@ -3339,10 +3399,9 @@ mod asset {
             .expect("instructions");
             assert_eq!(instructions.len(), 1);
             assert_transfer_destination(&instructions[0], &to);
-        }
+        });
 
-        #[test]
-        fn ensure_flag_off_sends_transfer_only() {
+        cli_case!(ensure_flag_off_sends_transfer_only => {
             let (args, to, asset_id) = sample_transfer_args(false);
             let policy = AccountAdmissionPolicy {
                 mode: AccountAdmissionMode::ExplicitOnly,
@@ -3352,7 +3411,7 @@ mod asset {
                 .expect("instructions");
             assert_eq!(instructions.len(), 1);
             assert_transfer_destination(&instructions[0], &to);
-        }
+        });
     }
 }
 
@@ -3900,12 +3959,11 @@ mod peer {
         use super::*;
         use iroha_test_samples::PEER_KEYPAIR;
 
-        #[test]
-        fn peer_ids_only_renders_public_key_strings() {
+        cli_case!(peer_ids_only_renders_public_key_strings => {
             let peer_id = PeerId::from(PEER_KEYPAIR.public_key().clone());
             let rendered = peer_ids_only(&[peer_id]);
             assert_eq!(rendered, vec![PEER_KEYPAIR.public_key().to_string()]);
-        }
+        });
     }
 }
 
@@ -4632,15 +4690,13 @@ mod multisig {
             }
         }
 
-        #[test]
-        fn ttl_override_within_policy_is_allowed() {
+        cli_case!(ttl_override_within_policy_is_allowed => {
             let policy = NonZeroU64::new(5_000).unwrap();
             let requested = NonZeroU64::new(4_000).unwrap();
             assert!(validate_ttl_override(requested, policy).is_ok());
-        }
+        });
 
-        #[test]
-        fn ttl_override_above_policy_is_rejected() {
+        cli_case!(ttl_override_above_policy_is_rejected => {
             let policy = NonZeroU64::new(5_000).unwrap();
             let requested = NonZeroU64::new(6_000).unwrap();
             let err = validate_ttl_override(requested, policy).unwrap_err();
@@ -4648,10 +4704,9 @@ mod multisig {
             assert!(message.contains("exceeds the policy cap"));
             assert!(message.contains("6000"));
             assert!(message.contains("5000"));
-        }
+        });
 
-        #[test]
-        fn selector_explicit_collection_merges_pages_and_authorities_deterministically() {
+        cli_case!(selector_explicit_collection_merges_pages_and_authorities_deterministically => {
             let first_account = AccountId::new(fixture_key_pair(0x51).public_key().clone());
             let second_account = AccountId::new(fixture_key_pair(0x52).public_key().clone());
             let selectors = vec!["first@sbp".to_owned(), "second@sbp".to_owned()];
@@ -4708,10 +4763,9 @@ mod multisig {
                     ("second@sbp".to_owned(), None, Some(2)),
                 ]
             );
-        }
+        });
 
-        #[test]
-        fn selector_explicit_collection_rejects_empty_duplicate_and_repeated_cursor_inputs() {
+        cli_case!(selector_explicit_collection_rejects_empty_duplicate_and_repeated_cursor_inputs => {
             let mut never_fetch =
                 |_request| -> Result<iroha::client::MultisigProposalsQueryResponse> {
                     panic!("invalid selector must fail before I/O")
@@ -4743,10 +4797,9 @@ mod multisig {
             let error = collect_multisig_proposals_with(&["loop@sbp".to_owned()], None, &mut fetch)
                 .expect_err("repeated cursor must fail closed");
             assert!(error.to_string().contains("repeated cursor"));
-        }
+        });
 
-        #[test]
-        fn selector_explicit_collection_deduplicates_identical_entries_and_rejects_conflicts() {
+        cli_case!(selector_explicit_collection_deduplicates_identical_entries_and_rejects_conflicts => {
             let account = AccountId::new(fixture_key_pair(0x56).public_key().clone());
             let selectors = vec!["first@sbp".to_owned(), "second@sbp".to_owned()];
             let identical = sample_proposal_entry("b", 7);
@@ -4782,10 +4835,9 @@ mod multisig {
                     .to_string()
                     .contains("conflicting multisig proposal payload")
             );
-        }
+        });
 
-        #[test]
-        fn render_multisig_list_all_text_outputs_human_readable_blocks() {
+        cli_case!(render_multisig_list_all_text_outputs_human_readable_blocks => {
             let account = AccountId::new(fixture_key_pair(0x55).public_key().clone());
             let entry =
                 multisig_list_all_entry_from_proposal(account, sample_proposal_entry("a", 42));
@@ -4798,13 +4850,12 @@ mod multisig {
             assert!(rendered.contains("operation_type: TRANSFER"));
             assert!(rendered.contains("intent: {\"sequence\":\"a\"}"));
             assert!(rendered.contains("proposed_at_ms: 42"));
-        }
+        });
 
-        #[test]
-        fn render_multisig_list_all_text_is_empty_for_empty_results() {
+        cli_case!(render_multisig_list_all_text_is_empty_for_empty_results => {
             let rendered = render_multisig_list_all_text(&[]).expect("render empty text");
             assert!(rendered.is_empty());
-        }
+        });
     }
 }
 
@@ -4841,11 +4892,8 @@ mod query {
             // {"iterable": {"type": "FindPeers", "params": {"limit": 100, "offset": 0, "fetch_size": 128}}}
             use iroha::data_model::query::json::QueryEnvelopeJson;
             let client = context.client_from_config();
-            // Read stdin
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            let envelope: QueryEnvelopeJson =
-                norito::json::from_str(&buf).wrap_err("decode query envelope")?;
+            let buf = string_from_stdin()?;
+            let envelope: QueryEnvelopeJson = parse_json(&buf).wrap_err("decode query envelope")?;
             let request = envelope
                 .into_request()
                 .map_err(|err| eyre!(format!("invalid query JSON: {err}")))?;
@@ -4890,8 +4938,7 @@ mod query {
     impl Run for StdinRaw {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
             let client = context.client_from_config();
-            let mut s = String::new();
-            std::io::stdin().read_to_string(&mut s)?;
+            let s = string_from_stdin()?;
             let s = s.trim();
             let body =
                 decode_base64_or_hex(s, "invalid hex length for SignedQuery body", "invalid hex")?;
@@ -5251,20 +5298,17 @@ mod transaction {
     mod tests {
         use super::*;
 
-        #[test]
-        fn ping_message_appends_index_when_multiple() {
+        cli_case!(ping_message_appends_index_when_multiple => {
             assert_eq!(ping_message("hello", 0, 3, false), "hello-1");
             assert_eq!(ping_message("hello", 2, 3, false), "hello-3");
-        }
+        });
 
-        #[test]
-        fn ping_message_respects_no_index() {
+        cli_case!(ping_message_respects_no_index => {
             assert_eq!(ping_message("hello", 0, 3, true), "hello");
             assert_eq!(ping_message("hello", 0, 1, false), "hello");
-        }
+        });
 
-        #[test]
-        fn dispatch_ping_work_tracks_failures() {
+        cli_case!(dispatch_ping_work_tracks_failures => {
             let result = dispatch_ping_work(5, 3, || {
                 move |index| {
                     if index % 2 == 0 {
@@ -5276,24 +5320,21 @@ mod transaction {
             assert_eq!(result.attempted, 5);
             assert!(result.failed >= 2);
             assert!(result.first_error.is_some());
-        }
+        });
 
-        #[test]
-        fn resolve_ping_parallel_caps_workers() {
+        cli_case!(resolve_ping_parallel_caps_workers => {
             let (parallel, clamped) = resolve_ping_parallel(10, 8, 4);
             assert_eq!(parallel, 4);
             assert!(clamped);
-        }
+        });
 
-        #[test]
-        fn resolve_ping_parallel_allows_cap_disable() {
+        cli_case!(resolve_ping_parallel_allows_cap_disable => {
             let (parallel, clamped) = resolve_ping_parallel(10, 8, 0);
             assert_eq!(parallel, 8);
             assert!(!clamped);
-        }
+        });
 
-        #[test]
-        fn ping_nonce_inserts_when_missing() {
+        cli_case!(ping_nonce_inserts_when_missing => {
             let mut metadata = Metadata::default();
             let inserted = maybe_add_ping_nonce(&mut metadata, 10, 2);
             assert!(inserted);
@@ -5303,10 +5344,9 @@ mod transaction {
                 .try_into_any_norito::<u64>()
                 .expect("ping nonce should be u64");
             assert_eq!(value, 12);
-        }
+        });
 
-        #[test]
-        fn ping_nonce_skips_when_present() {
+        cli_case!(ping_nonce_skips_when_present => {
             let mut metadata = Metadata::default();
             metadata.insert(PING_NONCE_KEY.clone(), 99_u64);
             let inserted = maybe_add_ping_nonce(&mut metadata, 10, 2);
@@ -5317,7 +5357,7 @@ mod transaction {
                 .try_into_any_norito::<u64>()
                 .expect("ping nonce should be u64");
             assert_eq!(value, 99);
-        }
+        });
     }
 
     #[derive(clap::Args, Debug)]
@@ -5334,7 +5374,7 @@ mod transaction {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
             let Ivm { path, gas_limit } = self;
             let blob = if let Some(path) = path {
-                fs::read(path)
+                read_cli_file_bounded(&path, "IVM bytecode")
                     .wrap_err("Failed to read IVM bytecode from the file into the buffer")?
             } else {
                 bytes_from_stdin()
@@ -6345,14 +6385,14 @@ mod trigger {
                 self.instructions_stdin,
             ) {
                 (Some(path), None, false) => {
-                    let bc = fs::read(path)
+                    let bc = read_cli_file_bounded(path, "trigger IVM bytecode")
                         .map(IvmBytecode::from_compiled)
                         .wrap_err("Failed to read IVM bytecode from the file")?;
                     Executable::from(bc)
                 }
                 (None, Some(file), false) => {
-                    let s =
-                        fs::read_to_string(file).wrap_err("Failed to read instructions file")?;
+                    let s = read_cli_text_file_bounded(file, "trigger instruction JSON")
+                        .wrap_err("Failed to read instructions file")?;
                     let instrs: Vec<InstructionBox> = crate::parse_json(&s)
                         .wrap_err("Failed to parse JSON instructions from file")?;
                     Executable::from(instrs)
@@ -6602,7 +6642,7 @@ mod executor {
                     context.print_data(&model)
                 }
                 Upgrade(args) => {
-                    let instruction = fs::read(args.path)
+                    let instruction = read_cli_file_bounded(&args.path, "executor IVM bytecode")
                         .map(IvmBytecode::from_compiled)
                         .map(Executor::new)
                         .map(iroha::data_model::isi::Upgrade::new)
@@ -8287,8 +8327,7 @@ mod settlement {
                     .expect("snapshot present")
             }
 
-            #[test]
-            fn dvp_preview_accepts_instrument_present_in_crosswalk() {
+            cli_case!(dvp_preview_accepts_instrument_present_in_crosswalk => {
                 let snapshots = crosswalk_snapshot(
                     r#"{
                         "version":"2024-05-01",
@@ -8303,10 +8342,9 @@ mod settlement {
                     &SettlementPreviewOptions::default(),
                 )
                 .expect("preview succeeds");
-            }
+            });
 
-            #[test]
-            fn dvp_preview_rejects_unknown_instrument() {
+            cli_case!(dvp_preview_rejects_unknown_instrument => {
                 let snapshots = crosswalk_snapshot(
                     r#"{
                         "version":"2024-05-01",
@@ -8325,10 +8363,9 @@ mod settlement {
                     err.to_string()
                         .contains("not present in the supplied ISO reference crosswalk")
                 );
-            }
+            });
 
-            #[test]
-            fn instrument_reference_error_reports_missing_ledger_mapping() {
+            cli_case!(instrument_reference_error_reports_missing_ledger_mapping => {
                 let err = instrument_reference_error(
                     "037833100",
                     ReferenceDataError::MissingLedgerMapping {
@@ -8341,10 +8378,9 @@ mod settlement {
                 assert!(msg.contains("`--delivery-instrument-id` `037833100`"));
                 assert!(msg.contains("US0378331005"));
                 assert!(msg.contains("asset_definition_id_or_asset_id"));
-            }
+            });
 
-            #[test]
-            fn dvp_preview_uses_placeholder_currency_without_definition_context() {
+            cli_case!(dvp_preview_uses_placeholder_currency_without_definition_context => {
                 let domain: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
                 let seller = account_with_seed(&domain, 0x11);
                 let buyer = account_with_seed(&domain, 0x22);
@@ -8398,10 +8434,9 @@ mod settlement {
                     parsed.field_text("Plan/Atomicity"),
                     Some("COMMIT_FIRST_LEG")
                 );
-            }
+            });
 
-            #[test]
-            fn dvp_preview_applies_hold_partial_mic_and_linkages() {
+            cli_case!(dvp_preview_applies_hold_partial_mic_and_linkages => {
                 let options = SettlementPreviewOptions {
                     hold_indicator: true,
                     partial_indicator: PartialIndicatorArg::Parq,
@@ -8441,10 +8476,9 @@ mod settlement {
                     parsed.field_text("Lnkgs/Lnkg[1]/Ref/Prtry"),
                     Some("PACS009-CLS")
                 );
-            }
+            });
 
-            #[test]
-            fn pvp_preview_applies_partial_and_condition() {
+            cli_case!(pvp_preview_applies_partial_and_condition => {
                 let options = SettlementPreviewOptions {
                     hold_indicator: true,
                     partial_indicator: PartialIndicatorArg::Parc,
@@ -8464,7 +8498,7 @@ mod settlement {
                 );
                 assert_eq!(parsed.field_text("SttlmDt"), Some("2026-02-02"));
                 assert_eq!(parsed.field_text("PlcOfSttlm/MktId"), Some("XLON"));
-            }
+            });
         }
     }
 }
@@ -8503,7 +8537,16 @@ fn parse_json<T>(s: &str) -> Result<T>
 where
     T: JsonDeserialize,
 {
-    norito::json::from_json(s).map_err(|err| eyre!("failed to parse JSON: {err}"))
+    norito::json::preflight_slice(
+        s.as_bytes(),
+        norito::json::JsonPreflightLimits::from_decode_limits(
+            MAX_CLI_STDIN_BYTES_V1,
+            CLI_JSON_DECODE_LIMITS_V1,
+        ),
+    )
+    .map_err(|error| eyre!("failed to admit JSON input: {error}"))?;
+    norito::with_decode_limits_scope(CLI_JSON_DECODE_LIMITS_V1, || norito::json::from_json(s))
+        .map_err(|err| eyre!("failed to parse JSON: {err}"))
 }
 
 fn resolve_account_id_with(literal: &str) -> Result<AccountId> {
@@ -8616,15 +8659,87 @@ fn parse_register_account_id(literal: &str) -> Result<AccountId> {
 }
 
 fn string_from_stdin() -> Result<String> {
-    let mut buf = String::new();
-    io::stdin().read_to_string(&mut buf)?;
-    Ok(buf)
+    let bytes = read_cli_input_bounded(&mut io::stdin().lock(), MAX_CLI_STDIN_BYTES_V1, "stdin")?;
+    String::from_utf8(bytes).map_err(|error| eyre!("stdin is not valid UTF-8: {error}"))
 }
 
 fn bytes_from_stdin() -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    io::stdin().read_to_end(&mut buf)?;
-    Ok(buf)
+    read_cli_input_bounded(&mut io::stdin().lock(), MAX_CLI_STDIN_BYTES_V1, "stdin")
+}
+
+fn read_cli_input_bounded<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8 * 1024];
+    while bytes.len() < max_bytes {
+        let remaining = max_bytes - bytes.len();
+        let read_len = remaining.min(chunk.len());
+        let count = loop {
+            match reader.read(&mut chunk[..read_len]) {
+                Ok(count) => break count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bytes
+            .try_reserve_exact(count)
+            .map_err(|error| eyre!("failed to reserve {label} buffer storage: {error}"))?;
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+
+    let mut growth_probe = [0_u8; 1];
+    let extra = loop {
+        match reader.read(&mut growth_probe) {
+            Ok(count) => break count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if extra != 0 {
+        eyre::bail!("{label} exceeds the first-release limit of {max_bytes} bytes");
+    }
+    Ok(bytes)
+}
+
+fn read_cli_file_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let mut file = fs::File::open(path)
+        .wrap_err_with(|| format!("failed to open {label} {}", path.display()))?;
+    let before = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
+    if !before.is_file() {
+        eyre::bail!("{label} must be a regular file: {}", path.display());
+    }
+    if before.len() > MAX_CLI_STDIN_BYTES_V1 as u64 {
+        eyre::bail!(
+            "{label} {} exceeds the first-release limit of {} bytes",
+            path.display(),
+            MAX_CLI_STDIN_BYTES_V1
+        );
+    }
+    let bytes = read_cli_input_bounded(&mut file, MAX_CLI_STDIN_BYTES_V1, label)?;
+    let after = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to reinspect {label} {}", path.display()))?;
+    if before.len() != after.len() || after.len() != bytes.len() as u64 {
+        eyre::bail!(
+            "{label} changed while it was being read: {}",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+fn read_cli_text_file_bounded(path: &Path, label: &str) -> Result<String> {
+    let bytes = read_cli_file_bounded(path, label)?;
+    String::from_utf8(bytes)
+        .map_err(|error| eyre!("{label} {} is not valid UTF-8: {error}", path.display()))
 }
 
 fn decode_base64_or_hex(
@@ -8741,6 +8856,7 @@ mod tests {
         num::NonZeroU64,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
+    use tempfile::NamedTempFile;
     use tokio::runtime::Runtime;
     use url::Url;
 
@@ -8759,15 +8875,58 @@ mod tests {
         sample_canonical_i105_literal(seed).replacen("sora", "ｓｏｒａ", 1)
     }
 
-    #[test]
-    fn parse_register_account_id_accepts_canonical_i105_literal() {
+    cli_case!(bounded_cli_input_accepts_exact_limit => {
+        let input = [0xA5; 32];
+        let mut reader = input.as_slice();
+        let bytes = read_cli_input_bounded(&mut reader, input.len(), "test stdin")
+            .expect("an exact-boundary stdin document is accepted");
+        assert_eq!(bytes, input);
+    });
+
+    cli_case!(bounded_cli_input_rejects_limit_plus_one => {
+        let input = [0xA5; 33];
+        let mut reader = input.as_slice();
+        let error = read_cli_input_bounded(&mut reader, input.len() - 1, "test stdin")
+            .expect_err("stdin growth beyond the boundary must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("first-release limit of 32 bytes")
+        );
+    });
+
+    cli_case!(bounded_cli_file_rejects_sparse_limit_plus_one_before_reading => {
+        let file = NamedTempFile::new().expect("create sparse CLI input");
+        file.as_file()
+            .set_len((MAX_CLI_STDIN_BYTES_V1 + 1) as u64)
+            .expect("set sparse CLI input length");
+        let error = read_cli_file_bounded(file.path(), "test file")
+            .expect_err("limit plus one must be rejected from metadata");
+        assert!(error.to_string().contains("first-release limit"));
+    });
+
+    cli_case!(cli_json_preflight_rejects_sequence_limit_plus_one => {
+        let mut input = String::with_capacity(2 * MAX_CLI_JSON_SEQUENCE_ELEMENTS_V1 + 3);
+        input.push('[');
+        for index in 0..=MAX_CLI_JSON_SEQUENCE_ELEMENTS_V1 {
+            if index != 0 {
+                input.push(',');
+            }
+            input.push('0');
+        }
+        input.push(']');
+        let error = parse_json::<Vec<u8>>(&input)
+            .expect_err("the typed decoder must not receive an oversized sequence");
+        assert!(error.to_string().contains("admit JSON input"));
+    });
+
+    cli_case!(parse_register_account_id_accepts_canonical_i105_literal => {
         let literal = sample_canonical_i105_literal(23);
         let parsed = parse_register_account_id(&literal).expect("register account id");
         assert_eq!(parsed.to_string(), literal);
-    }
+    });
 
-    #[test]
-    fn data_verifying_key_filter_parser_rejects_unsafe_backend_and_name() {
+    cli_case!(data_verifying_key_filter_parser_rejects_unsafe_backend_and_name => {
         let id = trigger::parse_data_verifying_key_id("halo2/ipa: vk_main ")
             .expect("valid verifying-key event filter id");
         assert_eq!(id.backend.as_str(), "halo2/ipa");
@@ -8792,10 +8951,9 @@ mod tests {
                 "unexpected error for {spec:?}: {message}"
             );
         }
-    }
+    });
 
-    #[test]
-    fn data_proof_filter_parser_rejects_unsafe_backend_and_hash() {
+    cli_case!(data_proof_filter_parser_rejects_unsafe_backend_and_hash => {
         let id = trigger::parse_data_proof_id(&format!("halo2/ipa:0x{}", "A5".repeat(32)))
             .expect("valid proof event filter id");
         assert_eq!(id.backend.as_str(), "halo2/ipa");
@@ -8821,7 +8979,7 @@ mod tests {
                 "unexpected error for {spec:?}: {message}"
             );
         }
-    }
+    });
 
     #[derive(Clone, Copy, JsonSerialize)]
     struct DummyEvent;
@@ -8842,8 +9000,7 @@ mod tests {
         domains: Vec<DomainId>,
     }
 
-    #[test]
-    fn fx_corridor_domain_arguments_use_the_canonical_domain_parser() {
+    cli_case!(fx_corridor_domain_arguments_use_the_canonical_domain_parser => {
         let domain = DomainId::try_new("hbl", "sbp").expect("canonical domain");
         let literal = domain.to_string();
         let parsed = FxCorridorDomainParserHarness::try_parse_from([
@@ -8861,10 +9018,9 @@ mod tests {
         ])
         .expect_err("a domain without its dataspace must fail during argument parsing");
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-    }
+    });
 
-    #[test]
-    fn cli_quantities_accept_canonical_boundaries_and_reject_signed_or_oversized_values() {
+    cli_case!(cli_quantities_accept_canonical_boundaries_and_reject_signed_or_oversized_values => {
         for value in [
             "0",
             "1.25",
@@ -8891,13 +9047,14 @@ mod tests {
             .expect_err("invalid ledger quantity must fail during argument parsing");
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
-    }
+    });
 
     fn test_context(output_format: CliOutputFormat) -> PrintJsonContext<Vec<u8>, Vec<u8>> {
         PrintJsonContext {
             write: Vec::new(),
             err_write: Vec::new(),
             config: fallback_config(),
+            operator_key_pair: None,
             transaction_metadata: None,
             fee_payment: FeePaymentArgs::default(),
             input_instructions: false,
@@ -8906,6 +9063,41 @@ mod tests {
             i18n: Localizer::new(Bundle::Cli, Language::English),
         }
     }
+
+    cli_case!(operator_private_key_file_is_an_explicit_global_runtime_option => {
+        let args = Args::try_parse_from([
+            "iroha",
+            "--operator-private-key-file",
+            "/run/secrets/iroha/operator.key",
+            "ops",
+            "sumeragi",
+            "status",
+        ])
+        .expect("parse explicit operator credential path");
+        assert_eq!(
+            args.operator_private_key_file.as_deref(),
+            Some(Path::new("/run/secrets/iroha/operator.key"))
+        );
+
+        let args = Args::try_parse_from(["iroha", "ops", "sumeragi", "status"])
+            .expect("operator credential remains optional for non-operator commands");
+        assert!(args.operator_private_key_file.is_none());
+    });
+
+    cli_case!(run_context_installs_only_the_explicit_operator_key => {
+        let mut context = test_context(CliOutputFormat::Json);
+        assert!(context.client_from_config().operator_key_pair.is_none());
+
+        let operator_key_pair = fixture_key_pair(0x71);
+        context.operator_key_pair = Some(operator_key_pair.clone());
+        let client = context.client_from_config();
+        assert_eq!(
+            client.operator_key_pair.as_ref().map(KeyPair::public_key),
+            Some(operator_key_pair.public_key())
+        );
+        assert_eq!(client.network_id, context.config.network_id);
+        assert_ne!(client.key_pair.public_key(), operator_key_pair.public_key());
+    });
 
     fn account_with_seed(domain_literal: &str, seed: u8) -> AccountId {
         let _domain = iroha::data_model::domain::DomainId::try_new(domain_literal, "universal")
@@ -8923,8 +9115,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn output_format_override_from_args_parses_flags() {
+    cli_case!(output_format_override_from_args_parses_flags => {
         let args = ["--output-format", "text"];
         assert_eq!(
             output_format_override_from_args(args),
@@ -8935,10 +9126,9 @@ mod tests {
             output_format_override_from_args(args),
             Some(CliOutputFormat::Json)
         );
-    }
+    });
 
-    #[test]
-    fn effective_output_format_for_address_tools_uses_cli_flag() {
+    cli_case!(effective_output_format_for_address_tools_uses_cli_flag => {
         let args = Args::try_parse_from([
             "iroha",
             "--output-format",
@@ -8950,17 +9140,15 @@ mod tests {
         ])
         .expect("parse args");
         assert_eq!(effective_output_format(&args), CliOutputFormat::Json);
-    }
+    });
 
-    #[test]
-    fn effective_output_format_uses_args_for_other_tools() {
+    cli_case!(effective_output_format_uses_args_for_other_tools => {
         let args = Args::try_parse_from(["iroha", "--output-format", "json", "tools", "version"])
             .expect("parse args");
         assert_eq!(effective_output_format(&args), CliOutputFormat::Json);
-    }
+    });
 
-    #[test]
-    fn contract_developer_workflow_has_one_canonical_command_path() {
+    cli_case!(contract_developer_workflow_has_one_canonical_command_path => {
         Args::try_parse_from(["iroha", "contract", "dev", "doctor"])
             .expect("parse canonical contract developer command");
         assert!(
@@ -8971,10 +9159,9 @@ mod tests {
             Args::try_parse_from(["iroha", "contracts", "dev", "doctor"]).is_err(),
             "the retired plural alias must not remain as a compatibility surface"
         );
-    }
+    });
 
-    #[test]
-    fn raw_domain_registration_command_is_not_parseable() {
+    cli_case!(raw_domain_registration_command_is_not_parseable => {
         assert!(
             Args::try_parse_from([
                 "iroha",
@@ -8987,10 +9174,9 @@ mod tests {
             .is_err(),
             "ordinary domain creation must use `app alias setup`"
         );
-    }
+    });
 
-    #[test]
-    fn retired_sumeragi_debug_commands_are_not_parseable() {
+    cli_case!(retired_sumeragi_debug_commands_are_not_parseable => {
         for command in [
             ["iroha", "ops", "sumeragi", "collectors"].as_slice(),
             ["iroha", "ops", "sumeragi", "rbc"].as_slice(),
@@ -9001,7 +9187,7 @@ mod tests {
                 "retired Sumeragi debug command leaked: {command:?}"
             );
         }
-    }
+    });
 
     #[test]
     fn fallback_config_derives_checked_signing_key() {
@@ -9241,8 +9427,7 @@ mod tests {
         assert!(!args.command.allows_fallback_config());
     }
 
-    #[test]
-    fn vk_register_and_update_help_documents_namespace() {
+    cli_case!(vk_register_and_update_help_documents_namespace => {
         for action in ["register", "update"] {
             let err = Args::try_parse_from(["iroha", "app", "zk", "vk", action, "--help"])
                 .expect_err("--help must return rendered command help");
@@ -9253,7 +9438,7 @@ mod tests {
                 "{action} help must document namespace default and validation:\n{help}"
             );
         }
-    }
+    });
 
     #[test]
     fn tx_status_wait_is_explicit() {
@@ -9274,8 +9459,7 @@ mod tests {
         assert_eq!(status.scope, None);
     }
 
-    #[test]
-    fn tx_status_scope_is_explicit_and_cannot_override_wait_routing() {
+    cli_case!(tx_status_scope_is_explicit_and_cannot_override_wait_routing => {
         let args = Args::try_parse_from([
             "iroha",
             "tx",
@@ -9303,10 +9487,9 @@ mod tests {
         ])
         .expect_err("explicit scope must not override transaction wait routing");
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
-    }
+    });
 
-    #[test]
-    fn trigger_enable_disable_parse_positional_id() {
+    cli_case!(trigger_enable_disable_parse_positional_id => {
         let args = Args::try_parse_from(["iroha", "trigger", "enable", "soraswap_tick"])
             .expect("parse trigger enable");
         let Command::Trigger(trigger::Command::Enable(enable)) = args.command else {
@@ -9320,10 +9503,9 @@ mod tests {
             panic!("expected trigger disable command");
         };
         assert_eq!(disable.id.to_string(), "soraswap_tick");
-    }
+    });
 
-    #[test]
-    fn trigger_list_all_active_parse() {
+    cli_case!(trigger_list_all_active_parse => {
         let args =
             Args::try_parse_from(["iroha", "trigger", "list", "all"]).expect("parse trigger list");
         let Command::Trigger(trigger::Command::List(trigger::List::All { active, .. })) =
@@ -9341,10 +9523,9 @@ mod tests {
             panic!("expected trigger list all --active command");
         };
         assert!(active);
-    }
+    });
 
-    #[test]
-    fn render_cli_error_includes_kind_and_exit_code() {
+    cli_case!(render_cli_error_includes_kind_and_exit_code => {
         let report = Report::new(MainError::Config);
         let rendered = render_cli_error(&report, CliOutputFormat::Json);
         assert_eq!(rendered.kind, CliErrorKind::Config);
@@ -9360,10 +9541,9 @@ mod tests {
             err.get("exit_code").and_then(norito::json::Value::as_i64),
             Some(3)
         );
-    }
+    });
 
-    #[test]
-    fn render_cli_error_includes_command_message() {
+    cli_case!(render_cli_error_includes_command_message => {
         let report = Report::new(MainError::Command("missing budget".to_string()));
         let rendered = render_cli_error(&report, CliOutputFormat::Json);
         let value: norito::json::Value =
@@ -9378,10 +9558,9 @@ mod tests {
             err.contains("missing budget"),
             "message should include context: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn render_cli_error_marks_cli_argument_failures_as_input() {
+    cli_case!(render_cli_error_marks_cli_argument_failures_as_input => {
         let report = Report::new(MainError::CliArgs("unknown flag".to_string()));
         let rendered = render_cli_error(&report, CliOutputFormat::Json);
         assert_eq!(rendered.kind, CliErrorKind::Input);
@@ -9397,10 +9576,9 @@ mod tests {
             err.contains("unknown flag"),
             "message should include parse context: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn signed_transaction_size_cli_parses_canonical_and_short_paths() {
+    cli_case!(signed_transaction_size_cli_parses_canonical_and_short_paths => {
         let canonical = Args::try_parse_from(["iroha", "ledger", "transaction", "signed-size"])
             .expect("canonical signed-size command should parse");
         assert!(matches!(
@@ -9416,37 +9594,33 @@ mod tests {
             short.command,
             Command::Tx(transaction::Command::SignedSize(_))
         ));
-    }
+    });
 
-    #[test]
-    fn printjsoncontext_routes_text_to_stderr_in_json_mode() {
+    cli_case!(printjsoncontext_routes_text_to_stderr_in_json_mode => {
         let mut ctx = test_context(CliOutputFormat::Json);
         ctx.println("hello").expect("println");
         assert!(ctx.write.is_empty(), "stdout should be empty");
         let stderr = String::from_utf8(ctx.err_write).expect("stderr utf8");
         assert_eq!(stderr, "hello\n");
-    }
+    });
 
-    #[test]
-    fn printjsoncontext_writes_text_to_stdout_in_text_mode() {
+    cli_case!(printjsoncontext_writes_text_to_stdout_in_text_mode => {
         let mut ctx = test_context(CliOutputFormat::Text);
         ctx.println("hello").expect("println");
         assert!(ctx.err_write.is_empty(), "stderr should be empty");
         let stdout = String::from_utf8(ctx.write).expect("stdout utf8");
         assert_eq!(stdout, "hello\n");
-    }
+    });
 
-    #[test]
-    fn printjsoncontext_writes_data_lines_to_stdout_in_json_mode() {
+    cli_case!(printjsoncontext_writes_data_lines_to_stdout_in_json_mode => {
         let mut ctx = test_context(CliOutputFormat::Json);
         ctx.println_data("input,status").expect("println data");
         assert!(ctx.err_write.is_empty(), "stderr should be empty");
         let stdout = String::from_utf8(ctx.write).expect("stdout utf8");
         assert_eq!(stdout, "input,status\n");
-    }
+    });
 
-    #[test]
-    fn taira_doctor_cli_parses_public_root_and_json() {
+    cli_case!(taira_doctor_cli_parses_public_root_and_json => {
         let args = Args::try_parse_from([
             "iroha",
             "taira",
@@ -9461,10 +9635,9 @@ mod tests {
         };
         assert_eq!(cmd.public_root, "https://taira.sora.org");
         assert!(cmd.json);
-    }
+    });
 
-    #[test]
-    fn taira_write_canary_cli_parses_defaults_and_overrides() {
+    cli_case!(taira_write_canary_cli_parses_defaults_and_overrides => {
         let args = Args::try_parse_from([
             "iroha",
             "taira",
@@ -9495,7 +9668,7 @@ mod tests {
             Some(std::path::Path::new("/tmp/taira-canary-client.toml"))
         );
         assert!(cmd.json);
-    }
+    });
 
     #[test]
     fn soracloud_top_level_app_parser_replaces_nested_app_path() {
@@ -9522,8 +9695,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
     }
 
-    #[test]
-    fn soracloud_offline_app_commands_allow_fallback_config() {
+    cli_case!(soracloud_offline_app_commands_allow_fallback_config => {
         let init = Args::try_parse_from(["iroha", "soracloud", "app", "init"])
             .expect("app init should parse");
         assert!(init.command.allows_fallback_config());
@@ -9542,7 +9714,7 @@ mod tests {
         let release = Args::try_parse_from(["iroha", "soracloud", "app", "release"])
             .expect("app release should parse");
         assert!(!release.command.allows_fallback_config());
-    }
+    });
 
     #[test]
     fn soracloud_service_model_hf_and_agent_parsers_are_namespaced() {
@@ -9590,8 +9762,7 @@ mod tests {
         .expect("top-level soracloud agent status should parse");
     }
 
-    #[test]
-    fn resolve_account_id_with_rejects_public_key_domain() {
+    cli_case!(resolve_account_id_with_rejects_public_key_domain => {
         let domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain");
         let key_pair = fixture_key_pair(7);
         let literal = format!("{}@{}", key_pair.public_key(), domain);
@@ -9603,10 +9774,9 @@ mod tests {
             err.to_string().contains("must not include '@domain'"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn resolve_account_id_with_rejects_non_canonical_i105_literal() {
+    cli_case!(resolve_account_id_with_rejects_non_canonical_i105_literal => {
         let literal = sample_noncanonical_i105_literal(25);
 
         let err =
@@ -9616,20 +9786,18 @@ mod tests {
             err.to_string().contains("must be canonical I105"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn parse_register_account_id_rejects_alias_like_literal() {
+    cli_case!(parse_register_account_id_rejects_alias_like_literal => {
         let err = parse_register_account_id("inori@invalid-domain").expect_err("alias should fail");
         assert!(
             err.to_string()
                 .contains("accounts are global and aliases carry domains"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn parse_register_account_id_rejects_non_canonical_i105_literal() {
+    cli_case!(parse_register_account_id_rejects_non_canonical_i105_literal => {
         let literal = sample_noncanonical_i105_literal(26);
         let err = parse_register_account_id(&literal)
             .expect_err("non-canonical I105 literal should fail");
@@ -9638,10 +9806,9 @@ mod tests {
                 .contains("must be a canonical I105 account id"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn parse_register_account_id_rejects_canonical_hex() {
+    cli_case!(parse_register_account_id_rejects_canonical_hex => {
         let key_pair = fixture_key_pair(14);
         let literal = AccountId::new(key_pair.public_key().clone())
             .to_canonical_hex()
@@ -9651,17 +9818,15 @@ mod tests {
             err.to_string().contains("canonical hex is not accepted"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn parse_asset_balance_scope_literal_accepts_global() {
+    cli_case!(parse_asset_balance_scope_literal_accepts_global => {
         let parsed =
             parse_asset_balance_scope_literal("global").expect("global scope should parse");
         assert_eq!(parsed, iroha::data_model::asset::AssetBalanceScope::Global);
-    }
+    });
 
-    #[test]
-    fn parse_asset_balance_scope_literal_accepts_dataspace() {
+    cli_case!(parse_asset_balance_scope_literal_accepts_dataspace => {
         let parsed =
             parse_asset_balance_scope_literal("dataspace:7").expect("dataspace scope should parse");
         assert_eq!(
@@ -9670,10 +9835,9 @@ mod tests {
                 iroha::data_model::nexus::DataSpaceId::new(7)
             )
         );
-    }
+    });
 
-    #[test]
-    fn parse_asset_balance_scope_literal_rejects_invalid_literal() {
+    cli_case!(parse_asset_balance_scope_literal_rejects_invalid_literal => {
         let err = parse_asset_balance_scope_literal("scope:not-supported")
             .expect_err("invalid asset balance scope must fail");
         assert!(
@@ -9681,10 +9845,9 @@ mod tests {
                 .contains("asset balance scope must be `global` or `dataspace:<id>`"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn ledger_asset_mint_parser_rejects_missing_account_for_definition() {
+    cli_case!(ledger_asset_mint_parser_rejects_missing_account_for_definition => {
         let err = Args::try_parse_from([
             "iroha",
             "ledger",
@@ -9700,10 +9863,9 @@ mod tests {
             err.to_string().contains("--account"),
             "unexpected clap error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn parse_asset_definition_literal_accepts_base58() {
+    cli_case!(parse_asset_definition_literal_accepts_base58 => {
         let expected = AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").expect("domain"),
             "rose".parse().expect("name"),
@@ -9711,30 +9873,27 @@ mod tests {
         let parsed = parse_asset_definition_literal(&expected.to_string())
             .expect("base58 literal should parse");
         assert_eq!(parsed, expected);
-    }
+    });
 
-    #[test]
-    fn parse_asset_definition_literal_rejects_prefixed_literal() {
+    cli_case!(parse_asset_definition_literal_rejects_prefixed_literal => {
         let err = parse_asset_definition_literal("prefix:2f17c72466f84a4bb8a8e24884fdcd2f")
             .expect_err("prefixed literal should be rejected");
         assert!(
             err.to_string().contains("Base58"),
             "unexpected error: {err}"
         );
-    }
+    });
 
-    #[test]
-    fn resolve_account_id_with_resolves_encoded_literal() {
+    cli_case!(resolve_account_id_with_resolves_encoded_literal => {
         let key_pair = fixture_key_pair(9);
         let account = AccountId::new(key_pair.public_key().clone());
         let canonical = account.canonical_i105().expect("canonical I105");
         let resolved = resolve_account_id_with(&canonical).expect("local resolve");
 
         assert_eq!(resolved.to_string(), account.to_string());
-    }
+    });
 
-    #[test]
-    fn stream_timeout_driver_propagates_errors() {
+    cli_case!(stream_timeout_driver_propagates_errors => {
         let mut stream = stream::iter(vec![Result::<DummyEvent, eyre::Report>::Err(eyre!(
             "connection failed"
         ))]);
@@ -9755,22 +9914,20 @@ mod tests {
         let err = result.expect_err("stream error should propagate");
         assert!(err.to_string().contains("connection failed"));
         assert_eq!(processed, 0);
-    }
+    });
 
     fn authority_fee_payment_with_gas(limit: u64) -> FeePaymentIntent {
         FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(limit))
     }
 
-    #[test]
-    fn validate_executable_fee_payment_accepts_positive_ivm_gas_limit() {
+    cli_case!(validate_executable_fee_payment_accepts_positive_ivm_gas_limit => {
         let executable = Executable::Ivm(IvmBytecode::from_compiled(vec![0x00]));
         let fee_payment = authority_fee_payment_with_gas(42);
         validate_executable_fee_payment(&executable, &fee_payment)
             .expect("gas limit should validate");
-    }
+    });
 
-    #[test]
-    fn validate_executable_fee_payment_rejects_missing_ivm_gas_limit() {
+    cli_case!(validate_executable_fee_payment_rejects_missing_ivm_gas_limit => {
         let executable = Executable::Ivm(IvmBytecode::from_compiled(vec![0x00]));
         let err = validate_executable_fee_payment(
             &executable,
@@ -9779,28 +9936,25 @@ mod tests {
         .expect_err("missing gas limit must fail");
         assert!(err.to_string().contains("IVM transactions require"));
         assert!(err.to_string().contains("--gas-limit <u64>"));
-    }
+    });
 
-    #[test]
-    fn apply_cli_gas_limit_override_rejects_zero() {
+    cli_case!(apply_cli_gas_limit_override_rejects_zero => {
         let err =
             apply_cli_gas_limit_override(FeePaymentIntent::authority(Vec::new(), None), Some(0))
                 .expect_err("zero gas limit must fail");
         assert!(err.to_string().contains("greater than zero"));
-    }
+    });
 
-    #[test]
-    fn validate_executable_fee_payment_skips_instruction_transactions() {
+    cli_case!(validate_executable_fee_payment_skips_instruction_transactions => {
         let executable = Executable::Instructions(Vec::<InstructionBox>::new().into());
         validate_executable_fee_payment(
             &executable,
             &FeePaymentIntent::authority(Vec::new(), None),
         )
         .expect("plain instructions should not require gas_limit");
-    }
+    });
 
-    #[test]
-    fn validate_executable_fee_payment_accepts_positive_ivm_proved_gas_limit() {
+    cli_case!(validate_executable_fee_payment_accepts_positive_ivm_proved_gas_limit => {
         let executable = Executable::IvmProved(iroha::data_model::transaction::IvmProved {
             bytecode: IvmBytecode::from_compiled(vec![0x00]),
             overlay: Vec::<InstructionBox>::new().into(),
@@ -9810,10 +9964,9 @@ mod tests {
         let fee_payment = authority_fee_payment_with_gas(42);
         validate_executable_fee_payment(&executable, &fee_payment)
             .expect("gas limit should validate");
-    }
+    });
 
-    #[test]
-    fn validate_executable_fee_payment_rejects_missing_contract_call_gas_limit() {
+    cli_case!(validate_executable_fee_payment_rejects_missing_contract_call_gas_limit => {
         let executable = Executable::ContractCall(
             iroha::data_model::transaction::executable::ContractInvocation {
                 contract_address: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
@@ -9834,19 +9987,17 @@ mod tests {
                 .contains("contract-call transactions require")
         );
         assert!(!err.to_string().contains("--gas-limit <u64>"));
-    }
+    });
 
-    #[test]
-    fn apply_cli_gas_limit_override_sets_and_replaces_signed_value() {
+    cli_case!(apply_cli_gas_limit_override_sets_and_replaces_signed_value => {
         let fee_payment = authority_fee_payment_with_gas(10);
         let fee_payment = apply_cli_gas_limit_override(fee_payment, Some(42)).unwrap();
         let gas_limit = iroha::data_model::transaction::require_transaction_gas_limit(&fee_payment)
             .expect("gas limit should be present");
         assert_eq!(gas_limit, 42);
-    }
+    });
 
-    #[test]
-    fn fee_payment_args_require_explicit_payer_and_exact_sponsor_revision() {
+    cli_case!(fee_payment_args_require_explicit_payer_and_exact_sponsor_revision => {
         assert!(FeePaymentArgs::default().selection().is_err());
         let authority = FeePaymentArgs {
             fee_payer: Some(FeePayerArg::Authority),
@@ -9861,10 +10012,9 @@ mod tests {
             ..FeePaymentArgs::default()
         };
         assert!(missing.selection().is_err());
-    }
+    });
 
-    #[test]
-    fn fee_quote_may_replace_limits_but_not_payer_or_gas_bound() {
+    cli_case!(fee_quote_may_replace_limits_but_not_payer_or_gas_bound => {
         use iroha::data_model::{
             asset::AssetDefinitionId,
             nexus::FeeSponsorProgramId,
@@ -9894,10 +10044,9 @@ mod tests {
         assert!(!requested.has_same_payer_and_gas_bound(&wrong_payer));
         let wrong_gas = FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(41));
         assert!(!requested.has_same_payer_and_gas_bound(&wrong_gas));
-    }
+    });
 
-    #[test]
-    fn fee_quote_rejection_surfaces_capacity_and_remediation() {
+    cli_case!(fee_quote_rejection_surfaces_capacity_and_remediation => {
         let body = br#"{
             "code":"fee_payment_rejected",
             "message":"program capacity exhausted",
@@ -9914,15 +10063,14 @@ mod tests {
         assert!(message.contains("required=12"));
         assert!(message.contains("available=7"));
         assert!(message.contains("retry in the next block"));
-    }
+    });
 
-    #[test]
-    fn account_admission_rejected_message_includes_hint() {
+    cli_case!(account_admission_rejected_message_includes_hint => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let message = account_admission_rejected_message("hint text", &i18n);
         assert!(message.contains("Account admission rejected"));
         assert!(message.contains("hint text"));
-    }
+    });
 
     struct VersionContext {
         config: Config,
@@ -9986,8 +10134,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_run_prints_localized_lines_in_text_mode() {
+    cli_case!(version_run_prints_localized_lines_in_text_mode => {
         let mut ctx = VersionContext::new(CliOutputFormat::Text, "1.2.3");
         Version.run(&mut ctx).expect("version run");
 
@@ -10002,10 +10149,9 @@ mod tests {
         ];
 
         assert_eq!(ctx.lines, expected);
-    }
+    });
 
-    #[test]
-    fn listen_events_message_formats_context() {
+    cli_case!(listen_events_message_formats_context => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let filter = EventFilterBox::Data(DataEventFilter::Any);
         let timeout = Duration::from_secs(1);
@@ -10017,10 +10163,9 @@ mod tests {
         let message = listen_events_message(&filter, None, &i18n);
         let expected = format!("Listening to events with filter: {filter:?}");
         assert_eq!(message, expected);
-    }
+    });
 
-    #[test]
-    fn listen_blocks_message_formats_context() {
+    cli_case!(listen_blocks_message_formats_context => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let height = NonZeroU64::new(7).expect("height");
         let timeout = Duration::from_secs(2);
@@ -10032,28 +10177,25 @@ mod tests {
         let message = listen_blocks_message(height, None, &i18n);
         let expected = format!("Listening to blocks from height: {height}");
         assert_eq!(message, expected);
-    }
+    });
 
-    #[test]
-    fn help_text_localization_preserves_headings_when_translation_matches() {
+    cli_case!(help_text_localization_preserves_headings_when_translation_matches => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let raw = "Usage:\nOptions:\n";
         let localized = localize_help_text(raw, &i18n);
         assert_eq!(localized, raw);
         assert!(!localized.contains("help.heading.usage"));
-    }
+    });
 
-    #[test]
-    fn language_override_from_args_parses_flags() {
+    cli_case!(language_override_from_args_parses_flags => {
         let args = vec!["--language".to_string(), "ja".to_string()];
         assert_eq!(language_override_from_args(args), Some("ja".to_string()));
 
         let args = vec!["--language=fr".to_string()];
         assert_eq!(language_override_from_args(args), Some("fr".to_string()));
-    }
+    });
 
-    #[test]
-    fn apply_transaction_overrides_uses_transaction_block_only() {
+    cli_case!(apply_transaction_overrides_uses_transaction_block_only => {
         let mut config = fallback_config();
         let raw: toml::Value = toml::from_str(
             r#"
@@ -10071,10 +10213,9 @@ status_timeout_ms = 3400
             config.transaction_status_timeout,
             Duration::from_millis(3400)
         );
-    }
+    });
 
-    #[test]
-    fn apply_transaction_overrides_ignores_legacy_top_level_keys() {
+    cli_case!(apply_transaction_overrides_ignores_legacy_top_level_keys => {
         let mut config = fallback_config();
         let original_ttl = config.transaction_ttl;
         let original_status = config.transaction_status_timeout;
@@ -10088,7 +10229,7 @@ transaction_status_timeout = "77s"
         apply_transaction_overrides(&mut config, &raw);
         assert_eq!(config.transaction_ttl, original_ttl);
         assert_eq!(config.transaction_status_timeout, original_status);
-    }
+    });
 
     struct CaptureContext {
         cfg: iroha::config::Config,
@@ -10177,8 +10318,7 @@ transaction_status_timeout = "77s"
         }
     }
 
-    #[test]
-    fn ping_rejects_zero_count() {
+    cli_case!(ping_rejects_zero_count => {
         let account = account_with_seed("wonderland", 0x42);
         let mut ctx = CaptureContext::new(account);
         let cmd = transaction::Ping {
@@ -10195,10 +10335,9 @@ transaction_status_timeout = "77s"
             err.to_string()
                 .contains("`--count` must be greater than zero")
         );
-    }
+    });
 
-    #[test]
-    fn ping_submits_single_log_instruction() {
+    cli_case!(ping_submits_single_log_instruction => {
         let account = account_with_seed("wonderland", 0x42);
         let mut ctx = CaptureContext::new(account);
         let cmd = transaction::Ping {
@@ -10226,7 +10365,7 @@ transaction_status_timeout = "77s"
             .expect("log instruction");
         assert_eq!(log.level, Level::WARN);
         assert_eq!(log.msg, "hello");
-    }
+    });
 
     #[test]
     fn multisig_register_run_defaults_to_domainless_home_domain() {
@@ -10270,8 +10409,7 @@ transaction_status_timeout = "77s"
         );
     }
 
-    #[test]
-    fn admission_hint_reports_disabled_domain() {
+    cli_case!(admission_hint_reports_disabled_domain => {
         use iroha::data_model::isi::error::AccountAdmissionError;
 
         let err = eyre::Report::from(AccountAdmissionError::ImplicitAccountCreationDisabled);
@@ -10284,10 +10422,9 @@ transaction_status_timeout = "77s"
             hint.contains("register the destination"),
             "hint should instruct explicit registration: {hint}"
         );
-    }
+    });
 
-    #[test]
-    fn admission_hint_reports_quota_scope() {
+    cli_case!(admission_hint_reports_quota_scope => {
         use iroha::data_model::isi::error::{
             AccountAdmissionError, AccountAdmissionQuotaExceeded, AccountAdmissionQuotaScope,
         };
@@ -10305,10 +10442,9 @@ transaction_status_timeout = "77s"
             hint.contains("transaction"),
             "quota scope should be surfaced: {hint}"
         );
-    }
+    });
 
-    #[test]
-    fn admission_rejected_message_includes_hint() {
+    cli_case!(admission_rejected_message_includes_hint => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let message = account_admission_rejected_message("hint text", &i18n);
         assert!(
@@ -10319,10 +10455,9 @@ transaction_status_timeout = "77s"
             message.contains("hint text"),
             "unexpected message: {message}"
         );
-    }
+    });
 
-    #[test]
-    fn listen_messages_include_timeout_context() {
+    cli_case!(listen_messages_include_timeout_context => {
         let i18n = Localizer::new(Bundle::Cli, Language::English);
         let filter = EventFilterBox::ExecuteTrigger(ExecuteTriggerEventFilter::new());
         let message = listen_events_message(&filter, Some(Duration::from_secs(1)), &i18n);
@@ -10339,10 +10474,9 @@ transaction_status_timeout = "77s"
             "unexpected message: {message}"
         );
         assert!(message.contains("timeout"), "unexpected message: {message}");
-    }
+    });
 
-    #[test]
-    fn trigger_register_builds_expected_instruction() {
+    cli_case!(trigger_register_builds_expected_instruction => {
         // Prepare a tiny bytecode blob file
         let dir = std::env::temp_dir();
         let ts = SystemTime::now()
@@ -10419,10 +10553,9 @@ transaction_status_timeout = "77s"
             }
             _ => panic!("expected ExecuteTrigger filter"),
         }
-    }
+    });
 
-    #[test]
-    fn trigger_register_time_filter_defaults_to_exactly_one() {
+    cli_case!(trigger_register_time_filter_defaults_to_exactly_one => {
         // Prepare tiny bytecode file
         let dir = std::env::temp_dir();
         let ts = SystemTime::now()
@@ -10490,10 +10623,9 @@ transaction_status_timeout = "77s"
             iroha::data_model::events::EventFilterBox::Time(_) => {}
             _ => panic!("expected time filter"),
         }
-    }
+    });
 
-    #[test]
-    fn trigger_register_data_domain_filter_builds() {
+    cli_case!(trigger_register_data_domain_filter_builds => {
         // Prepare tiny bytecode file
         let dir = std::env::temp_dir();
         let ts = SystemTime::now()
@@ -10553,13 +10685,15 @@ transaction_status_timeout = "77s"
             iroha::data_model::events::EventFilterBox::Data(_) => {}
             _ => panic!("expected data filter"),
         }
-    }
+    });
 }
 
 #[cfg(test)]
 mod multisig_json_tests {
     use super::*;
     use iroha::crypto::{Algorithm, KeyPair};
+    #[cfg(feature = "cli_integration_harness")]
+    use iroha::data_model::metadata::Metadata;
     use iroha::data_model::{
         account::AccountId,
         domain::DomainId,
@@ -10576,6 +10710,135 @@ mod multisig_json_tests {
             .expect("fixture seed must derive a valid keypair")
     }
 
+    #[cfg(feature = "cli_integration_harness")]
+    fn sample_account_id(_domain: &str, seed: u8) -> AccountId {
+        AccountId::new(fixture_key_pair(seed).public_key().clone())
+    }
+
+    #[cfg(feature = "cli_integration_harness")]
+    fn domain_fixture(
+        name: &str,
+        owner_domain: &str,
+        owner_seed: u8,
+    ) -> iroha::data_model::domain::Domain {
+        let owner = sample_account_id(owner_domain, owner_seed);
+        iroha::data_model::domain::Domain::new(DomainId::try_new(name, "universal").unwrap())
+            .build(&owner)
+    }
+
+    #[cfg(feature = "cli_integration_harness")]
+    fn numeric_asset_definition_fixture(
+        id: iroha::data_model::asset::id::AssetDefinitionId,
+        owner: &AccountId,
+    ) -> iroha::data_model::asset::definition::AssetDefinition {
+        let name = id.name().to_string();
+        iroha::data_model::asset::definition::AssetDefinition::numeric(
+            id,
+            name,
+            iroha::data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .build(owner.account())
+    }
+
+    #[cfg(feature = "cli_integration_harness")]
+    fn rank_sorting(
+        order: iroha::data_model::query::parameters::SortOrder,
+    ) -> iroha::data_model::query::parameters::Sorting {
+        iroha::data_model::query::parameters::Sorting {
+            sort_by_metadata_key: Some("rank".parse().unwrap()),
+            order: Some(order),
+        }
+    }
+
+    #[cfg(feature = "cli_integration_harness")]
+    fn insert_rank(metadata: &mut Metadata, rank: i64) {
+        metadata.insert("rank".parse().unwrap(), Json::from(norito::json!(rank)));
+    }
+
+    #[cfg(all(test, feature = "cli_integration_harness"))]
+    fn sort_and_bounds<T, Get>(
+        items: &mut Vec<T>,
+        key: Option<Name>,
+        desc: bool,
+        get: Get,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> (usize, usize)
+    where
+        Get: for<'a> Fn(&'a T, &'a Name) -> Option<&'a Json>,
+    {
+        if let Some(key) = key {
+            items.sort_by(|left, right| match (get(left, &key), get(right, &key)) {
+                (Some(left), Some(right)) => {
+                    let order = left.cmp(right);
+                    if desc { order.reverse() } else { order }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        let start = offset.min(items.len());
+        let end = limit
+            .map(|limit| (start + limit).min(items.len()))
+            .unwrap_or(items.len());
+        (start, end)
+    }
+
+    #[cfg(all(test, feature = "cli_integration_harness"))]
+    struct PageCursor<T> {
+        items: Vec<T>,
+        idx: usize,
+        end: usize,
+        fetch: usize,
+        continuations: Option<&'static std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(all(test, feature = "cli_integration_harness"))]
+    impl<T: Clone> PageCursor<T> {
+        fn next_page(mut self) -> (Vec<T>, u64, Option<Self>) {
+            if let Some(continuations) = self.continuations {
+                continuations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let next_end = self.idx.saturating_add(self.fetch).min(self.end);
+            let batch = self.items[self.idx..next_end].to_vec();
+            let remaining = self.end.saturating_sub(next_end) as u64;
+            self.idx = next_end;
+            let next = (remaining > 0).then_some(self);
+            (batch, remaining, next)
+        }
+    }
+
+    #[cfg(all(test, feature = "cli_integration_harness"))]
+    fn first_page<T: Clone>(
+        items: Vec<T>,
+        start: usize,
+        end: usize,
+        fetch: usize,
+        continuations: &'static std::sync::atomic::AtomicUsize,
+    ) -> (Vec<T>, u64, Option<PageCursor<T>>) {
+        let first_end = start.saturating_add(fetch).min(end);
+        let first = items[start..first_end].to_vec();
+        let remaining = end.saturating_sub(first_end) as u64;
+        let next = (remaining > 0).then_some(PageCursor {
+            items,
+            idx: first_end,
+            end,
+            fetch,
+            continuations: Some(continuations),
+        });
+        (first, remaining, next)
+    }
+
+    fn assert_checked_seed_derivation(seed: u8) {
+        assert_eq!(fixture_key_pair(seed).algorithm(), Algorithm::Ed25519);
+        assert!(
+            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+        );
+    }
+
     fn multisig_account() -> AccountId {
         let key_pair = fixture_key_pair(0xD6);
         AccountId::new(key_pair.public_key().clone())
@@ -10583,15 +10846,10 @@ mod multisig_json_tests {
 
     #[test]
     fn fixture_key_pair_uses_checked_seed_derivation() {
-        assert_eq!(fixture_key_pair(0xD6).algorithm(), Algorithm::Ed25519);
-        assert!(
-            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
-        );
+        assert_checked_seed_derivation(0xD6);
     }
 
-    #[test]
-    fn multisig_register_payload_contains_account() {
+    cli_case!(multisig_register_payload_contains_account => {
         let account = multisig_account();
         let mut signatories = BTreeMap::new();
         signatories.insert(account.clone(), 1);
@@ -10613,30 +10871,22 @@ mod multisig_json_tests {
             payload.contains("\"account\""),
             "serialized payload missing account field: {payload}"
         );
-    }
+    });
 }
 
 #[cfg(all(test, feature = "cli_integration_harness"))]
 mod cli_integration_harness_tests {
     use super::*;
-    use iroha::crypto::KeyPair;
     use iroha::data_model::query::{
         QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryWithParams,
         builder::{QueryBuilder, QueryExecutor},
-        parameters::{FetchSize, Pagination, Sorting},
+        parameters::{FetchSize, Pagination, SortOrder, Sorting},
     };
     use iroha::data_model::{
         domain::{Domain, DomainId},
         prelude::FindDomains,
     };
-    use iroha_crypto::Algorithm;
-    use std::cmp::Ordering as CmpOrdering;
     use std::num::NonZeroU64;
-
-    fn fixture_key_pair(seed: u8) -> KeyPair {
-        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .expect("fixture seed must derive a valid keypair")
-    }
 
     struct DummyExec;
 
@@ -10672,22 +10922,12 @@ mod cli_integration_harness_tests {
         }
     }
 
-    fn sample_account_id(_domain: &str, seed: u8) -> AccountId {
-        let key_pair = fixture_key_pair(seed);
-        AccountId::new(key_pair.public_key().clone())
-    }
-
     #[test]
     fn fixture_key_pair_uses_checked_seed_derivation() {
-        assert_eq!(fixture_key_pair(1).algorithm(), Algorithm::Ed25519);
-        assert!(
-            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
-            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
-        );
+        assert_checked_seed_derivation(1);
     }
 
-    #[test]
-    fn compound_predicate_json_roundtrip() {
+    cli_case!(compound_predicate_json_roundtrip => {
         use iroha::data_model::query::dsl::CompoundPredicate;
 
         let owner = sample_account_id("wonderland", 1);
@@ -10709,55 +10949,47 @@ mod cli_integration_harness_tests {
             norito::codec::Decode::decode(&mut encoded.as_slice()).expect("decode predicate");
         let decoded_json = norito::json::to_json(&decoded).expect("re-serialize predicate");
         assert_eq!(decoded_json, serialized);
-    }
+    });
 
-    #[test]
-    fn compound_predicate_json_invalid() {
+    cli_case!(compound_predicate_json_invalid => {
         use iroha::data_model::query::dsl::CompoundPredicate;
 
         let err = super::parse_json::<CompoundPredicate<Domain>>("{invalid}")
             .expect_err("invalid JSON must fail");
         assert!(err.to_string().contains("failed to parse JSON"));
+    });
+
+    fn query_page_request(query: &QueryWithParams) -> (usize, Option<usize>, usize) {
+        let offset = query.params.pagination.offset_value() as usize;
+        let limit = query
+            .params
+            .pagination
+            .limit_value()
+            .map(|value| value.get() as usize);
+        let fetch = query
+            .params
+            .fetch_size
+            .fetch_size
+            .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
+            .get()
+            .try_into()
+            .unwrap_or(100);
+        (offset, limit, fetch)
     }
 
-    // Small helper: sort optional-JSON-key ascending/descending, then compute window bounds
-    fn sort_and_bounds<T, Get>(
-        items: &mut Vec<T>,
-        key: Option<Name>,
-        desc: bool,
-        get: Get,
-        offset: usize,
-        limit: Option<usize>,
-        fetch: usize,
-    ) -> (usize, usize, usize)
-    where
-        Get: for<'a> Fn(&'a T, &'a Name) -> Option<&'a Json>,
-    {
-        if let Some(k) = key {
-            items.sort_by(|a, b| {
-                let la = get(a, &k);
-                let lb = get(b, &k);
-                match (la, lb) {
-                    (Some(l), Some(r)) => {
-                        let ord = l.cmp(r);
-                        if desc { ord.reverse() } else { ord }
-                    }
-                    (Some(_), None) => CmpOrdering::Less,
-                    (None, Some(_)) => CmpOrdering::Greater,
-                    (None, None) => CmpOrdering::Equal,
-                }
-            });
-        }
-        let start = offset.min(items.len());
-        let end = limit
-            .map(|l| (start + l).min(items.len()))
-            .unwrap_or(items.len());
-        let first_end = start.saturating_add(fetch).min(end);
-        (start, end, first_end)
+    fn paged_query_parameters() -> (Pagination, FetchSize) {
+        (
+            Pagination {
+                limit: Some(NonZeroU64::new(3).unwrap()),
+                offset: 1,
+            },
+            FetchSize {
+                fetch_size: Some(NonZeroU64::new(2).unwrap()),
+            },
+        )
     }
 
-    #[test]
-    fn parse_selector_and_apply_to_builder() {
+    cli_case!(parse_selector_and_apply_to_builder => {
         // Selector tuple parses from null under the lightweight DSL.
         let tuple: iroha::data_model::query::dsl::SelectorTuple<Domain> =
             super::parse_json("null").expect("parse selector JSON");
@@ -10773,7 +11005,7 @@ mod cli_integration_harness_tests {
 
         let out: Vec<Domain> = builder.execute_all().expect("exec ok");
         assert!(out.is_empty());
-    }
+    });
 
     struct SortExec;
 
@@ -10849,8 +11081,7 @@ mod cli_integration_harness_tests {
         }
     }
 
-    #[test]
-    fn metadata_sorting_end_to_end() {
+    cli_case!(metadata_sorting_end_to_end => {
         let exec = SortExec;
         let sorting = Sorting {
             sort_by_metadata_key: Some("rank".parse().unwrap()),
@@ -10867,10 +11098,9 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "d2");
         assert_eq!(out[1].id().name().as_ref(), "d1");
         assert_eq!(out[2].id().name().as_ref(), "d3");
-    }
+    });
 
-    #[test]
-    fn metadata_sorting_domains_desc_end_to_end() {
+    cli_case!(metadata_sorting_domains_desc_end_to_end => {
         let exec = SortExec;
         let sorting = Sorting {
             sort_by_metadata_key: Some("rank".parse().unwrap()),
@@ -10886,7 +11116,7 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "d1");
         assert_eq!(out[1].id().name().as_ref(), "d2");
         assert_eq!(out[2].id().name().as_ref(), "d3");
-    }
+    });
 
     struct SortAccountsExec;
 
@@ -10962,8 +11192,7 @@ mod cli_integration_harness_tests {
         }
     }
 
-    #[test]
-    fn metadata_sorting_accounts_end_to_end() {
+    cli_case!(metadata_sorting_accounts_end_to_end => {
         use iroha::data_model::account::Account;
         use iroha::data_model::prelude::FindAccounts;
 
@@ -10999,10 +11228,9 @@ mod cli_integration_harness_tests {
                 .get(&"rank".parse::<Name>().unwrap())
                 .is_none()
         );
-    }
+    });
 
-    #[test]
-    fn metadata_sorting_accounts_desc_end_to_end() {
+    cli_case!(metadata_sorting_accounts_desc_end_to_end => {
         use iroha::data_model::account::Account;
         use iroha::data_model::prelude::FindAccounts;
 
@@ -11028,7 +11256,7 @@ mod cli_integration_harness_tests {
             })
             .collect();
         assert_eq!(ranks, vec![Some(2), Some(1), None]);
-    }
+    });
 
     struct SortAssetDefsExec;
 
@@ -11134,8 +11362,7 @@ mod cli_integration_harness_tests {
         }
     }
 
-    #[test]
-    fn metadata_sorting_asset_defs_end_to_end() {
+    cli_case!(metadata_sorting_asset_defs_end_to_end => {
         use iroha::data_model::asset::definition::AssetDefinition;
         use iroha::data_model::prelude::FindAssetsDefinitions;
 
@@ -11155,10 +11382,9 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "silver");
         assert_eq!(out[1].id().name().as_ref(), "gold");
         assert_eq!(out[2].id().name().as_ref(), "bronze");
-    }
+    });
 
-    #[test]
-    fn metadata_sorting_asset_defs_desc_end_to_end() {
+    cli_case!(metadata_sorting_asset_defs_desc_end_to_end => {
         use iroha::data_model::asset::definition::AssetDefinition;
         use iroha::data_model::prelude::FindAssetsDefinitions;
 
@@ -11178,7 +11404,7 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "gold");
         assert_eq!(out[1].id().name().as_ref(), "silver");
         assert_eq!(out[2].id().name().as_ref(), "bronze");
-    }
+    });
 
     // Pagination + fetch_size over Domains: ensure offset/limit and batching are respected
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11187,15 +11413,7 @@ mod cli_integration_harness_tests {
     static PAGED_DOMAINS_CONTS: AtomicUsize = AtomicUsize::new(0);
 
     struct PaginatedDomainsExec;
-
-    enum DomCursor {
-        Domains {
-            items: Vec<Domain>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
-    }
+    type DomCursor = PageCursor<Domain>;
 
     impl QueryExecutor for PaginatedDomainsExec {
         type Cursor = DomCursor;
@@ -11239,19 +11457,8 @@ mod cli_integration_harness_tests {
             let end = limit
                 .map(|l| (start + l).min(domains.len()))
                 .unwrap_or(domains.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = domains[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(DomCursor::Domains {
-                    items: domains,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (first, remaining, next) =
+                first_page(domains, start, end, fetch, &PAGED_DOMAINS_CONTS);
             Ok((
                 QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(first)),
                 Some(remaining),
@@ -11263,39 +11470,16 @@ mod cli_integration_harness_tests {
             cursor: Self::Cursor,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            match cursor {
-                DomCursor::Domains {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PAGED_DOMAINS_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(DomCursor::Domains {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
+            let (batch, remaining, next) = cursor.next_page();
+            Ok((
+                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(batch)),
+                Some(remaining),
+                next,
+            ))
         }
     }
 
-    #[test]
-    fn pagination_and_fetch_size_domains() {
+    cli_case!(pagination_and_fetch_size_domains => {
         use iroha::data_model::query::parameters::{FetchSize, Pagination};
         let exec = PaginatedDomainsExec;
         PAGED_DOMAINS_STARTS.store(0, Ordering::SeqCst);
@@ -11319,22 +11503,23 @@ mod cli_integration_harness_tests {
         // Cross-check that batches followed fetch_size boundary: first 2, then 1 → 2 batches total
         assert_eq!(PAGED_DOMAINS_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PAGED_DOMAINS_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     // Pagination + sorting combined for Domains (ascending and descending)
-    enum PSDCursor {
-        Domains {
-            items: Vec<Domain>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
-    }
+    type PSDCursor = PageCursor<Domain>;
 
     static PSD_ASC_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PSD_ASC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedDomainsExecAsc;
-    impl QueryExecutor for PagedSortedDomainsExecAsc {
+    static PSD_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
+    static PSD_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
+
+    struct PagedSortedDomainsExec {
+        starts: &'static AtomicUsize,
+        continuations: &'static AtomicUsize,
+        owner_seed: u8,
+    }
+
+    impl QueryExecutor for PagedSortedDomainsExec {
         type Cursor = PSDCursor;
         type Error = eyre::Report;
 
@@ -11350,62 +11535,36 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            PSD_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
-            use iroha::data_model::domain::DomainId;
-
-            // Build domains d0..d4 with ranks: d0=2, d1=4, d2=None, d3=1, d4=3
-            let mut domains = Vec::new();
-            let mk = |name: &str, rank: Option<i64>| {
-                let did = DomainId::try_new(name, "universal").unwrap();
-                let owner = sample_account_id("universal", 0x50);
-                let mut d = Domain::new(did).build(&owner);
-                if let Some(r) = rank {
-                    d.metadata_mut()
-                        .insert("rank".parse().unwrap(), Json::from(norito::json!(r)));
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            let mut domains = [
+                ("d0", Some(2)),
+                ("d1", Some(4)),
+                ("d2", None),
+                ("d3", Some(1)),
+                ("d4", Some(3)),
+            ]
+            .into_iter()
+            .map(|(name, rank)| {
+                let mut domain = domain_fixture(name, "universal", self.owner_seed);
+                if let Some(rank) = rank {
+                    insert_rank(domain.metadata_mut(), rank);
                 }
-                d
-            };
-            domains.push(mk("d0", Some(2)));
-            domains.push(mk("d1", Some(4)));
-            domains.push(mk("d2", None));
-            domains.push(mk("d3", Some(1)));
-            domains.push(mk("d4", Some(3)));
+                domain
+            })
+            .collect::<Vec<_>>();
 
-            let desc = matches!(
-                q.params.sorting.order,
-                Some(iroha::data_model::query::parameters::SortOrder::Desc)
-            );
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let (start, end, first_end) = sort_and_bounds(
+            let desc = matches!(q.params.sorting.order, Some(SortOrder::Desc));
+            let (offset, limit, fetch) = query_page_request(&q);
+            let (start, end) = sort_and_bounds(
                 &mut domains,
                 q.params.sorting.sort_by_metadata_key.clone(),
                 desc,
-                |d, k| d.metadata().get(k),
+                |domain, key| domain.metadata().get(key),
                 offset,
                 limit,
-                fetch,
             );
-            let first = domains[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSDCursor::Domains {
-                    items: domains,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (first, remaining, next) =
+                first_page(domains, start, end, fetch, self.continuations);
             Ok((
                 QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(first)),
                 Some(remaining),
@@ -11417,179 +11576,29 @@ mod cli_integration_harness_tests {
             cursor: Self::Cursor,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            match cursor {
-                PSDCursor::Domains {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSD_ASC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSDCursor::Domains {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
-        }
-    }
-
-    static PSD_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
-    static PSD_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedDomainsExecDesc;
-    impl QueryExecutor for PagedSortedDomainsExecDesc {
-        type Cursor = PSDCursor;
-        type Error = eyre::Report;
-
-        fn execute_singular_query(
-            &self,
-            _query: iroha::data_model::query::SingularQueryBox,
-        ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-            unreachable!("not used in this test")
-        }
-
-        fn start_query(
-            &self,
-            q: QueryWithParams,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            PSD_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
-            use iroha::data_model::domain::DomainId;
-
-            let mut domains = Vec::new();
-            let mk = |name: &str, rank: Option<i64>| {
-                let did = DomainId::try_new(name, "universal").unwrap();
-                let owner = sample_account_id("universal", 0x51);
-                let mut d = Domain::new(did).build(&owner);
-                if let Some(r) = rank {
-                    d.metadata_mut()
-                        .insert("rank".parse().unwrap(), Json::from(norito::json!(r)));
-                }
-                d
-            };
-            domains.push(mk("d0", Some(2)));
-            domains.push(mk("d1", Some(4)));
-            domains.push(mk("d2", None));
-            domains.push(mk("d3", Some(1)));
-            domains.push(mk("d4", Some(3)));
-
-            if let Some(key) = q.params.sorting.sort_by_metadata_key.clone() {
-                let desc = matches!(
-                    q.params.sorting.order,
-                    Some(iroha::data_model::query::parameters::SortOrder::Desc)
-                );
-                domains.sort_by(|a, b| {
-                    let la = a.metadata().get(&key);
-                    let lb = b.metadata().get(&key);
-                    match (la, lb, desc) {
-                        (Some(l), Some(r), false) => l.cmp(r),
-                        (Some(l), Some(r), true) => r.cmp(l),
-                        (Some(_), None, _) => std::cmp::Ordering::Less,
-                        (None, Some(_), _) => std::cmp::Ordering::Greater,
-                        (None, None, _) => std::cmp::Ordering::Equal,
-                    }
-                });
-            }
-
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get() as usize;
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let start = offset.min(domains.len());
-            let end = limit
-                .map(|l| (start + l).min(domains.len()))
-                .unwrap_or(domains.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = domains[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSDCursor::Domains {
-                    items: domains,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (batch, remaining, next) = cursor.next_page();
             Ok((
-                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(first)),
+                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(batch)),
                 Some(remaining),
                 next,
             ))
         }
-
-        fn continue_query(
-            cursor: Self::Cursor,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            match cursor {
-                PSDCursor::Domains {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSD_DESC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSDCursor::Domains {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Domain(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
-        }
     }
-    #[test]
-    fn pagination_sorting_domains_asc() {
+
+    cli_case!(pagination_sorting_domains_asc => {
         PSD_ASC_STARTS.store(0, Ordering::SeqCst);
         PSD_ASC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedDomainsExecAsc;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Asc),
+        let exec = PagedSortedDomainsExec {
+            starts: &PSD_ASC_STARTS,
+            continuations: &PSD_ASC_CONTS,
+            owner_seed: 0x50,
         };
+        let sorting = rank_sorting(SortOrder::Asc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<Domain> = QueryBuilder::new(&exec, FindDomains)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Asc sorted ranks: d3(1), d0(2), d4(3), d1(4), d2(None)
@@ -11600,27 +11609,22 @@ mod cli_integration_harness_tests {
         assert_eq!(out[2].id().name().as_ref(), "d1");
         assert_eq!(PSD_ASC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSD_ASC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
-    #[test]
-    fn pagination_sorting_domains_desc() {
+    cli_case!(pagination_sorting_domains_desc => {
         PSD_DESC_STARTS.store(0, Ordering::SeqCst);
         PSD_DESC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedDomainsExecDesc;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Desc),
+        let exec = PagedSortedDomainsExec {
+            starts: &PSD_DESC_STARTS,
+            continuations: &PSD_DESC_CONTS,
+            owner_seed: 0x51,
         };
+        let sorting = rank_sorting(SortOrder::Desc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<Domain> = QueryBuilder::new(&exec, FindDomains)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Desc sorted (missing last): d1(4), d4(3), d0(2), d3(1), d2(None)
@@ -11631,23 +11635,29 @@ mod cli_integration_harness_tests {
         assert_eq!(out[2].id().name().as_ref(), "d3");
         assert_eq!(PSD_DESC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSD_DESC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     // Sorting + pagination + batching for Accounts
     static PSA_ASC_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PSA_ASC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedAccountsExecAsc;
+    static PSA_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
+    static PSA_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
 
-    enum PSACursor {
-        Accounts {
-            items: Vec<iroha::data_model::account::Account>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
+    #[derive(Clone, Copy)]
+    enum AccountPageFixture {
+        Ranked { seed_base: u8 },
+        Positional,
     }
 
-    impl QueryExecutor for PagedSortedAccountsExecAsc {
+    struct PagedSortedAccountsExec {
+        starts: &'static AtomicUsize,
+        continuations: &'static AtomicUsize,
+        fixture: AccountPageFixture,
+    }
+
+    type PSACursor = PageCursor<iroha::data_model::account::Account>;
+
+    impl QueryExecutor for PagedSortedAccountsExec {
         type Cursor = PSACursor;
         type Error = eyre::Report;
 
@@ -11663,69 +11673,45 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            PSA_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
+            self.starts.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::account::Account;
             use iroha::data_model::domain::DomainId;
 
             let _domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-            // Build accounts a0..a4 with ranks: a0=2, a1=4, a2=None, a3=1, a4=3
+            let seed_base = match self.fixture {
+                AccountPageFixture::Ranked { seed_base } => seed_base,
+                AccountPageFixture::Positional => 0x80,
+            };
             let mut accounts: Vec<Account> = (0..5)
                 .map(|index| {
-                    let id = sample_account_id("land", 0xA0 + index as u8);
-                    // owner for builder is arbitrary for this harness
-                    Account::new(id.clone()).build(&id)
+                    let id = sample_account_id("land", seed_base + index as u8);
+                    let mut account = Account::new(id.clone()).build(&id);
+                    if matches!(self.fixture, AccountPageFixture::Positional) {
+                        account
+                            .metadata
+                            .insert("pos".parse().unwrap(), Json::from(norito::json!(index)));
+                    }
+                    account
                 })
                 .collect();
-            let key: Name = "rank".parse().unwrap();
-            accounts[0]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(2)));
-            accounts[1]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(4)));
-            // accounts[2] -> no rank
-            accounts[3]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(1)));
-            accounts[4]
-                .metadata
-                .insert(key, Json::from(norito::json!(3)));
+            if matches!(self.fixture, AccountPageFixture::Ranked { .. }) {
+                for (index, rank) in [(0, 2), (1, 4), (3, 1), (4, 3)] {
+                    insert_rank(&mut accounts[index].metadata, rank);
+                }
+            }
 
-            let desc = matches!(
-                q.params.sorting.order,
-                Some(iroha::data_model::query::parameters::SortOrder::Desc)
-            );
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let (start, end, first_end) = sort_and_bounds(
+            let desc = matches!(q.params.sorting.order, Some(SortOrder::Desc));
+            let (offset, limit, fetch) = query_page_request(&q);
+            let (start, end) = sort_and_bounds(
                 &mut accounts,
                 q.params.sorting.sort_by_metadata_key.clone(),
                 desc,
-                |a, k| a.metadata().get(k),
+                |account, key| account.metadata().get(key),
                 offset,
                 limit,
-                fetch,
             );
-            let first = accounts[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSACursor::Accounts {
-                    items: accounts,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (first, remaining, next) =
+                first_page(accounts, start, end, fetch, self.continuations);
             Ok((
                 QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(first)),
                 Some(remaining),
@@ -11737,185 +11723,30 @@ mod cli_integration_harness_tests {
             cursor: Self::Cursor,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            match cursor {
-                PSACursor::Accounts {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSA_ASC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSACursor::Accounts {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
-        }
-    }
-
-    static PSA_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
-    static PSA_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedAccountsExecDesc;
-    impl QueryExecutor for PagedSortedAccountsExecDesc {
-        type Cursor = PSACursor;
-        type Error = eyre::Report;
-
-        fn execute_singular_query(
-            &self,
-            _query: iroha::data_model::query::SingularQueryBox,
-        ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-            unreachable!("not used in this test")
-        }
-
-        fn start_query(
-            &self,
-            q: QueryWithParams,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            PSA_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
-            use iroha::data_model::account::Account;
-            use iroha::data_model::domain::DomainId;
-
-            let _domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-            let mut accounts: Vec<Account> = (0..5)
-                .map(|index| {
-                    let id = sample_account_id("land", 0xB0 + index as u8);
-                    Account::new(id.clone()).build(&id)
-                })
-                .collect();
-            let key: Name = "rank".parse().unwrap();
-            accounts[0]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(2)));
-            accounts[1]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(4)));
-            accounts[3]
-                .metadata
-                .insert(key.clone(), Json::from(norito::json!(1)));
-            accounts[4]
-                .metadata
-                .insert(key, Json::from(norito::json!(3)));
-
-            if let Some(key) = q.params.sorting.sort_by_metadata_key.clone() {
-                let desc = matches!(
-                    q.params.sorting.order,
-                    Some(iroha::data_model::query::parameters::SortOrder::Desc)
-                );
-                accounts.sort_by(|a, b| {
-                    let la = a.metadata().get(&key);
-                    let lb = b.metadata().get(&key);
-                    match (la, lb, desc) {
-                        (Some(l), Some(r), false) => l.cmp(r),
-                        (Some(l), Some(r), true) => r.cmp(l),
-                        (Some(_), None, _) => std::cmp::Ordering::Less,
-                        (None, Some(_), _) => std::cmp::Ordering::Greater,
-                        (None, None, _) => std::cmp::Ordering::Equal,
-                    }
-                });
-            }
-
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get() as usize;
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let start = offset.min(accounts.len());
-            let end = limit
-                .map(|l| (start + l).min(accounts.len()))
-                .unwrap_or(accounts.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = accounts[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSACursor::Accounts {
-                    items: accounts,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (batch, remaining, next) = cursor.next_page();
             Ok((
-                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(first)),
+                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(batch)),
                 Some(remaining),
                 next,
             ))
         }
-
-        fn continue_query(
-            cursor: Self::Cursor,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            match cursor {
-                PSACursor::Accounts {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSA_DESC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSACursor::Accounts {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
-        }
     }
-    #[test]
-    fn pagination_sorting_accounts_asc() {
+
+    cli_case!(pagination_sorting_accounts_asc => {
         use iroha::data_model::prelude::FindAccounts;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
         PSA_ASC_STARTS.store(0, Ordering::SeqCst);
         PSA_ASC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedAccountsExecAsc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Asc),
+        let exec = PagedSortedAccountsExec {
+            starts: &PSA_ASC_STARTS,
+            continuations: &PSA_ASC_CONTS,
+            fixture: AccountPageFixture::Ranked { seed_base: 0xA0 },
         };
+        let sorting = rank_sorting(SortOrder::Asc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::account::Account> = QueryBuilder::new(&exec, FindAccounts)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Asc ranks -> a3(1), a0(2), a4(3), a1(4), a2(None) => offset1,limit3 => a0,a4,a1
@@ -11930,28 +11761,23 @@ mod cli_integration_harness_tests {
         assert_eq!(names, vec![Some(2), Some(3), Some(4)]);
         assert_eq!(PSA_ASC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSA_ASC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
-    #[test]
-    fn pagination_sorting_accounts_desc() {
+    cli_case!(pagination_sorting_accounts_desc => {
         use iroha::data_model::prelude::FindAccounts;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
         PSA_DESC_STARTS.store(0, Ordering::SeqCst);
         PSA_DESC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedAccountsExecDesc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Desc),
+        let exec = PagedSortedAccountsExec {
+            starts: &PSA_DESC_STARTS,
+            continuations: &PSA_DESC_CONTS,
+            fixture: AccountPageFixture::Ranked { seed_base: 0xB0 },
         };
+        let sorting = rank_sorting(SortOrder::Desc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::account::Account> = QueryBuilder::new(&exec, FindAccounts)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Desc ranks -> a1(4), a4(3), a0(2), a3(1), a2(None) => offset1,limit3 => a4,a0,a3
@@ -11966,23 +11792,29 @@ mod cli_integration_harness_tests {
         assert_eq!(names, vec![Some(3), Some(2), Some(1)]);
         assert_eq!(PSA_DESC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSA_DESC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     // Sorting + pagination + batching for AssetDefinitions
     static PSAD_ASC_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PSAD_ASC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedAssetDefsExecAsc;
+    static PSAD_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
+    static PSAD_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
 
-    enum PSADCursor {
-        Ads {
-            items: Vec<iroha::data_model::asset::definition::AssetDefinition>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
+    #[derive(Clone, Copy)]
+    enum AssetDefinitionPageFixture {
+        Ranked { owner_seed: u8 },
+        Positional,
     }
 
-    impl QueryExecutor for PagedSortedAssetDefsExecAsc {
+    struct PagedSortedAssetDefsExec {
+        starts: &'static AtomicUsize,
+        continuations: &'static AtomicUsize,
+        fixture: AssetDefinitionPageFixture,
+    }
+
+    type PSADCursor = PageCursor<iroha::data_model::asset::definition::AssetDefinition>;
+
+    impl QueryExecutor for PagedSortedAssetDefsExec {
         type Cursor = PSADCursor;
         type Error = eyre::Report;
 
@@ -11998,86 +11830,49 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            PSAD_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
+            self.starts.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::asset::definition::AssetDefinition;
             use iroha::data_model::asset::id::AssetDefinitionId;
             use iroha::data_model::domain::DomainId;
 
             let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-            let owner = sample_account_id("land", 0x60);
-
-            // Build asset defs ad0..ad4 with ranks: ad0=2, ad1=4, ad2=None, ad3=1, ad4=3
-            let ids: Vec<AssetDefinitionId> = (0..5)
-                .map(|i| {
-                    AssetDefinitionId::derive_from_components(
+            let owner_seed = match self.fixture {
+                AssetDefinitionPageFixture::Ranked { owner_seed } => owner_seed,
+                AssetDefinitionPageFixture::Positional => 0x90,
+            };
+            let owner = sample_account_id("land", owner_seed);
+            let mut defs: Vec<AssetDefinition> = (0..5)
+                .map(|index| {
+                    let id = AssetDefinitionId::derive_from_components(
                         domain.clone(),
-                        format!("ad{i}").parse().unwrap(),
-                    )
+                        format!("ad{index}").parse().unwrap(),
+                    );
+                    let mut definition = numeric_asset_definition_fixture(id, &owner);
+                    if matches!(self.fixture, AssetDefinitionPageFixture::Positional) {
+                        definition
+                            .metadata_mut()
+                            .insert("pos".parse().unwrap(), Json::from(norito::json!(index)));
+                    }
+                    definition
                 })
                 .collect();
-            let mut defs: Vec<AssetDefinition> = ids
-                .into_iter()
-                .enumerate()
-                .map(|(index, id)| {
-                    AssetDefinition::numeric(
-                        id,
-                        format!("ad{index}"),
-                        iroha_data_model::asset::AssetBalancePolicy::Global,
-                        None,
-                    )
-                    .build(owner.account())
-                })
-                .collect();
-            let key: Name = "rank".parse().unwrap();
-            defs[0]
-                .metadata_mut()
-                .insert(key.clone(), Json::from(norito::json!(2)));
-            defs[1]
-                .metadata_mut()
-                .insert(key.clone(), Json::from(norito::json!(4)));
-            // defs[2] -> no rank
-            defs[3]
-                .metadata_mut()
-                .insert(key.clone(), Json::from(norito::json!(1)));
-            defs[4]
-                .metadata_mut()
-                .insert(key, Json::from(norito::json!(3)));
+            if matches!(self.fixture, AssetDefinitionPageFixture::Ranked { .. }) {
+                for (index, rank) in [(0, 2), (1, 4), (3, 1), (4, 3)] {
+                    insert_rank(defs[index].metadata_mut(), rank);
+                }
+            }
 
-            let desc = matches!(
-                q.params.sorting.order,
-                Some(iroha::data_model::query::parameters::SortOrder::Desc)
-            );
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let (start, end, first_end) = sort_and_bounds(
+            let desc = matches!(q.params.sorting.order, Some(SortOrder::Desc));
+            let (offset, limit, fetch) = query_page_request(&q);
+            let (start, end) = sort_and_bounds(
                 &mut defs,
                 q.params.sorting.sort_by_metadata_key.clone(),
                 desc,
-                |ad, k| ad.metadata().get(k),
+                |definition, key| definition.metadata().get(key),
                 offset,
                 limit,
-                fetch,
             );
-            let first = defs[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSADCursor::Ads {
-                    items: defs,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let (first, remaining, next) = first_page(defs, start, end, fetch, self.continuations);
             Ok((
                 QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(first)),
                 Some(remaining),
@@ -12089,60 +11884,31 @@ mod cli_integration_harness_tests {
             cursor: Self::Cursor,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            match cursor {
-                PSADCursor::Ads {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSAD_ASC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSADCursor::Ads {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(
-                            batch,
-                        )),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
+            let (batch, remaining, next) = cursor.next_page();
+            Ok((
+                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(batch)),
+                Some(remaining),
+                next,
+            ))
         }
     }
 
-    #[test]
-    fn pagination_sorting_asset_defs_asc() {
+    cli_case!(pagination_sorting_asset_defs_asc => {
         use iroha::data_model::prelude::FindAssetsDefinitions;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
         PSAD_ASC_STARTS.store(0, Ordering::SeqCst);
         PSAD_ASC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedAssetDefsExecAsc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Asc),
+        let exec = PagedSortedAssetDefsExec {
+            starts: &PSAD_ASC_STARTS,
+            continuations: &PSAD_ASC_CONTS,
+            fixture: AssetDefinitionPageFixture::Ranked { owner_seed: 0x60 },
         };
+        let sorting = rank_sorting(SortOrder::Asc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::asset::definition::AssetDefinition> =
             QueryBuilder::new(&exec, FindAssetsDefinitions)
                 .with_sorting(sorting)
-                .with_pagination(Pagination {
-                    limit: Some(NonZeroU64::new(3).unwrap()),
-                    offset: 1,
-                })
-                .with_fetch_size(FetchSize {
-                    fetch_size: Some(NonZeroU64::new(2).unwrap()),
-                })
+                .with_pagination(pagination)
+                .with_fetch_size(fetch_size)
                 .execute_all()
                 .expect("exec ok");
         // Asc ranks -> ad3(1), ad0(2), ad4(3), ad1(4), ad2(None) => offset1,limit3 => ad0,ad4,ad1
@@ -12157,180 +11923,24 @@ mod cli_integration_harness_tests {
         assert_eq!(ranks, vec![Some(2), Some(3), Some(4)]);
         assert_eq!(PSAD_ASC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSAD_ASC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
-    #[test]
-    fn pagination_sorting_asset_defs_desc() {
+    cli_case!(pagination_sorting_asset_defs_desc => {
         use iroha::data_model::prelude::FindAssetsDefinitions;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
-        static PSAD_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
-        static PSAD_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
-        struct PagedSortedAssetDefsExecDesc;
-        impl QueryExecutor for PagedSortedAssetDefsExecDesc {
-            type Cursor = PSADCursor;
-            type Error = eyre::Report;
-
-            fn execute_singular_query(
-                &self,
-                _query: iroha::data_model::query::SingularQueryBox,
-            ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-                unreachable!("not used in this test")
-            }
-
-            fn start_query(
-                &self,
-                q: QueryWithParams,
-            ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-            {
-                PSAD_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
-                use iroha::data_model::asset::definition::AssetDefinition;
-                use iroha::data_model::asset::id::AssetDefinitionId;
-                use iroha::data_model::domain::DomainId;
-
-                let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-                let owner = sample_account_id("land", 0x61);
-                let ids: Vec<AssetDefinitionId> = (0..5)
-                    .map(|i| {
-                        AssetDefinitionId::derive_from_components(
-                            domain.clone(),
-                            format!("ad{i}").parse().unwrap(),
-                        )
-                    })
-                    .collect();
-                let mut defs: Vec<AssetDefinition> = ids
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, id)| {
-                        AssetDefinition::numeric(
-                            id,
-                            format!("ad{index}"),
-                            iroha_data_model::asset::AssetBalancePolicy::Global,
-                            None,
-                        )
-                        .build(owner.account())
-                    })
-                    .collect();
-                let key: Name = "rank".parse().unwrap();
-                defs[0]
-                    .metadata_mut()
-                    .insert(key.clone(), Json::from(norito::json!(2)));
-                defs[1]
-                    .metadata_mut()
-                    .insert(key.clone(), Json::from(norito::json!(4)));
-                defs[3]
-                    .metadata_mut()
-                    .insert(key.clone(), Json::from(norito::json!(1)));
-                defs[4]
-                    .metadata_mut()
-                    .insert(key, Json::from(norito::json!(3)));
-
-                if let Some(key) = q.params.sorting.sort_by_metadata_key.clone() {
-                    let desc = matches!(
-                        q.params.sorting.order,
-                        Some(iroha::data_model::query::parameters::SortOrder::Desc)
-                    );
-                    defs.sort_by(|a, b| {
-                        let la = a.metadata().get(&key);
-                        let lb = b.metadata().get(&key);
-                        match (la, lb, desc) {
-                            (Some(l), Some(r), false) => l.cmp(r),
-                            (Some(l), Some(r), true) => r.cmp(l),
-                            (Some(_), None, _) => std::cmp::Ordering::Less,
-                            (None, Some(_), _) => std::cmp::Ordering::Greater,
-                            (None, None, _) => std::cmp::Ordering::Equal,
-                        }
-                    });
-                }
-
-                let fetch: usize = q
-                    .params
-                    .fetch_size
-                    .fetch_size
-                    .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                    .get() as usize;
-                let offset: usize = q.params.pagination.offset_value() as usize;
-                let limit: Option<usize> =
-                    q.params.pagination.limit_value().map(|n| n.get() as usize);
-                let start = offset.min(defs.len());
-                let end = limit
-                    .map(|l| (start + l).min(defs.len()))
-                    .unwrap_or(defs.len());
-                let first_end = start.saturating_add(fetch).min(end);
-                let first = defs[start..first_end].to_vec();
-                let remaining = end.saturating_sub(first_end) as u64;
-                let next = if remaining > 0 {
-                    Some(PSADCursor::Ads {
-                        items: defs,
-                        idx: first_end,
-                        end,
-                        fetch,
-                    })
-                } else {
-                    None
-                };
-                Ok((
-                    QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(
-                        first,
-                    )),
-                    Some(remaining),
-                    next,
-                ))
-            }
-
-            fn continue_query(
-                cursor: Self::Cursor,
-            ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-            {
-                match cursor {
-                    PSADCursor::Ads {
-                        items,
-                        idx,
-                        end,
-                        fetch,
-                    } => {
-                        PSAD_DESC_CONTS.fetch_add(1, Ordering::SeqCst);
-                        let next_end = idx.saturating_add(fetch).min(end);
-                        let batch = items[idx..next_end].to_vec();
-                        let remaining = end.saturating_sub(next_end) as u64;
-                        let next = if remaining > 0 {
-                            Some(PSADCursor::Ads {
-                                items,
-                                idx: next_end,
-                                end,
-                                fetch,
-                            })
-                        } else {
-                            None
-                        };
-                        Ok((
-                            QueryOutputBatchBoxTuple::from_batch(
-                                QueryOutputBatchBox::AssetDefinition(batch),
-                            ),
-                            Some(remaining),
-                            next,
-                        ))
-                    }
-                }
-            }
-        }
-
         PSAD_DESC_STARTS.store(0, Ordering::SeqCst);
         PSAD_DESC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedAssetDefsExecDesc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Desc),
+        let exec = PagedSortedAssetDefsExec {
+            starts: &PSAD_DESC_STARTS,
+            continuations: &PSAD_DESC_CONTS,
+            fixture: AssetDefinitionPageFixture::Ranked { owner_seed: 0x61 },
         };
+        let sorting = rank_sorting(SortOrder::Desc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::asset::definition::AssetDefinition> =
             QueryBuilder::new(&exec, FindAssetsDefinitions)
                 .with_sorting(sorting)
-                .with_pagination(Pagination {
-                    limit: Some(NonZeroU64::new(3).unwrap()),
-                    offset: 1,
-                })
-                .with_fetch_size(FetchSize {
-                    fetch_size: Some(NonZeroU64::new(2).unwrap()),
-                })
+                .with_pagination(pagination)
+                .with_fetch_size(fetch_size)
                 .execute_all()
                 .expect("exec ok");
         // Desc ranks -> ad1(4), ad4(3), ad0(2), ad3(1), ad2(None) => offset1,limit3 => ad4,ad0,ad3
@@ -12345,7 +11955,7 @@ mod cli_integration_harness_tests {
         assert_eq!(ranks, vec![Some(3), Some(2), Some(1)]);
         assert_eq!(PSAD_DESC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSAD_DESC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     // NFT sorting by content metadata
     struct SortNftsExec;
@@ -12421,8 +12031,7 @@ mod cli_integration_harness_tests {
         }
     }
 
-    #[test]
-    fn metadata_sorting_nfts_end_to_end() {
+    cli_case!(metadata_sorting_nfts_end_to_end => {
         use iroha::data_model::nft::Nft;
         use iroha::data_model::prelude::FindNfts;
 
@@ -12442,10 +12051,9 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "n2");
         assert_eq!(out[1].id().name().as_ref(), "n1");
         assert_eq!(out[2].id().name().as_ref(), "n3");
-    }
+    });
 
-    #[test]
-    fn metadata_sorting_nfts_desc_end_to_end() {
+    cli_case!(metadata_sorting_nfts_desc_end_to_end => {
         use iroha::data_model::nft::Nft;
         use iroha::data_model::prelude::FindNfts;
 
@@ -12465,23 +12073,23 @@ mod cli_integration_harness_tests {
         assert_eq!(out[0].id().name().as_ref(), "n1");
         assert_eq!(out[1].id().name().as_ref(), "n2");
         assert_eq!(out[2].id().name().as_ref(), "n3");
-    }
+    });
 
     // Sorting + pagination + batching for NFTs
     static PSN_ASC_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PSN_ASC_CONTS: AtomicUsize = AtomicUsize::new(0);
-    struct PagedSortedNftsExecAsc;
+    static PSN_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
+    static PSN_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
 
-    enum PSNCursor {
-        Nfts {
-            items: Vec<iroha::data_model::nft::Nft>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
+    struct PagedSortedNftsExec {
+        starts: &'static AtomicUsize,
+        continuations: &'static AtomicUsize,
+        owner_seed: u8,
     }
 
-    impl QueryExecutor for PagedSortedNftsExecAsc {
+    type PSNCursor = PageCursor<iroha::data_model::nft::Nft>;
+
+    impl QueryExecutor for PagedSortedNftsExec {
         type Cursor = PSNCursor;
         type Error = eyre::Report;
 
@@ -12497,79 +12105,33 @@ mod cli_integration_harness_tests {
             q: QueryWithParams,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            PSN_ASC_STARTS.fetch_add(1, Ordering::SeqCst);
+            self.starts.fetch_add(1, Ordering::SeqCst);
             use iroha::data_model::domain::DomainId;
             use iroha::data_model::nft::{Nft, NftId};
 
             let _domain: DomainId = DomainId::try_new("art", "universal").unwrap();
-            let owner = sample_account_id("art", 0x71);
-
-            // Build NFTs n0..n4 with ranks: n0=2, n1=4, n2=None, n3=1, n4=3
-            let ids: Vec<NftId> = (0..5)
-                .map(|i| format!("n{i}$art").parse().unwrap())
+            let owner = sample_account_id("art", self.owner_seed);
+            let mut nfts: Vec<Nft> = (0..5)
+                .map(|index| {
+                    let id: NftId = format!("n{index}$art").parse().unwrap();
+                    Nft::new(id, Default::default()).build(owner.account())
+                })
                 .collect();
-            let mut nfts: Vec<Nft> = ids
-                .into_iter()
-                .map(|id| Nft::new(id, Default::default()).build(owner.account()))
-                .collect();
-            let key: Name = "rank".parse().unwrap();
-            nfts[0]
-                .content
-                .insert(key.clone(), Json::from(norito::json!(2)));
-            nfts[1]
-                .content
-                .insert(key.clone(), Json::from(norito::json!(4)));
-            // nfts[2] -> no rank
-            nfts[3]
-                .content
-                .insert(key.clone(), Json::from(norito::json!(1)));
-            nfts[4].content.insert(key, Json::from(norito::json!(3)));
-
-            if let Some(key) = q.params.sorting.sort_by_metadata_key.clone() {
-                let desc = matches!(
-                    q.params.sorting.order,
-                    Some(iroha::data_model::query::parameters::SortOrder::Desc)
-                );
-                nfts.sort_by(|a, b| {
-                    let la = a.content().get(&key);
-                    let lb = b.content().get(&key);
-                    match (la, lb, desc) {
-                        (Some(l), Some(r), false) => l.cmp(r),
-                        (Some(l), Some(r), true) => r.cmp(l),
-                        (Some(_), None, _) => std::cmp::Ordering::Less,
-                        (None, Some(_), _) => std::cmp::Ordering::Greater,
-                        (None, None, _) => std::cmp::Ordering::Equal,
-                    }
-                });
+            for (index, rank) in [(0, 2), (1, 4), (3, 1), (4, 3)] {
+                insert_rank(&mut nfts[index].content, rank);
             }
 
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let start = offset.min(nfts.len());
-            let end = limit
-                .map(|l| (start + l).min(nfts.len()))
-                .unwrap_or(nfts.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = nfts[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(PSNCursor::Nfts {
-                    items: nfts,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
+            let desc = matches!(q.params.sorting.order, Some(SortOrder::Desc));
+            let (offset, limit, fetch) = query_page_request(&q);
+            let (start, end) = sort_and_bounds(
+                &mut nfts,
+                q.params.sorting.sort_by_metadata_key.clone(),
+                desc,
+                |nft, key| nft.content().get(key),
+                offset,
+                limit,
+            );
+            let (first, remaining, next) = first_page(nfts, start, end, fetch, self.continuations);
             Ok((
                 QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Nft(first)),
                 Some(remaining),
@@ -12581,57 +12143,30 @@ mod cli_integration_harness_tests {
             cursor: Self::Cursor,
         ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
         {
-            match cursor {
-                PSNCursor::Nfts {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PSN_ASC_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(PSNCursor::Nfts {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Nft(batch)),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
+            let (batch, remaining, next) = cursor.next_page();
+            Ok((
+                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Nft(batch)),
+                Some(remaining),
+                next,
+            ))
         }
     }
 
-    #[test]
-    fn pagination_sorting_nfts_asc() {
+    cli_case!(pagination_sorting_nfts_asc => {
         use iroha::data_model::prelude::FindNfts;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
         PSN_ASC_STARTS.store(0, Ordering::SeqCst);
         PSN_ASC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedNftsExecAsc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Asc),
+        let exec = PagedSortedNftsExec {
+            starts: &PSN_ASC_STARTS,
+            continuations: &PSN_ASC_CONTS,
+            owner_seed: 0x71,
         };
+        let sorting = rank_sorting(SortOrder::Asc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::nft::Nft> = QueryBuilder::new(&exec, FindNfts)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Asc ranks -> n3(1), n0(2), n4(3), n1(4), n2(None) => offset1,limit3 => n0,n4,n1
@@ -12639,160 +12174,23 @@ mod cli_integration_harness_tests {
         assert_eq!(names, vec!["n0", "n4", "n1"]);
         assert_eq!(PSN_ASC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSN_ASC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
-    #[test]
-    fn pagination_sorting_nfts_desc() {
+    cli_case!(pagination_sorting_nfts_desc => {
         use iroha::data_model::prelude::FindNfts;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination, SortOrder};
-        static PSN_DESC_STARTS: AtomicUsize = AtomicUsize::new(0);
-        static PSN_DESC_CONTS: AtomicUsize = AtomicUsize::new(0);
-        struct PagedSortedNftsExecDesc;
-        impl QueryExecutor for PagedSortedNftsExecDesc {
-            type Cursor = PSNCursor;
-            type Error = eyre::Report;
-
-            fn execute_singular_query(
-                &self,
-                _query: iroha::data_model::query::SingularQueryBox,
-            ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-                unreachable!("not used in this test")
-            }
-
-            fn start_query(
-                &self,
-                q: QueryWithParams,
-            ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-            {
-                PSN_DESC_STARTS.fetch_add(1, Ordering::SeqCst);
-                use iroha::data_model::domain::DomainId;
-                use iroha::data_model::nft::{Nft, NftId};
-
-                let _domain: DomainId = DomainId::try_new("art", "universal").unwrap();
-                let owner = sample_account_id("art", 0x72);
-
-                let ids: Vec<NftId> = (0..5)
-                    .map(|i| format!("n{i}$art").parse().unwrap())
-                    .collect();
-                let mut nfts: Vec<Nft> = ids
-                    .into_iter()
-                    .map(|id| Nft::new(id, Default::default()).build(owner.account()))
-                    .collect();
-                let key: Name = "rank".parse().unwrap();
-                nfts[0]
-                    .content
-                    .insert(key.clone(), Json::from(norito::json!(2)));
-                nfts[1]
-                    .content
-                    .insert(key.clone(), Json::from(norito::json!(4)));
-                // nfts[2] none
-                nfts[3]
-                    .content
-                    .insert(key.clone(), Json::from(norito::json!(1)));
-                nfts[4].content.insert(key, Json::from(norito::json!(3)));
-
-                if let Some(key) = q.params.sorting.sort_by_metadata_key.clone() {
-                    let desc = matches!(
-                        q.params.sorting.order,
-                        Some(iroha::data_model::query::parameters::SortOrder::Desc)
-                    );
-                    nfts.sort_by(|a, b| {
-                        let la = a.content().get(&key);
-                        let lb = b.content().get(&key);
-                        match (la, lb, desc) {
-                            (Some(l), Some(r), false) => l.cmp(r),
-                            (Some(l), Some(r), true) => r.cmp(l),
-                            (Some(_), None, _) => std::cmp::Ordering::Less,
-                            (None, Some(_), _) => std::cmp::Ordering::Greater,
-                            (None, None, _) => std::cmp::Ordering::Equal,
-                        }
-                    });
-                }
-
-                let fetch: usize = q
-                    .params
-                    .fetch_size
-                    .fetch_size
-                    .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                    .get() as usize;
-                let offset: usize = q.params.pagination.offset_value() as usize;
-                let limit: Option<usize> =
-                    q.params.pagination.limit_value().map(|n| n.get() as usize);
-                let start = offset.min(nfts.len());
-                let end = limit
-                    .map(|l| (start + l).min(nfts.len()))
-                    .unwrap_or(nfts.len());
-                let first_end = start.saturating_add(fetch).min(end);
-                let first = nfts[start..first_end].to_vec();
-                let remaining = end.saturating_sub(first_end) as u64;
-                let next = if remaining > 0 {
-                    Some(PSNCursor::Nfts {
-                        items: nfts,
-                        idx: first_end,
-                        end,
-                        fetch,
-                    })
-                } else {
-                    None
-                };
-                Ok((
-                    QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Nft(first)),
-                    Some(remaining),
-                    next,
-                ))
-            }
-
-            fn continue_query(
-                cursor: Self::Cursor,
-            ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-            {
-                match cursor {
-                    PSNCursor::Nfts {
-                        items,
-                        idx,
-                        end,
-                        fetch,
-                    } => {
-                        PSN_DESC_CONTS.fetch_add(1, Ordering::SeqCst);
-                        let next_end = idx.saturating_add(fetch).min(end);
-                        let batch = items[idx..next_end].to_vec();
-                        let remaining = end.saturating_sub(next_end) as u64;
-                        let next = if remaining > 0 {
-                            Some(PSNCursor::Nfts {
-                                items,
-                                idx: next_end,
-                                end,
-                                fetch,
-                            })
-                        } else {
-                            None
-                        };
-                        Ok((
-                            QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Nft(batch)),
-                            Some(remaining),
-                            next,
-                        ))
-                    }
-                }
-            }
-        }
-
         PSN_DESC_STARTS.store(0, Ordering::SeqCst);
         PSN_DESC_CONTS.store(0, Ordering::SeqCst);
-        let exec = PagedSortedNftsExecDesc;
-        let sorting = Sorting {
-            sort_by_metadata_key: Some("rank".parse().unwrap()),
-            order: Some(SortOrder::Desc),
+        let exec = PagedSortedNftsExec {
+            starts: &PSN_DESC_STARTS,
+            continuations: &PSN_DESC_CONTS,
+            owner_seed: 0x72,
         };
+        let sorting = rank_sorting(SortOrder::Desc);
+        let (pagination, fetch_size) = paged_query_parameters();
         let out: Vec<iroha::data_model::nft::Nft> = QueryBuilder::new(&exec, FindNfts)
             .with_sorting(sorting)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            })
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size)
             .execute_all()
             .expect("exec ok");
         // Desc ranks -> n1(4), n4(3), n0(2), n3(1), n2(None) => offset1,limit3 => n4,n0,n3
@@ -12800,299 +12198,62 @@ mod cli_integration_harness_tests {
         assert_eq!(names, vec!["n4", "n0", "n3"]);
         assert_eq!(PSN_DESC_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PSN_DESC_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     // Pagination for Accounts and Asset Definitions
     static PAGED_ACCOUNTS_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PAGED_ACCOUNTS_CONTS: AtomicUsize = AtomicUsize::new(0);
 
-    struct PaginatedAccountsExec;
-
-    enum AccCursor {
-        Accounts {
-            items: Vec<iroha::data_model::account::Account>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
-    }
-
-    impl QueryExecutor for PaginatedAccountsExec {
-        type Cursor = AccCursor;
-        type Error = eyre::Report;
-
-        fn execute_singular_query(
-            &self,
-            _query: iroha::data_model::query::SingularQueryBox,
-        ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-            unreachable!("not used in this test")
-        }
-
-        fn start_query(
-            &self,
-            q: QueryWithParams,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            PAGED_ACCOUNTS_STARTS.fetch_add(1, Ordering::SeqCst);
-            use iroha::data_model::account::Account;
-            use iroha::data_model::domain::DomainId;
-
-            // Build 5 accounts a0..a4 in the same domain, annotate metadata pos = index
-            let _domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-            let mut accounts = Vec::new();
-            for i in 0..5 {
-                let id = sample_account_id("land", 0x80 + i as u8);
-                // owner is arbitrary in builder path
-                let mut a = Account::new(id.clone()).build(&id);
-                a.metadata
-                    .insert("pos".parse().unwrap(), Json::from(norito::json!(i)));
-                accounts.push(a);
-            }
-
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let start = offset.min(accounts.len());
-            let end = limit
-                .map(|l| (start + l).min(accounts.len()))
-                .unwrap_or(accounts.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = accounts[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(AccCursor::Accounts {
-                    items: accounts,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
-            Ok((
-                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(first)),
-                Some(remaining),
-                next,
-            ))
-        }
-
-        fn continue_query(
-            cursor: Self::Cursor,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            let AccCursor::Accounts {
-                items,
-                idx,
-                end,
-                fetch,
-            } = cursor;
-            PAGED_ACCOUNTS_CONTS.fetch_add(1, Ordering::SeqCst);
-            let next_end = idx.saturating_add(fetch).min(end);
-            let batch = items[idx..next_end].to_vec();
-            let remaining = end.saturating_sub(next_end) as u64;
-            let next = if remaining > 0 {
-                Some(AccCursor::Accounts {
-                    items,
-                    idx: next_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
-            Ok((
-                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(batch)),
-                Some(remaining),
-                next,
-            ))
-        }
-    }
-
-    #[test]
-    fn pagination_and_fetch_size_accounts() {
+    cli_case!(pagination_and_fetch_size_accounts => {
         use iroha::data_model::account::Account;
         use iroha::data_model::prelude::FindAccounts;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination};
 
-        let exec = PaginatedAccountsExec;
+        let exec = PagedSortedAccountsExec {
+            starts: &PAGED_ACCOUNTS_STARTS,
+            continuations: &PAGED_ACCOUNTS_CONTS,
+            fixture: AccountPageFixture::Positional,
+        };
         PAGED_ACCOUNTS_STARTS.store(0, Ordering::SeqCst);
         PAGED_ACCOUNTS_CONTS.store(0, Ordering::SeqCst);
+        let (pagination, fetch_size) = paged_query_parameters();
         let builder = QueryBuilder::new(&exec, FindAccounts)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            });
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size);
         let out: Vec<Account> = builder.execute_all().expect("exec ok");
-        // Expect exactly 3 items with pos metadata 1,2,3
+        // Expect positions 1,2,3
         let key: Name = "pos".parse().unwrap();
         let positions: Vec<Option<i64>> = out
             .iter()
-            .map(|a| {
-                a.metadata()
+            .map(|account| {
+                account
+                    .metadata()
                     .get(&key)
-                    .and_then(|j| j.try_into_any_norito::<i64>().ok())
+                    .and_then(|value| value.try_into_any_norito::<i64>().ok())
             })
             .collect();
         assert_eq!(positions, vec![Some(1), Some(2), Some(3)]);
         assert_eq!(PAGED_ACCOUNTS_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PAGED_ACCOUNTS_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 
     static PAGED_ADS_STARTS: AtomicUsize = AtomicUsize::new(0);
     static PAGED_ADS_CONTS: AtomicUsize = AtomicUsize::new(0);
 
-    struct PaginatedAssetDefsExec;
-
-    enum AdCursor {
-        Ads {
-            items: Vec<iroha::data_model::asset::definition::AssetDefinition>,
-            idx: usize,
-            end: usize,
-            fetch: usize,
-        },
-    }
-
-    impl QueryExecutor for PaginatedAssetDefsExec {
-        type Cursor = AdCursor;
-        type Error = eyre::Report;
-
-        fn execute_singular_query(
-            &self,
-            _query: iroha::data_model::query::SingularQueryBox,
-        ) -> Result<iroha::data_model::query::SingularQueryOutputBox, Self::Error> {
-            unreachable!("not used in this test")
-        }
-
-        fn start_query(
-            &self,
-            q: QueryWithParams,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            PAGED_ADS_STARTS.fetch_add(1, Ordering::SeqCst);
-            use iroha::data_model::asset::definition::AssetDefinition;
-            use iroha::data_model::asset::id::AssetDefinitionId;
-            use iroha::data_model::domain::DomainId;
-
-            let domain: DomainId = DomainId::try_new("land", "universal").unwrap();
-            let owner = sample_account_id("land", 0x90);
-
-            // Build 5 defs ad0..ad4 and tag pos metadata
-            let mut defs = Vec::new();
-            for i in 0..5 {
-                let id: AssetDefinitionId = AssetDefinitionId::derive_from_components(
-                    domain.clone(),
-                    format!("ad{i}").parse().unwrap(),
-                );
-                let mut ad = AssetDefinition::numeric(
-                    id,
-                    format!("ad{i}"),
-                    iroha_data_model::asset::AssetBalancePolicy::Global,
-                    None,
-                )
-                .build(owner.account());
-                ad.metadata_mut()
-                    .insert("pos".parse().unwrap(), Json::from(norito::json!(i)));
-                defs.push(ad);
-            }
-
-            let fetch: usize = q
-                .params
-                .fetch_size
-                .fetch_size
-                .unwrap_or(iroha::data_model::query::parameters::DEFAULT_FETCH_SIZE)
-                .get()
-                .try_into()
-                .unwrap_or(100);
-            let offset: usize = q.params.pagination.offset_value() as usize;
-            let limit: Option<usize> = q.params.pagination.limit_value().map(|n| n.get() as usize);
-            let start = offset.min(defs.len());
-            let end = limit
-                .map(|l| (start + l).min(defs.len()))
-                .unwrap_or(defs.len());
-            let first_end = start.saturating_add(fetch).min(end);
-            let first = defs[start..first_end].to_vec();
-            let remaining = end.saturating_sub(first_end) as u64;
-            let next = if remaining > 0 {
-                Some(AdCursor::Ads {
-                    items: defs,
-                    idx: first_end,
-                    end,
-                    fetch,
-                })
-            } else {
-                None
-            };
-            Ok((
-                QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(first)),
-                Some(remaining),
-                next,
-            ))
-        }
-
-        fn continue_query(
-            cursor: Self::Cursor,
-        ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error>
-        {
-            match cursor {
-                AdCursor::Ads {
-                    items,
-                    idx,
-                    end,
-                    fetch,
-                } => {
-                    PAGED_ADS_CONTS.fetch_add(1, Ordering::SeqCst);
-                    let next_end = idx.saturating_add(fetch).min(end);
-                    let batch = items[idx..next_end].to_vec();
-                    let remaining = end.saturating_sub(next_end) as u64;
-                    let next = if remaining > 0 {
-                        Some(AdCursor::Ads {
-                            items,
-                            idx: next_end,
-                            end,
-                            fetch,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok((
-                        QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::AssetDefinition(
-                            batch,
-                        )),
-                        Some(remaining),
-                        next,
-                    ))
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pagination_and_fetch_size_asset_defs() {
+    cli_case!(pagination_and_fetch_size_asset_defs => {
         use iroha::data_model::asset::definition::AssetDefinition;
         use iroha::data_model::prelude::FindAssetsDefinitions;
-        use iroha::data_model::query::parameters::{FetchSize, Pagination};
 
-        let exec = PaginatedAssetDefsExec;
+        let exec = PagedSortedAssetDefsExec {
+            starts: &PAGED_ADS_STARTS,
+            continuations: &PAGED_ADS_CONTS,
+            fixture: AssetDefinitionPageFixture::Positional,
+        };
         PAGED_ADS_STARTS.store(0, Ordering::SeqCst);
         PAGED_ADS_CONTS.store(0, Ordering::SeqCst);
+        let (pagination, fetch_size) = paged_query_parameters();
         let builder = QueryBuilder::new(&exec, FindAssetsDefinitions)
-            .with_pagination(Pagination {
-                limit: Some(NonZeroU64::new(3).unwrap()),
-                offset: 1,
-            })
-            .with_fetch_size(FetchSize {
-                fetch_size: Some(NonZeroU64::new(2).unwrap()),
-            });
+            .with_pagination(pagination)
+            .with_fetch_size(fetch_size);
         let out: Vec<AssetDefinition> = builder.execute_all().expect("exec ok");
         // Expect exactly 3 items with pos metadata 1,2,3
         let key: Name = "pos".parse().unwrap();
@@ -13107,7 +12268,7 @@ mod cli_integration_harness_tests {
         assert_eq!(positions, vec![Some(1), Some(2), Some(3)]);
         assert_eq!(PAGED_ADS_STARTS.load(Ordering::SeqCst), 1);
         assert_eq!(PAGED_ADS_CONTS.load(Ordering::SeqCst), 1);
-    }
+    });
 }
 
 // Experimental: feature-gated integration harness for CLI queries.
@@ -13714,8 +12875,7 @@ mod cli_integration_harness {
         }
     }
 
-    #[test]
-    fn mock_query_domains_roundtrip() {
+    cli_case!(mock_query_domains_roundtrip => {
         use iroha::data_model::domain::Domain;
         use iroha::data_model::prelude::FindDomains;
         use iroha::data_model::query::builder::QueryBuilder;
@@ -13733,10 +12893,9 @@ mod cli_integration_harness {
         let builder = QueryBuilder::new(&server, FindDomains);
         let out: Vec<Domain> = builder.execute_all().expect("exec ok");
         assert_eq!(out.len(), 2);
-    }
+    });
 
-    #[test]
-    fn mock_query_domains_sorting_desc() {
+    cli_case!(mock_query_domains_sorting_desc => {
         use iroha::data_model::domain::Domain;
         use iroha::data_model::prelude::FindDomains;
         use iroha::data_model::query::builder::QueryBuilder;
@@ -13770,11 +12929,10 @@ mod cli_integration_harness {
         assert_eq!(out[0].id(), w2.id());
         assert_eq!(out[1].id(), w1.id());
         assert_eq!(out[2].id(), w3.id());
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_domains_ids_projection() {
+    cli_case!(mock_query_domains_ids_projection => {
         use iroha::data_model::domain::{Domain, DomainId};
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
         use iroha::data_model::query::parameters::QueryParams;
@@ -13803,11 +12961,10 @@ mod cli_integration_harness {
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], DomainId::try_new("w1", "universal").unwrap());
         assert_eq!(ids[1], DomainId::try_new("w2", "universal").unwrap());
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_accounts_ids_projection() {
+    cli_case!(mock_query_accounts_ids_projection => {
         use iroha::data_model::account::Account;
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
         use iroha::data_model::query::parameters::QueryParams;
@@ -13836,11 +12993,10 @@ mod cli_integration_harness {
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().any(|id| id == &alice));
         assert!(ids.iter().any(|id| id == &bob));
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_asset_defs_ids_projection() {
+    cli_case!(mock_query_asset_defs_ids_projection => {
         use iroha::data_model::asset::{definition::AssetDefinition, id::AssetDefinitionId};
         use iroha::data_model::prelude::NumericSpec;
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
@@ -13905,11 +13061,10 @@ mod cli_integration_harness {
                 DomainId::try_new("w", "universal").unwrap(),
                 "tulip".parse().unwrap()
             )));
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_asset_defs_ids_projection_batched() {
+    cli_case!(mock_query_asset_defs_ids_projection_batched => {
         use iroha::data_model::asset::{definition::AssetDefinition, id::AssetDefinitionId};
         use iroha::data_model::prelude::NumericSpec;
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
@@ -14007,11 +13162,10 @@ mod cli_integration_harness {
         )));
         assert_eq!(rem2, Some(0));
         assert!(cur2.is_none());
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_accounts_ids_projection_batched() {
+    cli_case!(mock_query_accounts_ids_projection_batched => {
         use iroha::data_model::account::Account;
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
         use iroha::data_model::query::parameters::{FetchSize, QueryParams};
@@ -14059,11 +13213,10 @@ mod cli_integration_harness {
         assert!(ids2.contains(&carol));
         assert_eq!(rem2, Some(0));
         assert!(cur2.is_none());
-    }
+    });
 
     #[cfg(feature = "ids_projection")]
-    #[test]
-    fn mock_query_domains_ids_projection_batched() {
+    cli_case!(mock_query_domains_ids_projection_batched => {
         use iroha::data_model::domain::{Domain, DomainId};
         use iroha::data_model::query::dsl::{CompoundPredicate, SelectorTuple};
         use iroha::data_model::query::parameters::{FetchSize, QueryParams};
@@ -14111,10 +13264,9 @@ mod cli_integration_harness {
         assert!(ids2.contains(&DomainId::try_new("d3", "universal").unwrap()));
         assert_eq!(rem2, Some(0));
         assert!(cur2.is_none());
-    }
+    });
 
-    #[test]
-    fn mock_query_domains_sorting_desc_batched() {
+    cli_case!(mock_query_domains_sorting_desc_batched => {
         use iroha::data_model::domain::Domain;
         use iroha::data_model::prelude::FindDomains;
         use iroha::data_model::query::builder::QueryBuilder;
@@ -14157,10 +13309,9 @@ mod cli_integration_harness {
         assert_eq!(second.id(), w1.id());
         assert_eq!(third.id(), w3.id());
         assert!(iter.next().is_none());
-    }
+    });
 
-    #[test]
-    fn harness_singular_asset_roundtrip() {
+    cli_case!(harness_singular_asset_roundtrip => {
         use iroha::data_model::{
             asset::{Asset, AssetId, id::AssetDefinitionId},
             query::asset::prelude::FindAssetById,
@@ -14188,10 +13339,9 @@ mod cli_integration_harness {
             }
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn harness_singular_account_roundtrip() {
+    cli_case!(harness_singular_account_roundtrip => {
         use iroha::data_model::{account::Account, query::account::prelude::FindAccountById};
 
         let account_id = sample_account_id("wonderland", 15);
@@ -14209,10 +13359,9 @@ mod cli_integration_harness {
             SingularQueryOutputBox::Account(found) => assert_eq!(found.id(), account.id()),
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn harness_singular_trigger_roundtrip() {
+    cli_case!(harness_singular_trigger_roundtrip => {
         use iroha::data_model::{
             events::execute_trigger::ExecuteTriggerEventFilter,
             query::trigger::prelude::FindTriggerById,
@@ -14246,10 +13395,9 @@ mod cli_integration_harness {
             SingularQueryOutputBox::Trigger(found) => assert_eq!(found.id(), trigger.id()),
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn harness_singular_contract_manifest() {
+    cli_case!(harness_singular_contract_manifest => {
         use iroha::data_model::query::smart_contract::prelude::FindContractManifestByCodeHash;
 
         let mut server = MockQueryServer::default();
@@ -14278,10 +13426,9 @@ mod cli_integration_harness {
             SingularQueryOutputBox::ContractManifest(found) => assert_eq!(found, manifest),
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn harness_singular_proof_record() {
+    cli_case!(harness_singular_proof_record => {
         use iroha::data_model::{
             proof::{ProofId, ProofRecord, ProofStatus, VerifyingKeyId},
             query::proof::prelude::FindProofRecordById,
@@ -14313,10 +13460,9 @@ mod cli_integration_harness {
             SingularQueryOutputBox::ProofRecord(found) => assert_eq!(found, record),
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn harness_singular_executor_and_parameters() {
+    cli_case!(harness_singular_executor_and_parameters => {
         use iroha::data_model::{
             executor::ExecutorDataModel,
             parameter::Parameters,
@@ -14365,5 +13511,5 @@ mod cli_integration_harness {
             }
             other => panic!("unexpected output variant: {other:?}"),
         }
-    }
+    });
 }

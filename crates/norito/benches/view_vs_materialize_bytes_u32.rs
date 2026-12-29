@@ -1,7 +1,7 @@
 //! Bench view-iterate vs materialize decode for `(u64, &[u8], u32, bool)`.
 //!
 //! Goal: exercise the bytes combo layout and typical u32-delta cases.
-//! Run with: cargo bench -p norito --bench view_vs_materialize_bytes_u32
+//! Run with: cargo bench -p norito --bench view_vs_materialize_bytes_u32 --features dev-tools
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 

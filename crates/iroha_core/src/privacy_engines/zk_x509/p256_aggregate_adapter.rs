@@ -109,7 +109,6 @@ use super::{
 use crate::privacy_engines::transparent_stark::{
     GoldilocksFieldV1 as F, TransparentStarkErrorV1, TransparentTranscriptV1,
 };
-
 /// Stable descriptor for the first-release heterogeneous-domain integration layer.
 #[cfg(test)]
 pub(crate) const ZK_X509_P256_AGGREGATE_ADAPTER_DESCRIPTOR_V1: &[u8] =
@@ -146,45 +145,117 @@ pub(crate) enum P256AggregateAdapterErrorV1 {
     #[error("zk-X509 P-256 aggregate resource bound is exceeded")]
     Resource,
 }
+use self::{
+    P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1 as ARITHMETIC_AUX_WIDTH,
+    P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1 as ARITHMETIC_FIXED_WIDTH,
+    P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 as ARITHMETIC_TRACE_ROWS,
+    P256_ARITHMETIC_COPY_LANES_V1 as COPY_LANES,
+    P256_ARITHMETIC_ROWS_PER_OPERATION_V1 as ARITHMETIC_ROWS_PER_OP,
+    P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1 as SINK_TRACE_ROWS,
+    P256_BINDING_SINK_BASE_WIDTH_V1 as SINK_BASE_WIDTH,
+    P256_BINDING_SINK_FIXED_WIDTH_V1 as SINK_FIXED_WIDTH, P256_CROSS_TRACE_LANES_V1 as CROSS_LANES,
+    P256_LOW_S_AGGREGATE_AUX_WIDTH_V1 as LOW_S_AUX_WIDTH,
+    P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1 as LOW_S_FIXED_WIDTH,
+    P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 as LOW_S_TRACE_ROWS,
+    P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1 as REDUCTION_AUX_WIDTH,
+    P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1 as REDUCTION_FIXED_WIDTH,
+    P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 as REDUCTION_TRACE_ROWS,
+    P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_SIZE_V1 as SCALAR_TRACE_ROWS,
+    P256_SCALAR_BIT_BUS_LANES_V1 as SCALAR_LANES,
+    P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1 as VALUE_TRACE_ROWS,
+    P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1 as VALUE_FACTORS_PER_ROW,
+    P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1 as VALUE_EXECUTION_AUX_WIDTH,
+    P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1 as VALUE_EXECUTION_FIXED_WIDTH,
+    P256_WINDOW_AGGREGATE_AUX_WIDTH_V1 as WINDOW_AUX_WIDTH,
+    P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1 as WINDOW_FIXED_WIDTH,
+    P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 as WINDOW_TRACE_ROWS,
+    P256AggregateAdapterErrorV1 as AdapterError, P256ArithmeticCopyChallengesV1 as CopyChallenges,
+    P256ArithmeticCopyEventFixedV1 as CopyEvent,
+    P256ArithmeticCopyLaneChallengesV1 as CopyLaneChallenges,
+    P256BindingSinkFixedProviderV1 as FixedProvider, P256BusTerminalClaimsV1 as BusClaims,
+    P256ComparisonStarkFixedProviderV1 as ComparisonFixed,
+    P256CrossTraceBoundaryFixedV1 as CrossBoundary, P256CrossTraceChallengesV1 as CrossChallenges,
+    P256CrossTraceEndpointV1 as CrossEndpoint, P256CrossTraceEventFixedV1 as CrossEvent,
+    P256CrossTraceTerminalClaimV1 as TerminalClaim, P256CrossTraceTerminalRoleV1 as TerminalRole,
+    P256MainAdapterV1 as MainAdapter, P256MainRegistrationV1 as MainRegistration,
+    P256MainVerifierFixedSourceV1 as MainFixedSource,
+    P256ReductionAggregateRoleV1 as ReductionRole,
+    P256ScalarBitBusChallengesV1 as ScalarChallenges, P256ScalarSourceEventFixedV1 as ScalarEvent,
+    P256ValueExecutionAggregateFixedProviderV1 as ExecutionFixed,
+};
+#[cfg(any(test, feature = "privacy-release-evidence"))]
+use self::{
+    P256ArithmeticAggregateRowsV1 as ArithmeticRows, P256BindingSinkRowsV1 as BindingRows,
+    P256ExternalBindingTraceV1 as ExternalSink, P256LowSTraceV1 as LowSTrace,
+    P256MainSignatureBaseV1 as SignatureBase, P256MainSignatureBoundV1 as SignatureBound,
+    P256ReductionAggregateRowsV1 as ReductionRows, P256ReductionTraceV1 as ReductionTrace,
+    P256ScalarBitBusBaseSourceV1 as ScalarBaseSource,
+    P256ScalarBitBusBoundSourceV1 as ScalarBoundSource,
+    P256ValueBusBaseSourceV1 as ValueBaseSource, P256ValueBusBoundSourceV1 as ValueBoundSource,
+    P256WindowAggregateRowsV1 as WindowRows, P256WindowBatchStarkTraceV1 as WindowTrace,
+    ZkX509CredentialMainPostBaseChallengesV1 as MainPostBase,
+    ZkX509P256ArithmeticTraceV1 as ArithmeticTrace,
+    ZkX509P256CertificateTerminalClaimsV1 as CertTerminals,
+    ZkX509P256TerminalClaimsV1 as MainTerminals,
+    ZkX509P256WalletTerminalClaimsV1 as WalletTerminals,
+};
+#[cfg(test)]
+use self::{
+    absorb_p256_terminal_claims_v1 as absorb_terminal_claims,
+    evaluate_p256_arithmetic_copy_terminal_openings_v1 as copy_terminal_openings,
+    p256_main_canonical_materials_for_test_v1 as canonical_main_test_materials,
+};
+#[cfg(any(test, feature = "privacy-release-evidence"))]
+use self::{
+    build_compact_arithmetic_copy_aux_row_v1 as build_copy_aux_row,
+    build_compact_cross_aux_row_v1 as build_cross_aux_row,
+    build_compact_scalar_aux_row_v1 as build_scalar_aux_row,
+    fill_aggregate_aux_column_v1 as fill_aux_column,
+    fill_aggregate_row_column_v1 as fill_row_column,
+};
+use self::{
+    evaluate_compact_arithmetic_copy_residues_v1 as evaluate_copy_residues,
+    evaluate_compact_cross_residues_v1 as evaluate_cross_residues,
+    evaluate_compact_scalar_residues_v1 as evaluate_scalar_residues,
+    evaluate_p256_bus_terminal_claim_equalities_v1 as bus_terminal_equalities,
+    evaluate_p256_cross_trace_terminal_claim_equalities_v1 as cross_terminal_equalities,
+    validate_p256_main_registration_order_v1 as validate_main_registration_order,
+};
+use AdapterError::*;
 
-fn verifier_topology_v1(
-    role: P256EcdsaRoleV1,
-) -> Result<P256EcdsaTopologyV1, P256AggregateAdapterErrorV1> {
+fn verifier_topology_v1(role: P256EcdsaRoleV1) -> Result<P256EcdsaTopologyV1, AdapterError> {
     compile_p256_ecdsa_topology_v1(role).map_err(|error| match error {
-        P256TraceCompilerErrorV1::Resource => P256AggregateAdapterErrorV1::Resource,
-        _ => P256AggregateAdapterErrorV1::Topology,
+        P256TraceCompilerErrorV1::Resource => Resource,
+        _ => Topology,
     })
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn validate_arithmetic_trace_topology_v1(
-    trace: &ZkX509P256ArithmeticTraceV1,
+    trace: &ArithmeticTrace,
     topology: &P256EcdsaTopologyV1,
-) -> Result<(), P256AggregateAdapterErrorV1> {
+) -> Result<(), AdapterError> {
     let expected_rows = topology
         .linked_operations
         .len()
-        .checked_mul(P256_ARITHMETIC_ROWS_PER_OPERATION_V1)
-        .ok_or(P256AggregateAdapterErrorV1::Resource)?;
+        .checked_mul(ARITHMETIC_ROWS_PER_OP)
+        .ok_or(Resource)?;
     if trace.rows() != expected_rows || trace.fixed.len() != expected_rows {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     for (operation, expected) in topology.linked_operations.iter().enumerate() {
-        for coefficient in 0..P256_ARITHMETIC_ROWS_PER_OPERATION_V1 {
+        for coefficient in 0..ARITHMETIC_ROWS_PER_OP {
             let row = operation
-                .checked_mul(P256_ARITHMETIC_ROWS_PER_OPERATION_V1)
+                .checked_mul(ARITHMETIC_ROWS_PER_OP)
                 .and_then(|row| row.checked_add(coefficient))
-                .ok_or(P256AggregateAdapterErrorV1::Resource)?;
-            let actual = trace
-                .fixed
-                .get(row)
-                .ok_or(P256AggregateAdapterErrorV1::Topology)?;
+                .ok_or(Resource)?;
+            let actual = trace.fixed.get(row).ok_or(Topology)?;
             if actual.operation as usize != operation
                 || actual.coefficient as usize != coefficient
                 || actual.kind != expected.kind
                 || actual.modulus != expected.modulus
             {
-                return Err(P256AggregateAdapterErrorV1::Topology);
+                return Err(Topology);
             }
         }
     }
@@ -238,8 +309,7 @@ pub(crate) struct P256ArithmeticCopyChallengesV1 {
 impl P256ArithmeticCopyChallengesV1 {
     /// Reject zero, noncanonical, or repeated coordinates.
     pub(crate) fn validate_v1(self) -> Result<(), P256AggregateAdapterErrorV1> {
-        let mut seen =
-            [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1 * P256_ARITHMETIC_COPY_CHALLENGE_TERMS_V1];
+        let mut seen = [F::ZERO; COPY_LANES * P256_ARITHMETIC_COPY_CHALLENGE_TERMS_V1];
         for (seen_len, term) in self
             .lanes
             .iter()
@@ -248,7 +318,7 @@ impl P256ArithmeticCopyChallengesV1 {
         {
             if *term == F::ZERO || F::canonical(term.0).is_none() || seen[..seen_len].contains(term)
             {
-                return Err(P256AggregateAdapterErrorV1::Challenge);
+                return Err(Challenge);
             }
             seen[seen_len] = *term;
         }
@@ -260,9 +330,9 @@ impl P256ArithmeticCopyChallengesV1 {
 pub(crate) fn derive_p256_arithmetic_copy_challenges_v1(
     transcript: &mut TransparentTranscriptV1,
 ) -> Result<P256ArithmeticCopyChallengesV1, TransparentStarkErrorV1> {
-    let mut lanes = [P256ArithmeticCopyLaneChallengesV1 {
+    let mut lanes = [CopyLaneChallenges {
         terms: [F::ZERO; P256_ARITHMETIC_COPY_CHALLENGE_TERMS_V1],
-    }; P256_ARITHMETIC_COPY_LANES_V1];
+    }; COPY_LANES];
     for (lane, labels) in lanes
         .iter_mut()
         .zip(P256_ARITHMETIC_COPY_CHALLENGE_LABELS_V1)
@@ -271,7 +341,7 @@ pub(crate) fn derive_p256_arithmetic_copy_challenges_v1(
             *term = transcript.challenge_field(label)?;
         }
     }
-    Ok(P256ArithmeticCopyChallengesV1 { lanes })
+    Ok(CopyChallenges { lanes })
 }
 
 macro_rules! map_adapter_error {
@@ -293,10 +363,8 @@ map_adapter_error!(P256ScalarBitBusErrorV1);
 map_adapter_error!(P256ValueBusErrorV1);
 map_adapter_error!(P256CrossTraceBusErrorV1);
 
-fn f_usize_v1(value: usize) -> Result<F, P256AggregateAdapterErrorV1> {
-    Ok(F(
-        u64::try_from(value).map_err(|_| P256AggregateAdapterErrorV1::Resource)?
-    ))
+fn f_usize_v1(value: usize) -> Result<F, AdapterError> {
+    Ok(F(u64::try_from(value).map_err(|_| Resource)?))
 }
 
 /// Zero a caller-owned destination unless a complete column is committed.
@@ -335,21 +403,21 @@ impl Drop for P256AggregateColumnDestinationGuardV1<'_> {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_cross_challenges_v1(challenges: &mut P256CrossTraceChallengesV1) {
+fn zeroize_cross_challenges_v1(challenges: &mut CrossChallenges) {
     for lane in &mut challenges.lanes {
         lane.terms.fill(F::ZERO);
     }
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_scalar_challenges_v1(challenges: &mut P256ScalarBitBusChallengesV1) {
+fn zeroize_scalar_challenges_v1(challenges: &mut ScalarChallenges) {
     for lane in &mut challenges.lanes {
         lane.terms.fill(F::ZERO);
     }
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_arithmetic_copy_challenges_v1(challenges: &mut P256ArithmeticCopyChallengesV1) {
+fn zeroize_arithmetic_copy_challenges_v1(challenges: &mut CopyChallenges) {
     for lane in &mut challenges.lanes {
         lane.terms.fill(F::ZERO);
     }
@@ -360,10 +428,10 @@ fn fill_aggregate_row_column_v1<const WIDTH: usize>(
     rows: usize,
     column: usize,
     output: &mut [F],
-    mut row_v1: impl FnMut(usize) -> Result<[F; WIDTH], P256AggregateAdapterErrorV1>,
-) -> Result<(), P256AggregateAdapterErrorV1> {
+    mut row_v1: impl FnMut(usize) -> Result<[F; WIDTH], AdapterError>,
+) -> Result<(), AdapterError> {
     if column >= WIDTH || output.len() != rows || !rows.is_power_of_two() {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     let destination = P256AggregateColumnDestinationGuardV1::new_v1(output);
     for (row, value) in destination.output.iter_mut().enumerate() {
@@ -378,44 +446,44 @@ fn fill_aggregate_aux_column_v1<const WIDTH: usize>(
     rows: usize,
     column: usize,
     output: &mut [F],
-    mut next_row_v1: impl FnMut() -> Result<Option<[F; WIDTH]>, P256AggregateAdapterErrorV1>,
-) -> Result<(), P256AggregateAdapterErrorV1> {
+    mut next_row_v1: impl FnMut() -> Result<Option<[F; WIDTH]>, AdapterError>,
+) -> Result<(), AdapterError> {
     if column >= WIDTH || output.len() != rows || !rows.is_power_of_two() {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     let destination = P256AggregateColumnDestinationGuardV1::new_v1(output);
     for value in destination.output.iter_mut() {
-        *value = next_row_v1()?.ok_or(P256AggregateAdapterErrorV1::Topology)?[column];
+        *value = next_row_v1()?.ok_or(Topology)?[column];
     }
     if next_row_v1()?.is_some() {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     destination.commit_v1();
     Ok(())
 }
 
-fn encode_cross_event_v1(event: P256CrossTraceEventFixedV1, target: &mut [F]) {
+fn encode_cross_event_v1(event: CrossEvent, target: &mut [F]) {
     target[0] = event.active;
     target[1] = event.endpoint;
     target[2] = event.address;
 }
 
-fn decode_cross_event_v1(source: &[F]) -> P256CrossTraceEventFixedV1 {
-    P256CrossTraceEventFixedV1 {
+fn decode_cross_event_v1(source: &[F]) -> CrossEvent {
+    CrossEvent {
         active: source[0],
         endpoint: source[1],
         address: source[2],
     }
 }
 
-fn encode_boundary_v1(boundary: P256CrossTraceBoundaryFixedV1, target: &mut [F]) {
+fn encode_boundary_v1(boundary: CrossBoundary, target: &mut [F]) {
     target[0] = boundary.first;
     target[1] = boundary.last;
     target[2] = boundary.continuation;
 }
 
-fn decode_boundary_v1(source: &[F]) -> P256CrossTraceBoundaryFixedV1 {
-    P256CrossTraceBoundaryFixedV1 {
+fn decode_boundary_v1(source: &[F]) -> CrossBoundary {
+    CrossBoundary {
         first: source[0],
         last: source[1],
         continuation: source[2],
@@ -423,17 +491,17 @@ fn decode_boundary_v1(source: &[F]) -> P256CrossTraceBoundaryFixedV1 {
 }
 
 fn active_cross_event_v1(
-    endpoint: P256CrossTraceEndpointV1,
+    endpoint: CrossEndpoint,
     address: usize,
-) -> Result<P256CrossTraceEventFixedV1, P256AggregateAdapterErrorV1> {
-    Ok(P256CrossTraceEventFixedV1::active(P256CrossTraceTagV1 {
+) -> Result<CrossEvent, AdapterError> {
+    Ok(CrossEvent::active(P256CrossTraceTagV1 {
         endpoint,
-        address: u32::try_from(address).map_err(|_| P256AggregateAdapterErrorV1::Resource)?,
+        address: u32::try_from(address).map_err(|_| Resource)?,
     }))
 }
 
 fn compact_aux_width_v1(events: usize) -> usize {
-    events + P256_CROSS_TRACE_LANES_V1 * (events + 1) + P256_CROSS_TRACE_LANES_V1
+    events + CROSS_LANES * (events + 1) + CROSS_LANES
 }
 
 fn compact_products_start_v1(events: usize, lane: usize) -> usize {
@@ -441,11 +509,11 @@ fn compact_products_start_v1(events: usize, lane: usize) -> usize {
 }
 
 fn compact_terminal_start_v1(events: usize) -> usize {
-    events + P256_CROSS_TRACE_LANES_V1 * (events + 1)
+    events + CROSS_LANES * (events + 1)
 }
 
 fn cross_factor_v1(
-    fixed: P256CrossTraceEventFixedV1,
+    fixed: CrossEvent,
     value: F,
     terms: [F; P256_CROSS_TRACE_CHALLENGE_TERMS_V1],
 ) -> F {
@@ -459,21 +527,21 @@ fn cross_factor_v1(
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn build_compact_cross_aux_row_v1(
-    events: &[P256CrossTraceEventFixedV1],
+    events: &[CrossEvent],
     sources: &[F],
-    before: [F; P256_CROSS_TRACE_LANES_V1],
-    terminal: [F; P256_CROSS_TRACE_LANES_V1],
-    challenges: P256CrossTraceChallengesV1,
+    before: [F; CROSS_LANES],
+    terminal: [F; CROSS_LANES],
+    challenges: CrossChallenges,
     target: &mut [F],
-) -> Result<[F; P256_CROSS_TRACE_LANES_V1], P256AggregateAdapterErrorV1> {
+) -> Result<[F; CROSS_LANES], AdapterError> {
     if events.len() != sources.len() || target.len() != compact_aux_width_v1(events.len()) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     for slot in 0..events.len() {
         target[slot] = events[slot].active.mul(sources[slot]);
     }
-    let mut after = [F::ZERO; P256_CROSS_TRACE_LANES_V1];
-    for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+    let mut after = [F::ZERO; CROSS_LANES];
+    for lane in 0..CROSS_LANES {
         let start = compact_products_start_v1(events.len(), lane);
         target[start] = before[lane];
         for slot in 0..events.len() {
@@ -490,23 +558,20 @@ fn build_compact_cross_aux_row_v1(
 }
 
 fn evaluate_compact_cross_residues_v1(
-    events: &[P256CrossTraceEventFixedV1],
+    events: &[CrossEvent],
     sources: &[F],
-    boundary: P256CrossTraceBoundaryFixedV1,
+    boundary: CrossBoundary,
     current: &[F],
     next: &[F],
-    start_values: [F; P256_CROSS_TRACE_LANES_V1],
-    challenges: P256CrossTraceChallengesV1,
-) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
-    challenges
-        .validate()
-        .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+    start_values: [F; CROSS_LANES],
+    challenges: CrossChallenges,
+) -> Result<Vec<F>, AdapterError> {
+    challenges.validate().map_err(|_| Challenge)?;
     let width = compact_aux_width_v1(events.len());
     if events.len() != sources.len() || current.len() != width || next.len() != width {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let mut residues =
-        Vec::with_capacity(events.len() + P256_CROSS_TRACE_LANES_V1 * (events.len() + 4));
+    let mut residues = Vec::with_capacity(events.len() + CROSS_LANES * (events.len() + 4));
     for slot in 0..events.len() {
         residues.push(current[slot].sub(events[slot].active.mul(sources[slot])));
     }
@@ -526,12 +591,9 @@ fn evaluate_compact_cross_residues_v1(
     Ok(residues)
 }
 
-fn compact_cross_terminal_v1(
-    events: usize,
-    aux: &[F],
-) -> Result<[F; P256_CROSS_TRACE_LANES_V1], P256AggregateAdapterErrorV1> {
+fn compact_cross_terminal_v1(events: usize, aux: &[F]) -> Result<[F; CROSS_LANES], AdapterError> {
     if aux.len() != compact_aux_width_v1(events) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(core::array::from_fn(|lane| {
         aux[compact_terminal_start_v1(events) + lane]
@@ -552,7 +614,7 @@ impl P256ArithmeticCopyEventFixedV1 {
         }
     }
 
-    fn active_v1(address: usize) -> Result<Self, P256AggregateAdapterErrorV1> {
+    fn active_v1(address: usize) -> Result<Self, AdapterError> {
         Ok(Self {
             active: F::ONE,
             address: f_usize_v1(address)?,
@@ -560,20 +622,20 @@ impl P256ArithmeticCopyEventFixedV1 {
     }
 }
 
-fn encode_arithmetic_copy_event_v1(event: P256ArithmeticCopyEventFixedV1, target: &mut [F]) {
+fn encode_arithmetic_copy_event_v1(event: CopyEvent, target: &mut [F]) {
     target[0] = event.active;
     target[1] = event.address;
 }
 
-fn decode_arithmetic_copy_event_v1(source: &[F]) -> P256ArithmeticCopyEventFixedV1 {
-    P256ArithmeticCopyEventFixedV1 {
+fn decode_arithmetic_copy_event_v1(source: &[F]) -> CopyEvent {
+    CopyEvent {
         active: source[0],
         address: source[1],
     }
 }
 
 fn arithmetic_copy_factor_v1(
-    fixed: P256ArithmeticCopyEventFixedV1,
+    fixed: CopyEvent,
     value: F,
     terms: [F; P256_ARITHMETIC_COPY_CHALLENGE_TERMS_V1],
 ) -> F {
@@ -586,21 +648,21 @@ fn arithmetic_copy_factor_v1(
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn build_compact_arithmetic_copy_aux_row_v1(
-    events: &[P256ArithmeticCopyEventFixedV1],
+    events: &[CopyEvent],
     sources: &[F],
-    before: [F; P256_ARITHMETIC_COPY_LANES_V1],
-    terminal: [F; P256_ARITHMETIC_COPY_LANES_V1],
-    challenges: P256ArithmeticCopyChallengesV1,
+    before: [F; COPY_LANES],
+    terminal: [F; COPY_LANES],
+    challenges: CopyChallenges,
     target: &mut [F],
-) -> Result<[F; P256_ARITHMETIC_COPY_LANES_V1], P256AggregateAdapterErrorV1> {
+) -> Result<[F; COPY_LANES], AdapterError> {
     if events.len() != sources.len() || target.len() != compact_aux_width_v1(events.len()) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     for slot in 0..events.len() {
         target[slot] = events[slot].active.mul(sources[slot]);
     }
-    let mut after = [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1];
-    for lane in 0..P256_ARITHMETIC_COPY_LANES_V1 {
+    let mut after = [F::ZERO; COPY_LANES];
+    for lane in 0..COPY_LANES {
         let start = compact_products_start_v1(events.len(), lane);
         target[start] = before[lane];
         for slot in 0..events.len() {
@@ -617,24 +679,23 @@ fn build_compact_arithmetic_copy_aux_row_v1(
 }
 
 fn evaluate_compact_arithmetic_copy_residues_v1(
-    events: &[P256ArithmeticCopyEventFixedV1],
+    events: &[CopyEvent],
     sources: &[F],
-    boundary: P256CrossTraceBoundaryFixedV1,
+    boundary: CrossBoundary,
     current: &[F],
     next: &[F],
-    challenges: P256ArithmeticCopyChallengesV1,
-) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
+    challenges: CopyChallenges,
+) -> Result<Vec<F>, AdapterError> {
     challenges.validate_v1()?;
     let width = compact_aux_width_v1(events.len());
     if events.len() != sources.len() || current.len() != width || next.len() != width {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let mut residues =
-        Vec::with_capacity(events.len() + P256_ARITHMETIC_COPY_LANES_V1 * (events.len() + 4));
+    let mut residues = Vec::with_capacity(events.len() + COPY_LANES * (events.len() + 4));
     for slot in 0..events.len() {
         residues.push(current[slot].sub(events[slot].active.mul(sources[slot])));
     }
-    for lane in 0..P256_ARITHMETIC_COPY_LANES_V1 {
+    for lane in 0..COPY_LANES {
         let product = compact_products_start_v1(events.len(), lane);
         residues.push(boundary.first.mul(current[product].sub(F::ONE)));
         for slot in 0..events.len() {
@@ -657,20 +718,16 @@ fn evaluate_compact_arithmetic_copy_residues_v1(
 fn value_arithmetic_copy_events_v1(
     packed_row: usize,
     arithmetic_operations: usize,
-) -> Result<
-    [P256ArithmeticCopyEventFixedV1; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
-    P256AggregateAdapterErrorV1,
-> {
-    if packed_row >= P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+) -> Result<[CopyEvent; VALUE_FACTORS_PER_ROW], AdapterError> {
+    if packed_row >= VALUE_TRACE_ROWS {
+        return Err(Topology);
     }
-    let mut events =
-        [P256ArithmeticCopyEventFixedV1::inactive_v1(); P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1];
+    let mut events = [CopyEvent::inactive_v1(); VALUE_FACTORS_PER_ROW];
     for (slot, event) in events.iter_mut().enumerate() {
         let ordinal = packed_row
-            .checked_mul(P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1)
+            .checked_mul(VALUE_FACTORS_PER_ROW)
             .and_then(|ordinal| ordinal.checked_add(slot))
-            .ok_or(P256AggregateAdapterErrorV1::Resource)?;
+            .ok_or(Resource)?;
         let operation = ordinal / P256_VALUE_BUS_SEGMENT_ROWS_V1;
         let local = ordinal % P256_VALUE_BUS_SEGMENT_ROWS_V1;
         if operation >= arithmetic_operations || local >= 3 * 16 {
@@ -679,8 +736,8 @@ fn value_arithmetic_copy_events_v1(
         let address = operation
             .checked_mul(3 * 16)
             .and_then(|address| address.checked_add(local))
-            .ok_or(P256AggregateAdapterErrorV1::Resource)?;
-        *event = P256ArithmeticCopyEventFixedV1::active_v1(address)?;
+            .ok_or(Resource)?;
+        *event = CopyEvent::active_v1(address)?;
     }
     Ok(events)
 }
@@ -688,39 +745,32 @@ fn value_arithmetic_copy_events_v1(
 fn arithmetic_value_copy_events_v1(
     row: usize,
     logical_rows: usize,
-) -> Result<[P256ArithmeticCopyEventFixedV1; 3], P256AggregateAdapterErrorV1> {
-    if row >= P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+) -> Result<[CopyEvent; 3], AdapterError> {
+    if row >= ARITHMETIC_TRACE_ROWS {
+        return Err(Topology);
     }
     if row >= logical_rows {
-        return Ok([P256ArithmeticCopyEventFixedV1::inactive_v1(); 3]);
+        return Ok([CopyEvent::inactive_v1(); 3]);
     }
-    let operation = row / P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
-    let coefficient = row % P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
+    let operation = row / ARITHMETIC_ROWS_PER_OP;
+    let coefficient = row % ARITHMETIC_ROWS_PER_OP;
     if coefficient >= 16 {
-        return Ok([P256ArithmeticCopyEventFixedV1::inactive_v1(); 3]);
+        return Ok([CopyEvent::inactive_v1(); 3]);
     }
     let first = operation
         .checked_mul(3 * 16)
         .and_then(|address| address.checked_add(coefficient * 3))
-        .ok_or(P256AggregateAdapterErrorV1::Resource)?;
-    let mut events = [P256ArithmeticCopyEventFixedV1::inactive_v1(); 3];
+        .ok_or(Resource)?;
+    let mut events = [CopyEvent::inactive_v1(); 3];
     for (slot, event) in events.iter_mut().enumerate() {
-        *event = P256ArithmeticCopyEventFixedV1::active_v1(
-            first
-                .checked_add(slot)
-                .ok_or(P256AggregateAdapterErrorV1::Resource)?,
-        )?;
+        *event = CopyEvent::active_v1(first.checked_add(slot).ok_or(Resource)?)?;
     }
     Ok(events)
 }
 
-fn arithmetic_copy_terminal_v1(
-    events: usize,
-    aux: &[F],
-) -> Result<[F; P256_ARITHMETIC_COPY_LANES_V1], P256AggregateAdapterErrorV1> {
+fn arithmetic_copy_terminal_v1(events: usize, aux: &[F]) -> Result<[F; COPY_LANES], AdapterError> {
     if aux.len() != compact_aux_width_v1(events) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(core::array::from_fn(|lane| {
         aux[compact_terminal_start_v1(events) + lane]
@@ -783,18 +833,18 @@ pub(crate) const P256_TERMINAL_CLAIMS_TRANSCRIPT_LABEL_V1: &[u8] =
 pub(crate) fn p256_cross_trace_terminal_roles_v1(
     role: P256EcdsaRoleV1,
 ) -> &'static [P256CrossTraceTerminalRoleV1] {
-    const CERTIFICATE: [P256CrossTraceTerminalRoleV1; 4] = [
-        P256CrossTraceTerminalRoleV1::ValueWriter,
-        P256CrossTraceTerminalRoleV1::WindowBatch,
-        P256CrossTraceTerminalRoleV1::DigestReduction,
-        P256CrossTraceTerminalRoleV1::ResultXReduction,
+    const CERTIFICATE: [TerminalRole; 4] = [
+        TerminalRole::ValueWriter,
+        TerminalRole::WindowBatch,
+        TerminalRole::DigestReduction,
+        TerminalRole::ResultXReduction,
     ];
-    const WALLET: [P256CrossTraceTerminalRoleV1; 5] = [
-        P256CrossTraceTerminalRoleV1::ValueWriter,
-        P256CrossTraceTerminalRoleV1::WindowBatch,
-        P256CrossTraceTerminalRoleV1::DigestReduction,
-        P256CrossTraceTerminalRoleV1::ResultXReduction,
-        P256CrossTraceTerminalRoleV1::WalletLowS,
+    const WALLET: [TerminalRole; 5] = [
+        TerminalRole::ValueWriter,
+        TerminalRole::WindowBatch,
+        TerminalRole::DigestReduction,
+        TerminalRole::ResultXReduction,
+        TerminalRole::WalletLowS,
     ];
     match role {
         P256EcdsaRoleV1::CertificateOrCrl => &CERTIFICATE,
@@ -810,8 +860,8 @@ fn p256_claim_fields_are_canonical_v1(fields: impl IntoIterator<Item = F>) -> bo
 
 fn validate_p256_cross_trace_terminal_claims_v1(
     role: P256EcdsaRoleV1,
-    sources: &[P256CrossTraceTerminalClaimV1],
-) -> Result<(), P256AggregateAdapterErrorV1> {
+    sources: &[TerminalClaim],
+) -> Result<(), AdapterError> {
     let expected = p256_cross_trace_terminal_roles_v1(role);
     if sources.len() != expected.len()
         || sources
@@ -824,7 +874,7 @@ fn validate_p256_cross_trace_terminal_claims_v1(
                 .flat_map(|source| source.start.into_iter().chain(source.terminal)),
         )
     {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(())
 }
@@ -842,20 +892,18 @@ pub(crate) fn evaluate_p256_cross_trace_terminal_claim_equalities_v1(
 ) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
     validate_p256_cross_trace_terminal_claims_v1(role, sources)?;
     if !p256_claim_fields_are_canonical_v1(sink) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let mut residues = Vec::with_capacity((sources.len() + 1) * P256_CROSS_TRACE_LANES_V1);
-    for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+    let mut residues = Vec::with_capacity((sources.len() + 1) * CROSS_LANES);
+    for lane in 0..CROSS_LANES {
         residues.push(sources[0].start[lane].sub(F::ONE));
     }
     for pair in sources.windows(2) {
-        for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+        for lane in 0..CROSS_LANES {
             residues.push(pair[1].start[lane].sub(pair[0].terminal[lane]));
         }
     }
-    let final_source = sources
-        .last()
-        .ok_or(P256AggregateAdapterErrorV1::Topology)?;
+    let final_source = sources.last().ok_or(Topology)?;
     residues.extend(evaluate_zk_x509_p256_cross_trace_terminal_constraints_v1(
         final_source.terminal,
         sink,
@@ -881,16 +929,16 @@ pub(crate) fn evaluate_p256_bus_terminal_claim_equalities_v1(
         .into_iter()
         .flatten(),
     ) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let mut residues = [F::ZERO; 4 * P256_CROSS_TRACE_LANES_V1];
-    for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+    let mut residues = [F::ZERO; 4 * CROSS_LANES];
+    for lane in 0..CROSS_LANES {
         residues[lane] = claims.value_execution[lane].sub(claims.value_sorted[lane]);
-        residues[P256_CROSS_TRACE_LANES_V1 + lane] =
+        residues[CROSS_LANES + lane] =
             claims.value_arithmetic_copy[lane].sub(claims.arithmetic_value_copy[lane]);
-        residues[2 * P256_CROSS_TRACE_LANES_V1 + lane] =
+        residues[2 * CROSS_LANES + lane] =
             claims.arithmetic_scalar[lane].sub(claims.scalar_bus_arithmetic[lane]);
-        residues[3 * P256_CROSS_TRACE_LANES_V1 + lane] =
+        residues[3 * CROSS_LANES + lane] =
             claims.window_scalar[lane].sub(claims.scalar_bus_window[lane]);
     }
     Ok(residues)
@@ -923,28 +971,24 @@ pub(crate) fn absorb_p256_terminal_claims_v1(
     cross_sources: &[P256CrossTraceTerminalClaimV1],
     sink: [F; P256_CROSS_TRACE_LANES_V1],
 ) -> Result<(), P256AggregateAdapterErrorV1> {
-    evaluate_p256_bus_terminal_claim_equalities_v1(buses)?;
+    bus_terminal_equalities(buses)?;
     validate_p256_cross_trace_terminal_claims_v1(role, cross_sources)?;
     if !p256_claim_fields_are_canonical_v1(sink) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let field_count = (8 * P256_CROSS_TRACE_LANES_V1)
+    let field_count = (8 * CROSS_LANES)
         .checked_add(
             cross_sources
                 .len()
-                .checked_mul(2 * P256_CROSS_TRACE_LANES_V1)
-                .ok_or(P256AggregateAdapterErrorV1::Resource)?,
+                .checked_mul(2 * CROSS_LANES)
+                .ok_or(Resource)?,
         )
-        .and_then(|count| count.checked_add(P256_CROSS_TRACE_LANES_V1))
-        .ok_or(P256AggregateAdapterErrorV1::Resource)?;
+        .and_then(|count| count.checked_add(CROSS_LANES))
+        .ok_or(Resource)?;
     let mut encoded = Vec::new();
     encoded
-        .try_reserve_exact(
-            field_count
-                .checked_mul(8)
-                .ok_or(P256AggregateAdapterErrorV1::Resource)?,
-        )
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+        .try_reserve_exact(field_count.checked_mul(8).ok_or(Resource)?)
+        .map_err(|_| Resource)?;
     for field in [
         buses.value_execution,
         buses.value_sorted,
@@ -970,14 +1014,13 @@ pub(crate) fn absorb_p256_terminal_claims_v1(
         P256EcdsaRoleV1::CertificateOrCrl => 1,
         P256EcdsaRoleV1::WalletOwnership => 2,
     }];
-    let source_count =
-        [u8::try_from(cross_sources.len()).map_err(|_| P256AggregateAdapterErrorV1::Resource)?];
+    let source_count = [u8::try_from(cross_sources.len()).map_err(|_| Resource)?];
     transcript
         .absorb(
             P256_TERMINAL_CLAIMS_TRANSCRIPT_LABEL_V1,
             &[&role_byte, &source_count, &encoded],
         )
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)
+        .map_err(|_| Resource)
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -985,8 +1028,8 @@ fn flatten_writer_aux_v1(
     row: P256CrossTraceWriterAuxRowV1,
 ) -> [F; P256_CROSS_TRACE_WRITER_AUX_WIDTH_V1] {
     let mut flat = [F::ZERO; P256_CROSS_TRACE_WRITER_AUX_WIDTH_V1];
-    flat[..P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1].copy_from_slice(&row.event_values);
-    let mut cursor = P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1;
+    flat[..VALUE_FACTORS_PER_ROW].copy_from_slice(&row.event_values);
+    let mut cursor = VALUE_FACTORS_PER_ROW;
     for slot in row.powers {
         for lane in slot {
             for power in lane {
@@ -1011,17 +1054,14 @@ fn flatten_writer_aux_v1(
     flat
 }
 
-fn decode_writer_aux_v1(
-    flat: &[F],
-) -> Result<P256CrossTraceWriterAuxRowV1, P256AggregateAdapterErrorV1> {
+fn decode_writer_aux_v1(flat: &[F]) -> Result<P256CrossTraceWriterAuxRowV1, AdapterError> {
     if flat.len() != P256_CROSS_TRACE_WRITER_AUX_WIDTH_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let event_values: [F; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1] = flat
-        [..P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1]
+    let event_values: [F; VALUE_FACTORS_PER_ROW] = flat[..VALUE_FACTORS_PER_ROW]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
-    let mut cursor = P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1;
+        .map_err(|_| Topology)?;
+    let mut cursor = VALUE_FACTORS_PER_ROW;
     let powers = core::array::from_fn(|_| {
         core::array::from_fn(|_| {
             core::array::from_fn(|_| {
@@ -1051,7 +1091,7 @@ fn decode_writer_aux_v1(
         value
     });
     if cursor != flat.len() {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(P256CrossTraceWriterAuxRowV1 {
         event_values,
@@ -1066,7 +1106,7 @@ fn encode_writer_fixed_v1(
     row: super::p256_cross_trace_bus::P256CrossTraceWriterFixedRowV1,
 ) -> [F; VALUE_WRITER_FIXED_WIDTH] {
     let mut flat = [F::ZERO; VALUE_WRITER_FIXED_WIDTH];
-    for slot in 0..P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1 {
+    for slot in 0..VALUE_FACTORS_PER_ROW {
         let event = VALUE_WRITER_EVENT + slot * CROSS_EVENT_FIXED_WIDTH;
         encode_cross_event_v1(
             row.events[slot],
@@ -1087,10 +1127,9 @@ fn encode_writer_fixed_v1(
 
 fn decode_writer_fixed_v1(
     flat: &[F],
-) -> Result<super::p256_cross_trace_bus::P256CrossTraceWriterFixedRowV1, P256AggregateAdapterErrorV1>
-{
+) -> Result<super::p256_cross_trace_bus::P256CrossTraceWriterFixedRowV1, AdapterError> {
     if flat.len() != VALUE_WRITER_FIXED_WIDTH {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(
         super::p256_cross_trace_bus::P256CrossTraceWriterFixedRowV1 {
@@ -1136,11 +1175,11 @@ impl P256ValueExecutionAggregateFixedProviderV1 {
             &topology.linked_operations,
             &topology.equalities,
             &topology.boolean_bridges,
-            P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
+            VALUE_TRACE_ROWS,
         )?;
         let writer = P256CrossTraceWriterSourceFixedV1::compile_v1(role)?;
         if topology.linked_operations.len() != P256_ARITHMETIC_OPERATIONS_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self {
             value,
@@ -1155,7 +1194,7 @@ impl P256ValueExecutionAggregateFixedProviderV1 {
         index: usize,
     ) -> Result<[F; P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1>
     {
-        let mut fixed = [F::ZERO; P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1];
+        let mut fixed = [F::ZERO; VALUE_EXECUTION_FIXED_WIDTH];
         fixed[VALUE_NATIVE_FIXED..VALUE_WRITER_FIXED].copy_from_slice(&self.value.row_v1(index)?);
         fixed[VALUE_WRITER_FIXED..VALUE_ARITHMETIC_COPY_FIXED]
             .copy_from_slice(&encode_writer_fixed_v1(self.writer.row_v1(index)?));
@@ -1170,7 +1209,7 @@ impl P256ValueExecutionAggregateFixedProviderV1 {
             );
         }
         encode_boundary_v1(
-            P256CrossTraceBoundaryFixedV1::for_row(index, P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1)?,
+            CrossBoundary::for_row(index, VALUE_TRACE_ROWS)?,
             &mut fixed[VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED..],
         );
         Ok(fixed)
@@ -1183,12 +1222,7 @@ impl P256ValueExecutionAggregateFixedProviderV1 {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.row_v1(row),
-        )
+        fill_row_column(VALUE_TRACE_ROWS, column, output, |row| self.row_v1(row))
     }
 }
 
@@ -1198,11 +1232,11 @@ pub(crate) struct P256ValueExecutionAggregateStreamV1<'a> {
     base: P256ValueBusStarkBaseRowProviderV1<'a>,
     value_aux: Option<P256ValueBusStarkAuxSourceV1<'a>>,
     writer: Option<P256CrossTraceWriterSourceStreamV1<'a>>,
-    writer_terminal: [F; P256_CROSS_TRACE_LANES_V1],
+    writer_terminal: [F; CROSS_LANES],
     arithmetic_operations: usize,
-    arithmetic_copy_challenges: P256ArithmeticCopyChallengesV1,
-    arithmetic_copy_running: [F; P256_ARITHMETIC_COPY_LANES_V1],
-    arithmetic_copy_terminal: [F; P256_ARITHMETIC_COPY_LANES_V1],
+    arithmetic_copy_challenges: CopyChallenges,
+    arithmetic_copy_running: [F; COPY_LANES],
+    arithmetic_copy_terminal: [F; COPY_LANES],
     next_row: usize,
 }
 
@@ -1221,25 +1255,25 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
         let arithmetic_copy_challenges = post_base.p256_arithmetic_copy();
         arithmetic_copy_challenges.validate_v1()?;
         if linked_operations.len() != P256_ARITHMETIC_OPERATIONS_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let base = value_bus.execution_base_rows_v1()?;
         let value_aux = value_bus.execution_aux_source_v1()?;
-        let mut arithmetic_copy_terminal = [F::ONE; P256_ARITHMETIC_COPY_LANES_V1];
+        let mut arithmetic_copy_terminal = [F::ONE; COPY_LANES];
         let packed_arithmetic_rows = linked_operations
             .len()
             .checked_mul(P256_VALUE_BUS_SEGMENT_ROWS_V1)
-            .ok_or(P256AggregateAdapterErrorV1::Resource)?
-            / P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1;
+            .ok_or(Resource)?
+            / VALUE_FACTORS_PER_ROW;
         for row in 0..packed_arithmetic_rows {
             let events = value_arithmetic_copy_events_v1(row, linked_operations.len())?;
             let sources = p256_value_bus_opened_values_v1(&base.base_row_v1(row)?);
             let mut aux = [F::ZERO; P256_VALUE_ARITHMETIC_COPY_AUX_WIDTH_V1];
-            arithmetic_copy_terminal = build_compact_arithmetic_copy_aux_row_v1(
+            arithmetic_copy_terminal = build_copy_aux_row(
                 &events,
                 &sources,
                 arithmetic_copy_terminal,
-                [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1],
+                [F::ZERO; COPY_LANES],
                 arithmetic_copy_challenges,
                 &mut aux,
             )?;
@@ -1257,7 +1291,7 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
             writer_terminal,
             arithmetic_operations: linked_operations.len(),
             arithmetic_copy_challenges,
-            arithmetic_copy_running: [F::ONE; P256_ARITHMETIC_COPY_LANES_V1],
+            arithmetic_copy_running: [F::ONE; COPY_LANES],
             arithmetic_copy_terminal,
             next_row: 0,
         })
@@ -1268,29 +1302,29 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
         &mut self,
     ) -> Result<Option<[F; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1]>, P256AggregateAdapterErrorV1>
     {
-        if self.next_row == P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1 {
+        if self.next_row == VALUE_TRACE_ROWS {
             return Ok(None);
         }
-        let mut aux = [F::ZERO; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1];
+        let mut aux = [F::ZERO; VALUE_EXECUTION_AUX_WIDTH];
         aux[VALUE_NATIVE_AUX..VALUE_WRITER_AUX].copy_from_slice(
             &self
                 .value_aux
                 .as_mut()
-                .ok_or(P256AggregateAdapterErrorV1::Challenge)?
+                .ok_or(Challenge)?
                 .next_aux_row_v1()?
-                .ok_or(P256AggregateAdapterErrorV1::Topology)?,
+                .ok_or(Topology)?,
         );
         let writer = self
             .writer
             .as_mut()
-            .ok_or(P256AggregateAdapterErrorV1::Challenge)?
+            .ok_or(Challenge)?
             .next_row_v1()?
-            .ok_or(P256AggregateAdapterErrorV1::Topology)?;
+            .ok_or(Topology)?;
         aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX]
             .copy_from_slice(&flatten_writer_aux_v1(writer));
         let events = value_arithmetic_copy_events_v1(self.next_row, self.arithmetic_operations)?;
         let sources = p256_value_bus_opened_values_v1(&self.base.base_row_v1(self.next_row)?);
-        self.arithmetic_copy_running = build_compact_arithmetic_copy_aux_row_v1(
+        self.arithmetic_copy_running = build_copy_aux_row(
             &events,
             &sources,
             self.arithmetic_copy_running,
@@ -1312,31 +1346,18 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
         self.arithmetic_copy_challenges.validate_v1()?;
         let mut replay = Self {
             base: self.base,
-            value_aux: Some(
-                self.value_aux
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Challenge)?
-                    .replay_v1(),
-            ),
-            writer: Some(
-                self.writer
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Challenge)?
-                    .replay_v1(),
-            ),
+            value_aux: Some(self.value_aux.as_ref().ok_or(Challenge)?.replay_v1()),
+            writer: Some(self.writer.as_ref().ok_or(Challenge)?.replay_v1()),
             writer_terminal: self.writer_terminal,
             arithmetic_operations: self.arithmetic_operations,
             arithmetic_copy_challenges: self.arithmetic_copy_challenges,
-            arithmetic_copy_running: [F::ONE; P256_ARITHMETIC_COPY_LANES_V1],
+            arithmetic_copy_running: [F::ONE; COPY_LANES],
             arithmetic_copy_terminal: self.arithmetic_copy_terminal,
             next_row: 0,
         };
-        fill_aggregate_aux_column_v1(
-            P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            || replay.next_aux_row_v1(),
-        )
+        fill_aux_column(VALUE_TRACE_ROWS, column, output, || {
+            replay.next_aux_row_v1()
+        })
     }
 
     /// Writer product terminal.
@@ -1349,11 +1370,7 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
     pub(crate) fn value_terminal_v1(
         &self,
     ) -> Result<[F; P256_VALUE_BUS_LANES_V1], P256AggregateAdapterErrorV1> {
-        Ok(self
-            .value_aux
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Challenge)?
-            .terminal_v1())
+        Ok(self.value_aux.as_ref().ok_or(Challenge)?.terminal_v1())
     }
 
     /// Terminal of the direct value-bus arithmetic-cell copy product.
@@ -1370,7 +1387,7 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
         zeroize_arithmetic_copy_challenges_v1(&mut self.arithmetic_copy_challenges);
         self.arithmetic_copy_running.fill(F::ZERO);
         self.arithmetic_copy_terminal.fill(F::ZERO);
-        self.next_row = P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1;
+        self.next_row = VALUE_TRACE_ROWS;
     }
 
     #[cfg(test)]
@@ -1389,7 +1406,7 @@ impl<'a> P256ValueExecutionAggregateStreamV1<'a> {
                 .chain(&self.arithmetic_copy_running)
                 .chain(&self.arithmetic_copy_terminal)
                 .all(|value| *value == F::ZERO)
-            && self.next_row == P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1
+            && self.next_row == VALUE_TRACE_ROWS
     }
 }
 
@@ -1423,15 +1440,15 @@ pub(crate) fn evaluate_p256_value_execution_aggregate_residues_v1(
     let current_value_aux: &[F; P256_VALUE_BUS_STARK_AUX_WIDTH_V1] = current_aux
         [..P256_VALUE_BUS_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let next_value_aux: &[F; P256_VALUE_BUS_STARK_AUX_WIDTH_V1] = next_aux
         [..P256_VALUE_BUS_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let value_fixed: &[F; P256_VALUE_BUS_STARK_FIXED_WIDTH_V1] = fixed
         [..P256_VALUE_BUS_STARK_FIXED_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let mut residues = evaluate_p256_value_bus_stark_residues_v1(
         current,
         next,
@@ -1452,15 +1469,12 @@ pub(crate) fn evaluate_p256_value_execution_aggregate_residues_v1(
         &next_writer,
         challenges.cross,
     ));
-    let events: [P256ArithmeticCopyEventFixedV1; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1] =
-        core::array::from_fn(|slot| {
-            let offset = VALUE_ARITHMETIC_COPY_FIXED + slot * ARITHMETIC_COPY_EVENT_FIXED_WIDTH;
-            decode_arithmetic_copy_event_v1(
-                &fixed[offset..offset + ARITHMETIC_COPY_EVENT_FIXED_WIDTH],
-            )
-        });
+    let events: [CopyEvent; VALUE_FACTORS_PER_ROW] = core::array::from_fn(|slot| {
+        let offset = VALUE_ARITHMETIC_COPY_FIXED + slot * ARITHMETIC_COPY_EVENT_FIXED_WIDTH;
+        decode_arithmetic_copy_event_v1(&fixed[offset..offset + ARITHMETIC_COPY_EVENT_FIXED_WIDTH])
+    });
     let boundary = decode_boundary_v1(&fixed[VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED..]);
-    residues.extend(evaluate_compact_arithmetic_copy_residues_v1(
+    residues.extend(evaluate_copy_residues(
         &events,
         &p256_value_bus_opened_values_v1(current),
         boundary,
@@ -1469,7 +1483,7 @@ pub(crate) fn evaluate_p256_value_execution_aggregate_residues_v1(
         challenges.arithmetic_copy,
     )?);
     if residues.len() != P256_VALUE_EXECUTION_AGGREGATE_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -1479,12 +1493,12 @@ pub(crate) fn evaluate_p256_value_execution_aggregate_residues_v1(
 pub(crate) fn p256_value_execution_cross_terminal_claim_v1(
     first_aux: &[F; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1],
     terminal_aux: &[F; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1],
-) -> Result<P256CrossTraceTerminalClaimV1, P256AggregateAdapterErrorV1> {
+) -> Result<TerminalClaim, P256AggregateAdapterErrorV1> {
     let first = decode_writer_aux_v1(&first_aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX])?;
     let terminal =
         decode_writer_aux_v1(&terminal_aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX])?;
-    Ok(P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::ValueWriter,
+    Ok(TerminalClaim {
+        role: TerminalRole::ValueWriter,
         start: first.product_before[0],
         terminal: terminal.terminal,
     })
@@ -1494,10 +1508,7 @@ pub(crate) fn p256_value_execution_cross_terminal_claim_v1(
 pub(crate) fn p256_value_execution_arithmetic_copy_terminal_v1(
     aux: &[F; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1],
 ) -> Result<[F; P256_ARITHMETIC_COPY_LANES_V1], P256AggregateAdapterErrorV1> {
-    arithmetic_copy_terminal_v1(
-        P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1,
-        &aux[VALUE_ARITHMETIC_COPY_AUX..],
-    )
+    arithmetic_copy_terminal_v1(VALUE_FACTORS_PER_ROW, &aux[VALUE_ARITHMETIC_COPY_AUX..])
 }
 
 /// Writer terminal carried by one value-execution auxiliary opening.
@@ -1533,15 +1544,15 @@ impl P256ScalarSourceEventFixedV1 {
     }
 }
 
-fn encode_scalar_event_v1(event: P256ScalarSourceEventFixedV1, target: &mut [F]) {
+fn encode_scalar_event_v1(event: ScalarEvent, target: &mut [F]) {
     target[0] = event.active;
     target[1] = event.scalar;
     target[2] = event.window;
     target[3] = event.bit;
 }
 
-fn decode_scalar_event_v1(source: &[F]) -> P256ScalarSourceEventFixedV1 {
-    P256ScalarSourceEventFixedV1 {
+fn decode_scalar_event_v1(source: &[F]) -> ScalarEvent {
+    ScalarEvent {
         active: source[0],
         scalar: source[1],
         window: source[2],
@@ -1549,7 +1560,7 @@ fn decode_scalar_event_v1(source: &[F]) -> P256ScalarSourceEventFixedV1 {
     }
 }
 
-fn scalar_factor_v1(fixed: P256ScalarSourceEventFixedV1, value: F, terms: [F; 5]) -> F {
+fn scalar_factor_v1(fixed: ScalarEvent, value: F, terms: [F; 5]) -> F {
     F::ONE
         .sub(fixed.active)
         .add(fixed.active.mul(terms[0]))
@@ -1561,21 +1572,21 @@ fn scalar_factor_v1(fixed: P256ScalarSourceEventFixedV1, value: F, terms: [F; 5]
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn build_compact_scalar_aux_row_v1(
-    events: &[P256ScalarSourceEventFixedV1],
+    events: &[ScalarEvent],
     sources: &[F],
-    before: [F; P256_SCALAR_BIT_BUS_LANES_V1],
-    terminal: [F; P256_SCALAR_BIT_BUS_LANES_V1],
-    challenges: P256ScalarBitBusChallengesV1,
+    before: [F; SCALAR_LANES],
+    terminal: [F; SCALAR_LANES],
+    challenges: ScalarChallenges,
     target: &mut [F],
-) -> Result<[F; P256_SCALAR_BIT_BUS_LANES_V1], P256AggregateAdapterErrorV1> {
+) -> Result<[F; SCALAR_LANES], AdapterError> {
     if events.len() != sources.len() || target.len() != compact_aux_width_v1(events.len()) {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     for slot in 0..events.len() {
         target[slot] = events[slot].active.mul(sources[slot]);
     }
-    let mut after = [F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1];
-    for lane in 0..P256_SCALAR_BIT_BUS_LANES_V1 {
+    let mut after = [F::ZERO; SCALAR_LANES];
+    for lane in 0..SCALAR_LANES {
         let start = compact_products_start_v1(events.len(), lane);
         target[start] = before[lane];
         for slot in 0..events.len() {
@@ -1592,26 +1603,23 @@ fn build_compact_scalar_aux_row_v1(
 }
 
 fn evaluate_compact_scalar_residues_v1(
-    events: &[P256ScalarSourceEventFixedV1],
+    events: &[ScalarEvent],
     sources: &[F],
-    boundary: P256CrossTraceBoundaryFixedV1,
+    boundary: CrossBoundary,
     current: &[F],
     next: &[F],
-    challenges: P256ScalarBitBusChallengesV1,
-) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
-    challenges
-        .validate_v1()
-        .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+    challenges: ScalarChallenges,
+) -> Result<Vec<F>, AdapterError> {
+    challenges.validate_v1().map_err(|_| Challenge)?;
     let width = compact_aux_width_v1(events.len());
     if events.len() != sources.len() || current.len() != width || next.len() != width {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
-    let mut residues =
-        Vec::with_capacity(events.len() + P256_SCALAR_BIT_BUS_LANES_V1 * (events.len() + 4));
+    let mut residues = Vec::with_capacity(events.len() + SCALAR_LANES * (events.len() + 4));
     for slot in 0..events.len() {
         residues.push(current[slot].sub(events[slot].active.mul(sources[slot])));
     }
-    for lane in 0..P256_SCALAR_BIT_BUS_LANES_V1 {
+    for lane in 0..SCALAR_LANES {
         let product = compact_products_start_v1(events.len(), lane);
         residues.push(boundary.first.mul(current[product].sub(F::ONE)));
         for slot in 0..events.len() {
@@ -1628,30 +1636,26 @@ fn evaluate_compact_scalar_residues_v1(
     Ok(residues)
 }
 
-fn arithmetic_scalar_events_v1(
-    row: usize,
-) -> Result<[P256ScalarSourceEventFixedV1; 8], P256AggregateAdapterErrorV1> {
-    if row >= P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+fn arithmetic_scalar_events_v1(row: usize) -> Result<[ScalarEvent; 8], AdapterError> {
+    if row >= ARITHMETIC_TRACE_ROWS {
+        return Err(Topology);
     }
-    let operation = row / P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
+    let operation = row / ARITHMETIC_ROWS_PER_OP;
     if !matches!(operation, 13 | 14) {
-        return Ok([P256ScalarSourceEventFixedV1::inactive_v1(); 8]);
+        return Ok([ScalarEvent::inactive_v1(); 8]);
     }
-    let coefficient = row % P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
+    let coefficient = row % ARITHMETIC_ROWS_PER_OP;
     let limb = coefficient % 16;
     let bit_offset = if coefficient < 16 { 0 } else { 8 };
     let scalar = operation - 12;
-    let mut events = [P256ScalarSourceEventFixedV1::inactive_v1(); 8];
+    let mut events = [ScalarEvent::inactive_v1(); 8];
     for (slot, event) in events.iter_mut().enumerate() {
         let little_endian = limb
             .checked_mul(16)
             .and_then(|value| value.checked_add(bit_offset + slot))
-            .ok_or(P256AggregateAdapterErrorV1::Resource)?;
-        let big_endian = 255_usize
-            .checked_sub(little_endian)
-            .ok_or(P256AggregateAdapterErrorV1::Topology)?;
-        *event = P256ScalarSourceEventFixedV1 {
+            .ok_or(Resource)?;
+        let big_endian = 255_usize.checked_sub(little_endian).ok_or(Topology)?;
+        *event = ScalarEvent {
             active: F::ONE,
             scalar: f_usize_v1(scalar)?,
             window: f_usize_v1(big_endian / 4 + 1)?,
@@ -1663,7 +1667,7 @@ fn arithmetic_scalar_events_v1(
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn arithmetic_scalar_sources_v1(row: usize, base: &[F; P256_ARITHMETIC_BASE_WIDTH_V1]) -> [F; 8] {
-    let coefficient = row % P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
+    let coefficient = row % ARITHMETIC_ROWS_PER_OP;
     let offset = if coefficient < 16 { 0 } else { 8 };
     let bits = p256_arithmetic_opened_c_limb_bits_v1(base);
     core::array::from_fn(|slot| bits[offset + slot])
@@ -1674,7 +1678,7 @@ fn arithmetic_scalar_sources_v1(row: usize, base: &[F; P256_ARITHMETIC_BASE_WIDT
 #[derive(Clone, Debug)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256ArithmeticAggregateRowsV1<'a> {
-    trace: &'a ZkX509P256ArithmeticTraceV1,
+    trace: &'a ArithmeticTrace,
     fixed: P256ArithmeticStarkFixedProviderV1,
 }
 
@@ -1697,13 +1701,13 @@ impl<'a> P256ArithmeticAggregateRowsV1<'a> {
             })
             .collect::<Vec<_>>();
         if arithmetic_topology.len() != P256_ARITHMETIC_OPERATIONS_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self {
             trace,
             fixed: P256ArithmeticStarkFixedProviderV1::new_v1(
                 &arithmetic_topology,
-                P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
+                ARITHMETIC_TRACE_ROWS,
             )?,
         })
     }
@@ -1713,8 +1717,8 @@ impl<'a> P256ArithmeticAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_ARITHMETIC_BASE_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+        if row >= ARITHMETIC_TRACE_ROWS {
+            return Err(Topology);
         }
         Ok(self
             .trace
@@ -1731,25 +1735,22 @@ impl<'a> P256ArithmeticAggregateRowsV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.base_row_v1(row),
-        )
+        fill_row_column(ARITHMETIC_TRACE_ROWS, column, output, |row| {
+            self.base_row_v1(row)
+        })
     }
 }
 
 /// Constant-memory arithmetic auxiliary stream.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256ArithmeticAggregateAuxStreamV1<'a> {
-    rows: P256ArithmeticAggregateRowsV1<'a>,
-    scalar_challenges: P256ScalarBitBusChallengesV1,
-    scalar_running: [F; P256_SCALAR_BIT_BUS_LANES_V1],
-    scalar_terminal: [F; P256_SCALAR_BIT_BUS_LANES_V1],
-    arithmetic_copy_challenges: P256ArithmeticCopyChallengesV1,
-    arithmetic_copy_running: [F; P256_ARITHMETIC_COPY_LANES_V1],
-    arithmetic_copy_terminal: [F; P256_ARITHMETIC_COPY_LANES_V1],
+    rows: ArithmeticRows<'a>,
+    scalar_challenges: ScalarChallenges,
+    scalar_running: [F; SCALAR_LANES],
+    scalar_terminal: [F; SCALAR_LANES],
+    arithmetic_copy_challenges: CopyChallenges,
+    arithmetic_copy_running: [F; COPY_LANES],
+    arithmetic_copy_terminal: [F; COPY_LANES],
     next_row: usize,
     _not_copy: core::cell::Cell<()>,
 }
@@ -1764,43 +1765,41 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
         scalar_challenges: P256ScalarBitBusChallengesV1,
         arithmetic_copy_challenges: P256ArithmeticCopyChallengesV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
-        scalar_challenges
-            .validate_v1()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+        scalar_challenges.validate_v1().map_err(|_| Challenge)?;
         arithmetic_copy_challenges.validate_v1()?;
-        let rows = P256ArithmeticAggregateRowsV1::new_v1(role, trace)?;
-        let mut scalar_terminal = [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1];
+        let rows = ArithmeticRows::new_v1(role, trace)?;
+        let mut scalar_terminal = [F::ONE; SCALAR_LANES];
         for operation in [13_usize, 14] {
-            for coefficient in 0..P256_ARITHMETIC_ROWS_PER_OPERATION_V1 {
-                let row = operation * P256_ARITHMETIC_ROWS_PER_OPERATION_V1 + coefficient;
+            for coefficient in 0..ARITHMETIC_ROWS_PER_OP {
+                let row = operation * ARITHMETIC_ROWS_PER_OP + coefficient;
                 let events = arithmetic_scalar_events_v1(row)?;
                 let base = rows.base_row_v1(row)?;
                 let sources = arithmetic_scalar_sources_v1(row, &base);
                 let mut aux = [F::ZERO; P256_SCALAR_ARITHMETIC_SOURCE_AUX_WIDTH_V1];
-                scalar_terminal = build_compact_scalar_aux_row_v1(
+                scalar_terminal = build_scalar_aux_row(
                     &events,
                     &sources,
                     scalar_terminal,
-                    [F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1],
+                    [F::ZERO; SCALAR_LANES],
                     scalar_challenges,
                     &mut aux,
                 )?;
             }
         }
-        let mut arithmetic_copy_terminal = [F::ONE; P256_ARITHMETIC_COPY_LANES_V1];
+        let mut arithmetic_copy_terminal = [F::ONE; COPY_LANES];
         for operation in 0..P256_ARITHMETIC_OPERATIONS_V1 {
             for coefficient in 0..16 {
-                let row = operation * P256_ARITHMETIC_ROWS_PER_OPERATION_V1 + coefficient;
+                let row = operation * ARITHMETIC_ROWS_PER_OP + coefficient;
                 let events = arithmetic_value_copy_events_v1(row, trace.rows())?;
                 let base = rows.base_row_v1(row)?;
                 let native_fixed = rows.fixed.row_v1(row)?;
                 let sources = p256_arithmetic_opened_operand_limbs_v1(&base, &native_fixed);
                 let mut aux = [F::ZERO; P256_ARITHMETIC_VALUE_COPY_AUX_WIDTH_V1];
-                arithmetic_copy_terminal = build_compact_arithmetic_copy_aux_row_v1(
+                arithmetic_copy_terminal = build_copy_aux_row(
                     &events,
                     &sources,
                     arithmetic_copy_terminal,
-                    [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1],
+                    [F::ZERO; COPY_LANES],
                     arithmetic_copy_challenges,
                     &mut aux,
                 )?;
@@ -1809,10 +1808,10 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
         Ok(Self {
             rows,
             scalar_challenges,
-            scalar_running: [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1],
+            scalar_running: [F::ONE; SCALAR_LANES],
             scalar_terminal,
             arithmetic_copy_challenges,
-            arithmetic_copy_running: [F::ONE; P256_ARITHMETIC_COPY_LANES_V1],
+            arithmetic_copy_running: [F::ONE; COPY_LANES],
             arithmetic_copy_terminal,
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
@@ -1824,14 +1823,14 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
         &mut self,
     ) -> Result<Option<[F; P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1]>, P256AggregateAdapterErrorV1>
     {
-        if self.next_row == P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 {
+        if self.next_row == ARITHMETIC_TRACE_ROWS {
             return Ok(None);
         }
         let base = self.rows.base_row_v1(self.next_row)?;
         let events = arithmetic_scalar_events_v1(self.next_row)?;
         let sources = arithmetic_scalar_sources_v1(self.next_row, &base);
-        let mut aux = [F::ZERO; P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1];
-        self.scalar_running = build_compact_scalar_aux_row_v1(
+        let mut aux = [F::ZERO; ARITHMETIC_AUX_WIDTH];
+        self.scalar_running = build_scalar_aux_row(
             &events,
             &sources,
             self.scalar_running,
@@ -1842,7 +1841,7 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
         let native_fixed = self.rows.fixed.row_v1(self.next_row)?;
         let copy_events = arithmetic_value_copy_events_v1(self.next_row, self.rows.trace.rows())?;
         let copy_sources = p256_arithmetic_opened_operand_limbs_v1(&base, &native_fixed);
-        self.arithmetic_copy_running = build_compact_arithmetic_copy_aux_row_v1(
+        self.arithmetic_copy_running = build_copy_aux_row(
             &copy_events,
             &copy_sources,
             self.arithmetic_copy_running,
@@ -1863,25 +1862,22 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         self.scalar_challenges
             .validate_v1()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+            .map_err(|_| Challenge)?;
         self.arithmetic_copy_challenges.validate_v1()?;
         let mut replay = Self {
             rows: self.rows.clone(),
             scalar_challenges: self.scalar_challenges,
-            scalar_running: [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1],
+            scalar_running: [F::ONE; SCALAR_LANES],
             scalar_terminal: self.scalar_terminal,
             arithmetic_copy_challenges: self.arithmetic_copy_challenges,
-            arithmetic_copy_running: [F::ONE; P256_ARITHMETIC_COPY_LANES_V1],
+            arithmetic_copy_running: [F::ONE; COPY_LANES],
             arithmetic_copy_terminal: self.arithmetic_copy_terminal,
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
         };
-        fill_aggregate_aux_column_v1(
-            P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            || replay.next_aux_row_v1(),
-        )
+        fill_aux_column(ARITHMETIC_TRACE_ROWS, column, output, || {
+            replay.next_aux_row_v1()
+        })
     }
 
     /// Arithmetic scalar-source terminal.
@@ -1903,7 +1899,7 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
         zeroize_arithmetic_copy_challenges_v1(&mut self.arithmetic_copy_challenges);
         self.arithmetic_copy_running.fill(F::ZERO);
         self.arithmetic_copy_terminal.fill(F::ZERO);
-        self.next_row = P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1;
+        self.next_row = ARITHMETIC_TRACE_ROWS;
     }
 
     #[cfg(test)]
@@ -1926,7 +1922,7 @@ impl<'a> P256ArithmeticAggregateAuxStreamV1<'a> {
                 .chain(&self.arithmetic_copy_running)
                 .chain(&self.arithmetic_copy_terminal)
                 .all(|value| *value == F::ZERO)
-            && self.next_row == P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1
+            && self.next_row == ARITHMETIC_TRACE_ROWS
     }
 }
 
@@ -1950,15 +1946,15 @@ pub(crate) fn evaluate_p256_arithmetic_aggregate_residues_v1(
     let current_native: &[F; P256_ARITHMETIC_STARK_AUX_WIDTH_V1] = current_aux
         [..P256_ARITHMETIC_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let next_native: &[F; P256_ARITHMETIC_STARK_AUX_WIDTH_V1] = next_aux
         [..P256_ARITHMETIC_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let native_fixed: &[F; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1] = fixed
         [..P256_ARITHMETIC_STARK_FIXED_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let mut residues = evaluate_p256_arithmetic_stark_residues_v1(
         current,
         next,
@@ -1966,7 +1962,7 @@ pub(crate) fn evaluate_p256_arithmetic_aggregate_residues_v1(
         next_native,
         native_fixed,
     )?;
-    let events: [P256ScalarSourceEventFixedV1; 8] = core::array::from_fn(|slot| {
+    let events: [ScalarEvent; 8] = core::array::from_fn(|slot| {
         let start = ARITHMETIC_SCALAR_FIXED + slot * SCALAR_EVENT_FIXED_WIDTH;
         decode_scalar_event_v1(&fixed[start..start + SCALAR_EVENT_FIXED_WIDTH])
     });
@@ -1974,7 +1970,7 @@ pub(crate) fn evaluate_p256_arithmetic_aggregate_residues_v1(
         &fixed[ARITHMETIC_BOUNDARY_FIXED..ARITHMETIC_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     let sources = p256_arithmetic_opened_scalar_source_bits_v1(current, native_fixed);
-    residues.extend(evaluate_compact_scalar_residues_v1(
+    residues.extend(evaluate_scalar_residues(
         &events,
         &sources,
         boundary,
@@ -1982,13 +1978,13 @@ pub(crate) fn evaluate_p256_arithmetic_aggregate_residues_v1(
         &next_aux[ARITHMETIC_SCALAR_AUX..ARITHMETIC_VALUE_COPY_AUX],
         scalar_challenges,
     )?);
-    let copy_events: [P256ArithmeticCopyEventFixedV1; 3] = core::array::from_fn(|slot| {
+    let copy_events: [CopyEvent; 3] = core::array::from_fn(|slot| {
         let start = ARITHMETIC_VALUE_COPY_FIXED + slot * ARITHMETIC_COPY_EVENT_FIXED_WIDTH;
         decode_arithmetic_copy_event_v1(&fixed[start..start + ARITHMETIC_COPY_EVENT_FIXED_WIDTH])
     });
     let copy_boundary = decode_boundary_v1(&fixed[ARITHMETIC_VALUE_COPY_BOUNDARY_FIXED..]);
     let copy_sources = p256_arithmetic_opened_operand_limbs_v1(current, native_fixed);
-    residues.extend(evaluate_compact_arithmetic_copy_residues_v1(
+    residues.extend(evaluate_copy_residues(
         &copy_events,
         &copy_sources,
         copy_boundary,
@@ -1997,7 +1993,7 @@ pub(crate) fn evaluate_p256_arithmetic_aggregate_residues_v1(
         arithmetic_copy_challenges,
     )?);
     if residues.len() != P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -2033,47 +2029,43 @@ pub(crate) fn evaluate_p256_arithmetic_copy_terminal_openings_v1(
     core::array::from_fn(|lane| value_bus[lane].sub(arithmetic[lane]))
 }
 
-fn window_cross_events_v1(
-    row: usize,
-) -> Result<[P256CrossTraceEventFixedV1; 3], P256AggregateAdapterErrorV1> {
-    if row >= P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+fn window_cross_events_v1(row: usize) -> Result<[CrossEvent; 3], AdapterError> {
+    if row >= WINDOW_TRACE_ROWS {
+        return Err(Topology);
     }
     if row >= P256_WINDOW_BATCH_STARK_TRACE_SIZE_V1 {
-        return Ok([P256CrossTraceEventFixedV1::inactive(); 3]);
+        return Ok([CrossEvent::inactive(); 3]);
     }
     let block = row / P256_WINDOW_STARK_TRACE_SIZE_V1;
     let local = row % P256_WINDOW_STARK_TRACE_SIZE_V1;
     if local >= 272 {
-        return Ok([P256CrossTraceEventFixedV1::inactive(); 3]);
+        return Ok([CrossEvent::inactive(); 3]);
     }
-    let mut events = [P256CrossTraceEventFixedV1::inactive(); 3];
+    let mut events = [CrossEvent::inactive(); 3];
     for (slot, event) in events.iter_mut().enumerate() {
         let address = if local < 256 {
             block * 16 * 3 * 16 + local * 3 + slot
         } else {
             WINDOW_CANDIDATE_EVENTS + block * 3 * 16 + (local - 256) * 3 + slot
         };
-        *event = active_cross_event_v1(P256CrossTraceEndpointV1::External, address)?;
+        *event = active_cross_event_v1(CrossEndpoint::External, address)?;
     }
     Ok(events)
 }
 
-fn window_scalar_event_v1(
-    row: usize,
-) -> Result<P256ScalarSourceEventFixedV1, P256AggregateAdapterErrorV1> {
-    if row >= P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+fn window_scalar_event_v1(row: usize) -> Result<ScalarEvent, AdapterError> {
+    if row >= WINDOW_TRACE_ROWS {
+        return Err(Topology);
     }
     if row >= P256_WINDOW_BATCH_STARK_TRACE_SIZE_V1 {
-        return Ok(P256ScalarSourceEventFixedV1::inactive_v1());
+        return Ok(ScalarEvent::inactive_v1());
     }
     let block = row / P256_WINDOW_STARK_TRACE_SIZE_V1;
     let local = row % P256_WINDOW_STARK_TRACE_SIZE_V1;
     if local >= 4 {
-        return Ok(P256ScalarSourceEventFixedV1::inactive_v1());
+        return Ok(ScalarEvent::inactive_v1());
     }
-    Ok(P256ScalarSourceEventFixedV1 {
+    Ok(ScalarEvent {
         active: F::ONE,
         scalar: f_usize_v1(block / 64 + 1)?,
         window: f_usize_v1(block % 64 + 1)?,
@@ -2086,7 +2078,7 @@ fn window_scalar_event_v1(
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256WindowAggregateRowsV1<'a> {
-    trace: &'a P256WindowBatchStarkTraceV1,
+    trace: &'a WindowTrace,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -2099,7 +2091,7 @@ impl<'a> P256WindowAggregateRowsV1<'a> {
             || trace.aux.len() != P256_WINDOW_BATCH_STARK_TRACE_SIZE_V1
             || trace.aux.iter().flatten().any(|value| *value != F::ZERO)
         {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self { trace })
     }
@@ -2109,8 +2101,8 @@ impl<'a> P256WindowAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_WINDOW_BASE_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+        if row >= WINDOW_TRACE_ROWS {
+            return Err(Topology);
         }
         Ok(self
             .trace
@@ -2126,7 +2118,7 @@ impl<'a> P256WindowAggregateRowsV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(P256_WINDOW_AGGREGATE_TRACE_SIZE_V1, column, output, |row| {
+        fill_row_column(WINDOW_TRACE_ROWS, column, output, |row| {
             self.base_row_v1(row)
         })
     }
@@ -2134,9 +2126,9 @@ impl<'a> P256WindowAggregateRowsV1<'a> {
     fn native_aux_row_v1(
         &self,
         row: usize,
-    ) -> Result<[F; P256_WINDOW_STARK_AUX_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+    ) -> Result<[F; P256_WINDOW_STARK_AUX_WIDTH_V1], AdapterError> {
+        if row >= WINDOW_TRACE_ROWS {
+            return Err(Topology);
         }
         Ok(self
             .trace
@@ -2150,14 +2142,14 @@ impl<'a> P256WindowAggregateRowsV1<'a> {
 /// Constant-memory integrated window auxiliary stream.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256WindowAggregateAuxStreamV1<'a> {
-    rows: P256WindowAggregateRowsV1<'a>,
-    cross_challenges: P256CrossTraceChallengesV1,
-    scalar_challenges: P256ScalarBitBusChallengesV1,
-    cross_start: [F; P256_CROSS_TRACE_LANES_V1],
-    cross_running: [F; P256_CROSS_TRACE_LANES_V1],
-    cross_terminal: [F; P256_CROSS_TRACE_LANES_V1],
-    scalar_running: [F; P256_SCALAR_BIT_BUS_LANES_V1],
-    scalar_terminal: [F; P256_SCALAR_BIT_BUS_LANES_V1],
+    rows: WindowRows<'a>,
+    cross_challenges: CrossChallenges,
+    scalar_challenges: ScalarChallenges,
+    cross_start: [F; CROSS_LANES],
+    cross_running: [F; CROSS_LANES],
+    cross_terminal: [F; CROSS_LANES],
+    scalar_running: [F; SCALAR_LANES],
+    scalar_terminal: [F; SCALAR_LANES],
     next_row: usize,
     _not_copy: core::cell::Cell<()>,
 }
@@ -2171,25 +2163,21 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
         cross_challenges: P256CrossTraceChallengesV1,
         scalar_challenges: P256ScalarBitBusChallengesV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
-        cross_challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
-        scalar_challenges
-            .validate_v1()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
-        let rows = P256WindowAggregateRowsV1::new_v1(trace)?;
+        cross_challenges.validate().map_err(|_| Challenge)?;
+        scalar_challenges.validate_v1().map_err(|_| Challenge)?;
+        let rows = WindowRows::new_v1(trace)?;
         let mut cross_running = cross_start;
-        let mut scalar_running = [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1];
+        let mut scalar_running = [F::ONE; SCALAR_LANES];
         for row in 0..P256_WINDOW_BATCH_STARK_TRACE_SIZE_V1 {
             let base = rows.base_row_v1(row)?;
             let cross_events = window_cross_events_v1(row)?;
             let cross_sources = p256_window_opened_external_cells_v1(&base);
             let mut cross_aux = [F::ZERO; P256_CROSS_TRACE_WINDOW_AUX_WIDTH_V1];
-            cross_running = build_compact_cross_aux_row_v1(
+            cross_running = build_cross_aux_row(
                 &cross_events,
                 &cross_sources,
                 cross_running,
-                [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+                [F::ZERO; CROSS_LANES],
                 cross_challenges,
                 &mut cross_aux,
             )?;
@@ -2197,11 +2185,11 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
             let bits = p256_window_opened_scalar_bits_v1(&base);
             let scalar_source = [bits[row % P256_WINDOW_STARK_TRACE_SIZE_V1 % 4]];
             let mut scalar_aux = [F::ZERO; P256_SCALAR_WINDOW_SOURCE_AUX_WIDTH_V1];
-            scalar_running = build_compact_scalar_aux_row_v1(
+            scalar_running = build_scalar_aux_row(
                 &scalar_event,
                 &scalar_source,
                 scalar_running,
-                [F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1],
+                [F::ZERO; SCALAR_LANES],
                 scalar_challenges,
                 &mut scalar_aux,
             )?;
@@ -2213,7 +2201,7 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
             cross_start,
             cross_running: cross_start,
             cross_terminal: cross_running,
-            scalar_running: [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1],
+            scalar_running: [F::ONE; SCALAR_LANES],
             scalar_terminal: scalar_running,
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
@@ -2224,15 +2212,15 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
     pub(crate) fn next_aux_row_v1(
         &mut self,
     ) -> Result<Option<[F; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1]>, P256AggregateAdapterErrorV1> {
-        if self.next_row == P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
+        if self.next_row == WINDOW_TRACE_ROWS {
             return Ok(None);
         }
         let row = self.next_row;
         let base = self.rows.base_row_v1(row)?;
-        let mut aux = [F::ZERO; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1];
+        let mut aux = [F::ZERO; WINDOW_AUX_WIDTH];
         aux[..P256_WINDOW_STARK_AUX_WIDTH_V1].copy_from_slice(&self.rows.native_aux_row_v1(row)?);
         let cross_events = window_cross_events_v1(row)?;
-        self.cross_running = build_compact_cross_aux_row_v1(
+        self.cross_running = build_cross_aux_row(
             &cross_events,
             &p256_window_opened_external_cells_v1(&base),
             self.cross_running,
@@ -2244,7 +2232,7 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
         let bits = p256_window_opened_scalar_bits_v1(&base);
         let local = row % P256_WINDOW_STARK_TRACE_SIZE_V1;
         let source = [if local < 4 { bits[local] } else { F::ZERO }];
-        self.scalar_running = build_compact_scalar_aux_row_v1(
+        self.scalar_running = build_scalar_aux_row(
             &scalar_event,
             &source,
             self.scalar_running,
@@ -2263,12 +2251,10 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        self.cross_challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+        self.cross_challenges.validate().map_err(|_| Challenge)?;
         self.scalar_challenges
             .validate_v1()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+            .map_err(|_| Challenge)?;
         let mut replay = Self {
             rows: self.rows,
             cross_challenges: self.cross_challenges,
@@ -2276,12 +2262,12 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
             cross_start: self.cross_start,
             cross_running: self.cross_start,
             cross_terminal: self.cross_terminal,
-            scalar_running: [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1],
+            scalar_running: [F::ONE; SCALAR_LANES],
             scalar_terminal: self.scalar_terminal,
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
         };
-        fill_aggregate_aux_column_v1(P256_WINDOW_AGGREGATE_TRACE_SIZE_V1, column, output, || {
+        fill_aux_column(WINDOW_TRACE_ROWS, column, output, || {
             replay.next_aux_row_v1()
         })
     }
@@ -2311,7 +2297,7 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
         self.cross_terminal.fill(F::ZERO);
         self.scalar_running.fill(F::ZERO);
         self.scalar_terminal.fill(F::ZERO);
-        self.next_row = P256_WINDOW_AGGREGATE_TRACE_SIZE_V1;
+        self.next_row = WINDOW_TRACE_ROWS;
     }
 
     #[cfg(test)]
@@ -2335,7 +2321,7 @@ impl<'a> P256WindowAggregateAuxStreamV1<'a> {
                 .chain(&self.scalar_running)
                 .chain(&self.scalar_terminal)
                 .all(|value| *value == F::ZERO)
-            && self.next_row == P256_WINDOW_AGGREGATE_TRACE_SIZE_V1
+            && self.next_row == WINDOW_TRACE_ROWS
     }
 }
 
@@ -2369,15 +2355,15 @@ pub(crate) fn evaluate_p256_window_aggregate_residues_v1(
     let current_native: &[F; P256_WINDOW_STARK_AUX_WIDTH_V1] = current_aux
         [..P256_WINDOW_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let next_native: &[F; P256_WINDOW_STARK_AUX_WIDTH_V1] = next_aux
         [..P256_WINDOW_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let native_fixed: &[F; P256_WINDOW_STARK_FIXED_WIDTH_V1] = fixed
         [..P256_WINDOW_STARK_FIXED_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let mut residues = evaluate_p256_window_stark_residues_v1(
         current,
         next,
@@ -2385,14 +2371,14 @@ pub(crate) fn evaluate_p256_window_aggregate_residues_v1(
         next_native,
         native_fixed,
     )?;
-    let cross_events: [P256CrossTraceEventFixedV1; 3] = core::array::from_fn(|slot| {
+    let cross_events: [CrossEvent; 3] = core::array::from_fn(|slot| {
         let start = WINDOW_CROSS_FIXED + slot * CROSS_EVENT_FIXED_WIDTH;
         decode_cross_event_v1(&fixed[start..start + CROSS_EVENT_FIXED_WIDTH])
     });
     let boundary = decode_boundary_v1(
         &fixed[WINDOW_BOUNDARY_FIXED..WINDOW_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
-    residues.extend(evaluate_compact_cross_residues_v1(
+    residues.extend(evaluate_cross_residues(
         &cross_events,
         &p256_window_opened_external_cells_v1(current),
         boundary,
@@ -2410,7 +2396,7 @@ pub(crate) fn evaluate_p256_window_aggregate_residues_v1(
         .fold(F::ZERO, |sum, (bit, value)| {
             sum.add(fixed[WINDOW_SCALAR_BIT_SELECTORS_FIXED + bit].mul(value))
         });
-    residues.extend(evaluate_compact_scalar_residues_v1(
+    residues.extend(evaluate_scalar_residues(
         &[scalar_event],
         &[selected],
         boundary,
@@ -2419,7 +2405,7 @@ pub(crate) fn evaluate_p256_window_aggregate_residues_v1(
         challenges.scalar,
     )?);
     if residues.len() != P256_WINDOW_AGGREGATE_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -2429,12 +2415,12 @@ pub(crate) fn evaluate_p256_window_aggregate_residues_v1(
 pub(crate) fn p256_window_cross_terminal_claim_v1(
     first_aux: &[F; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1],
     terminal_aux: &[F; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1],
-) -> Result<P256CrossTraceTerminalClaimV1, P256AggregateAdapterErrorV1> {
+) -> Result<TerminalClaim, P256AggregateAdapterErrorV1> {
     let start = core::array::from_fn(|lane| {
         first_aux[WINDOW_CROSS_AUX + compact_products_start_v1(3, lane)]
     });
-    Ok(P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::WindowBatch,
+    Ok(TerminalClaim {
+        role: TerminalRole::WindowBatch,
         start,
         terminal: compact_cross_terminal_v1(3, &terminal_aux[WINDOW_CROSS_AUX..WINDOW_SCALAR_AUX])?,
     })
@@ -2472,30 +2458,30 @@ pub(crate) enum P256ReductionAggregateRoleV1 {
 }
 
 fn reduction_cross_events_v1(
-    role: P256ReductionAggregateRoleV1,
+    role: ReductionRole,
     row: usize,
-) -> Result<[P256CrossTraceEventFixedV1; 2], P256AggregateAdapterErrorV1> {
-    if row >= P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+) -> Result<[CrossEvent; 2], AdapterError> {
+    if row >= REDUCTION_TRACE_ROWS {
+        return Err(Topology);
     }
     if row >= P256_REDUCTION_ROWS_V1 {
-        return Ok([P256CrossTraceEventFixedV1::inactive(); 2]);
+        return Ok([CrossEvent::inactive(); 2]);
     }
     match role {
-        P256ReductionAggregateRoleV1::Digest => Ok([
-            P256CrossTraceEventFixedV1::inactive(),
+        ReductionRole::Digest => Ok([
+            CrossEvent::inactive(),
             active_cross_event_v1(
-                P256CrossTraceEndpointV1::External,
+                CrossEndpoint::External,
                 DIGEST_REDUCTION_OUTPUT_ADDRESS + row,
             )?,
         ]),
-        P256ReductionAggregateRoleV1::ResultX => Ok([
+        ReductionRole::ResultX => Ok([
             active_cross_event_v1(
-                P256CrossTraceEndpointV1::External,
+                CrossEndpoint::External,
                 RESULT_X_REDUCTION_SOURCE_ADDRESS + row,
             )?,
             active_cross_event_v1(
-                P256CrossTraceEndpointV1::External,
+                CrossEndpoint::External,
                 RESULT_X_REDUCTION_OUTPUT_ADDRESS + row,
             )?,
         ]),
@@ -2506,10 +2492,10 @@ fn reduction_cross_events_v1(
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256ReductionAggregateRowsV1<'a> {
-    role: P256ReductionAggregateRoleV1,
-    trace: &'a P256ReductionTraceV1,
+    role: ReductionRole,
+    trace: &'a ReductionTrace,
     #[cfg(test)]
-    fixed: P256ComparisonStarkFixedProviderV1,
+    fixed: ComparisonFixed,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -2524,9 +2510,7 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
             role,
             trace,
             #[cfg(test)]
-            fixed: P256ComparisonStarkFixedProviderV1::reduction_v1(
-                P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-            )?,
+            fixed: ComparisonFixed::reduction_v1(REDUCTION_TRACE_ROWS)?,
         })
     }
 
@@ -2535,8 +2519,8 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_REDUCTION_BASE_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+        if row >= REDUCTION_TRACE_ROWS {
+            return Err(Topology);
         }
         Ok(self
             .trace
@@ -2553,12 +2537,9 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.base_row_v1(row),
-        )
+        fill_row_column(REDUCTION_TRACE_ROWS, column, output, |row| {
+            self.base_row_v1(row)
+        })
     }
 
     /// Exact flat fixed row.
@@ -2567,7 +2548,7 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        let mut fixed = [F::ZERO; P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1];
+        let mut fixed = [F::ZERO; REDUCTION_FIXED_WIDTH];
         fixed[..P256_REDUCTION_STARK_FIXED_WIDTH_V1].copy_from_slice(&self.fixed.row_v1(row)?);
         for (slot, event) in reduction_cross_events_v1(self.role, row)?
             .into_iter()
@@ -2577,7 +2558,7 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
             encode_cross_event_v1(event, &mut fixed[start..start + CROSS_EVENT_FIXED_WIDTH]);
         }
         encode_boundary_v1(
-            P256CrossTraceBoundaryFixedV1::for_row(row, P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1)?,
+            CrossBoundary::for_row(row, REDUCTION_TRACE_ROWS)?,
             &mut fixed
                 [REDUCTION_BOUNDARY_FIXED..REDUCTION_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
         );
@@ -2588,11 +2569,11 @@ impl<'a> P256ReductionAggregateRowsV1<'a> {
 /// Constant-memory reduction auxiliary stream.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256ReductionAggregateAuxStreamV1<'a> {
-    rows: P256ReductionAggregateRowsV1<'a>,
-    challenges: P256CrossTraceChallengesV1,
-    start: [F; P256_CROSS_TRACE_LANES_V1],
-    running: [F; P256_CROSS_TRACE_LANES_V1],
-    terminal: [F; P256_CROSS_TRACE_LANES_V1],
+    rows: ReductionRows<'a>,
+    challenges: CrossChallenges,
+    start: [F; CROSS_LANES],
+    running: [F; CROSS_LANES],
+    terminal: [F; CROSS_LANES],
     next_row: usize,
     _not_copy: core::cell::Cell<()>,
 }
@@ -2606,20 +2587,18 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
         start: [F; P256_CROSS_TRACE_LANES_V1],
         challenges: P256CrossTraceChallengesV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
-        challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
-        let rows = P256ReductionAggregateRowsV1::new_v1(role, trace)?;
+        challenges.validate().map_err(|_| Challenge)?;
+        let rows = ReductionRows::new_v1(role, trace)?;
         let mut running = start;
         for row in 0..P256_REDUCTION_ROWS_V1 {
             let events = reduction_cross_events_v1(role, row)?;
             let sources = p256_reduction_opened_binding_cells_v1(&rows.base_row_v1(row)?);
             let mut aux = [F::ZERO; P256_CROSS_TRACE_REDUCTION_AUX_WIDTH_V1];
-            running = build_compact_cross_aux_row_v1(
+            running = build_cross_aux_row(
                 &events,
                 &sources,
                 running,
-                [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+                [F::ZERO; CROSS_LANES],
                 challenges,
                 &mut aux,
             )?;
@@ -2658,14 +2637,14 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
         &mut self,
     ) -> Result<Option<[F; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1]>, P256AggregateAdapterErrorV1>
     {
-        if self.next_row == P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 {
+        if self.next_row == REDUCTION_TRACE_ROWS {
             return Ok(None);
         }
         let row = self.next_row;
-        let mut aux = [F::ZERO; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1];
+        let mut aux = [F::ZERO; REDUCTION_AUX_WIDTH];
         let events = reduction_cross_events_v1(self.rows.role, row)?;
         let sources = p256_reduction_opened_binding_cells_v1(&self.rows.base_row_v1(row)?);
-        self.running = build_compact_cross_aux_row_v1(
+        self.running = build_cross_aux_row(
             &events,
             &sources,
             self.running,
@@ -2684,9 +2663,7 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        self.challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+        self.challenges.validate().map_err(|_| Challenge)?;
         let mut replay = Self {
             rows: self.rows,
             challenges: self.challenges,
@@ -2696,12 +2673,9 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
         };
-        fill_aggregate_aux_column_v1(
-            P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            || replay.next_aux_row_v1(),
-        )
+        fill_aux_column(REDUCTION_TRACE_ROWS, column, output, || {
+            replay.next_aux_row_v1()
+        })
     }
 
     /// Segment start.
@@ -2721,7 +2695,7 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
         self.start.fill(F::ZERO);
         self.running.fill(F::ZERO);
         self.terminal.fill(F::ZERO);
-        self.next_row = P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1;
+        self.next_row = REDUCTION_TRACE_ROWS;
     }
 
     #[cfg(test)]
@@ -2737,7 +2711,7 @@ impl<'a> P256ReductionAggregateAuxStreamV1<'a> {
                 .chain(&self.running)
                 .chain(&self.terminal)
                 .all(|value| *value == F::ZERO)
-            && self.next_row == P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1
+            && self.next_row == REDUCTION_TRACE_ROWS
     }
 }
 
@@ -2761,15 +2735,15 @@ pub(crate) fn evaluate_p256_reduction_aggregate_residues_v1(
     let current_native: &[F; P256_REDUCTION_STARK_AUX_WIDTH_V1] = current_aux
         [..P256_REDUCTION_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let next_native: &[F; P256_REDUCTION_STARK_AUX_WIDTH_V1] = next_aux
         [..P256_REDUCTION_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let native_fixed: &[F; P256_REDUCTION_STARK_FIXED_WIDTH_V1] = fixed
         [..P256_REDUCTION_STARK_FIXED_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let mut residues = evaluate_p256_reduction_stark_residues_v1(
         current,
         next,
@@ -2777,14 +2751,14 @@ pub(crate) fn evaluate_p256_reduction_aggregate_residues_v1(
         next_native,
         native_fixed,
     )?;
-    let events: [P256CrossTraceEventFixedV1; 2] = core::array::from_fn(|slot| {
+    let events: [CrossEvent; 2] = core::array::from_fn(|slot| {
         let offset = REDUCTION_CROSS_FIXED + slot * CROSS_EVENT_FIXED_WIDTH;
         decode_cross_event_v1(&fixed[offset..offset + CROSS_EVENT_FIXED_WIDTH])
     });
     let boundary = decode_boundary_v1(
         &fixed[REDUCTION_BOUNDARY_FIXED..REDUCTION_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
-    residues.extend(evaluate_compact_cross_residues_v1(
+    residues.extend(evaluate_cross_residues(
         &events,
         &p256_reduction_opened_binding_cells_v1(current),
         boundary,
@@ -2794,7 +2768,7 @@ pub(crate) fn evaluate_p256_reduction_aggregate_residues_v1(
         challenges,
     )?);
     if residues.len() != P256_REDUCTION_AGGREGATE_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -2805,11 +2779,11 @@ pub(crate) fn p256_reduction_cross_terminal_claim_v1(
     role: P256ReductionAggregateRoleV1,
     first_aux: &[F; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1],
     terminal_aux: &[F; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1],
-) -> Result<P256CrossTraceTerminalClaimV1, P256AggregateAdapterErrorV1> {
-    Ok(P256CrossTraceTerminalClaimV1 {
+) -> Result<TerminalClaim, P256AggregateAdapterErrorV1> {
+    Ok(TerminalClaim {
         role: match role {
-            P256ReductionAggregateRoleV1::Digest => P256CrossTraceTerminalRoleV1::DigestReduction,
-            P256ReductionAggregateRoleV1::ResultX => P256CrossTraceTerminalRoleV1::ResultXReduction,
+            ReductionRole::Digest => TerminalRole::DigestReduction,
+            ReductionRole::ResultX => TerminalRole::ResultXReduction,
         },
         start: core::array::from_fn(|lane| {
             first_aux[REDUCTION_CROSS_AUX + compact_products_start_v1(2, lane)]
@@ -2835,16 +2809,14 @@ pub(crate) fn p256_reduction_last_selector_v1(
     .last
 }
 
-fn low_s_cross_event_v1(
-    row: usize,
-) -> Result<P256CrossTraceEventFixedV1, P256AggregateAdapterErrorV1> {
-    if row >= P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+fn low_s_cross_event_v1(row: usize) -> Result<CrossEvent, AdapterError> {
+    if row >= LOW_S_TRACE_ROWS {
+        return Err(Topology);
     }
     if row < P256_REDUCTION_ROWS_V1 {
-        active_cross_event_v1(P256CrossTraceEndpointV1::External, LOW_S_ADDRESS + row)
+        active_cross_event_v1(CrossEndpoint::External, LOW_S_ADDRESS + row)
     } else {
-        Ok(P256CrossTraceEventFixedV1::inactive())
+        Ok(CrossEvent::inactive())
     }
 }
 
@@ -2852,9 +2824,9 @@ fn low_s_cross_event_v1(
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256LowSAggregateRowsV1<'a> {
-    trace: &'a P256LowSTraceV1,
+    trace: &'a LowSTrace,
     #[cfg(test)]
-    fixed: P256ComparisonStarkFixedProviderV1,
+    fixed: ComparisonFixed,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -2865,15 +2837,13 @@ impl<'a> P256LowSAggregateRowsV1<'a> {
         trace: &'a P256LowSTraceV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
         if role != P256EcdsaRoleV1::WalletOwnership {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         trace.validate()?;
         Ok(Self {
             trace,
             #[cfg(test)]
-            fixed: P256ComparisonStarkFixedProviderV1::low_s_v1(
-                P256_LOW_S_AGGREGATE_TRACE_SIZE_V1,
-            )?,
+            fixed: ComparisonFixed::low_s_v1(LOW_S_TRACE_ROWS)?,
         })
     }
 
@@ -2882,8 +2852,8 @@ impl<'a> P256LowSAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_LOW_S_BASE_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+        if row >= LOW_S_TRACE_ROWS {
+            return Err(Topology);
         }
         Ok(self
             .trace
@@ -2899,7 +2869,7 @@ impl<'a> P256LowSAggregateRowsV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(P256_LOW_S_AGGREGATE_TRACE_SIZE_V1, column, output, |row| {
+        fill_row_column(LOW_S_TRACE_ROWS, column, output, |row| {
             self.base_row_v1(row)
         })
     }
@@ -2910,14 +2880,14 @@ impl<'a> P256LowSAggregateRowsV1<'a> {
         &self,
         row: usize,
     ) -> Result<[F; P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        let mut fixed = [F::ZERO; P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1];
+        let mut fixed = [F::ZERO; LOW_S_FIXED_WIDTH];
         fixed[..P256_LOW_S_STARK_FIXED_WIDTH_V1].copy_from_slice(&self.fixed.row_v1(row)?);
         encode_cross_event_v1(
             low_s_cross_event_v1(row)?,
             &mut fixed[LOW_S_CROSS_FIXED..LOW_S_BOUNDARY_FIXED],
         );
         encode_boundary_v1(
-            P256CrossTraceBoundaryFixedV1::for_row(row, P256_LOW_S_AGGREGATE_TRACE_SIZE_V1)?,
+            CrossBoundary::for_row(row, LOW_S_TRACE_ROWS)?,
             &mut fixed[LOW_S_BOUNDARY_FIXED..LOW_S_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
         );
         Ok(fixed)
@@ -2928,10 +2898,10 @@ impl<'a> P256LowSAggregateRowsV1<'a> {
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256LowSAggregateAuxStreamV1<'a> {
     rows: P256LowSAggregateRowsV1<'a>,
-    challenges: P256CrossTraceChallengesV1,
-    start: [F; P256_CROSS_TRACE_LANES_V1],
-    running: [F; P256_CROSS_TRACE_LANES_V1],
-    terminal: [F; P256_CROSS_TRACE_LANES_V1],
+    challenges: CrossChallenges,
+    start: [F; CROSS_LANES],
+    running: [F; CROSS_LANES],
+    terminal: [F; CROSS_LANES],
     next_row: usize,
     _not_copy: core::cell::Cell<()>,
 }
@@ -2945,20 +2915,18 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
         start: [F; P256_CROSS_TRACE_LANES_V1],
         challenges: P256CrossTraceChallengesV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
-        challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+        challenges.validate().map_err(|_| Challenge)?;
         let rows = P256LowSAggregateRowsV1::new_v1(role, trace)?;
         let mut running = start;
         for row in 0..P256_REDUCTION_ROWS_V1 {
             let event = [low_s_cross_event_v1(row)?];
             let source = [p256_low_s_opened_binding_cell_v1(&rows.base_row_v1(row)?)];
             let mut aux = [F::ZERO; P256_CROSS_TRACE_LOW_S_AUX_WIDTH_V1];
-            running = build_compact_cross_aux_row_v1(
+            running = build_cross_aux_row(
                 &event,
                 &source,
                 running,
-                [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+                [F::ZERO; CROSS_LANES],
                 challenges,
                 &mut aux,
             )?;
@@ -2996,16 +2964,16 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
     pub(crate) fn next_aux_row_v1(
         &mut self,
     ) -> Result<Option<[F; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1]>, P256AggregateAdapterErrorV1> {
-        if self.next_row == P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 {
+        if self.next_row == LOW_S_TRACE_ROWS {
             return Ok(None);
         }
         let row = self.next_row;
-        let mut aux = [F::ZERO; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1];
+        let mut aux = [F::ZERO; LOW_S_AUX_WIDTH];
         let events = [low_s_cross_event_v1(row)?];
         let sources = [p256_low_s_opened_binding_cell_v1(
             &self.rows.base_row_v1(row)?,
         )];
-        self.running = build_compact_cross_aux_row_v1(
+        self.running = build_cross_aux_row(
             &events,
             &sources,
             self.running,
@@ -3024,9 +2992,7 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        self.challenges
-            .validate()
-            .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
+        self.challenges.validate().map_err(|_| Challenge)?;
         let mut replay = Self {
             rows: self.rows,
             challenges: self.challenges,
@@ -3036,7 +3002,7 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
             next_row: 0,
             _not_copy: core::cell::Cell::new(()),
         };
-        fill_aggregate_aux_column_v1(P256_LOW_S_AGGREGATE_TRACE_SIZE_V1, column, output, || {
+        fill_aux_column(LOW_S_TRACE_ROWS, column, output, || {
             replay.next_aux_row_v1()
         })
     }
@@ -3058,7 +3024,7 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
         self.start.fill(F::ZERO);
         self.running.fill(F::ZERO);
         self.terminal.fill(F::ZERO);
-        self.next_row = P256_LOW_S_AGGREGATE_TRACE_SIZE_V1;
+        self.next_row = LOW_S_TRACE_ROWS;
     }
 
     #[cfg(test)]
@@ -3074,7 +3040,7 @@ impl<'a> P256LowSAggregateAuxStreamV1<'a> {
                 .chain(&self.running)
                 .chain(&self.terminal)
                 .all(|value| *value == F::ZERO)
-            && self.next_row == P256_LOW_S_AGGREGATE_TRACE_SIZE_V1
+            && self.next_row == LOW_S_TRACE_ROWS
     }
 }
 
@@ -3098,15 +3064,15 @@ pub(crate) fn evaluate_p256_low_s_aggregate_residues_v1(
     let current_native: &[F; P256_LOW_S_STARK_AUX_WIDTH_V1] = current_aux
         [..P256_LOW_S_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let next_native: &[F; P256_LOW_S_STARK_AUX_WIDTH_V1] = next_aux
         [..P256_LOW_S_STARK_AUX_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let native_fixed: &[F; P256_LOW_S_STARK_FIXED_WIDTH_V1] = fixed
         [..P256_LOW_S_STARK_FIXED_WIDTH_V1]
         .try_into()
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let mut residues = evaluate_p256_low_s_stark_residues_v1(
         current,
         next,
@@ -3118,7 +3084,7 @@ pub(crate) fn evaluate_p256_low_s_aggregate_residues_v1(
     let boundary = decode_boundary_v1(
         &fixed[LOW_S_BOUNDARY_FIXED..LOW_S_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
-    residues.extend(evaluate_compact_cross_residues_v1(
+    residues.extend(evaluate_cross_residues(
         &[event],
         &[p256_low_s_opened_binding_cell_v1(current)],
         boundary,
@@ -3128,7 +3094,7 @@ pub(crate) fn evaluate_p256_low_s_aggregate_residues_v1(
         challenges,
     )?);
     if residues.len() != P256_LOW_S_AGGREGATE_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -3138,9 +3104,9 @@ pub(crate) fn evaluate_p256_low_s_aggregate_residues_v1(
 pub(crate) fn p256_low_s_cross_terminal_claim_v1(
     first_aux: &[F; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1],
     terminal_aux: &[F; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1],
-) -> Result<P256CrossTraceTerminalClaimV1, P256AggregateAdapterErrorV1> {
-    Ok(P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::WalletLowS,
+) -> Result<TerminalClaim, P256AggregateAdapterErrorV1> {
+    Ok(TerminalClaim {
+        role: TerminalRole::WalletLowS,
         start: core::array::from_fn(|lane| {
             first_aux[LOW_S_CROSS_AUX + compact_products_start_v1(1, lane)]
         }),
@@ -3181,13 +3147,13 @@ const SINK_SELECTION_ACTIVE_BASE: usize = SINK_SELECTION_SELECTED_BASE + 1;
 const SINK_SELECTION_REAL_BITS_BASE: usize = SINK_SELECTION_ACTIVE_BASE + 1;
 const SINK_SELECTION_SELECTED_BITS_BASE: usize = SINK_SELECTION_REAL_BITS_BASE + 8;
 
-const _: () = assert!(SINK_SELECTION_SELECTED_BITS_BASE + 8 == P256_BINDING_SINK_BASE_WIDTH_V1);
-const _: () = assert!(SINK_SELECTION_CONTINUE_FIXED + 1 == P256_BINDING_SINK_FIXED_WIDTH_V1);
+const _: () = assert!(SINK_SELECTION_SELECTED_BITS_BASE + 8 == SINK_BASE_WIDTH);
+const _: () = assert!(SINK_SELECTION_CONTINUE_FIXED + 1 == SINK_FIXED_WIDTH);
 
 fn p256_input_selection_byte_v1(
     witness: super::p256_ecdsa_air::P256EcdsaWitnessV1,
     byte: usize,
-) -> Result<u8, P256AggregateAdapterErrorV1> {
+) -> Result<u8, AdapterError> {
     let word = byte / 32;
     let offset = byte % 32;
     match word {
@@ -3196,18 +3162,18 @@ fn p256_input_selection_byte_v1(
         2 => Ok(witness.r_be[offset]),
         3 => Ok(witness.s_be[offset]),
         4 => Ok(witness.digest_be[offset]),
-        _ => Err(P256AggregateAdapterErrorV1::Topology),
+        _ => Err(Topology),
     }
 }
 
-fn p256_inactive_real_byte_v1(byte: usize) -> Result<u8, P256AggregateAdapterErrorV1> {
+fn p256_inactive_real_byte_v1(byte: usize) -> Result<u8, AdapterError> {
     if byte < 4 * 32 {
         Ok(0)
     } else {
         ZK_X509_P256_OPTIONAL_CERTIFICATE_DUMMY_DIGEST_V1
             .get(byte - 4 * 32)
             .copied()
-            .ok_or(P256AggregateAdapterErrorV1::Topology)
+            .ok_or(Topology)
     }
 }
 
@@ -3231,7 +3197,7 @@ fn flatten_regular_aux_v1(
             cursor += 1;
         }
     }
-    flat[cursor..cursor + P256_CROSS_TRACE_LANES_V1].copy_from_slice(&row.terminal);
+    flat[cursor..cursor + CROSS_LANES].copy_from_slice(&row.terminal);
     flat
 }
 
@@ -3256,7 +3222,7 @@ impl P256BindingSinkFixedProviderV1 {
         optional_certificate: bool,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
         if optional_certificate && role != P256EcdsaRoleV1::CertificateOrCrl {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self {
             fixed: P256CrossTraceSinkFixedV1::compile_v1(role)?,
@@ -3270,7 +3236,7 @@ impl P256BindingSinkFixedProviderV1 {
         row: usize,
     ) -> Result<[F; P256_BINDING_SINK_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
         let source = self.fixed.row_v1(row)?;
-        let mut fixed = [F::ZERO; P256_BINDING_SINK_FIXED_WIDTH_V1];
+        let mut fixed = [F::ZERO; SINK_FIXED_WIDTH];
         fixed[SINK_ACTIVE_FIXED..SINK_CONSTANT_FIXED].copy_from_slice(&source.active);
         fixed[SINK_CONSTANT_FIXED..SINK_CONSTANT_VALUE_FIXED].copy_from_slice(&source.constant);
         fixed[SINK_CONSTANT_VALUE_FIXED..SINK_EVENTS_FIXED].copy_from_slice(&source.constant_value);
@@ -3294,9 +3260,7 @@ impl P256BindingSinkFixedProviderV1 {
             fixed[SINK_SELECTION_SELECTOR_FIXED] = F::ONE;
             fixed[SINK_SELECTION_REQUIRE_ACTIVE_FIXED] = F(u64::from(!self.optional_certificate));
         }
-        fixed[SINK_SELECTION_CONTINUE_FIXED] = F(u64::from(
-            row + 1 < P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-        ));
+        fixed[SINK_SELECTION_CONTINUE_FIXED] = F(u64::from(row + 1 < SINK_TRACE_ROWS));
         Ok(fixed)
     }
 
@@ -3307,12 +3271,7 @@ impl P256BindingSinkFixedProviderV1 {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.row_v1(row),
-        )
+        fill_row_column(SINK_TRACE_ROWS, column, output, |row| self.row_v1(row))
     }
 }
 
@@ -3320,7 +3279,7 @@ impl P256BindingSinkFixedProviderV1 {
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256BindingSinkRowsV1<'a> {
-    trace: &'a P256ExternalBindingTraceV1,
+    trace: &'a ExternalSink,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -3330,9 +3289,9 @@ impl<'a> P256BindingSinkRowsV1<'a> {
         trace: &'a P256ExternalBindingTraceV1,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
         if trace.rows.len() != p256_external_binding_rows_v1(trace.role)
-            || trace.rows.len() > P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1
+            || trace.rows.len() > SINK_TRACE_ROWS
         {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self { trace })
     }
@@ -3342,10 +3301,10 @@ impl<'a> P256BindingSinkRowsV1<'a> {
         self,
         row: usize,
     ) -> Result<[F; P256_BINDING_SINK_BASE_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        if row >= P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+        if row >= SINK_TRACE_ROWS {
+            return Err(Topology);
         }
-        let mut base = [F::ZERO; P256_BINDING_SINK_BASE_WIDTH_V1];
+        let mut base = [F::ZERO; SINK_BASE_WIDTH];
         if let Some(source) = self.trace.rows.get(row) {
             base[..P256_EXTERNAL_BINDINGS_PER_ROW_V1].copy_from_slice(&source.writer_cells);
             base[P256_EXTERNAL_BINDINGS_PER_ROW_V1..2 * P256_EXTERNAL_BINDINGS_PER_ROW_V1]
@@ -3375,22 +3334,17 @@ impl<'a> P256BindingSinkRowsV1<'a> {
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.base_row_v1(row),
-        )
+        fill_row_column(SINK_TRACE_ROWS, column, output, |row| self.base_row_v1(row))
     }
 }
 
 /// Integrated binding-sink base/aux stream.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256BindingSinkAggregateStreamV1<'a> {
-    rows: P256BindingSinkRowsV1<'a>,
-    fixed: P256BindingSinkFixedProviderV1,
+    rows: BindingRows<'a>,
+    fixed: FixedProvider,
     sink: Option<P256CrossTraceSinkStreamV1<'a>>,
-    terminal: [F; P256_CROSS_TRACE_LANES_V1],
+    terminal: [F; CROSS_LANES],
     optional_certificate: bool,
 }
 
@@ -3403,13 +3357,13 @@ impl<'a> P256BindingSinkAggregateStreamV1<'a> {
         optional_certificate: bool,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
         if optional_certificate && trace.role != P256EcdsaRoleV1::CertificateOrCrl {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let sink = build_zk_x509_p256_cross_trace_sink_v1(trace, challenges)?;
         let terminal = sink.terminal_v1();
         Ok(Self {
-            rows: P256BindingSinkRowsV1::new_v1(trace)?,
-            fixed: P256BindingSinkFixedProviderV1::new_with_optional_certificate_v1(
+            rows: BindingRows::new_v1(trace)?,
+            fixed: FixedProvider::new_with_optional_certificate_v1(
                 trace.role,
                 optional_certificate,
             )?,
@@ -3426,7 +3380,7 @@ impl<'a> P256BindingSinkAggregateStreamV1<'a> {
         Ok(self
             .sink
             .as_mut()
-            .ok_or(P256AggregateAdapterErrorV1::Challenge)?
+            .ok_or(Challenge)?
             .next_row_v1()?
             .map(flatten_regular_aux_v1))
     }
@@ -3441,21 +3395,11 @@ impl<'a> P256BindingSinkAggregateStreamV1<'a> {
         let mut replay = Self {
             rows: self.rows,
             fixed: self.fixed.clone(),
-            sink: Some(
-                self.sink
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Challenge)?
-                    .replay_v1(),
-            ),
+            sink: Some(self.sink.as_ref().ok_or(Challenge)?.replay_v1()),
             terminal: self.terminal,
             optional_certificate: self.optional_certificate,
         };
-        fill_aggregate_aux_column_v1(
-            P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            || replay.next_aux_row_v1(),
-        )
+        fill_aux_column(SINK_TRACE_ROWS, column, output, || replay.next_aux_row_v1())
     }
 
     /// Independent sink terminal.
@@ -3483,7 +3427,7 @@ impl Drop for P256BindingSinkAggregateStreamV1<'_> {
     }
 }
 
-fn sink_sources_from_opened_base_v1(base: &[F; P256_BINDING_SINK_BASE_WIDTH_V1]) -> [F; 6] {
+fn sink_sources_from_opened_base_v1(base: &[F; SINK_BASE_WIDTH]) -> [F; 6] {
     core::array::from_fn(|event| {
         let slot = event / 2;
         if event.is_multiple_of(2) {
@@ -3503,7 +3447,7 @@ pub(crate) fn evaluate_p256_binding_sink_aggregate_residues_v1(
     fixed: &[F; P256_BINDING_SINK_FIXED_WIDTH_V1],
     challenges: P256CrossTraceChallengesV1,
 ) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
-    let events: [P256CrossTraceEventFixedV1; 6] = core::array::from_fn(|slot| {
+    let events: [CrossEvent; 6] = core::array::from_fn(|slot| {
         let offset = SINK_EVENTS_FIXED + slot * CROSS_EVENT_FIXED_WIDTH;
         decode_cross_event_v1(&fixed[offset..offset + CROSS_EVENT_FIXED_WIDTH])
     });
@@ -3511,13 +3455,13 @@ pub(crate) fn evaluate_p256_binding_sink_aggregate_residues_v1(
         &fixed[SINK_BOUNDARY_FIXED..SINK_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     let sources = sink_sources_from_opened_base_v1(current);
-    let mut residues = evaluate_compact_cross_residues_v1(
+    let mut residues = evaluate_cross_residues(
         &events,
         &sources,
         boundary,
         current_aux,
         next_aux,
-        [F::ONE; P256_CROSS_TRACE_LANES_V1],
+        [F::ONE; CROSS_LANES],
         challenges,
     )?;
     for slot in 0..P256_EXTERNAL_BINDINGS_PER_ROW_V1 {
@@ -3572,7 +3516,7 @@ pub(crate) fn evaluate_p256_binding_sink_aggregate_residues_v1(
     residues.push(byte_gate.mul(real.sub(packed_real)));
     residues.push(byte_gate.mul(selected.sub(packed_selected)));
     if residues.len() != P256_BINDING_SINK_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -3612,7 +3556,7 @@ pub(crate) fn evaluate_p256_scalar_bit_bus_aggregate_residues_v1(
         challenges,
     )?;
     if residues.len() != P256_SCALAR_BIT_BUS_STARK_CONSTRAINT_COUNT_V1 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(residues)
 }
@@ -3626,8 +3570,8 @@ pub(crate) fn evaluate_p256_scalar_source_terminal_openings_v1(
     bus: [[F; P256_SCALAR_BIT_BUS_LANES_V1]; 2],
 ) -> [F; 2 * P256_SCALAR_BIT_BUS_LANES_V1] {
     core::array::from_fn(|index| {
-        let lane = index % P256_SCALAR_BIT_BUS_LANES_V1;
-        if index < P256_SCALAR_BIT_BUS_LANES_V1 {
+        let lane = index % SCALAR_LANES;
+        if index < SCALAR_LANES {
             bus_last_active_selector.mul(arithmetic_source[lane].sub(bus[0][lane]))
         } else {
             bus_last_active_selector.mul(window_source[lane].sub(bus[1][lane]))
@@ -3658,7 +3602,7 @@ pub(crate) enum P256MainAdapterV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct P256MainRegistrationV1 {
     signature: u8,
-    adapter: P256MainAdapterV1,
+    adapter: MainAdapter,
     local_instance: u8,
 }
 
@@ -3670,24 +3614,21 @@ impl P256MainRegistrationV1 {
         local_instance: usize,
     ) -> Result<Self, P256AggregateAdapterErrorV1> {
         if signature >= P256_X5S1_SIGNATURES_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let valid_local = match adapter {
-            P256MainAdapterV1::ValueBus | P256MainAdapterV1::Reduction => local_instance < 2,
+            MainAdapter::ValueBus | MainAdapter::Reduction => local_instance < 2,
             _ => local_instance == 0,
         };
         if !valid_local
-            || (adapter == P256MainAdapterV1::WalletLowS
-                && signature != P256_X5S1_SIGNATURES_V1 - 1)
+            || (adapter == MainAdapter::WalletLowS && signature != P256_X5S1_SIGNATURES_V1 - 1)
         {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self {
-            signature: u8::try_from(signature)
-                .map_err(|_| P256AggregateAdapterErrorV1::Resource)?,
+            signature: u8::try_from(signature).map_err(|_| Resource)?,
             adapter,
-            local_instance: u8::try_from(local_instance)
-                .map_err(|_| P256AggregateAdapterErrorV1::Resource)?,
+            local_instance: u8::try_from(local_instance).map_err(|_| Resource)?,
         })
     }
 
@@ -3720,55 +3661,55 @@ impl P256MainRegistrationV1 {
         self,
     ) -> Result<P256MainAdapterShapeV1, P256AggregateAdapterErrorV1> {
         let shape = match (self.adapter, self.local_instance) {
-            (P256MainAdapterV1::ValueBus, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::ValueBus, 0) => P256MainAdapterShapeV1 {
+                trace_size: VALUE_TRACE_ROWS,
                 base_width: P256_VALUE_BUS_STARK_BASE_WIDTH_V1,
-                aux_width: P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1,
-                fixed_width: P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1,
+                aux_width: VALUE_EXECUTION_AUX_WIDTH,
+                fixed_width: VALUE_EXECUTION_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::ValueBus, 1) => P256MainAdapterShapeV1 {
-                trace_size: P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::ValueBus, 1) => P256MainAdapterShapeV1 {
+                trace_size: VALUE_TRACE_ROWS,
                 base_width: P256_VALUE_BUS_STARK_BASE_WIDTH_V1,
                 aux_width: P256_VALUE_BUS_STARK_AUX_WIDTH_V1,
                 fixed_width: P256_VALUE_BUS_STARK_FIXED_WIDTH_V1,
             },
-            (P256MainAdapterV1::Arithmetic, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::Arithmetic, 0) => P256MainAdapterShapeV1 {
+                trace_size: ARITHMETIC_TRACE_ROWS,
                 base_width: P256_ARITHMETIC_BASE_WIDTH_V1,
-                aux_width: P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1,
-                fixed_width: P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1,
+                aux_width: ARITHMETIC_AUX_WIDTH,
+                fixed_width: ARITHMETIC_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::WindowBatch, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_WINDOW_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::WindowBatch, 0) => P256MainAdapterShapeV1 {
+                trace_size: WINDOW_TRACE_ROWS,
                 base_width: P256_WINDOW_BASE_WIDTH_V1,
-                aux_width: P256_WINDOW_AGGREGATE_AUX_WIDTH_V1,
-                fixed_width: P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1,
+                aux_width: WINDOW_AUX_WIDTH,
+                fixed_width: WINDOW_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::Reduction, 0 | 1) => P256MainAdapterShapeV1 {
-                trace_size: P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::Reduction, 0 | 1) => P256MainAdapterShapeV1 {
+                trace_size: REDUCTION_TRACE_ROWS,
                 base_width: P256_REDUCTION_BASE_WIDTH_V1,
-                aux_width: P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1,
-                fixed_width: P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1,
+                aux_width: REDUCTION_AUX_WIDTH,
+                fixed_width: REDUCTION_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::WalletLowS, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_LOW_S_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::WalletLowS, 0) => P256MainAdapterShapeV1 {
+                trace_size: LOW_S_TRACE_ROWS,
                 base_width: P256_LOW_S_BASE_WIDTH_V1,
-                aux_width: P256_LOW_S_AGGREGATE_AUX_WIDTH_V1,
-                fixed_width: P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1,
+                aux_width: LOW_S_AUX_WIDTH,
+                fixed_width: LOW_S_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::BindingSink, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-                base_width: P256_BINDING_SINK_BASE_WIDTH_V1,
+            (MainAdapter::BindingSink, 0) => P256MainAdapterShapeV1 {
+                trace_size: SINK_TRACE_ROWS,
+                base_width: SINK_BASE_WIDTH,
                 aux_width: P256_CROSS_TRACE_SINK_AUX_WIDTH_V1,
-                fixed_width: P256_BINDING_SINK_FIXED_WIDTH_V1,
+                fixed_width: SINK_FIXED_WIDTH,
             },
-            (P256MainAdapterV1::ScalarBitBus, 0) => P256MainAdapterShapeV1 {
-                trace_size: P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_SIZE_V1,
+            (MainAdapter::ScalarBitBus, 0) => P256MainAdapterShapeV1 {
+                trace_size: SCALAR_TRACE_ROWS,
                 base_width: P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1,
                 aux_width: P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1,
                 fixed_width: P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1,
             },
-            _ => return Err(P256AggregateAdapterErrorV1::Topology),
+            _ => return Err(Topology),
         };
         Ok(shape)
     }
@@ -3787,40 +3728,39 @@ pub(crate) struct P256MainAdapterShapeV1 {
     pub(crate) fixed_width: usize,
 }
 
-fn canonical_p256_main_registrations_v1()
--> Result<Vec<P256MainRegistrationV1>, P256AggregateAdapterErrorV1> {
+fn canonical_p256_main_registrations_v1() -> Result<Vec<MainRegistration>, AdapterError> {
     let mut registrations = Vec::new();
     registrations
         .try_reserve_exact(
             P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 * 8 + P256_X5S1_WALLET_SIGNATURES_V1 * 9,
         )
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+        .map_err(|_| Resource)?;
     for signature in 0..P256_X5S1_SIGNATURES_V1 {
         for (adapter, local) in [
-            (P256MainAdapterV1::ValueBus, 0),
-            (P256MainAdapterV1::ValueBus, 1),
-            (P256MainAdapterV1::Arithmetic, 0),
-            (P256MainAdapterV1::WindowBatch, 0),
-            (P256MainAdapterV1::Reduction, 0),
-            (P256MainAdapterV1::Reduction, 1),
+            (MainAdapter::ValueBus, 0),
+            (MainAdapter::ValueBus, 1),
+            (MainAdapter::Arithmetic, 0),
+            (MainAdapter::WindowBatch, 0),
+            (MainAdapter::Reduction, 0),
+            (MainAdapter::Reduction, 1),
         ] {
-            registrations.push(P256MainRegistrationV1::new_v1(signature, adapter, local)?);
+            registrations.push(MainRegistration::new_v1(signature, adapter, local)?);
         }
         if signature == P256_X5S1_SIGNATURES_V1 - 1 {
-            registrations.push(P256MainRegistrationV1::new_v1(
+            registrations.push(MainRegistration::new_v1(
                 signature,
-                P256MainAdapterV1::WalletLowS,
+                MainAdapter::WalletLowS,
                 0,
             )?);
         }
-        registrations.push(P256MainRegistrationV1::new_v1(
+        registrations.push(MainRegistration::new_v1(
             signature,
-            P256MainAdapterV1::BindingSink,
+            MainAdapter::BindingSink,
             0,
         )?);
-        registrations.push(P256MainRegistrationV1::new_v1(
+        registrations.push(MainRegistration::new_v1(
             signature,
-            P256MainAdapterV1::ScalarBitBus,
+            MainAdapter::ScalarBitBus,
             0,
         )?);
     }
@@ -3832,18 +3772,16 @@ pub(crate) fn validate_p256_main_registration_order_v1(
     registrations: &[P256MainRegistrationV1],
 ) -> Result<(), P256AggregateAdapterErrorV1> {
     if registrations != canonical_p256_main_registrations_v1()? {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     Ok(())
 }
 
 fn p256_main_owned_fixed_row_v1<const WIDTH: usize>(
     row: [F; WIDTH],
-) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
+) -> Result<Vec<F>, AdapterError> {
     let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(WIDTH)
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+    owned.try_reserve_exact(WIDTH).map_err(|_| Resource)?;
     owned.extend_from_slice(&row);
     Ok(owned)
 }
@@ -3854,7 +3792,7 @@ struct P256MainArithmeticFixedSourceV1 {
 }
 
 impl P256MainArithmeticFixedSourceV1 {
-    fn new_v1(role: P256EcdsaRoleV1) -> Result<Self, P256AggregateAdapterErrorV1> {
+    fn new_v1(role: P256EcdsaRoleV1) -> Result<Self, AdapterError> {
         let topology = verifier_topology_v1(role)?;
         let arithmetic_topology = topology
             .linked_operations
@@ -3865,34 +3803,31 @@ impl P256MainArithmeticFixedSourceV1 {
             })
             .collect::<Vec<_>>();
         if arithmetic_topology.len() != P256_ARITHMETIC_OPERATIONS_V1 {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         Ok(Self {
             fixed: P256ArithmeticStarkFixedProviderV1::new_v1(
                 &arithmetic_topology,
-                P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
+                ARITHMETIC_TRACE_ROWS,
             )?,
         })
     }
 
-    fn row_v1(
-        &self,
-        row: usize,
-    ) -> Result<[F; P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-        let mut fixed = [F::ZERO; P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1];
+    fn row_v1(&self, row: usize) -> Result<[F; ARITHMETIC_FIXED_WIDTH], AdapterError> {
+        let mut fixed = [F::ZERO; ARITHMETIC_FIXED_WIDTH];
         fixed[..P256_ARITHMETIC_STARK_FIXED_WIDTH_V1].copy_from_slice(&self.fixed.row_v1(row)?);
         for (slot, event) in arithmetic_scalar_events_v1(row)?.into_iter().enumerate() {
             let start = ARITHMETIC_SCALAR_FIXED + slot * SCALAR_EVENT_FIXED_WIDTH;
             encode_scalar_event_v1(event, &mut fixed[start..start + SCALAR_EVENT_FIXED_WIDTH]);
         }
         encode_boundary_v1(
-            P256CrossTraceBoundaryFixedV1::for_row(row, P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1)?,
+            CrossBoundary::for_row(row, ARITHMETIC_TRACE_ROWS)?,
             &mut fixed
                 [ARITHMETIC_BOUNDARY_FIXED..ARITHMETIC_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
         );
         for (slot, event) in arithmetic_value_copy_events_v1(
             row,
-            P256_ARITHMETIC_OPERATIONS_V1 * P256_ARITHMETIC_ROWS_PER_OPERATION_V1,
+            P256_ARITHMETIC_OPERATIONS_V1 * ARITHMETIC_ROWS_PER_OP,
         )?
         .into_iter()
         .enumerate()
@@ -3904,32 +3839,25 @@ impl P256MainArithmeticFixedSourceV1 {
             );
         }
         encode_boundary_v1(
-            P256CrossTraceBoundaryFixedV1::for_row(row, P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1)?,
+            CrossBoundary::for_row(row, ARITHMETIC_TRACE_ROWS)?,
             &mut fixed[ARITHMETIC_VALUE_COPY_BOUNDARY_FIXED..],
         );
         Ok(fixed)
     }
 
     #[cfg(any(test, feature = "privacy-release-evidence"))]
-    fn fill_fixed_column_v1(
-        &self,
-        column: usize,
-        output: &mut [F],
-    ) -> Result<(), P256AggregateAdapterErrorV1> {
-        fill_aggregate_row_column_v1(
-            P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-            column,
-            output,
-            |row| self.row_v1(row),
-        )
+    fn fill_fixed_column_v1(&self, column: usize, output: &mut [F]) -> Result<(), AdapterError> {
+        fill_row_column(ARITHMETIC_TRACE_ROWS, column, output, |row| {
+            self.row_v1(row)
+        })
     }
 }
 
 fn p256_main_window_fixed_row_v1(
     provider: P256WindowBatchStarkFixedProviderV1,
     row: usize,
-) -> Result<[F; P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-    let mut fixed = [F::ZERO; P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1];
+) -> Result<[F; WINDOW_FIXED_WIDTH], AdapterError> {
+    let mut fixed = [F::ZERO; WINDOW_FIXED_WIDTH];
     fixed[..P256_WINDOW_STARK_FIXED_WIDTH_V1].copy_from_slice(&provider.row_v1(row)?);
     for (slot, event) in window_cross_events_v1(row)?.into_iter().enumerate() {
         let start = WINDOW_CROSS_FIXED + slot * CROSS_EVENT_FIXED_WIDTH;
@@ -3944,18 +3872,18 @@ fn p256_main_window_fixed_row_v1(
         fixed[WINDOW_SCALAR_BIT_SELECTORS_FIXED + local] = F::ONE;
     }
     encode_boundary_v1(
-        P256CrossTraceBoundaryFixedV1::for_row(row, P256_WINDOW_AGGREGATE_TRACE_SIZE_V1)?,
+        CrossBoundary::for_row(row, WINDOW_TRACE_ROWS)?,
         &mut fixed[WINDOW_BOUNDARY_FIXED..WINDOW_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     Ok(fixed)
 }
 
 fn p256_main_reduction_fixed_row_v1(
-    provider: P256ComparisonStarkFixedProviderV1,
-    role: P256ReductionAggregateRoleV1,
+    provider: ComparisonFixed,
+    role: ReductionRole,
     row: usize,
-) -> Result<[F; P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-    let mut fixed = [F::ZERO; P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1];
+) -> Result<[F; REDUCTION_FIXED_WIDTH], AdapterError> {
+    let mut fixed = [F::ZERO; REDUCTION_FIXED_WIDTH];
     fixed[..P256_REDUCTION_STARK_FIXED_WIDTH_V1].copy_from_slice(&provider.row_v1(row)?);
     for (slot, event) in reduction_cross_events_v1(role, row)?
         .into_iter()
@@ -3965,24 +3893,24 @@ fn p256_main_reduction_fixed_row_v1(
         encode_cross_event_v1(event, &mut fixed[start..start + CROSS_EVENT_FIXED_WIDTH]);
     }
     encode_boundary_v1(
-        P256CrossTraceBoundaryFixedV1::for_row(row, P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1)?,
+        CrossBoundary::for_row(row, REDUCTION_TRACE_ROWS)?,
         &mut fixed[REDUCTION_BOUNDARY_FIXED..REDUCTION_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     Ok(fixed)
 }
 
 fn p256_main_low_s_fixed_row_v1(
-    provider: P256ComparisonStarkFixedProviderV1,
+    provider: ComparisonFixed,
     row: usize,
-) -> Result<[F; P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1], P256AggregateAdapterErrorV1> {
-    let mut fixed = [F::ZERO; P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1];
+) -> Result<[F; LOW_S_FIXED_WIDTH], AdapterError> {
+    let mut fixed = [F::ZERO; LOW_S_FIXED_WIDTH];
     fixed[..P256_LOW_S_STARK_FIXED_WIDTH_V1].copy_from_slice(&provider.row_v1(row)?);
     encode_cross_event_v1(
         low_s_cross_event_v1(row)?,
         &mut fixed[LOW_S_CROSS_FIXED..LOW_S_BOUNDARY_FIXED],
     );
     encode_boundary_v1(
-        P256CrossTraceBoundaryFixedV1::for_row(row, P256_LOW_S_AGGREGATE_TRACE_SIZE_V1)?,
+        CrossBoundary::for_row(row, LOW_S_TRACE_ROWS)?,
         &mut fixed[LOW_S_BOUNDARY_FIXED..LOW_S_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     Ok(fixed)
@@ -3991,7 +3919,7 @@ fn p256_main_low_s_fixed_row_v1(
 fn p256_main_value_fixed_source_v1(
     role: P256EcdsaRoleV1,
     endpoint: P256ValueBusStarkEndpointV1,
-) -> Result<P256ValueBusStarkFixedProviderV1, P256AggregateAdapterErrorV1> {
+) -> Result<P256ValueBusStarkFixedProviderV1, AdapterError> {
     let topology = verifier_topology_v1(role)?;
     Ok(P256ValueBusStarkFixedProviderV1::new_v1(
         endpoint,
@@ -3999,7 +3927,7 @@ fn p256_main_value_fixed_source_v1(
         &topology.linked_operations,
         &topology.equalities,
         &topology.boolean_bridges,
-        P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
+        VALUE_TRACE_ROWS,
     )?)
 }
 
@@ -4012,18 +3940,18 @@ fn p256_main_value_fixed_source_v1(
 /// sole optional-certificate sink at signature two.
 #[derive(Clone, Debug)]
 pub(crate) struct P256MainVerifierFixedSourceV1 {
-    certificate_execution: P256ValueExecutionAggregateFixedProviderV1,
+    certificate_execution: ExecutionFixed,
     certificate_sorted: P256ValueBusStarkFixedProviderV1,
     certificate_arithmetic: P256MainArithmeticFixedSourceV1,
-    wallet_execution: P256ValueExecutionAggregateFixedProviderV1,
+    wallet_execution: ExecutionFixed,
     wallet_sorted: P256ValueBusStarkFixedProviderV1,
     wallet_arithmetic: P256MainArithmeticFixedSourceV1,
     window: P256WindowBatchStarkFixedProviderV1,
-    reduction: P256ComparisonStarkFixedProviderV1,
-    low_s: P256ComparisonStarkFixedProviderV1,
-    certificate_sink: P256BindingSinkFixedProviderV1,
-    optional_certificate_sink: P256BindingSinkFixedProviderV1,
-    wallet_sink: P256BindingSinkFixedProviderV1,
+    reduction: ComparisonFixed,
+    low_s: ComparisonFixed,
+    certificate_sink: FixedProvider,
+    optional_certificate_sink: FixedProvider,
+    wallet_sink: FixedProvider,
     scalar: super::p256_scalar_bit_bus::P256ScalarBitBusStarkFixedProviderV1,
 }
 
@@ -4031,9 +3959,7 @@ impl P256MainVerifierFixedSourceV1 {
     /// Compile all verifier-owned schedules once.
     pub(crate) fn new_v1() -> Result<Self, P256AggregateAdapterErrorV1> {
         Ok(Self {
-            certificate_execution: P256ValueExecutionAggregateFixedProviderV1::new_v1(
-                P256EcdsaRoleV1::CertificateOrCrl,
-            )?,
+            certificate_execution: ExecutionFixed::new_v1(P256EcdsaRoleV1::CertificateOrCrl)?,
             certificate_sorted: p256_main_value_fixed_source_v1(
                 P256EcdsaRoleV1::CertificateOrCrl,
                 P256ValueBusStarkEndpointV1::Sorted,
@@ -4041,9 +3967,7 @@ impl P256MainVerifierFixedSourceV1 {
             certificate_arithmetic: P256MainArithmeticFixedSourceV1::new_v1(
                 P256EcdsaRoleV1::CertificateOrCrl,
             )?,
-            wallet_execution: P256ValueExecutionAggregateFixedProviderV1::new_v1(
-                P256EcdsaRoleV1::WalletOwnership,
-            )?,
+            wallet_execution: ExecutionFixed::new_v1(P256EcdsaRoleV1::WalletOwnership)?,
             wallet_sorted: p256_main_value_fixed_source_v1(
                 P256EcdsaRoleV1::WalletOwnership,
                 P256ValueBusStarkEndpointV1::Sorted,
@@ -4051,31 +3975,22 @@ impl P256MainVerifierFixedSourceV1 {
             wallet_arithmetic: P256MainArithmeticFixedSourceV1::new_v1(
                 P256EcdsaRoleV1::WalletOwnership,
             )?,
-            window: P256WindowBatchStarkFixedProviderV1::new_v1(
-                P256_WINDOW_AGGREGATE_TRACE_SIZE_V1,
-            )?,
-            reduction: P256ComparisonStarkFixedProviderV1::reduction_v1(
-                P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-            )?,
-            low_s: P256ComparisonStarkFixedProviderV1::low_s_v1(
-                P256_LOW_S_AGGREGATE_TRACE_SIZE_V1,
-            )?,
-            certificate_sink: P256BindingSinkFixedProviderV1::new_v1(
+            window: P256WindowBatchStarkFixedProviderV1::new_v1(WINDOW_TRACE_ROWS)?,
+            reduction: ComparisonFixed::reduction_v1(REDUCTION_TRACE_ROWS)?,
+            low_s: ComparisonFixed::low_s_v1(LOW_S_TRACE_ROWS)?,
+            certificate_sink: FixedProvider::new_v1(P256EcdsaRoleV1::CertificateOrCrl)?,
+            optional_certificate_sink: FixedProvider::new_with_optional_certificate_v1(
                 P256EcdsaRoleV1::CertificateOrCrl,
+                true,
             )?,
-            optional_certificate_sink:
-                P256BindingSinkFixedProviderV1::new_with_optional_certificate_v1(
-                    P256EcdsaRoleV1::CertificateOrCrl,
-                    true,
-                )?,
-            wallet_sink: P256BindingSinkFixedProviderV1::new_v1(P256EcdsaRoleV1::WalletOwnership)?,
+            wallet_sink: FixedProvider::new_v1(P256EcdsaRoleV1::WalletOwnership)?,
             scalar: super::p256_scalar_bit_bus::P256ScalarBitBusStarkFixedProviderV1::new_v1(
-                P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_SIZE_V1,
+                SCALAR_TRACE_ROWS,
             )?,
         })
     }
 
-    fn execution_v1(&self, role: P256EcdsaRoleV1) -> &P256ValueExecutionAggregateFixedProviderV1 {
+    fn execution_v1(&self, role: P256EcdsaRoleV1) -> &ExecutionFixed {
         match role {
             P256EcdsaRoleV1::CertificateOrCrl => &self.certificate_execution,
             P256EcdsaRoleV1::WalletOwnership => &self.wallet_execution,
@@ -4096,7 +4011,7 @@ impl P256MainVerifierFixedSourceV1 {
         }
     }
 
-    fn sink_v1(&self, registration: P256MainRegistrationV1) -> &P256BindingSinkFixedProviderV1 {
+    fn sink_v1(&self, registration: MainRegistration) -> &FixedProvider {
         if registration.signature_v1() == 2 {
             &self.optional_certificate_sink
         } else {
@@ -4110,43 +4025,43 @@ impl P256MainVerifierFixedSourceV1 {
     /// Regenerate one verifier-owned fixed row for a canonical registration.
     pub(crate) fn fixed_row_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         row: usize,
     ) -> Result<Vec<F>, P256AggregateAdapterErrorV1> {
         match (registration.adapter_v1(), registration.local_instance_v1()) {
-            (P256MainAdapterV1::ValueBus, 0) => {
+            (MainAdapter::ValueBus, 0) => {
                 p256_main_owned_fixed_row_v1(self.execution_v1(registration.role_v1()).row_v1(row)?)
             }
-            (P256MainAdapterV1::ValueBus, 1) => {
+            (MainAdapter::ValueBus, 1) => {
                 p256_main_owned_fixed_row_v1(self.sorted_v1(registration.role_v1()).row_v1(row)?)
             }
-            (P256MainAdapterV1::Arithmetic, 0) => p256_main_owned_fixed_row_v1(
+            (MainAdapter::Arithmetic, 0) => p256_main_owned_fixed_row_v1(
                 self.arithmetic_v1(registration.role_v1()).row_v1(row)?,
             ),
-            (P256MainAdapterV1::WindowBatch, 0) => {
+            (MainAdapter::WindowBatch, 0) => {
                 p256_main_owned_fixed_row_v1(p256_main_window_fixed_row_v1(self.window, row)?)
             }
-            (P256MainAdapterV1::Reduction, local @ 0..=1) => {
+            (MainAdapter::Reduction, local @ 0..=1) => {
                 p256_main_owned_fixed_row_v1(p256_main_reduction_fixed_row_v1(
                     self.reduction,
                     if local == 0 {
-                        P256ReductionAggregateRoleV1::Digest
+                        ReductionRole::Digest
                     } else {
-                        P256ReductionAggregateRoleV1::ResultX
+                        ReductionRole::ResultX
                     },
                     row,
                 )?)
             }
-            (P256MainAdapterV1::WalletLowS, 0) => {
+            (MainAdapter::WalletLowS, 0) => {
                 p256_main_owned_fixed_row_v1(p256_main_low_s_fixed_row_v1(self.low_s, row)?)
             }
-            (P256MainAdapterV1::BindingSink, 0) => {
+            (MainAdapter::BindingSink, 0) => {
                 p256_main_owned_fixed_row_v1(self.sink_v1(registration).row_v1(row)?)
             }
-            (P256MainAdapterV1::ScalarBitBus, 0) => {
+            (MainAdapter::ScalarBitBus, 0) => {
                 p256_main_owned_fixed_row_v1(self.scalar.fixed_row_v1(row)?)
             }
-            _ => Err(P256AggregateAdapterErrorV1::Topology),
+            _ => Err(Topology),
         }
     }
 
@@ -4154,96 +4069,85 @@ impl P256MainVerifierFixedSourceV1 {
     #[cfg(test)]
     pub(crate) fn fixed_cell_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         row: usize,
         column: usize,
     ) -> Result<F, P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if row >= shape.trace_size || column >= shape.fixed_width {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         self.fixed_row_v1(registration, row)?
             .get(column)
             .copied()
-            .ok_or(P256AggregateAdapterErrorV1::Topology)
+            .ok_or(Topology)
     }
 
     /// Replay one complete verifier-owned fixed column transactionally.
     #[cfg(any(test, feature = "privacy-release-evidence"))]
     pub(crate) fn fill_fixed_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.fixed_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         match (registration.adapter_v1(), registration.local_instance_v1()) {
-            (P256MainAdapterV1::ValueBus, 0) => self
+            (MainAdapter::ValueBus, 0) => self
                 .execution_v1(registration.role_v1())
                 .fill_fixed_column_v1(column, output),
-            (P256MainAdapterV1::ValueBus, 1) => {
+            (MainAdapter::ValueBus, 1) => {
                 let fixed = self.sorted_v1(registration.role_v1());
-                fill_aggregate_row_column_v1::<P256_VALUE_BUS_STARK_FIXED_WIDTH_V1>(
+                fill_row_column::<P256_VALUE_BUS_STARK_FIXED_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
                     |row| Ok(fixed.row_v1(row)?),
                 )
             }
-            (P256MainAdapterV1::Arithmetic, 0) => self
+            (MainAdapter::Arithmetic, 0) => self
                 .arithmetic_v1(registration.role_v1())
                 .fill_fixed_column_v1(column, output),
-            (P256MainAdapterV1::WindowBatch, 0) => {
-                fill_aggregate_row_column_v1::<P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1>(
-                    shape.trace_size,
-                    column,
-                    output,
-                    |row| p256_main_window_fixed_row_v1(self.window, row),
-                )
+            (MainAdapter::WindowBatch, 0) => {
+                fill_row_column::<WINDOW_FIXED_WIDTH>(shape.trace_size, column, output, |row| {
+                    p256_main_window_fixed_row_v1(self.window, row)
+                })
             }
-            (P256MainAdapterV1::Reduction, local @ 0..=1) => {
-                fill_aggregate_row_column_v1::<P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1>(
-                    shape.trace_size,
-                    column,
-                    output,
-                    |row| {
-                        p256_main_reduction_fixed_row_v1(
-                            self.reduction,
-                            if local == 0 {
-                                P256ReductionAggregateRoleV1::Digest
-                            } else {
-                                P256ReductionAggregateRoleV1::ResultX
-                            },
-                            row,
-                        )
-                    },
-                )
+            (MainAdapter::Reduction, local @ 0..=1) => {
+                fill_row_column::<REDUCTION_FIXED_WIDTH>(shape.trace_size, column, output, |row| {
+                    p256_main_reduction_fixed_row_v1(
+                        self.reduction,
+                        if local == 0 {
+                            ReductionRole::Digest
+                        } else {
+                            ReductionRole::ResultX
+                        },
+                        row,
+                    )
+                })
             }
-            (P256MainAdapterV1::WalletLowS, 0) => {
-                fill_aggregate_row_column_v1::<P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1>(
-                    shape.trace_size,
-                    column,
-                    output,
-                    |row| p256_main_low_s_fixed_row_v1(self.low_s, row),
-                )
+            (MainAdapter::WalletLowS, 0) => {
+                fill_row_column::<LOW_S_FIXED_WIDTH>(shape.trace_size, column, output, |row| {
+                    p256_main_low_s_fixed_row_v1(self.low_s, row)
+                })
             }
-            (P256MainAdapterV1::BindingSink, 0) => self
+            (MainAdapter::BindingSink, 0) => self
                 .sink_v1(registration)
                 .fill_fixed_column_v1(column, output),
-            (P256MainAdapterV1::ScalarBitBus, 0) => self
+            (MainAdapter::ScalarBitBus, 0) => self
                 .scalar
                 .fill_fixed_column_v1(column, output)
                 .map_err(P256AggregateAdapterErrorV1::from),
-            _ => Err(P256AggregateAdapterErrorV1::Topology),
+            _ => Err(Topology),
         }
     }
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_main_arithmetic_trace_v1(trace: &mut ZkX509P256ArithmeticTraceV1) {
+fn zeroize_main_arithmetic_trace_v1(trace: &mut ArithmeticTrace) {
     for row in &mut trace.base {
         row.fill(F::ZERO);
     }
@@ -4252,7 +4156,7 @@ fn zeroize_main_arithmetic_trace_v1(trace: &mut ZkX509P256ArithmeticTraceV1) {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_main_window_batch_v1(trace: &mut P256WindowBatchStarkTraceV1) {
+fn zeroize_main_window_batch_v1(trace: &mut WindowTrace) {
     for row in &mut trace.base {
         row.fill(F::ZERO);
     }
@@ -4277,16 +4181,16 @@ impl Drop for P256MainWindowInputGuardV1 {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-struct P256MainArithmeticGuardV1(Option<ZkX509P256ArithmeticTraceV1>);
+struct P256MainArithmeticGuardV1(Option<ArithmeticTrace>);
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainArithmeticGuardV1 {
-    fn as_ref_v1(&self) -> Result<&ZkX509P256ArithmeticTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.as_ref().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn as_ref_v1(&self) -> Result<&ArithmeticTrace, AdapterError> {
+        self.0.as_ref().ok_or(Source)
     }
 
-    fn take_v1(&mut self) -> Result<ZkX509P256ArithmeticTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.take().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn take_v1(&mut self) -> Result<ArithmeticTrace, AdapterError> {
+        self.0.take().ok_or(Source)
     }
 }
 
@@ -4301,16 +4205,16 @@ impl Drop for P256MainArithmeticGuardV1 {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-struct P256MainWindowBatchGuardV1(Option<P256WindowBatchStarkTraceV1>);
+struct P256MainWindowBatchGuardV1(Option<WindowTrace>);
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainWindowBatchGuardV1 {
-    fn as_ref_v1(&self) -> Result<&P256WindowBatchStarkTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.as_ref().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn as_ref_v1(&self) -> Result<&WindowTrace, AdapterError> {
+        self.0.as_ref().ok_or(Source)
     }
 
-    fn take_v1(&mut self) -> Result<P256WindowBatchStarkTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.take().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn take_v1(&mut self) -> Result<WindowTrace, AdapterError> {
+        self.0.take().ok_or(Source)
     }
 }
 
@@ -4325,16 +4229,16 @@ impl Drop for P256MainWindowBatchGuardV1 {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-struct P256MainReductionGuardV1(Option<P256ReductionTraceV1>);
+struct P256MainReductionGuardV1(Option<ReductionTrace>);
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainReductionGuardV1 {
-    fn as_ref_v1(&self) -> Result<&P256ReductionTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.as_ref().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn as_ref_v1(&self) -> Result<&ReductionTrace, AdapterError> {
+        self.0.as_ref().ok_or(Source)
     }
 
-    fn take_v1(&mut self) -> Result<P256ReductionTraceV1, P256AggregateAdapterErrorV1> {
-        self.0.take().ok_or(P256AggregateAdapterErrorV1::Source)
+    fn take_v1(&mut self) -> Result<ReductionTrace, AdapterError> {
+        self.0.take().ok_or(Source)
     }
 }
 
@@ -4349,15 +4253,15 @@ impl Drop for P256MainReductionGuardV1 {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-struct P256MainLowSGuardV1(Option<P256LowSTraceV1>);
+struct P256MainLowSGuardV1(Option<LowSTrace>);
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainLowSGuardV1 {
-    fn as_ref_v1(&self) -> Option<&P256LowSTraceV1> {
+    fn as_ref_v1(&self) -> Option<&LowSTrace> {
         self.0.as_ref()
     }
 
-    fn take_v1(&mut self) -> Option<P256LowSTraceV1> {
+    fn take_v1(&mut self) -> Option<LowSTrace> {
         self.0.take()
     }
 }
@@ -4375,21 +4279,21 @@ impl Drop for P256MainLowSGuardV1 {
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct P256MainSignatureBaseV1 {
     role: P256EcdsaRoleV1,
-    value: Option<P256ValueBusBaseSourceV1>,
-    scalar: Option<P256ScalarBitBusBaseSourceV1>,
-    arithmetic: Option<ZkX509P256ArithmeticTraceV1>,
-    window: Option<P256WindowBatchStarkTraceV1>,
-    digest_reduction: Option<P256ReductionTraceV1>,
-    result_x_reduction: Option<P256ReductionTraceV1>,
-    low_s: Option<P256LowSTraceV1>,
-    sink: Option<P256ExternalBindingTraceV1>,
+    value: Option<ValueBaseSource>,
+    scalar: Option<ScalarBaseSource>,
+    arithmetic: Option<ArithmeticTrace>,
+    window: Option<WindowTrace>,
+    digest_reduction: Option<ReductionTrace>,
+    result_x_reduction: Option<ReductionTrace>,
+    low_s: Option<LowSTrace>,
+    sink: Option<ExternalSink>,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::fmt::Debug for P256MainSignatureBaseV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("P256MainSignatureBaseV1")
+            .debug_struct("SignatureBase")
             .field("role", &self.role)
             .field("private_material", &"<redacted>")
             .finish()
@@ -4402,38 +4306,37 @@ impl P256MainSignatureBaseV1 {
         signature: usize,
         material: &P256EcdsaTraceMaterialV1,
         optional_selection: P256OptionalCertificateSelectionV1,
-    ) -> Result<Self, P256AggregateAdapterErrorV1> {
+    ) -> Result<Self, AdapterError> {
         let expected_role = if signature < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
             P256EcdsaRoleV1::CertificateOrCrl
         } else if signature == P256_X5S1_SIGNATURES_V1 - 1 {
             P256EcdsaRoleV1::WalletOwnership
         } else {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         };
         if material.role != expected_role {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let topology = verifier_topology_v1(expected_role)?;
         material
             .validate_topology_v1(&topology)
             .map_err(|error| match error {
-                P256TraceCompilerErrorV1::Resource => P256AggregateAdapterErrorV1::Resource,
-                _ => P256AggregateAdapterErrorV1::Topology,
+                P256TraceCompilerErrorV1::Resource => Resource,
+                _ => Topology,
             })?;
         if material.reductions.len() != 2
             || (expected_role == P256EcdsaRoleV1::CertificateOrCrl && !material.low_s.is_empty())
             || (expected_role == P256EcdsaRoleV1::WalletOwnership && material.low_s.len() != 1)
         {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
 
-        let value = P256ValueBusBaseSourceV1::new_v1(material)
-            .map_err(P256AggregateAdapterErrorV1::from)?;
+        let value = ValueBaseSource::new_v1(material).map_err(P256AggregateAdapterErrorV1::from)?;
         if value.role_v1().map_err(P256AggregateAdapterErrorV1::from)? != expected_role {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
-        let mut sink = build_zk_x509_p256_external_binding_trace_v1(material, &value)
-            .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        let mut sink =
+            build_zk_x509_p256_external_binding_trace_v1(material, &value).map_err(|_| Topology)?;
         if signature == 2 {
             sink.bind_optional_certificate_selection_v1(
                 optional_selection,
@@ -4442,7 +4345,7 @@ impl P256MainSignatureBaseV1 {
                     .execution_endpoint_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?,
             )
-            .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+            .map_err(|_| Topology)?;
         }
 
         let mut arithmetic = P256MainArithmeticGuardV1(Some(
@@ -4450,42 +4353,35 @@ impl P256MainSignatureBaseV1 {
                 .build_arithmetic_trace_v1()
                 .map_err(P256AggregateAdapterErrorV1::from)?,
         ));
-        P256ArithmeticAggregateRowsV1::new_v1(expected_role, arithmetic.as_ref_v1()?)?;
+        ArithmeticRows::new_v1(expected_role, arithmetic.as_ref_v1()?)?;
         let mut window_inputs = Vec::new();
         window_inputs
             .try_reserve_exact(material.windows.len())
-            .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+            .map_err(|_| Resource)?;
         for window in &material.windows {
             window_inputs.push(window.trace.clone());
         }
         let window_inputs = P256MainWindowInputGuardV1(window_inputs);
-        let scalar =
-            P256ScalarBitBusBaseSourceV1::new_v1(&window_inputs.0, arithmetic.as_ref_v1()?)
-                .map_err(P256AggregateAdapterErrorV1::from)?;
+        let scalar = ScalarBaseSource::new_v1(&window_inputs.0, arithmetic.as_ref_v1()?)
+            .map_err(P256AggregateAdapterErrorV1::from)?;
         let mut window = P256MainWindowBatchGuardV1(Some(
             build_p256_window_batch_stark_trace_v1(&window_inputs.0)
                 .map_err(P256AggregateAdapterErrorV1::from)?,
         ));
-        P256WindowAggregateRowsV1::new_v1(window.as_ref_v1()?)?;
+        WindowRows::new_v1(window.as_ref_v1()?)?;
 
         let mut digest_reduction =
             P256MainReductionGuardV1(Some(material.reductions[0].trace.clone()));
         let mut result_x_reduction =
             P256MainReductionGuardV1(Some(material.reductions[1].trace.clone()));
-        P256ReductionAggregateRowsV1::new_v1(
-            P256ReductionAggregateRoleV1::Digest,
-            digest_reduction.as_ref_v1()?,
-        )?;
-        P256ReductionAggregateRowsV1::new_v1(
-            P256ReductionAggregateRoleV1::ResultX,
-            result_x_reduction.as_ref_v1()?,
-        )?;
+        ReductionRows::new_v1(ReductionRole::Digest, digest_reduction.as_ref_v1()?)?;
+        ReductionRows::new_v1(ReductionRole::ResultX, result_x_reduction.as_ref_v1()?)?;
         let mut low_s =
             P256MainLowSGuardV1(material.low_s.first().map(|binding| binding.trace.clone()));
         if let Some(low_s) = low_s.as_ref_v1() {
             P256LowSAggregateRowsV1::new_v1(expected_role, low_s)?;
         }
-        P256BindingSinkRowsV1::new_v1(&sink)?;
+        BindingRows::new_v1(&sink)?;
 
         let mut source = Self {
             role: expected_role,
@@ -4555,8 +4451,8 @@ impl Drop for P256MainSignatureBaseV1 {
 /// Pre-X5B1 capability for the exact five-signature P-256 MAIN set.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256MainBaseSourceV1 {
-    signatures: Option<[P256MainSignatureBaseV1; P256_X5S1_SIGNATURES_V1]>,
-    fixed: Option<P256MainVerifierFixedSourceV1>,
+    signatures: Option<[SignatureBase; P256_X5S1_SIGNATURES_V1]>,
+    fixed: Option<MainFixedSource>,
     bind_attempted: bool,
 }
 
@@ -4588,7 +4484,7 @@ impl P256MainBaseSourceV1 {
     fn from_materials_v1(
         materials: &[P256EcdsaTraceMaterialV1; P256_X5S1_SIGNATURES_V1],
         optional_selection: P256OptionalCertificateSelectionV1,
-    ) -> Result<Self, P256AggregateAdapterErrorV1> {
+    ) -> Result<Self, AdapterError> {
         for (signature, material) in materials.iter().enumerate() {
             let expected = if signature < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
                 P256EcdsaRoleV1::CertificateOrCrl
@@ -4596,21 +4492,21 @@ impl P256MainBaseSourceV1 {
                 P256EcdsaRoleV1::WalletOwnership
             };
             if material.role != expected {
-                return Err(P256AggregateAdapterErrorV1::Topology);
+                return Err(Topology);
             }
             material
                 .validate_topology_v1(&verifier_topology_v1(expected)?)
                 .map_err(|error| match error {
-                    P256TraceCompilerErrorV1::Resource => P256AggregateAdapterErrorV1::Resource,
-                    _ => P256AggregateAdapterErrorV1::Topology,
+                    P256TraceCompilerErrorV1::Resource => Resource,
+                    _ => Topology,
                 })?;
         }
         let mut signatures = Vec::new();
         signatures
             .try_reserve_exact(P256_X5S1_SIGNATURES_V1)
-            .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+            .map_err(|_| Resource)?;
         for (signature, material) in materials.iter().enumerate() {
-            signatures.push(P256MainSignatureBaseV1::new_v1(
+            signatures.push(SignatureBase::new_v1(
                 signature,
                 material,
                 optional_selection,
@@ -4618,10 +4514,10 @@ impl P256MainBaseSourceV1 {
         }
         let signatures = signatures
             .try_into()
-            .map_err(|_: Vec<P256MainSignatureBaseV1>| P256AggregateAdapterErrorV1::Topology)?;
+            .map_err(|_: Vec<SignatureBase>| Topology)?;
         Ok(Self {
             signatures: Some(signatures),
-            fixed: Some(P256MainVerifierFixedSourceV1::new_v1()?),
+            fixed: Some(MainFixedSource::new_v1()?),
             bind_attempted: false,
         })
     }
@@ -4630,34 +4526,31 @@ impl P256MainBaseSourceV1 {
     fn from_materials_for_test_v1(
         materials: &[P256EcdsaTraceMaterialV1; P256_X5S1_SIGNATURES_V1],
         optional_selection: P256OptionalCertificateSelectionV1,
-    ) -> Result<Self, P256AggregateAdapterErrorV1> {
+    ) -> Result<Self, AdapterError> {
         Self::from_materials_v1(materials, optional_selection)
     }
 
-    fn ensure_base_phase_v1(&self) -> Result<(), P256AggregateAdapterErrorV1> {
+    fn ensure_base_phase_v1(&self) -> Result<(), AdapterError> {
         if self.bind_attempted || self.signatures.is_none() || self.fixed.is_none() {
-            Err(P256AggregateAdapterErrorV1::Phase)
+            Err(Phase)
         } else {
             Ok(())
         }
     }
 
-    fn signature_v1(
-        &self,
-        registration: P256MainRegistrationV1,
-    ) -> Result<&P256MainSignatureBaseV1, P256AggregateAdapterErrorV1> {
+    fn signature_v1(&self, registration: MainRegistration) -> Result<&SignatureBase, AdapterError> {
         self.ensure_base_phase_v1()?;
         self.signatures
             .as_ref()
             .and_then(|signatures| signatures.get(registration.signature_v1()))
             .filter(|signature| signature.role == registration.role_v1())
-            .ok_or(P256AggregateAdapterErrorV1::Topology)
+            .ok_or(Topology)
     }
 
     /// Sole verifier-owned registration order for all five signatures.
     pub(crate) fn canonical_registrations_v1(
         &self,
-    ) -> Result<Vec<P256MainRegistrationV1>, P256AggregateAdapterErrorV1> {
+    ) -> Result<Vec<MainRegistration>, P256AggregateAdapterErrorV1> {
         self.ensure_base_phase_v1()?;
         canonical_p256_main_registrations_v1()
     }
@@ -4665,95 +4558,80 @@ impl P256MainBaseSourceV1 {
     /// Replay one complete challenge-independent committed column.
     pub(crate) fn fill_base_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.base_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let signature = self.signature_v1(registration)?;
         match (registration.adapter_v1(), registration.local_instance_v1()) {
-            (P256MainAdapterV1::ValueBus, local @ 0..=1) => {
+            (MainAdapter::ValueBus, local @ 0..=1) => {
                 let endpoint = if local == 0 {
                     P256ValueBusStarkEndpointV1::Execution
                 } else {
                     P256ValueBusStarkEndpointV1::Sorted
                 };
-                let value = signature
-                    .value
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?;
-                fill_aggregate_row_column_v1::<P256_VALUE_BUS_STARK_BASE_WIDTH_V1>(
+                let value = signature.value.as_ref().ok_or(Source)?;
+                fill_row_column::<P256_VALUE_BUS_STARK_BASE_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
                     |row| Ok(value.base_row_v1(endpoint, row)?),
                 )
             }
-            (P256MainAdapterV1::Arithmetic, 0) => P256ArithmeticAggregateRowsV1::new_v1(
+            (MainAdapter::Arithmetic, 0) => ArithmeticRows::new_v1(
                 signature.role,
-                signature
-                    .arithmetic
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?,
+                signature.arithmetic.as_ref().ok_or(Source)?,
             )?
             .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::WindowBatch, 0) => P256WindowAggregateRowsV1::new_v1(
-                signature
-                    .window
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?,
-            )?
-            .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::Reduction, local @ 0..=1) => {
+            (MainAdapter::WindowBatch, 0) => {
+                WindowRows::new_v1(signature.window.as_ref().ok_or(Source)?)?
+                    .fill_base_column_v1(column, output)
+            }
+            (MainAdapter::Reduction, local @ 0..=1) => {
                 let trace = if local == 0 {
                     signature.digest_reduction.as_ref()
                 } else {
                     signature.result_x_reduction.as_ref()
                 }
-                .ok_or(P256AggregateAdapterErrorV1::Source)?;
-                P256ReductionAggregateRowsV1::new_v1(
+                .ok_or(Source)?;
+                ReductionRows::new_v1(
                     if local == 0 {
-                        P256ReductionAggregateRoleV1::Digest
+                        ReductionRole::Digest
                     } else {
-                        P256ReductionAggregateRoleV1::ResultX
+                        ReductionRole::ResultX
                     },
                     trace,
                 )?
                 .fill_base_column_v1(column, output)
             }
-            (P256MainAdapterV1::WalletLowS, 0) => P256LowSAggregateRowsV1::new_v1(
+            (MainAdapter::WalletLowS, 0) => P256LowSAggregateRowsV1::new_v1(
                 signature.role,
-                signature
-                    .low_s
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?,
+                signature.low_s.as_ref().ok_or(Source)?,
             )?
             .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::BindingSink, 0) => P256BindingSinkRowsV1::new_v1(
-                signature
-                    .sink
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?,
-            )?
-            .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::ScalarBitBus, 0) => {
+            (MainAdapter::BindingSink, 0) => {
+                BindingRows::new_v1(signature.sink.as_ref().ok_or(Source)?)?
+                    .fill_base_column_v1(column, output)
+            }
+            (MainAdapter::ScalarBitBus, 0) => {
                 let rows = signature
                     .scalar
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Source)?
+                    .ok_or(Source)?
                     .base_rows_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?;
-                fill_aggregate_row_column_v1::<P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1>(
+                fill_row_column::<P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
                     |row| Ok(rows.base_row_v1(row)?),
                 )
             }
-            _ => Err(P256AggregateAdapterErrorV1::Topology),
+            _ => Err(Topology),
         }
     }
 
@@ -4761,18 +4639,18 @@ impl P256MainBaseSourceV1 {
     #[cfg(test)]
     pub(crate) fn fill_fixed_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.fixed_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         self.ensure_base_phase_v1()?;
         self.fixed
             .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?
+            .ok_or(Phase)?
             .fill_fixed_column_v1(registration, column, output)
     }
 
@@ -4788,16 +4666,13 @@ impl P256MainBaseSourceV1 {
     }
 
     #[cfg(test)]
-    fn poison_scalar_for_test_v1(
-        &mut self,
-        signature: usize,
-    ) -> Result<(), P256AggregateAdapterErrorV1> {
+    fn poison_scalar_for_test_v1(&mut self, signature: usize) -> Result<(), AdapterError> {
         self.ensure_base_phase_v1()?;
         self.signatures
             .as_mut()
             .and_then(|signatures| signatures.get_mut(signature))
             .and_then(|signature| signature.scalar.as_mut())
-            .ok_or(P256AggregateAdapterErrorV1::Topology)?
+            .ok_or(Topology)?
             .zeroize_private_v1();
         Ok(())
     }
@@ -4818,21 +4693,21 @@ impl Drop for P256MainBaseSourceV1 {
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct P256MainSignatureBoundV1 {
     role: P256EcdsaRoleV1,
-    value: Option<P256ValueBusBoundSourceV1>,
-    scalar: Option<P256ScalarBitBusBoundSourceV1>,
-    arithmetic: Option<ZkX509P256ArithmeticTraceV1>,
-    window: Option<P256WindowBatchStarkTraceV1>,
-    digest_reduction: Option<P256ReductionTraceV1>,
-    result_x_reduction: Option<P256ReductionTraceV1>,
-    low_s: Option<P256LowSTraceV1>,
-    sink: Option<P256ExternalBindingTraceV1>,
+    value: Option<ValueBoundSource>,
+    scalar: Option<ScalarBoundSource>,
+    arithmetic: Option<ArithmeticTrace>,
+    window: Option<WindowTrace>,
+    digest_reduction: Option<ReductionTrace>,
+    result_x_reduction: Option<ReductionTrace>,
+    low_s: Option<LowSTrace>,
+    sink: Option<ExternalSink>,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl core::fmt::Debug for P256MainSignatureBoundV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("P256MainSignatureBoundV1")
+            .debug_struct("SignatureBound")
             .field("role", &self.role)
             .field("private_material", &"<redacted>")
             .finish()
@@ -4887,9 +4762,9 @@ impl Drop for P256MainSignatureBoundV1 {
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct P256MainSignatureTerminalClaimsV1 {
     role: P256EcdsaRoleV1,
-    buses: P256BusTerminalClaimsV1,
-    cross_sources: Vec<P256CrossTraceTerminalClaimV1>,
-    sink: [F; P256_CROSS_TRACE_LANES_V1],
+    buses: BusClaims,
+    cross_sources: Vec<TerminalClaim>,
+    sink: [F; CROSS_LANES],
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -4906,11 +4781,11 @@ impl Drop for P256MainSignatureTerminalClaimsV1 {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-struct P256MainCrossClaimsGuardV1(Vec<P256CrossTraceTerminalClaimV1>);
+struct P256MainCrossClaimsGuardV1(Vec<TerminalClaim>);
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainCrossClaimsGuardV1 {
-    fn take_v1(&mut self) -> Vec<P256CrossTraceTerminalClaimV1> {
+    fn take_v1(&mut self) -> Vec<TerminalClaim> {
         core::mem::take(&mut self.0)
     }
 }
@@ -4928,9 +4803,8 @@ impl Drop for P256MainCrossClaimsGuardV1 {
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 struct P256MainTerminalAssemblyGuardV1 {
-    certificate_or_crl:
-        [ZkX509P256CertificateTerminalClaimsV1; P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1],
-    wallet: ZkX509P256WalletTerminalClaimsV1,
+    certificate_or_crl: [CertTerminals; P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1],
+    wallet: WalletTerminals,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -4955,31 +4829,25 @@ impl Drop for P256MainTerminalAssemblyGuardV1 {
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn p256_main_signature_terminal_claims_v1(
-    signature: &P256MainSignatureBoundV1,
-    post_base: ZkX509CredentialMainPostBaseChallengesV1,
+    signature: &SignatureBound,
+    post_base: MainPostBase,
     optional_certificate: bool,
-) -> Result<P256MainSignatureTerminalClaimsV1, P256AggregateAdapterErrorV1> {
-    let value = signature
-        .value
-        .as_ref()
-        .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+) -> Result<P256MainSignatureTerminalClaimsV1, AdapterError> {
+    let value = signature.value.as_ref().ok_or(Phase)?;
     if value
         .post_base_v1()
         .map_err(P256AggregateAdapterErrorV1::from)?
         != post_base
     {
-        return Err(P256AggregateAdapterErrorV1::Challenge);
+        return Err(Challenge);
     }
-    let scalar = signature
-        .scalar
-        .as_ref()
-        .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+    let scalar = signature.scalar.as_ref().ok_or(Phase)?;
     if scalar
         .post_base_v1()
         .map_err(P256AggregateAdapterErrorV1::from)?
         != post_base
     {
-        return Err(P256AggregateAdapterErrorV1::Challenge);
+        return Err(Challenge);
     }
 
     let execution = P256ValueExecutionAggregateStreamV1::new_v1(value)?;
@@ -4988,59 +4856,47 @@ fn p256_main_signature_terminal_claims_v1(
         .map_err(P256AggregateAdapterErrorV1::from)?;
     let arithmetic = P256ArithmeticAggregateAuxStreamV1::new_v1(
         signature.role,
-        signature
-            .arithmetic
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+        signature.arithmetic.as_ref().ok_or(Phase)?,
         post_base.p256_scalar(),
         post_base.p256_arithmetic_copy(),
     )?;
     let scalar_terminals = scalar.terminals_v1();
 
-    let writer = P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::ValueWriter,
-        start: [F::ONE; P256_CROSS_TRACE_LANES_V1],
+    let writer = TerminalClaim {
+        role: TerminalRole::ValueWriter,
+        start: [F::ONE; CROSS_LANES],
         terminal: execution.terminal_v1(),
     };
     let window = P256WindowAggregateAuxStreamV1::new_v1(
-        signature
-            .window
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+        signature.window.as_ref().ok_or(Phase)?,
         writer.terminal,
         post_base.p256_cross(),
         post_base.p256_scalar(),
     )?;
-    let window_claim = P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::WindowBatch,
+    let window_claim = TerminalClaim {
+        role: TerminalRole::WindowBatch,
         start: window.cross_start_v1(),
         terminal: window.cross_terminal_v1(),
     };
     let digest = P256ReductionAggregateAuxStreamV1::new_v1(
-        P256ReductionAggregateRoleV1::Digest,
-        signature
-            .digest_reduction
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+        ReductionRole::Digest,
+        signature.digest_reduction.as_ref().ok_or(Phase)?,
         window_claim.terminal,
         post_base.p256_cross(),
     )?;
-    let digest_claim = P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::DigestReduction,
+    let digest_claim = TerminalClaim {
+        role: TerminalRole::DigestReduction,
         start: digest.start_v1(),
         terminal: digest.terminal_v1(),
     };
     let result_x = P256ReductionAggregateAuxStreamV1::new_v1(
-        P256ReductionAggregateRoleV1::ResultX,
-        signature
-            .result_x_reduction
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+        ReductionRole::ResultX,
+        signature.result_x_reduction.as_ref().ok_or(Phase)?,
         digest_claim.terminal,
         post_base.p256_cross(),
     )?;
-    let result_x_claim = P256CrossTraceTerminalClaimV1 {
-        role: P256CrossTraceTerminalRoleV1::ResultXReduction,
+    let result_x_claim = TerminalClaim {
+        role: TerminalRole::ResultXReduction,
         start: result_x.start_v1(),
         terminal: result_x.terminal_v1(),
     };
@@ -5049,30 +4905,27 @@ fn p256_main_signature_terminal_claims_v1(
     cross_sources
         .0
         .try_reserve_exact(p256_cross_trace_terminal_roles_v1(signature.role).len())
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+        .map_err(|_| Resource)?;
     cross_sources
         .0
         .extend([writer, window_claim, digest_claim, result_x_claim]);
     if signature.role == P256EcdsaRoleV1::WalletOwnership {
         let low_s = P256LowSAggregateAuxStreamV1::new_v1(
             signature.role,
-            signature
-                .low_s
-                .as_ref()
-                .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+            signature.low_s.as_ref().ok_or(Phase)?,
             result_x_claim.terminal,
             post_base.p256_cross(),
         )?;
-        cross_sources.0.push(P256CrossTraceTerminalClaimV1 {
-            role: P256CrossTraceTerminalRoleV1::WalletLowS,
+        cross_sources.0.push(TerminalClaim {
+            role: TerminalRole::WalletLowS,
             start: low_s.start_v1(),
             terminal: low_s.terminal_v1(),
         });
     } else if signature.low_s.is_some() {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
 
-    let buses = P256BusTerminalClaimsV1 {
+    let buses = BusClaims {
         value_execution: execution.value_terminal_v1()?,
         value_sorted: sorted.terminal_v1(),
         value_arithmetic_copy: execution.arithmetic_copy_terminal_v1(),
@@ -5086,42 +4939,35 @@ fn p256_main_signature_terminal_claims_v1(
         role: signature.role,
         buses,
         cross_sources: cross_sources.take_v1(),
-        sink: [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+        sink: [F::ZERO; CROSS_LANES],
     };
     claims.sink = P256BindingSinkAggregateStreamV1::new_with_optional_certificate_v1(
-        signature
-            .sink
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+        signature.sink.as_ref().ok_or(Phase)?,
         post_base.p256_cross(),
         optional_certificate,
     )?
     .terminal_v1();
-    if evaluate_p256_bus_terminal_claim_equalities_v1(claims.buses)?
+    if bus_terminal_equalities(claims.buses)?
         .iter()
         .any(|residue| *residue != F::ZERO)
-        || evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-            claims.role,
-            &claims.cross_sources,
-            claims.sink,
-        )?
-        .iter()
-        .any(|residue| *residue != F::ZERO)
+        || cross_terminal_equalities(claims.role, &claims.cross_sources, claims.sink)?
+            .iter()
+            .any(|residue| *residue != F::ZERO)
     {
-        return Err(P256AggregateAdapterErrorV1::Constraint);
+        return Err(Constraint);
     }
     Ok(claims)
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn p256_main_terminal_claims_v1(
-    signatures: &[P256MainSignatureBoundV1; P256_X5S1_SIGNATURES_V1],
-    post_base: ZkX509CredentialMainPostBaseChallengesV1,
-) -> Result<ZkX509P256TerminalClaimsV1, P256AggregateAdapterErrorV1> {
+    signatures: &[SignatureBound; P256_X5S1_SIGNATURES_V1],
+    post_base: MainPostBase,
+) -> Result<MainTerminals, AdapterError> {
     let mut computed = Vec::new();
     computed
         .try_reserve_exact(P256_X5S1_SIGNATURES_V1)
-        .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+        .map_err(|_| Resource)?;
     for (signature_index, signature) in signatures.iter().enumerate() {
         let expected_role = if signature_index < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
             P256EcdsaRoleV1::CertificateOrCrl
@@ -5129,7 +4975,7 @@ fn p256_main_terminal_claims_v1(
             P256EcdsaRoleV1::WalletOwnership
         };
         if signature.role != expected_role {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         computed.push(p256_main_signature_terminal_claims_v1(
             signature,
@@ -5146,43 +4992,38 @@ fn p256_main_terminal_claims_v1(
                     || signature.cross_sources.len() != 4
             })
     {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     let certificate_or_crl = core::array::from_fn(|signature_index| {
         let signature = &computed[signature_index];
         let mut cross_sources = [signature.cross_sources[0]; 4];
         cross_sources.copy_from_slice(&signature.cross_sources);
-        ZkX509P256CertificateTerminalClaimsV1 {
+        CertTerminals {
             buses: signature.buses,
             cross_sources,
             sink: signature.sink,
         }
     });
-    let wallet = computed
-        .get(P256_X5S1_SIGNATURES_V1 - 1)
-        .ok_or(P256AggregateAdapterErrorV1::Topology)?;
+    let wallet = computed.get(P256_X5S1_SIGNATURES_V1 - 1).ok_or(Topology)?;
     if wallet.role != P256EcdsaRoleV1::WalletOwnership || wallet.cross_sources.len() != 5 {
-        return Err(P256AggregateAdapterErrorV1::Topology);
+        return Err(Topology);
     }
     let mut wallet_cross_sources = [wallet.cross_sources[0]; 5];
     wallet_cross_sources.copy_from_slice(&wallet.cross_sources);
     let assembled = P256MainTerminalAssemblyGuardV1 {
         certificate_or_crl,
-        wallet: ZkX509P256WalletTerminalClaimsV1 {
+        wallet: WalletTerminals {
             buses: wallet.buses,
             cross_sources: wallet_cross_sources,
             sink: wallet.sink,
         },
     };
-    ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(
-        assembled.certificate_or_crl,
-        assembled.wallet,
-    )
-    .map_err(|_| P256AggregateAdapterErrorV1::Constraint)
+    MainTerminals::from_p256_air_terminals_v1(assembled.certificate_or_crl, assembled.wallet)
+        .map_err(|_| Constraint)
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_p256_main_bus_claims_v1(claims: &mut P256BusTerminalClaimsV1) {
+fn zeroize_p256_main_bus_claims_v1(claims: &mut BusClaims) {
     claims.value_execution.fill(F::ZERO);
     claims.value_sorted.fill(F::ZERO);
     claims.value_arithmetic_copy.fill(F::ZERO);
@@ -5194,7 +5035,7 @@ fn zeroize_p256_main_bus_claims_v1(claims: &mut P256BusTerminalClaimsV1) {
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
-fn zeroize_p256_main_terminal_claims_v1(claims: &mut ZkX509P256TerminalClaimsV1) {
+fn zeroize_p256_main_terminal_claims_v1(claims: &mut MainTerminals) {
     for signature in &mut claims.certificate_or_crl {
         zeroize_p256_main_bus_claims_v1(&mut signature.buses);
         for source in &mut signature.cross_sources {
@@ -5226,10 +5067,7 @@ impl P256MainBaseSourceV1 {
         self.ensure_base_phase_v1()?;
         self.bind_attempted = true;
         let result = (|| {
-            let signatures = self
-                .signatures
-                .as_mut()
-                .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+            let signatures = self.signatures.as_mut().ok_or(Phase)?;
             for signature in signatures.iter() {
                 if signature.value.is_none()
                     || signature.scalar.is_none()
@@ -5241,19 +5079,19 @@ impl P256MainBaseSourceV1 {
                     || (signature.role == P256EcdsaRoleV1::WalletOwnership)
                         != signature.low_s.is_some()
                 {
-                    return Err(P256AggregateAdapterErrorV1::Source);
+                    return Err(Source);
                 }
             }
 
             let mut bound = Vec::new();
             bound
                 .try_reserve_exact(P256_X5S1_SIGNATURES_V1)
-                .map_err(|_| P256AggregateAdapterErrorV1::Resource)?;
+                .map_err(|_| Resource)?;
             for signature in signatures.iter_mut() {
                 let value = signature
                     .value
                     .as_mut()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .bind_v1(post_base)
                     .map_err(P256AggregateAdapterErrorV1::from)?;
                 if value
@@ -5261,12 +5099,12 @@ impl P256MainBaseSourceV1 {
                     .map_err(P256AggregateAdapterErrorV1::from)?
                     != post_base
                 {
-                    return Err(P256AggregateAdapterErrorV1::Challenge);
+                    return Err(Challenge);
                 }
                 let scalar = signature
                     .scalar
                     .as_mut()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .bind_v1(post_base)
                     .map_err(P256AggregateAdapterErrorV1::from)?;
                 if scalar
@@ -5274,9 +5112,9 @@ impl P256MainBaseSourceV1 {
                     .map_err(P256AggregateAdapterErrorV1::from)?
                     != post_base
                 {
-                    return Err(P256AggregateAdapterErrorV1::Challenge);
+                    return Err(Challenge);
                 }
-                bound.push(P256MainSignatureBoundV1 {
+                bound.push(SignatureBound {
                     role: signature.role,
                     value: Some(value),
                     scalar: Some(scalar),
@@ -5290,9 +5128,7 @@ impl P256MainBaseSourceV1 {
             }
             let signatures = bound
                 .try_into()
-                .map_err(|_: Vec<P256MainSignatureBoundV1>| {
-                    P256AggregateAdapterErrorV1::Topology
-                })?;
+                .map_err(|_: Vec<SignatureBound>| Topology)?;
             let mut source = P256MainBoundSourceV1 {
                 signatures: Some(signatures),
                 fixed: self.fixed.take(),
@@ -5300,10 +5136,7 @@ impl P256MainBaseSourceV1 {
                 terminal_claims: None,
             };
             source.terminal_claims = Some(p256_main_terminal_claims_v1(
-                source
-                    .signatures
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                source.signatures.as_ref().ok_or(Phase)?,
                 post_base,
             )?);
             source.ensure_bound_v1()?;
@@ -5324,10 +5157,10 @@ impl P256MainBaseSourceV1 {
 /// pass a second raw challenge set into column replay.
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 pub(crate) struct P256MainBoundSourceV1 {
-    signatures: Option<[P256MainSignatureBoundV1; P256_X5S1_SIGNATURES_V1]>,
-    fixed: Option<P256MainVerifierFixedSourceV1>,
-    post_base: Option<ZkX509CredentialMainPostBaseChallengesV1>,
-    terminal_claims: Option<ZkX509P256TerminalClaimsV1>,
+    signatures: Option<[SignatureBound; P256_X5S1_SIGNATURES_V1]>,
+    fixed: Option<MainFixedSource>,
+    post_base: Option<MainPostBase>,
+    terminal_claims: Option<MainTerminals>,
 }
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
@@ -5342,27 +5175,19 @@ impl core::fmt::Debug for P256MainBoundSourceV1 {
 
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 impl P256MainBoundSourceV1 {
-    fn ensure_bound_v1(&self) -> Result<(), P256AggregateAdapterErrorV1> {
-        let post_base = self.post_base.ok_or(P256AggregateAdapterErrorV1::Phase)?;
-        let claims = self
-            .terminal_claims
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+    fn ensure_bound_v1(&self) -> Result<(), AdapterError> {
+        let post_base = self.post_base.ok_or(Phase)?;
+        let claims = self.terminal_claims.ok_or(Phase)?;
         if self.fixed.is_none() {
-            return Err(P256AggregateAdapterErrorV1::Phase);
+            return Err(Phase);
         }
-        if ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(
-            claims.certificate_or_crl,
-            claims.wallet,
-        )
-        .map_err(|_| P256AggregateAdapterErrorV1::Constraint)?
+        if MainTerminals::from_p256_air_terminals_v1(claims.certificate_or_crl, claims.wallet)
+            .map_err(|_| Constraint)?
             != claims
         {
-            return Err(P256AggregateAdapterErrorV1::Constraint);
+            return Err(Constraint);
         }
-        let signatures = self
-            .signatures
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+        let signatures = self.signatures.as_ref().ok_or(Phase)?;
         for (signature_index, signature) in signatures.iter().enumerate() {
             let expected_role = if signature_index < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
                 P256EcdsaRoleV1::CertificateOrCrl
@@ -5373,19 +5198,19 @@ impl P256MainBoundSourceV1 {
                 || signature
                     .value
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .post_base_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?
                     != post_base
                 || signature
                     .scalar
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .post_base_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?
                     != post_base
             {
-                return Err(P256AggregateAdapterErrorV1::Challenge);
+                return Err(Challenge);
             }
         }
         Ok(())
@@ -5393,39 +5218,36 @@ impl P256MainBoundSourceV1 {
 
     fn signature_v1(
         &self,
-        registration: P256MainRegistrationV1,
-    ) -> Result<&P256MainSignatureBoundV1, P256AggregateAdapterErrorV1> {
+        registration: MainRegistration,
+    ) -> Result<&SignatureBound, AdapterError> {
         self.ensure_bound_v1()?;
         self.signatures
             .as_ref()
             .and_then(|signatures| signatures.get(registration.signature_v1()))
             .filter(|signature| signature.role == registration.role_v1())
-            .ok_or(P256AggregateAdapterErrorV1::Topology)
+            .ok_or(Topology)
     }
 
     fn cross_claim_v1(
         &self,
-        registration: P256MainRegistrationV1,
-        role: P256CrossTraceTerminalRoleV1,
-    ) -> Result<P256CrossTraceTerminalClaimV1, P256AggregateAdapterErrorV1> {
+        registration: MainRegistration,
+        role: TerminalRole,
+    ) -> Result<TerminalClaim, AdapterError> {
         self.ensure_bound_v1()?;
-        let claims = self
-            .terminal_claims
-            .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?;
-        let sources: &[P256CrossTraceTerminalClaimV1] =
+        let claims = self.terminal_claims.as_ref().ok_or(Phase)?;
+        let sources: &[TerminalClaim] =
             if registration.signature_v1() < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
                 &claims.certificate_or_crl[registration.signature_v1()].cross_sources
             } else if registration.signature_v1() == P256_X5S1_SIGNATURES_V1 - 1 {
                 &claims.wallet.cross_sources
             } else {
-                return Err(P256AggregateAdapterErrorV1::Topology);
+                return Err(Topology);
             };
         sources
             .iter()
             .copied()
             .find(|source| source.role == role)
-            .ok_or(P256AggregateAdapterErrorV1::Topology)
+            .ok_or(Topology)
     }
 
     /// The already-bound opaque MAIN token used by residue evaluators.
@@ -5437,13 +5259,13 @@ impl P256MainBoundSourceV1 {
         &self,
     ) -> Result<ZkX509CredentialMainPostBaseChallengesV1, P256AggregateAdapterErrorV1> {
         self.ensure_bound_v1()?;
-        self.post_base.ok_or(P256AggregateAdapterErrorV1::Phase)
+        self.post_base.ok_or(Phase)
     }
 
     /// Sole verifier-owned registration order retained after binding.
     pub(crate) fn canonical_registrations_v1(
         &self,
-    ) -> Result<Vec<P256MainRegistrationV1>, P256AggregateAdapterErrorV1> {
+    ) -> Result<Vec<MainRegistration>, P256AggregateAdapterErrorV1> {
         self.ensure_bound_v1()?;
         canonical_p256_main_registrations_v1()
     }
@@ -5452,96 +5274,80 @@ impl P256MainBoundSourceV1 {
     /// binding.
     pub(crate) fn fill_base_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.base_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let signature = self.signature_v1(registration)?;
         match (registration.adapter_v1(), registration.local_instance_v1()) {
-            (P256MainAdapterV1::ValueBus, local @ 0..=1) => {
-                let value = signature
-                    .value
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?;
+            (MainAdapter::ValueBus, local @ 0..=1) => {
+                let value = signature.value.as_ref().ok_or(Phase)?;
                 let rows = if local == 0 {
                     value.execution_base_rows_v1()
                 } else {
                     value.sorted_base_rows_v1()
                 }
                 .map_err(P256AggregateAdapterErrorV1::from)?;
-                fill_aggregate_row_column_v1::<P256_VALUE_BUS_STARK_BASE_WIDTH_V1>(
+                fill_row_column::<P256_VALUE_BUS_STARK_BASE_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
                     |row| Ok(rows.base_row_v1(row)?),
                 )
             }
-            (P256MainAdapterV1::Arithmetic, 0) => P256ArithmeticAggregateRowsV1::new_v1(
-                signature.role,
-                signature
-                    .arithmetic
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
-            )?
-            .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::WindowBatch, 0) => P256WindowAggregateRowsV1::new_v1(
-                signature
-                    .window
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
-            )?
-            .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::Reduction, local @ 0..=1) => {
+            (MainAdapter::Arithmetic, 0) => {
+                ArithmeticRows::new_v1(signature.role, signature.arithmetic.as_ref().ok_or(Phase)?)?
+                    .fill_base_column_v1(column, output)
+            }
+            (MainAdapter::WindowBatch, 0) => {
+                WindowRows::new_v1(signature.window.as_ref().ok_or(Phase)?)?
+                    .fill_base_column_v1(column, output)
+            }
+            (MainAdapter::Reduction, local @ 0..=1) => {
                 let trace = if local == 0 {
                     signature.digest_reduction.as_ref()
                 } else {
                     signature.result_x_reduction.as_ref()
                 }
-                .ok_or(P256AggregateAdapterErrorV1::Phase)?;
-                P256ReductionAggregateRowsV1::new_v1(
+                .ok_or(Phase)?;
+                ReductionRows::new_v1(
                     if local == 0 {
-                        P256ReductionAggregateRoleV1::Digest
+                        ReductionRole::Digest
                     } else {
-                        P256ReductionAggregateRoleV1::ResultX
+                        ReductionRole::ResultX
                     },
                     trace,
                 )?
                 .fill_base_column_v1(column, output)
             }
-            (P256MainAdapterV1::WalletLowS, 0) => P256LowSAggregateRowsV1::new_v1(
+            (MainAdapter::WalletLowS, 0) => P256LowSAggregateRowsV1::new_v1(
                 signature.role,
-                signature
-                    .low_s
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                signature.low_s.as_ref().ok_or(Phase)?,
             )?
             .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::BindingSink, 0) => P256BindingSinkRowsV1::new_v1(
-                signature
-                    .sink
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
-            )?
-            .fill_base_column_v1(column, output),
-            (P256MainAdapterV1::ScalarBitBus, 0) => {
+            (MainAdapter::BindingSink, 0) => {
+                BindingRows::new_v1(signature.sink.as_ref().ok_or(Phase)?)?
+                    .fill_base_column_v1(column, output)
+            }
+            (MainAdapter::ScalarBitBus, 0) => {
                 let rows = signature
                     .scalar
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .base_rows_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?;
-                fill_aggregate_row_column_v1::<P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1>(
+                fill_row_column::<P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
                     |row| Ok(rows.base_row_v1(row)?),
                 )
             }
-            _ => Err(P256AggregateAdapterErrorV1::Topology),
+            _ => Err(Topology),
         }
     }
 
@@ -5549,18 +5355,18 @@ impl P256MainBoundSourceV1 {
     /// binding.
     pub(crate) fn fill_fixed_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.fixed_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         self.ensure_bound_v1()?;
         self.fixed
             .as_ref()
-            .ok_or(P256AggregateAdapterErrorV1::Phase)?
+            .ok_or(Phase)?
             .fill_fixed_column_v1(registration, column, output)
     }
 
@@ -5568,32 +5374,29 @@ impl P256MainBoundSourceV1 {
     /// single retained X5B1 token.
     pub(crate) fn fill_aux_column_v1(
         &self,
-        registration: P256MainRegistrationV1,
+        registration: MainRegistration,
         column: usize,
         output: &mut [F],
     ) -> Result<(), P256AggregateAdapterErrorV1> {
         let shape = registration.shape_v1()?;
         if column >= shape.aux_width || output.len() != shape.trace_size {
-            return Err(P256AggregateAdapterErrorV1::Topology);
+            return Err(Topology);
         }
         let signature = self.signature_v1(registration)?;
         let post_base = self.post_base_v1()?;
         match (registration.adapter_v1(), registration.local_instance_v1()) {
-            (P256MainAdapterV1::ValueBus, 0) => P256ValueExecutionAggregateStreamV1::new_v1(
-                signature
-                    .value
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
-            )?
-            .fill_aux_column_v1(column, output),
-            (P256MainAdapterV1::ValueBus, 1) => {
+            (MainAdapter::ValueBus, 0) => {
+                P256ValueExecutionAggregateStreamV1::new_v1(signature.value.as_ref().ok_or(Phase)?)?
+                    .fill_aux_column_v1(column, output)
+            }
+            (MainAdapter::ValueBus, 1) => {
                 let mut source = signature
                     .value
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .sorted_aux_source_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?;
-                fill_aggregate_aux_column_v1::<P256_VALUE_BUS_STARK_AUX_WIDTH_V1>(
+                fill_aux_column::<P256_VALUE_BUS_STARK_AUX_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
@@ -5604,88 +5407,76 @@ impl P256MainBoundSourceV1 {
                     },
                 )
             }
-            (P256MainAdapterV1::Arithmetic, 0) => P256ArithmeticAggregateAuxStreamV1::new_v1(
+            (MainAdapter::Arithmetic, 0) => P256ArithmeticAggregateAuxStreamV1::new_v1(
                 signature.role,
-                signature
-                    .arithmetic
-                    .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                signature.arithmetic.as_ref().ok_or(Phase)?,
                 post_base.p256_scalar(),
                 post_base.p256_arithmetic_copy(),
             )?
             .fill_aux_column_v1(column, output),
-            (P256MainAdapterV1::WindowBatch, 0) => {
+            (MainAdapter::WindowBatch, 0) => {
                 let start = self
-                    .cross_claim_v1(registration, P256CrossTraceTerminalRoleV1::WindowBatch)?
+                    .cross_claim_v1(registration, TerminalRole::WindowBatch)?
                     .start;
                 P256WindowAggregateAuxStreamV1::new_v1(
-                    signature
-                        .window
-                        .as_ref()
-                        .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                    signature.window.as_ref().ok_or(Phase)?,
                     start,
                     post_base.p256_cross(),
                     post_base.p256_scalar(),
                 )?
                 .fill_aux_column_v1(column, output)
             }
-            (P256MainAdapterV1::Reduction, local @ 0..=1) => {
+            (MainAdapter::Reduction, local @ 0..=1) => {
                 let (role, claim_role, trace) = if local == 0 {
                     (
-                        P256ReductionAggregateRoleV1::Digest,
-                        P256CrossTraceTerminalRoleV1::DigestReduction,
+                        ReductionRole::Digest,
+                        TerminalRole::DigestReduction,
                         signature.digest_reduction.as_ref(),
                     )
                 } else {
                     (
-                        P256ReductionAggregateRoleV1::ResultX,
-                        P256CrossTraceTerminalRoleV1::ResultXReduction,
+                        ReductionRole::ResultX,
+                        TerminalRole::ResultXReduction,
                         signature.result_x_reduction.as_ref(),
                     )
                 };
                 let start = self.cross_claim_v1(registration, claim_role)?.start;
                 P256ReductionAggregateAuxStreamV1::new_v1(
                     role,
-                    trace.ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                    trace.ok_or(Phase)?,
                     start,
                     post_base.p256_cross(),
                 )?
                 .fill_aux_column_v1(column, output)
             }
-            (P256MainAdapterV1::WalletLowS, 0) => {
+            (MainAdapter::WalletLowS, 0) => {
                 let start = self
-                    .cross_claim_v1(registration, P256CrossTraceTerminalRoleV1::WalletLowS)?
+                    .cross_claim_v1(registration, TerminalRole::WalletLowS)?
                     .start;
                 P256LowSAggregateAuxStreamV1::new_v1(
                     signature.role,
-                    signature
-                        .low_s
-                        .as_ref()
-                        .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                    signature.low_s.as_ref().ok_or(Phase)?,
                     start,
                     post_base.p256_cross(),
                 )?
                 .fill_aux_column_v1(column, output)
             }
-            (P256MainAdapterV1::BindingSink, 0) => {
+            (MainAdapter::BindingSink, 0) => {
                 P256BindingSinkAggregateStreamV1::new_with_optional_certificate_v1(
-                    signature
-                        .sink
-                        .as_ref()
-                        .ok_or(P256AggregateAdapterErrorV1::Phase)?,
+                    signature.sink.as_ref().ok_or(Phase)?,
                     post_base.p256_cross(),
                     registration.signature_v1() == 2,
                 )?
                 .fill_aux_column_v1(column, output)
             }
-            (P256MainAdapterV1::ScalarBitBus, 0) => {
+            (MainAdapter::ScalarBitBus, 0) => {
                 let mut source = signature
                     .scalar
                     .as_ref()
-                    .ok_or(P256AggregateAdapterErrorV1::Phase)?
+                    .ok_or(Phase)?
                     .aux_source_v1()
                     .map_err(P256AggregateAdapterErrorV1::from)?;
-                fill_aggregate_aux_column_v1::<P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1>(
+                fill_aux_column::<P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1>(
                     shape.trace_size,
                     column,
                     output,
@@ -5696,7 +5487,7 @@ impl P256MainBoundSourceV1 {
                     },
                 )
             }
-            _ => Err(P256AggregateAdapterErrorV1::Topology),
+            _ => Err(Topology),
         }
     }
 
@@ -5705,8 +5496,7 @@ impl P256MainBoundSourceV1 {
         &self,
     ) -> Result<ZkX509P256TerminalClaimsV1, P256AggregateAdapterErrorV1> {
         self.ensure_bound_v1()?;
-        self.terminal_claims
-            .ok_or(P256AggregateAdapterErrorV1::Phase)
+        self.terminal_claims.ok_or(Phase)
     }
 
     pub(crate) fn zeroize_private_v1(&mut self) {
@@ -5725,10 +5515,7 @@ impl P256MainBoundSourceV1 {
     }
 
     #[cfg(test)]
-    fn replace_post_base_for_test_v1(
-        &mut self,
-        post_base: ZkX509CredentialMainPostBaseChallengesV1,
-    ) {
+    fn replace_post_base_for_test_v1(&mut self, post_base: MainPostBase) {
         self.post_base = Some(post_base);
     }
 
@@ -5769,20 +5556,18 @@ impl Drop for P256MainCanonicalTestMaterialsV1 {
 #[cfg(test)]
 fn p256_main_signed_witness_for_test_v1(
     seed: u8,
-) -> Result<super::p256_ecdsa_air::P256EcdsaWitnessV1, P256AggregateAdapterErrorV1> {
+) -> Result<super::p256_ecdsa_air::P256EcdsaWitnessV1, AdapterError> {
     use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner as _};
 
     let mut secret = [0_u8; 32];
     secret[31] = seed.max(1);
-    let key = SigningKey::from_slice(&secret).map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+    let key = SigningKey::from_slice(&secret).map_err(|_| Topology)?;
     secret.fill(0);
     let digest = core::array::from_fn(|index| {
         seed.wrapping_mul(31)
             .wrapping_add((index as u8).wrapping_mul(17))
     });
-    let signature: Signature = key
-        .sign_prehash(&digest)
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+    let signature: Signature = key.sign_prehash(&digest).map_err(|_| Topology)?;
     let signature = match signature.normalize_s() {
         Some(normalized) => normalized,
         None => signature,
@@ -5790,8 +5575,8 @@ fn p256_main_signed_witness_for_test_v1(
     let encoded = key.verifying_key().to_encoded_point(false);
     let mut public_key_x_be = [0_u8; 32];
     let mut public_key_y_be = [0_u8; 32];
-    public_key_x_be.copy_from_slice(encoded.x().ok_or(P256AggregateAdapterErrorV1::Topology)?);
-    public_key_y_be.copy_from_slice(encoded.y().ok_or(P256AggregateAdapterErrorV1::Topology)?);
+    public_key_x_be.copy_from_slice(encoded.x().ok_or(Topology)?);
+    public_key_y_be.copy_from_slice(encoded.y().ok_or(Topology)?);
     Ok(super::p256_ecdsa_air::P256EcdsaWitnessV1 {
         public_key_x_be,
         public_key_y_be,
@@ -5803,7 +5588,7 @@ fn p256_main_signed_witness_for_test_v1(
 
 #[cfg(test)]
 fn p256_main_canonical_materials_for_test_v1()
--> Result<P256MainCanonicalTestMaterialsV1, P256AggregateAdapterErrorV1> {
+-> Result<P256MainCanonicalTestMaterialsV1, AdapterError> {
     let inactive_real = super::p256_ecdsa_air::P256EcdsaWitnessV1 {
         public_key_x_be: [0; 32],
         public_key_y_be: [0; 32],
@@ -5816,22 +5601,22 @@ fn p256_main_canonical_materials_for_test_v1()
             0,
             inactive_real,
         )
-        .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
+        .map_err(|_| Topology)?;
     let certificate = super::p256_trace::compile_p256_ecdsa_trace_material_v1(
         P256EcdsaRoleV1::CertificateOrCrl,
         selection.selected,
     )
     .map_err(|error| match error {
-        P256TraceCompilerErrorV1::Resource => P256AggregateAdapterErrorV1::Resource,
-        _ => P256AggregateAdapterErrorV1::Topology,
+        P256TraceCompilerErrorV1::Resource => Resource,
+        _ => Topology,
     })?;
     let wallet = super::p256_trace::compile_p256_ecdsa_trace_material_v1(
         P256EcdsaRoleV1::WalletOwnership,
         p256_main_signed_witness_for_test_v1(113)?,
     )
     .map_err(|error| match error {
-        P256TraceCompilerErrorV1::Resource => P256AggregateAdapterErrorV1::Resource,
-        _ => P256AggregateAdapterErrorV1::Topology,
+        P256TraceCompilerErrorV1::Resource => Resource,
+        _ => Topology,
     })?;
     Ok(P256MainCanonicalTestMaterialsV1 {
         materials: [
@@ -5853,13 +5638,15 @@ fn p256_main_canonical_materials_for_test_v1()
 #[cfg(test)]
 pub(crate) fn p256_main_base_source_fixture_for_test_v1()
 -> Result<P256MainBaseSourceV1, P256AggregateAdapterErrorV1> {
-    let fixture = p256_main_canonical_materials_for_test_v1()?;
+    let fixture = canonical_main_test_materials()?;
     P256MainBaseSourceV1::from_materials_v1(&fixture.materials, fixture.selection)
 }
 
 #[cfg(test)]
 mod tests {
     use sha2::{Digest as _, Sha256};
+
+    use super::super::p256_cross_trace_bus::P256CrossTraceLaneChallengesV1 as LaneChallenges;
 
     use super::super::{
         credential_pre_aux::{
@@ -5870,7 +5657,6 @@ mod tests {
             ZkX509P256ArithmeticKindV1, ZkX509P256ArithmeticOperationV1, ZkX509P256ModulusV1,
             build_zk_x509_p256_arithmetic_trace_v1, p256_arithmetic_operand_limbs_v1,
         },
-        p256_cross_trace_bus::P256CrossTraceLaneChallengesV1,
         p256_reduction_air::{build_p256_low_s_trace_v1, build_p256_reduction_trace_v1},
         p256_scalar_bit_bus::P256ScalarBitBusLaneChallengesV1,
         p256_value_bus::{
@@ -5881,7 +5667,7 @@ mod tests {
     };
     use super::*;
 
-    fn main_post_base_v1(seed: u8) -> ZkX509CredentialMainPostBaseChallengesV1 {
+    fn main_post_base_v1(seed: u8) -> MainPostBase {
         let main = ZkX509CredentialMainPreAuxV1::fixture_for_test_v1(
             [seed; 32],
             [seed.wrapping_add(1); 32],
@@ -5899,15 +5685,15 @@ mod tests {
         .main_post_base()
     }
 
-    fn arithmetic_copy_challenges() -> P256ArithmeticCopyChallengesV1 {
-        P256ArithmeticCopyChallengesV1 {
-            lanes: core::array::from_fn(|lane| P256ArithmeticCopyLaneChallengesV1 {
+    fn copy_challenges() -> CopyChallenges {
+        CopyChallenges {
+            lanes: core::array::from_fn(|lane| CopyLaneChallenges {
                 terms: core::array::from_fn(|term| F((lane * 17 + term + 2) as u64)),
             }),
         }
     }
 
-    fn copy_sources(events: &[P256ArithmeticCopyEventFixedV1]) -> Vec<F> {
+    fn copy_sources(events: &[CopyEvent]) -> Vec<F> {
         events
             .iter()
             .map(|event| {
@@ -5920,30 +5706,34 @@ mod tests {
             .collect()
     }
 
+    fn residues_are_zero_v1(residues: &[F]) -> bool {
+        residues.iter().all(|residue| *residue == F::ZERO)
+    }
+
     fn build_copy_endpoint(
-        events: &[Vec<P256ArithmeticCopyEventFixedV1>],
+        events: &[Vec<CopyEvent>],
         sources: &[Vec<F>],
-        challenges: P256ArithmeticCopyChallengesV1,
-    ) -> (Vec<Vec<F>>, [F; P256_ARITHMETIC_COPY_LANES_V1]) {
+        challenges: CopyChallenges,
+    ) -> (Vec<Vec<F>>, [F; COPY_LANES]) {
         assert_eq!(events.len(), sources.len());
-        let mut terminal = [F::ONE; P256_ARITHMETIC_COPY_LANES_V1];
+        let mut terminal = [F::ONE; COPY_LANES];
         for (row_events, row_sources) in events.iter().zip(sources) {
             let mut scratch = vec![F::ZERO; compact_aux_width_v1(row_events.len())];
-            terminal = build_compact_arithmetic_copy_aux_row_v1(
+            terminal = build_copy_aux_row(
                 row_events,
                 row_sources,
                 terminal,
-                [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1],
+                [F::ZERO; COPY_LANES],
                 challenges,
                 &mut scratch,
             )
             .expect("first-pass copy product");
         }
-        let mut running = [F::ONE; P256_ARITHMETIC_COPY_LANES_V1];
+        let mut running = [F::ONE; COPY_LANES];
         let mut aux = Vec::with_capacity(events.len());
         for (row_events, row_sources) in events.iter().zip(sources) {
             let mut row = vec![F::ZERO; compact_aux_width_v1(row_events.len())];
-            running = build_compact_arithmetic_copy_aux_row_v1(
+            running = build_copy_aux_row(
                 row_events,
                 row_sources,
                 running,
@@ -5959,20 +5749,20 @@ mod tests {
     }
 
     fn copy_endpoint_residues(
-        events: &[Vec<P256ArithmeticCopyEventFixedV1>],
+        events: &[Vec<CopyEvent>],
         sources: &[Vec<F>],
         aux: &[Vec<F>],
-        challenges: P256ArithmeticCopyChallengesV1,
+        challenges: CopyChallenges,
     ) -> Vec<F> {
         let rows = events.len();
         assert_eq!(sources.len(), rows);
         assert_eq!(aux.len(), rows);
         (0..rows)
             .flat_map(|row| {
-                evaluate_compact_arithmetic_copy_residues_v1(
+                evaluate_copy_residues(
                     &events[row],
                     &sources[row],
-                    P256CrossTraceBoundaryFixedV1::for_row(row, rows).expect("copy boundary"),
+                    CrossBoundary::for_row(row, rows).expect("copy boundary"),
                     &aux[row],
                     &aux[(row + 1) % rows],
                     challenges,
@@ -5982,36 +5772,29 @@ mod tests {
             .collect()
     }
 
-    fn one_event_fixture(
-        rows: usize,
-        active: usize,
-    ) -> (Vec<Vec<P256ArithmeticCopyEventFixedV1>>, Vec<Vec<F>>) {
-        let events: Vec<_> = (0..rows)
-            .map(|row| {
-                vec![if row < active {
-                    P256ArithmeticCopyEventFixedV1::active_v1(row).expect("active copy event")
-                } else {
-                    P256ArithmeticCopyEventFixedV1::inactive_v1()
-                }]
-            })
-            .collect();
-        let sources = events.iter().map(|row| copy_sources(row)).collect();
-        (events, sources)
+    fn copy_endpoint_is_valid_v1(
+        events: &[Vec<CopyEvent>],
+        sources: &[Vec<F>],
+        aux: &[Vec<F>],
+        challenges: CopyChallenges,
+    ) -> bool {
+        residues_are_zero_v1(&copy_endpoint_residues(events, sources, aux, challenges))
     }
 
-    fn three_event_fixture(
+    fn copy_fixture(
         rows: usize,
+        event_slots: usize,
         active_rows: usize,
-    ) -> (Vec<Vec<P256ArithmeticCopyEventFixedV1>>, Vec<Vec<F>>) {
-        let events: Vec<Vec<P256ArithmeticCopyEventFixedV1>> = (0..rows)
+    ) -> (Vec<Vec<CopyEvent>>, Vec<Vec<F>>) {
+        let events: Vec<Vec<CopyEvent>> = (0..rows)
             .map(|row| {
-                (0..3)
+                (0..event_slots)
                     .map(|slot| {
                         if row < active_rows {
-                            P256ArithmeticCopyEventFixedV1::active_v1(row * 3 + slot)
+                            CopyEvent::active_v1(row * event_slots + slot)
                                 .expect("active copy event")
                         } else {
-                            P256ArithmeticCopyEventFixedV1::inactive_v1()
+                            CopyEvent::inactive_v1()
                         }
                     })
                     .collect::<Vec<_>>()
@@ -6021,16 +5804,16 @@ mod tests {
         (events, sources)
     }
 
-    fn cross_challenges() -> P256CrossTraceChallengesV1 {
-        P256CrossTraceChallengesV1 {
-            lanes: core::array::from_fn(|lane| P256CrossTraceLaneChallengesV1 {
+    fn cross_challenges() -> CrossChallenges {
+        CrossChallenges {
+            lanes: core::array::from_fn(|lane| LaneChallenges {
                 terms: core::array::from_fn(|term| F((lane * 19 + term + 2) as u64)),
             }),
         }
     }
 
-    fn scalar_challenges() -> P256ScalarBitBusChallengesV1 {
-        P256ScalarBitBusChallengesV1 {
+    fn scalar_challenges() -> ScalarChallenges {
+        ScalarChallenges {
             lanes: core::array::from_fn(|lane| P256ScalarBitBusLaneChallengesV1 {
                 terms: core::array::from_fn(|term| F((lane * 23 + term + 2) as u64)),
             }),
@@ -6038,9 +5821,9 @@ mod tests {
     }
 
     fn selection_tail_residues_v1(
-        current: &[F; P256_BINDING_SINK_BASE_WIDTH_V1],
-        next: &[F; P256_BINDING_SINK_BASE_WIDTH_V1],
-        fixed: &[F; P256_BINDING_SINK_FIXED_WIDTH_V1],
+        current: &[F; SINK_BASE_WIDTH],
+        next: &[F; SINK_BASE_WIDTH],
+        fixed: &[F; SINK_FIXED_WIDTH],
     ) -> Vec<F> {
         let aux = [F::ZERO; P256_CROSS_TRACE_SINK_AUX_WIDTH_V1];
         let residues = evaluate_p256_binding_sink_aggregate_residues_v1(
@@ -6055,17 +5838,22 @@ mod tests {
         residues[P256_BINDING_SINK_CONSTRAINT_COUNT_V1 - 41..].to_vec()
     }
 
+    fn selection_is_valid_v1(
+        current: &[F; SINK_BASE_WIDTH],
+        next: &[F; SINK_BASE_WIDTH],
+        fixed: &[F; SINK_FIXED_WIDTH],
+    ) -> bool {
+        residues_are_zero_v1(&selection_tail_residues_v1(current, next, fixed))
+    }
+
     fn selection_byte_row_v1(
         active: F,
         real: u8,
         selected: u8,
         dummy: u8,
         inactive_real: u8,
-    ) -> (
-        [F; P256_BINDING_SINK_BASE_WIDTH_V1],
-        [F; P256_BINDING_SINK_FIXED_WIDTH_V1],
-    ) {
-        let mut base = [F::ZERO; P256_BINDING_SINK_BASE_WIDTH_V1];
+    ) -> ([F; SINK_BASE_WIDTH], [F; SINK_FIXED_WIDTH]) {
+        let mut base = [F::ZERO; SINK_BASE_WIDTH];
         base[SINK_SELECTION_REAL_BASE] = F(u64::from(real));
         base[SINK_SELECTION_SELECTED_BASE] = F(u64::from(selected));
         base[SINK_SELECTION_ACTIVE_BASE] = active;
@@ -6077,7 +5865,7 @@ mod tests {
             &mut base[SINK_SELECTION_SELECTED_BITS_BASE..SINK_SELECTION_SELECTED_BITS_BASE + 8],
             selected,
         );
-        let mut fixed = [F::ZERO; P256_BINDING_SINK_FIXED_WIDTH_V1];
+        let mut fixed = [F::ZERO; SINK_FIXED_WIDTH];
         fixed[SINK_SELECTION_BYTE_FIXED] = F::ONE;
         fixed[SINK_SELECTION_DUMMY_FIXED] = F(u64::from(dummy));
         fixed[SINK_SELECTION_INACTIVE_REAL_FIXED] = F(u64::from(inactive_real));
@@ -6089,21 +5877,17 @@ mod tests {
         let mut caught = 0_usize;
 
         // One Boolean relation, committed on the verifier-fixed selector row.
-        let mut selector = [F::ZERO; P256_BINDING_SINK_BASE_WIDTH_V1];
+        let mut selector = [F::ZERO; SINK_BASE_WIDTH];
         selector[SINK_SELECTION_ACTIVE_BASE] = F::ONE;
-        let mut selector_fixed = [F::ZERO; P256_BINDING_SINK_FIXED_WIDTH_V1];
+        let mut selector_fixed = [F::ZERO; SINK_FIXED_WIDTH];
         selector_fixed[SINK_SELECTION_SELECTOR_FIXED] = F::ONE;
-        assert!(
-            selection_tail_residues_v1(&selector, &selector, &selector_fixed)
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
+        assert!(selection_is_valid_v1(&selector, &selector, &selector_fixed,));
         selector[SINK_SELECTION_ACTIVE_BASE] = F(2);
-        assert!(
-            selection_tail_residues_v1(&selector, &selector, &selector_fixed)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert!(!selection_is_valid_v1(
+            &selector,
+            &selector,
+            &selector_fixed,
+        ));
         caught += 1;
 
         for byte in 0..P256_INPUT_SELECTION_BYTES_V1 {
@@ -6116,9 +5900,7 @@ mod tests {
             // selected-byte/range-bit substitution.
             let (active, active_fixed) = selection_byte_row_v1(F::ONE, real, real, dummy, 0);
             assert!(
-                selection_tail_residues_v1(&active, &active, &active_fixed)
-                    .iter()
-                    .all(|residue| *residue == F::ZERO),
+                selection_is_valid_v1(&active, &active, &active_fixed),
                 "active byte {byte}",
             );
             let changed_selected = real ^ 1;
@@ -6130,9 +5912,7 @@ mod tests {
                 changed_selected,
             );
             assert!(
-                selection_tail_residues_v1(&changed, &changed, &active_fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !selection_is_valid_v1(&changed, &changed, &active_fixed),
                 "selected byte {byte}",
             );
             caught += 1;
@@ -6143,9 +5923,7 @@ mod tests {
             let (inactive, inactive_fixed) =
                 selection_byte_row_v1(F::ZERO, inactive_real, dummy, dummy, inactive_real);
             assert!(
-                selection_tail_residues_v1(&inactive, &inactive, &inactive_fixed)
-                    .iter()
-                    .all(|residue| *residue == F::ZERO),
+                selection_is_valid_v1(&inactive, &inactive, &inactive_fixed),
                 "inactive byte {byte}",
             );
             let changed_real = inactive_real ^ 1;
@@ -6156,9 +5934,7 @@ mod tests {
                 changed_real,
             );
             assert!(
-                selection_tail_residues_v1(&changed, &changed, &inactive_fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !selection_is_valid_v1(&changed, &changed, &inactive_fixed),
                 "inactive real byte {byte}",
             );
             caught += 1;
@@ -6180,9 +5956,7 @@ mod tests {
             let mut changed = base;
             changed[column] = F(2);
             assert!(
-                selection_tail_residues_v1(&changed, &changed, &fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !selection_is_valid_v1(&changed, &changed, &fixed),
                 "range bit column {column}",
             );
         }
@@ -6190,23 +5964,15 @@ mod tests {
         let mut changed_fixed = fixed;
         changed_fixed[SINK_SELECTION_DUMMY_FIXED] =
             changed_fixed[SINK_SELECTION_DUMMY_FIXED].add(F::ONE);
-        assert!(
-            selection_tail_residues_v1(&base, &base, &changed_fixed)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert!(!selection_is_valid_v1(&base, &base, &changed_fixed,));
         let mut changed_fixed = fixed;
         changed_fixed[SINK_SELECTION_INACTIVE_REAL_FIXED] =
             changed_fixed[SINK_SELECTION_INACTIVE_REAL_FIXED].add(F::ONE);
-        assert!(
-            selection_tail_residues_v1(&base, &base, &changed_fixed)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert!(!selection_is_valid_v1(&base, &base, &changed_fixed,));
 
-        let mut padding = [F::ZERO; P256_BINDING_SINK_BASE_WIDTH_V1];
+        let mut padding = [F::ZERO; SINK_BASE_WIDTH];
         padding[SINK_SELECTION_ACTIVE_BASE] = F::ONE;
-        let padding_fixed = [F::ZERO; P256_BINDING_SINK_FIXED_WIDTH_V1];
+        let padding_fixed = [F::ZERO; SINK_FIXED_WIDTH];
         for column in [
             SINK_SELECTION_REAL_BASE,
             SINK_SELECTION_SELECTED_BASE,
@@ -6216,9 +5982,7 @@ mod tests {
             let mut changed = padding;
             changed[column] = F::ONE;
             assert!(
-                selection_tail_residues_v1(&changed, &changed, &padding_fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !selection_is_valid_v1(&changed, &changed, &padding_fixed),
                 "padding column {column}",
             );
         }
@@ -6227,49 +5991,45 @@ mod tests {
         transition_fixed[SINK_SELECTION_CONTINUE_FIXED] = F::ONE;
         let mut changed_next = padding;
         changed_next[SINK_SELECTION_ACTIVE_BASE] = F::ZERO;
-        assert!(
-            selection_tail_residues_v1(&padding, &changed_next, &transition_fixed)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert!(!selection_is_valid_v1(
+            &padding,
+            &changed_next,
+            &transition_fixed,
+        ));
 
-        let mut inactive_selector = [F::ZERO; P256_BINDING_SINK_BASE_WIDTH_V1];
+        let mut inactive_selector = [F::ZERO; SINK_BASE_WIDTH];
         inactive_selector[SINK_SELECTION_ACTIVE_BASE] = F::ZERO;
         let mut mandatory_fixed = padding_fixed;
         mandatory_fixed[SINK_SELECTION_SELECTOR_FIXED] = F::ONE;
         mandatory_fixed[SINK_SELECTION_REQUIRE_ACTIVE_FIXED] = F::ONE;
-        assert!(
-            selection_tail_residues_v1(&inactive_selector, &inactive_selector, &mandatory_fixed,)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        assert!(!selection_is_valid_v1(
+            &inactive_selector,
+            &inactive_selector,
+            &mandatory_fixed,
+        ));
     }
 
     #[test]
     fn only_certificate_sinks_can_use_the_verifier_positioned_optional_schedule() {
         assert!(
-            P256BindingSinkFixedProviderV1::new_with_optional_certificate_v1(
+            FixedProvider::new_with_optional_certificate_v1(
                 P256EcdsaRoleV1::CertificateOrCrl,
                 true,
             )
             .is_ok()
         );
-        assert_eq!(
-            P256BindingSinkFixedProviderV1::new_with_optional_certificate_v1(
-                P256EcdsaRoleV1::WalletOwnership,
-                true,
-            )
-            .map(|_| ()),
-            Err(P256AggregateAdapterErrorV1::Topology)
+        assert_topology_v1(
+            FixedProvider::new_with_optional_certificate_v1(P256EcdsaRoleV1::WalletOwnership, true)
+                .map(|_| ()),
         );
     }
 
     type CrossFixtureV1 = (
-        Vec<Vec<P256CrossTraceEventFixedV1>>,
+        Vec<Vec<CrossEvent>>,
         Vec<Vec<F>>,
         Vec<Vec<F>>,
-        [F; P256_CROSS_TRACE_LANES_V1],
-        [F; P256_CROSS_TRACE_LANES_V1],
+        [F; CROSS_LANES],
+        [F; CROSS_LANES],
     );
 
     fn cross_fixture(event_slots: usize) -> CrossFixtureV1 {
@@ -6279,13 +6039,10 @@ mod tests {
                 (0..event_slots)
                     .map(|slot| {
                         if row < 2 {
-                            active_cross_event_v1(
-                                P256CrossTraceEndpointV1::External,
-                                row * event_slots + slot,
-                            )
-                            .expect("cross event")
+                            active_cross_event_v1(CrossEndpoint::External, row * event_slots + slot)
+                                .expect("cross event")
                         } else {
-                            P256CrossTraceEventFixedV1::inactive()
+                            CrossEvent::inactive()
                         }
                     })
                     .collect()
@@ -6311,11 +6068,11 @@ mod tests {
         let mut terminal = start;
         for (events, sources) in events.iter().zip(&sources) {
             let mut scratch = vec![F::ZERO; compact_aux_width_v1(event_slots)];
-            terminal = build_compact_cross_aux_row_v1(
+            terminal = build_cross_aux_row(
                 events,
                 sources,
                 terminal,
-                [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+                [F::ZERO; CROSS_LANES],
                 challenges,
                 &mut scratch,
             )
@@ -6325,10 +6082,8 @@ mod tests {
         let mut aux = Vec::with_capacity(rows);
         for (events, sources) in events.iter().zip(&sources) {
             let mut row = vec![F::ZERO; compact_aux_width_v1(event_slots)];
-            running = build_compact_cross_aux_row_v1(
-                events, sources, running, terminal, challenges, &mut row,
-            )
-            .expect("cross second pass");
+            running = build_cross_aux_row(events, sources, running, terminal, challenges, &mut row)
+                .expect("cross second pass");
             aux.push(row);
         }
         assert_eq!(running, terminal);
@@ -6336,18 +6091,18 @@ mod tests {
     }
 
     fn cross_fixture_residues(
-        events: &[Vec<P256CrossTraceEventFixedV1>],
+        events: &[Vec<CrossEvent>],
         sources: &[Vec<F>],
         aux: &[Vec<F>],
-        start: [F; P256_CROSS_TRACE_LANES_V1],
+        start: [F; CROSS_LANES],
     ) -> Vec<F> {
         let rows = events.len();
         (0..rows)
             .flat_map(|row| {
-                evaluate_compact_cross_residues_v1(
+                evaluate_cross_residues(
                     &events[row],
                     &sources[row],
-                    P256CrossTraceBoundaryFixedV1::for_row(row, rows).expect("cross boundary"),
+                    CrossBoundary::for_row(row, rows).expect("cross boundary"),
                     &aux[row],
                     &aux[(row + 1) % rows],
                     start,
@@ -6356,6 +6111,15 @@ mod tests {
                 .expect("cross residues")
             })
             .collect()
+    }
+
+    fn cross_fixture_is_valid_v1(
+        events: &[Vec<CrossEvent>],
+        sources: &[Vec<F>],
+        aux: &[Vec<F>],
+        start: [F; CROSS_LANES],
+    ) -> bool {
+        residues_are_zero_v1(&cross_fixture_residues(events, sources, aux, start))
     }
 
     fn assert_aux_column_transpose_v1<const WIDTH: usize>(rows: Vec<Vec<F>>) {
@@ -6367,8 +6131,7 @@ mod tests {
         for column in 0..WIDTH {
             let mut replay = rows.iter().copied();
             let mut output = [F::ZERO; 8];
-            fill_aggregate_aux_column_v1(8, column, &mut output, || Ok(replay.next()))
-                .expect("column replay");
+            fill_aux_column(8, column, &mut output, || Ok(replay.next())).expect("column replay");
             assert_eq!(
                 output,
                 core::array::from_fn(|row| rows[row][column]),
@@ -6376,25 +6139,63 @@ mod tests {
             );
         }
         let mut replay = rows.iter().copied();
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, WIDTH, &mut [F::ZERO; 8], || Ok(replay.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_topology_v1(fill_aux_column(8, WIDTH, &mut [F::ZERO; 8], || {
+            Ok(replay.next())
+        }));
         let mut replay = rows.iter().copied();
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, 0, &mut [F::ZERO; 7], || Ok(replay.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_topology_v1(fill_aux_column(8, 0, &mut [F::ZERO; 7], || {
+            Ok(replay.next())
+        }));
         let mut short = rows[..7].iter().copied();
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, 0, &mut [F::ZERO; 8], || Ok(short.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_topology_v1(fill_aux_column(
+            8,
+            0,
+            &mut [F::ZERO; 8],
+            || Ok(short.next()),
+        ));
         let mut extra = rows.iter().copied().chain(core::iter::once(rows[0]));
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, 0, &mut [F::ZERO; 8], || Ok(extra.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_topology_v1(fill_aux_column(
+            8,
+            0,
+            &mut [F::ZERO; 8],
+            || Ok(extra.next()),
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum AggregateColumnSourceV1 {
+        Row,
+        Auxiliary,
+    }
+
+    fn assert_column_prevalidation_v1(
+        source: AggregateColumnSourceV1,
+        rows: usize,
+        column: usize,
+        output_len: usize,
+    ) {
+        const SENTINEL: F = F(0x5a5a);
+        let mut output = vec![SENTINEL; output_len];
+        let result = match source {
+            AggregateColumnSourceV1::Row => fill_row_column::<2>(rows, column, &mut output, |_| {
+                panic!("prevalidation must not call the row source")
+            }),
+            AggregateColumnSourceV1::Auxiliary => {
+                fill_aux_column::<2>(rows, column, &mut output, || {
+                    panic!("prevalidation must not call the auxiliary source")
+                })
+            }
+        };
+        assert_topology_v1(result);
+        assert_eq!(output, vec![SENTINEL; output_len]);
+    }
+
+    fn assert_aux_replay_cardinality_clears_v1(rows: &[[F; 2]; 8], replay_rows: usize) {
+        const SENTINEL: F = F(0x5a5a);
+        let mut replay = (0..replay_rows).map(|row| rows[row % rows.len()]);
+        let mut output = [SENTINEL; 8];
+        assert_topology_v1(fill_aux_column(8, 0, &mut output, || Ok(replay.next())));
+        assert_eq!(output, [F::ZERO; 8]);
     }
 
     #[test]
@@ -6403,109 +6204,61 @@ mod tests {
 
         // Shape and column-index failures happen before the destination guard
         // exists, so caller-owned storage remains byte-for-byte untouched.
-        let mut invalid_row_column = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_row_column_v1::<2>(8, 2, &mut invalid_row_column, |_| panic!(
-                "prevalidation must not call the row source"
-            ),),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(invalid_row_column, [SENTINEL; 8]);
-
-        let mut invalid_row_length = [SENTINEL; 7];
-        assert_eq!(
-            fill_aggregate_row_column_v1::<2>(8, 0, &mut invalid_row_length, |_| panic!(
-                "prevalidation must not call the row source"
-            ),),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(invalid_row_length, [SENTINEL; 7]);
-
-        let mut non_power_of_two = [SENTINEL; 6];
-        assert_eq!(
-            fill_aggregate_row_column_v1::<2>(6, 0, &mut non_power_of_two, |_| panic!(
-                "prevalidation must not call the row source"
-            ),),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(non_power_of_two, [SENTINEL; 6]);
-
-        let mut invalid_aux_column = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_aux_column_v1::<2>(8, 2, &mut invalid_aux_column, || panic!(
-                "prevalidation must not call the auxiliary source"
-            ),),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(invalid_aux_column, [SENTINEL; 8]);
-
-        let mut invalid_aux_length = [SENTINEL; 7];
-        assert_eq!(
-            fill_aggregate_aux_column_v1::<2>(8, 0, &mut invalid_aux_length, || panic!(
-                "prevalidation must not call the auxiliary source"
-            ),),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(invalid_aux_length, [SENTINEL; 7]);
+        for (source, rows, column, output_len) in [
+            (AggregateColumnSourceV1::Row, 8, 2, 8),
+            (AggregateColumnSourceV1::Row, 8, 0, 7),
+            (AggregateColumnSourceV1::Row, 6, 0, 6),
+            (AggregateColumnSourceV1::Auxiliary, 8, 2, 8),
+            (AggregateColumnSourceV1::Auxiliary, 8, 0, 7),
+        ] {
+            assert_column_prevalidation_v1(source, rows, column, output_len);
+        }
 
         // Once a source has begun populating a column, every error path clears
         // the complete destination instead of retaining a successful prefix.
         let mut row_error = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_row_column_v1::<2>(8, 1, &mut row_error, |row| {
+        assert_adapter_error_v1(
+            fill_row_column::<2>(8, 1, &mut row_error, |row| {
                 if row == 3 {
-                    Err(P256AggregateAdapterErrorV1::Source)
+                    Err(Source)
                 } else {
                     Ok([F(row as u64), F((row + 17) as u64)])
                 }
             }),
-            Err(P256AggregateAdapterErrorV1::Source)
+            Source,
         );
         assert_eq!(row_error, [F::ZERO; 8]);
 
         let mut aux_call = 0_usize;
         let mut aux_error = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_aux_column_v1::<2>(8, 1, &mut aux_error, || {
+        assert_adapter_error_v1(
+            fill_aux_column::<2>(8, 1, &mut aux_error, || {
                 let call = aux_call;
                 aux_call += 1;
                 if call == 3 {
-                    Err(P256AggregateAdapterErrorV1::Source)
+                    Err(Source)
                 } else {
                     Ok(Some([F(call as u64), F((call + 29) as u64)]))
                 }
             }),
-            Err(P256AggregateAdapterErrorV1::Source)
+            Source,
         );
         assert_eq!(aux_error, [F::ZERO; 8]);
 
         let rows: [[F; 2]; 8] =
             core::array::from_fn(|row| [F((row + 1) as u64), F((row + 101) as u64)]);
-        let mut short = rows[..7].iter().copied();
-        let mut short_output = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, 0, &mut short_output, || Ok(short.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(short_output, [F::ZERO; 8]);
-
-        let mut extra = rows.iter().copied().chain(core::iter::once(rows[0]));
-        let mut extra_output = [SENTINEL; 8];
-        assert_eq!(
-            fill_aggregate_aux_column_v1(8, 0, &mut extra_output, || Ok(extra.next())),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert_eq!(extra_output, [F::ZERO; 8]);
+        assert_aux_replay_cardinality_clears_v1(&rows, 7);
+        assert_aux_replay_cardinality_clears_v1(&rows, 9);
 
         // A complete successful replay commits the exact transposed column.
         let mut row_success = [SENTINEL; 8];
-        fill_aggregate_row_column_v1::<2>(8, 1, &mut row_success, |row| Ok(rows[row]))
+        fill_row_column::<2>(8, 1, &mut row_success, |row| Ok(rows[row]))
             .expect("complete row column");
         assert_eq!(row_success, rows.map(|row| row[1]));
 
         let mut replay = rows.iter().copied();
         let mut aux_success = [SENTINEL; 8];
-        fill_aggregate_aux_column_v1(8, 0, &mut aux_success, || Ok(replay.next()))
+        fill_aux_column(8, 0, &mut aux_success, || Ok(replay.next()))
             .expect("complete auxiliary column");
         assert_eq!(aux_success, rows.map(|row| row[0]));
     }
@@ -6517,7 +6270,7 @@ mod tests {
         let reduction_trace =
             build_p256_reduction_trace_v1([0_u8; 32]).expect("canonical reduction");
         let mut reduction = P256ReductionAggregateAuxStreamV1::new_v1(
-            P256ReductionAggregateRoleV1::Digest,
+            ReductionRole::Digest,
             &reduction_trace,
             [F(3), F(5), F(7), F(11)],
             cross_challenges(),
@@ -6527,7 +6280,7 @@ mod tests {
             .fixed_row_v1(0)
             .expect("first reduction fixed row");
         let reduction_fixed_last = reduction
-            .fixed_row_v1(P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 - 1)
+            .fixed_row_v1(REDUCTION_TRACE_ROWS - 1)
             .expect("last reduction fixed row");
         let reduction_base = reduction.base_row_v1(0).expect("reduction base row");
         assert!(!reduction.private_is_zeroized_v1());
@@ -6541,7 +6294,7 @@ mod tests {
         );
         assert_eq!(
             reduction
-                .fixed_row_v1(P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 - 1)
+                .fixed_row_v1(REDUCTION_TRACE_ROWS - 1)
                 .expect("padding fixed after zeroize"),
             reduction_fixed_last
         );
@@ -6550,15 +6303,12 @@ mod tests {
             reduction_base
         );
         assert_eq!(reduction.next_aux_row_v1(), Ok(None));
-        let mut reduction_output = [SENTINEL; P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1];
-        assert_eq!(
+        let mut reduction_output = [SENTINEL; REDUCTION_TRACE_ROWS];
+        assert_adapter_error_v1(
             reduction.fill_aux_column_v1(0, &mut reduction_output),
-            Err(P256AggregateAdapterErrorV1::Challenge)
+            Challenge,
         );
-        assert_eq!(
-            reduction_output,
-            [SENTINEL; P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1]
-        );
+        assert_eq!(reduction_output, [SENTINEL; REDUCTION_TRACE_ROWS]);
 
         let low_s_trace = build_p256_low_s_trace_v1([0_u8; 32]).expect("canonical low-S");
         let mut low_s = P256LowSAggregateAuxStreamV1::new_v1(
@@ -6570,7 +6320,7 @@ mod tests {
         .expect("low-S stream");
         let low_s_fixed_first = low_s.fixed_row_v1(0).expect("first low-S fixed row");
         let low_s_fixed_last = low_s
-            .fixed_row_v1(P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 - 1)
+            .fixed_row_v1(LOW_S_TRACE_ROWS - 1)
             .expect("last low-S fixed row");
         let low_s_base = low_s.base_row_v1(0).expect("low-S base row");
         assert!(!low_s.private_is_zeroized_v1());
@@ -6584,7 +6334,7 @@ mod tests {
         );
         assert_eq!(
             low_s
-                .fixed_row_v1(P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 - 1)
+                .fixed_row_v1(LOW_S_TRACE_ROWS - 1)
                 .expect("padding fixed after zeroize"),
             low_s_fixed_last
         );
@@ -6593,19 +6343,16 @@ mod tests {
             low_s_base
         );
         assert_eq!(low_s.next_aux_row_v1(), Ok(None));
-        let mut low_s_output = [SENTINEL; P256_LOW_S_AGGREGATE_TRACE_SIZE_V1];
-        assert_eq!(
-            low_s.fill_aux_column_v1(0, &mut low_s_output),
-            Err(P256AggregateAdapterErrorV1::Challenge)
-        );
-        assert_eq!(low_s_output, [SENTINEL; P256_LOW_S_AGGREGATE_TRACE_SIZE_V1]);
+        let mut low_s_output = [SENTINEL; LOW_S_TRACE_ROWS];
+        assert_adapter_error_v1(low_s.fill_aux_column_v1(0, &mut low_s_output), Challenge);
+        assert_eq!(low_s_output, [SENTINEL; LOW_S_TRACE_ROWS]);
     }
 
     type ScalarFixtureV1 = (
-        Vec<Vec<P256ScalarSourceEventFixedV1>>,
+        Vec<Vec<ScalarEvent>>,
         Vec<Vec<F>>,
         Vec<Vec<F>>,
-        [F; P256_SCALAR_BIT_BUS_LANES_V1],
+        [F; SCALAR_LANES],
     );
 
     fn scalar_fixture(event_slots: usize) -> ScalarFixtureV1 {
@@ -6615,14 +6362,14 @@ mod tests {
                 (0..event_slots)
                     .map(|slot| {
                         if row < 2 {
-                            P256ScalarSourceEventFixedV1 {
+                            ScalarEvent {
                                 active: F::ONE,
                                 scalar: F(u64::try_from(row + 1).expect("scalar")),
                                 window: F(u64::try_from(slot / 4 + 1).expect("window")),
                                 bit: F(u64::try_from(slot % 4 + 1).expect("bit")),
                             }
                         } else {
-                            P256ScalarSourceEventFixedV1::inactive_v1()
+                            ScalarEvent::inactive_v1()
                         }
                     })
                     .collect()
@@ -6648,27 +6395,26 @@ mod tests {
             })
             .collect();
         let challenges = scalar_challenges();
-        let mut terminal = [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1];
+        let mut terminal = [F::ONE; SCALAR_LANES];
         for (events, sources) in events.iter().zip(&sources) {
             let mut scratch = vec![F::ZERO; compact_aux_width_v1(event_slots)];
-            terminal = build_compact_scalar_aux_row_v1(
+            terminal = build_scalar_aux_row(
                 events,
                 sources,
                 terminal,
-                [F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1],
+                [F::ZERO; SCALAR_LANES],
                 challenges,
                 &mut scratch,
             )
             .expect("scalar first pass");
         }
-        let mut running = [F::ONE; P256_SCALAR_BIT_BUS_LANES_V1];
+        let mut running = [F::ONE; SCALAR_LANES];
         let mut aux = Vec::with_capacity(rows);
         for (events, sources) in events.iter().zip(&sources) {
             let mut row = vec![F::ZERO; compact_aux_width_v1(event_slots)];
-            running = build_compact_scalar_aux_row_v1(
-                events, sources, running, terminal, challenges, &mut row,
-            )
-            .expect("scalar second pass");
+            running =
+                build_scalar_aux_row(events, sources, running, terminal, challenges, &mut row)
+                    .expect("scalar second pass");
             aux.push(row);
         }
         assert_eq!(running, terminal);
@@ -6676,17 +6422,17 @@ mod tests {
     }
 
     fn scalar_fixture_residues(
-        events: &[Vec<P256ScalarSourceEventFixedV1>],
+        events: &[Vec<ScalarEvent>],
         sources: &[Vec<F>],
         aux: &[Vec<F>],
     ) -> Vec<F> {
         let rows = events.len();
         (0..rows)
             .flat_map(|row| {
-                evaluate_compact_scalar_residues_v1(
+                evaluate_scalar_residues(
                     &events[row],
                     &sources[row],
-                    P256CrossTraceBoundaryFixedV1::for_row(row, rows).expect("scalar boundary"),
+                    CrossBoundary::for_row(row, rows).expect("scalar boundary"),
                     &aux[row],
                     &aux[(row + 1) % rows],
                     scalar_challenges(),
@@ -6696,17 +6442,25 @@ mod tests {
             .collect()
     }
 
+    fn scalar_fixture_is_valid_v1(
+        events: &[Vec<ScalarEvent>],
+        sources: &[Vec<F>],
+        aux: &[Vec<F>],
+    ) -> bool {
+        residues_are_zero_v1(&scalar_fixture_residues(events, sources, aux))
+    }
+
     #[test]
     fn aggregate_shapes_descriptor_and_copy_challenges_are_exact() {
         assert_eq!(
             [
-                P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
-                P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-                P256_WINDOW_AGGREGATE_TRACE_SIZE_V1,
-                P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-                P256_LOW_S_AGGREGATE_TRACE_SIZE_V1,
-                P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-                P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_SIZE_V1,
+                VALUE_TRACE_ROWS,
+                ARITHMETIC_TRACE_ROWS,
+                WINDOW_TRACE_ROWS,
+                REDUCTION_TRACE_ROWS,
+                LOW_S_TRACE_ROWS,
+                SINK_TRACE_ROWS,
+                SCALAR_TRACE_ROWS,
             ],
             [1 << 19, 1 << 19, 1 << 16, 1 << 5, 1 << 5, 1 << 16, 1 << 8]
         );
@@ -6722,8 +6476,8 @@ mod tests {
         assert_eq!(
             (
                 P256_VALUE_BUS_STARK_BASE_WIDTH_V1,
-                P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1,
-                P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1,
+                VALUE_EXECUTION_AUX_WIDTH,
+                VALUE_EXECUTION_FIXED_WIDTH,
                 P256_VALUE_EXECUTION_AGGREGATE_CONSTRAINT_COUNT_V1,
             ),
             (34, 116, 46, 210)
@@ -6731,8 +6485,8 @@ mod tests {
         assert_eq!(
             (
                 P256_ARITHMETIC_BASE_WIDTH_V1,
-                P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1,
-                P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1,
+                ARITHMETIC_AUX_WIDTH,
+                ARITHMETIC_FIXED_WIDTH,
                 P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1,
             ),
             (211, 72, 134, 455)
@@ -6742,32 +6496,23 @@ mod tests {
             <[u8; 32]>::from(Sha256::digest(ZK_X509_P256_AGGREGATE_ADAPTER_DESCRIPTOR_V1)),
             ZK_X509_P256_AGGREGATE_ADAPTER_DESCRIPTOR_SHA256_V1
         );
-        let challenges = arithmetic_copy_challenges();
+        let challenges = copy_challenges();
         challenges.validate_v1().expect("valid copy challenges");
-        for lane in 0..P256_ARITHMETIC_COPY_LANES_V1 {
+        for lane in 0..COPY_LANES {
             for term in 0..P256_ARITHMETIC_COPY_CHALLENGE_TERMS_V1 {
                 let mut zero = challenges;
                 zero.lanes[lane].terms[term] = F::ZERO;
-                assert_eq!(
-                    zero.validate_v1(),
-                    Err(P256AggregateAdapterErrorV1::Challenge)
-                );
+                assert_eq!(zero.validate_v1(), Err(Challenge));
                 let mut duplicate = challenges;
                 duplicate.lanes[lane].terms[term] = challenges.lanes[0].terms[0];
                 if lane != 0 || term != 0 {
-                    assert_eq!(
-                        duplicate.validate_v1(),
-                        Err(P256AggregateAdapterErrorV1::Challenge)
-                    );
+                    assert_eq!(duplicate.validate_v1(), Err(Challenge));
                 }
             }
         }
         let mut noncanonical = challenges;
         noncanonical.lanes[2].terms[2] = F(u64::MAX);
-        assert_eq!(
-            noncanonical.validate_v1(),
-            Err(P256AggregateAdapterErrorV1::Challenge)
-        );
+        assert_eq!(noncanonical.validate_v1(), Err(Challenge));
         let labels: Vec<_> = P256_ARITHMETIC_COPY_CHALLENGE_LABELS_V1
             .iter()
             .flatten()
@@ -6786,7 +6531,7 @@ mod tests {
         let mut window_scalar_seen = [false; 512];
         let mut arithmetic_scalar_seen = [false; 512];
 
-        for row in 0..P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1 {
+        for row in 0..VALUE_TRACE_ROWS {
             for value_event in value_arithmetic_copy_events_v1(row, P256_ARITHMETIC_OPERATIONS_V1)
                 .expect("value copy schedule")
             {
@@ -6799,10 +6544,10 @@ mod tests {
                 }
             }
         }
-        for row in 0..P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 {
+        for row in 0..ARITHMETIC_TRACE_ROWS {
             for event in arithmetic_value_copy_events_v1(
                 row,
-                P256_ARITHMETIC_OPERATIONS_V1 * P256_ARITHMETIC_ROWS_PER_OPERATION_V1,
+                P256_ARITHMETIC_OPERATIONS_V1 * ARITHMETIC_ROWS_PER_OP,
             )
             .expect("arithmetic copy schedule")
             {
@@ -6835,7 +6580,7 @@ mod tests {
                 }
             }
         }
-        for row in 0..P256_WINDOW_AGGREGATE_TRACE_SIZE_V1 {
+        for row in 0..WINDOW_TRACE_ROWS {
             for event in window_cross_events_v1(row).expect("window schedule") {
                 if event.active == F::ONE {
                     assert_eq!(event.endpoint, F(2));
@@ -6871,14 +6616,14 @@ mod tests {
         assert_eq!(arithmetic_scalar_seen, [true; 512]);
 
         for row in 0..P256_REDUCTION_ROWS_V1 {
-            let digest = reduction_cross_events_v1(P256ReductionAggregateRoleV1::Digest, row)
+            let digest = reduction_cross_events_v1(ReductionRole::Digest, row)
                 .expect("digest reduction schedule");
-            assert_eq!(digest[0], P256CrossTraceEventFixedV1::inactive());
+            assert_eq!(digest[0], CrossEvent::inactive());
             assert_eq!(
                 digest[1].address,
                 F(u64::try_from(DIGEST_REDUCTION_OUTPUT_ADDRESS + row).expect("digest address"))
             );
-            let result = reduction_cross_events_v1(P256ReductionAggregateRoleV1::ResultX, row)
+            let result = reduction_cross_events_v1(ReductionRole::ResultX, row)
                 .expect("result reduction schedule");
             assert_eq!(
                 result[0].address,
@@ -6895,90 +6640,71 @@ mod tests {
                 F(u64::try_from(LOW_S_ADDRESS + row).expect("low-s address"))
             );
         }
-        for row in [
-            P256_REDUCTION_ROWS_V1,
-            P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1 - 1,
-        ] {
+        for row in [P256_REDUCTION_ROWS_V1, REDUCTION_TRACE_ROWS - 1] {
             assert_eq!(
-                reduction_cross_events_v1(P256ReductionAggregateRoleV1::Digest, row)
-                    .expect("digest padding"),
-                [P256CrossTraceEventFixedV1::inactive(); 2]
+                reduction_cross_events_v1(ReductionRole::Digest, row).expect("digest padding"),
+                [CrossEvent::inactive(); 2]
             );
             assert_eq!(
-                reduction_cross_events_v1(P256ReductionAggregateRoleV1::ResultX, row)
-                    .expect("result padding"),
-                [P256CrossTraceEventFixedV1::inactive(); 2]
+                reduction_cross_events_v1(ReductionRole::ResultX, row).expect("result padding"),
+                [CrossEvent::inactive(); 2]
             );
         }
-        for row in [
-            P256_REDUCTION_ROWS_V1,
-            P256_LOW_S_AGGREGATE_TRACE_SIZE_V1 - 1,
-        ] {
+        for row in [P256_REDUCTION_ROWS_V1, LOW_S_TRACE_ROWS - 1] {
             assert_eq!(
                 low_s_cross_event_v1(row).expect("low-s padding"),
-                P256CrossTraceEventFixedV1::inactive()
+                CrossEvent::inactive()
             );
         }
         assert_eq!(
-            P256CrossTraceBoundaryFixedV1::for_row(0, P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1)
-                .expect("first boundary"),
-            P256CrossTraceBoundaryFixedV1 {
+            CrossBoundary::for_row(0, ARITHMETIC_TRACE_ROWS).expect("first boundary"),
+            CrossBoundary {
                 first: F::ONE,
                 last: F::ZERO,
                 continuation: F::ONE,
             }
         );
         assert_eq!(
-            P256CrossTraceBoundaryFixedV1::for_row(
-                P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1 - 1,
-                P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-            )
-            .expect("last boundary"),
-            P256CrossTraceBoundaryFixedV1 {
+            CrossBoundary::for_row(ARITHMETIC_TRACE_ROWS - 1, ARITHMETIC_TRACE_ROWS,)
+                .expect("last boundary"),
+            CrossBoundary {
                 first: F::ZERO,
                 last: F::ONE,
                 continuation: F::ZERO,
             }
         );
-        assert!(
-            value_arithmetic_copy_events_v1(P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1, 1).is_err()
-        );
-        assert!(
-            arithmetic_value_copy_events_v1(P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1, 1).is_err()
-        );
-        assert!(window_cross_events_v1(P256_WINDOW_AGGREGATE_TRACE_SIZE_V1).is_err());
-        assert!(window_scalar_event_v1(P256_WINDOW_AGGREGATE_TRACE_SIZE_V1).is_err());
-        assert!(low_s_cross_event_v1(P256_LOW_S_AGGREGATE_TRACE_SIZE_V1).is_err());
+        assert!(value_arithmetic_copy_events_v1(VALUE_TRACE_ROWS, 1).is_err());
+        assert!(arithmetic_value_copy_events_v1(ARITHMETIC_TRACE_ROWS, 1).is_err());
+        assert!(window_cross_events_v1(WINDOW_TRACE_ROWS).is_err());
+        assert!(window_scalar_event_v1(WINDOW_TRACE_ROWS).is_err());
+        assert!(low_s_cross_event_v1(LOW_S_TRACE_ROWS).is_err());
     }
 
     #[test]
     fn arithmetic_copy_products_reject_all_source_aux_padding_and_opening_mutations() {
-        let challenges = arithmetic_copy_challenges();
-        let (value_events, value_sources) = one_event_fixture(8, 6);
-        let (arithmetic_events, arithmetic_sources) = three_event_fixture(8, 2);
+        let challenges = copy_challenges();
+        let (value_events, value_sources) = copy_fixture(8, 1, 6);
+        let (arithmetic_events, arithmetic_sources) = copy_fixture(8, 3, 2);
         let (value_aux, value_terminal) =
             build_copy_endpoint(&value_events, &value_sources, challenges);
         let (arithmetic_aux, arithmetic_terminal) =
             build_copy_endpoint(&arithmetic_events, &arithmetic_sources, challenges);
         assert_eq!(value_terminal, arithmetic_terminal);
-        assert!(
-            copy_endpoint_residues(&value_events, &value_sources, &value_aux, challenges)
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
-        assert!(
-            copy_endpoint_residues(
-                &arithmetic_events,
-                &arithmetic_sources,
-                &arithmetic_aux,
-                challenges,
-            )
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
+        assert!(copy_endpoint_is_valid_v1(
+            &value_events,
+            &value_sources,
+            &value_aux,
+            challenges,
+        ));
+        assert!(copy_endpoint_is_valid_v1(
+            &arithmetic_events,
+            &arithmetic_sources,
+            &arithmetic_aux,
+            challenges,
+        ));
         assert_eq!(
-            evaluate_p256_arithmetic_copy_terminal_openings_v1(value_terminal, arithmetic_terminal,),
-            [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1]
+            copy_terminal_openings(value_terminal, arithmetic_terminal,),
+            [F::ZERO; COPY_LANES]
         );
 
         for (events, sources, aux, boundary_rows) in [
@@ -6995,9 +6721,7 @@ mod tests {
                     let mut changed = aux.clone();
                     changed[row][column] = changed[row][column].add(F::ONE);
                     assert!(
-                        copy_endpoint_residues(events, sources, &changed, challenges)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !copy_endpoint_is_valid_v1(events, sources, &changed, challenges),
                         "row {row}, aux column {column}"
                     );
                 }
@@ -7010,9 +6734,7 @@ mod tests {
                     let mut changed = sources.clone();
                     changed[row][slot] = changed[row][slot].add(F::ONE);
                     assert!(
-                        copy_endpoint_residues(events, &changed, aux, challenges)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !copy_endpoint_is_valid_v1(events, &changed, aux, challenges),
                         "row {row}, source slot {slot}"
                     );
                     for coordinate in 0..2 {
@@ -7024,9 +6746,7 @@ mod tests {
                                 changed_events[row][slot].address.add(F::ONE);
                         }
                         assert!(
-                            copy_endpoint_residues(&changed_events, sources, aux, challenges,)
-                                .iter()
-                                .any(|residue| *residue != F::ZERO),
+                            !copy_endpoint_is_valid_v1(&changed_events, sources, aux, challenges,),
                             "row {row}, fixed slot {slot}, coordinate {coordinate}"
                         );
                     }
@@ -7038,29 +6758,20 @@ mod tests {
         coordinated_sources[3][0] = coordinated_sources[3][0].add(F::ONE);
         let (coordinated_aux, coordinated_terminal) =
             build_copy_endpoint(&value_events, &coordinated_sources, challenges);
-        assert!(
-            copy_endpoint_residues(
-                &value_events,
-                &coordinated_sources,
-                &coordinated_aux,
-                challenges,
-            )
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
-        assert!(
-            evaluate_p256_arithmetic_copy_terminal_openings_v1(
-                coordinated_terminal,
-                arithmetic_terminal,
-            )
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
-        for lane in 0..P256_ARITHMETIC_COPY_LANES_V1 {
+        assert!(copy_endpoint_is_valid_v1(
+            &value_events,
+            &coordinated_sources,
+            &coordinated_aux,
+            challenges,
+        ));
+        assert!(!residues_are_zero_v1(&copy_terminal_openings(
+            coordinated_terminal,
+            arithmetic_terminal,
+        )));
+        for lane in 0..COPY_LANES {
             let mut forged = arithmetic_terminal;
             forged[lane] = forged[lane].add(F::ONE);
-            let residues =
-                evaluate_p256_arithmetic_copy_terminal_openings_v1(value_terminal, forged);
+            let residues = copy_terminal_openings(value_terminal, forged);
             assert_ne!(residues[lane], F::ZERO);
         }
     }
@@ -7069,19 +6780,13 @@ mod tests {
     fn all_compact_cross_and_scalar_adapter_widths_reject_every_committed_mutation() {
         for event_slots in [1_usize, 2, 3, 6] {
             let (events, sources, aux, start, _) = cross_fixture(event_slots);
-            assert!(
-                cross_fixture_residues(&events, &sources, &aux, start)
-                    .iter()
-                    .all(|residue| *residue == F::ZERO)
-            );
+            assert!(cross_fixture_is_valid_v1(&events, &sources, &aux, start));
             for row in [0_usize, 2, 7] {
                 for column in 0..aux[row].len() {
                     let mut changed = aux.clone();
                     changed[row][column] = changed[row][column].add(F::ONE);
                     assert!(
-                        cross_fixture_residues(&events, &sources, &changed, start)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !cross_fixture_is_valid_v1(&events, &sources, &changed, start),
                         "cross N={event_slots}, row {row}, aux column {column}",
                     );
                 }
@@ -7091,9 +6796,7 @@ mod tests {
                     let mut changed_sources = sources.clone();
                     changed_sources[row][slot] = changed_sources[row][slot].add(F::ONE);
                     assert!(
-                        cross_fixture_residues(&events, &changed_sources, &aux, start)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !cross_fixture_is_valid_v1(&events, &changed_sources, &aux, start),
                         "cross N={event_slots}, row {row}, source {slot}",
                     );
                     for coordinate in 0..3 {
@@ -7111,9 +6814,7 @@ mod tests {
                             _ => unreachable!(),
                         }
                         assert!(
-                            cross_fixture_residues(&changed_events, &sources, &aux, start,)
-                                .iter()
-                                .any(|residue| *residue != F::ZERO),
+                            !cross_fixture_is_valid_v1(&changed_events, &sources, &aux, start),
                             "cross N={event_slots}, row {row}, fixed {slot}/{coordinate}",
                         );
                     }
@@ -7122,28 +6823,20 @@ mod tests {
             let mut inactive_events = events.clone();
             inactive_events[2][0].active = F::ONE;
             assert!(
-                cross_fixture_residues(&inactive_events, &sources, &aux, start)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !cross_fixture_is_valid_v1(&inactive_events, &sources, &aux, start),
                 "cross N={event_slots}, inactive selector",
             );
         }
 
         for event_slots in [1_usize, 8] {
             let (events, sources, aux, _) = scalar_fixture(event_slots);
-            assert!(
-                scalar_fixture_residues(&events, &sources, &aux)
-                    .iter()
-                    .all(|residue| *residue == F::ZERO)
-            );
+            assert!(scalar_fixture_is_valid_v1(&events, &sources, &aux));
             for row in [0_usize, 2, 7] {
                 for column in 0..aux[row].len() {
                     let mut changed = aux.clone();
                     changed[row][column] = changed[row][column].add(F::ONE);
                     assert!(
-                        scalar_fixture_residues(&events, &sources, &changed)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !scalar_fixture_is_valid_v1(&events, &sources, &changed),
                         "scalar N={event_slots}, row {row}, aux column {column}",
                     );
                 }
@@ -7153,9 +6846,7 @@ mod tests {
                     let mut changed_sources = sources.clone();
                     changed_sources[row][slot] = changed_sources[row][slot].add(F::ONE);
                     assert!(
-                        scalar_fixture_residues(&events, &changed_sources, &aux)
-                            .iter()
-                            .any(|residue| *residue != F::ZERO),
+                        !scalar_fixture_is_valid_v1(&events, &changed_sources, &aux),
                         "scalar N={event_slots}, row {row}, source {slot}",
                     );
                     for coordinate in 0..4 {
@@ -7169,9 +6860,7 @@ mod tests {
                             _ => unreachable!(),
                         }
                         assert!(
-                            scalar_fixture_residues(&changed_events, &sources, &aux)
-                                .iter()
-                                .any(|residue| *residue != F::ZERO),
+                            !scalar_fixture_is_valid_v1(&changed_events, &sources, &aux),
                             "scalar N={event_slots}, row {row}, fixed {slot}/{coordinate}",
                         );
                     }
@@ -7180,9 +6869,7 @@ mod tests {
             let mut inactive_events = events.clone();
             inactive_events[2][0].active = F::ONE;
             assert!(
-                scalar_fixture_residues(&inactive_events, &sources, &aux)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
+                !scalar_fixture_is_valid_v1(&inactive_events, &sources, &aux),
                 "scalar N={event_slots}, inactive selector",
             );
         }
@@ -7199,19 +6886,19 @@ mod tests {
     #[test]
     fn every_aggregate_terminal_projection_reads_the_registered_columns() {
         let (_, _, window_rows, window_start, window_terminal) = cross_fixture(3);
-        let mut window_first = [F::ZERO; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1];
-        let mut window_last = [F::ZERO; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1];
+        let mut window_first = [F::ZERO; WINDOW_AUX_WIDTH];
+        let mut window_last = [F::ZERO; WINDOW_AUX_WIDTH];
         window_first[WINDOW_CROSS_AUX..WINDOW_SCALAR_AUX].copy_from_slice(&window_rows[0]);
         window_last[WINDOW_CROSS_AUX..WINDOW_SCALAR_AUX].copy_from_slice(&window_rows[7]);
         assert_eq!(
             p256_window_cross_terminal_claim_v1(&window_first, &window_last),
-            Ok(P256CrossTraceTerminalClaimV1 {
-                role: P256CrossTraceTerminalRoleV1::WindowBatch,
+            Ok(TerminalClaim {
+                role: TerminalRole::WindowBatch,
                 start: window_start,
                 terminal: window_terminal,
             })
         );
-        let mut window_fixed = [F::ZERO; P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1];
+        let mut window_fixed = [F::ZERO; WINDOW_FIXED_WIDTH];
         window_fixed[WINDOW_BOUNDARY_FIXED + 1] = F::ONE;
         assert_eq!(p256_window_last_selector_v1(&window_fixed), F::ONE);
         assert_eq!(
@@ -7220,29 +6907,23 @@ mod tests {
         );
 
         let (_, _, reduction_rows, reduction_start, reduction_terminal) = cross_fixture(2);
-        let mut reduction_first = [F::ZERO; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1];
-        let mut reduction_last = [F::ZERO; P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1];
+        let mut reduction_first = [F::ZERO; REDUCTION_AUX_WIDTH];
+        let mut reduction_last = [F::ZERO; REDUCTION_AUX_WIDTH];
         reduction_first[REDUCTION_CROSS_AUX..].copy_from_slice(&reduction_rows[0]);
         reduction_last[REDUCTION_CROSS_AUX..].copy_from_slice(&reduction_rows[7]);
         for (role, terminal_role) in [
-            (
-                P256ReductionAggregateRoleV1::Digest,
-                P256CrossTraceTerminalRoleV1::DigestReduction,
-            ),
-            (
-                P256ReductionAggregateRoleV1::ResultX,
-                P256CrossTraceTerminalRoleV1::ResultXReduction,
-            ),
+            (ReductionRole::Digest, TerminalRole::DigestReduction),
+            (ReductionRole::ResultX, TerminalRole::ResultXReduction),
         ] {
             assert_eq!(
                 p256_reduction_cross_terminal_claim_v1(role, &reduction_first, &reduction_last,),
-                Ok(P256CrossTraceTerminalClaimV1 {
+                Ok(TerminalClaim {
                     role: terminal_role,
                     start: reduction_start,
                     terminal: reduction_terminal,
                 })
             );
-            let mut reduction_fixed = [F::ZERO; P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1];
+            let mut reduction_fixed = [F::ZERO; REDUCTION_FIXED_WIDTH];
             reduction_fixed[REDUCTION_BOUNDARY_FIXED + 1] = F::ONE;
             assert_eq!(p256_reduction_last_selector_v1(&reduction_fixed), F::ONE);
             assert_eq!(
@@ -7252,19 +6933,19 @@ mod tests {
         }
 
         let (_, _, low_s_rows, low_s_start, low_s_terminal) = cross_fixture(1);
-        let mut low_s_first = [F::ZERO; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1];
-        let mut low_s_last = [F::ZERO; P256_LOW_S_AGGREGATE_AUX_WIDTH_V1];
+        let mut low_s_first = [F::ZERO; LOW_S_AUX_WIDTH];
+        let mut low_s_last = [F::ZERO; LOW_S_AUX_WIDTH];
         low_s_first[LOW_S_CROSS_AUX..].copy_from_slice(&low_s_rows[0]);
         low_s_last[LOW_S_CROSS_AUX..].copy_from_slice(&low_s_rows[7]);
         assert_eq!(
             p256_low_s_cross_terminal_claim_v1(&low_s_first, &low_s_last),
-            Ok(P256CrossTraceTerminalClaimV1 {
-                role: P256CrossTraceTerminalRoleV1::WalletLowS,
+            Ok(TerminalClaim {
+                role: TerminalRole::WalletLowS,
                 start: low_s_start,
                 terminal: low_s_terminal,
             })
         );
-        let mut low_s_fixed = [F::ZERO; P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1];
+        let mut low_s_fixed = [F::ZERO; LOW_S_FIXED_WIDTH];
         low_s_fixed[LOW_S_BOUNDARY_FIXED + 1] = F::ONE;
         assert_eq!(p256_low_s_last_selector_v1(&low_s_fixed), F::ONE);
         assert_eq!(
@@ -7278,14 +6959,14 @@ mod tests {
         assert_eq!(p256_binding_sink_terminal_v1(&sink_last), Ok(sink_terminal));
 
         let (_, _, window_scalar_rows, window_scalar_terminal) = scalar_fixture(1);
-        let mut window_scalar_last = [F::ZERO; P256_WINDOW_AGGREGATE_AUX_WIDTH_V1];
+        let mut window_scalar_last = [F::ZERO; WINDOW_AUX_WIDTH];
         window_scalar_last[WINDOW_SCALAR_AUX..].copy_from_slice(&window_scalar_rows[7]);
         assert_eq!(
             p256_window_scalar_terminal_v1(&window_scalar_last),
             Ok(window_scalar_terminal)
         );
         let (_, _, arithmetic_scalar_rows, arithmetic_scalar_terminal) = scalar_fixture(8);
-        let mut arithmetic_scalar_last = [F::ZERO; P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1];
+        let mut arithmetic_scalar_last = [F::ZERO; ARITHMETIC_AUX_WIDTH];
         arithmetic_scalar_last[ARITHMETIC_SCALAR_AUX..ARITHMETIC_VALUE_COPY_AUX]
             .copy_from_slice(&arithmetic_scalar_rows[7]);
         assert_eq!(
@@ -7299,7 +6980,7 @@ mod tests {
                 window_scalar_terminal,
                 [arithmetic_scalar_terminal, window_scalar_terminal],
             ),
-            [F::ZERO; 2 * P256_SCALAR_BIT_BUS_LANES_V1]
+            [F::ZERO; 2 * SCALAR_LANES]
         );
         let mut forged_bus = [arithmetic_scalar_terminal, window_scalar_terminal];
         forged_bus[1][2] = forged_bus[1][2].add(F::ONE);
@@ -7309,7 +6990,7 @@ mod tests {
                 arithmetic_scalar_terminal,
                 window_scalar_terminal,
                 forged_bus,
-            )[P256_SCALAR_BIT_BUS_LANES_V1 + 2],
+            )[SCALAR_LANES + 2],
             F::ZERO
         );
         assert_eq!(
@@ -7319,19 +7000,17 @@ mod tests {
                 window_scalar_terminal,
                 forged_bus,
             ),
-            [F::ZERO; 2 * P256_SCALAR_BIT_BUS_LANES_V1]
+            [F::ZERO; 2 * SCALAR_LANES]
         );
 
         let writer_start = [F(17), F(19), F(23), F(29)];
         let writer_terminal = [F(31), F(37), F(41), F(43)];
         let writer_first_row = P256CrossTraceWriterAuxRowV1 {
-            event_values: [F::ZERO; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
-            powers: [[[F::ZERO; 8]; P256_CROSS_TRACE_LANES_V1];
-                P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
-            selected_power: [[F::ZERO; P256_CROSS_TRACE_LANES_V1];
-                P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
-            product_before: [writer_start; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
-            terminal: [F::ZERO; P256_CROSS_TRACE_LANES_V1],
+            event_values: [F::ZERO; VALUE_FACTORS_PER_ROW],
+            powers: [[[F::ZERO; 8]; CROSS_LANES]; VALUE_FACTORS_PER_ROW],
+            selected_power: [[F::ZERO; CROSS_LANES]; VALUE_FACTORS_PER_ROW],
+            product_before: [writer_start; VALUE_FACTORS_PER_ROW],
+            terminal: [F::ZERO; CROSS_LANES],
         };
         let writer_last_row = P256CrossTraceWriterAuxRowV1 {
             terminal: writer_terminal,
@@ -7345,16 +7024,16 @@ mod tests {
             decode_writer_aux_v1(&flatten_writer_aux_v1(writer_last_row)),
             Ok(writer_last_row)
         );
-        let mut value_first = [F::ZERO; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1];
-        let mut value_last = [F::ZERO; P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1];
+        let mut value_first = [F::ZERO; VALUE_EXECUTION_AUX_WIDTH];
+        let mut value_last = [F::ZERO; VALUE_EXECUTION_AUX_WIDTH];
         value_first[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX]
             .copy_from_slice(&flatten_writer_aux_v1(writer_first_row));
         value_last[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX]
             .copy_from_slice(&flatten_writer_aux_v1(writer_last_row));
         assert_eq!(
             p256_value_execution_cross_terminal_claim_v1(&value_first, &value_last),
-            Ok(P256CrossTraceTerminalClaimV1 {
-                role: P256CrossTraceTerminalRoleV1::ValueWriter,
+            Ok(TerminalClaim {
+                role: TerminalRole::ValueWriter,
                 start: writer_start,
                 terminal: writer_terminal,
             })
@@ -7367,7 +7046,7 @@ mod tests {
         let writer_fixed =
             P256CrossTraceWriterSourceFixedV1::compile_v1(P256EcdsaRoleV1::WalletOwnership)
                 .expect("writer fixed");
-        let mut value_fixed = [F::ZERO; P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1];
+        let mut value_fixed = [F::ZERO; VALUE_EXECUTION_FIXED_WIDTH];
         value_fixed[VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED + 1] = F::ONE;
         assert_eq!(p256_value_execution_last_selector_v1(&value_fixed), F::ONE);
         assert_eq!(
@@ -7376,9 +7055,9 @@ mod tests {
                 writer_terminal,
                 writer_terminal,
             ),
-            [F::ZERO; P256_CROSS_TRACE_LANES_V1]
+            [F::ZERO; CROSS_LANES]
         );
-        for row in [0, P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1 - 1] {
+        for row in [0, VALUE_TRACE_ROWS - 1] {
             let typed = writer_fixed.row_v1(row).expect("writer fixed row");
             assert_eq!(
                 decode_writer_fixed_v1(&encode_writer_fixed_v1(typed)),
@@ -7396,49 +7075,33 @@ mod tests {
     #[test]
     fn arithmetic_copy_known_answer_binds_real_value_bus_and_arithmetic_openings() {
         let operations = [
-            ZkX509P256ArithmeticOperationV1 {
-                kind: ZkX509P256ArithmeticKindV1::Add,
-                modulus: ZkX509P256ModulusV1::BaseField,
-                a: small_be(3),
-                b: small_be(5),
-                c: small_be(8),
-            },
-            ZkX509P256ArithmeticOperationV1 {
-                kind: ZkX509P256ArithmeticKindV1::Multiply,
-                modulus: ZkX509P256ModulusV1::BaseField,
-                a: small_be(8),
-                b: small_be(5),
-                c: small_be(40),
-            },
-        ];
+            (ZkX509P256ArithmeticKindV1::Add, 3, 5, 8),
+            (ZkX509P256ArithmeticKindV1::Multiply, 8, 5, 40),
+        ]
+        .map(|(kind, a, b, c)| ZkX509P256ArithmeticOperationV1 {
+            kind,
+            modulus: ZkX509P256ModulusV1::BaseField,
+            a: small_be(a),
+            b: small_be(b),
+            c: small_be(c),
+        });
         let initial = [
-            P256InitialValueBindingV1 {
-                id: P256ValueIdV1(0),
-                modulus: ZkX509P256ModulusV1::BaseField,
-                value: small_be(3),
-                kind: P256InitialValueKindV1::Input,
-            },
-            P256InitialValueBindingV1 {
-                id: P256ValueIdV1(1),
-                modulus: ZkX509P256ModulusV1::BaseField,
-                value: small_be(5),
-                kind: P256InitialValueKindV1::Constant,
-            },
-        ];
-        let linked = [
-            P256LinkedOperationV1 {
-                a: P256ValueIdV1(0),
-                b: P256ValueIdV1(1),
-                c: P256ValueIdV1(2),
-                operation: operations[0],
-            },
-            P256LinkedOperationV1 {
-                a: P256ValueIdV1(2),
-                b: P256ValueIdV1(1),
-                c: P256ValueIdV1(3),
-                operation: operations[1],
-            },
-        ];
+            (0, 3, P256InitialValueKindV1::Input),
+            (1, 5, P256InitialValueKindV1::Constant),
+        ]
+        .map(|(id, value, kind)| P256InitialValueBindingV1 {
+            id: P256ValueIdV1(id),
+            modulus: ZkX509P256ModulusV1::BaseField,
+            value: small_be(value),
+            kind,
+        });
+        let linked =
+            [(0, 1, 2, 0), (2, 1, 3, 1)].map(|(a, b, c, operation)| P256LinkedOperationV1 {
+                a: P256ValueIdV1(a),
+                b: P256ValueIdV1(b),
+                c: P256ValueIdV1(c),
+                operation: operations[operation],
+            });
         let arithmetic =
             build_zk_x509_p256_arithmetic_trace_v1(&operations).expect("KAT arithmetic trace");
         let value_challenges = P256ValueBusChallengesV1 {
@@ -7506,14 +7169,14 @@ mod tests {
 
         for operation in 0..operations.len() {
             for limb in 0..16 {
-                let arithmetic_row = operation * P256_ARITHMETIC_ROWS_PER_OPERATION_V1 + limb;
+                let arithmetic_row = operation * ARITHMETIC_ROWS_PER_OP + limb;
                 let expected = p256_arithmetic_operand_limbs_v1(&arithmetic, operation, limb)
                     .expect("typed operand limbs");
                 assert_eq!(arithmetic_sources[arithmetic_row], expected);
                 for (slot, expected) in expected.into_iter().enumerate() {
                     let factor = operation * P256_VALUE_BUS_SEGMENT_ROWS_V1 + limb * 3 + slot;
-                    let value_row = factor / P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1;
-                    let value_slot = factor % P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1;
+                    let value_row = factor / VALUE_FACTORS_PER_ROW;
+                    let value_slot = factor % VALUE_FACTORS_PER_ROW;
                     assert_eq!(
                         value_sources[value_row][value_slot], expected,
                         "operation {operation}, limb {limb}, slot {slot}",
@@ -7522,7 +7185,7 @@ mod tests {
             }
         }
 
-        let copy_challenges = arithmetic_copy_challenges();
+        let copy_challenges = copy_challenges();
         let (value_aux, value_terminal) =
             build_copy_endpoint(&value_events, &value_sources, copy_challenges);
         let (arithmetic_aux, arithmetic_terminal) =
@@ -7535,34 +7198,26 @@ mod tests {
         ];
         assert_eq!(value_terminal, expected_terminal);
         assert_eq!(arithmetic_terminal, expected_terminal);
-        assert!(
-            copy_endpoint_residues(&value_events, &value_sources, &value_aux, copy_challenges,)
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
-        assert!(
-            copy_endpoint_residues(
-                &arithmetic_events,
-                &arithmetic_sources,
-                &arithmetic_aux,
-                copy_challenges,
-            )
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
+        assert!(copy_endpoint_is_valid_v1(
+            &value_events,
+            &value_sources,
+            &value_aux,
+            copy_challenges,
+        ));
+        assert!(copy_endpoint_is_valid_v1(
+            &arithmetic_events,
+            &arithmetic_sources,
+            &arithmetic_aux,
+            copy_challenges,
+        ));
         assert_eq!(
-            evaluate_p256_arithmetic_copy_terminal_openings_v1(value_terminal, arithmetic_terminal,),
-            [F::ZERO; P256_ARITHMETIC_COPY_LANES_V1]
+            copy_terminal_openings(value_terminal, arithmetic_terminal,),
+            [F::ZERO; COPY_LANES]
         );
     }
 
-    fn canonical_terminal_chain(
-        role: P256EcdsaRoleV1,
-    ) -> (
-        Vec<P256CrossTraceTerminalClaimV1>,
-        [F; P256_CROSS_TRACE_LANES_V1],
-    ) {
-        let mut running = [F::ONE; P256_CROSS_TRACE_LANES_V1];
+    fn canonical_terminal_chain(role: P256EcdsaRoleV1) -> (Vec<TerminalClaim>, [F; CROSS_LANES]) {
+        let mut running = [F::ONE; CROSS_LANES];
         let mut claims = Vec::new();
         for (index, source_role) in p256_cross_trace_terminal_roles_v1(role)
             .iter()
@@ -7570,7 +7225,7 @@ mod tests {
             .enumerate()
         {
             let terminal = core::array::from_fn(|lane| F((index * 13 + lane + 7) as u64));
-            claims.push(P256CrossTraceTerminalClaimV1 {
+            claims.push(TerminalClaim {
                 role: source_role,
                 start: running,
                 terminal,
@@ -7580,8 +7235,8 @@ mod tests {
         (claims, running)
     }
 
-    fn bus_terminal_claims(groups: [[F; P256_CROSS_TRACE_LANES_V1]; 8]) -> P256BusTerminalClaimsV1 {
-        P256BusTerminalClaimsV1 {
+    fn bus_terminal_claims(groups: [[F; CROSS_LANES]; 8]) -> BusClaims {
+        BusClaims {
             value_execution: groups[0],
             value_sorted: groups[1],
             value_arithmetic_copy: groups[2],
@@ -7593,7 +7248,7 @@ mod tests {
         }
     }
 
-    fn canonical_bus_terminal_claims() -> P256BusTerminalClaimsV1 {
+    fn canonical_bus_terminal_claims() -> BusClaims {
         bus_terminal_claims([
             [F(11), F(12), F(13), F(14)],
             [F(11), F(12), F(13), F(14)],
@@ -7606,9 +7261,55 @@ mod tests {
         ])
     }
 
-    fn terminal_claim_transcript() -> TransparentTranscriptV1 {
+    fn claim_transcript() -> TransparentTranscriptV1 {
         TransparentTranscriptV1::new(b"p256-claim-test", &[7_u8; 32], &[9_u8; 32])
             .expect("claim transcript")
+    }
+
+    fn assert_adapter_error_v1<T>(result: Result<T, AdapterError>, expected: AdapterError) {
+        assert_eq!(result.err(), Some(expected));
+    }
+
+    fn assert_topology_v1(result: Result<(), AdapterError>) {
+        assert_adapter_error_v1(result, Topology);
+    }
+
+    fn cross_claims_valid(
+        role: P256EcdsaRoleV1,
+        sources: &[TerminalClaim],
+        sink: [F; CROSS_LANES],
+        expectation: &'static str,
+    ) -> bool {
+        residues_are_zero_v1(&cross_terminal_equalities(role, sources, sink).expect(expectation))
+    }
+
+    fn bus_claims_valid(claims: BusClaims, expectation: &'static str) -> bool {
+        residues_are_zero_v1(&bus_terminal_equalities(claims).expect(expectation))
+    }
+
+    fn assert_absorb_topology_v1(
+        role: P256EcdsaRoleV1,
+        buses: BusClaims,
+        cross_sources: &[TerminalClaim],
+        sink: [F; CROSS_LANES],
+    ) {
+        assert_topology_v1(absorb_terminal_claims(
+            &mut claim_transcript(),
+            role,
+            buses,
+            cross_sources,
+            sink,
+        ));
+    }
+
+    fn assert_cross_claim_topology_v1(
+        role: P256EcdsaRoleV1,
+        buses: BusClaims,
+        cross_sources: &[TerminalClaim],
+        sink: [F; CROSS_LANES],
+    ) {
+        assert_topology_v1(cross_terminal_equalities(role, cross_sources, sink).map(|_| ()));
+        assert_absorb_topology_v1(role, buses, cross_sources, sink);
     }
 
     #[test]
@@ -7618,104 +7319,55 @@ mod tests {
             P256EcdsaRoleV1::WalletOwnership,
         ] {
             let (canonical, sink) = canonical_terminal_chain(role);
-            assert!(
-                evaluate_p256_cross_trace_terminal_claim_equalities_v1(role, &canonical, sink)
-                    .expect("canonical terminal claims")
-                    .iter()
-                    .all(|residue| *residue == F::ZERO)
-            );
-            let buses = canonical_bus_terminal_claims();
-            assert_eq!(
-                evaluate_p256_bus_terminal_claim_equalities_v1(buses),
-                Ok([F::ZERO; 4 * P256_CROSS_TRACE_LANES_V1])
-            );
-            let mut canonical_transcript = terminal_claim_transcript();
-            absorb_p256_terminal_claims_v1(
-                &mut canonical_transcript,
+            assert!(cross_claims_valid(
                 role,
-                buses,
                 &canonical,
                 sink,
-            )
-            .expect("absorb canonical claims");
+                "canonical terminal claims",
+            ));
+            let buses = canonical_bus_terminal_claims();
+            assert_eq!(
+                bus_terminal_equalities(buses),
+                Ok([F::ZERO; 4 * CROSS_LANES])
+            );
+            let mut canonical_transcript = claim_transcript();
+            absorb_terminal_claims(&mut canonical_transcript, role, buses, &canonical, sink)
+                .expect("absorb canonical claims");
             let canonical_state = canonical_transcript.state();
 
             let mut missing = canonical.clone();
             missing.pop();
-            assert_eq!(
-                evaluate_p256_cross_trace_terminal_claim_equalities_v1(role, &missing, sink),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    buses,
-                    &missing,
-                    sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
+            assert_cross_claim_topology_v1(role, buses, &missing, sink);
             let mut duplicate = canonical.clone();
             duplicate.push(canonical[0]);
-            assert_eq!(
-                evaluate_p256_cross_trace_terminal_claim_equalities_v1(role, &duplicate, sink),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    buses,
-                    &duplicate,
-                    sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
+            assert_cross_claim_topology_v1(role, buses, &duplicate, sink);
             let mut reordered = canonical.clone();
             reordered.swap(0, 1);
-            assert_eq!(
-                evaluate_p256_cross_trace_terminal_claim_equalities_v1(role, &reordered, sink),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    buses,
-                    &reordered,
-                    sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
+            assert_cross_claim_topology_v1(role, buses, &reordered, sink);
 
             for index in 0..canonical.len() {
-                for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+                for lane in 0..CROSS_LANES {
                     let mut forged = canonical.clone();
                     forged[index].start[lane] = forged[index].start[lane].add(F::ONE);
-                    assert!(
-                        evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                            role, &forged, sink,
-                        )
-                        .expect("start-claim residues")
-                            .iter()
-                            .any(|residue| *residue != F::ZERO)
-                    );
-                    let mut transcript = terminal_claim_transcript();
-                    absorb_p256_terminal_claims_v1(&mut transcript, role, buses, &forged, sink)
+                    assert!(!cross_claims_valid(
+                        role,
+                        &forged,
+                        sink,
+                        "start-claim residues",
+                    ));
+                    let mut transcript = claim_transcript();
+                    absorb_terminal_claims(&mut transcript, role, buses, &forged, sink)
                         .expect("absorb forged start");
                     assert_ne!(transcript.state(), canonical_state);
 
                     let mut forged = canonical.clone();
                     forged[index].terminal[lane] = forged[index].terminal[lane].add(F::ONE);
-                    assert!(
-                        evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                            role, &forged, sink,
-                        )
-                            .expect("terminal residues")
-                            .iter()
-                            .any(|residue| *residue != F::ZERO)
-                    );
+                    assert!(!cross_claims_valid(
+                        role,
+                        &forged,
+                        sink,
+                        "terminal residues",
+                    ));
                     assert_ne!(
                         evaluate_p256_terminal_claim_binding_v1(
                             F::ONE,
@@ -7730,23 +7382,19 @@ mod tests {
                             canonical[index].terminal,
                             forged[index].terminal,
                         ),
-                        [F::ZERO; P256_CROSS_TRACE_LANES_V1]
+                        [F::ZERO; CROSS_LANES]
                     );
                 }
             }
-            for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+            for lane in 0..CROSS_LANES {
                 let mut forged_sink = sink;
                 forged_sink[lane] = forged_sink[lane].add(F::ONE);
-                assert!(
-                    evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                        role,
-                        &canonical,
-                        forged_sink,
-                    )
-                    .expect("sink residues")
-                    .iter()
-                    .any(|residue| *residue != F::ZERO)
-                );
+                assert!(!cross_claims_valid(
+                    role,
+                    &canonical,
+                    forged_sink,
+                    "sink residues",
+                ));
             }
 
             let canonical_groups = [
@@ -7760,18 +7408,13 @@ mod tests {
                 buses.scalar_bus_window,
             ];
             for group in 0..canonical_groups.len() {
-                for lane in 0..P256_CROSS_TRACE_LANES_V1 {
+                for lane in 0..CROSS_LANES {
                     let mut groups = canonical_groups;
                     groups[group][lane] = groups[group][lane].add(F::ONE);
                     let forged = bus_terminal_claims(groups);
-                    assert!(
-                        evaluate_p256_bus_terminal_claim_equalities_v1(forged)
-                            .expect("bus claim residues")
-                            .iter()
-                            .any(|residue| *residue != F::ZERO)
-                    );
-                    let mut transcript = terminal_claim_transcript();
-                    absorb_p256_terminal_claims_v1(&mut transcript, role, forged, &canonical, sink)
+                    assert!(!bus_claims_valid(forged, "bus claim residues"));
+                    let mut transcript = claim_transcript();
+                    absorb_terminal_claims(&mut transcript, role, forged, &canonical, sink)
                         .expect("absorb forged bus claim");
                     assert_ne!(transcript.state(), canonical_state);
                 }
@@ -7779,54 +7422,28 @@ mod tests {
 
             let mut noncanonical_cross = canonical.clone();
             noncanonical_cross[0].terminal[0] = F(u64::MAX);
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    buses,
-                    &noncanonical_cross,
-                    sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
+            assert_absorb_topology_v1(role, buses, &noncanonical_cross, sink);
             let mut noncanonical_groups = canonical_groups;
             noncanonical_groups[0][0] = F(u64::MAX);
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    bus_terminal_claims(noncanonical_groups),
-                    &canonical,
-                    sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
+            assert_absorb_topology_v1(
+                role,
+                bus_terminal_claims(noncanonical_groups),
+                &canonical,
+                sink,
             );
             let mut noncanonical_sink = sink;
             noncanonical_sink[0] = F(u64::MAX);
-            assert_eq!(
-                absorb_p256_terminal_claims_v1(
-                    &mut terminal_claim_transcript(),
-                    role,
-                    buses,
-                    &canonical,
-                    noncanonical_sink,
-                ),
-                Err(P256AggregateAdapterErrorV1::Topology)
-            );
+            assert_absorb_topology_v1(role, buses, &canonical, noncanonical_sink);
         }
 
         let (wallet, wallet_sink) = canonical_terminal_chain(P256EcdsaRoleV1::WalletOwnership);
-        assert_eq!(
-            evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                P256EcdsaRoleV1::CertificateOrCrl,
-                &wallet,
-                wallet_sink,
-            ),
-            Err(P256AggregateAdapterErrorV1::Topology)
+        assert_topology_v1(
+            cross_terminal_equalities(P256EcdsaRoleV1::CertificateOrCrl, &wallet, wallet_sink)
+                .map(|_| ()),
         );
     }
 
-    fn run_p256_main_test_on_explicit_stack_v1(name: &'static str, body: fn()) {
+    fn run_main_test(name: &'static str, body: fn()) {
         std::thread::scope(|scope| {
             let thread = std::thread::Builder::new()
                 .name(name.to_owned())
@@ -7839,15 +7456,14 @@ mod tests {
 
     #[test]
     fn p256_main_ephemeral_stream_zeroization_is_recursive_and_idempotent() {
-        run_p256_main_test_on_explicit_stack_v1(
+        run_main_test(
             "p256-main-stream-zeroization",
             p256_main_ephemeral_stream_zeroization_body_v1,
         );
     }
 
     fn p256_main_ephemeral_stream_zeroization_body_v1() {
-        let fixture =
-            p256_main_canonical_materials_for_test_v1().expect("canonical P-256 MAIN materials");
+        let fixture = canonical_main_test_materials().expect("canonical P-256 MAIN materials");
         let mut source =
             P256MainBaseSourceV1::from_materials_for_test_v1(&fixture.materials, fixture.selection)
                 .expect("canonical five-signature base source");
@@ -7912,7 +7528,7 @@ mod tests {
 
     #[test]
     fn p256_main_registration_and_verifier_fixed_source_are_closed_and_exact() {
-        run_p256_main_test_on_explicit_stack_v1(
+        run_main_test(
             "p256-main-registration",
             p256_main_registration_and_verifier_fixed_source_body_v1,
         );
@@ -7920,7 +7536,7 @@ mod tests {
 
     #[test]
     fn p256_main_arithmetic_copy_selectors_use_true_logical_row_bound() {
-        let logical_rows = P256_ARITHMETIC_OPERATIONS_V1 * P256_ARITHMETIC_ROWS_PER_OPERATION_V1;
+        let logical_rows = P256_ARITHMETIC_OPERATIONS_V1 * ARITHMETIC_ROWS_PER_OP;
         for role in [
             P256EcdsaRoleV1::CertificateOrCrl,
             P256EcdsaRoleV1::WalletOwnership,
@@ -7929,7 +7545,7 @@ mod tests {
                 P256MainArithmeticFixedSourceV1::new_v1(role).expect("closed arithmetic source");
             for row in [
                 P256_ARITHMETIC_OPERATIONS_V1,
-                464 * P256_ARITHMETIC_ROWS_PER_OPERATION_V1,
+                464 * ARITHMETIC_ROWS_PER_OP,
                 logical_rows - 17,
                 logical_rows - 16,
                 logical_rows - 1,
@@ -7953,10 +7569,24 @@ mod tests {
         }
     }
 
+    fn expected_main_shape_v1(registration: MainRegistration) -> [usize; 4] {
+        match (registration.adapter_v1(), registration.local_instance_v1()) {
+            (MainAdapter::ValueBus, 0) => [1 << 19, 34, 116, 46],
+            (MainAdapter::ValueBus, 1) => [1 << 19, 34, 12, 22],
+            (MainAdapter::Arithmetic, 0) => [1 << 19, 211, 72, 134],
+            (MainAdapter::WindowBatch, 0) => [1 << 16, 61, 37, 47],
+            (MainAdapter::Reduction, 0 | 1) => [1 << 5, 56, 19, 45],
+            (MainAdapter::WalletLowS, 0) => [1 << 5, 36, 14, 42],
+            (MainAdapter::BindingSink, 0) => [1 << 16, 25, 38, 36],
+            (MainAdapter::ScalarBitBus, 0) => [1 << 8, 6, 32, 16],
+            _ => panic!("constructor admitted an invalid MAIN registration"),
+        }
+    }
+
     fn p256_main_registration_and_verifier_fixed_source_body_v1() {
         let registrations = canonical_p256_main_registrations_v1().expect("canonical MAIN order");
         assert_eq!(registrations.len(), 41);
-        validate_p256_main_registration_order_v1(&registrations).expect("exact MAIN order");
+        validate_main_registration_order(&registrations).expect("exact MAIN order");
         for (index, registration) in registrations.iter().copied().enumerate() {
             let signature = registration.signature_v1();
             assert!(signature < P256_X5S1_SIGNATURES_V1, "registration {index}");
@@ -7969,65 +7599,14 @@ mod tests {
                 }
             );
             let shape = registration.shape_v1().expect("validated MAIN shape");
-            let expected = match (registration.adapter_v1(), registration.local_instance_v1()) {
-                (P256MainAdapterV1::ValueBus, 0) => (
-                    P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
-                    P256_VALUE_BUS_STARK_BASE_WIDTH_V1,
-                    P256_VALUE_EXECUTION_AGGREGATE_AUX_WIDTH_V1,
-                    P256_VALUE_EXECUTION_AGGREGATE_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::ValueBus, 1) => (
-                    P256_VALUE_BUS_AGGREGATE_TRACE_SIZE_V1,
-                    P256_VALUE_BUS_STARK_BASE_WIDTH_V1,
-                    P256_VALUE_BUS_STARK_AUX_WIDTH_V1,
-                    P256_VALUE_BUS_STARK_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::Arithmetic, 0) => (
-                    P256_ARITHMETIC_AGGREGATE_TRACE_SIZE_V1,
-                    P256_ARITHMETIC_BASE_WIDTH_V1,
-                    P256_ARITHMETIC_AGGREGATE_AUX_WIDTH_V1,
-                    P256_ARITHMETIC_AGGREGATE_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::WindowBatch, 0) => (
-                    P256_WINDOW_AGGREGATE_TRACE_SIZE_V1,
-                    P256_WINDOW_BASE_WIDTH_V1,
-                    P256_WINDOW_AGGREGATE_AUX_WIDTH_V1,
-                    P256_WINDOW_AGGREGATE_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::Reduction, 0 | 1) => (
-                    P256_REDUCTION_AGGREGATE_TRACE_SIZE_V1,
-                    P256_REDUCTION_BASE_WIDTH_V1,
-                    P256_REDUCTION_AGGREGATE_AUX_WIDTH_V1,
-                    P256_REDUCTION_AGGREGATE_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::WalletLowS, 0) => (
-                    P256_LOW_S_AGGREGATE_TRACE_SIZE_V1,
-                    P256_LOW_S_BASE_WIDTH_V1,
-                    P256_LOW_S_AGGREGATE_AUX_WIDTH_V1,
-                    P256_LOW_S_AGGREGATE_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::BindingSink, 0) => (
-                    P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1,
-                    P256_BINDING_SINK_BASE_WIDTH_V1,
-                    P256_CROSS_TRACE_SINK_AUX_WIDTH_V1,
-                    P256_BINDING_SINK_FIXED_WIDTH_V1,
-                ),
-                (P256MainAdapterV1::ScalarBitBus, 0) => (
-                    P256_SCALAR_BIT_BUS_AGGREGATE_TRACE_SIZE_V1,
-                    P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1,
-                    P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1,
-                    P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1,
-                ),
-                _ => panic!("constructor admitted an invalid MAIN registration"),
-            };
             assert_eq!(
-                (
+                [
                     shape.trace_size,
                     shape.base_width,
                     shape.aux_width,
                     shape.fixed_width,
-                ),
-                expected,
+                ],
+                expected_main_shape_v1(registration),
                 "registration {index}",
             );
         }
@@ -8047,82 +7626,47 @@ mod tests {
 
         let mut omitted = registrations.clone();
         omitted.remove(7);
-        assert_eq!(
-            validate_p256_main_registration_order_v1(&omitted),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_eq!(validate_main_registration_order(&omitted), Err(Topology));
         let mut reordered = registrations.clone();
         reordered.swap(0, 1);
-        assert_eq!(
-            validate_p256_main_registration_order_v1(&reordered),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_eq!(validate_main_registration_order(&reordered), Err(Topology));
         let mut duplicated = registrations.clone();
         duplicated[1] = duplicated[0];
-        assert_eq!(
-            validate_p256_main_registration_order_v1(&duplicated),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
-        assert!(matches!(
-            P256MainRegistrationV1::new_v1(P256_X5S1_SIGNATURES_V1, P256MainAdapterV1::ValueBus, 0,),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        ));
-        assert!(matches!(
-            P256MainRegistrationV1::new_v1(0, P256MainAdapterV1::ValueBus, 2),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        ));
-        assert!(matches!(
-            P256MainRegistrationV1::new_v1(0, P256MainAdapterV1::Reduction, 2),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        ));
-        assert!(matches!(
-            P256MainRegistrationV1::new_v1(0, P256MainAdapterV1::Arithmetic, 1),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        ));
-        assert!(matches!(
-            P256MainRegistrationV1::new_v1(0, P256MainAdapterV1::WalletLowS, 0),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        ));
-        let forged = P256MainRegistrationV1 {
+        assert_eq!(validate_main_registration_order(&duplicated), Err(Topology));
+        for (signature, adapter, local) in [
+            (P256_X5S1_SIGNATURES_V1, MainAdapter::ValueBus, 0),
+            (0, MainAdapter::ValueBus, 2),
+            (0, MainAdapter::Reduction, 2),
+            (0, MainAdapter::Arithmetic, 1),
+            (0, MainAdapter::WalletLowS, 0),
+        ] {
+            assert_topology_v1(MainRegistration::new_v1(signature, adapter, local).map(|_| ()));
+        }
+        let forged = MainRegistration {
             signature: 0,
-            adapter: P256MainAdapterV1::Arithmetic,
+            adapter: MainAdapter::Arithmetic,
             local_instance: 1,
         };
-        assert_eq!(
-            forged.shape_v1(),
-            Err(P256AggregateAdapterErrorV1::Topology)
-        );
+        assert_eq!(forged.shape_v1(), Err(Topology));
 
-        let fixed = P256MainVerifierFixedSourceV1::new_v1().expect("closed fixed source");
-        let sink_one =
-            P256MainRegistrationV1::new_v1(1, P256MainAdapterV1::BindingSink, 0).expect("sink one");
-        let sink_two =
-            P256MainRegistrationV1::new_v1(2, P256MainAdapterV1::BindingSink, 0).expect("sink two");
-        let sink_three = P256MainRegistrationV1::new_v1(3, P256MainAdapterV1::BindingSink, 0)
-            .expect("sink three");
+        let fixed = MainFixedSource::new_v1().expect("closed fixed source");
+        let sink_one = MainRegistration::new_v1(1, MainAdapter::BindingSink, 0).expect("sink one");
+        let sink_two = MainRegistration::new_v1(2, MainAdapter::BindingSink, 0).expect("sink two");
+        let sink_three =
+            MainRegistration::new_v1(3, MainAdapter::BindingSink, 0).expect("sink three");
         let selector_row = P256_INPUT_SELECTION_BYTES_V1;
-        assert_eq!(
-            fixed
-                .fixed_cell_v1(sink_one, selector_row, SINK_SELECTION_REQUIRE_ACTIVE_FIXED,)
-                .expect("ordinary certificate selector"),
-            F::ONE
-        );
-        assert_eq!(
-            fixed
-                .fixed_cell_v1(sink_two, selector_row, SINK_SELECTION_REQUIRE_ACTIVE_FIXED,)
-                .expect("optional certificate selector"),
-            F::ZERO
-        );
-        assert_eq!(
-            fixed
-                .fixed_cell_v1(
-                    sink_three,
-                    selector_row,
-                    SINK_SELECTION_REQUIRE_ACTIVE_FIXED,
-                )
-                .expect("ordinary certificate selector"),
-            F::ONE
-        );
+        for (sink, expected, expectation) in [
+            (sink_one, F::ONE, "ordinary certificate selector"),
+            (sink_two, F::ZERO, "optional certificate selector"),
+            (sink_three, F::ONE, "ordinary certificate selector"),
+        ] {
+            assert_eq!(
+                fixed
+                    .fixed_cell_v1(sink, selector_row, SINK_SELECTION_REQUIRE_ACTIVE_FIXED)
+                    .expect(expectation),
+                expected
+            );
+        }
         assert_eq!(
             fixed
                 .fixed_row_v1(sink_one, selector_row - 1)
@@ -8134,31 +7678,30 @@ mod tests {
         let mut invalid = [F(77); 8];
         assert_eq!(
             fixed.fill_fixed_column_v1(sink_two, 0, &mut invalid),
-            Err(P256AggregateAdapterErrorV1::Topology)
+            Err(Topology)
         );
         assert_eq!(invalid, [F(77); 8]);
         assert_eq!(
-            fixed.fixed_cell_v1(sink_two, P256_BINDING_SINK_AGGREGATE_TRACE_SIZE_V1, 0,),
-            Err(P256AggregateAdapterErrorV1::Topology)
+            fixed.fixed_cell_v1(sink_two, SINK_TRACE_ROWS, 0,),
+            Err(Topology)
         );
     }
 
     #[test]
     fn p256_main_exact_five_signature_pipeline_binds_once_and_replays_from_one_token() {
-        run_p256_main_test_on_explicit_stack_v1(
+        run_main_test(
             "p256-main-x5s1",
             p256_main_exact_five_signature_pipeline_body_v1,
         );
     }
 
     fn p256_main_exact_five_signature_pipeline_body_v1() {
-        let mut fixture =
-            p256_main_canonical_materials_for_test_v1().expect("canonical P-256 MAIN materials");
+        let mut fixture = canonical_main_test_materials().expect("canonical P-256 MAIN materials");
         let selection = fixture.selection;
         fixture.materials.swap(0, P256_X5S1_SIGNATURES_V1 - 1);
         assert!(matches!(
             P256MainBaseSourceV1::from_materials_for_test_v1(&fixture.materials, selection),
-            Err(P256AggregateAdapterErrorV1::Topology)
+            Err(Topology)
         ));
         fixture.materials.swap(0, P256_X5S1_SIGNATURES_V1 - 1);
 
@@ -8171,10 +7714,7 @@ mod tests {
             .expect("inject scalar failure after value bind starts");
         assert!(partially_poisoned.bind_v1(post_base).is_err());
         assert!(partially_poisoned.private_is_zeroized_v1());
-        assert!(matches!(
-            partially_poisoned.bind_v1(post_base),
-            Err(P256AggregateAdapterErrorV1::Phase)
-        ));
+        assert!(matches!(partially_poisoned.bind_v1(post_base), Err(Phase)));
         drop(partially_poisoned);
 
         let mut source =
@@ -8188,9 +7728,9 @@ mod tests {
                 .len(),
             41
         );
-        let scalar = P256MainRegistrationV1::new_v1(4, P256MainAdapterV1::ScalarBitBus, 0)
+        let scalar = MainRegistration::new_v1(4, MainAdapter::ScalarBitBus, 0)
             .expect("wallet scalar registration");
-        let reduction = P256MainRegistrationV1::new_v1(4, P256MainAdapterV1::Reduction, 0)
+        let reduction = MainRegistration::new_v1(4, MainAdapter::Reduction, 0)
             .expect("wallet digest reduction");
         let scalar_shape = scalar.shape_v1().expect("scalar shape");
         let reduction_shape = reduction.shape_v1().expect("reduction shape");
@@ -8202,8 +7742,7 @@ mod tests {
         source
             .fill_fixed_column_v1(scalar, 0, &mut scalar_fixed_before)
             .expect("base-phase scalar fixed column");
-        let independent_fixed =
-            P256MainVerifierFixedSourceV1::new_v1().expect("independent fixed source");
+        let independent_fixed = MainFixedSource::new_v1().expect("independent fixed source");
         let mut independently_replayed = vec![F::ZERO; scalar_shape.trace_size];
         independent_fixed
             .fill_fixed_column_v1(scalar, 0, &mut independently_replayed)
@@ -8223,14 +7762,11 @@ mod tests {
                 .len(),
             41
         );
-        assert!(matches!(
-            source.bind_v1(post_base),
-            Err(P256AggregateAdapterErrorV1::Phase)
-        ));
+        assert!(matches!(source.bind_v1(post_base), Err(Phase)));
         let mut denied_after_bind = scalar_base_before.clone();
         assert_eq!(
             source.fill_base_column_v1(scalar, 0, &mut denied_after_bind),
-            Err(P256AggregateAdapterErrorV1::Phase)
+            Err(Phase)
         );
         assert_eq!(denied_after_bind, scalar_base_before);
 
@@ -8247,39 +7783,27 @@ mod tests {
 
         let claims = bound.terminal_claims_v1().expect("exact X5V1 terminals");
         for certificate in claims.certificate_or_crl {
-            assert!(
-                evaluate_p256_bus_terminal_claim_equalities_v1(certificate.buses)
-                    .expect("certificate bus equalities")
-                    .iter()
-                    .all(|residue| *residue == F::ZERO)
-            );
-            assert!(
-                evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                    P256EcdsaRoleV1::CertificateOrCrl,
-                    &certificate.cross_sources,
-                    certificate.sink,
-                )
-                .expect("certificate cross equalities")
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-            );
+            assert!(bus_claims_valid(
+                certificate.buses,
+                "certificate bus equalities",
+            ));
+            assert!(cross_claims_valid(
+                P256EcdsaRoleV1::CertificateOrCrl,
+                &certificate.cross_sources,
+                certificate.sink,
+                "certificate cross equalities",
+            ));
         }
-        assert!(
-            evaluate_p256_bus_terminal_claim_equalities_v1(claims.wallet.buses)
-                .expect("wallet bus equalities")
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
-        assert!(
-            evaluate_p256_cross_trace_terminal_claim_equalities_v1(
-                P256EcdsaRoleV1::WalletOwnership,
-                &claims.wallet.cross_sources,
-                claims.wallet.sink,
-            )
-            .expect("wallet cross equalities")
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
+        assert!(bus_claims_valid(
+            claims.wallet.buses,
+            "wallet bus equalities",
+        ));
+        assert!(cross_claims_valid(
+            P256EcdsaRoleV1::WalletOwnership,
+            &claims.wallet.cross_sources,
+            claims.wallet.sink,
+            "wallet cross equalities",
+        ));
 
         let mut scalar_aux = vec![F::ZERO; scalar_shape.trace_size];
         bound
@@ -8293,9 +7817,9 @@ mod tests {
         let other_post_base = main_post_base_v1(42);
         bound.replace_post_base_for_test_v1(other_post_base);
         let mut token_mismatch = vec![F(91); scalar_shape.trace_size];
-        assert_eq!(
+        assert_adapter_error_v1(
             bound.fill_aux_column_v1(scalar, 0, &mut token_mismatch),
-            Err(P256AggregateAdapterErrorV1::Challenge)
+            Challenge,
         );
         assert!(token_mismatch.iter().all(|value| *value == F(91)));
         bound.replace_post_base_for_test_v1(post_base);
@@ -8307,10 +7831,7 @@ mod tests {
             .wallet
             .cross_sources[4]
             .start[0] = claims.wallet.cross_sources[4].start[0].add(F::ONE);
-        assert!(matches!(
-            bound.terminal_claims_v1(),
-            Err(P256AggregateAdapterErrorV1::Constraint)
-        ));
+        assert_adapter_error_v1(bound.terminal_claims_v1(), Constraint);
         bound.terminal_claims = Some(claims);
         assert_eq!(
             bound.terminal_claims_v1().expect("restored terminals"),
@@ -8319,22 +7840,16 @@ mod tests {
 
         bound.zeroize_private_v1();
         assert!(bound.private_is_zeroized_v1());
-        assert!(matches!(
-            bound.fill_aux_column_v1(scalar, 0, &mut scalar_aux),
-            Err(P256AggregateAdapterErrorV1::Phase)
-        ));
+        assert_adapter_error_v1(bound.fill_aux_column_v1(scalar, 0, &mut scalar_aux), Phase);
     }
 
     #[test]
     fn p256_main_failed_bind_is_permanently_poisoned_and_zeroized() {
-        run_p256_main_test_on_explicit_stack_v1(
-            "p256-main-failed-bind",
-            p256_main_failed_bind_body_v1,
-        );
+        run_main_test("p256-main-failed-bind", p256_main_failed_bind_body_v1);
     }
 
     fn p256_main_failed_bind_body_v1() {
-        let signatures = core::array::from_fn(|signature| P256MainSignatureBaseV1 {
+        let signatures = core::array::from_fn(|signature| SignatureBase {
             role: if signature < P256_X5S1_CERTIFICATE_OR_CRL_SIGNATURES_V1 {
                 P256EcdsaRoleV1::CertificateOrCrl
             } else {
@@ -8351,37 +7866,28 @@ mod tests {
         });
         let mut source = P256MainBaseSourceV1 {
             signatures: Some(signatures),
-            fixed: Some(P256MainVerifierFixedSourceV1::new_v1().expect("closed fixed source")),
+            fixed: Some(MainFixedSource::new_v1().expect("closed fixed source")),
             bind_attempted: false,
         };
         let post_base = main_post_base_v1(29);
-        assert!(matches!(
-            source.bind_v1(post_base),
-            Err(P256AggregateAdapterErrorV1::Source)
-        ));
+        assert_adapter_error_v1(source.bind_v1(post_base), Source);
         assert!(source.private_is_zeroized_v1());
-        assert!(matches!(
-            source.bind_v1(post_base),
-            Err(P256AggregateAdapterErrorV1::Phase)
-        ));
+        assert_adapter_error_v1(source.bind_v1(post_base), Phase);
 
         let mut bound = P256MainBoundSourceV1 {
             signatures: None,
-            fixed: Some(P256MainVerifierFixedSourceV1::new_v1().expect("closed fixed source")),
+            fixed: Some(MainFixedSource::new_v1().expect("closed fixed source")),
             post_base: Some(post_base),
-            terminal_claims: Some(ZkX509P256TerminalClaimsV1::canonical_zero_for_test_v1()),
+            terminal_claims: Some(MainTerminals::canonical_zero_for_test_v1()),
         };
         bound.zeroize_private_v1();
         assert!(bound.private_is_zeroized_v1());
-        assert!(matches!(
-            bound.post_base_v1(),
-            Err(P256AggregateAdapterErrorV1::Phase)
-        ));
+        assert_adapter_error_v1(bound.post_base_v1(), Phase);
     }
 
     #[test]
     fn p256_main_x5v1_constructor_rejects_every_terminal_equality_tamper_class() {
-        run_p256_main_test_on_explicit_stack_v1(
+        run_main_test(
             "p256-main-x5v1-tamper",
             p256_main_x5v1_constructor_tamper_body_v1,
         );
@@ -8391,7 +7897,7 @@ mod tests {
         let buses = canonical_bus_terminal_claims();
         let certificate_or_crl = core::array::from_fn(|_| {
             let (cross_sources, sink) = canonical_terminal_chain(P256EcdsaRoleV1::CertificateOrCrl);
-            ZkX509P256CertificateTerminalClaimsV1 {
+            CertTerminals {
                 buses,
                 cross_sources: cross_sources.try_into().expect("four certificate sources"),
                 sink,
@@ -8399,32 +7905,28 @@ mod tests {
         });
         let (wallet_sources, wallet_sink) =
             canonical_terminal_chain(P256EcdsaRoleV1::WalletOwnership);
-        let wallet = ZkX509P256WalletTerminalClaimsV1 {
+        let wallet = WalletTerminals {
             buses,
             cross_sources: wallet_sources.try_into().expect("five wallet sources"),
             sink: wallet_sink,
         };
-        ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(certificate_or_crl, wallet)
+        MainTerminals::from_p256_air_terminals_v1(certificate_or_crl, wallet)
             .expect("canonical X5V1 claims");
 
         let mut changed = certificate_or_crl;
         changed[0].cross_sources[1].start[0] = changed[0].cross_sources[1].start[0].add(F::ONE);
-        assert!(ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(changed, wallet).is_err());
+        assert!(MainTerminals::from_p256_air_terminals_v1(changed, wallet).is_err());
         let mut changed = certificate_or_crl;
         changed[1].sink[1] = changed[1].sink[1].add(F::ONE);
-        assert!(ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(changed, wallet).is_err());
+        assert!(MainTerminals::from_p256_air_terminals_v1(changed, wallet).is_err());
         let mut changed = certificate_or_crl;
         changed[2].buses.value_sorted[2] = changed[2].buses.value_sorted[2].add(F::ONE);
-        assert!(ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(changed, wallet).is_err());
+        assert!(MainTerminals::from_p256_air_terminals_v1(changed, wallet).is_err());
         let mut changed_wallet = wallet;
         changed_wallet.cross_sources[4].start[3] =
             changed_wallet.cross_sources[4].start[3].add(F::ONE);
         assert!(
-            ZkX509P256TerminalClaimsV1::from_p256_air_terminals_v1(
-                certificate_or_crl,
-                changed_wallet,
-            )
-            .is_err()
+            MainTerminals::from_p256_air_terminals_v1(certificate_or_crl, changed_wallet,).is_err()
         );
     }
 }

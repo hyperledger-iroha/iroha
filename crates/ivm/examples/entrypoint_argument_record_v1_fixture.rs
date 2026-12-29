@@ -131,7 +131,7 @@ fn verify(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let actual = fs::read_to_string(path)?;
     if actual != expected {
         return Err(format!(
-            "{} is stale; regenerate it with `cargo run -p ivm --example entrypoint_argument_record_v1_fixture -- --write {}`",
+            "{} is stale; regenerate it with `cargo run -p ivm --example entrypoint_argument_record_v1_fixture --features dev-tools -- --write {}`",
             path.display(),
             path.display()
         )

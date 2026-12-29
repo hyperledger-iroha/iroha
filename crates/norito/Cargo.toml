@@ -42,111 +42,133 @@ serde_json = "1.0"
 
 [[bench]]
 name = "codec"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "iroha_tx"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "ncb_vs_aos"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "enum_ncb"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "enum_packed_bench"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "adaptive_small_aos_ncb"
+required-features = ["dev-tools"]
 harness = false
 
 
 [[bench]]
 name = "crc64_compressed"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "crc64"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "crc64_simd"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "enum_indexed"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "stream_maps"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "stream_seq"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "json"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "json_stage1"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "json_auto"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "json_skip"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "json_stream"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "typed_vs_serde"
-harness = false
-
-[[bench]]
-name = "adaptive_telemetry"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "streaming_rans"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "ncb_combo"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "ncb_sink_vs_vec"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "quick_json"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "view_iter"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "view_vs_materialize"
+required-features = ["dev-tools"]
 harness = false
 
 [[bench]]
 name = "view_vs_materialize_bytes_u32"
+required-features = ["dev-tools"]
 harness = false
 
 [[example]]
 name = "dump_tape"
+required-features = ["dev-tools"]
 
 [[bin]]
 name = "norito_regen_goldens"
@@ -220,3 +242,38 @@ path = "tests/grouped/group_05.rs"
 [[test]]
 name = "norito_group_06"
 path = "tests/grouped/group_06.rs"
+
+[[example]]
+name = "gen_enum_large_hex"
+path = "examples/gen_enum_large_hex.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "gen_struct_tape"
+path = "examples/gen_struct_tape.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "gpu_threshold"
+path = "examples/gpu_threshold.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "reader_unescape"
+path = "examples/reader_unescape.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "stage1_cutover"
+path = "examples/stage1_cutover.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "telemetry_dump"
+path = "examples/telemetry_dump.rs"
+required-features = ["dev-tools"]
+
+[[example]]
+name = "telemetry_watch"
+path = "examples/telemetry_watch.rs"
+required-features = ["dev-tools"]

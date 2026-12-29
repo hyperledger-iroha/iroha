@@ -1,38 +1,12 @@
 use std::collections::HashMap;
 
-use iroha_crypto::{Hash, PublicKey};
 use ivm::{
     IVM, Memory, PointerType,
-    mock_wsv::{AccountId, MockWorldStateView, WsvHost},
+    mock_wsv::{MockWorldStateView, WsvHost},
     syscalls,
 };
 mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let payload = PointerType::from_u16(type_id)
-        .map(|pty| common::payload_for_type(pty, payload))
-        .unwrap_or_else(|| payload.to_vec());
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn account(domain: &str, public_key: &str) -> AccountId {
-    let _domain = iroha_data_model::DomainId::try_new(domain, "universal").unwrap();
-    let public_key: PublicKey = public_key.parse().unwrap();
-    AccountId::new(public_key)
-}
-
-fn make_account_tlv(account: &AccountId) -> Vec<u8> {
-    let account = account.to_string();
-    make_tlv(PointerType::AccountId as u16, account.as_bytes())
-}
+use common::{account, assemble_syscalls, make_account_tlv, make_tlv};
 
 #[test]
 fn create_transfer_set_nft_with_tlv() {

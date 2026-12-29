@@ -1,5 +1,29 @@
 //! Iroha node executable, startup wiring, and command-line interface.
 
+// Source-bound registry for internal daemon-main tests; operational selectors remain literal.
+#[cfg(test)]
+macro_rules! irohad_main_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "6ae32c003e00038467ac8c77109f6a376154317466cac37fb0ea3c000cd9a7d5", "50d3f94f885276337767c7fa2ab9fb8b9907cafe7acfef6de2e804c3134a54e1", "107476fcddefbb033500a1c9b18bc61960da62e0d2b1cf64abfbc421083da9b0", "8ffa6168fd0b6979c62073e2d41fea0f20fba8facbed88b88690e8e463940d5a", "aca77c5fe584bcf476cf24cf542a1239c98cf1e3c8c45e9d8c874562ad2649ef", "0f23c807350107fe0266351a525427e34a1ed0d5510f54f86efd58ce7231d233", "c52c26fd2ef300cc83d2145038a0375660217568a01267b434f843280be81c86", "c6a985f28afea8089084946cf01f0c33c4ff61fc1656b86e6a2588e14255e34a", 230, include_str!("main/irohad_main_logical_case_inventory.v1.tsv"), "a0e715f29cd1d056c8a4bc3a024c871a32ab150f7cbb2fb3b02834e89c83845a"); $body }
+    };
+    ($(#[$attr:meta])* result $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() -> eyre::Result<()> { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "6ae32c003e00038467ac8c77109f6a376154317466cac37fb0ea3c000cd9a7d5", "50d3f94f885276337767c7fa2ab9fb8b9907cafe7acfef6de2e804c3134a54e1", "107476fcddefbb033500a1c9b18bc61960da62e0d2b1cf64abfbc421083da9b0", "8ffa6168fd0b6979c62073e2d41fea0f20fba8facbed88b88690e8e463940d5a", "aca77c5fe584bcf476cf24cf542a1239c98cf1e3c8c45e9d8c874562ad2649ef", "0f23c807350107fe0266351a525427e34a1ed0d5510f54f86efd58ce7231d233", "c52c26fd2ef300cc83d2145038a0375660217568a01267b434f843280be81c86", "c6a985f28afea8089084946cf01f0c33c4ff61fc1656b86e6a2588e14255e34a", 230, include_str!("main/irohad_main_logical_case_inventory.v1.tsv"), "a0e715f29cd1d056c8a4bc3a024c871a32ab150f7cbb2fb3b02834e89c83845a"); $body }
+    };
+    ($(#[$attr:meta])* async $id:ident, $opening_name:literal, $source:literal, $mode:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        async fn $id() { let _logical_case_inventory = ($opening_name, $source, $mode, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count, "6ae32c003e00038467ac8c77109f6a376154317466cac37fb0ea3c000cd9a7d5", "50d3f94f885276337767c7fa2ab9fb8b9907cafe7acfef6de2e804c3134a54e1", "107476fcddefbb033500a1c9b18bc61960da62e0d2b1cf64abfbc421083da9b0", "8ffa6168fd0b6979c62073e2d41fea0f20fba8facbed88b88690e8e463940d5a", "aca77c5fe584bcf476cf24cf542a1239c98cf1e3c8c45e9d8c874562ad2649ef", "0f23c807350107fe0266351a525427e34a1ed0d5510f54f86efd58ce7231d233", "c52c26fd2ef300cc83d2145038a0375660217568a01267b434f843280be81c86", "c6a985f28afea8089084946cf01f0c33c4ff61fc1656b86e6a2588e14255e34a", 230, include_str!("main/irohad_main_logical_case_inventory.v1.tsv"), "a0e715f29cd1d056c8a4bc3a024c871a32ab150f7cbb2fb3b02834e89c83845a"); $body }
+    };
+}
+
+#[cfg(test)]
+macro_rules! irohad_main_logical_cases {
+    ($($(#[$attr:meta])* $mode:ident $id:ident, $opening_name:literal, $source:literal, $mode_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block);+ $(;)?) => {
+        $(irohad_main_logical_case!($(#[$attr])* $mode $id, $opening_name, $source, $mode_name, $attr_sha, $signature_sha, $body_sha, $assertion_sha, $assertion_count => $body);)+
+    };
+}
+
 /// Feature-isolated real-network consensus fault-injection control.
 #[cfg(feature = "test-network-message-control")]
 mod consensus_message_control;
@@ -43,6 +67,9 @@ pub mod sorafs_reputation_runtime;
 pub mod sorafs_reserve_transparency_runtime;
 /// Qualified stream-token gateway admission and durable callback reconciliation.
 mod sorafs_stream_token_gateway_runtime;
+/// Bounded local readers for startup trust-root artifacts.
+#[path = "main/startup_artifact.rs"]
+mod startup_artifact;
 /// Native Falcon-backed standalone Taira Bootle/Lantern issuer broker.
 #[cfg(feature = "daemon")]
 pub mod taira_bootle_lantern_broker;
@@ -64,6 +91,10 @@ pub use runtime_provider_registry::{
     IrohaRuntimeProviderCatalogErrorV1, IrohaRuntimeProviderRegistryErrorV1,
     IrohaRuntimeProviderRegistryV1, IrohaRuntimeProviderSlotV1,
     RUNTIME_PROVIDER_CATALOG_MAX_BYTES_V1,
+};
+use startup_artifact::{
+    INTEGRITY_BOUND_CONFIG_MAX_BYTES_V1, read_bounded_startup_artifact, read_genesis_manifest,
+    read_genesis_unlocked,
 };
 #[cfg(target_os = "windows")]
 use std::os::windows::{ffi::OsStrExt, fs::MetadataExt as _};
@@ -132,13 +163,13 @@ use iroha_core::{
 };
 use iroha_crypto::Algorithm;
 use iroha_data_model::query::{self as dm_query, ErasedIterQuery};
-use iroha_data_model::{block::decode_framed_signed_block, prelude::*, transaction::Executable};
 use iroha_data_model::{
     isi::RegisterPeerWithPop,
     parameter::system::{
         ConsensusHandshakeMetadata, confidential_metadata, consensus_metadata, crypto_metadata,
     },
 };
+use iroha_data_model::{prelude::*, transaction::Executable};
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal, Supervisor};
 use iroha_genesis::{
     GenesisBlock, ManifestCrypto, RawGenesisTransaction, compute_genesis_vk_set_hash,
@@ -570,254 +601,7 @@ mod shared_sorafs_provider_cache_tests {
             .to_vec();
     }
 
-    #[test]
-    fn disabled_discovery_is_side_effect_free_even_with_poisonous_config() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        config.torii.data_dir = temp.path().join("must-not-exist");
-        config.torii.sorafs_discovery.discovery_enabled = false;
-        config.torii.sorafs_discovery.known_capabilities = vec!["unknown".to_owned()];
-        config.torii.sorafs_discovery.admission = None;
-
-        let cache = build_shared_sorafs_provider_cache(&config)
-            .expect("disabled discovery must not validate unused configuration");
-
-        assert!(cache.is_none());
-        assert!(!config.torii.data_dir.exists());
-    }
-
-    #[test]
-    fn enabled_discovery_requires_admission_without_panicking() {
-        let mut config = base_config();
-        config.torii.sorafs_discovery.discovery_enabled = true;
-        config.torii.sorafs_discovery.admission = None;
-
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("enabled discovery without admission must fail closed");
-
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::AdmissionPolicyRequired
-        ));
-    }
-
-    #[test]
-    fn malformed_capability_lists_are_typed_startup_errors() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        configure_discovery(&mut config, &temp);
-        config.torii.sorafs_discovery.known_capabilities = vec!["not-a-capability".to_owned()];
-
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("unknown capability must fail closed");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::UnknownCapability(name)
-                if name == "not-a-capability"
-        ));
-
-        config.torii.sorafs_discovery.known_capabilities =
-            vec!["torii".to_owned(), "torii_gateway".to_owned()];
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("duplicate capability aliases must fail closed");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::DuplicateCapability(name)
-                if name == "torii_gateway"
-        ));
-
-        config.torii.sorafs_discovery.known_capabilities.clear();
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("empty capability list must fail closed");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::EmptyCapabilities
-        ));
-    }
-
-    #[test]
-    fn malformed_admission_policies_are_typed_startup_errors() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        configure_discovery(&mut config, &temp);
-        let duplicate = ed25519_public_key(0x45);
-        config
-            .torii
-            .sorafs_discovery
-            .admission
-            .as_mut()
-            .expect("admission policy")
-            .trusted_council_keys = vec![duplicate.clone(), duplicate];
-
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("duplicate council key must fail closed");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::InvalidCouncilPolicy(
-                ProviderAdmissionCouncilPolicyError::DuplicateSigner { .. }
-            )
-        ));
-
-        let secp_private = PrivateKey::from_bytes(Algorithm::Secp256k1, &[0x31; 32])
-            .expect("fixture secp256k1 seed must be valid");
-        config
-            .torii
-            .sorafs_discovery
-            .admission
-            .as_mut()
-            .expect("admission policy")
-            .trusted_council_keys = vec![PublicKey::from(secp_private)];
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("non-Ed25519 council key must fail closed");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::UnsupportedCouncilKeyAlgorithm {
-                algorithm: Algorithm::Secp256k1,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn malformed_replay_checkpoint_is_a_typed_startup_error() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        configure_discovery(&mut config, &temp);
-        let checkpoint = config
-            .torii
-            .data_dir
-            .join(&config.torii.sorafs_discovery.replay_checkpoint_path);
-        fs::create_dir_all(checkpoint.parent().expect("checkpoint parent"))
-            .expect("create checkpoint parent");
-        fs::write(&checkpoint, b"not canonical Norito").expect("write corrupt checkpoint");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o600))
-                .expect("set private checkpoint permissions");
-        }
-
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("corrupt checkpoint must fail startup");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::ReplayCheckpoint {
-                path,
-                source: ReplayCheckpointError::Codec(_),
-            } if path == checkpoint
-        ));
-    }
-
-    #[test]
-    fn configured_replay_bound_is_enforced_by_shared_cache_startup() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        configure_discovery(&mut config, &temp);
-        config.torii.sorafs_discovery.replay_checkpoint_max_entries =
-            NonZeroUsize::new(usize::MAX).expect("maximum usize is non-zero");
-
-        let error = build_shared_sorafs_provider_cache(&config)
-            .expect_err("unsafe replay checkpoint bound must fail startup");
-        assert!(matches!(
-            error,
-            SharedSoraFsProviderCacheError::ReplayCheckpoint {
-                source: ReplayCheckpointError::ConfiguredLimitTooLarge {
-                    configured: usize::MAX,
-                    ..
-                },
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn shared_cache_persists_replay_rejection_across_irohad_restart() {
-        let temp = tempfile::tempdir().expect("temporary provider-cache root");
-        let mut config = base_config();
-        let admission_dir = configure_discovery(&mut config, &temp);
-        install_admission_fixture(&admission_dir);
-        let checkpoint = config
-            .torii
-            .data_dir
-            .join(&config.torii.sorafs_discovery.replay_checkpoint_path);
-
-        let original = load_advert_fixture();
-        let mut latest = original.clone();
-        latest.issued_at = latest.issued_at.saturating_add(1);
-        resign_advert(&mut latest);
-
-        let cache = build_shared_sorafs_provider_cache(&config)
-            .expect("initialize persistent shared cache")
-            .expect("enabled discovery cache");
-        {
-            let mut cache = cache.try_write().expect("exclusive cache guard");
-            let original_now = original.issued_at.saturating_add(1);
-            let prepared = cache
-                .validation_policy()
-                .prepare(original.clone(), original_now)
-                .expect("prepare original provider advert");
-            cache
-                .commit_prepared(prepared, original_now)
-                .expect("persist original provider advert");
-            let latest_now = latest.issued_at.saturating_add(1);
-            let prepared = cache
-                .validation_policy()
-                .prepare(latest.clone(), latest_now)
-                .expect("prepare latest provider advert");
-            cache
-                .commit_prepared(prepared, latest_now)
-                .expect("persist latest provider advert high-water mark");
-        }
-        drop(cache);
-
-        assert!(
-            checkpoint.exists(),
-            "relative replay path must resolve beneath Torii data_dir"
-        );
-
-        let restarted = build_shared_sorafs_provider_cache(&config)
-            .expect("restart with canonical replay checkpoint")
-            .expect("enabled discovery cache after restart");
-        let mut restarted = restarted.try_write().expect("exclusive restarted guard");
-        let stale_now = latest.issued_at.saturating_add(1);
-        let prepared = restarted
-            .validation_policy()
-            .prepare(original, stale_now)
-            .expect("stale advert remains otherwise authentic");
-        let stale_error = restarted
-            .commit_prepared(prepared, stale_now)
-            .expect_err("restart must preserve stale-advert rejection");
-        assert!(matches!(
-            stale_error,
-            AdvertError::NonMonotonicIssuedAt {
-                current_issued_at,
-                incoming_issued_at,
-                ..
-            } if current_issued_at == latest.issued_at
-                && incoming_issued_at < current_issued_at
-        ));
-
-        let mut conflicting = latest.clone();
-        conflicting.allow_unknown_capabilities = !conflicting.allow_unknown_capabilities;
-        resign_advert(&mut conflicting);
-        let conflict_now = latest.issued_at.saturating_add(1);
-        let prepared = restarted
-            .validation_policy()
-            .prepare(conflicting, conflict_now)
-            .expect("conflicting advert remains otherwise authentic");
-        let conflict_error = restarted
-            .commit_prepared(prepared, conflict_now)
-            .expect_err("restart must preserve conflicting same-timestamp rejection");
-        assert!(matches!(
-            conflict_error,
-            AdvertError::NonMonotonicIssuedAt {
-                current_issued_at,
-                incoming_issued_at,
-                ..
-            } if current_issued_at == latest.issued_at
-                && incoming_issued_at == current_issued_at
-        ));
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0001, "disabled_discovery_is_side_effect_free_even_with_poisonous_config", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "efa6bf5ae5816c10015d163f495f6dfc9d26fff3bd8b7fe26d92497d4b75e67d", "581fd44a03cca986d486b9ea179cc11d03e87aabc3256a2e591c286d17eb4e93", "ec55dc7e90852b38ccad35f1729dafbb5be537b8d8270ea866ad8b95af956fad", 2 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); config.torii.data_dir = temp.path().join("must-not-exist"); config.torii.sorafs_discovery.discovery_enabled = false; config.torii.sorafs_discovery.known_capabilities = vec!["unknown".to_owned()]; config.torii.sorafs_discovery.admission = None; let cache = build_shared_sorafs_provider_cache(&config) .expect("disabled discovery must not validate unused configuration"); assert!(cache.is_none()); assert!(!config.torii.data_dir.exists()); }; #[test] sync irohad_main_case_0002, "enabled_discovery_requires_admission_without_panicking", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "495aad54297ef4950ccce7d68b5a5b9c172ed5bac0897b9a81817950376cd754", "0ec9119ab3cd47325540c1ea0444b9a52f3f2a317aecc92a93e7ea813226a13f", "d17334c227039a7e4c8621c3a387dc4c99dd6531a0672fb58fbef98b312b2fb7", 1 => { let mut config = base_config(); config.torii.sorafs_discovery.discovery_enabled = true; config.torii.sorafs_discovery.admission = None; let error = build_shared_sorafs_provider_cache(&config) .expect_err("enabled discovery without admission must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::AdmissionPolicyRequired )); }; #[test] sync irohad_main_case_0003, "malformed_capability_lists_are_typed_startup_errors", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "939a710da102db636bc2d52067a827c17ee764b73f858a59290ec92abf0a359e", "b47b21ed02ba701d4bbcd3511f17ca77eeae3f6c3b96fbe9e24fe5b6b8429f6f", "d487001b0819f11ae0aa9fc1bfec4b95b0e3c3e12ec9d39e5a8f69489aa71786", 3 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); configure_discovery(&mut config, &temp); config.torii.sorafs_discovery.known_capabilities = vec!["not-a-capability".to_owned()]; let error = build_shared_sorafs_provider_cache(&config) .expect_err("unknown capability must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::UnknownCapability(name) if name == "not-a-capability" )); config.torii.sorafs_discovery.known_capabilities = vec!["torii".to_owned(), "torii_gateway".to_owned()]; let error = build_shared_sorafs_provider_cache(&config) .expect_err("duplicate capability aliases must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::DuplicateCapability(name) if name == "torii_gateway" )); config.torii.sorafs_discovery.known_capabilities.clear(); let error = build_shared_sorafs_provider_cache(&config) .expect_err("empty capability list must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::EmptyCapabilities )); }; #[test] sync irohad_main_case_0004, "malformed_admission_policies_are_typed_startup_errors", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1f070bf4925b6b885b6fa5d8d1e9a3180fa375b1ab1af9569ebbc8c712f86269", "083af73fe095a1e98332c362b839deec7cda0da85faa70412a24574a34decc4e", "4219dce9944a8a3cc9a11ab74494c1d393bf87152b727d43d5166c98eddfd203", 2 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); configure_discovery(&mut config, &temp); let duplicate = ed25519_public_key(0x45); config .torii .sorafs_discovery .admission .as_mut() .expect("admission policy") .trusted_council_keys = vec![duplicate.clone(), duplicate]; let error = build_shared_sorafs_provider_cache(&config) .expect_err("duplicate council key must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::InvalidCouncilPolicy( ProviderAdmissionCouncilPolicyError::DuplicateSigner { .. } ) )); let secp_private = PrivateKey::from_bytes(Algorithm::Secp256k1, &[0x31; 32]) .expect("fixture secp256k1 seed must be valid"); config .torii .sorafs_discovery .admission .as_mut() .expect("admission policy") .trusted_council_keys = vec![PublicKey::from(secp_private)]; let error = build_shared_sorafs_provider_cache(&config) .expect_err("non-Ed25519 council key must fail closed"); assert!(matches!( error, SharedSoraFsProviderCacheError::UnsupportedCouncilKeyAlgorithm { algorithm: Algorithm::Secp256k1, .. } )); }; #[test] sync irohad_main_case_0005, "malformed_replay_checkpoint_is_a_typed_startup_error", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4f56e71b084e5ceba7e39007f867f1cbcc74784918206d6a661265a88245c690", "ae609d0bbfaf6d2bab0505d3ab74021c3dcf6203865a102d40cd0877ed348b3f", "faff3983ea133da6cc101acaa0e5c92350606d4613d4099b5e74602ef58b4e5d", 1 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); configure_discovery(&mut config, &temp); let checkpoint = config .torii .data_dir .join(&config.torii.sorafs_discovery.replay_checkpoint_path); fs::create_dir_all(checkpoint.parent().expect("checkpoint parent")) .expect("create checkpoint parent"); fs::write(&checkpoint, b"not canonical Norito").expect("write corrupt checkpoint"); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; fs::set_permissions(&checkpoint, fs::Permissions::from_mode(0o600)) .expect("set private checkpoint permissions"); } let error = build_shared_sorafs_provider_cache(&config) .expect_err("corrupt checkpoint must fail startup"); assert!(matches!( error, SharedSoraFsProviderCacheError::ReplayCheckpoint { path, source: ReplayCheckpointError::Codec(_), } if path == checkpoint )); }; #[test] sync irohad_main_case_0006, "configured_replay_bound_is_enforced_by_shared_cache_startup", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2fe2c4717bf09959ce13b7702c59895c1c661be895f976bdd88dcaddb7ce150d", "0ed586bd41a4f26e95c0786883039e596d6b77b50fb3ab041c178b6d3e282d78", "6337f4f597e9dfe462dd9d0ed1eb14b6b5d917560cbb55447bca7492a1ab3bdb", 1 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); configure_discovery(&mut config, &temp); config.torii.sorafs_discovery.replay_checkpoint_max_entries = NonZeroUsize::new(usize::MAX).expect("maximum usize is non-zero"); let error = build_shared_sorafs_provider_cache(&config) .expect_err("unsafe replay checkpoint bound must fail startup"); assert!(matches!( error, SharedSoraFsProviderCacheError::ReplayCheckpoint { source: ReplayCheckpointError::ConfiguredLimitTooLarge { configured: usize::MAX, .. }, .. } )); }; #[test] sync irohad_main_case_0007, "shared_cache_persists_replay_rejection_across_irohad_restart", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca3b8488f84152fb69a28ac48e74b95edaf352a37623895288745fca27ea11e0", "35f70f554aabe772ffe82570f012fc363c590ae0984fb4494c5ee21cde606d1d", "1cfd65aaf90c0cc6c84d8d6abfc7f595ea3d3c1c8b510ecc43aec48c9eeb5e11", 3 => { let temp = tempfile::tempdir().expect("temporary provider-cache root"); let mut config = base_config(); let admission_dir = configure_discovery(&mut config, &temp); install_admission_fixture(&admission_dir); let checkpoint = config .torii .data_dir .join(&config.torii.sorafs_discovery.replay_checkpoint_path); let original = load_advert_fixture(); let mut latest = original.clone(); latest.issued_at = latest.issued_at.saturating_add(1); resign_advert(&mut latest); let cache = build_shared_sorafs_provider_cache(&config) .expect("initialize persistent shared cache") .expect("enabled discovery cache"); { let mut cache = cache.try_write().expect("exclusive cache guard"); let original_now = original.issued_at.saturating_add(1); let prepared = cache .validation_policy() .prepare(original.clone(), original_now) .expect("prepare original provider advert"); cache .commit_prepared(prepared, original_now) .expect("persist original provider advert"); let latest_now = latest.issued_at.saturating_add(1); let prepared = cache .validation_policy() .prepare(latest.clone(), latest_now) .expect("prepare latest provider advert"); cache .commit_prepared(prepared, latest_now) .expect("persist latest provider advert high-water mark"); } drop(cache); assert!( checkpoint.exists(), "relative replay path must resolve beneath Torii data_dir" ); let restarted = build_shared_sorafs_provider_cache(&config) .expect("restart with canonical replay checkpoint") .expect("enabled discovery cache after restart"); let mut restarted = restarted.try_write().expect("exclusive restarted guard"); let stale_now = latest.issued_at.saturating_add(1); let prepared = restarted .validation_policy() .prepare(original, stale_now) .expect("stale advert remains otherwise authentic"); let stale_error = restarted .commit_prepared(prepared, stale_now) .expect_err("restart must preserve stale-advert rejection"); assert!(matches!( stale_error, AdvertError::NonMonotonicIssuedAt { current_issued_at, incoming_issued_at, .. } if current_issued_at == latest.issued_at && incoming_issued_at < current_issued_at )); let mut conflicting = latest.clone(); conflicting.allow_unknown_capabilities = !conflicting.allow_unknown_capabilities; resign_advert(&mut conflicting); let conflict_now = latest.issued_at.saturating_add(1); let prepared = restarted .validation_policy() .prepare(conflicting, conflict_now) .expect("conflicting advert remains otherwise authentic"); let conflict_error = restarted .commit_prepared(prepared, conflict_now) .expect_err("restart must preserve conflicting same-timestamp rejection"); assert!(matches!( conflict_error, AdvertError::NonMonotonicIssuedAt { current_issued_at, incoming_issued_at, .. } if current_issued_at == latest.issued_at && incoming_issued_at == current_issued_at )); });
 }
 
 #[cfg(test)]
@@ -851,154 +635,7 @@ mod handshake_payload_tests {
         panic!("handshake payload not found");
     }
 
-    #[test]
-    fn decode_consensus_meta_rejects_nested_json_string_payload() {
-        let payload = handshake_payload_from_genesis();
-        let meta = decode_consensus_handshake_meta(&payload).expect("decode normal payload");
-        assert_eq!(
-            meta.mode,
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned
-        );
-
-        let stringified =
-            Json::new(norito::json::to_json(&payload).expect("stringify handshake payload"));
-        let err =
-            decode_consensus_handshake_meta(&stringified).expect_err("nested payload must fail");
-        assert!(
-            err.to_string().contains("failed to decode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_consensus_meta_rejects_garbage() {
-        let bad = Json::from_norito_value_ref(&norito::json::Value::String("not json".into()))
-            .expect("construct bad json");
-        let err = decode_consensus_handshake_meta(&bad).expect_err("garbage must fail");
-        assert!(
-            err.to_string().contains("failed to decode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_consensus_meta_rejects_mangled_json() {
-        let mangled = Json::from_norito_value_ref(&norito::json::Value::String(
-            r#"{mode"Permissioned",bls_domain"bls-iroha2:permissioned-sumeragi:v2",consensus_fingerprint"0x632eaff6fe3054ca279416357baae5ff7f28144b3bc6a83921f68d466c4ec0ab"}"#.to_string(),
-        ))
-        .expect("construct mangled payload");
-        let err = decode_consensus_handshake_meta(&mangled).expect_err("mangled payload must fail");
-        assert!(
-            err.to_string().contains("failed to decode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_consensus_meta_rejects_unprefixed_hex_and_uppercase_tokens() {
-        let fingerprint = "632eaff6fe3054ca279416357baae5ff7f28144b3bc6a83921f68d466c4ec0ab";
-        let raw = format!(
-            "MODE=PERMISSIONED bls_domain=bls-iroha2:permissioned-sumeragi:v2 consensus_fingerprint={fingerprint}"
-        );
-        let payload = Json::from(raw.as_str());
-        let err =
-            decode_consensus_handshake_meta(&payload).expect_err("non-JSON payload must fail");
-        assert!(
-            err.to_string().contains("failed to decode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_crypto_manifest_meta_rejects_nested_json_string_payload() {
-        let manifest = ManifestCrypto::default();
-        let payload = Json::new(manifest.clone());
-        let decoded = decode_crypto_manifest_meta(&payload).expect("decode normal payload");
-        assert_eq!(decoded, manifest);
-
-        let stringified =
-            Json::new(norito::json::to_json(&payload).expect("stringify manifest payload"));
-        let err = decode_crypto_manifest_meta(&stringified)
-            .expect_err("nested string payload must be rejected");
-        assert!(
-            err.to_string().contains("failed to decode"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_crypto_manifest_meta_rejects_raw_quoted_legacy_payload() {
-        let raw = r#""{"allowed_curve_ids":[1,3,4],"allowed_signing":["ed25519","secp256k1","bls_normal"],"default_hash":"blake2b-256","sm2_distid_default":"1234567812345678","sm_openssl_preview":false}""#;
-        assert!(
-            Json::from_raw_json(raw.to_owned()).is_err(),
-            "raw-quoted compatibility payload must be rejected at construction"
-        );
-    }
-
-    #[test]
-    fn decode_crypto_manifest_meta_rejects_backslash_escaped_object_payload() {
-        let raw = r#"{\"allowed_curve_ids\":[1,3,4],\"allowed_signing\":[\"ed25519\",\"secp256k1\",\"bls_normal\"],\"default_hash\":\"blake2b-256\",\"sm2_distid_default\":\"1234567812345678\",\"sm_openssl_preview\":false}"#;
-        assert!(
-            Json::from_raw_json(raw.to_owned()).is_err(),
-            "backslash-escaped compatibility payload must be rejected at construction"
-        );
-    }
-
-    #[test]
-    fn decode_crypto_manifest_meta_rejects_mangled_key_value_separators() {
-        let raw = r#"{"allowed_curve_ids""[1,3,4],"allowed_signing""["ed25519","secp256k1","bls_normal"],"default_hash""blake2b-256","sm2_distid_default""1234567812345678","sm_openssl_preview"false}"#;
-        assert!(
-            Json::from_raw_json(raw.to_owned()).is_err(),
-            "mangled compatibility payload must be rejected at construction"
-        );
-    }
-
-    #[test]
-    fn decode_confidential_registry_meta_handles_normal_json() {
-        let hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let payload = Json::from_raw_json(format!("{{\"vk_set_hash\":\"{hash}\"}}"))
-            .expect("valid confidential registry JSON");
-        let decoded =
-            decode_confidential_registry_meta(&payload).expect("decode confidential payload");
-        assert_eq!(decoded.vk_set_hash.as_deref(), Some(hash));
-    }
-
-    #[test]
-    fn decode_confidential_registry_meta_rejects_mangled_key_value_separators() {
-        let hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert!(
-            Json::from_raw_json(format!("{{\"vk_set_hash\"\"{hash}\"}}")).is_err(),
-            "mangled compatibility payload must fail at construction"
-        );
-    }
-
-    #[test]
-    fn parse_confidential_registry_hash_treats_json_null_as_absent() {
-        let payload = Json::from_raw_json("{\"vk_set_hash\":null}".to_string())
-            .expect("valid null confidential registry JSON");
-        let decoded =
-            parse_confidential_registry_hash(&payload).expect("decode null confidential payload");
-        assert_eq!(decoded, None);
-    }
-
-    #[test]
-    fn confidential_handshake_digest_excludes_height_dependent_registry_fields() {
-        let digest = iroha_data_model::confidential::ConfidentialFeatureDigest::new(
-            Some([1; 32]),
-            Some(7),
-            Some(9),
-            Some(1),
-            Some([2; 32]),
-        );
-
-        let handshake = confidential_handshake_policy_digest(digest);
-
-        assert_eq!(handshake.vk_set_hash, None);
-        assert_eq!(handshake.poseidon_params_id, None);
-        assert_eq!(handshake.pedersen_params_id, None);
-        assert_eq!(handshake.conf_rules_version, Some(1));
-        assert_eq!(handshake.zk_policy_hash, Some([2; 32]));
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0008, "decode_consensus_meta_rejects_nested_json_string_payload", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "30237fdebc9b34a6ae50a1760dac2dbe8c25370e741ef6d61c336e446cc8f088", "ea9d2145b69fb8c648f6a0c0b35a762b22c764b9444b4e55694c464817463519", "b55a173f651cdafaf6f81dde63a6eb0b0649824597ca2105a0f73cb46538f258", 2 => { let payload = handshake_payload_from_genesis(); let meta = decode_consensus_handshake_meta(&payload).expect("decode normal payload"); assert_eq!( meta.mode, iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned ); let stringified = Json::new(norito::json::to_json(&payload).expect("stringify handshake payload")); let err = decode_consensus_handshake_meta(&stringified).expect_err("nested payload must fail"); assert!( err.to_string().contains("failed to decode"), "unexpected error: {err}" ); }; #[test] sync irohad_main_case_0009, "decode_consensus_meta_rejects_garbage", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9ad601fa96a5da7a2362177a11622719629a5c091ce7669fa848e008274b694f", "c9b0c918ba6a6f7888447b3d17e776e36273ec5bed73ed47d2cb42e34abba7dc", "bcb01af5f66bcf9499061004371abbde531cbdf23c12d64a4fa9e8bcb02d5cea", 1 => { let bad = Json::from_norito_value_ref(&norito::json::Value::String("not json".into())) .expect("construct bad json"); let err = decode_consensus_handshake_meta(&bad).expect_err("garbage must fail"); assert!( err.to_string().contains("failed to decode"), "unexpected error: {err}" ); }; #[test] sync irohad_main_case_0010, "decode_consensus_meta_rejects_mangled_json", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6586d0786bfd2787519f4dbce7d17799d7a3991108f7ecf2b002d651f97d1180", "4af4a5d7ebaa224923cb2f7db010c89dba5bbcc994b4dbe47466af14a0bb12eb", "bcb01af5f66bcf9499061004371abbde531cbdf23c12d64a4fa9e8bcb02d5cea", 1 => { let mangled = Json::from_norito_value_ref(&norito::json::Value::String( r#"{mode"Permissioned",bls_domain"bls-iroha2:permissioned-sumeragi:v2",consensus_fingerprint"0x632eaff6fe3054ca279416357baae5ff7f28144b3bc6a83921f68d466c4ec0ab"}"#.to_string(), )) .expect("construct mangled payload"); let err = decode_consensus_handshake_meta(&mangled).expect_err("mangled payload must fail"); assert!( err.to_string().contains("failed to decode"), "unexpected error: {err}" ); }; #[test] sync irohad_main_case_0011, "decode_consensus_meta_rejects_unprefixed_hex_and_uppercase_tokens", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2b69d603f497fef7a74bdf1b8c6ed3442323d618ec0b5b34fa0a506b9eb220e", "5c1868c674f096891b69d796c9cc6cc3119952cb4bc3f21e5430330446a6a760", "bcb01af5f66bcf9499061004371abbde531cbdf23c12d64a4fa9e8bcb02d5cea", 1 => { let fingerprint = "632eaff6fe3054ca279416357baae5ff7f28144b3bc6a83921f68d466c4ec0ab"; let raw = format!( "MODE=PERMISSIONED bls_domain=bls-iroha2:permissioned-sumeragi:v2 consensus_fingerprint={fingerprint}" ); let payload = Json::from(raw.as_str()); let err = decode_consensus_handshake_meta(&payload).expect_err("non-JSON payload must fail"); assert!( err.to_string().contains("failed to decode"), "unexpected error: {err}" ); }; #[test] sync irohad_main_case_0012, "decode_crypto_manifest_meta_rejects_nested_json_string_payload", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c38f82e0d82385ab07ddacf27e752d6cd794017aae9d5c383bcfb29cdc6328bc", "db65e0512a8b1fac3025db1c7ab62c608fcf2115106d53aae292d9e922428853", "3de311f646c2f422644a7231b4c15bb249f097cca781e15c1b4ef760bff90318", 2 => { let manifest = ManifestCrypto::default(); let payload = Json::new(manifest.clone()); let decoded = decode_crypto_manifest_meta(&payload).expect("decode normal payload"); assert_eq!(decoded, manifest); let stringified = Json::new(norito::json::to_json(&payload).expect("stringify manifest payload")); let err = decode_crypto_manifest_meta(&stringified) .expect_err("nested string payload must be rejected"); assert!( err.to_string().contains("failed to decode"), "unexpected error: {err}" ); }; #[test] sync irohad_main_case_0013, "decode_crypto_manifest_meta_rejects_raw_quoted_legacy_payload", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "05a9e1578a0f2f02fe3327bbabe455054b60b565a3b745bc5303b995b95951c5", "358b95053c3e03ee8302e07a524fcfbeb5f45f2b3d03d4db20a7002936e0b547", "38d684368a3aa392c14b1dfa84c3f615c35a063b95e7edba20ed1066fe75f987", 1 => { let raw = r#""{"allowed_curve_ids":[1,3,4],"allowed_signing":["ed25519","secp256k1","bls_normal"],"default_hash":"blake2b-256","sm2_distid_default":"1234567812345678","sm_openssl_preview":false}""#; assert!( Json::from_raw_json(raw.to_owned()).is_err(), "raw-quoted compatibility payload must be rejected at construction" ); }; #[test] sync irohad_main_case_0014, "decode_crypto_manifest_meta_rejects_backslash_escaped_object_payload", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc1b5228dac7afe5871227ecb22ab70fcb81ec49f3514d9d75f7bfe222ad4173", "950173860fd8fa8ab782c7af26d312c9d45a74854b84b5c2dcd4e9ca23780b3a", "e03be89e2095faebfd4ea93391af66b6fc4712839117398dbfaf95b917b3509d", 1 => { let raw = r#"{\"allowed_curve_ids\":[1,3,4],\"allowed_signing\":[\"ed25519\",\"secp256k1\",\"bls_normal\"],\"default_hash\":\"blake2b-256\",\"sm2_distid_default\":\"1234567812345678\",\"sm_openssl_preview\":false}"#; assert!( Json::from_raw_json(raw.to_owned()).is_err(), "backslash-escaped compatibility payload must be rejected at construction" ); }; #[test] sync irohad_main_case_0015, "decode_crypto_manifest_meta_rejects_mangled_key_value_separators", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f38b08d5243128ac739fdd65609876912bfafb4bc0a4efcc90b198d733423acc", "2619deca18fe2bb34deba1a864cd323b53d684ab66d4c2020ecef9a209e8952b", "9a67ac08c80f827e6fa988e2f87fbb5f1270552f31a9051f750106416a2e9e8e", 1 => { let raw = r#"{"allowed_curve_ids""[1,3,4],"allowed_signing""["ed25519","secp256k1","bls_normal"],"default_hash""blake2b-256","sm2_distid_default""1234567812345678","sm_openssl_preview"false}"#; assert!( Json::from_raw_json(raw.to_owned()).is_err(), "mangled compatibility payload must be rejected at construction" ); }; #[test] sync irohad_main_case_0016, "decode_confidential_registry_meta_handles_normal_json", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6f2419e8f2daec34b4818f05fd923aac3f1b69a60d438545cf99626fa3caf3a9", "368db5769d05dc80e8eacd98ab5420faab7042e87c1c478ef826a66063779733", "3f6844126c8624e0b26171254e4225dda96f0b6c7f589df8d749025cee755ab9", 1 => { let hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; let payload = Json::from_raw_json(format!("{{\"vk_set_hash\":\"{hash}\"}}")) .expect("valid confidential registry JSON"); let decoded = decode_confidential_registry_meta(&payload).expect("decode confidential payload"); assert_eq!(decoded.vk_set_hash.as_deref(), Some(hash)); }; #[test] sync irohad_main_case_0017, "decode_confidential_registry_meta_rejects_mangled_key_value_separators", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "50a4517de6b0eea5239b4ec55b9de361b5b7b432180ea84e6656b3b52885588c", "432cf7261610c5e6aa5b4c524a5703e412071282e51dc5f57448d0397b73e65b", "ae4b3a6b14720482c998e5cece4f0959715013766f9f1c7fe3bcd2434ccd2143", 1 => { let hash = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; assert!( Json::from_raw_json(format!("{{\"vk_set_hash\"\"{hash}\"}}")).is_err(), "mangled compatibility payload must fail at construction" ); }; #[test] sync irohad_main_case_0018, "parse_confidential_registry_hash_treats_json_null_as_absent", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "182caf3074365157656cb93a67f58ef4ca39da470cdb89ae5ba5885309fcb5f3", "7684beeeabc4915cd070d44892e6b419fb824f7cdf60fbb2fa1c246acdb0aa6d", "9df81ad6e03482590b1c24f977131c85acdfe8ce11356a5c90f9c597a45f6267", 1 => { let payload = Json::from_raw_json("{\"vk_set_hash\":null}".to_string()) .expect("valid null confidential registry JSON"); let decoded = parse_confidential_registry_hash(&payload).expect("decode null confidential payload"); assert_eq!(decoded, None); }; #[test] sync irohad_main_case_0019, "confidential_handshake_digest_excludes_height_dependent_registry_fields", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fbc3dd4359c90694a1a7e6e3a70dc4deec7b46ab4d8a801b23c72ebfac6378cd", "5cbc765c87eebbd1ed600233c7107279d74ce3a49e28126b85576618875cd8fa", "ffc5819e29cbc6db1a2dcd085b178bdf31b6f344466902ac6bbf4d9103fd8902", 5 => { let digest = iroha_data_model::confidential::ConfidentialFeatureDigest::new( Some([1; 32]), Some(7), Some(9), Some(1), Some([2; 32]), ); let handshake = confidential_handshake_policy_digest(digest); assert_eq!(handshake.vk_set_hash, None); assert_eq!(handshake.poseidon_params_id, None); assert_eq!(handshake.pedersen_params_id, None); assert_eq!(handshake.conf_rules_version, Some(1)); assert_eq!(handshake.zk_policy_hash, Some([2; 32])); });
 }
 
 #[derive(Debug, JsonDeserialize)]
@@ -1140,18 +777,6 @@ fn ensure_crypto_snapshot_matches_config(
     }
 
     Ok(())
-}
-
-fn read_genesis_manifest(path: &Path) -> ReportResult<RawGenesisTransaction, StartError> {
-    let bytes = std::fs::read(path)
-        .change_context(StartError::InitKura)
-        .attach_with(|| format!("failed to read genesis manifest JSON at {}", path.display()))?;
-    norito::json::from_slice(&bytes).map_err(|err| {
-        Report::new(StartError::InitKura).attach(format!(
-            "failed to parse genesis manifest JSON at {}: {err}",
-            path.display()
-        ))
-    })
 }
 
 /// Ensure operator signature policy includes the node identity when requested by config.
@@ -6036,36 +5661,7 @@ mod network_relay_tests {
         ));
     }
 
-    #[test]
-    fn block_message_blocking_ingress_policy_admits_only_authoritative_v2() {
-        assert!(
-            BlockMessage::LaneBlockProposal(sample_lane_block_proposal())
-                .requires_blocking_ingress()
-        );
-        assert!(
-            BlockMessage::LaneExecutablePayload(sample_lane_executable_payload())
-                .requires_blocking_ingress()
-        );
-        assert!(
-            BlockMessage::LaneBlockNewViewVote(sample_lane_block_new_view_vote())
-                .requires_blocking_ingress()
-        );
-        assert!(
-            BlockMessage::LaneBlockNewViewCertificate(sample_lane_block_new_view_certificate())
-                .requires_blocking_ingress()
-        );
-        assert!(
-            BlockMessage::LaneBlockVote(sample_lane_block_vote(Phase::Prepare))
-                .requires_blocking_ingress()
-        );
-        assert!(
-            BlockMessage::LaneBlockQc(sample_lane_block_qc(Phase::Commit))
-                .requires_blocking_ingress()
-        );
-        assert!(v2_payload_chunk_block_message().requires_blocking_ingress());
-        assert!(sumeragi_v2_commit_certificate_request().requires_blocking_ingress());
-        assert!(kura_replica_advert_block_message().requires_blocking_ingress());
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0020, "block_message_blocking_ingress_policy_admits_only_authoritative_v2", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1edcf162942a3a105f0b10fba19886b892483540b021635bc924f5ad46a409bb", "7a11afab517bbcbf130008bf14101678ee52898386ce657a8726926f369174d3", "7976329edac23b7bfd91f155f314514fa13f594217d66922ff55d16db7f04547", 9 => { assert!( BlockMessage::LaneBlockProposal(sample_lane_block_proposal()) .requires_blocking_ingress() ); assert!( BlockMessage::LaneExecutablePayload(sample_lane_executable_payload()) .requires_blocking_ingress() ); assert!( BlockMessage::LaneBlockNewViewVote(sample_lane_block_new_view_vote()) .requires_blocking_ingress() ); assert!( BlockMessage::LaneBlockNewViewCertificate(sample_lane_block_new_view_certificate()) .requires_blocking_ingress() ); assert!( BlockMessage::LaneBlockVote(sample_lane_block_vote(Phase::Prepare)) .requires_blocking_ingress() ); assert!( BlockMessage::LaneBlockQc(sample_lane_block_qc(Phase::Commit)) .requires_blocking_ingress() ); assert!(v2_payload_chunk_block_message().requires_blocking_ingress()); assert!(sumeragi_v2_commit_certificate_request().requires_blocking_ingress()); assert!(kura_replica_advert_block_message().requires_blocking_ingress()); });
 
     fn kura_replica_advert_block_message() -> BlockMessage {
         let keeper = PeerId::new(KeyPair::random().public_key().clone());
@@ -6085,45 +5681,7 @@ mod network_relay_tests {
         })
     }
 
-    #[test]
-    fn kura_replica_advert_is_fixed_small_limited_v2_relay_work() {
-        let message = kura_replica_advert_block_message();
-        let network_message = sumeragi_msg(message.clone());
-        let policy = ConsensusIngressLimiter::ingress_policy(&network_message);
-        assert_eq!(policy.rate_class, Some(IngressRateClass::Limited));
-        assert!(policy.apply_penalty);
-        assert_eq!(
-            sumeragi_relay_class(&network_message),
-            Some(SumeragiRelayClass::V2)
-        );
-        assert_eq!(
-            NetworkRelayShared::block_message_meta(&message),
-            ("KuraReplicaAdvert", Some(11), None)
-        );
-
-        let peer = sample_peer();
-        let mut limiter = ConsensusIngressLimiter::new(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-        assert_eq!(
-            limiter.should_drop(
-                &peer,
-                &network_message,
-                MAX_KURA_REPLICA_ADVERT_NETWORK_FRAME_BYTES + 1,
-            ),
-            Some(ConsensusIngressDropReason::Bytes)
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0021, "kura_replica_advert_is_fixed_small_limited_v2_relay_work", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9634cdf049763c55eda4c32fda6240f86ca28d509c073433a0708dd2b5ffa9d4", "3f9a8f5f57b2982cdc101a9505ebd4fda2415faa092cb0e6a6b9d69ef05b0436", "8943923d1fc643897c28e253b47f55a95127d3dc68b615a506209721e9c64970", 5 => { let message = kura_replica_advert_block_message(); let network_message = sumeragi_msg(message.clone()); let policy = ConsensusIngressLimiter::ingress_policy(&network_message); assert_eq!(policy.rate_class, Some(IngressRateClass::Limited)); assert!(policy.apply_penalty); assert_eq!( sumeragi_relay_class(&network_message), Some(SumeragiRelayClass::V2) ); assert_eq!( NetworkRelayShared::block_message_meta(&message), ("KuraReplicaAdvert", Some(11), None) ); let peer = sample_peer(); let mut limiter = ConsensusIngressLimiter::new( None, None, None, None, None, None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!( limiter.should_drop( &peer, &network_message, MAX_KURA_REPLICA_ADVERT_NETWORK_FRAME_BYTES + 1, ), Some(ConsensusIngressDropReason::Bytes) ); });
 
     #[test]
     fn obsolete_sumeragi_relay_message_completes_as_delivered() {
@@ -6574,113 +6132,7 @@ mod network_relay_tests {
         }))
     }
 
-    #[test]
-    fn consensus_ingress_rate_limit_drops_burst() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &msg, 32), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 32),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-    }
-
-    #[test]
-    fn consensus_ingress_critical_bypasses_limited_bucket() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let vote = v2_vote_msg();
-        let proposal = v2_proposal_msg();
-        let chunk = sumeragi_msg(v2_payload_chunk_block_message());
-        let request = sumeragi_msg(sumeragi_v2_commit_certificate_request());
-        let lane_proposal = lane_block_proposal_msg();
-        let lane_vote = lane_block_vote_msg(Phase::Prepare);
-        let lane_qc = lane_block_qc_msg(Phase::Commit);
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(32),
-                burst: nz_u32(32),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 1,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(10),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &msg, 1), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 1),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(limiter.should_drop(&peer, &vote, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &proposal, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &chunk, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &request, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &lane_proposal, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &lane_vote, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &lane_qc, 1), None);
-    }
-
-    #[test]
-    fn consensus_ingress_proposal_uses_critical_bucket() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let proposal = v2_proposal_msg();
-        let lane_proposal = lane_block_proposal_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(20),
-                burst: nz_u32(20),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &msg, 1), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 1),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(limiter.should_drop(&peer, &proposal, 1), None);
-        assert_eq!(limiter.should_drop(&peer, &lane_proposal, 1), None);
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0022, "consensus_ingress_rate_limit_drops_burst", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f2d3f68e4e30a7d7c32c91a0f5abb040cadc7146b0de8a2647495e5c2edc87bb", "3e3dec511a0c7dc9a379e2b08cc01783b27345476a95ba4e814ee894264fc9a7", "ee7d408e4edaf79a9f00541ca7d83ea016c7856d7749553c8a48a65817622fdc", 2 => { let peer = sample_peer(); let msg = limited_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, None, None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!(limiter.should_drop(&peer, &msg, 32), None); assert_eq!( limiter.should_drop(&peer, &msg, 32), Some(ConsensusIngressDropReason::Rate) ); }; #[test] sync irohad_main_case_0023, "consensus_ingress_critical_bypasses_limited_bucket", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7aa8ff99bb5528d96d91e29ce114e65c707f8c673f393801bd2e393a20fc2ef8", "02cbd22b5b11e0f8be554db0b25120ef7f90a361c694443da14ee928859d9313", "bad376e1fde387c8fa58a754698b0e14dcaea5b2290cd6b33564327cc6275cc2", 9 => { let peer = sample_peer(); let msg = limited_msg(); let vote = v2_vote_msg(); let proposal = v2_proposal_msg(); let chunk = sumeragi_msg(v2_payload_chunk_block_message()); let request = sumeragi_msg(sumeragi_v2_commit_certificate_request()); let lane_proposal = lane_block_proposal_msg(); let lane_vote = lane_block_vote_msg(Phase::Prepare); let lane_qc = lane_block_qc_msg(Phase::Commit); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, Some(BucketConfig { rate_per_sec: nz_u32(32), burst: nz_u32(32), }), None, PenaltyConfig { threshold: 1, window: Duration::from_secs(1), cooldown: Duration::from_secs(10), }, ); assert_eq!(limiter.should_drop(&peer, &msg, 1), None); assert_eq!( limiter.should_drop(&peer, &msg, 1), Some(ConsensusIngressDropReason::Rate) ); assert_eq!(limiter.should_drop(&peer, &vote, 1), None); assert_eq!(limiter.should_drop(&peer, &proposal, 1), None); assert_eq!(limiter.should_drop(&peer, &chunk, 1), None); assert_eq!(limiter.should_drop(&peer, &request, 1), None); assert_eq!(limiter.should_drop(&peer, &lane_proposal, 1), None); assert_eq!(limiter.should_drop(&peer, &lane_vote, 1), None); assert_eq!(limiter.should_drop(&peer, &lane_qc, 1), None); }; #[test] sync irohad_main_case_0024, "consensus_ingress_proposal_uses_critical_bucket", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "41f01cad2dfe4a379fe3f583723f3826acdbf50f4aa7a9046aaa58aa6c85659d", "1a3709bf6897e65404f847cbcfddcae25ffd81004f3a6dc88b05b84a7f713260", "449c47dd6a576cacfe1d6377c2deed7fd2aa29400a4e64aac053cf9b063011b9", 4 => { let peer = sample_peer(); let msg = limited_msg(); let proposal = v2_proposal_msg(); let lane_proposal = lane_block_proposal_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, Some(BucketConfig { rate_per_sec: nz_u32(20), burst: nz_u32(20), }), None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!(limiter.should_drop(&peer, &msg, 1), None); assert_eq!( limiter.should_drop(&peer, &msg, 1), Some(ConsensusIngressDropReason::Rate) ); assert_eq!(limiter.should_drop(&peer, &proposal, 1), None); assert_eq!(limiter.should_drop(&peer, &lane_proposal, 1), None); });
 
     #[test]
     fn consensus_ingress_v2_uses_critical_bucket() {
@@ -6879,380 +6331,7 @@ mod network_relay_tests {
         }
     }
 
-    #[test]
-    fn lane_drain_vote_cannot_bypass_critical_rate_or_wire_size_limits() {
-        let peer = sample_peer();
-        let vote = lane_drain_vote_msg();
-        let encoded_len = norito::to_bytes(&vote)
-            .expect("encode lane-drain vote")
-            .len();
-        assert!(encoded_len <= MAX_LANE_DRAIN_VOTE_WIRE_BYTES);
-
-        let mut unconfigured = ConsensusIngressLimiter::new(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-        assert_eq!(
-            unconfigured.should_drop(&peer, &vote, MAX_LANE_DRAIN_VOTE_WIRE_BYTES + 1),
-            Some(ConsensusIngressDropReason::Bytes),
-            "the hard cap must apply even when configurable byte buckets are disabled"
-        );
-
-        let mut rate_limited = ConsensusIngressLimiter::new(
-            None,
-            None,
-            None,
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-        assert_eq!(rate_limited.should_drop(&peer, &vote, encoded_len), None);
-        assert_eq!(
-            rate_limited.should_drop(&peer, &vote, encoded_len),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-    }
-
-    #[test]
-    fn consensus_ingress_critical_rate_limit_drops_burst() {
-        let peer = sample_peer();
-        let vote = v2_vote_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            None,
-            None,
-            None,
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 1,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(10),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &vote, 1), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &vote, 1),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(
-            limiter.should_drop(&peer, &vote, 1),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-    }
-
-    #[test]
-    fn consensus_ingress_bulk_messages_use_bulk_bucket() {
-        fn assert_bulk(peer: &Peer, msg: &iroha_core::NetworkMessage) {
-            let standard = limited_msg();
-            let mut limiter = ConsensusIngressLimiter::new(
-                Some(BucketConfig {
-                    rate_per_sec: nz_u32(1),
-                    burst: nz_u32(1),
-                }),
-                None,
-                Some(BucketConfig {
-                    rate_per_sec: nz_u32(2),
-                    burst: nz_u32(2),
-                }),
-                None,
-                None,
-                None,
-                PenaltyConfig {
-                    threshold: 0,
-                    window: Duration::from_secs(1),
-                    cooldown: Duration::from_secs(1),
-                },
-            );
-
-            assert_eq!(limiter.should_drop(peer, &standard, 1), None);
-            assert_eq!(
-                limiter.should_drop(peer, &standard, 1),
-                Some(ConsensusIngressDropReason::Rate)
-            );
-            assert_eq!(limiter.should_drop(peer, msg, 1), None);
-            assert_eq!(limiter.should_drop(peer, msg, 1), None);
-            assert_eq!(
-                limiter.should_drop(peer, msg, 1),
-                Some(ConsensusIngressDropReason::Rate)
-            );
-        }
-
-        let peer = sample_peer();
-        assert_bulk(&peer, &v2_certified_body_response_msg());
-    }
-
-    #[test]
-    fn consensus_ingress_bytes_limit_drops_oversize() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(10),
-                burst: nz_u32(10),
-            }),
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 0,
-                window: Duration::from_secs(1),
-                cooldown: Duration::from_secs(1),
-            },
-        );
-
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 20),
-            Some(ConsensusIngressDropReason::Bytes)
-        );
-        assert_eq!(limiter.should_drop(&peer, &msg, 5), None);
-    }
-
-    #[test]
-    fn low_priority_ingress_rate_limit_drops_burst() {
-        let peer = sample_peer();
-        let mut limiter = LowPriorityIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-        );
-
-        assert_eq!(limiter.should_drop(&peer, 32), None);
-        assert_eq!(
-            limiter.should_drop(&peer, 32),
-            Some(LowPriorityIngressDropReason::Rate)
-        );
-    }
-
-    #[test]
-    fn low_priority_ingress_bytes_limit_drops_oversize() {
-        let peer = sample_peer();
-        let mut limiter = LowPriorityIngressLimiter::new(
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-        );
-
-        assert_eq!(
-            limiter.should_drop(&peer, 2),
-            Some(LowPriorityIngressDropReason::Bytes)
-        );
-        assert_eq!(limiter.should_drop(&peer, 1), None);
-    }
-
-    #[test]
-    fn dedicated_subscriber_message_set_includes_torii_proxy_frames() {
-        let request = torii_proxy_request_msg();
-        let response = torii_proxy_response_msg();
-
-        assert!(NetworkRelayShared::is_handled_by_dedicated_subscriber(
-            &request
-        ));
-        assert!(NetworkRelayShared::is_handled_by_dedicated_subscriber(
-            &response
-        ));
-        assert!(!NetworkRelayShared::is_handled_by_dedicated_subscriber(
-            &v2_vote_msg()
-        ));
-    }
-
-    #[test]
-    fn consensus_ingress_penalty_skips_critical_messages() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let vote = v2_vote_msg();
-        let proposal = v2_proposal_msg();
-        let chunk = sumeragi_msg(v2_payload_chunk_block_message());
-        let request = sumeragi_msg(sumeragi_v2_commit_certificate_request());
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(10),
-                burst: nz_u32(10),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 1,
-                window: Duration::from_secs(5),
-                cooldown: Duration::from_secs(30),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &msg, 8), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 8),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(limiter.should_drop(&peer, &vote, 8), None);
-        assert_eq!(limiter.should_drop(&peer, &proposal, 8), None);
-        assert_eq!(limiter.should_drop(&peer, &chunk, 8), None);
-        assert_eq!(limiter.should_drop(&peer, &request, 8), None);
-    }
-
-    #[test]
-    fn consensus_ingress_penalty_skips_bulk_messages() {
-        let peer = sample_peer();
-        let bulk = v2_certified_body_response_msg();
-        let standard = limited_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(10),
-                burst: nz_u32(10),
-            }),
-            None,
-            PenaltyConfig {
-                threshold: 1,
-                window: Duration::from_secs(5),
-                cooldown: Duration::from_secs(30),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &bulk, 8), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &bulk, 8),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(limiter.should_drop(&peer, &standard, 8), None);
-    }
-
-    #[test]
-    fn consensus_ingress_critical_fallback_applies_penalty_when_unset() {
-        let peer = sample_peer();
-        let vote = v2_vote_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 1,
-                window: Duration::from_secs(5),
-                cooldown: Duration::from_secs(30),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &vote, 1), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &vote, 1),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(
-            limiter.should_drop(&peer, &vote, 1),
-            Some(ConsensusIngressDropReason::Penalty)
-        );
-    }
-
-    #[cfg(feature = "telemetry")]
-    #[test]
-    fn consensus_ingress_topic_label_tracks_payload_topics() {
-        let payload = v2_certified_body_response_msg();
-        assert_eq!(
-            NetworkRelayShared::consensus_ingress_topic_label(&payload),
-            Some("ConsensusPayload")
-        );
-
-        let chunk = sumeragi_msg(v2_payload_chunk_block_message());
-        assert_eq!(
-            NetworkRelayShared::consensus_ingress_topic_label(&chunk),
-            Some("ConsensusChunk")
-        );
-
-        let vote = v2_vote_msg();
-        assert_eq!(
-            NetworkRelayShared::consensus_ingress_topic_label(&vote),
-            None
-        );
-
-        let drain_vote = lane_drain_vote_msg();
-        assert_eq!(
-            NetworkRelayShared::consensus_ingress_topic_label(&drain_vote),
-            Some("LaneDrainVote")
-        );
-    }
-
-    #[test]
-    fn consensus_ingress_penalty_suppresses_after_threshold() {
-        let peer = sample_peer();
-        let msg = limited_msg();
-        let mut limiter = ConsensusIngressLimiter::new(
-            Some(BucketConfig {
-                rate_per_sec: nz_u32(1),
-                burst: nz_u32(1),
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            PenaltyConfig {
-                threshold: 2,
-                window: Duration::from_secs(5),
-                cooldown: Duration::from_secs(30),
-            },
-        );
-
-        assert_eq!(limiter.should_drop(&peer, &msg, 8), None);
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 8),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 8),
-            Some(ConsensusIngressDropReason::Rate)
-        );
-        assert_eq!(
-            limiter.should_drop(&peer, &msg, 8),
-            Some(ConsensusIngressDropReason::Penalty)
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0025, "lane_drain_vote_cannot_bypass_critical_rate_or_wire_size_limits", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "512a888eda8e13d2e194dad4d5b9a56a4c208708bf77747128265727ad6969e3", "2e19a350920706c6e2510deeb035004e01d24e7003b90decc09ff4d5a85bb042", "9f0c25fb5bc71da6323b3f1e6dd7aa968785b713bd5161d053390fce51782d69", 4 => { let peer = sample_peer(); let vote = lane_drain_vote_msg(); let encoded_len = norito::to_bytes(&vote) .expect("encode lane-drain vote") .len(); assert!(encoded_len <= MAX_LANE_DRAIN_VOTE_WIRE_BYTES); let mut unconfigured = ConsensusIngressLimiter::new( None, None, None, None, None, None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!( unconfigured.should_drop(&peer, &vote, MAX_LANE_DRAIN_VOTE_WIRE_BYTES + 1), Some(ConsensusIngressDropReason::Bytes), "the hard cap must apply even when configurable byte buckets are disabled" ); let mut rate_limited = ConsensusIngressLimiter::new( None, None, None, None, Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!(rate_limited.should_drop(&peer, &vote, encoded_len), None); assert_eq!( rate_limited.should_drop(&peer, &vote, encoded_len), Some(ConsensusIngressDropReason::Rate) ); }; #[test] sync irohad_main_case_0026, "consensus_ingress_critical_rate_limit_drops_burst", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae53836ccae62f160aaba4fb25e88f22b39431a93d153fc652488985e8ffc9a0", "34b1ae49b8e60dde87d6f12ea91bbe1bf59f7b2f3267c74d7aa5a4f9e0734ac9", "7f3a43cb52e92eee492acf42c3576332648cc40b65a7fac7ed39d2e1f1ac8e7c", 3 => { let peer = sample_peer(); let vote = v2_vote_msg(); let mut limiter = ConsensusIngressLimiter::new( None, None, None, None, Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, PenaltyConfig { threshold: 1, window: Duration::from_secs(1), cooldown: Duration::from_secs(10), }, ); assert_eq!(limiter.should_drop(&peer, &vote, 1), None); assert_eq!( limiter.should_drop(&peer, &vote, 1), Some(ConsensusIngressDropReason::Rate) ); assert_eq!( limiter.should_drop(&peer, &vote, 1), Some(ConsensusIngressDropReason::Rate) ); }; #[test] sync irohad_main_case_0027, "consensus_ingress_bulk_messages_use_bulk_bucket", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "209656575394cfd3d7a8d976d36b079cbcb5d28d615fcb9a52e0df746a421864", "5d0e8e52ebc49ab4948307d6059ee6d11a30eafc59a4f7d0f19f8defe7a2c0b3", "39d4679a960f3449b5f35c89399bd9c4a8d256f0ee2478c21b89751be555f1dd", 5 => { fn assert_bulk(peer: &Peer, msg: &iroha_core::NetworkMessage) { let standard = limited_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, Some(BucketConfig { rate_per_sec: nz_u32(2), burst: nz_u32(2), }), None, None, None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!(limiter.should_drop(peer, &standard, 1), None); assert_eq!( limiter.should_drop(peer, &standard, 1), Some(ConsensusIngressDropReason::Rate) ); assert_eq!(limiter.should_drop(peer, msg, 1), None); assert_eq!(limiter.should_drop(peer, msg, 1), None); assert_eq!( limiter.should_drop(peer, msg, 1), Some(ConsensusIngressDropReason::Rate) ); } let peer = sample_peer(); assert_bulk(&peer, &v2_certified_body_response_msg()); }; #[test] sync irohad_main_case_0028, "consensus_ingress_bytes_limit_drops_oversize", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca0a4434193de6cc82b8dec815accbfebffc0066e8b3c09bfa010c479cd47ed1", "ace273ea03d4975592496032cad5db90e3fd7c4a06faca254ab797352cdb7b0f", "358ed93cbb57b333a0101cdd10bbf2e1cc674d8fa8611901099642ac108ebd05", 2 => { let peer = sample_peer(); let msg = limited_msg(); let mut limiter = ConsensusIngressLimiter::new( None, Some(BucketConfig { rate_per_sec: nz_u32(10), burst: nz_u32(10), }), None, None, None, None, PenaltyConfig { threshold: 0, window: Duration::from_secs(1), cooldown: Duration::from_secs(1), }, ); assert_eq!( limiter.should_drop(&peer, &msg, 20), Some(ConsensusIngressDropReason::Bytes) ); assert_eq!(limiter.should_drop(&peer, &msg, 5), None); }; #[test] sync irohad_main_case_0029, "low_priority_ingress_rate_limit_drops_burst", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "652314e6c3088632dfd60a70d9f0221ea8e1c2a36bff1ef00e689de01926b7c7", "3134ab092861925d3592ebf614f6b462fabd7cc037b1de36154db06a1fae2251", "f41acac45dd67e7fb52cba2b504dd778906ca3c59b605fb3581cdcd66388ef08", 2 => { let peer = sample_peer(); let mut limiter = LowPriorityIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, ); assert_eq!(limiter.should_drop(&peer, 32), None); assert_eq!( limiter.should_drop(&peer, 32), Some(LowPriorityIngressDropReason::Rate) ); }; #[test] sync irohad_main_case_0030, "low_priority_ingress_bytes_limit_drops_oversize", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1993d83888713516f283dbe219cc5ad354a41445981bc12d20dce7cf8244e560", "ca38a92f079e422186c5a4ba5b1a8bae9e2caa05d155ee6d6d93b9f0f7a650d6", "3eff98db7582bf2b77c4771a98f44858caed79964409ab4433b066d403592c08", 2 => { let peer = sample_peer(); let mut limiter = LowPriorityIngressLimiter::new( None, Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), ); assert_eq!( limiter.should_drop(&peer, 2), Some(LowPriorityIngressDropReason::Bytes) ); assert_eq!(limiter.should_drop(&peer, 1), None); }; #[test] sync irohad_main_case_0031, "dedicated_subscriber_message_set_includes_torii_proxy_frames", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "37538af81a02ae80360bbb3fa22e9656249239ab9488cee559b3d7783a96d40d", "d1fe3cb1763a0ee3514a47b3c7e93c060afaa8fa02facc6e92ca86a780654eea", "34ecd6f95c64f86b96a428bcf51856b8f3a51468280f78a3bb79e156fbe1a7fe", 3 => { let request = torii_proxy_request_msg(); let response = torii_proxy_response_msg(); assert!(NetworkRelayShared::is_handled_by_dedicated_subscriber( &request )); assert!(NetworkRelayShared::is_handled_by_dedicated_subscriber( &response )); assert!(!NetworkRelayShared::is_handled_by_dedicated_subscriber( &v2_vote_msg() )); }; #[test] sync irohad_main_case_0032, "consensus_ingress_penalty_skips_critical_messages", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1a05222ea5ebb64ca4299d7fa76db993276ac8a3c5b34b6522be8d53a82cc38d", "0192811d38a16f2cb3e807fb12765ebe7ea8c978f1f7fd8e142841ac297cb559", "aa8a142c0edfd679d42b2ce895f661676f4f77fc0a364f71285580ae87524a61", 6 => { let peer = sample_peer(); let msg = limited_msg(); let vote = v2_vote_msg(); let proposal = v2_proposal_msg(); let chunk = sumeragi_msg(v2_payload_chunk_block_message()); let request = sumeragi_msg(sumeragi_v2_commit_certificate_request()); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, Some(BucketConfig { rate_per_sec: nz_u32(10), burst: nz_u32(10), }), None, PenaltyConfig { threshold: 1, window: Duration::from_secs(5), cooldown: Duration::from_secs(30), }, ); assert_eq!(limiter.should_drop(&peer, &msg, 8), None); assert_eq!( limiter.should_drop(&peer, &msg, 8), Some(ConsensusIngressDropReason::Rate) ); assert_eq!(limiter.should_drop(&peer, &vote, 8), None); assert_eq!(limiter.should_drop(&peer, &proposal, 8), None); assert_eq!(limiter.should_drop(&peer, &chunk, 8), None); assert_eq!(limiter.should_drop(&peer, &request, 8), None); }; #[test] sync irohad_main_case_0033, "consensus_ingress_penalty_skips_bulk_messages", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8d52c41a44f62a58944eedc3e2dc04ee56e63cefc16948e57985cfd021e8464a", "bb4d2dd327e7ae89704091fa4910cc7e7955aa4a1a5abc57118df6eb12023c0e", "ca95ff8db783038a8b8533be1630f47f4621e0d486490f540befc049ae2a5352", 3 => { let peer = sample_peer(); let bulk = v2_certified_body_response_msg(); let standard = limited_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, Some(BucketConfig { rate_per_sec: nz_u32(10), burst: nz_u32(10), }), None, PenaltyConfig { threshold: 1, window: Duration::from_secs(5), cooldown: Duration::from_secs(30), }, ); assert_eq!(limiter.should_drop(&peer, &bulk, 8), None); assert_eq!( limiter.should_drop(&peer, &bulk, 8), Some(ConsensusIngressDropReason::Rate) ); assert_eq!(limiter.should_drop(&peer, &standard, 8), None); }; #[test] sync irohad_main_case_0034, "consensus_ingress_critical_fallback_applies_penalty_when_unset", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b96a0ab5a30d6d0ea5033f6e6c093088c1881307a7cfd49c4a88612fdb415faa", "dbc02f5406669e5a29e9594fe68623a715bef13f4976cb1c565be06d01f7cec3", "cbc7dddba4520fc60335c43138aa2e459be720b0e55bfc4fe67e58da581ce712", 3 => { let peer = sample_peer(); let vote = v2_vote_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, None, None, PenaltyConfig { threshold: 1, window: Duration::from_secs(5), cooldown: Duration::from_secs(30), }, ); assert_eq!(limiter.should_drop(&peer, &vote, 1), None); assert_eq!( limiter.should_drop(&peer, &vote, 1), Some(ConsensusIngressDropReason::Rate) ); assert_eq!( limiter.should_drop(&peer, &vote, 1), Some(ConsensusIngressDropReason::Penalty) ); }; #[cfg(feature = "telemetry")] #[test] sync irohad_main_case_0035, "consensus_ingress_topic_label_tracks_payload_topics", "main.rs", "sync", "f4c7ee69ca263f7511eb1a282b7a76296ec523eb91b26459a515598644294146", "fd388dd1a19780508a39ee875142300be0b9218e3a213988456b70083df0eb3d", "56a4a7bf006f2c585c9d6997cc75013b22fbc5a767ecafd098427983ded89a6d", "4393bc3e6971ba468e1cfb373793261fa3c084c8bcc5e1ad80ad31f1016db200", 4 => { let payload = v2_certified_body_response_msg(); assert_eq!( NetworkRelayShared::consensus_ingress_topic_label(&payload), Some("ConsensusPayload") ); let chunk = sumeragi_msg(v2_payload_chunk_block_message()); assert_eq!( NetworkRelayShared::consensus_ingress_topic_label(&chunk), Some("ConsensusChunk") ); let vote = v2_vote_msg(); assert_eq!( NetworkRelayShared::consensus_ingress_topic_label(&vote), None ); let drain_vote = lane_drain_vote_msg(); assert_eq!( NetworkRelayShared::consensus_ingress_topic_label(&drain_vote), Some("LaneDrainVote") ); }; #[test] sync irohad_main_case_0036, "consensus_ingress_penalty_suppresses_after_threshold", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ba0bfd51cc94b8d2b60b059bedfa0533d44465f43972d353a23bf47e9c6adb74", "37870bf302eb62b0c72665bd883f52beafb95d40a4a86082762d8dbc45c21d95", "83d37dce9ee5843748c4557ffcac3a1f42e37db288eefd1f71d6b4248a2be9fb", 4 => { let peer = sample_peer(); let msg = limited_msg(); let mut limiter = ConsensusIngressLimiter::new( Some(BucketConfig { rate_per_sec: nz_u32(1), burst: nz_u32(1), }), None, None, None, None, None, PenaltyConfig { threshold: 2, window: Duration::from_secs(5), cooldown: Duration::from_secs(30), }, ); assert_eq!(limiter.should_drop(&peer, &msg, 8), None); assert_eq!( limiter.should_drop(&peer, &msg, 8), Some(ConsensusIngressDropReason::Rate) ); assert_eq!( limiter.should_drop(&peer, &msg, 8), Some(ConsensusIngressDropReason::Rate) ); assert_eq!( limiter.should_drop(&peer, &msg, 8), Some(ConsensusIngressDropReason::Penalty) ); });
 }
 
 fn snapshot_read_error_is_recoverable(error: &TryReadSnapshotError) -> bool {
@@ -7491,507 +6570,10 @@ mod snapshot_read_error_tests {
         HashOf::from_untyped_unchecked(Hash::prehashed(bytes))
     }
 
-    #[test]
-    fn snapshot_read_error_classifies_fatal_errors() {
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::NotFound
-        ));
-
-        let io = std::io::Error::other("boom");
-        assert!(!snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::IO(io, std::path::PathBuf::from("snapshot.data"))
-        ));
-
-        assert!(!snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::NetworkIdMismatch {
-                expected: NetworkId::from_genesis_hash(dummy_block_hash(1)),
-                actual: NetworkId::from_genesis_hash(dummy_block_hash(2)),
-            }
-        ));
-
-        let incompatible_zk = TryReadSnapshotError::ZkConfigInstall(
-            iroha_core::state::ZkConfigInstallError::InvalidSccpPendingUsage {
-                usage: iroha_data_model::bridge::SccpOutboundPendingUsageV1 {
-                    message_count: 0,
-                    payload_bytes: 1,
-                },
-            },
-        );
-        assert!(!snapshot_read_error_is_recoverable_for_bootstrap(
-            &incompatible_zk,
-            false,
-        ));
-        assert!(!snapshot_read_error_is_recoverable_for_bootstrap(
-            &incompatible_zk,
-            true,
-        ));
-    }
-
-    #[test]
-    fn snapshot_integrity_errors_are_recoverable() {
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::ChecksumMismatch {
-                expected: "deadbeef".into(),
-                actual: "beadfeed".into(),
-            }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::ChecksumMissing(std::path::PathBuf::from("snapshot.sha256"))
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::SignatureMissing(std::path::PathBuf::from("snapshot.sig"))
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::SignatureMalformed("bad sig".into())
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::SignatureInvalid("invalid sig".into())
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleMissing(std::path::PathBuf::from("snapshot.merkle.json"))
-        ));
-
-        let json_err = norito::json::from_str::<norito::json::Value>("not json").unwrap_err();
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::Serialization(json_err)
-        ));
-
-        let json_err = norito::json::from_str::<norito::json::Value>("not json").unwrap_err();
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleMetadata(json_err)
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleMetadataMalformed("bad merkle".into())
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleMismatch {
-                expected: "deadbeef".into(),
-                actual: "beadfeed".into(),
-            }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleChunkSizeMismatch {
-                expected: NonZeroUsize::new(1).unwrap(),
-                actual: NonZeroUsize::new(2).unwrap(),
-            }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleLengthMismatch {
-                expected: 10,
-                actual: 11,
-            }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MerkleProofInvalid {
-                chunk: 0,
-                reason: "bad proof".into(),
-            }
-        ));
-    }
-
-    #[test]
-    fn snapshot_bootstrap_recovery_obeys_height_and_import_policy() {
-        let mismatched_height = TryReadSnapshotError::MismatchedHeight {
-            snapshot_height: 2,
-            kura_height: 1,
-        };
-        assert!(!snapshot_read_error_is_recoverable_for_bootstrap(
-            &mismatched_height,
-            false,
-        ));
-        assert!(snapshot_read_error_is_recoverable_for_bootstrap(
-            &mismatched_height,
-            true,
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MissingBlock { height: 1 }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MissingSpaceDirectoryManifestSection {
-                snapshot_height: 608
-            }
-        ));
-
-        assert!(snapshot_read_error_is_recoverable(
-            &TryReadSnapshotError::MismatchedHash {
-                height: 1,
-                snapshot_block_hash: dummy_block_hash(1),
-                kura_block_hash: dummy_block_hash(2),
-            }
-        ));
-    }
-
-    #[test]
-    fn provisional_imported_prefix_makes_every_snapshot_failure_fatal() {
-        let failures = vec![
-            TryReadSnapshotError::NotFound,
-            TryReadSnapshotError::ChecksumMismatch {
-                expected: "expected".to_owned(),
-                actual: "corrupt".to_owned(),
-            },
-            TryReadSnapshotError::SignatureInvalid("forged signature".to_owned()),
-            TryReadSnapshotError::InvalidSnapshotBootstrap(
-                "substituted retained lineage".to_owned(),
-            ),
-            TryReadSnapshotError::MissingBlock { height: 2 },
-        ];
-        for failure in &failures {
-            assert!(
-                !snapshot_failure_allows_empty_state_fallback(failure, true),
-                "provisional imported history must never fall back after {failure}"
-            );
-        }
-        assert!(snapshot_failure_allows_empty_state_fallback(
-            &TryReadSnapshotError::NotFound,
-            false,
-        ));
-        assert!(snapshot_failure_allows_empty_state_fallback(
-            &TryReadSnapshotError::SignatureInvalid("ordinary corrupt snapshot".to_owned()),
-            false,
-        ));
-    }
-
-    #[test]
-    fn empty_state_fallback_preflight_propagates_geometry_failure_as_kura_start_error() {
-        let kura = Kura::blank_kura_for_testing();
-        let error = preflight_empty_state_snapshot_fallback(
-            kura.as_ref(),
-            &NetworkId::from_genesis_hash(dummy_block_hash(0x33)),
-            &iroha_data_model::nexus::LaneCatalog::default(),
-        )
-        .expect_err("missing authenticated geometry baseline must reject empty-state fallback");
-
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        const FALLBACK_CONTEXT: &str = "cannot rebuild from an empty state because retained Kura \
-            geometry no longer reaches the configured-primary replay floor";
-        assert!(
-            error.frames().any(|frame| {
-                frame
-                    .downcast_ref::<&str>()
-                    .is_some_and(|context| *context == FALLBACK_CONTEXT)
-            }),
-            "fallback rejection must retain its startup-boundary attachment: {error:?}"
-        );
-        let rendered = format!("{error:#}");
-        assert!(
-            rendered.contains("no authenticated Kura catalog baseline"),
-            "fallback rejection must retain the exact geometry cause: {rendered}"
-        );
-    }
-
-    #[test]
-    fn disabled_snapshot_mode_skips_restore() {
-        assert!(snapshot_mode_allows_restore(SnapshotMode::ReadWrite));
-        assert!(snapshot_mode_allows_restore(SnapshotMode::Readonly));
-        assert!(!snapshot_mode_allows_restore(SnapshotMode::Disabled));
-    }
-
-    #[test]
-    fn refresh_block_count_after_snapshot_load_uses_snapshot_height_when_ahead() {
-        let mut block_count = iroha_core::kura::BlockCount(0);
-        let kura = Kura::blank_kura_for_testing();
-        let hashes = [dummy_block_hash(1), dummy_block_hash(2)];
-        kura.extend_hash_only_suffix_from_verified_snapshot(&hashes)
-            .expect("publish reconciled snapshot hashes");
-
-        refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref())
-            .expect("refresh exact reconciled height");
-
-        assert_eq!(block_count.0, 2);
-    }
-
-    #[test]
-    fn refresh_block_count_after_snapshot_load_uses_exact_higher_kura_height() {
-        let mut block_count = iroha_core::kura::BlockCount(9);
-        let kura = Kura::blank_kura_for_testing();
-        let hashes = (1_u8..=5).map(dummy_block_hash).collect::<Vec<_>>();
-        kura.extend_hash_only_suffix_from_verified_snapshot(&hashes)
-            .expect("publish reconciled Kura suffix");
-
-        refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref())
-            .expect("replace stale count with exact durable Kura height");
-
-        assert_eq!(block_count.0, 5);
-    }
-
-    #[test]
-    fn refresh_block_count_rejects_state_ahead_of_reconciled_kura() {
-        let mut block_count = iroha_core::kura::BlockCount(1);
-        let kura = Kura::blank_kura_for_testing();
-        kura.extend_hash_only_suffix_from_verified_snapshot(&[dummy_block_hash(1)])
-            .expect("publish one durable hash");
-
-        assert!(
-            refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref()).is_err()
-        );
-        assert_eq!(block_count.0, 1, "failed refresh preserves the prior count");
-    }
-
-    #[test]
-    fn audited_kura_runtime_and_height_refresh_require_authenticated_snapshot_root() {
-        let mut block_count = iroha_core::kura::BlockCount(0);
-        let kura = Kura::blank_kura_for_testing();
-        let hashes = (1_u8..=7).map(dummy_block_hash).collect::<Vec<_>>();
-        kura.extend_hash_only_suffix_from_verified_snapshot(&hashes)
-            .expect("publish reconciled snapshot hashes");
-        assert!(authorize_kura_runtime_start(true, false).is_err());
-        assert_eq!(block_count.0, 0, "failed auth cannot promote Kura height");
-        authorize_kura_runtime_start(true, true)
-            .expect("authenticated snapshot authorizes Kura runtime start");
-        refresh_block_count_after_snapshot_load(&mut block_count, 7, kura.as_ref())
-            .expect("authenticated exact height refresh");
-        assert_eq!(block_count.0, 7);
-
-        authorize_kura_runtime_start(false, false).expect("ordinary startup has no lineage");
-        assert!(authorize_kura_runtime_start(false, true).is_err());
-
-        // A normally signed carried lineage is valid after the one-time digest policy is disabled;
-        // authorization follows the provisional Kura marker, not the current policy toggle.
-        authorize_kura_runtime_start(true, true)
-            .expect("policy-disabled carried lineage authenticates a provisional prefix");
-    }
-
-    #[test]
-    fn provisional_imported_prefix_does_not_require_a_stored_genesis_body() {
-        let kura = Kura::blank_kura_for_testing();
-        let genesis_hash =
-            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xA7; Hash::LENGTH]));
-        kura.extend_hash_only_suffix_from_verified_snapshot(&[genesis_hash])
-            .expect("publish hash-only fixture");
-        let count = iroha_core::kura::BlockCount(1);
-
-        assert!(
-            read_stored_genesis_block(kura.as_ref(), count, true)
-                .expect("provisional prefix uses its signed snapshot trust source")
-                .is_none()
-        );
-        assert!(
-            read_stored_genesis_block(kura.as_ref(), count, false).is_err(),
-            "ordinary startup must not silently accept a missing genesis body"
-        );
-    }
-
-    #[test]
-    fn startup_nexus_merge_preserves_snapshot_topology_and_cooldown_only() {
-        use std::num::{NonZeroU32, NonZeroU64};
-
-        use iroha_config::parameters::actual::LaneConfig as RuntimeLaneConfig;
-        use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId};
-
-        let catalog = LaneCatalog::new(
-            NonZeroU32::new(2).expect("nonzero lane namespace"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "snapshot-lane".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
-        )
-        .expect("snapshot catalog");
-        let mut restored = iroha_config::parameters::actual::Nexus {
-            lane_config: RuntimeLaneConfig::from_catalog(&catalog),
-            lane_catalog: catalog.clone(),
-            configured_lane_catalog: catalog.clone(),
-            ..Default::default()
-        };
-        restored.autoscale.last_transition_height = 17;
-        restored.autoscale.target_block_ms = NonZeroU64::new(777).expect("nonzero target");
-
-        let mut configured = iroha_config::parameters::actual::Nexus {
-            enabled: true,
-            ..Default::default()
-        };
-        configured.autoscale.target_block_ms = NonZeroU64::new(321).expect("nonzero target");
-        let merged = nexus_config_for_startup_replay(configured, Some(&restored));
-
-        assert!(merged.enabled);
-        assert_eq!(merged.lane_catalog, catalog);
-        assert_eq!(merged.lane_config.entries().len(), 2);
-        assert_eq!(merged.autoscale.last_transition_height, 17);
-        assert_eq!(merged.autoscale.target_block_ms.get(), 321);
-        assert_eq!(
-            merged.configured_lane_catalog,
-            iroha_data_model::nexus::LaneCatalog::default(),
-            "snapshot topology must not replace the process-configured baseline"
-        );
-    }
-
-    #[test]
-    fn startup_nexus_merge_uses_config_for_legacy_snapshot() {
-        let mut configured = iroha_config::parameters::actual::Nexus {
-            enabled: true,
-            ..Default::default()
-        };
-        configured.autoscale.last_transition_height = 9;
-
-        let merged = nexus_config_for_startup_replay(configured, None);
-
-        assert!(merged.enabled);
-        assert_eq!(
-            merged.lane_catalog,
-            iroha_data_model::nexus::LaneCatalog::default()
-        );
-        assert_eq!(merged.autoscale.last_transition_height, 9);
-    }
-
-    #[test]
-    fn runtime_surfaces_use_post_replay_lane_catalog() {
-        use std::num::NonZeroU32;
-
-        use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId};
-
-        let configured = iroha_config::parameters::actual::Nexus {
-            enabled: true,
-            ..Default::default()
-        };
-        let mut replayed = configured.clone();
-        replayed.lane_catalog = LaneCatalog::new(
-            NonZeroU32::new(2).expect("non-zero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "replayed-runtime-lane".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
-        )
-        .expect("valid replayed lane catalog");
-
-        let mut state = State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state
-            .set_nexus(replayed)
-            .expect("install replayed Nexus topology");
-
-        let runtime = nexus_for_runtime_surfaces(&state);
-        assert_ne!(runtime.lane_catalog, configured.lane_catalog);
-        assert!(
-            runtime
-                .lane_catalog
-                .lanes()
-                .iter()
-                .any(|lane| lane.id == LaneId::new(1)),
-            "runtime queue and manifest setup must see the replayed lane"
-        );
-    }
-
-    #[test]
-    fn startup_replay_installs_default_lane_manifest_snapshot_before_validation() {
-        use iroha_core::governance::manifest::{GovernanceGuardReason, LaneManifestRegistry};
-        use iroha_data_model::nexus::LaneId;
-
-        let state = State::new_for_testing(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        state
-            .lane_manifests
-            .read()
-            .ensure_lane_ready(LaneId::SINGLE)
-            .expect("the test constructor binds the default lane manifest");
-        state.install_lane_manifests(&Arc::new(LaneManifestRegistry::empty()));
-        let absent = state
-            .lane_manifests
-            .read()
-            .ensure_lane_ready(LaneId::SINGLE)
-            .expect_err("the modeled pre-replay snapshot has no bound manifest catalog");
-        assert_eq!(absent.reason(), GovernanceGuardReason::UnknownLane);
-
-        let nexus = iroha_config::parameters::actual::Nexus::default();
-        let frozen = freeze_lane_manifests_for_startup_replay(&nexus)
-            .expect("default lane is ready in the frozen startup registry");
-        state.install_lane_manifests(&frozen);
-
-        state
-            .lane_manifests
-            .read()
-            .ensure_lane_ready(LaneId::SINGLE)
-            .expect("atomic replay sees the configured default lane");
-    }
-
-    #[test]
-    fn startup_replay_manifest_freeze_fails_closed_for_missing_governance_source() {
-        use std::num::NonZeroU32;
-
-        use iroha_core::governance::manifest::GovernanceGuardReason;
-        use iroha_data_model::nexus::{LaneCatalog, LaneConfig};
-
-        let governed_lane = LaneConfig {
-            governance: Some("parliament".to_owned()),
-            ..LaneConfig::default()
-        };
-        let catalog = LaneCatalog::new(
-            NonZeroU32::new(1).expect("non-zero lane namespace"),
-            vec![governed_lane],
-        )
-        .expect("single governed lane catalog");
-        let mut nexus = iroha_config::parameters::actual::Nexus {
-            enabled: true,
-            ..Default::default()
-        };
-        nexus.lane_catalog = catalog.clone();
-        nexus.configured_lane_catalog = catalog;
-
-        let error = freeze_lane_manifests_for_startup_replay(&nexus)
-            .expect_err("governed replay lane without a frozen manifest must reject startup");
-
-        assert_eq!(error.reason(), GovernanceGuardReason::MissingManifest);
-    }
-
-    #[test]
-    fn post_replay_manifest_rebind_does_not_rescan_changed_sources() {
-        let manifest_dir = tempfile::tempdir().expect("create manifest source directory");
-        let mut nexus = iroha_config::parameters::actual::Nexus {
-            enabled: true,
-            ..Default::default()
-        };
-        nexus.registry.manifest_directory = Some(manifest_dir.path().to_path_buf());
-        let frozen = freeze_lane_manifests_for_startup_replay(&nexus)
-            .expect("ungoverned default lane is ready without a manifest");
-        assert!(!frozen.has_manifest_source_alias("default"));
-
-        std::fs::write(manifest_dir.path().join("default.manifest.json"), b"{}")
-            .expect("replace manifest source set after the startup freeze");
-        let rebound = rebind_frozen_lane_manifests_after_startup_replay(&frozen, &nexus)
-            .expect("frozen source set deterministically rebinds");
-
-        assert!(!rebound.has_manifest_source_alias("default"));
-        assert_eq!(
-            rebound.consensus_policy_digest(),
-            frozen.consensus_policy_digest(),
-            "post-replay rebinding must preserve the pre-replay source snapshot"
-        );
-        let rescanned = LaneManifestRegistry::from_config(
-            &nexus.lane_catalog,
-            &nexus.governance,
-            &nexus.registry,
-        );
-        assert!(rescanned.has_manifest_source_alias("default"));
-        assert_ne!(
-            rescanned.consensus_policy_digest(),
-            frozen.consensus_policy_digest(),
-            "the adversarial file change would affect a forbidden second scan"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0037, "snapshot_read_error_classifies_fatal_errors", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f60173fa5f7a4f20035208e63fb14f4dfd2115e184886b1306c64bb63f67af62", "ae37ad3dd2eddc7ad2f5fee582ed31ffd0354ddbc13eaddd9659cc120f3db318", "ad80f277c7bc4cb12bf39d70ef4a06168f28f16b6fbc49dacfac578461f1083c", 5 => { assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::NotFound )); let io = std::io::Error::other("boom"); assert!(!snapshot_read_error_is_recoverable( &TryReadSnapshotError::IO(io, std::path::PathBuf::from("snapshot.data")) )); assert!(!snapshot_read_error_is_recoverable( &TryReadSnapshotError::NetworkIdMismatch { expected: NetworkId::from_genesis_hash(dummy_block_hash(1)), actual: NetworkId::from_genesis_hash(dummy_block_hash(2)), } )); let incompatible_zk = TryReadSnapshotError::ZkConfigInstall( iroha_core::state::ZkConfigInstallError::InvalidSccpPendingUsage { usage: iroha_data_model::bridge::SccpOutboundPendingUsageV1 { message_count: 0, payload_bytes: 1, }, }, ); assert!(!snapshot_read_error_is_recoverable_for_bootstrap( &incompatible_zk, false, )); assert!(!snapshot_read_error_is_recoverable_for_bootstrap( &incompatible_zk, true, )); }; #[test] sync irohad_main_case_0038, "snapshot_integrity_errors_are_recoverable", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8196de8fd2294dc06644ffcc0200aedbad50058f7800645e945e3ad266248e2f", "231d75c73fd92320ab146840ac9a481e0ead46d391c7d308312234ed95323aae", "fe23760a3132e6a56f92f1f65af204c92862b0da3678a34377ceea64fac92e30", 13 => { assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::ChecksumMismatch { expected: "deadbeef".into(), actual: "beadfeed".into(), } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::ChecksumMissing(std::path::PathBuf::from("snapshot.sha256")) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::SignatureMissing(std::path::PathBuf::from("snapshot.sig")) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::SignatureMalformed("bad sig".into()) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::SignatureInvalid("invalid sig".into()) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleMissing(std::path::PathBuf::from("snapshot.merkle.json")) )); let json_err = norito::json::from_str::<norito::json::Value>("not json").unwrap_err(); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::Serialization(json_err) )); let json_err = norito::json::from_str::<norito::json::Value>("not json").unwrap_err(); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleMetadata(json_err) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleMetadataMalformed("bad merkle".into()) )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleMismatch { expected: "deadbeef".into(), actual: "beadfeed".into(), } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleChunkSizeMismatch { expected: NonZeroUsize::new(1).unwrap(), actual: NonZeroUsize::new(2).unwrap(), } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleLengthMismatch { expected: 10, actual: 11, } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MerkleProofInvalid { chunk: 0, reason: "bad proof".into(), } )); }; #[test] sync irohad_main_case_0039, "snapshot_bootstrap_recovery_obeys_height_and_import_policy", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b5fc6cd1a4cd8b06a7a0a293956a19e278b5b479c6b74e4699de51017b7863f0", "9766899953f9586205632c96a7c2cc6137afd5c271ed5620c2e0233be29facbc", "63cf8015e02dd1120aefe3e98b857088116769823779453a4a801515b1cb5ac2", 5 => { let mismatched_height = TryReadSnapshotError::MismatchedHeight { snapshot_height: 2, kura_height: 1, }; assert!(!snapshot_read_error_is_recoverable_for_bootstrap( &mismatched_height, false, )); assert!(snapshot_read_error_is_recoverable_for_bootstrap( &mismatched_height, true, )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MissingBlock { height: 1 } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MissingSpaceDirectoryManifestSection { snapshot_height: 608 } )); assert!(snapshot_read_error_is_recoverable( &TryReadSnapshotError::MismatchedHash { height: 1, snapshot_block_hash: dummy_block_hash(1), kura_block_hash: dummy_block_hash(2), } )); }; #[test] sync irohad_main_case_0040, "provisional_imported_prefix_makes_every_snapshot_failure_fatal", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca8cb9b2920e606f3bca4451d99d9eac2462cdca8c5eea08ed4570ddffe27563", "a8b27cd1e8546673e7be846f0aab06cfeb0028c5ae41ac8954b238cc488fe534", "e905e1983044d216776f26ac5fb0457fb0f76f4f23eabd23013f9eb4a962d9e8", 3 => { let failures = vec![ TryReadSnapshotError::NotFound, TryReadSnapshotError::ChecksumMismatch { expected: "expected".to_owned(), actual: "corrupt".to_owned(), }, TryReadSnapshotError::SignatureInvalid("forged signature".to_owned()), TryReadSnapshotError::InvalidSnapshotBootstrap( "substituted retained lineage".to_owned(), ), TryReadSnapshotError::MissingBlock { height: 2 }, ]; for failure in &failures { assert!( !snapshot_failure_allows_empty_state_fallback(failure, true), "provisional imported history must never fall back after {failure}" ); } assert!(snapshot_failure_allows_empty_state_fallback( &TryReadSnapshotError::NotFound, false, )); assert!(snapshot_failure_allows_empty_state_fallback( &TryReadSnapshotError::SignatureInvalid("ordinary corrupt snapshot".to_owned()), false, )); }; #[test] sync irohad_main_case_0041, "empty_state_fallback_preflight_propagates_geometry_failure_as_kura_start_error", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "32c6e45d165655f0a40d245db2b217d3f8a5330067ba678d98bca2a13b129c6b", "244f77aaa4c1fe67ea51ed9e7fd2abe9a1b1d4effb761edd9729a338dcbf35f2", "3b179f3bcb4d2f3cf1088f8e46795e9ed04386ed1197cf5f471335bf814eee30", 3 => { let kura = Kura::blank_kura_for_testing(); let error = preflight_empty_state_snapshot_fallback( kura.as_ref(), &NetworkId::from_genesis_hash(dummy_block_hash(0x33)), &iroha_data_model::nexus::LaneCatalog::default(), ) .expect_err("missing authenticated geometry baseline must reject empty-state fallback"); assert!(matches!(error.current_context(), StartError::InitKura)); const FALLBACK_CONTEXT: &str = "cannot rebuild from an empty state because retained Kura \
+            geometry no longer reaches the configured-primary replay floor"; assert!( error.frames().any(|frame| { frame .downcast_ref::<&str>() .is_some_and(|context| *context == FALLBACK_CONTEXT) }), "fallback rejection must retain its startup-boundary attachment: {error:?}" ); let rendered = format!("{error:#}"); assert!( rendered.contains("no authenticated Kura catalog baseline"), "fallback rejection must retain the exact geometry cause: {rendered}" ); }; #[test] sync irohad_main_case_0042, "disabled_snapshot_mode_skips_restore", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae7c337c00e5f68a18d15a9957d3f53d1a89b1a5f4a92350ee275313e297a171", "83bb0a697452dcf300b0dbf444f984affb1feffb59baa72bed3f901085c93c28", "827086d3f5303aee381dc1da6d81d75348eddcb5b109ab09c28e561027ad4c79", 3 => { assert!(snapshot_mode_allows_restore(SnapshotMode::ReadWrite)); assert!(snapshot_mode_allows_restore(SnapshotMode::Readonly)); assert!(!snapshot_mode_allows_restore(SnapshotMode::Disabled)); }; #[test] sync irohad_main_case_0043, "refresh_block_count_after_snapshot_load_uses_snapshot_height_when_ahead", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "afc2faa8559d1b98f212e831bcee0c905f6038d95fc06e7ce9b9b9c9031ab9c6", "abac58e869a6c111709a66420acd096ff61f782808c77e2ba17e37abe88c66ad", "8fbba58afbdb0922bace29fc85042867735b29b67737392897bb6e0115179979", 1 => { let mut block_count = iroha_core::kura::BlockCount(0); let kura = Kura::blank_kura_for_testing(); let hashes = [dummy_block_hash(1), dummy_block_hash(2)]; kura.extend_hash_only_suffix_from_verified_snapshot(&hashes) .expect("publish reconciled snapshot hashes"); refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref()) .expect("refresh exact reconciled height"); assert_eq!(block_count.0, 2); }; #[test] sync irohad_main_case_0044, "refresh_block_count_after_snapshot_load_uses_exact_higher_kura_height", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1d9df186d908c8e951a2b39b2d72007807581857731793a559f40731fcc4a1c9", "dc8db5a34ef2898a9ca73eeb7ae665918dd8b4375295672d5fe9feb0cb66db4e", "a17195d0d7ab16ff42ef9a8a289a9724ada94d6190a36c66283d42932fb75e70", 1 => { let mut block_count = iroha_core::kura::BlockCount(9); let kura = Kura::blank_kura_for_testing(); let hashes = (1_u8..=5).map(dummy_block_hash).collect::<Vec<_>>(); kura.extend_hash_only_suffix_from_verified_snapshot(&hashes) .expect("publish reconciled Kura suffix"); refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref()) .expect("replace stale count with exact durable Kura height"); assert_eq!(block_count.0, 5); }; #[test] sync irohad_main_case_0045, "refresh_block_count_rejects_state_ahead_of_reconciled_kura", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc9756394c268b2e52efcbaeaa9b75936040e754d507a9b1f6fbf3f61a2307e8", "48bf777a191fd744869f0d7ad146573ba088420fb3626d53b14bb440c8ae8a1b", "f556bb212920292eab7ef1091397bdd294302de75539660fb1e6b7149f1abca7", 2 => { let mut block_count = iroha_core::kura::BlockCount(1); let kura = Kura::blank_kura_for_testing(); kura.extend_hash_only_suffix_from_verified_snapshot(&[dummy_block_hash(1)]) .expect("publish one durable hash"); assert!( refresh_block_count_after_snapshot_load(&mut block_count, 2, kura.as_ref()).is_err() ); assert_eq!(block_count.0, 1, "failed refresh preserves the prior count"); }; #[test] sync irohad_main_case_0046, "audited_kura_runtime_and_height_refresh_require_authenticated_snapshot_root", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8582bd96115d77ed12fe65d43d070b05f6e2f3a18290e404bafb0c5e6d78e54f", "3c08ead87270e297604c8d78ff4e92289a8954361ec9581256808ae808bdc60f", "9b49709ed9b8f3630baaf95d7cb28da5b6a60e79ccf6e394bbf0cd8af05cdff2", 4 => { let mut block_count = iroha_core::kura::BlockCount(0); let kura = Kura::blank_kura_for_testing(); let hashes = (1_u8..=7).map(dummy_block_hash).collect::<Vec<_>>(); kura.extend_hash_only_suffix_from_verified_snapshot(&hashes) .expect("publish reconciled snapshot hashes"); assert!(authorize_kura_runtime_start(true, false).is_err()); assert_eq!(block_count.0, 0, "failed auth cannot promote Kura height"); authorize_kura_runtime_start(true, true) .expect("authenticated snapshot authorizes Kura runtime start"); refresh_block_count_after_snapshot_load(&mut block_count, 7, kura.as_ref()) .expect("authenticated exact height refresh"); assert_eq!(block_count.0, 7); authorize_kura_runtime_start(false, false).expect("ordinary startup has no lineage"); assert!(authorize_kura_runtime_start(false, true).is_err()); // A normally signed carried lineage is valid after the one-time digest policy is disabled;
+// authorization follows the provisional Kura marker, not the current policy toggle.
+authorize_kura_runtime_start(true, true) .expect("policy-disabled carried lineage authenticates a provisional prefix"); }; #[test] sync irohad_main_case_0047, "provisional_imported_prefix_does_not_require_a_stored_genesis_body", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7ca757b6e48e506b382807c4a2215323a3147c71cc90b7dad5a6b79ec2fb6a9d", "aadfc97fa6d89f4bed4fe4ab9d5957ba16cb45b4e23be94063119a2add21dc5b", "84f5704d9ecd4250bc1814d783c61c66b0577b697fe9e0dc31fdbdc18acdb14a", 2 => { let kura = Kura::blank_kura_for_testing(); let genesis_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xA7; Hash::LENGTH])); kura.extend_hash_only_suffix_from_verified_snapshot(&[genesis_hash]) .expect("publish hash-only fixture"); let count = iroha_core::kura::BlockCount(1); assert!( read_stored_genesis_block(kura.as_ref(), count, true) .expect("provisional prefix uses its signed snapshot trust source") .is_none() ); assert!( read_stored_genesis_block(kura.as_ref(), count, false).is_err(), "ordinary startup must not silently accept a missing genesis body" ); }; #[test] sync irohad_main_case_0048, "startup_nexus_merge_preserves_snapshot_topology_and_cooldown_only", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a81e69682b2d4c660dda60727c003051518ff750e63a81d0f4565565b0c0cb66", "d782d5640530a6f1f6138c628e6341184706081c0090794710f24975a0aca394", "bd76e6668b9265c88cf1c6f7c669c2c74259251d46575ff109cac06952de626d", 6 => { use std::num::{NonZeroU32, NonZeroU64}; use iroha_config::parameters::actual::LaneConfig as RuntimeLaneConfig; use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId}; let catalog = LaneCatalog::new( NonZeroU32::new(2).expect("nonzero lane namespace"), vec![ LaneConfig::default(), LaneConfig { id: LaneId::new(1), alias: "snapshot-lane".to_owned(), ..LaneConfig::default() }, ], ) .expect("snapshot catalog"); let mut restored = iroha_config::parameters::actual::Nexus { lane_config: RuntimeLaneConfig::from_catalog(&catalog), lane_catalog: catalog.clone(), configured_lane_catalog: catalog.clone(), ..Default::default() }; restored.autoscale.last_transition_height = 17; restored.autoscale.target_block_ms = NonZeroU64::new(777).expect("nonzero target"); let mut configured = iroha_config::parameters::actual::Nexus { enabled: true, ..Default::default() }; configured.autoscale.target_block_ms = NonZeroU64::new(321).expect("nonzero target"); let merged = nexus_config_for_startup_replay(configured, Some(&restored)); assert!(merged.enabled); assert_eq!(merged.lane_catalog, catalog); assert_eq!(merged.lane_config.entries().len(), 2); assert_eq!(merged.autoscale.last_transition_height, 17); assert_eq!(merged.autoscale.target_block_ms.get(), 321); assert_eq!( merged.configured_lane_catalog, iroha_data_model::nexus::LaneCatalog::default(), "snapshot topology must not replace the process-configured baseline" ); }; #[test] sync irohad_main_case_0049, "startup_nexus_merge_uses_config_for_legacy_snapshot", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a2ba828a04eb188437d55ee0fd6c753377d650f66455e0afbcbf031c838530cc", "e2dca2d09c5d404ebb4ccb816eb6bf5c55c06656e428ca4eb51b3a4f39480dea", "670847d80ab2cfc37e3649999b0150bbd694b0c11d692e7e8ea7df4acb0c7459", 3 => { let mut configured = iroha_config::parameters::actual::Nexus { enabled: true, ..Default::default() }; configured.autoscale.last_transition_height = 9; let merged = nexus_config_for_startup_replay(configured, None); assert!(merged.enabled); assert_eq!( merged.lane_catalog, iroha_data_model::nexus::LaneCatalog::default() ); assert_eq!(merged.autoscale.last_transition_height, 9); }; #[test] sync irohad_main_case_0050, "runtime_surfaces_use_post_replay_lane_catalog", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ad33a20405b9847920c4285ae0895b23407ca77d49b10ec7044a9ad6690726a5", "cc83c02517677f02335841ea047c53e938284440f0db93b1b898a4a73635cc7e", "e202ab6aa9b0f8b59be3be4a323651d87c9ac13b6697ebbd796f89a1b7f91f3f", 2 => { use std::num::NonZeroU32; use iroha_data_model::nexus::{LaneCatalog, LaneConfig, LaneId}; let configured = iroha_config::parameters::actual::Nexus { enabled: true, ..Default::default() }; let mut replayed = configured.clone(); replayed.lane_catalog = LaneCatalog::new( NonZeroU32::new(2).expect("non-zero lane count"), vec![ LaneConfig::default(), LaneConfig { id: LaneId::new(1), alias: "replayed-runtime-lane".to_owned(), ..LaneConfig::default() }, ], ) .expect("valid replayed lane catalog"); let mut state = State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ); state .set_nexus(replayed) .expect("install replayed Nexus topology"); let runtime = nexus_for_runtime_surfaces(&state); assert_ne!(runtime.lane_catalog, configured.lane_catalog); assert!( runtime .lane_catalog .lanes() .iter() .any(|lane| lane.id == LaneId::new(1)), "runtime queue and manifest setup must see the replayed lane" ); }; #[test] sync irohad_main_case_0051, "startup_replay_installs_default_lane_manifest_snapshot_before_validation", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a56ab84456728c6e78f440006b90ee406e3725aa35c8902ca384ea5033d840e4", "f82c9ed80d1cf048b8af118d260bca0475dd710e672aa70cf56cf9f8e95ffa80", "f4ccfd99e2bc1a93ed6f192adc18b031e0ca2c8647a8ccd917ba261a98908b6e", 1 => { use iroha_core::governance::manifest::{GovernanceGuardReason, LaneManifestRegistry}; use iroha_data_model::nexus::LaneId; let state = State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ); state .lane_manifests .read() .ensure_lane_ready(LaneId::SINGLE) .expect("the test constructor binds the default lane manifest"); state.install_lane_manifests(&Arc::new(LaneManifestRegistry::empty())); let absent = state .lane_manifests .read() .ensure_lane_ready(LaneId::SINGLE) .expect_err("the modeled pre-replay snapshot has no bound manifest catalog"); assert_eq!(absent.reason(), GovernanceGuardReason::UnknownLane); let nexus = iroha_config::parameters::actual::Nexus::default(); let frozen = freeze_lane_manifests_for_startup_replay(&nexus) .expect("default lane is ready in the frozen startup registry"); state.install_lane_manifests(&frozen); state .lane_manifests .read() .ensure_lane_ready(LaneId::SINGLE) .expect("atomic replay sees the configured default lane"); }; #[test] sync irohad_main_case_0052, "startup_replay_manifest_freeze_fails_closed_for_missing_governance_source", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "72d43511ab8176ac4709ace089efc77d78adb5e9446d714df5b130006c0c90e6", "7436e5ef3ce382ffcca131e9f0826ef37e477b035183e1a7b1b6d9575317a159", "c9440932eb99cb3f12468ada028b14d2b0423e1de6a861c2629e15101780bca4", 1 => { use std::num::NonZeroU32; use iroha_core::governance::manifest::GovernanceGuardReason; use iroha_data_model::nexus::{LaneCatalog, LaneConfig}; let governed_lane = LaneConfig { governance: Some("parliament".to_owned()), ..LaneConfig::default() }; let catalog = LaneCatalog::new( NonZeroU32::new(1).expect("non-zero lane namespace"), vec![governed_lane], ) .expect("single governed lane catalog"); let mut nexus = iroha_config::parameters::actual::Nexus { enabled: true, ..Default::default() }; nexus.lane_catalog = catalog.clone(); nexus.configured_lane_catalog = catalog; let error = freeze_lane_manifests_for_startup_replay(&nexus) .expect_err("governed replay lane without a frozen manifest must reject startup"); assert_eq!(error.reason(), GovernanceGuardReason::MissingManifest); }; #[test] sync irohad_main_case_0053, "post_replay_manifest_rebind_does_not_rescan_changed_sources", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f92cbb01edc27a009f650bbd1fd6d1806bab4c02309b7094def63ecb0653bee8", "1799b0e063c4f2cb88575f840c7916d058c7da7559988891be3cdd18f2ce8cd0", "efff072f2164a3f15465aaf7d2a42b200e815b48152cbf384f53684dde18e7f1", 5 => { let manifest_dir = tempfile::tempdir().expect("create manifest source directory"); let mut nexus = iroha_config::parameters::actual::Nexus { enabled: true, ..Default::default() }; nexus.registry.manifest_directory = Some(manifest_dir.path().to_path_buf()); let frozen = freeze_lane_manifests_for_startup_replay(&nexus) .expect("ungoverned default lane is ready without a manifest"); assert!(!frozen.has_manifest_source_alias("default")); std::fs::write(manifest_dir.path().join("default.manifest.json"), b"{}") .expect("replace manifest source set after the startup freeze"); let rebound = rebind_frozen_lane_manifests_after_startup_replay(&frozen, &nexus) .expect("frozen source set deterministically rebinds"); assert!(!rebound.has_manifest_source_alias("default")); assert_eq!( rebound.consensus_policy_digest(), frozen.consensus_policy_digest(), "post-replay rebinding must preserve the pre-replay source snapshot" ); let rescanned = LaneManifestRegistry::from_config( &nexus.lane_catalog, &nexus.governance, &nexus.registry, ); assert!(rescanned.has_manifest_source_alias("default")); assert_ne!( rescanned.consensus_policy_digest(), frozen.consensus_policy_digest(), "the adversarial file change would affect a forbidden second scan" ); });
 }
 
 fn validate_reputation_runtime_provider_presence(
@@ -10732,7 +9314,8 @@ impl Iroha {
             .with_local_host_identity(local_validator_account_id, local_peer_id),
             Arc::clone(&state),
         )
-        .with_sorafs_node(sorafs_node.clone());
+        .with_sorafs_node(sorafs_node.clone())
+        .with_remote_stream_token_operator_from_config(&config);
         let runtime_manager = if let Some(provider) = soracloud_hf_inference_credential_provider {
             runtime_manager.with_hf_inference_credential_provider(provider)
         } else {
@@ -11032,6 +9615,7 @@ impl Iroha {
         ) {
             supervisor.monitor(Child::new(child, OnShutdown::Wait(Duration::from_secs(1))));
         }
+        let online_peers_provider = include!("main/online_peers_provider.rs");
         let torii = Torii::new_with_handle(
             config.common.chain.clone(),
             NetworkId::from_genesis_hash(config.genesis.expected_hash),
@@ -11043,7 +9627,7 @@ impl Iroha {
             kura.clone(),
             state.clone(),
             receipt_signer,
-            iroha_torii::OnlinePeersProvider::new(network.online_peers_receiver()),
+            online_peers_provider,
             Some(sumeragi.clone()),
             runtime_deps,
         );
@@ -11672,232 +10256,7 @@ mod genesis_key_tests {
         fs::write(path, bytes).expect("write signed genesis");
     }
 
-    #[test]
-    fn derives_genesis_pubkey_from_block_authority() {
-        let chain = ChainId::from("derive-genesis-pubkey-test");
-        let manifest = GenesisBuilder::new_without_executor(chain, PathBuf::from(".")).build_raw();
-        let keypair = iroha_crypto::KeyPair::random();
-        let genesis_block = manifest
-            .build_and_sign(&keypair)
-            .expect("build genesis block");
-        let derived =
-            genesis_public_key_from_genesis_block(&genesis_block).expect("derive genesis pubkey");
-        assert_eq!(&derived, keypair.public_key());
-    }
-
-    #[test]
-    fn genesis_domain_owner_matches_genesis_authority() {
-        let keypair = iroha_crypto::KeyPair::random();
-        let expected_owner = AccountId::new(keypair.public_key().clone());
-        let domain = genesis_domain(keypair.public_key().clone());
-
-        assert_eq!(domain.owned_by(), &expected_owner);
-    }
-
-    #[test]
-    fn resolved_genesis_trust_anchor_accepts_matching_block() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-        let anchor = ResolvedGenesisTrustAnchor {
-            public_key: keypair.public_key().clone(),
-            consensus_header_hash: genesis.0.hash(),
-        };
-
-        anchor
-            .verify(&genesis)
-            .expect("matching configured genesis trust anchor should verify");
-    }
-
-    #[test]
-    fn resolved_genesis_trust_anchor_rejects_wrong_public_key() {
-        let signer = KeyPair::random();
-        let genesis = signed_genesis(&signer);
-        let anchor = ResolvedGenesisTrustAnchor {
-            public_key: KeyPair::random().public_key().clone(),
-            consensus_header_hash: genesis.0.hash(),
-        };
-
-        let error = anchor
-            .verify(&genesis)
-            .expect_err("configured public-key mismatch must reject genesis");
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        assert!(
-            format!("{error:?}").contains("does not match configured genesis.public_key"),
-            "unexpected mismatch diagnostic: {error:?}"
-        );
-    }
-
-    #[test]
-    fn resolved_genesis_trust_anchor_rejects_wrong_hash() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-        let wrong_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xA5; 32]));
-        assert_ne!(genesis.0.hash(), wrong_hash);
-        let anchor = ResolvedGenesisTrustAnchor {
-            public_key: keypair.public_key().clone(),
-            consensus_header_hash: wrong_hash,
-        };
-
-        let error = anchor
-            .verify(&genesis)
-            .expect_err("configured genesis hash mismatch must reject genesis");
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        assert!(
-            format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"),
-            "unexpected mismatch diagnostic: {error:?}"
-        );
-    }
-
-    #[test]
-    fn startup_trust_root_requires_local_artifact_to_match_configured_hash() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-
-        let root = StartupTrustRoot::resolve(
-            false,
-            keypair.public_key(),
-            genesis.0.hash(),
-            Some(&genesis),
-        )
-        .expect("the local signed genesis matches the independently configured hash");
-        let StartupTrustRoot::Genesis(anchor) = root else {
-            panic!("normal startup must resolve a genesis root");
-        };
-
-        assert_eq!(anchor.consensus_header_hash, genesis.0.hash());
-        anchor.verify(&genesis).expect("resolved anchor verifies");
-    }
-
-    #[test]
-    fn normal_startup_loads_genesis_deferred_by_snapshot_policy() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let path = temp.path().join("genesis.nrt");
-        write_signed_genesis(&path, &genesis);
-        let signed_file = WithOrigin::inline(path);
-
-        let loaded = load_deferred_normal_startup_genesis(false, None, Some(&signed_file))
-            .expect("normal startup reads the protected local artifact")
-            .expect("normal startup loads a genesis block");
-
-        assert_eq!(loaded.0.hash(), genesis.0.hash());
-    }
-
-    #[test]
-    fn provisional_snapshot_startup_does_not_read_deferred_genesis() {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let missing = WithOrigin::inline(temp.path().join("missing-genesis.nrt"));
-
-        let loaded = load_deferred_normal_startup_genesis(true, None, Some(&missing))
-            .expect("provisional snapshot startup defers to authenticated snapshot lineage");
-
-        assert!(loaded.is_none());
-    }
-
-    #[test]
-    fn snapshot_startup_selects_the_independent_pending_trust_root() {
-        let keypair = KeyPair::random();
-        let configured_hash =
-            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x5A; 32]));
-
-        let root = StartupTrustRoot::resolve(true, keypair.public_key(), configured_hash, None)
-            .expect("an authenticated provisional snapshot is an independent trust root");
-
-        assert!(matches!(
-            root,
-            StartupTrustRoot::AuthenticatedSnapshotPending
-        ));
-    }
-
-    #[test]
-    fn resolver_rejects_config_and_local_hash_disagreement() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-        let configured_hash =
-            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xB6; 32]));
-        assert_ne!(configured_hash, genesis.0.hash());
-
-        let error =
-            StartupTrustRoot::resolve(false, keypair.public_key(), configured_hash, Some(&genesis))
-                .expect_err("two exact genesis sources must agree");
-
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        assert!(
-            format!("{error:?}").contains("differs from configured genesis.expected_hash"),
-            "unexpected conflicting-anchor diagnostic: {error:?}"
-        );
-    }
-
-    #[test]
-    fn resolver_accepts_matching_config_and_local_hashes() {
-        let keypair = KeyPair::random();
-        let genesis = signed_genesis(&keypair);
-
-        let root = StartupTrustRoot::resolve(
-            false,
-            keypair.public_key(),
-            genesis.0.hash(),
-            Some(&genesis),
-        )
-        .expect("matching configured and local hashes resolve one exact anchor");
-        let StartupTrustRoot::Genesis(anchor) = root else {
-            panic!("normal startup must resolve a genesis root");
-        };
-
-        assert_eq!(anchor.consensus_header_hash, genesis.0.hash());
-    }
-
-    #[test]
-    fn configured_anchor_rejects_alternate_same_key_same_chain_genesis_with_local_body() {
-        let keypair = KeyPair::random();
-        let trusted = signed_genesis_with_marker(&keypair, "trusted genesis");
-        let alternate = signed_genesis_with_marker(&keypair, "alternate genesis");
-        assert_ne!(trusted.0.hash(), alternate.0.hash());
-
-        let root = StartupTrustRoot::resolve(
-            false,
-            keypair.public_key(),
-            trusted.0.hash(),
-            Some(&trusted),
-        )
-        .expect("the local trusted genesis matches the configured exact anchor");
-        let StartupTrustRoot::Genesis(anchor) = root else {
-            panic!("normal startup must resolve a genesis root");
-        };
-        let error = anchor
-            .verify(&alternate)
-            .expect_err("same signer and chain must not authorize another genesis instance");
-
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        assert!(
-            format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"),
-            "unexpected alternate-genesis diagnostic: {error:?}"
-        );
-    }
-
-    #[test]
-    fn configured_hash_anchor_rejects_alternate_same_key_same_chain_genesis() {
-        let keypair = KeyPair::random();
-        let trusted = signed_genesis_with_marker(&keypair, "trusted genesis");
-        let alternate = signed_genesis_with_marker(&keypair, "alternate genesis");
-        assert_ne!(trusted.0.hash(), alternate.0.hash());
-
-        let root = StartupTrustRoot::resolve(false, keypair.public_key(), trusted.0.hash(), None)
-            .expect("configured expected hash resolves an exact anchor");
-        let StartupTrustRoot::Genesis(anchor) = root else {
-            panic!("normal startup must resolve a genesis root");
-        };
-        let error = anchor
-            .verify(&alternate)
-            .expect_err("the configured hash must reject another genesis from the same signer");
-
-        assert!(matches!(error.current_context(), StartError::InitKura));
-        assert!(
-            format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"),
-            "unexpected alternate-genesis diagnostic: {error:?}"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0054, "derives_genesis_pubkey_from_block_authority", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0fe57e6d98973d471c60d1920e45a0618329bdd942453a9bd1b7bf2a667655eb", "db85093360ba4b45a67380ab9c6ad61f9ce6516ccbb1896eafb42098c06f5974", "c17c0cdcef379827fedb60b0b3007e0e132c555752278d64aecc2f74ede6b61a", 1 => { let chain = ChainId::from("derive-genesis-pubkey-test"); let manifest = GenesisBuilder::new_without_executor(chain, PathBuf::from(".")).build_raw(); let keypair = iroha_crypto::KeyPair::random(); let genesis_block = manifest .build_and_sign(&keypair) .expect("build genesis block"); let derived = genesis_public_key_from_genesis_block(&genesis_block).expect("derive genesis pubkey"); assert_eq!(&derived, keypair.public_key()); }; #[test] sync irohad_main_case_0055, "genesis_domain_owner_matches_genesis_authority", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c5ccada6f15b5324cc9e625b1c5159b741cca4c57ec78c7dacca96bd2e94b557", "90681ea809a10d5cbb18fe9fabea35b46c3f6475492fe2235bc188cc783af6fe", "51b1b23ee37af08619eab0695494fae23ebcc7496e7ca9d3e3b47eab982c466b", 1 => { let keypair = iroha_crypto::KeyPair::random(); let expected_owner = AccountId::new(keypair.public_key().clone()); let domain = genesis_domain(keypair.public_key().clone()); assert_eq!(domain.owned_by(), &expected_owner); }; #[test] sync irohad_main_case_0056, "resolved_genesis_trust_anchor_accepts_matching_block", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2652c287d213a49175da16fdc0ae79e8c023b28a207c575987b53fe90c596104", "eb9127e58288c0af1b73919df26b07c4f48d9b66190fdfcd3d9cec1b5d79e20c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let anchor = ResolvedGenesisTrustAnchor { public_key: keypair.public_key().clone(), consensus_header_hash: genesis.0.hash(), }; anchor .verify(&genesis) .expect("matching configured genesis trust anchor should verify"); }; #[test] sync irohad_main_case_0057, "resolved_genesis_trust_anchor_rejects_wrong_public_key", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c158d5b72fca6cc9c84bc34c7fc495247f29241a62d3487d50ff2128a869dfc4", "1d594cd856d9bd10dcd2304830c14ae7ba9a84ff17a16b3703a6ef44a4dd1678", "0743d6c45eaaaf6ef05207d07ca13a6f7a5c0c349c104e48d91b38ff3f043be8", 2 => { let signer = KeyPair::random(); let genesis = signed_genesis(&signer); let anchor = ResolvedGenesisTrustAnchor { public_key: KeyPair::random().public_key().clone(), consensus_header_hash: genesis.0.hash(), }; let error = anchor .verify(&genesis) .expect_err("configured public-key mismatch must reject genesis"); assert!(matches!(error.current_context(), StartError::InitKura)); assert!( format!("{error:?}").contains("does not match configured genesis.public_key"), "unexpected mismatch diagnostic: {error:?}" ); }; #[test] sync irohad_main_case_0058, "resolved_genesis_trust_anchor_rejects_wrong_hash", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cc6e17425a71ab10e0217bdfd977f8d7df9e7a3d0c058420fb6a20a81dbb39f8", "c0b9dd36f00ca69a3d49f7a9e103e06ba7ce81ef4082eb154e98d5383da8394f", "a4d36df119bd678d5126602cde65852a2d9690a93575a0ccd7e0a600f972c11d", 3 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let wrong_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xA5; 32])); assert_ne!(genesis.0.hash(), wrong_hash); let anchor = ResolvedGenesisTrustAnchor { public_key: keypair.public_key().clone(), consensus_header_hash: wrong_hash, }; let error = anchor .verify(&genesis) .expect_err("configured genesis hash mismatch must reject genesis"); assert!(matches!(error.current_context(), StartError::InitKura)); assert!( format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"), "unexpected mismatch diagnostic: {error:?}" ); }; #[test] sync irohad_main_case_0059, "startup_trust_root_requires_local_artifact_to_match_configured_hash", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "70ba0f04dfa521b104c6b81c86cada0bf55fae37d0c6707e86791a5d4f7a667b", "849d815a793ac56b6a74018367c2ce2d3fedfd7f898fb9bda4ceb12835136f79", "7491d907a706ea8db6f95e75e0b6a6dfbb484cf2d9b3ddd289d85b7c98a2a05b", 1 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let root = StartupTrustRoot::resolve( false, keypair.public_key(), genesis.0.hash(), Some(&genesis), ) .expect("the local signed genesis matches the independently configured hash"); let StartupTrustRoot::Genesis(anchor) = root else { panic!("normal startup must resolve a genesis root"); }; assert_eq!(anchor.consensus_header_hash, genesis.0.hash()); anchor.verify(&genesis).expect("resolved anchor verifies"); }; #[test] sync irohad_main_case_0060, "normal_startup_loads_genesis_deferred_by_snapshot_policy", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "925e70f1c89489dda3141660c98db1a14392ca98b5914bcc8b5ff00787aba8d2", "6288568b710df89a55f9406e41bbca7327718176efef5397fb6eb8aa2bc67021", "e8987384cf0ca651e18671a563ab21d716f764d51fd608f345c3e85c61845341", 1 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let temp = tempfile::tempdir().expect("temporary directory"); let path = temp.path().join("genesis.nrt"); write_signed_genesis(&path, &genesis); let signed_file = WithOrigin::inline(path); let loaded = load_deferred_normal_startup_genesis(false, None, Some(&signed_file)) .expect("normal startup reads the protected local artifact") .expect("normal startup loads a genesis block"); assert_eq!(loaded.0.hash(), genesis.0.hash()); }; #[test] sync irohad_main_case_0061, "provisional_snapshot_startup_does_not_read_deferred_genesis", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "39476e00329a83a080a4e62edeb9bba0602f228f5dd81a94f1a23d9f2b194a9e", "59aa73b4e6c5d54a547e94e35e996289ac138bfee3db3b56a1837dd16d1bbc5a", "b9410614dccd1cb37e10f92c242482c6045aeaecafbdcac0696683caba4a2773", 1 => { let temp = tempfile::tempdir().expect("temporary directory"); let missing = WithOrigin::inline(temp.path().join("missing-genesis.nrt")); let loaded = load_deferred_normal_startup_genesis(true, None, Some(&missing)) .expect("provisional snapshot startup defers to authenticated snapshot lineage"); assert!(loaded.is_none()); }; #[test] sync irohad_main_case_0062, "snapshot_startup_selects_the_independent_pending_trust_root", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ede3ce763b255d96541a9cace8319ac8df7e1f2234f19d4867d9ab1c056546e5", "587e50f18fec5c948548117837f230036d4f6292c0a687aa453107dc9691ea86", "e5ce267dd2e07c00f24500cdeda51033b678352a188c09fa701a89dfe2268c58", 1 => { let keypair = KeyPair::random(); let configured_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x5A; 32])); let root = StartupTrustRoot::resolve(true, keypair.public_key(), configured_hash, None) .expect("an authenticated provisional snapshot is an independent trust root"); assert!(matches!( root, StartupTrustRoot::AuthenticatedSnapshotPending )); }; #[test] sync irohad_main_case_0063, "resolver_rejects_config_and_local_hash_disagreement", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b0e0d0969c7badcaf4490ba4f6a8e9cf35739f5e9f47c3c8e5465962f610bbff", "4b38cd535d4c23b002cadf865469a3af65f8963a36b22e0b6274596f1b228997", "15ea620b99d979e6e79a472127990f75aa9171688ca9b404dbbba21a16492736", 3 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let configured_hash = HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0xB6; 32])); assert_ne!(configured_hash, genesis.0.hash()); let error = StartupTrustRoot::resolve(false, keypair.public_key(), configured_hash, Some(&genesis)) .expect_err("two exact genesis sources must agree"); assert!(matches!(error.current_context(), StartError::InitKura)); assert!( format!("{error:?}").contains("differs from configured genesis.expected_hash"), "unexpected conflicting-anchor diagnostic: {error:?}" ); }; #[test] sync irohad_main_case_0064, "resolver_accepts_matching_config_and_local_hashes", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4acc48947789d22b7d951ca50bdb029903c7257f608db4500207caa016dfdbbd", "f853dc34c318c118427dd0e647dd547efd80d1811f0f3876596474780e44428a", "7491d907a706ea8db6f95e75e0b6a6dfbb484cf2d9b3ddd289d85b7c98a2a05b", 1 => { let keypair = KeyPair::random(); let genesis = signed_genesis(&keypair); let root = StartupTrustRoot::resolve( false, keypair.public_key(), genesis.0.hash(), Some(&genesis), ) .expect("matching configured and local hashes resolve one exact anchor"); let StartupTrustRoot::Genesis(anchor) = root else { panic!("normal startup must resolve a genesis root"); }; assert_eq!(anchor.consensus_header_hash, genesis.0.hash()); }; #[test] sync irohad_main_case_0065, "configured_anchor_rejects_alternate_same_key_same_chain_genesis_with_local_body", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ffacd5c7247cca4a4ef883ad3ac1a2c1067d863981cb1730a8fa34b0d0abb535", "bdc0e0485982b524ea05f30d61d1fa7a976578ea85fc9abe81e60f4af8b1de94", "86522ea3e421622e729b38e6bae2dac1d9e0d7ca5a700c2c0c8dd471c651b29a", 3 => { let keypair = KeyPair::random(); let trusted = signed_genesis_with_marker(&keypair, "trusted genesis"); let alternate = signed_genesis_with_marker(&keypair, "alternate genesis"); assert_ne!(trusted.0.hash(), alternate.0.hash()); let root = StartupTrustRoot::resolve( false, keypair.public_key(), trusted.0.hash(), Some(&trusted), ) .expect("the local trusted genesis matches the configured exact anchor"); let StartupTrustRoot::Genesis(anchor) = root else { panic!("normal startup must resolve a genesis root"); }; let error = anchor .verify(&alternate) .expect_err("same signer and chain must not authorize another genesis instance"); assert!(matches!(error.current_context(), StartError::InitKura)); assert!( format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"), "unexpected alternate-genesis diagnostic: {error:?}" ); }; #[test] sync irohad_main_case_0066, "configured_hash_anchor_rejects_alternate_same_key_same_chain_genesis", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "51ca6d3c65794a3814fc59225d82febca5729aed15bc5c26ad25243284bf6acd", "f08aefe08dc355662b78015eebe57f69c73689b529f18c76e74b9ab2aad3e7e5", "86522ea3e421622e729b38e6bae2dac1d9e0d7ca5a700c2c0c8dd471c651b29a", 3 => { let keypair = KeyPair::random(); let trusted = signed_genesis_with_marker(&keypair, "trusted genesis"); let alternate = signed_genesis_with_marker(&keypair, "alternate genesis"); assert_ne!(trusted.0.hash(), alternate.0.hash()); let root = StartupTrustRoot::resolve(false, keypair.public_key(), trusted.0.hash(), None) .expect("configured expected hash resolves an exact anchor"); let StartupTrustRoot::Genesis(anchor) = root else { panic!("normal startup must resolve a genesis root"); }; let error = anchor .verify(&alternate) .expect_err("the configured hash must reject another genesis from the same signer"); assert!(matches!(error.current_context(), StartError::InitKura)); assert!( format!("{error:?}").contains("does not match the resolved genesis trust-anchor hash"), "unexpected alternate-genesis diagnostic: {error:?}" ); });
 }
 
 /// Errors raised while reading configuration and genesis data.
@@ -12019,7 +10378,7 @@ impl core::fmt::Display for ConfigError {
             #[cfg(not(feature = "embedded-soracloud-runtime"))]
             Self::SoracloudRuntimeFeatureRequired => write!(
                 f,
-            "`soracloud_runtime.production_mode = true` requires building iroha3d with the `embedded-soracloud-runtime` feature"
+                "`soracloud_runtime.production_mode = true` requires building iroha3d with the `embedded-soracloud-runtime` feature"
             ),
             Self::SorafsStorageComplianceRequired => write!(
                 f,
@@ -12113,14 +10472,18 @@ pub fn read_config_and_genesis(
                 return Err(Report::new(ConfigError::ReadConfig)
                     .attach("`--config-blake3` must contain exactly 64 hexadecimal digits"));
             }
-            let raw = fs::read(path)
-                .change_context(ConfigError::ReadConfig)
-                .attach_with(|| {
-                    format!(
-                        "failed to read integrity-bound configuration {}",
-                        path.display()
-                    )
-                })?;
+            let raw = read_bounded_startup_artifact(
+                path,
+                INTEGRITY_BOUND_CONFIG_MAX_BYTES_V1,
+                "integrity-bound configuration",
+            )
+            .change_context(ConfigError::ReadConfig)
+            .attach_with(|| {
+                format!(
+                    "failed to read integrity-bound configuration {}",
+                    path.display()
+                )
+            })?;
             let observed = blake3::hash(&raw).to_hex().to_string();
             if !expected.eq_ignore_ascii_case(&observed) {
                 return Err(Report::new(ConfigError::ReadConfig).attach(format!(
@@ -12321,60 +10684,7 @@ mod snapshot_bootstrap_genesis_tests {
         }
     }
 
-    #[test]
-    fn enabled_audited_snapshot_does_not_read_missing_or_invalid_genesis() {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let invalid = temp.path().join("invalid-genesis.nrt");
-        fs::write(&invalid, b"not a signed genesis").expect("write invalid fixture");
-        let invalid = WithOrigin::inline(invalid);
-        assert!(
-            read_genesis_for_snapshot_policy(&enabled_policy(), Some(&invalid))
-                .expect("enabled snapshot bootstrap ignores legacy genesis bytes")
-                .is_none()
-        );
-
-        let missing = WithOrigin::inline(temp.path().join("missing-genesis.nrt"));
-        assert!(
-            read_genesis_for_snapshot_policy(&enabled_policy(), Some(&missing))
-                .expect("enabled snapshot bootstrap does not require a legacy genesis file")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn disabled_or_partial_snapshot_policy_never_bypasses_genesis_validation() {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let invalid = temp.path().join("invalid-genesis.nrt");
-        fs::write(&invalid, b"not a signed genesis").expect("write invalid fixture");
-        let invalid = WithOrigin::inline(invalid);
-        assert!(
-            read_genesis_for_snapshot_policy(
-                &iroha_config::parameters::actual::SnapshotBootstrapPolicy::default(),
-                Some(&invalid),
-            )
-            .is_err(),
-            "disabled policy must decode and reject invalid configured genesis"
-        );
-
-        let partial = iroha_config::parameters::actual::SnapshotBootstrapPolicy {
-            enabled: true,
-            audited_sha256: None,
-            audited_height: Some(7),
-        };
-        assert!(
-            read_genesis_for_snapshot_policy(&partial, Some(&invalid)).is_err(),
-            "partial authorization must fail before it can suppress genesis validation"
-        );
-        let disabled_with_authority = iroha_config::parameters::actual::SnapshotBootstrapPolicy {
-            enabled: false,
-            audited_sha256: Some("ab".repeat(32)),
-            audited_height: Some(7),
-        };
-        assert!(
-            read_genesis_for_snapshot_policy(&disabled_with_authority, Some(&invalid)).is_err(),
-            "disabled policy must reject dangling audited authorization fields"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0067, "enabled_audited_snapshot_does_not_read_missing_or_invalid_genesis", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1dda990daec972f15b566f999a2a9d81732600a2355f3346870226f1a0ff4b42", "7a7a1796c8ae2adb0fbfa120b6e8cf6c93fed4d6ce24585a152c13a563fe88ae", "3d6f96ddc003ec27136d6981d1160fa51487af6f974c4913395a2b5b0901723d", 2 => { let temp = tempfile::tempdir().expect("temporary directory"); let invalid = temp.path().join("invalid-genesis.nrt"); fs::write(&invalid, b"not a signed genesis").expect("write invalid fixture"); let invalid = WithOrigin::inline(invalid); assert!( read_genesis_for_snapshot_policy(&enabled_policy(), Some(&invalid)) .expect("enabled snapshot bootstrap ignores legacy genesis bytes") .is_none() ); let missing = WithOrigin::inline(temp.path().join("missing-genesis.nrt")); assert!( read_genesis_for_snapshot_policy(&enabled_policy(), Some(&missing)) .expect("enabled snapshot bootstrap does not require a legacy genesis file") .is_none() ); }; #[test] sync irohad_main_case_0068, "disabled_or_partial_snapshot_policy_never_bypasses_genesis_validation", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "94ced510d61aae8c1aae776f94f210e900470060abc8bdc2ac7ea49319eeb5c1", "1b887b34b857ac404bf7c5befe28691b90eef728680fa7e0053a5d5c007d197a", "82e470a7a2088234d36cc661d0db2e9719845a3ff4b1bde49fcd8c1532a278eb", 3 => { let temp = tempfile::tempdir().expect("temporary directory"); let invalid = temp.path().join("invalid-genesis.nrt"); fs::write(&invalid, b"not a signed genesis").expect("write invalid fixture"); let invalid = WithOrigin::inline(invalid); assert!( read_genesis_for_snapshot_policy( &iroha_config::parameters::actual::SnapshotBootstrapPolicy::default(), Some(&invalid), ) .is_err(), "disabled policy must decode and reject invalid configured genesis" ); let partial = iroha_config::parameters::actual::SnapshotBootstrapPolicy { enabled: true, audited_sha256: None, audited_height: Some(7), }; assert!( read_genesis_for_snapshot_policy(&partial, Some(&invalid)).is_err(), "partial authorization must fail before it can suppress genesis validation" ); let disabled_with_authority = iroha_config::parameters::actual::SnapshotBootstrapPolicy { enabled: false, audited_sha256: Some("ab".repeat(32)), audited_height: Some(7), }; assert!( read_genesis_for_snapshot_policy(&disabled_with_authority, Some(&invalid)).is_err(), "disabled policy must reject dangling audited authorization fields" ); });
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -13095,47 +11405,7 @@ mod build_line_tests {
     use super::{resolve_build_line_from_env, *};
     use iroha_config_base::toml::TomlSource;
 
-    #[test]
-    fn soracloud_runtime_manager_corridor_has_no_local_key_fallback() {
-        let source = include_str!("main.rs");
-        let start = source
-            .find("let local_validator_account_id =")
-            .expect("Soracloud identity corridor");
-        let end = source[start..]
-            .find("let runtime_manager = if let Some(signer)")
-            .map(|offset| start + offset)
-            .expect("Soracloud sink injection corridor");
-        let corridor = &source[start..end];
-        assert!(
-            !corridor.contains("config.common.key_pair"),
-            "Soracloud mutation authority must never fall back to the process-local node key"
-        );
-    }
-
-    #[test]
-    fn soracloud_production_fails_before_startup_without_signer_binding() {
-        let mut dependencies = IrohaRuntimeDeps::default();
-        assert_eq!(
-            qualify_soracloud_runtime_signer_for_startup(true, None, &mut dependencies),
-            Err("production mode requires an exact configured signer binding")
-        );
-        assert!(
-            qualify_soracloud_runtime_signer_for_startup(false, None, &mut dependencies).is_ok(),
-            "unbound non-production mode must remain read-only"
-        );
-        assert!(dependencies.is_empty());
-    }
-
-    #[test]
-    fn native_signer_presence_gate_accepts_only_exact_enabled_and_disabled_shapes() {
-        assert!(
-            validate_sorafs_native_signer_role_presence("proof_outcome", true, true, true).is_ok()
-        );
-        assert!(
-            validate_sorafs_native_signer_role_presence("proof_outcome", false, false, false)
-                .is_ok()
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0069, "soracloud_runtime_manager_corridor_has_no_local_key_fallback", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "89626614cc4d5b8e5b6559f16f7581031041e4b1788566033c0c5330802baaff", "c1f6990f5855b79cdc01b004e89185b13770afe1e9a302969a64f5d037750c48", "a108ad989b32ba19e9b97985a683223bf1614fb6504c618dcffb1b08ced4e66d", 1 => { let source = include_str!("main.rs"); let start = source .find("let local_validator_account_id =") .expect("Soracloud identity corridor"); let end = source[start..] .find("let runtime_manager = if let Some(signer)") .map(|offset| start + offset) .expect("Soracloud sink injection corridor"); let corridor = &source[start..end]; assert!( !corridor.contains("config.common.key_pair"), "Soracloud mutation authority must never fall back to the process-local node key" ); }; #[test] sync irohad_main_case_0070, "soracloud_production_fails_before_startup_without_signer_binding", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e63131f09de268fce3a0d55e0475c06285de5934d360b862e21dc8355b67ab23", "357c10adc63da30fcdb70660df0e00792b40591f57c98742584160f79a5c8d41", "c7a1bab3e1c4e838a379b5529f0702fc12c34f534c3d20d5cc4e483d654c6c39", 3 => { let mut dependencies = IrohaRuntimeDeps::default(); assert_eq!( qualify_soracloud_runtime_signer_for_startup(true, None, &mut dependencies), Err("production mode requires an exact configured signer binding") ); assert!( qualify_soracloud_runtime_signer_for_startup(false, None, &mut dependencies).is_ok(), "unbound non-production mode must remain read-only" ); assert!(dependencies.is_empty()); }; #[test] sync irohad_main_case_0071, "native_signer_presence_gate_accepts_only_exact_enabled_and_disabled_shapes", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c39fecf202ea61f8c195a72f4eb82a165aaf11ed8e081caae39ae7e60066c8fb", "6b8c9dd08820d5e3283e7c330b22917124f07d8d3a6c50fafbee6e325974d14d", "ef98681cd2836ca7d82f9dfc5ede1064671646ea8130fb06f9a37c1277d7dbb6", 2 => { assert!( validate_sorafs_native_signer_role_presence("proof_outcome", true, true, true).is_ok() ); assert!( validate_sorafs_native_signer_role_presence("proof_outcome", false, false, false) .is_ok() ); });
 
     #[test]
     fn storage_enabled_requires_native_signers_independently_of_generation_flags() {
@@ -13145,46 +11415,7 @@ mod build_line_tests {
         assert!(!sorafs_native_signer_role_required(false, false));
     }
 
-    #[test]
-    fn native_signer_presence_gate_rejects_enabled_missing_and_disabled_injected_roles() {
-        assert_eq!(
-            validate_sorafs_native_signer_role_presence("proof_outcome", true, false, false),
-            Err(
-                "required SoraFS proof_outcome signer role is missing its configured binding for storage-enabled durable drain or role generation"
-                    .to_owned(),
-            )
-        );
-        assert_eq!(
-            validate_sorafs_native_signer_role_presence(
-                "proof_outcome",
-                false,
-                false,
-                true
-            ),
-            Err(
-                "unconfigured SoraFS proof_outcome signer role rejects an injected runtime provider"
-                    .to_owned()
-            )
-        );
-    }
-
-    #[test]
-    fn native_signer_presence_gate_rejects_configured_missing_and_disabled_binding_roles() {
-        assert_eq!(
-            validate_sorafs_native_signer_role_presence("proof_outcome", true, true, false),
-            Err(
-                "configured SoraFS proof_outcome signer role is missing its runtime provider"
-                    .to_owned()
-            )
-        );
-        assert_eq!(
-            validate_sorafs_native_signer_role_presence("proof_outcome", false, true, true),
-            Err(
-                "inactive SoraFS proof_outcome signer role rejects a configured binding without storage-enabled durable drain or role generation"
-                    .to_owned(),
-            )
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0072, "native_signer_presence_gate_rejects_enabled_missing_and_disabled_injected_roles", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d92a1edd6fef65eabdfde7db7eca3f910c9794877ea39b5a0abf6849ee350665", "21a32039fec24064826cb8c89c063c092f8b58251bd57fe2cb4742eab19b9078", "6063f39c7150ea224118055ea84caaa6b0e153a09bc4a4db8b51af7e322208f1", 2 => { assert_eq!( validate_sorafs_native_signer_role_presence("proof_outcome", true, false, false), Err( "required SoraFS proof_outcome signer role is missing its configured binding for storage-enabled durable drain or role generation" .to_owned(), ) ); assert_eq!( validate_sorafs_native_signer_role_presence( "proof_outcome", false, false, true ), Err( "unconfigured SoraFS proof_outcome signer role rejects an injected runtime provider" .to_owned() ) ); }; #[test] sync irohad_main_case_0073, "native_signer_presence_gate_rejects_configured_missing_and_disabled_binding_roles", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "310736e547584c1b6355d6aee094dcf9398980be848cdf67a1c2a141297e2b24", "3ca923d6c7fbf30a5cae97516ab54a190b86d865f52548a9fe9e193ce2ca898b", "c79365c180824d3a4d85a115091fec6eff4af52498f229454536d61af55b3e83", 2 => { assert_eq!( validate_sorafs_native_signer_role_presence("proof_outcome", true, true, false), Err( "configured SoraFS proof_outcome signer role is missing its runtime provider" .to_owned() ) ); assert_eq!( validate_sorafs_native_signer_role_presence("proof_outcome", false, true, true), Err( "inactive SoraFS proof_outcome signer role rejects a configured binding without storage-enabled durable drain or role generation" .to_owned(), ) ); });
     use iroha_crypto::Hash;
     use iroha_data_model::nexus::{DataSpaceId, LaneCatalog, LaneConfig, LaneId};
     use std::{io::Write, num::NonZeroU32, path::Path};
@@ -13303,7 +11534,7 @@ metadata = {}
     }
 
     const NEXUS_DEFAULTS_BLAKE2B: &str =
-        "3a7d7f8a8a20880b05d9473ee7d08492afead4a3160949ef9da9aa0e152628c7";
+        "43ec250ee2781bee657f89885a07a3d907da6e1d994ccb1e3ce21dfbae53f375";
 
     fn file_blake2b_hex(path: &Path) -> String {
         let bytes = std::fs::read(path).expect("read file");
@@ -13313,257 +11544,87 @@ metadata = {}
     pub(super) fn load_unprovisioned_profile_for_inspection(path: &Path) -> Config {
         let source = std::fs::read_to_string(path).expect("read checked-in signing profile");
         let mut table: Table = toml::from_str(&source).expect("parse signing profile TOML");
-        let expected_hash = table
+        if let Some(path) = table.remove("private_key_file") {
+            assert_eq!(
+                path.as_str(),
+                Some("/run/secrets/iroha/nexus-validator-private-key")
+            );
+            table.insert(
+                "private_key".into(),
+                toml::Value::String(
+                    "8926201CA347641228C3B79AA43839DEDC85FA51C0E8B9B6A00F6B0D6B0423E902973F".into(),
+                ),
+            );
+        }
+        if let Some(path) = table.remove("soranet_transport_private_key_file") {
+            assert_eq!(
+                path.as_str(),
+                Some("/run/secrets/iroha/nexus-soranet-transport-private-key")
+            );
+            table.insert(
+                "soranet_transport_public_key".into(),
+                toml::Value::String(
+                    "ed0120D9F6AEF1813164294D1D9C0662FEB9C7F7861B4DFFE385680331093DA4ABD10B".into(),
+                ),
+            );
+            table.insert(
+                "soranet_transport_private_key".into(),
+                toml::Value::String(
+                    "802620134C4527B3852AE2218A8F079B301C651EAD8C7567B96BD7A9BE8DB366E46B89".into(),
+                ),
+            );
+        }
+        let streaming = table
+            .get_mut("streaming")
+            .and_then(toml::Value::as_table_mut)
+            .expect("signing profile streaming table");
+        if let Some(path) = streaming.remove("identity_private_key_file") {
+            assert_eq!(
+                path.as_str(),
+                Some("/run/secrets/iroha/nexus-streaming-identity-private-key")
+            );
+            streaming.insert(
+                "identity_public_key".into(),
+                toml::Value::String(
+                    "ed01208BA62848CF767D72E7F7F4B9D2D7BA07FEE33760F79ABE5597A51520E292A0CB".into(),
+                ),
+            );
+            streaming.insert(
+                "identity_private_key".into(),
+                toml::Value::String(
+                    "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544168B6CB894F84F".into(),
+                ),
+            );
+        }
+        let genesis = table
             .get_mut("genesis")
             .and_then(toml::Value::as_table_mut)
-            .and_then(|genesis| genesis.get_mut("expected_hash"))
-            .expect("signing profile genesis.expected_hash placeholder");
-        assert_eq!(
-            expected_hash.as_str(),
-            Some("REPLACE_WITH_GENESIS_EXPECTED_HASH"),
-            "checked-in signing profiles must remain explicitly unprovisioned"
-        );
-        // This hash exists only so tests can inspect unrelated typed fields. It never enters a
-        // runtime config and the returned config must not be used to start a node.
-        *expected_hash = toml::Value::String(
-            Hash::new(b"irohad non-runtime signing-profile inspection").to_string(),
-        );
+            .expect("signing profile genesis table");
+        if let Some(path) = genesis.remove("expected_hash_file") {
+            assert_eq!(path.as_str(), Some("/run/iroha/genesis.expected_hash"));
+            // This hash exists only so tests can inspect unrelated typed fields. It never enters
+            // a runtime config and the returned config must not be used to start a node.
+            genesis.insert(
+                "expected_hash".into(),
+                toml::Value::String(
+                    Hash::new(b"irohad non-runtime signing-profile inspection").to_string(),
+                ),
+            );
+        } else if genesis.get("expected_hash").and_then(toml::Value::as_str)
+            == Some("REPLACE_WITH_GENESIS_EXPECTED_HASH")
+        {
+            genesis.insert(
+                "expected_hash".into(),
+                toml::Value::String(
+                    Hash::new(b"irohad non-runtime signing-profile inspection").to_string(),
+                ),
+            );
+        }
         Config::from_toml_source(TomlSource::inline(table))
             .expect("resolve signing profile for non-runtime inspection")
     }
 
-    #[test]
-    fn build_line_env_override_takes_precedence() {
-        assert_eq!(
-            resolve_build_line_from_env(Some("iroha2".to_owned()), "iroha3d"),
-            BuildLine::Iroha2
-        );
-        assert_eq!(
-            resolve_build_line_from_env(Some("iroha3".to_owned()), "iroha3d"),
-            BuildLine::Iroha3
-        );
-        assert_eq!(
-            resolve_build_line_from_env(Some("unknown".to_owned()), "iroha3d"),
-            BuildLine::Iroha3
-        );
-    }
-
-    #[test]
-    fn operator_signatures_allowlist_adds_node_key_when_enabled() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        let node_public_key = config.common.key_pair.public_key().clone();
-        config.torii.operator_signatures.allow_node_key = true;
-        config.torii.operator_signatures.allowed_public_keys.clear();
-
-        ensure_operator_node_key_allowlisted(&mut config);
-
-        assert!(
-            config
-                .torii
-                .operator_signatures
-                .allowed_public_keys
-                .contains(&node_public_key),
-            "node public key should be allow-listed when allow_node_key is enabled"
-        );
-    }
-
-    #[test]
-    fn operator_signatures_allowlist_keeps_node_key_unique() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        let node_public_key = config.common.key_pair.public_key().clone();
-        config.torii.operator_signatures.allow_node_key = true;
-        config
-            .torii
-            .operator_signatures
-            .allowed_public_keys
-            .push(node_public_key.clone());
-
-        ensure_operator_node_key_allowlisted(&mut config);
-
-        let count = config
-            .torii
-            .operator_signatures
-            .allowed_public_keys
-            .iter()
-            .filter(|key| *key == &node_public_key)
-            .count();
-        assert_eq!(count, 1, "node public key should not be duplicated");
-    }
-
-    #[test]
-    fn operator_signatures_allowlist_respects_disabled_node_key_flag() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        config.torii.operator_signatures.allow_node_key = false;
-        config.torii.operator_signatures.allowed_public_keys.clear();
-
-        ensure_operator_node_key_allowlisted(&mut config);
-
-        assert!(
-            config
-                .torii
-                .operator_signatures
-                .allowed_public_keys
-                .is_empty(),
-            "allow-list should remain unchanged when allow_node_key is disabled"
-        );
-    }
-
-    #[test]
-    fn iroha2_disarms_soranet_streaming() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        config.streaming.soranet.enabled = true;
-        enforce_build_line(BuildLine::Iroha2, &mut config).expect("should sanitize");
-        assert!(!config.streaming.soranet.enabled);
-    }
-
-    #[test]
-    fn iroha2_disarms_nexus_flag_without_multilane() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        config.nexus.enabled = true;
-        enforce_build_line(BuildLine::Iroha2, &mut config).expect("nexus flag should be disarmed");
-        assert!(!config.nexus.enabled);
-    }
-
-    #[test]
-    fn iroha2_disarms_sorafs_switches() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        config.torii.sorafs_storage.enabled = true;
-        config.torii.sorafs_discovery.discovery_enabled = true;
-
-        enforce_build_line(BuildLine::Iroha2, &mut config).expect("should sanitize");
-
-        assert!(!config.torii.sorafs_storage.enabled);
-        assert!(!config.torii.sorafs_discovery.discovery_enabled);
-    }
-
-    #[test]
-    fn iroha2_rejects_multilane_catalog() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        let catalog = LaneCatalog::new(
-            NonZeroU32::new(2).expect("non-zero"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    dataspace_id: DataSpaceId::UNIVERSAL,
-                    alias: "governance".to_string(),
-                    description: Some("governance lane".to_string()),
-                    ..LaneConfig::default()
-                },
-            ],
-        )
-        .expect("catalog");
-        config.nexus.lane_catalog = catalog.clone();
-        config.nexus.lane_config =
-            iroha_config::parameters::actual::LaneConfig::from_catalog(&catalog);
-
-        let err = enforce_build_line(BuildLine::Iroha2, &mut config).expect_err("must fail");
-        let rendered = format!("{err:?}");
-        assert!(rendered.contains("Nexus"));
-    }
-
-    #[test]
-    fn iroha2_rejects_lane_overrides_without_nexus() {
-        let err = Config::from_toml_source(TomlSource::inline(single_lane_override_config_table()))
-            .expect_err("lane overrides should be rejected when nexus is disabled");
-        let rendered = format!("{err:?}");
-        assert!(
-            rendered.contains("nexus.enabled"),
-            "error should point at the required nexus flag: {rendered}"
-        );
-        assert!(
-            rendered.contains("single-lane"),
-            "error should mention single-lane boundary: {rendered}"
-        );
-    }
-
-    #[test]
-    fn sora_profile_enables_nexus_and_catalog() {
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("default config");
-        assert!(config.nexus.enabled);
-
-        config.apply_sora_profile();
-
-        assert!(config.nexus.enabled);
-        assert_eq!(config.nexus.lane_catalog.lane_count().get(), 3);
-        assert_eq!(config.nexus.lane_config.entries().len(), 3);
-        let lane_aliases: Vec<_> = config
-            .nexus
-            .lane_catalog
-            .lanes()
-            .iter()
-            .map(|lane| lane.alias.as_str())
-            .collect();
-        assert_eq!(lane_aliases, ["core", "governance", "zk"]);
-        let dataspace_aliases: Vec<_> = config
-            .nexus
-            .dataspace_catalog
-            .entries()
-            .iter()
-            .map(|entry| entry.alias.as_str())
-            .collect();
-        assert_eq!(dataspace_aliases, ["universal", "governance", "zk"]);
-        assert!(nexus_topology_is_custom(&config.nexus));
-        assert!(should_use_config_router(&config.nexus));
-    }
-
-    #[test]
-    fn config_router_requires_enabled_flag() {
-        let err = Config::from_toml_source(TomlSource::inline(multilane_config_table(false)))
-            .expect_err("multilane config should be rejected without nexus flag");
-        assert!(
-            format!("{err:?}").contains("nexus.enabled"),
-            "missing nexus-enabled hint: {err:?}"
-        );
-
-        let config = Config::from_toml_source(TomlSource::inline(multilane_config_table(true)))
-            .expect("enabled multilane config");
-
-        assert!(nexus_topology_is_custom(&config.nexus));
-        assert!(should_use_config_router(&config.nexus));
-    }
-
-    #[test]
-    fn nexus_profile_defaults_enable_flag() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/nexus/config.toml");
-        assert!(
-            Config::from_toml_source(
-                TomlSource::from_file(path.clone()).expect("read nexus defaults config")
-            )
-            .is_err(),
-            "the unprovisioned profile must not be a runnable node config"
-        );
-        let config = load_unprovisioned_profile_for_inspection(&path);
-
-        assert!(config.nexus.enabled);
-        assert_eq!(config.nexus.dataspace_catalog.entries().len(), 3);
-        assert!(nexus_topology_is_custom(&config.nexus));
-        assert!(should_use_config_router(&config.nexus));
-        let lane_aliases: Vec<_> = config
-            .nexus
-            .lane_catalog
-            .lanes()
-            .iter()
-            .map(|lane| lane.alias.as_str())
-            .collect();
-        assert_eq!(lane_aliases, ["core", "governance", "zk"]);
-        let dataspace_aliases: Vec<_> = config
-            .nexus
-            .dataspace_catalog
-            .entries()
-            .iter()
-            .map(|entry| entry.alias.as_str())
-            .collect();
-        assert_eq!(dataspace_aliases, ["universal", "governance", "zk"]);
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0074, "build_line_env_override_takes_precedence", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a396b1e7e0ddba69a62d608b8f401b0586975118c0ef25ab94bc4d861652bbc1", "d8b2398fc45bf3dc00a51534d50c9d7e6f64900e35affff5f56b4e6264afa2ad", "80abfdab833ac7455dc57cc4754812d68f13dd450fb18377b2e707d0963868b1", 3 => { assert_eq!( resolve_build_line_from_env(Some("iroha2".to_owned()), "iroha3d"), BuildLine::Iroha2 ); assert_eq!( resolve_build_line_from_env(Some("iroha3".to_owned()), "iroha3d"), BuildLine::Iroha3 ); assert_eq!( resolve_build_line_from_env(Some("unknown".to_owned()), "iroha3d"), BuildLine::Iroha3 ); }; #[test] sync irohad_main_case_0075, "operator_signatures_allowlist_adds_node_key_when_enabled", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ab7d7b4a5d4fafba5d925dea10a18da68c431c85e1619f11be38bd1cf42f36ac", "4230835f2bb3d0c234bf92fdcc619875c5c524bcbc1928a7fce60d318a221fcd", "82140944540bdeb065a7f38afb49a0660e533d14800985475a60330813abb424", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); let node_public_key = config.common.key_pair.public_key().clone(); config.torii.operator_signatures.allow_node_key = true; config.torii.operator_signatures.allowed_public_keys.clear(); ensure_operator_node_key_allowlisted(&mut config); assert!( config .torii .operator_signatures .allowed_public_keys .contains(&node_public_key), "node public key should be allow-listed when allow_node_key is enabled" ); }; #[test] sync irohad_main_case_0076, "operator_signatures_allowlist_keeps_node_key_unique", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "468f559a2ea04c9401dd3d379a8fb90fb0150f09782e63d4e494d9fc911b6b18", "9065e96ad708baa39207298edfe89fc03d5d08492b2ee7bdb3f0a3fcf1bb6910", "8236a20ae1ba2e58e3ce9475b1340dcdcb1ade71f24627c71f583510e198f292", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); let node_public_key = config.common.key_pair.public_key().clone(); config.torii.operator_signatures.allow_node_key = true; config .torii .operator_signatures .allowed_public_keys .push(node_public_key.clone()); ensure_operator_node_key_allowlisted(&mut config); let count = config .torii .operator_signatures .allowed_public_keys .iter() .filter(|key| *key == &node_public_key) .count(); assert_eq!(count, 1, "node public key should not be duplicated"); }; #[test] sync irohad_main_case_0077, "operator_signatures_allowlist_respects_disabled_node_key_flag", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "85cc150fec998ca3ee7407e6f63bd23c4911cf3b2a5190270e7cb2d4030b3338", "8fab7d444f645915fce355daa592acb4bddfd5ef7a2ad005293253dc28775dea", "ec22ba0e1508324c019781c92474a12a95b99771dd0a6d91751d3070bd50ed59", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); config.torii.operator_signatures.allow_node_key = false; config.torii.operator_signatures.allowed_public_keys.clear(); ensure_operator_node_key_allowlisted(&mut config); assert!( config .torii .operator_signatures .allowed_public_keys .is_empty(), "allow-list should remain unchanged when allow_node_key is disabled" ); }; #[test] sync irohad_main_case_0078, "iroha2_disarms_soranet_streaming", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f0972d44f5f52c97402c3fda4f818764a9981fad7bb7c31e0b153a8b75e62271", "a678285a80a25dbf7f080376aee3e31050ebd6f41cd32c6b4b2b4d454d116eee", "1af91b2b231b8c119ef6ac5fc148c9a5409bcaced4766bc0992215f36239917e", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); config.streaming.soranet.enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect("should sanitize"); assert!(!config.streaming.soranet.enabled); }; #[test] sync irohad_main_case_0079, "iroha2_disarms_nexus_flag_without_multilane", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "372379fda91f0525d3c43ae8057c4ea9be7a0182a57960a978fd5accd937e5b2", "540b12535d704496b3a73ff5463a9c4ca67551fd7865f3a9e464d3534561133b", "d38da1ab3bc8067450a2bf3d1f7088b6b1a203bfadf12cdb9b929cda4f5723a9", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); config.nexus.enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect("nexus flag should be disarmed"); assert!(!config.nexus.enabled); }; #[test] sync irohad_main_case_0080, "iroha2_disarms_sorafs_switches", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dfa760e12f8c55e313a50ac2de806b65b7557bf3523dc69df3b0174384b1966d", "fe76fb512de7fbcf5f34b54dea6ef2e3cf35ba575659608117e0ae5c5cedad39", "85db7664e6608fdc1acb12dc35c6fc2480f1b813b332b0bebc75133a694d4ea4", 2 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); config.torii.sorafs_storage.enabled = true; config.torii.sorafs_discovery.discovery_enabled = true; enforce_build_line(BuildLine::Iroha2, &mut config).expect("should sanitize"); assert!(!config.torii.sorafs_storage.enabled); assert!(!config.torii.sorafs_discovery.discovery_enabled); }; #[test] sync irohad_main_case_0081, "iroha2_rejects_multilane_catalog", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "780651d9b6b337e2995118030df7e05b0b96d47cac204fb069ba8202a8313777", "9a4e62e1fe28ad917f3eaf29647a0b44b8fadd4359a30969ea5635adb29a26a3", "c05e3a6d25e82e30811b75ec46e8a6c9ffe332c8f71578133f69d1392aad2cc3", 1 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); let catalog = LaneCatalog::new( NonZeroU32::new(2).expect("non-zero"), vec![ LaneConfig::default(), LaneConfig { id: LaneId::new(1), dataspace_id: DataSpaceId::UNIVERSAL, alias: "governance".to_string(), description: Some("governance lane".to_string()), ..LaneConfig::default() }, ], ) .expect("catalog"); config.nexus.lane_catalog = catalog.clone(); config.nexus.lane_config = iroha_config::parameters::actual::LaneConfig::from_catalog(&catalog); let err = enforce_build_line(BuildLine::Iroha2, &mut config).expect_err("must fail"); let rendered = format!("{err:?}"); assert!(rendered.contains("Nexus")); }; #[test] sync irohad_main_case_0082, "iroha2_rejects_lane_overrides_without_nexus", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "90b00d9103ab8bc8ae964c5a2abab2e3e187c2a1e760dff2820cd1e3753d1345", "73b3f0252f178fd545f3aebd2b5726a491b0e99c2d09bd957b0f5ff53389b92a", "cf126815902a6145d641a77be7337c91d236cffcac2dbe6a38d19abb66780297", 2 => { let err = Config::from_toml_source(TomlSource::inline(single_lane_override_config_table())) .expect_err("lane overrides should be rejected when nexus is disabled"); let rendered = format!("{err:?}"); assert!( rendered.contains("nexus.enabled"), "error should point at the required nexus flag: {rendered}" ); assert!( rendered.contains("single-lane"), "error should mention single-lane boundary: {rendered}" ); }; #[test] sync irohad_main_case_0083, "sora_profile_enables_nexus_and_catalog", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5ef48380a9978cd4aa2a3d8c6348506e6b081bbc5f138942302a0c14088b1a96", "320a14bf91c1fa231d319931107f702adeace39bbf179e252a1812339f1cbf39", "a589783f35d42a3a86427b23ed63f5a76731095cb9a6030b95ac70ab53b972ce", 9 => { let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("default config"); assert!(config.nexus.enabled); config.apply_sora_profile(); assert!(config.nexus.enabled); assert_eq!(config.nexus.lane_catalog.lane_count().get(), 3); assert_eq!(config.nexus.lane_config.entries().len(), 3); let lane_aliases: Vec<_> = config .nexus .lane_catalog .lanes() .iter() .map(|lane| lane.alias.as_str()) .collect(); assert_eq!(lane_aliases, ["core", "governance", "zk"]); assert!( config .nexus .lane_catalog .lanes() .iter() .all(|lane| lane.dataspace_id == DataSpaceId::UNIVERSAL), "the Sora profile's logical lanes must share the universal physical dataspace" ); let dataspace_aliases: Vec<_> = config .nexus .dataspace_catalog .entries() .iter() .map(|entry| entry.alias.as_str()) .collect(); assert_eq!(dataspace_aliases, ["universal"]); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); }; #[test] sync irohad_main_case_0084, "config_router_requires_enabled_flag", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "475467ed08b7ef85cb0b50e15b3e05722543d2708822933eec70f7b73efb2d9c", "ab6ab2c9ccc63717f69c83b0fc61c6ff882a585a2267a5c7ea9bc9c30db0ced8", "7ae2491e0f90b140458462d5746ee0945327e239fe7bd06fc59f95e9952444f9", 3 => { let err = Config::from_toml_source(TomlSource::inline(multilane_config_table(false))) .expect_err("multilane config should be rejected without nexus flag"); assert!( format!("{err:?}").contains("nexus.enabled"), "missing nexus-enabled hint: {err:?}" ); let config = Config::from_toml_source(TomlSource::inline(multilane_config_table(true))) .expect("enabled multilane config"); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); }; #[test] sync irohad_main_case_0085, "nexus_profile_defaults_enable_flag", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "61dcad837bd0ac1c8dd99f74aaf13f5136610ae6ed096e264b501fc82a6bf1ab", "c79b345b77cee568b29fc0fcf3a37a2a9ddc5594ca298da54e39ba4a6079158d", "31c15d81ebaf249391b71ec8c891662fe112aaba62eb744fac8e44d305de2b1b", 7 => { let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/nexus/config.toml"); assert!( Config::from_toml_source( TomlSource::from_file(path.clone()).expect("read nexus defaults config") ) .is_err(), "the unprovisioned profile must not be a runnable node config" ); let config = load_unprovisioned_profile_for_inspection(&path); assert!(config.nexus.enabled); assert_eq!(config.nexus.dataspace_catalog.entries().len(), 1); assert!(nexus_topology_is_custom(&config.nexus)); assert!(should_use_config_router(&config.nexus)); let lane_aliases: Vec<_> = config .nexus .lane_catalog .lanes() .iter() .map(|lane| lane.alias.as_str()) .collect(); assert_eq!(lane_aliases, ["core", "governance", "zk"]); let dataspace_aliases: Vec<_> = config .nexus .dataspace_catalog .entries() .iter() .map(|entry| entry.alias.as_str()) .collect(); assert_eq!(dataspace_aliases, ["universal"]); });
 
     #[test]
     fn nexus_profile_hash_matches_template() {
@@ -13572,152 +11633,7 @@ metadata = {}
         assert_eq!(hash, NEXUS_DEFAULTS_BLAKE2B);
     }
 
-    #[test]
-    fn sora_flag_enables_nexus_profile() {
-        let mut config_file = NamedTempFile::new().expect("create temp config");
-        let toml_value = toml::Value::Table(minimal_config_table());
-        config_file
-            .write_all(
-                toml::to_string(&toml_value)
-                    .expect("render config")
-                    .as_bytes(),
-            )
-            .expect("write config");
-
-        let args = parse_args_from([
-            "iroha3d",
-            "--sora",
-            "--config",
-            config_file
-                .path()
-                .to_str()
-                .expect("temp config path to string"),
-        ]);
-
-        let (config, _) = read_config_and_genesis(&args).expect("parse config with --sora");
-
-        let mut expected =
-            Config::from_toml_source(TomlSource::inline(minimal_config_table())).expect("default");
-        expected.apply_sora_profile();
-
-        assert!(config.nexus.enabled);
-        assert_eq!(config.nexus.lane_catalog, expected.nexus.lane_catalog);
-        assert_eq!(
-            config.nexus.dataspace_catalog,
-            expected.nexus.dataspace_catalog
-        );
-        assert_eq!(config.nexus.routing_policy, expected.nexus.routing_policy);
-        assert!(should_use_config_router(&config.nexus));
-        let lane_aliases: Vec<_> = config
-            .nexus
-            .lane_catalog
-            .lanes()
-            .iter()
-            .map(|lane| lane.alias.as_str())
-            .collect();
-        assert_eq!(lane_aliases, ["core", "governance", "zk"]);
-        let dataspace_aliases: Vec<_> = config
-            .nexus
-            .dataspace_catalog
-            .entries()
-            .iter()
-            .map(|entry| entry.alias.as_str())
-            .collect();
-        assert_eq!(dataspace_aliases, ["universal", "governance", "zk"]);
-    }
-
-    #[test]
-    fn sora_flag_preserves_explicitly_disabled_sorafs_storage() {
-        let mut config_file = NamedTempFile::new().expect("create temp config");
-        let mut table = minimal_config_table();
-        iroha_config::base::toml::Writer::new(&mut table)
-            .write(["sorafs", "storage", "enabled"], false);
-        config_file
-            .write_all(
-                toml::to_string(&toml::Value::Table(table))
-                    .expect("render config")
-                    .as_bytes(),
-            )
-            .expect("write config");
-
-        let args = parse_args_from([
-            "iroha3d",
-            "--sora",
-            "--config",
-            config_file
-                .path()
-                .to_str()
-                .expect("temp config path to string"),
-        ]);
-
-        let (config, _) =
-            read_config_and_genesis(&args).expect("parse config with explicit storage opt-out");
-
-        assert!(config.nexus.enabled);
-        assert!(
-            !config.torii.sorafs_storage.enabled,
-            "--sora must not override an explicit operator storage opt-out"
-        );
-    }
-
-    #[test]
-    fn single_lane_config_preserves_defaults_without_sora_flag() {
-        let mut config_file = NamedTempFile::new().expect("create temp config");
-        let toml_value = toml::Value::Table(minimal_config_table());
-        config_file
-            .write_all(
-                toml::to_string(&toml_value)
-                    .expect("render config")
-                    .as_bytes(),
-            )
-            .expect("write config");
-
-        let args = parse_args_from([
-            "iroha3d",
-            "--config",
-            config_file
-                .path()
-                .to_str()
-                .expect("temp config path to string"),
-        ]);
-
-        let (config, _) = read_config_and_genesis(&args).expect("parse config without --sora");
-
-        assert!(config.nexus.enabled);
-        assert_eq!(config.nexus.lane_catalog.lane_count().get(), 1);
-        assert!(!nexus_topology_is_custom(&config.nexus));
-        assert!(!should_use_config_router(&config.nexus));
-    }
-
-    #[test]
-    fn multilane_config_requires_nexus_enabled_flag() {
-        let mut config_file = NamedTempFile::new().expect("create temp config");
-        let toml_value = toml::Value::Table(multilane_config_table(false));
-        config_file
-            .write_all(
-                toml::to_string(&toml_value)
-                    .expect("render config")
-                    .as_bytes(),
-            )
-            .expect("write config");
-
-        let args = parse_args_from([
-            "iroha3d",
-            "--config",
-            config_file
-                .path()
-                .to_str()
-                .expect("temp config path to string"),
-        ]);
-
-        let err =
-            read_config_and_genesis(&args).expect_err("must reject disabled multilane config");
-        let rendered = format!("{err:?}");
-        assert!(
-            rendered.contains("nexus.enabled"),
-            "missing nexus-enabled hint: {rendered}"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0086, "sora_flag_enables_nexus_profile", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7c71e058048f15ac134b73cb4aaa12d140d5fb3d8e38c2142761484b10f5423e", "cef7515d2a9b282c31a40a8b5af2432e85dbf517ec643b03be9f6b2160b17965", "05a1057b7dacd32e862d8da3805a021d2dbe5a2bf499ae05a3451822461cc0f2", 7 => { let mut config_file = NamedTempFile::new().expect("create temp config"); let toml_value = toml::Value::Table(minimal_config_table()); config_file .write_all( toml::to_string(&toml_value) .expect("render config") .as_bytes(), ) .expect("write config"); let args = parse_args_from([ "iroha3d", "--sora", "--config", config_file .path() .to_str() .expect("temp config path to string"), ]); let (config, _) = read_config_and_genesis(&args).expect("parse config with --sora"); let mut expected = Config::from_toml_source(TomlSource::inline(minimal_config_table())).expect("default"); expected.apply_sora_profile(); assert!(config.nexus.enabled); assert_eq!(config.nexus.lane_catalog, expected.nexus.lane_catalog); assert_eq!( config.nexus.dataspace_catalog, expected.nexus.dataspace_catalog ); assert_eq!(config.nexus.routing_policy, expected.nexus.routing_policy); assert!(should_use_config_router(&config.nexus)); let lane_aliases: Vec<_> = config .nexus .lane_catalog .lanes() .iter() .map(|lane| lane.alias.as_str()) .collect(); assert_eq!(lane_aliases, ["core", "governance", "zk"]); let dataspace_aliases: Vec<_> = config .nexus .dataspace_catalog .entries() .iter() .map(|entry| entry.alias.as_str()) .collect(); assert_eq!(dataspace_aliases, ["universal"]); }; #[test] sync irohad_main_case_0087, "sora_flag_preserves_explicitly_disabled_sorafs_storage", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9dc2d1e20346302622f60b609edc6562cfea501c08098e99c71fa7864b1d193c", "bb3809de85352ec7ac90ce7a5979970c5924b4a04eb79d5c7af7ae5d71612c64", "e66e5f2e9c6179936b78cf46b9c5041dd480dd847d00e118c65c2af236cf39df", 2 => { let mut config_file = NamedTempFile::new().expect("create temp config"); let mut table = minimal_config_table(); iroha_config::base::toml::Writer::new(&mut table) .write(["sorafs", "storage", "enabled"], false); config_file .write_all( toml::to_string(&toml::Value::Table(table)) .expect("render config") .as_bytes(), ) .expect("write config"); let args = parse_args_from([ "iroha3d", "--sora", "--config", config_file .path() .to_str() .expect("temp config path to string"), ]); let (config, _) = read_config_and_genesis(&args).expect("parse config with explicit storage opt-out"); assert!(config.nexus.enabled); assert!( !config.torii.sorafs_storage.enabled, "--sora must not override an explicit operator storage opt-out" ); }; #[test] sync irohad_main_case_0088, "single_lane_config_preserves_defaults_without_sora_flag", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8b8eb98792180341fb49d21d1633db99172caf5d6971e139897d90cb9475e23f", "629f45c8e6e8718f2ca95fc07c1e66102774c1817490a1bfad445b422092cc9c", "026a81a5ca1925ec45001d1e8e90a687e579fd1afec6c3da5ea2beb1305ed4de", 4 => { let mut config_file = NamedTempFile::new().expect("create temp config"); let toml_value = toml::Value::Table(minimal_config_table()); config_file .write_all( toml::to_string(&toml_value) .expect("render config") .as_bytes(), ) .expect("write config"); let args = parse_args_from([ "iroha3d", "--config", config_file .path() .to_str() .expect("temp config path to string"), ]); let (config, _) = read_config_and_genesis(&args).expect("parse config without --sora"); assert!(config.nexus.enabled); assert_eq!(config.nexus.lane_catalog.lane_count().get(), 1); assert!(!nexus_topology_is_custom(&config.nexus)); assert!(!should_use_config_router(&config.nexus)); }; #[test] sync irohad_main_case_0089, "multilane_config_requires_nexus_enabled_flag", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fdaea86a22c3b1f584ba22dc99a44ee6dd4b1dd687d46bdac264113f818127ee", "efb16709650c55c5e16bbfec76a57f95166cfb5c8e3857f4f050840caac0a9cf", "f947ee850398861ff9aa42ce920dfd1f03072fa6bc1631a0191047aa6dbc55bc", 1 => { let mut config_file = NamedTempFile::new().expect("create temp config"); let toml_value = toml::Value::Table(multilane_config_table(false)); config_file .write_all( toml::to_string(&toml_value) .expect("render config") .as_bytes(), ) .expect("write config"); let args = parse_args_from([ "iroha3d", "--config", config_file .path() .to_str() .expect("temp config path to string"), ]); let err = read_config_and_genesis(&args).expect_err("must reject disabled multilane config"); let rendered = format!("{err:?}"); assert!( rendered.contains("nexus.enabled"), "missing nexus-enabled hint: {rendered}" ); });
 }
 
 #[cfg(test)]
@@ -13780,161 +11696,7 @@ mod accel_tests {
         }
     }
 
-    #[test]
-    fn accel_config_disables_cuda_parity_holds() {
-        let _guard = AccelTestGuard::new();
-        ivm::reset_cuda_backend_for_tests();
-        let accel = iroha_config::parameters::actual::Acceleration {
-            enable_simd: true,
-            enable_cuda: false,
-            enable_metal: true,
-            max_gpus: None,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: None,
-            merkle_min_leaves_cuda: None,
-            prefer_cpu_sha2_max_leaves_aarch64: None,
-            prefer_cpu_sha2_max_leaves_x86: None,
-        };
-        super::apply_ivm_acceleration_config(&accel);
-        assert!(!ivm::cuda_available(), "CUDA should be disabled by config");
-        if ivm::cuda_disabled() || ivm::cuda_available() {
-            assert!(ivm::cuda_disabled(), "cuda_disabled flag should be set");
-        }
-        let mut state = [
-            0x6a09_e667_u32,
-            0xbb67_ae85,
-            0x3c6e_f372,
-            0xa54f_f53a,
-            0x510e_527f,
-            0x9b05_688c,
-            0x1f83_d9ab,
-            0x5be0_cd19,
-        ];
-        let mut block = [0u8; 64];
-        block[0] = b'a';
-        block[1] = b'b';
-        block[2] = b'c';
-        block[3] = 0x80;
-        block[63] = 24;
-        assert!(
-            !ivm::sha256_compress_cuda(&mut state, &block),
-            "CUDA helper should report false when disabled"
-        );
-        assert_eq!(sha256_abc_digest(), SHA256_ABC_EXPECTED);
-
-        let restore = iroha_config::parameters::actual::Acceleration {
-            enable_simd: true,
-            enable_cuda: true,
-            enable_metal: true,
-            max_gpus: None,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: None,
-            merkle_min_leaves_cuda: None,
-            prefer_cpu_sha2_max_leaves_aarch64: None,
-            prefer_cpu_sha2_max_leaves_x86: None,
-        };
-        super::apply_ivm_acceleration_config(&restore);
-        ivm::reset_cuda_backend_for_tests();
-    }
-
-    #[test]
-    fn accel_config_disables_simd_parity_holds() {
-        let _guard = AccelTestGuard::new();
-        let original = ivm::acceleration_config();
-        let accel = iroha_config::parameters::actual::Acceleration {
-            enable_simd: false,
-            enable_cuda: true,
-            enable_metal: true,
-            max_gpus: None,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: None,
-            merkle_min_leaves_cuda: None,
-            prefer_cpu_sha2_max_leaves_aarch64: None,
-            prefer_cpu_sha2_max_leaves_x86: None,
-        };
-        super::apply_ivm_acceleration_config(&accel);
-
-        let status = ivm::acceleration_runtime_status();
-        assert!(
-            !status.simd.configured && !status.simd.available,
-            "SIMD backend should be marked unavailable when disabled"
-        );
-        let result_scalar = ivm::vadd32([9, 8, 7, 6], [1, 2, 3, 4]);
-
-        let restore = iroha_config::parameters::actual::Acceleration {
-            enable_simd: true,
-            enable_cuda: original.enable_cuda,
-            enable_metal: original.enable_metal,
-            max_gpus: original.max_gpus,
-            merkle_min_leaves_gpu: original.merkle_min_leaves_gpu.unwrap_or(0),
-            merkle_min_leaves_metal: original.merkle_min_leaves_metal,
-            merkle_min_leaves_cuda: original.merkle_min_leaves_cuda,
-            prefer_cpu_sha2_max_leaves_aarch64: original.prefer_cpu_sha2_max_leaves_aarch64,
-            prefer_cpu_sha2_max_leaves_x86: original.prefer_cpu_sha2_max_leaves_x86,
-        };
-        super::apply_ivm_acceleration_config(&restore);
-        let status_enabled = ivm::acceleration_runtime_status();
-        assert!(status_enabled.simd.configured);
-        let result_simd = ivm::vadd32([9, 8, 7, 6], [1, 2, 3, 4]);
-        assert_eq!(
-            result_scalar, result_simd,
-            "SIMD disablement must not change vector results"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn accel_config_disables_metal_parity_holds() {
-        let _guard = AccelTestGuard::new();
-        ivm::reset_metal_backend_for_tests();
-        if !ivm::metal_available() {
-            return;
-        }
-        ivm::release_metal_state();
-        let pre_compiles = ivm::bit_pipe_compile_count();
-        let accel = iroha_config::parameters::actual::Acceleration {
-            enable_simd: true,
-            enable_cuda: true,
-            enable_metal: false,
-            max_gpus: None,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: None,
-            merkle_min_leaves_cuda: None,
-            prefer_cpu_sha2_max_leaves_aarch64: None,
-            prefer_cpu_sha2_max_leaves_x86: None,
-        };
-        super::apply_ivm_acceleration_config(&accel);
-        assert!(
-            !ivm::metal_available(),
-            "Metal should be disabled by config"
-        );
-        assert!(
-            ivm::metal_disabled(),
-            "Metal forced-disabled flag should be set"
-        );
-        let result = ivm::vadd32([1, 2, 3, 4], [4, 3, 2, 1]);
-        assert_eq!(result, [5, 5, 5, 5]);
-        assert_eq!(
-            ivm::bit_pipe_compile_count(),
-            pre_compiles,
-            "Metal pipelines must not compile when disabled"
-        );
-        assert_eq!(sha256_abc_digest(), SHA256_ABC_EXPECTED);
-
-        let restore = iroha_config::parameters::actual::Acceleration {
-            enable_simd: true,
-            enable_cuda: true,
-            enable_metal: true,
-            max_gpus: None,
-            merkle_min_leaves_gpu: 0,
-            merkle_min_leaves_metal: None,
-            merkle_min_leaves_cuda: None,
-            prefer_cpu_sha2_max_leaves_aarch64: None,
-            prefer_cpu_sha2_max_leaves_x86: None,
-        };
-        super::apply_ivm_acceleration_config(&restore);
-        ivm::reset_metal_backend_for_tests();
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0090, "accel_config_disables_cuda_parity_holds", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "93303353a5780177dad057dab9bbbe898ffac94b5ceec6dba2874ef17d62eca2", "ea13d3eaebc38f9cd1588a4a538048aa8647e7a409ac91d19bc3730c8d6cb310", "bc979e34b075b6d878294150ded951173b3dd4425838b6b7a67b97d8ebf73a2f", 4 => { let _guard = AccelTestGuard::new(); ivm::reset_cuda_backend_for_tests(); let accel = iroha_config::parameters::actual::Acceleration { enable_simd: true, enable_cuda: false, enable_metal: true, max_gpus: None, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: None, merkle_min_leaves_cuda: None, prefer_cpu_sha2_max_leaves_aarch64: None, prefer_cpu_sha2_max_leaves_x86: None, }; super::apply_ivm_acceleration_config(&accel); assert!(!ivm::cuda_available(), "CUDA should be disabled by config"); if ivm::cuda_disabled() || ivm::cuda_available() { assert!(ivm::cuda_disabled(), "cuda_disabled flag should be set"); } let mut state = [ 0x6a09_e667_u32, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19, ]; let mut block = [0u8; 64]; block[0] = b'a'; block[1] = b'b'; block[2] = b'c'; block[3] = 0x80; block[63] = 24; assert!( !ivm::sha256_compress_cuda(&mut state, &block), "CUDA helper should report false when disabled" ); assert_eq!(sha256_abc_digest(), SHA256_ABC_EXPECTED); let restore = iroha_config::parameters::actual::Acceleration { enable_simd: true, enable_cuda: true, enable_metal: true, max_gpus: None, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: None, merkle_min_leaves_cuda: None, prefer_cpu_sha2_max_leaves_aarch64: None, prefer_cpu_sha2_max_leaves_x86: None, }; super::apply_ivm_acceleration_config(&restore); ivm::reset_cuda_backend_for_tests(); }; #[test] sync irohad_main_case_0091, "accel_config_disables_simd_parity_holds", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b871882e454fb1ad4b6ea1f00bc6505ea73a572abd4b3ab5d931e3ac145056d1", "652b533065c0107baf473dbe68d36f60890eb3b8c75b733e7924f5344f2d9e32", "6ce210f1f6e945e8760a13aeafb351ffe11c5fa596d929fabb7ecf0768167d74", 3 => { let _guard = AccelTestGuard::new(); let original = ivm::acceleration_config(); let accel = iroha_config::parameters::actual::Acceleration { enable_simd: false, enable_cuda: true, enable_metal: true, max_gpus: None, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: None, merkle_min_leaves_cuda: None, prefer_cpu_sha2_max_leaves_aarch64: None, prefer_cpu_sha2_max_leaves_x86: None, }; super::apply_ivm_acceleration_config(&accel); let status = ivm::acceleration_runtime_status(); assert!( !status.simd.configured && !status.simd.available, "SIMD backend should be marked unavailable when disabled" ); let result_scalar = ivm::vadd32([9, 8, 7, 6], [1, 2, 3, 4]); let restore = iroha_config::parameters::actual::Acceleration { enable_simd: true, enable_cuda: original.enable_cuda, enable_metal: original.enable_metal, max_gpus: original.max_gpus, merkle_min_leaves_gpu: original.merkle_min_leaves_gpu.unwrap_or(0), merkle_min_leaves_metal: original.merkle_min_leaves_metal, merkle_min_leaves_cuda: original.merkle_min_leaves_cuda, prefer_cpu_sha2_max_leaves_aarch64: original.prefer_cpu_sha2_max_leaves_aarch64, prefer_cpu_sha2_max_leaves_x86: original.prefer_cpu_sha2_max_leaves_x86, }; super::apply_ivm_acceleration_config(&restore); let status_enabled = ivm::acceleration_runtime_status(); assert!(status_enabled.simd.configured); let result_simd = ivm::vadd32([9, 8, 7, 6], [1, 2, 3, 4]); assert_eq!( result_scalar, result_simd, "SIMD disablement must not change vector results" ); }; #[cfg(target_os = "macos")] #[test] sync irohad_main_case_0092, "accel_config_disables_metal_parity_holds", "main.rs", "sync", "0835f3c04246b82b85c4b3d5e58f3d991db64e8880139f94b59a239be254bf82", "753d648881c83c9b1419f1c5f486e97f6d1f6e837ea4d16e2ec9a8a2782cf277", "ab87c2b8936966421a373e5466b73d37b903f1cbbc4d6f5d317e0af5f7bf298b", "0a1a1f02feca0ecd2221042a50f4af6328ea520736ac4833c5bca7bd7569104c", 5 => { let _guard = AccelTestGuard::new(); ivm::reset_metal_backend_for_tests(); if !ivm::metal_available() { return; } ivm::release_metal_state(); let pre_compiles = ivm::bit_pipe_compile_count(); let accel = iroha_config::parameters::actual::Acceleration { enable_simd: true, enable_cuda: true, enable_metal: false, max_gpus: None, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: None, merkle_min_leaves_cuda: None, prefer_cpu_sha2_max_leaves_aarch64: None, prefer_cpu_sha2_max_leaves_x86: None, }; super::apply_ivm_acceleration_config(&accel); assert!( !ivm::metal_available(), "Metal should be disabled by config" ); assert!( ivm::metal_disabled(), "Metal forced-disabled flag should be set" ); let result = ivm::vadd32([1, 2, 3, 4], [4, 3, 2, 1]); assert_eq!(result, [5, 5, 5, 5]); assert_eq!( ivm::bit_pipe_compile_count(), pre_compiles, "Metal pipelines must not compile when disabled" ); assert_eq!(sha256_abc_digest(), SHA256_ABC_EXPECTED); let restore = iroha_config::parameters::actual::Acceleration { enable_simd: true, enable_cuda: true, enable_metal: true, max_gpus: None, merkle_min_leaves_gpu: 0, merkle_min_leaves_metal: None, merkle_min_leaves_cuda: None, prefer_cpu_sha2_max_leaves_aarch64: None, prefer_cpu_sha2_max_leaves_x86: None, }; super::apply_ivm_acceleration_config(&restore); ivm::reset_metal_backend_for_tests(); });
 }
 
 fn log_config_warning(message: &str) {
@@ -13960,35 +11722,6 @@ fn read_genesis(path: &Path) -> ReportResult<GenesisBlock, ConfigError> {
     let _registry_guard = instruction_registry_test_guard();
 
     read_genesis_unlocked(path)
-}
-
-fn read_genesis_unlocked(path: &Path) -> ReportResult<GenesisBlock, ConfigError> {
-    const PANIC_HELP: &str = concat!(
-        "Genesis decode panicked. A common cause is an invalid `Name` (identifiers ",
-        "must not contain whitespace or the characters `@`, `#`, `$`). ",
-        "Please sanitize identifiers in your genesis and re-sign the file."
-    );
-
-    // Ensure the instruction registry is populated before attempting to
-    // decode the genesis block. Tests may invoke this function directly
-    // without calling `init_genesis_instruction_registry` beforehand, which
-    // would otherwise cause a panic when deserializing `InstructionBox`
-    // values.
-    init_genesis_instruction_registry();
-    init_query_registry();
-
-    let bytes = std::fs::read(path).change_context(ConfigError::ReadGenesis)?;
-
-    // Norito decoding may panic inside data-model validators (e.g., `Name`) if
-    // the encoded genesis contains invalid identifiers. Catch panics to provide
-    // a clear diagnostic instead of aborting the process.
-    let decoded = std::panic::catch_unwind(|| decode_framed_signed_block(&bytes));
-
-    match decoded {
-        Ok(Ok(genesis)) => Ok(GenesisBlock(genesis)),
-        Ok(Err(versioned_err)) => Err(versioned_err).change_context(ConfigError::ReadGenesis),
-        Err(_panic) => Err(Report::new(ConfigError::ReadGenesis).attach(PANIC_HELP)),
-    }
 }
 
 fn resolve_norito_max_archive_len(cfg: &Config) -> u64 {
@@ -16523,6 +14256,12 @@ fn log_norito_banner(cfg: &Config) {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! irohad_main_exact_check {
+        (bool => $($args:tt)+) => { assert!($($args)+) };
+        (eq => $($args:tt)+) => { assert_eq!($($args)+) };
+        (ne => $($args:tt)+) => { assert_ne!($($args)+) };
+    }
+
     use super::build_line_tests::{
         load_unprovisioned_profile_for_inspection, minimal_config_table, multilane_config_table,
     };
@@ -16658,543 +14397,15 @@ mod tests {
             .arg(path)
             .output()
             .expect("run macOS chmod");
-        assert!(
-            output.status.success(),
-            "chmod +a failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        irohad_main_exact_check!(bool => output.status.success(), "chmod +a failed for {}: {}", path.display(), String::from_utf8_lossy(&output.stderr));
         MacosAclGuard {
             path: path.to_path_buf(),
         }
     }
 
-    #[test]
-    fn high_priority_relay_subscribes_to_consensus_safety() {
-        use iroha_p2p::network::{SubscriberFilter, message::Topic};
-
-        assert_eq!(
-            high_priority_relay_filter(),
-            SubscriberFilter::topics([Topic::ConsensusSafety, Topic::Consensus, Topic::Control,])
-        );
-    }
-
-    #[test]
-    fn standard_launcher_does_not_derive_six_sorafs_authority_signers_from_node_key() {
-        let dependencies = IrohaRuntimeDeps::default();
-
-        assert!(dependencies.sorafs_stream_token_signer.is_none());
-        assert!(dependencies.sorafs_proof_outcome_signer.is_none());
-        assert!(dependencies.sorafs_repair_transaction_signer.is_none());
-        assert!(dependencies.sorafs_reserve_transaction_signer.is_none());
-        assert!(dependencies.sorafs_orderbook_transaction_signer.is_none());
-        assert!(dependencies.sorafs_moderation_transaction_signer.is_none());
-        assert!(dependencies.sorafs_moderation_settlement_handoff.is_none());
-        assert!(dependencies.sorafs_moderation_publication_handoff.is_none());
-        assert!(dependencies.sorafs_moderation_panel_notification.is_none());
-        assert!(
-            dependencies
-                .sorafs_governance_dag_ipfs_authenticator
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_governance_dag_head_authenticator
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_governance_dag_checkpoint_store
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_appeal_finance_checkpoint_runtime
-                .is_none()
-        );
-        assert!(dependencies.sorafs_evidence_viewer_webauthn.is_none());
-        assert!(dependencies.sorafs_evidence_viewer_grants.is_none());
-        assert!(dependencies.sorafs_evidence_viewer_receipt_signer.is_none());
-        assert!(dependencies.sorafs_evidence_viewer_erasure.is_none());
-        assert!(
-            dependencies
-                .sorafs_evidence_viewer_checkpoint_store
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_evidence_viewer_compaction_archive
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_moderation_panel_notification_archive
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_pop_credential_provider_registry
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_provider_ingest_checkpoint_runtime
-                .is_none()
-        );
-        assert!(
-            dependencies
-                .sorafs_provider_ingest_retention_authority
-                .is_none()
-        );
-        assert!(dependencies.sorafs_reputation_retention_authority.is_none());
-    }
-
-    #[test]
-    fn governance_dag_service_accepts_exact_embedded_publisher_binding() {
-        let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x51));
-        let public_key = signer.public_key_bytes();
-        let storage = governance_dag_service_storage(public_key);
-        let runtime_deps = IrohaRuntimeDeps::default().with_sorafs_governance_dag_signer(signer);
-
-        validate_governance_dag_service_publisher_binding(
-            &storage,
-            runtime_deps.sorafs_governance_dag_signer.as_deref(),
-        )
-        .expect("service, producer configuration, and runtime signer must cross-bind");
-        assert_eq!(
-            storage.governance_dag_signer_handle.as_deref(),
-            Some(GOVERNANCE_DAG_PUBLISHER_HANDLE)
-        );
-        assert_eq!(storage.governance_dag_signer_revision, Some(1));
-        assert_eq!(
-            storage.governance_dag_signer_policy_digest,
-            Some(GOVERNANCE_DAG_PUBLISHER_POLICY_DIGEST)
-        );
-        assert_eq!(
-            storage.governance_dag_publisher_peer_id.as_deref(),
-            Some(GOVERNANCE_DAG_PUBLISHER_PEER_ID)
-        );
-        assert!(storage.governance_dag_dir.is_some());
-    }
-
-    #[test]
-    fn disabled_governance_dag_service_leaves_shared_checkpoint_store_for_local_producer() {
-        let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x57));
-        let mut storage = governance_dag_service_storage(signer.public_key_bytes());
-        storage.governance_dag_service.enabled = false;
-        storage.governance_dag_service.publisher_public_key_hex = None;
-        let runtime_deps = IrohaRuntimeDeps::default()
-            .with_sorafs_governance_dag_signer(signer)
-            .with_sorafs_governance_dag_checkpoint_store(Arc::new(
-                GovernanceDagCheckpointBindingStore,
-            ));
-
-        let launch = resolve_governance_dag_service_launch(&storage, &runtime_deps)
-            .expect("disabled public service must leave producer-owned roles available");
-
-        assert!(
-            launch.is_none(),
-            "disabled public service must not start a supervised service"
-        );
-        assert!(
-            runtime_deps
-                .sorafs_governance_dag_checkpoint_store
-                .is_some(),
-            "the same resolved checkpoint store remains available for NodeRuntimeDeps"
-        );
-    }
-
-    #[test]
-    fn governance_dag_publisher_binding_signer_produces_valid_ed25519_signatures() {
-        let signer = GovernanceDagPublisherBindingSigner::from_seed(0x50);
-        let payload =
-            sorafs_node::governance_dag_key_transition_signing_payload_v1(1, 2, [0x50; 32])
-                .expect("governance key-transition payload");
-        let purpose = sorafs_node::GovernanceDagSigningPurposeV1::KeyTransition;
-        let signature = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload)
-            .expect("sign payload");
-        let repeated = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload)
-            .expect("repeat signing");
-
-        assert_eq!(signature, repeated);
-        assert_eq!(
-            sorafs_node::GovernanceDagRuntimeSigner::handle(&signer),
-            GOVERNANCE_DAG_PUBLISHER_HANDLE
-        );
-        iroha_crypto::Signature::from_bytes(&signature)
-            .verify(signer.key_pair.public_key(), &payload)
-            .expect("deterministic Governance DAG signature must verify");
-    }
-
-    #[test]
-    fn governance_dag_service_rejects_substituted_publisher_configuration() {
-        let signer = GovernanceDagPublisherBindingSigner::from_seed(0x52);
-        let producer_public_key = signer.public_key_bytes();
-        let mut storage = governance_dag_service_storage(producer_public_key);
-        storage.governance_dag_service.publisher_public_key_hex =
-            Some(hex::encode(governance_dag_publisher_public_key(0x53)));
-
-        let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer))
-            .expect_err("substituted service publisher key must fail before state access");
-        assert!(
-            error
-                .to_string()
-                .contains("does not match the embedded producer configuration")
-        );
-    }
-
-    #[test]
-    fn governance_dag_service_rejects_missing_or_substituted_runtime_signer() {
-        let public_key = governance_dag_publisher_public_key(0x54);
-        let storage = governance_dag_service_storage(public_key);
-
-        let missing = resolve_governance_dag_service_launch(&storage, &IrohaRuntimeDeps::default())
-            .expect_err("missing embedded producer signer must fail before state access");
-        assert!(
-            missing
-                .to_string()
-                .contains("requires the embedded producer runtime signer")
-        );
-
-        let substituted = GovernanceDagPublisherBindingSigner::from_seed(0x55);
-        let error = validate_governance_dag_service_publisher_binding(&storage, Some(&substituted))
-            .expect_err("substituted runtime signer must fail before state access");
-        assert!(
-            error
-                .to_string()
-                .contains("does not match the embedded producer runtime signer")
-        );
-    }
-
-    #[test]
-    fn governance_dag_service_rejects_missing_embedded_producer_configuration() {
-        let signer = GovernanceDagPublisherBindingSigner::from_seed(0x56);
-        let public_key = signer.public_key_bytes();
-        let mut storage = governance_dag_service_storage(public_key);
-        storage.governance_dag_publisher_public_key_hex = None;
-
-        let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer))
-            .expect_err("missing embedded producer binding must fail before state access");
-        assert!(
-            error
-                .to_string()
-                .contains("requires the embedded producer public-key binding")
-        );
-    }
-
-    #[test]
-    fn repository_iroha3_dev_default_config_requests_no_runtime_providers() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../defaults/kagami/iroha3-dev/config.toml");
-        let config = load_unprovisioned_profile_for_inspection(&path);
-        let bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config)
-            .expect("project default provider bindings");
-
-        assert!(
-            bindings.is_empty(),
-            "stock newcomer defaults must not require a deployment registry"
-        );
-    }
-
-    #[test]
-    fn reputation_runtime_provider_presence_fails_closed_in_both_modes() {
-        assert!(validate_reputation_runtime_provider_presence(false, [false; 4]).is_ok());
-        for provider_presence in [
-            [true, false, false, false],
-            [false, true, false, false],
-            [false, false, true, false],
-            [false, false, false, true],
-        ] {
-            assert_eq!(
-                validate_reputation_runtime_provider_presence(false, provider_presence),
-                Err("disabled SoraFS reputation runtime rejects unexpected runtime providers")
-            );
-        }
-        assert!(
-            validate_reputation_runtime_provider_presence(true, [true; 4]).is_ok(),
-            "enabled reputation runtime passes presence validation before exact qualification"
-        );
-        for (provider_presence, expected_error) in [
-            (
-                [false, true, true, true],
-                "enabled SoraFS reputation runtime requires an injected monotonic journal-checkpoint provider",
-            ),
-            (
-                [true, false, true, true],
-                "enabled SoraFS reputation runtime requires an injected authenticated journal-transaction submitter",
-            ),
-            (
-                [true, true, false, true],
-                "enabled SoraFS reputation runtime requires an injected external threshold signer",
-            ),
-            (
-                [true, true, true, false],
-                "enabled SoraFS reputation runtime requires an injected authenticated Governance DAG adapter",
-            ),
-        ] {
-            assert_eq!(
-                validate_reputation_runtime_provider_presence(true, provider_presence),
-                Err(expected_error)
-            );
-        }
-    }
-
-    #[test]
-    fn reputation_archive_presence_matches_runtime_enablement() {
-        assert!(validate_reputation_archive_presence(false, false).is_ok());
-        assert!(validate_reputation_archive_presence(true, true).is_ok());
-        assert_eq!(
-            validate_reputation_archive_presence(true, false),
-            Err(
-                "enabled SoraFS reputation runtime requires its daemon-owned archive before Sumeragi startup"
-            )
-        );
-        assert_eq!(
-            validate_reputation_archive_presence(false, true),
-            Err("disabled SoraFS reputation runtime rejects an unexpected Sumeragi archive")
-        );
-    }
-
-    #[test]
-    fn provider_ingest_archive_presence_matches_runtime_enablement() {
-        assert!(validate_provider_ingest_archive_presence(false, false).is_ok());
-        assert!(validate_provider_ingest_archive_presence(true, true).is_ok());
-        assert_eq!(
-            validate_provider_ingest_archive_presence(true, false),
-            Err(
-                "enabled SoraFS provider-ingest runtime requires its daemon-owned archive before Sumeragi startup"
-            )
-        );
-        assert_eq!(
-            validate_provider_ingest_archive_presence(false, true),
-            Err("disabled SoraFS provider-ingest runtime rejects an unexpected finalized archive")
-        );
-    }
-
-    #[test]
-    fn provider_attestation_journal_remains_fail_closed_until_activation_is_qualified() {
-        assert!(validate_provider_attestation_journal_activation(false).is_ok());
-        assert_eq!(
-            validate_provider_attestation_journal_activation(true),
-            Err(
-                "SoraFS provider-attestation journal capture is not yet activation-qualified; the concrete finalized-archive scanner, bounded store initialization, rollback-resistant time, approval signer, and authenticated inventory must be wired before enabling it"
-            )
-        );
-
-        let startup = include_str!("main.rs")
-            .split_once("pub(crate) async fn start_with_runtime_deps")
-            .expect("runtime-dependency startup entry")
-            .1;
-        let activation_gate = startup
-            .find("validate_provider_attestation_journal_activation")
-            .expect("provider-attestation activation gate");
-        let supervisor = startup
-            .find("let mut supervisor = Supervisor::new()")
-            .expect("supervisor construction");
-        assert!(
-            activation_gate < supervisor,
-            "an unqualified capture request must fail before any supervised child starts"
-        );
-    }
-
-    #[test]
-    fn provider_ingest_archive_is_qualified_and_installed_before_runtime_startup() {
-        let source = include_str!("main.rs");
-        let adapter_preflight = source
-            .find("let sorafs_provider_ingest_preflight = match")
-            .expect("provider-ingest state-free adapter preflight");
-        let preparation = source
-            .find("prepare_provider_ingest_finalized_archive_v1")
-            .expect("provider-ingest archive preparation");
-        let sumeragi_start = source
-            .find("let (sumeragi, child) = SumeragiStartArgs")
-            .expect("Sumeragi startup");
-        assert!(
-            adapter_preflight < preparation && preparation < sumeragi_start,
-            "external adapter preflight and archive qualification must fail closed before consensus starts"
-        );
-        let node_state_open = source
-            .find(
-                "let sorafs_node = sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps",
-            )
-            .expect("embedded SoraFS durable-state startup");
-        let checkpoint_injection = source
-            .find("with_provider_ingest_checkpoint_runtime")
-            .expect("provider-ingest checkpoint injection");
-        assert!(
-            adapter_preflight < checkpoint_injection && checkpoint_injection < node_state_open,
-            "provider-ingest external adapters must be qualified before the checkpoint provider can reach NodeHandle or initialize the outbox"
-        );
-        let provider_runtime_start = source
-            .find("let sorafs_provider_ingest_runtime = if let Some")
-            .expect("provider-ingest runtime startup");
-        assert!(
-            sumeragi_start < provider_runtime_start,
-            "the commit-capturing archive must be installed before its runtime reader starts"
-        );
-        let sumeragi_wiring = &source[sumeragi_start..provider_runtime_start];
-        assert!(
-            sumeragi_wiring.contains("provider_ingest_finalized_archive:"),
-            "Sumeragi startup must receive the exact prepared provider-ingest archive"
-        );
-        let runtime_wiring = &source[provider_runtime_start..];
-        assert!(
-            runtime_wiring.contains("sorafs_provider_ingest_finalized_query"),
-            "provider ingest must consume the archive-only finalized query"
-        );
-        assert!(
-            runtime_wiring.contains("sorafs_provider_ingest_preflight"),
-            "provider ingest must consume the opaque state-free preflight token"
-        );
-    }
-
-    #[test]
-    fn enabled_reputation_runtime_has_no_validator_key_submitter_fallback() {
-        let reputation_startup = include_str!("main.rs")
-            .split_once(
-                "let sorafs_reputation_runtime = if let Some(reputation_config) = \
-                 sorafs_reputation_config",
-            )
-            .expect("reputation startup branch")
-            .1
-            .split_once("let sorafs_hedging_billing_runtime")
-            .expect("reputation startup branch boundary")
-            .0;
-        assert!(
-            !reputation_startup.contains("config.common.key_pair"),
-            "the standard launcher must never adapt the validator key into reputation authority"
-        );
-        assert!(
-            reputation_startup
-                .contains("sorafs_reputation_journal_transaction_submitter_override.ok_or_else"),
-            "enabled reputation startup must explicitly require the injected submitter"
-        );
-        assert!(
-            reputation_startup.contains("sorafs_reputation_journal_checkpoint_provider"),
-            "enabled reputation startup must pass the injected monotonic journal checkpoint provider"
-        );
-    }
-
-    #[test]
-    fn reputation_runtime_defers_assembly_until_archive_activation() {
-        let source = include_str!("main.rs");
-        let reputation_startup = source
-            .split_once(
-                "let sorafs_reputation_runtime = if let Some(reputation_config) = \
-                 sorafs_reputation_config",
-            )
-            .expect("reputation startup branch")
-            .1
-            .split_once("let sorafs_hedging_billing_runtime")
-            .expect("reputation startup branch boundary")
-            .0;
-        assert!(
-            reputation_startup
-                .contains("let reputation_archive_active = reputation_archive_activation")
-                && reputation_startup.contains(".activation_ready()"),
-            "reputation startup must evaluate the prepared archive activation gate"
-        );
-        assert!(
-            reputation_startup.contains("sorafs_reputation_runtime::start_deferred"),
-            "an unactivated archive must use nonblocking deferred runtime assembly"
-        );
-        assert!(
-            reputation_startup.contains("ReputationRuntimeActivationProbeV1"),
-            "deferred assembly must retain the exact prepared activation probe"
-        );
-    }
-
-    #[test]
-    fn configured_appeal_finance_roles_have_exact_ordered_bindings() {
-        use iroha_config::parameters::actual::{
-            SorafsAppealFinanceCheckpointBinding, SorafsAppealFinanceSignerBinding,
-        };
-        use iroha_crypto::KeyPair;
-
-        let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table()))
-            .expect("resolve repository default config");
-        let signer_a = KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519)
-            .expect("derive first appeal-finance signer");
-        let signer_b = KeyPair::try_from_seed(vec![0xA2; 32], Algorithm::Ed25519)
-            .expect("derive rotated appeal-finance signer");
-        let checkpoint = KeyPair::try_from_seed(vec![0xA3; 32], Algorithm::Ed25519)
-            .expect("derive independent checkpoint signer");
-        let appeal_finance = &mut config.torii.sorafs_appeal_finance_settlement;
-        appeal_finance.submitter_signers = vec![
-            SorafsAppealFinanceSignerBinding {
-                handle: "pkcs11:appeal-finance-a".to_owned(),
-                authority: AccountId::new(signer_a.public_key().clone()),
-                public_key: signer_a.public_key().clone(),
-                revision: 7,
-                policy_digest: [0xA7; 32],
-                valid_from_block_height: 1,
-                revoked_at_block_height: Some(10),
-            },
-            SorafsAppealFinanceSignerBinding {
-                handle: "pkcs11:appeal-finance-b".to_owned(),
-                authority: AccountId::new(signer_b.public_key().clone()),
-                public_key: signer_b.public_key().clone(),
-                revision: 8,
-                policy_digest: [0xA8; 32],
-                valid_from_block_height: 10,
-                revoked_at_block_height: None,
-            },
-        ];
-        appeal_finance.checkpoint_provider = Some(SorafsAppealFinanceCheckpointBinding {
-            handle: "kms:appeal-finance-checkpoint".to_owned(),
-            public_key: checkpoint.public_key().clone(),
-            revision: 3,
-            policy_digest: [0xA3; 32],
-        });
-
-        let bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config)
-            .expect("project configured appeal-finance provider bindings");
-        let observed: Vec<_> = bindings
-            .iter()
-            .map(|binding| {
-                (
-                    binding.slot(),
-                    binding.handle().to_owned(),
-                    binding.revision(),
-                    binding.policy_digest(),
-                )
-            })
-            .collect();
-
-        assert_eq!(
-            observed,
-            vec![
-                (
-                    IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner,
-                    "pkcs11:appeal-finance-a".to_owned(),
-                    Some(7),
-                    Some([0xA7; 32]),
-                ),
-                (
-                    IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner,
-                    "pkcs11:appeal-finance-b".to_owned(),
-                    Some(8),
-                    Some([0xA8; 32]),
-                ),
-                (
-                    IrohaRuntimeProviderSlotV1::AppealFinanceCheckpoint,
-                    "kms:appeal-finance-checkpoint".to_owned(),
-                    Some(3),
-                    Some([0xA3; 32]),
-                ),
-            ]
-        );
-        assert_eq!(
-            bindings
-                .iter()
-                .filter(|binding| {
-                    binding.slot() == IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner
-                })
-                .count(),
-            2,
-            "multiple bindings for the appeal-finance signer role are intentional"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0093, "high_priority_relay_subscribes_to_consensus_safety", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a1e48dbe285db79041c6d0581f09b5f5c0d555cefb912d262b03c6ffa98f5b8e", "4a04fc8e4eb1a8fb6b844cb935c729f7bf5e226c1f3a33053bd2139f6ac6e4fe", "16a3857c31b5fcfe417dd338215177ca97494f2d728a19f88762deb50f1c58a4", 1 => { use iroha_p2p::network::{SubscriberFilter, message::Topic}; irohad_main_exact_check!(eq => high_priority_relay_filter(), SubscriberFilter::topics([Topic::ConsensusSafety, Topic::Consensus, Topic::Control,])); }; #[test] sync irohad_main_case_0094, "standard_launcher_does_not_derive_six_sorafs_authority_signers_from_node_key", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1d349dafa175208bac63ff659df0591fbe5f73b2125173e26de83e9967b03e79", "361476ca37a79fd882bc2c8f09aed9c129657e088b604e73311ed66265f8b018", "bfdb3b05c0296c17798ef9cda6d5f63dc1c16c386b73707eb35deb6c412d5516", 24 => { let dependencies = IrohaRuntimeDeps::default(); assert!(dependencies.sorafs_stream_token_signer.is_none()); assert!(dependencies.sorafs_proof_outcome_signer.is_none()); assert!(dependencies.sorafs_repair_transaction_signer.is_none()); assert!(dependencies.sorafs_reserve_transaction_signer.is_none()); assert!(dependencies.sorafs_orderbook_transaction_signer.is_none()); assert!(dependencies.sorafs_moderation_transaction_signer.is_none()); assert!(dependencies.sorafs_moderation_settlement_handoff.is_none()); assert!(dependencies.sorafs_moderation_publication_handoff.is_none()); assert!(dependencies.sorafs_moderation_panel_notification.is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_ipfs_authenticator .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_head_authenticator .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_governance_dag_checkpoint_store .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_appeal_finance_checkpoint_runtime .is_none()); assert!(dependencies.sorafs_evidence_viewer_webauthn.is_none()); assert!(dependencies.sorafs_evidence_viewer_grants.is_none()); assert!(dependencies.sorafs_evidence_viewer_receipt_signer.is_none()); assert!(dependencies.sorafs_evidence_viewer_erasure.is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_evidence_viewer_checkpoint_store .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_evidence_viewer_compaction_archive .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_moderation_panel_notification_archive .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_pop_credential_provider_registry .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_provider_ingest_checkpoint_runtime .is_none()); irohad_main_exact_check!(bool => dependencies .sorafs_provider_ingest_retention_authority .is_none()); assert!(dependencies.sorafs_reputation_retention_authority.is_none()); }; #[test] sync irohad_main_case_0095, "governance_dag_service_accepts_exact_embedded_publisher_binding", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "091891969a3399a01d36dbb4e06512e4515d362a12b9ac46811fe0b152e7c4a9", "2e2675ff55b54b6e916961580264343d8fe9e50709306ee6dbfcbe2908c5bea2", "7d3f1aa65e07bc2a798c7707ff01bd66206d3afe4c0a7ec10daeda83649d123b", 5 => { let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x51)); let public_key = signer.public_key_bytes(); let storage = governance_dag_service_storage(public_key); let runtime_deps = IrohaRuntimeDeps::default().with_sorafs_governance_dag_signer(signer); validate_governance_dag_service_publisher_binding( &storage, runtime_deps.sorafs_governance_dag_signer.as_deref(), ) .expect("service, producer configuration, and runtime signer must cross-bind"); irohad_main_exact_check!(eq => storage.governance_dag_signer_handle.as_deref(), Some(GOVERNANCE_DAG_PUBLISHER_HANDLE)); assert_eq!(storage.governance_dag_signer_revision, Some(1)); irohad_main_exact_check!(eq => storage.governance_dag_signer_policy_digest, Some(GOVERNANCE_DAG_PUBLISHER_POLICY_DIGEST)); irohad_main_exact_check!(eq => storage.governance_dag_publisher_peer_id.as_deref(), Some(GOVERNANCE_DAG_PUBLISHER_PEER_ID)); assert!(storage.governance_dag_dir.is_some()); }; #[test] sync irohad_main_case_0096, "disabled_governance_dag_service_leaves_shared_checkpoint_store_for_local_producer", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c0d7b3efbb231544748af4f98667558cc6fad6587c85701d0dae04abbe0d8a0", "4eeea74e8474edee75fbd1572f09163197b3c3c902525a280fe000094b9e29f7", "cd164b663845577a941f4d839052a772aa02e454395d8775461c2d18c6dae605", 2 => { let signer = Arc::new(GovernanceDagPublisherBindingSigner::from_seed(0x57)); let mut storage = governance_dag_service_storage(signer.public_key_bytes()); storage.governance_dag_service.enabled = false; storage.governance_dag_service.publisher_public_key_hex = None; let runtime_deps = IrohaRuntimeDeps::default() .with_sorafs_governance_dag_signer(signer) .with_sorafs_governance_dag_checkpoint_store(Arc::new( GovernanceDagCheckpointBindingStore, )); let launch = resolve_governance_dag_service_launch(&storage, &runtime_deps) .expect("disabled public service must leave producer-owned roles available"); irohad_main_exact_check!(bool => launch.is_none(), "disabled public service must not start a supervised service"); irohad_main_exact_check!(bool => runtime_deps .sorafs_governance_dag_checkpoint_store .is_some(), "the same resolved checkpoint store remains available for NodeRuntimeDeps"); }; #[test] sync irohad_main_case_0097, "governance_dag_publisher_binding_signer_produces_valid_ed25519_signatures", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9ad36749ccc55e98991972a6f798067a39810605e9a6f57d87562078f347e621", "0fec3fd5c8dc24ba0ed1c28603ecd8f2cdf5defe2c1d3aeb42271f5d40e8ee64", "3610fa331e5fa6907aa9a67cad9e9eb62479265b175eec2d099f82ffa3ac5cad", 2 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x50); let payload = sorafs_node::governance_dag_key_transition_signing_payload_v1(1, 2, [0x50; 32]) .expect("governance key-transition payload"); let purpose = sorafs_node::GovernanceDagSigningPurposeV1::KeyTransition; let signature = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload) .expect("sign payload"); let repeated = sorafs_node::GovernanceDagRuntimeSigner::sign(&signer, purpose, &payload) .expect("repeat signing"); assert_eq!(signature, repeated); irohad_main_exact_check!(eq => sorafs_node::GovernanceDagRuntimeSigner::handle(&signer), GOVERNANCE_DAG_PUBLISHER_HANDLE); iroha_crypto::Signature::from_bytes(&signature) .verify(signer.key_pair.public_key(), &payload) .expect("deterministic Governance DAG signature must verify"); }; #[test] sync irohad_main_case_0098, "governance_dag_service_rejects_substituted_publisher_configuration", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e8b42e1112df0910d26f27719f19dfa25b30793a63a22c4c4b1854e54f1c2259", "de0eb34dfbde8e4ea10186efcd47c49c07b51ed3e63a0c746eec4fdaaf0a1700", "310bfb5070723473784204421c451ef5219a7d2b5915c2006a7e7b5d93a45cbb", 1 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x52); let producer_public_key = signer.public_key_bytes(); let mut storage = governance_dag_service_storage(producer_public_key); storage.governance_dag_service.publisher_public_key_hex = Some(hex::encode(governance_dag_publisher_public_key(0x53))); let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer)) .expect_err("substituted service publisher key must fail before state access"); irohad_main_exact_check!(bool => error .to_string() .contains("does not match the embedded producer configuration")); }; #[test] sync irohad_main_case_0099, "governance_dag_service_rejects_missing_or_substituted_runtime_signer", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "56eae871e30dc30e78e16fe4047c1f7564b9ff8aa2d6673686244d16c9381dde", "25d92d64ae726e4961f3d657ced883a06fef72f952d6e6390c8e54b2637ff000", "c01d2f77e854298a00f1aaecaba713a340409d558c064a67d7681fdcc36ed9ca", 2 => { let public_key = governance_dag_publisher_public_key(0x54); let storage = governance_dag_service_storage(public_key); let missing = resolve_governance_dag_service_launch(&storage, &IrohaRuntimeDeps::default()) .expect_err("missing embedded producer signer must fail before state access"); irohad_main_exact_check!(bool => missing .to_string() .contains("requires the embedded producer runtime signer")); let substituted = GovernanceDagPublisherBindingSigner::from_seed(0x55); let error = validate_governance_dag_service_publisher_binding(&storage, Some(&substituted)) .expect_err("substituted runtime signer must fail before state access"); irohad_main_exact_check!(bool => error .to_string() .contains("does not match the embedded producer runtime signer")); }; #[test] sync irohad_main_case_0100, "governance_dag_service_rejects_missing_embedded_producer_configuration", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6c92e688b63c01161f5d1f6033ab66a67f16ff4b001e2e690b43c364d0403c72", "af265d34998b7ed0760aa9f0c78e47c0ed77c66b9bae55f95af1645de3e36855", "c0cbd6123155bb8d7b7b7d2e39f300f06ebc0ca9dd4160cb642b284fae839f34", 1 => { let signer = GovernanceDagPublisherBindingSigner::from_seed(0x56); let public_key = signer.public_key_bytes(); let mut storage = governance_dag_service_storage(public_key); storage.governance_dag_publisher_public_key_hex = None; let error = validate_governance_dag_service_publisher_binding(&storage, Some(&signer)) .expect_err("missing embedded producer binding must fail before state access"); irohad_main_exact_check!(bool => error .to_string() .contains("requires the embedded producer public-key binding")); }; #[test] sync irohad_main_case_0101, "repository_iroha3_dev_default_config_requests_no_runtime_providers", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4387866d1c38e9858658f4de63a4039bc672581da0b96445069bd27f63f9b41d", "22b5b70bf983dfcd4aec6c84daa31a0d75afacb4ae9fea53ea80773cdd61e994", "a4a6056327c0a88fc40394d80bdfe048484edc6e16326d0a5341d34848134111", 1 => { let path = Path::new(env!("CARGO_MANIFEST_DIR")) .join("../../defaults/kagami/iroha3-dev/config.toml"); let config = load_unprovisioned_profile_for_inspection(&path); let bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config) .expect("project default provider bindings"); irohad_main_exact_check!(bool => bindings.is_empty(), "stock newcomer defaults must not require a deployment registry"); }; #[test] sync irohad_main_case_0102, "reputation_runtime_provider_presence_fails_closed_in_both_modes", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc0052842f40797005437035760e4b0ecd61c84e8b11c9c0db0a62a05ebfa939", "55e9a4fd484592cf9e2eb95490d8a43b9e7507c4234351f16a425fb2d34b5265", "57888605d3a91c23d1e15a233defd0344a1f0e1413ae19f735c81632ab0fb0bf", 4 => { assert!(validate_reputation_runtime_provider_presence(false, [false; 4]).is_ok()); for provider_presence in [ [true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, false, true], ] { irohad_main_exact_check!(eq => validate_reputation_runtime_provider_presence(false, provider_presence), Err("disabled SoraFS reputation runtime rejects unexpected runtime providers")); } irohad_main_exact_check!(bool => validate_reputation_runtime_provider_presence(true, [true; 4]).is_ok(), "enabled reputation runtime passes presence validation before exact qualification"); for (provider_presence, expected_error) in [ ( [false, true, true, true], "enabled SoraFS reputation runtime requires an injected monotonic journal-checkpoint provider", ), ( [true, false, true, true], "enabled SoraFS reputation runtime requires an injected authenticated journal-transaction submitter", ), ( [true, true, false, true], "enabled SoraFS reputation runtime requires an injected external threshold signer", ), ( [true, true, true, false], "enabled SoraFS reputation runtime requires an injected authenticated Governance DAG adapter", ), ] { irohad_main_exact_check!(eq => validate_reputation_runtime_provider_presence(true, provider_presence), Err(expected_error)); } }; #[test] sync irohad_main_case_0103, "reputation_archive_presence_matches_runtime_enablement", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2679fba47bfdcf373784a2b656b1cf29c1e5f6a2b3a5ea0568276a869e236d8c", "8182ea8973ae4df26786f8a103a55175b9a8a23b6280a78b0c172b19a5c1f6c0", "3edb85557dbed91db116871fa8961ac668c2296aea7b294bf3e3e4b0348fc4ab", 4 => { assert!(validate_reputation_archive_presence(false, false).is_ok()); assert!(validate_reputation_archive_presence(true, true).is_ok()); irohad_main_exact_check!(eq => validate_reputation_archive_presence(true, false), Err( "enabled SoraFS reputation runtime requires its daemon-owned archive before Sumeragi startup" )); irohad_main_exact_check!(eq => validate_reputation_archive_presence(false, true), Err("disabled SoraFS reputation runtime rejects an unexpected Sumeragi archive")); }; #[test] sync irohad_main_case_0104, "provider_ingest_archive_presence_matches_runtime_enablement", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7312fc3fdb2e295159de63bf8e707ae5ea60f9c5fef046ed9850ea2994d2f60a", "877e9b985cd485f901819647350bd3d26b7c5c74afbcde33ba1a8e7a5e8058c0", "791d4125870ed355447e0f7eadee93c3ff8b84439870dd272c9c0dd2669ce0e6", 4 => { assert!(validate_provider_ingest_archive_presence(false, false).is_ok()); assert!(validate_provider_ingest_archive_presence(true, true).is_ok()); irohad_main_exact_check!(eq => validate_provider_ingest_archive_presence(true, false), Err( "enabled SoraFS provider-ingest runtime requires its daemon-owned archive before Sumeragi startup" )); irohad_main_exact_check!(eq => validate_provider_ingest_archive_presence(false, true), Err("disabled SoraFS provider-ingest runtime rejects an unexpected finalized archive")); }; #[test] sync irohad_main_case_0105, "provider_attestation_journal_remains_fail_closed_until_activation_is_qualified", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9ea0834ed37adab4db4ab2bb0fe2f684c403c8b00cf434045d59c85fe8795f80", "ffe5470380e21e0f8575908ac5c56706f8bbd5877c0c1937315909da0ec2a62a", "8b0421fc05e5ca77c354b22227c370405ea44ef609f61e0bf720bfb697bb298d", 3 => { assert!(validate_provider_attestation_journal_activation(false).is_ok()); irohad_main_exact_check!(eq => validate_provider_attestation_journal_activation(true), Err( "SoraFS provider-attestation journal capture is not yet activation-qualified; the concrete finalized-archive scanner, bounded store initialization, rollback-resistant time, approval signer, and authenticated inventory must be wired before enabling it" )); let startup = include_str!("main.rs") .split_once("pub(crate) async fn start_with_runtime_deps") .expect("runtime-dependency startup entry") .1; let activation_gate = startup .find("validate_provider_attestation_journal_activation") .expect("provider-attestation activation gate"); let supervisor = startup .find("let mut supervisor = Supervisor::new()") .expect("supervisor construction"); irohad_main_exact_check!(bool => activation_gate < supervisor, "an unqualified capture request must fail before any supervised child starts"); }; #[test] sync irohad_main_case_0106, "provider_ingest_archive_is_qualified_and_installed_before_runtime_startup", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fc060f21a7e929f202f8778c525ba8cad2a9df07e02fd784ca789858c4b0196d", "9e8fb79f6e51a4bc1db3ce82c94a6a182bbec476450482928c2d6d14ba6af73d", "4ac4a2e3a59a593bc0255b136438084d31cb19e8b6a409ee548246aad62c8477", 6 => { let source = include_str!("main.rs"); let adapter_preflight = source .find("let sorafs_provider_ingest_preflight = match") .expect("provider-ingest state-free adapter preflight"); let preparation = source .find("prepare_provider_ingest_finalized_archive_v1") .expect("provider-ingest archive preparation"); let sumeragi_start = source .find("let (sumeragi, child) = SumeragiStartArgs") .expect("Sumeragi startup"); irohad_main_exact_check!(bool => adapter_preflight < preparation && preparation < sumeragi_start, "external adapter preflight and archive qualification must fail closed before consensus starts"); let node_state_open = source .find( "let sorafs_node = sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps", ) .expect("embedded SoraFS durable-state startup"); let checkpoint_injection = source .find("with_provider_ingest_checkpoint_runtime") .expect("provider-ingest checkpoint injection"); irohad_main_exact_check!(bool => adapter_preflight < checkpoint_injection && checkpoint_injection < node_state_open, "provider-ingest external adapters must be qualified before the checkpoint provider can reach NodeHandle or initialize the outbox"); let provider_runtime_start = source .find("let sorafs_provider_ingest_runtime = if let Some") .expect("provider-ingest runtime startup"); irohad_main_exact_check!(bool => sumeragi_start < provider_runtime_start, "the commit-capturing archive must be installed before its runtime reader starts"); let sumeragi_wiring = &source[sumeragi_start..provider_runtime_start]; irohad_main_exact_check!(bool => sumeragi_wiring.contains("provider_ingest_finalized_archive:"), "Sumeragi startup must receive the exact prepared provider-ingest archive"); let runtime_wiring = &source[provider_runtime_start..]; irohad_main_exact_check!(bool => runtime_wiring.contains("sorafs_provider_ingest_finalized_query"), "provider ingest must consume the archive-only finalized query"); irohad_main_exact_check!(bool => runtime_wiring.contains("sorafs_provider_ingest_preflight"), "provider ingest must consume the opaque state-free preflight token"); }; #[test] sync irohad_main_case_0107, "enabled_reputation_runtime_has_no_validator_key_submitter_fallback", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0ee9a4737f2ac412cb2d1b12164e27320500e0f98fdfc6662bcab7158bc10887", "57d7cbf4375e2c5317f805457a97fdc747aa1e72aa4f9c60393790816698cdf0", "a4c7220d2b281467472f134ee035145cf2fb62e518f173607e7c9d76112b672a", 3 => { let reputation_startup = include_str!("main.rs") .split_once( "let sorafs_reputation_runtime = if let Some(reputation_config) = \
+                 sorafs_reputation_config", ) .expect("reputation startup branch") .1 .split_once("let sorafs_hedging_billing_runtime") .expect("reputation startup branch boundary") .0; irohad_main_exact_check!(bool => !reputation_startup.contains("config.common.key_pair"), "the standard launcher must never adapt the validator key into reputation authority"); irohad_main_exact_check!(bool => reputation_startup .contains("sorafs_reputation_journal_transaction_submitter_override.ok_or_else"), "enabled reputation startup must explicitly require the injected submitter"); irohad_main_exact_check!(bool => reputation_startup.contains("sorafs_reputation_journal_checkpoint_provider"), "enabled reputation startup must pass the injected monotonic journal checkpoint provider"); }; #[test] sync irohad_main_case_0108, "reputation_runtime_defers_assembly_until_archive_activation", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "34d8c91af09e5d961e3b0731d016ca5a1ee7a9cd5e1d9cb108d8c6c062f53dac", "dc96dc08e0d11f33feb218e94c986a24eb47a567a5b73415b923f785cc8488f5", "37688064a801d918e7419037a30312d030292ea751543c474b6cf76a3aa245ed", 3 => { let source = include_str!("main.rs"); let reputation_startup = source .split_once( "let sorafs_reputation_runtime = if let Some(reputation_config) = \
+                 sorafs_reputation_config", ) .expect("reputation startup branch") .1 .split_once("let sorafs_hedging_billing_runtime") .expect("reputation startup branch boundary") .0; irohad_main_exact_check!(bool => reputation_startup .contains("let reputation_archive_active = reputation_archive_activation") && reputation_startup.contains(".activation_ready()"), "reputation startup must evaluate the prepared archive activation gate"); irohad_main_exact_check!(bool => reputation_startup.contains("sorafs_reputation_runtime::start_deferred"), "an unactivated archive must use nonblocking deferred runtime assembly"); irohad_main_exact_check!(bool => reputation_startup.contains("ReputationRuntimeActivationProbeV1"), "deferred assembly must retain the exact prepared activation probe"); }; #[test] sync irohad_main_case_0109, "configured_appeal_finance_roles_have_exact_ordered_bindings", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e44f2e2b4a630e9b5c72b2650a26f1441604a7634a0f3b139d061523ca777375", "7f92542b4f117ef294d5a5557891c9cc9b0aece9e82e741a2879f8403a48ddbd", "d9d2c4a6d585c192cabdeaf73aed37b8be65e2179dce735b074cac48868eecf0", 2 => { use iroha_config::parameters::actual::{ SorafsAppealFinanceCheckpointBinding, SorafsAppealFinanceSignerBinding, }; use iroha_crypto::KeyPair; let mut config = Config::from_toml_source(TomlSource::inline(minimal_config_table())) .expect("resolve repository default config"); let signer_a = KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519) .expect("derive first appeal-finance signer"); let signer_b = KeyPair::try_from_seed(vec![0xA2; 32], Algorithm::Ed25519) .expect("derive rotated appeal-finance signer"); let checkpoint = KeyPair::try_from_seed(vec![0xA3; 32], Algorithm::Ed25519) .expect("derive independent checkpoint signer"); let appeal_finance = &mut config.torii.sorafs_appeal_finance_settlement; appeal_finance.submitter_signers = vec![ SorafsAppealFinanceSignerBinding { handle: "pkcs11:appeal-finance-a".to_owned(), authority: AccountId::new(signer_a.public_key().clone()), public_key: signer_a.public_key().clone(), revision: 7, policy_digest: [0xA7; 32], valid_from_block_height: 1, revoked_at_block_height: Some(10), }, SorafsAppealFinanceSignerBinding { handle: "pkcs11:appeal-finance-b".to_owned(), authority: AccountId::new(signer_b.public_key().clone()), public_key: signer_b.public_key().clone(), revision: 8, policy_digest: [0xA8; 32], valid_from_block_height: 10, revoked_at_block_height: None, }, ]; appeal_finance.checkpoint_provider = Some(SorafsAppealFinanceCheckpointBinding { handle: "kms:appeal-finance-checkpoint".to_owned(), public_key: checkpoint.public_key().clone(), revision: 3, policy_digest: [0xA3; 32], }); let bindings = IrohaRuntimeProviderBindingsV1::try_from_config(&config) .expect("project configured appeal-finance provider bindings"); let observed: Vec<_> = bindings .iter() .map(|binding| { ( binding.slot(), binding.handle().to_owned(), binding.revision(), binding.policy_digest(), ) }) .collect(); irohad_main_exact_check!(eq => observed, vec![ ( IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner, "pkcs11:appeal-finance-a".to_owned(), Some(7), Some([0xA7; 32]), ), ( IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner, "pkcs11:appeal-finance-b".to_owned(), Some(8), Some([0xA8; 32]), ), ( IrohaRuntimeProviderSlotV1::AppealFinanceCheckpoint, "kms:appeal-finance-checkpoint".to_owned(), Some(3), Some([0xA3; 32]), ), ]); irohad_main_exact_check!(eq => bindings .iter() .filter(|binding| { binding.slot() == IrohaRuntimeProviderSlotV1::AppealFinanceTransactionSigner }) .count(), 2, "multiple bindings for the appeal-finance signer role are intentional"); });
 
     #[test]
     fn standard_launcher_resolves_and_forwards_deployment_runtime_dependencies() {
@@ -17217,41 +14428,12 @@ mod tests {
             .expect("run_node source boundary")
             .0;
 
-        assert!(
-            run_main_source.contains(
-                "runtime_provider_registry::resolve_runtime_deps(&config,runtime_provider_registry)"
-            ),
-            "standard CLI startup must resolve the sanitized deployment registry request"
-        );
-        assert!(
-            run_main_source.contains(
-                "(!bindings.is_empty()).then(runtime_provider_broker::StockRuntimeProviderBrokerRegistryV1::new)"
-            ),
-            "the stock broker registry must be instantiated only for a non-empty binding catalog"
-        );
-        assert!(
-            run_main_source.contains(
-                "runtime_provider_registry.or_else(||{stock_runtime_provider_registry.as_ref()"
-            ),
-            "an explicitly injected deployment registry must remain authoritative"
-        );
-        assert!(
-            run_main_source.contains(
-                "rt.block_on(run_node(config,genesis,runtime_deps,musubi_publication_factory))"
-            ),
-            "standard CLI startup must forward the resolved dependency set and private publication factory"
-        );
-        assert!(
-            run_node_source.contains(
-                "Iroha::start_with_runtime_deps(config,genesis,logger,shutdown_on_panic,runtime_deps,musubi_publication_factory)"
-            ),
-            "daemon startup must consume the resolved dependency set and private publication factory"
-        );
-        assert!(
-            !run_main_source
-                .contains("letruntime_deps=IrohaRuntimeDeps::default();rt.block_on(run_node("),
-            "standard CLI startup must not replace registry output with Default"
-        );
+        irohad_main_exact_check!(bool => run_main_source.contains( "runtime_provider_registry::resolve_runtime_deps(&config,runtime_provider_registry)" ), "standard CLI startup must resolve the sanitized deployment registry request");
+        irohad_main_exact_check!(bool => run_main_source.contains( "(!bindings.is_empty()).then(runtime_provider_broker::StockRuntimeProviderBrokerRegistryV1::new)" ), "the stock broker registry must be instantiated only for a non-empty binding catalog");
+        irohad_main_exact_check!(bool => run_main_source.contains( "runtime_provider_registry.or_else(||{stock_runtime_provider_registry.as_ref()" ), "an explicitly injected deployment registry must remain authoritative");
+        irohad_main_exact_check!(bool => run_main_source.contains( "rt.block_on(run_node(config,genesis,runtime_deps,musubi_publication_factory))" ), "standard CLI startup must forward the resolved dependency set and private publication factory");
+        irohad_main_exact_check!(bool => run_node_source.contains( "Iroha::start_with_runtime_deps(config,genesis,logger,shutdown_on_panic,runtime_deps,musubi_publication_factory)" ), "daemon startup must consume the resolved dependency set and private publication factory");
+        irohad_main_exact_check!(bool => !run_main_source .contains("letruntime_deps=IrohaRuntimeDeps::default();rt.block_on(run_node("), "standard CLI startup must not replace registry output with Default");
 
         let validation = run_main_source
             .find("validate_config_offline(&config).change_context(MainError::Config)?")
@@ -17270,254 +14452,10 @@ mod tests {
         let runtime_start = run_main_source
             .find("tokio::runtime::Builder::new_multi_thread()")
             .expect("Tokio runtime construction in run_main");
-        assert!(
-            validation < binding_projection
-                && binding_projection < stock_broker
-                && stock_broker < resolution
-                && resolution < runtime_start,
-            "fixed-binding preflight must precede broker construction, and provider resolution must precede Tokio/node startup"
-        );
+        irohad_main_exact_check!(bool => validation < binding_projection && binding_projection < stock_broker && stock_broker < resolution && resolution < runtime_start, "fixed-binding preflight must precede broker construction, and provider resolution must precede Tokio/node startup");
     }
 
-    #[test]
-    fn explicit_musubi_private_factory_is_late_bound_and_supervised_fail_closed() {
-        let compact_source: String = include_str!("main.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-
-        assert!(
-            compact_source.contains("run_main(build_line,None,None)"),
-            "the stock launcher must not construct or start a private publication service"
-        );
-        assert!(
-            compact_source.contains("run_main(build_line,Some(registry),None)"),
-            "the existing custom registry launcher must preserve fail-closed publication defaults"
-        );
-        assert!(
-            compact_source.contains("run_main(build_line,None,Some(factory))"),
-            "the standalone publication launcher must not require an unrelated provider registry"
-        );
-        assert!(
-            compact_source.contains("run_main(build_line,Some(registry),Some(factory))"),
-            "the combined custom launcher must inject both deployment-owned dependencies and the late-bound publication factory"
-        );
-
-        let startup_source = compact_source
-            .split_once("pub(crate)asyncfnstart_with_runtime_deps(")
-            .expect("start_with_runtime_deps source")
-            .1
-            .split_once("fnvalidate_membership_snapshot_against_live_peers(")
-            .expect("start_with_runtime_deps source boundary")
-            .0;
-        let sorafs_node_ready = startup_source
-            .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps(")
-            .expect("SoraFS node construction");
-        let publication_context = startup_source
-            .find(
-                "musubi_publication_service::MusubiPublicationPrivateServiceContextV1::new(NetworkId::from_genesis_hash(config.genesis.expected_hash),Arc::clone(&state),Arc::clone(&queue),sorafs_node.clone())",
-            )
-            .expect("private publication context construction");
-        let torii_runtime_deps = startup_source
-            .find("letruntime_deps=iroha_torii::ToriiRuntimeDeps::new(torii_telemetry)")
-            .expect("Torii runtime dependency construction");
-        let signal_setup = startup_source
-            .find("supervisor.setup_shutdown_on_os_signals()")
-            .expect("OS signal setup");
-        let publication_start = startup_source
-            .find(
-                "musubi_publication_service::build_and_start_injected_musubi_publication_private_service_v1(musubi_publication_factory,musubi_publication_context,supervisor.shutdown_signal(),)",
-            )
-            .expect("late-bound publication service startup");
-        let publication_monitor = startup_source
-            .find("ifletSome(child)=publication_child{supervisor.monitor(child);}")
-            .expect("publication child supervision");
-        let external_signal = startup_source
-            .find("supervisor.shutdown_on_external_signal(shutdown_signal)")
-            .expect("external shutdown signal hookup");
-        assert!(
-            sorafs_node_ready < publication_context
-                && publication_context < torii_runtime_deps
-                && torii_runtime_deps < signal_setup
-                && signal_setup < publication_start
-                && publication_start < publication_monitor
-                && publication_monitor < external_signal,
-            "the private factory must receive ready daemon handles after replay, start only after fallible signal setup, and join the node supervisor"
-        );
-    }
-
-    #[test]
-    fn standard_launcher_source_forbids_six_node_key_sorafs_signer_adaptations() {
-        let compact_source: String = include_str!("main.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        for builder in [
-            "with_sorafs_stream_token_signer",
-            "with_sorafs_proof_outcome_signer",
-            "with_sorafs_repair_transaction_signer",
-            "with_sorafs_reserve_transaction_signer",
-            "with_sorafs_orderbook_transaction_signer",
-            "with_sorafs_moderation_transaction_signer",
-        ] {
-            let forbidden = [".", builder, "(Arc::new(config.common.key_pair.clone()))"].concat();
-            assert!(
-                !compact_source.contains(&forbidden),
-                "standard launcher must not adapt the node key through {builder}"
-            );
-        }
-    }
-
-    #[test]
-    fn standard_launcher_forwards_external_sorafs_runtime_dependencies() {
-        let compact_source: String = include_str!("main.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        for (field, builder) in [
-            (
-                "sorafs_appeal_finance_checkpoint_runtime",
-                "with_sorafs_appeal_finance_checkpoint_runtime",
-            ),
-            (
-                "sorafs_evidence_viewer_webauthn",
-                "with_sorafs_evidence_viewer_webauthn",
-            ),
-            (
-                "sorafs_moderation_panel_notification",
-                "with_sorafs_moderation_panel_notification",
-            ),
-            (
-                "sorafs_moderation_panel_notification_archive",
-                "with_sorafs_moderation_panel_notification_archive",
-            ),
-            (
-                "sorafs_evidence_viewer_grants",
-                "with_sorafs_evidence_viewer_grants",
-            ),
-            (
-                "sorafs_evidence_viewer_receipt_signer",
-                "with_sorafs_evidence_viewer_receipt_signer",
-            ),
-            (
-                "sorafs_evidence_viewer_erasure",
-                "with_sorafs_evidence_viewer_erasure",
-            ),
-            (
-                "sorafs_evidence_viewer_checkpoint_store",
-                "with_sorafs_evidence_viewer_checkpoint_store",
-            ),
-            (
-                "sorafs_evidence_viewer_compaction_archive",
-                "with_sorafs_evidence_viewer_compaction_archive",
-            ),
-            (
-                "sorafs_evidence_viewer_transparency_publisher",
-                "with_sorafs_evidence_viewer_transparency_publisher",
-            ),
-            (
-                "sorafs_gateway_acme_client",
-                "with_sorafs_gateway_acme_client",
-            ),
-            (
-                "sorafs_gateway_compliance_feed_transport",
-                "with_sorafs_gateway_compliance_feed_transport",
-            ),
-        ] {
-            let clone_from_external = ["runtime_deps.", field, ".clone()"].concat();
-            let forward_to_torii = [".", builder, "("].concat();
-            assert!(
-                compact_source.contains(&clone_from_external),
-                "standard launcher must clone external dependency `{field}` before Torii dependency assembly"
-            );
-            assert!(
-                compact_source.contains(&forward_to_torii),
-                "standard launcher must forward `{field}` through `{builder}`"
-            );
-        }
-        assert!(
-            compact_source.contains("runtime_deps.sorafs_pop_credential_provider_registry.clone()"),
-            "standard launcher must clone the deployment-owned PoP provider registry"
-        );
-        assert!(
-            compact_source.contains("sorafs_pop_runtime::build("),
-            "standard launcher must build the config-bound PoP runtime"
-        );
-        assert!(
-            compact_source.contains(".with_sorafs_pop_credentials("),
-            "standard launcher must forward only the qualified PoP runtime to Torii"
-        );
-        let forbidden_gateway_fallback =
-            ["ProductionGatewayComplianceFeedTransport", "::try_new"].concat();
-        assert!(
-            !compact_source.contains(&forbidden_gateway_fallback),
-            "standard launcher must not replace a missing deployment-owned compliance transport with an in-process fallback"
-        );
-        assert!(
-            compact_source.contains(
-                "enabledSoraFSgatewaycompliancerequirestheexactdeployment-ownedauthenticatedfeedtransport"
-            ),
-            "enabled gateway compliance must fail before Torii startup when its deployment transport is absent"
-        );
-        assert!(
-            compact_source.contains(
-                "configuredSoraFSgatewayACMEautomationrequirestheexactdeployment-ownedACMEclient"
-            ),
-            "configured ACME automation must fail before Torii startup when its deployment client is absent"
-        );
-        assert!(
-            compact_source
-                .contains("disabledSoraFSgatewaycompliancerejectsanunexpectedfeedtransport"),
-            "disabled gateway compliance must reject an injected transport"
-        );
-        assert!(
-            compact_source
-                .contains("unconfiguredSoraFSgatewayACMEautomationrejectsanunexpectedclient"),
-            "unconfigured ACME automation must reject an injected client"
-        );
-    }
-
-    #[test]
-    fn standard_launcher_forwards_and_supervises_por_replay_archival() {
-        let compact_source: String = include_str!("main.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        let clone = compact_source
-            .find("runtime_deps.sorafs_por_finalized_replay_archive.clone()")
-            .expect("launcher clones the deployment-owned PoR replay archive");
-        let inject = compact_source
-            .find(".with_por_finalized_replay_archive(Arc::clone(archive))")
-            .expect("launcher injects the archive into NodeRuntimeDeps");
-        let node = compact_source
-            .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps(")
-            .expect("launcher constructs the archive-aware node");
-        let reputation = compact_source
-            .find("letsorafs_reputation_runtime=ifletSome(reputation_config)")
-            .expect("launcher starts the committed reputation runtime");
-        let worker = compact_source
-            .find("sorafs_por_replay_archive_runtime::start(")
-            .expect("launcher starts the supervised reconciliation/compaction worker");
-        let reputation_only_worker = compact_source
-            .find("sorafs_por_replay_archive_runtime::start_reputation_reconciliation(")
-            .expect("launcher starts PoR reputation reconciliation without optional archival");
-
-        assert!(
-            clone < inject
-                && inject < node
-                && node < reputation
-                && reputation < worker
-                && reputation < reputation_only_worker,
-            "the exact archive must enter the node before routes are built, and bounded compaction must start only after durable reputation admission"
-        );
-        assert!(compact_source.contains(
-            "dynsorafs_node::reputation::runtime::ReputationNativeOutcomeAdmissionApiV1"
-        ));
-        assert!(
-            compact_source.contains("reputation_config.poll_interval,reputation_config.page_items"),
-            "the reputation-only callback worker must use validated bounded runtime policy"
-        );
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0110, "explicit_musubi_private_factory_is_late_bound_and_supervised_fail_closed", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3d17763f5c6f79e0b8a86db4ad8ebe06d7be5f5f79b13d1d323934e5544959e2", "5019aba4f7633f15d465827953824551c892568c25c06f0b24c35d64ef2facd1", "2cc9f3b9844411acc80a00eeab2e5e5e5f6e4781b819e6b9ec5f6cee0f9fd370", 5 => { let compact_source: String = include_str!("main.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); irohad_main_exact_check!(bool => compact_source.contains("run_main(build_line,None,None)"), "the stock launcher must not construct or start a private publication service"); irohad_main_exact_check!(bool => compact_source.contains("run_main(build_line,Some(registry),None)"), "the existing custom registry launcher must preserve fail-closed publication defaults"); irohad_main_exact_check!(bool => compact_source.contains("run_main(build_line,None,Some(factory))"), "the standalone publication launcher must not require an unrelated provider registry"); irohad_main_exact_check!(bool => compact_source.contains("run_main(build_line,Some(registry),Some(factory))"), "the combined custom launcher must inject both deployment-owned dependencies and the late-bound publication factory"); let startup_source = compact_source .split_once("pub(crate)asyncfnstart_with_runtime_deps(") .expect("start_with_runtime_deps source") .1 .split_once("fnvalidate_membership_snapshot_against_live_peers(") .expect("start_with_runtime_deps source boundary") .0; let sorafs_node_ready = startup_source .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps(") .expect("SoraFS node construction"); let publication_context = startup_source .find( "musubi_publication_service::MusubiPublicationPrivateServiceContextV1::new(NetworkId::from_genesis_hash(config.genesis.expected_hash),Arc::clone(&state),Arc::clone(&queue),sorafs_node.clone())", ) .expect("private publication context construction"); let torii_runtime_deps = startup_source .find("letruntime_deps=iroha_torii::ToriiRuntimeDeps::new(torii_telemetry)") .expect("Torii runtime dependency construction"); let signal_setup = startup_source .find("supervisor.setup_shutdown_on_os_signals()") .expect("OS signal setup"); let publication_start = startup_source .find( "musubi_publication_service::build_and_start_injected_musubi_publication_private_service_v1(musubi_publication_factory,musubi_publication_context,supervisor.shutdown_signal(),)", ) .expect("late-bound publication service startup"); let publication_monitor = startup_source .find("ifletSome(child)=publication_child{supervisor.monitor(child);}") .expect("publication child supervision"); let external_signal = startup_source .find("supervisor.shutdown_on_external_signal(shutdown_signal)") .expect("external shutdown signal hookup"); irohad_main_exact_check!(bool => sorafs_node_ready < publication_context && publication_context < torii_runtime_deps && torii_runtime_deps < signal_setup && signal_setup < publication_start && publication_start < publication_monitor && publication_monitor < external_signal, "the private factory must receive ready daemon handles after replay, start only after fallible signal setup, and join the node supervisor"); }; #[test] sync irohad_main_case_0111, "standard_launcher_source_forbids_six_node_key_sorafs_signer_adaptations", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e1bdd4ee3262a4e4c3a1231d928a5e3289efc606bbc812e9fe2981fe557fc4ed", "9225e1a8f2499fa1c2b936bc8fdafb479fd9a7a75d382ca32f965b27488dd338", "140b5aaec46efd20a2ad3e9ca7ac88f713cf26f60d6b16c44b2a169f2b7cad4e", 1 => { let compact_source: String = include_str!("main.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); for builder in [ "with_sorafs_stream_token_signer", "with_sorafs_proof_outcome_signer", "with_sorafs_repair_transaction_signer", "with_sorafs_reserve_transaction_signer", "with_sorafs_orderbook_transaction_signer", "with_sorafs_moderation_transaction_signer", ] { let forbidden = [".", builder, "(Arc::new(config.common.key_pair.clone()))"].concat(); irohad_main_exact_check!(bool => !compact_source.contains(&forbidden), "standard launcher must not adapt the node key through {builder}"); } }; #[test] sync irohad_main_case_0112, "standard_launcher_forwards_external_sorafs_runtime_dependencies", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0424f0c4012bd9393099d51735e87f06a4eb22b614d253fca90f0f5058b7adb0", "edd183a4a85bf9b83bd08331966c96a38b3246aa21bebd97d58c41e122d57e96", "355b691601cf1a0b9d495fcb6546aa45bf83cf763401ab594940c4e9502aa3a0", 10 => { let compact_source: String = include_str!("main.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); for (field, builder) in [ ( "sorafs_appeal_finance_checkpoint_runtime", "with_sorafs_appeal_finance_checkpoint_runtime", ), ( "sorafs_evidence_viewer_webauthn", "with_sorafs_evidence_viewer_webauthn", ), ( "sorafs_moderation_panel_notification", "with_sorafs_moderation_panel_notification", ), ( "sorafs_moderation_panel_notification_archive", "with_sorafs_moderation_panel_notification_archive", ), ( "sorafs_evidence_viewer_grants", "with_sorafs_evidence_viewer_grants", ), ( "sorafs_evidence_viewer_receipt_signer", "with_sorafs_evidence_viewer_receipt_signer", ), ( "sorafs_evidence_viewer_erasure", "with_sorafs_evidence_viewer_erasure", ), ( "sorafs_evidence_viewer_checkpoint_store", "with_sorafs_evidence_viewer_checkpoint_store", ), ( "sorafs_evidence_viewer_compaction_archive", "with_sorafs_evidence_viewer_compaction_archive", ), ( "sorafs_evidence_viewer_transparency_publisher", "with_sorafs_evidence_viewer_transparency_publisher", ), ( "sorafs_gateway_acme_client", "with_sorafs_gateway_acme_client", ), ( "sorafs_gateway_compliance_feed_transport", "with_sorafs_gateway_compliance_feed_transport", ), ] { let clone_from_external = ["runtime_deps.", field, ".clone()"].concat(); let forward_to_torii = [".", builder, "("].concat(); irohad_main_exact_check!(bool => compact_source.contains(&clone_from_external), "standard launcher must clone external dependency `{field}` before Torii dependency assembly"); irohad_main_exact_check!(bool => compact_source.contains(&forward_to_torii), "standard launcher must forward `{field}` through `{builder}`"); } irohad_main_exact_check!(bool => compact_source.contains("runtime_deps.sorafs_pop_credential_provider_registry.clone()"), "standard launcher must clone the deployment-owned PoP provider registry"); irohad_main_exact_check!(bool => compact_source.contains("sorafs_pop_runtime::build("), "standard launcher must build the config-bound PoP runtime"); irohad_main_exact_check!(bool => compact_source.contains(".with_sorafs_pop_credentials("), "standard launcher must forward only the qualified PoP runtime to Torii"); let forbidden_gateway_fallback = ["ProductionGatewayComplianceFeedTransport", "::try_new"].concat(); irohad_main_exact_check!(bool => !compact_source.contains(&forbidden_gateway_fallback), "standard launcher must not replace a missing deployment-owned compliance transport with an in-process fallback"); irohad_main_exact_check!(bool => compact_source.contains( "enabledSoraFSgatewaycompliancerequirestheexactdeployment-ownedauthenticatedfeedtransport" ), "enabled gateway compliance must fail before Torii startup when its deployment transport is absent"); irohad_main_exact_check!(bool => compact_source.contains( "configuredSoraFSgatewayACMEautomationrequirestheexactdeployment-ownedACMEclient" ), "configured ACME automation must fail before Torii startup when its deployment client is absent"); irohad_main_exact_check!(bool => compact_source .contains("disabledSoraFSgatewaycompliancerejectsanunexpectedfeedtransport"), "disabled gateway compliance must reject an injected transport"); irohad_main_exact_check!(bool => compact_source .contains("unconfiguredSoraFSgatewayACMEautomationrejectsanunexpectedclient"), "unconfigured ACME automation must reject an injected client"); }; #[test] sync irohad_main_case_0113, "standard_launcher_forwards_and_supervises_por_replay_archival", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8e05db5f7cba5353b5b65b3fe16879b0d4cffd80b58da931d0b76b75010aca57", "ccd04294f68fb80d7745e6d330b9a59bffa491b151f702e41bb5165a5c43d1dc", "19ab1fb16d328d2891b54c75474f9fa83fe4a0bbe836a563f62cd99d51a930b8", 3 => { let compact_source: String = include_str!("main.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); let clone = compact_source .find("runtime_deps.sorafs_por_finalized_replay_archive.clone()") .expect("launcher clones the deployment-owned PoR replay archive"); let inject = compact_source .find(".with_por_finalized_replay_archive(Arc::clone(archive))") .expect("launcher injects the archive into NodeRuntimeDeps"); let node = compact_source .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps(") .expect("launcher constructs the archive-aware node"); let reputation = compact_source .find("letsorafs_reputation_runtime=ifletSome(reputation_config)") .expect("launcher starts the committed reputation runtime"); let worker = compact_source .find("sorafs_por_replay_archive_runtime::start(") .expect("launcher starts the supervised reconciliation/compaction worker"); let reputation_only_worker = compact_source .find("sorafs_por_replay_archive_runtime::start_reputation_reconciliation(") .expect("launcher starts PoR reputation reconciliation without optional archival"); irohad_main_exact_check!(bool => clone < inject && inject < node && node < reputation && reputation < worker && reputation < reputation_only_worker, "the exact archive must enter the node before routes are built, and bounded compaction must start only after durable reputation admission"); irohad_main_exact_check!(bool => compact_source.contains( "dynsorafs_node::reputation::runtime::ReputationNativeOutcomeAdmissionApiV1" )); irohad_main_exact_check!(bool => compact_source.contains("reputation_config.poll_interval,reputation_config.page_items"), "the reputation-only callback worker must use validated bounded runtime policy"); });
 
     #[test]
     fn standard_launcher_forwards_both_fenced_privacy_roles_to_the_node() {
@@ -17539,10 +14477,7 @@ mod tests {
             "sorafs_governance_dag_signer",
             "sorafs_governance_dag_checkpoint_store",
         ] {
-            assert!(
-                compact_source.contains(&["runtime_deps.", field, ".clone()"].concat()),
-                "standard launcher must clone deployment-owned `{field}`"
-            );
+            irohad_main_exact_check!(bool => compact_source.contains(&["runtime_deps.", field, ".clone()"].concat()), "standard launcher must clone deployment-owned `{field}`");
         }
         let writer = compact_source
             .find(".with_fenced_transparency_publisher(Arc::clone(publisher))")
@@ -17559,13 +14494,7 @@ mod tests {
         let node = compact_source
             .find("sorafs_node::NodeHandle::try_new_with_policies_and_runtime_deps(")
             .expect("launcher constructs the embedded SoraFS node");
-        assert!(
-            writer < reader
-                && reader < signer
-                && signer < checkpoint_store
-                && checkpoint_store < node,
-            "the fused privacy role pair, signed Governance publisher, and sealed producer store must enter NodeRuntimeDeps before node construction"
-        );
+        irohad_main_exact_check!(bool => writer < reader && reader < signer && signer < checkpoint_store && checkpoint_store < node, "the fused privacy role pair, signed Governance publisher, and sealed producer store must enter NodeRuntimeDeps before node construction");
         let torii_deps = compact_source
             .find("let runtime_deps=iroha_torii::ToriiRuntimeDeps::new(")
             .expect("launcher assembles Torii dependencies");
@@ -17573,11 +14502,7 @@ mod tests {
             .find("let torii=Torii::new_with_handle(")
             .map(|offset| torii_deps + offset)
             .expect("launcher constructs Torii");
-        assert!(
-            !compact_source[torii_deps..torii_start]
-                .contains("with_sorafs_governance_dag_checkpoint_store"),
-            "irohad must retain the raw producer checkpoint store inside its prebuilt node instead of injecting it into Torii a second time"
-        );
+        irohad_main_exact_check!(bool => !compact_source[torii_deps..torii_start] .contains("with_sorafs_governance_dag_checkpoint_store"), "irohad must retain the raw producer checkpoint store inside its prebuilt node instead of injecting it into Torii a second time");
     }
 
     include!("main/governance_dag_launcher_tests.rs");
@@ -17599,243 +14524,34 @@ mod tests {
         let start = compact_source
             .find("Kura::start(kura.clone(),supervisor.shutdown_signal())")
             .expect("standard launcher starts Kura");
-        assert!(
-            construct < bind && bind < start,
-            "Kura eviction authority must bind the configured local PeerId exactly once before its runtime starts"
-        );
+        irohad_main_exact_check!(bool => construct < bind && bind < start, "Kura eviction authority must bind the configured local PeerId exactly once before its runtime starts");
     }
 
-    #[test]
-    fn standard_launcher_pop_runtime_uses_only_config_and_the_injected_registry() {
-        let compact_source: String = include_str!("main.rs")
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        let corridor = compact_source
-            .split_once("letsorafs_pop_credentials=sorafs_pop_runtime::build(")
-            .map(|(_, suffix)| suffix)
-            .expect("standard launcher must build the PoP runtime");
-        let corridor = corridor
-            .split_once("//Logdetailedbacktraces")
-            .map(|(corridor, _)| corridor)
-            .expect("PoP startup corridor must end before daemon subsystem startup");
-        assert!(
-            corridor.starts_with(
-                "config.torii.sorafs_storage.pop_credentials.as_ref(),runtime_deps.sorafs_pop_credential_provider_registry.clone(),)"
-            ),
-            "PoP startup must use only public config and the injected registry"
-        );
-        for forbidden in [
-            "config.common.key_pair",
-            "private_key",
-            "std::env",
-            "env::",
-            "std::fs",
-            "fs::",
-            "SystemTime",
-            "PopCredentialRuntimeSecretsV1",
-            "PopCredentialToriiRuntimeV1::open",
-        ] {
-            assert!(
-                !corridor.contains(forbidden),
-                "standard PoP startup corridor must not contain `{forbidden}`"
-            );
-        }
-    }
+    irohad_main_logical_cases!(#[test] sync irohad_main_case_0114, "standard_launcher_pop_runtime_uses_only_config_and_the_injected_registry", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0e513075082f4bc98239c70b18328db78ca028d45272f991c3ec32d047bcfad2", "79ebbe422f1d0527954c91691ef67a8d867bc7266fa57081504f26704dfe8a7a", "11c642d5b263a52973d960a0e0a1047f783dc7795d05ada4af030319bd6a96d1", 2 => { let compact_source: String = include_str!("main.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); let corridor = compact_source .split_once("letsorafs_pop_credentials=sorafs_pop_runtime::build(") .map(|(_, suffix)| suffix) .expect("standard launcher must build the PoP runtime"); let corridor = corridor .split_once("//Logdetailedbacktraces") .map(|(corridor, _)| corridor) .expect("PoP startup corridor must end before daemon subsystem startup"); irohad_main_exact_check!(bool => corridor.starts_with( "config.torii.sorafs_storage.pop_credentials.as_ref(),runtime_deps.sorafs_pop_credential_provider_registry.clone(),)" ), "PoP startup must use only public config and the injected registry"); for forbidden in [ "config.common.key_pair", "private_key", "std::env", "env::", "std::fs", "fs::", "SystemTime", "PopCredentialRuntimeSecretsV1", "PopCredentialToriiRuntimeV1::open", ] { irohad_main_exact_check!(bool => !corridor.contains(forbidden), "standard PoP startup corridor must not contain `{forbidden}`"); } });
 
     mod scheduler_banner {
         use super::*;
 
-        #[test]
-        fn formats_core_count() {
-            assert_eq!(scheduler_banner_line(1), "Using 1 core");
-            assert_eq!(scheduler_banner_line(4), "Using 4 cores");
-        }
-
-        #[test]
-        fn clamps_zero_to_one_core() {
-            assert_eq!(scheduler_banner_line(0), "Using 1 core");
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0115, "formats_core_count", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc2f8443a1d2f858579fa8416220322c7b3f852286eb841c5a069489e0cbab0e", "274c0a9c959703681bab953fb9964b326b17b8e3b0a8ec1bebc39ee1bc532a68", "ac93d16f311107c2874393abbf9115d701933030c83c6a56985bf9c555e9c6a4", 2 => { assert_eq!(scheduler_banner_line(1), "Using 1 core"); assert_eq!(scheduler_banner_line(4), "Using 4 cores"); }; #[test] sync irohad_main_case_0116, "clamps_zero_to_one_core", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f160d43d26869307871c3a12bd823a813732889a8f591e564039e93ceff56716", "c89272e96435ad1ecf8e1cd8d3840e8b126488ecb28d6564eff8c979a8f635aa", "8acf9e2741a4b35969459a4927b6b790d02c086f61abbf6a5b9da7d39ff72c65", 1 => { assert_eq!(scheduler_banner_line(0), "Using 1 core"); });
     }
 
     mod replay_startup_config {
         use super::*;
 
-        #[test]
-        fn installs_actual_zk_and_settlement_config_before_kura_replay() {
-            let config_table = toml::toml! {
-                chain = "00000000-0000-0000-0000-000000000000"
-                public_key = "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2"
-                private_key = "8926201CA347641228C3B79AA43839DEDC85FA51C0E8B9B6A00F6B0D6B0423E902973F"
-
-                [network]
-                address = "addr:127.0.0.1:1337#8F78"
-                public_address = "addr:127.0.0.1:1337#8F78"
-
-                [genesis]
-                public_key = "ed01204164BF554923ECE1FD412D241036D863A6AE430476C898248B8237D77534CFC4"
-                file = "./genesis.signed.nrt"
-                expected_hash = "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-
-                [streaming]
-                identity_public_key = "ed01208BA62848CF767D72E7F7F4B9D2D7BA07FEE33760F79ABE5597A51520E292A0CB"
-                identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544168B6CB894F84F"
-
-                [torii]
-                address = "addr:127.0.0.1:8080#8942"
-            };
-            let mut config = ConfigReader::new()
-                .with_toml_source(TomlSource::inline(config_table))
-                .read_and_complete::<UserConfig>()
-                .expect("sample config should be readable")
-                .parse()
-                .expect("sample config should parse");
-            config.zk.sccp.max_pending_outbound_messages =
-                std::num::NonZeroU64::new(7).expect("nonzero message cap");
-            config.zk.sccp.max_pending_outbound_payload_bytes =
-                std::num::NonZeroU64::new(11).expect("nonzero byte cap");
-            let offline_asset_definition_id = AssetDefinitionId::derive_from_components(
-                iroha_data_model::domain::DomainId::try_new("boi", "is")
-                    .expect("offline asset domain"),
-                "ds".parse().expect("offline asset name"),
-            );
-            let offline_escrow_account_id = iroha_test_samples::ALICE_ID.clone();
-            config.settlement.offline.escrow_accounts.insert(
-                offline_asset_definition_id.clone(),
-                offline_escrow_account_id.clone(),
-            );
-
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let mut state = State::new_for_testing(World::new(), kura, query);
-
-            install_zk_config_before_kura_replay(&mut state, &config)
-                .expect("fresh state accepts actual ZK configuration");
-            apply_state_runtime_config_before_snapshot_auth(&mut state, &config);
-
-            let installed = state.zk_snapshot();
-            assert_eq!(
-                installed.sccp.max_pending_outbound_messages,
-                config.zk.sccp.max_pending_outbound_messages
-            );
-            assert_eq!(
-                installed.sccp.max_pending_outbound_payload_bytes,
-                config.zk.sccp.max_pending_outbound_payload_bytes
-            );
-            assert_eq!(
-                state
-                    .settlement()
-                    .offline
-                    .escrow_accounts
-                    .get(&offline_asset_definition_id),
-                Some(&offline_escrow_account_id),
-                "the exact offline escrow catalog must be installed before Kura replay",
-            );
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0117, "installs_actual_zk_and_settlement_config_before_kura_replay", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1dbe6a3bd1e9802f5742777e63b6a8be85f305910be3cd0799eb3645575164c8", "728c5264df1eeaadab35bda4f20dbb6bbcab9d6f8b25713862972b781c329bef", "026782b75a71c72e0cb1903ee25521a1bb4cc793ab149dd7363f14c8764fdd95", 3 => { let config_table = toml::toml! { chain = "00000000-0000-0000-0000-000000000000" public_key = "ea01309060D021340617E9554CCBC2CF3CC3DB922A9BA323ABDF7C271FCC6EF69BE7A8DEBCA7D9E96C0F0089ABA22CDAADE4A2" private_key = "8926201CA347641228C3B79AA43839DEDC85FA51C0E8B9B6A00F6B0D6B0423E902973F" [network] address = "addr:127.0.0.1:1337#8F78" public_address = "addr:127.0.0.1:1337#8F78" [genesis] public_key = "ed01204164BF554923ECE1FD412D241036D863A6AE430476C898248B8237D77534CFC4" file = "./genesis.signed.nrt" expected_hash = "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E" [streaming] identity_public_key = "ed01208BA62848CF767D72E7F7F4B9D2D7BA07FEE33760F79ABE5597A51520E292A0CB" identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544168B6CB894F84F" [torii] address = "addr:127.0.0.1:8080#8942" }; let mut config = ConfigReader::new() .with_toml_source(TomlSource::inline(config_table)) .read_and_complete::<UserConfig>() .expect("sample config should be readable") .parse() .expect("sample config should parse"); config.zk.sccp.max_pending_outbound_messages = std::num::NonZeroU64::new(7).expect("nonzero message cap"); config.zk.sccp.max_pending_outbound_payload_bytes = std::num::NonZeroU64::new(11).expect("nonzero byte cap"); let offline_asset_definition_id = AssetDefinitionId::derive_from_components( iroha_data_model::domain::DomainId::try_new("boi", "is") .expect("offline asset domain"), "ds".parse().expect("offline asset name"), ); let offline_escrow_account_id = iroha_test_samples::ALICE_ID.clone(); config.settlement.offline.escrow_accounts.insert( offline_asset_definition_id.clone(), offline_escrow_account_id.clone(), ); let kura = Kura::blank_kura_for_testing(); let query = LiveQueryStore::start_test(); let mut state = State::new_for_testing(World::new(), kura, query); install_zk_config_before_kura_replay(&mut state, &config) .expect("fresh state accepts actual ZK configuration"); apply_state_runtime_config_before_snapshot_auth(&mut state, &config); let installed = state.zk_snapshot(); irohad_main_exact_check!(eq => installed.sccp.max_pending_outbound_messages, config.zk.sccp.max_pending_outbound_messages); irohad_main_exact_check!(eq => installed.sccp.max_pending_outbound_payload_bytes, config.zk.sccp.max_pending_outbound_payload_bytes); irohad_main_exact_check!(eq => state .settlement() .offline .escrow_accounts .get(&offline_asset_definition_id), Some(&offline_escrow_account_id), "the exact offline escrow catalog must be installed before Kura replay",); });
     }
 
     mod fastpq_overrides {
         use super::*;
         use iroha_config::parameters::actual::{Fastpq, FastpqExecutionMode, FastpqPoseidonMode};
 
-        #[test]
-        fn maps_metal_overrides_from_config() {
-            let cfg = Fastpq {
-                execution_mode: FastpqExecutionMode::Cpu,
-                poseidon_mode: FastpqPoseidonMode::Cpu,
-                proof_sidecar_queue_cap:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
-                proof_sidecar_max_bytes:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES,
-                proof_sidecar_max_retries:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES,
-                device_class: None,
-                chip_family: None,
-                gpu_kind: None,
-                metal_queue_fanout: None,
-                metal_queue_column_threshold: None,
-                metal_max_in_flight: Some(8),
-                metal_threadgroup_width: Some(128),
-                metal_trace: true,
-                metal_debug_enum: true,
-                metal_debug_fused: false,
-            };
-
-            let overrides = fastpq_metal_overrides_from_config(&cfg);
-            assert_eq!(overrides.max_in_flight, Some(8));
-            assert_eq!(overrides.threadgroup_size, Some(128));
-            assert!(overrides.dispatch_trace);
-            assert!(overrides.debug_enum);
-            assert!(!overrides.debug_fused);
-        }
-
-        #[cfg(feature = "fastpq-gpu")]
-        #[test]
-        fn poseidon_word_preflight_respects_fastpq_config() {
-            let mut cfg = Fastpq {
-                execution_mode: FastpqExecutionMode::Cpu,
-                poseidon_mode: FastpqPoseidonMode::Cpu,
-                proof_sidecar_queue_cap:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
-                proof_sidecar_max_bytes:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES,
-                proof_sidecar_max_retries:
-                    iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES,
-                device_class: None,
-                chip_family: None,
-                gpu_kind: None,
-                metal_queue_fanout: None,
-                metal_queue_column_threshold: None,
-                metal_max_in_flight: None,
-                metal_threadgroup_width: None,
-                metal_trace: false,
-                metal_debug_enum: false,
-                metal_debug_fused: false,
-            };
-
-            assert!(!fastpq_poseidon_word_preflight_enabled(&cfg));
-            cfg.poseidon_mode = FastpqPoseidonMode::Gpu;
-            assert!(fastpq_poseidon_word_preflight_enabled(&cfg));
-            cfg.poseidon_mode = FastpqPoseidonMode::Cpu;
-            assert!(!fastpq_poseidon_word_preflight_enabled(&cfg));
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0118, "maps_metal_overrides_from_config", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e4c4c3d6c8af94abaec36f43e235e268c6fafc88578db034842c5dc2a704b17b", "7938cdcdd274b75d6142e380d1a6a0dd7b225a680da54177d1e1b8f27a41c69e", "bc3aa831a9841afd98cf73ced200361762a0e967a2919192ea335b7416fadbc7", 5 => { let cfg = Fastpq { execution_mode: FastpqExecutionMode::Cpu, poseidon_mode: FastpqPoseidonMode::Cpu, proof_sidecar_queue_cap: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP, proof_sidecar_max_bytes: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES, proof_sidecar_max_retries: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES, device_class: None, chip_family: None, gpu_kind: None, metal_queue_fanout: None, metal_queue_column_threshold: None, metal_max_in_flight: Some(8), metal_threadgroup_width: Some(128), metal_trace: true, metal_debug_enum: true, metal_debug_fused: false, }; let overrides = fastpq_metal_overrides_from_config(&cfg); assert_eq!(overrides.max_in_flight, Some(8)); assert_eq!(overrides.threadgroup_size, Some(128)); assert!(overrides.dispatch_trace); assert!(overrides.debug_enum); assert!(!overrides.debug_fused); }; #[cfg(feature = "fastpq-gpu")] #[test] sync irohad_main_case_0119, "poseidon_word_preflight_respects_fastpq_config", "main.rs", "sync", "861d7e5e1115f877ebe587d01ef2e5297a3db55d410616ec88149abad774cf47", "6d89f85c1a74e63db40802dfb80000d238deef3214fa3f1a2916fbc1d267049a", "b2e01d81014f32f288f5390247d6f3192fa63f96eba61dd764ef83e1839e598c", "477927be552a581d3e74cef7c5b6f3765a6f22538c4e9e191522d1dd13ee8bb7", 3 => { let mut cfg = Fastpq { execution_mode: FastpqExecutionMode::Cpu, poseidon_mode: FastpqPoseidonMode::Cpu, proof_sidecar_queue_cap: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP, proof_sidecar_max_bytes: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES, proof_sidecar_max_retries: iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES, device_class: None, chip_family: None, gpu_kind: None, metal_queue_fanout: None, metal_queue_column_threshold: None, metal_max_in_flight: None, metal_threadgroup_width: None, metal_trace: false, metal_debug_enum: false, metal_debug_fused: false, }; assert!(!fastpq_poseidon_word_preflight_enabled(&cfg)); cfg.poseidon_mode = FastpqPoseidonMode::Gpu; assert!(fastpq_poseidon_word_preflight_enabled(&cfg)); cfg.poseidon_mode = FastpqPoseidonMode::Cpu; assert!(!fastpq_poseidon_word_preflight_enabled(&cfg)); });
     }
 
     mod torii_receipt_signer_selection {
         use super::*;
 
-        #[test]
-        fn default_is_stable_and_domain_separated_from_node_identity() {
-            let node = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-            let first = torii_receipt_signer_or_derived(None, &node)
-                .expect("checked receipt signer derivation should succeed");
-            let second = torii_receipt_signer_or_derived(None, &node)
-                .expect("checked receipt signer derivation should be repeatable");
-            assert_eq!(first.algorithm(), Algorithm::Secp256k1);
-            assert_eq!(first.public_key(), second.public_key());
-            assert_ne!(first.public_key(), node.public_key());
-        }
-
-        #[test]
-        fn different_node_identities_derive_different_receipt_signers() {
-            let first_node = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-            let second_node = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-            let first = torii_receipt_signer_or_derived(None, &first_node)
-                .expect("first checked receipt signer derivation should succeed");
-            let second = torii_receipt_signer_or_derived(None, &second_node)
-                .expect("second checked receipt signer derivation should succeed");
-            assert_ne!(first.public_key(), second.public_key());
-        }
-
-        #[test]
-        fn preserves_configured_receipt_signer() {
-            let configured = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-            let unrelated_node = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-            let signer = torii_receipt_signer_or_derived(Some(configured.clone()), &unrelated_node)
-                .expect("configured receipt signer should not require derivation");
-            assert_eq!(signer.public_key(), configured.public_key());
-            assert_eq!(signer.algorithm(), Algorithm::Ed25519);
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0120, "default_is_stable_and_domain_separated_from_node_identity", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0a4f6af5ed586f691944e3cab5bdf571379e5f0a3908ff2d055e30ec766b2e74", "ced91fcaef8386b69e338e8b4eb4099923b852e72c22d131eb2f472408cbc6a6", "f3b1157ba67e003e6e9d4dbbf9f54e4eaef9a0974318c178eba23be2f891fd02", 3 => { let node = KeyPair::random_with_algorithm(Algorithm::Ed25519); let first = torii_receipt_signer_or_derived(None, &node) .expect("checked receipt signer derivation should succeed"); let second = torii_receipt_signer_or_derived(None, &node) .expect("checked receipt signer derivation should be repeatable"); assert_eq!(first.algorithm(), Algorithm::Secp256k1); assert_eq!(first.public_key(), second.public_key()); assert_ne!(first.public_key(), node.public_key()); }; #[test] sync irohad_main_case_0121, "different_node_identities_derive_different_receipt_signers", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "31493bf97774def7cafe256f825a584ec1119fd78bba81d1d2659322d5f3a955", "db1f7f70909706b6b9355212fa16c28822a0f12763ece7f788c3efd66f079dab", "dba3cf8c070974a224738fd1066a33359ff10d6d374689b41f9467c34807c27c", 1 => { let first_node = KeyPair::random_with_algorithm(Algorithm::Ed25519); let second_node = KeyPair::random_with_algorithm(Algorithm::Ed25519); let first = torii_receipt_signer_or_derived(None, &first_node) .expect("first checked receipt signer derivation should succeed"); let second = torii_receipt_signer_or_derived(None, &second_node) .expect("second checked receipt signer derivation should succeed"); assert_ne!(first.public_key(), second.public_key()); }; #[test] sync irohad_main_case_0122, "preserves_configured_receipt_signer", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "be9036c68f44f99d5aef314221db3b4deec89448919106ea5b5116381e33b54f", "483b148b756851c7addcf5ebb324c2c3a22099e4036b4c8b6af581f5632344f9", "4a753cda1ece8b56d88a8416a2197084106b1f97ae3d214f809e95b79227c785", 2 => { let configured = KeyPair::random_with_algorithm(Algorithm::Ed25519); let unrelated_node = KeyPair::random_with_algorithm(Algorithm::Ed25519); let signer = torii_receipt_signer_or_derived(Some(configured.clone()), &unrelated_node) .expect("configured receipt signer should not require derivation"); assert_eq!(signer.public_key(), configured.public_key()); assert_eq!(signer.algorithm(), Algorithm::Ed25519); });
     }
 
     mod relay_ingress {
@@ -17849,46 +14565,7 @@ mod tests {
         use iroha_crypto::Hash;
         use iroha_data_model::nexus::{DataSpaceId, LaneId};
 
-        #[test]
-        fn torii_proxy_frames_are_not_low_priority() {
-            let route = ToriiRouteHintV1 {
-                lane_id: LaneId::new(0),
-                dataspace_id: DataSpaceId::new(0),
-            };
-            let request =
-                iroha_core::NetworkMessage::ToriiProxyRequest(Box::new(ToriiProxyRequestV5 {
-                    schema_version: TORII_PROXY_REQUEST_VERSION_V5,
-                    request_id: Hash::new(b"torii-proxy-request"),
-                    hop_count: 1,
-                    max_hops: 3,
-                    visited_peer_ids: Vec::new(),
-                    request: ToriiProxyRequestKindV4::Read(ToriiReadProxyRequestV1 {
-                        endpoint: ToriiReadEndpointV1::AccountsList,
-                        expected_route: route,
-                        path_args: Vec::new(),
-                        query_string: None,
-                        body: Vec::new(),
-                        response_format: ToriiProxyResponseFormatV1::Json,
-                    }),
-                }));
-            let response =
-                iroha_core::NetworkMessage::ToriiProxyResponse(Box::new(ToriiProxyResponseV1 {
-                    schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
-                    request_id: Hash::new(b"torii-proxy-response"),
-                    response: ToriiProxyHttpResponseV1 {
-                        status_code: 200,
-                        headers: Vec::new(),
-                        body: Vec::new(),
-                    },
-                }));
-
-            assert!(!NetworkRelayShared::should_apply_low_priority_ingress(
-                &request
-            ));
-            assert!(!NetworkRelayShared::should_apply_low_priority_ingress(
-                &response
-            ));
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0123, "torii_proxy_frames_are_not_low_priority", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae63ef7befc7c0347a1b52c07f6c93f385579f87f451e752c1cf6daaa39f79b1", "fba3a849633d0167543b3634d3784a89ad08e1cd4b4a6fafc92fe932c3f7f05f", "3febc03aa5a3c4193f2f803494b3833215bde131249076993b2d017373e30dc3", 2 => { let route = ToriiRouteHintV1 { lane_id: LaneId::new(0), dataspace_id: DataSpaceId::new(0), }; let request = iroha_core::NetworkMessage::ToriiProxyRequest(Box::new(ToriiProxyRequestV5 { schema_version: TORII_PROXY_REQUEST_VERSION_V5, request_id: Hash::new(b"torii-proxy-request"), hop_count: 1, max_hops: 3, visited_peer_ids: Vec::new(), request: ToriiProxyRequestKindV4::Read(ToriiReadProxyRequestV1 { endpoint: ToriiReadEndpointV1::AccountsList, expected_route: route, path_args: Vec::new(), query_string: None, body: Vec::new(), response_format: ToriiProxyResponseFormatV1::Json, }), })); let response = iroha_core::NetworkMessage::ToriiProxyResponse(Box::new(ToriiProxyResponseV1 { schema_version: TORII_PROXY_RESPONSE_VERSION_V1, request_id: Hash::new(b"torii-proxy-response"), response: ToriiProxyHttpResponseV1 { status_code: 200, headers: Vec::new(), body: Vec::new(), }, })); irohad_main_exact_check!(bool => !NetworkRelayShared::should_apply_low_priority_ingress( &request )); irohad_main_exact_check!(bool => !NetworkRelayShared::should_apply_low_priority_ingress( &response )); });
     }
 
     mod norito_archive_len {
@@ -17922,55 +14599,14 @@ mod tests {
             Config::from_toml_source(TomlSource::inline(table)).expect("base config")
         }
 
-        #[test]
-        fn resolves_to_network_frame_when_larger() {
-            let mut config = base_config();
-            config.norito.max_archive_len = 32 * 1024 * 1024;
-            config.network.max_frame_bytes = 128 * 1024 * 1024;
-
-            let resolved = resolve_norito_max_archive_len(&config);
-
-            assert_eq!(resolved, 128 * 1024 * 1024);
-        }
-
-        #[test]
-        fn preserves_requested_when_already_largest() {
-            let mut config = base_config();
-            config.norito.max_archive_len = 256 * 1024 * 1024;
-            config.network.max_frame_bytes = 64 * 1024 * 1024;
-
-            let resolved = resolve_norito_max_archive_len(&config);
-
-            assert_eq!(resolved, 256 * 1024 * 1024);
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0124, "resolves_to_network_frame_when_larger", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f903b1bdd7c171f64ee1f75e2117dd5ede1dd634e426ca5d66fa84a46234f5b3", "05036fec2bc277286924a891f611b3f36ee454c899b81e22aa8e41e9f00cdf83", "418861fa24232f035fb8544f0a83321e6658bce50a2ec7075f7bb73f699b7551", 1 => { let mut config = base_config(); config.norito.max_archive_len = 32 * 1024 * 1024; config.network.max_frame_bytes = 128 * 1024 * 1024; let resolved = resolve_norito_max_archive_len(&config); assert_eq!(resolved, 128 * 1024 * 1024); }; #[test] sync irohad_main_case_0125, "preserves_requested_when_already_largest", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fe789c477d366b93e767c6236b4da5f66ffc3709a32f6491c132a7b47deb787b", "5ce3fac2060b31b9181f5552db67fda0d224b0922cecf1107e315cfc67e6fba1", "fffd3e0873172fb8589c83445676b20c3267fffabf1261cbddcc6c9798f7b0d5", 1 => { let mut config = base_config(); config.norito.max_archive_len = 256 * 1024 * 1024; config.network.max_frame_bytes = 64 * 1024 * 1024; let resolved = resolve_norito_max_archive_len(&config); assert_eq!(resolved, 256 * 1024 * 1024); });
     }
 
     mod consensus_ingress_limits {
         use super::*;
         use std::num::NonZeroU32;
 
-        #[test]
-        fn bulk_scale_factor_scales_for_faster_block_time() {
-            let scale = ConsensusIngressLimiter::bulk_scale_factor(Duration::from_millis(50));
-            assert_eq!(scale, 20);
-        }
-
-        #[test]
-        fn bulk_scale_factor_clamps_for_slower_pipelines() {
-            let scale = ConsensusIngressLimiter::bulk_scale_factor(Duration::from_secs(5));
-            assert_eq!(scale, 1);
-        }
-
-        #[test]
-        fn bucket_config_scaled_multiplies_rate_and_burst() {
-            let cfg = BucketConfig {
-                rate_per_sec: NonZeroU32::new(2).expect("non-zero"),
-                burst: NonZeroU32::new(3).expect("non-zero"),
-            };
-            let scaled = cfg.scaled(2);
-            assert_eq!(scaled.rate_per_sec.get(), 4);
-            assert_eq!(scaled.burst.get(), 6);
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0126, "bulk_scale_factor_scales_for_faster_block_time", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "175bf1b0bb07d7c8bd1846b75d2065865042a2aa0be0aa67bed6628c81d76075", "3ebd375a1b34be441acd4094eb8abdfa17a250180f73a0c5405ac04f2fdd1a77", "691f71c50c8190de02056b7de7d4b843a3f024d7c1e217bf1e9fbe086001293d", 1 => { let scale = ConsensusIngressLimiter::bulk_scale_factor(Duration::from_millis(50)); assert_eq!(scale, 20); }; #[test] sync irohad_main_case_0127, "bulk_scale_factor_clamps_for_slower_pipelines", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c1151a62b5da5e38338d0692ff9be439908bf50ea734dd99cb90e8fb553903b4", "86444ccfce568cadb815f282210954ec59ba08a5896917903d560894c5e344d9", "fe39caf42d9c5e96db0590da897d62272a468ee6c103876459adb23cffc27b62", 1 => { let scale = ConsensusIngressLimiter::bulk_scale_factor(Duration::from_secs(5)); assert_eq!(scale, 1); }; #[test] sync irohad_main_case_0128, "bucket_config_scaled_multiplies_rate_and_burst", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5be72f4d6931e8848dad411f3a30f2bbf1e2ba9809159176e3beae4a63decb06", "5fa82ff5ed65511675c9480a6f1aeea54a53fe00f0127840918c0a9dbc799c18", "61f5c91ba1d2c0d6c9d7c10b0137790e095d994544d4f659093c5a263e67591f", 2 => { let cfg = BucketConfig { rate_per_sec: NonZeroU32::new(2).expect("non-zero"), burst: NonZeroU32::new(3).expect("non-zero"), }; let scaled = cfg.scaled(2); assert_eq!(scaled.rate_per_sec.get(), 4); assert_eq!(scaled.burst.get(), 6); });
     }
 
     mod relay_fairness {
@@ -18221,18 +14857,8 @@ mod tests {
             assert_eq!(&selection.trace.source, expected_source);
             let FairRetainedSelection { trace, item } = selection;
             let retry = exact_retry(attempt_sumeragi_block_relay_work_for_test(handle, item));
-            assert!(
-                sumeragi_relay_retain_retry(retained, &trace, retry).is_ok(),
-                "the exact retry must remain independently owned"
-            );
-            assert!(
-                retained
-                    .lanes
-                    .get(expected_source)
-                    .expect("source lane remains retained")
-                    .iter()
-                    .any(|work| work.reply_route.same_delivery(expected_route))
-            );
+            irohad_main_exact_check!(bool => sumeragi_relay_retain_retry(retained, &trace, retry).is_ok(), "the exact retry must remain independently owned");
+            irohad_main_exact_check!(bool => retained .lanes .get(expected_source) .expect("source lane remains retained") .iter() .any(|work| work.reply_route.same_delivery(expected_route)));
         }
 
         fn finish_next_delivered_relay(
@@ -18257,16 +14883,7 @@ mod tests {
         fn fill_real_inner_ingress(handle: &SumeragiHandle, capacity: usize) {
             for offset in 0..capacity {
                 let offset = u8::try_from(offset).expect("fixture offset fits u8");
-                assert!(matches!(
-                    handle.try_incoming_block_message_owned(InboundBlockMessage::new(
-                        indexed_v2_vote_block_message(
-                            40 + u64::from(offset),
-                            0x40_u8.checked_add(offset).expect("fixture marker fits u8"),
-                        ),
-                        None,
-                    )),
-                    SumeragiIngressDisposition::Accepted
-                ));
+                irohad_main_exact_check!(bool => matches!( handle.try_incoming_block_message_owned(InboundBlockMessage::new( indexed_v2_vote_block_message( 40 + u64::from(offset), 0x40_u8.checked_add(offset).expect("fixture marker fits u8"), ), None, )), SumeragiIngressDisposition::Accepted ));
             }
         }
 
@@ -18283,199 +14900,7 @@ mod tests {
             }
         }
 
-        #[test]
-        fn retained_sumeragi_geometry_is_checked() {
-            let zero_geometry = SumeragiRelayCapacityGeometry {
-                network_per_lane: 0,
-                authenticated_source_count: 0,
-                daemon_per_source: 0,
-                class_capacity: 0,
-                retained_capacity: 0,
-            };
-            assert!(!zero_geometry.daemon_source_capacity_matches_two_upstream_lanes());
-            assert!(!zero_geometry.class_corridor_covers_authenticated_sources());
-            assert_eq!(SumeragiRelayCapacityGeometry::checked(0, 1, 1), None);
-            assert_eq!(SumeragiRelayCapacityGeometry::checked(1, 0, 1), None);
-            assert_eq!(SumeragiRelayCapacityGeometry::checked(1, 1, 0), None);
-            assert_eq!(
-                SumeragiRelayCapacityGeometry::checked(1, 1, 4),
-                Some(SumeragiRelayCapacityGeometry {
-                    network_per_lane: 1,
-                    authenticated_source_count: 4,
-                    daemon_per_source: 2,
-                    class_capacity: 8,
-                    retained_capacity: 16,
-                })
-            );
-            assert_eq!(
-                SumeragiRelayCapacityGeometry::checked(usize::MAX, 1, 1),
-                None
-            );
-            assert_eq!(
-                SumeragiRelayCapacityGeometry::checked(1, usize::MAX, 1),
-                None
-            );
-            assert_eq!(
-                SumeragiRelayCapacityGeometry::checked(1, 1, usize::MAX),
-                None
-            );
-            assert_eq!(sumeragi_relay_class_capacity(0), None);
-            assert_eq!(sumeragi_relay_class_capacity(1), Some(1));
-            assert_eq!(sumeragi_relay_dispatcher_capacity(1), Some(2));
-            assert_eq!(sumeragi_relay_dispatcher_capacity(usize::MAX), None);
-
-            let geometry = relay_geometry(1, 1, 4);
-            let source = relay_source(SumeragiRelayClass::V2);
-            assert!(sumeragi_rehydrated_ownership_matches(
-                &source, geometry, &source, geometry
-            ));
-            let mut substituted_geometry = geometry;
-            substituted_geometry.class_capacity += 1;
-            assert!(!sumeragi_rehydrated_ownership_matches(
-                &source,
-                geometry,
-                &source,
-                substituted_geometry,
-            ));
-            assert!(!sumeragi_rehydrated_ownership_matches(
-                &source,
-                geometry,
-                &relay_source(SumeragiRelayClass::V2),
-                geometry,
-            ));
-        }
-
-        #[test]
-        fn retained_sumeragi_dispatcher_only_exits_after_drained_shutdown() {
-            assert_eq!(
-                sumeragi_relay_dispatcher_lifecycle(false, false, false, true),
-                SumeragiRelayDispatcherLifecycle::UnexpectedClosure
-            );
-            assert_eq!(
-                sumeragi_relay_dispatcher_lifecycle(true, false, false, true),
-                SumeragiRelayDispatcherLifecycle::GracefulShutdown
-            );
-            assert_eq!(
-                sumeragi_relay_dispatcher_lifecycle(true, true, false, true),
-                SumeragiRelayDispatcherLifecycle::Running
-            );
-            assert_eq!(
-                sumeragi_relay_dispatcher_lifecycle(true, false, false, false),
-                SumeragiRelayDispatcherLifecycle::Running
-            );
-            assert_eq!(
-                sumeragi_relay_failure_disposition(SumeragiRelayFatalReason::IngressClosed, false),
-                SumeragiRelayFailureDisposition::FailStop
-            );
-            assert_eq!(
-                sumeragi_relay_failure_disposition(SumeragiRelayFatalReason::IngressClosed, true),
-                SumeragiRelayFailureDisposition::RetireForShutdown
-            );
-            assert_eq!(
-                sumeragi_relay_failure_disposition(
-                    SumeragiRelayFatalReason::BlockingTaskCancelled,
-                    true
-                ),
-                SumeragiRelayFailureDisposition::RetireForShutdown
-            );
-            for reason in [
-                SumeragiRelayFatalReason::FailStop,
-                SumeragiRelayFatalReason::BlockingTaskPanicked,
-                SumeragiRelayFatalReason::BlockingTaskFailed,
-            ] {
-                assert_eq!(
-                    sumeragi_relay_failure_disposition(reason, true),
-                    SumeragiRelayFailureDisposition::FailStop
-                );
-            }
-        }
-
-        #[test]
-        fn retained_sumeragi_queue_rotates_across_sources_and_classes() {
-            let v2_a = relay_source(SumeragiRelayClass::V2);
-            let v2_b = relay_source(SumeragiRelayClass::V2);
-            let lane_a = SumeragiRelaySource {
-                class: SumeragiRelayClass::Lane,
-                via: v2_a.via.clone(),
-            };
-            let lane_b = SumeragiRelaySource {
-                class: SumeragiRelayClass::Lane,
-                via: v2_b.via.clone(),
-            };
-            let mut queue = FairRetainedQueue::new(8, 4);
-
-            assert!(queue.push(v2_a.clone(), 1).is_ok());
-            assert!(queue.push(v2_a, 2).is_ok());
-            assert!(queue.push(lane_a, 3).is_ok());
-            assert!(queue.push(v2_b, 4).is_ok());
-            assert!(queue.push(lane_b, 5).is_ok());
-
-            assert_eq!(
-                [
-                    queue.pop(),
-                    queue.pop(),
-                    queue.pop(),
-                    queue.pop(),
-                    queue.pop(),
-                ],
-                [Some(1), Some(3), Some(4), Some(5), Some(2)]
-            );
-        }
-
-        #[test]
-        fn source_saturation_returns_exact_copy_and_preserves_responsive_reserve() {
-            let saturated = relay_source(SumeragiRelayClass::V2);
-            let responsive = relay_source(SumeragiRelayClass::V2);
-            let mut queue = FairRetainedQueue::new(8, 4);
-
-            for item in 0..4 {
-                assert!(queue.push(saturated.clone(), item).is_ok());
-            }
-            let exact = queue
-                .push(saturated.clone(), 4)
-                .expect_err("primary source capacity is isolated")
-                .into_item();
-            assert_eq!(exact, 4, "source pressure must return the exact copy");
-            assert!(
-                queue.push(responsive, 99).is_ok(),
-                "a saturated source must leave isolated admission for a responsive source"
-            );
-
-            let retrying = queue
-                .pop()
-                .expect("saturated source owns first service rank");
-            assert_eq!(retrying, 0);
-            assert!(queue.push(saturated, retrying).is_ok());
-            assert_eq!(
-                queue.pop(),
-                Some(99),
-                "responsive work must be serviced after one retrying source turn"
-            );
-        }
-
-        #[test]
-        fn retry_ineligible_source_cannot_block_responsive_service() {
-            let stalled = relay_source(SumeragiRelayClass::V2);
-            let responsive = relay_source(SumeragiRelayClass::V2);
-            let now = Instant::now();
-            let mut queue = FairRetainedQueue::new(8, 4);
-            assert!(
-                queue
-                    .push(stalled, (1_u8, now + Duration::from_secs(60)))
-                    .is_ok(),
-                "enqueue retry-ineligible source"
-            );
-            assert!(
-                queue.push(responsive, (2_u8, now)).is_ok(),
-                "enqueue responsive source"
-            );
-
-            assert_eq!(
-                queue.pop_if(|(_, eligible_at)| *eligible_at <= now),
-                Some((2, now)),
-                "one complete fair scan must bypass a retry-ineligible source"
-            );
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0129, "retained_sumeragi_geometry_is_checked", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9f23d9da6eea3a98d90ec077a4f4b5a3bf3c06e7e103cf7d38acc7281b7d103f", "043c4ec2194ceae43f2624f74e581392ccc5fdd74a53eedfa48cf7e74b904b2d", "b6d96673e118cad489eca317ce3c9e580eabf8f0f1dd694b446b8e5c7e39264a", 16 => { let zero_geometry = SumeragiRelayCapacityGeometry { network_per_lane: 0, authenticated_source_count: 0, daemon_per_source: 0, class_capacity: 0, retained_capacity: 0, }; assert!(!zero_geometry.daemon_source_capacity_matches_two_upstream_lanes()); assert!(!zero_geometry.class_corridor_covers_authenticated_sources()); assert_eq!(SumeragiRelayCapacityGeometry::checked(0, 1, 1), None); assert_eq!(SumeragiRelayCapacityGeometry::checked(1, 0, 1), None); assert_eq!(SumeragiRelayCapacityGeometry::checked(1, 1, 0), None); irohad_main_exact_check!(eq => SumeragiRelayCapacityGeometry::checked(1, 1, 4), Some(SumeragiRelayCapacityGeometry { network_per_lane: 1, authenticated_source_count: 4, daemon_per_source: 2, class_capacity: 8, retained_capacity: 16, })); irohad_main_exact_check!(eq => SumeragiRelayCapacityGeometry::checked(usize::MAX, 1, 1), None); irohad_main_exact_check!(eq => SumeragiRelayCapacityGeometry::checked(1, usize::MAX, 1), None); irohad_main_exact_check!(eq => SumeragiRelayCapacityGeometry::checked(1, 1, usize::MAX), None); assert_eq!(sumeragi_relay_class_capacity(0), None); assert_eq!(sumeragi_relay_class_capacity(1), Some(1)); assert_eq!(sumeragi_relay_dispatcher_capacity(1), Some(2)); assert_eq!(sumeragi_relay_dispatcher_capacity(usize::MAX), None); let geometry = relay_geometry(1, 1, 4); let source = relay_source(SumeragiRelayClass::V2); irohad_main_exact_check!(bool => sumeragi_rehydrated_ownership_matches( &source, geometry, &source, geometry )); let mut substituted_geometry = geometry; substituted_geometry.class_capacity += 1; irohad_main_exact_check!(bool => !sumeragi_rehydrated_ownership_matches( &source, geometry, &source, substituted_geometry, )); irohad_main_exact_check!(bool => !sumeragi_rehydrated_ownership_matches( &source, geometry, &relay_source(SumeragiRelayClass::V2), geometry, )); }; #[test] sync irohad_main_case_0130, "retained_sumeragi_dispatcher_only_exits_after_drained_shutdown", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6bfb68d8e18c2cb172eb3a9469398f904ed7147a417e75eb0f1890d66360ff5e", "8638d79169d32948214a40f279c68ea0429491631cd92fd930b0b569a6add45a", "b4c9c02295dd02747f4bba32668a2762c567e2f0541a3589db2dac1689961d9d", 8 => { irohad_main_exact_check!(eq => sumeragi_relay_dispatcher_lifecycle(false, false, false, true), SumeragiRelayDispatcherLifecycle::UnexpectedClosure); irohad_main_exact_check!(eq => sumeragi_relay_dispatcher_lifecycle(true, false, false, true), SumeragiRelayDispatcherLifecycle::GracefulShutdown); irohad_main_exact_check!(eq => sumeragi_relay_dispatcher_lifecycle(true, true, false, true), SumeragiRelayDispatcherLifecycle::Running); irohad_main_exact_check!(eq => sumeragi_relay_dispatcher_lifecycle(true, false, false, false), SumeragiRelayDispatcherLifecycle::Running); irohad_main_exact_check!(eq => sumeragi_relay_failure_disposition(SumeragiRelayFatalReason::IngressClosed, false), SumeragiRelayFailureDisposition::FailStop); irohad_main_exact_check!(eq => sumeragi_relay_failure_disposition(SumeragiRelayFatalReason::IngressClosed, true), SumeragiRelayFailureDisposition::RetireForShutdown); irohad_main_exact_check!(eq => sumeragi_relay_failure_disposition( SumeragiRelayFatalReason::BlockingTaskCancelled, true ), SumeragiRelayFailureDisposition::RetireForShutdown); for reason in [ SumeragiRelayFatalReason::FailStop, SumeragiRelayFatalReason::BlockingTaskPanicked, SumeragiRelayFatalReason::BlockingTaskFailed, ] { irohad_main_exact_check!(eq => sumeragi_relay_failure_disposition(reason, true), SumeragiRelayFailureDisposition::FailStop); } }; #[test] sync irohad_main_case_0131, "retained_sumeragi_queue_rotates_across_sources_and_classes", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "29a7e10f0b9f1e5a3388dc125e035542a50e0089256b2097c982548948f32657", "34fd17f88d16a6c89f664a06c21271d823159a4a7227b6dbc2b7763656f30fd8", "74d453d9a502e7317fdf735b50b90830a6bc07e5f403c405bc588af052675c6e", 6 => { let v2_a = relay_source(SumeragiRelayClass::V2); let v2_b = relay_source(SumeragiRelayClass::V2); let lane_a = SumeragiRelaySource { class: SumeragiRelayClass::Lane, via: v2_a.via.clone(), }; let lane_b = SumeragiRelaySource { class: SumeragiRelayClass::Lane, via: v2_b.via.clone(), }; let mut queue = FairRetainedQueue::new(8, 4); assert!(queue.push(v2_a.clone(), 1).is_ok()); assert!(queue.push(v2_a, 2).is_ok()); assert!(queue.push(lane_a, 3).is_ok()); assert!(queue.push(v2_b, 4).is_ok()); assert!(queue.push(lane_b, 5).is_ok()); irohad_main_exact_check!(eq => [ queue.pop(), queue.pop(), queue.pop(), queue.pop(), queue.pop(), ], [Some(1), Some(3), Some(4), Some(5), Some(2)]); }; #[test] sync irohad_main_case_0132, "source_saturation_returns_exact_copy_and_preserves_responsive_reserve", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "42678b3af4ae75943657a7f6cc1e2ce97e26bbed3b88aa84afbafd855a971fa2", "b8e6fb58062d15c4e74851ac70000f6aca393fd7f32f236bedaf7ec1f29f62df", "d58b7570f6f11a407028fa1f59487ad4920ec24f38d3bf30a2b1d886035758e8", 6 => { let saturated = relay_source(SumeragiRelayClass::V2); let responsive = relay_source(SumeragiRelayClass::V2); let mut queue = FairRetainedQueue::new(8, 4); for item in 0..4 { assert!(queue.push(saturated.clone(), item).is_ok()); } let exact = queue .push(saturated.clone(), 4) .expect_err("primary source capacity is isolated") .into_item(); assert_eq!(exact, 4, "source pressure must return the exact copy"); irohad_main_exact_check!(bool => queue.push(responsive, 99).is_ok(), "a saturated source must leave isolated admission for a responsive source"); let retrying = queue .pop() .expect("saturated source owns first service rank"); assert_eq!(retrying, 0); assert!(queue.push(saturated, retrying).is_ok()); irohad_main_exact_check!(eq => queue.pop(), Some(99), "responsive work must be serviced after one retrying source turn"); }; #[test] sync irohad_main_case_0133, "retry_ineligible_source_cannot_block_responsive_service", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a70446d33f4817bd29e6fbcf5e0a6054e9c138d2f38ae0f34250fa1886b2ea77", "9fdda7408934a451224cf5deeda2496fb932ef6f104cd75813afb9716b213991", "5e025bd0b86657e1d8d42f82cf9d04b8ff91f6cbc68aa27878e3834e974e8bc2", 3 => { let stalled = relay_source(SumeragiRelayClass::V2); let responsive = relay_source(SumeragiRelayClass::V2); let now = Instant::now(); let mut queue = FairRetainedQueue::new(8, 4); irohad_main_exact_check!(bool => queue .push(stalled, (1_u8, now + Duration::from_secs(60))) .is_ok(), "enqueue retry-ineligible source"); irohad_main_exact_check!(bool => queue.push(responsive, (2_u8, now)).is_ok(), "enqueue responsive source"); irohad_main_exact_check!(eq => queue.pop_if(|(_, eligible_at)| *eligible_at <= now), Some((2, now)), "one complete fair scan must bypass a retry-ineligible source"); });
 
         #[tokio::test]
         async fn daemon_source_credit_layers_over_upstream_and_preserves_the_ninth_exact_owner() {
@@ -18487,10 +14912,7 @@ mod tests {
             let network_per_lane = 64_usize.div_ceil(4);
             let geometry = relay_geometry(64, network_per_lane, 4);
             assert_eq!(geometry.daemon_per_source, 32);
-            assert_eq!(
-                sumeragi_relay_source_capacity(geometry.class_capacity, geometry.daemon_per_source),
-                Some(geometry.daemon_per_source)
-            );
+            irohad_main_exact_check!(eq => sumeragi_relay_source_capacity(geometry.class_capacity, geometry.daemon_per_source), Some(geometry.daemon_per_source));
             let (v2, mut v2_rx) = mpsc::channel(network_per_lane + 2);
             let (lane, _lane_rx) = mpsc::channel(1);
             let ingress = SumeragiRelayIngress {
@@ -18544,20 +14966,9 @@ mod tests {
                 10,
             )
             .await;
-            assert_eq!(
-                responsive_rank,
-                Some(10),
-                "B must progress immediately after the preceding same-lane A9"
-            );
-            assert_eq!(
-                ninth_rank,
-                Some(9),
-                "the exact A9 owner must not be reordered"
-            );
-            assert!(matches!(
-                forwarder.await.expect("same-lane forwarder must not panic"),
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            ));
+            irohad_main_exact_check!(eq => responsive_rank, Some(10), "B must progress immediately after the preceding same-lane A9");
+            irohad_main_exact_check!(eq => ninth_rank, Some(9), "the exact A9 owner must not be reordered");
+            irohad_main_exact_check!(bool => matches!( forwarder.await.expect("same-lane forwarder must not panic"), RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High) ));
             assert_eq!(sources.upstream.available_permits(), network_per_lane);
             assert_eq!(sources.responsive_upstream.available_permits(), 1);
         }
@@ -18623,22 +15034,11 @@ mod tests {
             assert_eq!(shared_high_upstream.available_permits(), 0);
             let first = v2_rx.recv().await.expect("safety owner remains exact");
             let second = v2_rx.recv().await.expect("shared-high owner remains exact");
-            assert_eq!(
-                (
-                    first.work.work.payload_bytes,
-                    second.work.work.payload_bytes
-                ),
-                (1, 2)
-            );
+            irohad_main_exact_check!(eq => ( first.work.work.payload_bytes, second.work.work.payload_bytes ), (1, 2));
             drop((first, second));
             assert_eq!(safety_upstream.available_permits(), 1);
             assert_eq!(shared_high_upstream.available_permits(), 1);
-            assert!(matches!(
-                forwarder
-                    .await
-                    .expect("same-source forwarder must not panic"),
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            ));
+            irohad_main_exact_check!(bool => matches!( forwarder .await .expect("same-source forwarder must not panic"), RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High) ));
         }
 
         #[tokio::test]
@@ -18724,12 +15124,7 @@ mod tests {
                 assert_eq!(safety.available_permits(), 1);
                 assert_eq!(shared_high.available_permits(), 1);
             }
-            assert!(matches!(
-                forwarder
-                    .await
-                    .expect("four-source forwarder must not panic"),
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            ));
+            irohad_main_exact_check!(bool => matches!( forwarder .await .expect("four-source forwarder must not panic"), RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High) ));
         }
 
         #[cfg(feature = "test-network-message-control")]
@@ -18774,37 +15169,12 @@ mod tests {
                 .try_acquire(&source)
                 .expect("old daemon source credit remains");
             let (old_completion, old_outcome) = oneshot::channel();
-            assert!(matches!(
-                prepare_sumeragi_relay_work_boundary(
-                    Some(&controller),
-                    false,
-                    SumeragiRelayPreparationParts {
-                        peer: old_peer,
-                        authenticated_via: old_authenticated_via,
-                        message: old_message,
-                        size_bytes: old_size_bytes,
-                        reply_route: old_reply_route,
-                        ownership: HeldSumeragiRelayOwnership {
-                            retention_guard: SumeragiRelayRetention {
-                                source: source.clone(),
-                                geometry: source_credits.geometry(),
-                                _p2p: old_p2p_guard,
-                                _daemon_source_credit: old_daemon_credit,
-                            },
-                            completion: Some(old_completion),
-                        },
-                    },
-                ),
-                SumeragiRelayPreparationBoundary::Held
-            ));
+            irohad_main_exact_check!(bool => matches!( prepare_sumeragi_relay_work_boundary( Some(&controller), false, SumeragiRelayPreparationParts { peer: old_peer, authenticated_via: old_authenticated_via, message: old_message, size_bytes: old_size_bytes, reply_route: old_reply_route, ownership: HeldSumeragiRelayOwnership { retention_guard: SumeragiRelayRetention { source: source.clone(), geometry: source_credits.geometry(), _p2p: old_p2p_guard, _daemon_source_credit: old_daemon_credit, }, completion: Some(old_completion), }, }, ), SumeragiRelayPreparationBoundary::Held ));
 
             let reconnect_route = fixture.mint(peer.id().clone());
             assert!(old_route.same_source(&reconnect_route));
             assert!(!old_route.same_tenure(&reconnect_route));
-            assert_eq!(
-                reconnect_route.source_update_from(&old_route),
-                Ok(iroha_p2p::network::NetworkReplyRouteSourceUpdate::Reconnected)
-            );
+            irohad_main_exact_check!(eq => reconnect_route.source_update_from(&old_route), Ok(iroha_p2p::network::NetworkReplyRouteSourceUpdate::Reconnected));
             let mut reconnect_relay = RelayWorkItem::new(peer, v2_vote_msg(), 102);
             reconnect_relay
                 .reattach_reply_route(reconnect_route.clone())
@@ -18831,29 +15201,7 @@ mod tests {
                 .try_acquire(&reconnect_source)
                 .expect("reconnect daemon source credit remains");
             let (reconnect_completion, reconnect_outcome) = oneshot::channel();
-            assert!(matches!(
-                prepare_sumeragi_relay_work_boundary(
-                    Some(&controller),
-                    false,
-                    SumeragiRelayPreparationParts {
-                        peer: reconnect_peer,
-                        authenticated_via: reconnect_authenticated_via,
-                        message: reconnect_message,
-                        size_bytes: reconnect_size_bytes,
-                        reply_route: reconnect_reply_route,
-                        ownership: HeldSumeragiRelayOwnership {
-                            retention_guard: SumeragiRelayRetention {
-                                source: reconnect_source.clone(),
-                                geometry: source_credits.geometry(),
-                                _p2p: reconnect_p2p_guard,
-                                _daemon_source_credit: reconnect_daemon_credit,
-                            },
-                            completion: Some(reconnect_completion),
-                        },
-                    },
-                ),
-                SumeragiRelayPreparationBoundary::Held
-            ));
+            irohad_main_exact_check!(bool => matches!( prepare_sumeragi_relay_work_boundary( Some(&controller), false, SumeragiRelayPreparationParts { peer: reconnect_peer, authenticated_via: reconnect_authenticated_via, message: reconnect_message, size_bytes: reconnect_size_bytes, reply_route: reconnect_reply_route, ownership: HeldSumeragiRelayOwnership { retention_guard: SumeragiRelayRetention { source: reconnect_source.clone(), geometry: source_credits.geometry(), _p2p: reconnect_p2p_guard, _daemon_source_credit: reconnect_daemon_credit, }, completion: Some(reconnect_completion), }, }, ), SumeragiRelayPreparationBoundary::Held ));
             assert_eq!(upstream.available_permits(), 0);
             assert_eq!(source_credits.available_permits(&source), 0);
 
@@ -18865,18 +15213,8 @@ mod tests {
                 .next_release()
                 .expect("take old held release")
                 .expect("old held occurrence is releasable");
-            assert!(
-                held_old
-                    .reply_route
-                    .as_ref()
-                    .is_some_and(|route| route.same_delivery(&old_route))
-            );
-            assert!(
-                !held_old
-                    .reply_route
-                    .as_ref()
-                    .is_some_and(|route| route.same_tenure(&reconnect_route))
-            );
+            irohad_main_exact_check!(bool => held_old .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&old_route)));
+            irohad_main_exact_check!(bool => !held_old .reply_route .as_ref() .is_some_and(|route| route.same_tenure(&reconnect_route)));
             let mut old_reattach_called = false;
             let (old_sequence, old_ownership) = match rehydrate_held_sumeragi_relay_work(
                 held_old,
@@ -18895,10 +15233,7 @@ mod tests {
                     panic!("the held old tenure must retire instead of using the reconnect route")
                 }
             };
-            assert!(
-                !old_reattach_called,
-                "stale held work must retire before any route reattachment"
-            );
+            irohad_main_exact_check!(bool => !old_reattach_called, "stale held work must retire before any route reattachment");
             controller
                 .complete_release(
                     old_sequence,
@@ -18910,10 +15245,7 @@ mod tests {
                 old_ownership.retention_guard,
                 old_ownership.completion,
             );
-            assert_eq!(
-                old_outcome.await.expect("old completion remains live"),
-                SumeragiRelayTerminalOutcome::Retired
-            );
+            irohad_main_exact_check!(eq => old_outcome.await.expect("old completion remains live"), SumeragiRelayTerminalOutcome::Retired);
             assert_eq!(upstream.available_permits(), 1);
             assert_eq!(source_credits.available_permits(&source), 1);
 
@@ -18921,18 +15253,8 @@ mod tests {
                 .next_release()
                 .expect("take reconnect held release")
                 .expect("reconnect held occurrence is releasable");
-            assert!(
-                held_reconnect
-                    .reply_route
-                    .as_ref()
-                    .is_some_and(|route| route.same_delivery(&reconnect_route))
-            );
-            assert!(
-                !held_reconnect
-                    .reply_route
-                    .as_ref()
-                    .is_some_and(|route| route.same_tenure(&old_route))
-            );
+            irohad_main_exact_check!(bool => held_reconnect .reply_route .as_ref() .is_some_and(|route| route.same_delivery(&reconnect_route)));
+            irohad_main_exact_check!(bool => !held_reconnect .reply_route .as_ref() .is_some_and(|route| route.same_tenure(&old_route)));
             let (reconnect_sequence, released, reconnect_ownership) =
                 match rehydrate_held_sumeragi_relay_work(
                     held_reconnect,
@@ -18954,11 +15276,7 @@ mod tests {
                         panic!("the live reconnect must rehydrate with its own exact route")
                     }
                 };
-            assert!(
-                released
-                    .reply_route()
-                    .is_some_and(|route| route.same_delivery(&reconnect_route))
-            );
+            irohad_main_exact_check!(bool => released .reply_route() .is_some_and(|route| route.same_delivery(&reconnect_route)));
             assert_eq!(released.authenticated_via(), &source.via);
             drop(released);
             controller
@@ -18972,20 +15290,10 @@ mod tests {
                 reconnect_ownership.retention_guard,
                 reconnect_ownership.completion,
             );
-            assert_eq!(
-                reconnect_outcome
-                    .await
-                    .expect("reconnect completion remains live"),
-                SumeragiRelayTerminalOutcome::Delivered
-            );
+            irohad_main_exact_check!(eq => reconnect_outcome .await .expect("reconnect completion remains live"), SumeragiRelayTerminalOutcome::Delivered);
             assert_eq!(upstream.available_permits(), 2);
             assert_eq!(source_credits.available_permits(&source), 2);
-            assert!(
-                controller
-                    .next_release()
-                    .expect("completed drain remains healthy")
-                    .is_none()
-            );
+            irohad_main_exact_check!(bool => controller .next_release() .expect("completed drain remains healthy") .is_none());
         }
 
         #[cfg(feature = "test-network-message-control")]
@@ -19022,35 +15330,10 @@ mod tests {
                 .try_acquire(&source)
                 .expect("one matched daemon credit remains");
             let (completion, mut outcome) = oneshot::channel();
-            assert!(matches!(
-                prepare_sumeragi_relay_work_boundary(
-                    Some(&controller),
-                    false,
-                    SumeragiRelayPreparationParts {
-                        peer,
-                        authenticated_via,
-                        message,
-                        size_bytes,
-                        reply_route,
-                        ownership: HeldSumeragiRelayOwnership {
-                            retention_guard: SumeragiRelayRetention {
-                                source: source.clone(),
-                                geometry: source_credits.geometry(),
-                                _p2p: p2p_guard,
-                                _daemon_source_credit: daemon_credit,
-                            },
-                            completion: Some(completion),
-                        },
-                    },
-                ),
-                SumeragiRelayPreparationBoundary::Held
-            ));
+            irohad_main_exact_check!(bool => matches!( prepare_sumeragi_relay_work_boundary( Some(&controller), false, SumeragiRelayPreparationParts { peer, authenticated_via, message, size_bytes, reply_route, ownership: HeldSumeragiRelayOwnership { retention_guard: SumeragiRelayRetention { source: source.clone(), geometry: source_credits.geometry(), _p2p: p2p_guard, _daemon_source_credit: daemon_credit, }, completion: Some(completion), }, }, ), SumeragiRelayPreparationBoundary::Held ));
             assert_eq!(upstream.available_permits(), 0);
             assert_eq!(source_credits.available_permits(&source), 1);
-            assert!(matches!(
-                outcome.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
+            irohad_main_exact_check!(bool => matches!( outcome.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty) ));
 
             let held = controller
                 .next_release()
@@ -19090,17 +15373,7 @@ mod tests {
                 retention_guard,
                 completion,
             } = ownership;
-            assert!(
-                ingress
-                    .send_rehydrated(
-                        SumeragiRelayClass::V2,
-                        SumeragiRelayWorkItem::live(released),
-                        retention_guard,
-                    )
-                    .await
-                    .is_ok(),
-                "rehydration reuses the held daemon owner without reacquiring"
-            );
+            irohad_main_exact_check!(bool => ingress .send_rehydrated( SumeragiRelayClass::V2, SumeragiRelayWorkItem::live(released), retention_guard, ) .await .is_ok(), "rehydration reuses the held daemon owner without reacquiring");
             let credited = v2_rx.recv().await.expect("rehydrated item remains exact");
             let SumeragiRelayIngressOwnership::Rehydrated(retention_guard) = credited.ownership
             else {
@@ -19119,10 +15392,7 @@ mod tests {
                 retention_guard,
                 completion,
             );
-            assert_eq!(
-                outcome.await.expect("original completion remains live"),
-                SumeragiRelayTerminalOutcome::Delivered
-            );
+            irohad_main_exact_check!(eq => outcome.await.expect("original completion remains live"), SumeragiRelayTerminalOutcome::Delivered);
             assert_eq!(upstream.available_permits(), 1);
             assert_eq!(source_credits.available_permits(&source), 2);
 
@@ -19152,29 +15422,7 @@ mod tests {
                 .try_acquire(&source)
                 .expect("second daemon credit remains");
             let (completion, outcome) = oneshot::channel();
-            assert!(matches!(
-                prepare_sumeragi_relay_work_boundary(
-                    Some(&controller),
-                    false,
-                    SumeragiRelayPreparationParts {
-                        peer,
-                        authenticated_via,
-                        message,
-                        size_bytes,
-                        reply_route,
-                        ownership: HeldSumeragiRelayOwnership {
-                            retention_guard: SumeragiRelayRetention {
-                                source: source.clone(),
-                                geometry: source_credits.geometry(),
-                                _p2p: p2p_guard,
-                                _daemon_source_credit: daemon_credit,
-                            },
-                            completion: Some(completion),
-                        },
-                    },
-                ),
-                SumeragiRelayPreparationBoundary::Held
-            ));
+            irohad_main_exact_check!(bool => matches!( prepare_sumeragi_relay_work_boundary( Some(&controller), false, SumeragiRelayPreparationParts { peer, authenticated_via, message, size_bytes, reply_route, ownership: HeldSumeragiRelayOwnership { retention_guard: SumeragiRelayRetention { source: source.clone(), geometry: source_credits.geometry(), _p2p: p2p_guard, _daemon_source_credit: daemon_credit, }, completion: Some(completion), }, }, ), SumeragiRelayPreparationBoundary::Held ));
             assert!(fixture.retire(&cancel_while_held));
             let held = controller
                 .next_release()
@@ -19206,10 +15454,7 @@ mod tests {
                 ownership.retention_guard,
                 ownership.completion,
             );
-            assert_eq!(
-                outcome.await.expect("retired completion remains live"),
-                SumeragiRelayTerminalOutcome::Retired
-            );
+            irohad_main_exact_check!(eq => outcome.await.expect("retired completion remains live"), SumeragiRelayTerminalOutcome::Retired);
             assert_eq!(upstream.available_permits(), 1);
             assert_eq!(source_credits.available_permits(&source), 2);
         }
@@ -19224,20 +15469,7 @@ mod tests {
                 source_credits: SumeragiRelaySourceCredits::new(relay_geometry(1, 1, 1)),
             };
             let peer = sample_peer();
-            assert!(
-                sumeragi_ingress
-                    .send(
-                        SumeragiRelayClass::V2,
-                        SumeragiRelayWorkItem::live(RelayWorkItem::new(
-                            peer.clone(),
-                            v2_vote_msg(),
-                            11,
-                        )),
-                    )
-                    .await
-                    .is_ok(),
-                "prefill retained v2 ingress"
-            );
+            irohad_main_exact_check!(bool => sumeragi_ingress .send( SumeragiRelayClass::V2, SumeragiRelayWorkItem::live(RelayWorkItem::new( peer.clone(), v2_vote_msg(), 11, )), ) .await .is_ok(), "prefill retained v2 ingress");
 
             let (high_tx, high_rx) = mpsc::channel(1);
             let (low_tx, low_rx) = mpsc::channel(1);
@@ -19298,14 +15530,8 @@ mod tests {
             drop(second);
 
             drop((high_tx, low_tx));
-            assert!(matches!(
-                high_forwarder.await.expect("high forwarder must not panic"),
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            ));
-            assert!(matches!(
-                low_forwarder.await.expect("low forwarder must not panic"),
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::Low)
-            ));
+            irohad_main_exact_check!(bool => matches!( high_forwarder.await.expect("high forwarder must not panic"), RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High) ));
+            irohad_main_exact_check!(bool => matches!( low_forwarder.await.expect("low forwarder must not panic"), RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::Low) ));
         }
 
         #[tokio::test]
@@ -19360,10 +15586,7 @@ mod tests {
 
             retry_next_exact_relay(&mut retained, &source_a, &handle, &a1_route);
             retry_next_exact_relay(&mut retained, &source_b, &handle, &b_route);
-            assert!(matches!(
-                a1_outcome.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
+            irohad_main_exact_check!(bool => matches!( a1_outcome.try_recv(), Err(oneshot::error::TryRecvError::Empty) ));
 
             drain_real_inner_ingress(&harness, INNER_CAPACITY);
 
@@ -19376,333 +15599,15 @@ mod tests {
             finish_next_delivered_relay(&mut retained, &source_a, &handle, Some(&a1_route));
             drop(harness.pop_block().expect("release accepted A1"));
 
-            assert_eq!(
-                a2_outcome.await.expect("A2 completion remains connected"),
-                SumeragiRelayTerminalOutcome::Delivered
-            );
-            assert_eq!(
-                b_outcome.await.expect("B completion remains connected"),
-                SumeragiRelayTerminalOutcome::Delivered
-            );
-            assert_eq!(
-                a1_outcome.await.expect("A1 completion remains connected"),
-                SumeragiRelayTerminalOutcome::Delivered
-            );
+            irohad_main_exact_check!(eq => a2_outcome.await.expect("A2 completion remains connected"), SumeragiRelayTerminalOutcome::Delivered);
+            irohad_main_exact_check!(eq => b_outcome.await.expect("B completion remains connected"), SumeragiRelayTerminalOutcome::Delivered);
+            irohad_main_exact_check!(eq => a1_outcome.await.expect("A1 completion remains connected"), SumeragiRelayTerminalOutcome::Delivered);
             assert!(retained.is_empty());
         }
 
-        #[tokio::test]
-        async fn worker_scheduler_bounds_every_ordinary_lane_under_continuous_high_backlog() {
-            let ordinary_lane_count = RELAY_ORDINARY_RECEIVERS.len();
-            let high_messages = RELAY_HIGH_BURST * ordinary_lane_count;
-            let service_bound = (RELAY_HIGH_BURST + 1) * ordinary_lane_count;
-            let (high_tx, high_rx) = mpsc::channel(high_messages);
-            let (payload_tx, payload_rx) = mpsc::channel(1);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-
-            for id in 0..high_messages {
-                high_tx
-                    .try_send(u16::try_from(id).expect("test message id fits in u16"))
-                    .expect("high-priority backlog fits its queue");
-            }
-            payload_tx.try_send(10_001).expect("enqueue payload work");
-            chunk_tx.try_send(10_002).expect("enqueue chunk work");
-            low_tx.try_send(10_003).expect("enqueue low work");
-
-            let mut receivers =
-                FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, RELAY_HIGH_BURST);
-            let mut payload_rank = None;
-            let mut chunk_rank = None;
-            let mut low_rank = None;
-            let mut high_served = 0;
-
-            for rank in 1..=service_bound {
-                let (kind, _message) = receivers.recv().await.expect("queued relay work");
-                match kind {
-                    RelayReceiverKind::High => high_served += 1,
-                    RelayReceiverKind::Payload => {
-                        payload_rank.get_or_insert(rank);
-                    }
-                    RelayReceiverKind::Chunk => {
-                        chunk_rank.get_or_insert(rank);
-                    }
-                    RelayReceiverKind::Low => {
-                        low_rank.get_or_insert(rank);
-                    }
-                }
-            }
-
-            assert_eq!(payload_rank, Some(RELAY_HIGH_BURST + 1));
-            assert_eq!(chunk_rank, Some(2 * (RELAY_HIGH_BURST + 1)));
-            assert_eq!(low_rank, Some(service_bound));
-            assert_eq!(high_served, high_messages);
-
-            // Keep all senders alive through the assertions: the bound above is caused by the
-            // scheduler, not by high-lane closure or exhaustion detection.
-            drop((high_tx, payload_tx, chunk_tx, low_tx));
-        }
-
-        #[tokio::test]
-        async fn shared_scheduler_bounds_chunk_and_low_under_continuous_payload_backlog() {
-            let (_high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(64);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            for id in 0..64 {
-                payload_tx.try_send(id).expect("enqueue payload work");
-            }
-            chunk_tx.try_send(64).expect("enqueue chunk work");
-            low_tx.try_send(65).expect("enqueue low work");
-            let mut receivers =
-                FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, RELAY_HIGH_BURST);
-
-            let mut order = Vec::new();
-            for _ in 0..4 {
-                let (kind, _message) = receivers.recv().await.expect("queued relay work");
-                order.push(kind);
-            }
-
-            assert_eq!(
-                order,
-                [
-                    RelayReceiverKind::Payload,
-                    RelayReceiverKind::Chunk,
-                    RelayReceiverKind::Low,
-                    RelayReceiverKind::Payload,
-                ]
-            );
-        }
-
-        #[tokio::test]
-        async fn worker_scheduler_drains_closed_lanes_and_stops_only_when_all_are_closed() {
-            let (high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(1);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            high_tx.try_send(1).expect("enqueue high work");
-            chunk_tx.try_send(2).expect("enqueue chunk work");
-            drop((high_tx, payload_tx, chunk_tx, low_tx));
-            let mut receivers = FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, 1);
-
-            assert_eq!(receivers.recv().await, Some((RelayReceiverKind::High, 1)));
-            assert_eq!(receivers.recv().await, Some((RelayReceiverKind::Chunk, 2)));
-            assert_eq!(receivers.recv().await, None);
-        }
-
-        #[tokio::test]
-        async fn relay_ingress_forwards_chunk_and_low_with_continuous_payload_backlog() {
-            let (high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(64);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            let (work_high_tx, _work_high_rx) = mpsc::channel(1);
-            let (work_payload_tx, _work_payload_rx) = mpsc::channel(1);
-            let (work_chunk_tx, mut work_chunk_rx) = mpsc::channel(1);
-            let (work_low_tx, mut work_low_rx) = mpsc::channel(1);
-            let keypair = KeyPair::random();
-            let peer = Peer::new(
-                "127.0.0.1:0".parse().expect("socket address"),
-                keypair.public_key().clone(),
-            );
-            let work = || RelayWorkItem::new(peer.clone(), iroha_core::NetworkMessage::Health, 0);
-            for _ in 0..64 {
-                payload_tx
-                    .try_send(work())
-                    .expect("payload backlog fits its ingress queue");
-            }
-            chunk_tx.try_send(work()).expect("enqueue chunk work");
-            low_tx.try_send(work()).expect("enqueue low work");
-
-            let ingress = tokio::spawn(async move {
-                drive_network_relay_ingress(
-                    high_rx,
-                    payload_rx,
-                    chunk_rx,
-                    low_rx,
-                    &work_high_tx,
-                    &work_payload_tx,
-                    &work_chunk_tx,
-                    &work_low_tx,
-                )
-                .await
-            });
-
-            tokio::time::timeout(Duration::from_millis(100), work_chunk_rx.recv())
-                .await
-                .expect("chunk lane must reach its worker queue within the service bound")
-                .expect("chunk worker queue remains open");
-            tokio::time::timeout(Duration::from_millis(100), work_low_rx.recv())
-                .await
-                .expect("low lane must reach its worker queue within the service bound")
-                .expect("low worker queue remains open");
-
-            drop(high_tx);
-            let exit = tokio::time::timeout(Duration::from_millis(100), ingress)
-                .await
-                .expect("closing one ingress lane must stop the ingress loop")
-                .expect("ingress task must not panic");
-            assert_eq!(
-                exit,
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            );
-
-            drop((payload_tx, chunk_tx, low_tx));
-        }
-
-        #[tokio::test]
-        async fn relay_ingress_retains_exact_item_while_worker_lane_is_full() {
-            let (high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(1);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            let (work_high_tx, _work_high_rx) = mpsc::channel(1);
-            let (work_payload_tx, mut work_payload_rx) = mpsc::channel(1);
-            let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1);
-            let (work_low_tx, _work_low_rx) = mpsc::channel(1);
-            let keypair = KeyPair::random();
-            let peer = Peer::new(
-                "127.0.0.1:0".parse().expect("socket address"),
-                keypair.public_key().clone(),
-            );
-
-            work_payload_tx
-                .try_send(RelayWorkItem::new(
-                    peer.clone(),
-                    iroha_core::NetworkMessage::Health,
-                    1,
-                ))
-                .expect("prefill payload worker queue");
-            payload_tx
-                .try_send(RelayWorkItem::new(
-                    peer,
-                    iroha_core::NetworkMessage::Health,
-                    99,
-                ))
-                .expect("enqueue retained payload item");
-
-            let ingress = tokio::spawn(async move {
-                drive_network_relay_ingress(
-                    high_rx,
-                    payload_rx,
-                    chunk_rx,
-                    low_rx,
-                    &work_high_tx,
-                    &work_payload_tx,
-                    &work_chunk_tx,
-                    &work_low_tx,
-                )
-                .await
-            });
-
-            let first = work_payload_rx
-                .recv()
-                .await
-                .expect("prefilled item remains");
-            assert_eq!(first.payload_bytes, 1);
-            let retained = tokio::time::timeout(Duration::from_millis(100), work_payload_rx.recv())
-                .await
-                .expect("retained item must be admitted after capacity opens")
-                .expect("payload worker queue remains open");
-            assert_eq!(retained.payload_bytes, 99);
-
-            drop(high_tx);
-            let exit = tokio::time::timeout(Duration::from_millis(100), ingress)
-                .await
-                .expect("closing one ingress lane must stop the ingress loop")
-                .expect("ingress task must not panic");
-            assert_eq!(
-                exit,
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)
-            );
-            drop((payload_tx, chunk_tx, low_tx));
-        }
-
-        #[tokio::test]
-        async fn relay_ingress_requests_restart_when_receiver_closes() {
-            let (_high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(1);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            let (work_high_tx, _work_high_rx) = mpsc::channel(1);
-            let (work_payload_tx, _work_payload_rx) = mpsc::channel(1);
-            let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1);
-            let (work_low_tx, _work_low_rx) = mpsc::channel(1);
-
-            drop(payload_tx);
-            let exit = tokio::time::timeout(
-                Duration::from_millis(100),
-                drive_network_relay_ingress(
-                    high_rx,
-                    payload_rx,
-                    chunk_rx,
-                    low_rx,
-                    &work_high_tx,
-                    &work_payload_tx,
-                    &work_chunk_tx,
-                    &work_low_tx,
-                ),
-            )
-            .await
-            .expect("relay ingress should notice closed receiver");
-
-            assert_eq!(
-                exit,
-                RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::Payload)
-            );
-
-            drop(chunk_tx);
-            drop(low_tx);
-        }
-
-        #[tokio::test]
-        async fn relay_ingress_requests_restart_when_worker_queue_closes() {
-            let (_high_tx, high_rx) = mpsc::channel(1);
-            let (payload_tx, payload_rx) = mpsc::channel(1);
-            let (chunk_tx, chunk_rx) = mpsc::channel(1);
-            let (low_tx, low_rx) = mpsc::channel(1);
-            let (work_high_tx, _work_high_rx) = mpsc::channel(1);
-            let (work_payload_tx, work_payload_rx) = mpsc::channel(1);
-            let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1);
-            let (work_low_tx, _work_low_rx) = mpsc::channel(1);
-
-            drop(work_payload_rx);
-            let keypair = KeyPair::random();
-            payload_tx
-                .try_send(RelayWorkItem::new(
-                    Peer::new(
-                        "127.0.0.1:0".parse().expect("socket address"),
-                        keypair.public_key().clone(),
-                    ),
-                    iroha_core::NetworkMessage::Health,
-                    0,
-                ))
-                .expect("enqueue payload message");
-
-            let exit = tokio::time::timeout(
-                Duration::from_millis(100),
-                drive_network_relay_ingress(
-                    high_rx,
-                    payload_rx,
-                    chunk_rx,
-                    low_rx,
-                    &work_high_tx,
-                    &work_payload_tx,
-                    &work_chunk_tx,
-                    &work_low_tx,
-                ),
-            )
-            .await
-            .expect("relay ingress should notice closed worker queue");
-
-            assert_eq!(
-                exit,
-                RelayIngressLoopExit::WorkerClosed(RelayReceiverKind::Payload)
-            );
-
-            drop(chunk_tx);
-            drop(low_tx);
-        }
+        irohad_main_logical_cases!(#[tokio::test] async irohad_main_case_0134, "worker_scheduler_bounds_every_ordinary_lane_under_continuous_high_backlog", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "a8b99899f8f1cfc7959d7025ee88f9f664f733a0bd68a4ab09f75ce03876bd0e", "cf9862d50f7dba51cbdc74b2c93b277a1ebf71f7b6d1aaf35e0e0aece406fc2c", "16017fcee97d57c5813b73a1ef8a631b9e7eb6f0bef8faf37b920bad9b3a58f2", 4 => { let ordinary_lane_count = RELAY_ORDINARY_RECEIVERS.len(); let high_messages = RELAY_HIGH_BURST * ordinary_lane_count; let service_bound = (RELAY_HIGH_BURST + 1) * ordinary_lane_count; let (high_tx, high_rx) = mpsc::channel(high_messages); let (payload_tx, payload_rx) = mpsc::channel(1); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); for id in 0..high_messages { high_tx .try_send(u16::try_from(id).expect("test message id fits in u16")) .expect("high-priority backlog fits its queue"); } payload_tx.try_send(10_001).expect("enqueue payload work"); chunk_tx.try_send(10_002).expect("enqueue chunk work"); low_tx.try_send(10_003).expect("enqueue low work"); let mut receivers = FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, RELAY_HIGH_BURST); let mut payload_rank = None; let mut chunk_rank = None; let mut low_rank = None; let mut high_served = 0; for rank in 1..=service_bound { let (kind, _message) = receivers.recv().await.expect("queued relay work"); match kind { RelayReceiverKind::High => high_served += 1, RelayReceiverKind::Payload => { payload_rank.get_or_insert(rank); } RelayReceiverKind::Chunk => { chunk_rank.get_or_insert(rank); } RelayReceiverKind::Low => { low_rank.get_or_insert(rank); } } } assert_eq!(payload_rank, Some(RELAY_HIGH_BURST + 1)); assert_eq!(chunk_rank, Some(2 * (RELAY_HIGH_BURST + 1))); assert_eq!(low_rank, Some(service_bound)); assert_eq!(high_served, high_messages); // Keep all senders alive through the assertions: the bound above is caused by the
+// scheduler, not by high-lane closure or exhaustion detection.
+drop((high_tx, payload_tx, chunk_tx, low_tx)); }; #[tokio::test] async irohad_main_case_0135, "shared_scheduler_bounds_chunk_and_low_under_continuous_payload_backlog", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "901b35be7d713fcf353f865eace2b343aa4eaa3ccbb7928f10649e0c4d6dc7a3", "7c3e4cfaba5767b8a2696772003f17f83a594291a0c0ad5bb6c2d1b37fc0ae44", "703509237ad165076a14b21c280a4893ca5a37b3a36b58acaaa482df63e26419", 1 => { let (_high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(64); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); for id in 0..64 { payload_tx.try_send(id).expect("enqueue payload work"); } chunk_tx.try_send(64).expect("enqueue chunk work"); low_tx.try_send(65).expect("enqueue low work"); let mut receivers = FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, RELAY_HIGH_BURST); let mut order = Vec::new(); for _ in 0..4 { let (kind, _message) = receivers.recv().await.expect("queued relay work"); order.push(kind); } irohad_main_exact_check!(eq => order, [ RelayReceiverKind::Payload, RelayReceiverKind::Chunk, RelayReceiverKind::Low, RelayReceiverKind::Payload, ]); }; #[tokio::test] async irohad_main_case_0136, "worker_scheduler_drains_closed_lanes_and_stops_only_when_all_are_closed", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "0d5d8ad393458ec07bcfdfeea5e0c40e40570a7c5defb81a8e3e9d7b7e6c8483", "fef9c31a1d7a45d32de7251cd781b3ec44ef2a691f54a39040609b17de9b58f7", "b6d705aade055dcf6893baf2e7b72e8dd26c6e99f8e5b8c814dc35f503897d4e", 3 => { let (high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(1); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); high_tx.try_send(1).expect("enqueue high work"); chunk_tx.try_send(2).expect("enqueue chunk work"); drop((high_tx, payload_tx, chunk_tx, low_tx)); let mut receivers = FairRelayReceivers::new(high_rx, payload_rx, chunk_rx, low_rx, 1); assert_eq!(receivers.recv().await, Some((RelayReceiverKind::High, 1))); assert_eq!(receivers.recv().await, Some((RelayReceiverKind::Chunk, 2))); assert_eq!(receivers.recv().await, None); }; #[tokio::test] async irohad_main_case_0137, "relay_ingress_forwards_chunk_and_low_with_continuous_payload_backlog", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "01b84871ee611317349ad29c6f3c5045678b5fd2279efbb246a68efdb7ae1215", "459ad62bc700974f683f5ae3283a9380a911f714590d6514eb50a00618dade49", "a412e01bd337f06776c0d96ed49467b36d2f4f3b2f34d4233fb38e9a3db1ac0b", 1 => { let (high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(64); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); let (work_high_tx, _work_high_rx) = mpsc::channel(1); let (work_payload_tx, _work_payload_rx) = mpsc::channel(1); let (work_chunk_tx, mut work_chunk_rx) = mpsc::channel(1); let (work_low_tx, mut work_low_rx) = mpsc::channel(1); let keypair = KeyPair::random(); let peer = Peer::new( "127.0.0.1:0".parse().expect("socket address"), keypair.public_key().clone(), ); let work = || RelayWorkItem::new(peer.clone(), iroha_core::NetworkMessage::Health, 0); for _ in 0..64 { payload_tx .try_send(work()) .expect("payload backlog fits its ingress queue"); } chunk_tx.try_send(work()).expect("enqueue chunk work"); low_tx.try_send(work()).expect("enqueue low work"); let ingress = tokio::spawn(async move { drive_network_relay_ingress( high_rx, payload_rx, chunk_rx, low_rx, &work_high_tx, &work_payload_tx, &work_chunk_tx, &work_low_tx, ) .await }); tokio::time::timeout(Duration::from_millis(100), work_chunk_rx.recv()) .await .expect("chunk lane must reach its worker queue within the service bound") .expect("chunk worker queue remains open"); tokio::time::timeout(Duration::from_millis(100), work_low_rx.recv()) .await .expect("low lane must reach its worker queue within the service bound") .expect("low worker queue remains open"); drop(high_tx); let exit = tokio::time::timeout(Duration::from_millis(100), ingress) .await .expect("closing one ingress lane must stop the ingress loop") .expect("ingress task must not panic"); irohad_main_exact_check!(eq => exit, RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)); drop((payload_tx, chunk_tx, low_tx)); }; #[tokio::test] async irohad_main_case_0138, "relay_ingress_retains_exact_item_while_worker_lane_is_full", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "bb30ac2903bd52b77785cb3482101a0eb22d9f0fb0981221a6546f612a2c1fdd", "8e62d6cb8475dc130c6dccb29e359b9401ff41add3c4978112d5e25a11f30b4a", "d220fdba4c9ee763b880d9ab511861d86fc6cb387064ee8ecbbe1aea7c737d4f", 3 => { let (high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(1); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); let (work_high_tx, _work_high_rx) = mpsc::channel(1); let (work_payload_tx, mut work_payload_rx) = mpsc::channel(1); let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1); let (work_low_tx, _work_low_rx) = mpsc::channel(1); let keypair = KeyPair::random(); let peer = Peer::new( "127.0.0.1:0".parse().expect("socket address"), keypair.public_key().clone(), ); work_payload_tx .try_send(RelayWorkItem::new( peer.clone(), iroha_core::NetworkMessage::Health, 1, )) .expect("prefill payload worker queue"); payload_tx .try_send(RelayWorkItem::new( peer, iroha_core::NetworkMessage::Health, 99, )) .expect("enqueue retained payload item"); let ingress = tokio::spawn(async move { drive_network_relay_ingress( high_rx, payload_rx, chunk_rx, low_rx, &work_high_tx, &work_payload_tx, &work_chunk_tx, &work_low_tx, ) .await }); let first = work_payload_rx .recv() .await .expect("prefilled item remains"); assert_eq!(first.payload_bytes, 1); let retained = tokio::time::timeout(Duration::from_millis(100), work_payload_rx.recv()) .await .expect("retained item must be admitted after capacity opens") .expect("payload worker queue remains open"); assert_eq!(retained.payload_bytes, 99); drop(high_tx); let exit = tokio::time::timeout(Duration::from_millis(100), ingress) .await .expect("closing one ingress lane must stop the ingress loop") .expect("ingress task must not panic"); irohad_main_exact_check!(eq => exit, RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::High)); drop((payload_tx, chunk_tx, low_tx)); }; #[tokio::test] async irohad_main_case_0139, "relay_ingress_requests_restart_when_receiver_closes", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "510215e0c800059bbbcd85774ff15f3cabe23039507e8ba7c31e78d90cd66c42", "1755db123c4827e79bd399398ea03cf63e3337ab7f3f8ddfa94a182646e2d031", "a1a158eb3ab19e840abbc4d9764a3d727e3a265c85375edf1dbe59ae088e0fb2", 1 => { let (_high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(1); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); let (work_high_tx, _work_high_rx) = mpsc::channel(1); let (work_payload_tx, _work_payload_rx) = mpsc::channel(1); let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1); let (work_low_tx, _work_low_rx) = mpsc::channel(1); drop(payload_tx); let exit = tokio::time::timeout( Duration::from_millis(100), drive_network_relay_ingress( high_rx, payload_rx, chunk_rx, low_rx, &work_high_tx, &work_payload_tx, &work_chunk_tx, &work_low_tx, ), ) .await .expect("relay ingress should notice closed receiver"); irohad_main_exact_check!(eq => exit, RelayIngressLoopExit::ReceiverClosed(RelayReceiverKind::Payload)); drop(chunk_tx); drop(low_tx); }; #[tokio::test] async irohad_main_case_0140, "relay_ingress_requests_restart_when_worker_queue_closes", "main.rs", "async", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "24af79de7523b45b40ba68ad418e55acd629d9f409aa6cf677222091983b707f", "eb481ff2b2bc1d5c6fb21e9052cbe4ac473a565b0f4eaaf0c751b0e227b06f90", "201df5c96f652421b55d1a3d4be6084223a74f9deb9fd64a755fb43614e01104", 1 => { let (_high_tx, high_rx) = mpsc::channel(1); let (payload_tx, payload_rx) = mpsc::channel(1); let (chunk_tx, chunk_rx) = mpsc::channel(1); let (low_tx, low_rx) = mpsc::channel(1); let (work_high_tx, _work_high_rx) = mpsc::channel(1); let (work_payload_tx, work_payload_rx) = mpsc::channel(1); let (work_chunk_tx, _work_chunk_rx) = mpsc::channel(1); let (work_low_tx, _work_low_rx) = mpsc::channel(1); drop(work_payload_rx); let keypair = KeyPair::random(); payload_tx .try_send(RelayWorkItem::new( Peer::new( "127.0.0.1:0".parse().expect("socket address"), keypair.public_key().clone(), ), iroha_core::NetworkMessage::Health, 0, )) .expect("enqueue payload message"); let exit = tokio::time::timeout( Duration::from_millis(100), drive_network_relay_ingress( high_rx, payload_rx, chunk_rx, low_rx, &work_high_tx, &work_payload_tx, &work_chunk_tx, &work_low_tx, ), ) .await .expect("relay ingress should notice closed worker queue"); irohad_main_exact_check!(eq => exit, RelayIngressLoopExit::WorkerClosed(RelayReceiverKind::Payload)); drop(chunk_tx); drop(low_tx); });
     }
 
     #[cfg(feature = "telemetry")]
@@ -19712,54 +15617,14 @@ mod tests {
         use serial_test::serial;
         use std::sync::Arc;
 
-        #[test]
-        #[serial]
-        fn init_global_metrics_handle_is_idempotent() {
-            let first = super::init_global_metrics_handle(false);
-            let second = super::init_global_metrics_handle(false);
-            assert!(Arc::ptr_eq(&first, &second));
-        }
+        irohad_main_logical_cases!(#[test] #[serial] sync irohad_main_case_0141, "init_global_metrics_handle_is_idempotent", "main.rs", "sync", "60da8a0adc04d628dc8c62b8d4fd6ccb410b14a34fc6b184c6dca89ddbe16f02", "94b2850934173d63eb9ff774e54e7f366ba911adfe0a1635f33398bfd9358dd7", "c8010c0fb6540f54dae3d928348d41c527fde45ded853a3d64b5cc8655e55d94", "0fc59ff41b34a0af3d29c87784f81a1ec45a6cff16d0a8cd9ce61ae8fe7efb28", 1 => { let first = super::init_global_metrics_handle(false); let second = super::init_global_metrics_handle(false); assert!(Arc::ptr_eq(&first, &second)); });
     }
 
     mod cli_args {
         #[allow(unused_imports)]
         use super::*;
 
-        #[test]
-        fn whitespace_only_arguments_are_ignored() {
-            let parsed = parse_args_from(vec![
-                OsString::from("iroha3d"),
-                OsString::from(" "),
-                OsString::from("--trace-config"),
-            ]);
-
-            assert!(parsed.startup.trace_config);
-        }
-
-        #[test]
-        fn surrounding_whitespace_is_trimmed() {
-            let parsed = parse_args_from(vec![
-                OsString::from("iroha3d"),
-                OsString::from("   --trace-config  "),
-            ]);
-
-            assert!(parsed.startup.trace_config);
-        }
-
-        #[test]
-        fn meaningful_arguments_are_preserved() {
-            let parsed = parse_args_from(vec![
-                OsString::from("iroha3d"),
-                OsString::from("--config"),
-                OsString::from("config.toml"),
-            ]);
-
-            assert_eq!(
-                parsed.config,
-                Some(PathBuf::from("config.toml")),
-                "config argument should remain untouched"
-            );
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0142, "whitespace_only_arguments_are_ignored", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2d21ac288106a86c71f3408e7f1137619568d152ce7c62858f308fd13e40d0fe", "96ba7d8353994f37c0210e85c36a937e3197e72f47bf0813db992aeaa1133977", "f851744d2a93731ddca070a45097a87d99ba0b61f55f58db782ba498afe91798", 1 => { let parsed = parse_args_from(vec![ OsString::from("iroha3d"), OsString::from(" "), OsString::from("--trace-config"), ]); assert!(parsed.startup.trace_config); }; #[test] sync irohad_main_case_0143, "surrounding_whitespace_is_trimmed", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "892b9ebef08dc5b04adb94a603383407af3ea8818ca501eb98cceb6fda947bd7", "215bebd8ccf90f29d28ad91db68d04da6ee837e27821390e8a4d3490f62623a9", "f851744d2a93731ddca070a45097a87d99ba0b61f55f58db782ba498afe91798", 1 => { let parsed = parse_args_from(vec![ OsString::from("iroha3d"), OsString::from("   --trace-config  "), ]); assert!(parsed.startup.trace_config); }; #[test] sync irohad_main_case_0144, "meaningful_arguments_are_preserved", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "03363f9fdfffed780296210f388afba61e94fe21edc83a4066d7fa7baef727ea", "3a598680ef6e6db66b806e3120282b0ae5669ceea7fea40792c2607bce9c0352", "dce0cbe443e70451919cd0df615b5707132327fbf029cd2acff408d866a9743d", 1 => { let parsed = parse_args_from(vec![ OsString::from("iroha3d"), OsString::from("--config"), OsString::from("config.toml"), ]); irohad_main_exact_check!(eq => parsed.config, Some(PathBuf::from("config.toml")), "config argument should remain untouched"); });
     }
 
     mod manifest_crypto_checks {
@@ -19994,13 +15859,7 @@ mod tests {
                 .expect("sign context-bound genesis fixture")
         }
 
-        #[test]
-        fn manifest_crypto_matches_config() {
-            let manifest = sample_manifest();
-            let config = sample_config();
-            ensure_manifest_crypto_matches(&manifest, &config)
-                .expect("expected manifest and config to match");
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0145, "manifest_crypto_matches_config", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fb84dcfe06968a4d252482cd854095d75531f25d440f93829cf7e4daf3934e77", "e90ab5829373eca69530e121df4a6e858691caa3c30119246df5bdaddcdec424", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let manifest = sample_manifest(); let config = sample_config(); ensure_manifest_crypto_matches(&manifest, &config) .expect("expected manifest and config to match"); });
 
         #[test]
         fn detects_hash_mismatch() {
@@ -20009,211 +15868,11 @@ mod tests {
             config.crypto.default_hash = "sm3-256".to_owned();
             let err = ensure_manifest_crypto_matches(&manifest, &config)
                 .expect_err("hash mismatch should be detected");
-            assert!(
-                err.contains("default_hash"),
-                "error should mention hash: {err}"
-            );
+            irohad_main_exact_check!(bool => err.contains("default_hash"), "error should mention hash: {err}");
         }
 
-        #[test]
-        fn detects_allowed_signing_mismatch() {
-            let mut manifest = sample_manifest();
-            let crypto = ManifestCrypto {
-                allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
-                default_hash: "sm3-256".to_owned(),
-                ..Default::default()
-            };
-            manifest = manifest.into_builder().with_crypto(crypto).build_raw();
-
-            let config = sample_config();
-            let err = ensure_manifest_crypto_matches(&manifest, &config)
-                .expect_err("allowed signing mismatch should be detected");
-            assert!(
-                err.contains("allowed_signing"),
-                "error should mention allowed_signing mismatch: {err}"
-            );
-        }
-
-        #[test]
-        fn detects_allowed_curve_ids_mismatch() {
-            let manifest = sample_manifest();
-            let mut config = sample_config();
-            config.crypto.allowed_curve_ids.push(2);
-
-            let err = ensure_manifest_crypto_matches(&manifest, &config)
-                .expect_err("curve id mismatch should be detected");
-            assert!(
-                err.contains("allowed_curve_ids"),
-                "error should mention allowed_curve_ids mismatch: {err}"
-            );
-        }
-
-        #[test]
-        fn verify_genesis_metadata_rejects_crypto_mismatch_in_block() -> eyre::Result<()> {
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-            let mut config = sample_config();
-            let genesis_keys = config.common.key_pair.clone();
-            let chain = config.common.chain.clone();
-            let manifest = GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from("."))
-                .build_raw()
-                .with_consensus_meta();
-            let genesis_block = manifest.build_and_sign(&genesis_keys)?;
-
-            let mut instructions = Vec::new();
-            for tx in genesis_block.0.external_transactions() {
-                if let Executable::Instructions(batch) = tx.instructions() {
-                    instructions.extend(batch.iter().cloned());
-                }
-            }
-
-            let handshake_meta = instructions
-                .iter()
-                .filter_map(|instr| instr.as_any().downcast_ref::<SetParameter>())
-                .find_map(|set| {
-                    if let Parameter::Custom(custom) = set.inner()
-                        && custom.id() == &consensus_metadata::handshake_meta_id()
-                    {
-                        decode_consensus_handshake_meta(custom.payload()).ok()
-                    } else {
-                        None
-                    }
-                })
-                .expect("handshake meta should be present in genesis");
-            let (mode, mode_tag) = match handshake_meta.mode {
-                iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned => (
-                    iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-                    iroha_core::sumeragi::consensus::PERMISSIONED_TAG.to_string(),
-                ),
-                iroha_data_model::parameter::system::SumeragiConsensusMode::Npos => (
-                    iroha_data_model::block::consensus_v2::ConsensusMode::Npos,
-                    iroha_core::sumeragi::consensus::NPOS_TAG.to_string(),
-                ),
-            };
-            let proto = handshake_meta.wire_protocol_version;
-            let consensus_fingerprint = handshake_meta.consensus_fingerprint.into_bytes();
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None)
-                .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
-            let consensus_caps = iroha_p2p::ConsensusHandshakeCaps {
-                mode,
-                proto_version: proto,
-                consensus_fingerprint,
-                config: config_caps,
-            };
-
-            config.genesis.public_key = genesis_keys.public_key().clone();
-            config.common.chain = chain;
-            config.common.key_pair = genesis_keys.clone();
-            config.crypto.allowed_signing = vec![Algorithm::Ed25519];
-
-            let err =
-                verify_genesis_metadata(&genesis_block, &config, &consensus_caps, &mode_tag, proto)
-                    .expect_err("crypto mismatch should be detected");
-            let report = format!("{err:?}");
-            assert!(
-                report.contains("crypto manifest") || report.contains("crypto mismatch"),
-                "unexpected error: {report}"
-            );
-
-            Ok(())
-        }
-
-        #[test]
-        fn genesis_validation_accepts_bls_controllers_when_crypto_config_applied() {
-            use std::sync::Arc;
-
-            use iroha_core::{block::ValidBlock, kura::Kura, query::store::LiveQueryStore};
-            use iroha_data_model::{account::curve::CurveId, prelude::*};
-            use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
-
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-
-            let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
-            let genesis_account_id = SAMPLE_GENESIS_ACCOUNT_ID.clone();
-            let domain_id: DomainId =
-                DomainId::try_new("wonderland", "universal").expect("valid domain id");
-            let bls_keypair = iroha_crypto::KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-            let bls_account_id = AccountId::new(bls_keypair.public_key().clone());
-
-            let tx = TransactionBuilder::new_genesis(
-                genesis_account_id.clone(),
-                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            )
-            .with_instructions([
-                InstructionBox::from(Register::domain(Domain::new(domain_id.clone()))),
-                InstructionBox::from(Register::account(Account::new(bls_account_id.clone()))),
-            ])
-            .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key());
-            let block = SignedBlock::genesis(
-                vec![tx],
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(),
-                None,
-                None,
-            );
-
-            let world = World::with(
-                [genesis_domain(
-                    SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
-                )],
-                [genesis_account(
-                    SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
-                )],
-                [],
-            );
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(world, Arc::clone(&kura), query);
-            let nexus = state.nexus_snapshot();
-            let lane_manifests = Arc::new(
-                LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance),
-            );
-            state.install_lane_manifests(&lane_manifests);
-
-            let mut crypto = iroha_config::parameters::actual::Crypto::default();
-            if !crypto.allowed_signing.contains(&Algorithm::BlsNormal) {
-                crypto.allowed_signing.push(Algorithm::BlsNormal);
-            }
-            crypto.allowed_signing.sort();
-            crypto.allowed_signing.dedup();
-            let mut curve_ids = crypto
-                .allowed_signing
-                .iter()
-                .filter_map(|algo| CurveId::try_from_algorithm(*algo).ok())
-                .map(CurveId::as_u8)
-                .collect::<Vec<_>>();
-            curve_ids.sort_unstable();
-            curve_ids.dedup();
-            crypto.allowed_curve_ids = curve_ids;
-            state.set_crypto(crypto);
-
-            let topology = Topology::new(vec![PeerId::new(
-                SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
-            )]);
-            let time_source = TimeSource::new_system();
-            let mut voting_block = None;
-            let result = ValidBlock::validate_keep_voting_block(
-                block,
-                &topology,
-                &genesis_account_id,
-                &time_source,
-                &state,
-                &mut voting_block,
-                false,
-            )
-            .unpack(|_| {});
-
-            if let Err((block, error)) = result {
-                let results = block
-                    .results()
-                    .map(|result| format!("{result:?}"))
-                    .collect::<Vec<_>>();
-                panic!(
-                    "genesis validation should accept BLS controllers when crypto config allows \
-                     it: {error:?}; transaction results: {results:?}"
-                );
-            }
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0146, "detects_allowed_signing_mismatch", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e7e2a361e44d99748fb99db1cc6813d1fa7ad46ff3f1a9463f96f7f7e32f3122", "853385cfc86ff4b25fd4a63c82f23a4670ae96c22be62bf1a4af73d5e5904583", "5cadaddd1cf23e308b32569c8c7d5564d41b609fbb388466d078eaa85dd23296", 1 => { let mut manifest = sample_manifest(); let crypto = ManifestCrypto { allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2], default_hash: "sm3-256".to_owned(), ..Default::default() }; manifest = manifest.into_builder().with_crypto(crypto).build_raw(); let config = sample_config(); let err = ensure_manifest_crypto_matches(&manifest, &config) .expect_err("allowed signing mismatch should be detected"); irohad_main_exact_check!(bool => err.contains("allowed_signing"), "error should mention allowed_signing mismatch: {err}"); }; #[test] sync irohad_main_case_0147, "detects_allowed_curve_ids_mismatch", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2c66a2a5ea6b094b3c5c32f4af96f1046ce662f6881df0e53bb21a0881197707", "260ced0db2c79df3118f20e5c5807c053b7206c5c56850a5de526f8eeca83cce", "9b219526fbc5fa5faba04329c1e9077fbce460178cd4444ef2b81c27bbecf39f", 1 => { let manifest = sample_manifest(); let mut config = sample_config(); config.crypto.allowed_curve_ids.push(2); let err = ensure_manifest_crypto_matches(&manifest, &config) .expect_err("curve id mismatch should be detected"); irohad_main_exact_check!(bool => err.contains("allowed_curve_ids"), "error should mention allowed_curve_ids mismatch: {err}"); }; #[test] result irohad_main_case_0148, "verify_genesis_metadata_rejects_crypto_mismatch_in_block", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9fc24c88b57f2b1d9df96162c97d7894c347a6fae70dcde87f3faaa441411027", "18f7b405f3d6cf5f1480418a78ee08939134155cb424cc4fdd992d276e531de6", "112cf36ebd52cabb1cb06a644f859ee66e08ccdbccb58129cefd0416ea72c5ff", 1 => { let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let mut config = sample_config(); let genesis_keys = config.common.key_pair.clone(); let chain = config.common.chain.clone(); let manifest = GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from(".")) .build_raw() .with_consensus_meta(); let genesis_block = manifest.build_and_sign(&genesis_keys)?; let mut instructions = Vec::new(); for tx in genesis_block.0.external_transactions() { if let Executable::Instructions(batch) = tx.instructions() { instructions.extend(batch.iter().cloned()); } } let handshake_meta = instructions .iter() .filter_map(|instr| instr.as_any().downcast_ref::<SetParameter>()) .find_map(|set| { if let Parameter::Custom(custom) = set.inner() && custom.id() == &consensus_metadata::handshake_meta_id() { decode_consensus_handshake_meta(custom.payload()).ok() } else { None } }) .expect("handshake meta should be present in genesis"); let (mode, mode_tag) = match handshake_meta.mode { iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned => ( iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, iroha_core::sumeragi::consensus::PERMISSIONED_TAG.to_string(), ), iroha_data_model::parameter::system::SumeragiConsensusMode::Npos => ( iroha_data_model::block::consensus_v2::ConsensusMode::Npos, iroha_core::sumeragi::consensus::NPOS_TAG.to_string(), ), }; let proto = handshake_meta.wire_protocol_version; let consensus_fingerprint = handshake_meta.consensus_fingerprint.into_bytes(); let config_caps = build_consensus_config_caps(&config.nexus, None, None) .map_err(|err| eyre::eyre!(format!("{err:?}")))?; let consensus_caps = iroha_p2p::ConsensusHandshakeCaps { mode, proto_version: proto, consensus_fingerprint, config: config_caps, }; config.genesis.public_key = genesis_keys.public_key().clone(); config.common.chain = chain; config.common.key_pair = genesis_keys.clone(); config.crypto.allowed_signing = vec![Algorithm::Ed25519]; let err = verify_genesis_metadata(&genesis_block, &config, &consensus_caps, &mode_tag, proto) .expect_err("crypto mismatch should be detected"); let report = format!("{err:?}"); irohad_main_exact_check!(bool => report.contains("crypto manifest") || report.contains("crypto mismatch"), "unexpected error: {report}"); Ok(()) }; #[test] sync irohad_main_case_0149, "genesis_validation_accepts_bls_controllers_when_crypto_config_applied", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6044371d9f63f77cf43ae66a2c549073764d012bafb4c90688679eb6f25887ef", "74f9b8b454fe1a614d1a9389e20911652fa285ac715f0d0ccccad78321dda8c6", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { use std::sync::Arc; use iroha_core::{block::ValidBlock, kura::Kura, query::store::LiveQueryStore}; use iroha_data_model::{account::curve::CurveId, prelude::*}; use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR}; let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000"); let genesis_account_id = SAMPLE_GENESIS_ACCOUNT_ID.clone(); let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("valid domain id"); let bls_keypair = iroha_crypto::KeyPair::random_with_algorithm(Algorithm::BlsNormal); let bls_account_id = AccountId::new(bls_keypair.public_key().clone()); let tx = TransactionBuilder::new_genesis( genesis_account_id.clone(), iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([ InstructionBox::from(Register::domain(Domain::new(domain_id.clone()))), InstructionBox::from(Register::account(Account::new(bls_account_id.clone()))), ]) .sign(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key()); let block = SignedBlock::genesis( vec![tx], SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key(), None, None, ); let world = World::with( [genesis_domain( SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), )], [genesis_account( SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), )], [], ); let kura = Kura::blank_kura_for_testing(); let query = LiveQueryStore::start_test(); let state = State::new_for_testing(world, Arc::clone(&kura), query); let nexus = state.nexus_snapshot(); let lane_manifests = Arc::new( LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance), ); state.install_lane_manifests(&lane_manifests); let mut crypto = iroha_config::parameters::actual::Crypto::default(); if !crypto.allowed_signing.contains(&Algorithm::BlsNormal) { crypto.allowed_signing.push(Algorithm::BlsNormal); } crypto.allowed_signing.sort(); crypto.allowed_signing.dedup(); let mut curve_ids = crypto .allowed_signing .iter() .filter_map(|algo| CurveId::try_from_algorithm(*algo).ok()) .map(CurveId::as_u8) .collect::<Vec<_>>(); curve_ids.sort_unstable(); curve_ids.dedup(); crypto.allowed_curve_ids = curve_ids; state.set_crypto(crypto); let topology = Topology::new(vec![PeerId::new( SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(), )]); let time_source = TimeSource::new_system(); let mut voting_block = None; let result = ValidBlock::validate_keep_voting_block( block, &topology, &genesis_account_id, &time_source, &state, &mut voting_block, false, ) .unpack(|_| {}); if let Err((block, error)) = result { let results = block .results() .map(|result| format!("{result:?}")) .collect::<Vec<_>>(); panic!( "genesis validation should accept BLS controllers when crypto config allows \
+                     it: {error:?}; transaction results: {results:?}" ); } });
 
         #[test]
         fn fresh_v2_genesis_staging_does_not_commit_state_or_kura() {
@@ -20289,13 +15948,7 @@ mod tests {
             .expect("freeze staged height context");
             assert_eq!(bootstrap.context().height, 1);
             assert_eq!(bootstrap.context().roster.len(), voter_keys.len());
-            assert!(
-                bootstrap
-                    .context()
-                    .roster
-                    .iter()
-                    .all(|entry| entry.power == 1)
-            );
+            irohad_main_exact_check!(bool => bootstrap .context() .roster .iter() .all(|entry| entry.power == 1));
             drop(staged);
 
             assert_eq!(state.committed_height(), before_height);
@@ -20380,481 +16033,11 @@ mod tests {
             }
         }
 
-        #[test]
-        fn check_config_offline_executes_available_genesis() {
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-            let fixture = offline_semantic_genesis_fixture([]);
-
-            validate_genesis_execution_offline(
-                &fixture.config,
-                &fixture.genesis,
-                &fixture.authority,
-                fixture.mode,
-                fixture.parameters,
-                fixture.cadence_ms,
-                load_configured_kagemusha_release_catalog(&fixture.config)
-                    .expect("an omitted release cache uses an empty catalog"),
-            )
-            .expect("valid genesis should execute in the disposable overlay");
-        }
-
-        #[test]
-        fn check_config_installs_offline_catalog_before_genesis_activation() {
-            let source = include_str!("main.rs");
-            let check_path = source
-                .split_once("fn validate_genesis_execution_offline(")
-                .expect("offline genesis validator")
-                .1
-                .split_once("fn enforce_build_line(")
-                .expect("end offline genesis validator")
-                .0;
-            let install = check_path
-                .find("state.set_kagemusha_release_catalog(kagemusha_release_catalog)")
-                .expect("check-config catalog installation");
-            let execute = check_path
-                .find("ValidBlock::validate_signed_genesis_keep_voting_block(")
-                .expect("offline genesis execution");
-            let freeze = check_path
-                .find("freeze_staged_genesis_v2(")
-                .expect("staged genesis freeze");
-            assert!(install < execute);
-            assert!(execute < freeze);
-            assert!(
-                !check_path.contains("ensure_mandatory_offline"),
-                "offline support must not introduce a genesis readiness gate"
-            );
-
-            let runtime_path = source
-                .split_once("pub async fn start_with_runtime_deps(")
-                .expect("runtime startup")
-                .1
-                .split_once("// Resolve the complete replay boundary")
-                .expect("end runtime catalog setup")
-                .0;
-            assert!(
-                runtime_path
-                    .contains("install_configured_kagemusha_release_catalog(&mut state, &config)")
-            );
-        }
-
-        #[test]
-        fn check_config_accepts_taira_without_offline_backend_settings() {
-            let mut config = sample_config();
-            config.common.chain = ChainId::from("taira");
-            config.confidential.enabled = true;
-            config.confidential.assume_valid = false;
-
-            validate_config_for_check(&config, None, false)
-                .expect("Taira has universal offline primitives without backend enablement");
-        }
-
-        #[test]
-        fn check_config_qualifies_the_fixed_moderation_strict_ingress() {
-            let mut exact = sample_config();
-            configure_exact_moderation_strict_ingress(&mut exact);
-            assert!(
-                validate_config_for_check(&exact, None, false)
-                    .expect("exact fixed moderation ingress must pass static check-config")
-                    .is_none()
-            );
-
-            for (mutation, expected) in [
-                (0, "runtime-provider binding is substituted"),
-                (1, "runtime-provider binding is stale or revoked"),
-            ] {
-                let mut invalid = exact.clone();
-                let moderation = invalid
-                    .torii
-                    .sorafs_storage
-                    .moderation_orchestrator
-                    .as_mut()
-                    .expect("configured moderation runtime");
-                if mutation == 0 {
-                    moderation.strict_ingress_handle =
-                        "torii.sorafs.moderation-strict-ingress.secondary".into();
-                } else {
-                    moderation.strict_ingress_revision += 1;
-                }
-                let report = validate_config_for_check(&invalid, None, false)
-                    .expect_err("invalid fixed ingress binding must fail check-config");
-                assert!(format!("{report:#}").contains(expected));
-            }
-        }
-
-        #[test]
-        fn configured_kagemusha_catalog_loader_is_optional_for_every_asset() {
-            let mut config = sample_config();
-            config.settlement.offline.kagemusha_release_policy_path = None;
-            config.settlement.offline.kagemusha_artifact_dir = None;
-            assert!(
-                load_configured_kagemusha_release_catalog(&config)
-                    .expect("an omitted verifier cache uses an empty catalog")
-                    .is_empty()
-            );
-
-            config.settlement.offline.escrow_accounts.insert(
-                iroha_data_model::asset::AssetDefinitionId::derive_from_components(
-                    iroha_data_model::domain::DomainId::try_new("offline", "universal")
-                        .expect("offline asset domain"),
-                    "cash".parse().expect("offline asset name"),
-                ),
-                iroha_test_samples::ALICE_ID.clone(),
-            );
-            assert!(
-                load_configured_kagemusha_release_catalog(&config)
-                    .expect("runtime escrow state must not require a process-local catalog")
-                    .is_empty()
-            );
-
-            config.settlement.offline.kagemusha_release_policy_path =
-                Some(PathBuf::from("/tmp/policy.norito"));
-            assert!(
-                load_configured_kagemusha_release_catalog(&config)
-                    .err()
-                    .expect("catalog paths must be configured together")
-                    .contains("configured together")
-            );
-        }
-
-        #[test]
-        fn configured_kagemusha_catalog_loader_uses_seal_without_fallback() {
-            let mut config = sample_config();
-            config.settlement.offline.kagemusha_release_policy_path =
-                Some(PathBuf::from("/missing/policy.norito"));
-            config.settlement.offline.kagemusha_artifact_dir =
-                Some(PathBuf::from("/missing/artifacts"));
-            config
-                .settlement
-                .offline
-                .kagemusha_catalog_qualification_seal_path =
-                Some(PathBuf::from("/missing/catalog-seal.norito"));
-
-            let error = load_configured_kagemusha_release_catalog(&config)
-                .err()
-                .expect("configured seal must select the fail-closed sealed loader");
-            assert!(
-                error.contains("sealed Kagemusha V4 release catalog without fallback"),
-                "unexpected sealed catalog error: {error}"
-            );
-        }
-
-        #[test]
-        fn qualification_seal_check_requires_local_genesis() {
-            let config = sample_config();
-
-            let error = validate_config_for_check(&config, None, true).err().expect(
-                "seal publication must wait for full Kagemusha release and genesis validation",
-            );
-            let rendered = format!("{error:?}");
-            assert!(
-                rendered.contains("requires locally available genesis"),
-                "unexpected missing-genesis error: {rendered}"
-            );
-        }
-
-        #[test]
-        fn check_config_offline_rejects_genesis_instruction_failure() {
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-            let duplicate_domain =
-                DomainId::try_new("duplicate", "universal").expect("valid domain id");
-            let instructions = [
-                Register::domain(Domain::new(duplicate_domain.clone())).into(),
-                Register::domain(Domain::new(duplicate_domain)).into(),
-            ];
-            let fixture = offline_semantic_genesis_fixture(instructions);
-
-            let error = validate_genesis_execution_offline(
-                &fixture.config,
-                &fixture.genesis,
-                &fixture.authority,
-                fixture.mode,
-                fixture.parameters,
-                fixture.cadence_ms,
-                load_configured_kagemusha_release_catalog(&fixture.config)
-                    .expect("an omitted release cache uses an empty catalog"),
-            )
-            .expect_err("duplicate genesis registration must fail semantic execution");
-            let rendered = format!("{error:?}");
-            assert!(
-                rendered.contains("genesis instruction execution failed"),
-                "unexpected offline validation error: {rendered}"
-            );
-        }
-
-        #[test]
-        fn consensus_config_caps_use_canonical_v2_fields() {
-            let config = sample_config();
-            let caps = build_consensus_config_caps(&config.nexus, None, None)
-                .expect("config caps should build");
-            let expected_nexus_policy_digest = iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
-                &config.nexus,
-                None,
-                None,
-            )
-            .expect("default Nexus config should produce a policy digest");
-
-            assert_eq!(caps.v2_config_fingerprint, [0; 32]);
-            assert_eq!(caps.nexus_policy_digest, expected_nexus_policy_digest);
-            assert_eq!(
-                caps.ivm_gas_schedule_hash,
-                <[u8; 32]>::from(ivm::gas::schedule_hash())
-            );
-        }
-
-        #[test]
-        fn consensus_caps_use_frozen_height_context_mode() {
-            use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-            let config = sample_config();
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None)
-                .expect("config caps should build");
-            let signed_context = iroha_data_model::block::consensus_v2::SumeragiV2GenesisContextParameters::recommended();
-
-            let permissioned_state = State::new_for_testing(
-                World::new(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let permissioned_world = permissioned_state.world_view();
-            let (mode_tag_perm, bls_perm, caps_perm) = compute_consensus_handshake_caps(
-                &permissioned_world,
-                u64::try_from(permissioned_state.committed_height()).unwrap_or(u64::MAX),
-                &config,
-                &config_caps,
-                iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-                signed_context,
-            )
-            .expect("valid permissioned v2 handshake config");
-            assert_eq!(
-                mode_tag_perm,
-                iroha_core::sumeragi::consensus::PERMISSIONED_TAG
-            );
-            assert_eq!(bls_perm, "bls-iroha2:permissioned-sumeragi:v2");
-            assert_eq!(
-                caps_perm.config.nexus_policy_digest, config_caps.nexus_policy_digest,
-                "the Nexus policy digest remains an independent admission gate",
-            );
-            assert_ne!(
-                caps_perm.config.v2_config_fingerprint, [0; 32],
-                "the handshake must replace the pre-world placeholder with the canonical v2 fingerprint",
-            );
-            let permissioned_fp = caps_perm.consensus_fingerprint;
-            let permissioned_v2_config_fp = caps_perm.config.v2_config_fingerprint;
-
-            let npos_world = World::new();
-            {
-                let mut block = npos_world.block();
-                let npos = iroha_data_model::parameter::system::SumeragiNposParameters::default();
-                block
-                    .parameters
-                    .get_mut()
-                    .set_parameter(Parameter::Custom(npos.into_custom_parameter()));
-                block.commit();
-            }
-            let npos_state = State::new_for_testing(
-                npos_world,
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let npos_world = npos_state.world_view();
-            let (mode_tag_npos, bls_npos, caps_npos) = compute_consensus_handshake_caps(
-                &npos_world,
-                u64::try_from(npos_state.committed_height()).unwrap_or(u64::MAX),
-                &config,
-                &config_caps,
-                iroha_data_model::block::consensus_v2::ConsensusMode::Npos,
-                signed_context,
-            )
-            .expect("valid NPoS v2 handshake config");
-            assert_eq!(mode_tag_npos, iroha_core::sumeragi::consensus::NPOS_TAG);
-            assert_eq!(bls_npos, "bls-iroha2:npos-sumeragi:v2");
-            assert_eq!(
-                caps_npos.config.nexus_policy_digest,
-                config_caps.nexus_policy_digest,
-            );
-            assert_ne!(
-                permissioned_v2_config_fp, caps_npos.config.v2_config_fingerprint,
-                "the canonical shared-config fingerprint must bind the active v2 mode",
-            );
-            assert_ne!(
-                permissioned_fp, caps_npos.consensus_fingerprint,
-                "the frozen height-context mode must change the consensus fingerprint"
-            );
-        }
-
-        #[test]
-        fn verify_genesis_metadata_rejects_consensus_mode_mismatch() -> eyre::Result<()> {
-            use iroha_data_model::parameter::system::SumeragiConsensusMode;
-
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-            let config = sample_config();
-            let genesis_keys = config.common.key_pair.clone();
-            let chain = config.common.chain.clone();
-            let permissioned_genesis =
-                GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from("."))
-                    .build_raw()
-                    .with_consensus_meta()
-                    .build_and_sign(&genesis_keys)?;
-            let npos_genesis =
-                GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from("."))
-                    .append_parameter(Parameter::Custom(
-                        iroha_data_model::parameter::system::SumeragiNposParameters::default()
-                            .into_custom_parameter(),
-                    ))
-                    .build_raw()
-                    .with_consensus_mode(SumeragiConsensusMode::Npos)
-                    .with_consensus_meta()
-                    .build_and_sign(&genesis_keys)?;
-
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None)
-                .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
-            let (mode_tag, _bls_domain, consensus_caps, _) =
-                consensus_caps_from_genesis(&permissioned_genesis, &config_caps, &config.sumeragi)
-                    .expect("permissioned signed genesis must produce canonical v2 caps");
-
-            let proto = iroha_core::sumeragi::consensus::PROTO_VERSION;
-            let err =
-                verify_genesis_metadata(&npos_genesis, &config, &consensus_caps, &mode_tag, proto)
-                    .expect_err("signed genesis mode mismatch should be detected");
-            assert!(
-                format!("{err:?}").contains("consensus_mode"),
-                "error should mention consensus_mode mismatch: {err:?}"
-            );
-
-            Ok(())
-        }
-
-        #[test]
-        fn verify_genesis_metadata_rejects_fingerprint_mismatch() -> eyre::Result<()> {
-            use iroha_core::{kura::Kura, query::store::LiveQueryStore};
-
-            let _registry_guard = instruction_registry_test_guard();
-            iroha_genesis::init_instruction_registry();
-            let mut config = sample_config();
-            let genesis_keys = config.common.key_pair.clone();
-            let chain = config.common.chain.clone();
-
-            // Build a canonical manifest with consensus metadata, then tamper with the advertised
-            // fingerprint so genesis validation should fail.
-            let manifest = GenesisBuilder::new_without_executor(chain, PathBuf::from("."))
-                .build_raw()
-                .with_consensus_meta();
-            let mut manifest_value =
-                norito::json::value::to_value(&manifest).expect("serialize manifest");
-            if let Some(obj) = manifest_value.as_object_mut() {
-                obj.insert(
-                    "consensus_fingerprint".to_owned(),
-                    norito::json::Value::String(
-                        "0x00000000000000000000000000000000000000000000000000000000000000ff"
-                            .to_owned(),
-                    ),
-                );
-            } else {
-                panic!("manifest must serialize as a JSON object");
-            }
-            let tampered: RawGenesisTransaction =
-                norito::json::value::from_value(manifest_value).expect("decode tampered manifest");
-            let genesis_block = tampered.build_and_sign(&genesis_keys)?;
-
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None)
-                .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
-            let kura = Kura::blank_kura_for_testing();
-            let query = LiveQueryStore::start_test();
-            let state = State::new_for_testing(World::new(), kura, query);
-            let world = state.world_view();
-            let height = u64::try_from(state.committed_height()).unwrap_or(u64::MAX);
-            let (mode_tag, _bls_domain, consensus_caps) = compute_consensus_handshake_caps(
-                &world,
-                height,
-                &config,
-                &config_caps,
-                iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-                iroha_data_model::block::consensus_v2::SumeragiV2GenesisContextParameters::recommended(),
-            )
-            .expect("valid v2 handshake config");
-
-            // Diverge the runtime chain after computing consensus caps to force a
-            // fingerprint mismatch without altering the embedded handshake metadata.
-            config.common.chain = ChainId::from("fingerprint-mismatch");
-            let proto = iroha_core::sumeragi::consensus::PROTO_VERSION;
-            let err =
-                verify_genesis_metadata(&genesis_block, &config, &consensus_caps, &mode_tag, proto)
-                    .expect_err("tampered fingerprint should be rejected");
-            assert!(
-                format!("{err:?}")
-                    .to_ascii_lowercase()
-                    .contains("fingerprint"),
-                "expected fingerprint mismatch error, got {err:?}"
-            );
-
-            Ok(())
-        }
-
-        #[cfg(feature = "sm")]
-        #[test]
-        fn manifest_crypto_applies_without_genesis_block() -> eyre::Result<()> {
-            let genesis_keys = KeyPair::random();
-            let mut config_table = config_factory(genesis_keys.public_key());
-            iroha_config::base::toml::Writer::new(&mut config_table)
-                .write(["kura", "store_dir"], "./storage")
-                .write(["snapshot", "store_dir"], "./snapshots")
-                .write(["dev_telemetry", "out_file"], "./telemetry.log");
-            if let Some(genesis_table) = config_table
-                .get_mut("genesis")
-                .and_then(toml::Value::as_table_mut)
-            {
-                genesis_table.remove("file");
-            }
-
-            let mut manifest_crypto = ManifestCrypto::default();
-            manifest_crypto.default_hash = "sm3-256".to_owned();
-            manifest_crypto.allowed_signing = vec![Algorithm::Ed25519, Algorithm::Sm2];
-            manifest_crypto.sm2_distid_default = "CN1234567812345678".to_owned();
-
-            let manifest = GenesisBuilder::new_without_executor(
-                ChainId::from("test-chain"),
-                PathBuf::from("."),
-            )
-            .with_crypto(manifest_crypto)
-            .build_raw();
-
-            let temp_dir = tempfile::tempdir()?;
-            let config_path = temp_dir.path().join("config.toml");
-            let manifest_path = temp_dir.path().join("manifest.json");
-
-            std::fs::write(&config_path, toml::to_string(&config_table)?)?;
-            std::fs::write(&manifest_path, norito::json::to_vec(&manifest)?)?;
-
-            let (config, genesis) = read_config_and_genesis(&Args {
-                config: Some(config_path),
-                genesis_manifest_json: Some(manifest_path),
-                startup: StartupArgs {
-                    check_config: false,
-                    write_kagemusha_catalog_qualification_seal: None,
-                    trace_config: false,
-                    config_blake3: None,
-                },
-                terminal_colors: false,
-                language: None,
-                sora: false,
-                fastpq_execution_mode: None,
-                fastpq_poseidon_mode: None,
-                fastpq_device_class: None,
-                fastpq_chip_family: None,
-                fastpq_gpu_kind: None,
-            })
-            .map_err(|report| eyre::eyre!("{report:?}"))?;
-
-            assert!(genesis.is_none());
-            assert!(config.crypto.default_hash.eq_ignore_ascii_case("sm3-256"));
-            assert!(config.crypto.allowed_signing.contains(&Algorithm::Sm2));
-            assert_eq!(config.crypto.sm2_distid_default, "CN1234567812345678");
-
-            Ok(())
-        }
+        irohad_main_logical_cases!(#[test] sync irohad_main_case_0150, "check_config_offline_executes_available_genesis", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6962be1af4d11fddc1bd3e43048ed4dbc6c78b8f57ac6977b7cae00adefb6d27", "5e4df6ba4de0bb0838a14f5a861316e876bdf26b8abb0e07431920fa04332e6e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let fixture = offline_semantic_genesis_fixture([]); validate_genesis_execution_offline( &fixture.config, &fixture.genesis, &fixture.authority, fixture.mode, fixture.parameters, fixture.cadence_ms, load_configured_kagemusha_release_catalog(&fixture.config) .expect("an omitted release cache uses an empty catalog"), ) .expect("valid genesis should execute in the disposable overlay"); }; #[test] sync irohad_main_case_0151, "check_config_installs_offline_catalog_before_genesis_activation", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cb456c6a541abce44619b6c7155954473034bd96deeac4166d018db07d3932e9", "ebb6aadaeb45e89005c1de8fd47785b42a31dceb20395fa84cd7fd13d301a99d", "99f1f04318a0d086ecf1288d1bcbfb1a51e5c895bcaccc34099b5ec51139ecea", 4 => { let source = include_str!("main.rs"); let check_path = source .split_once("fn validate_genesis_execution_offline(") .expect("offline genesis validator") .1 .split_once("fn enforce_build_line(") .expect("end offline genesis validator") .0; let install = check_path .find("state.set_kagemusha_release_catalog(kagemusha_release_catalog)") .expect("check-config catalog installation"); let execute = check_path .find("ValidBlock::validate_signed_genesis_keep_voting_block(") .expect("offline genesis execution"); let freeze = check_path .find("freeze_staged_genesis_v2(") .expect("staged genesis freeze"); assert!(install < execute); assert!(execute < freeze); irohad_main_exact_check!(bool => !check_path.contains("ensure_mandatory_offline"), "offline support must not introduce a genesis readiness gate"); let runtime_path = source .split_once("pub async fn start_with_runtime_deps(") .expect("runtime startup") .1 .split_once("// Resolve the complete replay boundary") .expect("end runtime catalog setup") .0; irohad_main_exact_check!(bool => runtime_path .contains("install_configured_kagemusha_release_catalog(&mut state, &config)")); }; #[test] sync irohad_main_case_0152, "check_config_accepts_taira_without_offline_backend_settings", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2cba49168eb84ce93f81c243358e133091fea77668d8188e27e89f3f4e15c821", "34f90ca430d353a0955b5f87aec3b272c8e8fce032e99722a01451c6bc60c242", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut config = sample_config(); config.common.chain = ChainId::from("taira"); config.confidential.enabled = true; config.confidential.assume_valid = false; validate_config_for_check(&config, None, false) .expect("Taira has universal offline primitives without backend enablement"); }; #[test] sync irohad_main_case_0153, "check_config_qualifies_the_fixed_moderation_strict_ingress", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2af321a4f6025cdabbc76e2cdbda649eecfff7ab04ce1c69c5515e1161e02327", "888a9ffc3f0cbd75f64b22bafc518cff4ec0dd206279ed7ba59acbcb4269be33", "c3b265c78099eb4f285b65e76526205fd7d72619d9b6337ed604915002eb78f6", 2 => { let mut exact = sample_config(); configure_exact_moderation_strict_ingress(&mut exact); irohad_main_exact_check!(bool => validate_config_for_check(&exact, None, false) .expect("exact fixed moderation ingress must pass static check-config") .is_none()); for (mutation, expected) in [ (0, "runtime-provider binding is substituted"), (1, "runtime-provider binding is stale or revoked"), ] { let mut invalid = exact.clone(); let moderation = invalid .torii .sorafs_storage .moderation_orchestrator .as_mut() .expect("configured moderation runtime"); if mutation == 0 { moderation.strict_ingress_handle = "torii.sorafs.moderation-strict-ingress.secondary".into(); } else { moderation.strict_ingress_revision += 1; } let report = validate_config_for_check(&invalid, None, false) .expect_err("invalid fixed ingress binding must fail check-config"); assert!(format!("{report:#}").contains(expected)); } }; #[test] sync irohad_main_case_0154, "configured_kagemusha_catalog_loader_is_optional_for_every_asset", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1df4dc59fb6d1ef10a4d80d50ff16df3b84d4de5301b18deff3e4550a8cbb826", "2e8826817f4fa51344180f885c5b582e27e1da895f4323c99d68b6ed812e7520", "7b9a8e776bcca710dd49ed64b7530adebb39c5dd782a602c360f336a779810db", 3 => { let mut config = sample_config(); config.settlement.offline.kagemusha_release_policy_path = None; config.settlement.offline.kagemusha_artifact_dir = None; irohad_main_exact_check!(bool => load_configured_kagemusha_release_catalog(&config) .expect("an omitted verifier cache uses an empty catalog") .is_empty()); config.settlement.offline.escrow_accounts.insert( iroha_data_model::asset::AssetDefinitionId::derive_from_components( iroha_data_model::domain::DomainId::try_new("offline", "universal") .expect("offline asset domain"), "cash".parse().expect("offline asset name"), ), iroha_test_samples::ALICE_ID.clone(), ); irohad_main_exact_check!(bool => load_configured_kagemusha_release_catalog(&config) .expect("runtime escrow state must not require a process-local catalog") .is_empty()); config.settlement.offline.kagemusha_release_policy_path = Some(PathBuf::from("/tmp/policy.norito")); irohad_main_exact_check!(bool => load_configured_kagemusha_release_catalog(&config) .err() .expect("catalog paths must be configured together") .contains("configured together")); }; #[test] sync irohad_main_case_0155, "configured_kagemusha_catalog_loader_uses_seal_without_fallback", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7ade3648a984ab508861b3f7ce7e0789edcdf055e028a6f9f2da60c3b03a0aa0", "69d090102d0d69007e451c2b9a20b659f89cb3c19e361204e1536b88cc6baaa3", "ad9d1bbf38f2487fc28ffb1ed884cb5cd77480b9d3591c26566ad96143f10816", 1 => { let mut config = sample_config(); config.settlement.offline.kagemusha_release_policy_path = Some(PathBuf::from("/missing/policy.norito")); config.settlement.offline.kagemusha_artifact_dir = Some(PathBuf::from("/missing/artifacts")); config .settlement .offline .kagemusha_catalog_qualification_seal_path = Some(PathBuf::from("/missing/catalog-seal.norito")); let error = load_configured_kagemusha_release_catalog(&config) .err() .expect("configured seal must select the fail-closed sealed loader"); irohad_main_exact_check!(bool => error.contains("sealed Kagemusha V4 release catalog without fallback"), "unexpected sealed catalog error: {error}"); }; #[test] sync irohad_main_case_0156, "qualification_seal_check_requires_local_genesis", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "82638fe6b44e899dbd7919cac9078c8869d916cf45a4977ad1f9124e53ee28cd", "5c4ef1b6dd26bc90fcbc53f2b4962ebc8a6361b122f365b0d9b41e59ac254f1c", "f0ccb7da087acb723ba8c97a2d10b89c2399f3d312f50b2b8f8a24f03235f6ff", 1 => { let config = sample_config(); let error = validate_config_for_check(&config, None, true).err().expect( "seal publication must wait for full Kagemusha release and genesis validation", ); let rendered = format!("{error:?}"); irohad_main_exact_check!(bool => rendered.contains("requires locally available genesis"), "unexpected missing-genesis error: {rendered}"); }; #[test] sync irohad_main_case_0157, "check_config_offline_rejects_genesis_instruction_failure", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c4ab89ef7620d456cf594870e8a9f3a21ef4d4faafe897c9066d3142a42864c8", "fd714624bcffe5783ae288aed391281cd778cf52579851d39f382f2050d67563", "46e64ea19115ad53a8a3ed5d949e48a31f24cba7dd1b46bcee0bc48dfee44332", 1 => { let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let duplicate_domain = DomainId::try_new("duplicate", "universal").expect("valid domain id"); let instructions = [ Register::domain(Domain::new(duplicate_domain.clone())).into(), Register::domain(Domain::new(duplicate_domain)).into(), ]; let fixture = offline_semantic_genesis_fixture(instructions); let error = validate_genesis_execution_offline( &fixture.config, &fixture.genesis, &fixture.authority, fixture.mode, fixture.parameters, fixture.cadence_ms, load_configured_kagemusha_release_catalog(&fixture.config) .expect("an omitted release cache uses an empty catalog"), ) .expect_err("duplicate genesis registration must fail semantic execution"); let rendered = format!("{error:?}"); irohad_main_exact_check!(bool => rendered.contains("genesis instruction execution failed"), "unexpected offline validation error: {rendered}"); }; #[test] sync irohad_main_case_0158, "consensus_config_caps_use_canonical_v2_fields", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8c23c29c686ac0d2787f73f7942b012dc564cf98abc7a3ec280220f1720a32b4", "a00cec37e6493d510d3dc706db766cc65160e8753fa725bf2fd430fe160867ad", "c8c42d0222473463f555ab41c5f86a1585c38398afe66c5dde3c027032df8d54", 3 => { let config = sample_config(); let caps = build_consensus_config_caps(&config.nexus, None, None) .expect("config caps should build"); let expected_nexus_policy_digest = iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies( &config.nexus, None, None, ) .expect("default Nexus config should produce a policy digest"); assert_eq!(caps.v2_config_fingerprint, [0; 32]); assert_eq!(caps.nexus_policy_digest, expected_nexus_policy_digest); irohad_main_exact_check!(eq => caps.ivm_gas_schedule_hash, <[u8; 32]>::from(ivm::gas::schedule_hash())); }; #[test] sync irohad_main_case_0159, "consensus_caps_use_frozen_height_context_mode", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7d3eab77bbf981d593ef87d6f297aae02556bfe7594e19aac5f97ab6f76fc86c", "1f34d12e02b86eb24f9b70346ab5aaf8883b24157466eca1c7fd66d549cc3757", "90568633185ab1d7dccc874e26044844b2b40fe4efbfac84dcacadc6f6fef658", 9 => { use iroha_core::{kura::Kura, query::store::LiveQueryStore}; let config = sample_config(); let config_caps = build_consensus_config_caps(&config.nexus, None, None) .expect("config caps should build"); let signed_context = iroha_data_model::block::consensus_v2::SumeragiV2GenesisContextParameters::recommended(); let permissioned_state = State::new_for_testing( World::new(), Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ); let permissioned_world = permissioned_state.world_view(); let (mode_tag_perm, bls_perm, caps_perm) = compute_consensus_handshake_caps( &permissioned_world, u64::try_from(permissioned_state.committed_height()).unwrap_or(u64::MAX), &config, &config_caps, iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, signed_context, ) .expect("valid permissioned v2 handshake config"); irohad_main_exact_check!(eq => mode_tag_perm, iroha_core::sumeragi::consensus::PERMISSIONED_TAG); assert_eq!(bls_perm, "bls-iroha2:permissioned-sumeragi:v2"); irohad_main_exact_check!(eq => caps_perm.config.nexus_policy_digest, config_caps.nexus_policy_digest, "the Nexus policy digest remains an independent admission gate",); irohad_main_exact_check!(ne => caps_perm.config.v2_config_fingerprint, [0; 32], "the handshake must replace the pre-world placeholder with the canonical v2 fingerprint",); let permissioned_fp = caps_perm.consensus_fingerprint; let permissioned_v2_config_fp = caps_perm.config.v2_config_fingerprint; let npos_world = World::new(); { let mut block = npos_world.block(); let npos = iroha_data_model::parameter::system::SumeragiNposParameters::default(); block .parameters .get_mut() .set_parameter(Parameter::Custom(npos.into_custom_parameter())); block.commit(); } let npos_state = State::new_for_testing( npos_world, Kura::blank_kura_for_testing(), LiveQueryStore::start_test(), ); let npos_world = npos_state.world_view(); let (mode_tag_npos, bls_npos, caps_npos) = compute_consensus_handshake_caps( &npos_world, u64::try_from(npos_state.committed_height()).unwrap_or(u64::MAX), &config, &config_caps, iroha_data_model::block::consensus_v2::ConsensusMode::Npos, signed_context, ) .expect("valid NPoS v2 handshake config"); assert_eq!(mode_tag_npos, iroha_core::sumeragi::consensus::NPOS_TAG); assert_eq!(bls_npos, "bls-iroha2:npos-sumeragi:v2"); irohad_main_exact_check!(eq => caps_npos.config.nexus_policy_digest, config_caps.nexus_policy_digest,); irohad_main_exact_check!(ne => permissioned_v2_config_fp, caps_npos.config.v2_config_fingerprint, "the canonical shared-config fingerprint must bind the active v2 mode",); irohad_main_exact_check!(ne => permissioned_fp, caps_npos.consensus_fingerprint, "the frozen height-context mode must change the consensus fingerprint"); }; #[test] result irohad_main_case_0160, "verify_genesis_metadata_rejects_consensus_mode_mismatch", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "39db4d59b227529d925eae1a5a1c5b4fc82e1334ea519edcfa0f90393f8d4b2f", "02e61c0b5be347155ba1149ddcae8325f25848e440e7f282eb6e8f4aaf4eeb5b", "d4060770b2f22e7ca7d54ab27b8938388655fc4507eb25c6e45df0f9f7b36096", 1 => { use iroha_data_model::parameter::system::SumeragiConsensusMode; let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let config = sample_config(); let genesis_keys = config.common.key_pair.clone(); let chain = config.common.chain.clone(); let permissioned_genesis = GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from(".")) .build_raw() .with_consensus_meta() .build_and_sign(&genesis_keys)?; let npos_genesis = GenesisBuilder::new_without_executor(chain.clone(), PathBuf::from(".")) .append_parameter(Parameter::Custom( iroha_data_model::parameter::system::SumeragiNposParameters::default() .into_custom_parameter(), )) .build_raw() .with_consensus_mode(SumeragiConsensusMode::Npos) .with_consensus_meta() .build_and_sign(&genesis_keys)?; let config_caps = build_consensus_config_caps(&config.nexus, None, None) .map_err(|err| eyre::eyre!(format!("{err:?}")))?; let (mode_tag, _bls_domain, consensus_caps, _) = consensus_caps_from_genesis(&permissioned_genesis, &config_caps, &config.sumeragi) .expect("permissioned signed genesis must produce canonical v2 caps"); let proto = iroha_core::sumeragi::consensus::PROTO_VERSION; let err = verify_genesis_metadata(&npos_genesis, &config, &consensus_caps, &mode_tag, proto) .expect_err("signed genesis mode mismatch should be detected"); irohad_main_exact_check!(bool => format!("{err:?}").contains("consensus_mode"), "error should mention consensus_mode mismatch: {err:?}"); Ok(()) }; #[test] result irohad_main_case_0161, "verify_genesis_metadata_rejects_fingerprint_mismatch", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c143054d42d51f232c9ffbcbda21530978d0d583f50c5a3efce3301c33e7248", "29bd01202813f542cc250a16bfec280143820a688cdea5ae87b0fd481ea36dfc", "213016424a305c206aa0ca7f6933308ac56e1a2017e8cf2c289a61c91f92f406", 1 => { use iroha_core::{kura::Kura, query::store::LiveQueryStore}; let _registry_guard = instruction_registry_test_guard(); iroha_genesis::init_instruction_registry(); let mut config = sample_config(); let genesis_keys = config.common.key_pair.clone(); let chain = config.common.chain.clone(); // Build a canonical manifest with consensus metadata, then tamper with the advertised
+// fingerprint so genesis validation should fail.
+let manifest = GenesisBuilder::new_without_executor(chain, PathBuf::from(".")) .build_raw() .with_consensus_meta(); let mut manifest_value = norito::json::value::to_value(&manifest).expect("serialize manifest"); if let Some(obj) = manifest_value.as_object_mut() { obj.insert( "consensus_fingerprint".to_owned(), norito::json::Value::String( "0x00000000000000000000000000000000000000000000000000000000000000ff" .to_owned(), ), ); } else { panic!("manifest must serialize as a JSON object"); } let tampered: RawGenesisTransaction = norito::json::value::from_value(manifest_value).expect("decode tampered manifest"); let genesis_block = tampered.build_and_sign(&genesis_keys)?; let config_caps = build_consensus_config_caps(&config.nexus, None, None) .map_err(|err| eyre::eyre!(format!("{err:?}")))?; let kura = Kura::blank_kura_for_testing(); let query = LiveQueryStore::start_test(); let state = State::new_for_testing(World::new(), kura, query); let world = state.world_view(); let height = u64::try_from(state.committed_height()).unwrap_or(u64::MAX); let (mode_tag, _bls_domain, consensus_caps) = compute_consensus_handshake_caps( &world, height, &config, &config_caps, iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned, iroha_data_model::block::consensus_v2::SumeragiV2GenesisContextParameters::recommended(), ) .expect("valid v2 handshake config"); // Diverge the runtime chain after computing consensus caps to force a
+// fingerprint mismatch without altering the embedded handshake metadata.
+config.common.chain = ChainId::from("fingerprint-mismatch"); let proto = iroha_core::sumeragi::consensus::PROTO_VERSION; let err = verify_genesis_metadata(&genesis_block, &config, &consensus_caps, &mode_tag, proto) .expect_err("tampered fingerprint should be rejected"); irohad_main_exact_check!(bool => format!("{err:?}") .to_ascii_lowercase() .contains("fingerprint"), "expected fingerprint mismatch error, got {err:?}"); Ok(()) }; #[cfg(feature = "sm")] #[test] result irohad_main_case_0162, "manifest_crypto_applies_without_genesis_block", "main.rs", "result", "545eb4a42d7507ff3f9af2fb67a3307222cc32514477df6408b00091c6f8e05c", "d8a6c04d7e2a0987aa28e630142362d5a8df1f7973d96264ab8135b979e6a80c", "e8efddb693df2e94caacd5e40eb24def6d0d35da01d1e38f3da3f9301c60946c", "e8b950b5b5901ea8a06b82be0b221109d90ce31f56a7fae6935fca655096c1a1", 4 => { let genesis_keys = KeyPair::random(); let mut config_table = config_factory(genesis_keys.public_key()); iroha_config::base::toml::Writer::new(&mut config_table) .write(["kura", "store_dir"], "./storage") .write(["snapshot", "store_dir"], "./snapshots") .write(["dev_telemetry", "out_file"], "./telemetry.log"); if let Some(genesis_table) = config_table .get_mut("genesis") .and_then(toml::Value::as_table_mut) { genesis_table.remove("file"); } let mut manifest_crypto = ManifestCrypto::default(); manifest_crypto.default_hash = "sm3-256".to_owned(); manifest_crypto.allowed_signing = vec![Algorithm::Ed25519, Algorithm::Sm2]; manifest_crypto.sm2_distid_default = "CN1234567812345678".to_owned(); let manifest = GenesisBuilder::new_without_executor( ChainId::from("test-chain"), PathBuf::from("."), ) .with_crypto(manifest_crypto) .build_raw(); let temp_dir = tempfile::tempdir()?; let config_path = temp_dir.path().join("config.toml"); let manifest_path = temp_dir.path().join("manifest.json"); std::fs::write(&config_path, toml::to_string(&config_table)?)?; std::fs::write(&manifest_path, norito::json::to_vec(&manifest)?)?; let (config, genesis) = read_config_and_genesis(&Args { config: Some(config_path), genesis_manifest_json: Some(manifest_path), startup: StartupArgs { check_config: false, write_kagemusha_catalog_qualification_seal: None, trace_config: false, config_blake3: None, }, terminal_colors: false, language: None, sora: false, fastpq_execution_mode: None, fastpq_poseidon_mode: None, fastpq_device_class: None, fastpq_chip_family: None, fastpq_gpu_kind: None, }) .map_err(|report| eyre::eyre!("{report:?}"))?; assert!(genesis.is_none()); assert!(config.crypto.default_hash.eq_ignore_ascii_case("sm3-256")); assert!(config.crypto.allowed_signing.contains(&Algorithm::Sm2)); assert_eq!(config.crypto.sm2_distid_default, "CN1234567812345678"); Ok(()) });
     }
 
     mod config_integration {
@@ -20945,54 +16128,7 @@ mod tests {
             }
         }
 
-        #[test]
-        fn integrity_bound_config_is_hashed_and_parsed_from_one_buffer() -> eyre::Result<()> {
-            let genesis_key_pair = KeyPair::random();
-            let config = config_factory(genesis_key_pair.public_key());
-            let raw = toml::to_string(&config)?;
-            let dir = tempfile::tempdir()?;
-            let config_path = dir.path().join("config.toml");
-            std::fs::write(&config_path, raw.as_bytes())?;
-            let expected = blake3::hash(raw.as_bytes()).to_hex().to_string();
-            let mut args = config_test_args(config_path.clone(), None);
-            args.startup.config_blake3 = Some(expected);
-
-            read_config_and_genesis(&args)
-                .map_err(|report| eyre::eyre!("valid integrity-bound config failed: {report:?}"))?;
-
-            std::fs::write(&config_path, format!("{raw}\n# changed after admission\n"))?;
-            let error = read_config_and_genesis(&args)
-                .expect_err("changed integrity-bound config must fail closed");
-            assert!(
-                format!("{error:?}").contains("has BLAKE3"),
-                "unexpected integrity error: {error:?}"
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn integrity_bound_config_rejects_extends() -> eyre::Result<()> {
-            let genesis_key_pair = KeyPair::random();
-            let mut config = config_factory(genesis_key_pair.public_key());
-            config.insert(
-                "extends".to_owned(),
-                toml::Value::String("base.toml".to_owned()),
-            );
-            let raw = toml::to_string(&config)?;
-            let dir = tempfile::tempdir()?;
-            let config_path = dir.path().join("config.toml");
-            std::fs::write(&config_path, raw.as_bytes())?;
-            let mut args = config_test_args(config_path, None);
-            args.startup.config_blake3 = Some(blake3::hash(raw.as_bytes()).to_hex().to_string());
-
-            let error = read_config_and_genesis(&args)
-                .expect_err("integrity-bound config must not resolve external extends");
-            assert!(
-                format!("{error:?}").contains("must be flattened"),
-                "unexpected extends error: {error:?}"
-            );
-            Ok(())
-        }
+        irohad_main_logical_cases!(#[test] result irohad_main_case_0163, "integrity_bound_config_is_hashed_and_parsed_from_one_buffer", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2196995107383028eb8e87233ba5728facad40c66079a136108a552f1ead3904", "88871bd964b7e3df4d4660db73b98d547e6d1eef1f0991e4181a7d80287a304d", "b00c5085de96b9c6a64d4b057089b2ed80d6025c873ce2566b3161f079eb578b", 1 => { let genesis_key_pair = KeyPair::random(); let config = config_factory(genesis_key_pair.public_key()); let raw = toml::to_string(&config)?; let dir = tempfile::tempdir()?; let config_path = dir.path().join("config.toml"); std::fs::write(&config_path, raw.as_bytes())?; let expected = blake3::hash(raw.as_bytes()).to_hex().to_string(); let mut args = config_test_args(config_path.clone(), None); args.startup.config_blake3 = Some(expected); read_config_and_genesis(&args) .map_err(|report| eyre::eyre!("valid integrity-bound config failed: {report:?}"))?; std::fs::write(&config_path, format!("{raw}\n# changed after admission\n"))?; let error = read_config_and_genesis(&args) .expect_err("changed integrity-bound config must fail closed"); irohad_main_exact_check!(bool => format!("{error:?}").contains("has BLAKE3"), "unexpected integrity error: {error:?}"); Ok(()) }; #[test] result irohad_main_case_0164, "integrity_bound_config_rejects_extends", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ef9e8cdbecec414134f88f79d9c46d423a408888b4660d2d25b2db61c5b9029a", "d8ebb7ea9049d3eede8bb67e204ec0f31b04f61797dec4b9c839cd30cd6851ce", "eb19efbd02001e188204615df3fbea55e83dba83ac981b8d9a1c11e01e67c9e7", 1 => { let genesis_key_pair = KeyPair::random(); let mut config = config_factory(genesis_key_pair.public_key()); config.insert( "extends".to_owned(), toml::Value::String("base.toml".to_owned()), ); let raw = toml::to_string(&config)?; let dir = tempfile::tempdir()?; let config_path = dir.path().join("config.toml"); std::fs::write(&config_path, raw.as_bytes())?; let mut args = config_test_args(config_path, None); args.startup.config_blake3 = Some(blake3::hash(raw.as_bytes()).to_hex().to_string()); let error = read_config_and_genesis(&args) .expect_err("integrity-bound config must not resolve external extends"); irohad_main_exact_check!(bool => format!("{error:?}").contains("must be flattened"), "unexpected extends error: {error:?}"); Ok(()) });
 
         fn load_config_with_overrides<F>(
             mut adjust: F,
@@ -21036,32 +16172,7 @@ mod tests {
             Ok((config, dir, config_path))
         }
 
-        #[test]
-        fn cli_genesis_manifest_path_overrides_config() -> eyre::Result<()> {
-            let (_config, dir, config_path) = load_config_with_overrides(|table, _| {
-                iroha_config::base::toml::Writer::new(table)
-                    .write(["genesis", "manifest_json"], "./stale-manifest.json");
-            })?;
-            let manifest_path = dir.path().join("bound-genesis.json");
-            std::fs::write(&manifest_path, b"{}")?;
-
-            let (config, _genesis) = read_config_and_genesis(&config_test_args(
-                config_path,
-                Some(manifest_path.clone()),
-            ))
-            .map_err(|report| eyre::eyre!("{report:?}"))?;
-
-            assert_eq!(
-                config
-                    .genesis
-                    .manifest_json
-                    .as_ref()
-                    .expect("CLI manifest override should be retained")
-                    .resolve_relative_path(),
-                manifest_path
-            );
-            Ok(())
-        }
+        irohad_main_logical_cases!(#[test] result irohad_main_case_0165, "cli_genesis_manifest_path_overrides_config", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "59cb0186671bd57c62c6b15db0f240fdf28785245f8201e7457fd59715dad56f", "03eaa5ce9b8e3e8fbea87ba5680e50f9e17a8366fa0489953facb396e25bd253", "580666739f1b8f2bc6b54a91b4ad93bbe32f9276af428af4b17f506bbde25920", 1 => { let (_config, dir, config_path) = load_config_with_overrides(|table, _| { iroha_config::base::toml::Writer::new(table) .write(["genesis", "manifest_json"], "./stale-manifest.json"); })?; let manifest_path = dir.path().join("bound-genesis.json"); std::fs::write(&manifest_path, b"{}")?; let (config, _genesis) = read_config_and_genesis(&config_test_args( config_path, Some(manifest_path.clone()), )) .map_err(|report| eyre::eyre!("{report:?}"))?; irohad_main_exact_check!(eq => config .genesis .manifest_json .as_ref() .expect("CLI manifest override should be retained") .resolve_relative_path(), manifest_path); Ok(()) });
 
         fn parse_config_with_overrides<F>(
             mut adjust: F,
@@ -21098,88 +16209,11 @@ mod tests {
             Ok((config, dir, config_path))
         }
 
-        #[test]
-        fn relative_file_paths_resolution() -> eyre::Result<()> {
-            // Given
-
-            let genesis_key_pair = KeyPair::random();
-            let raw = GenesisBuilder::new_without_executor(ChainId::from("chain"), ".").build_raw();
-            iroha_genesis::init_instruction_registry();
-            let genesis = raw
-                .build_and_sign(&genesis_key_pair)
-                .expect("build genesis");
-
-            let mut config = config_factory(genesis_key_pair.public_key());
-            iroha_config::base::toml::Writer::new(&mut config)
-                .write(["genesis", "file"], "./genesis/genesis.signed.nrt")
-                .write(["kura", "store_dir"], "../storage")
-                .write(["snapshot", "store_dir"], "../snapshots")
-                .write(["dev_telemetry", "out_file"], "../logs/telemetry");
-
-            let dir = tempfile::tempdir()?;
-            let genesis_path = dir.path().join("config/genesis/genesis.signed.nrt");
-            let executor_path = dir.path().join("config/genesis/executor.to");
-            let config_path = dir.path().join("config/config.toml");
-            std::fs::create_dir(dir.path().join("config"))?;
-            std::fs::create_dir(dir.path().join("config/genesis"))?;
-            std::fs::write(config_path, toml::to_string(&config)?)?;
-            std::fs::write(genesis_path, genesis.0.encode_wire()?)?;
-            std::fs::write(executor_path, "")?;
-
-            let config_path = dir.path().join("config/config.toml");
-
-            // When
-
-            let (config, genesis) = read_config_and_genesis(&Args {
-                config: Some(config_path),
-                genesis_manifest_json: None,
-                startup: StartupArgs {
-                    check_config: false,
-                    write_kagemusha_catalog_qualification_seal: None,
-                    trace_config: false,
-                    config_blake3: None,
-                },
-                terminal_colors: false,
-                language: None,
-                sora: false,
-                fastpq_execution_mode: None,
-                fastpq_poseidon_mode: None,
-                fastpq_device_class: None,
-                fastpq_chip_family: None,
-                fastpq_gpu_kind: None,
-            })
-            .map_err(|report| eyre::eyre!("{report:?}"))?;
-            validate_config(&config).map_err(|report| eyre::eyre!("{report:?}"))?;
-
-            // Then
-
-            // No need to check whether genesis.file is resolved - if not, genesis wouldn't be read
-            assert!(genesis.is_some());
-
-            assert_eq!(
-                config.kura.store_dir.resolve_relative_path().absolutize()?,
-                dir.path().join("storage")
-            );
-            assert_eq!(
-                config
-                    .snapshot
-                    .store_dir
-                    .resolve_relative_path()
-                    .absolutize()?,
-                dir.path().join("snapshots")
-            );
-            assert_eq!(
-                config
-                    .dev_telemetry
-                    .out_file
-                    .expect("dev telemetry should be set")
-                    .resolve_relative_path()
-                    .absolutize()?,
-                dir.path().join("logs/telemetry")
-            );
-
-            Ok(())
-        }
+        irohad_main_logical_cases!(#[test] result irohad_main_case_0166, "relative_file_paths_resolution", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "117078b99305ac7e04df8f72e998db1780af0df8f0e24905f2bb624473887434", "23aa7fb9a8d3b8a2f5f902521d5f7e2388c84fa5faf1f40d1a87d49c5682573b", "7a8f1eacf37c903661771527c9bf7963a733338ae40d4cf3ed09e087e0605f5e", 4 => { // Given
+let genesis_key_pair = KeyPair::random(); let raw = GenesisBuilder::new_without_executor(ChainId::from("chain"), ".").build_raw(); iroha_genesis::init_instruction_registry(); let genesis = raw .build_and_sign(&genesis_key_pair) .expect("build genesis"); let mut config = config_factory(genesis_key_pair.public_key()); iroha_config::base::toml::Writer::new(&mut config) .write(["genesis", "file"], "./genesis/genesis.signed.nrt") .write(["kura", "store_dir"], "../storage") .write(["snapshot", "store_dir"], "../snapshots") .write(["dev_telemetry", "out_file"], "../logs/telemetry"); let dir = tempfile::tempdir()?; let genesis_path = dir.path().join("config/genesis/genesis.signed.nrt"); let executor_path = dir.path().join("config/genesis/executor.to"); let config_path = dir.path().join("config/config.toml"); std::fs::create_dir(dir.path().join("config"))?; std::fs::create_dir(dir.path().join("config/genesis"))?; std::fs::write(config_path, toml::to_string(&config)?)?; std::fs::write(genesis_path, genesis.0.encode_wire()?)?; std::fs::write(executor_path, "")?; let config_path = dir.path().join("config/config.toml"); // When
+let (config, genesis) = read_config_and_genesis(&Args { config: Some(config_path), genesis_manifest_json: None, startup: StartupArgs { check_config: false, write_kagemusha_catalog_qualification_seal: None, trace_config: false, config_blake3: None, }, terminal_colors: false, language: None, sora: false, fastpq_execution_mode: None, fastpq_poseidon_mode: None, fastpq_device_class: None, fastpq_chip_family: None, fastpq_gpu_kind: None, }) .map_err(|report| eyre::eyre!("{report:?}"))?; validate_config(&config).map_err(|report| eyre::eyre!("{report:?}"))?; // Then
+// No need to check whether genesis.file is resolved - if not, genesis wouldn't be read
+assert!(genesis.is_some()); irohad_main_exact_check!(eq => config.kura.store_dir.resolve_relative_path().absolutize()?, dir.path().join("storage")); irohad_main_exact_check!(eq => config .snapshot .store_dir .resolve_relative_path() .absolutize()?, dir.path().join("snapshots")); irohad_main_exact_check!(eq => config .dev_telemetry .out_file .expect("dev telemetry should be set") .resolve_relative_path() .absolutize()?, dir.path().join("logs/telemetry")); Ok(()) });
 
         fn storage_budget_probe(
             total_bytes: u64,
@@ -21198,178 +16232,7 @@ mod tests {
             }
         }
 
-        #[test]
-        fn runtime_derived_budget_does_not_mutate_operator_configuration() -> eyre::Result<()> {
-            let (mut config, _dir, config_path) =
-                parse_config_with_overrides(|table, _genesis_key| {
-                    iroha_config::base::toml::Writer::new(table).write(["nexus", "enabled"], true);
-                })?;
-            let original_config = std::fs::read_to_string(&config_path)?;
-            assert!(config.nexus.storage.local_budget_bytes.is_none());
-            assert!(config.nexus.storage.effective_local_budget_bytes.is_none());
-
-            let filesystem_budget = NexusStorageFilesystemBudget {
-                budget_bytes: NonZeroU64::new(800).expect("non-zero budget"),
-                components: vec![NexusStorageBudgetComponent::Kura],
-            };
-            let aggregate = config
-                .apply_derived_storage_budget(&[filesystem_budget])
-                .expect("valid filesystem budget");
-
-            assert_eq!(aggregate.get(), 800);
-            assert!(config.nexus.storage.local_budget_bytes.is_none());
-            assert_eq!(
-                config
-                    .nexus
-                    .storage
-                    .effective_local_budget_bytes
-                    .map(iroha_config::base::util::Bytes::get),
-                Some(800)
-            );
-            assert_eq!(config.kura.max_disk_usage_bytes.get(), 800);
-            assert_eq!(std::fs::read_to_string(config_path)?, original_config);
-            Ok(())
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode()
-        -> eyre::Result<()> {
-            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-            let (_parsed, _dir, config_path) =
-                parse_config_with_overrides(|table, _genesis_key| {
-                    iroha_config::base::toml::Writer::new(table).write(["nexus", "enabled"], true);
-                })?;
-            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o400))?;
-            let original_bytes = std::fs::read(&config_path)?;
-            let original_metadata = std::fs::metadata(&config_path)?;
-            assert_eq!(original_metadata.mode() & 0o777, 0o400);
-
-            let (config, _genesis) = read_config_and_genesis(&Args {
-                config: Some(config_path.clone()),
-                genesis_manifest_json: None,
-                startup: StartupArgs {
-                    check_config: false,
-                    write_kagemusha_catalog_qualification_seal: None,
-                    trace_config: false,
-                    config_blake3: None,
-                },
-                terminal_colors: false,
-                language: None,
-                sora: true,
-                fastpq_execution_mode: None,
-                fastpq_poseidon_mode: None,
-                fastpq_device_class: None,
-                fastpq_chip_family: None,
-                fastpq_gpu_kind: None,
-            })
-            .map_err(|report| eyre::eyre!("{report:?}"))?;
-            assert!(
-                config.nexus.storage.effective_local_budget_bytes.is_some(),
-                "startup must complete runtime reconciliation"
-            );
-
-            let final_metadata = std::fs::metadata(&config_path)?;
-            assert_eq!(std::fs::read(&config_path)?, original_bytes);
-            assert_eq!(final_metadata.mode(), original_metadata.mode());
-            assert_eq!(final_metadata.ino(), original_metadata.ino());
-            Ok(())
-        }
-
-        #[test]
-        fn operator_local_budget_initializes_the_effective_budget() -> eyre::Result<()> {
-            let (config, _dir, config_path) =
-                parse_config_with_overrides(|table, _genesis_key| {
-                    iroha_config::base::toml::Writer::new(table)
-                        .write(["nexus", "enabled"], true)
-                        .write(["nexus", "storage", "local_budget_bytes"], 4_096_i64);
-                })?;
-
-            assert_eq!(
-                config
-                    .nexus
-                    .storage
-                    .local_budget_bytes
-                    .map(iroha_config::base::util::Bytes::get),
-                Some(4_096)
-            );
-            assert_eq!(
-                config
-                    .nexus
-                    .storage
-                    .effective_local_budget_bytes
-                    .map(iroha_config::base::util::Bytes::get),
-                Some(4_096)
-            );
-
-            let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(config_path)?)?;
-            let storage = persisted
-                .get("nexus")
-                .and_then(toml::Value::as_table)
-                .and_then(|nexus| nexus.get("storage"))
-                .and_then(toml::Value::as_table)
-                .expect("storage table");
-            assert_eq!(
-                storage
-                    .get("local_budget_bytes")
-                    .and_then(toml::Value::as_integer),
-                Some(4_096)
-            );
-            assert!(storage.get("effective_local_budget_bytes").is_none());
-            assert!(storage.get("auto_default").is_none());
-            assert!(storage.get("max_disk_usage_bytes").is_none());
-            Ok(())
-        }
-
-        #[test]
-        fn runtime_budget_uses_checked_capacity_minus_ceil_headroom() {
-            let probe = storage_budget_probe(1_001, 301, 0);
-            let budgets =
-                derive_runtime_nexus_storage_budget(&[probe]).expect("safe derived budget");
-            assert_eq!(budgets.len(), 1);
-            assert_eq!(budgets[0].budget_bytes.get(), 100);
-        }
-
-        #[test]
-        fn runtime_budget_is_stable_across_restart_usage_splits() {
-            let before_restart = storage_budget_probe(1_000, 700, 100);
-            let after_restart = storage_budget_probe(1_000, 300, 500);
-
-            let before = derive_runtime_nexus_storage_budget(&[before_restart])
-                .expect("safe pre-restart budget");
-            let after = derive_runtime_nexus_storage_budget(&[after_restart])
-                .expect("safe post-restart budget");
-
-            assert_eq!(before[0].budget_bytes, after[0].budget_bytes);
-            assert_eq!(before[0].budget_bytes.get(), 600);
-        }
-
-        #[test]
-        fn runtime_budget_rejects_existing_usage_above_the_safe_cap() {
-            let probe = storage_budget_probe(1_000, 100, 150);
-            let error = derive_runtime_nexus_storage_budget(&[probe])
-                .expect_err("auto derivation must not activate a cap below managed usage");
-            let diagnostic = format!("{error:?}");
-            assert!(
-                diagnostic.contains("below the 150 managed bytes"),
-                "{diagnostic}"
-            );
-        }
-
-        #[test]
-        fn runtime_budget_rejects_zero_underflow_and_overflow() {
-            for probe in [
-                storage_budget_probe(1_000, 200, 0),
-                storage_budget_probe(1_000, 199, 0),
-                storage_budget_probe(1_000, 1, u64::MAX),
-            ] {
-                assert!(
-                    derive_runtime_nexus_storage_budget(&[probe]).is_err(),
-                    "invalid capacity arithmetic must fail closed"
-                );
-            }
-        }
+        irohad_main_logical_cases!(#[test] result irohad_main_case_0167, "runtime_derived_budget_does_not_mutate_operator_configuration", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fbf40e165ceeef0307813c1187bdc4c1da0bd258b9106118102e37a3e077e94c", "63585ebcdae0e3b7ff541eacc84cae12ef65417059863556b01fcfd7ccfbc7b9", "e8483c104ad3d74cd4cd7bc813235f528ad617eebb9b1f28badf255d2ce46b93", 7 => { let (mut config, _dir, config_path) = parse_config_with_overrides(|table, _genesis_key| { iroha_config::base::toml::Writer::new(table).write(["nexus", "enabled"], true); })?; let original_config = std::fs::read_to_string(&config_path)?; assert!(config.nexus.storage.local_budget_bytes.is_none()); assert!(config.nexus.storage.effective_local_budget_bytes.is_none()); let filesystem_budget = NexusStorageFilesystemBudget { budget_bytes: NonZeroU64::new(800).expect("non-zero budget"), components: vec![NexusStorageBudgetComponent::Kura], }; let aggregate = config .apply_derived_storage_budget(&[filesystem_budget]) .expect("valid filesystem budget"); assert_eq!(aggregate.get(), 800); assert!(config.nexus.storage.local_budget_bytes.is_none()); irohad_main_exact_check!(eq => config .nexus .storage .effective_local_budget_bytes .map(iroha_config::base::util::Bytes::get), Some(800)); assert_eq!(config.kura.max_disk_usage_bytes.get(), 800); assert_eq!(std::fs::read_to_string(config_path)?, original_config); Ok(()) }; #[cfg(unix)] #[test] result irohad_main_case_0168, "runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode", "main.rs", "result", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "18f3371a413a5f4f324591980674f0478f47361ac176b68d2509f77433f490e5", "b9b57c3afc3bd600e3acf4dab20f9909ecb048fedfda63c1394f6ad9e1c91fd4", "c251cd7dbddf71e2bec36dfe1311ac0cbbcbc90b5a4649ca8815255fd91e16b1", 5 => { use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _}; let (_parsed, _dir, config_path) = parse_config_with_overrides(|table, _genesis_key| { iroha_config::base::toml::Writer::new(table).write(["nexus", "enabled"], true); })?; std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o400))?; let original_bytes = std::fs::read(&config_path)?; let original_metadata = std::fs::metadata(&config_path)?; assert_eq!(original_metadata.mode() & 0o777, 0o400); let (config, _genesis) = read_config_and_genesis(&Args { config: Some(config_path.clone()), genesis_manifest_json: None, startup: StartupArgs { check_config: false, write_kagemusha_catalog_qualification_seal: None, trace_config: false, config_blake3: None, }, terminal_colors: false, language: None, sora: true, fastpq_execution_mode: None, fastpq_poseidon_mode: None, fastpq_device_class: None, fastpq_chip_family: None, fastpq_gpu_kind: None, }) .map_err(|report| eyre::eyre!("{report:?}"))?; irohad_main_exact_check!(bool => config.nexus.storage.effective_local_budget_bytes.is_some(), "startup must complete runtime reconciliation"); let final_metadata = std::fs::metadata(&config_path)?; assert_eq!(std::fs::read(&config_path)?, original_bytes); assert_eq!(final_metadata.mode(), original_metadata.mode()); assert_eq!(final_metadata.ino(), original_metadata.ino()); Ok(()) }; #[test] result irohad_main_case_0169, "operator_local_budget_initializes_the_effective_budget", "main.rs", "result", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d7de96ecb29b9b4e810b2061e86cf2f7a457758ade95e232947faf964bc9ad3b", "df66e793ffea4feb25c02e602e336bd0a50a8642642e62a49ad1d9db55931941", "3585d70b127f44fcfc95764cb77c0a22e7fe3dc8b9ba576c07024f690d87a627", 6 => { let (config, _dir, config_path) = parse_config_with_overrides(|table, _genesis_key| { iroha_config::base::toml::Writer::new(table) .write(["nexus", "enabled"], true) .write(["nexus", "storage", "local_budget_bytes"], 4_096_i64); })?; irohad_main_exact_check!(eq => config .nexus .storage .local_budget_bytes .map(iroha_config::base::util::Bytes::get), Some(4_096)); irohad_main_exact_check!(eq => config .nexus .storage .effective_local_budget_bytes .map(iroha_config::base::util::Bytes::get), Some(4_096)); let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(config_path)?)?; let storage = persisted .get("nexus") .and_then(toml::Value::as_table) .and_then(|nexus| nexus.get("storage")) .and_then(toml::Value::as_table) .expect("storage table"); irohad_main_exact_check!(eq => storage .get("local_budget_bytes") .and_then(toml::Value::as_integer), Some(4_096)); assert!(storage.get("effective_local_budget_bytes").is_none()); assert!(storage.get("auto_default").is_none()); assert!(storage.get("max_disk_usage_bytes").is_none()); Ok(()) }; #[test] sync irohad_main_case_0170, "runtime_budget_uses_checked_capacity_minus_ceil_headroom", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ecc61c4091cb584c225852546a449b19b4b72edb49adcc2b145a0471151c41c2", "648f25fd1ea97502eefb126d35d240c7dc5097261ddf944977cdf0b58e5347c7", "e4c33da41b9f910c9ea488181c9a1b01974ab70bcbdfe1457c954c4624172b22", 2 => { let probe = storage_budget_probe(1_001, 301, 0); let budgets = derive_runtime_nexus_storage_budget(&[probe]).expect("safe derived budget"); assert_eq!(budgets.len(), 1); assert_eq!(budgets[0].budget_bytes.get(), 100); }; #[test] sync irohad_main_case_0171, "runtime_budget_is_stable_across_restart_usage_splits", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "847bca2a916b1932d3cce1c37d96c327d5d62346fe6859d61f93ea7c1cae34d5", "f6d27547c9bb3fcd239ff4becd6b249588a4a55be78b88d0f9855b29796c77f2", "40dde54e35dc92807f0ce8150fbcfbe4d844e3ca14fcb3931c2c68751677a53d", 2 => { let before_restart = storage_budget_probe(1_000, 700, 100); let after_restart = storage_budget_probe(1_000, 300, 500); let before = derive_runtime_nexus_storage_budget(&[before_restart]) .expect("safe pre-restart budget"); let after = derive_runtime_nexus_storage_budget(&[after_restart]) .expect("safe post-restart budget"); assert_eq!(before[0].budget_bytes, after[0].budget_bytes); assert_eq!(before[0].budget_bytes.get(), 600); }; #[test] sync irohad_main_case_0172, "runtime_budget_rejects_existing_usage_above_the_safe_cap", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9d1a31de58b6724a1f5598870ce1527184d8ae16b95140a2d4942fd021456ded", "6f329a129853164320b8356c797e0a1f6bf40b629916d90a114dcb7eae31091e", "bd9b1888f52c576faac2a8bc984923e04a11668cc454a2464f741dda954d01b0", 1 => { let probe = storage_budget_probe(1_000, 100, 150); let error = derive_runtime_nexus_storage_budget(&[probe]) .expect_err("auto derivation must not activate a cap below managed usage"); let diagnostic = format!("{error:?}"); irohad_main_exact_check!(bool => diagnostic.contains("below the 150 managed bytes"), "{diagnostic}"); }; #[test] sync irohad_main_case_0173, "runtime_budget_rejects_zero_underflow_and_overflow", "main.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4ee9f4b85e939a59985d19d1bdd80c3f41cdb1f8871cbd4027a7a94be8d71ab8", "4e9ca184f175456aa8af9741330ade96bfdd4f26e11c52e212f3b5a979acccb6", "e73564821b552a35a8c1627ab704f8c8e9ba83fad7bafdcf1f89d37edadfc853", 1 => { for probe in [ storage_budget_probe(1_000, 200, 0), storage_budget_probe(1_000, 199, 0), storage_budget_probe(1_000, 1, u64::MAX), ] { irohad_main_exact_check!(bool => derive_runtime_nexus_storage_budget(&[probe]).is_err(), "invalid capacity arithmetic must fail closed"); } });
 
         #[cfg(unix)]
         include!("main/runtime_budget_and_config_tests.rs");

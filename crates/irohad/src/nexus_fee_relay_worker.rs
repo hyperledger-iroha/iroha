@@ -8,7 +8,6 @@
 //! present in State's finality-authenticated lane-relay store. The worker
 //! constructs proofs; normal ISI execution performs their authoritative
 //! verification before any state mutation.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -17,7 +16,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-
 use eyre::{Result, WrapErr};
 use iroha_config::parameters::actual::{
     Fastpq, FastpqExecutionMode, FastpqPoseidonMode, NexusRelayWorker as NexusRelayWorkerConfig,
@@ -58,16 +56,13 @@ use iroha_primitives::{
 };
 use mv::storage::StorageReadOnly;
 use norito::codec::{Decode, Encode};
-
 const WORKER_STATE_FILE: &str = "nexus_fee_relay_worker_state.norito";
 const FEE_SPONSOR_VAULT_ALLOCATION_EFFECT_TYPE: &str = "fee_sponsor_vault_allocation";
-
 #[derive(Clone, Debug, Default, Decode, Encode)]
 struct DurableWorkerState {
     relays: BTreeMap<String, DurableRelayWork>,
     allocations: BTreeMap<String, DurableAllocationWork>,
 }
-
 #[derive(Clone, Debug, Decode, Encode)]
 struct DurableRelayWork {
     envelope: LaneRelayEnvelope,
@@ -75,13 +70,11 @@ struct DurableRelayWork {
     attempts: u32,
     last_height: u64,
 }
-
 enum RelayAttemptDecision {
     Deferred,
     Rejected,
     Ready(Box<LaneRelayEnvelope>),
 }
-
 #[derive(Clone, Debug, Decode, Encode)]
 struct DurableAllocationWork {
     program_id: FeeSponsorProgramId,
@@ -99,7 +92,6 @@ struct DurableAllocationWork {
     attempts: u32,
     last_height: u64,
 }
-
 struct AllocationCandidatePlanV1<'a> {
     program_id: &'a FeeSponsorProgramId,
     program_revision: u64,
@@ -107,7 +99,6 @@ struct AllocationCandidatePlanV1<'a> {
     expiry_height: u64,
     routes: &'a [(DataSpaceId, [u8; 32])],
 }
-
 #[derive(Encode)]
 struct FeeSponsorVaultLeaseBinding {
     version: u8,
@@ -119,7 +110,6 @@ struct FeeSponsorVaultLeaseBinding {
     source_state_root: Hash,
     expires_at_height: u64,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
 enum DurableWorkStatus {
     Pending,
@@ -128,7 +118,6 @@ enum DurableWorkStatus {
     Accepted,
     Rejected,
 }
-
 /// Queue-backed DPN/Nexus fee settlement relay worker.
 pub struct NexusFeeRelayWorker {
     config: NexusRelayWorkerConfig,
@@ -142,7 +131,6 @@ pub struct NexusFeeRelayWorker {
     durable: parking_lot::Mutex<DurableWorkerState>,
     announced_relays: parking_lot::Mutex<BTreeSet<String>>,
 }
-
 /// Node-owned dependencies consumed when constructing the Nexus fee relay worker.
 pub struct NexusFeeRelayWorkerContext {
     /// Private durable worker-state directory.
@@ -160,7 +148,6 @@ pub struct NexusFeeRelayWorkerContext {
     /// Configured deterministic proof backend.
     pub fastpq: Fastpq,
 }
-
 impl NexusFeeRelayWorker {
     /// Construct a worker. The optional configured relayer account must match the node key.
     ///
@@ -204,7 +191,6 @@ impl NexusFeeRelayWorker {
             persist_durable_state(&state_path, &durable)
                 .wrap_err("persist bounded Nexus fee relay worker state after startup pruning")?;
         }
-
         Ok(Self {
             config,
             state_path,
@@ -218,7 +204,6 @@ impl NexusFeeRelayWorker {
             announced_relays: parking_lot::Mutex::new(BTreeSet::new()),
         })
     }
-
     /// Start the worker reconciliation loop.
     pub fn start(self, shutdown_signal: ShutdownSignal) -> Child {
         let worker = Arc::new(self);
@@ -227,7 +212,6 @@ impl NexusFeeRelayWorker {
             async move {
                 let mut interval = tokio::time::interval(worker.config.retry_backoff);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {
@@ -259,12 +243,10 @@ impl NexusFeeRelayWorker {
         });
         Child::new(task, OnShutdown::Wait(Duration::from_secs(2)))
     }
-
     fn reconcile_once(&self) -> Result<()> {
         if !self.config.enabled {
             return Ok(());
         }
-
         self.mark_accepted_allocations()?;
         self.announce_verified_relays()?;
         self.enqueue_status_relays()?;
@@ -272,12 +254,10 @@ impl NexusFeeRelayWorker {
         self.refresh_allocations_if_due()?;
         Ok(())
     }
-
     fn persist_bounded_state(&self, durable: &mut DurableWorkerState) -> Result<()> {
         let _ = prune_durable_worker_state(durable, self.config.max_pending_relays.get());
         persist_durable_state(&self.state_path, durable)
     }
-
     fn enqueue_status_relays(&self) -> Result<()> {
         let candidates = sumeragi::status::lane_relay_envelopes_snapshot();
         let envelopes = {
@@ -292,7 +272,6 @@ impl NexusFeeRelayWorker {
         if envelopes.is_empty() {
             return Ok(());
         }
-
         let mut durable = self.durable.lock();
         for envelope in envelopes {
             let key = relay_work_key(&envelope);
@@ -307,7 +286,6 @@ impl NexusFeeRelayWorker {
                     continue;
                 }
             }
-
             if self.verified_relay_exists(&envelope)? {
                 continue;
             }
@@ -320,7 +298,6 @@ impl NexusFeeRelayWorker {
         }
         self.persist_bounded_state(&mut durable)
     }
-
     fn submit_pending_relays(&self) -> Result<()> {
         let keys = {
             let durable = self.durable.lock();
@@ -336,13 +313,11 @@ impl NexusFeeRelayWorker {
                 .take(self.config.max_pending_relays.get())
                 .collect::<Vec<_>>()
         };
-
         for key in keys {
             self.submit_relay_work(&key)?;
         }
         Ok(())
     }
-
     fn submit_relay_work(&self, key: &str) -> Result<()> {
         let Some(mut envelope) = self.relay_work_for_attempt(key)? else {
             return Ok(());
@@ -367,7 +342,6 @@ impl NexusFeeRelayWorker {
             self.reject_relay_attempt(key, envelope, "zero manifest root")?;
             return Ok(());
         }
-
         self.update_relay_status(key, DurableWorkStatus::Proving, Some(envelope.clone()))?;
         let current_height = self.committed_height();
         let expiry_slot =
@@ -410,7 +384,6 @@ impl NexusFeeRelayWorker {
             "/internal/nexus/fee-relay/register-verified-lane-relay",
         )
     }
-
     fn relay_work_for_attempt(&self, key: &str) -> Result<Option<LaneRelayEnvelope>> {
         let current_height = self.committed_height();
         let mut durable = self.durable.lock();
@@ -429,7 +402,6 @@ impl NexusFeeRelayWorker {
             }
         }
     }
-
     fn update_relay_status(
         &self,
         key: &str,
@@ -448,7 +420,6 @@ impl NexusFeeRelayWorker {
         }
         self.persist_bounded_state(&mut durable)
     }
-
     fn reject_relay_attempt(
         &self,
         key: &str,
@@ -464,7 +435,6 @@ impl NexusFeeRelayWorker {
         );
         self.update_relay_status(key, DurableWorkStatus::Rejected, Some(envelope))
     }
-
     fn reject_or_retry_relay(
         &self,
         key: &str,
@@ -494,7 +464,6 @@ impl NexusFeeRelayWorker {
         work.last_height = self.committed_height();
         self.persist_bounded_state(&mut durable)
     }
-
     fn announce_verified_relays(&self) -> Result<()> {
         let records = self.verified_relay_records(self.config.max_pending_relays.get())?;
         let current_keys = records
@@ -511,7 +480,6 @@ impl NexusFeeRelayWorker {
         self.announced_relays
             .lock()
             .retain(|key| current_keys.contains(key));
-
         for (key, record) in records {
             let mut announced = self.announced_relays.lock();
             if announced.contains(&key) {
@@ -526,7 +494,6 @@ impl NexusFeeRelayWorker {
         }
         Ok(())
     }
-
     fn verified_relay_records(
         &self,
         limit: usize,
@@ -553,7 +520,6 @@ impl NexusFeeRelayWorker {
         }
         Ok(newest_records.into_values().collect())
     }
-
     fn verified_relay_exists(&self, envelope: &LaneRelayEnvelope) -> Result<bool> {
         let key = StatePath::from_str(&envelope.relay_ref().relay_state_key())
             .wrap_err("parse verified lane relay state key")?;
@@ -565,13 +531,11 @@ impl NexusFeeRelayWorker {
             .get(key.as_ref())
             .is_some())
     }
-
     fn refresh_allocations_if_due(&self) -> Result<()> {
         let current_height = self.committed_height();
         if current_height == 0 {
             return Ok(());
         }
-
         for candidate in self.allocation_candidates(current_height)? {
             if self
                 .latest_verified_allocation_for(&candidate)?
@@ -582,7 +546,6 @@ impl NexusFeeRelayWorker {
                 // can never authorize the same vault capacity concurrently.
                 continue;
             }
-
             let key = allocation_work_key(&candidate);
             let mut work = self.prepare_allocation_work(&key, candidate);
             if self.verified_allocation_for_work(&work)?.is_some() {
@@ -596,14 +559,12 @@ impl NexusFeeRelayWorker {
                 let _ = self.store_allocation_work(key, work)?;
                 continue;
             }
-
             work.status = DurableWorkStatus::Proving;
             work.attempts = work.attempts.saturating_add(1);
             work.last_height = current_height;
             if !self.store_allocation_work(key.clone(), work.clone())? {
                 continue;
             }
-
             let proof_blob = match prove_fee_sponsor_vault_allocation(&work, &self.fastpq) {
                 Ok(proof) => proof,
                 Err(error) => {
@@ -645,12 +606,10 @@ impl NexusFeeRelayWorker {
         }
         Ok(())
     }
-
     fn allocation_candidates(&self, current_height: u64) -> Result<Vec<DurableAllocationWork>> {
         let view = self.state.view();
         let replay_retention_slots = view.nexus.axt.replay_retention_slots.get();
         let mut candidates = Vec::new();
-
         for (program_id, program) in view.world().fee_sponsor_programs().iter() {
             if program.lifecycle != FeeSponsorProgramLifecycle::Active {
                 continue;
@@ -683,7 +642,6 @@ impl NexusFeeRelayWorker {
                 );
                 continue;
             };
-
             let routes = self.eligible_allocation_routes(&view, program_id, revision.eligibility);
             if routes.is_empty() {
                 iroha_logger::warn!(
@@ -692,7 +650,6 @@ impl NexusFeeRelayWorker {
                 );
                 continue;
             }
-
             let plan = AllocationCandidatePlanV1 {
                 program_id,
                 program_revision,
@@ -708,7 +665,6 @@ impl NexusFeeRelayWorker {
         }
         Ok(candidates)
     }
-
     fn eligible_allocation_routes(
         &self,
         view: &StateView<'_>,
@@ -739,7 +695,6 @@ impl NexusFeeRelayWorker {
         routes.sort_by_key(|(dataspace_id, _)| *dataspace_id);
         routes
     }
-
     fn allocation_candidates_for_budget(
         view: &StateView<'_>,
         plan: &AllocationCandidatePlanV1<'_>,
@@ -806,7 +761,6 @@ impl NexusFeeRelayWorker {
         }
         Ok(candidates)
     }
-
     fn prepare_allocation_work(
         &self,
         key: &str,
@@ -827,7 +781,6 @@ impl NexusFeeRelayWorker {
             .cloned()
             .unwrap_or(candidate)
     }
-
     fn store_allocation_work(&self, key: String, work: DurableAllocationWork) -> Result<bool> {
         let mut durable = self.durable.lock();
         if matches!(
@@ -851,7 +804,6 @@ impl NexusFeeRelayWorker {
         self.persist_bounded_state(&mut durable)?;
         Ok(true)
     }
-
     fn mark_accepted_allocations(&self) -> Result<()> {
         let works = self.durable.lock().allocations.clone();
         let mut accepted = Vec::new();
@@ -863,14 +815,12 @@ impl NexusFeeRelayWorker {
         if accepted.is_empty() {
             return Ok(());
         }
-
         let mut durable = self.durable.lock();
         for (key, _) in accepted {
             durable.allocations.remove(&key);
         }
         self.persist_bounded_state(&mut durable)
     }
-
     fn verified_allocation_for_work(
         &self,
         work: &DurableAllocationWork,
@@ -887,7 +837,6 @@ impl NexusFeeRelayWorker {
         };
         decode_verified_allocation_record(payload).map(Some)
     }
-
     fn latest_verified_allocation_for(
         &self,
         work: &DurableAllocationWork,
@@ -917,7 +866,6 @@ impl NexusFeeRelayWorker {
         }
         Ok(latest)
     }
-
     fn manifest_root_for(&self, dsid: DataSpaceId) -> Option<[u8; 32]> {
         self.state
             .axt_policy_snapshot()
@@ -927,11 +875,9 @@ impl NexusFeeRelayWorker {
             .map(|entry| entry.policy.manifest_root)
             .filter(|root| root.iter().any(|byte| *byte != 0))
     }
-
     fn committed_height(&self) -> u64 {
         u64::try_from(self.state.committed_height()).unwrap_or(u64::MAX)
     }
-
     fn submit_instruction(
         &self,
         instruction: InstructionBox,
@@ -967,7 +913,6 @@ impl NexusFeeRelayWorker {
             })
     }
 }
-
 fn prepare_relay_attempt(
     work: &mut DurableRelayWork,
     current_height: u64,
@@ -984,7 +929,6 @@ fn prepare_relay_attempt(
     work.last_height = current_height;
     RelayAttemptDecision::Ready(Box::new(work.envelope.clone()))
 }
-
 fn sign_nexus_fee_relay_submission_transaction(
     network_id: iroha_data_model::NetworkId,
     authority: AccountId,
@@ -1003,7 +947,6 @@ fn sign_nexus_fee_relay_submission_transaction(
     .try_sign(key_pair.private_key())
     .wrap_err_with(|| format!("sign internal Nexus fee relay mutation at `{endpoint}`"))
 }
-
 fn prune_durable_worker_state(durable: &mut DurableWorkerState, max_items_per_kind: usize) -> bool {
     let original_relay_count = durable.relays.len();
     let original_allocation_count = durable.allocations.len();
@@ -1016,7 +959,6 @@ fn prune_durable_worker_state(durable: &mut DurableWorkerState, max_items_per_ki
             DurableWorkStatus::Accepted | DurableWorkStatus::Rejected
         )
     });
-
     let relay_overflow = durable.relays.len().saturating_sub(max_items_per_kind);
     if relay_overflow > 0 {
         let mut eviction_order = durable
@@ -1050,7 +992,6 @@ fn prune_durable_worker_state(durable: &mut DurableWorkerState, max_items_per_ki
     durable.relays.len() != original_relay_count
         || durable.allocations.len() != original_allocation_count
 }
-
 fn reclaim_oldest_rejected_relay(durable: &mut DurableWorkerState) -> bool {
     let rejected_key = durable
         .relays
@@ -1064,11 +1005,9 @@ fn reclaim_oldest_rejected_relay(durable: &mut DurableWorkerState) -> bool {
         .and_then(|key| durable.relays.remove(&key))
         .is_some()
 }
-
 fn relay_work_key(envelope: &LaneRelayEnvelope) -> String {
     envelope.relay_ref().relay_state_key()
 }
-
 fn authoritative_status_relay<'a>(
     recorded_relays: &'a LaneRelayStore,
     candidate: &LaneRelayEnvelope,
@@ -1081,7 +1020,6 @@ fn authoritative_status_relay<'a>(
     )?;
     (recorded.finality_authority.is_some() && recorded == candidate).then_some(recorded)
 }
-
 fn allocation_work_key(work: &DurableAllocationWork) -> String {
     format!(
         "{}|{}|{}|{}",
@@ -1091,7 +1029,6 @@ fn allocation_work_key(work: &DurableAllocationWork) -> String {
         work.asset_definition_id,
     )
 }
-
 fn fee_sponsor_route_allocation_eligible(
     has_enrollment: bool,
     eligibility: FeeSponsorEligibility,
@@ -1100,7 +1037,6 @@ fn fee_sponsor_route_allocation_eligible(
     has_enrollment
         || (eligibility == FeeSponsorEligibility::EnrolledOrRouteDefault && route_default)
 }
-
 fn fee_sponsor_allocation_expiry_height(
     current_height: u64,
     replay_retention_slots: u64,
@@ -1116,7 +1052,6 @@ fn fee_sponsor_allocation_expiry_height(
     }
     Some(normal_expiry.min(activation_height.checked_sub(1)?))
 }
-
 fn partition_fee_sponsor_vault(
     vault_balance: &Quantity,
     route_count: usize,
@@ -1152,7 +1087,6 @@ fn partition_fee_sponsor_vault(
     debug_assert_eq!(&allocated, vault_balance);
     Ok(allocations)
 }
-
 fn fee_sponsor_vault_lease_id(
     program_id: &FeeSponsorProgramId,
     program_revision: u64,
@@ -1176,14 +1110,12 @@ fn fee_sponsor_vault_lease_id(
         norito::to_bytes(&binding).wrap_err("encode fee sponsor vault spend-lease binding")?;
     Ok(Hash::new(encoded))
 }
-
 fn decode_verified_allocation_record(payload: &[u8]) -> Result<VerifiedFeeSponsorVaultAllocation> {
     let json: Json = norito::decode_from_bytes(payload)
         .wrap_err("decode verified fee sponsor vault allocation JSON payload")?;
     norito::json::from_slice(json.get().as_bytes())
         .wrap_err("decode verified fee sponsor vault allocation")
 }
-
 fn load_durable_state(path: &Path) -> Result<DurableWorkerState> {
     if !path.exists() {
         return Ok(DurableWorkerState::default());
@@ -1191,7 +1123,6 @@ fn load_durable_state(path: &Path) -> Result<DurableWorkerState> {
     let bytes = fs::read(path).wrap_err_with(|| format!("read {}", path.display()))?;
     norito::decode_from_bytes(&bytes).wrap_err_with(|| format!("decode {}", path.display()))
 }
-
 fn persist_durable_state(path: &Path, durable: &DurableWorkerState) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).wrap_err_with(|| format!("create {}", parent.display()))?;
@@ -1201,13 +1132,11 @@ fn persist_durable_state(path: &Path, durable: &DurableWorkerState) -> Result<()
     fs::write(&tmp, bytes).wrap_err_with(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).wrap_err_with(|| format!("replace {}", path.display()))
 }
-
 fn parse_canonical_account_id(raw: &str) -> Result<AccountId> {
     AccountId::parse_encoded(raw)
         .map(ParsedAccountId::into_account_id)
         .map_err(|error| eyre::eyre!("{error}"))
 }
-
 fn worker_submission_metadata(endpoint: &'static str) -> Metadata {
     let mut metadata = Metadata::default();
     metadata.insert(
@@ -1220,7 +1149,6 @@ fn worker_submission_metadata(endpoint: &'static str) -> Metadata {
     );
     metadata
 }
-
 fn prove_lane_relay_envelope(
     envelope: &LaneRelayEnvelope,
     parent_state_root: Hash,
@@ -1325,7 +1253,6 @@ fn prove_lane_relay_envelope(
             }));
     Ok((proven_envelope, proof_blob))
 }
-
 fn prove_fee_sponsor_vault_allocation(
     work: &DurableAllocationWork,
     fastpq: &Fastpq,
@@ -1340,7 +1267,6 @@ fn prove_fee_sponsor_vault_allocation(
     {
         eyre::bail!("fee sponsor vault allocation proof inputs are invalid");
     }
-
     let claim = FeeSponsorVaultAllocationClaim {
         program_id: work.program_id.clone(),
         program_revision: work.program_revision,
@@ -1422,7 +1348,6 @@ fn prove_fee_sponsor_vault_allocation(
         expiry_slot: Some(work.expires_at_height),
     })
 }
-
 fn fee_sponsor_vault_allocation_binding(
     work: &DurableAllocationWork,
     program_text: &str,
@@ -1458,7 +1383,6 @@ fn fee_sponsor_vault_allocation_binding(
         }),
     }
 }
-
 fn transition_batch(
     dsid: DataSpaceId,
     slot: u64,
@@ -1481,7 +1405,6 @@ fn transition_batch(
         },
     )
 }
-
 fn prover_from_config(fastpq: &Fastpq) -> Result<fastpq_prover::Prover> {
     fastpq_prover::Prover::canonical_with_modes(
         fastpq_prover::AXT_DEFAULT_PARAMETER,
@@ -1490,21 +1413,18 @@ fn prover_from_config(fastpq: &Fastpq) -> Result<fastpq_prover::Prover> {
     )
     .wrap_err("initialise FastPQ prover")
 }
-
 fn map_execution_mode(mode: FastpqExecutionMode) -> fastpq_prover::ExecutionMode {
     match mode {
         FastpqExecutionMode::Cpu => fastpq_prover::ExecutionMode::Cpu,
         FastpqExecutionMode::Gpu => fastpq_prover::ExecutionMode::Gpu,
     }
 }
-
 fn map_poseidon_mode(mode: FastpqPoseidonMode) -> fastpq_prover::PoseidonExecutionMode {
     match mode {
         FastpqPoseidonMode::Cpu => fastpq_prover::PoseidonExecutionMode::Cpu,
         FastpqPoseidonMode::Gpu => fastpq_prover::PoseidonExecutionMode::Gpu,
     }
 }
-
 fn worker_digest(label: &[u8], parts: &[&[u8]]) -> Hash {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(label);
@@ -1515,7 +1435,6 @@ fn worker_digest(label: &[u8], parts: &[&[u8]]) -> Hash {
     }
     Hash::new(bytes)
 }
-
 fn integer_mantissa(value: &Quantity) -> Option<u128> {
     if value.scale() == 0 {
         value.as_numeric().try_mantissa_u128()
@@ -1523,12 +1442,10 @@ fn integer_mantissa(value: &Quantity) -> Option<u128> {
         None
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
-
     use iroha_crypto::Algorithm;
     use iroha_data_model::{
         Level,
@@ -1541,7 +1458,6 @@ mod tests {
         nexus::{LaneId, LaneRelayEnvelope},
     };
     use iroha_primitives::numeric::Quantity;
-
     fn test_fastpq() -> Fastpq {
         Fastpq {
             execution_mode: FastpqExecutionMode::Cpu,
@@ -1564,11 +1480,9 @@ mod tests {
             metal_debug_fused: false,
         }
     }
-
     fn checked_nexus_fee_relay_key_fixture() -> KeyPair {
         KeyPair::try_random().expect("generate checked Nexus fee relay key fixture")
     }
-
     #[test]
     fn nexus_fee_relay_fixture_uses_checked_random_key_generation() {
         let key_pair = checked_nexus_fee_relay_key_fixture();
@@ -1576,10 +1490,8 @@ mod tests {
             .public_key()
             .try_algorithm()
             .expect("Nexus fee relay fixture key advertises a valid algorithm");
-
         assert_eq!(algorithm, Algorithm::default());
     }
-
     fn sample_envelope(manifest_root: [u8; 32]) -> LaneRelayEnvelope {
         let header = BlockHeader::new(
             NonZeroU64::new(7).expect("non-zero block height"),
@@ -1611,7 +1523,6 @@ mod tests {
                 b"relay-worker-test-lane-block-descriptor",
             )))
     }
-
     fn sample_allocation_work(
         last_height: u64,
         status: DurableWorkStatus,
@@ -1640,7 +1551,6 @@ mod tests {
             last_height,
         }
     }
-
     #[test]
     fn durable_worker_pruning_bounds_both_kinds_and_discards_terminal_payloads_first() {
         let envelope = sample_envelope([0x40; 32]);
@@ -1672,9 +1582,7 @@ mod tests {
                 .allocations
                 .insert(key.to_owned(), sample_allocation_work(last_height, status));
         }
-
         assert!(prune_durable_worker_state(&mut durable, 2));
-
         assert_eq!(
             durable.relays.keys().cloned().collect::<Vec<_>>(),
             vec!["pending-new".to_owned(), "pending-old".to_owned()]
@@ -1688,14 +1596,12 @@ mod tests {
             "already-bounded state must not trigger another checkpoint rewrite"
         );
     }
-
     #[test]
     fn verified_worker_records_use_state_path_keys() {
         let envelope = sample_envelope([0x40; 32]);
         let relay_key_text = envelope.relay_ref().relay_state_key();
         let relay_key = StatePath::from_str(&relay_key_text).expect("valid relay state path");
         assert_eq!(relay_key.as_ref(), relay_key_text);
-
         let allocation = sample_allocation_work(7, DurableWorkStatus::Pending);
         let allocation_key_text = VerifiedFeeSponsorVaultAllocation::state_key_for(
             &allocation.program_id,
@@ -1705,7 +1611,6 @@ mod tests {
         let allocation_key =
             StatePath::from_str(&allocation_key_text).expect("valid allocation state path");
         assert_eq!(allocation_key.as_ref(), allocation_key_text);
-
         let records = BTreeMap::from([
             (relay_key.clone(), vec![0xA5]),
             (allocation_key.clone(), vec![0x5A]),
@@ -1725,7 +1630,6 @@ mod tests {
             &[0x5A]
         );
     }
-
     #[test]
     fn rejected_relay_slot_is_reclaimed_before_active_work() {
         let envelope = sample_envelope([0x41; 32]);
@@ -1745,13 +1649,11 @@ mod tests {
                 },
             );
         }
-
         assert!(reclaim_oldest_rejected_relay(&mut durable));
         assert!(!durable.relays.contains_key("rejected-old"));
         assert!(durable.relays.contains_key("rejected-new"));
         assert!(durable.relays.contains_key("pending"));
     }
-
     fn attach_test_qc(envelope: &mut LaneRelayEnvelope) {
         let validator_set = Vec::new();
         envelope.qc = Some(Qc {
@@ -1777,7 +1679,6 @@ mod tests {
             },
         });
     }
-
     #[test]
     fn status_relay_requires_exact_finality_authenticated_state_entry() {
         let pending = sample_envelope([0x40; 32]);
@@ -1789,7 +1690,6 @@ mod tests {
             authoritative_status_relay(&recorded_relays, &pending).is_none(),
             "a QC-less status snapshot must not trigger proof generation"
         );
-
         let mut finalized = pending;
         attach_test_qc(&mut finalized);
         recorded_relays
@@ -1800,7 +1700,6 @@ mod tests {
             Some(&finalized),
             "the exact finalized State entry is proof-eligible"
         );
-
         let mut altered = finalized;
         altered.rbc_bytes_total = altered.rbc_bytes_total.saturating_add(1);
         assert!(
@@ -1808,7 +1707,6 @@ mod tests {
             "status payloads cannot substitute fields after State authentication"
         );
     }
-
     #[test]
     fn future_relay_deferral_preserves_durable_retry_budget_until_proposal_commits() {
         let envelope = sample_envelope([0x41; 32]);
@@ -1824,7 +1722,6 @@ mod tests {
             },
         );
         let before = norito::to_bytes(&durable).expect("encode durable relay work before deferral");
-
         for committed_height in 0..envelope.block_header.height().get() {
             let decision = prepare_relay_attempt(
                 durable.relays.get_mut(&key).expect("durable relay work"),
@@ -1838,7 +1735,6 @@ mod tests {
                 "a future proposal must not consume attempts or mutate persisted retry state"
             );
         }
-
         let proposal_height = envelope.block_header.height().get();
         let decision = prepare_relay_attempt(
             durable.relays.get_mut(&key).expect("durable relay work"),
@@ -1854,7 +1750,6 @@ mod tests {
         assert_eq!(work.last_height, proposal_height);
         assert_eq!(work.status, DurableWorkStatus::Pending);
     }
-
     #[test]
     fn exhausted_future_relay_is_not_rejected_before_proposal_commits() {
         let envelope = sample_envelope([0x42; 32]);
@@ -1871,7 +1766,6 @@ mod tests {
         );
         let before = norito::to_bytes(&durable).expect("encode exhausted future relay work");
         let proposal_height = envelope.block_header.height().get();
-
         let decision = prepare_relay_attempt(
             durable.relays.get_mut(&key).expect("durable relay work"),
             proposal_height - 1,
@@ -1883,7 +1777,6 @@ mod tests {
             before,
             "retry exhaustion must not reject a relay before its proposal commits"
         );
-
         let decision = prepare_relay_attempt(
             durable.relays.get_mut(&key).expect("durable relay work"),
             proposal_height,
@@ -1895,7 +1788,6 @@ mod tests {
         assert_eq!(work.attempts, 3);
         assert_eq!(work.last_height, 4);
     }
-
     #[test]
     fn fee_relay_submission_transaction_checked_signing_verifies() -> Result<()> {
         let key_pair = checked_nexus_fee_relay_key_fixture();
@@ -1913,18 +1805,15 @@ mod tests {
             &key_pair,
             endpoint,
         )?;
-
         tx.verify_signature()
             .wrap_err("verify checked Nexus fee relay submission signature")?;
         assert_eq!(tx.authority(), &authority);
         Ok(())
     }
-
     #[test]
     fn fee_sponsor_vault_partition_never_duplicates_capacity_across_dataspaces() -> Result<()> {
         let balance: Quantity = "10.000000001".parse()?;
         let allocations = partition_fee_sponsor_vault(&balance, 2, 9)?;
-
         assert_eq!(allocations.len(), 2);
         assert_eq!(
             allocations[0].checked_add(&allocations[1])?,
@@ -1934,7 +1823,6 @@ mod tests {
         assert!(allocations.iter().all(|allocation| allocation < &balance));
         Ok(())
     }
-
     #[test]
     fn enrolled_program_gets_allocation_for_explicit_non_default_route() {
         assert!(fee_sponsor_route_allocation_eligible(
@@ -1953,7 +1841,6 @@ mod tests {
             true,
         ));
     }
-
     #[test]
     fn fee_sponsor_allocation_expiry_respects_scheduled_revision_boundary() {
         assert_eq!(fee_sponsor_allocation_expiry_height(10, 20, None), Some(30));
@@ -1978,7 +1865,6 @@ mod tests {
             "work that cannot execute before activation must not be emitted"
         );
     }
-
     #[test]
     fn lane_relay_worker_proof_verifies_and_binds_claim() -> Result<()> {
         let envelope = sample_envelope([0x42; 32]);
@@ -1998,7 +1884,6 @@ mod tests {
         assert_ne!(verified.proof_digest, Hash::new(b"test-only-digest"));
         Ok(())
     }
-
     #[test]
     fn fee_sponsor_vault_allocation_worker_proof_verifies() -> Result<()> {
         let sponsor = AccountId::new(checked_nexus_fee_relay_key_fixture().public_key().clone());

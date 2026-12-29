@@ -14,7 +14,7 @@ make gost-dudect                    # run the constant-time timing guard
 
 Behind the scenes both targets call `scripts/gost_bench.sh`, which:
 
-1. Executes `cargo bench -p iroha_crypto --bench gost_sign --features gost -- --noplot`.
+1. Executes `cargo bench -p iroha_crypto --bench gost_sign --features dev-tools --features gost -- --noplot`.
 2. Runs `gost_perf_check` against `target/criterion`, verifying medians against the
    checked-in baseline (`crates/iroha_crypto/benches/gost_perf_baseline.json`).
 3. Injects the Markdown summary into `$GITHUB_STEP_SUMMARY` when available.

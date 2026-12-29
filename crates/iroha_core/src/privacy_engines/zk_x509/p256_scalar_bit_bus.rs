@@ -2073,6 +2073,19 @@ mod tests {
         })
     }
 
+    // Keep every unchanged scalar-bit-bus assertion payload as one declarative row.
+    macro_rules! scalar_bit_bus_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     #[test]
     fn phased_source_matches_legacy_base_aux_fixed_and_terminals() {
         let fixture = fixture_v1();
@@ -2094,15 +2107,7 @@ mod tests {
                 let mut output = vec![F(99); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
                 base.fill_base_column_v1(column, &mut output)
                     .expect("complete base column");
-                assert_eq!(
-                    output,
-                    legacy
-                        .base
-                        .iter()
-                        .map(|row| row[column])
-                        .collect::<Vec<_>>(),
-                    "base column {column}",
-                );
+                scalar_bit_bus_check!(eq => output, legacy .base .iter() .map(|row| row[column]) .collect::<Vec<_>>(), "base column {column}",);
             }
         }
         {
@@ -2114,14 +2119,7 @@ mod tests {
                 fixed
                     .fill_fixed_column_v1(column, &mut output)
                     .expect("complete fixed column");
-                assert_eq!(
-                    output,
-                    legacy_fixed
-                        .iter()
-                        .map(|row| row[column])
-                        .collect::<Vec<_>>(),
-                    "fixed column {column}",
-                );
+                scalar_bit_bus_check!(eq => output, legacy_fixed .iter() .map(|row| row[column]) .collect::<Vec<_>>(), "fixed column {column}",);
             }
         }
 
@@ -2131,27 +2129,16 @@ mod tests {
             let mut output = vec![F(99); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
             aux.fill_aux_column_v1(column, &mut output)
                 .expect("complete auxiliary column");
-            assert_eq!(
-                output,
-                legacy.aux.iter().map(|row| row[column]).collect::<Vec<_>>(),
-                "auxiliary column {column}",
-            );
+            scalar_bit_bus_check!(eq => output, legacy.aux.iter().map(|row| row[column]).collect::<Vec<_>>(), "auxiliary column {column}",);
         }
-        assert_eq!(
-            bound.terminals_v1(),
-            p256_scalar_bit_bus_opened_terminals_v1(&legacy.aux[P256_SCALAR_BIT_BUS_ROWS_V1 - 1],),
-        );
+        scalar_bit_bus_check!(eq => bound.terminals_v1(), p256_scalar_bit_bus_opened_terminals_v1(&legacy.aux[P256_SCALAR_BIT_BUS_ROWS_V1 - 1],),);
     }
 
     #[test]
     fn two_opaque_tokens_leave_base_and_fixed_invariant_but_change_aux() {
         let first_token = post_base_v1(0x31);
         let second_token = post_base_v1(0x71);
-        assert_ne!(
-            first_token.p256_scalar(),
-            second_token.p256_scalar(),
-            "test tokens must bind distinct scalar-bit challenges",
-        );
+        scalar_bit_bus_check!(ne => first_token.p256_scalar(), second_token.p256_scalar(), "test tokens must bind distinct scalar-bit challenges",);
         let mut first = base_source_v1();
         let mut second = base_source_v1();
 
@@ -2226,20 +2213,10 @@ mod tests {
     #[test]
     fn phased_source_rejects_bad_identity_width_and_length_without_mutation() {
         let fixture = fixture_v1();
-        assert!(matches!(
-            P256ScalarBitBusBaseSourceV1::new_v1(&fixture.windows, &fixture.arithmetic),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        ));
+        scalar_bit_bus_check!(bool => matches!( P256ScalarBitBusBaseSourceV1::new_v1(&fixture.windows, &fixture.arithmetic), Err(P256ScalarBitBusErrorV1::Topology), ));
         let mut swapped = fixture.sources;
         swapped.swap(0, 1);
-        assert!(matches!(
-            P256ScalarBitBusBaseSourceV1::from_sources_for_test_v1(
-                &swapped,
-                &fixture.windows,
-                &fixture.arithmetic,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        ));
+        scalar_bit_bus_check!(bool => matches!( P256ScalarBitBusBaseSourceV1::from_sources_for_test_v1( &swapped, &fixture.windows, &fixture.arithmetic, ), Err(P256ScalarBitBusErrorV1::Topology), ));
         let zero = ZkX509P256ArithmeticOperationV1 {
             kind: ZkX509P256ArithmeticKindV1::Add,
             modulus: ZkX509P256ModulusV1::ScalarField,
@@ -2268,49 +2245,29 @@ mod tests {
         let base = source.base_rows_v1().expect("base rows");
         let mut bad_width = vec![F(77); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
         let before = bad_width.clone();
-        assert_eq!(
-            base.fill_base_column_v1(P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1, &mut bad_width),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => base.fill_base_column_v1(P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1, &mut bad_width), Err(P256ScalarBitBusErrorV1::Topology),);
         assert_eq!(bad_width, before);
         let mut bad_length = vec![F(78); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1 - 1];
         let before = bad_length.clone();
-        assert_eq!(
-            base.fill_base_column_v1(0, &mut bad_length),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => base.fill_base_column_v1(0, &mut bad_length), Err(P256ScalarBitBusErrorV1::Topology),);
         assert_eq!(bad_length, before);
 
-        assert_eq!(
-            P256ScalarBitBusStarkFixedProviderV1::new_v1(
-                P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1 / 2,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => P256ScalarBitBusStarkFixedProviderV1::new_v1( P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1 / 2, ), Err(P256ScalarBitBusErrorV1::Topology),);
         let fixed = source.fixed_rows_v1().expect("fixed rows");
         let mut bad_width = vec![F(79); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
         let before = bad_width.clone();
-        assert_eq!(
-            fixed.fill_fixed_column_v1(P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1, &mut bad_width),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => fixed.fill_fixed_column_v1(P256_SCALAR_BIT_BUS_STARK_FIXED_WIDTH_V1, &mut bad_width), Err(P256ScalarBitBusErrorV1::Topology),);
         assert_eq!(bad_width, before);
 
         let bound = source.bind_v1(post_base_v1(0x42)).expect("opaque bind");
         let aux = bound.aux_source_v1().expect("auxiliary source");
         let mut bad_width = vec![F(80); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
         let before = bad_width.clone();
-        assert_eq!(
-            aux.fill_aux_column_v1(P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1, &mut bad_width),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => aux.fill_aux_column_v1(P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1, &mut bad_width), Err(P256ScalarBitBusErrorV1::Topology),);
         assert_eq!(bad_width, before);
         let mut bad_length = vec![F(81); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1 + 1];
         let before = bad_length.clone();
-        assert_eq!(
-            aux.fill_aux_column_v1(0, &mut bad_length),
-            Err(P256ScalarBitBusErrorV1::Topology),
-        );
+        scalar_bit_bus_check!(eq => aux.fill_aux_column_v1(0, &mut bad_length), Err(P256ScalarBitBusErrorV1::Topology),);
         assert_eq!(bad_length, before);
     }
 
@@ -2325,22 +2282,13 @@ mod tests {
             .row_mut_for_test_v1(93)
             .expect("active row");
         row[STARK_ARITHMETIC_BITS] = F::ONE.sub(row[STARK_ARITHMETIC_BITS]);
-        assert!(matches!(
-            malformed.bind_v1(first_token),
-            Err(P256ScalarBitBusErrorV1::Equality),
-        ));
+        scalar_bit_bus_check!(bool => matches!( malformed.bind_v1(first_token), Err(P256ScalarBitBusErrorV1::Equality), ));
         assert!(malformed.bind_attempted_for_test_v1());
-        assert!(matches!(
-            malformed.bind_v1(second_token),
-            Err(P256ScalarBitBusErrorV1::Phase),
-        ));
+        scalar_bit_bus_check!(bool => matches!( malformed.bind_v1(second_token), Err(P256ScalarBitBusErrorV1::Phase), ));
 
         let mut valid = base_source_v1();
         let bound = valid.bind_v1(first_token).expect("first bind succeeds");
-        assert!(matches!(
-            valid.bind_v1(second_token),
-            Err(P256ScalarBitBusErrorV1::Phase),
-        ));
+        scalar_bit_bus_check!(bool => matches!( valid.bind_v1(second_token), Err(P256ScalarBitBusErrorV1::Phase), ));
         assert!(bound.aux_source_v1().is_ok());
     }
 
@@ -2354,10 +2302,7 @@ mod tests {
             .expect("active row")[STARK_ARITHMETIC_BITS] = F(u64::MAX);
         let provider = source.base_rows_v1().expect("shape-valid row provider");
         let mut output = vec![F(0xdead); P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1];
-        assert_eq!(
-            provider.fill_base_column_v1(STARK_ARITHMETIC_BITS, &mut output),
-            Err(P256ScalarBitBusErrorV1::Range),
-        );
+        scalar_bit_bus_check!(eq => provider.fill_base_column_v1(STARK_ARITHMETIC_BITS, &mut output), Err(P256ScalarBitBusErrorV1::Range),);
         assert!(output.iter().all(|value| *value == F::ZERO));
     }
 
@@ -2408,12 +2353,7 @@ mod tests {
         assert_eq!(stark.base.len(), P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1);
         assert_eq!(stark.aux.len(), P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1);
         assert_eq!(fixed.len(), P256_SCALAR_BIT_BUS_STARK_TRACE_SIZE_V1);
-        assert!(!numeric_rejects_v1(
-            &stark.base,
-            &stark.aux,
-            &fixed,
-            fixture.challenges,
-        ));
+        scalar_bit_bus_check!(bool => !numeric_rejects_v1( &stark.base, &stark.aux, &fixed, fixture.challenges, ));
 
         for factor in 0..P256_SCALAR_BIT_BUS_FACTOR_SLOTS_V1 {
             let row = factor / P256_SCALAR_BIT_BUS_FACTORS_PER_ROW_V1;
@@ -2421,10 +2361,7 @@ mod tests {
             let start = slot * STARK_FIXED_SLOT_WIDTH;
             match expected_stark_fixed_access_v1(factor).expect("in-range factor") {
                 P256ScalarBitBusFixedAccessV1::Inactive => {
-                    assert_eq!(
-                        fixed[row][start..start + STARK_FIXED_SLOT_WIDTH],
-                        [F::ZERO; STARK_FIXED_SLOT_WIDTH],
-                    );
+                    scalar_bit_bus_check!(eq => fixed[row][start..start + STARK_FIXED_SLOT_WIDTH], [F::ZERO; STARK_FIXED_SLOT_WIDTH],);
                 }
                 P256ScalarBitBusFixedAccessV1::Active {
                     scalar,
@@ -2432,51 +2369,20 @@ mod tests {
                     bit,
                 } => {
                     assert_eq!(fixed[row][start + STARK_FIXED_SLOT_ACTIVE], F::ONE);
-                    assert_eq!(
-                        fixed[row][start + STARK_FIXED_SLOT_SCALAR],
-                        F(match scalar {
-                            P256WindowScalarV1::U1 => 1,
-                            P256WindowScalarV1::U2 => 2,
-                        }),
-                    );
-                    assert_eq!(
-                        fixed[row][start + STARK_FIXED_SLOT_WINDOW],
-                        F(u64::from(window) + 1),
-                    );
-                    assert_eq!(
-                        fixed[row][start + STARK_FIXED_SLOT_BIT],
-                        F(u64::from(bit) + 1),
-                    );
+                    scalar_bit_bus_check!(eq => fixed[row][start + STARK_FIXED_SLOT_SCALAR], F(match scalar { P256WindowScalarV1::U1 => 1, P256WindowScalarV1::U2 => 2, }),);
+                    scalar_bit_bus_check!(eq => fixed[row][start + STARK_FIXED_SLOT_WINDOW], F(u64::from(window) + 1),);
+                    scalar_bit_bus_check!(eq => fixed[row][start + STARK_FIXED_SLOT_BIT], F(u64::from(bit) + 1),);
                 }
             }
         }
         for row in fixed.iter().skip(P256_SCALAR_BIT_BUS_ROWS_V1) {
             assert_eq!(row[STARK_FIXED_PADDING], F::ONE);
-            assert!(
-                row[..STARK_FIXED_PADDING]
-                    .iter()
-                    .all(|value| *value == F::ZERO)
-            );
+            scalar_bit_bus_check!(bool => row[..STARK_FIXED_PADDING] .iter() .all(|value| *value == F::ZERO));
         }
-        assert_eq!(
-            p256_scalar_bit_bus_stark_last_active_selector_v1(
-                &fixed[P256_SCALAR_BIT_BUS_ROWS_V1 - 1],
-            ),
-            F::ONE
-        );
-        assert_eq!(
-            p256_scalar_bit_bus_stark_last_active_selector_v1(&fixed[0]),
-            F::ZERO
-        );
-        assert_eq!(
-            p256_scalar_bit_bus_stark_last_active_selector_v1(&fixed[P256_SCALAR_BIT_BUS_ROWS_V1],),
-            F::ZERO
-        );
-        assert_eq!(
-            compile_p256_scalar_bit_bus_stark_fixed_rows_v1(),
-            Ok(fixed),
-            "verifier preprocessing must be deterministic",
-        );
+        scalar_bit_bus_check!(eq => p256_scalar_bit_bus_stark_last_active_selector_v1( &fixed[P256_SCALAR_BIT_BUS_ROWS_V1 - 1], ), F::ONE);
+        scalar_bit_bus_check!(eq => p256_scalar_bit_bus_stark_last_active_selector_v1(&fixed[0]), F::ZERO);
+        scalar_bit_bus_check!(eq => p256_scalar_bit_bus_stark_last_active_selector_v1(&fixed[P256_SCALAR_BIT_BUS_ROWS_V1],), F::ZERO);
+        scalar_bit_bus_check!(eq => compile_p256_scalar_bit_bus_stark_fixed_rows_v1(), Ok(fixed), "verifier preprocessing must be deterministic",);
     }
 
     #[test]
@@ -2492,32 +2398,20 @@ mod tests {
         for column in 0..P256_SCALAR_BIT_BUS_STARK_BASE_WIDTH_V1 {
             let mut changed = stark.base.clone();
             changed[active_row][column] = changed[active_row][column].add(F::ONE);
-            assert!(
-                numeric_rejects_v1(&changed, &stark.aux, &fixed, fixture.challenges),
-                "unbound active base column {column}",
-            );
+            scalar_bit_bus_check!(bool => numeric_rejects_v1(&changed, &stark.aux, &fixed, fixture.challenges), "unbound active base column {column}",);
 
             let mut changed = stark.base.clone();
             changed[padding_row][column] = changed[padding_row][column].add(F::ONE);
-            assert!(
-                numeric_rejects_v1(&changed, &stark.aux, &fixed, fixture.challenges),
-                "unbound padding base column {column}",
-            );
+            scalar_bit_bus_check!(bool => numeric_rejects_v1(&changed, &stark.aux, &fixed, fixture.challenges), "unbound padding base column {column}",);
         }
         for column in 0..P256_SCALAR_BIT_BUS_STARK_AUX_WIDTH_V1 {
             let mut changed = stark.aux.clone();
             changed[active_row][column] = changed[active_row][column].add(F::ONE);
-            assert!(
-                numeric_rejects_v1(&stark.base, &changed, &fixed, fixture.challenges),
-                "unbound active auxiliary column {column}",
-            );
+            scalar_bit_bus_check!(bool => numeric_rejects_v1(&stark.base, &changed, &fixed, fixture.challenges), "unbound active auxiliary column {column}",);
 
             let mut changed = stark.aux.clone();
             changed[padding_row][column] = changed[padding_row][column].add(F::ONE);
-            assert!(
-                numeric_rejects_v1(&stark.base, &changed, &fixed, fixture.challenges),
-                "unbound padding auxiliary column {column}",
-            );
+            scalar_bit_bus_check!(bool => numeric_rejects_v1(&stark.base, &changed, &fixed, fixture.challenges), "unbound padding auxiliary column {column}",);
         }
     }
 
@@ -2531,22 +2425,12 @@ mod tests {
 
         let mut reordered = fixed.clone();
         reordered.swap(37, 38);
-        assert!(numeric_rejects_v1(
-            &stark.base,
-            &stark.aux,
-            &reordered,
-            fixture.challenges,
-        ));
+        scalar_bit_bus_check!(bool => numeric_rejects_v1( &stark.base, &stark.aux, &reordered, fixture.challenges, ));
 
         let mut substituted = fixed.clone();
         substituted[19][STARK_FIXED_SLOT_WINDOW] =
             substituted[19][STARK_FIXED_SLOT_WINDOW].add(F::ONE);
-        assert!(numeric_rejects_v1(
-            &stark.base,
-            &stark.aux,
-            &substituted,
-            fixture.challenges,
-        ));
+        scalar_bit_bus_check!(bool => numeric_rejects_v1( &stark.base, &stark.aux, &substituted, fixture.challenges, ));
 
         let mut terminal = stark.aux.clone();
         let last = P256_SCALAR_BIT_BUS_ROWS_V1 - 1;
@@ -2554,21 +2438,11 @@ mod tests {
             + (P256_SCALAR_BIT_BUS_PRODUCT_STATES_V1 - 1) * P256_SCALAR_BIT_BUS_LANES_V1
             + 2;
         terminal[last][terminal_column] = terminal[last][terminal_column].add(F::ONE);
-        assert!(numeric_rejects_v1(
-            &stark.base,
-            &terminal,
-            &fixed,
-            fixture.challenges,
-        ));
+        scalar_bit_bus_check!(bool => numeric_rejects_v1( &stark.base, &terminal, &fixed, fixture.challenges, ));
 
         let mut bad_challenges = fixture.challenges;
         bad_challenges.lanes[0].terms[0] = F::ZERO;
-        assert!(numeric_rejects_v1(
-            &stark.base,
-            &stark.aux,
-            &fixed,
-            bad_challenges,
-        ));
+        scalar_bit_bus_check!(bool => numeric_rejects_v1( &stark.base, &stark.aux, &fixed, bad_challenges, ));
 
         let current_row = 8;
         let next_row = current_row + 1;
@@ -2587,18 +2461,7 @@ mod tests {
                 4 => fixed_row[0] = noncanonical,
                 _ => unreachable!(),
             }
-            assert_eq!(
-                evaluate_p256_scalar_bit_bus_stark_residues_v1(
-                    &current_base,
-                    &next_base,
-                    &current_aux,
-                    &next_aux,
-                    &fixed_row,
-                    fixture.challenges,
-                ),
-                Err(P256ScalarBitBusErrorV1::Range),
-                "non-canonical opening group {opening}",
-            );
+            scalar_bit_bus_check!(eq => evaluate_p256_scalar_bit_bus_stark_residues_v1( &current_base, &next_base, &current_aux, &next_aux, &fixed_row, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Range), "non-canonical opening group {opening}",);
         }
     }
 
@@ -2617,27 +2480,9 @@ mod tests {
             .expect("internally consistent coordinated copy");
         let fixed =
             compile_p256_scalar_bit_bus_stark_fixed_rows_v1().expect("canonical fixed schedule");
-        assert!(
-            !numeric_rejects_v1(&stark.base, &stark.aux, &fixed, fixture.challenges),
-            "the copy bus only proves equality between its two committed copies",
-        );
-        assert_eq!(
-            coordinated.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::ArithmeticSource),
-            "activation must remain gated on algebraic source-side products",
-        );
-        assert!(
-            ZK_X509_P256_SCALAR_BIT_BUS_DESCRIPTOR_V1
-                .windows(b"source-side-terminal-binding=complete-via-p256-aggregate-adapter".len())
-                .any(|window| {
-                    window == b"source-side-terminal-binding=complete-via-p256-aggregate-adapter"
-                }),
-        );
+        scalar_bit_bus_check!(bool => !numeric_rejects_v1(&stark.base, &stark.aux, &fixed, fixture.challenges), "the copy bus only proves equality between its two committed copies",);
+        scalar_bit_bus_check!(eq => coordinated.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::ArithmeticSource), "activation must remain gated on algebraic source-side products",);
+        scalar_bit_bus_check!(bool => ZK_X509_P256_SCALAR_BIT_BUS_DESCRIPTOR_V1 .windows(b"source-side-terminal-binding=complete-via-p256-aggregate-adapter".len()) .any(|window| { window == b"source-side-terminal-binding=complete-via-p256-aggregate-adapter" }),);
     }
 
     #[test]
@@ -2657,14 +2502,8 @@ mod tests {
         assert_eq!(P256_SCALAR_BIT_BUS_FACTOR_SLOTS_V1, 513);
         assert_eq!(p256_scalar_window_bit_to_c_position_v1(0, 0), Ok((15, 15)));
         assert_eq!(p256_scalar_window_bit_to_c_position_v1(63, 3), Ok((0, 0)));
-        assert_eq!(
-            p256_scalar_window_bit_to_c_position_v1(64, 0),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
-        assert_eq!(
-            p256_scalar_window_bit_to_c_position_v1(0, 4),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => p256_scalar_window_bit_to_c_position_v1(64, 0), Err(P256ScalarBitBusErrorV1::Topology));
+        scalar_bit_bus_check!(eq => p256_scalar_window_bit_to_c_position_v1(0, 4), Err(P256ScalarBitBusErrorV1::Topology));
 
         for scalar in 0..P256_SCALAR_BIT_BUS_SCALARS_V1 {
             for global_be in 0..P256_SCALAR_BITS_V1 {
@@ -2683,24 +2522,12 @@ mod tests {
 
         let (last, padding_slot) = slot_v1(&fixture.trace, P256_SCALAR_BIT_BUS_ACTIVE_BITS_V1);
         assert_eq!(padding_slot, 2);
-        assert_eq!(
-            last.fixed[padding_slot],
-            P256ScalarBitBusFixedAccessV1::Inactive
-        );
+        scalar_bit_bus_check!(eq => last.fixed[padding_slot], P256ScalarBitBusFixedAccessV1::Inactive);
         assert_eq!(last.arithmetic_bits[padding_slot], F::ZERO);
         assert_eq!(last.window_bits[padding_slot], F::ZERO);
-        assert_eq!(
-            last.arithmetic_products[padding_slot],
-            last.arithmetic_products[padding_slot + 1]
-        );
-        assert_eq!(
-            last.window_products[padding_slot],
-            last.window_products[padding_slot + 1]
-        );
-        assert_eq!(
-            evaluate_zk_x509_p256_scalar_bit_bus_terminal_constraints_v1(&fixture.trace),
-            Ok([F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1])
-        );
+        scalar_bit_bus_check!(eq => last.arithmetic_products[padding_slot], last.arithmetic_products[padding_slot + 1]);
+        scalar_bit_bus_check!(eq => last.window_products[padding_slot], last.window_products[padding_slot + 1]);
+        scalar_bit_bus_check!(eq => evaluate_zk_x509_p256_scalar_bit_bus_terminal_constraints_v1(&fixture.trace), Ok([F::ZERO; P256_SCALAR_BIT_BUS_LANES_V1]));
     }
 
     #[test]
@@ -2709,113 +2536,41 @@ mod tests {
 
         let mut windows = fixture.windows.clone();
         windows.pop();
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut windows = fixture.windows.clone();
         windows.push(fixture.windows[0].clone());
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut windows = fixture.windows.clone();
         windows[1] = windows[0].clone();
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut windows = fixture.windows.clone();
         windows.swap(31, 32);
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut windows = fixture.windows.clone();
         windows.swap(63, 64);
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
     }
 
     #[test]
     fn source_operations_are_exact_ordered_distinct_scalar_field_results() {
         let fixture = fixture_v1();
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources[..1],
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources[..1], &fixture.windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut sources = fixture.sources;
         sources.swap(0, 1);
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &sources, &fixture.windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut sources = fixture.sources;
         sources[1].c_operation = sources[0].c_operation;
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &sources, &fixture.windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let mut sources = fixture.sources;
         sources[1].c_operation = u32::MAX;
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &sources, &fixture.windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
 
         let operations = [
             ZkX509P256ArithmeticOperationV1 {
@@ -2826,15 +2581,7 @@ mod tests {
         ];
         let arithmetic = build_zk_x509_p256_arithmetic_trace_v1(&operations)
             .expect("valid mixed-modulus arithmetic");
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &fixture.windows, &arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Topology) ));
     }
 
     #[test]
@@ -2845,15 +2592,7 @@ mod tests {
         bits[0] ^= 1;
         windows[0] = build_p256_window_trace_v1(P256WindowScalarV1::U1, 0, table_v1(), bits)
             .expect("internally valid but inconsistent window");
-        assert!(matches!(
-            build_zk_x509_p256_scalar_bit_bus_trace_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges
-            ),
-            Err(P256ScalarBitBusErrorV1::Equality)
-        ));
+        scalar_bit_bus_check!(bool => matches!( build_zk_x509_p256_scalar_bit_bus_trace_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges ), Err(P256ScalarBitBusErrorV1::Equality) ));
     }
 
     #[test]
@@ -2866,44 +2605,20 @@ mod tests {
         attacked.rows[row_index].arithmetic_bits[slot] =
             flip_bit_v1(attacked.rows[row_index].arithmetic_bits[slot]);
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::ArithmeticSource)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::ArithmeticSource));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows[row_index].window_bits[slot] =
             flip_bit_v1(attacked.rows[row_index].window_bits[slot]);
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::WindowSource)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::WindowSource));
 
         let mut attacked = fixture.trace.clone();
         let flipped = flip_bit_v1(attacked.rows[row_index].arithmetic_bits[slot]);
         attacked.rows[row_index].arithmetic_bits[slot] = flipped;
         attacked.rows[row_index].window_bits[slot] = flipped;
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::ArithmeticSource)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::ArithmeticSource));
     }
 
     #[test]
@@ -2917,51 +2632,19 @@ mod tests {
             bit: 0,
         };
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Topology));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.swap(0, 1);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Topology));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.pop();
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Topology));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows.push(fixture.trace.rows[0]);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Topology));
 
         let last = P256_SCALAR_BIT_BUS_ROWS_V1 - 1;
         let padding = P256_SCALAR_BIT_BUS_FACTORS_PER_ROW_V1 - 1;
@@ -2969,15 +2652,7 @@ mod tests {
         attacked.rows[last].arithmetic_bits[padding] = F::ONE;
         attacked.rows[last].window_bits[padding] = F::ONE;
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Range)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Range));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows[last].fixed[padding] = P256ScalarBitBusFixedAccessV1::Active {
@@ -2986,27 +2661,11 @@ mod tests {
             bit: 3,
         };
         rebuild_products_v1(&mut attacked, fixture.challenges);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Topology)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Topology));
 
         let mut attacked = fixture.trace.clone();
         attacked.rows[7].arithmetic_products[2][1] = F(u64::MAX);
-        assert_eq!(
-            attacked.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::Range)
-        );
+        scalar_bit_bus_check!(eq => attacked.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::Range));
     }
 
     #[test]
@@ -3026,20 +2685,7 @@ mod tests {
                 fixture.trace.rows[row_index - 1].window_products
                     [P256_SCALAR_BIT_BUS_PRODUCT_STATES_V1 - 1]
             };
-            assert!(
-                evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1(
-                    row.fixed,
-                    &row,
-                    row.arithmetic_bits,
-                    row.window_bits,
-                    arithmetic_before,
-                    window_before,
-                    fixture.challenges,
-                )
-                .iter()
-                .all(|constraint| *constraint == F::ZERO),
-                "honest row {row_index}"
-            );
+            scalar_bit_bus_check!(bool => evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1( row.fixed, &row, row.arithmetic_bits, row.window_bits, arithmetic_before, window_before, fixture.challenges, ) .iter() .all(|constraint| *constraint == F::ZERO), "honest row {row_index}");
 
             for slot in 0..P256_SCALAR_BIT_BUS_FACTORS_PER_ROW_V1 {
                 if row.fixed[slot] == P256ScalarBitBusFixedAccessV1::Inactive {
@@ -3047,37 +2693,11 @@ mod tests {
                 }
                 let mut changed = row;
                 changed.arithmetic_bits[slot] = flip_bit_v1(changed.arithmetic_bits[slot]);
-                assert!(
-                    evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1(
-                        row.fixed,
-                        &changed,
-                        row.arithmetic_bits,
-                        row.window_bits,
-                        arithmetic_before,
-                        window_before,
-                        fixture.challenges,
-                    )
-                    .iter()
-                    .any(|constraint| *constraint != F::ZERO),
-                    "arithmetic value row {row_index} slot {slot}"
-                );
+                scalar_bit_bus_check!(bool => evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1( row.fixed, &changed, row.arithmetic_bits, row.window_bits, arithmetic_before, window_before, fixture.challenges, ) .iter() .any(|constraint| *constraint != F::ZERO), "arithmetic value row {row_index} slot {slot}");
 
                 let mut changed = row;
                 changed.window_bits[slot] = flip_bit_v1(changed.window_bits[slot]);
-                assert!(
-                    evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1(
-                        row.fixed,
-                        &changed,
-                        row.arithmetic_bits,
-                        row.window_bits,
-                        arithmetic_before,
-                        window_before,
-                        fixture.challenges,
-                    )
-                    .iter()
-                    .any(|constraint| *constraint != F::ZERO),
-                    "window value row {row_index} slot {slot}"
-                );
+                scalar_bit_bus_check!(bool => evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1( row.fixed, &changed, row.arithmetic_bits, row.window_bits, arithmetic_before, window_before, fixture.challenges, ) .iter() .any(|constraint| *constraint != F::ZERO), "window value row {row_index} slot {slot}");
             }
 
             for endpoint in 0..2 {
@@ -3090,20 +2710,7 @@ mod tests {
                             &mut changed.window_products
                         };
                         products[state][lane] = products[state][lane].add(F::ONE);
-                        assert!(
-                            evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1(
-                                row.fixed,
-                                &changed,
-                                row.arithmetic_bits,
-                                row.window_bits,
-                                arithmetic_before,
-                                window_before,
-                                fixture.challenges,
-                            )
-                            .iter()
-                            .any(|constraint| *constraint != F::ZERO),
-                            "endpoint {endpoint} row {row_index} state {state} lane {lane}"
-                        );
+                        scalar_bit_bus_check!(bool => evaluate_zk_x509_p256_scalar_bit_bus_row_constraints_v1( row.fixed, &changed, row.arithmetic_bits, row.window_bits, arithmetic_before, window_before, fixture.challenges, ) .iter() .any(|constraint| *constraint != F::ZERO), "endpoint {endpoint} row {row_index} state {state} lane {lane}");
                     }
                 }
             }
@@ -3123,27 +2730,11 @@ mod tests {
 
         let mut arithmetic = fixture.arithmetic.clone();
         arithmetic.base[0][0] = arithmetic.base[0][0].add(F::ONE);
-        assert_eq!(
-            fixture.trace.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::ArithmeticSource)
-        );
+        scalar_bit_bus_check!(eq => fixture.trace.validate_v1( &fixture.sources, &fixture.windows, &arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::ArithmeticSource));
 
         let mut windows = fixture.windows.clone();
         windows[0].base[0][0] = windows[0].base[0][0].add(F::ONE);
-        assert_eq!(
-            fixture.trace.validate_v1(
-                &fixture.sources,
-                &windows,
-                &fixture.arithmetic,
-                fixture.challenges,
-            ),
-            Err(P256ScalarBitBusErrorV1::WindowSource)
-        );
+        scalar_bit_bus_check!(eq => fixture.trace.validate_v1( &fixture.sources, &windows, &fixture.arithmetic, fixture.challenges, ), Err(P256ScalarBitBusErrorV1::WindowSource));
     }
 
     #[test]
@@ -3172,15 +2763,7 @@ mod tests {
         wrong_but_well_formed
             .validate_v1()
             .expect("well-formed replacement challenge");
-        assert_eq!(
-            fixture.trace.validate_v1(
-                &fixture.sources,
-                &fixture.windows,
-                &fixture.arithmetic,
-                wrong_but_well_formed,
-            ),
-            Err(P256ScalarBitBusErrorV1::Constraint)
-        );
+        scalar_bit_bus_check!(eq => fixture.trace.validate_v1( &fixture.sources, &fixture.windows, &fixture.arithmetic, wrong_but_well_formed, ), Err(P256ScalarBitBusErrorV1::Constraint));
 
         let arithmetic_commitment = [0x81; 32];
         let window_commitments: [[u8; 32]; 128] =
@@ -3193,35 +2776,19 @@ mod tests {
             .expect("separated transcript challenges");
 
         let mut replay = post_commitment_transcript_v1(arithmetic_commitment, &window_commitments);
-        assert_eq!(
-            derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut replay)
-                .expect("deterministic replay"),
-            first_challenges
-        );
+        scalar_bit_bus_check!(eq => derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut replay) .expect("deterministic replay"), first_challenges);
 
         let mut changed_windows = window_commitments;
         changed_windows[91][7] ^= 1;
         let mut changed = post_commitment_transcript_v1(arithmetic_commitment, &changed_windows);
-        assert_ne!(
-            derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut changed)
-                .expect("changed commitment challenges"),
-            first_challenges
-        );
+        scalar_bit_bus_check!(ne => derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut changed) .expect("changed commitment challenges"), first_challenges);
 
         let mut changed = post_commitment_transcript_v1([0x82; 32], &window_commitments);
-        assert_ne!(
-            derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut changed)
-                .expect("changed arithmetic commitment challenges"),
-            first_challenges
-        );
+        scalar_bit_bus_check!(ne => derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut changed) .expect("changed arithmetic commitment challenges"), first_challenges);
 
         let mut bare =
             TransparentTranscriptV1::new(b"p256-scalar-bit-bus-test", &[0x31; 32], &[0x72; 32])
                 .expect("bare transcript");
-        assert_ne!(
-            derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut bare)
-                .expect("premature challenges"),
-            first_challenges
-        );
+        scalar_bit_bus_check!(ne => derive_zk_x509_p256_scalar_bit_bus_challenges_v1(&mut bare) .expect("premature challenges"), first_challenges);
     }
 }

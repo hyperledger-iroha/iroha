@@ -4,9 +4,7 @@
 //! dynamic dispatch. The [`crate::query::QueryBox`] alias wraps a `Box<dyn ErasedQuery + Send + Sync>` and is used
 //! throughout the data model whenever heterogeneous queries need to be passed
 //! around.
-
 #![allow(clippy::missing_inline_in_public_items)]
-
 use std::{
     any::Any,
     boxed::Box,
@@ -16,7 +14,6 @@ use std::{
     sync::OnceLock,
     vec::{self, Vec},
 };
-
 use derive_more::Constructor;
 use iroha_crypto::{
     Hash, HashOf, MerkleProof, MerkleTree, MerkleTreeCommitment, PublicKey, SignatureOf,
@@ -28,7 +25,6 @@ use iroha_schema::IntoSchema;
 use iroha_version::Version;
 use norito::codec::{Decode, Encode};
 use parameters::{ForwardCursor, QueryParams};
-
 pub use self::model::*;
 use self::{
     account::*, asset::*, block::*, domain::*, dsl::*, executor::*, nft::*, peer::*, permission::*,
@@ -59,7 +55,6 @@ use crate::{
     seal,
     trigger::{Trigger, TriggerId},
 };
-
 /// Structural error in a column-oriented iterable-query batch.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, displaydoc::Display, thiserror::Error)]
 pub enum QueryOutputBatchBoxTupleError {
@@ -87,12 +82,10 @@ pub enum QueryOutputBatchBoxTupleError {
         column: usize,
     },
 }
-
 /// Error returned when attempting to append different erased batch variants.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot extend query-output batches of different types")]
 pub struct QueryOutputBatchBoxTypeMismatch;
-
 /// Error returned when a signed query fails request or signature validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SignedQueryValidationError {
@@ -109,7 +102,6 @@ pub enum SignedQueryValidationError {
     #[error("Query request signature is not valid")]
     InvalidSignature,
 }
-
 fn verify_query_signature_for_signer(
     signature: &SignatureOf<QueryRequestWithAuthority>,
     signer: &PublicKey,
@@ -130,22 +122,18 @@ fn verify_query_signature_for_signer(
         .verify(signer, payload)
         .map_err(|_| SignedQueryValidationError::InvalidSignature)
 }
-
 impl iroha_version::Version for SignedQuery {
     fn version(&self) -> u8 {
         1
     }
-
     fn supported_versions() -> core::ops::Range<u8> {
         1..2
     }
 }
-
 #[cfg(test)]
 mod signature_tests {
     include!("tests/signatures.rs");
 }
-
 impl iroha_version::codec::EncodeVersioned for SignedQuery {
     fn encode_versioned(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(1);
@@ -154,18 +142,15 @@ impl iroha_version::codec::EncodeVersioned for SignedQuery {
         bytes
     }
 }
-
 impl iroha_version::codec::DecodeVersioned for SignedQuery {
     fn decode_all_versioned(input: &[u8]) -> iroha_version::error::Result<Self> {
         iroha_version::codec::decode_exact_versioned(input)
     }
 }
-
 /// Norito-compatible JSON representations for query payloads.
 #[cfg(all(feature = "json", not(doc)))]
 pub mod json_wrappers {
     use super::*;
-
     /// JSON wrapper for iterable query parameters (roundtrip-capable).
     ///
     /// Carries the canonical iterable-query item discriminator, encoded query
@@ -198,7 +183,6 @@ pub mod json_wrappers {
         /// Base64-encoded selector fragment narrowing the result set.
         pub selector_b64: Option<String>,
     }
-
     /// JSON wrapper for `QueryRequest` enum.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
@@ -214,7 +198,6 @@ pub mod json_wrappers {
         /// Continuation token for paginated iterable queries.
         Continue(parameters::ForwardCursor),
     }
-
     /// JSON wrapper for `QueryRequestWithAuthority`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
@@ -239,7 +222,6 @@ pub mod json_wrappers {
         /// Request being authorised.
         pub request: QueryRequestJson,
     }
-
     /// JSON wrapper for the canonical `SignedQuery` form.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[cfg_attr(
@@ -252,7 +234,6 @@ pub mod json_wrappers {
         /// Canonical payload describing the authorised query.
         pub payload: QueryRequestWithAuthorityJson,
     }
-
     /// JSON wrapper for versioned `SignedQuery`.
     ///
     /// Version is a string per common versioned JSON conventions elsewhere.
@@ -267,7 +248,6 @@ pub mod json_wrappers {
         #[norito(rename = "canonical")]
         Canonical(SignedQueryCanonicalJson),
     }
-
     /// Convert a JSON-wrapped query request into the native query request.
     ///
     /// # Errors
@@ -296,7 +276,6 @@ pub mod json_wrappers {
             }
         }
     }
-
     /// Convert a query request into its JSON wrapper form.
     pub fn query_request_to_json(req: &QueryRequest) -> QueryRequestJson {
         match req {
@@ -313,7 +292,6 @@ pub mod json_wrappers {
             }),
         }
     }
-
     impl TryFrom<SignedQueryJson> for SignedQuery {
         type Error = SignedQueryValidationError;
         fn try_from(v: SignedQueryJson) -> Result<Self, Self::Error> {
@@ -337,7 +315,6 @@ pub mod json_wrappers {
             }
         }
     }
-
     impl From<&SignedQuery> for SignedQueryJson {
         fn from(sq: &SignedQuery) -> Self {
             let req_json = query_request_to_json(&sq.payload.request);
@@ -354,30 +331,25 @@ pub mod json_wrappers {
             })
         }
     }
-
     pub(super) fn base64_encode(bytes: &[u8]) -> String {
         use base64::engine::{Engine, general_purpose::STANDARD};
         STANDARD.encode(bytes)
     }
-
     pub(super) fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
         use base64::engine::{Engine, general_purpose::STANDARD};
         STANDARD.decode(s.as_bytes()).map_err(|_| ())
     }
 }
-
 /// JSON utilities for assembling and parsing queries.
 #[cfg(feature = "json")]
 #[doc = "JSON conversion helpers used by query APIs."]
 pub mod json;
-
 // NOTE: Additional encode instrumentation for queries lives in iroha_crypto (SignatureOf::new, HashOf::new).
 #[cfg(feature = "fault_injection")]
 use crate::{
     ValidationFail,
     prelude::{InstructionBox, TransactionEntrypoint, TransactionRejectionReason},
 };
-
 /// Builder helpers for constructing query instances.
 #[doc = "Builder utilities for composing typed queries."]
 pub mod builder;
@@ -389,24 +361,19 @@ pub mod dsl;
 #[doc = "Query parameter storage and cursor types."]
 pub mod parameters;
 pub(crate) mod tx_predicate;
-
 /// A query that either returns a single value or errors out
 // NOTE: we are planning to remove this class of queries (https://github.com/hyperledger-iroha/iroha/issues/4933)
 /// Trait implemented by query types participating in the Iroha API.
 pub trait SingularQuery: seal::SingularQuery {
     /// The type of the output of the query
     type Output;
-
     /// Execute the query. No-op by default
     fn execute(&self) {}
-
     /// Encode the query into bytes using Norito binary serialization
     fn dyn_encode(&self) -> Vec<u8>;
-
     /// Downcast to concrete type
     fn as_any(&self) -> &dyn Any;
 }
-
 /// A query that returns an iterable collection of values.
 ///
 /// Implementations are typically used through the [`QueryBox`] type alias
@@ -419,10 +386,8 @@ pub trait SingularQuery: seal::SingularQuery {
 pub trait Query: seal::Query + Send + Sync + 'static {
     /// The type of single element of the output collection
     type Item: HasProjection<PredicateMarker> + HasProjection<SelectorMarker, AtomType = ()>;
-
     /// Execute the query. No-op by default
     fn execute(&self) {}
-
     /// Return the wire discriminator for this concrete iterable query.
     ///
     /// Most queries use the discriminator of their output item. Queries whose
@@ -434,7 +399,6 @@ pub trait Query: seal::Query + Send + Sync + 'static {
     {
         <Self::Item as ItemKindTag>::kind()
     }
-
     /// Encode the query into bytes using Norito binary serialization
     fn dyn_encode(&self) -> Vec<u8>
     where
@@ -442,7 +406,6 @@ pub trait Query: seal::Query + Send + Sync + 'static {
     {
         self.encode()
     }
-
     /// Downcast to concrete type
     fn as_any(&self) -> &dyn Any
     where
@@ -451,17 +414,14 @@ pub trait Query: seal::Query + Send + Sync + 'static {
         self
     }
 }
-
 /// Function signature used to construct a query from raw bytes.
 pub type QueryConstructor = fn(&[u8]) -> Result<QueryBox<QueryOutputBatchBox>, norito::Error>;
-
 #[derive(Clone, Copy)]
 struct QueryRegistryEntry {
     type_name: &'static str,
     wire_id: &'static str,
     ctor: QueryConstructor,
 }
-
 impl QueryRegistryEntry {
     fn collides_with(&self, other: &Self) -> bool {
         self.type_name != other.type_name
@@ -470,19 +430,16 @@ impl QueryRegistryEntry {
                 || self.wire_id == other.wire_id)
     }
 }
-
 /// Registry storing query constructors under both Rust type names and stable wire identifiers.
 #[derive(Default)]
 pub struct QueryRegistry {
     entries: Vec<QueryRegistryEntry>,
 }
-
 impl QueryRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Register a query type.
     #[must_use]
     pub fn register<T>(self) -> Self
@@ -491,7 +448,6 @@ impl QueryRegistry {
     {
         self.register_with_id::<T>(std::any::type_name::<T>())
     }
-
     /// Register a query type with an explicit, path-independent wire identifier.
     ///
     /// The concrete Rust [`std::any::type_name`] remains a valid lookup key for
@@ -509,7 +465,6 @@ impl QueryRegistry {
             let query = T::decode(&mut &*input)?;
             Ok(Box::new(query))
         }
-
         let entry = QueryRegistryEntry {
             type_name: std::any::type_name::<T>(),
             wire_id,
@@ -536,7 +491,6 @@ impl QueryRegistry {
         }
         self
     }
-
     fn assert_compatible_with(&self, other: &Self) {
         for entry in &other.entries {
             if let Some(previous) = self
@@ -551,7 +505,6 @@ impl QueryRegistry {
             }
         }
     }
-
     /// Decode a query using a registered Rust type name or stable wire identifier.
     pub fn decode(
         &self,
@@ -563,7 +516,6 @@ impl QueryRegistry {
             .find(|entry| entry.type_name == name || entry.wire_id == name)
             .map(|entry| (entry.ctor)(bytes))
     }
-
     /// Return the canonical wire identifier for a registered Rust type name.
     #[must_use]
     pub fn wire_id(&self, type_name: &str) -> Option<&'static str> {
@@ -573,7 +525,6 @@ impl QueryRegistry {
             .map(|entry| entry.wire_id)
     }
 }
-
 /// Build a [`QueryRegistry`] populated with the provided query types.
 #[macro_export]
 macro_rules! query_registry {
@@ -582,25 +533,20 @@ macro_rules! query_registry {
             $(.register::<$ty>())*
     };
 }
-
 static QUERY_REGISTRY: OnceLock<QueryRegistry> = OnceLock::new();
-
 static DEFAULT_QUERY_REGISTRY: OnceLock<QueryRegistry> = OnceLock::new();
-
 macro_rules! define_builtin_query_registry {
     ($($ty:ty => $wire_id:literal),* $(,)?) => {
         #[cfg(test)]
         const BUILTIN_QUERY_WIRE_ASSIGNMENTS: &[(&str, &str)] = &[
             $((stringify!($ty), $wire_id)),*
         ];
-
         fn build_builtin_query_registry() -> QueryRegistry {
             QueryRegistry::new()
                 $(.register_with_id::<$ty>($wire_id))*
         }
     };
 }
-
 define_builtin_query_registry! {
     ErasedIterQuery<crate::domain::Domain>
         => "iroha_data_model::query::ErasedIterQuery<iroha_data_model::domain::model::Domain>",
@@ -637,7 +583,6 @@ define_builtin_query_registry! {
     ErasedIterQuery<crate::nexus::FeeSponsorProgramId>
         => "iroha_data_model::query::ErasedIterQuery<iroha_data_model::nexus::fee_sponsor_program::FeeSponsorProgramId>",
 }
-
 /// Set the global query registry used to decode queries by type name or stable wire identifier.
 ///
 /// This should be called exactly once during application start-up. Subsequent
@@ -660,7 +605,6 @@ pub fn set_query_registry(registry: QueryRegistry) {
     builtin_query_registry().assert_compatible_with(&registry);
     let _ = QUERY_REGISTRY.set(registry);
 }
-
 fn query_wire_id_from_registries(
     type_name: &'static str,
     builtin: &QueryRegistry,
@@ -671,11 +615,9 @@ fn query_wire_id_from_registries(
         .or_else(|| installed.and_then(|registry| registry.wire_id(type_name)))
         .unwrap_or(type_name)
 }
-
 fn query_wire_id(type_name: &'static str) -> &'static str {
     query_wire_id_from_registries(type_name, builtin_query_registry(), QUERY_REGISTRY.get())
 }
-
 fn decode_query_from_registries(
     name: &str,
     bytes: &[u8],
@@ -686,33 +628,27 @@ fn decode_query_from_registries(
         .decode(name, bytes)
         .or_else(|| installed.and_then(|registry| registry.decode(name, bytes)))
 }
-
 fn decode_registered_query(
     name: &str,
     bytes: &[u8],
 ) -> Option<Result<QueryBox<QueryOutputBatchBox>, norito::Error>> {
     decode_query_from_registries(name, bytes, builtin_query_registry(), QUERY_REGISTRY.get())
 }
-
 fn builtin_query_registry() -> &'static QueryRegistry {
     DEFAULT_QUERY_REGISTRY.get_or_init(build_builtin_query_registry)
 }
-
 #[cfg(test)]
 #[path = "tests/wire_ids.rs"]
 mod wire_id_tests;
-
 #[model]
 mod model {
     use getset::Getters;
     use iroha_crypto::HashOf;
-
     use super::*;
     use crate::{
         prelude::{TransactionEntrypoint, TransactionResult},
         trigger::action,
     };
-
     /// An iterable query bundled with a filter.
     ///
     /// The concrete query payload is carried by [`QueryWithParams`]; this
@@ -730,7 +666,6 @@ mod model {
         pub predicate: CompoundPredicate<T>,
         pub selector: SelectorTuple<T>,
     }
-
     impl<T> QueryWithFilter<T>
     where
         T: HasProjection<PredicateMarker>
@@ -748,7 +683,6 @@ mod model {
             Self::new((), predicate, selector)
         }
     }
-
     /// Type-erased iterable query used throughout the data model.
     ///
     /// This is an alias for `Box<dyn ErasedQuery<T> + Send + Sync>` enabling heterogeneous
@@ -764,15 +698,12 @@ mod model {
         /// Encode the erased query into Norito bytes.
         fn erased_encode(&self) -> Vec<u8>;
     }
-
     impl<T: Encode> ErasedEncode for T {
         fn erased_encode(&self) -> Vec<u8> {
             self.encode()
         }
     }
-
     use std::any::Any;
-
     /// Trait implemented by query types participating in the Iroha API.
     pub trait ErasedQuery<T>: Query<Item = T> + ErasedEncode + Any + Send + Sync {
         /// Expose the concrete query as `Any` for downcasting.
@@ -788,7 +719,6 @@ mod model {
         /// the concrete type.
         fn type_name_key(&self) -> &'static str;
     }
-
     impl<T, Q> ErasedQuery<T> for Q
     where
         Q: Query<Item = T> + ErasedEncode + Any + Send + Sync + norito::core::NoritoSerialize,
@@ -804,10 +734,8 @@ mod model {
             std::any::type_name::<Self>()
         }
     }
-
     /// Type alias used for ergonomic query handling.
     pub type QueryBox<T> = Box<dyn ErasedQuery<T> + Send + Sync>;
-
     impl norito::core::NoritoSerialize for QueryBox<QueryOutputBatchBox> {
         fn serialize(
             &self,
@@ -818,7 +746,6 @@ mod model {
             norito::core::NoritoSerialize::serialize(&(name, payload), writer)
         }
     }
-
     impl<'a> norito::core::NoritoDeserialize<'a> for QueryBox<QueryOutputBatchBox> {
         fn deserialize(
             archived: &'a norito::core::Archived<QueryBox<QueryOutputBatchBox>>,
@@ -830,7 +757,6 @@ mod model {
                 .expect("failed to decode query")
         }
     }
-
     /// An enum of all possible iterable query batches.
     ///
     /// We have an enum of batches instead of individual elements, because it makes it easier to check that the batches have elements of the same type and reduces serialization overhead.
@@ -935,7 +861,6 @@ mod model {
         /// Batch of fee sponsor program identifiers.
         FeeSponsorProgramId(Vec<crate::nexus::FeeSponsorProgramId>),
     }
-
     #[derive(Debug, Clone, PartialEq, Eq, Encode, IntoSchema)]
     #[cfg_attr(feature = "json", derive(crate::DeriveJsonSerialize))]
     /// Helper tuple to materialise batches into Norito collections.
@@ -943,7 +868,6 @@ mod model {
         /// Sequence of batches produced by an iterable query.
         pub(super) tuple: Vec<QueryOutputBatchBox>,
     }
-
     /// An enum of all possible singular queries
     #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, FromVariant)]
     #[cfg_attr(
@@ -1163,7 +1087,6 @@ mod model {
         #[doc(hidden)]
         __TestFallback,
     }
-
     /// An enum of all possible singular query outputs
     #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, FromVariant)]
     #[cfg_attr(
@@ -1370,7 +1293,6 @@ mod model {
         /// Non-fungible asset payload.
         Nft(crate::nft::Nft),
     }
-
     /// The results of a single iterable query request.
     #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
     #[cfg_attr(
@@ -1389,7 +1311,6 @@ mod model {
         /// If not `None`, contains a cursor that can be used to fetch the next batch of results. Otherwise the current batch is the last one.
         pub continue_cursor: Option<ForwardCursor>,
     }
-
     /// A canonical iterable-query envelope with all parameters needed to execute it.
     #[derive(Decode, Encode)]
     pub struct QueryWithParams {
@@ -1406,7 +1327,6 @@ mod model {
         /// Cursor and pagination parameters.
         pub params: QueryParams,
     }
-
     impl Clone for QueryWithParams {
         fn clone(&self) -> Self {
             Self {
@@ -1419,9 +1339,7 @@ mod model {
             }
         }
     }
-
     const INVALID_QUERY_COMPONENT: [u8; 4] = [0xFF; 4];
-
     impl QueryWithParams {
         /// Construct the canonical query envelope from an erased query and parameters.
         ///
@@ -1479,7 +1397,6 @@ mod model {
             try_build!(crate::oracle::TwitterBindingRecord, TwitterBindingRecord);
             try_build!(crate::oracle::DefiOracleAttestation, DefiOracleAttestation);
             try_build!(crate::escrow::AssetEscrowRecord, AssetEscrowRecord);
-
             // Keep the infallible constructor API, but encode an unsupported erased type as a
             // deliberately noncanonical envelope. All three byte components fail decoding,
             // and the query payload is not the canonical encoding of either domain query.
@@ -1492,7 +1409,6 @@ mod model {
                 params,
             }
         }
-
         /// Access the canonical iterable-query payload components.
         pub fn parts(&self) -> (QueryItemKind, &[u8], &[u8], &[u8]) {
             (
@@ -1503,7 +1419,6 @@ mod model {
             )
         }
     }
-
     /// Wire discriminator identifying an iterable query or its target item type.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
     #[cfg_attr(
@@ -1581,7 +1496,6 @@ mod model {
         /// Native asset escrows filtered by lifecycle status (wire tag 30).
         AssetEscrowsByStatus,
     }
-
     /// Trait mapping item types to a `QueryItemKind` marker.
     ///
     /// Implemented for each supported canonical iterable-query item type.
@@ -1589,7 +1503,6 @@ mod model {
         /// Return the [`QueryItemKind`] discriminator for the implementing type.
         fn kind() -> QueryItemKind;
     }
-
     impl ItemKindTag for Domain {
         fn kind() -> QueryItemKind {
             QueryItemKind::Domain
@@ -1736,12 +1649,10 @@ mod model {
             "QueryWithParams".to_owned()
         }
     }
-
     impl iroha_schema::IntoSchema for QueryWithParams {
         fn type_name() -> String {
             "QueryWithParams".to_owned()
         }
-
         fn update_schema_map(map: &mut iroha_schema::MetaMap) {
             use iroha_schema::{Declaration, Metadata, NamedFieldsMeta};
             if !map.contains_key::<Self>() {
@@ -1755,7 +1666,6 @@ mod model {
             }
         }
     }
-
     /// A query request that can be sent to an Iroha peer.
     ///
     /// In case of HTTP API, the query request must also be signed (see [`QueryRequestWithAuthority`] and [`SignedQuery`]).
@@ -1768,7 +1678,6 @@ mod model {
         /// Continue an iterable query from a cursor.
         Continue(ForwardCursor),
     }
-
     /// An enum containing either a singular or an iterable query
     #[derive(Decode, Encode, IntoSchema)]
     pub enum AnyQueryBox {
@@ -1777,7 +1686,6 @@ mod model {
         /// Wrapped iterable query.
         Iterable(QueryWithParams),
     }
-
     /// A response to a [`QueryRequest`] from an Iroha peer
     #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
     #[cfg_attr(
@@ -1792,7 +1700,6 @@ mod model {
         /// Iterable query output.
         Iterable(QueryOutput),
     }
-
     /// A [`QueryRequest`], combined with an authority that wants to execute the query
     #[derive(Decode, Encode, IntoSchema)]
     pub struct QueryRequestWithAuthority {
@@ -1813,12 +1720,10 @@ mod model {
         /// Query payload.
         pub request: QueryRequest,
     }
-
     /// A signature of [`QueryRequestWithAuthority`] to be used in [`SignedQuery`]
     #[derive(Debug, Clone, PartialEq, Eq, IntoSchema)]
     /// Container type for `QuerySignature(pub` query data.
     pub struct QuerySignature(pub SignatureOf<QueryRequestWithAuthority>);
-
     #[cfg(not(feature = "ffi_import"))]
     impl<'a> norito::core::DecodeFromSlice<'a> for QuerySignature {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
@@ -1829,21 +1734,17 @@ mod model {
             Ok((QuerySignature(signature), used))
         }
     }
-
     #[cfg(not(feature = "ffi_import"))]
     impl norito::core::NoritoSerialize for QuerySignature {
         fn schema_hash() -> [u8; 16] {
             <SignatureOf<QueryRequestWithAuthority> as norito::core::NoritoSerialize>::schema_hash()
         }
-
         fn encoded_len_hint(&self) -> Option<usize> {
             norito::core::NoritoSerialize::encoded_len_hint(&self.0)
         }
-
         fn encoded_len_exact(&self) -> Option<usize> {
             norito::core::NoritoSerialize::encoded_len_exact(&self.0)
         }
-
         fn serialize(
             &self,
             writer: &mut norito::core::Encoder<'_>,
@@ -1851,20 +1752,17 @@ mod model {
             norito::core::NoritoSerialize::serialize(&self.0, writer)
         }
     }
-
     #[cfg(not(feature = "ffi_import"))]
     impl<'de> norito::core::NoritoDeserialize<'de> for QuerySignature {
         fn schema_hash() -> [u8; 16] {
             <SignatureOf<QueryRequestWithAuthority> as norito::core::NoritoDeserialize>::schema_hash(
             )
         }
-
         fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
             let as_sig = archived.cast::<SignatureOf<QueryRequestWithAuthority>>();
             let sig = <SignatureOf<QueryRequestWithAuthority> as norito::core::NoritoDeserialize>::deserialize(as_sig);
             QuerySignature(sig)
         }
-
         fn try_deserialize(
             archived: &'de norito::core::Archived<Self>,
         ) -> Result<Self, norito::core::Error> {
@@ -1873,7 +1771,6 @@ mod model {
             Ok(QuerySignature(sig))
         }
     }
-
     #[cfg(feature = "json")]
     impl norito::json::FastJsonWrite for QuerySignature {
         fn write_json(&self, out: &mut String) {
@@ -1881,7 +1778,6 @@ mod model {
             norito::json::write_json_string(&encoded, out);
         }
     }
-
     #[cfg(feature = "json")]
     impl norito::json::JsonDeserialize for QuerySignature {
         fn json_deserialize(
@@ -1903,14 +1799,12 @@ mod model {
             Ok(QuerySignature(SignatureOf::from_signature(signature)))
         }
     }
-
     /// A signed and authorized query request
     #[derive(Encode, IntoSchema)]
     pub struct SignedQuery {
         pub signature: QuerySignature,
         pub payload: QueryRequestWithAuthority,
     }
-
     /// Verifiable source metadata for a transaction committed through a merge carrier.
     #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Decode, Encode, IntoSchema)]
     #[cfg_attr(
@@ -1935,7 +1829,6 @@ mod model {
         /// Typed Merkle root of result hashes in the same order.
         pub result_merkle_root: HashOf<MerkleTree<TransactionResult>>,
     }
-
     /// Response returned by [`FindTransactions`] query.
     #[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Getters, Decode, Encode, IntoSchema)]
     #[cfg_attr(
@@ -1966,7 +1859,6 @@ mod model {
         pub merge_inclusion: Option<CertifiedMergeTransactionInclusion>,
     }
 }
-
 impl CommittedTransaction {
     /// Verify this committed transaction's inclusion proofs against its exact carrier block.
     ///
@@ -1976,11 +1868,9 @@ impl CommittedTransaction {
     #[must_use]
     pub fn verify_inclusion_in_block(&self, block: &SignedBlock) -> bool {
         const MAX_MERKLE_LEAF_COUNT: u64 = 1_u64 << u32::BITS;
-
         if self.merge_inclusion.is_some() {
             return self.verify_certified_merge_inclusion_in_block(block);
         }
-
         if block.hash() != self.block_hash
             || self.entrypoint_hash != self.entrypoint.hash()
             || self.result_hash != self.result.hash()
@@ -1988,7 +1878,6 @@ impl CommittedTransaction {
         {
             return false;
         }
-
         let entrypoint_count = block.entrypoint_hashes().len();
         let result_count = block.result_hashes().len();
         let leaf_index = self.entrypoint_proof.leaf_index() as usize;
@@ -2007,7 +1896,6 @@ impl CommittedTransaction {
         if leaf_count.get() > MAX_MERKLE_LEAF_COUNT {
             return false;
         }
-
         let Some(entrypoint_root) = block.full_entry_merkle_root() else {
             return false;
         };
@@ -2016,14 +1904,12 @@ impl CommittedTransaction {
         };
         let entrypoint_commitment = MerkleTreeCommitment::new(entrypoint_root, leaf_count);
         let result_commitment = MerkleTreeCommitment::new(result_root, leaf_count);
-
         self.entrypoint_proof
             .verify(&self.entrypoint_hash, &entrypoint_commitment)
             && self
                 .result_proof
                 .verify(&self.result_hash, &result_commitment)
     }
-
     /// Verify this transaction's merge proofs against a compact reference from its carrier block.
     ///
     /// Ordinary block transactions return `false`; callers should verify those against the block
@@ -2034,7 +1920,6 @@ impl CommittedTransaction {
         reference: &CertifiedMergeLedgerReference,
     ) -> bool {
         const MAX_MERKLE_LEAF_COUNT: u64 = 1_u64 << u32::BITS;
-
         let Some(inclusion) = self.merge_inclusion.as_ref() else {
             return false;
         };
@@ -2067,7 +1952,6 @@ impl CommittedTransaction {
                 .result_proof
                 .verify(&self.result_hash, &result_commitment)
     }
-
     /// Verify this transaction against the exact signed carrier block.
     ///
     /// This additionally binds the compact merge reference to `block_hash`, so
@@ -2088,7 +1972,6 @@ impl CommittedTransaction {
                 })
     }
 }
-
 // Server-side predicate support for CommittedTransaction (feature-gated on std)
 /// Filters applied when matching committed transactions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -2138,7 +2021,6 @@ pub struct CommittedTxFilters {
     /// Require whether a result is present (`true`) or absent (`false`).
     pub result_exists: Option<bool>,
 }
-
 impl CommittedTxFilters {
     /// Helper associated with query processing.
     #[allow(clippy::too_many_lines)]
@@ -2276,9 +2158,7 @@ impl CommittedTxFilters {
         true
     }
 }
-
 impl crate::seal::SingularQuery for SingularQueryBox {}
-
 /// A type-erased iterable query retaining its predicate and selector.
 ///
 /// `ErasedIterQuery` allows storing queries with different concrete types in a
@@ -2298,7 +2178,6 @@ where
     /// `asset_definition` for `FindAccountsWithAsset`) are preserved.
     payload: Vec<u8>,
 }
-
 /// Attempt to extract a concrete `&QueryWithFilter<T>` from a type-erased iterable query.
 ///
 /// This enables downstream crates (e.g., visitor utilities) to dispatch on the
@@ -2316,7 +2195,6 @@ where
     let any: &dyn Any = &**q;
     any.downcast_ref::<ErasedIterQuery<T>>()
 }
-
 impl<T> seal::Query for ErasedIterQuery<T> where
     T: HasProjection<PredicateMarker>
         + HasProjection<SelectorMarker, AtomType = ()>
@@ -2325,7 +2203,6 @@ impl<T> seal::Query for ErasedIterQuery<T> where
         + 'static
 {
 }
-
 impl<T> Query for ErasedIterQuery<T>
 where
     T: HasProjection<PredicateMarker>
@@ -2335,18 +2212,15 @@ where
         + 'static,
 {
     type Item = QueryOutputBatchBox;
-
     fn dyn_encode(&self) -> Vec<u8> {
         // Encode the erased iterable query wrapper itself so that decoding via
         // the registry receives the full structure (predicate, selector, payload).
         norito::codec::Encode::encode(self)
     }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
-
 impl<T> ErasedIterQuery<T>
 where
     T: HasProjection<PredicateMarker> + HasProjection<SelectorMarker, AtomType = ()> + Send + Sync,
@@ -2379,15 +2253,12 @@ where
     pub fn selector_cloned(&self) -> SelectorTuple<T> {
         self.selector.clone()
     }
-
     /// Borrow the encoded payload of the original concrete query.
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
 }
-
 // NOTE: Projection traits for QueryOutputBatchBox are provided generically in the DSL.
-
 impl<T> From<QueryWithFilter<T>> for QueryBox<QueryOutputBatchBox>
 where
     T: HasProjection<PredicateMarker>
@@ -2407,7 +2278,6 @@ where
         ))
     }
 }
-
 #[cfg(feature = "fault_injection")]
 impl CommittedTransaction {
     /// Injects a set of fictitious instructions into the transaction payload to simulate tampering.
@@ -2419,11 +2289,9 @@ impl CommittedTransaction {
     ) {
         let additions: Vec<InstructionBox> =
             extra_instructions.into_iter().map(Into::into).collect();
-
         if additions.is_empty() {
             return;
         }
-
         match &mut self.entrypoint {
             TransactionEntrypoint::External(entrypoint) => {
                 entrypoint.inject_instructions(additions.clone());
@@ -2443,7 +2311,6 @@ impl CommittedTransaction {
         // Update the leaf hash to match the tampered entrypoint.
         self.entrypoint_hash = self.entrypoint.hash();
     }
-
     /// Swaps the transaction result between `Ok` and `Err` to simulate tampering.
     ///
     /// Only available when the `fault_injection` feature is enabled.
@@ -2460,7 +2327,6 @@ impl CommittedTransaction {
         self.result_hash = self.result.hash();
     }
 }
-
 impl QueryOutputBatchBox {
     // this is used in client cli to do type-erased iterable queries
     /// Extends this batch with another batch of the same type.
@@ -2527,7 +2393,6 @@ impl QueryOutputBatchBox {
         }
         Ok(())
     }
-
     /// Returns the number of rows in this batch column.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -2580,35 +2445,29 @@ impl QueryOutputBatchBox {
             Self::FeeSponsorProgramId(v) => v.len(),
         }
     }
-
     /// Returns `true` if this batch column contains no rows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
-
 #[derive(Decode, Encode)]
 struct QueryOutputBatchBoxTupleCandidate {
     tuple: Vec<QueryOutputBatchBox>,
 }
-
 impl QueryOutputBatchBoxTupleCandidate {
     fn validate(self) -> Result<QueryOutputBatchBoxTuple, QueryOutputBatchBoxTupleError> {
         QueryOutputBatchBoxTuple::new(self.tuple)
     }
 }
-
 impl<'de> norito::core::NoritoDeserialize<'de> for QueryOutputBatchBoxTuple {
     fn schema_hash() -> [u8; 16] {
         <Self as norito::core::NoritoSerialize>::schema_hash()
     }
-
     fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
         Self::try_deserialize(archived)
             .expect("valid QueryOutputBatchBoxTuple archive must satisfy column invariants")
     }
-
     fn try_deserialize(
         archived: &'de norito::core::Archived<Self>,
     ) -> Result<Self, norito::core::Error> {
@@ -2621,7 +2480,6 @@ impl<'de> norito::core::NoritoDeserialize<'de> for QueryOutputBatchBoxTuple {
             .map_err(|error| norito::core::Error::Message(error.to_string()))
     }
 }
-
 impl<'a> norito::core::DecodeFromSlice<'a> for QueryOutputBatchBoxTuple {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
         let (candidate, used) =
@@ -2632,7 +2490,6 @@ impl<'a> norito::core::DecodeFromSlice<'a> for QueryOutputBatchBoxTuple {
         Ok((batch, used))
     }
 }
-
 #[cfg(feature = "json")]
 impl norito::json::JsonDeserialize for QueryOutputBatchBoxTuple {
     fn json_deserialize(
@@ -2642,12 +2499,10 @@ impl norito::json::JsonDeserialize for QueryOutputBatchBoxTuple {
         struct Candidate {
             tuple: Vec<QueryOutputBatchBox>,
         }
-
         let candidate = Candidate::json_deserialize(parser)?;
         Self::new(candidate.tuple).map_err(|error| norito::json::Error::Message(error.to_string()))
     }
 }
-
 impl QueryOutputBatchBoxTuple {
     /// Constructs a validated column-oriented query batch.
     ///
@@ -2661,13 +2516,11 @@ impl QueryOutputBatchBoxTuple {
         Self::validate_columns(&tuple)?;
         Ok(Self { tuple })
     }
-
     /// Constructs a query batch containing exactly one column.
     #[must_use]
     pub fn from_batch(batch: QueryOutputBatchBox) -> Self {
         Self { tuple: vec![batch] }
     }
-
     fn validate_columns(
         tuple: &[QueryOutputBatchBox],
     ) -> Result<usize, QueryOutputBatchBoxTupleError> {
@@ -2687,7 +2540,6 @@ impl QueryOutputBatchBoxTuple {
         }
         Ok(expected)
     }
-
     /// Extends this batch tuple with another batch tuple of the same shape and types.
     ///
     /// The operation is atomic: validation completes before any column is mutated.
@@ -2702,13 +2554,11 @@ impl QueryOutputBatchBoxTuple {
                 actual: other.tuple.len(),
             });
         }
-
         for (column, (left, right)) in self.tuple.iter().zip(&other.tuple).enumerate() {
             if core::mem::discriminant(left) != core::mem::discriminant(right) {
                 return Err(QueryOutputBatchBoxTupleError::ColumnTypeMismatch { column });
             }
         }
-
         for (column, (self_batch, other_batch)) in
             self.tuple.iter_mut().zip(other.tuple).enumerate()
         {
@@ -2718,88 +2568,70 @@ impl QueryOutputBatchBoxTuple {
         }
         Ok(())
     }
-
     /// Returns the number of rows in this batch tuple.
     #[must_use]
     pub fn len(&self) -> usize {
         self.tuple.first().map_or(0, QueryOutputBatchBox::len)
     }
-
     /// Returns `true` if this batch tuple contains zero rows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     /// Returns the number of columns in this batch tuple.
     #[must_use]
     pub fn column_count(&self) -> usize {
         self.tuple.len()
     }
-
     /// Borrows the column batches in their selector order.
     #[must_use]
     pub fn columns(&self) -> &[QueryOutputBatchBox] {
         &self.tuple
     }
-
     /// Consumes the tuple and returns its column batches in selector order.
     #[must_use]
     pub fn into_columns(self) -> Vec<QueryOutputBatchBox> {
         self.tuple
     }
-
     /// Returns an iterator over the columns in this tuple.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &QueryOutputBatchBox> {
         self.tuple.iter()
     }
 }
-
 impl TryFrom<Vec<QueryOutputBatchBox>> for QueryOutputBatchBoxTuple {
     type Error = QueryOutputBatchBoxTupleError;
-
     fn try_from(tuple: Vec<QueryOutputBatchBox>) -> Result<Self, Self::Error> {
         Self::new(tuple)
     }
 }
-
 impl From<QueryOutputBatchBox> for QueryOutputBatchBoxTuple {
     fn from(batch: QueryOutputBatchBox) -> Self {
         Self::from_batch(batch)
     }
 }
-
 impl IntoIterator for QueryOutputBatchBoxTuple {
     type Item = QueryOutputBatchBox;
     type IntoIter = QueryOutputBatchBoxIntoIter;
-
     fn into_iter(self) -> Self::IntoIter {
         QueryOutputBatchBoxIntoIter(self.tuple.into_iter())
     }
 }
-
 /// An iterator over the batches in a [`QueryOutputBatchBoxTuple`]
 pub struct QueryOutputBatchBoxIntoIter(vec::IntoIter<QueryOutputBatchBox>);
-
 impl Iterator for QueryOutputBatchBoxIntoIter {
     type Item = QueryOutputBatchBox;
-
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next()
     }
 }
-
 #[cfg(test)]
 mod query_output_batch_box_tuple_tests {
     use iroha_primitives::numeric::Numeric;
     use norito::codec::Encode;
-
     use super::*;
-
     fn numeric(values: &[u32]) -> QueryOutputBatchBox {
         QueryOutputBatchBox::Numeric(values.iter().copied().map(Numeric::from).collect())
     }
-
     #[test]
     fn construction_rejects_missing_columns() {
         assert_eq!(
@@ -2807,7 +2639,6 @@ mod query_output_batch_box_tuple_tests {
             Err(QueryOutputBatchBoxTupleError::NoColumns)
         );
     }
-
     #[test]
     fn construction_rejects_every_unequal_column_position() {
         for (expected_column, tuple) in [
@@ -2824,7 +2655,6 @@ mod query_output_batch_box_tuple_tests {
             ));
         }
     }
-
     #[test]
     fn construction_allows_equal_zero_row_columns() {
         let batch = QueryOutputBatchBoxTuple::new(vec![numeric(&[]), numeric(&[])])
@@ -2833,11 +2663,9 @@ mod query_output_batch_box_tuple_tests {
         assert_eq!(batch.len(), 0);
         assert!(batch.is_empty());
     }
-
     #[test]
     fn extend_is_atomic_on_count_or_type_mismatch() {
         let original = QueryOutputBatchBoxTuple::from_batch(numeric(&[1]));
-
         let mut count_mismatch = original.clone();
         let two_columns = QueryOutputBatchBoxTuple::new(vec![numeric(&[2]), numeric(&[3])])
             .expect("equal column lengths");
@@ -2849,7 +2677,6 @@ mod query_output_batch_box_tuple_tests {
             })
         );
         assert_eq!(count_mismatch, original);
-
         let mut type_mismatch = original.clone();
         let strings = QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::String(vec![
             "two".to_owned(),
@@ -2859,7 +2686,6 @@ mod query_output_batch_box_tuple_tests {
             Err(QueryOutputBatchBoxTupleError::ColumnTypeMismatch { column: 0 })
         );
         assert_eq!(type_mismatch, original);
-
         let mut late_mismatch = QueryOutputBatchBoxTuple::new(vec![
             numeric(&[1]),
             QueryOutputBatchBox::String(vec!["one".to_owned()]),
@@ -2874,20 +2700,16 @@ mod query_output_batch_box_tuple_tests {
         );
         assert_eq!(late_mismatch, late_snapshot, "preflight must be atomic");
     }
-
     #[test]
     fn extend_preserves_equal_column_lengths() {
         let mut left = QueryOutputBatchBoxTuple::new(vec![numeric(&[1]), numeric(&[10])])
             .expect("equal column lengths");
         let right = QueryOutputBatchBoxTuple::new(vec![numeric(&[2, 3]), numeric(&[20, 30])])
             .expect("equal column lengths");
-
         left.extend(right).expect("matching tuples extend");
-
         assert_eq!(left.len(), 3);
         assert!(left.iter().all(|column| column.len() == 3));
     }
-
     #[test]
     fn erased_batch_extend_is_total_and_supports_json() {
         assert!(QueryOutputBatchBox::Json(Vec::new()).is_empty());
@@ -2898,7 +2720,6 @@ mod query_output_batch_box_tuple_tests {
         .expect("matching JSON batches extend");
         assert_eq!(left.len(), 2);
         assert!(!left.is_empty());
-
         let snapshot = left.clone();
         assert_eq!(
             left.extend(numeric(&[3])),
@@ -2906,7 +2727,6 @@ mod query_output_batch_box_tuple_tests {
         );
         assert_eq!(left, snapshot, "type mismatch must not mutate the batch");
     }
-
     #[test]
     fn norito_decode_rejects_missing_and_unequal_columns() {
         for candidate in [
@@ -2934,7 +2754,6 @@ mod query_output_batch_box_tuple_tests {
             );
         }
     }
-
     #[test]
     fn exact_slice_decode_roundtrips_valid_columns() {
         let batch = QueryOutputBatchBoxTuple::new(vec![numeric(&[1, 2]), numeric(&[3, 4])])
@@ -2944,7 +2763,6 @@ mod query_output_batch_box_tuple_tests {
             .expect("valid exact slice decode");
         assert_eq!(decoded, batch);
     }
-
     #[test]
     fn query_output_norito_decode_rejects_hostile_nested_batch() {
         #[derive(Encode)]
@@ -2954,7 +2772,6 @@ mod query_output_batch_box_tuple_tests {
             has_more: bool,
             continue_cursor: Option<ForwardCursor>,
         }
-
         let hostile = QueryOutputCandidate {
             batch: QueryOutputBatchBoxTupleCandidate {
                 tuple: vec![numeric(&[1]), numeric(&[])],
@@ -2967,13 +2784,11 @@ mod query_output_batch_box_tuple_tests {
             .expect_err("hostile nested batch must fail query-output decode");
         assert!(error.to_string().to_lowercase().contains("column"));
     }
-
     #[test]
     fn norito_decode_rejects_every_truncated_prefix_and_trailing_data() {
         let batch = QueryOutputBatchBoxTuple::new(vec![numeric(&[1, 2]), numeric(&[3, 4])])
             .expect("equal column lengths");
         let encoded = batch.encode();
-
         for cut in 0..encoded.len() {
             assert!(
                 norito::codec::decode_adaptive::<QueryOutputBatchBoxTuple>(&encoded[..cut])
@@ -2982,7 +2797,6 @@ mod query_output_batch_box_tuple_tests {
                 encoded.len()
             );
         }
-
         let mut with_trailing_data = encoded;
         with_trailing_data.extend_from_slice(&[0xA5, 0x5A]);
         assert!(
@@ -2991,7 +2805,6 @@ mod query_output_batch_box_tuple_tests {
             "trailing bytes must not be accepted"
         );
     }
-
     #[cfg(feature = "json")]
     #[test]
     fn json_decode_rejects_hostile_column_shapes() {
@@ -3006,7 +2819,6 @@ mod query_output_batch_box_tuple_tests {
             assert!(error.to_string().to_lowercase().contains("column"));
         }
     }
-
     #[cfg(feature = "json")]
     #[test]
     fn query_response_json_rejects_hostile_batch_before_iteration() {
@@ -3021,25 +2833,20 @@ mod query_output_batch_box_tuple_tests {
                 "continue_cursor": null
             }
         });
-
         let error = norito::json::from_value::<QueryResponse>(response)
             .expect_err("hostile query response must fail at its decode boundary");
         assert!(error.to_string().to_lowercase().contains("column"));
     }
 }
-
 impl SingularQuery for SingularQueryBox {
     type Output = SingularQueryOutputBox;
-
     fn dyn_encode(&self) -> Vec<u8> {
         self.encode()
     }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
-
 impl QueryOutput {
     /// Create a new [`QueryOutput`] from the iroha response parts.
     pub fn new(
@@ -3055,7 +2862,6 @@ impl QueryOutput {
             continue_cursor,
         }
     }
-
     /// Create a new [`QueryOutput`] when the exact remaining count is intentionally not computed.
     pub fn new_bounded(
         batch: QueryOutputBatchBoxTuple,
@@ -3069,18 +2875,15 @@ impl QueryOutput {
             continue_cursor,
         }
     }
-
     /// Return an exact remaining count when available, or `0` when the exact count was omitted.
     pub fn remaining_items_hint(&self) -> u64 {
         self.remaining_items.unwrap_or(0)
     }
-
     /// Split this [`QueryOutput`] into its constituent parts.
     pub fn into_parts(self) -> (QueryOutputBatchBoxTuple, u64, Option<ForwardCursor>) {
         let remaining_items = self.remaining_items.unwrap_or(0);
         (self.batch, remaining_items, self.continue_cursor)
     }
-
     /// Split this [`QueryOutput`] into its parts without forcing an exact count.
     pub fn into_parts_with_count_mode(
         self,
@@ -3098,7 +2901,6 @@ impl QueryOutput {
         )
     }
 }
-
 impl QueryRequest {
     /// Construct the exact network-, time-, and nonce-bound payload an authority will sign.
     pub fn with_authority(
@@ -3118,7 +2920,6 @@ impl QueryRequest {
             request: self,
         }
     }
-
     #[cfg(test)]
     fn with_test_authority(self, authority: AccountId) -> QueryRequestWithAuthority {
         let genesis_hash = HashOf::<crate::block::BlockHeader>::from_untyped_unchecked(
@@ -3133,7 +2934,6 @@ impl QueryRequest {
         )
     }
 }
-
 impl QueryWithParams {
     /// Borrow the parameters attached to this iterable query request.
     #[must_use]
@@ -3141,50 +2941,42 @@ impl QueryWithParams {
         &self.params
     }
 }
-
 impl QueryRequestWithAuthority {
     /// Return the exact genesis-lineage identity this request targets.
     #[must_use]
     pub const fn network_id(&self) -> NetworkId {
         self.network_id
     }
-
     /// Return the authority that issued this request.
     #[must_use]
     pub fn authority(&self) -> &AccountId {
         &self.authority
     }
-
     /// Return the underlying query payload.
     #[must_use]
     pub fn request(&self) -> &QueryRequest {
         &self.request
     }
-
     /// Return the signed Unix creation timestamp in milliseconds.
     #[must_use]
     pub const fn creation_time_ms(&self) -> u64 {
         self.creation_time_ms
     }
-
     /// Return the signed nonzero request lifetime in milliseconds.
     #[must_use]
     pub const fn time_to_live_ms(&self) -> NonZeroU64 {
         self.time_to_live_ms
     }
-
     /// Return the signed one-shot replay nonce.
     #[must_use]
     pub const fn nonce(&self) -> &[u8; 32] {
         &self.nonce
     }
-
     /// Consume `self`, returning its components.
     #[must_use]
     pub fn into_parts(self) -> (AccountId, QueryRequest) {
         (self.authority, self.request)
     }
-
     /// Sign this [`QueryRequestWithAuthority`], creating a [`SignedQuery`].
     ///
     /// # Errors
@@ -3197,13 +2989,11 @@ impl QueryRequestWithAuthority {
         key_pair: &iroha_crypto::KeyPair,
     ) -> Result<SignedQuery, iroha_crypto::Error> {
         let signature = SignatureOf::try_new(key_pair.private_key(), &self)?;
-
         Ok(SignedQuery {
             signature: QuerySignature(signature),
             payload: self,
         })
     }
-
     /// Sign this [`QueryRequestWithAuthority`], creating a [`SignedQuery`]
     #[inline]
     #[must_use]
@@ -3212,18 +3002,15 @@ impl QueryRequestWithAuthority {
             .expect("signing should succeed for a valid key pair and query request")
     }
 }
-
 impl SignedQuery {
     /// Get authority that has signed this query
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
     }
-
     /// Get the request that was signed
     pub fn request(&self) -> &QueryRequest {
         &self.payload.request
     }
-
     /// Verify that the single-key authority signed the complete query payload.
     ///
     /// Decoding a [`SignedQuery`] is intentionally structural only. Network
@@ -3246,16 +3033,13 @@ impl SignedQuery {
         verify_query_signature_for_signer(signature, signatory, &self.payload)
     }
 }
-
 mod candidate {
     use super::*;
-
     #[derive(Encode, Decode)]
     struct SignedQueryCandidate {
         signature: QuerySignature,
         payload: QueryRequestWithAuthority,
     }
-
     impl SignedQueryCandidate {
         fn into_signed(self) -> SignedQuery {
             SignedQuery {
@@ -3264,7 +3048,6 @@ mod candidate {
             }
         }
     }
-
     impl<'a> norito::core::DecodeFromSlice<'a> for SignedQuery {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
             let _guard = norito::core::PayloadCtxGuard::enter(bytes);
@@ -3276,7 +3059,6 @@ mod candidate {
             Ok((candidate.into_signed(), used))
         }
     }
-
     impl<'de> norito::core::NoritoDeserialize<'de> for SignedQuery {
         fn deserialize(archived: &'de norito::core::Archived<SignedQuery>) -> Self {
             let candidate = <SignedQueryCandidate as norito::core::NoritoDeserialize>::deserialize(
@@ -3284,7 +3066,6 @@ mod candidate {
             );
             candidate.into_signed()
         }
-
         fn try_deserialize(
             archived: &'de norito::core::Archived<SignedQuery>,
         ) -> Result<Self, norito::core::Error> {
@@ -3295,17 +3076,13 @@ mod candidate {
             Ok(candidate.into_signed())
         }
     }
-
     // JSON deserialization for SignedQuery is disabled in non-json builds.
-
     #[cfg(test)]
     mod tests {
         use std::sync::LazyLock;
-
         use iroha_crypto::KeyPair;
         #[cfg(feature = "json")]
         use norito::json;
-
         use crate::{
             account::{AccountId, MultisigMember, MultisigPolicy},
             query::{
@@ -3313,7 +3090,6 @@ mod candidate {
                 candidate::SignedQueryCandidate, parameters,
             },
         };
-
         #[cfg(feature = "json")]
         #[test]
         fn query_with_params_json_defaults_optional_fields() {
@@ -3324,10 +3100,8 @@ mod candidate {
                 json::to_value(&params).expect("params to JSON"),
             );
             let value = json::Value::Object(map);
-
             let parsed: super::json_wrappers::QueryWithParamsJson =
                 json::from_value(value).expect("missing optional fields must default");
-
             assert!(parsed.wire.is_none());
             assert!(parsed.payload_b64.is_none());
             assert!(parsed.item_kind.is_none());
@@ -3335,7 +3109,6 @@ mod candidate {
             assert!(parsed.predicate_b64.is_none());
             assert!(parsed.selector_b64.is_none());
         }
-
         static ALICE_ID: LazyLock<AccountId> =
             LazyLock::new(|| AccountId::new(ALICE_KEYPAIR.public_key().clone()));
         static ALICE_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
@@ -3349,7 +3122,6 @@ mod candidate {
             )
             .unwrap()
         });
-
         static BOB_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
             KeyPair::new(
                 "ed012004FF5B81046DDCCF19E2E451C45DFB6F53759D4EB30FA2EFA807284D1CC33016"
@@ -3361,14 +3133,12 @@ mod candidate {
             )
             .unwrap()
         });
-
         fn multisig_authority() -> AccountId {
             let member =
                 MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("valid member");
             let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
             AccountId::new_multisig(policy)
         }
-
         #[test]
         fn valid() {
             let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
@@ -3376,15 +3146,12 @@ mod candidate {
             ))
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
             };
-
             candidate.into_signed().verify_signature().unwrap();
         }
-
         #[test]
         fn invalid_signature() {
             let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
@@ -3392,19 +3159,16 @@ mod candidate {
             ))
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
             let mut candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
             };
-
             // Corrupt the raw signature payload and rebuild the signature
             let mut sig_bytes = candidate.signature.0.payload().to_vec();
             let idx = sig_bytes.len() - 1;
             sig_bytes[idx] = sig_bytes[idx].wrapping_add(1);
             *candidate.signature.0 = iroha_crypto::Signature::try_from_bytes(&sig_bytes)
                 .expect("tampered query signature remains structurally admissible");
-
             let err = candidate
                 .into_signed()
                 .verify_signature()
@@ -3412,7 +3176,6 @@ mod candidate {
                 .expect("expected signature validation to fail");
             assert_eq!(err, SignedQueryValidationError::InvalidSignature);
         }
-
         #[test]
         fn malformed_ed25519_signature_r_rejected_before_verify() {
             const SMALL_ORDER_R: [u8; 32] = [
@@ -3424,7 +3187,6 @@ mod candidate {
                 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                 0xff, 0xff, 0xff, 0x7f,
             ];
-
             for (label, replacement_r) in [
                 ("small-order", SMALL_ORDER_R),
                 ("noncanonical", NONCANONICAL_R),
@@ -3441,7 +3203,6 @@ mod candidate {
                 let mut sig_bytes = candidate.signature.0.payload().to_vec();
                 sig_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
                 *candidate.signature.0 = iroha_crypto::Signature::from_bytes(&sig_bytes);
-
                 let err = candidate
                     .into_signed()
                     .verify_signature()
@@ -3450,7 +3211,6 @@ mod candidate {
                 assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
             }
         }
-
         #[test]
         fn malformed_mldsa_signature_lengths_rejected_before_verify() {
             let keypair = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::MlDsa)
@@ -3466,7 +3226,6 @@ mod candidate {
             let valid_signature = signed_query.signature.0.payload().to_vec();
             iroha_crypto::mldsa65_parse_signature(&valid_signature)
                 .expect("valid ML-DSA signed query signature parses");
-
             for (label, replacement_signature) in [
                 (
                     "short",
@@ -3485,7 +3244,6 @@ mod candidate {
                 };
                 *candidate.signature.0 =
                     iroha_crypto::Signature::from_bytes(&replacement_signature);
-
                 let err = candidate
                     .into_signed()
                     .verify_signature()
@@ -3494,7 +3252,6 @@ mod candidate {
                 assert_eq!(err, SignedQueryValidationError::InvalidSignatureMaterial);
             }
         }
-
         #[test]
         fn mismatching_authority() {
             let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
@@ -3503,12 +3260,10 @@ mod candidate {
             // signing with a wrong key here
             .with_test_authority(ALICE_ID.clone())
             .sign(&BOB_KEYPAIR);
-
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
             };
-
             let err = candidate
                 .into_signed()
                 .verify_signature()
@@ -3516,7 +3271,6 @@ mod candidate {
                 .expect("expected signature validation to fail");
             assert_eq!(err, SignedQueryValidationError::InvalidSignature);
         }
-
         #[test]
         fn multisig_authority_is_rejected_without_unwinding() {
             let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
@@ -3530,7 +3284,6 @@ mod candidate {
                 signature: signed_query.signature,
                 payload,
             };
-
             let error = match candidate.into_signed().verify_signature() {
                 Ok(_) => panic!("multisig query authority must be rejected"),
                 Err(error) => error,
@@ -3539,14 +3292,11 @@ mod candidate {
         }
     }
 }
-
 #[cfg(test)]
 mod json_roundtrip_tests {
     use std::sync::LazyLock;
-
     use iroha_crypto::{KeyPair, Signature, SignatureOf};
     use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
-
     use super::*;
     use crate::{
         account::{AccountId, MultisigMember, MultisigPolicy},
@@ -3556,7 +3306,6 @@ mod json_roundtrip_tests {
             json_wrappers::{SignedQueryJson, query_request_from_json, query_request_to_json},
         },
     };
-
     static ALICE_ID: LazyLock<AccountId> =
         LazyLock::new(|| AccountId::new(ALICE_KEYPAIR.public_key().clone()));
     static ALICE_KEYPAIR: LazyLock<KeyPair> = LazyLock::new(|| {
@@ -3570,14 +3319,12 @@ mod json_roundtrip_tests {
         )
         .unwrap()
     });
-
     fn multisig_authority() -> AccountId {
         let member =
             MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("valid member");
         let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
         AccountId::new_multisig(policy)
     }
-
     #[test]
     fn query_request_json_roundtrip_singular() {
         let req = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters));
@@ -3588,17 +3335,14 @@ mod json_roundtrip_tests {
             _ => panic!("expected FindParameters singular query"),
         }
     }
-
     #[test]
     fn signed_query_versioned_roundtrip() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
         let bytes = signed.encode_versioned();
         let decoded =
             SignedQuery::decode_all_versioned(&bytes).expect("versioned signed query must decode");
-
         assert_eq!(decoded.authority(), signed.authority());
         assert_eq!(
             query_request_to_json(decoded.request()),
@@ -3606,35 +3350,30 @@ mod json_roundtrip_tests {
         );
         assert_eq!(decoded.signature.0.payload(), signed.signature.0.payload());
     }
-
     #[test]
     fn signed_query_versioned_decode_rejects_empty_payload_without_decode_panic() {
         let err = match SignedQuery::decode_all_versioned(&[]) {
             Ok(_) => panic!("empty signed query payload must be rejected"),
             Err(err) => err,
         };
-
         assert!(matches!(err, iroha_version::error::Error::NotVersioned));
         assert!(
             !err.to_string().contains("panic during decode"),
             "empty payloads should not surface as decode panics: {err}"
         );
     }
-
     #[test]
     fn signed_query_versioned_decode_rejects_version_only_payload_without_decode_panic() {
         let err = match SignedQuery::decode_all_versioned(&[1]) {
             Ok(_) => panic!("version-only signed query payload must be rejected"),
             Err(err) => err,
         };
-
         assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
         assert!(
             !err.to_string().contains("panic during decode"),
             "truncated payloads should not surface as decode panics: {err}"
         );
     }
-
     #[test]
     fn signed_query_versioned_decode_rejects_trailing_bytes() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3642,15 +3381,12 @@ mod json_roundtrip_tests {
             .sign(&ALICE_KEYPAIR);
         let mut bytes = signed.encode_versioned();
         bytes.push(0);
-
         let err = match SignedQuery::decode_all_versioned(&bytes) {
             Ok(_) => panic!("versioned signed query decoder must reject trailing bytes"),
             Err(err) => err,
         };
-
         assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
     }
-
     #[test]
     fn signed_query_versioned_decode_rejects_unsupported_version_without_decode_panic() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3658,12 +3394,10 @@ mod json_roundtrip_tests {
             .sign(&ALICE_KEYPAIR);
         let mut bytes = signed.encode_versioned();
         bytes[0] = 2;
-
         let err = match SignedQuery::decode_all_versioned(&bytes) {
             Ok(_) => panic!("unsupported signed query version must be rejected"),
             Err(err) => err,
         };
-
         assert!(matches!(
             err,
             iroha_version::error::Error::UnsupportedVersion(_)
@@ -3673,13 +3407,11 @@ mod json_roundtrip_tests {
             "unsupported versions should not surface as decode panics: {err}"
         );
     }
-
     #[test]
     fn signed_query_versioned_decode_is_structural_then_signature_is_verified_explicitly() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
         let mut signature = signed.signature.0.payload().to_vec();
         let last = signature
             .last_mut()
@@ -3692,7 +3424,6 @@ mod json_roundtrip_tests {
             )),
             payload: signed.payload,
         };
-
         let decoded = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
             .expect("decoding must not spend cryptographic work");
         assert_eq!(
@@ -3700,7 +3431,6 @@ mod json_roundtrip_tests {
             Err(SignedQueryValidationError::InvalidSignature)
         );
     }
-
     #[test]
     fn signed_query_decode_is_structural_then_multisig_authority_is_rejected_explicitly() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3712,7 +3442,6 @@ mod json_roundtrip_tests {
             signature: signed.signature,
             payload,
         };
-
         let encoded = norito::to_bytes(&invalid).expect("encode multisig query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive multisig query fixture");
@@ -3723,7 +3452,6 @@ mod json_roundtrip_tests {
             decoded.verify_signature(),
             Err(SignedQueryValidationError::AuthorityNotSingleKey)
         );
-
         let decoded = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
             .expect("versioned decode must remain structural");
         assert_eq!(
@@ -3731,24 +3459,20 @@ mod json_roundtrip_tests {
             Err(SignedQueryValidationError::AuthorityNotSingleKey)
         );
     }
-
     #[test]
     fn signed_query_json_rejects_malformed_ed25519_signature_r() {
         const SMALL_ORDER_R: [u8; 32] = [
             1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0,
         ];
-
         const NONCANONICAL_R: [u8; 32] = [
             0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0x7f,
         ];
-
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
         for (label, replacement_r) in [
             ("small-order", SMALL_ORDER_R),
             ("noncanonical", NONCANONICAL_R),
@@ -3758,10 +3482,8 @@ mod json_roundtrip_tests {
             let mut signature = canonical.signature.0.payload().to_vec();
             signature[..replacement_r.len()].copy_from_slice(&replacement_r);
             *canonical.signature.0 = Signature::from_bytes(&signature);
-
             let decoded = SignedQuery::try_from(json)
                 .expect("JSON conversion must remain structural before ingress admission");
-
             assert_eq!(
                 decoded.verify_signature(),
                 Err(SignedQueryValidationError::InvalidSignatureMaterial),
@@ -3769,7 +3491,6 @@ mod json_roundtrip_tests {
             );
         }
     }
-
     #[test]
     fn signed_query_json_rejects_multisig_authority_without_unwinding() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3778,7 +3499,6 @@ mod json_roundtrip_tests {
         let mut json = SignedQueryJson::from(&signed);
         let SignedQueryJson::Canonical(canonical) = &mut json;
         canonical.payload.authority = multisig_authority();
-
         let decoded = SignedQuery::try_from(json)
             .expect("JSON conversion must remain structural before ingress admission");
         assert_eq!(
@@ -3786,7 +3506,6 @@ mod json_roundtrip_tests {
             Err(SignedQueryValidationError::AuthorityNotSingleKey)
         );
     }
-
     #[cfg(feature = "json")]
     #[test]
     fn signed_query_json_requires_every_replay_context_field() {
@@ -3795,7 +3514,6 @@ mod json_roundtrip_tests {
             .sign(&ALICE_KEYPAIR);
         let canonical = SignedQueryJson::from(&signed);
         let value = norito::json::to_value(&canonical).expect("serialize signed query JSON");
-
         for field in ["network_id", "creation_time_ms", "time_to_live_ms", "nonce"] {
             let mut missing = value.clone();
             missing
@@ -3804,14 +3522,12 @@ mod json_roundtrip_tests {
                 .and_then(norito::json::Value::as_object_mut)
                 .expect("canonical signed-query payload object")
                 .remove(field);
-
             assert!(
                 norito::json::from_value::<SignedQueryJson>(missing).is_err(),
                 "signed-query JSON without `{field}` must fail closed"
             );
         }
     }
-
     #[cfg(feature = "json")]
     #[test]
     fn signed_query_json_rejects_zero_time_to_live() {
@@ -3829,13 +3545,11 @@ mod json_roundtrip_tests {
                 "time_to_live_ms".to_owned(),
                 norito::json::Value::from(0_u64),
             );
-
         assert!(
             norito::json::from_value::<SignedQueryJson>(value).is_err(),
             "signed-query JSON must reject a zero lifetime before admission"
         );
     }
-
     #[test]
     fn signed_query_decode_rejects_empty_signature_without_decode_panic() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3848,7 +3562,6 @@ mod json_roundtrip_tests {
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
-
         let err =
             match <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived) {
                 Ok(_) => panic!("empty signed query signature must fail closed"),
@@ -3859,7 +3572,6 @@ mod json_roundtrip_tests {
             message.contains("empty") || message.contains("length mismatch"),
             "unexpected signed query decode error: {message}"
         );
-
         let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
             Ok(_) => panic!("empty signed query signature must be rejected"),
             Err(err) => err,
@@ -3874,7 +3586,6 @@ mod json_roundtrip_tests {
             "empty signatures should not surface as decode panics: {message}"
         );
     }
-
     #[test]
     fn signed_query_decode_rejects_all_zero_signature_without_decode_panic() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
@@ -3889,7 +3600,6 @@ mod json_roundtrip_tests {
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
             norito::from_bytes::<SignedQuery>(&encoded).expect("archive invalid signed query");
-
         let err =
             match <SignedQuery as norito::core::NoritoDeserialize<'_>>::try_deserialize(archived) {
                 Ok(_) => panic!("all-zero signed query signature must fail closed"),
@@ -3900,7 +3610,6 @@ mod json_roundtrip_tests {
             message.contains("all zero"),
             "unexpected signed query decode error: {message}"
         );
-
         let err = match SignedQuery::decode_all_versioned(&invalid.encode_versioned()) {
             Ok(_) => panic!("all-zero signed query signature must be rejected"),
             Err(err) => err,
@@ -3915,7 +3624,6 @@ mod json_roundtrip_tests {
             "all-zero signatures should not surface as decode panics: {message}"
         );
     }
-
     #[test]
     fn signed_query_json_roundtrip_start() {
         // Construct QueryWithParams directly with payload components
@@ -3933,7 +3641,6 @@ mod json_roundtrip_tests {
         let signed = QueryRequest::Start(qwp)
             .with_test_authority(ALICE_ID.clone())
             .sign(&ALICE_KEYPAIR);
-
         let json = SignedQueryJson::from(&signed);
         let back = SignedQuery::try_from(json).expect("json->native");
         match back.request() {
@@ -3944,14 +3651,12 @@ mod json_roundtrip_tests {
             _ => panic!("expected Start request"),
         }
     }
-
     #[test]
     fn query_with_params_unknown_type_is_non_executable() {
         use crate::query::{
             QueryItemKind,
             domain::prelude::{FindDomains, FindDomainsByAccountId},
         };
-
         let unknown: QueryBox<QueryOutputBatchBox> =
             Box::new(ErasedIterQuery::<QueryOutputBatchBox>::new(
                 CompoundPredicate::PASS,
@@ -3960,7 +3665,6 @@ mod json_roundtrip_tests {
             ));
         let built = QueryWithParams::new(&unknown, parameters::QueryParams::default());
         let invalid_component = [0xFF; 4];
-
         assert_eq!(built.item, QueryItemKind::Domain);
         assert_eq!(built.query_payload, invalid_component);
         assert_eq!(built.predicate_bytes, invalid_component);
@@ -3970,7 +3674,6 @@ mod json_roundtrip_tests {
             norito::codec::Encode::encode(&FindDomains),
             "the compatibility carrier must not encode the global domain query"
         );
-
         let mut parameterized_input = built.query_payload.as_slice();
         if let Ok(decoded) =
             <FindDomainsByAccountId as norito::codec::Decode>::decode(&mut parameterized_input)
@@ -3981,7 +3684,6 @@ mod json_roundtrip_tests {
                 "the compatibility carrier must not be a canonical parameterized domain query"
             );
         }
-
         let mut predicate_input = built.predicate_bytes.as_slice();
         assert!(
             <CompoundPredicate<Domain> as norito::codec::Decode>::decode(&mut predicate_input)
@@ -3989,7 +3691,6 @@ mod json_roundtrip_tests {
             "the compatibility carrier predicate must fail closed"
         );
     }
-
     #[test]
     fn query_with_params_maps_all_supported_item_kinds() {
         let invalid_component = [0xFF; 4];
@@ -4002,7 +3703,6 @@ mod json_roundtrip_tests {
         let repo = QueryWithParams::new(&repo, parameters::QueryParams::default());
         assert_eq!(repo.item, QueryItemKind::RepoAgreement);
         assert_ne!(repo.predicate_bytes, invalid_component);
-
         let defi: QueryBox<QueryOutputBatchBox> = Box::new(ErasedIterQuery::<
             crate::oracle::DefiOracleAttestation,
         >::new(
@@ -4014,11 +3714,9 @@ mod json_roundtrip_tests {
         assert_eq!(defi.item, QueryItemKind::DefiOracleAttestation);
         assert_ne!(defi.predicate_bytes, invalid_component);
     }
-
     #[test]
     fn query_with_params_clone_preserves_canonical_parts() {
         use crate::query::QueryItemKind;
-
         let pred = norito::codec::Encode::encode(&CompoundPredicate::<Domain>::PASS);
         let sel = norito::codec::Encode::encode(&SelectorTuple::<Domain>::default());
         let original = QueryWithParams {
@@ -4029,7 +3727,6 @@ mod json_roundtrip_tests {
             selector_bytes: sel,
             params: parameters::QueryParams::default(),
         };
-
         let cloned = original.clone();
         assert_eq!(cloned.item, QueryItemKind::Permission);
         assert_eq!(cloned.query_payload, vec![1, 2, 3, 4]);
@@ -4037,7 +3734,6 @@ mod json_roundtrip_tests {
         assert_eq!(cloned.selector_bytes, original.selector_bytes);
         assert_eq!(cloned.params, original.params);
     }
-
     #[test]
     fn query_item_kind_discriminants_are_canonical() {
         let kinds = [
@@ -4073,14 +3769,12 @@ mod json_roundtrip_tests {
             QueryItemKind::AssetEscrowsByBuyer,
             QueryItemKind::AssetEscrowsByStatus,
         ];
-
         for (index, kind) in kinds.into_iter().enumerate() {
             let expected = u32::try_from(index)
                 .expect("query item index fits u32")
                 .to_le_bytes();
             assert_eq!(norito::codec::Encode::encode(&kind), expected);
         }
-
         let unknown = u32::MAX.to_le_bytes();
         let mut unknown_input = unknown.as_slice();
         assert!(
@@ -4088,7 +3782,6 @@ mod json_roundtrip_tests {
             "unknown query discriminants must fail closed"
         );
     }
-
     #[test]
     fn escrow_query_tags_disambiguate_identical_account_payloads() {
         use crate::{
@@ -4100,7 +3793,6 @@ mod json_roundtrip_tests {
                 },
             },
         };
-
         let account = AccountId::new(ALICE_KEYPAIR.public_key().clone());
         let seller_query = FindAssetEscrowsBySeller {
             seller: account.clone(),
@@ -4109,7 +3801,6 @@ mod json_roundtrip_tests {
         let status_query = FindAssetEscrowsByStatus {
             status: AssetEscrowStatus::Open,
         };
-
         let seller_payload = norito::codec::Encode::encode(&seller_query);
         let buyer_payload = norito::codec::Encode::encode(&buyer_query);
         let status_payload = norito::codec::Encode::encode(&status_query);
@@ -4129,7 +3820,6 @@ mod json_roundtrip_tests {
             status_query.query_item_kind(),
             QueryItemKind::AssetEscrowsByStatus
         );
-
         let predicate_bytes =
             norito::codec::Encode::encode(&CompoundPredicate::<AssetEscrowRecord>::PASS);
         let selector_bytes =
@@ -4158,7 +3848,6 @@ mod json_roundtrip_tests {
             selector_bytes,
             params: parameters::QueryParams::default(),
         };
-
         let seller_wire = norito::codec::Encode::encode(&seller_envelope);
         let buyer_wire = norito::codec::Encode::encode(&buyer_envelope);
         let status_wire = norito::codec::Encode::encode(&status_envelope);
@@ -4183,21 +3872,18 @@ mod json_roundtrip_tests {
             &status_wire[status_tag_offset..status_tag_offset + 4],
             &30_u32.to_le_bytes()
         );
-
         let mut seller_input = seller_wire.as_slice();
         let decoded_seller = <QueryWithParams as norito::codec::Decode>::decode(&mut seller_input)
             .expect("decode seller envelope");
         assert!(seller_input.is_empty());
         assert_eq!(decoded_seller.item, QueryItemKind::AssetEscrowsBySeller);
         assert_eq!(decoded_seller.query_payload, seller_payload);
-
         let mut buyer_input = buyer_wire.as_slice();
         let decoded_buyer = <QueryWithParams as norito::codec::Decode>::decode(&mut buyer_input)
             .expect("decode buyer envelope");
         assert!(buyer_input.is_empty());
         assert_eq!(decoded_buyer.item, QueryItemKind::AssetEscrowsByBuyer);
         assert_eq!(decoded_buyer.query_payload, buyer_payload);
-
         let mut status_input = status_wire.as_slice();
         let decoded_status = <QueryWithParams as norito::codec::Decode>::decode(&mut status_input)
             .expect("decode status envelope");
@@ -4205,7 +3891,6 @@ mod json_roundtrip_tests {
         assert_eq!(decoded_status.item, QueryItemKind::AssetEscrowsByStatus);
         assert_eq!(decoded_status.query_payload, status_payload);
     }
-
     #[test]
     fn query_with_params_encoding_preserves_canonical_field_order() {
         let query_payload = vec![0x11, 0x22];
@@ -4220,7 +3905,6 @@ mod json_roundtrip_tests {
             selector_bytes: selector_bytes.clone(),
             params: params.clone(),
         };
-
         let mut expected = norito::codec::Encode::encode(&());
         expected.extend(norito::codec::Encode::encode(&query_payload));
         expected.extend(norito::codec::Encode::encode(
@@ -4229,7 +3913,6 @@ mod json_roundtrip_tests {
         expected.extend(norito::codec::Encode::encode(&predicate_bytes));
         expected.extend(norito::codec::Encode::encode(&selector_bytes));
         expected.extend(norito::codec::Encode::encode(&params));
-
         assert_eq!(norito::codec::Encode::encode(&query), expected);
     }
 }
@@ -4239,20 +3922,16 @@ macro_rules! impl_iter_queries {
         impl seal::Query for $ty {}
         impl Query for $ty {
             type Item = $item;
-
             fn query_item_kind(&self) -> QueryItemKind {
                 QueryItemKind::$kind
             }
-
             fn dyn_encode(&self) -> Vec<u8> {
                 self.encode()
             }
-
             fn as_any(&self) -> &dyn Any {
                 self
             }
         }
-
         $(
             impl_iter_queries!($($rest)*);
         )?
@@ -4261,16 +3940,13 @@ macro_rules! impl_iter_queries {
         impl seal::Query for $ty {}
         impl Query for $ty {
             type Item = $item;
-
             fn dyn_encode(&self) -> Vec<u8> {
                 self.encode()
             }
-
             fn as_any(&self) -> &dyn Any {
                 self
             }
         }
-
         $(
             impl_iter_queries!($($rest)*);
         )?
@@ -4278,23 +3954,19 @@ macro_rules! impl_iter_queries {
     // allow for a trailing comma
     () => {}
 }
-
 /// Use a custom syntax to implement [`SingularQueries`] for applicable types
 macro_rules! impl_singular_queries {
     ($ty:ty => $output:ty $(, $($rest:tt)*)?) => {
         impl seal::SingularQuery for $ty {}
         impl SingularQuery for $ty {
             type Output = $output;
-
             fn dyn_encode(&self) -> Vec<u8> {
                 self.encode()
             }
-
             fn as_any(&self) -> &dyn Any {
                 self
             }
         }
-
         $(
             impl_singular_queries!($($rest)*);
         )?
@@ -4302,7 +3974,6 @@ macro_rules! impl_singular_queries {
     // allow for a trailing comma
     () => {}
 }
-
 impl_iter_queries! {
     FindRoles => crate::role::Role,
     FindRoleIds => crate::role::RoleId,
@@ -4345,7 +4016,6 @@ impl_iter_queries! {
     oracle::prelude::FindTwitterBindingsByUaid => crate::oracle::TwitterBindingRecord,
     oracle::prelude::FindDefiOracleAttestationsByKey => crate::oracle::DefiOracleAttestation,
 }
-
 impl_singular_queries! {
     FindParameters => crate::parameter::Parameters,
     FindExecutorDataModel => crate::executor::ExecutorDataModel,
@@ -4393,16 +4063,12 @@ impl_singular_queries! {
     domain::prelude::FindDomainById => crate::domain::Domain,
     nft::prelude::FindNftById => crate::nft::Nft,
 }
-
 // NOTE: Query DSL projection traits are provided generically in dsl module now.
-
 #[cfg(test)]
 mod trait_object_tests {
     use norito::codec::Encode;
-
     use super::*;
     use crate::query::dsl::{HasProjection, PredicateMarker, SelectorMarker};
-
     #[test]
     fn query_dyn_encode_matches_encode() {
         let q = domain::FindDomains;
@@ -4410,7 +4076,6 @@ mod trait_object_tests {
         let actual = Query::dyn_encode(&q);
         assert_eq!(actual, expected);
     }
-
     #[test]
     fn query_as_any_downcasts() {
         let q = domain::FindDomains;
@@ -4418,13 +4083,11 @@ mod trait_object_tests {
         let any = <domain::FindDomains as Query>::as_any(&q);
         assert!(any.downcast_ref::<domain::FindDomains>().is_some());
     }
-
     #[test]
     fn query_execute_does_not_panic() {
         let q = domain::FindDomains;
         Query::execute(&q);
     }
-
     #[test]
     fn singular_query_dyn_encode_matches_encode() {
         let q = FindExecutorDataModel;
@@ -4432,7 +4095,6 @@ mod trait_object_tests {
         let actual = SingularQuery::dyn_encode(&q);
         assert_eq!(actual, expected);
     }
-
     #[test]
     fn singular_query_as_any_downcasts() {
         let q = FindExecutorDataModel;
@@ -4444,75 +4106,58 @@ mod trait_object_tests {
                 .is_some()
         );
     }
-
     #[test]
     fn singular_query_execute_does_not_panic() {
         let q = FindExecutorDataModel;
         SingularQuery::execute(&q);
     }
-
     #[test]
     fn find_block_headers_has_selector_projection() {
         <block::FindBlockHeaders as HasProjection<SelectorMarker>>::atom(());
     }
-
     fn assert_predicate<T: HasProjection<PredicateMarker>>() {}
     fn assert_selector<T: HasProjection<SelectorMarker>>() {}
-
     #[test]
     fn committed_transaction_has_projection_impls() {
         assert_predicate::<CommittedTransaction>();
         assert_selector::<CommittedTransaction>();
     }
-
     #[test]
     fn iter_queries_have_projection_impls() {
         assert_predicate::<trigger::FindTriggers>();
         assert_selector::<trigger::FindTriggers>();
-
         assert_predicate::<asset::FindAssetsDefinitions>();
         assert_selector::<asset::FindAssetsDefinitions>();
-
         assert_predicate::<nft::FindNfts>();
         assert_selector::<nft::FindNfts>();
-
         assert_predicate::<rwa::FindRwas>();
         assert_selector::<rwa::FindRwas>();
-
         assert_predicate::<role::FindRoles>();
         assert_selector::<role::FindRoles>();
-
         assert_predicate::<peer::FindPeers>();
         assert_selector::<peer::FindPeers>();
-
         assert_predicate::<trigger::FindActiveTriggerIds>();
         assert_selector::<trigger::FindActiveTriggerIds>();
     }
-
     #[test]
     fn query_with_filter_converts() {
         use crate::query::dsl::{CompoundPredicate, SelectorTuple};
-
         let q = QueryWithFilter::new(
             (),
             CompoundPredicate::<crate::domain::Domain>::PASS,
             SelectorTuple::<crate::domain::Domain>::default(),
         );
-
         let _: QueryBox<QueryOutputBatchBox> = q.into();
     }
 }
-
 /// A macro reducing boilerplate when defining query types.
 macro_rules! queries {
     ($($($meta:meta)* $item:item)+) => {
         pub use self::model::*;
-
         #[iroha_data_model_derive::model]
         mod model{
             use super::*;
             use norito::codec::{Decode, Encode}; $(
-
             #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
             #[derive(Decode, Encode)]
             #[cfg_attr(
@@ -4526,18 +4171,13 @@ macro_rules! queries {
         }
     };
 }
-
 include!("domain_queries.rs");
-
 pub mod sns {
     //! SNS-related query definitions.
     //!
     //! Queries related to authoritative SNS-backed ownership.
-
     use derive_more::Display;
-
     use crate::nexus::DataSpaceId;
-
     queries! {
         /// Fetch the active SNS owner for a dataspace alias resolved from the current catalog.
         #[derive(Display)]
@@ -4548,30 +4188,24 @@ pub mod sns {
             pub dataspace_id: DataSpaceId,
         }
     }
-
     impl FindDataspaceNameOwnerById {
         /// Return the queried dataspace identifier.
         pub fn dataspace_id(&self) -> DataSpaceId {
             self.dataspace_id
         }
     }
-
     /// Prelude re-exports for SNS queries.
     pub mod prelude {
         pub use super::FindDataspaceNameOwnerById;
     }
 }
-
 include!("musubi_queries.rs");
-
 pub mod trigger {
     //! Trigger-related query definitions.
     //!
     //! Trigger-related queries.
     use std::{format, string::String, vec::Vec};
-
     use derive_more::Display;
-
     queries! {
         /// Find all currently active (as in not disabled and/or expired)
         /// trigger IDs.
@@ -4579,13 +4213,11 @@ pub mod trigger {
         #[display("Find all trigger ids")]
         #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct FindActiveTriggerIds;
-
         /// Find all currently active (as in not disabled and/or expired) triggers.
         #[derive(Copy, Display)]
         #[display("Find all triggers")]
         #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct FindTriggers;
-
         /// Find a trigger by identifier.
         #[derive(Display)]
         #[display("Find trigger `{id}`")]
@@ -4595,27 +4227,22 @@ pub mod trigger {
             pub id: crate::trigger::TriggerId,
         }
     }
-
     impl FindTriggerById {
         /// Return the queried trigger identifier.
         pub fn trigger_id(&self) -> &crate::trigger::TriggerId {
             &self.id
         }
     }
-
     pub mod prelude {
         //! Convenient re-exports for common query types.
         pub use super::{FindActiveTriggerIds, FindTriggerById, FindTriggers};
     }
 }
-
 pub mod smart_contract {
     //! Smart-contract query definitions.
     //!
     //! Smart contract code/manifest related queries.
-
     use derive_more::Display;
-
     queries! {
         /// Find a smart contract manifest by its content-addressed code hash.
         #[derive(Display)]
@@ -4626,24 +4253,18 @@ pub mod smart_contract {
             pub code_hash: iroha_crypto::Hash,
         }
     }
-
     pub mod prelude {
         //! Prelude re-exports for smart contract queries.
         pub use super::FindContractManifestByCodeHash;
     }
 }
-
 pub mod transaction {
     //! Transaction query definitions.
     //!
     //! Queries related to transactions.
-
     #![allow(clippy::missing_inline_in_public_items)]
-
     use std::{format, string::String, vec::Vec};
-
     use derive_more::Display;
-
     queries! {
         /// [`FindTransactions`] Iroha Query lists all transactions included in a blockchain
         #[derive(Copy, Display)]
@@ -4651,24 +4272,18 @@ pub mod transaction {
         #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct FindTransactions;
     }
-
     pub mod prelude {
         //! The prelude re-exports most commonly used traits, structs and macros from this crate.
         pub use super::FindTransactions;
     }
 }
-
 pub mod block {
     //! Block query definitions.
     //!
     //! Queries related to blocks.
-
     #![allow(clippy::missing_inline_in_public_items)]
-
     use std::{format, string::String, vec::Vec};
-
     use derive_more::Display;
-
     queries! {
         /// [`FindBlocks`] Iroha Query lists all blocks sorted by
         /// height in descending order
@@ -4676,7 +4291,6 @@ pub mod block {
         #[display("Find all blocks")]
         #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct FindBlocks;
-
         /// [`FindBlockHeaders`] Iroha Query lists all block headers
         /// sorted by height in descending order
         #[derive(Copy, Display)]
@@ -4684,29 +4298,24 @@ pub mod block {
         #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub struct FindBlockHeaders;
     }
-
     pub mod prelude {
         //! The prelude re-exports most commonly used traits, structs and macros from this crate.
         pub use super::{FindBlockHeaders, FindBlocks};
     }
 }
-
 pub mod error {
     //! Error types produced by query execution.
     //!
     //! Module containing errors that can occur during query execution.
-
     #[cfg(feature = "json")]
     use iroha_crypto::HashOf;
     use iroha_data_model_derive::model;
     use iroha_macro::FromVariant;
     use iroha_schema::IntoSchema;
     use norito::codec::{Decode, Encode};
-
     pub use self::model::*;
     use super::*;
     use crate::prelude::*;
-
     #[model]
     mod model {
         use super::*;
@@ -4760,7 +4369,6 @@ pub mod error {
             /// The authority reached the per-tenant limit of stored cursors.
             AuthorityQuotaExceeded,
         }
-
         /// Stable identity carried by a missing chain-authoritative `SoraFS` proof outcome.
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
@@ -4777,7 +4385,6 @@ pub mod error {
             #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
             pub identity_digest: [u8; 32],
         }
-
         /// Type assertion error
         #[derive(
             Debug,
@@ -4913,7 +4520,6 @@ pub mod error {
         }
     }
 }
-
 /// The prelude re-exports most commonly used traits, structs and macros from this crate.
 #[allow(ambiguous_glob_reexports)]
 pub mod prelude {
@@ -4927,5 +4533,4 @@ pub mod prelude {
         sorafs::prelude::*, transaction::prelude::*, trigger::prelude::*,
     };
 }
-
 include!("query_tail_tests.rs");

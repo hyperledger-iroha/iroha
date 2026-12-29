@@ -57,6 +57,79 @@ mod tests {
         );
     }
 
+    fn parse_config(args: &[&str], context: &str) -> Config {
+        Config::from_iter(args.iter().map(|arg| (*arg).to_owned())).expect(context)
+    }
+
+    fn rejects_config(args: &[&str]) -> bool {
+        Config::from_iter(args.iter().map(|arg| (*arg).to_owned())).is_err()
+    }
+
+    fn operation_filter(argument: &str, expected: BenchOperation) -> OperationFilter {
+        let config = parse_config(&["--operation", argument], "operation parses");
+        assert_eq!(config.operation, OperationFilter::Only(expected));
+        assert!(config.operation.includes(expected));
+        config.operation
+    }
+
+    fn queue_depth_stats(
+        limit: u32,
+        dispatch_count: u32,
+        max_in_flight: u32,
+        busy_ms: f64,
+        overlap_ms: f64,
+        window_ms: f64,
+    ) -> QueueDepthStats {
+        QueueDepthStats {
+            limit,
+            dispatch_count,
+            max_in_flight,
+            busy_ms,
+            overlap_ms,
+            window_ms,
+            queues: Vec::new(),
+        }
+    }
+
+    fn kernel_sample(
+        kind: KernelKind,
+        bytes: u64,
+        elements: u64,
+        column_count: u32,
+        logical_threads: u64,
+        threadgroup_width: u64,
+        threadgroups: u64,
+        max_threads_per_group: u32,
+        duration_ms: f64,
+    ) -> KernelStatsSample {
+        KernelStatsSample {
+            kind,
+            bytes,
+            elements,
+            column_count,
+            logical_threads,
+            threadgroup_width,
+            threadgroups,
+            execution_width: 32,
+            max_threads_per_group,
+            duration_ms,
+        }
+    }
+
+    fn post_tile_sample(
+        kind: KernelKind,
+        log_len: u32,
+        stage_start: u32,
+        columns: u32,
+    ) -> PostTileSample {
+        PostTileSample {
+            kind,
+            log_len,
+            stage_start,
+            columns,
+        }
+    }
+
     #[test]
     fn summary_rounds_samples() {
         let samples = [1.1111, 2.2222, 3.3333];
@@ -75,15 +148,17 @@ mod tests {
 
     #[test]
     fn config_parses_trace_options() {
-        let args = vec![
-            "--trace-output".to_owned(),
-            "bench.trace".to_owned(),
-            "--trace-template".to_owned(),
-            "Custom Metal Trace".to_owned(),
-            "--trace-seconds".to_owned(),
-            "42".to_owned(),
-        ];
-        let cfg = Config::from_iter(args.into_iter()).expect("trace config parses");
+        let cfg = parse_config(
+            &[
+                "--trace-output",
+                "bench.trace",
+                "--trace-template",
+                "Custom Metal Trace",
+                "--trace-seconds",
+                "42",
+            ],
+            "trace config parses",
+        );
         let trace = cfg.trace.expect("trace options present");
         assert_eq!(trace.template, "Custom Metal Trace");
         assert_eq!(trace.seconds, 42);
@@ -92,17 +167,12 @@ mod tests {
 
     #[test]
     fn trace_template_requires_output() {
-        let args = vec![
-            "--trace-template".to_owned(),
-            "Metal System Trace".to_owned(),
-        ];
-        assert!(Config::from_iter(args.into_iter()).is_err());
+        assert!(rejects_config(&["--trace-template", "Metal System Trace"]));
     }
 
     #[test]
     fn trace_auto_sets_default_output() {
-        let args = vec!["--trace-auto".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("trace auto parses");
+        let cfg = parse_config(&["--trace-auto"], "trace auto parses");
         let trace = cfg.trace.expect("trace present");
         assert!(trace.output.ends_with(harness::DEFAULT_TRACE_OUTPUT));
         assert_eq!(trace.template, harness::DEFAULT_TRACE_TEMPLATE);
@@ -111,14 +181,16 @@ mod tests {
 
     #[test]
     fn trace_auto_allows_template_overrides() {
-        let args = vec![
-            "--trace-auto".to_owned(),
-            "--trace-template".to_owned(),
-            "Custom Metal Trace".to_owned(),
-            "--trace-seconds".to_owned(),
-            "42".to_owned(),
-        ];
-        let cfg = Config::from_iter(args.into_iter()).expect("trace auto template parses");
+        let cfg = parse_config(
+            &[
+                "--trace-auto",
+                "--trace-template",
+                "Custom Metal Trace",
+                "--trace-seconds",
+                "42",
+            ],
+            "trace auto template parses",
+        );
         let trace = cfg.trace.expect("trace present");
         assert!(trace.output.ends_with(harness::DEFAULT_TRACE_OUTPUT));
         assert_eq!(trace.template, "Custom Metal Trace");
@@ -127,29 +199,29 @@ mod tests {
 
     #[test]
     fn config_parses_require_telemetry_flag() {
-        let args = vec!["--require-telemetry".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("require telemetry parses");
+        let cfg = parse_config(&["--require-telemetry"], "require telemetry parses");
         assert!(cfg.require_telemetry);
     }
 
     #[test]
     fn config_parses_require_gpu_flag() {
-        let args = vec!["--require-gpu".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("require gpu parses");
+        let cfg = parse_config(&["--require-gpu"], "require gpu parses");
         assert!(cfg.require_gpu);
     }
 
     #[test]
     fn trace_dir_generates_timestamped_files() {
-        let args = vec![
-            "--rows".to_owned(),
-            "4096".to_owned(),
-            "--iterations".to_owned(),
-            "2".to_owned(),
-            "--trace-dir".to_owned(),
-            "traces".to_owned(),
-        ];
-        let cfg = Config::from_iter(args.into_iter()).expect("trace dir parses");
+        let cfg = parse_config(
+            &[
+                "--rows",
+                "4096",
+                "--iterations",
+                "2",
+                "--trace-dir",
+                "traces",
+            ],
+            "trace dir parses",
+        );
         let trace = cfg.trace.expect("trace present");
         assert!(trace.output.starts_with("traces"));
         let name = trace
@@ -170,62 +242,37 @@ mod tests {
 
     #[test]
     fn trace_dir_conflicts_with_other_trace_outputs() {
-        let args = vec![
-            "--trace-dir".to_owned(),
-            "traces".to_owned(),
-            "--trace-output".to_owned(),
-            "custom.trace".to_owned(),
-        ];
-        assert!(Config::from_iter(args.into_iter()).is_err());
-
-        let args = vec![
-            "--trace-dir".to_owned(),
-            "traces".to_owned(),
-            "--trace-auto".to_owned(),
-        ];
-        assert!(Config::from_iter(args.into_iter()).is_err());
+        assert!(rejects_config(&[
+            "--trace-dir",
+            "traces",
+            "--trace-output",
+            "custom.trace",
+        ]));
+        assert!(rejects_config(&["--trace-dir", "traces", "--trace-auto"]));
     }
 
     #[test]
     fn gpu_probe_flag_enables_probe() {
-        let args = vec!["--gpu-probe".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("gpu probe flag parses");
+        let cfg = parse_config(&["--gpu-probe"], "gpu probe flag parses");
         assert!(cfg.gpu_probe);
     }
 
     #[test]
     fn operation_filter_parses_poseidon() {
-        let args = vec!["--operation".to_owned(), "poseidon_hash_columns".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
-        assert!(matches!(
-            cfg.operation,
-            OperationFilter::Only(BenchOperation::Poseidon)
-        ));
-        assert!(cfg.operation.includes(BenchOperation::Poseidon));
-        assert!(!cfg.operation.includes(BenchOperation::Fft));
+        let filter = operation_filter("poseidon_hash_columns", BenchOperation::Poseidon);
+        assert!(!filter.includes(BenchOperation::Fft));
     }
 
     #[test]
     fn operation_filter_parses_poseidon_merkle_pairs() {
-        let args = vec!["--operation".to_owned(), "poseidon_merkle_pairs".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
-        assert!(matches!(
-            cfg.operation,
-            OperationFilter::Only(BenchOperation::PoseidonMerklePairs)
-        ));
-        assert!(cfg.operation.includes(BenchOperation::PoseidonMerklePairs));
-        assert!(!cfg.operation.includes_fft_tuning());
+        let filter = operation_filter("poseidon_merkle_pairs", BenchOperation::PoseidonMerklePairs);
+        assert!(!filter.includes_fft_tuning());
     }
 
     #[test]
     fn operation_filter_parses_bn254_poseidon_words() {
-        let args = vec!["--operation".to_owned(), "bn254_poseidon_words".to_owned()];
-        let cfg = Config::from_iter(args.into_iter()).expect("operation parses");
-        assert!(matches!(
-            cfg.operation,
-            OperationFilter::Only(BenchOperation::Bn254PoseidonWords)
-        ));
-        assert!(!cfg.operation.includes_fft_tuning());
+        let filter = operation_filter("bn254_poseidon_words", BenchOperation::Bn254PoseidonWords);
+        assert!(!filter.includes_fft_tuning());
     }
 
     #[test]
@@ -261,15 +308,7 @@ mod tests {
         let stats = ZeroFillSummary {
             bytes: 1024,
             ms: summary,
-            queue_delta: Some(QueueDepthStats {
-                limit: 4,
-                dispatch_count: 3,
-                max_in_flight: 2,
-                busy_ms: 0.75,
-                overlap_ms: 0.25,
-                window_ms: 0.75,
-                queues: Vec::new(),
-            }),
+            queue_delta: Some(queue_depth_stats(4, 3, 2, 0.75, 0.25, 0.75)),
         };
         let value = zero_fill_value(&stats);
         let object = value.as_object().expect("zero_fill serializes to object");
@@ -290,24 +329,8 @@ mod tests {
     #[test]
     fn queue_delta_accumulator_merges_samples() {
         let mut accumulator = QueueDeltaAccumulator::default();
-        accumulator.record(QueueDepthStats {
-            limit: 4,
-            dispatch_count: 1,
-            max_in_flight: 1,
-            busy_ms: 0.1,
-            overlap_ms: 0.05,
-            window_ms: 0.1,
-            queues: Vec::new(),
-        });
-        accumulator.record(QueueDepthStats {
-            limit: 4,
-            dispatch_count: 2,
-            max_in_flight: 2,
-            busy_ms: 0.2,
-            overlap_ms: 0.1,
-            window_ms: 0.2,
-            queues: Vec::new(),
-        });
+        accumulator.record(queue_depth_stats(4, 1, 1, 0.1, 0.05, 0.1));
+        accumulator.record(queue_depth_stats(4, 2, 2, 0.2, 0.1, 0.2));
         let merged = accumulator.finalize().expect("merged stats");
         assert_eq!(merged.dispatch_count, 3);
         assert_eq!(merged.max_in_flight, 2);
@@ -365,30 +388,8 @@ mod tests {
     #[test]
     fn kernel_stats_summary_captures_samples() {
         let samples = vec![
-            KernelStatsSample {
-                kind: KernelKind::Fft,
-                bytes: 1_000_000,
-                elements: 2048,
-                column_count: 4,
-                logical_threads: 256,
-                threadgroup_width: 32,
-                threadgroups: 8,
-                execution_width: 32,
-                max_threads_per_group: 64,
-                duration_ms: 2.0,
-            },
-            KernelStatsSample {
-                kind: KernelKind::Lde,
-                bytes: 500_000,
-                elements: 1024,
-                column_count: 2,
-                logical_threads: 128,
-                threadgroup_width: 16,
-                threadgroups: 16,
-                execution_width: 32,
-                max_threads_per_group: 64,
-                duration_ms: 1.0,
-            },
+            kernel_sample(KernelKind::Fft, 1_000_000, 2048, 4, 256, 32, 8, 64, 2.0),
+            kernel_sample(KernelKind::Lde, 500_000, 1024, 2, 128, 16, 16, 64, 1.0),
         ];
         let value = kernel_stats_value(&samples);
         let map = value
@@ -426,43 +427,10 @@ mod tests {
     #[test]
     fn bn254_dispatch_summary_filters_single_group_samples() {
         let samples = vec![
-            KernelStatsSample {
-                kind: KernelKind::Fft,
-                bytes: 1_000,
-                elements: 1024,
-                column_count: 1,
-                logical_threads: 1024,
-                threadgroup_width: 256,
-                threadgroups: 1,
-                execution_width: 32,
-                max_threads_per_group: 512,
-                duration_ms: 1.0,
-            },
-            KernelStatsSample {
-                kind: KernelKind::Lde,
-                bytes: 2_000,
-                elements: 2048,
-                column_count: 1,
-                logical_threads: 2048,
-                threadgroup_width: 128,
-                threadgroups: 1,
-                execution_width: 32,
-                max_threads_per_group: 512,
-                duration_ms: 2.0,
-            },
+            kernel_sample(KernelKind::Fft, 1_000, 1024, 1, 1024, 256, 1, 512, 1.0),
+            kernel_sample(KernelKind::Lde, 2_000, 2048, 1, 2048, 128, 1, 512, 2.0),
             // Non-BN254 sample (multiple threadgroups) should be ignored.
-            KernelStatsSample {
-                kind: KernelKind::Fft,
-                bytes: 42,
-                elements: 512,
-                column_count: 4,
-                logical_threads: 2048,
-                threadgroup_width: 64,
-                threadgroups: 4,
-                execution_width: 32,
-                max_threads_per_group: 512,
-                duration_ms: 0.5,
-            },
+            kernel_sample(KernelKind::Fft, 42, 512, 4, 2048, 64, 4, 512, 0.5),
         ];
         let summary =
             harness::bn254_dispatch_summary(&samples).expect("bn254 dispatch summary present");
@@ -536,24 +504,9 @@ mod tests {
     #[test]
     fn post_tile_value_captures_dispatches() {
         let samples = vec![
-            PostTileSample {
-                kind: KernelKind::Fft,
-                log_len: 15,
-                stage_start: 12,
-                columns: 8,
-            },
-            PostTileSample {
-                kind: KernelKind::Fft,
-                log_len: 15,
-                stage_start: 12,
-                columns: 8,
-            },
-            PostTileSample {
-                kind: KernelKind::Lde,
-                log_len: 20,
-                stage_start: 16,
-                columns: 4,
-            },
+            post_tile_sample(KernelKind::Fft, 15, 12, 8),
+            post_tile_sample(KernelKind::Fft, 15, 12, 8),
+            post_tile_sample(KernelKind::Lde, 20, 16, 4),
         ];
         let value = harness::post_tile_value(&samples);
         let object = value

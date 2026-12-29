@@ -1,6 +1,5 @@
 //! Rejection coverage for the retired JSON A0 administration envelope.
 
-use iroha_crypto::Hash;
 use iroha_primitives::json::Json;
 use ivm::{
     IVM, IVMHost, PointerType, VMError,
@@ -9,16 +8,8 @@ use ivm::{
 };
 use ivm_abi::codec::encode_canonical_norito;
 
-fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
-    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload);
-    let hash: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&hash);
-    out
-}
+mod common;
+use common::make_raw_pointer_tlv as make_tlv;
 
 #[test]
 fn json_admin_envelopes_are_rejected_for_every_a0_tag_without_mutation() {

@@ -1,6 +1,6 @@
 #![cfg(feature = "json")]
 //! Dump structural offsets (tape) for a JSON document to stdout, one offset per line.
-//! Usage: cargo run -p norito --example dump_tape --features json -- path/to.json > path/to.tape
+//! Usage: cargo run -p norito --example dump_tape --features dev-tools --features json -- path/to.json > path/to.tape
 
 use std::{env, fs};
 

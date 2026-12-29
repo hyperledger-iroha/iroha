@@ -9,12 +9,7 @@ fn commit_with_signers_accepts_quorum_without_proxy_tail_signature() {
     let kp_validator = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_set_b = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_validator.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-        PeerId::new(kp_set_b.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_validator.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), PeerId::new(kp_set_b.public_key().clone()), ]));
 
     // Sign with leader + validator but omit proxy-tail signature to mirror a QC with trimmed
     // block signatures.
@@ -35,19 +30,10 @@ fn commit_with_signers_accepts_quorum_without_proxy_tail_signature() {
     ));
     let block =
         ValidBlock::new_unverified_for_tests(DataBlockBuilder::new(header).build(signatures));
-    let signers = BTreeSet::from([
-        ValidatorIndex::try_from(0).expect("validator index parses"),
-        ValidatorIndex::try_from(1).expect("validator index parses"),
-        ValidatorIndex::try_from(2).expect("validator index parses"),
-    ]);
+    let signers = block_test_expr!(value => BTreeSet::from([ ValidatorIndex::try_from(0).expect("validator index parses"), ValidatorIndex::try_from(1).expect("validator index parses"), ValidatorIndex::try_from(2).expect("validator index parses"), ]));
 
-    let result = block
-        .commit_with_signers(&topology, &signers, false)
-        .unpack(|_| {});
-    assert!(
-        result.is_ok(),
-        "QC quorum should commit even when block signatures are trimmed"
-    );
+    let result = block_test_expr!(value => block .commit_with_signers(&topology, &signers, false) .unpack(|_| {}));
+    block_test_check!(bool => result.is_ok(), "QC quorum should commit even when block signatures are trimmed");
 }
 
 #[cfg(feature = "bls")]
@@ -57,12 +43,7 @@ fn commit_with_signers_allows_block_signer_not_in_qc() {
     let kp_validator = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_extra_validator = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_validator.public_key().clone()),
-        PeerId::new(kp_extra_validator.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_validator.public_key().clone()), PeerId::new(kp_extra_validator.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     // QC captured votes from leader + validator + proxy; block also carries a signature
     // from a validator that is not part of the QC signer set.
@@ -87,19 +68,10 @@ fn commit_with_signers_allows_block_signer_not_in_qc() {
     ));
     let block =
         ValidBlock::new_unverified_for_tests(DataBlockBuilder::new(header).build(signatures));
-    let signers = BTreeSet::from([
-        ValidatorIndex::try_from(0).expect("validator index parses"),
-        ValidatorIndex::try_from(1).expect("validator index parses"),
-        ValidatorIndex::try_from(3).expect("validator index parses"),
-    ]);
+    let signers = block_test_expr!(value => BTreeSet::from([ ValidatorIndex::try_from(0).expect("validator index parses"), ValidatorIndex::try_from(1).expect("validator index parses"), ValidatorIndex::try_from(3).expect("validator index parses"), ]));
 
-    let result = block
-        .commit_with_signers(&topology, &signers, false)
-        .unpack(|_| {});
-    assert!(
-        result.is_ok(),
-        "extra commit-role signatures outside the QC set should not block commit"
-    );
+    let result = block_test_expr!(value => block .commit_with_signers(&topology, &signers, false) .unpack(|_| {}));
+    block_test_check!(bool => result.is_ok(), "extra commit-role signatures outside the QC set should not block commit");
 }
 
 #[cfg(feature = "bls")]
@@ -107,10 +79,7 @@ fn commit_with_signers_allows_block_signer_not_in_qc() {
 fn replace_signatures_restores_previous_on_failure() {
     let kp_leader = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
     let kp_proxy = crate::block::checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let topology = Topology::new(vec![
-        PeerId::new(kp_leader.public_key().clone()),
-        PeerId::new(kp_proxy.public_key().clone()),
-    ]);
+    let topology = block_test_expr!(value => Topology::new(vec![ PeerId::new(kp_leader.public_key().clone()), PeerId::new(kp_proxy.public_key().clone()), ]));
 
     let mut vb = ValidBlock::new_dummy(kp_leader.private_key());
     vb.sign(&kp_proxy, &topology);
@@ -123,10 +92,7 @@ fn replace_signatures_restores_previous_on_failure() {
     ));
 
     let result = vb.replace_signatures(invalid, &topology).unpack(|_| {});
-    assert!(matches!(
-        result,
-        Err(SignatureVerificationError::LeaderMissing)
-    ));
+    block_test_check!(bool => matches!( result, Err(SignatureVerificationError::LeaderMissing) ));
     let restored: BTreeSet<_> = vb.as_ref().signatures().cloned().collect();
     assert_eq!(restored, original);
 }

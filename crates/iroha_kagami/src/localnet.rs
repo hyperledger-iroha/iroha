@@ -66,7 +66,8 @@ use iroha_executor_data_model::permission::{
     query::CanReadRestrictedDataspace,
 };
 use iroha_genesis::{
-    GenesisBuilder, GenesisTopologyEntry, RawGenesisTransaction, init_instruction_registry,
+    GenesisBuilder, GenesisTopologyEntry, RawGenesisTransaction, SIGNED_GENESIS_MAX_BYTES_V1,
+    init_instruction_registry, read_signed_genesis, validate_genesis_manifest_json,
 };
 use iroha_primitives::addr::{SocketAddr, SocketAddrHost};
 use iroha_primitives::json::Json;
@@ -1761,33 +1762,17 @@ fn localnet_dataspace_catalog(
     use toml::{Table, Value};
 
     let fault_tolerance = i64::from(fault_tolerance);
-    let governance_description = if matches!(
-        sora_profile,
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
-    ) {
-        "Governance proposals and manifests"
-    } else {
-        "Governance proposals & manifests"
-    };
-    let mut catalog = Vec::new();
-    for (alias, id, description) in [
-        ("universal", 0_i64, "Single-lane data space"),
-        ("governance", 1_i64, governance_description),
-        ("zk", 2_i64, "Zero-knowledge proofs and attachments"),
-    ] {
-        let mut entry = Table::new();
-        entry.insert("alias".into(), Value::String(alias.to_owned()));
-        entry.insert("id".into(), Value::Integer(id));
-        if alias != "universal" {
-            entry.insert(
-                "manifest_hash".into(),
-                Value::String(localnet_dataspace_manifest_hash(id)),
-            );
-        }
-        entry.insert("description".into(), Value::String(description.to_owned()));
-        entry.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
-        catalog.push(Value::Table(entry));
-    }
+    let mut universal = Table::new();
+    universal.insert("alias".into(), Value::String("universal".to_owned()));
+    universal.insert("id".into(), Value::Integer(0));
+    universal.insert(
+        "description".into(),
+        Value::String(
+            "Shared public data space for core, governance, and zero-knowledge lanes".to_owned(),
+        ),
+    );
+    universal.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
+    let mut catalog = vec![Value::Table(universal)];
 
     let mut extra_dataspaces = match sora_profile {
         Some(SoraProfile::Nexus) => vec![
@@ -1951,11 +1936,18 @@ fn localnet_lane_catalog(sora_profile: Option<SoraProfile>) -> Option<(i64, Vec<
                 1_i64,
                 "governance",
                 "Governance lane",
-                "governance",
+                "universal",
                 "public",
                 None,
             ),
-            (2_i64, "zk", "Zero-knowledge lane", "zk", "public", None),
+            (
+                2_i64,
+                "zk",
+                "Zero-knowledge lane",
+                "universal",
+                "public",
+                None,
+            ),
         ]
     } else {
         vec![
@@ -1971,7 +1963,7 @@ fn localnet_lane_catalog(sora_profile: Option<SoraProfile>) -> Option<(i64, Vec<
                 1_i64,
                 "governance",
                 "Governance & parliament traffic",
-                "governance",
+                "universal",
                 "restricted",
                 None,
             ),
@@ -1979,7 +1971,7 @@ fn localnet_lane_catalog(sora_profile: Option<SoraProfile>) -> Option<(i64, Vec<
                 2_i64,
                 "zk",
                 "Zero-knowledge attachments",
-                "zk",
+                "universal",
                 "restricted",
                 None,
             ),
@@ -2092,8 +2084,8 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Ta
 
     let rules = match sora_profile {
         Some(SoraProfile::Nexus) => vec![
-            rule(1, "governance", "instruction", "governance", None),
-            rule(2, "zk", "instruction", "smartcontract::deploy", None),
+            rule(1, "universal", "instruction", "governance", None),
+            rule(2, "universal", "instruction", "smartcontract::deploy", None),
             rule(
                 LOCALNET_PAYNET_ALIAS_LANE_INDEX,
                 "paynet",
@@ -2113,8 +2105,8 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Ta
             let spec = private_dataspace_spec(sora_profile)
                 .expect("dataspace profile must have a typed specification");
             let mut rules = vec![
-                rule(1, "governance", "instruction", "governance", None),
-                rule(2, "zk", "instruction", "smartcontract::deploy", None),
+                rule(1, "universal", "instruction", "governance", None),
+                rule(2, "universal", "instruction", "smartcontract::deploy", None),
             ];
             rules.extend(spec.account_routes.iter().map(|route| {
                 rule(
@@ -2146,7 +2138,7 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Ta
             rules.extend([
                 rule(
                     1,
-                    "governance",
+                    "universal",
                     "instruction",
                     "governance",
                     Some(
@@ -2155,7 +2147,7 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Ta
                 ),
                 rule(
                     2,
-                    "zk",
+                    "universal",
                     "instruction",
                     "smartcontract::deploy",
                     Some(
@@ -4165,7 +4157,10 @@ fn write_genesis(context: GenesisWriteContext<'_>) -> Result<HashOf<BlockHeader>
     let genesis = manifest.clone().with_chain_discriminant(chain_discriminant);
     let _chain_discriminant = Some(ChainDiscriminantGuard::enter(chain_discriminant));
     let json = norito::json::to_json_pretty(&genesis)?;
+    validate_genesis_manifest_json(json.as_bytes())
+        .wrap_err("generated genesis.json exceeds fixed resource bounds")?;
     fs::write(json_path, json).wrap_err("failed to write genesis.json")?;
+    drop(genesis);
     // Sign the exact persisted manifest. Custom JSON parameter payloads can have a different
     // textual key order before and after the manifest's JSON round trip; signing the reloaded
     // form keeps genesis.json and genesis.signed.nrt semantically and canonically aligned.
@@ -4186,9 +4181,20 @@ fn write_genesis(context: GenesisWriteContext<'_>) -> Result<HashOf<BlockHeader>
     let mut bound_json =
         norito::json::to_json_pretty(&bound_manifest).wrap_err("encode bound genesis manifest")?;
     bound_json.push('\n');
+    validate_genesis_manifest_json(bound_json.as_bytes())
+        .wrap_err("bound genesis.json exceeds fixed resource bounds")?;
     fs::write(json_path, bound_json).wrap_err("write bound genesis.json")?;
+    drop(bound_manifest);
     let expected_hash = block.0.hash();
     let framed = block.0.encode_wire().wrap_err("frame genesis block")?;
+    drop(block);
+    if framed.len() > SIGNED_GENESIS_MAX_BYTES_V1 {
+        return Err(eyre!(
+            "generated signed genesis body is {} bytes, exceeding the {}-byte first-release limit",
+            framed.len(),
+            SIGNED_GENESIS_MAX_BYTES_V1
+        ));
+    }
     let mut file = BufWriter::new(File::create(signed_path)?);
     file.write_all(&framed)?;
     Ok(expected_hash)
@@ -4199,10 +4205,8 @@ fn write_and_validate_genesis_expected_hash(
     signed_path: &Path,
     expected_hash: HashOf<BlockHeader>,
 ) -> Result<()> {
-    let signed = fs::read(signed_path)
-        .wrap_err_with(|| format!("read signed genesis body {}", signed_path.display()))?;
-    let decoded = iroha_data_model::block::decode_framed_signed_block(&signed)
-        .wrap_err("decode the generated signed genesis body")?;
+    let decoded = read_signed_genesis(signed_path)
+        .wrap_err("read and decode the generated signed genesis body")?;
     if decoded.hash() != expected_hash {
         return Err(eyre!(
             "generated signed genesis body hashes to {}, expected {}",
@@ -4924,30 +4928,10 @@ fn write_localnet_gitignore(out_dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-fn localnet_client_identity(
-    base_seed: Option<&[u8]>,
-    fresh_random_keys: bool,
-) -> Result<LocalnetClientIdentity> {
-    if fresh_random_keys {
-        let seed = base_seed.ok_or_else(|| {
-            eyre!("fresh localnet client generation requires process-local OS entropy")
-        })?;
-        let (public_key, private_key) = generate_account_key_pair(seed.into(), b"client-root")?;
-        return Ok(LocalnetClientIdentity {
-            account_id: AccountId::new(public_key.clone()),
-            public_key,
-            private_key: Zeroizing::new(private_key.to_string()),
-        });
-    }
-    let public_key = CLIENT_ACCOUNT_PUBLIC
-        .parse::<iroha_crypto::PublicKey>()
-        .expect("localnet client public key must parse");
-    Ok(LocalnetClientIdentity {
-        account_id: AccountId::new(public_key.clone()),
-        public_key,
-        private_key: Zeroizing::new(CLIENT_ACCOUNT_PRIVATE.to_owned()),
-    })
-}
+#[path = "localnet/client_identity_test_support.rs"]
+mod localnet_test_helpers;
+#[cfg(test)]
+use localnet_test_helpers::localnet_client_identity;
 
 fn localnet_client_account_id() -> AccountId {
     let public_key = CLIENT_ACCOUNT_PUBLIC
@@ -5190,12 +5174,15 @@ mod tests {
 
     use super::*;
 
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     #[test]
     fn localnet_uses_a_durable_fsync_policy() {
-        assert_eq!(
-            LOCALNET_KURA_FSYNC_MODE.parse::<FsyncMode>().unwrap(),
-            FsyncMode::Batched
-        );
+        assertion_rows! { assert_eq!( LOCALNET_KURA_FSYNC_MODE.parse::<FsyncMode>().unwrap(), FsyncMode::Batched ); }
         assert!("off".parse::<FsyncMode>().is_err());
     }
 
@@ -5217,10 +5204,7 @@ mod tests {
         let error = write_owner_only_localnet_file(&path, b"private_key = 'replacement'\n")
             .expect_err("owner-only writer must not overwrite an existing config");
         assert!(error.to_string().contains("create owner-only file"));
-        assert_eq!(
-            fs::read_to_string(path).expect("read preserved owner-only config"),
-            "private_key = 'secret'\n"
-        );
+        assertion_rows! { assert_eq!( fs::read_to_string(path).expect("read preserved owner-only config"), "private_key = 'secret'\n" ); }
     }
 
     #[test]
@@ -5246,40 +5230,15 @@ mod tests {
         let public_record = fs::read_to_string(&public_path).expect("read public key file");
         assert_eq!(public_record, format!("{public_key}\n"));
         let private_record = fs::read_to_string(&private_path).expect("read private key file");
-        assert_eq!(
-            private_record,
-            format!(
-                "{}\n",
-                private_key
-                    .try_to_multihash_string()
-                    .expect("canonical private key")
-            )
-        );
+        assertion_rows! { assert_eq!( private_record, format!( "{}\n", private_key .try_to_multihash_string() .expect("canonical private key") ) ); }
         let reconstructed = KeyPair::from_private_key(private_key.0.clone())
             .expect("derive public key from private file");
         assert_eq!(reconstructed.public_key(), &public_key);
 
         #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&private_path)
-                .expect("private key metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assertion_rows! { assert_eq!( fs::metadata(&private_path) .expect("private key metadata") .permissions() .mode() & 0o777, 0o600 ); }
 
-        assert!(
-            write_genesis_key_files(
-                &public_path,
-                &private_path,
-                &public_key,
-                &private_key,
-                false,
-            )
-            .is_err(),
-            "existing genesis key custody must never be overwritten"
-        );
+        assertion_rows! { assert!( write_genesis_key_files( &public_path, &private_path, &public_key, &private_key, false, ) .is_err(), "existing genesis key custody must never be overwritten" ); }
     }
 
     #[test]
@@ -5484,14 +5443,8 @@ mod tests {
                 .iter()
                 .map(Vec::len)
                 .collect::<Vec<_>>();
-            assert_eq!(
-                persisted_boundary_lengths, expected_boundary_lengths,
-                "persisted private genesis JSON must preserve every routing boundary"
-            );
-            assert!(
-                normalized.transactions.len() <= 16,
-                "persisted private genesis must remain within the protocol transaction limit"
-            );
+            assertion_rows! { assert_eq!( persisted_boundary_lengths, expected_boundary_lengths, "persisted private genesis JSON must preserve every routing boundary" ); }
+            assertion_rows! { assert!( normalized.transactions.len() <= 16, "persisted private genesis must remain within the protocol transaction limit" ); }
             let alias_setup_batches = normalized
                 .transactions
                 .iter()
@@ -5502,11 +5455,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                alias_setup_batches.len(),
-                1,
-                "private profile must emit exactly one declarative alias bootstrap transaction"
-            );
+            assertion_rows! { assert_eq!( alias_setup_batches.len(), 1, "private profile must emit exactly one declarative alias bootstrap transaction" ); }
             let (alias_setup_batch_index, alias_setup_batch) = alias_setup_batches[0];
             let private_dataspace = DataSpaceId::new(case.dataspace_id);
             let mut expected_intents = vec![AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
@@ -5527,11 +5476,7 @@ mod tests {
                 })
             }));
             let resource_count = expected_intents.len();
-            assert_eq!(
-                alias_setup_batch.len(),
-                resource_count.saturating_mul(3).saturating_add(2),
-                "private bootstrap must contain one account materialization, exact temporary grants, ensures, revokes, and one restricted-read grant"
-            );
+            assertion_rows! { assert_eq!( alias_setup_batch.len(), resource_count.saturating_mul(3).saturating_add(2), "private bootstrap must contain one account materialization, exact temporary grants, ensures, revokes, and one restricted-read grant" ); }
             let private_registration = alias_setup_batch[0]
                 .as_any()
                 .downcast_ref::<RegisterBox>()
@@ -5563,24 +5508,7 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                alias_setup_batch[1..resource_count.saturating_add(1)]
-                    .iter()
-                    .map(|instruction| {
-                        let grant = instruction
-                            .as_any()
-                            .downcast_ref::<GrantBox>()
-                            .expect("temporary authorization must use account grants");
-                        let GrantBox::Permission(grant) = grant else {
-                            panic!("temporary authorization must grant a permission");
-                        };
-                        assert_eq!(grant.destination(), &genesis_account_id);
-                        grant.object().clone()
-                    })
-                    .collect::<Vec<_>>(),
-                expected_temporary_permissions,
-                "genesis authority must receive only the exact temporary setup scopes"
-            );
+            assertion_rows! { assert_eq!( alias_setup_batch[1..resource_count.saturating_add(1)] .iter() .map(|instruction| { let grant = instruction .as_any() .downcast_ref::<GrantBox>() .expect("temporary authorization must use account grants"); let GrantBox::Permission(grant) = grant else { panic!("temporary authorization must grant a permission"); }; assert_eq!(grant.destination(), &genesis_account_id); grant.object().clone() }) .collect::<Vec<_>>(), expected_temporary_permissions, "genesis authority must receive only the exact temporary setup scopes" ); }
             let ensure_start = resource_count.saturating_add(1);
             let revoke_start = ensure_start.saturating_add(resource_count);
             let restricted_read_index = revoke_start.saturating_add(resource_count);
@@ -5594,44 +5522,12 @@ mod tests {
                         .expect("declarative setup vector must contain only EnsureAlias")
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                ensures
-                    .iter()
-                    .map(|ensure| ensure.intent.clone())
-                    .collect::<Vec<_>>(),
-                expected_intents,
-                "private setup intents must remain ordered dataspace then domains"
-            );
+            assertion_rows! { assert_eq!( ensures .iter() .map(|ensure| ensure.intent.clone()) .collect::<Vec<_>>(), expected_intents, "private setup intents must remain ordered dataspace then domains" ); }
             for ensure in &ensures {
                 assert_eq!(ensure.acquisition, AliasLeaseAcquisitionV1::new(1, None));
-                assert_eq!(
-                    ensure.quote_guard,
-                    AliasQuoteGuardV1 {
-                        expected_policy_version: LOCALNET_ALIAS_SETUP_POLICY_VERSION,
-                        expected_payment_asset: localnet_fee_asset_definition_id(),
-                        max_amount: payment_amount.clone(),
-                        valid_until_ms: u64::MAX,
-                    }
-                );
+                assertion_rows! { assert_eq!( ensure.quote_guard, AliasQuoteGuardV1 { expected_policy_version: LOCALNET_ALIAS_SETUP_POLICY_VERSION, expected_payment_asset: localnet_fee_asset_definition_id(), max_amount: payment_amount.clone(), valid_until_ms: u64::MAX, } ); }
             }
-            assert_eq!(
-                alias_setup_batch[revoke_start..restricted_read_index]
-                    .iter()
-                    .map(|instruction| {
-                        let revoke = instruction
-                            .as_any()
-                            .downcast_ref::<RevokeBox>()
-                            .expect("temporary setup scopes must be revoked");
-                        let RevokeBox::Permission(revoke) = revoke else {
-                            panic!("temporary setup cleanup must revoke a permission");
-                        };
-                        assert_eq!(revoke.destination(), &genesis_account_id);
-                        revoke.object().clone()
-                    })
-                    .collect::<Vec<_>>(),
-                expected_temporary_permissions,
-                "temporary setup scopes must be removed in their grant order"
-            );
+            assertion_rows! { assert_eq!( alias_setup_batch[revoke_start..restricted_read_index] .iter() .map(|instruction| { let revoke = instruction .as_any() .downcast_ref::<RevokeBox>() .expect("temporary setup scopes must be revoked"); let RevokeBox::Permission(revoke) = revoke else { panic!("temporary setup cleanup must revoke a permission"); }; assert_eq!(revoke.destination(), &genesis_account_id); revoke.object().clone() }) .collect::<Vec<_>>(), expected_temporary_permissions, "temporary setup scopes must be removed in their grant order" ); }
             let restricted_read_grant = alias_setup_batch[restricted_read_index]
                 .as_any()
                 .downcast_ref::<GrantBox>()
@@ -5679,16 +5575,7 @@ mod tests {
                     scope: AccountAliasPermissionScope::Domain(domain),
                 }));
             }
-            assert_eq!(
-                ensures
-                    .iter()
-                    .flat_map(|ensure| {
-                        iroha_core::alias_setup::exact_alias_permission_bundle(&ensure.intent)
-                    })
-                    .collect::<Vec<_>>(),
-                expected_private_permissions,
-                "EnsureAlias must derive the exact manage/delegate/resolve owner bundle"
-            );
+            assertion_rows! { assert_eq!( ensures .iter() .flat_map(|ensure| { iroha_core::alias_setup::exact_alias_permission_bundle(&ensure.intent) }) .collect::<Vec<_>>(), expected_private_permissions, "EnsureAlias must derive the exact manage/delegate/resolve owner bundle" ); }
 
             let observed_permissions = manifest
                 .instructions()
@@ -5711,20 +5598,13 @@ mod tests {
                 .iter()
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            assert_eq!(
-                observed_permission_inventory.len(),
-                observed_permissions.len(),
-                "direct private-profile permissions must be unique in staged genesis"
-            );
+            assertion_rows! { assert_eq!( observed_permission_inventory.len(), observed_permissions.len(), "direct private-profile permissions must be unique in staged genesis" ); }
             let expected_direct_permissions = vec![
                 expected_universal_permissions[0].clone(),
                 restricted_read_permission.clone(),
                 expected_universal_permissions[1].clone(),
             ];
-            assert_eq!(
-                observed_permissions, expected_direct_permissions,
-                "direct grants must contain the universal ancillary permissions and one private restricted-read capability"
-            );
+            assertion_rows! { assert_eq!( observed_permissions, expected_direct_permissions, "direct grants must contain the universal ancillary permissions and one private restricted-read capability" ); }
 
             let observed_restricted_read_grants = manifest
                 .instructions()
@@ -5738,14 +5618,7 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                observed_restricted_read_grants,
-                vec![(
-                    client_account_id.clone(),
-                    restricted_read_permission.clone(),
-                )],
-                "fresh private genesis must materialize one exact direct read grant in the private execution world"
-            );
+            assertion_rows! { assert_eq!( observed_restricted_read_grants, vec![( client_account_id.clone(), restricted_read_permission.clone(), )], "fresh private genesis must materialize one exact direct read grant in the private execution world" ); }
 
             let expected_reader_role_id =
                 crate::genesis::private_dataspace_reader_role_id(case.alias, private_dataspace);
@@ -5758,32 +5631,16 @@ mod tests {
                 })
                 .filter(|role| role.inner().id == expected_reader_role_id)
                 .collect::<Vec<_>>();
-            assert_eq!(
-                observed_reader_roles.len(),
-                1,
-                "fresh private genesis must register exactly one deterministic ingress reader role"
-            );
+            assertion_rows! { assert_eq!( observed_reader_roles.len(), 1, "fresh private genesis must register exactly one deterministic ingress reader role" ); }
             let reader_role = observed_reader_roles[0];
             assert_eq!(reader_role.grant_to(), &client_account_id);
-            assert_eq!(
-                reader_role
-                    .inner()
-                    .permissions()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                vec![restricted_read_permission.clone()],
-                "the ingress role must hold only the exact restricted-dataspace read capability"
-            );
+            assertion_rows! { assert_eq!( reader_role .inner() .permissions() .cloned() .collect::<Vec<_>>(), vec![restricted_read_permission.clone()], "the ingress role must hold only the exact restricted-dataspace read capability" ); }
 
             let universal_permission_batch = normalized
                 .transactions
                 .get(alias_setup_batch_index.saturating_add(1))
                 .expect("alias bootstrap must be followed by its universal ingress transaction");
-            assert_eq!(
-                universal_permission_batch.len(),
-                expected_universal_permissions.len(),
-                "the universal ingress transaction must contain one reader role plus the missing deduplicated ancillary grants"
-            );
+            assertion_rows! { assert_eq!( universal_permission_batch.len(), expected_universal_permissions.len(), "the universal ingress transaction must contain one reader role plus the missing deduplicated ancillary grants" ); }
             let RegisterBox::Role(universal_reader_role) = universal_permission_batch[0]
                 .as_any()
                 .downcast_ref::<RegisterBox>()
@@ -5791,41 +5648,10 @@ mod tests {
             else {
                 panic!("universal ingress transaction must start with role registration");
             };
-            assert_eq!(
-                universal_reader_role.object().inner().id,
-                expected_reader_role_id
-            );
-            assert_eq!(
-                universal_reader_role.object().grant_to(),
-                &client_account_id
-            );
-            assert_eq!(
-                universal_reader_role
-                    .object()
-                    .inner()
-                    .permissions()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                vec![restricted_read_permission]
-            );
-            assert_eq!(
-                universal_permission_batch[1..]
-                    .iter()
-                    .map(|instruction| {
-                        let grant = instruction
-                            .as_any()
-                            .downcast_ref::<GrantBox>()
-                            .expect("universal ingress transaction must contain only grants after its role");
-                        let GrantBox::Permission(grant) = grant else {
-                            panic!("universal ingress transaction must contain account grants after its role");
-                        };
-                        assert_eq!(grant.destination(), &client_account_id);
-                        grant.object().clone()
-                    })
-                    .collect::<Vec<_>>(),
-                expected_universal_permissions[1..].to_vec(),
-                "the existing universal manage grant must remain deduplicated while missing grants preserve order"
-            );
+            assertion_rows! { assert_eq!( universal_reader_role.object().inner().id, expected_reader_role_id ); }
+            assertion_rows! { assert_eq!( universal_reader_role.object().grant_to(), &client_account_id ); }
+            assertion_rows! { assert_eq!( universal_reader_role .object() .inner() .permissions() .cloned() .collect::<Vec<_>>(), vec![restricted_read_permission] ); }
+            assertion_rows! { assert_eq!( universal_permission_batch[1..] .iter() .map(|instruction| { let grant = instruction .as_any() .downcast_ref::<GrantBox>() .expect("universal ingress transaction must contain only grants after its role"); let GrantBox::Permission(grant) = grant else { panic!("universal ingress transaction must contain account grants after its role"); }; assert_eq!(grant.destination(), &client_account_id); grant.object().clone() }) .collect::<Vec<_>>(), expected_universal_permissions[1..].to_vec(), "the existing universal manage grant must remain deduplicated while missing grants preserve order" ); }
             let forbidden_domains = case
                 .domains
                 .iter()
@@ -5834,20 +5660,7 @@ mod tests {
                         .expect("static private-profile domain must parse")
                 })
                 .collect::<BTreeSet<_>>();
-            assert!(
-                !manifest.instructions().any(|instruction| {
-                    instruction
-                        .as_any()
-                        .downcast_ref::<RegisterBox>()
-                        .is_some_and(|register| match register {
-                            RegisterBox::Domain(register) => {
-                                forbidden_domains.contains(&register.object().id)
-                            }
-                            _ => false,
-                        })
-                }),
-                "private-profile app domains must be created only by declarative EnsureAlias execution"
-            );
+            assertion_rows! { assert!( !manifest.instructions().any(|instruction| { instruction .as_any() .downcast_ref::<RegisterBox>() .is_some_and(|register| match register { RegisterBox::Domain(register) => { forbidden_domains.contains(&register.object().id) } _ => false, }) }), "private-profile app domains must be created only by declarative EnsureAlias execution" ); }
         }
     }
 
@@ -5880,10 +5693,7 @@ mod tests {
             });
             let signed = fs::read(opts.out_dir.join("genesis.signed.nrt"))
                 .expect("read staged and signed private genesis");
-            assert!(
-                !signed.is_empty(),
-                "{alias} staged genesis signer must emit a framed block"
-            );
+            assertion_rows! { assert!( !signed.is_empty(), "{alias} staged genesis signer must emit a framed block" ); }
         }
     }
 
@@ -6045,10 +5855,7 @@ mod tests {
                     )
                 })
         });
-        assert!(
-            has_definition,
-            "localnet must register requested asset definitions"
-        );
+        assertion_rows! { assert!( has_definition, "localnet must register requested asset definitions" ); }
 
         let has_owner_transfer = manifest.instructions().any(|instruction| {
             instruction
@@ -6062,10 +5869,7 @@ mod tests {
                     _ => false,
                 })
         });
-        assert!(
-            has_owner_transfer,
-            "requested asset definition ownership must transfer to the generated client signer"
-        );
+        assertion_rows! { assert!( has_owner_transfer, "requested asset definition ownership must transfer to the generated client signer" ); }
 
         let has_initial_mint = manifest.instructions().any(|instruction| {
             instruction
@@ -6076,10 +5880,7 @@ mod tests {
                     _ => false,
                 })
         });
-        assert!(
-            has_initial_mint,
-            "requested asset definitions must mint an initial reserve to the generated client signer"
-        );
+        assertion_rows! { assert!( has_initial_mint, "requested asset definitions must mint an initial reserve to the generated client signer" ); }
     }
 
     #[test]
@@ -6130,10 +5931,7 @@ mod tests {
                     )
                 })
         });
-        assert!(
-            has_definition,
-            "localnet must register the built-in asset used by universal Kagemusha protocols"
-        );
+        assertion_rows! { assert!( has_definition, "localnet must register the built-in asset used by universal Kagemusha protocols" ); }
 
         let has_alias_binding = manifest.instructions().any(|instruction| {
             instruction
@@ -6144,10 +5942,7 @@ mod tests {
                         && set_alias.alias().as_ref() == Some(&kagemusha_alias)
                 })
         });
-        assert!(
-            has_alias_binding,
-            "localnet must bind the built-in Kagemusha asset alias"
-        );
+        assertion_rows! { assert!( has_alias_binding, "localnet must bind the built-in Kagemusha asset alias" ); }
 
         let has_initial_mint = manifest.instructions().any(|instruction| {
             instruction
@@ -6160,10 +5955,7 @@ mod tests {
                     _ => false,
                 })
         });
-        assert!(
-            has_initial_mint,
-            "localnet must mint the built-in Kagemusha asset to the client signer"
-        );
+        assertion_rows! { assert!( has_initial_mint, "localnet must mint the built-in Kagemusha asset to the client signer" ); }
 
         let has_owner_transfer = manifest.instructions().any(|instruction| {
             instruction
@@ -6177,10 +5969,7 @@ mod tests {
                     _ => false,
                 })
         });
-        assert!(
-            has_owner_transfer,
-            "localnet must transfer Kagemusha asset ownership to the client signer"
-        );
+        assertion_rows! { assert!( has_owner_transfer, "localnet must transfer Kagemusha asset ownership to the client signer" ); }
 
         let mut has_alias_manage = false;
         let mut has_manifest_publish = false;
@@ -6227,40 +6016,19 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(
-            has_alias_manage,
-            "localnet client signer must be able to manage account aliases for onboarding"
-        );
-        assert!(
-            has_manifest_publish,
-            "localnet client signer must be able to publish onboarding manifests"
-        );
-        assert_eq!(
-            manage_offline_escrow_grants, expected_explicit_manage_offline_escrow_grants,
-            "localnet must only emit an explicit CanManageOfflineEscrow grant when the client signer is not Alice"
-        );
-        assert_eq!(
-            total_manage_offline_escrow_grants, expected_explicit_manage_offline_escrow_grants,
-            "localnet genesis must not emit duplicate explicit CanManageOfflineEscrow grants"
-        );
-        assert_eq!(
-            genesis_manage_verifying_keys_grants, 1,
-            "localnet genesis must grant CanManageVerifyingKeys to the genesis signer exactly once"
-        );
-        assert_eq!(
-            client_manage_verifying_keys_grants, 1,
-            "localnet genesis must grant CanManageVerifyingKeys to the maintenance client signer exactly once"
-        );
+        assertion_rows! { assert!( has_alias_manage, "localnet client signer must be able to manage account aliases for onboarding" ); }
+        assertion_rows! { assert!( has_manifest_publish, "localnet client signer must be able to publish onboarding manifests" ); }
+        assertion_rows! { assert_eq!( manage_offline_escrow_grants, expected_explicit_manage_offline_escrow_grants, "localnet must only emit an explicit CanManageOfflineEscrow grant when the client signer is not Alice" ); }
+        assertion_rows! { assert_eq!( total_manage_offline_escrow_grants, expected_explicit_manage_offline_escrow_grants, "localnet genesis must not emit duplicate explicit CanManageOfflineEscrow grants" ); }
+        assertion_rows! { assert_eq!( genesis_manage_verifying_keys_grants, 1, "localnet genesis must grant CanManageVerifyingKeys to the genesis signer exactly once" ); }
+        assertion_rows! { assert_eq!( client_manage_verifying_keys_grants, 1, "localnet genesis must grant CanManageVerifyingKeys to the maintenance client signer exactly once" ); }
         let expected_total_manage_verifying_keys_grants = if client_account_id == genesis_account_id
         {
             1
         } else {
             2
         };
-        assert_eq!(
-            total_manage_verifying_keys_grants, expected_total_manage_verifying_keys_grants,
-            "localnet genesis must not emit duplicate CanManageVerifyingKeys grants"
-        );
+        assertion_rows! { assert_eq!( total_manage_verifying_keys_grants, expected_total_manage_verifying_keys_grants, "localnet genesis must not emit duplicate CanManageVerifyingKeys grants" ); }
     }
 
     #[test]
@@ -6297,10 +6065,7 @@ mod tests {
             .filter(|grant_permission| grant_permission.object().name() == "CanManageOfflineEscrow")
             .count();
 
-        assert_eq!(
-            offline_escrow_grants, expected_explicit_manage_offline_escrow_grants,
-            "permissioned localnet genesis must not duplicate the offline escrow manager grant and must skip the redundant Alice bootstrap grant"
-        );
+        assertion_rows! { assert_eq!( offline_escrow_grants, expected_explicit_manage_offline_escrow_grants, "permissioned localnet genesis must not duplicate the offline escrow manager grant and must skip the redundant Alice bootstrap grant" ); }
     }
 
     #[test]
@@ -6356,10 +6121,7 @@ mod tests {
             .and_then(|torii| torii.get("account_onboarding"))
             .and_then(toml::Value::as_table)
             .expect("torii.account_onboarding table");
-        assert_eq!(
-            onboarding.get("authority").and_then(toml::Value::as_str),
-            Some(onboarding_account_id.as_str())
-        );
+        assertion_rows! { assert_eq!( onboarding.get("authority").and_then(toml::Value::as_str), Some(onboarding_account_id.as_str()) ); }
         assert_ne!(onboarding_identity.account_id, operator.account_id);
         assert!(onboarding.get("enabled").is_none());
         assert!(onboarding.get("private_key").is_none());
@@ -6368,43 +6130,26 @@ mod tests {
             .and_then(toml::Value::as_str)
             .map(PathBuf::from)
             .expect("runtime-only signer key path");
-        assert_eq!(
-            signer_path,
-            temp.path()
-                .canonicalize()
-                .expect("canonical temp dir")
-                .join(LOCALNET_RUNTIME_DIRECTORY)
-                .join(LOCALNET_ONBOARDING_SIGNER_KEY_FILE)
-        );
+        assertion_rows! { assert_eq!( signer_path, temp.path() .canonicalize() .expect("canonical temp dir") .join(LOCALNET_RUNTIME_DIRECTORY) .join(LOCALNET_ONBOARDING_SIGNER_KEY_FILE) ); }
         let credentials = onboarding
             .get("credentials")
             .and_then(toml::Value::as_array)
             .expect("onboarding credentials");
         assert_eq!(credentials.len(), 1);
         let credential = credentials[0].as_table().expect("credential table");
-        assert_eq!(
-            credential.get("id").and_then(toml::Value::as_str),
-            Some(LOCALNET_ONBOARDING_CREDENTIAL_ID)
-        );
+        assertion_rows! { assert_eq!( credential.get("id").and_then(toml::Value::as_str), Some(LOCALNET_ONBOARDING_CREDENTIAL_ID) ); }
         let scope = credential
             .get("scope")
             .and_then(toml::Value::as_table)
             .expect("credential scope");
-        assert_eq!(
-            scope.get("domain").and_then(toml::Value::as_str),
-            Some(CLIENT_ACCOUNT_DOMAIN)
-        );
+        assertion_rows! { assert_eq!( scope.get("domain").and_then(toml::Value::as_str), Some(CLIENT_ACCOUNT_DOMAIN) ); }
         let raw_token = fs::read_to_string(
             temp.path()
                 .join(LOCALNET_RUNTIME_DIRECTORY)
                 .join(LOCALNET_ONBOARDING_TOKEN_FILE),
         )
         .expect("read runtime-only onboarding token");
-        assert_eq!(
-            raw_token,
-            raw_token.trim_end(),
-            "the runtime token file must contain only the exact header credential"
-        );
+        assertion_rows! { assert_eq!( raw_token, raw_token.trim_end(), "the runtime token file must contain only the exact header credential" ); }
         assert!(!peer_config_text.contains(&raw_token));
         assert!(!peer_config_text.contains(operator.private_key.as_str()));
         assert!(!peer_config_text.contains(onboarding_identity.private_key.as_str()));
@@ -6425,10 +6170,7 @@ mod tests {
         assert!(command_output.contains("onboarding_token_file:"));
         assert!(command_output.contains("alias_setup_intent:"));
         let expected_digest = format!("blake3:{}", blake3::hash(raw_token.as_bytes()).to_hex());
-        assert_eq!(
-            credential.get("token_hash").and_then(toml::Value::as_str),
-            Some(expected_digest.as_str())
-        );
+        assertion_rows! { assert_eq!( credential.get("token_hash").and_then(toml::Value::as_str), Some(expected_digest.as_str()) ); }
         let configured_program = onboarding
             .get("fee_sponsor_program_id")
             .and_then(toml::Value::as_str)
@@ -6439,10 +6181,7 @@ mod tests {
         let (genesis_public_key, _) =
             generate_genesis_key_pair(opts.seed.as_deref().map(str::as_bytes), GENESIS_SEED)
                 .expect("derive expected genesis sponsor");
-        assert_eq!(
-            configured_program,
-            localnet_fee_sponsor_program_id(&AccountId::new(genesis_public_key))
-        );
+        assertion_rows! { assert_eq!( configured_program, localnet_fee_sponsor_program_id(&AccountId::new(genesis_public_key)) ); }
         let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
             .expect("parse generated genesis");
         let setup_transaction = manifest
@@ -6461,18 +6200,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(setup_instructions.len(), 3);
-        assert!(matches!(
-            &setup_instructions[0].intent,
-            AliasIntentV1::Dataspace(_)
-        ));
-        assert!(matches!(
-            &setup_instructions[1].intent,
-            AliasIntentV1::Domain(_)
-        ));
-        assert!(matches!(
-            &setup_instructions[2].intent,
-            AliasIntentV1::AccountAlias(_)
-        ));
+        assertion_rows! { assert!(matches!( &setup_instructions[0].intent, AliasIntentV1::Dataspace(_) )); }
+        assertion_rows! { assert!(matches!( &setup_instructions[1].intent, AliasIntentV1::Domain(_) )); }
+        assertion_rows! { assert!(matches!( &setup_instructions[2].intent, AliasIntentV1::AccountAlias(_) )); }
         let setup_intent_json =
             fs::read_to_string(temp.path().join(LOCALNET_ALIAS_SETUP_INTENT_FILE))
                 .expect("read secret-free setup intent");
@@ -6482,12 +6212,7 @@ mod tests {
             norito::json::from_str(&setup_intent_json).expect("parse generated setup intent");
         assert_eq!(setup_request.intents, setup_instructions);
         let registrations = BootstrapRegistrations::from_manifest(&manifest);
-        assert!(
-            registrations
-                .accounts
-                .contains(&onboarding_identity.account_id),
-            "onboarding signer must exist before Torii starts"
-        );
+        assertion_rows! { assert!( registrations .accounts .contains(&onboarding_identity.account_id), "onboarding signer must exist before Torii starts" ); }
         let domain = DomainId::parse_fully_qualified(CLIENT_ACCOUNT_DOMAIN)
             .expect("local onboarding domain");
         let expected_onboarding_permissions = BTreeSet::from([
@@ -6515,33 +6240,15 @@ mod tests {
             .filter(|grant| grant.destination() == &onboarding_identity.account_id)
             .map(|grant| grant.object().clone())
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            actual_onboarding_permissions, expected_onboarding_permissions,
-            "generated onboarding must use only exact execution capabilities"
-        );
+        assertion_rows! { assert_eq!( actual_onboarding_permissions, expected_onboarding_permissions, "generated onboarding must use only exact execution capabilities" ); }
         let onboarding_fee_asset = AssetId::new(
             localnet_fee_asset_definition_id(),
             onboarding_identity.account_id.clone(),
         );
-        assert!(manifest.instructions().any(|instruction| {
-            instruction
-                .as_any()
-                .downcast_ref::<MintBox>()
-                .is_some_and(|mint| match mint {
-                    MintBox::Asset(mint) => mint.destination() == &onboarding_fee_asset,
-                    _ => false,
-                })
-        }));
+        assertion_rows! { assert!(manifest.instructions().any(|instruction| { instruction .as_any() .downcast_ref::<MintBox>() .is_some_and(|mint| match mint { MintBox::Asset(mint) => mint.destination() == &onboarding_fee_asset, _ => false, }) })); }
         assert!(onboarding.get("fee_sponsor_account").is_none());
         assert!(onboarding.get("fee_sponsor_policy").is_none());
-        assert_eq!(
-            fs::read_to_string(temp.path().join(".gitignore")).expect("protective ignore file"),
-            concat!(
-                "# Kagami localnets contain private signing material and runtime tokens.\n",
-                "*\n",
-                "!.gitignore\n",
-            )
-        );
+        assertion_rows! { assert_eq!( fs::read_to_string(temp.path().join(".gitignore")).expect("protective ignore file"), concat!( "# Kagami localnets contain private signing material and runtime tokens.\n", "*\n", "!.gitignore\n", ) ); }
 
         #[cfg(unix)]
         {
@@ -6549,53 +6256,27 @@ mod tests {
                 let metadata = fs::symlink_metadata(path).expect("private tree entry metadata");
                 let relative = path.strip_prefix(root).expect("entry below localnet root");
                 if metadata.is_dir() {
-                    assert_eq!(
-                        metadata.permissions().mode() & 0o777,
-                        0o700,
-                        "private directory must be owner-only: {}",
-                        relative.display()
-                    );
+                    assertion_rows! { assert_eq!( metadata.permissions().mode() & 0o777, 0o700, "private directory must be owner-only: {}", relative.display() ); }
                     for entry in fs::read_dir(path).expect("read private localnet directory") {
                         let entry = entry.expect("read private localnet entry");
                         assert_private_tree_modes(root, &entry.path());
                     }
                     return;
                 }
-                assert!(
-                    metadata.is_file(),
-                    "fresh localnet must not contain special entries: {}",
-                    relative.display()
-                );
-                assert_eq!(
-                    metadata.nlink(),
-                    1,
-                    "fresh localnet files must be single-link: {}",
-                    relative.display()
-                );
+                assertion_rows! { assert!( metadata.is_file(), "fresh localnet must not contain special entries: {}", relative.display() ); }
+                assertion_rows! { assert_eq!( metadata.nlink(), 1, "fresh localnet files must be single-link: {}", relative.display() ); }
                 let expected_mode = if matches!(relative.to_str(), Some("start.sh" | "stop.sh")) {
                     0o700
                 } else {
                     0o600
                 };
-                assert_eq!(
-                    metadata.permissions().mode() & 0o777,
-                    expected_mode,
-                    "fresh localnet entry has the wrong custody mode: {}",
-                    relative.display()
-                );
+                assertion_rows! { assert_eq!( metadata.permissions().mode() & 0o777, expected_mode, "fresh localnet entry has the wrong custody mode: {}", relative.display() ); }
             }
 
             assert_private_tree_modes(temp.path(), temp.path());
         }
 
-        assert_eq!(
-            peer_cfg
-                .get("settlement")
-                .and_then(toml::Value::as_table)
-                .and_then(|settlement| settlement.get("offline")),
-            None,
-            "offline protocol support is universal and must not be represented as a localnet opt-in"
-        );
+        assertion_rows! { assert_eq!( peer_cfg .get("settlement") .and_then(toml::Value::as_table) .and_then(|settlement| settlement.get("offline")), None, "offline protocol support is universal and must not be represented as a localnet opt-in" ); }
     }
 
     #[test]
@@ -6625,22 +6306,10 @@ mod tests {
                 .expect("read generated peer config"),
         )
         .expect("parse peer config");
-        assert!(
-            peer_cfg.get("public_key").is_some(),
-            "public_key is required"
-        );
-        assert!(
-            peer_cfg.get("private_key").is_some(),
-            "private_key is required"
-        );
-        assert!(
-            peer_cfg.get("soranet_transport_public_key").is_some(),
-            "soranet_transport_public_key is required"
-        );
-        assert!(
-            peer_cfg.get("soranet_transport_private_key").is_some(),
-            "soranet_transport_private_key is required"
-        );
+        assertion_rows! { assert!( peer_cfg.get("public_key").is_some(), "public_key is required" ); }
+        assertion_rows! { assert!( peer_cfg.get("private_key").is_some(), "private_key is required" ); }
+        assertion_rows! { assert!( peer_cfg.get("soranet_transport_public_key").is_some(), "soranet_transport_public_key is required" ); }
+        assertion_rows! { assert!( peer_cfg.get("soranet_transport_private_key").is_some(), "soranet_transport_private_key is required" ); }
         assert!(peer_cfg.get("genesis").is_some(), "genesis is required");
 
         let network = peer_cfg
@@ -6662,10 +6331,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label} is required"));
             let body =
                 literal::parse("addr", literal).unwrap_or_else(|err| panic!("{label}: {err}"));
-            assert!(
-                body.contains(':'),
-                "expected host:port in {label}, got {body}"
-            );
+            assertion_rows! { assert!( body.contains(':'), "expected host:port in {label}, got {body}" ); }
         }
     }
 
@@ -6682,33 +6348,13 @@ mod tests {
                 peer.soranet_transport_private_key.0.clone(),
             )
             .expect("generated SoraNet transport key pair must match");
-            assert_eq!(
-                peer.soranet_transport_public_key
-                    .try_algorithm()
-                    .expect("transport public-key algorithm"),
-                iroha_crypto::Algorithm::Ed25519
-            );
+            assertion_rows! { assert_eq!( peer.soranet_transport_public_key .try_algorithm() .expect("transport public-key algorithm"), iroha_crypto::Algorithm::Ed25519 ); }
             assert_ne!(peer.soranet_transport_public_key, peer.public_key);
-            assert_ne!(
-                peer.soranet_transport_public_key.to_string(),
-                STREAM_ID_PUBLIC
-            );
-            assert_ne!(
-                peer.soranet_transport_private_key.to_string(),
-                STREAM_ID_PRIVATE
-            );
-            assert_eq!(
-                peer.soranet_transport_public_key,
-                replay_peer.soranet_transport_public_key
-            );
-            assert_eq!(
-                peer.soranet_transport_private_key.to_string(),
-                replay_peer.soranet_transport_private_key.to_string()
-            );
-            assert!(
-                transport_public_keys.insert(peer.soranet_transport_public_key.clone()),
-                "each localnet peer must receive a unique SoraNet transport identity"
-            );
+            assertion_rows! { assert_ne!( peer.soranet_transport_public_key.to_string(), STREAM_ID_PUBLIC ); }
+            assertion_rows! { assert_ne!( peer.soranet_transport_private_key.to_string(), STREAM_ID_PRIVATE ); }
+            assertion_rows! { assert_eq!( peer.soranet_transport_public_key, replay_peer.soranet_transport_public_key ); }
+            assertion_rows! { assert_eq!( peer.soranet_transport_private_key.to_string(), replay_peer.soranet_transport_private_key.to_string() ); }
+            assertion_rows! { assert!( transport_public_keys.insert(peer.soranet_transport_public_key.clone()), "each localnet peer must receive a unique SoraNet transport identity" ); }
         }
     }
 
@@ -6744,13 +6390,7 @@ mod tests {
             .and_then(|crypto| crypto.get("allowed_signing"))
             .and_then(|value| value.as_array())
             .expect("crypto.allowed_signing should be set for NPoS localnet");
-        assert!(
-            allowed
-                .iter()
-                .filter_map(|value| value.as_str())
-                .any(|value| value.eq_ignore_ascii_case("bls_normal")),
-            "allowed_signing must include bls_normal for NPoS localnet"
-        );
+        assertion_rows! { assert!( allowed .iter() .filter_map(|value| value.as_str()) .any(|value| value.eq_ignore_ascii_case("bls_normal")), "allowed_signing must include bls_normal for NPoS localnet" ); }
     }
 
     #[test]
@@ -6777,21 +6417,12 @@ mod tests {
 
         let manifest = localnet_genesis_for_opts(&opts);
         let crypto = manifest.crypto();
-        assert!(
-            crypto
-                .allowed_signing
-                .iter()
-                .any(|algo| matches!(algo, iroha_crypto::Algorithm::BlsNormal)),
-            "genesis allowed_signing must include bls_normal for NPoS localnet"
-        );
+        assertion_rows! { assert!( crypto .allowed_signing .iter() .any(|algo| matches!(algo, iroha_crypto::Algorithm::BlsNormal)), "genesis allowed_signing must include bls_normal for NPoS localnet" ); }
         let bls_curve = iroha_data_model::account::curve::CurveId::try_from_algorithm(
             iroha_crypto::Algorithm::BlsNormal,
         )
         .expect("bls curve id");
-        assert!(
-            crypto.allowed_curve_ids.contains(&bls_curve.as_u8()),
-            "genesis allowed_curve_ids must include bls_normal for NPoS localnet"
-        );
+        assertion_rows! { assert!( crypto.allowed_curve_ids.contains(&bls_curve.as_u8()), "genesis allowed_curve_ids must include bls_normal for NPoS localnet" ); }
     }
 
     #[test]
@@ -6877,18 +6508,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(internal_trust, LOCALNET_INTERNAL_API_TRUSTED_CIDRS);
 
-        assert_eq!(
-            peer_cfg
-                .get("torii")
-                .and_then(toml::Value::as_table)
-                .and_then(|torii| torii.get("max_content_len"))
-                .and_then(toml::Value::as_integer),
-            Some(
-                i64::try_from(LOCALNET_TORII_MAX_CONTENT_LEN)
-                    .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64")
-            ),
-            "localnet configs should pin the resolved Torii body-cap default explicitly"
-        );
+        assertion_rows! { assert_eq!( peer_cfg .get("torii") .and_then(toml::Value::as_table) .and_then(|torii| torii.get("max_content_len")) .and_then(toml::Value::as_integer), Some( i64::try_from(LOCALNET_TORII_MAX_CONTENT_LEN) .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64") ), "localnet configs should pin the resolved Torii body-cap default explicitly" ); }
 
         let telemetry_enabled = peer_cfg
             .get("telemetry_enabled")
@@ -6936,45 +6556,15 @@ mod tests {
             .and_then(|torii| torii.get("mcp"))
             .and_then(toml::Value::as_table)
             .expect("torii.mcp table");
-        assert_eq!(
-            peer_cfg
-                .get("torii")
-                .and_then(toml::Value::as_table)
-                .and_then(|torii| torii.get("max_content_len"))
-                .and_then(toml::Value::as_integer),
-            Some(
-                i64::try_from(LOCALNET_TORII_MAX_CONTENT_LEN)
-                    .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64")
-            ),
-            "Sora-profile localnet should pin the resolved Torii body-cap default explicitly"
-        );
-        assert_eq!(
-            mcp.get("enabled").and_then(toml::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            mcp.get("profile").and_then(toml::Value::as_str),
-            Some("writer")
-        );
+        assertion_rows! { assert_eq!( peer_cfg .get("torii") .and_then(toml::Value::as_table) .and_then(|torii| torii.get("max_content_len")) .and_then(toml::Value::as_integer), Some( i64::try_from(LOCALNET_TORII_MAX_CONTENT_LEN) .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64") ), "Sora-profile localnet should pin the resolved Torii body-cap default explicitly" ); }
+        assertion_rows! { assert_eq!( mcp.get("enabled").and_then(toml::Value::as_bool), Some(true) ); }
+        assertion_rows! { assert_eq!( mcp.get("profile").and_then(toml::Value::as_str), Some("writer") ); }
         let network = peer_cfg
             .get("network")
             .and_then(toml::Value::as_table)
             .expect("network table");
-        assert_eq!(
-            network
-                .get("max_frame_bytes_tx_gossip")
-                .and_then(toml::Value::as_integer),
-            Some(
-                i64::try_from(LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS)
-                    .expect("LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS fits i64")
-            ),
-            "sora-profile localnet should raise tx gossip frame cap for large public writes"
-        );
-        assert_eq!(
-            mcp.get("expose_operator_routes")
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
+        assertion_rows! { assert_eq!( network .get("max_frame_bytes_tx_gossip") .and_then(toml::Value::as_integer), Some( i64::try_from(LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS) .expect("LOCALNET_MAX_FRAME_BYTES_TX_GOSSIP_NEXUS fits i64") ), "sora-profile localnet should raise tx gossip frame cap for large public writes" ); }
+        assertion_rows! { assert_eq!( mcp.get("expose_operator_routes") .and_then(toml::Value::as_bool), Some(false) ); }
         let allow_prefixes = mcp
             .get("allow_tool_prefixes")
             .and_then(toml::Value::as_array)
@@ -7141,10 +6731,7 @@ mod tests {
             localnet_tx_gossip_overrides(LOCALNET_PIPELINE_TIME_MS).expect("fast pipeline");
         assert_eq!(overrides.period_ms, LOCALNET_TX_GOSSIP_PERIOD_FAST_MS);
         assert_eq!(overrides.resend_ticks, LOCALNET_TX_GOSSIP_RESEND_TICKS_FAST);
-        assert!(
-            localnet_tx_gossip_overrides(LOCALNET_PIPELINE_TIME_MS + 1).is_none(),
-            "slow pipelines should keep default tx gossip cadence"
-        );
+        assertion_rows! { assert!( localnet_tx_gossip_overrides(LOCALNET_PIPELINE_TIME_MS + 1).is_none(), "slow pipelines should keep default tx gossip cadence" ); }
     }
 
     #[test]
@@ -7171,43 +6758,21 @@ mod tests {
 
         let source = TomlSource::from_file(temp.path().join("peer0.toml")).expect("read config");
         let parsed = actual::Root::from_toml_source(source).expect("config should parse");
-        assert_eq!(
-            parsed.queue.capacity.get(),
-            LOCALNET_PERF_QUEUE_CAPACITY,
-            "perf localnet should keep the fixed queue allocation bounded"
-        );
-        assert_eq!(
-            parsed.queue.capacity_per_user.get(),
-            LOCALNET_PERF_QUEUE_CAPACITY,
-            "perf localnet per-user capacity should match the bounded queue capacity"
-        );
-        assert_eq!(
-            parsed.torii.api_high_load_tx_threshold,
-            Some(LOCALNET_PERF_QUEUE_CAPACITY),
-            "perf localnet should expose backpressure at the bounded queue capacity"
-        );
-        assert_eq!(
-            parsed.sumeragi.block.max_transactions.get(),
-            LOCALNET_PERF_RUNTIME_BLOCK_MAX_TRANSACTIONS,
-            "perf localnet should cap runtime proposal assembly below the semantic block max"
-        );
+        assertion_rows! { assert_eq!( parsed.queue.capacity.get(), LOCALNET_PERF_QUEUE_CAPACITY, "perf localnet should keep the fixed queue allocation bounded" ); }
+        assertion_rows! { assert_eq!( parsed.queue.capacity_per_user.get(), LOCALNET_PERF_QUEUE_CAPACITY, "perf localnet per-user capacity should match the bounded queue capacity" ); }
+        assertion_rows! { assert_eq!( parsed.torii.api_high_load_tx_threshold, Some(LOCALNET_PERF_QUEUE_CAPACITY), "perf localnet should expose backpressure at the bounded queue capacity" ); }
+        assertion_rows! { assert_eq!( parsed.sumeragi.block.max_transactions.get(), LOCALNET_PERF_RUNTIME_BLOCK_MAX_TRANSACTIONS, "perf localnet should cap runtime proposal assembly below the semantic block max" ); }
         let expected_filter: Directives = LOCALNET_PERF_LOGGER_FILTER
             .parse()
             .expect("perf logger filter should parse");
         assert_eq!(parsed.logger.filter, Some(expected_filter));
-        assert_eq!(
-            parsed.pipeline.signature_batch_max_ed25519,
-            LOCALNET_SIGNATURE_BATCH_MAX_ED25519
-        );
+        assertion_rows! { assert_eq!( parsed.pipeline.signature_batch_max_ed25519, LOCALNET_SIGNATURE_BATCH_MAX_ED25519 ); }
 
         let genesis_path = temp.path().join("genesis.json");
         let manifest = genesis_json_from_path(&genesis_path);
         let params = genesis_parameters(&manifest);
         assert_eq!(params.sumeragi().block_cadence_ms().get(), 1_000);
-        assert_eq!(
-            params.block.max_transactions.get(),
-            LOCALNET_BLOCK_MAX_TRANSACTIONS
-        );
+        assertion_rows! { assert_eq!( params.block.max_transactions.get(), LOCALNET_BLOCK_MAX_TRANSACTIONS ); }
     }
 
     #[test]
@@ -7238,15 +6803,8 @@ mod tests {
             .parse()
             .expect("perf logger filter should parse");
         assert_eq!(parsed.logger.filter, Some(expected_filter));
-        assert_eq!(
-            parsed.pipeline.signature_batch_max_ed25519,
-            LOCALNET_SIGNATURE_BATCH_MAX_ED25519
-        );
-        assert_eq!(
-            parsed.sumeragi.block.max_transactions.get(),
-            LOCALNET_PERF_RUNTIME_BLOCK_MAX_TRANSACTIONS,
-            "NPoS perf localnet should use the same bounded runtime proposal cap"
-        );
+        assertion_rows! { assert_eq!( parsed.pipeline.signature_batch_max_ed25519, LOCALNET_SIGNATURE_BATCH_MAX_ED25519 ); }
+        assertion_rows! { assert_eq!( parsed.sumeragi.block.max_transactions.get(), LOCALNET_PERF_RUNTIME_BLOCK_MAX_TRANSACTIONS, "NPoS perf localnet should use the same bounded runtime proposal cap" ); }
 
         let genesis_path = temp.path().join("genesis.json");
         let manifest = genesis_json_from_path(&genesis_path);
@@ -7282,20 +6840,14 @@ mod tests {
         };
 
         let err = validate_localnet_options(&opts).expect_err("mismatch should fail");
-        assert!(
-            err.to_string().contains("perf-profile"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("perf-profile"), "unexpected error: {err}" ); }
     }
 
     #[test]
     fn test_build_uses_explicit_fixture_for_unseeded_genesis_helpers() {
         let (public_key, _) = generate_genesis_key_pair(None, GENESIS_SEED)
             .expect("unseeded genesis key fixture should succeed");
-        assert_eq!(
-            public_key,
-            REAL_GENESIS_ACCOUNT_KEYPAIR.public_key().clone()
-        );
+        assertion_rows! { assert_eq!( public_key, REAL_GENESIS_ACCOUNT_KEYPAIR.public_key().clone() ); }
     }
 
     #[test]
@@ -7363,15 +6915,8 @@ mod tests {
         }
 
         let meta = found.expect("handshake metadata must be present");
-        assert_eq!(
-            meta.wire_protocol_version,
-            u32::from(PROTOCOL_VERSION),
-            "unexpected wire proto version"
-        );
-        assert!(
-            meta.consensus_fingerprint.to_string().starts_with("0x"),
-            "fingerprint must be hex-prefixed"
-        );
+        assertion_rows! { assert_eq!( meta.wire_protocol_version, u32::from(PROTOCOL_VERSION), "unexpected wire proto version" ); }
+        assertion_rows! { assert!( meta.consensus_fingerprint.to_string().starts_with("0x"), "fingerprint must be hex-prefixed" ); }
     }
 
     #[test]
@@ -7427,10 +6972,7 @@ mod tests {
         let manifest = genesis_json_from_path(&genesis_path);
 
         let params = genesis_parameters(&manifest);
-        assert_eq!(
-            params.sumeragi().block_cadence_ms().get(),
-            LOCALNET_PIPELINE_TIME_MS
-        );
+        assertion_rows! { assert_eq!( params.sumeragi().block_cadence_ms().get(), LOCALNET_PIPELINE_TIME_MS ); }
     }
 
     #[test]
@@ -7459,11 +7001,7 @@ mod tests {
         let params = manifest
             .effective_parameters()
             .expect("generated localnet genesis has one structured parameter block");
-        assert_eq!(
-            params.block().max_transactions().get(),
-            LOCALNET_BLOCK_MAX_TRANSACTIONS,
-            "localnet should raise max transactions per block"
-        );
+        assertion_rows! { assert_eq!( params.block().max_transactions().get(), LOCALNET_BLOCK_MAX_TRANSACTIONS, "localnet should raise max transactions per block" ); }
     }
 
     #[test]
@@ -7507,16 +7045,8 @@ mod tests {
                 activations.push(activate);
             }
         }
-        assert_eq!(
-            validators.len(),
-            usize::from(opts.peers.get()),
-            "expected one public-lane validator per peer"
-        );
-        assert_eq!(
-            activations.len(),
-            validators.len(),
-            "expected one activation per public-lane validator"
-        );
+        assertion_rows! { assert_eq!( validators.len(), usize::from(opts.peers.get()), "expected one public-lane validator per peer" ); }
+        assertion_rows! { assert_eq!( activations.len(), validators.len(), "expected one activation per public-lane validator" ); }
         let params = manifest
             .effective_parameters()
             .expect("generated localnet genesis has one structured parameter block");
@@ -7555,10 +7085,7 @@ mod tests {
             .iter()
             .map(|activate| activate.validator.clone())
             .collect();
-        assert_eq!(
-            actual_activations, expected,
-            "activation roster should match peers"
-        );
+        assertion_rows! { assert_eq!( actual_activations, expected, "activation roster should match peers" ); }
     }
 
     #[test]
@@ -7666,20 +7193,8 @@ mod tests {
             .and_then(|sumeragi| sumeragi.get("queues"))
             .and_then(toml::Value::as_table)
             .expect("seven-validator Sumeragi queues");
-        assert_eq!(
-            queues
-                .get("body_source_bytes")
-                .and_then(toml::Value::as_integer),
-            Some(
-                i64::try_from(LOCALNET_SUMERAGI_QUEUE_BODY_SOURCE_BYTES)
-                    .expect("source budget fits i64")
-            )
-        );
-        assert_eq!(
-            queues.get("body_bytes").and_then(toml::Value::as_integer),
-            Some(330 * 1024 * 1024),
-            "seven validators, two authenticated non-validator sources, and anonymous delivery each need one isolated body quota"
-        );
+        assertion_rows! { assert_eq!( queues .get("body_source_bytes") .and_then(toml::Value::as_integer), Some( i64::try_from(LOCALNET_SUMERAGI_QUEUE_BODY_SOURCE_BYTES) .expect("source budget fits i64") ) ); }
+        assertion_rows! { assert_eq!( queues.get("body_bytes").and_then(toml::Value::as_integer), Some(330 * 1024 * 1024), "seven validators, two authenticated non-validator sources, and anonymous delivery each need one isolated body quota" ); }
 
         let manifest = localnet_genesis_for_opts(&opts);
         let validators: Vec<_> = manifest
@@ -7690,11 +7205,7 @@ mod tests {
                     .downcast_ref::<RegisterPublicLaneValidator>()
             })
             .collect();
-        assert_eq!(
-            validators.len(),
-            usize::from(peer_count.get()),
-            "expected one public-lane validator per peer"
-        );
+        assertion_rows! { assert_eq!( validators.len(), usize::from(peer_count.get()), "expected one public-lane validator per peer" ); }
 
         let peers = build_peers(
             peer_count.get(),
@@ -7722,20 +7233,10 @@ mod tests {
             .expect("the protocol-maximum roster must remain representable");
         let geometry_error = localnet_sumeragi_body_bytes(5)
             .expect_err("a non-3f+1 roster must fail before capacity arithmetic");
-        assert!(
-            geometry_error
-                .to_string()
-                .contains("exact Sumeragi v2 3f+1"),
-            "unexpected error: {geometry_error}"
-        );
+        assertion_rows! { assert!( geometry_error .to_string() .contains("exact Sumeragi v2 3f+1"), "unexpected error: {geometry_error}" ); }
         let error = localnet_sumeragi_body_bytes(MAX_VALIDATORS_PER_HEIGHT + 1)
             .expect_err("an oversized roster must fail before capacity arithmetic");
-        assert!(
-            error
-                .to_string()
-                .contains("exceeds the Sumeragi v2 protocol maximum"),
-            "unexpected error: {error}"
-        );
+        assertion_rows! { assert!( error .to_string() .contains("exceeds the Sumeragi v2 protocol maximum"), "unexpected error: {error}" ); }
     }
 
     #[test]
@@ -7773,11 +7274,7 @@ mod tests {
             .get("nexus")
             .and_then(toml::Value::as_table)
             .expect("nexus table");
-        assert_eq!(
-            nexus.get("lane_count").and_then(toml::Value::as_integer),
-            Some(LOCALNET_NEXUS_ALIAS_LANE_COUNT),
-            "nexus profile should declare explicit alias-aware lane count"
-        );
+        assertion_rows! { assert_eq!( nexus.get("lane_count").and_then(toml::Value::as_integer), Some(LOCALNET_NEXUS_ALIAS_LANE_COUNT), "nexus profile should declare explicit alias-aware lane count" ); }
 
         let lane_catalog = nexus
             .get("lane_catalog")
@@ -7805,14 +7302,8 @@ mod tests {
                 (alias, (dataspace, visibility))
             })
             .collect();
-        assert_eq!(
-            lanes_by_alias.get("paynet"),
-            Some(&("paynet".to_owned(), "public".to_owned()))
-        );
-        assert_eq!(
-            lanes_by_alias.get("nexus"),
-            Some(&("nexus".to_owned(), "public".to_owned()))
-        );
+        assertion_rows! { assert_eq!( lanes_by_alias.get("paynet"), Some(&("paynet".to_owned(), "public".to_owned())) ); }
+        assertion_rows! { assert_eq!( lanes_by_alias.get("nexus"), Some(&("nexus".to_owned(), "public".to_owned())) ); }
 
         let dataspace_catalog = nexus
             .get("dataspace_catalog")
@@ -7834,20 +7325,8 @@ mod tests {
                 (alias, id)
             })
             .collect();
-        assert_eq!(
-            dataspaces_by_alias.get("paynet"),
-            Some(
-                &i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID)
-                    .expect("PAYNET dataspace id fits i64")
-            )
-        );
-        assert_eq!(
-            dataspaces_by_alias.get("nexus"),
-            Some(
-                &i64::try_from(LOCALNET_CBUAE_ALIAS_DATASPACE_ID)
-                    .expect("CBUAE dataspace id fits i64")
-            )
-        );
+        assertion_rows! { assert_eq!( dataspaces_by_alias.get("paynet"), Some( &i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID) .expect("PAYNET dataspace id fits i64") ) ); }
+        assertion_rows! { assert_eq!( dataspaces_by_alias.get("nexus"), Some( &i64::try_from(LOCALNET_CBUAE_ALIAS_DATASPACE_ID) .expect("CBUAE dataspace id fits i64") ) ); }
 
         let manifest = localnet_genesis_for_opts(&opts);
         let mut registrations_by_lane = BTreeMap::<u32, usize>::new();
@@ -7876,30 +7355,11 @@ mod tests {
             LOCALNET_PAYNET_ALIAS_LANE_INDEX,
             LOCALNET_CBUAE_ALIAS_LANE_INDEX,
         ]);
-        assert_eq!(
-            registrations_by_lane
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>(),
-            expected_lanes,
-            "nexus localnet should seed validators for each public alias lane"
-        );
-        assert_eq!(
-            activations_by_lane.keys().copied().collect::<BTreeSet<_>>(),
-            expected_lanes,
-            "nexus localnet should activate validators for each public alias lane"
-        );
+        assertion_rows! { assert_eq!( registrations_by_lane .keys() .copied() .collect::<BTreeSet<_>>(), expected_lanes, "nexus localnet should seed validators for each public alias lane" ); }
+        assertion_rows! { assert_eq!( activations_by_lane.keys().copied().collect::<BTreeSet<_>>(), expected_lanes, "nexus localnet should activate validators for each public alias lane" ); }
         for lane in expected_lanes {
-            assert_eq!(
-                registrations_by_lane.get(&lane),
-                Some(&usize::from(peer_count.get())),
-                "expected one validator registration per peer on lane {lane}"
-            );
-            assert_eq!(
-                activations_by_lane.get(&lane),
-                Some(&usize::from(peer_count.get())),
-                "expected one validator activation per peer on lane {lane}"
-            );
+            assertion_rows! { assert_eq!( registrations_by_lane.get(&lane), Some(&usize::from(peer_count.get())), "expected one validator registration per peer on lane {lane}" ); }
+            assertion_rows! { assert_eq!( activations_by_lane.get(&lane), Some(&usize::from(peer_count.get())), "expected one validator activation per peer on lane {lane}" ); }
         }
     }
 
@@ -7923,34 +7383,10 @@ mod tests {
             "sbp",
         ])
         .expect("parse typed SBP private dataspace selector");
-        assert_eq!(
-            resolve_sora_profile(
-                parsed.localnet.sora_profile,
-                parsed.localnet.private_dataspace,
-            )
-            .expect("resolve typed SBP private dataspace selector"),
-            Some(SoraProfile::PrivateSbp)
-        );
+        assertion_rows! { assert_eq!( resolve_sora_profile( parsed.localnet.sora_profile, parsed.localnet.private_dataspace, ) .expect("resolve typed SBP private dataspace selector"), Some(SoraProfile::PrivateSbp) ); }
 
-        assert!(
-            TestArgs::try_parse_from([
-                "kagami-localnet-test",
-                "--out-dir",
-                "/tmp/kagami-localnet-test",
-                "--private-dataspace",
-                "cbuae",
-            ])
-            .is_err(),
-            "private dataspace selection must require an explicit Sora profile"
-        );
-        assert!(
-            resolve_sora_profile(
-                Some(SoraProfileArg::Nexus),
-                Some(PrivateDataspaceArg::Cbuae),
-            )
-            .is_err(),
-            "private dataspace selection must reject the public Nexus profile"
-        );
+        assertion_rows! { assert!( TestArgs::try_parse_from([ "kagami-localnet-test", "--out-dir", "/tmp/kagami-localnet-test", "--private-dataspace", "cbuae", ]) .is_err(), "private dataspace selection must require an explicit Sora profile" ); }
+        assertion_rows! { assert!( resolve_sora_profile( Some(SoraProfileArg::Nexus), Some(PrivateDataspaceArg::Cbuae), ) .is_err(), "private dataspace selection must reject the public Nexus profile" ); }
     }
 
     #[test]
@@ -8030,16 +7466,16 @@ mod tests {
             ("account", "*@sbp", 3, "sbp"),
             ("account", "*@hbl.sbp", 3, "sbp"),
             ("account", "*@ubl.sbp", 3, "sbp"),
-            ("instruction", "governance", 1, "governance"),
-            ("instruction", "smartcontract::deploy", 2, "zk"),
+            ("instruction", "governance", 1, "universal"),
+            ("instruction", "smartcontract::deploy", 2, "universal"),
             ("instruction", "transfer::asset@sbp", 3, "sbp"),
             ("instruction", "transfer::asset@hbl.sbp", 3, "sbp"),
             ("instruction", "transfer::asset@ubl.sbp", 3, "sbp"),
         ];
         const CBUAE_ROUTES: &[(&str, &str, i64, &str)] = &[
             ("account", "*@cbuae", 4, "cbuae"),
-            ("instruction", "governance", 1, "governance"),
-            ("instruction", "smartcontract::deploy", 2, "zk"),
+            ("instruction", "governance", 1, "universal"),
+            ("instruction", "smartcontract::deploy", 2, "universal"),
             ("instruction", "transfer::asset@cbuae", 4, "cbuae"),
         ];
         let cases = [
@@ -8068,51 +7504,12 @@ mod tests {
         for case in cases {
             let profile = Some(case.profile);
             let dataspace_catalog = localnet_dataspace_catalog(profile, 1);
-            assert_eq!(
-                dataspace_catalog,
-                vec![
-                    expected_dataspace("universal", 0, "Single-lane data space", 1),
-                    expected_dataspace("governance", 1, "Governance proposals and manifests", 1,),
-                    expected_dataspace("zk", 2, "Zero-knowledge proofs and attachments", 1,),
-                    expected_dataspace(case.alias, case.id, case.dataspace_description, 1,),
-                ],
-                "private dataspace catalog must exactly match the canonical PK catalog"
-            );
+            assertion_rows! { assert_eq!( dataspace_catalog, vec![ expected_dataspace("universal", 0, "Shared public data space for core, governance, and zero-knowledge lanes", 1), expected_dataspace(case.alias, case.id, case.dataspace_description, 1,), ], "private dataspace catalog must exactly match the canonical PK catalog" ); }
 
             let (lane_count, lane_catalog) =
                 localnet_lane_catalog(profile).expect("private lane catalog");
             assert_eq!(lane_count, case.lane_count);
-            assert_eq!(
-                lane_catalog,
-                vec![
-                    expected_lane(
-                        0,
-                        "core",
-                        "Primary public lane",
-                        "universal",
-                        "public",
-                        None,
-                    ),
-                    expected_lane(
-                        1,
-                        "governance",
-                        "Governance lane",
-                        "governance",
-                        "public",
-                        None,
-                    ),
-                    expected_lane(2, "zk", "Zero-knowledge lane", "zk", "public", None,),
-                    expected_lane(
-                        case.lane,
-                        case.alias,
-                        case.lane_description,
-                        case.alias,
-                        "restricted",
-                        Some("parliament"),
-                    ),
-                ],
-                "private lane catalog must exactly match the canonical PK catalog (CBUAE leaves lane 3 sparse)"
-            );
+            assertion_rows! { assert_eq!( lane_catalog, vec![ expected_lane( 0, "core", "Primary public lane", "universal", "public", None, ), expected_lane( 1, "governance", "Governance lane", "universal", "public", None, ), expected_lane(2, "zk", "Zero-knowledge lane", "universal", "public", None,), expected_lane( case.lane, case.alias, case.lane_description, case.alias, "restricted", Some("parliament"), ), ], "private lane catalog must exactly match the canonical PK catalog (CBUAE leaves lane 3 sparse)" ); }
 
             let routing = localnet_routing_policy(profile).expect("private routing policy");
             let observed = routing
@@ -8160,15 +7557,8 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(
-                observed, expected,
-                "routing identity and order must be exact"
-            );
-            assert_eq!(
-                localnet_public_validator_lanes(profile),
-                vec![LaneId::SINGLE, LaneId::new(1), LaneId::new(2)],
-                "all canonical public lanes, and no restricted lane, must receive public NPoS validator bootstrap"
-            );
+            assertion_rows! { assert_eq!( observed, expected, "routing identity and order must be exact" ); }
+            assertion_rows! { assert_eq!( localnet_public_validator_lanes(profile), vec![LaneId::SINGLE, LaneId::new(1), LaneId::new(2)], "all canonical public lanes, and no restricted lane, must receive public NPoS validator bootstrap" ); }
         }
     }
 
@@ -8216,26 +7606,11 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
-            assert_eq!(
-                manifest_fields,
-                BTreeSet::from(["governance", "lane", "quorum", "validators", "version"])
-            );
-            assert_eq!(
-                manifest.get("lane").and_then(json::Value::as_str),
-                Some(alias)
-            );
-            assert_eq!(
-                manifest.get("governance").and_then(json::Value::as_str),
-                Some("parliament")
-            );
-            assert_eq!(
-                manifest.get("quorum").and_then(json::Value::as_u64),
-                Some(3)
-            );
-            assert_eq!(
-                manifest.get("version").and_then(json::Value::as_u64),
-                Some(1)
-            );
+            assertion_rows! { assert_eq!( manifest_fields, BTreeSet::from(["governance", "lane", "quorum", "validators", "version"]) ); }
+            assertion_rows! { assert_eq!( manifest.get("lane").and_then(json::Value::as_str), Some(alias) ); }
+            assertion_rows! { assert_eq!( manifest.get("governance").and_then(json::Value::as_str), Some("parliament") ); }
+            assertion_rows! { assert_eq!( manifest.get("quorum").and_then(json::Value::as_u64), Some(3) ); }
+            assertion_rows! { assert_eq!( manifest.get("version").and_then(json::Value::as_u64), Some(1) ); }
             let manifest_peer_ids = manifest
                 .get("validators")
                 .and_then(json::Value::as_array)
@@ -8288,11 +7663,7 @@ mod tests {
             .get("nexus")
             .and_then(toml::Value::as_table)
             .expect("nexus table");
-        assert_eq!(
-            nexus.get("lane_count").and_then(toml::Value::as_integer),
-            Some(LOCALNET_PAYNET_ALIAS_LANE_COUNT),
-            "dataspace profile should declare the PAYNET lane before genesis signing"
-        );
+        assertion_rows! { assert_eq!( nexus.get("lane_count").and_then(toml::Value::as_integer), Some(LOCALNET_PAYNET_ALIAS_LANE_COUNT), "dataspace profile should declare the PAYNET lane before genesis signing" ); }
 
         let lane_catalog = nexus
             .get("lane_catalog")
@@ -8324,14 +7695,7 @@ mod tests {
                 (alias, (dataspace, visibility, governance))
             })
             .collect();
-        assert_eq!(
-            lanes_by_alias.get("paynet"),
-            Some(&(
-                "paynet".to_owned(),
-                "restricted".to_owned(),
-                Some("parliament".to_owned()),
-            ))
-        );
+        assertion_rows! { assert_eq!( lanes_by_alias.get("paynet"), Some(&( "paynet".to_owned(), "restricted".to_owned(), Some("parliament".to_owned()), )) ); }
 
         let registry = nexus
             .get("registry")
@@ -8341,31 +7705,13 @@ mod tests {
             .get("manifest_directory")
             .and_then(toml::Value::as_str)
             .expect("dataspace lane manifest directory");
-        assert_eq!(
-            fs::canonicalize(manifest_directory).expect("canonical manifest directory"),
-            fs::canonicalize(temp.path().join("lane-manifests"))
-                .expect("canonical expected manifest directory")
-        );
+        assertion_rows! { assert_eq!( fs::canonicalize(manifest_directory).expect("canonical manifest directory"), fs::canonicalize(temp.path().join("lane-manifests")) .expect("canonical expected manifest directory") ); }
         let governance = nexus
             .get("governance")
             .and_then(toml::Value::as_table)
             .expect("dataspace governance catalog");
-        assert_eq!(
-            governance
-                .get("default_module")
-                .and_then(toml::Value::as_str),
-            Some("parliament")
-        );
-        assert_eq!(
-            governance
-                .get("modules")
-                .and_then(toml::Value::as_table)
-                .and_then(|modules| modules.get("parliament"))
-                .and_then(toml::Value::as_table)
-                .and_then(|module| module.get("module_type"))
-                .and_then(toml::Value::as_str),
-            Some("parliament_sortition_jit")
-        );
+        assertion_rows! { assert_eq!( governance .get("default_module") .and_then(toml::Value::as_str), Some("parliament") ); }
+        assertion_rows! { assert_eq!( governance .get("modules") .and_then(toml::Value::as_table) .and_then(|modules| modules.get("parliament")) .and_then(toml::Value::as_table) .and_then(|module| module.get("module_type")) .and_then(toml::Value::as_str), Some("parliament_sortition_jit") ); }
         let parliament_params = governance
             .get("modules")
             .and_then(toml::Value::as_table)
@@ -8374,44 +7720,17 @@ mod tests {
             .and_then(|module| module.get("params"))
             .and_then(toml::Value::as_table)
             .expect("parliament governance params");
-        assert_eq!(
-            parliament_params
-                .get("selection")
-                .and_then(toml::Value::as_str),
-            Some("multibody_sortition")
-        );
-        assert_eq!(
-            parliament_params
-                .get("approval_flow")
-                .and_then(toml::Value::as_str),
-            Some("jit")
-        );
+        assertion_rows! { assert_eq!( parliament_params .get("selection") .and_then(toml::Value::as_str), Some("multibody_sortition") ); }
+        assertion_rows! { assert_eq!( parliament_params .get("approval_flow") .and_then(toml::Value::as_str), Some("jit") ); }
         let paynet_manifest: json::Value = json::from_str(
             &fs::read_to_string(temp.path().join("lane-manifests/paynet.manifest.json"))
                 .expect("read PAYNET lane manifest"),
         )
         .expect("parse PAYNET lane manifest");
-        assert_eq!(
-            paynet_manifest.get("lane").and_then(json::Value::as_str),
-            Some("paynet")
-        );
-        assert_eq!(
-            paynet_manifest
-                .get("governance")
-                .and_then(json::Value::as_str),
-            Some("parliament")
-        );
-        assert_eq!(
-            paynet_manifest
-                .get("validators")
-                .and_then(json::Value::as_array)
-                .map(Vec::len),
-            Some(usize::from(peer_count.get()))
-        );
-        assert_eq!(
-            paynet_manifest.get("quorum").and_then(json::Value::as_u64),
-            Some(3)
-        );
+        assertion_rows! { assert_eq!( paynet_manifest.get("lane").and_then(json::Value::as_str), Some("paynet") ); }
+        assertion_rows! { assert_eq!( paynet_manifest .get("governance") .and_then(json::Value::as_str), Some("parliament") ); }
+        assertion_rows! { assert_eq!( paynet_manifest .get("validators") .and_then(json::Value::as_array) .map(Vec::len), Some(usize::from(peer_count.get())) ); }
+        assertion_rows! { assert_eq!( paynet_manifest.get("quorum").and_then(json::Value::as_u64), Some(3) ); }
 
         let dataspace_catalog = nexus
             .get("dataspace_catalog")
@@ -8433,13 +7752,7 @@ mod tests {
                 (alias, id)
             })
             .collect();
-        assert_eq!(
-            dataspaces_by_alias.get("paynet"),
-            Some(
-                &i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID)
-                    .expect("PAYNET dataspace id fits i64")
-            )
-        );
+        assertion_rows! { assert_eq!( dataspaces_by_alias.get("paynet"), Some( &i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID) .expect("PAYNET dataspace id fits i64") ) ); }
 
         let routing_policy = nexus
             .get("routing_policy")
@@ -8459,10 +7772,7 @@ mod tests {
                     .map(str::to_owned)
             })
             .collect();
-        assert_eq!(
-            account_rules,
-            BTreeSet::from(["*@paynet".to_owned(), "*@mibank.paynet".to_owned()])
-        );
+        assertion_rows! { assert_eq!( account_rules, BTreeSet::from(["*@paynet".to_owned(), "*@mibank.paynet".to_owned()]) ); }
 
         let manifest = localnet_genesis_for_opts(&opts);
         let validator_lanes = manifest
@@ -8474,11 +7784,7 @@ mod tests {
                     .map(|register| register.lane_id.as_u32())
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            validator_lanes,
-            BTreeSet::from([LaneId::SINGLE.as_u32()]),
-            "restricted PAYNET dataspace lane must not be bootstrapped as a public stake-elected lane"
-        );
+        assertion_rows! { assert_eq!( validator_lanes, BTreeSet::from([LaneId::SINGLE.as_u32()]), "restricted PAYNET dataspace lane must not be bootstrapped as a public stake-elected lane" ); }
 
         let source = TomlSource::from_file(temp.path().join("peer0.toml")).expect("read config");
         let parsed = actual::Root::from_toml_source(source).expect("config should parse");
@@ -8487,11 +7793,7 @@ mod tests {
         let block =
             decode_framed_signed_block(&bytes).expect("decode signed genesis from framed payload");
 
-        assert_eq!(
-            block.header().da_proof_policies_hash(),
-            Some(expected_hash),
-            "signed genesis should embed the PAYNET dataspace proof policy bundle from peer config"
-        );
+        assertion_rows! { assert_eq!( block.header().da_proof_policies_hash(), Some(expected_hash), "signed genesis should embed the PAYNET dataspace proof policy bundle from peer config" ); }
     }
 
     #[test]
@@ -8526,20 +7828,8 @@ mod tests {
         let block =
             decode_framed_signed_block(&bytes).expect("decode signed genesis from framed payload");
 
-        assert_eq!(
-            block.header().da_proof_policies_hash(),
-            Some(expected_hash),
-            "signed genesis should embed the same DA proof policy bundle as peer configs",
-        );
-        assert_eq!(
-            block
-                .header()
-                .confidential_features()
-                .expect("signed genesis should carry confidential feature digest")
-                .zk_policy_hash,
-            Some(expected_confidential_policy_hash),
-            "signed genesis should embed the same genesis confidential policy as peer configs",
-        );
+        assertion_rows! { assert_eq!( block.header().da_proof_policies_hash(), Some(expected_hash), "signed genesis should embed the same DA proof policy bundle as peer configs", ); }
+        assertion_rows! { assert_eq!( block .header() .confidential_features() .expect("signed genesis should carry confidential feature digest") .zk_policy_hash, Some(expected_confidential_policy_hash), "signed genesis should embed the same genesis confidential policy as peer configs", ); }
     }
 
     #[test]
@@ -8574,18 +7864,8 @@ mod tests {
             .try_into_any_norito()
             .expect("gas limit payload should decode");
         assert_eq!(gas_limit, LOCALNET_IVM_GAS_LIMIT_PER_BLOCK);
-        assert!(
-            !params
-                .custom()
-                .contains_key(&localnet_custom_parameter_id("ivm_gas_accepted_assets")),
-            "permissioned localnet must not enable gas fee assets without bootstrapping XOR"
-        );
-        assert!(
-            !params
-                .custom()
-                .contains_key(&localnet_custom_parameter_id("ivm_gas_units_per_gas")),
-            "permissioned localnet must not override peer gas rates to a charging value"
-        );
+        assertion_rows! { assert!( !params .custom() .contains_key(&localnet_custom_parameter_id("ivm_gas_accepted_assets")), "permissioned localnet must not enable gas fee assets without bootstrapping XOR" ); }
+        assertion_rows! { assert!( !params .custom() .contains_key(&localnet_custom_parameter_id("ivm_gas_units_per_gas")), "permissioned localnet must not override peer gas rates to a charging value" ); }
     }
 
     #[test]
@@ -8639,10 +7919,7 @@ mod tests {
             .get(&localnet_custom_parameter_id("ivm_gas_units_per_gas"))
             .expect("localnet should pin IVM gas rates")
             .payload();
-        assert_eq!(
-            units_per_gas,
-            &localnet_ivm_gas_units_per_gas_payload(&expected_fee_asset)
-        );
+        assertion_rows! { assert_eq!( units_per_gas, &localnet_ivm_gas_units_per_gas_payload(&expected_fee_asset) ); }
     }
 
     #[test]
@@ -8708,10 +7985,7 @@ mod tests {
             .normalize()
             .expect("normalize generated genesis")
             .transactions;
-        assert!(
-            transactions.len() <= 16,
-            "localnet genesis must stay within the block validation transaction cap"
-        );
+        assertion_rows! { assert!( transactions.len() <= 16, "localnet genesis must stay within the block validation transaction cap" ); }
     }
 
     #[test]
@@ -8751,14 +8025,8 @@ mod tests {
             .get("account")
             .and_then(toml::Value::as_table)
             .expect("account table");
-        assert_eq!(
-            account.get("domain").and_then(toml::Value::as_str),
-            Some(CLIENT_ACCOUNT_DOMAIN)
-        );
-        assert!(
-            !account.contains_key("chain_discriminant"),
-            "default localnet client config should not force an I105 prefix"
-        );
+        assertion_rows! { assert_eq!( account.get("domain").and_then(toml::Value::as_str), Some(CLIENT_ACCOUNT_DOMAIN) ); }
+        assertion_rows! { assert!( !account.contains_key("chain_discriminant"), "default localnet client config should not force an I105 prefix" ); }
     }
 
     #[test]
@@ -8783,12 +8051,7 @@ mod tests {
             .get("account")
             .and_then(toml::Value::as_table)
             .expect("account table");
-        assert_eq!(
-            account
-                .get("chain_discriminant")
-                .and_then(toml::Value::as_integer),
-            Some(369)
-        );
+        assertion_rows! { assert_eq!( account .get("chain_discriminant") .and_then(toml::Value::as_integer), Some(369) ); }
     }
 
     #[test]
@@ -8868,14 +8131,8 @@ mod tests {
             localnet_fee_asset_literal(),
             client_account_id
         );
-        assert!(
-            contents.contains(&expected_mint),
-            "generated genesis should fund the client signer fee asset"
-        );
-        assert!(
-            contents.contains(&LOCALNET_FAUCET_AUTHORITY_BALANCE.to_string()),
-            "generated genesis should give the reused local faucet signer enough XOR for repeated claims"
-        );
+        assertion_rows! { assert!( contents.contains(&expected_mint), "generated genesis should fund the client signer fee asset" ); }
+        assertion_rows! { assert!( contents.contains(&LOCALNET_FAUCET_AUTHORITY_BALANCE.to_string()), "generated genesis should give the reused local faucet signer enough XOR for repeated claims" ); }
     }
 
     #[test]
@@ -8986,46 +8243,15 @@ mod tests {
             .and_then(|torii| torii.get("faucet"))
             .and_then(toml::Value::as_table)
             .expect("torii faucet table");
-        assert_eq!(
-            faucet.get("enabled").and_then(toml::Value::as_bool),
-            Some(true)
-        );
+        assertion_rows! { assert_eq!( faucet.get("enabled").and_then(toml::Value::as_bool), Some(true) ); }
         let expected_authority = localnet_client_account_literal(None);
         let expected_fee_asset = localnet_fee_asset_literal();
-        assert_eq!(
-            faucet.get("authority").and_then(toml::Value::as_str),
-            Some(expected_authority.as_str())
-        );
+        assertion_rows! { assert_eq!( faucet.get("authority").and_then(toml::Value::as_str), Some(expected_authority.as_str()) ); }
         assert!(faucet.get("private_key").is_none());
-        assert_eq!(
-            faucet
-                .get("private_key_file")
-                .and_then(toml::Value::as_str)
-                .map(PathBuf::from),
-            Some(
-                temp.path()
-                    .canonicalize()
-                    .expect("canonical localnet root")
-                    .join(LOCALNET_RUNTIME_DIRECTORY)
-                    .join(LOCALNET_OPERATOR_SIGNER_KEY_FILE)
-            )
-        );
-        assert_eq!(
-            faucet
-                .get("asset_definition_id")
-                .and_then(toml::Value::as_str),
-            Some(expected_fee_asset.as_str())
-        );
-        assert_eq!(
-            faucet.get("amount").and_then(toml::Value::as_str),
-            Some(LOCALNET_FAUCET_AMOUNT)
-        );
-        assert_eq!(
-            faucet
-                .get("pow_vrf_seed_enabled")
-                .and_then(toml::Value::as_bool),
-            Some(false)
-        );
+        assertion_rows! { assert_eq!( faucet .get("private_key_file") .and_then(toml::Value::as_str) .map(PathBuf::from), Some( temp.path() .canonicalize() .expect("canonical localnet root") .join(LOCALNET_RUNTIME_DIRECTORY) .join(LOCALNET_OPERATOR_SIGNER_KEY_FILE) ) ); }
+        assertion_rows! { assert_eq!( faucet .get("asset_definition_id") .and_then(toml::Value::as_str), Some(expected_fee_asset.as_str()) ); }
+        assertion_rows! { assert_eq!( faucet.get("amount").and_then(toml::Value::as_str), Some(LOCALNET_FAUCET_AMOUNT) ); }
+        assertion_rows! { assert_eq!( faucet .get("pow_vrf_seed_enabled") .and_then(toml::Value::as_bool), Some(false) ); }
     }
 
     #[test]
@@ -9055,17 +8281,7 @@ mod tests {
             &fs::read_to_string(temp.path().join("peer0.toml")).expect("read peer config"),
         )
         .expect("parse peer config");
-        assert_eq!(
-            peer_cfg
-                .get("zk")
-                .and_then(toml::Value::as_table)
-                .and_then(|zk| zk.get("halo2"))
-                .and_then(toml::Value::as_table)
-                .and_then(|halo2| halo2.get("enabled"))
-                .and_then(toml::Value::as_bool),
-            Some(true),
-            "generated TAIRA configs must enable Halo2 verification for shielded sends"
-        );
+        assertion_rows! { assert_eq!( peer_cfg .get("zk") .and_then(toml::Value::as_table) .and_then(|zk| zk.get("halo2")) .and_then(toml::Value::as_table) .and_then(|halo2| halo2.get("enabled")) .and_then(toml::Value::as_bool), Some(true), "generated TAIRA configs must enable Halo2 verification for shielded sends" ); }
 
         let manifest = genesis_json_from_path(&temp.path().join("genesis.json"));
         let raw_genesis = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
@@ -9087,23 +8303,9 @@ mod tests {
             })
             .expect("fee asset definition registration");
 
-        assert_eq!(
-            fee_asset.get("name").and_then(json::Value::as_str),
-            Some("XOR"),
-            "generated fee asset should surface as XOR in TAIRA UIs"
-        );
-        assert_eq!(
-            fee_asset
-                .get("spec")
-                .and_then(|spec| spec.get("scale"))
-                .and_then(json::Value::as_u64),
-            Some(u64::from(LOCALNET_FEE_ASSET_SCALE)),
-            "generated fee asset must use nano-XOR scale for fees and SNS charges"
-        );
-        assert!(
-            fee_asset.get("confidential_policy").is_none(),
-            "asset registration must not bypass canonical confidential verifier activation"
-        );
+        assertion_rows! { assert_eq!( fee_asset.get("name").and_then(json::Value::as_str), Some("XOR"), "generated fee asset should surface as XOR in TAIRA UIs" ); }
+        assertion_rows! { assert_eq!( fee_asset .get("spec") .and_then(|spec| spec.get("scale")) .and_then(json::Value::as_u64), Some(u64::from(LOCALNET_FEE_ASSET_SCALE)), "generated fee asset must use nano-XOR scale for fees and SNS charges" ); }
+        assertion_rows! { assert!( fee_asset.get("confidential_policy").is_none(), "asset registration must not bypass canonical confidential verifier activation" ); }
 
         let unshield_vk_id = localnet_fee_vk_unshield_id();
         let zk_registration = raw_genesis
@@ -9115,15 +8317,8 @@ mod tests {
             })
             .expect("generated fee asset must emit a RegisterZkAsset instruction");
 
-        assert!(
-            zk_registration.asset() == &localnet_fee_asset_definition_id(),
-            "generated fee asset must emit a RegisterZkAsset instruction for shield flows"
-        );
-        assert_eq!(
-            zk_registration.vk_unshield(),
-            &Some(unshield_vk_id.clone()),
-            "generated fee asset must advertise an unshield verifier for withdrawals"
-        );
+        assertion_rows! { assert!( zk_registration.asset() == &localnet_fee_asset_definition_id(), "generated fee asset must emit a RegisterZkAsset instruction for shield flows" ); }
+        assertion_rows! { assert_eq!( zk_registration.vk_unshield(), &Some(unshield_vk_id.clone()), "generated fee asset must advertise an unshield verifier for withdrawals" ); }
 
         let vk_registrations = raw_genesis
             .instructions()
@@ -9133,17 +8328,7 @@ mod tests {
                     .downcast_ref::<verifying_keys::RegisterVerifyingKey>()
             })
             .collect::<Vec<_>>();
-        assert!(
-            vk_registrations.iter().any(|register| {
-                register.id == unshield_vk_id
-                    && register.record.is_active()
-                    && register.record.key.is_some()
-                    && register.record.max_proof_bytes > 0
-                    && register.record.circuit_id
-                        == confidential_v2::CONFIDENTIAL_UNSHIELD_V2_CIRCUIT_ID
-            }),
-            "generated fee asset must register an active confidential unshield verifier"
-        );
+        assertion_rows! { assert!( vk_registrations.iter().any(|register| { register.id == unshield_vk_id && register.record.is_active() && register.record.key.is_some() && register.record.max_proof_bytes > 0 && register.record.circuit_id == confidential_v2::CONFIDENTIAL_UNSHIELD_V2_CIRCUIT_ID }), "generated fee asset must register an active confidential unshield verifier" ); }
     }
 
     #[test]
@@ -9245,11 +8430,7 @@ mod tests {
         assert!(!contents.contains("IROHA_GENESIS_PRIVATE_KEY_FILE"));
         assert!(contents.contains("- Ephemeral operator authority: `"));
         assert!(contents.contains("- Ephemeral onboarding authority: `"));
-        assert!(
-            contents.contains(
-                "- Offline escrow account: deterministic account derived from the exact genesis network id and asset definition"
-            )
-        );
+        assertion_rows! { assert!( contents.contains( "- Offline escrow account: deterministic account derived from the exact genesis network id and asset definition" ) ); }
         assert!(!contents.contains("Localnet app authority / escrow account"));
     }
 
@@ -9319,10 +8500,7 @@ mod tests {
         let second_bundle = write_localnet_runtime_bundle(second.path(), &operator, &onboarding)
             .expect("write second runtime bundle");
 
-        assert_ne!(
-            first_bundle.onboarding_token_hash, second_bundle.onboarding_token_hash,
-            "a reproducible key seed must never make API tokens reproducible"
-        );
+        assertion_rows! { assert_ne!( first_bundle.onboarding_token_hash, second_bundle.onboarding_token_hash, "a reproducible key seed must never make API tokens reproducible" ); }
         let first_token = fs::read_to_string(first_bundle.onboarding_token_file)
             .expect("read first onboarding token");
         let second_token = fs::read_to_string(second_bundle.onboarding_token_file)
@@ -9407,10 +8585,7 @@ mod tests {
         };
         let mut sink = BufWriter::new(Vec::<u8>::new());
         let err = generate_localnet(&opts, &mut sink).expect_err("port overflow should fail");
-        assert!(
-            err.to_string().contains("base_api_port"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("base_api_port"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9433,10 +8608,7 @@ mod tests {
         };
         let mut sink = BufWriter::new(Vec::<u8>::new());
         let err = generate_localnet(&opts, &mut sink).expect_err("overlapping ports should fail");
-        assert!(
-            err.to_string().contains("overlap"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("overlap"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9459,10 +8631,7 @@ mod tests {
         };
         let mut sink = BufWriter::new(Vec::<u8>::new());
         let err = generate_localnet(&opts, &mut sink).expect_err("zero port should fail");
-        assert!(
-            err.to_string().contains("must be > 0"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("must be > 0"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9484,10 +8653,7 @@ mod tests {
             consensus_mode: SumeragiConsensusMode::Npos,
         };
         let err = validate_localnet_options(&opts).expect_err("zero block cadence should fail");
-        assert!(
-            err.to_string().contains("--block-cadence-ms"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("--block-cadence-ms"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9516,10 +8682,7 @@ mod tests {
         let expected = format!(
             "`--peers` ({oversized}) exceeds the Sumeragi v2 protocol maximum validator roster of {MAX_VALIDATORS_PER_HEIGHT}"
         );
-        assert!(
-            error.to_string().contains(&expected),
-            "unexpected error: {error}"
-        );
+        assertion_rows! { assert!( error.to_string().contains(&expected), "unexpected error: {error}" ); }
     }
 
     #[test]
@@ -9543,10 +8706,7 @@ mod tests {
 
         let error = validate_localnet_options(&opts)
             .expect_err("the CLI must reject a non-3f+1 validator roster");
-        assert!(
-            error.to_string().contains("exact Sumeragi v2 3f+1"),
-            "unexpected error: {error}"
-        );
+        assertion_rows! { assert!( error.to_string().contains("exact Sumeragi v2 3f+1"), "unexpected error: {error}" ); }
     }
 
     #[test]
@@ -9568,10 +8728,7 @@ mod tests {
             consensus_mode: SumeragiConsensusMode::Permissioned,
         };
         let err = validate_localnet_options(&opts).expect_err("sora profile should require iroha3");
-        assert!(
-            err.to_string().contains("--build-line iroha3"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("--build-line iroha3"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9594,10 +8751,7 @@ mod tests {
         };
         let err = validate_localnet_options(&opts)
             .expect_err("every generated localnet should enforce the minimum peer count");
-        assert!(
-            err.to_string().contains("`--peers` must be at least 4"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("`--peers` must be at least 4"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9619,10 +8773,7 @@ mod tests {
             consensus_mode: SumeragiConsensusMode::Permissioned,
         };
         let err = validate_localnet_options(&opts).expect_err("sora nexus should require NPoS");
-        assert!(
-            err.to_string().contains("sora-profile"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("sora-profile"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9644,10 +8795,7 @@ mod tests {
             consensus_mode: SumeragiConsensusMode::Permissioned,
         };
         let err = validate_localnet_options(&opts).expect_err("sora profile should require NPoS");
-        assert!(
-            err.to_string().contains("sora-profile"),
-            "unexpected error: {err}"
-        );
+        assertion_rows! { assert!( err.to_string().contains("sora-profile"), "unexpected error: {err}" ); }
     }
 
     #[test]
@@ -9704,11 +8852,7 @@ mod tests {
             .and_then(toml::Value::as_table)
             .and_then(|nexus| nexus.get("enabled"))
             .and_then(toml::Value::as_bool);
-        assert_eq!(
-            nexus_enabled,
-            Some(false),
-            "permissioned iroha3 localnet should disable nexus"
-        );
+        assertion_rows! { assert_eq!( nexus_enabled, Some(false), "permissioned iroha3 localnet should disable nexus" ); }
     }
 
     #[test]
@@ -9751,11 +8895,7 @@ mod tests {
             .and_then(toml::Value::as_table)
             .expect("nexus table");
         let nexus_enabled = nexus.get("enabled").and_then(toml::Value::as_bool);
-        assert_eq!(
-            nexus_enabled,
-            Some(true),
-            "npos iroha3 localnet should enable nexus without a sora profile"
-        );
+        assertion_rows! { assert_eq!( nexus_enabled, Some(true), "npos iroha3 localnet should enable nexus without a sora profile" ); }
         let gas_account_id = account_id_runtime_literal(&gas_account_id, None);
         let staking = nexus
             .get("staking")
@@ -9763,57 +8903,20 @@ mod tests {
             .expect("nexus staking table");
         let expected_stake_asset_id = localnet_stake_asset_literal();
         let expected_fee_asset_id = localnet_fee_asset_literal();
-        assert_eq!(
-            staking.get("stake_asset_id").and_then(toml::Value::as_str),
-            Some(expected_stake_asset_id.as_str())
-        );
-        assert_eq!(
-            staking
-                .get("stake_escrow_account_id")
-                .and_then(toml::Value::as_str),
-            Some(gas_account_id.as_str())
-        );
-        assert_eq!(
-            staking
-                .get("slash_sink_account_id")
-                .and_then(toml::Value::as_str),
-            Some(gas_account_id.as_str())
-        );
+        assertion_rows! { assert_eq!( staking.get("stake_asset_id").and_then(toml::Value::as_str), Some(expected_stake_asset_id.as_str()) ); }
+        assertion_rows! { assert_eq!( staking .get("stake_escrow_account_id") .and_then(toml::Value::as_str), Some(gas_account_id.as_str()) ); }
+        assertion_rows! { assert_eq!( staking .get("slash_sink_account_id") .and_then(toml::Value::as_str), Some(gas_account_id.as_str()) ); }
         let fees = nexus
             .get("fees")
             .and_then(toml::Value::as_table)
             .expect("nexus fees table");
-        assert_eq!(
-            fees.get("fee_asset_id").and_then(toml::Value::as_str),
-            Some(expected_fee_asset_id.as_str())
-        );
-        assert_eq!(
-            fees.get("base_fee").and_then(toml::Value::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            fees.get("per_instruction_fee")
-                .and_then(toml::Value::as_str),
-            Some("0.001")
-        );
-        assert_eq!(
-            fees.get("per_gas_unit_fee").and_then(toml::Value::as_str),
-            Some("0.00005")
-        );
-        assert_eq!(
-            fees.get("settlement_mode").and_then(toml::Value::as_str),
-            Some("direct")
-        );
-        assert_eq!(
-            fees.get("fee_sink_account_id")
-                .and_then(toml::Value::as_str),
-            Some(gas_account_id.as_str())
-        );
-        assert_eq!(
-            fees.get("sponsor_vault_custody_account_id")
-                .and_then(toml::Value::as_str),
-            Some(gas_account_id.as_str())
-        );
+        assertion_rows! { assert_eq!( fees.get("fee_asset_id").and_then(toml::Value::as_str), Some(expected_fee_asset_id.as_str()) ); }
+        assertion_rows! { assert_eq!( fees.get("base_fee").and_then(toml::Value::as_str), Some("0") ); }
+        assertion_rows! { assert_eq!( fees.get("per_instruction_fee") .and_then(toml::Value::as_str), Some("0.001") ); }
+        assertion_rows! { assert_eq!( fees.get("per_gas_unit_fee").and_then(toml::Value::as_str), Some("0.00005") ); }
+        assertion_rows! { assert_eq!( fees.get("settlement_mode").and_then(toml::Value::as_str), Some("direct") ); }
+        assertion_rows! { assert_eq!( fees.get("fee_sink_account_id") .and_then(toml::Value::as_str), Some(gas_account_id.as_str()) ); }
+        assertion_rows! { assert_eq!( fees.get("sponsor_vault_custody_account_id") .and_then(toml::Value::as_str), Some(gas_account_id.as_str()) ); }
 
         let pipeline = peer_cfg
             .get("pipeline")
@@ -9823,12 +8926,7 @@ mod tests {
             .get("gas")
             .and_then(toml::Value::as_table)
             .expect("pipeline.gas table");
-        assert_eq!(
-            pipeline_gas
-                .get("tech_account_id")
-                .and_then(toml::Value::as_str),
-            Some(gas_account_id.as_str())
-        );
+        assertion_rows! { assert_eq!( pipeline_gas .get("tech_account_id") .and_then(toml::Value::as_str), Some(gas_account_id.as_str()) ); }
     }
 
     include!("localnet/private_fee_and_account_tests.rs");
@@ -9852,24 +8950,15 @@ mod tests {
         let gas_account_id = localnet_gas_account_id(&genesis_public_key)
             .expect("test localnet gas account derivation should succeed");
         let literal = account_id_runtime_literal(&gas_account_id, Some(369));
-        assert!(
-            literal.starts_with("test"),
-            "expected testnet i105 literal, got {literal}"
-        );
-        assert!(
-            !literal.starts_with("sora"),
-            "localnet runtime literal must not use mainnet prefix under Taira"
-        );
+        assertion_rows! { assert!( literal.starts_with("test"), "expected testnet i105 literal, got {literal}" ); }
+        assertion_rows! { assert!( !literal.starts_with("sora"), "localnet runtime literal must not use mainnet prefix under Taira" ); }
     }
 
     #[test]
     fn default_sorafs_telemetry_submitters_match_self_service_policy() {
         let submitters =
             iroha_config::parameters::defaults::governance::sorafs_telemetry::submitters();
-        assert!(
-            submitters.is_empty(),
-            "self-service telemetry should not pin default submitter accounts"
-        );
+        assertion_rows! { assert!( submitters.is_empty(), "self-service telemetry should not pin default submitter accounts" ); }
     }
 
     #[test]
@@ -9903,10 +8992,7 @@ mod tests {
             .filter(|register| register.object.id == genesis_account_id)
             .count();
 
-        assert_eq!(
-            ivm_genesis_registrations, 0,
-            "expected NPoS bootstrap to avoid re-registering the genesis controller under ivm"
-        );
+        assertion_rows! { assert_eq!( ivm_genesis_registrations, 0, "expected NPoS bootstrap to avoid re-registering the genesis controller under ivm" ); }
     }
 
     include!("localnet/path_and_script_tests.rs");
@@ -9926,10 +9012,7 @@ mod tests {
         .expect("write scripts");
         let start_contents =
             fs::read_to_string(temp.path().join("start.sh")).expect("read start script");
-        assert!(
-            start_contents.contains(" --sora --config "),
-            "start script should include --sora when profile enabled"
-        );
+        assertion_rows! { assert!( start_contents.contains(" --sora --config "), "start script should include --sora when profile enabled" ); }
     }
 
     // Keep the generated rANS table contract tests in a focused child while

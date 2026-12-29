@@ -4,7 +4,7 @@ This note captures the latest Stage-1 (JSON structural index) and CRC64 GPU
 threshold tuning. Benchmarks were gathered on Apple Silicon using:
 
 ```
-cargo run -p norito --example stage1_cutover --release --features bench-internal \
+cargo run -p norito --example stage1_cutover --features dev-tools --release --features bench-internal \
   > benchmarks/norito_stage1/cutover.csv
 ```
 

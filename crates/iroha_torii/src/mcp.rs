@@ -28,6 +28,7 @@ use axum::{
 use base64::Engine as _;
 use blake3::Hasher as Blake3Hasher;
 use http_body_util::BodyExt as _;
+use iroha_data_model::account::AccountAddress;
 use iroha_torii_shared::route_catalog::{
     self, AdmissionPolicy, ApiSurface, AuthenticationPolicy, CatalogProjection, EnabledFeatures,
     HttpMethod as CatalogHttpMethod, RouteCatalog, RouteDescriptor, RouteEffect,
@@ -40,7 +41,7 @@ use crate::{SharedAppState, limits, openapi};
 mod connect_session_tools;
 mod governance_ballot_tools;
 
-use connect_session_tools::build_connect_session_create_body;
+use connect_session_tools::{build_connect_session_create_body, decode_canonical, required_string};
 use governance_ballot_tools::{
     governance_selector_v1_schema, iroha_gov_ballots_plain_tool,
     iroha_gov_ballots_zk_v1_ballot_proof_tool, iroha_gov_ballots_zk_v1_tool,
@@ -100,6 +101,65 @@ pub(crate) enum ToolEffect {
     BuildInstruction,
     Write,
     Operator,
+}
+
+const STATIC_MANUAL_TOOL_CATALOG_JSON: &str = include_str!("mcp/static_manual_tools.json");
+const STATIC_MANUAL_TOOL_COUNT: usize = 128;
+const STATIC_MANUAL_TOOL_CATALOG_BYTES: usize = 125_446;
+
+static STATIC_MANUAL_TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
+    assert_eq!(
+        STATIC_MANUAL_TOOL_CATALOG_JSON.len(),
+        STATIC_MANUAL_TOOL_CATALOG_BYTES,
+        "checked-in MCP static tool catalog byte length drifted"
+    );
+    let document: Value = json::from_str(STATIC_MANUAL_TOOL_CATALOG_JSON)
+        .expect("checked-in MCP static tool catalog must be valid Norito JSON");
+    let entries = document
+        .as_array()
+        .expect("checked-in MCP static tool catalog must be an array");
+    assert_eq!(
+        entries.len(),
+        STATIC_MANUAL_TOOL_COUNT,
+        "checked-in MCP static tool catalog entry count drifted"
+    );
+
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let entry = entry.as_object().unwrap_or_else(|| {
+                panic!("MCP static tool catalog entry {index} must be an object")
+            });
+            let string = |field: &str| {
+                entry.get(field).and_then(Value::as_str).unwrap_or_else(|| {
+                    panic!("MCP static tool catalog entry {index} needs string field {field}")
+                })
+            };
+            let name = string("name").to_owned();
+            ToolSpec {
+                effect: manual_tool_effect_from_name(&name),
+                name,
+                description: string("description").to_owned(),
+                method: method_from_key(string("method")).unwrap_or_else(|| {
+                    panic!("MCP static tool catalog entry {index} has an invalid method")
+                }),
+                path_template: string("path_template").to_owned(),
+                input_schema: entry.get("input_schema").cloned().unwrap_or_else(|| {
+                    panic!("MCP static tool catalog entry {index} needs input_schema")
+                }),
+            }
+        })
+        .collect()
+});
+
+#[cfg(test)]
+fn static_manual_tool_for_test(name: &str) -> ToolSpec {
+    LazyLock::force(&STATIC_MANUAL_TOOL_SPECS)
+        .iter()
+        .find(|tool| tool.name == name)
+        .unwrap_or_else(|| panic!("missing static MCP test tool `{name}`"))
+        .clone()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -534,80 +594,19 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
         }
     }
 
-    tools.push(connect_ws_ticket_tool());
+    tools.extend(STATIC_MANUAL_TOOL_SPECS.iter().cloned());
     tools.push(connect_session_create_tool());
     tools.push(connect_session_create_and_ticket_tool());
-    tools.push(connect_session_delete_tool());
-    tools.push(connect_status_tool());
-    tools.push(iroha_connect_ws_ticket_tool());
+    tools.push(connect_session_status_tool());
     tools.push(iroha_connect_session_create_tool());
     tools.push(iroha_connect_session_create_and_ticket_tool());
-    tools.push(iroha_connect_session_delete_tool());
-    tools.push(iroha_connect_status_tool());
-    tools.push(iroha_vpn_profile_tool());
+    tools.push(iroha_connect_session_status_tool());
     tools.push(iroha_vpn_quotes_create_tool());
     tools.push(iroha_vpn_sessions_create_tool());
     tools.push(iroha_vpn_sessions_get_tool());
     tools.push(iroha_vpn_sessions_delete_tool());
     tools.push(iroha_vpn_receipts_list_tool());
     tools.push(iroha_vpn_receipts_submit_tool());
-    tools.push(iroha_health_tool());
-    tools.push(iroha_status_tool());
-    tools.push(iroha_parameters_get_tool());
-    tools.push(iroha_node_capabilities_tool());
-    tools.push(iroha_node_query_projection_checkpoint_plan_tool());
-    tools.push(iroha_node_query_projection_checkpoint_publish_tool());
-    tools.push(iroha_node_query_projection_shard_catalog_tool());
-    tools.push(iroha_node_query_projection_checkpoint_tool());
-    tools.push(iroha_time_now_tool());
-    tools.push(iroha_time_status_tool());
-    tools.push(iroha_sumeragi_commit_certificates_tool());
-    tools.push(iroha_sumeragi_validator_sets_list_tool());
-    tools.push(iroha_sumeragi_validator_sets_get_tool());
-    tools.push(iroha_sumeragi_pacemaker_tool());
-    tools.push(iroha_sumeragi_phases_tool());
-    tools.push(iroha_sumeragi_params_tool());
-    tools.push(iroha_sumeragi_status_tool());
-    tools.push(iroha_sumeragi_leader_tool());
-    tools.push(iroha_sumeragi_qc_tool());
-    tools.push(iroha_sumeragi_checkpoints_tool());
-    tools.push(iroha_sumeragi_consensus_keys_tool());
-    tools.push(iroha_sumeragi_bls_keys_tool());
-    tools.push(iroha_sumeragi_key_lifecycle_tool());
-    tools.push(iroha_sumeragi_telemetry_tool());
-    tools.push(iroha_sumeragi_commit_qc_get_tool());
-    tools.push(iroha_sumeragi_evidence_count_tool());
-    tools.push(iroha_sumeragi_evidence_list_tool());
-    tools.push(iroha_sumeragi_vrf_penalties_tool());
-    tools.push(iroha_sumeragi_vrf_epoch_tool());
-    tools.push(iroha_da_ingest_tool());
-    tools.push(iroha_da_proof_policies_tool());
-    tools.push(iroha_da_proof_policy_snapshot_tool());
-    tools.push(iroha_da_manifests_get_tool());
-    tools.push(iroha_da_commitments_list_tool());
-    tools.push(iroha_da_commitments_prove_tool());
-    tools.push(iroha_da_commitments_verify_tool());
-    tools.push(iroha_da_pin_intents_list_tool());
-    tools.push(iroha_da_pin_intents_prove_tool());
-    tools.push(iroha_da_pin_intents_verify_tool());
-    tools.push(iroha_runtime_abi_active_tool());
-    tools.push(iroha_runtime_abi_hash_tool());
-    tools.push(iroha_runtime_metrics_tool());
-    tools.push(iroha_runtime_upgrades_list_tool());
-    tools.push(iroha_runtime_upgrades_propose_tool());
-    tools.push(iroha_runtime_upgrades_activate_tool());
-    tools.push(iroha_runtime_upgrades_cancel_tool());
-    tools.push(iroha_ledger_headers_tool());
-    tools.push(iroha_ledger_state_root_tool());
-    tools.push(iroha_ledger_state_proof_tool());
-    tools.push(iroha_ledger_block_proof_tool());
-    tools.push(iroha_bridge_finality_proof_tool());
-    tools.push(iroha_bridge_finality_bundle_tool());
-    tools.push(iroha_proofs_get_tool());
-    tools.push(iroha_proofs_query_tool());
-    tools.push(iroha_proofs_retention_tool());
-    tools.push(iroha_gov_contract_get_tool());
-    tools.push(iroha_gov_proposals_deploy_contract_tool());
     tools.push(iroha_gov_proposals_get_tool());
     tools.push(iroha_gov_locks_get_tool());
     tools.push(iroha_gov_referenda_get_tool());
@@ -615,67 +614,12 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_gov_ballots_zk_v1_tool());
     tools.push(iroha_gov_ballots_zk_v1_ballot_proof_tool());
     tools.push(iroha_gov_ballots_plain_tool());
-    tools.push(iroha_gov_protected_namespaces_list_tool());
-    tools.push(iroha_gov_protected_namespaces_update_tool());
-    tools.push(iroha_gov_unlocks_stats_tool());
-    tools.push(iroha_gov_council_current_tool());
-    tools.push(iroha_gov_citizens_count_tool());
     tools.push(iroha_gov_enact_tool());
     tools.push(iroha_gov_finalize_tool());
-    tools.push(iroha_aliases_resolve_tool());
-    tools.push(iroha_aliases_resolve_index_tool());
-    tools.push(iroha_aliases_by_account_tool());
-    tools.push(iroha_contracts_code_get_tool());
-    tools.push(iroha_contracts_code_bytes_get_tool());
-    tools.push(iroha_contracts_call_tool());
-    tools.push(iroha_contracts_call_and_wait_tool());
-    tools.push(iroha_contracts_state_get_tool());
-    tools.push(iroha_accounts_list_tool());
-    tools.push(iroha_accounts_get_tool());
-    tools.push(iroha_accounts_qr_tool());
-    tools.push(iroha_accounts_query_tool());
-    tools.push(iroha_accounts_onboard_plan_tool());
-    tools.push(iroha_accounts_onboard_tool());
-    tools.push(iroha_accounts_faucet_tool());
-    tools.push(iroha_account_transactions_tool());
-    tools.push(iroha_account_history_tool());
-    tools.push(iroha_account_transactions_query_tool());
-    tools.push(iroha_transactions_query_tool());
-    tools.push(iroha_transactions_visible_query_tool());
-    tools.push(iroha_account_assets_tool());
-    tools.push(iroha_account_assets_query_tool());
-    tools.push(iroha_account_permissions_tool());
-    tools.push(iroha_account_portfolio_tool());
-    tools.push(iroha_domains_list_tool());
-    tools.push(iroha_domains_get_tool());
-    tools.push(iroha_domains_query_tool());
     tools.extend(iroha_musubi_v1_tools(&spec));
-    tools.push(iroha_subscriptions_plans_list_tool());
-    tools.push(iroha_subscriptions_plans_create_tool());
-    tools.push(iroha_subscriptions_list_tool());
-    tools.push(iroha_subscriptions_create_tool());
-    tools.push(iroha_subscriptions_get_tool());
-    tools.push(iroha_subscriptions_pause_tool());
-    tools.push(iroha_subscriptions_resume_tool());
-    tools.push(iroha_subscriptions_cancel_tool());
-    tools.push(iroha_subscriptions_keep_tool());
-    tools.push(iroha_subscriptions_usage_tool());
-    tools.push(iroha_subscriptions_charge_now_tool());
-    tools.push(iroha_asset_definitions_tool());
-    tools.push(iroha_asset_definitions_get_tool());
-    tools.push(iroha_asset_definitions_query_tool());
-    tools.push(iroha_asset_holders_tool());
-    tools.push(iroha_asset_holders_query_tool());
     tools.push(iroha_assets_list_tool());
-    tools.push(iroha_assets_get_tool());
-    tools.push(iroha_nfts_chain_list_tool());
     tools.push(iroha_nfts_list_tool());
-    tools.push(iroha_nfts_get_tool());
-    tools.push(iroha_nfts_query_tool());
-    tools.push(iroha_rwas_chain_list_tool());
     tools.push(iroha_rwas_list_tool());
-    tools.push(iroha_rwas_get_tool());
-    tools.push(iroha_rwas_query_tool());
     tools.push(iroha_iso20022_pacs008_submit_tool());
     tools.push(iroha_iso20022_pacs009_submit_tool());
     tools.push(iroha_iso20022_pacs002_submit_tool());
@@ -686,17 +630,6 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_iso20022_sese025_submit_tool());
     tools.push(iroha_iso20022_colr012_submit_tool());
     tools.push(iroha_iso20022_status_get_tool());
-    tools.push(iroha_queries_submit_tool());
-    tools.push(iroha_transactions_list_tool());
-    tools.push(iroha_transactions_get_tool());
-    tools.push(iroha_instructions_list_tool());
-    tools.push(iroha_instructions_get_tool());
-    tools.push(iroha_blocks_list_tool());
-    tools.push(iroha_blocks_get_tool());
-    tools.push(iroha_transactions_submit_tool());
-    tools.push(iroha_transactions_submit_and_wait_tool());
-    tools.push(iroha_transactions_wait_tool());
-    tools.push(iroha_transactions_status_tool());
 
     // Manual tools share the same projection boundary as OpenAPI-derived tools.
     // Keep this final guard so a custom dispatcher cannot bypass the catalog.
@@ -870,9 +803,9 @@ fn is_manual_read_tool_name(name: &str) -> bool {
     matches!(
         name,
         "connect.ws.ticket"
-            | "connect.status"
+            | "connect.session.status"
             | "iroha.connect.ws.ticket"
-            | "iroha.connect.status"
+            | "iroha.connect.session.status"
             | "iroha.health"
             | "iroha.accounts.qr"
             | "iroha.accounts.transactions"
@@ -1120,9 +1053,9 @@ async fn handle_tools_call(
         "connect.session.delete" | "iroha.connect.session.delete" => mcp_tool_response(
             dispatch_connect_session_delete(&app, inbound_headers, &arguments).await,
         ),
-        "connect.status" | "iroha.connect.status" => {
-            mcp_tool_response(dispatch_connect_status(&app, inbound_headers, &arguments).await)
-        }
+        "connect.session.status" | "iroha.connect.session.status" => mcp_tool_response(
+            dispatch_connect_session_status(&app, inbound_headers, &arguments).await,
+        ),
         "iroha.vpn.profile" => mcp_tool_response(
             dispatch_simple_get(&app, inbound_headers, &arguments, "/v1/vpn/profile").await,
         ),
@@ -1754,6 +1687,10 @@ async fn handle_tools_call_batch(
     }
 
     jsonrpc_result_response(id, norito::json!({ "results": results }))
+}
+
+fn mcp_tool_response(result: Result<Value, String>) -> Value {
+    result.map_or_else(mcp_tool_error, mcp_tool_success)
 }
 
 fn mcp_tool_success(structured: Value) -> Value {
@@ -2693,33 +2630,7 @@ async fn dispatch_connect_session_delete(
     .await
 }
 
-async fn dispatch_connect_status(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let mut path = String::from("/v1/connect/status");
-    if let Some(sid) = extract_optional_connect_sid_argument(arguments)? {
-        path.push_str("?sid=");
-        path.push_str(&urlencoding::encode(sid));
-    }
-    let extra_headers = connect_management_headers(arguments)?;
-    dispatch_route_with_extra_header_policy(
-        app,
-        inbound_headers,
-        Method::GET,
-        path.as_str(),
-        extra_headers.as_ref(),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        ExtraHeaderPolicy::ConnectManagement,
-    )
-    .await
-}
+include!("mcp/connect_status_tools.rs");
 
 async fn dispatch_simple_get(
     app: &SharedAppState,
@@ -2741,6 +2652,23 @@ async fn dispatch_simple_get(
             .map(str::to_owned),
     )
     .await
+}
+
+/// Render an exact MCP account input into the strict ASCII auth-header form.
+fn vpn_canonical_auth_account_header_value(account: &str) -> Result<String, String> {
+    if account.is_empty() || account.trim() != account {
+        return Err("`canonical_auth.account` must be exact and non-empty".to_owned());
+    }
+    match AccountAddress::parse_encoded(account, None) {
+        Ok(address) => address
+            .canonical_hex()
+            .map_err(|err| format!("failed to encode `canonical_auth.account`: {err}")),
+        Err(_) if account.bytes().all(|byte| byte.is_ascii_graphic()) => Ok(account.to_owned()),
+        Err(_) => Err(
+            "`canonical_auth.account` must be a canonical I105 account or printable ASCII account alias"
+                .to_owned(),
+        ),
+    }
 }
 
 fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
@@ -2787,6 +2715,7 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
             let account = account.ok_or_else(|| {
                 "signature authentication requires `canonical_auth.account`".to_owned()
             })?;
+            let account = vpn_canonical_auth_account_header_value(&account)?;
             headers.insert(crate::HEADER_ACCOUNT.into(), Value::String(account));
             headers.insert(crate::HEADER_SIGNATURE.into(), Value::String(signature));
             headers.insert(
@@ -2797,6 +2726,7 @@ fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
         }
         (None, None, None, Some(witness)) => {
             if let Some(account) = account {
+                let account = vpn_canonical_auth_account_header_value(&account)?;
                 headers.insert(crate::HEADER_ACCOUNT.into(), Value::String(account));
             }
             headers.insert(crate::HEADER_WITNESS.into(), Value::String(witness));
@@ -5685,6 +5615,20 @@ fn reject_unknown_arguments(
 }
 
 fn build_iso20022_payload_body(arguments: &Map) -> Result<(Vec<u8>, Option<String>), String> {
+    reject_unknown_arguments(
+        arguments,
+        &[
+            "body_base64",
+            "message_xml",
+            "xml",
+            "body",
+            "content_type",
+            "profile",
+            "operator_auth",
+            "accept",
+        ],
+        "ISO 20022 submission",
+    )?;
     let mut adapted = arguments.clone();
     if !adapted.contains_key("body_base64") && !adapted.contains_key("body") {
         if let Some(xml) = arguments
@@ -5712,30 +5656,63 @@ fn build_iso20022_payload_body(arguments: &Map) -> Result<(Vec<u8>, Option<Strin
     build_request_body(&adapted)
 }
 
-fn iso20022_profile_headers_argument(arguments: &Map) -> Result<Option<Value>, String> {
-    let mut headers = arguments
-        .get("headers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(raw_profile) = arguments.get("profile") {
-        let profile = raw_profile
-            .as_str()
-            .ok_or_else(|| "`profile` must be a string".to_owned())?
-            .trim();
-        if profile.is_empty() {
-            return Err("`profile` must not be empty".to_owned());
-        }
-        headers.insert(
-            "X-Iroha-Iso-Profile".to_owned(),
-            Value::String(profile.to_owned()),
-        );
+fn iso20022_operator_auth_headers(arguments: &Map) -> Result<Value, String> {
+    let auth = arguments
+        .get("operator_auth")
+        .ok_or_else(|| {
+            "`operator_auth` is required and must be signed for the exact inner ISO 20022 route"
+                .to_owned()
+        })?
+        .as_object()
+        .ok_or_else(|| "`operator_auth` must be an object".to_owned())?;
+    reject_unknown_arguments(
+        auth,
+        &["public_key", "timestamp_ms", "nonce", "signature"],
+        "ISO 20022 operator authentication",
+    )?;
+    let required_string = |name: &str| -> Result<String, String> {
+        auth.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("non-empty `operator_auth.{name}` is required"))
+    };
+    let timestamp_ms = auth
+        .get("timestamp_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "unsigned integer `operator_auth.timestamp_ms` is required".to_owned())?;
+    let mut headers = Map::new();
+    headers.insert(
+        "X-Iroha-Operator-Public-Key".to_owned(),
+        Value::String(required_string("public_key")?),
+    );
+    headers.insert(
+        "X-Iroha-Operator-Timestamp-Ms".to_owned(),
+        Value::from(timestamp_ms),
+    );
+    headers.insert(
+        "X-Iroha-Operator-Nonce".to_owned(),
+        Value::String(required_string("nonce")?),
+    );
+    headers.insert(
+        "X-Iroha-Operator-Signature".to_owned(),
+        Value::String(required_string("signature")?),
+    );
+    Ok(Value::Object(headers))
+}
+
+fn iso20022_route_with_profile(base: &str, arguments: &Map) -> Result<String, String> {
+    let Some(raw_profile) = arguments.get("profile") else {
+        return Ok(base.to_owned());
+    };
+    let profile = raw_profile
+        .as_str()
+        .ok_or_else(|| "`profile` must be a string".to_owned())?
+        .trim();
+    if profile.is_empty() {
+        return Err("`profile` must not be empty".to_owned());
     }
-    if headers.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(Value::Object(headers)))
-    }
+    Ok(format!("{base}?profile={}", urlencoding::encode(profile)))
 }
 
 async fn dispatch_iroha_iso20022_pacs008_submit(
@@ -5744,13 +5721,14 @@ async fn dispatch_iroha_iso20022_pacs008_submit(
     arguments: &Map,
 ) -> Result<Value, String> {
     let (body, content_type) = build_iso20022_payload_body(arguments)?;
-    let headers = iso20022_profile_headers_argument(arguments)?;
+    let headers = iso20022_operator_auth_headers(arguments)?;
+    let route = iso20022_route_with_profile("/v1/iso20022/pacs008", arguments)?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        "/v1/iso20022/pacs008",
-        headers.as_ref(),
+        &route,
+        Some(&headers),
         body,
         content_type,
         arguments
@@ -5767,13 +5745,14 @@ async fn dispatch_iroha_iso20022_pacs009_submit(
     arguments: &Map,
 ) -> Result<Value, String> {
     let (body, content_type) = build_iso20022_payload_body(arguments)?;
-    let headers = iso20022_profile_headers_argument(arguments)?;
+    let headers = iso20022_operator_auth_headers(arguments)?;
+    let route = iso20022_route_with_profile("/v1/iso20022/pacs009", arguments)?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        "/v1/iso20022/pacs009",
-        headers.as_ref(),
+        &route,
+        Some(&headers),
         body,
         content_type,
         arguments
@@ -5791,13 +5770,14 @@ async fn dispatch_iroha_iso20022_lifecycle_submit(
     route: &str,
 ) -> Result<Value, String> {
     let (body, content_type) = build_iso20022_payload_body(arguments)?;
-    let headers = iso20022_profile_headers_argument(arguments)?;
+    let headers = iso20022_operator_auth_headers(arguments)?;
+    let route = iso20022_route_with_profile(route, arguments)?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        route,
-        headers.as_ref(),
+        &route,
+        Some(&headers),
         body,
         content_type,
         arguments
@@ -5813,17 +5793,30 @@ async fn dispatch_iroha_iso20022_status_get(
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &[
+            "msg_id",
+            "message_id",
+            "id",
+            "path",
+            "operator_auth",
+            "accept",
+        ],
+        "ISO 20022 status request",
+    )?;
     let msg_id = extract_iso20022_message_id_argument(arguments)?;
     let mut path_args = Map::new();
     path_args.insert("msg_id".into(), Value::String(msg_id));
     let path_value = Value::Object(path_args);
     let route = fill_path_template("/v1/iso20022/messages/{msg_id}", Some(&path_value))?;
+    let headers = iso20022_operator_auth_headers(arguments)?;
     dispatch_route(
         app,
         inbound_headers,
         Method::GET,
         route.as_str(),
-        arguments.get("headers"),
+        Some(&headers),
         Vec::new(),
         None,
         arguments
@@ -6211,30 +6204,6 @@ fn extract_connect_sid_argument(arguments: &Map) -> Result<&str, String> {
             "`sid` is required (provide `sid`, `session_id`, `path.sid`, or `path.session_id`)"
                 .to_owned()
         })
-}
-
-fn extract_optional_connect_sid_argument(arguments: &Map) -> Result<Option<&str>, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(sid) = path.get("sid").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(Some(sid));
-        }
-        if let Some(sid) = path.get("session_id").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(Some(sid));
-        }
-    }
-
-    Ok(arguments
-        .get("sid")
-        .or_else(|| arguments.get("session_id"))
-        .and_then(Value::as_str)
-        .filter(|sid| !sid.is_empty()))
 }
 
 fn connect_management_headers(arguments: &Map) -> Result<Option<Value>, String> {
@@ -7950,44 +7919,6 @@ fn parse_node_url(raw: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-fn connect_ws_ticket_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.ws.ticket".to_owned(),
-        effect: manual_tool_effect_from_name("connect.ws.ticket"),
-        description: "Build Connect WebSocket join metadata (URL + auth headers/protocol token)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/connect/ws".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["role"],
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "role": { "type": "string", "enum": ["app", "wallet"] },
-                "token": {
-                    "type": "string",
-                    "description": "Explicit token for the selected role."
-                },
-                "token_app": {
-                    "type": "string",
-                    "description": "Token alias used when `role=app` and `token` is omitted."
-                },
-                "token_wallet": {
-                    "type": "string",
-                    "description": "Token alias used when `role=wallet` and `token` is omitted."
-                },
-                "node_url": { "type": "string", "description": "Optional node URL; defaults to Host/X-Forwarded-Proto from the MCP request." }
-            },
-            "description": "Provide `role` plus one of `sid` or `session_id`."
-        }),
-    }
-}
-
 fn connect_session_create_tool() -> ToolSpec {
     ToolSpec {
         name: "connect.session.create".to_owned(),
@@ -8082,74 +8013,6 @@ fn connect_session_create_and_ticket_tool() -> ToolSpec {
     }
 }
 
-fn connect_session_delete_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.session.delete".to_owned(),
-        effect: manual_tool_effect_from_name("connect.session.delete"),
-        description: "Delete/purge an Iroha Connect session by SID using the management token or an Authorization header.".to_owned(),
-        method: Method::DELETE,
-        path_template: "/v1/connect/session/{sid}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "token_management": {
-                    "type": "string",
-                    "description": "Management bearer token returned by `connect.session.create`; the dispatcher maps this to `Authorization: Bearer ...`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            },
-            "description": "Provide `sid` or `session_id`. The dispatcher still accepts `path.sid` and `path.session_id` for backward compatibility, but the published tool parameters stay flat for OpenAI-compatible clients."
-        }),
-    }
-}
-
-fn connect_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.status".to_owned(),
-        effect: manual_tool_effect_from_name("connect.status"),
-        description: "Get redacted aggregate Iroha Connect status, or token-gated per-session status when `sid` and `token_management` are provided.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/connect/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "token_management": {
-                    "type": "string",
-                    "description": "Management bearer token required for per-session status."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_connect_ws_ticket_tool() -> ToolSpec {
-    let mut tool = connect_ws_ticket_tool();
-    tool.name = "iroha.connect.ws.ticket".to_owned();
-    tool.description = "Alias for connect.ws.ticket.".to_owned();
-    tool
-}
-
 fn iroha_connect_session_create_tool() -> ToolSpec {
     let mut tool = connect_session_create_tool();
     tool.name = "iroha.connect.session.create".to_owned();
@@ -8164,40 +8027,7 @@ fn iroha_connect_session_create_and_ticket_tool() -> ToolSpec {
     tool
 }
 
-fn iroha_connect_session_delete_tool() -> ToolSpec {
-    let mut tool = connect_session_delete_tool();
-    tool.name = "iroha.connect.session.delete".to_owned();
-    tool.description = "Alias for connect.session.delete.".to_owned();
-    tool
-}
-
-fn iroha_connect_status_tool() -> ToolSpec {
-    let mut tool = connect_status_tool();
-    tool.name = "iroha.connect.status".to_owned();
-    tool.description = "Alias for connect.status.".to_owned();
-    tool
-}
-
-fn iroha_vpn_profile_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.profile".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.vpn.profile"),
-        description: "Fetch the public Sora VPN profile advertised by Torii.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/vpn/profile".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
+include!("mcp/iso20022_tools.rs");
 
 fn vpn_canonical_auth_schema() -> Value {
     norito::json!({
@@ -8406,1571 +8236,6 @@ fn iroha_vpn_receipts_list_tool() -> ToolSpec {
     }
 }
 
-fn iroha_health_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.health".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.health"),
-        description: "Get node liveness status (`/health`).".to_owned(),
-        method: Method::GET,
-        path_template: "/health".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.status".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.status"),
-        description: "Get node status snapshot (`/status`).".to_owned(),
-        method: Method::GET,
-        path_template: "/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_parameters_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.parameters.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.parameters.get"),
-        description: "Get node parameters snapshot (`/v1/parameters`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/parameters".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_capabilities_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.capabilities".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.node.capabilities"),
-        description: "Get node capability metadata (`/v1/node/capabilities`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/capabilities".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_plan_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint_plan".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.node.query_projection_checkpoint_plan"),
-        description:
-            "Validate that uploaded shard refs exactly cover the canonical live query projection shard set and preview the rebuilt checkpoint (`/v1/node/query/projection/checkpoint/plan`)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/node/query/projection/checkpoint/plan".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "emitted_at_unix": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted."
-                },
-                "shards": {
-                    "type": "array",
-                    "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot.",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                            "resource",
-                            "partition_id",
-                            "archive_emitted_at_unix",
-                            "manifest_digest_hex",
-                            "storage_ticket_hex"
-                        ],
-                        "properties": {
-                            "resource": {
-                                "type": "string",
-                                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                            },
-                            "partition_id": { "type": "integer", "minimum": 0 },
-                            "asset_definition_id": { "type": "string" },
-                            "archive_emitted_at_unix": { "type": "integer", "minimum": 0 },
-                            "manifest_digest_hex": { "type": "string" },
-                            "storage_ticket_hex": { "type": "string" }
-                        }
-                    }
-                },
-                "body": { "type": "object" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_publish_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint_publish".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.node.query_projection_checkpoint_publish"),
-        description:
-            "Rebuild uploaded shard refs that exactly cover the canonical live shard set and persist the query projection checkpoint (`/v1/node/query/projection/checkpoint/publish`)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/node/query/projection/checkpoint/publish".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "emitted_at_unix": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted."
-                },
-                "shards": {
-                    "type": "array",
-                    "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot before the checkpoint is persisted.",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                            "resource",
-                            "partition_id",
-                            "archive_emitted_at_unix",
-                            "manifest_digest_hex",
-                            "storage_ticket_hex"
-                        ],
-                        "properties": {
-                            "resource": {
-                                "type": "string",
-                                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                            },
-                            "partition_id": { "type": "integer", "minimum": 0 },
-                            "asset_definition_id": { "type": "string" },
-                            "archive_emitted_at_unix": { "type": "integer", "minimum": 0 },
-                            "manifest_digest_hex": { "type": "string" },
-                            "storage_ticket_hex": { "type": "string" }
-                        }
-                    }
-                },
-                "body": { "type": "object" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_shard_catalog_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_shard_catalog".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.node.query_projection_shard_catalog"),
-        description:
-            "Enumerate the live query projection shard catalog for one resource family (`/v1/node/query/projection/catalog/{resource}`)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/query/projection/catalog/{resource}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["resource"],
-            "properties": {
-                "resource": {
-                    "type": "string",
-                    "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                },
-                "asset_definition_id": {
-                    "type": "string",
-                    "description": "Optional canonical or alias asset-definition selector used to narrow `asset_holders` entries."
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Stable entry offset within the canonical ordered catalog."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Maximum number of entries to return."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.node.query_projection_checkpoint"),
-        description:
-            "Fetch the latest query projection checkpoint descriptor (`/v1/node/query/projection/checkpoint`)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/query/projection/checkpoint".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_time_now_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.time.now".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.time.now"),
-        description: "Get node wall-clock snapshot (`/v1/time/now`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/time/now".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_time_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.time.status".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.time.status"),
-        description: "Get time synchronization status (`/v1/time/status`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/time/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_commit_certificates_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.commit_certificates".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.commit_certificates"),
-        description:
-            "List recent commit certificates (`/v1/sumeragi/commit-certificates`) with optional `from`/`limit` query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/commit-certificates".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "from": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_validator_sets_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.validator_sets.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.validator_sets.list"),
-        description: "List validator set snapshots (`/v1/sumeragi/validator-sets`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/validator-sets".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_validator_sets_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.validator_sets.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.validator_sets.get"),
-        description: "Fetch validator set snapshot by height (`/v1/sumeragi/validator-sets/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/validator-sets/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_pacemaker_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.pacemaker".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.pacemaker"),
-        description: "Fetch pacemaker status (`/v1/sumeragi/pacemaker`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/pacemaker".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_phases_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.phases".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.phases"),
-        description: "Fetch phase status (`/v1/sumeragi/phases`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/phases".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_params_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.params".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.params"),
-        description: "Fetch Sumeragi parameters (`/v1/sumeragi/params`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/params".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.status".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.status"),
-        description: "Fetch the exact reducer-owned Sumeragi v2 status (`/v1/sumeragi/status`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_leader_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.leader".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.leader"),
-        description: "Fetch current Sumeragi leader info (`/v1/sumeragi/leader`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/leader".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_qc_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.qc".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.qc"),
-        description: "Fetch latest Sumeragi quorum-certificate summary (`/v1/sumeragi/qc`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/qc".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_checkpoints_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.checkpoints".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.checkpoints"),
-        description: "Fetch Sumeragi checkpoint summary (`/v1/sumeragi/checkpoints`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/checkpoints".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_consensus_keys_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.consensus_keys".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.consensus_keys"),
-        description: "Fetch active Sumeragi consensus keys (`/v1/sumeragi/consensus-keys`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/consensus-keys".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_bls_keys_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.bls_keys".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.bls_keys"),
-        description: "Fetch Sumeragi BLS key roster (`/v1/sumeragi/bls-keys`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/bls-keys".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_key_lifecycle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.key_lifecycle".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.key_lifecycle"),
-        description: "Fetch Sumeragi key lifecycle snapshots (`/v1/sumeragi/key-lifecycle`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/key-lifecycle".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_telemetry_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.telemetry".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.telemetry"),
-        description: "Fetch Sumeragi telemetry snapshot (`/v1/sumeragi/telemetry`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/telemetry".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_commit_qc_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.commit_qc.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.commit_qc.get"),
-        description:
-            "Fetch Sumeragi commit QC by block hash (`/v1/sumeragi/commit-qcs/{block_hash}`)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/commit-qcs/{block_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "block_hash": {
-                    "type": "string",
-                    "description": "Block hash identifying the commit quorum certificate."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["block_hash"],
-                    "properties": {
-                        "block_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_evidence_count_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.evidence.count".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.evidence.count"),
-        description: "Fetch Sumeragi evidence count (`/v1/sumeragi/evidence/count`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/evidence/count".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_evidence_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.evidence.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.evidence.list"),
-        description:
-            "List Sumeragi evidence entries (`/v1/sumeragi/evidence`) with optional query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/evidence".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_penalties_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.penalties".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.vrf.penalties"),
-        description: "Fetch VRF penalties for an epoch (`/v1/sumeragi/vrf/penalties/{epoch}`; `epoch` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/penalties/{epoch}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "epoch": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.epoch`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["epoch"],
-                    "properties": {
-                        "epoch": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_epoch_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.epoch".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.sumeragi.vrf.epoch"),
-        description: "Fetch VRF epoch snapshot (`/v1/sumeragi/vrf/epoch/{epoch}`; `epoch` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/epoch/{epoch}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "epoch": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.epoch`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["epoch"],
-                    "properties": {
-                        "epoch": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_ingest_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.ingest".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.ingest"),
-        description:
-            "Ingest DA payload (`/v1/da/ingest`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/ingest".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA ingest request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_proof_policies_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.proof_policies".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.proof_policies"),
-        description: "Fetch DA proof policies (`/v1/da/proof-policies`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/proof-policies".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_proof_policy_snapshot_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.proof_policy_snapshot".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.proof_policy_snapshot"),
-        description: "Fetch DA proof policy snapshot (`/v1/da/proof-policies/snapshot`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/proof-policies/snapshot".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_manifests_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.manifests.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.manifests.get"),
-        description:
-            "Fetch DA manifest payload (`/v1/da/manifests/{ticket}`; `ticket`/`manifest_ticket`/`id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/manifests/{ticket}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "ticket": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.ticket`."
-                },
-                "manifest_ticket": {
-                    "type": "string",
-                    "description": "Alias for `ticket`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `ticket`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["ticket"],
-                    "properties": {
-                        "ticket": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.commitments.list"),
-        description:
-            "List DA commitments (`/v1/da/commitments`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment list request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_prove_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.prove".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.commitments.prove"),
-        description:
-            "Compute a DA commitment Merkle proof (`/v1/da/commitments/prove`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments/prove".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment proof request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_verify_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.verify".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.commitments.verify"),
-        description:
-            "Verify DA commitment payload (`/v1/da/commitments/verify`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments/verify".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment verification request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.pin_intents.list"),
-        description:
-            "List DA pin intents (`/v1/da/pin-intents`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin-intents".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents listing request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_prove_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.prove".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.pin_intents.prove"),
-        description:
-            "Build a DA pin-intent Merkle membership proof bound to the exact committed block bundle (`/v1/da/pin-intents/prove`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin-intents/prove".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents prove request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_verify_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.verify".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.da.pin_intents.verify"),
-        description:
-            "Verify a DA pin-intent Merkle membership proof against its committed block header (`/v1/da/pin-intents/verify`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin-intents/verify".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents verification request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_abi_active_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.abi.active".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.abi.active"),
-        description: "Fetch the active runtime ABI version (`/v1/runtime/abi/active`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/abi/active".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_abi_hash_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.abi.hash".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.abi.hash"),
-        description: "Fetch active runtime ABI hash (`/v1/runtime/abi/hash`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/abi/hash".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_metrics_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.metrics".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.metrics"),
-        description: "Fetch runtime metrics (`/v1/runtime/metrics`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/metrics".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.upgrades.list"),
-        description: "List runtime upgrades (`/v1/runtime/upgrades`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/upgrades".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_propose_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.propose".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.upgrades.propose"),
-        description:
-            "Propose a runtime upgrade (`/v1/runtime/upgrades/propose`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/propose".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw runtime-upgrade proposal payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_activate_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.activate".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.upgrades.activate"),
-        description: "Activate a runtime upgrade (`/v1/runtime/upgrades/activate/{id}`; `id`/`upgrade_id` shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/activate/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "upgrade_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional activation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_cancel_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.cancel".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.runtime.upgrades.cancel"),
-        description: "Cancel a runtime upgrade (`/v1/runtime/upgrades/cancel/{id}`; `id`/`upgrade_id` shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/cancel/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "upgrade_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional cancellation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_headers_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.headers".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.ledger.headers"),
-        description:
-            "Fetch recent block headers (`/v1/ledger/headers`) with optional `from`/`limit` query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/headers".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "from": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_state_root_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.state_root".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.ledger.state_root"),
-        description: "Fetch execution state root by height (`/v1/ledger/state/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/state/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_state_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.state_proof".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.ledger.state_proof"),
-        description: "Fetch execution state proof (QC) by height (`/v1/ledger/state-proof/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/state-proof/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_block_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.block_proof".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.ledger.block_proof"),
-        description: "Fetch block-entry Merkle proofs (`/v1/ledger/block/{height}/proof/{entry_hash}`; `height`/`block_height` and `entry_hash`/`tx_hash`/`hash` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/block/{height}/proof/{entry_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "entry_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.entry_hash`."
-                },
-                "tx_hash": {
-                    "type": "string",
-                    "description": "Alias for `entry_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `entry_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height", "entry_hash"],
-                    "properties": {
-                        "height": { "type": "integer" },
-                        "entry_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_bridge_finality_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.bridge.finality.proof".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.bridge.finality.proof"),
-        description: "Fetch bridge finality proof by height (`/v1/bridge/finality/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/bridge/finality/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_bridge_finality_bundle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.bridge.finality.bundle".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.bridge.finality.bundle"),
-        description: "Fetch bridge finality commitment+justification bundle by height (`/v1/bridge/finality/bundle/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/bridge/finality/bundle/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.proofs.get"),
-        description:
-            "Fetch a proof record by id (`/v1/proofs/{id}`; `id`/`proof_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/proofs/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "proof_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.proofs.query"),
-        description:
-            "Query proof records (`/v1/proofs/query`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/proofs/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw proof query payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_retention_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.retention".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.proofs.retention"),
-        description: "Fetch proof retention status (`/v1/proofs/retention`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/proofs/retention".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn governance_proposal_id_v1_schema(description: &str) -> Value {
     norito::json!({
         "type": "string",
@@ -10075,53 +8340,6 @@ fn iroha_gov_post_tool_with_fields(
         path_template: path_template.to_owned(),
         input_schema,
     }
-}
-
-fn iroha_gov_post_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
-    iroha_gov_post_tool_with_fields(name, description, path_template, &[])
-}
-
-fn iroha_gov_contract_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.contract.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.gov.contract.get"),
-        description:
-            "Read the governance binding for one contract address (`/v1/gov/contracts/{contract_address}`; `contract_address` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/contracts/{contract_address}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "contract_address": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.contract_address`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["contract_address"],
-                    "properties": {
-                        "contract_address": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_proposals_deploy_contract_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.proposals.deploy_contract",
-        "Propose contract deployment (`/v1/gov/proposals/deploy-contract`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/proposals/deploy-contract",
-    )
 }
 
 fn iroha_gov_proposals_get_tool() -> ToolSpec {
@@ -10274,100 +8492,6 @@ fn iroha_gov_tally_get_tool() -> ToolSpec {
     tool
 }
 
-fn iroha_gov_protected_namespaces_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.protected_namespaces.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.gov.protected_namespaces.list"),
-        description: "List protected governance namespaces (`/v1/gov/protected-namespaces`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/protected-namespaces".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_protected_namespaces_update_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.protected_namespaces.update",
-        "Update protected governance namespaces (`/v1/gov/protected-namespaces`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/protected-namespaces",
-    )
-}
-
-fn iroha_gov_unlocks_stats_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.unlocks.stats".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.gov.unlocks.stats"),
-        description: "Fetch governance unlock statistics (`/v1/gov/unlocks/stats`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/unlocks/stats".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_council_current_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.council.current".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.gov.council.current"),
-        description: "Fetch current governance council set (`/v1/gov/council/current`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/council/current".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_citizens_count_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.citizens.count".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.gov.citizens.count"),
-        description: "Fetch exact governance citizenship registry count (`/v1/gov/citizens`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/citizens".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_gov_enact_tool() -> ToolSpec {
     iroha_gov_post_tool_with_fields(
         "iroha.gov.enact",
@@ -10402,990 +8526,6 @@ fn iroha_gov_finalize_tool() -> ToolSpec {
             ),
         ],
     )
-}
-
-fn iroha_aliases_resolve_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.resolve".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.aliases.resolve"),
-        description: "Resolve an alias to its account binding (`/v1/aliases/resolve`).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/resolve".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias resolve payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "alias": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.alias`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_aliases_resolve_index_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.resolve_index".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.aliases.resolve_index"),
-        description: "Resolve an alias index to its account binding (`/v1/aliases/resolve-index`)."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/resolve-index".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias-index resolve payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `body.index`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_aliases_by_account_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.by_account".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.aliases.by_account"),
-        description: "List aliases bound to an account (`/v1/aliases/by-account`).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/by-account".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias-by-account payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.account_id`."
-                },
-                "dataspace": {
-                    "type": "string",
-                    "description": "Optional convenience shortcut for `body.dataspace`."
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional convenience shortcut for `body.domain`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_post_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        effect: manual_tool_effect_from_name(name),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_code_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.code.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.contracts.code.get"),
-        description: "Fetch contract code metadata (`code_hash` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/code/{code_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.code_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `code_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["code_hash"],
-                    "properties": {
-                        "code_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_code_bytes_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.code.bytes.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.contracts.code.bytes.get"),
-        description:
-            "Fetch contract code bytes (`/v1/contracts/code-bytes/{code_hash}`; `code_hash` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/code-bytes/{code_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.code_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `code_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["code_hash"],
-                    "properties": {
-                        "code_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_call_tool() -> ToolSpec {
-    iroha_contracts_post_tool(
-        "iroha.contracts.call",
-        "Call a deployed contract instance (`/v1/contracts/call`).",
-        "/v1/contracts/call",
-    )
-}
-
-fn iroha_contracts_call_and_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.call_and_wait".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.contracts.call_and_wait"),
-        description:
-            "Call a deployed contract instance and poll pipeline status until a terminal state."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/contracts/call".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Optional known transaction hash override."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Polling timeout in milliseconds (default 30000, max 600000)."
-                },
-                "poll_interval_ms": {
-                    "type": "integer",
-                    "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Committed, Applied, Rejected, Expired)."
-                },
-                "status_accept": {
-                    "type": "string",
-                    "description": "Optional Accept header for status polling calls (defaults to application/json)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_state_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.state.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.contracts.state.get"),
-        description:
-            "Read contract state (`/v1/contracts/state`) using path/paths/prefix query modes."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/state".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "path": { "type": "string" },
-                "paths": { "type": "string" },
-                "prefix": { "type": "string" },
-                "include_value": { "type": "boolean" },
-                "offset": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.list"),
-        description:
-            "List accounts with optional query filters/pagination (supports flat top-level query args)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.get"),
-        description:
-            "Fetch canonical account detail from the same-route account read (`account_id` shortcut supported). Defaults to JSON; set accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_qr_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.qr".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.qr"),
-        description: "Fetch explorer account QR code (`account_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/accounts/{account_id}/qr".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.query"),
-        description:
-            "Query accounts with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_onboard_plan_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.onboard.plan".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.onboard.plan"),
-        description: "Plan sponsored onboarding without mutating state. Send the dedicated token only as the outer MCP X-Iroha-Onboarding-Token header."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/onboard/plan".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "oneOf": [
-                { "required": ["body"] },
-                { "required": ["version", "alias", "account_id"] }
-            ],
-            "properties": {
-                "version": { "type": "integer", "const": 1 },
-                "alias": { "type": "string" },
-                "account_id": { "type": "string" },
-                "permissions": { "type": "array", "items": { "type": "string" } },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["version", "alias", "account_id"],
-                    "properties": {
-                        "version": { "type": "integer", "const": 1 },
-                        "alias": { "type": "string" },
-                        "account_id": { "type": "string" },
-                        "permissions": { "type": "array", "items": { "type": "string" } }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request."
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_onboard_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.onboard".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.onboard"),
-        description: "Apply a stateless receipt returned by iroha.accounts.onboard.plan. The dedicated onboarding token is accepted only from the outer MCP request."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/onboard".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "oneOf": [
-                { "required": ["body"] },
-                { "required": ["receipt"] }
-            ],
-            "properties": {
-                "receipt": { "type": "object", "additionalProperties": true },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["receipt"],
-                    "properties": {
-                        "receipt": { "type": "object", "additionalProperties": true }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request."
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_faucet_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.faucet".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.faucet"),
-        description:
-            "Request starter testnet funds for an existing account (`account_id` shortcut supported when `body` is omitted)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/faucet".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.account_id`."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw faucet request body. If provided, it takes precedence over shortcuts."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_transactions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.transactions".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.transactions"),
-        description:
-            "List transactions authored by a specific account (`account_id` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/transactions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_history_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.history".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.history"),
-        description:
-            "List indexed account activity, including incoming and outgoing account history."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/history".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "asset_id": { "type": "string" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_transactions_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.transactions.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.transactions.query"),
-        description: "Query transactions authored by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/{account_id}/transactions/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_query_tool() -> ToolSpec {
-    transactions_query_tool(
-        "iroha.transactions.query",
-        "/v1/transactions/query",
-        "Query committed transactions with QueryEnvelope shortcuts. Intended for privileged operator and developer use.",
-    )
-}
-
-fn iroha_transactions_visible_query_tool() -> ToolSpec {
-    transactions_query_tool(
-        "iroha.transactions.visible.query",
-        "/v1/transactions/visible/query",
-        "Query committed transactions visible to the authenticated viewer with QueryEnvelope shortcuts.",
-    )
-}
-
-fn transactions_query_tool(name: &str, path_template: &str, description: &str) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        effect: manual_tool_effect_from_name(name),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_assets_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.assets".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.assets"),
-        description: "List assets held by a specific account (`account_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/assets".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_assets_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.assets.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.assets.query"),
-        description: "Query assets held by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/{account_id}/assets/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_permissions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.permissions".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.permissions"),
-        description:
-            "List permissions granted to a specific account (`account_id` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/permissions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_portfolio_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.portfolio".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.accounts.portfolio"),
-        description: "Fetch a UAID portfolio snapshot (`uaid` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{uaid}/portfolio".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "uaid": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.uaid`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["uaid"],
-                    "properties": {
-                        "uaid": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "asset_id": {
-                    "type": "string",
-                    "description": "Optional asset-id filter."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.domains.list"),
-        description: "List domains with optional flat pagination/query fields.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/domains".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.domains.get"),
-        description: "Fetch explorer domain detail (`domain_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/domains/{domain_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "domain_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.domain_id`."
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Alias for `domain_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["domain_id"],
-                    "properties": {
-                        "domain_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.domains.query"),
-        description:
-            "Query domains with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/domains/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
 }
 
 fn iroha_musubi_v1_tools(spec: &Value) -> impl Iterator<Item = ToolSpec> + '_ {
@@ -11436,531 +8576,6 @@ fn iroha_musubi_v1_tools(spec: &Value) -> impl Iterator<Item = ToolSpec> + '_ {
     })
 }
 
-fn iroha_subscriptions_plans_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.plans.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.subscriptions.plans.list"),
-        description: "List subscription plans with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions/plans".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "provider": { "type": "string" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_plans_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.plans.create".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.subscriptions.plans.create"),
-        description: "Create a subscription plan (`body` payload).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/subscriptions/plans".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Subscription plan payload. When omitted, `{}` is submitted."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.subscriptions.list"),
-        description: "List subscriptions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "owned_by": { "type": "string" },
-                "provider": { "type": "string" },
-                "status": { "type": "string" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.create".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.subscriptions.create"),
-        description:
-            "Build an unsigned subscription creation draft for local signing (`body` required)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/subscriptions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["body"],
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["authority", "subscription_id", "plan_id"],
-                    "properties": {
-                        "authority": { "type": "string", "minLength": 1 },
-                        "subscription_id": { "type": "string", "minLength": 1 },
-                        "plan_id": { "type": "string", "minLength": 1 },
-                        "billing_trigger_id": { "type": "string", "minLength": 1 },
-                        "usage_trigger_id": { "type": "string", "minLength": 1 },
-                        "first_charge_ms": { "type": "integer", "minimum": 0 },
-                        "grant_usage_to_provider": { "type": "boolean" }
-                    },
-                    "description": "Exact first-release subscription creation draft request. Private keys are forbidden."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.subscriptions.get"),
-        description: "Fetch subscription detail (`subscription_id`/`id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions/{subscription_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "subscription_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.subscription_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `subscription_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["subscription_id"],
-                    "properties": {
-                        "subscription_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_cancel_tool() -> ToolSpec {
-    iroha_subscription_draft_action_tool(
-        "iroha.subscriptions.cancel",
-        "Build an unsigned subscription cancellation draft for local signing.",
-        "cancel",
-    )
-}
-
-fn iroha_subscriptions_pause_tool() -> ToolSpec {
-    iroha_subscription_draft_action_tool(
-        "iroha.subscriptions.pause",
-        "Build an unsigned subscription pause draft for local signing.",
-        "pause",
-    )
-}
-
-fn iroha_subscriptions_resume_tool() -> ToolSpec {
-    iroha_subscription_draft_action_tool(
-        "iroha.subscriptions.resume",
-        "Build an unsigned subscription resume draft for local signing.",
-        "resume",
-    )
-}
-
-fn iroha_subscriptions_keep_tool() -> ToolSpec {
-    iroha_subscription_draft_action_tool(
-        "iroha.subscriptions.keep",
-        "Build an unsigned subscription keep-active draft for local signing.",
-        "keep",
-    )
-}
-
-fn iroha_subscriptions_usage_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
-        "iroha.subscriptions.usage",
-        "Record subscription usage (`subscription_id` shortcut supported).",
-        "usage",
-        "Optional usage payload. When omitted, `{}` is submitted.",
-    )
-}
-
-fn iroha_subscriptions_charge_now_tool() -> ToolSpec {
-    iroha_subscription_draft_action_tool(
-        "iroha.subscriptions.charge_now",
-        "Build an unsigned subscription charge-now draft for local signing.",
-        "charge-now",
-    )
-}
-
-fn iroha_subscription_draft_action_tool(name: &str, description: &str, action: &str) -> ToolSpec {
-    let mut body_properties = Map::new();
-    body_properties.insert(
-        "authority".to_owned(),
-        norito::json!({ "type": "string", "minLength": 1 }),
-    );
-    let mut body_required = vec![Value::String("authority".to_owned())];
-    match action {
-        "resume" | "charge-now" => {
-            body_properties.insert(
-                "charge_at_ms".to_owned(),
-                norito::json!({ "type": "integer", "minimum": 0 }),
-            );
-        }
-        "cancel" => {
-            body_required.push(Value::String("cancel_mode".to_owned()));
-            body_properties.insert(
-                "cancel_mode".to_owned(),
-                norito::json!({
-                    "oneOf": [
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["mode", "value"],
-                            "properties": {
-                                "mode": { "const": "immediate" },
-                                "value": { "type": "null" }
-                            }
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["mode", "value"],
-                            "properties": {
-                                "mode": { "const": "period_end" },
-                                "value": { "type": "null" }
-                            }
-                        }
-                    ]
-                }),
-            );
-        }
-        "pause" | "keep" => {}
-        _ => unreachable!("subscription draft action tool uses a closed action set"),
-    }
-
-    ToolSpec {
-        name: name.to_owned(),
-        effect: manual_tool_effect_from_name(name),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: format!("/v1/subscriptions/{{subscription_id}}/{action}"),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["subscription_id", "body"],
-            "properties": {
-                "subscription_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Exact subscription NFT identifier."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": body_required,
-                    "properties": body_properties,
-                    "description": "Exact first-release subscription action draft request. Private keys are forbidden."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscription_action_tool(
-    name: &str,
-    description: &str,
-    action: &str,
-    body_description: &str,
-) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        effect: manual_tool_effect_from_name(name),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: format!("/v1/subscriptions/{{subscription_id}}/{action}"),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "subscription_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.subscription_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `subscription_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["subscription_id"],
-                    "properties": {
-                        "subscription_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": body_description
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_definitions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.definitions"),
-        description:
-            "List asset definitions with optional flat pagination/sort/filter query fields."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/assets/definitions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "sort": { "type": "string" },
-                "filter": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_definitions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.definitions.get"),
-        description: "Fetch explorer asset definition detail (`definition_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/asset-definitions/{definition_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_definitions_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.definitions.query"),
-        description: "Query asset definitions with QueryEnvelope shortcuts when `body` is omitted."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/assets/definitions/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_holders_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.holders".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.holders"),
-        description: "List asset holders for one definition (`definition_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/assets/{definition_id}/holders".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_holders_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.holders.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.holders.query"),
-        description: "Query asset holders for one definition (flat `definition_id` + QueryEnvelope shortcuts supported). Supports exact aggregate DSL queries, for example PAYNET PKR alias users grouped by `primary_alias_domain` with `distinct_count(account_id)` and `sum(quantity)`. Production aggregate reads serve local DA projection shards as `query_source=projection_da_cache` and hydrate missing shards from approved SoraFS providers as `query_source=projection_da_hydrated`; incomplete projections return `projection_archive_unavailable` instead of scanning live holders. `live_debug` requires an explicit debug opt-in.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/assets/{definition_id}/holders/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_assets_list_tool() -> ToolSpec {
     ToolSpec {
         name: "iroha.assets.list".to_owned(),
@@ -11981,43 +8596,6 @@ fn iroha_assets_list_tool() -> ToolSpec {
                 "owned_by": { "type": "string" },
                 "definition": { "type": "string" },
                 "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_assets_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.assets.get"),
-        description: "Fetch explorer asset detail (`asset_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/assets/{asset_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "asset_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.asset_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `asset_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["asset_id"],
-                    "properties": {
-                        "asset_id": { "type": "string" }
-                    }
-                },
                 "headers": {
                     "type": "object",
                     "additionalProperties": { "type": "string" }
@@ -12057,101 +8635,6 @@ fn iroha_nfts_list_tool() -> ToolSpec {
     }
 }
 
-fn iroha_nfts_chain_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.chain.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.nfts.chain.list"),
-        description: "List NFTs from chain state (`/v1/nfts`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/nfts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_nfts_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.nfts.get"),
-        description: "Fetch explorer NFT detail (`nft_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/nfts/{nft_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "nft_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.nft_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `nft_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["nft_id"],
-                    "properties": {
-                        "nft_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_nfts_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.nfts.query"),
-        description:
-            "Query NFTs with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/nfts/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_rwas_list_tool() -> ToolSpec {
     ToolSpec {
         name: "iroha.rwas.list".to_owned(),
@@ -12171,790 +8654,6 @@ fn iroha_rwas_list_tool() -> ToolSpec {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 },
                 "owned_by": { "type": "string" },
                 "domain": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_rwas_chain_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.chain.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.rwas.chain.list"),
-        description: "List RWA lots from chain state (`/v1/rwas`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/rwas".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_rwas_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.rwas.get"),
-        description: "Fetch explorer RWA detail (`rwa_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/rwas/{rwa_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "rwa_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.rwa_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `rwa_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["rwa_id"],
-                    "properties": {
-                        "rwa_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_rwas_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.query".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.rwas.query"),
-        description:
-            "Query RWA lots with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/rwas/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_pacs008_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.pacs008.submit".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.iso20022.pacs008.submit"),
-        description:
-            "Submit an ISO 20022 pacs.008 payload (`message_xml`/`xml` shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/iso20022/pacs008".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded pacs.008 XML payload bytes."
-                },
-                "message_xml": {
-                    "type": "string",
-                    "description": "Raw pacs.008 XML payload shortcut (encoded to bytes internally)."
-                },
-                "xml": {
-                    "type": "string",
-                    "description": "Alias for `message_xml`."
-                },
-                "body": {
-                    "description": "Optional raw request body payload."
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "Optional content type override (defaults to application/xml when `message_xml`/`xml` is used)."
-                },
-                "profile": {
-                    "type": "string",
-                    "description": "Optional ISO bridge rail profile; sent as `X-Iroha-Iso-Profile`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_pacs009_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.pacs009.submit".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.iso20022.pacs009.submit"),
-        description:
-            "Submit an ISO 20022 pacs.009 payload (`message_xml`/`xml` shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/iso20022/pacs009".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded pacs.009 XML payload bytes."
-                },
-                "message_xml": {
-                    "type": "string",
-                    "description": "Raw pacs.009 XML payload shortcut (encoded to bytes internally)."
-                },
-                "xml": {
-                    "type": "string",
-                    "description": "Alias for `message_xml`."
-                },
-                "body": {
-                    "description": "Optional raw request body payload."
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "Optional content type override (defaults to application/xml when `message_xml`/`xml` is used)."
-                },
-                "profile": {
-                    "type": "string",
-                    "description": "Optional ISO bridge rail profile; sent as `X-Iroha-Iso-Profile`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_lifecycle_submit_tool(
-    name: &str,
-    message_type: &str,
-    path_template: &str,
-    description: &str,
-) -> ToolSpec {
-    let body_description = format!("Base64/base64url encoded {message_type} XML payload bytes.");
-    let xml_description =
-        format!("Raw {message_type} XML payload shortcut (encoded to bytes internally).");
-    ToolSpec {
-        name: name.to_owned(),
-        effect: manual_tool_effect_from_name(name),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": body_description
-                },
-                "message_xml": {
-                    "type": "string",
-                    "description": xml_description
-                },
-                "xml": {
-                    "type": "string",
-                    "description": "Alias for `message_xml`."
-                },
-                "body": {
-                    "description": "Optional raw request body payload."
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "Optional content type override (defaults to application/xml when `message_xml`/`xml` is used)."
-                },
-                "profile": {
-                    "type": "string",
-                    "description": "Optional ISO bridge rail profile; sent as `X-Iroha-Iso-Profile`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_pacs002_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.pacs002.submit",
-        "pacs.002",
-        "/v1/iso20022/pacs002",
-        "Submit an ISO 20022 pacs.002 lifecycle payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_pacs004_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.pacs004.submit",
-        "pacs.004",
-        "/v1/iso20022/pacs004",
-        "Submit an ISO 20022 pacs.004 lifecycle payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_camt056_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.camt056.submit",
-        "camt.056",
-        "/v1/iso20022/camt056",
-        "Submit an ISO 20022 camt.056 lifecycle payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_sese023_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.sese023.submit",
-        "sese.023",
-        "/v1/iso20022/sese023",
-        "Submit an ISO 20022 sese.023 settlement instruction payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_sese024_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.sese024.submit",
-        "sese.024",
-        "/v1/iso20022/sese024",
-        "Submit an ISO 20022 sese.024 settlement status payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_sese025_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.sese025.submit",
-        "sese.025",
-        "/v1/iso20022/sese025",
-        "Submit an ISO 20022 sese.025 settlement confirmation payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_colr012_submit_tool() -> ToolSpec {
-    iroha_iso20022_lifecycle_submit_tool(
-        "iroha.iso20022.colr012.submit",
-        "colr.012",
-        "/v1/iso20022/colr012",
-        "Submit an ISO 20022 colr.012 collateral substitution confirmation payload (`message_xml`/`xml` shortcuts supported).",
-    )
-}
-
-fn iroha_iso20022_status_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.status.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.iso20022.status.get"),
-        description: "Fetch ISO 20022 bridge status by message id (`msg_id`/`message_id` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/iso20022/messages/{msg_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "msg_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.msg_id`."
-                },
-                "message_id": {
-                    "type": "string",
-                    "description": "Alias for `msg_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `msg_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["msg_id"],
-                    "properties": {
-                        "msg_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_queries_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.queries.submit".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.queries.submit"),
-        description:
-            "Submit a versioned SignedQuery encoded as canonical Norito bytes in `body_base64`."
-                .to_owned(),
-        method: Method::POST,
-        path_template: iroha_torii_shared::uri::QUERY.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["body_base64"],
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded versioned SignedQuery bytes."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.list"),
-        description: "List explorer transactions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/transactions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "authority": { "type": "string" },
-                "block": { "type": "integer" },
-                "status": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.get"),
-        description: "Fetch explorer transaction detail (`hash` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/transactions/{hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["hash"] },
-                        { "required": ["transaction_hash"] }
-                    ],
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `path.hash`."
-                        }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_instructions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.instructions.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.instructions.list"),
-        description: "List explorer instructions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/instructions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "authority": { "type": "string" },
-                "account": { "type": "string" },
-                "transaction_hash": { "type": "string" },
-                "transaction_status": { "type": "string" },
-                "block": { "type": "integer" },
-                "kind": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_instructions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.instructions.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.instructions.get"),
-        description: "Fetch explorer instruction detail (`hash` + `index` shortcuts supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/instructions/{hash}/{index}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.index`."
-                },
-                "instruction_index": {
-                    "type": "integer",
-                    "description": "Alias for `index`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["hash", "index"] },
-                        { "required": ["transaction_hash", "index"] }
-                    ],
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `path.hash`."
-                        },
-                        "index": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_blocks_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.blocks.list".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.blocks.list"),
-        description: "List explorer blocks with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/blocks".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_blocks_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.blocks.get".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.blocks.get"),
-        description:
-            "Fetch explorer block detail (`identifier` shortcut and block aliases supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/blocks/{identifier}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "identifier": {
-                    "description": "Convenience shortcut for `path.identifier` (hash or height)."
-                },
-                "block_identifier": {
-                    "description": "Alias for `identifier`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `identifier` using numeric block height."
-                },
-                "block_hash": {
-                    "type": "string",
-                    "description": "Alias for `identifier` using a block hash."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["identifier"],
-                    "properties": {
-                        "identifier": {}
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.submit".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.submit"),
-        description: "Submit a versioned SignedTransaction encoded as canonical Norito bytes in `body_base64`.".to_owned(),
-        method: Method::POST,
-        path_template: iroha_torii_shared::uri::TRANSACTION.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["body_base64"],
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded versioned SignedTransaction bytes."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_submit_and_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.submit_and_wait".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.submit_and_wait"),
-        description: "Submit a versioned SignedTransaction from canonical `body_base64` bytes and poll pipeline status until a configured terminal status (`Applied` by default).".to_owned(),
-        method: Method::POST,
-        path_template: iroha_torii_shared::uri::TRANSACTION.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["body_base64"],
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded versioned SignedTransaction bytes."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Optional known transaction hash; if omitted the tool attempts to decode it from the submission receipt."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Polling timeout in milliseconds (default 30000, max 600000)."
-                },
-                "poll_interval_ms": {
-                    "type": "integer",
-                    "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Applied). Include Rejected or Expired to inspect those failure outcomes."
-                },
-                "status_accept": {
-                    "type": "string",
-                    "description": "Optional Accept header for status polling calls (defaults to application/json)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.wait".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.wait"),
-        description:
-            "Poll typed pipeline status for an existing transaction hash until a terminal state. Defaults to JSON; set status_accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/pipeline/transactions/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `query.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `query.hash`."
-                        }
-                    }
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Polling timeout in milliseconds (default 30000, max 600000)."
-                },
-                "poll_interval_ms": {
-                    "type": "integer",
-                    "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Applied). Include Rejected or Expired to inspect those failure outcomes."
-                },
-                "status_accept": {
-                    "type": "string",
-                    "description": "Optional Accept header for status polling calls (defaults to application/json)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.status".to_owned(),
-        effect: manual_tool_effect_from_name("iroha.transactions.status"),
-        description:
-            "Get the latest typed pipeline status for a submitted transaction hash (`hash`/`transaction_hash` shortcuts supported). Defaults to JSON; set accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/pipeline/transactions/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `query.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `query.hash`."
-                        }
-                    }
-                },
                 "headers": {
                     "type": "object",
                     "additionalProperties": { "type": "string" }
@@ -13011,6 +8710,72 @@ pub(crate) fn invalid_json_payload(err: &json::Error) -> Value {
 mod tests {
     include!("mcp/catalog_and_policy_tests.rs");
     include!("mcp/dispatch_and_argument_tests.rs");
+    include!("mcp/iso20022_operator_auth_tests.rs");
 
     include!("mcp/body_builder_tests.rs");
+
+    #[test]
+    fn vpn_canonical_auth_emits_ascii_account_headers() {
+        let expected = AccountAddress::parse_encoded(TEST_ACCOUNT_I105, None)
+            .expect("canonical I105 fixture")
+            .canonical_hex()
+            .expect("canonical account hex");
+        for arguments in [
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "signature": "signature",
+                    "timestamp_ms": 1_u64,
+                    "nonce": "nonce"
+                }
+            }),
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "witness": "witness"
+                }
+            }),
+        ] {
+            let headers = vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect("canonical authentication headers");
+            let account = headers
+                .as_object()
+                .and_then(|headers| headers.get(crate::HEADER_ACCOUNT))
+                .and_then(Value::as_str)
+                .expect("account header");
+            assert_eq!(account, expected);
+            assert!(account.is_ascii());
+        }
+
+        let alias_arguments = norito::json!({
+            "canonical_auth": {
+                "account": "operator@sora",
+                "witness": "witness"
+            }
+        });
+        let alias_headers =
+            vpn_canonical_auth_headers(alias_arguments.as_object().expect("alias arguments"))
+                .expect("ASCII alias authentication headers");
+        assert_eq!(
+            alias_headers
+                .as_object()
+                .and_then(|headers| headers.get(crate::HEADER_ACCOUNT))
+                .and_then(Value::as_str),
+            Some("operator@sora")
+        );
+    }
+
+    #[test]
+    fn vpn_canonical_auth_rejects_inexact_or_non_ascii_aliases() {
+        for account in [" operator@sora", "operator alias", "账户"] {
+            let arguments = norito::json!({
+                "canonical_auth": {
+                    "account": account,
+                    "witness": "witness"
+                }
+            });
+            vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect_err("only exact printable ASCII aliases are supported");
+        }
+    }
 }

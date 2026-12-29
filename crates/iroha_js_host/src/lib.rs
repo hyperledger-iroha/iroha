@@ -13,6 +13,7 @@
 
 mod authenticated_block_proofs;
 mod secure_private_fs;
+mod sorafs_orderbook_submission;
 
 macro_rules! norito_json {
     ({ $($key:literal : $value:expr),+ $(,)? }) => {{
@@ -168,10 +169,17 @@ use iroha_data_model::{
         encode_bundle_with_materials_provenance_payload,
         encode_hf_shared_lease_join_provenance_payload,
     },
-    sorafs::pin_registry::StorageClass,
+    sorafs::{
+        orderbook_submission::{
+            parse_sorafs_orderbook_cancel_reason_v1, parse_sorafs_orderbook_decimal_u64_v1,
+            parse_sorafs_orderbook_fee_bps_v1, parse_sorafs_orderbook_payload_kind_v1,
+            parse_sorafs_orderbook_side_v1, parse_sorafs_orderbook_tier_v1,
+            parse_sorafs_orderbook_xor_quantity_v1, validate_sorafs_orderbook_owner_account_v1,
+        },
+        pin_registry::StorageClass,
+    },
     transaction::{
         Executable, ExecutableBatchItem, FeePaymentIntent, IvmProved, TransactionPayload,
-        TransactionSubmissionReceipt,
         executable::{ContractArgumentRecord, ContractInvocation},
         signed::{SignedTransaction, TransactionBuilder},
     },
@@ -227,10 +235,9 @@ use sorafs_car::{
     },
 };
 use sorafs_manifest::{
-    FixtureBundlePayloadKindV1, FixtureBundlePayloadV1, ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1,
-    OrderCancelReasonV1, OrderSideV1, OrderTierV1, OrderbookOrderCancelFieldsV1,
-    OrderbookOrderRequestFieldsV1, OrderbookSettlementReceiptFieldsV1,
-    OrderbookValidationPayloadKindV1, XorQuantity,
+    FixtureBundlePayloadKindV1, FixtureBundlePayloadV1, OrderCancelReasonV1, OrderSideV1,
+    OrderTierV1, OrderbookOrderCancelFieldsV1, OrderbookOrderRequestFieldsV1,
+    OrderbookSettlementReceiptFieldsV1, OrderbookValidationPayloadKindV1, XorQuantity,
     alias_cache::{
         AliasCachePolicy, AliasProofEvaluation, AliasProofState,
         decode_alias_proof_untrusted_signers, unix_now_secs,
@@ -933,6 +940,21 @@ fn parse_account_id(input: &str, label: &str) -> napi::Result<AccountId> {
     };
     parsed.map_err(|err| {
         napi::Error::new(napi::Status::InvalidArg, format!("invalid {label}: {err}"))
+    })
+}
+
+fn parse_chain_id(input: &str) -> napi::Result<ChainId> {
+    input.parse().map_err(|err| {
+        napi::Error::new(napi::Status::InvalidArg, format!("invalid chain id: {err}"))
+    })
+}
+
+fn parse_asset_definition_id(input: &str) -> napi::Result<AssetDefinitionId> {
+    input.parse().map_err(|err| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("invalid asset definition id: {err}"),
+        )
     })
 }
 
@@ -2297,13 +2319,7 @@ fn decode_instruction_aligned(bytes: &[u8]) -> Result<InstructionBox, norito_cor
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // N-API typed arrays require ownership at the boundary
 pub fn derive_confidential_keyset(spend_key: Uint8Array) -> napi::Result<JsConfidentialKeyset> {
-    let seed = spend_key.as_ref();
-    if seed.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
+    let seed = confidential_spend_key(spend_key.as_ref())?;
     let keyset = derive_keyset_from_slice(seed).map_err(norito_to_napi)?;
     Ok(JsConfidentialKeyset {
         sk_spend: Buffer::from(keyset.spend_key().to_vec()),
@@ -2321,13 +2337,7 @@ pub fn derive_confidential_owner_tag_v2(
     spend_key: Uint8Array,
     diversifier_hex: Option<String>,
 ) -> napi::Result<Buffer> {
-    let spend_key = spend_key.as_ref();
-    if spend_key.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
+    let spend_key = confidential_spend_key(spend_key.as_ref())?;
     let diversifier =
         parse_required_confidential_diversifier_hex("diversifier_hex", diversifier_hex.as_deref())?;
     Ok(Buffer::from(
@@ -2360,13 +2370,7 @@ pub fn derive_confidential_receive_address_v2(
     spend_key: Uint8Array,
     diversifier_seed: Uint8Array,
 ) -> napi::Result<JsConfidentialReceiveAddressV2> {
-    let spend_key = spend_key.as_ref();
-    if spend_key.len() != 32 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "confidential spend key must be 32 bytes",
-        ));
-    }
+    let spend_key = confidential_spend_key(spend_key.as_ref())?;
     let seed = diversifier_seed.as_ref();
     if seed.is_empty() {
         return Err(napi::Error::new(
@@ -2393,12 +2397,7 @@ pub fn derive_confidential_note_v2(
     rho_hex: String,
     owner_tag_hex: String,
 ) -> napi::Result<Buffer> {
-    let asset_definition_id: AssetDefinitionId = asset_definition_id.parse().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid asset definition id: {err}"),
-        )
-    })?;
+    let asset_definition_id = parse_asset_definition_id(&asset_definition_id)?;
     let amount = parse_confidential_amount_u128("amount", &amount)?;
     let rho = parse_fixed_32_hex("rho_hex", &rho_hex)?;
     let owner_tag = parse_fixed_32_hex("owner_tag_hex", &owner_tag_hex)?;
@@ -2497,16 +2496,8 @@ pub fn build_confidential_transfer_proof_v2(
     )
     .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
     Ok(JsConfidentialTransferProofEnvelopeV2 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        output_commitments: proof
-            .output_commitments
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
+        nullifiers: hash_buffers(proof.nullifiers),
+        output_commitments: hash_buffers(proof.output_commitments),
         root: Buffer::from(proof.root.to_vec()),
         proof: Buffer::from(proof.proof.bytes),
     })
@@ -2562,11 +2553,7 @@ pub fn build_confidential_unshield_proof_v2(
     )
     .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
     Ok(JsConfidentialUnshieldProofEnvelopeV2 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
+        nullifiers: hash_buffers(proof.nullifiers),
         root: Buffer::from(proof.root.to_vec()),
         proof: Buffer::from(proof.proof.bytes),
     })
@@ -2625,16 +2612,8 @@ pub fn build_confidential_unshield_proof_v3(
     )
     .map_err(|err| napi::Error::new(napi::Status::InvalidArg, err))?;
     Ok(JsConfidentialUnshieldProofEnvelopeV3 {
-        nullifiers: proof
-            .nullifiers
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
-        output_commitments: proof
-            .output_commitments
-            .into_iter()
-            .map(|entry| Buffer::from(entry.to_vec()))
-            .collect(),
+        nullifiers: hash_buffers(proof.nullifiers),
+        output_commitments: hash_buffers(proof.output_commitments),
         root: Buffer::from(proof.root.to_vec()),
         proof: Buffer::from(proof.proof.bytes),
     })
@@ -2768,6 +2747,21 @@ fn sign_js_transaction(
     builder
         .try_sign(private_key)
         .map_err(|err| norito_to_napi(format!("failed to sign {context} transaction: {err}",)))
+}
+
+fn finish_signed_js_transaction(
+    builder: TransactionBuilder,
+    secret: &[u8],
+    algorithm: Option<&str>,
+    context: &str,
+) -> napi::Result<JsSignedTransaction> {
+    let algorithm = parse_crypto_algorithm(algorithm)?;
+    let private_key = PrivateKey::from_bytes(algorithm, secret).map_err(norito_to_napi)?;
+    let signed = sign_js_transaction(builder, &private_key, context)?;
+    Ok(JsSignedTransaction {
+        signed_transaction: Buffer::from(Encode::encode(&signed)),
+        hash: Buffer::from(signed.hash().as_ref().to_vec()),
+    })
 }
 
 fn alias_policy_from_js(policy: Option<&JsAliasPolicy>) -> napi::Result<AliasCachePolicy> {
@@ -6207,93 +6201,54 @@ fn validate_sorafs_reference_governance_cid<'a>(
 fn parse_sorafs_orderbook_payload_kind(
     kind: &str,
 ) -> napi::Result<OrderbookValidationPayloadKindV1> {
-    match kind {
-        "order-request" => Ok(OrderbookValidationPayloadKindV1::OrderRequest),
-        "order-cancel" => Ok(OrderbookValidationPayloadKindV1::OrderCancel),
-        "trade-event" => Ok(OrderbookValidationPayloadKindV1::TradeEvent),
-        "settlement-channel" => Ok(OrderbookValidationPayloadKindV1::SettlementChannel),
-        "settlement-receipt" => Ok(OrderbookValidationPayloadKindV1::SettlementReceipt),
-        _ => Err(napi::Error::new(
+    parse_sorafs_orderbook_payload_kind_v1(kind).ok_or_else(|| {
+        napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported SoraFS orderbook payload kind `{kind}`"),
-        )),
-    }
+        )
+    })
 }
 
 fn parse_sorafs_orderbook_side(side: &str) -> napi::Result<OrderSideV1> {
-    match side {
-        "bid" => Ok(OrderSideV1::Bid),
-        "ask" => Ok(OrderSideV1::Ask),
-        _ => Err(napi::Error::new(
+    parse_sorafs_orderbook_side_v1(side).ok_or_else(|| {
+        napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported SoraFS orderbook side `{side}`"),
-        )),
-    }
+        )
+    })
 }
 
 fn parse_sorafs_orderbook_tier(tier: &str) -> napi::Result<OrderTierV1> {
-    match tier {
-        "hot" => Ok(OrderTierV1::Hot),
-        "warm" => Ok(OrderTierV1::Warm),
-        "archive" => Ok(OrderTierV1::Archive),
-        _ => Err(napi::Error::new(
+    parse_sorafs_orderbook_tier_v1(tier).ok_or_else(|| {
+        napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported SoraFS orderbook tier `{tier}`"),
-        )),
-    }
+        )
+    })
 }
 
 fn parse_sorafs_orderbook_cancel_reason(reason: &str) -> napi::Result<OrderCancelReasonV1> {
-    match reason {
-        "owner-requested" => Ok(OrderCancelReasonV1::OwnerRequested),
-        "expired" => Ok(OrderCancelReasonV1::Expired),
-        "governance" => Ok(OrderCancelReasonV1::Governance),
-        "replaced" => Ok(OrderCancelReasonV1::Replaced),
-        _ => Err(napi::Error::new(
+    parse_sorafs_orderbook_cancel_reason_v1(reason, "owner-requested").ok_or_else(|| {
+        napi::Error::new(
             napi::Status::InvalidArg,
             format!("unsupported SoraFS orderbook cancel reason `{reason}`"),
-        )),
-    }
+        )
+    })
 }
 
 fn parse_sorafs_decimal_u64(value: &str, context: &str) -> napi::Result<u64> {
-    value.trim().parse::<u64>().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be an unsigned 64-bit decimal integer: {err}"),
-        )
-    })
+    parse_sorafs_orderbook_decimal_u64_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
 }
 
 fn parse_sorafs_xor_quantity(value: &str, context: &str) -> napi::Result<XorQuantity> {
-    if value.len() > 155 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} exceeds the canonical XOR quantity text bound"),
-        ));
-    }
-    let quantity = value.parse::<XorQuantity>().map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must be a canonical non-negative XOR quantity: {err}"),
-        )
-    })?;
-    if quantity.to_string() != value {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must use canonical XOR quantity spelling"),
-        ));
-    }
-    Ok(quantity)
+    parse_sorafs_orderbook_xor_quantity_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
 }
 
 fn parse_sorafs_fee_bps(value: u32, context: &str) -> napi::Result<u16> {
-    u16::try_from(value).map_err(|_| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("{context} must fit in u16 basis points"),
-        )
-    })
+    parse_sorafs_orderbook_fee_bps_v1(value, context)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
 }
 
 fn parse_sorafs_fixed32(value: &Uint8Array, context: &str) -> napi::Result<[u8; 32]> {
@@ -6460,19 +6415,8 @@ pub fn sorafs_build_signed_orderbook_order_cancel(
 }
 
 fn validate_sorafs_orderbook_owner_account(owner_account: &[u8]) -> napi::Result<()> {
-    if owner_account.is_empty() {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "owner_account must not be empty",
-        ));
-    }
-    if owner_account.len() > ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("owner_account must be at most {ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1} bytes"),
-        ));
-    }
-    Ok(())
+    validate_sorafs_orderbook_owner_account_v1(owner_account)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error))
 }
 
 /// Build and sign a canonical `SoraFS` settlement receipt from fields.
@@ -6809,46 +6753,26 @@ pub fn sorafs_validate_governance_dag_head_chain_json(
 }
 
 #[cfg(test)]
+macro_rules! iroha_js_host_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $source:literal, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = (
+                $source, $opening_name, "sync", $attr_sha, $signature_sha,
+                $body_sha, $assertion_sha, $assertion_count,
+                "68873025f403a11593e81642f2a54b55d63ce64d9fde86e0549f6ec00b4db686", "0f6b28f784fdeca874bb252a7034b649ec5bdb346620262398a44e3bdadd4d2a",
+                "fe108030a9c2da8673f6ebf6e49b32151a26e3f4604743eb56915a1268cdc9e0", "096a600a53472b60331a114f6a1c709bdfa28533c6886c8ef640babec186ac6d",
+                "e611ee27c6e8cf487be80fc63a3ae0d10e56f0e08dcae605dd4e88c9dae14de6", "3bec7fc8203c5eef05389bec3b037fd2b46b8b7e411d939aec605366498ac9c9",
+                "5f739b814e494e7b201ebdfd5933d7152ec05f4ae980c2fea5dba4967121c365", 176,
+            );
+            $body
+        }
+    };
+}
+
+#[cfg(test)]
 mod sorafs_orderbook_validation_tests {
     use super::*;
-
-    #[test]
-    fn parse_sorafs_orderbook_payload_kind_requires_exact_v1_name() {
-        assert_eq!(
-            parse_sorafs_orderbook_payload_kind("order-request").unwrap(),
-            OrderbookValidationPayloadKindV1::OrderRequest
-        );
-        assert_eq!(
-            parse_sorafs_orderbook_payload_kind("settlement-channel").unwrap(),
-            OrderbookValidationPayloadKindV1::SettlementChannel
-        );
-        for retired in [
-            "order",
-            "order_request",
-            " ORDER-REQUEST",
-            "request",
-            "runtime-snapshot",
-        ] {
-            assert!(parse_sorafs_orderbook_payload_kind(retired).is_err());
-        }
-        assert!(parse_sorafs_orderbook_side("Bid").is_err());
-        assert!(parse_sorafs_orderbook_tier(" hot").is_err());
-        assert!(parse_sorafs_orderbook_cancel_reason("owner_requested").is_err());
-    }
-
-    #[test]
-    fn orderbook_owner_account_validation_enforces_v1_byte_ceiling() {
-        assert!(
-            validate_sorafs_orderbook_owner_account(&[0x45; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1])
-                .is_ok()
-        );
-        assert!(
-            validate_sorafs_orderbook_owner_account(
-                &[0x45; ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 + 1]
-            )
-            .is_err()
-        );
-    }
 
     #[test]
     fn parse_sorafs_pdp_payload_kind_requires_exact_v1_name() {
@@ -6869,62 +6793,9 @@ mod sorafs_orderbook_validation_tests {
         }
     }
 
-    #[test]
-    fn fixture_bundle_selector_and_cross_links_are_exact() {
-        assert_eq!(
-            parse_sorafs_fixture_bundle_payload_kind("potr-receipt").unwrap(),
-            FixtureBundlePayloadKindV1::PotrReceipt
-        );
-        for retired in ["potr_receipt", "PoR-proof", "proof", " repair-report"] {
-            assert!(parse_sorafs_fixture_bundle_payload_kind(retired).is_err());
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0001, "lib.rs", "fixture_bundle_selector_and_cross_links_are_exact", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7555cf43ae7166c72623797a058ad69bd9d1e278ac4d20692d6f4eed8844a1ff", "6f74bb872b12df886e684a5784526335a5abc5beefd8c43243ad47c7f457abd7", "94f4f107a019b65fe43941598249c5f892062229514f57d9f5e762e3cfda0beb", 4 => { assert_eq!( parse_sorafs_fixture_bundle_payload_kind("potr-receipt").unwrap(), FixtureBundlePayloadKindV1::PotrReceipt ); for retired in ["potr_receipt", "PoR-proof", "proof", " repair-report"] { assert!(parse_sorafs_fixture_bundle_payload_kind(retired).is_err()); } let order = include_bytes!("../../../fixtures/sorafs_manifest/replication_order/order_v1.to"); let proof = include_bytes!("../../../fixtures/sorafs_manifest/por/proof_v1.to"); let outcome_json = sorafs_validate_fixture_bundle_json( vec![ JsSorafsReferenceBundlePayload { kind: "replication-order".to_owned(), bytes: Buffer::from(order.to_vec()), label: "replication-order.to".to_owned(), }, JsSorafsReferenceBundlePayload { kind: "por-proof".to_owned(), bytes: Buffer::from(proof.to_vec()), label: "por-proof.to".to_owned(), }, ], 1_700_000_001, 1_700_001_237, ) .expect("validate fixture bundle"); let outcome: json::Value = json::from_json(&outcome_json).expect("outcome JSON"); assert_eq!( outcome.get("status").and_then(json::Value::as_str), Some("Ok") ); assert_eq!( outcome.get("generated_at").and_then(json::Value::as_u64), Some(1_700_001_237) ); });
 
-        let order =
-            include_bytes!("../../../fixtures/sorafs_manifest/replication_order/order_v1.to");
-        let proof = include_bytes!("../../../fixtures/sorafs_manifest/por/proof_v1.to");
-        let outcome_json = sorafs_validate_fixture_bundle_json(
-            vec![
-                JsSorafsReferenceBundlePayload {
-                    kind: "replication-order".to_owned(),
-                    bytes: Buffer::from(order.to_vec()),
-                    label: "replication-order.to".to_owned(),
-                },
-                JsSorafsReferenceBundlePayload {
-                    kind: "por-proof".to_owned(),
-                    bytes: Buffer::from(proof.to_vec()),
-                    label: "por-proof.to".to_owned(),
-                },
-            ],
-            1_700_000_001,
-            1_700_001_237,
-        )
-        .expect("validate fixture bundle");
-        let outcome: json::Value = json::from_json(&outcome_json).expect("outcome JSON");
-        assert_eq!(
-            outcome.get("status").and_then(json::Value::as_str),
-            Some("Ok")
-        );
-        assert_eq!(
-            outcome.get("generated_at").and_then(json::Value::as_u64),
-            Some(1_700_001_237)
-        );
-    }
-
-    #[test]
-    fn parse_sorafs_xor_quantity_preserves_the_exact_signed_512_boundary() {
-        const MAX_SCALED: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824.503042047";
-        assert_eq!(MAX_SCALED.len(), 155);
-        assert_eq!(
-            parse_sorafs_xor_quantity(MAX_SCALED, "amount")
-                .expect("maximum scaled XOR quantity")
-                .to_string(),
-            MAX_SCALED
-        );
-        assert!(parse_sorafs_xor_quantity("0.000000001", "amount").is_ok());
-        for invalid in ["1.0", "0.0000000001", &"1".repeat(156)] {
-            assert!(parse_sorafs_xor_quantity(invalid, "amount").is_err());
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0002, "lib.rs", "parse_sorafs_xor_quantity_preserves_the_exact_signed_512_boundary", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5bd223e456a26d8b982ba4047c6fd8c2bc3fb394c08ad2d3834f28b0aee58e4e", "46596aa063ae482763fb6a25f28b69a0cd672082fd5907cd2ab920e276949d17", "caf3eb82243ab1a6439effefc77a8bbaf34a15e1bac831ffc1724998462239ed", 4 => { const MAX_SCALED: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824.503042047"; assert_eq!(MAX_SCALED.len(), 155); assert_eq!( parse_sorafs_xor_quantity(MAX_SCALED, "amount") .expect("maximum scaled XOR quantity") .to_string(), MAX_SCALED ); assert!(parse_sorafs_xor_quantity("0.000000001", "amount").is_ok()); for invalid in ["1.0", "0.0000000001", &"1".repeat(156)] { assert!(parse_sorafs_xor_quantity(invalid, "amount").is_err()); } });
 
     #[test]
     fn governance_dag_reference_bounds_are_enforced_before_native_dispatch() {
@@ -10363,12 +10234,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                     json::Value::String(value.clone())
                 }),
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SetAssetTransferAvailability".to_owned(),
+        return Ok(tagged_json_value(
+            "SetAssetTransferAvailability",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
     if let Some(cancel) = instruction_ref.as_any().downcast_ref::<CancelAssetLock>() {
         if cancel.expected_remaining_amount.is_zero() {
@@ -10386,42 +10255,37 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "expected_remaining_amount".to_owned(),
             json::Value::String(cancel.expected_remaining_amount.to_string()),
         );
-        let mut outer = json::Map::new();
-        outer.insert("CancelAssetLock".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "CancelAssetLock",
+            json::Value::Object(inner),
+        ));
     }
     if let Some(deploy) = instruction_ref
         .as_any()
         .downcast_ref::<iroha_data_model::isi::soracloud::DeploySoracloudService>(
     ) {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "DeploySoracloudService".to_owned(),
+        return Ok(tagged_json_value(
+            "DeploySoracloudService",
             json::to_value(deploy).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
     if let Some(deploy) = instruction_ref
         .as_any()
         .downcast_ref::<iroha_data_model::isi::soracloud::DeploySoracloudAgentApartment>(
     ) {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "DeploySoracloudAgentApartment".to_owned(),
+        return Ok(tagged_json_value(
+            "DeploySoracloudAgentApartment",
             json::to_value(deploy).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
     if let Some(join) = instruction_ref
         .as_any()
         .downcast_ref::<iroha_data_model::isi::soracloud::JoinSoracloudHfSharedLease>(
     ) {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "JoinSoracloudHfSharedLease".to_owned(),
+        return Ok(tagged_json_value(
+            "JoinSoracloudHfSharedLease",
             json::to_value(join).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
     if let Some(settlement) = instruction_ref
         .as_any()
@@ -10451,11 +10315,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 json::to_value(value).map_err(norito_to_napi)?,
             ),
         };
-        let mut variants = json::Map::new();
-        variants.insert(variant.to_owned(), payload);
-        let mut outer = json::Map::new();
-        outer.insert("Settlement".to_owned(), json::Value::Object(variants));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "Settlement",
+            tagged_json_value(variant, payload),
+        ));
     }
     if let Some(register_box) = instruction_ref.as_any().downcast_ref::<RegisterBox>() {
         let mut register_map = json::Map::new();
@@ -10499,9 +10362,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             }
         }
         if !register_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Register".to_owned(), json::Value::Object(register_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "Register",
+                json::Value::Object(register_map),
+            ));
         }
     }
 
@@ -10538,9 +10402,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             }
         }
         if !unregister_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Unregister".to_owned(), json::Value::Object(unregister_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "Unregister",
+                json::Value::Object(unregister_map),
+            ));
         }
     }
 
@@ -10566,9 +10431,7 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             );
         }
         if !mint_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Mint".to_owned(), json::Value::Object(mint_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value("Mint", json::Value::Object(mint_map)));
         }
     }
 
@@ -10618,9 +10481,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             transfer_map.insert("Nft".to_owned(), json::Value::Object(nft_fields));
         }
         if !transfer_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Transfer".to_owned(), json::Value::Object(transfer_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "Transfer",
+                json::Value::Object(transfer_map),
+            ));
         }
     }
 
@@ -10628,12 +10492,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
         .as_any()
         .downcast_ref::<TransferAssetBatch>()
     {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "TransferAssetBatch".to_owned(),
+        return Ok(tagged_json_value(
+            "TransferAssetBatch",
             json::to_value(batch).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(burn_box) = instruction_ref.as_any().downcast_ref::<BurnBox>() {
@@ -10658,9 +10520,7 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             );
         }
         if !burn_map.is_empty() {
-            let mut outer = json::Map::new();
-            outer.insert("Burn".to_owned(), json::Value::Object(burn_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value("Burn", json::Value::Object(burn_map)));
         }
     }
 
@@ -10675,11 +10535,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 "destination".to_owned(),
                 json::to_value(grant.destination()).map_err(norito_to_napi)?,
             );
-            let mut grant_map = json::Map::new();
-            grant_map.insert("Permission".to_owned(), json::Value::Object(fields));
-            let mut outer = json::Map::new();
-            outer.insert("Grant".to_owned(), json::Value::Object(grant_map));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "Grant",
+                tagged_json_value("Permission", json::Value::Object(fields)),
+            ));
         }
     }
 
@@ -10698,11 +10557,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 "value".to_owned(),
                 json::to_value(set.value()).map_err(norito_to_napi)?,
             );
-            let mut variants = json::Map::new();
-            variants.insert("Account".to_owned(), json::Value::Object(fields));
-            let mut outer = json::Map::new();
-            outer.insert("SetKeyValue".to_owned(), json::Value::Object(variants));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "SetKeyValue",
+                tagged_json_value("Account", json::Value::Object(fields)),
+            ));
         }
         if let SetKeyValueBox::Nft(set) = set_key_value {
             let mut fields = json::Map::new();
@@ -10718,11 +10576,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 "value".to_owned(),
                 json::to_value(set.value()).map_err(norito_to_napi)?,
             );
-            let mut variants = json::Map::new();
-            variants.insert("Nft".to_owned(), json::Value::Object(fields));
-            let mut outer = json::Map::new();
-            outer.insert("SetKeyValue".to_owned(), json::Value::Object(variants));
-            return Ok(json::Value::Object(outer));
+            return Ok(tagged_json_value(
+                "SetKeyValue",
+                tagged_json_value("Nft", json::Value::Object(fields)),
+            ));
         }
     }
 
@@ -10750,12 +10607,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                     json::Value::Number(json::Number::from(*value))
                 }),
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SetAssetDefinitionAlias".to_owned(),
+        return Ok(tagged_json_value(
+            "SetAssetDefinitionAlias",
             json::Value::Object(fields),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(execute_trigger) = instruction_ref.as_any().downcast_ref::<ExecuteTrigger>() {
@@ -10771,9 +10626,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             )
         })?;
         payload.insert("args".to_owned(), args);
-        let mut outer = json::Map::new();
-        outer.insert("ExecuteTrigger".to_owned(), json::Value::Object(payload));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "ExecuteTrigger",
+            json::Value::Object(payload),
+        ));
     }
 
     if let Some(rwa_box) = instruction_ref.as_any().downcast_ref::<RwaInstructionBox>() {
@@ -10871,9 +10727,7 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 }),
             ),
         };
-        let mut outer = json::Map::new();
-        outer.insert(label.to_owned(), payload);
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(label, payload));
     }
 
     if let Some(custom_instruction) = instruction_ref.as_any().downcast_ref::<CustomInstruction>() {
@@ -10888,26 +10742,22 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
     }
 
     if let Some(register) = instruction_ref.as_any().downcast_ref::<RegisterRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "RegisterRwa",
             norito_json!({ "rwa": new_rwa_to_json(register.rwa())? }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(transfer) = instruction_ref.as_any().downcast_ref::<TransferRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "TransferRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "TransferRwa",
             norito_json!({
                 "source": account_id_to_canonical_i105(transfer.source())?,
                 "rwa": transfer.rwa().to_string(),
                 "quantity": transfer.quantity(),
                 "destination": account_id_to_canonical_i105(transfer.destination())?,
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(merge) = instruction_ref.as_any().downcast_ref::<MergeRwas>() {
@@ -10928,102 +10778,84 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "metadata".to_owned(),
             json::to_value(merge.metadata()).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert("MergeRwas".to_owned(), json::Value::Object(payload));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value("MergeRwas", json::Value::Object(payload)));
     }
 
     if let Some(redeem) = instruction_ref.as_any().downcast_ref::<RedeemRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RedeemRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "RedeemRwa",
             norito_json!({
                 "rwa": redeem.rwa().to_string(),
                 "quantity": redeem.quantity(),
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(freeze) = instruction_ref.as_any().downcast_ref::<FreezeRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "FreezeRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "FreezeRwa",
             norito_json!({ "rwa": freeze.rwa().to_string() }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(unfreeze) = instruction_ref.as_any().downcast_ref::<UnfreezeRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "UnfreezeRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "UnfreezeRwa",
             norito_json!({ "rwa": unfreeze.rwa().to_string() }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(hold) = instruction_ref.as_any().downcast_ref::<HoldRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "HoldRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "HoldRwa",
             norito_json!({
                 "rwa": hold.rwa().to_string(),
                 "quantity": hold.quantity(),
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(release) = instruction_ref.as_any().downcast_ref::<ReleaseRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ReleaseRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "ReleaseRwa",
             norito_json!({
                 "rwa": release.rwa().to_string(),
                 "quantity": release.quantity(),
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(force_transfer) = instruction_ref.as_any().downcast_ref::<ForceTransferRwa>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ForceTransferRwa".to_owned(),
+        return Ok(tagged_json_value(
+            "ForceTransferRwa",
             norito_json!({
                 "rwa": force_transfer.rwa().to_string(),
                 "quantity": force_transfer.quantity(),
                 "destination": account_id_to_canonical_i105(force_transfer.destination())?,
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(set_controls) = instruction_ref.as_any().downcast_ref::<SetRwaControls>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SetRwaControls".to_owned(),
+        return Ok(tagged_json_value(
+            "SetRwaControls",
             norito_json!({
                 "rwa": set_controls.rwa().to_string(),
                 "controls": rwa_control_policy_to_json(set_controls.controls())?,
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(submit) = instruction_ref
         .as_any()
         .downcast_ref::<SubmitAgendaProposal>()
     {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "SubmitAgendaProposal".to_owned(),
+        return Ok(tagged_json_value(
+            "SubmitAgendaProposal",
             norito_json!({
                 "proposal": submit.proposal,
             }),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(propose) = instruction_ref
@@ -11053,12 +10885,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 json::Value::String(voting_mode_to_json(mode).to_owned())
             }),
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ProposeValidationFeePolicy".to_owned(),
+        return Ok(tagged_json_value(
+            "ProposeValidationFeePolicy",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(propose) = instruction_ref
@@ -11094,12 +10924,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
                 json::Value::String(voting_mode_to_json(mode).to_owned()),
             );
         }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ProposeDeployContract".to_owned(),
+        return Ok(tagged_json_value(
+            "ProposeDeployContract",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(ballot) = instruction_ref.as_any().downcast_ref::<CastZkBallot>() {
@@ -11116,9 +10944,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "public_inputs_json".to_owned(),
             json::Value::String(ballot.public_inputs_json.clone()),
         );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "CastZkBallot",
+            json::Value::Object(inner),
+        ));
     }
 
     if let Some(ballot) = instruction_ref.as_any().downcast_ref::<CastPlainBallot>() {
@@ -11143,9 +10972,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "direction".to_owned(),
             json::to_value(&ballot.direction).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert("CastPlainBallot".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "CastPlainBallot",
+            json::Value::Object(inner),
+        ));
     }
 
     if let Some(citizen) = instruction_ref.as_any().downcast_ref::<RegisterCitizen>() {
@@ -11158,9 +10988,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "amount".to_owned(),
             json::Value::String(citizen.amount.to_string()),
         );
-        let mut outer = json::Map::new();
-        outer.insert("RegisterCitizen".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "RegisterCitizen",
+            json::Value::Object(inner),
+        ));
     }
 
     if let Some(register) = instruction_ref.as_any().downcast_ref::<RegisterZkAsset>() {
@@ -11212,24 +11043,20 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
     }
 
     if let Some(enact) = instruction_ref.as_any().downcast_ref::<EnactReferendum>() {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "EnactReferendum".to_owned(),
+        return Ok(tagged_json_value(
+            "EnactReferendum",
             json::to_value(enact).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(finalize) = instruction_ref
         .as_any()
         .downcast_ref::<FinalizeReferendum>()
     {
-        let mut outer = json::Map::new();
-        outer.insert(
-            "FinalizeReferendum".to_owned(),
+        return Ok(tagged_json_value(
+            "FinalizeReferendum",
             json::to_value(finalize).map_err(norito_to_napi)?,
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(persist) = instruction_ref
@@ -11249,12 +11076,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "alternates".to_owned(),
             json::to_value(&persist.alternates).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "PersistCouncilForEpoch".to_owned(),
+        return Ok(tagged_json_value(
+            "PersistCouncilForEpoch",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(register_code) = instruction_ref
@@ -11264,12 +11089,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
         let manifest_value = json::to_value(&register_code.manifest).map_err(norito_to_napi)?;
         let mut inner = json::Map::new();
         inner.insert("manifest".to_owned(), manifest_value);
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterSmartContractCode".to_owned(),
+        return Ok(tagged_json_value(
+            "RegisterSmartContractCode",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(register_bytes) = instruction_ref
@@ -11285,12 +11108,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "code".to_owned(),
             json::Value::String(STANDARD.encode(&register_bytes.code)),
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RegisterSmartContractBytes".to_owned(),
+        return Ok(tagged_json_value(
+            "RegisterSmartContractBytes",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(remove_bytes) = instruction_ref
@@ -11305,12 +11126,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
         if let Some(reason) = &remove_bytes.reason {
             inner.insert("reason".to_owned(), json::Value::String(reason.clone()));
         }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "RemoveSmartContractBytes".to_owned(),
+        return Ok(tagged_json_value(
+            "RemoveSmartContractBytes",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(activate) = instruction_ref
@@ -11326,12 +11145,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "code_hash".to_owned(),
             json::to_value(&activate.code_hash).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ActivateContractInstance".to_owned(),
+        return Ok(tagged_json_value(
+            "ActivateContractInstance",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(deactivate) = instruction_ref
@@ -11346,12 +11163,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
         if let Some(reason) = &deactivate.reason {
             inner.insert("reason".to_owned(), json::Value::String(reason.clone()));
         }
-        let mut outer = json::Map::new();
-        outer.insert(
-            "DeactivateContractInstance".to_owned(),
+        return Ok(tagged_json_value(
+            "DeactivateContractInstance",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(claim) = instruction_ref
@@ -11363,12 +11178,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "binding_hash".to_owned(),
             json::to_value(&claim.binding_hash).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert(
-            "ClaimTwitterFollowReward".to_owned(),
+        return Ok(tagged_json_value(
+            "ClaimTwitterFollowReward",
             json::Value::Object(inner),
-        );
-        return Ok(json::Value::Object(outer));
+        ));
     }
 
     if let Some(send) = instruction_ref.as_any().downcast_ref::<SendToTwitter>() {
@@ -11381,9 +11194,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "amount".to_owned(),
             json::to_value(&send.amount).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert("SendToTwitter".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "SendToTwitter",
+            json::Value::Object(inner),
+        ));
     }
 
     if let Some(cancel) = instruction_ref
@@ -11395,9 +11209,10 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
             "binding_hash".to_owned(),
             json::to_value(&cancel.binding_hash).map_err(norito_to_napi)?,
         );
-        let mut outer = json::Map::new();
-        outer.insert("CancelTwitterEscrow".to_owned(), json::Value::Object(inner));
-        return Ok(json::Value::Object(outer));
+        return Ok(tagged_json_value(
+            "CancelTwitterEscrow",
+            json::Value::Object(inner),
+        ));
     }
 
     if let Some(create) = instruction_ref.as_any().downcast_ref::<CreateKaigi>() {
@@ -11611,28 +11426,22 @@ fn instruction_to_json_value(instruction: &InstructionBox) -> napi::Result<json:
     ))
 }
 
-fn kaigi_json_value(tag: &str, payload: json::Value) -> json::Value {
-    let mut variant = json::Map::new();
-    variant.insert(tag.to_owned(), payload);
+fn tagged_json_value(tag: &str, payload: json::Value) -> json::Value {
     let mut outer = json::Map::new();
-    outer.insert("Kaigi".to_owned(), json::Value::Object(variant));
+    outer.insert(tag.to_owned(), payload);
     json::Value::Object(outer)
+}
+
+fn kaigi_json_value(tag: &str, payload: json::Value) -> json::Value {
+    tagged_json_value("Kaigi", tagged_json_value(tag, payload))
 }
 
 fn custom_json_value(payload: json::Value) -> json::Value {
-    let mut custom = json::Map::new();
-    custom.insert("payload".to_owned(), payload);
-    let mut outer = json::Map::new();
-    outer.insert("Custom".to_owned(), json::Value::Object(custom));
-    json::Value::Object(outer)
+    tagged_json_value("Custom", tagged_json_value("payload", payload))
 }
 
 fn zk_json_value(tag: &str, payload: json::Value) -> json::Value {
-    let mut variant = json::Map::new();
-    variant.insert(tag.to_owned(), payload);
-    let mut outer = json::Map::new();
-    outer.insert("zk".to_owned(), json::Value::Object(variant));
-    json::Value::Object(outer)
+    tagged_json_value("zk", tagged_json_value(tag, payload))
 }
 
 fn try_decode_signed_transaction_adaptive_with_flags(
@@ -11807,16 +11616,12 @@ fn assemble_executable_transaction(
         nonce,
     )?;
 
-    let algorithm = parse_crypto_algorithm(algorithm.as_deref())?;
-    let private_key = PrivateKey::from_bytes(algorithm, secret).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(builder, &private_key, "JavaScript host assembled")?;
-    let signed_bytes = Encode::encode(&signed);
-    let hash = Buffer::from(signed.hash().as_ref().to_vec());
-
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash,
-    })
+    finish_signed_js_transaction(
+        builder,
+        secret,
+        algorithm.as_deref(),
+        "JavaScript host assembled",
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors TransactionBuilder inputs for clarity
@@ -11973,16 +11778,6 @@ pub fn encode_transaction_payload_batch(payloads: Vec<Buffer>) -> napi::Result<B
         .collect();
     let encoded = norito::to_bytes(&payloads).map_err(norito_to_napi)?;
     Ok(Buffer::from(encoded))
-}
-
-/// Decode a Norito-framed transaction submission receipt into its JSON representation.
-#[napi]
-#[allow(clippy::needless_pass_by_value)] // Uint8Array boundary requires ownership
-pub fn decode_transaction_receipt_json(bytes: Uint8Array) -> napi::Result<String> {
-    ensure_packed_struct_disabled();
-    let receipt: TransactionSubmissionReceipt =
-        decode_from_bytes(bytes.as_ref()).map_err(norito_to_napi)?;
-    json::to_json(&receipt).map_err(norito_to_napi)
 }
 
 /// Re-sign a Norito-serialized transaction with the provided Ed25519 private key
@@ -12353,6 +12148,13 @@ fn parse_confidential_tree_commitments(
     parse_fixed_32_hex_list("tree_commitments_hex", commitments_hex)
 }
 
+fn hash_buffers(values: Vec<[u8; 32]>) -> Vec<Buffer> {
+    values
+        .into_iter()
+        .map(|value| Buffer::from(value.to_vec()))
+        .collect()
+}
+
 fn parse_fixed_32_hex_list(context: &str, values: Vec<String>) -> napi::Result<Vec<[u8; 32]>> {
     values
         .into_iter()
@@ -12414,29 +12216,17 @@ fn parse_confidential_transfer_inputs_v2(
 fn parse_confidential_unshield_inputs_v2(
     inputs: Vec<JsConfidentialTransferInputV2>,
 ) -> napi::Result<Vec<ConfidentialUnshieldInputV2>> {
-    inputs
-        .into_iter()
-        .enumerate()
-        .map(|(index, input)| {
-            Ok(ConfidentialUnshieldInputV2 {
-                amount: parse_confidential_amount_u128(
-                    &format!("inputs[{index}].amount"),
-                    &input.amount,
-                )?,
-                rho: parse_fixed_32_hex(&format!("inputs[{index}].rho_hex"), &input.rho_hex)?,
-                diversifier: parse_required_confidential_diversifier_hex(
-                    &format!("inputs[{index}].diversifier_hex"),
-                    input.diversifier_hex.as_deref(),
-                )?,
-                leaf_index: usize::try_from(input.leaf_index).map_err(|_| {
-                    napi::Error::new(
-                        napi::Status::InvalidArg,
-                        format!("inputs[{index}].leaf_index is out of range"),
-                    )
-                })?,
+    parse_confidential_transfer_inputs_v2(inputs).map(|inputs| {
+        inputs
+            .into_iter()
+            .map(|input| ConfidentialUnshieldInputV2 {
+                amount: input.amount,
+                rho: input.rho,
+                diversifier: input.diversifier,
+                leaf_index: input.leaf_index,
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 fn parse_confidential_transfer_outputs_v2(
@@ -12482,7 +12272,7 @@ fn parse_confidential_unshield_outputs_v3(
 const EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
 const EXTERNAL_TRANSACTION_METADATA_MAX_BYTES: usize = 64 * 1024;
 
-fn parse_transaction_network_id_bytes(value: &[u8]) -> napi::Result<NetworkId> {
+pub(crate) fn parse_transaction_network_id_bytes(value: &[u8]) -> napi::Result<NetworkId> {
     let bytes: [u8; Hash::LENGTH] = value.try_into().map_err(|_| {
         napi::Error::new(
             napi::Status::InvalidArg,
@@ -12850,19 +12640,7 @@ fn build_transaction_payload_from_instructions_json(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
-    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "transaction payload exceeds 1048576 bytes",
-        ));
-    }
-    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
-    Ok(JsTransactionPayloadDraft {
-        payload_json,
-        payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
-    })
+    finish_transaction_payload_draft(builder)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12888,19 +12666,7 @@ fn build_transaction_payload_from_batch_json(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
-    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "transaction payload exceeds 1048576 bytes",
-        ));
-    }
-    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
-    Ok(JsTransactionPayloadDraft {
-        payload_json,
-        payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
-    })
+    finish_transaction_payload_draft(builder)
 }
 
 /// Build, but do not sign, the exact arbitrary-instruction payload sent to fee quoting.
@@ -12961,6 +12727,21 @@ pub fn build_executable_batch_transaction_payload(
 
 fn same_fee_payer_selection(draft: &FeePaymentIntent, quoted: &FeePaymentIntent) -> bool {
     draft.has_same_payer_and_gas_bound(quoted)
+}
+
+fn apply_quoted_fee_payment(
+    mut payload: TransactionPayload,
+    quoted_fee_payment_json: &str,
+) -> napi::Result<TransactionBuilder> {
+    let quoted_fee_payment = parse_fee_payment_intent(quoted_fee_payment_json)?;
+    if !same_fee_payer_selection(&payload.fee_payment, &quoted_fee_payment) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "quoted fee intent changed the selected payer, exact sponsor program revision, or gas bound",
+        ));
+    }
+    payload.fee_payment = quoted_fee_payment;
+    TransactionBuilder::from_payload(payload).map_err(norito_to_napi)
 }
 
 /// Replace only an unsigned payload's fee limits with the quote result and sign it.
@@ -13041,29 +12822,14 @@ pub fn sign_quoted_ivm_proved_transaction_payload(
             format!("invalid ProofAttachment json: {err}"),
         )
     })?;
-    let quoted_fee_payment = parse_fee_payment_intent(&quoted_fee_payment_json)?;
-    if !same_fee_payer_selection(&payload.fee_payment, &quoted_fee_payment) {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "quoted fee intent changed the selected payer, exact sponsor program revision, or gas bound",
-        ));
-    }
-    payload.fee_payment = quoted_fee_payment;
-    let builder = TransactionBuilder::from_payload(payload)
-        .map_err(norito_to_napi)?
+    let builder = apply_quoted_fee_payment(payload, &quoted_fee_payment_json)?
         .with_attachments(ProofAttachmentList::try_from(vec![attachment]).map_err(norito_to_napi)?);
-    let algorithm = parse_crypto_algorithm(private_key_algorithm.as_deref())?;
-    let private_key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
-    let signed = sign_js_transaction(
+    finish_signed_js_transaction(
         builder,
-        &private_key,
+        secret.as_ref(),
+        private_key_algorithm.as_deref(),
         "quoted proved-IVM JavaScript payload",
-    )?;
-    let signed_bytes = Encode::encode(&signed);
-    Ok(JsSignedTransaction {
-        signed_transaction: Buffer::from(signed_bytes),
-        hash: Buffer::from(signed.hash().as_ref().to_vec()),
-    })
+    )
 }
 
 /// Build and sign a transaction from an array of instruction JSON payloads.
@@ -13156,18 +12922,7 @@ pub fn build_ivm_proved_transaction_payload(
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
     let authority = parse_account_id(&authority, "authority account id")?;
-    let proved: IvmProved = json::from_json(&proved_json).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid IvmProved json: {err}"),
-        )
-    })?;
-    let attachment: ProofAttachment = json::from_json(&attachment_json).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid ProofAttachment json: {err}"),
-        )
-    })?;
+    let (proved, attachment) = parse_ivm_proved_parts(&proved_json, &attachment_json)?;
     let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
     let metadata = parse_metadata_payload("transaction", metadata_json)?;
     let builder = configure_transaction_builder(
@@ -13179,19 +12934,7 @@ pub fn build_ivm_proved_transaction_payload(
         ttl_ms,
         nonce,
     )?;
-    let payload_bytes = builder.encode_payload();
-    if payload_bytes.len() > EXTERNAL_TRANSACTION_PAYLOAD_MAX_BYTES {
-        return Err(napi::Error::new(
-            napi::Status::InvalidArg,
-            "transaction payload exceeds 1048576 bytes",
-        ));
-    }
-    let payload_json = json::to_json(builder.payload()).map_err(norito_to_napi)?;
-    Ok(JsTransactionPayloadDraft {
-        payload_json,
-        payload_bytes: Buffer::from(payload_bytes),
-        payload_hash: Buffer::from(builder.payload_hash_bytes().to_vec()),
-    })
+    finish_transaction_payload_draft(builder)
 }
 
 /// Build and sign a transaction carrying an `Executable::IvmProved` payload and its proof attachment.
@@ -13213,18 +12956,7 @@ pub fn build_ivm_proved_transaction(
     let network_id = parse_transaction_network_id_bytes(network_id.as_ref())?;
     let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
     let authority = parse_account_id(&authority, "authority account id")?;
-    let proved: IvmProved = json::from_json(&proved_json).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid IvmProved json: {err}"),
-        )
-    })?;
-    let attachment: ProofAttachment = json::from_json(&attachment_json).map_err(|err| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            format!("invalid ProofAttachment json: {err}"),
-        )
-    })?;
+    let (proved, attachment) = parse_ivm_proved_parts(&proved_json, &attachment_json)?;
     let fee_payment = parse_fee_payment_intent(&fee_payment_json)?;
     let metadata = parse_metadata_payload("transaction", metadata_json)?;
 
@@ -13261,32 +12993,16 @@ pub fn build_time_trigger_action(
         None
     };
 
-    let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
-    let authority = parse_account_id(&authority, "trigger authority")?;
-    let instructions = parse_instruction_payloads(instructions_json)?;
-    let executable = Executable::from(instructions);
-    let repeats = match repeats {
-        Some(0) => {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                "repeats must be greater than zero when provided",
-            ));
-        }
-        Some(value) => Repeats::Exactly(value),
-        None => Repeats::Indefinitely,
-    };
-    let metadata = parse_metadata_payload("trigger", metadata_json)?;
-
     let mut schedule = TimeSchedule::starting_at(Duration::from_millis(start_timestamp_ms));
     if let Some(period) = period_ms {
         schedule = schedule.with_period(Duration::from_millis(period));
     }
-
-    let action = Action::new(
-        executable,
+    build_trigger_action_for_execution(
+        &authority,
+        instructions_json,
         repeats,
-        authority,
-        TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
+        metadata_json,
+        ExecutionTime::Schedule(schedule),
     )
     .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error.to_string()))?
     .with_metadata(metadata);
@@ -13302,27 +13018,12 @@ pub fn build_precommit_trigger_action(
     repeats: Option<u32>,
     metadata_json: Option<String>,
 ) -> napi::Result<String> {
-    let _chain_guard = scoped_chain_discriminant_for_literal(&authority);
-    let authority = parse_account_id(&authority, "trigger authority")?;
-    let instructions = parse_instruction_payloads(instructions_json)?;
-    let executable = Executable::from(instructions);
-    let repeats = match repeats {
-        Some(0) => {
-            return Err(napi::Error::new(
-                napi::Status::InvalidArg,
-                "repeats must be greater than zero when provided",
-            ));
-        }
-        Some(value) => Repeats::Exactly(value),
-        None => Repeats::Indefinitely,
-    };
-    let metadata = parse_metadata_payload("trigger", metadata_json)?;
-
-    let action = Action::new(
-        executable,
+    build_trigger_action_for_execution(
+        &authority,
+        instructions_json,
         repeats,
-        authority,
-        TimeEventFilter::new(ExecutionTime::PreCommit),
+        metadata_json,
+        ExecutionTime::PreCommit,
     )
     .map_err(|error| napi::Error::new(napi::Status::InvalidArg, error.to_string()))?
     .with_metadata(metadata);
@@ -13341,127 +13042,13 @@ mod tests {
         Uint8Array::from(test_network_id(label).as_bytes().to_vec())
     }
 
-    #[test]
-    fn transaction_network_id_requires_exact_marked_32_bytes() {
-        let expected = test_network_id(b"js-network-id-boundary");
-        assert_eq!(
-            parse_transaction_network_id_bytes(expected.as_bytes())
-                .expect("canonical network id bytes"),
-            expected
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0003, "lib.rs", "transaction_network_id_requires_exact_marked_32_bytes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "147c627ac24273d297a489c7ef64656939a0e5b0ea5fe0ae65e6152ac1b1ac57", "dd50699f0f7f7be1b22d9c485e3f7fda5bb9b73a0f1260fac29b14730a73c7ba", "dc58ae95fc37440fc706812f2f81138c8d8e794c62b4fd0c0b5e841b20c01c5d", 3 => { let expected = test_network_id(b"js-network-id-boundary"); assert_eq!( parse_transaction_network_id_bytes(expected.as_bytes()) .expect("canonical network id bytes"), expected ); for invalid in [vec![], vec![0; Hash::LENGTH - 1], vec![0; Hash::LENGTH + 1]] { assert!( parse_transaction_network_id_bytes(&invalid).is_err(), "network id byte length {} must be rejected", invalid.len() ); } let mut unmarked = *expected.as_bytes(); unmarked[Hash::LENGTH - 1] &= !1; assert!( parse_transaction_network_id_bytes(&unmarked).is_err(), "an unmarked digest must not be normalized into a NetworkId" ); });
 
-        for invalid in [vec![], vec![0; Hash::LENGTH - 1], vec![0; Hash::LENGTH + 1]] {
-            assert!(
-                parse_transaction_network_id_bytes(&invalid).is_err(),
-                "network id byte length {} must be rejected",
-                invalid.len()
-            );
-        }
-        let mut unmarked = *expected.as_bytes();
-        unmarked[Hash::LENGTH - 1] &= !1;
-        assert!(
-            parse_transaction_network_id_bytes(&unmarked).is_err(),
-            "an unmarked digest must not be normalized into a NetworkId"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0004, "lib.rs", "axt_touch_manifest_trims_drops_and_orders_unicode_paths", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "acfc4f91e2fc4496da5027f271d294358b99f984cfb9ebb33947c5dc83a30cb1", "a1872ecfc48fb3efc35c6bd1b8d093e03a3d55963abc4614f842c2f482dcaa32", "b6ba02846dc1144b0c5eaa63ca6076a69669a863c4dd920ccbc91d6b13089334", 2 => { let bmp_private_use = "\u{e000}/bmp-private-use"; let astral = "\u{10000}/astral"; let manifest = axt_touch_manifest( vec![ String::new(), " \t\n".to_owned(), "\u{85}".to_owned(), "\u{3000}".to_owned(), format!(" {astral} "), bmp_private_use.to_owned(), astral.to_owned(), ], vec!["\u{2003}write/path\u{202f}".to_owned(), "\r\n".to_owned()], ) .expect("canonical touch manifest"); let decoded: TouchManifest = json::from_json(&manifest.manifest_json).expect("decode touch manifest JSON"); assert_eq!( decoded.read, vec![bmp_private_use.to_owned(), astral.to_owned()] ); assert_eq!(decoded.write, vec!["write/path".to_owned()]); });
 
-    #[test]
-    fn axt_touch_manifest_trims_drops_and_orders_unicode_paths() {
-        let bmp_private_use = "\u{e000}/bmp-private-use";
-        let astral = "\u{10000}/astral";
-        let manifest = axt_touch_manifest(
-            vec![
-                String::new(),
-                " \t\n".to_owned(),
-                "\u{85}".to_owned(),
-                "\u{3000}".to_owned(),
-                format!(" {astral} "),
-                bmp_private_use.to_owned(),
-                astral.to_owned(),
-            ],
-            vec!["\u{2003}write/path\u{202f}".to_owned(), "\r\n".to_owned()],
-        )
-        .expect("canonical touch manifest");
-        let decoded: TouchManifest =
-            json::from_json(&manifest.manifest_json).expect("decode touch manifest JSON");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0005, "lib.rs", "axt_compute_binding_rejects_alternate_norito_layout", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ed988e3310a8175d39e454fd21af91946b0b8ff3c381ba3beb33695827a62669", "4c86edb2c930c533d9f93a525501e5a39cdec1d46ef421804b5ed48310f60628", "b5cb00092fa6458f53ebc84c331c778c8652825e162e51ed2c8c68882a1d04ed", 6 => { let descriptor = AxtDescriptorBuilder::new() .dataspace(DataSpaceId::new(7)) .touch( DataSpaceId::new(7), ["read/path".to_owned()], ["write/path".to_owned()], ) .build() .expect("valid AXT descriptor"); let canonical = { let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags()); norito::to_bytes(&descriptor).expect("encode canonical descriptor") }; let alternate_flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN; let alternate = { let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags); norito::to_bytes(&descriptor).expect("encode alternate-layout descriptor") }; assert_ne!(alternate, canonical); assert_eq!( decode_from_bytes::<AxtDescriptor>(&alternate) .expect("ordinary Norito accepts its advertised layout"), descriptor ); let canonical_binding = axt_compute_binding(Buffer::from(canonical.clone())).expect("canonical descriptor"); let error = match axt_compute_binding(Buffer::from(alternate)) { Ok(_) => panic!("alternate Norito layout must be rejected"), Err(error) => error, }; assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains("canonical Norito V1 layout")); let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags); let ambient_before = norito::to_bytes(&descriptor).expect("encode ambient descriptor"); let ambient_binding = axt_compute_binding(Buffer::from(canonical)) .expect("canonical descriptor under alternate ambient flags"); assert_eq!( ambient_binding.to_vec(), canonical_binding.to_vec(), "canonical binding must be independent of ambient Norito flags" ); assert_eq!( norito::to_bytes(&descriptor).expect("encode after canonical binding"), ambient_before, "canonical decoding must restore the caller's ambient layout" ); });
 
-        assert_eq!(
-            decoded.read,
-            vec![bmp_private_use.to_owned(), astral.to_owned()]
-        );
-        assert_eq!(decoded.write, vec!["write/path".to_owned()]);
-    }
-
-    #[test]
-    fn axt_compute_binding_rejects_alternate_norito_layout() {
-        let descriptor = AxtDescriptorBuilder::new()
-            .dataspace(DataSpaceId::new(7))
-            .touch(
-                DataSpaceId::new(7),
-                ["read/path".to_owned()],
-                ["write/path".to_owned()],
-            )
-            .build()
-            .expect("valid AXT descriptor");
-        let canonical = {
-            let _canonical =
-                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-            norito::to_bytes(&descriptor).expect("encode canonical descriptor")
-        };
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let alternate = {
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            norito::to_bytes(&descriptor).expect("encode alternate-layout descriptor")
-        };
-        assert_ne!(alternate, canonical);
-        assert_eq!(
-            decode_from_bytes::<AxtDescriptor>(&alternate)
-                .expect("ordinary Norito accepts its advertised layout"),
-            descriptor
-        );
-
-        let canonical_binding =
-            axt_compute_binding(Buffer::from(canonical.clone())).expect("canonical descriptor");
-        let error = match axt_compute_binding(Buffer::from(alternate)) {
-            Ok(_) => panic!("alternate Norito layout must be rejected"),
-            Err(error) => error,
-        };
-        assert_eq!(error.status, napi::Status::InvalidArg);
-        assert!(error.reason.contains("canonical Norito V1 layout"));
-
-        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        let ambient_before = norito::to_bytes(&descriptor).expect("encode ambient descriptor");
-        let ambient_binding = axt_compute_binding(Buffer::from(canonical))
-            .expect("canonical descriptor under alternate ambient flags");
-        assert_eq!(
-            ambient_binding.to_vec(),
-            canonical_binding.to_vec(),
-            "canonical binding must be independent of ambient Norito flags"
-        );
-        assert_eq!(
-            norito::to_bytes(&descriptor).expect("encode after canonical binding"),
-            ambient_before,
-            "canonical decoding must restore the caller's ambient layout"
-        );
-    }
-
-    #[test]
-    fn validation_fee_hash_roles_distinguish_raw_digests_from_iroha_hashes() {
-        let hash = Uint8Array::from(vec![0x02; 32]);
-        assert_eq!(
-            validation_fee_fixed_hash(&hash, "checkpoint")
-                .expect("non-zero even-ending raw digest is valid"),
-            [0x02; 32]
-        );
-        assert!(validation_fee_fixed_hash(&Uint8Array::from(vec![0; 32]), "checkpoint").is_err());
-        assert!(validation_fee_iroha_hash(&hash, "checkpoint").is_err());
-        assert_eq!(
-            validation_fee_iroha_hash(&Uint8Array::from(vec![0x03; 32]), "checkpoint")
-                .expect("marked Iroha hash"),
-            [0x03; 32],
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0006, "lib.rs", "validation_fee_hash_roles_distinguish_raw_digests_from_iroha_hashes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3dd3aa0c40271a02cc45235dd13e146880129b8727dd280931c8317bafe871aa", "2214f31530b46c7466a1b397c01582d32a6633ddaeed485f41b34c1753c55113", "37b8665cd91e1c7b0ec589cd1176d324d44a161d035db45381e6e4a46e07fa8c", 4 => { let hash = Uint8Array::from(vec![0x02; 32]); assert_eq!( validation_fee_fixed_hash(&hash, "checkpoint") .expect("non-zero even-ending raw digest is valid"), [0x02; 32] ); assert!(validation_fee_fixed_hash(&Uint8Array::from(vec![0; 32]), "checkpoint").is_err()); assert!(validation_fee_iroha_hash(&hash, "checkpoint").is_err()); assert_eq!( validation_fee_iroha_hash(&Uint8Array::from(vec![0x03; 32]), "checkpoint") .expect("marked Iroha hash"), [0x03; 32], ); });
 
     fn replication_order_with_timestamps(issued_at: u64, deadline_at: u64) -> ReplicationOrderV1 {
         ReplicationOrderV1 {
@@ -13492,502 +13079,41 @@ mod tests {
         )
     }
 
-    #[test]
-    fn alias_policy_number_fields_accept_js_max_safe_integer() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-        let options = JsAliasPolicy {
-            positive_ttl_secs: Some(maximum),
-            refresh_window_secs: Some(maximum),
-            hard_expiry_secs: Some(maximum),
-            negative_ttl_secs: Some(maximum),
-            revocation_ttl_secs: Some(maximum),
-            rotation_max_age_secs: Some(maximum),
-            successor_grace_secs: Some(maximum),
-            governance_grace_secs: Some(maximum),
-        };
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0007, "lib.rs", "alias_policy_number_fields_accept_js_max_safe_integer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5e2dfa14a72c8eea4e9ab58d234dc1548e874f94bda38773adc69722fac1c300", "e18f282985cbc0f922fbd8878a9be421f61048d3efb2317d8623c33c7650f986", "f4772937c3b29f37c953ea921668dec48cee5cd7f67b8e466a528bf28bee28d1", 1 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let options = JsAliasPolicy { positive_ttl_secs: Some(maximum), refresh_window_secs: Some(maximum), hard_expiry_secs: Some(maximum), negative_ttl_secs: Some(maximum), revocation_ttl_secs: Some(maximum), rotation_max_age_secs: Some(maximum), successor_grace_secs: Some(maximum), governance_grace_secs: Some(maximum), }; let policy = alias_policy_from_js(Some(&options)) .expect("policy fields at JavaScript's safe integer limit must be accepted"); for duration in [ policy.positive_ttl(), policy.refresh_window(), policy.hard_expiry(), policy.negative_ttl(), policy.revocation_ttl(), policy.rotation_max_age(), policy.successor_grace(), policy.governance_grace(), ] { assert_eq!(duration.as_secs(), JS_MAX_SAFE_INTEGER_U64); } });
 
-        let policy = alias_policy_from_js(Some(&options))
-            .expect("policy fields at JavaScript's safe integer limit must be accepted");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0008, "lib.rs", "alias_policy_number_fields_above_js_max_safe_integer_return_errors", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c22d7e028d10bd1ee9a1bbeda0daeef267006f86b601949a911530ea7289f82a", "6e80d76e1e192649b472f82ad10c79c142b69538dd959fe8bbcb77fbd7790b3a", "4772f8eaa06637891a140e9bb5fe4baee0e8b9a47ec52c21dd9e053f6ec42d22", 3 => { let over_limit = i64::try_from(JS_MAX_SAFE_INTEGER_U64 + 1) .expect("integer immediately above JavaScript's safe limit must fit in i64"); let cases = [ ( "positiveTtlSecs", JsAliasPolicy { positive_ttl_secs: Some(over_limit), ..Default::default() }, ), ( "refreshWindowSecs", JsAliasPolicy { refresh_window_secs: Some(over_limit), ..Default::default() }, ), ( "hardExpirySecs", JsAliasPolicy { hard_expiry_secs: Some(over_limit), ..Default::default() }, ), ( "negativeTtlSecs", JsAliasPolicy { negative_ttl_secs: Some(over_limit), ..Default::default() }, ), ( "revocationTtlSecs", JsAliasPolicy { revocation_ttl_secs: Some(over_limit), ..Default::default() }, ), ( "rotationMaxAgeSecs", JsAliasPolicy { rotation_max_age_secs: Some(over_limit), ..Default::default() }, ), ( "successorGraceSecs", JsAliasPolicy { successor_grace_secs: Some(over_limit), ..Default::default() }, ), ( "governanceGraceSecs", JsAliasPolicy { governance_grace_secs: Some(over_limit), ..Default::default() }, ), ]; for (field, options) in cases { let error = alias_policy_from_js(Some(&options)) .expect_err("policy field above JavaScript's safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-        for duration in [
-            policy.positive_ttl(),
-            policy.refresh_window(),
-            policy.hard_expiry(),
-            policy.negative_ttl(),
-            policy.revocation_ttl(),
-            policy.rotation_max_age(),
-            policy.successor_grace(),
-            policy.governance_grace(),
-        ] {
-            assert_eq!(duration.as_secs(), JS_MAX_SAFE_INTEGER_U64);
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0009, "lib.rs", "sorafs_generated_at_input_enforces_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6ff3e33dcf448bcd010ff826d2030bdedaa8ebb8147d1ba6f5afb9c7f8c2e479", "001061314566c83daae924eefeb2286fc7ec271c5f9112fb0a1dd405dcb08ad7", "70e748630a7c1dabe7a07725832417e855332193270bc69271c14b93e47a40f7", 4 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); assert_eq!( parse_sorafs_generated_at_unix(maximum) .expect("JavaScript max safe integer must be accepted"), JS_MAX_SAFE_INTEGER_U64 ); let error = parse_sorafs_generated_at_unix(maximum + 1) .expect_err("timestamp above JavaScript's safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains("generated_at_unix")); assert!(error.reason.contains("safe integer")); });
 
-    #[test]
-    fn alias_policy_number_fields_above_js_max_safe_integer_return_errors() {
-        let over_limit = i64::try_from(JS_MAX_SAFE_INTEGER_U64 + 1)
-            .expect("integer immediately above JavaScript's safe limit must fit in i64");
-        let cases = [
-            (
-                "positiveTtlSecs",
-                JsAliasPolicy {
-                    positive_ttl_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "refreshWindowSecs",
-                JsAliasPolicy {
-                    refresh_window_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "hardExpirySecs",
-                JsAliasPolicy {
-                    hard_expiry_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "negativeTtlSecs",
-                JsAliasPolicy {
-                    negative_ttl_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "revocationTtlSecs",
-                JsAliasPolicy {
-                    revocation_ttl_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "rotationMaxAgeSecs",
-                JsAliasPolicy {
-                    rotation_max_age_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "successorGraceSecs",
-                JsAliasPolicy {
-                    successor_grace_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "governanceGraceSecs",
-                JsAliasPolicy {
-                    governance_grace_secs: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-        ];
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0010, "lib.rs", "transaction_timestamp_inputs_enforce_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f721e9d567040a91418832ea0fa1a350027d53ca890f8a619cd5b24246f78d6e", "bbba6e6490647a9090e8af8ded95fe0ee48f390d9210639978d8f57b89b30edf", "4772f8eaa06637891a140e9bb5fe4baee0e8b9a47ec52c21dd9e053f6ec42d22", 3 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let _ = configure_transaction_builder( transaction_builder_for_number_boundary(), Metadata::default(), None, Some(maximum), Some(maximum), None, ) .expect("transaction timestamps at JavaScript's safe integer limit must be accepted"); for (field, creation_time_ms, ttl_ms) in [ ("creation_time_ms", Some(maximum + 1), None), ("ttl_ms", None, Some(maximum + 1)), ] { let error = configure_transaction_builder( transaction_builder_for_number_boundary(), Metadata::default(), None, creation_time_ms, ttl_ms, None, ) .expect_err("transaction timestamp above the safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-        for (field, options) in cases {
-            let error = alias_policy_from_js(Some(&options))
-                .expect_err("policy field above JavaScript's safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0011, "lib.rs", "time_trigger_inputs_enforce_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fd69569867712fcf8db4645de11d1ae37cd7a4374d2aa9ff2ff4d8fdb5bced51", "c03b50991b9a0c7843d11d91881c34ee57706ab8c0cffdf8808ff9171259cdfd", "b4cf966cc378c26f8bf0cfa353c9b337cd5ed5a576a360c1ef02f17410850f6c", 4 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let accepted_error = build_time_trigger_action( String::new(), Vec::new(), maximum, Some(maximum), None, None, ) .expect_err("invalid authority must fail after accepting safe timestamp inputs"); assert!(!accepted_error.reason.contains("safe integer")); for (field, start_timestamp_ms, period_ms) in [ ("start_timestamp_ms", maximum + 1, None), ("period_ms", 1, Some(maximum + 1)), ] { let error = build_time_trigger_action( String::new(), Vec::new(), start_timestamp_ms, period_ms, None, None, ) .expect_err("trigger timestamp above the safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-    #[test]
-    fn sorafs_generated_at_input_enforces_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0012, "lib.rs", "alias_evaluation_dto_accepts_js_max_safe_integer_fields", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fbc33a6a019f50157fa193dc9376ec5eaf903a56718285f46011898f07dfaa07", "671d561e72376b3a04fe097f3301414445283ffdb4b0be0682aa056fa4741cfc", "9b38170357f53aebffad213a2d61f8c9ea3a84631f8b8f815d0eb18ccff2aa82", 4 => { let maximum = JS_MAX_SAFE_INTEGER_U64; let expected = i64::try_from(maximum).expect("JavaScript safe integer must fit in i64"); let evaluation = AliasProofEvaluation { state: AliasProofState::Fresh, rotation_due: false, age: std::time::Duration::from_secs(maximum), generated_at_unix: maximum, expires_at_unix: maximum, expires_in: Some(std::time::Duration::from_secs(maximum)), }; let dto = alias_evaluation_to_js(evaluation) .expect("JavaScript max safe integer should be representable by the binding"); assert_eq!(dto.age_seconds, expected); assert_eq!(dto.generated_at_unix, expected); assert_eq!(dto.expires_at_unix, expected); assert_eq!(dto.expires_in_seconds, Some(expected)); });
 
-        assert_eq!(
-            parse_sorafs_generated_at_unix(maximum)
-                .expect("JavaScript max safe integer must be accepted"),
-            JS_MAX_SAFE_INTEGER_U64
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0013, "lib.rs", "alias_evaluation_dto_fields_above_js_max_safe_integer_return_errors", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e9a27bac88f755557850ae9fe5770d63d7b774848122be3e1a50c3da4735b52", "770d5936edb0d115f6dc609769532e12c38c22cf412a751ca6e0db448194353c", "05075044ea4f2a4d18b763997730e92fe1f3d6c728fa226924438922ef661d9c", 2 => { let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1; let base = AliasProofEvaluation { state: AliasProofState::Fresh, rotation_due: false, age: std::time::Duration::ZERO, generated_at_unix: 1, expires_at_unix: 2, expires_in: Some(std::time::Duration::from_secs(1)), }; let cases = [ ( "age_seconds", AliasProofEvaluation { age: std::time::Duration::from_secs(over_limit), ..base }, ), ( "generated_at_unix", AliasProofEvaluation { generated_at_unix: over_limit, ..base }, ), ( "expires_at_unix", AliasProofEvaluation { expires_at_unix: over_limit, ..base }, ), ( "expires_in_seconds", AliasProofEvaluation { expires_in: Some(std::time::Duration::from_secs(over_limit)), ..base }, ), ]; for (field, evaluation) in cases { let error = alias_evaluation_to_js(evaluation) .err() .expect("out-of-range alias evaluation field must return an error"); assert_eq!(error.status, napi::Status::GenericFailure); assert!( error.reason.contains(field), "unexpected error for {field}: {error}" ); } });
 
-        let error = parse_sorafs_generated_at_unix(maximum + 1)
-            .expect_err("timestamp above JavaScript's safe integer limit must be rejected");
-        assert_eq!(error.status, napi::Status::InvalidArg);
-        assert!(error.reason.contains("generated_at_unix"));
-        assert!(error.reason.contains("safe integer"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0014, "lib.rs", "alias_evaluation_now_secs_enforces_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "653131d876cf95ac8f20bede7bf60e358ba86ccb8111524b60102695ff14bc4f", "1dc4268b0ac9531b214f7a2a65cd6d66e64315a42690d6f11487f6cf7be9b4ab", "a93d9544b2904d30540bfd0510c90fdad84df9bf574234f5e716f17f0abb1142", 4 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let accepted_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum)) .err() .expect("empty proof must be rejected after accepting the timestamp"); assert!(accepted_error.reason.contains("proof must not be empty")); let rejected_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum + 1)) .err() .expect("timestamp above JavaScript's safe integer limit must be rejected"); assert_eq!(rejected_error.status, napi::Status::InvalidArg); assert!(rejected_error.reason.contains("now_secs")); assert!(rejected_error.reason.contains("safe integer")); });
 
-    #[test]
-    fn transaction_timestamp_inputs_enforce_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0015, "lib.rs", "alias_fixture_explicit_timestamps_enforce_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "97f22d2fb602c49fbb0c0ae4ebd1164d883c2da2fbfa491e568e2601380067db", "ee40393c0951c6be32e6dd4a6643303ca3b95f4b55f3fd1be4b4c78dee97d0c5", "6dff229d8b68c517db45ef54bb5f0d698131f1c18c57b85412547d36848adafb", 4 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let over_limit = maximum + 1; let accepted = resolve_fixture_timestamps( &JsAliasProofFixtureOptions { generated_at_unix: Some(maximum - 1), expires_at_unix: Some(maximum), ..Default::default() }, 0, ) .expect("timestamps through JavaScript's safe integer limit must be accepted"); assert_eq!( accepted, (JS_MAX_SAFE_INTEGER_U64 - 1, JS_MAX_SAFE_INTEGER_U64) ); for (field, options) in [ ( "generatedAtUnix", JsAliasProofFixtureOptions { generated_at_unix: Some(over_limit), expires_at_unix: Some(over_limit + 1), ..Default::default() }, ), ( "expiresAtUnix", JsAliasProofFixtureOptions { generated_at_unix: Some(1), expires_at_unix: Some(over_limit), ..Default::default() }, ), ] { let error = resolve_fixture_timestamps(&options, 0) .expect_err("timestamp above JavaScript's safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-        let _ = configure_transaction_builder(
-            transaction_builder_for_number_boundary(),
-            Metadata::default(),
-            None,
-            Some(maximum),
-            Some(maximum),
-            None,
-        )
-        .expect("transaction timestamps at JavaScript's safe integer limit must be accepted");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0016, "lib.rs", "alias_fixture_default_manifest_cid_is_canonical", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1766ba8c5dca3dc1a552aadb3741d5e4afee075e1815a1d19f9a7e5ca07a6cfb", "829ab4cfdc48f93658472055edc973f05f3c90b801f6b3f1b03d4121153163cb", "fe3e775adb1eff28d234347240300365ec11ff5a8ff031c2d8952847bea24c61", 1 => { let cid = resolve_manifest_cid(&JsAliasProofFixtureOptions::default()) .expect("default manifest CID should resolve"); assert_eq!( cid, sorafs_manifest::canonical_manifest_root_cid([0xAA; 32]) ); });
 
-        for (field, creation_time_ms, ttl_ms) in [
-            ("creation_time_ms", Some(maximum + 1), None),
-            ("ttl_ms", None, Some(maximum + 1)),
-        ] {
-            let error = configure_transaction_builder(
-                transaction_builder_for_number_boundary(),
-                Metadata::default(),
-                None,
-                creation_time_ms,
-                ttl_ms,
-                None,
-            )
-            .expect_err("transaction timestamp above the safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0017, "lib.rs", "alias_fixture_epoch_overrides_enforce_js_safe_integer_range", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9e41f683ddb9287f23bbea72630116d39321d33963d9512bd5772334d0ae54c9", "9b54be16c5a16fdffebab57cabc5a2c51c1822f5b96166bde6d356fc33521b05", "f82aa7a3f212135a9552aa9e257c2c75353d08a2e09ab9a32e03cd08bf9bfe8c", 4 => { let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let over_limit = maximum + 1; let accepted = resolve_fixture_epochs(&JsAliasProofFixtureOptions { bound_at_epoch: Some(maximum), expiry_epoch: Some(maximum), ..Default::default() }) .expect("epoch overrides through JavaScript's safe integer limit must be accepted"); assert_eq!(accepted, (JS_MAX_SAFE_INTEGER_U64, JS_MAX_SAFE_INTEGER_U64)); for (field, options) in [ ( "boundAtEpoch", JsAliasProofFixtureOptions { bound_at_epoch: Some(over_limit), ..Default::default() }, ), ( "expiryEpoch", JsAliasProofFixtureOptions { expiry_epoch: Some(over_limit), ..Default::default() }, ), ] { let error = resolve_fixture_epochs(&options) .expect_err("epoch above JavaScript's safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-    #[test]
-    fn time_trigger_inputs_enforce_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0018, "lib.rs", "alias_fixture_default_expiry_accepts_js_max_safe_integer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2193359e5f64cbb3dcf84d925f108b22d7d1071e6bd0c1ae3d94ef672e40bcc5", "ad8bd485dbf3826cb024165907162ebcea1c62997cf9106e6bc9e9f624ae3a35", "c2ee8f04823f84caf7b961f749055c485c8c04484d4ca6d02997a77d7e69c635", 2 => { let generated_at_unix = i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS) .expect("JavaScript safe integer must fit in i64"); let expected_expiry = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); let fixture = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions { generated_at_unix: Some(generated_at_unix), ..Default::default() })) .expect("default expiry at the JavaScript safe integer limit should be representable"); assert_eq!(fixture.generated_at_unix, generated_at_unix); assert_eq!(fixture.expires_at_unix, expected_expiry); });
 
-        let accepted_error = build_time_trigger_action(
-            String::new(),
-            Vec::new(),
-            maximum,
-            Some(maximum),
-            None,
-            None,
-        )
-        .expect_err("invalid authority must fail after accepting safe timestamp inputs");
-        assert!(!accepted_error.reason.contains("safe integer"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0019, "lib.rs", "alias_fixture_default_expiry_above_js_max_safe_integer_returns_error", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d794f24ad2c0ddb1adbd210bdc2e94cb637459adcdad06a67bbfc8b136e2a4ab", "f483f07ceeddf3b50477c5daf51df8fc14bc2b93fb83a35f67afd54888ae9987", "0cbaa667edbdcc4d7ee08092e66a9ea7287cf6e1acabb1725d7bc5e3beb392b5", 2 => { let generated_at_unix = i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS + 1) .expect("JavaScript safe integer must fit in i64"); let error = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions { generated_at_unix: Some(generated_at_unix), ..Default::default() })) .err() .expect("out-of-range default expiry must return an error"); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains("default expiresAtUnix")); });
 
-        for (field, start_timestamp_ms, period_ms) in [
-            ("start_timestamp_ms", maximum + 1, None),
-            ("period_ms", 1, Some(maximum + 1)),
-        ] {
-            let error = build_time_trigger_action(
-                String::new(),
-                Vec::new(),
-                start_timestamp_ms,
-                period_ms,
-                None,
-                None,
-            )
-            .expect_err("trigger timestamp above the safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0020, "lib.rs", "replication_assignment_slice_gib_accepts_js_max_safe_integer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c0759407852fdf2461353088b2a4f9adba514142267e97cae772032ae1ebf404", "aea1b48c038b6bb7de48033cec9c6ba762d669ede9f64006fcd3011bf2c8a875", "68178c29bf22695728116ae71aa053a3de61bc40a17fba5c2405df628b0949f6", 2 => { let assignments = to_js_replication_assignments(vec![ sorafs_manifest::capacity::ReplicationAssignmentV1 { provider_id: [1; 32], slice_gib: JS_MAX_SAFE_INTEGER_U64, lane: None, }, ]) .expect("JavaScript max safe integer should be representable by the binding"); assert_eq!(assignments.len(), 1); assert_eq!( assignments[0].slice_gib, i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64") ); });
 
-    #[test]
-    fn alias_evaluation_dto_accepts_js_max_safe_integer_fields() {
-        let maximum = JS_MAX_SAFE_INTEGER_U64;
-        let expected = i64::try_from(maximum).expect("JavaScript safe integer must fit in i64");
-        let evaluation = AliasProofEvaluation {
-            state: AliasProofState::Fresh,
-            rotation_due: false,
-            age: std::time::Duration::from_secs(maximum),
-            generated_at_unix: maximum,
-            expires_at_unix: maximum,
-            expires_in: Some(std::time::Duration::from_secs(maximum)),
-        };
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0021, "lib.rs", "replication_assignment_slice_gib_above_js_max_safe_integer_returns_error", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e03d5dd1ad50c4e89499062f13f79535522833990a851a3f1e818620b7800bf1", "4ce266795cf2f9558346d64c4d5f1bad9235cd331ec701620d494e5179554fa5", "ab233a01570d18ca889e08dcb2bd560a76b673e6e9bebce818a392b0abb43e79", 2 => { let error = to_js_replication_assignments(vec![ sorafs_manifest::capacity::ReplicationAssignmentV1 { provider_id: [1; 32], slice_gib: JS_MAX_SAFE_INTEGER_U64 + 1, lane: None, }, ]) .err() .expect("slice_gib above JavaScript's safe integer limit must return an error"); assert_eq!(error.status, napi::Status::GenericFailure); assert!(error.reason.contains("slice_gib")); });
 
-        let dto = alias_evaluation_to_js(evaluation)
-            .expect("JavaScript max safe integer should be representable by the binding");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0022, "lib.rs", "replication_order_timestamps_accept_js_max_safe_integer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5bc321bcf4015fe61d7a6a89975a075a5104ccfb2fa290efbefd2add6c426c29", "d05ca6ddc9800f6e021040e5bd3bc69376ba5addc705d3d1296798480a46da66", "4eecb9c843f2fe22bfaf40206834b7bfd8c79a6d9f0d507e340d778717d52189", 2 => { let order = to_js_replication_order(replication_order_with_timestamps( JS_MAX_SAFE_INTEGER_U64, JS_MAX_SAFE_INTEGER_U64, )) .expect("JavaScript max safe integer should be representable by the binding"); let expected = i64::try_from(JS_MAX_SAFE_INTEGER_U64) .expect("JavaScript safe integer must fit in i64"); assert_eq!(order.issued_at_unix, expected); assert_eq!(order.deadline_at_unix, expected); });
 
-        assert_eq!(dto.age_seconds, expected);
-        assert_eq!(dto.generated_at_unix, expected);
-        assert_eq!(dto.expires_at_unix, expected);
-        assert_eq!(dto.expires_in_seconds, Some(expected));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0023, "lib.rs", "replication_order_timestamps_above_js_max_safe_integer_return_errors", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "648a24391875affa204c3f77b99cdb20af949226230cfcb945bcdfda4588fc64", "43ffab34d468efdffb0435abbded4584ce8137006d723df1b4ac3854d93c3d71", "7ee5325b92b37e7233862dee379be0ef301234319ea71b6bade926ef66a89bf2", 3 => { let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1; for (field, order) in [ ( "issued_at", replication_order_with_timestamps(over_limit, 1), ), ( "deadline_at", replication_order_with_timestamps(1, over_limit), ), ] { let error = to_js_replication_order(order) .err() .expect("timestamp above JavaScript's safe integer limit must be rejected"); assert_eq!(error.status, napi::Status::GenericFailure); assert!(error.reason.contains(field)); assert!(error.reason.contains("safe integer")); } });
 
-    #[test]
-    fn alias_evaluation_dto_fields_above_js_max_safe_integer_return_errors() {
-        let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1;
-        let base = AliasProofEvaluation {
-            state: AliasProofState::Fresh,
-            rotation_due: false,
-            age: std::time::Duration::ZERO,
-            generated_at_unix: 1,
-            expires_at_unix: 2,
-            expires_in: Some(std::time::Duration::from_secs(1)),
-        };
-        let cases = [
-            (
-                "age_seconds",
-                AliasProofEvaluation {
-                    age: std::time::Duration::from_secs(over_limit),
-                    ..base
-                },
-            ),
-            (
-                "generated_at_unix",
-                AliasProofEvaluation {
-                    generated_at_unix: over_limit,
-                    ..base
-                },
-            ),
-            (
-                "expires_at_unix",
-                AliasProofEvaluation {
-                    expires_at_unix: over_limit,
-                    ..base
-                },
-            ),
-            (
-                "expires_in_seconds",
-                AliasProofEvaluation {
-                    expires_in: Some(std::time::Duration::from_secs(over_limit)),
-                    ..base
-                },
-            ),
-        ];
-
-        for (field, evaluation) in cases {
-            let error = alias_evaluation_to_js(evaluation)
-                .err()
-                .expect("out-of-range alias evaluation field must return an error");
-            assert_eq!(error.status, napi::Status::GenericFailure);
-            assert!(
-                error.reason.contains(field),
-                "unexpected error for {field}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn alias_evaluation_now_secs_enforces_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-
-        let accepted_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum))
-            .err()
-            .expect("empty proof must be rejected after accepting the timestamp");
-        assert!(accepted_error.reason.contains("proof must not be empty"));
-
-        let rejected_error = sorafs_evaluate_alias_proof(String::new(), None, Some(maximum + 1))
-            .err()
-            .expect("timestamp above JavaScript's safe integer limit must be rejected");
-        assert_eq!(rejected_error.status, napi::Status::InvalidArg);
-        assert!(rejected_error.reason.contains("now_secs"));
-        assert!(rejected_error.reason.contains("safe integer"));
-    }
-
-    #[test]
-    fn alias_fixture_explicit_timestamps_enforce_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-        let over_limit = maximum + 1;
-        let accepted = resolve_fixture_timestamps(
-            &JsAliasProofFixtureOptions {
-                generated_at_unix: Some(maximum - 1),
-                expires_at_unix: Some(maximum),
-                ..Default::default()
-            },
-            0,
-        )
-        .expect("timestamps through JavaScript's safe integer limit must be accepted");
-        assert_eq!(
-            accepted,
-            (JS_MAX_SAFE_INTEGER_U64 - 1, JS_MAX_SAFE_INTEGER_U64)
-        );
-
-        for (field, options) in [
-            (
-                "generatedAtUnix",
-                JsAliasProofFixtureOptions {
-                    generated_at_unix: Some(over_limit),
-                    expires_at_unix: Some(over_limit + 1),
-                    ..Default::default()
-                },
-            ),
-            (
-                "expiresAtUnix",
-                JsAliasProofFixtureOptions {
-                    generated_at_unix: Some(1),
-                    expires_at_unix: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let error = resolve_fixture_timestamps(&options, 0)
-                .expect_err("timestamp above JavaScript's safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
-
-    #[test]
-    fn alias_fixture_default_manifest_cid_is_canonical() {
-        let cid = resolve_manifest_cid(&JsAliasProofFixtureOptions::default())
-            .expect("default manifest CID should resolve");
-
-        assert_eq!(
-            cid,
-            sorafs_manifest::canonical_manifest_root_cid([0xAA; 32])
-        );
-    }
-
-    #[test]
-    fn alias_fixture_epoch_overrides_enforce_js_safe_integer_range() {
-        let maximum = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-        let over_limit = maximum + 1;
-        let accepted = resolve_fixture_epochs(&JsAliasProofFixtureOptions {
-            bound_at_epoch: Some(maximum),
-            expiry_epoch: Some(maximum),
-            ..Default::default()
-        })
-        .expect("epoch overrides through JavaScript's safe integer limit must be accepted");
-        assert_eq!(accepted, (JS_MAX_SAFE_INTEGER_U64, JS_MAX_SAFE_INTEGER_U64));
-
-        for (field, options) in [
-            (
-                "boundAtEpoch",
-                JsAliasProofFixtureOptions {
-                    bound_at_epoch: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-            (
-                "expiryEpoch",
-                JsAliasProofFixtureOptions {
-                    expiry_epoch: Some(over_limit),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let error = resolve_fixture_epochs(&options)
-                .expect_err("epoch above JavaScript's safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
-
-    #[test]
-    fn alias_fixture_default_expiry_accepts_js_max_safe_integer() {
-        let generated_at_unix =
-            i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS)
-                .expect("JavaScript safe integer must fit in i64");
-        let expected_expiry = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-
-        let fixture = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions {
-            generated_at_unix: Some(generated_at_unix),
-            ..Default::default()
-        }))
-        .expect("default expiry at the JavaScript safe integer limit should be representable");
-
-        assert_eq!(fixture.generated_at_unix, generated_at_unix);
-        assert_eq!(fixture.expires_at_unix, expected_expiry);
-    }
-
-    #[test]
-    fn alias_fixture_default_expiry_above_js_max_safe_integer_returns_error() {
-        let generated_at_unix =
-            i64::try_from(JS_MAX_SAFE_INTEGER_U64 - SORAFS_ALIAS_POSITIVE_TTL_SECS + 1)
-                .expect("JavaScript safe integer must fit in i64");
-
-        let error = sorafs_alias_proof_fixture(Some(JsAliasProofFixtureOptions {
-            generated_at_unix: Some(generated_at_unix),
-            ..Default::default()
-        }))
-        .err()
-        .expect("out-of-range default expiry must return an error");
-
-        assert_eq!(error.status, napi::Status::InvalidArg);
-        assert!(error.reason.contains("default expiresAtUnix"));
-    }
-
-    #[test]
-    fn replication_assignment_slice_gib_accepts_js_max_safe_integer() {
-        let assignments = to_js_replication_assignments(vec![
-            sorafs_manifest::capacity::ReplicationAssignmentV1 {
-                provider_id: [1; 32],
-                slice_gib: JS_MAX_SAFE_INTEGER_U64,
-                lane: None,
-            },
-        ])
-        .expect("JavaScript max safe integer should be representable by the binding");
-
-        assert_eq!(assignments.len(), 1);
-        assert_eq!(
-            assignments[0].slice_gib,
-            i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-                .expect("JavaScript safe integer must fit in i64")
-        );
-    }
-
-    #[test]
-    fn replication_assignment_slice_gib_above_js_max_safe_integer_returns_error() {
-        let error = to_js_replication_assignments(vec![
-            sorafs_manifest::capacity::ReplicationAssignmentV1 {
-                provider_id: [1; 32],
-                slice_gib: JS_MAX_SAFE_INTEGER_U64 + 1,
-                lane: None,
-            },
-        ])
-        .err()
-        .expect("slice_gib above JavaScript's safe integer limit must return an error");
-
-        assert_eq!(error.status, napi::Status::GenericFailure);
-        assert!(error.reason.contains("slice_gib"));
-    }
-
-    #[test]
-    fn replication_order_timestamps_accept_js_max_safe_integer() {
-        let order = to_js_replication_order(replication_order_with_timestamps(
-            JS_MAX_SAFE_INTEGER_U64,
-            JS_MAX_SAFE_INTEGER_U64,
-        ))
-        .expect("JavaScript max safe integer should be representable by the binding");
-        let expected = i64::try_from(JS_MAX_SAFE_INTEGER_U64)
-            .expect("JavaScript safe integer must fit in i64");
-
-        assert_eq!(order.issued_at_unix, expected);
-        assert_eq!(order.deadline_at_unix, expected);
-    }
-
-    #[test]
-    fn replication_order_timestamps_above_js_max_safe_integer_return_errors() {
-        let over_limit = JS_MAX_SAFE_INTEGER_U64 + 1;
-        for (field, order) in [
-            (
-                "issued_at",
-                replication_order_with_timestamps(over_limit, 1),
-            ),
-            (
-                "deadline_at",
-                replication_order_with_timestamps(1, over_limit),
-            ),
-        ] {
-            let error = to_js_replication_order(order)
-                .err()
-                .expect("timestamp above JavaScript's safe integer limit must be rejected");
-            assert_eq!(error.status, napi::Status::GenericFailure);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("safe integer"));
-        }
-    }
-
-    #[test]
-    fn confidential_network_tags_bind_the_exact_network() {
-        let first = test_network_id(b"same-label-first-genesis");
-        let second = test_network_id(b"same-label-second-genesis");
-        assert_ne!(
-            confidential_v2::derive_confidential_network_tag_v3(&first)
-                .expect("first exact network tag"),
-            confidential_v2::derive_confidential_network_tag_v3(&second)
-                .expect("second exact network tag"),
-            "equal display labels must not collapse distinct genesis identities"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0024, "lib.rs", "confidential_network_tags_bind_the_exact_network", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "309268bc2d7caf4935b4f5980063f3f06a3fc5d3bc9513cf411def9738f1292d", "8fa5e5f480d83acf448b0b3e3ed488d5ff3a078a42cfff1916809ff89e9ac155", "53f1efbb02dae9a2803254984ce7b695e7098a542652f92e29c3eff2fc07bdfe", 1 => { let first = test_network_id(b"same-label-first-genesis"); let second = test_network_id(b"same-label-second-genesis"); assert_ne!( confidential_v2::derive_confidential_network_tag_v3(&first) .expect("first exact network tag"), confidential_v2::derive_confidential_network_tag_v3(&second) .expect("second exact network tag"), "equal display labels must not collapse distinct genesis identities" ); });
 
     use std::{fs, io::Cursor, path::PathBuf, str::FromStr, sync::Arc};
 
@@ -14077,282 +13203,15 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn retired_generic_zk_instruction_variants_are_not_parseable() {
-        for variant in [
-            ["Sh", "ield"].concat(),
-            ["Zk", "Transfer"].concat(),
-            ["Un", "shield"].concat(),
-        ] {
-            let payload = format!(r#"{{"Zk":{{"{variant}":{{}}}}}}"#);
-            let error = instruction_from_json(&payload)
-                .expect_err("retired generic privacy instruction must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert_eq!(error.reason, "unsupported zk instruction variant");
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0025, "lib.rs", "retired_generic_zk_instruction_variants_are_not_parseable", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9105411b7b9ea1860059b0b7a3bfb10e62ac3c3f62a1e8b18736e36a23b00d85", "216500724a226b2edbbbd725b0a3c6a0d45b57b7e4cbbd7ae0ccbfcea3b4e561", "704950e2763ace095d35c1f29aec8b23f37fe422660dea00f1ea959eac256428", 5 => { for variant in [ ["Sh", "ield"].concat(), ["Zk", "Transfer"].concat(), ["Un", "shield"].concat(), ] { let payload = format!(r#"{{"Zk":{{"{variant}":{{}}}}}}"#); let error = instruction_from_json(&payload) .expect_err("retired generic privacy instruction must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert_eq!(error.reason, "unsupported zk instruction variant"); } let source = include_str!("lib.rs"); for retired_type_use in [ ["let instruction: ", "Sh", "ield"].concat(), ["downcast_ref::<", "Sh", "ield", ">"].concat(), ["let instruction: ", "Zk", "Transfer"].concat(), ["downcast_ref::<", "Zk", "Transfer", ">"].concat(), ["let instruction: ", "Un", "shield"].concat(), ["downcast_ref::<", "Un", "shield", ">"].concat(), ] { assert!( !source.contains(&retired_type_use), "JS host must not compile against retired type use {retired_type_use}" ); } assert!(source.contains("RegisterZkAsset")); assert!(source.contains("build_confidential_unshield_proof_v3_with_paths")); });
 
-        let source = include_str!("lib.rs");
-        for retired_type_use in [
-            ["let instruction: ", "Sh", "ield"].concat(),
-            ["downcast_ref::<", "Sh", "ield", ">"].concat(),
-            ["let instruction: ", "Zk", "Transfer"].concat(),
-            ["downcast_ref::<", "Zk", "Transfer", ">"].concat(),
-            ["let instruction: ", "Un", "shield"].concat(),
-            ["downcast_ref::<", "Un", "shield", ">"].concat(),
-        ] {
-            assert!(
-                !source.contains(&retired_type_use),
-                "JS host must not compile against retired type use {retired_type_use}"
-            );
-        }
-        assert!(source.contains("RegisterZkAsset"));
-        assert!(source.contains("build_confidential_unshield_proof_v3_with_paths"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0026, "lib.rs", "subscription_draft_instruction_json_roundtrips", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d16e330b383fd72df356eb022c0faa0265bb035f9687ab10dc1128de63243a9b", "2c5de590f1de0fb89d48feb1e109ba0ba627f32c6ad87f24dbb932345738b628", "5e34f551fa7281e68a05838a4bec3ce384c5aff8bf36cc401dea27b9d4b0ae5d", 4 => { let authority = AccountId::new( KeyPair::random_with_algorithm(Algorithm::Ed25519) .public_key() .clone(), ); let trigger_id: TriggerId = "sub_bill_demo".parse().expect("trigger id"); let trigger = Trigger::new( trigger_id.clone(), Action::new( Executable::from(Vec::<InstructionBox>::new()), Repeats::Indefinitely, authority, TimeEventFilter::new(ExecutionTime::PreCommit), ) .expect("trigger action fixture satisfies validation invariants"), ); let register = InstructionBox::from(RegisterBox::Trigger(Register::<Trigger>::trigger(trigger))); let register_json = instruction_to_json_value(&register).expect("register trigger instruction JSON"); let register_fields = register_json .get("Register") .and_then(json::Value::as_object) .and_then(|value| value.get("Trigger")) .and_then(json::Value::as_object) .expect("register trigger fields"); let trigger_id_literal = trigger_id.to_string(); assert_eq!( register_fields.get("id").and_then(json::Value::as_str), Some(trigger_id_literal.as_str()), ); let reparsed_register = value_to_instruction(register_json).expect("parse register trigger instruction JSON"); assert_eq!( InstructionTrait::dyn_encode(&*register), InstructionTrait::dyn_encode(&*reparsed_register), ); let nft_id: NftId = "sub_demo$subscriptions.universal" .parse() .expect("subscription NFT id"); let set = InstructionBox::from(SetKeyValue::nft( nft_id.clone(), "subscription".parse().expect("subscription metadata key"), Json::new("active"), )); let set_json = instruction_to_json_value(&set).expect("set NFT value instruction JSON"); let set_fields = set_json .get("SetKeyValue") .and_then(json::Value::as_object) .and_then(|value| value.get("Nft")) .and_then(json::Value::as_object) .expect("set NFT value fields"); let nft_id_literal = nft_id.to_string(); assert_eq!( set_fields.get("object").and_then(json::Value::as_str), Some(nft_id_literal.as_str()), ); let reparsed_set = value_to_instruction(set_json).expect("parse set NFT value instruction JSON"); assert_eq!( InstructionTrait::dyn_encode(&*set), InstructionTrait::dyn_encode(&*reparsed_set), ); });
 
-    #[test]
-    fn subscription_draft_instruction_json_roundtrips() {
-        let authority = AccountId::new(
-            KeyPair::random_with_algorithm(Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
-        let trigger_id: TriggerId = "sub_bill_demo".parse().expect("trigger id");
-        let trigger = Trigger::new(
-            trigger_id.clone(),
-            Action::new(
-                Executable::from(Vec::<InstructionBox>::new()),
-                Repeats::Indefinitely,
-                authority,
-                TimeEventFilter::new(ExecutionTime::PreCommit),
-            )
-            .expect("trigger action fixture satisfies validation invariants"),
-        );
-        let register =
-            InstructionBox::from(RegisterBox::Trigger(Register::<Trigger>::trigger(trigger)));
-        let register_json =
-            instruction_to_json_value(&register).expect("register trigger instruction JSON");
-        let register_fields = register_json
-            .get("Register")
-            .and_then(json::Value::as_object)
-            .and_then(|value| value.get("Trigger"))
-            .and_then(json::Value::as_object)
-            .expect("register trigger fields");
-        let trigger_id_literal = trigger_id.to_string();
-        assert_eq!(
-            register_fields.get("id").and_then(json::Value::as_str),
-            Some(trigger_id_literal.as_str()),
-        );
-        let reparsed_register =
-            value_to_instruction(register_json).expect("parse register trigger instruction JSON");
-        assert_eq!(
-            InstructionTrait::dyn_encode(&*register),
-            InstructionTrait::dyn_encode(&*reparsed_register),
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0027, "lib.rs", "subscription_trigger_action_inspection_binds_first_release_semantics", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "908d263fb31c3b38e6e7577ad9e978fc190f6e4a6221ca91fde82c8a7d5a00e0", "d5ee9c01089799641089e553da9c1a9765bfc95082a9221b4108b17c32f31e60", "fa16c44a13a22fb2c90d7257fc7a431dbd8b364593bcae4d9a99dccb0cde6851", 5 => { use iroha_data_model::{ events::execute_trigger::ExecuteTriggerEventFilter, subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef}, }; let authority = AccountId::new( KeyPair::random_with_algorithm(Algorithm::Ed25519) .public_key() .clone(), ); let subscription_id: NftId = "sub_demo$subscriptions.universal" .parse() .expect("subscription NFT id"); let max_cycles = NonZeroU64::new(17).expect("positive cycle limit"); let mut metadata = Metadata::default(); metadata.insert( SUBSCRIPTION_TRIGGER_REF_METADATA_KEY .parse() .expect("subscription reference key"), Json::new(SubscriptionTriggerRef { subscription_nft_id: subscription_id.clone(), }), ); let billing_action = Action::new( Executable::Ivm(IvmBytecode::from_compiled( subscription_syscall_program_bytes( kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL, max_cycles, ), )), Repeats::Exactly(1), authority.clone(), TimeEventFilter(ExecutionTime::Schedule(TimeSchedule { start_ms: 42_000, period_ms: None, })), ) .expect("trigger action fixture satisfies validation invariants") .with_metadata(metadata); let encoded_billing = json::to_value(&billing_action) .expect("billing action JSON") .as_str() .expect("encoded billing action") .to_owned(); let billing_summary: json::Value = json::from_json( &inspect_subscription_trigger_action(encoded_billing) .expect("inspect billing subscription trigger"), ) .expect("billing summary JSON"); assert_eq!( billing_summary["kind"], json::Value::String("billing".to_owned()) ); assert_eq!(billing_summary["charge_at_ms"].as_u64(), Some(42_000)); let subscription_id_literal = subscription_id.to_string(); assert_eq!( billing_summary["subscription_id"].as_str(), Some(subscription_id_literal.as_str()) ); let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id"); let usage_action = Action::new( Executable::Ivm(IvmBytecode::from_compiled( subscription_syscall_program_bytes( kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE, max_cycles, ), )), Repeats::Indefinitely, authority.clone(), ExecuteTriggerEventFilter::new() .for_trigger(usage_trigger_id.clone()) .under_authority(authority), ) .expect("trigger action fixture satisfies validation invariants"); let encoded_usage = json::to_value(&usage_action) .expect("usage action JSON") .as_str() .expect("encoded usage action") .to_owned(); let usage_summary: json::Value = json::from_json( &inspect_subscription_trigger_action(encoded_usage) .expect("inspect usage subscription trigger"), ) .expect("usage summary JSON"); assert_eq!( usage_summary["kind"], json::Value::String("usage".to_owned()) ); let usage_trigger_id_literal = usage_trigger_id.to_string(); assert_eq!( usage_summary["trigger_id"].as_str(), Some(usage_trigger_id_literal.as_str()) ); });
 
-        let nft_id: NftId = "sub_demo$subscriptions.universal"
-            .parse()
-            .expect("subscription NFT id");
-        let set = InstructionBox::from(SetKeyValue::nft(
-            nft_id.clone(),
-            "subscription".parse().expect("subscription metadata key"),
-            Json::new("active"),
-        ));
-        let set_json = instruction_to_json_value(&set).expect("set NFT value instruction JSON");
-        let set_fields = set_json
-            .get("SetKeyValue")
-            .and_then(json::Value::as_object)
-            .and_then(|value| value.get("Nft"))
-            .and_then(json::Value::as_object)
-            .expect("set NFT value fields");
-        let nft_id_literal = nft_id.to_string();
-        assert_eq!(
-            set_fields.get("object").and_then(json::Value::as_str),
-            Some(nft_id_literal.as_str()),
-        );
-        let reparsed_set =
-            value_to_instruction(set_json).expect("parse set NFT value instruction JSON");
-        assert_eq!(
-            InstructionTrait::dyn_encode(&*set),
-            InstructionTrait::dyn_encode(&*reparsed_set),
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0028, "lib.rs", "soracloud_hf_deploy_request_uses_current_quantity_contract", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "19f0439ca3f6e00ec37e273c5c9812c1c45e54c88db5b53c3db283c4cb025969", "a4f01f56642a4a83d4c1ef6ed63c2d2c0fb12a3f89cc3c8b5d89ad2374543240", "26825cf21bb3d9cfeb4adb71cccc4022f701a75eedcf6637ee074a154afe3634", 2 => { let request_json = soracloud_build_hf_deploy_request_json( "openai/demo-model".to_owned(), Some("main".to_owned()), "demo-model".to_owned(), "demo_model_service".to_owned(), Some("demo_agent".to_owned()), "warm".to_owned(), "86400000".to_owned(), "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_owned(), "10000".to_owned(), "12".repeat(32), ) .expect("build signed HF request"); let request: json::Value = json::from_json(&request_json).expect("parse signed HF request"); let payload = request .get("payload") .and_then(json::Value::as_object) .expect("HF request payload"); assert_eq!( payload.get("base_fee").and_then(json::Value::as_str), Some("0.00001"), ); assert!(!payload.contains_key("base_fee_nanos")); });
 
-    #[test]
-    fn subscription_trigger_action_inspection_binds_first_release_semantics() {
-        use iroha_data_model::{
-            events::execute_trigger::ExecuteTriggerEventFilter,
-            subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef},
-        };
-
-        let authority = AccountId::new(
-            KeyPair::random_with_algorithm(Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
-        let subscription_id: NftId = "sub_demo$subscriptions.universal"
-            .parse()
-            .expect("subscription NFT id");
-        let max_cycles = NonZeroU64::new(17).expect("positive cycle limit");
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            SUBSCRIPTION_TRIGGER_REF_METADATA_KEY
-                .parse()
-                .expect("subscription reference key"),
-            Json::new(SubscriptionTriggerRef {
-                subscription_nft_id: subscription_id.clone(),
-            }),
-        );
-        let billing_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-                    max_cycles,
-                ),
-            )),
-            Repeats::Exactly(1),
-            authority.clone(),
-            TimeEventFilter(ExecutionTime::Schedule(TimeSchedule {
-                start_ms: 42_000,
-                period_ms: None,
-            })),
-        )
-        .expect("trigger action fixture satisfies validation invariants")
-        .with_metadata(metadata);
-        let encoded_billing = json::to_value(&billing_action)
-            .expect("billing action JSON")
-            .as_str()
-            .expect("encoded billing action")
-            .to_owned();
-        let billing_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_billing)
-                .expect("inspect billing subscription trigger"),
-        )
-        .expect("billing summary JSON");
-        assert_eq!(
-            billing_summary["kind"],
-            json::Value::String("billing".to_owned())
-        );
-        assert_eq!(billing_summary["charge_at_ms"].as_u64(), Some(42_000));
-        let subscription_id_literal = subscription_id.to_string();
-        assert_eq!(
-            billing_summary["subscription_id"].as_str(),
-            Some(subscription_id_literal.as_str())
-        );
-
-        let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id");
-        let usage_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                    max_cycles,
-                ),
-            )),
-            Repeats::Indefinitely,
-            authority.clone(),
-            ExecuteTriggerEventFilter::new()
-                .for_trigger(usage_trigger_id.clone())
-                .under_authority(authority),
-        )
-        .expect("trigger action fixture satisfies validation invariants");
-        let encoded_usage = json::to_value(&usage_action)
-            .expect("usage action JSON")
-            .as_str()
-            .expect("encoded usage action")
-            .to_owned();
-        let usage_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_usage)
-                .expect("inspect usage subscription trigger"),
-        )
-        .expect("usage summary JSON");
-        assert_eq!(
-            usage_summary["kind"],
-            json::Value::String("usage".to_owned())
-        );
-        let usage_trigger_id_literal = usage_trigger_id.to_string();
-        assert_eq!(
-            usage_summary["trigger_id"].as_str(),
-            Some(usage_trigger_id_literal.as_str())
-        );
-    }
-
-    #[test]
-    fn soracloud_hf_deploy_request_uses_current_quantity_contract() {
-        let request_json = soracloud_build_hf_deploy_request_json(
-            "openai/demo-model".to_owned(),
-            Some("main".to_owned()),
-            "demo-model".to_owned(),
-            "demo_model_service".to_owned(),
-            Some("demo_agent".to_owned()),
-            "warm".to_owned(),
-            "86400000".to_owned(),
-            "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_owned(),
-            "10000".to_owned(),
-            "12".repeat(32),
-        )
-        .expect("build signed HF request");
-        let request: json::Value = json::from_json(&request_json).expect("parse signed HF request");
-        let payload = request
-            .get("payload")
-            .and_then(json::Value::as_object)
-            .expect("HF request payload");
-        assert_eq!(
-            payload.get("base_fee").and_then(json::Value::as_str),
-            Some("0.00001"),
-        );
-        assert!(!payload.contains_key("base_fee_nanos"));
-    }
-
-    #[test]
-    fn soracloud_hf_draft_instruction_json_roundtrips() {
-        let request_json = soracloud_build_hf_deploy_request_json(
-            "openai/demo-model".to_owned(),
-            Some("main".to_owned()),
-            "demo-model".to_owned(),
-            "demo_model_service".to_owned(),
-            None,
-            "warm".to_owned(),
-            "86400000".to_owned(),
-            "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_owned(),
-            "10000".to_owned(),
-            "12".repeat(32),
-        )
-        .expect("build signed HF request");
-        let request: json::Value = json::from_json(&request_json).expect("parse signed HF request");
-        let provenance: ManifestProvenance = json::from_value(
-            request
-                .get("provenance")
-                .cloned()
-                .expect("deploy provenance"),
-        )
-        .expect("decode deploy provenance");
-        let instruction = iroha_data_model::isi::soracloud::JoinSoracloudHfSharedLease {
-            repo_id: "openai/demo-model".to_owned(),
-            resolved_revision: "main".to_owned(),
-            model_name: "demo-model".to_owned(),
-            service_name: "demo_model_service".parse().expect("service name"),
-            apartment_name: None,
-            storage_class: iroha_data_model::sorafs::pin_registry::StorageClass::Warm,
-            lease_term_ms: 86_400_000,
-            lease_asset_definition_id: "4cuvDVPuLBKJyN6dPbRQhmLh68sU"
-                .parse()
-                .expect("asset definition"),
-            base_fee: "0.00001".parse().expect("base fee"),
-            resource_profile: None,
-            max_compute_reservation_fee: "0.000008".parse().expect("max compute reservation fee"),
-            provenance,
-        };
-        let boxed = InstructionBox::from(instruction);
-        let json_value = instruction_to_json_value(&boxed).expect("instruction JSON");
-        let reparsed = value_to_instruction(json_value).expect("parse instruction JSON");
-        assert_eq!(
-            InstructionTrait::id(&*boxed),
-            InstructionTrait::id(&*reparsed),
-        );
-        assert_eq!(
-            InstructionTrait::dyn_encode(&*boxed),
-            InstructionTrait::dyn_encode(&*reparsed),
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0029, "lib.rs", "soracloud_hf_draft_instruction_json_roundtrips", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ee7bb3680dcd026980dbf32c1fad504799b4a3d486106c0fcd3f80d15b2cdbfc", "23bb36fcaf4e9bc19ec137c6f19b2bffa1d22b08b29ad534d0ea49bc37b3dddd", "3b6422aa7a1034eb9827682729d35102544bda02ccfcbc5381226715d7e645f0", 2 => { let request_json = soracloud_build_hf_deploy_request_json( "openai/demo-model".to_owned(), Some("main".to_owned()), "demo-model".to_owned(), "demo_model_service".to_owned(), None, "warm".to_owned(), "86400000".to_owned(), "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_owned(), "10000".to_owned(), "12".repeat(32), ) .expect("build signed HF request"); let request: json::Value = json::from_json(&request_json).expect("parse signed HF request"); let provenance: ManifestProvenance = json::from_value( request .get("provenance") .cloned() .expect("deploy provenance"), ) .expect("decode deploy provenance"); let instruction = iroha_data_model::isi::soracloud::JoinSoracloudHfSharedLease { repo_id: "openai/demo-model".to_owned(), resolved_revision: "main".to_owned(), model_name: "demo-model".to_owned(), service_name: "demo_model_service".parse().expect("service name"), apartment_name: None, storage_class: iroha_data_model::sorafs::pin_registry::StorageClass::Warm, lease_term_ms: 86_400_000, lease_asset_definition_id: "4cuvDVPuLBKJyN6dPbRQhmLh68sU" .parse() .expect("asset definition"), base_fee: "0.00001".parse().expect("base fee"), resource_profile: None, max_compute_reservation_fee: "0.000008".parse().expect("max compute reservation fee"), provenance, }; let boxed = InstructionBox::from(instruction); let json_value = instruction_to_json_value(&boxed).expect("instruction JSON"); let reparsed = value_to_instruction(json_value).expect("parse instruction JSON"); assert_eq!( InstructionTrait::id(&*boxed), InstructionTrait::id(&*reparsed), ); assert_eq!( InstructionTrait::dyn_encode(&*boxed), InstructionTrait::dyn_encode(&*reparsed), ); });
 
     fn canonical_kotodama_request(source: &str) -> JsKotodamaCompileRequest {
         JsKotodamaCompileRequest {
@@ -14362,100 +13221,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn multi_source_invalid_plan_is_a_structured_non_retryable_error() {
-        let error = multi_source_js_error(MultiSourceError::InvalidPlan(
-            sorafs_car::CarPlanError::EmptyInput,
-        ));
-        assert_eq!(error.status, napi::Status::GenericFailure);
-        let payload: Value = json::from_str(&error.reason).expect("structured error JSON");
-        assert_eq!(payload["kind"], Value::String("multi_source".to_owned()));
-        assert_eq!(payload["code"], Value::String("invalid_plan".to_owned()));
-        assert_eq!(payload["retryable"], Value::Bool(false));
-        assert_eq!(
-            payload["details"],
-            Value::String("input payload is empty".to_owned())
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0030, "lib.rs", "multi_source_invalid_plan_is_a_structured_non_retryable_error", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "05ad210d34e8c06ed5023f47d60bcc5cdcafcf11c9ea9aa62cb45b9888b427e6", "480445d37c4c25fd3e366b597f07a16a8708d7617ac37bf5c9b8c7101b1a380f", "088274332315c5d3b2b72a30a160a7fa005c4aa4bc0973d7bdc471b16e4a5390", 5 => { let error = multi_source_js_error(MultiSourceError::InvalidPlan( sorafs_car::CarPlanError::EmptyInput, )); assert_eq!(error.status, napi::Status::GenericFailure); let payload: Value = json::from_str(&error.reason).expect("structured error JSON"); assert_eq!(payload["kind"], Value::String("multi_source".to_owned())); assert_eq!(payload["code"], Value::String("invalid_plan".to_owned())); assert_eq!(payload["retryable"], Value::Bool(false)); assert_eq!( payload["details"], Value::String("input payload is empty".to_owned()) ); });
 
-    #[test]
-    fn canonical_kotodama_binding_returns_full_artifact_manifest() {
-        let request = canonical_kotodama_request(
-            r#"seiyaku Demo {
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0031, "lib.rs", "canonical_kotodama_binding_returns_full_artifact_manifest", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "748c76ae21619cb0fa4ed8e4cb8c42529976b6b011a21930580f775c349fd384", "d00a8f5a233955ee1c93d93c97636e3967c07bf267b4260437af1038d6669bac", "26c0ab6f9f2b5ad7d1e6ae937a74ebc7786e475e428775d730755e963a76cc4b", 12 => { let request = canonical_kotodama_request( r#"seiyaku Demo {
                 hajimari() {}
                 kaizen() {}
                 kotoage fn run() authorize("RunDemo") {}
                 view fn ping() -> int { return 1; }
-            }"#,
-        );
-        let result = compile_kotodama_request(&request).expect("compile canonical Kotodama source");
-        assert!(result.ok);
-        assert!(result.diagnostics_json.is_none());
-        let output = result.output.expect("successful compiler output");
-        assert!(!output.artifact_bytes.is_empty());
-        assert!(output.manifest_json.contains("compiler_fingerprint"));
-        for branded in ["Kotoage", "View", "Hajimari", "Kaizen"] {
-            assert!(
-                output.manifest_json.contains(branded),
-                "manifest omitted branded entrypoint kind {branded}: {}",
-                output.manifest_json
-            );
-        }
-        for retired in ["Public", "Init", "Upgrade"] {
-            assert!(
-                !output
-                    .manifest_json
-                    .contains(&format!(r#""kind":"{retired}""#)),
-                "manifest exposed retired English entrypoint kind {retired}: {}",
-                output.manifest_json
-            );
-        }
-        assert_eq!(output.code_hash.len(), 64);
-        assert_eq!(output.abi_hash.len(), 64);
-        assert!(output.source_map_json.contains("\"kind\": \"source-map\""));
-        assert!(output.source_map_json.contains(&output.code_hash));
-        assert!(output.budget_report_json.contains("\"kind\": \"budget\""));
-        assert!(output.budget_report_json.contains(&output.code_hash));
-    }
+            }"#, ); let result = compile_kotodama_request(&request).expect("compile canonical Kotodama source"); assert!(result.ok); assert!(result.diagnostics_json.is_none()); let output = result.output.expect("successful compiler output"); assert!(!output.artifact_bytes.is_empty()); assert!(output.manifest_json.contains("compiler_fingerprint")); for branded in ["Kotoage", "View", "Hajimari", "Kaizen"] { assert!( output.manifest_json.contains(branded), "manifest omitted branded entrypoint kind {branded}: {}", output.manifest_json ); } for retired in ["Public", "Init", "Upgrade"] { assert!( !output .manifest_json .contains(&format!(r#""kind":"{retired}""#)), "manifest exposed retired English entrypoint kind {retired}: {}", output.manifest_json ); } assert_eq!(output.code_hash.len(), 64); assert_eq!(output.abi_hash.len(), 64); assert!(output.source_map_json.contains("\"kind\": \"source-map\"")); assert!(output.source_map_json.contains(&output.code_hash)); assert!(output.budget_report_json.contains("\"kind\": \"budget\"")); assert!(output.budget_report_json.contains(&output.code_hash)); });
 
-    #[test]
-    fn canonical_kotodama_binding_preserves_structured_unicode_diagnostics() {
-        let source = "seiyaku Demo {\n🙂\n🙂\n}";
-        let request = kotodama_lang::session::CompileRequest {
-            source,
-            source_name: None,
-        };
-        let expected = kotodama_lang::session::CompilerSession::default()
-            .build(request)
-            .expect_err("invalid Unicode tokens must fail compilation");
-        assert!(
-            expected.diagnostics.len() >= 2,
-            "independent invalid tokens must produce multiple diagnostics"
-        );
-        let spans = expected
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| diagnostic.primary_span.as_ref())
-            .map(|span| (span.start.line, span.start.column, span.end.column))
-            .collect::<Vec<_>>();
-        assert!(spans.contains(&(2, 1, 2)));
-        assert!(spans.contains(&(3, 1, 2)));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0032, "lib.rs", "canonical_kotodama_binding_preserves_structured_unicode_diagnostics", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1c8ae26772d76d214f0aa494eff12e81c40e187fb9c96fba9d738f2debb1b1fd", "435ec4df84c6fd86a94203a197d809e8be0d93f245f73ea7a4d67ca753675e95", "b766380cfa8453cb1da3a001e036a4591bcc56194bf01a92ee06fd2aef28f997", 6 => { let source = "seiyaku Demo {\n🙂\n🙂\n}"; let request = kotodama_lang::session::CompileRequest { source, source_name: None, }; let expected = kotodama_lang::session::CompilerSession::default() .build(request) .expect_err("invalid Unicode tokens must fail compilation"); assert!( expected.diagnostics.len() >= 2, "independent invalid tokens must produce multiple diagnostics" ); let spans = expected .diagnostics .iter() .filter_map(|diagnostic| diagnostic.primary_span.as_ref()) .map(|span| (span.start.line, span.start.column, span.end.column)) .collect::<Vec<_>>(); assert!(spans.contains(&(2, 1, 2))); assert!(spans.contains(&(3, 1, 2))); let result = compile_kotodama_request(&canonical_kotodama_request(source)) .expect("render compiler diagnostics"); assert!(!result.ok); assert!(result.output.is_none()); let expected_json = expected.render_json().expect("render expected diagnostics"); assert_eq!( result.diagnostics_json.as_deref(), Some(expected_json.as_str()), "the binding must expose the canonical Norito JSON without reformatting fields" ); });
 
-        let result = compile_kotodama_request(&canonical_kotodama_request(source))
-            .expect("render compiler diagnostics");
-        assert!(!result.ok);
-        assert!(result.output.is_none());
-        let expected_json = expected.render_json().expect("render expected diagnostics");
-        assert_eq!(
-            result.diagnostics_json.as_deref(),
-            Some(expected_json.as_str()),
-            "the binding must expose the canonical Norito JSON without reformatting fields"
-        );
-    }
-
-    #[test]
-    fn canonical_kotodama_request_preserves_source_name_and_selects_zk_policy() {
-        let source = r#"
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0033, "lib.rs", "canonical_kotodama_request_preserves_source_name_and_selects_zk_policy", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e69c5465795e7412d5c6e91e50ee0c0da1a22613a605fc133d9d8201ed297db2", "affa5e7b98272e3110bd5677e7d6c3d23ec12690dc752dfad30fa12faf9ec1bf", "d50945cc6a03a1dc64bea7acdfd185b9e369660f974d422a31716d2554c9c9b7", 5 => { let source = r#"
 seiyaku Privacy {
   kotoage fn commit() authorize("CanCommitPrivateInput") {
     let Secret<int> value = crypto::private_input(0);
@@ -14464,58 +13241,11 @@ seiyaku Privacy {
     crypto::commit_output();
   }
 }
-"#;
-        let request = JsKotodamaCompileRequest {
-            source: source.to_owned(),
-            source_name: Some("contracts/privacy.ko".to_owned()),
-            zk: true,
-        };
-        let result = compile_kotodama_request(&request).expect("compile canonical ZK request");
-        assert!(result.ok);
-        let output = result.output.expect("successful ZK compiler output");
-        assert!(output.source_map_json.contains("contracts/privacy.ko"));
-        assert!(output.budget_report_json.contains("contracts/privacy.ko"));
+"#; let request = JsKotodamaCompileRequest { source: source.to_owned(), source_name: Some("contracts/privacy.ko".to_owned()), zk: true, }; let result = compile_kotodama_request(&request).expect("compile canonical ZK request"); assert!(result.ok); let output = result.output.expect("successful ZK compiler output"); assert!(output.source_map_json.contains("contracts/privacy.ko")); assert!(output.budget_report_json.contains("contracts/privacy.ko")); let non_zk = JsKotodamaCompileRequest { zk: false, ..request }; let result = compile_kotodama_request(&non_zk).expect("render non-ZK diagnostics"); assert!(!result.ok); assert!( result .diagnostics_json .as_deref() .is_some_and(|diagnostics| diagnostics.contains("E_SECRET_REQUIRES_ZK")) ); });
 
-        let non_zk = JsKotodamaCompileRequest {
-            zk: false,
-            ..request
-        };
-        let result = compile_kotodama_request(&non_zk).expect("render non-ZK diagnostics");
-        assert!(!result.ok);
-        assert!(
-            result
-                .diagnostics_json
-                .as_deref()
-                .is_some_and(|diagnostics| diagnostics.contains("E_SECRET_REQUIRES_ZK"))
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0034, "lib.rs", "canonical_kotodama_request_rejects_unbounded_or_control_source_names", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2c805734458e002bb92db78c35de6c09af13c3a3d4f18df8ab1a98195759acd5", "b79c92a088a4fdce3935ca965bcedfdea29064a6c0aa7f117beb233a104bcf48", "eb43ab256513a0bfec4d63ef8762a4822d27a86525bed26bf5372c6c3ac6fe95", 1 => { for source_name in [ String::new(), "contracts/private\nleak.ko".to_owned(), "x".repeat(MAX_KOTODAMA_SOURCE_NAME_BYTES + 1), ] { let request = JsKotodamaCompileRequest { source: "seiyaku Demo { view fn ping() -> int { return 1; } }".to_owned(), source_name: Some(source_name), zk: false, }; assert!(compile_kotodama_request(&request).is_err()); } });
 
-    #[test]
-    fn canonical_kotodama_request_rejects_unbounded_or_control_source_names() {
-        for source_name in [
-            String::new(),
-            "contracts/private\nleak.ko".to_owned(),
-            "x".repeat(MAX_KOTODAMA_SOURCE_NAME_BYTES + 1),
-        ] {
-            let request = JsKotodamaCompileRequest {
-                source: "seiyaku Demo { view fn ping() -> int { return 1; } }".to_owned(),
-                source_name: Some(source_name),
-                zk: false,
-            };
-            assert!(compile_kotodama_request(&request).is_err());
-        }
-    }
-
-    #[test]
-    fn disabled_local_fetch_integrity_checks_are_invalid_arguments() {
-        for field in ["verify_digests", "verify_lengths"] {
-            let error =
-                map_local_fetch_error(LocalFetchError::IntegrityVerificationDisabled(field));
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(error.reason.contains(field));
-            assert!(error.reason.contains("must remain enabled"));
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0035, "lib.rs", "disabled_local_fetch_integrity_checks_are_invalid_arguments", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f768ded8ade8e1b1654a66182cdf34fd0f534481c9dd03fc2d6e30350c2dff0", "3faf1851eead7a37d36016865b96730dced27043f531fd58904ead3cbcb219b0", "6f161a4cd898c4198e22656884121275f61d7759fe9b4a693edcc4febe7fc875", 3 => { for field in ["verify_digests", "verify_lengths"] { let error = map_local_fetch_error(LocalFetchError::IntegrityVerificationDisabled(field)); assert_eq!(error.status, napi::Status::InvalidArg); assert!(error.reason.contains(field)); assert!(error.reason.contains("must remain enabled")); } });
 
     #[test]
     fn privacy_compiled_profile_catalog_is_the_exact_closed_local_registry() {
@@ -14533,71 +13263,7 @@ seiyaku Privacy {
         );
     }
 
-    #[test]
-    fn privacy_compiled_profile_catalog_napi_archive_round_trips_and_rejects_substitution() {
-        let bytes = privacy_compiled_profile_catalog_v1()
-            .expect("encode N-API compiled-profile catalog")
-            .to_vec();
-        assert_eq!(
-            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(bytes.clone())),
-            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid
-                .code()
-        );
-        let catalog: PrivacyCompiledProfileCatalogV1 =
-            norito::decode_from_bytes(&bytes).expect("decode N-API compiled-profile catalog");
-        catalog.validate().expect("N-API compiled-profile catalog");
-        assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT);
-        assert!(
-            norito::decode_from_bytes::<iroha_data_model::privacy::PrivacyCapabilitySnapshotV1>(
-                &bytes
-            )
-            .is_err(),
-            "a local compiled-profile catalog must not decode as network readiness"
-        );
-        assert!(
-            !iroha_data_model::privacy::validate_privacy_capability_archive_v1(&bytes).is_valid(),
-            "a local compiled-profile catalog must not pass snapshot admission"
-        );
-
-        let mut one_byte_fake = norito::encode_canonical(&0_u8).expect("encode one-byte fake");
-        one_byte_fake[6..22].copy_from_slice(&bytes[6..22]);
-        assert_ne!(
-            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(one_byte_fake)),
-            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid
-                .code()
-        );
-
-        let mut substituted = catalog;
-        let profile = substituted
-            .protocols
-            .iter_mut()
-            .find_map(|row| match &mut row.compiled_profile {
-                iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Available(profile) => {
-                    Some(profile)
-                }
-                iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Unavailable(_) => None,
-            })
-            .expect("at least one compiled profile");
-        let mut digest = *profile.parameter_digest.as_bytes();
-        digest[0] ^= 0x80;
-        profile.parameter_digest = iroha_data_model::privacy::PrivacyParameterDigestV1::new(digest);
-        profile
-            .validate()
-            .expect("substituted profile remains structurally valid");
-        let substituted = norito::encode_canonical(&substituted).expect("encode substitution");
-        assert_eq!(
-            iroha_data_model::privacy::validate_privacy_compiled_profile_catalog_archive_v1(
-                &substituted,
-            ),
-            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid,
-            "the generic validator must accept the structurally valid substitution",
-        );
-        assert_eq!(
-            privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(substituted)),
-            iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::InvalidCatalog
-                .code()
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0036, "lib.rs", "privacy_compiled_profile_catalog_napi_archive_round_trips_and_rejects_substitution", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "500c481b6b7bb514fa25d0929cddfe39ed1e666809239b8b44df525b0cd37d59", "a1c339e2a98df7aa8aa5883fd803ac236fd4295e05ce65d01b2a2dda8ad575d9", "0c7e792086bbb18f62060c9d10cb970488d9ad10e0042528f5926313849f5a0e", 7 => { let bytes = privacy_compiled_profile_catalog_v1() .expect("encode N-API compiled-profile catalog") .to_vec(); assert_eq!( privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(bytes.clone())), iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid .code() ); let catalog: PrivacyCompiledProfileCatalogV1 = norito::decode_from_bytes(&bytes).expect("decode N-API compiled-profile catalog"); catalog.validate().expect("N-API compiled-profile catalog"); assert_eq!(catalog.protocols.len(), PrivacyProtocolIdV1::COUNT); assert!( norito::decode_from_bytes::<iroha_data_model::privacy::PrivacyCapabilitySnapshotV1>( &bytes ) .is_err(), "a local compiled-profile catalog must not decode as network readiness" ); assert!( !iroha_data_model::privacy::validate_privacy_capability_archive_v1(&bytes).is_valid(), "a local compiled-profile catalog must not pass snapshot admission" ); let mut one_byte_fake = norito::encode_canonical(&0_u8).expect("encode one-byte fake"); one_byte_fake[6..22].copy_from_slice(&bytes[6..22]); assert_ne!( privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(one_byte_fake)), iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid .code() ); let mut substituted = catalog; let profile = substituted .protocols .iter_mut() .find_map(|row| match &mut row.compiled_profile { iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Available(profile) => { Some(profile) } iroha_data_model::privacy::PrivacyCompiledProfileResultV1::Unavailable(_) => None, }) .expect("at least one compiled profile"); let mut digest = *profile.parameter_digest.as_bytes(); digest[0] ^= 0x80; profile.parameter_digest = iroha_data_model::privacy::PrivacyParameterDigestV1::new(digest); profile .validate() .expect("substituted profile remains structurally valid"); let substituted = norito::encode_canonical(&substituted).expect("encode substitution"); assert_eq!( iroha_data_model::privacy::validate_privacy_compiled_profile_catalog_archive_v1( &substituted, ), iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::Valid, "the generic validator must accept the structurally valid substitution", ); assert_eq!( privacy_validate_compiled_profile_catalog_v1(Uint8Array::from(substituted)), iroha_data_model::privacy::PrivacyCompiledProfileCatalogArchiveValidationStatusV1::InvalidCatalog .code() ); });
 
     fn active_exact12_capability_manifest_archive() -> (PrivacyProtocolIdV1, Vec<u8>) {
         use iroha_data_model::privacy::{
@@ -14646,57 +13312,7 @@ seiyaku Privacy {
         )
     }
 
-    #[test]
-    fn privacy_exact12_manifest_napi_validates_decodes_and_requires_local_tuple() {
-        let (active_protocol, archive) = active_exact12_capability_manifest_archive();
-        assert_eq!(
-            privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(archive.clone())),
-            iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code()
-        );
-        let json = privacy_exact12_capability_manifest_json_v1(Uint8Array::from(archive.clone()))
-            .expect("decode canonical Exact12 manifest JSON");
-        assert!(json.contains("manifest_digest"));
-        assert!(json.contains("operation_schema"));
-        assert!(json.contains("available-experimental"));
-        assert!(json.contains("missing-distribution-wide-knowledge-soundness-evidence"));
-        assert!(
-            privacy_require_exact12_capability_tuple_v1(
-                Uint8Array::from(archive.clone()),
-                active_protocol.canonical_label().to_owned(),
-            )
-            .expect("exact active local tuple")
-        );
-        assert!(
-            privacy_require_exact12_capability_tuple_v1(
-                Uint8Array::from(archive.clone()),
-                PrivacyProtocolIdV1::IrohaZkAmsV1
-                    .canonical_label()
-                    .to_owned(),
-            )
-            .is_err(),
-            "local compilation without committed Active state must not authorize"
-        );
-        for retired in [
-            "jindo-lattice-pcs-zk-v0",
-            "sis-with-hints",
-            "zk-ams-recursive-admission-v0",
-        ] {
-            assert!(
-                privacy_require_exact12_capability_tuple_v1(
-                    Uint8Array::from(archive.clone()),
-                    retired.to_owned(),
-                )
-                .is_err(),
-                "accepted retired or aliased protocol {retired}"
-            );
-        }
-        let mut suffixed = archive;
-        suffixed.push(0);
-        assert_ne!(
-            privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(suffixed)),
-            iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code()
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0037, "lib.rs", "privacy_exact12_manifest_napi_validates_decodes_and_requires_local_tuple", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ab7daf6b03e9a1e008017541b0b9896ed3f969e3b96a083f2934d03814fc6e1b", "0a2f39e7b253a6b0d5a6166a0dd792987014187ad1cc9dd7c3567d48cce728d5", "c5b800b563ea4bc04e8d20c67f8927a26e83d5c77707a20bf222c5c24685dce3", 9 => { let (active_protocol, archive) = active_exact12_capability_manifest_archive(); assert_eq!( privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(archive.clone())), iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code() ); let json = privacy_exact12_capability_manifest_json_v1(Uint8Array::from(archive.clone())) .expect("decode canonical Exact12 manifest JSON"); assert!(json.contains("manifest_digest")); assert!(json.contains("operation_schema")); assert!(json.contains("available-experimental")); assert!(json.contains("missing-distribution-wide-knowledge-soundness-evidence")); assert!( privacy_require_exact12_capability_tuple_v1( Uint8Array::from(archive.clone()), active_protocol.canonical_label().to_owned(), ) .expect("exact active local tuple") ); assert!( privacy_require_exact12_capability_tuple_v1( Uint8Array::from(archive.clone()), PrivacyProtocolIdV1::IrohaZkAmsV1 .canonical_label() .to_owned(), ) .is_err(), "local compilation without committed Active state must not authorize" ); for retired in [ "jindo-lattice-pcs-zk-v0", "sis-with-hints", "zk-ams-recursive-admission-v0", ] { assert!( privacy_require_exact12_capability_tuple_v1( Uint8Array::from(archive.clone()), retired.to_owned(), ) .is_err(), "accepted retired or aliased protocol {retired}" ); } let mut suffixed = archive; suffixed.push(0); assert_ne!( privacy_validate_exact12_capability_manifest_v1(Uint8Array::from(suffixed)), iroha_data_model::privacy::PrivacyCapabilityArchiveValidationStatusV1::Valid.code() ); });
 
     fn disable_packed_struct_once() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -14713,30 +13329,9 @@ seiyaku Privacy {
         }
     }
 
-    #[test]
-    fn build_kaigi_roster_join_proof_emits_envelope() {
-        let proof = build_kaigi_roster_join_proof_bytes(&[0x42; 32], &empty_roster_root_hash())
-            .expect("build proof");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0038, "lib.rs", "build_kaigi_roster_join_proof_emits_envelope", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "82788119048fff6eeb62ffa6f3fc9a0759c3cbe8f7c2be405287eecd87ef74c7", "6dd3365670ae7d8d587c9e9f8524f7b6532a88368b1935da42c655de2ef86fa9", "a00210c7a543927a298c9570916873bb124b6cdc2380d305ab85483bdff8b969", 6 => { let proof = build_kaigi_roster_join_proof_bytes(&[0x42; 32], &empty_roster_root_hash()) .expect("build proof"); assert_eq!(proof.commitment.len(), Hash::LENGTH); assert_eq!(proof.nullifier.len(), Hash::LENGTH); assert_eq!(proof.roster_root.len(), Hash::LENGTH); assert!(!proof.proof.is_empty()); let envelope: iroha_data_model::zk::OpenVerifyEnvelope = norito::decode_from_bytes(proof.proof.as_ref()).expect("decode envelope"); assert_eq!(envelope.circuit_id, KAIGI_ROSTER_BACKEND); assert_eq!(envelope.public_inputs, KAIGI_ROSTER_PUBLIC_INPUTS_DESC); });
 
-        assert_eq!(proof.commitment.len(), Hash::LENGTH);
-        assert_eq!(proof.nullifier.len(), Hash::LENGTH);
-        assert_eq!(proof.roster_root.len(), Hash::LENGTH);
-        assert!(!proof.proof.is_empty());
-
-        let envelope: iroha_data_model::zk::OpenVerifyEnvelope =
-            norito::decode_from_bytes(proof.proof.as_ref()).expect("decode envelope");
-        assert_eq!(envelope.circuit_id, KAIGI_ROSTER_BACKEND);
-        assert_eq!(envelope.public_inputs, KAIGI_ROSTER_PUBLIC_INPUTS_DESC);
-    }
-
-    #[test]
-    fn lane_relay_envelope_sample_uses_checked_validator_generation() {
-        let sample =
-            lane_relay_envelope_sample().expect("checked validator generation for relay sample");
-
-        assert!(!sample.valid.is_empty());
-        assert!(!sample.tampered.is_empty());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0039, "lib.rs", "lane_relay_envelope_sample_uses_checked_validator_generation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0dfd9ee9f43b075c0c36ec555e3c499c7532eeee55834a5c288395b94497e770", "6dfb1581b9c93ec392422fc18ebadf5458e3620422efbccd470c5a47600185ee", "ad60ab05e8ac6314709e94a4a425032c6edc07c6374cbe6499367e9b5906012c", 2 => { let sample = lane_relay_envelope_sample().expect("checked validator generation for relay sample"); assert!(!sample.valid.is_empty()); assert!(!sample.tampered.is_empty()); });
 
     #[test]
     fn crypto_keypair_exports_checked_public_key_payload() {
@@ -14755,45 +13350,11 @@ seiyaku Privacy {
         assert_eq!(keypair.public_key.as_ref(), expected_public_key);
     }
 
-    #[test]
-    fn ed25519_keypair_derives_checked_public_key_payload() {
-        let seed = vec![0x5C; 32];
-        let expected =
-            KeyPair::try_from_seed(seed.clone(), Algorithm::Ed25519).expect("checked seed keypair");
-        let (_, expected_public_key) = expected
-            .public_key()
-            .try_to_bytes()
-            .expect("checked public-key payload");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0040, "lib.rs", "ed25519_keypair_derives_checked_public_key_payload", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "10b99c222afd7443b70d39293249769da8fb04cf41318947f9c6b89cb1d662cb", "7f63bd1e683726f28ff083fa03132cc4fc3a79a34d65374600ba250a63038ffd", "def39d29ad6de8ae6e472dcb3ed839a24ebc92754c729bea99855f802e8a7ba5", 2 => { let seed = vec![0x5C; 32]; let expected = KeyPair::try_from_seed(seed.clone(), Algorithm::Ed25519).expect("checked seed keypair"); let (_, expected_public_key) = expected .public_key() .try_to_bytes() .expect("checked public-key payload"); let keypair = ed25519_keypair(Some(Uint8Array::from(seed))).expect("derive keypair"); assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str()); assert_eq!(keypair.public_key.as_ref(), expected_public_key); });
 
-        let keypair = ed25519_keypair(Some(Uint8Array::from(seed))).expect("derive keypair");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0041, "lib.rs", "keypair_bindings_reject_non_cryptographic_seed_lengths", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6cce81c35a1ad62eb077f82c8988b93f09c517861a5f0a377804c36e176e74f4", "b8c6f949705ec5f85dfa51e7117f0127d3dace54e65c12334e22df1220b05874", "b0cf56935ee017201848a9bbb48a28b1dfcf35b11864cb53e18fa4d561601f77", 2 => { let short = Uint8Array::from(b"human password".to_vec()); let err = ed25519_keypair(Some(short)) .err() .expect("short Ed25519 seed must fail"); assert!(err.reason.contains("exactly 32 bytes")); let short = Uint8Array::from(b"human password".to_vec()); let err = crypto_keypair(Some("secp256k1".to_owned()), Some(short)) .err() .expect("short generic seed must fail"); assert!(err.reason.contains("exactly 32 bytes")); });
 
-        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
-        assert_eq!(keypair.public_key.as_ref(), expected_public_key);
-    }
-
-    #[test]
-    fn keypair_bindings_reject_non_cryptographic_seed_lengths() {
-        let short = Uint8Array::from(b"human password".to_vec());
-        let err = ed25519_keypair(Some(short))
-            .err()
-            .expect("short Ed25519 seed must fail");
-        assert!(err.reason.contains("exactly 32 bytes"));
-
-        let short = Uint8Array::from(b"human password".to_vec());
-        let err = crypto_keypair(Some("secp256k1".to_owned()), Some(short))
-            .err()
-            .expect("short generic seed must fail");
-        assert!(err.reason.contains("exactly 32 bytes"));
-    }
-
-    #[test]
-    fn crypto_keypair_random_path_uses_checked_generation() {
-        let keypair = crypto_keypair(Some("ed25519".to_owned()), None)
-            .expect("checked random keypair generation");
-
-        assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str());
-        assert_eq!(keypair.public_key.len(), 32);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0042, "lib.rs", "crypto_keypair_random_path_uses_checked_generation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "984b642379d49a9c78dca5291cb0fad44b0feeff862239c69a10d1130dc419c7", "4d19233cc3c43c96cbb12fd588a94653f7b467500884aa1c443b7502df292be7", "f117e4102c258e9b50bda6634ef5486c1f18c801912383867d6994fd20304738", 2 => { let keypair = crypto_keypair(Some("ed25519".to_owned()), None) .expect("checked random keypair generation"); assert_eq!(keypair.algorithm, Algorithm::Ed25519.as_static_str()); assert_eq!(keypair.public_key.len(), 32); });
 
     #[test]
     fn crypto_public_key_from_private_exports_checked_payload() {
@@ -15343,84 +13904,11 @@ seiyaku Privacy {
         }
     }
 
-    #[test]
-    fn gateway_options_apply_taikai_cache_config() {
-        let mut config = OrchestratorConfig::default();
-        let opts = JsGatewayFetchOptions {
-            taikai_cache: Some(sample_taikai_cache_options()),
-            ..Default::default()
-        };
-        apply_gateway_options(&mut config, &opts).expect("taikai cache applies");
-        let cache = config.taikai_cache.expect("cache configured");
-        assert_eq!(cache.hot_capacity_bytes, 8_388_608);
-        assert_eq!(cache.cold_retention.as_secs(), 3_600);
-        assert_eq!(cache.qos.burst_multiplier, 4);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0043, "lib.rs", "gateway_options_apply_taikai_cache_config", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3781e5dcf79c2522e77f001adf02de9a215bd1c20dca4ba7aa3312363fd2a260", "9d96b5c6919f0363e9b202c63f085e699f0c1de1fb28623f5619a50b9555eeb7", "bd02cb90600d284fac672404e717c999f84480820301173b382c8b340b4cd82c", 3 => { let mut config = OrchestratorConfig::default(); let opts = JsGatewayFetchOptions { taikai_cache: Some(sample_taikai_cache_options()), ..Default::default() }; apply_gateway_options(&mut config, &opts).expect("taikai cache applies"); let cache = config.taikai_cache.expect("cache configured"); assert_eq!(cache.hot_capacity_bytes, 8_388_608); assert_eq!(cache.cold_retention.as_secs(), 3_600); assert_eq!(cache.qos.burst_multiplier, 4); });
 
-    #[test]
-    fn gateway_policy_block_uses_canonical_compliance_evidence_only() {
-        let value = attempt_failure_to_value(AttemptFailure::Provider {
-            message: "blocked".to_owned(),
-            policy_block: Some(multi_fetch::PolicyBlockEvidence {
-                observed_status: "451".parse().expect("valid HTTP status"),
-                code: "gateway_compliance_denied".to_owned(),
-                source: "legal_safety_hold".to_owned(),
-                catalog_digest_hex:
-                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-            }),
-        });
-        let policy = value
-            .get("policyBlock")
-            .and_then(Value::as_object)
-            .expect("policy block object");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0044, "lib.rs", "gateway_policy_block_uses_canonical_compliance_evidence_only", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5d8eaed90374263605f30cf7d71e26e9e57b846d21530530fea7023a17cdbc29", "ad74e791d0fa5377f95b7a54583e1f86ca37e9d1a33f36ac30113854b8504063", "3bf3a997fba420a2f39e499000bd18e5812e8f4fd4df94ba2570656ccf695a08", 6 => { let value = attempt_failure_to_value(AttemptFailure::Provider { message: "blocked".to_owned(), policy_block: Some(multi_fetch::PolicyBlockEvidence { observed_status: "451".parse().expect("valid HTTP status"), code: "gateway_compliance_denied".to_owned(), source: "legal_safety_hold".to_owned(), catalog_digest_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(), }), }); let policy = value .get("policyBlock") .and_then(Value::as_object) .expect("policy block object"); assert_eq!(policy.len(), 4); assert_eq!( policy.get("observedStatus").and_then(Value::as_u64), Some(451) ); assert_eq!( policy.get("code").and_then(Value::as_str), Some("gateway_compliance_denied") ); assert_eq!( policy.get("source").and_then(Value::as_str), Some("legal_safety_hold") ); assert_eq!( policy.get("catalogDigestHex").and_then(Value::as_str), Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") ); for removed in [ "canonicalStatus", "cacheVersion", "denylistVersion", "proofTokenPresent", "message", ] { assert!( !policy.contains_key(removed), "removed policy evidence field `{removed}` must stay absent" ); } });
 
-        assert_eq!(policy.len(), 4);
-        assert_eq!(
-            policy.get("observedStatus").and_then(Value::as_u64),
-            Some(451)
-        );
-        assert_eq!(
-            policy.get("code").and_then(Value::as_str),
-            Some("gateway_compliance_denied")
-        );
-        assert_eq!(
-            policy.get("source").and_then(Value::as_str),
-            Some("legal_safety_hold")
-        );
-        assert_eq!(
-            policy.get("catalogDigestHex").and_then(Value::as_str),
-            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-        );
-        for removed in [
-            "canonicalStatus",
-            "cacheVersion",
-            "denylistVersion",
-            "proofTokenPresent",
-            "message",
-        ] {
-            assert!(
-                !policy.contains_key(removed),
-                "removed policy evidence field `{removed}` must stay absent"
-            );
-        }
-    }
-
-    #[test]
-    fn taikai_cache_validation_rejects_invalid_values() {
-        let mut config = OrchestratorConfig::default();
-        let mut invalid = sample_taikai_cache_options();
-        invalid.qos.burst_multiplier = 0;
-        let opts = JsGatewayFetchOptions {
-            taikai_cache: Some(invalid),
-            ..Default::default()
-        };
-        let err =
-            apply_gateway_options(&mut config, &opts).expect_err("burst multiplier validation");
-        assert!(
-            err.to_string().contains("burstMultiplier"),
-            "unexpected error: {err}"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0045, "lib.rs", "taikai_cache_validation_rejects_invalid_values", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d022941c2097fdb63f50ef812705c99abff68a848766e0ea9218730d2a88118c", "ffe9a26de143ba796db4d55628e7776cde7d351574c8c6eff893c49ac48507c1", "c52b331f63cadaa50fbcbac49c67f33205ff6774481e1042acbb9ebb35d40bdd", 1 => { let mut config = OrchestratorConfig::default(); let mut invalid = sample_taikai_cache_options(); invalid.qos.burst_multiplier = 0; let opts = JsGatewayFetchOptions { taikai_cache: Some(invalid), ..Default::default() }; let err = apply_gateway_options(&mut config, &opts).expect_err("burst multiplier validation"); assert!( err.to_string().contains("burstMultiplier"), "unexpected error: {err}" ); });
 
     fn make_stream_token_b64(
         manifest_id_hex: &str,
@@ -15474,19 +13962,7 @@ seiyaku Privacy {
         fs::read(da_fixture_path("payload.bin")).expect("read payload fixture")
     }
 
-    #[test]
-    fn da_fixtures_are_readable() {
-        let manifest = load_da_manifest_fixture();
-        assert!(
-            !manifest.is_empty(),
-            "DA manifest fixture should not be empty"
-        );
-        let payload = load_da_payload_fixture();
-        assert!(
-            !payload.is_empty(),
-            "DA payload fixture should not be empty"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0046, "lib.rs", "da_fixtures_are_readable", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e1c6d3090df0c1575f62f12bee75ced2e21cdda96b23af7c453f626e3c93ce94", "f4a0914bdb36b562e21bd73542a6bc8fb9964c6fee0c1dfad682bbf0d2cf6dea", "868d09bd42fc80f662f1e328c4658c312d1b54dbb1f87422147be64cfb2c7a25", 2 => { let manifest = load_da_manifest_fixture(); assert!( !manifest.is_empty(), "DA manifest fixture should not be empty" ); let payload = load_da_payload_fixture(); assert!( !payload.is_empty(), "DA payload fixture should not be empty" ); });
 
     fn empty_gateway_options() -> JsGatewayFetchOptions {
         JsGatewayFetchOptions {
@@ -15511,260 +13987,21 @@ seiyaku Privacy {
         }
     }
 
-    #[test]
-    fn gateway_rollout_phase_updates_default_anonymity() {
-        let mut config = OrchestratorConfig {
-            anonymity_policy: AnonymityPolicy::StrictPq,
-            ..OrchestratorConfig::default()
-        };
-        assert!(config.anonymity_policy_override.is_none());
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0047, "lib.rs", "gateway_rollout_phase_updates_default_anonymity", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f6b4c2e19529402d1ed625c9693a70c5335720fc3fdbbb5b75545ccf69a184c1", "bcf7073fb349263dd3f9ff0a99fe3f73ae7e929e52d0d865692e81e89ea975e6", "e8c5e0337217e307f49ca9e27758b4768fbe390177f6ded4261a73596b08b2a2", 4 => { let mut config = OrchestratorConfig { anonymity_policy: AnonymityPolicy::StrictPq, ..OrchestratorConfig::default() }; assert!(config.anonymity_policy_override.is_none()); let mut opts = empty_gateway_options(); opts.rollout_phase = Some("ramp".to_string()); apply_gateway_options(&mut config, &opts).expect("apply rollout phase"); assert_eq!(config.rollout_phase, RolloutPhase::Ramp); assert_eq!( config.anonymity_policy, RolloutPhase::Ramp.default_anonymity_policy() ); assert!(config.anonymity_policy_override.is_none()); });
 
-        let mut opts = empty_gateway_options();
-        opts.rollout_phase = Some("ramp".to_string());
-        apply_gateway_options(&mut config, &opts).expect("apply rollout phase");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0048, "lib.rs", "gateway_rollout_phase_respects_anonymity_override", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3431959181a40fde8f8629faa00bc3430ce41730bb06863c8fdc86e1bb6a3fd7", "87ebf1969881938d1b8b90b89470e79299039720147dbf7cab41bc348477050d", "db12dc801615b13e025e8ea5262a7b68e91609428c1b505f0d771a25eaedd223", 3 => { let mut config = OrchestratorConfig { anonymity_policy: AnonymityPolicy::StrictPq, anonymity_policy_override: Some(AnonymityPolicy::StrictPq), ..OrchestratorConfig::default() }; let mut opts = empty_gateway_options(); opts.rollout_phase = Some("canary".to_string()); apply_gateway_options(&mut config, &opts).expect("apply rollout phase"); assert_eq!(config.rollout_phase, RolloutPhase::Canary); assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq); assert_eq!( config.anonymity_policy_override, Some(AnonymityPolicy::StrictPq) ); });
 
-        assert_eq!(config.rollout_phase, RolloutPhase::Ramp);
-        assert_eq!(
-            config.anonymity_policy,
-            RolloutPhase::Ramp.default_anonymity_policy()
-        );
-        assert!(config.anonymity_policy_override.is_none());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0049, "lib.rs", "gateway_retry_budget_zero_disables_cap", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1478a499feea40c431c510bb56bb33b0fe321fa860b18b9241012aaf245ddbc3", "d2afb893c32d69044dc420ff003c83a45d5573ed48cc58edd7bc371f37a44a36", "a6a856a329a790f7b47684805f6fb54cff063f98facfaf1749dc95628e5a7028", 1 => { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.retry_budget = Some(0); apply_gateway_options(&mut config, &opts).expect("apply retry budget"); assert!(config.fetch.per_chunk_retry_limit.is_none()); });
 
-    #[test]
-    fn gateway_rollout_phase_respects_anonymity_override() {
-        let mut config = OrchestratorConfig {
-            anonymity_policy: AnonymityPolicy::StrictPq,
-            anonymity_policy_override: Some(AnonymityPolicy::StrictPq),
-            ..OrchestratorConfig::default()
-        };
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0050, "lib.rs", "gateway_retry_budget_sets_positive_limit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "054241fb8b582495edad4da749bb4e41b5210e274029db6cb63e1824f0ccd7c1", "14cc8691f37929355acc406f15e0841a570130c846edfcb966fe4eabc9667f75", "66ab06289f5367f806b10aafd3c9effc134ff8ef0968fbe20f279ad2e02a92e0", 1 => { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.retry_budget = Some(3); apply_gateway_options(&mut config, &opts).expect("apply retry budget"); assert_eq!(config.fetch.per_chunk_retry_limit, Some(3)); });
 
-        let mut opts = empty_gateway_options();
-        opts.rollout_phase = Some("canary".to_string());
-        apply_gateway_options(&mut config, &opts).expect("apply rollout phase");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0051, "lib.rs", "gateway_write_mode_parses_upload_hint", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "57ba35cc386549fb03709e2e5635cbadfd86d0ee013641a0342c780237ecc96a", "122f1a13bbe6a436a7ecf70b4eee9ea98170ad67394084c21fc0227c2b3b61e2", "aedbccce93a496a653afb39d8c311581dc0fd90321fea247ab27037bd8e6ceff", 1 => { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.write_mode = Some("upload-pq-only".to_string()); apply_gateway_options(&mut config, &opts).expect("apply write mode"); assert_eq!(config.write_mode, WriteModeHint::UploadPqOnly); });
 
-        assert_eq!(config.rollout_phase, RolloutPhase::Canary);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
-        assert_eq!(
-            config.anonymity_policy_override,
-            Some(AnonymityPolicy::StrictPq)
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0052, "lib.rs", "gateway_policy_options_accept_exact_v1_labels", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ea6052b88995a0e479c8e385a7656393bfcc026038c36769577f35811f7605f2", "9fed1471b7732e6dc4ecf06644de238cfc322b20e000c0a1b0d7bd6e0fa2dbe5", "1cff04e2a7a13d45af2b95757c341885f4c667f393750eb8db452f086c27b900", 5 => { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.rollout_phase = Some("default".to_string()); opts.transport_policy = Some("direct-only".to_string()); opts.anonymity_policy = Some("anon-strict-pq".to_string()); opts.write_mode = Some("read-only".to_string()); apply_gateway_options(&mut config, &opts).expect("apply exact V1 policy labels"); assert_eq!(config.rollout_phase, RolloutPhase::Default); assert_eq!(config.transport_policy, TransportPolicy::DirectOnly); assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq); assert_eq!( config.anonymity_policy_override, Some(AnonymityPolicy::StrictPq) ); assert_eq!(config.write_mode, WriteModeHint::ReadOnly); });
 
-    #[test]
-    fn gateway_retry_budget_zero_disables_cap() {
-        let mut config = OrchestratorConfig::default();
-        let mut opts = empty_gateway_options();
-        opts.retry_budget = Some(0);
-        apply_gateway_options(&mut config, &opts).expect("apply retry budget");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0053, "lib.rs", "gateway_policy_options_reject_all_noncanonical_labels", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9340c55769bcc23982d954d07983d3979d15e5329bae9807cba58ed2196ac6fa", "713ce155b496d8fe0d0ee254be7902949fa6ae729bb404b97e2521e12b83b4ba", "b865b4015c2cff2e74b088ce1ddec63f0495d9eb85beb9cafcafc95974927c10", 4 => { for alias in [ "stage_a", "stage-a", "stagea", "stage_b", "stage-b", "stageb", "stage_c", "stage-c", "stagec", "ga", "CANARY", "Ramp", "DEFAULT", " canary", "canary ", "", "unknown", ] { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.rollout_phase = Some(alias.to_string()); let error = apply_gateway_options(&mut config, &opts) .expect_err("rollout aliases must fail closed"); assert!( error.to_string().contains("rolloutPhase must be one of"), "unexpected rejection for {alias:?}: {error}" ); } for alias in [ "soranet_first", "soranet_strict", "soranet_only", "soranet-only", "direct_only", "SORANET-FIRST", "Soranet-Strict", "DIRECT-ONLY", " soranet-first", "soranet-first ", "", "unknown", ] { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.transport_policy = Some(alias.to_string()); let error = apply_gateway_options(&mut config, &opts) .expect_err("transport aliases must fail closed"); assert!( error.to_string().contains("transportPolicy must be one of"), "unexpected rejection for {alias:?}: {error}" ); } for alias in [ "anon_guard_pq", "anon_majority_pq", "anon_strict_pq", "stage_a", "stage-a", "stagea", "stage_b", "stage-b", "stageb", "stage_c", "stage-c", "stagec", "ANON-GUARD-PQ", "Anon-Majority-Pq", "ANON-STRICT-PQ", " anon-guard-pq", "anon-guard-pq ", "", "unknown", ] { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.anonymity_policy = Some(alias.to_string()); let error = apply_gateway_options(&mut config, &opts) .expect_err("anonymity aliases must fail closed"); assert!( error.to_string().contains("anonymityPolicy must be one of"), "unexpected rejection for {alias:?}: {error}" ); } for alias in [ "read_only", "upload_pq_only", "READ-ONLY", "Upload-Pq-Only", " read-only", "read-only ", "", "unknown", ] { let mut config = OrchestratorConfig::default(); let mut opts = empty_gateway_options(); opts.write_mode = Some(alias.to_string()); let error = apply_gateway_options(&mut config, &opts) .expect_err("write-mode aliases must fail closed"); assert!( error.to_string().contains("writeMode must be one of"), "unexpected rejection for {alias:?}: {error}" ); } });
 
-        assert!(config.fetch.per_chunk_retry_limit.is_none());
-    }
-
-    #[test]
-    fn gateway_retry_budget_sets_positive_limit() {
-        let mut config = OrchestratorConfig::default();
-        let mut opts = empty_gateway_options();
-        opts.retry_budget = Some(3);
-        apply_gateway_options(&mut config, &opts).expect("apply retry budget");
-        assert_eq!(config.fetch.per_chunk_retry_limit, Some(3));
-    }
-
-    #[test]
-    fn gateway_write_mode_parses_upload_hint() {
-        let mut config = OrchestratorConfig::default();
-        let mut opts = empty_gateway_options();
-        opts.write_mode = Some("upload-pq-only".to_string());
-        apply_gateway_options(&mut config, &opts).expect("apply write mode");
-        assert_eq!(config.write_mode, WriteModeHint::UploadPqOnly);
-    }
-
-    #[test]
-    fn gateway_policy_options_accept_exact_v1_labels() {
-        let mut config = OrchestratorConfig::default();
-        let mut opts = empty_gateway_options();
-        opts.rollout_phase = Some("default".to_string());
-        opts.transport_policy = Some("direct-only".to_string());
-        opts.anonymity_policy = Some("anon-strict-pq".to_string());
-        opts.write_mode = Some("read-only".to_string());
-
-        apply_gateway_options(&mut config, &opts).expect("apply exact V1 policy labels");
-
-        assert_eq!(config.rollout_phase, RolloutPhase::Default);
-        assert_eq!(config.transport_policy, TransportPolicy::DirectOnly);
-        assert_eq!(config.anonymity_policy, AnonymityPolicy::StrictPq);
-        assert_eq!(
-            config.anonymity_policy_override,
-            Some(AnonymityPolicy::StrictPq)
-        );
-        assert_eq!(config.write_mode, WriteModeHint::ReadOnly);
-    }
-
-    #[test]
-    fn gateway_policy_options_reject_all_noncanonical_labels() {
-        for alias in [
-            "stage_a", "stage-a", "stagea", "stage_b", "stage-b", "stageb", "stage_c", "stage-c",
-            "stagec", "ga", "CANARY", "Ramp", "DEFAULT", " canary", "canary ", "", "unknown",
-        ] {
-            let mut config = OrchestratorConfig::default();
-            let mut opts = empty_gateway_options();
-            opts.rollout_phase = Some(alias.to_string());
-            let error = apply_gateway_options(&mut config, &opts)
-                .expect_err("rollout aliases must fail closed");
-            assert!(
-                error.to_string().contains("rolloutPhase must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
-        }
-        for alias in [
-            "soranet_first",
-            "soranet_strict",
-            "soranet_only",
-            "soranet-only",
-            "direct_only",
-            "SORANET-FIRST",
-            "Soranet-Strict",
-            "DIRECT-ONLY",
-            " soranet-first",
-            "soranet-first ",
-            "",
-            "unknown",
-        ] {
-            let mut config = OrchestratorConfig::default();
-            let mut opts = empty_gateway_options();
-            opts.transport_policy = Some(alias.to_string());
-            let error = apply_gateway_options(&mut config, &opts)
-                .expect_err("transport aliases must fail closed");
-            assert!(
-                error.to_string().contains("transportPolicy must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
-        }
-        for alias in [
-            "anon_guard_pq",
-            "anon_majority_pq",
-            "anon_strict_pq",
-            "stage_a",
-            "stage-a",
-            "stagea",
-            "stage_b",
-            "stage-b",
-            "stageb",
-            "stage_c",
-            "stage-c",
-            "stagec",
-            "ANON-GUARD-PQ",
-            "Anon-Majority-Pq",
-            "ANON-STRICT-PQ",
-            " anon-guard-pq",
-            "anon-guard-pq ",
-            "",
-            "unknown",
-        ] {
-            let mut config = OrchestratorConfig::default();
-            let mut opts = empty_gateway_options();
-            opts.anonymity_policy = Some(alias.to_string());
-            let error = apply_gateway_options(&mut config, &opts)
-                .expect_err("anonymity aliases must fail closed");
-            assert!(
-                error.to_string().contains("anonymityPolicy must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
-        }
-        for alias in [
-            "read_only",
-            "upload_pq_only",
-            "READ-ONLY",
-            "Upload-Pq-Only",
-            " read-only",
-            "read-only ",
-            "",
-            "unknown",
-        ] {
-            let mut config = OrchestratorConfig::default();
-            let mut opts = empty_gateway_options();
-            opts.write_mode = Some(alias.to_string());
-            let error = apply_gateway_options(&mut config, &opts)
-                .expect_err("write-mode aliases must fail closed");
-            assert!(
-                error.to_string().contains("writeMode must be one of"),
-                "unexpected rejection for {alias:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn scoreboard_metadata_records_effective_policy_labels() {
-        let config = OrchestratorConfig {
-            transport_policy: TransportPolicy::SoranetPreferred,
-            anonymity_policy: AnonymityPolicy::GuardPq,
-            ..OrchestratorConfig::default()
-        };
-        let metadata = build_scoreboard_metadata_value(
-            2,
-            2,
-            &config,
-            ScoreboardMetadataInputs {
-                allow_implicit_metadata: false,
-                telemetry_label: Some("sdk:js"),
-                telemetry_region: Some("iad-prod"),
-                gateway_manifest_provided: true,
-                gateway_manifest_id: Some("feedface"),
-                gateway_manifest_cid: Some("c0ffee"),
-                allow_single_source_fallback: false,
-            },
-        )
-        .expect("metadata");
-        let map = metadata
-            .as_object()
-            .expect("scoreboard metadata should be an object");
-        assert_eq!(
-            map.get("transport_policy").and_then(Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            map.get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            map.get("transport_policy_override_label")
-                .is_some_and(Value::is_null)
-        );
-        assert_eq!(
-            map.get("anonymity_policy").and_then(Value::as_str),
-            Some("anon-guard-pq")
-        );
-        assert_eq!(
-            map.get("anonymity_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            map.get("anonymity_policy_override_label")
-                .is_some_and(Value::is_null)
-        );
-        assert_eq!(
-            map.get("write_mode").and_then(Value::as_str),
-            Some("read-only")
-        );
-        assert_eq!(
-            map.get("write_mode_enforces_pq").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            map.get("gateway_manifest_id").and_then(Value::as_str),
-            Some("feedface")
-        );
-        assert_eq!(
-            map.get("gateway_manifest_cid").and_then(Value::as_str),
-            Some("c0ffee")
-        );
-        assert_eq!(
-            map.get("telemetry_region").and_then(Value::as_str),
-            Some("iad-prod")
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0054, "lib.rs", "scoreboard_metadata_records_effective_policy_labels", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "424f499b07ea46c53e7d7d223dbfacba3103c0cad7a8449e34c74d43b35603a7", "85b16d8218185b5c158ff2d4693461c5650c8f8f957ff1198002e5f58d1ef8a2", "16e8ac9e6097b914fd2729300f6fc0b642e06ccbdd60ea692339148691b4c077", 11 => { let config = OrchestratorConfig { transport_policy: TransportPolicy::SoranetPreferred, anonymity_policy: AnonymityPolicy::GuardPq, ..OrchestratorConfig::default() }; let metadata = build_scoreboard_metadata_value( 2, 2, &config, ScoreboardMetadataInputs { allow_implicit_metadata: false, telemetry_label: Some("sdk:js"), telemetry_region: Some("iad-prod"), gateway_manifest_provided: true, gateway_manifest_id: Some("feedface"), gateway_manifest_cid: Some("c0ffee"), allow_single_source_fallback: false, }, ) .expect("metadata"); let map = metadata .as_object() .expect("scoreboard metadata should be an object"); assert_eq!( map.get("transport_policy").and_then(Value::as_str), Some("soranet-first") ); assert_eq!( map.get("transport_policy_override") .and_then(Value::as_bool), Some(false) ); assert!( map.get("transport_policy_override_label") .is_some_and(Value::is_null) ); assert_eq!( map.get("anonymity_policy").and_then(Value::as_str), Some("anon-guard-pq") ); assert_eq!( map.get("anonymity_policy_override") .and_then(Value::as_bool), Some(false) ); assert!( map.get("anonymity_policy_override_label") .is_some_and(Value::is_null) ); assert_eq!( map.get("write_mode").and_then(Value::as_str), Some("read-only") ); assert_eq!( map.get("write_mode_enforces_pq").and_then(Value::as_bool), Some(false) ); assert_eq!( map.get("gateway_manifest_id").and_then(Value::as_str), Some("feedface") ); assert_eq!( map.get("gateway_manifest_cid").and_then(Value::as_str), Some("c0ffee") ); assert_eq!( map.get("telemetry_region").and_then(Value::as_str), Some("iad-prod") ); });
 
     #[test]
     fn scoreboard_metadata_records_policy_overrides() {
@@ -15834,235 +14071,17 @@ seiyaku Privacy {
         assert!(map.get("telemetry_region").is_some_and(Value::is_null));
     }
 
-    #[test]
-    fn mint_asset_instruction_json_roundtrip() {
-        let account_id = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::new(asset_definition, account_id.clone());
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0055, "lib.rs", "mint_asset_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7b00894cfbaa2dfc8fc1d514c547fa2aa492fa05e29c06969b373edd544f6cdd", "ad2c3dc450e66fbb787002407c9cc799804fd4e9b138dad8a2f5d3635aacf0d3", "819f5b4aac5b7530ce848d70f42b466358f960c285552f38e4de177d223fa52a", 2 => { let account_id = sample_account("wonderland"); let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").unwrap(), "rose".parse().unwrap(), ); let asset_id = AssetId::new(asset_definition, account_id.clone()); let mint_box: MintBox = Mint::asset_quantity("10".parse::<Quantity>().expect("valid quantity"), asset_id) .into(); let instruction = InstructionBox::from(mint_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Mint")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
-        let mint_box: MintBox =
-            Mint::asset_quantity("10".parse::<Quantity>().expect("valid quantity"), asset_id)
-                .into();
-        let instruction = InstructionBox::from(mint_box);
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0056, "lib.rs", "transfer_asset_batch_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e2e7a7380286de64759f61771a662a33c32f9a82c663bc6813ef0f9b682ac9ef", "ccbd5c1b437577e3b8e795c4eaf5315a507472141d54ab4e12b2c9c5065f4549", "577149d4f62bfca871230017e82e01500ea7337c8218d455fbed8cd5bad3156e", 3 => { let source = sample_account("wonderland"); let destination = sample_account("looking_glass"); let asset_definition = AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").expect("valid domain"), "rose".parse().expect("valid asset name"), ); let batch = TransferAssetBatch::new(vec![iroha_data_model::isi::TransferAssetBatchEntry::new( source, destination, asset_definition, "1.25".parse::<Quantity>().expect("valid quantity"), )]); let instruction = InstructionBox::from(batch); let mut json_value = instruction_to_json_value(&instruction).expect("serialize batch instruction to json"); assert!( json_value.get("TransferAssetBatch").is_some(), "batch instruction JSON must retain its native variant" ); let reconstructed = value_to_instruction(json_value.clone()) .expect("deserialize batch instruction from native JSON"); assert_eq!(reconstructed, instruction); let malformed = json_value .get_mut("TransferAssetBatch") .and_then(json::Value::as_object_mut) .expect("batch payload object"); malformed.insert("redirect".to_owned(), json::Value::Bool(true)); assert!( value_to_instruction(json_value).is_err(), "batch decoder must reject fields outside the native batch schema" ); });
 
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Mint"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0057, "lib.rs", "kaigi_commitment_option_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3ab2202ae3403c993c5f81ca234b8dba93f4b1cf2fd906bc599439300e07d987", "197ade1898513621aaabf7c4be50ff2079b151b8c7de0081cb7a728fb7c1910e", "768c9e42b35163ffa2c6bc6901ef0360427c2a88837e744e402f06f45387e65c", 1 => { disable_packed_struct_once(); let mut buf = [0x11u8; Hash::LENGTH]; buf[buf.len() - 1] |= 1; let commitment = KaigiParticipantCommitment { commitment: Hash::prehashed(buf), alias_tag: Some("alice".to_owned()), }; let option = Some(commitment.clone()); let bytes = option.encode(); let mut cursor = Cursor::new(bytes.as_slice()); let decoded: Option<KaigiParticipantCommitment> = NoritoDecode::decode(&mut cursor).expect("decode option bytes"); assert_eq!(decoded, Some(commitment)); });
 
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0058, "lib.rs", "burn_asset_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "276c25cc28121739e435c441a9f9d808d21efde9c6dd67bebd42cb3ba6b0a3a3", "b0f85b685e432dfad7a1a7401bc301faf8ddcc2a40930566b778a92fd40bb251", "829ad46e9da1bfe58b3cb821f603a751852cd8de32a109c14478cda5e2daa20f", 2 => { let account_id = sample_account("wonderland"); let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").unwrap(), "rose".parse().unwrap(), ); let asset_id = AssetId::new(asset_definition, account_id.clone()); let burn_box: BurnBox = Burn::asset_quantity("5".parse::<Quantity>().expect("valid quantity"), asset_id).into(); let instruction = InstructionBox::from(burn_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Burn")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn transfer_asset_batch_instruction_json_roundtrip() {
-        let source = sample_account("wonderland");
-        let destination = sample_account("looking_glass");
-        let asset_definition = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").expect("valid domain"),
-            "rose".parse().expect("valid asset name"),
-        );
-        let batch =
-            TransferAssetBatch::new(vec![iroha_data_model::isi::TransferAssetBatchEntry::new(
-                source,
-                destination,
-                asset_definition,
-                "1.25".parse::<Quantity>().expect("valid quantity"),
-            )]);
-        let instruction = InstructionBox::from(batch);
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0059, "lib.rs", "custom_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "089014ee7969438f0bd0005773396c459fa7ca91cbc8f9bdb977ab6a0dcba260", "c75f13616a313d4fde5a9574a6dadac12043ed208c8c866b3144d07324f85e67", "3a936cce9f15ea744f51561f9b5f626143904d3673ed74d96f8a7430fdbefc42", 2 => { let account = sample_account("wonderland"); let mut propose = json::Map::new(); propose.insert( "account".to_owned(), json::Value::String(account_json_literal(&account)), ); propose.insert( "instructions".to_owned(), json::Value::Array(vec![norito_json!({ "Log": "hello-custom" })]), ); propose.insert( "transaction_ttl_ms".to_owned(), json::Value::Number(json::Number::from(30_000_u64)), ); let mut payload = json::Map::new(); payload.insert("Propose".to_owned(), json::Value::Object(propose)); let instruction_json = custom_json_value(json::Value::Object(payload)); let instruction = value_to_instruction(instruction_json.clone()).expect("parse Custom instruction"); assert!( instruction .as_any() .downcast_ref::<CustomInstruction>() .is_some(), "instruction must decode as CustomInstruction" ); let rendered = instruction_to_json_value(&instruction).expect("render custom instruction to JSON"); assert_eq!(rendered, instruction_json); });
 
-        let mut json_value =
-            instruction_to_json_value(&instruction).expect("serialize batch instruction to json");
-        assert!(
-            json_value.get("TransferAssetBatch").is_some(),
-            "batch instruction JSON must retain its native variant"
-        );
-
-        let reconstructed = value_to_instruction(json_value.clone())
-            .expect("deserialize batch instruction from native JSON");
-        assert_eq!(reconstructed, instruction);
-
-        let malformed = json_value
-            .get_mut("TransferAssetBatch")
-            .and_then(json::Value::as_object_mut)
-            .expect("batch payload object");
-        malformed.insert("redirect".to_owned(), json::Value::Bool(true));
-        assert!(
-            value_to_instruction(json_value).is_err(),
-            "batch decoder must reject fields outside the native batch schema"
-        );
-    }
-
-    #[test]
-    fn kaigi_commitment_option_roundtrip() {
-        disable_packed_struct_once();
-        let mut buf = [0x11u8; Hash::LENGTH];
-        buf[buf.len() - 1] |= 1;
-        let commitment = KaigiParticipantCommitment {
-            commitment: Hash::prehashed(buf),
-            alias_tag: Some("alice".to_owned()),
-        };
-        let option = Some(commitment.clone());
-        let bytes = option.encode();
-        let mut cursor = Cursor::new(bytes.as_slice());
-        let decoded: Option<KaigiParticipantCommitment> =
-            NoritoDecode::decode(&mut cursor).expect("decode option bytes");
-        assert_eq!(decoded, Some(commitment));
-    }
-
-    #[test]
-    fn burn_asset_instruction_json_roundtrip() {
-        let account_id = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::new(asset_definition, account_id.clone());
-
-        let burn_box: BurnBox =
-            Burn::asset_quantity("5".parse::<Quantity>().expect("valid quantity"), asset_id).into();
-        let instruction = InstructionBox::from(burn_box);
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Burn"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn custom_instruction_json_roundtrip() {
-        let account = sample_account("wonderland");
-        let mut propose = json::Map::new();
-        propose.insert(
-            "account".to_owned(),
-            json::Value::String(account_json_literal(&account)),
-        );
-        propose.insert(
-            "instructions".to_owned(),
-            json::Value::Array(vec![norito_json!({
-                "Log": "hello-custom"
-            })]),
-        );
-        propose.insert(
-            "transaction_ttl_ms".to_owned(),
-            json::Value::Number(json::Number::from(30_000_u64)),
-        );
-        let mut payload = json::Map::new();
-        payload.insert("Propose".to_owned(), json::Value::Object(propose));
-        let instruction_json = custom_json_value(json::Value::Object(payload));
-
-        let instruction =
-            value_to_instruction(instruction_json.clone()).expect("parse Custom instruction");
-        assert!(
-            instruction
-                .as_any()
-                .downcast_ref::<CustomInstruction>()
-                .is_some(),
-            "instruction must decode as CustomInstruction"
-        );
-
-        let rendered =
-            instruction_to_json_value(&instruction).expect("render custom instruction to JSON");
-        assert_eq!(rendered, instruction_json);
-    }
-
-    #[test]
-    fn multisig_alias_payloads_decode_as_custom_instruction() {
-        let account = sample_account("wonderland");
-        let account_literal = account_json_literal(&account);
-
-        let mut propose_fields = json::Map::new();
-        propose_fields.insert(
-            "account".to_owned(),
-            json::Value::String(account_literal.clone()),
-        );
-        propose_fields.insert(
-            "instructions".to_owned(),
-            json::Value::Array(vec![norito_json!({
-                "Log": "multisig-propose"
-            })]),
-        );
-        let mut propose_outer = json::Map::new();
-        propose_outer.insert(
-            "MultisigPropose".to_owned(),
-            json::Value::Object(propose_fields),
-        );
-        let propose_instruction = value_to_instruction(json::Value::Object(propose_outer))
-            .expect("parse MultisigPropose alias");
-        let propose_rendered =
-            instruction_to_json_value(&propose_instruction).expect("render MultisigPropose alias");
-        assert!(
-            propose_rendered
-                .get("Custom")
-                .and_then(|value| value.get("payload"))
-                .and_then(|value| value.get("Propose"))
-                .is_some(),
-            "MultisigPropose alias must map to Custom.payload.Propose"
-        );
-
-        let mut cancel_fields = json::Map::new();
-        cancel_fields.insert(
-            "account".to_owned(),
-            json::Value::String(account_literal.clone()),
-        );
-        cancel_fields.insert(
-            "instructions_hash".to_owned(),
-            json::Value::String(hash_literal(0xBB)),
-        );
-        let mut cancel_outer = json::Map::new();
-        cancel_outer.insert(
-            "MultisigCancel".to_owned(),
-            json::Value::Object(cancel_fields),
-        );
-        let cancel_instruction = value_to_instruction(json::Value::Object(cancel_outer))
-            .expect("parse MultisigCancel alias");
-        let cancel_rendered =
-            instruction_to_json_value(&cancel_instruction).expect("render MultisigCancel alias");
-        assert!(
-            cancel_rendered
-                .get("Custom")
-                .and_then(|value| value.get("payload"))
-                .and_then(|value| value.get("Cancel"))
-                .and_then(|value| value.get("instructions_hash"))
-                .is_some(),
-            "MultisigCancel alias must map to Custom.payload.Cancel"
-        );
-
-        let mut approve_fields = json::Map::new();
-        approve_fields.insert("account".to_owned(), json::Value::String(account_literal));
-        approve_fields.insert(
-            "instructions_hash".to_owned(),
-            json::Value::String(hash_literal(0xCC)),
-        );
-        let mut multisig_payload = json::Map::new();
-        multisig_payload.insert("Approve".to_owned(), json::Value::Object(approve_fields));
-        let mut approve_outer = json::Map::new();
-        approve_outer.insert("Multisig".to_owned(), json::Value::Object(multisig_payload));
-        let approve_instruction =
-            value_to_instruction(json::Value::Object(approve_outer)).expect("parse Multisig alias");
-        let approve_rendered =
-            instruction_to_json_value(&approve_instruction).expect("render Multisig alias");
-        assert!(
-            approve_rendered
-                .get("Custom")
-                .and_then(|value| value.get("payload"))
-                .and_then(|value| value.get("Approve"))
-                .is_some(),
-            "Multisig alias must map to Custom.payload.Approve"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0060, "lib.rs", "multisig_alias_payloads_decode_as_custom_instruction", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "87ec7e34ea53c469279c0c3751bb6fbefa4bda636e61ae957c02cd1dc5e6c45c", "8388b9b43a2ab8fc8143c19e2390a07904c06a4571fc0d3276576ed46173c597", "4145ec7d3075c2a03f9bb8ba69c627beaebe7477a4234e16a2f4d53a748a1690", 3 => { let account = sample_account("wonderland"); let account_literal = account_json_literal(&account); let mut propose_fields = json::Map::new(); propose_fields.insert( "account".to_owned(), json::Value::String(account_literal.clone()), ); propose_fields.insert( "instructions".to_owned(), json::Value::Array(vec![norito_json!({ "Log": "multisig-propose" })]), ); let mut propose_outer = json::Map::new(); propose_outer.insert( "MultisigPropose".to_owned(), json::Value::Object(propose_fields), ); let propose_instruction = value_to_instruction(json::Value::Object(propose_outer)) .expect("parse MultisigPropose alias"); let propose_rendered = instruction_to_json_value(&propose_instruction).expect("render MultisigPropose alias"); assert!( propose_rendered .get("Custom") .and_then(|value| value.get("payload")) .and_then(|value| value.get("Propose")) .is_some(), "MultisigPropose alias must map to Custom.payload.Propose" ); let mut cancel_fields = json::Map::new(); cancel_fields.insert( "account".to_owned(), json::Value::String(account_literal.clone()), ); cancel_fields.insert( "instructions_hash".to_owned(), json::Value::String(hash_literal(0xBB)), ); let mut cancel_outer = json::Map::new(); cancel_outer.insert( "MultisigCancel".to_owned(), json::Value::Object(cancel_fields), ); let cancel_instruction = value_to_instruction(json::Value::Object(cancel_outer)) .expect("parse MultisigCancel alias"); let cancel_rendered = instruction_to_json_value(&cancel_instruction).expect("render MultisigCancel alias"); assert!( cancel_rendered .get("Custom") .and_then(|value| value.get("payload")) .and_then(|value| value.get("Cancel")) .and_then(|value| value.get("instructions_hash")) .is_some(), "MultisigCancel alias must map to Custom.payload.Cancel" ); let mut approve_fields = json::Map::new(); approve_fields.insert("account".to_owned(), json::Value::String(account_literal)); approve_fields.insert( "instructions_hash".to_owned(), json::Value::String(hash_literal(0xCC)), ); let mut multisig_payload = json::Map::new(); multisig_payload.insert("Approve".to_owned(), json::Value::Object(approve_fields)); let mut approve_outer = json::Map::new(); approve_outer.insert("Multisig".to_owned(), json::Value::Object(multisig_payload)); let approve_instruction = value_to_instruction(json::Value::Object(approve_outer)).expect("parse Multisig alias"); let approve_rendered = instruction_to_json_value(&approve_instruction).expect("render Multisig alias"); assert!( approve_rendered .get("Custom") .and_then(|value| value.get("payload")) .and_then(|value| value.get("Approve")) .is_some(), "Multisig alias must map to Custom.payload.Approve" ); });
 
     #[test]
     fn sorafs_multi_fetch_local_executes_plan() {
@@ -16130,287 +14149,7 @@ seiyaku Privacy {
         assert_eq!(payload_bytes, payload);
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn sorafs_gateway_fetch_returns_manifest_and_car_verification() {
-        use sorafs_car::multi_fetch::{ChunkReceipt, FetchOutcome, FetchProvider, ProviderReport};
-
-        ensure_packed_struct_disabled();
-
-        let payload_len = 32 * 1024;
-        let payload: Vec<u8> = (0..payload_len)
-            .map(|idx| u8::try_from(idx % 251).expect("payload byte fits in u8"))
-            .collect();
-
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let descriptor = chunker_registry::lookup_by_profile(
-            ChunkProfile::DEFAULT,
-            chunker_registry::DEFAULT_MULTIHASH_CODE,
-        )
-        .expect("lookup chunker profile");
-        let chunker_handle = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-
-        let writer = CarWriter::new(&plan, &payload).expect("car writer");
-        let car_stats = writer.write_to(std::io::sink()).expect("write car bytes");
-
-        let manifest = ManifestBuilder::new()
-            .root_cid(car_stats.root_cids[0].clone())
-            .dag_codec(sorafs_manifest::DagCodecId(car_stats.dag_codec))
-            .chunking_profile(ChunkingProfileV1::from_profile(
-                plan.chunk_profile,
-                chunker_registry::DEFAULT_MULTIHASH_CODE,
-            ))
-            .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks))
-            .por_root(
-                sorafs_car::compute_por_root(&payload, &plan)
-                    .expect("derive canonical fixture PoR root"),
-            )
-            .content_length(plan.content_length)
-            .car_digest(car_stats.car_archive_digest.into())
-            .car_size(car_stats.car_size)
-            .pin_policy(PinPolicy {
-                min_replicas: 1,
-                storage_class: StorageClass::Hot,
-                retention_epoch: 0,
-            })
-            .governance(GovernanceProofs {
-                council_signatures: vec![CouncilSignature {
-                    signer: [0x11; 32],
-                    signature: vec![0x22; 64],
-                }],
-            })
-            .build()
-            .expect("manifest");
-        let manifest_bytes = manifest.encode().expect("encode manifest");
-        let manifest_digest = manifest.digest().expect("manifest digest");
-        let manifest_id_hex = hex::encode(manifest_digest.as_bytes());
-        let manifest_governance = manifest.governance.clone();
-        let manifest_digest_copy = manifest_digest;
-
-        let provider_id_hex = "aa".repeat(32);
-        let stream_token_b64 = make_stream_token_b64(
-            &manifest_id_hex,
-            &provider_id_hex,
-            &chunker_handle,
-            u16::try_from(plan.chunks.len()).expect("chunk count fits in u16"),
-        );
-
-        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
-        let tempdir = tempdir().expect("tempdir");
-        let norito_dir = tempdir.path().join("norito");
-        let car_dir = tempdir.path().join("car");
-        let scoreboard_path = tempdir.path().join("scoreboard").join("scoreboard.json");
-        fs::create_dir_all(&norito_dir).expect("create norito directory");
-        fs::create_dir_all(&car_dir).expect("create car directory");
-
-        let options = JsGatewayFetchOptions {
-            manifest_envelope_b64: None,
-            manifest_cid_hex: None,
-            cache_version: None,
-            client_id: Some("ci-test".into()),
-            telemetry_region: Some("ci-region".into()),
-            rollout_phase: Some("canary".into()),
-            max_peers: Some(2),
-            retry_budget: Some(3),
-            transport_policy: Some("soranet-first".into()),
-            anonymity_policy: None,
-            write_mode: None,
-            local_proxy: Some(JsLocalProxyConfig {
-                bind_addr: Some("127.0.0.1:0".into()),
-                telemetry_label: Some("test-proxy".into()),
-                guard_cache_key_hex: None,
-                emit_browser_manifest: Some(true),
-                proxy_mode: Some("bridge".into()),
-                prewarm_circuits: Some(true),
-                max_streams_per_circuit: Some(4),
-                circuit_ttl_hint_secs: Some(180),
-                norito_bridge: Some(JsProxyNoritoBridgeConfig {
-                    spool_dir: norito_dir.to_string_lossy().into_owned(),
-                    extension: Some("norito".into()),
-                }),
-                car_bridge: Some(JsProxyCarBridgeConfig {
-                    cache_dir: car_dir.to_string_lossy().into_owned(),
-                    extension: Some("car".into()),
-                    allow_zst: Some(false),
-                }),
-                kaigi_bridge: None,
-            }),
-            taikai_cache: None,
-            scoreboard_out_path: Some(scoreboard_path.to_string_lossy().into_owned()),
-            scoreboard_now_unix_secs: Some(JsU64(1_700_000_000)),
-            scoreboard_telemetry_label: Some("ci-gateway".into()),
-            scoreboard_allow_implicit_metadata: Some(true),
-            allow_single_source_fallback: Some(false),
-        };
-
-        let manifest_bytes_clone = manifest_bytes.clone();
-        let car_stats_clone = car_stats.clone();
-        let payload_clone = payload.clone();
-        let chunker_handle_clone = chunker_handle.clone();
-        let override_guard = set_fetch_via_gateway_override(move |_, plan_override, _, _, _, _| {
-            let provider = Arc::new(FetchProvider::new("alpha"));
-
-            let chunk_specs = plan_override
-                .try_chunk_fetch_specs()
-                .expect("valid CAR plan");
-            let mut chunks = Vec::with_capacity(chunk_specs.len());
-            let mut receipts = Vec::with_capacity(chunk_specs.len());
-            for spec in &chunk_specs {
-                let offset = usize::try_from(spec.offset).expect("offset fits in usize");
-                let length = usize::try_from(spec.length).expect("length fits in usize");
-                let upper = offset
-                    .checked_add(length)
-                    .expect("chunk slice within payload bounds");
-                assert!(
-                    upper <= payload_clone.len(),
-                    "chunk slice exceeds payload (offset={offset} length={length})"
-                );
-                let bytes = payload_clone[offset..upper].to_vec();
-                chunks.push(bytes);
-                receipts.push(ChunkReceipt {
-                    chunk_index: spec.chunk_index,
-                    provider: provider.id().clone(),
-                    attempts: 1,
-                    latency_ms: 12.5,
-                    bytes: spec.length,
-                });
-            }
-
-            let outcome = FetchOutcome {
-                chunks,
-                chunk_receipts: receipts,
-                provider_reports: vec![ProviderReport {
-                    provider: provider.clone(),
-                    successes: chunk_specs.len(),
-                    failures: 0,
-                    disabled: false,
-                }],
-            };
-
-            let policy_report = PolicyReport {
-                policy: AnonymityPolicy::GuardPq,
-                effective_policy: AnonymityPolicy::GuardPq,
-                total_candidates: 1,
-                pq_candidates: 1,
-                selected_soranet_total: 1,
-                selected_pq: 1,
-                status: PolicyStatus::Met,
-                fallback_reason: None,
-            };
-
-            let mut manifest_car_digest = [0u8; 32];
-            manifest_car_digest.copy_from_slice(car_stats_clone.car_archive_digest.as_bytes());
-
-            let car_verification = GatewayCarVerification {
-                manifest_digest: manifest_digest_copy,
-                manifest_payload_digest: plan_override.payload_digest,
-                manifest_content_length: plan_override.content_length,
-                manifest_chunk_count: u64::try_from(chunk_specs.len())
-                    .expect("chunk count fits in u64"),
-                manifest_car_digest,
-                manifest_governance: manifest_governance.clone(),
-                chunk_profile_handle: chunker_handle_clone.clone(),
-                car_stats: car_stats_clone.clone(),
-                por_leaf_count: 0,
-            };
-
-            let manifest_stub = BrowserExtensionManifest {
-                version: 1,
-                authority: "127.0.0.1:9000".into(),
-                certificate_pem: BASE64.encode(&manifest_bytes_clone),
-                cert_fingerprint_hex: Some("DEADBEEF".into()),
-                alpn: Some("h3".into()),
-                capabilities: vec!["raw-stream".into()],
-                proxy_mode: ProxyMode::Bridge,
-                session_id: Some("session".into()),
-                telemetry_label: Some("test-proxy".into()),
-                guard_cache_key_hex: None,
-                circuit: None,
-                guard_selection: None,
-                route_hints: Vec::new(),
-                cache_tagging: None,
-                telemetry_v2: None,
-            };
-
-            Ok(FetchSession {
-                outcome,
-                policy_report,
-                local_proxy_manifest: Some(manifest_stub),
-                car_verification: Some(car_verification),
-                taikai_cache_stats: None,
-                taikai_cache_queue: None,
-            })
-        });
-
-        let result = sorafs_gateway_fetch(
-            manifest_id_hex.clone(),
-            chunker_handle.clone(),
-            plan_json,
-            vec![JsGatewayProviderSpec {
-                name: "alpha".to_string(),
-                provider_id_hex: provider_id_hex.clone(),
-                gateway_public_key_hex:
-                    "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12".to_owned(),
-                base_url: "https://stub".into(),
-                stream_token_b64,
-                privacy_events_url: None,
-            }],
-            Some(options),
-        )
-        .expect("gateway fetch result");
-        drop(override_guard);
-
-        assert_eq!(result.manifest_id_hex, manifest_id_hex);
-        assert_eq!(result.chunker_handle, chunker_handle);
-        assert_eq!(
-            usize::try_from(result.chunk_count).expect("chunk count fits in usize"),
-            plan.chunks.len()
-        );
-        assert_eq!(result.payload.len(), payload.len());
-        assert_eq!(result.payload.as_ref(), payload.as_slice());
-        assert_eq!(result.telemetry_region.as_deref(), Some("ci-region"));
-
-        let manifest_json = result
-            .local_proxy_manifest_json
-            .as_ref()
-            .expect("local proxy manifest");
-        let manifest_value: Value = json::from_str(manifest_json).expect("parse manifest json");
-        let authority = manifest_value
-            .get("authority")
-            .and_then(Value::as_str)
-            .expect("manifest authority");
-        assert!(
-            authority.starts_with("127.0.0.1:"),
-            "expected loopback authority, got {authority}"
-        );
-
-        let verification = result
-            .car_verification
-            .expect("car verification should be present");
-        assert_eq!(
-            verification.manifest_digest_hex,
-            hex::encode_upper(manifest_digest.as_bytes())
-        );
-        assert_eq!(
-            verification.manifest_payload_digest_hex,
-            hex::encode_upper(plan.payload_digest.as_bytes())
-        );
-        assert_eq!(verification.manifest_content_length.0, plan.content_length);
-        assert_eq!(
-            verification.manifest_chunk_count.0,
-            u64::try_from(plan.chunks.len()).expect("chunk count fits in u64")
-        );
-        assert_eq!(verification.manifest_governance.council_signatures.len(), 1);
-        assert_eq!(
-            verification.car_archive.payload_digest_hex,
-            hex::encode_upper(car_stats.car_payload_digest.as_bytes())
-        );
-        assert_eq!(verification.car_archive.size.0, car_stats.car_size);
-    }
+    iroha_js_host_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync iroha_js_host_case_0061, "lib.rs", "sorafs_gateway_fetch_returns_manifest_and_car_verification", "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "307d72e77039eb30e4fdf47eba72b8dec20d7daacd637b986d578424b1abb42e", "fa92a72644f57420b0a80428454996dc5de0daabbbe9c4f9db96e7727733ac49", "923d423e9bae5739eb56e0e150df87376b71e9eab6e24a116145dd92a67a97cb", 15 => { use sorafs_car::multi_fetch::{ChunkReceipt, FetchOutcome, FetchProvider, ProviderReport}; ensure_packed_struct_disabled(); let payload_len = 32 * 1024; let payload: Vec<u8> = (0..payload_len) .map(|idx| u8::try_from(idx % 251).expect("payload byte fits in u8")) .collect(); let plan = CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan"); let descriptor = chunker_registry::lookup_by_profile( ChunkProfile::DEFAULT, chunker_registry::DEFAULT_MULTIHASH_CODE, ) .expect("lookup chunker profile"); let chunker_handle = format!( "{}.{}@{}", descriptor.namespace, descriptor.name, descriptor.semver ); let writer = CarWriter::new(&plan, &payload).expect("car writer"); let car_stats = writer.write_to(std::io::sink()).expect("write car bytes"); let manifest = ManifestBuilder::new() .root_cid(car_stats.root_cids[0].clone()) .dag_codec(sorafs_manifest::DagCodecId(car_stats.dag_codec)) .chunking_profile(ChunkingProfileV1::from_profile( plan.chunk_profile, chunker_registry::DEFAULT_MULTIHASH_CODE, )) .chunk_digest_sha3_256(sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks)) .por_root( sorafs_car::compute_por_root(&payload, &plan) .expect("derive canonical fixture PoR root"), ) .content_length(plan.content_length) .car_digest(car_stats.car_archive_digest.into()) .car_size(car_stats.car_size) .pin_policy(PinPolicy { min_replicas: 1, storage_class: StorageClass::Hot, retention_epoch: 0, }) .governance(GovernanceProofs { council_signatures: vec![CouncilSignature { signer: [0x11; 32], signature: vec![0x22; 64], }], }) .build() .expect("manifest"); let manifest_bytes = manifest.encode().expect("encode manifest"); let manifest_digest = manifest.digest().expect("manifest digest"); let manifest_id_hex = hex::encode(manifest_digest.as_bytes()); let manifest_governance = manifest.governance.clone(); let manifest_digest_copy = manifest_digest; let provider_id_hex = "aa".repeat(32); let stream_token_b64 = make_stream_token_b64( &manifest_id_hex, &provider_id_hex, &chunker_handle, u16::try_from(plan.chunks.len()).expect("chunk count fits in u16"), ); let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan"); let tempdir = tempdir().expect("tempdir"); let norito_dir = tempdir.path().join("norito"); let car_dir = tempdir.path().join("car"); let scoreboard_path = tempdir.path().join("scoreboard").join("scoreboard.json"); fs::create_dir_all(&norito_dir).expect("create norito directory"); fs::create_dir_all(&car_dir).expect("create car directory"); let options = JsGatewayFetchOptions { manifest_envelope_b64: None, manifest_cid_hex: None, cache_version: None, client_id: Some("ci-test".into()), telemetry_region: Some("ci-region".into()), rollout_phase: Some("canary".into()), max_peers: Some(2), retry_budget: Some(3), transport_policy: Some("soranet-first".into()), anonymity_policy: None, write_mode: None, local_proxy: Some(JsLocalProxyConfig { bind_addr: Some("127.0.0.1:0".into()), telemetry_label: Some("test-proxy".into()), guard_cache_key_hex: None, emit_browser_manifest: Some(true), proxy_mode: Some("bridge".into()), prewarm_circuits: Some(true), max_streams_per_circuit: Some(4), circuit_ttl_hint_secs: Some(180), norito_bridge: Some(JsProxyNoritoBridgeConfig { spool_dir: norito_dir.to_string_lossy().into_owned(), extension: Some("norito".into()), }), car_bridge: Some(JsProxyCarBridgeConfig { cache_dir: car_dir.to_string_lossy().into_owned(), extension: Some("car".into()), allow_zst: Some(false), }), kaigi_bridge: None, }), taikai_cache: None, scoreboard_out_path: Some(scoreboard_path.to_string_lossy().into_owned()), scoreboard_now_unix_secs: Some(JsU64(1_700_000_000)), scoreboard_telemetry_label: Some("ci-gateway".into()), scoreboard_allow_implicit_metadata: Some(true), allow_single_source_fallback: Some(false), }; let manifest_bytes_clone = manifest_bytes.clone(); let car_stats_clone = car_stats.clone(); let payload_clone = payload.clone(); let chunker_handle_clone = chunker_handle.clone(); let override_guard = set_fetch_via_gateway_override(move |_, plan_override, _, _, _, _| { let provider = Arc::new(FetchProvider::new("alpha")); let chunk_specs = plan_override .try_chunk_fetch_specs() .expect("valid CAR plan"); let mut chunks = Vec::with_capacity(chunk_specs.len()); let mut receipts = Vec::with_capacity(chunk_specs.len()); for spec in &chunk_specs { let offset = usize::try_from(spec.offset).expect("offset fits in usize"); let length = usize::try_from(spec.length).expect("length fits in usize"); let upper = offset .checked_add(length) .expect("chunk slice within payload bounds"); assert!( upper <= payload_clone.len(), "chunk slice exceeds payload (offset={offset} length={length})" ); let bytes = payload_clone[offset..upper].to_vec(); chunks.push(bytes); receipts.push(ChunkReceipt { chunk_index: spec.chunk_index, provider: provider.id().clone(), attempts: 1, latency_ms: 12.5, bytes: spec.length, }); } let outcome = FetchOutcome { chunks, chunk_receipts: receipts, provider_reports: vec![ProviderReport { provider: provider.clone(), successes: chunk_specs.len(), failures: 0, disabled: false, }], }; let policy_report = PolicyReport { policy: AnonymityPolicy::GuardPq, effective_policy: AnonymityPolicy::GuardPq, total_candidates: 1, pq_candidates: 1, selected_soranet_total: 1, selected_pq: 1, status: PolicyStatus::Met, fallback_reason: None, }; let mut manifest_car_digest = [0u8; 32]; manifest_car_digest.copy_from_slice(car_stats_clone.car_archive_digest.as_bytes()); let car_verification = GatewayCarVerification { manifest_digest: manifest_digest_copy, manifest_payload_digest: plan_override.payload_digest, manifest_content_length: plan_override.content_length, manifest_chunk_count: u64::try_from(chunk_specs.len()) .expect("chunk count fits in u64"), manifest_car_digest, manifest_governance: manifest_governance.clone(), chunk_profile_handle: chunker_handle_clone.clone(), car_stats: car_stats_clone.clone(), por_leaf_count: 0, }; let manifest_stub = BrowserExtensionManifest { version: 1, authority: "127.0.0.1:9000".into(), certificate_pem: BASE64.encode(&manifest_bytes_clone), cert_fingerprint_hex: Some("DEADBEEF".into()), alpn: Some("h3".into()), capabilities: vec!["raw-stream".into()], proxy_mode: ProxyMode::Bridge, session_id: Some("session".into()), telemetry_label: Some("test-proxy".into()), guard_cache_key_hex: None, circuit: None, guard_selection: None, route_hints: Vec::new(), cache_tagging: None, telemetry_v2: None, }; Ok(FetchSession { outcome, policy_report, local_proxy_manifest: Some(manifest_stub), car_verification: Some(car_verification), taikai_cache_stats: None, taikai_cache_queue: None, }) }); let result = sorafs_gateway_fetch( manifest_id_hex.clone(), chunker_handle.clone(), plan_json, vec![JsGatewayProviderSpec { name: "alpha".to_string(), provider_id_hex: provider_id_hex.clone(), gateway_public_key_hex: "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12".to_owned(), base_url: "https://stub".into(), stream_token_b64, privacy_events_url: None, }], Some(options), ) .expect("gateway fetch result"); drop(override_guard); assert_eq!(result.manifest_id_hex, manifest_id_hex); assert_eq!(result.chunker_handle, chunker_handle); assert_eq!( usize::try_from(result.chunk_count).expect("chunk count fits in usize"), plan.chunks.len() ); assert_eq!(result.payload.len(), payload.len()); assert_eq!(result.payload.as_ref(), payload.as_slice()); assert_eq!(result.telemetry_region.as_deref(), Some("ci-region")); let manifest_json = result .local_proxy_manifest_json .as_ref() .expect("local proxy manifest"); let manifest_value: Value = json::from_str(manifest_json).expect("parse manifest json"); let authority = manifest_value .get("authority") .and_then(Value::as_str) .expect("manifest authority"); assert!( authority.starts_with("127.0.0.1:"), "expected loopback authority, got {authority}" ); let verification = result .car_verification .expect("car verification should be present"); assert_eq!( verification.manifest_digest_hex, hex::encode_upper(manifest_digest.as_bytes()) ); assert_eq!( verification.manifest_payload_digest_hex, hex::encode_upper(plan.payload_digest.as_bytes()) ); assert_eq!(verification.manifest_content_length.0, plan.content_length); assert_eq!( verification.manifest_chunk_count.0, u64::try_from(plan.chunks.len()).expect("chunk count fits in u64") ); assert_eq!(verification.manifest_governance.council_signatures.len(), 1); assert_eq!( verification.car_archive.payload_digest_hex, hex::encode_upper(car_stats.car_payload_digest.as_bytes()) ); assert_eq!(verification.car_archive.size.0, car_stats.car_size); });
 
     fn sample_js_range_capability() -> JsRangeCapability {
         let profile = ChunkProfile::DEFAULT;
@@ -16573,200 +14312,11 @@ seiyaku Privacy {
             .map(|duration| duration.as_secs())
     }
 
-    #[test]
-    fn sorafs_multi_fetch_local_scoreboard_prefers_eligible_provider() {
-        let tempdir = tempdir().expect("tempdir");
-        let payload: Vec<u8> = (0..(4 * 1024_usize))
-            .map(|idx| u8::try_from(idx % 211).expect("modulo fits in u8"))
-            .collect();
-        let alpha_path = tempdir.path().join("alpha.bin");
-        let beta_path = tempdir.path().join("beta.bin");
-        fs::write(&alpha_path, &payload).expect("write alpha payload");
-        fs::write(&beta_path, &payload).expect("write beta payload");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0062, "lib.rs", "sorafs_multi_fetch_local_scoreboard_prefers_eligible_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dd3b57507f08b4b5ae69ce686498c586b97c45d231f2816d3f4d61623b26380d", "f24c5258c7abe9b963ac9a0995aae7fc5262fced2207b2b32cb0076fea0d3133", "c2a3822ea3e297a1f80b4818b049a96964e511332e8f681a1fd2986d310802ae", 7 => { let tempdir = tempdir().expect("tempdir"); let payload: Vec<u8> = (0..(4 * 1024_usize)) .map(|idx| u8::try_from(idx % 211).expect("modulo fits in u8")) .collect(); let alpha_path = tempdir.path().join("alpha.bin"); let beta_path = tempdir.path().join("beta.bin"); fs::write(&alpha_path, &payload).expect("write alpha payload"); fs::write(&beta_path, &payload).expect("write beta payload"); let plan = CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan"); let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan"); let issued_at = unix_time_now().unwrap_or(1_700_000_000); let providers = vec![ JsLocalProviderSpec { name: "alpha".to_owned(), path: alpha_path.to_string_lossy().into_owned(), max_concurrent: Some(1), weight: None, metadata: Some(sample_provider_metadata("alpha", issued_at)), }, JsLocalProviderSpec { name: "beta".to_owned(), path: beta_path.to_string_lossy().into_owned(), max_concurrent: Some(1), weight: None, metadata: Some(sample_provider_metadata("beta", issued_at)), }, ]; let telemetry = vec![ JsTelemetryEntry { provider_id: "alpha".into(), qos_score: Some(40.0), latency_p95_ms: Some(900.0), failure_rate_ewma: Some(0.3), token_health: Some(0.6), staking_weight: Some(0.8), reputation_score_bps: Some(3_500), penalty: Some(true), last_updated_unix: Some(JsU64(issued_at)), }, JsTelemetryEntry { provider_id: "beta".into(), qos_score: Some(95.0), latency_p95_ms: Some(140.0), failure_rate_ewma: Some(0.05), token_health: Some(0.98), staking_weight: Some(1.2), reputation_score_bps: Some(9_200), penalty: Some(false), last_updated_unix: Some(JsU64(issued_at)), }, ]; let result = sorafs_multi_fetch_local( plan_json, providers, Some(JsMultiFetchOptions { use_scoreboard: Some(true), telemetry: Some(telemetry), return_scoreboard: Some(true), ..Default::default() }), ) .expect("multi-fetch succeeds with scoreboard"); assert_eq!( result.chunk_count as usize, plan.try_chunk_fetch_specs().expect("valid CAR plan").len() ); assert_eq!(result.provider_reports.len(), 1); let beta_report = &result.provider_reports[0]; assert_eq!(beta_report.provider, "beta"); assert!(!beta_report.disabled); assert!( result .chunk_receipts .iter() .all(|receipt| receipt.provider == "beta") ); let scoreboard = result .scoreboard .expect("scoreboard entries should be returned"); assert!( scoreboard .iter() .any(|entry| entry.alias == "beta" && entry.eligibility == "eligible") ); assert!(scoreboard.iter().any(|entry| entry.alias == "alpha" && entry.eligibility.to_ascii_lowercase().contains("penalty"))); });
 
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0063, "lib.rs", "sorafs_multi_fetch_local_policy_denies_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4b280d5c223bcf6f3fe423300f903f21f6cad02e315d1d773a3c3a5ff857991f", "de5da543f0f3507239f03f8ee502a0201d75d1df2174604d50a5f6b8beb5c52e", "90233c19de80c3b1b0748d84e1a4ba60b73781368d33793d0c4fa6ba61e97970", 6 => { let tempdir = tempdir().expect("tempdir"); let payload: Vec<u8> = (0..(4 * 1024_usize)) .map(|idx| u8::try_from(idx % 197).expect("modulo fits in u8")) .collect(); let alpha_path = tempdir.path().join("alpha.bin"); let beta_path = tempdir.path().join("beta.bin"); fs::write(&alpha_path, &payload).expect("write alpha payload"); fs::write(&beta_path, &payload).expect("write beta payload"); let plan = CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan"); let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan"); let providers = vec![ JsLocalProviderSpec { name: "alpha".to_owned(), path: alpha_path.to_string_lossy().into_owned(), max_concurrent: Some(1), weight: None, metadata: None, }, JsLocalProviderSpec { name: "beta".to_owned(), path: beta_path.to_string_lossy().into_owned(), max_concurrent: Some(1), weight: None, metadata: None, }, ]; let result = sorafs_multi_fetch_local( plan_json, providers, Some(JsMultiFetchOptions { deny_providers: Some(vec!["alpha".into()]), ..Default::default() }), ) .expect("multi-fetch succeeds with deny policy"); assert_eq!(result.provider_reports.len(), 2); let alpha_report = result .provider_reports .iter() .find(|report| report.provider == "alpha") .expect("alpha report present"); assert_eq!(alpha_report.successes, 0); assert_eq!(alpha_report.failures, 0); let beta_report = result .provider_reports .iter() .find(|report| report.provider == "beta") .expect("beta report present"); assert_eq!( beta_report.successes as usize, plan.try_chunk_fetch_specs().expect("valid CAR plan").len() ); assert!(!beta_report.disabled); assert!( result .chunk_receipts .iter() .all(|receipt| receipt.provider == "beta") ); });
 
-        let issued_at = unix_time_now().unwrap_or(1_700_000_000);
-        let providers = vec![
-            JsLocalProviderSpec {
-                name: "alpha".to_owned(),
-                path: alpha_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: Some(sample_provider_metadata("alpha", issued_at)),
-            },
-            JsLocalProviderSpec {
-                name: "beta".to_owned(),
-                path: beta_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: Some(sample_provider_metadata("beta", issued_at)),
-            },
-        ];
-
-        let telemetry = vec![
-            JsTelemetryEntry {
-                provider_id: "alpha".into(),
-                qos_score: Some(40.0),
-                latency_p95_ms: Some(900.0),
-                failure_rate_ewma: Some(0.3),
-                token_health: Some(0.6),
-                staking_weight: Some(0.8),
-                reputation_score_bps: Some(3_500),
-                penalty: Some(true),
-                last_updated_unix: Some(JsU64(issued_at)),
-            },
-            JsTelemetryEntry {
-                provider_id: "beta".into(),
-                qos_score: Some(95.0),
-                latency_p95_ms: Some(140.0),
-                failure_rate_ewma: Some(0.05),
-                token_health: Some(0.98),
-                staking_weight: Some(1.2),
-                reputation_score_bps: Some(9_200),
-                penalty: Some(false),
-                last_updated_unix: Some(JsU64(issued_at)),
-            },
-        ];
-
-        let result = sorafs_multi_fetch_local(
-            plan_json,
-            providers,
-            Some(JsMultiFetchOptions {
-                use_scoreboard: Some(true),
-                telemetry: Some(telemetry),
-                return_scoreboard: Some(true),
-                ..Default::default()
-            }),
-        )
-        .expect("multi-fetch succeeds with scoreboard");
-
-        assert_eq!(
-            result.chunk_count as usize,
-            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-        );
-        assert_eq!(result.provider_reports.len(), 1);
-        let beta_report = &result.provider_reports[0];
-        assert_eq!(beta_report.provider, "beta");
-        assert!(!beta_report.disabled);
-        assert!(
-            result
-                .chunk_receipts
-                .iter()
-                .all(|receipt| receipt.provider == "beta")
-        );
-
-        let scoreboard = result
-            .scoreboard
-            .expect("scoreboard entries should be returned");
-        assert!(
-            scoreboard
-                .iter()
-                .any(|entry| entry.alias == "beta" && entry.eligibility == "eligible")
-        );
-        assert!(scoreboard.iter().any(|entry| entry.alias == "alpha"
-            && entry.eligibility.to_ascii_lowercase().contains("penalty")));
-    }
-
-    #[test]
-    fn sorafs_multi_fetch_local_policy_denies_provider() {
-        let tempdir = tempdir().expect("tempdir");
-        let payload: Vec<u8> = (0..(4 * 1024_usize))
-            .map(|idx| u8::try_from(idx % 197).expect("modulo fits in u8"))
-            .collect();
-        let alpha_path = tempdir.path().join("alpha.bin");
-        let beta_path = tempdir.path().join("beta.bin");
-        fs::write(&alpha_path, &payload).expect("write alpha payload");
-        fs::write(&beta_path, &payload).expect("write beta payload");
-
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let plan_json = chunk_fetch_plan_to_string(&plan).expect("serialize plan");
-
-        let providers = vec![
-            JsLocalProviderSpec {
-                name: "alpha".to_owned(),
-                path: alpha_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-            JsLocalProviderSpec {
-                name: "beta".to_owned(),
-                path: beta_path.to_string_lossy().into_owned(),
-                max_concurrent: Some(1),
-                weight: None,
-                metadata: None,
-            },
-        ];
-
-        let result = sorafs_multi_fetch_local(
-            plan_json,
-            providers,
-            Some(JsMultiFetchOptions {
-                deny_providers: Some(vec!["alpha".into()]),
-                ..Default::default()
-            }),
-        )
-        .expect("multi-fetch succeeds with deny policy");
-
-        assert_eq!(result.provider_reports.len(), 2);
-        let alpha_report = result
-            .provider_reports
-            .iter()
-            .find(|report| report.provider == "alpha")
-            .expect("alpha report present");
-        assert_eq!(alpha_report.successes, 0);
-        assert_eq!(alpha_report.failures, 0);
-        let beta_report = result
-            .provider_reports
-            .iter()
-            .find(|report| report.provider == "beta")
-            .expect("beta report present");
-        assert_eq!(
-            beta_report.successes as usize,
-            plan.try_chunk_fetch_specs().expect("valid CAR plan").len()
-        );
-        assert!(!beta_report.disabled);
-        assert!(
-            result
-                .chunk_receipts
-                .iter()
-                .all(|receipt| receipt.provider == "beta")
-        );
-    }
-
-    #[test]
-    fn transfer_asset_instruction_json_roundtrip() {
-        let source_account = sample_account("wonderland");
-        let destination = sample_account("wonderland");
-        let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let asset_id = AssetId::new(asset_definition, source_account.clone());
-
-        let transfer_box: TransferBox = Transfer::asset_quantity(
-            asset_id,
-            Quantity::from_str("25").expect("valid quantity"),
-            destination,
-        )
-        .into();
-        let instruction = InstructionBox::from(transfer_box);
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Transfer"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0064, "lib.rs", "transfer_asset_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4dbb0a9cee3c0a9c26fb03d8623a607eb629066c4aa5640543c698b5821610ce", "ac5b79f3c11f08112abb904e981de1d6c98ae4e4c2354a5fa95af8474754cb12", "bbe72f13389b2ddcc9d3fd7a33e0b3dd5fa15e2db51a66d9b041a60da8bf51ba", 2 => { let source_account = sample_account("wonderland"); let destination = sample_account("wonderland"); let asset_definition: AssetDefinitionId = AssetDefinitionId::derive_from_components( DomainId::try_new("wonderland", "universal").unwrap(), "rose".parse().unwrap(), ); let asset_id = AssetId::new(asset_definition, source_account.clone()); let transfer_box: TransferBox = Transfer::asset_quantity( asset_id, Quantity::from_str("25").expect("valid quantity"), destination, ) .into(); let instruction = InstructionBox::from(transfer_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Transfer")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
     #[test]
     #[allow(clippy::too_many_lines)] // End-to-end JSON roundtrip coverage is easier to read as one consolidated case table.
@@ -16898,318 +14448,27 @@ seiyaku Privacy {
         );
     }
 
-    #[test]
-    fn rwa_instruction_json_rejects_non_quantity_spellings() {
-        disable_packed_struct_once();
-        let rwa_id = sample_rwa_id("commodities", 0x41);
-        let parent_rwa_id = sample_rwa_id("commodities", 0x42);
-        let invalid_quantities = [
-            "-1".to_owned(),
-            "1.0".to_owned(),
-            "+1".to_owned(),
-            "01".to_owned(),
-            format!("0.{}1", "0".repeat(28)),
-        ];
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0065, "lib.rs", "rwa_instruction_json_rejects_non_quantity_spellings", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "693092cb36293562e7a29d8872a86ff5bd6649fa449f63bd0c55bb24ecba8633", "c2873e3fa6eb69c19dbb4aae0585f212a5018b6c3b98bbd89cf8fc812a7d386b", "f9aaa8162421fedc319a6df8bb8fa87e6c4d0a5c620241707efc1eaaad07365c", 2 => { disable_packed_struct_once(); let rwa_id = sample_rwa_id("commodities", 0x41); let parent_rwa_id = sample_rwa_id("commodities", 0x42); let invalid_quantities = [ "-1".to_owned(), "1.0".to_owned(), "+1".to_owned(), "01".to_owned(), format!("0.{}1", "0".repeat(28)), ]; for quantity in invalid_quantities { let instruction = norito_json!({ "RedeemRwa": norito_json!({ "rwa": rwa_id.to_string(), "quantity": quantity.clone(), }) }); assert!( value_to_instruction(instruction).is_err(), "RWA instruction must reject invalid quantity spelling {quantity:?}", ); let parent = norito_json!({ "rwa": parent_rwa_id.to_string(), "quantity": quantity.clone(), }); assert!( parse_rwa_parent_refs_value( json::Value::Array(vec![parent]), "RegisterRwa.rwa.parents", ) .is_err(), "RWA parent must reject invalid quantity spelling {quantity:?}", ); } });
 
-        for quantity in invalid_quantities {
-            let instruction = norito_json!({
-                "RedeemRwa": norito_json!({
-                    "rwa": rwa_id.to_string(),
-                    "quantity": quantity.clone(),
-                })
-            });
-            assert!(
-                value_to_instruction(instruction).is_err(),
-                "RWA instruction must reject invalid quantity spelling {quantity:?}",
-            );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0066, "lib.rs", "kaigi_join_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c89c7402af07c9fd44e1fe90b5b2c9f9028597da2dea176b60234cba0f466168", "6cd50756470ab47ca4fdbfe216adaa011ddae7624d1605c2e4b827f1a36c2f44", "6905db4c022382bcebe82bb52cd066e29e8e4ec9da2731860f9aabaf61b68918", 1 => { disable_packed_struct_once(); let mut call_id = json::Map::new(); call_id.insert("domain_id".into(), Value::String("wonderland.sora".into())); call_id.insert("call_name".into(), Value::String("weekly-sync".into())); let mut commitment = json::Map::new(); commitment.insert("commitment".into(), Value::String(hash_literal(0x11))); commitment.insert("alias_tag".into(), Value::String("alice".into())); let mut nullifier = json::Map::new(); nullifier.insert("digest".into(), Value::String(hash_literal(0x22))); nullifier.insert("issued_at_ms".into(), Value::Number(json::Number::U64(99))); let participant = sample_account("wonderland"); let mut join = json::Map::new(); join.insert("call_id".into(), Value::Object(call_id)); join.insert( "participant".into(), Value::String(account_json_literal(&participant)), ); join.insert("commitment".into(), Value::Object(commitment)); join.insert("nullifier".into(), Value::Object(nullifier)); join.insert("roster_root".into(), Value::String(hash_literal(0x33))); join.insert("proof".into(), Value::String("qrvM".into())); let mut kaigi = json::Map::new(); kaigi.insert("JoinKaigi".into(), Value::Object(join)); let mut outer = json::Map::new(); outer.insert("Kaigi".into(), Value::Object(kaigi)); let json_value = Value::Object(outer); let instruction = value_to_instruction(json_value.clone()).expect("parse join json"); let bytes = norito::to_bytes(&instruction).expect("encode join json"); let decoded: InstructionBox = decode_from_bytes(&bytes).expect("decode join instruction"); let rendered = instruction_to_json_value(&decoded).expect("render join json"); assert_eq!(rendered, json_value); });
 
-            let parent = norito_json!({
-                "rwa": parent_rwa_id.to_string(),
-                "quantity": quantity.clone(),
-            });
-            assert!(
-                parse_rwa_parent_refs_value(
-                    json::Value::Array(vec![parent]),
-                    "RegisterRwa.rwa.parents",
-                )
-                .is_err(),
-                "RWA parent must reject invalid quantity spelling {quantity:?}",
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0067, "lib.rs", "mint_trigger_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d7cd68c9eeb1e4b31746ebd12df480be54f8ceb8d0974b3cdd4bc02b0a6800e9", "b2095d2544a76290512ef86a646a71996363e48f65df600adf0ec320fea48b28", "819f5b4aac5b7530ce848d70f42b466358f960c285552f38e4de177d223fa52a", 2 => { let trigger_id: TriggerId = "notify-users".parse().expect("valid trigger id"); let mint_box: MintBox = Mint::trigger_repetitions(3, trigger_id.clone()).into(); let instruction = InstructionBox::from(mint_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Mint")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn kaigi_join_instruction_json_roundtrip() {
-        disable_packed_struct_once();
-        let mut call_id = json::Map::new();
-        call_id.insert("domain_id".into(), Value::String("wonderland.sora".into()));
-        call_id.insert("call_name".into(), Value::String("weekly-sync".into()));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0068, "lib.rs", "transfer_domain_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "274d8b3e3bc0f0a45073e62f3b38dd193debfba4a15ffc1c02f99305ba8eb33f", "a8fd0bc08c70816504feae520c10e2e594ce6879ec7532f752d811716384021e", "bbe72f13389b2ddcc9d3fd7a33e0b3dd5fa15e2db51a66d9b041a60da8bf51ba", 2 => { let source_account = sample_account("wonderland"); let destination = sample_account("wonderland"); let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("valid domain id"); let transfer_box: TransferBox = Transfer::domain( source_account.clone(), domain_id.clone(), destination.clone(), ) .into(); let instruction = InstructionBox::from(transfer_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Transfer")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
-        let mut commitment = json::Map::new();
-        commitment.insert("commitment".into(), Value::String(hash_literal(0x11)));
-        commitment.insert("alias_tag".into(), Value::String("alice".into()));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0069, "lib.rs", "register_peer_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "575212913a6f509849b178cd411bd32bd1b3f413b01f91b88f8147868fa386b2", "81d2e1fe1657b9d35499d9f226d68bf61266b62984cf5d86a301f442574d8546", "716380fd9b0d308953279e9be8da3ca0db1f1cdc2d4e1be9ce43e157f5dc63ac", 2 => { let keypair = KeyPair::random(); let peer_id = PeerId::from(keypair.public_key().clone()); let register = RegisterPeerWithPop::new(peer_id.clone(), vec![0xAA, 0xBB]); let instruction = InstructionBox::from(RegisterBox::Peer(register)); let json_value = instruction_to_json_value(&instruction).expect("serialize register peer"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Register")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize register peer"); assert_eq!(reconstructed, instruction); });
 
-        let mut nullifier = json::Map::new();
-        nullifier.insert("digest".into(), Value::String(hash_literal(0x22)));
-        nullifier.insert("issued_at_ms".into(), Value::Number(json::Number::U64(99)));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0070, "lib.rs", "register_nft_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1c064f3ec841615bdf361c47fc897a661e06ee5e8e3ffa6589e85b3f7e218175", "9c1919cf5ef50bdba35bc375303d170450824fbf9b6db8379831e71ce0fc0f51", "6905db4c022382bcebe82bb52cd066e29e8e4ec9da2731860f9aabaf61b68918", 1 => { let nft_id: NftId = "collectible$wonderland".parse().expect("valid nft id"); let mut nft_fields = json::Map::new(); nft_fields.insert( "id".to_owned(), json::to_value(&nft_id).expect("serialize nft id"), ); nft_fields.insert( "content".to_owned(), json::to_value(&Metadata::default()).expect("serialize metadata"), ); let mut register_map = json::Map::new(); register_map.insert("Nft".to_owned(), json::Value::Object(nft_fields)); let mut outer = json::Map::new(); outer.insert("Register".to_owned(), json::Value::Object(register_map)); let json_value = json::Value::Object(outer); let instruction = value_to_instruction(json_value.clone()).expect("parse register nft instruction"); let rendered = instruction_to_json_value(&instruction).expect("render register nft instruction"); assert_eq!(rendered, json_value); });
 
-        let participant = sample_account("wonderland");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0071, "lib.rs", "unregister_peer_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c73c6a8bba46ca544119d089802cb8d08efaa2337c6e95a7fc91a1c2376f862", "a55da23b0964c84fd0825af6db1584484f6145a6198b0082eb75d75b671ff822", "172576033f066f7fa8ffe87db54c126b6141b1b4cde8c58a59cb544a2849687e", 2 => { let keypair = KeyPair::random(); let peer_id = PeerId::from(keypair.public_key().clone()); let unregister = Unregister::<Peer>::peer(peer_id); let instruction = InstructionBox::from(UnregisterBox::Peer(unregister)); let json_value = instruction_to_json_value(&instruction).expect("serialize unregister peer"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Unregister")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize unregister peer"); assert_eq!(reconstructed, instruction); });
 
-        let mut join = json::Map::new();
-        join.insert("call_id".into(), Value::Object(call_id));
-        join.insert(
-            "participant".into(),
-            Value::String(account_json_literal(&participant)),
-        );
-        join.insert("commitment".into(), Value::Object(commitment));
-        join.insert("nullifier".into(), Value::Object(nullifier));
-        join.insert("roster_root".into(), Value::String(hash_literal(0x33)));
-        join.insert("proof".into(), Value::String("qrvM".into()));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0072, "lib.rs", "transfer_nft_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f0594c0f6ccde586024f91879096abd622667262e4ec75f5158a07d3633e08f7", "d55bac353b998e130ab5a2a85de7a0732d48fdcb321c0722497da14bfc6bd862", "bbe72f13389b2ddcc9d3fd7a33e0b3dd5fa15e2db51a66d9b041a60da8bf51ba", 2 => { let source_account = sample_account("wonderland"); let destination = sample_account("wonderland"); let nft_id: NftId = "dragon$wonderland".parse().expect("valid nft id"); let transfer_box: TransferBox = Transfer::nft(source_account.clone(), nft_id.clone(), destination.clone()).into(); let instruction = InstructionBox::from(transfer_box); let json_value = instruction_to_json_value(&instruction).expect("serialize instruction to json"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Transfer")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize instruction from json"); assert_eq!(reconstructed, instruction); });
 
-        let mut kaigi = json::Map::new();
-        kaigi.insert("JoinKaigi".into(), Value::Object(join));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0073, "lib.rs", "create_kaigi_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4ff16495b16238cfa27b238f12869a90415098cb4a88bed7f5347f658bc62a9b", "b08f804103118b166d9a8be110d4b431357947f3fe4c0f8f97caeaa72e8cf778", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let host = sample_account("wonderland"); let relay = sample_account("wonderland"); let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let manifest = KaigiRelayManifest { hops: vec![KaigiRelayHop { relay_id: relay.clone(), hpke_public_key: vec![0x01, 0x02, 0x03, 0x04], weight: 7, }], expiry_ms: 1_700_000_500_000, }; let call = NewKaigi { id: call_id.clone(), host: host.clone(), title: Some("Weekly Sync".to_owned()), description: Some("Roadmap alignment".to_owned()), max_participants: Some(16), gas_rate_per_minute: 120, metadata: Metadata::default(), scheduled_start_ms: Some(1_700_000_000_000), billing_account: Some(host.clone()), privacy_mode: KaigiPrivacyMode::Transparent, room_policy: KaigiRoomPolicy::Authenticated, relay_manifest: Some(manifest), }; let commitment = KaigiParticipantCommitment { commitment: Hash::new(b"commitment::host"), alias_tag: Some("host".to_owned()), }; let nullifier = KaigiParticipantNullifier { digest: Hash::new(b"nullifier::host"), issued_at_ms: 7, }; let instruction: InstructionBox = Box::new(CreateKaigi { call, commitment: Some(commitment), nullifier: Some(nullifier), roster_root: Some(Hash::new(b"roster-root")), proof: Some(vec![0xFA, 0xCE]), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi instruction"); assert_eq!(reconstructed, instruction); });
 
-        let mut outer = json::Map::new();
-        outer.insert("Kaigi".into(), Value::Object(kaigi));
-        let json_value = Value::Object(outer);
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0074, "lib.rs", "join_kaigi_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "74c0aa50ef7e41e776fccef8b2b7c9f3ec7a692c9762cf31d4a5c0f288f02251", "d59cd3885a58dfc0db4b6ec3f50cff8b51e97655532c597157d7ad491c31d62d", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { disable_packed_struct_once(); let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let participant = sample_account("wonderland"); let commitment = KaigiParticipantCommitment { commitment: Hash::new(b"commitment::alice"), alias_tag: Some("alice".to_owned()), }; let nullifier = KaigiParticipantNullifier { digest: Hash::new(b"nullifier::alice"), issued_at_ms: 42, }; let roster_root = Hash::new(b"roster-root"); let proof = vec![0xCA, 0xFE, 0xBA, 0xBE]; let join = JoinKaigi { call_id: call_id.clone(), participant: participant.clone(), commitment: Some(commitment), nullifier: Some(nullifier), roster_root: Some(roster_root), proof: Some(proof), }; let instruction: InstructionBox = Box::new(join).into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi join instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi join instruction"); assert_eq!(reconstructed, instruction); });
 
-        let instruction = value_to_instruction(json_value.clone()).expect("parse join json");
-        let bytes = norito::to_bytes(&instruction).expect("encode join json");
-        let decoded: InstructionBox = decode_from_bytes(&bytes).expect("decode join instruction");
-        let rendered = instruction_to_json_value(&decoded).expect("render join json");
-        assert_eq!(rendered, json_value);
-    }
-
-    #[test]
-    fn mint_trigger_instruction_json_roundtrip() {
-        let trigger_id: TriggerId = "notify-users".parse().expect("valid trigger id");
-
-        let mint_box: MintBox = Mint::trigger_repetitions(3, trigger_id.clone()).into();
-        let instruction = InstructionBox::from(mint_box);
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Mint"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn transfer_domain_instruction_json_roundtrip() {
-        let source_account = sample_account("wonderland");
-        let destination = sample_account("wonderland");
-        let domain_id: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("valid domain id");
-
-        let transfer_box: TransferBox = Transfer::domain(
-            source_account.clone(),
-            domain_id.clone(),
-            destination.clone(),
-        )
-        .into();
-        let instruction = InstructionBox::from(transfer_box);
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Transfer"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn register_peer_instruction_json_roundtrip() {
-        let keypair = KeyPair::random();
-        let peer_id = PeerId::from(keypair.public_key().clone());
-        let register = RegisterPeerWithPop::new(peer_id.clone(), vec![0xAA, 0xBB]);
-        let instruction = InstructionBox::from(RegisterBox::Peer(register));
-
-        let json_value = instruction_to_json_value(&instruction).expect("serialize register peer");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Register"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize register peer");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn register_nft_instruction_json_roundtrip() {
-        let nft_id: NftId = "collectible$wonderland".parse().expect("valid nft id");
-
-        let mut nft_fields = json::Map::new();
-        nft_fields.insert(
-            "id".to_owned(),
-            json::to_value(&nft_id).expect("serialize nft id"),
-        );
-        nft_fields.insert(
-            "content".to_owned(),
-            json::to_value(&Metadata::default()).expect("serialize metadata"),
-        );
-        let mut register_map = json::Map::new();
-        register_map.insert("Nft".to_owned(), json::Value::Object(nft_fields));
-
-        let mut outer = json::Map::new();
-        outer.insert("Register".to_owned(), json::Value::Object(register_map));
-        let json_value = json::Value::Object(outer);
-
-        let instruction =
-            value_to_instruction(json_value.clone()).expect("parse register nft instruction");
-        let rendered =
-            instruction_to_json_value(&instruction).expect("render register nft instruction");
-        assert_eq!(rendered, json_value);
-    }
-
-    #[test]
-    fn unregister_peer_instruction_json_roundtrip() {
-        let keypair = KeyPair::random();
-        let peer_id = PeerId::from(keypair.public_key().clone());
-        let unregister = Unregister::<Peer>::peer(peer_id);
-        let instruction = InstructionBox::from(UnregisterBox::Peer(unregister));
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize unregister peer");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Unregister"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize unregister peer");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn transfer_nft_instruction_json_roundtrip() {
-        let source_account = sample_account("wonderland");
-        let destination = sample_account("wonderland");
-        let nft_id: NftId = "dragon$wonderland".parse().expect("valid nft id");
-
-        let transfer_box: TransferBox =
-            Transfer::nft(source_account.clone(), nft_id.clone(), destination.clone()).into();
-        let instruction = InstructionBox::from(transfer_box);
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize instruction to json");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Transfer"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize instruction from json");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn create_kaigi_instruction_json_roundtrip() {
-        let host = sample_account("wonderland");
-        let relay = sample_account("wonderland");
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let manifest = KaigiRelayManifest {
-            hops: vec![KaigiRelayHop {
-                relay_id: relay.clone(),
-                hpke_public_key: vec![0x01, 0x02, 0x03, 0x04],
-                weight: 7,
-            }],
-            expiry_ms: 1_700_000_500_000,
-        };
-        let call = NewKaigi {
-            id: call_id.clone(),
-            host: host.clone(),
-            title: Some("Weekly Sync".to_owned()),
-            description: Some("Roadmap alignment".to_owned()),
-            max_participants: Some(16),
-            gas_rate_per_minute: 120,
-            metadata: Metadata::default(),
-            scheduled_start_ms: Some(1_700_000_000_000),
-            billing_account: Some(host.clone()),
-            privacy_mode: KaigiPrivacyMode::Transparent,
-            room_policy: KaigiRoomPolicy::Authenticated,
-            relay_manifest: Some(manifest),
-        };
-        let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::host"),
-            alias_tag: Some("host".to_owned()),
-        };
-        let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::host"),
-            issued_at_ms: 7,
-        };
-        let instruction: InstructionBox = Box::new(CreateKaigi {
-            call,
-            commitment: Some(commitment),
-            nullifier: Some(nullifier),
-            roster_root: Some(Hash::new(b"roster-root")),
-            proof: Some(vec![0xFA, 0xCE]),
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn join_kaigi_instruction_json_roundtrip() {
-        disable_packed_struct_once();
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let participant = sample_account("wonderland");
-        let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::alice"),
-            alias_tag: Some("alice".to_owned()),
-        };
-        let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::alice"),
-            issued_at_ms: 42,
-        };
-        let roster_root = Hash::new(b"roster-root");
-        let proof = vec![0xCA, 0xFE, 0xBA, 0xBE];
-        let join = JoinKaigi {
-            call_id: call_id.clone(),
-            participant: participant.clone(),
-            commitment: Some(commitment),
-            nullifier: Some(nullifier),
-            roster_root: Some(roster_root),
-            proof: Some(proof),
-        };
-        let instruction: InstructionBox = Box::new(join).into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi join instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi join instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn join_kaigi_instruction_norito_roundtrip_from_json() {
-        disable_packed_struct_once();
-        let participant = account_json_literal(&sample_account("wonderland"));
-        let payload = r#"{
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0075, "lib.rs", "join_kaigi_instruction_norito_roundtrip_from_json", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9d6a2fa911f8ac70210104b9c3beddd49b52bcad78f76be49682ad4fa1995998", "eaaad8caf591db5c8c926ffb89eb8d54844676b78da8a111c2968c59fea0d388", "8437258228c4edcade2f6519a8deb727eed7e6e2c97016457abf24dd12b0e631", 4 => { disable_packed_struct_once(); let participant = account_json_literal(&sample_account("wonderland")); let payload = r#"{
             "Kaigi": {
                 "JoinKaigi": {
                     "call_id": {
@@ -17229,239 +14488,21 @@ seiyaku Privacy {
                     "proof": "qrvM"
                 }
             }
-        }"#;
-        let payload = payload.replace("__PARTICIPANT__", &participant);
+        }"#; let payload = payload.replace("__PARTICIPANT__", &participant); let instruction = instruction_from_json(&payload).expect("builder JSON must translate into instruction"); if let Some(join) = instruction.as_any().downcast_ref::<JoinKaigi>() { assert!( join.commitment().is_some(), "JSON builder should supply a commitment" ); assert!( join.nullifier().is_some(), "JSON builder should supply a nullifier" ); assert!( join.roster_root().is_some(), "JSON builder should supply a roster root" ); } else { panic!("expected JoinKaigi instruction"); } let encoded = norito::to_bytes(&instruction).expect("encoding JoinKaigi instruction to bytes"); let decoded: InstructionBox = decode_from_bytes(&encoded).expect("deserialize JoinKaigi instruction"); assert_eq!(decoded, instruction); });
 
-        let instruction =
-            instruction_from_json(&payload).expect("builder JSON must translate into instruction");
-        if let Some(join) = instruction.as_any().downcast_ref::<JoinKaigi>() {
-            assert!(
-                join.commitment().is_some(),
-                "JSON builder should supply a commitment"
-            );
-            assert!(
-                join.nullifier().is_some(),
-                "JSON builder should supply a nullifier"
-            );
-            assert!(
-                join.roster_root().is_some(),
-                "JSON builder should supply a roster root"
-            );
-        } else {
-            panic!("expected JoinKaigi instruction");
-        }
-        let encoded =
-            norito::to_bytes(&instruction).expect("encoding JoinKaigi instruction to bytes");
-        let decoded: InstructionBox =
-            decode_from_bytes(&encoded).expect("deserialize JoinKaigi instruction");
-        assert_eq!(decoded, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0076, "lib.rs", "leave_kaigi_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b965f415534e7824ec0a04b5187eb14e3ae746d446b59310c629757a31be33be", "8f877a9a7202b4ebb90a2d2bf8f68620d9fd3e8aab65a5c5a6e41a4e10883e38", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let participant = sample_account("wonderland"); let commitment = KaigiParticipantCommitment { commitment: Hash::new(b"commitment::leave"), alias_tag: None, }; let nullifier = KaigiParticipantNullifier { digest: Hash::new(b"nullifier::leave"), issued_at_ms: 84, }; let roster_root = Hash::new(b"leave-root"); let proof = vec![0xDE, 0xAD]; let leave = LeaveKaigi { call_id: call_id.clone(), participant: participant.clone(), commitment: Some(commitment), nullifier: Some(nullifier), roster_root: Some(roster_root), proof: Some(proof), }; let instruction: InstructionBox = Box::new(leave).into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi leave instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi leave instruction"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn leave_kaigi_instruction_json_roundtrip() {
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let participant = sample_account("wonderland");
-        let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::leave"),
-            alias_tag: None,
-        };
-        let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::leave"),
-            issued_at_ms: 84,
-        };
-        let roster_root = Hash::new(b"leave-root");
-        let proof = vec![0xDE, 0xAD];
-        let leave = LeaveKaigi {
-            call_id: call_id.clone(),
-            participant: participant.clone(),
-            commitment: Some(commitment),
-            nullifier: Some(nullifier),
-            roster_root: Some(roster_root),
-            proof: Some(proof),
-        };
-        let instruction: InstructionBox = Box::new(leave).into_instruction_box();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0077, "lib.rs", "end_kaigi_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7a37b415276c5aa0d82c67dcfd9700afed3fca0483f75f00167e80c5ecb0c96c", "14f7e997c6e4c41038abfb31af059f9e08bd02a85c87667b2dc60fc8c9ed00ac", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let commitment = KaigiParticipantCommitment { commitment: Hash::new(b"commitment::host"), alias_tag: Some("host".to_owned()), }; let nullifier = KaigiParticipantNullifier { digest: Hash::new(b"nullifier::end"), issued_at_ms: 99, }; let end = EndKaigi { call_id: call_id.clone(), ended_at_ms: Some(1_700_222_000_000), commitment: Some(commitment), nullifier: Some(nullifier), roster_root: Some(Hash::new(b"roster-root")), proof: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]), }; let instruction: InstructionBox = Box::new(end).into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi end instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi end instruction"); assert_eq!(reconstructed, instruction); });
 
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi leave instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0078, "lib.rs", "record_kaigi_usage_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3d2d4ac5155f244f6ae547ff97d1ffefac66a43cf7224d7f73386259ce7531a5", "567f885f605d72bba89d2ff1e5ebaba790bf2b8bad75c9d580baf459c1791a75", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let usage_commitment = Hash::new(b"usage::commitment"); let proof = vec![0xAB, 0xCD]; let usage = RecordKaigiUsage { call_id: call_id.clone(), duration_ms: 60_000, billed_gas: 512, usage_commitment: Some(usage_commitment), proof: Some(proof), }; let instruction: InstructionBox = Box::new(usage).into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi usage instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi usage instruction"); assert_eq!(reconstructed, instruction); });
 
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi leave instruction");
-        assert_eq!(reconstructed, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0079, "lib.rs", "report_kaigi_relay_health_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "217f994992521db4bfef149b3e519a0e5474647161ec853681c22d8f902987da", "f483d995b0a6033066afb9d21dd919ae7ba6ab8f6eba70efd769fbe13ae4ec1c", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let relay_id = sample_account("wonderland"); let report = ReportKaigiRelayHealth { call_id: call_id.clone(), relay_id: relay_id.clone(), status: KaigiRelayHealthStatus::Degraded, reported_at_ms: 1_701_123_456_789, notes: Some("latency spike observed".to_owned()), }; let instruction: InstructionBox = Box::new(report).into_instruction_box(); let json_value = instruction_to_json_value(&instruction) .expect("serialize Kaigi relay health instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()) .expect("deserialize Kaigi relay health instruction"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn end_kaigi_instruction_json_roundtrip() {
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let commitment = KaigiParticipantCommitment {
-            commitment: Hash::new(b"commitment::host"),
-            alias_tag: Some("host".to_owned()),
-        };
-        let nullifier = KaigiParticipantNullifier {
-            digest: Hash::new(b"nullifier::end"),
-            issued_at_ms: 99,
-        };
-        let end = EndKaigi {
-            call_id: call_id.clone(),
-            ended_at_ms: Some(1_700_222_000_000),
-            commitment: Some(commitment),
-            nullifier: Some(nullifier),
-            roster_root: Some(Hash::new(b"roster-root")),
-            proof: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-        };
-        let instruction: InstructionBox = Box::new(end).into_instruction_box();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0080, "lib.rs", "set_kaigi_relay_manifest_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6b10b659a51e2a4c49c3fa3042599cd93633ab478750afa83bda7b6cafce4a01", "a788ec6ab8e7ab89b426f41ceec74d89c0a8702a7d7af1fc80de9a78579c56c5", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let call_id = sample_kaigi_id("wonderland", "weekly-sync"); let relay = sample_account("wonderland"); let manifest = KaigiRelayManifest { hops: vec![KaigiRelayHop { relay_id: relay, hpke_public_key: vec![0x10, 0x11, 0x12], weight: 3, }], expiry_ms: 1_700_111_000_000, }; let instruction: InstructionBox = Box::new(SetKaigiRelayManifest { call_id: call_id.clone(), relay_manifest: Some(manifest), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi manifest instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()) .expect("deserialize Kaigi manifest instruction"); assert_eq!(reconstructed, instruction); });
 
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi end instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0081, "lib.rs", "register_kaigi_relay_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5dd20ce8ed9918bbb86bf36c27a47084938c8803dbc1d2cba7a514d21e208a0c", "af1593331b253b8e9ffa5fb3216a4e3eb7f3c3ec2b2730fdace6e347c42215e1", "a9d1b868df91fe59091f40e50ee13c1a8c377fba44f1f850eb52258da943118e", 2 => { let relay = sample_account("wonderland"); let instruction: InstructionBox = Box::new(RegisterKaigiRelay { relay: KaigiRelayRegistration { relay_id: relay, hpke_public_key: vec![0xAA, 0xBB, 0xCC, 0xDD], bandwidth_class: 9, }, }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize Kaigi relay instruction"); let outer = json_value .as_object() .expect("instruction JSON should be an object"); assert!(outer.contains_key("Kaigi")); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize Kaigi relay instruction"); assert_eq!(reconstructed, instruction); });
 
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi end instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn record_kaigi_usage_instruction_json_roundtrip() {
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let usage_commitment = Hash::new(b"usage::commitment");
-        let proof = vec![0xAB, 0xCD];
-        let usage = RecordKaigiUsage {
-            call_id: call_id.clone(),
-            duration_ms: 60_000,
-            billed_gas: 512,
-            usage_commitment: Some(usage_commitment),
-            proof: Some(proof),
-        };
-        let instruction: InstructionBox = Box::new(usage).into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi usage instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi usage instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn report_kaigi_relay_health_instruction_json_roundtrip() {
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let relay_id = sample_account("wonderland");
-        let report = ReportKaigiRelayHealth {
-            call_id: call_id.clone(),
-            relay_id: relay_id.clone(),
-            status: KaigiRelayHealthStatus::Degraded,
-            reported_at_ms: 1_701_123_456_789,
-            notes: Some("latency spike observed".to_owned()),
-        };
-        let instruction: InstructionBox = Box::new(report).into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize Kaigi relay health instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed = value_to_instruction(json_value.clone())
-            .expect("deserialize Kaigi relay health instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn set_kaigi_relay_manifest_instruction_json_roundtrip() {
-        let call_id = sample_kaigi_id("wonderland", "weekly-sync");
-        let relay = sample_account("wonderland");
-        let manifest = KaigiRelayManifest {
-            hops: vec![KaigiRelayHop {
-                relay_id: relay,
-                hpke_public_key: vec![0x10, 0x11, 0x12],
-                weight: 3,
-            }],
-            expiry_ms: 1_700_111_000_000,
-        };
-        let instruction: InstructionBox = Box::new(SetKaigiRelayManifest {
-            call_id: call_id.clone(),
-            relay_manifest: Some(manifest),
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi manifest instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed = value_to_instruction(json_value.clone())
-            .expect("deserialize Kaigi manifest instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn register_kaigi_relay_instruction_json_roundtrip() {
-        let relay = sample_account("wonderland");
-        let instruction: InstructionBox = Box::new(RegisterKaigiRelay {
-            relay: KaigiRelayRegistration {
-                relay_id: relay,
-                hpke_public_key: vec![0xAA, 0xBB, 0xCC, 0xDD],
-                bandwidth_class: 9,
-            },
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize Kaigi relay instruction");
-        let outer = json_value
-            .as_object()
-            .expect("instruction JSON should be an object");
-        assert!(outer.contains_key("Kaigi"));
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize Kaigi relay instruction");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn governance_propose_deploy_contract_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(ProposeDeployContract {
-            contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-                .parse()
-                .expect("contract address"),
-            code_hash_hex: "aa".repeat(32),
-            abi_hash_hex: "bb".repeat(32),
-            abi_version: "1".to_owned(),
-            window: Some(AtWindow {
-                lower: 10,
-                upper: 20,
-            }),
-            mode: Some(VotingMode::Plain),
-            manifest_provenance: None,
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize governance instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("ProposeDeployContract"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize governance instruction");
-        assert_eq!(reconstructed, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0082, "lib.rs", "governance_propose_deploy_contract_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e90eb610c8b2bdcb1cc94872f52435029cf4bd5683b6e18091cfdfd0a7010cde", "04dc100658028567c498cf4877dce9a6c1790b66ff8cc535e71ef66cf557ab6a", "2e277d701a1e9068f473244314e37aa6f97af192f26a78e6ea89bb1d304145fe", 2 => { let instruction: InstructionBox = Box::new(ProposeDeployContract { contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw" .parse() .expect("contract address"), code_hash_hex: "aa".repeat(32), abi_hash_hex: "bb".repeat(32), abi_version: "1".to_owned(), window: Some(AtWindow { lower: 10, upper: 20, }), mode: Some(VotingMode::Plain), manifest_provenance: None, }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize governance instruction"); assert!( json_value .as_object() .and_then(|map| map.get("ProposeDeployContract")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize governance instruction"); assert_eq!(reconstructed, instruction); });
 
     fn validation_fee_account(seed: u8) -> AccountId {
         let keypair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -17634,882 +14675,71 @@ seiyaku Privacy {
         );
     }
 
-    #[test]
-    fn validation_fee_policy_instruction_roundtrips_without_payout() {
-        assert_validation_fee_policy_instruction_roundtrip(
-            validation_fee_policy_fixture(None),
-            None,
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0083, "lib.rs", "validation_fee_policy_instruction_roundtrips_without_payout", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c5a02fd10136b1bcc8df998fc2ad0bad8dee7afe9e41e4fc9921dd9eae27f06a", "bfcec971347b1ef1e70c9c53dace96ce4960f06df5d4dd2ac9efe3993e714be1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_validation_fee_policy_instruction_roundtrip( validation_fee_policy_fixture(None), None, ); });
 
-    #[test]
-    fn validation_fee_policy_instruction_roundtrips_with_payout_and_even_hashes() {
-        assert_validation_fee_policy_instruction_roundtrip(
-            validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture())),
-            Some([0x56; 32]),
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0084, "lib.rs", "validation_fee_policy_instruction_roundtrips_with_payout_and_even_hashes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "450cc0c63c6507be6bd4a2028b6384cb7626ea35280a8cebf4616c48649af374", "dd3a5ffb047b0cd9a1ba0e1fdd1176c8fe04f268c74c3236204849a45bb4c50b", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_validation_fee_policy_instruction_roundtrip( validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture())), Some([0x56; 32]), ); });
 
-    #[test]
-    fn validation_fee_policy_instruction_json_rejects_unknown_and_legacy_fields() {
-        let instruction: InstructionBox = ProposeValidationFeePolicy {
-            policy: validation_fee_policy_fixture(None),
-            payout_lifecycle_proposal_id: None,
-            plain_electorate_rules: validation_fee_plain_electorate_rules_fixture(),
-            referendum_window: Some(AtWindow {
-                lower: 100,
-                upper: 140,
-            }),
-            mode: Some(VotingMode::Plain),
-        }
-        .into();
-        let mut value =
-            instruction_to_json_value(&instruction).expect("validation-fee instruction JSON");
-        value
-            .get_mut("ProposeValidationFeePolicy")
-            .and_then(json::Value::as_object_mut)
-            .expect("validation-fee instruction fields")
-            .insert("window".to_owned(), json::Value::Null);
-        let error = value_to_instruction(value).expect_err("legacy window alias must be rejected");
-        assert!(error.reason.contains("must contain exactly"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0085, "lib.rs", "validation_fee_policy_instruction_json_rejects_unknown_and_legacy_fields", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3bc4032756814c5374109a79b0503037b120cc14a880dc7797423e43e3a4e6b0", "d722e8bf4d03f6f43e90c60f0d06bac9f11c63177c737df1d82cc8acaabdf3ed", "5fd2db43202c9bd2ba251d9366a7a0d813aafaa96c1f8efece7916f5b2f2aa8a", 2 => { let instruction: InstructionBox = ProposeValidationFeePolicy { policy: validation_fee_policy_fixture(None), payout_lifecycle_proposal_id: None, plain_electorate_rules: validation_fee_plain_electorate_rules_fixture(), referendum_window: Some(AtWindow { lower: 100, upper: 140, }), mode: Some(VotingMode::Plain), } .into(); let mut value = instruction_to_json_value(&instruction).expect("validation-fee instruction JSON"); value .get_mut("ProposeValidationFeePolicy") .and_then(json::Value::as_object_mut) .expect("validation-fee instruction fields") .insert("window".to_owned(), json::Value::Null); let error = value_to_instruction(value).expect_err("legacy window alias must be rejected"); assert!(error.reason.contains("must contain exactly")); let mut value = instruction_to_json_value(&instruction).expect("validation-fee instruction JSON"); let policy = value .get_mut("ProposeValidationFeePolicy") .and_then(|value| value.get_mut("policy")) .and_then(json::Value::as_object_mut) .expect("validation-fee policy fields"); policy.remove("network_id"); policy.insert( "chain_id".to_owned(), json::Value::String("legacy".to_owned()), ); policy.insert( "genesis_hash".to_owned(), json::Value::String("13".repeat(32)), ); let error = value_to_instruction(value).expect_err("legacy dual identity fields must be rejected"); assert!(error.reason.contains("must contain exactly")); });
 
-        let mut value =
-            instruction_to_json_value(&instruction).expect("validation-fee instruction JSON");
-        let policy = value
-            .get_mut("ProposeValidationFeePolicy")
-            .and_then(|value| value.get_mut("policy"))
-            .and_then(json::Value::as_object_mut)
-            .expect("validation-fee policy fields");
-        policy.remove("network_id");
-        policy.insert(
-            "chain_id".to_owned(),
-            json::Value::String("legacy".to_owned()),
-        );
-        policy.insert(
-            "genesis_hash".to_owned(),
-            json::Value::String("13".repeat(32)),
-        );
-        let error =
-            value_to_instruction(value).expect_err("legacy dual identity fields must be rejected");
-        assert!(error.reason.contains("must contain exactly"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0086, "lib.rs", "validation_fee_policy_proposal_fingerprint_matches_native_kind", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9ea8fbf3f9b1759aab14a9ee0edc8152fab47eb7063b14abd63aa9d0a1d81356", "e17e9d52cddb3d03b7d7905f37da725aa1a2502e31e89ba0c2823a68d3d0030b", "96574882b1695d83ab7dce6152cc06c591a52581b0d521558bc338ee60444b9a", 1 => { for (policy, payout_lifecycle_proposal_id) in [ (validation_fee_policy_fixture(None), None), ( validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture())), Some([0x56; 32]), ), ] { let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture(); let expected = ProposalKind::ValidationFeePolicy(ValidationFeePolicyProposal { policy: policy.clone(), payout_lifecycle_proposal_id, plain_electorate_rules: plain_electorate_rules.clone(), }) .fingerprint(); let policy_json = json::to_json(&policy).expect("validation-fee policy JSON"); let rules_json = json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"); let actual = validation_fee_policy_proposal_fingerprint_v1( policy_json, payout_lifecycle_proposal_id.map(|id| Uint8Array::from(id.to_vec())), rules_json, ) .expect("validation-fee policy fingerprint"); assert_eq!(actual.as_ref(), expected); } });
 
-    #[test]
-    fn validation_fee_policy_proposal_fingerprint_matches_native_kind() {
-        for (policy, payout_lifecycle_proposal_id) in [
-            (validation_fee_policy_fixture(None), None),
-            (
-                validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture())),
-                Some([0x56; 32]),
-            ),
-        ] {
-            let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture();
-            let expected = ProposalKind::ValidationFeePolicy(ValidationFeePolicyProposal {
-                policy: policy.clone(),
-                payout_lifecycle_proposal_id,
-                plain_electorate_rules: plain_electorate_rules.clone(),
-            })
-            .fingerprint();
-            let policy_json = json::to_json(&policy).expect("validation-fee policy JSON");
-            let rules_json =
-                json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON");
-            let actual = validation_fee_policy_proposal_fingerprint_v1(
-                policy_json,
-                payout_lifecycle_proposal_id.map(|id| Uint8Array::from(id.to_vec())),
-                rules_json,
-            )
-            .expect("validation-fee policy fingerprint");
-            assert_eq!(actual.as_ref(), expected);
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0087, "lib.rs", "validation_fee_payout_lifecycle_proposal_fingerprint_matches_native_kind", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "11b7b9b3ce99e7ba7d491d99a59cb07ea08258229233e14af8ae18ba5d4842eb", "035b8747f1d72ab9ee399cd1b1aeb57450257f336db65f88678caeba86c957a0", "96574882b1695d83ab7dce6152cc06c591a52581b0d521558bc338ee60444b9a", 1 => { let payout_binding = validation_fee_payout_binding_fixture(); let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture(); let expected = ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal { payout_binding: payout_binding.clone(), plain_electorate_rules: plain_electorate_rules.clone(), }) .fingerprint(); let actual = validation_fee_payout_lifecycle_proposal_fingerprint_v1( json::to_json(&payout_binding).expect("validation-fee payout binding JSON"), json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"), ) .expect("validation-fee payout lifecycle fingerprint"); assert_eq!(actual.as_ref(), expected); });
 
-    #[test]
-    fn validation_fee_payout_lifecycle_proposal_fingerprint_matches_native_kind() {
-        let payout_binding = validation_fee_payout_binding_fixture();
-        let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture();
-        let expected =
-            ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal {
-                payout_binding: payout_binding.clone(),
-                plain_electorate_rules: plain_electorate_rules.clone(),
-            })
-            .fingerprint();
-        let actual = validation_fee_payout_lifecycle_proposal_fingerprint_v1(
-            json::to_json(&payout_binding).expect("validation-fee payout binding JSON"),
-            json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"),
-        )
-        .expect("validation-fee payout lifecycle fingerprint");
-        assert_eq!(actual.as_ref(), expected);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0088, "lib.rs", "validation_fee_proposal_fingerprints_match_wallet_release_vectors", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ca7989183aea3d2409ecc8a09b4bd25e423c06c73fcd40b331a65ea28dd04c7e", "01af09f5b4700d824f124c6fa827ea0da5661f24a283cba52eb9efb8c45a50c1", "a43efce907b676af3424287c3d43786ad7f9c446e28135422ed7fcac235a7a70", 2 => { let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture(); let policy = validation_fee_policy_fixture(None); let policy_fingerprint = validation_fee_policy_proposal_fingerprint_v1( json::to_json(&policy).expect("validation-fee policy JSON"), None, json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"), ) .expect("validation-fee policy fingerprint"); assert_eq!( hex::encode(policy_fingerprint.as_ref()), "85ecc42a75d3e0da96349b75f0c1ccd1ffb6dff2334486b67edb39f7a86f6a90" ); let payout_binding = validation_fee_payout_binding_fixture(); let payout_fingerprint = validation_fee_payout_lifecycle_proposal_fingerprint_v1( json::to_json(&payout_binding).expect("validation-fee payout binding JSON"), json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"), ) .expect("validation-fee payout lifecycle fingerprint"); assert_eq!( hex::encode(payout_fingerprint.as_ref()), "fa1e71c8bec0601d590038626c2a8d3a4b2350f5dd23f76b0a2dfdbbf9e5a84b" ); });
 
-    #[test]
-    fn validation_fee_proposal_fingerprints_match_wallet_release_vectors() {
-        let plain_electorate_rules = validation_fee_plain_electorate_rules_fixture();
-        let policy = validation_fee_policy_fixture(None);
-        let policy_fingerprint = validation_fee_policy_proposal_fingerprint_v1(
-            json::to_json(&policy).expect("validation-fee policy JSON"),
-            None,
-            json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"),
-        )
-        .expect("validation-fee policy fingerprint");
-        assert_eq!(
-            hex::encode(policy_fingerprint.as_ref()),
-            "85ecc42a75d3e0da96349b75f0c1ccd1ffb6dff2334486b67edb39f7a86f6a90"
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0089, "lib.rs", "validation_fee_policy_proposal_fingerprint_rejects_unknown_policy_fields", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d844dfe0f4a8ca4d8ae18462ecaf698756a648a730fe54558c7b489036da9ad1", "ac3b6ccf91d1f5a7528f150f4e3112fd660db23e05f1fc820a71ef223754a509", "f56f548445ec741052433826db87ffb0d2bf226936795579d793e169dbeeb030", 1 => { let policy = validation_fee_policy_fixture(None); let mut value = json::to_value(&policy).expect("validation-fee policy JSON"); value .as_object_mut() .expect("validation-fee policy fields") .insert( "fee_asset_id".to_owned(), json::Value::String("legacy".to_owned()), ); let result = validation_fee_policy_proposal_fingerprint_v1( json::to_json(&value).expect("legacy validation-fee policy JSON"), None, json::to_json(&validation_fee_plain_electorate_rules_fixture()) .expect("plain electorate rules JSON"), ); let error = match result { Ok(_) => panic!("legacy policy alias must be rejected"), Err(error) => error, }; assert!(error.reason.contains("must contain exactly")); });
 
-        let payout_binding = validation_fee_payout_binding_fixture();
-        let payout_fingerprint = validation_fee_payout_lifecycle_proposal_fingerprint_v1(
-            json::to_json(&payout_binding).expect("validation-fee payout binding JSON"),
-            json::to_json(&plain_electorate_rules).expect("plain electorate rules JSON"),
-        )
-        .expect("validation-fee payout lifecycle fingerprint");
-        assert_eq!(
-            hex::encode(payout_fingerprint.as_ref()),
-            "fa1e71c8bec0601d590038626c2a8d3a4b2350f5dd23f76b0a2dfdbbf9e5a84b"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0090, "lib.rs", "validation_fee_policy_proposal_fingerprint_rejects_wrong_contract_subject", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "61cac03a8d813bf80d046311398c38c6add2e917fb3aabebd3d238b46d93b0bc", "a561d3411d7596513ecb9b682a69373bd93524d7a51c0235b7de068accd20f03", "e68dcd5bd355ff80e0773145e9361940348a00384cba65270a7b39be429133c1", 1 => { let mut policy = validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture())); policy.treasury_account_id = validation_fee_account(9); let result = validation_fee_policy_proposal_fingerprint_v1( json::to_json(&policy).expect("mismatched validation-fee policy JSON"), Some(Uint8Array::from(vec![0x56; 32])), json::to_json(&validation_fee_plain_electorate_rules_fixture()) .expect("plain electorate rules JSON"), ); let error = match result { Ok(_) => panic!("mismatched payout contract subject must be rejected"), Err(error) => error, }; assert!( error .reason .contains("contract subject must equal the policy treasury") ); });
 
-    #[test]
-    fn validation_fee_policy_proposal_fingerprint_rejects_unknown_policy_fields() {
-        let policy = validation_fee_policy_fixture(None);
-        let mut value = json::to_value(&policy).expect("validation-fee policy JSON");
-        value
-            .as_object_mut()
-            .expect("validation-fee policy fields")
-            .insert(
-                "fee_asset_id".to_owned(),
-                json::Value::String("legacy".to_owned()),
-            );
-        let result = validation_fee_policy_proposal_fingerprint_v1(
-            json::to_json(&value).expect("legacy validation-fee policy JSON"),
-            None,
-            json::to_json(&validation_fee_plain_electorate_rules_fixture())
-                .expect("plain electorate rules JSON"),
-        );
-        let error = match result {
-            Ok(_) => panic!("legacy policy alias must be rejected"),
-            Err(error) => error,
-        };
-        assert!(error.reason.contains("must contain exactly"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0091, "lib.rs", "validation_fee_proposal_fingerprints_reject_non_exact_plain_rules", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "46fb256826a98437b31262ffc1f93b6b55500e4371f9f4f04acd9e1a68d669e4", "b0fb3d3c95a256a39245ab41704d156398d1eab0ca6e4767b4dfdcb5a47d5063", "f56f548445ec741052433826db87ffb0d2bf226936795579d793e169dbeeb030", 1 => { let rules = validation_fee_plain_electorate_rules_fixture(); let mut value = json::to_value(&rules).expect("plain electorate rules JSON"); value .as_object_mut() .expect("plain electorate rules fields") .insert( "voting_mode".to_owned(), json::Value::String("Plain".to_owned()), ); let result = validation_fee_policy_proposal_fingerprint_v1( json::to_json(&validation_fee_policy_fixture(None)) .expect("validation-fee policy JSON"), None, json::to_json(&value).expect("legacy plain electorate rules JSON"), ); let error = match result { Ok(_) => panic!("unknown plain electorate rule fields must fail closed"), Err(error) => error, }; assert!(error.reason.contains("must contain exactly")); });
 
-    #[test]
-    fn validation_fee_policy_proposal_fingerprint_rejects_wrong_contract_subject() {
-        let mut policy =
-            validation_fee_policy_fixture(Some(validation_fee_payout_binding_fixture()));
-        policy.treasury_account_id = validation_fee_account(9);
-        let result = validation_fee_policy_proposal_fingerprint_v1(
-            json::to_json(&policy).expect("mismatched validation-fee policy JSON"),
-            Some(Uint8Array::from(vec![0x56; 32])),
-            json::to_json(&validation_fee_plain_electorate_rules_fixture())
-                .expect("plain electorate rules JSON"),
-        );
-        let error = match result {
-            Ok(_) => panic!("mismatched payout contract subject must be rejected"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .reason
-                .contains("contract subject must equal the policy treasury")
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0092, "lib.rs", "validation_fee_payout_lifecycle_fingerprint_rejects_invalid_binding", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bc988db8ab48d624b6e71bc84da1c8049d74c180fb484283116c1c8d1e6a030a", "d6193cbbb629cc8496b517cd117a7e2e1f54f7a64490c2a087843203b94dedb1", "c338e85e15df95545d17162484011516665b58492e9f67edb97fbd1a92b86de6", 1 => { let mut payout_binding = validation_fee_payout_binding_fixture(); payout_binding.code_hash = [0; 32]; let result = validation_fee_payout_lifecycle_proposal_fingerprint_v1( json::to_json(&payout_binding).expect("validation-fee payout binding JSON"), json::to_json(&validation_fee_plain_electorate_rules_fixture()) .expect("plain electorate rules JSON"), ); let error = match result { Ok(_) => panic!("invalid payout binding must fail closed"), Err(error) => error, }; assert!(error.reason.contains("code hash must be non-zero")); });
 
-    #[test]
-    fn validation_fee_proposal_fingerprints_reject_non_exact_plain_rules() {
-        let rules = validation_fee_plain_electorate_rules_fixture();
-        let mut value = json::to_value(&rules).expect("plain electorate rules JSON");
-        value
-            .as_object_mut()
-            .expect("plain electorate rules fields")
-            .insert(
-                "voting_mode".to_owned(),
-                json::Value::String("Plain".to_owned()),
-            );
-        let result = validation_fee_policy_proposal_fingerprint_v1(
-            json::to_json(&validation_fee_policy_fixture(None))
-                .expect("validation-fee policy JSON"),
-            None,
-            json::to_json(&value).expect("legacy plain electorate rules JSON"),
-        );
-        let error = match result {
-            Ok(_) => panic!("unknown plain electorate rule fields must fail closed"),
-            Err(error) => error,
-        };
-        assert!(error.reason.contains("must contain exactly"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0093, "lib.rs", "retired_sccp_route_manifest_instructions_are_rejected", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "363be4301657df72b897390b87104dd588ec3b79f93116108fc7fd52553ce527", "a217dec132d718ac4619959cf9c7a311b962203ab0752337916872bd5b1680c8", "40efb1ee9d7ea00fcd4d529e2d07c831f8137482b35423149806a77a90cad975", 1 => { for retired in ["UpsertSccpRouteManifest", "RemoveSccpRouteManifest"] { let value = json::Value::Object(json::Map::from_iter([( retired.to_owned(), json::Value::Object(json::Map::new()), )])); let error = value_to_instruction(value) .expect_err("retired SCCP route-manifest instruction must not decode"); assert!( error.reason.contains("unsupported instruction"), "unexpected rejection for {retired}: {}", error.reason ); } });
 
-    #[test]
-    fn validation_fee_payout_lifecycle_fingerprint_rejects_invalid_binding() {
-        let mut payout_binding = validation_fee_payout_binding_fixture();
-        payout_binding.code_hash = [0; 32];
-        let result = validation_fee_payout_lifecycle_proposal_fingerprint_v1(
-            json::to_json(&payout_binding).expect("validation-fee payout binding JSON"),
-            json::to_json(&validation_fee_plain_electorate_rules_fixture())
-                .expect("plain electorate rules JSON"),
-        );
-        let error = match result {
-            Ok(_) => panic!("invalid payout binding must fail closed"),
-            Err(error) => error,
-        };
-        assert!(error.reason.contains("code hash must be non-zero"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0094, "lib.rs", "retired_sns_mutation_instructions_are_rejected", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "13ea6da628e34f89edd5cab71a30f35d7e671fb2e945bbf7ebf10cdb2ab61db5", "7650c7641c861b1dc6d4804adf22954c8dbf6cce5ae9b8bc56e0d894dda2bf6b", "40efb1ee9d7ea00fcd4d529e2d07c831f8137482b35423149806a77a90cad975", 1 => { for retired in [ "RegisterSnsName", "RenewSnsName", "TransferSnsName", "UpdateSnsNameControllers", "FreezeSnsName", "UnfreezeSnsName", ] { let value = json::Value::Object(json::Map::from_iter([( retired.to_owned(), json::Value::Object(json::Map::new()), )])); let error = value_to_instruction(value) .expect_err("retired SNS mutation instruction must not decode"); assert!( error.reason.contains("unsupported instruction"), "unexpected rejection for {retired}: {}", error.reason ); } });
 
-    #[test]
-    fn retired_sccp_route_manifest_instructions_are_rejected() {
-        for retired in ["UpsertSccpRouteManifest", "RemoveSccpRouteManifest"] {
-            let value = json::Value::Object(json::Map::from_iter([(
-                retired.to_owned(),
-                json::Value::Object(json::Map::new()),
-            )]));
-            let error = value_to_instruction(value)
-                .expect_err("retired SCCP route-manifest instruction must not decode");
-            assert!(
-                error.reason.contains("unsupported instruction"),
-                "unexpected rejection for {retired}: {}",
-                error.reason
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0095, "lib.rs", "governance_cast_zk_ballot_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4852819eaa8a2ee21bc756d4c509cb0c01082d9de8d69422bc271a575773db8d", "7859cddc18372a3cc5f08b1720e99a078255b40440c2a901dc79357b88ae5d60", "faab6b888cd18ba45663594f6393daad16a3b8366ac7d804ec5fbbaff75ada0c", 2 => { let instruction: InstructionBox = Box::new(CastZkBallot { election_id: "ref-1".to_owned(), proof_b64: STANDARD.encode([0x01, 0x02, 0x03]), public_inputs_json: r#"{"tally":"aye"}"#.to_owned(), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize CastZkBallot instruction"); assert!( json_value .as_object() .and_then(|map| map.get("CastZkBallot")) .is_some() ); let reconstructed = value_to_instruction(json_value).expect("deserialize CastZkBallot"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn retired_sns_mutation_instructions_are_rejected() {
-        for retired in [
-            "RegisterSnsName",
-            "RenewSnsName",
-            "TransferSnsName",
-            "UpdateSnsNameControllers",
-            "FreezeSnsName",
-            "UnfreezeSnsName",
-        ] {
-            let value = json::Value::Object(json::Map::from_iter([(
-                retired.to_owned(),
-                json::Value::Object(json::Map::new()),
-            )]));
-            let error = value_to_instruction(value)
-                .expect_err("retired SNS mutation instruction must not decode");
-            assert!(
-                error.reason.contains("unsupported instruction"),
-                "unexpected rejection for {retired}: {}",
-                error.reason
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0096, "lib.rs", "governance_selectors_are_canonical_at_instruction_construction", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f315e6ece31f174761e08dc10dbe667f1cd8a031eb06d86a61e25bc0bfff4c7", "22b0d9622135da7f26d33248000aa77e8000d52508dcbf61f37707a40f4fd81e", "222a56b3ebd0e08c901b1a1063c24c4973e5ff326805a6e92fdb38377ead2e39", 2 => { const VARIANTS: [&str; 6] = [ "CastZkBallot", "CastPlainBallot", "FinalizeReferendum", "CreateElection", "SubmitBallot", "FinalizeElection", ]; let maximum = "a".repeat(128); for selector in ["a", maximum.as_str()] { for variant in VARIANTS { let value = governance_selector_instruction_json(variant, selector); validate_governance_instruction_selectors(&value).unwrap_or_else(|error| { panic!( "valid {variant} selector of length {} was rejected: {}", selector.len(), error.reason ) }); } } let overlong = "a".repeat(129); for (case, selector) in [ ("empty", ""), ("dot", "."), ("leading dot", ".hidden"), ("slash", "a/b"), ("percent", "a%2Fb"), ("whitespace", "a b"), ("control", "a\0b"), ("Unicode", "投票"), ("129 bytes", overlong.as_str()), ] { for variant in VARIANTS { let error = value_to_instruction(governance_selector_instruction_json(variant, selector)) .expect_err( "noncanonical selector must fail before instruction construction", ); assert_eq!(error.status, napi::Status::InvalidArg); assert!( error .reason .contains("must be 1-128 RFC 3986 unreserved ASCII characters"), "unexpected {variant} {case} rejection: {}", error.reason ); } } });
 
-    #[test]
-    fn governance_cast_zk_ballot_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(CastZkBallot {
-            election_id: "ref-1".to_owned(),
-            proof_b64: STANDARD.encode([0x01, 0x02, 0x03]),
-            public_inputs_json: r#"{"tally":"aye"}"#.to_owned(),
-        })
-        .into_instruction_box();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0097, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_deprecated_keys", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "16f160000b0e0be002dc9cf472b37431f803d7904a3c78f2c2b556783de2483a", "03f9b347fee9bc9c6fe5f7d56e4a420512420b8bf50f67e6f283555af7cb5290", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); let owner = canonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01, 0x02])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String(format!( r#"{{"owner":"{owner}","amount":"10","durationBlocks":64}}"# )), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize CastZkBallot instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("CastZkBallot"))
-                .is_some()
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0098, "lib.rs", "governance_cast_zk_ballot_public_inputs_canonicalizes_hex_hints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "079efb835e4830a5926e84f975b3ceeb4dab448629bc6980cf8edc6e3095a636", "2aa517015b97dc8ba9cff0619a5e9c2cd260d1e46cefb6b942554e9c1579d269", "9b0e141808b4bb0977aa21c0ca1fb15342ae1bc420549cf2632a17fc06334167", 2 => { let mut inner = json::Map::new(); let owner = canonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01, 0x02])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String( format!( r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"root_hint":"0x{}","nullifier":"blake2b32:{}"}}"#, "Aa".repeat(32), "BB".repeat(32) ), ), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); let instruction = value_to_instruction(json::Value::Object(outer)).expect("deserialize CastZkBallot"); let ballot = instruction .as_any() .downcast_ref::<CastZkBallot>() .expect("CastZkBallot"); let parsed: json::Value = json::from_str(&ballot.public_inputs_json).expect("parse public inputs"); let root_hint = parsed .get("root_hint") .and_then(json::Value::as_str) .expect("root_hint"); let nullifier = parsed .get("nullifier") .and_then(json::Value::as_str) .expect("nullifier"); assert_eq!(root_hint, "aa".repeat(32)); assert_eq!(nullifier, "bb".repeat(32)); });
 
-        let reconstructed = value_to_instruction(json_value).expect("deserialize CastZkBallot");
-        assert_eq!(reconstructed, instruction);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0099, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_noncanonical_owner", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2015fa4bb35eb5e9fd8b30e7ac503603706ac60c0280480fbd5e0620e465356e", "edd36da4886354380708b0f076ee70dbc84ce7537651762f8e417e86608d3033", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); let owner = noncanonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String(format!( r#"{{"owner":"{owner}","amount":"10","duration_blocks":64}}"# )), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-    #[test]
-    fn governance_selectors_are_canonical_at_instruction_construction() {
-        const VARIANTS: [&str; 6] = [
-            "CastZkBallot",
-            "CastPlainBallot",
-            "FinalizeReferendum",
-            "CreateElection",
-            "SubmitBallot",
-            "FinalizeElection",
-        ];
-        let maximum = "a".repeat(128);
-        for selector in ["a", maximum.as_str()] {
-            for variant in VARIANTS {
-                let value = governance_selector_instruction_json(variant, selector);
-                validate_governance_instruction_selectors(&value).unwrap_or_else(|error| {
-                    panic!(
-                        "valid {variant} selector of length {} was rejected: {}",
-                        selector.len(),
-                        error.reason
-                    )
-                });
-            }
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0100, "lib.rs", "governance_cast_zk_ballot_public_inputs_accepts_fractional_and_wide_quantity_hints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "80b856c738cde3d6a173640e2ab28a06f8e802c6b903dcfdba3d9a59159d18c0", "d8be72729d3caeb580a66a4cade69d9db5fc8af334506ba92a6d339071ea067e", "9648a029400062a9351bc142d39239f57c4874f438b1768588e00b22c6199b90", 1 => { let owner = canonical_owner_literal("wonderland"); let wide = "340282366920938463463374607431768211456.25"; for amount in ["1.25", wide] { let mut value = norito_json!({ "owner": owner, "amount": amount, "duration_blocks": 64, }); normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json") .expect("canonical Quantity lock hint must normalize"); assert_eq!( value.get("amount").and_then(json::Value::as_str), Some(amount) ); } });
 
-        let overlong = "a".repeat(129);
-        for (case, selector) in [
-            ("empty", ""),
-            ("dot", "."),
-            ("leading dot", ".hidden"),
-            ("slash", "a/b"),
-            ("percent", "a%2Fb"),
-            ("whitespace", "a b"),
-            ("control", "a\0b"),
-            ("Unicode", "投票"),
-            ("129 bytes", overlong.as_str()),
-        ] {
-            for variant in VARIANTS {
-                let error =
-                    value_to_instruction(governance_selector_instruction_json(variant, selector))
-                        .expect_err(
-                            "noncanonical selector must fail before instruction construction",
-                        );
-                assert_eq!(error.status, napi::Status::InvalidArg);
-                assert!(
-                    error
-                        .reason
-                        .contains("must be 1-128 RFC 3986 unreserved ASCII characters"),
-                    "unexpected {variant} {case} rejection: {}",
-                    error.reason
-                );
-            }
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0101, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_invalid_quantity_hints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "88fa9932db4c6e76e4dbb88aaea01d6dbbaa6ebcb2463a54cc12f71c2328cf33", "de216170c67824ff56f620f89e559abdaf9ef1f48d302c5a0b39d0323bf16329", "a25ddc8416c7a425f90682f2a0bbd81e895d67e17736cfb490f1ad668a54d759", 1 => { let owner = canonical_owner_literal("wonderland"); let oversized = format!("1{}", "0".repeat(200)); let invalid = [ ("negative", json::Value::String("-1".to_owned())), ("leading zero", json::Value::String("01".to_owned())), ( "trailing fractional zero", json::Value::String("1.0".to_owned()), ), ("explicit plus", json::Value::String("+1".to_owned())), ("leading whitespace", json::Value::String(" 1".to_owned())), ("trailing whitespace", json::Value::String("1 ".to_owned())), ("exponent", json::Value::String("1e3".to_owned())), ("overflow", json::Value::String(oversized)), ( "number", json::from_str::<json::Value>("1").expect("JSON number"), ), ("boolean", json::Value::Bool(true)), ("array", json::Value::Array(Vec::new())), ("object", json::Value::Object(json::Map::new())), ]; for (case, amount) in invalid { let mut map = json::Map::new(); map.insert("owner".to_owned(), json::Value::String(owner.clone())); map.insert("amount".to_owned(), amount); map.insert( "duration_blocks".to_owned(), json::from_str::<json::Value>("64").expect("JSON number"), ); let mut value = json::Value::Object(map); let error = normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json") .expect_err("invalid Quantity lock hint must be rejected"); assert!( error.reason.contains(".amount"), "unexpected {case} rejection: {}", error.reason ); } });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_deprecated_keys() {
-        let mut inner = json::Map::new();
-        let owner = canonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01, 0x02])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(format!(
-                r#"{{"owner":"{owner}","amount":"10","durationBlocks":64}}"#
-            )),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0102, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_partial_hints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8610aca79aabfb09d5865c82da6b8e9f57a85f8e6ef2b55094be48fad0952b3e", "9d0d4bcce6f807dfb0a3bc6639a8c295a9c509d9fe3bafc6cc9874c9b7d3f15b", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); let owner = canonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String(format!(r#"{{"owner":"{owner}"}}"#)), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0103, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_deprecated_aliases", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8d9ccdb2fd94f3c452042709b6db66d6fadc0aa36240824ecf172615e49ac11e", "4a320e494faa4ca582ca033604df033cdca512583073c7680050787bf1fd8d45", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); let owner = canonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String(format!( r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"rootHint":"aa"}}"# )), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_canonicalizes_hex_hints() {
-        let mut inner = json::Map::new();
-        let owner = canonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01, 0x02])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(
-                format!(
-                    r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"root_hint":"0x{}","nullifier":"blake2b32:{}"}}"#,
-                    "Aa".repeat(32),
-                    "BB".repeat(32)
-                ),
-            ),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0104, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_invalid_hex", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "64caae84e6571560fdf10036e545b626fb24ec93ab908017538600fba5c9e374", "c37e349243b1f73ff0592a12684204b74ac3e511676d9e89fc426b3f4a9bc94c", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); let owner = canonical_owner_literal("wonderland"); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String(format!( r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"root_hint":"not-hex"}}"# )), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-        let instruction =
-            value_to_instruction(json::Value::Object(outer)).expect("deserialize CastZkBallot");
-        let ballot = instruction
-            .as_any()
-            .downcast_ref::<CastZkBallot>()
-            .expect("CastZkBallot");
-        let parsed: json::Value =
-            json::from_str(&ballot.public_inputs_json).expect("parse public inputs");
-        let root_hint = parsed
-            .get("root_hint")
-            .and_then(json::Value::as_str)
-            .expect("root_hint");
-        let nullifier = parsed
-            .get("nullifier")
-            .and_then(json::Value::as_str)
-            .expect("nullifier");
-        assert_eq!(root_hint, "aa".repeat(32));
-        assert_eq!(nullifier, "bb".repeat(32));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0105, "lib.rs", "governance_cast_zk_ballot_public_inputs_rejects_non_object_json", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "71b70d85a06807878f6cd1bffb182fee4f2a40d1faa56eb3595f209cbb66d1f9", "04cdc94aeb9bed85b8fb963c2abc2a675c677b22f9f8a89c4955e248e0a6dfe7", "2ef4743cb97a9e14e22bf6d44d71fc42bfa5add87965b2017694bdab59375030", 1 => { let mut inner = json::Map::new(); inner.insert( "election_id".to_owned(), json::Value::String("ref-1".to_owned()), ); inner.insert( "proof_b64".to_owned(), json::Value::String(BASE64.encode([0x01])), ); inner.insert( "public_inputs_json".to_owned(), json::Value::String("[1,2]".to_owned()), ); let mut outer = json::Map::new(); outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner)); assert!(value_to_instruction(json::Value::Object(outer)).is_err()); });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_noncanonical_owner() {
-        let mut inner = json::Map::new();
-        let owner = noncanonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(format!(
-                r#"{{"owner":"{owner}","amount":"10","duration_blocks":64}}"#
-            )),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0106, "lib.rs", "governance_cast_plain_ballot_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "48b291e30b2d626ef0a501172020a520b2c005b06f355408978017faf2fcdfa5", "e45557fe41c610b819935d7d637593bfb91d39835d244b5bbbfac0db8086db27", "3c0b585dfa0e5478b4801a24b091a1f09de73a84dd646f850fb008e18fa3da59", 3 => { let owner = sample_account("wonderland"); let instruction: InstructionBox = Box::new(CastPlainBallot { referendum_id: "ref-plain".to_owned(), owner: owner.clone(), amount: 1_000_u64.into(), duration_blocks: 42, direction: 1, }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize CastPlainBallot instruction"); assert!( json_value .as_object() .and_then(|map| map.get("CastPlainBallot")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize CastPlainBallot"); assert_eq!(reconstructed, instruction); let owner_json = json_value .as_object() .unwrap() .get("CastPlainBallot") .and_then(|value| value.get("owner")) .and_then(|value| value.as_str()) .expect("owner string present"); assert_eq!(owner_json, account_json_literal(&owner)); });
 
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0107, "lib.rs", "governance_cast_plain_ballot_accepts_fractional_and_wide_quantities", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9108acda771558efd3df6105a8f7b5fcaf3087044ebd107ef4838afbe40293ec", "bce47ad92f994564dbe933bfbf34199b363f3fd75b22fd8b6d21f295bfc499c0", "17d39ece7739203c1d90f1b498b61ed93d934ce91f30e24cfa681b3c1b2f62a6", 2 => { let owner = sample_account("wonderland"); let wide = "340282366920938463463374607431768211456.25"; for amount in ["1.25", wide] { let instruction = value_to_instruction(cast_plain_ballot_json( &owner, json::Value::String(amount.to_owned()), )) .expect("canonical plain-ballot Quantity must deserialize"); let ballot = instruction .as_any() .downcast_ref::<CastPlainBallot>() .expect("CastPlainBallot"); assert_eq!(ballot.amount.to_string(), amount); let encoded = instruction_to_json_value(&instruction).expect("serialize CastPlainBallot"); assert_eq!( encoded .get("CastPlainBallot") .and_then(|value| value.get("amount")) .and_then(json::Value::as_str), Some(amount) ); } });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_accepts_fractional_and_wide_quantity_hints() {
-        let owner = canonical_owner_literal("wonderland");
-        let wide = "340282366920938463463374607431768211456.25";
-        for amount in ["1.25", wide] {
-            let mut value = norito_json!({
-                "owner": owner,
-                "amount": amount,
-                "duration_blocks": 64,
-            });
-            normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json")
-                .expect("canonical Quantity lock hint must normalize");
-            assert_eq!(
-                value.get("amount").and_then(json::Value::as_str),
-                Some(amount)
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0108, "lib.rs", "governance_cast_plain_ballot_rejects_invalid_quantity_shapes_and_text", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b4f78c6e2b606862714ed42f6dece2c0bb9e357d04e1c30fb2a0789f3b82756", "e0224979cfef762e0cbed7af7e54f450a9c0a793063c06107fc68a4ae8707dcd", "820c7c2cb53c06cf32d532b8b03def623c28fa86b4bae7b71e6e62f052ecc47e", 1 => { let owner = sample_account("wonderland"); let invalid = [ ("negative", json::Value::String("-1".to_owned())), ("leading zero", json::Value::String("01".to_owned())), ( "trailing fractional zero", json::Value::String("1.0".to_owned()), ), ("explicit plus", json::Value::String("+1".to_owned())), ("whitespace", json::Value::String(" 1".to_owned())), ( "number", json::from_str::<json::Value>("1").expect("JSON number"), ), ("null", json::Value::Null), ("boolean", json::Value::Bool(true)), ("array", json::Value::Array(Vec::new())), ("object", json::Value::Object(json::Map::new())), ]; for (case, amount) in invalid { let error = value_to_instruction(cast_plain_ballot_json(&owner, amount)) .expect_err("invalid plain-ballot Quantity must be rejected"); assert!( error.reason.contains("CastPlainBallot.amount"), "unexpected {case} rejection: {}", error.reason ); } });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_invalid_quantity_hints() {
-        let owner = canonical_owner_literal("wonderland");
-        let oversized = format!("1{}", "0".repeat(200));
-        let invalid = [
-            ("negative", json::Value::String("-1".to_owned())),
-            ("leading zero", json::Value::String("01".to_owned())),
-            (
-                "trailing fractional zero",
-                json::Value::String("1.0".to_owned()),
-            ),
-            ("explicit plus", json::Value::String("+1".to_owned())),
-            ("leading whitespace", json::Value::String(" 1".to_owned())),
-            ("trailing whitespace", json::Value::String("1 ".to_owned())),
-            ("exponent", json::Value::String("1e3".to_owned())),
-            ("overflow", json::Value::String(oversized)),
-            (
-                "number",
-                json::from_str::<json::Value>("1").expect("JSON number"),
-            ),
-            ("boolean", json::Value::Bool(true)),
-            ("array", json::Value::Array(Vec::new())),
-            ("object", json::Value::Object(json::Map::new())),
-        ];
-        for (case, amount) in invalid {
-            let mut map = json::Map::new();
-            map.insert("owner".to_owned(), json::Value::String(owner.clone()));
-            map.insert("amount".to_owned(), amount);
-            map.insert(
-                "duration_blocks".to_owned(),
-                json::from_str::<json::Value>("64").expect("JSON number"),
-            );
-            let mut value = json::Value::Object(map);
-            let error =
-                normalize_zk_ballot_public_inputs(&mut value, "CastZkBallot.public_inputs_json")
-                    .expect_err("invalid Quantity lock hint must be rejected");
-            assert!(
-                error.reason.contains(".amount"),
-                "unexpected {case} rejection: {}",
-                error.reason
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0109, "lib.rs", "governance_register_citizen_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6b73b646f0ebe9a21676a530db2e1b6167f5493cc76bb46cf9055ed26a6141e7", "33ce1f822f10f8c00292e3409c5c8a88f79eaba0dcdd5f0fb27a8031cfbae912", "6af1bbe709fdcd167fcee07b4e4f9b3c93ae721bf63276c4b137b5d737060622", 3 => { let owner = sample_account("wonderland"); let instruction: InstructionBox = Box::new(RegisterCitizen { owner: owner.clone(), amount: "10000.25".parse().expect("canonical Quantity"), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize RegisterCitizen instruction"); assert!( json_value .as_object() .and_then(|map| map.get("RegisterCitizen")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize RegisterCitizen"); assert_eq!(reconstructed, instruction); let owner_json = json_value .as_object() .unwrap() .get("RegisterCitizen") .and_then(|value| value.get("owner")) .and_then(|value| value.as_str()) .expect("owner string present"); assert_eq!(owner_json, account_json_literal(&owner)); });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_partial_hints() {
-        let mut inner = json::Map::new();
-        let owner = canonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(format!(r#"{{"owner":"{owner}"}}"#)),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0110, "lib.rs", "governance_register_citizen_accepts_fractional_and_wide_quantities", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d78bddc0b4dc1fb8882861e5602c28e3345d7833d313eb63c2b7c505da8c22eb", "7aca3595a9db30e8513aa8342fcbde8f194110c5e5e8af0ea6d51cf7d31ee1d1", "fb2698f53e92d788c57e42cdcc1c12a87377fd1e6b5361be95b9d21b188a97f5", 1 => { let owner = sample_account("wonderland"); let wide = "340282366920938463463374607431768211456.25"; for amount in ["1.25", wide] { let instruction = value_to_instruction(register_citizen_json( &owner, json::Value::String(amount.to_owned()), )) .expect("canonical citizen-bond Quantity must deserialize"); let register = instruction .as_any() .downcast_ref::<RegisterCitizen>() .expect("RegisterCitizen"); assert_eq!(register.amount.to_string(), amount); } });
 
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0111, "lib.rs", "governance_register_citizen_rejects_invalid_quantity_shapes_and_text", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "de50f17659069b0d37af1f547f9230b07fa3a7deb7dba5e22619fb923750467f", "905d2b8d790e149f3061b8d7adba985e77d022c4f5c16a91ac9b5e9a72ab4b3e", "f62f3ce913f6319810cfbbc8aa5a7463d6e7f2f9dba11a5cdd9aa3dcc7c4cb14", 1 => { let owner = sample_account("wonderland"); let invalid = [ ("negative", json::Value::String("-1".to_owned())), ("leading zero", json::Value::String("01".to_owned())), ( "trailing fractional zero", json::Value::String("1.0".to_owned()), ), ("explicit plus", json::Value::String("+1".to_owned())), ("leading whitespace", json::Value::String(" 1".to_owned())), ("trailing whitespace", json::Value::String("1 ".to_owned())), ("exponent", json::Value::String("1e3".to_owned())), ( "number", json::from_str::<json::Value>("1").expect("JSON number"), ), ("null", json::Value::Null), ("boolean", json::Value::Bool(true)), ("array", json::Value::Array(Vec::new())), ("object", json::Value::Object(json::Map::new())), ]; for (case, amount) in invalid { let error = value_to_instruction(register_citizen_json(&owner, amount)) .expect_err("invalid citizen-bond Quantity must be rejected"); assert!( error.reason.contains("RegisterCitizen.amount"), "unexpected {case} rejection: {}", error.reason ); } });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_deprecated_aliases() {
-        let mut inner = json::Map::new();
-        let owner = canonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(format!(
-                r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"rootHint":"aa"}}"#
-            )),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0112, "lib.rs", "governance_enact_referendum_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c417ddf52f93669375a4e881acc1dc47b440a36989136d03ec61dcb5552d787", "78af43f1bbd9d75106563c4e54a4fd4d23d27fb5ac3a569ada4b392681173f5b", "09cbe396c29f1af2892ab03eb69d3fd67425b425f671bbc6b64582de2f1a94d6", 2 => { let instruction: InstructionBox = Box::new(EnactReferendum { referendum_id: sample_hash(0x11), preimage_hash: sample_hash(0x22), at_window: AtWindow { lower: 0, upper: 100, }, }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize EnactReferendum"); assert!( json_value .as_object() .and_then(|map| map.get("EnactReferendum")) .is_some() ); let reconstructed = value_to_instruction(json_value).expect("deserialize EnactReferendum"); assert_eq!(reconstructed, instruction); });
 
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0113, "lib.rs", "governance_finalize_referendum_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8810ec0ef355ed4d152f1e24fdfad47da4f1cf8eed16804364e6fd075f095ae7", "480b21ac1a9bb9ec6eef32ccd26b60c2bbbe2c270dd8d89d0a3bb754bbdc974b", "c7bc80ef700f4e9c72265349ab24fc0567f37b8a7c35b52a12a04528870cdfcf", 2 => { let instruction: InstructionBox = Box::new(FinalizeReferendum { referendum_id: "ref-final".to_owned(), proposal_id: sample_hash(0x33), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction).expect("serialize FinalizeReferendum"); assert!( json_value .as_object() .and_then(|map| map.get("FinalizeReferendum")) .is_some() ); let reconstructed = value_to_instruction(json_value).expect("deserialize FinalizeReferendum"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_invalid_hex() {
-        let mut inner = json::Map::new();
-        let owner = canonical_owner_literal("wonderland");
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String(format!(
-                r#"{{"owner":"{owner}","amount":"10","duration_blocks":64,"root_hint":"not-hex"}}"#
-            )),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0114, "lib.rs", "governance_persist_council_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f14123cea75efa4ccc99cac3778046d670a58f47d86a0c3b2a9768a37c9f3063", "0e453d26a3d7d13e6251d5fe867ba35f45bc253b65fd0ef8451190dceb72970a", "2f9d496d1eb6b5795581a44d3cdf2ba57de96809c1e3b714186ca743110cd111", 3 => { let member = sample_account("wonderland"); let instruction: InstructionBox = Box::new(PersistCouncilForEpoch { epoch: 10, members: vec![member.clone()], alternates: vec![member.clone()], }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction) .expect("serialize PersistCouncilForEpoch instruction"); assert!( json_value .as_object() .and_then(|map| map.get("PersistCouncilForEpoch")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize PersistCouncilForEpoch"); assert_eq!(reconstructed, instruction); let member_json = json_value .as_object() .unwrap() .get("PersistCouncilForEpoch") .and_then(|value| value.get("members")) .and_then(|value| value.as_array()) .and_then(|arr| arr.first()) .and_then(|value| value.as_str()) .expect("member string present"); assert_eq!(member_json, account_json_literal(&member)); });
 
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
-
-    #[test]
-    fn governance_cast_zk_ballot_public_inputs_rejects_non_object_json() {
-        let mut inner = json::Map::new();
-        inner.insert(
-            "election_id".to_owned(),
-            json::Value::String("ref-1".to_owned()),
-        );
-        inner.insert(
-            "proof_b64".to_owned(),
-            json::Value::String(BASE64.encode([0x01])),
-        );
-        inner.insert(
-            "public_inputs_json".to_owned(),
-            json::Value::String("[1,2]".to_owned()),
-        );
-        let mut outer = json::Map::new();
-        outer.insert("CastZkBallot".to_owned(), json::Value::Object(inner));
-
-        assert!(value_to_instruction(json::Value::Object(outer)).is_err());
-    }
-
-    #[test]
-    fn governance_cast_plain_ballot_instruction_json_roundtrip() {
-        let owner = sample_account("wonderland");
-        let instruction: InstructionBox = Box::new(CastPlainBallot {
-            referendum_id: "ref-plain".to_owned(),
-            owner: owner.clone(),
-            amount: 1_000_u64.into(),
-            duration_blocks: 42,
-            direction: 1,
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize CastPlainBallot instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("CastPlainBallot"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize CastPlainBallot");
-        assert_eq!(reconstructed, instruction);
-
-        // Ensure owner round-tripped correctly.
-        let owner_json = json_value
-            .as_object()
-            .unwrap()
-            .get("CastPlainBallot")
-            .and_then(|value| value.get("owner"))
-            .and_then(|value| value.as_str())
-            .expect("owner string present");
-        assert_eq!(owner_json, account_json_literal(&owner));
-    }
-
-    #[test]
-    fn governance_cast_plain_ballot_accepts_fractional_and_wide_quantities() {
-        let owner = sample_account("wonderland");
-        let wide = "340282366920938463463374607431768211456.25";
-        for amount in ["1.25", wide] {
-            let instruction = value_to_instruction(cast_plain_ballot_json(
-                &owner,
-                json::Value::String(amount.to_owned()),
-            ))
-            .expect("canonical plain-ballot Quantity must deserialize");
-            let ballot = instruction
-                .as_any()
-                .downcast_ref::<CastPlainBallot>()
-                .expect("CastPlainBallot");
-            assert_eq!(ballot.amount.to_string(), amount);
-
-            let encoded =
-                instruction_to_json_value(&instruction).expect("serialize CastPlainBallot");
-            assert_eq!(
-                encoded
-                    .get("CastPlainBallot")
-                    .and_then(|value| value.get("amount"))
-                    .and_then(json::Value::as_str),
-                Some(amount)
-            );
-        }
-    }
-
-    #[test]
-    fn governance_cast_plain_ballot_rejects_invalid_quantity_shapes_and_text() {
-        let owner = sample_account("wonderland");
-        let invalid = [
-            ("negative", json::Value::String("-1".to_owned())),
-            ("leading zero", json::Value::String("01".to_owned())),
-            (
-                "trailing fractional zero",
-                json::Value::String("1.0".to_owned()),
-            ),
-            ("explicit plus", json::Value::String("+1".to_owned())),
-            ("whitespace", json::Value::String(" 1".to_owned())),
-            (
-                "number",
-                json::from_str::<json::Value>("1").expect("JSON number"),
-            ),
-            ("null", json::Value::Null),
-            ("boolean", json::Value::Bool(true)),
-            ("array", json::Value::Array(Vec::new())),
-            ("object", json::Value::Object(json::Map::new())),
-        ];
-        for (case, amount) in invalid {
-            let error = value_to_instruction(cast_plain_ballot_json(&owner, amount))
-                .expect_err("invalid plain-ballot Quantity must be rejected");
-            assert!(
-                error.reason.contains("CastPlainBallot.amount"),
-                "unexpected {case} rejection: {}",
-                error.reason
-            );
-        }
-    }
-
-    #[test]
-    fn governance_register_citizen_instruction_json_roundtrip() {
-        let owner = sample_account("wonderland");
-        let instruction: InstructionBox = Box::new(RegisterCitizen {
-            owner: owner.clone(),
-            amount: "10000.25".parse().expect("canonical Quantity"),
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize RegisterCitizen instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("RegisterCitizen"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize RegisterCitizen");
-        assert_eq!(reconstructed, instruction);
-
-        let owner_json = json_value
-            .as_object()
-            .unwrap()
-            .get("RegisterCitizen")
-            .and_then(|value| value.get("owner"))
-            .and_then(|value| value.as_str())
-            .expect("owner string present");
-        assert_eq!(owner_json, account_json_literal(&owner));
-    }
-
-    #[test]
-    fn governance_register_citizen_accepts_fractional_and_wide_quantities() {
-        let owner = sample_account("wonderland");
-        let wide = "340282366920938463463374607431768211456.25";
-        for amount in ["1.25", wide] {
-            let instruction = value_to_instruction(register_citizen_json(
-                &owner,
-                json::Value::String(amount.to_owned()),
-            ))
-            .expect("canonical citizen-bond Quantity must deserialize");
-            let register = instruction
-                .as_any()
-                .downcast_ref::<RegisterCitizen>()
-                .expect("RegisterCitizen");
-            assert_eq!(register.amount.to_string(), amount);
-        }
-    }
-
-    #[test]
-    fn governance_register_citizen_rejects_invalid_quantity_shapes_and_text() {
-        let owner = sample_account("wonderland");
-        let invalid = [
-            ("negative", json::Value::String("-1".to_owned())),
-            ("leading zero", json::Value::String("01".to_owned())),
-            (
-                "trailing fractional zero",
-                json::Value::String("1.0".to_owned()),
-            ),
-            ("explicit plus", json::Value::String("+1".to_owned())),
-            ("leading whitespace", json::Value::String(" 1".to_owned())),
-            ("trailing whitespace", json::Value::String("1 ".to_owned())),
-            ("exponent", json::Value::String("1e3".to_owned())),
-            (
-                "number",
-                json::from_str::<json::Value>("1").expect("JSON number"),
-            ),
-            ("null", json::Value::Null),
-            ("boolean", json::Value::Bool(true)),
-            ("array", json::Value::Array(Vec::new())),
-            ("object", json::Value::Object(json::Map::new())),
-        ];
-        for (case, amount) in invalid {
-            let error = value_to_instruction(register_citizen_json(&owner, amount))
-                .expect_err("invalid citizen-bond Quantity must be rejected");
-            assert!(
-                error.reason.contains("RegisterCitizen.amount"),
-                "unexpected {case} rejection: {}",
-                error.reason
-            );
-        }
-    }
-
-    #[test]
-    fn governance_enact_referendum_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(EnactReferendum {
-            referendum_id: sample_hash(0x11),
-            preimage_hash: sample_hash(0x22),
-            at_window: AtWindow {
-                lower: 0,
-                upper: 100,
-            },
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize EnactReferendum");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("EnactReferendum"))
-                .is_some()
-        );
-
-        let reconstructed = value_to_instruction(json_value).expect("deserialize EnactReferendum");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn governance_finalize_referendum_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(FinalizeReferendum {
-            referendum_id: "ref-final".to_owned(),
-            proposal_id: sample_hash(0x33),
-        })
-        .into_instruction_box();
-
-        let json_value =
-            instruction_to_json_value(&instruction).expect("serialize FinalizeReferendum");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("FinalizeReferendum"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value).expect("deserialize FinalizeReferendum");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn governance_persist_council_instruction_json_roundtrip() {
-        let member = sample_account("wonderland");
-        let instruction: InstructionBox = Box::new(PersistCouncilForEpoch {
-            epoch: 10,
-            members: vec![member.clone()],
-            alternates: vec![member.clone()],
-        })
-        .into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize PersistCouncilForEpoch instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("PersistCouncilForEpoch"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize PersistCouncilForEpoch");
-        assert_eq!(reconstructed, instruction);
-
-        let member_json = json_value
-            .as_object()
-            .unwrap()
-            .get("PersistCouncilForEpoch")
-            .and_then(|value| value.get("members"))
-            .and_then(|value| value.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|value| value.as_str())
-            .expect("member string present");
-        assert_eq!(member_json, account_json_literal(&member));
-    }
-
-    #[test]
-    fn governance_submit_agenda_proposal_instruction_json_roundtrip() {
-        let instruction: InstructionBox = Box::new(SubmitAgendaProposal {
-            proposal: sample_agenda_proposal(),
-        })
-        .into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize SubmitAgendaProposal instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("SubmitAgendaProposal"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize SubmitAgendaProposal");
-        assert_eq!(reconstructed, instruction);
-
-        let proposal_id = json_value
-            .as_object()
-            .unwrap()
-            .get("SubmitAgendaProposal")
-            .and_then(|value| value.get("proposal"))
-            .and_then(|value| value.get("proposal_id"))
-            .and_then(|value| value.as_str())
-            .expect("proposal id present");
-        assert_eq!(proposal_id, "AC-2026-001");
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0115, "lib.rs", "governance_submit_agenda_proposal_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "78f583c0beed4dda79d920a093afca391fc1f519076afcfac3e583898cc4bfd0", "690ca5f3bd552a323577ec94ed195e8330672bc129facfa40940ec4f7e87e59c", "57861cdf8b565ebf64091394f441e09af9118ef89dede8617751b7d13fb7e152", 3 => { let instruction: InstructionBox = Box::new(SubmitAgendaProposal { proposal: sample_agenda_proposal(), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction) .expect("serialize SubmitAgendaProposal instruction"); assert!( json_value .as_object() .and_then(|map| map.get("SubmitAgendaProposal")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize SubmitAgendaProposal"); assert_eq!(reconstructed, instruction); let proposal_id = json_value .as_object() .unwrap() .get("SubmitAgendaProposal") .and_then(|value| value.get("proposal")) .and_then(|value| value.get("proposal_id")) .and_then(|value| value.as_str()) .expect("proposal id present"); assert_eq!(proposal_id, "AC-2026-001"); });
 
     #[test]
     fn smart_contract_code_instruction_json_roundtrip() {
@@ -18634,30 +14864,7 @@ seiyaku Privacy {
         }
     }
 
-    #[test]
-    fn external_transfer_quantity_parser_enforces_nominal_positive_domain() {
-        let quantity =
-            parse_positive_transfer_quantity("1.25").expect("positive quantity must parse");
-        assert_eq!(
-            quantity,
-            Quantity::from_str("1.25").expect("canonical quantity")
-        );
-
-        let zero = parse_positive_transfer_quantity("0").expect_err("zero must be rejected");
-        assert_eq!(zero.status, napi::Status::InvalidArg);
-        assert_eq!(zero.reason, "transfer quantity must be greater than zero");
-
-        for source in ["-1", "1e3", "0.00000000000000000000000000001"] {
-            let error = parse_positive_transfer_quantity(source)
-                .expect_err("non-quantity input must be rejected");
-            assert_eq!(error.status, napi::Status::InvalidArg);
-            assert!(
-                error.reason.starts_with("invalid transfer quantity:"),
-                "unexpected error for {source}: {}",
-                error.reason
-            );
-        }
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0116, "lib.rs", "external_transfer_quantity_parser_enforces_nominal_positive_domain", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f30c9d3238aaabe6820845e3610d14cddca9be1f5d422af960bc783cb8d8b8f1", "d5d1edef82c97b438c578eb92d70ef898cf5ad8b9b4317fb939bcf2bd90c50cc", "531e50c611a6767cda421432a95ae63efcbbd8b8436c5962abeaacb9fcf96834", 5 => { let quantity = parse_positive_transfer_quantity("1.25").expect("positive quantity must parse"); assert_eq!( quantity, Quantity::from_str("1.25").expect("canonical quantity") ); let zero = parse_positive_transfer_quantity("0").expect_err("zero must be rejected"); assert_eq!(zero.status, napi::Status::InvalidArg); assert_eq!(zero.reason, "transfer quantity must be greater than zero"); for source in ["-1", "1e3", "0.00000000000000000000000000001"] { let error = parse_positive_transfer_quantity(source) .expect_err("non-quantity input must be rejected"); assert_eq!(error.status, napi::Status::InvalidArg); assert!( error.reason.starts_with("invalid transfer quantity:"), "unexpected error for {source}: {}", error.reason ); } });
 
     fn authority_fee_payment_json() -> String {
         norito::json::to_json(&FeePaymentIntent::authority(Vec::new(), None))
@@ -18672,410 +14879,13 @@ seiyaku Privacy {
         .expect("serialize authority fee payment with gas")
     }
 
-    #[test]
-    fn quoted_payload_signer_changes_only_fee_limits_and_rejects_payer_substitution() {
-        let keypair =
-            KeyPair::try_from_seed(vec![0x6A; 32], Algorithm::Ed25519).expect("authority key");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let authority_i105 = AccountAddress::from_account_id(&authority)
-            .expect("authority address")
-            .to_i105_for_discriminant(0x02F1)
-            .expect("authority I105");
-        let instruction: InstructionBox = Register::<Domain>::domain(Domain::new(
-            DomainId::try_new("quote-flow", "universal").expect("domain id"),
-        ))
-        .into();
-        let instruction_json = json::to_json(
-            &instruction_to_json_value(&instruction).expect("instruction JSON value"),
-        )
-        .expect("instruction JSON");
-        let network_id = test_network_id(b"quote-flow-network");
-        let draft = build_transaction_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            authority_i105,
-            vec![instruction_json],
-            authority_fee_payment_json(),
-            None,
-            Some(1_700_000_000_000),
-            Some(60_000),
-            Some(7),
-        )
-        .expect("unsigned transaction draft");
-        let mut expected: TransactionPayload =
-            json::from_json(&draft.payload_json).expect("decode exact draft JSON");
-        let fee_asset = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("fees", "universal").expect("fee domain"),
-            "xor".parse().expect("asset name"),
-        );
-        let quoted_intent = FeePaymentIntent::authority(
-            vec![iroha_data_model::transaction::FeeChargeLimit::new(
-                iroha_data_model::transaction::FeeChargeKind::Nexus,
-                fee_asset,
-                "42".parse().expect("fee quantity"),
-            )],
-            None,
-        );
-        let quoted_intent_json = json::to_json(&quoted_intent).expect("quote intent JSON");
-        let (_, secret) = keypair.private_key().to_bytes();
-        let result = sign_quoted_transaction_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            draft.payload_json.clone(),
-            quoted_intent_json.clone(),
-            Uint8Array::from(secret.clone()),
-            Some("ed25519".to_owned()),
-        )
-        .expect("sign quoted payload");
-        let signed = decode_signed_transaction(result.signed_transaction.as_ref())
-            .expect("decode signed transaction");
-        expected.fee_payment = quoted_intent;
-        assert_eq!(signed.payload(), &expected);
-        signed
-            .verify_signature()
-            .expect("quoted signature verifies");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0117, "lib.rs", "quoted_payload_signer_changes_only_fee_limits_and_rejects_payer_substitution", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cd3133c1b852021b36142ee044d2fae5e12188a87c1674465ea9ab5728988aa8", "94a2eb1dd366813666d7244e25c4835a1c7edc88016099a2f50310a4440b0842", "debdb637080111eb803cf0812fb503e6fb235044aaa667bb4c78e4ec300caa46", 5 => { let keypair = KeyPair::try_from_seed(vec![0x6A; 32], Algorithm::Ed25519).expect("authority key"); let authority = AccountId::new(keypair.public_key().clone()); let authority_i105 = AccountAddress::from_account_id(&authority) .expect("authority address") .to_i105_for_discriminant(0x02F1) .expect("authority I105"); let instruction: InstructionBox = Register::<Domain>::domain(Domain::new( DomainId::try_new("quote-flow", "universal").expect("domain id"), )) .into(); let instruction_json = json::to_json( &instruction_to_json_value(&instruction).expect("instruction JSON value"), ) .expect("instruction JSON"); let network_id = test_network_id(b"quote-flow-network"); let draft = build_transaction_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105, vec![instruction_json], authority_fee_payment_json(), None, Some(1_700_000_000_000), Some(60_000), Some(7), ) .expect("unsigned transaction draft"); let mut expected: TransactionPayload = json::from_json(&draft.payload_json).expect("decode exact draft JSON"); let fee_asset = AssetDefinitionId::derive_from_components( DomainId::try_new("fees", "universal").expect("fee domain"), "xor".parse().expect("asset name"), ); let quoted_intent = FeePaymentIntent::authority( vec![iroha_data_model::transaction::FeeChargeLimit::new( iroha_data_model::transaction::FeeChargeKind::Nexus, fee_asset, "42".parse().expect("fee quantity"), )], None, ); let quoted_intent_json = json::to_json(&quoted_intent).expect("quote intent JSON"); let (_, secret) = keypair.private_key().to_bytes(); let result = sign_quoted_transaction_payload( Uint8Array::from(network_id.as_bytes().to_vec()), draft.payload_json.clone(), quoted_intent_json.clone(), Uint8Array::from(secret.clone()), Some("ed25519".to_owned()), ) .expect("sign quoted payload"); let signed = decode_signed_transaction(result.signed_transaction.as_ref()) .expect("decode signed transaction"); expected.fee_payment = quoted_intent; assert_eq!(signed.payload(), &expected); signed .verify_signature() .expect("quoted signature verifies"); let foreign_error = sign_quoted_transaction_payload( test_network_id_bytes(b"foreign-quote-flow-network"), draft.payload_json.clone(), quoted_intent_json, Uint8Array::from(secret.clone()), Some("ed25519".to_owned()), ) .expect_err("quoted signer must reject a foreign NetworkId"); assert!(foreign_error.reason.contains("does not match")); let genesis_payload = TransactionBuilder::new_genesis( authority.clone(), FeePaymentIntent::authority(Vec::new(), None), ); let genesis_error = sign_quoted_transaction_payload( Uint8Array::from(network_id.as_bytes().to_vec()), json::to_json(genesis_payload.payload()).expect("genesis payload JSON"), authority_fee_payment_json(), Uint8Array::from(secret.clone()), Some("ed25519".to_owned()), ) .expect_err("quoted signer must reject the genesis domain"); assert!(genesis_error.reason.contains("genesis-domain")); let gas_error = match sign_quoted_transaction_payload( Uint8Array::from(network_id.as_bytes().to_vec()), draft.payload_json.clone(), authority_fee_payment_json_with_gas(1), Uint8Array::from(secret.clone()), Some("ed25519".to_owned()), ) { Ok(_) => panic!("quote must not substitute the signed gas bound"), Err(error) => error, }; assert!(gas_error.reason.contains("gas bound")); let substituted = FeePaymentIntent::sponsor( iroha_data_model::nexus::FeeSponsorProgramId::new( authority, "substituted".parse().expect("program name"), ), 1, Vec::new(), None, ); let error = match sign_quoted_transaction_payload( Uint8Array::from(network_id.as_bytes().to_vec()), draft.payload_json, json::to_json(&substituted).expect("substituted intent JSON"), Uint8Array::from(secret), Some("ed25519".to_owned()), ) { Ok(_) => panic!("quote must not substitute the selected payer"), Err(error) => error, }; assert!(error.reason.contains("changed the selected payer")); });
 
-        let foreign_error = sign_quoted_transaction_payload(
-            test_network_id_bytes(b"foreign-quote-flow-network"),
-            draft.payload_json.clone(),
-            quoted_intent_json,
-            Uint8Array::from(secret.clone()),
-            Some("ed25519".to_owned()),
-        )
-        .expect_err("quoted signer must reject a foreign NetworkId");
-        assert!(foreign_error.reason.contains("does not match"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0118, "lib.rs", "external_transfer_payload_builder_and_finalizer_match_native_transaction_model", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "522d571eab403e7be9924875c6f28cacd38cc7184f5359fe368a6315661e0f23", "d54453057e2635002df1c0a09809a5fced0d2991a53dc9730b9fd19e388184e6", "c0d3332246b384e9d66a6b094b8e2b24fd9e6fafae7b539c00c1dfd3bc64298c", 7 => { let authority_key = KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("authority key"); let destination_key = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519).expect("destination key"); let authority = AccountId::new(authority_key.public_key().clone()); let destination = AccountId::new(destination_key.public_key().clone()); let authority_i105 = AccountAddress::from_account_id(&authority) .expect("authority address") .to_i105_for_discriminant(0x02F1) .expect("authority I105"); let destination_i105 = AccountAddress::from_account_id(&destination) .expect("destination address") .to_i105_for_discriminant(0x02F1) .expect("destination I105"); let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM" .parse() .expect("asset definition address"); let source = AssetId::new(definition, authority.clone()).canonical_literal(); let network_id = test_network_id(b"browser-native-parity"); let built = build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), source, "1.25".to_owned(), destination_i105, authority_fee_payment_json(), Some(r#"{"memo":"native","order":2}"#.to_owned()), Some(1_700_000_000_000), Some(5_000), Some(42), ) .expect("build external transfer payload"); assert!(!built.payload_bytes.is_empty()); assert_eq!(built.payload_hash.len(), Hash::LENGTH); let builder = TransactionBuilder::decode_payload(built.payload_bytes.as_ref()) .expect("native payload builder must emit canonical bytes"); assert_eq!(builder.encode_payload(), built.payload_bytes.as_ref()); assert_eq!( builder.payload_hash_bytes().as_slice(), built.payload_hash.as_ref() ); let signature = Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref()) .expect("external payload signature"); let (_, public_key_bytes) = authority_key .public_key() .try_to_bytes() .expect("raw Ed25519 public key"); let finalized = finalize_signed_transaction(JsExternalTransactionSignature { network_id: Buffer::from(network_id.as_bytes().to_vec()), payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()), payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())), signature: Buffer::from(signature.payload().to_vec()), public_key: Buffer::from(public_key_bytes.to_vec()), authority: Some(authority_i105), }) .expect("finalize externally signed transaction"); let transaction = decode_signed_transaction(finalized.signed_transaction.as_ref()) .expect("finalized versioned transaction must decode"); transaction .verify_signature() .expect("finalized transaction signature must verify"); assert_eq!(transaction.authority(), &authority); assert_eq!( finalized.signed_transaction.as_ref(), <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned( &transaction ) ); assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref()); });
 
-        let genesis_payload = TransactionBuilder::new_genesis(
-            authority.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        );
-        let genesis_error = sign_quoted_transaction_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            json::to_json(genesis_payload.payload()).expect("genesis payload JSON"),
-            authority_fee_payment_json(),
-            Uint8Array::from(secret.clone()),
-            Some("ed25519".to_owned()),
-        )
-        .expect_err("quoted signer must reject the genesis domain");
-        assert!(genesis_error.reason.contains("genesis-domain"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0119, "lib.rs", "external_transfer_builder_and_finalizer_reject_adversarial_inputs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9ea5c252a31166bf7714bf6b7ff5042df19ed34e6ec86bee6c85b7e88eb54c12", "e68841747bb665c6dcc0908a9e951886d1e6f1d0a6edaa579112e0b680ce336a", "28e68d8fcd85d1029b091729431b34a3dc184b11572485ea7a22e2da41afb0d4", 12 => { let authority_key = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key"); let other_key = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("other key"); let authority = AccountId::new(authority_key.public_key().clone()); let other = AccountId::new(other_key.public_key().clone()); let authority_i105 = AccountAddress::from_account_id(&authority) .expect("authority address") .to_i105_for_discriminant(0x02F1) .expect("authority I105"); let other_i105 = AccountAddress::from_account_id(&other) .expect("other address") .to_i105_for_discriminant(0x02F1) .expect("other I105"); let wrong_network_i105 = AccountAddress::from_account_id(&other) .expect("other address") .to_i105_for_discriminant(42) .expect("other-network I105"); let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM" .parse() .expect("asset definition address"); let source = AssetId::new(definition.clone(), authority.clone()).canonical_literal(); let other_source = AssetId::new(definition, other.clone()).canonical_literal(); let network_id = test_network_id(b"browser-native-adversarial"); assert!( build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), source.clone(), "1".to_owned(), wrong_network_i105, authority_fee_payment_json(), None, Some(1), None, None, ) .is_err() ); for invalid_quantity in [ "-1".to_owned(), "1.0".to_owned(), "+1".to_owned(), "01".to_owned(), format!("0.{}1", "0".repeat(28)), ] { assert!( build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), source.clone(), invalid_quantity.clone(), other_i105.clone(), authority_fee_payment_json(), None, Some(1), None, None, ) .is_err(), "external transfer must reject invalid quantity spelling {invalid_quantity:?}", ); } assert!( build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), other_source, "1".to_owned(), other_i105.clone(), authority_fee_payment_json(), None, Some(1), None, None, ) .is_err() ); assert!( build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), source.clone(), "0".to_owned(), other_i105.clone(), authority_fee_payment_json(), None, Some(1), None, None, ) .is_err() ); let built = build_transfer_asset_payload( Uint8Array::from(network_id.as_bytes().to_vec()), authority_i105.clone(), source, "1".to_owned(), other_i105, authority_fee_payment_json(), None, Some(1), None, None, ) .expect("valid adversarial baseline payload"); let signature = Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref()) .expect("baseline signature"); let (_, public_key_bytes) = authority_key .public_key() .try_to_bytes() .expect("authority public key bytes"); let (_, other_public_key_bytes) = other_key .public_key() .try_to_bytes() .expect("other public key bytes"); let valid_input = || JsExternalTransactionSignature { network_id: Buffer::from(network_id.as_bytes().to_vec()), payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()), payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())), signature: Buffer::from(signature.payload().to_vec()), public_key: Buffer::from(public_key_bytes.to_vec()), authority: Some(authority_i105.clone()), }; let mut mismatched_hash = valid_input(); mismatched_hash.payload_hash_hex = Some("00".repeat(Hash::LENGTH)); assert!(finalize_signed_transaction(mismatched_hash).is_err()); let mut wrong_public_key = valid_input(); wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec()); assert!(finalize_signed_transaction(wrong_public_key).is_err()); let mut bad_signature = valid_input(); bad_signature.signature[0] ^= 0x80; assert!(finalize_signed_transaction(bad_signature).is_err()); let mut overlong_payload = valid_input(); let canonical = overlong_payload.payload_bytes.as_ref(); assert!( canonical[0] < 0x80, "fixture begins with a one-byte field length" ); let mut overlong = Vec::with_capacity(canonical.len() + 1); overlong.extend_from_slice(&[canonical[0] | 0x80, 0]); overlong.extend_from_slice(&canonical[1..]); overlong_payload.payload_bytes = Buffer::from(overlong); overlong_payload.payload_hash_hex = None; assert!(finalize_signed_transaction(overlong_payload).is_err()); let mut foreign_network = valid_input(); foreign_network.network_id = Buffer::from( test_network_id(b"foreign-browser-network") .as_bytes() .to_vec(), ); let error = finalize_signed_transaction(foreign_network) .expect_err("external finalizer must reject a foreign NetworkId"); assert!(error.reason.contains("does not match")); let genesis_builder = TransactionBuilder::new_genesis( authority.clone(), FeePaymentIntent::authority(Vec::new(), None), ); let genesis_payload_hash = genesis_builder.payload_hash_bytes(); let genesis_signature = Signature::try_new(authority_key.private_key(), genesis_payload_hash.as_slice()) .expect("genesis payload signature"); let genesis_error = finalize_signed_transaction(JsExternalTransactionSignature { network_id: Buffer::from(network_id.as_bytes().to_vec()), payload_bytes: Buffer::from(genesis_builder.encode_payload()), payload_hash_hex: Some(hex::encode(genesis_payload_hash)), signature: Buffer::from(genesis_signature.payload().to_vec()), public_key: Buffer::from(public_key_bytes.to_vec()), authority: Some(authority_i105.clone()), }) .expect_err("external finalizer must reject the genesis domain"); assert!(genesis_error.reason.contains("genesis-domain")); assert!(finalize_signed_transaction(valid_input()).is_ok()); });
 
-        let gas_error = match sign_quoted_transaction_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            draft.payload_json.clone(),
-            authority_fee_payment_json_with_gas(1),
-            Uint8Array::from(secret.clone()),
-            Some("ed25519".to_owned()),
-        ) {
-            Ok(_) => panic!("quote must not substitute the signed gas bound"),
-            Err(error) => error,
-        };
-        assert!(gas_error.reason.contains("gas bound"));
-
-        let substituted = FeePaymentIntent::sponsor(
-            iroha_data_model::nexus::FeeSponsorProgramId::new(
-                authority,
-                "substituted".parse().expect("program name"),
-            ),
-            1,
-            Vec::new(),
-            None,
-        );
-        let error = match sign_quoted_transaction_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            draft.payload_json,
-            json::to_json(&substituted).expect("substituted intent JSON"),
-            Uint8Array::from(secret),
-            Some("ed25519".to_owned()),
-        ) {
-            Ok(_) => panic!("quote must not substitute the selected payer"),
-            Err(error) => error,
-        };
-        assert!(error.reason.contains("changed the selected payer"));
-    }
-
-    #[test]
-    fn external_transfer_payload_builder_and_finalizer_match_native_transaction_model() {
-        let authority_key =
-            KeyPair::try_from_seed(vec![0x31; 32], Algorithm::Ed25519).expect("authority key");
-        let destination_key =
-            KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Ed25519).expect("destination key");
-        let authority = AccountId::new(authority_key.public_key().clone());
-        let destination = AccountId::new(destination_key.public_key().clone());
-        let authority_i105 = AccountAddress::from_account_id(&authority)
-            .expect("authority address")
-            .to_i105_for_discriminant(0x02F1)
-            .expect("authority I105");
-        let destination_i105 = AccountAddress::from_account_id(&destination)
-            .expect("destination address")
-            .to_i105_for_discriminant(0x02F1)
-            .expect("destination I105");
-        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-            .parse()
-            .expect("asset definition address");
-        let source = AssetId::new(definition, authority.clone()).canonical_literal();
-
-        let network_id = test_network_id(b"browser-native-parity");
-        let built = build_transfer_asset_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            authority_i105.clone(),
-            source,
-            "1.25".to_owned(),
-            destination_i105,
-            authority_fee_payment_json(),
-            Some(r#"{"memo":"native","order":2}"#.to_owned()),
-            Some(1_700_000_000_000),
-            Some(5_000),
-            Some(42),
-        )
-        .expect("build external transfer payload");
-        assert!(!built.payload_bytes.is_empty());
-        assert_eq!(built.payload_hash.len(), Hash::LENGTH);
-
-        let builder = TransactionBuilder::decode_payload(built.payload_bytes.as_ref())
-            .expect("native payload builder must emit canonical bytes");
-        assert_eq!(builder.encode_payload(), built.payload_bytes.as_ref());
-        assert_eq!(
-            builder.payload_hash_bytes().as_slice(),
-            built.payload_hash.as_ref()
-        );
-
-        let signature =
-            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
-                .expect("external payload signature");
-        let (_, public_key_bytes) = authority_key
-            .public_key()
-            .try_to_bytes()
-            .expect("raw Ed25519 public key");
-        let finalized = finalize_signed_transaction(JsExternalTransactionSignature {
-            network_id: Buffer::from(network_id.as_bytes().to_vec()),
-            payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
-            payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
-            signature: Buffer::from(signature.payload().to_vec()),
-            public_key: Buffer::from(public_key_bytes.to_vec()),
-            authority: Some(authority_i105),
-        })
-        .expect("finalize externally signed transaction");
-
-        let transaction = decode_signed_transaction(finalized.signed_transaction.as_ref())
-            .expect("finalized versioned transaction must decode");
-        transaction
-            .verify_signature()
-            .expect("finalized transaction signature must verify");
-        assert_eq!(transaction.authority(), &authority);
-        assert_eq!(
-            finalized.signed_transaction.as_ref(),
-            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
-                &transaction
-            )
-        );
-        assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref());
-    }
-
-    #[test]
-    fn external_transfer_builder_and_finalizer_reject_adversarial_inputs() {
-        let authority_key =
-            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
-        let other_key =
-            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("other key");
-        let authority = AccountId::new(authority_key.public_key().clone());
-        let other = AccountId::new(other_key.public_key().clone());
-        let authority_i105 = AccountAddress::from_account_id(&authority)
-            .expect("authority address")
-            .to_i105_for_discriminant(0x02F1)
-            .expect("authority I105");
-        let other_i105 = AccountAddress::from_account_id(&other)
-            .expect("other address")
-            .to_i105_for_discriminant(0x02F1)
-            .expect("other I105");
-        let wrong_network_i105 = AccountAddress::from_account_id(&other)
-            .expect("other address")
-            .to_i105_for_discriminant(42)
-            .expect("other-network I105");
-        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-            .parse()
-            .expect("asset definition address");
-        let source = AssetId::new(definition.clone(), authority.clone()).canonical_literal();
-        let other_source = AssetId::new(definition, other.clone()).canonical_literal();
-
-        let network_id = test_network_id(b"browser-native-adversarial");
-        assert!(
-            build_transfer_asset_payload(
-                Uint8Array::from(network_id.as_bytes().to_vec()),
-                authority_i105.clone(),
-                source.clone(),
-                "1".to_owned(),
-                wrong_network_i105,
-                authority_fee_payment_json(),
-                None,
-                Some(1),
-                None,
-                None,
-            )
-            .is_err()
-        );
-        for invalid_quantity in [
-            "-1".to_owned(),
-            "1.0".to_owned(),
-            "+1".to_owned(),
-            "01".to_owned(),
-            format!("0.{}1", "0".repeat(28)),
-        ] {
-            assert!(
-                build_transfer_asset_payload(
-                    Uint8Array::from(network_id.as_bytes().to_vec()),
-                    authority_i105.clone(),
-                    source.clone(),
-                    invalid_quantity.clone(),
-                    other_i105.clone(),
-                    authority_fee_payment_json(),
-                    None,
-                    Some(1),
-                    None,
-                    None,
-                )
-                .is_err(),
-                "external transfer must reject invalid quantity spelling {invalid_quantity:?}",
-            );
-        }
-        assert!(
-            build_transfer_asset_payload(
-                Uint8Array::from(network_id.as_bytes().to_vec()),
-                authority_i105.clone(),
-                other_source,
-                "1".to_owned(),
-                other_i105.clone(),
-                authority_fee_payment_json(),
-                None,
-                Some(1),
-                None,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            build_transfer_asset_payload(
-                Uint8Array::from(network_id.as_bytes().to_vec()),
-                authority_i105.clone(),
-                source.clone(),
-                "0".to_owned(),
-                other_i105.clone(),
-                authority_fee_payment_json(),
-                None,
-                Some(1),
-                None,
-                None,
-            )
-            .is_err()
-        );
-
-        let built = build_transfer_asset_payload(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            authority_i105.clone(),
-            source,
-            "1".to_owned(),
-            other_i105,
-            authority_fee_payment_json(),
-            None,
-            Some(1),
-            None,
-            None,
-        )
-        .expect("valid adversarial baseline payload");
-        let signature =
-            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
-                .expect("baseline signature");
-        let (_, public_key_bytes) = authority_key
-            .public_key()
-            .try_to_bytes()
-            .expect("authority public key bytes");
-        let (_, other_public_key_bytes) = other_key
-            .public_key()
-            .try_to_bytes()
-            .expect("other public key bytes");
-        let valid_input = || JsExternalTransactionSignature {
-            network_id: Buffer::from(network_id.as_bytes().to_vec()),
-            payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
-            payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
-            signature: Buffer::from(signature.payload().to_vec()),
-            public_key: Buffer::from(public_key_bytes.to_vec()),
-            authority: Some(authority_i105.clone()),
-        };
-
-        let mut mismatched_hash = valid_input();
-        mismatched_hash.payload_hash_hex = Some("00".repeat(Hash::LENGTH));
-        assert!(finalize_signed_transaction(mismatched_hash).is_err());
-
-        let mut wrong_public_key = valid_input();
-        wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec());
-        assert!(finalize_signed_transaction(wrong_public_key).is_err());
-
-        let mut bad_signature = valid_input();
-        bad_signature.signature[0] ^= 0x80;
-        assert!(finalize_signed_transaction(bad_signature).is_err());
-
-        let mut overlong_payload = valid_input();
-        let canonical = overlong_payload.payload_bytes.as_ref();
-        assert!(
-            canonical[0] < 0x80,
-            "fixture begins with a one-byte field length"
-        );
-        let mut overlong = Vec::with_capacity(canonical.len() + 1);
-        overlong.extend_from_slice(&[canonical[0] | 0x80, 0]);
-        overlong.extend_from_slice(&canonical[1..]);
-        overlong_payload.payload_bytes = Buffer::from(overlong);
-        overlong_payload.payload_hash_hex = None;
-        assert!(finalize_signed_transaction(overlong_payload).is_err());
-
-        let mut foreign_network = valid_input();
-        foreign_network.network_id = Buffer::from(
-            test_network_id(b"foreign-browser-network")
-                .as_bytes()
-                .to_vec(),
-        );
-        let error = finalize_signed_transaction(foreign_network)
-            .expect_err("external finalizer must reject a foreign NetworkId");
-        assert!(error.reason.contains("does not match"));
-
-        let genesis_builder = TransactionBuilder::new_genesis(
-            authority.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        );
-        let genesis_payload_hash = genesis_builder.payload_hash_bytes();
-        let genesis_signature =
-            Signature::try_new(authority_key.private_key(), genesis_payload_hash.as_slice())
-                .expect("genesis payload signature");
-        let genesis_error = finalize_signed_transaction(JsExternalTransactionSignature {
-            network_id: Buffer::from(network_id.as_bytes().to_vec()),
-            payload_bytes: Buffer::from(genesis_builder.encode_payload()),
-            payload_hash_hex: Some(hex::encode(genesis_payload_hash)),
-            signature: Buffer::from(genesis_signature.payload().to_vec()),
-            public_key: Buffer::from(public_key_bytes.to_vec()),
-            authority: Some(authority_i105.clone()),
-        })
-        .expect_err("external finalizer must reject the genesis domain");
-        assert!(genesis_error.reason.contains("genesis-domain"));
-
-        assert!(finalize_signed_transaction(valid_input()).is_ok());
-    }
-
-    #[test]
-    fn decode_signed_transaction_accepts_versioned_bytes() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"versioned-transaction");
-        let mut builder = TransactionBuilder::new(
-            network_id,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        );
-        builder.set_creation_time(Duration::from_millis(1));
-        let signed = builder.sign(keypair.private_key());
-        let mut versioned = vec![1];
-        versioned.extend(norito::codec::encode_adaptive(&signed));
-
-        let decoded = decode_signed_transaction(&versioned)
-            .expect("versioned signed transaction must decode");
-
-        assert_eq!(decoded, signed);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0120, "lib.rs", "decode_signed_transaction_accepts_versioned_bytes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3d5ea46e23e967e2a9c982ee79489dd3b787f4eaf1234a364b46de934ec884a7", "1edc0b5ef7fd2f4ff79f4f7df5e6aa306b414808890ff103b75a221d3cc85178", "62a87d6aa75bc06e7e7035b32a8286ab9fb8686a0aa9703aa0aa3752f0645c38", 1 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"versioned-transaction"); let mut builder = TransactionBuilder::new( network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ); builder.set_creation_time(Duration::from_millis(1)); let signed = builder.sign(keypair.private_key()); let mut versioned = vec![1]; versioned.extend(norito::codec::encode_adaptive(&signed)); let decoded = decode_signed_transaction(&versioned) .expect("versioned signed transaction must decode"); assert_eq!(decoded, signed); });
 
     #[test]
     fn sign_js_transaction_checked_signing_verifies() {
@@ -19108,273 +14918,17 @@ seiyaku Privacy {
             .expect("checked signed JS transaction should verify");
     }
 
-    #[test]
-    fn sign_transaction_preserves_exact_fee_payment_intent() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"fee-intent-preservation");
-        let fee_asset = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("fees", "universal").expect("fee domain"),
-            "xor".parse().expect("fee asset name"),
-        );
-        let intent = FeePaymentIntent::authority(
-            vec![iroha_data_model::transaction::FeeChargeLimit::new(
-                iroha_data_model::transaction::FeeChargeKind::Nexus,
-                fee_asset,
-                Quantity::from(42_u32),
-            )],
-            NonZeroU64::new(9_000),
-        );
-        let mut builder = TransactionBuilder::new(network_id, authority, intent.clone());
-        builder.set_creation_time(Duration::from_millis(1));
-        let original = builder.sign(keypair.private_key());
-        let (_, secret) = keypair.private_key().to_bytes();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0121, "lib.rs", "sign_transaction_preserves_exact_fee_payment_intent", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "250c924b07f6aaa0ac24cca4ead6298a4660ff659c949a1f600adbf7f9821f98", "17d80cd7fd55c51fb546b52aac87100f4afc546bc8a9897953b012a53a2ea93b", "654c41c2bc1f6a74b34fd4d75ec0fb94d9332dd633c60ec0c3492ae9f1286ed0", 1 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"fee-intent-preservation"); let fee_asset = AssetDefinitionId::derive_from_components( DomainId::try_new("fees", "universal").expect("fee domain"), "xor".parse().expect("fee asset name"), ); let intent = FeePaymentIntent::authority( vec![iroha_data_model::transaction::FeeChargeLimit::new( iroha_data_model::transaction::FeeChargeKind::Nexus, fee_asset, Quantity::from(42_u32), )], NonZeroU64::new(9_000), ); let mut builder = TransactionBuilder::new(network_id, authority, intent.clone()); builder.set_creation_time(Duration::from_millis(1)); let original = builder.sign(keypair.private_key()); let (_, secret) = keypair.private_key().to_bytes(); let resigned = sign_transaction( Uint8Array::from(network_id.as_bytes().to_vec()), Uint8Array::from(Encode::encode(&original)), Uint8Array::from(secret), ) .expect("re-sign transaction"); let decoded = decode_signed_transaction(resigned.as_ref()).expect("decode re-signed transaction"); assert_eq!(decoded.fee_payment_intent(), &intent); decoded .verify_signature() .expect("re-signed transaction verifies"); });
 
-        let resigned = sign_transaction(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            Uint8Array::from(Encode::encode(&original)),
-            Uint8Array::from(secret),
-        )
-        .expect("re-sign transaction");
-        let decoded =
-            decode_signed_transaction(resigned.as_ref()).expect("decode re-signed transaction");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0122, "lib.rs", "sign_transaction_rejects_foreign_and_genesis_domains", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3febbd6fb20d1cbf0601288d7a700a9a2e8d1d374a7ee755676326bdf9d4a023", "b8b80ddd9d001cfa10ac3de5c220b4ceabff80711380f1127f6c72009cd2bc2a", "a6cae5a43cc911019c2053652789c81d2e6be7abdfc6bc1f5ce09e2c0b7dc1a5", 4 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"sign-transaction-network"); let foreign = TransactionBuilder::new( test_network_id(b"foreign-sign-transaction-network"), authority.clone(), FeePaymentIntent::authority(Vec::new(), None), ) .sign(keypair.private_key()); let transaction = TransactionBuilder::new_genesis( authority, FeePaymentIntent::authority(Vec::new(), None), ) .sign(keypair.private_key()); let (_, secret) = keypair.private_key().to_bytes(); let foreign_error = sign_transaction( Uint8Array::from(network_id.as_bytes().to_vec()), Uint8Array::from(Encode::encode(&foreign)), Uint8Array::from(secret.clone()), ) .expect_err("JavaScript host must reject a foreign NetworkId"); assert_eq!(foreign_error.status, napi::Status::InvalidArg); assert!(foreign_error.reason.contains("does not match")); let error = sign_transaction( Uint8Array::from(network_id.as_bytes().to_vec()), Uint8Array::from(Encode::encode(&transaction)), Uint8Array::from(secret), ) .expect_err("JavaScript host must reject the genesis transaction domain"); assert_eq!(error.status, napi::Status::InvalidArg); assert_eq!( error.reason, "JavaScript transaction re-signer cannot accept a genesis-domain transaction" ); });
 
-        assert_eq!(decoded.fee_payment_intent(), &intent);
-        decoded
-            .verify_signature()
-            .expect("re-signed transaction verifies");
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0123, "lib.rs", "smart_contract_bytes_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "05c9594bdfcedc9ab90f653b365335ebb82e1c45233d6efead67d31964169c93", "800c67564b560849ccc05c13ced0c013ab4176be39ac4fde740ef182b61498fa", "7a8ef4e522dcf5408bc59d2e2e39d3572dc1d86ad716ec79ce6a3500780d883a", 3 => { let code_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF]; let instruction: InstructionBox = Box::new(RegisterSmartContractBytes { code_hash: Hash::prehashed(sample_hash(0xCC)), code: code_bytes.clone(), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction) .expect("serialize RegisterSmartContractBytes instruction"); let payload = json_value .as_object() .and_then(|map| map.get("RegisterSmartContractBytes")) .and_then(|value| value.as_object()) .expect("bytes payload present"); assert_eq!( payload.get("code_hash"), Some(&json::Value::String(hash_literal(0xCC))), ); assert_eq!( payload.get("code"), Some(&json::Value::String(STANDARD.encode(&code_bytes))), ); let reconstructed = value_to_instruction(json_value.clone()) .expect("deserialize RegisterSmartContractBytes"); assert_eq!(reconstructed, instruction); });
 
-    #[test]
-    fn sign_transaction_rejects_foreign_and_genesis_domains() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"sign-transaction-network");
-        let foreign = TransactionBuilder::new(
-            test_network_id(b"foreign-sign-transaction-network"),
-            authority.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let transaction = TransactionBuilder::new_genesis(
-            authority,
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .sign(keypair.private_key());
-        let (_, secret) = keypair.private_key().to_bytes();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0124, "lib.rs", "activate_contract_instance_instruction_json_roundtrip", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ec686cadb2afe29d0cb3b8fd18d95ce9c7cd69c7cacf86f99973aedb13e67c91", "53593b92cd8eaca2c310ca4a99e300d05216bc5fafc4c549eeffabf8d16eed9a", "53f2a86a4e22edfffe41385215296eded0d35d73e69ea79eca9d30a004f89855", 2 => { let authority = AccountId::new(KeyPair::random().public_key().clone()); let contract_address = iroha_data_model::smart_contract::ContractAddress::derive( &test_network_id(b"activate-contract-instance"), &authority, 1, iroha_data_model::nexus::DataSpaceId::new(0), ) .expect("contract address"); let instruction: InstructionBox = Box::new(ActivateContractInstance { contract_address, code_hash: Hash::prehashed(sample_hash(0x44)), }) .into_instruction_box(); let json_value = instruction_to_json_value(&instruction) .expect("serialize ActivateContractInstance instruction"); assert!( json_value .as_object() .and_then(|map| map.get("ActivateContractInstance")) .is_some() ); let reconstructed = value_to_instruction(json_value.clone()).expect("deserialize ActivateContractInstance"); assert_eq!(reconstructed, instruction); });
 
-        let foreign_error = sign_transaction(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            Uint8Array::from(Encode::encode(&foreign)),
-            Uint8Array::from(secret.clone()),
-        )
-        .expect_err("JavaScript host must reject a foreign NetworkId");
-        assert_eq!(foreign_error.status, napi::Status::InvalidArg);
-        assert!(foreign_error.reason.contains("does not match"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0125, "lib.rs", "js_builder_create_kaigi_payload_matches", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "55581762c34ccf665351ac22102fc0c73f1b433d110ebfefc9d49ddef7fbf4a3", "f0d898bb547a58b007b2f711247d24e4a57709cf5a8da0db7bf1a2fd5a802b6e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let host = account_json_literal(&sample_account("wonderland")); let billing_account = account_json_literal(&sample_account("wonderland")); let relay_id = account_json_literal(&sample_account("wonderland")); let payload = norito_json!({ "Kaigi": norito_json!({ "CreateKaigi": norito_json!({ "call": norito_json!({ "id": norito_json!({ "domain_id": "wonderland.sora", "call_name": "weekly-sync" }), "host": host, "title": "Weekly Sync", "description": "Roadmap alignment", "max_participants": 16, "gas_rate_per_minute": 120, "metadata": norito_json!({ "topic": "status" }), "scheduled_start_ms": 1_700_000_000_000_u64, "billing_account": billing_account, "privacy_mode": norito_json!({ "mode": "ZkRosterV1", "state": json::Value::Null }), "relay_manifest": norito_json!({ "hops": vec![norito_json!({ "relay_id": relay_id, "hpke_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "weight": 5 })], "expiry_ms": 1_700_111_000_000_u64 }) }) }) }) }); let json_payload = json::to_json(&payload).expect("serialize payload to json"); let value: json::Value = norito::json::from_json(&json_payload).expect("parse builder json into Value"); if let Some(host) = value .get("Kaigi") .and_then(|v| v.get("CreateKaigi")) .and_then(|v| v.get("call")) .and_then(|v| v.get("host")) .and_then(|v| v.as_str()) { AccountId::parse_encoded(host) .map(iroha_data_model::account::ParsedAccountId::into_account_id) .expect("host account id"); } if let Some(billing) = value .get("Kaigi") .and_then(|v| v.get("CreateKaigi")) .and_then(|v| v.get("call")) .and_then(|v| v.get("billing_account")) .and_then(|v| v.as_str()) { AccountId::parse_encoded(billing) .map(iroha_data_model::account::ParsedAccountId::into_account_id) .expect("billing account id"); } if let Some(relay_id) = value .get("Kaigi") .and_then(|v| v.get("CreateKaigi")) .and_then(|v| v.get("call")) .and_then(|v| v.get("relay_manifest")) .and_then(|v| v.get("hops")) .and_then(|v| v.get(0)) .and_then(|v| v.get("relay_id")) .and_then(|v| v.as_str()) { AccountId::parse_encoded(relay_id) .map(iroha_data_model::account::ParsedAccountId::into_account_id) .expect("relay account id"); } instruction_from_json(&json_payload).expect("JS builder payload must be parsable"); });
 
-        let error = sign_transaction(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            Uint8Array::from(Encode::encode(&transaction)),
-            Uint8Array::from(secret),
-        )
-        .expect_err("JavaScript host must reject the genesis transaction domain");
-
-        assert_eq!(error.status, napi::Status::InvalidArg);
-        assert_eq!(
-            error.reason,
-            "JavaScript transaction re-signer cannot accept a genesis-domain transaction"
-        );
-    }
-
-    #[test]
-    fn smart_contract_bytes_instruction_json_roundtrip() {
-        let code_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        let instruction: InstructionBox = Box::new(RegisterSmartContractBytes {
-            code_hash: Hash::prehashed(sample_hash(0xCC)),
-            code: code_bytes.clone(),
-        })
-        .into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize RegisterSmartContractBytes instruction");
-        let payload = json_value
-            .as_object()
-            .and_then(|map| map.get("RegisterSmartContractBytes"))
-            .and_then(|value| value.as_object())
-            .expect("bytes payload present");
-        assert_eq!(
-            payload.get("code_hash"),
-            Some(&json::Value::String(hash_literal(0xCC))),
-        );
-        assert_eq!(
-            payload.get("code"),
-            Some(&json::Value::String(STANDARD.encode(&code_bytes))),
-        );
-
-        let reconstructed = value_to_instruction(json_value.clone())
-            .expect("deserialize RegisterSmartContractBytes");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn activate_contract_instance_instruction_json_roundtrip() {
-        let authority = AccountId::new(KeyPair::random().public_key().clone());
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &test_network_id(b"activate-contract-instance"),
-            &authority,
-            1,
-            iroha_data_model::nexus::DataSpaceId::new(0),
-        )
-        .expect("contract address");
-        let instruction: InstructionBox = Box::new(ActivateContractInstance {
-            contract_address,
-            code_hash: Hash::prehashed(sample_hash(0x44)),
-        })
-        .into_instruction_box();
-
-        let json_value = instruction_to_json_value(&instruction)
-            .expect("serialize ActivateContractInstance instruction");
-        assert!(
-            json_value
-                .as_object()
-                .and_then(|map| map.get("ActivateContractInstance"))
-                .is_some()
-        );
-
-        let reconstructed =
-            value_to_instruction(json_value.clone()).expect("deserialize ActivateContractInstance");
-        assert_eq!(reconstructed, instruction);
-    }
-
-    #[test]
-    fn js_builder_create_kaigi_payload_matches() {
-        // Mirrors the payload assembled by the JavaScript builders/tests.
-        let host = account_json_literal(&sample_account("wonderland"));
-        let billing_account = account_json_literal(&sample_account("wonderland"));
-        let relay_id = account_json_literal(&sample_account("wonderland"));
-        let payload = norito_json!({
-            "Kaigi": norito_json!({
-                "CreateKaigi": norito_json!({
-                    "call": norito_json!({
-                        "id": norito_json!({
-                            "domain_id": "wonderland.sora",
-                            "call_name": "weekly-sync"
-                        }),
-                        "host": host,
-                        "title": "Weekly Sync",
-                        "description": "Roadmap alignment",
-                        "max_participants": 16,
-                        "gas_rate_per_minute": 120,
-                        "metadata": norito_json!({
-                            "topic": "status"
-                        }),
-                        "scheduled_start_ms": 1_700_000_000_000_u64,
-                        "billing_account": billing_account,
-                        "privacy_mode": norito_json!({
-                            "mode": "ZkRosterV1",
-                            "state": json::Value::Null
-                        }),
-                        "relay_manifest": norito_json!({
-                            "hops": vec![norito_json!({
-                                "relay_id": relay_id,
-                                "hpke_public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
-                                "weight": 5
-                            })],
-                            "expiry_ms": 1_700_111_000_000_u64
-                        })
-                    })
-                })
-            })
-        });
-        let json_payload = json::to_json(&payload).expect("serialize payload to json");
-
-        let value: json::Value =
-            norito::json::from_json(&json_payload).expect("parse builder json into Value");
-        if let Some(host) = value
-            .get("Kaigi")
-            .and_then(|v| v.get("CreateKaigi"))
-            .and_then(|v| v.get("call"))
-            .and_then(|v| v.get("host"))
-            .and_then(|v| v.as_str())
-        {
-            AccountId::parse_encoded(host)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("host account id");
-        }
-        if let Some(billing) = value
-            .get("Kaigi")
-            .and_then(|v| v.get("CreateKaigi"))
-            .and_then(|v| v.get("call"))
-            .and_then(|v| v.get("billing_account"))
-            .and_then(|v| v.as_str())
-        {
-            AccountId::parse_encoded(billing)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("billing account id");
-        }
-        if let Some(relay_id) = value
-            .get("Kaigi")
-            .and_then(|v| v.get("CreateKaigi"))
-            .and_then(|v| v.get("call"))
-            .and_then(|v| v.get("relay_manifest"))
-            .and_then(|v| v.get("hops"))
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.get("relay_id"))
-            .and_then(|v| v.as_str())
-        {
-            AccountId::parse_encoded(relay_id)
-                .map(iroha_data_model::account::ParsedAccountId::into_account_id)
-                .expect("relay account id");
-        }
-
-        instruction_from_json(&json_payload).expect("JS builder payload must be parsable");
-    }
-
-    #[test]
-    fn decode_signed_contract_call_json_exposes_expected_code_hash() {
-        disable_packed_struct_once();
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"js-contract-call");
-        let expected_code_hash = Hash::new(b"js-decoder-contract-code");
-        let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
-            &network_id,
-            &authority,
-            3,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("contract address");
-        let transaction = TransactionBuilder::new(
-            network_id,
-            authority,
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_executable(Executable::ContractCall(
-            iroha_data_model::transaction::executable::ContractInvocation {
-                contract_address,
-                expected_code_hash,
-                entrypoint: "run".to_owned(),
-                arguments: None,
-            },
-        ))
-        .sign(keypair.private_key());
-        let bytes = norito::to_bytes(&transaction).expect("encode signed transaction");
-        let decoded = decode_signed_transaction_json(Uint8Array::from(bytes))
-            .expect("decode signed transaction JSON");
-        let value: json::Value = json::from_str(&decoded).expect("parse decoder JSON");
-        let expected_code_hash_literal =
-            json::to_value(&expected_code_hash).expect("serialize expected code hash");
-
-        assert_eq!(
-            value
-                .get("payload")
-                .and_then(|payload| payload.get("instructions"))
-                .and_then(|instructions| instructions.get("ContractCall"))
-                .and_then(|call| call.get("expected_code_hash"))
-                .and_then(json::Value::as_str),
-            expected_code_hash_literal.as_str()
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0126, "lib.rs", "decode_signed_contract_call_json_exposes_expected_code_hash", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2484e506353853d2b7ac5570b3792e556750c3dc66ab4cb5bbc43637c62d1c12", "d876d7f3e73cdd77c451c2658374d8646d63efb4b753b5af7f86cb02e39c30bd", "133733183c5c3b172edabbac75e823de91a48c5435909ca6dfbacc3e57cfbf16", 1 => { disable_packed_struct_once(); let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"js-contract-call"); let expected_code_hash = Hash::new(b"js-decoder-contract-code"); let contract_address = iroha_data_model::smart_contract::ContractAddress::derive( &network_id, &authority, 3, DataSpaceId::UNIVERSAL, ) .expect("contract address"); let transaction = TransactionBuilder::new( network_id, authority, iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None), ) .with_executable(Executable::ContractCall( iroha_data_model::transaction::executable::ContractInvocation { contract_address, expected_code_hash, entrypoint: "run".to_owned(), arguments: None, }, )) .sign(keypair.private_key()); let bytes = norito::to_bytes(&transaction).expect("encode signed transaction"); let decoded = decode_signed_transaction_json(Uint8Array::from(bytes)) .expect("decode signed transaction JSON"); let value: json::Value = json::from_str(&decoded).expect("parse decoder JSON"); let expected_code_hash_literal = json::to_value(&expected_code_hash).expect("serialize expected code hash"); assert_eq!( value .get("payload") .and_then(|payload| payload.get("instructions")) .and_then(|instructions| instructions.get("ContractCall")) .and_then(|call| call.get("expected_code_hash")) .and_then(json::Value::as_str), expected_code_hash_literal.as_str() ); });
 
     #[test]
     fn build_transaction_from_instructions_json_roundtrip() {
@@ -19433,88 +14987,9 @@ seiyaku Privacy {
         );
     }
 
-    #[test]
-    fn build_executable_batch_transaction_preserves_mixed_order_and_tag() {
-        disable_packed_struct_once();
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"mixed-batch-network");
-        let contract_address =
-            ContractAddress::derive(&network_id, &authority, 9, DataSpaceId::UNIVERSAL)
-                .expect("contract address");
-        let expected_code_hash = Hash::new(b"js-host-mixed-batch-code");
-        let instruction: InstructionBox = Register::<Domain>::domain(Domain::new(
-            DomainId::try_new("mixed-batch", "universal").expect("domain id"),
-        ))
-        .into();
-        let instruction_value =
-            instruction_to_json_value(&instruction).expect("instruction JSON value");
-        let instruction_entry = json::to_json(&norito_json!({
-            "kind": "instruction",
-            "instruction": instruction_value
-        }))
-        .expect("instruction entry JSON");
-        let call_entry = json::to_json(&norito_json!({
-            "kind": "contractCall",
-            "contractAddress": contract_address.to_string(),
-            "expectedCodeHash": hex::encode_upper(expected_code_hash.as_ref()),
-            "entrypoint": "run",
-            "arguments": vec![0x4b_u8, 0x4f, 0x54, 0x4f]
-        }))
-        .expect("contract-call entry JSON");
-        let (_, secret) = keypair.private_key().to_bytes();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0127, "lib.rs", "build_executable_batch_transaction_preserves_mixed_order_and_tag", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e09110ba89c61d53eb019679b46077dffc8c86ed2f3ef4bab489427070ad5498", "a630303c77f23a65d03043b1f1f3a664ce33b2f43eb520d2af050a820a295400", "cc0d7ade4db1345e8403a86d6d45c1f5366713ba4b68f089deee3deaa03526e0", 8 => { disable_packed_struct_once(); let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"mixed-batch-network"); let contract_address = ContractAddress::derive(&network_id, &authority, 9, DataSpaceId::UNIVERSAL) .expect("contract address"); let expected_code_hash = Hash::new(b"js-host-mixed-batch-code"); let instruction: InstructionBox = Register::<Domain>::domain(Domain::new( DomainId::try_new("mixed-batch", "universal").expect("domain id"), )) .into(); let instruction_value = instruction_to_json_value(&instruction).expect("instruction JSON value"); let instruction_entry = json::to_json(&norito_json!({ "kind": "instruction", "instruction": instruction_value })) .expect("instruction entry JSON"); let call_entry = json::to_json(&norito_json!({ "kind": "contractCall", "contractAddress": contract_address.to_string(), "expectedCodeHash": hex::encode_upper(expected_code_hash.as_ref()), "entrypoint": "run", "arguments": vec![0x4b_u8, 0x4f, 0x54, 0x4f] })) .expect("contract-call entry JSON"); let (_, secret) = keypair.private_key().to_bytes(); let result = build_executable_batch_transaction( Uint8Array::from(network_id.as_bytes().to_vec()), account_json_literal(&authority), vec![instruction_entry.clone(), call_entry, instruction_entry], authority_fee_payment_json_with_gas(10_000), None, Some(1_700_000_000_000), Some(5_000), Some(42), Uint8Array::from(secret), Some("ed25519".to_owned()), ) .expect("mixed batch transaction"); let tx = decode_signed_transaction(result.signed_transaction.as_ref()).expect("decode"); assert_eq!(&tx.instructions().encode()[..4], &4_u32.to_le_bytes()); let Executable::Batch(entries) = tx.instructions() else { panic!("expected batch executable") }; assert_eq!(entries.len(), 3); assert!(matches!(entries[0], ExecutableBatchItem::Instruction(_))); let ExecutableBatchItem::ContractCall(invocation) = &entries[1] else { panic!("expected contract call in the middle") }; assert_eq!(invocation.contract_address, contract_address); assert_eq!(invocation.expected_code_hash, expected_code_hash); assert_eq!(invocation.entrypoint, "run"); assert_eq!( invocation.arguments.as_deref(), Some(&[0x4b, 0x4f, 0x54, 0x4f][..]) ); assert!(matches!(entries[2], ExecutableBatchItem::Instruction(_))); });
 
-        let result = build_executable_batch_transaction(
-            Uint8Array::from(network_id.as_bytes().to_vec()),
-            account_json_literal(&authority),
-            vec![instruction_entry.clone(), call_entry, instruction_entry],
-            authority_fee_payment_json_with_gas(10_000),
-            None,
-            Some(1_700_000_000_000),
-            Some(5_000),
-            Some(42),
-            Uint8Array::from(secret),
-            Some("ed25519".to_owned()),
-        )
-        .expect("mixed batch transaction");
-
-        let tx = decode_signed_transaction(result.signed_transaction.as_ref()).expect("decode");
-        assert_eq!(&tx.instructions().encode()[..4], &4_u32.to_le_bytes());
-        let Executable::Batch(entries) = tx.instructions() else {
-            panic!("expected batch executable")
-        };
-        assert_eq!(entries.len(), 3);
-        assert!(matches!(entries[0], ExecutableBatchItem::Instruction(_)));
-        let ExecutableBatchItem::ContractCall(invocation) = &entries[1] else {
-            panic!("expected contract call in the middle")
-        };
-        assert_eq!(invocation.contract_address, contract_address);
-        assert_eq!(invocation.expected_code_hash, expected_code_hash);
-        assert_eq!(invocation.entrypoint, "run");
-        assert_eq!(
-            invocation.arguments.as_deref(),
-            Some(&[0x4b, 0x4f, 0x54, 0x4f][..])
-        );
-        assert!(matches!(entries[2], ExecutableBatchItem::Instruction(_)));
-    }
-
-    #[test]
-    fn executable_batch_parser_requires_gas_for_contract_calls() {
-        let fee_payment = FeePaymentIntent::authority(Vec::new(), None);
-        let error = checked_batch_executable(
-            vec![ExecutableBatchItem::ContractCall(ContractInvocation {
-                contract_address: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
-                    .parse()
-                    .expect("contract address"),
-                expected_code_hash: Hash::new(b"js-host-missing-gas"),
-                entrypoint: "run".to_owned(),
-                arguments: None,
-            })],
-            &fee_payment,
-        )
-        .expect_err("contract call requires gas");
-        assert!(error.reason.contains("gas limit is required"));
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0128, "lib.rs", "executable_batch_parser_requires_gas_for_contract_calls", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ad27034c5f08f4fb6f32fb7344988e86b398916bdfe82e397224ebb98f949f8b", "4ee9f868666dad6793d1bb1d2a95e60447fd8bc99113dc68f5c596e0f9e467ab", "ce0e185761d103018dc729c94d14b08c95ffcd7c4a754cf18b972ee37ecad470", 1 => { let fee_payment = FeePaymentIntent::authority(Vec::new(), None); let error = checked_batch_executable( vec![ExecutableBatchItem::ContractCall(ContractInvocation { contract_address: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh" .parse() .expect("contract address"), expected_code_hash: Hash::new(b"js-host-missing-gas"), entrypoint: "run".to_owned(), arguments: None, })], &fee_payment, ) .expect_err("contract call requires gas"); assert!(error.reason.contains("gas limit is required")); });
 
     #[test]
     fn build_ivm_proved_transaction_roundtrip() {
@@ -19772,519 +15247,37 @@ seiyaku Privacy {
         };
         let receipt = TransactionSubmissionReceipt::sign(payload, &key_pair);
         let bytes = to_bytes(&receipt).expect("encode receipt");
-        let decoded =
-            decode_transaction_receipt_json(bytes.into()).expect("decode receipt into json");
+        let decoded = sorafs_orderbook_submission::decode_transaction_receipt_json(bytes.into())
+            .expect("decode receipt into json");
         let expected = json::to_json(&receipt).expect("serialize receipt json");
         assert_eq!(decoded, expected);
     }
 
-    #[test]
-    fn build_transaction_with_empty_instructions_fails() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority = AccountId::new(keypair.public_key().clone());
-        let network_id = test_network_id(b"empty-instructions");
-        let (_, secret_bytes) = keypair.private_key().to_bytes();
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0129, "lib.rs", "build_transaction_with_empty_instructions_fails", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cf7f8e0cb7bff42a71f7487194235bbd9e57cab17c7a9915a2bb62b7397723b6", "395b3b36984e034ca2b410b1e2bb4e1120cdb3948a71b9217e13ad5c1590c27b", "4379136319bb40c11c67d8134a904e7ec3fe5651d7bc2b43124c6559527e4b62", 1 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority = AccountId::new(keypair.public_key().clone()); let network_id = test_network_id(b"empty-instructions"); let (_, secret_bytes) = keypair.private_key().to_bytes(); let result = build_transaction_from_instructions_json( network_id, authority, Vec::new(), authority_fee_payment_json(), None, None, None, None, &secret_bytes, None, ); assert!(result.is_err()); });
 
-        let result = build_transaction_from_instructions_json(
-            network_id,
-            authority,
-            Vec::new(),
-            authority_fee_payment_json(),
-            None,
-            None,
-            None,
-            None,
-            &secret_bytes,
-            None,
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0130, "lib.rs", "instruction_batch_hash_binds_every_authorized_instruction", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "de7ec3d4c5aba0ea502a4f1494dfd16ab4c1763bce1c53e024ae22d95216a76e", "689bcdb03d117d6c82ed900b9f35613452d2fc1dc95ae7f5c9643d03035aab39", "fcd9f9fc20f690425c207b61430a598eda5ba091224931127080a5d48ba51713", 3 => { let first = hash_instruction_batch(vec![ "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}" .to_owned(), ]) .expect("hash first instruction batch"); let second = hash_instruction_batch(vec![ "{\"Mint\":{\"TriggerRepetitions\":{\"object\":2,\"destination\":\"demo::trigger\"}}}" .to_owned(), ]) .expect("hash second instruction batch"); assert_eq!(first.len(), 32); assert_eq!(second.len(), 32); assert_ne!(first.as_ref(), second.as_ref()); });
 
-        assert!(result.is_err());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0131, "lib.rs", "cancel_asset_lock_json_uses_exact_compare_and_cancel_shape", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2a630e7ff22bed3c3aa35ce6380ff6992beb19736392f719acd6de715da706af", "f903c9f1238930bb88268812897fb27a009338937f99c0e55555430446d67cb1", "d60014bedec208c075c0ffefae4c3ed90d241d92ae91dabfa98ef4bceeb36c99", 3 => { let cancel = CancelAssetLock::new( EscrowId::new(Hash::new(b"js-host-cancel-asset-lock")), Quantity::from(15_u32), ); let input = norito_json!({ "CancelAssetLock": json::to_value(&cancel).expect("cancel JSON") }); let instruction = value_to_instruction(input.clone()).expect("parse CancelAssetLock"); assert_eq!( instruction .as_any() .downcast_ref::<CancelAssetLock>() .expect("typed CancelAssetLock"), &cancel ); assert_eq!( instruction_to_json_value(&instruction).expect("render CancelAssetLock"), input ); let bytes = norito::to_bytes(&InstructionBox::from(cancel)) .expect("encode CancelAssetLock instruction"); let decoded = decode_instruction_aligned(&bytes).expect("decode CancelAssetLock instruction"); assert!( decoded.as_any().downcast_ref::<CancelAssetLock>().is_some(), "native decoder must preserve the typed CancelAssetLock" ); });
 
-    #[test]
-    fn instruction_batch_hash_binds_every_authorized_instruction() {
-        let first = hash_instruction_batch(vec![
-            "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}"
-                .to_owned(),
-        ])
-        .expect("hash first instruction batch");
-        let second = hash_instruction_batch(vec![
-            "{\"Mint\":{\"TriggerRepetitions\":{\"object\":2,\"destination\":\"demo::trigger\"}}}"
-                .to_owned(),
-        ])
-        .expect("hash second instruction batch");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0132, "lib.rs", "cancel_asset_lock_json_rejects_legacy_zero_and_noncanonical_inputs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "96110103caebc516cfb32e80b67a0bb95d475564c46ef0d1d99ca223f6453a5a", "5a8f935af0ab5e276a16f6ea633ddf7b086694695e4130659e649117155418d6", "a22a54f0c1ed1c1eae44e731a912801935a37e97a0df44cc922063e194fb2fdc", 5 => { let cancel = CancelAssetLock::new( EscrowId::new(Hash::new(b"js-host-cancel-asset-lock-strict")), Quantity::from(15_u32), ); let canonical_payload = json::to_value(&cancel).expect("cancel JSON"); for missing in ["escrow_id", "expected_remaining_amount"] { let mut payload = canonical_payload.clone(); payload .as_object_mut() .expect("cancel payload object") .remove(missing); let error = value_to_instruction(norito_json!({ "CancelAssetLock": payload })) .expect_err("missing CancelAssetLock field must be rejected"); assert!( error.reason.contains("missing field"), "unexpected missing-{missing} error: {}", error.reason ); } for amount in [ json::Value::String("0".to_owned()), json::Value::String("-1".to_owned()), json::Value::String("01".to_owned()), json::Value::String("1.0".to_owned()), json::Value::Number(json::Number::from(1_u64)), ] { let mut payload = canonical_payload.clone(); payload .as_object_mut() .expect("cancel payload object") .insert("expected_remaining_amount".to_owned(), amount); value_to_instruction(norito_json!({ "CancelAssetLock": payload })) .expect_err("invalid CancelAssetLock quantity must be rejected"); } let mut payload = canonical_payload.clone(); payload .as_object_mut() .expect("cancel payload object") .insert("compatibility".to_owned(), json::Value::Bool(true)); let error = value_to_instruction(norito_json!({ "CancelAssetLock": payload })) .expect_err("CancelAssetLock must reject compatibility fields"); assert!(error.reason.contains("unexpected field")); let canonical_escrow = canonical_payload .as_object() .and_then(|payload| payload.get("escrow_id")) .and_then(json::Value::as_str) .expect("canonical CancelAssetLock escrow id") .to_owned(); let bare_escrow = canonical_escrow .strip_prefix("hash:") .and_then(|literal| literal.split_once('#')) .map(|(body, _)| body.to_owned()) .expect("canonical hash literal"); for escrow_id in [bare_escrow, canonical_escrow.to_lowercase()] { let mut payload = canonical_payload.clone(); payload .as_object_mut() .expect("cancel payload object") .insert("escrow_id".to_owned(), json::Value::String(escrow_id)); let error = value_to_instruction(norito_json!({ "CancelAssetLock": payload })) .expect_err("noncanonical CancelAssetLock escrow id must be rejected"); assert!( error .reason .contains("canonical uppercase checksummed hash literal"), "unexpected noncanonical escrow-id error: {}", error.reason ); } let error = value_to_instruction(norito_json!({ "CancelAssetLock": canonical_payload, "compatibility": true })) .expect_err("CancelAssetLock envelope must contain one instruction"); assert!(error.reason.contains("envelope contains unexpected field")); let zero: InstructionBox = CancelAssetLock::new( EscrowId::new(Hash::new(b"js-host-zero-cancel-asset-lock")), Quantity::from(0_u32), ) .into(); let error = instruction_to_json_value(&zero) .expect_err("native renderer must reject a zero precondition"); assert!(error.reason.contains("must be positive")); });
 
-        assert_eq!(first.len(), 32);
-        assert_eq!(second.len(), 32);
-        assert_ne!(first.as_ref(), second.as_ref());
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0133, "lib.rs", "settlement_instruction_json_is_explicit_and_canonical", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ecd909a7e22021b1e7224578a1939b0d659bffcc943a288bf414a941f81169a0", "4fd6bd275034ce6c75fac50a6b7823fa638f41cd2421cc10559fdf47ca36be6c", "81eaee61b8f82b560a463471ff07ff46c91e6011d4608056c292198295686ed3", 7 => { let request_hash = Hash::new(b"js-host-fx-oracle-request"); let oracle_event = iroha_data_model::oracle::FeedEvent { feed_id: "aed_pkr_rate".parse().expect("feed id"), feed_config_version: iroha_data_model::oracle::FeedConfigVersion(1), slot: 7, request_hash, outcome: iroha_data_model::oracle::FeedEventOutcome::Success( iroha_data_model::oracle::FeedSuccess { value: iroha_data_model::oracle::ObservationValue::new(76, 0), entries: Vec::new(), }, ), }; let settle = SettleFxCorridor { policy_id: "aed_pkr".parse().expect("policy name"), expected_policy_revision: 3, source_asset_definition_id: AssetDefinitionId::derive_from_components( DomainId::try_new("cbuae", "universal").expect("source asset domain"), "aed".parse().expect("source asset name"), ), destination_asset_definition_id: AssetDefinitionId::derive_from_components( DomainId::try_new("sbp", "universal").expect("destination asset domain"), "pkr".parse().expect("destination asset name"), ), settlement_id: "fx_1".parse().expect("settlement id"), recipient: AccountId::new( KeyPair::random_with_algorithm(Algorithm::Ed25519) .public_key() .clone(), ), source_amount: Quantity::from(5_u32), expected_destination_amount: Quantity::from(380_u32), oracle_evidence: FxCorridorOracleEvidence { feed_id: oracle_event.feed_id.clone(), feed_config_version: oracle_event.feed_config_version, slot: oracle_event.slot, request_hash: oracle_event.request_hash, event_hash: HashOf::new(&oracle_event), }, }; let input = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": json::to_value(&settle).expect("settle JSON") }) }); let instruction = value_to_instruction(input.clone()).expect("parse settlement"); assert!( instruction .as_any() .downcast_ref::<SettlementInstructionBox>() .is_some() ); assert_eq!( instruction_to_json_value(&instruction).expect("render settlement"), input ); let multiple = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": json::to_value(&settle).expect("settle JSON"), "Dvp": Value::Object(Map::new()) }) }); assert!(value_to_instruction(multiple).is_err()); let mut invalid = json::to_value(&settle).expect("settle JSON"); invalid .as_object_mut() .expect("settlement payload object") .insert("source_amount".into(), Value::String("-1".into())); let negative = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": invalid }) }); assert!(value_to_instruction(negative).is_err()); let mut unknown_payload = json::to_value(&settle).expect("settle JSON"); unknown_payload .as_object_mut() .expect("settlement payload object") .insert("compatibility".to_owned(), Value::Bool(true)); let unknown_field = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": unknown_payload }) }); let error = value_to_instruction(unknown_field) .expect_err("SettleFxCorridor must reject unknown fields"); assert!(error.reason.contains("unexpected field")); let mut missing_payload = json::to_value(&settle).expect("settle JSON"); missing_payload .as_object_mut() .expect("settlement payload object") .remove("expected_policy_revision"); let missing_field = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": missing_payload }) }); let error = value_to_instruction(missing_field) .expect_err("SettleFxCorridor must reject missing fields"); assert!(error.reason.contains("missing field")); let extra_envelope = norito_json!({ "Settlement": norito_json!({ "SettleFxCorridor": json::to_value(&settle).expect("settle JSON") }), "compatibility": true }); let error = value_to_instruction(extra_envelope) .expect_err("Settlement must use the explicit envelope parser"); assert!(error.reason.contains("envelope contains unexpected field")); });
 
-    #[test]
-    fn cancel_asset_lock_json_uses_exact_compare_and_cancel_shape() {
-        let cancel = CancelAssetLock::new(
-            EscrowId::new(Hash::new(b"js-host-cancel-asset-lock")),
-            Quantity::from(15_u32),
-        );
-        let input = norito_json!({
-            "CancelAssetLock": json::to_value(&cancel).expect("cancel JSON")
-        });
-        let instruction = value_to_instruction(input.clone()).expect("parse CancelAssetLock");
-        assert_eq!(
-            instruction
-                .as_any()
-                .downcast_ref::<CancelAssetLock>()
-                .expect("typed CancelAssetLock"),
-            &cancel
-        );
-        assert_eq!(
-            instruction_to_json_value(&instruction).expect("render CancelAssetLock"),
-            input
-        );
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0134, "lib.rs", "embedded_source_revision_reports_the_build_marker", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c84936224d32f0993a1bcc56d8a4730ce77b13e0d787d075cc26bf98454886ce", "99acc4cdc4690e608558fe80c744d98453ac35ba9a4a7bf54040b65578a3b4a2", "b70e88fbf75a7c8495f1161cc6fd2d32f6e5dad197ca4e038870dbbf6dd7e7d9", 1 => { assert_eq!( embedded_source_revision(), option_env!("IROHA_GIT_COMMIT_HASH").unwrap_or("unknown") ); });
 
-        let bytes = norito::to_bytes(&InstructionBox::from(cancel))
-            .expect("encode CancelAssetLock instruction");
-        let decoded =
-            decode_instruction_aligned(&bytes).expect("decode CancelAssetLock instruction");
-        assert!(
-            decoded.as_any().downcast_ref::<CancelAssetLock>().is_some(),
-            "native decoder must preserve the typed CancelAssetLock"
-        );
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0135, "lib.rs", "register_account_json_uses_the_explicit_strict_envelope_parser", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d89402dde05ca81c4c3acbca5bec6ea739c65853e1942a054919652d9afb563c", "b12febc71277d94363a1f0ac350ee3abeeac9ba7d9e54641b896f82e2fe5dfb5", "9eaa3a05789d9b1537881ca545e1a8b163b8937c7f827243df3740679c87738a", 4 => { let account = NewAccount::new(AccountId::new( KeyPair::random_with_algorithm(Algorithm::Ed25519) .public_key() .clone(), )); let account_json = json::to_value(&account).expect("serialize new account"); let canonical = norito_json!({ "Register": norito_json!({ "Account": account_json.clone() }) }); value_to_instruction(canonical).expect("parse canonical account registration"); let account_id = account_json .get("id") .cloned() .expect("serialized account id"); let defaults = norito_json!({ "Register": norito_json!({ "Account": norito_json!({ "id": account_id }) }) }); value_to_instruction(defaults).expect("current optional account defaults"); let mut unknown_account_json = account_json.clone(); unknown_account_json .as_object_mut() .expect("account JSON object") .insert("compatibility".to_owned(), json::Value::Bool(true)); let unknown_field = norito_json!({ "Register": norito_json!({ "Account": unknown_account_json }) }); assert!(value_to_instruction(unknown_field).is_err()); let extra_variant = norito_json!({ "Register": norito_json!({ "Account": account_json.clone(), "Compatibility": norito::json::Value::Object(norito::json::Map::new()) }) }); assert!(value_to_instruction(extra_variant).is_err()); let extra_envelope = norito_json!({ "Register": norito_json!({ "Account": account_json }), "SetParameter": norito::json::Value::Object(norito::json::Map::new()) }); let error = value_to_instruction(extra_envelope) .expect_err("Register envelope must reject sibling instructions"); assert!(error.reason.contains("envelope contains unexpected field")); assert!(value_to_instruction(norito_json!({"Register": json::Value::Null})).is_err()); });
 
-    #[test]
-    fn cancel_asset_lock_json_rejects_legacy_zero_and_noncanonical_inputs() {
-        let cancel = CancelAssetLock::new(
-            EscrowId::new(Hash::new(b"js-host-cancel-asset-lock-strict")),
-            Quantity::from(15_u32),
-        );
-        let canonical_payload = json::to_value(&cancel).expect("cancel JSON");
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0136, "lib.rs", "build_time_trigger_action_encodes_expected_schedule", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "469fb137acc9a4cd0f36cda75450106a34f386e6709374bc880d584f662c8010", "b5a250ba501d358d6cb2b1dc388a4d9270c60ebf180c7c5442949d6c53b72aed", "fb0c80ff70a87f9c017bde5a07273ca4b88507096c313a6fb62a5aae11221980", 5 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority_id = AccountId::new(keypair.public_key().clone()); let encoded = build_time_trigger_action( account_json_literal(&authority_id), vec![ "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}" .to_owned(), ], 1_735_000_000_000i64, Some(60_000i64), Some(2), Some("{\"label\":\"demo\"}".to_owned()), ) .expect("time trigger action"); let bytes = STANDARD.decode(encoded).expect("base64"); let archived = from_bytes::<Action>(&bytes).expect("decode action"); let action = Action::try_deserialize(archived).expect("action value"); assert_eq!(action.authority(), &authority_id); assert!(matches!(action.repeats(), Repeats::Exactly(2))); match action.filter() { EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) => { assert_eq!(schedule.start_ms, 1_735_000_000_000); assert_eq!(schedule.period_ms, Some(60_000)); } other => panic!("unexpected filter: {other:?}"), } assert!( action .metadata() .contains(&"label".parse().expect("label key")) ); });
 
-        for missing in ["escrow_id", "expected_remaining_amount"] {
-            let mut payload = canonical_payload.clone();
-            payload
-                .as_object_mut()
-                .expect("cancel payload object")
-                .remove(missing);
-            let error = value_to_instruction(norito_json!({
-                "CancelAssetLock": payload
-            }))
-            .expect_err("missing CancelAssetLock field must be rejected");
-            assert!(
-                error.reason.contains("missing field"),
-                "unexpected missing-{missing} error: {}",
-                error.reason
-            );
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0137, "lib.rs", "build_precommit_trigger_action_encodes_filter", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ad8a89d8ecb737a8501a24145d962a630a988178dca67b1ee06b14fd08837d4a", "b1fe693e5d7b0186d72f50455b1fafcd05912add6dd523865c0832cc1ca25854", "015fbb5b6a531a788e569e6411812a871bef4c50755c4667108411835967c0fa", 2 => { let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519); let authority_id = AccountId::new(keypair.public_key().clone()); let encoded = build_precommit_trigger_action( account_json_literal(&authority_id), vec![ "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}" .to_owned(), ], None, None, ) .expect("pre-commit action"); let bytes = STANDARD.decode(encoded).expect("base64"); let archived = from_bytes::<Action>(&bytes).expect("decode action"); let action = Action::try_deserialize(archived).expect("action value"); assert_eq!(action.authority(), &authority_id); assert!(matches!(action.repeats(), Repeats::Indefinitely)); match action.filter() { EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)) => {} other => panic!("unexpected filter: {other:?}"), } });
 
-        for amount in [
-            json::Value::String("0".to_owned()),
-            json::Value::String("-1".to_owned()),
-            json::Value::String("01".to_owned()),
-            json::Value::String("1.0".to_owned()),
-            json::Value::Number(json::Number::from(1_u64)),
-        ] {
-            let mut payload = canonical_payload.clone();
-            payload
-                .as_object_mut()
-                .expect("cancel payload object")
-                .insert("expected_remaining_amount".to_owned(), amount);
-            value_to_instruction(norito_json!({
-                "CancelAssetLock": payload
-            }))
-            .expect_err("invalid CancelAssetLock quantity must be rejected");
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0138, "lib.rs", "da_manifest_chunker_handle_binding_resolves_profile", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8157030d8279c09978b8c5651502cb157a84dc7082e71f1e1a1755d103288185", "db33b947ea57db878fd64d3d8e560e7df7fe521535cd142da39744f594523802", "a4f079c32e7e4f2a914143ec6ab36de12b6d9598e82e73ee6f80f7ad56505189", 1 => { ensure_packed_struct_disabled(); let fixture = build_da_manifest_fixture(); let handle = da_manifest_chunker_handle(Buffer::from(fixture.manifest_bytes.clone()).into()) .expect("chunker handle"); assert_eq!(handle, "sorafs.sf1@1.0.0"); });
 
-        let mut payload = canonical_payload.clone();
-        payload
-            .as_object_mut()
-            .expect("cancel payload object")
-            .insert("compatibility".to_owned(), json::Value::Bool(true));
-        let error = value_to_instruction(norito_json!({
-            "CancelAssetLock": payload
-        }))
-        .expect_err("CancelAssetLock must reject compatibility fields");
-        assert!(error.reason.contains("unexpected field"));
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0139, "lib.rs", "local_fetch_integrity_error_maps_to_invalid_argument", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0034b855f824e19f3718be93484e81e7a3d205f8353671987be9e13c8af2e299", "2ef2a1085c3bb6a536330b3027647d968f6f66cc56e64e385d8210985cf6ce42", "66f07bf236bc55344ba43307a6c257376fc37ae357ac972fc00e06f48954cc7c", 2 => { let error = map_local_fetch_error(LocalFetchError::IntegrityVerificationDisabled( "verify_digests", )); assert_eq!(error.status, napi::Status::InvalidArg); assert_eq!( error.reason, "verify_digests must remain enabled for first-release SoraFS fetch integrity" ); });
 
-        let canonical_escrow = canonical_payload
-            .as_object()
-            .and_then(|payload| payload.get("escrow_id"))
-            .and_then(json::Value::as_str)
-            .expect("canonical CancelAssetLock escrow id")
-            .to_owned();
-        let bare_escrow = canonical_escrow
-            .strip_prefix("hash:")
-            .and_then(|literal| literal.split_once('#'))
-            .map(|(body, _)| body.to_owned())
-            .expect("canonical hash literal");
-        for escrow_id in [bare_escrow, canonical_escrow.to_lowercase()] {
-            let mut payload = canonical_payload.clone();
-            payload
-                .as_object_mut()
-                .expect("cancel payload object")
-                .insert("escrow_id".to_owned(), json::Value::String(escrow_id));
-            let error = value_to_instruction(norito_json!({
-                "CancelAssetLock": payload
-            }))
-            .expect_err("noncanonical CancelAssetLock escrow id must be rejected");
-            assert!(
-                error
-                    .reason
-                    .contains("canonical uppercase checksummed hash literal"),
-                "unexpected noncanonical escrow-id error: {}",
-                error.reason
-            );
-        }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0140, "lib.rs", "da_proof_summary_binding_verifies_payload", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c8d78bbf0fd0b74aacaab3020a4c8ab455d2086130d126d32fbdd297d45489aa", "f04e7f5288f04e7eb72bb67856895bb58f00e644596d97af123dfa13fbc3c8eb", "f9f514d0d9732dbcd8941b8ed41624b525acf2ef57edc882340c79ed16133094", 6 => { ensure_packed_struct_disabled(); let fixture = build_da_manifest_fixture(); let summary = da_generate_proof_summary( Buffer::from(fixture.manifest_bytes.clone()), Buffer::from(fixture.payload.clone()), Some(JsDaProofOptions { sample_count: Some(3), sample_seed: Some(JsU64(99)), leaf_indexes: Some(vec![0, 1]), }), ) .expect("proof summary"); assert_eq!(summary.blob_hash_hex, hex::encode(fixture.blob_hash)); assert_eq!(summary.chunk_root_hex, hex::encode(fixture.chunk_root)); assert_eq!(summary.leaf_count.0, fixture.leaf_count as u64); assert_eq!(summary.sample_count, 3); assert!(!summary.proofs.is_empty()); assert!(summary.proofs.iter().all(|proof| proof.verified)); });
 
-        let error = value_to_instruction(norito_json!({
-            "CancelAssetLock": canonical_payload,
-            "compatibility": true
-        }))
-        .expect_err("CancelAssetLock envelope must contain one instruction");
-        assert!(error.reason.contains("envelope contains unexpected field"));
-
-        let zero: InstructionBox = CancelAssetLock::new(
-            EscrowId::new(Hash::new(b"js-host-zero-cancel-asset-lock")),
-            Quantity::from(0_u32),
-        )
-        .into();
-        let error = instruction_to_json_value(&zero)
-            .expect_err("native renderer must reject a zero precondition");
-        assert!(error.reason.contains("must be positive"));
-    }
-
-    #[test]
-    fn settlement_instruction_json_is_explicit_and_canonical() {
-        let request_hash = Hash::new(b"js-host-fx-oracle-request");
-        let oracle_event = iroha_data_model::oracle::FeedEvent {
-            feed_id: "aed_pkr_rate".parse().expect("feed id"),
-            feed_config_version: iroha_data_model::oracle::FeedConfigVersion(1),
-            slot: 7,
-            request_hash,
-            outcome: iroha_data_model::oracle::FeedEventOutcome::Success(
-                iroha_data_model::oracle::FeedSuccess {
-                    value: iroha_data_model::oracle::ObservationValue::new(76, 0),
-                    entries: Vec::new(),
-                },
-            ),
-        };
-        let settle = SettleFxCorridor {
-            policy_id: "aed_pkr".parse().expect("policy name"),
-            expected_policy_revision: 3,
-            source_asset_definition_id: AssetDefinitionId::derive_from_components(
-                DomainId::try_new("cbuae", "universal").expect("source asset domain"),
-                "aed".parse().expect("source asset name"),
-            ),
-            destination_asset_definition_id: AssetDefinitionId::derive_from_components(
-                DomainId::try_new("sbp", "universal").expect("destination asset domain"),
-                "pkr".parse().expect("destination asset name"),
-            ),
-            settlement_id: "fx_1".parse().expect("settlement id"),
-            recipient: AccountId::new(
-                KeyPair::random_with_algorithm(Algorithm::Ed25519)
-                    .public_key()
-                    .clone(),
-            ),
-            source_amount: Quantity::from(5_u32),
-            expected_destination_amount: Quantity::from(380_u32),
-            oracle_evidence: FxCorridorOracleEvidence {
-                feed_id: oracle_event.feed_id.clone(),
-                feed_config_version: oracle_event.feed_config_version,
-                slot: oracle_event.slot,
-                request_hash: oracle_event.request_hash,
-                event_hash: HashOf::new(&oracle_event),
-            },
-        };
-        let input = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON")
-            })
-        });
-        let instruction = value_to_instruction(input.clone()).expect("parse settlement");
-        assert!(
-            instruction
-                .as_any()
-                .downcast_ref::<SettlementInstructionBox>()
-                .is_some()
-        );
-        assert_eq!(
-            instruction_to_json_value(&instruction).expect("render settlement"),
-            input
-        );
-
-        let multiple = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON"),
-                "Dvp": Value::Object(Map::new())
-            })
-        });
-        assert!(value_to_instruction(multiple).is_err());
-
-        let mut invalid = json::to_value(&settle).expect("settle JSON");
-        invalid
-            .as_object_mut()
-            .expect("settlement payload object")
-            .insert("source_amount".into(), Value::String("-1".into()));
-        let negative = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": invalid
-            })
-        });
-        assert!(value_to_instruction(negative).is_err());
-
-        let mut unknown_payload = json::to_value(&settle).expect("settle JSON");
-        unknown_payload
-            .as_object_mut()
-            .expect("settlement payload object")
-            .insert("compatibility".to_owned(), Value::Bool(true));
-        let unknown_field = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": unknown_payload
-            })
-        });
-        let error = value_to_instruction(unknown_field)
-            .expect_err("SettleFxCorridor must reject unknown fields");
-        assert!(error.reason.contains("unexpected field"));
-
-        let mut missing_payload = json::to_value(&settle).expect("settle JSON");
-        missing_payload
-            .as_object_mut()
-            .expect("settlement payload object")
-            .remove("expected_policy_revision");
-        let missing_field = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": missing_payload
-            })
-        });
-        let error = value_to_instruction(missing_field)
-            .expect_err("SettleFxCorridor must reject missing fields");
-        assert!(error.reason.contains("missing field"));
-
-        let extra_envelope = norito_json!({
-            "Settlement": norito_json!({
-                "SettleFxCorridor": json::to_value(&settle).expect("settle JSON")
-            }),
-            "compatibility": true
-        });
-        let error = value_to_instruction(extra_envelope)
-            .expect_err("Settlement must use the explicit envelope parser");
-        assert!(error.reason.contains("envelope contains unexpected field"));
-    }
-
-    #[test]
-    fn embedded_source_revision_reports_the_build_marker() {
-        assert_eq!(
-            embedded_source_revision(),
-            option_env!("IROHA_GIT_COMMIT_HASH").unwrap_or("unknown")
-        );
-    }
-
-    #[test]
-    fn register_account_json_uses_the_explicit_strict_envelope_parser() {
-        let account = NewAccount::new(AccountId::new(
-            KeyPair::random_with_algorithm(Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        ));
-        let account_json = json::to_value(&account).expect("serialize new account");
-        let canonical = norito_json!({
-            "Register": norito_json!({
-                "Account": account_json.clone()
-            })
-        });
-        value_to_instruction(canonical).expect("parse canonical account registration");
-
-        let account_id = account_json
-            .get("id")
-            .cloned()
-            .expect("serialized account id");
-        let defaults = norito_json!({
-            "Register": norito_json!({
-                "Account": norito_json!({
-                    "id": account_id
-                })
-            })
-        });
-        value_to_instruction(defaults).expect("current optional account defaults");
-
-        let mut unknown_account_json = account_json.clone();
-        unknown_account_json
-            .as_object_mut()
-            .expect("account JSON object")
-            .insert("compatibility".to_owned(), json::Value::Bool(true));
-        let unknown_field = norito_json!({
-            "Register": norito_json!({
-                "Account": unknown_account_json
-            })
-        });
-        assert!(value_to_instruction(unknown_field).is_err());
-
-        let extra_variant = norito_json!({
-            "Register": norito_json!({
-                "Account": account_json.clone(),
-                "Compatibility": norito::json::Value::Object(norito::json::Map::new())
-            })
-        });
-        assert!(value_to_instruction(extra_variant).is_err());
-
-        let extra_envelope = norito_json!({
-            "Register": norito_json!({
-                "Account": account_json
-            }),
-            "SetParameter": norito::json::Value::Object(norito::json::Map::new())
-        });
-        let error = value_to_instruction(extra_envelope)
-            .expect_err("Register envelope must reject sibling instructions");
-        assert!(error.reason.contains("envelope contains unexpected field"));
-        assert!(value_to_instruction(norito_json!({"Register": json::Value::Null})).is_err());
-    }
-
-    #[test]
-    fn build_time_trigger_action_encodes_expected_schedule() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority_id = AccountId::new(keypair.public_key().clone());
-        let encoded = build_time_trigger_action(
-            account_json_literal(&authority_id),
-            vec![
-                "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}"
-                    .to_owned(),
-            ],
-            1_735_000_000_000i64,
-            Some(60_000i64),
-            Some(2),
-            Some("{\"label\":\"demo\"}".to_owned()),
-        )
-        .expect("time trigger action");
-        let bytes = STANDARD.decode(encoded).expect("base64");
-        let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
-        assert_eq!(action.authority(), &authority_id);
-        assert!(matches!(action.repeats(), Repeats::Exactly(2)));
-        match action.filter() {
-            EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) => {
-                assert_eq!(schedule.start_ms, 1_735_000_000_000);
-                assert_eq!(schedule.period_ms, Some(60_000));
-            }
-            other => panic!("unexpected filter: {other:?}"),
-        }
-        assert!(
-            action
-                .metadata()
-                .contains(&"label".parse().expect("label key"))
-        );
-    }
-
-    #[test]
-    fn build_precommit_trigger_action_encodes_filter() {
-        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
-        let authority_id = AccountId::new(keypair.public_key().clone());
-        let encoded = build_precommit_trigger_action(
-            account_json_literal(&authority_id),
-            vec![
-                "{\"Mint\":{\"TriggerRepetitions\":{\"object\":1,\"destination\":\"demo::trigger\"}}}"
-                    .to_owned(),
-            ],
-            None,
-            None,
-        )
-        .expect("pre-commit action");
-        let bytes = STANDARD.decode(encoded).expect("base64");
-        let archived = from_bytes::<Action>(&bytes).expect("decode action");
-        let action = Action::try_deserialize(archived).expect("action value");
-        assert_eq!(action.authority(), &authority_id);
-        assert!(matches!(action.repeats(), Repeats::Indefinitely));
-        match action.filter() {
-            EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)) => {}
-            other => panic!("unexpected filter: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn da_manifest_chunker_handle_binding_resolves_profile() {
-        ensure_packed_struct_disabled();
-        let fixture = build_da_manifest_fixture();
-        let handle =
-            da_manifest_chunker_handle(Buffer::from(fixture.manifest_bytes.clone()).into())
-                .expect("chunker handle");
-        assert_eq!(handle, "sorafs.sf1@1.0.0");
-    }
-
-    #[test]
-    fn local_fetch_integrity_error_maps_to_invalid_argument() {
-        let error = map_local_fetch_error(LocalFetchError::IntegrityVerificationDisabled(
-            "verify_digests",
-        ));
-
-        assert_eq!(error.status, napi::Status::InvalidArg);
-        assert_eq!(
-            error.reason,
-            "verify_digests must remain enabled for first-release SoraFS fetch integrity"
-        );
-    }
-
-    #[test]
-    fn da_proof_summary_binding_verifies_payload() {
-        ensure_packed_struct_disabled();
-        let fixture = build_da_manifest_fixture();
-        let summary = da_generate_proof_summary(
-            Buffer::from(fixture.manifest_bytes.clone()),
-            Buffer::from(fixture.payload.clone()),
-            Some(JsDaProofOptions {
-                sample_count: Some(3),
-                sample_seed: Some(JsU64(99)),
-                leaf_indexes: Some(vec![0, 1]),
-            }),
-        )
-        .expect("proof summary");
-        assert_eq!(summary.blob_hash_hex, hex::encode(fixture.blob_hash));
-        assert_eq!(summary.chunk_root_hex, hex::encode(fixture.chunk_root));
-        assert_eq!(summary.leaf_count.0, fixture.leaf_count as u64);
-        assert_eq!(summary.sample_count, 3);
-        assert!(!summary.proofs.is_empty());
-        assert!(summary.proofs.iter().all(|proof| proof.verified));
-    }
-
-    #[test]
-    fn taikai_cache_stats_conversion_populates_js_struct() {
-        let mut evictions = EvictionStats::default();
-        evictions.hot.expired = 1;
-        evictions.hot.capacity = 2;
-        evictions.warm.expired = 3;
-        evictions.warm.capacity = 4;
-        evictions.cold.expired = 5;
-        evictions.cold.capacity = 6;
-
-        let stats = TaikaiCacheStatsSnapshot {
-            hits: TierStats {
-                hot: 7,
-                warm: 8,
-                cold: 9,
-            },
-            misses: 10,
-            inserts: TierStats {
-                hot: 11,
-                warm: 12,
-                cold: 13,
-            },
-            evictions,
-            promotions: PromotionStats {
-                warm_to_hot: 14,
-                cold_to_warm: 15,
-                cold_to_hot: 16,
-            },
-            qos_denials: QosStats {
-                priority: 17,
-                standard: 18,
-                bulk: 19,
-            },
-        };
-
-        let js = JsTaikaiCacheStats::from(stats);
-        assert_eq!(js.hits.hot.0, 7);
-        assert_eq!(js.evictions.warm.capacity.0, 4);
-        assert_eq!(js.promotions.cold_to_hot.0, 16);
-        assert_eq!(js.qos_denials.standard.0, 18);
-        assert_eq!(js.misses.0, 10);
-    }
+    iroha_js_host_logical_case!(#[test] sync iroha_js_host_case_0141, "lib.rs", "taikai_cache_stats_conversion_populates_js_struct", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1be841b208823b717d17fab6eb8634980405748d7a428315e3c32d3f1ac60825", "c09319b02b4925c9a8237b6cda7c2779e34efab6bececb413e7f808bbe3a27c5", "4f2c6429c61819a79ed0d2f1ab9b66262f53c78f2abd6d8db9bcf4e47a2d522d", 5 => { let mut evictions = EvictionStats::default(); evictions.hot.expired = 1; evictions.hot.capacity = 2; evictions.warm.expired = 3; evictions.warm.capacity = 4; evictions.cold.expired = 5; evictions.cold.capacity = 6; let stats = TaikaiCacheStatsSnapshot { hits: TierStats { hot: 7, warm: 8, cold: 9, }, misses: 10, inserts: TierStats { hot: 11, warm: 12, cold: 13, }, evictions, promotions: PromotionStats { warm_to_hot: 14, cold_to_warm: 15, cold_to_hot: 16, }, qos_denials: QosStats { priority: 17, standard: 18, bulk: 19, }, }; let js = JsTaikaiCacheStats::from(stats); assert_eq!(js.hits.hot.0, 7); assert_eq!(js.evictions.warm.capacity.0, 4); assert_eq!(js.promotions.cold_to_hot.0, 16); assert_eq!(js.qos_denials.standard.0, 18); assert_eq!(js.misses.0, 10); });
 
     include!("taikai_queue_stats_test.rs");
 }

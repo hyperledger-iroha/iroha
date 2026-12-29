@@ -1,15 +1,7 @@
 use ivm::{IVM, IVMHost, Memory, PointerType, syscalls, zk_verify};
 
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
+mod common;
+use common::make_raw_tlv as make_tlv;
 
 #[test]
 fn zk_roots_get_roundtrip() {

@@ -181,33 +181,42 @@ class FuzzSmokeInventoryTests(unittest.TestCase):
                     (manifest.parent / relative_path).is_file(), relative_path
                 )
 
-    def test_release_workflow_pins_inventory_check_and_crash_artifacts(self) -> None:
-        """The release job cannot silently regain optional or partial selection."""
+    def test_release_workflow_uses_pending_authenticated_fuzz_preflight(self) -> None:
+        """The release job blocks before artifact or fuzz-tool discovery."""
 
         workflow = WORKFLOW.read_text(encoding="utf-8")
         adversarial_job = workflow.split("  adversarial:\n", 1)[1].split(
             "\n  format:\n", 1
         )[0]
         for required in (
-            "toolchain: nightly-2025-05-08",
-            "--version 0.13.2",
-            "--locked",
-            "RUNS: \"10000\"",
-            "FUZZ_MAX_TOTAL_TIME: \"60\"",
-            "FUZZ_RSS_LIMIT_MB: \"3072\"",
-            "FUZZ_CODEGEN_UNITS: \"16\"",
-            "python3 -m unittest -v",
-            "pytests.scripts.corpora_integrity_replay_test",
-            "pytests.scripts.fuzz_smoke_inventory_test",
-            "scripts/fuzz_smoke.sh --strict",
+            "Verify exact workflow source",
+            'test "$(git rev-parse HEAD)" = "$source_sha"',
+            'test "$WORKFLOW_SHA" = "$source_sha"',
+            'test -z "$(git status --porcelain=v1 --untracked-files=all)"',
+            "Validate pending authenticated nightly fuzz inputs",
+            "python3 scripts/run_authenticated_fuzz.py",
+            "--qualification ci/authenticated_fuzz_inputs.json",
+            "--expected-source-commit \"${{ github.sha }}\"",
+            "--json-out \"$RUNNER_TEMP/authenticated-fuzz-preflight.json\"",
+            "Upload authenticated nightly fuzz preflight evidence",
             "if: always()",
+            "workspace-release-fuzz-preflight-${{ github.run_id }}-${{ github.run_attempt }}",
+            "${{ runner.temp }}/authenticated-fuzz-preflight.json",
+            "if-no-files-found: error",
+        ):
+            self.assertIn(required, adversarial_job)
+        for forbidden in (
+            "toolchain: nightly-2025-05-08",
+            "cargo +nightly",
+            "cargo install",
+            "scripts/fuzz_smoke.sh --strict",
+            "actions/download-artifact",
+            "github.token",
+            "continue-on-error",
             "crates/norito/fuzz/artifacts",
             "crates/ivm/fuzz/artifacts",
         ):
-            self.assertIn(required, adversarial_job)
-        self.assertNotIn(
-            "scripts/fuzz_smoke.sh --strict --numeric-v1-only", adversarial_job
-        )
+            self.assertNotIn(forbidden, adversarial_job)
 
 
 if __name__ == "__main__":

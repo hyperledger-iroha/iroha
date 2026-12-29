@@ -32,7 +32,6 @@ use iroha_data_model::musubi::{
     MusubiContentDigestV1, MusubiDependencyKindV1, MusubiDependencyReqV1, MusubiReleaseManifestV1,
     MusubiSemanticReleaseManifestV1, MusubiVerificationLockV1, MusubiVerificationNodeV1,
 };
-use iroha_data_model::name::Name;
 use sorafs_car::{
     CarBuildPlan, CarStreamingWriter, ChunkSink, ChunkStore, ChunkStoreError, DirectoryPayload,
     FilePayload, ProfileId, compute_chunk_plan_digest_sha3,
@@ -40,6 +39,10 @@ use sorafs_car::{
 };
 use sorafs_manifest::{DagCodecId, GovernanceProofs, ManifestBuilder, PinPolicy, StorageClass};
 
+use crate::platform_fs::{
+    is_bidi_control, is_reserved_windows_component, metadata_has_one_hard_link,
+    metadata_is_link_or_reparse, normalize_portable_component, set_no_follow,
+};
 use crate::workspace::MAX_MANIFEST_BYTES;
 
 #[cfg(unix)]
@@ -848,30 +851,6 @@ fn absolute_path(path: &Path) -> Result<PathBuf, CacheError> {
     }
 }
 
-fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        metadata.file_type().is_symlink()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        true
-    }
-}
-
-fn metadata_has_one_hard_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
-}
-
 fn metadata_is_safe_regular_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
         && !metadata_is_link_or_reparse(metadata)
@@ -1666,7 +1645,7 @@ fn validate_portable_cache_component(component: &str) -> Result<(), CacheError> 
                 || matches!(character, '<' | '>' | '"' | '|' | '?' | '*')
         })
         || is_reserved_windows_component(component)
-        || normalize_nfc_cache_component(component).as_deref() != Ok(component)
+        || normalize_portable_component(component).as_deref() != Ok(component)
     {
         return Err(CacheError::CorruptEntry(format!(
             "cache path component `{component}` is not portable"
@@ -1675,59 +1654,8 @@ fn validate_portable_cache_component(component: &str) -> Result<(), CacheError> 
     Ok(())
 }
 
-fn normalize_nfc_cache_component(component: &str) -> Result<String, ()> {
-    let mut output = String::with_capacity(component.len());
-    let mut segment = String::new();
-    let flush = |segment: &mut String, output: &mut String| -> Result<(), ()> {
-        if segment.is_empty() {
-            return Ok(());
-        }
-        let normalized = Name::from_str(segment).map_err(|_| ())?;
-        output.push_str(normalized.as_ref());
-        segment.clear();
-        Ok(())
-    };
-    for character in component.chars() {
-        if matches!(character, '@' | '#' | '$') || character.is_whitespace() {
-            flush(&mut segment, &mut output)?;
-            output.push(character);
-        } else {
-            segment.push(character);
-        }
-    }
-    flush(&mut segment, &mut output)?;
-    Ok(output)
-}
-
 fn portable_cache_component_key(component: &str) -> String {
     component.chars().flat_map(char::to_lowercase).collect()
-}
-
-fn is_reserved_windows_component(component: &str) -> bool {
-    let basename = component.split('.').next().unwrap_or(component);
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
-        .iter()
-        .any(|reserved| basename.eq_ignore_ascii_case(reserved))
-    {
-        return true;
-    }
-    if let (Some(prefix), Some(suffix)) = (basename.get(..3), basename.get(3..)) {
-        let numbered = prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT");
-        let digit = suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9');
-        return numbered && (digit || matches!(suffix, "¹" | "²" | "³"));
-    }
-    false
-}
-
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 fn inventory_tree(root: &Path) -> Result<TreeInventory, CacheError> {
@@ -2747,51 +2675,6 @@ fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         let _ = (left, right);
         false
     }
-}
-
-fn set_no_follow(options: &mut OpenOptions) {
-    #[cfg(unix)]
-    options.custom_flags(platform_no_follow_flag());
-    #[cfg(not(unix))]
-    let _ = options;
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const fn platform_no_follow_flag() -> i32 {
-    0o400000
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android")),
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0x100
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const fn platform_no_follow_flag() -> i32 {
-    0
 }
 
 fn rename_no_replace(

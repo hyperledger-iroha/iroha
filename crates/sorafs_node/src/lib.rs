@@ -71,19 +71,20 @@ pub use moderation::{
     ModerationEvidenceViewerAuditReportInput, ModerationEvidenceViewerError,
     ModerationEvidenceViewerSessionInput, ModerationEvidenceViewerSessionRecord,
     ModerationEvidenceViewerSnapshot, ModerationModelRegistryError,
-    ModerationModelRegistrySnapshot, ModerationQuarantineKeyOperationErrorV1,
-    ModerationQuarantineKeyProviderBindingV1, ModerationQuarantineKeyProviderQualificationErrorV1,
+    ModerationModelRegistryReadView, ModerationModelRegistrySnapshot,
+    ModerationQuarantineKeyOperationErrorV1, ModerationQuarantineKeyProviderBindingV1,
+    ModerationQuarantineKeyProviderQualificationErrorV1,
     ModerationQuarantineKeyProviderQualificationV1,
     ModerationQuarantineKeyProviderReadinessErrorV1, ModerationQuarantineKeyWrapper,
     ModerationQuarantineObjectError, ModerationQuarantineObjectInput,
     ModerationQuarantineObjectPayload, ModerationQuarantineObjectRangePayload,
     ModerationQuarantineObjectRecord, ModerationQuarantineObjectSnapshot,
-    ModerationQuarantineRecord, ModerationQuarantineReleaseInput, ModerationQuarantineReviewInput,
-    ModerationQuarantineState, ModerationReproRegistryRecord,
+    ModerationQuarantineReadView, ModerationQuarantineRecord, ModerationQuarantineReleaseInput,
+    ModerationQuarantineReviewInput, ModerationQuarantineState, ModerationReproRegistryRecord,
     ModerationScreeningAdmissionReceiptV1, ModerationScreeningAuthenticationError,
     ModerationScreeningAuthorityBundleV1, ModerationScreeningAuthorityV1, ModerationScreeningError,
-    ModerationScreeningInput, ModerationScreeningOutcome, ModerationScreeningRecord,
-    ModerationScreeningSnapshot, ModerationScreeningVerdict,
+    ModerationScreeningInput, ModerationScreeningOutcome, ModerationScreeningReadView,
+    ModerationScreeningRecord, ModerationScreeningSnapshot, ModerationScreeningVerdict,
     verify_authenticated_moderation_screening_v1,
 };
 pub use pdp_provider::{
@@ -335,6 +336,23 @@ pub struct ModerationEvidenceViewerAuditReportOutcome {
 enum GcIntentDisposition {
     DiscardedPreDomain,
     FinalizedCommitted,
+}
+
+#[derive(Clone, Copy)]
+enum GcBlockedReason {
+    ActiveRepair,
+    ActiveDeal,
+    SharedChunks,
+}
+
+impl GcBlockedReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ActiveRepair => GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1,
+            Self::ActiveDeal => GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1,
+            Self::SharedChunks => GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2986,6 +3004,16 @@ struct SuppressedPrivacyCycleCommitInput<'a> {
     request_receipt: PrivacyPublishRequestReceiptV1,
 }
 
+#[derive(Clone)]
+struct PrivacyPublicationState {
+    budget: PrivacyCompositionBudgetLedgerV1,
+    release_ledger: transparency::PrivacyReleaseLedgerV1,
+    published: BTreeSet<[u8; 16]>,
+    events: BTreeMap<String, PrivacyAggregateSourceEvent>,
+    request_receipts: BTreeMap<String, PrivacyPublishRequestReceiptV1>,
+    outbox: GovernanceOutboxRuntime,
+}
+
 const PRIVACY_PUBLISH_REQUEST_DIGEST_DOMAIN_V1: &[u8] =
     b"sorafs.node.transparency.privacy_publish_request.v1";
 
@@ -3156,6 +3184,59 @@ fn validate_privacy_release_lineage(
         ));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn privacy_release_record(
+    cycle_id: [u8; 16],
+    window: PrivacyAggregateCycleWindow,
+    config: &PrivacyAggregateCycleConfig,
+    private_source_digest: [u8; 32],
+    prf_evidence: Option<([u8; 32], [u8; 32])>,
+    budget_charge_digest: Option<[u8; 32]>,
+    publication_payload_digest: Option<[u8; 32]>,
+    published_aggregate_inventory_digest: Option<[u8; 32]>,
+    previous_publication_block_hash: Option<[u8; 32]>,
+    publication_block_hash: Option<[u8; 32]>,
+    status: transparency::PrivacyReleaseStatusV1,
+) -> Result<transparency::PrivacyReleaseRecordV1, GovernancePublishError> {
+    let (prf_request_binding, prf_commitment) = prf_evidence
+        .map_or((None, None), |(binding, commitment)| {
+            (Some(binding), Some(commitment))
+        });
+    Ok(transparency::PrivacyReleaseRecordV1 {
+        sequence: 0,
+        release_id: cycle_id,
+        query_id: config.query_id,
+        first_cycle_start_unix: config.first_cycle_start_unix,
+        cycle_seconds: config.cycle_seconds,
+        publish_delay_seconds: window
+            .due_at_unix
+            .checked_sub(window.cycle_end_unix)
+            .ok_or_else(|| {
+                GovernancePublishError::other(
+                    "privacy publication due timestamp precedes its release window",
+                )
+            })?,
+        cycle_start_unix: window.cycle_start_unix,
+        cycle_end_unix: window.cycle_end_unix,
+        due_at_unix: window.due_at_unix,
+        private_source_digest,
+        policy_digest: config.policy_digest,
+        population_inventory_digest: privacy_population_inventory_digest(&config.populations),
+        metric_schema_digest: privacy_metric_schema_digest(&config.metrics),
+        privacy: config.privacy,
+        prf_request_binding,
+        prf_commitment,
+        budget_charge_digest,
+        publication_payload_digest,
+        published_aggregate_inventory_digest,
+        previous_publication_block_hash,
+        publication_block_hash,
+        status,
+        previous_record_digest: None,
+        record_digest: [0; 32],
+    })
 }
 
 fn validate_privacy_publish_receipt_release(
@@ -3421,49 +3502,53 @@ pub struct NodeRuntimeDeps {
 
 impl std::fmt::Debug for NodeRuntimeDeps {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NodeRuntimeDeps")
-            .field(
+        let fields = [
+            (
                 "moderation_quarantine_key_wrapper",
-                &self.moderation_quarantine_key_wrapper.is_some(),
-            )
-            .field(
+                self.moderation_quarantine_key_wrapper.is_some(),
+            ),
+            (
                 "privacy_cycle_prf_provider",
-                &self.privacy_cycle_prf_provider.is_some(),
-            )
-            .field(
+                self.privacy_cycle_prf_provider.is_some(),
+            ),
+            (
                 "privacy_release_anchor",
-                &self.privacy_release_anchor.is_some(),
-            )
-            .field(
+                self.privacy_release_anchor.is_some(),
+            ),
+            (
                 "transparency_leader_lease_provider",
-                &self.transparency_leader_lease_provider.is_some(),
-            )
-            .field(
+                self.transparency_leader_lease_provider.is_some(),
+            ),
+            (
                 "fenced_transparency_publisher",
-                &self.fenced_transparency_publisher.is_some(),
-            )
-            .field(
+                self.fenced_transparency_publisher.is_some(),
+            ),
+            (
                 "fenced_transparency_head_reader",
-                &self.fenced_transparency_head_reader.is_some(),
-            )
-            .field(
+                self.fenced_transparency_head_reader.is_some(),
+            ),
+            (
                 "governance_dag_signer",
-                &self.governance_dag_signer.is_some(),
-            )
-            .field(
+                self.governance_dag_signer.is_some(),
+            ),
+            (
                 "governance_dag_checkpoint_store",
-                &self.governance_dag_checkpoint_store.is_some(),
-            )
-            .field(
+                self.governance_dag_checkpoint_store.is_some(),
+            ),
+            (
                 "provider_ingest_checkpoint_runtime",
-                &self.provider_ingest_checkpoint_runtime.is_some(),
-            )
-            .field(
+                self.provider_ingest_checkpoint_runtime.is_some(),
+            ),
+            (
                 "por_finalized_replay_archive",
-                &self.por_finalized_replay_archive.is_some(),
-            )
-            .finish()
+                self.por_finalized_replay_archive.is_some(),
+            ),
+        ];
+        let mut debug = formatter.debug_struct("NodeRuntimeDeps");
+        for (name, present) in fields {
+            debug.field(name, &present);
+        }
+        debug.finish()
     }
 }
 
@@ -9060,6 +9145,36 @@ impl NodeHandle {
         Ok(publication)
     }
 
+    fn validated_privacy_release_ledger(
+        &self,
+        schedule: PrivacyAggregateScheduleConfig,
+        config: &PrivacyAggregateCycleConfig,
+    ) -> Result<transparency::PrivacyReleaseLedgerV1, GovernancePublishError> {
+        schedule.validate().map_err(|err| {
+            GovernancePublishError::other(format!("privacy aggregate schedule: {err}"))
+        })?;
+        config.validate().map_err(|err| {
+            GovernancePublishError::other(format!("privacy aggregate policy: {err}"))
+        })?;
+        if schedule.first_cycle_start_unix != config.first_cycle_start_unix
+            || schedule.cycle_seconds != config.cycle_seconds
+        {
+            return Err(GovernancePublishError::other(
+                "privacy aggregate schedule conflicts with the governed query cadence",
+            ));
+        }
+        let release_ledger = self
+            .privacy_release_ledger
+            .read()
+            .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
+            .clone();
+        release_ledger.validate().map_err(|error| {
+            GovernancePublishError::other(format!("invalid privacy release ledger: {error}"))
+        })?;
+        validate_privacy_release_lineage(&release_ledger, schedule, config)?;
+        Ok(release_ledger)
+    }
+
     /// Record one source event for later SFM-4c privacy aggregate publication.
     #[cfg(test)]
     pub(crate) fn record_privacy_aggregate_source_event(
@@ -9109,31 +9224,8 @@ impl NodeHandle {
         let configured_schedule = self.config.privacy_aggregate_schedule();
         let active_query = match (configured_schedule, configured_policy) {
             (Some(schedule), Some(policy)) => {
-                schedule.validate().map_err(|err| {
-                    GovernancePublishError::other(format!("privacy aggregate schedule: {err}"))
-                })?;
                 let config = policy.cycle_config();
-                config.validate().map_err(|err| {
-                    GovernancePublishError::other(format!("privacy aggregate policy: {err}"))
-                })?;
-                if schedule.first_cycle_start_unix != config.first_cycle_start_unix
-                    || schedule.cycle_seconds != config.cycle_seconds
-                {
-                    return Err(GovernancePublishError::other(
-                        "privacy aggregate schedule conflicts with the governed query cadence",
-                    ));
-                }
-                let release_ledger = self
-                    .privacy_release_ledger
-                    .read()
-                    .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
-                    .clone();
-                release_ledger.validate().map_err(|error| {
-                    GovernancePublishError::other(format!(
-                        "invalid privacy release ledger: {error}"
-                    ))
-                })?;
-                validate_privacy_release_lineage(&release_ledger, schedule, &config)?;
+                self.validated_privacy_release_ledger(schedule, &config)?;
                 Some((schedule, config))
             }
             (None, None) => None,
@@ -9733,28 +9825,7 @@ impl NodeHandle {
         self.ensure_durability_healthy()
             .map_err(GovernancePublishError::other)?;
         validate_privacy_publish_idempotency_key(&idempotency_key)?;
-        schedule.validate().map_err(|err| {
-            GovernancePublishError::other(format!("privacy aggregate schedule: {err}"))
-        })?;
-        config.validate().map_err(|err| {
-            GovernancePublishError::other(format!("privacy aggregate policy: {err}"))
-        })?;
-        if schedule.first_cycle_start_unix != config.first_cycle_start_unix
-            || schedule.cycle_seconds != config.cycle_seconds
-        {
-            return Err(GovernancePublishError::other(
-                "privacy aggregate schedule conflicts with the governed query cadence",
-            ));
-        }
-        let release_ledger = self
-            .privacy_release_ledger
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
-            .clone();
-        release_ledger.validate().map_err(|error| {
-            GovernancePublishError::other(format!("invalid privacy release ledger: {error}"))
-        })?;
-        validate_privacy_release_lineage(&release_ledger, schedule, &config)?;
+        let release_ledger = self.validated_privacy_release_ledger(schedule, &config)?;
         if self.privacy_release_anchor.is_none() {
             return Err(GovernancePublishError::other(
                 "finalized privacy release anchor is unavailable",
@@ -9978,6 +10049,49 @@ impl NodeHandle {
         })
     }
 
+    fn privacy_publication_state(&self) -> Result<PrivacyPublicationState, GovernancePublishError> {
+        Ok(PrivacyPublicationState {
+            budget: self
+                .privacy_composition_budget
+                .read()
+                .map_err(|_| GovernancePublishError::other("privacy composition budget poisoned"))?
+                .clone(),
+            release_ledger: self
+                .privacy_release_ledger
+                .read()
+                .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
+                .clone(),
+            published: self
+                .published_privacy_aggregate_cycles
+                .read()
+                .map_err(|_| {
+                    GovernancePublishError::other(
+                        "privacy aggregate published-cycle index poisoned",
+                    )
+                })?
+                .clone(),
+            events: self
+                .privacy_aggregate_source_events
+                .read()
+                .map_err(|_| {
+                    GovernancePublishError::other("privacy aggregate event index poisoned")
+                })?
+                .clone(),
+            request_receipts: self
+                .privacy_publish_request_receipts
+                .read()
+                .map_err(|_| {
+                    GovernancePublishError::other("privacy publish-request receipt index poisoned")
+                })?
+                .clone(),
+            outbox: self
+                .governance_outbox
+                .read()
+                .map_err(|_| GovernancePublishError::other("governance outbox lock poisoned"))?
+                .clone(),
+        })
+    }
+
     fn commit_published_privacy_cycle(
         &self,
         input: PublishedPrivacyCycleCommitInput<'_>,
@@ -10040,49 +10154,15 @@ impl NodeHandle {
         self.ensure_durability_healthy()
             .map_err(GovernancePublishError::other)?;
 
-        let previous_budget = self
-            .privacy_composition_budget
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy composition budget poisoned"))?
-            .clone();
-        let previous_release_ledger = self
-            .privacy_release_ledger
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
-            .clone();
-        let previous_published = self
-            .published_privacy_aggregate_cycles
-            .read()
-            .map_err(|_| {
-                GovernancePublishError::other("privacy aggregate published-cycle index poisoned")
-            })?
-            .clone();
-        let previous_events = self
-            .privacy_aggregate_source_events
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy aggregate event index poisoned"))?
-            .clone();
-        let previous_request_receipts = self
-            .privacy_publish_request_receipts
-            .read()
-            .map_err(|_| {
-                GovernancePublishError::other("privacy publish-request receipt index poisoned")
-            })?
-            .clone();
-        let previous_outbox = self
-            .governance_outbox
-            .read()
-            .map_err(|_| GovernancePublishError::other("governance outbox lock poisoned"))?
-            .clone();
-
-        let mut next_budget = previous_budget.clone();
+        let previous = self.privacy_publication_state()?;
+        let mut next = previous.clone();
         let budget_charge = match (
             config.privacy.epsilon_numerator,
             config.privacy.epsilon_denominator,
             composition_budget,
         ) {
             (Some(numerator), Some(denominator), Some(policy)) => Some(
-                next_budget
+                next.budget
                     .charge(
                         policy,
                         cycle_id,
@@ -10120,61 +10200,32 @@ impl NodeHandle {
         let publication_block_hash = publication.block.block_hash().map_err(|err| {
             GovernancePublishError::other(format!("hash privacy publication block: {err}"))
         })?;
-        let mut next_release_ledger = previous_release_ledger.clone();
-        let (prf_request_binding, prf_commitment) = prf_evidence
-            .map_or((None, None), |(binding, commitment)| {
-                (Some(binding), Some(commitment))
-            });
-        next_release_ledger
-            .append(transparency::PrivacyReleaseRecordV1 {
-                sequence: 0,
-                release_id: cycle_id,
-                query_id: config.query_id,
-                first_cycle_start_unix: config.first_cycle_start_unix,
-                cycle_seconds: config.cycle_seconds,
-                publish_delay_seconds: window
-                    .due_at_unix
-                    .checked_sub(window.cycle_end_unix)
-                    .ok_or_else(|| {
-                        GovernancePublishError::other(
-                            "privacy publication due timestamp precedes its release window",
-                        )
-                    })?,
-                cycle_start_unix: window.cycle_start_unix,
-                cycle_end_unix: window.cycle_end_unix,
-                due_at_unix: window.due_at_unix,
+        next.release_ledger
+            .append(privacy_release_record(
+                cycle_id,
+                window,
+                config,
                 private_source_digest,
-                policy_digest: config.policy_digest,
-                population_inventory_digest: privacy_population_inventory_digest(
-                    &config.populations,
-                ),
-                metric_schema_digest: privacy_metric_schema_digest(&config.metrics),
-                privacy: config.privacy,
-                prf_request_binding,
-                prf_commitment,
-                budget_charge_digest: budget_charge.map(|charge| charge.charge_digest),
-                publication_payload_digest: Some(publication_payload_digest),
-                published_aggregate_inventory_digest: Some(published_aggregate_inventory_digest),
-                previous_publication_block_hash: publication.block.previous_block_hash,
-                publication_block_hash: Some(publication_block_hash),
-                status: transparency::PrivacyReleaseStatusV1::Published,
-                previous_record_digest: None,
-                record_digest: [0; 32],
-            })
+                prf_evidence,
+                budget_charge.map(|charge| charge.charge_digest),
+                Some(publication_payload_digest),
+                Some(published_aggregate_inventory_digest),
+                publication.block.previous_block_hash,
+                Some(publication_block_hash),
+                transparency::PrivacyReleaseStatusV1::Published,
+            )?)
             .map_err(|error| {
                 GovernancePublishError::other(format!(
                     "append durable privacy release record: {error}"
                 ))
             })?;
 
-        let mut next_published = previous_published.clone();
-        if !next_published.insert(cycle_id) {
+        if !next.published.insert(cycle_id) {
             return Err(GovernancePublishError::other(
                 "privacy aggregate cycle was already committed",
             ));
         }
-        let mut next_events = previous_events.clone();
-        next_events.retain(|_, event| {
+        next.events.retain(|_, event| {
             event.occurred_at_unix < window.cycle_start_unix
                 || event.occurred_at_unix >= window.cycle_end_unix
         });
@@ -10196,35 +10247,20 @@ impl NodeHandle {
                 .map_err(|_| GovernancePublishError::other("GC eviction intent lock poisoned"))?;
             gc_eviction_reserved_outbox_slots(&intents)?
         };
-        let mut next_outbox = previous_outbox.clone();
         insert_governance_outbox_entry(
-            &mut next_outbox,
+            &mut next.outbox,
             GovernanceOutboxKindV1::TransparencyLedgerPublication,
             encoded,
             outbox_provenance,
             self.config.runtime_retention().state_entry_limit(),
             gc_reserved_slots,
         )?;
-        self.install_privacy_publication_state(
-            next_budget,
-            next_release_ledger,
-            next_published,
-            next_events,
-            next_request_receipts,
-            next_outbox,
-        )?;
+        self.install_privacy_publication_state(next)?;
         if let Err(err) = self.persist_auxiliary_runtime_checkpoint_unlocked() {
             if err.committed {
                 return Err(GovernancePublishError::other(err.to_string()));
             }
-            if let Err(rollback_err) = self.install_privacy_publication_state(
-                previous_budget,
-                previous_release_ledger,
-                previous_published,
-                previous_events,
-                previous_request_receipts,
-                previous_outbox,
-            ) {
+            if let Err(rollback_err) = self.install_privacy_publication_state(previous) {
                 self.mark_durability_unhealthy(format!(
                     "privacy publication precommit failure `{err}` could not be rolled back: {rollback_err}"
                 ));
@@ -10242,12 +10278,7 @@ impl NodeHandle {
 
     fn install_privacy_publication_state(
         &self,
-        budget: PrivacyCompositionBudgetLedgerV1,
-        release_ledger: transparency::PrivacyReleaseLedgerV1,
-        published: BTreeSet<[u8; 16]>,
-        events: BTreeMap<String, PrivacyAggregateSourceEvent>,
-        request_receipts: BTreeMap<String, PrivacyPublishRequestReceiptV1>,
-        outbox: GovernanceOutboxRuntime,
+        state: PrivacyPublicationState,
     ) -> Result<(), GovernancePublishError> {
         let mut budget_guard = self
             .privacy_composition_budget
@@ -10277,12 +10308,12 @@ impl NodeHandle {
             self.privacy_publish_request_receipts.write().map_err(|_| {
                 GovernancePublishError::other("privacy publish-request receipt index poisoned")
             })?;
-        *budget_guard = budget;
-        *release_guard = release_ledger;
-        *published_guard = published;
-        *events_guard = events;
-        *request_receipts_guard = request_receipts;
-        *outbox_guard = outbox;
+        *budget_guard = state.budget;
+        *release_guard = state.release_ledger;
+        *published_guard = state.published;
+        *events_guard = state.events;
+        *request_receipts_guard = state.request_receipts;
+        *outbox_guard = state.outbox;
         Ok(())
     }
 
@@ -10332,97 +10363,39 @@ impl NodeHandle {
                 "privacy publish-request receipt does not match the suppressed release",
             ));
         }
-        let previous_budget = self
-            .privacy_composition_budget
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy composition budget poisoned"))?
-            .clone();
-        let previous_release_ledger = self
-            .privacy_release_ledger
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy release ledger poisoned"))?
-            .clone();
-        let previous_published = self
-            .published_privacy_aggregate_cycles
-            .read()
-            .map_err(|_| {
-                GovernancePublishError::other("privacy aggregate published-cycle index poisoned")
-            })?
-            .clone();
-        let previous_events = self
-            .privacy_aggregate_source_events
-            .read()
-            .map_err(|_| GovernancePublishError::other("privacy aggregate event index poisoned"))?
-            .clone();
-        let previous_request_receipts = self
-            .privacy_publish_request_receipts
-            .read()
-            .map_err(|_| {
-                GovernancePublishError::other("privacy publish-request receipt index poisoned")
-            })?
-            .clone();
-        let previous_outbox = self
-            .governance_outbox
-            .read()
-            .map_err(|_| GovernancePublishError::other("governance outbox lock poisoned"))?
-            .clone();
-
-        let mut next_release_ledger = previous_release_ledger.clone();
-        next_release_ledger
-            .append(transparency::PrivacyReleaseRecordV1 {
-                sequence: 0,
-                release_id: cycle_id,
-                query_id: config.query_id,
-                first_cycle_start_unix: config.first_cycle_start_unix,
-                cycle_seconds: config.cycle_seconds,
-                publish_delay_seconds: window
-                    .due_at_unix
-                    .checked_sub(window.cycle_end_unix)
-                    .ok_or_else(|| {
-                        GovernancePublishError::other(
-                            "privacy publication due timestamp precedes its release window",
-                        )
-                    })?,
-                cycle_start_unix: window.cycle_start_unix,
-                cycle_end_unix: window.cycle_end_unix,
-                due_at_unix: window.due_at_unix,
+        let previous = self.privacy_publication_state()?;
+        let mut next = previous.clone();
+        next.release_ledger
+            .append(privacy_release_record(
+                cycle_id,
+                window,
+                config,
                 private_source_digest,
-                policy_digest: config.policy_digest,
-                population_inventory_digest: privacy_population_inventory_digest(
-                    &config.populations,
-                ),
-                metric_schema_digest: privacy_metric_schema_digest(&config.metrics),
-                privacy: config.privacy,
-                prf_request_binding: None,
-                prf_commitment: None,
-                budget_charge_digest: None,
-                publication_payload_digest: None,
-                published_aggregate_inventory_digest: None,
+                None,
+                None,
+                None,
+                None,
                 previous_publication_block_hash,
-                publication_block_hash: None,
-                status: transparency::PrivacyReleaseStatusV1::Suppressed,
-                previous_record_digest: None,
-                record_digest: [0; 32],
-            })
+                None,
+                transparency::PrivacyReleaseStatusV1::Suppressed,
+            )?)
             .map_err(|error| {
                 GovernancePublishError::other(format!(
                     "append durable suppressed privacy release record: {error}"
                 ))
             })?;
-        let mut next_published = previous_published.clone();
-        if !next_published.insert(cycle_id) {
+        if !next.published.insert(cycle_id) {
             return Err(GovernancePublishError::other(
                 "privacy aggregate cycle was already committed",
             ));
         }
-        let mut next_events = previous_events.clone();
-        next_events.retain(|_, event| {
+        next.events.retain(|_, event| {
             event.occurred_at_unix < window.cycle_start_unix
                 || event.occurred_at_unix >= window.cycle_end_unix
         });
-        let mut next_request_receipts = previous_request_receipts.clone();
-        if next_request_receipts.len() >= self.config.runtime_retention().state_entry_limit()
-            || next_request_receipts
+        if next.request_receipts.len() >= self.config.runtime_retention().state_entry_limit()
+            || next
+                .request_receipts
                 .insert(request_receipt.idempotency_key.clone(), request_receipt)
                 .is_some()
         {
@@ -10430,26 +10403,12 @@ impl NodeHandle {
                 "privacy publish-request receipt retention exhausted or duplicated",
             ));
         }
-        self.install_privacy_publication_state(
-            previous_budget.clone(),
-            next_release_ledger,
-            next_published,
-            next_events,
-            next_request_receipts,
-            previous_outbox.clone(),
-        )?;
+        self.install_privacy_publication_state(next)?;
         if let Err(err) = self.persist_auxiliary_runtime_checkpoint_unlocked() {
             if err.committed {
                 return Err(GovernancePublishError::other(err.to_string()));
             }
-            self.install_privacy_publication_state(
-                previous_budget,
-                previous_release_ledger,
-                previous_published,
-                previous_events,
-                previous_request_receipts,
-                previous_outbox,
-            )?;
+            self.install_privacy_publication_state(previous)?;
             return Err(GovernancePublishError::other(err.to_string()));
         }
         drop(checkpoint_guard);
@@ -10687,6 +10646,139 @@ impl NodeHandle {
         self.reputation_event_sender.subscribe()
     }
 
+    fn lock_moderation_model_registry_mutation(
+        &self,
+    ) -> Result<
+        (
+            std::sync::MutexGuard<'_, ()>,
+            std::sync::RwLockWriteGuard<'_, ModerationModelRegistry>,
+        ),
+        ModerationModelRegistryError,
+    > {
+        let mutation_guard = self
+            .runtime_mutation_lock
+            .lock()
+            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
+        self.ensure_durability_healthy()
+            .map_err(|message| ModerationModelRegistryError::Checkpoint { message })?;
+        let registry = self
+            .moderation_model_registry
+            .write()
+            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
+        Ok((mutation_guard, registry))
+    }
+
+    fn lock_moderation_screening_mutation(
+        &self,
+    ) -> Result<
+        (
+            std::sync::MutexGuard<'_, ()>,
+            std::sync::RwLockWriteGuard<'_, ModerationScreeningRuntime>,
+        ),
+        ModerationScreeningError,
+    > {
+        let mutation_guard = self
+            .runtime_mutation_lock
+            .lock()
+            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        self.ensure_durability_healthy()
+            .map_err(|message| ModerationScreeningError::Checkpoint { message })?;
+        let runtime = self
+            .moderation_screening
+            .write()
+            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        Ok((mutation_guard, runtime))
+    }
+
+    fn lock_moderation_evidence_viewer_mutation(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, ModerationEvidenceViewerError> {
+        let mutation_guard = self
+            .runtime_mutation_lock
+            .lock()
+            .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
+        self.ensure_durability_healthy()
+            .map_err(|message| ModerationEvidenceViewerError::Io {
+                path: "durability-state".to_owned(),
+                message,
+            })?;
+        Ok(mutation_guard)
+    }
+
+    fn commit_moderation_model_registry_mutation(
+        &self,
+        registry: &mut ModerationModelRegistry,
+        previous: ModerationModelRegistrySnapshot,
+        rollback_context: &'static str,
+    ) -> Result<(), ModerationModelRegistryError> {
+        if let Err(err) = self.persist_moderation_model_registry_snapshot(&registry.snapshot()) {
+            if err.committed {
+                return Err(ModerationModelRegistryError::Checkpoint {
+                    message: err.to_string(),
+                });
+            }
+            if let Err(rollback) = registry.restore_snapshot(previous) {
+                let message = self.record_unrecoverable_rollback(rollback_context, rollback);
+                return Err(ModerationModelRegistryError::Checkpoint { message });
+            }
+            return Err(ModerationModelRegistryError::Checkpoint {
+                message: err.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_moderation_screening_mutation(
+        &self,
+        runtime: &mut ModerationScreeningRuntime,
+        previous: ModerationScreeningSnapshot,
+        rollback_context: &'static str,
+    ) -> Result<(), ModerationScreeningError> {
+        if let Err(err) = self.persist_moderation_screening_snapshot(&runtime.snapshot()) {
+            if err.committed {
+                return Err(ModerationScreeningError::Checkpoint {
+                    message: err.to_string(),
+                });
+            }
+            if let Err(rollback) = runtime.restore_snapshot(previous) {
+                let message = self.record_unrecoverable_rollback(rollback_context, rollback);
+                return Err(ModerationScreeningError::Checkpoint { message });
+            }
+            return Err(ModerationScreeningError::Checkpoint {
+                message: err.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_moderation_evidence_viewer_mutation(
+        &self,
+        runtime: &mut ModerationEvidenceViewerRuntime,
+        previous: ModerationEvidenceViewerSnapshot,
+        rollback_context: &'static str,
+    ) -> Result<(), ModerationEvidenceViewerError> {
+        if let Err(err) = self.persist_moderation_evidence_viewer_snapshot(&runtime.snapshot()) {
+            if err.committed {
+                return Err(ModerationEvidenceViewerError::Io {
+                    path: "durability-state".to_owned(),
+                    message: err.to_string(),
+                });
+            }
+            if let Err(rollback) = runtime.restore_snapshot(previous) {
+                let message = self.record_unrecoverable_rollback(rollback_context, rollback);
+                return Err(ModerationEvidenceViewerError::Io {
+                    path: "durability-state".to_owned(),
+                    message,
+                });
+            }
+            return Err(ModerationEvidenceViewerError::Io {
+                path: "durability-state".to_owned(),
+                message: err.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Admit a governance-signed moderation reproducibility manifest into the local registry.
     ///
     /// The manifest is validated with the canonical data-model validator before
@@ -10701,36 +10793,14 @@ impl NodeHandle {
         &self,
         manifest: ModerationReproManifestV1,
     ) -> Result<ModerationReproRegistryRecord, ModerationModelRegistryError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationModelRegistryError::Checkpoint { message })?;
-        let mut registry = self
-            .moderation_model_registry
-            .write()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
+        let (_mutation_guard, mut registry) = self.lock_moderation_model_registry_mutation()?;
         let previous = registry.snapshot();
         let record = registry.admit_repro_manifest(manifest)?;
-        let committed = registry.snapshot();
-        if let Err(err) = self.persist_moderation_model_registry_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationModelRegistryError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = registry.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation model registry checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationModelRegistryError::Checkpoint { message });
-            }
-            return Err(ModerationModelRegistryError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_model_registry_mutation(
+            &mut registry,
+            previous,
+            "failed to roll back moderation model registry checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -10746,36 +10816,14 @@ impl NodeHandle {
         &self,
         manifest: AdversarialCorpusManifestV1,
     ) -> Result<ModerationCorpusRegistryRecord, ModerationModelRegistryError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationModelRegistryError::Checkpoint { message })?;
-        let mut registry = self
-            .moderation_model_registry
-            .write()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
+        let (_mutation_guard, mut registry) = self.lock_moderation_model_registry_mutation()?;
         let previous = registry.snapshot();
         let record = registry.admit_corpus_manifest(manifest)?;
-        let committed = registry.snapshot();
-        if let Err(err) = self.persist_moderation_model_registry_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationModelRegistryError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = registry.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation model registry checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationModelRegistryError::Checkpoint { message });
-            }
-            return Err(ModerationModelRegistryError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_model_registry_mutation(
+            &mut registry,
+            previous,
+            "failed to roll back moderation model registry checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -10797,6 +10845,25 @@ impl NodeHandle {
             .snapshot())
     }
 
+    /// Return a bounded deterministic read view of the local moderation model registry.
+    ///
+    /// Unlike snapshot export, this clones at most `limit` records from each
+    /// registry so request memory is proportional to the admitted response.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry lock is poisoned.
+    pub fn moderation_model_registry_read_view(
+        &self,
+        limit: usize,
+    ) -> Result<ModerationModelRegistryReadView, ModerationModelRegistryError> {
+        Ok(self
+            .moderation_model_registry
+            .read()
+            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?
+            .read_view(limit))
+    }
+
     /// Replace the local moderation model registry from a validated snapshot.
     ///
     /// The snapshot is duplicate-checked before it replaces local state, then it
@@ -10810,37 +10877,14 @@ impl NodeHandle {
         &self,
         snapshot: ModerationModelRegistrySnapshot,
     ) -> Result<(), ModerationModelRegistryError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationModelRegistryError::Checkpoint { message })?;
-        let mut registry = self
-            .moderation_model_registry
-            .write()
-            .map_err(|_| ModerationModelRegistryError::StateLockPoisoned)?;
+        let (_mutation_guard, mut registry) = self.lock_moderation_model_registry_mutation()?;
         let previous = registry.snapshot();
         registry.restore_snapshot(snapshot)?;
-        let committed = registry.snapshot();
-        if let Err(err) = self.persist_moderation_model_registry_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationModelRegistryError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = registry.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation model registry snapshot failure",
-                    rollback,
-                );
-                return Err(ModerationModelRegistryError::Checkpoint { message });
-            }
-            return Err(ModerationModelRegistryError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
-        Ok(())
+        self.commit_moderation_model_registry_mutation(
+            &mut registry,
+            previous,
+            "failed to roll back moderation model registry snapshot failure",
+        )
     }
 
     /// Install or rotate the active externally anchored screening authority.
@@ -11224,38 +11268,14 @@ impl NodeHandle {
         ModerationAuthenticatedScreeningOutcomeV1,
         ModerationAuthenticatedScreeningAdmissionError,
     > {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationScreeningError::Checkpoint { message })?;
-        let mut runtime = self
-            .moderation_screening
-            .write()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        let (_mutation_guard, mut runtime) = self.lock_moderation_screening_mutation()?;
         let previous = runtime.snapshot();
         let outcome = runtime.record_authenticated_screening(verified)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_screening_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationScreeningError::Checkpoint {
-                    message: err.to_string(),
-                }
-                .into());
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back authenticated moderation screening checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationScreeningError::Checkpoint { message }.into());
-            }
-            return Err(ModerationScreeningError::Checkpoint {
-                message: err.to_string(),
-            }
-            .into());
-        }
+        self.commit_moderation_screening_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back authenticated moderation screening checkpoint failure",
+        )?;
         Ok(outcome)
     }
 
@@ -11278,36 +11298,14 @@ impl NodeHandle {
         &self,
         input: ModerationScreeningInput,
     ) -> Result<ModerationScreeningOutcome, ModerationScreeningError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationScreeningError::Checkpoint { message })?;
-        let mut runtime = self
-            .moderation_screening
-            .write()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        let (_mutation_guard, mut runtime) = self.lock_moderation_screening_mutation()?;
         let previous = runtime.snapshot();
         let outcome = runtime.record_screening(input)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_screening_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationScreeningError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation screening checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationScreeningError::Checkpoint { message });
-            }
-            return Err(ModerationScreeningError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_screening_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation screening checkpoint failure",
+        )?;
         Ok(outcome)
     }
 
@@ -11324,36 +11322,14 @@ impl NodeHandle {
         &self,
         input: ModerationQuarantineReviewInput,
     ) -> Result<ModerationQuarantineRecord, ModerationScreeningError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationScreeningError::Checkpoint { message })?;
-        let mut runtime = self
-            .moderation_screening
-            .write()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        let (_mutation_guard, mut runtime) = self.lock_moderation_screening_mutation()?;
         let previous = runtime.snapshot();
         let record = runtime.review_quarantine(input)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_screening_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationScreeningError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation quarantine review checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationScreeningError::Checkpoint { message });
-            }
-            return Err(ModerationScreeningError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_screening_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation quarantine review checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -11371,36 +11347,14 @@ impl NodeHandle {
         &self,
         input: ModerationQuarantineReleaseInput,
     ) -> Result<ModerationQuarantineRecord, ModerationScreeningError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationScreeningError::Checkpoint { message })?;
-        let mut runtime = self
-            .moderation_screening
-            .write()
-            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
+        let (_mutation_guard, mut runtime) = self.lock_moderation_screening_mutation()?;
         let previous = runtime.snapshot();
         let record = runtime.release_quarantine(input)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_screening_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationScreeningError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation quarantine release checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationScreeningError::Checkpoint { message });
-            }
-            return Err(ModerationScreeningError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_screening_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation quarantine release checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -11417,6 +11371,54 @@ impl NodeHandle {
             .read()
             .map_err(|_| ModerationScreeningError::StateLockPoisoned)?
             .snapshot())
+    }
+
+    /// Return a bounded deterministic read view of local screening state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the screening runtime lock is poisoned.
+    pub fn moderation_screening_read_view(
+        &self,
+        limit: usize,
+    ) -> Result<ModerationScreeningReadView, ModerationScreeningError> {
+        Ok(self
+            .moderation_screening
+            .read()
+            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?
+            .read_view(limit))
+    }
+
+    /// Return a bounded deterministic read view of the local quarantine queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the screening runtime lock is poisoned.
+    pub fn moderation_quarantine_read_view(
+        &self,
+        limit: usize,
+    ) -> Result<ModerationQuarantineReadView, ModerationScreeningError> {
+        Ok(self
+            .moderation_screening
+            .read()
+            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?
+            .quarantine_read_view(limit))
+    }
+
+    /// Look up one local quarantine record without cloning the full screening snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the screening runtime lock is poisoned.
+    pub fn moderation_quarantine_record(
+        &self,
+        quarantine_id: &[u8; 16],
+    ) -> Result<Option<ModerationQuarantineRecord>, ModerationScreeningError> {
+        Ok(self
+            .moderation_screening
+            .read()
+            .map_err(|_| ModerationScreeningError::StateLockPoisoned)?
+            .quarantine_record(quarantine_id))
     }
 
     /// Replace local screening/quarantine state from a validated snapshot.
@@ -11442,25 +11444,11 @@ impl NodeHandle {
             .map_err(|_| ModerationScreeningError::StateLockPoisoned)?;
         let previous = runtime.snapshot();
         runtime.restore_snapshot(snapshot)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_screening_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationScreeningError::Checkpoint {
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation screening snapshot failure",
-                    rollback,
-                );
-                return Err(ModerationScreeningError::Checkpoint { message });
-            }
-            return Err(ModerationScreeningError::Checkpoint {
-                message: err.to_string(),
-            });
-        }
-        Ok(())
+        self.commit_moderation_screening_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation screening snapshot failure",
+        )
     }
 
     /// Seal and store quarantined payload bytes in the local encrypted object store.
@@ -11633,28 +11621,8 @@ impl NodeHandle {
         &self,
         quarantine_id: [u8; 16],
     ) -> Result<ModerationQuarantineObjectPayload, ModerationQuarantineObjectError> {
-        let root = self
-            .moderation_quarantine_object_root
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::StorageDisabled)?;
-        let key_wrapper = self
-            .moderation_quarantine_key_wrapper
-            .as_deref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnavailable)?;
-        let key_provider_binding = self
-            .moderation_quarantine_key_provider_binding
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnqualified)?;
-        let quarantine = self.moderation_quarantine_record_for_object(&quarantine_id)?;
-        let record = self
-            .moderation_quarantine_objects
-            .read()
-            .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
-            .get(&quarantine_id)
-            .ok_or_else(|| ModerationQuarantineObjectError::MissingObject {
-                quarantine_id_hex: hex::encode(quarantine_id),
-            })?;
-        let (_, envelope, _) = self.read_moderation_quarantine_object_envelope(root, &record)?;
+        let (key_wrapper, key_provider_binding, quarantine, record, _, envelope, _) =
+            self.moderation_quarantine_object_access(quarantine_id)?;
         let payload = open_moderation_quarantine_object(
             &envelope,
             &record,
@@ -11686,28 +11654,8 @@ impl NodeHandle {
         start: u64,
         end: u64,
     ) -> Result<ModerationQuarantineObjectRangePayload, ModerationQuarantineObjectError> {
-        let root = self
-            .moderation_quarantine_object_root
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::StorageDisabled)?;
-        let key_wrapper = self
-            .moderation_quarantine_key_wrapper
-            .as_deref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnavailable)?;
-        let key_provider_binding = self
-            .moderation_quarantine_key_provider_binding
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnqualified)?;
-        self.moderation_quarantine_record_for_object(&quarantine_id)?;
-        let record = self
-            .moderation_quarantine_objects
-            .read()
-            .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
-            .get(&quarantine_id)
-            .ok_or_else(|| ModerationQuarantineObjectError::MissingObject {
-                quarantine_id_hex: hex::encode(quarantine_id),
-            })?;
-        let (_, envelope, _) = self.read_moderation_quarantine_object_envelope(root, &record)?;
+        let (key_wrapper, key_provider_binding, _, record, _, envelope, _) =
+            self.moderation_quarantine_object_access(quarantine_id)?;
         let payload = open_moderation_quarantine_object_range(
             &envelope,
             &record,
@@ -11750,29 +11698,8 @@ impl NodeHandle {
                 message,
             }
         })?;
-        let root = self
-            .moderation_quarantine_object_root
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::StorageDisabled)?;
-        let key_wrapper = self
-            .moderation_quarantine_key_wrapper
-            .as_deref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnavailable)?;
-        let key_provider_binding = self
-            .moderation_quarantine_key_provider_binding
-            .as_ref()
-            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnqualified)?;
-        self.moderation_quarantine_record_for_object(&quarantine_id)?;
-        let record = self
-            .moderation_quarantine_objects
-            .read()
-            .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
-            .get(&quarantine_id)
-            .ok_or_else(|| ModerationQuarantineObjectError::MissingObject {
-                quarantine_id_hex: hex::encode(quarantine_id),
-            })?;
-        let (envelope_path, envelope, original_bytes) =
-            self.read_moderation_quarantine_object_envelope(root, &record)?;
+        let (key_wrapper, key_provider_binding, _, record, envelope_path, envelope, original_bytes) =
+            self.moderation_quarantine_object_access(quarantine_id)?;
         let (replacement_record, replacement_bytes) = rewrap_moderation_quarantine_object(
             &envelope,
             &record,
@@ -11829,6 +11756,22 @@ impl NodeHandle {
             .read()
             .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
             .snapshot())
+    }
+
+    /// Look up one quarantine object index record without cloning the full index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object index lock is poisoned.
+    pub fn moderation_quarantine_object_record(
+        &self,
+        quarantine_id: &[u8; 16],
+    ) -> Result<Option<ModerationQuarantineObjectRecord>, ModerationQuarantineObjectError> {
+        Ok(self
+            .moderation_quarantine_objects
+            .read()
+            .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
+            .get(quarantine_id))
     }
 
     /// Replace the local quarantine object index from a validated snapshot.
@@ -11905,15 +11848,7 @@ impl NodeHandle {
         &self,
         input: ModerationEvidenceViewerSessionInput,
     ) -> Result<ModerationEvidenceViewerSessionRecord, ModerationEvidenceViewerError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message,
-            })?;
+        let _mutation_guard = self.lock_moderation_evidence_viewer_mutation()?;
         let object = self.moderation_quarantine_object_record_for_viewer(&input.quarantine_id)?;
         let mut runtime = self
             .moderation_evidence_viewer
@@ -11921,29 +11856,11 @@ impl NodeHandle {
             .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
         let previous = runtime.snapshot();
         let record = runtime.create_session(input, &object)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_evidence_viewer_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation evidence viewer checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message,
-                });
-            }
-            return Err(ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_evidence_viewer_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation evidence viewer checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -11958,44 +11875,18 @@ impl NodeHandle {
         &self,
         input: ModerationEvidenceViewerAccessInput,
     ) -> Result<ModerationEvidenceViewerAccessEventRecord, ModerationEvidenceViewerError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message,
-            })?;
+        let _mutation_guard = self.lock_moderation_evidence_viewer_mutation()?;
         let mut runtime = self
             .moderation_evidence_viewer
             .write()
             .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
         let previous = runtime.snapshot();
         let record = runtime.record_access(input)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_evidence_viewer_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation evidence viewer access checkpoint failure",
-                    rollback,
-                );
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message,
-                });
-            }
-            return Err(ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message: err.to_string(),
-            });
-        }
+        self.commit_moderation_evidence_viewer_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation evidence viewer access checkpoint failure",
+        )?;
         Ok(record)
     }
 
@@ -12025,15 +11916,7 @@ impl NodeHandle {
         &self,
         snapshot: ModerationEvidenceViewerSnapshot,
     ) -> Result<(), ModerationEvidenceViewerError> {
-        let _mutation_guard = self
-            .runtime_mutation_lock
-            .lock()
-            .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
-        self.ensure_durability_healthy()
-            .map_err(|message| ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message,
-            })?;
+        let _mutation_guard = self.lock_moderation_evidence_viewer_mutation()?;
         self.validate_moderation_evidence_viewer_snapshot_refs(&snapshot)?;
         let mut runtime = self
             .moderation_evidence_viewer
@@ -12041,30 +11924,11 @@ impl NodeHandle {
             .map_err(|_| ModerationEvidenceViewerError::StateLockPoisoned)?;
         let previous = runtime.snapshot();
         runtime.restore_snapshot(snapshot)?;
-        let committed = runtime.snapshot();
-        if let Err(err) = self.persist_moderation_evidence_viewer_snapshot(&committed) {
-            if err.committed {
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message: err.to_string(),
-                });
-            }
-            if let Err(rollback) = runtime.restore_snapshot(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back moderation evidence viewer snapshot failure",
-                    rollback,
-                );
-                return Err(ModerationEvidenceViewerError::Io {
-                    path: "durability-state".to_owned(),
-                    message,
-                });
-            }
-            return Err(ModerationEvidenceViewerError::Io {
-                path: "durability-state".to_owned(),
-                message: err.to_string(),
-            });
-        }
-        Ok(())
+        self.commit_moderation_evidence_viewer_mutation(
+            &mut runtime,
+            previous,
+            "failed to roll back moderation evidence viewer snapshot failure",
+        )
     }
 
     /// Build a payload-free local evidence-viewer audit report for one closed window.
@@ -12327,16 +12191,37 @@ impl NodeHandle {
         )
     }
 
+    fn read_runtime_checkpoint(
+        &self,
+        component: &'static str,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, NodeInitError> {
+        read_local_checkpoint_bounded(path, self.config.runtime_retention().checkpoint_max_bytes())
+            .map_err(|err| NodeInitError::checkpoint(component, path, err))
+    }
+
+    fn persist_runtime_checkpoint_bytes(
+        &self,
+        component: &'static str,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), RuntimeCheckpointPersistError> {
+        self.finish_local_checkpoint_write(
+            component,
+            path,
+            write_local_checkpoint_atomic_bounded(
+                path,
+                bytes,
+                self.config.runtime_retention().checkpoint_max_bytes(),
+            ),
+        )
+    }
+
     fn load_moderation_model_registry_checkpoint(&self) -> Result<(), NodeInitError> {
         let Some(path) = self.moderation_model_registry_checkpoint_path.as_ref() else {
             return Ok(());
         };
-        let Some(bytes) = read_local_checkpoint_bounded(
-            path,
-            self.config.runtime_retention().checkpoint_max_bytes(),
-        )
-        .map_err(|err| NodeInitError::checkpoint("moderation model registry", path, err))?
-        else {
+        let Some(bytes) = self.read_runtime_checkpoint("moderation model registry", path)? else {
             return Ok(());
         };
         let retention = self.config.runtime_retention();
@@ -12377,27 +12262,14 @@ impl NodeHandle {
                 path.display()
             ))
         })?;
-        self.finish_local_checkpoint_write(
-            "moderation model registry",
-            path,
-            write_local_checkpoint_atomic_bounded(
-                path,
-                &bytes,
-                self.config.runtime_retention().checkpoint_max_bytes(),
-            ),
-        )
+        self.persist_runtime_checkpoint_bytes("moderation model registry", path, &bytes)
     }
 
     fn load_moderation_screening_checkpoint(&self) -> Result<(), NodeInitError> {
         let Some(path) = self.moderation_screening_checkpoint_path.as_ref() else {
             return Ok(());
         };
-        let Some(bytes) = read_local_checkpoint_bounded(
-            path,
-            self.config.runtime_retention().checkpoint_max_bytes(),
-        )
-        .map_err(|err| NodeInitError::checkpoint("moderation screening", path, err))?
-        else {
+        let Some(bytes) = self.read_runtime_checkpoint("moderation screening", path)? else {
             return Ok(());
         };
         let retention = self.config.runtime_retention();
@@ -12438,28 +12310,15 @@ impl NodeHandle {
                 path.display()
             ))
         })?;
-        self.finish_local_checkpoint_write(
-            "moderation screening",
-            path,
-            write_local_checkpoint_atomic_bounded(
-                path,
-                &bytes,
-                self.config.runtime_retention().checkpoint_max_bytes(),
-            ),
-        )
+        self.persist_runtime_checkpoint_bytes("moderation screening", path, &bytes)
     }
 
     fn load_moderation_quarantine_object_index_checkpoint(&self) -> Result<(), NodeInitError> {
         let Some(path) = self.moderation_quarantine_object_index_path.as_ref() else {
             return Ok(());
         };
-        let Some(bytes) = read_local_checkpoint_bounded(
-            path,
-            self.config.runtime_retention().checkpoint_max_bytes(),
-        )
-        .map_err(|err| {
-            NodeInitError::checkpoint("moderation quarantine object index", path, err)
-        })?
+        let Some(bytes) =
+            self.read_runtime_checkpoint("moderation quarantine object index", path)?
         else {
             return Ok(());
         };
@@ -12674,27 +12533,14 @@ impl NodeHandle {
                 path.display()
             ))
         })?;
-        self.finish_local_checkpoint_write(
-            "moderation quarantine object index",
-            path,
-            write_local_checkpoint_atomic_bounded(
-                path,
-                &bytes,
-                self.config.runtime_retention().checkpoint_max_bytes(),
-            ),
-        )
+        self.persist_runtime_checkpoint_bytes("moderation quarantine object index", path, &bytes)
     }
 
     fn load_moderation_evidence_viewer_checkpoint(&self) -> Result<(), NodeInitError> {
         let Some(path) = self.moderation_evidence_viewer_checkpoint_path.as_ref() else {
             return Ok(());
         };
-        let Some(bytes) = read_local_checkpoint_bounded(
-            path,
-            self.config.runtime_retention().checkpoint_max_bytes(),
-        )
-        .map_err(|err| NodeInitError::checkpoint("moderation evidence viewer", path, err))?
-        else {
+        let Some(bytes) = self.read_runtime_checkpoint("moderation evidence viewer", path)? else {
             return Ok(());
         };
         let retention = self.config.runtime_retention();
@@ -12737,15 +12583,7 @@ impl NodeHandle {
                 path.display()
             ))
         })?;
-        self.finish_local_checkpoint_write(
-            "moderation evidence viewer",
-            path,
-            write_local_checkpoint_atomic_bounded(
-                path,
-                &bytes,
-                self.config.runtime_retention().checkpoint_max_bytes(),
-            ),
-        )
+        self.persist_runtime_checkpoint_bytes("moderation evidence viewer", path, &bytes)
     }
 
     fn export_auxiliary_runtime_checkpoint(
@@ -13729,6 +13567,56 @@ impl NodeHandle {
             })
     }
 
+    #[allow(clippy::type_complexity)]
+    fn moderation_quarantine_object_access(
+        &self,
+        quarantine_id: [u8; 16],
+    ) -> Result<
+        (
+            &dyn ModerationQuarantineKeyWrapper,
+            &ModerationQuarantineKeyProviderBindingV1,
+            ModerationQuarantineRecord,
+            ModerationQuarantineObjectRecord,
+            PathBuf,
+            ModerationQuarantineObjectEnvelopeV1,
+            Vec<u8>,
+        ),
+        ModerationQuarantineObjectError,
+    > {
+        let root = self
+            .moderation_quarantine_object_root
+            .as_ref()
+            .ok_or(ModerationQuarantineObjectError::StorageDisabled)?;
+        let key_wrapper = self
+            .moderation_quarantine_key_wrapper
+            .as_deref()
+            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnavailable)?;
+        let key_provider_binding = self
+            .moderation_quarantine_key_provider_binding
+            .as_ref()
+            .ok_or(ModerationQuarantineObjectError::KeyWrapperUnqualified)?;
+        let quarantine = self.moderation_quarantine_record_for_object(&quarantine_id)?;
+        let record = self
+            .moderation_quarantine_objects
+            .read()
+            .map_err(|_| ModerationQuarantineObjectError::StateLockPoisoned)?
+            .get(&quarantine_id)
+            .ok_or_else(|| ModerationQuarantineObjectError::MissingObject {
+                quarantine_id_hex: hex::encode(quarantine_id),
+            })?;
+        let (path, envelope, bytes) =
+            self.read_moderation_quarantine_object_envelope(root, &record)?;
+        Ok((
+            key_wrapper,
+            key_provider_binding,
+            quarantine,
+            record,
+            path,
+            envelope,
+            bytes,
+        ))
+    }
+
     fn moderation_quarantine_object_record_for_viewer(
         &self,
         quarantine_id: &[u8; 16],
@@ -14581,6 +14469,56 @@ impl NodeHandle {
         }
     }
 
+    fn record_gc_blocked_outcome(
+        &self,
+        report: &mut GcSweepReport,
+        manifest: &StoredManifest,
+        provider_id: [u8; 32],
+        now_unix: u64,
+        reason: GcBlockedReason,
+    ) -> bool {
+        let label = reason.label();
+        report.skipped.push(GcSkip {
+            manifest_id: manifest.manifest_id().to_owned(),
+            reason: label.to_owned(),
+        });
+        match reason {
+            GcBlockedReason::ActiveRepair => iroha_logger::warn!(
+                manifest_id = %manifest.manifest_id(),
+                "GC retention blocked by active repair tasks"
+            ),
+            GcBlockedReason::ActiveDeal => iroha_logger::warn!(
+                manifest_id = %manifest.manifest_id(),
+                "GC retention blocked by active deal window"
+            ),
+            GcBlockedReason::SharedChunks => iroha_logger::warn!(
+                manifest_id = %manifest.manifest_id(),
+                "GC retention blocked by shared chunks"
+            ),
+        }
+        global_or_default().inc_sorafs_gc_blocked(label);
+        global_sorafs_gc_otel().record_blocked(label);
+        let payload = GcAuditPayloadV1 {
+            version: GC_AUDIT_PAYLOAD_VERSION_V1,
+            manifest_digest: *manifest.manifest_digest(),
+            provider_id,
+            evicted_at_unix: now_unix,
+            freed_bytes: 0,
+            reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.to_owned(),
+            blocked_reason: Some(label.to_owned()),
+        };
+        if let Err(err) = self.publish_gc_audit_event(payload) {
+            report.errors = report.errors.saturating_add(1);
+            iroha_logger::error!(
+                %err,
+                manifest_id = %manifest.manifest_id(),
+                "GC blocked outcome could not be durably audited"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Run a GC sweep against expired manifests using one complete finalized
     /// native repair-ledger projection.
     ///
@@ -14687,32 +14625,13 @@ impl NodeHandle {
                 .iter()
                 .any(|task| task.manifest_digest == digest)
             {
-                report.skipped.push(GcSkip {
-                    manifest_id: manifest.manifest_id().to_owned(),
-                    reason: GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1.to_string(),
-                });
-                iroha_logger::warn!(
-                    manifest_id = %manifest.manifest_id(),
-                    "GC retention blocked by active repair tasks"
-                );
-                global_or_default().inc_sorafs_gc_blocked(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1);
-                global_sorafs_gc_otel().record_blocked(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1);
-                let payload = GcAuditPayloadV1 {
-                    version: GC_AUDIT_PAYLOAD_VERSION_V1,
-                    manifest_digest: digest,
+                if !self.record_gc_blocked_outcome(
+                    &mut report,
+                    &manifest,
                     provider_id,
-                    evicted_at_unix: now_unix,
-                    freed_bytes: 0,
-                    reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.to_string(),
-                    blocked_reason: Some(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1.to_string()),
-                };
-                if let Err(err) = self.publish_gc_audit_event(payload) {
-                    report.errors = report.errors.saturating_add(1);
-                    iroha_logger::error!(
-                        %err,
-                        manifest_id = %manifest.manifest_id(),
-                        "GC blocked outcome could not be durably audited"
-                    );
+                    now_unix,
+                    GcBlockedReason::ActiveRepair,
+                ) {
                     break;
                 }
                 continue;
@@ -14723,32 +14642,13 @@ impl NodeHandle {
                 .and_then(|source| source.deal_end_epoch)
                 .is_some_and(|deal_end| deal_end > now_unix)
             {
-                report.skipped.push(GcSkip {
-                    manifest_id: manifest.manifest_id().to_owned(),
-                    reason: GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1.to_string(),
-                });
-                iroha_logger::warn!(
-                    manifest_id = %manifest.manifest_id(),
-                    "GC retention blocked by active deal window"
-                );
-                global_or_default().inc_sorafs_gc_blocked(GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1);
-                global_sorafs_gc_otel().record_blocked(GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1);
-                let payload = GcAuditPayloadV1 {
-                    version: GC_AUDIT_PAYLOAD_VERSION_V1,
-                    manifest_digest: digest,
+                if !self.record_gc_blocked_outcome(
+                    &mut report,
+                    &manifest,
                     provider_id,
-                    evicted_at_unix: now_unix,
-                    freed_bytes: 0,
-                    reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.to_string(),
-                    blocked_reason: Some(GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1.to_string()),
-                };
-                if let Err(err) = self.publish_gc_audit_event(payload) {
-                    report.errors = report.errors.saturating_add(1);
-                    iroha_logger::error!(
-                        %err,
-                        manifest_id = %manifest.manifest_id(),
-                        "GC blocked outcome could not be durably audited"
-                    );
+                    now_unix,
+                    GcBlockedReason::ActiveDeal,
+                ) {
                     break;
                 }
                 continue;
@@ -14756,32 +14656,13 @@ impl NodeHandle {
 
             match storage.manifest_has_shared_chunks(manifest.manifest_id()) {
                 Ok(true) => {
-                    report.skipped.push(GcSkip {
-                        manifest_id: manifest.manifest_id().to_owned(),
-                        reason: GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1.to_string(),
-                    });
-                    iroha_logger::warn!(
-                        manifest_id = %manifest.manifest_id(),
-                        "GC retention blocked by shared chunks"
-                    );
-                    global_or_default().inc_sorafs_gc_blocked(GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1);
-                    global_sorafs_gc_otel().record_blocked(GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1);
-                    let payload = GcAuditPayloadV1 {
-                        version: GC_AUDIT_PAYLOAD_VERSION_V1,
-                        manifest_digest: digest,
+                    if !self.record_gc_blocked_outcome(
+                        &mut report,
+                        &manifest,
                         provider_id,
-                        evicted_at_unix: now_unix,
-                        freed_bytes: 0,
-                        reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.to_string(),
-                        blocked_reason: Some(GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1.to_string()),
-                    };
-                    if let Err(err) = self.publish_gc_audit_event(payload) {
-                        report.errors = report.errors.saturating_add(1);
-                        iroha_logger::error!(
-                            %err,
-                            manifest_id = %manifest.manifest_id(),
-                            "GC blocked outcome could not be durably audited"
-                        );
+                        now_unix,
+                        GcBlockedReason::SharedChunks,
+                    ) {
                         break;
                     }
                     continue;
@@ -15669,19 +15550,10 @@ impl NodeHandle {
         if outcome == PorReputationTerminalAckOutcomeV1::ExactReplay {
             return Ok(outcome);
         }
-        if let Err(err) = self.persist_auxiliary_runtime_checkpoint_unlocked() {
-            if err.committed {
-                return Err(PorTrackerError::RuntimeCheckpoint(err.to_string()));
-            }
-            if let Err(rollback) = self.por.restore_checkpoint(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back PoR reputation acknowledgement after checkpoint error",
-                    rollback,
-                );
-                return Err(PorTrackerError::RuntimeCheckpoint(message));
-            }
-            return Err(PorTrackerError::RuntimeCheckpoint(err.to_string()));
-        }
+        self.persist_por_checkpoint(
+            previous,
+            "failed to roll back PoR reputation acknowledgement after checkpoint error",
+        )?;
         Ok(outcome)
     }
 
@@ -15723,31 +15595,19 @@ impl NodeHandle {
             maximum_records,
         )?;
         if let Err(error) = verify_por_replay_archive_provider(policy, replay_archive) {
-            if let Err(rollback) = self.por.restore_checkpoint(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back PoR compaction after replay-archive provider drift",
-                    rollback,
-                );
-                return Err(PorTrackerError::RuntimeCheckpoint(message));
-            }
+            self.rollback_por_checkpoint(
+                previous,
+                "failed to roll back PoR compaction after replay-archive provider drift",
+            )?;
             return Err(error);
         }
         if compacted == 0 {
             return Ok(0);
         }
-        if let Err(err) = self.persist_auxiliary_runtime_checkpoint_unlocked() {
-            if err.committed {
-                return Err(PorTrackerError::RuntimeCheckpoint(err.to_string()));
-            }
-            if let Err(rollback) = self.por.restore_checkpoint(previous) {
-                let message = self.record_unrecoverable_rollback(
-                    "failed to roll back PoR replay-archive compaction after checkpoint error",
-                    rollback,
-                );
-                return Err(PorTrackerError::RuntimeCheckpoint(message));
-            }
-            return Err(PorTrackerError::RuntimeCheckpoint(err.to_string()));
-        }
+        self.persist_por_checkpoint(
+            previous,
+            "failed to roll back PoR replay-archive compaction after checkpoint error",
+        )?;
         Ok(compacted)
     }
 
@@ -16669,42 +16529,11 @@ impl NodeHandle {
             .map_err(NodeStorageError::from)?
             .map_err(NodeStorageError::from)
     }
+}
 
-    /// Retrieve stored manifest metadata.
-    pub fn manifest_metadata(&self, manifest_id: &str) -> Result<StoredManifest, NodeStorageError> {
-        let storage = self.storage_backend()?;
-        storage.manifest(manifest_id).ok_or_else(|| {
-            NodeStorageError::from(StorageError::ManifestNotFound {
-                manifest_id: manifest_id.to_owned(),
-            })
-        })
-    }
+include!("lib/manifest_metadata_access.rs");
 
-    /// Retrieve stored manifest metadata by digest.
-    pub fn manifest_metadata_by_digest(
-        &self,
-        digest: &[u8; 32],
-    ) -> Result<StoredManifest, NodeStorageError> {
-        let storage = self.storage_backend()?;
-        storage.manifest_by_digest(digest).ok_or_else(|| {
-            NodeStorageError::from(StorageError::ManifestNotFound {
-                manifest_id: hex::encode(digest),
-            })
-        })
-    }
-
-    /// Return stored manifest metadata ordered deterministically by manifest digest then identifier.
-    pub fn stored_manifests(&self) -> Result<Vec<StoredManifest>, NodeStorageError> {
-        let storage = self.storage_backend()?;
-        let mut manifests = storage.manifests();
-        manifests.sort_by(|left, right| {
-            left.manifest_digest()
-                .cmp(right.manifest_digest())
-                .then_with(|| left.manifest_id().cmp(right.manifest_id()))
-        });
-        Ok(manifests)
-    }
-
+impl NodeHandle {
     fn derive_layout_and_roles(
         plan: &CarBuildPlan,
     ) -> Option<(DaStripeLayout, Vec<ChunkRoleMetadata>)> {
@@ -17082,6 +16911,24 @@ fn moderation_evidence_viewer_error_from_object_error(
 }
 
 #[cfg(test)]
+macro_rules! sorafs_node_lib_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $source:literal, $opening_name:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = (
+                $source, $opening_name, "sync", $attr_sha, $signature_sha,
+                $body_sha, $assertion_sha, $assertion_count,
+                "67c34f7ac51ac4faa55c3b7ac840cc054b369718f989f24d7bff08bfbc276574", "2fa1f5f6e856cbc9d87ed249a3d8f5e802f70d234513d7bd7826ef08a26b45b8",
+                "3e75057776faaa529457d9c5dce7cee3139d9589f466b783ae3bc3cc2b8d7d08", "a59b898e8ddac6cabc0f08ef733aa9fd0148c6b8e2d41344c424ccc96d3bdd22",
+                "3cd3c20b2dec760a211a5f54f17bd2484f00c79459e190d3a8da8ec08766e3e9", "bdc37bd7dfb36fb841459dad919bbc0e69ce649df9b1d6a261d25176aa5e550d",
+                "439bd8c183ec1d7061e1f057940406388c66823cd7685943eaab9fc76ac4cd00", 191,
+            );
+            $body
+        }
+    };
+}
+
+#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -17186,76 +17033,11 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn finalized_capacity_projection_has_no_production_local_mutation_entrypoints() {
-        let source = include_str!("lib.rs");
-        for (prefix, method) in [
-            ("pub fn ", "record_capacity_declaration"),
-            ("pub fn ", "schedule_replication_order"),
-            ("pub fn ", "complete_replication_order"),
-            ("fn ", "record_uptime_observation"),
-            ("fn ", "record_por_observation"),
-            ("fn ", "record_replication_failure"),
-        ] {
-            let retired = format!("{prefix}{method}(");
-            assert!(
-                !source.contains(&retired),
-                "retired local capacity mutation entrypoint reappeared: {retired}"
-            );
-        }
-        for method in [
-            "record_capacity_declaration",
-            "schedule_replication_order",
-            "complete_replication_order",
-        ] {
-            let test_only = format!("pub(crate) fn {method}(");
-            let offset = source.find(&test_only).expect("test-only capacity helper");
-            let prefix = &source[offset.saturating_sub(32)..offset];
-            assert!(
-                prefix.contains("#[cfg(test)]"),
-                "capacity mutation helper must remain cfg(test)-gated: {test_only}"
-            );
-        }
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0001, "lib.rs", "finalized_capacity_projection_has_no_production_local_mutation_entrypoints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b60fd3402f614757fe0789a233d0131267fd76bbd68682d0ccdb01ca55a8d1af", "793d3d004c34a6cb196c3d5de0b63fd6fa74958a859326a3dc7cdfcaa678e7fc", "8fa34d60fb0d36dcb2be29bd7806df7353bd1384fc64d46d189d2a006afaebf2", 2 => { let source = include_str!("lib.rs"); for (prefix, method) in [ ("pub fn ", "record_capacity_declaration"), ("pub fn ", "schedule_replication_order"), ("pub fn ", "complete_replication_order"), ("fn ", "record_uptime_observation"), ("fn ", "record_por_observation"), ("fn ", "record_replication_failure"), ] { let retired = format!("{prefix}{method}("); assert!( !source.contains(&retired), "retired local capacity mutation entrypoint reappeared: {retired}" ); } for method in [ "record_capacity_declaration", "schedule_replication_order", "complete_replication_order", ] { let test_only = format!("pub(crate) fn {method}("); let offset = source.find(&test_only).expect("test-only capacity helper"); let prefix = &source[offset.saturating_sub(32)..offset]; assert!( prefix.contains("#[cfg(test)]"), "capacity mutation helper must remain cfg(test)-gated: {test_only}" ); } });
 
-    #[test]
-    fn potr_receipt_admission_requires_explicit_chain_authoritative_handoff() {
-        let source = include_str!("lib.rs");
-        let retired_default_impl =
-            ["impl potr::PotrLatencyRepairHandoff", " for NodeHandle"].concat();
-        let retired_implicit_api = ["pub fn ", "record_potr_receipt", "("].concat();
-        let explicit_api = ["pub fn ", "record_potr_receipt_with_handoff", "("].concat();
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0002, "lib.rs", "potr_receipt_admission_requires_explicit_chain_authoritative_handoff", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "74ea01ae513eb2f739958571716a04b374d175d346a17b2204f6e55ed5a5bd71", "988a46fb29cbeb17850b4adbc24077138d7bd4291f0fe79d17a3cda334324978", "f521ceaee549d41298b9e9398778bfe147376d40f87b5c5f9de29c08ce3fa9ff", 3 => { let source = include_str!("lib.rs"); let retired_default_impl = ["impl potr::PotrLatencyRepairHandoff", " for NodeHandle"].concat(); let retired_implicit_api = ["pub fn ", "record_potr_receipt", "("].concat(); let explicit_api = ["pub fn ", "record_potr_receipt_with_handoff", "("].concat(); assert!( !source.contains(&retired_default_impl), "NodeHandle must not provide a partial process-local PoTR repair handoff" ); assert!( !source.contains(&retired_implicit_api), "PoTR receipt admission must not select a fallback handoff implicitly" ); assert!( source.contains(&explicit_api), "PoTR receipt admission must require an explicit chain-authoritative handoff" ); });
 
-        assert!(
-            !source.contains(&retired_default_impl),
-            "NodeHandle must not provide a partial process-local PoTR repair handoff"
-        );
-        assert!(
-            !source.contains(&retired_implicit_api),
-            "PoTR receipt admission must not select a fallback handoff implicitly"
-        );
-        assert!(
-            source.contains(&explicit_api),
-            "PoTR receipt admission must require an explicit chain-authoritative handoff"
-        );
-    }
-
-    #[test]
-    fn appeal_finance_publication_has_no_unauthenticated_node_handle_entrypoint() {
-        let source = include_str!("lib.rs");
-        for method in ["appeal_finance_report", "appeal_finance_weekly_rollup"] {
-            let retired = format!("pub fn publish_{method}(");
-            assert!(
-                !source.contains(&retired),
-                "unauthenticated finance publication entrypoint reappeared: {retired}"
-            );
-            let authenticated = format!("pub fn publish_authenticated_{method}(");
-            assert!(
-                source.contains(&authenticated),
-                "authenticated finance publication entrypoint is missing: {authenticated}"
-            );
-        }
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0003, "lib.rs", "appeal_finance_publication_has_no_unauthenticated_node_handle_entrypoint", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1506a141dab08db260fb4e72314bfb386da62c6b6729de4f64e053d00476cdc2", "2c53dfb8b756a48731a5fab8ce3c4731bc25e9ec9ef92cfbf68510708affd737", "598b30956f112dcd36953a0d723098582e26b64ab4b314cf8b7d440b66c1b20f", 2 => { let source = include_str!("lib.rs"); for method in ["appeal_finance_report", "appeal_finance_weekly_rollup"] { let retired = format!("pub fn publish_{method}("); assert!( !source.contains(&retired), "unauthenticated finance publication entrypoint reappeared: {retired}" ); let authenticated = format!("pub fn publish_authenticated_{method}("); assert!( source.contains(&authenticated), "authenticated finance publication entrypoint is missing: {authenticated}" ); } });
 
     #[derive(Debug)]
     struct SuccessfulPorRepairHandoff;
@@ -17581,199 +17363,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn node_archive_injection_is_exact_and_standard_challenge_path_uses_it() {
-        let binding = startup_por_archive_binding(0xD1);
-        let (config, _temp_dir) = storage_config_with_por_archive(binding);
-        let archive = Arc::new(StartupPorReplayArchive::exact(binding));
-        let handle = NodeHandle::try_new_with_policies_and_runtime_deps(
-            config,
-            RepairConfig::default(),
-            GcConfig::default(),
-            NodeRuntimeDeps::default().with_por_finalized_replay_archive(archive.clone()),
-        )
-        .expect("exact replay archive starts");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0004, "lib.rs", "node_archive_injection_is_exact_and_standard_challenge_path_uses_it", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2cea0292788045f7cdde281a48071da10cb016dfb2c4623b77c8d66bf42e4476", "f3dbb442db377a6309504abeea132c8900bd723de2160d53a7f177678bb49f87", "336c8396effd4ee46b4baeadb72cbda69a4a85b4c3ed41963290821f69aa1126", 2 => { let binding = startup_por_archive_binding(0xD1); let (config, _temp_dir) = storage_config_with_por_archive(binding); let archive = Arc::new(StartupPorReplayArchive::exact(binding)); let handle = NodeHandle::try_new_with_policies_and_runtime_deps( config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(archive.clone()), ) .expect("exact replay archive starts"); handle .record_por_challenge(&por_sample_challenge()) .expect("standard challenge path records fresh local state"); assert_eq!( archive.lookup_calls.load(Ordering::Relaxed), 0, "without a checkpointed archive head the node must not fabricate an absence lookup" ); assert!( archive.binding_calls.load(Ordering::Relaxed) >= 4, "startup and route admission must each observe a stable binding twice" ); });
 
-        handle
-            .record_por_challenge(&por_sample_challenge())
-            .expect("standard challenge path records fresh local state");
-        assert_eq!(
-            archive.lookup_calls.load(Ordering::Relaxed),
-            0,
-            "without a checkpointed archive head the node must not fabricate an absence lookup"
-        );
-        assert!(
-            archive.binding_calls.load(Ordering::Relaxed) >= 4,
-            "startup and route admission must each observe a stable binding twice"
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0005, "lib.rs", "node_archive_operation_rolls_back_on_post_handle_or_readiness_drift", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e1c80b30115420db2fe9ad36a7cc82d8b9df4bd1b68d67f4cffa21447c58e8e9", "a1ead20e21f4295e2362fe912ab131559ba19234ba600db6670a62ecf17df809", "5b5c4bb4de8b8422fef215188c01c708c97ab7896efa0aabec2b1e349ab80055", 2 => { for (seed, drift) in [ (0xD5, PostQualificationDrift::Handle), (0xD6, PostQualificationDrift::Readiness), ] { let binding = startup_por_archive_binding(seed); let (config, _temp_dir) = storage_config_with_por_archive(binding); let archive = Arc::new(PostQualificationDriftArchive::new(binding, drift)); let node = NodeHandle::try_new_with_policies_and_runtime_deps( config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(archive.clone()), ) .expect("exact provider starts before drift is armed"); let before = node.por.checkpoint(); archive.arm(); assert!( node.record_por_challenge(&por_sample_challenge()).is_err(), "post-operation {drift:?} drift must fail closed" ); assert_eq!( node.por.checkpoint(), before, "post-operation {drift:?} drift must roll local state back" ); } });
 
-    #[test]
-    fn node_archive_operation_rolls_back_on_post_handle_or_readiness_drift() {
-        for (seed, drift) in [
-            (0xD5, PostQualificationDrift::Handle),
-            (0xD6, PostQualificationDrift::Readiness),
-        ] {
-            let binding = startup_por_archive_binding(seed);
-            let (config, _temp_dir) = storage_config_with_por_archive(binding);
-            let archive = Arc::new(PostQualificationDriftArchive::new(binding, drift));
-            let node = NodeHandle::try_new_with_policies_and_runtime_deps(
-                config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default().with_por_finalized_replay_archive(archive.clone()),
-            )
-            .expect("exact provider starts before drift is armed");
-            let before = node.por.checkpoint();
-            archive.arm();
-            assert!(
-                node.record_por_challenge(&por_sample_challenge()).is_err(),
-                "post-operation {drift:?} drift must fail closed"
-            );
-            assert_eq!(
-                node.por.checkpoint(),
-                before,
-                "post-operation {drift:?} drift must roll local state back"
-            );
-        }
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0006, "lib.rs", "node_archive_startup_rejects_nonempty_head_without_a_restored_local_head", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "798a5a4ee230f6f202ff9227c7bbb359cc054cd66c54a46c7c0403e355783b72", "13818b7d3f4084038441b3b5823768075d6c371a4c1278ffea80ae47f386fb93", "1ef59f3f4ff2e364cb42b911b79072432e07583b230ae908fede4c27bfdfe756", 1 => { let (binding, current_head) = por_sample_replay_archive_head(0xD3); let (config, _temp_dir) = storage_config_with_por_archive(binding); let mut archive = StartupPorReplayArchive::exact(binding); archive.current_head = Some(current_head); assert!(matches!( NodeHandle::try_new_with_policies_and_runtime_deps( config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(archive)), ), Err(NodeInitError::PorReplayArchive { .. }) )); });
 
-    #[test]
-    fn node_archive_startup_rejects_nonempty_head_without_a_restored_local_head() {
-        let (binding, current_head) = por_sample_replay_archive_head(0xD3);
-        let (config, _temp_dir) = storage_config_with_por_archive(binding);
-        let mut archive = StartupPorReplayArchive::exact(binding);
-        archive.current_head = Some(current_head);
-        assert!(matches!(
-            NodeHandle::try_new_with_policies_and_runtime_deps(
-                config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(archive)),
-            ),
-            Err(NodeInitError::PorReplayArchive { .. })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0007, "lib.rs", "node_archive_startup_reconciles_and_persists_an_exact_first_append_prefix", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5e513837a4a459eb09fd676aca5fc930c2c93a788b6218e8da42c37c53292c4b", "c23eacec80c2da46f4ff5754eac445ba7713ff6eb03902782f3207445ae1f805", "bea35e21269646ec75ab043ab6ef0e35b15ce3a2309bff03016cc938f7b2555a", 4 => { let (binding, record, current_head) = por_sample_replay_archive_record_and_head(0xD4); let (config, _temp_dir) = storage_config_with_por_archive(binding); let initial_archive = Arc::new(StartupPorReplayArchive::exact(binding)); let node = NodeHandle::try_new_with_policies_and_runtime_deps( config.clone(), RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(initial_archive), ) .expect("start against an empty exact archive"); let challenge = por_sample_challenge(); let proof = por_sample_proof(&challenge); let verdict = por_sample_verdict(&challenge, proof.proof_digest()); node.record_por_challenge(&challenge) .expect("checkpoint challenge"); node.record_por_proof(&proof, &por_sample_provider_key()) .expect("checkpoint proof"); node.record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("checkpoint finalized terminal"); let work = node .next_por_reputation_terminal_work() .expect("read retained terminal") .expect("one retained terminal"); node.acknowledge_por_reputation_terminal(work.sequence, work.work_digest) .expect("checkpoint acknowledgement before external append"); assert!(node.por.checkpoint().replay_archive_receipt().is_none()); drop(node); let mut live_ahead = StartupPorReplayArchive::exact(binding); live_ahead.current_head = Some(current_head); live_ahead.lookup_result = Some(PorFinalizedReplayArchiveLookupV1::Found(Box::new( PorFinalizedReplayArchiveReadbackV1 { record, receipt: current_head, successor_receipts: Vec::new(), }, ))); let reopened = NodeHandle::try_new_with_policies_and_runtime_deps( config.clone(), RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(live_ahead)), ) .expect("reconcile an exact acknowledged first-append crash window"); let reconciled = reopened.por.checkpoint(); assert!(reconciled.has_no_finalized_challenges()); assert_eq!(reconciled.replay_archive_receipt(), Some(current_head)); drop(reopened); let mut persisted = StartupPorReplayArchive::exact(binding); persisted.current_head = Some(current_head); let reopened_again = NodeHandle::try_new_with_policies_and_runtime_deps( config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(persisted)), ) .expect("reopen from the reconciled local checkpoint without another lookup"); assert_eq!( reopened_again.por.checkpoint().replay_archive_receipt(), Some(current_head) ); });
 
-    #[test]
-    fn node_archive_startup_reconciles_and_persists_an_exact_first_append_prefix() {
-        let (binding, record, current_head) = por_sample_replay_archive_record_and_head(0xD4);
-        let (config, _temp_dir) = storage_config_with_por_archive(binding);
-        let initial_archive = Arc::new(StartupPorReplayArchive::exact(binding));
-        let node = NodeHandle::try_new_with_policies_and_runtime_deps(
-            config.clone(),
-            RepairConfig::default(),
-            GcConfig::default(),
-            NodeRuntimeDeps::default().with_por_finalized_replay_archive(initial_archive),
-        )
-        .expect("start against an empty exact archive");
-        let challenge = por_sample_challenge();
-        let proof = por_sample_proof(&challenge);
-        let verdict = por_sample_verdict(&challenge, proof.proof_digest());
-        node.record_por_challenge(&challenge)
-            .expect("checkpoint challenge");
-        node.record_por_proof(&proof, &por_sample_provider_key())
-            .expect("checkpoint proof");
-        node.record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("checkpoint finalized terminal");
-        let work = node
-            .next_por_reputation_terminal_work()
-            .expect("read retained terminal")
-            .expect("one retained terminal");
-        node.acknowledge_por_reputation_terminal(work.sequence, work.work_digest)
-            .expect("checkpoint acknowledgement before external append");
-        assert!(node.por.checkpoint().replay_archive_receipt().is_none());
-        drop(node);
-
-        let mut live_ahead = StartupPorReplayArchive::exact(binding);
-        live_ahead.current_head = Some(current_head);
-        live_ahead.lookup_result = Some(PorFinalizedReplayArchiveLookupV1::Found(Box::new(
-            PorFinalizedReplayArchiveReadbackV1 {
-                record,
-                receipt: current_head,
-                successor_receipts: Vec::new(),
-            },
-        )));
-        let reopened = NodeHandle::try_new_with_policies_and_runtime_deps(
-            config.clone(),
-            RepairConfig::default(),
-            GcConfig::default(),
-            NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(live_ahead)),
-        )
-        .expect("reconcile an exact acknowledged first-append crash window");
-        let reconciled = reopened.por.checkpoint();
-        assert!(reconciled.has_no_finalized_challenges());
-        assert_eq!(reconciled.replay_archive_receipt(), Some(current_head));
-        drop(reopened);
-
-        let mut persisted = StartupPorReplayArchive::exact(binding);
-        persisted.current_head = Some(current_head);
-        let reopened_again = NodeHandle::try_new_with_policies_and_runtime_deps(
-            config,
-            RepairConfig::default(),
-            GcConfig::default(),
-            NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(persisted)),
-        )
-        .expect("reopen from the reconciled local checkpoint without another lookup");
-        assert_eq!(
-            reopened_again.por.checkpoint().replay_archive_receipt(),
-            Some(current_head)
-        );
-    }
-
-    #[test]
-    fn node_archive_injection_rejects_missing_unrequested_substituted_and_stale_adapters() {
-        let binding = startup_por_archive_binding(0xD2);
-        let (missing_config, _missing_dir) = storage_config_with_por_archive(binding);
-        assert!(matches!(
-            NodeHandle::try_new_with_policies_and_runtime_deps(
-                missing_config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default(),
-            ),
-            Err(NodeInitError::PorReplayArchive { .. })
-        ));
-
-        let (unrequested_config, _unrequested_dir) = storage_config_with_temp_dir();
-        assert!(matches!(
-            NodeHandle::try_new_with_policies_and_runtime_deps(
-                unrequested_config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(
-                    StartupPorReplayArchive::exact(binding),
-                )),
-            ),
-            Err(NodeInitError::PorReplayArchive { .. })
-        ));
-
-        let (substituted_config, _substituted_dir) = storage_config_with_por_archive(binding);
-        let mut substituted = StartupPorReplayArchive::exact(binding);
-        substituted.handle = "hsm://sorafs/por-replay-archive/substituted";
-        assert!(matches!(
-            NodeHandle::try_new_with_policies_and_runtime_deps(
-                substituted_config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(substituted)),
-            ),
-            Err(NodeInitError::PorReplayArchive { .. })
-        ));
-
-        let (stale_config, _stale_dir) = storage_config_with_por_archive(binding);
-        let mut stale = StartupPorReplayArchive::exact(binding);
-        stale.readiness_error = Some(PorFinalizedReplayArchiveExternalErrorV1::Rejected);
-        assert!(matches!(
-            NodeHandle::try_new_with_policies_and_runtime_deps(
-                stale_config,
-                RepairConfig::default(),
-                GcConfig::default(),
-                NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(stale)),
-            ),
-            Err(NodeInitError::PorReplayArchive { .. })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0008, "lib.rs", "node_archive_injection_rejects_missing_unrequested_substituted_and_stale_adapters", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3909566cbf6e37dc64af527513ccc246a2b9e9a76c2a2a5d544ea381b00c2b49", "444399c51229f4e788adb1a7cfdea9de707398a8e111ec747ed36896b743b3b4", "f05e9896f22df8b0238779c3f4d864fa02c7f5437eb8857852c63cda67335ab4", 4 => { let binding = startup_por_archive_binding(0xD2); let (missing_config, _missing_dir) = storage_config_with_por_archive(binding); assert!(matches!( NodeHandle::try_new_with_policies_and_runtime_deps( missing_config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default(), ), Err(NodeInitError::PorReplayArchive { .. }) )); let (unrequested_config, _unrequested_dir) = storage_config_with_temp_dir(); assert!(matches!( NodeHandle::try_new_with_policies_and_runtime_deps( unrequested_config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new( StartupPorReplayArchive::exact(binding), )), ), Err(NodeInitError::PorReplayArchive { .. }) )); let (substituted_config, _substituted_dir) = storage_config_with_por_archive(binding); let mut substituted = StartupPorReplayArchive::exact(binding); substituted.handle = "hsm://sorafs/por-replay-archive/substituted"; assert!(matches!( NodeHandle::try_new_with_policies_and_runtime_deps( substituted_config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(substituted)), ), Err(NodeInitError::PorReplayArchive { .. }) )); let (stale_config, _stale_dir) = storage_config_with_por_archive(binding); let mut stale = StartupPorReplayArchive::exact(binding); stale.readiness_error = Some(PorFinalizedReplayArchiveExternalErrorV1::Rejected); assert!(matches!( NodeHandle::try_new_with_policies_and_runtime_deps( stale_config, RepairConfig::default(), GcConfig::default(), NodeRuntimeDeps::default().with_por_finalized_replay_archive(Arc::new(stale)), ), Err(NodeInitError::PorReplayArchive { .. }) )); });
 
     fn xor(value: &str) -> XorQuantity {
         value.parse().expect("canonical XOR quantity")
@@ -18096,105 +17694,11 @@ mod tests {
         )
     }
 
-    #[test]
-    fn provider_ingest_outbox_is_not_opened_when_runtime_policy_is_absent() {
-        struct DisabledCaptureLedger;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0009, "lib.rs", "provider_ingest_outbox_is_not_opened_when_runtime_policy_is_absent", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "febf3d74797c119076a333807c8206d3120de9c6a5ba7750e8650a3193908300", "74484074e8db7cf528b56a2ff1b4dcb8736f76b71fec0456411a34086879d489", "05768cab383d6d2c08766618f5ccc1621adc6ae2b6219a3c39edd2f117784972", 3 => { struct DisabledCaptureLedger; impl ProviderIngestCompletedMusubiSignedCaptureLedgerV1 for DisabledCaptureLedger { fn capture_verifier_binding( &self, ) -> Result< ProviderIngestCompletedMusubiCaptureVerifierBindingV1, ProviderIngestFinalizedLedgerErrorV1, > { Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable) } fn read_signed_completed_musubi_capture_page( &self, _request: ProviderIngestCompletedMusubiCaptureRequestV1, ) -> ProviderIngestFutureV1< '_, Result< ProviderIngestCompletedMusubiSignedCapturePageV1, ProviderIngestFinalizedLedgerErrorV1, >, > { Box::pin(async { Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable) }) } } let (config, _temp_dir) = storage_config_with_temp_dir(); assert!(config.provider_ingest_outbox_policy().is_none()); let handle = NodeHandle::try_new(config).expect("open storage without provider ingest"); assert!(matches!( handle.finalized_provider_ingest_status_page(None, 1), Err(FinalizedProviderIngestError::Disabled) )); assert!(matches!( handle.take_provider_ingest_completed_musubi_capture_coordinator( NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked( Hash::prehashed([0x4B; 32]), )), 1, Arc::new(DisabledCaptureLedger), ), Err(FinalizedProviderIngestError::Disabled) )); });
 
-        impl ProviderIngestCompletedMusubiSignedCaptureLedgerV1 for DisabledCaptureLedger {
-            fn capture_verifier_binding(
-                &self,
-            ) -> Result<
-                ProviderIngestCompletedMusubiCaptureVerifierBindingV1,
-                ProviderIngestFinalizedLedgerErrorV1,
-            > {
-                Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable)
-            }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0010, "lib.rs", "provider_ingest_startup_requires_exact_sealed_checkpoint_injection", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e63e84ef45f9857b86c6aac2630781e594e1d1939ea3fbef732c404901d27c4", "750480f98fb9817004c83f07b3610d8839439d87f17740c7d3c26cf8813be95f", "4bb6d671be29fff379bca8f7e0415336301e0b16a31aac0ae75d3cc1ffcc79b0", 2 => { const HANDLE: &str = "sealed.sorafs.provider-ingest.startup"; let (config, _temp_dir) = storage_config_with_provider_ingest_checkpoint(HANDLE, 0x61); assert!(matches!( NodeHandle::try_new(config.clone()), Err(NodeInitError::ProviderIngestOutbox { .. }) )); let substituted = Arc::new(StartupProviderIngestCheckpointRuntime::new( "sealed.sorafs.provider-ingest.substituted", 0x61, )); assert!(matches!( NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(substituted), ), Err(NodeInitError::ProviderIngestOutbox { .. }) )); });
 
-            fn read_signed_completed_musubi_capture_page(
-                &self,
-                _request: ProviderIngestCompletedMusubiCaptureRequestV1,
-            ) -> ProviderIngestFutureV1<
-                '_,
-                Result<
-                    ProviderIngestCompletedMusubiSignedCapturePageV1,
-                    ProviderIngestFinalizedLedgerErrorV1,
-                >,
-            > {
-                Box::pin(async { Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable) })
-            }
-        }
-
-        let (config, _temp_dir) = storage_config_with_temp_dir();
-        assert!(config.provider_ingest_outbox_policy().is_none());
-        let handle = NodeHandle::try_new(config).expect("open storage without provider ingest");
-        assert!(matches!(
-            handle.finalized_provider_ingest_status_page(None, 1),
-            Err(FinalizedProviderIngestError::Disabled)
-        ));
-        assert!(matches!(
-            handle.take_provider_ingest_completed_musubi_capture_coordinator(
-                NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
-                    Hash::prehashed([0x4B; 32]),
-                )),
-                1,
-                Arc::new(DisabledCaptureLedger),
-            ),
-            Err(FinalizedProviderIngestError::Disabled)
-        ));
-    }
-
-    #[test]
-    fn provider_ingest_startup_requires_exact_sealed_checkpoint_injection() {
-        const HANDLE: &str = "sealed.sorafs.provider-ingest.startup";
-        let (config, _temp_dir) = storage_config_with_provider_ingest_checkpoint(HANDLE, 0x61);
-        assert!(matches!(
-            NodeHandle::try_new(config.clone()),
-            Err(NodeInitError::ProviderIngestOutbox { .. })
-        ));
-
-        let substituted = Arc::new(StartupProviderIngestCheckpointRuntime::new(
-            "sealed.sorafs.provider-ingest.substituted",
-            0x61,
-        ));
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                config,
-                NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(substituted),
-            ),
-            Err(NodeInitError::ProviderIngestOutbox { .. })
-        ));
-    }
-
-    #[test]
-    fn provider_ingest_startup_rejects_unexpected_and_test_marked_checkpoint_providers() {
-        const HANDLE: &str = "sealed.sorafs.provider-ingest.unexpected";
-        let (config, _temp_dir) = storage_config_with_temp_dir();
-        let unexpected = Arc::new(StartupProviderIngestCheckpointRuntime::new(HANDLE, 0x62));
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                config,
-                NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(unexpected),
-            ),
-            Err(NodeInitError::ProviderIngestOutbox { .. })
-        ));
-
-        let (test_marked_config, _test_marked_temp_dir) =
-            storage_config_with_provider_ingest_checkpoint(
-                "sealed.sorafs.provider-ingest.test",
-                0x63,
-            );
-        let test_marked = Arc::new(StartupProviderIngestCheckpointRuntime::new(
-            "sealed.sorafs.provider-ingest.test",
-            0x63,
-        ));
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                test_marked_config,
-                NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(test_marked),
-            ),
-            Err(NodeInitError::ProviderIngestOutbox { .. })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0011, "lib.rs", "provider_ingest_startup_rejects_unexpected_and_test_marked_checkpoint_providers", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "47a2a0bf429556d086aa9d89ca823077c8e7ff5875d320b4982a882ddfbc3512", "78c0a4910992a7afb83740efd2011bb29759b1993aa625a6c6967573a06dbf9f", "957a46aade528c8e3b5fdd0957293c529fc5f0ec87938e41bb81867213355279", 2 => { const HANDLE: &str = "sealed.sorafs.provider-ingest.unexpected"; let (config, _temp_dir) = storage_config_with_temp_dir(); let unexpected = Arc::new(StartupProviderIngestCheckpointRuntime::new(HANDLE, 0x62)); assert!(matches!( NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(unexpected), ), Err(NodeInitError::ProviderIngestOutbox { .. }) )); let (test_marked_config, _test_marked_temp_dir) = storage_config_with_provider_ingest_checkpoint( "sealed.sorafs.provider-ingest.test", 0x63, ); let test_marked = Arc::new(StartupProviderIngestCheckpointRuntime::new( "sealed.sorafs.provider-ingest.test", 0x63, )); assert!(matches!( NodeHandle::try_new_with_runtime_deps( test_marked_config, NodeRuntimeDeps::default().with_provider_ingest_checkpoint_runtime(test_marked), ), Err(NodeInitError::ProviderIngestOutbox { .. }) )); });
 
     fn install_finalized_provider_ingest_projection(
         handle: &NodeHandle,
@@ -18212,630 +17716,19 @@ mod tests {
         assert_eq!(outcome.pending_order_count, 1);
     }
 
-    #[test]
-    fn finalized_provider_ingest_local_storage_awaits_signing_and_survives_restart() {
-        let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x71);
-        let handle = NodeHandle::new(fixture.config.clone());
-        install_finalized_provider_ingest_projection(&handle, &fixture);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0012, "lib.rs", "finalized_provider_ingest_local_storage_awaits_signing_and_survives_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "14202afcfa158e2787c50fcab6a8985081f9298f30eabb993b20a50f29e3bebd", "1cd60f6cc2374f5f388ab274f6b726a88c518d6953db0052ab81d99c496312d1", "0283d1828c6a31cbdc44ac6d02218e99889389f4e3d6ac4a0b682e1119edc48a", 14 => { let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x71); let handle = NodeHandle::new(fixture.config.clone()); install_finalized_provider_ingest_projection(&handle, &fixture); let inserted = handle .enqueue_finalized_provider_ingest( &fixture.finalized_pin, *fixture.order.order_id.as_bytes(), ) .expect("enqueue finalized provider ingest"); assert!(matches!( inserted, ProviderIngestEnqueueResultV1::Inserted { .. } )); let replay = handle .enqueue_finalized_provider_ingest( &fixture.finalized_pin, *fixture.order.order_id.as_bytes(), ) .expect("replay finalized provider ingest admission"); assert!(matches!( replay, ProviderIngestEnqueueResultV1::ExistingActive { .. } )); assert_eq!(replay.job_id(), inserted.job_id()); let claim = handle .claim_finalized_provider_ingest_source( inserted.job_id(), ProviderIngestClaimOwnerV1::new([0x72; 32]).expect("source owner"), 1_000, fixture.ingest_cursor, ) .expect("claim finalized provider ingest"); let mut reader = fixture.payload.as_slice(); let manifest_id = handle .ingest_finalized_provider_payload( &claim, &fixture.manifest, &fixture.plan, &mut reader, 1_001, fixture.ingest_cursor, ) .expect("store finalized provider payload"); assert_eq!( manifest_id, hex::encode( fixture .manifest .digest() .expect("manifest digest") .as_bytes() ) ); let completion_epoch = 4; let completion_signer_policy = ProviderIngestCompletionSignerPolicyV1 { policy_id: [0xA1; 32], revision: 1, predecessor_digest: None, policy_digest: [0xA2; 32], }; let completion_authority = ProviderIngestCompletionAuthorityV1::new( fixture.order.issued_by.clone(), completion_signer_policy, ); let network_id = iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::< iroha_data_model::block::BlockHeader, >::from_untyped_unchecked( iroha_crypto::Hash::prehashed([0x91; iroha_crypto::Hash::LENGTH]), )); let mut completion_builder = TransactionBuilder::new( network_id, fixture.order.issued_by.clone(), FeePaymentIntent::authority(Vec::new(), None), ) .with_instructions([InstructionBox::from(CompleteReplicationOrder { order_id: fixture.order.order_id, provider_id: fixture.provider_id, completion_epoch, expected_authority: completion_authority, expected_assignment_revision: fixture.order.assignment_revision, finalized_anchor: ProviderIngestFinalizedAnchorV1 { height: fixture.ingest_cursor.height, block_hash: fixture.ingest_cursor.block_hash, }, })]); completion_builder.set_creation_time(Duration::from_secs(1)); completion_builder.set_ttl(Duration::from_secs(30)); let completion_payload = completion_builder .into_payload() .expect("exact provider completion payload"); let outbox = handle .provider_ingest_outbox .as_ref() .expect("provider ingest outbox"); outbox .observe_finalized_snapshot(fixture.ingest_cursor, 1_000) .expect("observe finalized provider-ingest snapshot"); let signing_claim = outbox .claim_completion_signing( inserted.job_id(), ProviderIngestCompletionSigningContextV1 { baseline_finalized_cursor: fixture.ingest_cursor, chain_id: ChainId::from("provider-ingest-node-test"), network_id, provider_owner: completion_payload.authority.clone(), signer_policy: completion_signer_policy, assignment_revision: fixture.order.assignment_revision, completion_epoch, expected_payload: completion_payload, }, 1_002, ) .expect("claim exact completion signing"); assert_eq!(signing_claim.job_id(), inserted.job_id()); assert_eq!(signing_claim.generation(), 1); let signing_status = outbox .status(inserted.job_id()) .expect("signing provider ingest status"); assert!(matches!( &signing_status.state, ProviderIngestDeliveryStateV1::LocalStored { completion: ProviderIngestCompletionStateV1::Signing { completion_epoch: 4, .. }, .. } )); assert!(!matches!( &signing_status.state, ProviderIngestDeliveryStateV1::FinalizedCompleted { .. } )); let signing_retry = outbox .release_completion_signing(&signing_claim, 1_003, fixture.ingest_cursor) .expect("release exact signing claim"); let next_signing_attempt_at_ms = match signing_retry { ProviderIngestRetryOutcomeV1::RetryScheduled { attempts: 1, next_attempt_at_ms, } => next_attempt_at_ms, other => panic!("unexpected signing retry outcome: {other:?}"), }; let page = handle .finalized_provider_ingest_status_page(None, 1) .expect("provider ingest status page"); assert_eq!(page.rows.len(), 1); assert!(page.next_after_job_id.is_none()); assert_eq!(page.rows[0].job_id, inserted.job_id()); assert!(matches!( &page.rows[0].state, ProviderIngestDeliveryStateV1::LocalStored { manifest_id: stored_manifest_id, musubi_bundle: None, completion: ProviderIngestCompletionStateV1::Ready { attempts: 1, next_attempt_at_ms, last_failure_class: Some( ProviderIngestFailureClassV1::SignerUnavailable ), }, } if stored_manifest_id == &manifest_id && *next_attempt_at_ms == next_signing_attempt_at_ms )); assert!( !matches!( &page.rows[0].state, ProviderIngestDeliveryStateV1::FinalizedCompleted { .. } ), "LocalStored must never imply finalized ledger completion" ); drop(handle); let restored = NodeHandle::new(fixture.config); let restored_page = restored .finalized_provider_ingest_status_page(None, 1) .expect("restored provider ingest status page"); assert_eq!(restored_page, page); });
 
-        let inserted = handle
-            .enqueue_finalized_provider_ingest(
-                &fixture.finalized_pin,
-                *fixture.order.order_id.as_bytes(),
-            )
-            .expect("enqueue finalized provider ingest");
-        assert!(matches!(
-            inserted,
-            ProviderIngestEnqueueResultV1::Inserted { .. }
-        ));
-        let replay = handle
-            .enqueue_finalized_provider_ingest(
-                &fixture.finalized_pin,
-                *fixture.order.order_id.as_bytes(),
-            )
-            .expect("replay finalized provider ingest admission");
-        assert!(matches!(
-            replay,
-            ProviderIngestEnqueueResultV1::ExistingActive { .. }
-        ));
-        assert_eq!(replay.job_id(), inserted.job_id());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0013, "lib.rs", "finalized_provider_ingest_source_mismatch_is_retryable_and_payload_free", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "509d4a39e86cf7e156b88a58e820a05df03ddea1aa221945dc53bb7127d0f040", "48349993e7051695a2a510f61d9ac90d1594a94635ad051ddd55f7bdc391d787", "30268651f633e89a48621663e4605621f168728b6cf58b1f646b246a0b833c69", 5 => { let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x81); let handle = NodeHandle::new(fixture.config.clone()); install_finalized_provider_ingest_projection(&handle, &fixture); let inserted = handle .enqueue_finalized_provider_ingest( &fixture.finalized_pin, *fixture.order.order_id.as_bytes(), ) .expect("enqueue finalized provider ingest"); let claim = handle .claim_finalized_provider_ingest_source( inserted.job_id(), ProviderIngestClaimOwnerV1::new([0x82; 32]).expect("source owner"), 2_000, fixture.ingest_cursor, ) .expect("claim finalized provider ingest"); let mut substituted_manifest = fixture.manifest.clone(); substituted_manifest.content_length = substituted_manifest.content_length.saturating_add(1); let mut reader = fixture.payload.as_slice(); let error = handle .ingest_finalized_provider_payload( &claim, &substituted_manifest, &fixture.plan, &mut reader, 2_001, fixture.ingest_cursor, ) .expect_err("substituted manifest must be rejected"); assert!(matches!( error, FinalizedProviderIngestError::BindingMismatch( "manifest bytes disagree with finalized authorization" ) )); assert!(handle.storage().expect("storage").manifests().is_empty()); let page = handle .finalized_provider_ingest_status_page(None, 1) .expect("provider ingest status page"); assert_eq!(page.rows.len(), 1); assert!(matches!( &page.rows[0].state, ProviderIngestDeliveryStateV1::RetryScheduled { attempts: 1, next_attempt_at_ms, failure_class: ProviderIngestFailureClassV1::SourceRejected, } if *next_attempt_at_ms > 2_001 )); let checkpoint = std::fs::read( fixture .config .data_dir() .join(PROVIDER_INGEST_OUTBOX_FILE_V1), ) .expect("read provider ingest checkpoint"); assert!( !checkpoint .windows(fixture.payload.len()) .any(|window| window == fixture.payload), "provider-ingest checkpoint must remain payload-free" ); });
 
-        let claim = handle
-            .claim_finalized_provider_ingest_source(
-                inserted.job_id(),
-                ProviderIngestClaimOwnerV1::new([0x72; 32]).expect("source owner"),
-                1_000,
-                fixture.ingest_cursor,
-            )
-            .expect("claim finalized provider ingest");
-        let mut reader = fixture.payload.as_slice();
-        let manifest_id = handle
-            .ingest_finalized_provider_payload(
-                &claim,
-                &fixture.manifest,
-                &fixture.plan,
-                &mut reader,
-                1_001,
-                fixture.ingest_cursor,
-            )
-            .expect("store finalized provider payload");
-        assert_eq!(
-            manifest_id,
-            hex::encode(
-                fixture
-                    .manifest
-                    .digest()
-                    .expect("manifest digest")
-                    .as_bytes()
-            )
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0014, "lib.rs", "finalized_provider_ingest_uses_typed_cancellation_evidence", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9bf641023fa495dc8af31a250e3b370c5532ba4376e0c5f19b2e091a1e388a39", "c82d0fa3f46c78c748e7986147778c6d585beba8087a810b6a783660f27b4e32", "735fafb3b4e24cebbae9a53b2f371311ff679ed38d5619916cc56cd9db6da202", 1 => { let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x91); let handle = NodeHandle::new(fixture.config.clone()); install_finalized_provider_ingest_projection(&handle, &fixture); let inserted = handle .enqueue_finalized_provider_ingest( &fixture.finalized_pin, *fixture.order.order_id.as_bytes(), ) .expect("enqueue finalized provider ingest"); let cancellation_cursor = ProviderIngestFinalizedCursorV1 { height: fixture.ingest_cursor.height + 1, block_hash: [0x92; 32], }; let outbox = handle .provider_ingest_outbox .as_ref() .expect("provider ingest outbox"); outbox .observe_finalized_snapshot(cancellation_cursor, 2_000) .expect("observe finalized cancellation snapshot"); outbox .cancel( inserted.job_id(), ProviderIngestFinalizedCancellationV1 { finalized_cursor: cancellation_cursor, provider_id: *fixture.provider_id.as_bytes(), order_id: *fixture.order.order_id.as_bytes(), manifest_digest: fixture.manifest.digest().expect("manifest digest").into(), reason: ProviderIngestCancellationReasonV1::OrderExpired, }, ) .expect("apply typed finalized cancellation"); let status = handle .finalized_provider_ingest_status_page(None, 1) .expect("cancelled provider ingest status"); assert!(matches!( &status.rows[0].state, ProviderIngestDeliveryStateV1::Cancelled { reason: ProviderIngestCancellationReasonV1::OrderExpired, observed_finalized_cursor, } if *observed_finalized_cursor == cancellation_cursor )); });
 
-        let completion_epoch = 4;
-        let completion_signer_policy = ProviderIngestCompletionSignerPolicyV1 {
-            policy_id: [0xA1; 32],
-            revision: 1,
-            predecessor_digest: None,
-            policy_digest: [0xA2; 32],
-        };
-        let completion_authority = ProviderIngestCompletionAuthorityV1::new(
-            fixture.order.issued_by.clone(),
-            completion_signer_policy,
-        );
-        let network_id = iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::<
-            iroha_data_model::block::BlockHeader,
-        >::from_untyped_unchecked(
-            iroha_crypto::Hash::prehashed([0x91; iroha_crypto::Hash::LENGTH]),
-        ));
-        let mut completion_builder = TransactionBuilder::new(
-            network_id,
-            fixture.order.issued_by.clone(),
-            FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([InstructionBox::from(CompleteReplicationOrder {
-            order_id: fixture.order.order_id,
-            provider_id: fixture.provider_id,
-            completion_epoch,
-            expected_authority: completion_authority,
-            expected_assignment_revision: fixture.order.assignment_revision,
-            finalized_anchor: ProviderIngestFinalizedAnchorV1 {
-                height: fixture.ingest_cursor.height,
-                block_hash: fixture.ingest_cursor.block_hash,
-            },
-        })]);
-        completion_builder.set_creation_time(Duration::from_secs(1));
-        completion_builder.set_ttl(Duration::from_secs(30));
-        let completion_payload = completion_builder
-            .into_payload()
-            .expect("exact provider completion payload");
-        let outbox = handle
-            .provider_ingest_outbox
-            .as_ref()
-            .expect("provider ingest outbox");
-        outbox
-            .observe_finalized_snapshot(fixture.ingest_cursor, 1_000)
-            .expect("observe finalized provider-ingest snapshot");
-        let signing_claim = outbox
-            .claim_completion_signing(
-                inserted.job_id(),
-                ProviderIngestCompletionSigningContextV1 {
-                    baseline_finalized_cursor: fixture.ingest_cursor,
-                    chain_id: ChainId::from("provider-ingest-node-test"),
-                    network_id,
-                    provider_owner: completion_payload.authority.clone(),
-                    signer_policy: completion_signer_policy,
-                    assignment_revision: fixture.order.assignment_revision,
-                    completion_epoch,
-                    expected_payload: completion_payload,
-                },
-                1_002,
-            )
-            .expect("claim exact completion signing");
-        assert_eq!(signing_claim.job_id(), inserted.job_id());
-        assert_eq!(signing_claim.generation(), 1);
-        let signing_status = outbox
-            .status(inserted.job_id())
-            .expect("signing provider ingest status");
-        assert!(matches!(
-            &signing_status.state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                completion: ProviderIngestCompletionStateV1::Signing {
-                    completion_epoch: 4,
-                    ..
-                },
-                ..
-            }
-        ));
-        assert!(!matches!(
-            &signing_status.state,
-            ProviderIngestDeliveryStateV1::FinalizedCompleted { .. }
-        ));
-        let signing_retry = outbox
-            .release_completion_signing(&signing_claim, 1_003, fixture.ingest_cursor)
-            .expect("release exact signing claim");
-        let next_signing_attempt_at_ms = match signing_retry {
-            ProviderIngestRetryOutcomeV1::RetryScheduled {
-                attempts: 1,
-                next_attempt_at_ms,
-            } => next_attempt_at_ms,
-            other => panic!("unexpected signing retry outcome: {other:?}"),
-        };
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0015, "lib.rs", "orderbook_forwarder_survives_restart_when_worker_and_provider_are_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f9dedc9b6b061bb50fec964d594f38b858151e31e4cdef318a0f7a367dfcd37", "f545302c86170cc41b24b024ee96808c2e421a9a66e257e05aa9e4bdcac32853", "4183b8f321991f0c20ab2334c85e9897213757a89078e24d15ed7bc1eaf4147f", 12 => { use iroha_data_model::{ ChainId, isi::sorafs::MatchSorafsOrderbook, sorafs::orderbook::{ ORDERBOOK_ADMISSION_POLICY_VERSION_V1, OrderbookAdmissionPolicyRecord, OrderbookAdmissionPolicyV1, OrderbookFinalizedCursorV1, }, }; let temp_dir = tempfile::tempdir().expect("create orderbook forwarder temp dir"); let data_dir = temp_dir.path().join("validator-state"); let config = StorageConfig::builder() .enabled(false) .data_dir(data_dir.clone()) .build(); assert!(!config.orderbook_worker_policy().enabled()); let matcher = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("matcher key"); let settlement = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).expect("settlement key"); let matcher_authority = AccountId::new(matcher.public_key().clone()); let policy = OrderbookAdmissionPolicyV1 { version: ORDERBOOK_ADMISSION_POLICY_VERSION_V1, revision: 1, predecessor_policy_digest: None, market_id: [0x63; 32], matcher_authority: matcher_authority.clone(), settlement_authority: AccountId::new(settlement.public_key().clone()), paused: false, min_order_gib: 1, max_order_gib: 1_024, price_tick_micro_xor: 1, max_maker_fee_bps: 100, max_taker_fee_bps: 100, max_order_lifetime_secs: 86_400, max_receipt_age_secs: 3_600, max_clock_skew_secs: 30, max_receipt_bytes: 1 << 30, max_receipts_per_channel: 128, }; let policy_digest = policy.digest().expect("digest orderbook policy"); let context = OrderbookTransactionContextV1 { network_id: transaction_network_id(0x65), policy_record: OrderbookAdmissionPolicyRecord { policy, policy_digest, activated_at_unix: 1, activated_by: matcher_authority, }, book_revision: 7, finalized_cursor: OrderbookFinalizedCursorV1 { height: 11, block_hash: [0x64; 32], }, }; let operation = OrderbookOperationV1::Match(MatchSorafsOrderbook::new( policy_digest, context.book_revision, 8, )); let operation_id = { let node = NodeHandle::try_new(config.clone()).expect("start validator-only node"); assert!(node.storage.is_none()); let operation_id = node .enqueue_orderbook_transaction(operation, &context) .expect("persist orderbook operation") .operation_id(); assert_eq!( node.pending_orderbook_transactions(1) .expect("read pending operation")[0] .operation_id, operation_id ); let claimed = node .claim_orderbook_transaction_for_signing(operation_id) .expect("persist signer-only claim before restart"); assert_eq!(claimed.operation_id, operation_id); let signing = node .pending_orderbook_transactions(1) .expect("read signing handoff"); assert_eq!( signing[0].state, crate::orderbook_transaction_forwarder::OrderbookTransactionDeliveryStateV1::Signing ); operation_id }; assert!( data_dir .join("orderbook-transaction-forwarder") .join( crate::orderbook_transaction_forwarder::ORDERBOOK_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1, ) .is_file() ); let recovered = NodeHandle::try_new(config).expect("restart validator-only node"); assert!(recovered.storage.is_none()); let pending = recovered .pending_orderbook_transactions(1) .expect("recover pending orderbook operation"); assert_eq!(pending.len(), 1); assert_eq!(pending[0].operation_id, operation_id); assert_eq!(pending[0].expected_book_revision, Some(7)); assert_eq!( pending[0].state, crate::orderbook_transaction_forwarder::OrderbookTransactionDeliveryStateV1::Ready, "restart must recover an interrupted signer-only claim for handoff" ); assert_eq!( pending[0].attempts, 1, "restart recovery must not refund the consumed signing attempt" ); });
 
-        let page = handle
-            .finalized_provider_ingest_status_page(None, 1)
-            .expect("provider ingest status page");
-        assert_eq!(page.rows.len(), 1);
-        assert!(page.next_after_job_id.is_none());
-        assert_eq!(page.rows[0].job_id, inserted.job_id());
-        assert!(matches!(
-            &page.rows[0].state,
-            ProviderIngestDeliveryStateV1::LocalStored {
-                manifest_id: stored_manifest_id,
-                musubi_bundle: None,
-                completion: ProviderIngestCompletionStateV1::Ready {
-                    attempts: 1,
-                    next_attempt_at_ms,
-                    last_failure_class: Some(
-                        ProviderIngestFailureClassV1::SignerUnavailable
-                    ),
-                },
-            } if stored_manifest_id == &manifest_id
-                && *next_attempt_at_ms == next_signing_attempt_at_ms
-        ));
-        assert!(
-            !matches!(
-                &page.rows[0].state,
-                ProviderIngestDeliveryStateV1::FinalizedCompleted { .. }
-            ),
-            "LocalStored must never imply finalized ledger completion"
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0016, "lib.rs", "reserve_forwarder_survives_restart_when_worker_and_provider_are_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "811b1c489e1dee0260ba1e7bfccb4fc9a049953227ac9d5ecd3a76124639c904", "11f8f78bcd1404f9115451e42ddd459efd046b5645b1b85bc003d91ed9704621", "629643d64e47964d604fb20c963b4dcb30d388be959d37a3766bec117ab5fe8a", 11 => { use iroha_data_model::{ ChainId, asset::AssetDefinitionId, domain::DomainId, isi::sorafs::RegisterSorafsReserveAccount, sorafs::reserve::{ RESERVE_AUTHORITY_POLICY_VERSION_V1, ReserveAuthorityPolicyRecordV1, ReserveAuthorityPolicyV1, ReserveFinalizedCursorV1, ReserveProviderTermsV1, }, }; let temp_dir = tempfile::tempdir().expect("create reserve forwarder temp dir"); let data_dir = temp_dir.path().join("validator-state"); let config = StorageConfig::builder() .enabled(false) .data_dir(data_dir.clone()) .build(); assert!(!config.reserve_worker_policy().enabled()); let operations = KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519).expect("operations key"); let decision = KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519).expect("decision key"); let provider = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519).expect("provider key"); let operations_authority = AccountId::new(operations.public_key().clone()); let provider_authority = AccountId::new(provider.public_key().clone()); let policy = ReserveAuthorityPolicyV1 { version: RESERVE_AUTHORITY_POLICY_VERSION_V1, revision: 1, predecessor_policy_digest: None, economics: ReservePolicyV1::default(), asset_definition: AssetDefinitionId::derive_from_components( DomainId::try_new("reserve", "universal").expect("reserve domain"), "xor".parse().expect("reserve asset name"), ), custody_account: AccountId::new( KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519) .expect("custody key") .public_key() .clone(), ), treasury_account: AccountId::new( KeyPair::try_from_seed(vec![0x75; 32], Algorithm::Ed25519) .expect("treasury key") .public_key() .clone(), ), operations_authority: operations_authority.clone(), decision_authority: AccountId::new(decision.public_key().clone()), grace_period_days: 7, default_after_days: 30, max_provider_debt: XorQuantity::try_from_micro(1_000_000_000) .expect("valid reserve debt cap"), max_pending_movements_per_provider: 8, max_open_appeals_per_provider: 4, }; let policy_digest = policy.digest().expect("digest reserve policy"); let context = ReserveTransactionContextV1 { network_id: transaction_network_id(0x78), chain_id: ChainId::from("reserve-forwarder-restart-test"), policy_record: ReserveAuthorityPolicyRecordV1 { policy, policy_digest, activated_by: operations_authority, activated_at_unix: 1, }, projection: crate::reserve_transaction_forwarder::ReserveTransactionProjectionV1::Registration { provider_owner: provider_authority.clone(), }, finalized_cursor: ReserveFinalizedCursorV1 { height: 11, block_hash: [0x76; 32], }, }; let operation = ReserveOperationV1::RegisterProvider(RegisterSorafsReserveAccount::new( ReserveProviderTermsV1 { provider_id: ProviderId::new([0x77; 32]), provider_account: provider_authority, tier: ReserveTier::TierA, storage_class: StorageClass::Hot, duration: ReserveDuration::Monthly, capacity_gib: 64, }, policy_digest, )); let operation_id = { let node = NodeHandle::try_new(config.clone()).expect("start validator-only node"); assert!(node.storage.is_none()); let operation_id = node .enqueue_reserve_transaction(operation, &context) .expect("persist reserve operation") .operation_id(); assert_eq!( node.pending_reserve_transactions(1) .expect("read pending operation")[0] .operation_id, operation_id ); let claimed = node .claim_reserve_transaction_for_signing(operation_id) .expect("persist signer-only claim before restart"); assert_eq!(claimed.operation_id, operation_id); let signing = node .pending_reserve_transactions(1) .expect("read signing handoff"); assert_eq!( signing[0].state, crate::reserve_transaction_forwarder::ReserveTransactionDeliveryStateV1::Signing ); operation_id }; assert!( data_dir .join("reserve-transaction-forwarder") .join( crate::reserve_transaction_forwarder::RESERVE_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1, ) .is_file() ); let recovered = NodeHandle::try_new(config).expect("restart validator-only node"); assert!(recovered.storage.is_none()); let pending = recovered .pending_reserve_transactions(1) .expect("recover pending reserve operation"); assert_eq!(pending.len(), 1); assert_eq!(pending[0].operation_id, operation_id); assert_eq!( pending[0].state, crate::reserve_transaction_forwarder::ReserveTransactionDeliveryStateV1::Ready, "restart must recover an interrupted signer-only claim for handoff" ); assert_eq!( pending[0].attempts, 1, "restart recovery must not refund the consumed signing attempt" ); });
 
-        drop(handle);
-        let restored = NodeHandle::new(fixture.config);
-        let restored_page = restored
-            .finalized_provider_ingest_status_page(None, 1)
-            .expect("restored provider ingest status page");
-        assert_eq!(restored_page, page);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0017, "lib.rs", "validator_only_startup_opens_all_proof_and_repair_checkpoints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "79e01ccd4423034699faa9837ef1fdaa8bc49371abd4336f50b33ce7adb368be", "8fada44852f4f94cb877438c574cdebfe36ab53f94953ce57db059a49b5319c1", "200475662fa92f3e44034010b89211875898380cc35483b524cbaabe6b30bafe", 3 => { fn startup_with_corrupt_checkpoint( root: &std::path::Path, state_dir_name: &str, checkpoint_name: &str, ) -> NodeInitError { let data_dir = root.join(state_dir_name.replace('-', "_")); let checkpoint_dir = data_dir.join(state_dir_name); std::fs::create_dir_all(&checkpoint_dir).expect("create checkpoint directory"); std::fs::write( checkpoint_dir.join(checkpoint_name), b"not canonical Norito", ) .expect("write corrupt checkpoint"); let config = StorageConfig::builder() .enabled(false) .data_dir(data_dir) .build(); NodeHandle::try_new(config) .expect_err("validator-only startup must validate the durable checkpoint") } let temp_dir = tempfile::tempdir().expect("create validator-only state root"); let potr_error = startup_with_corrupt_checkpoint( temp_dir.path(), "potr-receipts", crate::potr::POTR_TRACKER_CHECKPOINT_FILE_NAME_V1, ); assert!(matches!(potr_error, NodeInitError::Potr { .. })); let proof_error = startup_with_corrupt_checkpoint( temp_dir.path(), "proof-outcome-forwarder", crate::proof_outcome_forwarder::PROOF_OUTCOME_OUTBOX_CHECKPOINT_FILE_NAME_V1, ); assert!(matches!( proof_error, NodeInitError::ProofOutcomeOutbox { .. } )); let repair_error = startup_with_corrupt_checkpoint( temp_dir.path(), "repair-transaction-forwarder", crate::repair_transaction_forwarder::REPAIR_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1, ); assert!(matches!( repair_error, NodeInitError::RepairTransactionForwarder { .. } )); });
 
-    #[test]
-    fn finalized_provider_ingest_source_mismatch_is_retryable_and_payload_free() {
-        let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x81);
-        let handle = NodeHandle::new(fixture.config.clone());
-        install_finalized_provider_ingest_projection(&handle, &fixture);
-        let inserted = handle
-            .enqueue_finalized_provider_ingest(
-                &fixture.finalized_pin,
-                *fixture.order.order_id.as_bytes(),
-            )
-            .expect("enqueue finalized provider ingest");
-        let claim = handle
-            .claim_finalized_provider_ingest_source(
-                inserted.job_id(),
-                ProviderIngestClaimOwnerV1::new([0x82; 32]).expect("source owner"),
-                2_000,
-                fixture.ingest_cursor,
-            )
-            .expect("claim finalized provider ingest");
-        let mut substituted_manifest = fixture.manifest.clone();
-        substituted_manifest.content_length = substituted_manifest.content_length.saturating_add(1);
-        let mut reader = fixture.payload.as_slice();
-        let error = handle
-            .ingest_finalized_provider_payload(
-                &claim,
-                &substituted_manifest,
-                &fixture.plan,
-                &mut reader,
-                2_001,
-                fixture.ingest_cursor,
-            )
-            .expect_err("substituted manifest must be rejected");
-        assert!(matches!(
-            error,
-            FinalizedProviderIngestError::BindingMismatch(
-                "manifest bytes disagree with finalized authorization"
-            )
-        ));
-        assert!(handle.storage().expect("storage").manifests().is_empty());
-
-        let page = handle
-            .finalized_provider_ingest_status_page(None, 1)
-            .expect("provider ingest status page");
-        assert_eq!(page.rows.len(), 1);
-        assert!(matches!(
-            &page.rows[0].state,
-            ProviderIngestDeliveryStateV1::RetryScheduled {
-                attempts: 1,
-                next_attempt_at_ms,
-                failure_class: ProviderIngestFailureClassV1::SourceRejected,
-            } if *next_attempt_at_ms > 2_001
-        ));
-        let checkpoint = std::fs::read(
-            fixture
-                .config
-                .data_dir()
-                .join(PROVIDER_INGEST_OUTBOX_FILE_V1),
-        )
-        .expect("read provider ingest checkpoint");
-        assert!(
-            !checkpoint
-                .windows(fixture.payload.len())
-                .any(|window| window == fixture.payload),
-            "provider-ingest checkpoint must remain payload-free"
-        );
-    }
-
-    #[test]
-    fn finalized_provider_ingest_uses_typed_cancellation_evidence() {
-        let (fixture, _temp_dir) = finalized_provider_ingest_fixture(0x91);
-        let handle = NodeHandle::new(fixture.config.clone());
-        install_finalized_provider_ingest_projection(&handle, &fixture);
-        let inserted = handle
-            .enqueue_finalized_provider_ingest(
-                &fixture.finalized_pin,
-                *fixture.order.order_id.as_bytes(),
-            )
-            .expect("enqueue finalized provider ingest");
-        let cancellation_cursor = ProviderIngestFinalizedCursorV1 {
-            height: fixture.ingest_cursor.height + 1,
-            block_hash: [0x92; 32],
-        };
-        let outbox = handle
-            .provider_ingest_outbox
-            .as_ref()
-            .expect("provider ingest outbox");
-        outbox
-            .observe_finalized_snapshot(cancellation_cursor, 2_000)
-            .expect("observe finalized cancellation snapshot");
-        outbox
-            .cancel(
-                inserted.job_id(),
-                ProviderIngestFinalizedCancellationV1 {
-                    finalized_cursor: cancellation_cursor,
-                    provider_id: *fixture.provider_id.as_bytes(),
-                    order_id: *fixture.order.order_id.as_bytes(),
-                    manifest_digest: fixture.manifest.digest().expect("manifest digest").into(),
-                    reason: ProviderIngestCancellationReasonV1::OrderExpired,
-                },
-            )
-            .expect("apply typed finalized cancellation");
-        let status = handle
-            .finalized_provider_ingest_status_page(None, 1)
-            .expect("cancelled provider ingest status");
-        assert!(matches!(
-            &status.rows[0].state,
-            ProviderIngestDeliveryStateV1::Cancelled {
-                reason: ProviderIngestCancellationReasonV1::OrderExpired,
-                observed_finalized_cursor,
-            } if *observed_finalized_cursor == cancellation_cursor
-        ));
-    }
-
-    #[test]
-    fn orderbook_forwarder_survives_restart_when_worker_and_provider_are_disabled() {
-        use iroha_data_model::{
-            ChainId,
-            isi::sorafs::MatchSorafsOrderbook,
-            sorafs::orderbook::{
-                ORDERBOOK_ADMISSION_POLICY_VERSION_V1, OrderbookAdmissionPolicyRecord,
-                OrderbookAdmissionPolicyV1, OrderbookFinalizedCursorV1,
-            },
-        };
-
-        let temp_dir = tempfile::tempdir().expect("create orderbook forwarder temp dir");
-        let data_dir = temp_dir.path().join("validator-state");
-        let config = StorageConfig::builder()
-            .enabled(false)
-            .data_dir(data_dir.clone())
-            .build();
-        assert!(!config.orderbook_worker_policy().enabled());
-
-        let matcher =
-            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("matcher key");
-        let settlement =
-            KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).expect("settlement key");
-        let matcher_authority = AccountId::new(matcher.public_key().clone());
-        let policy = OrderbookAdmissionPolicyV1 {
-            version: ORDERBOOK_ADMISSION_POLICY_VERSION_V1,
-            revision: 1,
-            predecessor_policy_digest: None,
-            market_id: [0x63; 32],
-            matcher_authority: matcher_authority.clone(),
-            settlement_authority: AccountId::new(settlement.public_key().clone()),
-            paused: false,
-            min_order_gib: 1,
-            max_order_gib: 1_024,
-            price_tick_micro_xor: 1,
-            max_maker_fee_bps: 100,
-            max_taker_fee_bps: 100,
-            max_order_lifetime_secs: 86_400,
-            max_receipt_age_secs: 3_600,
-            max_clock_skew_secs: 30,
-            max_receipt_bytes: 1 << 30,
-            max_receipts_per_channel: 128,
-        };
-        let policy_digest = policy.digest().expect("digest orderbook policy");
-        let context = OrderbookTransactionContextV1 {
-            network_id: transaction_network_id(0x65),
-            policy_record: OrderbookAdmissionPolicyRecord {
-                policy,
-                policy_digest,
-                activated_at_unix: 1,
-                activated_by: matcher_authority,
-            },
-            book_revision: 7,
-            finalized_cursor: OrderbookFinalizedCursorV1 {
-                height: 11,
-                block_hash: [0x64; 32],
-            },
-        };
-        let operation = OrderbookOperationV1::Match(MatchSorafsOrderbook::new(
-            policy_digest,
-            context.book_revision,
-            8,
-        ));
-
-        let operation_id = {
-            let node = NodeHandle::try_new(config.clone()).expect("start validator-only node");
-            assert!(node.storage.is_none());
-            let operation_id = node
-                .enqueue_orderbook_transaction(operation, &context)
-                .expect("persist orderbook operation")
-                .operation_id();
-            assert_eq!(
-                node.pending_orderbook_transactions(1)
-                    .expect("read pending operation")[0]
-                    .operation_id,
-                operation_id
-            );
-            let claimed = node
-                .claim_orderbook_transaction_for_signing(operation_id)
-                .expect("persist signer-only claim before restart");
-            assert_eq!(claimed.operation_id, operation_id);
-            let signing = node
-                .pending_orderbook_transactions(1)
-                .expect("read signing handoff");
-            assert_eq!(
-                signing[0].state,
-                crate::orderbook_transaction_forwarder::OrderbookTransactionDeliveryStateV1::Signing
-            );
-            operation_id
-        };
-
-        assert!(
-            data_dir
-                .join("orderbook-transaction-forwarder")
-                .join(
-                    crate::orderbook_transaction_forwarder::ORDERBOOK_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1,
-                )
-                .is_file()
-        );
-        let recovered = NodeHandle::try_new(config).expect("restart validator-only node");
-        assert!(recovered.storage.is_none());
-        let pending = recovered
-            .pending_orderbook_transactions(1)
-            .expect("recover pending orderbook operation");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].operation_id, operation_id);
-        assert_eq!(pending[0].expected_book_revision, Some(7));
-        assert_eq!(
-            pending[0].state,
-            crate::orderbook_transaction_forwarder::OrderbookTransactionDeliveryStateV1::Ready,
-            "restart must recover an interrupted signer-only claim for handoff"
-        );
-        assert_eq!(
-            pending[0].attempts, 1,
-            "restart recovery must not refund the consumed signing attempt"
-        );
-    }
-
-    #[test]
-    fn reserve_forwarder_survives_restart_when_worker_and_provider_are_disabled() {
-        use iroha_data_model::{
-            ChainId,
-            asset::AssetDefinitionId,
-            domain::DomainId,
-            isi::sorafs::RegisterSorafsReserveAccount,
-            sorafs::reserve::{
-                RESERVE_AUTHORITY_POLICY_VERSION_V1, ReserveAuthorityPolicyRecordV1,
-                ReserveAuthorityPolicyV1, ReserveFinalizedCursorV1, ReserveProviderTermsV1,
-            },
-        };
-
-        let temp_dir = tempfile::tempdir().expect("create reserve forwarder temp dir");
-        let data_dir = temp_dir.path().join("validator-state");
-        let config = StorageConfig::builder()
-            .enabled(false)
-            .data_dir(data_dir.clone())
-            .build();
-        assert!(!config.reserve_worker_policy().enabled());
-
-        let operations =
-            KeyPair::try_from_seed(vec![0x71; 32], Algorithm::Ed25519).expect("operations key");
-        let decision =
-            KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519).expect("decision key");
-        let provider =
-            KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519).expect("provider key");
-        let operations_authority = AccountId::new(operations.public_key().clone());
-        let provider_authority = AccountId::new(provider.public_key().clone());
-        let policy = ReserveAuthorityPolicyV1 {
-            version: RESERVE_AUTHORITY_POLICY_VERSION_V1,
-            revision: 1,
-            predecessor_policy_digest: None,
-            economics: ReservePolicyV1::default(),
-            asset_definition: AssetDefinitionId::derive_from_components(
-                DomainId::try_new("reserve", "universal").expect("reserve domain"),
-                "xor".parse().expect("reserve asset name"),
-            ),
-            custody_account: AccountId::new(
-                KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519)
-                    .expect("custody key")
-                    .public_key()
-                    .clone(),
-            ),
-            treasury_account: AccountId::new(
-                KeyPair::try_from_seed(vec![0x75; 32], Algorithm::Ed25519)
-                    .expect("treasury key")
-                    .public_key()
-                    .clone(),
-            ),
-            operations_authority: operations_authority.clone(),
-            decision_authority: AccountId::new(decision.public_key().clone()),
-            grace_period_days: 7,
-            default_after_days: 30,
-            max_provider_debt: XorQuantity::try_from_micro(1_000_000_000)
-                .expect("valid reserve debt cap"),
-            max_pending_movements_per_provider: 8,
-            max_open_appeals_per_provider: 4,
-        };
-        let policy_digest = policy.digest().expect("digest reserve policy");
-        let context = ReserveTransactionContextV1 {
-            network_id: transaction_network_id(0x78),
-            chain_id: ChainId::from("reserve-forwarder-restart-test"),
-            policy_record: ReserveAuthorityPolicyRecordV1 {
-                policy,
-                policy_digest,
-                activated_by: operations_authority,
-                activated_at_unix: 1,
-            },
-            projection:
-                crate::reserve_transaction_forwarder::ReserveTransactionProjectionV1::Registration {
-                    provider_owner: provider_authority.clone(),
-                },
-            finalized_cursor: ReserveFinalizedCursorV1 {
-                height: 11,
-                block_hash: [0x76; 32],
-            },
-        };
-        let operation = ReserveOperationV1::RegisterProvider(RegisterSorafsReserveAccount::new(
-            ReserveProviderTermsV1 {
-                provider_id: ProviderId::new([0x77; 32]),
-                provider_account: provider_authority,
-                tier: ReserveTier::TierA,
-                storage_class: StorageClass::Hot,
-                duration: ReserveDuration::Monthly,
-                capacity_gib: 64,
-            },
-            policy_digest,
-        ));
-
-        let operation_id = {
-            let node = NodeHandle::try_new(config.clone()).expect("start validator-only node");
-            assert!(node.storage.is_none());
-            let operation_id = node
-                .enqueue_reserve_transaction(operation, &context)
-                .expect("persist reserve operation")
-                .operation_id();
-            assert_eq!(
-                node.pending_reserve_transactions(1)
-                    .expect("read pending operation")[0]
-                    .operation_id,
-                operation_id
-            );
-            let claimed = node
-                .claim_reserve_transaction_for_signing(operation_id)
-                .expect("persist signer-only claim before restart");
-            assert_eq!(claimed.operation_id, operation_id);
-            let signing = node
-                .pending_reserve_transactions(1)
-                .expect("read signing handoff");
-            assert_eq!(
-                signing[0].state,
-                crate::reserve_transaction_forwarder::ReserveTransactionDeliveryStateV1::Signing
-            );
-            operation_id
-        };
-
-        assert!(
-            data_dir
-                .join("reserve-transaction-forwarder")
-                .join(
-                    crate::reserve_transaction_forwarder::RESERVE_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1,
-                )
-                .is_file()
-        );
-        let recovered = NodeHandle::try_new(config).expect("restart validator-only node");
-        assert!(recovered.storage.is_none());
-        let pending = recovered
-            .pending_reserve_transactions(1)
-            .expect("recover pending reserve operation");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].operation_id, operation_id);
-        assert_eq!(
-            pending[0].state,
-            crate::reserve_transaction_forwarder::ReserveTransactionDeliveryStateV1::Ready,
-            "restart must recover an interrupted signer-only claim for handoff"
-        );
-        assert_eq!(
-            pending[0].attempts, 1,
-            "restart recovery must not refund the consumed signing attempt"
-        );
-    }
-
-    #[test]
-    fn validator_only_startup_opens_all_proof_and_repair_checkpoints() {
-        fn startup_with_corrupt_checkpoint(
-            root: &std::path::Path,
-            state_dir_name: &str,
-            checkpoint_name: &str,
-        ) -> NodeInitError {
-            let data_dir = root.join(state_dir_name.replace('-', "_"));
-            let checkpoint_dir = data_dir.join(state_dir_name);
-            std::fs::create_dir_all(&checkpoint_dir).expect("create checkpoint directory");
-            std::fs::write(
-                checkpoint_dir.join(checkpoint_name),
-                b"not canonical Norito",
-            )
-            .expect("write corrupt checkpoint");
-            let config = StorageConfig::builder()
-                .enabled(false)
-                .data_dir(data_dir)
-                .build();
-
-            NodeHandle::try_new(config)
-                .expect_err("validator-only startup must validate the durable checkpoint")
-        }
-
-        let temp_dir = tempfile::tempdir().expect("create validator-only state root");
-        let potr_error = startup_with_corrupt_checkpoint(
-            temp_dir.path(),
-            "potr-receipts",
-            crate::potr::POTR_TRACKER_CHECKPOINT_FILE_NAME_V1,
-        );
-        assert!(matches!(potr_error, NodeInitError::Potr { .. }));
-
-        let proof_error = startup_with_corrupt_checkpoint(
-            temp_dir.path(),
-            "proof-outcome-forwarder",
-            crate::proof_outcome_forwarder::PROOF_OUTCOME_OUTBOX_CHECKPOINT_FILE_NAME_V1,
-        );
-        assert!(matches!(
-            proof_error,
-            NodeInitError::ProofOutcomeOutbox { .. }
-        ));
-
-        let repair_error = startup_with_corrupt_checkpoint(
-            temp_dir.path(),
-            "repair-transaction-forwarder",
-            crate::repair_transaction_forwarder::REPAIR_TRANSACTION_FORWARDER_CHECKPOINT_FILE_NAME_V1,
-        );
-        assert!(matches!(
-            repair_error,
-            NodeInitError::RepairTransactionForwarder { .. }
-        ));
-    }
-
-    #[test]
-    fn node_startup_rejects_unsafe_programmatic_reserve_worker_policy() {
-        let temp_dir = tempfile::tempdir().expect("create invalid reserve policy temp dir");
-        let mut actual = iroha_config::parameters::actual::SorafsStorage::default();
-        actual.enabled = false;
-        actual.data_dir = temp_dir.path().join("validator-state");
-        actual.reserve_worker.scan_batch_limit = 0;
-
-        let error = NodeHandle::try_new(StorageConfig::from(actual))
-            .expect_err("unsafe programmatic reserve worker policy must fail closed");
-        assert!(matches!(error, NodeInitError::ReserveWorkerConfig { .. }));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0018, "lib.rs", "node_startup_rejects_unsafe_programmatic_reserve_worker_policy", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e1f847cba67c023b3e7c5741da2518409911ca2557abdcad9013daef3bed9e51", "59eaebb6ab02f30aa714ed58e1f98eaaec4f4f3330a5cebc262f23aae8da9a20", "eaea584869589c331f5083f217f2dcb623f78b162cc2fbaf2cf262ebacae31ed", 1 => { let temp_dir = tempfile::tempdir().expect("create invalid reserve policy temp dir"); let mut actual = iroha_config::parameters::actual::SorafsStorage::default(); actual.enabled = false; actual.data_dir = temp_dir.path().join("validator-state"); actual.reserve_worker.scan_batch_limit = 0; let error = NodeHandle::try_new(StorageConfig::from(actual)) .expect_err("unsafe programmatic reserve worker policy must fail closed"); assert!(matches!(error, NodeInitError::ReserveWorkerConfig { .. })); });
 
     const TEST_QUARANTINE_KEY_PROVIDER_HANDLE: &str = "kms://moderation/quarantine/primary";
     const TEST_QUARANTINE_KEY_PROVIDER_QUALIFICATION:
@@ -18981,21 +17874,7 @@ mod tests {
             .expect("initialise node with test-only quarantine key wrapper")
     }
 
-    #[test]
-    fn node_startup_rejects_quarantine_key_wrapper_without_configured_binding() {
-        let temp_dir = tempfile::tempdir().expect("create unbound-wrapper temp dir");
-        let config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("storage"))
-            .build();
-        let error =
-            NodeHandle::try_new_with_quarantine_key_wrapper(config, test_quarantine_key_wrapper())
-                .expect_err("runtime quarantine-key wrapper must have an exact configured binding");
-        assert!(matches!(
-            error,
-            NodeInitError::ModerationQuarantineKeyWrapperInvalid { .. }
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0019, "lib.rs", "node_startup_rejects_quarantine_key_wrapper_without_configured_binding", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e5eb29ff8026f7b0e6bfb3e2f13dee26b4166edd1cedd5821eaca8b0ab8498e1", "8363c21f841e53b85fc3f7e43211baef3a7f1d2fb6860af7d18de3579e9689f4", "71a38b2bd31e0c25409a05fa4c4b9586c2fc9135c270896e52eff617271771a8", 1 => { let temp_dir = tempfile::tempdir().expect("create unbound-wrapper temp dir"); let config = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("storage")) .build(); let error = NodeHandle::try_new_with_quarantine_key_wrapper(config, test_quarantine_key_wrapper()) .expect_err("runtime quarantine-key wrapper must have an exact configured binding"); assert!(matches!( error, NodeInitError::ModerationQuarantineKeyWrapperInvalid { .. } )); });
 
     #[derive(Debug, Clone, Copy)]
     enum TestPrivacyCyclePrfMode {
@@ -19838,637 +18717,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_event_history_preserves_monotonic_sequences_and_reports_gaps() {
-        let mut history = BoundedEventHistory::new(2);
-        assert_eq!(history.append(|sequence| sequence).unwrap(), 1);
-        assert_eq!(history.append(|sequence| sequence).unwrap(), 2);
-        assert_eq!(history.append(|sequence| sequence).unwrap(), 3);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0020, "lib.rs", "bounded_event_history_preserves_monotonic_sequences_and_reports_gaps", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cadb0c52ad074b754edb9064b2e899be7530d831cae5b91b00235cc9279cf017", "20b9849c2b5cb68e40794e99ce9cbe12224ecd4a6f5f1b63b72ba23f4ade87bf", "332e21dbd3f0b2865240ae06781cb9f0e556641b667087dd1470eae2b60793da", 9 => { let mut history = BoundedEventHistory::new(2); assert_eq!(history.append(|sequence| sequence).unwrap(), 1); assert_eq!(history.append(|sequence| sequence).unwrap(), 2); assert_eq!(history.append(|sequence| sequence).unwrap(), 3); let replay = history.replay(Some(0), 10, |sequence| *sequence); assert_eq!(replay.oldest_available_sequence, Some(2)); assert_eq!(replay.latest_sequence, Some(3)); assert!(replay.gap); assert_eq!(replay.events, vec![2, 3]); assert_eq!(history.append(|sequence| sequence).unwrap(), 4); assert_eq!(history.retained(), vec![3, 4]); });
 
-        let replay = history.replay(Some(0), 10, |sequence| *sequence);
-        assert_eq!(replay.oldest_available_sequence, Some(2));
-        assert_eq!(replay.latest_sequence, Some(3));
-        assert!(replay.gap);
-        assert_eq!(replay.events, vec![2, 3]);
-        assert_eq!(history.append(|sequence| sequence).unwrap(), 4);
-        assert_eq!(history.retained(), vec![3, 4]);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0021, "lib.rs", "bounded_event_history_rejects_non_monotonic_restore", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6dcc9c4810b140db05037f13c02f0ba210c7b8520b004dbe51eba559f98e6bfd", "54136c67eb44a1e2e46b7a61b5e9505f7ea786df27b52e40ddef6f74a560494d", "5c59970a558e2eadfc245299261779744df15b4a77ee1227dc70db52c6b225ee", 2 => { let mut history = BoundedEventHistory::new(4); let error = history .restore(vec![1_u64, 3, 3], |sequence| *sequence) .expect_err("duplicate checkpoint sequence must fail"); assert!(error.to_string().contains("strictly consecutive")); assert!(history.retained().is_empty()); });
 
-    #[test]
-    fn bounded_event_history_rejects_non_monotonic_restore() {
-        let mut history = BoundedEventHistory::new(4);
-        let error = history
-            .restore(vec![1_u64, 3, 3], |sequence| *sequence)
-            .expect_err("duplicate checkpoint sequence must fail");
-        assert!(error.to_string().contains("strictly consecutive"));
-        assert!(history.retained().is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0022, "lib.rs", "local_checkpoint_roundtrip_is_bounded_and_atomic", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7dbd95445e1ebabbfa80d76cead982496d2bc0ab8e7fd4dd24fe5a7514c32507", "8f96822fce100d7321c91369f91e42fc60694a16f31bf5a65e90b4e6710cc05d", "fc43792ac4f0c000a78042358175c6495a29ac2b6dd0d7d2c8e7239b458baf99", 3 => { let temp = tempfile::tempdir().expect("temp dir"); let root = temp.path().canonicalize().expect("canonical temp dir"); let path = root.join("runtime").join("checkpoint.to"); write_local_checkpoint_atomic_bounded(&path, b"checkpoint", 10) .expect("write bounded checkpoint"); assert_eq!( read_local_checkpoint_bounded(&path, 10).expect("read checkpoint"), Some(b"checkpoint".to_vec()) ); assert!(write_local_checkpoint_atomic_bounded(&path, b"too-large", 4).is_err()); assert!(read_local_checkpoint_bounded(&path, 4).is_err()); });
 
-    #[test]
-    fn local_checkpoint_roundtrip_is_bounded_and_atomic() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let path = root.join("runtime").join("checkpoint.to");
-        write_local_checkpoint_atomic_bounded(&path, b"checkpoint", 10)
-            .expect("write bounded checkpoint");
-        assert_eq!(
-            read_local_checkpoint_bounded(&path, 10).expect("read checkpoint"),
-            Some(b"checkpoint".to_vec())
-        );
-        assert!(write_local_checkpoint_atomic_bounded(&path, b"too-large", 4).is_err());
-        assert!(read_local_checkpoint_bounded(&path, 4).is_err());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0023, "lib.rs", "local_checkpoint_decoder_rejects_trailing_bytes_and_sequence_bombs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "458a988b7cbbe115e2b24db1fbe19b3ad625fbbf9542a1f1abe6360ab6fc28c0", "0d8375fb6983cf19cb06e143e7119d590b6775d447a3dd004843cbf3d7cd632d", "24c0de1e160c07e610962dd74fe5dc09ac73ca50f5e3bb171d18c1ce49496fc3", 3 => { let value = vec![1_u64, 2]; let canonical = norito::to_bytes(&value).expect("encode canonical checkpoint fixture"); assert_eq!( decode_local_checkpoint_canonical::<Vec<u64>>(&canonical, 4_096, 2) .expect("decode canonical checkpoint fixture"), value ); let mut trailing = canonical; trailing.push(0); assert!( decode_local_checkpoint_canonical::<Vec<u64>>(&trailing, 4_096, 2).is_err(), "trailing bytes must not be accepted as an equivalent checkpoint" ); let oversized_sequence = norito::to_bytes(&vec![1_u64, 2, 3]).expect("encode sequence bomb fixture"); assert!( decode_local_checkpoint_canonical::<Vec<u64>>(&oversized_sequence, 4_096, 2).is_err(), "declared sequence length must fail before allocation beyond the configured bound" ); });
 
-    #[test]
-    fn local_checkpoint_decoder_rejects_trailing_bytes_and_sequence_bombs() {
-        let value = vec![1_u64, 2];
-        let canonical = norito::to_bytes(&value).expect("encode canonical checkpoint fixture");
-        assert_eq!(
-            decode_local_checkpoint_canonical::<Vec<u64>>(&canonical, 4_096, 2)
-                .expect("decode canonical checkpoint fixture"),
-            value
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0024, "lib.rs", "local_checkpoint_decode_limits_follow_actual_wire_size", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e71ddbdf9de63227f067d703d55a5f047ba546942aa63145f98cb9e3f4ee410", "07ea6baa5fcfd19e30b645311dda02210881ca15fbc918a5418d6ba819f684cc", "15bdb77d346d3966d523daf29be10de70f5376bd6c4f664482704cd1ecf69398", 7 => { let limits = local_checkpoint_decode_limits(64, 4_096, usize::MAX) .expect("derive bounded checkpoint limits"); assert_eq!(limits.max_sequence_elements(), 64 * 8); assert_eq!(limits.max_field_bytes(), 64); assert_eq!(limits.max_total_elements(), 64 * 8); assert_eq!(limits.max_total_allocated_bytes(), 4_096 * 4); assert_eq!(limits.max_nesting_depth(), 64); assert!(local_checkpoint_decode_limits(0, 4_096, 1).is_err()); assert!(local_checkpoint_decode_limits(4_097, 4_096, 1).is_err()); });
 
-        let mut trailing = canonical;
-        trailing.push(0);
-        assert!(
-            decode_local_checkpoint_canonical::<Vec<u64>>(&trailing, 4_096, 2).is_err(),
-            "trailing bytes must not be accepted as an equivalent checkpoint"
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0025, "lib.rs", "local_checkpoint_distinguishes_precommit_and_visible_uncertain_failures", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e0e10d5d4cea8713cdff0b14459ceefa5639564c59aa7493ec35a75b4415ced9", "f2edb4460b51faf86e4c455651222cec6e82502e7bbb7623c72c3190fd7dd19e", "decca11b38cc83d96224cab783f0781179e544cd00663ac1f58d683043f545cc", 4 => { fn fail_parent_sync(_: &Path) -> io::Result<()> { Err(io::Error::other("injected parent sync failure")) } let temp = tempfile::tempdir().expect("temp dir"); let root = temp.path().canonicalize().expect("canonical temp dir"); let path = root.join("checkpoint.to"); let precommit = write_local_checkpoint_atomic_bounded(&path, b"too-large", 4) .expect_err("size limit fails before commit"); assert!(!precommit.committed); assert!(!path.exists()); let uncertain = write_local_checkpoint_atomic_with_mode_and_parent_sync( &path, b"visible-state", false, fail_parent_sync, ) .expect_err("parent sync failure follows rename"); assert!(uncertain.committed); assert_eq!( fs::read(&path).expect("visible committed bytes"), b"visible-state" ); });
 
-        let oversized_sequence =
-            norito::to_bytes(&vec![1_u64, 2, 3]).expect("encode sequence bomb fixture");
-        assert!(
-            decode_local_checkpoint_canonical::<Vec<u64>>(&oversized_sequence, 4_096, 2).is_err(),
-            "declared sequence length must fail before allocation beyond the configured bound"
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0026, "lib.rs", "concurrent_local_checkpoint_writers_never_publish_partial_bytes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d3eb1b41d8fee399cf68f851dcda806f17d753e180636269e040051b3d641f48", "b1c73e34ed8ea4e8e990fc1d5ce6ed8f87606601000fbf7b7a4e08c5475412bc", "cad925d08f5406887deda29a89bc5430c811298efaf57f21eddbcd418ccc8f92", 2 => { let temp = tempfile::tempdir().expect("temp dir"); let root = temp.path().canonicalize().expect("canonical temp dir"); let path = Arc::new(root.join("checkpoint.to")); let barrier = Arc::new(Barrier::new(8)); let payloads = (0_u8..8) .map(|byte| Arc::<[u8]>::from(vec![byte; 4_096])) .collect::<Vec<_>>(); let workers = payloads .iter() .map(|payload| { let path = Arc::clone(&path); let barrier = Arc::clone(&barrier); let payload = Arc::clone(payload); std::thread::spawn(move || { barrier.wait(); write_local_checkpoint_atomic_bounded(&path, payload.as_ref(), 8_192) }) }) .collect::<Vec<_>>(); for worker in workers { worker.join().expect("checkpoint writer joins").unwrap(); } let bytes = fs::read(&*path).expect("read final checkpoint"); assert!( payloads .iter() .any(|payload| payload.as_ref() == bytes.as_slice()) ); let leftovers = fs::read_dir(root) .expect("read temp dir") .filter_map(Result::ok) .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-")) .count(); assert_eq!(leftovers, 0); });
 
-    #[test]
-    fn local_checkpoint_decode_limits_follow_actual_wire_size() {
-        let limits = local_checkpoint_decode_limits(64, 4_096, usize::MAX)
-            .expect("derive bounded checkpoint limits");
-        assert_eq!(limits.max_sequence_elements(), 64 * 8);
-        assert_eq!(limits.max_field_bytes(), 64);
-        assert_eq!(limits.max_total_elements(), 64 * 8);
-        assert_eq!(limits.max_total_allocated_bytes(), 4_096 * 4);
-        assert_eq!(limits.max_nesting_depth(), 64);
+    sorafs_node_lib_logical_case!(#[cfg(unix)] #[test] sync sorafs_node_lib_case_0027, "lib.rs", "local_checkpoint_rejects_symlink_targets_and_parents", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "832550db03e2c24bc9036e1508bc686917e7212f8bc85a580144dcc208916de4", "bdf98fa4d6e3a6629610d6a64eef1901a222acb381cfad143827fb47587b4fb3", "afea37ce2b67b147c868f1dcf4d6428f27d006783c54278c3c2b2f4d9dd480d8", 10 => { use std::os::unix::fs::{PermissionsExt as _, symlink}; let temp = tempfile::tempdir().expect("temp dir"); let root = temp.path().canonicalize().expect("canonical temp dir"); let victim = root.join("victim"); fs::write(&victim, b"unchanged").expect("write victim"); let target = root.join("checkpoint.to"); symlink(&victim, &target).expect("symlink target"); assert!(write_local_checkpoint_atomic(&target, b"replacement").is_err()); assert!(read_local_checkpoint_bounded(&target, 128).is_err()); assert_eq!(fs::read(&victim).unwrap(), b"unchanged"); let real_parent = root.join("real-parent"); fs::create_dir(&real_parent).expect("create real parent"); let linked_parent = root.join("linked-parent"); symlink(&real_parent, &linked_parent).expect("symlink parent"); assert!(write_local_checkpoint_atomic(&linked_parent.join("state.to"), b"state").is_err()); assert!(!real_parent.join("state.to").exists()); let nested_target = linked_parent.join("nested").join("state.to"); assert!(write_local_checkpoint_atomic(&nested_target, b"state").is_err()); assert!(!real_parent.join("nested").exists()); let hardlink_target = root.join("hardlink-target.to"); write_local_checkpoint_atomic(&hardlink_target, b"state").expect("write hardlink target"); let hardlink_alias = root.join("hardlink-alias.to"); fs::hard_link(&hardlink_target, &hardlink_alias).expect("create hardlink alias"); assert!(read_local_checkpoint_bounded(&hardlink_target, 128).is_err()); assert!(write_local_checkpoint_atomic(&hardlink_target, b"replacement").is_err()); let permissive_parent = root.join("permissive-parent"); fs::create_dir(&permissive_parent).expect("create permissive parent"); fs::set_permissions(&permissive_parent, fs::Permissions::from_mode(0o777)) .expect("make parent writable"); assert!( write_local_checkpoint_atomic(&permissive_parent.join("state.to"), b"state").is_err() ); fs::set_permissions(&permissive_parent, fs::Permissions::from_mode(0o700)) .expect("restore parent permissions"); });
 
-        assert!(local_checkpoint_decode_limits(0, 4_096, 1).is_err());
-        assert!(local_checkpoint_decode_limits(4_097, 4_096, 1).is_err());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0028, "lib.rs", "local_checkpoint_rejects_parent_traversal_and_randomizes_temporary_names", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "745667a049f1ec2e47cc639e3a44f9e6a133169af1cf064a9e13dc62856b7ea2", "6a316e1415fbc97c9e09a028afeb01b27bf79afcf88c0cd478a4eabf1a7bdf20", "eaff9ecfcf5ea78c92af0e92c5f9392e140edce6df2f0af7d1f0a319da75b2ec", 5 => { let temp = tempfile::tempdir().expect("temp dir"); let traversal = temp.path().join("runtime").join("..").join("escaped.to"); assert!(write_local_checkpoint_atomic(&traversal, b"state").is_err()); assert!(!temp.path().join("escaped.to").exists()); let path = temp.path().join("checkpoint.to"); let first = local_checkpoint_tmp_path(&path).expect("first randomized temp path"); let second = local_checkpoint_tmp_path(&path).expect("second randomized temp path"); assert_ne!(first, second); assert!( first .file_name() .unwrap() .to_string_lossy() .starts_with('.') ); assert!( second .file_name() .unwrap() .to_string_lossy() .starts_with('.') ); });
 
-    #[test]
-    fn local_checkpoint_distinguishes_precommit_and_visible_uncertain_failures() {
-        fn fail_parent_sync(_: &Path) -> io::Result<()> {
-            Err(io::Error::other("injected parent sync failure"))
-        }
+    sorafs_node_lib_logical_case!(#[cfg(unix)] #[test] sync sorafs_node_lib_case_0029, "lib.rs", "local_checkpoint_identity_rejects_same_length_file_swap", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "2a95cc937edbe4f2ed7b6c45f05c2f93c45b362b0fd4f1e9f2bc1707c6b5335c", "a0f714d5c43d8c74abb8ce641fc33f831361b05e30cbab20933e4a6fae565185", "7f46a0a507a0e9c56a86e5a21899b2fcaaf9d748793c7f6275fe2a3db452f9ad", 2 => { let temp = tempfile::tempdir().expect("temp dir"); let first = temp.path().join("first.to"); let second = temp.path().join("second.to"); fs::write(&first, b"same-size-a").expect("write first"); fs::write(&second, b"same-size-b").expect("write second"); let first_meta = fs::metadata(&first).expect("first metadata"); let second_meta = fs::metadata(&second).expect("second metadata"); assert!(same_local_file_identity(&first_meta, &first_meta)); assert!(!same_local_file_identity(&first_meta, &second_meta)); });
 
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let path = root.join("checkpoint.to");
-        let precommit = write_local_checkpoint_atomic_bounded(&path, b"too-large", 4)
-            .expect_err("size limit fails before commit");
-        assert!(!precommit.committed);
-        assert!(!path.exists());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0030, "lib.rs", "runtime_initialization_requires_every_checkpoint_after_first_start", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f813f8b9008d4e6732dad85bbc59c3da1972f80c0d7111047f2ee3f504dc9f1e", "a03261c4c91cf71de1739f977f43e58655711ce67c43937e9bd4c27cded89883", "c9fff77d314a1767dfd4298c28c23b91c03abb392ce361c3e29c86ba03301667", 4 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::try_new(cfg.clone()).expect("initialize runtime checkpoints"); drop(handle); let marker = runtime_state_initialization_path(cfg.data_dir()); assert_eq!( fs::read(&marker).expect("read initialization marker"), RUNTIME_STATE_INITIALIZATION_BYTES ); for (_, path) in required_runtime_checkpoint_paths(cfg.data_dir()) { assert!( path.is_file(), "missing initialized checkpoint {}", path.display() ); let bytes = fs::read(&path).expect("read initialized checkpoint"); fs::remove_file(&path).expect("remove initialized checkpoint"); assert!(matches!( NodeHandle::try_new(cfg.clone()), Err(NodeInitError::Checkpoint { .. }) )); write_local_checkpoint_atomic(&path, &bytes).expect("restore checkpoint for next case"); } fs::remove_file(&marker).expect("remove initialization marker"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "runtime initialization marker", .. }) )); });
 
-        let uncertain = write_local_checkpoint_atomic_with_mode_and_parent_sync(
-            &path,
-            b"visible-state",
-            false,
-            fail_parent_sync,
-        )
-        .expect_err("parent sync failure follows rename");
-        assert!(uncertain.committed);
-        assert_eq!(
-            fs::read(&path).expect("visible committed bytes"),
-            b"visible-state"
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0031, "lib.rs", "runtime_initialization_rejects_retired_markers_and_checkpoints", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "37eefa0f12fb60b1773d74fd7d830863eb5c5361c9ea4f65ee531ae552477061", "f1a24b996e5b55457c976460711b13e58baaba82295a884b8928a3e074d86def", "a07d1b942c2ffe30e96b70c46f8947265bce93c900b187206d5921345455764c", 1 => { for (retired_path, component) in [ ( retired_runtime_state_initialization_path_v1 as fn(&Path) -> PathBuf, "retired runtime initialization marker", ), ( retired_auxiliary_runtime_checkpoint_path_v1 as fn(&Path) -> PathBuf, "retired auxiliary runtime checkpoint", ), ( retired_runtime_state_initialization_path_v2 as fn(&Path) -> PathBuf, "retired runtime initialization marker", ), ( retired_auxiliary_runtime_checkpoint_path_v2 as fn(&Path) -> PathBuf, "retired auxiliary runtime checkpoint", ), ( retired_runtime_state_initialization_path_v3 as fn(&Path) -> PathBuf, "retired runtime initialization marker", ), ( retired_auxiliary_runtime_checkpoint_path_v3 as fn(&Path) -> PathBuf, "retired auxiliary runtime checkpoint", ), ( retired_runtime_state_initialization_path_v4 as fn(&Path) -> PathBuf, "retired runtime initialization marker", ), ( retired_auxiliary_runtime_checkpoint_path_v4 as fn(&Path) -> PathBuf, "retired auxiliary runtime checkpoint", ), ] { let (cfg, _dir) = storage_config_with_temp_dir(); drop(NodeHandle::new(cfg.clone())); let path = retired_path(cfg.data_dir()); write_local_checkpoint_atomic(&path, b"retired-runtime-state") .expect("write retired runtime-state artifact"); let error = NodeHandle::try_new(cfg).expect_err("retired runtime-state artifact must fail"); assert!( matches!( error, NodeInitError::Checkpoint { component: actual_component, .. } if actual_component == component ), "unexpected startup error: {error}" ); } });
 
-    #[test]
-    fn concurrent_local_checkpoint_writers_never_publish_partial_bytes() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let path = Arc::new(root.join("checkpoint.to"));
-        let barrier = Arc::new(Barrier::new(8));
-        let payloads = (0_u8..8)
-            .map(|byte| Arc::<[u8]>::from(vec![byte; 4_096]))
-            .collect::<Vec<_>>();
-        let workers = payloads
-            .iter()
-            .map(|payload| {
-                let path = Arc::clone(&path);
-                let barrier = Arc::clone(&barrier);
-                let payload = Arc::clone(payload);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    write_local_checkpoint_atomic_bounded(&path, payload.as_ref(), 8_192)
-                })
-            })
-            .collect::<Vec<_>>();
-        for worker in workers {
-            worker.join().expect("checkpoint writer joins").unwrap();
-        }
-        let bytes = fs::read(&*path).expect("read final checkpoint");
-        assert!(
-            payloads
-                .iter()
-                .any(|payload| payload.as_ref() == bytes.as_slice())
-        );
-        let leftovers = fs::read_dir(root)
-            .expect("read temp dir")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
-            .count();
-        assert_eq!(leftovers, 0);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0032, "lib.rs", "runtime_initialization_rejects_noncanonical_v5_marker", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "70ab0063e76c5d0a1e4d53e848ff16ba2562ae9fae3009bbb551ef6231922f43", "5a9a2f545cd0f5aacf729d7c708fa02745a8f2ac6a9abb3836f980ea76a92e8f", "04ca61cc2b9077275f25e3819ab9a81f1bad27049ad0e0b040225300081637e4", 1 => { let (cfg, _dir) = storage_config_with_temp_dir(); drop(NodeHandle::new(cfg.clone())); let marker = runtime_state_initialization_path(cfg.data_dir()); write_local_private_checkpoint_atomic( &marker, b"sorafs.node.runtime-state.initialized.v4\n", ) .expect("replace runtime-state marker"); let error = NodeHandle::try_new(cfg) .expect_err("noncanonical runtime-state v5 marker must fail startup"); assert!( matches!( error, NodeInitError::Checkpoint { component: "runtime initialization marker", ref message, .. } if message.contains("runtime-state v5") ), "unexpected startup error: {error}" ); });
 
-    #[cfg(unix)]
-    #[test]
-    fn local_checkpoint_rejects_symlink_targets_and_parents() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0033, "lib.rs", "auxiliary_runtime_checkpoint_rejects_retired_version", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5cda232d305cbf392caf710ff1f9b3baacc8b1678ef16d14a918a06088583d0a", "f24be78b80e4a0514588f77e259ea22b067f38eaf6f302354143d93e88ff14af", "fb4a4f25e45fb004568be3389611a3429bb19cb6d91930bc9be1d316053ecd46", 1 => { let (cfg, _dir) = storage_config_with_temp_dir(); drop(NodeHandle::new(cfg.clone())); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let bytes = fs::read(&path).expect("read initialized auxiliary checkpoint"); for retired_version in [1, 2, 3, 4] { let mut checkpoint = norito::decode_from_bytes::<AuxiliaryRuntimeCheckpointV5>(&bytes) .expect("decode initialized auxiliary checkpoint"); checkpoint.version = retired_version; let retired = norito::to_bytes(&checkpoint).expect("encode retired checkpoint version"); write_local_checkpoint_atomic(&path, &retired) .expect("replace auxiliary checkpoint with retired version"); let error = NodeHandle::try_new(cfg.clone()) .expect_err("retired auxiliary version must fail startup"); assert!( matches!( error, NodeInitError::Checkpoint { component: "auxiliary runtime", ref message, .. } if message.contains(&format!( "unsupported auxiliary runtime checkpoint version {retired_version}" )) ), "unexpected startup error: {error}" ); } });
 
-        let temp = tempfile::tempdir().expect("temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp dir");
-        let victim = root.join("victim");
-        fs::write(&victim, b"unchanged").expect("write victim");
-        let target = root.join("checkpoint.to");
-        symlink(&victim, &target).expect("symlink target");
-        assert!(write_local_checkpoint_atomic(&target, b"replacement").is_err());
-        assert!(read_local_checkpoint_bounded(&target, 128).is_err());
-        assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0034, "lib.rs", "governance_outbox_rejects_retired_entry_version_before_kind_dispatch", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "36a7d8f4b108493847a9a5bb83ad76df3469d0c99ac62cfdf332282eaa3279c7", "ed11ca23387675fa8fba2406161ed19bb6c1d84e76c24489c9512fde19afcb62", "63afafec1a139194ca04545f2cbe191ac4e477131e8f5942ce23668047046d54", 1 => { let payload_bytes = b"retired-governance-outbox-entry".to_vec(); let payload_digest = *blake3::hash(&payload_bytes).as_bytes(); let entry = GovernanceOutboxEntryV1 { version: 1, sequence: 1, kind: GovernanceOutboxKindV1::DealSettlement, payload_digest, provenance: None, binding_digest: governance_outbox_binding_digest( 1, 1, GovernanceOutboxKindV1::DealSettlement, payload_digest, None, ), payload_bytes, }; let error = validate_governance_outbox_entry(&entry).expect_err("retired outbox version must fail"); assert!( error .to_string() .contains("unsupported governance outbox entry version 1"), "unexpected validation error: {error}" ); });
 
-        let real_parent = root.join("real-parent");
-        fs::create_dir(&real_parent).expect("create real parent");
-        let linked_parent = root.join("linked-parent");
-        symlink(&real_parent, &linked_parent).expect("symlink parent");
-        assert!(write_local_checkpoint_atomic(&linked_parent.join("state.to"), b"state").is_err());
-        assert!(!real_parent.join("state.to").exists());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0035, "lib.rs", "governance_outbox_rejects_finance_submission_without_provenance", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b476139b3371cd3cf234e5fa34729e99e838ac2ce8b0ca76165a42cfc3db96bc", "26ea98972164bb247305d4d5574aa08ee287b89bde08949a2f5254b20d47cc0f", "4cefd6a675935f52d7fa05af8b839dd54d646ad1d3fd4de4ad10987f12ec0ffc", 1 => { let cases = [ ( GovernanceOutboxKindV1::AppealFinanceReport, norito::to_bytes(&appeal_finance_report_fixture()).expect("encode finance report"), ), ( GovernanceOutboxKindV1::AppealFinanceWeeklyRollup, norito::to_bytes(&appeal_finance_weekly_rollup_fixture()) .expect("encode finance rollup"), ), ]; for (kind, payload_bytes) in cases { let payload_digest = *blake3::hash(&payload_bytes).as_bytes(); let entry = GovernanceOutboxEntryV1 { version: GOVERNANCE_OUTBOX_VERSION_V3, sequence: 1, kind, payload_digest, provenance: None, binding_digest: governance_outbox_binding_digest( GOVERNANCE_OUTBOX_VERSION_V3, 1, kind, payload_digest, None, ), payload_bytes, }; let error = validate_governance_outbox_entry(&entry) .expect_err("unauthenticated finance entry must fail closed"); assert!( error .to_string() .contains("missing authenticated provenance"), "unexpected validation error for {kind:?}: {error}" ); } });
 
-        let nested_target = linked_parent.join("nested").join("state.to");
-        assert!(write_local_checkpoint_atomic(&nested_target, b"state").is_err());
-        assert!(!real_parent.join("nested").exists());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0036, "lib.rs", "governance_outbox_allows_trusted_internal_proof_and_transparency_producers", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c8ead195d47abb44cc70cad9bb56640a7558d31e41803d09a75c960618eac1d0", "7567921e924b4223b363858ac174a75e30d32e3e9cd2d6b6b95df6dfc0c51c9e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let cases = [ ( GovernanceOutboxKindV1::ProofTokenIssuance, norito::to_bytes(&proof_token_issuance_fixture()) .expect("encode proof-token issuance"), ), ( GovernanceOutboxKindV1::TransparencyLedgerPublication, norito::to_bytes(&transparency_ledger_publication_fixture()) .expect("encode transparency publication"), ), ]; for (kind, payload_bytes) in cases { let payload_digest = *blake3::hash(&payload_bytes).as_bytes(); let entry = GovernanceOutboxEntryV1 { version: GOVERNANCE_OUTBOX_VERSION_V3, sequence: 1, kind, payload_digest, provenance: None, binding_digest: governance_outbox_binding_digest( GOVERNANCE_OUTBOX_VERSION_V3, 1, kind, payload_digest, None, ), payload_bytes, }; validate_governance_outbox_entry(&entry) .unwrap_or_else(|error| panic!("trusted internal {kind:?} rejected: {error}")); } });
 
-        let hardlink_target = root.join("hardlink-target.to");
-        write_local_checkpoint_atomic(&hardlink_target, b"state").expect("write hardlink target");
-        let hardlink_alias = root.join("hardlink-alias.to");
-        fs::hard_link(&hardlink_target, &hardlink_alias).expect("create hardlink alias");
-        assert!(read_local_checkpoint_bounded(&hardlink_target, 128).is_err());
-        assert!(write_local_checkpoint_atomic(&hardlink_target, b"replacement").is_err());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0037, "lib.rs", "auxiliary_runtime_checkpoint_restores_privacy_source_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ff44b90568d2938c43b16db30463e20297e2fe41ba75ca80c1ba174a0d909ce1", "aa99617adab2fcf5256d7f241c014693762e75b56504861593f22006a03dfa15", "36aef11d75374a3fc17dffe350ca14248e800bc8f662acd8d921a21c261d599f", 3 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(4, 8, 1024 * 1024)) .build(); let source = NodeHandle::new(cfg.clone()); source .record_privacy_aggregate_source_event(privacy_source_event( "restart-event", "restart-population", 0x42, 1_800_000_001, )) .expect("persist privacy source event"); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); assert!(path.exists()); drop(source); let restored = NodeHandle::new(cfg); assert_eq!(restored.privacy_aggregate_source_event_count(), 1); assert_eq!( restored .record_privacy_aggregate_source_event(privacy_source_event( "restart-event", "restart-population", 0x42, 1_800_000_001, )) .expect("restart retry is idempotent"), PrivacySourceEventRecordOutcomeV1::AlreadyRecorded ); });
 
-        let permissive_parent = root.join("permissive-parent");
-        fs::create_dir(&permissive_parent).expect("create permissive parent");
-        fs::set_permissions(&permissive_parent, fs::Permissions::from_mode(0o777))
-            .expect("make parent writable");
-        assert!(
-            write_local_checkpoint_atomic(&permissive_parent.join("state.to"), b"state").is_err()
-        );
-        fs::set_permissions(&permissive_parent, fs::Permissions::from_mode(0o700))
-            .expect("restore parent permissions");
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0038, "lib.rs", "concurrent_auxiliary_runtime_updates_survive_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f2798e98866c962809860f06ee274e7e11425f24329c899053d4a426c9f52a4", "8f86cf87995699062141a3544902882740d837c407e624936cdc4a9ffad92010", "69484888a335091fe3e627b431a53218805c46e09b48d180e069a3a1bea27bdf", 2 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(8, 32, 1024 * 1024)) .build(); let source = NodeHandle::new(cfg.clone()); let barrier = Arc::new(Barrier::new(16)); let workers = (0_u8..16) .map(|index| { let handle = source.clone(); let barrier = Arc::clone(&barrier); std::thread::spawn(move || { barrier.wait(); handle.record_privacy_aggregate_source_event(privacy_source_event( &format!("concurrent-{index}"), "concurrent-population", index.saturating_add(1), 1_800_000_100 + u64::from(index), )) }) }) .collect::<Vec<_>>(); for worker in workers { worker.join().expect("runtime writer joins").unwrap(); } assert_eq!(source.privacy_aggregate_source_event_count(), 16); drop(source); let restored = NodeHandle::new(cfg); assert_eq!(restored.privacy_aggregate_source_event_count(), 16); });
 
-    #[test]
-    fn local_checkpoint_rejects_parent_traversal_and_randomizes_temporary_names() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let traversal = temp.path().join("runtime").join("..").join("escaped.to");
-        assert!(write_local_checkpoint_atomic(&traversal, b"state").is_err());
-        assert!(!temp.path().join("escaped.to").exists());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0039, "lib.rs", "auxiliary_runtime_checkpoint_corruption_and_oversize_fail_startup", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3730d6befcdb5ca98f3a03fc9b23f2bb3decfd0d86ea6eb3dc6b05bf3ea41c73", "82fe4cb1d5337bb4717f411b1a87cefe22adb20b8078b819f0524ff7b3104c18", "c8a01b9984cf8cc795942d83b68088db01d1895e63eed4970539a2eb42177b56", 2 => { let (base, _dir) = storage_config_with_temp_dir(); let checkpoint_max_bytes = 64 * 1024; let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(4, 8, checkpoint_max_bytes)) .build(); drop(NodeHandle::new(cfg.clone())); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(&path, b"not-norito").unwrap(); let corrupt_error = NodeHandle::try_new(cfg.clone()) .expect_err("corrupt auxiliary checkpoint must fail startup"); assert!( matches!( corrupt_error, NodeInitError::Checkpoint { component: "auxiliary runtime", .. } ), "unexpected startup error: {corrupt_error}" ); let oversized_len = usize::try_from(checkpoint_max_bytes) .expect("test checkpoint limit fits usize") .checked_add(1) .expect("test checkpoint oversize length does not overflow"); fs::write(&path, vec![0xAA; oversized_len]).unwrap(); assert!( matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) ), "oversized auxiliary checkpoint must fail its own startup boundary" ); });
 
-        let path = temp.path().join("checkpoint.to");
-        let first = local_checkpoint_tmp_path(&path).expect("first randomized temp path");
-        let second = local_checkpoint_tmp_path(&path).expect("second randomized temp path");
-        assert_ne!(first, second);
-        assert!(
-            first
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with('.')
-        );
-        assert!(
-            second
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with('.')
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn local_checkpoint_identity_rejects_same_length_file_swap() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let first = temp.path().join("first.to");
-        let second = temp.path().join("second.to");
-        fs::write(&first, b"same-size-a").expect("write first");
-        fs::write(&second, b"same-size-b").expect("write second");
-        let first_meta = fs::metadata(&first).expect("first metadata");
-        let second_meta = fs::metadata(&second).expect("second metadata");
-        assert!(same_local_file_identity(&first_meta, &first_meta));
-        assert!(!same_local_file_identity(&first_meta, &second_meta));
-    }
-
-    #[test]
-    fn runtime_initialization_requires_every_checkpoint_after_first_start() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::try_new(cfg.clone()).expect("initialize runtime checkpoints");
-        drop(handle);
-
-        let marker = runtime_state_initialization_path(cfg.data_dir());
-        assert_eq!(
-            fs::read(&marker).expect("read initialization marker"),
-            RUNTIME_STATE_INITIALIZATION_BYTES
-        );
-        for (_, path) in required_runtime_checkpoint_paths(cfg.data_dir()) {
-            assert!(
-                path.is_file(),
-                "missing initialized checkpoint {}",
-                path.display()
-            );
-            let bytes = fs::read(&path).expect("read initialized checkpoint");
-            fs::remove_file(&path).expect("remove initialized checkpoint");
-            assert!(matches!(
-                NodeHandle::try_new(cfg.clone()),
-                Err(NodeInitError::Checkpoint { .. })
-            ));
-            write_local_checkpoint_atomic(&path, &bytes).expect("restore checkpoint for next case");
-        }
-
-        fs::remove_file(&marker).expect("remove initialization marker");
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "runtime initialization marker",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn runtime_initialization_rejects_retired_markers_and_checkpoints() {
-        for (retired_path, component) in [
-            (
-                retired_runtime_state_initialization_path_v1 as fn(&Path) -> PathBuf,
-                "retired runtime initialization marker",
-            ),
-            (
-                retired_auxiliary_runtime_checkpoint_path_v1 as fn(&Path) -> PathBuf,
-                "retired auxiliary runtime checkpoint",
-            ),
-            (
-                retired_runtime_state_initialization_path_v2 as fn(&Path) -> PathBuf,
-                "retired runtime initialization marker",
-            ),
-            (
-                retired_auxiliary_runtime_checkpoint_path_v2 as fn(&Path) -> PathBuf,
-                "retired auxiliary runtime checkpoint",
-            ),
-            (
-                retired_runtime_state_initialization_path_v3 as fn(&Path) -> PathBuf,
-                "retired runtime initialization marker",
-            ),
-            (
-                retired_auxiliary_runtime_checkpoint_path_v3 as fn(&Path) -> PathBuf,
-                "retired auxiliary runtime checkpoint",
-            ),
-            (
-                retired_runtime_state_initialization_path_v4 as fn(&Path) -> PathBuf,
-                "retired runtime initialization marker",
-            ),
-            (
-                retired_auxiliary_runtime_checkpoint_path_v4 as fn(&Path) -> PathBuf,
-                "retired auxiliary runtime checkpoint",
-            ),
-        ] {
-            let (cfg, _dir) = storage_config_with_temp_dir();
-            drop(NodeHandle::new(cfg.clone()));
-            let path = retired_path(cfg.data_dir());
-            write_local_checkpoint_atomic(&path, b"retired-runtime-state")
-                .expect("write retired runtime-state artifact");
-
-            let error =
-                NodeHandle::try_new(cfg).expect_err("retired runtime-state artifact must fail");
-            assert!(
-                matches!(
-                    error,
-                    NodeInitError::Checkpoint {
-                        component: actual_component,
-                        ..
-                    } if actual_component == component
-                ),
-                "unexpected startup error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn runtime_initialization_rejects_noncanonical_v5_marker() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        drop(NodeHandle::new(cfg.clone()));
-        let marker = runtime_state_initialization_path(cfg.data_dir());
-        write_local_private_checkpoint_atomic(
-            &marker,
-            b"sorafs.node.runtime-state.initialized.v4\n",
-        )
-        .expect("replace runtime-state marker");
-
-        let error = NodeHandle::try_new(cfg)
-            .expect_err("noncanonical runtime-state v5 marker must fail startup");
-        assert!(
-            matches!(
-                error,
-                NodeInitError::Checkpoint {
-                    component: "runtime initialization marker",
-                    ref message,
-                    ..
-                } if message.contains("runtime-state v5")
-            ),
-            "unexpected startup error: {error}"
-        );
-    }
-
-    #[test]
-    fn auxiliary_runtime_checkpoint_rejects_retired_version() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        drop(NodeHandle::new(cfg.clone()));
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let bytes = fs::read(&path).expect("read initialized auxiliary checkpoint");
-        for retired_version in [1, 2, 3, 4] {
-            let mut checkpoint = norito::decode_from_bytes::<AuxiliaryRuntimeCheckpointV5>(&bytes)
-                .expect("decode initialized auxiliary checkpoint");
-            checkpoint.version = retired_version;
-            let retired = norito::to_bytes(&checkpoint).expect("encode retired checkpoint version");
-            write_local_checkpoint_atomic(&path, &retired)
-                .expect("replace auxiliary checkpoint with retired version");
-
-            let error = NodeHandle::try_new(cfg.clone())
-                .expect_err("retired auxiliary version must fail startup");
-            assert!(
-                matches!(
-                    error,
-                    NodeInitError::Checkpoint {
-                        component: "auxiliary runtime",
-                        ref message,
-                        ..
-                    } if message.contains(&format!(
-                        "unsupported auxiliary runtime checkpoint version {retired_version}"
-                    ))
-                ),
-                "unexpected startup error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn governance_outbox_rejects_retired_entry_version_before_kind_dispatch() {
-        let payload_bytes = b"retired-governance-outbox-entry".to_vec();
-        let payload_digest = *blake3::hash(&payload_bytes).as_bytes();
-        let entry = GovernanceOutboxEntryV1 {
-            version: 1,
-            sequence: 1,
-            kind: GovernanceOutboxKindV1::DealSettlement,
-            payload_digest,
-            provenance: None,
-            binding_digest: governance_outbox_binding_digest(
-                1,
-                1,
-                GovernanceOutboxKindV1::DealSettlement,
-                payload_digest,
-                None,
-            ),
-            payload_bytes,
-        };
-
-        let error =
-            validate_governance_outbox_entry(&entry).expect_err("retired outbox version must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported governance outbox entry version 1"),
-            "unexpected validation error: {error}"
-        );
-    }
-
-    #[test]
-    fn governance_outbox_rejects_finance_submission_without_provenance() {
-        let cases = [
-            (
-                GovernanceOutboxKindV1::AppealFinanceReport,
-                norito::to_bytes(&appeal_finance_report_fixture()).expect("encode finance report"),
-            ),
-            (
-                GovernanceOutboxKindV1::AppealFinanceWeeklyRollup,
-                norito::to_bytes(&appeal_finance_weekly_rollup_fixture())
-                    .expect("encode finance rollup"),
-            ),
-        ];
-
-        for (kind, payload_bytes) in cases {
-            let payload_digest = *blake3::hash(&payload_bytes).as_bytes();
-            let entry = GovernanceOutboxEntryV1 {
-                version: GOVERNANCE_OUTBOX_VERSION_V3,
-                sequence: 1,
-                kind,
-                payload_digest,
-                provenance: None,
-                binding_digest: governance_outbox_binding_digest(
-                    GOVERNANCE_OUTBOX_VERSION_V3,
-                    1,
-                    kind,
-                    payload_digest,
-                    None,
-                ),
-                payload_bytes,
-            };
-
-            let error = validate_governance_outbox_entry(&entry)
-                .expect_err("unauthenticated finance entry must fail closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("missing authenticated provenance"),
-                "unexpected validation error for {kind:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn governance_outbox_allows_trusted_internal_proof_and_transparency_producers() {
-        let cases = [
-            (
-                GovernanceOutboxKindV1::ProofTokenIssuance,
-                norito::to_bytes(&proof_token_issuance_fixture())
-                    .expect("encode proof-token issuance"),
-            ),
-            (
-                GovernanceOutboxKindV1::TransparencyLedgerPublication,
-                norito::to_bytes(&transparency_ledger_publication_fixture())
-                    .expect("encode transparency publication"),
-            ),
-        ];
-
-        for (kind, payload_bytes) in cases {
-            let payload_digest = *blake3::hash(&payload_bytes).as_bytes();
-            let entry = GovernanceOutboxEntryV1 {
-                version: GOVERNANCE_OUTBOX_VERSION_V3,
-                sequence: 1,
-                kind,
-                payload_digest,
-                provenance: None,
-                binding_digest: governance_outbox_binding_digest(
-                    GOVERNANCE_OUTBOX_VERSION_V3,
-                    1,
-                    kind,
-                    payload_digest,
-                    None,
-                ),
-                payload_bytes,
-            };
-
-            validate_governance_outbox_entry(&entry)
-                .unwrap_or_else(|error| panic!("trusted internal {kind:?} rejected: {error}"));
-        }
-    }
-
-    #[test]
-    fn auxiliary_runtime_checkpoint_restores_privacy_source_state() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(4, 8, 1024 * 1024))
-            .build();
-        let source = NodeHandle::new(cfg.clone());
-        source
-            .record_privacy_aggregate_source_event(privacy_source_event(
-                "restart-event",
-                "restart-population",
-                0x42,
-                1_800_000_001,
-            ))
-            .expect("persist privacy source event");
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        assert!(path.exists());
-        drop(source);
-
-        let restored = NodeHandle::new(cfg);
-        assert_eq!(restored.privacy_aggregate_source_event_count(), 1);
-        assert_eq!(
-            restored
-                .record_privacy_aggregate_source_event(privacy_source_event(
-                    "restart-event",
-                    "restart-population",
-                    0x42,
-                    1_800_000_001,
-                ))
-                .expect("restart retry is idempotent"),
-            PrivacySourceEventRecordOutcomeV1::AlreadyRecorded
-        );
-    }
-
-    #[test]
-    fn concurrent_auxiliary_runtime_updates_survive_restart() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(8, 32, 1024 * 1024))
-            .build();
-        let source = NodeHandle::new(cfg.clone());
-        let barrier = Arc::new(Barrier::new(16));
-        let workers = (0_u8..16)
-            .map(|index| {
-                let handle = source.clone();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    handle.record_privacy_aggregate_source_event(privacy_source_event(
-                        &format!("concurrent-{index}"),
-                        "concurrent-population",
-                        index.saturating_add(1),
-                        1_800_000_100 + u64::from(index),
-                    ))
-                })
-            })
-            .collect::<Vec<_>>();
-        for worker in workers {
-            worker.join().expect("runtime writer joins").unwrap();
-        }
-        assert_eq!(source.privacy_aggregate_source_event_count(), 16);
-        drop(source);
-
-        let restored = NodeHandle::new(cfg);
-        assert_eq!(restored.privacy_aggregate_source_event_count(), 16);
-    }
-
-    #[test]
-    fn auxiliary_runtime_checkpoint_corruption_and_oversize_fail_startup() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let checkpoint_max_bytes = 64 * 1024;
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(4, 8, checkpoint_max_bytes))
-            .build();
-        drop(NodeHandle::new(cfg.clone()));
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"not-norito").unwrap();
-        let corrupt_error = NodeHandle::try_new(cfg.clone())
-            .expect_err("corrupt auxiliary checkpoint must fail startup");
-        assert!(
-            matches!(
-                corrupt_error,
-                NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                }
-            ),
-            "unexpected startup error: {corrupt_error}"
-        );
-
-        let oversized_len = usize::try_from(checkpoint_max_bytes)
-            .expect("test checkpoint limit fits usize")
-            .checked_add(1)
-            .expect("test checkpoint oversize length does not overflow");
-        fs::write(&path, vec![0xAA; oversized_len]).unwrap();
-        assert!(
-            matches!(
-                NodeHandle::try_new(cfg),
-                Err(NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                })
-            ),
-            "oversized auxiliary checkpoint must fail its own startup boundary"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn auxiliary_runtime_checkpoint_symlink_fails_startup() {
-        use std::os::unix::fs::symlink;
-
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        drop(NodeHandle::new(cfg.clone()));
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let victim = cfg.data_dir().join("victim.to");
-        fs::write(&victim, b"not-a-checkpoint").unwrap();
-        fs::remove_file(&path).expect("remove initialized auxiliary checkpoint");
-        symlink(&victim, &path).unwrap();
-        assert!(
-            matches!(
-                NodeHandle::try_new(cfg),
-                Err(NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                })
-            ),
-            "symlinked auxiliary checkpoint must fail its own startup boundary"
-        );
-    }
+    sorafs_node_lib_logical_case!(#[cfg(unix)] #[test] sync sorafs_node_lib_case_0040, "lib.rs", "auxiliary_runtime_checkpoint_symlink_fails_startup", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "d05a5209c400b8315ac0697dedf4eaab9b23fd2bc9f2210ef240c787cab7388b", "aec958b73b006cde167223f1130d65ce61e5939a5e8474ce6b20cf5a25352789", "706e030301965fafed8e9bd864c240f364c0dbc073b2bc424f699897dbefd3a5", 1 => { use std::os::unix::fs::symlink; let (cfg, _dir) = storage_config_with_temp_dir(); drop(NodeHandle::new(cfg.clone())); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); fs::create_dir_all(path.parent().unwrap()).unwrap(); let victim = cfg.data_dir().join("victim.to"); fs::write(&victim, b"not-a-checkpoint").unwrap(); fs::remove_file(&path).expect("remove initialized auxiliary checkpoint"); symlink(&victim, &path).unwrap(); assert!( matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) ), "symlinked auxiliary checkpoint must fail its own startup boundary" ); });
 
     fn moderation_repro_manifest_fixture(
         manifest_id_byte: u8,
@@ -20636,290 +18925,13 @@ mod tests {
         (path, *blake3::hash(&bytes).as_bytes())
     }
 
-    #[test]
-    fn moderation_screening_authority_loads_from_digest_pinned_config_and_rejects_rotation_attacks()
-    {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let now_unix = unix_now_secs();
-        let policy_issued_at_unix = now_unix.saturating_sub(50);
-        let bundle =
-            moderation_screening_authority_bundle_fixture(now_unix, policy_issued_at_unix, 0xE1);
-        let (path, digest) = write_moderation_screening_authority_bundle(temp_dir.path(), &bundle);
-        let storage_dir = path
-            .parent()
-            .expect("authority fixture must have a parent")
-            .join("storage");
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(storage_dir)
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(path))
-            .moderation_screening_authority_bundle_digest(Some(digest))
-            .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config()))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(cfg.clone()),
-            Err(NodeInitError::ModerationQuarantineKeyWrapperUnavailable)
-        ));
-        let key_wrapper = test_quarantine_key_wrapper();
-        let node = NodeHandle::try_new_with_quarantine_key_wrapper(cfg, Arc::clone(&key_wrapper))
-            .expect("load config-authoritative screening bundle with runtime key wrapper");
-        assert!(node.has_moderation_screening_authority());
-        assert!(node.moderation_screening_enabled());
-        assert!(node.uses_moderation_quarantine_key_wrapper(&key_wrapper));
-        assert_eq!(
-            node.moderation_quarantine_key_id(),
-            Some("kms:test/quarantine-v1")
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0041, "lib.rs", "moderation_screening_authority_loads_from_digest_pinned_config_and_rejects_rotation_attacks", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7c02fc998f2f04ddf10e88e888c2885b1f218f40013d3cecab1fcf0f23fcda5a", "b7e6e91d4f56bc3953801254a12f920225cc460b4dc9a0a0c7fef62964419ff2", "9a2c78b73e0ad23eefce5ad8f72c0d57e7bfbb04467afb703b6331fbf74f2db9", 7 => { let temp_dir = tempfile::tempdir().expect("temp dir"); let now_unix = unix_now_secs(); let policy_issued_at_unix = now_unix.saturating_sub(50); let bundle = moderation_screening_authority_bundle_fixture(now_unix, policy_issued_at_unix, 0xE1); let (path, digest) = write_moderation_screening_authority_bundle(temp_dir.path(), &bundle); let storage_dir = path .parent() .expect("authority fixture must have a parent") .join("storage"); let cfg = StorageConfig::builder() .enabled(true) .data_dir(storage_dir) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(path)) .moderation_screening_authority_bundle_digest(Some(digest)) .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config())) .build(); assert!(matches!( NodeHandle::try_new(cfg.clone()), Err(NodeInitError::ModerationQuarantineKeyWrapperUnavailable) )); let key_wrapper = test_quarantine_key_wrapper(); let node = NodeHandle::try_new_with_quarantine_key_wrapper(cfg, Arc::clone(&key_wrapper)) .expect("load config-authoritative screening bundle with runtime key wrapper"); assert!(node.has_moderation_screening_authority()); assert!(node.moderation_screening_enabled()); assert!(node.uses_moderation_quarantine_key_wrapper(&key_wrapper)); assert_eq!( node.moderation_quarantine_key_id(), Some("kms:test/quarantine-v1") ); let older = moderation_screening_authority_bundle_fixture( now_unix, policy_issued_at_unix.saturating_sub(1), 0xE0, ) .into_authority(now_unix) .expect("older authority is otherwise valid"); assert!(matches!( node.install_moderation_screening_authority(older), Err(ModerationScreeningAuthenticationError::PolicyRollback { .. }) )); let equivocation = moderation_screening_authority_bundle_fixture(now_unix, policy_issued_at_unix, 0xE2) .into_authority(now_unix) .expect("equivocating authority is otherwise valid"); assert!(matches!( node.install_moderation_screening_authority(equivocation), Err(ModerationScreeningAuthenticationError::PolicyEquivocation { .. }) )); });
 
-        let older = moderation_screening_authority_bundle_fixture(
-            now_unix,
-            policy_issued_at_unix.saturating_sub(1),
-            0xE0,
-        )
-        .into_authority(now_unix)
-        .expect("older authority is otherwise valid");
-        assert!(matches!(
-            node.install_moderation_screening_authority(older),
-            Err(ModerationScreeningAuthenticationError::PolicyRollback { .. })
-        ));
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0042, "lib.rs", "moderation_screening_authority_startup_rejects_missing_mismatched_and_noncanonical_bundles", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f86237eaf1c940a720a4e57ade4ffa29e517432db96c7e6c6357180a9e621c57", "7894d7d26a761cd5691ff3497c8068c043a1c0155620ba50709885c5bd6cf78a", "63872330f1d6a402097b58c8d77aab313073b696f974e53ed4e65966b7612718", 6 => { let temp_dir = tempfile::tempdir().expect("temp dir"); let missing = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("missing-storage")) .moderation_screening_enabled(true) .build(); assert!(matches!( NodeHandle::try_new(missing), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let relative_path = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("relative-path-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(PathBuf::from( "relative-authority.to", ))) .moderation_screening_authority_bundle_digest(Some([0xA5; 32])) .build(); assert!(matches!( NodeHandle::try_new(relative_path), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let now_unix = unix_now_secs(); let bundle = moderation_screening_authority_bundle_fixture( now_unix, now_unix.saturating_sub(50), 0xE3, ); let (path, digest) = write_moderation_screening_authority_bundle(temp_dir.path(), &bundle); let missing_digest = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("missing-digest-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(path.clone())) .build(); assert!(matches!( NodeHandle::try_new(missing_digest), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let mismatched_digest = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("mismatch-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(path.clone())) .moderation_screening_authority_bundle_digest(Some([0xFF; 32])) .build(); assert!(matches!( NodeHandle::try_new(mismatched_digest), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let mut noncanonical = fs::read(&path).expect("read canonical bundle"); noncanonical.push(0); fs::write(&path, &noncanonical).expect("write noncanonical bundle"); #[cfg(unix)] fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) .expect("secure noncanonical bundle permissions"); let noncanonical_config = StorageConfig::builder() .enabled(true) .data_dir(temp_dir.path().join("noncanonical-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(path)) .moderation_screening_authority_bundle_digest(Some( *blake3::hash(&noncanonical).as_bytes(), )) .build(); assert!(matches!( NodeHandle::try_new(noncanonical_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); assert_ne!(digest, [0; 32]); });
 
-        let equivocation =
-            moderation_screening_authority_bundle_fixture(now_unix, policy_issued_at_unix, 0xE2)
-                .into_authority(now_unix)
-                .expect("equivocating authority is otherwise valid");
-        assert!(matches!(
-            node.install_moderation_screening_authority(equivocation),
-            Err(ModerationScreeningAuthenticationError::PolicyEquivocation { .. })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0043, "lib.rs", "moderation_screening_authority_startup_bounds_oversized_and_sequence_bomb_inputs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "45b2f8955f534708f270a504e8c8c31355db0db61c657733b37cad5238b5cadc", "25999910d5f2eafebda933a91a7ca3359d08d53b4b95c9f709680fa4fe27e5ac", "486cc3383ddce1be377f73366aab1b9174709bafd4e92e4b3d03f39a928d6162", 4 => { let temp_dir = tempfile::tempdir().expect("temp dir"); let temp_root = fs::canonicalize(temp_dir.path()).expect("canonicalize temp root"); let oversized = vec![0_u8; MODERATION_SCREENING_AUTHORITY_BUNDLE_MAX_BYTES_V1.saturating_add(1)]; let oversized_path = temp_root.join("oversized-authority.to"); fs::write(&oversized_path, &oversized).expect("write oversized authority"); #[cfg(unix)] fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600)) .expect("secure oversized bundle permissions"); let oversized_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("oversized-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(oversized_path)) .moderation_screening_authority_bundle_digest(Some( *blake3::hash(&oversized).as_bytes(), )) .build(); assert!(matches!( NodeHandle::try_new(oversized_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let now_unix = unix_now_secs(); let mut sequence_bomb = moderation_screening_authority_bundle_fixture( now_unix, now_unix.saturating_sub(50), 0xE4, ); sequence_bomb.governance_trust_anchors = vec![sequence_bomb.governance_trust_anchors[0].clone(); 4_097]; let sequence_bomb_bytes = norito::to_bytes(&sequence_bomb).expect("encode sequence bomb"); assert!( sequence_bomb_bytes.len() < MODERATION_SCREENING_AUTHORITY_BUNDLE_MAX_BYTES_V1, "sequence bomb must exercise decode bounds rather than the byte cap" ); let sequence_bomb_path = temp_root.join("sequence-bomb-authority.to"); fs::write(&sequence_bomb_path, &sequence_bomb_bytes).expect("write sequence bomb"); #[cfg(unix)] fs::set_permissions(&sequence_bomb_path, fs::Permissions::from_mode(0o600)) .expect("secure sequence bomb permissions"); let sequence_bomb_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("sequence-bomb-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(sequence_bomb_path)) .moderation_screening_authority_bundle_digest(Some( *blake3::hash(&sequence_bomb_bytes).as_bytes(), )) .build(); assert!(matches!( NodeHandle::try_new(sequence_bomb_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let mut duplicate_anchors = moderation_screening_authority_bundle_fixture( now_unix, now_unix.saturating_sub(50), 0xE6, ); duplicate_anchors .governance_trust_anchors .push(duplicate_anchors.governance_trust_anchors[0].clone()); let duplicate_anchor_bytes = norito::to_bytes(&duplicate_anchors).expect("encode duplicate anchors"); let duplicate_anchor_path = temp_root.join("duplicate-anchor-authority.to"); fs::write(&duplicate_anchor_path, &duplicate_anchor_bytes) .expect("write duplicate-anchor authority"); #[cfg(unix)] fs::set_permissions(&duplicate_anchor_path, fs::Permissions::from_mode(0o600)) .expect("secure duplicate-anchor permissions"); let duplicate_anchor_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("duplicate-anchor-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(duplicate_anchor_path)) .moderation_screening_authority_bundle_digest(Some( *blake3::hash(&duplicate_anchor_bytes).as_bytes(), )) .build(); assert!(matches!( NodeHandle::try_new(duplicate_anchor_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); });
 
-    #[test]
-    fn moderation_screening_authority_startup_rejects_missing_mismatched_and_noncanonical_bundles()
-    {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let missing = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("missing-storage"))
-            .moderation_screening_enabled(true)
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(missing),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let relative_path = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("relative-path-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(PathBuf::from(
-                "relative-authority.to",
-            )))
-            .moderation_screening_authority_bundle_digest(Some([0xA5; 32]))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(relative_path),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let now_unix = unix_now_secs();
-        let bundle = moderation_screening_authority_bundle_fixture(
-            now_unix,
-            now_unix.saturating_sub(50),
-            0xE3,
-        );
-        let (path, digest) = write_moderation_screening_authority_bundle(temp_dir.path(), &bundle);
-        let missing_digest = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("missing-digest-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(path.clone()))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(missing_digest),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let mismatched_digest = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("mismatch-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(path.clone()))
-            .moderation_screening_authority_bundle_digest(Some([0xFF; 32]))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(mismatched_digest),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let mut noncanonical = fs::read(&path).expect("read canonical bundle");
-        noncanonical.push(0);
-        fs::write(&path, &noncanonical).expect("write noncanonical bundle");
-        #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .expect("secure noncanonical bundle permissions");
-        let noncanonical_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_dir.path().join("noncanonical-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(path))
-            .moderation_screening_authority_bundle_digest(Some(
-                *blake3::hash(&noncanonical).as_bytes(),
-            ))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(noncanonical_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-        assert_ne!(digest, [0; 32]);
-    }
-
-    #[test]
-    fn moderation_screening_authority_startup_bounds_oversized_and_sequence_bomb_inputs() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let temp_root = fs::canonicalize(temp_dir.path()).expect("canonicalize temp root");
-        let oversized =
-            vec![0_u8; MODERATION_SCREENING_AUTHORITY_BUNDLE_MAX_BYTES_V1.saturating_add(1)];
-        let oversized_path = temp_root.join("oversized-authority.to");
-        fs::write(&oversized_path, &oversized).expect("write oversized authority");
-        #[cfg(unix)]
-        fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600))
-            .expect("secure oversized bundle permissions");
-        let oversized_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("oversized-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(oversized_path))
-            .moderation_screening_authority_bundle_digest(Some(
-                *blake3::hash(&oversized).as_bytes(),
-            ))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(oversized_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let now_unix = unix_now_secs();
-        let mut sequence_bomb = moderation_screening_authority_bundle_fixture(
-            now_unix,
-            now_unix.saturating_sub(50),
-            0xE4,
-        );
-        sequence_bomb.governance_trust_anchors =
-            vec![sequence_bomb.governance_trust_anchors[0].clone(); 4_097];
-        let sequence_bomb_bytes = norito::to_bytes(&sequence_bomb).expect("encode sequence bomb");
-        assert!(
-            sequence_bomb_bytes.len() < MODERATION_SCREENING_AUTHORITY_BUNDLE_MAX_BYTES_V1,
-            "sequence bomb must exercise decode bounds rather than the byte cap"
-        );
-        let sequence_bomb_path = temp_root.join("sequence-bomb-authority.to");
-        fs::write(&sequence_bomb_path, &sequence_bomb_bytes).expect("write sequence bomb");
-        #[cfg(unix)]
-        fs::set_permissions(&sequence_bomb_path, fs::Permissions::from_mode(0o600))
-            .expect("secure sequence bomb permissions");
-        let sequence_bomb_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("sequence-bomb-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(sequence_bomb_path))
-            .moderation_screening_authority_bundle_digest(Some(
-                *blake3::hash(&sequence_bomb_bytes).as_bytes(),
-            ))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(sequence_bomb_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let mut duplicate_anchors = moderation_screening_authority_bundle_fixture(
-            now_unix,
-            now_unix.saturating_sub(50),
-            0xE6,
-        );
-        duplicate_anchors
-            .governance_trust_anchors
-            .push(duplicate_anchors.governance_trust_anchors[0].clone());
-        let duplicate_anchor_bytes =
-            norito::to_bytes(&duplicate_anchors).expect("encode duplicate anchors");
-        let duplicate_anchor_path = temp_root.join("duplicate-anchor-authority.to");
-        fs::write(&duplicate_anchor_path, &duplicate_anchor_bytes)
-            .expect("write duplicate-anchor authority");
-        #[cfg(unix)]
-        fs::set_permissions(&duplicate_anchor_path, fs::Permissions::from_mode(0o600))
-            .expect("secure duplicate-anchor permissions");
-        let duplicate_anchor_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("duplicate-anchor-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(duplicate_anchor_path))
-            .moderation_screening_authority_bundle_digest(Some(
-                *blake3::hash(&duplicate_anchor_bytes).as_bytes(),
-            ))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(duplicate_anchor_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn moderation_screening_authority_startup_rejects_symlink_and_hardlink_replacement_paths() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let now_unix = unix_now_secs();
-        let bundle = moderation_screening_authority_bundle_fixture(
-            now_unix,
-            now_unix.saturating_sub(50),
-            0xE5,
-        );
-        let (source_path, digest) =
-            write_moderation_screening_authority_bundle(temp_dir.path(), &bundle);
-        let temp_root = source_path
-            .parent()
-            .expect("authority fixture must have a parent");
-
-        let symlink_path = temp_root.join("symlink-authority.to");
-        std::os::unix::fs::symlink(&source_path, &symlink_path).expect("create authority symlink");
-        let symlink_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("symlink-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(symlink_path))
-            .moderation_screening_authority_bundle_digest(Some(digest))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(symlink_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let hardlink_path = temp_root.join("hardlink-authority.to");
-        fs::hard_link(&source_path, &hardlink_path).expect("create authority hard link");
-        let hardlink_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("hardlink-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(hardlink_path))
-            .moderation_screening_authority_bundle_digest(Some(digest))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(hardlink_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-
-        let directory_path = temp_root.join("directory-authority");
-        fs::create_dir(&directory_path).expect("create non-regular authority path");
-        let directory_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(temp_root.join("directory-storage"))
-            .moderation_screening_enabled(true)
-            .moderation_screening_authority_bundle_path(Some(directory_path))
-            .moderation_screening_authority_bundle_digest(Some(digest))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(directory_config),
-            Err(NodeInitError::ModerationScreeningAuthorityBundle { .. })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[cfg(unix)] #[test] sync sorafs_node_lib_case_0044, "lib.rs", "moderation_screening_authority_startup_rejects_symlink_and_hardlink_replacement_paths", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "797a17e73b3a417391a764dc2b25f8c90333790b253059090e18ea953808ac82", "514ae105a3a601b80842c6e86cfc6499e88f5c06e5d83afbedc265519801989d", "98be27cc60c7f05f5a82df6d08d9e1f6c8824e6b87eba5a4ed93729605bdad2c", 3 => { let temp_dir = tempfile::tempdir().expect("temp dir"); let now_unix = unix_now_secs(); let bundle = moderation_screening_authority_bundle_fixture( now_unix, now_unix.saturating_sub(50), 0xE5, ); let (source_path, digest) = write_moderation_screening_authority_bundle(temp_dir.path(), &bundle); let temp_root = source_path .parent() .expect("authority fixture must have a parent"); let symlink_path = temp_root.join("symlink-authority.to"); std::os::unix::fs::symlink(&source_path, &symlink_path).expect("create authority symlink"); let symlink_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("symlink-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(symlink_path)) .moderation_screening_authority_bundle_digest(Some(digest)) .build(); assert!(matches!( NodeHandle::try_new(symlink_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let hardlink_path = temp_root.join("hardlink-authority.to"); fs::hard_link(&source_path, &hardlink_path).expect("create authority hard link"); let hardlink_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("hardlink-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(hardlink_path)) .moderation_screening_authority_bundle_digest(Some(digest)) .build(); assert!(matches!( NodeHandle::try_new(hardlink_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); let directory_path = temp_root.join("directory-authority"); fs::create_dir(&directory_path).expect("create non-regular authority path"); let directory_config = StorageConfig::builder() .enabled(true) .data_dir(temp_root.join("directory-storage")) .moderation_screening_enabled(true) .moderation_screening_authority_bundle_path(Some(directory_path)) .moderation_screening_authority_bundle_digest(Some(digest)) .build(); assert!(matches!( NodeHandle::try_new(directory_config), Err(NodeInitError::ModerationScreeningAuthorityBundle { .. }) )); });
 
     fn adversarial_corpus_manifest_fixture() -> AdversarialCorpusManifestV1 {
         AdversarialCorpusManifestV1 {
@@ -21680,2429 +19692,99 @@ mod tests {
         }
     }
 
-    #[test]
-    fn moderation_model_registry_admits_repro_manifest_and_rejects_conflict() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let manifest = moderation_repro_manifest_fixture(0x10, 0x30);
-        let expected_manifest_digest = manifest.body.manifest_digest;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0045, "lib.rs", "moderation_model_registry_admits_repro_manifest_and_rejects_conflict", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "81b8c0a4922c1095512f2aa32574b0b8b1ff0a4a9dc08bc4b8ac7d7e42be5b4a", "1f8078ffaf3da1d37642ad60d3fa4a1a070d5a2df4472a9ca9f3c0eeae4c721e", "886cb89f255891d0aa3b69cddda897b20f897f508e04a08ccf9b06a284a77b3e", 9 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let manifest = moderation_repro_manifest_fixture(0x10, 0x30); let expected_manifest_digest = manifest.body.manifest_digest; let record = handle .admit_moderation_repro_manifest(manifest.clone()) .expect("admit repro manifest"); assert_eq!(record.manifest_id, [0x10; 16]); assert_eq!(record.manifest_digest, expected_manifest_digest); assert_eq!(record.runner_hash, [0x30; 32]); assert_eq!(record.model_count, 1); assert_eq!(record.signer_count, 1); let repeated = handle .admit_moderation_repro_manifest(manifest) .expect("re-admit matching repro manifest"); assert_eq!(repeated, record); let err = handle .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x10, 0x31)) .expect_err("conflicting manifest id rejected"); assert!(matches!( err, ModerationModelRegistryError::ConflictingReproManifest { .. } )); let snapshot = handle .export_moderation_model_registry_snapshot() .expect("export moderation model registry snapshot"); assert_eq!(snapshot.reproducibility_manifests, vec![record]); assert!(snapshot.adversarial_corpora.is_empty()); });
 
-        let record = handle
-            .admit_moderation_repro_manifest(manifest.clone())
-            .expect("admit repro manifest");
-        assert_eq!(record.manifest_id, [0x10; 16]);
-        assert_eq!(record.manifest_digest, expected_manifest_digest);
-        assert_eq!(record.runner_hash, [0x30; 32]);
-        assert_eq!(record.model_count, 1);
-        assert_eq!(record.signer_count, 1);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0046, "lib.rs", "moderation_model_registry_admits_corpus_manifest_snapshot", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "51c44a21efe1522a67f7b0ad5b1c4b51d5c7276fb116168819cfd5e9ef5f50ea", "ec3a187781bc0a5c687310d8889a49e29b1ff26a2aa2a571a0fa270522d124a2", "8e3468d16f3b1c2298c479b3f526136845cc10989a27e909972000f711150b1d", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let manifest = adversarial_corpus_manifest_fixture(); let expected_digest = *blake3::hash(&to_bytes(&manifest).expect("encode corpus fixture")).as_bytes(); let record = handle .admit_moderation_corpus_manifest(manifest.clone()) .expect("admit corpus manifest"); assert_eq!(record.corpus_digest, expected_digest); assert_eq!(record.cohort_label.as_deref(), Some("sfm4a-2026-q1")); assert_eq!(record.family_count, 1); assert_eq!(record.variant_count, 2); let repeated = handle .admit_moderation_corpus_manifest(manifest) .expect("re-admit matching corpus manifest"); assert_eq!(repeated, record); let snapshot = handle .export_moderation_model_registry_snapshot() .expect("export moderation model registry snapshot"); assert!(snapshot.reproducibility_manifests.is_empty()); assert_eq!(snapshot.adversarial_corpora, vec![record]); });
 
-        let repeated = handle
-            .admit_moderation_repro_manifest(manifest)
-            .expect("re-admit matching repro manifest");
-        assert_eq!(repeated, record);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0047, "lib.rs", "moderation_model_registry_checkpoint_persists_and_reloads_snapshot", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d677335ecfcd7c8d02374235cde34f7decd6a9c78e0b9f23d727861f1a10fe78", "9c418ed54b6ba7d9ec8a7557add15455ab08e2b07519525f9203795d1235b336", "40b0f7c848c7bec46abd8a74872865a8ff86198ae5a76be21c3b85dcebe53eda", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let source = NodeHandle::new(cfg.clone()); let repro_record = source .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x12, 0x32)) .expect("admit repro manifest"); let corpus_record = source .admit_moderation_corpus_manifest(adversarial_corpus_manifest_fixture()) .expect("admit corpus manifest"); let checkpoint_path = moderation_model_registry_checkpoint_path(cfg.data_dir()); let checkpoint_bytes = fs::read(&checkpoint_path).expect("read registry checkpoint"); let checkpoint: ModerationModelRegistrySnapshot = norito::decode_from_bytes(&checkpoint_bytes).expect("decode registry checkpoint"); assert_eq!( checkpoint.reproducibility_manifests, vec![repro_record.clone()] ); assert_eq!(checkpoint.adversarial_corpora, vec![corpus_record.clone()]); drop(source); let restored = NodeHandle::new(cfg); let restored_snapshot = restored .export_moderation_model_registry_snapshot() .expect("export restored registry snapshot"); assert_eq!( restored_snapshot, ModerationModelRegistrySnapshot { reproducibility_manifests: vec![repro_record], adversarial_corpora: vec![corpus_record], } ); });
 
-        let err = handle
-            .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x10, 0x31))
-            .expect_err("conflicting manifest id rejected");
-        assert!(matches!(
-            err,
-            ModerationModelRegistryError::ConflictingReproManifest { .. }
-        ));
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0048, "lib.rs", "moderation_model_registry_restore_rejects_duplicate_records", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1f406ca7efaa4b3176c90cc490ca30089b538306c5c912cfa5af3f424279d622", "196b1a2bf67ff82845d08624cf7129531991faef87f0e4dc38513eff5d526368", "e26d619ca03101ae4cf20ce8b3fe9cc35f90ad4c2867c090e4cf4cc2d5780cf9", 2 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let record = ModerationReproRegistryRecord { manifest_id: [0x14; 16], manifest_digest: [0x24; 32], runner_hash: [0x34; 32], runtime_version: "sorafs-ai-runner 1.0.0".to_string(), issued_at_unix: 1_800_000_040, model_count: 1, signer_count: 1, }; let err = handle .restore_moderation_model_registry_snapshot(ModerationModelRegistrySnapshot { reproducibility_manifests: vec![record.clone(), record], adversarial_corpora: Vec::new(), }) .expect_err("duplicate manifest ids rejected"); assert!(matches!( err, ModerationModelRegistryError::InvalidRegistrySnapshot { .. } )); assert_eq!( handle .export_moderation_model_registry_snapshot() .expect("export unchanged model registry snapshot"), ModerationModelRegistrySnapshot::default() ); });
 
-        let snapshot = handle
-            .export_moderation_model_registry_snapshot()
-            .expect("export moderation model registry snapshot");
-        assert_eq!(snapshot.reproducibility_manifests, vec![record]);
-        assert!(snapshot.adversarial_corpora.is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0049, "lib.rs", "moderation_screening_records_deterministic_quarantine_queue", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "baf73cde77c9ccb5f3d87fcc72add4e2eb7e92a76b5cb4a9ad88c0d836a4bc07", "8c1e734c814f69ca4f116eb38a1126b09006b8d415d111ec266dac317bcfbb35", "f63515af03d1a653ab642f129f128641987f414eece6eaf6ee8ec8b76b96ddbb", 14 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let input = moderation_screening_input_fixture( "cid:bafy-screening", ModerationScreeningVerdict::Quarantine, ); let outcome = handle .record_moderation_screening_result(input.clone()) .expect("record screening result"); assert_eq!(outcome.record.subject, "cid:bafy-screening"); assert_eq!( outcome.record.verdict, ModerationScreeningVerdict::Quarantine ); assert_eq!(outcome.record.combined_score_bps, 6_500); assert_eq!( &outcome.record.record_digest[..16], outcome.record.record_id ); let quarantine = outcome.quarantine.expect("quarantine record"); assert_eq!(quarantine.screening_record_id, outcome.record.record_id); assert_eq!(quarantine.subject_digest, outcome.record.subject_digest); assert_eq!(quarantine.verdict, ModerationScreeningVerdict::Quarantine); assert_eq!(quarantine.state, ModerationQuarantineState::PendingReview); assert!(quarantine.reviewed_at_unix.is_none()); assert!(quarantine.released_at_unix.is_none()); let repeated = handle .record_moderation_screening_result(input) .expect("idempotent screening result"); assert_eq!(repeated.record, outcome.record); assert_eq!(repeated.quarantine, Some(quarantine.clone())); let snapshot = handle .export_moderation_screening_snapshot() .expect("export moderation screening snapshot"); assert_eq!(snapshot.screening_records, vec![outcome.record]); assert_eq!(snapshot.quarantine_records, vec![quarantine]); });
 
-    #[test]
-    fn moderation_model_registry_admits_corpus_manifest_snapshot() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let manifest = adversarial_corpus_manifest_fixture();
-        let expected_digest =
-            *blake3::hash(&to_bytes(&manifest).expect("encode corpus fixture")).as_bytes();
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0050, "lib.rs", "moderation_screening_pass_does_not_create_quarantine_record", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c64073cdb4a316c3e7a686c281b42035ccfb50af05c2d5f577c98b7befc0bea5", "29b7914c3b15ab9e7a5f4ea52f33c3cb0b2dc9dedecc1b811c543fd35aebaa52", "900854b87f67d7c923aaf3736ea4448d7a24f57fe58c759a97e7dfe7127e1183", 3 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let outcome = handle .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-pass", ModerationScreeningVerdict::Pass, )) .expect("record pass result"); assert!(outcome.quarantine.is_none()); let snapshot = handle .export_moderation_screening_snapshot() .expect("export moderation screening snapshot"); assert_eq!(snapshot.screening_records, vec![outcome.record]); assert!(snapshot.quarantine_records.is_empty()); });
 
-        let record = handle
-            .admit_moderation_corpus_manifest(manifest.clone())
-            .expect("admit corpus manifest");
-        assert_eq!(record.corpus_digest, expected_digest);
-        assert_eq!(record.cohort_label.as_deref(), Some("sfm4a-2026-q1"));
-        assert_eq!(record.family_count, 1);
-        assert_eq!(record.variant_count, 2);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0051, "lib.rs", "moderation_screening_checkpoint_persists_and_reloads_snapshot", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2802b89196ab2dfe226ff5220f89d773fcc1b775ee4985600b63fc0210fbdf4", "52ffb9d14648162dc6977d113898d10d7c7f25657a046e011eb455e83da74a4a", "c090f9555fdeee8183444ef972a5534054de2ff01ac1c3adf79dffe701d2e612", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let source = NodeHandle::new(cfg.clone()); let quarantine_outcome = source .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-quarantine", ModerationScreeningVerdict::Quarantine, )) .expect("record quarantine result"); let pass_outcome = source .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-pass", ModerationScreeningVerdict::Pass, )) .expect("record pass result"); let checkpoint_path = moderation_screening_checkpoint_path(cfg.data_dir()); let checkpoint_bytes = fs::read(&checkpoint_path).expect("read screening checkpoint"); let checkpoint: ModerationScreeningSnapshot = norito::decode_from_bytes(&checkpoint_bytes).expect("decode screening checkpoint"); assert_eq!(checkpoint.screening_records.len(), 2); assert_eq!(checkpoint.quarantine_records.len(), 1); drop(source); let restored = NodeHandle::new(cfg); let restored_snapshot = restored .export_moderation_screening_snapshot() .expect("export restored screening snapshot"); let mut expected_records = vec![quarantine_outcome.record, pass_outcome.record]; expected_records.sort_by_key(|record| record.record_id); assert_eq!( restored_snapshot, ModerationScreeningSnapshot { screening_records: expected_records, quarantine_records: vec![quarantine_outcome.quarantine.expect("quarantine")], authenticated_admissions: Vec::new(), } ); });
 
-        let repeated = handle
-            .admit_moderation_corpus_manifest(manifest)
-            .expect("re-admit matching corpus manifest");
-        assert_eq!(repeated, record);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0052, "lib.rs", "moderation_quarantine_review_and_release_updates_checkpoint", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c3e5aaa9d822da3f416d50e5d55964991bf358092674cabaa2c3b8c140fa16bd", "aecf8c24e56acc738403db2d6a25f3defb06a86cb8e6523c7052106042a48b99", "d4545478a33d050ee8fe1969086650bbc8c207b18516976770b58829f031b85f", 10 => { let (cfg, _dir) = storage_config_with_temp_dir(); let source = NodeHandle::new(cfg.clone()); let outcome = source .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-review-release", ModerationScreeningVerdict::Quarantine, )) .expect("record quarantine result"); let quarantine_id = outcome .quarantine .as_ref() .expect("quarantine record") .quarantine_id; let reviewed = source .review_moderation_quarantine_record(moderation_quarantine_review_input(quarantine_id)) .expect("review quarantine record"); assert_eq!(reviewed.state, ModerationQuarantineState::Reviewed); assert_eq!(reviewed.reviewed_at_unix, Some(1_800_000_060)); assert_eq!(reviewed.reviewed_by.as_deref(), Some("operator@moderation")); assert!(reviewed.released_at_unix.is_none()); let released = source .release_moderation_quarantine_record(moderation_quarantine_release_input( quarantine_id, )) .expect("release quarantine record"); assert_eq!(released.state, ModerationQuarantineState::Released); assert_eq!(released.reviewed_at_unix, Some(1_800_000_060)); assert_eq!(released.released_at_unix, Some(1_800_000_070)); assert_eq!( released.release_authority.as_deref(), Some("release-authority@moderation") ); drop(source); let restored = NodeHandle::new(cfg); let snapshot = restored .export_moderation_screening_snapshot() .expect("export restored screening snapshot"); assert_eq!(snapshot.screening_records, vec![outcome.record]); assert_eq!(snapshot.quarantine_records, vec![released]); });
 
-        let snapshot = handle
-            .export_moderation_model_registry_snapshot()
-            .expect("export moderation model registry snapshot");
-        assert!(snapshot.reproducibility_manifests.is_empty());
-        assert_eq!(snapshot.adversarial_corpora, vec![record]);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0053, "lib.rs", "moderation_quarantine_object_store_persists_encrypted_payload_and_reloads", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "959a4d9220df35ad487ae1cd7652d0c0d473fd2c30a65f82b27900d7de9fefa8", "9dfdd61cbef86b34d58123ffbdd2361c397275f7b95c56b15308502e826a8526", "3f69e5fe2dfd3c8e7b5680a282511cf61956a03ae5767738877719891b965573", 15 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"quarantine payload bytes retained for operator review".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-store", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let source = node_with_test_quarantine_key_wrapper(cfg.clone()); let outcome = source .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let record = source .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload: payload.clone(), captured_at_unix: 1_800_000_080, content_type: Some("application/octet-stream".to_string()), notes: None, }) .expect("store quarantine object"); assert_eq!(record.payload_digest, *blake3::hash(&payload).as_bytes()); assert_eq!(record.payload_len, payload.len() as u64); assert_eq!(record.notes, None); let envelope_path = moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path); let envelope_bytes = fs::read(&envelope_path).expect("read encrypted envelope"); let envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 = norito::decode_from_bytes(&envelope_bytes).expect("decode encrypted envelope"); assert_eq!(envelope.wrapping_key_id, "kms:test/quarantine-v1"); assert!(!envelope.wrapped_dek.is_empty()); assert!(!envelope.chunks.is_empty()); assert!( !moderation_quarantine_object_store_root(cfg.data_dir()) .join("local-seal.key") .exists(), "runtime wrapping keys must never be persisted in the object store" ); assert!( !envelope_bytes .windows(payload.len()) .any(|window| window == payload.as_slice()), "encrypted object envelope must not contain plaintext payload bytes" ); let decrypted = source .read_moderation_quarantine_object(quarantine_id) .expect("read quarantine object"); assert_eq!(decrypted.record, record); assert_eq!(decrypted.payload, payload); let replay = source .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload: decrypted.payload.clone(), captured_at_unix: 1_800_000_080, content_type: Some("application/octet-stream".to_owned()), notes: None, }) .expect("idempotently replay quarantine object store"); assert_eq!(replay, record); let index_path = moderation_quarantine_object_index_path(cfg.data_dir()); let index_bytes = fs::read(&index_path).expect("read object index"); let index: ModerationQuarantineObjectSnapshot = norito::decode_from_bytes(&index_bytes).expect("decode object index"); assert_eq!(index.objects, vec![record.clone()]); drop(source); let restored = node_with_test_quarantine_key_wrapper(cfg); assert_eq!( restored .export_moderation_quarantine_object_snapshot() .expect("export restored object index") .objects, vec![record.clone()] ); let restored_payload = restored .read_moderation_quarantine_object(quarantine_id) .expect("read restored object"); assert_eq!(restored_payload.record, record); assert_eq!(restored_payload.payload, payload); });
 
-    #[test]
-    fn moderation_model_registry_checkpoint_persists_and_reloads_snapshot() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let source = NodeHandle::new(cfg.clone());
-        let repro_record = source
-            .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x12, 0x32))
-            .expect("admit repro manifest");
-        let corpus_record = source
-            .admit_moderation_corpus_manifest(adversarial_corpus_manifest_fixture())
-            .expect("admit corpus manifest");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0054, "lib.rs", "moderation_quarantine_range_and_dek_rewrap_survive_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f0eb9dce43d2b7e0f5818ce52b0af0525e99daf869c5215a81187c0e8d675c3d", "cdb2043b960e09d63e9aab5525c7b52bb50b4bc041a1c3a19149ed1d6f75e175", "3f4bb649c9d558874fbd3b8172e188b1549c9b28e1e922192a174c3843e67d2d", 15 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = (0..(crate::moderation::MODERATION_QUARANTINE_OBJECT_CHUNK_BYTES_V1 as usize + 8_192)) .map(|index| (index % 251) as u8) .collect::<Vec<_>>(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-range-rewrap", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let old_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> = Arc::new( TestQuarantineKeyWrapper::single("kms:test/quarantine-old", 0x31), ); let source = NodeHandle::try_new_with_quarantine_key_wrapper(cfg.clone(), Arc::clone(&old_wrapper)) .expect("initialise with old wrapping key"); let quarantine_id = source .record_moderation_screening_result(screening) .expect("record quarantine result") .quarantine .expect("quarantine record") .quarantine_id; let record = source .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload: payload.clone(), captured_at_unix: 1_800_000_085, content_type: Some("application/octet-stream".to_owned()), notes: None, }) .expect("store multi-chunk object"); let range_start = u64::from(crate::moderation::MODERATION_QUARANTINE_OBJECT_CHUNK_BYTES_V1 - 1_024); let range_end = range_start + 4_096; let range = source .read_moderation_quarantine_object_range(quarantine_id, range_start, range_end) .expect("read authenticated cross-chunk range"); assert_eq!(range.record, record); assert_eq!(range.start, range_start); assert_eq!(range.end, range_end); assert_eq!( range.payload, payload[range_start as usize..range_end as usize] ); assert!(matches!( source .read_moderation_quarantine_object_range( quarantine_id, range_end, record.payload_len + 1, ) .expect_err("out-of-bounds range rejected"), ModerationQuarantineObjectError::InvalidRange { .. } )); drop(source); let rotated_cfg = StorageConfig::builder() .enabled(true) .data_dir(cfg.data_dir().clone()) .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config_for( TEST_ROTATED_QUARANTINE_KEY_PROVIDER_QUALIFICATION, ))) .build(); let rotated_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> = Arc::new(TestQuarantineKeyWrapper::rotated( "kms:test/quarantine-old", 0x31, "kms:test/quarantine-new", 0x52, )); assert!(matches!( NodeHandle::try_new_with_quarantine_key_wrapper( cfg.clone(), Arc::clone(&rotated_wrapper), ), Err(NodeInitError::ModerationQuarantineKeyWrapperInvalid { .. }) )); let rotated = NodeHandle::try_new_with_quarantine_key_wrapper( rotated_cfg.clone(), Arc::clone(&rotated_wrapper), ) .expect("restart with rotation-capable wrapper"); let envelope_path = moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path); let before_bytes = fs::read(&envelope_path).expect("read pre-rotation envelope"); let before: crate::moderation::ModerationQuarantineObjectEnvelopeV1 = norito::decode_from_bytes(&before_bytes).expect("decode pre-rotation envelope"); assert_eq!(before.wrapping_key_id, "kms:test/quarantine-old"); assert_eq!( rotated .rewrap_moderation_quarantine_object_dek(quarantine_id) .expect("rewrap object DEK"), record ); let after_bytes = fs::read(&envelope_path).expect("read rewrapped envelope"); let after: crate::moderation::ModerationQuarantineObjectEnvelopeV1 = norito::decode_from_bytes(&after_bytes).expect("decode rewrapped envelope"); assert_ne!(after_bytes, before_bytes); assert_eq!(after.wrapping_key_id, "kms:test/quarantine-new"); assert_eq!(after.object_id, before.object_id); assert_eq!(after.ciphertext_digest, before.ciphertext_digest); assert_eq!(after.chunks, before.chunks); assert_eq!( rotated .read_moderation_quarantine_object(quarantine_id) .expect("read rewrapped object") .payload, payload ); drop(rotated); let new_only_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> = Arc::new(TestQuarantineKeyWrapper::single_with_qualification( "kms:test/quarantine-new", 0x52, TEST_ROTATED_QUARANTINE_KEY_PROVIDER_QUALIFICATION, )); let restored = NodeHandle::try_new_with_quarantine_key_wrapper(rotated_cfg, new_only_wrapper) .expect("restart using only the replacement key"); assert_eq!( restored .read_moderation_quarantine_object(quarantine_id) .expect("read after rewrap restart") .payload, payload ); });
 
-        let checkpoint_path = moderation_model_registry_checkpoint_path(cfg.data_dir());
-        let checkpoint_bytes = fs::read(&checkpoint_path).expect("read registry checkpoint");
-        let checkpoint: ModerationModelRegistrySnapshot =
-            norito::decode_from_bytes(&checkpoint_bytes).expect("decode registry checkpoint");
-        assert_eq!(
-            checkpoint.reproducibility_manifests,
-            vec![repro_record.clone()]
-        );
-        assert_eq!(checkpoint.adversarial_corpora, vec![corpus_record.clone()]);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0055, "lib.rs", "moderation_quarantine_startup_recovers_canonical_unindexed_envelope", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "48891847f5dc5e2e1c1555d943057bb7c4664458ca532e73d7f3521b4d1e83ea", "d3807188ae8d6efd0dd31feac52d0b593a1b71a26b3ad54696a8ed663c6f73ee", "2c538a285ade504cf04bd7bf096f408cb7bb8c44d187604167794781ecf58b66", 2 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"crash between envelope rename and index commit".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-crash-orphan", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let source = node_with_test_quarantine_key_wrapper(cfg.clone()); let quarantine_id = source .record_moderation_screening_result(screening) .expect("record quarantine result") .quarantine .expect("quarantine record") .quarantine_id; let record = source .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_086, content_type: None, notes: None, }) .expect("store quarantine object"); let envelope_path = moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path); source .persist_moderation_quarantine_object_index_snapshot( &ModerationQuarantineObjectSnapshot::default(), ) .expect("simulate index state before interrupted insertion"); drop(source); let restored = node_with_test_quarantine_key_wrapper(cfg); assert!( restored .export_moderation_quarantine_object_snapshot() .expect("export moderation quarantine object snapshot") .objects .is_empty() ); assert!( !envelope_path.exists(), "startup recovery must durably remove a canonical unindexed envelope" ); });
 
-        drop(source);
-        let restored = NodeHandle::new(cfg);
-        let restored_snapshot = restored
-            .export_moderation_model_registry_snapshot()
-            .expect("export restored registry snapshot");
-        assert_eq!(
-            restored_snapshot,
-            ModerationModelRegistrySnapshot {
-                reproducibility_manifests: vec![repro_record],
-                adversarial_corpora: vec![corpus_record],
-            }
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0056, "lib.rs", "moderation_quarantine_object_store_rejects_digest_mismatch", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "41a939f9e640d80010f21be8061eb96531c127cdb3db87e092a011518cb1bd08", "eaf1585cad5b203cf61027bf8781393cc7bd8d2b77ef59c1a47d17efe26b53ba", "48f748940a2317109897c545e9ef26059ec588d05ed438f69716f1410a05f5ca", 2 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let expected_payload = b"expected quarantined bytes".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-digest", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&expected_payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg); let outcome = handle .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let err = handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload: b"different bytes".to_vec(), captured_at_unix: 1_800_000_081, content_type: None, notes: None, }) .expect_err("digest mismatch rejected"); assert!(matches!( err, ModerationQuarantineObjectError::DigestMismatch { .. } )); assert!( handle .export_moderation_quarantine_object_snapshot() .expect("export moderation quarantine object snapshot") .objects .is_empty() ); });
 
-    #[test]
-    fn moderation_model_registry_restore_rejects_duplicate_records() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
-        let record = ModerationReproRegistryRecord {
-            manifest_id: [0x14; 16],
-            manifest_digest: [0x24; 32],
-            runner_hash: [0x34; 32],
-            runtime_version: "sorafs-ai-runner 1.0.0".to_string(),
-            issued_at_unix: 1_800_000_040,
-            model_count: 1,
-            signer_count: 1,
-        };
-        let err = handle
-            .restore_moderation_model_registry_snapshot(ModerationModelRegistrySnapshot {
-                reproducibility_manifests: vec![record.clone(), record],
-                adversarial_corpora: Vec::new(),
-            })
-            .expect_err("duplicate manifest ids rejected");
-        assert!(matches!(
-            err,
-            ModerationModelRegistryError::InvalidRegistrySnapshot { .. }
-        ));
-        assert_eq!(
-            handle
-                .export_moderation_model_registry_snapshot()
-                .expect("export unchanged model registry snapshot"),
-            ModerationModelRegistrySnapshot::default()
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0057, "lib.rs", "moderation_quarantine_object_read_rejects_tampered_envelope", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "83d7ba591422a54dcf19ba931d6d5eee0782fb2257cbf71a6b92929033652bdc", "753a158087d1b1a8803b67f46614ebd76e886addb68d0e1d64f8aae6367b3ad0", "06f99e287a45515bf98357105ce97a1cc43588f789a15d95dcc559ff236c8be5", 1 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"tamper-detected quarantine payload".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-tamper", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg.clone()); let outcome = handle .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let record = handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_082, content_type: None, notes: None, }) .expect("store quarantine object"); let envelope_path = moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path); let envelope_bytes = fs::read(&envelope_path).expect("read envelope"); let mut envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 = norito::decode_from_bytes(&envelope_bytes).expect("decode envelope"); envelope.chunks[0].ciphertext[0] ^= 0x01; let tampered_bytes = norito::to_bytes(&envelope).expect("encode tampered envelope"); fs::write(&envelope_path, tampered_bytes).expect("write tampered envelope"); let err = handle .read_moderation_quarantine_object(quarantine_id) .expect_err("tampered envelope rejected"); assert!(matches!( err, ModerationQuarantineObjectError::AuthenticationFailed { .. } )); });
 
-    #[test]
-    fn moderation_screening_records_deterministic_quarantine_queue() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
-        let input = moderation_screening_input_fixture(
-            "cid:bafy-screening",
-            ModerationScreeningVerdict::Quarantine,
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0058, "lib.rs", "moderation_quarantine_store_rejects_authenticated_envelope_tampering_on_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "95f7cfc7466b445455093f909a14e265f99e5a2c73b2d070eead45c088365216", "83e2f120e15cbe0f07b92c9cce8c11e3c8cde0d220e5d09ec06f50e04906f559", "344585c7068ad0912ca10d70bef2cc156b19de00c941ab31d5f80e3a8da6a397", 1 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"restart audit must authenticate every quarantine envelope".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-restart-tamper", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg.clone()); let quarantine_id = handle .record_moderation_screening_result(screening) .expect("record quarantine result") .quarantine .expect("quarantine record") .quarantine_id; let record = handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_083, content_type: None, notes: None, }) .expect("store quarantine object"); drop(handle); let envelope_path = moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path); let bytes = fs::read(&envelope_path).expect("read envelope"); let mut envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 = norito::decode_from_bytes(&bytes).expect("decode envelope"); envelope.chunks[0].ciphertext[0] ^= 0x80; fs::write( &envelope_path, norito::to_bytes(&envelope).expect("encode canonical tampered envelope"), ) .expect("write tampered envelope"); assert!(matches!( NodeHandle::try_new_with_quarantine_key_wrapper(cfg, test_quarantine_key_wrapper()), Err(NodeInitError::Checkpoint { component: "moderation quarantine object envelope", .. }) )); });
 
-        let outcome = handle
-            .record_moderation_screening_result(input.clone())
-            .expect("record screening result");
-        assert_eq!(outcome.record.subject, "cid:bafy-screening");
-        assert_eq!(
-            outcome.record.verdict,
-            ModerationScreeningVerdict::Quarantine
-        );
-        assert_eq!(outcome.record.combined_score_bps, 6_500);
-        assert_eq!(
-            &outcome.record.record_digest[..16],
-            outcome.record.record_id
-        );
-        let quarantine = outcome.quarantine.expect("quarantine record");
-        assert_eq!(quarantine.screening_record_id, outcome.record.record_id);
-        assert_eq!(quarantine.subject_digest, outcome.record.subject_digest);
-        assert_eq!(quarantine.verdict, ModerationScreeningVerdict::Quarantine);
-        assert_eq!(quarantine.state, ModerationQuarantineState::PendingReview);
-        assert!(quarantine.reviewed_at_unix.is_none());
-        assert!(quarantine.released_at_unix.is_none());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0059, "lib.rs", "moderation_quarantine_store_requires_runtime_wrapper_and_rejects_unknown_orphans", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "09594ab228b55fce47beb4dcf087b24992fd3abe6cda92fed78c2814c4ea51cb", "786436ec69128c291583fdb77330d47bba3eea0eb641695f898d662295ea385a", "641f5b8741ec3219a7a613aca1854b7a1703358022a93f269b26f59863f93991", 2 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"indexed quarantine object requires its runtime key wrapper".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-object-missing-wrapper", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg.clone()); let quarantine_id = handle .record_moderation_screening_result(screening) .expect("record quarantine result") .quarantine .expect("quarantine record") .quarantine_id; handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_084, content_type: None, notes: None, }) .expect("store quarantine object"); drop(handle); assert!(matches!( NodeHandle::try_new(cfg.clone()), Err(NodeInitError::ModerationQuarantineKeyWrapperUnavailable) )); let orphan = moderation_quarantine_object_store_root(cfg.data_dir()).join("orphan.to"); fs::write(&orphan, b"not indexed").expect("write orphan object"); assert!(matches!( NodeHandle::try_new_with_quarantine_key_wrapper(cfg, test_quarantine_key_wrapper()), Err(NodeInitError::Checkpoint { component: "moderation quarantine object store", .. }) )); });
 
-        let repeated = handle
-            .record_moderation_screening_result(input)
-            .expect("idempotent screening result");
-        assert_eq!(repeated.record, outcome.record);
-        assert_eq!(repeated.quarantine, Some(quarantine.clone()));
+    sorafs_node_lib_logical_case!(#[cfg(unix)] #[test] sync sorafs_node_lib_case_0060, "lib.rs", "moderation_quarantine_store_rejects_symlink_entries_on_restart", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "08dc094543ad02d64038f4c77f874878cb53908f5cd42d1d1756fb25a4aa662f", "01e089cb8c6acc443cccbd580ad2fefe1892a628c6914f1f227b1db7a6537260", "7bfb6950aec5358b96045c978dc2786cdb2d694284c0add20b62db86297f7cdc", 2 => { use std::os::unix::fs::symlink; let (cfg, _dir) = storage_config_with_temp_dir(); drop(NodeHandle::new(cfg.clone())); let victim = cfg.data_dir().join("quarantine-symlink-victim"); fs::write(&victim, b"victim").expect("write symlink victim"); let link = moderation_quarantine_object_store_root(cfg.data_dir()).join("orphan-link.to"); symlink(&victim, &link).expect("create object-store symlink"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "moderation quarantine object store", .. }) )); assert_eq!(fs::read(victim).expect("victim remains intact"), b"victim"); });
 
-        let snapshot = handle
-            .export_moderation_screening_snapshot()
-            .expect("export moderation screening snapshot");
-        assert_eq!(snapshot.screening_records, vec![outcome.record]);
-        assert_eq!(snapshot.quarantine_records, vec![quarantine]);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0061, "lib.rs", "moderation_snapshot_restore_rejects_dangling_cross_checkpoint_references", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dd46ea5c32929623e405776ee7410b3d20378d6e933c25868aca538a62d3df9e", "c88193c2d60f754d2f4f0a5a581ef0e9d025df4a8a2ba331820f207f0ea07493", "42d60f1c449c1faf793efd3c0f4dea1c7a79d73262f5da374d9240cfc4b5f794", 4 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let handle = node_with_test_quarantine_key_wrapper(cfg); seed_moderation_evidence_viewer_activity( &handle, "cid:bafy-cross-checkpoint-refs", b"cross-checkpoint reference fixture", 1_800_000_100_000, 1_800_000_200_000, &[], ); let screening_before = handle .export_moderation_screening_snapshot() .expect("export moderation screening snapshot"); let objects_before = handle .export_moderation_quarantine_object_snapshot() .expect("export moderation quarantine object snapshot"); let screening_error = handle .restore_moderation_screening_snapshot(ModerationScreeningSnapshot::default()) .expect_err("referenced quarantine cannot be removed"); assert!(matches!( screening_error, ModerationScreeningError::InvalidSnapshot { .. } )); assert_eq!( handle .export_moderation_screening_snapshot() .expect("export moderation screening snapshot"), screening_before ); let object_error = handle .restore_moderation_quarantine_object_snapshot( ModerationQuarantineObjectSnapshot::default(), ) .expect_err("viewer-referenced object cannot be removed"); assert!(matches!( object_error, ModerationQuarantineObjectError::InvalidSnapshot { .. } )); assert_eq!( handle .export_moderation_quarantine_object_snapshot() .expect("export moderation quarantine object snapshot"), objects_before ); });
 
-    #[test]
-    fn moderation_screening_pass_does_not_create_quarantine_record() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0062, "lib.rs", "moderation_evidence_viewer_session_access_persists_and_reloads", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3747ae8b2c0e3993ab655debbc445cce779b1187376ebc5111fc6d6a1408b217", "91c011d2acd0a9e73ed2c5af36b3d9f1ea584a40467e97cd8ef3dd8ea89de45f", "f61d76d931026eda033b8fdceba6f8eb9452e0a1f0c1f1007825d96b3c369795", 12 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"payload-free evidence viewer audit fixture".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-evidence-viewer", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let source = node_with_test_quarantine_key_wrapper(cfg.clone()); let outcome = source .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let object = source .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload: payload.clone(), captured_at_unix: 1_800_000_090, content_type: Some("application/octet-stream".to_string()), notes: None, }) .expect("store quarantine object"); let session = source .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_000_000, 1_800_000_300_000, )) .expect("create viewer session"); assert_eq!(session.quarantine_id, quarantine_id); assert_eq!(session.object_id, object.object_id); assert_eq!(session.evidence_digest, *blake3::hash(&payload).as_bytes()); assert_eq!(session.viewer_role, "juror"); assert_eq!( session.session_id.as_slice(), &session.session_manifest_digest[..16] ); let access = source .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_010_000, )) .expect("record viewer access"); assert_eq!(access.sequence, 1); assert_eq!(access.session_id, session.session_id); assert_eq!(access.quarantine_id, quarantine_id); assert_eq!(access.kind, ModerationEvidenceViewerAccessKind::Viewed); let checkpoint_path = moderation_evidence_viewer_checkpoint_path(cfg.data_dir()); assert!( checkpoint_path.exists(), "evidence viewer checkpoint must persist when storage is enabled" ); drop(source); let restored = node_with_test_quarantine_key_wrapper(cfg); let snapshot = restored .export_moderation_evidence_viewer_snapshot() .expect("export restored evidence viewer snapshot"); assert_eq!(snapshot.sessions, vec![session]); assert_eq!(snapshot.access_events, vec![access]); });
 
-        let outcome = handle
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-pass",
-                ModerationScreeningVerdict::Pass,
-            ))
-            .expect("record pass result");
-        assert!(outcome.quarantine.is_none());
-        let snapshot = handle
-            .export_moderation_screening_snapshot()
-            .expect("export moderation screening snapshot");
-        assert_eq!(snapshot.screening_records, vec![outcome.record]);
-        assert!(snapshot.quarantine_records.is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0063, "lib.rs", "moderation_evidence_viewer_session_rejects_missing_object_and_payload_material", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "adaaf5c4aced83ae5880a62c6be0fb7b7b1cd24d13010e53fe276366977c6313", "fd03e431a0cddf8b1894994c870e126fcadf4db67184dd59ee57d73455479c4b", "d1d0534b8f87d50c8bc2f824b20fdbf6a58ced27c14a5b52e495baf47e5cdcfa", 2 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"evidence viewer missing object fixture".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-evidence-viewer-missing", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg); let outcome = handle .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let err = handle .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_000_000, 1_800_000_300_000, )) .expect_err("missing object rejected"); assert!(matches!( err, ModerationEvidenceViewerError::MissingObject { .. } )); handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_091, content_type: None, notes: None, }) .expect("store quarantine object"); let mut unsafe_input = moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_000_000, 1_800_000_300_000, ); unsafe_input.raw_evidence_included = true; let err = handle .create_moderation_evidence_viewer_session(unsafe_input) .expect_err("raw evidence marker rejected"); assert!(matches!( err, ModerationEvidenceViewerError::PayloadSafetyViolation { .. } )); });
 
-    #[test]
-    fn moderation_screening_checkpoint_persists_and_reloads_snapshot() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let source = NodeHandle::new(cfg.clone());
-        let quarantine_outcome = source
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-quarantine",
-                ModerationScreeningVerdict::Quarantine,
-            ))
-            .expect("record quarantine result");
-        let pass_outcome = source
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-pass",
-                ModerationScreeningVerdict::Pass,
-            ))
-            .expect("record pass result");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0064, "lib.rs", "moderation_evidence_viewer_access_rejects_expiry_and_tampered_snapshot", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2dfb326acb20f01e0634365303f52bc268a4c492317296be0a556024cf9dcb65", "f349fe7a487b13a117e2b0dfe72c53e87bedaeaf404731cbce3bd3c27edaab2a", "ea80520f100367c34446c6228ff480d3ab976d357b4dec4a68d0b2d6de432c8c", 3 => { let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"evidence viewer expired access fixture".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-evidence-viewer-expired", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg); let outcome = handle .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_092, content_type: None, notes: None, }) .expect("store quarantine object"); let session = handle .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_000_000, 1_800_000_300_000, )) .expect("create viewer session"); let err = handle .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_300_000, )) .expect_err("expired normal access rejected"); assert!(matches!( err, ModerationEvidenceViewerError::ExpiredSession { .. } )); let expiry_event = handle .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::SessionExpired, 1_800_000_300_000, )) .expect("record session expiry anomaly"); assert_eq!( expiry_event.kind, ModerationEvidenceViewerAccessKind::SessionExpired ); let mut tampered = handle .export_moderation_evidence_viewer_snapshot() .expect("export moderation evidence viewer snapshot"); tampered.sessions[0].evidence_digest = [0x44; 32]; let err = handle .restore_moderation_evidence_viewer_snapshot(tampered) .expect_err("tampered evidence digest rejected"); assert!(matches!( err, ModerationEvidenceViewerError::InvalidSnapshot { .. } )); });
 
-        let checkpoint_path = moderation_screening_checkpoint_path(cfg.data_dir());
-        let checkpoint_bytes = fs::read(&checkpoint_path).expect("read screening checkpoint");
-        let checkpoint: ModerationScreeningSnapshot =
-            norito::decode_from_bytes(&checkpoint_bytes).expect("decode screening checkpoint");
-        assert_eq!(checkpoint.screening_records.len(), 2);
-        assert_eq!(checkpoint.quarantine_records.len(), 1);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0065, "lib.rs", "moderation_evidence_viewer_audit_report_records_transparency_source_entry", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b514f8e9300ea60f28033f62cc12d19f15d57c1a2fe48cd0f242d40d08955d82", "b556010a39cdc1f05378663cbbde8984069660caa06748541cc3de645c983de0", "084c6f096bf8535fe6b371cd5d7f0026923c240a622f7ef8a564f5784798b7b0", 13 => { use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1; let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let payload = b"evidence viewer audit report fixture".to_vec(); let mut screening = moderation_screening_input_fixture( "cid:bafy-evidence-viewer-report", ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); let handle = node_with_test_quarantine_key_wrapper(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let outcome = handle .record_moderation_screening_result(screening) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_093, content_type: None, notes: None, }) .expect("store quarantine object"); let session = handle .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_000_000, 1_800_000_300_000, )) .expect("create viewer session"); let mut seeked = moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::Seeked, 1_800_000_020_000, ); seeked.request_digest = [0xD8; 32]; handle .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_010_000, )) .expect("record viewer access"); handle .record_moderation_evidence_viewer_access(seeked) .expect("record seek access"); let result = handle .record_moderation_evidence_viewer_audit_report( moderation_evidence_viewer_audit_report_input( 1_800_000_000, 1_800_086_400, 1_800_086_401, ), ) .expect("record audit report"); assert_eq!(result.report.session_count, 1); assert_eq!(result.report.logged_session_count, 1); assert_eq!(result.report.access_event_count, 2); assert_eq!( result .report .access_kind_counts .iter() .map(|count| (count.kind.as_str(), count.count)) .collect::<Vec<_>>(), vec![("seeked", 1), ("viewed", 1)] ); assert_eq!( result.source_entry.kind, ModerationLedgerEntryKindV1::EvidenceAccess ); assert_eq!(result.source_entry.occurred_at_unix, 1_800_086_399); assert_eq!(handle.transparency_ledger_source_entry_count(), 1); assert!( result .source_entry .metadata .iter() .any(|item| item.key == "viewer_accounts_included" && item.value == "false") ); assert!( result .source_entry .metadata .iter() .all(|item| !item.value.contains("juror-1@moderation")) ); handle .record_moderation_evidence_viewer_audit_report( moderation_evidence_viewer_audit_report_input( 1_800_000_000, 1_800_086_400, 1_800_086_401, ), ) .expect("duplicate report export is idempotent"); assert_eq!(handle.transparency_ledger_source_entry_count(), 1); let publication = handle .publish_transparency_ledger_cycle_from_source_entries( *b"cycle-evrpt00001", 1_800_000_000, 1_800_086_402, 1_800_086_403, None, ) .expect("publish evidence viewer report source cycle"); assert_eq!(publication.block.entry_count, 1); assert_eq!( publication.proofs[0].entry.kind, ModerationLedgerEntryKindV1::EvidenceAccess ); let published = publisher.take(); assert_eq!(published.len(), 1); });
 
-        drop(source);
-        let restored = NodeHandle::new(cfg);
-        let restored_snapshot = restored
-            .export_moderation_screening_snapshot()
-            .expect("export restored screening snapshot");
-        let mut expected_records = vec![quarantine_outcome.record, pass_outcome.record];
-        expected_records.sort_by_key(|record| record.record_id);
-        assert_eq!(
-            restored_snapshot,
-            ModerationScreeningSnapshot {
-                screening_records: expected_records,
-                quarantine_records: vec![quarantine_outcome.quarantine.expect("quarantine")],
-                authenticated_admissions: Vec::new(),
-            }
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0066, "lib.rs", "moderation_evidence_viewer_audit_report_publish_due_publishes_and_is_idempotent", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "401d5ec9860bbc99d49cfda1a449419b4ef5b4b08d45965345537cdb7f61e72d", "ec0dd72a40a87c4dcde504776707b8424536c8e55a8e932f985a662e8dd9b2d2", "9aba4eda740b7336c039166fae14a0a8102e88e1c8ddd618202289862e4ed7be", 16 => { use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1; let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let handle = node_with_test_quarantine_key_wrapper(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); seed_moderation_evidence_viewer_activity( &handle, "cid:bafy-evidence-viewer-due-report", b"evidence viewer due report fixture", 1_800_000_000_000, 1_800_000_060_000, &[ ( ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_010_000, ), ( ModerationEvidenceViewerAccessKind::DownloadAttempted, 1_800_000_020_000, ), ], ); let schedule = PrivacyAggregateScheduleConfig { first_cycle_start_unix: 1_800_000_000, cycle_seconds: 100, publish_delay_seconds: 10, }; let outcome = handle .publish_due_moderation_evidence_viewer_audit_report( 1_800_000_110, schedule, "local-daily".to_string(), Some([0xF7; 32]), None, ) .expect("publish due evidence-viewer report"); let ModerationEvidenceViewerAuditScheduleOutcome::Published { window, report, source_entry, publication, } = outcome else { panic!("expected published evidence-viewer audit report"); }; assert_eq!(window.cycle_start_unix, 1_800_000_000); assert_eq!(window.cycle_end_unix, 1_800_000_100); assert_eq!(window.due_at_unix, 1_800_000_110); assert_eq!(report.session_count, 1); assert_eq!(report.logged_session_count, 1); assert_eq!(report.access_event_count, 2); assert_eq!( source_entry.kind, ModerationLedgerEntryKindV1::EvidenceAccess ); assert_eq!(source_entry.occurred_at_unix, 1_800_000_099); assert_eq!(publication.block.entry_count, 1); assert_eq!(publication.proofs.len(), 1); assert_eq!( publication.proofs[0].entry.kind, ModerationLedgerEntryKindV1::EvidenceAccess ); assert_eq!(handle.transparency_ledger_source_entry_count(), 0); assert_eq!(publisher.take().len(), 1); let repeat = handle .publish_due_moderation_evidence_viewer_audit_report( 1_800_000_110, schedule, "local-daily".to_string(), Some([0xF7; 32]), None, ) .expect("repeat due evidence-viewer report"); assert!(matches!( repeat, ModerationEvidenceViewerAuditScheduleOutcome::AlreadyPublished { .. } )); assert_eq!(handle.transparency_ledger_source_entry_count(), 0); assert_eq!(publisher.take().len(), 0); });
 
-    #[test]
-    fn moderation_quarantine_review_and_release_updates_checkpoint() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let source = NodeHandle::new(cfg.clone());
-        let outcome = source
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-review-release",
-                ModerationScreeningVerdict::Quarantine,
-            ))
-            .expect("record quarantine result");
-        let quarantine_id = outcome
-            .quarantine
-            .as_ref()
-            .expect("quarantine record")
-            .quarantine_id;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0067, "lib.rs", "moderation_evidence_viewer_audit_report_publish_due_configured_uses_storage_config", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c701bce8b21becc786959f9ea9771e2c37aca87c0543a43f578fd1feff3a37ef", "95a64e832cf6bde1ba00108d6488406d11565ad56a179d8dfddbb362ae3db4fe", "259eac18d050e074c3084aaa2d5de3cb6faf1e961d8c1bb0d95b0147601c3479", 7 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let schedule = PrivacyAggregateScheduleConfig { first_cycle_start_unix: 1_800_000_000, cycle_seconds: 100, publish_delay_seconds: 10, }; let cfg = StorageConfig::builder() .enabled(true) .data_dir(root.join("storage")) .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config())) .evidence_viewer_audit_schedule(Some(schedule)) .build(); let handle = node_with_test_quarantine_key_wrapper(cfg); assert_eq!( handle.configured_evidence_viewer_audit_schedule(), Some(schedule) ); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); seed_moderation_evidence_viewer_activity( &handle, "cid:bafy-evidence-viewer-configured-due-report", b"configured evidence viewer due report fixture", 1_800_000_000_000, 1_800_000_060_000, &[( ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_010_000, )], ); let outcome = handle .publish_due_configured_moderation_evidence_viewer_audit_report( 1_800_000_110, "local-daily".to_string(), Some([0xF7; 32]), None, ) .expect("publish configured due evidence-viewer report"); let ModerationEvidenceViewerAuditScheduleOutcome::Published { window, report, publication, .. } = outcome else { panic!("expected configured published evidence-viewer audit report"); }; assert_eq!(window.cycle_start_unix, 1_800_000_000); assert_eq!(window.cycle_end_unix, 1_800_000_100); assert_eq!(report.session_count, 1); assert_eq!(report.access_event_count, 1); assert_eq!(publication.block.entry_count, 1); assert_eq!(publisher.take().len(), 1); });
 
-        let reviewed = source
-            .review_moderation_quarantine_record(moderation_quarantine_review_input(quarantine_id))
-            .expect("review quarantine record");
-        assert_eq!(reviewed.state, ModerationQuarantineState::Reviewed);
-        assert_eq!(reviewed.reviewed_at_unix, Some(1_800_000_060));
-        assert_eq!(reviewed.reviewed_by.as_deref(), Some("operator@moderation"));
-        assert!(reviewed.released_at_unix.is_none());
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0068, "lib.rs", "moderation_evidence_viewer_audit_report_publish_due_configured_skips_when_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "536343ff183001d1b2b105d674b1c29c917ffcac744fc78ff02a667d51e8dc7a", "de796f12c56e8ef982bad91f4b15b52f059acab458581864b43730d8789fade7", "92cd91501f946a7d32fcf61f8650bee81b6129e77e3ace442e9c4f411b9a0666", 2 => { let cfg = StorageConfig::builder() .enabled(false) .evidence_viewer_audit_schedule(None) .build(); let handle = NodeHandle::new(cfg); assert_eq!(handle.configured_evidence_viewer_audit_schedule(), None); let outcome = handle .publish_due_configured_moderation_evidence_viewer_audit_report( 1_800_000_110, "local-daily".to_string(), None, None, ) .expect("disabled configured evidence-viewer report"); assert_eq!( outcome, ModerationEvidenceViewerAuditScheduleOutcome::Disabled ); });
 
-        let released = source
-            .release_moderation_quarantine_record(moderation_quarantine_release_input(
-                quarantine_id,
-            ))
-            .expect("release quarantine record");
-        assert_eq!(released.state, ModerationQuarantineState::Released);
-        assert_eq!(released.reviewed_at_unix, Some(1_800_000_060));
-        assert_eq!(released.released_at_unix, Some(1_800_000_070));
-        assert_eq!(
-            released.release_authority.as_deref(),
-            Some("release-authority@moderation")
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0069, "lib.rs", "moderation_evidence_viewer_audit_report_publish_due_reports_empty_and_bad_schedules", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b2daadadf1b89c23053bd866e804411bfba104ed159de81a3717272e99cb70f", "4ff2372e021233cb86a62ba0d0851a81759dafd271d85e3f3274e171eebab28e", "29f43f028c6d418e285ff9e7d093acec7a3e192880d38ea3a39eba391bd8cef1", 3 => { let cfg = StorageConfig::builder().enabled(false).build(); let empty = NodeHandle::new(cfg); let schedule = PrivacyAggregateScheduleConfig { first_cycle_start_unix: 1_800_000_000, cycle_seconds: 100, publish_delay_seconds: 10, }; let outcome = empty .publish_due_moderation_evidence_viewer_audit_report( 1_800_000_110, schedule, "local-daily".to_string(), None, None, ) .expect("empty due check"); assert!(matches!( outcome, ModerationEvidenceViewerAuditScheduleOutcome::NoSourceEvents { .. } )); let err = empty .publish_due_moderation_evidence_viewer_audit_report( 1_800_000_110, PrivacyAggregateScheduleConfig { first_cycle_start_unix: 1_800_000_000, cycle_seconds: 0, publish_delay_seconds: 10, }, "local-daily".to_string(), None, None, ) .expect_err("zero cycle rejected"); assert!(err.to_string().contains("evidence viewer audit schedule")); let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider(); let handle = node_with_test_quarantine_key_wrapper(cfg); seed_moderation_evidence_viewer_activity( &handle, "cid:bafy-evidence-viewer-oversized-due-report", b"evidence viewer oversized due report fixture", 1_800_000_000_000, 1_800_000_060_000, &[( ModerationEvidenceViewerAccessKind::Viewed, 1_800_000_010_000, )], ); let oversized = PrivacyAggregateScheduleConfig { first_cycle_start_unix: 1_799_992_033, cycle_seconds: 86_401, publish_delay_seconds: 1, }; let due_at_unix = oversized .event_window(1_800_000_010) .expect("oversized event window") .due_at_unix; let err = handle .publish_due_moderation_evidence_viewer_audit_report( due_at_unix, oversized, "local-daily".to_string(), None, None, ) .expect_err("oversized report window rejected"); assert!( err.to_string() .contains("record evidence viewer audit report") ); });
 
-        drop(source);
-        let restored = NodeHandle::new(cfg);
-        let snapshot = restored
-            .export_moderation_screening_snapshot()
-            .expect("export restored screening snapshot");
-        assert_eq!(snapshot.screening_records, vec![outcome.record]);
-        assert_eq!(snapshot.quarantine_records, vec![released]);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0070, "lib.rs", "moderation_evidence_viewer_audit_report_rejects_unsafe_and_tampered_inputs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b40094b8711d638284eddfc75c7302a857fa038c46035204814b95121a88d020", "e8b043da0a4c967691d57c72501d2a1ee68ee3524bbbab576ed6278afe65cdae", "60bebaf4c715f1d67220f5beb218411f652eb09acde27d6842ebbb8ca29404b8", 3 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let mut unsafe_input = moderation_evidence_viewer_audit_report_input( 1_800_000_000, 1_800_086_400, 1_800_086_401, ); unsafe_input.viewer_accounts_included = true; let err = handle .build_moderation_evidence_viewer_audit_report(unsafe_input) .expect_err("viewer account export rejected"); assert!(matches!( err, ModerationEvidenceViewerError::PayloadSafetyViolation { .. } )); let err = handle .build_moderation_evidence_viewer_audit_report( moderation_evidence_viewer_audit_report_input( 1_800_000_000, 1_800_172_801, 1_800_172_802, ), ) .expect_err("oversized report window rejected"); assert!(matches!( err, ModerationEvidenceViewerError::InvalidInput { .. } )); let mut report = handle .build_moderation_evidence_viewer_audit_report( moderation_evidence_viewer_audit_report_input( 1_800_000_000, 1_800_086_400, 1_800_086_401, ), ) .expect("empty report is valid"); report.access_event_count = 1; assert!( moderation_evidence_viewer_audit_report_source_entry(&report) .expect_err("tampered report rejected") .to_string() .contains("access-kind counts do not sum") ); });
 
-    #[test]
-    fn moderation_quarantine_object_store_persists_encrypted_payload_and_reloads() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"quarantine payload bytes retained for operator review".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-store",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let source = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let outcome = source
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0071, "lib.rs", "moderation_quarantine_release_requires_review", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cab88f3fc0cfc8b0fa158259bccf7a51bec9eba2338ca5afcc21d1c311b9d313", "eb5c28bf68f29efcf518dc059925c6104229a8d7add8f9468b5f315d2dec68cc", "9fe6b0e0c2509e1bcec6b5870b7cb3669da129a7a65415ef711761794b40b998", 2 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let outcome = handle .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-release-before-review", ModerationScreeningVerdict::Quarantine, )) .expect("record quarantine result"); let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id; let err = handle .release_moderation_quarantine_record(moderation_quarantine_release_input( quarantine_id, )) .expect_err("release before review rejected"); assert!(matches!( err, ModerationScreeningError::InvalidTransition { .. } )); assert_eq!( handle .export_moderation_screening_snapshot() .expect("export moderation screening snapshot") .quarantine_records .first() .map(|record| record.state), Some(ModerationQuarantineState::PendingReview) ); });
 
-        let record = source
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload: payload.clone(),
-                captured_at_unix: 1_800_000_080,
-                content_type: Some("application/octet-stream".to_string()),
-                notes: None,
-            })
-            .expect("store quarantine object");
-        assert_eq!(record.payload_digest, *blake3::hash(&payload).as_bytes());
-        assert_eq!(record.payload_len, payload.len() as u64);
-        assert_eq!(record.notes, None);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0072, "lib.rs", "moderation_screening_restore_rejects_tampered_digest", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "79f27b5c4159d169a213851e196e22025030559fe964358ad70ac57b083db16a", "d50be64e3e089586c28b2a27ed12cc90a6cb9b0d0981113b4370de479276d3f3", "45f26bf4cdd49d36a5930b326845f8cdad197b477634d6d4b3d76c2c1de30cda", 1 => { let cfg = StorageConfig::builder().enabled(false).build(); let handle = NodeHandle::new(cfg); let outcome = handle .record_moderation_screening_result(moderation_screening_input_fixture( "cid:bafy-tamper", ModerationScreeningVerdict::Quarantine, )) .expect("record screening result"); let mut tampered = outcome.record; tampered.record_digest[0] ^= 0xFF; let err = handle .restore_moderation_screening_snapshot(ModerationScreeningSnapshot { screening_records: vec![tampered], quarantine_records: Vec::new(), authenticated_admissions: Vec::new(), }) .expect_err("tampered digest rejected"); assert!(matches!( err, ModerationScreeningError::InvalidSnapshot { .. } )); });
 
-        let envelope_path =
-            moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path);
-        let envelope_bytes = fs::read(&envelope_path).expect("read encrypted envelope");
-        let envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&envelope_bytes).expect("decode encrypted envelope");
-        assert_eq!(envelope.wrapping_key_id, "kms:test/quarantine-v1");
-        assert!(!envelope.wrapped_dek.is_empty());
-        assert!(!envelope.chunks.is_empty());
-        assert!(
-            !moderation_quarantine_object_store_root(cfg.data_dir())
-                .join("local-seal.key")
-                .exists(),
-            "runtime wrapping keys must never be persisted in the object store"
-        );
-        assert!(
-            !envelope_bytes
-                .windows(payload.len())
-                .any(|window| window == payload.as_slice()),
-            "encrypted object envelope must not contain plaintext payload bytes"
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0073, "lib.rs", "manifest_metadata_resolves_by_digest", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc806074925eda1e5d3a620d2bd97a2e528d91bea36ec4d8740be09f8772cfe7", "00a34f2f565ac3aa1891a2f148b87acb0d4e6620099a6a050e0e463a0ab2b7fc", "4ad8f59791bbe1dffe5da57e5f0866290ba6ad0e5e89f3420caa0ea553ee6c53", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let payload = b"digest-lookup-fixture"; let plan = CarBuildPlan::single_file(payload).expect("plan"); let manifest = manifest_builder_for_plan(payload, &plan) .pin_policy(PinPolicy::default()) .build() .expect("manifest"); let mut reader = payload.as_slice(); let manifest_id = handle .ingest_manifest(&manifest, &plan, &mut reader) .expect("ingest manifest"); let manifest_digest: [u8; 32] = manifest.digest().expect("manifest digest").into(); let by_id = handle .manifest_metadata(&manifest_id) .expect("lookup by id"); let by_digest = handle .manifest_metadata_by_digest(&manifest_digest) .expect("lookup by digest"); assert_eq!(by_digest.manifest_id(), manifest_id); assert_eq!(by_digest.manifest_digest(), &manifest_digest); assert_eq!(by_id.manifest_digest(), by_digest.manifest_digest()); });
 
-        let decrypted = source
-            .read_moderation_quarantine_object(quarantine_id)
-            .expect("read quarantine object");
-        assert_eq!(decrypted.record, record);
-        assert_eq!(decrypted.payload, payload);
-        let replay = source
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload: decrypted.payload.clone(),
-                captured_at_unix: 1_800_000_080,
-                content_type: Some("application/octet-stream".to_owned()),
-                notes: None,
-            })
-            .expect("idempotently replay quarantine object store");
-        assert_eq!(replay, record);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0074, "lib.rs", "moderation_state_limit_allows_boundary_replays_and_existing_updates", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1a9c704cc2aedc2d6db3ced39b0dcd30b07aa02a3dacd41eacd2cd906569f83d", "00f1cee32bd5429f65cb71d74211add3275d6ae8f03d1b761a003a4df2a53523", "efcde55546ed5af0ada7ea08e4bff973435feba99b174393d40d72d5e6ae8e80", 6 => { let cfg = StorageConfig::builder() .enabled(false) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024)) .build(); let handle = NodeHandle::new(cfg); let repro = moderation_repro_manifest_fixture(0x11, 0x31); let admitted = handle .admit_moderation_repro_manifest(repro.clone()) .expect("admit repro at boundary"); assert_eq!( handle .admit_moderation_repro_manifest(repro) .expect("replay repro at capacity"), admitted ); assert!(matches!( handle .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x12, 0x32,)) .expect_err("new repro above capacity must fail"), ModerationModelRegistryError::ResourceExhausted { resource: "reproducibility_manifests", limit: 1 } )); let corpus = adversarial_corpus_manifest_fixture(); let admitted = handle .admit_moderation_corpus_manifest(corpus.clone()) .expect("admit corpus at boundary"); assert_eq!( handle .admit_moderation_corpus_manifest(corpus.clone()) .expect("replay corpus at capacity"), admitted ); let mut second_corpus = corpus; second_corpus.issued_at_unix += 1; assert!(matches!( handle .admit_moderation_corpus_manifest(second_corpus) .expect_err("new corpus above capacity must fail"), ModerationModelRegistryError::ResourceExhausted { resource: "adversarial_corpora", limit: 1 } )); let screening = moderation_screening_input_fixture( "limit-subject", ModerationScreeningVerdict::Quarantine, ); let first = handle .record_moderation_screening_result(screening.clone()) .expect("record screening at boundary"); assert_eq!( handle .record_moderation_screening_result(screening) .expect("replay screening at capacity") .record, first.record ); let quarantine_id = first .quarantine .expect("quarantine at boundary") .quarantine_id; handle .review_moderation_quarantine_record(moderation_quarantine_review_input(quarantine_id)) .expect("review existing quarantine at capacity"); handle .release_moderation_quarantine_record(moderation_quarantine_release_input( quarantine_id, )) .expect("release existing quarantine at capacity"); assert!(matches!( handle .record_moderation_screening_result(moderation_screening_input_fixture( "second-subject", ModerationScreeningVerdict::Pass, )) .expect_err("new screening above capacity must fail"), ModerationScreeningError::ResourceExhausted { resource: "screening_records", limit: 1 } )); });
 
-        let index_path = moderation_quarantine_object_index_path(cfg.data_dir());
-        let index_bytes = fs::read(&index_path).expect("read object index");
-        let index: ModerationQuarantineObjectSnapshot =
-            norito::decode_from_bytes(&index_bytes).expect("decode object index");
-        assert_eq!(index.objects, vec![record.clone()]);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0075, "lib.rs", "moderation_object_viewer_limits_and_checkpoints_survive_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b7d0114cdf11316b8245d94ff5cadac1fe2afcaa7707776f703eab057fa5c69", "14012a7943bc8febfdb577e6d3c7108051847b7ffd83a3f917514d803ee9c58f", "4c971ae2721739f7990759a4f12a1deb847a61b6cced08b78947fc0f8de541fd", 11 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config())) .runtime_retention(RuntimeRetentionPolicy::new(2, 2, 2 * 1024 * 1024)) .build(); let handle = node_with_test_quarantine_key_wrapper(cfg.clone()); let mut sessions = Vec::new(); let mut session_inputs = Vec::new(); for index in 0_u8..2 { let payload = vec![index.saturating_add(1); 32]; let mut screening = moderation_screening_input_fixture( &format!("restart-viewer-{index}"), ModerationScreeningVerdict::Quarantine, ); screening.subject_digest = *blake3::hash(&payload).as_bytes(); screening.evidence_digest = Some([0xE1_u8.saturating_add(index); 32]); let quarantine_id = handle .record_moderation_screening_result(screening) .expect("record screening at boundary") .quarantine .expect("quarantine record") .quarantine_id; handle .store_moderation_quarantine_object(ModerationQuarantineObjectInput { quarantine_id, payload, captured_at_unix: 1_800_000_100 + u64::from(index), content_type: None, notes: None, }) .expect("store object at boundary"); let input = moderation_evidence_viewer_session_input( quarantine_id, 1_800_000_100_000 + u64::from(index) * 1_000, 1_800_000_200_000 + u64::from(index) * 1_000, ); let session = handle .create_moderation_evidence_viewer_session(input.clone()) .expect("create session at boundary"); let mut access = moderation_evidence_viewer_access_input( session.session_id, ModerationEvidenceViewerAccessKind::Viewed, input.issued_at_unix_ms + 1, ); access.request_digest = [0xD7_u8.saturating_add(index); 32]; handle .record_moderation_evidence_viewer_access(access) .expect("record access at boundary"); sessions.push(session); session_inputs.push(input); } assert_eq!( handle .create_moderation_evidence_viewer_session(session_inputs[0].clone()) .expect("replay session at capacity"), sessions[0] ); let mut third_session = session_inputs[0].clone(); third_session.session_nonce_digest = [0xF1; 32]; assert!(matches!( handle .create_moderation_evidence_viewer_session(third_session) .expect_err("new session above capacity must fail"), ModerationEvidenceViewerError::ResourceExhausted { resource: "evidence_viewer_sessions", limit: 2 } )); assert!(matches!( handle .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input( sessions[0].session_id, ModerationEvidenceViewerAccessKind::Seeked, session_inputs[0].issued_at_unix_ms + 2, ),) .expect_err("new access event above capacity must fail"), ModerationEvidenceViewerError::ResourceExhausted { resource: "evidence_viewer_access_events", limit: 2 } )); let objects = handle .export_moderation_quarantine_object_snapshot() .expect("export moderation quarantine object snapshot"); let viewer = handle .export_moderation_evidence_viewer_snapshot() .expect("export moderation evidence viewer snapshot"); assert_eq!(objects.objects.len(), 2); assert_eq!(viewer.sessions.len(), 2); assert_eq!(viewer.access_events.len(), 2); drop(handle); let restored = node_with_test_quarantine_key_wrapper(cfg); let screening = restored .export_moderation_screening_snapshot() .expect("export restored moderation screening snapshot"); let objects = restored .export_moderation_quarantine_object_snapshot() .expect("export restored moderation quarantine object snapshot"); let viewer = restored .export_moderation_evidence_viewer_snapshot() .expect("export restored moderation evidence viewer snapshot"); assert_eq!(screening.screening_records.len(), 2); assert_eq!(objects.objects.len(), 2); assert_eq!(viewer.sessions.len(), 2); assert_eq!(viewer.access_events.len(), 2); assert_eq!( restored .create_moderation_evidence_viewer_session(session_inputs[0].clone()) .expect("replay restored session at capacity"), sessions[0] ); });
 
-        drop(source);
-        let restored = node_with_test_quarantine_key_wrapper(cfg);
-        assert_eq!(
-            restored
-                .export_moderation_quarantine_object_snapshot()
-                .expect("export restored object index")
-                .objects,
-            vec![record.clone()]
-        );
-        let restored_payload = restored
-            .read_moderation_quarantine_object(quarantine_id)
-            .expect("read restored object");
-        assert_eq!(restored_payload.record, record);
-        assert_eq!(restored_payload.payload, payload);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0076, "lib.rs", "publish_reputation_snapshot_updates_cache_and_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f4bcc9ec72c208c634d5442d4e0408bbbb37f7702deba836a9c8c788129ec2b", "4ff5b55577ffe267c59ab1143bcc2f9e84045f97b42e2a8d99c9af94346d2cc3", "2c2ef7c85f8fa7b9d2cc5653dab0a9cf3188bf2062a0b51b51a4c2aef7329105", 15 => { let (cfg, _dir) = storage_config_with_reputation_policy(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let envelope = signed_reputation_snapshot_fixture(); let snapshot = envelope.snapshot.clone(); let expected = envelope .canonical_bytes() .expect("encode signed reputation snapshot"); let mut event_receiver = handle.subscribe_reputation_events(); handle .publish_signed_reputation_snapshot(envelope.clone()) .expect("publish signed reputation snapshot"); let published = publisher.take(); assert_eq!(published, vec![expected]); let cached = handle .latest_reputation_snapshot() .expect("latest reputation snapshot"); assert_eq!(cached.snapshot_id, snapshot.snapshot_id); assert_eq!(cached.merkle_root, snapshot.merkle_root); let historical = handle .reputation_snapshot(snapshot.snapshot_id) .expect("historical reputation snapshot"); assert_eq!(historical.snapshot_id, snapshot.snapshot_id); assert_eq!(historical.merkle_root, snapshot.merkle_root); assert_eq!( handle.latest_signed_reputation_snapshot(), Some(envelope.clone()) ); assert_eq!( handle.signed_reputation_snapshot(snapshot.snapshot_id), Some(envelope) ); let events = handle.reputation_events_since(None, 10); assert_eq!(events.len(), 1); assert_eq!(events[0].sequence, 1); assert_eq!(events[0].snapshot_id, snapshot.snapshot_id); assert_eq!(events[0].merkle_root, snapshot.merkle_root); assert_eq!(handle.latest_reputation_event_sequence(), Some(1)); let live_event = event_receiver .try_recv() .expect("live reputation event broadcast"); assert_eq!(live_event.sequence, 1); assert_eq!(live_event.snapshot_id, snapshot.snapshot_id); assert!(handle.reputation_events_since(Some(1), 10).is_empty()); });
 
-    #[test]
-    fn moderation_quarantine_range_and_dek_rewrap_survive_restart() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload =
-            (0..(crate::moderation::MODERATION_QUARANTINE_OBJECT_CHUNK_BYTES_V1 as usize + 8_192))
-                .map(|index| (index % 251) as u8)
-                .collect::<Vec<_>>();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-range-rewrap",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let old_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> = Arc::new(
-            TestQuarantineKeyWrapper::single("kms:test/quarantine-old", 0x31),
-        );
-        let source =
-            NodeHandle::try_new_with_quarantine_key_wrapper(cfg.clone(), Arc::clone(&old_wrapper))
-                .expect("initialise with old wrapping key");
-        let quarantine_id = source
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result")
-            .quarantine
-            .expect("quarantine record")
-            .quarantine_id;
-        let record = source
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload: payload.clone(),
-                captured_at_unix: 1_800_000_085,
-                content_type: Some("application/octet-stream".to_owned()),
-                notes: None,
-            })
-            .expect("store multi-chunk object");
-        let range_start =
-            u64::from(crate::moderation::MODERATION_QUARANTINE_OBJECT_CHUNK_BYTES_V1 - 1_024);
-        let range_end = range_start + 4_096;
-        let range = source
-            .read_moderation_quarantine_object_range(quarantine_id, range_start, range_end)
-            .expect("read authenticated cross-chunk range");
-        assert_eq!(range.record, record);
-        assert_eq!(range.start, range_start);
-        assert_eq!(range.end, range_end);
-        assert_eq!(
-            range.payload,
-            payload[range_start as usize..range_end as usize]
-        );
-        assert!(matches!(
-            source
-                .read_moderation_quarantine_object_range(
-                    quarantine_id,
-                    range_end,
-                    record.payload_len + 1,
-                )
-                .expect_err("out-of-bounds range rejected"),
-            ModerationQuarantineObjectError::InvalidRange { .. }
-        ));
-        drop(source);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0077, "lib.rs", "signed_reputation_admission_fails_closed_without_policy_and_on_adversarial_envelopes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c6862dfad327462182c2cb3f35bdce325570f8058824ee444a9d802fd079eb48", "c33af581678869df5a276b7ddb42e0926871718dd038d816e4b491ffddbe4e48", "b0645d6c55955dae1982ec85f419d355ba35ba92c81e870359dff37bb2b9d5ed", 4 => { let (unconfigured, _dir) = storage_config_with_temp_dir(); let unconfigured_handle = NodeHandle::new(unconfigured); let error = unconfigured_handle .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture()) .expect_err("missing external policy must fail closed"); assert!(error.to_string().contains("no external trust policy")); assert!( unconfigured_handle .latest_signed_reputation_snapshot() .is_none() ); let (configured, _dir) = storage_config_with_reputation_policy(); let handle = NodeHandle::new(configured); let now = unix_now_secs(); let mut adversarial = Vec::new(); let mut bad_signature = signed_reputation_snapshot_fixture_with([0x51; 16], now, None); bad_signature.signatures[0].signature[0] ^= 0x80; adversarial.push(bad_signature); let mut wrong_policy = signed_reputation_snapshot_fixture_with([0x52; 16], now, None); wrong_policy.policy_digest[0] ^= 0x40; adversarial.push(wrong_policy); adversarial.push(signed_reputation_snapshot_fixture_with( [0x53; 16], now.saturating_sub(601), None, )); adversarial.push(signed_reputation_snapshot_fixture_with( [0x54; 16], now.saturating_add(60), None, )); let mut tampered_evidence = signed_reputation_snapshot_fixture_with([0x55; 16], now, None); tampered_evidence.scoring_evidence.provider_inputs[0] .metrics .por_success_bps -= 1; adversarial.push(tampered_evidence); let mut untrusted_signer = signed_reputation_snapshot_fixture_with([0x56; 16], now, None); untrusted_signer.signatures[0].signer_id = "attacker".to_owned(); adversarial.push(untrusted_signer); let mut no_quorum = signed_reputation_snapshot_fixture_with([0x57; 16], now, None); no_quorum.signatures.clear(); adversarial.push(no_quorum); for envelope in adversarial { handle .publish_signed_reputation_snapshot(envelope) .expect_err("adversarial signed envelope must be rejected"); assert!(handle.latest_reputation_snapshot().is_none()); assert_eq!(handle.pending_governance_publication_count(), 0); } });
 
-        let rotated_cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(cfg.data_dir().clone())
-            .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config_for(
-                TEST_ROTATED_QUARANTINE_KEY_PROVIDER_QUALIFICATION,
-            )))
-            .build();
-        let rotated_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> =
-            Arc::new(TestQuarantineKeyWrapper::rotated(
-                "kms:test/quarantine-old",
-                0x31,
-                "kms:test/quarantine-new",
-                0x52,
-            ));
-        assert!(matches!(
-            NodeHandle::try_new_with_quarantine_key_wrapper(
-                cfg.clone(),
-                Arc::clone(&rotated_wrapper),
-            ),
-            Err(NodeInitError::ModerationQuarantineKeyWrapperInvalid { .. })
-        ));
-        let rotated = NodeHandle::try_new_with_quarantine_key_wrapper(
-            rotated_cfg.clone(),
-            Arc::clone(&rotated_wrapper),
-        )
-        .expect("restart with rotation-capable wrapper");
-        let envelope_path =
-            moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path);
-        let before_bytes = fs::read(&envelope_path).expect("read pre-rotation envelope");
-        let before: crate::moderation::ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&before_bytes).expect("decode pre-rotation envelope");
-        assert_eq!(before.wrapping_key_id, "kms:test/quarantine-old");
-        assert_eq!(
-            rotated
-                .rewrap_moderation_quarantine_object_dek(quarantine_id)
-                .expect("rewrap object DEK"),
-            record
-        );
-        let after_bytes = fs::read(&envelope_path).expect("read rewrapped envelope");
-        let after: crate::moderation::ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&after_bytes).expect("decode rewrapped envelope");
-        assert_ne!(after_bytes, before_bytes);
-        assert_eq!(after.wrapping_key_id, "kms:test/quarantine-new");
-        assert_eq!(after.object_id, before.object_id);
-        assert_eq!(after.ciphertext_digest, before.ciphertext_digest);
-        assert_eq!(after.chunks, before.chunks);
-        assert_eq!(
-            rotated
-                .read_moderation_quarantine_object(quarantine_id)
-                .expect("read rewrapped object")
-                .payload,
-            payload
-        );
-        drop(rotated);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0078, "lib.rs", "reputation_trust_policy_loading_rejects_missing_noncanonical_and_unsafe_files", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4a360656b9d3ff7315952a07182e9a8e531637e4f09e300e15ec2253bbd4f8a3", "a34dc7fdf720c5ded5e5b127a4737fabfc28aad0e5e4df9ffd2c34a6173c79c9", "74c3ece5c94f894e480936ab37d100200311f4f738976b14729253b3ebf87c4c", 6 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let missing = root.join("missing-policy.to"); let missing_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(missing)) .build(); assert!(matches!( NodeHandle::try_new(missing_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); let malformed = root.join("malformed-policy.to"); write_local_checkpoint_atomic(&malformed, b"not canonical Norito") .expect("write malformed policy"); let malformed_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(malformed)) .build(); assert!(matches!( NodeHandle::try_new(malformed_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); let oversized = root.join("oversized-policy.to"); let oversized_bytes = vec![0_u8; MAX_REPUTATION_TRUST_POLICY_ENCODED_BYTES + 1]; write_local_checkpoint_atomic(&oversized, &oversized_bytes) .expect("write oversized policy"); let oversized_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(oversized)) .build(); assert!(matches!( NodeHandle::try_new(oversized_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); #[cfg(unix)] { use std::os::unix::fs::symlink; let target = root.join("valid-policy.to"); write_local_checkpoint_atomic( &target, &reputation_trust_policy_fixture() .canonical_bytes() .expect("encode valid policy"), ) .expect("write valid policy"); let symlink_path = root.join("policy-symlink.to"); symlink(&target, &symlink_path).expect("create policy symlink"); let symlink_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(symlink_path)) .build(); assert!(matches!( NodeHandle::try_new(symlink_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); let writable_path = root.join("writable-policy.to"); write_local_checkpoint_atomic( &writable_path, &reputation_trust_policy_fixture() .canonical_bytes() .expect("encode writable policy"), ) .expect("write policy before permission tamper"); fs::set_permissions(&writable_path, fs::Permissions::from_mode(0o666)) .expect("make policy writable by other users"); let writable_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(writable_path)) .build(); assert!(matches!( NodeHandle::try_new(writable_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); let hardlink_path = root.join("policy-hardlink.to"); fs::hard_link(&target, &hardlink_path).expect("create policy hard link"); let hardlink_config = StorageConfig::builder() .enabled(false) .reputation_trust_policy_path(Some(hardlink_path)) .build(); assert!(matches!( NodeHandle::try_new(hardlink_config), Err(NodeInitError::ReputationTrustPolicy { .. }) )); } });
 
-        let new_only_wrapper: Arc<dyn ModerationQuarantineKeyWrapper> =
-            Arc::new(TestQuarantineKeyWrapper::single_with_qualification(
-                "kms:test/quarantine-new",
-                0x52,
-                TEST_ROTATED_QUARANTINE_KEY_PROVIDER_QUALIFICATION,
-            ));
-        let restored =
-            NodeHandle::try_new_with_quarantine_key_wrapper(rotated_cfg, new_only_wrapper)
-                .expect("restart using only the replacement key");
-        assert_eq!(
-            restored
-                .read_moderation_quarantine_object(quarantine_id)
-                .expect("read after rewrap restart")
-                .payload,
-            payload
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0079, "lib.rs", "reputation_snapshot_rejects_conflicting_ids_and_evicts_only_unreferenced_history", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e613b6919b1af815d96be75f703df65fd8410e84d3a231c02b37660b39f30d1a", "ddd5e0ba2684692ee51b84d43e5b86f034436284b97314ced951cd8d0d151c03", "1111b710cabe839e78e13f03c0449f13dbf6b3b1682bf5ee128c1cfd91bd397c", 6 => { let (base, _dir) = storage_config_with_reputation_policy(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .reputation_trust_policy_path(base.reputation_trust_policy_path().cloned()) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024)) .build(); let handle = NodeHandle::new(cfg); handle.set_governance_publisher(Arc::new(RecordingPublisher::default())); let first = signed_reputation_snapshot_fixture(); handle .publish_signed_reputation_snapshot(first.clone()) .expect("publish first snapshot"); let conflicting = signed_reputation_snapshot_fixture_with( first.snapshot.snapshot_id, first.snapshot.generated_at_unix + 1, None, ); let conflict_error = handle .publish_signed_reputation_snapshot(conflicting) .expect_err("conflicting canonical bytes under one id must fail"); assert!(conflict_error.to_string().contains("conflicts")); let broken_head = signed_reputation_snapshot_fixture_with( [0x43; 16], first.snapshot.generated_at_unix + 1, None, ); let head_error = handle .publish_signed_reputation_snapshot(broken_head) .expect_err("snapshot must extend current head"); assert!(head_error.to_string().contains("exact retained head")); let next = signed_reputation_snapshot_fixture_with( [0x44; 16], first.snapshot.generated_at_unix + 1, Some(first.snapshot.snapshot_id), ); handle .publish_signed_reputation_snapshot(next) .expect("unreferenced predecessor can be safely evicted"); assert_eq!( handle .latest_reputation_snapshot() .map(|snapshot| snapshot.snapshot_id), Some([0x44; 16]) ); assert!( handle .reputation_snapshot(first.snapshot.snapshot_id) .is_none() ); assert_eq!(handle.reputation_events_since(None, 10).len(), 1); assert_eq!( handle.reputation_events_since(None, 10)[0].snapshot_id, [0x44; 16] ); });
 
-    #[test]
-    fn moderation_quarantine_startup_recovers_canonical_unindexed_envelope() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"crash between envelope rename and index commit".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-crash-orphan",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let source = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let quarantine_id = source
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result")
-            .quarantine
-            .expect("quarantine record")
-            .quarantine_id;
-        let record = source
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_086,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        let envelope_path =
-            moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path);
-        source
-            .persist_moderation_quarantine_object_index_snapshot(
-                &ModerationQuarantineObjectSnapshot::default(),
-            )
-            .expect("simulate index state before interrupted insertion");
-        drop(source);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0080, "lib.rs", "reputation_snapshot_publish_failure_keeps_durable_state_for_exact_retry", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4d7ab9764bdc7f93d130be51cb26fc4a2b3c9d80eacf52572b7182e0b00897bd", "6a4fb605c2388e478d619d4f27c3dd1caacf9e1f67eb09995248b200e6c1e999", "9ab6272127981923a0c8433593dc69fb284077178e0d75cb25f6a55f7c0243b8", 11 => { let (cfg, _dir) = storage_config_with_reputation_policy(); let handle = NodeHandle::new(cfg.clone()); let failing = Arc::new(FailingPublisher::default()); handle.set_governance_publisher(failing.clone()); let envelope = signed_reputation_snapshot_fixture(); let snapshot = envelope.snapshot.clone(); handle .publish_signed_reputation_snapshot(envelope.clone()) .expect_err("external publisher failure is surfaced"); assert_eq!(failing.attempts(), 1); assert_eq!(handle.pending_governance_publication_count(), 1); assert_eq!( handle.latest_reputation_snapshot(), Some(snapshot.clone()), "local commit must survive publication failure" ); assert_eq!(handle.reputation_events_since(None, 10).len(), 1); drop(handle); let restored = NodeHandle::new(cfg); assert_eq!( restored.latest_reputation_snapshot(), Some(snapshot.clone()) ); assert_eq!(restored.reputation_events_since(None, 10).len(), 1); assert_eq!( restored.latest_signed_reputation_snapshot(), Some(envelope.clone()) ); assert_eq!(restored.pending_governance_publication_count(), 1); let recording = Arc::new(RecordingPublisher::default()); restored .try_set_governance_publisher(recording.clone()) .expect("publisher registration replays durable pending snapshot"); assert_eq!( recording.take(), vec![envelope.canonical_bytes().expect("encode signed snapshot")] ); assert_eq!(restored.pending_governance_publication_count(), 0); assert_eq!(restored.reputation_events_since(None, 10).len(), 1); });
 
-        let restored = node_with_test_quarantine_key_wrapper(cfg);
-        assert!(
-            restored
-                .export_moderation_quarantine_object_snapshot()
-                .expect("export moderation quarantine object snapshot")
-                .objects
-                .is_empty()
-        );
-        assert!(
-            !envelope_path.exists(),
-            "startup recovery must durably remove a canonical unindexed envelope"
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0081, "lib.rs", "reputation_restart_rejects_missing_or_changed_external_policy", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1980da1b68c28d3d37a58c58de6d094b85c0ec1389134893c46d7b5c939703ba", "575d4817b4a01b986e955bc941dac96f2e0db645f94433c65d9ed73153d26243", "d29b5b33b06f8a8ddc00cd3f7e82f3747b24cb8c6c26b4997638cef70470355b", 2 => { let (cfg, _dir) = storage_config_with_reputation_policy(); let envelope = signed_reputation_snapshot_fixture(); let handle = NodeHandle::new(cfg.clone()); handle .publish_signed_reputation_snapshot(envelope) .expect("persist signed reputation envelope"); drop(handle); let no_policy_config = StorageConfig::builder() .enabled(true) .data_dir(cfg.data_dir().clone()) .build(); assert!(matches!( NodeHandle::try_new(no_policy_config), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); let policy_path = cfg .reputation_trust_policy_path() .expect("configured reputation policy"); let mut changed_policy = reputation_trust_policy_fixture(); changed_policy.policy_id[0] ^= 0x01; write_local_checkpoint_atomic( policy_path, &changed_policy .canonical_bytes() .expect("encode changed policy"), ) .expect("replace reputation policy"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); });
 
-    #[test]
-    fn moderation_quarantine_object_store_rejects_digest_mismatch() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let expected_payload = b"expected quarantined bytes".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-digest",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&expected_payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        let outcome = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0082, "lib.rs", "reputation_restart_reuses_original_admission_time_for_freshness", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2a3ef096ab6e544627354e03ceb57b52ce66f988ff88688fecf19cecdb45d5e7", "09a107e923b46227ea8f1e8f896916b4b006bd23c6110af9dfdcef8364d4cd27", "3305674c7b2dcecc6a55ed86ca163f9b1a474bf08cfafe4276b3c68e3ea26d81", 1 => { let mut short_policy = reputation_trust_policy_fixture(); short_policy.max_snapshot_age_secs = 1; let (cfg, _dir) = storage_config_with_reputation_policy_fixture(&short_policy); let handle = NodeHandle::new(cfg.clone()); let envelope = signed_reputation_snapshot_fixture_for_policy( &short_policy, [0x61; 16], unix_now_secs(), None, ); handle .publish_signed_reputation_snapshot(envelope.clone()) .expect("admit fresh signed envelope"); drop(handle); std::thread::sleep(Duration::from_secs(2)); let restored = NodeHandle::try_new(cfg) .expect("restart replays the persisted original admission time"); assert_eq!(restored.latest_signed_reputation_snapshot(), Some(envelope)); });
 
-        let err = handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload: b"different bytes".to_vec(),
-                captured_at_unix: 1_800_000_081,
-                content_type: None,
-                notes: None,
-            })
-            .expect_err("digest mismatch rejected");
-        assert!(matches!(
-            err,
-            ModerationQuarantineObjectError::DigestMismatch { .. }
-        ));
-        assert!(
-            handle
-                .export_moderation_quarantine_object_snapshot()
-                .expect("export moderation quarantine object snapshot")
-                .objects
-                .is_empty()
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0083, "lib.rs", "governance_outbox_survives_restart_without_a_publisher_and_replays_on_registration", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "51cba8997ee345a931defec2b12e3f1ed53f2396c5726be43248d88f8348e8af", "1295134f3bfdbbf1b6953b25dfac8bebc9e2db2cd4b03105c974825c7122bce5", "383c1164ab8ecc74c6c6d89328c9b7d758d691387a4bbad9872eeb4f3de7fa7d", 5 => { let (cfg, _dir) = storage_config_with_temp_dir(); let issuance = proof_token_issuance_fixture(); let expected = to_bytes(&issuance).expect("encode proof-token issuance"); let handle = NodeHandle::new(cfg.clone()); handle .publish_proof_token_issuance(issuance) .expect("durably queue without a publisher"); assert_eq!(handle.pending_governance_publication_count(), 1); drop(handle); let restored = NodeHandle::new(cfg.clone()); assert_eq!(restored.pending_governance_publication_count(), 1); let recording = Arc::new(RecordingPublisher::default()); restored .try_set_governance_publisher(recording.clone()) .expect("replay pending issuance"); assert_eq!(recording.take(), vec![expected]); assert_eq!(restored.pending_governance_publication_count(), 0); drop(restored); let acknowledged = NodeHandle::new(cfg); assert_eq!(acknowledged.pending_governance_publication_count(), 0); });
 
-    #[test]
-    fn moderation_quarantine_object_read_rejects_tampered_envelope() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"tamper-detected quarantine payload".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-tamper",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let outcome = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-        let record = handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_082,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        let envelope_path =
-            moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path);
-        let envelope_bytes = fs::read(&envelope_path).expect("read envelope");
-        let mut envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&envelope_bytes).expect("decode envelope");
-        envelope.chunks[0].ciphertext[0] ^= 0x01;
-        let tampered_bytes = norito::to_bytes(&envelope).expect("encode tampered envelope");
-        fs::write(&envelope_path, tampered_bytes).expect("write tampered envelope");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0084, "lib.rs", "governance_outbox_deduplicates_pending_payloads_and_fails_closed_at_retention_limit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a36974def7a3b1e1cd1dbe8fe67b9636f5c9a49798cffed3b2097e8c81369acc", "806b73c85d8a44c6e135b6c06f5470a7c00c04c92a4fa270e8920826199d5380", "3033a9ee2f7acd1ad01f4bc9f16eb38b1b9629b000b10eb892f239b2a0226166", 3 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024)) .build(); let handle = NodeHandle::new(cfg); let first = proof_token_issuance_fixture(); handle .publish_proof_token_issuance(first.clone()) .expect("queue first issuance"); handle .publish_proof_token_issuance(first) .expect("exact pending retry is idempotent"); assert_eq!(handle.pending_governance_publication_count(), 1); let mut second = proof_token_issuance_fixture(); second.token_id = [0x71; 16]; second.token_blake3 = [0x72; 32]; let err = handle .publish_proof_token_issuance(second) .expect_err("outbox retention exhaustion must fail closed"); assert!(err.to_string().contains("retention exhausted")); assert_eq!(handle.pending_governance_publication_count(), 1); });
 
-        let err = handle
-            .read_moderation_quarantine_object(quarantine_id)
-            .expect_err("tampered envelope rejected");
-        assert!(matches!(
-            err,
-            ModerationQuarantineObjectError::AuthenticationFailed { .. }
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0085, "lib.rs", "governance_outbox_replays_at_least_once_after_publish_before_ack_crash", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "25c927c5c590a74653970b0b02eb5ecdb9ffd3d9741ce6a56b1276e02e9023d9", "b1b5636eb8b46cec9b7c725bba2df487473e0e7cbeb6b2a8c6034e7c5fa4894f", "d43d769224fe0d1a75f7ec843aecbb742b19e43bbe73f992111240c792b26025", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let issuance = proof_token_issuance_fixture(); let expected = to_bytes(&issuance).expect("encode proof-token issuance"); let handle = NodeHandle::new(cfg.clone()); handle .publish_proof_token_issuance(issuance) .expect("queue issuance"); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let before_ack = fs::read(&checkpoint_path).expect("read pending checkpoint"); let recording = Arc::new(RecordingPublisher::default()); handle .try_set_governance_publisher(recording.clone()) .expect("publish and acknowledge issuance"); assert_eq!(handle.pending_governance_publication_count(), 0); write_local_checkpoint_atomic(&checkpoint_path, &before_ack) .expect("simulate crash before acknowledgement became durable"); drop(handle); let restored = NodeHandle::new(cfg); restored .try_set_governance_publisher(recording.clone()) .expect("at-least-once replay succeeds"); assert_eq!(recording.take(), vec![expected.clone(), expected]); assert_eq!(restored.pending_governance_publication_count(), 0); });
 
-    #[test]
-    fn moderation_quarantine_store_rejects_authenticated_envelope_tampering_on_restart() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"restart audit must authenticate every quarantine envelope".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-restart-tamper",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let quarantine_id = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result")
-            .quarantine
-            .expect("quarantine record")
-            .quarantine_id;
-        let record = handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_083,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        drop(handle);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0086, "lib.rs", "governance_outbox_checkpoint_rejects_digest_kind_and_sequence_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b641167000ecf139231cbb1daad9763b88c615ab037804486c8042f30e688e73", "80fffd5f812811d2c08589c07ba8101c01c8e4c62df20b6ae926fdf880543a6a", "0fca7402f57a160c55476bb37233f39dc5f99435efa3af6b345dda35cc030066", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); handle .publish_proof_token_issuance(proof_token_issuance_fixture()) .expect("queue issuance"); drop(handle); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let original = fs::read(&path).expect("read auxiliary checkpoint"); for tamper in 0..3 { let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&original).expect("decode auxiliary checkpoint"); let entry = checkpoint .governance_outbox_entries .first_mut() .expect("pending outbox entry"); match tamper { 0 => entry.payload_digest[0] ^= 0x80, 1 => entry.kind = GovernanceOutboxKindV1::DealSettlement, 2 => entry.sequence = checkpoint.governance_outbox_next_sequence, _ => unreachable!(), } write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"), ) .expect("write tampered checkpoint"); assert!(matches!( NodeHandle::try_new(cfg.clone()), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); } write_local_checkpoint_atomic(&path, &original).expect("restore original checkpoint"); assert!(NodeHandle::try_new(cfg).is_ok()); });
 
-        let envelope_path =
-            moderation_quarantine_object_store_root(cfg.data_dir()).join(&record.envelope_path);
-        let bytes = fs::read(&envelope_path).expect("read envelope");
-        let mut envelope: crate::moderation::ModerationQuarantineObjectEnvelopeV1 =
-            norito::decode_from_bytes(&bytes).expect("decode envelope");
-        envelope.chunks[0].ciphertext[0] ^= 0x80;
-        fs::write(
-            &envelope_path,
-            norito::to_bytes(&envelope).expect("encode canonical tampered envelope"),
-        )
-        .expect("write tampered envelope");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0087, "lib.rs", "governance_outbox_checkpoint_rejects_semantically_tampered_audit_header", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5222833e5efc8ebb2f0dcbadf51d3610a77ca6dd2a72b2c27c1b7947a1cd2bb7", "7d3df098f7401e82ca74d89152b11559c17f268062992990fd0a0de995d4270f", "57938fb37b12177e85696ccf20c6e182637b62edb003c914150b43e49a420bdc", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); handle .publish_gc_audit_event(GcAuditPayloadV1 { version: GC_AUDIT_PAYLOAD_VERSION_V1, manifest_digest: [0x81; 32], provider_id: [0; 32], evicted_at_unix: 1_800_000_000, freed_bytes: 0, reason: GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1.to_owned(), blocked_reason: Some(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1.to_owned()), }) .expect("queue blocked GC audit"); assert_eq!(handle.pending_governance_publication_count(), 1); drop(handle); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let bytes = fs::read(&path).expect("read auxiliary checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&bytes).expect("decode auxiliary checkpoint"); let entry = checkpoint .governance_outbox_entries .first_mut() .expect("pending audit entry"); let mut audit: GcAuditEventV1 = norito::decode_from_bytes(&entry.payload_bytes).expect("decode GC audit event"); audit.header.signer = "attacker".to_owned(); entry.payload_bytes = norito::to_bytes(&audit).expect("encode tampered audit event"); entry.payload_digest = *blake3::hash(&entry.payload_bytes).as_bytes(); entry.binding_digest = governance_outbox_binding_digest( entry.version, entry.sequence, entry.kind, entry.payload_digest, entry.provenance.as_ref(), ); write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"), ) .expect("write tampered checkpoint"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); });
 
-        assert!(matches!(
-            NodeHandle::try_new_with_quarantine_key_wrapper(cfg, test_quarantine_key_wrapper()),
-            Err(NodeInitError::Checkpoint {
-                component: "moderation quarantine object envelope",
-                ..
-            })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0088, "lib.rs", "reputation_checkpoint_rejects_event_snapshot_metadata_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "00fe8c25b604997202c5a7c0b436e65b7252358517c32a20ce8ac4762bb13b08", "2a918e7268ab1fb448c0537dab1795f09f5148d13d763ac80949b57fbee2c655", "5c2222835e41d04173fcf0225a0f503d2f6829c81992cf67b02b0ce63c8e38c4", 1 => { let (cfg, _dir) = storage_config_with_reputation_policy(); let handle = NodeHandle::new(cfg.clone()); handle .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture()) .expect("publish signed snapshot"); drop(handle); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let bytes = fs::read(&path).expect("read auxiliary checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&bytes).expect("decode auxiliary checkpoint"); checkpoint.reputation_events[0].snapshot_id = [0x99; 16]; write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"), ) .expect("write tampered checkpoint"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); });
 
-    #[test]
-    fn moderation_quarantine_store_requires_runtime_wrapper_and_rejects_unknown_orphans() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"indexed quarantine object requires its runtime key wrapper".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-object-missing-wrapper",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let quarantine_id = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result")
-            .quarantine
-            .expect("quarantine record")
-            .quarantine_id;
-        handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_084,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        drop(handle);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0089, "lib.rs", "reputation_checkpoint_rejects_envelope_admission_and_outbox_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d3c10f34296b317d93aa326a7fe290fb4a6261907cd1db0f70f18156374e05af", "a151583376c42fce986f18e8d2178bfe0132bbb382a6a290ef6e7001274d024d", "cc341591dc5ea9b9f88ffbbf5b4584174bb65c5eacacef59fb6f465883d8d2c6", 1 => { let (cfg, _dir) = storage_config_with_reputation_policy(); let handle = NodeHandle::new(cfg.clone()); handle .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture()) .expect("persist signed reputation envelope"); drop(handle); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let original = fs::read(&path).expect("read auxiliary checkpoint"); for case in 0..7_u8 { let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&original).expect("decode auxiliary checkpoint"); match case { 0 => { checkpoint.reputation_snapshots[0].version ^= 1; } 1 => checkpoint.reputation_snapshots[0].admitted_at_unix = 0, 2 => { checkpoint.reputation_snapshots[0].envelope.signatures[0].signature[0] ^= 0x80; } 3 => checkpoint.reputation_snapshots[0].envelope.policy_digest[0] ^= 0x40, 4 => { checkpoint.reputation_snapshots[0] .envelope .scoring_evidence_digest[0] ^= 0x20; } 5 => checkpoint.reputation_snapshots[0].encoded_len ^= 1, 6 => { let replacement = signed_reputation_snapshot_fixture_with([0x7A; 16], unix_now_secs(), None); let entry = checkpoint .governance_outbox_entries .first_mut() .expect("pending reputation outbox entry"); entry.payload_bytes = replacement .canonical_bytes() .expect("encode replacement signed envelope"); entry.payload_digest = *blake3::hash(&entry.payload_bytes).as_bytes(); entry.binding_digest = governance_outbox_binding_digest( entry.version, entry.sequence, entry.kind, entry.payload_digest, entry.provenance.as_ref(), ); } _ => unreachable!("bounded checkpoint tamper case"), } write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"), ) .expect("write tampered checkpoint"); assert!(matches!( NodeHandle::try_new(cfg.clone()), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); } });
 
-        assert!(matches!(
-            NodeHandle::try_new(cfg.clone()),
-            Err(NodeInitError::ModerationQuarantineKeyWrapperUnavailable)
-        ));
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0090, "lib.rs", "publish_appeal_finance_report_writes_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "46d44264fe50af5ae8cabdf53f8f87615f591b03ff66cf7a8aeffc92000fac75", "1e1cfffa50002a424c595a5bb09b941bde85f4da11fec224947e2ae31f1d9427", "5d258dd1157f080a9d8f231ed9766dd849b23f8ce06af3a60b9de81851ed1a15", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let report = appeal_finance_report_fixture(); let expected = to_bytes(&report).expect("encode appeal finance report"); handle .publish_authenticated_appeal_finance_report( report.clone(), governance_submission_account(0xB3), ) .expect("publish appeal finance report"); let published = publisher.take(); assert_eq!(published, vec![expected]); assert_eq!(handle.transparency_ledger_source_entry_count(), 0); });
 
-        let orphan = moderation_quarantine_object_store_root(cfg.data_dir()).join("orphan.to");
-        fs::write(&orphan, b"not indexed").expect("write orphan object");
-        assert!(matches!(
-            NodeHandle::try_new_with_quarantine_key_wrapper(cfg, test_quarantine_key_wrapper()),
-            Err(NodeInitError::Checkpoint {
-                component: "moderation quarantine object store",
-                ..
-            })
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn moderation_quarantine_store_rejects_symlink_entries_on_restart() {
-        use std::os::unix::fs::symlink;
-
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        drop(NodeHandle::new(cfg.clone()));
-        let victim = cfg.data_dir().join("quarantine-symlink-victim");
-        fs::write(&victim, b"victim").expect("write symlink victim");
-        let link = moderation_quarantine_object_store_root(cfg.data_dir()).join("orphan-link.to");
-        symlink(&victim, &link).expect("create object-store symlink");
-
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "moderation quarantine object store",
-                ..
-            })
-        ));
-        assert_eq!(fs::read(victim).expect("victim remains intact"), b"victim");
-    }
-
-    #[test]
-    fn moderation_snapshot_restore_rejects_dangling_cross_checkpoint_references() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        seed_moderation_evidence_viewer_activity(
-            &handle,
-            "cid:bafy-cross-checkpoint-refs",
-            b"cross-checkpoint reference fixture",
-            1_800_000_100_000,
-            1_800_000_200_000,
-            &[],
-        );
-        let screening_before = handle
-            .export_moderation_screening_snapshot()
-            .expect("export moderation screening snapshot");
-        let objects_before = handle
-            .export_moderation_quarantine_object_snapshot()
-            .expect("export moderation quarantine object snapshot");
-
-        let screening_error = handle
-            .restore_moderation_screening_snapshot(ModerationScreeningSnapshot::default())
-            .expect_err("referenced quarantine cannot be removed");
-        assert!(matches!(
-            screening_error,
-            ModerationScreeningError::InvalidSnapshot { .. }
-        ));
-        assert_eq!(
-            handle
-                .export_moderation_screening_snapshot()
-                .expect("export moderation screening snapshot"),
-            screening_before
-        );
-
-        let object_error = handle
-            .restore_moderation_quarantine_object_snapshot(
-                ModerationQuarantineObjectSnapshot::default(),
-            )
-            .expect_err("viewer-referenced object cannot be removed");
-        assert!(matches!(
-            object_error,
-            ModerationQuarantineObjectError::InvalidSnapshot { .. }
-        ));
-        assert_eq!(
-            handle
-                .export_moderation_quarantine_object_snapshot()
-                .expect("export moderation quarantine object snapshot"),
-            objects_before
-        );
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_session_access_persists_and_reloads() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"payload-free evidence viewer audit fixture".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-evidence-viewer",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let source = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let outcome = source
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-        let object = source
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload: payload.clone(),
-                captured_at_unix: 1_800_000_090,
-                content_type: Some("application/octet-stream".to_string()),
-                notes: None,
-            })
-            .expect("store quarantine object");
-
-        let session = source
-            .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input(
-                quarantine_id,
-                1_800_000_000_000,
-                1_800_000_300_000,
-            ))
-            .expect("create viewer session");
-        assert_eq!(session.quarantine_id, quarantine_id);
-        assert_eq!(session.object_id, object.object_id);
-        assert_eq!(session.evidence_digest, *blake3::hash(&payload).as_bytes());
-        assert_eq!(session.viewer_role, "juror");
-        assert_eq!(
-            session.session_id.as_slice(),
-            &session.session_manifest_digest[..16]
-        );
-
-        let access = source
-            .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input(
-                session.session_id,
-                ModerationEvidenceViewerAccessKind::Viewed,
-                1_800_000_010_000,
-            ))
-            .expect("record viewer access");
-        assert_eq!(access.sequence, 1);
-        assert_eq!(access.session_id, session.session_id);
-        assert_eq!(access.quarantine_id, quarantine_id);
-        assert_eq!(access.kind, ModerationEvidenceViewerAccessKind::Viewed);
-
-        let checkpoint_path = moderation_evidence_viewer_checkpoint_path(cfg.data_dir());
-        assert!(
-            checkpoint_path.exists(),
-            "evidence viewer checkpoint must persist when storage is enabled"
-        );
-        drop(source);
-        let restored = node_with_test_quarantine_key_wrapper(cfg);
-        let snapshot = restored
-            .export_moderation_evidence_viewer_snapshot()
-            .expect("export restored evidence viewer snapshot");
-        assert_eq!(snapshot.sessions, vec![session]);
-        assert_eq!(snapshot.access_events, vec![access]);
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_session_rejects_missing_object_and_payload_material() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"evidence viewer missing object fixture".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-evidence-viewer-missing",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        let outcome = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-
-        let err = handle
-            .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input(
-                quarantine_id,
-                1_800_000_000_000,
-                1_800_000_300_000,
-            ))
-            .expect_err("missing object rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::MissingObject { .. }
-        ));
-
-        handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_091,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        let mut unsafe_input = moderation_evidence_viewer_session_input(
-            quarantine_id,
-            1_800_000_000_000,
-            1_800_000_300_000,
-        );
-        unsafe_input.raw_evidence_included = true;
-        let err = handle
-            .create_moderation_evidence_viewer_session(unsafe_input)
-            .expect_err("raw evidence marker rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::PayloadSafetyViolation { .. }
-        ));
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_access_rejects_expiry_and_tampered_snapshot() {
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"evidence viewer expired access fixture".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-evidence-viewer-expired",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        let outcome = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-        handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_092,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        let session = handle
-            .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input(
-                quarantine_id,
-                1_800_000_000_000,
-                1_800_000_300_000,
-            ))
-            .expect("create viewer session");
-
-        let err = handle
-            .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input(
-                session.session_id,
-                ModerationEvidenceViewerAccessKind::Viewed,
-                1_800_000_300_000,
-            ))
-            .expect_err("expired normal access rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::ExpiredSession { .. }
-        ));
-
-        let expiry_event = handle
-            .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input(
-                session.session_id,
-                ModerationEvidenceViewerAccessKind::SessionExpired,
-                1_800_000_300_000,
-            ))
-            .expect("record session expiry anomaly");
-        assert_eq!(
-            expiry_event.kind,
-            ModerationEvidenceViewerAccessKind::SessionExpired
-        );
-
-        let mut tampered = handle
-            .export_moderation_evidence_viewer_snapshot()
-            .expect("export moderation evidence viewer snapshot");
-        tampered.sessions[0].evidence_digest = [0x44; 32];
-        let err = handle
-            .restore_moderation_evidence_viewer_snapshot(tampered)
-            .expect_err("tampered evidence digest rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::InvalidSnapshot { .. }
-        ));
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_records_transparency_source_entry() {
-        use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1;
-
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let payload = b"evidence viewer audit report fixture".to_vec();
-        let mut screening = moderation_screening_input_fixture(
-            "cid:bafy-evidence-viewer-report",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        screening.subject_digest = *blake3::hash(&payload).as_bytes();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let outcome = handle
-            .record_moderation_screening_result(screening)
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-        handle
-            .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                quarantine_id,
-                payload,
-                captured_at_unix: 1_800_000_093,
-                content_type: None,
-                notes: None,
-            })
-            .expect("store quarantine object");
-        let session = handle
-            .create_moderation_evidence_viewer_session(moderation_evidence_viewer_session_input(
-                quarantine_id,
-                1_800_000_000_000,
-                1_800_000_300_000,
-            ))
-            .expect("create viewer session");
-        let mut seeked = moderation_evidence_viewer_access_input(
-            session.session_id,
-            ModerationEvidenceViewerAccessKind::Seeked,
-            1_800_000_020_000,
-        );
-        seeked.request_digest = [0xD8; 32];
-        handle
-            .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input(
-                session.session_id,
-                ModerationEvidenceViewerAccessKind::Viewed,
-                1_800_000_010_000,
-            ))
-            .expect("record viewer access");
-        handle
-            .record_moderation_evidence_viewer_access(seeked)
-            .expect("record seek access");
-
-        let result = handle
-            .record_moderation_evidence_viewer_audit_report(
-                moderation_evidence_viewer_audit_report_input(
-                    1_800_000_000,
-                    1_800_086_400,
-                    1_800_086_401,
-                ),
-            )
-            .expect("record audit report");
-        assert_eq!(result.report.session_count, 1);
-        assert_eq!(result.report.logged_session_count, 1);
-        assert_eq!(result.report.access_event_count, 2);
-        assert_eq!(
-            result
-                .report
-                .access_kind_counts
-                .iter()
-                .map(|count| (count.kind.as_str(), count.count))
-                .collect::<Vec<_>>(),
-            vec![("seeked", 1), ("viewed", 1)]
-        );
-        assert_eq!(
-            result.source_entry.kind,
-            ModerationLedgerEntryKindV1::EvidenceAccess
-        );
-        assert_eq!(result.source_entry.occurred_at_unix, 1_800_086_399);
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 1);
-        assert!(
-            result
-                .source_entry
-                .metadata
-                .iter()
-                .any(|item| item.key == "viewer_accounts_included" && item.value == "false")
-        );
-        assert!(
-            result
-                .source_entry
-                .metadata
-                .iter()
-                .all(|item| !item.value.contains("juror-1@moderation"))
-        );
-
-        handle
-            .record_moderation_evidence_viewer_audit_report(
-                moderation_evidence_viewer_audit_report_input(
-                    1_800_000_000,
-                    1_800_086_400,
-                    1_800_086_401,
-                ),
-            )
-            .expect("duplicate report export is idempotent");
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 1);
-
-        let publication = handle
-            .publish_transparency_ledger_cycle_from_source_entries(
-                *b"cycle-evrpt00001",
-                1_800_000_000,
-                1_800_086_402,
-                1_800_086_403,
-                None,
-            )
-            .expect("publish evidence viewer report source cycle");
-        assert_eq!(publication.block.entry_count, 1);
-        assert_eq!(
-            publication.proofs[0].entry.kind,
-            ModerationLedgerEntryKindV1::EvidenceAccess
-        );
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_publish_due_publishes_and_is_idempotent() {
-        use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1;
-
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        seed_moderation_evidence_viewer_activity(
-            &handle,
-            "cid:bafy-evidence-viewer-due-report",
-            b"evidence viewer due report fixture",
-            1_800_000_000_000,
-            1_800_000_060_000,
-            &[
-                (
-                    ModerationEvidenceViewerAccessKind::Viewed,
-                    1_800_000_010_000,
-                ),
-                (
-                    ModerationEvidenceViewerAccessKind::DownloadAttempted,
-                    1_800_000_020_000,
-                ),
-            ],
-        );
-
-        let schedule = PrivacyAggregateScheduleConfig {
-            first_cycle_start_unix: 1_800_000_000,
-            cycle_seconds: 100,
-            publish_delay_seconds: 10,
-        };
-        let outcome = handle
-            .publish_due_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                schedule,
-                "local-daily".to_string(),
-                Some([0xF7; 32]),
-                None,
-            )
-            .expect("publish due evidence-viewer report");
-        let ModerationEvidenceViewerAuditScheduleOutcome::Published {
-            window,
-            report,
-            source_entry,
-            publication,
-        } = outcome
-        else {
-            panic!("expected published evidence-viewer audit report");
-        };
-        assert_eq!(window.cycle_start_unix, 1_800_000_000);
-        assert_eq!(window.cycle_end_unix, 1_800_000_100);
-        assert_eq!(window.due_at_unix, 1_800_000_110);
-        assert_eq!(report.session_count, 1);
-        assert_eq!(report.logged_session_count, 1);
-        assert_eq!(report.access_event_count, 2);
-        assert_eq!(
-            source_entry.kind,
-            ModerationLedgerEntryKindV1::EvidenceAccess
-        );
-        assert_eq!(source_entry.occurred_at_unix, 1_800_000_099);
-        assert_eq!(publication.block.entry_count, 1);
-        assert_eq!(publication.proofs.len(), 1);
-        assert_eq!(
-            publication.proofs[0].entry.kind,
-            ModerationLedgerEntryKindV1::EvidenceAccess
-        );
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 0);
-        assert_eq!(publisher.take().len(), 1);
-
-        let repeat = handle
-            .publish_due_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                schedule,
-                "local-daily".to_string(),
-                Some([0xF7; 32]),
-                None,
-            )
-            .expect("repeat due evidence-viewer report");
-        assert!(matches!(
-            repeat,
-            ModerationEvidenceViewerAuditScheduleOutcome::AlreadyPublished { .. }
-        ));
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 0);
-        assert_eq!(publisher.take().len(), 0);
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_publish_due_configured_uses_storage_config() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let schedule = PrivacyAggregateScheduleConfig {
-            first_cycle_start_unix: 1_800_000_000,
-            cycle_seconds: 100,
-            publish_delay_seconds: 10,
-        };
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(root.join("storage"))
-            .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config()))
-            .evidence_viewer_audit_schedule(Some(schedule))
-            .build();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        assert_eq!(
-            handle.configured_evidence_viewer_audit_schedule(),
-            Some(schedule)
-        );
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        seed_moderation_evidence_viewer_activity(
-            &handle,
-            "cid:bafy-evidence-viewer-configured-due-report",
-            b"configured evidence viewer due report fixture",
-            1_800_000_000_000,
-            1_800_000_060_000,
-            &[(
-                ModerationEvidenceViewerAccessKind::Viewed,
-                1_800_000_010_000,
-            )],
-        );
-
-        let outcome = handle
-            .publish_due_configured_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                "local-daily".to_string(),
-                Some([0xF7; 32]),
-                None,
-            )
-            .expect("publish configured due evidence-viewer report");
-        let ModerationEvidenceViewerAuditScheduleOutcome::Published {
-            window,
-            report,
-            publication,
-            ..
-        } = outcome
-        else {
-            panic!("expected configured published evidence-viewer audit report");
-        };
-        assert_eq!(window.cycle_start_unix, 1_800_000_000);
-        assert_eq!(window.cycle_end_unix, 1_800_000_100);
-        assert_eq!(report.session_count, 1);
-        assert_eq!(report.access_event_count, 1);
-        assert_eq!(publication.block.entry_count, 1);
-        assert_eq!(publisher.take().len(), 1);
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_publish_due_configured_skips_when_disabled() {
-        let cfg = StorageConfig::builder()
-            .enabled(false)
-            .evidence_viewer_audit_schedule(None)
-            .build();
-        let handle = NodeHandle::new(cfg);
-        assert_eq!(handle.configured_evidence_viewer_audit_schedule(), None);
-
-        let outcome = handle
-            .publish_due_configured_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                "local-daily".to_string(),
-                None,
-                None,
-            )
-            .expect("disabled configured evidence-viewer report");
-        assert_eq!(
-            outcome,
-            ModerationEvidenceViewerAuditScheduleOutcome::Disabled
-        );
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_publish_due_reports_empty_and_bad_schedules() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let empty = NodeHandle::new(cfg);
-        let schedule = PrivacyAggregateScheduleConfig {
-            first_cycle_start_unix: 1_800_000_000,
-            cycle_seconds: 100,
-            publish_delay_seconds: 10,
-        };
-        let outcome = empty
-            .publish_due_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                schedule,
-                "local-daily".to_string(),
-                None,
-                None,
-            )
-            .expect("empty due check");
-        assert!(matches!(
-            outcome,
-            ModerationEvidenceViewerAuditScheduleOutcome::NoSourceEvents { .. }
-        ));
-
-        let err = empty
-            .publish_due_moderation_evidence_viewer_audit_report(
-                1_800_000_110,
-                PrivacyAggregateScheduleConfig {
-                    first_cycle_start_unix: 1_800_000_000,
-                    cycle_seconds: 0,
-                    publish_delay_seconds: 10,
-                },
-                "local-daily".to_string(),
-                None,
-                None,
-            )
-            .expect_err("zero cycle rejected");
-        assert!(err.to_string().contains("evidence viewer audit schedule"));
-
-        let (cfg, _dir) = storage_config_with_temp_dir_and_quarantine_key_provider();
-        let handle = node_with_test_quarantine_key_wrapper(cfg);
-        seed_moderation_evidence_viewer_activity(
-            &handle,
-            "cid:bafy-evidence-viewer-oversized-due-report",
-            b"evidence viewer oversized due report fixture",
-            1_800_000_000_000,
-            1_800_000_060_000,
-            &[(
-                ModerationEvidenceViewerAccessKind::Viewed,
-                1_800_000_010_000,
-            )],
-        );
-        let oversized = PrivacyAggregateScheduleConfig {
-            first_cycle_start_unix: 1_799_992_033,
-            cycle_seconds: 86_401,
-            publish_delay_seconds: 1,
-        };
-        let due_at_unix = oversized
-            .event_window(1_800_000_010)
-            .expect("oversized event window")
-            .due_at_unix;
-        let err = handle
-            .publish_due_moderation_evidence_viewer_audit_report(
-                due_at_unix,
-                oversized,
-                "local-daily".to_string(),
-                None,
-                None,
-            )
-            .expect_err("oversized report window rejected");
-        assert!(
-            err.to_string()
-                .contains("record evidence viewer audit report")
-        );
-    }
-
-    #[test]
-    fn moderation_evidence_viewer_audit_report_rejects_unsafe_and_tampered_inputs() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
-        let mut unsafe_input = moderation_evidence_viewer_audit_report_input(
-            1_800_000_000,
-            1_800_086_400,
-            1_800_086_401,
-        );
-        unsafe_input.viewer_accounts_included = true;
-        let err = handle
-            .build_moderation_evidence_viewer_audit_report(unsafe_input)
-            .expect_err("viewer account export rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::PayloadSafetyViolation { .. }
-        ));
-
-        let err = handle
-            .build_moderation_evidence_viewer_audit_report(
-                moderation_evidence_viewer_audit_report_input(
-                    1_800_000_000,
-                    1_800_172_801,
-                    1_800_172_802,
-                ),
-            )
-            .expect_err("oversized report window rejected");
-        assert!(matches!(
-            err,
-            ModerationEvidenceViewerError::InvalidInput { .. }
-        ));
-
-        let mut report = handle
-            .build_moderation_evidence_viewer_audit_report(
-                moderation_evidence_viewer_audit_report_input(
-                    1_800_000_000,
-                    1_800_086_400,
-                    1_800_086_401,
-                ),
-            )
-            .expect("empty report is valid");
-        report.access_event_count = 1;
-        assert!(
-            moderation_evidence_viewer_audit_report_source_entry(&report)
-                .expect_err("tampered report rejected")
-                .to_string()
-                .contains("access-kind counts do not sum")
-        );
-    }
-
-    #[test]
-    fn moderation_quarantine_release_requires_review() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
-        let outcome = handle
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-release-before-review",
-                ModerationScreeningVerdict::Quarantine,
-            ))
-            .expect("record quarantine result");
-        let quarantine_id = outcome.quarantine.expect("quarantine record").quarantine_id;
-
-        let err = handle
-            .release_moderation_quarantine_record(moderation_quarantine_release_input(
-                quarantine_id,
-            ))
-            .expect_err("release before review rejected");
-        assert!(matches!(
-            err,
-            ModerationScreeningError::InvalidTransition { .. }
-        ));
-        assert_eq!(
-            handle
-                .export_moderation_screening_snapshot()
-                .expect("export moderation screening snapshot")
-                .quarantine_records
-                .first()
-                .map(|record| record.state),
-            Some(ModerationQuarantineState::PendingReview)
-        );
-    }
-
-    #[test]
-    fn moderation_screening_restore_rejects_tampered_digest() {
-        let cfg = StorageConfig::builder().enabled(false).build();
-        let handle = NodeHandle::new(cfg);
-        let outcome = handle
-            .record_moderation_screening_result(moderation_screening_input_fixture(
-                "cid:bafy-tamper",
-                ModerationScreeningVerdict::Quarantine,
-            ))
-            .expect("record screening result");
-        let mut tampered = outcome.record;
-        tampered.record_digest[0] ^= 0xFF;
-        let err = handle
-            .restore_moderation_screening_snapshot(ModerationScreeningSnapshot {
-                screening_records: vec![tampered],
-                quarantine_records: Vec::new(),
-                authenticated_admissions: Vec::new(),
-            })
-            .expect_err("tampered digest rejected");
-        assert!(matches!(
-            err,
-            ModerationScreeningError::InvalidSnapshot { .. }
-        ));
-    }
-
-    #[test]
-    fn manifest_metadata_resolves_by_digest() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-
-        let payload = b"digest-lookup-fixture";
-        let plan = CarBuildPlan::single_file(payload).expect("plan");
-        let manifest = manifest_builder_for_plan(payload, &plan)
-            .pin_policy(PinPolicy::default())
-            .build()
-            .expect("manifest");
-
-        let mut reader = payload.as_slice();
-        let manifest_id = handle
-            .ingest_manifest(&manifest, &plan, &mut reader)
-            .expect("ingest manifest");
-        let manifest_digest: [u8; 32] = manifest.digest().expect("manifest digest").into();
-
-        let by_id = handle
-            .manifest_metadata(&manifest_id)
-            .expect("lookup by id");
-        let by_digest = handle
-            .manifest_metadata_by_digest(&manifest_digest)
-            .expect("lookup by digest");
-
-        assert_eq!(by_digest.manifest_id(), manifest_id);
-        assert_eq!(by_digest.manifest_digest(), &manifest_digest);
-        assert_eq!(by_id.manifest_digest(), by_digest.manifest_digest());
-    }
-
-    #[test]
-    fn moderation_state_limit_allows_boundary_replays_and_existing_updates() {
-        let cfg = StorageConfig::builder()
-            .enabled(false)
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024))
-            .build();
-        let handle = NodeHandle::new(cfg);
-
-        let repro = moderation_repro_manifest_fixture(0x11, 0x31);
-        let admitted = handle
-            .admit_moderation_repro_manifest(repro.clone())
-            .expect("admit repro at boundary");
-        assert_eq!(
-            handle
-                .admit_moderation_repro_manifest(repro)
-                .expect("replay repro at capacity"),
-            admitted
-        );
-        assert!(matches!(
-            handle
-                .admit_moderation_repro_manifest(moderation_repro_manifest_fixture(0x12, 0x32,))
-                .expect_err("new repro above capacity must fail"),
-            ModerationModelRegistryError::ResourceExhausted {
-                resource: "reproducibility_manifests",
-                limit: 1
-            }
-        ));
-
-        let corpus = adversarial_corpus_manifest_fixture();
-        let admitted = handle
-            .admit_moderation_corpus_manifest(corpus.clone())
-            .expect("admit corpus at boundary");
-        assert_eq!(
-            handle
-                .admit_moderation_corpus_manifest(corpus.clone())
-                .expect("replay corpus at capacity"),
-            admitted
-        );
-        let mut second_corpus = corpus;
-        second_corpus.issued_at_unix += 1;
-        assert!(matches!(
-            handle
-                .admit_moderation_corpus_manifest(second_corpus)
-                .expect_err("new corpus above capacity must fail"),
-            ModerationModelRegistryError::ResourceExhausted {
-                resource: "adversarial_corpora",
-                limit: 1
-            }
-        ));
-
-        let screening = moderation_screening_input_fixture(
-            "limit-subject",
-            ModerationScreeningVerdict::Quarantine,
-        );
-        let first = handle
-            .record_moderation_screening_result(screening.clone())
-            .expect("record screening at boundary");
-        assert_eq!(
-            handle
-                .record_moderation_screening_result(screening)
-                .expect("replay screening at capacity")
-                .record,
-            first.record
-        );
-        let quarantine_id = first
-            .quarantine
-            .expect("quarantine at boundary")
-            .quarantine_id;
-        handle
-            .review_moderation_quarantine_record(moderation_quarantine_review_input(quarantine_id))
-            .expect("review existing quarantine at capacity");
-        handle
-            .release_moderation_quarantine_record(moderation_quarantine_release_input(
-                quarantine_id,
-            ))
-            .expect("release existing quarantine at capacity");
-        assert!(matches!(
-            handle
-                .record_moderation_screening_result(moderation_screening_input_fixture(
-                    "second-subject",
-                    ModerationScreeningVerdict::Pass,
-                ))
-                .expect_err("new screening above capacity must fail"),
-            ModerationScreeningError::ResourceExhausted {
-                resource: "screening_records",
-                limit: 1
-            }
-        ));
-    }
-
-    #[test]
-    fn moderation_object_viewer_limits_and_checkpoints_survive_restart() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config()))
-            .runtime_retention(RuntimeRetentionPolicy::new(2, 2, 2 * 1024 * 1024))
-            .build();
-        let handle = node_with_test_quarantine_key_wrapper(cfg.clone());
-        let mut sessions = Vec::new();
-        let mut session_inputs = Vec::new();
-        for index in 0_u8..2 {
-            let payload = vec![index.saturating_add(1); 32];
-            let mut screening = moderation_screening_input_fixture(
-                &format!("restart-viewer-{index}"),
-                ModerationScreeningVerdict::Quarantine,
-            );
-            screening.subject_digest = *blake3::hash(&payload).as_bytes();
-            screening.evidence_digest = Some([0xE1_u8.saturating_add(index); 32]);
-            let quarantine_id = handle
-                .record_moderation_screening_result(screening)
-                .expect("record screening at boundary")
-                .quarantine
-                .expect("quarantine record")
-                .quarantine_id;
-            handle
-                .store_moderation_quarantine_object(ModerationQuarantineObjectInput {
-                    quarantine_id,
-                    payload,
-                    captured_at_unix: 1_800_000_100 + u64::from(index),
-                    content_type: None,
-                    notes: None,
-                })
-                .expect("store object at boundary");
-            let input = moderation_evidence_viewer_session_input(
-                quarantine_id,
-                1_800_000_100_000 + u64::from(index) * 1_000,
-                1_800_000_200_000 + u64::from(index) * 1_000,
-            );
-            let session = handle
-                .create_moderation_evidence_viewer_session(input.clone())
-                .expect("create session at boundary");
-            let mut access = moderation_evidence_viewer_access_input(
-                session.session_id,
-                ModerationEvidenceViewerAccessKind::Viewed,
-                input.issued_at_unix_ms + 1,
-            );
-            access.request_digest = [0xD7_u8.saturating_add(index); 32];
-            handle
-                .record_moderation_evidence_viewer_access(access)
-                .expect("record access at boundary");
-            sessions.push(session);
-            session_inputs.push(input);
-        }
-
-        assert_eq!(
-            handle
-                .create_moderation_evidence_viewer_session(session_inputs[0].clone())
-                .expect("replay session at capacity"),
-            sessions[0]
-        );
-        let mut third_session = session_inputs[0].clone();
-        third_session.session_nonce_digest = [0xF1; 32];
-        assert!(matches!(
-            handle
-                .create_moderation_evidence_viewer_session(third_session)
-                .expect_err("new session above capacity must fail"),
-            ModerationEvidenceViewerError::ResourceExhausted {
-                resource: "evidence_viewer_sessions",
-                limit: 2
-            }
-        ));
-        assert!(matches!(
-            handle
-                .record_moderation_evidence_viewer_access(moderation_evidence_viewer_access_input(
-                    sessions[0].session_id,
-                    ModerationEvidenceViewerAccessKind::Seeked,
-                    session_inputs[0].issued_at_unix_ms + 2,
-                ),)
-                .expect_err("new access event above capacity must fail"),
-            ModerationEvidenceViewerError::ResourceExhausted {
-                resource: "evidence_viewer_access_events",
-                limit: 2
-            }
-        ));
-        let objects = handle
-            .export_moderation_quarantine_object_snapshot()
-            .expect("export moderation quarantine object snapshot");
-        let viewer = handle
-            .export_moderation_evidence_viewer_snapshot()
-            .expect("export moderation evidence viewer snapshot");
-        assert_eq!(objects.objects.len(), 2);
-        assert_eq!(viewer.sessions.len(), 2);
-        assert_eq!(viewer.access_events.len(), 2);
-        drop(handle);
-
-        let restored = node_with_test_quarantine_key_wrapper(cfg);
-        let screening = restored
-            .export_moderation_screening_snapshot()
-            .expect("export restored moderation screening snapshot");
-        let objects = restored
-            .export_moderation_quarantine_object_snapshot()
-            .expect("export restored moderation quarantine object snapshot");
-        let viewer = restored
-            .export_moderation_evidence_viewer_snapshot()
-            .expect("export restored moderation evidence viewer snapshot");
-        assert_eq!(screening.screening_records.len(), 2);
-        assert_eq!(objects.objects.len(), 2);
-        assert_eq!(viewer.sessions.len(), 2);
-        assert_eq!(viewer.access_events.len(), 2);
-        assert_eq!(
-            restored
-                .create_moderation_evidence_viewer_session(session_inputs[0].clone())
-                .expect("replay restored session at capacity"),
-            sessions[0]
-        );
-    }
-
-    #[test]
-    fn publish_reputation_snapshot_updates_cache_and_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_reputation_policy();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let envelope = signed_reputation_snapshot_fixture();
-        let snapshot = envelope.snapshot.clone();
-        let expected = envelope
-            .canonical_bytes()
-            .expect("encode signed reputation snapshot");
-        let mut event_receiver = handle.subscribe_reputation_events();
-
-        handle
-            .publish_signed_reputation_snapshot(envelope.clone())
-            .expect("publish signed reputation snapshot");
-
-        let published = publisher.take();
-        assert_eq!(published, vec![expected]);
-        let cached = handle
-            .latest_reputation_snapshot()
-            .expect("latest reputation snapshot");
-        assert_eq!(cached.snapshot_id, snapshot.snapshot_id);
-        assert_eq!(cached.merkle_root, snapshot.merkle_root);
-        let historical = handle
-            .reputation_snapshot(snapshot.snapshot_id)
-            .expect("historical reputation snapshot");
-        assert_eq!(historical.snapshot_id, snapshot.snapshot_id);
-        assert_eq!(historical.merkle_root, snapshot.merkle_root);
-        assert_eq!(
-            handle.latest_signed_reputation_snapshot(),
-            Some(envelope.clone())
-        );
-        assert_eq!(
-            handle.signed_reputation_snapshot(snapshot.snapshot_id),
-            Some(envelope)
-        );
-        let events = handle.reputation_events_since(None, 10);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].sequence, 1);
-        assert_eq!(events[0].snapshot_id, snapshot.snapshot_id);
-        assert_eq!(events[0].merkle_root, snapshot.merkle_root);
-        assert_eq!(handle.latest_reputation_event_sequence(), Some(1));
-        let live_event = event_receiver
-            .try_recv()
-            .expect("live reputation event broadcast");
-        assert_eq!(live_event.sequence, 1);
-        assert_eq!(live_event.snapshot_id, snapshot.snapshot_id);
-        assert!(handle.reputation_events_since(Some(1), 10).is_empty());
-    }
-
-    #[test]
-    fn signed_reputation_admission_fails_closed_without_policy_and_on_adversarial_envelopes() {
-        let (unconfigured, _dir) = storage_config_with_temp_dir();
-        let unconfigured_handle = NodeHandle::new(unconfigured);
-        let error = unconfigured_handle
-            .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture())
-            .expect_err("missing external policy must fail closed");
-        assert!(error.to_string().contains("no external trust policy"));
-        assert!(
-            unconfigured_handle
-                .latest_signed_reputation_snapshot()
-                .is_none()
-        );
-
-        let (configured, _dir) = storage_config_with_reputation_policy();
-        let handle = NodeHandle::new(configured);
-        let now = unix_now_secs();
-        let mut adversarial = Vec::new();
-
-        let mut bad_signature = signed_reputation_snapshot_fixture_with([0x51; 16], now, None);
-        bad_signature.signatures[0].signature[0] ^= 0x80;
-        adversarial.push(bad_signature);
-
-        let mut wrong_policy = signed_reputation_snapshot_fixture_with([0x52; 16], now, None);
-        wrong_policy.policy_digest[0] ^= 0x40;
-        adversarial.push(wrong_policy);
-
-        adversarial.push(signed_reputation_snapshot_fixture_with(
-            [0x53; 16],
-            now.saturating_sub(601),
-            None,
-        ));
-        adversarial.push(signed_reputation_snapshot_fixture_with(
-            [0x54; 16],
-            now.saturating_add(60),
-            None,
-        ));
-
-        let mut tampered_evidence = signed_reputation_snapshot_fixture_with([0x55; 16], now, None);
-        tampered_evidence.scoring_evidence.provider_inputs[0]
-            .metrics
-            .por_success_bps -= 1;
-        adversarial.push(tampered_evidence);
-
-        let mut untrusted_signer = signed_reputation_snapshot_fixture_with([0x56; 16], now, None);
-        untrusted_signer.signatures[0].signer_id = "attacker".to_owned();
-        adversarial.push(untrusted_signer);
-
-        let mut no_quorum = signed_reputation_snapshot_fixture_with([0x57; 16], now, None);
-        no_quorum.signatures.clear();
-        adversarial.push(no_quorum);
-
-        for envelope in adversarial {
-            handle
-                .publish_signed_reputation_snapshot(envelope)
-                .expect_err("adversarial signed envelope must be rejected");
-            assert!(handle.latest_reputation_snapshot().is_none());
-            assert_eq!(handle.pending_governance_publication_count(), 0);
-        }
-    }
-
-    #[test]
-    fn reputation_trust_policy_loading_rejects_missing_noncanonical_and_unsafe_files() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let missing = root.join("missing-policy.to");
-        let missing_config = StorageConfig::builder()
-            .enabled(false)
-            .reputation_trust_policy_path(Some(missing))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(missing_config),
-            Err(NodeInitError::ReputationTrustPolicy { .. })
-        ));
-
-        let malformed = root.join("malformed-policy.to");
-        write_local_checkpoint_atomic(&malformed, b"not canonical Norito")
-            .expect("write malformed policy");
-        let malformed_config = StorageConfig::builder()
-            .enabled(false)
-            .reputation_trust_policy_path(Some(malformed))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(malformed_config),
-            Err(NodeInitError::ReputationTrustPolicy { .. })
-        ));
-
-        let oversized = root.join("oversized-policy.to");
-        let oversized_bytes = vec![0_u8; MAX_REPUTATION_TRUST_POLICY_ENCODED_BYTES + 1];
-        write_local_checkpoint_atomic(&oversized, &oversized_bytes)
-            .expect("write oversized policy");
-        let oversized_config = StorageConfig::builder()
-            .enabled(false)
-            .reputation_trust_policy_path(Some(oversized))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(oversized_config),
-            Err(NodeInitError::ReputationTrustPolicy { .. })
-        ));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-
-            let target = root.join("valid-policy.to");
-            write_local_checkpoint_atomic(
-                &target,
-                &reputation_trust_policy_fixture()
-                    .canonical_bytes()
-                    .expect("encode valid policy"),
-            )
-            .expect("write valid policy");
-
-            let symlink_path = root.join("policy-symlink.to");
-            symlink(&target, &symlink_path).expect("create policy symlink");
-            let symlink_config = StorageConfig::builder()
-                .enabled(false)
-                .reputation_trust_policy_path(Some(symlink_path))
-                .build();
-            assert!(matches!(
-                NodeHandle::try_new(symlink_config),
-                Err(NodeInitError::ReputationTrustPolicy { .. })
-            ));
-
-            let writable_path = root.join("writable-policy.to");
-            write_local_checkpoint_atomic(
-                &writable_path,
-                &reputation_trust_policy_fixture()
-                    .canonical_bytes()
-                    .expect("encode writable policy"),
-            )
-            .expect("write policy before permission tamper");
-            fs::set_permissions(&writable_path, fs::Permissions::from_mode(0o666))
-                .expect("make policy writable by other users");
-            let writable_config = StorageConfig::builder()
-                .enabled(false)
-                .reputation_trust_policy_path(Some(writable_path))
-                .build();
-            assert!(matches!(
-                NodeHandle::try_new(writable_config),
-                Err(NodeInitError::ReputationTrustPolicy { .. })
-            ));
-
-            let hardlink_path = root.join("policy-hardlink.to");
-            fs::hard_link(&target, &hardlink_path).expect("create policy hard link");
-            let hardlink_config = StorageConfig::builder()
-                .enabled(false)
-                .reputation_trust_policy_path(Some(hardlink_path))
-                .build();
-            assert!(matches!(
-                NodeHandle::try_new(hardlink_config),
-                Err(NodeInitError::ReputationTrustPolicy { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn reputation_snapshot_rejects_conflicting_ids_and_evicts_only_unreferenced_history() {
-        let (base, _dir) = storage_config_with_reputation_policy();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .reputation_trust_policy_path(base.reputation_trust_policy_path().cloned())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024))
-            .build();
-        let handle = NodeHandle::new(cfg);
-        handle.set_governance_publisher(Arc::new(RecordingPublisher::default()));
-        let first = signed_reputation_snapshot_fixture();
-        handle
-            .publish_signed_reputation_snapshot(first.clone())
-            .expect("publish first snapshot");
-
-        let conflicting = signed_reputation_snapshot_fixture_with(
-            first.snapshot.snapshot_id,
-            first.snapshot.generated_at_unix + 1,
-            None,
-        );
-        let conflict_error = handle
-            .publish_signed_reputation_snapshot(conflicting)
-            .expect_err("conflicting canonical bytes under one id must fail");
-        assert!(conflict_error.to_string().contains("conflicts"));
-
-        let broken_head = signed_reputation_snapshot_fixture_with(
-            [0x43; 16],
-            first.snapshot.generated_at_unix + 1,
-            None,
-        );
-        let head_error = handle
-            .publish_signed_reputation_snapshot(broken_head)
-            .expect_err("snapshot must extend current head");
-        assert!(head_error.to_string().contains("exact retained head"));
-
-        let next = signed_reputation_snapshot_fixture_with(
-            [0x44; 16],
-            first.snapshot.generated_at_unix + 1,
-            Some(first.snapshot.snapshot_id),
-        );
-        handle
-            .publish_signed_reputation_snapshot(next)
-            .expect("unreferenced predecessor can be safely evicted");
-        assert_eq!(
-            handle
-                .latest_reputation_snapshot()
-                .map(|snapshot| snapshot.snapshot_id),
-            Some([0x44; 16])
-        );
-        assert!(
-            handle
-                .reputation_snapshot(first.snapshot.snapshot_id)
-                .is_none()
-        );
-        assert_eq!(handle.reputation_events_since(None, 10).len(), 1);
-        assert_eq!(
-            handle.reputation_events_since(None, 10)[0].snapshot_id,
-            [0x44; 16]
-        );
-    }
-
-    #[test]
-    fn reputation_snapshot_publish_failure_keeps_durable_state_for_exact_retry() {
-        let (cfg, _dir) = storage_config_with_reputation_policy();
-        let handle = NodeHandle::new(cfg.clone());
-        let failing = Arc::new(FailingPublisher::default());
-        handle.set_governance_publisher(failing.clone());
-        let envelope = signed_reputation_snapshot_fixture();
-        let snapshot = envelope.snapshot.clone();
-
-        handle
-            .publish_signed_reputation_snapshot(envelope.clone())
-            .expect_err("external publisher failure is surfaced");
-        assert_eq!(failing.attempts(), 1);
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        assert_eq!(
-            handle.latest_reputation_snapshot(),
-            Some(snapshot.clone()),
-            "local commit must survive publication failure"
-        );
-        assert_eq!(handle.reputation_events_since(None, 10).len(), 1);
-        drop(handle);
-
-        let restored = NodeHandle::new(cfg);
-        assert_eq!(
-            restored.latest_reputation_snapshot(),
-            Some(snapshot.clone())
-        );
-        assert_eq!(restored.reputation_events_since(None, 10).len(), 1);
-        assert_eq!(
-            restored.latest_signed_reputation_snapshot(),
-            Some(envelope.clone())
-        );
-        assert_eq!(restored.pending_governance_publication_count(), 1);
-        let recording = Arc::new(RecordingPublisher::default());
-        restored
-            .try_set_governance_publisher(recording.clone())
-            .expect("publisher registration replays durable pending snapshot");
-        assert_eq!(
-            recording.take(),
-            vec![envelope.canonical_bytes().expect("encode signed snapshot")]
-        );
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-        assert_eq!(restored.reputation_events_since(None, 10).len(), 1);
-    }
-
-    #[test]
-    fn reputation_restart_rejects_missing_or_changed_external_policy() {
-        let (cfg, _dir) = storage_config_with_reputation_policy();
-        let envelope = signed_reputation_snapshot_fixture();
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_signed_reputation_snapshot(envelope)
-            .expect("persist signed reputation envelope");
-        drop(handle);
-
-        let no_policy_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(cfg.data_dir().clone())
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new(no_policy_config),
-            Err(NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            })
-        ));
-
-        let policy_path = cfg
-            .reputation_trust_policy_path()
-            .expect("configured reputation policy");
-        let mut changed_policy = reputation_trust_policy_fixture();
-        changed_policy.policy_id[0] ^= 0x01;
-        write_local_checkpoint_atomic(
-            policy_path,
-            &changed_policy
-                .canonical_bytes()
-                .expect("encode changed policy"),
-        )
-        .expect("replace reputation policy");
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn reputation_restart_reuses_original_admission_time_for_freshness() {
-        let mut short_policy = reputation_trust_policy_fixture();
-        short_policy.max_snapshot_age_secs = 1;
-        let (cfg, _dir) = storage_config_with_reputation_policy_fixture(&short_policy);
-        let handle = NodeHandle::new(cfg.clone());
-        let envelope = signed_reputation_snapshot_fixture_for_policy(
-            &short_policy,
-            [0x61; 16],
-            unix_now_secs(),
-            None,
-        );
-        handle
-            .publish_signed_reputation_snapshot(envelope.clone())
-            .expect("admit fresh signed envelope");
-        drop(handle);
-
-        std::thread::sleep(Duration::from_secs(2));
-        let restored = NodeHandle::try_new(cfg)
-            .expect("restart replays the persisted original admission time");
-        assert_eq!(restored.latest_signed_reputation_snapshot(), Some(envelope));
-    }
-
-    #[test]
-    fn governance_outbox_survives_restart_without_a_publisher_and_replays_on_registration() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let issuance = proof_token_issuance_fixture();
-        let expected = to_bytes(&issuance).expect("encode proof-token issuance");
-        let handle = NodeHandle::new(cfg.clone());
-
-        handle
-            .publish_proof_token_issuance(issuance)
-            .expect("durably queue without a publisher");
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        drop(handle);
-
-        let restored = NodeHandle::new(cfg.clone());
-        assert_eq!(restored.pending_governance_publication_count(), 1);
-        let recording = Arc::new(RecordingPublisher::default());
-        restored
-            .try_set_governance_publisher(recording.clone())
-            .expect("replay pending issuance");
-        assert_eq!(recording.take(), vec![expected]);
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-        drop(restored);
-
-        let acknowledged = NodeHandle::new(cfg);
-        assert_eq!(acknowledged.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn governance_outbox_deduplicates_pending_payloads_and_fails_closed_at_retention_limit() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024))
-            .build();
-        let handle = NodeHandle::new(cfg);
-        let first = proof_token_issuance_fixture();
-
-        handle
-            .publish_proof_token_issuance(first.clone())
-            .expect("queue first issuance");
-        handle
-            .publish_proof_token_issuance(first)
-            .expect("exact pending retry is idempotent");
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-
-        let mut second = proof_token_issuance_fixture();
-        second.token_id = [0x71; 16];
-        second.token_blake3 = [0x72; 32];
-        let err = handle
-            .publish_proof_token_issuance(second)
-            .expect_err("outbox retention exhaustion must fail closed");
-        assert!(err.to_string().contains("retention exhausted"));
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-    }
-
-    #[test]
-    fn governance_outbox_replays_at_least_once_after_publish_before_ack_crash() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let issuance = proof_token_issuance_fixture();
-        let expected = to_bytes(&issuance).expect("encode proof-token issuance");
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_proof_token_issuance(issuance)
-            .expect("queue issuance");
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let before_ack = fs::read(&checkpoint_path).expect("read pending checkpoint");
-
-        let recording = Arc::new(RecordingPublisher::default());
-        handle
-            .try_set_governance_publisher(recording.clone())
-            .expect("publish and acknowledge issuance");
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-
-        write_local_checkpoint_atomic(&checkpoint_path, &before_ack)
-            .expect("simulate crash before acknowledgement became durable");
-        drop(handle);
-        let restored = NodeHandle::new(cfg);
-        restored
-            .try_set_governance_publisher(recording.clone())
-            .expect("at-least-once replay succeeds");
-        assert_eq!(recording.take(), vec![expected.clone(), expected]);
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn governance_outbox_checkpoint_rejects_digest_kind_and_sequence_tampering() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_proof_token_issuance(proof_token_issuance_fixture())
-            .expect("queue issuance");
-        drop(handle);
-
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let original = fs::read(&path).expect("read auxiliary checkpoint");
-        for tamper in 0..3 {
-            let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-                norito::decode_from_bytes(&original).expect("decode auxiliary checkpoint");
-            let entry = checkpoint
-                .governance_outbox_entries
-                .first_mut()
-                .expect("pending outbox entry");
-            match tamper {
-                0 => entry.payload_digest[0] ^= 0x80,
-                1 => entry.kind = GovernanceOutboxKindV1::DealSettlement,
-                2 => entry.sequence = checkpoint.governance_outbox_next_sequence,
-                _ => unreachable!(),
-            }
-            write_local_checkpoint_atomic(
-                &path,
-                &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"),
-            )
-            .expect("write tampered checkpoint");
-            assert!(matches!(
-                NodeHandle::try_new(cfg.clone()),
-                Err(NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                })
-            ));
-        }
-        write_local_checkpoint_atomic(&path, &original).expect("restore original checkpoint");
-        assert!(NodeHandle::try_new(cfg).is_ok());
-    }
-
-    #[test]
-    fn governance_outbox_checkpoint_rejects_semantically_tampered_audit_header() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_gc_audit_event(GcAuditPayloadV1 {
-                version: GC_AUDIT_PAYLOAD_VERSION_V1,
-                manifest_digest: [0x81; 32],
-                provider_id: [0; 32],
-                evicted_at_unix: 1_800_000_000,
-                freed_bytes: 0,
-                reason: GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1.to_owned(),
-                blocked_reason: Some(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1.to_owned()),
-            })
-            .expect("queue blocked GC audit");
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        drop(handle);
-
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let bytes = fs::read(&path).expect("read auxiliary checkpoint");
-        let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&bytes).expect("decode auxiliary checkpoint");
-        let entry = checkpoint
-            .governance_outbox_entries
-            .first_mut()
-            .expect("pending audit entry");
-        let mut audit: GcAuditEventV1 =
-            norito::decode_from_bytes(&entry.payload_bytes).expect("decode GC audit event");
-        audit.header.signer = "attacker".to_owned();
-        entry.payload_bytes = norito::to_bytes(&audit).expect("encode tampered audit event");
-        entry.payload_digest = *blake3::hash(&entry.payload_bytes).as_bytes();
-        entry.binding_digest = governance_outbox_binding_digest(
-            entry.version,
-            entry.sequence,
-            entry.kind,
-            entry.payload_digest,
-            entry.provenance.as_ref(),
-        );
-        write_local_checkpoint_atomic(
-            &path,
-            &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"),
-        )
-        .expect("write tampered checkpoint");
-
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn reputation_checkpoint_rejects_event_snapshot_metadata_tampering() {
-        let (cfg, _dir) = storage_config_with_reputation_policy();
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture())
-            .expect("publish signed snapshot");
-        drop(handle);
-
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let bytes = fs::read(&path).expect("read auxiliary checkpoint");
-        let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&bytes).expect("decode auxiliary checkpoint");
-        checkpoint.reputation_events[0].snapshot_id = [0x99; 16];
-        write_local_checkpoint_atomic(
-            &path,
-            &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"),
-        )
-        .expect("write tampered checkpoint");
-
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn reputation_checkpoint_rejects_envelope_admission_and_outbox_tampering() {
-        let (cfg, _dir) = storage_config_with_reputation_policy();
-        let handle = NodeHandle::new(cfg.clone());
-        handle
-            .publish_signed_reputation_snapshot(signed_reputation_snapshot_fixture())
-            .expect("persist signed reputation envelope");
-        drop(handle);
-
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let original = fs::read(&path).expect("read auxiliary checkpoint");
-        for case in 0..7_u8 {
-            let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-                norito::decode_from_bytes(&original).expect("decode auxiliary checkpoint");
-            match case {
-                0 => {
-                    checkpoint.reputation_snapshots[0].version ^= 1;
-                }
-                1 => checkpoint.reputation_snapshots[0].admitted_at_unix = 0,
-                2 => {
-                    checkpoint.reputation_snapshots[0].envelope.signatures[0].signature[0] ^= 0x80;
-                }
-                3 => checkpoint.reputation_snapshots[0].envelope.policy_digest[0] ^= 0x40,
-                4 => {
-                    checkpoint.reputation_snapshots[0]
-                        .envelope
-                        .scoring_evidence_digest[0] ^= 0x20;
-                }
-                5 => checkpoint.reputation_snapshots[0].encoded_len ^= 1,
-                6 => {
-                    let replacement =
-                        signed_reputation_snapshot_fixture_with([0x7A; 16], unix_now_secs(), None);
-                    let entry = checkpoint
-                        .governance_outbox_entries
-                        .first_mut()
-                        .expect("pending reputation outbox entry");
-                    entry.payload_bytes = replacement
-                        .canonical_bytes()
-                        .expect("encode replacement signed envelope");
-                    entry.payload_digest = *blake3::hash(&entry.payload_bytes).as_bytes();
-                    entry.binding_digest = governance_outbox_binding_digest(
-                        entry.version,
-                        entry.sequence,
-                        entry.kind,
-                        entry.payload_digest,
-                        entry.provenance.as_ref(),
-                    );
-                }
-                _ => unreachable!("bounded checkpoint tamper case"),
-            }
-            write_local_checkpoint_atomic(
-                &path,
-                &norito::to_bytes(&checkpoint).expect("encode tampered checkpoint"),
-            )
-            .expect("write tampered checkpoint");
-            assert!(matches!(
-                NodeHandle::try_new(cfg.clone()),
-                Err(NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                })
-            ));
-        }
-    }
-
-    #[test]
-    fn publish_appeal_finance_report_writes_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let report = appeal_finance_report_fixture();
-        let expected = to_bytes(&report).expect("encode appeal finance report");
-
-        handle
-            .publish_authenticated_appeal_finance_report(
-                report.clone(),
-                governance_submission_account(0xB3),
-            )
-            .expect("publish appeal finance report");
-
-        let published = publisher.take();
-        assert_eq!(published, vec![expected]);
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 0);
-    }
-
-    #[test]
-    fn authenticated_governance_outbox_binds_publisher_and_rejects_reattribution() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        let publisher_key = KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::Ed25519)
-            .expect("derive finance publisher key");
-        let publisher = AccountId::new(publisher_key.public_key().clone());
-        let other_key = KeyPair::try_from_seed(vec![0xB5; 32], Algorithm::Ed25519)
-            .expect("derive alternate finance publisher key");
-        let other = AccountId::new(other_key.public_key().clone());
-        let report = appeal_finance_report_fixture();
-
-        handle
-            .publish_authenticated_appeal_finance_report(report.clone(), publisher.clone())
-            .expect("enqueue authenticated finance report");
-        handle
-            .publish_authenticated_appeal_finance_report(report.clone(), publisher.clone())
-            .expect("same publisher retry is idempotent");
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        let error = handle
-            .publish_authenticated_appeal_finance_report(report, other.clone())
-            .expect_err("another publisher cannot claim the retained canonical payload");
-        assert!(
-            error
-                .to_string()
-                .contains("conflicts with retained authenticated provenance")
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 0);
-
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let checkpoint_bytes = fs::read(&checkpoint_path).expect("read governance checkpoint");
-        let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&checkpoint_bytes).expect("decode governance checkpoint");
-        let entry = checkpoint
-            .governance_outbox_entries
-            .first_mut()
-            .expect("authenticated governance outbox entry");
-        let provenance = entry
-            .provenance
-            .as_mut()
-            .expect("governance entry retains authenticated provenance");
-        assert_eq!(provenance.publisher_account(), &publisher);
-        assert_eq!(
-            provenance.origin(),
-            GovernanceSubmissionOriginV1::AppealFinanceReport
-        );
-        provenance.publisher_account = other;
-        drop(handle);
-        write_local_checkpoint_atomic(
-            &checkpoint_path,
-            &norito::to_bytes(&checkpoint).expect("encode tampered governance checkpoint"),
-        )
-        .expect("write tampered governance checkpoint");
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            })
-        ));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0091, "lib.rs", "authenticated_governance_outbox_binds_publisher_and_rejects_reattribution", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e738a9f7bb3b6c0b7f65c7531ab593ea6a3d4f90b6fa21e2ccd11ed6f31c3271", "5a2585d64968d2b555c4b8d3b9f5b22134ac06ac3e5e553e8e2082f6ef675ca0", "12c371efaed9c78452a3f79ff714b1696a093d7fc0538bb135f42fc513a30973", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); let publisher_key = KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::Ed25519) .expect("derive finance publisher key"); let publisher = AccountId::new(publisher_key.public_key().clone()); let other_key = KeyPair::try_from_seed(vec![0xB5; 32], Algorithm::Ed25519) .expect("derive alternate finance publisher key"); let other = AccountId::new(other_key.public_key().clone()); let report = appeal_finance_report_fixture(); handle .publish_authenticated_appeal_finance_report(report.clone(), publisher.clone()) .expect("enqueue authenticated finance report"); handle .publish_authenticated_appeal_finance_report(report.clone(), publisher.clone()) .expect("same publisher retry is idempotent"); assert_eq!(handle.pending_governance_publication_count(), 1); let error = handle .publish_authenticated_appeal_finance_report(report, other.clone()) .expect_err("another publisher cannot claim the retained canonical payload"); assert!( error .to_string() .contains("conflicts with retained authenticated provenance") ); assert_eq!(handle.pending_governance_publication_count(), 1); assert_eq!(handle.transparency_ledger_source_entry_count(), 0); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let checkpoint_bytes = fs::read(&checkpoint_path).expect("read governance checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&checkpoint_bytes).expect("decode governance checkpoint"); let entry = checkpoint .governance_outbox_entries .first_mut() .expect("authenticated governance outbox entry"); let provenance = entry .provenance .as_mut() .expect("governance entry retains authenticated provenance"); assert_eq!(provenance.publisher_account(), &publisher); assert_eq!( provenance.origin(), GovernanceSubmissionOriginV1::AppealFinanceReport ); provenance.publisher_account = other; drop(handle); write_local_checkpoint_atomic( &checkpoint_path, &norito::to_bytes(&checkpoint).expect("encode tampered governance checkpoint"), ) .expect("write tampered governance checkpoint"); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::Checkpoint { component: "auxiliary runtime", .. }) )); });
 
     #[test]
     fn publish_transparency_ledger_publication_writes_governance_publisher() {
@@ -24126,2085 +19808,81 @@ mod tests {
         decoded.validate().expect("publication validates");
     }
 
-    #[test]
-    fn direct_privacy_publication_rejects_unfenced_outbox_mutation() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let publication = NodeHandle::build_privacy_aggregate_publication(
-            *b"cycle-2026-wk-03",
-            1_800_000_000,
-            1_800_604_800,
-            1_800_604_800,
-            None,
-            vec![privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0)],
-        )
-        .expect("build privacy aggregate publication");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0092, "lib.rs", "direct_privacy_publication_rejects_unfenced_outbox_mutation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1767e4f1935d3053fa8dc27e02e4e7f6a736de3817c52bc564c155d512614474", "bb27dd1c7225b925ed85500ff307f770e80cd588bd7497dedaa857a210b87a6b", "a2f872cc015fc4bc9a3b602a8e7294b7f4c9329a9fb76884c6541baa420c9a72", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let publication = NodeHandle::build_privacy_aggregate_publication( *b"cycle-2026-wk-03", 1_800_000_000, 1_800_604_800, 1_800_604_800, None, vec![privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0)], ) .expect("build privacy aggregate publication"); let error = handle .publish_transparency_ledger_publication(publication) .expect_err("direct privacy publication must not bypass leader fencing"); assert!( error .to_string() .contains("must use the finalized release scheduler") ); assert_eq!(handle.pending_governance_publication_count(), 0); assert!(publisher.take().is_empty()); });
 
-        let error = handle
-            .publish_transparency_ledger_publication(publication)
-            .expect_err("direct privacy publication must not bypass leader fencing");
-        assert!(
-            error
-                .to_string()
-                .contains("must use the finalized release scheduler")
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert!(publisher.take().is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0093, "lib.rs", "publish_proof_token_issuance_writes_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "44dd75dcd4aaa00c16244b693ba0bc0f93df3ba631f7aa5f71d308eb69ffb20a", "d372a370fb20bd85a4d1b98a5f0d7fa306ffe915b5508daca928691925076244", "f70a2f7a0c7fe00f2db0a52fff1cbc8c8e88b1cc073f60c0bd77b332f4e9f6dc", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let issuance = proof_token_issuance_fixture(); let expected = to_bytes(&issuance).expect("encode proof-token issuance"); handle .publish_proof_token_issuance(issuance.clone()) .expect("publish proof-token issuance"); let published = publisher.take(); assert_eq!(published, vec![expected]); let decoded: ProofTokenIssuanceV1 = norito::decode_from_bytes(&published[0]).expect("decode proof-token issuance"); assert_eq!(decoded, issuance); decoded.validate().expect("issuance validates"); });
 
-    #[test]
-    fn publish_proof_token_issuance_writes_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let issuance = proof_token_issuance_fixture();
-        let expected = to_bytes(&issuance).expect("encode proof-token issuance");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0094, "lib.rs", "publish_proof_token_base64_issuance_derives_and_writes_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e3720feed03feb0fab7890c235b08732076a188f316f531424648ae1eac255c7", "5a0de21a78e3c3a5ff79cc631c31b8dc8be041657f62842443b610498735ed02", "59e096ff3123dec41a044464b72130e3c309d724efd7e0fec0beee34d14b6d88", 9 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let issuance = handle .publish_proof_token_base64_issuance( VALID_PROOF_TOKEN_B64, proof_token_signer_key_fixture(), Some([0x65; 32]), Some([0x66; 32]), vec![ iroha_data_model::sorafs::transparency::ModerationLedgerMetadataV1 { key: "issuer".to_string(), value: "gateway-a".to_string(), }, ], ) .expect("publish proof-token issuance from base64"); assert_eq!(issuance.token_id, [0x61; 16]); assert_eq!(issuance.issued_at_unix, 1_800_000_030); assert_eq!(issuance.expires_at_unix, Some(1_800_086_430)); assert_eq!(issuance.moderation_action_code, 2); assert_eq!(issuance.signer_key, proof_token_signer_key_fixture()); assert_eq!(issuance.blinded_digest, [0x64; 32]); assert_eq!( issuance.entry_ids, vec!["denylist/global".to_string(), "gar/policy/42".to_string()] ); let published = publisher.take(); assert_eq!(published.len(), 1); let decoded: ProofTokenIssuanceV1 = norito::decode_from_bytes(&published[0]).expect("decode proof-token issuance"); assert_eq!(decoded, issuance); });
 
-        handle
-            .publish_proof_token_issuance(issuance.clone())
-            .expect("publish proof-token issuance");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0095, "lib.rs", "record_transparency_ledger_source_entry_is_idempotent_and_rejects_conflicts", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "62f36fb895e7f139e1b3fd50904385268ee66ff6a55c75a690962d7d11a8c6ad", "5a8704252552624f28311c64c0ddce34bef8716cdfc4ecff60afc66af63963d9", "9c2792bdedc5186205c0f2c3b8aa2efa979bf3232443e346abfb781045086019", 2 => { use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1; let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let entry = transparency_ledger_source_entry( "gar-1", 1_800_000_010, ModerationLedgerEntryKindV1::GarEnforcementReceipt, "gar-receipt-1", 0x50, ); handle .record_transparency_ledger_source_entry(entry.clone()) .expect("record source entry"); handle .record_transparency_ledger_source_entry(entry.clone()) .expect("exact duplicate is idempotent"); let mut conflicting = entry; conflicting.payload_digest = [0xA5; 32]; let err = handle .record_transparency_ledger_source_entry(conflicting) .expect_err("conflicting source entry rejected"); assert!( err.to_string() .contains("conflicts with retained canonical data") ); assert_eq!(handle.transparency_ledger_source_entry_count(), 1); });
 
-        let published = publisher.take();
-        assert_eq!(published, vec![expected]);
-        let decoded: ProofTokenIssuanceV1 =
-            norito::decode_from_bytes(&published[0]).expect("decode proof-token issuance");
-        assert_eq!(decoded, issuance);
-        decoded.validate().expect("issuance validates");
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0096, "lib.rs", "publish_transparency_ledger_source_entries_builds_and_publishes_publication", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8743e0ff91f16ecfd0cf21f4bf177f69975865f9c99989620b4e8175d8d28e19", "c9d266cd8f672f928db125a267b87f74944211706a763a6fc51103a065fec97f", "eff91482624974948216bb27e3e6d6abc855db2d800df7cebfa39032bc9def91", 8 => { use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1; let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); for entry in [ transparency_ledger_source_entry( "redaction-1", 1_800_000_030, ModerationLedgerEntryKindV1::Redaction, "redaction-case-1", 0x70, ), transparency_ledger_source_entry( "gar-1", 1_800_000_010, ModerationLedgerEntryKindV1::GarEnforcementReceipt, "gar-receipt-1", 0x50, ), transparency_ledger_source_entry( "hold-1", 1_800_000_030, ModerationLedgerEntryKindV1::LegalHold, "hold-case-1", 0x60, ), transparency_ledger_source_entry( "appeal-1", 1_800_000_005, ModerationLedgerEntryKindV1::AppealOutcome, "appeal-case-1", 0x40, ), transparency_ledger_source_entry( "future-1", 1_800_604_900, ModerationLedgerEntryKindV1::EvidenceAccess, "evidence-view-1", 0x80, ), ] { handle .record_transparency_ledger_source_entry(entry) .expect("record source entry"); } let publication = handle .publish_transparency_ledger_cycle_from_source_entries( *b"cycle-src-pub001", 1_800_000_000, 1_800_604_800, 1_800_604_801, Some([0x44; 32]), ) .expect("publish transparency source cycle"); publication.validate().expect("publication validates"); assert_eq!(publication.block.entry_count, 4); assert_eq!(publication.block.previous_block_hash, Some([0x44; 32])); let subjects = publication .proofs .iter() .map(|proof| proof.entry.subject.as_str()) .collect::<Vec<_>>(); assert_eq!( subjects, vec![ "appeal-case-1", "gar-receipt-1", "hold-case-1", "redaction-case-1" ] ); for (index, proof) in publication.proofs.iter().enumerate() { assert_eq!(proof.entry.sequence, u64::try_from(index).unwrap() + 1); assert_eq!(proof.entry.cycle_id, publication.block.cycle_id); assert_ne!(proof.entry.entry_id, [0; 16]); } let published = publisher.take(); assert_eq!(published.len(), 1); let decoded: ModerationLedgerCyclePublicationV1 = norito::decode_from_bytes(&published[0]) .expect("decode transparency source publication"); assert_eq!(decoded, publication); });
 
-    #[test]
-    fn publish_proof_token_base64_issuance_derives_and_writes_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0097, "lib.rs", "publish_transparency_ledger_source_entries_rejects_empty_window", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a89b478cc6c7b693879196e6f44bfaa39aaa91d5ad271d0d0c75f8d9d899da3d", "08ca868f02cf3a3c89143f80905e487f63ccc571ccf2e91d1d48c7630779b028", "c5dbf667b404e66b556bebd873c449e50961163d20bf1f82bb6ebb6513ca0a0c", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let err = handle .publish_transparency_ledger_cycle_from_source_entries( *b"cycle-src-pub001", 1_800_000_000, 1_800_604_800, 1_800_604_801, None, ) .expect_err("empty source window rejected"); assert!(err.to_string().contains("no source entries")); assert!(publisher.take().is_empty()); });
 
-        let issuance = handle
-            .publish_proof_token_base64_issuance(
-                VALID_PROOF_TOKEN_B64,
-                proof_token_signer_key_fixture(),
-                Some([0x65; 32]),
-                Some([0x66; 32]),
-                vec![
-                    iroha_data_model::sorafs::transparency::ModerationLedgerMetadataV1 {
-                        key: "issuer".to_string(),
-                        value: "gateway-a".to_string(),
-                    },
-                ],
-            )
-            .expect("publish proof-token issuance from base64");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0098, "lib.rs", "record_concrete_transparency_source_entries_builds_publication", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d6888f6ca3b131b186d7cda7c5ef4f9fa1ca589d96a7c1624f5d2f9dbc8c5f1b", "7ffe378618458c63aa9c3e0fe7138d55564f7bb1cc631f92180be4b6a4afc4fd", "9e74e3a802f01235102bd90de2df7e322d973563d4f65f3cdccef95c788f883f", 5 => { use iroha_data_model::sorafs::{ gar::GarEnforcementActionV1, transparency::ModerationLedgerEntryKindV1, }; let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); handle .record_gar_enforcement_receipt_transparency_entry(&gar_enforcement_receipt_fixture( GarEnforcementActionV1::LegalHold, )) .expect("record GAR receipt source entry"); let moderation_event = SoraFsModerationBallotGovernanceEventV1 { version: SORAFS_MODERATION_BALLOT_GOVERNANCE_EVENT_VERSION_V1, sequence: 7, kind: SoraFsModerationBallotGovernanceEventKindV1::BallotTallied, generated_at_unix_ms: 1_800_000_020_000, case_id: "case-42".to_string(), round_id: "round-1".to_string(), juror_id: None, committed_count: 3, revealed_count: 3, challenge_count: 0, tally: Some(SoraFsModerationBallotGovernanceTallyV1 { case_id: "case-42".to_string(), round_id: "round-1".to_string(), counts: SoraFsModerationVoteCountsV1 { uphold: 1, overturn: 2, modify: 0, escalate: 0, }, votes_total: 3, quorum: 2, winning_choice: Some(SoraFsModerationVoteChoiceV1::Overturn), contested: false, tallied_at_unix_ms: 1_800_000_020_000, }), challenge: None, }; handle .record_moderation_ballot_governance_transparency_entry(&moderation_event) .expect("record moderation governance source entry"); let report = appeal_finance_report_fixture(); handle .record_appeal_finance_report_transparency_entry(&report) .expect("record appeal report source entry"); let receipt = appeal_finance_settlement_receipt_fixture(); handle .record_appeal_finance_settlement_receipt_transparency_entry(&receipt) .expect("record appeal settlement source entry"); assert_eq!(handle.transparency_ledger_source_entry_count(), 4); let publication = handle .publish_transparency_ledger_cycle_from_source_entries( *b"cycle-src-pub002", 1_800_000_000, 1_800_604_800, 1_800_604_801, None, ) .expect("publish concrete source cycle"); publication.validate().expect("publication validates"); assert_eq!(publication.block.entry_count, 4); let kinds = publication .proofs .iter() .map(|proof| proof.entry.kind.clone()) .collect::<Vec<_>>(); assert_eq!( kinds, vec![ ModerationLedgerEntryKindV1::LegalHold, ModerationLedgerEntryKindV1::ModerationAction, ModerationLedgerEntryKindV1::AppealOutcome, ModerationLedgerEntryKindV1::AppealOutcome, ] ); assert!( publication .proofs .iter() .any(|proof| proof.entry.subject == "docs.sora@docs.gateway.sora.net") ); assert!( publication .proofs .iter() .any(|proof| proof.entry.subject == "case-42:drawdown_non_refund") ); });
 
-        assert_eq!(issuance.token_id, [0x61; 16]);
-        assert_eq!(issuance.issued_at_unix, 1_800_000_030);
-        assert_eq!(issuance.expires_at_unix, Some(1_800_086_430));
-        assert_eq!(issuance.moderation_action_code, 2);
-        assert_eq!(issuance.signer_key, proof_token_signer_key_fixture());
-        assert_eq!(issuance.blinded_digest, [0x64; 32]);
-        assert_eq!(
-            issuance.entry_ids,
-            vec!["denylist/global".to_string(), "gar/policy/42".to_string()]
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0099, "lib.rs", "publish_privacy_aggregate_cycle_builds_and_publishes_publication", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "725961cc49c5d91f58da50e1fcafe1ca79668177e0d939976ccc1680021f7be4", "2ce3af9eeabdaf607917a30249adcdbf7e8905358afb8a1016423f36a1c0e03c", "6fefa115bca53774b179322e905bbf2cabb471ad3084c5564a6593265a935c5e", 5 => { use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1; let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let cycle_id = *b"cycle-2026-wk-03"; let aggregate_b = privacy_aggregate_fixture("sfm4c-jurisdiction-b", 0xB0); let aggregate_a = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0); let publication = handle .publish_privacy_aggregate_cycle( cycle_id, 1_800_000_000, 1_800_604_800, 1_800_604_801, None, vec![aggregate_b, aggregate_a], ) .expect("publish privacy aggregate cycle"); publication.validate().expect("publication validates"); assert_eq!(publication.block.entry_count, 2); let subjects = publication .proofs .iter() .map(|proof| proof.entry.subject.as_str()) .collect::<Vec<_>>(); assert_eq!( subjects, vec!["sfm4c-jurisdiction-a", "sfm4c-jurisdiction-b"] ); assert!( publication .proofs .iter() .all(|proof| proof.entry.kind == ModerationLedgerEntryKindV1::PrivacyAggregate) ); let published = publisher.take(); assert_eq!(published.len(), 1); let decoded: ModerationLedgerCyclePublicationV1 = norito::decode_from_bytes(&published[0]).expect("decode privacy aggregate publication"); assert_eq!(decoded, publication); });
 
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-        let decoded: ProofTokenIssuanceV1 =
-            norito::decode_from_bytes(&published[0]).expect("decode proof-token issuance");
-        assert_eq!(decoded, issuance);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0100, "lib.rs", "privacy_aggregate_publication_rejects_mixed_cycle_policy_or_randomness", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "591f687deea045f496b210589f298bfb37a1b7047b7136b4f07184906c33ce67", "3823e701ef51141daf767358d5fd47f11873a75c2379bb0fd97c4ac1524e579d", "d813c8f5388438c9f7a561e4f41f05c29f68aebd7ce02049054d1a5301d837ef", 2 => { use iroha_data_model::sorafs::transparency::{ ModerationPrivacyNoiseSourceV1, ModerationPrivacyThresholdPrfCommitmentV1, }; let aggregate_a = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0); let mut aggregate_b = privacy_aggregate_fixture("sfm4c-jurisdiction-b", 0xB0); aggregate_b.policy_digest = [0xD0; 32]; let err = NodeHandle::build_privacy_aggregate_publication( *b"cycle-2026-wk-03", 1_800_000_000, 1_800_604_800, 1_800_604_800, None, vec![aggregate_a.clone(), aggregate_b.clone()], ) .expect_err("mixed policy digests are rejected"); assert!(err.to_string().contains("mixed policy digests")); aggregate_b.policy_digest = aggregate_a.policy_digest; aggregate_b.noise_source = ModerationPrivacyNoiseSourceV1::ThresholdPrf( ModerationPrivacyThresholdPrfCommitmentV1 { commitment: [0xDD; 32], }, ); let err = NodeHandle::build_privacy_aggregate_publication( *b"cycle-2026-wk-03", 1_800_000_000, 1_800_604_800, 1_800_604_800, None, vec![aggregate_a, aggregate_b], ) .expect_err("mixed privacy randomness commitments are rejected"); assert!(err.to_string().contains("mixed privacy noise sources")); });
 
-    #[test]
-    fn record_transparency_ledger_source_entry_is_idempotent_and_rejects_conflicts() {
-        use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0101, "lib.rs", "publish_privacy_aggregate_cycle_rejects_out_of_window_without_publishing", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35cf2d9accd828c6b84739946d920e8222817105e62f135a63bed848e7b75e6", "aee2f13a57ed5b8d0ba165772a4006b63c900275eeb81686314651b7944e8286", "6db952aa79ec6c2bcef73a4a297799f6fc58a2f813ffbd023327e30c6916c163", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let mut aggregate = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0); aggregate.window_start_unix = 1_799_999_999; let err = handle .publish_privacy_aggregate_cycle( *b"cycle-2026-wk-03", 1_800_000_000, 1_800_604_800, 1_800_604_801, None, vec![aggregate], ) .expect_err("out-of-window aggregate is rejected"); assert!( err.to_string() .contains("window must equal the publication cycle") ); assert!(publisher.take().is_empty()); });
 
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let entry = transparency_ledger_source_entry(
-            "gar-1",
-            1_800_000_010,
-            ModerationLedgerEntryKindV1::GarEnforcementReceipt,
-            "gar-receipt-1",
-            0x50,
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0102, "lib.rs", "record_privacy_aggregate_source_event_is_idempotent_and_rejects_equivocation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "79d4a81a97809d1a1f4f0c4832558833c909b939a4860998f49b571c1b75ab3b", "24ff6ef54ebf6881d2b008db98a57ac8e84334fbdebd2e99ec8ca5738eac19c7", "36fccc81773c4d41ac05dbaa02ba063578eec067139da7223f168951010989da", 4 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let event = privacy_source_event("event-a", "jurisdiction-a", 0xA0, 1_800_000_010); assert_eq!( handle .record_privacy_aggregate_source_event(event.clone()) .expect("record source event"), PrivacySourceEventRecordOutcomeV1::Recorded ); assert_eq!( handle .record_privacy_aggregate_source_event(event.clone()) .expect("exact retry is idempotent"), PrivacySourceEventRecordOutcomeV1::AlreadyRecorded ); let mut equivocation = event; equivocation.occurred_at_unix += 1; let err = handle .record_privacy_aggregate_source_event(equivocation) .expect_err("changed bytes under one event id are rejected"); assert!(err.to_string().contains("idempotency key equivocation")); assert_eq!(handle.privacy_aggregate_source_event_count(), 1); });
 
-        handle
-            .record_transparency_ledger_source_entry(entry.clone())
-            .expect("record source entry");
-        handle
-            .record_transparency_ledger_source_entry(entry.clone())
-            .expect("exact duplicate is idempotent");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0103, "lib.rs", "authenticated_privacy_source_event_binds_durable_publisher_provenance", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e197d226fed637b5377979bf74506250c1658c46e3d84370184b85f9d6135510", "d3cb920bc5e9850dd96915b340a822bd7eb9ae754574778821e219919d6c34e5", "3f767c712d8334ca0cd9c06579cab354279c2623a081413319b70b24122bc356", 5 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); let publisher_key = KeyPair::try_from_seed(vec![0xA4; 32], Algorithm::Ed25519) .expect("derive source publisher key"); let publisher = AccountId::new(publisher_key.public_key().clone()); let other_key = KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519) .expect("derive alternate source publisher key"); let other = AccountId::new(other_key.public_key().clone()); let event = privacy_source_event( "authenticated-event-a", "jurisdiction-a", 0xA0, 1_800_000_010, ); assert_eq!( handle .record_authenticated_privacy_aggregate_source_event( event.clone(), publisher.clone(), ) .expect("record authenticated source event"), PrivacySourceEventRecordOutcomeV1::Recorded ); let checkpoint_bytes = fs::read(auxiliary_runtime_checkpoint_path(cfg.data_dir())) .expect("read authenticated source checkpoint"); let checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&checkpoint_bytes).expect("decode source checkpoint"); let provenance = checkpoint.privacy_source_events[0] .provenance .as_ref() .expect("source checkpoint retains authenticated provenance"); assert_eq!(provenance.publisher_account(), &publisher); assert_eq!( provenance.origin(), GovernanceSubmissionOriginV1::PrivacyAggregateSourceEvent ); drop(handle); let restored = NodeHandle::new(cfg); assert_eq!( restored .record_authenticated_privacy_aggregate_source_event(event.clone(), publisher,) .expect("same publisher retry remains idempotent after restart"), PrivacySourceEventRecordOutcomeV1::AlreadyRecorded ); let error = restored .record_authenticated_privacy_aggregate_source_event(event, other) .expect_err("same event id from another publisher must conflict"); assert!(error.to_string().contains("idempotency key equivocation")); });
 
-        let mut conflicting = entry;
-        conflicting.payload_digest = [0xA5; 32];
-        let err = handle
-            .record_transparency_ledger_source_entry(conflicting)
-            .expect_err("conflicting source entry rejected");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0104, "lib.rs", "publish_privacy_aggregate_cycle_from_source_events_suppresses_and_publishes", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "975f1fb8b51267cf8994319f71f46c3c57611aaa94aadd99fe71b3d6c1dfba31", "ddd4347f4c553afb8f6d9d51e24073929b31d5452fb476a680500cb688ff3e4b", "ad1ebe8f5ef939f836386a713f60a11d669ed8507bdff1ecb77b54ec4a0535ee", 8 => { use iroha_data_model::sorafs::transparency::{ MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1, ModerationLedgerEntryKindV1, }; let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 1_800_000_010), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 1_800_000_020), privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 1_800_000_030), privacy_source_event("future-1", "jurisdiction-c", 0xC0, 1_800_604_900), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let config = privacy_aggregate_cycle_config(); let cycle_prf_input = privacy_cycle_prf_input( &config, 1_800_000_000, 1_800_604_800, 1_800_604_801, [0x5A; 32], ); let publication = handle .publish_privacy_aggregate_cycle_from_source_events(PrivacyAggregateSourceCycleInput { cycle_id: *b"cycle-2026-wk-04", cycle_start_unix: 1_800_000_000, cycle_end_unix: 1_800_604_800, previous_block_hash: None, config, cycle_prf_input: Some(cycle_prf_input), }) .expect("publish aggregate cycle from source events"); publication.validate().expect("publication validates"); assert_eq!(publication.block.entry_count, 2); let entry = &publication.proofs[0].entry; assert_eq!(entry.kind, ModerationLedgerEntryKindV1::PrivacyAggregate); assert!(entry.subject.contains("jurisdiction-a")); assert_eq!(entry.evidence_uris.len(), 0); assert!( entry.metadata.iter().any(|item| { item.key == MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1 }) ); assert!( entry.metadata.iter().all(|item| !matches!( item.key.as_str(), "source_event_count" | "source_subject_count" | "suppressed_count" )), "public ledger metadata must not disclose exact private counts" ); let published = publisher.take(); assert_eq!(published.len(), 1); let decoded: ModerationLedgerCyclePublicationV1 = norito::decode_from_bytes(&published[0]).expect("decode aggregate publication"); assert_eq!(decoded, publication); });
 
-        assert!(
-            err.to_string()
-                .contains("conflicts with retained canonical data")
-        );
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 1);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0105, "lib.rs", "publish_privacy_aggregate_cycle_from_source_events_requires_cycle_prf_output", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2a61892a00c5c289ebd08aa2a892c9b1591a85bf73245892478ab46b778b017b", "73fac0761418261a71e9a53530ace9c34170685d7a66ba4260a222cd61fd31be", "c6fc3fbbd4b558adf14f308ed9afcad7be9fba6dc3acc07325cc58e1ab862ac4", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); handle .record_privacy_aggregate_source_event(privacy_source_event( "alpha-1", "jurisdiction-a", 0xA0, 1_800_000_010, )) .expect("record source event"); handle .record_privacy_aggregate_source_event(privacy_source_event( "alpha-2", "jurisdiction-a", 0xA0, 1_800_000_020, )) .expect("record source event"); let err = handle .publish_privacy_aggregate_cycle_from_source_events(PrivacyAggregateSourceCycleInput { cycle_id: *b"cycle-2026-wk-04", cycle_start_unix: 1_800_000_000, cycle_end_unix: 1_800_604_800, previous_block_hash: None, config: privacy_aggregate_cycle_config(), cycle_prf_input: None, }) .expect_err("missing cycle PRF output rejected"); assert!(err.to_string().contains("hidden cycle PRF output")); assert!(publisher.take().is_empty()); });
 
-    #[test]
-    fn publish_transparency_ledger_source_entries_builds_and_publishes_publication() {
-        use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0106, "lib.rs", "publish_due_privacy_aggregate_cycle_from_source_events_publishes_once", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f8bd1f4427c97fb65e08b10918d7d6316a1a14f8397ef437c106bc1ed72fa958", "5dcb88dd90af7246e179e9e44fd46bae8ab851a8f92b72eefc2a798ee02e8bc0", "13ca7c85a512308257a832c5f3a41fd6adeb3df05d2e665cf9747bb4ba4e39e7", 9 => { let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir(); let handle = node_with_test_privacy_cycle_prf_provider(cfg); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), privacy_source_event("future-1", "jurisdiction-a", 0xA0, 220), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let outcome = handle .publish_due_privacy_aggregate_cycle_from_source_events( 211, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "publish-once".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("publish due aggregate cycle"); let publication = match outcome { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 100); assert_eq!(window.cycle_end_unix, 200); publication } other => panic!("expected published outcome, got {other:?}"), }; assert_eq!(publication.block.cycle_start_unix, 100); assert_eq!(publication.block.cycle_end_unix, 200); assert_eq!(publication.block.generated_at_unix, 200); assert_eq!(publication.block.entry_count, 2); let repeated = handle .publish_due_privacy_aggregate_cycle_from_source_events( 211, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "publish-once".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("repeat due aggregate cycle"); assert!(matches!( repeated, PrivacyAggregateScheduleOutcome::Published { .. } )); assert_eq!(handle.pending_governance_publication_count(), 0); assert_eq!( handle .privacy_composition_budget_snapshot() .expect("privacy budget after exact replay") .chains[0] .charges .len(), 1 ); });
 
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        for entry in [
-            transparency_ledger_source_entry(
-                "redaction-1",
-                1_800_000_030,
-                ModerationLedgerEntryKindV1::Redaction,
-                "redaction-case-1",
-                0x70,
-            ),
-            transparency_ledger_source_entry(
-                "gar-1",
-                1_800_000_010,
-                ModerationLedgerEntryKindV1::GarEnforcementReceipt,
-                "gar-receipt-1",
-                0x50,
-            ),
-            transparency_ledger_source_entry(
-                "hold-1",
-                1_800_000_030,
-                ModerationLedgerEntryKindV1::LegalHold,
-                "hold-case-1",
-                0x60,
-            ),
-            transparency_ledger_source_entry(
-                "appeal-1",
-                1_800_000_005,
-                ModerationLedgerEntryKindV1::AppealOutcome,
-                "appeal-case-1",
-                0x40,
-            ),
-            transparency_ledger_source_entry(
-                "future-1",
-                1_800_604_900,
-                ModerationLedgerEntryKindV1::EvidenceAccess,
-                "evidence-view-1",
-                0x80,
-            ),
-        ] {
-            handle
-                .record_transparency_ledger_source_entry(entry)
-                .expect("record source entry");
-        }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0107, "lib.rs", "publish_due_privacy_aggregate_cycle_from_source_events_catches_up_stale_windows", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "883954e91f8212788172fe26699d00154ca9f38c75bccc8521874dd5fe600b29", "6f93b0e55fb31b2aeea5509973d0b1cc524a6df8159dd0c08971477c9439552f", "7537dc1cb22c32f87fc34b747392cd7ffa37991279907dbf93c9f4fd2840d781", 16 => { let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir(); let handle = node_with_test_privacy_cycle_prf_provider(cfg); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 210), privacy_source_event("beta-2", "jurisdiction-b", 0xB0, 220), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let first = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "catchup-cycle-1".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("publish first stale aggregate cycle"); let first_publication = match first { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 100); assert_eq!(window.cycle_end_unix, 200); assert_eq!(publication.block.cycle_start_unix, 100); assert_eq!(publication.block.cycle_end_unix, 200); assert_eq!(publication.block.generated_at_unix, 200); publication } other => panic!("expected stale published outcome, got {other:?}"), }; let second = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 200, 300), "catchup-cycle-2".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("publish latest aggregate cycle after catch-up"); match second { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 200); assert_eq!(window.cycle_end_unix, 300); assert_eq!(publication.block.cycle_start_unix, 200); assert_eq!(publication.block.cycle_end_unix, 300); assert_eq!(publication.block.generated_at_unix, 300); } other => panic!("expected latest published outcome, got {other:?}"), } let replayed = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "catchup-cycle-1".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("old exact request replays after the head advances"); let replayed_publication = match replayed { PrivacyAggregateScheduleOutcome::Published { publication, .. } => publication, other => panic!("expected replayed publication, got {other:?}"), }; assert_eq!( norito::to_bytes(&replayed_publication).expect("encode replayed publication"), norito::to_bytes(&first_publication).expect("encode original publication") ); let mut rotated_delay = privacy_aggregate_schedule_config(); rotated_delay.publish_delay_seconds = rotated_delay.publish_delay_seconds.saturating_add(1); let rotated_replay = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "catchup-cycle-1".to_string(), rotated_delay, privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect_err("old exact request cannot replay under a rotated release cadence"); assert!( rotated_replay .to_string() .contains("cadence does not match the configured query lineage") ); let stale_fresh = handle .publish_due_privacy_aggregate_cycle_from_source_events( 411, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "catchup-stale-fresh".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect_err("a fresh key cannot target an old terminal release"); assert!( stale_fresh .to_string() .contains("does not match the direct successor") ); let mismatched_old_key = handle .publish_due_privacy_aggregate_cycle_from_source_events( 411, privacy_aggregate_cycle_id([0xB0; 32], 200, 300), "catchup-cycle-1".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect_err("an old key cannot be rebound to another cycle"); assert!( mismatched_old_key .to_string() .contains("idempotency key equivocation") ); assert_eq!(handle.pending_governance_publication_count(), 0); assert_eq!( handle .privacy_composition_budget_snapshot() .expect("privacy budget after catch-up") .chains[0] .charges .len(), 2 ); });
 
-        let publication = handle
-            .publish_transparency_ledger_cycle_from_source_entries(
-                *b"cycle-src-pub001",
-                1_800_000_000,
-                1_800_604_800,
-                1_800_604_801,
-                Some([0x44; 32]),
-            )
-            .expect("publish transparency source cycle");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0108, "lib.rs", "privacy_cycle_prf_derives_distinct_requests_for_catch_up_windows", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cdb2f14cbe2eec18496dee165a30ced2821396d343a59595ca2ea02658b7c554", "52c1612e90b0558204345a44c535f5b174ebf1a41da470f49c55dc9a0ac98952", "6421ebc0f893c60576bf72e8338b850485f43e27b06bd1d8c82257686f8fd80f", 14 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let provider = Arc::new(TestPrivacyCyclePrfProvider::bound()); let trait_provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = provider.clone(); let handle = NodeHandle::try_new_with_runtime_deps( cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(trait_provider) .with_privacy_release_anchor(test_privacy_release_anchor()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect("initialise node with recording threshold PRF provider"); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 210), privacy_source_event("beta-2", "jurisdiction-b", 0xB0, 220), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let first = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "prf-cycle-1".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("publish first due aggregate cycle"); match first { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 100); assert_eq!(window.cycle_end_unix, 200); assert_eq!(publication.block.entry_count, 2); } other => panic!("expected first published outcome, got {other:?}"), } let second = handle .publish_due_privacy_aggregate_cycle_from_source_events( 311, privacy_aggregate_cycle_id([0xB0; 32], 200, 300), "prf-cycle-2".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("publish second due aggregate cycle"); match second { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 200); assert_eq!(window.cycle_end_unix, 300); assert_eq!(publication.block.entry_count, 2); } other => panic!("expected second published outcome, got {other:?}"), } assert_eq!(handle.pending_governance_publication_count(), 0); let requests = provider.requests(); assert_eq!(requests.len(), 2); assert_eq!(requests[0].policy_digest(), [0xC0; 32]); assert_eq!(requests[1].policy_digest(), [0xC0; 32]); assert_eq!( (requests[0].cycle_start_unix(), requests[0].cycle_end_unix()), (100, 200) ); assert_eq!( (requests[1].cycle_start_unix(), requests[1].cycle_end_unix()), (200, 300) ); assert_ne!(requests[0].cycle_id(), requests[1].cycle_id()); assert_ne!(requests[0].binding_digest(), requests[1].binding_digest()); });
 
-        publication.validate().expect("publication validates");
-        assert_eq!(publication.block.entry_count, 4);
-        assert_eq!(publication.block.previous_block_hash, Some([0x44; 32]));
-        let subjects = publication
-            .proofs
-            .iter()
-            .map(|proof| proof.entry.subject.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            subjects,
-            vec![
-                "appeal-case-1",
-                "gar-receipt-1",
-                "hold-case-1",
-                "redaction-case-1"
-            ]
-        );
-        for (index, proof) in publication.proofs.iter().enumerate() {
-            assert_eq!(proof.entry.sequence, u64::try_from(index).unwrap() + 1);
-            assert_eq!(proof.entry.cycle_id, publication.block.cycle_id);
-            assert_ne!(proof.entry.entry_id, [0; 16]);
-        }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0109, "lib.rs", "privacy_cycle_prf_startup_requires_runtime_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6320e90e0575439a0fa05ec5274f30dbd58bde31373eb5aab9842307d937d509", "42ffc77ae3da90c158d2fef7b9364a409f198b290045c83ebfa60fb0c01d864c", "ff3b506d9a9303f4323e6c743235d16b1a298b5225b6d365f5173bd5dceec2e4", 1 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); assert!(matches!( NodeHandle::try_new(cfg), Err(NodeInitError::PrivacyCyclePrfProviderQualification { error: TransparencyRuntimeProviderQualificationErrorV1::MissingProvider, }) )); });
 
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-        let decoded: ModerationLedgerCyclePublicationV1 = norito::decode_from_bytes(&published[0])
-            .expect("decode transparency source publication");
-        assert_eq!(decoded, publication);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0110, "lib.rs", "privacy_cycle_prf_qualification_fails_before_persistence", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1812f8094cf7397a07b4253bb6f3d1a9068a8cdc4679499e9a9b4a6f32dfa718", "dc7695d47a8f64ebc5f43284b66eaec8d9f253da730f34b5723c42907d6af0ff", "945de0f8d58dbfe1c27bf742e8079f09e4e6e8c9330b8ad28e35b1237748409a", 5 => { let cases: [( Arc<dyn ProductionPrivacyCyclePrfProviderV1>, TransparencyRuntimeProviderQualificationErrorV1, ); 5] = [ ( Arc::new(TestPrivacyCyclePrfProvider::with_qualification( "threshold-prf:transparency:secondary", 1, [0xC7; 32], false, )), TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider, ), ( Arc::new(TestPrivacyCyclePrfProvider::with_qualification( TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE, 2, [0xC7; 32], false, )), TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch, ), ( Arc::new(TestPrivacyCyclePrfProvider::with_qualification( TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE, 1, [0xC8; 32], false, )), TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch, ), ( Arc::new(TestPrivacyCyclePrfProvider::with_qualification( "threshold-prf:test:primary", 1, [0xC7; 32], false, )), TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle, ), ( Arc::new(TestPrivacyCyclePrfProvider::with_qualification( TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE, 1, [0xC7; 32], true, )), TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale, ), ]; for (provider, expected) in cases { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let data_dir = cfg.data_dir().clone(); assert!(!data_dir.exists()); let error = NodeHandle::try_new_with_runtime_deps( cfg, NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(provider) .with_privacy_release_anchor(test_privacy_release_anchor()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ) .expect_err("invalid production threshold-PRF qualification must fail startup"); assert!(matches!( &error, NodeInitError::PrivacyCyclePrfProviderQualification { error } if *error == expected )); assert!(!error.to_string().contains("must-never-escape")); assert!(!format!("{error:?}").contains("must-never-escape")); assert!( !data_dir.exists(), "provider qualification must complete before persistence opens" ); } });
 
-    #[test]
-    fn publish_transparency_ledger_source_entries_rejects_empty_window() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0111, "lib.rs", "differential_privacy_startup_requires_finalized_release_anchor", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2542f6fe36fe18955dd82bd21f34aa790e4e6b504162e48b8d344dda754d341", "477f3e84942bfc0f7bbfcb5c5a3abc77ff08451c7234a9410fc8a41d30eabbd2", "1959427331124b46e4c5e925bcac8cc407e8d71315fd00bcfd3cf85129ce2dfb", 1 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); assert!(matches!( NodeHandle::try_new_with_runtime_deps( cfg, NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()), ), Err(NodeInitError::PrivacyReleaseAnchorQualification { error: TransparencyRuntimeProviderQualificationErrorV1::MissingProvider, }) )); });
 
-        let err = handle
-            .publish_transparency_ledger_cycle_from_source_entries(
-                *b"cycle-src-pub001",
-                1_800_000_000,
-                1_800_604_800,
-                1_800_604_801,
-                None,
-            )
-            .expect_err("empty source window rejected");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0112, "lib.rs", "differential_privacy_startup_requires_transparency_leader_lease_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "03301e55d6b27dd71982ce9a67311d2a809ae8d1f16bdb92aed3f314c60c467e", "496c2e685ebdda963d911344aedf469ca5f485ac39c6748de7b72594cff4b091", "cba5a989f4923cd69334106a08eeb0aa038422119474f4e5448a88719a8f2247", 1 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); assert!(matches!( NodeHandle::try_new_with_runtime_deps( cfg, NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(test_privacy_release_anchor()), ), Err( NodeInitError::TransparencyLeaderLeaseProviderQualification { error: TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::MissingProvider ), } ) )); });
 
-        assert!(err.to_string().contains("no source entries"));
-        assert!(publisher.take().is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0113, "lib.rs", "differential_privacy_startup_requires_fused_target_binding_and_both_runtime_roles", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d5298ea32e198d8330b58af2a3722ad203ba3ebbbed00117a04f3098a5be106f", "3f91cac448f7a925f4b8138cc2de84bf8cba2761250c6a76cbc5f591bffde1c0", "6db73be335da441d6e30fd4d81d14bef05ad822bb56bbcaa4bca49d397035aa7", 4 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let data_dir = root.join("storage"); let without_binding = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(data_dir.clone()) .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config())) .privacy_aggregate_policy(Some(privacy_aggregate_policy_config())) .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding())) .privacy_release_anchor_provider_binding( Some(test_privacy_release_anchor_binding()), ) .privacy_leader_lease_provider_binding(Some( test_transparency_leader_lease_binding(), )), &root, ) .build(); let error = NodeHandle::try_new_with_runtime_deps( without_binding, test_privacy_runtime_deps_without_fenced_target(), ) .expect_err("privacy publication must require its configured fused target binding"); assert!( error .to_string() .contains("requires an exact configured fused target binding") ); assert!(!data_dir.exists()); for (label, inject_writer, inject_reader, expected) in [ ( "missing writer", false, true, "requires an injected fused target writer", ), ( "missing reader", true, false, "requires an injected authenticated authoritative-head reader", ), ] { let temp_dir = tempfile::tempdir().expect("create missing-role temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let config = privacy_aggregate_storage_config(&root); let data_dir = config.data_dir().clone(); let provider = Arc::new(TestFencedTransparencyProvider::bound()); let mut deps = test_privacy_runtime_deps_without_fenced_target(); if inject_writer { let writer: Arc<dyn FencedTransparencyPublisherV1> = provider.clone(); deps = deps.with_fenced_transparency_publisher(writer); } if inject_reader { let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = provider; deps = deps.with_fenced_transparency_head_reader(reader); } let error = NodeHandle::try_new_with_runtime_deps(config, deps).expect_err(label); assert!( error.to_string().contains(expected), "{label} produced unexpected error: {error}" ); assert!(!data_dir.exists(), "{label} opened durable state"); } });
 
-    #[test]
-    fn record_concrete_transparency_source_entries_builds_publication() {
-        use iroha_data_model::sorafs::{
-            gar::GarEnforcementActionV1, transparency::ModerationLedgerEntryKindV1,
-        };
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0114, "lib.rs", "fused_privacy_target_qualification_fails_before_persistence", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1b10dfadd9f48656de0ba1d122899a6f65418b9ee75c51a8344f94b682f68e58", "4db1323d0d53eb5954aaf8ac6a0b354106d5fda0dc3fc71f267f5a75fafed6e9", "132b03a8c6bc6913bbdab746a02a74ead6bd210d522a9664e3d417aafe55d653", 4 => { for (label, provider, expected) in [ ( "substituted handle", TestFencedTransparencyProvider::with_qualification( "governance-cas:transparency:privacy-secondary", GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]), false, ), "identity or policy does not match configuration", ), ( "substituted revision", TestFencedTransparencyProvider::with_qualification( TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE, GovernanceDagRuntimeProviderQualificationV1::new(2, [0xF7; 32]), false, ), "identity or policy does not match configuration", ), ( "substituted policy", TestFencedTransparencyProvider::with_qualification( TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE, GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF8; 32]), false, ), "identity or policy does not match configuration", ), ( "test-marked provider", TestFencedTransparencyProvider::with_qualification( "governance-cas:transparency:test", GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]), false, ), "identity or policy does not match configuration", ), ( "stale provider", TestFencedTransparencyProvider::with_qualification( TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE, GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]), true, ), "unavailable, stale, or unqualified", ), ] { let temp_dir = tempfile::tempdir().expect("create qualification temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let config = privacy_aggregate_storage_config(&root); let data_dir = config.data_dir().clone(); let provider = Arc::new(provider); let error = NodeHandle::try_new_with_runtime_deps( config, with_test_fenced_privacy_runtime( test_privacy_runtime_deps_without_fenced_target(), provider, ), ) .expect_err(label); assert!( error.to_string().contains(expected), "{label} produced unexpected error: {error}" ); assert!(!error.to_string().contains("must-never-escape")); assert!(!format!("{error:?}").contains("must-never-escape")); assert!(!data_dir.exists(), "{label} opened durable state"); } });
 
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        handle
-            .record_gar_enforcement_receipt_transparency_entry(&gar_enforcement_receipt_fixture(
-                GarEnforcementActionV1::LegalHold,
-            ))
-            .expect("record GAR receipt source entry");
-        let moderation_event = SoraFsModerationBallotGovernanceEventV1 {
-            version: SORAFS_MODERATION_BALLOT_GOVERNANCE_EVENT_VERSION_V1,
-            sequence: 7,
-            kind: SoraFsModerationBallotGovernanceEventKindV1::BallotTallied,
-            generated_at_unix_ms: 1_800_000_020_000,
-            case_id: "case-42".to_string(),
-            round_id: "round-1".to_string(),
-            juror_id: None,
-            committed_count: 3,
-            revealed_count: 3,
-            challenge_count: 0,
-            tally: Some(SoraFsModerationBallotGovernanceTallyV1 {
-                case_id: "case-42".to_string(),
-                round_id: "round-1".to_string(),
-                counts: SoraFsModerationVoteCountsV1 {
-                    uphold: 1,
-                    overturn: 2,
-                    modify: 0,
-                    escalate: 0,
-                },
-                votes_total: 3,
-                quorum: 2,
-                winning_choice: Some(SoraFsModerationVoteChoiceV1::Overturn),
-                contested: false,
-                tallied_at_unix_ms: 1_800_000_020_000,
-            }),
-            challenge: None,
-        };
-        handle
-            .record_moderation_ballot_governance_transparency_entry(&moderation_event)
-            .expect("record moderation governance source entry");
-        let report = appeal_finance_report_fixture();
-        handle
-            .record_appeal_finance_report_transparency_entry(&report)
-            .expect("record appeal report source entry");
-        let receipt = appeal_finance_settlement_receipt_fixture();
-        handle
-            .record_appeal_finance_settlement_receipt_transparency_entry(&receipt)
-            .expect("record appeal settlement source entry");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0115, "lib.rs", "fused_privacy_head_reader_must_match_the_writer_binding", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e08446a92075c91512ab2621396e7f36ba93ffb2d0d19d96a5cf21f68b9ef70", "5271349135792191b843a53b92d4826d794a5ffca26309b8a91b859ccf93a996", "c9d9c3d011898080ad4885d35ffaa4fbceedb671ea7b2f00fff96fad8a826778", 2 => { let temp_dir = tempfile::tempdir().expect("create reader mismatch temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let config = privacy_aggregate_storage_config(&root); let data_dir = config.data_dir().clone(); let writer: Arc<dyn FencedTransparencyPublisherV1> = Arc::new(TestFencedTransparencyProvider::bound()); let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = Arc::new(TestFencedTransparencyProvider::with_qualification( "governance-cas:transparency:privacy-secondary", GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]), false, )); let error = NodeHandle::try_new_with_runtime_deps( config, test_privacy_runtime_deps_without_fenced_target() .with_fenced_transparency_publisher(writer) .with_fenced_transparency_head_reader(reader), ) .expect_err("substituted authoritative-head reader must fail startup"); assert!( error .to_string() .contains("head reader identity or policy does not match configuration") ); assert!(!data_dir.exists()); });
 
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 4);
-        let publication = handle
-            .publish_transparency_ledger_cycle_from_source_entries(
-                *b"cycle-src-pub002",
-                1_800_000_000,
-                1_800_604_800,
-                1_800_604_801,
-                None,
-            )
-            .expect("publish concrete source cycle");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0116, "lib.rs", "disabled_privacy_publication_rejects_unrequested_fused_target_inputs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c36313dd9af6e1444b2726d1f16d2260d13ac7c6f664ab1e729c62f0744f4ec3", "b1830f3bdbee97c350ca6d2adfb7232129cb1dbf7df1f330889cec8b2bb1c0a5", "56f226f71cfde55776f61ee92dd874652619e3a2a0f60b76e2d01eddff072318", 1 => { for (label, config_binding, writer, reader, expected) in [ ( "configured binding", true, false, false, "binding is unexpected", ), ("runtime writer", false, true, false, "writer is unexpected"), ("runtime reader", false, false, true, "reader is unexpected"), ] { let temp_dir = tempfile::tempdir().expect("create unexpected-input temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let mut builder = StorageConfig::builder().data_dir(root.join("storage")); if config_binding { builder = builder.privacy_fenced_publisher_binding(Some( test_fenced_transparency_provider_binding(), )); } let provider = Arc::new(TestFencedTransparencyProvider::bound()); let mut deps = NodeRuntimeDeps::default(); if writer { let provider: Arc<dyn FencedTransparencyPublisherV1> = provider.clone(); deps = deps.with_fenced_transparency_publisher(provider); } if reader { let provider: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = provider; deps = deps.with_fenced_transparency_head_reader(provider); } let error = NodeHandle::try_new_with_runtime_deps(builder.build(), deps).expect_err(label); assert!( error.to_string().contains(expected), "{label} produced unexpected error: {error}" ); } });
 
-        publication.validate().expect("publication validates");
-        assert_eq!(publication.block.entry_count, 4);
-        let kinds = publication
-            .proofs
-            .iter()
-            .map(|proof| proof.entry.kind.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            kinds,
-            vec![
-                ModerationLedgerEntryKindV1::LegalHold,
-                ModerationLedgerEntryKindV1::ModerationAction,
-                ModerationLedgerEntryKindV1::AppealOutcome,
-                ModerationLedgerEntryKindV1::AppealOutcome,
-            ]
-        );
-        assert!(
-            publication
-                .proofs
-                .iter()
-                .any(|proof| proof.entry.subject == "docs.sora@docs.gateway.sora.net")
-        );
-        assert!(
-            publication
-                .proofs
-                .iter()
-                .any(|proof| proof.entry.subject == "case-42:drawdown_non_refund")
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0117, "lib.rs", "privacy_startup_without_explicit_signed_governance_root_fails_before_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a3fe24affdc5c7351f499760b9deebc690c3a024ae7238eaba6093174561c203", "2e32b22663d792deeee50342a614f6626919d813fc755abebf3f04aa4f686930", "1956bf2ebefd685734e22ca1e2322261753b20819c600ea6b1856fe5dcc1d5cd", 7 => { let temp_dir = tempfile::tempdir().expect("create privacy publisher temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let config = StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(data_dir.clone()) .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config())) .privacy_aggregate_policy(Some(privacy_aggregate_policy_config())) .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding())) .privacy_release_anchor_provider_binding(Some(test_privacy_release_anchor_binding())) .privacy_leader_lease_provider_binding(Some(test_transparency_leader_lease_binding())) .privacy_fenced_publisher_binding(Some(test_fenced_transparency_provider_binding())) .build(); assert!(config.governance_dir().is_none()); let provider = Arc::new(TestFencedTransparencyProvider::bound()); let error = NodeHandle::try_new_with_runtime_deps( config, with_test_fenced_privacy_runtime( test_privacy_runtime_deps_without_fenced_target(), Arc::clone(&provider), ), ) .expect_err("privacy publication must not derive an unsigned local publisher root"); assert!( error .to_string() .contains("requires an explicit signed Governance DAG directory"), "unexpected startup error: {error}" ); assert!(!data_dir.exists()); assert!(!governance_dir.exists()); let state = provider.state.lock().expect("fused target state"); assert!(state.head.is_none()); assert!(state.publications.is_empty()); assert!(state.receipts.is_empty()); });
 
-    #[test]
-    fn publish_privacy_aggregate_cycle_builds_and_publishes_publication() {
-        use iroha_data_model::sorafs::transparency::ModerationLedgerEntryKindV1;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0118, "lib.rs", "disabled_privacy_publication_rejects_unrequested_leader_lease_provider", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fd3c770f983ae00497c598d6e64665a03eadd4ba645130f1572d49f19c0eeea3", "acd4eb91882da0ceb06cbe57c329371797bc90dce951783fdf5d81189ca1cf46", "0bf1a1240baea819bcdeddcbbf82236b8582e2f98a353f138528e1d21b39b261", 1 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = StorageConfig::builder() .data_dir(root.join("storage")) .build(); assert!(matches!( NodeHandle::try_new_with_runtime_deps( cfg, NodeRuntimeDeps::default().with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), Err( NodeInitError::TransparencyLeaderLeaseProviderQualification { error: TransparencyLeaderLeaseErrorV1::ProviderQualification( TransparencyRuntimeProviderQualificationErrorV1::UnexpectedProvider ), } ) )); });
 
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let cycle_id = *b"cycle-2026-wk-03";
-        let aggregate_b = privacy_aggregate_fixture("sfm4c-jurisdiction-b", 0xB0);
-        let aggregate_a = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0);
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0119, "lib.rs", "privacy_cycle_prf_rejects_zero_output_before_provider_boundary", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "febf028a20fb1f98f2876c512f5cf7ba018d37598b6ecf556f0dcd917a46eeb8", "a943678b2a23e8e1b068ce70ea5c4d15bacda20d7a95fdbabc5fa620495ddada", "372916dd991892b59a3fc10f29a018ca07528fd798cd69c524680b9eedd68b5d", 1 => { assert_eq!( PrivacyCyclePrfOutputV1::new([0; 32]).expect_err("zero output must fail"), PrivacyCyclePrfInputErrorV1::ZeroOutput ); });
 
-        let publication = handle
-            .publish_privacy_aggregate_cycle(
-                cycle_id,
-                1_800_000_000,
-                1_800_604_800,
-                1_800_604_801,
-                None,
-                vec![aggregate_b, aggregate_a],
-            )
-            .expect("publish privacy aggregate cycle");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0120, "lib.rs", "privacy_cycle_prf_redacts_failed_provider_diagnostics", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "70513126139e701854b36b23bb71ef0173263ed824004ed75d4c9822a5049a9f", "b1b44a00deb4cae93255c3a2f76de73d6db0fa2a59f3b4c176f98ecad53958e3", "7e8c874fdc3a8b4173f7192d5a8b55d6927f07d60c9946b116e597e74bcb7997", 2 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = Arc::new( TestPrivacyCyclePrfProvider::failing(PrivacyCyclePrfProviderErrorV1::Internal), ); let handle = NodeHandle::try_new_with_runtime_deps( cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(provider) .with_privacy_release_anchor(test_privacy_release_anchor()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect("initialise node with error-injecting threshold PRF provider"); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let error = handle .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "failed-provider".to_string(), ) .expect_err("failed provider output must fail closed"); assert_eq!( error.to_string(), "runtime threshold PRF provider internal failure" ); assert!( !error .to_string() .contains("TEST-PRF-VENDOR-DIAGNOSTIC-MUST-NOT-LEAK") ); });
 
-        publication.validate().expect("publication validates");
-        assert_eq!(publication.block.entry_count, 2);
-        let subjects = publication
-            .proofs
-            .iter()
-            .map(|proof| proof.entry.subject.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            subjects,
-            vec!["sfm4c-jurisdiction-a", "sfm4c-jurisdiction-b"]
-        );
-        assert!(
-            publication
-                .proofs
-                .iter()
-                .all(|proof| proof.entry.kind == ModerationLedgerEntryKindV1::PrivacyAggregate)
-        );
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0121, "lib.rs", "privacy_cycle_prf_debug_redacts_runtime_crypto_provider_implementations", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e175f6fbf055dd0c01bf5c50ec6ef64289e389301324faa9fe7f858fad0f60af", "766c629bdceb7ee5bd08db81868039efd76dcbaa48de499d18ae10a4125f13dd", "66db7781810b440e12c9cad8e526a7a5a51b10294e007b9851dab156cd68d0b4", 9 => { let temp_dir = tempfile::tempdir().expect("create debug-provider temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical debug-provider temp dir"); let config = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(root.join("storage")) .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config())) .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config())) .privacy_aggregate_policy(Some(privacy_aggregate_policy_config())) .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding())) .privacy_release_anchor_provider_binding( Some(test_privacy_release_anchor_binding()), ) .privacy_leader_lease_provider_binding(Some( test_transparency_leader_lease_binding(), )) .privacy_fenced_publisher_binding( Some(test_fenced_transparency_provider_binding()), ), &root, ) .build(); let privacy_provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = Arc::new(TestPrivacyCyclePrfProvider::bound()); let quarantine_wrapper = test_quarantine_key_wrapper(); let runtime_deps = with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_moderation_quarantine_key_wrapper(quarantine_wrapper) .with_privacy_cycle_prf_provider(privacy_provider) .with_privacy_release_anchor(test_privacy_release_anchor()) .with_transparency_leader_lease_provider(test_transparency_leader_lease_provider()), ); let runtime_debug = format!("{runtime_deps:?}"); assert!(runtime_debug.contains("fenced_transparency_publisher: true")); assert!(runtime_debug.contains("fenced_transparency_head_reader: true")); assert!(!runtime_debug.contains("TestFencedTransparencyProvider")); let node = NodeHandle::try_new_with_runtime_deps(config, runtime_deps) .expect("initialise node with runtime crypto providers"); let debug = format!("{node:?}"); assert!(debug.contains("ModerationQuarantineKeyWrapper(<runtime-only>)")); assert!(debug.contains("PrivacyCyclePrfProviderV1(<runtime-only>)")); assert!(debug.contains("PrivacyReleaseAnchorV1(<runtime-only>)")); assert!(debug.contains("TransparencyLeaderLeaseProviderV1(<runtime-only>)")); assert!(!debug.contains("kms:test/quarantine-v1")); assert!(!debug.contains("TEST-PRF-VENDOR-DIAGNOSTIC-MUST-NOT-LEAK")); });
 
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-        let decoded: ModerationLedgerCyclePublicationV1 =
-            norito::decode_from_bytes(&published[0]).expect("decode privacy aggregate publication");
-        assert_eq!(decoded, publication);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0122, "lib.rs", "publish_due_configured_privacy_aggregate_cycle_uses_storage_config", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fac6585cc1b23865cf23a0da15153f8986ed5750472452cf05d801da8bee681e", "40ea477db332b4b1e6137b92b874d28d61abcbd9fb8db1d8018614498656ca47", "a341698ecc68832f4dc737045d1b33e5d238b910312cfe8ca5a75cbaa62061a0", 13 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let schedule = privacy_aggregate_schedule_config(); let cfg = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(root.join("storage")) .privacy_aggregate_schedule(Some(schedule)) .privacy_aggregate_policy(Some(privacy_aggregate_policy_config())) .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding())) .privacy_release_anchor_provider_binding( Some(test_privacy_release_anchor_binding()), ) .privacy_leader_lease_provider_binding(Some( test_transparency_leader_lease_binding(), )) .privacy_fenced_publisher_binding( Some(test_fenced_transparency_provider_binding()), ), &root, ) .build(); let handle = node_with_test_privacy_cycle_prf_provider(cfg); assert_eq!( handle.configured_privacy_aggregate_schedule(), Some(schedule) ); assert!(handle.has_governance_publisher()); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), ] { handle .record_privacy_aggregate_source_event(event) .expect("record source event"); } let outcome = handle .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "configured-cycle-1".to_string(), ) .expect("publish configured aggregate cycle"); let publication = match outcome { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 100); assert_eq!(window.cycle_end_unix, 200); publication } other => panic!("expected published outcome, got {other:?}"), }; assert_eq!(publication.block.generated_at_unix, 200); assert_eq!(handle.pending_governance_publication_count(), 0); assert_eq!(handle.privacy_aggregate_source_event_count(), 0); let budget = handle .privacy_composition_budget_snapshot() .expect("privacy composition budget snapshot"); assert_eq!(budget.chains.len(), 1); assert_eq!(budget.chains[0].charges.len(), 1); assert_eq!( budget.chains[0].charges[0].cycle_id, publication.block.cycle_id ); assert_eq!( handle .record_privacy_aggregate_source_event(privacy_source_event( "alpha-1", "jurisdiction-a", 0xA0, 110, )) .expect("processed event retry remains idempotent"), PrivacySourceEventRecordOutcomeV1::AlreadyRecorded ); let replay_error = handle .record_privacy_aggregate_source_event(privacy_source_event( "late-replay", "jurisdiction-a", 0xA0, 110, )) .expect_err("a finalized release window must reject later source events"); assert!( replay_error .to_string() .contains("targets a finalized release window") ); assert_eq!(handle.privacy_aggregate_source_event_count(), 0); });
 
-    #[test]
-    fn privacy_aggregate_publication_rejects_mixed_cycle_policy_or_randomness() {
-        use iroha_data_model::sorafs::transparency::{
-            ModerationPrivacyNoiseSourceV1, ModerationPrivacyThresholdPrfCommitmentV1,
-        };
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0123, "lib.rs", "privacy_publication_budget_state_and_fused_head_restore_atomically", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1cac19991b53c10cd745f92c1a97e5c3a24426db0b3518cbcc479824c8a65ad0", "f00a0ecc07941921af10d6faeeb39f71169304a9038fb467578e2d2e112c399a", "5f8f9aab36517c29d4a3d82f73800512612516d0c9dcb834343cedcd6db618ca", 13 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let schedule = privacy_aggregate_schedule_config(); let cfg = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(root.join("storage")) .privacy_aggregate_schedule(Some(schedule)) .privacy_aggregate_policy(Some(privacy_aggregate_policy_config())) .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding())) .privacy_release_anchor_provider_binding( Some(test_privacy_release_anchor_binding()), ) .privacy_leader_lease_provider_binding(Some( test_transparency_leader_lease_binding(), )) .privacy_fenced_publisher_binding( Some(test_fenced_transparency_provider_binding()), ), &root, ) .build(); let anchor = Arc::new(TestPrivacyReleaseAnchor::default()); let fused_provider = Arc::new(TestFencedTransparencyProvider::bound()); let source = NodeHandle::try_new_with_runtime_deps( cfg.clone(), with_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), fused_provider.clone(), ), ) .expect("initialise source node with shared release anchor"); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), ] { source .record_privacy_aggregate_source_event(event) .expect("record source event"); } let published = source .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "restore-cycle-1".to_string(), ) .expect("commit configured privacy cycle through the fused publisher"); let cycle_id = match published { PrivacyAggregateScheduleOutcome::Published { publication, .. } => { publication.block.cycle_id } other => panic!("expected published outcome, got {other:?}"), }; assert_eq!(source.pending_governance_publication_count(), 0); assert_eq!(source.privacy_aggregate_source_event_count(), 0); let persisted_fencing_floor = source .transparency_leader_lease_fencing_floor() .expect("read source leader-lease fencing floor") .expect("privacy publication has a leader-lease provider"); assert!(persisted_fencing_floor > 0); source .revalidate_fenced_privacy_runtime() .expect("current fused head and inclusion revalidate"); fused_provider.override_authoritative_head(Some(None)); let error = source .revalidate_fenced_privacy_runtime() .expect_err("post-construction target rollback must fail preflight"); assert!( error.to_string().contains("authoritative") || error.to_string().contains("ancestry") || error.to_string().contains("unavailable"), "unexpected target rollback error: {error}" ); fused_provider.override_authoritative_head(None); source .revalidate_fenced_privacy_runtime() .expect("restored authoritative target revalidates"); drop(source); let restored = NodeHandle::try_new_with_runtime_deps( cfg, with_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), fused_provider, ), ) .expect("restore node with shared release anchor"); assert_eq!(restored.pending_governance_publication_count(), 0); assert_eq!(restored.privacy_aggregate_source_event_count(), 0); assert_eq!( restored .transparency_leader_lease_fencing_floor() .expect("read restored leader-lease fencing floor"), Some(persisted_fencing_floor) ); let budget = restored .privacy_composition_budget_snapshot() .expect("restored privacy budget"); assert_eq!(budget.chains.len(), 1); assert_eq!(budget.chains[0].charges.len(), 1); assert_eq!(budget.chains[0].charges[0].cycle_id, cycle_id); let repeated = restored .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "restore-cycle-1".to_string(), ) .expect("repeat restored privacy cycle"); assert!(matches!( repeated, PrivacyAggregateScheduleOutcome::Published { .. } )); assert_eq!( restored .privacy_composition_budget_snapshot() .expect("budget after replay") .chains[0] .charges .len(), 1 ); assert_eq!(restored.pending_governance_publication_count(), 0); });
 
-        let aggregate_a = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0);
-        let mut aggregate_b = privacy_aggregate_fixture("sfm4c-jurisdiction-b", 0xB0);
-        aggregate_b.policy_digest = [0xD0; 32];
-        let err = NodeHandle::build_privacy_aggregate_publication(
-            *b"cycle-2026-wk-03",
-            1_800_000_000,
-            1_800_604_800,
-            1_800_604_800,
-            None,
-            vec![aggregate_a.clone(), aggregate_b.clone()],
-        )
-        .expect_err("mixed policy digests are rejected");
-        assert!(err.to_string().contains("mixed policy digests"));
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0124, "lib.rs", "privacy_publish_receipt_checkpoint_rejects_pre_due_observation_and_delay_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5a60cbc923a1058169a8f702de84074c30ae716da0fe88a10e50d4155529320b", "ecc766305da1a0a6fe14e8add9770f3d9f7bd66ace5a0376ae2e3319189b35a7", "82d0ae0d096083059f4f493a267072113bca83c7381f339c1f3a4faa459b0b8c", 2 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let anchor = Arc::new(TestPrivacyReleaseAnchor::default()); let fused_provider = Arc::new(TestFencedTransparencyProvider::bound()); let source = NodeHandle::try_new_with_runtime_deps( cfg.clone(), with_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), fused_provider.clone(), ), ) .expect("initialise privacy receipt source node"); assert!(matches!( source .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "receipt-tamper-cycle-1".to_string(), ) .expect("commit privacy release"), PrivacyAggregateScheduleOutcome::Published { .. } )); drop(source); let original = fs::read(&checkpoint_path).expect("read privacy receipt checkpoint"); for tamper in 0..2 { let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&original).expect("decode privacy receipt checkpoint"); let receipt = checkpoint .privacy_publish_request_receipts .first_mut() .expect("privacy publish receipt"); match tamper { 0 => receipt.requested_now_unix = receipt.due_at_unix.saturating_sub(1), 1 => { receipt.publish_delay_seconds = receipt.publish_delay_seconds.saturating_add(1); } _ => unreachable!("bounded privacy receipt tamper case"), } write_local_checkpoint_atomic( &checkpoint_path, &norito::to_bytes(&checkpoint).expect("encode tampered privacy receipt checkpoint"), ) .expect("write tampered privacy receipt checkpoint"); let error = NodeHandle::try_new_with_runtime_deps( cfg.clone(), with_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), fused_provider.clone(), ), ) .expect_err("tampered privacy publish receipt must fail restart"); assert!(matches!( error, NodeInitError::Checkpoint { component: "auxiliary runtime", .. } )); } write_local_checkpoint_atomic(&checkpoint_path, &original) .expect("restore canonical privacy receipt checkpoint"); NodeHandle::try_new_with_runtime_deps( cfg, with_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), fused_provider, ), ) .expect("canonical privacy receipt checkpoint restores"); });
 
-        aggregate_b.policy_digest = aggregate_a.policy_digest;
-        aggregate_b.noise_source = ModerationPrivacyNoiseSourceV1::ThresholdPrf(
-            ModerationPrivacyThresholdPrfCommitmentV1 {
-                commitment: [0xDD; 32],
-            },
-        );
-        let err = NodeHandle::build_privacy_aggregate_publication(
-            *b"cycle-2026-wk-03",
-            1_800_000_000,
-            1_800_604_800,
-            1_800_604_800,
-            None,
-            vec![aggregate_a, aggregate_b],
-        )
-        .expect_err("mixed privacy randomness commitments are rejected");
-        assert!(err.to_string().contains("mixed privacy noise sources"));
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0125, "lib.rs", "privacy_source_receipt_only_checkpoint_rejects_oversized_event_id", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0a293b9d6a54b4bebfabb754a9d4e087adb1eea3c265fa065dbfe0e9102d6dad", "43d96b2b745372d225f4fd5da6df9774ef304dea4d7bcd63efce0011daeee633", "63c32b2b3b1ec32e079b7ab14118d68f58ed548bd7e7cd3c78dc431b58268e4d", 4 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let anchor = Arc::new(TestPrivacyReleaseAnchor::default()); let source = NodeHandle::try_new_with_runtime_deps( cfg.clone(), with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect("initialise privacy source-receipt node"); source .record_privacy_aggregate_source_event(privacy_source_event( "receipt-only-event", "jurisdiction-a", 0xA0, 110, )) .expect("record privacy source event"); assert!(matches!( source .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "receipt-only-cycle-1".to_string(), ) .expect("commit privacy release"), PrivacyAggregateScheduleOutcome::Published { .. } )); assert_eq!(source.privacy_aggregate_source_event_count(), 0); drop(source); let bytes = fs::read(&checkpoint_path).expect("read receipt-only checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&bytes).expect("decode receipt-only checkpoint"); assert!(checkpoint.privacy_source_events.is_empty()); checkpoint .privacy_source_event_receipts .first_mut() .expect("retained source-event receipt") .event_id = "x".repeat(MODERATION_LEDGER_MAX_PUBLIC_TEXT_BYTES_V1 + 1); write_local_checkpoint_atomic( &checkpoint_path, &norito::to_bytes(&checkpoint).expect("encode oversized receipt-only checkpoint"), ) .expect("write oversized receipt-only checkpoint"); let error = NodeHandle::try_new_with_runtime_deps( cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect_err("oversized retained source-event receipt must fail restart"); assert!(matches!( error, NodeInitError::Checkpoint { component: "auxiliary runtime", .. } )); });
 
-    #[test]
-    fn publish_privacy_aggregate_cycle_rejects_out_of_window_without_publishing() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let mut aggregate = privacy_aggregate_fixture("sfm4c-jurisdiction-a", 0xA0);
-        aggregate.window_start_unix = 1_799_999_999;
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0126, "lib.rs", "privacy_release_restart_rejects_cadence_and_delay_rotation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a772f54ceea2abed01d1409f812178451e429f8d5835c38970e2bcdf29c2f136", "7b5508d913ca645928498836a323d9c3b4b8a1b93a20e5babf07e83a19d2f57f", "a0a34b3c3071e14958b0982d2197c089cc927d82b17bdff13c443c77863a7f91", 3 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let anchor = Arc::new(TestPrivacyReleaseAnchor::default()); let source = NodeHandle::try_new_with_runtime_deps( cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect("initialise privacy delay-lineage node"); assert!(matches!( source .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "delay-lineage-cycle-1".to_string(), ) .expect("commit privacy release"), PrivacyAggregateScheduleOutcome::Published { .. } )); drop(source); let mut delay_schedule = privacy_aggregate_schedule_config(); delay_schedule.publish_delay_seconds = delay_schedule.publish_delay_seconds.saturating_add(1); let mut first_schedule = privacy_aggregate_schedule_config(); first_schedule.first_cycle_start_unix = first_schedule .first_cycle_start_unix .saturating_add(first_schedule.cycle_seconds); let mut first_cycle = privacy_aggregate_cycle_config(); first_cycle.first_cycle_start_unix = first_schedule.first_cycle_start_unix; let mut width_schedule = privacy_aggregate_schedule_config(); width_schedule.cycle_seconds /= 2; let mut width_cycle = privacy_aggregate_cycle_config(); width_cycle.cycle_seconds = width_schedule.cycle_seconds; for (case, schedule, policy) in [ ( "publish delay", delay_schedule, privacy_aggregate_policy_config(), ), ( "first-cycle activation", first_schedule, privacy_aggregate_policy_config_for_cycle(first_cycle), ), ( "cycle width", width_schedule, privacy_aggregate_policy_config_for_cycle(width_cycle), ), ] { let rotated_cfg = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .provider_id(Some(ProviderId::new([0x91; 32]))) .data_dir(root.join("storage")) .privacy_aggregate_schedule(Some(schedule)) .privacy_aggregate_policy(Some(policy)) .privacy_cycle_prf_provider_binding(Some( test_privacy_cycle_prf_provider_binding(), )) .privacy_release_anchor_provider_binding(Some( test_privacy_release_anchor_binding(), )) .privacy_leader_lease_provider_binding(Some( test_transparency_leader_lease_binding(), )) .privacy_fenced_publisher_binding(Some( test_fenced_transparency_provider_binding(), )), &root, ) .build(); let error = NodeHandle::try_new_with_runtime_deps( rotated_cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect_err("cadence rotation must fail the durable query lineage"); assert!( matches!( &error, NodeInitError::Checkpoint { component: "auxiliary runtime", .. } ), "{case} rotation returned the wrong startup error: {error}" ); assert!( error .to_string() .contains("cadence does not match the configured query lineage"), "{case} rotation was not rejected as a lineage conflict: {error}" ); } });
 
-        let err = handle
-            .publish_privacy_aggregate_cycle(
-                *b"cycle-2026-wk-03",
-                1_800_000_000,
-                1_800_604_800,
-                1_800_604_801,
-                None,
-                vec![aggregate],
-            )
-            .expect_err("out-of-window aggregate is rejected");
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0127, "lib.rs", "privacy_checkpoint_rollback_behind_finalized_release_anchor_fails_closed", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9dcbfcbcfb6a88d12fe8e6b1199beffaa7256104915aa8654c35640c00a08750", "3bda57d8a80816687f2786e1ab9fd9e9f068fad7d671372a1685257af8c2961b", "7a38d0fc13abf723eab4bf152eb4a9a113d9b2ebd9dd576f2723763e16c4479d", 3 => { let temp_dir = tempfile::tempdir().expect("create temp dir"); let root = temp_dir.path().canonicalize().expect("canonical temp dir"); let cfg = privacy_aggregate_storage_config(&root); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let anchor = Arc::new(TestPrivacyReleaseAnchor::default()); let source = NodeHandle::try_new_with_runtime_deps( cfg.clone(), with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor.clone()) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect("initialise source node"); for event in [ privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110), privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120), ] { source .record_privacy_aggregate_source_event(event) .expect("record source event"); } let rolled_back_checkpoint = fs::read(&checkpoint_path).expect("capture pre-release checkpoint"); assert!(matches!( source .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "rollback-cycle-1".to_string(), ) .expect("commit privacy release"), PrivacyAggregateScheduleOutcome::Published { .. } )); assert_eq!( anchor .finalized_head([0xB0; 32]) .expect("read finalized release head") .sequence(), 1 ); drop(source); fs::write(&checkpoint_path, rolled_back_checkpoint) .expect("simulate checkpoint rollback behind finalized head"); let error = NodeHandle::try_new_with_runtime_deps( cfg, with_fresh_test_fenced_privacy_runtime( NodeRuntimeDeps::default() .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()) .with_privacy_release_anchor(anchor) .with_transparency_leader_lease_provider( test_transparency_leader_lease_provider(), ), ), ) .expect_err("rollback behind the finalized release anchor must fail"); assert!( error .to_string() .contains("behind or equivocates with the finalized anchor") ); });
 
-        assert!(
-            err.to_string()
-                .contains("window must equal the publication cycle")
-        );
-        assert!(publisher.take().is_empty());
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0128, "lib.rs", "publish_due_configured_privacy_aggregate_cycle_skips_when_disabled", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "30eef7b077a25f6010a63785ce7ec01185142ad858f33a785f9ca7ff47658a49", "6852b175304d936fa97873d134504a3e75bdc7b5b5339dcfaeb4cd48c2862c1d", "54875fa2fcf18ec8f358c29899f04c10981b3dc3fb7cc7240e06f708c12e28f3", 2 => { let cfg = StorageConfig::builder() .enabled(false) .privacy_aggregate_schedule(None) .build(); let handle = NodeHandle::new(cfg); assert_eq!(handle.configured_privacy_aggregate_schedule(), None); let outcome = handle .publish_due_configured_privacy_aggregate_cycle_from_source_events( privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "disabled-cycle".to_string(), ) .expect("disabled configured aggregate cycle"); assert_eq!(outcome, PrivacyAggregateScheduleOutcome::Disabled); });
 
-    #[test]
-    fn record_privacy_aggregate_source_event_is_idempotent_and_rejects_equivocation() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let event = privacy_source_event("event-a", "jurisdiction-a", 0xA0, 1_800_000_010);
-
-        assert_eq!(
-            handle
-                .record_privacy_aggregate_source_event(event.clone())
-                .expect("record source event"),
-            PrivacySourceEventRecordOutcomeV1::Recorded
-        );
-        assert_eq!(
-            handle
-                .record_privacy_aggregate_source_event(event.clone())
-                .expect("exact retry is idempotent"),
-            PrivacySourceEventRecordOutcomeV1::AlreadyRecorded
-        );
-        let mut equivocation = event;
-        equivocation.occurred_at_unix += 1;
-        let err = handle
-            .record_privacy_aggregate_source_event(equivocation)
-            .expect_err("changed bytes under one event id are rejected");
-
-        assert!(err.to_string().contains("idempotency key equivocation"));
-        assert_eq!(handle.privacy_aggregate_source_event_count(), 1);
-    }
-
-    #[test]
-    fn authenticated_privacy_source_event_binds_durable_publisher_provenance() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        let publisher_key = KeyPair::try_from_seed(vec![0xA4; 32], Algorithm::Ed25519)
-            .expect("derive source publisher key");
-        let publisher = AccountId::new(publisher_key.public_key().clone());
-        let other_key = KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519)
-            .expect("derive alternate source publisher key");
-        let other = AccountId::new(other_key.public_key().clone());
-        let event = privacy_source_event(
-            "authenticated-event-a",
-            "jurisdiction-a",
-            0xA0,
-            1_800_000_010,
-        );
-
-        assert_eq!(
-            handle
-                .record_authenticated_privacy_aggregate_source_event(
-                    event.clone(),
-                    publisher.clone(),
-                )
-                .expect("record authenticated source event"),
-            PrivacySourceEventRecordOutcomeV1::Recorded
-        );
-        let checkpoint_bytes = fs::read(auxiliary_runtime_checkpoint_path(cfg.data_dir()))
-            .expect("read authenticated source checkpoint");
-        let checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&checkpoint_bytes).expect("decode source checkpoint");
-        let provenance = checkpoint.privacy_source_events[0]
-            .provenance
-            .as_ref()
-            .expect("source checkpoint retains authenticated provenance");
-        assert_eq!(provenance.publisher_account(), &publisher);
-        assert_eq!(
-            provenance.origin(),
-            GovernanceSubmissionOriginV1::PrivacyAggregateSourceEvent
-        );
-
-        drop(handle);
-        let restored = NodeHandle::new(cfg);
-        assert_eq!(
-            restored
-                .record_authenticated_privacy_aggregate_source_event(event.clone(), publisher,)
-                .expect("same publisher retry remains idempotent after restart"),
-            PrivacySourceEventRecordOutcomeV1::AlreadyRecorded
-        );
-        let error = restored
-            .record_authenticated_privacy_aggregate_source_event(event, other)
-            .expect_err("same event id from another publisher must conflict");
-        assert!(error.to_string().contains("idempotency key equivocation"));
-    }
-
-    #[test]
-    fn publish_privacy_aggregate_cycle_from_source_events_suppresses_and_publishes() {
-        use iroha_data_model::sorafs::transparency::{
-            MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1, ModerationLedgerEntryKindV1,
-        };
-
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 1_800_000_010),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 1_800_000_020),
-            privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 1_800_000_030),
-            privacy_source_event("future-1", "jurisdiction-c", 0xC0, 1_800_604_900),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let config = privacy_aggregate_cycle_config();
-        let cycle_prf_input = privacy_cycle_prf_input(
-            &config,
-            1_800_000_000,
-            1_800_604_800,
-            1_800_604_801,
-            [0x5A; 32],
-        );
-        let publication = handle
-            .publish_privacy_aggregate_cycle_from_source_events(PrivacyAggregateSourceCycleInput {
-                cycle_id: *b"cycle-2026-wk-04",
-                cycle_start_unix: 1_800_000_000,
-                cycle_end_unix: 1_800_604_800,
-                previous_block_hash: None,
-                config,
-                cycle_prf_input: Some(cycle_prf_input),
-            })
-            .expect("publish aggregate cycle from source events");
-
-        publication.validate().expect("publication validates");
-        assert_eq!(publication.block.entry_count, 2);
-        let entry = &publication.proofs[0].entry;
-        assert_eq!(entry.kind, ModerationLedgerEntryKindV1::PrivacyAggregate);
-        assert!(entry.subject.contains("jurisdiction-a"));
-        assert_eq!(entry.evidence_uris.len(), 0);
-        assert!(
-            entry.metadata.iter().any(|item| {
-                item.key == MODERATION_PRIVACY_RANDOMNESS_COMMITMENT_METADATA_KEY_V1
-            })
-        );
-        assert!(
-            entry.metadata.iter().all(|item| !matches!(
-                item.key.as_str(),
-                "source_event_count" | "source_subject_count" | "suppressed_count"
-            )),
-            "public ledger metadata must not disclose exact private counts"
-        );
-
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-        let decoded: ModerationLedgerCyclePublicationV1 =
-            norito::decode_from_bytes(&published[0]).expect("decode aggregate publication");
-        assert_eq!(decoded, publication);
-    }
-
-    #[test]
-    fn publish_privacy_aggregate_cycle_from_source_events_requires_cycle_prf_output() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        handle
-            .record_privacy_aggregate_source_event(privacy_source_event(
-                "alpha-1",
-                "jurisdiction-a",
-                0xA0,
-                1_800_000_010,
-            ))
-            .expect("record source event");
-        handle
-            .record_privacy_aggregate_source_event(privacy_source_event(
-                "alpha-2",
-                "jurisdiction-a",
-                0xA0,
-                1_800_000_020,
-            ))
-            .expect("record source event");
-
-        let err = handle
-            .publish_privacy_aggregate_cycle_from_source_events(PrivacyAggregateSourceCycleInput {
-                cycle_id: *b"cycle-2026-wk-04",
-                cycle_start_unix: 1_800_000_000,
-                cycle_end_unix: 1_800_604_800,
-                previous_block_hash: None,
-                config: privacy_aggregate_cycle_config(),
-                cycle_prf_input: None,
-            })
-            .expect_err("missing cycle PRF output rejected");
-
-        assert!(err.to_string().contains("hidden cycle PRF output"));
-        assert!(publisher.take().is_empty());
-    }
-
-    #[test]
-    fn publish_due_privacy_aggregate_cycle_from_source_events_publishes_once() {
-        let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir();
-        let handle = node_with_test_privacy_cycle_prf_provider(cfg);
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-            privacy_source_event("future-1", "jurisdiction-a", 0xA0, 220),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let outcome = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                211,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "publish-once".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("publish due aggregate cycle");
-        let publication = match outcome {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 100);
-                assert_eq!(window.cycle_end_unix, 200);
-                publication
-            }
-            other => panic!("expected published outcome, got {other:?}"),
-        };
-        assert_eq!(publication.block.cycle_start_unix, 100);
-        assert_eq!(publication.block.cycle_end_unix, 200);
-        assert_eq!(publication.block.generated_at_unix, 200);
-        assert_eq!(publication.block.entry_count, 2);
-
-        let repeated = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                211,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "publish-once".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("repeat due aggregate cycle");
-        assert!(matches!(
-            repeated,
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert_eq!(
-            handle
-                .privacy_composition_budget_snapshot()
-                .expect("privacy budget after exact replay")
-                .chains[0]
-                .charges
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn publish_due_privacy_aggregate_cycle_from_source_events_catches_up_stale_windows() {
-        let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir();
-        let handle = node_with_test_privacy_cycle_prf_provider(cfg);
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-            privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 210),
-            privacy_source_event("beta-2", "jurisdiction-b", 0xB0, 220),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let first = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "catchup-cycle-1".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("publish first stale aggregate cycle");
-        let first_publication = match first {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 100);
-                assert_eq!(window.cycle_end_unix, 200);
-                assert_eq!(publication.block.cycle_start_unix, 100);
-                assert_eq!(publication.block.cycle_end_unix, 200);
-                assert_eq!(publication.block.generated_at_unix, 200);
-                publication
-            }
-            other => panic!("expected stale published outcome, got {other:?}"),
-        };
-
-        let second = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 200, 300),
-                "catchup-cycle-2".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("publish latest aggregate cycle after catch-up");
-        match second {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 200);
-                assert_eq!(window.cycle_end_unix, 300);
-                assert_eq!(publication.block.cycle_start_unix, 200);
-                assert_eq!(publication.block.cycle_end_unix, 300);
-                assert_eq!(publication.block.generated_at_unix, 300);
-            }
-            other => panic!("expected latest published outcome, got {other:?}"),
-        }
-
-        let replayed = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "catchup-cycle-1".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("old exact request replays after the head advances");
-        let replayed_publication = match replayed {
-            PrivacyAggregateScheduleOutcome::Published { publication, .. } => publication,
-            other => panic!("expected replayed publication, got {other:?}"),
-        };
-        assert_eq!(
-            norito::to_bytes(&replayed_publication).expect("encode replayed publication"),
-            norito::to_bytes(&first_publication).expect("encode original publication")
-        );
-
-        let mut rotated_delay = privacy_aggregate_schedule_config();
-        rotated_delay.publish_delay_seconds = rotated_delay.publish_delay_seconds.saturating_add(1);
-        let rotated_replay = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "catchup-cycle-1".to_string(),
-                rotated_delay,
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect_err("old exact request cannot replay under a rotated release cadence");
-        assert!(
-            rotated_replay
-                .to_string()
-                .contains("cadence does not match the configured query lineage")
-        );
-
-        let stale_fresh = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                411,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "catchup-stale-fresh".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect_err("a fresh key cannot target an old terminal release");
-        assert!(
-            stale_fresh
-                .to_string()
-                .contains("does not match the direct successor")
-        );
-
-        let mismatched_old_key = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                411,
-                privacy_aggregate_cycle_id([0xB0; 32], 200, 300),
-                "catchup-cycle-1".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect_err("an old key cannot be rebound to another cycle");
-        assert!(
-            mismatched_old_key
-                .to_string()
-                .contains("idempotency key equivocation")
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert_eq!(
-            handle
-                .privacy_composition_budget_snapshot()
-                .expect("privacy budget after catch-up")
-                .chains[0]
-                .charges
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn privacy_cycle_prf_derives_distinct_requests_for_catch_up_windows() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let provider = Arc::new(TestPrivacyCyclePrfProvider::bound());
-        let trait_provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = provider.clone();
-        let handle = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(trait_provider)
-                    .with_privacy_release_anchor(test_privacy_release_anchor())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect("initialise node with recording threshold PRF provider");
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("beta-1", "jurisdiction-b", 0xB0, 210),
-            privacy_source_event("beta-2", "jurisdiction-b", 0xB0, 220),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let first = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "prf-cycle-1".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("publish first due aggregate cycle");
-        match first {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 100);
-                assert_eq!(window.cycle_end_unix, 200);
-                assert_eq!(publication.block.entry_count, 2);
-            }
-            other => panic!("expected first published outcome, got {other:?}"),
-        }
-        let second = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                311,
-                privacy_aggregate_cycle_id([0xB0; 32], 200, 300),
-                "prf-cycle-2".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("publish second due aggregate cycle");
-        match second {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 200);
-                assert_eq!(window.cycle_end_unix, 300);
-                assert_eq!(publication.block.entry_count, 2);
-            }
-            other => panic!("expected second published outcome, got {other:?}"),
-        }
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].policy_digest(), [0xC0; 32]);
-        assert_eq!(requests[1].policy_digest(), [0xC0; 32]);
-        assert_eq!(
-            (requests[0].cycle_start_unix(), requests[0].cycle_end_unix()),
-            (100, 200)
-        );
-        assert_eq!(
-            (requests[1].cycle_start_unix(), requests[1].cycle_end_unix()),
-            (200, 300)
-        );
-        assert_ne!(requests[0].cycle_id(), requests[1].cycle_id());
-        assert_ne!(requests[0].binding_digest(), requests[1].binding_digest());
-    }
-
-    #[test]
-    fn privacy_cycle_prf_startup_requires_runtime_provider() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        assert!(matches!(
-            NodeHandle::try_new(cfg),
-            Err(NodeInitError::PrivacyCyclePrfProviderQualification {
-                error: TransparencyRuntimeProviderQualificationErrorV1::MissingProvider,
-            })
-        ));
-    }
-
-    #[test]
-    fn privacy_cycle_prf_qualification_fails_before_persistence() {
-        let cases: [(
-            Arc<dyn ProductionPrivacyCyclePrfProviderV1>,
-            TransparencyRuntimeProviderQualificationErrorV1,
-        ); 5] = [
-            (
-                Arc::new(TestPrivacyCyclePrfProvider::with_qualification(
-                    "threshold-prf:transparency:secondary",
-                    1,
-                    [0xC7; 32],
-                    false,
-                )),
-                TransparencyRuntimeProviderQualificationErrorV1::SubstitutedProvider,
-            ),
-            (
-                Arc::new(TestPrivacyCyclePrfProvider::with_qualification(
-                    TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE,
-                    2,
-                    [0xC7; 32],
-                    false,
-                )),
-                TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch,
-            ),
-            (
-                Arc::new(TestPrivacyCyclePrfProvider::with_qualification(
-                    TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE,
-                    1,
-                    [0xC8; 32],
-                    false,
-                )),
-                TransparencyRuntimeProviderQualificationErrorV1::ConfiguredQualificationMismatch,
-            ),
-            (
-                Arc::new(TestPrivacyCyclePrfProvider::with_qualification(
-                    "threshold-prf:test:primary",
-                    1,
-                    [0xC7; 32],
-                    false,
-                )),
-                TransparencyRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle,
-            ),
-            (
-                Arc::new(TestPrivacyCyclePrfProvider::with_qualification(
-                    TEST_PRIVACY_CYCLE_PRF_PROVIDER_HANDLE,
-                    1,
-                    [0xC7; 32],
-                    true,
-                )),
-                TransparencyRuntimeProviderQualificationErrorV1::UnavailableOrStale,
-            ),
-        ];
-
-        for (provider, expected) in cases {
-            let temp_dir = tempfile::tempdir().expect("create temp dir");
-            let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-            let cfg = privacy_aggregate_storage_config(&root);
-            let data_dir = cfg.data_dir().clone();
-            assert!(!data_dir.exists());
-            let error = NodeHandle::try_new_with_runtime_deps(
-                cfg,
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(provider)
-                    .with_privacy_release_anchor(test_privacy_release_anchor())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            )
-            .expect_err("invalid production threshold-PRF qualification must fail startup");
-            assert!(matches!(
-                &error,
-                NodeInitError::PrivacyCyclePrfProviderQualification { error }
-                    if *error == expected
-            ));
-            assert!(!error.to_string().contains("must-never-escape"));
-            assert!(!format!("{error:?}").contains("must-never-escape"));
-            assert!(
-                !data_dir.exists(),
-                "provider qualification must complete before persistence opens"
-            );
-        }
-    }
-
-    #[test]
-    fn differential_privacy_startup_requires_finalized_release_anchor() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                cfg,
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider()),
-            ),
-            Err(NodeInitError::PrivacyReleaseAnchorQualification {
-                error: TransparencyRuntimeProviderQualificationErrorV1::MissingProvider,
-            })
-        ));
-    }
-
-    #[test]
-    fn differential_privacy_startup_requires_transparency_leader_lease_provider() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                cfg,
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(test_privacy_release_anchor()),
-            ),
-            Err(
-                NodeInitError::TransparencyLeaderLeaseProviderQualification {
-                    error: TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                        TransparencyRuntimeProviderQualificationErrorV1::MissingProvider
-                    ),
-                }
-            )
-        ));
-    }
-
-    #[test]
-    fn differential_privacy_startup_requires_fused_target_binding_and_both_runtime_roles() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let data_dir = root.join("storage");
-        let without_binding = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .provider_id(Some(ProviderId::new([0x91; 32])))
-                .data_dir(data_dir.clone())
-                .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config()))
-                .privacy_aggregate_policy(Some(privacy_aggregate_policy_config()))
-                .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding()))
-                .privacy_release_anchor_provider_binding(
-                    Some(test_privacy_release_anchor_binding()),
-                )
-                .privacy_leader_lease_provider_binding(Some(
-                    test_transparency_leader_lease_binding(),
-                )),
-            &root,
-        )
-        .build();
-        let error = NodeHandle::try_new_with_runtime_deps(
-            without_binding,
-            test_privacy_runtime_deps_without_fenced_target(),
-        )
-        .expect_err("privacy publication must require its configured fused target binding");
-        assert!(
-            error
-                .to_string()
-                .contains("requires an exact configured fused target binding")
-        );
-        assert!(!data_dir.exists());
-
-        for (label, inject_writer, inject_reader, expected) in [
-            (
-                "missing writer",
-                false,
-                true,
-                "requires an injected fused target writer",
-            ),
-            (
-                "missing reader",
-                true,
-                false,
-                "requires an injected authenticated authoritative-head reader",
-            ),
-        ] {
-            let temp_dir = tempfile::tempdir().expect("create missing-role temp dir");
-            let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-            let config = privacy_aggregate_storage_config(&root);
-            let data_dir = config.data_dir().clone();
-            let provider = Arc::new(TestFencedTransparencyProvider::bound());
-            let mut deps = test_privacy_runtime_deps_without_fenced_target();
-            if inject_writer {
-                let writer: Arc<dyn FencedTransparencyPublisherV1> = provider.clone();
-                deps = deps.with_fenced_transparency_publisher(writer);
-            }
-            if inject_reader {
-                let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = provider;
-                deps = deps.with_fenced_transparency_head_reader(reader);
-            }
-            let error = NodeHandle::try_new_with_runtime_deps(config, deps).expect_err(label);
-            assert!(
-                error.to_string().contains(expected),
-                "{label} produced unexpected error: {error}"
-            );
-            assert!(!data_dir.exists(), "{label} opened durable state");
-        }
-    }
-
-    #[test]
-    fn fused_privacy_target_qualification_fails_before_persistence() {
-        for (label, provider, expected) in [
-            (
-                "substituted handle",
-                TestFencedTransparencyProvider::with_qualification(
-                    "governance-cas:transparency:privacy-secondary",
-                    GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]),
-                    false,
-                ),
-                "identity or policy does not match configuration",
-            ),
-            (
-                "substituted revision",
-                TestFencedTransparencyProvider::with_qualification(
-                    TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE,
-                    GovernanceDagRuntimeProviderQualificationV1::new(2, [0xF7; 32]),
-                    false,
-                ),
-                "identity or policy does not match configuration",
-            ),
-            (
-                "substituted policy",
-                TestFencedTransparencyProvider::with_qualification(
-                    TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE,
-                    GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF8; 32]),
-                    false,
-                ),
-                "identity or policy does not match configuration",
-            ),
-            (
-                "test-marked provider",
-                TestFencedTransparencyProvider::with_qualification(
-                    "governance-cas:transparency:test",
-                    GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]),
-                    false,
-                ),
-                "identity or policy does not match configuration",
-            ),
-            (
-                "stale provider",
-                TestFencedTransparencyProvider::with_qualification(
-                    TEST_FENCED_TRANSPARENCY_PROVIDER_HANDLE,
-                    GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]),
-                    true,
-                ),
-                "unavailable, stale, or unqualified",
-            ),
-        ] {
-            let temp_dir = tempfile::tempdir().expect("create qualification temp dir");
-            let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-            let config = privacy_aggregate_storage_config(&root);
-            let data_dir = config.data_dir().clone();
-            let provider = Arc::new(provider);
-            let error = NodeHandle::try_new_with_runtime_deps(
-                config,
-                with_test_fenced_privacy_runtime(
-                    test_privacy_runtime_deps_without_fenced_target(),
-                    provider,
-                ),
-            )
-            .expect_err(label);
-            assert!(
-                error.to_string().contains(expected),
-                "{label} produced unexpected error: {error}"
-            );
-            assert!(!error.to_string().contains("must-never-escape"));
-            assert!(!format!("{error:?}").contains("must-never-escape"));
-            assert!(!data_dir.exists(), "{label} opened durable state");
-        }
-    }
-
-    #[test]
-    fn fused_privacy_head_reader_must_match_the_writer_binding() {
-        let temp_dir = tempfile::tempdir().expect("create reader mismatch temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let config = privacy_aggregate_storage_config(&root);
-        let data_dir = config.data_dir().clone();
-        let writer: Arc<dyn FencedTransparencyPublisherV1> =
-            Arc::new(TestFencedTransparencyProvider::bound());
-        let reader: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> =
-            Arc::new(TestFencedTransparencyProvider::with_qualification(
-                "governance-cas:transparency:privacy-secondary",
-                GovernanceDagRuntimeProviderQualificationV1::new(1, [0xF7; 32]),
-                false,
-            ));
-        let error = NodeHandle::try_new_with_runtime_deps(
-            config,
-            test_privacy_runtime_deps_without_fenced_target()
-                .with_fenced_transparency_publisher(writer)
-                .with_fenced_transparency_head_reader(reader),
-        )
-        .expect_err("substituted authoritative-head reader must fail startup");
-        assert!(
-            error
-                .to_string()
-                .contains("head reader identity or policy does not match configuration")
-        );
-        assert!(!data_dir.exists());
-    }
-
-    #[test]
-    fn disabled_privacy_publication_rejects_unrequested_fused_target_inputs() {
-        for (label, config_binding, writer, reader, expected) in [
-            (
-                "configured binding",
-                true,
-                false,
-                false,
-                "binding is unexpected",
-            ),
-            ("runtime writer", false, true, false, "writer is unexpected"),
-            ("runtime reader", false, false, true, "reader is unexpected"),
-        ] {
-            let temp_dir = tempfile::tempdir().expect("create unexpected-input temp dir");
-            let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-            let mut builder = StorageConfig::builder().data_dir(root.join("storage"));
-            if config_binding {
-                builder = builder.privacy_fenced_publisher_binding(Some(
-                    test_fenced_transparency_provider_binding(),
-                ));
-            }
-            let provider = Arc::new(TestFencedTransparencyProvider::bound());
-            let mut deps = NodeRuntimeDeps::default();
-            if writer {
-                let provider: Arc<dyn FencedTransparencyPublisherV1> = provider.clone();
-                deps = deps.with_fenced_transparency_publisher(provider);
-            }
-            if reader {
-                let provider: Arc<dyn FencedTransparencyAuthoritativeHeadReaderV1> = provider;
-                deps = deps.with_fenced_transparency_head_reader(provider);
-            }
-            let error =
-                NodeHandle::try_new_with_runtime_deps(builder.build(), deps).expect_err(label);
-            assert!(
-                error.to_string().contains(expected),
-                "{label} produced unexpected error: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_startup_without_explicit_signed_governance_root_fails_before_state() {
-        let temp_dir = tempfile::tempdir().expect("create privacy publisher temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let data_dir = root.join("storage");
-        let governance_dir = root.join("governance");
-        let config = StorageConfig::builder()
-            .enabled(true)
-            .provider_id(Some(ProviderId::new([0x91; 32])))
-            .data_dir(data_dir.clone())
-            .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config()))
-            .privacy_aggregate_policy(Some(privacy_aggregate_policy_config()))
-            .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding()))
-            .privacy_release_anchor_provider_binding(Some(test_privacy_release_anchor_binding()))
-            .privacy_leader_lease_provider_binding(Some(test_transparency_leader_lease_binding()))
-            .privacy_fenced_publisher_binding(Some(test_fenced_transparency_provider_binding()))
-            .build();
-        assert!(config.governance_dir().is_none());
-        let provider = Arc::new(TestFencedTransparencyProvider::bound());
-        let error = NodeHandle::try_new_with_runtime_deps(
-            config,
-            with_test_fenced_privacy_runtime(
-                test_privacy_runtime_deps_without_fenced_target(),
-                Arc::clone(&provider),
-            ),
-        )
-        .expect_err("privacy publication must not derive an unsigned local publisher root");
-        assert!(
-            error
-                .to_string()
-                .contains("requires an explicit signed Governance DAG directory"),
-            "unexpected startup error: {error}"
-        );
-        assert!(!data_dir.exists());
-        assert!(!governance_dir.exists());
-        let state = provider.state.lock().expect("fused target state");
-        assert!(state.head.is_none());
-        assert!(state.publications.is_empty());
-        assert!(state.receipts.is_empty());
-    }
-
-    #[test]
-    fn disabled_privacy_publication_rejects_unrequested_leader_lease_provider() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = StorageConfig::builder()
-            .data_dir(root.join("storage"))
-            .build();
-        assert!(matches!(
-            NodeHandle::try_new_with_runtime_deps(
-                cfg,
-                NodeRuntimeDeps::default().with_transparency_leader_lease_provider(
-                    test_transparency_leader_lease_provider(),
-                ),
-            ),
-            Err(
-                NodeInitError::TransparencyLeaderLeaseProviderQualification {
-                    error: TransparencyLeaderLeaseErrorV1::ProviderQualification(
-                        TransparencyRuntimeProviderQualificationErrorV1::UnexpectedProvider
-                    ),
-                }
-            )
-        ));
-    }
-
-    #[test]
-    fn privacy_cycle_prf_rejects_zero_output_before_provider_boundary() {
-        assert_eq!(
-            PrivacyCyclePrfOutputV1::new([0; 32]).expect_err("zero output must fail"),
-            PrivacyCyclePrfInputErrorV1::ZeroOutput
-        );
-    }
-
-    #[test]
-    fn privacy_cycle_prf_redacts_failed_provider_diagnostics() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> = Arc::new(
-            TestPrivacyCyclePrfProvider::failing(PrivacyCyclePrfProviderErrorV1::Internal),
-        );
-        let handle = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(provider)
-                    .with_privacy_release_anchor(test_privacy_release_anchor())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect("initialise node with error-injecting threshold PRF provider");
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-        let error = handle
-            .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "failed-provider".to_string(),
-            )
-            .expect_err("failed provider output must fail closed");
-        assert_eq!(
-            error.to_string(),
-            "runtime threshold PRF provider internal failure"
-        );
-        assert!(
-            !error
-                .to_string()
-                .contains("TEST-PRF-VENDOR-DIAGNOSTIC-MUST-NOT-LEAK")
-        );
-    }
-
-    #[test]
-    fn privacy_cycle_prf_debug_redacts_runtime_crypto_provider_implementations() {
-        let temp_dir = tempfile::tempdir().expect("create debug-provider temp dir");
-        let root = temp_dir
-            .path()
-            .canonicalize()
-            .expect("canonical debug-provider temp dir");
-        let config = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .provider_id(Some(ProviderId::new([0x91; 32])))
-                .data_dir(root.join("storage"))
-                .moderation_quarantine_key_provider(Some(test_quarantine_key_provider_config()))
-                .privacy_aggregate_schedule(Some(privacy_aggregate_schedule_config()))
-                .privacy_aggregate_policy(Some(privacy_aggregate_policy_config()))
-                .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding()))
-                .privacy_release_anchor_provider_binding(
-                    Some(test_privacy_release_anchor_binding()),
-                )
-                .privacy_leader_lease_provider_binding(Some(
-                    test_transparency_leader_lease_binding(),
-                ))
-                .privacy_fenced_publisher_binding(
-                    Some(test_fenced_transparency_provider_binding()),
-                ),
-            &root,
-        )
-        .build();
-        let privacy_provider: Arc<dyn ProductionPrivacyCyclePrfProviderV1> =
-            Arc::new(TestPrivacyCyclePrfProvider::bound());
-        let quarantine_wrapper = test_quarantine_key_wrapper();
-        let runtime_deps = with_fresh_test_fenced_privacy_runtime(
-            NodeRuntimeDeps::default()
-                .with_moderation_quarantine_key_wrapper(quarantine_wrapper)
-                .with_privacy_cycle_prf_provider(privacy_provider)
-                .with_privacy_release_anchor(test_privacy_release_anchor())
-                .with_transparency_leader_lease_provider(test_transparency_leader_lease_provider()),
-        );
-        let runtime_debug = format!("{runtime_deps:?}");
-        assert!(runtime_debug.contains("fenced_transparency_publisher: true"));
-        assert!(runtime_debug.contains("fenced_transparency_head_reader: true"));
-        assert!(!runtime_debug.contains("TestFencedTransparencyProvider"));
-        let node = NodeHandle::try_new_with_runtime_deps(config, runtime_deps)
-            .expect("initialise node with runtime crypto providers");
-        let debug = format!("{node:?}");
-        assert!(debug.contains("ModerationQuarantineKeyWrapper(<runtime-only>)"));
-        assert!(debug.contains("PrivacyCyclePrfProviderV1(<runtime-only>)"));
-        assert!(debug.contains("PrivacyReleaseAnchorV1(<runtime-only>)"));
-        assert!(debug.contains("TransparencyLeaderLeaseProviderV1(<runtime-only>)"));
-        assert!(!debug.contains("kms:test/quarantine-v1"));
-        assert!(!debug.contains("TEST-PRF-VENDOR-DIAGNOSTIC-MUST-NOT-LEAK"));
-    }
-
-    #[test]
-    fn publish_due_configured_privacy_aggregate_cycle_uses_storage_config() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let schedule = privacy_aggregate_schedule_config();
-        let cfg = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .provider_id(Some(ProviderId::new([0x91; 32])))
-                .data_dir(root.join("storage"))
-                .privacy_aggregate_schedule(Some(schedule))
-                .privacy_aggregate_policy(Some(privacy_aggregate_policy_config()))
-                .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding()))
-                .privacy_release_anchor_provider_binding(
-                    Some(test_privacy_release_anchor_binding()),
-                )
-                .privacy_leader_lease_provider_binding(Some(
-                    test_transparency_leader_lease_binding(),
-                ))
-                .privacy_fenced_publisher_binding(
-                    Some(test_fenced_transparency_provider_binding()),
-                ),
-            &root,
-        )
-        .build();
-        let handle = node_with_test_privacy_cycle_prf_provider(cfg);
-        assert_eq!(
-            handle.configured_privacy_aggregate_schedule(),
-            Some(schedule)
-        );
-        assert!(handle.has_governance_publisher());
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-        ] {
-            handle
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let outcome = handle
-            .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "configured-cycle-1".to_string(),
-            )
-            .expect("publish configured aggregate cycle");
-        let publication = match outcome {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 100);
-                assert_eq!(window.cycle_end_unix, 200);
-                publication
-            }
-            other => panic!("expected published outcome, got {other:?}"),
-        };
-        assert_eq!(publication.block.generated_at_unix, 200);
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert_eq!(handle.privacy_aggregate_source_event_count(), 0);
-        let budget = handle
-            .privacy_composition_budget_snapshot()
-            .expect("privacy composition budget snapshot");
-        assert_eq!(budget.chains.len(), 1);
-        assert_eq!(budget.chains[0].charges.len(), 1);
-        assert_eq!(
-            budget.chains[0].charges[0].cycle_id,
-            publication.block.cycle_id
-        );
-        assert_eq!(
-            handle
-                .record_privacy_aggregate_source_event(privacy_source_event(
-                    "alpha-1",
-                    "jurisdiction-a",
-                    0xA0,
-                    110,
-                ))
-                .expect("processed event retry remains idempotent"),
-            PrivacySourceEventRecordOutcomeV1::AlreadyRecorded
-        );
-        let replay_error = handle
-            .record_privacy_aggregate_source_event(privacy_source_event(
-                "late-replay",
-                "jurisdiction-a",
-                0xA0,
-                110,
-            ))
-            .expect_err("a finalized release window must reject later source events");
-        assert!(
-            replay_error
-                .to_string()
-                .contains("targets a finalized release window")
-        );
-        assert_eq!(handle.privacy_aggregate_source_event_count(), 0);
-    }
-
-    #[test]
-    fn privacy_publication_budget_state_and_fused_head_restore_atomically() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let schedule = privacy_aggregate_schedule_config();
-        let cfg = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .provider_id(Some(ProviderId::new([0x91; 32])))
-                .data_dir(root.join("storage"))
-                .privacy_aggregate_schedule(Some(schedule))
-                .privacy_aggregate_policy(Some(privacy_aggregate_policy_config()))
-                .privacy_cycle_prf_provider_binding(Some(test_privacy_cycle_prf_provider_binding()))
-                .privacy_release_anchor_provider_binding(
-                    Some(test_privacy_release_anchor_binding()),
-                )
-                .privacy_leader_lease_provider_binding(Some(
-                    test_transparency_leader_lease_binding(),
-                ))
-                .privacy_fenced_publisher_binding(
-                    Some(test_fenced_transparency_provider_binding()),
-                ),
-            &root,
-        )
-        .build();
-        let anchor = Arc::new(TestPrivacyReleaseAnchor::default());
-        let fused_provider = Arc::new(TestFencedTransparencyProvider::bound());
-        let source = NodeHandle::try_new_with_runtime_deps(
-            cfg.clone(),
-            with_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor.clone())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-                fused_provider.clone(),
-            ),
-        )
-        .expect("initialise source node with shared release anchor");
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-        ] {
-            source
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-
-        let published = source
-            .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "restore-cycle-1".to_string(),
-            )
-            .expect("commit configured privacy cycle through the fused publisher");
-        let cycle_id = match published {
-            PrivacyAggregateScheduleOutcome::Published { publication, .. } => {
-                publication.block.cycle_id
-            }
-            other => panic!("expected published outcome, got {other:?}"),
-        };
-        assert_eq!(source.pending_governance_publication_count(), 0);
-        assert_eq!(source.privacy_aggregate_source_event_count(), 0);
-        let persisted_fencing_floor = source
-            .transparency_leader_lease_fencing_floor()
-            .expect("read source leader-lease fencing floor")
-            .expect("privacy publication has a leader-lease provider");
-        assert!(persisted_fencing_floor > 0);
-        source
-            .revalidate_fenced_privacy_runtime()
-            .expect("current fused head and inclusion revalidate");
-        fused_provider.override_authoritative_head(Some(None));
-        let error = source
-            .revalidate_fenced_privacy_runtime()
-            .expect_err("post-construction target rollback must fail preflight");
-        assert!(
-            error.to_string().contains("authoritative")
-                || error.to_string().contains("ancestry")
-                || error.to_string().contains("unavailable"),
-            "unexpected target rollback error: {error}"
-        );
-        fused_provider.override_authoritative_head(None);
-        source
-            .revalidate_fenced_privacy_runtime()
-            .expect("restored authoritative target revalidates");
-        drop(source);
-
-        let restored = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor)
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-                fused_provider,
-            ),
-        )
-        .expect("restore node with shared release anchor");
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-        assert_eq!(restored.privacy_aggregate_source_event_count(), 0);
-        assert_eq!(
-            restored
-                .transparency_leader_lease_fencing_floor()
-                .expect("read restored leader-lease fencing floor"),
-            Some(persisted_fencing_floor)
-        );
-        let budget = restored
-            .privacy_composition_budget_snapshot()
-            .expect("restored privacy budget");
-        assert_eq!(budget.chains.len(), 1);
-        assert_eq!(budget.chains[0].charges.len(), 1);
-        assert_eq!(budget.chains[0].charges[0].cycle_id, cycle_id);
-
-        let repeated = restored
-            .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "restore-cycle-1".to_string(),
-            )
-            .expect("repeat restored privacy cycle");
-        assert!(matches!(
-            repeated,
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        assert_eq!(
-            restored
-                .privacy_composition_budget_snapshot()
-                .expect("budget after replay")
-                .chains[0]
-                .charges
-                .len(),
-            1
-        );
-
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn privacy_publish_receipt_checkpoint_rejects_pre_due_observation_and_delay_tampering() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let anchor = Arc::new(TestPrivacyReleaseAnchor::default());
-        let fused_provider = Arc::new(TestFencedTransparencyProvider::bound());
-        let source = NodeHandle::try_new_with_runtime_deps(
-            cfg.clone(),
-            with_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor.clone())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-                fused_provider.clone(),
-            ),
-        )
-        .expect("initialise privacy receipt source node");
-        assert!(matches!(
-            source
-                .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                    privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                    "receipt-tamper-cycle-1".to_string(),
-                )
-                .expect("commit privacy release"),
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        drop(source);
-
-        let original = fs::read(&checkpoint_path).expect("read privacy receipt checkpoint");
-        for tamper in 0..2 {
-            let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-                norito::decode_from_bytes(&original).expect("decode privacy receipt checkpoint");
-            let receipt = checkpoint
-                .privacy_publish_request_receipts
-                .first_mut()
-                .expect("privacy publish receipt");
-            match tamper {
-                0 => receipt.requested_now_unix = receipt.due_at_unix.saturating_sub(1),
-                1 => {
-                    receipt.publish_delay_seconds = receipt.publish_delay_seconds.saturating_add(1);
-                }
-                _ => unreachable!("bounded privacy receipt tamper case"),
-            }
-            write_local_checkpoint_atomic(
-                &checkpoint_path,
-                &norito::to_bytes(&checkpoint).expect("encode tampered privacy receipt checkpoint"),
-            )
-            .expect("write tampered privacy receipt checkpoint");
-            let error = NodeHandle::try_new_with_runtime_deps(
-                cfg.clone(),
-                with_test_fenced_privacy_runtime(
-                    NodeRuntimeDeps::default()
-                        .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                        .with_privacy_release_anchor(anchor.clone())
-                        .with_transparency_leader_lease_provider(
-                            test_transparency_leader_lease_provider(),
-                        ),
-                    fused_provider.clone(),
-                ),
-            )
-            .expect_err("tampered privacy publish receipt must fail restart");
-            assert!(matches!(
-                error,
-                NodeInitError::Checkpoint {
-                    component: "auxiliary runtime",
-                    ..
-                }
-            ));
-        }
-        write_local_checkpoint_atomic(&checkpoint_path, &original)
-            .expect("restore canonical privacy receipt checkpoint");
-        NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor)
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-                fused_provider,
-            ),
-        )
-        .expect("canonical privacy receipt checkpoint restores");
-    }
-
-    #[test]
-    fn privacy_source_receipt_only_checkpoint_rejects_oversized_event_id() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let anchor = Arc::new(TestPrivacyReleaseAnchor::default());
-        let source = NodeHandle::try_new_with_runtime_deps(
-            cfg.clone(),
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor.clone())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect("initialise privacy source-receipt node");
-        source
-            .record_privacy_aggregate_source_event(privacy_source_event(
-                "receipt-only-event",
-                "jurisdiction-a",
-                0xA0,
-                110,
-            ))
-            .expect("record privacy source event");
-        assert!(matches!(
-            source
-                .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                    privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                    "receipt-only-cycle-1".to_string(),
-                )
-                .expect("commit privacy release"),
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        assert_eq!(source.privacy_aggregate_source_event_count(), 0);
-        drop(source);
-
-        let bytes = fs::read(&checkpoint_path).expect("read receipt-only checkpoint");
-        let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&bytes).expect("decode receipt-only checkpoint");
-        assert!(checkpoint.privacy_source_events.is_empty());
-        checkpoint
-            .privacy_source_event_receipts
-            .first_mut()
-            .expect("retained source-event receipt")
-            .event_id = "x".repeat(MODERATION_LEDGER_MAX_PUBLIC_TEXT_BYTES_V1 + 1);
-        write_local_checkpoint_atomic(
-            &checkpoint_path,
-            &norito::to_bytes(&checkpoint).expect("encode oversized receipt-only checkpoint"),
-        )
-        .expect("write oversized receipt-only checkpoint");
-
-        let error = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor)
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect_err("oversized retained source-event receipt must fail restart");
-        assert!(matches!(
-            error,
-            NodeInitError::Checkpoint {
-                component: "auxiliary runtime",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn privacy_release_restart_rejects_cadence_and_delay_rotation() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let anchor = Arc::new(TestPrivacyReleaseAnchor::default());
-        let source = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor.clone())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect("initialise privacy delay-lineage node");
-        assert!(matches!(
-            source
-                .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                    privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                    "delay-lineage-cycle-1".to_string(),
-                )
-                .expect("commit privacy release"),
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        drop(source);
-
-        let mut delay_schedule = privacy_aggregate_schedule_config();
-        delay_schedule.publish_delay_seconds =
-            delay_schedule.publish_delay_seconds.saturating_add(1);
-        let mut first_schedule = privacy_aggregate_schedule_config();
-        first_schedule.first_cycle_start_unix = first_schedule
-            .first_cycle_start_unix
-            .saturating_add(first_schedule.cycle_seconds);
-        let mut first_cycle = privacy_aggregate_cycle_config();
-        first_cycle.first_cycle_start_unix = first_schedule.first_cycle_start_unix;
-        let mut width_schedule = privacy_aggregate_schedule_config();
-        width_schedule.cycle_seconds /= 2;
-        let mut width_cycle = privacy_aggregate_cycle_config();
-        width_cycle.cycle_seconds = width_schedule.cycle_seconds;
-
-        for (case, schedule, policy) in [
-            (
-                "publish delay",
-                delay_schedule,
-                privacy_aggregate_policy_config(),
-            ),
-            (
-                "first-cycle activation",
-                first_schedule,
-                privacy_aggregate_policy_config_for_cycle(first_cycle),
-            ),
-            (
-                "cycle width",
-                width_schedule,
-                privacy_aggregate_policy_config_for_cycle(width_cycle),
-            ),
-        ] {
-            let rotated_cfg = with_test_signed_governance_config(
-                StorageConfig::builder()
-                    .enabled(true)
-                    .provider_id(Some(ProviderId::new([0x91; 32])))
-                    .data_dir(root.join("storage"))
-                    .privacy_aggregate_schedule(Some(schedule))
-                    .privacy_aggregate_policy(Some(policy))
-                    .privacy_cycle_prf_provider_binding(Some(
-                        test_privacy_cycle_prf_provider_binding(),
-                    ))
-                    .privacy_release_anchor_provider_binding(Some(
-                        test_privacy_release_anchor_binding(),
-                    ))
-                    .privacy_leader_lease_provider_binding(Some(
-                        test_transparency_leader_lease_binding(),
-                    ))
-                    .privacy_fenced_publisher_binding(Some(
-                        test_fenced_transparency_provider_binding(),
-                    )),
-                &root,
-            )
-            .build();
-            let error = NodeHandle::try_new_with_runtime_deps(
-                rotated_cfg,
-                with_fresh_test_fenced_privacy_runtime(
-                    NodeRuntimeDeps::default()
-                        .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                        .with_privacy_release_anchor(anchor.clone())
-                        .with_transparency_leader_lease_provider(
-                            test_transparency_leader_lease_provider(),
-                        ),
-                ),
-            )
-            .expect_err("cadence rotation must fail the durable query lineage");
-            assert!(
-                matches!(
-                    &error,
-                    NodeInitError::Checkpoint {
-                        component: "auxiliary runtime",
-                        ..
-                    }
-                ),
-                "{case} rotation returned the wrong startup error: {error}"
-            );
-            assert!(
-                error
-                    .to_string()
-                    .contains("cadence does not match the configured query lineage"),
-                "{case} rotation was not rejected as a lineage conflict: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_checkpoint_rollback_behind_finalized_release_anchor_fails_closed() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let root = temp_dir.path().canonicalize().expect("canonical temp dir");
-        let cfg = privacy_aggregate_storage_config(&root);
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let anchor = Arc::new(TestPrivacyReleaseAnchor::default());
-        let source = NodeHandle::try_new_with_runtime_deps(
-            cfg.clone(),
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor.clone())
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect("initialise source node");
-        for event in [
-            privacy_source_event("alpha-1", "jurisdiction-a", 0xA0, 110),
-            privacy_source_event("alpha-2", "jurisdiction-a", 0xA0, 120),
-        ] {
-            source
-                .record_privacy_aggregate_source_event(event)
-                .expect("record source event");
-        }
-        let rolled_back_checkpoint =
-            fs::read(&checkpoint_path).expect("capture pre-release checkpoint");
-        assert!(matches!(
-            source
-                .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                    privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                    "rollback-cycle-1".to_string(),
-                )
-                .expect("commit privacy release"),
-            PrivacyAggregateScheduleOutcome::Published { .. }
-        ));
-        assert_eq!(
-            anchor
-                .finalized_head([0xB0; 32])
-                .expect("read finalized release head")
-                .sequence(),
-            1
-        );
-        drop(source);
-
-        fs::write(&checkpoint_path, rolled_back_checkpoint)
-            .expect("simulate checkpoint rollback behind finalized head");
-        let error = NodeHandle::try_new_with_runtime_deps(
-            cfg,
-            with_fresh_test_fenced_privacy_runtime(
-                NodeRuntimeDeps::default()
-                    .with_privacy_cycle_prf_provider(test_privacy_cycle_prf_provider())
-                    .with_privacy_release_anchor(anchor)
-                    .with_transparency_leader_lease_provider(
-                        test_transparency_leader_lease_provider(),
-                    ),
-            ),
-        )
-        .expect_err("rollback behind the finalized release anchor must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("behind or equivocates with the finalized anchor")
-        );
-    }
-
-    #[test]
-    fn publish_due_configured_privacy_aggregate_cycle_skips_when_disabled() {
-        let cfg = StorageConfig::builder()
-            .enabled(false)
-            .privacy_aggregate_schedule(None)
-            .build();
-        let handle = NodeHandle::new(cfg);
-        assert_eq!(handle.configured_privacy_aggregate_schedule(), None);
-
-        let outcome = handle
-            .publish_due_configured_privacy_aggregate_cycle_from_source_events(
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "disabled-cycle".to_string(),
-            )
-            .expect("disabled configured aggregate cycle");
-        assert_eq!(outcome, PrivacyAggregateScheduleOutcome::Disabled);
-    }
-
-    #[test]
-    fn publish_due_privacy_aggregate_cycle_from_source_events_emits_fixed_empty_population_set() {
-        let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir();
-        let handle = node_with_test_privacy_cycle_prf_provider(cfg);
-        let empty = handle
-            .publish_due_privacy_aggregate_cycle_from_source_events(
-                211,
-                privacy_aggregate_cycle_id([0xB0; 32], 100, 200),
-                "empty-cycle-1".to_string(),
-                privacy_aggregate_schedule_config(),
-                privacy_aggregate_cycle_config(),
-                Some(privacy_composition_budget_policy()),
-            )
-            .expect("empty due aggregate cycle");
-        let publication = match empty {
-            PrivacyAggregateScheduleOutcome::Published {
-                window,
-                publication,
-            } => {
-                assert_eq!(window.cycle_start_unix, 100);
-                assert_eq!(window.cycle_end_unix, 200);
-                publication
-            }
-            other => panic!("expected empty fixed-schema publication, got {other:?}"),
-        };
-        assert_eq!(publication.block.generated_at_unix, 200);
-        assert_eq!(publication.block.entry_count, 2);
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0129, "lib.rs", "publish_due_privacy_aggregate_cycle_from_source_events_emits_fixed_empty_population_set", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "70d9b4a5414ab27b1525a900dbc4d37bce4cc2ece413512fb45ee2bd8dca0b86", "80c8560bc8d4801f509588f94dc661b07dfb1376da363b8a00e7611f33035b78", "80a0ca3294b971f27e029f0e959559481dc950168d2a3f002e69042760daf3ab", 5 => { let (cfg, _dir) = privacy_aggregate_storage_config_with_temp_dir(); let handle = node_with_test_privacy_cycle_prf_provider(cfg); let empty = handle .publish_due_privacy_aggregate_cycle_from_source_events( 211, privacy_aggregate_cycle_id([0xB0; 32], 100, 200), "empty-cycle-1".to_string(), privacy_aggregate_schedule_config(), privacy_aggregate_cycle_config(), Some(privacy_composition_budget_policy()), ) .expect("empty due aggregate cycle"); let publication = match empty { PrivacyAggregateScheduleOutcome::Published { window, publication, } => { assert_eq!(window.cycle_start_unix, 100); assert_eq!(window.cycle_end_unix, 200); publication } other => panic!("expected empty fixed-schema publication, got {other:?}"), }; assert_eq!(publication.block.generated_at_unix, 200); assert_eq!(publication.block.entry_count, 2); assert_eq!(handle.pending_governance_publication_count(), 0); });
 
     #[test]
     fn governance_publisher_presence_tracks_set_and_clear() {
@@ -26221,2035 +19899,75 @@ mod tests {
         assert!(!handle.has_governance_publisher());
     }
 
-    #[test]
-    fn node_handle_exposes_only_typed_governance_authority_snapshots() {
-        let temp = tempfile::tempdir().expect("typed authority temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp root");
-        let config = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .data_dir(root.join("storage")),
-            &root,
-        )
-        .build();
-        let node = NodeHandle::try_new_with_runtime_deps(
-            config,
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new()))
-                .with_governance_dag_checkpoint_store(Arc::new(
-                    TestGovernanceDagCheckpointStore::default(),
-                )),
-        )
-        .expect("start typed Governance DAG producer");
-        let clone_before_mirror_install = node.clone();
-        assert!(
-            Arc::ptr_eq(
-                &node.governance_dag_mirror_reader,
-                &clone_before_mirror_install.governance_dag_mirror_reader,
-            ),
-            "clones created before service preparation must share the exact installation slot"
-        );
-
-        let empty_publication = node
-            .governance_dag_publication_snapshot()
-            .expect("read empty typed publication authority")
-            .expect("initialized empty publication authority is authenticated");
-        assert!(empty_publication.store_identity().0 > 0);
-        assert_ne!(empty_publication.store_identity().1, [0; 32]);
-        let empty_value: norito::json::Value =
-            norito::json::from_slice(empty_publication.canonical_bytes())
-                .expect("decode empty publication authority");
-        assert_eq!(
-            empty_value
-                .get("publish_index")
-                .and_then(|index| index.get("entry_count"))
-                .and_then(norito::json::Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            node.governance_dag_runtime_snapshot()
-                .expect("read authenticated genesis runtime authority")
-                .is_none()
-        );
-        assert!(
-            node.governance_dag_mirror_snapshot()
-                .expect("an absent mirror capability is not an error")
-                .is_none()
-        );
-        assert!(
-            clone_before_mirror_install
-                .governance_dag_mirror_snapshot()
-                .expect("a clone observes the same absent capability")
-                .is_none()
-        );
-
-        node.publish_authenticated_appeal_finance_weekly_rollup(
-            appeal_finance_weekly_rollup_fixture(),
-            governance_submission_account(0xB6),
-        )
-        .expect("publish one typed Governance DAG entry");
-
-        let publication = node
-            .governance_dag_publication_snapshot()
-            .expect("read typed publication authority")
-            .expect("published authority is present");
-        assert!(!publication.canonical_bytes().is_empty());
-        assert!(publication.store_identity().0 > 0);
-        assert_ne!(publication.store_identity().1, [0; 32]);
-        let publication_value: norito::json::Value =
-            norito::json::from_slice(publication.canonical_bytes())
-                .expect("decode canonical publication authority");
-        assert_eq!(
-            publication_value
-                .get("root")
-                .and_then(norito::json::Value::as_str),
-            Some(".")
-        );
-
-        let runtime = node
-            .governance_dag_runtime_snapshot()
-            .expect("read authenticated runtime authority")
-            .expect("published runtime authority is present");
-        assert!(!runtime.head_bytes().is_empty());
-        assert!(!runtime.index_bytes().is_empty());
-        assert!(runtime.store_identity().0 > 0);
-        assert_ne!(runtime.store_identity().1, [0; 32]);
-        assert!(runtime.checkpoint_identity().0 > 0);
-        assert_ne!(runtime.checkpoint_identity().1, [0; 32]);
-    }
-
-    #[test]
-    fn configured_governance_dir_requires_complete_runtime_signing_identity() {
-        let missing_identity_dir = tempfile::tempdir().expect("missing identity temp dir");
-        let missing_identity_root = missing_identity_dir
-            .path()
-            .canonicalize()
-            .expect("canonical missing identity root");
-        let missing_identity = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(missing_identity_root.join("storage"))
-            .governance_dir(Some(missing_identity_root.join("governance")))
-            .build();
-        let error = NodeHandle::try_new(missing_identity)
-            .expect_err("governance directory without a signed identity must fail");
-        assert!(matches!(
-            error,
-            NodeInitError::GovernancePublisher(message)
-                if message.contains(
-                    "requires peer id, signer handle, signer revision, signer policy digest, public key"
-                )
-        ));
-        assert!(!missing_identity_root.join("storage").exists());
-        assert!(!missing_identity_root.join("governance").exists());
-
-        let signer = Arc::new(TestGovernanceDagSigner::new());
-        let signed_dir = tempfile::tempdir().expect("signed publisher temp dir");
-        let signed_root = signed_dir
-            .path()
-            .canonicalize()
-            .expect("canonical signed publisher root");
-        let signed_config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(signed_root.join("storage"))
-            .governance_dir(Some(signed_root.join("governance")))
-            .governance_dag_publisher_peer_id(Some(
-                String::from_utf8(signer.publisher_peer_id().to_vec())
-                    .expect("test peer id is UTF-8"),
-            ))
-            .governance_dag_signer_handle(Some(signer.handle().to_owned()))
-            .governance_dag_signer_qualification(Some(
-                TestGovernanceDagSigner::expected_qualification(),
-            ))
-            .governance_dag_checkpoint_store_handle(Some(
-                TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-            ))
-            .governance_dag_checkpoint_store_qualification(Some(
-                TestGovernanceDagCheckpointStore::expected_qualification(),
-            ))
-            .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key())))
-            .build();
-        let error = NodeHandle::try_new(signed_config.clone())
-            .expect_err("configured identity without injected signer must fail");
-        assert!(matches!(
-            error,
-            NodeInitError::GovernancePublisher(message)
-                if message.contains("injected runtime signer")
-        ));
-
-        let handle = NodeHandle::try_new_with_runtime_deps(
-            signed_config,
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(signer.clone())
-                .with_governance_dag_checkpoint_store(Arc::new(
-                    TestGovernanceDagCheckpointStore::default(),
-                )),
-        )
-        .expect("complete runtime-signed Governance DAG publisher starts");
-        assert!(handle.has_governance_publisher());
-        handle
-            .revalidate_fenced_privacy_runtime()
-            .expect("startup-pinned signed publisher revalidates");
-
-        let replacement: Arc<dyn GovernancePublisher> = Arc::new(RecordingPublisher::default());
-        let error = handle
-            .try_set_governance_publisher(replacement)
-            .expect_err("startup-pinned signed publisher cannot be replaced");
-        assert!(error.to_string().contains("cannot be replaced"));
-        handle.clear_governance_publisher();
-        assert!(
-            handle.has_governance_publisher(),
-            "startup-pinned signed publisher cannot be cleared"
-        );
-        handle
-            .revalidate_fenced_privacy_runtime()
-            .expect("rejected publisher mutation leaves the exact instance active");
-
-        signer.qualification_refuse.store(true, Ordering::SeqCst);
-        let error = handle
-            .revalidate_fenced_privacy_runtime()
-            .expect_err("post-construction signer revocation must fail preflight");
-        assert!(error.to_string().contains("stale"));
-        assert!(!error.to_string().contains("must-never-escape"));
-        signer.qualification_refuse.store(false, Ordering::SeqCst);
-        handle
-            .revalidate_fenced_privacy_runtime()
-            .expect("restored signer qualification revalidates");
-    }
-
-    #[test]
-    fn node_restart_recovers_checkpoint_cas_applied_response_error() {
-        let temp = tempfile::tempdir().expect("producer recovery temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp root");
-        let config = with_test_signed_governance_config(
-            StorageConfig::builder()
-                .enabled(true)
-                .data_dir(root.join("storage")),
-            &root,
-        )
-        .build();
-        let checkpoint_store = Arc::new(TestGovernanceDagCheckpointStore::default());
-        let node = NodeHandle::try_new_with_runtime_deps(
-            config.clone(),
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new()))
-                .with_governance_dag_checkpoint_store(checkpoint_store.clone()),
-        )
-        .expect("start node with signed producer providers");
-        checkpoint_store
-            .fail_after_next_checkpoint_cas
-            .store(true, Ordering::SeqCst);
-        let error = node
-            .publish_authenticated_appeal_finance_weekly_rollup(
-                appeal_finance_weekly_rollup_fixture(),
-                governance_submission_account(0xB6),
-            )
-            .expect_err("ambiguous checkpoint CAS response must surface");
-        assert!(error.to_string().contains("compare-and-swap failed"));
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("load retained producer intent")
-                .is_some()
-        );
-        drop(node);
-
-        let restored = NodeHandle::try_new_with_runtime_deps(
-            config,
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new()))
-                .with_governance_dag_checkpoint_store(checkpoint_store.clone()),
-        )
-        .expect("restart authenticates already-committed producer target");
-        assert!(
-            checkpoint_store
-                .load(GovernanceDagSealedStateSlot::ProducerPublishIntent)
-                .expect("reload producer intent")
-                .is_none()
-        );
-        restored
-            .revalidate_fenced_privacy_runtime()
-            .expect("restored signed producer root revalidates");
-    }
-
-    #[test]
-    fn governance_signer_qualification_precedes_durable_node_state() {
-        let temp = tempfile::tempdir().expect("signer qualification temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp root");
-        let data_dir = root.join("storage");
-        let governance_dir = root.join("governance");
-        let signer = Arc::new(TestGovernanceDagSigner::new());
-        let config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(data_dir.clone())
-            .governance_dir(Some(governance_dir.clone()))
-            .governance_dag_publisher_peer_id(Some(
-                String::from_utf8(signer.publisher_peer_id().to_vec())
-                    .expect("test peer id is UTF-8"),
-            ))
-            .governance_dag_signer_handle(Some(signer.handle().to_owned()))
-            .governance_dag_signer_qualification(Some(
-                TestGovernanceDagSigner::expected_qualification(),
-            ))
-            .governance_dag_checkpoint_store_handle(Some(
-                TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-            ))
-            .governance_dag_checkpoint_store_qualification(Some(
-                TestGovernanceDagCheckpointStore::expected_qualification(),
-            ))
-            .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key())))
-            .build();
-        signer.qualification_refuse.store(true, Ordering::SeqCst);
-
-        let error = NodeHandle::try_new_with_runtime_deps(
-            config,
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(signer)
-                .with_governance_dag_checkpoint_store(Arc::new(
-                    TestGovernanceDagCheckpointStore::default(),
-                )),
-        )
-        .expect_err("stale signer must fail before node durability opens");
-        let rendered = error.to_string();
-        assert!(rendered.contains("stale"));
-        assert!(!rendered.contains("must-never-escape"));
-        assert!(
-            !data_dir.exists(),
-            "storage must not open before Governance DAG signer qualification"
-        );
-        assert!(
-            !governance_dir.exists(),
-            "publisher root must not open before Governance DAG signer qualification"
-        );
-    }
-
-    #[test]
-    fn governance_signer_rejects_test_marked_binding_before_durable_state() {
-        let temp = tempfile::tempdir().expect("test-marked signer temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp root");
-        let data_dir = root.join("storage");
-        let governance_dir = root.join("governance");
-        let signer = Arc::new(TestGovernanceDagSigner::new());
-        let config = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(data_dir.clone())
-            .governance_dir(Some(governance_dir.clone()))
-            .governance_dag_publisher_peer_id(Some(
-                String::from_utf8(signer.publisher_peer_id().to_vec())
-                    .expect("test peer id is UTF-8"),
-            ))
-            .governance_dag_signer_handle(Some("pkcs11:governance-dag:test".to_owned()))
-            .governance_dag_signer_qualification(Some(
-                TestGovernanceDagSigner::expected_qualification(),
-            ))
-            .governance_dag_checkpoint_store_handle(Some(
-                TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-            ))
-            .governance_dag_checkpoint_store_qualification(Some(
-                TestGovernanceDagCheckpointStore::expected_qualification(),
-            ))
-            .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key())))
-            .build();
-
-        let error = NodeHandle::try_new_with_runtime_deps(
-            config,
-            NodeRuntimeDeps::default()
-                .with_governance_dag_signer(signer)
-                .with_governance_dag_checkpoint_store(Arc::new(
-                    TestGovernanceDagCheckpointStore::default(),
-                )),
-        )
-        .expect_err("test-marked signer handle must fail before node durability opens");
-        assert!(error.to_string().contains("test-marked"));
-        assert!(!data_dir.exists());
-        assert!(!governance_dir.exists());
-    }
-
-    #[test]
-    fn governance_signer_rejects_substituted_qualification_and_startup_drift_before_state() {
-        for (
-            label,
-            configured_handle,
-            expected_qualification,
-            drift_on_second_read,
-            expected_error,
-        ) in [
-            (
-                "substituted signer handle",
-                "pkcs11:governance-dag:other",
-                TestGovernanceDagSigner::expected_qualification(),
-                false,
-                "handle does not match",
-            ),
-            (
-                "substituted revision",
-                "pkcs11:governance-dag:node-primary",
-                GovernanceDagRuntimeProviderQualificationV1::new(2, [0x84; 32]),
-                false,
-                "policy qualification does not match",
-            ),
-            (
-                "substituted policy digest",
-                "pkcs11:governance-dag:node-primary",
-                GovernanceDagRuntimeProviderQualificationV1::new(1, [0x85; 32]),
-                false,
-                "policy qualification does not match",
-            ),
-            (
-                "qualification drift",
-                "pkcs11:governance-dag:node-primary",
-                TestGovernanceDagSigner::expected_qualification(),
-                true,
-                "policy changed during startup qualification",
-            ),
-        ] {
-            let temp = tempfile::tempdir().expect("signer binding temp dir");
-            let root = temp.path().canonicalize().expect("canonical temp root");
-            let data_dir = root.join("storage");
-            let governance_dir = root.join("governance");
-            let signer = Arc::new(TestGovernanceDagSigner::new());
-            signer
-                .drift_on_second_qualification_read
-                .store(drift_on_second_read, Ordering::SeqCst);
-            let config = StorageConfig::builder()
-                .enabled(true)
-                .data_dir(data_dir.clone())
-                .governance_dir(Some(governance_dir.clone()))
-                .governance_dag_publisher_peer_id(Some(
-                    String::from_utf8(signer.publisher_peer_id().to_vec())
-                        .expect("test peer id is UTF-8"),
-                ))
-                .governance_dag_signer_handle(Some(configured_handle.to_owned()))
-                .governance_dag_signer_qualification(Some(expected_qualification))
-                .governance_dag_checkpoint_store_handle(Some(
-                    TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-                ))
-                .governance_dag_checkpoint_store_qualification(Some(
-                    TestGovernanceDagCheckpointStore::expected_qualification(),
-                ))
-                .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key())))
-                .build();
-
-            let error = NodeHandle::try_new_with_runtime_deps(
-                config,
-                NodeRuntimeDeps::default()
-                    .with_governance_dag_signer(signer)
-                    .with_governance_dag_checkpoint_store(Arc::new(
-                        TestGovernanceDagCheckpointStore::default(),
-                    )),
-            )
-            .expect_err(label);
-            assert!(
-                error.to_string().contains(expected_error),
-                "{label} produced unexpected error: {error}"
-            );
-            assert!(!data_dir.exists(), "{label} opened storage state");
-            assert!(
-                !governance_dir.exists(),
-                "{label} opened Governance DAG state"
-            );
-        }
-    }
-
-    #[test]
-    fn governance_signer_binding_without_publisher_directory_precedes_durable_state() {
-        for complete_binding in [false, true] {
-            let label = if complete_binding {
-                "complete dormant signer binding"
-            } else {
-                "partial dormant signer binding"
-            };
-            let temp = tempfile::tempdir().expect("dormant signer temp dir");
-            let root = temp.path().canonicalize().expect("canonical temp root");
-            let data_dir = root.join("storage");
-            let governance_dir = root.join("governance");
-            let signer = Arc::new(TestGovernanceDagSigner::new());
-            let mut builder = StorageConfig::builder()
-                .enabled(true)
-                .data_dir(data_dir.clone())
-                .governance_dag_signer_handle(Some(signer.handle().to_owned()));
-            if complete_binding {
-                builder = builder
-                    .governance_dag_publisher_peer_id(Some(
-                        String::from_utf8(signer.publisher_peer_id().to_vec())
-                            .expect("test peer id is UTF-8"),
-                    ))
-                    .governance_dag_signer_qualification(Some(
-                        TestGovernanceDagSigner::expected_qualification(),
-                    ))
-                    .governance_dag_checkpoint_store_handle(Some(
-                        TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-                    ))
-                    .governance_dag_checkpoint_store_qualification(Some(
-                        TestGovernanceDagCheckpointStore::expected_qualification(),
-                    ))
-                    .governance_dag_publisher_public_key_hex(Some(hex::encode(
-                        signer.public_key(),
-                    )));
-            }
-            let error = NodeHandle::try_new_with_runtime_deps(
-                builder.build(),
-                NodeRuntimeDeps::default().with_governance_dag_signer(signer),
-            )
-            .expect_err(label);
-
-            assert!(
-                error
-                    .to_string()
-                    .contains("forbidden without a configured Governance DAG directory"),
-                "{label} produced unexpected error: {error}"
-            );
-            assert!(!data_dir.exists(), "{label} opened storage state");
-            assert!(!governance_dir.exists(), "{label} opened publisher state");
-        }
-    }
-
-    #[test]
-    fn governance_publisher_rejects_disabled_storage_before_durable_state() {
-        let temp = tempfile::tempdir().expect("disabled publisher temp dir");
-        let root = temp.path().canonicalize().expect("canonical temp root");
-        let data_dir = root.join("storage");
-        let governance_dir = root.join("governance");
-        let signer = Arc::new(TestGovernanceDagSigner::new());
-        let config = StorageConfig::builder()
-            .enabled(false)
-            .data_dir(data_dir.clone())
-            .governance_dir(Some(governance_dir.clone()))
-            .governance_dag_publisher_peer_id(Some(
-                String::from_utf8(signer.publisher_peer_id().to_vec())
-                    .expect("test peer id is UTF-8"),
-            ))
-            .governance_dag_signer_handle(Some(signer.handle().to_owned()))
-            .governance_dag_signer_qualification(Some(
-                TestGovernanceDagSigner::expected_qualification(),
-            ))
-            .governance_dag_checkpoint_store_handle(Some(
-                TestGovernanceDagCheckpointStore::HANDLE.to_owned(),
-            ))
-            .governance_dag_checkpoint_store_qualification(Some(
-                TestGovernanceDagCheckpointStore::expected_qualification(),
-            ))
-            .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key())))
-            .build();
-
-        let error = NodeHandle::try_new_with_runtime_deps(
-            config,
-            NodeRuntimeDeps::default().with_governance_dag_signer(signer),
-        )
-        .expect_err("disabled storage must not open a Governance DAG publisher");
-        assert!(
-            error.to_string().contains("requires storage.enabled"),
-            "unexpected disabled-publisher error: {error}"
-        );
-        assert!(!data_dir.exists());
-        assert!(!governance_dir.exists());
-    }
-
-    #[test]
-    fn publish_appeal_finance_weekly_rollup_writes_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let rollup = appeal_finance_weekly_rollup_fixture();
-        let expected = to_bytes(&rollup).expect("encode appeal finance weekly rollup");
-
-        handle
-            .publish_authenticated_appeal_finance_weekly_rollup(
-                rollup,
-                governance_submission_account(0xB7),
-            )
-            .expect("publish appeal finance weekly rollup");
-
-        let published = publisher.take();
-        assert_eq!(published, vec![expected]);
-        assert_eq!(handle.transparency_ledger_source_entry_count(), 0);
-    }
-
-    #[test]
-    fn publish_appeal_finance_settlement_receipt_writes_governance_publisher() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-        let receipt = appeal_finance_settlement_receipt_fixture();
-        let expected = to_bytes(&receipt).expect("encode appeal finance settlement receipt");
-
-        handle
-            .publish_appeal_finance_settlement_receipt(receipt)
-            .expect("publish appeal finance settlement receipt");
-
-        let published = publisher.take();
-        assert_eq!(published, vec![expected]);
-    }
-
-    #[test]
-    fn publish_por_governance_payloads_use_canonical_outbox_dispatch() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let publisher = Arc::new(RecordingPublisher::default());
-        handle
-            .try_set_governance_publisher(publisher.clone())
-            .expect("register recording publisher");
-        let publication = por_challenge_publication_fixture();
-        let report = por_weekly_report_fixture();
-        let expected_publication =
-            to_bytes(&publication).expect("encode PoR challenge publication");
-        let expected_report = to_bytes(&report).expect("encode PoR weekly report");
-
-        handle
-            .publish_por_challenge_publication(publication)
-            .expect("publish PoR challenge publication");
-        handle
-            .publish_por_weekly_report(report)
-            .expect("publish PoR weekly report");
-
-        assert_eq!(
-            publisher.take(),
-            vec![expected_publication, expected_report]
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn por_governance_payloads_remain_ordered_and_retryable_after_publish_failure() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let failing = Arc::new(FailingPublisher::default());
-        handle
-            .try_set_governance_publisher(failing.clone())
-            .expect("register failing publisher before enqueue");
-        let publication = por_challenge_publication_fixture();
-        let report = por_weekly_report_fixture();
-        let expected_publication =
-            to_bytes(&publication).expect("encode PoR challenge publication");
-        let expected_report = to_bytes(&report).expect("encode PoR weekly report");
-
-        handle
-            .publish_por_challenge_publication(publication)
-            .expect_err("challenge publish failure remains durable");
-        handle
-            .publish_por_weekly_report(report)
-            .expect_err("report publish failure remains durable");
-        assert_eq!(failing.attempts(), 2);
-        assert_eq!(handle.pending_governance_publication_count(), 2);
-
-        let recording = Arc::new(RecordingPublisher::default());
-        handle
-            .try_set_governance_publisher(recording.clone())
-            .expect("retry queued PoR publications");
-        assert_eq!(
-            recording.take(),
-            vec![expected_publication, expected_report]
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn por_ingestion_status_tracks_backlog_and_history() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let challenge = por_sample_challenge();
-
-        handle
-            .record_por_challenge(&challenge)
-            .expect("record challenge");
-
-        let initial = handle
-            .por_ingestion_status(&challenge.manifest_digest)
-            .expect("status before verdict");
-        assert_eq!(initial.providers.len(), 1);
-        assert_eq!(initial.providers[0].pending_challenges, 1);
-        assert_eq!(initial.providers[0].last_success_unix, None);
-
-        let proof = por_sample_proof(&challenge);
-        handle
-            .record_por_proof(&proof, &por_sample_provider_key())
-            .expect("record proof succeeds");
-        let verdict = por_sample_verdict(&challenge, proof.proof_digest());
-        handle
-            .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("record verdict succeeds");
-
-        let after = handle
-            .por_ingestion_status(&challenge.manifest_digest)
-            .expect("status after verdict");
-        assert_eq!(after.providers.len(), 1);
-        let provider = &after.providers[0];
-        assert_eq!(provider.pending_challenges, 0);
-        assert_eq!(provider.last_success_unix, Some(verdict.decided_at));
-        assert_eq!(provider.failures_total, 0);
-        assert_eq!(provider.consecutive_failures, 0);
-    }
-
-    #[test]
-    fn por_authority_updates_advance_one_durable_record_and_survive_restart() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        let challenge = por_sample_challenge();
-        let initial = handle
-            .por_status_authority_snapshot()
-            .expect("initial authoritative projection");
-        assert_eq!(initial.generation, 1);
-        assert!(initial.statuses.is_empty());
-
-        let challenge_update = handle
-            .record_por_challenge_with_authority_update(&challenge)
-            .expect("durably record challenge with bounded authority update");
-        assert_eq!(challenge_update.generation, 2);
-        assert_eq!(challenge_update.status.challenge_id, challenge.challenge_id);
-        assert_eq!(
-            challenge_update.status.status,
-            sorafs_manifest::por::PorChallengeOutcome::AwaitingProof
-        );
-        assert_eq!(
-            handle
-                .record_por_challenge_with_authority_update(&challenge)
-                .expect("exact challenge replay returns the same authority record"),
-            challenge_update
-        );
-
-        let proof = por_sample_proof(&challenge);
-        let proof_update = handle
-            .record_por_proof_with_authority_update(&proof, &por_sample_provider_key())
-            .expect("durably record proof with bounded authority update");
-        assert_eq!(proof_update.generation, 3);
-        assert_eq!(proof_update.status.proof_digest, Some(proof.proof_digest()));
-        assert_eq!(proof_update.status.responded_at, Some(proof.submitted_at));
-
-        let verdict = por_sample_verdict(&challenge, proof.proof_digest());
-        let (_outcome, verdict_update) = handle
-            .record_por_verdict_with_authority_update(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("durably record verdict with bounded authority update");
-        assert_eq!(verdict_update.generation, 4);
-        assert_eq!(
-            verdict_update.status.status,
-            sorafs_manifest::por::PorChallengeOutcome::Verified
-        );
-        let visible = handle
-            .por_status_authority_snapshot()
-            .expect("read complete authority after incremental mutations");
-        assert_eq!(visible.generation, verdict_update.generation);
-        assert_eq!(visible.statuses, vec![verdict_update.status.clone()]);
-        drop(handle);
-
-        assert_eq!(
-            NodeHandle::new(cfg)
-                .por_status_authority_snapshot()
-                .expect("restart restores the same authoritative checkpoint"),
-            visible
-        );
-    }
-
-    #[test]
-    fn por_validation_failures_report_no_mutation_for_projection_preservation() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let challenge = por_sample_challenge();
-        handle
-            .record_por_challenge_with_authority_update(&challenge)
-            .expect("record authority challenge");
-        let before = handle.por_status_authority_snapshot().unwrap();
-
-        let mut unknown = por_sample_proof(&challenge);
-        unknown.challenge_id = [0xE1; 32];
-        resign_por_sample_proof(&mut unknown);
-        let error = handle
-            .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key())
-            .expect_err("valid signed unknown proof is rejected before mutation");
-        assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
-        assert!(!error.disposition().invalidates_projection());
-        assert_eq!(handle.por_status_authority_snapshot().unwrap(), before);
-
-        let mut mismatched = por_sample_proof(&challenge);
-        mismatched.manifest_digest = [0xE2; 32];
-        resign_por_sample_proof(&mut mismatched);
-        let error = handle
-            .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key())
-            .expect_err("valid signed mismatched proof is rejected before mutation");
-        assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
-        assert!(!error.disposition().invalidates_projection());
-        assert_eq!(handle.por_status_authority_snapshot().unwrap(), before);
-    }
-
-    #[test]
-    fn por_reputation_admission_replays_without_duplicate_after_ack_checkpoint_failure() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg.clone());
-        let challenge = por_sample_challenge();
-        let proof = por_sample_proof(&challenge);
-        let verdict = por_sample_verdict(&challenge, proof.proof_digest());
-        handle
-            .record_por_challenge(&challenge)
-            .expect("record challenge");
-        handle
-            .record_por_proof(&proof, &por_sample_provider_key())
-            .expect("record proof");
-        handle
-            .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("finalize PoR terminal and durable work");
-        assert_eq!(handle.pending_por_reputation_terminal_count(), 1);
-
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let before_ack = fs::read(&checkpoint_path).expect("read pre-ack checkpoint");
-        fs::remove_file(&checkpoint_path).expect("remove checkpoint to inject target failure");
-        fs::create_dir(&checkpoint_path).expect("inject non-file checkpoint target");
-        let admission = RecordingReputationAdmission::default();
-        assert!(matches!(
-            handle.reconcile_next_por_reputation_terminal(&admission),
-            Err(PorReputationReconcileErrorV1::Tracker(
-                PorTrackerError::RuntimeCheckpoint(_)
-            ))
-        ));
-        assert_eq!(admission.calls.load(Ordering::Relaxed), 1);
-        assert!(
-            admission.retained.lock().expect("admission lock").is_some(),
-            "native admission succeeded before node acknowledgement failed"
-        );
-        assert_eq!(
-            handle.pending_por_reputation_terminal_count(),
-            1,
-            "failed acknowledgement checkpoint must roll the cursor back"
-        );
-
-        fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory");
-        write_local_checkpoint_atomic(&checkpoint_path, &before_ack)
-            .expect("restore exact pre-ack checkpoint");
-        drop(handle);
-
-        let restored = NodeHandle::new(cfg.clone());
-        let outcome = restored
-            .reconcile_next_por_reputation_terminal(&admission)
-            .expect("retry exact retained terminal after restart");
-        assert!(matches!(
-            outcome,
-            PorReputationReconcileOutcomeV1::Reconciled {
-                admission: reputation::runtime::ReputationJournalEnqueueOutcomeV1::ExactReplay { .. },
-                acknowledgement: PorReputationTerminalAckOutcomeV1::Advanced,
-                ..
-            }
-        ));
-        assert_eq!(admission.calls.load(Ordering::Relaxed), 2);
-        assert_eq!(restored.pending_por_reputation_terminal_count(), 0);
-        drop(restored);
-
-        let replay = NodeHandle::new(cfg);
-        assert_eq!(replay.pending_por_reputation_terminal_count(), 0);
-        assert_eq!(
-            replay
-                .reconcile_next_por_reputation_terminal(&admission)
-                .expect("no work after durable acknowledgement"),
-            PorReputationReconcileOutcomeV1::Idle
-        );
-        assert_eq!(
-            admission.calls.load(Ordering::Relaxed),
-            2,
-            "durable acknowledgement prevents a duplicate native admission"
-        );
-    }
-
-    #[test]
-    fn por_authority_checkpoint_prepublication_and_commit_uncertain_matrix() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let challenge = por_sample_challenge();
-
-        let handle = NodeHandle::new(cfg.clone());
-        let initial_checkpoint = fs::read(&checkpoint_path).expect("read initial checkpoint");
-        fs::remove_file(&checkpoint_path).expect("remove checkpoint for prepublication fault");
-        fs::create_dir(&checkpoint_path).expect("install invalid checkpoint target");
-        assert!(matches!(
-            handle.record_por_challenge(&challenge),
-            Err(PorTrackerError::RuntimeCheckpoint(_))
-        ));
-        let rolled_back = handle
-            .por_status_authority_snapshot()
-            .expect("read rolled-back authority");
-        assert_eq!(rolled_back.generation, 1);
-        assert!(rolled_back.statuses.is_empty());
-        fs::remove_dir(&checkpoint_path).expect("remove invalid checkpoint target");
-        write_local_checkpoint_atomic(&checkpoint_path, &initial_checkpoint)
-            .expect("restore initial checkpoint");
-        drop(handle);
-
-        let uncertain = NodeHandle::new(cfg.clone());
-        uncertain
-            .fail_after_next_auxiliary_checkpoint_publication
-            .store(true, Ordering::SeqCst);
-        assert!(matches!(
-            uncertain.record_por_challenge(&challenge),
-            Err(PorTrackerError::RuntimeCheckpoint(_))
-        ));
-        let visible = uncertain
-            .por_status_authority_snapshot()
-            .expect("commit-uncertain state remains readable");
-        assert_eq!(visible.generation, 2);
-        assert_eq!(visible.statuses.len(), 1);
-        assert_eq!(visible.statuses[0].challenge_id, challenge.challenge_id);
-        drop(uncertain);
-
-        let restored = NodeHandle::new(cfg);
-        assert_eq!(
-            restored
-                .por_status_authority_snapshot()
-                .expect("restore visible checkpoint"),
-            visible
-        );
-        restored
-            .record_por_challenge(&challenge)
-            .expect("exact replay after commit uncertainty is side-effect free");
-    }
-
-    #[test]
-    fn por_repair_outbox_replays_enqueue_and_acknowledgement_faults() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let handle = NodeHandle::new(cfg.clone());
-        let challenge = por_sample_challenge();
-        handle
-            .record_por_challenge(&challenge)
-            .expect("record challenge");
-        let mut verdict = por_sample_verdict(&challenge, [0; 32]);
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.failure_reason = Some("deadline elapsed".to_owned());
-        verdict.proof_digest = None;
-        verdict.decided_at = challenge.deadline_at;
-        resign_por_sample_verdict(&mut verdict);
-        handle
-            .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("commit failed verdict and repair outbox entry");
-
-        assert!(matches!(
-            handle.reconcile_next_por_repair_handoff(&FailingPorRepairHandoff),
-            Err(PorRepairReconcileErrorV1::Handoff(_))
-        ));
-        assert!(handle.next_pending_por_repair_work().unwrap().is_some());
-
-        let before_ack = fs::read(&checkpoint_path).expect("read pending-repair checkpoint");
-        fs::remove_file(&checkpoint_path).expect("remove checkpoint for ack failure");
-        fs::create_dir(&checkpoint_path).expect("install invalid checkpoint target");
-        assert!(matches!(
-            handle.reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff),
-            Err(PorRepairReconcileErrorV1::Tracker(
-                PorTrackerError::RuntimeCheckpoint(_)
-            ))
-        ));
-        assert!(handle.next_pending_por_repair_work().unwrap().is_some());
-        fs::remove_dir(&checkpoint_path).expect("remove invalid checkpoint target");
-        write_local_checkpoint_atomic(&checkpoint_path, &before_ack)
-            .expect("restore pending-repair checkpoint");
-        drop(handle);
-
-        let restored = NodeHandle::new(cfg.clone());
-        assert!(matches!(
-            restored
-                .reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff)
-                .expect("replay exact repair admission and acknowledge"),
-            PorRepairReconcileOutcomeV1::Reconciled {
-                acknowledgement: PorRepairHandoffAckOutcomeV1::Advanced,
-                ..
-            }
-        ));
-        assert!(restored.next_pending_por_repair_work().unwrap().is_none());
-        drop(restored);
-
-        let replay = NodeHandle::new(cfg);
-        assert_eq!(
-            replay
-                .reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff)
-                .expect("durable repair acknowledgement survives restart"),
-            PorRepairReconcileOutcomeV1::Idle
-        );
-    }
-
-    #[test]
-    fn por_ingestion_status_tracks_failures() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let challenge = por_sample_challenge();
-        handle
-            .record_por_challenge(&challenge)
-            .expect("record challenge");
-
-        let mut verdict = por_sample_verdict(&challenge, [0; 32]);
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.failure_reason = Some("timeout".to_string());
-        verdict.proof_digest = None;
-        verdict.decided_at = challenge.deadline_at;
-        resign_por_sample_verdict(&mut verdict);
-        handle
-            .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("record failure verdict");
-
-        let status = handle
-            .por_ingestion_status(&challenge.manifest_digest)
-            .expect("status after failure");
-        assert_eq!(status.providers.len(), 1);
-        let provider = &status.providers[0];
-        assert_eq!(provider.pending_challenges, 0);
-        assert_eq!(provider.failures_total, 1);
-        assert_eq!(provider.consecutive_failures, 1);
-        assert_eq!(provider.last_failure_unix, Some(verdict.decided_at));
-        assert!(provider.last_success_unix.is_none());
-    }
-
-    #[test]
-    fn por_history_rolls_oldest_unprotected_entry_and_preserves_live_lifecycle_keys() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024))
-            .build();
-        let handle = NodeHandle::new(cfg);
-        let challenge = por_sample_challenge();
-        let first = por_sample_verdict(&challenge, [0x44; 32]);
-        handle
-            .update_por_history_entry(&first)
-            .expect("first history key fits");
-
-        let mut replacement = first.clone();
-        replacement.manifest_digest = [0x91; 32];
-        replacement.provider_id = [0x92; 32];
-        replacement.decided_at = replacement.decided_at.saturating_add(1);
-        handle
-            .update_por_history_entry(&replacement)
-            .expect("oldest unprotected history key rolls out");
-        let history = handle.por_history.read().expect("history lock");
-        assert_eq!(history.len(), 1);
-        assert!(history.contains_key(&(replacement.manifest_digest, replacement.provider_id)));
-        drop(history);
-
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024))
-            .build();
-        let protected = NodeHandle::new(cfg);
-        protected
-            .record_por_challenge(&challenge)
-            .expect("retain live lifecycle key");
-        protected
-            .update_por_history_entry(&first)
-            .expect("record protected history key");
-        assert!(matches!(
-            protected.update_por_history_entry(&replacement),
-            Err(PorTrackerError::HistoryRetentionExhausted { limit: 1 })
-        ));
-        let history = protected.por_history.read().expect("history lock");
-        assert_eq!(history.len(), 1);
-        assert!(history.contains_key(&(challenge.manifest_digest, challenge.provider_id)));
-    }
-
-    #[test]
-    fn por_ingestion_overview_reports_pending_and_failures() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new(cfg);
-        let challenge = por_sample_challenge();
-        handle
-            .record_por_challenge(&challenge)
-            .expect("record challenge");
-
-        let overview = handle.por_ingestion_overview();
-        assert_eq!(overview.len(), 1);
-        assert_eq!(overview[0].pending_challenges, 1);
-        assert_eq!(overview[0].failures_total, 0);
-
-        let mut verdict = por_sample_verdict(&challenge, [0; 32]);
-        verdict.outcome = AuditOutcomeV1::Failed;
-        verdict.failure_reason = Some("missed".to_string());
-        verdict.proof_digest = None;
-        verdict.decided_at = challenge.deadline_at;
-        resign_por_sample_verdict(&mut verdict);
-        handle
-            .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
-            .expect("record failure verdict");
-
-        let overview_after = handle.por_ingestion_overview();
-        assert_eq!(overview_after.len(), 1);
-        assert_eq!(overview_after[0].pending_challenges, 0);
-        assert_eq!(overview_after[0].failures_total, 1);
-        assert_eq!(
-            overview_after[0].last_failure_unix,
-            Some(verdict.decided_at)
-        );
-    }
-
-    #[test]
-    fn node_handle_gc_evicts_expired_manifest_and_publishes_audit() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let gc_actual = iroha_config::parameters::actual::SorafsGc {
-            enabled: true,
-            retention_grace_secs: 0,
-            max_deletions_per_run: 10,
-            ..Default::default()
-        };
-        let handle =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), GcConfig::from(&gc_actual));
-
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-
-        let declaration = CapacityDeclarationV1 {
-            version: CAPACITY_DECLARATION_VERSION_V1,
-            provider_id: [0xAB; 32],
-            stake: sorafs_manifest::provider_advert::StakePointer {
-                pool_id: [0xAA; 32],
-                stake_amount: xor("1"),
-            },
-            committed_capacity_gib: 100,
-            chunker_commitments: vec![ChunkerCommitmentV1 {
-                profile_id: "sorafs.sf1@1.0.0".into(),
-                profile_aliases: None,
-                committed_gib: 100,
-                capability_refs: Vec::new(),
-            }],
-            lane_commitments: vec![LaneCommitmentV1 {
-                lane_id: "default".into(),
-                max_gib: 100,
-            }],
-            pricing: None,
-            valid_from: 1,
-            valid_until: 2,
-            metadata: vec![],
-        };
-        let payload = to_bytes(&declaration).expect("encode declaration");
-        let record = CapacityDeclarationRecord::new(
-            ProviderId::new(declaration.provider_id),
-            payload,
-            declaration.committed_capacity_gib,
-            1,
-            1,
-            2,
-            Metadata::default(),
-        );
-        handle
-            .record_capacity_declaration(&record)
-            .expect("record declaration");
-
-        let payload = b"gc-expired-payload";
-        let plan = CarBuildPlan::single_file(payload).expect("plan");
-        let retention_epoch = 1_700_000_000;
-        let now_unix = retention_epoch + 10;
-        let mut policy = PinPolicy::default();
-        policy.retention_epoch = retention_epoch;
-        let manifest = manifest_builder_for_plan(payload, &plan)
-            .pin_policy(policy)
-            .build()
-            .expect("manifest");
-
-        let mut reader = payload.as_slice();
-        let manifest_id = handle
-            .ingest_manifest(&manifest, &plan, &mut reader)
-            .expect("ingest manifest");
-        let manifest_digest: [u8; 32] = manifest.digest().expect("digest").into();
-
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert_eq!(report.evictions.len(), 1);
-        assert_eq!(report.freed_bytes, plan.content_length);
-        assert!(handle.manifest_metadata(&manifest_id).is_err());
-
-        let payloads = publisher.take();
-        let mut gc_events = Vec::new();
-        for payload in payloads {
-            if let Ok(event) = norito::decode_from_bytes::<GcAuditEventV1>(&payload) {
-                gc_events.push(event);
-            }
-        }
-        assert_eq!(gc_events.len(), 1);
-        let event = &gc_events[0];
-        assert_eq!(event.version, GC_AUDIT_EVENT_VERSION_V1);
-        assert_eq!(event.payload.version, GC_AUDIT_PAYLOAD_VERSION_V1);
-        assert_eq!(event.payload.manifest_digest, manifest_digest);
-        assert_eq!(event.payload.provider_id, declaration.provider_id);
-        assert_eq!(event.payload.freed_bytes, plan.content_length);
-        assert!(event.payload.blocked_reason.is_none());
-    }
-
-    #[test]
-    fn gc_eviction_transaction_prepare_checkpoint_failure_prevents_domain_commit() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_050;
-        let digest = build_manifest_with_retention(
-            vec![0x70; 8],
-            now_unix - 1,
-            b"gc-prepare-checkpoint-failure",
-            &handle,
-        );
-        let manifest_id = hex::encode(digest);
-        ensure_test_capacity_provider(&handle);
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let committed = fs::read(&checkpoint_path).expect("read committed auxiliary checkpoint");
-        fs::remove_file(&checkpoint_path).expect("remove auxiliary checkpoint");
-        fs::create_dir(&checkpoint_path).expect("inject auxiliary checkpoint directory");
-
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert!(report.evictions.is_empty());
-        assert_eq!(report.errors, 1);
-        assert!(handle.manifest_metadata(&manifest_id).is_ok());
-        assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0));
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert!(
-            handle
-                .gc_eviction_intents
-                .read()
-                .expect("intent lock")
-                .entries
-                .is_empty()
-        );
-        assert!(handle.durability_failure_reason().is_none());
-
-        fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory");
-        write_local_checkpoint_atomic(&checkpoint_path, &committed)
-            .expect("restore committed checkpoint");
-        drop(handle);
-        let restored =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert!(restored.manifest_metadata(&manifest_id).is_ok());
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-    }
-
-    #[test]
-    fn gc_eviction_transaction_discards_pre_domain_crash_intent() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_100;
-        let digest = build_manifest_with_retention(
-            vec![0x71; 8],
-            now_unix - 1,
-            b"gc-pre-domain-crash",
-            &handle,
-        );
-        let manifest_id = hex::encode(digest);
-        let storage = handle.storage.as_ref().expect("storage backend");
-        let target = storage.manifest(&manifest_id).expect("GC target");
-        {
-            let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-            let drain_guard = handle
-                .governance_outbox_drain_lock
-                .lock()
-                .expect("outbox drain lock");
-            let intent = handle
-                .prepare_gc_eviction_intent(
-                    (&gc_guard, &drain_guard),
-                    storage,
-                    &target,
-                    [0; 32],
-                    now_unix,
-                    GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-                )
-                .expect("persist GC eviction intent");
-            assert_eq!(intent.reserved_outbox_slots, 1);
-        }
-        assert_eq!(
-            handle
-                .gc_eviction_intents
-                .read()
-                .expect("intent lock")
-                .entries
-                .len(),
-            1
-        );
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert!(storage.manifest(&manifest_id).is_some());
-        drop(target);
-        drop(handle);
-
-        let restored =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert!(restored.manifest_metadata(&manifest_id).is_ok());
-        assert_eq!(restored.storage.as_ref().unwrap().gc_counters(), (0, 0));
-        assert_eq!(restored.pending_governance_publication_count(), 0);
-        assert!(
-            restored
-                .gc_eviction_intents
-                .read()
-                .expect("restored intent lock")
-                .entries
-                .is_empty()
-        );
-        assert!(
-            restored
-                .gc_eviction_audit_links
-                .read()
-                .expect("restored link lock")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn gc_eviction_transaction_fail_closes_storage_generation_drift() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_150;
-        let digest = build_manifest_with_retention(
-            vec![0x7B; 8],
-            now_unix - 1,
-            b"gc-generation-drift-target",
-            &handle,
-        );
-        let manifest_id = hex::encode(digest);
-        let storage = handle.storage.as_ref().expect("storage backend");
-        let target = storage.manifest(&manifest_id).expect("GC target");
-        let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-        let drain_guard = handle
-            .governance_outbox_drain_lock
-            .lock()
-            .expect("outbox drain lock");
-        let intent = handle
-            .prepare_gc_eviction_intent(
-                (&gc_guard, &drain_guard),
-                storage,
-                &target,
-                [0; 32],
-                now_unix,
-                GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-            )
-            .expect("persist GC eviction intent");
-        build_manifest_with_retention(
-            vec![0x7C; 8],
-            now_unix + 100,
-            b"gc-generation-drift-interloper",
-            &handle,
-        );
-
-        let error = handle
-            .settle_gc_eviction_intent_against_storage(
-                &gc_guard,
-                &drain_guard,
-                storage,
-                &intent,
-                true,
-            )
-            .expect_err("unexpected storage generation must fail closed");
-        assert!(error.to_string().contains("storage generation drift"));
-        assert!(handle.durability_failure_reason().is_some());
-        assert!(storage.manifest(&manifest_id).is_some());
-        assert_eq!(storage.gc_counters(), (0, 0));
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert_eq!(
-            handle
-                .gc_eviction_intents
-                .read()
-                .expect("intent lock")
-                .entries
-                .len(),
-            1
-        );
-        drop(drain_guard);
-        drop(gc_guard);
-        drop(target);
-        drop(handle);
-
-        let error =
-            NodeHandle::try_new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1))
-                .expect_err("ambiguous GC generation must also fail startup");
-        assert!(error.to_string().contains("storage generation drift"));
-    }
-
-    #[test]
-    fn gc_eviction_transaction_recovers_post_domain_crash_exactly_once() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_200;
-        let payload = b"gc-post-domain-crash";
-        let digest = build_manifest_with_retention(vec![0x72; 8], now_unix - 1, payload, &handle);
-        let manifest_id = hex::encode(digest);
-        let storage = handle.storage.as_ref().expect("storage backend");
-        let target = storage.manifest(&manifest_id).expect("GC target");
-        {
-            let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-            let drain_guard = handle
-                .governance_outbox_drain_lock
-                .lock()
-                .expect("outbox drain lock");
-            handle
-                .prepare_gc_eviction_intent(
-                    (&gc_guard, &drain_guard),
-                    storage,
-                    &target,
-                    [0; 32],
-                    now_unix,
-                    GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-                )
-                .expect("persist GC eviction intent");
-            assert_eq!(
-                storage
-                    .evict_manifest(&manifest_id)
-                    .expect("commit storage eviction"),
-                u64::try_from(payload.len()).unwrap()
-            );
-        }
-        assert_eq!(storage.gc_counters(), (payload.len() as u64, 1));
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        drop(target);
-        drop(handle);
-
-        let restored = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        assert!(restored.manifest_metadata(&manifest_id).is_err());
-        assert_eq!(restored.pending_governance_publication_count(), 1);
-        assert_eq!(
-            restored
-                .gc_eviction_audit_links
-                .read()
-                .expect("link lock")
-                .len(),
-            1
-        );
-        assert!(
-            restored
-                .gc_eviction_intents
-                .read()
-                .expect("intent lock")
-                .entries
-                .is_empty()
-        );
-        let publisher = Arc::new(RecordingPublisher::default());
-        restored
-            .try_set_governance_publisher(publisher.clone())
-            .expect("publish recovered GC audit");
-        let published = publisher.take();
-        assert_eq!(published.len(), 1);
-        let audit: GcAuditEventV1 =
-            norito::decode_from_bytes(&published[0]).expect("decode recovered GC audit");
-        audit.validate().expect("recovered audit validates");
-        assert_eq!(audit.payload.manifest_digest, digest);
-        assert_eq!(audit.payload.freed_bytes, payload.len() as u64);
-        drop(restored);
-
-        let acknowledged =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert_eq!(acknowledged.pending_governance_publication_count(), 0);
-        assert_eq!(
-            acknowledged.storage.as_ref().unwrap().gc_counters(),
-            (payload.len() as u64, 1)
-        );
-        assert_eq!(
-            acknowledged
-                .gc_eviction_audit_links
-                .read()
-                .expect("acknowledged link lock")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn gc_eviction_transaction_finalization_checkpoint_failure_fail_stops_and_recovers() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_250;
-        let payload = b"gc-finalization-checkpoint-failure";
-        let digest = build_manifest_with_retention(vec![0x7A; 8], now_unix - 1, payload, &handle);
-        let manifest_id = hex::encode(digest);
-        let storage = handle.storage.as_ref().expect("storage backend");
-        let target = storage.manifest(&manifest_id).expect("GC target");
-        let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-        let drain_guard = handle
-            .governance_outbox_drain_lock
-            .lock()
-            .expect("outbox drain lock");
-        let intent = handle
-            .prepare_gc_eviction_intent(
-                (&gc_guard, &drain_guard),
-                storage,
-                &target,
-                [0; 32],
-                now_unix,
-                GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-            )
-            .expect("persist GC eviction intent");
-        let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let prepared = fs::read(&checkpoint_path).expect("read prepared GC checkpoint");
-        assert_eq!(
-            storage
-                .evict_manifest(&manifest_id)
-                .expect("commit storage eviction"),
-            payload.len() as u64
-        );
-        fs::remove_file(&checkpoint_path).expect("remove prepared auxiliary checkpoint");
-        fs::create_dir(&checkpoint_path).expect("inject auxiliary checkpoint directory");
-
-        let error = handle
-            .settle_gc_eviction_intent_against_storage(
-                &gc_guard,
-                &drain_guard,
-                storage,
-                &intent,
-                true,
-            )
-            .expect_err("GC publication checkpoint failure must surface");
-        assert!(
-            error
-                .to_string()
-                .contains("storage state may have committed without its audit publication")
-        );
-        assert!(handle.durability_failure_reason().is_some());
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        assert_eq!(
-            handle
-                .gc_eviction_intents
-                .read()
-                .expect("rolled-back intent lock")
-                .entries
-                .len(),
-            1
-        );
-        assert!(
-            handle
-                .gc_eviction_audit_links
-                .read()
-                .expect("rolled-back link lock")
-                .is_empty()
-        );
-        drop(drain_guard);
-        drop(gc_guard);
-        let publisher = Arc::new(RecordingPublisher::default());
-        assert!(
-            handle
-                .try_set_governance_publisher(publisher.clone())
-                .is_err()
-        );
-        assert!(publisher.take().is_empty());
-
-        drop(target);
-        fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory");
-        write_local_checkpoint_atomic(&checkpoint_path, &prepared)
-            .expect("restore prepared GC checkpoint");
-        drop(handle);
-
-        let restored =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert!(restored.manifest_metadata(&manifest_id).is_err());
-        assert_eq!(restored.storage.as_ref().unwrap().gc_counters().1, 1);
-        assert_eq!(restored.pending_governance_publication_count(), 1);
-        assert!(
-            restored
-                .gc_eviction_intents
-                .read()
-                .expect("restored intent lock")
-                .entries
-                .is_empty()
-        );
-        assert_eq!(
-            restored
-                .gc_eviction_audit_links
-                .read()
-                .expect("restored link lock")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn gc_eviction_transaction_reservation_survives_full_outbox_restart() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 2, 2 * 1024 * 1024))
-            .build();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_300;
-        let digest = build_manifest_with_retention(
-            vec![0x73; 8],
-            now_unix - 1,
-            b"gc-full-outbox-restart",
-            &handle,
-        );
-        let manifest_id = hex::encode(digest);
-        let issuance = proof_token_issuance_fixture();
-        handle
-            .publish_proof_token_issuance(issuance)
-            .expect("occupy first outbox slot");
-        let storage = handle.storage.as_ref().expect("storage backend");
-        let target = storage.manifest(&manifest_id).expect("GC target");
-        {
-            let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-            let drain_guard = handle
-                .governance_outbox_drain_lock
-                .lock()
-                .expect("outbox drain lock");
-            handle
-                .prepare_gc_eviction_intent(
-                    (&gc_guard, &drain_guard),
-                    storage,
-                    &target,
-                    [0; 32],
-                    now_unix,
-                    GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-                )
-                .expect("reserve final outbox slot");
-
-            let mut competing = proof_token_issuance_fixture();
-            competing.token_id = [0xD1; 16];
-            competing.token_blake3 = [0xD2; 32];
-            let error = handle
-                .enqueue_governance_outbox(
-                    GovernanceOutboxKindV1::ProofTokenIssuance,
-                    norito::to_bytes(&competing).expect("encode competing publication"),
-                )
-                .expect_err("competing publication cannot consume GC reservation");
-            assert!(error.to_string().contains("slots are reserved"));
-            storage
-                .evict_manifest(&manifest_id)
-                .expect("commit storage eviction");
-        }
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        drop(target);
-        drop(handle);
-
-        let restored = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        assert_eq!(restored.pending_governance_publication_count(), 2);
-        assert!(
-            restored
-                .gc_eviction_intents
-                .read()
-                .expect("restored intent lock")
-                .entries
-                .is_empty()
-        );
-        let publisher = Arc::new(RecordingPublisher::default());
-        restored
-            .try_set_governance_publisher(publisher.clone())
-            .expect("drain full recovered outbox");
-        assert_eq!(publisher.take().len(), 2);
-        drop(restored);
-
-        let acknowledged =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert_eq!(acknowledged.pending_governance_publication_count(), 0);
-        assert_eq!(acknowledged.storage.as_ref().unwrap().gc_counters().1, 1);
-    }
-
-    #[test]
-    fn gc_eviction_transaction_rejects_intent_binding_and_counter_tampering() {
-        for tamper_counter in [false, true] {
-            let (cfg, _dir) = storage_config_with_temp_dir();
-            let handle = NodeHandle::new_with_policies(
-                cfg.clone(),
-                RepairConfig::default(),
-                enabled_gc_config(1),
-            );
-            let now_unix = if tamper_counter {
-                1_710_000_401
-            } else {
-                1_710_000_400
-            };
-            let digest = build_manifest_with_retention(
-                vec![if tamper_counter { 0x75 } else { 0x74 }; 8],
-                now_unix - 1,
-                if tamper_counter {
-                    b"gc-counter-tamper".as_slice()
-                } else {
-                    b"gc-binding-tamper".as_slice()
-                },
-                &handle,
-            );
-            let manifest_id = hex::encode(digest);
-            let storage = handle.storage.as_ref().expect("storage backend");
-            let target = storage.manifest(&manifest_id).expect("GC target");
-            {
-                let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
-                let drain_guard = handle
-                    .governance_outbox_drain_lock
-                    .lock()
-                    .expect("outbox drain lock");
-                handle
-                    .prepare_gc_eviction_intent(
-                        (&gc_guard, &drain_guard),
-                        storage,
-                        &target,
-                        [0; 32],
-                        now_unix,
-                        GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
-                    )
-                    .expect("persist GC intent");
-            }
-            let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-            let bytes = fs::read(&path).expect("read GC intent checkpoint");
-            let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-                norito::decode_from_bytes(&bytes).expect("decode GC intent checkpoint");
-            let intent = checkpoint
-                .gc_eviction_intents
-                .first_mut()
-                .expect("GC intent");
-            if tamper_counter {
-                intent.storage_after.gc_evictions_total =
-                    intent.storage_after.gc_evictions_total.saturating_add(1);
-                intent.binding_digest =
-                    gc_eviction_intent_binding_digest(intent).expect("rebind forged intent");
-            } else {
-                intent.binding_digest[0] ^= 0x80;
-            }
-            write_local_checkpoint_atomic(
-                &path,
-                &norito::to_bytes(&checkpoint).expect("encode tampered GC checkpoint"),
-            )
-            .expect("write tampered GC checkpoint");
-            drop(target);
-            drop(handle);
-
-            let error = NodeHandle::try_new_with_policies(
-                cfg,
-                RepairConfig::default(),
-                enabled_gc_config(1),
-            )
-            .expect_err("tampered GC intent must fail startup");
-            let message = error.to_string();
-            assert!(
-                message.contains("binding digest mismatch")
-                    || message.contains("one exact eviction"),
-                "unexpected error: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn gc_eviction_transaction_rejects_acknowledged_link_counter_tampering() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_500;
-        build_manifest_with_retention(
-            vec![0x76; 8],
-            now_unix - 1,
-            b"gc-link-counter-tamper",
-            &handle,
-        );
-        let publisher = Arc::new(RecordingPublisher::default());
-        handle
-            .try_set_governance_publisher(publisher)
-            .expect("install publisher");
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert_eq!(report.evictions.len(), 1);
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        let path = auxiliary_runtime_checkpoint_path(cfg.data_dir());
-        let bytes = fs::read(&path).expect("read linked GC checkpoint");
-        let mut checkpoint: AuxiliaryRuntimeCheckpointV5 =
-            norito::decode_from_bytes(&bytes).expect("decode linked GC checkpoint");
-        let link = checkpoint
-            .gc_eviction_audit_links
-            .first_mut()
-            .expect("GC audit link");
-        link.storage_gc_evictions_total = link.storage_gc_evictions_total.saturating_add(1);
-        link.binding_digest = gc_eviction_audit_link_binding_digest(link);
-        write_local_checkpoint_atomic(
-            &path,
-            &norito::to_bytes(&checkpoint).expect("encode forged GC link checkpoint"),
-        )
-        .expect("write forged GC link checkpoint");
-        drop(handle);
-
-        let error =
-            NodeHandle::try_new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1))
-                .expect_err("forged GC storage counter linkage must fail startup");
-        assert!(error.to_string().contains("storage counter generation"));
-    }
-
-    #[test]
-    fn gc_blocks_shared_chunks_with_zero_byte_audit() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        let now_unix = 1_710_000_600;
-        let payload = b"gc-shared-chunk-zero-byte-audit";
-        build_manifest_with_retention(vec![0x76; 8], now_unix + 60, payload, &handle);
-        build_manifest_with_retention(vec![0x77; 8], now_unix - 1, payload, &handle);
-
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert_eq!(report.errors, 0);
-        assert!(report.evictions.is_empty());
-        assert_eq!(report.freed_bytes, 0);
-        assert!(
-            report
-                .skipped
-                .iter()
-                .any(|skip| skip.reason == GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1)
-        );
-        assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0));
-        let outbox = handle.governance_outbox.read().expect("outbox lock");
-        let entry = outbox.entries.values().next().expect("GC audit entry");
-        let audit: GcAuditEventV1 =
-            norito::decode_from_bytes(&entry.payload_bytes).expect("decode zero-byte audit");
-        audit.validate().expect("zero-byte GC audit validates");
-        assert_eq!(audit.payload.freed_bytes, 0);
-        assert_eq!(
-            audit.payload.blocked_reason.as_deref(),
-            Some(GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1)
-        );
-    }
-
-    #[test]
-    fn gc_eviction_transaction_publisher_failure_retries_durable_audit() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle = NodeHandle::new_with_policies(
-            cfg.clone(),
-            RepairConfig::default(),
-            enabled_gc_config(1),
-        );
-        let now_unix = 1_710_000_700;
-        build_manifest_with_retention(vec![0x78; 8], now_unix - 1, b"gc-publisher-retry", &handle);
-        let failing = Arc::new(FailingPublisher::default());
-        handle
-            .try_set_governance_publisher(failing.clone())
-            .expect("install initially idle failing publisher");
-
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert_eq!(report.evictions.len(), 1);
-        assert_eq!(report.errors, 1);
-        assert!(failing.attempts() >= 1);
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-        handle.clear_governance_publisher();
-        let recording = Arc::new(RecordingPublisher::default());
-        handle
-            .try_set_governance_publisher(recording.clone())
-            .expect("retry durable GC audit");
-        assert_eq!(recording.take().len(), 1);
-        assert_eq!(handle.pending_governance_publication_count(), 0);
-        drop(handle);
-
-        let restored =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        assert_eq!(restored.storage.as_ref().unwrap().gc_counters().1, 1);
-        assert_eq!(
-            restored
-                .gc_eviction_audit_links
-                .read()
-                .expect("restored link lock")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn gc_eviction_transaction_serializes_concurrent_sweeps() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        let now_unix = 1_710_000_800;
-        for index in 0_u8..4 {
-            let payload = vec![0x80 + index; 32];
-            build_manifest_with_retention(vec![0x80 + index; 8], now_unix - 1, &payload, &handle);
-        }
-        let barrier = Arc::new(Barrier::new(8));
-        let workers = (0..8)
-            .map(|_| {
-                let handle = handle.clone();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    run_test_gc(&handle, now_unix, &empty_finalized_repair_projection())
-                })
-            })
-            .collect::<Vec<_>>();
-        let reports = workers
-            .into_iter()
-            .map(|worker| worker.join().expect("GC worker joins"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            reports
-                .iter()
-                .map(|report| report.evictions.len())
-                .sum::<usize>(),
-            4
-        );
-        assert_eq!(reports.iter().map(|report| report.errors).sum::<u32>(), 0);
-        let storage = handle.storage.as_ref().expect("storage backend");
-        assert_eq!(storage.manifest_count(), 0);
-        assert_eq!(storage.gc_counters(), (128, 4));
-        assert_eq!(handle.pending_governance_publication_count(), 4);
-        assert_eq!(
-            handle
-                .gc_eviction_audit_links
-                .read()
-                .expect("link lock")
-                .len(),
-            4
-        );
-    }
-
-    #[test]
-    fn gc_blocked_audit_full_outbox_is_reported_without_eviction() {
-        let (base, _dir) = storage_config_with_temp_dir();
-        let cfg = StorageConfig::builder()
-            .enabled(true)
-            .data_dir(base.data_dir().clone())
-            .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 2 * 1024 * 1024))
-            .build();
-        let handle =
-            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
-        handle
-            .publish_proof_token_issuance(proof_token_issuance_fixture())
-            .expect("fill governance outbox");
-        let now_unix = 1_710_000_900;
-        let payload = b"gc-blocked-full-outbox";
-        let first = build_manifest_with_retention(vec![0x91; 8], now_unix - 1, payload, &handle);
-        let second = build_manifest_with_retention(vec![0x92; 8], now_unix - 1, payload, &handle);
-
-        let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
-        assert!(report.evictions.is_empty());
-        assert_eq!(report.errors, 1);
-        assert!(
-            report
-                .skipped
-                .iter()
-                .any(|skip| skip.reason == GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1)
-        );
-        assert!(handle.manifest_metadata(&hex::encode(first)).is_ok());
-        assert!(handle.manifest_metadata(&hex::encode(second)).is_ok());
-        assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0));
-        assert_eq!(handle.pending_governance_publication_count(), 1);
-    }
-
-    #[test]
-    fn node_handle_reconciliation_emits_report() {
-        let (cfg, _dir) = storage_config_with_temp_dir();
-        let handle =
-            NodeHandle::new_with_policies(cfg, enabled_repair_config(1), GcConfig::default());
-
-        let publisher = Arc::new(RecordingPublisher::default());
-        let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone();
-        handle.set_governance_publisher(trait_publisher);
-
-        let declaration = CapacityDeclarationV1 {
-            version: CAPACITY_DECLARATION_VERSION_V1,
-            provider_id: [0x11; 32],
-            stake: sorafs_manifest::provider_advert::StakePointer {
-                pool_id: [0x22; 32],
-                stake_amount: xor("1"),
-            },
-            committed_capacity_gib: 100,
-            chunker_commitments: vec![ChunkerCommitmentV1 {
-                profile_id: "sorafs.sf1@1.0.0".into(),
-                profile_aliases: None,
-                committed_gib: 100,
-                capability_refs: Vec::new(),
-            }],
-            lane_commitments: vec![LaneCommitmentV1 {
-                lane_id: "default".into(),
-                max_gib: 100,
-            }],
-            pricing: None,
-            valid_from: 1,
-            valid_until: 2,
-            metadata: vec![],
-        };
-        let payload = to_bytes(&declaration).expect("encode declaration");
-        let record = CapacityDeclarationRecord::new(
-            ProviderId::new(declaration.provider_id),
-            payload,
-            declaration.committed_capacity_gib,
-            1,
-            1,
-            2,
-            Metadata::default(),
-        );
-        handle
-            .record_capacity_declaration(&record)
-            .expect("record declaration");
-
-        let payload = b"reconciliation-payload";
-        let plan = CarBuildPlan::single_file(payload).expect("plan");
-        let mut policy = PinPolicy::default();
-        policy.retention_epoch = 1_700_000_000;
-        let manifest = manifest_builder_for_plan(payload, &plan)
-            .pin_policy(policy)
-            .build()
-            .expect("manifest");
-        let manifest_digest: [u8; 32] = manifest.digest().expect("digest").into();
-        let mut reader = payload.as_slice();
-        handle
-            .ingest_manifest(&manifest, &plan, &mut reader)
-            .expect("ingest manifest");
-
-        let repair_projection = finalized_repair_projection(vec![active_native_repair_task(
-            manifest_digest,
-            declaration.provider_id,
-        )]);
-        publisher.take();
-
-        let now_unix = 1_700_000_200;
-        let reconciliation = handle
-            .run_reconciliation_once(now_unix, &repair_projection)
-            .expect("reconciliation report");
-        assert_eq!(
-            reconciliation.version,
-            SORAFS_RECONCILIATION_REPORT_VERSION_V1
-        );
-        assert_eq!(reconciliation.provider_id, declaration.provider_id);
-        assert_eq!(reconciliation.generated_at_unix, now_unix);
-        assert_eq!(reconciliation.repair_task_count, 1);
-        assert_eq!(reconciliation.retention_manifest_count, 1);
-        assert_eq!(reconciliation.gc_evictions_total, 0);
-        assert_eq!(reconciliation.gc_freed_bytes_total, 0);
-        assert_eq!(reconciliation.divergence_count, 0);
-        assert!(reconciliation.appeal_finance.is_none());
-
-        let payloads = publisher.take();
-        let decoded = payloads
-            .iter()
-            .find_map(|payload| {
-                norito::decode_from_bytes::<SorafsReconciliationReportV1>(payload).ok()
-            })
-            .expect("reconciliation payload");
-        assert_eq!(decoded, reconciliation);
-
-        let reconciliation_again = handle
-            .run_reconciliation_once(now_unix, &repair_projection)
-            .expect("reconciliation report");
-        assert_eq!(
-            reconciliation_again.repair_snapshot_hash,
-            reconciliation.repair_snapshot_hash
-        );
-        assert_eq!(
-            reconciliation_again.retention_snapshot_hash,
-            reconciliation.retention_snapshot_hash
-        );
-        assert_eq!(
-            reconciliation_again.gc_snapshot_hash,
-            reconciliation.gc_snapshot_hash
-        );
-    }
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0130, "lib.rs", "node_handle_exposes_only_typed_governance_authority_snapshots", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "09325cb77e88be42cae9c49b976a7274840ebe6b63d958c8e79654b2a26212e8", "986b9640922abf0bf2add0c80971718b65a238086a4fa96378304171cbba62c5", "b1be94fa994ee2df45e0ed9709cd4914addc6f36c6b67f94e6c9eacace756347", 17 => { let temp = tempfile::tempdir().expect("typed authority temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let config = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .data_dir(root.join("storage")), &root, ) .build(); let node = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default() .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new())) .with_governance_dag_checkpoint_store(Arc::new( TestGovernanceDagCheckpointStore::default(), )), ) .expect("start typed Governance DAG producer"); let clone_before_mirror_install = node.clone(); assert!( Arc::ptr_eq( &node.governance_dag_mirror_reader, &clone_before_mirror_install.governance_dag_mirror_reader, ), "clones created before service preparation must share the exact installation slot" ); let empty_publication = node .governance_dag_publication_snapshot() .expect("read empty typed publication authority") .expect("initialized empty publication authority is authenticated"); assert!(empty_publication.store_identity().0 > 0); assert_ne!(empty_publication.store_identity().1, [0; 32]); let empty_value: norito::json::Value = norito::json::from_slice(empty_publication.canonical_bytes()) .expect("decode empty publication authority"); assert_eq!( empty_value .get("publish_index") .and_then(|index| index.get("entry_count")) .and_then(norito::json::Value::as_u64), Some(0) ); assert!( node.governance_dag_runtime_snapshot() .expect("read authenticated genesis runtime authority") .is_none() ); assert!( node.governance_dag_mirror_snapshot() .expect("an absent mirror capability is not an error") .is_none() ); assert!( clone_before_mirror_install .governance_dag_mirror_snapshot() .expect("a clone observes the same absent capability") .is_none() ); node.publish_authenticated_appeal_finance_weekly_rollup( appeal_finance_weekly_rollup_fixture(), governance_submission_account(0xB6), ) .expect("publish one typed Governance DAG entry"); let publication = node .governance_dag_publication_snapshot() .expect("read typed publication authority") .expect("published authority is present"); assert!(!publication.canonical_bytes().is_empty()); assert!(publication.store_identity().0 > 0); assert_ne!(publication.store_identity().1, [0; 32]); let publication_value: norito::json::Value = norito::json::from_slice(publication.canonical_bytes()) .expect("decode canonical publication authority"); assert_eq!( publication_value .get("root") .and_then(norito::json::Value::as_str), Some(".") ); let runtime = node .governance_dag_runtime_snapshot() .expect("read authenticated runtime authority") .expect("published runtime authority is present"); assert!(!runtime.head_bytes().is_empty()); assert!(!runtime.index_bytes().is_empty()); assert!(runtime.store_identity().0 > 0); assert_ne!(runtime.store_identity().1, [0; 32]); assert!(runtime.checkpoint_identity().0 > 0); assert_ne!(runtime.checkpoint_identity().1, [0; 32]); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0131, "lib.rs", "configured_governance_dir_requires_complete_runtime_signing_identity", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f40f1bbbdf2d7a85956339fd8ab064f4690d363ad07480d5f657eae6d373d12b", "b761470918c96d401bda8a24ed4f04d5667889e451067f4d29702bb71da07b2e", "c049c130d5d3ec4c657faaa0096fbb1eb254f5c5a37eeaca61ca47ed4812e67f", 9 => { let missing_identity_dir = tempfile::tempdir().expect("missing identity temp dir"); let missing_identity_root = missing_identity_dir .path() .canonicalize() .expect("canonical missing identity root"); let missing_identity = StorageConfig::builder() .enabled(true) .data_dir(missing_identity_root.join("storage")) .governance_dir(Some(missing_identity_root.join("governance"))) .build(); let error = NodeHandle::try_new(missing_identity) .expect_err("governance directory without a signed identity must fail"); assert!(matches!( error, NodeInitError::GovernancePublisher(message) if message.contains( "requires peer id, signer handle, signer revision, signer policy digest, public key" ) )); assert!(!missing_identity_root.join("storage").exists()); assert!(!missing_identity_root.join("governance").exists()); let signer = Arc::new(TestGovernanceDagSigner::new()); let signed_dir = tempfile::tempdir().expect("signed publisher temp dir"); let signed_root = signed_dir .path() .canonicalize() .expect("canonical signed publisher root"); let signed_config = StorageConfig::builder() .enabled(true) .data_dir(signed_root.join("storage")) .governance_dir(Some(signed_root.join("governance"))) .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_handle(Some(signer.handle().to_owned())) .governance_dag_signer_qualification(Some( TestGovernanceDagSigner::expected_qualification(), )) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key()))) .build(); let error = NodeHandle::try_new(signed_config.clone()) .expect_err("configured identity without injected signer must fail"); assert!(matches!( error, NodeInitError::GovernancePublisher(message) if message.contains("injected runtime signer") )); let handle = NodeHandle::try_new_with_runtime_deps( signed_config, NodeRuntimeDeps::default() .with_governance_dag_signer(signer.clone()) .with_governance_dag_checkpoint_store(Arc::new( TestGovernanceDagCheckpointStore::default(), )), ) .expect("complete runtime-signed Governance DAG publisher starts"); assert!(handle.has_governance_publisher()); handle .revalidate_fenced_privacy_runtime() .expect("startup-pinned signed publisher revalidates"); let replacement: Arc<dyn GovernancePublisher> = Arc::new(RecordingPublisher::default()); let error = handle .try_set_governance_publisher(replacement) .expect_err("startup-pinned signed publisher cannot be replaced"); assert!(error.to_string().contains("cannot be replaced")); handle.clear_governance_publisher(); assert!( handle.has_governance_publisher(), "startup-pinned signed publisher cannot be cleared" ); handle .revalidate_fenced_privacy_runtime() .expect("rejected publisher mutation leaves the exact instance active"); signer.qualification_refuse.store(true, Ordering::SeqCst); let error = handle .revalidate_fenced_privacy_runtime() .expect_err("post-construction signer revocation must fail preflight"); assert!(error.to_string().contains("stale")); assert!(!error.to_string().contains("must-never-escape")); signer.qualification_refuse.store(false, Ordering::SeqCst); handle .revalidate_fenced_privacy_runtime() .expect("restored signer qualification revalidates"); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0132, "lib.rs", "node_restart_recovers_checkpoint_cas_applied_response_error", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "42c23be82c292e06db6c4a76c4a9a5f7a48469c0df2b2f150582c7458df331eb", "2fef4db461db2f86f50705fa9ebc76f52aa6c3cd172f87c63b655e1022d11dab", "80ee501b5639bacfb973bbdd9f4400db6aad1e72ecedf617ce9ac8e3d9fd1914", 3 => { let temp = tempfile::tempdir().expect("producer recovery temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let config = with_test_signed_governance_config( StorageConfig::builder() .enabled(true) .data_dir(root.join("storage")), &root, ) .build(); let checkpoint_store = Arc::new(TestGovernanceDagCheckpointStore::default()); let node = NodeHandle::try_new_with_runtime_deps( config.clone(), NodeRuntimeDeps::default() .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new())) .with_governance_dag_checkpoint_store(checkpoint_store.clone()), ) .expect("start node with signed producer providers"); checkpoint_store .fail_after_next_checkpoint_cas .store(true, Ordering::SeqCst); let error = node .publish_authenticated_appeal_finance_weekly_rollup( appeal_finance_weekly_rollup_fixture(), governance_submission_account(0xB6), ) .expect_err("ambiguous checkpoint CAS response must surface"); assert!(error.to_string().contains("compare-and-swap failed")); assert!( checkpoint_store .load(GovernanceDagSealedStateSlot::ProducerPublishIntent) .expect("load retained producer intent") .is_some() ); drop(node); let restored = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default() .with_governance_dag_signer(Arc::new(TestGovernanceDagSigner::new())) .with_governance_dag_checkpoint_store(checkpoint_store.clone()), ) .expect("restart authenticates already-committed producer target"); assert!( checkpoint_store .load(GovernanceDagSealedStateSlot::ProducerPublishIntent) .expect("reload producer intent") .is_none() ); restored .revalidate_fenced_privacy_runtime() .expect("restored signed producer root revalidates"); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0133, "lib.rs", "governance_signer_qualification_precedes_durable_node_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "701ca8f357117c0b90004b3a0272c8814654550f2a8beb28d66bfb2dd43d77a5", "70807e904767efe92bbc209d124053bfdc2ed1e3ca15833cbfdc150fbcedbeef", "e49b12c2b8b1f2c6e1fde71298c2d8542174631628a3e0401b74b4b5f6c5cf18", 4 => { let temp = tempfile::tempdir().expect("signer qualification temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let signer = Arc::new(TestGovernanceDagSigner::new()); let config = StorageConfig::builder() .enabled(true) .data_dir(data_dir.clone()) .governance_dir(Some(governance_dir.clone())) .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_handle(Some(signer.handle().to_owned())) .governance_dag_signer_qualification(Some( TestGovernanceDagSigner::expected_qualification(), )) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key()))) .build(); signer.qualification_refuse.store(true, Ordering::SeqCst); let error = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default() .with_governance_dag_signer(signer) .with_governance_dag_checkpoint_store(Arc::new( TestGovernanceDagCheckpointStore::default(), )), ) .expect_err("stale signer must fail before node durability opens"); let rendered = error.to_string(); assert!(rendered.contains("stale")); assert!(!rendered.contains("must-never-escape")); assert!( !data_dir.exists(), "storage must not open before Governance DAG signer qualification" ); assert!( !governance_dir.exists(), "publisher root must not open before Governance DAG signer qualification" ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0134, "lib.rs", "governance_signer_rejects_test_marked_binding_before_durable_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cce196d2872c5ffa46bfca94d27fc149d73c71ec2858ab2fab65cc067a7e07c3", "aed94bce94ebd22f88a287e52a377b87424432543b6e9bfda0aadce394d7bd62", "8004024617c4c8be6b146a977d8adaa003f55d7f154306aaa5543727b5d95355", 3 => { let temp = tempfile::tempdir().expect("test-marked signer temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let signer = Arc::new(TestGovernanceDagSigner::new()); let config = StorageConfig::builder() .enabled(true) .data_dir(data_dir.clone()) .governance_dir(Some(governance_dir.clone())) .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_handle(Some("pkcs11:governance-dag:test".to_owned())) .governance_dag_signer_qualification(Some( TestGovernanceDagSigner::expected_qualification(), )) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key()))) .build(); let error = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default() .with_governance_dag_signer(signer) .with_governance_dag_checkpoint_store(Arc::new( TestGovernanceDagCheckpointStore::default(), )), ) .expect_err("test-marked signer handle must fail before node durability opens"); assert!(error.to_string().contains("test-marked")); assert!(!data_dir.exists()); assert!(!governance_dir.exists()); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0135, "lib.rs", "governance_signer_rejects_substituted_qualification_and_startup_drift_before_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6b61e2513cabab7d41d69db0e6efe5bc6ebca58a9228f87f422bd44a7258da17", "fd13688ce788a3652cbbcaf200a5fb2814e9d20471e0cd41c91ab7bcd35a9042", "e5b26a1ec72b80417bd3e7bdfeb50afab2c03232bc387bf55af911e296a525ee", 3 => { for ( label, configured_handle, expected_qualification, drift_on_second_read, expected_error, ) in [ ( "substituted signer handle", "pkcs11:governance-dag:other", TestGovernanceDagSigner::expected_qualification(), false, "handle does not match", ), ( "substituted revision", "pkcs11:governance-dag:node-primary", GovernanceDagRuntimeProviderQualificationV1::new(2, [0x84; 32]), false, "policy qualification does not match", ), ( "substituted policy digest", "pkcs11:governance-dag:node-primary", GovernanceDagRuntimeProviderQualificationV1::new(1, [0x85; 32]), false, "policy qualification does not match", ), ( "qualification drift", "pkcs11:governance-dag:node-primary", TestGovernanceDagSigner::expected_qualification(), true, "policy changed during startup qualification", ), ] { let temp = tempfile::tempdir().expect("signer binding temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let signer = Arc::new(TestGovernanceDagSigner::new()); signer .drift_on_second_qualification_read .store(drift_on_second_read, Ordering::SeqCst); let config = StorageConfig::builder() .enabled(true) .data_dir(data_dir.clone()) .governance_dir(Some(governance_dir.clone())) .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_handle(Some(configured_handle.to_owned())) .governance_dag_signer_qualification(Some(expected_qualification)) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key()))) .build(); let error = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default() .with_governance_dag_signer(signer) .with_governance_dag_checkpoint_store(Arc::new( TestGovernanceDagCheckpointStore::default(), )), ) .expect_err(label); assert!( error.to_string().contains(expected_error), "{label} produced unexpected error: {error}" ); assert!(!data_dir.exists(), "{label} opened storage state"); assert!( !governance_dir.exists(), "{label} opened Governance DAG state" ); } });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0136, "lib.rs", "governance_signer_binding_without_publisher_directory_precedes_durable_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0a29b63ab7567ab2449ce0453f13805053f016a325f5d7f97a94c20301ac18bc", "98ca747560f45d0ec622d2d7ce81edd8d6945a7760889b77cecf5e89fe9756cc", "6a2cac0b46640f09a9feb07d5d4ba10ddb487e95a92efde46cf1135f068041a8", 3 => { for complete_binding in [false, true] { let label = if complete_binding { "complete dormant signer binding" } else { "partial dormant signer binding" }; let temp = tempfile::tempdir().expect("dormant signer temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let signer = Arc::new(TestGovernanceDagSigner::new()); let mut builder = StorageConfig::builder() .enabled(true) .data_dir(data_dir.clone()) .governance_dag_signer_handle(Some(signer.handle().to_owned())); if complete_binding { builder = builder .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_qualification(Some( TestGovernanceDagSigner::expected_qualification(), )) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode( signer.public_key(), ))); } let error = NodeHandle::try_new_with_runtime_deps( builder.build(), NodeRuntimeDeps::default().with_governance_dag_signer(signer), ) .expect_err(label); assert!( error .to_string() .contains("forbidden without a configured Governance DAG directory"), "{label} produced unexpected error: {error}" ); assert!(!data_dir.exists(), "{label} opened storage state"); assert!(!governance_dir.exists(), "{label} opened publisher state"); } });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0137, "lib.rs", "governance_publisher_rejects_disabled_storage_before_durable_state", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b2bcde34f556ab6f41e1348f01a5f2f9748772628594eb7ce865e565cf6e9f52", "a38bda7ef730c5f359594d06e10eb9745d0e27733b60689f9d4d20d2f3f2dfc5", "e426c48dd2f159e004b63b6c05ecc41c666415c8c29dfffb70a901cd043675a0", 3 => { let temp = tempfile::tempdir().expect("disabled publisher temp dir"); let root = temp.path().canonicalize().expect("canonical temp root"); let data_dir = root.join("storage"); let governance_dir = root.join("governance"); let signer = Arc::new(TestGovernanceDagSigner::new()); let config = StorageConfig::builder() .enabled(false) .data_dir(data_dir.clone()) .governance_dir(Some(governance_dir.clone())) .governance_dag_publisher_peer_id(Some( String::from_utf8(signer.publisher_peer_id().to_vec()) .expect("test peer id is UTF-8"), )) .governance_dag_signer_handle(Some(signer.handle().to_owned())) .governance_dag_signer_qualification(Some( TestGovernanceDagSigner::expected_qualification(), )) .governance_dag_checkpoint_store_handle(Some( TestGovernanceDagCheckpointStore::HANDLE.to_owned(), )) .governance_dag_checkpoint_store_qualification(Some( TestGovernanceDagCheckpointStore::expected_qualification(), )) .governance_dag_publisher_public_key_hex(Some(hex::encode(signer.public_key()))) .build(); let error = NodeHandle::try_new_with_runtime_deps( config, NodeRuntimeDeps::default().with_governance_dag_signer(signer), ) .expect_err("disabled storage must not open a Governance DAG publisher"); assert!( error.to_string().contains("requires storage.enabled"), "unexpected disabled-publisher error: {error}" ); assert!(!data_dir.exists()); assert!(!governance_dir.exists()); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0138, "lib.rs", "publish_appeal_finance_weekly_rollup_writes_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3a060e8c1dbc0969572c5cb0977b30d0d29e396bc95ac88ea39d4cb4a3c5b202", "54ea2ff3a689ef1d172eb634a48d517ef96d523b270e0bb4840714ac2928f1e3", "5d258dd1157f080a9d8f231ed9766dd849b23f8ce06af3a60b9de81851ed1a15", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let rollup = appeal_finance_weekly_rollup_fixture(); let expected = to_bytes(&rollup).expect("encode appeal finance weekly rollup"); handle .publish_authenticated_appeal_finance_weekly_rollup( rollup, governance_submission_account(0xB7), ) .expect("publish appeal finance weekly rollup"); let published = publisher.take(); assert_eq!(published, vec![expected]); assert_eq!(handle.transparency_ledger_source_entry_count(), 0); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0139, "lib.rs", "publish_appeal_finance_settlement_receipt_writes_governance_publisher", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b94c0b28e6e30f6339a6d19ae5f99225e06a896abac2e110b6bf69d3e4a4cf2f", "6236780ead70122e26dee8f20e7c55423fc8db2a404f6d78626a528e68b92a53", "f09cd1d5244d0db1ce1dbf500f99225753ee3438bfefc3c54ad40ff5895068bc", 1 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let receipt = appeal_finance_settlement_receipt_fixture(); let expected = to_bytes(&receipt).expect("encode appeal finance settlement receipt"); handle .publish_appeal_finance_settlement_receipt(receipt) .expect("publish appeal finance settlement receipt"); let published = publisher.take(); assert_eq!(published, vec![expected]); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0140, "lib.rs", "publish_por_governance_payloads_use_canonical_outbox_dispatch", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c092d59156bba32dbe0575998112231f3070e6e775864b135952c02af7014ed", "45cb1531c150a3fcc3f092b128e01b97b5f53c9c1c536f6b55cf1e00b7494ea6", "756819c5aed9d65551b230a13993720c8cfc876b869305f7701cab32db10d69e", 2 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let publisher = Arc::new(RecordingPublisher::default()); handle .try_set_governance_publisher(publisher.clone()) .expect("register recording publisher"); let publication = por_challenge_publication_fixture(); let report = por_weekly_report_fixture(); let expected_publication = to_bytes(&publication).expect("encode PoR challenge publication"); let expected_report = to_bytes(&report).expect("encode PoR weekly report"); handle .publish_por_challenge_publication(publication) .expect("publish PoR challenge publication"); handle .publish_por_weekly_report(report) .expect("publish PoR weekly report"); assert_eq!( publisher.take(), vec![expected_publication, expected_report] ); assert_eq!(handle.pending_governance_publication_count(), 0); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0141, "lib.rs", "por_governance_payloads_remain_ordered_and_retryable_after_publish_failure", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5e19faec0a0331b41d8c8cb3324af4d3f19b44bdfa5bea4b212f6b6433cafc87", "a608955d99b1a4e09b334cc2e6b0f4d3e73b417ad3b8ebed0e65b29829a013d1", "f6a36048215aed1d93df4f955d11f04ae124ed07036215830edcb096edf29f7d", 4 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let failing = Arc::new(FailingPublisher::default()); handle .try_set_governance_publisher(failing.clone()) .expect("register failing publisher before enqueue"); let publication = por_challenge_publication_fixture(); let report = por_weekly_report_fixture(); let expected_publication = to_bytes(&publication).expect("encode PoR challenge publication"); let expected_report = to_bytes(&report).expect("encode PoR weekly report"); handle .publish_por_challenge_publication(publication) .expect_err("challenge publish failure remains durable"); handle .publish_por_weekly_report(report) .expect_err("report publish failure remains durable"); assert_eq!(failing.attempts(), 2); assert_eq!(handle.pending_governance_publication_count(), 2); let recording = Arc::new(RecordingPublisher::default()); handle .try_set_governance_publisher(recording.clone()) .expect("retry queued PoR publications"); assert_eq!( recording.take(), vec![expected_publication, expected_report] ); assert_eq!(handle.pending_governance_publication_count(), 0); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0142, "lib.rs", "por_ingestion_status_tracks_backlog_and_history", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b3192eff022011a1e491d11093f925a81d0d9bf2208b82473ca05851c7bd46fb", "60584e7fd08410a845ec4f2fc3eb2a4737183abef8cc391f27de4b2ee446fda9", "fd5fb2aa497924c5372bf73dfb0860a42afbac5884c434159913aafb0533b26e", 8 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let challenge = por_sample_challenge(); handle .record_por_challenge(&challenge) .expect("record challenge"); let initial = handle .por_ingestion_status(&challenge.manifest_digest) .expect("status before verdict"); assert_eq!(initial.providers.len(), 1); assert_eq!(initial.providers[0].pending_challenges, 1); assert_eq!(initial.providers[0].last_success_unix, None); let proof = por_sample_proof(&challenge); handle .record_por_proof(&proof, &por_sample_provider_key()) .expect("record proof succeeds"); let verdict = por_sample_verdict(&challenge, proof.proof_digest()); handle .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("record verdict succeeds"); let after = handle .por_ingestion_status(&challenge.manifest_digest) .expect("status after verdict"); assert_eq!(after.providers.len(), 1); let provider = &after.providers[0]; assert_eq!(provider.pending_challenges, 0); assert_eq!(provider.last_success_unix, Some(verdict.decided_at)); assert_eq!(provider.failures_total, 0); assert_eq!(provider.consecutive_failures, 0); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0143, "lib.rs", "por_authority_updates_advance_one_durable_record_and_survive_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "69a87163b2b348ac205a58edadbfdf4042a585f940447e1475369fbceb0dc657", "2ac6038c53935a9da8babb727c569ec74164175732ebce37277e1ce100bb8ce7", "9b36c61c78120e7e79616319cb609ed630266cec0314a5e855f030cc25975294", 14 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); let challenge = por_sample_challenge(); let initial = handle .por_status_authority_snapshot() .expect("initial authoritative projection"); assert_eq!(initial.generation, 1); assert!(initial.statuses.is_empty()); let challenge_update = handle .record_por_challenge_with_authority_update(&challenge) .expect("durably record challenge with bounded authority update"); assert_eq!(challenge_update.generation, 2); assert_eq!(challenge_update.status.challenge_id, challenge.challenge_id); assert_eq!( challenge_update.status.status, sorafs_manifest::por::PorChallengeOutcome::AwaitingProof ); assert_eq!( handle .record_por_challenge_with_authority_update(&challenge) .expect("exact challenge replay returns the same authority record"), challenge_update ); let proof = por_sample_proof(&challenge); let proof_update = handle .record_por_proof_with_authority_update(&proof, &por_sample_provider_key()) .expect("durably record proof with bounded authority update"); assert_eq!(proof_update.generation, 3); assert_eq!(proof_update.status.proof_digest, Some(proof.proof_digest())); assert_eq!(proof_update.status.responded_at, Some(proof.submitted_at)); let verdict = por_sample_verdict(&challenge, proof.proof_digest()); let (_outcome, verdict_update) = handle .record_por_verdict_with_authority_update(&verdict, &por_sample_auditor_keys(), 1) .expect("durably record verdict with bounded authority update"); assert_eq!(verdict_update.generation, 4); assert_eq!( verdict_update.status.status, sorafs_manifest::por::PorChallengeOutcome::Verified ); let visible = handle .por_status_authority_snapshot() .expect("read complete authority after incremental mutations"); assert_eq!(visible.generation, verdict_update.generation); assert_eq!(visible.statuses, vec![verdict_update.status.clone()]); drop(handle); assert_eq!( NodeHandle::new(cfg) .por_status_authority_snapshot() .expect("restart restores the same authoritative checkpoint"), visible ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0144, "lib.rs", "por_validation_failures_report_no_mutation_for_projection_preservation", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e44f45f0c47f61f5e9fd0f5bc0b8429566769fc544b6f256e97f8737374def2", "b8c93e9b428a083b38d355164c75197a7f0e3c2e5fb2335465ac0653e533e6bf", "afb0ae36123ceea9971165f05b786dead9836cb854f0ad88e26cd17419581079", 6 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let challenge = por_sample_challenge(); handle .record_por_challenge_with_authority_update(&challenge) .expect("record authority challenge"); let before = handle.por_status_authority_snapshot().unwrap(); let mut unknown = por_sample_proof(&challenge); unknown.challenge_id = [0xE1; 32]; resign_por_sample_proof(&mut unknown); let error = handle .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key()) .expect_err("valid signed unknown proof is rejected before mutation"); assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation); assert!(!error.disposition().invalidates_projection()); assert_eq!(handle.por_status_authority_snapshot().unwrap(), before); let mut mismatched = por_sample_proof(&challenge); mismatched.manifest_digest = [0xE2; 32]; resign_por_sample_proof(&mut mismatched); let error = handle .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key()) .expect_err("valid signed mismatched proof is rejected before mutation"); assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation); assert!(!error.disposition().invalidates_projection()); assert_eq!(handle.por_status_authority_snapshot().unwrap(), before); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0145, "lib.rs", "por_reputation_admission_replays_without_duplicate_after_ack_checkpoint_failure", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6a6601a26b4b37351f27459c6fed9663c94185ce9acdd0b56ae500b323e6daec", "6be065f398106c92fc76afb9938e4103e2865953e23598dea0b4dd6710b1e594", "d8fc204029870a36cca606670b9d44e81f3694bc76c3680ee875da2394d1ee15", 11 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg.clone()); let challenge = por_sample_challenge(); let proof = por_sample_proof(&challenge); let verdict = por_sample_verdict(&challenge, proof.proof_digest()); handle .record_por_challenge(&challenge) .expect("record challenge"); handle .record_por_proof(&proof, &por_sample_provider_key()) .expect("record proof"); handle .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("finalize PoR terminal and durable work"); assert_eq!(handle.pending_por_reputation_terminal_count(), 1); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let before_ack = fs::read(&checkpoint_path).expect("read pre-ack checkpoint"); fs::remove_file(&checkpoint_path).expect("remove checkpoint to inject target failure"); fs::create_dir(&checkpoint_path).expect("inject non-file checkpoint target"); let admission = RecordingReputationAdmission::default(); assert!(matches!( handle.reconcile_next_por_reputation_terminal(&admission), Err(PorReputationReconcileErrorV1::Tracker( PorTrackerError::RuntimeCheckpoint(_) )) )); assert_eq!(admission.calls.load(Ordering::Relaxed), 1); assert!( admission.retained.lock().expect("admission lock").is_some(), "native admission succeeded before node acknowledgement failed" ); assert_eq!( handle.pending_por_reputation_terminal_count(), 1, "failed acknowledgement checkpoint must roll the cursor back" ); fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory"); write_local_checkpoint_atomic(&checkpoint_path, &before_ack) .expect("restore exact pre-ack checkpoint"); drop(handle); let restored = NodeHandle::new(cfg.clone()); let outcome = restored .reconcile_next_por_reputation_terminal(&admission) .expect("retry exact retained terminal after restart"); assert!(matches!( outcome, PorReputationReconcileOutcomeV1::Reconciled { admission: reputation::runtime::ReputationJournalEnqueueOutcomeV1::ExactReplay { .. }, acknowledgement: PorReputationTerminalAckOutcomeV1::Advanced, .. } )); assert_eq!(admission.calls.load(Ordering::Relaxed), 2); assert_eq!(restored.pending_por_reputation_terminal_count(), 0); drop(restored); let replay = NodeHandle::new(cfg); assert_eq!(replay.pending_por_reputation_terminal_count(), 0); assert_eq!( replay .reconcile_next_por_reputation_terminal(&admission) .expect("no work after durable acknowledgement"), PorReputationReconcileOutcomeV1::Idle ); assert_eq!( admission.calls.load(Ordering::Relaxed), 2, "durable acknowledgement prevents a duplicate native admission" ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0146, "lib.rs", "por_authority_checkpoint_prepublication_and_commit_uncertain_matrix", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2e1ab8ca5f5231310a39a2162678ec390710ee7c7cb1dd51f32846b1afdbb825", "c2f480fc34d77b19f26c220c5d7e46b5fc49c26f416e619821ee425e2345299f", "88768cc681f98257580b3e53adfebf8cb2b6bde0b9cc42c4e9f005ff282db204", 8 => { let (cfg, _dir) = storage_config_with_temp_dir(); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let challenge = por_sample_challenge(); let handle = NodeHandle::new(cfg.clone()); let initial_checkpoint = fs::read(&checkpoint_path).expect("read initial checkpoint"); fs::remove_file(&checkpoint_path).expect("remove checkpoint for prepublication fault"); fs::create_dir(&checkpoint_path).expect("install invalid checkpoint target"); assert!(matches!( handle.record_por_challenge(&challenge), Err(PorTrackerError::RuntimeCheckpoint(_)) )); let rolled_back = handle .por_status_authority_snapshot() .expect("read rolled-back authority"); assert_eq!(rolled_back.generation, 1); assert!(rolled_back.statuses.is_empty()); fs::remove_dir(&checkpoint_path).expect("remove invalid checkpoint target"); write_local_checkpoint_atomic(&checkpoint_path, &initial_checkpoint) .expect("restore initial checkpoint"); drop(handle); let uncertain = NodeHandle::new(cfg.clone()); uncertain .fail_after_next_auxiliary_checkpoint_publication .store(true, Ordering::SeqCst); assert!(matches!( uncertain.record_por_challenge(&challenge), Err(PorTrackerError::RuntimeCheckpoint(_)) )); let visible = uncertain .por_status_authority_snapshot() .expect("commit-uncertain state remains readable"); assert_eq!(visible.generation, 2); assert_eq!(visible.statuses.len(), 1); assert_eq!(visible.statuses[0].challenge_id, challenge.challenge_id); drop(uncertain); let restored = NodeHandle::new(cfg); assert_eq!( restored .por_status_authority_snapshot() .expect("restore visible checkpoint"), visible ); restored .record_por_challenge(&challenge) .expect("exact replay after commit uncertainty is side-effect free"); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0147, "lib.rs", "por_repair_outbox_replays_enqueue_and_acknowledgement_faults", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "935a6f41054958e2e90f9efef73e1081eb8756a930d62c195a36d21d961ff042", "788d2ef73369491e130c7133f7ed719b3266b3304ce2aa14554a3bdd5466c5b9", "85491ffd2ef417d5d3de255565f02294af13c7fee35fa2ea423a73e7634a78f6", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let handle = NodeHandle::new(cfg.clone()); let challenge = por_sample_challenge(); handle .record_por_challenge(&challenge) .expect("record challenge"); let mut verdict = por_sample_verdict(&challenge, [0; 32]); verdict.outcome = AuditOutcomeV1::Failed; verdict.failure_reason = Some("deadline elapsed".to_owned()); verdict.proof_digest = None; verdict.decided_at = challenge.deadline_at; resign_por_sample_verdict(&mut verdict); handle .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("commit failed verdict and repair outbox entry"); assert!(matches!( handle.reconcile_next_por_repair_handoff(&FailingPorRepairHandoff), Err(PorRepairReconcileErrorV1::Handoff(_)) )); assert!(handle.next_pending_por_repair_work().unwrap().is_some()); let before_ack = fs::read(&checkpoint_path).expect("read pending-repair checkpoint"); fs::remove_file(&checkpoint_path).expect("remove checkpoint for ack failure"); fs::create_dir(&checkpoint_path).expect("install invalid checkpoint target"); assert!(matches!( handle.reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff), Err(PorRepairReconcileErrorV1::Tracker( PorTrackerError::RuntimeCheckpoint(_) )) )); assert!(handle.next_pending_por_repair_work().unwrap().is_some()); fs::remove_dir(&checkpoint_path).expect("remove invalid checkpoint target"); write_local_checkpoint_atomic(&checkpoint_path, &before_ack) .expect("restore pending-repair checkpoint"); drop(handle); let restored = NodeHandle::new(cfg.clone()); assert!(matches!( restored .reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff) .expect("replay exact repair admission and acknowledge"), PorRepairReconcileOutcomeV1::Reconciled { acknowledgement: PorRepairHandoffAckOutcomeV1::Advanced, .. } )); assert!(restored.next_pending_por_repair_work().unwrap().is_none()); drop(restored); let replay = NodeHandle::new(cfg); assert_eq!( replay .reconcile_next_por_repair_handoff(&SuccessfulPorRepairHandoff) .expect("durable repair acknowledgement survives restart"), PorRepairReconcileOutcomeV1::Idle ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0148, "lib.rs", "por_ingestion_status_tracks_failures", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "afb7f2195f95efb9d1494b2f167d918a96847e7ab724d58a149469bbd6200a3e", "f835dfe86bfe2ce05fb4dd7f6929be039e013b3f2f0c3c7b5dd8008c8090b98a", "a8ebf8f9d58802bd72421b70a85eedeae536924753bae1f913c23a76cda852d2", 6 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let challenge = por_sample_challenge(); handle .record_por_challenge(&challenge) .expect("record challenge"); let mut verdict = por_sample_verdict(&challenge, [0; 32]); verdict.outcome = AuditOutcomeV1::Failed; verdict.failure_reason = Some("timeout".to_string()); verdict.proof_digest = None; verdict.decided_at = challenge.deadline_at; resign_por_sample_verdict(&mut verdict); handle .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("record failure verdict"); let status = handle .por_ingestion_status(&challenge.manifest_digest) .expect("status after failure"); assert_eq!(status.providers.len(), 1); let provider = &status.providers[0]; assert_eq!(provider.pending_challenges, 0); assert_eq!(provider.failures_total, 1); assert_eq!(provider.consecutive_failures, 1); assert_eq!(provider.last_failure_unix, Some(verdict.decided_at)); assert!(provider.last_success_unix.is_none()); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0149, "lib.rs", "por_history_rolls_oldest_unprotected_entry_and_preserves_live_lifecycle_keys", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f3787745a68d660883e885b2c9513b326a9e54d265eebd9b908cafee32dca22d", "193b08f8693f76212a6a36a6eb50cee708ab7094315da0e8d1e906561330fa79", "4d6c15f5cb881beee05467d7e361b0650eeed704304518fafdcfb644005bfab9", 5 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024)) .build(); let handle = NodeHandle::new(cfg); let challenge = por_sample_challenge(); let first = por_sample_verdict(&challenge, [0x44; 32]); handle .update_por_history_entry(&first) .expect("first history key fits"); let mut replacement = first.clone(); replacement.manifest_digest = [0x91; 32]; replacement.provider_id = [0x92; 32]; replacement.decided_at = replacement.decided_at.saturating_add(1); handle .update_por_history_entry(&replacement) .expect("oldest unprotected history key rolls out"); let history = handle.por_history.read().expect("history lock"); assert_eq!(history.len(), 1); assert!(history.contains_key(&(replacement.manifest_digest, replacement.provider_id))); drop(history); let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 1024 * 1024)) .build(); let protected = NodeHandle::new(cfg); protected .record_por_challenge(&challenge) .expect("retain live lifecycle key"); protected .update_por_history_entry(&first) .expect("record protected history key"); assert!(matches!( protected.update_por_history_entry(&replacement), Err(PorTrackerError::HistoryRetentionExhausted { limit: 1 }) )); let history = protected.por_history.read().expect("history lock"); assert_eq!(history.len(), 1); assert!(history.contains_key(&(challenge.manifest_digest, challenge.provider_id))); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0150, "lib.rs", "por_ingestion_overview_reports_pending_and_failures", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5487c025ff9f31f9631e4621f8f3f6f64e872d1e50e4369c2a2911146b80c711", "746466082a132305a7390ea03c6c21c7667048174a2864c3032030a46ffbc739", "bb46f35fce65324e439471cc66cb6bb83593eba5b96b3e80e37ecfd30b70a301", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new(cfg); let challenge = por_sample_challenge(); handle .record_por_challenge(&challenge) .expect("record challenge"); let overview = handle.por_ingestion_overview(); assert_eq!(overview.len(), 1); assert_eq!(overview[0].pending_challenges, 1); assert_eq!(overview[0].failures_total, 0); let mut verdict = por_sample_verdict(&challenge, [0; 32]); verdict.outcome = AuditOutcomeV1::Failed; verdict.failure_reason = Some("missed".to_string()); verdict.proof_digest = None; verdict.decided_at = challenge.deadline_at; resign_por_sample_verdict(&mut verdict); handle .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1) .expect("record failure verdict"); let overview_after = handle.por_ingestion_overview(); assert_eq!(overview_after.len(), 1); assert_eq!(overview_after[0].pending_challenges, 0); assert_eq!(overview_after[0].failures_total, 1); assert_eq!( overview_after[0].last_failure_unix, Some(verdict.decided_at) ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0151, "lib.rs", "node_handle_gc_evicts_expired_manifest_and_publishes_audit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f78a2bbdff42356b8db18e0e18cf9f8e6bf0a452017e358c6e5e1395c778612d", "28341547a01e89e0040fe6ca2db0aba93191ba263a5b8a46e125ee2c5d43dbee", "7b0831dfd6ee931b42aad92cd34475febb0b813a56fd1901a28fe7e69c791b28", 10 => { let (cfg, _dir) = storage_config_with_temp_dir(); let gc_actual = iroha_config::parameters::actual::SorafsGc { enabled: true, retention_grace_secs: 0, max_deletions_per_run: 10, ..Default::default() }; let handle = NodeHandle::new_with_policies(cfg, RepairConfig::default(), GcConfig::from(&gc_actual)); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let declaration = CapacityDeclarationV1 { version: CAPACITY_DECLARATION_VERSION_V1, provider_id: [0xAB; 32], stake: sorafs_manifest::provider_advert::StakePointer { pool_id: [0xAA; 32], stake_amount: xor("1"), }, committed_capacity_gib: 100, chunker_commitments: vec![ChunkerCommitmentV1 { profile_id: "sorafs.sf1@1.0.0".into(), profile_aliases: None, committed_gib: 100, capability_refs: Vec::new(), }], lane_commitments: vec![LaneCommitmentV1 { lane_id: "default".into(), max_gib: 100, }], pricing: None, valid_from: 1, valid_until: 2, metadata: vec![], }; let payload = to_bytes(&declaration).expect("encode declaration"); let record = CapacityDeclarationRecord::new( ProviderId::new(declaration.provider_id), payload, declaration.committed_capacity_gib, 1, 1, 2, Metadata::default(), ); handle .record_capacity_declaration(&record) .expect("record declaration"); let payload = b"gc-expired-payload"; let plan = CarBuildPlan::single_file(payload).expect("plan"); let retention_epoch = 1_700_000_000; let now_unix = retention_epoch + 10; let mut policy = PinPolicy::default(); policy.retention_epoch = retention_epoch; let manifest = manifest_builder_for_plan(payload, &plan) .pin_policy(policy) .build() .expect("manifest"); let mut reader = payload.as_slice(); let manifest_id = handle .ingest_manifest(&manifest, &plan, &mut reader) .expect("ingest manifest"); let manifest_digest: [u8; 32] = manifest.digest().expect("digest").into(); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert_eq!(report.evictions.len(), 1); assert_eq!(report.freed_bytes, plan.content_length); assert!(handle.manifest_metadata(&manifest_id).is_err()); let payloads = publisher.take(); let mut gc_events = Vec::new(); for payload in payloads { if let Ok(event) = norito::decode_from_bytes::<GcAuditEventV1>(&payload) { gc_events.push(event); } } assert_eq!(gc_events.len(), 1); let event = &gc_events[0]; assert_eq!(event.version, GC_AUDIT_EVENT_VERSION_V1); assert_eq!(event.payload.version, GC_AUDIT_PAYLOAD_VERSION_V1); assert_eq!(event.payload.manifest_digest, manifest_digest); assert_eq!(event.payload.provider_id, declaration.provider_id); assert_eq!(event.payload.freed_bytes, plan.content_length); assert!(event.payload.blocked_reason.is_none()); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0152, "lib.rs", "gc_eviction_transaction_prepare_checkpoint_failure_prevents_domain_commit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7be84f218e8c9bb0bc1575212e90004f93f062b4e1d60efdb0079ae7aee5df20", "274523dc0d9759df7f2d74b7c0992fd326ba4308554fb06c37b71977213b0468", "968616e28b3bb2cc3ff92cba6a2e47fdba232aa3890eaca36ab1e6f60e06d1b0", 9 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_050; let digest = build_manifest_with_retention( vec![0x70; 8], now_unix - 1, b"gc-prepare-checkpoint-failure", &handle, ); let manifest_id = hex::encode(digest); ensure_test_capacity_provider(&handle); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let committed = fs::read(&checkpoint_path).expect("read committed auxiliary checkpoint"); fs::remove_file(&checkpoint_path).expect("remove auxiliary checkpoint"); fs::create_dir(&checkpoint_path).expect("inject auxiliary checkpoint directory"); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert!(report.evictions.is_empty()); assert_eq!(report.errors, 1); assert!(handle.manifest_metadata(&manifest_id).is_ok()); assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0)); assert_eq!(handle.pending_governance_publication_count(), 0); assert!( handle .gc_eviction_intents .read() .expect("intent lock") .entries .is_empty() ); assert!(handle.durability_failure_reason().is_none()); fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory"); write_local_checkpoint_atomic(&checkpoint_path, &committed) .expect("restore committed checkpoint"); drop(handle); let restored = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert!(restored.manifest_metadata(&manifest_id).is_ok()); assert_eq!(restored.pending_governance_publication_count(), 0); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0153, "lib.rs", "gc_eviction_transaction_discards_pre_domain_crash_intent", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9dfe87470db65c55430b79114a2fa248665b9ad8ceaafc935f41fa6e19d46af9", "4a265033d857abe2d1cc44e6c8caf3c1e7c3be7c473fd1788d3e179ae03572e0", "af9140fa26c9b4758db56759dd271f1a807b9c117befc786149c6238d4dba5ea", 9 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_100; let digest = build_manifest_with_retention( vec![0x71; 8], now_unix - 1, b"gc-pre-domain-crash", &handle, ); let manifest_id = hex::encode(digest); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); { let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); let intent = handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("persist GC eviction intent"); assert_eq!(intent.reserved_outbox_slots, 1); } assert_eq!( handle .gc_eviction_intents .read() .expect("intent lock") .entries .len(), 1 ); assert_eq!(handle.pending_governance_publication_count(), 0); assert!(storage.manifest(&manifest_id).is_some()); drop(target); drop(handle); let restored = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert!(restored.manifest_metadata(&manifest_id).is_ok()); assert_eq!(restored.storage.as_ref().unwrap().gc_counters(), (0, 0)); assert_eq!(restored.pending_governance_publication_count(), 0); assert!( restored .gc_eviction_intents .read() .expect("restored intent lock") .entries .is_empty() ); assert!( restored .gc_eviction_audit_links .read() .expect("restored link lock") .is_empty() ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0154, "lib.rs", "gc_eviction_transaction_fail_closes_storage_generation_drift", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b421a99c0f47ce756bacbd425fde8e4475e9ec6d2f67b82cc6930296a9fd493", "1df31be73aa468a946934ca6d0faba2c9c6a9af7cf4f13329f7ef204567fa5ef", "7140a0ede3c5b46b4caecfa375e2a1357e6aefca316557b361e1b999c2efc196", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_150; let digest = build_manifest_with_retention( vec![0x7B; 8], now_unix - 1, b"gc-generation-drift-target", &handle, ); let manifest_id = hex::encode(digest); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); let intent = handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("persist GC eviction intent"); build_manifest_with_retention( vec![0x7C; 8], now_unix + 100, b"gc-generation-drift-interloper", &handle, ); let error = handle .settle_gc_eviction_intent_against_storage( &gc_guard, &drain_guard, storage, &intent, true, ) .expect_err("unexpected storage generation must fail closed"); assert!(error.to_string().contains("storage generation drift")); assert!(handle.durability_failure_reason().is_some()); assert!(storage.manifest(&manifest_id).is_some()); assert_eq!(storage.gc_counters(), (0, 0)); assert_eq!(handle.pending_governance_publication_count(), 0); assert_eq!( handle .gc_eviction_intents .read() .expect("intent lock") .entries .len(), 1 ); drop(drain_guard); drop(gc_guard); drop(target); drop(handle); let error = NodeHandle::try_new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)) .expect_err("ambiguous GC generation must also fail startup"); assert!(error.to_string().contains("storage generation drift")); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0155, "lib.rs", "gc_eviction_transaction_recovers_post_domain_crash_exactly_once", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "809da7ab496979cfc43085f4041ffad6eb4afa42c32e1c4e09b8a2aba75d606b", "120b6e0ec51273dd9d96eb3fbb47aff53d725d5e8eff956ad4a9c6d4ab5816d2", "66eededca6b463d0cbe67009f65e4f66f9783b7917826630d34d39b3decf6a7c", 13 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_200; let payload = b"gc-post-domain-crash"; let digest = build_manifest_with_retention(vec![0x72; 8], now_unix - 1, payload, &handle); let manifest_id = hex::encode(digest); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); { let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("persist GC eviction intent"); assert_eq!( storage .evict_manifest(&manifest_id) .expect("commit storage eviction"), u64::try_from(payload.len()).unwrap() ); } assert_eq!(storage.gc_counters(), (payload.len() as u64, 1)); assert_eq!(handle.pending_governance_publication_count(), 0); drop(target); drop(handle); let restored = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); assert!(restored.manifest_metadata(&manifest_id).is_err()); assert_eq!(restored.pending_governance_publication_count(), 1); assert_eq!( restored .gc_eviction_audit_links .read() .expect("link lock") .len(), 1 ); assert!( restored .gc_eviction_intents .read() .expect("intent lock") .entries .is_empty() ); let publisher = Arc::new(RecordingPublisher::default()); restored .try_set_governance_publisher(publisher.clone()) .expect("publish recovered GC audit"); let published = publisher.take(); assert_eq!(published.len(), 1); let audit: GcAuditEventV1 = norito::decode_from_bytes(&published[0]).expect("decode recovered GC audit"); audit.validate().expect("recovered audit validates"); assert_eq!(audit.payload.manifest_digest, digest); assert_eq!(audit.payload.freed_bytes, payload.len() as u64); drop(restored); let acknowledged = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert_eq!(acknowledged.pending_governance_publication_count(), 0); assert_eq!( acknowledged.storage.as_ref().unwrap().gc_counters(), (payload.len() as u64, 1) ); assert_eq!( acknowledged .gc_eviction_audit_links .read() .expect("acknowledged link lock") .len(), 1 ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0156, "lib.rs", "gc_eviction_transaction_finalization_checkpoint_failure_fail_stops_and_recovers", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "883ccf389ffce79076a5d6c9b7a8b47b19568ad263dab9228846ac001189ef60", "9e0113446a0f4998db5176e95fbf3849025d4c6da6a97655ee3e8d54fe7723c2", "2e85f446094106fc833adf68d2306f272e4017d5306ffe6d079e93eee1b4b8fb", 13 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_250; let payload = b"gc-finalization-checkpoint-failure"; let digest = build_manifest_with_retention(vec![0x7A; 8], now_unix - 1, payload, &handle); let manifest_id = hex::encode(digest); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); let intent = handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("persist GC eviction intent"); let checkpoint_path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let prepared = fs::read(&checkpoint_path).expect("read prepared GC checkpoint"); assert_eq!( storage .evict_manifest(&manifest_id) .expect("commit storage eviction"), payload.len() as u64 ); fs::remove_file(&checkpoint_path).expect("remove prepared auxiliary checkpoint"); fs::create_dir(&checkpoint_path).expect("inject auxiliary checkpoint directory"); let error = handle .settle_gc_eviction_intent_against_storage( &gc_guard, &drain_guard, storage, &intent, true, ) .expect_err("GC publication checkpoint failure must surface"); assert!( error .to_string() .contains("storage state may have committed without its audit publication") ); assert!(handle.durability_failure_reason().is_some()); assert_eq!(handle.pending_governance_publication_count(), 0); assert_eq!( handle .gc_eviction_intents .read() .expect("rolled-back intent lock") .entries .len(), 1 ); assert!( handle .gc_eviction_audit_links .read() .expect("rolled-back link lock") .is_empty() ); drop(drain_guard); drop(gc_guard); let publisher = Arc::new(RecordingPublisher::default()); assert!( handle .try_set_governance_publisher(publisher.clone()) .is_err() ); assert!(publisher.take().is_empty()); drop(target); fs::remove_dir(&checkpoint_path).expect("remove injected checkpoint directory"); write_local_checkpoint_atomic(&checkpoint_path, &prepared) .expect("restore prepared GC checkpoint"); drop(handle); let restored = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert!(restored.manifest_metadata(&manifest_id).is_err()); assert_eq!(restored.storage.as_ref().unwrap().gc_counters().1, 1); assert_eq!(restored.pending_governance_publication_count(), 1); assert!( restored .gc_eviction_intents .read() .expect("restored intent lock") .entries .is_empty() ); assert_eq!( restored .gc_eviction_audit_links .read() .expect("restored link lock") .len(), 1 ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0157, "lib.rs", "gc_eviction_transaction_reservation_survives_full_outbox_restart", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b6970e05b54ed9cb3f68bee1f4a9972dac6123a46cd22b4116edd90e0ad34b5d", "ee509f7d79baa13c380b877f754c19bc4f0aa8ac1539cb199961ad7f83a3c8d7", "e4d54b6fd4194c810a67773367693306fbe830e197545bfc7883bfc1d4dcaaaf", 7 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(1, 2, 2 * 1024 * 1024)) .build(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_300; let digest = build_manifest_with_retention( vec![0x73; 8], now_unix - 1, b"gc-full-outbox-restart", &handle, ); let manifest_id = hex::encode(digest); let issuance = proof_token_issuance_fixture(); handle .publish_proof_token_issuance(issuance) .expect("occupy first outbox slot"); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); { let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("reserve final outbox slot"); let mut competing = proof_token_issuance_fixture(); competing.token_id = [0xD1; 16]; competing.token_blake3 = [0xD2; 32]; let error = handle .enqueue_governance_outbox( GovernanceOutboxKindV1::ProofTokenIssuance, norito::to_bytes(&competing).expect("encode competing publication"), ) .expect_err("competing publication cannot consume GC reservation"); assert!(error.to_string().contains("slots are reserved")); storage .evict_manifest(&manifest_id) .expect("commit storage eviction"); } assert_eq!(handle.pending_governance_publication_count(), 1); drop(target); drop(handle); let restored = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); assert_eq!(restored.pending_governance_publication_count(), 2); assert!( restored .gc_eviction_intents .read() .expect("restored intent lock") .entries .is_empty() ); let publisher = Arc::new(RecordingPublisher::default()); restored .try_set_governance_publisher(publisher.clone()) .expect("drain full recovered outbox"); assert_eq!(publisher.take().len(), 2); drop(restored); let acknowledged = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert_eq!(acknowledged.pending_governance_publication_count(), 0); assert_eq!(acknowledged.storage.as_ref().unwrap().gc_counters().1, 1); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0158, "lib.rs", "gc_eviction_transaction_rejects_intent_binding_and_counter_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d10590aa8c08c4eebfdf0b07543a122e4a7d599493724b3cab5fdfc0251bf749", "2cc039fecaeedd2842e6a9fe6518851ddc25e8a7992beb518706e5c1e25f614d", "ab895b0b72451b2691caa6f048e8dc0eb1cb3ee70c62f0ee849272acbd8939e6", 1 => { for tamper_counter in [false, true] { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = if tamper_counter { 1_710_000_401 } else { 1_710_000_400 }; let digest = build_manifest_with_retention( vec![if tamper_counter { 0x75 } else { 0x74 }; 8], now_unix - 1, if tamper_counter { b"gc-counter-tamper".as_slice() } else { b"gc-binding-tamper".as_slice() }, &handle, ); let manifest_id = hex::encode(digest); let storage = handle.storage.as_ref().expect("storage backend"); let target = storage.manifest(&manifest_id).expect("GC target"); { let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock"); let drain_guard = handle .governance_outbox_drain_lock .lock() .expect("outbox drain lock"); handle .prepare_gc_eviction_intent( (&gc_guard, &drain_guard), storage, &target, [0; 32], now_unix, GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1, ) .expect("persist GC intent"); } let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let bytes = fs::read(&path).expect("read GC intent checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&bytes).expect("decode GC intent checkpoint"); let intent = checkpoint .gc_eviction_intents .first_mut() .expect("GC intent"); if tamper_counter { intent.storage_after.gc_evictions_total = intent.storage_after.gc_evictions_total.saturating_add(1); intent.binding_digest = gc_eviction_intent_binding_digest(intent).expect("rebind forged intent"); } else { intent.binding_digest[0] ^= 0x80; } write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode tampered GC checkpoint"), ) .expect("write tampered GC checkpoint"); drop(target); drop(handle); let error = NodeHandle::try_new_with_policies( cfg, RepairConfig::default(), enabled_gc_config(1), ) .expect_err("tampered GC intent must fail startup"); let message = error.to_string(); assert!( message.contains("binding digest mismatch") || message.contains("one exact eviction"), "unexpected error: {message}" ); } });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0159, "lib.rs", "gc_eviction_transaction_rejects_acknowledged_link_counter_tampering", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b80e2126264c6522fcd1d3a765d901ea168d4e91917395507c6a90f0b7ea7901", "a811465458276bff3047a408401fdb463b96b7a4a4ffeb0bab1f5f1fa0fd048b", "cefd3d44afa29139a2b125b59cdbcdae15d42617a1cb5e20bab928f1422ea92d", 3 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_500; build_manifest_with_retention( vec![0x76; 8], now_unix - 1, b"gc-link-counter-tamper", &handle, ); let publisher = Arc::new(RecordingPublisher::default()); handle .try_set_governance_publisher(publisher) .expect("install publisher"); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert_eq!(report.evictions.len(), 1); assert_eq!(handle.pending_governance_publication_count(), 0); let path = auxiliary_runtime_checkpoint_path(cfg.data_dir()); let bytes = fs::read(&path).expect("read linked GC checkpoint"); let mut checkpoint: AuxiliaryRuntimeCheckpointV5 = norito::decode_from_bytes(&bytes).expect("decode linked GC checkpoint"); let link = checkpoint .gc_eviction_audit_links .first_mut() .expect("GC audit link"); link.storage_gc_evictions_total = link.storage_gc_evictions_total.saturating_add(1); link.binding_digest = gc_eviction_audit_link_binding_digest(link); write_local_checkpoint_atomic( &path, &norito::to_bytes(&checkpoint).expect("encode forged GC link checkpoint"), ) .expect("write forged GC link checkpoint"); drop(handle); let error = NodeHandle::try_new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)) .expect_err("forged GC storage counter linkage must fail startup"); assert!(error.to_string().contains("storage counter generation")); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0160, "lib.rs", "gc_blocks_shared_chunks_with_zero_byte_audit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ee83180ef13d58a3ba29b9a82edd535fafda78e9335baa1c9afd6b199e831afa", "a8134c649c6d0af9a99946dac32ffddc1e6ad13e7d964377a32c2e46dc706068", "fc48265d35c0061c9247938875a955a18aa9fd40ec4c8fa49f32ad5f9afc3209", 7 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); let now_unix = 1_710_000_600; let payload = b"gc-shared-chunk-zero-byte-audit"; build_manifest_with_retention(vec![0x76; 8], now_unix + 60, payload, &handle); build_manifest_with_retention(vec![0x77; 8], now_unix - 1, payload, &handle); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert_eq!(report.errors, 0); assert!(report.evictions.is_empty()); assert_eq!(report.freed_bytes, 0); assert!( report .skipped .iter() .any(|skip| skip.reason == GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1) ); assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0)); let outbox = handle.governance_outbox.read().expect("outbox lock"); let entry = outbox.entries.values().next().expect("GC audit entry"); let audit: GcAuditEventV1 = norito::decode_from_bytes(&entry.payload_bytes).expect("decode zero-byte audit"); audit.validate().expect("zero-byte GC audit validates"); assert_eq!(audit.payload.freed_bytes, 0); assert_eq!( audit.payload.blocked_reason.as_deref(), Some(GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1) ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0161, "lib.rs", "gc_eviction_transaction_publisher_failure_retries_durable_audit", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ea8bd9eff89e7e9fa7853c6cb9eab577be74a6bd3ca97fc5bddf9a8d634528df", "d79e181aa42e177bd1ab3c06ceb22e25d039d44eef8fc606a0474920c9726597", "95674c0a060ac685211411bd1b45943eff567eb734526cc10c8af5d2b614ca6d", 8 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies( cfg.clone(), RepairConfig::default(), enabled_gc_config(1), ); let now_unix = 1_710_000_700; build_manifest_with_retention(vec![0x78; 8], now_unix - 1, b"gc-publisher-retry", &handle); let failing = Arc::new(FailingPublisher::default()); handle .try_set_governance_publisher(failing.clone()) .expect("install initially idle failing publisher"); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert_eq!(report.evictions.len(), 1); assert_eq!(report.errors, 1); assert!(failing.attempts() >= 1); assert_eq!(handle.pending_governance_publication_count(), 1); handle.clear_governance_publisher(); let recording = Arc::new(RecordingPublisher::default()); handle .try_set_governance_publisher(recording.clone()) .expect("retry durable GC audit"); assert_eq!(recording.take().len(), 1); assert_eq!(handle.pending_governance_publication_count(), 0); drop(handle); let restored = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); assert_eq!(restored.storage.as_ref().unwrap().gc_counters().1, 1); assert_eq!( restored .gc_eviction_audit_links .read() .expect("restored link lock") .len(), 1 ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0162, "lib.rs", "gc_eviction_transaction_serializes_concurrent_sweeps", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "852c0c59498fbdbe0fa91037d929e9a1a5430bc44ec2ef968d884a7a83018c2c", "5a2d75ccc16f45ed26fabb002ceb38d23d76857d9d50b2ba7aa89f90e2f86faf", "8fdc90d208436f59c197a33c9aadf809e3a36ec692c94b89ac44be98e9552f9a", 6 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); let now_unix = 1_710_000_800; for index in 0_u8..4 { let payload = vec![0x80 + index; 32]; build_manifest_with_retention(vec![0x80 + index; 8], now_unix - 1, &payload, &handle); } let barrier = Arc::new(Barrier::new(8)); let workers = (0..8) .map(|_| { let handle = handle.clone(); let barrier = Arc::clone(&barrier); std::thread::spawn(move || { barrier.wait(); run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()) }) }) .collect::<Vec<_>>(); let reports = workers .into_iter() .map(|worker| worker.join().expect("GC worker joins")) .collect::<Vec<_>>(); assert_eq!( reports .iter() .map(|report| report.evictions.len()) .sum::<usize>(), 4 ); assert_eq!(reports.iter().map(|report| report.errors).sum::<u32>(), 0); let storage = handle.storage.as_ref().expect("storage backend"); assert_eq!(storage.manifest_count(), 0); assert_eq!(storage.gc_counters(), (128, 4)); assert_eq!(handle.pending_governance_publication_count(), 4); assert_eq!( handle .gc_eviction_audit_links .read() .expect("link lock") .len(), 4 ); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0163, "lib.rs", "gc_blocked_audit_full_outbox_is_reported_without_eviction", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "042c218ccc96b85e16ff1e94e6c03878a65a4b45b910348b19a5b304c1bec0da", "fe67444b4cf8b65706c01882f0b616b5fea98dcfd370f25b7392c0f96f2edafc", "0e3d3c2dbe745ce82d1662c3d14870be6ced21cd9d8189e343c0aae0436ee062", 7 => { let (base, _dir) = storage_config_with_temp_dir(); let cfg = StorageConfig::builder() .enabled(true) .data_dir(base.data_dir().clone()) .runtime_retention(RuntimeRetentionPolicy::new(1, 1, 2 * 1024 * 1024)) .build(); let handle = NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1)); handle .publish_proof_token_issuance(proof_token_issuance_fixture()) .expect("fill governance outbox"); let now_unix = 1_710_000_900; let payload = b"gc-blocked-full-outbox"; let first = build_manifest_with_retention(vec![0x91; 8], now_unix - 1, payload, &handle); let second = build_manifest_with_retention(vec![0x92; 8], now_unix - 1, payload, &handle); let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection()); assert!(report.evictions.is_empty()); assert_eq!(report.errors, 1); assert!( report .skipped .iter() .any(|skip| skip.reason == GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1) ); assert!(handle.manifest_metadata(&hex::encode(first)).is_ok()); assert!(handle.manifest_metadata(&hex::encode(second)).is_ok()); assert_eq!(handle.storage.as_ref().unwrap().gc_counters(), (0, 0)); assert_eq!(handle.pending_governance_publication_count(), 1); });
+
+    sorafs_node_lib_logical_case!(#[test] sync sorafs_node_lib_case_0164, "lib.rs", "node_handle_reconciliation_emits_report", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5336b438ecb6589aa46f369b8410440192719ecbe9d01b617bfcfcd18792fa92", "2d0a7fea654fe04249aa7369953a71352cfa41121d4c55727c96eb1e565bf2ca", "8791a2b84eec90730c9fd11c4272d12da1422d9a42c929b0616200ec41e9a84f", 13 => { let (cfg, _dir) = storage_config_with_temp_dir(); let handle = NodeHandle::new_with_policies(cfg, enabled_repair_config(1), GcConfig::default()); let publisher = Arc::new(RecordingPublisher::default()); let trait_publisher: Arc<dyn GovernancePublisher> = publisher.clone(); handle.set_governance_publisher(trait_publisher); let declaration = CapacityDeclarationV1 { version: CAPACITY_DECLARATION_VERSION_V1, provider_id: [0x11; 32], stake: sorafs_manifest::provider_advert::StakePointer { pool_id: [0x22; 32], stake_amount: xor("1"), }, committed_capacity_gib: 100, chunker_commitments: vec![ChunkerCommitmentV1 { profile_id: "sorafs.sf1@1.0.0".into(), profile_aliases: None, committed_gib: 100, capability_refs: Vec::new(), }], lane_commitments: vec![LaneCommitmentV1 { lane_id: "default".into(), max_gib: 100, }], pricing: None, valid_from: 1, valid_until: 2, metadata: vec![], }; let payload = to_bytes(&declaration).expect("encode declaration"); let record = CapacityDeclarationRecord::new( ProviderId::new(declaration.provider_id), payload, declaration.committed_capacity_gib, 1, 1, 2, Metadata::default(), ); handle .record_capacity_declaration(&record) .expect("record declaration"); let payload = b"reconciliation-payload"; let plan = CarBuildPlan::single_file(payload).expect("plan"); let mut policy = PinPolicy::default(); policy.retention_epoch = 1_700_000_000; let manifest = manifest_builder_for_plan(payload, &plan) .pin_policy(policy) .build() .expect("manifest"); let manifest_digest: [u8; 32] = manifest.digest().expect("digest").into(); let mut reader = payload.as_slice(); handle .ingest_manifest(&manifest, &plan, &mut reader) .expect("ingest manifest"); let repair_projection = finalized_repair_projection(vec![active_native_repair_task( manifest_digest, declaration.provider_id, )]); publisher.take(); let now_unix = 1_700_000_200; let reconciliation = handle .run_reconciliation_once(now_unix, &repair_projection) .expect("reconciliation report"); assert_eq!( reconciliation.version, SORAFS_RECONCILIATION_REPORT_VERSION_V1 ); assert_eq!(reconciliation.provider_id, declaration.provider_id); assert_eq!(reconciliation.generated_at_unix, now_unix); assert_eq!(reconciliation.repair_task_count, 1); assert_eq!(reconciliation.retention_manifest_count, 1); assert_eq!(reconciliation.gc_evictions_total, 0); assert_eq!(reconciliation.gc_freed_bytes_total, 0); assert_eq!(reconciliation.divergence_count, 0); assert!(reconciliation.appeal_finance.is_none()); let payloads = publisher.take(); let decoded = payloads .iter() .find_map(|payload| { norito::decode_from_bytes::<SorafsReconciliationReportV1>(payload).ok() }) .expect("reconciliation payload"); assert_eq!(decoded, reconciliation); let reconciliation_again = handle .run_reconciliation_once(now_unix, &repair_projection) .expect("reconciliation report"); assert_eq!( reconciliation_again.repair_snapshot_hash, reconciliation.repair_snapshot_hash ); assert_eq!( reconciliation_again.retention_snapshot_hash, reconciliation.retention_snapshot_hash ); assert_eq!( reconciliation_again.gc_snapshot_hash, reconciliation.gc_snapshot_hash ); });
 
     include!("lib/reconciliation_and_repair_tests.rs");
 

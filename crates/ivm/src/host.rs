@@ -6658,21 +6658,6 @@ mod tests {
 
     #[test]
     fn default_host_state_has_len_and_keys_roundtrip() {
-        fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-            out.extend_from_slice(&(kind as u16).to_be_bytes());
-            out.push(1);
-            out.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("test payload length")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(payload);
-            let hash: [u8; iroha_crypto::Hash::LENGTH] = iroha_crypto::Hash::new(payload).into();
-            out.extend_from_slice(&hash);
-            out
-        }
-
         crate::set_banner_enabled(false);
         let mut vm = IVM::new(u64::MAX);
         let mut host = DefaultHost::new();
@@ -6681,13 +6666,13 @@ mod tests {
         let key_payload = norito::to_bytes(&key).expect("encode key");
         let prefix_payload = norito::to_bytes(&prefix).expect("encode prefix");
         let key_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::NoritoBytes, &key_payload))
+            .alloc_input_tlv(&test_tlv(PointerType::NoritoBytes, &key_payload))
             .expect("alloc key");
         let prefix_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::NoritoBytes, &prefix_payload))
+            .alloc_input_tlv(&test_tlv(PointerType::NoritoBytes, &prefix_payload))
             .expect("alloc prefix");
         let value_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::NoritoBytes, b"value"))
+            .alloc_input_tlv(&test_tlv(PointerType::NoritoBytes, b"value"))
             .expect("alloc value");
 
         vm.set_register(10, key_ptr);
@@ -6837,27 +6822,12 @@ mod tests {
 
     #[test]
     fn default_host_pointer_helpers_roundtrip_and_charge_gas() {
-        fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-            out.extend_from_slice(&(kind as u16).to_be_bytes());
-            out.push(1);
-            out.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("test payload length")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(payload);
-            let hash: [u8; iroha_crypto::Hash::LENGTH] = iroha_crypto::Hash::new(payload).into();
-            out.extend_from_slice(&hash);
-            out
-        }
-
         crate::set_banner_enabled(false);
         let mut vm = IVM::new(u64::MAX);
         let mut host = DefaultHost::new();
         let payload = b"deterministic";
         let ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, payload))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, payload))
             .expect("alloc blob");
         let envelope_len = 2 + 1 + 4 + payload.len() + iroha_crypto::Hash::LENGTH;
 
@@ -6881,7 +6851,7 @@ mod tests {
         assert_eq!(roundtrip.type_id, PointerType::Blob);
         assert_eq!(roundtrip.payload, payload);
 
-        let blob_carrier = tlv(PointerType::Blob, &tlv(PointerType::Blob, payload));
+        let blob_carrier = test_tlv(PointerType::Blob, &test_tlv(PointerType::Blob, payload));
         let blob_carrier_ptr = vm
             .alloc_input_tlv(&blob_carrier)
             .expect("alloc blob carrier");
@@ -7167,21 +7137,6 @@ mod tests {
 
     #[test]
     fn default_host_sm4_gcm_charges_aad_and_data_bytes() {
-        fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-            out.extend_from_slice(&(kind as u16).to_be_bytes());
-            out.push(1);
-            out.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("test payload length")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(payload);
-            let hash: [u8; iroha_crypto::Hash::LENGTH] = iroha_crypto::Hash::new(payload).into();
-            out.extend_from_slice(&hash);
-            out
-        }
-
         crate::set_banner_enabled(false);
         let mut vm = IVM::new(u64::MAX);
         let mut host = DefaultHost::new().with_sm_enabled(true);
@@ -7190,16 +7145,16 @@ mod tests {
         let aad = b"aad";
         let plaintext = b"plaintext";
         let key_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, &key))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, &key))
             .expect("alloc key");
         let nonce_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, &nonce))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, &nonce))
             .expect("alloc nonce");
         let aad_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, aad))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, aad))
             .expect("alloc aad");
         let plaintext_ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, plaintext))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, plaintext))
             .expect("alloc plaintext");
 
         vm.set_register(10, key_ptr);
@@ -7233,29 +7188,14 @@ mod tests {
 
     #[test]
     fn default_host_tlv_eq_charges_payload_bytes() {
-        fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-            out.extend_from_slice(&(kind as u16).to_be_bytes());
-            out.push(1);
-            out.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("test payload length")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(payload);
-            let hash: [u8; iroha_crypto::Hash::LENGTH] = iroha_crypto::Hash::new(payload).into();
-            out.extend_from_slice(&hash);
-            out
-        }
-
         crate::set_banner_enabled(false);
         let mut vm = IVM::new(u64::MAX);
         let mut host = DefaultHost::new();
         let left = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, b"same"))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, b"same"))
             .expect("alloc left");
         let right = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, b"same"))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, b"same"))
             .expect("alloc right");
 
         vm.set_register(10, left);
@@ -7269,26 +7209,11 @@ mod tests {
 
     #[test]
     fn default_host_tlv_len_charges_payload_bytes() {
-        fn tlv(kind: PointerType, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(7 + payload.len() + iroha_crypto::Hash::LENGTH);
-            out.extend_from_slice(&(kind as u16).to_be_bytes());
-            out.push(1);
-            out.extend_from_slice(
-                &u32::try_from(payload.len())
-                    .expect("test payload length")
-                    .to_be_bytes(),
-            );
-            out.extend_from_slice(payload);
-            let hash: [u8; iroha_crypto::Hash::LENGTH] = iroha_crypto::Hash::new(payload).into();
-            out.extend_from_slice(&hash);
-            out
-        }
-
         crate::set_banner_enabled(false);
         let mut vm = IVM::new(u64::MAX);
         let mut host = DefaultHost::new();
         let ptr = vm
-            .alloc_input_tlv(&tlv(PointerType::Blob, b"length"))
+            .alloc_input_tlv(&test_tlv(PointerType::Blob, b"length"))
             .expect("alloc tlv");
 
         vm.set_register(10, ptr);

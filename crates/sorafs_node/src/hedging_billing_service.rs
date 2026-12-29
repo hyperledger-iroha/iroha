@@ -14,6 +14,19 @@
 //! dropping unsettled state and rejects silent history truncation, policy
 //! substitution, rollback, and skipped predecessors.
 
+#[cfg(test)]
+macro_rules! hedging_billing_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -8954,10 +8967,7 @@ mod tests {
             "hsm://sorafs/billing/statement-primary",
             "sealed://sorafs/billing/epoch-primary",
         ] {
-            assert_eq!(
-                validate_hedging_billing_runtime_provider_handle(handle, true),
-                Ok(())
-            );
+            hedging_billing_exact_check!(eq => validate_hedging_billing_runtime_provider_handle(handle, true), Ok(()));
         }
         for handle in [
             "hsm://sorafs/billing/operator@statement",
@@ -8966,61 +8976,28 @@ mod tests {
             "hsm://sorafs/billing/%73tatement",
             "hsm://sorafs/billing/statement\\primary",
         ] {
-            assert_eq!(
-                validate_hedging_billing_runtime_provider_handle(handle, true),
-                Err(HedgingBillingRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle)
-            );
-            assert_eq!(
-                validate_hedging_billing_runtime_provider_handle(handle, false),
-                Err(HedgingBillingRuntimeProviderQualificationErrorV1::InvalidProviderHandle)
-            );
+            hedging_billing_exact_check!(eq => validate_hedging_billing_runtime_provider_handle(handle, true), Err(HedgingBillingRuntimeProviderQualificationErrorV1::InvalidConfiguredHandle));
+            hedging_billing_exact_check!(eq => validate_hedging_billing_runtime_provider_handle(handle, false), Err(HedgingBillingRuntimeProviderQualificationErrorV1::InvalidProviderHandle));
         }
-        assert_eq!(
-            validate_hedging_billing_runtime_provider_handle("hsm://sorafs/billing/dummy", true,),
-            Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle)
-        );
-        assert_eq!(
-            validate_hedging_billing_runtime_provider_handle("hsm://sorafs/billing/dummy", false,),
-            Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle)
-        );
+        hedging_billing_exact_check!(eq => validate_hedging_billing_runtime_provider_handle("hsm://sorafs/billing/dummy", true,), Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedConfiguredHandle));
+        hedging_billing_exact_check!(eq => validate_hedging_billing_runtime_provider_handle("hsm://sorafs/billing/dummy", false,), Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle));
     }
 
     #[test]
     fn provider_qualification_rejects_unsafe_substituted_and_stale_bindings() {
         let unsafe_provider =
             DriftingRuntimeProvider::new("billing.test.primary", DriftingProviderOperation::None);
-        assert_eq!(
-            qualify_hedging_billing_runtime_provider_v1(
-                "billing.external.primary",
-                TEST_PROVIDER_QUALIFICATION,
-                &unsafe_provider,
-            ),
-            Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle)
-        );
+        hedging_billing_exact_check!(eq => qualify_hedging_billing_runtime_provider_v1( "billing.external.primary", TEST_PROVIDER_QUALIFICATION, &unsafe_provider, ), Err(HedgingBillingRuntimeProviderQualificationErrorV1::TestMarkedProviderHandle));
 
         let provider = DriftingRuntimeProvider::new(
             "billing.external.primary",
             DriftingProviderOperation::None,
         );
-        assert_eq!(
-            qualify_hedging_billing_runtime_provider_v1(
-                "billing.external.secondary",
-                TEST_PROVIDER_QUALIFICATION,
-                &provider,
-            ),
-            Err(HedgingBillingRuntimeProviderQualificationErrorV1::SubstitutedProvider)
-        );
+        hedging_billing_exact_check!(eq => qualify_hedging_billing_runtime_provider_v1( "billing.external.secondary", TEST_PROVIDER_QUALIFICATION, &provider, ), Err(HedgingBillingRuntimeProviderQualificationErrorV1::SubstitutedProvider));
         provider.set_qualification(HedgingBillingRuntimeProviderQualificationV1::new(
             2, [0xC2; 32],
         ));
-        assert_eq!(
-            qualify_hedging_billing_runtime_provider_v1(
-                "billing.external.primary",
-                TEST_PROVIDER_QUALIFICATION,
-                &provider,
-            ),
-            Err(HedgingBillingRuntimeProviderQualificationErrorV1::QualificationMismatch)
-        );
+        hedging_billing_exact_check!(eq => qualify_hedging_billing_runtime_provider_v1( "billing.external.primary", TEST_PROVIDER_QUALIFICATION, &provider, ), Err(HedgingBillingRuntimeProviderQualificationErrorV1::QualificationMismatch));
     }
 
     #[test]
@@ -9030,10 +9007,7 @@ mod tests {
             2, [0xD2; 32],
         ));
 
-        assert_eq!(
-            HedgingBillingFinalizedQuery::finalized_head(&qualified),
-            Err(HedgingBillingExternalError::Unavailable)
-        );
+        hedging_billing_exact_check!(eq => HedgingBillingFinalizedQuery::finalized_head(&qualified), Err(HedgingBillingExternalError::Unavailable));
         assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
     }
 
@@ -9041,31 +9015,17 @@ mod tests {
     fn read_and_signing_drift_discards_provider_results() {
         let (query, qualified_query) =
             qualified_drifting_provider(DriftingProviderOperation::FinalizedQuery);
-        assert_eq!(
-            HedgingBillingFinalizedQuery::finalized_head(&qualified_query),
-            Err(HedgingBillingExternalError::Unavailable)
-        );
+        hedging_billing_exact_check!(eq => HedgingBillingFinalizedQuery::finalized_head(&qualified_query), Err(HedgingBillingExternalError::Unavailable));
         assert_eq!(query.calls.load(Ordering::Relaxed), 1);
 
         let (verifier, qualified_verifier) =
             qualified_drifting_provider(DriftingProviderOperation::JournalVerification);
-        assert_eq!(
-            HedgingBillingJournalVerifier::verify_page(
-                &qualified_verifier,
-                &test_network_id(b"hedging-billing-test-genesis"),
-                None,
-                &page(Vec::new()),
-            ),
-            Err(HedgingBillingExternalError::Unavailable)
-        );
+        hedging_billing_exact_check!(eq => HedgingBillingJournalVerifier::verify_page( &qualified_verifier, &test_network_id(b"hedging-billing-test-genesis"), None, &page(Vec::new()), ), Err(HedgingBillingExternalError::Unavailable));
         assert_eq!(verifier.calls.load(Ordering::Relaxed), 1);
 
         let (signer, qualified_signer) =
             qualified_drifting_provider(DriftingProviderOperation::StatementSigning);
-        assert_eq!(
-            BillingStatementRuntimeSigner::sign_digest(&qualified_signer, [0x7A; 32]),
-            Err(HedgingBillingExternalError::Unavailable)
-        );
+        hedging_billing_exact_check!(eq => BillingStatementRuntimeSigner::sign_digest(&qualified_signer, [0x7A; 32]), Err(HedgingBillingExternalError::Unavailable));
         assert_eq!(signer.calls.load(Ordering::Relaxed), 1);
     }
 
@@ -9075,15 +9035,7 @@ mod tests {
 
         let (publisher, qualified_publisher) =
             qualified_drifting_provider(DriftingProviderOperation::StatementPublication);
-        assert_eq!(
-            BillingStatementPublisher::publish(
-                &qualified_publisher,
-                signed.governed_statement.statement.statement_id,
-                signed_statement_digest(&signed).expect("signed statement digest"),
-                &signed,
-            ),
-            Err(HedgingBillingExternalError::Ambiguous)
-        );
+        hedging_billing_exact_check!(eq => BillingStatementPublisher::publish( &qualified_publisher, signed.governed_statement.statement.statement_id, signed_statement_digest(&signed).expect("signed statement digest"), &signed, ), Err(HedgingBillingExternalError::Ambiguous));
         assert_eq!(publisher.calls.load(Ordering::Relaxed), 1);
 
         let acknowledgement = BillingStatementAcknowledgementV1 {
@@ -9098,14 +9050,7 @@ mod tests {
         };
         let (authority, qualified_authority) =
             qualified_drifting_provider(DriftingProviderOperation::AcknowledgementRecord);
-        assert_eq!(
-            BillingStatementAcknowledgementAuthority::record(
-                &qualified_authority,
-                &signed,
-                &acknowledgement,
-            ),
-            Err(HedgingBillingExternalError::Ambiguous)
-        );
+        hedging_billing_exact_check!(eq => BillingStatementAcknowledgementAuthority::record( &qualified_authority, &signed, &acknowledgement, ), Err(HedgingBillingExternalError::Ambiguous));
         assert_eq!(authority.calls.load(Ordering::Relaxed), 1);
 
         let witness = HedgingBillingEpochWitnessRecordV1 {
@@ -9119,14 +9064,7 @@ mod tests {
         };
         let (store, qualified_store) =
             qualified_drifting_provider(DriftingProviderOperation::EpochWitnessCas);
-        assert_eq!(
-            HedgingBillingEpochWitnessStore::compare_and_swap_latest(
-                &qualified_store,
-                None,
-                &witness,
-            ),
-            Err(HedgingBillingExternalError::Ambiguous)
-        );
+        hedging_billing_exact_check!(eq => HedgingBillingEpochWitnessStore::compare_and_swap_latest( &qualified_store, None, &witness, ), Err(HedgingBillingExternalError::Ambiguous));
         assert_eq!(store.calls.load(Ordering::Relaxed), 1);
     }
 
@@ -9141,45 +9079,16 @@ mod tests {
         ]);
         let first_head = first_query.finalized_head().expect("first query head");
 
-        assert!(matches!(
-            service.reconcile_finalized_query(&first_query, 0, first_head),
-            Err(HedgingBillingServiceError::InvalidQueryBound)
-        ));
-        assert!(matches!(
-            service.reconcile_finalized_query(
-                &first_query,
-                HEDGING_BILLING_MAX_PAGES_PER_SCAN_V1 + 1,
-                first_head,
-            ),
-            Err(HedgingBillingServiceError::InvalidQueryBound)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.reconcile_finalized_query(&first_query, 0, first_head), Err(HedgingBillingServiceError::InvalidQueryBound) ));
+        hedging_billing_exact_check!(bool => matches!( service.reconcile_finalized_query( &first_query, HEDGING_BILLING_MAX_PAGES_PER_SCAN_V1 + 1, first_head, ), Err(HedgingBillingServiceError::InvalidQueryBound) ));
         assert_eq!(first_query.calls.load(Ordering::Relaxed), 0);
 
         let first = service
             .reconcile_finalized_query(&first_query, 1, first_head)
             .expect("bounded first scan");
-        assert_eq!(
-            first,
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 1,
-                events_applied: 1,
-                next_sequence: 2,
-                finalized_cursor: Some(
-                    page(vec![event(1, "storage:event:1", "10")])
-                        .journal_commitment
-                        .finalized_cursor,
-                ),
-            }
-        );
+        hedging_billing_exact_check!(eq => first, HedgingBillingReconcileOutcomeV1 { pages_applied: 1, events_applied: 1, next_sequence: 2, finalized_cursor: Some( page(vec![event(1, "storage:event:1", "10")]) .journal_commitment .finalized_cursor, ), });
         assert_eq!(first_query.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            first_query
-                .requested_max_events
-                .lock()
-                .expect("requested max-events state")
-                .as_slice(),
-            &[service_policy().max_events_per_page]
-        );
+        hedging_billing_exact_check!(eq => first_query .requested_max_events .lock() .expect("requested max-events state") .as_slice(), &[service_policy().max_events_per_page]);
 
         let finality_only_cursor = cursor(12, [0xB2; 32], PERIOD_END + 2);
         let first_commitment = page(vec![event(1, "storage:event:1", "10")]).journal_commitment;
@@ -9207,42 +9116,10 @@ mod tests {
         let empty = service
             .reconcile_finalized_query(&empty_query, 10, empty_head)
             .expect("finality-only scan");
-        assert_eq!(
-            empty,
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 1,
-                events_applied: 0,
-                next_sequence: 2,
-                finalized_cursor: Some(finality_only_cursor),
-            }
-        );
-        assert_eq!(
-            empty_query.calls.load(Ordering::Relaxed),
-            1,
-            "a finality-only page must terminate the scan"
-        );
-        assert_eq!(
-            empty_query
-                .positions
-                .lock()
-                .expect("query-position state")
-                .as_slice(),
-            &[HedgingBillingQueryPositionV1 {
-                next_sequence: 2,
-                journal_commitment: Some(first_commitment),
-            }]
-        );
-        assert_eq!(
-            service
-                .reconcile_finalized_query(&empty_query, 10, empty_head)
-                .expect("exact finality-only replay"),
-            HedgingBillingReconcileOutcomeV1 {
-                pages_applied: 0,
-                events_applied: 0,
-                next_sequence: 2,
-                finalized_cursor: Some(finality_only_cursor),
-            }
-        );
+        hedging_billing_exact_check!(eq => empty, HedgingBillingReconcileOutcomeV1 { pages_applied: 1, events_applied: 0, next_sequence: 2, finalized_cursor: Some(finality_only_cursor), });
+        hedging_billing_exact_check!(eq => empty_query.calls.load(Ordering::Relaxed), 1, "a finality-only page must terminate the scan");
+        hedging_billing_exact_check!(eq => empty_query .positions .lock() .expect("query-position state") .as_slice(), &[HedgingBillingQueryPositionV1 { next_sequence: 2, journal_commitment: Some(first_commitment), }]);
+        hedging_billing_exact_check!(eq => service .reconcile_finalized_query(&empty_query, 10, empty_head) .expect("exact finality-only replay"), HedgingBillingReconcileOutcomeV1 { pages_applied: 0, events_applied: 0, next_sequence: 2, finalized_cursor: Some(finality_only_cursor), });
         assert_eq!(empty_query.calls.load(Ordering::Relaxed), 2);
 
         let bounded_root = tempfile::tempdir().expect("bounded state root");
@@ -9257,19 +9134,8 @@ mod tests {
             block_hash: [0x31; 32],
             finalized_at_unix: query_head.finalized_at_unix - 1,
         };
-        assert_eq!(
-            bounded_service
-                .reconcile_finalized_query(&beyond_head_query, 1, earlier_head)
-                .expect_err("a page beyond the authenticated scan head must fail before ingest"),
-            HedgingBillingServiceError::FinalizedForkOrRollback
-        );
-        assert_eq!(
-            bounded_service
-                .query_position()
-                .expect("unchanged bounded query position")
-                .next_sequence,
-            1
-        );
+        hedging_billing_exact_check!(eq => bounded_service .reconcile_finalized_query(&beyond_head_query, 1, earlier_head) .expect_err("a page beyond the authenticated scan head must fail before ingest"), HedgingBillingServiceError::FinalizedForkOrRollback);
+        hedging_billing_exact_check!(eq => bounded_service .query_position() .expect("unchanged bounded query position") .next_sequence, 1);
     }
 
     #[test]
@@ -9278,47 +9144,16 @@ mod tests {
         let (service, feed_policy, reference, verifier, publisher, ack_authority) =
             ready_service(root.path());
         let first_page = page(vec![event(1, "storage:event:1", "10")]);
-        assert_eq!(
-            service
-                .ingest_finalized_page(&first_page)
-                .expect("ingest page"),
-            HedgingBillingIngestOutcomeV1::Applied {
-                event_count: 1,
-                next_sequence: 2,
-            }
-        );
-        assert_eq!(
-            service
-                .ingest_finalized_page(&first_page)
-                .expect("exact replay"),
-            HedgingBillingIngestOutcomeV1::Replay { next_sequence: 2 }
-        );
+        hedging_billing_exact_check!(eq => service .ingest_finalized_page(&first_page) .expect("ingest page"), HedgingBillingIngestOutcomeV1::Applied { event_count: 1, next_sequence: 2, });
+        hedging_billing_exact_check!(eq => service .ingest_finalized_page(&first_page) .expect("exact replay"), HedgingBillingIngestOutcomeV1::Replay { next_sequence: 2 });
         let close = period_close(&reference, first_page.journal_commitment);
         let period = service
             .finalize_next_period(&close)
             .expect("finalize period");
         assert_eq!(period.statement_ids.len(), 1);
-        assert_eq!(
-            service
-                .finalize_next_period(&close)
-                .expect("idempotent close replay"),
-            period
-        );
-        assert!(
-            !period
-                .hedge_intent
-                .as_ref()
-                .expect("hedge intent")
-                .automatic_execution
-        );
-        assert_eq!(
-            period
-                .hedge_intent
-                .as_ref()
-                .expect("hedge intent")
-                .disposition,
-            HedgeIntentDispositionV1::Executable
-        );
+        hedging_billing_exact_check!(eq => service .finalize_next_period(&close) .expect("idempotent close replay"), period);
+        hedging_billing_exact_check!(bool => !period .hedge_intent .as_ref() .expect("hedge intent") .automatic_execution);
+        hedging_billing_exact_check!(eq => period .hedge_intent .as_ref() .expect("hedge intent") .disposition, HedgeIntentDispositionV1::Executable);
 
         let signer = TestSigner::valid();
         let signed = service
@@ -9326,10 +9161,7 @@ mod tests {
             .expect("sign statement")
             .expect("ready statement");
         assert_eq!(signer.sign_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            signed.signed_at_unix,
-            close.journal_commitment.finalized_cursor.finalized_at_unix
-        );
+        hedging_billing_exact_check!(eq => signed.signed_at_unix, close.journal_commitment.finalized_cursor.finalized_at_unix);
         signed
             .verify(&service_policy(), &feed_policy, &close)
             .expect("signed statement verifies");
@@ -9341,45 +9173,13 @@ mod tests {
         assert_eq!(receipt.statement_id, period.statement_ids[0]);
         let mut forged_receipt = receipt.clone();
         forged_receipt.signature[0] ^= 0x80;
-        assert!(matches!(
-            forged_receipt.validate(&signed, &service_policy().statement_publisher),
-            Err(HedgingBillingServiceError::InvalidPublicationReceipt)
-        ));
+        hedging_billing_exact_check!(bool => matches!( forged_receipt.validate(&signed, &service_policy().statement_publisher), Err(HedgingBillingServiceError::InvalidPublicationReceipt) ));
         let mut terminal_timestamp_receipt = receipt.clone();
         terminal_timestamp_receipt.published_at_unix = u64::MAX;
-        assert!(matches!(
-            terminal_timestamp_receipt.validate(&signed, &service_policy().statement_publisher),
-            Err(HedgingBillingServiceError::InvalidPublicationReceipt)
-        ));
-        assert!(matches!(
-            service.acknowledge_statement(
-                receipt.statement_id,
-                &primary_account_bytes(),
-                [0x6F; 32],
-                u64::MAX,
-                vec![0xAC],
-            ),
-            Err(HedgingBillingServiceError::InvalidAcknowledgement)
-        ));
-        assert!(matches!(
-            service.acknowledge_statement(
-                receipt.statement_id,
-                &primary_account_bytes(),
-                [0x70; 32],
-                receipt.published_at_unix + 1,
-                vec![0xAD],
-            ),
-            Err(HedgingBillingServiceError::External(
-                HedgingBillingExternalError::Rejected
-            ))
-        ));
-        assert_eq!(
-            service
-                .statement_delivery_projections()
-                .expect("delivery projection after rejected acknowledgement")[0]
-                .status,
-            BillingStatementDeliveryStatusV1::Published
-        );
+        hedging_billing_exact_check!(bool => matches!( terminal_timestamp_receipt.validate(&signed, &service_policy().statement_publisher), Err(HedgingBillingServiceError::InvalidPublicationReceipt) ));
+        hedging_billing_exact_check!(bool => matches!( service.acknowledge_statement( receipt.statement_id, &primary_account_bytes(), [0x6F; 32], u64::MAX, vec![0xAC], ), Err(HedgingBillingServiceError::InvalidAcknowledgement) ));
+        hedging_billing_exact_check!(bool => matches!( service.acknowledge_statement( receipt.statement_id, &primary_account_bytes(), [0x70; 32], receipt.published_at_unix + 1, vec![0xAD], ), Err(HedgingBillingServiceError::External( HedgingBillingExternalError::Rejected )) ));
+        hedging_billing_exact_check!(eq => service .statement_delivery_projections() .expect("delivery projection after rejected acknowledgement")[0] .status, BillingStatementDeliveryStatusV1::Published);
         let acknowledgement = service
             .acknowledge_statement(
                 receipt.statement_id,
@@ -9390,18 +9190,7 @@ mod tests {
             )
             .expect("acknowledge");
         assert_eq!(acknowledgement.statement_id, receipt.statement_id);
-        assert_eq!(
-            service
-                .acknowledge_statement(
-                    receipt.statement_id,
-                    &primary_account_bytes(),
-                    [0x71; 32],
-                    receipt.published_at_unix + 30,
-                    vec![0xAC],
-                )
-                .expect("idempotent acknowledgement retry"),
-            acknowledgement
-        );
+        hedging_billing_exact_check!(eq => service .acknowledge_statement( receipt.statement_id, &primary_account_bytes(), [0x71; 32], receipt.published_at_unix + 30, vec![0xAC], ) .expect("idempotent acknowledgement retry"), acknowledgement);
         drop(service);
 
         let restored = HedgingBillingService::new(
@@ -9414,19 +9203,8 @@ mod tests {
             verifier,
         )
         .expect("restore service");
-        assert_eq!(
-            restored
-                .statement_delivery_projections()
-                .expect("delivery projections")[0]
-                .status,
-            BillingStatementDeliveryStatusV1::Acknowledged
-        );
-        assert_eq!(
-            restored
-                .published_statement(receipt.statement_id)
-                .expect("published statement"),
-            signed
-        );
+        hedging_billing_exact_check!(eq => restored .statement_delivery_projections() .expect("delivery projections")[0] .status, BillingStatementDeliveryStatusV1::Acknowledged);
+        hedging_billing_exact_check!(eq => restored .published_statement(receipt.statement_id) .expect("published statement"), signed);
     }
 
     #[test]
@@ -9462,17 +9240,11 @@ mod tests {
             .checkpoint
             .clone();
         assert_eq!(checkpoint.hedge_intents.len(), 1);
-        assert_eq!(
-            period.hedge_intent,
-            checkpoint.hedge_intents.first().cloned()
-        );
+        hedging_billing_exact_check!(eq => period.hedge_intent, checkpoint.hedge_intents.first().cloned());
 
         let mut omitted_intent = checkpoint.clone();
         omitted_intent.hedge_intents.clear();
-        assert!(matches!(
-            omitted_intent.validate(&service_policy(), &feed_policy),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( omitted_intent.validate(&service_policy(), &feed_policy), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
 
         let mut substituted_acknowledgement = checkpoint;
         let acknowledgement = substituted_acknowledgement
@@ -9482,10 +9254,7 @@ mod tests {
         acknowledgement.account_digest = [0x99; 32];
         acknowledgement.acknowledgement_id =
             acknowledgement_digest(acknowledgement).expect("acknowledgement digest");
-        assert!(matches!(
-            substituted_acknowledgement.validate(&service_policy(), &feed_policy),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( substituted_acknowledgement.validate(&service_policy(), &feed_policy), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -9501,10 +9270,7 @@ mod tests {
         let mut gap = page(vec![event(3, "storage:event:3", "1")]);
         gap.start_sequence = 3;
         gap.next_sequence = 4;
-        assert!(matches!(
-            service.ingest_finalized_page(&gap),
-            Err(HedgingBillingServiceError::FinalizedSequenceGap)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&gap), Err(HedgingBillingServiceError::FinalizedSequenceGap) ));
 
         let mut fork = HedgingBillingFinalizedEventPageV1 {
             version: HEDGING_BILLING_FINALIZED_PAGE_VERSION_V1,
@@ -9517,27 +9283,18 @@ mod tests {
             events: Vec::new(),
         };
         fork.journal_commitment.finalized_cursor.block_hash = [0xB2; 32];
-        assert!(matches!(
-            service.ingest_finalized_page(&fork),
-            Err(HedgingBillingServiceError::FinalizedForkOrRollback)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&fork), Err(HedgingBillingServiceError::FinalizedForkOrRollback) ));
 
         let mut duplicate_event = event(2, "storage:event:1", "10");
         duplicate_event.account_id = account_bytes(0x92);
         let duplicate = page(vec![duplicate_event]);
-        assert!(matches!(
-            service.ingest_finalized_page(&duplicate),
-            Err(HedgingBillingServiceError::DuplicateBillingSource)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&duplicate), Err(HedgingBillingServiceError::DuplicateBillingSource) ));
         service
             .finalize_next_period(&period_close(&reference, first_page.journal_commitment))
             .expect("finalize");
         let mut late = event(2, "storage:event:2", "1");
         late.occurred_at_unix = PERIOD_END - 1;
-        assert!(matches!(
-            service.ingest_finalized_page(&page(vec![late])),
-            Err(HedgingBillingServiceError::LateFinalizedEvent)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&page(vec![late])), Err(HedgingBillingServiceError::LateFinalizedEvent) ));
     }
 
     #[test]
@@ -9552,22 +9309,9 @@ mod tests {
             .ingest_finalized_page(&incomplete)
             .expect("authenticated prefix page");
         let close = period_close(&reference, incomplete.journal_commitment);
-        assert!(matches!(
-            service.finalize_next_period(&close),
-            Err(HedgingBillingServiceError::InvalidPeriodClose)
-        ));
-        assert!(
-            service
-                .statement_delivery_projections()
-                .expect("no statements")
-                .is_empty()
-        );
-        assert!(
-            service
-                .sign_next_statement(&TestSigner::valid())
-                .expect("no signable work")
-                .is_none()
-        );
+        hedging_billing_exact_check!(bool => matches!( service.finalize_next_period(&close), Err(HedgingBillingServiceError::InvalidPeriodClose) ));
+        hedging_billing_exact_check!(bool => service .statement_delivery_projections() .expect("no statements") .is_empty());
+        hedging_billing_exact_check!(bool => service .sign_next_statement(&TestSigner::valid()) .expect("no signable work") .is_none());
     }
 
     #[test]
@@ -9586,21 +9330,11 @@ mod tests {
         let intent = outcome
             .hedge_intent
             .expect("explicit governed overflow projection");
-        assert_eq!(
-            intent.disposition,
-            HedgeIntentDispositionV1::GovernedOverflow
-        );
+        hedging_billing_exact_check!(eq => intent.disposition, HedgeIntentDispositionV1::GovernedOverflow);
         assert_eq!(intent.xor_amount, xor("101"));
         assert!(!intent.automatic_execution);
         let adapter = TestExecutionAdapter::new();
-        assert!(matches!(
-            service.submit_authorized_hedge_intent(
-                &execution_policy(),
-                &execution_authorization(&intent),
-                &adapter,
-            ),
-            Err(HedgingBillingServiceError::InvalidHedgeExecutionAuthorization)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.submit_authorized_hedge_intent( &execution_policy(), &execution_authorization(&intent), &adapter, ), Err(HedgingBillingServiceError::InvalidHedgeExecutionAuthorization) ));
         assert_eq!(adapter.submit_calls.load(Ordering::Relaxed), 0);
     }
 
@@ -9608,10 +9342,7 @@ mod tests {
     fn policy_reserves_acknowledgement_capacity_for_every_statement() {
         let mut policy = service_policy();
         policy.max_acknowledgements = policy.max_statements - 1;
-        assert!(matches!(
-            policy.validate(),
-            Err(HedgingBillingServiceError::InvalidPolicy)
-        ));
+        hedging_billing_exact_check!(bool => matches!( policy.validate(), Err(HedgingBillingServiceError::InvalidPolicy) ));
     }
 
     #[test]
@@ -9634,10 +9365,7 @@ mod tests {
         service
             .ingest_finalized_page(&page(vec![event(1, "storage:event:1", "10")]))
             .expect("first retained page");
-        assert!(matches!(
-            service.ingest_finalized_page(&page(vec![event(2, "storage:event:2", "2")])),
-            Err(HedgingBillingServiceError::ResourceExhausted)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&page(vec![event(2, "storage:event:2", "2")])), Err(HedgingBillingServiceError::ResourceExhausted) ));
     }
 
     #[test]
@@ -9658,10 +9386,7 @@ mod tests {
         let rotated_key = SigningKey::from_bytes(&[0x24; 32]);
         rotated.statement_signer.signer_id = "billing-hsm-2".to_owned();
         rotated.statement_signer.public_key = rotated_key.verifying_key().to_bytes();
-        assert!(matches!(
-            checkpoint.validate(&rotated, &feed_policy),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( checkpoint.validate(&rotated, &feed_policy), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
 
         let mut rotated_feed_policy = feed_policy;
         rotated_feed_policy.policy_id = [0x32; 32];
@@ -9669,10 +9394,7 @@ mod tests {
         feed_rotated_service_policy.feed_trust_policy_digest = rotated_feed_policy
             .canonical_digest()
             .expect("rotated feed policy digest");
-        assert!(matches!(
-            checkpoint.validate(&feed_rotated_service_policy, &rotated_feed_policy),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( checkpoint.validate(&feed_rotated_service_policy, &rotated_feed_policy), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -9680,18 +9402,7 @@ mod tests {
         let root = tempfile::tempdir().expect("state root");
         let (next_policy, next_feed_policy) = rotated_policies();
         let verifier = Arc::new(TestJournalVerifier::default());
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy,
-                next_feed_policy,
-                verifier.clone(),
-                Arc::new(TestPublisher::new(false)),
-                Arc::new(TestAcknowledgementAuthority::default()),
-                verifier,
-            ),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy, next_feed_policy, verifier.clone(), Arc::new(TestPublisher::new(false)), Arc::new(TestAcknowledgementAuthority::default()), verifier, ), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -9712,14 +9423,7 @@ mod tests {
         assert_eq!(outcome.epoch_sequence, 1);
         assert_eq!(outcome.transition.compacted_counts.statements, 1);
         assert_eq!(outcome.transition.compacted_counts.acknowledgements, 1);
-        assert_eq!(
-            verifier
-                .load_epoch(1)
-                .expect("witness lookup")
-                .expect("epoch witness")
-                .transition_id,
-            outcome.transition.transition_id
-        );
+        hedging_billing_exact_check!(eq => verifier .load_epoch(1) .expect("witness lookup") .expect("epoch witness") .transition_id, outcome.transition.transition_id);
 
         let restored = HedgingBillingService::new(
             root.path(),
@@ -9731,12 +9435,7 @@ mod tests {
             verifier,
         )
         .expect("open rotated epoch");
-        assert!(
-            restored
-                .statement_delivery_projections()
-                .expect("active delivery state")
-                .is_empty()
-        );
+        hedging_billing_exact_check!(bool => restored .statement_delivery_projections() .expect("active delivery state") .is_empty());
         assert!(restored.hedge_intents().expect("active intents").is_empty());
         let checkpoint = restored
             .state
@@ -9810,16 +9509,8 @@ mod tests {
             .checkpoint
             .clone();
         assert_eq!(checkpoint.compacted_account_bases.len(), 1);
-        assert_eq!(
-            checkpoint.compacted_account_bases[0]
-                .statement
-                .period_end_unix,
-            second_period_end
-        );
-        assert_eq!(
-            checkpoint.compacted_account_bases[0].statement.statement_id,
-            second_outcome.statement_ids[0]
-        );
+        hedging_billing_exact_check!(eq => checkpoint.compacted_account_bases[0] .statement .period_end_unix, second_period_end);
+        hedging_billing_exact_check!(eq => checkpoint.compacted_account_bases[0].statement.statement_id, second_outcome.statement_ids[0]);
     }
 
     #[test]
@@ -9891,15 +9582,7 @@ mod tests {
             .finalize_next_period(&period_close(&reference, first.journal_commitment))
             .expect("close");
         let (next_policy, next_feed_policy) = rotated_policies();
-        assert!(matches!(
-            service.transition_epoch(
-                next_policy,
-                next_feed_policy,
-                vec![0xD8],
-                &TestSigner::transition(),
-            ),
-            Err(HedgingBillingServiceError::UnsettledEpochTransition)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.transition_epoch( next_policy, next_feed_policy, vec![0xD8], &TestSigner::transition(), ), Err(HedgingBillingServiceError::UnsettledEpochTransition) ));
         assert!(verifier.load_latest().expect("witness lookup").is_none());
     }
 
@@ -9911,15 +9594,7 @@ mod tests {
         settle_first_period(&service, &reference);
         let (next_policy, next_feed_policy) = rotated_policies();
         let signer = TestSigner::transition();
-        assert!(matches!(
-            service.transition_epoch(
-                next_policy,
-                next_feed_policy,
-                vec![0; HEDGING_BILLING_CONSENSUS_PROOF_MAX_BYTES_V1 + 1],
-                &signer,
-            ),
-            Err(HedgingBillingServiceError::InvalidEpochTransition)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.transition_epoch( next_policy, next_feed_policy, vec![0; HEDGING_BILLING_CONSENSUS_PROOF_MAX_BYTES_V1 + 1], &signer, ), Err(HedgingBillingServiceError::InvalidEpochTransition) ));
         assert_eq!(signer.sign_calls.load(Ordering::Relaxed), 0);
         assert_eq!(verifier.transition_calls.load(Ordering::Relaxed), 0);
         assert!(verifier.load_latest().expect("witness lookup").is_none());
@@ -9973,15 +9648,7 @@ mod tests {
             verifier,
         )
         .expect("recover exact sealed transition checkpoint");
-        assert_eq!(
-            restored
-                .state
-                .lock()
-                .expect("service state")
-                .checkpoint
-                .epoch_sequence,
-            1
-        );
+        hedging_billing_exact_check!(eq => restored .state .lock() .expect("service state") .checkpoint .epoch_sequence, 1);
     }
 
     #[test]
@@ -10006,35 +9673,13 @@ mod tests {
                 .expect("epoch witness state");
             records.get_mut(&1).expect("epoch witness").checkpoint_bytes[0] ^= 0x80;
         }
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy.clone(),
-                next_feed_policy.clone(),
-                verifier.clone(),
-                publisher.clone(),
-                acknowledgement_authority.clone(),
-                verifier.clone(),
-            ),
-            Err(HedgingBillingServiceError::InvalidEpochWitness)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy.clone(), next_feed_policy.clone(), verifier.clone(), publisher.clone(), acknowledgement_authority.clone(), verifier.clone(), ), Err(HedgingBillingServiceError::InvalidEpochWitness) ));
         verifier
             .witness_records
             .lock()
             .expect("epoch witness state")
             .clear();
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy,
-                next_feed_policy,
-                verifier.clone(),
-                publisher,
-                acknowledgement_authority,
-                verifier,
-            ),
-            Err(HedgingBillingServiceError::EpochWitnessRollback)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy, next_feed_policy, verifier.clone(), publisher, acknowledgement_authority, verifier, ), Err(HedgingBillingServiceError::EpochWitnessRollback) ));
     }
 
     #[test]
@@ -10062,25 +9707,12 @@ mod tests {
         let bytes = record
             .to_canonical_bytes(next_policy.checkpoint_max_bytes)
             .expect("canonical witness bytes");
-        assert_eq!(
-            HedgingBillingEpochWitnessRecordV1::from_canonical_bytes(
-                &bytes,
-                next_policy.checkpoint_max_bytes,
-            )
-            .expect("decode canonical witness"),
-            record
-        );
+        hedging_billing_exact_check!(eq => HedgingBillingEpochWitnessRecordV1::from_canonical_bytes( &bytes, next_policy.checkpoint_max_bytes, ) .expect("decode canonical witness"), record);
 
         let mut substituted = record;
         substituted.revision[0] ^= 0x80;
         let substituted_bytes = norito::to_bytes(&substituted).expect("substituted bytes");
-        assert!(matches!(
-            HedgingBillingEpochWitnessRecordV1::from_canonical_bytes(
-                &substituted_bytes,
-                next_policy.checkpoint_max_bytes,
-            ),
-            Err(HedgingBillingServiceError::InvalidEpochWitness)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingEpochWitnessRecordV1::from_canonical_bytes( &substituted_bytes, next_policy.checkpoint_max_bytes, ), Err(HedgingBillingServiceError::InvalidEpochWitness) ));
     }
 
     #[test]
@@ -10135,18 +9767,7 @@ mod tests {
             );
         drop(restored);
 
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy,
-                next_feed_policy,
-                verifier.clone(),
-                publisher,
-                acknowledgement_authority,
-                verifier,
-            ),
-            Err(HedgingBillingServiceError::InvalidEpochWitness)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy, next_feed_policy, verifier.clone(), publisher, acknowledgement_authority, verifier, ), Err(HedgingBillingServiceError::InvalidEpochWitness) ));
     }
 
     #[test]
@@ -10175,18 +9796,7 @@ mod tests {
             skipped.revision = epoch_witness_record_revision(&skipped);
             records.insert(2, skipped);
         }
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy.clone(),
-                next_feed_policy.clone(),
-                verifier.clone(),
-                publisher.clone(),
-                acknowledgement_authority.clone(),
-                verifier.clone(),
-            ),
-            Err(HedgingBillingServiceError::InvalidEpochWitness)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy.clone(), next_feed_policy.clone(), verifier.clone(), publisher.clone(), acknowledgement_authority.clone(), verifier.clone(), ), Err(HedgingBillingServiceError::InvalidEpochWitness) ));
 
         verifier
             .witness_records
@@ -10196,18 +9806,7 @@ mod tests {
         verifier
             .witness_fork_on_epoch_lookup
             .store(true, Ordering::Relaxed);
-        assert!(matches!(
-            HedgingBillingService::new(
-                root.path(),
-                next_policy,
-                next_feed_policy,
-                verifier.clone(),
-                publisher,
-                acknowledgement_authority,
-                verifier,
-            ),
-            Err(HedgingBillingServiceError::EpochWitnessFork)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::new( root.path(), next_policy, next_feed_policy, verifier.clone(), publisher, acknowledgement_authority, verifier, ), Err(HedgingBillingServiceError::EpochWitnessFork) ));
     }
 
     #[test]
@@ -10216,19 +9815,8 @@ mod tests {
         let (service, _feed_policy, _reference, verifier, _publisher, _ack_authority) =
             ready_service(root.path());
         verifier.reject_pages.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            service.ingest_finalized_page(&page(vec![event(1, "storage:event:1", "10")])),
-            Err(HedgingBillingServiceError::External(
-                HedgingBillingExternalError::Rejected
-            ))
-        ));
-        assert_eq!(
-            service.query_position().expect("durable position"),
-            HedgingBillingQueryPositionV1 {
-                next_sequence: 1,
-                journal_commitment: None,
-            }
-        );
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&page(vec![event(1, "storage:event:1", "10")])), Err(HedgingBillingServiceError::External( HedgingBillingExternalError::Rejected )) ));
+        hedging_billing_exact_check!(eq => service.query_position().expect("durable position"), HedgingBillingQueryPositionV1 { next_sequence: 1, journal_commitment: None, });
     }
 
     #[test]
@@ -10244,17 +9832,8 @@ mod tests {
         reordered_event.block_height = 9;
         reordered_event.block_hash = [9; 32];
         let reordered = page(vec![reordered_event]);
-        assert!(matches!(
-            service.ingest_finalized_page(&reordered),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
-        assert_eq!(
-            service.query_position().expect("unchanged position"),
-            HedgingBillingQueryPositionV1 {
-                next_sequence: 2,
-                journal_commitment: Some(first.journal_commitment),
-            }
-        );
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&reordered), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
+        hedging_billing_exact_check!(eq => service.query_position().expect("unchanged position"), HedgingBillingQueryPositionV1 { next_sequence: 2, journal_commitment: Some(first.journal_commitment), });
     }
 
     #[test]
@@ -10276,17 +9855,11 @@ mod tests {
             .checkpoint
             .statements[0]
             .clone();
-        assert_eq!(
-            injected.state,
-            StoredStatementDeliveryStateV1::ReadyForSigning
-        );
+        hedging_billing_exact_check!(eq => injected.state, StoredStatementDeliveryStateV1::ReadyForSigning);
         let mut poisoned =
             HedgingBillingCheckpointV1::empty(&service_policy()).expect("empty checkpoint");
         poisoned.statements.push(injected);
-        assert!(matches!(
-            poisoned.validate(&service_policy(), &feed_policy),
-            Err(HedgingBillingServiceError::InvalidCheckpoint)
-        ));
+        hedging_billing_exact_check!(bool => matches!( poisoned.validate(&service_policy(), &feed_policy), Err(HedgingBillingServiceError::InvalidCheckpoint) ));
     }
 
     #[test]
@@ -10302,18 +9875,10 @@ mod tests {
         service
             .ingest_finalized_page(&second)
             .expect("ingest second peer page");
-        assert_eq!(
-            service
-                .ingest_finalized_page(&first)
-                .expect("old exact cross-peer replay"),
-            HedgingBillingIngestOutcomeV1::Replay { next_sequence: 3 }
-        );
+        hedging_billing_exact_check!(eq => service .ingest_finalized_page(&first) .expect("old exact cross-peer replay"), HedgingBillingIngestOutcomeV1::Replay { next_sequence: 3 });
 
         let forged = page(vec![event(1, "storage:event:1", "11")]);
-        assert!(matches!(
-            service.ingest_finalized_page(&forged),
-            Err(HedgingBillingServiceError::FinalizedEventEquivocation)
-        ));
+        hedging_billing_exact_check!(bool => matches!( service.ingest_finalized_page(&forged), Err(HedgingBillingServiceError::FinalizedEventEquivocation) ));
     }
 
     #[test]
@@ -10328,23 +9893,9 @@ mod tests {
             .expect("finalize");
         let signer = TestSigner::valid();
         signer.corrupt.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            service.sign_next_statement(&signer),
-            Err(HedgingBillingServiceError::InvalidSignedStatement)
-        ));
-        assert_eq!(
-            service
-                .statement_delivery_projections()
-                .expect("projection")[0]
-                .status,
-            BillingStatementDeliveryStatusV1::ReadyForSigning
-        );
-        assert!(
-            service
-                .publish_next_statement()
-                .expect("no publishable work")
-                .is_none()
-        );
+        hedging_billing_exact_check!(bool => matches!( service.sign_next_statement(&signer), Err(HedgingBillingServiceError::InvalidSignedStatement) ));
+        hedging_billing_exact_check!(eq => service .statement_delivery_projections() .expect("projection")[0] .status, BillingStatementDeliveryStatusV1::ReadyForSigning);
+        hedging_billing_exact_check!(bool => service .publish_next_statement() .expect("no publishable work") .is_none());
     }
 
     #[test]
@@ -10361,19 +9912,8 @@ mod tests {
             .sign_next_statement(&TestSigner::valid())
             .expect("sign");
         publisher.ambiguous_once.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            service.publish_next_statement(),
-            Err(HedgingBillingServiceError::External(
-                HedgingBillingExternalError::Ambiguous
-            ))
-        ));
-        assert_eq!(
-            service
-                .statement_delivery_projections()
-                .expect("projection")[0]
-                .status,
-            BillingStatementDeliveryStatusV1::PublicationAmbiguous
-        );
+        hedging_billing_exact_check!(bool => matches!( service.publish_next_statement(), Err(HedgingBillingServiceError::External( HedgingBillingExternalError::Ambiguous )) ));
+        hedging_billing_exact_check!(eq => service .statement_delivery_projections() .expect("projection")[0] .status, BillingStatementDeliveryStatusV1::PublicationAmbiguous);
         let receipt = service
             .reconcile_ambiguous_publication(outcome.statement_ids[0])
             .expect("reconcile")
@@ -10410,18 +9950,8 @@ mod tests {
             record.state = StoredStatementDeliveryStateV1::ReadyForPublication;
             record.publication_receipt = None;
         }
-        assert_eq!(
-            service
-                .publish_next_statement()
-                .expect("authoritative preflight lookup")
-                .expect("reconciled receipt"),
-            receipt
-        );
-        assert_eq!(
-            publisher.publish_calls.load(Ordering::Relaxed),
-            1,
-            "authoritative lookup must prevent a second external write"
-        );
+        hedging_billing_exact_check!(eq => service .publish_next_statement() .expect("authoritative preflight lookup") .expect("reconciled receipt"), receipt);
+        hedging_billing_exact_check!(eq => publisher.publish_calls.load(Ordering::Relaxed), 1, "authoritative lookup must prevent a second external write");
     }
 
     #[test]
@@ -10487,19 +10017,8 @@ mod tests {
             verifier,
         )
         .expect("authoritative startup reconciliation");
-        assert_eq!(
-            restored
-                .statement_delivery_projections()
-                .expect("delivery projection")[0]
-                .status,
-            BillingStatementDeliveryStatusV1::Acknowledged
-        );
-        assert_eq!(
-            restored
-                .published_statement(outcome.statement_ids[0])
-                .expect("recovered published statement"),
-            signed
-        );
+        hedging_billing_exact_check!(eq => restored .statement_delivery_projections() .expect("delivery projection")[0] .status, BillingStatementDeliveryStatusV1::Acknowledged);
+        hedging_billing_exact_check!(eq => restored .published_statement(outcome.statement_ids[0]) .expect("recovered published statement"), signed);
     }
 
     #[derive(Debug)]
@@ -10651,12 +10170,7 @@ mod tests {
             .expect("explicit authorized submission");
         assert_eq!(receipt.intent_id, intent.intent_id);
         assert_eq!(adapter.submit_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            service
-                .submit_authorized_hedge_intent(&execution_policy(), &authorization, &adapter)
-                .expect("idempotent authoritative lookup"),
-            receipt
-        );
+        hedging_billing_exact_check!(eq => service .submit_authorized_hedge_intent(&execution_policy(), &authorization, &adapter) .expect("idempotent authoritative lookup"), receipt);
         assert_eq!(adapter.submit_calls.load(Ordering::Relaxed), 1);
     }
 
@@ -10678,10 +10192,7 @@ mod tests {
         let owner = primary_account_bytes();
         let other_owner = account_bytes(0x92);
         let intermediate_anchor = service.api_projection_anchor().expect("projection anchor");
-        assert_eq!(
-            intermediate_anchor.retention_scope,
-            HedgingBillingRetentionScopeV1::ActiveEpochOnly
-        );
+        hedging_billing_exact_check!(eq => intermediate_anchor.retention_scope, HedgingBillingRetentionScopeV1::ActiveEpochOnly);
 
         let intermediate_page = service
             .api_list_statements(&BillingStatementListRequestV1 {
@@ -10691,10 +10202,7 @@ mod tests {
                 expected_checkpoint_fingerprint: intermediate_anchor.checkpoint_fingerprint,
             })
             .expect("owner terminal projection");
-        assert!(
-            intermediate_page.items.is_empty(),
-            "signing/publication intermediate state must not be exposed"
-        );
+        hedging_billing_exact_check!(bool => intermediate_page.items.is_empty(), "signing/publication intermediate state must not be exposed");
         let intermediate_get = service
             .api_published_statement(&BillingPublishedStatementRequestV1 {
                 owner_account_id: owner.clone(),
@@ -10702,10 +10210,7 @@ mod tests {
                 expected_checkpoint_fingerprint: intermediate_anchor.checkpoint_fingerprint,
             })
             .expect_err("unpublished statement remains unavailable");
-        assert_eq!(
-            intermediate_get,
-            HedgingBillingRuntimeApiErrorV1::StatementUnavailableToOwner
-        );
+        hedging_billing_exact_check!(eq => intermediate_get, HedgingBillingRuntimeApiErrorV1::StatementUnavailableToOwner);
 
         service
             .sign_next_statement(&TestSigner::valid())
@@ -10745,14 +10250,8 @@ mod tests {
             .expect("published owner page");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].statement_id, statement_id);
-        assert_eq!(
-            page.items[0].status,
-            BillingStatementOwnerStatusV1::Published
-        );
-        assert_eq!(
-            page.items[0].signed_statement_digest,
-            receipt.signed_statement_digest
-        );
+        hedging_billing_exact_check!(eq => page.items[0].status, BillingStatementOwnerStatusV1::Published);
+        hedging_billing_exact_check!(eq => page.items[0].signed_statement_digest, receipt.signed_statement_digest);
         assert!(page.next_cursor.is_none());
         let after_page = service
             .api_list_statements(&BillingStatementListRequestV1 {
@@ -10762,42 +10261,10 @@ mod tests {
             .expect("exclusive statement cursor");
         assert!(after_page.items.is_empty());
 
-        assert_eq!(
-            service
-                .api_list_statements(&BillingStatementListRequestV1 {
-                    limit: 0,
-                    ..list_request.clone()
-                })
-                .expect_err("zero page bound"),
-            HedgingBillingRuntimeApiErrorV1::InvalidRequest
-        );
-        assert_eq!(
-            service
-                .api_list_statements(&BillingStatementListRequestV1 {
-                    owner_account_id: b"account-1".to_vec(),
-                    ..list_request.clone()
-                })
-                .expect_err("non-I105 owner bytes"),
-            HedgingBillingRuntimeApiErrorV1::InvalidRequest
-        );
-        assert_eq!(
-            service
-                .api_list_statements(&BillingStatementListRequestV1 {
-                    limit: HEDGING_BILLING_RUNTIME_API_MAX_PAGE_ITEMS_V1 + 1,
-                    ..list_request.clone()
-                })
-                .expect_err("oversized page bound"),
-            HedgingBillingRuntimeApiErrorV1::InvalidRequest
-        );
-        assert_eq!(
-            service
-                .api_list_statements(&BillingStatementListRequestV1 {
-                    expected_checkpoint_fingerprint: intermediate_anchor.checkpoint_fingerprint,
-                    ..list_request.clone()
-                })
-                .expect_err("stale checkpoint anchor"),
-            HedgingBillingRuntimeApiErrorV1::ProjectionChanged
-        );
+        hedging_billing_exact_check!(eq => service .api_list_statements(&BillingStatementListRequestV1 { limit: 0, ..list_request.clone() }) .expect_err("zero page bound"), HedgingBillingRuntimeApiErrorV1::InvalidRequest);
+        hedging_billing_exact_check!(eq => service .api_list_statements(&BillingStatementListRequestV1 { owner_account_id: b"account-1".to_vec(), ..list_request.clone() }) .expect_err("non-I105 owner bytes"), HedgingBillingRuntimeApiErrorV1::InvalidRequest);
+        hedging_billing_exact_check!(eq => service .api_list_statements(&BillingStatementListRequestV1 { limit: HEDGING_BILLING_RUNTIME_API_MAX_PAGE_ITEMS_V1 + 1, ..list_request.clone() }) .expect_err("oversized page bound"), HedgingBillingRuntimeApiErrorV1::InvalidRequest);
+        hedging_billing_exact_check!(eq => service .api_list_statements(&BillingStatementListRequestV1 { expected_checkpoint_fingerprint: intermediate_anchor.checkpoint_fingerprint, ..list_request.clone() }) .expect_err("stale checkpoint anchor"), HedgingBillingRuntimeApiErrorV1::ProjectionChanged);
 
         let wrong_owner_error = service
             .api_published_statement(&BillingPublishedStatementRequestV1 {
@@ -10814,10 +10281,7 @@ mod tests {
             })
             .expect_err("unknown statement");
         assert_eq!(wrong_owner_error, unknown_error);
-        assert_eq!(
-            unknown_error,
-            HedgingBillingRuntimeApiErrorV1::StatementUnavailableToOwner
-        );
+        hedging_billing_exact_check!(eq => unknown_error, HedgingBillingRuntimeApiErrorV1::StatementUnavailableToOwner);
 
         let mut acknowledgement_request = BillingStatementAcknowledgementRequestV1 {
             expected_checkpoint_fingerprint: published_anchor.checkpoint_fingerprint,
@@ -10829,98 +10293,42 @@ mod tests {
         let mut oversized_proof = acknowledgement_request.clone();
         oversized_proof.authentication_proof =
             vec![0xAC; BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 + 1];
-        assert_eq!(
-            service
-                .api_acknowledge_statement(
-                    &oversized_proof,
-                    receipt.published_at_unix.saturating_add(1),
-                )
-                .expect_err("oversized proof"),
-            HedgingBillingRuntimeApiErrorV1::InvalidRequest
-        );
+        hedging_billing_exact_check!(eq => service .api_acknowledge_statement( &oversized_proof, receipt.published_at_unix.saturating_add(1), ) .expect_err("oversized proof"), HedgingBillingRuntimeApiErrorV1::InvalidRequest);
         let response = service
             .api_acknowledge_statement(&acknowledgement_request, receipt.published_at_unix + 1)
             .expect("durable owner acknowledgement");
         assert_eq!(response.acknowledgement.statement_id, statement_id);
-        assert_eq!(
-            response.acknowledgement.request_binding_digest,
-            billing_statement_acknowledgement_request_digest_v1(
-                acknowledgement_request.statement_id,
-                &acknowledgement_request.owner_account_id,
-                acknowledgement_request.request_nonce,
-            )
-            .expect("domain-separated request binding")
-        );
-        assert!(
-            !format!("{response:?}").contains("authentication_proof"),
-            "acknowledgement responses must never return raw authentication proof"
-        );
+        hedging_billing_exact_check!(eq => response.acknowledgement.request_binding_digest, billing_statement_acknowledgement_request_digest_v1( acknowledgement_request.statement_id, &acknowledgement_request.owner_account_id, acknowledgement_request.request_nonce, ) .expect("domain-separated request binding"));
+        hedging_billing_exact_check!(bool => !format!("{response:?}").contains("authentication_proof"), "acknowledgement responses must never return raw authentication proof");
         let durable_acknowledgement = ack_authority
             .lookup(statement_id)
             .expect("authoritative acknowledgement lookup")
             .expect("durable acknowledgement");
         let durable_debug = format!("{durable_acknowledgement:?}");
         assert!(durable_debug.contains("[REDACTED]"));
-        assert!(
-            !durable_debug.contains("[172]"),
-            "durable acknowledgement Debug must not expose proof bytes"
-        );
+        hedging_billing_exact_check!(bool => !durable_debug.contains("[172]"), "durable acknowledgement Debug must not expose proof bytes");
 
-        assert_eq!(
-            service
-                .api_acknowledge_statement(&acknowledgement_request, receipt.published_at_unix + 2,)
-                .expect_err("stale acknowledgement replay anchor"),
-            HedgingBillingRuntimeApiErrorV1::ProjectionChanged
-        );
+        hedging_billing_exact_check!(eq => service .api_acknowledge_statement(&acknowledgement_request, receipt.published_at_unix + 2,) .expect_err("stale acknowledgement replay anchor"), HedgingBillingRuntimeApiErrorV1::ProjectionChanged);
         acknowledgement_request.expected_checkpoint_fingerprint =
             response.anchor.checkpoint_fingerprint;
-        assert_eq!(
-            service
-                .api_acknowledge_statement(&acknowledgement_request, receipt.published_at_unix + 2,)
-                .expect("idempotent acknowledgement replay")
-                .acknowledgement,
-            response.acknowledgement
-        );
+        hedging_billing_exact_check!(eq => service .api_acknowledge_statement(&acknowledgement_request, receipt.published_at_unix + 2,) .expect("idempotent acknowledgement replay") .acknowledgement, response.acknowledgement);
         let current_anchor = service.api_projection_anchor().expect("current anchor");
         let mut conflict = acknowledgement_request.clone();
         conflict.expected_checkpoint_fingerprint = current_anchor.checkpoint_fingerprint;
         conflict.request_nonce = [0x92; 32];
-        assert_eq!(
-            service
-                .api_acknowledge_statement(&conflict, receipt.published_at_unix + 3)
-                .expect_err("conflicting acknowledgement replay"),
-            HedgingBillingRuntimeApiErrorV1::AcknowledgementConflict
-        );
+        hedging_billing_exact_check!(eq => service .api_acknowledge_statement(&conflict, receipt.published_at_unix + 3) .expect_err("conflicting acknowledgement replay"), HedgingBillingRuntimeApiErrorV1::AcknowledgementConflict);
         let mut proof_conflict = acknowledgement_request;
         proof_conflict.expected_checkpoint_fingerprint = current_anchor.checkpoint_fingerprint;
         proof_conflict.authentication_proof = vec![0xAD];
-        assert_eq!(
-            billing_statement_acknowledgement_request_digest_v1(
-                proof_conflict.statement_id,
-                &proof_conflict.owner_account_id,
-                proof_conflict.request_nonce,
-            )
-            .expect("proof-independent authentication challenge"),
-            response.acknowledgement.request_binding_digest
-        );
-        assert_eq!(
-            service
-                .api_acknowledge_statement(&proof_conflict, receipt.published_at_unix + 3)
-                .expect_err("invalid retry authentication proof"),
-            HedgingBillingRuntimeApiErrorV1::InvalidRequest
-        );
+        hedging_billing_exact_check!(eq => billing_statement_acknowledgement_request_digest_v1( proof_conflict.statement_id, &proof_conflict.owner_account_id, proof_conflict.request_nonce, ) .expect("proof-independent authentication challenge"), response.acknowledgement.request_binding_digest);
+        hedging_billing_exact_check!(eq => service .api_acknowledge_statement(&proof_conflict, receipt.published_at_unix + 3) .expect_err("invalid retry authentication proof"), HedgingBillingRuntimeApiErrorV1::InvalidRequest);
     }
 
     include!("hedging_billing_service/freshness_api_tests.rs");
+    include!("hedging_billing_service/replay_digest_tests.rs");
 
     #[test]
     fn automatic_hedge_execution_is_unconditionally_rejected() {
-        assert!(matches!(
-            HedgingBillingService::validate_execution_adapter(
-                &execution_policy(),
-                &AutoExecutionAdapter,
-            ),
-            Err(HedgingBillingServiceError::AutomaticHedgeExecutionForbidden)
-        ));
+        hedging_billing_exact_check!(bool => matches!( HedgingBillingService::validate_execution_adapter( &execution_policy(), &AutoExecutionAdapter, ), Err(HedgingBillingServiceError::AutomaticHedgeExecutionForbidden) ));
     }
 }

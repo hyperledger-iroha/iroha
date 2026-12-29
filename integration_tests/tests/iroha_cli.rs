@@ -440,6 +440,281 @@ async fn run_soracloud_command(
     Ok(tokio_output_with_timeout(&mut command, timeout).await?)
 }
 
+async fn run_soracloud_flag_command(
+    cwd: &Path,
+    config: &ProgramConfig,
+    subcommand: &str,
+    arguments: &[(&str, &str)],
+) -> eyre::Result<std::process::Output> {
+    let mut args = Vec::with_capacity(arguments.len().saturating_mul(2).saturating_add(1));
+    args.push(subcommand);
+    for (flag, value) in arguments {
+        args.extend([*flag, *value]);
+    }
+    run_soracloud_command(cwd, config, &args).await
+}
+
+fn soracloud_agent_command(
+    cwd: &Path,
+    config: &ProgramConfig,
+    subcommand: &str,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program());
+    command
+        .current_dir(cwd)
+        .arg("soracloud")
+        .arg("agent")
+        .arg(subcommand)
+        .envs(config.envs());
+    command
+}
+
+async fn run_soracloud_agent_command(
+    cwd: &Path,
+    config: &ProgramConfig,
+    subcommand: &str,
+    arguments: &[(&str, &str)],
+) -> eyre::Result<std::process::Output> {
+    let mut command = soracloud_agent_command(cwd, config, subcommand);
+    for (flag, value) in arguments {
+        command.arg(flag).arg(value);
+    }
+    Ok(command.bounded_output().await?)
+}
+
+async fn run_soracloud_service_command(
+    cwd: &Path,
+    config: &ProgramConfig,
+    subcommand: &str,
+    arguments: &[(&str, &str)],
+) -> eyre::Result<std::process::Output> {
+    let mut command = tokio::process::Command::new(program());
+    command
+        .current_dir(cwd)
+        .arg("soracloud")
+        .arg("service")
+        .arg(subcommand)
+        .envs(config.envs());
+    for (flag, value) in arguments {
+        command.arg(flag).arg(value);
+    }
+    Ok(command.bounded_output().await?)
+}
+
+fn assert_soracloud_command_succeeded(label: &str, output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed with status {} and stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn soracloud_json(output: &std::process::Output, context: &str) -> Value {
+    json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{context}: {error}"))
+}
+
+fn json_u64_field(value: &Value, field: &str) -> Option<u64> {
+    value.get(field).and_then(Value::as_u64)
+}
+
+fn json_tag_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value
+        .get(field)
+        .and_then(|tagged| tagged_enum_label(tagged, field))
+}
+
+fn json_nested_u64(value: &Value, object: &str, field: &str) -> Option<u64> {
+    value
+        .get(object)
+        .and_then(Value::as_object)
+        .and_then(|nested| nested.get(field))
+        .and_then(Value::as_u64)
+}
+
+fn json_nested_str<'a>(value: &'a Value, object: &str, field: &str) -> Option<&'a str> {
+    value
+        .get(object)
+        .and_then(Value::as_object)
+        .and_then(|nested| nested.get(field))
+        .and_then(Value::as_str)
+}
+
+fn json_nested_tag<'a>(value: &'a Value, object: &str, field: &str) -> Option<&'a str> {
+    value
+        .get(object)
+        .and_then(Value::as_object)
+        .and_then(|nested| nested.get(field))
+        .and_then(|tagged| tagged_enum_label(tagged, field))
+}
+
+struct LiveModelCli<'a> {
+    cwd: &'a Path,
+    config: &'a ProgramConfig,
+    service_name: &'a str,
+    model_name: &'a str,
+    dataset_ref: &'a str,
+    torii_url: &'a str,
+}
+
+struct ModelVersionCase<'a> {
+    revision: &'a str,
+    job_id: &'a str,
+    weight_version: &'a str,
+    parent_version: Option<&'a str>,
+    compute_budget_units: u64,
+    verify_training_status: bool,
+}
+
+impl LiveModelCli<'_> {
+    async fn run(&self, args: &[&str]) -> eyre::Result<std::process::Output> {
+        run_soracloud_command(self.cwd, self.config, args).await
+    }
+
+    async fn provision_version(&self, case: ModelVersionCase<'_>) -> eyre::Result<()> {
+        let compute_budget = case.compute_budget_units.to_string();
+        let start = self
+            .run(&[
+                "training-job-start",
+                "--service-name",
+                self.service_name,
+                "--model-name",
+                self.model_name,
+                "--job-id",
+                case.job_id,
+                "--worker-group-size",
+                "2",
+                "--target-steps",
+                "4",
+                "--checkpoint-interval-steps",
+                "2",
+                "--max-retries",
+                "2",
+                "--step-compute-units",
+                "25",
+                "--compute-budget-units",
+                compute_budget.as_str(),
+                "--storage-budget-bytes",
+                "8192",
+                "--torii-url",
+                self.torii_url,
+            ])
+            .await?;
+        assert_soracloud_command_succeeded("training-job-start", &start);
+
+        for (completed_step, checkpoint_size) in [("2", "1024"), ("4", "1536")] {
+            let metrics_hash =
+                Hash::new(format!("metrics-{}-step-{completed_step}", case.job_id).as_bytes())
+                    .to_string();
+            let checkpoint = self
+                .run(&[
+                    "training-job-checkpoint",
+                    "--service-name",
+                    self.service_name,
+                    "--job-id",
+                    case.job_id,
+                    "--completed-step",
+                    completed_step,
+                    "--checkpoint-size-bytes",
+                    checkpoint_size,
+                    "--metrics-hash",
+                    metrics_hash.as_str(),
+                    "--torii-url",
+                    self.torii_url,
+                ])
+                .await?;
+            assert_soracloud_command_succeeded("training-job-checkpoint", &checkpoint);
+        }
+
+        if case.verify_training_status {
+            let status = self
+                .run(&[
+                    "training-job-status",
+                    "--service-name",
+                    self.service_name,
+                    "--job-id",
+                    case.job_id,
+                    "--torii-url",
+                    self.torii_url,
+                ])
+                .await?;
+            assert_soracloud_command_succeeded("training-job-status", &status);
+            let payload = soracloud_json(&status, "training-job-status JSON payload");
+            let job = payload
+                .get("job")
+                .and_then(Value::as_object)
+                .expect("training status job object");
+            assert_eq!(job.get("job_id").and_then(Value::as_str), Some(case.job_id));
+            assert_eq!(job.get("completed_steps").and_then(Value::as_u64), Some(4));
+        }
+
+        let weight_artifact_hash =
+            Hash::new(format!("weight-artifact-{}", case.revision).as_bytes()).to_string();
+        let training_config_hash =
+            Hash::new(format!("training-config-{}", case.revision).as_bytes()).to_string();
+        let reproducibility_hash =
+            Hash::new(format!("repro-{}", case.revision).as_bytes()).to_string();
+        let attestation_hash =
+            Hash::new(format!("attestation-{}", case.revision).as_bytes()).to_string();
+        let artifact = self
+            .run(&[
+                "model-artifact-register",
+                "--service-name",
+                self.service_name,
+                "--model-name",
+                self.model_name,
+                "--training-job-id",
+                case.job_id,
+                "--weight-artifact-hash",
+                weight_artifact_hash.as_str(),
+                "--dataset-ref",
+                self.dataset_ref,
+                "--training-config-hash",
+                training_config_hash.as_str(),
+                "--reproducibility-hash",
+                reproducibility_hash.as_str(),
+                "--provenance-attestation-hash",
+                attestation_hash.as_str(),
+                "--torii-url",
+                self.torii_url,
+            ])
+            .await?;
+        assert_soracloud_command_succeeded("model-artifact-register", &artifact);
+
+        let mut weight_args = vec![
+            "model-weight-register",
+            "--service-name",
+            self.service_name,
+            "--model-name",
+            self.model_name,
+            "--weight-version",
+            case.weight_version,
+            "--training-job-id",
+            case.job_id,
+        ];
+        if let Some(parent_version) = case.parent_version {
+            weight_args.extend(["--parent-version", parent_version]);
+        }
+        weight_args.extend([
+            "--weight-artifact-hash",
+            weight_artifact_hash.as_str(),
+            "--dataset-ref",
+            self.dataset_ref,
+            "--training-config-hash",
+            training_config_hash.as_str(),
+            "--reproducibility-hash",
+            reproducibility_hash.as_str(),
+            "--provenance-attestation-hash",
+            attestation_hash.as_str(),
+            "--torii-url",
+            self.torii_url,
+        ]);
+        let weight = self.run(&weight_args).await?;
+        assert_soracloud_command_succeeded("model-weight-register", &weight);
+        Ok(())
+    }
+}
+
 async fn wait_for_soracloud_json_command(
     cwd: &Path,
     config: &ProgramConfig,
@@ -919,40 +1194,28 @@ async fn advertise_soracloud_model_host(
         .saturating_add(600_000)
         .min(u128::from(u64::MAX)) as u64;
     let heartbeat_expires_at_ms = heartbeat_expires_at_ms.to_string();
-    let advertise = run_soracloud_command(
+    let advertise = run_soracloud_flag_command(
         cwd,
         &validator_config,
+        "model-host-advertise",
         &[
-            "model-host-advertise",
-            "--peer-id",
-            peer_id.as_str(),
-            "--backends",
-            "transformers",
-            "--formats",
-            "safetensors",
-            "--max-model-bytes",
-            "2147483648",
-            "--max-disk-cache-bytes",
-            "8589934592",
-            "--max-ram-bytes",
-            "8589934592",
-            "--max-concurrent-resident-models",
-            "4",
-            "--host-class",
-            "cpu.small",
-            "--heartbeat-expires-at-ms",
-            heartbeat_expires_at_ms.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--peer-id", peer_id.as_str()),
+            ("--backends", "transformers"),
+            ("--formats", "safetensors"),
+            ("--max-model-bytes", "2147483648"),
+            ("--max-disk-cache-bytes", "8589934592"),
+            ("--max-ram-bytes", "8589934592"),
+            ("--max-concurrent-resident-models", "4"),
+            ("--host-class", "cpu.small"),
+            (
+                "--heartbeat-expires-at-ms",
+                heartbeat_expires_at_ms.as_str(),
+            ),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        advertise.status.success(),
-        "model-host-advertise failed with status {} and stderr: {}",
-        advertise.status,
-        String::from_utf8_lossy(&advertise.stderr)
-    );
+    assert_soracloud_command_succeeded("model-host-advertise", &advertise);
 
     Ok(())
 }
@@ -971,8 +1234,155 @@ fn assert_requires_torii_url(output: &std::process::Output) {
     );
 }
 
+fn owned_command(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+async fn assert_commands_require_torii_url(
+    dir: &Path,
+    config: &ProgramConfig,
+    commands: &[Vec<String>],
+) -> eyre::Result<()> {
+    for command in commands {
+        let args = command.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = run_soracloud_command(dir, config, &args).await?;
+        assert_requires_torii_url(&output);
+    }
+    Ok(())
+}
+
+async fn write_soracloud_manifest(
+    path: &Path,
+    manifest: &AgentApartmentManifestV1,
+) -> eyre::Result<()> {
+    tokio::fs::write(
+        path,
+        norito::json::to_vec_pretty(manifest).expect("encode apartment manifest"),
+    )
+    .await?;
+    Ok(())
+}
+
+fn agent_mailbox_manifests(
+    sender_capabilities: &[&str],
+) -> eyre::Result<(AgentApartmentManifestV1, AgentApartmentManifestV1)> {
+    let mut sender: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
+        soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
+    )?)?;
+    for capability in sender_capabilities {
+        let capability = capability.parse().expect("valid capability");
+        if !sender.policy_capabilities.contains(&capability) {
+            sender.policy_capabilities.push(capability);
+        }
+    }
+    sender
+        .validate()
+        .expect("sender manifest should remain valid");
+
+    let mut recipient = sender.clone();
+    recipient.apartment_name = "worker_agent".parse().expect("valid apartment name");
+    recipient
+        .policy_capabilities
+        .retain(|capability| capability.as_ref() != "agent.mailbox.send");
+    recipient
+        .policy_capabilities
+        .push("agent.mailbox.receive".parse().expect("valid capability"));
+    recipient
+        .validate()
+        .expect("recipient manifest should remain valid");
+    Ok((sender, recipient))
+}
+
+async fn write_agent_mailbox_manifests(
+    dir: &Path,
+    sender: &AgentApartmentManifestV1,
+    recipient: &AgentApartmentManifestV1,
+) -> eyre::Result<(PathBuf, PathBuf)> {
+    let sender_path = dir.join("sender_agent_manifest.json");
+    let recipient_path = dir.join("recipient_agent_manifest.json");
+    write_soracloud_manifest(&sender_path, sender).await?;
+    write_soracloud_manifest(&recipient_path, recipient).await?;
+    Ok((sender_path, recipient_path))
+}
+
+async fn write_program_config(dir: &Path, config: &ProgramConfig) -> eyre::Result<()> {
+    tokio::fs::write(
+        dir.join("client.toml"),
+        toml::to_string(&config.toml())?.as_bytes(),
+    )
+    .await?;
+    Ok(())
+}
+
+struct LiveSoracloudCli {
+    network: sandbox::SerializedNetwork,
+    config: ProgramConfig,
+    dir: tempfile::TempDir,
+}
+
+fn soracloud_network_builder(npos: bool, allow_live_hf_signing: bool) -> NetworkBuilder {
+    let builder = NetworkBuilder::new()
+        .with_min_peers(4)
+        .with_config_layer(move |layer| {
+            layer
+                .write("telemetry_enabled", true)
+                .write("telemetry_profile", "full");
+            if allow_live_hf_signing {
+                layer.write(
+                    ["crypto", "allowed_signing"],
+                    soracloud_live_hf_allowed_signing(),
+                );
+            }
+        });
+    if npos {
+        builder.with_npos_consensus()
+    } else {
+        builder
+    }
+}
+
+async fn start_live_soracloud_cli(
+    builder: NetworkBuilder,
+    test_name: &str,
+) -> eyre::Result<Option<LiveSoracloudCli>> {
+    prepare_iroha_cli_test_environment();
+    let Some(network) = sandbox::start_network_async_or_skip(builder, test_name).await? else {
+        return Ok(None);
+    };
+    let config = ProgramConfig::from(&network.client());
+    let dir = tempfile::tempdir()?;
+    write_program_config(dir.path(), &config).await?;
+    Ok(Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }))
+}
+
 fn tagged_enum_label<'a>(value: &'a Value, tag: &str) -> Option<&'a str> {
     value.as_object()?.get(tag)?.as_str()
+}
+
+fn run_local_ivm_cli(gas_limit: Option<&str>) -> eyre::Result<(std::process::Output, Duration)> {
+    prepare_iroha_cli_test_environment();
+    let dir = tempfile::tempdir()?;
+    let config = local_program_config();
+    std::fs::write(
+        dir.path().join("client.toml"),
+        toml::to_string(&config.toml())?.as_bytes(),
+    )?;
+    let program_path = dir.path().join("hello.to");
+    std::fs::write(&program_path, b"fake-ivm-bytecode")?;
+    let mut command = std::process::Command::new(program_reuse_existing_or_build());
+    command
+        .current_dir(dir.path())
+        .args(["tx", "ivm", "--fee-payer", "authority", "--path"])
+        .arg(program_path);
+    if let Some(gas_limit) = gas_limit {
+        command.args(["--gas-limit", gas_limit]);
+    }
+    let started_at = Instant::now();
+    Ok((command.bounded_output()?, started_at.elapsed()))
 }
 
 #[tokio::test]
@@ -992,11 +1402,7 @@ async fn can_upgrade_executor() -> eyre::Result<()> {
     // Use an explicit client.toml to avoid any env resolution pitfalls
     let config = ProgramConfig::from(&network.client());
     let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
+    write_program_config(dir.path(), &config).await?;
 
     let exit_status = tokio::process::Command::new(program())
         .current_dir(dir.path())
@@ -1029,11 +1435,7 @@ async fn reads_client_toml_by_default() -> eyre::Result<()> {
     let config = ProgramConfig::from(&network.client());
 
     let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
+    write_program_config(dir.path(), &config).await?;
 
     let exit_status = tokio::process::Command::new(program())
         .current_dir(dir.path())
@@ -1051,29 +1453,7 @@ async fn reads_client_toml_by_default() -> eyre::Result<()> {
 
 #[test]
 fn tx_ivm_rejects_missing_gas_limit_without_hanging() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-
-    let dir = tempfile::tempdir()?;
-    let config = local_program_config();
-    std::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )?;
-    let program_path = dir.path().join("hello.to");
-    std::fs::write(&program_path, b"fake-ivm-bytecode")?;
-    let binary = program_reuse_existing_or_build();
-
-    let started_at = Instant::now();
-    let output = std::process::Command::new(binary)
-        .current_dir(dir.path())
-        .arg("tx")
-        .arg("ivm")
-        .arg("--fee-payer")
-        .arg("authority")
-        .arg("--path")
-        .arg(&program_path)
-        .bounded_output()?;
-    let elapsed = started_at.elapsed();
+    let (output, elapsed) = run_local_ivm_cli(None)?;
 
     assert!(
         elapsed < Duration::from_secs(5),
@@ -1101,31 +1481,7 @@ fn tx_ivm_rejects_missing_gas_limit_without_hanging() -> eyre::Result<()> {
 
 #[test]
 fn tx_ivm_accepts_gas_limit_flag_and_skips_local_missing_intent_error() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-
-    let dir = tempfile::tempdir()?;
-    let config = local_program_config();
-    std::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )?;
-    let program_path = dir.path().join("hello.to");
-    std::fs::write(&program_path, b"fake-ivm-bytecode")?;
-    let binary = program_reuse_existing_or_build();
-
-    let started_at = Instant::now();
-    let output = std::process::Command::new(binary)
-        .current_dir(dir.path())
-        .arg("tx")
-        .arg("ivm")
-        .arg("--fee-payer")
-        .arg("authority")
-        .arg("--path")
-        .arg(&program_path)
-        .arg("--gas-limit")
-        .arg("42")
-        .bounded_output()?;
-    let elapsed = started_at.elapsed();
+    let (output, elapsed) = run_local_ivm_cli(Some("42"))?;
 
     assert!(
         elapsed < Duration::from_secs(5),
@@ -1154,21 +1510,12 @@ fn tx_ivm_accepts_gas_limit_flag_and_skips_local_missing_intent_error() -> eyre:
 
 #[tokio::test]
 async fn soracloud_status_uses_live_torii_control_plane() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(true, true),
         stringify!(soracloud_status_uses_live_torii_control_plane),
     )
     .await?
@@ -1176,24 +1523,14 @@ async fn soracloud_status_uses_live_torii_control_plane() -> eyre::Result<()> {
         return Ok(());
     };
 
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
+    let torii_url = network.client().torii_url.to_string();
+    let output = run_soracloud_flag_command(
+        dir.path(),
+        &config,
+        "status",
+        &[("--torii-url", torii_url.as_str())],
     )
     .await?;
-
-    let output = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("status")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
     assert!(
         output.status.success(),
         "CLI exited with status {} and stderr: {}",
@@ -1225,34 +1562,18 @@ async fn soracloud_status_uses_live_torii_control_plane() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, true),
         stringify!(soracloud_mutations_use_live_torii_control_plane),
     )
     .await?
     else {
         return Ok(());
     };
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
 
     let container_fixture = soracloud_fixture("fixtures/soracloud/sora_container_manifest_v1.json");
     let service_fixture = soracloud_fixture("fixtures/soracloud/sora_service_manifest_v1.json");
@@ -1285,29 +1606,20 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
     .await?;
     let torii_url = network.client().torii_url.to_string();
 
-    let deploy = run_soracloud_command(
+    let deploy = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "deploy",
         &[
-            "deploy",
-            "--container",
-            container_path.to_string_lossy().as_ref(),
-            "--service",
-            service_v1_path.to_string_lossy().as_ref(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--container", container_path.to_string_lossy().as_ref()),
+            ("--service", service_v1_path.to_string_lossy().as_ref()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        deploy.status.success(),
-        "deploy failed with status {} and stderr: {}",
-        deploy.status,
-        String::from_utf8_lossy(&deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("deploy", &deploy);
 
-    let deploy_payload: Value =
-        json::from_slice(&deploy.stdout).expect("CLI should emit deploy JSON payload");
+    let deploy_payload = soracloud_json(&deploy, "CLI should emit deploy JSON payload");
     assert_eq!(
         deploy_payload
             .get("current_version")
@@ -1315,29 +1627,20 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
         Some("1.0.0")
     );
 
-    let upgrade = run_soracloud_command(
+    let upgrade = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "upgrade",
         &[
-            "upgrade",
-            "--container",
-            container_path.to_string_lossy().as_ref(),
-            "--service",
-            service_v2_path.to_string_lossy().as_ref(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--container", container_path.to_string_lossy().as_ref()),
+            ("--service", service_v2_path.to_string_lossy().as_ref()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        upgrade.status.success(),
-        "upgrade failed with status {} and stderr: {}",
-        upgrade.status,
-        String::from_utf8_lossy(&upgrade.stderr)
-    );
+    assert_soracloud_command_succeeded("upgrade", &upgrade);
 
-    let upgrade_payload: Value =
-        json::from_slice(&upgrade.stdout).expect("CLI should emit upgrade JSON payload");
+    let upgrade_payload = soracloud_json(&upgrade, "CLI should emit upgrade JSON payload");
     assert_eq!(
         upgrade_payload
             .get("current_version")
@@ -1349,42 +1652,30 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
         .and_then(Value::as_str)
         .expect("upgrade should return rollout_handle");
     assert_eq!(
-        upgrade_payload
-            .get("rollout_stage")
-            .and_then(Value::as_object)
-            .and_then(|stage| stage.get("stage"))
-            .and_then(Value::as_str),
+        json_nested_str(&upgrade_payload, "rollout_stage", "stage"),
         Some("Canary")
     );
 
     let rollout_governance_hash = Hash::new(b"cli-live-rollout-promote").to_string();
-    let rollout = run_soracloud_command(
+    let rollout = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "rollout",
         &[
-            "rollout",
-            "--service-name",
-            service_v1.service_name.to_string().as_ref(),
-            "--rollout-handle",
-            rollout_handle,
-            "--promote-to-percent",
-            "100",
-            "--governance-tx-hash",
-            rollout_governance_hash.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            (
+                "--service-name",
+                service_v1.service_name.to_string().as_ref(),
+            ),
+            ("--rollout-handle", rollout_handle),
+            ("--promote-to-percent", "100"),
+            ("--governance-tx-hash", rollout_governance_hash.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        rollout.status.success(),
-        "rollout failed with status {} and stderr: {}",
-        rollout.status,
-        String::from_utf8_lossy(&rollout.stderr)
-    );
+    assert_soracloud_command_succeeded("rollout", &rollout);
 
-    let rollout_payload: Value =
-        json::from_slice(&rollout.stdout).expect("CLI should emit rollout JSON payload");
+    let rollout_payload = soracloud_json(&rollout, "CLI should emit rollout JSON payload");
     assert_eq!(
         rollout_payload
             .get("current_version")
@@ -1392,11 +1683,7 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
         Some("1.1.0")
     );
     assert_eq!(
-        rollout_payload
-            .get("stage")
-            .and_then(Value::as_object)
-            .and_then(|stage| stage.get("stage"))
-            .and_then(Value::as_str),
+        json_nested_str(&rollout_payload, "stage", "stage"),
         Some("Promoted")
     );
     assert_eq!(
@@ -1406,27 +1693,22 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
         Some(100)
     );
 
-    let rollback = run_soracloud_command(
+    let rollback = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "rollback",
         &[
-            "rollback",
-            "--service-name",
-            service_v1.service_name.to_string().as_ref(),
-            "--torii-url",
-            torii_url.as_str(),
+            (
+                "--service-name",
+                service_v1.service_name.to_string().as_ref(),
+            ),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        rollback.status.success(),
-        "rollback failed with status {} and stderr: {}",
-        rollback.status,
-        String::from_utf8_lossy(&rollback.stderr)
-    );
+    assert_soracloud_command_succeeded("rollback", &rollback);
 
-    let rollback_payload: Value =
-        json::from_slice(&rollback.stdout).expect("CLI should emit rollback JSON payload");
+    let rollback_payload = soracloud_json(&rollback, "CLI should emit rollback JSON payload");
     assert_eq!(
         rollback_payload
             .get("current_version")
@@ -1502,34 +1784,18 @@ async fn soracloud_mutations_use_live_torii_control_plane() -> eyre::Result<()> 
 #[tokio::test]
 async fn soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_control_plane()
 -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, true),
         stringify!(soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_control_plane),
     )
     .await?
     else {
         return Ok(());
     };
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
 
     let container_fixture = soracloud_fixture("fixtures/soracloud/sora_container_manifest_v1.json");
     let service_fixture = soracloud_fixture("fixtures/soracloud/sora_service_manifest_v1.json");
@@ -1557,20 +1823,24 @@ async fn soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_contr
     )
     .await?;
 
-    let over_cap_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("deploy")
-        .arg("--container")
-        .arg(over_cap_container_path.to_string_lossy().into_owned())
-        .arg("--service")
-        .arg(over_cap_service_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
+    let torii_url = network.client().torii_url.to_string();
+    let over_cap_deploy = run_soracloud_flag_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            (
+                "--container",
+                over_cap_container_path.to_string_lossy().as_ref(),
+            ),
+            (
+                "--service",
+                over_cap_service_path.to_string_lossy().as_ref(),
+            ),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
     assert!(
         !over_cap_deploy.status.success(),
         "deploy with over-cap cpu should fail, stdout: {}, stderr: {}",
@@ -1614,20 +1884,23 @@ async fn soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_contr
     )
     .await?;
 
-    let no_write_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("deploy")
-        .arg("--container")
-        .arg(no_write_container_path.to_string_lossy().into_owned())
-        .arg("--service")
-        .arg(no_write_service_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
+    let no_write_deploy = run_soracloud_flag_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            (
+                "--container",
+                no_write_container_path.to_string_lossy().as_ref(),
+            ),
+            (
+                "--service",
+                no_write_service_path.to_string_lossy().as_ref(),
+            ),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
     assert!(
         !no_write_deploy.status.success(),
         "deploy with allow_state_writes=false should fail, stdout: {}, stderr: {}",
@@ -1660,35 +1933,18 @@ async fn soracloud_scr_host_admission_rejects_invalid_manifests_live_torii_contr
 #[tokio::test]
 async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane()
 -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_npos_consensus()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(true, true),
         stringify!(soracloud_training_and_model_weight_lifecycle_use_live_torii_control_plane),
     )
     .await?
     else {
         return Ok(());
     };
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
 
     let container_fixture = soracloud_fixture("fixtures/soracloud/sora_container_manifest_v1.json");
     let service_fixture = soracloud_fixture("fixtures/soracloud/sora_service_manifest_v1.json");
@@ -1713,429 +1969,85 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
     )
     .await?;
 
-    let deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("deploy")
-        .arg("--container")
-        .arg(container_path.to_string_lossy().into_owned())
-        .arg("--service")
-        .arg(service_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        deploy.status.success(),
-        "deploy for training lifecycle failed with status {} and stderr: {}",
-        deploy.status,
-        String::from_utf8_lossy(&deploy.stderr)
-    );
+    let torii_url = network.client().torii_url.to_string();
+    let deploy = run_soracloud_flag_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--container", container_path.to_string_lossy().as_ref()),
+            ("--service", service_path.to_string_lossy().as_ref()),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("deploy for training lifecycle", &deploy);
 
     let service_name = service.service_name.to_string();
     let model_name = "ops_model";
     let dataset_ref = "dataset://ops/synthetic-v1";
 
-    let training_start_1 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-start")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--job-id")
-        .arg("job-001")
-        .arg("--worker-group-size")
-        .arg("2")
-        .arg("--target-steps")
-        .arg("4")
-        .arg("--checkpoint-interval-steps")
-        .arg("2")
-        .arg("--max-retries")
-        .arg("2")
-        .arg("--step-compute-units")
-        .arg("25")
-        .arg("--compute-budget-units")
-        .arg("200")
-        .arg("--storage-budget-bytes")
-        .arg("8192")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let model_cli = LiveModelCli {
+        cwd: dir.path(),
+        config: &config,
+        service_name: &service_name,
+        model_name,
+        dataset_ref,
+        torii_url: &torii_url,
+    };
+    model_cli
+        .provision_version(ModelVersionCase {
+            revision: "v1",
+            job_id: "job-001",
+            weight_version: "1.0.0",
+            parent_version: None,
+            compute_budget_units: 200,
+            verify_training_status: true,
+        })
         .await?;
-    assert!(
-        training_start_1.status.success(),
-        "training-job-start #1 failed with status {} and stderr: {}",
-        training_start_1.status,
-        String::from_utf8_lossy(&training_start_1.stderr)
-    );
 
-    let checkpoint_1a = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-checkpoint")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--job-id")
-        .arg("job-001")
-        .arg("--completed-step")
-        .arg("2")
-        .arg("--checkpoint-size-bytes")
-        .arg("1024")
-        .arg("--metrics-hash")
-        .arg(Hash::new(b"metrics-job-001-step-2").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    model_cli
+        .provision_version(ModelVersionCase {
+            revision: "v2",
+            job_id: "job-002",
+            weight_version: "1.1.0",
+            parent_version: Some("1.0.0"),
+            compute_budget_units: 220,
+            verify_training_status: false,
+        })
         .await?;
-    assert!(
-        checkpoint_1a.status.success(),
-        "training-job-checkpoint #1a failed with status {} and stderr: {}",
-        checkpoint_1a.status,
-        String::from_utf8_lossy(&checkpoint_1a.stderr)
-    );
 
-    let checkpoint_1b = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-checkpoint")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--job-id")
-        .arg("job-001")
-        .arg("--completed-step")
-        .arg("4")
-        .arg("--checkpoint-size-bytes")
-        .arg("1536")
-        .arg("--metrics-hash")
-        .arg(Hash::new(b"metrics-job-001-step-4").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let gate_report_hash = Hash::new(b"gate-report-v2").to_string();
+    let promote_v2 = model_cli
+        .run(&[
+            "model-weight-promote",
+            "--service-name",
+            &service_name,
+            "--model-name",
+            model_name,
+            "--weight-version",
+            "1.1.0",
+            "--gate-approved",
+            "--gate-report-hash",
+            &gate_report_hash,
+            "--torii-url",
+            &torii_url,
+        ])
         .await?;
-    assert!(
-        checkpoint_1b.status.success(),
-        "training-job-checkpoint #1b failed with status {} and stderr: {}",
-        checkpoint_1b.status,
-        String::from_utf8_lossy(&checkpoint_1b.stderr)
-    );
+    assert_soracloud_command_succeeded("model-weight-promote", &promote_v2);
 
-    let training_status_1 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-status")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--job-id")
-        .arg("job-001")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let status_after_promote = model_cli
+        .run(&[
+            "model-weight-status",
+            "--service-name",
+            &service_name,
+            "--model-name",
+            model_name,
+            "--torii-url",
+            &torii_url,
+        ])
         .await?;
-    assert!(
-        training_status_1.status.success(),
-        "training-job-status #1 failed with status {} and stderr: {}",
-        training_status_1.status,
-        String::from_utf8_lossy(&training_status_1.stderr)
-    );
-    let training_status_payload_1: Value =
-        json::from_slice(&training_status_1.stdout).expect("training-job-status #1 json payload");
-    let job_1 = training_status_payload_1
-        .get("job")
-        .and_then(Value::as_object)
-        .expect("training status job object");
-    assert_eq!(job_1.get("job_id").and_then(Value::as_str), Some("job-001"));
-    assert_eq!(
-        job_1.get("completed_steps").and_then(Value::as_u64),
-        Some(4)
-    );
-
-    let artifact_register_1 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("artifact-register")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--training-job-id")
-        .arg("job-001")
-        .arg("--weight-artifact-hash")
-        .arg(Hash::new(b"weight-artifact-v1").to_string())
-        .arg("--dataset-ref")
-        .arg(dataset_ref)
-        .arg("--training-config-hash")
-        .arg(Hash::new(b"training-config-v1").to_string())
-        .arg("--reproducibility-hash")
-        .arg(Hash::new(b"repro-v1").to_string())
-        .arg("--provenance-attestation-hash")
-        .arg(Hash::new(b"attestation-v1").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        artifact_register_1.status.success(),
-        "model-artifact-register #1 failed with status {} and stderr: {}",
-        artifact_register_1.status,
-        String::from_utf8_lossy(&artifact_register_1.stderr)
-    );
-
-    let weight_register_1 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-register")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--weight-version")
-        .arg("1.0.0")
-        .arg("--training-job-id")
-        .arg("job-001")
-        .arg("--weight-artifact-hash")
-        .arg(Hash::new(b"weight-artifact-v1").to_string())
-        .arg("--dataset-ref")
-        .arg(dataset_ref)
-        .arg("--training-config-hash")
-        .arg(Hash::new(b"training-config-v1").to_string())
-        .arg("--reproducibility-hash")
-        .arg(Hash::new(b"repro-v1").to_string())
-        .arg("--provenance-attestation-hash")
-        .arg(Hash::new(b"attestation-v1").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        weight_register_1.status.success(),
-        "model-weight-register #1 failed with status {} and stderr: {}",
-        weight_register_1.status,
-        String::from_utf8_lossy(&weight_register_1.stderr)
-    );
-
-    let training_start_2 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-start")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--job-id")
-        .arg("job-002")
-        .arg("--worker-group-size")
-        .arg("2")
-        .arg("--target-steps")
-        .arg("4")
-        .arg("--checkpoint-interval-steps")
-        .arg("2")
-        .arg("--max-retries")
-        .arg("2")
-        .arg("--step-compute-units")
-        .arg("25")
-        .arg("--compute-budget-units")
-        .arg("220")
-        .arg("--storage-budget-bytes")
-        .arg("8192")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        training_start_2.status.success(),
-        "training-job-start #2 failed with status {} and stderr: {}",
-        training_start_2.status,
-        String::from_utf8_lossy(&training_start_2.stderr)
-    );
-
-    let checkpoint_2a = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-checkpoint")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--job-id")
-        .arg("job-002")
-        .arg("--completed-step")
-        .arg("2")
-        .arg("--checkpoint-size-bytes")
-        .arg("1024")
-        .arg("--metrics-hash")
-        .arg(Hash::new(b"metrics-job-002-step-2").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        checkpoint_2a.status.success(),
-        "training-job-checkpoint #2a failed with status {} and stderr: {}",
-        checkpoint_2a.status,
-        String::from_utf8_lossy(&checkpoint_2a.stderr)
-    );
-
-    let checkpoint_2b = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("training-job-checkpoint")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--job-id")
-        .arg("job-002")
-        .arg("--completed-step")
-        .arg("4")
-        .arg("--checkpoint-size-bytes")
-        .arg("1536")
-        .arg("--metrics-hash")
-        .arg(Hash::new(b"metrics-job-002-step-4").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        checkpoint_2b.status.success(),
-        "training-job-checkpoint #2b failed with status {} and stderr: {}",
-        checkpoint_2b.status,
-        String::from_utf8_lossy(&checkpoint_2b.stderr)
-    );
-
-    let artifact_register_2 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("artifact-register")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--training-job-id")
-        .arg("job-002")
-        .arg("--weight-artifact-hash")
-        .arg(Hash::new(b"weight-artifact-v2").to_string())
-        .arg("--dataset-ref")
-        .arg(dataset_ref)
-        .arg("--training-config-hash")
-        .arg(Hash::new(b"training-config-v2").to_string())
-        .arg("--reproducibility-hash")
-        .arg(Hash::new(b"repro-v2").to_string())
-        .arg("--provenance-attestation-hash")
-        .arg(Hash::new(b"attestation-v2").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        artifact_register_2.status.success(),
-        "model-artifact-register #2 failed with status {} and stderr: {}",
-        artifact_register_2.status,
-        String::from_utf8_lossy(&artifact_register_2.stderr)
-    );
-
-    let weight_register_2 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-register")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--weight-version")
-        .arg("1.1.0")
-        .arg("--training-job-id")
-        .arg("job-002")
-        .arg("--parent-version")
-        .arg("1.0.0")
-        .arg("--weight-artifact-hash")
-        .arg(Hash::new(b"weight-artifact-v2").to_string())
-        .arg("--dataset-ref")
-        .arg(dataset_ref)
-        .arg("--training-config-hash")
-        .arg(Hash::new(b"training-config-v2").to_string())
-        .arg("--reproducibility-hash")
-        .arg(Hash::new(b"repro-v2").to_string())
-        .arg("--provenance-attestation-hash")
-        .arg(Hash::new(b"attestation-v2").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        weight_register_2.status.success(),
-        "model-weight-register #2 failed with status {} and stderr: {}",
-        weight_register_2.status,
-        String::from_utf8_lossy(&weight_register_2.stderr)
-    );
-
-    let promote_v2 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-promote")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--weight-version")
-        .arg("1.1.0")
-        .arg("--gate-approved")
-        .arg("--gate-report-hash")
-        .arg(Hash::new(b"gate-report-v2").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        promote_v2.status.success(),
-        "model-weight-promote failed with status {} and stderr: {}",
-        promote_v2.status,
-        String::from_utf8_lossy(&promote_v2.stderr)
-    );
-
-    let status_after_promote = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-status")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        status_after_promote.status.success(),
-        "model-weight-status after promote failed with status {} and stderr: {}",
-        status_after_promote.status,
-        String::from_utf8_lossy(&status_after_promote.stderr)
-    );
+    assert_soracloud_command_succeeded("model-weight-status after promote", &status_after_promote);
     let status_after_promote_payload: Value =
         json::from_slice(&status_after_promote.stdout).expect("model-weight-status promote json");
     let model_after_promote = status_after_promote_payload
@@ -2155,50 +2067,37 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
         Some(2)
     );
 
-    let rollback = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-rollback")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--target-version")
-        .arg("1.0.0")
-        .arg("--reason")
-        .arg("roll back to baseline")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let rollback = model_cli
+        .run(&[
+            "model-weight-rollback",
+            "--service-name",
+            &service_name,
+            "--model-name",
+            model_name,
+            "--target-version",
+            "1.0.0",
+            "--reason",
+            "roll back to baseline",
+            "--torii-url",
+            &torii_url,
+        ])
         .await?;
-    assert!(
-        rollback.status.success(),
-        "model-weight-rollback failed with status {} and stderr: {}",
-        rollback.status,
-        String::from_utf8_lossy(&rollback.stderr)
-    );
+    assert_soracloud_command_succeeded("model-weight-rollback", &rollback);
 
-    let status_after_rollback = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("weight-status")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--model-name")
-        .arg(model_name)
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let status_after_rollback = model_cli
+        .run(&[
+            "model-weight-status",
+            "--service-name",
+            &service_name,
+            "--model-name",
+            model_name,
+            "--torii-url",
+            &torii_url,
+        ])
         .await?;
-    assert!(
-        status_after_rollback.status.success(),
-        "model-weight-status after rollback failed with status {} and stderr: {}",
-        status_after_rollback.status,
-        String::from_utf8_lossy(&status_after_rollback.stderr)
+    assert_soracloud_command_succeeded(
+        "model-weight-status after rollback",
+        &status_after_rollback,
     );
     let status_after_rollback_payload: Value =
         json::from_slice(&status_after_rollback.stdout).expect("model-weight-status rollback json");
@@ -2213,26 +2112,18 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
         Some("1.0.0")
     );
 
-    let artifact_status_2 = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("model")
-        .arg("artifact-status")
-        .arg("--service-name")
-        .arg(&service_name)
-        .arg("--training-job-id")
-        .arg("job-002")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
+    let artifact_status_2 = model_cli
+        .run(&[
+            "model-artifact-status",
+            "--service-name",
+            &service_name,
+            "--training-job-id",
+            "job-002",
+            "--torii-url",
+            &torii_url,
+        ])
         .await?;
-    assert!(
-        artifact_status_2.status.success(),
-        "model-artifact-status #2 failed with status {} and stderr: {}",
-        artifact_status_2.status,
-        String::from_utf8_lossy(&artifact_status_2.stderr)
-    );
+    assert_soracloud_command_succeeded("model-artifact-status #2", &artifact_status_2);
     let artifact_status_payload_2: Value =
         json::from_slice(&artifact_status_2.stdout).expect("model-artifact-status #2 json");
     let artifact_2 = artifact_status_payload_2
@@ -2255,32 +2146,26 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
 
 #[tokio::test]
 async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
     let lease_asset_definition = soracloud_hf_lease_asset_definition();
     let hf_source_server = start_mock_hf_source_server();
     let hf_hub_base_url = hf_source_server.base_url.clone();
     let hf_api_base_url = hf_source_server.api_base_url();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_npos_consensus()
-        .with_config_layer(move |layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                )
-                .write(
-                    ["soracloud_runtime", "hf", "hub_base_url"],
-                    hf_hub_base_url.clone(),
-                )
-                .write(
-                    ["soracloud_runtime", "hf", "api_base_url"],
-                    hf_api_base_url.clone(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
+    let builder = soracloud_network_builder(true, true).with_config_layer(move |layer| {
+        layer
+            .write(
+                ["soracloud_runtime", "hf", "hub_base_url"],
+                hf_hub_base_url.clone(),
+            )
+            .write(
+                ["soracloud_runtime", "hf", "api_base_url"],
+                hf_api_base_url.clone(),
+            );
+    });
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
         builder,
         stringify!(soracloud_hf_shared_lease_commands_use_live_torii_control_plane),
     )
@@ -2293,14 +2178,6 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         std::slice::from_ref(&network.client().account),
         100_000,
     )?;
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
     advertise_soracloud_model_host(dir.path(), &network).await?;
 
     let repo_id = SORACLOUD_LIVE_HF_TEST_REPO_ID;
@@ -2314,34 +2191,22 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
     let torii_url = network.client().torii_url.to_string();
     let account_id = network.client().account.to_string();
 
-    let deploy = run_soracloud_command(
+    let deploy = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            service_name_a,
-            "--apartment-name",
-            apartment_name,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", service_name_a),
+            ("--apartment-name", apartment_name),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        deploy.status.success(),
-        "hf-deploy failed with status {} and stderr: {}",
-        deploy.status,
-        String::from_utf8_lossy(&deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-deploy", &deploy);
     let deploy_payload: Value = json::from_slice(&deploy.stdout).expect("hf-deploy json");
     assert_eq!(
         deploy_payload
@@ -2386,18 +2251,14 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         Some(10_000)
     );
 
-    let service_status = run_soracloud_command(
+    let service_status = run_soracloud_flag_command(
         dir.path(),
         &config,
-        &["status", "--torii-url", torii_url.as_str()],
+        "status",
+        &[("--torii-url", torii_url.as_str())],
     )
     .await?;
-    assert!(
-        service_status.status.success(),
-        "soracloud status after hf-deploy failed with status {} and stderr: {}",
-        service_status.status,
-        String::from_utf8_lossy(&service_status.stderr)
-    );
+    assert_soracloud_command_succeeded("soracloud status after hf-deploy", &service_status);
     let service_status_payload: Value =
         json::from_slice(&service_status.stdout).expect("soracloud status json");
     let services = service_status_payload
@@ -2415,24 +2276,17 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         "hf-deploy should auto-deploy service `{service_name_a}`"
     );
 
-    let agent_status = run_soracloud_command(
+    let agent_status = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "agent-status",
         &[
-            "agent-status",
-            "--apartment-name",
-            apartment_name,
-            "--torii-url",
-            torii_url.as_str(),
+            ("--apartment-name", apartment_name),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        agent_status.status.success(),
-        "agent status after hf-deploy failed with status {} and stderr: {}",
-        agent_status.status,
-        String::from_utf8_lossy(&agent_status.stderr)
-    );
+    assert_soracloud_command_succeeded("agent status after hf-deploy", &agent_status);
     let agent_status_payload: Value =
         json::from_slice(&agent_status.stdout).expect("agent status after hf-deploy json");
     let apartments = agent_status_payload
@@ -2446,32 +2300,21 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         "hf-deploy should auto-deploy apartment `{apartment_name}`"
     );
 
-    let rebind = run_soracloud_command(
+    let rebind = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            service_name_b,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", service_name_b),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        rebind.status.success(),
-        "hf-deploy rebind failed with status {} and stderr: {}",
-        rebind.status,
-        String::from_utf8_lossy(&rebind.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-deploy rebind", &rebind);
     let rebind_payload: Value = json::from_slice(&rebind.stdout).expect("hf rebind json");
     assert_eq!(
         rebind_payload
@@ -2505,28 +2348,19 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
             .any(|value| value.as_str() == Some(service_name_b))
     );
 
-    let status = run_soracloud_command(
+    let status = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-status",
         &[
-            "hf-status",
-            "--repo-id",
-            repo_id,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--account-id",
-            account_id.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--account-id", account_id.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        status.status.success(),
-        "hf-status failed with status {} and stderr: {}",
-        status.status,
-        String::from_utf8_lossy(&status.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-status", &status);
     let status_payload: Value = json::from_slice(&status.stdout).expect("hf-status json");
     let status_pool = status_payload
         .get("pool")
@@ -2548,30 +2382,20 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         .expect("hf status service bindings");
     assert_eq!(status_services.len(), 2);
 
-    let leave = run_soracloud_command(
+    let leave = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-lease-leave",
         &[
-            "hf-lease-leave",
-            "--repo-id",
-            repo_id,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--service-name",
-            service_name_a,
-            "--apartment-name",
-            apartment_name,
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--service-name", service_name_a),
+            ("--apartment-name", apartment_name),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        leave.status.success(),
-        "hf-lease-leave failed with status {} and stderr: {}",
-        leave.status,
-        String::from_utf8_lossy(&leave.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-lease-leave", &leave);
     let leave_payload: Value = json::from_slice(&leave.stdout).expect("hf leave json");
     assert_eq!(
         leave_payload
@@ -2600,32 +2424,21 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         Some("Left")
     );
 
-    let renew = run_soracloud_command(
+    let renew = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-lease-renew",
         &[
-            "hf-lease-renew",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            service_name_renew,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", service_name_renew),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        renew.status.success(),
-        "hf-lease-renew failed with status {} and stderr: {}",
-        renew.status,
-        String::from_utf8_lossy(&renew.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-lease-renew", &renew);
     let renew_payload: Value = json::from_slice(&renew.stdout).expect("hf renew json");
     assert_eq!(
         renew_payload
@@ -2650,28 +2463,19 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
         Some(10_000)
     );
 
-    let status_after_renew = run_soracloud_command(
+    let status_after_renew = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-status",
         &[
-            "hf-status",
-            "--repo-id",
-            repo_id,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--account-id",
-            account_id.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--account-id", account_id.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        status_after_renew.status.success(),
-        "hf-status after renew failed with status {} and stderr: {}",
-        status_after_renew.status,
-        String::from_utf8_lossy(&status_after_renew.stderr)
-    );
+    assert_soracloud_command_succeeded("hf-status after renew", &status_after_renew);
     let status_after_renew_payload: Value =
         json::from_slice(&status_after_renew.stdout).expect("hf status after renew json");
     let renewed_member = status_after_renew_payload
@@ -2696,32 +2500,26 @@ async fn soracloud_hf_shared_lease_commands_use_live_torii_control_plane() -> ey
 
 #[tokio::test]
 async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
     let lease_asset_definition = soracloud_hf_lease_asset_definition();
     let hf_source_server = start_mock_hf_source_server();
     let hf_hub_base_url = hf_source_server.base_url.clone();
     let hf_api_base_url = hf_source_server.api_base_url();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_npos_consensus()
-        .with_config_layer(move |layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                )
-                .write(
-                    ["soracloud_runtime", "hf", "hub_base_url"],
-                    hf_hub_base_url.clone(),
-                )
-                .write(
-                    ["soracloud_runtime", "hf", "api_base_url"],
-                    hf_api_base_url.clone(),
-                );
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
+    let builder = soracloud_network_builder(true, true).with_config_layer(move |layer| {
+        layer
+            .write(
+                ["soracloud_runtime", "hf", "hub_base_url"],
+                hf_hub_base_url.clone(),
+            )
+            .write(
+                ["soracloud_runtime", "hf", "api_base_url"],
+                hf_api_base_url.clone(),
+            );
+    });
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
         builder,
         stringify!(soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window),
     )
@@ -2734,14 +2532,6 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         std::slice::from_ref(&network.client().account),
         100_000,
     )?;
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
     advertise_soracloud_model_host(dir.path(), &network).await?;
 
     let repo_id = SORACLOUD_LIVE_HF_TEST_REPO_ID;
@@ -2757,32 +2547,21 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
     let torii_url = network.client().torii_url.to_string();
     let account_id = network.client().account.to_string();
 
-    let deploy = run_soracloud_command(
+    let deploy = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            initial_service_name,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", initial_service_name),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        deploy.status.success(),
-        "initial hf-deploy failed with status {} and stderr: {}",
-        deploy.status,
-        String::from_utf8_lossy(&deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("initial hf-deploy", &deploy);
     let deploy_payload: Value = json::from_slice(&deploy.stdout).expect("initial deploy json");
     assert_eq!(
         deploy_payload
@@ -2791,34 +2570,22 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         Some("CreateWindow")
     );
 
-    let renew = run_soracloud_command(
+    let renew = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-lease-renew",
         &[
-            "hf-lease-renew",
-            "--repo-id",
-            repo_id,
-            "--model-name",
-            renewed_model_name,
-            "--service-name",
-            queued_service_name,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            renewed_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--model-name", renewed_model_name),
+            ("--service-name", queued_service_name),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", renewed_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        renew.status.success(),
-        "pre-expiry hf-lease-renew failed with status {} and stderr: {}",
-        renew.status,
-        String::from_utf8_lossy(&renew.stderr)
-    );
+    assert_soracloud_command_succeeded("pre-expiry hf-lease-renew", &renew);
     let renew_payload: Value = json::from_slice(&renew.stdout).expect("renew json");
     assert_eq!(
         renew_payload
@@ -2857,11 +2624,7 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         Some(12_000)
     );
     assert_eq!(
-        renew_payload
-            .get("member")
-            .and_then(Value::as_object)
-            .and_then(|member| member.get("last_charge_nanos"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&renew_payload, "member", "last_charge_nanos"),
         Some(12_000)
     );
     let current_window_expires_at_ms = renew_pool
@@ -2869,19 +2632,15 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         .and_then(Value::as_u64)
         .expect("current window expiry");
 
-    let blocked_leave = run_soracloud_command(
+    let blocked_leave = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-lease-leave",
         &[
-            "hf-lease-leave",
-            "--repo-id",
-            repo_id,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--service-name",
-            initial_service_name,
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--service-name", initial_service_name),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
@@ -2907,34 +2666,22 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         .min(u128::from(u64::MAX)) as u64;
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
-    let promote = run_soracloud_command(
+    let promote = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--model-name",
-            renewed_model_name,
-            "--service-name",
-            promoted_service_name,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            renewed_fee_nanos.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--model-name", renewed_model_name),
+            ("--service-name", promoted_service_name),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", renewed_fee_nanos.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        promote.status.success(),
-        "promotion hf-deploy failed with status {} and stderr: {}",
-        promote.status,
-        String::from_utf8_lossy(&promote.stderr)
-    );
+    assert_soracloud_command_succeeded("promotion hf-deploy", &promote);
     let promote_payload: Value = json::from_slice(&promote.stdout).expect("promote json");
     assert_eq!(
         promote_payload
@@ -2943,36 +2690,23 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
         Some("Join")
     );
     assert_eq!(
-        promote_payload
-            .get("member")
-            .and_then(Value::as_object)
-            .and_then(|member| member.get("last_charge_nanos"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&promote_payload, "member", "last_charge_nanos"),
         Some(0)
     );
 
-    let status = run_soracloud_command(
+    let status = run_soracloud_flag_command(
         dir.path(),
         &config,
+        "hf-status",
         &[
-            "hf-status",
-            "--repo-id",
-            repo_id,
-            "--lease-term-ms",
-            lease_term_ms.as_str(),
-            "--account-id",
-            account_id.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--lease-term-ms", lease_term_ms.as_str()),
+            ("--account-id", account_id.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        status.status.success(),
-        "post-promotion hf-status failed with status {} and stderr: {}",
-        status.status,
-        String::from_utf8_lossy(&status.stderr)
-    );
+    assert_soracloud_command_succeeded("post-promotion hf-status", &status);
     let status_payload: Value = json::from_slice(&status.stdout).expect("status json");
     let status_source = status_payload
         .get("source")
@@ -3031,22 +2765,13 @@ async fn soracloud_hf_pre_expiry_renewal_queues_and_promotes_next_window() -> ey
 
 #[tokio::test]
 async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
     let lease_asset_definition = soracloud_hf_lease_asset_definition();
     let hf_source_server = start_mock_hf_source_server();
     let hf_hub_base_url = hf_source_server.base_url.clone();
     let hf_api_base_url = hf_source_server.api_base_url();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_npos_consensus()
+    let builder = soracloud_network_builder(true, true)
         .with_config_layer(move |layer| {
             layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["crypto", "allowed_signing"],
-                    soracloud_live_hf_allowed_signing(),
-                )
                 .write(
                     ["soracloud_runtime", "hf", "hub_base_url"],
                     hf_hub_base_url.clone(),
@@ -3076,7 +2801,11 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
             },
             CARPENTER_ID.clone(),
         ));
-    let Some(network) = sandbox::start_network_async_or_skip(
+    let Some(LiveSoracloudCli {
+        network,
+        config: alice_config,
+        dir,
+    }) = start_live_soracloud_cli(
         builder,
         stringify!(soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts),
     )
@@ -3094,19 +2823,12 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
         100_000,
     )?;
 
-    let alice_config = ProgramConfig::from(&network.client());
     let bob_config = program_config_for_account(&network.client(), "wonderland", &BOB_KEYPAIR);
     let carpenter_config = program_config_for_account(
         &network.client(),
         "garden_of_live_flowers",
         &CARPENTER_KEYPAIR,
     );
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&alice_config.toml())?.as_bytes(),
-    )
-    .await?;
     advertise_soracloud_model_host(dir.path(), &network).await?;
 
     let repo_id = SORACLOUD_LIVE_HF_TEST_REPO_ID;
@@ -3120,82 +2842,49 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
     let bob_account_id = BOB_ID.to_string();
     let carpenter_account_id = CARPENTER_ID.to_string();
 
-    let alice_deploy = run_soracloud_command(
+    let alice_deploy = run_soracloud_flag_command(
         dir.path(),
         &alice_config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            "hf_lease_alice",
-            "--lease-term-ms",
-            lease_term_ms_literal.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos_literal.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", "hf_lease_alice"),
+            ("--lease-term-ms", lease_term_ms_literal.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos_literal.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        alice_deploy.status.success(),
-        "alice hf-deploy failed with status {} and stderr: {}",
-        alice_deploy.status,
-        String::from_utf8_lossy(&alice_deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("alice hf-deploy", &alice_deploy);
     let alice_deploy_payload: Value =
         json::from_slice(&alice_deploy.stdout).expect("alice hf-deploy json");
     assert_eq!(
-        alice_deploy_payload
-            .get("action")
-            .and_then(|value| tagged_enum_label(value, "action")),
+        json_tag_field(&alice_deploy_payload, "action"),
         Some("CreateWindow")
     );
     assert_eq!(
-        alice_deploy_payload
-            .get("member")
-            .and_then(Value::as_object)
-            .and_then(|member| member.get("last_charge_nanos"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&alice_deploy_payload, "member", "last_charge_nanos"),
         Some(10_000)
     );
 
-    let bob_deploy = run_soracloud_command(
+    let bob_deploy = run_soracloud_flag_command(
         dir.path(),
         &bob_config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            "hf_lease_bob",
-            "--lease-term-ms",
-            lease_term_ms_literal.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos_literal.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", "hf_lease_bob"),
+            ("--lease-term-ms", lease_term_ms_literal.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos_literal.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        bob_deploy.status.success(),
-        "bob hf-deploy failed with status {} and stderr: {}",
-        bob_deploy.status,
-        String::from_utf8_lossy(&bob_deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("bob hf-deploy", &bob_deploy);
     let bob_deploy_payload: Value = json::from_slice(&bob_deploy.stdout).expect("bob deploy json");
-    assert_eq!(
-        bob_deploy_payload
-            .get("action")
-            .and_then(|value| tagged_enum_label(value, "action")),
-        Some("Join")
-    );
+    assert_eq!(json_tag_field(&bob_deploy_payload, "action"), Some("Join"));
 
     let bob_status_payload = wait_for_soracloud_hf_status_payload(
         dir.path(),
@@ -3206,103 +2895,61 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
         torii_url.as_str(),
         SORACLOUD_TEST_CONTROL_PLANE_POLL_TIMEOUT,
         |payload| {
-            payload
-                .get("pool")
-                .and_then(Value::as_object)
-                .and_then(|pool| pool.get("active_member_count"))
-                .and_then(Value::as_u64)
-                == Some(2)
-                && payload
-                    .get("latest_audit_event")
-                    .and_then(Value::as_object)
-                    .and_then(|event| event.get("action"))
-                    .and_then(|value| tagged_enum_label(value, "action"))
-                    == Some("Join")
-                && payload
-                    .get("latest_audit_event")
-                    .and_then(Value::as_object)
-                    .and_then(|event| event.get("account_id"))
-                    .and_then(Value::as_str)
+            json_nested_u64(payload, "pool", "active_member_count") == Some(2)
+                && json_nested_tag(payload, "latest_audit_event", "action") == Some("Join")
+                && json_nested_str(payload, "latest_audit_event", "account_id")
                     == Some(bob_account_id.as_str())
         },
     )
     .await?;
-    let bob_pool = bob_status_payload
-        .get("pool")
-        .and_then(Value::as_object)
-        .expect("bob pool");
     assert_eq!(
-        bob_pool.get("active_member_count").and_then(Value::as_u64),
+        json_nested_u64(&bob_status_payload, "pool", "active_member_count"),
         Some(2)
     );
-    let bob_latest_event = bob_status_payload
-        .get("latest_audit_event")
-        .and_then(Value::as_object)
-        .expect("bob latest audit event");
     assert_eq!(
-        bob_latest_event
-            .get("action")
-            .and_then(|value| tagged_enum_label(value, "action")),
+        json_nested_tag(&bob_status_payload, "latest_audit_event", "action"),
         Some("Join")
     );
     assert_eq!(
-        bob_latest_event.get("account_id").and_then(Value::as_str),
+        json_nested_str(&bob_status_payload, "latest_audit_event", "account_id"),
         Some(bob_account_id.as_str())
     );
-    let bob_remaining_ms = bob_latest_event
-        .get("lease_expires_at_ms")
-        .and_then(Value::as_u64)
-        .expect("bob lease_expires_at_ms")
-        .saturating_sub(
-            bob_latest_event
-                .get("occurred_at_ms")
-                .and_then(Value::as_u64)
-                .expect("bob occurred_at_ms"),
-        );
+    let bob_remaining_ms = json_nested_u64(
+        &bob_status_payload,
+        "latest_audit_event",
+        "lease_expires_at_ms",
+    )
+    .expect("bob lease_expires_at_ms")
+    .saturating_sub(
+        json_nested_u64(&bob_status_payload, "latest_audit_event", "occurred_at_ms")
+            .expect("bob occurred_at_ms"),
+    );
     let bob_expected_charge =
         (base_fee_nanos * u128::from(bob_remaining_ms) / u128::from(lease_term_ms)) / 2;
     assert_eq!(
-        bob_deploy_payload
-            .get("member")
-            .and_then(Value::as_object)
-            .and_then(|member| member.get("last_charge_nanos"))
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&bob_deploy_payload, "member", "last_charge_nanos").map(u128::from),
         Some(bob_expected_charge)
     );
 
-    let carpenter_deploy = run_soracloud_command(
+    let carpenter_deploy = run_soracloud_flag_command(
         dir.path(),
         &carpenter_config,
+        "hf-deploy",
         &[
-            "hf-deploy",
-            "--repo-id",
-            repo_id,
-            "--service-name",
-            "hf_lease_carpenter",
-            "--lease-term-ms",
-            lease_term_ms_literal.as_str(),
-            "--lease-asset-definition",
-            lease_asset_definition.as_str(),
-            "--base-fee-nanos",
-            base_fee_nanos_literal.as_str(),
-            "--torii-url",
-            torii_url.as_str(),
+            ("--repo-id", repo_id),
+            ("--service-name", "hf_lease_carpenter"),
+            ("--lease-term-ms", lease_term_ms_literal.as_str()),
+            ("--lease-asset-definition", lease_asset_definition.as_str()),
+            ("--base-fee-nanos", base_fee_nanos_literal.as_str()),
+            ("--torii-url", torii_url.as_str()),
         ],
     )
     .await?;
-    assert!(
-        carpenter_deploy.status.success(),
-        "carpenter hf-deploy failed with status {} and stderr: {}",
-        carpenter_deploy.status,
-        String::from_utf8_lossy(&carpenter_deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("carpenter hf-deploy", &carpenter_deploy);
     let carpenter_deploy_payload: Value =
         json::from_slice(&carpenter_deploy.stdout).expect("carpenter deploy json");
     assert_eq!(
-        carpenter_deploy_payload
-            .get("action")
-            .and_then(|value| tagged_enum_label(value, "action")),
+        json_tag_field(&carpenter_deploy_payload, "action"),
         Some("Join")
     );
 
@@ -3315,72 +2962,47 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
         torii_url.as_str(),
         SORACLOUD_TEST_CONTROL_PLANE_POLL_TIMEOUT,
         |payload| {
-            payload
-                .get("pool")
-                .and_then(Value::as_object)
-                .and_then(|pool| pool.get("active_member_count"))
-                .and_then(Value::as_u64)
-                == Some(3)
-                && payload
-                    .get("latest_audit_event")
-                    .and_then(Value::as_object)
-                    .and_then(|event| event.get("action"))
-                    .and_then(|value| tagged_enum_label(value, "action"))
-                    == Some("Join")
-                && payload
-                    .get("latest_audit_event")
-                    .and_then(Value::as_object)
-                    .and_then(|event| event.get("account_id"))
-                    .and_then(Value::as_str)
+            json_nested_u64(payload, "pool", "active_member_count") == Some(3)
+                && json_nested_tag(payload, "latest_audit_event", "action") == Some("Join")
+                && json_nested_str(payload, "latest_audit_event", "account_id")
                     == Some(carpenter_account_id.as_str())
         },
     )
     .await?;
-    let carpenter_pool = carpenter_status_payload
-        .get("pool")
-        .and_then(Value::as_object)
-        .expect("carpenter pool");
     assert_eq!(
-        carpenter_pool
-            .get("active_member_count")
-            .and_then(Value::as_u64),
+        json_nested_u64(&carpenter_status_payload, "pool", "active_member_count"),
         Some(3)
     );
-    let carpenter_latest_event = carpenter_status_payload
-        .get("latest_audit_event")
-        .and_then(Value::as_object)
-        .expect("carpenter latest audit event");
     assert_eq!(
-        carpenter_latest_event
-            .get("action")
-            .and_then(|value| tagged_enum_label(value, "action")),
+        json_nested_tag(&carpenter_status_payload, "latest_audit_event", "action"),
         Some("Join")
     );
     assert_eq!(
-        carpenter_latest_event
-            .get("account_id")
-            .and_then(Value::as_str),
+        json_nested_str(
+            &carpenter_status_payload,
+            "latest_audit_event",
+            "account_id",
+        ),
         Some(carpenter_account_id.as_str())
     );
-    let carpenter_remaining_ms = carpenter_latest_event
-        .get("lease_expires_at_ms")
-        .and_then(Value::as_u64)
-        .expect("carpenter lease_expires_at_ms")
-        .saturating_sub(
-            carpenter_latest_event
-                .get("occurred_at_ms")
-                .and_then(Value::as_u64)
-                .expect("carpenter occurred_at_ms"),
-        );
+    let carpenter_remaining_ms = json_nested_u64(
+        &carpenter_status_payload,
+        "latest_audit_event",
+        "lease_expires_at_ms",
+    )
+    .expect("carpenter lease_expires_at_ms")
+    .saturating_sub(
+        json_nested_u64(
+            &carpenter_status_payload,
+            "latest_audit_event",
+            "occurred_at_ms",
+        )
+        .expect("carpenter occurred_at_ms"),
+    );
     let carpenter_expected_charge =
         (base_fee_nanos * u128::from(carpenter_remaining_ms) / u128::from(lease_term_ms)) / 3;
     assert_eq!(
-        carpenter_deploy_payload
-            .get("member")
-            .and_then(Value::as_object)
-            .and_then(|member| member.get("last_charge_nanos"))
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&carpenter_deploy_payload, "member", "last_charge_nanos").map(u128::from),
         Some(carpenter_expected_charge)
     );
 
@@ -3393,25 +3015,11 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
         torii_url.as_str(),
         SORACLOUD_TEST_CONTROL_PLANE_POLL_TIMEOUT,
         |payload| {
-            payload
-                .get("pool")
-                .and_then(Value::as_object)
-                .and_then(|pool| pool.get("active_member_count"))
-                .and_then(Value::as_u64)
-                == Some(3)
-                && payload
-                    .get("member")
-                    .and_then(Value::as_object)
-                    .and_then(|member| member.get("total_refunded_nanos"))
-                    .and_then(Value::as_u64)
-                    .is_some()
+            json_nested_u64(payload, "pool", "active_member_count") == Some(3)
+                && json_nested_u64(payload, "member", "total_refunded_nanos").is_some()
         },
     )
     .await?;
-    let alice_member = alice_status_payload
-        .get("member")
-        .and_then(Value::as_object)
-        .expect("alice member");
 
     let bob_final_status_payload = wait_for_soracloud_hf_status_payload(
         dir.path(),
@@ -3422,41 +3030,19 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
         torii_url.as_str(),
         SORACLOUD_TEST_CONTROL_PLANE_POLL_TIMEOUT,
         |payload| {
-            payload
-                .get("pool")
-                .and_then(Value::as_object)
-                .and_then(|pool| pool.get("active_member_count"))
-                .and_then(Value::as_u64)
-                == Some(3)
-                && payload
-                    .get("member")
-                    .and_then(Value::as_object)
-                    .and_then(|member| member.get("total_refunded_nanos"))
-                    .and_then(Value::as_u64)
-                    .is_some()
+            json_nested_u64(payload, "pool", "active_member_count") == Some(3)
+                && json_nested_u64(payload, "member", "total_refunded_nanos").is_some()
         },
     )
     .await?;
-    let bob_member = bob_final_status_payload
-        .get("member")
-        .and_then(Value::as_object)
-        .expect("bob member");
-    let carpenter_member = carpenter_status_payload
-        .get("member")
-        .and_then(Value::as_object)
-        .expect("carpenter member");
 
     let alice_join_order = (
-        alice_member
-            .get("joined_at_ms")
-            .and_then(Value::as_u64)
+        json_nested_u64(&alice_status_payload, "member", "joined_at_ms")
             .expect("alice joined_at_ms"),
         alice_account_id.as_str(),
     );
     let bob_join_order = (
-        bob_member
-            .get("joined_at_ms")
-            .and_then(Value::as_u64)
+        json_nested_u64(&bob_final_status_payload, "member", "joined_at_ms")
             .expect("bob joined_at_ms"),
         bob_account_id.as_str(),
     );
@@ -3475,68 +3061,40 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
     };
 
     assert_eq!(
-        alice_status_payload
-            .get("pool")
-            .and_then(Value::as_object)
-            .and_then(|pool| pool.get("active_member_count"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&alice_status_payload, "pool", "active_member_count"),
         Some(3)
     );
     assert_eq!(
-        bob_final_status_payload
-            .get("pool")
-            .and_then(Value::as_object)
-            .and_then(|pool| pool.get("active_member_count"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&bob_final_status_payload, "pool", "active_member_count",),
         Some(3)
     );
     assert_eq!(
-        carpenter_status_payload
-            .get("pool")
-            .and_then(Value::as_object)
-            .and_then(|pool| pool.get("active_member_count"))
-            .and_then(Value::as_u64),
+        json_nested_u64(&carpenter_status_payload, "pool", "active_member_count",),
         Some(3)
     );
     assert_eq!(
-        alice_member
-            .get("total_paid_nanos")
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&alice_status_payload, "member", "total_paid_nanos").map(u128::from),
         Some(base_fee_nanos)
     );
     assert_eq!(
-        alice_member
-            .get("total_refunded_nanos")
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&alice_status_payload, "member", "total_refunded_nanos").map(u128::from),
         Some(bob_expected_charge + alice_carpenter_refund)
     );
     assert_eq!(
-        bob_member
-            .get("total_paid_nanos")
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&bob_final_status_payload, "member", "total_paid_nanos").map(u128::from),
         Some(bob_expected_charge)
     );
     assert_eq!(
-        bob_member
-            .get("total_refunded_nanos")
-            .and_then(Value::as_u64)
+        json_nested_u64(&bob_final_status_payload, "member", "total_refunded_nanos")
             .map(u128::from),
         Some(bob_carpenter_refund)
     );
     assert_eq!(
-        carpenter_member
-            .get("total_paid_nanos")
-            .and_then(Value::as_u64)
-            .map(u128::from),
+        json_nested_u64(&carpenter_status_payload, "member", "total_paid_nanos").map(u128::from),
         Some(carpenter_expected_charge)
     );
     assert_eq!(
-        carpenter_member
-            .get("total_refunded_nanos")
-            .and_then(Value::as_u64)
+        json_nested_u64(&carpenter_status_payload, "member", "total_refunded_nanos")
             .map(u128::from),
         Some(0)
     );
@@ -3547,16 +3105,12 @@ async fn soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts() -
 #[tokio::test]
 async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() -> eyre::Result<()>
 {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full");
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, false),
         stringify!(soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback),
     )
     .await?
@@ -3564,62 +3118,37 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         return Ok(());
     };
 
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
-
     let site_dir = dir.path().join("soracloud_site");
     let webapp_dir = dir.path().join("soracloud_webapp");
+    let site_dir_arg = site_dir.to_string_lossy();
+    let webapp_dir_arg = webapp_dir.to_string_lossy();
+    let site_init = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "init",
+        &[
+            ("--template", "site"),
+            ("--service-name", "docs_portal"),
+            ("--service-version", "1.0.0"),
+            ("--output-dir", &site_dir_arg),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("site init", &site_init);
 
-    let site_init = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("init")
-        .arg("--template")
-        .arg("site")
-        .arg("--service-name")
-        .arg("docs_portal")
-        .arg("--service-version")
-        .arg("1.0.0")
-        .arg("--output-dir")
-        .arg(site_dir.to_string_lossy().into_owned())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        site_init.status.success(),
-        "site init failed with status {} and stderr: {}",
-        site_init.status,
-        String::from_utf8_lossy(&site_init.stderr)
-    );
-
-    let webapp_init = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("init")
-        .arg("--template")
-        .arg("webapp")
-        .arg("--service-name")
-        .arg("agent_console")
-        .arg("--service-version")
-        .arg("1.0.0")
-        .arg("--output-dir")
-        .arg(webapp_dir.to_string_lossy().into_owned())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        webapp_init.status.success(),
-        "webapp init failed with status {} and stderr: {}",
-        webapp_init.status,
-        String::from_utf8_lossy(&webapp_init.stderr)
-    );
+    let webapp_init = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "init",
+        &[
+            ("--template", "webapp"),
+            ("--service-name", "agent_console"),
+            ("--service-version", "1.0.0"),
+            ("--output-dir", &webapp_dir_arg),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("webapp init", &webapp_init);
 
     let site_service_path = site_dir.join("service_manifest.json");
     let webapp_service_path = webapp_dir.join("service_manifest.json");
@@ -3653,33 +3182,26 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         Some("/api")
     );
 
-    let site_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("deploy")
-        .arg("--container")
-        .arg(
-            site_dir
-                .join("container_manifest.json")
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .arg("--service")
-        .arg(site_service_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        site_deploy.status.success(),
-        "site deploy failed with status {} and stderr: {}",
-        site_deploy.status,
-        String::from_utf8_lossy(&site_deploy.stderr)
-    );
-    let site_deploy_payload: Value =
-        json::from_slice(&site_deploy.stdout).expect("site deploy JSON payload");
+    let torii_url = network.client().torii_url.to_string();
+    let site_container_path = site_dir.join("container_manifest.json");
+    let webapp_container_path = webapp_dir.join("container_manifest.json");
+    let site_container_arg = site_container_path.to_string_lossy();
+    let webapp_container_arg = webapp_container_path.to_string_lossy();
+    let site_service_arg = site_service_path.to_string_lossy();
+    let webapp_service_arg = webapp_service_path.to_string_lossy();
+    let site_deploy = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--container", &site_container_arg),
+            ("--service", &site_service_arg),
+            ("--torii-url", &torii_url),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("site deploy", &site_deploy);
+    let site_deploy_payload = soracloud_json(&site_deploy, "site deploy JSON payload");
     assert_eq!(
         site_deploy_payload
             .get("current_version")
@@ -3687,33 +3209,19 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         Some("1.0.0")
     );
 
-    let webapp_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("deploy")
-        .arg("--container")
-        .arg(
-            webapp_dir
-                .join("container_manifest.json")
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .arg("--service")
-        .arg(webapp_service_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        webapp_deploy.status.success(),
-        "webapp deploy failed with status {} and stderr: {}",
-        webapp_deploy.status,
-        String::from_utf8_lossy(&webapp_deploy.stderr)
-    );
-    let webapp_deploy_payload: Value =
-        json::from_slice(&webapp_deploy.stdout).expect("webapp deploy JSON payload");
+    let webapp_deploy = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--container", &webapp_container_arg),
+            ("--service", &webapp_service_arg),
+            ("--torii-url", &torii_url),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("webapp deploy", &webapp_deploy);
+    let webapp_deploy_payload = soracloud_json(&webapp_deploy, "webapp deploy JSON payload");
     assert_eq!(
         webapp_deploy_payload
             .get("current_version")
@@ -3730,33 +3238,20 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
     )
     .await?;
 
-    let site_upgrade = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("upgrade")
-        .arg("--container")
-        .arg(
-            site_dir
-                .join("container_manifest.json")
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .arg("--service")
-        .arg(site_service_v2_path.to_string_lossy().into_owned())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        site_upgrade.status.success(),
-        "site upgrade failed with status {} and stderr: {}",
-        site_upgrade.status,
-        String::from_utf8_lossy(&site_upgrade.stderr)
-    );
-    let site_upgrade_payload: Value =
-        json::from_slice(&site_upgrade.stdout).expect("site upgrade JSON payload");
+    let site_service_v2_arg = site_service_v2_path.to_string_lossy();
+    let site_upgrade = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "upgrade",
+        &[
+            ("--container", &site_container_arg),
+            ("--service", &site_service_v2_arg),
+            ("--torii-url", &torii_url),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("site upgrade", &site_upgrade);
+    let site_upgrade_payload = soracloud_json(&site_upgrade, "site upgrade JSON payload");
     assert_eq!(
         site_upgrade_payload
             .get("current_version")
@@ -3768,61 +3263,39 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         .and_then(Value::as_str)
         .expect("site upgrade should emit rollout handle");
 
-    let site_rollout = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("rollout")
-        .arg("--service-name")
-        .arg("docs_portal")
-        .arg("--rollout-handle")
-        .arg(rollout_handle)
-        .arg("--promote-to-percent")
-        .arg("100")
-        .arg("--governance-tx-hash")
-        .arg(Hash::new(b"site-template-rollout").to_string())
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        site_rollout.status.success(),
-        "site rollout failed with status {} and stderr: {}",
-        site_rollout.status,
-        String::from_utf8_lossy(&site_rollout.stderr)
-    );
-    let site_rollout_payload: Value =
-        json::from_slice(&site_rollout.stdout).expect("site rollout JSON payload");
+    let rollout_governance_hash = Hash::new(b"site-template-rollout").to_string();
+    let site_rollout = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "rollout",
+        &[
+            ("--service-name", "docs_portal"),
+            ("--rollout-handle", rollout_handle),
+            ("--promote-to-percent", "100"),
+            ("--governance-tx-hash", &rollout_governance_hash),
+            ("--torii-url", &torii_url),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("site rollout", &site_rollout);
+    let site_rollout_payload = soracloud_json(&site_rollout, "site rollout JSON payload");
     assert_eq!(
-        site_rollout_payload
-            .get("stage")
-            .and_then(Value::as_object)
-            .and_then(|stage| stage.get("stage"))
-            .and_then(Value::as_str),
+        json_nested_str(&site_rollout_payload, "stage", "stage"),
         Some("Promoted")
     );
 
-    let site_rollback = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("rollback")
-        .arg("--service-name")
-        .arg("docs_portal")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        site_rollback.status.success(),
-        "site rollback failed with status {} and stderr: {}",
-        site_rollback.status,
-        String::from_utf8_lossy(&site_rollback.stderr)
-    );
-    let site_rollback_payload: Value =
-        json::from_slice(&site_rollback.stdout).expect("site rollback JSON payload");
+    let site_rollback = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "rollback",
+        &[
+            ("--service-name", "docs_portal"),
+            ("--torii-url", &torii_url),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("site rollback", &site_rollback);
+    let site_rollback_payload = soracloud_json(&site_rollback, "site rollback JSON payload");
     assert_eq!(
         site_rollback_payload
             .get("current_version")
@@ -3830,22 +3303,14 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         Some("1.0.0")
     );
 
-    let status = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("service")
-        .arg("status")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        status.status.success(),
-        "status failed with status {} and stderr: {}",
-        status.status,
-        String::from_utf8_lossy(&status.stderr)
-    );
+    let status = run_soracloud_service_command(
+        dir.path(),
+        &config,
+        "status",
+        &[("--torii-url", &torii_url)],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("status", &status);
 
     let status_payload: Value =
         json::from_slice(&status.stdout).expect("CLI should emit soracloud status payload");
@@ -3895,19 +3360,11 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
         Some("1.0.0")
     );
     assert_eq!(
-        site_snapshot
-            .get("latest_revision")
-            .and_then(Value::as_object)
-            .and_then(|revision| revision.get("route_path_prefix"))
-            .and_then(Value::as_str),
+        json_nested_str(&site_snapshot, "latest_revision", "route_path_prefix"),
         Some("/")
     );
     assert_eq!(
-        webapp_snapshot
-            .get("latest_revision")
-            .and_then(Value::as_object)
-            .and_then(|revision| revision.get("route_path_prefix"))
-            .and_then(Value::as_str),
+        json_nested_str(&webapp_snapshot, "latest_revision", "route_path_prefix"),
         Some("/api")
     );
 
@@ -3916,30 +3373,18 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
 
 #[tokio::test]
 async fn soracloud_agent_autonomy_runtime_uses_live_torii_control_plane() -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full");
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, false),
         stringify!(soracloud_agent_autonomy_runtime_uses_live_torii_control_plane),
     )
     .await?
     else {
         return Ok(());
     };
-
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
 
     let mut manifest: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
         soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
@@ -3955,115 +3400,71 @@ async fn soracloud_agent_autonomy_runtime_uses_live_torii_control_plane() -> eyr
         norito::json::to_vec_pretty(&manifest).expect("encode apartment manifest"),
     )
     .await?;
+    let manifest_arg = manifest_path.to_string_lossy().into_owned();
+    let torii_url = network.client().torii_url.to_string();
 
-    let deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("deploy")
-        .arg("--manifest")
-        .arg(manifest_path.to_string_lossy().into_owned())
-        .arg("--lease-ticks")
-        .arg("30")
-        .arg("--autonomy-budget-units")
-        .arg("500")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        deploy.status.success(),
-        "agent deploy failed with status {} and stderr: {}",
-        deploy.status,
-        String::from_utf8_lossy(&deploy.stderr)
-    );
-    let deploy_payload: Value =
-        json::from_slice(&deploy.stdout).expect("agent deploy JSON payload");
+    let deploy = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--manifest", manifest_arg.as_str()),
+            ("--lease-ticks", "30"),
+            ("--autonomy-budget-units", "500"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("agent deploy", &deploy);
+    let deploy_payload = soracloud_json(&deploy, "agent deploy JSON payload");
     assert_eq!(
-        deploy_payload
-            .get("action")
-            .and_then(Value::as_object)
-            .and_then(|action| action.get("action"))
-            .and_then(Value::as_str),
+        json_nested_str(&deploy_payload, "action", "action"),
         Some("Deploy")
     );
     assert_eq!(
-        deploy_payload
-            .get("budget_remaining_units")
-            .and_then(Value::as_u64),
+        json_u64_field(&deploy_payload, "budget_remaining_units"),
         Some(500)
     );
 
-    let allow = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("artifact-allow")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--artifact-hash")
-        .arg("hash:ABCD0123#01")
-        .arg("--provenance-hash")
-        .arg("hash:PROV0001#01")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        allow.status.success(),
-        "artifact allow failed with status {} and stderr: {}",
-        allow.status,
-        String::from_utf8_lossy(&allow.stderr)
-    );
-    let allow_payload: Value = json::from_slice(&allow.stdout).expect("agent allow JSON payload");
+    let allow = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "artifact-allow",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--artifact-hash", "hash:ABCD0123#01"),
+            ("--provenance-hash", "hash:PROV0001#01"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("artifact allow", &allow);
+    let allow_payload = soracloud_json(&allow, "agent allow JSON payload");
+    assert_eq!(json_u64_field(&allow_payload, "allowlist_count"), Some(1));
     assert_eq!(
-        allow_payload.get("allowlist_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        allow_payload
-            .get("budget_remaining_units")
-            .and_then(Value::as_u64),
+        json_u64_field(&allow_payload, "budget_remaining_units"),
         Some(500)
     );
 
-    let run = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-run")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--artifact-hash")
-        .arg("hash:ABCD0123#01")
-        .arg("--provenance-hash")
-        .arg("hash:PROV0001#01")
-        .arg("--budget-units")
-        .arg("120")
-        .arg("--run-label")
-        .arg("nightly-train-step-1")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        run.status.success(),
-        "autonomy run failed with status {} and stderr: {}",
-        run.status,
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let run_payload: Value = json::from_slice(&run.stdout).expect("agent run JSON payload");
+    let run = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "autonomy-run",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--artifact-hash", "hash:ABCD0123#01"),
+            ("--provenance-hash", "hash:PROV0001#01"),
+            ("--budget-units", "120"),
+            ("--run-label", "nightly-train-step-1"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("autonomy run", &run);
+    let run_payload = soracloud_json(&run, "agent run JSON payload");
+    assert_eq!(json_u64_field(&run_payload, "run_count"), Some(1));
     assert_eq!(
-        run_payload.get("run_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        run_payload
-            .get("budget_remaining_units")
-            .and_then(Value::as_u64),
+        json_u64_field(&run_payload, "budget_remaining_units"),
         Some(380)
     );
     assert!(
@@ -4073,94 +3474,58 @@ async fn soracloud_agent_autonomy_runtime_uses_live_torii_control_plane() -> eyr
             .is_some_and(|run_id| !run_id.is_empty())
     );
 
-    let status = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-status")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        status.status.success(),
-        "autonomy status failed with status {} and stderr: {}",
-        status.status,
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status_payload: Value =
-        json::from_slice(&status.stdout).expect("autonomy status JSON payload");
+    let status = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "autonomy-status",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("autonomy status", &status);
+    let status_payload = soracloud_json(&status, "autonomy status JSON payload");
+    assert_eq!(json_u64_field(&status_payload, "allowlist_count"), Some(1));
+    assert_eq!(json_u64_field(&status_payload, "run_count"), Some(1));
     assert_eq!(
-        status_payload
-            .get("allowlist_count")
-            .and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        status_payload.get("run_count").and_then(Value::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        status_payload
-            .get("budget_remaining_units")
-            .and_then(Value::as_u64),
+        json_u64_field(&status_payload, "budget_remaining_units"),
         Some(380)
     );
 
-    let revoke = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("policy-revoke")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--capability")
-        .arg("agent.autonomy.run")
-        .arg("--reason")
-        .arg("manual-review")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        revoke.status.success(),
-        "policy revoke failed with status {} and stderr: {}",
-        revoke.status,
-        String::from_utf8_lossy(&revoke.stderr)
-    );
-    let revoke_payload: Value =
-        json::from_slice(&revoke.stdout).expect("policy revoke JSON payload");
+    let revoke = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "policy-revoke",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--capability", "agent.autonomy.run"),
+            ("--reason", "manual-review"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("policy revoke", &revoke);
+    let revoke_payload = soracloud_json(&revoke, "policy revoke JSON payload");
     assert_eq!(
-        revoke_payload
-            .get("revoked_policy_capability_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&revoke_payload, "revoked_policy_capability_count"),
         Some(1)
     );
 
-    let revoked_run = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-run")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--artifact-hash")
-        .arg("hash:ABCD0123#01")
-        .arg("--provenance-hash")
-        .arg("hash:PROV0001#01")
-        .arg("--budget-units")
-        .arg("1")
-        .arg("--run-label")
-        .arg("revoked")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
+    let revoked_run = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "autonomy-run",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--artifact-hash", "hash:ABCD0123#01"),
+            ("--provenance-hash", "hash:PROV0001#01"),
+            ("--budget-units", "1"),
+            ("--run-label", "revoked"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
     assert!(
         !revoked_run.status.success(),
         "autonomy run with revoked capability should fail, stdout: {}, stderr: {}",
@@ -4179,16 +3544,12 @@ async fn soracloud_agent_autonomy_runtime_uses_live_torii_control_plane() -> eyr
 #[tokio::test]
 async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_control_plane()
 -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full");
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, false),
         stringify!(soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_control_plane),
     )
     .await?
@@ -4196,107 +3557,51 @@ async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_contro
         return Ok(());
     };
 
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
+    let (sender, recipient) = agent_mailbox_manifests(&["agent.mailbox.send"])?;
+    let (sender_manifest_path, recipient_manifest_path) =
+        write_agent_mailbox_manifests(dir.path(), &sender, &recipient).await?;
+    let sender_manifest_arg = sender_manifest_path.to_string_lossy().into_owned();
+    let recipient_manifest_arg = recipient_manifest_path.to_string_lossy().into_owned();
+    let torii_url = network.client().torii_url.to_string();
+
+    let sender_deploy = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--manifest", sender_manifest_arg.as_str()),
+            ("--lease-ticks", "1"),
+            ("--torii-url", torii_url.as_str()),
+        ],
     )
     .await?;
+    assert_soracloud_command_succeeded("sender deploy", &sender_deploy);
 
-    let mut sender: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
-        soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
-    )?)?;
-    sender
-        .policy_capabilities
-        .push("agent.mailbox.send".parse().expect("valid capability"));
-    sender
-        .validate()
-        .expect("sender manifest should remain valid");
-
-    let mut recipient = sender.clone();
-    recipient.apartment_name = "worker_agent".parse().expect("valid apartment name");
-    recipient
-        .policy_capabilities
-        .retain(|capability| capability.as_ref() != "agent.mailbox.send");
-    recipient
-        .policy_capabilities
-        .push("agent.mailbox.receive".parse().expect("valid capability"));
-    recipient
-        .validate()
-        .expect("recipient manifest should remain valid");
-
-    let sender_manifest_path = dir.path().join("sender_agent_manifest.json");
-    let recipient_manifest_path = dir.path().join("recipient_agent_manifest.json");
-    tokio::fs::write(
-        &sender_manifest_path,
-        norito::json::to_vec_pretty(&sender).expect("encode sender manifest"),
+    let recipient_deploy = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "deploy",
+        &[
+            ("--manifest", recipient_manifest_arg.as_str()),
+            ("--lease-ticks", "30"),
+            ("--torii-url", torii_url.as_str()),
+        ],
     )
     .await?;
-    tokio::fs::write(
-        &recipient_manifest_path,
-        norito::json::to_vec_pretty(&recipient).expect("encode recipient manifest"),
+    assert_soracloud_command_succeeded("recipient deploy", &recipient_deploy);
+
+    let expired_wallet = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "wallet-spend",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--asset-definition", "61CtjvNd9T3THAR65GsMVHr82Bjc"),
+            ("--amount-nanos", "1000"),
+            ("--torii-url", torii_url.as_str()),
+        ],
     )
     .await?;
-
-    let sender_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("deploy")
-        .arg("--manifest")
-        .arg(sender_manifest_path.to_string_lossy().into_owned())
-        .arg("--lease-ticks")
-        .arg("1")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        sender_deploy.status.success(),
-        "sender deploy failed with status {} and stderr: {}",
-        sender_deploy.status,
-        String::from_utf8_lossy(&sender_deploy.stderr)
-    );
-
-    let recipient_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("deploy")
-        .arg("--manifest")
-        .arg(recipient_manifest_path.to_string_lossy().into_owned())
-        .arg("--lease-ticks")
-        .arg("30")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        recipient_deploy.status.success(),
-        "recipient deploy failed with status {} and stderr: {}",
-        recipient_deploy.status,
-        String::from_utf8_lossy(&recipient_deploy.stderr)
-    );
-
-    let expired_wallet = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("wallet-spend")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--asset-definition")
-        .arg("61CtjvNd9T3THAR65GsMVHr82Bjc")
-        .arg("--amount-nanos")
-        .arg("1000")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
     assert!(
         !expired_wallet.status.success(),
         "wallet spend with expired lease should fail, stdout: {}, stderr: {}",
@@ -4309,73 +3614,46 @@ async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_contro
         String::from_utf8_lossy(&expired_wallet.stderr)
     );
 
-    let renew = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("lease-renew")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--lease-ticks")
-        .arg("20")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        renew.status.success(),
-        "lease renew failed with status {} and stderr: {}",
-        renew.status,
-        String::from_utf8_lossy(&renew.stderr)
-    );
+    let renew = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "lease-renew",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--lease-ticks", "20"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("lease renew", &renew);
 
-    let restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("restart")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--reason")
-        .arg("manual-restart")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        restart.status.success(),
-        "restart failed with status {} and stderr: {}",
-        restart.status,
-        String::from_utf8_lossy(&restart.stderr)
-    );
-    let restart_payload: Value = json::from_slice(&restart.stdout).expect("restart JSON payload");
-    assert_eq!(
-        restart_payload.get("restart_count").and_then(Value::as_u64),
-        Some(1)
-    );
+    let restart = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "restart",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--reason", "manual-restart"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("restart", &restart);
+    let restart_payload = soracloud_json(&restart, "restart JSON payload");
+    assert_eq!(json_u64_field(&restart_payload, "restart_count"), Some(1));
 
-    let status = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("status")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        status.status.success(),
-        "agent status failed with status {} and stderr: {}",
-        status.status,
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status_payload: Value =
-        json::from_slice(&status.stdout).expect("agent status JSON payload");
+    let status = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "status",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("agent status", &status);
+    let status_payload = soracloud_json(&status, "agent status JSON payload");
     let apartments = status_payload
         .get("apartments")
         .and_then(Value::as_array)
@@ -4383,145 +3661,93 @@ async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_contro
     assert_eq!(apartments.len(), 1);
     let apartment = &apartments[0];
     assert_eq!(
-        apartment
-            .get("status")
-            .and_then(Value::as_object)
-            .and_then(|status| status.get("status"))
-            .and_then(Value::as_str),
+        json_nested_str(apartment, "status", "status"),
         Some("Running")
     );
-    assert_eq!(
-        apartment.get("restart_count").and_then(Value::as_u64),
-        Some(1)
-    );
+    assert_eq!(json_u64_field(apartment, "restart_count"), Some(1));
 
-    let wallet_request = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("wallet-spend")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--asset-definition")
-        .arg("61CtjvNd9T3THAR65GsMVHr82Bjc")
-        .arg("--amount-nanos")
-        .arg("1000000")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        wallet_request.status.success(),
-        "wallet spend failed with status {} and stderr: {}",
-        wallet_request.status,
-        String::from_utf8_lossy(&wallet_request.stderr)
-    );
-    let wallet_request_payload: Value =
-        json::from_slice(&wallet_request.stdout).expect("wallet request JSON payload");
+    let wallet_request = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "wallet-spend",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--asset-definition", "61CtjvNd9T3THAR65GsMVHr82Bjc"),
+            ("--amount-nanos", "1000000"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("wallet spend", &wallet_request);
+    let wallet_request_payload = soracloud_json(&wallet_request, "wallet request JSON payload");
     let request_id = wallet_request_payload
         .get("request_id")
         .and_then(Value::as_str)
         .expect("wallet request id present")
         .to_owned();
     assert_eq!(
-        wallet_request_payload
-            .get("pending_request_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&wallet_request_payload, "pending_request_count"),
         Some(1)
     );
 
-    let wallet_approve = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("wallet-approve")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--request-id")
-        .arg(request_id)
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        wallet_approve.status.success(),
-        "wallet approve failed with status {} and stderr: {}",
-        wallet_approve.status,
-        String::from_utf8_lossy(&wallet_approve.stderr)
-    );
-    let wallet_approve_payload: Value =
-        json::from_slice(&wallet_approve.stdout).expect("wallet approve JSON payload");
+    let wallet_approve = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "wallet-approve",
+        &[
+            ("--apartment-name", "ops_agent"),
+            ("--request-id", request_id.as_str()),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("wallet approve", &wallet_approve);
+    let wallet_approve_payload = soracloud_json(&wallet_approve, "wallet approve JSON payload");
     assert_eq!(
-        wallet_approve_payload
-            .get("pending_request_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&wallet_approve_payload, "pending_request_count"),
         Some(0)
     );
 
-    let message_send = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("message-send")
-        .arg("--from-apartment")
-        .arg("ops_agent")
-        .arg("--to-apartment")
-        .arg("worker_agent")
-        .arg("--channel")
-        .arg("ops.sync")
-        .arg("--payload")
-        .arg("rotate-key-42")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        message_send.status.success(),
-        "message send failed with status {} and stderr: {}",
-        message_send.status,
-        String::from_utf8_lossy(&message_send.stderr)
-    );
-    let message_send_payload: Value =
-        json::from_slice(&message_send.stdout).expect("message send JSON payload");
+    let message_send = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "message-send",
+        &[
+            ("--from-apartment", "ops_agent"),
+            ("--to-apartment", "worker_agent"),
+            ("--channel", "ops.sync"),
+            ("--payload", "rotate-key-42"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("message send", &message_send);
+    let message_send_payload = soracloud_json(&message_send, "message send JSON payload");
     let message_id = message_send_payload
         .get("message_id")
         .and_then(Value::as_str)
         .expect("message id present")
         .to_owned();
     assert_eq!(
-        message_send_payload
-            .get("pending_message_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&message_send_payload, "pending_message_count"),
         Some(1)
     );
 
-    let mailbox_status_queued = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("mailbox-status")
-        .arg("--apartment-name")
-        .arg("worker_agent")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        mailbox_status_queued.status.success(),
-        "mailbox status (queued) failed with status {} and stderr: {}",
-        mailbox_status_queued.status,
-        String::from_utf8_lossy(&mailbox_status_queued.stderr)
-    );
-    let mailbox_status_queued_payload: Value =
-        json::from_slice(&mailbox_status_queued.stdout).expect("mailbox status JSON payload");
+    let mailbox_status_queued = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "mailbox-status",
+        &[
+            ("--apartment-name", "worker_agent"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("mailbox status (queued)", &mailbox_status_queued);
+    let mailbox_status_queued_payload =
+        soracloud_json(&mailbox_status_queued, "mailbox status JSON payload");
     assert_eq!(
-        mailbox_status_queued_payload
-            .get("pending_message_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&mailbox_status_queued_payload, "pending_message_count"),
         Some(1)
     );
     let queued_messages = mailbox_status_queued_payload
@@ -4534,59 +3760,39 @@ async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_contro
         Some(message_id.as_str())
     );
 
-    let message_ack = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("message-ack")
-        .arg("--apartment-name")
-        .arg("worker_agent")
-        .arg("--message-id")
-        .arg(message_id)
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        message_ack.status.success(),
-        "message ack failed with status {} and stderr: {}",
-        message_ack.status,
-        String::from_utf8_lossy(&message_ack.stderr)
-    );
-    let message_ack_payload: Value =
-        json::from_slice(&message_ack.stdout).expect("message ack JSON payload");
+    let message_ack = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "message-ack",
+        &[
+            ("--apartment-name", "worker_agent"),
+            ("--message-id", message_id.as_str()),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("message ack", &message_ack);
+    let message_ack_payload = soracloud_json(&message_ack, "message ack JSON payload");
     assert_eq!(
-        message_ack_payload
-            .get("pending_message_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&message_ack_payload, "pending_message_count"),
         Some(0)
     );
 
-    let mailbox_status_empty = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("mailbox-status")
-        .arg("--apartment-name")
-        .arg("worker_agent")
-        .arg("--torii-url")
-        .arg(network.client().torii_url.to_string())
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        mailbox_status_empty.status.success(),
-        "mailbox status (empty) failed with status {} and stderr: {}",
-        mailbox_status_empty.status,
-        String::from_utf8_lossy(&mailbox_status_empty.stderr)
-    );
-    let mailbox_status_empty_payload: Value =
-        json::from_slice(&mailbox_status_empty.stdout).expect("mailbox status JSON payload");
+    let mailbox_status_empty = run_soracloud_agent_command(
+        dir.path(),
+        &config,
+        "mailbox-status",
+        &[
+            ("--apartment-name", "worker_agent"),
+            ("--torii-url", torii_url.as_str()),
+        ],
+    )
+    .await?;
+    assert_soracloud_command_succeeded("mailbox status (empty)", &mailbox_status_empty);
+    let mailbox_status_empty_payload =
+        soracloud_json(&mailbox_status_empty, "mailbox status JSON payload");
     assert_eq!(
-        mailbox_status_empty_payload
-            .get("pending_message_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&mailbox_status_empty_payload, "pending_message_count"),
         Some(0)
     );
     let empty_messages = mailbox_status_empty_payload
@@ -4601,16 +3807,12 @@ async fn soracloud_agent_wallet_mailbox_and_lease_recovery_use_live_torii_contro
 #[tokio::test]
 async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_control_plane()
 -> eyre::Result<()> {
-    prepare_iroha_cli_test_environment();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full");
-        });
-    let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+    let Some(LiveSoracloudCli {
+        network,
+        config,
+        dir,
+    }) = start_live_soracloud_cli(
+        soracloud_network_builder(false, false),
         stringify!(
             soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_control_plane
         ),
@@ -4620,60 +3822,15 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         return Ok(());
     };
 
-    let config = ProgramConfig::from(&network.client());
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
-
-    let mut sender: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
-        soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
-    )?)?;
-    for capability in ["agent.mailbox.send", "agent.autonomy.run"] {
-        let parsed = capability.parse().expect("valid capability");
-        if !sender.policy_capabilities.contains(&parsed) {
-            sender.policy_capabilities.push(parsed);
-        }
-    }
-    sender
-        .validate()
-        .expect("sender manifest should remain valid");
-
-    let mut recipient = sender.clone();
-    recipient.apartment_name = "worker_agent".parse().expect("valid apartment name");
-    recipient
-        .policy_capabilities
-        .retain(|capability| capability.as_ref() != "agent.mailbox.send");
-    recipient
-        .policy_capabilities
-        .push("agent.mailbox.receive".parse().expect("valid capability"));
-    recipient
-        .validate()
-        .expect("recipient manifest should remain valid");
-
-    let sender_manifest_path = dir.path().join("sender_agent_manifest.json");
-    let recipient_manifest_path = dir.path().join("recipient_agent_manifest.json");
-    tokio::fs::write(
-        &sender_manifest_path,
-        norito::json::to_vec_pretty(&sender).expect("encode sender manifest"),
-    )
-    .await?;
-    tokio::fs::write(
-        &recipient_manifest_path,
-        norito::json::to_vec_pretty(&recipient).expect("encode recipient manifest"),
-    )
-    .await?;
+    let (sender, recipient) =
+        agent_mailbox_manifests(&["agent.mailbox.send", "agent.autonomy.run"])?;
+    let (sender_manifest_path, recipient_manifest_path) =
+        write_agent_mailbox_manifests(dir.path(), &sender, &recipient).await?;
 
     let restart_peer = network.peers().first().expect("network peer").clone();
     let restart_torii_url = restart_peer.torii_url();
 
-    let sender_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("deploy")
+    let sender_deploy = soracloud_agent_command(dir.path(), &config, "deploy")
         .arg("--manifest")
         .arg(sender_manifest_path.to_string_lossy().into_owned())
         .arg("--lease-ticks")
@@ -4682,21 +3839,11 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("500")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        sender_deploy.status.success(),
-        "sender deploy failed with status {} and stderr: {}",
-        sender_deploy.status,
-        String::from_utf8_lossy(&sender_deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("sender deploy", &sender_deploy);
 
-    let recipient_deploy = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("deploy")
+    let recipient_deploy = soracloud_agent_command(dir.path(), &config, "deploy")
         .arg("--manifest")
         .arg(recipient_manifest_path.to_string_lossy().into_owned())
         .arg("--lease-ticks")
@@ -4705,21 +3852,11 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("250")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        recipient_deploy.status.success(),
-        "recipient deploy failed with status {} and stderr: {}",
-        recipient_deploy.status,
-        String::from_utf8_lossy(&recipient_deploy.stderr)
-    );
+    assert_soracloud_command_succeeded("recipient deploy", &recipient_deploy);
 
-    let allow = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("artifact-allow")
+    let allow = soracloud_agent_command(dir.path(), &config, "artifact-allow")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--artifact-hash")
@@ -4728,21 +3865,11 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("hash:PROV0001#01")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        allow.status.success(),
-        "artifact allow failed with status {} and stderr: {}",
-        allow.status,
-        String::from_utf8_lossy(&allow.stderr)
-    );
+    assert_soracloud_command_succeeded("artifact allow", &allow);
 
-    let run_before_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-run")
+    let run_before_restart = soracloud_agent_command(dir.path(), &config, "autonomy-run")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--artifact-hash")
@@ -4755,49 +3882,32 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("before-restart")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        run_before_restart.status.success(),
-        "autonomy run before restart failed with status {} and stderr: {}",
-        run_before_restart.status,
-        String::from_utf8_lossy(&run_before_restart.stderr)
-    );
-    let run_before_restart_payload: Value =
-        json::from_slice(&run_before_restart.stdout).expect("autonomy run JSON payload");
+    assert_soracloud_command_succeeded("autonomy run before restart", &run_before_restart);
+    let run_before_restart_payload =
+        soracloud_json(&run_before_restart, "autonomy run JSON payload");
     assert_eq!(
-        run_before_restart_payload
-            .get("budget_remaining_units")
-            .and_then(Value::as_u64),
+        json_u64_field(&run_before_restart_payload, "budget_remaining_units"),
         Some(380)
     );
     assert_eq!(
-        run_before_restart_payload
-            .get("checkpoint_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&run_before_restart_payload, "checkpoint_count"),
         Some(1)
     );
     assert_eq!(
-        run_before_restart_payload
-            .get("persistent_state_key_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&run_before_restart_payload, "persistent_state_key_count"),
         Some(1)
     );
-    let persistent_bytes_after_first_run = run_before_restart_payload
-        .get("persistent_state_total_bytes")
-        .and_then(Value::as_u64)
-        .expect("persistent_state_total_bytes after first run");
+    let persistent_bytes_after_first_run =
+        json_u64_field(&run_before_restart_payload, "persistent_state_total_bytes")
+            .expect("persistent_state_total_bytes after first run");
     assert!(
         persistent_bytes_after_first_run > 0,
         "first autonomy run should create a persisted checkpoint"
     );
 
-    let wallet_request = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("wallet-spend")
+    let wallet_request = soracloud_agent_command(dir.path(), &config, "wallet-spend")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--asset-definition")
@@ -4806,34 +3916,21 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("1000000")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        wallet_request.status.success(),
-        "wallet request failed with status {} and stderr: {}",
-        wallet_request.status,
-        String::from_utf8_lossy(&wallet_request.stderr)
-    );
-    let wallet_request_payload: Value =
-        json::from_slice(&wallet_request.stdout).expect("wallet request JSON payload");
+    assert_soracloud_command_succeeded("wallet request", &wallet_request);
+    let wallet_request_payload = soracloud_json(&wallet_request, "wallet request JSON payload");
     let request_id = wallet_request_payload
         .get("request_id")
         .and_then(Value::as_str)
         .expect("wallet request id present")
         .to_owned();
     assert_eq!(
-        wallet_request_payload
-            .get("pending_request_count")
-            .and_then(Value::as_u64),
+        json_u64_field(&wallet_request_payload, "pending_request_count"),
         Some(1)
     );
 
-    let message_send = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("message-send")
+    let message_send = soracloud_agent_command(dir.path(), &config, "message-send")
         .arg("--from-apartment")
         .arg("ops_agent")
         .arg("--to-apartment")
@@ -4844,17 +3941,10 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("rotate-key-42")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        message_send.status.success(),
-        "message send failed with status {} and stderr: {}",
-        message_send.status,
-        String::from_utf8_lossy(&message_send.stderr)
-    );
-    let message_send_payload: Value =
-        json::from_slice(&message_send.stdout).expect("message send JSON payload");
+    assert_soracloud_command_succeeded("message send", &message_send);
+    let message_send_payload = soracloud_json(&message_send, "message send JSON payload");
     let message_id = message_send_payload
         .get("message_id")
         .and_then(Value::as_str)
@@ -4876,26 +3966,16 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         )
     })??;
 
-    let status_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("status")
+    let status_after_restart = soracloud_agent_command(dir.path(), &config, "status")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        status_after_restart.status.success(),
-        "agent status after restart failed with status {} and stderr: {}",
-        status_after_restart.status,
-        String::from_utf8_lossy(&status_after_restart.stderr)
-    );
-    let status_after_restart_payload: Value =
-        json::from_slice(&status_after_restart.stdout).expect("agent status JSON payload");
+    assert_soracloud_command_succeeded("agent status after restart", &status_after_restart);
+    let status_after_restart_payload =
+        soracloud_json(&status_after_restart, "agent status JSON payload");
     let apartments = status_after_restart_payload
         .get("apartments")
         .and_then(Value::as_array)
@@ -4903,17 +3983,11 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
     assert_eq!(apartments.len(), 1);
     let apartment = &apartments[0];
     assert_eq!(
-        apartment
-            .get("status")
-            .and_then(Value::as_object)
-            .and_then(|status| status.get("status"))
-            .and_then(Value::as_str),
+        json_nested_str(apartment, "status", "status"),
         Some("Running")
     );
     assert_eq!(
-        apartment
-            .get("pending_wallet_request_count")
-            .and_then(Value::as_u64),
+        json_u64_field(apartment, "pending_wallet_request_count"),
         Some(1)
     );
     assert_eq!(
@@ -4929,48 +4003,27 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         Some(1)
     );
     assert_eq!(
-        apartment
-            .get("persistent_state_key_count")
-            .and_then(Value::as_u64),
+        json_u64_field(apartment, "persistent_state_key_count"),
         Some(1)
     );
     assert!(
-        apartment
-            .get("persistent_state_total_bytes")
-            .and_then(Value::as_u64)
+        json_u64_field(apartment, "persistent_state_total_bytes")
             .is_some_and(|bytes| bytes >= persistent_bytes_after_first_run)
     );
-    assert!(
-        apartment
-            .get("lease_remaining_ticks")
-            .and_then(Value::as_u64)
-            .is_some_and(|ticks| ticks > 0)
-    );
-    let process_generation_before_manual_restart = apartment
-        .get("process_generation")
-        .and_then(Value::as_u64)
+    assert!(json_u64_field(apartment, "lease_remaining_ticks").is_some_and(|ticks| ticks > 0));
+    let process_generation_before_manual_restart = json_u64_field(apartment, "process_generation")
         .expect("process_generation in status after peer restart");
 
-    let manual_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("restart")
+    let manual_restart = soracloud_agent_command(dir.path(), &config, "restart")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--reason")
         .arg("resume-after-peer-restart")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        manual_restart.status.success(),
-        "manual agent restart after peer restart failed with status {} and stderr: {}",
-        manual_restart.status,
-        String::from_utf8_lossy(&manual_restart.stderr)
-    );
+    assert_soracloud_command_succeeded("manual agent restart after peer restart", &manual_restart);
     let manual_restart_payload: Value =
         json::from_slice(&manual_restart.stdout).expect("manual restart payload");
     let process_generation_after_manual_restart = manual_restart_payload
@@ -4982,23 +4035,17 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         process_generation_before_manual_restart.saturating_add(1)
     );
 
-    let autonomy_status_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-status")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--torii-url")
-        .arg(&restart_torii_url)
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        autonomy_status_after_restart.status.success(),
-        "autonomy status after restart failed with status {} and stderr: {}",
-        autonomy_status_after_restart.status,
-        String::from_utf8_lossy(&autonomy_status_after_restart.stderr)
+    let autonomy_status_after_restart =
+        soracloud_agent_command(dir.path(), &config, "autonomy-status")
+            .arg("--apartment-name")
+            .arg("ops_agent")
+            .arg("--torii-url")
+            .arg(&restart_torii_url)
+            .bounded_output()
+            .await?;
+    assert_soracloud_command_succeeded(
+        "autonomy status after restart",
+        &autonomy_status_after_restart,
     );
     let autonomy_status_after_restart_payload: Value =
         json::from_slice(&autonomy_status_after_restart.stdout).expect("autonomy status payload");
@@ -5039,23 +4086,17 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
             .is_some_and(|bytes| bytes >= persistent_bytes_after_first_run)
     );
 
-    let mailbox_status_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("mailbox-status")
-        .arg("--apartment-name")
-        .arg("worker_agent")
-        .arg("--torii-url")
-        .arg(&restart_torii_url)
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        mailbox_status_after_restart.status.success(),
-        "mailbox status after restart failed with status {} and stderr: {}",
-        mailbox_status_after_restart.status,
-        String::from_utf8_lossy(&mailbox_status_after_restart.stderr)
+    let mailbox_status_after_restart =
+        soracloud_agent_command(dir.path(), &config, "mailbox-status")
+            .arg("--apartment-name")
+            .arg("worker_agent")
+            .arg("--torii-url")
+            .arg(&restart_torii_url)
+            .bounded_output()
+            .await?;
+    assert_soracloud_command_succeeded(
+        "mailbox status after restart",
+        &mailbox_status_after_restart,
     );
     let mailbox_status_after_restart_payload: Value =
         json::from_slice(&mailbox_status_after_restart.stdout).expect("mailbox status payload");
@@ -5075,25 +4116,19 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         Some(message_id.as_str())
     );
 
-    let wallet_approve_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("wallet-approve")
-        .arg("--apartment-name")
-        .arg("ops_agent")
-        .arg("--request-id")
-        .arg(request_id)
-        .arg("--torii-url")
-        .arg(&restart_torii_url)
-        .envs(config.envs())
-        .bounded_output()
-        .await?;
-    assert!(
-        wallet_approve_after_restart.status.success(),
-        "wallet approve after restart failed with status {} and stderr: {}",
-        wallet_approve_after_restart.status,
-        String::from_utf8_lossy(&wallet_approve_after_restart.stderr)
+    let wallet_approve_after_restart =
+        soracloud_agent_command(dir.path(), &config, "wallet-approve")
+            .arg("--apartment-name")
+            .arg("ops_agent")
+            .arg("--request-id")
+            .arg(request_id)
+            .arg("--torii-url")
+            .arg(&restart_torii_url)
+            .bounded_output()
+            .await?;
+    assert_soracloud_command_succeeded(
+        "wallet approve after restart",
+        &wallet_approve_after_restart,
     );
     let wallet_approve_after_restart_payload: Value =
         json::from_slice(&wallet_approve_after_restart.stdout).expect("wallet approve payload");
@@ -5104,26 +4139,16 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         Some(0)
     );
 
-    let message_ack_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("message-ack")
+    let message_ack_after_restart = soracloud_agent_command(dir.path(), &config, "message-ack")
         .arg("--apartment-name")
         .arg("worker_agent")
         .arg("--message-id")
         .arg(message_id)
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        message_ack_after_restart.status.success(),
-        "message ack after restart failed with status {} and stderr: {}",
-        message_ack_after_restart.status,
-        String::from_utf8_lossy(&message_ack_after_restart.stderr)
-    );
+    assert_soracloud_command_succeeded("message ack after restart", &message_ack_after_restart);
     let message_ack_after_restart_payload: Value =
         json::from_slice(&message_ack_after_restart.stdout).expect("message ack payload");
     assert_eq!(
@@ -5133,11 +4158,7 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         Some(0)
     );
 
-    let run_after_restart = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("autonomy-run")
+    let run_after_restart = soracloud_agent_command(dir.path(), &config, "autonomy-run")
         .arg("--apartment-name")
         .arg("ops_agent")
         .arg("--artifact-hash")
@@ -5150,15 +4171,9 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
         .arg("after-restart")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        run_after_restart.status.success(),
-        "autonomy run after restart failed with status {} and stderr: {}",
-        run_after_restart.status,
-        String::from_utf8_lossy(&run_after_restart.stderr)
-    );
+    assert_soracloud_command_succeeded("autonomy run after restart", &run_after_restart);
     let run_after_restart_payload: Value =
         json::from_slice(&run_after_restart.stdout).expect("autonomy run after restart payload");
     assert_eq!(
@@ -5198,24 +4213,14 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
             .is_some_and(|bytes| bytes > persistent_bytes_after_first_run)
     );
 
-    let mailbox_status_empty = tokio::process::Command::new(program())
-        .current_dir(dir.path())
-        .arg("soracloud")
-        .arg("agent")
-        .arg("mailbox-status")
+    let mailbox_status_empty = soracloud_agent_command(dir.path(), &config, "mailbox-status")
         .arg("--apartment-name")
         .arg("worker_agent")
         .arg("--torii-url")
         .arg(&restart_torii_url)
-        .envs(config.envs())
         .bounded_output()
         .await?;
-    assert!(
-        mailbox_status_empty.status.success(),
-        "mailbox status final check failed with status {} and stderr: {}",
-        mailbox_status_empty.status,
-        String::from_utf8_lossy(&mailbox_status_empty.stderr)
-    );
+    assert_soracloud_command_succeeded("mailbox status final check", &mailbox_status_empty);
     let mailbox_status_empty_payload: Value =
         json::from_slice(&mailbox_status_empty.stdout).expect("mailbox status payload");
     assert_eq!(
@@ -5228,127 +4233,38 @@ async fn soracloud_agent_runtime_state_recovers_after_peer_restart_live_torii_co
     Ok(())
 }
 
-#[tokio::test]
-async fn soracloud_agent_autonomy_commands_require_torii_url() -> eyre::Result<()> {
-    let config = local_program_config();
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
-
-    let mut manifest: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
-        soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
-    )?)?;
-    manifest
-        .policy_capabilities
-        .push("agent.autonomy.run".parse().expect("valid capability"));
-    manifest.validate().expect("manifest should remain valid");
-
-    let manifest_path = dir.path().join("agent_apartment_manifest.json");
-    tokio::fs::write(
-        &manifest_path,
-        norito::json::to_vec_pretty(&manifest).expect("encode apartment manifest"),
-    )
-    .await?;
-
-    let deploy = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
-            "agent-deploy",
-            "--manifest",
-            &manifest_path.to_string_lossy(),
-            "--autonomy-budget-units",
-            "500",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&deploy);
-
-    let allow = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
-            "agent-artifact-allow",
-            "--apartment-name",
-            "ops_agent",
-            "--artifact-hash",
-            "hash:ABCD0123#01",
-            "--provenance-hash",
-            "hash:PROV0001#01",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&allow);
-
-    let run = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
-            "agent-autonomy-run",
-            "--apartment-name",
-            "ops_agent",
-            "--artifact-hash",
-            "hash:ABCD0123#01",
-            "--provenance-hash",
-            "hash:PROV0001#01",
-            "--budget-units",
-            "120",
-            "--run-label",
-            "nightly-train-step-1",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&run);
-
-    let status = run_soracloud_command(
-        dir.path(),
-        &config,
-        &["agent-autonomy-status", "--apartment-name", "ops_agent"],
-    )
-    .await?;
-    assert_requires_torii_url(&status);
-
-    let revoke = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
-            "agent-policy-revoke",
-            "--apartment-name",
-            "ops_agent",
-            "--capability",
-            "agent.autonomy.run",
-            "--reason",
-            "manual-review",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&revoke);
-
-    Ok(())
+#[derive(Clone, Copy)]
+enum SoracloudRemoteCommandGroup {
+    AgentAutonomy,
+    AgentWalletAndMailbox,
+    AgentLease,
+    HfSharedLease,
 }
 
-#[tokio::test]
-async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre::Result<()> {
+async fn assert_soracloud_remote_command_group_requires_torii_url(
+    group: SoracloudRemoteCommandGroup,
+) -> eyre::Result<()> {
     let config = local_program_config();
     let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
+    write_program_config(dir.path(), &config).await?;
 
-    let mut sender: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
+    let base: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
         soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
     )?)?;
+
+    let mut autonomy = base.clone();
+    autonomy
+        .policy_capabilities
+        .push("agent.autonomy.run".parse().expect("valid capability"));
+    autonomy
+        .validate()
+        .expect("autonomy manifest remains valid");
+
+    let mut sender = base.clone();
     sender
         .policy_capabilities
         .push("agent.mailbox.send".parse().expect("valid capability"));
-    sender
-        .validate()
-        .expect("sender manifest should remain valid");
+    sender.validate().expect("sender manifest remains valid");
 
     let mut recipient = sender.clone();
     recipient.apartment_name = "worker_agent".parse().expect("valid apartment name");
@@ -5360,49 +4276,68 @@ async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre
         .push("agent.mailbox.receive".parse().expect("valid capability"));
     recipient
         .validate()
-        .expect("recipient manifest should remain valid");
+        .expect("recipient manifest remains valid");
 
-    let sender_manifest_path = dir.path().join("sender_agent_manifest.json");
-    let recipient_manifest_path = dir.path().join("recipient_agent_manifest.json");
-    tokio::fs::write(
-        &sender_manifest_path,
-        norito::json::to_vec_pretty(&sender).expect("encode sender manifest"),
-    )
-    .await?;
-    tokio::fs::write(
-        &recipient_manifest_path,
-        norito::json::to_vec_pretty(&recipient).expect("encode recipient manifest"),
-    )
-    .await?;
+    let autonomy_path = dir.path().join("autonomy_agent_manifest.json");
+    let sender_path = dir.path().join("sender_agent_manifest.json");
+    let recipient_path = dir.path().join("recipient_agent_manifest.json");
+    let lease_path = dir.path().join("lease_agent_manifest.json");
+    for (path, manifest) in [
+        (&autonomy_path, &autonomy),
+        (&sender_path, &sender),
+        (&recipient_path, &recipient),
+        (&lease_path, &base),
+    ] {
+        write_soracloud_manifest(path, manifest).await?;
+    }
 
-    let sender_deploy = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+    let autonomy_path = autonomy_path.to_string_lossy();
+    let sender_path = sender_path.to_string_lossy();
+    let recipient_path = recipient_path.to_string_lossy();
+    let lease_path = lease_path.to_string_lossy();
+    let commands = vec![
+        owned_command(&[
             "agent-deploy",
             "--manifest",
-            &sender_manifest_path.to_string_lossy(),
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&sender_deploy);
-
-    let recipient_deploy = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
-            "agent-deploy",
-            "--manifest",
-            &recipient_manifest_path.to_string_lossy(),
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&recipient_deploy);
-
-    let wallet_request = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+            &autonomy_path,
+            "--autonomy-budget-units",
+            "500",
+        ]),
+        owned_command(&[
+            "agent-artifact-allow",
+            "--apartment-name",
+            "ops_agent",
+            "--artifact-hash",
+            "hash:ABCD0123#01",
+            "--provenance-hash",
+            "hash:PROV0001#01",
+        ]),
+        owned_command(&[
+            "agent-autonomy-run",
+            "--apartment-name",
+            "ops_agent",
+            "--artifact-hash",
+            "hash:ABCD0123#01",
+            "--provenance-hash",
+            "hash:PROV0001#01",
+            "--budget-units",
+            "120",
+            "--run-label",
+            "nightly-train-step-1",
+        ]),
+        owned_command(&["agent-autonomy-status", "--apartment-name", "ops_agent"]),
+        owned_command(&[
+            "agent-policy-revoke",
+            "--apartment-name",
+            "ops_agent",
+            "--capability",
+            "agent.autonomy.run",
+            "--reason",
+            "manual-review",
+        ]),
+        owned_command(&["agent-deploy", "--manifest", &sender_path]),
+        owned_command(&["agent-deploy", "--manifest", &recipient_path]),
+        owned_command(&[
             "agent-wallet-spend",
             "--apartment-name",
             "ops_agent",
@@ -5410,29 +4345,15 @@ async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre
             "61CtjvNd9T3THAR65GsMVHr82Bjc",
             "--amount-nanos",
             "1000000",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&wallet_request);
-
-    let wallet_approve = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-wallet-approve",
             "--apartment-name",
             "ops_agent",
             "--request-id",
             "req-1",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&wallet_approve);
-
-    let wallet_revoke = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-policy-revoke",
             "--apartment-name",
             "ops_agent",
@@ -5440,15 +4361,8 @@ async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre
             "wallet.sign",
             "--reason",
             "rotated",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&wallet_revoke);
-
-    let message_send = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-message-send",
             "--from-apartment",
             "ops_agent",
@@ -5458,88 +4372,30 @@ async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre
             "ops.sync",
             "--payload",
             "rotate-key-42",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&message_send);
-
-    let message_ack = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-message-ack",
             "--apartment-name",
             "worker_agent",
             "--message-id",
             "msg-1",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&message_ack);
-
-    let mailbox_status = run_soracloud_command(
-        dir.path(),
-        &config,
-        &["agent-mailbox-status", "--apartment-name", "worker_agent"],
-    )
-    .await?;
-    assert_requires_torii_url(&mailbox_status);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn soracloud_agent_lease_commands_require_torii_url() -> eyre::Result<()> {
-    let config = local_program_config();
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
-
-    let manifest: AgentApartmentManifestV1 = norito::json::from_slice(&std::fs::read(
-        soracloud_fixture("fixtures/soracloud/agent_apartment_manifest_v1.json"),
-    )?)?;
-    let manifest_path = dir.path().join("agent_apartment_manifest.json");
-    tokio::fs::write(
-        &manifest_path,
-        norito::json::to_vec_pretty(&manifest).expect("encode apartment manifest"),
-    )
-    .await?;
-
-    let deploy = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&["agent-mailbox-status", "--apartment-name", "worker_agent"]),
+        owned_command(&[
             "agent-deploy",
             "--manifest",
-            &manifest_path.to_string_lossy(),
+            &lease_path,
             "--lease-ticks",
             "1",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&deploy);
-
-    let renew = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-lease-renew",
             "--apartment-name",
             "ops_agent",
             "--lease-ticks",
             "20",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&renew);
-
-    let wallet = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-wallet-spend",
             "--apartment-name",
             "ops_agent",
@@ -5547,119 +4403,96 @@ async fn soracloud_agent_lease_commands_require_torii_url() -> eyre::Result<()> 
             "61CtjvNd9T3THAR65GsMVHr82Bjc",
             "--amount-nanos",
             "1000",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&wallet);
-
-    let restart = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "agent-restart",
             "--apartment-name",
             "ops_agent",
             "--reason",
             "operator-check",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&restart);
-
-    let status = run_soracloud_command(
-        dir.path(),
-        &config,
-        &["agent-status", "--apartment-name", "ops_agent"],
-    )
-    .await?;
-    assert_requires_torii_url(&status);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn soracloud_hf_shared_lease_commands_require_torii_url() -> eyre::Result<()> {
-    let config = local_program_config();
-    let dir = tempfile::tempdir()?;
-    tokio::fs::write(
-        dir.path().join("client.toml"),
-        toml::to_string(&config.toml())?.as_bytes(),
-    )
-    .await?;
-
-    let lease_term_ms = "60000".to_string();
-    let base_fee_nanos = "10000".to_string();
-    let lease_asset_definition = soracloud_hf_lease_asset_definition().to_string();
-
-    let deploy = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&["agent-status", "--apartment-name", "ops_agent"]),
+        owned_command(&[
             "hf-deploy",
             "--repo-id",
             "openai/gpt-oss",
             "--service-name",
             "hf_lease_a",
             "--lease-term-ms",
-            lease_term_ms.as_str(),
+            "60000",
             "--lease-asset-definition",
-            lease_asset_definition.as_str(),
+            SORACLOUD_HF_LEASE_ASSET_DEFINITION_LITERAL,
             "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&deploy);
-
-    let status = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+            "10000",
+        ]),
+        owned_command(&[
             "hf-status",
             "--repo-id",
             "openai/gpt-oss",
             "--lease-term-ms",
-            lease_term_ms.as_str(),
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&status);
-
-    let leave = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+            "60000",
+        ]),
+        owned_command(&[
             "hf-lease-leave",
             "--repo-id",
             "openai/gpt-oss",
             "--lease-term-ms",
-            lease_term_ms.as_str(),
+            "60000",
             "--service-name",
             "hf_lease_a",
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&leave);
-
-    let renew = run_soracloud_command(
-        dir.path(),
-        &config,
-        &[
+        ]),
+        owned_command(&[
             "hf-lease-renew",
             "--repo-id",
             "openai/gpt-oss",
             "--service-name",
             "hf_lease_renew",
             "--lease-term-ms",
-            lease_term_ms.as_str(),
+            "60000",
             "--lease-asset-definition",
-            lease_asset_definition.as_str(),
+            SORACLOUD_HF_LEASE_ASSET_DEFINITION_LITERAL,
             "--base-fee-nanos",
-            base_fee_nanos.as_str(),
-        ],
-    )
-    .await?;
-    assert_requires_torii_url(&renew);
+            "10000",
+        ]),
+    ];
 
-    Ok(())
+    let command_range = match group {
+        SoracloudRemoteCommandGroup::AgentAutonomy => 0..5,
+        SoracloudRemoteCommandGroup::AgentWalletAndMailbox => 5..13,
+        SoracloudRemoteCommandGroup::AgentLease => 13..18,
+        SoracloudRemoteCommandGroup::HfSharedLease => 18..22,
+    };
+    assert_commands_require_torii_url(dir.path(), &config, &commands[command_range]).await
+}
+
+#[tokio::test]
+async fn soracloud_agent_autonomy_commands_require_torii_url() -> eyre::Result<()> {
+    assert_soracloud_remote_command_group_requires_torii_url(
+        SoracloudRemoteCommandGroup::AgentAutonomy,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn soracloud_agent_wallet_and_mailbox_commands_require_torii_url() -> eyre::Result<()> {
+    assert_soracloud_remote_command_group_requires_torii_url(
+        SoracloudRemoteCommandGroup::AgentWalletAndMailbox,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn soracloud_agent_lease_commands_require_torii_url() -> eyre::Result<()> {
+    assert_soracloud_remote_command_group_requires_torii_url(
+        SoracloudRemoteCommandGroup::AgentLease,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn soracloud_hf_shared_lease_commands_require_torii_url() -> eyre::Result<()> {
+    assert_soracloud_remote_command_group_requires_torii_url(
+        SoracloudRemoteCommandGroup::HfSharedLease,
+    )
+    .await
 }

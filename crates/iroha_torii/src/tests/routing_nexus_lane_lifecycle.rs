@@ -22,18 +22,15 @@ fn enabled_state_for_lifecycle_test() -> Arc<CoreState> {
 #[test]
 fn lane_lifecycle_status_binds_exact_current_catalog() {
     let state = enabled_state_for_lifecycle_test();
-    let status = handle_get_nexus_lane_lifecycle(&state).expect("lifecycle status");
+    let status = handle_get_nexus_lane_lifecycle(&state).unwrap();
     assert!(status.nexus_enabled);
     let view = state.view();
-    assert_eq!(
-        status.validate().expect("validate lifecycle status"),
-        view.nexus.lane_catalog
-    );
+    assert_eq!(status.validate().unwrap(), view.nexus.lane_catalog);
     let expected_incarnations =
         iroha_data_model::nexus::LaneLifecycleParameterV1::canonical_incarnations(
             &view.nexus.lane_catalog,
             &view.lane_incarnations,
         )
-        .expect("canonical committed incarnations");
+        .unwrap();
     assert_eq!(status.incarnations, expected_incarnations);
 }

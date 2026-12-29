@@ -1,6 +1,7 @@
 //! Attribute-like macro for instrumenting `isi` for `prometheus`
 //! metrics. See [`macro@metrics`] for more details.
 
+#[path = "../../iroha_derive_primitives/src/emitter_ext.rs"]
 mod emitter_ext;
 
 use emitter_ext::EmitterExt;

@@ -1,41 +1,5 @@
 // Reputation operation binding and publisher-key regressions.
 
-#[test]
-fn operation_keys_bind_phase_material_and_signed_result() {
-    let signing = publication_idempotency_key(
-        b"sorafs-reputation-threshold-signing-operation-v1",
-        1,
-        [0xC1; 32],
-        None,
-    )
-    .expect("signing key");
-    let governance = publication_idempotency_key(
-        b"sorafs-reputation-governance-publication-operation-v1",
-        1,
-        [0xC1; 32],
-        Some([0xC2; 32]),
-    )
-    .expect("governance key");
-    let substituted = publication_idempotency_key(
-        b"sorafs-reputation-governance-publication-operation-v1",
-        1,
-        [0xC1; 32],
-        Some([0xC3; 32]),
-    )
-    .expect("substituted key");
-    assert_ne!(signing, governance);
-    assert_ne!(governance, substituted);
-}
+reputation_runtime_logical_case!(#[test] reputation_runtime_case_0068, "operation_keys_bind_phase_material_and_signed_result", "crates/sorafs_node/src/reputation/runtime_operation_binding_tests.rs", "84ca5729f32644e5fa34bc56162cf4d2f04e314913c3325abae4f283d31dd37c", "d85e079e1a05e124624bf821ef055394cf794f8ee7d9bd9b128b651caec0c9f0", "23a2eb8340cfed84a78171c1f97083b55ffb82745ae37321022a80479703abca", "87ec2d893438530e0577e4b7be2ac5a11a9391c01e29766977214c740d99d113", 5 => { let signing = publication_idempotency_key ( b"sorafs-reputation-threshold-signing-operation-v1" , 1 , [ 0xC1 ; 32 ] , None , ) . expect ( "signing key" ) ; let governance = publication_idempotency_key ( b"sorafs-reputation-governance-publication-operation-v1" , 1 , [ 0xC1 ; 32 ] , Some ( [ 0xC2 ; 32 ] ) , ) . expect ( "governance key" ) ; let substituted = publication_idempotency_key ( b"sorafs-reputation-governance-publication-operation-v1" , 1 , [ 0xC1 ; 32 ] , Some ( [ 0xC3 ; 32 ] ) , ) . expect ( "substituted key" ) ; assert_ne ! ( signing , governance ) ; assert_ne ! ( governance , substituted ) ; });
 
-#[test]
-fn governance_publisher_key_rejects_weak_and_noncanonical_points() {
-    let mut weak_identity = [0_u8; 32];
-    weak_identity[0] = 1;
-    assert!(!valid_ed25519_verifying_key(weak_identity));
-    assert!(!valid_ed25519_verifying_key([0xFF; 32]));
-    assert!(valid_ed25519_verifying_key(
-        SigningKey::from_bytes(&[0xD1; 32])
-            .verifying_key()
-            .to_bytes()
-    ));
-}
+reputation_runtime_logical_case!(#[test] reputation_runtime_case_0069, "governance_publisher_key_rejects_weak_and_noncanonical_points", "crates/sorafs_node/src/reputation/runtime_operation_binding_tests.rs", "84ca5729f32644e5fa34bc56162cf4d2f04e314913c3325abae4f283d31dd37c", "57d54a362c494acc9385e90bbed8231cc6a88387f1158d8bc8fec42d01af4f9c", "e4165c0ef2867d1989bc161cfa1cd83086ab1293c233a7bcf61eca84e98db35d", "da4af635f2ce3e3490d42a18c0e03d6c7f1090aba75648d63c0188d6887f6c23", 3 => { let mut weak_identity = [ 0_u8 ; 32 ] ; weak_identity [ 0 ] = 1 ; assert ! ( ! valid_ed25519_verifying_key ( weak_identity ) ) ; assert ! ( ! valid_ed25519_verifying_key ( [ 0xFF ; 32 ] ) ) ; assert ! ( valid_ed25519_verifying_key ( SigningKey :: from_bytes ( & [ 0xD1 ; 32 ] ) . verifying_key ( ) . to_bytes ( ) ) ) ; });

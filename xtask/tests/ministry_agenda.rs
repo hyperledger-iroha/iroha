@@ -5,8 +5,7 @@ use norito::json::{self as serde_json, Value};
 use tempfile::TempDir;
 
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+    super::workspace_parent()
         .expect("xtask workspace root")
         .to_path_buf()
 }

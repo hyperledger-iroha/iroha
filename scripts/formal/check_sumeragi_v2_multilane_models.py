@@ -60,9 +60,13 @@ TLC_RUNNER_RELATIVE = Path("scripts/formal/run_sumeragi_v2_tlc.sh")
 TLC_MUTATION_RUNNER_RELATIVE = Path(
     "scripts/formal/run_sumeragi_v2_multilane_mutations.sh"
 )
-FORMAL_WORKFLOW_RELATIVES = (
-    Path(".github/workflows/pr.yml"),
+PENDING_FORMAL_WORKFLOW_RELATIVES = (Path(".github/workflows/pr.yml"),)
+PINNED_FORMAL_WORKFLOW_RELATIVES = (
     Path(".github/workflows/nightly_sumeragi_formal.yml"),
+)
+FORMAL_WORKFLOW_RELATIVES = (
+    *PENDING_FORMAL_WORKFLOW_RELATIVES,
+    *PINNED_FORMAL_WORKFLOW_RELATIVES,
 )
 README_RELATIVE = FORMAL_RELATIVE / "README.md"
 APALACHE_VERSION = "0.52.2"
@@ -94,6 +98,10 @@ RUST_DECLARATION_TEMPLATES = {
         r"enum[ \t]+{symbol}\b"
     ),
     "macro": r"(?m)^[ \t]*macro_rules![ \t]+{symbol}\b",
+    "logical_case": (
+        r"(?m)#\[test\][ \t]*(?:#\[[^\]\n]+\][ \t]*)*"
+        r"(?:sync|async)[ \t]+{symbol}\b[^\n]*?=>[ \t]*"
+    ),
 }
 RUST_BINDING_KINDS = frozenset((*RUST_DECLARATION_TEMPLATES, "method"))
 EXPECTED_CLOSURE_INVARIANTS = {
@@ -2924,7 +2932,7 @@ def _validate_apalache_gate(root: Path, errors: list[str]) -> None:
           bash scripts/formal/install_apalache.sh 0.52.2
           bash scripts/formal/install_sumeragi_v2_verus.sh
 """
-    for workflow_relative in FORMAL_WORKFLOW_RELATIVES:
+    for workflow_relative in PINNED_FORMAL_WORKFLOW_RELATIVES:
         workflow = root / workflow_relative
         if _regular_file(workflow, "Sumeragi v2 formal workflow", errors):
             workflow_source = workflow.read_text(encoding="utf-8")
@@ -2932,6 +2940,28 @@ def _validate_apalache_gate(root: Path, errors: list[str]) -> None:
                 errors.append(
                     f"{workflow}: pinned formal install block must contain the "
                     "Apalache 0.52.2 installer exactly once"
+                )
+    pending_formal_block = """      - name: Validate pending authenticated Sumeragi formal inputs
+        run: |
+          python3 scripts/run_authenticated_sumeragi_formal.py \\
+            --root "$GITHUB_WORKSPACE" \\
+            --qualification ci/sumeragi_formal_qualification.json \\
+            --expected-source-commit "$GITHUB_SHA" \\
+            --json-out "$RUNNER_TEMP/sumeragi-formal-preflight.json"
+"""
+    for workflow_relative in PENDING_FORMAL_WORKFLOW_RELATIVES:
+        workflow = root / workflow_relative
+        if _regular_file(workflow, "Sumeragi v2 formal workflow", errors):
+            workflow_source = workflow.read_text(encoding="utf-8")
+            if workflow_source.count(pending_formal_block) != 1:
+                errors.append(
+                    f"{workflow}: pending authenticated formal preflight must "
+                    "occur exactly once"
+                )
+            if workflow_install_block in workflow_source:
+                errors.append(
+                    f"{workflow}: pending authenticated formal preflight must "
+                    "not install or execute formal tools"
                 )
     readme = root / README_RELATIVE
     if _regular_file(readme, "Sumeragi v2 formal README", errors):

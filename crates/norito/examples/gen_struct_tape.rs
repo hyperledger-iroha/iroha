@@ -1,5 +1,5 @@
 //! Generate structural tape (offsets) from JSON input, printed to stdout.
-//! Usage: cargo run -p norito --example gen_struct_tape --features json -- <file.json>
+//! Usage: cargo run -p norito --example gen_struct_tape --features dev-tools --features json -- <file.json>
 
 use std::{env, fs};
 

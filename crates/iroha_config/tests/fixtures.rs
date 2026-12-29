@@ -1,6 +1,18 @@
 #![allow(clippy::assertions_on_constants)]
 //! Test fixtures exercising `iroha_config` parameter loading and validation.
 
+macro_rules! config_fixture_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -145,22 +157,10 @@ fn load_user_config_from_fixtures(
 
 #[test]
 fn quic_datagram_buffers_default_to_one_mib() {
-    assert_eq!(
-        defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),
-        1024 * 1024
-    );
-    assert_eq!(
-        defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get(),
-        1024 * 1024
-    );
-    assert!(
-        defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get()
-            >= defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get()
-    );
-    assert!(
-        defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get()
-            >= defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get()
-    );
+    config_fixture_exact_check!(eq => defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),1024*1024);
+    config_fixture_exact_check!(eq => defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get(),1024*1024);
+    config_fixture_exact_check!(bool => defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get()>=defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get());
+    config_fixture_exact_check!(bool => defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get()>=defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get());
 }
 
 /// This test not only asserts that the minimal set of fields is enough;
@@ -187,14 +187,8 @@ fn torii_receipt_signer_parses() {
         "ed01208BA62848CF767D72E7F7F4B9D2D7BA07FEE33760F79ABE5597A51520E292A0CB",
     )
     .expect("receipt public key");
-    assert_eq!(signer.public_key(), &expected);
-    assert_eq!(
-        signer
-            .public_key()
-            .try_algorithm()
-            .expect("fixture receipt public key must be well-formed"),
-        Algorithm::Ed25519
-    );
+    config_fixture_exact_check!(eq => signer.public_key(),&expected);
+    config_fixture_exact_check!(eq => signer.public_key().try_algorithm().expect("fixture receipt public key must be well-formed"),Algorithm::Ed25519);
 }
 
 #[test]
@@ -204,21 +198,17 @@ fn torii_ram_lfe_parses() {
         .torii
         .ram_lfe
         .expect("RAM-LFE runtime should be configured");
-    assert_eq!(runtime.programs.len(), 1);
+    config_fixture_exact_check!(eq => runtime.programs.len(),1);
 
     let program = &runtime.programs[0];
     let expected_program_id = "phone_retail".parse().expect("program id");
-    assert_eq!(program.program_id, expected_program_id);
-    assert_eq!(program.secret.as_bytes(), &[0x01, 0x02, 0x03, 0x04]);
+    config_fixture_exact_check!(eq => program.program_id,expected_program_id);
+    config_fixture_exact_check!(eq => program.secret.as_bytes(),&[0x01,0x02,0x03,0x04]);
     let debug = format!("{runtime:?}");
-    assert!(debug.contains("REDACTED RAM-LFE secret"));
-    assert!(!debug.contains("01020304"));
-    assert!(!debug.contains("4e525430"));
-    assert_eq!(
-        program.receipt_ttl,
-        Some(Duration::from_millis(30_000)),
-        "receipt ttl should parse as milliseconds"
-    );
+    config_fixture_exact_check!(bool => debug.contains("REDACTED RAM-LFE secret"));
+    config_fixture_exact_check!(bool => !debug.contains("01020304"));
+    config_fixture_exact_check!(bool => !debug.contains("4e525430"));
+    config_fixture_exact_check!(eq => program.receipt_ttl,Some(Duration::from_millis(30_000)),"receipt ttl should parse as milliseconds");
 }
 
 #[test]
@@ -226,8 +216,8 @@ fn ivm_banner_defaults_enabled() {
     let config = load_config_from_fixtures("minimal_with_trusted_peers.toml")
         .expect("config should be valid");
 
-    assert!(config.ivm.banner.show, "banner should default to on");
-    assert!(config.ivm.banner.beep, "beep should default to on");
+    config_fixture_exact_check!(bool => config.ivm.banner.show,"banner should default to on");
+    config_fixture_exact_check!(bool => config.ivm.banner.beep,"beep should default to on");
 }
 
 #[test]
@@ -235,11 +225,7 @@ fn torii_max_content_len_defaults_to_sixty_four_megabytes() {
     let config = load_config_from_fixtures("minimal_with_trusted_peers.toml")
         .expect("config should be valid");
 
-    assert_eq!(
-        config.torii.max_content_len.0,
-        defaults::torii::MAX_CONTENT_LEN.0,
-        "minimal configs should inherit the runtime Torii body-cap default"
-    );
+    config_fixture_exact_check!(eq => config.torii.max_content_len.0,defaults::torii::MAX_CONTENT_LEN.0,"minimal configs should inherit the runtime Torii body-cap default");
 }
 
 #[test]
@@ -247,14 +233,8 @@ fn ivm_banner_override_applies() {
     let config =
         load_config_from_fixtures("ivm_banner_override.toml").expect("config should be valid");
 
-    assert!(
-        !config.ivm.banner.show,
-        "override should disable banner rendering"
-    );
-    assert!(
-        !config.ivm.banner.beep,
-        "override should disable beep rendering"
-    );
+    config_fixture_exact_check!(bool => !config.ivm.banner.show,"override should disable banner rendering");
+    config_fixture_exact_check!(bool => !config.ivm.banner.beep,"override should disable beep rendering");
 }
 
 #[test]
@@ -276,8 +256,8 @@ fn nexus_lane_requires_alias() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -308,8 +288,8 @@ fn nexus_rejects_zero_axt_slot_length() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -327,9 +307,9 @@ fn nexus_relay_worker_requires_lane_relay_burn() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let error = format!("{:?}", emitter.into_result().expect_err("invalid config"));
-    assert!(error.contains("nexus.relay_worker.enabled"));
+    config_fixture_exact_check!(bool => error.contains("nexus.relay_worker.enabled"));
 }
 
 #[test]
@@ -355,31 +335,22 @@ fn nexus_relay_worker_parses_with_lane_relay_burn() {
 
     let parsed = nexus.parse(&mut emitter).expect("valid config");
     emitter.into_result().expect("no parse errors");
-    assert!(parsed.relay_worker.enabled);
-    assert_eq!(parsed.relay_worker.max_retry_attempts.get(), 3);
-    assert_eq!(
-        parsed.fees.settlement_mode,
-        NexusFeeSettlementMode::LaneRelayBurn
-    );
-    assert_eq!(
-        parsed.fees.sponsor_vault_custody_account_id,
-        defaults::nexus::fees::sponsor_vault_custody_account_id()
-    );
+    config_fixture_exact_check!(bool => parsed.relay_worker.enabled);
+    config_fixture_exact_check!(eq => parsed.relay_worker.max_retry_attempts.get(),3);
+    config_fixture_exact_check!(eq => parsed.fees.settlement_mode,NexusFeeSettlementMode::LaneRelayBurn);
+    config_fixture_exact_check!(eq => parsed.fees.sponsor_vault_custody_account_id,defaults::nexus::fees::sponsor_vault_custody_account_id());
 }
 
 #[test]
 fn nexus_rejects_out_of_range_axt_slot_length() {
     let result = load_config_from_fixtures("bad.nexus_axt_slot_length_too_large.toml");
-    assert!(
-        result.is_err(),
-        "slot length above guardrail must be rejected"
-    );
+    config_fixture_exact_check!(bool => result.is_err(),"slot length above guardrail must be rejected");
 }
 
 #[test]
 fn nexus_rejects_negative_axt_slot_length() {
     let result = load_config_from_fixtures("bad.nexus_axt_slot_length_negative.toml");
-    assert!(result.is_err(), "negative slot length must be rejected");
+    config_fixture_exact_check!(bool => result.is_err(),"negative slot length must be rejected");
 }
 
 #[test]
@@ -409,8 +380,8 @@ fn nexus_rejects_axt_clock_skew_above_slot_length() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -439,26 +410,23 @@ fn nexus_rejects_zero_axt_replay_retention_slots() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
 fn nexus_rejects_out_of_range_axt_replay_retention_slots() {
     let result = load_config_from_fixtures("bad.nexus_axt_replay_retention_too_large.toml");
-    assert!(
-        result.is_err(),
-        "replay retention above guardrail must be rejected"
-    );
+    config_fixture_exact_check!(bool => result.is_err(),"replay retention above guardrail must be rejected");
 }
 
 #[test]
 fn nexus_axt_fields_load_from_fixture() {
     let config = load_config_from_fixtures("nexus_axt_full.toml").expect("config should be valid");
-    assert_eq!(config.nexus.axt.slot_length_ms.get(), 1_000);
-    assert_eq!(config.nexus.axt.max_clock_skew_ms, 250);
-    assert_eq!(config.nexus.axt.proof_cache_ttl_slots.get(), 8);
-    assert_eq!(config.nexus.axt.replay_retention_slots.get(), 256);
+    config_fixture_exact_check!(eq => config.nexus.axt.slot_length_ms.get(),1_000);
+    config_fixture_exact_check!(eq => config.nexus.axt.max_clock_skew_ms,250);
+    config_fixture_exact_check!(eq => config.nexus.axt.proof_cache_ttl_slots.get(),8);
+    config_fixture_exact_check!(eq => config.nexus.axt.replay_retention_slots.get(),256);
 }
 
 #[test]
@@ -466,14 +434,8 @@ fn nexus_multilane_requires_enable_flag() {
     let result = load_config_from_fixtures("bad.nexus_multilane_disabled.toml");
     let err = result.expect_err("multi-lane catalogs must require nexus.enabled");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("nexus.enabled"),
-        "error should point at nexus.enabled being required (got {debug})"
-    );
-    assert!(
-        debug.contains("multi-lane"),
-        "error should mention multi-lane catalogs (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("nexus.enabled"),"error should point at nexus.enabled being required (got {debug})");
+    config_fixture_exact_check!(bool => debug.contains("multi-lane"),"error should mention multi-lane catalogs (got {debug})");
 }
 
 #[test]
@@ -481,14 +443,8 @@ fn nexus_lane_overrides_rejected_when_disabled() {
     let result = load_config_from_fixtures("bad.nexus_lane_overrides_disabled.toml");
     let err = result.expect_err("lane overrides must be rejected when nexus is disabled");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("nexus.enabled"),
-        "error should point at nexus.enabled being required (got {debug})"
-    );
-    assert!(
-        debug.contains("single-lane"),
-        "error should explain that overrides are ignored in single-lane mode (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("nexus.enabled"),"error should point at nexus.enabled being required (got {debug})");
+    config_fixture_exact_check!(bool => debug.contains("single-lane"),"error should explain that overrides are ignored in single-lane mode (got {debug})");
 }
 
 #[test]
@@ -496,12 +452,7 @@ fn sumeragi_v2_rejects_unknown_v1_actor_and_global_rbc_fields() {
     let report = load_config_from_fixtures("bad.sumeragi_legacy_v1_fields.toml")
         .expect_err("retired v1 actor/global-RBC schema must be rejected");
     let message = format!("{report:?}");
-    assert!(
-        message.contains("collectors")
-            || message.contains("advanced")
-            || message.contains("recovery"),
-        "diagnostic should identify a retired v1 table: {message}",
-    );
+    config_fixture_exact_check!(bool => message.contains("collectors")||message.contains("advanced")||message.contains("recovery"),"diagnostic should identify a retired v1 table: {message}",);
 }
 
 #[test]
@@ -527,7 +478,7 @@ fn nexus_lane_relay_emergency_requires_nexus_enabled() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter
         .into_result()
         .expect_err("lane relay emergency should require nexus.enabled");
@@ -564,7 +515,7 @@ fn nexus_lane_relay_emergency_rejects_zero_threshold() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter
         .into_result()
         .expect_err("zero threshold must be rejected");
@@ -601,7 +552,7 @@ fn nexus_lane_relay_emergency_rejects_threshold_above_members() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter
         .into_result()
         .expect_err("threshold above members must be rejected");
@@ -632,7 +583,7 @@ fn nexus_storage_weights_require_full_budget() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter
         .into_result()
         .expect_err("invalid storage weights must be rejected");
@@ -660,7 +611,7 @@ fn nexus_storage_weights_require_positive_subsystem_shares() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter
         .into_result()
         .expect_err("a zero subsystem storage share must be rejected");
@@ -680,19 +631,65 @@ fn nexus_profile_template_enables_multilane_defaults() {
 
     let source = fs::read_to_string(&config_path).expect("read Nexus signing profile");
     let mut table: toml::Table = toml::from_str(&source).expect("parse Nexus signing profile");
-    let expected_hash = table
+
+    let validator_private_key_file = table
+        .remove("private_key_file")
+        .expect("Nexus signing profile validator private-key file");
+    config_fixture_exact_check!(eq => validator_private_key_file.as_str(),Some("/run/secrets/iroha/nexus-validator-private-key"));
+    table.insert(
+        "private_key".to_owned(),
+        TomlValue::String(
+            "8926201CA347641228C3B79AA43839DEDC85FA51C0E8B9B6A00F6B0D6B0423E902973F".to_owned(),
+        ),
+    );
+    let transport_private_key_file = table
+        .remove("soranet_transport_private_key_file")
+        .expect("Nexus signing profile SoraNet transport private-key file");
+    config_fixture_exact_check!(eq => transport_private_key_file.as_str(),Some("/run/secrets/iroha/nexus-soranet-transport-private-key"));
+    let transport_key_pair = fixture_soranet_transport_key_pair();
+    table.insert(
+        "soranet_transport_public_key".to_owned(),
+        TomlValue::String(transport_key_pair.public_key().to_string()),
+    );
+    table.insert(
+        "soranet_transport_private_key".to_owned(),
+        TomlValue::String(ExposedPrivateKey(transport_key_pair.private_key().clone()).to_string()),
+    );
+    let streaming = table
+        .get_mut("streaming")
+        .and_then(TomlValue::as_table_mut)
+        .expect("Nexus signing profile streaming table");
+    let streaming_private_key_file = streaming
+        .remove("identity_private_key_file")
+        .expect("Nexus signing profile streaming private-key file");
+    config_fixture_exact_check!(eq => streaming_private_key_file.as_str(),Some("/run/secrets/iroha/nexus-streaming-identity-private-key"));
+    let streaming_key_pair = fixture_streaming_key_pair();
+    streaming.insert(
+        "identity_public_key".to_owned(),
+        TomlValue::String(streaming_key_pair.public_key().to_string()),
+    );
+    streaming.insert(
+        "identity_private_key".to_owned(),
+        TomlValue::String(ExposedPrivateKey(streaming_key_pair.private_key().clone()).to_string()),
+    );
+    let genesis = table
         .get_mut("genesis")
         .and_then(TomlValue::as_table_mut)
-        .and_then(|genesis| genesis.get_mut("expected_hash"))
-        .expect("Nexus signing profile expected-hash placeholder");
-    assert_eq!(
-        expected_hash.as_str(),
-        Some("REPLACE_WITH_GENESIS_EXPECTED_HASH")
-    );
-    // Substitute only inside this inspection test; the checked-in profile must fail runtime
-    // normalization until an operator provisions the signed genesis hash.
-    *expected_hash = TomlValue::String(
-        Hash::new(b"iroha-config non-runtime Nexus profile inspection").to_string(),
+        .expect("Nexus signing profile genesis table");
+    let expected_hash_file = genesis
+        .remove("expected_hash_file")
+        .expect("Nexus signing profile expected-hash file");
+    config_fixture_exact_check!(eq => expected_hash_file.as_str(),Some("/run/iroha/genesis.expected_hash"));
+    // Substitute only inside this inspection test; the checked-in profile resolves the hash
+    // from an operator-provisioned runtime file.
+    genesis.insert(
+        "expected_hash".to_owned(),
+        TomlValue::String(norito::literal::format(
+            "hash",
+            &Hash::new(b"iroha-config non-runtime Nexus profile inspection")
+                .to_string()
+                .to_ascii_uppercase(),
+        )),
     );
 
     let config = ConfigReader::new()
@@ -702,24 +699,17 @@ fn nexus_profile_template_enables_multilane_defaults() {
         .and_then(|user| user.parse().change_context(FixtureConfigLoadError))
         .expect("Nexus profile config should parse");
 
-    assert!(
-        config.nexus.enabled,
-        "Nexus profile must set nexus.enabled = true"
-    );
-    assert_eq!(config.nexus.lane_catalog.lane_count().get(), 3);
-    assert_eq!(
-        config.nexus.dataspace_catalog.entries().len(),
-        3,
-        "profile should ship dataspace catalog entries for each lane"
-    );
-    let lane_aliases: Vec<_> = config
+    config_fixture_exact_check!(bool => config.nexus.enabled,"Nexus profile must set nexus.enabled = true");
+    config_fixture_exact_check!(eq => config.nexus.lane_catalog.lane_count().get(),3);
+    config_fixture_exact_check!(eq => config.nexus.dataspace_catalog.entries().len(),1,"logical lanes sharing one validator topology must not become dataspaces");
+    let lane_bindings: Vec<_> = config
         .nexus
         .lane_catalog
         .lanes()
         .iter()
-        .map(|lane| lane.alias.as_str())
+        .map(|lane| (lane.alias.as_str(), lane.dataspace_id))
         .collect();
-    assert_eq!(lane_aliases, ["core", "governance", "zk"]);
+    config_fixture_exact_check!(eq => lane_bindings,[("core",iroha_data_model::nexus::DataSpaceId::UNIVERSAL,),("governance",iroha_data_model::nexus::DataSpaceId::UNIVERSAL,),("zk",iroha_data_model::nexus::DataSpaceId::UNIVERSAL),]);
     let dataspace_aliases: Vec<_> = config
         .nexus
         .dataspace_catalog
@@ -727,17 +717,77 @@ fn nexus_profile_template_enables_multilane_defaults() {
         .iter()
         .map(|entry| entry.alias.as_str())
         .collect();
-    assert_eq!(dataspace_aliases, ["universal", "governance", "zk"]);
-    assert_eq!(config.nexus.routing_policy.rules.len(), 2);
-    assert!(
-        !config.nexus.lane_relay_emergency.enabled,
-        "Nexus profile must leave lane relay emergency overrides disabled by default"
-    );
-    assert_eq!(
-        config.nexus.lane_relay_emergency.multisig_threshold.get(),
-        3
-    );
-    assert_eq!(config.nexus.lane_relay_emergency.multisig_members.get(), 5);
+    config_fixture_exact_check!(eq => dataspace_aliases,["universal"]);
+    config_fixture_exact_check!(eq => config.nexus.routing_policy.rules.len(),2);
+    config_fixture_exact_check!(bool => config.nexus.routing_policy.rules.iter().all(|rule|{rule.dataspace==Some(iroha_data_model::nexus::DataSpaceId::UNIVERSAL)}));
+    config_fixture_exact_check!(bool => !config.nexus.lane_relay_emergency.enabled,"Nexus profile must leave lane relay emergency overrides disabled by default");
+    config_fixture_exact_check!(eq => config.nexus.lane_relay_emergency.multisig_threshold.get(),3);
+    config_fixture_exact_check!(eq => config.nexus.lane_relay_emergency.multisig_members.get(),5);
+}
+
+#[test]
+fn minamoto_mainnet_profile_keeps_logical_lanes_in_universal() {
+    let config_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("configs/soranexus/nexus/config.toml");
+    let raw = fs::read_to_string(&config_path).expect("Minamoto mainnet config should exist");
+    let doc: TomlValue = toml::from_str(&raw).expect("Minamoto config should be valid TOML");
+    let nexus = doc
+        .get("nexus")
+        .and_then(TomlValue::as_table)
+        .expect("Minamoto nexus topology should be configured");
+    config_fixture_exact_check!(eq => nexus.get("lane_count").and_then(TomlValue::as_integer),Some(3));
+    let lane_bindings: Vec<_> = nexus
+        .get("lane_catalog")
+        .and_then(TomlValue::as_array)
+        .expect("Minamoto lane catalog should be configured")
+        .iter()
+        .map(|lane| {
+            (
+                lane.get("alias")
+                    .and_then(TomlValue::as_str)
+                    .expect("every Minamoto lane should have an alias"),
+                lane.get("dataspace")
+                    .and_then(TomlValue::as_str)
+                    .expect("every Minamoto lane should bind to a dataspace"),
+            )
+        })
+        .collect();
+    config_fixture_exact_check!(eq => lane_bindings,[("core","universal"),("governance","universal"),("zk","universal"),],"logical governance and zk lanes must share the mainnet server topology");
+    let dataspace_aliases: Vec<_> = nexus
+        .get("dataspace_catalog")
+        .and_then(TomlValue::as_array)
+        .expect("Minamoto dataspace catalog should be configured")
+        .iter()
+        .map(|entry| {
+            entry
+                .get("alias")
+                .and_then(TomlValue::as_str)
+                .expect("every Minamoto dataspace should have an alias")
+        })
+        .collect();
+    config_fixture_exact_check!(eq => dataspace_aliases,["universal"],"governance and zk are lane names, not physical dataspaces");
+    let route_bindings: Vec<_> = nexus
+        .get("routing_policy")
+        .and_then(TomlValue::as_table)
+        .and_then(|policy| policy.get("rules"))
+        .and_then(TomlValue::as_array)
+        .expect("Minamoto routing rules should be configured")
+        .iter()
+        .map(|rule| {
+            (
+                rule.get("lane")
+                    .and_then(TomlValue::as_integer)
+                    .expect("every Minamoto route should select a lane"),
+                rule.get("dataspace")
+                    .and_then(TomlValue::as_str)
+                    .expect("every Minamoto route should select a dataspace"),
+            )
+        })
+        .collect();
+    config_fixture_exact_check!(eq => route_bindings,[(1,"universal"),(2,"universal")]);
 }
 
 #[test]
@@ -747,20 +797,11 @@ fn lane_profile_home_applies_throttles() {
     let expected_limits = LaneProfile::Home.derived_limits();
     let network = &config.network;
 
-    assert_eq!(network.lane_profile, LaneProfile::Home);
-    assert_eq!(network.max_incoming, expected_limits.max_incoming);
-    assert_eq!(
-        network.max_total_connections,
-        expected_limits.max_total_connections
-    );
-    assert_eq!(
-        network.low_priority_bytes_per_sec,
-        expected_limits.low_priority_bytes_per_sec
-    );
-    assert_eq!(
-        network.low_priority_rate_per_sec,
-        expected_limits.low_priority_rate_per_sec
-    );
+    config_fixture_exact_check!(eq => network.lane_profile,LaneProfile::Home);
+    config_fixture_exact_check!(eq => network.max_incoming,expected_limits.max_incoming);
+    config_fixture_exact_check!(eq => network.max_total_connections,expected_limits.max_total_connections);
+    config_fixture_exact_check!(eq => network.low_priority_bytes_per_sec,expected_limits.low_priority_bytes_per_sec);
+    config_fixture_exact_check!(eq => network.low_priority_rate_per_sec,expected_limits.low_priority_rate_per_sec);
 }
 
 #[test]
@@ -769,143 +810,75 @@ fn streaming_soranet_overrides_apply() {
         .expect("config should load with soranet overrides");
     let soranet = &config.streaming.soranet;
 
-    assert!(
-        soranet.enabled,
-        "override should keep SoraNet provisioning enabled"
-    );
-    assert_eq!(
-        soranet.exit_multiaddr, "/dns/test-exit/quic",
-        "override exit multiaddr should propagate"
-    );
-    assert_eq!(
-        soranet.padding_budget_ms,
-        Some(42),
-        "override padding budget should propagate"
-    );
-    assert_eq!(
-        soranet.access_kind,
-        StreamingSoranetAccessKind::ReadOnly,
-        "access policy override should convert into runtime enum"
-    );
-    assert_eq!(
-        soranet.channel_salt, "custom.seed.v1",
-        "channel salt override should propagate as provided string"
-    );
-    assert_eq!(
-        soranet.provision_window_segments,
-        defaults::streaming::soranet::PROVISION_WINDOW_SEGMENTS,
-        "provision window should default when not overridden"
-    );
-    assert_eq!(
-        soranet.provision_queue_capacity,
-        defaults::streaming::soranet::PROVISION_QUEUE_CAPACITY,
-        "provision queue capacity should default when not overridden"
-    );
+    config_fixture_exact_check!(bool => soranet.enabled,"override should keep SoraNet provisioning enabled");
+    config_fixture_exact_check!(eq => soranet.exit_multiaddr,"/dns/test-exit/quic","override exit multiaddr should propagate");
+    config_fixture_exact_check!(eq => soranet.padding_budget_ms,Some(42),"override padding budget should propagate");
+    config_fixture_exact_check!(eq => soranet.access_kind,StreamingSoranetAccessKind::ReadOnly,"access policy override should convert into runtime enum");
+    config_fixture_exact_check!(eq => soranet.channel_salt,"custom.seed.v1","channel salt override should propagate as provided string");
+    config_fixture_exact_check!(eq => soranet.provision_window_segments,defaults::streaming::soranet::PROVISION_WINDOW_SEGMENTS,"provision window should default when not overridden");
+    config_fixture_exact_check!(eq => soranet.provision_queue_capacity,defaults::streaming::soranet::PROVISION_QUEUE_CAPACITY,"provision queue capacity should default when not overridden");
 }
 
 #[test]
 fn streaming_bundled_requires_build_flag() {
-    assert!(
-        norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-        "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-    );
+    config_fixture_exact_check!(bool => norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,"Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1");
     let result = load_config_from_fixtures("streaming_bundled.toml");
     result.expect("streaming_bundled config should load on bundled builds");
 }
 
 #[test]
 fn streaming_bundle_width_above_tables_rejected() {
-    assert!(
-        norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-        "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-    );
+    config_fixture_exact_check!(bool => norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,"Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1");
     let result = load_config_from_fixtures("bad.streaming_bundle_width.toml");
     let err = result.expect_err("bundle width above available bundled tables must be rejected");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("bundle_width"),
-        "error should surface the bundle_width guard (got {debug})"
-    );
-    assert!(
-        debug.contains("1..=3"),
-        "error should report the available bundled width from the tables (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("bundle_width"),"error should surface the bundle_width guard (got {debug})");
+    config_fixture_exact_check!(bool => debug.contains("1..=3"),"error should report the available bundled width from the tables (got {debug})");
 }
 
 #[test]
 fn streaming_bundle_width_below_minimum_rejected() {
-    assert!(
-        norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-        "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-    );
+    config_fixture_exact_check!(bool => norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,"Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1");
     let result = load_config_from_fixtures("bad.streaming_bundle_width_small.toml");
     let err = result.expect_err("bundle width below minimum must be rejected");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("bundle_width"),
-        "error should surface the bundle_width guard (got {debug})"
-    );
-    assert!(
-        debug.contains("at least 2"),
-        "error should report the minimum bundled width requirement (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("bundle_width"),"error should surface the bundle_width guard (got {debug})");
+    config_fixture_exact_check!(bool => debug.contains("at least 2"),"error should report the minimum bundled width requirement (got {debug})");
 }
 
 #[test]
 fn streaming_bundle_width_zero_rejected() {
-    assert!(
-        norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,
-        "Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1"
-    );
+    config_fixture_exact_check!(bool => norito::streaming::BUNDLED_RANS_BUILD_AVAILABLE,"Bundled rANS must be compiled in for the first release; rebuild with ENABLE_RANS_BUNDLES=1");
     let result = load_config_from_fixtures("bad.streaming_bundle_width_zero.toml");
     let err = result.expect_err("zero bundle width must be rejected");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("bundle_width"),
-        "error should surface the bundle_width guard (got {debug})"
-    );
-    assert!(
-        debug.contains("1..=3"),
-        "error should report the available bundled width from the tables (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("bundle_width"),"error should surface the bundle_width guard (got {debug})");
+    config_fixture_exact_check!(bool => debug.contains("1..=3"),"error should report the available bundled width from the tables (got {debug})");
 }
 
 #[test]
 fn streaming_invalid_kyber_suite_rejected() {
     let result = load_config_from_fixtures("bad.streaming_kyber_suite.toml");
-    assert!(
-        result.is_err(),
-        "invalid streaming.kyber_suite must be rejected"
-    );
+    config_fixture_exact_check!(bool => result.is_err(),"invalid streaming.kyber_suite must be rejected");
 }
 
 #[test]
 fn soranet_handshake_kem_suite_override() {
     let config = load_config_from_fixtures("soranet_handshake_kem_suite_override.toml")
         .expect("config should load with handshake override");
-    assert_eq!(
-        config.network.soranet_handshake.kem_id,
-        MlKemSuite::MlKem512.kem_id(),
-        "override should downshift the KEM suite id"
-    );
+    config_fixture_exact_check!(eq => config.network.soranet_handshake.kem_id,MlKemSuite::MlKem512.kem_id(),"override should downshift the KEM suite id");
 }
 
 #[test]
 fn soranet_handshake_invalid_kem_suite_rejected() {
     let result = load_config_from_fixtures("bad.soranet_handshake_kem_suite.toml");
-    assert!(
-        result.is_err(),
-        "invalid network.soranet_handshake.kem_suite must be rejected"
-    );
+    config_fixture_exact_check!(bool => result.is_err(),"invalid network.soranet_handshake.kem_suite must be rejected");
 }
 
 #[test]
 fn soranet_handshake_zero_difficulty_rejected() {
     let result = load_config_from_fixtures("bad.soranet_handshake_zero_difficulty.toml");
-    assert!(
-        result.is_err(),
-        "zero-difficulty SoraNet admission must be rejected"
-    );
+    config_fixture_exact_check!(bool => result.is_err(),"zero-difficulty SoraNet admission must be rejected");
 }
 
 #[test]
@@ -962,13 +935,10 @@ fn routing_policy_dataspace_resolution() {
     let parsed = nexus
         .parse(&mut emitter)
         .expect("routing policy should parse");
-    assert!(emitter.into_result().is_ok());
+    config_fixture_exact_check!(bool => emitter.into_result().is_ok());
 
-    assert_eq!(parsed.routing_policy.default_dataspace, DataSpaceId::new(1));
-    assert_eq!(
-        parsed.routing_policy.rules[0].dataspace,
-        Some(DataSpaceId::UNIVERSAL)
-    );
+    config_fixture_exact_check!(eq => parsed.routing_policy.default_dataspace,DataSpaceId::new(1));
+    config_fixture_exact_check!(eq => parsed.routing_policy.rules[0].dataspace,Some(DataSpaceId::UNIVERSAL));
 }
 
 #[test]
@@ -1009,18 +979,12 @@ fn routing_policy_lane_dataspace_mismatch_rejected() {
     };
 
     let parsed = nexus.parse(&mut emitter);
-    assert!(
-        parsed.is_none(),
-        "mismatched default dataspace must be rejected"
-    );
+    config_fixture_exact_check!(bool => parsed.is_none(),"mismatched default dataspace must be rejected");
     let err = emitter
         .into_result()
         .expect_err("routing policy mismatch should surface parse errors");
     let debug = format!("{err:?}");
-    assert!(
-        debug.contains("routing default dataspace"),
-        "error should mention mismatched default dataspace (got {debug})"
-    );
+    config_fixture_exact_check!(bool => debug.contains("routing default dataspace"),"error should mention mismatched default dataspace (got {debug})");
 }
 
 #[test]
@@ -1053,7 +1017,7 @@ fn dataspace_fault_tolerance_zero_rejected() {
     };
 
     let parsed = nexus.parse(&mut emitter);
-    assert!(parsed.is_none(), "fault_tolerance=0 must be rejected");
+    config_fixture_exact_check!(bool => parsed.is_none(),"fault_tolerance=0 must be rejected");
     let err = emitter.into_result().expect_err("parse error expected");
     let debug = strip_ansi_codes(&format!("{err:?}"));
     assert_contains!(debug, "fault_tolerance must be >= 1");
@@ -1077,7 +1041,7 @@ fn dataspace_manifest_hash_required_for_non_universal() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter.into_result().expect_err("parse error expected");
     let debug = strip_ansi_codes(&format!("{err:?}"));
     assert_contains!(debug, "must specify `manifest_hash`");
@@ -1103,7 +1067,7 @@ fn dataspace_explicit_id_must_match_manifest_hash() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter.into_result().expect_err("parse error expected");
     let debug = strip_ansi_codes(&format!("{err:?}"));
     assert_contains!(debug, "does not match manifest_hash-derived id");
@@ -1155,14 +1119,8 @@ fn dataspace_fee_sponsor_program_id_parses() {
     let parsed = nexus
         .parse(&mut emitter)
         .expect("dataspace fee sponsor should parse");
-    assert!(emitter.into_result().is_ok());
-    assert_eq!(
-        parsed
-            .dataspace_fee_sponsor_program_ids
-            .get(&DataSpaceId::new(1))
-            .map(ToString::to_string),
-        Some(program_id)
-    );
+    config_fixture_exact_check!(bool => emitter.into_result().is_ok());
+    config_fixture_exact_check!(eq => parsed.dataspace_fee_sponsor_program_ids.get(&DataSpaceId::new(1)).map(ToString::to_string),Some(program_id));
 }
 
 #[test]
@@ -1203,7 +1161,7 @@ fn dataspace_fee_sponsor_program_id_rejects_malformed_literal() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter.into_result().expect_err("parse error expected");
     let debug = strip_ansi_codes(&format!("{err:?}"));
     assert_contains!(debug, "fee_sponsor_program_id");
@@ -1232,7 +1190,7 @@ fn dataspace_fee_sponsor_program_id_requires_nexus_enabled() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
     let err = emitter.into_result().expect_err("parse error expected");
     let debug = strip_ansi_codes(&format!("{err:?}"));
     assert_contains!(debug, "nexus.enabled");
@@ -1262,8 +1220,8 @@ fn routing_policy_unknown_dataspace_rejected() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -1289,8 +1247,8 @@ fn lane_registry_rejects_zero_poll_interval() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -1316,8 +1274,8 @@ fn governance_default_module_must_exist() {
         ..Nexus::default()
     };
 
-    assert!(nexus.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    config_fixture_exact_check!(bool => nexus.parse(&mut emitter).is_none());
+    config_fixture_exact_check!(bool => emitter.into_result().is_err());
 }
 
 #[test]
@@ -1359,15 +1317,15 @@ fn governance_catalog_trims_and_parses_modules() {
     };
 
     let parsed = nexus.parse(&mut emitter).expect("governance should parse");
-    assert!(emitter.into_result().is_ok());
+    config_fixture_exact_check!(bool => emitter.into_result().is_ok());
     let catalog = parsed.governance;
-    assert_eq!(catalog.default_module.as_deref(), Some("parliament"));
+    config_fixture_exact_check!(eq => catalog.default_module.as_deref(),Some("parliament"));
     let module = catalog
         .modules
         .get("parliament")
         .expect("module should be trimmed");
-    assert_eq!(module.module_type.as_deref(), Some("council"));
-    assert_eq!(module.params.get("quorum"), Some(&"67".to_string()));
+    config_fixture_exact_check!(eq => module.module_type.as_deref(),Some("council"));
+    config_fixture_exact_check!(eq => module.params.get("quorum"),Some(&"67".to_string()));
 }
 
 #[test]
@@ -1385,23 +1343,11 @@ fn parse_does_not_apply_chain_discriminant_runtime_setting() {
     let config = load_config_from_fixtures("minimal_chain_discriminant.toml")
         .expect("config with chain discriminant should parse");
 
-    assert_eq!(*config.common.chain_discriminant.value(), 777);
-    assert_eq!(
-        config.gov.bond_escrow_account,
-        defaults::governance::bond_escrow_account_id()
-    );
-    assert_eq!(
-        config.gov.citizenship_escrow_account,
-        defaults::governance::citizenship_escrow_account_id()
-    );
-    assert_eq!(
-        config.gov.slash_receiver_account,
-        defaults::governance::slash_receiver_account_id()
-    );
-    assert_eq!(
-        iroha_data_model::account::address::chain_discriminant(),
-        0x02F1
-    );
+    config_fixture_exact_check!(eq => *config.common.chain_discriminant.value(),777);
+    config_fixture_exact_check!(eq => config.gov.bond_escrow_account,defaults::governance::bond_escrow_account_id());
+    config_fixture_exact_check!(eq => config.gov.citizenship_escrow_account,defaults::governance::citizenship_escrow_account_id());
+    config_fixture_exact_check!(eq => config.gov.slash_receiver_account,defaults::governance::slash_receiver_account_id());
+    config_fixture_exact_check!(eq => iroha_data_model::account::address::chain_discriminant(),0x02F1);
 }
 
 #[test]
@@ -1409,15 +1355,7 @@ fn self_is_presented_in_trusted_peers() {
     let config =
         load_config_from_fixtures("minimal_alone_with_genesis.toml").expect("valid config");
 
-    assert!(
-        config
-            .common
-            .trusted_peers
-            .value()
-            .clone()
-            .into_non_empty_vec()
-            .contains(config.common.peer.id())
-    );
+    config_fixture_exact_check!(bool => config.common.trusted_peers.value().clone().into_non_empty_vec().contains(config.common.peer.id()));
 }
 
 #[test]
@@ -1438,21 +1376,21 @@ fn sorafs_penalty_and_telemetry_roundtrip() {
         .expect("config should parse with SoraFS governance overrides");
 
     let penalty = config.gov.sorafs_penalty;
-    assert_eq!(penalty.utilisation_floor_bps, 7600);
-    assert_eq!(penalty.uptime_floor_bps, 9650);
-    assert_eq!(penalty.por_success_floor_bps, 9800);
-    assert_eq!(penalty.strike_threshold, 4);
-    assert_eq!(penalty.penalty_bond_bps, 1800);
-    assert_eq!(penalty.cooldown_windows, 3);
-    assert_eq!(penalty.max_pdp_failures, 1);
-    assert_eq!(penalty.max_potr_breaches, 2);
-    assert_eq!(penalty.cooldown_window_secs(1_800), 5_400);
+    config_fixture_exact_check!(eq => penalty.utilisation_floor_bps,7600);
+    config_fixture_exact_check!(eq => penalty.uptime_floor_bps,9650);
+    config_fixture_exact_check!(eq => penalty.por_success_floor_bps,9800);
+    config_fixture_exact_check!(eq => penalty.strike_threshold,4);
+    config_fixture_exact_check!(eq => penalty.penalty_bond_bps,1800);
+    config_fixture_exact_check!(eq => penalty.cooldown_windows,3);
+    config_fixture_exact_check!(eq => penalty.max_pdp_failures,1);
+    config_fixture_exact_check!(eq => penalty.max_potr_breaches,2);
+    config_fixture_exact_check!(eq => penalty.cooldown_window_secs(1_800),5_400);
 
     let telemetry = &config.gov.sorafs_telemetry;
-    assert!(!telemetry.require_submitter);
-    assert!(telemetry.require_nonce);
-    assert!(telemetry.reject_zero_capacity);
-    assert_eq!(telemetry.max_window_gap, Duration::from_secs(7_200));
+    config_fixture_exact_check!(bool => !telemetry.require_submitter);
+    config_fixture_exact_check!(bool => telemetry.require_nonce);
+    config_fixture_exact_check!(bool => telemetry.reject_zero_capacity);
+    config_fixture_exact_check!(eq => telemetry.max_window_gap,Duration::from_secs(7_200));
     let expected: Vec<_> = defaults::governance::sorafs_telemetry::submitters()
         .iter()
         .map(|id| {
@@ -1461,7 +1399,7 @@ fn sorafs_penalty_and_telemetry_roundtrip() {
                 .expect("default submitter must parse")
         })
         .collect();
-    assert_eq!(telemetry.submitters, expected);
+    config_fixture_exact_check!(eq => telemetry.submitters,expected);
 }
 
 #[test]
@@ -1490,10 +1428,7 @@ fn sorafs_telemetry_unknown_field_rejected() {
 
 #[test]
 fn sorafs_site_binding_zero_entry_limit_is_rejected() {
-    assert!(
-        load_config_from_fixtures("bad.sorafs_site_bindings_zero_sites.toml").is_err(),
-        "site binding entry limits must remain non-zero"
-    );
+    config_fixture_exact_check!(bool => load_config_from_fixtures("bad.sorafs_site_bindings_zero_sites.toml").is_err(),"site binding entry limits must remain non-zero");
 }
 
 /// Aims the purpose of checking that every single provided env variable is consumed and parsed
@@ -1510,13 +1445,10 @@ fn full_envs_set_is_consumed() {
         .expect("should be fine to read user view")
         .parse()
         .expect("should parse into actual config");
-    assert_eq!(
-        config.streaming.key_material.identity().algorithm(),
-        iroha_crypto::Algorithm::Ed25519
-    );
+    config_fixture_exact_check!(eq => config.streaming.key_material.identity().algorithm(),iroha_crypto::Algorithm::Ed25519);
 
     // Ensure every provided variable was consumed by the reader.
-    assert_eq!(env.unvisited(), HashSet::new());
+    config_fixture_exact_check!(eq => env.unvisited(),HashSet::new());
     // NOTE: The config now includes many additional env-backed knobs with defaults
     // (e.g., `PIPELINE_*`, `NORITO_*`, `ZK_*`, etc.). The reader probes them even
     // if not present in the environment. That makes `env.unknown()` non-empty in
@@ -1542,65 +1474,37 @@ fn full_config_parses_fine() {
     let cfg = load_config_from_fixtures("full.toml").expect("should be fine");
     let sorafs = &cfg.torii.sorafs_discovery;
     println!("sorafs parsed {sorafs:?}");
-    assert!(
-        sorafs.discovery_enabled,
-        "sorafs.discovery.discovery_enabled not parsed"
-    );
-    assert_eq!(
-        sorafs.known_capabilities,
-        vec![
-            "torii_gateway".to_string(),
-            "chunk_range_fetch".to_string(),
-            "vendor_reserved".to_string()
-        ]
-    );
-    assert_eq!(
-        sorafs.replay_checkpoint_path,
-        PathBuf::from("sorafs_discovery/test-provider-advert-replay.to")
-    );
-    assert_eq!(sorafs.replay_checkpoint_max_entries.get(), 4_096);
+    config_fixture_exact_check!(bool => sorafs.discovery_enabled,"sorafs.discovery.discovery_enabled not parsed");
+    config_fixture_exact_check!(eq => sorafs.known_capabilities,vec!["torii_gateway".to_string(),"chunk_range_fetch".to_string(),"vendor_reserved".to_string()]);
+    config_fixture_exact_check!(eq => sorafs.replay_checkpoint_path,PathBuf::from("sorafs_discovery/test-provider-advert-replay.to"));
+    config_fixture_exact_check!(eq => sorafs.replay_checkpoint_max_entries.get(),4_096);
     let admission = sorafs
         .admission
         .as_ref()
         .expect("sorafs.discovery.admission.envelopes_dir missing");
-    assert_eq!(
-        admission.envelopes_dir,
-        PathBuf::from("tests/fixtures/sorafs_admission")
-    );
-    assert_eq!(admission.trusted_council_keys.len(), 1);
-    assert_eq!(admission.signature_threshold.get(), 1);
+    config_fixture_exact_check!(eq => admission.envelopes_dir,PathBuf::from("tests/fixtures/sorafs_admission"));
+    config_fixture_exact_check!(eq => admission.trusted_council_keys.len(),1);
+    config_fixture_exact_check!(eq => admission.signature_threshold.get(),1);
 
     let alias_policy = cfg.torii.sorafs_alias_cache;
-    assert_eq!(alias_policy.positive_ttl.as_secs(), 600);
-    assert_eq!(alias_policy.refresh_window.as_secs(), 120);
+    config_fixture_exact_check!(eq => alias_policy.positive_ttl.as_secs(),600);
+    config_fixture_exact_check!(eq => alias_policy.refresh_window.as_secs(),120);
     let site_bindings = &cfg.torii.sorafs_gateway.site_bindings;
-    assert_eq!(
-        site_bindings.path,
-        Some(PathBuf::from("site-bindings/test.json"))
-    );
-    assert_eq!(site_bindings.max_bytes.get(), 4_096);
-    assert_eq!(site_bindings.max_sites.get(), 7);
+    config_fixture_exact_check!(eq => site_bindings.path,Some(PathBuf::from("site-bindings/test.json")));
+    config_fixture_exact_check!(eq => site_bindings.max_bytes.get(),4_096);
+    config_fixture_exact_check!(eq => site_bindings.max_sites.get(),7);
     let storage = &cfg.torii.sorafs_storage;
-    assert!(storage.enabled, "sorafs.storage.enabled not parsed");
-    assert_eq!(storage.data_dir, PathBuf::from("./storage/sorafs"));
-    assert_eq!(storage.max_capacity_bytes.0, 107_374_182_400);
-    assert_eq!(storage.max_parallel_fetches, 64);
-    assert_eq!(storage.max_pins, 20000);
-    assert_eq!(storage.por_sample_interval_secs, 900);
-    assert_eq!(storage.alias.as_deref(), Some("tenant.alpha"));
-    assert_eq!(
-        storage.adverts.stake_pointer.as_deref(),
-        Some("stake.pool.default")
-    );
-    assert_eq!(storage.adverts.availability, "warm");
-    assert_eq!(storage.adverts.max_latency_ms, 750);
-    assert_eq!(
-        storage.adverts.topics,
-        vec![
-            "sorafs.sf1.primary:global".to_string(),
-            "sorafs.sf1.backup:eu".to_string()
-        ]
-    );
+    config_fixture_exact_check!(bool => storage.enabled,"sorafs.storage.enabled not parsed");
+    config_fixture_exact_check!(eq => storage.data_dir,PathBuf::from("./storage/sorafs"));
+    config_fixture_exact_check!(eq => storage.max_capacity_bytes.0,107_374_182_400);
+    config_fixture_exact_check!(eq => storage.max_parallel_fetches,64);
+    config_fixture_exact_check!(eq => storage.max_pins,20000);
+    config_fixture_exact_check!(eq => storage.por_sample_interval_secs,900);
+    config_fixture_exact_check!(eq => storage.alias.as_deref(),Some("tenant.alpha"));
+    config_fixture_exact_check!(eq => storage.adverts.stake_pointer.as_deref(),Some("stake.pool.default"));
+    config_fixture_exact_check!(eq => storage.adverts.availability,"warm");
+    config_fixture_exact_check!(eq => storage.adverts.max_latency_ms,750);
+    config_fixture_exact_check!(eq => storage.adverts.topics,vec!["sorafs.sf1.primary:global".to_string(),"sorafs.sf1.backup:eu".to_string()]);
 }
 
 #[test]
@@ -1615,13 +1519,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
     let raw = fs::read_to_string(&config_path).expect("Taira config should exist");
     let doc: TomlValue = toml::from_str(&raw).expect("Taira config should be valid TOML");
 
-    assert!(
-        doc.get("settlement")
-            .and_then(TomlValue::as_table)
-            .and_then(|settlement| settlement.get("offline"))
-            .is_none(),
-        "Taira must not model universal offline-wallet support as backend configuration"
-    );
+    config_fixture_exact_check!(bool => doc.get("settlement").and_then(TomlValue::as_table).and_then(|settlement|settlement.get("offline")).is_none(),"Taira must not model universal offline-wallet support as backend configuration");
 
     let dataspaces = doc
         .get("nexus")
@@ -1629,6 +1527,16 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .and_then(|nexus| nexus.get("dataspace_catalog"))
         .and_then(TomlValue::as_array)
         .expect("nexus.dataspace_catalog should be configured");
+    let dataspace_aliases: Vec<_> = dataspaces
+        .iter()
+        .map(|entry| {
+            entry
+                .get("alias")
+                .and_then(TomlValue::as_str)
+                .expect("every Taira dataspace should have an alias")
+        })
+        .collect();
+    config_fixture_exact_check!(eq => dataspace_aliases,["universal","dpn","is","is2","cbsi"],"only physically distinct validator/storage topologies belong in the dataspace catalog");
     let external_dataspace = dataspaces
         .iter()
         .find(|entry| {
@@ -1638,11 +1546,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
                 .is_some_and(|alias| alias == "is")
         })
         .expect("Taira profile should include the external `is` dataspace");
-    assert_eq!(
-        external_dataspace.get("id").and_then(TomlValue::as_integer),
-        Some(6_647_857_470_246_403_404),
-        "external dataspace id should match its manifest hash"
-    );
+    config_fixture_exact_check!(eq => external_dataspace.get("id").and_then(TomlValue::as_integer),Some(6_647_857_470_246_403_404),"external dataspace id should match its manifest hash");
     let mobile_dataspace = dataspaces
         .iter()
         .find(|entry| {
@@ -1652,59 +1556,41 @@ fn taira_config_enables_untrusted_cid_hosting() {
                 .is_some_and(|alias| alias == "is2")
         })
         .expect("Taira profile should include the mobile `is2` dataspace");
-    assert_eq!(
-        mobile_dataspace.get("id").and_then(TomlValue::as_integer),
-        Some(8_477_022_798_449_861_195),
-        "mobile dataspace id should match its manifest hash"
-    );
+    config_fixture_exact_check!(eq => mobile_dataspace.get("id").and_then(TomlValue::as_integer),Some(8_477_022_798_449_861_195),"mobile dataspace id should match its manifest hash");
 
     let nexus = doc
         .get("nexus")
         .and_then(TomlValue::as_table)
         .expect("nexus should be configured");
-    assert_eq!(
-        nexus.get("lane_count").and_then(TomlValue::as_integer),
-        Some(5),
-        "Taira profile should reserve routes for both BOI dataspaces"
-    );
+    config_fixture_exact_check!(eq => nexus.get("lane_count").and_then(TomlValue::as_integer),Some(7),"Taira profile should reserve one logical lane for every configured workload");
     let lanes = nexus
         .get("lane_catalog")
         .and_then(TomlValue::as_array)
         .expect("nexus.lane_catalog should be configured");
-    assert!(
-        lanes.iter().any(|lane| {
-            lane.get("alias")
-                .and_then(TomlValue::as_str)
-                .is_some_and(|alias| alias == "external-poc")
-                && lane
-                    .get("dataspace")
+    let lane_bindings: Vec<_> = lanes
+        .iter()
+        .map(|lane| {
+            (
+                lane.get("alias")
                     .and_then(TomlValue::as_str)
-                    .is_some_and(|dataspace| dataspace == "is")
-        }),
-        "Taira profile should bind the external `is` dataspace to its routing container"
-    );
-    assert!(
-        lanes.iter().any(|lane| {
-            lane.get("alias")
-                .and_then(TomlValue::as_str)
-                .is_some_and(|alias| alias == "boi-mobile")
-                && lane
-                    .get("dataspace")
+                    .expect("every Taira lane should have an alias"),
+                lane.get("dataspace")
                     .and_then(TomlValue::as_str)
-                    .is_some_and(|dataspace| dataspace == "is2")
-        }),
-        "Taira profile should bind the mobile dataspace to its dedicated route"
-    );
+                    .expect("every Taira lane should bind to a dataspace"),
+            )
+        })
+        .collect();
+    config_fixture_exact_check!(eq => lane_bindings,[("core","universal"),("governance","universal"),("zk","universal"),("dpn","dpn"),("external-poc","is"),("boi-mobile","is2"),("cbsi","cbsi"),],"logical lanes must bind to physical dataspaces without conflating the two catalogs");
     let routing_rules = nexus
         .get("routing_policy")
         .and_then(TomlValue::as_table)
         .and_then(|policy| policy.get("rules"))
         .and_then(TomlValue::as_array)
         .expect("nexus.routing_policy.rules should be configured");
-    let has_is_instruction_route = |instruction: &str| {
+    let has_instruction_route = |instruction: &str, lane: i64, dataspace: &str| {
         routing_rules.iter().any(|rule| {
-            rule.get("lane").and_then(TomlValue::as_integer) == Some(3)
-                && rule.get("dataspace").and_then(TomlValue::as_str) == Some("is")
+            rule.get("lane").and_then(TomlValue::as_integer) == Some(lane)
+                && rule.get("dataspace").and_then(TomlValue::as_str) == Some(dataspace)
                 && rule
                     .get("matcher")
                     .and_then(TomlValue::as_table)
@@ -1713,15 +1599,10 @@ fn taira_config_enables_untrusted_cid_hosting() {
                     == Some(instruction)
         })
     };
-    assert!(
-        has_is_instruction_route("smartcontract::deploy"),
-        "Taira profile should route smartcontract::deploy to the external `is` dataspace routing container"
-    );
+    config_fixture_exact_check!(bool => has_instruction_route("governance",1,"universal"),"Taira should route governance instructions to its lane within universal");
+    config_fixture_exact_check!(bool => has_instruction_route("smartcontract::deploy",2,"universal"),"Taira should route smart-contract deployments to its zk lane within universal");
     for retired in ["shield", "zk::zk_transfer", "unshield"] {
-        assert!(
-            !has_is_instruction_route(retired),
-            "Taira profile must not retain retired generic confidential route {retired}"
-        );
+        config_fixture_exact_check!(bool => !routing_rules.iter().any(|rule|{rule.get("matcher").and_then(TomlValue::as_table).and_then(|matcher|matcher.get("instruction")).and_then(TomlValue::as_str)==Some(retired)}),"Taira profile must not retain retired generic confidential route {retired}");
     }
 
     let block = doc
@@ -1730,34 +1611,10 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .and_then(|sumeragi| sumeragi.get("block"))
         .and_then(TomlValue::as_table)
         .expect("sumeragi.block should be configured");
-    assert_eq!(
-        block
-            .get("max_transactions")
-            .and_then(TomlValue::as_integer),
-        Some(96),
-        "Taira profile should cap total proposal size"
-    );
-    assert_eq!(
-        block
-            .get("max_ivm_transactions")
-            .and_then(TomlValue::as_integer),
-        None,
-        "Sumeragi v2 profiles must not use the retired IVM transaction-count cap"
-    );
-    assert_eq!(
-        block
-            .get("max_payload_bytes")
-            .and_then(TomlValue::as_integer),
-        Some(21 * 1024 * 1024),
-        "Taira profile should cap proposal payload bytes"
-    );
-    assert_eq!(
-        block
-            .get("proposal_queue_scan_multiplier")
-            .and_then(TomlValue::as_integer),
-        Some(4),
-        "Taira profile should keep enough scan budget for cheap txs"
-    );
+    config_fixture_exact_check!(eq => block.get("max_transactions").and_then(TomlValue::as_integer),Some(96),"Taira profile should cap total proposal size");
+    config_fixture_exact_check!(eq => block.get("max_ivm_transactions").and_then(TomlValue::as_integer),None,"Sumeragi v2 profiles must not use the retired IVM transaction-count cap");
+    config_fixture_exact_check!(eq => block.get("max_payload_bytes").and_then(TomlValue::as_integer),Some(16*1024*1024),"Taira profile should cap proposal payload bytes");
+    config_fixture_exact_check!(eq => block.get("proposal_queue_scan_multiplier").and_then(TomlValue::as_integer),Some(4),"Taira profile should keep enough scan budget for cheap txs");
 
     let queues = doc
         .get("sumeragi")
@@ -1765,25 +1622,9 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .and_then(|sumeragi| sumeragi.get("queues"))
         .and_then(TomlValue::as_table)
         .expect("sumeragi.queues should be configured");
-    assert_eq!(
-        queues
-            .get("authenticated_non_validator_sources")
-            .and_then(TomlValue::as_integer),
-        Some(2),
-        "Taira should reserve two independent authenticated non-validator ingress lanes"
-    );
-    assert_eq!(
-        queues.get("body_bytes").and_then(TomlValue::as_integer),
-        Some(301 * 1024 * 1024),
-        "Taira aggregate canonical wire-byte budget should isolate its seven ingress source lanes"
-    );
-    assert_eq!(
-        queues
-            .get("body_source_bytes")
-            .and_then(TomlValue::as_integer),
-        Some(43 * 1024 * 1024),
-        "Taira should retain one canonical outer-ingress wire-byte quota per source"
-    );
+    config_fixture_exact_check!(eq => queues.get("authenticated_non_validator_sources").and_then(TomlValue::as_integer),Some(2),"Taira should reserve two independent authenticated non-validator ingress lanes");
+    config_fixture_exact_check!(eq => queues.get("body_bytes").and_then(TomlValue::as_integer),Some(231*1024*1024),"Taira aggregate canonical wire-byte budget should isolate its seven ingress source lanes");
+    config_fixture_exact_check!(eq => queues.get("body_source_bytes").and_then(TomlValue::as_integer),Some(33*1024*1024),"Taira should retain one canonical outer-ingress wire-byte quota per source");
 
     let untrusted = doc
         .get("sorafs")
@@ -1794,64 +1635,24 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .and_then(TomlValue::as_table)
         .expect("sorafs.gateway.untrusted_hosting should be configured");
 
-    assert_eq!(
-        untrusted.get("enabled").and_then(TomlValue::as_bool),
-        Some(true),
-        "Taira profile should enable CID-host routing"
-    );
-    assert_eq!(
-        untrusted
-            .get("path_gateway_redirect")
-            .and_then(TomlValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        untrusted
-            .get("redirect_html_only")
-            .and_then(TomlValue::as_bool),
-        Some(true)
-    );
+    config_fixture_exact_check!(eq => untrusted.get("enabled").and_then(TomlValue::as_bool),Some(true),"Taira profile should enable CID-host routing");
+    config_fixture_exact_check!(eq => untrusted.get("path_gateway_redirect").and_then(TomlValue::as_bool),Some(true));
+    config_fixture_exact_check!(eq => untrusted.get("redirect_html_only").and_then(TomlValue::as_bool),Some(true));
 
     let suffixes = untrusted
         .get("cid_host_suffixes")
         .and_then(TomlValue::as_table)
         .expect("CID host suffixes should be configured");
-    assert_eq!(
-        suffixes.get("live").and_then(TomlValue::as_str),
-        Some("sorafs.sora.org")
-    );
-    assert_eq!(
-        suffixes.get("taira").and_then(TomlValue::as_str),
-        Some("sorafs.taira.sora.org")
-    );
+    config_fixture_exact_check!(eq => suffixes.get("live").and_then(TomlValue::as_str),Some("sorafs.sora.org"));
+    config_fixture_exact_check!(eq => suffixes.get("taira").and_then(TomlValue::as_str),Some("sorafs.taira.sora.org"));
 
     let runtime = doc
         .get("soracloud_runtime")
         .and_then(TomlValue::as_table)
         .expect("soracloud_runtime should be configured");
-    assert_eq!(
-        runtime.get("production_mode").and_then(TomlValue::as_bool),
-        Some(true),
-        "Taira profile should run the Soracloud runtime in production posture"
-    );
-    assert_eq!(
-        runtime
-            .get("inrou")
-            .and_then(TomlValue::as_table)
-            .and_then(|inrou| inrou.get("enabled"))
-            .and_then(TomlValue::as_bool),
-        Some(true),
-        "Soracloud production mode requires Inrou to be explicitly enabled"
-    );
-    assert_eq!(
-        runtime
-            .get("submission")
-            .and_then(TomlValue::as_table)
-            .and_then(|submission| submission.get("fee_payer"))
-            .and_then(TomlValue::as_str),
-        Some("sponsor"),
-        "Taira Soracloud submissions should use the exact genesis sponsor program"
-    );
+    config_fixture_exact_check!(eq => runtime.get("production_mode").and_then(TomlValue::as_bool),Some(true),"Taira profile should run the Soracloud runtime in production posture");
+    config_fixture_exact_check!(eq => runtime.get("inrou").and_then(TomlValue::as_table).and_then(|inrou|inrou.get("enabled")).and_then(TomlValue::as_bool),Some(true),"Soracloud production mode requires Inrou to be explicitly enabled");
+    config_fixture_exact_check!(eq => runtime.get("submission").and_then(TomlValue::as_table).and_then(|submission|submission.get("fee_payer")).and_then(TomlValue::as_str),Some("sponsor"),"Taira Soracloud submissions should use the exact genesis sponsor program");
 }
 
 #[test]
@@ -1862,20 +1663,11 @@ fn crypto_section_defaults_applied() {
         .expect("minimal config should be valid");
     let crypto = &cfg.crypto;
 
-    assert_eq!(
-        crypto.enable_sm_openssl_preview,
-        defaults::crypto::ENABLE_SM_OPENSSL_PREVIEW
-    );
-    assert_eq!(crypto.default_hash, defaults::crypto::DEFAULT_HASH);
-    assert_eq!(
-        crypto.allowed_signing,
-        vec![Algorithm::Ed25519, Algorithm::Secp256k1]
-    );
-    assert_eq!(
-        crypto.sm2_distid_default,
-        defaults::crypto::SM2_DISTID_DEFAULT
-    );
-    assert_eq!(crypto.allowed_curve_ids, vec![1, 4]);
+    config_fixture_exact_check!(eq => crypto.enable_sm_openssl_preview,defaults::crypto::ENABLE_SM_OPENSSL_PREVIEW);
+    config_fixture_exact_check!(eq => crypto.default_hash,defaults::crypto::DEFAULT_HASH);
+    config_fixture_exact_check!(eq => crypto.allowed_signing,vec![Algorithm::Ed25519,Algorithm::Secp256k1]);
+    config_fixture_exact_check!(eq => crypto.sm2_distid_default,defaults::crypto::SM2_DISTID_DEFAULT);
+    config_fixture_exact_check!(eq => crypto.allowed_curve_ids,vec![1,4]);
 }
 
 #[test]
@@ -1913,26 +1705,17 @@ fn crypto_section_respects_env_overrides() {
         .expect("actual config with env overrides");
     let crypto = &cfg.crypto;
 
-    assert_eq!(crypto.default_hash, default_hash);
-    assert_eq!(crypto.sm2_distid_default, "CN12345678901234");
-    assert_eq!(
-        crypto.enable_sm_openssl_preview,
-        cfg!(feature = "sm-ffi-openssl")
-    );
+    config_fixture_exact_check!(eq => crypto.default_hash,default_hash);
+    config_fixture_exact_check!(eq => crypto.sm2_distid_default,"CN12345678901234");
+    config_fixture_exact_check!(eq => crypto.enable_sm_openssl_preview,cfg!(feature="sm-ffi-openssl"));
 
     #[cfg(feature = "sm")]
-    assert_eq!(
-        crypto.allowed_signing,
-        vec![Algorithm::Ed25519, Algorithm::Secp256k1, Algorithm::Sm2]
-    );
+    config_fixture_exact_check!(eq => crypto.allowed_signing,vec![Algorithm::Ed25519,Algorithm::Secp256k1,Algorithm::Sm2]);
 
     #[cfg(not(feature = "sm"))]
-    assert_eq!(
-        crypto.allowed_signing,
-        vec![Algorithm::Ed25519, Algorithm::Secp256k1]
-    );
+    config_fixture_exact_check!(eq => crypto.allowed_signing,vec![Algorithm::Ed25519,Algorithm::Secp256k1]);
 
-    assert_eq!(crypto.allowed_curve_ids, vec![1, 4]);
+    config_fixture_exact_check!(eq => crypto.allowed_curve_ids,vec![1,4]);
 }
 
 #[test]
@@ -1941,24 +1724,15 @@ fn fraud_monitoring_config_overrides_and_defaults() {
         .expect("fraud monitoring config should parse");
     let fraud = &cfg.fraud_monitoring;
 
-    assert!(fraud.enabled);
+    config_fixture_exact_check!(bool => fraud.enabled);
 
     let endpoints: Vec<&str> = fraud.service_endpoints.iter().map(Url::as_str).collect();
-    assert_eq!(
-        endpoints,
-        vec![
-            "https://fraud.local/assess",
-            "https://fraud.secondary/verify"
-        ],
-    );
+    config_fixture_exact_check!(eq => endpoints,vec!["https://fraud.local/assess","https://fraud.secondary/verify"],);
 
-    assert_eq!(
-        fraud.connect_timeout,
-        defaults::fraud_monitoring::CONNECT_TIMEOUT,
-    );
-    assert_eq!(fraud.request_timeout, Duration::from_millis(1_800));
-    assert_eq!(fraud.missing_assessment_grace, Duration::from_secs(5),);
-    assert_eq!(fraud.required_minimum_band, Some(FraudRiskBand::Medium));
+    config_fixture_exact_check!(eq => fraud.connect_timeout,defaults::fraud_monitoring::CONNECT_TIMEOUT,);
+    config_fixture_exact_check!(eq => fraud.request_timeout,Duration::from_millis(1_800));
+    config_fixture_exact_check!(eq => fraud.missing_assessment_grace,Duration::from_secs(5),);
+    config_fixture_exact_check!(eq => fraud.required_minimum_band,Some(FraudRiskBand::Medium));
 }
 
 #[test]
@@ -1968,37 +1742,23 @@ fn sumeragi_v2_explicit_schema_parses() {
     let cfg = load_config_from_fixtures("sumeragi_v2.toml")
         .expect("first-release v2 configuration should parse");
 
-    assert_eq!(
-        cfg.network
-            .max_total_connections
-            .map(std::num::NonZeroUsize::get),
-        Some(32)
-    );
-    assert_eq!(cfg.sumeragi.role, NodeRole::Observer);
-    assert_eq!(cfg.sumeragi.block.max_transactions.get(), 333);
-    assert_eq!(cfg.sumeragi.block.max_payload_bytes.get(), 8 * 1024 * 1024);
-    assert_eq!(cfg.sumeragi.block.proposal_queue_scan_multiplier.get(), 3);
-    assert_eq!(cfg.sumeragi.queues.commands.get(), 512);
-    assert_eq!(
-        cfg.sumeragi
-            .queues
-            .authenticated_non_validator_sources
-            .get(),
-        2
-    );
-    assert_eq!(cfg.sumeragi.queues.bodies.get(), 96);
-    assert_eq!(cfg.sumeragi.queues.body_bytes.get(), 68 * 1024 * 1024);
-    assert_eq!(
-        cfg.sumeragi.queues.body_source_bytes.get(),
-        17 * 1024 * 1024
-    );
-    assert_eq!(cfg.sumeragi.queues.chunks.get(), 768);
-    assert_eq!(cfg.sumeragi.queues.ready_bodies.get(), 48);
-    assert_eq!(cfg.sumeragi.keys.activation_lead_blocks, 2);
-    assert_eq!(cfg.sumeragi.keys.overlap_grace_blocks, 12);
-    assert_eq!(cfg.sumeragi.keys.expiry_grace_blocks, 3);
-    assert!(cfg.sumeragi.keys.require_hsm);
-    assert_eq!(cfg.sumeragi.keys.allowed_hsm_providers.len(), 2);
+    config_fixture_exact_check!(eq => cfg.network.max_total_connections.map(std::num::NonZeroUsize::get),Some(32));
+    config_fixture_exact_check!(eq => cfg.sumeragi.role,NodeRole::Observer);
+    config_fixture_exact_check!(eq => cfg.sumeragi.block.max_transactions.get(),333);
+    config_fixture_exact_check!(eq => cfg.sumeragi.block.max_payload_bytes.get(),8*1024*1024);
+    config_fixture_exact_check!(eq => cfg.sumeragi.block.proposal_queue_scan_multiplier.get(),3);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.commands.get(),512);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.authenticated_non_validator_sources.get(),2);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.bodies.get(),96);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.body_bytes.get(),68*1024*1024);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.body_source_bytes.get(),17*1024*1024);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.chunks.get(),768);
+    config_fixture_exact_check!(eq => cfg.sumeragi.queues.ready_bodies.get(),48);
+    config_fixture_exact_check!(eq => cfg.sumeragi.keys.activation_lead_blocks,2);
+    config_fixture_exact_check!(eq => cfg.sumeragi.keys.overlap_grace_blocks,12);
+    config_fixture_exact_check!(eq => cfg.sumeragi.keys.expiry_grace_blocks,3);
+    config_fixture_exact_check!(bool => cfg.sumeragi.keys.require_hsm);
+    config_fixture_exact_check!(eq => cfg.sumeragi.keys.allowed_hsm_providers.len(),2);
     let shared = cfg
         .sumeragi
         .v2_config(
@@ -2006,8 +1766,8 @@ fn sumeragi_v2_explicit_schema_parses() {
             iroha_data_model::block::consensus_v2::ConsensusMode::Npos,
         )
         .expect("node-local settings must satisfy the v2 runtime contract");
-    assert_eq!(shared.block_cadence_ms, 1_000);
-    assert_eq!(shared.limits.max_queue_scan, 999);
+    config_fixture_exact_check!(eq => shared.block_cadence_ms,1_000);
+    config_fixture_exact_check!(eq => shared.limits.max_queue_scan,999);
 }
 
 #[test]
@@ -2065,22 +1825,7 @@ fn sumeragi_v2_does_not_accept_retired_environment_toggles() {
         .parse()
         .expect("retired environment names cannot alter v2 config");
 
-    assert_eq!(
-        baseline
-            .sumeragi
-            .v2_config(
-                Duration::from_secs(1),
-                iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-            )
-            .expect("baseline v2 config"),
-        with_retired_env
-            .sumeragi
-            .v2_config(
-                Duration::from_secs(1),
-                iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,
-            )
-            .expect("v2 config with irrelevant environment"),
-    );
+    config_fixture_exact_check!(eq => baseline.sumeragi.v2_config(Duration::from_secs(1),iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,).expect("baseline v2 config"),with_retired_env.sumeragi.v2_config(Duration::from_secs(1),iroha_data_model::block::consensus_v2::ConsensusMode::Permissioned,).expect("v2 config with irrelevant environment"),);
 }
 #[cfg(feature = "gost")]
 #[test]
@@ -2108,7 +1853,7 @@ fn pipeline_workers_env_parses() {
         .read_and_complete::<User>()
         .expect("user view")
         .parse();
-    assert!(cfg.is_ok());
+    config_fixture_exact_check!(bool => cfg.is_ok());
 
     // Override via env
     let env = MockEnv::new().set("PIPELINE_WORKERS", "7");
@@ -2120,7 +1865,7 @@ fn pipeline_workers_env_parses() {
         .expect("read user config with env")
         .parse()
         .expect("parse actual config with env");
-    assert_eq!(cfg2.pipeline.workers, 7);
+    config_fixture_exact_check!(eq => cfg2.pipeline.workers,7);
 }
 
 #[test]
@@ -2141,7 +1886,7 @@ fn logger_level_env_accepts_lowercase() {
         .parse()
         .expect("actual config with lowercase log level env");
 
-    assert_eq!(cfg.logger.level, Level::INFO);
+    config_fixture_exact_check!(eq => cfg.logger.level,Level::INFO);
 }
 
 #[test]
@@ -2156,11 +1901,8 @@ fn tls_fallback_defaults_to_tls_only() {
         .parse()
         .expect("actual config");
 
-    assert!(!cfg.network.tls_enabled);
-    assert!(
-        !cfg.network.tls_fallback_to_plain,
-        "plaintext fallback must stay opt-in when TLS-over-TCP is enabled"
-    );
+    config_fixture_exact_check!(bool => !cfg.network.tls_enabled);
+    config_fixture_exact_check!(bool => !cfg.network.tls_fallback_to_plain,"plaintext fallback must stay opt-in when TLS-over-TCP is enabled");
 }
 
 include!("fixtures/trusted_proxy_defaults_test.rs");
@@ -2177,38 +1919,19 @@ fn torii_internal_api_trust_defaults_to_exact_loopback_hosts() {
         .parse()
         .expect("actual config");
 
-    assert_eq!(
-        cfg.torii.internal_api_trusted_cidrs,
-        ["127.0.0.1/32", "::1/128"],
-    );
-    assert!(cfg.torii.api_rate_limit_bypass_cidrs.is_empty());
+    config_fixture_exact_check!(eq => cfg.torii.internal_api_trusted_cidrs,["127.0.0.1/32","::1/128"],);
+    config_fixture_exact_check!(bool => cfg.torii.api_rate_limit_bypass_cidrs.is_empty());
 }
 
 #[test]
 fn network_defaults_carry_maximal_sumeragi_v2_progress_frames() {
     const MAX_CERTIFIED_BODY_RESPONSE_BYTES: usize = 16_811_581;
 
-    assert_eq!(
-        defaults::network::MAX_FRAME_BYTES.get(),
-        17 * 1024 * 1024 + defaults::network::DEFAULT_AEAD_FRAME_OVERHEAD_BYTES
-    );
-    assert_eq!(
-        defaults::network::MAX_FRAME_BYTES_CONSENSUS,
-        defaults::network::MAX_PLAINTEXT_FRAME_BYTES
-    );
-    assert_eq!(
-        defaults::network::MAX_FRAME_BYTES_BLOCK_SYNC,
-        defaults::network::MAX_PLAINTEXT_FRAME_BYTES
-    );
-    assert!(
-        defaults::network::MAX_FRAME_BYTES.get() > MAX_CERTIFIED_BODY_RESPONSE_BYTES,
-        "the encrypted frame cap must retain room for the P2P wrapper and AEAD overhead"
-    );
-    assert_eq!(
-        defaults::network::MAX_FRAME_BYTES_CONTROL.get(),
-        2 * 1024 * 1024,
-        "consensus-safety proposals and timeout certificates use the control topic"
-    );
+    config_fixture_exact_check!(eq => defaults::network::MAX_FRAME_BYTES.get(),17*1024*1024+defaults::network::DEFAULT_AEAD_FRAME_OVERHEAD_BYTES);
+    config_fixture_exact_check!(eq => defaults::network::MAX_FRAME_BYTES_CONSENSUS,defaults::network::MAX_PLAINTEXT_FRAME_BYTES);
+    config_fixture_exact_check!(eq => defaults::network::MAX_FRAME_BYTES_BLOCK_SYNC,defaults::network::MAX_PLAINTEXT_FRAME_BYTES);
+    config_fixture_exact_check!(bool => defaults::network::MAX_FRAME_BYTES.get()>MAX_CERTIFIED_BODY_RESPONSE_BYTES,"the encrypted frame cap must retain room for the P2P wrapper and AEAD overhead");
+    config_fixture_exact_check!(eq => defaults::network::MAX_FRAME_BYTES_CONTROL.get(),2*1024*1024,"consensus-safety proposals and timeout certificates use the control topic");
 }
 
 include!("fixtures/sumeragi_v2_default_profile_test.rs");

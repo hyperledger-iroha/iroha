@@ -20045,6 +20045,66 @@ pub mod tests {
 
     static NEXT_TEST_DOMAIN_SUFFIX: AtomicU64 = AtomicU64::new(1);
 
+    fn queue_test_state() -> State {
+        State::new(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        )
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn queue_test_state_with_metrics() -> (Arc<State>, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::default());
+        let state = Arc::new(State::with_telemetry(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            StateTelemetry::new(Arc::clone(&metrics), true),
+        ));
+        (state, metrics)
+    }
+
+    #[cfg(not(feature = "telemetry"))]
+    fn queue_test_state_with_metrics() -> Arc<State> {
+        Arc::new(queue_test_state())
+    }
+
+    fn disable_nexus(state: &mut State) {
+        let mut nexus = state.nexus_snapshot();
+        nexus.enabled = false;
+        state
+            .set_nexus(nexus)
+            .expect("disable Nexus for queue test");
+    }
+
+    fn queue_test_state_without_nexus() -> State {
+        let mut state = queue_test_state();
+        disable_nexus(&mut state);
+        state
+    }
+
+    fn full_replica_single_lane_manifest(
+        alias: &str,
+        governance: Option<&str>,
+        rules: GovernanceRules,
+    ) -> Arc<LaneManifestRegistry> {
+        Arc::new(LaneManifestRegistry::from_statuses(BTreeMap::from([(
+            LaneId::SINGLE,
+            LaneManifestStatus {
+                lane: LaneId::SINGLE,
+                alias: alias.to_owned(),
+                dataspace: DataSpaceId::UNIVERSAL,
+                visibility: LaneVisibility::Public,
+                storage: LaneStorageProfile::FullReplica,
+                governance: governance.map(str::to_owned),
+                manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
+                governance_rules: Some(rules),
+                privacy_commitments: Vec::new(),
+            },
+        )])))
+    }
+
     fn synthetic_queue_plan_admission_context(
         routing_plan: &RoutingPlan,
     ) -> QueuePlanAdmissionContextV2 {
@@ -20238,16 +20298,7 @@ pub mod tests {
     fn globally_bound_guard_fixture() -> GloballyBoundGuardFixture {
         let dir = tempdir().expect("global guard fixture directory");
         let journal_path = dir.path().join("global_guard_queue_plan.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for global guard fixture");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xB9);
 
         let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
@@ -20682,6 +20733,18 @@ pub mod tests {
     struct StaticRouter {
         lane: LaneId,
         dataspace: DataSpaceId,
+    }
+
+    fn queue_with_static_single_lane_router(time_source: &TimeSource) -> Queue {
+        Queue::test_with_router_for_routes(
+            config_factory(),
+            time_source,
+            Arc::new(StaticRouter {
+                lane: LaneId::SINGLE,
+                dataspace: DataSpaceId::UNIVERSAL,
+            }),
+            &[],
+        )
     }
 
     #[test]
@@ -21675,19 +21738,10 @@ pub mod tests {
 
     #[tokio::test]
     async fn governance_manifest_allows_ordinary_transactions_from_non_validator_authorities() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let time_source = TimeSource::new_system();
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -21695,24 +21749,11 @@ pub mod tests {
         let (validator_id, validator_keypair) = gen_account_in("wonderland");
         let (other_id, other_keypair) = gen_account_in("wonderland");
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_id.clone()],
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "default".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("default", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let validator_tx = accepted_tx_by(validator_id.clone(), &validator_keypair, &time_source);
@@ -21736,17 +21777,10 @@ pub mod tests {
 
     #[tokio::test]
     async fn non_governed_manifest_validators_do_not_gate_admission() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(Arc::new(Metrics::default()), true),
-        ));
+        let (state, _metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let time_source = TimeSource::new_system();
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -21754,24 +21788,11 @@ pub mod tests {
         let (validator_id, _validator_keypair) = gen_account_in("wonderland");
         let (other_id, other_keypair) = gen_account_in("wonderland");
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_id],
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "default".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: None,
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("default", None, rules);
         queue.install_lane_manifests(&manifests);
 
         let other_tx = accepted_tx_by(other_id.clone(), &other_keypair, &time_source);
@@ -21828,11 +21849,7 @@ pub mod tests {
 
     #[test]
     fn nexus_reconfiguration_revalidates_pending_transaction_without_relocking_transition_index() {
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let nexus = state.nexus_snapshot();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Queue::test(config_factory(), &time_source);
@@ -21851,74 +21868,7 @@ pub mod tests {
         assert_eq!(queue.active_len(), 1);
     }
 
-    #[test]
-    fn nexus_reconfigure_rebinds_frozen_manifests_without_reading_drifted_files() {
-        let dir = tempdir().expect("manifest directory");
-        let manifest_path = dir.path().join("future.manifest.json");
-        fs::write(
-            &manifest_path,
-            r#"{"lane":"future","governance":"parliament","version":1}"#,
-        )
-        .expect("write future manifest");
-        let registry_cfg = LaneRegistry {
-            manifest_directory: Some(dir.path().to_path_buf()),
-            ..LaneRegistry::default()
-        };
-        let mut governance = GovernanceCatalog::default();
-        governance.modules.insert(
-            "parliament".to_owned(),
-            iroha_config::parameters::actual::GovernanceModule::default(),
-        );
-        let frozen = Arc::new(LaneManifestRegistry::from_config(
-            &LaneCatalog::default(),
-            &governance,
-            &registry_cfg,
-        ));
-        let frozen_digest = frozen.consensus_policy_digest();
-
-        let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let queue = Queue::test(config_factory(), &time_source);
-        let state = State::new_for_testing(
-            World::default(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        queue.install_lane_manifests_with_state(&frozen, &state);
-        fs::write(&manifest_path, b"{drifted-after-startup")
-            .expect("replace manifest after frozen load");
-
-        let expanded = LaneCatalog::new(
-            nonzero!(2_u32),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "future".to_owned(),
-                    governance: Some("parliament".to_owned()),
-                    ..LaneConfig::default()
-                },
-            ],
-        )
-        .expect("expanded catalog");
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = true;
-        nexus.governance = governance;
-        nexus.registry = registry_cfg;
-        nexus.lane_catalog = expanded.clone();
-        nexus.lane_config = iroha_config::parameters::actual::LaneConfig::from_catalog(&expanded);
-
-        queue.reconfigure_nexus_with_state(&nexus, &state, None);
-        let installed = queue.lane_manifests.read().clone();
-        assert_eq!(installed.consensus_policy_digest(), frozen_digest);
-        assert!(installed.ensure_lane_ready(LaneId::new(1)).is_ok());
-        assert_eq!(
-            installed
-                .lane_rules(LaneId::new(1))
-                .expect("frozen future rules")
-                .version,
-            1
-        );
-    }
+    include!("queue/nexus_reconfigure_manifest_reload_tests.rs");
 
     #[test]
     fn installing_manifests_populates_privacy_registry() {
@@ -22009,25 +21959,12 @@ pub mod tests {
         let state = Arc::new(state);
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_id.clone()],
             quorum: Some(3),
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "centralbank".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("centralbank", Some("parliament"), rules);
         queue.reconfigure_nexus_with_state(&state.nexus_snapshot(), &state, None);
         queue.install_lane_manifests(&manifests);
 
@@ -22053,19 +21990,10 @@ pub mod tests {
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn lane_compliance_policy_blocks_transactions() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let (allowed_id, allowed_keypair) = gen_account_in("wonderland");
@@ -22199,19 +22127,10 @@ pub mod tests {
 
     #[tokio::test]
     async fn governance_manifest_enforces_quorum_metadata() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -22221,26 +22140,13 @@ pub mod tests {
         let mut protected = BTreeSet::new();
         protected.insert(Name::from_str("apps").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_primary.clone(), validator_secondary.clone()],
             quorum: Some(2),
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
@@ -22366,19 +22272,10 @@ pub mod tests {
 
     #[tokio::test]
     async fn governance_manifest_rejects_non_validator_authority_for_protected_contract_ops() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -22388,25 +22285,12 @@ pub mod tests {
         let mut protected = BTreeSet::new();
         protected.insert(Name::from_str("apps").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_id.clone()],
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
@@ -22452,19 +22336,10 @@ pub mod tests {
 
     #[tokio::test]
     async fn governance_manifest_rejects_duplicate_validator_set_for_protected_contract_ops() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -22473,25 +22348,12 @@ pub mod tests {
         let mut protected = BTreeSet::new();
         protected.insert(Name::from_str("apps").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator_id.clone(), validator_id.clone()],
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
@@ -22546,19 +22408,10 @@ pub mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn governance_manifest_enforces_protected_namespace_metadata() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -22568,25 +22421,12 @@ pub mod tests {
         let mut protected = BTreeSet::new();
         protected.insert(Name::from_str("apps").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator.clone()],
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
@@ -22718,19 +22558,10 @@ pub mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn governance_manifest_requires_metadata_for_contract_namespace_ops() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -22739,25 +22570,12 @@ pub mod tests {
         let mut protected = BTreeSet::new();
         protected.insert(Name::from_str("apps").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator.clone()],
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let contract_address = iroha_data_model::smart_contract::ContractAddress::derive(
@@ -22962,25 +22780,12 @@ pub mod tests {
         protected.insert(Name::from_str("apps").expect("static namespace"));
         protected.insert(Name::from_str("ops").expect("static namespace"));
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             validators: vec![validator.clone()],
             protected_namespaces: protected,
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "gov".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("gov", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let code_hash = iroha_crypto::Hash::new(b"demo");
@@ -23020,25 +22825,15 @@ pub mod tests {
 
     #[tokio::test]
     async fn governance_manifest_runtime_upgrade_hook_blocks_when_disabled() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         let (validator, keypair) = gen_account_in("wonderland");
 
-        let mut statuses = BTreeMap::new();
         let rules = GovernanceRules {
             hooks: GovernanceHooks {
                 runtime_upgrade: Some(RuntimeUpgradeHook {
@@ -23051,19 +22846,7 @@ pub mod tests {
             },
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "upgrade".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("upgrade", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let tx = accepted_tx_with(
@@ -23098,25 +22881,15 @@ pub mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn governance_manifest_runtime_upgrade_hook_requires_metadata() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         #[cfg(feature = "telemetry")]
-        let metrics = Arc::new(Metrics::default());
-        #[cfg(feature = "telemetry")]
-        let state = Arc::new(State::with_telemetry(
-            world_with_test_domains(),
-            kura.clone(),
-            query_handle.clone(),
-            StateTelemetry::new(metrics.clone(), true),
-        ));
+        let (state, metrics) = queue_test_state_with_metrics();
         #[cfg(not(feature = "telemetry"))]
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = queue_test_state_with_metrics();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         let (validator, keypair) = gen_account_in("wonderland");
 
-        let mut statuses = BTreeMap::new();
         let metadata_key = Name::from_str("gov_upgrade_id").expect("static metadata key");
         let mut allowed_ids = BTreeSet::new();
         allowed_ids.insert(RUNTIME_UPGRADE_ALLOWED_ID.to_string());
@@ -23132,19 +22905,7 @@ pub mod tests {
             },
             ..GovernanceRules::default()
         };
-        let status = LaneManifestStatus {
-            lane: LaneId::SINGLE,
-            alias: "upgrade".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
-            visibility: LaneVisibility::Public,
-            storage: LaneStorageProfile::FullReplica,
-            governance: Some("parliament".to_string()),
-            manifest_path: Some(PathBuf::from("/tmp/manifest.json")),
-            governance_rules: Some(rules),
-            privacy_commitments: Vec::new(),
-        };
-        statuses.insert(LaneId::SINGLE, status);
-        let manifests = Arc::new(LaneManifestRegistry::from_statuses(statuses));
+        let manifests = full_replica_single_lane_manifest("upgrade", Some("parliament"), rules);
         queue.install_lane_manifests(&manifests);
 
         let tx_missing_metadata = accepted_tx_with(
@@ -23301,11 +23062,7 @@ pub mod tests {
 
     #[test]
     fn queue_rejects_unregistered_authority_before_expensive_admission() {
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Queue::test(config_factory(), &time_source);
         let key_pair = checked_random_queue_keypair();
@@ -23336,11 +23093,7 @@ pub mod tests {
 
     #[test]
     fn queue_preserves_self_registration_bootstrap() {
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Queue::test(config_factory(), &time_source);
         let key_pair = checked_random_queue_keypair();
@@ -23363,9 +23116,7 @@ pub mod tests {
 
     #[test]
     fn retained_byte_budget_rejects_before_count_capacity_and_releases_on_remove() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = Arc::new(State::new(world_with_test_domains(), kura, query_handle));
+        let state = Arc::new(queue_test_state());
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let first = accepted_tx_by_someone(&time_source);
@@ -23406,26 +23157,9 @@ pub mod tests {
     #[test]
     fn queue_plan_journal_install_is_startup_only_and_rejection_does_not_touch_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let make_queue = || {
-            Queue::test_with_router_for_routes(
-                config_factory(),
-                &time_source,
-                Arc::new(StaticRouter {
-                    lane: LaneId::SINGLE,
-                    dataspace: DataSpaceId::UNIVERSAL,
-                }),
-                &[],
-            )
-        };
+        let make_queue = || queue_with_static_single_lane_router(&time_source);
 
         let active_queue = make_queue();
         let active_tx = accepted_tx_by_someone(&time_source);
@@ -23487,16 +23221,7 @@ pub mod tests {
     fn strict_queue_plan_journal_admission_replays_exact_transaction_after_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict_queue_plan_journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA0);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -23555,16 +23280,7 @@ pub mod tests {
 
     #[test]
     fn queue_plan_admission_context_binds_legacy_topology_and_contiguous_generation() {
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         let validators = (0_u8..4)
             .map(|seed| {
                 let key_pair = iroha_crypto::KeyPair::from_seed(
@@ -23583,15 +23299,7 @@ pub mod tests {
             topology.commit();
         }
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
-        let queue = Queue::test_with_router_for_routes(
-            config_factory(),
-            &time_source,
-            Arc::new(StaticRouter {
-                lane: LaneId::SINGLE,
-                dataspace: DataSpaceId::UNIVERSAL,
-            }),
-            &[],
-        );
+        let queue = queue_with_static_single_lane_router(&time_source);
         let tx = accepted_tx_by_someone(&time_source);
         let plan = queue
             .route_plan_with_state(&tx, &state)
@@ -23678,16 +23386,7 @@ pub mod tests {
     fn strict_durable_claim_rejects_stale_context_before_ownership_and_binds_exact_record() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict-claim-queue-plan-journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         let validator_key =
             iroha_crypto::KeyPair::from_seed(vec![0x95; 32], iroha_crypto::Algorithm::Ed25519);
         {
@@ -23697,15 +23396,7 @@ pub mod tests {
             topology.commit();
         }
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(731));
-        let queue = Queue::test_with_router_for_routes(
-            config_factory(),
-            &time_source,
-            Arc::new(StaticRouter {
-                lane: LaneId::SINGLE,
-                dataspace: DataSpaceId::UNIVERSAL,
-            }),
-            &[],
-        );
+        let queue = queue_with_static_single_lane_router(&time_source);
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
             .expect("install strict claim journal");
@@ -23802,14 +23493,7 @@ pub mod tests {
     fn strict_durable_claim_retry_survives_height_advance_before_and_after_restart_replay() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict-claim-idempotent-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         let validator_key =
             iroha_crypto::KeyPair::from_seed(vec![0x97; 32], iroha_crypto::Algorithm::Ed25519);
         {
@@ -24061,14 +23745,7 @@ pub mod tests {
     fn strict_durable_claim_rolls_over_to_exact_current_height_and_overlapping_roster() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict-claim-current-rollover-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         let validators = (0_u8..5)
             .map(|offset| {
                 let keypair = iroha_crypto::KeyPair::from_seed(
@@ -24088,17 +23765,7 @@ pub mod tests {
         }
         seed_committed_height_for_queue_test(&state, 1);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_211));
-        let make_queue = || {
-            Queue::test_with_router_for_routes(
-                config_factory(),
-                &time_source,
-                Arc::new(StaticRouter {
-                    lane: LaneId::SINGLE,
-                    dataspace: DataSpaceId::UNIVERSAL,
-                }),
-                &[],
-            )
-        };
+        let make_queue = || queue_with_static_single_lane_router(&time_source);
         let queue = make_queue();
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
@@ -24259,26 +23926,11 @@ pub mod tests {
             let journal_path = dir
                 .path()
                 .join(format!("strict-global-promotion-{label}.norito"));
-            let mut state = State::new(
-                world_with_test_domains(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let mut nexus = state.nexus_snapshot();
-            nexus.enabled = false;
-            state.set_nexus(nexus).expect("apply disabled Nexus state");
+            let mut state = queue_test_state_without_nexus();
             install_single_validator_topology_for_queue_test(&state, 0xBD);
             seed_committed_height_for_queue_test(&state, 1);
             let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_414));
-            let queue = Queue::test_with_router_for_routes(
-                config_factory(),
-                &time_source,
-                Arc::new(StaticRouter {
-                    lane: LaneId::SINGLE,
-                    dataspace: DataSpaceId::UNIVERSAL,
-                }),
-                &[],
-            );
+            let queue = queue_with_static_single_lane_router(&time_source);
             queue
                 .install_plan_journal(&journal_path, 1024 * 1024, true)
                 .expect("install strict-global promotion journal");
@@ -24410,26 +24062,11 @@ pub mod tests {
     fn strict_global_admission_retry_keeps_the_first_durable_binding_canonical() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict-global-idempotent-retry-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xBE);
         seed_committed_height_for_queue_test(&state, 1);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_515));
-        let queue = Queue::test_with_router_for_routes(
-            config_factory(),
-            &time_source,
-            Arc::new(StaticRouter {
-                lane: LaneId::SINGLE,
-                dataspace: DataSpaceId::UNIVERSAL,
-            }),
-            &[],
-        );
+        let queue = queue_with_static_single_lane_router(&time_source);
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
             .expect("install strict-global retry journal");
@@ -24569,28 +24206,11 @@ pub mod tests {
         for (label, fault, indeterminate, replacement_survives) in cases {
             let dir = tempfile::tempdir().expect("tempdir");
             let journal_path = dir.path().join(format!("rollover-{label}.norito"));
-            let mut state = State::new(
-                world_with_test_domains(),
-                Kura::blank_kura_for_testing(),
-                LiveQueryStore::start_test(),
-            );
-            let mut nexus = state.nexus_snapshot();
-            nexus.enabled = false;
-            state.set_nexus(nexus).expect("apply disabled Nexus state");
+            let mut state = queue_test_state_without_nexus();
             install_single_validator_topology_for_queue_test(&state, 0xBC);
             seed_committed_height_for_queue_test(&state, 1);
             let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_313));
-            let make_queue = || {
-                Queue::test_with_router_for_routes(
-                    config_factory(),
-                    &time_source,
-                    Arc::new(StaticRouter {
-                        lane: LaneId::SINGLE,
-                        dataspace: DataSpaceId::UNIVERSAL,
-                    }),
-                    &[],
-                )
-            };
+            let make_queue = || queue_with_static_single_lane_router(&time_source);
             let queue = make_queue();
             queue
                 .install_plan_journal(&journal_path, 1024 * 1024, true)
@@ -24709,25 +24329,10 @@ pub mod tests {
     fn strict_durable_claim_retry_does_not_resurrect_removed_queue_ownership() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict-claim-removed-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0x9A);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(987));
-        let queue = Queue::test_with_router_for_routes(
-            config_factory(),
-            &time_source,
-            Arc::new(StaticRouter {
-                lane: LaneId::SINGLE,
-                dataspace: DataSpaceId::UNIVERSAL,
-            }),
-            &[],
-        );
+        let queue = queue_with_static_single_lane_router(&time_source);
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
             .expect("install removed-claim journal");
@@ -24797,14 +24402,7 @@ pub mod tests {
         let journal_path = dir
             .path()
             .join("strict-claim-committed-fifo-tombstone-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0x9B);
         let (time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_000));
         let mut config = config_factory();
@@ -24888,14 +24486,7 @@ pub mod tests {
     fn v4_replay_rejects_same_lane_id_after_incarnation_recreation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("stale-incarnation-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         let validator_key =
             iroha_crypto::KeyPair::from_seed(vec![0x98; 32], iroha_crypto::Algorithm::Ed25519);
         {
@@ -24905,17 +24496,7 @@ pub mod tests {
             topology.commit();
         }
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_012));
-        let make_queue = || {
-            Queue::test_with_router_for_routes(
-                config_factory(),
-                &time_source,
-                Arc::new(StaticRouter {
-                    lane: LaneId::SINGLE,
-                    dataspace: DataSpaceId::UNIVERSAL,
-                }),
-                &[],
-            )
-        };
+        let make_queue = || queue_with_static_single_lane_router(&time_source);
         let queue = make_queue();
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
@@ -25034,14 +24615,7 @@ pub mod tests {
     fn v4_replay_revalidates_original_generation_across_height_advance() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("height-advance-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         let validator_key =
             iroha_crypto::KeyPair::from_seed(vec![0x99; 32], iroha_crypto::Algorithm::Ed25519);
         {
@@ -25051,17 +24625,7 @@ pub mod tests {
             topology.commit();
         }
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_113));
-        let make_queue = || {
-            Queue::test_with_router_for_routes(
-                config_factory(),
-                &time_source,
-                Arc::new(StaticRouter {
-                    lane: LaneId::SINGLE,
-                    dataspace: DataSpaceId::UNIVERSAL,
-                }),
-                &[],
-            )
-        };
+        let make_queue = || queue_with_static_single_lane_router(&time_source);
         let queue = make_queue();
         queue
             .install_plan_journal(&journal_path, 1024 * 1024, true)
@@ -25123,14 +24687,7 @@ pub mod tests {
     fn v4_replay_preserves_immutable_admitted_plan_across_router_policy_drift() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("immutable-plan-policy-drift-v4.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xBD);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_417));
         let admitted_route = RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);
@@ -25208,16 +24765,7 @@ pub mod tests {
 
     #[test]
     fn strict_queue_plan_journal_rejects_before_required_startup_installation() {
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for canonical single-lane route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA1);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25249,16 +24797,7 @@ pub mod tests {
 
     #[test]
     fn journal_backed_admission_faults_never_acknowledge_and_recover_zero_or_one_owner() {
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for canonical single-lane route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xAD);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25411,16 +24950,7 @@ pub mod tests {
     fn strict_queue_plan_journal_partial_write_is_indeterminate_and_repairs_without_live_record() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict_queue_plan_write_failure.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA2);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25480,16 +25010,7 @@ pub mod tests {
     fn strict_queue_plan_journal_sync_failure_is_indeterminate_and_replays_exact_put() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("strict_queue_plan_sync_failure.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA3);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25558,16 +25079,7 @@ pub mod tests {
         let journal_path = dir
             .path()
             .join("strict_queue_plan_full_write_ambiguity.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA4);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25638,16 +25150,7 @@ pub mod tests {
         let journal_path = dir
             .path()
             .join("strict_queue_plan_parent_sync_failure.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xA5);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -25836,16 +25339,7 @@ pub mod tests {
     fn queue_plan_journal_replay_tombstones_only_committed_and_expired_records() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_terminal_outcomes.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for legacy route test");
+        let mut state = queue_test_state_without_nexus();
         let validator_key =
             iroha_crypto::KeyPair::from_seed(vec![0x96; 32], iroha_crypto::Algorithm::Ed25519);
         {
@@ -25965,14 +25459,7 @@ pub mod tests {
     fn exact_queue_plan_rejection_leaves_same_plan_aba_successor_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_exact_rejection_aba.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xB7);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -26113,16 +25600,7 @@ pub mod tests {
     fn strict_global_admission_rejects_self_consistent_noncanonical_request_identity() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue-plan-noncanonical-request.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply authoritative legacy-default fixture");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xB8);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Queue::test(config_factory(), &time_source);
@@ -26194,11 +25672,7 @@ pub mod tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state
-            .set_nexus(nexus)
-            .expect("apply disabled Nexus state for aggregate replay test");
+        disable_nexus(&mut state);
         install_single_validator_topology_for_queue_test(&state, 0x95);
         let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -26318,14 +25792,7 @@ pub mod tests {
     fn queue_plan_journal_replay_retains_entrypoint_that_fails_stateless_revalidation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_stateless_rejection.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
-        let mut nexus = state.nexus_snapshot();
-        nexus.enabled = false;
-        state.set_nexus(nexus).expect("apply disabled Nexus state");
+        let mut state = queue_test_state_without_nexus();
         install_single_validator_topology_for_queue_test(&state, 0xBE);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::from_millis(1_521));
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -26417,11 +25884,7 @@ pub mod tests {
     fn queue_plan_journal_retains_unverifiable_plan_and_fails_startup() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let lane = LaneId::new(2);
         let dataspace = DataSpaceId::new(20);
@@ -26631,11 +26094,7 @@ pub mod tests {
     fn queue_plan_journal_retains_dataspace_rebind_without_current_authority() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let mut state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let lane = LaneId::new(3);
@@ -26814,11 +26273,7 @@ pub mod tests {
     fn queue_plan_journal_retains_retired_elastic_plan_without_rebinding() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let mut state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         {
@@ -26952,11 +26407,7 @@ pub mod tests {
     fn queue_plan_journal_retains_inactive_future_autoscale_plan_fail_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let mut state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let mut future_elastic = LaneConfig {
@@ -27057,11 +26508,7 @@ pub mod tests {
     fn queue_plan_journal_retains_inactive_native_amx_participant_without_rebinding() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let mut state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let mut state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let first_dataspace = DataSpaceId::new(7);
@@ -27229,11 +26676,7 @@ pub mod tests {
     fn queue_plan_journal_tombstones_clear_all_records() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         install_single_validator_topology_for_queue_test(&state, 0xA8);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -27277,11 +26720,7 @@ pub mod tests {
     fn queue_plan_journal_tombstones_clear_all_inflight_records() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_plan_journal.norito");
-        let state = Arc::new(State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+        let state = Arc::new(queue_test_state());
         install_single_validator_topology_for_queue_test(&state, 0xA9);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let router: Arc<dyn LaneRouter> = Arc::new(StaticRouter {
@@ -27492,9 +26931,7 @@ pub mod tests {
 
     #[test]
     fn push_wakes_sumeragi_when_configured() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Queue::test(config_factory(), &time_source);
@@ -27510,9 +26947,7 @@ pub mod tests {
 
     #[test]
     fn bounded_pending_snapshot_is_fifo_bounded_and_non_destructive() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
 
@@ -27630,9 +27065,7 @@ pub mod tests {
 
     #[test]
     fn bounded_pending_snapshot_prunes_stale_front_and_excludes_inflight_guard() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
 
@@ -27665,9 +27098,7 @@ pub mod tests {
 
     #[test]
     fn bounded_pending_snapshot_charges_stale_front_pruning_to_scan_budget() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
 
@@ -27712,9 +27143,7 @@ pub mod tests {
 
     #[test]
     fn queued_tx_metadata_cached_in_guard_and_cleared_on_drop() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -27836,9 +27265,7 @@ pub mod tests {
 
     #[test]
     fn queued_tx_metadata_cleared_on_batch_guard_release() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new(world_with_test_domains(), kura, query_handle);
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
 
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
@@ -27877,11 +27304,7 @@ pub mod tests {
     fn returned_transaction_guards_preserve_order_accounting_and_durable_metadata() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("queue_guard_return_journal.norito");
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         install_single_validator_topology_for_queue_test(&state, 0xC2);
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let mut cfg = config_factory();
@@ -28088,11 +27511,7 @@ pub mod tests {
 
     #[test]
     fn repeated_guard_returns_keep_one_age_entry_and_original_age() {
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         let tx = accepted_tx_by_someone(&time_source);
@@ -28149,11 +27568,7 @@ pub mod tests {
 
     #[test]
     fn guard_return_keeps_capacity_reserved_against_concurrent_admission() {
-        let state = Arc::new(State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        ));
+        let state = Arc::new(queue_test_state());
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let mut cfg = config_factory();
         cfg.capacity = nonzero!(2_usize);
@@ -28218,11 +27633,7 @@ pub mod tests {
     fn guard_return_committed_disposition_clears_accounting_and_durable_metadata() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("committed_guard_return_journal.norito");
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         queue
@@ -28337,11 +27748,7 @@ pub mod tests {
 
     #[test]
     fn guard_return_is_idempotent_across_committed_and_already_queued_races() {
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let queue = Arc::new(Queue::test(config_factory(), &time_source));
         let committed_tx = accepted_tx_by_someone(&time_source);
@@ -28432,11 +27839,7 @@ pub mod tests {
     fn guard_return_expires_inflight_transaction_with_explicit_event() {
         let dir = tempfile::tempdir().expect("tempdir");
         let journal_path = dir.path().join("expired_guard_return_journal.norito");
-        let state = State::new(
-            world_with_test_domains(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-        );
+        let state = queue_test_state();
         let (time_handle, time_source) = TimeSource::new_mock(Duration::default());
         let mut cfg = config_factory();
         cfg.transaction_time_to_live = Duration::from_millis(10);

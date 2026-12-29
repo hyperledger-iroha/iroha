@@ -35,20 +35,13 @@ fn citizen_service_defaults_and_overrides_parse() {
         ..user::Governance::default()
     };
     let parsed = user_cfg.parse();
-    assert_eq!(parsed.citizen_service.seat_cooldown_blocks, 42);
-    assert_eq!(parsed.citizen_service.max_seats_per_epoch, 2);
-    assert_eq!(parsed.citizen_service.free_declines_per_epoch, 0);
-    assert_eq!(parsed.citizen_service.decline_slash_bps, 111);
-    assert_eq!(parsed.citizen_service.no_show_slash_bps, 222);
-    assert_eq!(parsed.citizen_service.misconduct_slash_bps, 333);
-    assert_eq!(
-        parsed.citizen_service.bond_multiplier_for_role("council"),
-        3
-    );
-    assert_eq!(
-        parsed
-            .citizen_service
-            .bond_multiplier_for_role("policy_jury"),
-        1
-    );
+    let discipline = &parsed.citizen_service;
+    assert_eq!(discipline.seat_cooldown_blocks, 42);
+    assert_eq!(discipline.max_seats_per_epoch, 2);
+    assert_eq!(discipline.free_declines_per_epoch, 0);
+    assert_eq!(discipline.decline_slash_bps, 111);
+    assert_eq!(discipline.no_show_slash_bps, 222);
+    assert_eq!(discipline.misconduct_slash_bps, 333);
+    assert_eq!(discipline.bond_multiplier_for_role("council"), 3);
+    assert_eq!(discipline.bond_multiplier_for_role("policy_jury"), 1);
 }

@@ -68,11 +68,11 @@
         );
         let envelope = AutonomousLanePayloadEnvelopeV1 {
             version: AUTONOMOUS_LANE_PAYLOAD_ENVELOPE_VERSION_V1,
-            network_id: iroha_data_model::NetworkId::from_genesis_hash(
-                iroha_crypto::HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
-                    Hash::new(b"telemetry-autonomous-genesis"),
-                ),
-            ),
+            network_id: iroha_data_model::NetworkId::from_genesis_hash(iroha_crypto::HashOf::<
+                iroha_data_model::block::BlockHeader,
+            >::from_untyped_unchecked(
+                Hash::new(b"telemetry-autonomous-genesis"),
+            )),
             epoch: 4,
             lane_id: LaneId::new(3),
             dataspace_id: DataSpaceId::new(10),

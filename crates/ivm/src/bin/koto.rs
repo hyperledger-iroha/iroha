@@ -2056,6 +2056,43 @@ fn json_object(entries: Vec<(&str, norito::json::Value)>) -> norito::json::Value
 mod tests {
     use super::*;
 
+    const FLAT_PROJECT_MANIFEST: &str = r#"{
+                "version": 1,
+                "root": "app.ko",
+                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
+                "packages": [{
+                    "identity": "example/math@1.0.0",
+                    "modules": ["math.ko"],
+                    "exports": ["value"],
+                    "imports": []
+                }]
+            }"#;
+    const NESTED_PROJECT_MANIFEST: &str = r#"{
+                "version": 1,
+                "root": "contracts/app.ko",
+                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
+                "packages": [{
+                    "identity": "example/math@1.0.0",
+                    "modules": ["modules/math.ko"],
+                    "exports": ["value"],
+                    "imports": []
+                }]
+            }"#;
+
+    fn unique_temp_parts() -> (u32, u128) {
+        (
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos(),
+        )
+    }
+
+    fn unique_temp_path(name: String) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
     #[test]
     fn command_inventory_is_exact_and_retired_names_stay_rejected() {
         let inventory = KOTO_COMMAND_INVENTORY
@@ -2206,14 +2243,8 @@ mod tests {
 
     #[test]
     fn unreadable_sources_emit_native_structured_diagnostics() {
-        let missing = std::env::temp_dir().join(format!(
-            "koto-missing-source-{}-{}.ko",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let missing = unique_temp_path(format!("koto-missing-source-{}-{}.ko", process_id, now));
         let session = CompilerSession::default();
 
         for diagnostics in [
@@ -2234,14 +2265,8 @@ mod tests {
 
     #[test]
     fn check_batch_has_one_equivalent_json_and_sarif_diagnostic_set() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-check-batch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-check-batch-{}-{}", process_id, now));
         std::fs::create_dir_all(&root).expect("create check batch root");
         let first = root.join("first.ko");
         let second = root.join("second.ko");
@@ -2373,14 +2398,8 @@ mod tests {
 
     #[test]
     fn unified_check_surfaces_lints_as_non_fatal_structured_warnings() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-check-lint-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-check-lint-{}-{}", process_id, now));
         std::fs::create_dir_all(&root).expect("create lint check root");
         let source = root.join("lint.ko");
         std::fs::write(
@@ -2407,14 +2426,8 @@ mod tests {
 
     #[test]
     fn unified_check_links_only_the_explicit_locked_project_graph() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-check-project-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-check-project-{}-{}", process_id, now));
         std::fs::create_dir_all(&root).expect("create project check root");
         let app = root.join("app.ko");
         let module = root.join("math.ko");
@@ -2429,21 +2442,7 @@ mod tests {
             "module Math { fn value(int unused) -> int { return 7; } }",
         )
         .expect("write project module");
-        std::fs::write(
-            &project,
-            r#"{
-                "version": 1,
-                "root": "app.ko",
-                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
-                "packages": [{
-                    "identity": "example/math@1.0.0",
-                    "modules": ["math.ko"],
-                    "exports": ["value"],
-                    "imports": []
-                }]
-            }"#,
-        )
-        .expect("write explicit project manifest");
+        std::fs::write(&project, FLAT_PROJECT_MANIFEST).expect("write explicit project manifest");
 
         let driver = BuildDriver::new(CompilerSession::default(), "koto-check-test");
         let (checked, diagnostics) = check_locked_project(&driver, &project);
@@ -2512,14 +2511,8 @@ mod tests {
 
     #[test]
     fn unified_check_rejects_multiple_explicit_roots_with_physical_spans() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-check-roots-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-check-roots-{}-{}", process_id, now));
         std::fs::create_dir_all(&root).expect("create multiple-root check directory");
         let first = root.join("a.ko");
         let second = root.join("b.ko");
@@ -2582,14 +2575,8 @@ mod tests {
 
     #[test]
     fn build_rejects_standalone_module_without_publishing_artifact() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-module-build-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-module-build-{}-{}", process_id, now));
         let source = root.join("math.ko");
         let target = root.join("target/kotodama");
         std::fs::create_dir_all(&root).expect("create module test root");
@@ -2617,14 +2604,8 @@ mod tests {
 
     #[test]
     fn build_project_uses_the_same_explicit_locked_graph_as_check() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-project-build-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-project-build-{}-{}", process_id, now));
         let target = root.join("target/kotodama");
         std::fs::create_dir_all(root.join("contracts")).expect("create contract directory");
         std::fs::create_dir_all(root.join("modules")).expect("create module directory");
@@ -2639,21 +2620,7 @@ mod tests {
         )
         .expect("write module source");
         let project = root.join("kotodama.project.json");
-        std::fs::write(
-            &project,
-            r#"{
-                "version": 1,
-                "root": "contracts/app.ko",
-                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
-                "packages": [{
-                    "identity": "example/math@1.0.0",
-                    "modules": ["modules/math.ko"],
-                    "exports": ["value"],
-                    "imports": []
-                }]
-            }"#,
-        )
-        .expect("write project manifest");
+        std::fs::write(&project, NESTED_PROJECT_MANIFEST).expect("write project manifest");
 
         build(vec![
             "--target-dir".to_owned(),
@@ -2955,14 +2922,8 @@ mod tests {
 
     #[test]
     fn lsp_project_uses_open_overlays_on_the_exact_locked_graph() {
-        let root = std::env::temp_dir().join(format!(
-            "koto-lsp-project-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
+        let (process_id, now) = unique_temp_parts();
+        let root = unique_temp_path(format!("koto-lsp-project-{}-{}", process_id, now));
         std::fs::create_dir_all(&root).expect("create LSP project root");
         let app = root.join("app.ko");
         let module = root.join("math.ko");
@@ -2974,21 +2935,7 @@ mod tests {
         .expect("write valid project root");
         std::fs::write(&module, "module Math { fn value() -> int { return 7; } }")
             .expect("write project module");
-        std::fs::write(
-            &manifest,
-            r#"{
-                "version": 1,
-                "root": "app.ko",
-                "imports": [{"alias": "Math", "package": "example/math@1.0.0"}],
-                "packages": [{
-                    "identity": "example/math@1.0.0",
-                    "modules": ["math.ko"],
-                    "exports": ["value"],
-                    "imports": []
-                }]
-            }"#,
-        )
-        .expect("write exact LSP project manifest");
+        std::fs::write(&manifest, FLAT_PROJECT_MANIFEST).expect("write exact LSP project manifest");
 
         let project = load_source_project_manifest(&manifest).expect("load exact LSP project");
         let app_uri = format!(

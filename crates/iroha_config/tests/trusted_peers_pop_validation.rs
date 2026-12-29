@@ -40,20 +40,7 @@ fn trusted_peers_pop_accepts_complete_roster() {
     let base_pop_hex = hex::encode(bls_normal_pop_prove(base.private_key()).expect("pop"));
     let other_pop_hex = hex::encode(bls_normal_pop_prove(other.private_key()).expect("pop"));
     let inline = format!(
-        r#"
-trusted_peers = [
-  "{base_pk}@127.0.0.1:1338",
-  "{other_pk}@127.0.0.1:1339",
-]
-
-[[trusted_peers_pop]]
-public_key = "{base_pk}"
-pop_hex = "{base_pop_hex}"
-
-[[trusted_peers_pop]]
-public_key = "{other_pk}"
-pop_hex = "{other_pop_hex}"
-"#,
+        include_str!("fixtures/v1/peers-pop-01.toml"),
         base_pk = base.public_key(),
         other_pk = other.public_key(),
         base_pop_hex = base_pop_hex,
@@ -70,16 +57,7 @@ fn trusted_peers_pop_can_mark_validator_subset() {
         .expect("fixture seed derives BLS non-validator peer keypair");
     let base_pop_hex = hex::encode(bls_normal_pop_prove(base.private_key()).expect("pop"));
     let inline = format!(
-        r#"
-trusted_peers = [
-  "{base_pk}@127.0.0.1:1338",
-  "{other_pk}@127.0.0.1:1339",
-]
-
-[[trusted_peers_pop]]
-public_key = "{base_pk}"
-pop_hex = "{base_pop_hex}"
-"#,
+        include_str!("fixtures/v1/peers-pop-02.toml"),
         base_pk = base.public_key(),
         other_pk = other.public_key(),
         base_pop_hex = base_pop_hex,
@@ -119,15 +97,7 @@ trusted_peers_pop = []
 fn trusted_peers_pop_rejects_invalid_hex() {
     let base = base_keypair();
     let inline = format!(
-        r#"
-trusted_peers = [
-  "{base_pk}@127.0.0.1:1338",
-]
-
-[[trusted_peers_pop]]
-public_key = "{base_pk}"
-pop_hex = "not-hex"
-"#,
+        include_str!("fixtures/v1/peers-pop-03.toml"),
         base_pk = base.public_key(),
     );
     let user_cfg = build_user_config(&inline);
@@ -142,19 +112,7 @@ fn trusted_peers_pop_rejects_extraneous_keys() {
     let base_pop_hex = hex::encode(bls_normal_pop_prove(base.private_key()).expect("pop"));
     let extra_pop_hex = hex::encode(bls_normal_pop_prove(extra.private_key()).expect("pop"));
     let inline = format!(
-        r#"
-trusted_peers = [
-  "{base_pk}@127.0.0.1:1338",
-]
-
-[[trusted_peers_pop]]
-public_key = "{base_pk}"
-pop_hex = "{base_pop_hex}"
-
-[[trusted_peers_pop]]
-public_key = "{extra_pk}"
-pop_hex = "{extra_pop_hex}"
-"#,
+        include_str!("fixtures/v1/peers-pop-04.toml"),
         base_pk = base.public_key(),
         base_pop_hex = base_pop_hex,
         extra_pk = extra.public_key(),

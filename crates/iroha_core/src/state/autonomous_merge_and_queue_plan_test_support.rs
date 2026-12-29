@@ -21,10 +21,7 @@ fn autonomous_merge_source_for_queue_plan_admission_test(
     let mut validator_set = state.commit_topology_snapshot();
     validator_set.sort();
     validator_set.dedup();
-    assert!(
-        !validator_set.is_empty(),
-        "fixture activation committee must not be empty"
-    );
+    state_test_check!(bool => !validator_set.is_empty(), "fixture activation committee must not be empty");
     let validator_count =
         u32::try_from(validator_set.len()).expect("fixture validator count fits u32");
     let min_quorum = u32::try_from(crate::sumeragi::network_topology::commit_quorum_from_len(
@@ -128,10 +125,7 @@ fn autonomous_merge_source_for_queue_plan_admission_test(
         .collect::<Vec<_>>();
     let prepare_body = proposal.vote_body(CertPhase::Prepare);
     let availability_body = crate::lane_consensus::lane_payload_availability_body(
-        &payload,
-        &proposal,
-        network_id,
-        epoch,
+        &payload, &proposal, network_id, epoch,
     )
     .expect("fixture availability body");
     let prepare_votes = selected_keypairs
@@ -289,27 +283,23 @@ fn seed_pending_queue_plan_binding_state_for_test(
         .expect("fixture pending QueuePlan binding");
 }
 
-fn commit_block_metadata_with_genesis_checkpoint_to_state(
-    state: &State,
-    block: &SignedBlock,
-) {
+fn commit_block_metadata_with_genesis_checkpoint_to_state(state: &State, block: &SignedBlock) {
     commit_block_metadata_to_state(state, block);
     let revision = MusubiResolverIndexRevisionV1::default();
-    assert_eq!(state.world.view().musubi_resolver_index_revision(), revision.get());
+    assert_eq!(
+        state.world.view().musubi_resolver_index_revision(),
+        revision.get()
+    );
     let checkpoint = MusubiRegistrySnapshotV1 {
         finalized_height: block.header().height().get(),
         finalized_block_hash: *block.hash().as_ref(),
         index_revision: revision.get(),
     };
-    checkpoint.validate().expect("valid genesis resolver checkpoint");
+    checkpoint
+        .validate()
+        .expect("valid genesis resolver checkpoint");
     let mut world = state.world.block();
-    assert!(
-        world
-            .musubi_resolver_index_checkpoints
-            .insert(revision, checkpoint)
-            .is_none(),
-        "genesis resolver checkpoint must be absent before fixture bootstrap",
-    );
+    state_test_check!(bool => world .musubi_resolver_index_checkpoints .insert(revision, checkpoint) .is_none(), "genesis resolver checkpoint must be absent before fixture bootstrap",);
     world.commit();
 }
 
@@ -334,14 +324,7 @@ fn clear_exact_queue_plan_admission_state_for_test(state: &State, certificate: &
     .expect("fixture QueuePlan admission certificate");
     let binding = &admission.certificate.binding;
     let mut world = state.world.block();
-    assert!(
-        State::resolve_queue_plan_pending_obligation_in_storage(
-            &mut world.smart_contract_state,
-            binding.network_id_digest,
-            binding.entrypoint_hash.clone(),
-        )
-        .expect("resolve fixture pending QueuePlan obligation")
-    );
+    state_test_check!(bool => State::resolve_queue_plan_pending_obligation_in_storage( &mut world.smart_contract_state, binding.network_id_digest, binding.entrypoint_hash.clone(), ) .expect("resolve fixture pending QueuePlan obligation"));
     world.smart_contract_state.remove(
         State::queue_plan_admission_registry_marker_key(&admission.registry_key)
             .expect("fixture registry key"),
@@ -378,11 +361,7 @@ fn persist_merge_carrier_finality_chain_for_state_test(
             })
             .collect::<Vec<_>>();
         let height = block.header().height().get();
-        assert_eq!(
-            parent.map_or(1, |artifact| artifact.height.saturating_add(1)),
-            height,
-            "fixture finality must form one contiguous chain",
-        );
+        state_test_check!(eq => parent.map_or(1, |artifact| artifact.height.saturating_add(1)), height, "fixture finality must form one contiguous chain",);
         let context = HeightContext {
             network_id: *state.network_id_ref(),
             protocol_version: PROTOCOL_VERSION,
@@ -662,12 +641,7 @@ fn staged_autonomous_merge_commit_block<'state>(
     let mut state_block = state
         .block_with_certified_merge_entry(carrier.header().clone(), entry)
         .expect("certified autonomous execution must stage on its exact carrier");
-    assert!(
-        state_block
-            .canonical_wsv_merge_commit_authorization
-            .is_some(),
-        "successful re-execution must mint canonical WSV commit authorization"
-    );
+    state_test_check!(bool => state_block .canonical_wsv_merge_commit_authorization .is_some(), "successful re-execution must mint canonical WSV commit authorization");
     stage_exact_empty_autonomous_carrier_membership_for_pre_vote(&mut state_block);
     let (time_entrypoints, time_hashes, time_results) =
         state_block.execute_time_triggers(&carrier.header());
@@ -682,12 +656,7 @@ fn staged_autonomous_merge_commit_block<'state>(
         .unpack(|_| {});
     let topology = state.commit_topology_snapshot();
     let _events = state_block.apply_without_execution(&committed, topology);
-    assert!(
-        state_block
-            .canonical_carrier_commit_metadata_authorization
-            .is_some(),
-        "exact finalized carrier application must mint metadata authorization"
-    );
+    state_test_check!(bool => state_block .canonical_carrier_commit_metadata_authorization .is_some(), "exact finalized carrier application must mint metadata authorization");
     state_block
 }
 

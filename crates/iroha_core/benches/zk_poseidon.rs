@@ -8,7 +8,7 @@
 //! depend on the host and are not used for consensus decisions.
 //!
 //! Run (with features):
-//!   cargo bench -p iroha_core --bench zk_poseidon \
+//!   cargo bench -p iroha_core --bench zk_poseidon --features dev-tools \
 //!       --features zk-halo2,zk-halo2-ipa,zk-halo2-ipa-poseidon
 
 #![allow(clippy::needless_range_loop)]

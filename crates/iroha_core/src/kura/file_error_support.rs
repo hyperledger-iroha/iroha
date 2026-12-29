@@ -4,6 +4,185 @@ struct FileWrap {
     file: std::fs::File,
 }
 
+/// Attach the exact filesystem path to an I/O error without allocating on
+/// the successful path.
+fn io_error_at(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |error| Error::IO(error, path.to_path_buf())
+}
+
+fn io_error_owned_at(path: PathBuf) -> impl FnOnce(std::io::Error) -> Error {
+    move |error| Error::IO(error, path)
+}
+
+fn mkdir_error_at(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |error| Error::MkDir(error, path.to_path_buf())
+}
+
+fn io_error_kind_at(
+    path: &Path,
+    kind: ErrorKind,
+    message: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> Error {
+    Error::IO(std::io::Error::new(kind, message), path.to_path_buf())
+}
+
+fn io_other_at(path: &Path, message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::IO(std::io::Error::other(message), path.to_path_buf())
+}
+
+#[cfg(test)]
+fn pause_once_for_tests(trigger: &AtomicBool, paused: &AtomicBool) {
+    if trigger.swap(false, Ordering::AcqRel) {
+        paused.store(true, Ordering::Release);
+        while paused.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Kura {
+    fn lane_error(path: PathBuf, message: impl Into<String>) -> Error {
+        Error::IO(
+            std::io::Error::new(ErrorKind::InvalidData, message.into()),
+            path,
+        )
+    }
+}
+
+fn numbered_regular_norito_sidecar(entry: &std::fs::DirEntry) -> Result<Option<(PathBuf, u64)>> {
+    let file_type = entry.file_type().map_err(io_error_owned_at(entry.path()))?;
+    if !file_type.is_file() {
+        return Ok(None);
+    }
+    let path = entry.path();
+    if path.extension().and_then(|extension| extension.to_str()) != Some("norito") {
+        return Ok(None);
+    }
+    let Some(height) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.parse::<u64>().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(Some((path, height)))
+}
+
+impl Kura {
+    fn prune_numbered_suffix(directory: &Path, height: u64, label: &str) -> Result<bool> {
+        if !directory.exists() {
+            return Ok(false);
+        }
+        let mut pruned = false;
+        for entry in std::fs::read_dir(directory).map_err(io_error_at(directory))? {
+            let entry = entry.map_err(io_error_at(directory))?;
+            let path = entry.path();
+            let Some(entry_height) = numbered_norito_sidecar_height(&path) else {
+                continue;
+            };
+            if entry_height > height {
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
+                if !file_type.is_file() && !file_type.is_symlink() {
+                    return Err(Error::PruneIntentConflict(format!(
+                        "{label} suffix entry {} is not removable as a file",
+                        path.display()
+                    )));
+                }
+                std::fs::remove_file(&path).map_err(io_error_owned_at(path))?;
+                pruned = true;
+            }
+        }
+        sync_dir(directory).map_err(io_error_at(directory))?;
+        Ok(pruned)
+    }
+
+    fn reconcile_sidecar_usage(
+        &self,
+        before_bytes: Option<u64>,
+        data_path: &Path,
+        index_path: &Path,
+        json_path: Option<&Path>,
+    ) -> Result<bool> {
+        let Some(before_bytes) = before_bytes else {
+            return Ok(false);
+        };
+        let after_bytes = Self::sidecar_tracked_bytes(data_path, index_path, json_path)?;
+        self.update_disk_usage_delta(before_bytes, after_bytes);
+        Ok(true)
+    }
+
+    fn confirm_v2_finality_read_identity(
+        &self,
+        path: &Path,
+        directory: &Path,
+        read_identity: &StableSidecarRead,
+    ) -> Result<StableSidecarMetadata> {
+        let current = self
+            .regular_sidecar_metadata(path, directory)?
+            .ok_or_else(|| {
+                io_error_kind_at(
+                    path,
+                    ErrorKind::NotFound,
+                    "v2 finality sidecar disappeared before verification",
+                )
+            })?;
+        if !Self::stable_sidecar_metadata_unchanged(&read_identity.metadata, &current) {
+            return Err(io_error_kind_at(
+                path,
+                ErrorKind::InvalidData,
+                "v2 finality sidecar changed between decoding and verification",
+            ));
+        }
+        Ok(current)
+    }
+}
+
+enum TransactionHeightLookup<'a> {
+    Entrypoint(HashOf<TransactionEntrypoint>),
+    Transaction(HashOf<SignedTransaction>),
+    Authority(&'a AccountId),
+    Timestamp(u64),
+    ResultStatus(bool),
+}
+
+impl Kura {
+    fn transaction_heights(
+        &self,
+        lookup: TransactionHeightLookup<'_>,
+    ) -> Option<BTreeSet<NonZeroUsize>> {
+        if self.canonical_reads_blocked() {
+            return None;
+        }
+        let index = self.transaction_entrypoint_index.lock();
+        if self.prune_recovery_is_required() {
+            return None;
+        }
+        let heights = index.complete.then(|| {
+            match lookup {
+                TransactionHeightLookup::Entrypoint(hash) => index.heights_by_entrypoint.get(&hash),
+                TransactionHeightLookup::Transaction(hash) => {
+                    index.heights_by_transaction.get(&hash)
+                }
+                TransactionHeightLookup::Authority(authority) => {
+                    index.heights_by_authority.get(authority)
+                }
+                TransactionHeightLookup::Timestamp(timestamp_ms) => {
+                    index.heights_by_timestamp_ms.get(&timestamp_ms)
+                }
+                TransactionHeightLookup::ResultStatus(is_ok) => {
+                    index.heights_by_result_status.get(&is_ok)
+                }
+            }
+            .cloned()
+            .unwrap_or_default()
+        });
+        if self.prune_recovery_is_required() {
+            return None;
+        }
+        heights
+    }
+}
+
 impl std::fmt::Debug for FileWrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileWrap")
@@ -46,25 +225,22 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn remove_commit_marker_temp_and_sync(path: &Path) -> Result<()> {
-    std::fs::remove_file(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    std::fs::remove_file(path).map_err(io_error_at(&path))?;
     if let Some(parent) = path.parent() {
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
     }
     Ok(())
 }
 
 fn promote_commit_marker_temp_and_sync(temporary_path: &Path, stable_path: &Path) -> Result<()> {
-    std::fs::rename(temporary_path, stable_path)
-        .map_err(|error| Error::IO(error, stable_path.to_path_buf()))?;
+    std::fs::rename(temporary_path, stable_path).map_err(io_error_at(&stable_path))?;
     let persisted = std::fs::OpenOptions::new()
         .read(true)
         .open(stable_path)
-        .map_err(|error| Error::IO(error, stable_path.to_path_buf()))?;
-    persisted
-        .sync_all()
-        .map_err(|error| Error::IO(error, stable_path.to_path_buf()))?;
+        .map_err(io_error_at(&stable_path))?;
+    persisted.sync_all().map_err(io_error_at(&stable_path))?;
     if let Some(parent) = stable_path.parent() {
-        sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
     }
     Ok(())
 }
@@ -310,7 +486,7 @@ fn configured_primary_open_identity_swap_boundary(path: &Path) -> Result<()> {
             displaced,
         ));
     }
-    std::fs::rename(path, &displaced).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    std::fs::rename(path, &displaced).map_err(io_error_at(&path))?;
     if let Err(error) = std::fs::rename(&replacement, path) {
         let _ = std::fs::rename(&displaced, path);
         return Err(Error::IO(error, replacement));

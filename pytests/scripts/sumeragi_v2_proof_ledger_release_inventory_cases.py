@@ -1,8 +1,410 @@
 # Executed lexically in sumeragi_v2_proof_ledger_test.py; do not collect directly.
 
+def complete_ledger(module):
+    ledger = copy.deepcopy(module.load_ledger())
+    ledger["machine_checked_completion"] = True
+    for obligation in ledger["obligations"]:
+        expected_status = (
+            module.MACHINE_CHECKED_COMPLETION_EXPECTED_STATUS_BY_ID.get(
+                obligation["id"]
+            )
+        )
+        if expected_status is not None:
+            obligation["status"] = expected_status
+    return ledger
+
+
+def write_tlaps_fixture_logs(
+    module, formal_dir: Path, root_dir: Path, log_dir: Path
+):
+    """Write canonical positive module and exact-target logs for unit fixtures."""
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "targets").mkdir(parents=True, exist_ok=True)
+    source_manifest_sha256 = module._formal_source_manifest(
+        formal_dir, root_dir
+    )["sha256"]
+    ledger_sha256 = module._proof_ledger_sha256(formal_dir)
+    for name in module.RELEASE_PROOF_MODULES:
+        (log_dir / f"{name}.preflight.log").write_text(
+            "frontend summary passed\n"
+            f"{module._tlapm_preflight_marker(name, source_manifest_sha256, ledger_sha256)}\n",
+            encoding="utf-8",
+        )
+        (log_dir / f"{name}.log").write_text(
+            "[INFO]: All 1 obligation proved.\n"
+            f"{module._tlapm_runner_marker(name, source_manifest_sha256, ledger_sha256)}\n",
+            encoding="utf-8",
+        )
+    for target in module._promotion_target_entries(formal_dir, root_dir):
+        (log_dir / "targets" / f"{target['obligation_id']}.log").write_text(
+            "[INFO]: All 1 obligation proved.\n"
+            + module._tlapm_target_marker(
+                target,
+                obligations_proved=1,
+                source_manifest_sha256=source_manifest_sha256,
+                ledger_sha256=ledger_sha256,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    return source_manifest_sha256, ledger_sha256
+
+
+def build_test_evidence(module, tmp_path: Path):
+    formal_dir = tmp_path / "docs" / "formal" / "sumeragi_v2"
+    shutil.copytree(module.FORMAL_DIR, formal_dir)
+    (formal_dir / "proof_coverage.json").write_text(
+        json.dumps(complete_ledger(module), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    log_dir = tmp_path / module.FORMAL_EVIDENCE_LOGICAL_ROOT / "tlaps"
+    write_tlaps_fixture_logs(module, formal_dir, tmp_path, log_dir)
+    evidence = module.build_release_evidence(
+        tlapm_version=module.TLAPM_COMMIT[:7],
+        log_dir=log_dir,
+        formal_dir=formal_dir,
+        root_dir=tmp_path,
+    )
+    return formal_dir, log_dir, evidence
+
+
+def complete_cross_tool_ledger(module):
+    """Return a synthetic complete ledger using the reviewed cross-tool status."""
+
+    return complete_ledger(module)
+
+
+def build_cross_tool_fixture(module, tmp_path: Path):
+    """Build canonical synthetic component logs for checker-only negative tests."""
+
+    # Materialize compact exact non-vacuous synthetic contracts so the
+    # promotion validator and every mutation below run through the full
+    # signature/kernel/call-site path without duplicating production sources.
+    hardened_contracts = []
+    shared_kernel_source = "crates/iroha_core/src/sumeragi/v2_core/refinement.rs"
+    for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS:
+        claims = []
+        for claim in contract.claims:
+            if claim.proof_mode == "total_checked_gate":
+                claims.append(claim)
+                continue
+            kernel = f"synthetic_{claim.verus_theorem}_kernel"
+            projection_builder = f"synthetic_{claim.verus_theorem}_projection"
+            projection_builder_source = (
+                f"pub closed spec fn {projection_builder}(projection: u64) "
+                "-> u64 { projection }"
+            )
+            projection_builder_sha256 = hashlib.sha256(
+                "\0".join(
+                    module.rust_code_tokens(projection_builder_source)
+                ).encode("utf-8")
+            ).hexdigest()
+            call_source = claim.production_sources[0]
+            call_item = f"enforce_{claim.verus_theorem}"
+            call_expression = f"assert!({kernel}(projection));"
+            synthetic_call_source = (
+                f"fn {call_item}(projection: u64) {{\n"
+                f"    {call_expression}\n"
+                "}\n"
+            )
+            extracted_call_items = module.rust_items(
+                synthetic_call_source, call_item
+            )
+            assert len(extracted_call_items) == 1
+            call_item_sha256 = module._rust_sealed_item_token_sha256(
+                extracted_call_items[0]
+            )
+            claims.append(
+                module.CrossToolClaimContract(
+                    constant=claim.constant,
+                    verus_theorem=claim.verus_theorem,
+                    verus_source=claim.verus_source,
+                    production_sources=claim.production_sources,
+                    verus_parameters="projection: u64",
+                    verus_requires="projection > 0",
+                    verus_ensures=(
+                        f"{kernel}({projection_builder}(projection)), "
+                        f"{projection_builder}(projection) >= 1"
+                    ),
+                    verified_kernel=kernel,
+                    verified_kernel_source=shared_kernel_source,
+                    verified_kernel_parameters="projection: u64",
+                    verified_kernel_body="projection > 0",
+                    theorem_kernel_projection=(
+                        f"{projection_builder}(projection)"
+                    ),
+                    theorem_projection_builder=projection_builder,
+                    theorem_projection_builder_parameters="projection: u64",
+                    theorem_projection_builder_return="u64",
+                    theorem_projection_builder_item_sha256=(
+                        projection_builder_sha256
+                    ),
+                    production_call_sites=(
+                        module.CrossToolProductionCallContract(
+                            source=call_source,
+                            item=call_item,
+                            projection="projection",
+                            required_expression=call_expression,
+                            item_token_sha256=call_item_sha256,
+                        ),
+                    ),
+                )
+            )
+        hardened_contracts.append(
+            module.CrossToolObligationContract(
+                obligation_id=contract.obligation_id,
+                module=contract.module,
+                ledger_symbol=contract.ledger_symbol,
+                tla_theorem=contract.tla_theorem,
+                tla_statement=contract.tla_statement,
+                claims=tuple(claims),
+                ledger_declaration_kind=contract.ledger_declaration_kind,
+                ledger_statement=contract.ledger_statement,
+                tla_proof=contract.tla_proof,
+            )
+        )
+    module.CROSS_TOOL_REFINEMENT_CONTRACTS = tuple(hardened_contracts)
+    module.CROSS_TOOL_REFINEMENT_BY_ID = {
+        contract.obligation_id: contract
+        for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS
+    }
+
+    ledger = complete_cross_tool_ledger(module)
+    formal_dir = tmp_path / "docs" / "formal" / "sumeragi_v2"
+    shutil.copytree(
+        module.FORMAL_DIR,
+        formal_dir,
+        ignore=shutil.ignore_patterns(".tlacache"),
+    )
+
+    contracts_by_module = {}
+    for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS:
+        contracts_by_module.setdefault(contract.module, []).append(contract)
+    for module_name, contracts in contracts_by_module.items():
+        path = formal_dir / f"{module_name}.tla"
+        source = path.read_text(encoding="utf-8")
+        original_source = source
+        inherited_source = "\n".join(
+            provider_source
+            for _, _, provider_source in module._cross_tool_tla_module_closure(
+                formal_dir, module_name
+            )
+        )
+        model_side_declarations = ""
+        for contract in contracts:
+            premise = contract.tla_statement.split(" => ", maxsplit=1)[0]
+            if module._expanded_tla_alias(
+                inherited_source, premise
+            ) == module._expanded_tla_alias(
+                inherited_source, contract.ledger_symbol
+            ):
+                synthetic = f"{contract.tla_theorem}SyntheticModelSide"
+                old = f"THEOREM {contract.ledger_symbol} ==\n  {premise}"
+                assert source.count(old) == 1
+                source = source.replace(
+                    old,
+                    f"THEOREM {contract.ledger_symbol} ==\n"
+                    f"  /\\ {premise}\n"
+                    f"  /\\ {synthetic}",
+                    1,
+                )
+                model_side_declarations += f"\n{synthetic} == FALSE\n"
+        end = source.rfind("====")
+        assert end >= 0
+        declarations = model_side_declarations + "".join(
+            "\nTHEOREM "
+            f"{contract.tla_theorem} ==\n"
+            f"  {contract.tla_statement}\n"
+            "PROOF\n"
+            "  OBVIOUS\n"
+            for contract in contracts
+            if module._top_level_theorem_body(
+                inherited_source, contract.tla_theorem
+            )
+            is None
+        )
+        if source != original_source or declarations:
+            path.write_text(
+                source[:end] + declarations + "\n====\n",
+                encoding="utf-8",
+            )
+
+    verus_contract = module._verus_evidence_contract_module()
+    production_sources = {
+        relative
+        for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS
+        for claim in contract.claims
+        for relative in claim.production_sources
+    }
+    copied_sources = (
+        set(verus_contract.REQUIRED_SOURCE_PATHS)
+        | production_sources
+        | {"crates/iroha_core/src/sumeragi/v2_core.rs"}
+    )
+    for relative in sorted(copied_sources):
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source = ROOT_DIR / relative
+        if source.is_file():
+            shutil.copyfile(source, destination)
+        else:
+            # The fixture exercises the evidence schema independently of
+            # unrelated source-inventory migrations in the shared worktree.
+            destination.write_text("// synthetic fixture source\n", encoding="utf-8")
+
+    theorem_claims_by_source = {}
+    for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS:
+        for claim in contract.claims:
+            theorem_claims_by_source.setdefault(claim.verus_source, []).append(
+                claim
+            )
+    for relative, claims in theorem_claims_by_source.items():
+        path = tmp_path / relative
+        legacy_claims = [
+            claim
+            for claim in claims
+            if claim.proof_mode == "legacy_requires_builder"
+        ]
+        if not legacy_claims:
+            continue
+        assert len(legacy_claims) == len(claims)
+        source = ""
+        synthetic_proofs = "\nverus! {\n"
+        for claim in legacy_claims:
+            expected_call = (
+                f"{claim.verified_kernel}({claim.theorem_kernel_projection})"
+            )
+            synthetic_proofs += (
+                f"pub closed spec fn {claim.theorem_projection_builder}("
+                f"{claim.theorem_projection_builder_parameters}) -> "
+                f"{claim.theorem_projection_builder_return} {{\n"
+                "    projection\n"
+                "}\n"
+                f"pub closed spec fn {claim.verified_kernel}("
+                f"{claim.verified_kernel_parameters}) -> bool {{\n"
+                f"    {claim.verified_kernel_body}\n"
+                "}\n"
+                f"pub proof fn {claim.verus_theorem}({claim.verus_parameters})\n"
+                f"    requires {claim.verus_requires},\n"
+                f"    ensures {claim.verus_ensures},\n"
+                "{\n"
+                f"    assert({expected_call});\n"
+                "}\n"
+            )
+        synthetic_proofs += "}\n"
+        path.write_text(source + synthetic_proofs, encoding="utf-8")
+
+    kernel_path = tmp_path / shared_kernel_source
+    kernel_source = kernel_path.read_text(encoding="utf-8")
+    kernel_source += "\n" + "".join(
+        f"pub(crate) const fn {claim.verified_kernel}"
+        f"({claim.verified_kernel_parameters}) -> bool {{\n"
+        f"    {claim.verified_kernel_body}\n"
+        "}\n"
+        for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS
+        for claim in contract.claims
+        if claim.proof_mode == "legacy_requires_builder"
+    )
+    kernel_path.write_text(kernel_source, encoding="utf-8")
+
+    for contract in module.CROSS_TOOL_REFINEMENT_CONTRACTS:
+        for claim in contract.claims:
+            if claim.proof_mode != "legacy_requires_builder":
+                continue
+            for call_site in claim.production_call_sites:
+                path = tmp_path / call_site.source
+                source = path.read_text(encoding="utf-8")
+                source += (
+                    "\n"
+                    f"fn {call_site.item}(projection: u64) {{\n"
+                    f"    {call_site.required_expression}\n"
+                    "}\n"
+                )
+                path.write_text(source, encoding="utf-8")
+
+    # Cross-tool release evidence must describe the exact ledger that is part
+    # of the source-bound checkout, not a separately supplied archive mutant.
+    (formal_dir / "proof_coverage.json").write_text(
+        json.dumps(ledger, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    log_dir = tmp_path / module.FORMAL_EVIDENCE_LOGICAL_ROOT / "tlaps"
+    write_tlaps_fixture_logs(module, formal_dir, tmp_path, log_dir)
+    tlaps_evidence = module.build_release_evidence(
+        tlapm_version=module.TLAPM_COMMIT[:7],
+        log_dir=log_dir,
+        formal_dir=formal_dir,
+        root_dir=tmp_path,
+    )
+
+    host = verus_contract._host_key()
+    if host not in verus_contract.EXPECTED_TOOL_SHA256:
+        pytest.skip(f"cross-tool evidence fixture has no pinned Verus host {host}")
+    pinned_tool = verus_contract.EXPECTED_TOOL_SHA256[host]
+    workspace_manifest_sha256 = "a" * 64
+    nonce = "b" * 64
+    verus_log = tmp_path / verus_contract.EXPECTED_LOG_PATH
+    verus_log.parent.mkdir(parents=True, exist_ok=True)
+    verus_log.write_text(
+        verus_contract.begin_marker(nonce, workspace_manifest_sha256)
+        + "\n"
+        + "verification results:: "
+        + f"{verus_contract.EXPECTED_DEPENDENCY_VERIFIED} verified, 0 errors\n"
+        + "verification results:: "
+        + f"{verus_contract.EXPECTED_ROOT_VERIFIED} verified, 0 errors\n"
+        + verus_contract.success_marker(nonce, workspace_manifest_sha256)
+        + "\n",
+        encoding="utf-8",
+    )
+    verus_evidence = {
+        "schema_version": verus_contract.SCHEMA_VERSION,
+        "verification_contract_sha256": verus_contract.verification_contract_sha256(),
+        "source_manifest_sha256": workspace_manifest_sha256,
+        "sources": verus_contract._source_entries(tmp_path),
+        "tool": {
+            "version": verus_contract.EXPECTED_VERUS_VERSION,
+            "platform": pinned_tool["platform"],
+            "verus_sha256": pinned_tool["verus"],
+            "cargo_verus_sha256": pinned_tool["cargo_verus"],
+        },
+        "invocation": list(verus_contract.EXPECTED_INVOCATION),
+        "log": verus_contract.EXPECTED_LOG_PATH,
+        "log_sha256": module._sha256_file(verus_log),
+        "nonce": nonce,
+        "results": {
+            "dependency_verified": verus_contract.EXPECTED_DEPENDENCY_VERIFIED,
+            "root_verified": verus_contract.EXPECTED_ROOT_VERIFIED,
+            "errors": 0,
+        },
+        "backend_verification": True,
+    }
+    cross_tool_evidence = module.build_cross_tool_evidence(
+        ledger,
+        tlaps_evidence=tlaps_evidence,
+        verus_evidence=verus_evidence,
+        formal_dir=formal_dir,
+        root_dir=tmp_path,
+        expected_verus_source_manifest_sha256=workspace_manifest_sha256,
+    )
+    return (
+        ledger,
+        formal_dir,
+        tlaps_evidence,
+        verus_evidence,
+        cross_tool_evidence,
+        workspace_manifest_sha256,
+    )
+
 RELEASE_RECEIPT_COMPONENT_FILES = (
     Path("scripts/write_sumeragi_v2_release_receipt_formal_artifacts.py"),
     Path("scripts/write_sumeragi_v2_release_receipt_corridor_log.py"),
+    Path("scripts/write_sumeragi_v2_release_receipt_gate_evidence.py"),
+    Path("scripts/write_sumeragi_v2_release_receipt_publication.py"),
+)
+RELEASE_BOOTSTRAP_COMPONENT_FILES = (
+    Path("scripts/bootstrap_sumeragi_v2_release_receipt_replay.py"),
 )
 
 
@@ -20,16 +422,29 @@ def _release_inventory_fixture_paths(module, paths: tuple[Path, ...]) -> tuple[P
         *paths,
     ]
     expanded: list[Path] = []
-    for relative in reviewed_paths:
+    visited: set[Path] = set()
+    active: set[Path] = set()
+
+    def visit(relative: Path) -> None:
+        if relative in active:
+            raise AssertionError(f"reviewed Rust include cycle at {relative}")
+        if relative in visited:
+            return
+        active.add(relative)
+        visited.add(relative)
         expanded.append(relative)
-        expanded.extend(
-            relative.parent / component
-            for component in module._REVIEWED_RUST_INCLUDE_MANIFESTS.get(
-                relative.as_posix(), ()
-            )
-        )
+        for component in module._REVIEWED_RUST_INCLUDE_MANIFESTS.get(
+            relative.as_posix(), ()
+        ):
+            visit(relative.parent / component)
+        active.remove(relative)
+
+    for relative in reviewed_paths:
+        visit(relative)
         if relative == Path("scripts/write_sumeragi_v2_release_receipt.py"):
             expanded.extend(RELEASE_RECEIPT_COMPONENT_FILES)
+        if relative == Path("scripts/bootstrap_sumeragi_v2_release.py"):
+            expanded.extend(RELEASE_BOOTSTRAP_COMPONENT_FILES)
     return tuple(dict.fromkeys(expanded))
 
 
@@ -39,7 +454,7 @@ def _release_inventory_fixture_paths(module, paths: tuple[Path, ...]) -> tuple[P
         (
             "  peer::shared_byte_budget_tests::frame_retention_coalesces_each_distinct_source_owner_without_reaccounting\n",
             "",
-            "must contain exactly 854 tests",
+            "must contain exactly 856 tests",
         ),
         (
             "  peer::shared_byte_budget_tests::frame_retention_coalesces_each_distinct_source_owner_without_reaccounting\n",
@@ -56,7 +471,7 @@ def _release_inventory_fixture_paths(module, paths: tuple[Path, ...]) -> tuple[P
                 "sumeragi::v2_effects::tests::exact_candidate_retry_coalesces_under_the_incumbent_owner",
                 "sumeragi::v2_effects::tests::fetch_owner_replacement_is_rejected_before_upgrade_refinement_or_request_work",
                 "sumeragi::v2_effects::tests::adapter_effect_retry_policy_is_closed_over_all_eleven_effect_classes",
-                "sumeragi::v2_effects::tests::late_passive_fetch_completion_issues_one_serve_predecessor_episode_and_steps",
+                "sumeragi::v2_effects::tests::late_passive_fetch_completion_opens_one_serve_predecessor_admission_and_steps",
                 "sumeragi::v2_lane_work::tests::native_amx_manifest_projects_finality_bound_merge_batch_in_canonical_order",
                 "sumeragi::v2_lane_work::tests::native_amx_merge_projection_rejects_multiple_participant_heights_in_one_carrier",
                 "sumeragi::v2_lane_work::tests::native_amx_merge_projection_rejects_same_height_participant_identity_conflict",
@@ -74,7 +489,7 @@ def _release_inventory_fixture_paths(module, paths: tuple[Path, ...]) -> tuple[P
                 "sumeragi::v2_runtime::tests::stale_internal_callback_is_marker_free_and_malformed_callback_spends_no_ordinal",
                 "sumeragi::v2_runtime::tests::restored_serve_high_watermark_precedes_startup_runtime_owner",
                 "sumeragi::v2_runtime::tests::full_runtime_churn_cannot_cross_an_exact_serve_ordinal",
-                "sumeragi::v2_worker::tests::completed_exact_serve_episode_reopens_once_for_new_runtime_witness",
+                "sumeragi::v2_worker::tests::exact_serve_predecessor_admission_is_transient_and_barrier_bound",
                 "state::tests::block_leaves_governance_unlock_audit_clean_when_no_locks_are_expired",
             )
         ),
@@ -105,9 +520,9 @@ def _release_inventory_fixture_paths(module, paths: tuple[Path, ...]) -> tuple[P
             "canonical module/test inventory SHA-256",
         ),
         (
-            "readonly expected_production_liveness_test_count=854",
-            "readonly expected_production_liveness_test_count=853",
-            "production liveness source count must be sealed as 854",
+            "readonly expected_production_liveness_test_count=856",
+            "readonly expected_production_liveness_test_count=855",
+            "production liveness source count must be sealed as 856",
         ),
         (
             "  sumeragi::v2_core::tests\n"
@@ -674,18 +1089,18 @@ def test_production_release_inventory_seals_successor_parent_binding(
             "assert_eq!(core_parent.context_id(), context_id(successor_id));",
         ),
         (
-            Path("crates/iroha_core/src/sumeragi/v2.rs"),
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_00.rs"),
             "successor_context_requires_the_durable_cryptographic_parent",
-            "let admitted = adapter\n            .receive_authenticated(authenticated)",
-            "let admitted = adapter\n            .receive_authenticated(proposal)",
+            "let admitted = adapter\n        .receive_authenticated(authenticated)",
+            "let admitted = adapter\n        .receive_authenticated(proposal)",
         ),
         (
-            Path("crates/iroha_core/src/sumeragi/v2.rs"),
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_04.rs"),
             "authentication_rejects_valid_commitment_conflicts_without_mutating_adapter",
             "adapter.authenticate(conflicting_proposal_message),\n"
-            "            Err(AdapterError::ConflictingExecutionCommitment)",
+            "        Err(AdapterError::ConflictingExecutionCommitment)",
             "adapter.authenticate(conflicting_proposal_message),\n"
-            "            Err(AdapterError::MissingExecutionCommitment)",
+            "        Err(AdapterError::MissingExecutionCommitment)",
         ),
     )
     for relative, test_name, old, new in mutations:
@@ -704,41 +1119,43 @@ def test_production_release_inventory_seals_successor_parent_binding(
         ), errors
         source_path.write_text(canonical_source, encoding="utf-8")
 
-    adapter_path = (
-        tmp_path / "crates" / "iroha_core" / "src" / "sumeragi" / "v2.rs"
-    )
-    canonical_source = adapter_path.read_text(encoding="utf-8")
     semantic_mutations = (
         (
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_00.rs"),
             "Hash::new(b\"substituted successor execution policy\")",
             "successor.execution_policy_hash",
             "successor authentication must reject execution-policy substitution "
             "against the durable parent context",
         ),
         (
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_00.rs"),
             "proposal_subject.payload_hash = Hash::new(&proposal_body);",
             "proposal_subject.payload_hash = Hash::new(b\"unbound parent body\");",
             "successor parent-certificate authentication must use a canonical "
             "payload-bound proposal fixture",
         ),
         (
-            "&locally_validated_payload,\n        )\n"
-            "        .expect(\"encode locally validated payload\")",
-            "&[0x88, 2],\n        )\n"
-            "        .expect(\"encode locally validated payload\")",
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_04.rs"),
+            "&locally_validated_payload,\n    )\n"
+            "    .expect(\"encode locally validated payload\")",
+            "&[0x88, 2],\n    )\n"
+            "    .expect(\"encode locally validated payload\")",
             "execution-commitment conflict authentication must bind the locally "
             "validated canonical payload fixture",
         ),
         (
+            Path("crates/iroha_core/src/sumeragi/tests/v2_adapter_main_04.rs"),
             "encode_payload(&context, proposal_round, proposal_subject, &proposal_body)\n"
-            "                .expect(\"encode later-view proposal payload\")",
+            "            .expect(\"encode later-view proposal payload\")",
             "encode_payload(&context, proposal_round, proposal_subject, &[0x83, 3])\n"
-            "                .expect(\"encode later-view proposal payload\")",
+            "            .expect(\"encode later-view proposal payload\")",
             "embedded-certificate conflict authentication must bind the "
             "later-view canonical payload fixture",
         ),
     )
-    for old, new, expected_error in semantic_mutations:
+    for relative, old, new, expected_error in semantic_mutations:
+        adapter_path = tmp_path / relative
+        canonical_source = adapter_path.read_text(encoding="utf-8")
         assert canonical_source.count(old) == 1, old
         adapter_path.write_text(
             canonical_source.replace(old, new, 1),
@@ -810,27 +1227,27 @@ def test_production_release_inventory_seals_closed_prefix_suffix_retry(
     (
         (
             Path("formal/sumeragi_v2/README.md"),
-            "current\ninventory to 854 tests across 40 modules.\n"
+            "current\ninventory to 856 tests across 40 modules.\n"
             "Together with the source-sealed command and tooling legs, the pre-network\n"
-            "corridor contains 88 legs.",
-            "current\ninventory to 854 tests across 40 modules.\n"
+            "corridor contains 90 legs.",
+            "current\ninventory to 856 tests across 40 modules.\n"
             "Together with the source-sealed command and tooling legs, the pre-network\n"
-            "corridor contains 87 legs.",
+            "corridor contains 89 legs.",
         ),
         (
             Path("formal/sumeragi_v2/PROOF.md"),
-            "current 854-test, 40-module inventory. The complete source-sealed\n"
+            "current 856-test, 40-module inventory. The complete source-sealed\n"
             "pre-network corridor\n"
-            "contains 88 legs",
-            "current 854-test, 40-module inventory. The complete source-sealed\n"
+            "contains 90 legs",
+            "current 856-test, 40-module inventory. The complete source-sealed\n"
             "pre-network corridor\n"
-            "contains 87 legs",
+            "contains 89 legs",
         ),
         (
             Path("specs/sumeragi_v2_liveness.md"),
-            "current\nsource-bound inventory to 854 exact tests across 40 modules and 88 pre-network\n"
+            "current\nsource-bound inventory to 856 exact tests across 40 modules and 90 pre-network\n"
             "legs.",
-            "current\nsource-bound inventory to 854 exact tests across 40 modules and 87 pre-network\n"
+            "current\nsource-bound inventory to 856 exact tests across 40 modules and 89 pre-network\n"
             "legs.",
         ),
         (
@@ -912,9 +1329,21 @@ def test_production_release_inventory_rejects_stale_liveness_corridor_claim(
     (
         (
             Path("scripts/write_sumeragi_v2_release_receipt.py"),
-            "_PRODUCTION_TEST_COUNT = 854",
-            "_PRODUCTION_TEST_COUNT = 853",
-            "production test count must equal the exact shell inventory count 854",
+            "_PRODUCTION_TEST_COUNT = 856",
+            "_PRODUCTION_TEST_COUNT = 855",
+            "production test count must equal the exact shell inventory count 856",
+        ),
+        (
+            Path("scripts/write_sumeragi_v2_release_receipt.py"),
+            '    "write_sumeragi_v2_release_receipt_publication.py",\n',
+            "",
+            "release receipt component manifest must equal",
+        ),
+        (
+            Path("scripts/write_sumeragi_v2_release_receipt_publication.py"),
+            "    return 0\n",
+            "    return 0\n\n\ndef _owned_unlink_name(*_args):\n    return True\n",
+            "release receipt component symbols must equal",
         ),
         (
             Path("scripts/write_sumeragi_v2_release_receipt.py"),
@@ -934,8 +1363,8 @@ def test_production_release_inventory_rejects_stale_liveness_corridor_claim(
         ),
         (
             Path("scripts/write_sumeragi_v2_release_receipt.py"),
+            '("production-v2-adapter", "sumeragi::v2::tests", 47),',
             '("production-v2-adapter", "sumeragi::v2::tests", 46),',
-            '("production-v2-adapter", "sumeragi::v2::tests", 45),',
             "production module receipt tuple must equal the exact shell",
         ),
         (
@@ -964,8 +1393,8 @@ def test_production_release_inventory_rejects_stale_liveness_corridor_claim(
         ),
         (
             Path("scripts/write_sumeragi_v2_release_receipt.py"),
+            '("production-v2-worker", "sumeragi::v2_worker::tests", 134),',
             '("production-v2-worker", "sumeragi::v2_worker::tests", 133),',
-            '("production-v2-worker", "sumeragi::v2_worker::tests", 132),',
             "production module receipt tuple must equal the exact shell",
         ),
         (
@@ -1000,9 +1429,9 @@ def test_production_release_inventory_rejects_stale_liveness_corridor_claim(
         ),
         (
             Path("scripts/run_sumeragi_v2_release_gates.sh"),
-            "  readonly expected_corridor_leg_count=88",
-            "  readonly expected_corridor_leg_count=87",
-            "sealed at 88 legs",
+            "  readonly expected_corridor_leg_count=90",
+            "  readonly expected_corridor_leg_count=89",
+            "sealed at 90 legs",
         ),
         (
             Path("scripts/run_sumeragi_v2_release_gates.sh"),

@@ -2,9 +2,12 @@
 """Classify and run affected Rust workspace validation lanes.
 
 The classifier requires Python 3.9+ (and the pinned ``tomli`` on Python before
-3.11), a locked Cargo workspace, and Git when paths are not supplied
-explicitly. It never mutates tracked sources. Unknown, ambiguous, or deleted
-Rust ownership fails closed to every lane.
+3.11) and Git when paths are not supplied explicitly.  Its default dependency
+graph is derived directly from checked Cargo manifests and never invokes Cargo;
+an authenticated, pre-captured Cargo metadata document can still be supplied
+explicitly.  Unknown, ambiguous, or deleted Rust ownership fails closed to
+every lane.  The ``run`` subcommand is Cargo-bearing and must itself execute
+inside the authenticated external-lock corridor.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +26,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
+    from check_dependency_budget import load_manifest_graph
+except ModuleNotFoundError:  # Imported as ``scripts.rust_ci`` from repository root.
+    from scripts.check_dependency_budget import load_manifest_graph
+
+try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10 and earlier use the pinned backport.
     import tomli as tomllib
@@ -30,6 +39,7 @@ except ModuleNotFoundError:  # Python 3.10 and earlier use the pinned backport.
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+LANE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
 PACKAGE_NAME_CHARACTERS = frozenset(
     "-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
@@ -144,7 +154,12 @@ def _run(
 def load_cargo_metadata(
     *, root: Path = ROOT, metadata_path: Path | None = None
 ) -> dict[str, Any]:
-    """Load full locked Cargo metadata, including the dependency resolve graph."""
+    """Load a workspace graph without starting Cargo.
+
+    A supplied JSON document is treated as already captured and authenticated
+    by its caller.  The default path constructs only the fields consumed by
+    this router from the checked manifest graph.
+    """
 
     if metadata_path is not None:
         try:
@@ -153,14 +168,50 @@ def load_cargo_metadata(
             raise ClassificationError(
                 f"cannot load Cargo metadata from {metadata_path}: {error}"
             ) from error
-    result = _run(
-        ("cargo", "metadata", "--locked", "--format-version", "1"),
-        cwd=root,
-    )
     try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise ClassificationError(f"Cargo metadata is not valid JSON: {error}") from error
+        graph = load_manifest_graph(root / "Cargo.toml")
+    except (OSError, ValueError) as error:
+        raise ClassificationError(
+            f"cannot derive workspace metadata from checked manifests: {error}"
+        ) from error
+
+    workspace = set(graph.workspace_members)
+    package_ids = {
+        manifest: f"path+{manifest.parent.as_uri()}#{graph.packages[manifest].name}"
+        for manifest in sorted(workspace)
+    }
+    packages = [
+        {
+            "id": package_ids[manifest],
+            "manifest_path": str(manifest),
+            "name": graph.packages[manifest].name,
+        }
+        for manifest in sorted(workspace)
+    ]
+    nodes = []
+    for manifest in sorted(workspace):
+        dependencies: dict[str, dict[str, str]] = {}
+        for edge in graph.packages[manifest].dependencies:
+            target = edge.local_manifest
+            if target not in workspace:
+                continue
+            assert target is not None
+            dependency = {
+                "name": edge.alias,
+                "pkg": package_ids[target],
+            }
+            dependencies[json.dumps(dependency, sort_keys=True)] = dependency
+        nodes.append(
+            {
+                "deps": [dependencies[key] for key in sorted(dependencies)],
+                "id": package_ids[manifest],
+            }
+        )
+    return {
+        "packages": packages,
+        "resolve": {"nodes": nodes},
+        "workspace_members": [package_ids[manifest] for manifest in sorted(workspace)],
+    }
 
 
 def _repository_relative(path: Path, root: Path) -> PurePosixPath:
@@ -215,6 +266,10 @@ def load_lane_manifest(path: Path = DEFAULT_MANIFEST) -> LaneManifest:
         raise ClassificationError("lane manifest must define at least one lane")
     lanes: dict[str, tuple[str, ...]] = {}
     for lane, settings in raw_lanes.items():
+        if not isinstance(lane, str) or LANE_NAME.fullmatch(lane) is None:
+            raise ClassificationError(
+                f"lane name must match [a-z0-9][a-z0-9_-]*: {lane!r}"
+            )
         if not isinstance(settings, dict):
             raise ClassificationError(f"lane {lane!r} must be a table")
         packages = settings.get("packages")

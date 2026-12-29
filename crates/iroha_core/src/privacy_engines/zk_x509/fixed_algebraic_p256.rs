@@ -3151,6 +3151,35 @@ mod tests {
         encoded
     }
 
+    fn atom_profile_v1(
+        atoms: &[ZkX509FixedAlgebraicAtomV1],
+    ) -> ((usize, usize, usize, u64, u64), BTreeSet<u64>) {
+        let mut affine = 0;
+        let mut repeated = 0;
+        let mut sparse = 0;
+        let mut repeated_terms = 0_u64;
+        let mut maximum_repetition = 0_u64;
+        let mut strides = BTreeSet::new();
+        for atom in atoms.iter().copied() {
+            match atom {
+                ZkX509FixedAlgebraicAtomV1::Affine { .. } => affine += 1,
+                ZkX509FixedAlgebraicAtomV1::Repeated { count, stride, .. } => {
+                    repeated += 1;
+                    repeated_terms = repeated_terms
+                        .checked_add(count)
+                        .expect("bounded canonical repetition count");
+                    maximum_repetition = maximum_repetition.max(count);
+                    strides.insert(stride);
+                }
+                ZkX509FixedAlgebraicAtomV1::Sparse { .. } => sparse += 1,
+            }
+        }
+        (
+            (affine, repeated, sparse, repeated_terms, maximum_repetition),
+            strides,
+        )
+    }
+
     #[test]
     fn collect_exact_release_kats_or_report_stage_v1() {
         let schedule = compile_zk_x509_p256_fixed_algebraic_schedule_v1()
@@ -3175,26 +3204,8 @@ mod tests {
             .iter()
             .map(|child| digest_hex_v1(child.descriptor_digest_v1()))
             .collect();
-        let mut affine = 0_usize;
-        let mut repeated = 0_usize;
-        let mut sparse = 0_usize;
-        let mut repeated_terms = 0_u64;
-        let mut maximum_repetition = 0_u64;
-        let mut strides = BTreeSet::new();
-        for atom in schedule.atoms_v1().iter().copied() {
-            match atom {
-                ZkX509FixedAlgebraicAtomV1::Affine { .. } => affine += 1,
-                ZkX509FixedAlgebraicAtomV1::Repeated { count, stride, .. } => {
-                    repeated += 1;
-                    repeated_terms = repeated_terms
-                        .checked_add(count)
-                        .expect("bounded canonical repetition count");
-                    maximum_repetition = maximum_repetition.max(count);
-                    strides.insert(stride);
-                }
-                ZkX509FixedAlgebraicAtomV1::Sparse { .. } => sparse += 1,
-            }
-        }
+        let ((affine, repeated, sparse, repeated_terms, maximum_repetition), strides) =
+            atom_profile_v1(&schedule.atoms_v1());
         println!(
             "P256_KATS stages={:?} child_digests={child_digests:?} atom_count={} \
              schedule_digest={} compiler_digest={} \
@@ -3359,23 +3370,40 @@ mod tests {
         );
     }
 
-    fn isolated_sorted_run_schedule_v1(
-        axis: P256SortedRunAxisV1,
-        run_start: usize,
-        run_count: usize,
-        per_limb: usize,
-    ) -> ZkX509FixedAlgebraicScheduleV1 {
+    fn sorted_builder_v1(context: &str) -> ZkX509FixedAlgebraicScheduleBuilderV1 {
         let domain = ZkX509FixedAlgebraicDomainV1::new_v1(
             ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
             ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
             F(GOLDILOCKS_GENERATOR_V1),
         )
         .expect("release algebraic domain");
-        let mut builder = ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
+        ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
             domain,
             u16_v1(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1).expect("bounded sorted width"),
         )
-        .expect("bounded sorted-run builder");
+        .expect(context)
+    }
+
+    fn sentinel_sorted_builder_v1(context: &str) -> ZkX509FixedAlgebraicScheduleBuilderV1 {
+        let mut builder = sorted_builder_v1(context);
+        builder
+            .push_sparse_v1(21, 1_000, F(123))
+            .expect("sentinel atom");
+        builder
+    }
+
+    fn assert_sentinel_only_schedule_v1(builder: ZkX509FixedAlgebraicScheduleBuilderV1) {
+        let schedule = builder.finish_v1().expect("sentinel-only schedule");
+        assert_eq!(schedule.atoms_v1().len(), 1);
+    }
+
+    fn isolated_sorted_run_schedule_v1(
+        axis: P256SortedRunAxisV1,
+        run_start: usize,
+        run_count: usize,
+        per_limb: usize,
+    ) -> ZkX509FixedAlgebraicScheduleV1 {
+        let mut builder = sorted_builder_v1("bounded sorted-run builder");
         let block_factors = P256_VALUE_BUS_LIMBS_V1 * per_limb;
         let logical_end = run_count * block_factors;
         match axis {
@@ -3479,20 +3507,7 @@ mod tests {
 
     #[test]
     fn malformed_sorted_runs_fail_before_mutating_the_builder_v1() {
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(
-            ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
-            F(GOLDILOCKS_GENERATOR_V1),
-        )
-        .expect("release algebraic domain");
-        let mut builder = ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
-            domain,
-            u16_v1(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1).expect("bounded sorted width"),
-        )
-        .expect("bounded adversarial builder");
-        builder
-            .push_sparse_v1(21, 1_000, F(123))
-            .expect("sentinel atom");
+        let mut builder = sentinel_sorted_builder_v1("bounded adversarial builder");
 
         assert_eq!(
             emit_sorted_relative_factor_axis_run_v1(&mut builder, 0, 1, 7, 2, 5),
@@ -3530,8 +3545,7 @@ mod tests {
             Err(ZkX509P256FixedAlgebraicErrorV1::Resource)
         );
 
-        let schedule = builder.finish_v1().expect("sentinel-only schedule");
-        assert_eq!(schedule.atoms_v1().len(), 1);
+        assert_sentinel_only_schedule_v1(builder);
     }
 
     fn synthetic_phase_metadata_v1() -> (Vec<P256ValueMetadataV1>, Vec<usize>) {
@@ -3572,17 +3586,7 @@ mod tests {
         plan: P256SortedRepeatedPhasePlanV1,
         axis: P256SortedRepeatedPhaseAxisV1,
     ) -> ZkX509FixedAlgebraicScheduleV1 {
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(
-            ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
-            F(GOLDILOCKS_GENERATOR_V1),
-        )
-        .expect("release algebraic domain");
-        let mut builder = ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
-            domain,
-            u16_v1(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1).expect("bounded sorted width"),
-        )
-        .expect("bounded phase builder");
+        let mut builder = sorted_builder_v1("bounded phase builder");
         match axis {
             P256SortedRepeatedPhaseAxisV1::Local => {
                 emit_sorted_local_range_v1(
@@ -3669,34 +3673,14 @@ mod tests {
             Err(ZkX509P256FixedAlgebraicErrorV1::Resource)
         );
 
-        let domain = ZkX509FixedAlgebraicDomainV1::new_v1(
-            ZK_X509_MAX_NATIVE_TRACE_LOG2_V1,
-            ZK_X509_MAIN_COMMON_LDE_LOG2_V1,
-            F(GOLDILOCKS_GENERATOR_V1),
-        )
-        .expect("release algebraic domain");
-        let mut builder = ZkX509FixedAlgebraicScheduleBuilderV1::new_v1(
-            domain,
-            u16_v1(P256_VALUE_BUS_STARK_FIXED_WIDTH_V1).expect("bounded sorted width"),
-        )
-        .expect("bounded adversarial phase builder");
-        builder
-            .push_sparse_v1(21, 1_000, F(123))
-            .expect("sentinel atom");
+        let mut builder = sentinel_sorted_builder_v1("bounded adversarial phase builder");
         let mut drifted = metadata;
         drifted[3].reads += 1;
         assert_eq!(
             emit_sorted_repeated_phase_v1(&mut builder, 0, &drifted, &prefix, plan),
             Err(ZkX509P256FixedAlgebraicErrorV1::Topology)
         );
-        assert_eq!(
-            builder
-                .finish_v1()
-                .expect("sentinel-only schedule")
-                .atoms_v1()
-                .len(),
-            1
-        );
+        assert_sentinel_only_schedule_v1(builder);
     }
 
     #[test]
@@ -3766,6 +3750,11 @@ mod tests {
         ZkX509P256FixedAlgebraicScheduleKindV1::CertificateSorted,
         ZkX509P256FixedAlgebraicScheduleKindV1::WalletSorted,
     ];
+    const ALIAS_COORDINATES_V1: [(P256MainAdapterV1, usize); 3] = [
+        (P256MainAdapterV1::Arithmetic, 0),
+        (P256MainAdapterV1::ValueBus, 0),
+        (P256MainAdapterV1::ValueBus, 1),
+    ];
 
     fn expected_combined_native_row_v1(row: usize) -> [F; ZK_X509_P256_FIXED_ALGEBRAIC_WIDTH_V1] {
         let mut combined = [F::ZERO; ZK_X509_P256_FIXED_ALGEBRAIC_WIDTH_V1];
@@ -3810,11 +3799,7 @@ mod tests {
         );
         let mut aliases = 0_usize;
         for signature in 0..P256_X5S1_SIGNATURES_V1 {
-            for (adapter, local) in [
-                (P256MainAdapterV1::Arithmetic, 0),
-                (P256MainAdapterV1::ValueBus, 0),
-                (P256MainAdapterV1::ValueBus, 1),
-            ] {
+            for (adapter, local) in ALIAS_COORDINATES_V1 {
                 let registration = P256MainRegistrationV1::new_v1(signature, adapter, local)
                     .expect("canonical alias");
                 let kind = zk_x509_p256_fixed_algebraic_schedule_for_registration_v1(registration)
@@ -3969,29 +3954,10 @@ mod tests {
     #[test]
     fn atom_profile_and_unique_repetition_strides_are_exact() {
         let atoms = schedule_v1().atoms_v1();
-        let mut affine = 0_usize;
-        let mut repeated = 0_usize;
-        let mut sparse = 0_usize;
-        let mut repeated_terms = 0_u64;
-        let mut maximum_repetition = 0_u64;
-        let mut strides = BTreeSet::new();
-        for atom in atoms.iter().copied() {
-            match atom {
-                ZkX509FixedAlgebraicAtomV1::Affine { .. } => affine += 1,
-                ZkX509FixedAlgebraicAtomV1::Repeated { count, stride, .. } => {
-                    repeated += 1;
-                    repeated_terms = repeated_terms
-                        .checked_add(count)
-                        .expect("bounded canonical repetition count");
-                    maximum_repetition = maximum_repetition.max(count);
-                    strides.insert(stride);
-                }
-                ZkX509FixedAlgebraicAtomV1::Sparse { .. } => sparse += 1,
-            }
-        }
+        let (profile, strides) = atom_profile_v1(&atoms);
         let observed = (
             atoms.len(),
-            (affine, repeated, sparse, repeated_terms, maximum_repetition),
+            profile,
             strides.into_iter().collect::<Vec<_>>(),
         );
         let expected = (
@@ -4084,11 +4050,7 @@ mod tests {
         for row in [0, 1, 415, 447, 448, 479, 474_655, 474_656, 524_287] {
             let combined = expected_combined_native_row_v1(row);
             for signature in 0..P256_X5S1_SIGNATURES_V1 {
-                for (adapter, local) in [
-                    (P256MainAdapterV1::Arithmetic, 0),
-                    (P256MainAdapterV1::ValueBus, 0),
-                    (P256MainAdapterV1::ValueBus, 1),
-                ] {
+                for (adapter, local) in ALIAS_COORDINATES_V1 {
                     let registration = P256MainRegistrationV1::new_v1(signature, adapter, local)
                         .expect("canonical alias");
                     let expected = native_source_v1()

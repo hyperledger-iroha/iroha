@@ -126,6 +126,28 @@ fn ensure_lane_allows_staking(
     Ok(())
 }
 
+fn ensure_canonical_staking_owner(
+    state_transaction: &StateTransaction<'_, '_>,
+    lane_id: LaneId,
+    context: &str,
+) -> Result<(), Error> {
+    let Some(owner_lane) = state_transaction.staking_authority_lane(lane_id) else {
+        return Err(Error::InvalidParameter(
+            InvalidParameterError::SmartContract(format!(
+                "{context} rejected: lane {lane_id} has no active staking owner"
+            )),
+        ));
+    };
+    if owner_lane != lane_id {
+        return Err(Error::InvalidParameter(
+            InvalidParameterError::SmartContract(format!(
+                "{context} rejected: lane {lane_id} shares a physical dataspace whose staking owner is lane {owner_lane}"
+            )),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_validator_authority(
     authority: &AccountId,
     validator: &AccountId,
@@ -191,6 +213,11 @@ impl Execute for RegisterPublicLaneValidator {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         ensure_lane_allows_staking(
+            state_transaction,
+            self.lane_id,
+            "register_public_lane_validator",
+        )?;
+        ensure_canonical_staking_owner(
             state_transaction,
             self.lane_id,
             "register_public_lane_validator",
@@ -393,6 +420,11 @@ impl Execute for ActivatePublicLaneValidator {
             self.lane_id,
             "activate_public_lane_validator",
         )?;
+        ensure_canonical_staking_owner(
+            state_transaction,
+            self.lane_id,
+            "activate_public_lane_validator",
+        )?;
         finalize_validator_lifecycle(state_transaction)?;
         let validator_key = validator_storage_key(self.lane_id, &self.validator);
         let validator_record = state_transaction
@@ -485,6 +517,11 @@ impl Execute for RebindPublicLaneValidatorPeer {
             self.lane_id,
             "rebind_public_lane_validator_peer",
         )?;
+        ensure_canonical_staking_owner(
+            state_transaction,
+            self.lane_id,
+            "rebind_public_lane_validator_peer",
+        )?;
         ensure_validator_authority(
             authority,
             &self.validator,
@@ -570,6 +607,11 @@ impl Execute for ExitPublicLaneValidator {
             self.lane_id,
             "exit_public_lane_validator",
         )?;
+        ensure_canonical_staking_owner(
+            state_transaction,
+            self.lane_id,
+            "exit_public_lane_validator",
+        )?;
         ensure_validator_authority(authority, &self.validator, "exit_public_lane_validator")?;
         let now_ms = state_transaction.block_unix_timestamp_ms();
         if self.release_at_ms < now_ms {
@@ -640,6 +682,7 @@ impl Execute for BondPublicLaneStake {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         ensure_lane_allows_staking(state_transaction, self.lane_id, "bond_public_lane_stake")?;
+        ensure_canonical_staking_owner(state_transaction, self.lane_id, "bond_public_lane_stake")?;
         ensure_staker_authority(authority, &self.staker, "bond_public_lane_stake")?;
         finalize_validator_lifecycle(state_transaction)?;
         ensure_positive_amount(&self.amount, "stake amount")?;
@@ -740,6 +783,11 @@ impl Execute for SchedulePublicLaneUnbond {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         ensure_lane_allows_staking(
+            state_transaction,
+            self.lane_id,
+            "schedule_public_lane_unbond",
+        )?;
+        ensure_canonical_staking_owner(
             state_transaction,
             self.lane_id,
             "schedule_public_lane_unbond",
@@ -855,6 +903,11 @@ impl Execute for FinalizePublicLaneUnbond {
             self.lane_id,
             "finalize_public_lane_unbond",
         )?;
+        ensure_canonical_staking_owner(
+            state_transaction,
+            self.lane_id,
+            "finalize_public_lane_unbond",
+        )?;
         ensure_staker_authority(authority, &self.staker, "finalize_public_lane_unbond")?;
         finalize_validator_lifecycle(state_transaction)?;
         let block_timestamp_ms = state_transaction.block_unix_timestamp_ms();
@@ -938,6 +991,11 @@ impl Execute for SlashPublicLaneValidator {
             self.lane_id,
             "slash_public_lane_validator",
         )?;
+        ensure_canonical_staking_owner(
+            state_transaction,
+            self.lane_id,
+            "slash_public_lane_validator",
+        )?;
         finalize_validator_lifecycle(state_transaction)?;
         ensure_positive_amount(&self.amount, "slash amount")?;
         let recorded_at_ms = state_transaction.block_unix_timestamp_ms();
@@ -1005,9 +1063,20 @@ impl Execute for RecordPublicLaneRewards {
             self.lane_id,
             "record_public_lane_rewards",
         )?;
+        let validator_lane_id = state_transaction
+            .staking_authority_lane(self.lane_id)
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    format!(
+                        "record_public_lane_rewards rejected: lane {} has no active staking owner",
+                        self.lane_id
+                    )
+                    .into(),
+                )
+            })?;
         ensure_positive_amount(&self.total_reward, "total_reward")?;
         finalize_validator_lifecycle(state_transaction)?;
-        ensure_reward_targets_active(state_transaction, self.lane_id, &self.shares)?;
+        ensure_reward_targets_active(state_transaction, validator_lane_id, &self.shares)?;
 
         let record_key = (self.lane_id, self.epoch);
         ensure_reward_epoch_fresh(state_transaction, self.lane_id, self.epoch, record_key)?;
@@ -1033,7 +1102,12 @@ impl Execute for RecordPublicLaneRewards {
             .world
             .public_lane_rewards
             .insert(record_key, record);
-        update_validator_rewards(state_transaction, self.lane_id, self.epoch, &self.shares);
+        update_validator_rewards(
+            state_transaction,
+            validator_lane_id,
+            self.epoch,
+            &self.shares,
+        );
 
         #[cfg(feature = "telemetry")]
         state_transaction
@@ -1250,6 +1324,7 @@ fn finalize_pending_activations(
         .iter()
         .filter(|(key, record)| {
             public_lane_validator_record_matches_key(key, record)
+                && state_transaction.staking_authority_lane(key.0) == Some(key.0)
                 && matches!(
                 record.status,
                 PublicLaneValidatorStatus::PendingActivation(pending) if pending <= current_epoch
@@ -1485,7 +1560,11 @@ fn update_validator_rewards(
         if let Some(validator) = state_transaction.world.public_lane_validators.get_mut(&key)
             && public_lane_validator_record_matches_key(&key, validator)
         {
-            validator.last_reward_epoch = Some(epoch);
+            validator.last_reward_epoch = Some(
+                validator
+                    .last_reward_epoch
+                    .map_or(epoch, |last_epoch| last_epoch.max(epoch)),
+            );
         }
     }
 }
@@ -1675,6 +1754,7 @@ pub(crate) fn apply_slash_to_validator(
     amount: &Quantity,
     now_ms: u64,
 ) -> Result<(), Error> {
+    ensure_canonical_staking_owner(state_transaction, lane_id, "apply_slash_to_validator")?;
     let dataspace_catalog = state_transaction.nexus.dataspace_catalog.clone();
     let staking_cfg = state_transaction.nexus.staking.clone();
     let world = &state_transaction.world;
@@ -2033,6 +2113,18 @@ fn assert_stake_amount_matches_spec(
 
 #[cfg(test)]
 mod tests {
+    macro_rules! staking_exact_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     use core::num::{NonZeroU32, NonZeroU64};
     use std::time::Duration;
 
@@ -2062,7 +2154,6 @@ mod tests {
     use super::*;
     use crate::{
         block::ValidBlock,
-        kura::Kura,
         query::store::LiveQueryStore,
         state::{State, StateBlock, StateTransaction, World},
     };
@@ -2104,16 +2195,8 @@ mod tests {
         )
         .expect("stake context should accept i105 literals");
 
-        assert_eq!(
-            stake_ctx.escrow_asset.account(),
-            &escrow,
-            "escrow account should resolve from literal"
-        );
-        assert_eq!(
-            stake_ctx.slash_sink_asset.account(),
-            &escrow,
-            "slash sink account should resolve from literal"
-        );
+        staking_exact_check!(eq => stake_ctx.escrow_asset.account(),&escrow,"escrow account should resolve from literal");
+        staking_exact_check!(eq => stake_ctx.slash_sink_asset.account(),&escrow,"slash sink account should resolve from literal");
     }
 
     #[test]
@@ -2135,20 +2218,10 @@ mod tests {
         .execute(&validator, &mut stx)
         .expect("register validator");
 
-        assert!(
-            stx.world
-                .public_lane_validators
-                .get(&(LaneId::new(1), validator.clone()))
-                .is_some(),
-            "validator not stored before apply"
-        );
+        staking_exact_check!(bool => stx.world.public_lane_validators.get(&(LaneId::new(1),validator.clone())).is_some(),"validator not stored before apply");
 
         stx.apply();
-        assert_eq!(
-            block.as_ref().header().height().get(),
-            1,
-            "first block height must start at 1 for snapshot"
-        );
+        staking_exact_check!(eq => block.as_ref().header().height().get(),1,"first block height must start at 1 for snapshot");
         record_block_commit(&mut state_block, &block);
         state_block.commit().unwrap();
 
@@ -2158,15 +2231,15 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(1), validator.clone()))
             .expect("validator record");
-        assert_eq!(record.total_stake, Quantity::from(1_000_u64));
-        assert_eq!(record.self_stake, Quantity::from(1_000_u64));
+        staking_exact_check!(eq => record.total_stake,Quantity::from(1_000_u64));
+        staking_exact_check!(eq => record.self_stake,Quantity::from(1_000_u64));
 
         let share = view
             .world
             .public_lane_stake_shares()
             .get(&(LaneId::new(1), validator.clone(), validator.clone()))
             .expect("share record");
-        assert_eq!(share.bonded, Quantity::from(1_000_u64));
+        staking_exact_check!(eq => share.bonded,Quantity::from(1_000_u64));
 
         let stake_asset = AssetId::new(asset_def_id.clone(), validator.clone());
         let escrow_asset = AssetId::new(asset_def_id, escrow.clone());
@@ -2180,8 +2253,8 @@ mod tests {
             .assets()
             .get(&escrow_asset)
             .expect("escrow balance");
-        assert_eq!(stake_balance.as_ref(), &Quantity::from(9_000_u64));
-        assert_eq!(escrow_balance.as_ref(), &Quantity::from(1_000_u64));
+        staking_exact_check!(eq => stake_balance.as_ref(),&Quantity::from(9_000_u64));
+        staking_exact_check!(eq => escrow_balance.as_ref(),&Quantity::from(1_000_u64));
     }
 
     #[test]
@@ -2203,13 +2276,7 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect("genesis authority may bootstrap validator registration");
 
-        assert!(
-            stx.world
-                .public_lane_validators
-                .get(&(LaneId::new(81), validator))
-                .is_some(),
-            "genesis bootstrap registration must create a validator record"
-        );
+        staking_exact_check!(bool => stx.world.public_lane_validators.get(&(LaneId::new(81),validator)).is_some(),"genesis bootstrap registration must create a validator record");
     }
 
     #[test]
@@ -2231,25 +2298,9 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("non-validator authority must not register validator stake");
 
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("register_public_lane_validator rejected: authority must match validator account")
-        ));
-        assert!(
-            stx.world
-                .public_lane_validators
-                .get(&(LaneId::new(81), validator))
-                .is_none(),
-            "rejected registration must not create a validator record"
-        );
-        assert!(
-            stx.world
-                .assets
-                .get(&AssetId::new(asset_def_id, escrow))
-                .is_none(),
-            "rejected registration must not touch escrow"
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("register_public_lane_validator rejected: authority must match validator account")));
+        staking_exact_check!(bool => stx.world.public_lane_validators.get(&(LaneId::new(81),validator)).is_none(),"rejected registration must not create a validator record");
+        staking_exact_check!(bool => stx.world.assets.get(&AssetId::new(asset_def_id,escrow)).is_none(),"rejected registration must not touch escrow");
     }
 
     #[test]
@@ -2271,31 +2322,15 @@ mod tests {
         .execute(&validator, &mut stx)
         .expect_err("registration must not pull initial self-stake from another account");
 
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("register_public_lane_validator rejected: stake account must match validator account")
-        ));
-        assert!(
-            stx.world
-                .public_lane_validators
-                .get(&(LaneId::new(82), validator))
-                .is_none(),
-            "rejected registration must not create a validator record"
-        );
-        assert!(
-            stx.world
-                .assets
-                .get(&AssetId::new(asset_def_id.clone(), escrow))
-                .is_none(),
-            "rejected registration must not touch escrow"
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("register_public_lane_validator rejected: stake account must match validator account")));
+        staking_exact_check!(bool => stx.world.public_lane_validators.get(&(LaneId::new(82),validator)).is_none(),"rejected registration must not create a validator record");
+        staking_exact_check!(bool => stx.world.assets.get(&AssetId::new(asset_def_id.clone(),escrow)).is_none(),"rejected registration must not touch escrow");
         let delegator_stake = stx
             .world
             .assets
             .get(&AssetId::new(asset_def_id, delegator))
             .expect("delegator stake balance remains present");
-        assert_eq!(delegator_stake.as_ref(), &Quantity::from(10_000_u64));
+        staking_exact_check!(eq => delegator_stake.as_ref(),&Quantity::from(10_000_u64));
     }
 
     #[test]
@@ -2324,16 +2359,10 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            result.is_err(),
-            "validator registration should be rejected without an active consensus key"
-        );
+        staking_exact_check!(bool => result.is_err(),"validator registration should be rejected without an active consensus key");
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected registration must not touch escrow"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected registration must not touch escrow");
     }
 
     #[test]
@@ -2369,16 +2398,10 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            matches!(&result, Err(Error::InvariantViolation(msg)) if msg.contains("not yet active")),
-            "unexpected result: {result:?}"
-        );
+        staking_exact_check!(bool => matches!(&result,Err(Error::InvariantViolation(msg))if msg.contains("not yet active")),"unexpected result: {result:?}");
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected registration must not touch escrow"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected registration must not touch escrow");
     }
 
     #[test]
@@ -2414,16 +2437,10 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            matches!(&result, Err(Error::InvariantViolation(msg)) if msg.contains("expired")),
-            "unexpected result: {result:?}"
-        );
+        staking_exact_check!(bool => matches!(&result,Err(Error::InvariantViolation(msg))if msg.contains("expired")),"unexpected result: {result:?}");
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected registration must not touch escrow"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected registration must not touch escrow");
     }
 
     #[test]
@@ -2466,17 +2483,8 @@ mod tests {
         .execute(&validator, &mut stx)
         .expect_err("admin-managed lanes must reject staking");
 
-        assert!(matches!(
-            result,
-            Error::InvalidParameter(InvalidParameterError::SmartContract(msg))
-                if msg.contains("admin-managed")
-        ));
-        assert!(
-            stx.world
-                .public_lane_validators
-                .iter()
-                .all(|((lane, _), _)| lane != &lane_id)
-        );
+        staking_exact_check!(bool => matches!(result,Error::InvalidParameter(InvalidParameterError::SmartContract(msg))if msg.contains("admin-managed")));
+        staking_exact_check!(bool => stx.world.public_lane_validators.iter().all(|((lane,_),_)|lane!=&lane_id));
     }
 
     #[test]
@@ -2526,23 +2534,10 @@ mod tests {
         .execute(&validator, &mut stx)
         .expect_err("future-created autoscale lane must reject staking before creation height");
 
-        assert!(matches!(
-            err,
-            Error::InvalidParameter(InvalidParameterError::SmartContract(msg))
-                if msg.contains("not active at block height 6")
-        ));
-        assert!(
-            stx.world
-                .public_lane_validators
-                .iter()
-                .all(|((lane, _), _)| lane != &future_lane),
-            "rejected future-created autoscale lane must not create validator records"
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvalidParameter(InvalidParameterError::SmartContract(msg))if msg.contains("not active at block height 6")));
+        staking_exact_check!(bool => stx.world.public_lane_validators.iter().all(|((lane,_),_)|lane!=&future_lane),"rejected future-created autoscale lane must not create validator records");
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected future-created autoscale lane must not touch escrow"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected future-created autoscale lane must not touch escrow");
     }
 
     #[test]
@@ -2614,18 +2609,10 @@ mod tests {
         }
         .execute(&delegator, &mut stx)
         .expect_err("admin-managed lane must reject staking");
-        assert!(matches!(
-            err,
-            Error::InvalidParameter(InvalidParameterError::SmartContract(msg))
-                if msg.contains("admin-managed")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvalidParameter(InvalidParameterError::SmartContract(msg))if msg.contains("admin-managed")));
 
         stx.apply();
-        assert_eq!(
-            block.as_ref().header().height().get(),
-            1,
-            "first block height must start at 1 for snapshot"
-        );
+        staking_exact_check!(eq => block.as_ref().header().height().get(),1,"first block height must start at 1 for snapshot");
         record_block_commit(&mut state_block, &block);
         state_block.commit().unwrap();
 
@@ -2648,25 +2635,9 @@ mod tests {
                 &view, 0,
             )
             .expect("stake-elected roster should be present");
-        assert_eq!(
-            roster,
-            vec![stake_peer],
-            "admin-managed lanes must not alter stake-elected roster"
-        );
-        assert!(
-            view.world
-                .public_lane_validators()
-                .get(&(stake_lane, validator.clone()))
-                .is_some(),
-            "stake-elected lane should retain the registered validator"
-        );
-        assert!(
-            view.world
-                .public_lane_validators()
-                .get(&(admin_lane, delegator.clone()))
-                .is_none(),
-            "admin-managed lane must remain free of staking records"
-        );
+        staking_exact_check!(eq => roster,vec![stake_peer],"admin-managed lanes must not alter stake-elected roster");
+        staking_exact_check!(bool => view.world.public_lane_validators().get(&(stake_lane,validator.clone())).is_some(),"stake-elected lane should retain the registered validator");
+        staking_exact_check!(bool => view.world.public_lane_validators().get(&(admin_lane,delegator.clone())).is_none(),"admin-managed lane must remain free of staking records");
     }
 
     #[test]
@@ -2743,12 +2714,12 @@ mod tests {
         iroha_data_model::isi::register::RegisterPeerWithPop::new(peer_id.clone(), pop)
             .execute(&admin_id, &mut stx)
             .expect("admin multisig should register peer");
-        assert!(stx.world.peers().iter().any(|peer| peer == &peer_id));
+        staking_exact_check!(bool => stx.world.peers().iter().any(|peer|peer==&peer_id));
 
         Unregister::<Peer>::peer(peer_id.clone())
             .execute(&admin_id, &mut stx)
             .expect("admin multisig should unregister peer");
-        assert!(stx.world.peers().iter().all(|peer| peer != &peer_id));
+        staking_exact_check!(bool => stx.world.peers().iter().all(|peer|peer!=&peer_id));
     }
 
     #[test]
@@ -2780,22 +2751,11 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            result.is_err(),
-            "validator registration should fail when commit topology lacks the peer"
-        );
+        staking_exact_check!(bool => result.is_err(),"validator registration should fail when commit topology lacks the peer");
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected registration must not move stake into escrow"
-        );
-        assert!(
-            !stx.commit_topology
-                .iter()
-                .any(|peer| peer == &validator_peer),
-            "validator peer should remain absent from topology in rejection path"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected registration must not move stake into escrow");
+        staking_exact_check!(bool => !stx.commit_topology.iter().any(|peer|peer==&validator_peer),"validator peer should remain absent from topology in rejection path");
     }
 
     #[test]
@@ -2828,8 +2788,8 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(43), validator.clone()))
             .expect("validator record should be stored");
-        assert_eq!(record.peer_id, foreign_peer);
-        assert_ne!(record.peer_id, validator_peer_id(&validator));
+        staking_exact_check!(eq => record.peer_id,foreign_peer);
+        staking_exact_check!(ne => record.peer_id,validator_peer_id(&validator));
     }
 
     #[test]
@@ -2866,10 +2826,7 @@ mod tests {
         .execute(&replacement, &mut stx)
         .expect_err("second validator must not reuse the same peer binding");
 
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("validator peer is already registered for lane")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("validator peer is already registered for lane")));
     }
 
     #[test]
@@ -2916,11 +2873,8 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("valid validator should be registered");
-        assert_eq!(record.lane_id, lane_id);
-        assert!(matches!(
-            record.status,
-            PublicLaneValidatorStatus::PendingActivation(_)
-        ));
+        staking_exact_check!(eq => record.lane_id,lane_id);
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::PendingActivation(_)));
     }
 
     #[test]
@@ -2969,15 +2923,15 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator.clone()))
             .expect("updated validator record");
-        assert_eq!(updated.peer_id, replacement_peer);
-        assert_eq!(updated.validator, original.validator);
-        assert_eq!(updated.stake_account, original.stake_account);
-        assert_eq!(updated.total_stake, original.total_stake);
-        assert_eq!(updated.self_stake, original.self_stake);
-        assert_eq!(updated.status, original.status);
-        assert_eq!(updated.activation_epoch, original.activation_epoch);
-        assert_eq!(updated.activation_height, original.activation_height);
-        assert_eq!(updated.last_reward_epoch, original.last_reward_epoch);
+        staking_exact_check!(eq => updated.peer_id,replacement_peer);
+        staking_exact_check!(eq => updated.validator,original.validator);
+        staking_exact_check!(eq => updated.stake_account,original.stake_account);
+        staking_exact_check!(eq => updated.total_stake,original.total_stake);
+        staking_exact_check!(eq => updated.self_stake,original.self_stake);
+        staking_exact_check!(eq => updated.status,original.status);
+        staking_exact_check!(eq => updated.activation_epoch,original.activation_epoch);
+        staking_exact_check!(eq => updated.activation_height,original.activation_height);
+        staking_exact_check!(eq => updated.last_reward_epoch,original.last_reward_epoch);
     }
 
     #[test]
@@ -3015,7 +2969,7 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("validator record remains present");
-        assert_eq!(record.peer_id, peer_id);
+        staking_exact_check!(eq => record.peer_id,peer_id);
     }
 
     #[test]
@@ -3055,10 +3009,7 @@ mod tests {
         )
         .execute(&validator, &mut stx)
         .expect_err("duplicate binding should be rejected");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("validator peer is already registered for lane")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("validator peer is already registered for lane")));
     }
 
     #[test]
@@ -3119,7 +3070,7 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("validator record remains present");
-        assert_eq!(record.peer_id, replacement_peer);
+        staking_exact_check!(eq => record.peer_id,replacement_peer);
     }
 
     #[test]
@@ -3148,16 +3099,14 @@ mod tests {
             .execute(&validator, &mut stx)
             .expect_err("mismatched validator row must reject peer rebinding");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert_eq!(record.lane_id, LaneId::new(153));
-        assert_eq!(record.peer_id, validator_peer_id(&record.validator));
+        staking_exact_check!(eq => record.lane_id,LaneId::new(153));
+        staking_exact_check!(eq => record.peer_id,validator_peer_id(&record.validator));
     }
 
     #[test]
@@ -3188,10 +3137,7 @@ mod tests {
         let err = RebindPublicLaneValidatorPeer::new(lane_id, validator.clone(), replacement_peer)
             .execute(&ALICE_ID, &mut stx)
             .expect_err("non-validator authority should be rejected");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("authority must match validator account")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("authority must match validator account")));
     }
 
     #[test]
@@ -3235,10 +3181,7 @@ mod tests {
                 RebindPublicLaneValidatorPeer::new(lane_id, validator.clone(), replacement_peer)
                     .execute(&validator, &mut stx)
                     .expect_err("disallowed status should reject peer rebinding");
-            assert!(matches!(
-                err,
-                Error::InvariantViolation(msg) if msg.contains("status does not allow peer rebinding")
-            ));
+            staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("status does not allow peer rebinding")));
         }
     }
 
@@ -3279,16 +3222,10 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            matches!(&result, Err(Error::InvariantViolation(msg)) if msg.contains("peer must be registered")),
-            "unregistered peer should be rejected: {result:?}"
-        );
+        staking_exact_check!(bool => matches!(&result,Err(Error::InvariantViolation(msg))if msg.contains("peer must be registered")),"unregistered peer should be rejected: {result:?}");
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            stx.world.assets.get(&escrow_asset).is_none(),
-            "rejected registration must not move stake into escrow"
-        );
+        staking_exact_check!(bool => stx.world.assets.get(&escrow_asset).is_none(),"rejected registration must not move stake into escrow");
     }
 
     #[test]
@@ -3343,24 +3280,18 @@ mod tests {
             .public_lane_validators()
             .get(&(valid_lane, validator))
             .expect("valid pending validator remains present");
-        assert!(matches!(valid.status, PublicLaneValidatorStatus::Active));
-        assert_eq!(valid.activation_epoch, Some(2));
-        assert_eq!(valid.activation_height, Some(7));
+        staking_exact_check!(bool => matches!(valid.status,PublicLaneValidatorStatus::Active));
+        staking_exact_check!(eq => valid.activation_epoch,Some(2));
+        staking_exact_check!(eq => valid.activation_height,Some(7));
 
         let mismatched = stx
             .world
             .public_lane_validators()
             .get(&(mismatched_key_lane, mismatched_validator))
             .expect("mismatched pending validator remains present");
-        assert!(
-            matches!(
-                mismatched.status,
-                PublicLaneValidatorStatus::PendingActivation(2)
-            ),
-            "mismatched key/record rows must not auto-promote to Active"
-        );
-        assert_eq!(mismatched.activation_epoch, None);
-        assert_eq!(mismatched.activation_height, None);
+        staking_exact_check!(bool => matches!(mismatched.status,PublicLaneValidatorStatus::PendingActivation(2)),"mismatched key/record rows must not auto-promote to Active");
+        staking_exact_check!(eq => mismatched.activation_epoch,None);
+        staking_exact_check!(eq => mismatched.activation_height,None);
     }
 
     #[test]
@@ -3386,20 +3317,15 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("mismatched validator row must reject explicit activation");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert!(matches!(
-            record.status,
-            PublicLaneValidatorStatus::PendingActivation(0)
-        ));
-        assert_eq!(record.activation_epoch, None);
-        assert_eq!(record.activation_height, None);
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::PendingActivation(0)));
+        staking_exact_check!(eq => record.activation_epoch,None);
+        staking_exact_check!(eq => record.activation_height,None);
     }
 
     #[test]
@@ -3435,16 +3361,13 @@ mod tests {
             .public_lane_validators()
             .get(&(valid_lane, validator))
             .expect("valid exiting validator remains present");
-        assert!(matches!(valid.status, PublicLaneValidatorStatus::Exited));
+        staking_exact_check!(bool => matches!(valid.status,PublicLaneValidatorStatus::Exited));
         let mismatched = stx
             .world
             .public_lane_validators()
             .get(&(mismatched_key_lane, mismatched_validator))
             .expect("mismatched exiting validator remains present");
-        assert!(matches!(
-            mismatched.status,
-            PublicLaneValidatorStatus::Exiting(999)
-        ));
+        staking_exact_check!(bool => matches!(mismatched.status,PublicLaneValidatorStatus::Exiting(999)));
     }
 
     #[test]
@@ -3472,10 +3395,7 @@ mod tests {
             .public_lane_validators
             .get(&(LaneId::new(1), validator.clone()))
             .expect("pending record");
-        assert!(matches!(
-            pending.status,
-            PublicLaneValidatorStatus::PendingActivation(2)
-        ));
+        staking_exact_check!(bool => matches!(pending.status,PublicLaneValidatorStatus::PendingActivation(2)));
         stx.apply();
         state_block.commit().unwrap();
 
@@ -3487,10 +3407,7 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut activate_stx)
         .expect_err("activation should wait for the next epoch");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("activation epoch not reached")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("activation epoch not reached")));
         activate_stx.apply();
         activate_block.commit().unwrap();
 
@@ -3513,9 +3430,9 @@ mod tests {
             .get(&(LaneId::new(1), validator.clone()))
             .cloned()
             .expect("record present");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Active));
-        assert_eq!(record.activation_epoch, Some(2));
-        assert_eq!(record.activation_height, Some(7));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active));
+        staking_exact_check!(eq => record.activation_epoch,Some(2));
+        staking_exact_check!(eq => record.activation_height,Some(7));
         activate_stx.apply();
         activate_block.commit().unwrap();
 
@@ -3525,14 +3442,11 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(1), validator.clone()))
             .expect("stored record");
-        assert_eq!(stored.activation_epoch, Some(2));
-        assert_eq!(stored.activation_height, Some(7));
+        staking_exact_check!(eq => stored.activation_epoch,Some(2));
+        staking_exact_check!(eq => stored.activation_height,Some(7));
 
         let escrow_asset = AssetId::new(asset_def_id, escrow.clone());
-        assert!(
-            view.world.assets().get(&escrow_asset).is_some(),
-            "staking assets must remain bonded"
-        );
+        staking_exact_check!(bool => view.world.assets().get(&escrow_asset).is_some(),"staking assets must remain bonded");
     }
 
     #[test]
@@ -3558,10 +3472,7 @@ mod tests {
             .public_lane_validators
             .get(&(LaneId::SINGLE, validator.clone()))
             .expect("pending record");
-        assert!(matches!(
-            pending.status,
-            PublicLaneValidatorStatus::PendingActivation(0)
-        ));
+        staking_exact_check!(bool => matches!(pending.status,PublicLaneValidatorStatus::PendingActivation(0)));
 
         ActivatePublicLaneValidator {
             lane_id: LaneId::SINGLE,
@@ -3575,9 +3486,9 @@ mod tests {
             .get(&(LaneId::SINGLE, validator))
             .cloned()
             .expect("record present");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Active));
-        assert_eq!(record.activation_epoch, Some(0));
-        assert_eq!(record.activation_height, Some(1));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active));
+        staking_exact_check!(eq => record.activation_epoch,Some(0));
+        staking_exact_check!(eq => record.activation_height,Some(1));
 
         stx.apply();
         state_block.commit().unwrap();
@@ -3648,10 +3559,7 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("inactive validator should not receive rewards");
 
-        assert!(
-            matches!(&err, Error::InvariantViolation(msg) if msg.contains("not active")),
-            "unexpected error: {err:?}"
-        );
+        staking_exact_check!(bool => matches!(&err,Error::InvariantViolation(msg)if msg.contains("not active")),"unexpected error: {err:?}");
     }
 
     #[test]
@@ -3686,14 +3594,8 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("mismatched validator row must not receive rewards");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(ref msg) if msg.contains("not active")),
-            "unexpected error: {err:?}"
-        );
-        assert!(
-            stx.world.public_lane_rewards.get(&(lane_id, 1)).is_none(),
-            "rejected reward record must not be persisted"
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(ref msg)if msg.contains("not active")),"unexpected error: {err:?}");
+        staking_exact_check!(bool => stx.world.public_lane_rewards.get(&(lane_id,1)).is_none(),"rejected reward record must not be persisted");
     }
 
     #[test]
@@ -3729,7 +3631,7 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched validator row remains present");
-        assert_eq!(record.last_reward_epoch, None);
+        staking_exact_check!(eq => record.last_reward_epoch,None);
     }
 
     #[test]
@@ -3770,13 +3672,7 @@ mod tests {
             .get(&(LaneId::new(1), validator.clone()))
             .cloned()
             .expect("record present after scheduling");
-        assert!(
-            matches!(
-                pending_record.status,
-                PublicLaneValidatorStatus::PendingActivation(2)
-            ),
-            "validator should remain pending until the next epoch"
-        );
+        staking_exact_check!(bool => matches!(pending_record.status,PublicLaneValidatorStatus::PendingActivation(2)),"validator should remain pending until the next epoch");
         drop(view);
 
         let mut state_block3 = state.block(block3.as_ref().header());
@@ -3792,12 +3688,9 @@ mod tests {
             .get(&(LaneId::new(1), validator.clone()))
             .cloned()
             .expect("record present after scheduling");
-        assert!(
-            matches!(record.status, PublicLaneValidatorStatus::Active),
-            "validator should auto-activate at the next epoch boundary"
-        );
-        assert_eq!(record.activation_epoch, Some(2));
-        assert_eq!(record.activation_height, Some(7));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active),"validator should auto-activate at the next epoch boundary");
+        staking_exact_check!(eq => record.activation_epoch,Some(2));
+        staking_exact_check!(eq => record.activation_height,Some(7));
         state_block4.commit().unwrap();
 
         let view = state.view();
@@ -3806,18 +3699,12 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(1), validator.clone()))
             .expect("stored record");
-        assert!(
-            matches!(stored.status, PublicLaneValidatorStatus::Active),
-            "persistent record should remain active"
-        );
-        assert_eq!(stored.activation_epoch, Some(2));
-        assert_eq!(stored.activation_height, Some(7));
+        staking_exact_check!(bool => matches!(stored.status,PublicLaneValidatorStatus::Active),"persistent record should remain active");
+        staking_exact_check!(eq => stored.activation_epoch,Some(2));
+        staking_exact_check!(eq => stored.activation_height,Some(7));
 
         let escrow_asset = AssetId::new(asset_def_id, escrow);
-        assert!(
-            view.world.assets().get(&escrow_asset).is_some(),
-            "staking assets must remain bonded"
-        );
+        staking_exact_check!(bool => view.world.assets().get(&escrow_asset).is_some(),"staking assets must remain bonded");
     }
 
     #[test]
@@ -3861,10 +3748,7 @@ mod tests {
         let mut stx3 = activation_block.transaction();
         let err = finalize_pending_activations(&mut stx3)
             .expect_err("regressing activation height must be rejected");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("activation height cannot regress")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("activation height cannot regress")));
     }
 
     #[test]
@@ -3914,10 +3798,7 @@ mod tests {
             metadata: Metadata::default(),
         }
         .execute(&replacement, &mut stx);
-        assert!(
-            matches!(&second_attempt, Err(Error::InvariantViolation(msg)) if msg.contains("maximum validator capacity")),
-            "capacity guard should reject second validator: {second_attempt:?}"
-        );
+        staking_exact_check!(bool => matches!(&second_attempt,Err(Error::InvariantViolation(msg))if msg.contains("maximum validator capacity")),"capacity guard should reject second validator: {second_attempt:?}");
 
         Unregister::<Peer>::peer(crate::PeerId::from(
             validator
@@ -3944,20 +3825,14 @@ mod tests {
             .public_lane_validators
             .get(&(LaneId::new(7), validator.clone()))
             .expect("former validator record");
-        assert!(
-            matches!(former.status, PublicLaneValidatorStatus::Exited),
-            "unregistered peer should mark validator as exited"
-        );
+        staking_exact_check!(bool => matches!(former.status,PublicLaneValidatorStatus::Exited),"unregistered peer should mark validator as exited");
         let remaining_shares: Vec<_> = stx
             .world
             .public_lane_stake_shares
             .iter()
             .filter(|((lane, val, _), _)| *lane == LaneId::new(7) && val == &validator)
             .collect();
-        assert!(
-            remaining_shares.is_empty(),
-            "stake shares for the removed peer must be cleared"
-        );
+        staking_exact_check!(bool => remaining_shares.is_empty(),"stake shares for the removed peer must be cleared");
     }
 
     #[test]
@@ -4029,21 +3904,14 @@ mod tests {
             .world
             .public_lane_validators
             .get(&(lane_id, validator.clone()));
-        assert!(
-            stale_record.is_none()
-                || matches!(stale_record, Some(record) if matches!(record.status, PublicLaneValidatorStatus::Exited)),
-            "exited validator should be pruned before replacement insert"
-        );
+        staking_exact_check!(bool => stale_record.is_none()||matches!(stale_record,Some(record)if matches!(record.status,PublicLaneValidatorStatus::Exited)),"exited validator should be pruned before replacement insert");
         let remaining_shares: Vec<_> = stx
             .world
             .public_lane_stake_shares
             .iter()
             .filter(|((lane, val, _), _)| *lane == lane_id && val == &validator)
             .collect();
-        assert!(
-            remaining_shares.is_empty(),
-            "exited validator stake shares must be cleared"
-        );
+        staking_exact_check!(bool => remaining_shares.is_empty(),"exited validator stake shares must be cleared");
     }
 
     #[test]
@@ -4107,10 +3975,7 @@ mod tests {
             .get(&(lane_id, validator.clone()))
             .cloned()
             .expect("exited record retained");
-        assert!(
-            matches!(exited.status, PublicLaneValidatorStatus::Exited),
-            "validator should be marked exited after exit finalizer"
-        );
+        staking_exact_check!(bool => matches!(exited.status,PublicLaneValidatorStatus::Exited),"validator should be marked exited after exit finalizer");
 
         let block3 = new_block_with_height_and_time(3, 10);
         let mut state_block = state.block(block3.as_ref().header());
@@ -4135,24 +4000,14 @@ mod tests {
             .public_lane_validators
             .get(&(lane_id, validator.clone()))
             .expect("re-registered record");
-        assert!(
-            matches!(
-                record.status,
-                PublicLaneValidatorStatus::PendingActivation(_)
-            ),
-            "re-registration should restart at pending activation"
-        );
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::PendingActivation(_)),"re-registration should restart at pending activation");
         let shares: Vec<_> = stx
             .world
             .public_lane_stake_shares
             .iter()
             .filter(|((lane, val, _), _)| *lane == lane_id && val == &validator)
             .collect();
-        assert_eq!(
-            shares.len(),
-            1,
-            "stake shares must be rebuilt for the re-registered validator"
-        );
+        staking_exact_check!(eq => shares.len(),1,"stake shares must be rebuilt for the re-registered validator");
 
         stx.apply();
         state_block.commit().unwrap();
@@ -4236,10 +4091,7 @@ mod tests {
             }
             .execute(&replacement, &mut stx)
             .expect_err("capacity should remain consumed until exit finalizes");
-            assert!(matches!(
-                err,
-                Error::InvariantViolation(msg) if msg.contains("maximum validator capacity")
-            ));
+            staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("maximum validator capacity")));
             drop(stx);
         }
         state_block.commit().unwrap();
@@ -4275,16 +4127,8 @@ mod tests {
             .filter(|((lane, _), _)| *lane == lane_id)
             .map(|((_, id), record)| (id.clone(), record.status.clone()))
             .collect::<Vec<_>>();
-        assert!(
-            roster.iter().any(|(id, status)| id == &replacement
-                && matches!(status, PublicLaneValidatorStatus::PendingActivation(_))),
-            "replacement should be admitted after exit finalizes"
-        );
-        assert!(
-            roster.iter().any(|(id, status)| id == &validator
-                && matches!(status, PublicLaneValidatorStatus::Exited)),
-            "exiting validator should finalize to Exited"
-        );
+        staking_exact_check!(bool => roster.iter().any(|(id,status)|id==&replacement&&matches!(status,PublicLaneValidatorStatus::PendingActivation(_))),"replacement should be admitted after exit finalizes");
+        staking_exact_check!(bool => roster.iter().any(|(id,status)|id==&validator&&matches!(status,PublicLaneValidatorStatus::Exited)),"exiting validator should finalize to Exited");
     }
 
     #[test]
@@ -4344,10 +4188,7 @@ mod tests {
             let view = state.view();
             let roster = crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0)
                 .expect("active validator should appear before key disable");
-            assert!(
-                roster.contains(&validator_peer),
-                "active validator should be present before disable"
-            );
+            staking_exact_check!(bool => roster.contains(&validator_peer),"active validator should be present before disable");
         }
 
         let block = new_block_with_height(2);
@@ -4361,10 +4202,7 @@ mod tests {
         let view = state.view();
         let roster =
             crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0).unwrap_or_default();
-        assert!(
-            !roster.contains(&validator_peer),
-            "disabled consensus key should remove validator from snapshot"
-        );
+        staking_exact_check!(bool => !roster.contains(&validator_peer),"disabled consensus key should remove validator from snapshot");
     }
 
     #[test]
@@ -4424,10 +4262,7 @@ mod tests {
             let view = state.view();
             let roster = crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0)
                 .expect("validator should appear before topology change");
-            assert!(
-                roster.contains(&validator_peer),
-                "validator should be present before topology change"
-            );
+            staking_exact_check!(bool => roster.contains(&validator_peer),"validator should be present before topology change");
         }
 
         let block = new_block_with_height(2);
@@ -4444,10 +4279,7 @@ mod tests {
         let view = state.view();
         let roster =
             crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0).unwrap_or_default();
-        assert!(
-            roster.contains(&validator_peer),
-            "active validator should remain in the snapshot even if commit topology omits it"
-        );
+        staking_exact_check!(bool => roster.contains(&validator_peer),"active validator should remain in the snapshot even if commit topology omits it");
     }
 
     #[test]
@@ -4507,10 +4339,7 @@ mod tests {
             let view = state.view();
             let roster = crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0)
                 .expect("validator should appear before peer removal");
-            assert!(
-                roster.contains(&validator_peer),
-                "validator should be present before peer removal"
-            );
+            staking_exact_check!(bool => roster.contains(&validator_peer),"validator should be present before peer removal");
         }
 
         let block = new_block_with_height(2);
@@ -4531,22 +4360,13 @@ mod tests {
         let view = state.view();
         let roster =
             crate::state::StakeSnapshot::epoch_validator_peer_ids(&view, 0).unwrap_or_default();
-        assert!(
-            !roster.contains(&validator_peer),
-            "validator should be dropped when its peer is removed from WSV"
-        );
+        staking_exact_check!(bool => !roster.contains(&validator_peer),"validator should be dropped when its peer is removed from WSV");
         let record = view
             .world
             .public_lane_validators()
             .get(&(LaneId::new(17), validator.clone()))
             .expect("validator record persists");
-        assert!(
-            matches!(
-                record.status,
-                PublicLaneValidatorStatus::Active | PublicLaneValidatorStatus::PendingActivation(_)
-            ),
-            "peer removal gating should not mutate validator status"
-        );
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active|PublicLaneValidatorStatus::PendingActivation(_)),"peer removal gating should not mutate validator status");
     }
 
     #[test]
@@ -4599,13 +4419,7 @@ mod tests {
         .execute(&delegator, &mut stx)
         .unwrap();
 
-        assert!(
-            stx.world
-                .public_lane_validators
-                .get(&(LaneId::new(7), validator.clone()))
-                .is_some(),
-            "validator not stored before apply"
-        );
+        staking_exact_check!(bool => stx.world.public_lane_validators.get(&(LaneId::new(7),validator.clone())).is_some(),"validator not stored before apply");
 
         stx.apply();
         state_block.commit().unwrap();
@@ -4616,15 +4430,15 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(7), validator.clone()))
             .unwrap();
-        assert_eq!(record.total_stake, Quantity::from(650_u64));
+        staking_exact_check!(eq => record.total_stake,Quantity::from(650_u64));
 
         let share = view
             .world
             .public_lane_stake_shares()
             .get(&(LaneId::new(7), validator.clone(), delegator.clone()))
             .unwrap();
-        assert_eq!(share.bonded, Quantity::from(150_u64));
-        assert!(share.pending_unbonds.is_empty());
+        staking_exact_check!(eq => share.bonded,Quantity::from(150_u64));
+        staking_exact_check!(bool => share.pending_unbonds.is_empty());
 
         let escrow_asset = AssetId::new(asset_def_id.clone(), escrow.clone());
         let validator_stake = AssetId::new(asset_def_id.clone(), validator.clone());
@@ -4634,7 +4448,7 @@ mod tests {
             .assets()
             .get(&escrow_asset)
             .expect("escrow balance after unbond");
-        assert_eq!(escrow_balance.as_ref(), &Quantity::from(650_u64));
+        staking_exact_check!(eq => escrow_balance.as_ref(),&Quantity::from(650_u64));
         let validator_balance = view
             .world
             .assets()
@@ -4645,8 +4459,8 @@ mod tests {
             .assets()
             .get(&delegator_stake)
             .expect("delegator free stake");
-        assert_eq!(validator_balance.as_ref(), &Quantity::from(9_500_u64));
-        assert_eq!(delegator_balance.as_ref(), &Quantity::from(9_850_u64));
+        staking_exact_check!(eq => validator_balance.as_ref(),&Quantity::from(9_500_u64));
+        staking_exact_check!(eq => delegator_balance.as_ref(),&Quantity::from(9_850_u64));
     }
 
     #[test]
@@ -4679,18 +4493,8 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx)
         .expect_err("non-staker authority must not bond delegator funds");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("bond_public_lane_stake rejected: authority must match staker account")
-        ));
-        assert!(
-            stx.world
-                .public_lane_stake_shares
-                .get(&(lane_id, validator.clone(), delegator.clone()))
-                .is_none(),
-            "rejected bond must not create delegator stake"
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("bond_public_lane_stake rejected: authority must match staker account")));
+        staking_exact_check!(bool => stx.world.public_lane_stake_shares.get(&(lane_id,validator.clone(),delegator.clone())).is_none(),"rejected bond must not create delegator stake");
 
         BondPublicLaneStake {
             lane_id,
@@ -4713,18 +4517,14 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx)
         .expect_err("non-staker authority must not schedule delegator unbond");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("schedule_public_lane_unbond rejected: authority must match staker account")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("schedule_public_lane_unbond rejected: authority must match staker account")));
         let share = stx
             .world
             .public_lane_stake_shares
             .get(&(lane_id, validator.clone(), delegator.clone()))
             .expect("delegator share remains present");
-        assert_eq!(share.bonded, Quantity::from(250_u64));
-        assert!(share.pending_unbonds.is_empty());
+        staking_exact_check!(eq => share.bonded,Quantity::from(250_u64));
+        staking_exact_check!(bool => share.pending_unbonds.is_empty());
 
         SchedulePublicLaneUnbond {
             lane_id,
@@ -4745,22 +4545,13 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx)
         .expect_err("non-staker authority must not finalize delegator unbond");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("finalize_public_lane_unbond rejected: authority must match staker account")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("finalize_public_lane_unbond rejected: authority must match staker account")));
         let share = stx
             .world
             .public_lane_stake_shares
             .get(&(lane_id, validator.clone(), delegator.clone()))
             .expect("delegator share remains present after rejected finalize");
-        assert!(
-            share
-                .pending_unbonds
-                .contains_key(&Hash::new("authority-unbond")),
-            "rejected finalize must leave pending unbond intact"
-        );
+        staking_exact_check!(bool => share.pending_unbonds.contains_key(&Hash::new("authority-unbond")),"rejected finalize must leave pending unbond intact");
 
         FinalizePublicLaneUnbond {
             lane_id,
@@ -4776,21 +4567,21 @@ mod tests {
             .public_lane_stake_shares
             .get(&(lane_id, validator.clone(), delegator.clone()))
             .expect("delegator share remains after finalize");
-        assert_eq!(share.bonded, Quantity::from(150_u64));
-        assert!(share.pending_unbonds.is_empty());
+        staking_exact_check!(eq => share.bonded,Quantity::from(150_u64));
+        staking_exact_check!(bool => share.pending_unbonds.is_empty());
 
         let escrow_balance = stx
             .world
             .assets
             .get(&AssetId::new(asset_def_id.clone(), escrow))
             .expect("escrow balance after authorized finalize");
-        assert_eq!(escrow_balance.as_ref(), &Quantity::from(650_u64));
+        staking_exact_check!(eq => escrow_balance.as_ref(),&Quantity::from(650_u64));
         let delegator_balance = stx
             .world
             .assets
             .get(&AssetId::new(asset_def_id, delegator))
             .expect("delegator balance after authorized finalize");
-        assert_eq!(delegator_balance.as_ref(), &Quantity::from(9_850_u64));
+        staking_exact_check!(eq => delegator_balance.as_ref(),&Quantity::from(9_850_u64));
     }
 
     #[test]
@@ -4812,7 +4603,7 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(res.is_err(), "expected register to fail when peer missing");
+        staking_exact_check!(bool => res.is_err(),"expected register to fail when peer missing");
     }
 
     #[test]
@@ -4854,7 +4645,7 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(2), validator.clone()))
             .unwrap();
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Active));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active));
     }
 
     #[test]
@@ -4928,24 +4719,14 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx)
         .expect_err("non-validator authority must not exit another validator");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg)
-                if msg.contains("exit_public_lane_validator rejected: authority must match validator account")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("exit_public_lane_validator rejected: authority must match validator account")));
 
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("validator record remains present");
-        assert!(
-            matches!(
-                record.status,
-                PublicLaneValidatorStatus::PendingActivation(_)
-            ),
-            "rejected exit must not mutate validator lifecycle state"
-        );
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::PendingActivation(_)),"rejected exit must not mutate validator lifecycle state");
     }
 
     #[test]
@@ -4974,15 +4755,13 @@ mod tests {
         .execute(&validator, &mut stx)
         .expect_err("mismatched validator row must reject exit");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Active));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active));
     }
 
     #[test]
@@ -5029,10 +4808,7 @@ mod tests {
         }
         .execute(&validator, &mut stx)
         .expect_err("slashed validator should remain registered until exited");
-        assert!(matches!(
-            err,
-            Error::InvariantViolation(msg) if msg.contains("already registered")
-        ));
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("already registered")));
 
         let now_ms = stx.block_unix_timestamp_ms();
         ExitPublicLaneValidator {
@@ -5063,22 +4839,13 @@ mod tests {
             .public_lane_validators()
             .get(&(lane_id, validator.clone()))
             .expect("validator record");
-        assert!(
-            matches!(
-                record.status,
-                PublicLaneValidatorStatus::PendingActivation(_)
-            ),
-            "re-registration should reset lifecycle after exit"
-        );
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::PendingActivation(_)),"re-registration should reset lifecycle after exit");
         let stake_balance = view
             .world
             .assets()
             .get(&AssetId::new(asset_def_id, validator.clone()))
             .expect("stake balance tracked");
-        assert!(
-            stake_balance.as_ref() < &Quantity::from(10_000_u64),
-            "stake should have been withdrawn for re-registration"
-        );
+        staking_exact_check!(bool => stake_balance.as_ref()<&Quantity::from(10_000_u64),"stake should have been withdrawn for re-registration");
     }
 
     #[test]
@@ -5170,13 +4937,7 @@ mod tests {
             }
             .execute(&replacement, &mut prerelease_tx)
             .expect_err("capacity should remain full until release time");
-            assert!(
-                matches!(
-                    err,
-                    Error::InvariantViolation(ref msg) if msg.contains("maximum validator capacity")
-                ),
-                "unexpected prerelease error: {err:?}"
-            );
+            staking_exact_check!(bool => matches!(err,Error::InvariantViolation(ref msg)if msg.contains("maximum validator capacity")),"unexpected prerelease error: {err:?}");
             prerelease_tx.apply();
         }
         prerelease_state_block.commit().unwrap();
@@ -5210,22 +4971,13 @@ mod tests {
             .public_lane_validators
             .get(&(lane_id, validator.clone()))
             .expect("slashed validator record still present");
-        assert!(
-            matches!(previous.status, PublicLaneValidatorStatus::Exited),
-            "release should finalize exit before replacement registers"
-        );
+        staking_exact_check!(bool => matches!(previous.status,PublicLaneValidatorStatus::Exited),"release should finalize exit before replacement registers");
 
         post_tx.apply();
         post_state_block.commit().unwrap();
 
         let view = state.view();
-        assert!(
-            view.world
-                .public_lane_validators()
-                .get(&(lane_id, replacement))
-                .is_some(),
-            "replacement should register once exit release matures"
-        );
+        staking_exact_check!(bool => view.world.public_lane_validators().get(&(lane_id,replacement)).is_some(),"replacement should register once exit release matures");
     }
 
     #[test]
@@ -5272,18 +5024,13 @@ mod tests {
             .public_lane_validators()
             .get(&(LaneId::new(31), validator.clone()))
             .expect("validator record after peer removal");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Exited));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Exited));
 
         let roster =
             <crate::state::StateView as crate::state::StakeSnapshot>::epoch_validator_peer_ids(
                 &view, 0,
             );
-        assert!(
-            roster
-                .as_ref()
-                .is_none_or(|peers| !peers.contains(&peer_id)),
-            "peer should not appear in roster after unregistration"
-        );
+        staking_exact_check!(bool => roster.as_ref().is_none_or(|peers|!peers.contains(&peer_id)),"peer should not appear in roster after unregistration");
     }
 
     #[test]
@@ -5332,10 +5079,7 @@ mod tests {
             .iter()
             .filter(|((lane, val, _), _)| *lane == lane_id && val == &validator)
             .count();
-        assert!(
-            pre_exit_shares > 0,
-            "expected bonded stake shares prior to unregister"
-        );
+        staking_exact_check!(bool => pre_exit_shares>0,"expected bonded stake shares prior to unregister");
 
         {
             use iroha_data_model::isi::register::Unregister;
@@ -5354,17 +5098,14 @@ mod tests {
             .iter()
             .filter(|((lane, val, _), _)| *lane == lane_id && val == &validator)
             .count();
-        assert_eq!(
-            remaining_shares, 0,
-            "stake shares for exited validator must be pruned"
-        );
+        staking_exact_check!(eq => remaining_shares,0,"stake shares for exited validator must be pruned");
 
         let record = view
             .world
             .public_lane_validators()
             .get(&(lane_id, validator.clone()))
             .expect("validator record after removal");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Exited));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Exited));
     }
 
     #[test]
@@ -5405,10 +5146,7 @@ mod tests {
         }
         .execute(&delegator, &mut stx);
 
-        assert!(
-            matches!(res, Err(Error::Math(MathError::NotEnoughQuantity))),
-            "expected bond to fail when staker lacks funds"
-        );
+        staking_exact_check!(bool => matches!(res,Err(Error::Math(MathError::NotEnoughQuantity))),"expected bond to fail when staker lacks funds");
     }
 
     #[test]
@@ -5453,30 +5191,15 @@ mod tests {
         .execute(&delegator, &mut stx)
         .expect_err("mismatched validator row must reject bonding");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
-        assert_eq!(
-            stx.world
-                .assets
-                .get(&delegator_asset)
-                .expect("delegator stake asset after rejection")
-                .as_ref(),
-            &delegator_before
-        );
-        assert_eq!(
-            stx.world
-                .assets
-                .get(&escrow_asset)
-                .map_or_else(Quantity::zero, |asset| asset.as_ref().clone()),
-            escrow_before
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
+        staking_exact_check!(eq => stx.world.assets.get(&delegator_asset).expect("delegator stake asset after rejection").as_ref(),&delegator_before);
+        staking_exact_check!(eq => stx.world.assets.get(&escrow_asset).map_or_else(Quantity::zero,|asset|asset.as_ref().clone()),escrow_before);
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert_eq!(record.total_stake, Quantity::from(1_000_u64));
+        staking_exact_check!(eq => record.total_stake,Quantity::from(1_000_u64));
     }
 
     #[test]
@@ -5498,7 +5221,7 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(res.is_err(), "expected min stake rejection");
+        staking_exact_check!(bool => res.is_err(),"expected min stake rejection");
     }
 
     #[test]
@@ -5534,10 +5257,7 @@ mod tests {
         }
         .execute(&validator, &mut stx);
 
-        assert!(
-            matches!(res, Err(Error::InvariantViolation(ref msg)) if msg.contains("peer")),
-            "expected missing peer rejection, got {res:?}"
-        );
+        staking_exact_check!(bool => matches!(res,Err(Error::InvariantViolation(ref msg))if msg.contains("peer")),"expected missing peer rejection, got {res:?}");
     }
 
     #[test]
@@ -5571,7 +5291,7 @@ mod tests {
         }
         .execute(&delegator, &mut stx);
 
-        assert!(res.is_err(), "expected unbond delay enforcement");
+        staking_exact_check!(bool => res.is_err(),"expected unbond delay enforcement");
     }
 
     #[test]
@@ -5604,15 +5324,13 @@ mod tests {
         .execute(&delegator, &mut stx)
         .expect_err("mismatched validator row must reject unbond scheduling");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert_eq!(record.total_stake, Quantity::from(1_000_u64));
+        staking_exact_check!(eq => record.total_stake,Quantity::from(1_000_u64));
     }
 
     #[test]
@@ -5673,30 +5391,30 @@ mod tests {
             .assets()
             .get(&sink_asset)
             .expect("slash sink asset");
-        assert_eq!(escrow_balance.as_ref(), &Quantity::from(1_100_u64));
-        assert_eq!(sink_balance.as_ref(), &Quantity::from(9_900_u64));
+        staking_exact_check!(eq => escrow_balance.as_ref(),&Quantity::from(1_100_u64));
+        staking_exact_check!(eq => sink_balance.as_ref(),&Quantity::from(9_900_u64));
 
         let validator_record = view
             .world
             .public_lane_validators()
             .get(&(LaneId::new(13), validator.clone()))
             .expect("validator after slash");
-        assert_eq!(validator_record.total_stake, Quantity::from(1_100_u64));
-        assert_eq!(validator_record.self_stake, Quantity::from(600_u64));
+        staking_exact_check!(eq => validator_record.total_stake,Quantity::from(1_100_u64));
+        staking_exact_check!(eq => validator_record.self_stake,Quantity::from(600_u64));
 
         let self_share = view
             .world
             .public_lane_stake_shares()
             .get(&(LaneId::new(13), validator.clone(), validator.clone()))
             .expect("self stake share after slash");
-        assert_eq!(self_share.bonded, Quantity::from(600_u64));
+        staking_exact_check!(eq => self_share.bonded,Quantity::from(600_u64));
 
         let delegator_share = view
             .world
             .public_lane_stake_shares()
             .get(&(LaneId::new(13), validator, delegator))
             .expect("delegator stake share after slash");
-        assert_eq!(delegator_share.bonded, Quantity::from(500_u64));
+        staking_exact_check!(eq => delegator_share.bonded,Quantity::from(500_u64));
     }
 
     #[test]
@@ -5734,23 +5452,15 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("mismatched validator row must reject slashing");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("does not match its storage key"))
-        );
-        assert_eq!(
-            stx.world
-                .assets
-                .get(&escrow_asset)
-                .map_or_else(Quantity::zero, |asset| asset.as_ref().clone()),
-            escrow_before
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("does not match its storage key")));
+        staking_exact_check!(eq => stx.world.assets.get(&escrow_asset).map_or_else(Quantity::zero,|asset|asset.as_ref().clone()),escrow_before);
         let record = stx
             .world
             .public_lane_validators()
             .get(&(lane_id, validator))
             .expect("mismatched record remains present");
-        assert!(matches!(record.status, PublicLaneValidatorStatus::Active));
-        assert_eq!(record.total_stake, Quantity::from(1_000_u64));
+        staking_exact_check!(bool => matches!(record.status,PublicLaneValidatorStatus::Active));
+        staking_exact_check!(eq => record.total_stake,Quantity::from(1_000_u64));
     }
 
     #[test]
@@ -5791,7 +5501,7 @@ mod tests {
             .get(&validator_key)
             .expect("validator before slash")
             .clone();
-        assert_eq!(validator_before.total_stake, Quantity::from(1_100_u64));
+        staking_exact_check!(eq => validator_before.total_stake,Quantity::from(1_100_u64));
         let mut malformed_share = stx
             .world
             .public_lane_stake_shares
@@ -5814,36 +5524,22 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect_err("mismatched stake-share row must not satisfy slash");
 
-        assert!(
-            matches!(err, Error::InvariantViolation(msg) if msg.contains("could not be satisfied by stake shares"))
-        );
+        staking_exact_check!(bool => matches!(err,Error::InvariantViolation(msg)if msg.contains("could not be satisfied by stake shares")));
         let validator_after = stx
             .world
             .public_lane_validators
             .get(&validator_key)
             .expect("validator after rejected slash");
-        assert_eq!(
-            validator_after.total_stake, validator_before.total_stake,
-            "rejected slash must not reduce validator total stake"
-        );
-        assert_eq!(
-            validator_after.self_stake, validator_before.self_stake,
-            "rejected slash must not reduce validator self stake"
-        );
-        assert!(
-            !matches!(
-                validator_after.status,
-                PublicLaneValidatorStatus::Slashed(_)
-            ),
-            "rejected slash must not mark validator as slashed"
-        );
+        staking_exact_check!(eq => validator_after.total_stake,validator_before.total_stake,"rejected slash must not reduce validator total stake");
+        staking_exact_check!(eq => validator_after.self_stake,validator_before.self_stake,"rejected slash must not reduce validator self stake");
+        staking_exact_check!(bool => !matches!(validator_after.status,PublicLaneValidatorStatus::Slashed(_)),"rejected slash must not mark validator as slashed");
         let share_after = stx
             .world
             .public_lane_stake_shares
             .get(&share_key)
             .expect("malformed share remains as stored");
-        assert_eq!(share_after.lane_id, LaneId::new(172));
-        assert_eq!(share_after.bonded, Quantity::from(100_u64));
+        staking_exact_check!(eq => share_after.lane_id,LaneId::new(172));
+        staking_exact_check!(eq => share_after.bonded,Quantity::from(100_u64));
     }
 
     #[test]
@@ -5892,7 +5588,7 @@ mod tests {
             .get(&(LaneId::new(0), validator.clone(), reward_asset.clone()))
             .copied()
             .expect("claim marker");
-        assert_eq!(claimed, 1);
+        staking_exact_check!(eq => claimed,1);
 
         let validator_asset = AssetId::new(asset_def_id.clone(), validator.clone());
         let balance = view
@@ -5900,7 +5596,7 @@ mod tests {
             .assets()
             .get(&validator_asset)
             .expect("validator reward asset");
-        assert_eq!(balance.as_ref(), &Quantity::from(150_u64));
+        staking_exact_check!(eq => balance.as_ref(),&Quantity::from(150_u64));
     }
 
     #[test]
@@ -5949,13 +5645,10 @@ mod tests {
             .get(&(LaneId::new(11), validator.clone(), reward_asset.clone()))
             .copied()
             .expect("claim marker");
-        assert_eq!(claimed, 1);
+        staking_exact_check!(eq => claimed,1);
 
         let validator_asset = AssetId::new(asset_def_id.clone(), validator.clone());
-        assert!(
-            view.world.assets().get(&validator_asset).is_none(),
-            "dust claim should not transfer funds"
-        );
+        staking_exact_check!(bool => view.world.assets().get(&validator_asset).is_none(),"dust claim should not transfer funds");
     }
 
     #[test]
@@ -5998,18 +5691,9 @@ mod tests {
         state_block.commit().unwrap();
 
         let view = state.view();
-        assert!(
-            view.world
-                .public_lane_reward_claims()
-                .get(&(lane_id, validator.clone(), reward_asset))
-                .is_none(),
-            "mismatched reward row must not advance claim cursor"
-        );
+        staking_exact_check!(bool => view.world.public_lane_reward_claims().get(&(lane_id,validator.clone(),reward_asset)).is_none(),"mismatched reward row must not advance claim cursor");
         let validator_asset = AssetId::new(asset_def_id, validator);
-        assert!(
-            view.world.assets().get(&validator_asset).is_none(),
-            "mismatched reward row must not transfer rewards"
-        );
+        staking_exact_check!(bool => view.world.assets().get(&validator_asset).is_none(),"mismatched reward row must not transfer rewards");
     }
 
     #[test]
@@ -6058,7 +5742,7 @@ mod tests {
             .get(&(LaneId::new(12), validator.clone(), reward_asset.clone()))
             .copied()
             .expect("claim marker");
-        assert_eq!(claimed, 1);
+        staking_exact_check!(eq => claimed,1);
     }
 
     #[test]
@@ -6091,7 +5775,7 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx);
 
-        assert!(res.is_err(), "expected slash ratio guard to reject");
+        staking_exact_check!(bool => res.is_err(),"expected slash ratio guard to reject");
     }
 
     #[test]
@@ -6100,13 +5784,13 @@ mod tests {
             .parse()
             .expect("signed maximum quantity");
 
-        assert!(slash_within_limit(&maximum, &maximum, 10_000).expect("exact comparison"));
-        assert!(!slash_within_limit(&maximum, &maximum, 9_999).expect("exact comparison"));
+        staking_exact_check!(bool => slash_within_limit(&maximum,&maximum,10_000).expect("exact comparison"));
+        staking_exact_check!(bool => !slash_within_limit(&maximum,&maximum,9_999).expect("exact comparison"));
 
         let capped = max_slash_amount(&maximum, 9_999)
             .expect("wide product is divided before the final domain check");
-        assert!(capped < maximum);
-        assert!(slash_within_limit(&capped, &maximum, 9_999).expect("capped amount is legal"));
+        staking_exact_check!(bool => capped<maximum);
+        staking_exact_check!(bool => slash_within_limit(&capped,&maximum,9_999).expect("capped amount is legal"));
     }
 
     #[test]
@@ -6134,10 +5818,7 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx);
 
-        assert!(
-            res.is_err(),
-            "expected underfunded reward record to be rejected"
-        );
+        staking_exact_check!(bool => res.is_err(),"expected underfunded reward record to be rejected");
     }
 
     #[test]
@@ -6176,7 +5857,7 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx);
 
-        assert!(stale_record.is_err(), "expected stale epoch rejection");
+        staking_exact_check!(bool => stale_record.is_err(),"expected stale epoch rejection");
     }
 
     #[test]
@@ -6204,7 +5885,7 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx);
 
-        assert!(res.is_err(), "expected zero-share reward to be rejected");
+        staking_exact_check!(bool => res.is_err(),"expected zero-share reward to be rejected");
     }
 
     #[test]
@@ -6266,8 +5947,8 @@ mod tests {
 
         let view = state.world.consensus_evidence.view();
         let updated = view.get(&key).expect("evidence record");
-        assert!(updated.penalty_cancelled);
-        assert!(!updated.penalty_applied);
-        assert_eq!(updated.penalty_cancelled_at_height, Some(2));
+        staking_exact_check!(bool => updated.penalty_cancelled);
+        staking_exact_check!(bool => !updated.penalty_applied);
+        staking_exact_check!(eq => updated.penalty_cancelled_at_height,Some(2));
     }
 }

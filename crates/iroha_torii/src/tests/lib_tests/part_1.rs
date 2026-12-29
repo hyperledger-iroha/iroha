@@ -67,6 +67,32 @@ const PREBUILT_QUARANTINE_PROVIDER_QUALIFICATION:
     sorafs_node::ModerationQuarantineKeyProviderQualificationV1 =
     sorafs_node::ModerationQuarantineKeyProviderQualificationV1::new(1, [0x51; 32]);
 
+async fn response_bytes(
+    response: axum::response::Response,
+    context: &'static str,
+) -> axum::body::Bytes {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect(context)
+}
+
+async fn response_bytes_unwrap(response: axum::response::Response) -> axum::body::Bytes {
+    http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes()
+}
+
+fn header_text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn account_fixture(seed: u8, context: &'static str) -> (KeyPair, AccountId) {
+    let key_pair = checked_torii_test_ed25519_keypair(seed, context);
+    let account_id = AccountId::new(key_pair.public_key().clone());
+    (key_pair, account_id)
+}
+
 async fn assert_default_body_limit_boundary(limit: usize) {
     use tower::ServiceExt as _;
 
@@ -108,77 +134,9 @@ async fn assert_default_body_limit_boundary(limit: usize) {
     );
 }
 
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn sorafs_protocol_body_limits_admit_boundary_and_reject_one_over() {
-    for limit in [
-        0,
-        sorafs_manifest::provider_advert::PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1,
-        crate::routing::POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1,
-        crate::routing::POR_VERDICT_SUBMISSION_MAX_HTTP_BODY_BYTES_V1,
-        sorafs_manifest::por::PROVIDER_VRF_SUBMISSION_MAX_CANONICAL_BYTES_V1,
-        sorafs_node::orderbook_transaction_forwarder::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1,
-    ] {
-        assert_default_body_limit_boundary(limit).await;
-    }
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0463, "sorafs_protocol_body_limits_admit_boundary_and_reject_one_over", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "a8b94ae3f1e2406f88f0991079f322cc3adba36966eaca53b63dea2d1c9dd89c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { for limit in [ 0, sorafs_manifest::provider_advert::PROVIDER_ADVERT_MAX_CANONICAL_BYTES_V1, crate::routing::POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1, crate::routing::POR_VERDICT_SUBMISSION_MAX_HTTP_BODY_BYTES_V1, sorafs_manifest::por::PROVIDER_VRF_SUBMISSION_MAX_CANONICAL_BYTES_V1, sorafs_node::orderbook_transaction_forwarder::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1, ] { assert_default_body_limit_boundary(limit).await; } });
 
-#[cfg(feature = "app_api")]
-#[test]
-fn bodyless_por_and_orderbook_get_mounts_have_zero_body_limits() {
-    let compact_source: String = include_str!("../../lib.rs")
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    for (route, handler) in [
-        ("SORAFS_POR_STATUS_GET", "handler_get_sorafs_por_status"),
-        ("SORAFS_POR_EXPORT_GET", "handler_get_sorafs_por_export"),
-        (
-            "SORAFS_POR_INGESTION_BY_MANIFEST_DIGEST_HEX_GET",
-            "sorafs::api::handle_get_sorafs_por_ingestion",
-        ),
-        (
-            "SORAFS_POR_REPORT_BY_ISO_WEEK_GET",
-            "handler_get_sorafs_por_report",
-        ),
-        (
-            "SORAFS_ORDERBOOK_RECEIPTS_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_receipts",
-        ),
-        (
-            "SORAFS_ORDERBOOK_BOOK_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_book",
-        ),
-        (
-            "SORAFS_ORDERBOOK_TRADES_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_trades",
-        ),
-        (
-            "SORAFS_ORDERBOOK_CHANNELS_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_channels",
-        ),
-        (
-            "SORAFS_ORDERBOOK_EVENTS_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_events",
-        ),
-        (
-            "SORAFS_ORDERBOOK_EVENTS_STREAM_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_events_stream",
-        ),
-        (
-            "SORAFS_ORDERBOOK_EVENTS_WS_GET",
-            "sorafs::api::handle_get_sorafs_orderbook_events_ws",
-        ),
-    ] {
-        let expected = format!(
-            "&route_catalog::contracts_and_verification_keys::{route},catalog_get({handler}).layer(DefaultBodyLimit::max(0))"
-        );
-        assert!(
-            compact_source.contains(&expected),
-            "{route} must reject every non-empty request body"
-        );
-    }
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0464, "bodyless_por_and_orderbook_get_mounts_have_zero_body_limits", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "aa28511321d89d889f89103eddbbe65353fae694281bbe8a8ebc92d35e1233db", "d586b104c71aa1d088fc4f892936bdd47ca6426bf3fdf3727bb7d69ec5f87e45", 1 => { let compact_source: String = include_str!("../../lib.rs") .chars() .filter(|character| !character.is_whitespace()) .collect(); for (route, handler) in [ ("SORAFS_POR_STATUS_GET", "handler_get_sorafs_por_status"), ("SORAFS_POR_EXPORT_GET", "handler_get_sorafs_por_export"), ( "SORAFS_POR_INGESTION_BY_MANIFEST_DIGEST_HEX_GET", "sorafs::api::handle_get_sorafs_por_ingestion", ), ( "SORAFS_POR_REPORT_BY_ISO_WEEK_GET", "handler_get_sorafs_por_report", ), ( "SORAFS_ORDERBOOK_RECEIPTS_GET", "sorafs::api::handle_get_sorafs_orderbook_receipts", ), ( "SORAFS_ORDERBOOK_BOOK_GET", "sorafs::api::handle_get_sorafs_orderbook_book", ), ( "SORAFS_ORDERBOOK_TRADES_GET", "sorafs::api::handle_get_sorafs_orderbook_trades", ), ( "SORAFS_ORDERBOOK_CHANNELS_GET", "sorafs::api::handle_get_sorafs_orderbook_channels", ), ( "SORAFS_ORDERBOOK_EVENTS_GET", "sorafs::api::handle_get_sorafs_orderbook_events", ), ( "SORAFS_ORDERBOOK_EVENTS_STREAM_GET", "sorafs::api::handle_get_sorafs_orderbook_events_stream", ), ( "SORAFS_ORDERBOOK_EVENTS_WS_GET", "sorafs::api::handle_get_sorafs_orderbook_events_ws", ), ] { let expected = format!( "&route_catalog::contracts_and_verification_keys::{route},catalog_get({handler}).layer(DefaultBodyLimit::max(0))" ); assert!( compact_source.contains(&expected), "{route} must reject every non-empty request body" ); } });
 
 #[derive(Debug)]
 struct PrebuiltQuarantineKeyWrapper;
@@ -349,20 +307,7 @@ impl sorafs_node::GovernanceDagRuntimeSigner for PrebuiltGovernanceDagSigner {
     }
 }
 
-#[test]
-fn prebuilt_governance_signer_receives_the_exact_purpose() {
-    let signer = PrebuiltGovernanceDagSigner::new();
-    sorafs_node::GovernanceDagRuntimeSigner::sign(
-        &signer,
-        sorafs_node::GovernanceDagSigningPurposeV1::DagHead,
-        b"canonical governance DAG head fixture",
-    )
-    .expect("fixture signer accepts the explicit purpose");
-    assert_eq!(
-        signer.observed_purpose(),
-        Some(sorafs_node::GovernanceDagSigningPurposeV1::DagHead)
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0465, "prebuilt_governance_signer_receives_the_exact_purpose", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dfa9bb0b98b10449fbd71d70a4b797bf53527828d8d46ee3541589eefd6998b1", "6159aeda176d1b8f10c266e18a52dc0efa591c48987c16a55e8412fca80c0ddf", 1 => { let signer = PrebuiltGovernanceDagSigner::new(); sorafs_node::GovernanceDagRuntimeSigner::sign( &signer, sorafs_node::GovernanceDagSigningPurposeV1::DagHead, b"canonical governance DAG head fixture", ) .expect("fixture signer accepts the explicit purpose"); assert_eq!( signer.observed_purpose(), Some(sorafs_node::GovernanceDagSigningPurposeV1::DagHead) ); });
 
 #[derive(Debug)]
 struct PrebuiltGovernanceDagCheckpointStoreState {
@@ -855,326 +800,29 @@ fn prebuilt_governance_storage_config(data_dir: PathBuf) -> sorafs_node::config:
         .build()
 }
 
-#[test]
-fn prebuilt_sorafs_node_accepts_exact_privacy_provider_bindings() {
-    let temp_dir = tempfile::tempdir().expect("create prebuilt privacy temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical prebuilt privacy temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        config.clone(),
-        prebuilt_privacy_runtime_deps(),
-    )
-    .expect("start prebuilt SoraFS node with exact privacy bindings");
-    preflight_sorafs_fenced_privacy_runtime(
-        &config,
-        &ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()).with_sorafs_node(node.clone()),
-    )
-    .expect("live-revalidate the prebuilt SoraFS fused privacy runtime");
-    assert_prebuilt_sorafs_privacy_provider_bindings(
-        &node, &config, false, false, false, false, false,
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0466, "prebuilt_sorafs_node_accepts_exact_privacy_provider_bindings", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "351d48b21deeb87ebb3ae68494483a44898c47768ef95e1b7b7afb5f69c4056a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let temp_dir = tempfile::tempdir().expect("create prebuilt privacy temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical prebuilt privacy temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps( config.clone(), prebuilt_privacy_runtime_deps(), ) .expect("start prebuilt SoraFS node with exact privacy bindings"); preflight_sorafs_fenced_privacy_runtime( &config, &ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()).with_sorafs_node(node.clone()), ) .expect("live-revalidate the prebuilt SoraFS fused privacy runtime"); assert_prebuilt_sorafs_privacy_provider_bindings( &node, &config, false, false, false, false, false, ); });
 
-#[test]
-fn fused_privacy_preflight_rejects_substituted_signed_governance_root() {
-    let temp_dir = tempfile::tempdir().expect("create signed-root preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical signed-root preflight temp dir");
-    let data_dir = root.join("storage");
-    let retained_config = prebuilt_privacy_storage_config(data_dir.clone(), 1, 1);
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        retained_config,
-        prebuilt_privacy_runtime_deps(),
-    )
-    .expect("start prebuilt SoraFS node with exact signed root");
-    let substituted_config = prebuilt_privacy_storage_config_with_governance_dir(
-        data_dir,
-        root.join("substituted-governance"),
-        1,
-        1,
-    );
+torii_logical_case!(#[test] sync torii_case_0467, "fused_privacy_preflight_rejects_substituted_signed_governance_root", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4460e80ce9f73b95ca3bd2f7ed43d29a9eb5a4f22865830ff13ed74358aa96dc", "0cb08714e7a4bcd6b54a9415f8ad927e31ec67b38f41f4b81a553506aa3dc216", 1 => { let temp_dir = tempfile::tempdir().expect("create signed-root preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical signed-root preflight temp dir"); let data_dir = root.join("storage"); let retained_config = prebuilt_privacy_storage_config(data_dir.clone(), 1, 1); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps( retained_config, prebuilt_privacy_runtime_deps(), ) .expect("start prebuilt SoraFS node with exact signed root"); let substituted_config = prebuilt_privacy_storage_config_with_governance_dir( data_dir, root.join("substituted-governance"), 1, 1, ); let error = preflight_sorafs_fenced_privacy_runtime( &substituted_config, &ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()).with_sorafs_node(node), ) .expect_err("prebuilt signed Governance root substitution must fail preflight"); assert!( error.contains("signed Governance root and signer binding does not match"), "unexpected error: {error}" ); });
 
-    let error = preflight_sorafs_fenced_privacy_runtime(
-        &substituted_config,
-        &ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()).with_sorafs_node(node),
-    )
-    .expect_err("prebuilt signed Governance root substitution must fail preflight");
+torii_logical_case!(#[test] sync torii_case_0468, "fused_privacy_preflight_live_qualifies_exact_raw_pair", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "01c52cad4e803b371da04b669a47ebdf73f366997ce6b5421c14b7fce2446091", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical raw privacy preflight temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let (publisher, head_reader) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(head_reader) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect("live-qualify the exact raw fused privacy pair"); });
 
-    assert!(
-        error.contains("signed Governance root and signer binding does not match"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0469, "fused_privacy_preflight_requires_raw_governance_signer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f59e88aa3d884c7a6abefba1871f02009f5d3dcb2be0c82b09363ef7c1d3e16f", "7dc5050677da44916b76fffd932611483f0ee7811a26d777bcc4c0763ffea6ed", 1 => { let temp_dir = tempfile::tempdir().expect("create signer preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical signer preflight temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let (publisher, head_reader) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(head_reader) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("standalone signed Governance publication must require its raw signer"); assert!( error.contains("requires a raw runtime HSM signer"), "unexpected error: {error}" ); });
 
-#[test]
-fn fused_privacy_preflight_live_qualifies_exact_raw_pair() {
-    let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical raw privacy preflight temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let (publisher, head_reader) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(head_reader)
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-    preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect("live-qualify the exact raw fused privacy pair");
-}
+torii_logical_case!(#[test] sync torii_case_0470, "fused_privacy_preflight_rejects_substituted_raw_governance_signer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d232e6ae393254a98fbe2e2c2b7e2febfad5010ba733bad348c2331e1890649d", "63d0c1e7142d69d1ea481307c035c28933343e9ea858bb554ed6ba91dabab5bf", 1 => { let temp_dir = tempfile::tempdir().expect("create signer substitution temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical signer substitution temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let (publisher, head_reader) = prebuilt_fenced_transparency_runtime(); let substituted_signer: Arc<dyn sorafs_node::GovernanceDagRuntimeSigner> = Arc::new(PrebuiltGovernanceDagSigner::from_seed(0x98)); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(head_reader) .with_sorafs_governance_dag_signer(substituted_signer) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("substituted raw Governance signer must fail preflight"); assert!( error.contains("does not match the exact configured binding"), "unexpected error: {error}" ); });
 
-#[test]
-fn fused_privacy_preflight_requires_raw_governance_signer() {
-    let temp_dir = tempfile::tempdir().expect("create signer preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical signer preflight temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let (publisher, head_reader) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(head_reader)
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
+torii_logical_case!(#[test] sync torii_case_0471, "governance_checkpoint_preflight_rejects_missing_raw_store", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "701db4ea8cb50ba925763bcfafff6b9eaef57551c9597864d4b8bc6563d14c10", "bde91eb1d187db8c64e309483255ab235fc90eff7ce8dee3702f344636f05547", 1 => { let temp_dir = tempfile::tempdir().expect("create checkpoint preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical checkpoint preflight temp dir"); let config = prebuilt_governance_storage_config(root.join("storage")); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("configured producer must require its raw sealed checkpoint store"); assert!( error.contains("requires a raw sealed checkpoint store"), "unexpected error: {error}" ); });
 
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("standalone signed Governance publication must require its raw signer");
+torii_logical_case!(#[test] sync torii_case_0472, "governance_checkpoint_preflight_rejects_substituted_raw_store", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6745f9f6726aa1fc50a1aca4d3a452127a7b31b87f7366cac0fe007eb6fdbbd6", "bafcfe5c62709dd7c6e5ac8fd010cf8bd80017785c830d634e5237accbda3d22", 1 => { let temp_dir = tempfile::tempdir().expect("create checkpoint substitution temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical checkpoint substitution temp dir"); let config = prebuilt_governance_storage_config(root.join("storage")); let substituted_store: Arc<dyn sorafs_node::GovernanceDagSealedCheckpointStore> = Arc::new(PrebuiltGovernanceDagCheckpointStore::with_binding( PREBUILT_GOVERNANCE_CHECKPOINT_STORE_HANDLE, sorafs_node::GovernanceDagRuntimeProviderQualificationV1::new( 2, PREBUILT_GOVERNANCE_CHECKPOINT_STORE_POLICY_DIGEST, ), )); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(substituted_store); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("substituted raw checkpoint store must fail preflight"); assert!( error .contains("checkpoint-store qualification does not match the exact configured binding"), "unexpected error: {error}" ); });
 
-    assert!(
-        error.contains("requires a raw runtime HSM signer"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0473, "governance_checkpoint_preflight_rejects_ambiguous_prebuilt_and_raw_store", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "005ddca09086d6b1432a521a24d87b573cba36668e0edc25a54c69ff1a5a1434", "2fb33255a0eb80934e9ed1aa91fd74f3a0b4b9cf26ce1ac26c97a0430263abef", 1 => { let temp_dir = tempfile::tempdir().expect("create checkpoint ambiguity temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical checkpoint ambiguity temp dir"); let config = prebuilt_governance_storage_config(root.join("storage")); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps( config.clone(), sorafs_node::NodeRuntimeDeps::default() .with_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()), ) .expect("start prebuilt SoraFS node with exact checkpoint binding"); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_node(node) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("prebuilt node and raw checkpoint store must be mutually exclusive"); assert!( error.contains("must not also receive a raw Governance DAG checkpoint store"), "unexpected error: {error}" ); });
 
-#[test]
-fn fused_privacy_preflight_rejects_substituted_raw_governance_signer() {
-    let temp_dir = tempfile::tempdir().expect("create signer substitution temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical signer substitution temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let (publisher, head_reader) = prebuilt_fenced_transparency_runtime();
-    let substituted_signer: Arc<dyn sorafs_node::GovernanceDagRuntimeSigner> =
-        Arc::new(PrebuiltGovernanceDagSigner::from_seed(0x98));
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(head_reader)
-        .with_sorafs_governance_dag_signer(substituted_signer)
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
+torii_logical_case!(#[test] sync torii_case_0474, "standalone_node_retains_and_live_revalidates_raw_governance_checkpoint_store", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f639bb43c32ac44a60af0d807adfd48259a6407338944604f9f597fb3299dcb6", "e989ca3933f32624e1b6c0be325b334494f8d8de4f3051b040a3ba017b7df020", 2 => { let temp_dir = tempfile::tempdir().expect("create checkpoint retention temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical checkpoint retention temp dir"); let config = prebuilt_governance_storage_config(root.join("storage")); let checkpoint_store = Arc::new(PrebuiltGovernanceDagCheckpointStore::exact()); let runtime_checkpoint_store: Arc<dyn sorafs_node::GovernanceDagSealedCheckpointStore> = checkpoint_store.clone(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(runtime_checkpoint_store); preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect("exact raw checkpoint store passes early preflight"); let node_runtime_deps = sorafs_node::NodeRuntimeDeps::default() .with_governance_dag_signer(Arc::clone( runtime_deps .sorafs_governance_dag_signer .as_ref() .expect("raw Governance signer retained"), )) .with_governance_dag_checkpoint_store(Arc::clone( runtime_deps .sorafs_governance_dag_checkpoint_store .as_ref() .expect("raw checkpoint store retained"), )); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(config, node_runtime_deps) .expect("standalone node retains exact checkpoint provider"); assert_eq!( node.governance_dag_checkpoint_store_binding(), Some(( PREBUILT_GOVERNANCE_CHECKPOINT_STORE_HANDLE, sorafs_node::GovernanceDagRuntimeProviderQualificationV1::new( 1, PREBUILT_GOVERNANCE_CHECKPOINT_STORE_POLICY_DIGEST, ), )) ); node.revalidate_fenced_privacy_runtime() .expect("retained checkpoint store live-revalidates"); checkpoint_store.refuse_qualification(); let error = node .revalidate_fenced_privacy_runtime() .expect_err("built node must keep consulting the retained checkpoint provider"); assert!( error.to_string().contains("checkpoint store"), "unexpected error: {error}" ); });
 
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("substituted raw Governance signer must fail preflight");
+torii_logical_case!(#[test] sync torii_case_0475, "fused_privacy_preflight_rejects_missing_raw_pair", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "58721a4c569222b7865a404f03938732e5a285791139ecd30b00f4368651dae0", "b9ca9db10d2f4952c6be8eba8731cf66ad52374d747517b3504672b23e780d94", 1 => { let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical raw privacy preflight temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("configured fused privacy target must require both raw roles"); assert!( error.contains("requires both a raw writer and authenticated-head reader"), "unexpected error: {error}" ); });
 
-    assert!(
-        error.contains("does not match the exact configured binding"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0476, "fused_privacy_preflight_rejects_substituted_raw_writer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9b360f60f22862f7947e9874380bcea5baeca31193b887bbdf21cd6fd201d7eb", "884106c39aec4ed519900fc750e07ea3926dc99b994aaf6f43d6a99388850762", 1 => { let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical raw privacy preflight temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 2); let (publisher, head_reader) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(head_reader) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("substituted raw writer must fail preflight"); assert!( error.contains("raw fused privacy writer failed live qualification"), "unexpected error: {error}" ); });
 
-#[test]
-fn governance_checkpoint_preflight_rejects_missing_raw_store() {
-    let temp_dir = tempfile::tempdir().expect("create checkpoint preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical checkpoint preflight temp dir");
-    let config = prebuilt_governance_storage_config(root.join("storage"));
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer());
-
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("configured producer must require its raw sealed checkpoint store");
-
-    assert!(
-        error.contains("requires a raw sealed checkpoint store"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn governance_checkpoint_preflight_rejects_substituted_raw_store() {
-    let temp_dir = tempfile::tempdir().expect("create checkpoint substitution temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical checkpoint substitution temp dir");
-    let config = prebuilt_governance_storage_config(root.join("storage"));
-    let substituted_store: Arc<dyn sorafs_node::GovernanceDagSealedCheckpointStore> =
-        Arc::new(PrebuiltGovernanceDagCheckpointStore::with_binding(
-            PREBUILT_GOVERNANCE_CHECKPOINT_STORE_HANDLE,
-            sorafs_node::GovernanceDagRuntimeProviderQualificationV1::new(
-                2,
-                PREBUILT_GOVERNANCE_CHECKPOINT_STORE_POLICY_DIGEST,
-            ),
-        ));
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(substituted_store);
-
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("substituted raw checkpoint store must fail preflight");
-
-    assert!(
-        error
-            .contains("checkpoint-store qualification does not match the exact configured binding"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn governance_checkpoint_preflight_rejects_ambiguous_prebuilt_and_raw_store() {
-    let temp_dir = tempfile::tempdir().expect("create checkpoint ambiguity temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical checkpoint ambiguity temp dir");
-    let config = prebuilt_governance_storage_config(root.join("storage"));
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        config.clone(),
-        sorafs_node::NodeRuntimeDeps::default()
-            .with_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-            .with_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()),
-    )
-    .expect("start prebuilt SoraFS node with exact checkpoint binding");
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_node(node)
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("prebuilt node and raw checkpoint store must be mutually exclusive");
-
-    assert!(
-        error.contains("must not also receive a raw Governance DAG checkpoint store"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn standalone_node_retains_and_live_revalidates_raw_governance_checkpoint_store() {
-    let temp_dir = tempfile::tempdir().expect("create checkpoint retention temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical checkpoint retention temp dir");
-    let config = prebuilt_governance_storage_config(root.join("storage"));
-    let checkpoint_store = Arc::new(PrebuiltGovernanceDagCheckpointStore::exact());
-    let runtime_checkpoint_store: Arc<dyn sorafs_node::GovernanceDagSealedCheckpointStore> =
-        checkpoint_store.clone();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(runtime_checkpoint_store);
-    preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect("exact raw checkpoint store passes early preflight");
-    let node_runtime_deps = sorafs_node::NodeRuntimeDeps::default()
-        .with_governance_dag_signer(Arc::clone(
-            runtime_deps
-                .sorafs_governance_dag_signer
-                .as_ref()
-                .expect("raw Governance signer retained"),
-        ))
-        .with_governance_dag_checkpoint_store(Arc::clone(
-            runtime_deps
-                .sorafs_governance_dag_checkpoint_store
-                .as_ref()
-                .expect("raw checkpoint store retained"),
-        ));
-
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(config, node_runtime_deps)
-        .expect("standalone node retains exact checkpoint provider");
-
-    assert_eq!(
-        node.governance_dag_checkpoint_store_binding(),
-        Some((
-            PREBUILT_GOVERNANCE_CHECKPOINT_STORE_HANDLE,
-            sorafs_node::GovernanceDagRuntimeProviderQualificationV1::new(
-                1,
-                PREBUILT_GOVERNANCE_CHECKPOINT_STORE_POLICY_DIGEST,
-            ),
-        ))
-    );
-    node.revalidate_fenced_privacy_runtime()
-        .expect("retained checkpoint store live-revalidates");
-    checkpoint_store.refuse_qualification();
-    let error = node
-        .revalidate_fenced_privacy_runtime()
-        .expect_err("built node must keep consulting the retained checkpoint provider");
-    assert!(
-        error.to_string().contains("checkpoint store"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn fused_privacy_preflight_rejects_missing_raw_pair() {
-    let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical raw privacy preflight temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("configured fused privacy target must require both raw roles");
-    assert!(
-        error.contains("requires both a raw writer and authenticated-head reader"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn fused_privacy_preflight_rejects_substituted_raw_writer() {
-    let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical raw privacy preflight temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 2);
-    let (publisher, head_reader) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(head_reader)
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("substituted raw writer must fail preflight");
-    assert!(
-        error.contains("raw fused privacy writer failed live qualification"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn fused_privacy_preflight_rejects_substituted_raw_head_reader() {
-    let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical raw privacy preflight temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let (publisher, _) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(Arc::new(
-            SubstitutedFencedTransparencyHeadReader,
-        ))
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("substituted raw head reader must fail preflight");
-    assert!(
-        error.contains("raw fused privacy authenticated-head reader failed live qualification"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0477, "fused_privacy_preflight_rejects_substituted_raw_head_reader", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f6f1540707e81071c6a2e942903c12b9d7eb46a2b2784327f1499226599933f3", "adabc019bbe10ac5a3fa729c568e5a4f10ec50d06739e317c4438221fbbab75d", 1 => { let temp_dir = tempfile::tempdir().expect("create raw privacy preflight temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical raw privacy preflight temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let (publisher, _) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(Arc::new( SubstitutedFencedTransparencyHeadReader, )) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("substituted raw head reader must fail preflight"); assert!( error.contains("raw fused privacy authenticated-head reader failed live qualification"), "unexpected error: {error}" ); });
 
 #[test]
 #[should_panic(
@@ -1295,172 +943,15 @@ fn prebuilt_sorafs_node_rejects_ambiguous_raw_fenced_privacy_head_reader() {
     );
 }
 
-#[test]
-fn fused_privacy_preflight_rejects_prebuilt_and_raw_ambiguity() {
-    let temp_dir = tempfile::tempdir().expect("create prebuilt privacy temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical prebuilt privacy temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        config.clone(),
-        prebuilt_privacy_runtime_deps(),
-    )
-    .expect("start prebuilt SoraFS node with exact privacy bindings");
-    let (publisher, _) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_node(node)
-        .with_sorafs_fenced_transparency_publisher(publisher);
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("prebuilt and raw fused runtimes must be mutually exclusive");
-    assert!(
-        error.contains("prebuilt SoraFS node is mutually exclusive"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0478, "fused_privacy_preflight_rejects_prebuilt_and_raw_ambiguity", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "486ce95763082cbb0a45e9c3ce4fcd20c729413e54861cd4dbf54ea7b5d48167", "25c19d9794207209f585ec7ddce562236044739ca34b444ccc19df395aa30564", 1 => { let temp_dir = tempfile::tempdir().expect("create prebuilt privacy temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical prebuilt privacy temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps( config.clone(), prebuilt_privacy_runtime_deps(), ) .expect("start prebuilt SoraFS node with exact privacy bindings"); let (publisher, _) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_node(node) .with_sorafs_fenced_transparency_publisher(publisher); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("prebuilt and raw fused runtimes must be mutually exclusive"); assert!( error.contains("prebuilt SoraFS node is mutually exclusive"), "unexpected error: {error}" ); });
 
-#[test]
-fn fused_privacy_preflight_rejects_prebuilt_and_raw_governance_signer() {
-    let temp_dir = tempfile::tempdir().expect("create prebuilt signer temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical prebuilt signer temp dir");
-    let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1);
-    let node = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        config.clone(),
-        prebuilt_privacy_runtime_deps(),
-    )
-    .expect("start prebuilt SoraFS node with exact privacy bindings");
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_node(node)
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer());
+torii_logical_case!(#[test] sync torii_case_0479, "fused_privacy_preflight_rejects_prebuilt_and_raw_governance_signer", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c24b85658148039626445b1e1987f8a9c13d6ae0684782f5e58c2be0666f626a", "25c19d9794207209f585ec7ddce562236044739ca34b444ccc19df395aa30564", 1 => { let temp_dir = tempfile::tempdir().expect("create prebuilt signer temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical prebuilt signer temp dir"); let config = prebuilt_privacy_storage_config(root.join("storage"), 1, 1); let node = sorafs_node::NodeHandle::try_new_with_runtime_deps( config.clone(), prebuilt_privacy_runtime_deps(), ) .expect("start prebuilt SoraFS node with exact privacy bindings"); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_node(node) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()); let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps) .expect_err("prebuilt node and raw Governance signer must be mutually exclusive"); assert!( error.contains("prebuilt SoraFS node is mutually exclusive"), "unexpected error: {error}" ); });
 
-    let error = preflight_sorafs_fenced_privacy_runtime(&config, &runtime_deps)
-        .expect_err("prebuilt node and raw Governance signer must be mutually exclusive");
+torii_logical_case!(#[test] sync torii_case_0480, "standalone_sorafs_node_rejects_incomplete_fenced_privacy_pairs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d63f57f2116f0be987bc4a411200f34a2c0ae14187d26f282bdaf50381c25f3d", "86edaa8d922d4ece9a3bdf7b223a92ed2eebb9bc6797cd2967ecd65df525ae32", 2 => { for (label, inject_publisher, inject_reader, expected) in [ ( "missing-writer", false, true, "requires an injected fused target writer", ), ( "missing-reader", true, false, "requires an injected authenticated authoritative-head reader", ), ] { let temp_dir = tempfile::tempdir().expect("create standalone privacy temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical standalone privacy temp dir"); let config = prebuilt_privacy_storage_config(root.join(format!("storage-{label}")), 1, 1); let (publisher, reader) = prebuilt_fenced_transparency_runtime(); let mut torii_runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store( prebuilt_governance_dag_checkpoint_store(), ); if inject_publisher { torii_runtime_deps = torii_runtime_deps .with_sorafs_fenced_transparency_publisher(Arc::clone(&publisher)); } if inject_reader { torii_runtime_deps = torii_runtime_deps.with_sorafs_fenced_transparency_head_reader(Arc::clone(&reader)); } let preflight_error = preflight_sorafs_fenced_privacy_runtime(&config, &torii_runtime_deps).expect_err(label); assert!( preflight_error.contains("one complete pair"), "{label} produced unexpected preflight error: {preflight_error}" ); let mut runtime_deps = prebuilt_privacy_runtime_deps_without_fenced_target(); if inject_publisher { runtime_deps = runtime_deps.with_fenced_transparency_publisher(publisher); } if inject_reader { runtime_deps = runtime_deps.with_fenced_transparency_head_reader(reader); } let error = sorafs_node::NodeHandle::try_new_with_runtime_deps(config, runtime_deps) .expect_err(label); assert!( error.to_string().contains(expected), "{label} produced unexpected error: {error}" ); } });
 
-    assert!(
-        error.contains("prebuilt SoraFS node is mutually exclusive"),
-        "unexpected error: {error}"
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0481, "standalone_sorafs_node_rejects_unexpected_fenced_privacy_pair", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f5761712aa0ec7f7f147c9c944299c65ac4c07262c80e76f935532664cd159e", "d78555e2da8e1fdf3fe3188c7fcc46928e64fa9b3ba305789f536fa32659912d", 2 => { let temp_dir = tempfile::tempdir().expect("create standalone privacy temp dir"); let root = temp_dir .path() .canonicalize() .expect("canonical standalone privacy temp dir"); let config = sorafs_node::config::StorageConfig::builder() .data_dir(root.join("storage")) .build(); let (publisher, reader) = prebuilt_fenced_transparency_runtime(); let torii_runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(Arc::clone(&publisher)) .with_sorafs_fenced_transparency_head_reader(Arc::clone(&reader)); let preflight_error = preflight_sorafs_fenced_privacy_runtime(&config, &torii_runtime_deps) .expect_err("disabled privacy publication must fail Torii preflight"); assert!( preflight_error.contains("unexpected without a configured target binding"), "unexpected preflight error: {preflight_error}" ); let error = sorafs_node::NodeHandle::try_new_with_runtime_deps( config, sorafs_node::NodeRuntimeDeps::default() .with_fenced_transparency_publisher(publisher) .with_fenced_transparency_head_reader(reader), ) .expect_err("disabled privacy publication must reject the fused pair"); assert!( error .to_string() .contains("fused privacy target writer is unexpected"), "unexpected error: {error}" ); });
 
-#[test]
-fn standalone_sorafs_node_rejects_incomplete_fenced_privacy_pairs() {
-    for (label, inject_publisher, inject_reader, expected) in [
-        (
-            "missing-writer",
-            false,
-            true,
-            "requires an injected fused target writer",
-        ),
-        (
-            "missing-reader",
-            true,
-            false,
-            "requires an injected authenticated authoritative-head reader",
-        ),
-    ] {
-        let temp_dir = tempfile::tempdir().expect("create standalone privacy temp dir");
-        let root = temp_dir
-            .path()
-            .canonicalize()
-            .expect("canonical standalone privacy temp dir");
-        let config = prebuilt_privacy_storage_config(root.join(format!("storage-{label}")), 1, 1);
-        let (publisher, reader) = prebuilt_fenced_transparency_runtime();
-        let mut torii_runtime_deps =
-            ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-                .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-                .with_sorafs_governance_dag_checkpoint_store(
-                    prebuilt_governance_dag_checkpoint_store(),
-                );
-        if inject_publisher {
-            torii_runtime_deps = torii_runtime_deps
-                .with_sorafs_fenced_transparency_publisher(Arc::clone(&publisher));
-        }
-        if inject_reader {
-            torii_runtime_deps =
-                torii_runtime_deps.with_sorafs_fenced_transparency_head_reader(Arc::clone(&reader));
-        }
-        let preflight_error =
-            preflight_sorafs_fenced_privacy_runtime(&config, &torii_runtime_deps).expect_err(label);
-        assert!(
-            preflight_error.contains("one complete pair"),
-            "{label} produced unexpected preflight error: {preflight_error}"
-        );
-        let mut runtime_deps = prebuilt_privacy_runtime_deps_without_fenced_target();
-        if inject_publisher {
-            runtime_deps = runtime_deps.with_fenced_transparency_publisher(publisher);
-        }
-        if inject_reader {
-            runtime_deps = runtime_deps.with_fenced_transparency_head_reader(reader);
-        }
-        let error = sorafs_node::NodeHandle::try_new_with_runtime_deps(config, runtime_deps)
-            .expect_err(label);
-        assert!(
-            error.to_string().contains(expected),
-            "{label} produced unexpected error: {error}"
-        );
-    }
-}
-
-#[test]
-fn standalone_sorafs_node_rejects_unexpected_fenced_privacy_pair() {
-    let temp_dir = tempfile::tempdir().expect("create standalone privacy temp dir");
-    let root = temp_dir
-        .path()
-        .canonicalize()
-        .expect("canonical standalone privacy temp dir");
-    let config = sorafs_node::config::StorageConfig::builder()
-        .data_dir(root.join("storage"))
-        .build();
-    let (publisher, reader) = prebuilt_fenced_transparency_runtime();
-    let torii_runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(Arc::clone(&publisher))
-        .with_sorafs_fenced_transparency_head_reader(Arc::clone(&reader));
-    let preflight_error = preflight_sorafs_fenced_privacy_runtime(&config, &torii_runtime_deps)
-        .expect_err("disabled privacy publication must fail Torii preflight");
-    assert!(
-        preflight_error.contains("unexpected without a configured target binding"),
-        "unexpected preflight error: {preflight_error}"
-    );
-    let error = sorafs_node::NodeHandle::try_new_with_runtime_deps(
-        config,
-        sorafs_node::NodeRuntimeDeps::default()
-            .with_fenced_transparency_publisher(publisher)
-            .with_fenced_transparency_head_reader(reader),
-    )
-    .expect_err("disabled privacy publication must reject the fused pair");
-    assert!(
-        error
-            .to_string()
-            .contains("fused privacy target writer is unexpected"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn torii_runtime_deps_retain_fenced_privacy_pair() {
-    let (publisher, reader) = prebuilt_fenced_transparency_runtime();
-    let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled())
-        .with_sorafs_fenced_transparency_publisher(publisher)
-        .with_sorafs_fenced_transparency_head_reader(reader)
-        .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer())
-        .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store());
-    assert!(runtime_deps.sorafs_fenced_transparency_publisher.is_some());
-    assert!(
-        runtime_deps
-            .sorafs_fenced_transparency_head_reader
-            .is_some()
-    );
-    assert!(runtime_deps.sorafs_governance_dag_signer.is_some());
-    assert!(
-        runtime_deps
-            .sorafs_governance_dag_checkpoint_store
-            .is_some()
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0482, "torii_runtime_deps_retain_fenced_privacy_pair", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c183571fc9089ac29248ab29663ae1edaf301f1d10e3fcb8419ed33cd23ae1cf", "92c076419abea7038d450a0b40341c362ecf17042198d62f5030aad24efeb978", 4 => { let (publisher, reader) = prebuilt_fenced_transparency_runtime(); let runtime_deps = ToriiRuntimeDeps::new(routing::MaybeTelemetry::disabled()) .with_sorafs_fenced_transparency_publisher(publisher) .with_sorafs_fenced_transparency_head_reader(reader) .with_sorafs_governance_dag_signer(prebuilt_governance_dag_runtime_signer()) .with_sorafs_governance_dag_checkpoint_store(prebuilt_governance_dag_checkpoint_store()); assert!(runtime_deps.sorafs_fenced_transparency_publisher.is_some()); assert!( runtime_deps .sorafs_fenced_transparency_head_reader .is_some() ); assert!(runtime_deps.sorafs_governance_dag_signer.is_some()); assert!( runtime_deps .sorafs_governance_dag_checkpoint_store .is_some() ); });
 
 #[tokio::test]
 #[should_panic(
@@ -1553,55 +1044,9 @@ impl rand::rand_core::TryRngCore for FailingZkJobIdRng {
 
 impl rand::rand_core::TryCryptoRng for FailingZkJobIdRng {}
 
-#[test]
-fn zk_ivm_prove_job_id_reports_rng_failure() {
-    let mut rng = FailingZkJobIdRng;
+torii_logical_case!(#[test] sync torii_case_0483, "zk_ivm_prove_job_id_reports_rng_failure", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "da0108f562ae0d8199f16e86cb69afb588eed4cd844566b0d144ccd36b6aea45", "bc1c60bf026643bab870b91c0f6f5d5b658ef0813e09291b28c1756ce6a94505", 2 => { let mut rng = FailingZkJobIdRng; let error = zk_ivm_prove_job_id_with_rng(&mut rng).expect_err("RNG failure must be reported"); match error { Error::Query(ValidationFail::InternalError(message)) => { assert!(message.contains("zk IVM prove job-id OS RNG failed")); assert!(message.contains("failing zk job-id RNG")); } other => panic!("unexpected error: {other:?}"), } });
 
-    let error = zk_ivm_prove_job_id_with_rng(&mut rng).expect_err("RNG failure must be reported");
-
-    match error {
-        Error::Query(ValidationFail::InternalError(message)) => {
-            assert!(message.contains("zk IVM prove job-id OS RNG failed"));
-            assert!(message.contains("failing zk job-id RNG"));
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn zk_ivm_job_routes_reject_noncanonical_ids_before_lookup_or_echo() {
-    let app = mk_ivm_prove_app_state_for_tests();
-    let invalid = [
-        "0123456789abcdef0123456789abcde",
-        "0123456789abcdef0123456789abcdef0",
-        "0123456789ABCDEF0123456789ABCDEF",
-        "g123456789abcdef0123456789abcdef",
-    ];
-    for job_id in invalid {
-        let get_error = match call_zk_ivm_prove_get(app.clone(), job_id.to_owned()).await {
-            Ok(_) => panic!("GET accepted invalid job id"),
-            Err(error) => error,
-        };
-        let message = query_conversion_message(&get_error).expect("GET conversion error");
-        assert!(message.contains("exactly 32 lowercase hexadecimal"));
-        assert!(
-            !message.contains(job_id),
-            "invalid id must not be reflected"
-        );
-
-        let delete_error = match call_zk_ivm_prove_delete(app.clone(), job_id.to_owned()).await {
-            Ok(_) => panic!("DELETE accepted and echoed invalid job id"),
-            Err(error) => error,
-        };
-        let message = query_conversion_message(&delete_error).expect("DELETE conversion error");
-        assert!(message.contains("exactly 32 lowercase hexadecimal"));
-        assert!(
-            !message.contains(job_id),
-            "invalid id must not be reflected"
-        );
-    }
-    validate_zk_ivm_prove_job_id("0123456789abcdef0123456789abcdef").expect("canonical id");
-}
+torii_logical_case!(#[tokio::test] async torii_case_0484, "zk_ivm_job_routes_reject_noncanonical_ids_before_lookup_or_echo", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "f43e9aa51cf84ce1a1043ca0883ba5fed956fd337c072cb21c2c6e183c31080f", "78061653171e855729bbe70c2d9e1d119eff36850a6895db9b6e4e75c1fbae91", 4 => { let app = mk_ivm_prove_app_state_for_tests(); let invalid = [ "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0", "0123456789ABCDEF0123456789ABCDEF", "g123456789abcdef0123456789abcdef", ]; for job_id in invalid { let get_error = match call_zk_ivm_prove_get(app.clone(), job_id.to_owned()).await { Ok(_) => panic!("GET accepted invalid job id"), Err(error) => error, }; let message = query_conversion_message(&get_error).expect("GET conversion error"); assert!(message.contains("exactly 32 lowercase hexadecimal")); assert!( !message.contains(job_id), "invalid id must not be reflected" ); let delete_error = match call_zk_ivm_prove_delete(app.clone(), job_id.to_owned()).await { Ok(_) => panic!("DELETE accepted and echoed invalid job id"), Err(error) => error, }; let message = query_conversion_message(&delete_error).expect("DELETE conversion error"); assert!(message.contains("exactly 32 lowercase hexadecimal")); assert!( !message.contains(job_id), "invalid id must not be reflected" ); } validate_zk_ivm_prove_job_id("0123456789abcdef0123456789abcdef").expect("canonical id"); });
 
 #[cfg(feature = "push")]
 use crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_push;
@@ -1624,65 +1069,11 @@ use crate::{
 };
 use iroha_core::smartcontracts::Execute;
 
-#[test]
-fn stark_fri_backend_labels_require_non_empty_profile() {
-    assert!(is_stark_fri_v1_backend("stark/fri"));
-    assert!(is_stark_fri_v1_backend("stark/fri/sha256-goldilocks"));
-    assert!(is_stark_fri_v1_backend("stark/fri/poseidon2-goldilocks"));
-    assert!(is_stark_fri_v1_backend("stark/fri/sha256_goldilocks.v1"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/latest"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/random-profile"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/sha512-goldilocks"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/kzg"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/bn254"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/debug"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/debug-proof"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/mock"));
-    assert!(!is_stark_fri_v1_backend("stark/fri/mock-proof"));
-    assert!(!is_stark_fri_v1_backend("stark/fri-v2"));
-}
+torii_logical_case!(#[test] sync torii_case_0485, "stark_fri_backend_labels_require_non_empty_profile", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "653cd573bdcac7856d6011bf7d891e7c6e26bb748d793e93945688c94d7b8716", "caa64000ca457c76c7b73880ec25d28786bf186a873fda6270866877c60fb505", 15 => { assert!(is_stark_fri_v1_backend("stark/fri")); assert!(is_stark_fri_v1_backend("stark/fri/sha256-goldilocks")); assert!(is_stark_fri_v1_backend("stark/fri/poseidon2-goldilocks")); assert!(is_stark_fri_v1_backend("stark/fri/sha256_goldilocks.v1")); assert!(!is_stark_fri_v1_backend("stark/fri/")); assert!(!is_stark_fri_v1_backend("stark/fri/latest")); assert!(!is_stark_fri_v1_backend("stark/fri/random-profile")); assert!(!is_stark_fri_v1_backend("stark/fri/sha512-goldilocks")); assert!(!is_stark_fri_v1_backend("stark/fri/kzg")); assert!(!is_stark_fri_v1_backend("stark/fri/bn254")); assert!(!is_stark_fri_v1_backend("stark/fri/debug")); assert!(!is_stark_fri_v1_backend("stark/fri/debug-proof")); assert!(!is_stark_fri_v1_backend("stark/fri/mock")); assert!(!is_stark_fri_v1_backend("stark/fri/mock-proof")); assert!(!is_stark_fri_v1_backend("stark/fri-v2")); });
 
-#[test]
-fn parse_pipeline_status_scope_defaults_to_global_and_trims_case() {
-    assert_eq!(
-        parse_pipeline_status_scope(None).expect("default scope"),
-        PipelineStatusReadScope::Global
-    );
-    assert_eq!(
-        parse_pipeline_status_scope(Some("")).expect("blank scope"),
-        PipelineStatusReadScope::Global
-    );
-    assert_eq!(
-        parse_pipeline_status_scope(Some(" GLOBAL ")).expect("case-insensitive global"),
-        PipelineStatusReadScope::Global
-    );
-    assert_eq!(
-        parse_pipeline_status_scope(Some(" local ")).expect("case-insensitive local"),
-        PipelineStatusReadScope::Local
-    );
-    assert_eq!(
-        parse_pipeline_status_scope(Some(" AUTO ")).expect("auto scope compatibility"),
-        PipelineStatusReadScope::Global
-    );
-}
+torii_logical_case!(#[test] sync torii_case_0486, "parse_pipeline_status_scope_defaults_to_global_and_trims_case", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f9c7c8ae6e96527ffdae9ba370add4035b79d05edb24927a87b0574565cc5145", "b6e03e833b54867f2ed9bc3fb93b545635ac1ad692f5eb1bb624570d2a5f0212", 5 => { assert_eq!( parse_pipeline_status_scope(None).expect("default scope"), PipelineStatusReadScope::Global ); assert_eq!( parse_pipeline_status_scope(Some("")).expect("blank scope"), PipelineStatusReadScope::Global ); assert_eq!( parse_pipeline_status_scope(Some(" GLOBAL ")).expect("case-insensitive global"), PipelineStatusReadScope::Global ); assert_eq!( parse_pipeline_status_scope(Some(" local ")).expect("case-insensitive local"), PipelineStatusReadScope::Local ); assert_eq!( parse_pipeline_status_scope(Some(" AUTO ")).expect("auto scope compatibility"), PipelineStatusReadScope::Global ); });
 
-#[test]
-fn parse_pipeline_status_scope_rejects_injected_values() {
-    for raw in [
-        "auto&scope=local",
-        "global&scope=local",
-        "local,global",
-        "../global",
-        "global\nscope=local",
-    ] {
-        let err = parse_pipeline_status_scope(Some(raw)).expect_err("invalid scope");
-        assert!(
-            format!("{err:?}").contains("expected local|global|auto"),
-            "unexpected error for {raw:?}: {err:?}"
-        );
-    }
-}
+torii_logical_case!(#[test] sync torii_case_0487, "parse_pipeline_status_scope_rejects_injected_values", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "aa8525505bbfc207245a8f96f37785f18f71d5664854453e9fd2b0cef3d9f6bd", "8a13f7bb6584ead8f67e9e86ab27e1cc3e5c6c1a977f14f2c612b8b17de9b850", 1 => { for raw in [ "auto&scope=local", "global&scope=local", "local,global", "../global", "global\nscope=local", ] { let err = parse_pipeline_status_scope(Some(raw)).expect_err("invalid scope"); assert!( format!("{err:?}").contains("expected local|global|auto"), "unexpected error for {raw:?}: {err:?}" ); } });
 
 fn bind_asset_alias_for_test(
     app: &SharedAppState,
@@ -1746,62 +1137,9 @@ fn local_connect_info() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
     axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
-#[tokio::test]
-async fn iso_audit_messages_endpoint_exports_digest_bound_manifest() {
-    let app = mk_app_state_for_tests_with_iso_bridge(Some(sample_iso_bridge_config(
-        "DE89370400440532013000",
-        &ALICE_ID,
-    )));
-    let runtime = app.iso_bridge.as_ref().expect("iso bridge enabled");
-    runtime.mark_accepted("handler-audit", "handler-tx");
+torii_logical_case!(#[tokio::test] async torii_case_0488, "iso_audit_messages_endpoint_exports_digest_bound_manifest", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "ce04786153c17f9d8da4f0bca8bf24057a3b964c6588817976fd14aad5a5dfbe", "473fe8a8eb95822f74eb484ba1cca122479bbb9df20905eefaad8020012860d2", 4 => { let app = mk_app_state_for_tests_with_iso_bridge(Some(sample_iso_bridge_config( "DE89370400440532013000", &ALICE_ID, ))); let runtime = app.iso_bridge.as_ref().expect("iso bridge enabled"); runtime.mark_accepted("handler-audit", "handler-tx"); let (status, JsonBody(body)) = handler_iso_audit_messages(State(app), HeaderMap::new(), local_connect_info()) .await .expect("audit endpoint"); assert_eq!(status, StatusCode::OK); let body = body.as_object().expect("audit manifest object"); assert_eq!( body.get("record_count") .and_then(norito::json::Value::as_u64), Some(1) ); assert!( body.get("index_sha256") .and_then(norito::json::Value::as_str) .is_some_and(|digest| digest.len() == 64) ); let records = body .get("records") .and_then(norito::json::Value::as_array) .expect("audit records"); assert_eq!( records[0] .as_object() .and_then(|entry| entry.get("message_id")) .and_then(norito::json::Value::as_str), Some("handler-audit") ); });
 
-    let (status, JsonBody(body)) =
-        handler_iso_audit_messages(State(app), HeaderMap::new(), local_connect_info())
-            .await
-            .expect("audit endpoint");
-    assert_eq!(status, StatusCode::OK);
-    let body = body.as_object().expect("audit manifest object");
-    assert_eq!(
-        body.get("record_count")
-            .and_then(norito::json::Value::as_u64),
-        Some(1)
-    );
-    assert!(
-        body.get("index_sha256")
-            .and_then(norito::json::Value::as_str)
-            .is_some_and(|digest| digest.len() == 64)
-    );
-    let records = body
-        .get("records")
-        .and_then(norito::json::Value::as_array)
-        .expect("audit records");
-    assert_eq!(
-        records[0]
-            .as_object()
-            .and_then(|entry| entry.get("message_id"))
-            .and_then(norito::json::Value::as_str),
-        Some("handler-audit")
-    );
-}
-
-#[tokio::test]
-async fn iso_audit_messages_endpoint_rejects_disabled_bridge() {
-    let err = handler_iso_audit_messages(
-        State(mk_app_state_for_tests()),
-        HeaderMap::new(),
-        local_connect_info(),
-    )
-    .await
-    .expect_err("disabled bridge should reject audit export");
-    assert!(
-        matches!(
-            &err,
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(message))
-                if message.contains("iso20022 bridge disabled")
-        ),
-        "unexpected error: {err:?}"
-    );
-}
+torii_logical_case!(#[tokio::test] async torii_case_0489, "iso_audit_messages_endpoint_rejects_disabled_bridge", "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "80137d63cdec20408e39d137e0d33d46cb67eb1087e3cda676edb7421c81a3e2", "cabb97e12b7aa3ccaf87a618f7f6a1bd58f39029e924bff8baac4e5f157423b2", 1 => { let err = handler_iso_audit_messages( State(mk_app_state_for_tests()), HeaderMap::new(), local_connect_info(), ) .await .expect_err("disabled bridge should reject audit export"); assert!( matches!( &err, Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)) if message.contains("iso20022 bridge disabled") ), "unexpected error: {err:?}" ); });
 
 pub(crate) fn test_inrou_manifest() -> iroha_data_model::soracloud::SoraInrouManifestV1 {
     iroha_data_model::soracloud::SoraInrouManifestV1 {
@@ -2229,168 +1567,21 @@ fn sample_tx_history_jwt(secret: &str) -> String {
     sign_tx_history_jwt_claims(secret, sample_tx_history_jwt_claims("operator1@banka"))
 }
 
-#[cfg(feature = "app_api")]
-#[test]
-fn tx_history_jwt_claims_accept_valid_hmac_token() {
-    let secret = "shared-secret";
-    let token = sample_tx_history_jwt(secret);
-    let jwt = TxHistoryJwtConfig {
-        algorithm: JwtAlgorithm::HS256,
-        key: TxHistoryJwtKey::Hmac(secret.as_bytes().to_vec()),
-        issuer: Some("pk-cbdc-dev".to_string()),
-        audience: Some("pk-cbdc".to_string()),
-    };
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0490, "tx_history_jwt_claims_accept_valid_hmac_token", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "865f369b739e87b2b7037f0c5d9a2976afa63d0449eb6bd5321267785877c297", "59ae0a7e99cb06b31e7451b35a15887ea7631353634fe378bd9391be83da1475", 2 => { let secret = "shared-secret"; let token = sample_tx_history_jwt(secret); let jwt = TxHistoryJwtConfig { algorithm: JwtAlgorithm::HS256, key: TxHistoryJwtKey::Hmac(secret.as_bytes().to_vec()), issuer: Some("pk-cbdc-dev".to_string()), audience: Some("pk-cbdc".to_string()), }; let claims = decode_tx_history_jwt_claims(&format!("Bearer {token}"), &jwt) .expect("valid tx-history token should decode"); assert_eq!(claims.sub.as_deref(), Some("operator1@banka")); assert_eq!(claims.dataspace_id.as_deref(), Some("banka")); });
 
-    let claims = decode_tx_history_jwt_claims(&format!("Bearer {token}"), &jwt)
-        .expect("valid tx-history token should decode");
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0491, "tx_history_jwt_claims_reject_invalid_hmac_signature", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "1967659a67ff6779e71b213f1d018dec41eb0dcb34b1ebc4662894b52912a4c2", "42618b0941224da768362aa7644db5eefb491eceec488b8537aeacdf5a74c5b5", 1 => { let token = sample_tx_history_jwt("correct-secret"); let jwt = TxHistoryJwtConfig { algorithm: JwtAlgorithm::HS256, key: TxHistoryJwtKey::Hmac(b"wrong-secret".to_vec()), issuer: Some("pk-cbdc-dev".to_string()), audience: Some("pk-cbdc".to_string()), }; let err = decode_tx_history_jwt_claims(&format!("Bearer {token}"), &jwt) .expect_err("mismatched secret must fail"); assert_eq!(err, "invalid JWT"); });
 
-    assert_eq!(claims.sub.as_deref(), Some("operator1@banka"));
-    assert_eq!(claims.dataspace_id.as_deref(), Some("banka"));
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0492, "tx_history_alias_resolution_reject_maps_duplicate_bindings_to_conflict", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "efefae899ae8a42c11a51c1aa46ee346403ee95ed2fba505a944b9e8bb9eae98", "931a65b82a210e1db8f53aee6cd7e4773578b37301f4f7c6ab173fedaea7b32e", 1 => { let response = tx_history_alias_resolution_reject(Error::AppConflict { code: "account_alias_conflict", message: "account alias `operator1@banka` is bound to multiple accounts: account-a and account-b" .to_string(), }); assert_eq!(response.status(), StatusCode::CONFLICT); });
 
-#[cfg(feature = "app_api")]
-#[test]
-fn tx_history_jwt_claims_reject_invalid_hmac_signature() {
-    let token = sample_tx_history_jwt("correct-secret");
-    let jwt = TxHistoryJwtConfig {
-        algorithm: JwtAlgorithm::HS256,
-        key: TxHistoryJwtKey::Hmac(b"wrong-secret".to_vec()),
-        issuer: Some("pk-cbdc-dev".to_string()),
-        audience: Some("pk-cbdc".to_string()),
-    };
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0493, "tx_history_alias_resolution_reject_maps_invalid_alias_literals_to_bad_request", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "da0ee4571726247bc8cf66b12b41e3c99da590a3d1d2219a4c65504071a71079", "22f6a26c25fc3172e5f54b5acf630bf60432193235dbf25a6b4809234a637398", 1 => { let response = tx_history_alias_resolution_reject(Error::Query( iroha_data_model::ValidationFail::QueryFailed( iroha_data_model::query::error::QueryExecutionFail::Conversion( "alias contains invalid scope".to_string(), ), ), )); assert_eq!(response.status(), StatusCode::BAD_REQUEST); });
 
-    let err = decode_tx_history_jwt_claims(&format!("Bearer {token}"), &jwt)
-        .expect_err("mismatched secret must fail");
-    assert_eq!(err, "invalid JWT");
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0494, "normalize_tx_history_alias_preserves_on_chain_literals", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "5ca46f59dc990bb2e5093589bbae1497933707bd64fe305fe3cef25326f65ff8", "89a6316f36b9e71fda4f113a52ff6bd2480a2dc731b56d8b91ef5f812fe8884f", 4 => { assert_eq!( normalize_tx_history_alias("operator1@banka"), "operator1@banka" ); assert_eq!( normalize_tx_history_alias("operator2@bankb"), "operator2@bankb" ); assert_eq!( normalize_tx_history_alias("banking@universal"), "banking@universal" ); assert_eq!( normalize_tx_history_alias("operator1@banka.dataspace"), "operator1@banka.dataspace" ); });
 
-#[cfg(feature = "app_api")]
-#[test]
-fn tx_history_alias_resolution_reject_maps_duplicate_bindings_to_conflict() {
-    let response = tx_history_alias_resolution_reject(Error::AppConflict {
-        code: "account_alias_conflict",
-        message:
-            "account alias `operator1@banka` is bound to multiple accounts: account-a and account-b"
-                .to_string(),
-    });
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0495, "canonical_tx_history_subject_alias_accepts_canonical_literals", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "db03925734a71259ae262c813615ddc2416afc7fea38832d42ae1aa11fcd7308", "c8a9fd3ac6e3334720a21c94ebc8c1f70d9c7bb225be1c609a363d8d9c9a7cd9", 3 => { let catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: DataSpaceId::new(10), alias: "banka".to_owned(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog"); assert_eq!( canonical_tx_history_subject_alias(&catalog, "operator1@banka") .expect("canonical dataspace alias should parse"), Some("operator1@banka".to_string()) ); assert_eq!( canonical_tx_history_subject_alias(&catalog, "banking@universal") .expect("canonical dataspace alias should parse"), Some("banking@universal".to_string()) ); assert_eq!( canonical_tx_history_subject_alias(&catalog, "operator1@branch.banka") .expect("canonical domain alias should parse"), Some("operator1@branch.banka".to_string()) ); });
 
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[test] sync torii_case_0496, "canonical_tx_history_subject_alias_rejects_bare_subjects", "6b380f106441a90e5a0b157b1b380f17f9c44b62debd396f846ecc58b152631a", "fb9e913b609a4b8c05ca8720a1f9cbf2c4ef93621ada7b5316c900f047c68267", "7d7a1f2bbc7a65be27878018536c2d5c3e03ad2609772f882a6b1756dc5a0cd4", 1 => { let catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: DataSpaceId::new(10), alias: "banka".to_owned(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog"); assert_eq!( canonical_tx_history_subject_alias(&catalog, "operator1") .expect("bare subjects should not parse as aliases"), None ); });
 
-#[cfg(feature = "app_api")]
-#[test]
-fn tx_history_alias_resolution_reject_maps_invalid_alias_literals_to_bad_request() {
-    let response = tx_history_alias_resolution_reject(Error::Query(
-        iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::Conversion(
-                "alias contains invalid scope".to_string(),
-            ),
-        ),
-    ));
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[cfg(feature = "app_api")]
-#[test]
-fn normalize_tx_history_alias_preserves_on_chain_literals() {
-    assert_eq!(
-        normalize_tx_history_alias("operator1@banka"),
-        "operator1@banka"
-    );
-    assert_eq!(
-        normalize_tx_history_alias("operator2@bankb"),
-        "operator2@bankb"
-    );
-    assert_eq!(
-        normalize_tx_history_alias("banking@universal"),
-        "banking@universal"
-    );
-    assert_eq!(
-        normalize_tx_history_alias("operator1@banka.dataspace"),
-        "operator1@banka.dataspace"
-    );
-}
-
-#[cfg(feature = "app_api")]
-#[test]
-fn canonical_tx_history_subject_alias_accepts_canonical_literals() {
-    let catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-        iroha_data_model::nexus::DataSpaceMetadata::default(),
-        iroha_data_model::nexus::DataSpaceMetadata {
-            id: DataSpaceId::new(10),
-            alias: "banka".to_owned(),
-            description: None,
-            fault_tolerance: 1,
-        },
-    ])
-    .expect("dataspace catalog");
-    assert_eq!(
-        canonical_tx_history_subject_alias(&catalog, "operator1@banka")
-            .expect("canonical dataspace alias should parse"),
-        Some("operator1@banka".to_string())
-    );
-    assert_eq!(
-        canonical_tx_history_subject_alias(&catalog, "banking@universal")
-            .expect("canonical dataspace alias should parse"),
-        Some("banking@universal".to_string())
-    );
-    assert_eq!(
-        canonical_tx_history_subject_alias(&catalog, "operator1@branch.banka")
-            .expect("canonical domain alias should parse"),
-        Some("operator1@branch.banka".to_string())
-    );
-}
-
-#[cfg(feature = "app_api")]
-#[test]
-fn canonical_tx_history_subject_alias_rejects_bare_subjects() {
-    let catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![
-        iroha_data_model::nexus::DataSpaceMetadata::default(),
-        iroha_data_model::nexus::DataSpaceMetadata {
-            id: DataSpaceId::new(10),
-            alias: "banka".to_owned(),
-            description: None,
-            fault_tolerance: 1,
-        },
-    ])
-    .expect("dataspace catalog");
-    assert_eq!(
-        canonical_tx_history_subject_alias(&catalog, "operator1")
-            .expect("bare subjects should not parse as aliases"),
-        None
-    );
-}
-
-#[cfg(feature = "app_api")]
-#[tokio::test]
-async fn tx_history_viewer_from_headers_rejects_bare_subject_aliases() {
-    let mut app = mk_app_state_for_tests();
-    let secret = "shared-secret";
-    let token = sign_tx_history_jwt_claims(secret, sample_tx_history_jwt_claims("operator1"));
-    let app_state = Arc::get_mut(&mut app).expect("unique app state");
-    app_state.tx_history_access_policy = Arc::new(TxHistoryAccessPolicy {
-        jwt: Some(TxHistoryJwtConfig {
-            algorithm: JwtAlgorithm::HS256,
-            key: TxHistoryJwtKey::Hmac(secret.as_bytes().to_vec()),
-            issuer: Some("pk-cbdc-dev".to_string()),
-            audience: Some("pk-cbdc".to_string()),
-        }),
-        ..TxHistoryAccessPolicy::default()
-    });
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        axum::http::header::AUTHORIZATION,
-        format!("Bearer {token}")
-            .parse()
-            .expect("authorization header"),
-    );
-
-    let response = tx_history_viewer_from_headers(&app, &headers)
-        .expect_err("bare subject aliases must be rejected");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
+torii_logical_case!(#[cfg(feature = "app_api")] #[tokio::test] async torii_case_0497, "tx_history_viewer_from_headers_rejects_bare_subject_aliases", "d3373e39ce0c58f807b372caa20e479adf6252f9588d6cca4a1a12b63365a1ec", "c4eee8518de1d0eea38285fa87654f6c2b25efe5830de3e84abc89cf2a6f1c10", "be976c4414c695dccf02a90d57320619ed702078ff19ca6e003d44980d2a3403", 1 => { let mut app = mk_app_state_for_tests(); let secret = "shared-secret"; let token = sign_tx_history_jwt_claims(secret, sample_tx_history_jwt_claims("operator1")); let app_state = Arc::get_mut(&mut app).expect("unique app state"); app_state.tx_history_access_policy = Arc::new(TxHistoryAccessPolicy { jwt: Some(TxHistoryJwtConfig { algorithm: JwtAlgorithm::HS256, key: TxHistoryJwtKey::Hmac(secret.as_bytes().to_vec()), issuer: Some("pk-cbdc-dev".to_string()), audience: Some("pk-cbdc".to_string()), }), ..TxHistoryAccessPolicy::default() }); let mut headers = HeaderMap::new(); headers.insert( axum::http::header::AUTHORIZATION, format!("Bearer {token}") .parse() .expect("authorization header"), ); let response = tx_history_viewer_from_headers(&app, &headers) .expect_err("bare subject aliases must be rejected"); assert_eq!(response.status(), StatusCode::UNAUTHORIZED); });
 
 #[cfg(feature = "zk-stark")]
 fn sample_stark_vk_box(
@@ -2505,22 +1696,7 @@ fn sample_ivm_fee_payment() -> iroha_data_model::transaction::FeePaymentIntent {
     )
 }
 
-#[test]
-fn zk_ivm_fee_payment_requires_typed_gas_bound_and_rejects_legacy_metadata() {
-    let metadata = iroha_data_model::metadata::Metadata::default();
-    let missing_gas = iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None);
-    assert!(validate_zk_ivm_fee_payment(&missing_gas, &metadata).is_err());
-
-    let valid = sample_ivm_fee_payment();
-    validate_zk_ivm_fee_payment(&valid, &metadata).expect("typed gas bound should validate");
-
-    let mut legacy = metadata;
-    legacy.insert(
-        Name::from_str("gas_limit").expect("static legacy metadata key"),
-        iroha_primitives::json::Json::new(50_000_000_u64),
-    );
-    assert!(validate_zk_ivm_fee_payment(&valid, &legacy).is_err());
-}
+torii_logical_case!(#[test] sync torii_case_0498, "zk_ivm_fee_payment_requires_typed_gas_bound_and_rejects_legacy_metadata", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7a0bc45040bd5358c2d875005bd28b829203f680fcdd8e2ced480f1dd138ae1c", "e48ff4209772103f9b4d7237f16bfbcc921911f50cc204c33bfe912ecc954afc", 2 => { let metadata = iroha_data_model::metadata::Metadata::default(); let missing_gas = iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None); assert!(validate_zk_ivm_fee_payment(&missing_gas, &metadata).is_err()); let valid = sample_ivm_fee_payment(); validate_zk_ivm_fee_payment(&valid, &metadata).expect("typed gas bound should validate"); let mut legacy = metadata; legacy.insert( Name::from_str("gas_limit").expect("static legacy metadata key"), iroha_primitives::json::Json::new(50_000_000_u64), ); assert!(validate_zk_ivm_fee_payment(&valid, &legacy).is_err()); });
 
 fn make_ivm_prove_request(
     vk_ref: VerifyingKeyId,

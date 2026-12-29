@@ -37,7 +37,7 @@ macro_rules! kura_autonomous_reservation_inventory_methods {
                 return Err(AutonomousLaneReservationEvidenceError::AggregateBudgetExceeded);
             }
             let directory_entry =
-                directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                directory_entry.map_err(io_error_at(&directory))?;
             let path = directory_entry.path();
             let name = directory_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -52,7 +52,7 @@ macro_rules! kura_autonomous_reservation_inventory_methods {
                 continue;
             }
             let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+                std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)

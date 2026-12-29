@@ -9,18 +9,7 @@ use std::{
 use ivm::{IVM, Memory, MockWorldStateView, PointerType, WsvHost, host::IVMHost, syscalls};
 
 mod common;
-
-fn make_tlv(pty: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(pty, payload);
-    let mut v = Vec::with_capacity(7 + payload.len() + 32);
-    v.extend_from_slice(&(pty as u16).to_be_bytes());
-    v.push(1);
-    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    v.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = iroha_crypto::Hash::new(payload).into();
-    v.extend_from_slice(&h);
-    v
-}
+use common::make_pointer_tlv as make_tlv;
 
 fn state_path_tlv(path: &str) -> Vec<u8> {
     let path: iroha_data_model::state_path::StatePath = path.parse().expect("canonical state path");
@@ -39,12 +28,9 @@ fn decode_state_payload(ptr: u64, vm: &IVM) -> Vec<u8> {
 }
 
 fn sample_account() -> ivm::mock_wsv::AccountId {
-    let _domain: ivm::mock_wsv::DomainId =
-        iroha_data_model::DomainId::try_new("wonderland", "universal").expect("domain id");
-    ivm::mock_wsv::AccountId::new(
-        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-            .parse()
-            .expect("public key"),
+    common::account(
+        "wonderland",
+        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
     )
 }
 

@@ -1,0 +1,384 @@
+recovery-surface-001	pub(super) struct AuthenticatedRecoveredWalSignProjection
+recovery-surface-001	parent: CandidateAdmission
+recovery-surface-001	child: CandidateAdmission
+recovery-surface-001	parent_address: ConcreteWorkAddress
+recovery-surface-001	child_address: ConcreteWorkAddress
+recovery-surface-001	fn repaired_pair_is_exact(
+recovery-surface-001	record.replay_matches_candidate(&self.child)
+recovery-surface-001	parent.replay_matches_candidate(&self.parent)
+recovery-surface-001	parent.terminal() == Some(Some(super::TerminalOutcome::Advanced))
+recovery-surface-001	parent.continuation()
+recovery-surface-001	fn insert_repaired_child_from_record(
+recovery-surface-001	record.owner() != self.child_address.owner
+recovery-surface-001	record.ordinal() != self.child_address.ordinal
+recovery-surface-001	fn splice_candidates(
+recovery-surface-001	(Some(parent), None) if parent == &self.parent
+recovery-surface-001	(None, Some(child)) if child == &self.child
+recovery-surface-001	pub(crate) struct OpenedRecoveredWalSignLifecycleCut<'registry>
+recovery-surface-001	pub(crate) struct RecoveredWalSignLifecycleOpenError<'registry>
+recovery-surface-001	LifecycleCoordinator::prepare_with_authority_borrowed(
+recovery-surface-001	self.prepared_join_is_exact(&prepared, &recovery, &projection)
+recovery-surface-001	prepared.commit(payload_store, &recovery)
+recovery-surface-001	self.opened_join_is_exact(&coordinator, &recovery, &projection)
+recovery-surface-001	PostCommitMismatch
+recovery-surface-002	pub parent:
+recovery-surface-002	pub child:
+recovery-surface-002	fn new(
+recovery-surface-002	into_parts
+recovery-surface-002	pub(crate) fn effect(
+recovery-surface-002	pub(crate) fn pending(
+recovery-surface-002	pub(crate) fn receipt(
+recovery-surface-002	publish_status(
+recovery-surface-002	RuntimeEffectOwnership
+recovery-surface-003	seed_parent_candidate_for_test
+recovery-surface-003	seed_child_candidate_for_test
+recovery-surface-003	seed_both_candidates_for_test
+recovery-surface-003	seed_parent_recovery_for_test
+recovery-surface-003	seed_child_recovery_for_test
+recovery-surface-003	seed_both_recovery_for_test
+recovery-surface-004	seed_parent_candidate_for_test
+recovery-surface-004	seed_child_candidate_for_test
+recovery-surface-004	seed_both_candidates_for_test
+recovery-surface-005	seed_parent_recovery_for_test
+recovery-surface-005	seed_child_recovery_for_test
+recovery-surface-005	seed_both_recovery_for_test
+recovery-surface-006	parent: &CandidateAdmission
+recovery-surface-006	child: &CandidateAdmission
+recovery-surface-006	CandidateAdmission) ->
+recovery-surface-006	into_parts
+recovery-surface-007	struct DetachedDurableValidateExecution
+recovery-surface-007	address: ConcreteWorkAddress
+recovery-surface-007	incumbent_digest: LifecycleDigest
+recovery-surface-007	tag: EventTag
+recovery-surface-007	round: wire::ConsensusRound
+recovery-surface-007	subject: wire::BlockSubject
+recovery-surface-007	durable_receipt: DurableBodyReceipt
+recovery-surface-007	expected_manifest_hash: HashOf<wire::PayloadManifest>
+recovery-surface-007	causal_lifecycle_key: Hash
+recovery-surface-007	candidate_statement: Option<RuntimeCandidateSemanticStatement>
+recovery-surface-007	lifecycle_key: LifecycleKey
+recovery-surface-007	lifecycle_stage: LifecycleStage
+recovery-surface-007	struct ExecutedDurableValidateExecution
+recovery-surface-007	request: DetachedDurableValidateExecution
+recovery-surface-007	outcome: DurableBodyValidationOutcome
+recovery-surface-007	struct PreparedDurableValidateCompletion<'a>
+recovery-surface-007	&'a mut ConcreteLifecycleWorkRegistry
+recovery-surface-008	derive(Clone
+recovery-surface-008	EffectWorkId
+recovery-surface-008	BodyValidationTask
+recovery-surface-008	RuntimeEffectOwnership
+recovery-surface-008	RuntimeLifecycleOrdinalSource
+recovery-surface-008	lifecycle_ordinal
+recovery-surface-008	ordinal:
+recovery-surface-008	TurnLease
+recovery-surface-008	WaitToken
+recovery-surface-008	ReadyEvent
+recovery-surface-008	SchedulerInputs
+recovery-surface-008	SchedulerRank
+recovery-surface-008	TurnPlan
+recovery-surface-008	TurnOutcome
+recovery-surface-009	EffectWorkId
+recovery-surface-009	BodyValidationTask
+recovery-surface-009	RuntimeEffectOwnership
+recovery-surface-009	RuntimeLifecycleOrdinalSource
+recovery-surface-009	lifecycle_ordinal
+recovery-surface-009	ordinal:
+recovery-surface-009	TurnLease
+recovery-surface-009	WaitToken
+recovery-surface-009	ReadyEvent
+recovery-surface-009	SchedulerInputs
+recovery-surface-009	SchedulerRank
+recovery-surface-009	TurnPlan
+recovery-surface-009	TurnOutcome
+recovery-surface-009	into_parts
+recovery-surface-009	fn commit(
+recovery-surface-009	.insert(
+recovery-surface-009	.remove(
+recovery-surface-009	enqueue_
+recovery-surface-009	.publish_ready(
+recovery-surface-009	.replace_before_publication(
+recovery-surface-010	ConcreteWorkAddress::new
+recovery-surface-010	work.validates_at(request.address)
+recovery-surface-010	work.digest != request.incumbent_digest
+recovery-surface-010	DurableValidateBody(validate)
+recovery-surface-010	exactly_binds_adapter_effect
+recovery-surface-010	causal_lifecycle_key() != &request.causal_lifecycle_key
+recovery-surface-010	candidate_statement() != request.candidate_statement
+recovery-surface-010	executed.outcome.durable_body() != &request.durable_receipt
+recovery-surface-010	validate_validated_receipt_authority(validate, receipt)?
+recovery-surface-010	return Err((error, executed))
+recovery-surface-011	fn commit(
+recovery-surface-011	.insert(
+recovery-surface-011	.remove(
+recovery-surface-011	enqueue_
+recovery-surface-011	.publish_ready(
+recovery-surface-011	.replace_before_publication(
+recovery-surface-012	struct DurableValidateWakeAuthority
+recovery-surface-012	wait_token: WaitToken
+recovery-surface-012	struct DurableValidateDispatch
+recovery-surface-012	request: DetachedDurableValidateExecution
+recovery-surface-012	struct ExecutedDurableValidateDispatch
+recovery-surface-012	executed: ExecutedDurableValidateExecution
+recovery-surface-013	derive(Clone
+recovery-surface-013	EffectWorkId
+recovery-surface-013	BodyValidationTask
+recovery-surface-013	RuntimeEffectOwnership
+recovery-surface-013	RuntimeLifecycleOrdinalSource
+recovery-surface-013	lifecycle_ordinal
+recovery-surface-014	EffectWorkId
+recovery-surface-014	BodyValidationTask
+recovery-surface-014	enqueue_
+recovery-surface-014	publish_ready
+recovery-surface-014	ReadyEvent
+recovery-surface-014	replace_before_publication
+recovery-surface-014	persist_durable_projection
+recovery-surface-014	fn commit(
+recovery-surface-015	claimed_durable_validate_record_is_exact
+recovery-surface-015	prepare_durable_validate_execution
+recovery-surface-015	prepared.matches_durable_payload(metadata.payload)
+recovery-surface-015	durable_validation_wait_source
+recovery-surface-015	observed_generation
+recovery-surface-015	observed_generation == u64::MAX
+recovery-surface-015	AliasedWaitSource
+recovery-surface-015	stage_durable_transaction
+recovery-surface-015	TurnOutcome::Blocked(wait_token)
+recovery-surface-015	staged_durable_validate_wait_is_exact
+recovery-surface-015	seal_waiting_dispatch(wait_token)
+recovery-surface-015	DurableValidateDispatchError, TurnLease
+recovery-surface-015	*self = next
+recovery-surface-016	EffectWorkId
+recovery-surface-016	BodyValidationTask
+recovery-surface-016	enqueue_
+recovery-surface-016	publish_ready
+recovery-surface-016	ReadyEvent
+recovery-surface-016	replace_before_publication
+recovery-surface-016	persist_durable_projection
+recovery-surface-016	checked_add(
+recovery-surface-016	LeaseId(
+recovery-surface-016	SchedulerRank::new
+recovery-surface-017	filter(|candidate| candidate.ordinal == record.ordinal)
+recovery-surface-017	filter(|candidate| candidate.key == record.key)
+recovery-surface-017	filter(|ordinal| **ordinal == record.ordinal)
+recovery-surface-017	filter(|owner| **owner == record.owner)
+recovery-surface-017	record.episode.frozen_predecessors.is_empty()
+recovery-surface-017	episode_authority.universe_for(record.key)
+recovery-surface-017	episode_authority.admits_slots(
+recovery-surface-017	durable_validate_payload_is_exact(record.key, metadata.payload)
+recovery-surface-018	next.episode_authority == current.episode_authority
+recovery-surface-018	next.ledger_store.is_some() == current.ledger_store.is_some()
+recovery-surface-018	next.active_lease.is_none()
+recovery-surface-018	next.observed_generation == expected_observed
+recovery-surface-019	DURABLE_VALIDATION_WAIT_SOURCE_DOMAIN
+recovery-surface-019	owner.causal_root().digest()
+recovery-surface-019	owner.first_admission_ordinal()
+recovery-surface-019	incumbent_digest
+recovery-surface-019	causal_lifecycle_key
+recovery-surface-019	candidate_statement
+recovery-surface-019	durable_frame_hash
+recovery-surface-019	expected_manifest_hash
+recovery-surface-019	lifecycle_key
+recovery-surface-019	lifecycle_stage
+recovery-surface-020	address: ConcreteWorkAddress
+recovery-surface-020	incumbent: DurableValidateBody
+recovery-surface-020	incumbent_digest: LifecycleDigest
+recovery-surface-020	outcome: DurableBodyValidationOutcome
+recovery-surface-020	self.incumbent.validates(self.incumbent_digest)
+recovery-surface-020	self.address.owner.causal_root()
+recovery-surface-020	exactly_binds_adapter_effect
+recovery-surface-020	self.outcome.durable_body() == &self.incumbent.durable_receipt
+recovery-surface-020	self.incumbent.durable_receipt.manifest_hash()
+recovery-surface-020	self.incumbent.expected_manifest_hash
+recovery-surface-020	validate_validated_receipt_authority(&self.incumbent, receipt)
+recovery-surface-020	durable_validate_completion_digest(
+recovery-surface-020	installed_digest != self.incumbent_digest
+recovery-surface-021	derive(Clone
+recovery-surface-021	fn new(
+recovery-surface-021	into_parts
+recovery-surface-022	validated_receipt.durable() != &validate.durable_receipt
+recovery-surface-022	validated_receipt.execution_commitment().validate().is_err()
+recovery-surface-022	validate.pending.candidate_statement()
+recovery-surface-022	statement.context_id() != round.context_id
+recovery-surface-022	statement.proposal_round() != *round
+recovery-surface-022	statement.subject() != Some(*subject)
+recovery-surface-022	.execution_commitment()
+recovery-surface-022	DurableValidateExecutionError::ConflictingValidationCommitment
+recovery-surface-023	struct DurableValidateCompletionAuthority
+recovery-surface-023	lifecycle_key: LifecycleKey
+recovery-surface-023	lifecycle_stage: LifecycleStage
+recovery-surface-023	struct PublishedValidated
+recovery-surface-023	struct PublishedRejected
+recovery-surface-023	struct DeferredDurableValidateDispatch
+recovery-surface-023	dispatch: ExecutedDurableValidateDispatch
+recovery-surface-023	enum DurableValidateCompletionPublication
+recovery-surface-023	#[allow(variant_size_differences, clippy::large_enum_variant)]
+recovery-surface-023	struct PreparedExecutedDurableValidateCompletion<'a>
+recovery-surface-023	struct StagedDurableValidateCompletion<'a>
+recovery-surface-023	request: Option<DetachedDurableValidateExecution>
+recovery-surface-023	wake: Option<DurableValidateWakeAuthority>
+recovery-surface-024	pub(super) struct DeferredDurableValidateDispatch
+recovery-surface-024	pub(super) struct PreparedExecutedDurableValidateCompletion<'a>
+recovery-surface-024	pub(super) struct StagedDurableValidateCompletion<'a>
+recovery-surface-025	EffectWorkId
+recovery-surface-025	BodyValidationTask
+recovery-surface-025	RuntimeEffectOwnership
+recovery-surface-025	RuntimeLifecycleOrdinalSource
+recovery-surface-025	SchedulerRank
+recovery-surface-025	TurnPlan
+recovery-surface-026	pub(super) fn stage_executable_carrier
+recovery-surface-026	ConcreteLifecycleWorkKind::DurableValidateBody(incumbent)
+recovery-surface-026	ConcreteLifecycleWorkKind::DurableValidateCompletion(completion)
+recovery-surface-026	impl Drop for StagedDurableValidateCompletion<'_>
+recovery-surface-026	drop(self.restore())
+recovery-surface-026	pub(super) fn missing_reference
+recovery-surface-027	.get(
+recovery-surface-027	.insert(
+recovery-surface-027	.remove(
+recovery-surface-027	expect(
+recovery-surface-027	assert
+recovery-surface-027	panic!
+recovery-surface-027	?;
+recovery-surface-027	Result<
+recovery-surface-028	EffectWorkId
+recovery-surface-028	BodyValidationTask
+recovery-surface-028	RuntimeLifecycleOrdinalSource
+recovery-surface-028	SchedulerRank
+recovery-surface-028	LeaseId(
+recovery-surface-028	next_lease
+recovery-surface-028	replace_before_publication
+recovery-surface-028	enqueue_
+recovery-surface-028	persist_durable_projection
+recovery-surface-028	into_parts
+recovery-surface-028	pub(super) fn new(
+recovery-surface-029	EffectWorkId
+recovery-surface-029	BodyValidationTask
+recovery-surface-029	RuntimeLifecycleOrdinalSource
+recovery-surface-029	SchedulerRank
+recovery-surface-029	LeaseId(
+recovery-surface-029	next_lease
+recovery-surface-029	enqueue_
+recovery-surface-029	persist_durable_projection
+recovery-surface-029	ledger_store.
+recovery-surface-029	replace_before_publication
+recovery-surface-030	record.key == authority.lifecycle_key()
+recovery-surface-030	record.stage == authority.lifecycle_stage()
+recovery-surface-030	record.episode.frozen_predecessors.is_empty()
+recovery-surface-030	episode_authority.universe_for(record.key)
+recovery-surface-030	episode_authority.admits_slots(
+recovery-surface-030	filter(|candidate| candidate.ordinal == record.ordinal)
+recovery-surface-030	filter(|candidate| candidate.key == record.key)
+recovery-surface-030	filter(|ordinal| **ordinal == record.ordinal)
+recovery-surface-030	filter(|owner| **owner == record.owner)
+recovery-surface-030	durable_validate_payload_is_exact(record.key, metadata.payload)
+recovery-surface-030	authority.matches_durable_payload(metadata.payload)
+recovery-surface-031	receipt.request_hash()
+recovery-surface-031	receipt.response_hash()
+recovery-surface-031	durable_body.context_id()
+recovery-surface-031	durable_body.round()
+recovery-surface-031	durable_body.subject()
+recovery-surface-031	durable_body.manifest_hash()
+recovery-surface-031	fetch_effect_matches_manifest
+recovery-surface-032	AdapterEffect
+recovery-surface-032	ValidatedBodyReceipt
+recovery-surface-032	PendingRuntimeEffectBinding
+recovery-surface-032	ConcreteWorkAddress
+recovery-surface-032	LifecycleDigest
+recovery-surface-032	pub demand:
+recovery-surface-032	pub dispatch_key:
+recovery-surface-033	exact_single_record_slot(record, LifecycleWorkClass::Apply.capacity_class())
+recovery-surface-033	record.key.phase() != LifecyclePhase::Apply
+recovery-surface-033	record.stage.kind() != LifecycleStageKind::ApplyDecision
+recovery-surface-033	.filter(|candidate| candidate.ordinal == ordinal)
+recovery-surface-033	metadata.continuation != super::schema::DurableContinuation::None
+recovery-surface-033	ConcreteLifecycleWorkKind::DurableRecoveredDecisionApply(apply)
+recovery-surface-033	apply.matches_current_ready_record(address, digest, coordinator)
+recovery-surface-033	ReadyRecoveredDecisionApplyDemand::BoundedIo
+recovery-surface-034	apply.matches_claimed_record(address, digest, coordinator, lease)
+recovery-surface-034	apply.dispatch_key.is_some()
+recovery-surface-034	RecoveredDecisionApplyDispatchIdentityV1::new(
+recovery-surface-034	.project_recovered_apply_task(identity)
+recovery-surface-034	PreparedRecoveredDecisionApplyDispatch
+recovery-surface-035	into_pair(
+recovery-surface-035	validated_receipt(
+recovery-surface-035	apply_effect(
+recovery-surface-035	PendingRuntimeEffectBinding
+recovery-surface-035	EffectWorkId
+recovery-surface-036	exactly_matches_validated_receipt
+recovery-surface-036	exactly_binds_adapter_effect
+recovery-surface-036	certificate.execution_commitment
+recovery-surface-036	self.validated_receipt.execution_commitment()
+recovery-surface-037	into_pair(
+recovery-surface-037	take_for_lease(
+recovery-surface-037	validated_receipt(
+recovery-surface-037	apply_effect(
+recovery-surface-038	self.exact_body_binding()
+recovery-surface-038	key.matches_carrier(self.context, self.installed_digest())
+recovery-surface-038	completion.subject()
+recovery-surface-038	completion.certificate()
+recovery-surface-038	completion.validated_receipt()
+recovery-surface-038	artifact.validate()
+recovery-surface-038	receipt.artifact_hash() != HashOf::new(artifact)
+recovery-surface-039	coordinator.active_lease.as_ref() != Some(lease)
+recovery-surface-039	apply.matches_claimed_record(address, digest, coordinator, lease)
+recovery-surface-039	apply.dispatch_key != Some(dispatch_key)
+recovery-surface-039	dispatch_key.matches(coordinator.active_context, address, digest)
+recovery-surface-039	RecoveredDecisionApplyCompletionProjectionPermit::new()
+recovery-surface-039	.project_recovered_apply_completion(
+recovery-surface-040	let exact_current =
+recovery-surface-040	let mut expected = current.stage_durable_transaction()
+recovery-surface-040	expected.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)
+recovery-surface-040	expected.records == staged.records
+recovery-surface-040	expected.key_index == staged.key_index
+recovery-surface-040	expected.owner_index == staged.owner_index
+recovery-surface-040	expected.ready_index == staged.ready_index
+recovery-surface-040	expected.durable_records == staged.durable_records
+recovery-surface-040	expected.capacity_used == staged.capacity_used
+recovery-surface-040	expected.producer_debts == staged.producer_debts
+recovery-surface-040	match publish()
+recovery-surface-040	.remove(&prepared.address)
+recovery-surface-041	let mut next_registry = self.registry.clone()
+recovery-surface-041	let mut next_reducer = self.reducer.clone()
+recovery-surface-041	reducer::Event::ApplicationCompleted
+recovery-surface-041	outcome.disposition() != reducer::StepDisposition::Applied
+recovery-surface-041	!outcome.effects().is_empty()
+recovery-surface-041	self.pending_persistence_id.is_some()
+recovery-surface-041	!self.deferred_completions.is_empty()
+recovery-surface-041	!self.deferred_progress_inputs.is_empty()
+recovery-surface-041	!self.deferred_inputs.is_empty()
+recovery-surface-041	!next_reducer.ready_to_finish()
+recovery-surface-041	core::mem::swap(&mut self.reducer, &mut next_reducer)
+recovery-surface-041	let committed_status = self.status()
+recovery-surface-041	self.last_progress = prior_last_progress
+recovery-surface-042	drain_recovered_decision_apply_completion()
+recovery-surface-042	RecoveredDecisionApplyWorkerResultV1::Deferred { task, reference }
+recovery-surface-042	completion.authorizes_sidecar_owner(services, lane_work)
+recovery-surface-042	sidecar.register(lane_work)
+recovery-surface-042	MergeSidecarDeferralDisposition::Fetching
+recovery-surface-042	MergeSidecarDeferralDisposition::RetryLater
+recovery-surface-042	RecoveredDecisionApplyWorkerResultV1::Applied(applied)
+recovery-surface-042	prepare_recovered_decision_apply_terminal_transition(
+recovery-surface-042	executor.prepare_recovered_decision_apply_completion(authority)
+recovery-surface-042	staged.reduce_settle_turn(lease.clone(), super::TurnOutcome::Advanced, None)
+recovery-surface-042	publish_recovered_decision_apply_terminal_transition(
+recovery-surface-042	persist_exact_staged_successor(&staged)
+recovery-surface-042	owner.coordinator = staged
+recovery-surface-042	adapter.commit_after_durable_settlement()
+recovery-surface-042	executor.commit_recovered_decision_apply_finality(finality)
+recovery-surface-042	completion.acknowledge_after_owner_settlement()
+recovery-surface-042	status::set_v2_status(status)
+recovery-surface-043	authorizes_sidecar_owner(&self.services, lane_work)
+recovery-surface-043	deferred.sidecar.register(lane_work)
+recovery-surface-043	dispatch_next_recovered_apply_sidecar_request(
+recovery-surface-043	deferred.retry_after_available()
+recovery-surface-044	let Some(next) = self.next_effect()
+recovery-surface-044	CertifiedMergeSidecarMessage::Request(request)
+recovery-surface-044	request.request_id != request.canonical_request_id()
+recovery-surface-044	request.entry_hash != reference.entry_hash
+recovery-surface-044	request.reference_digest != certified_merge_reference_digest(reference)
+recovery-surface-044	.can_retain_lane_work_effect(&next)
+recovery-surface-044	let Some(drained) = self.drain_effects(1).pop()
+recovery-surface-044	ExactFanoutOwnership::SourceRetained
+recovery-surface-044	self.requeue_effect(
+recovery-surface-045	complete_application(
+recovery-surface-045	EffectWorkId
+recovery-surface-045	RuntimeEffectOwnership
+recovery-surface-045	drain_completions(

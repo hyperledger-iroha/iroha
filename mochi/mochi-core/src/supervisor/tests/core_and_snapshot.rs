@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! mochi_snapshot_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 struct EnvVarGuard {
     key: &'static str,
 }
@@ -195,35 +208,20 @@ exit 1
 
 #[test]
 fn snapshot_label_sanitization_behaves() {
-    assert_eq!(
-        sanitize_snapshot_label("My First Snapshot!").as_deref(),
-        Some("my-first-snapshot")
-    );
-    assert_eq!(
-        sanitize_snapshot_label("weird__Label!!").as_deref(),
-        Some("weird-label")
-    );
+    mochi_snapshot_exact_check!(eq => sanitize_snapshot_label("My First Snapshot!").as_deref(), Some("my-first-snapshot"));
+    mochi_snapshot_exact_check!(eq => sanitize_snapshot_label("weird__Label!!").as_deref(), Some("weird-label"));
     assert!(sanitize_snapshot_label("%%%").is_none());
 }
 
 #[test]
 fn snapshot_label_collapses_separators_and_clamps_length() {
     let label = "___  noisy--Label...with__mixed---separators   ";
-    assert_eq!(
-        sanitize_snapshot_label(label).as_deref(),
-        Some("noisy-label-with-mixed-separators")
-    );
+    mochi_snapshot_exact_check!(eq => sanitize_snapshot_label(label).as_deref(), Some("noisy-label-with-mixed-separators"));
 
     let long_label = "PREFIX".repeat(20);
     let sanitized = sanitize_snapshot_label(&long_label).expect("sanitized output");
-    assert!(
-        sanitized.len() <= SNAPSHOT_LABEL_MAX_LEN,
-        "sanitized label should be clamped"
-    );
-    assert!(
-        sanitized.starts_with("prefixprefixprefix"),
-        "sanitized label should keep leading alphas in lower-case"
-    );
+    mochi_snapshot_exact_check!(bool => sanitized.len() <= SNAPSHOT_LABEL_MAX_LEN, "sanitized label should be clamped");
+    mochi_snapshot_exact_check!(bool => sanitized.starts_with("prefixprefixprefix"), "sanitized label should keep leading alphas in lower-case");
 }
 
 #[test]
@@ -303,18 +301,9 @@ fn compatibility_summary_includes_profile_and_fingerprint() {
     };
 
     let summary = report.summary_line();
-    assert!(
-        summary.contains("chain test-chain"),
-        "summary should include chain id: {summary}"
-    );
-    assert!(
-        summary.contains("profile iroha3-dev"),
-        "summary should include profile slug: {summary}"
-    );
-    assert!(
-        summary.contains("fingerprint fp123"),
-        "summary should include verify fingerprint: {summary}"
-    );
+    mochi_snapshot_exact_check!(bool => summary.contains("chain test-chain"), "summary should include chain id: {summary}");
+    mochi_snapshot_exact_check!(bool => summary.contains("profile iroha3-dev"), "summary should include profile slug: {summary}");
+    mochi_snapshot_exact_check!(bool => summary.contains("fingerprint fp123"), "summary should include verify fingerprint: {summary}");
 }
 
 struct KagamiStub {
@@ -694,34 +683,17 @@ fn binary_paths_auto_builds_when_enabled() {
         .probe_versions()
         .expect("probe versions should succeed");
     assert_eq!(versions.len(), 3);
-    assert!(
-        versions
-            .iter()
-            .all(|info| info.build_line == BuildLine::Iroha3),
-        "auto-built binaries should report iroha3 build-line"
-    );
+    mochi_snapshot_exact_check!(bool => versions .iter() .all(|info| info.build_line == BuildLine::Iroha3), "auto-built binaries should report iroha3 build-line");
 
     let log = fs::read_to_string(&cargo_log).expect("read cargo log");
-    assert!(
-        log.lines()
-            .any(|line| line == "build -p irohad --bin iroha3d"),
-        "daemon build must select only the iroha3d target: {log}"
-    );
-    assert_eq!(
-        log.lines().count(),
-        3,
-        "expected one cargo invocation per binary build"
-    );
+    mochi_snapshot_exact_check!(bool => log.lines() .any(|line| line == "build -p irohad --bin iroha3d"), "daemon build must select only the iroha3d target: {log}");
+    mochi_snapshot_exact_check!(eq => log.lines().count(), 3, "expected one cargo invocation per binary build");
 
     let _ = binaries
         .probe_versions()
         .expect("second probe should succeed");
     let log = fs::read_to_string(&cargo_log).expect("read cargo log");
-    assert_eq!(
-        log.lines().count(),
-        3,
-        "second probe should not trigger additional cargo builds"
-    );
+    mochi_snapshot_exact_check!(eq => log.lines().count(), 3, "second probe should not trigger additional cargo builds");
 }
 
 #[cfg(unix)]
@@ -752,10 +724,7 @@ fn binary_paths_auto_build_failure_surfaces_error() {
     match err {
         SupervisorError::BinaryUnavailable { binary, message } => {
             assert_eq!(binary, "iroha3d");
-            assert!(
-                message.contains("cargo build"),
-                "expected cargo build context, got `{message}`"
-            );
+            mochi_snapshot_exact_check!(bool => message.contains("cargo build"), "expected cargo build context, got `{message}`");
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -793,10 +762,7 @@ fn binary_paths_resolve_iroha_cli_alias_without_building() {
     binaries.iroha_cli_auto = true;
     binaries.iroha_cli_source = BinarySource::AutoDefault;
 
-    assert_eq!(
-        resolve_name_on_path(OsStr::new("iroha")).as_deref(),
-        Some(iroha_stub.as_path())
-    );
+    mochi_snapshot_exact_check!(eq => resolve_name_on_path(OsStr::new("iroha")).as_deref(), Some(iroha_stub.as_path()));
     let (alias_path, alias_source) =
         resolve_iroha_cli_alias().expect("iroha alias should be discoverable");
     assert_eq!(alias_path, iroha_stub);
@@ -863,33 +829,16 @@ fn builder_creates_peer_configs() {
         .expect("validated genesis hash yields an exact network id");
     let mut transport_public_keys = HashSet::new();
     for peer in supervisor.peers() {
-        assert_eq!(
-            peer.torii_client()
-                .expect("managed config yields a network-bound Torii client")
-                .network_id(),
-            Some(network_id)
-        );
+        mochi_snapshot_exact_check!(eq => peer.torii_client() .expect("managed config yields a network-bound Torii client") .network_id(), Some(network_id));
         KeyPair::new(
             peer.spec.keys.soranet_transport_public_key.clone(),
             peer.spec.keys.soranet_transport_private_key.0.clone(),
         )
         .expect("Mochi transport public/private key pair must match");
-        assert_eq!(
-            peer.spec.keys.soranet_transport_public_key.algorithm(),
-            Algorithm::Ed25519
-        );
-        assert_ne!(
-            peer.spec.keys.soranet_transport_public_key, peer.spec.keys.public_key,
-            "transport and consensus signing identities must differ"
-        );
-        assert_ne!(
-            peer.spec.keys.soranet_transport_public_key, peer.spec.keys.identity_public_key,
-            "transport and streaming identities must differ"
-        );
-        assert!(
-            transport_public_keys.insert(peer.spec.keys.soranet_transport_public_key.clone()),
-            "Mochi peers must not share a transport identity"
-        );
+        mochi_snapshot_exact_check!(eq => peer.spec.keys.soranet_transport_public_key.algorithm(), Algorithm::Ed25519);
+        mochi_snapshot_exact_check!(ne => peer.spec.keys.soranet_transport_public_key, peer.spec.keys.public_key, "transport and consensus signing identities must differ");
+        mochi_snapshot_exact_check!(ne => peer.spec.keys.soranet_transport_public_key, peer.spec.keys.identity_public_key, "transport and streaming identities must differ");
+        mochi_snapshot_exact_check!(bool => transport_public_keys.insert(peer.spec.keys.soranet_transport_public_key.clone()), "Mochi peers must not share a transport identity");
     }
 
     #[cfg(unix)]
@@ -915,160 +864,30 @@ fn builder_creates_peer_configs() {
         .expect("public addr literal")
         .to_literal();
 
-    assert_eq!(
-        value.get("chain").and_then(toml::Value::as_str),
-        Some("test-chain")
-    );
-    assert_eq!(
-        value
-            .get("soranet_transport_public_key")
-            .and_then(toml::Value::as_str),
-        Some(
-            peer.spec
-                .keys
-                .soranet_transport_public_key
-                .to_string()
-                .as_str()
-        )
-    );
-    assert_eq!(
-        value
-            .get("soranet_transport_private_key")
-            .and_then(toml::Value::as_str),
-        Some(
-            peer.spec
-                .keys
-                .soranet_transport_private_key
-                .to_string()
-                .as_str()
-        )
-    );
-    assert_eq!(
-        value
-            .get("genesis")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("expected_hash"))
-            .and_then(toml::Value::as_str),
-        Some("hash:0000000000000000000000000000000000000000000000000000000000000001#C50E")
-    );
+    mochi_snapshot_exact_check!(eq => value.get("chain").and_then(toml::Value::as_str), Some("test-chain"));
+    mochi_snapshot_exact_check!(eq => value .get("soranet_transport_public_key") .and_then(toml::Value::as_str), Some( peer.spec .keys .soranet_transport_public_key .to_string() .as_str() ));
+    mochi_snapshot_exact_check!(eq => value .get("soranet_transport_private_key") .and_then(toml::Value::as_str), Some( peer.spec .keys .soranet_transport_private_key .to_string() .as_str() ));
+    mochi_snapshot_exact_check!(eq => value .get("genesis") .and_then(toml::Value::as_table) .and_then(|table| table.get("expected_hash")) .and_then(toml::Value::as_str), Some("hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"));
     assert!(!contents.contains(GENESIS_EXPECTED_HASH_PLACEHOLDER));
-    assert!(
-        value
-            .get("sumeragi")
-            .and_then(toml::Value::as_table)
-            .is_none_or(|table| !table.contains_key("consensus_mode")),
-        "consensus mode is signed-genesis state, not a mutable peer setting"
-    );
-    assert_eq!(
-        value
-            .get("confidential")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("enabled"))
-            .and_then(toml::Value::as_bool),
-        Some(true)
-    );
-    assert!(
-        value
-            .get("settlement")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("offline"))
-            .is_none(),
-        "offline protocol support is universal and must not be represented as a Mochi opt-in"
-    );
-    assert_eq!(
-        value
-            .get("torii")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("address"))
-            .and_then(toml::Value::as_str),
-        Some(expected_torii.as_str())
-    );
-    assert_eq!(
-        value
-            .get("torii")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("mcp"))
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("enabled"))
-            .and_then(toml::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        value
-            .get("torii")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("transport"))
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("norito_rpc"))
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("enabled"))
-            .and_then(toml::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        value
-            .get("torii")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("transport"))
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("norito_rpc"))
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("stage"))
-            .and_then(toml::Value::as_str),
-        Some(LOCAL_NORITO_RPC_STAGE)
-    );
-    assert_eq!(
-        value
-            .get("network")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("public_address"))
-            .and_then(toml::Value::as_str),
-        Some(expected_public.as_str())
-    );
+    mochi_snapshot_exact_check!(bool => value .get("sumeragi") .and_then(toml::Value::as_table) .is_none_or(|table| !table.contains_key("consensus_mode")), "consensus mode is signed-genesis state, not a mutable peer setting");
+    mochi_snapshot_exact_check!(eq => value .get("confidential") .and_then(toml::Value::as_table) .and_then(|table| table.get("enabled")) .and_then(toml::Value::as_bool), Some(true));
+    mochi_snapshot_exact_check!(bool => value .get("settlement") .and_then(toml::Value::as_table) .and_then(|table| table.get("offline")) .is_none(), "offline protocol support is universal and must not be represented as a Mochi opt-in");
+    mochi_snapshot_exact_check!(eq => value .get("torii") .and_then(toml::Value::as_table) .and_then(|table| table.get("address")) .and_then(toml::Value::as_str), Some(expected_torii.as_str()));
+    mochi_snapshot_exact_check!(eq => value .get("torii") .and_then(toml::Value::as_table) .and_then(|table| table.get("mcp")) .and_then(toml::Value::as_table) .and_then(|table| table.get("enabled")) .and_then(toml::Value::as_bool), Some(true));
+    mochi_snapshot_exact_check!(eq => value .get("torii") .and_then(toml::Value::as_table) .and_then(|table| table.get("transport")) .and_then(toml::Value::as_table) .and_then(|table| table.get("norito_rpc")) .and_then(toml::Value::as_table) .and_then(|table| table.get("enabled")) .and_then(toml::Value::as_bool), Some(true));
+    mochi_snapshot_exact_check!(eq => value .get("torii") .and_then(toml::Value::as_table) .and_then(|table| table.get("transport")) .and_then(toml::Value::as_table) .and_then(|table| table.get("norito_rpc")) .and_then(toml::Value::as_table) .and_then(|table| table.get("stage")) .and_then(toml::Value::as_str), Some(LOCAL_NORITO_RPC_STAGE));
+    mochi_snapshot_exact_check!(eq => value .get("network") .and_then(toml::Value::as_table) .and_then(|table| table.get("public_address")) .and_then(toml::Value::as_str), Some(expected_public.as_str()));
     let expected_kura = peer.storage_dir().join("kura");
     let expected_snapshot = peer.storage_dir().join("snapshot");
     let expected_torii_data = peer.storage_dir().join("torii");
     assert_eq!(peer.kura_store_dir(), expected_kura);
-    assert_eq!(
-        value
-            .get("kura")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("store_dir"))
-            .and_then(toml::Value::as_str),
-        Some(expected_kura.to_string_lossy().as_ref())
-    );
-    assert_eq!(
-        value
-            .get("snapshot")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("store_dir"))
-            .and_then(toml::Value::as_str),
-        Some(expected_snapshot.to_string_lossy().as_ref())
-    );
-    assert_eq!(
-        value
-            .get("torii")
-            .and_then(toml::Value::as_table)
-            .and_then(|table| table.get("data_dir"))
-            .and_then(toml::Value::as_str),
-        Some(expected_torii_data.to_string_lossy().as_ref())
-    );
-    assert!(
-        !expected_kura.exists(),
-        "Mochi must leave a new Kura root absent so Kura can establish its authenticated catalog"
-    );
+    mochi_snapshot_exact_check!(eq => value .get("kura") .and_then(toml::Value::as_table) .and_then(|table| table.get("store_dir")) .and_then(toml::Value::as_str), Some(expected_kura.to_string_lossy().as_ref()));
+    mochi_snapshot_exact_check!(eq => value .get("snapshot") .and_then(toml::Value::as_table) .and_then(|table| table.get("store_dir")) .and_then(toml::Value::as_str), Some(expected_snapshot.to_string_lossy().as_ref()));
+    mochi_snapshot_exact_check!(eq => value .get("torii") .and_then(toml::Value::as_table) .and_then(|table| table.get("data_dir")) .and_then(toml::Value::as_str), Some(expected_torii_data.to_string_lossy().as_ref()));
+    mochi_snapshot_exact_check!(bool => !expected_kura.exists(), "Mochi must leave a new Kura root absent so Kura can establish its authenticated catalog");
     let snapshot_generations = expected_snapshot.join(SNAPSHOT_GENERATIONS_DIR_NAME);
-    assert!(
-        snapshot_generations.is_dir(),
-        "an explicit snapshot root must contain its authenticated generations directory"
-    );
-    assert!(
-        fs::read_dir(snapshot_generations)
-            .expect("snapshot generations directory")
-            .next()
-            .is_none(),
-        "new snapshot generations directory should be empty"
-    );
+    mochi_snapshot_exact_check!(bool => snapshot_generations.is_dir(), "an explicit snapshot root must contain its authenticated generations directory");
+    mochi_snapshot_exact_check!(bool => fs::read_dir(snapshot_generations) .expect("snapshot generations directory") .next() .is_none(), "new snapshot generations directory should be empty");
     let streaming = value
         .get("streaming")
         .and_then(toml::Value::as_table)
@@ -1081,18 +900,8 @@ fn builder_creates_peer_configs() {
         .get("identity_private_key")
         .and_then(toml::Value::as_str)
         .expect("identity private key");
-    assert!(
-        identity_public
-            .parse::<PublicKey>()
-            .expect("identity public key should parse")
-            .algorithm()
-            == Algorithm::Ed25519,
-        "expected Ed25519 identity public key, got {identity_public}"
-    );
-    assert!(
-        !identity_private.is_empty(),
-        "identity private key should be populated"
-    );
+    mochi_snapshot_exact_check!(bool => identity_public .parse::<PublicKey>() .expect("identity public key should parse") .algorithm() == Algorithm::Ed25519, "expected Ed25519 identity public key, got {identity_public}");
+    mochi_snapshot_exact_check!(bool => !identity_private.is_empty(), "identity private key should be populated");
 }
 
 #[test]
@@ -1118,10 +927,7 @@ fn builder_reserves_unique_ports_across_torii_and_p2p() {
                 .parse::<std::net::SocketAddr>()
                 .map(|socket| socket.port())
                 .expect("address contains a port");
-            assert!(
-                seen_ports.insert(port),
-                "port {port} should be unique across Torii and P2P assignments"
-            );
+            mochi_snapshot_exact_check!(bool => seen_ports.insert(port), "port {port} should be unique across Torii and P2P assignments");
         }
     }
 }
@@ -1168,14 +974,8 @@ fn relative_data_root_renders_cwd_independent_peer_paths() {
         .strip_prefix(&caller_cwd)
         .expect("fixture must be beneath caller cwd");
     assert!(relative_data_root.is_relative());
-    assert_eq!(
-        resolve_data_root(relative_data_root).expect("resolve relative data root"),
-        data_root.path()
-    );
-    assert_eq!(
-        resolve_data_root(data_root.path()).expect("preserve absolute data root"),
-        data_root.path()
-    );
+    mochi_snapshot_exact_check!(eq => resolve_data_root(relative_data_root).expect("resolve relative data root"), data_root.path());
+    mochi_snapshot_exact_check!(eq => resolve_data_root(data_root.path()).expect("preserve absolute data root"), data_root.path());
 
     let _stub = KagamiStub::install(data_root.path());
     let profile = NetworkProfile::from_preset(ProfilePreset::FourPeerBft);
@@ -1197,15 +997,7 @@ fn relative_data_root_renders_cwd_independent_peer_paths() {
         assert!(peer.config_path().is_absolute());
         assert!(peer.config_path().is_file());
         #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(peer.config_path())
-                .expect("peer config metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600,
-            "peer config contains private keys and must never be group/world-readable"
-        );
+        mochi_snapshot_exact_check!(eq => fs::metadata(peer.config_path()) .expect("peer config metadata") .permissions() .mode() & 0o777, 0o600, "peer config contains private keys and must never be group/world-readable");
         assert!(peer.log_path().is_absolute());
         let peer_cwd = peer
             .config_path()
@@ -1223,12 +1015,7 @@ fn relative_data_root_renders_cwd_independent_peer_paths() {
             assert!(file.is_absolute(), "{} must be absolute", file.display());
             let resolved = resolve_from_peer_cwd(peer_cwd, file);
             assert_eq!(resolved, file);
-            assert!(
-                resolved.is_file(),
-                "{} must remain readable from peer cwd {}",
-                resolved.display(),
-                peer_cwd.display()
-            );
+            mochi_snapshot_exact_check!(bool => resolved.is_file(), "{} must remain readable from peer cwd {}", resolved.display(), peer_cwd.display());
         }
         assert_eq!(genesis_file, supervisor.genesis_block_file());
         assert_eq!(genesis_manifest, supervisor.genesis_manifest());
@@ -1252,24 +1039,10 @@ fn relative_data_root_renders_cwd_independent_peer_paths() {
             ][..],
         ] {
             let state_path = configured_path(&config, keys);
-            assert!(
-                state_path.is_absolute(),
-                "{} must be absolute",
-                keys.join(".")
-            );
+            mochi_snapshot_exact_check!(bool => state_path.is_absolute(), "{} must be absolute", keys.join("."));
             assert_eq!(resolve_from_peer_cwd(peer_cwd, state_path), state_path);
-            assert!(
-                state_path.starts_with(peer.storage_dir()),
-                "{} must remain inside mutable storage for {}",
-                state_path.display(),
-                peer.alias()
-            );
-            assert!(
-                !state_path.starts_with(peer_cwd),
-                "mutable state {} must remain outside immutable config generation {}",
-                state_path.display(),
-                peer_cwd.display()
-            );
+            mochi_snapshot_exact_check!(bool => state_path.starts_with(peer.storage_dir()), "{} must remain inside mutable storage for {}", state_path.display(), peer.alias());
+            mochi_snapshot_exact_check!(bool => !state_path.starts_with(peer_cwd), "mutable state {} must remain outside immutable config generation {}", state_path.display(), peer_cwd.display());
         }
     }
 }
@@ -1329,45 +1102,22 @@ fn multi_peer_configs_bound_soranet_pow_for_local_full_mesh() {
             .and_then(|handshake| handshake.get("pow"))
             .and_then(toml::Value::as_table)
             .expect("multi-peer PoW override");
-        assert_eq!(
-            pow.get("ticket_ttl_secs").and_then(toml::Value::as_integer),
-            Some(LOCAL_MULTI_PEER_POW_TICKET_TTL_SECS),
-            "peer{index} must allow local full-mesh handshakes to finish"
-        );
-        assert_eq!(
-            pow.get("difficulty").and_then(toml::Value::as_integer),
-            Some(LOCAL_MULTI_PEER_POW_DIFFICULTY),
-            "peer{index} must bound local full-mesh hashcash work"
-        );
+        mochi_snapshot_exact_check!(eq => pow.get("ticket_ttl_secs").and_then(toml::Value::as_integer), Some(LOCAL_MULTI_PEER_POW_TICKET_TTL_SECS), "peer{index} must allow local full-mesh handshakes to finish");
+        mochi_snapshot_exact_check!(eq => pow.get("difficulty").and_then(toml::Value::as_integer), Some(LOCAL_MULTI_PEER_POW_DIFFICULTY), "peer{index} must bound local full-mesh hashcash work");
         let revocation_path = PathBuf::from(
             pow.get("revocation_store_path")
                 .and_then(toml::Value::as_str)
                 .expect("peer-local revocation ledger path"),
         );
-        assert!(
-            revocation_path.is_absolute(),
-            "peer{index} revocation ledger must not depend on the launcher cwd"
-        );
-        assert!(
-            revocation_paths.insert(revocation_path),
-            "peer{index} must own a unique revocation ledger lock"
-        );
+        mochi_snapshot_exact_check!(bool => revocation_path.is_absolute(), "peer{index} revocation ledger must not depend on the launcher cwd");
+        mochi_snapshot_exact_check!(bool => revocation_paths.insert(revocation_path), "peer{index} must own a unique revocation ledger lock");
         let puzzle = pow
             .get("puzzle")
             .and_then(toml::Value::as_table)
             .expect("multi-peer puzzle override");
-        assert_eq!(
-            puzzle.get("memory_kib").and_then(toml::Value::as_integer),
-            Some(LOCAL_MULTI_PEER_POW_PUZZLE_MEMORY_KIB)
-        );
-        assert_eq!(
-            puzzle.get("time_cost").and_then(toml::Value::as_integer),
-            Some(LOCAL_MULTI_PEER_POW_PUZZLE_TIME_COST)
-        );
-        assert_eq!(
-            puzzle.get("lanes").and_then(toml::Value::as_integer),
-            Some(LOCAL_MULTI_PEER_POW_PUZZLE_LANES)
-        );
+        mochi_snapshot_exact_check!(eq => puzzle.get("memory_kib").and_then(toml::Value::as_integer), Some(LOCAL_MULTI_PEER_POW_PUZZLE_MEMORY_KIB));
+        mochi_snapshot_exact_check!(eq => puzzle.get("time_cost").and_then(toml::Value::as_integer), Some(LOCAL_MULTI_PEER_POW_PUZZLE_TIME_COST));
+        mochi_snapshot_exact_check!(eq => puzzle.get("lanes").and_then(toml::Value::as_integer), Some(LOCAL_MULTI_PEER_POW_PUZZLE_LANES));
     }
     assert_eq!(revocation_paths.len(), 4);
 
@@ -1377,11 +1127,7 @@ fn multi_peer_configs_bound_soranet_pow_for_local_full_mesh() {
         .p2p_base_port(31000)
         .build()
         .expect("build historical profile alias");
-    assert_eq!(
-        legacy.peers().len(),
-        4,
-        "the historical profile name must still launch a safe committee"
-    );
+    mochi_snapshot_exact_check!(eq => legacy.peers().len(), 4, "the historical profile name must still launch a safe committee");
 }
 
 #[test]
@@ -1409,10 +1155,7 @@ fn custom_profile_supports_seven_peers_with_unique_ports() {
                 .parse::<std::net::SocketAddr>()
                 .map(|socket| socket.port())
                 .expect("address contains a port");
-            assert!(
-                seen_ports.insert(port),
-                "port {port} should be unique across Torii and P2P assignments"
-            );
+            mochi_snapshot_exact_check!(bool => seen_ports.insert(port), "port {port} should be unique across Torii and P2P assignments");
         }
     }
 
@@ -1433,10 +1176,7 @@ fn profile_preset_preserves_consensus_mode() {
         SupervisorBuilder::with_profile(profile).profile_preset(ProfilePreset::SinglePeer);
     assert_eq!(builder.profile().preset, Some(ProfilePreset::SinglePeer));
     assert_eq!(builder.profile().topology.peer_count, 4);
-    assert_eq!(
-        builder.profile().consensus_mode,
-        SumeragiConsensusMode::Npos
-    );
+    mochi_snapshot_exact_check!(eq => builder.profile().consensus_mode, SumeragiConsensusMode::Npos);
 }
 
 #[test]
@@ -1453,11 +1193,7 @@ fn build_rejects_genesis_profile_without_npos() {
     let err = builder
         .build()
         .expect_err("expected consensus mode mismatch");
-    assert!(
-        err.to_string()
-            .contains("genesis_profile requires consensus_mode npos"),
-        "unexpected error: {err}"
-    );
+    mochi_snapshot_exact_check!(bool => err.to_string() .contains("genesis_profile requires consensus_mode npos"), "unexpected error: {err}");
 }
 
 #[test]
@@ -1486,10 +1222,7 @@ fn genesis_includes_topology() {
             .map(|entries| !entries.is_empty())
             .unwrap_or(false)
     });
-    assert!(
-        contains_topology,
-        "genesis manifest should include topology transaction"
-    );
+    mochi_snapshot_exact_check!(bool => contains_topology, "genesis manifest should include topology transaction");
 }
 
 #[test]
@@ -1506,46 +1239,16 @@ fn genesis_generation_invokes_kagami() {
         .expect("build supervisor");
 
     let log = fs::read_to_string(stub.log_path()).expect("kagami invocation log");
-    assert!(
-        log.contains("genesis") && log.contains("generate"),
-        "expected kagami invocation to record subcommand, got `{log}`"
-    );
-    assert!(
-        log.contains("--genesis-public-key"),
-        "expected kagami invocation to record genesis public key argument"
-    );
-    assert!(
-        log.contains("--consensus-mode") && log.contains("permissioned"),
-        "expected permissioned consensus mode to be pinned for kagami: {log}"
-    );
-    assert!(
-        log.contains("genesis sign")
-            && log.contains("--config")
-            && log.contains("--bound-manifest-out")
-            && log.contains("--private-key-file"),
-        "expected config-bound kagami signing with persisted manifest metadata: {log}"
-    );
-    assert!(
-        !log.split_whitespace()
-            .any(|argument| argument == "--private-key"),
-        "the genesis private key must never be exposed on the kagami command line: {log}"
-    );
+    mochi_snapshot_exact_check!(bool => log.contains("genesis") && log.contains("generate"), "expected kagami invocation to record subcommand, got `{log}`");
+    mochi_snapshot_exact_check!(bool => log.contains("--genesis-public-key"), "expected kagami invocation to record genesis public key argument");
+    mochi_snapshot_exact_check!(bool => log.contains("--consensus-mode") && log.contains("permissioned"), "expected permissioned consensus mode to be pinned for kagami: {log}");
+    mochi_snapshot_exact_check!(bool => log.contains("genesis sign") && log.contains("--config") && log.contains("--bound-manifest-out") && log.contains("--private-key-file"), "expected config-bound kagami signing with persisted manifest metadata: {log}");
+    mochi_snapshot_exact_check!(bool => !log.split_whitespace() .any(|argument| argument == "--private-key"), "the genesis private key must never be exposed on the kagami command line: {log}");
     let genesis_dir = supervisor
         .genesis_manifest()
         .parent()
         .expect("genesis directory");
-    assert!(
-        fs::read_dir(genesis_dir)
-            .expect("read genesis directory")
-            .all(|entry| {
-                !entry
-                    .expect("genesis entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".mochi-genesis-signing-key-")
-            }),
-        "temporary genesis signing keys must be removed after kagami exits"
-    );
+    mochi_snapshot_exact_check!(bool => fs::read_dir(genesis_dir) .expect("read genesis directory") .all(|entry| { !entry .expect("genesis entry") .file_name() .to_string_lossy() .starts_with(".mochi-genesis-signing-key-") }), "temporary genesis signing keys must be removed after kagami exits");
 }
 
 #[test]
@@ -1574,12 +1277,7 @@ fn generated_genesis_binds_topology_specific_block_cadence() {
             .block_cadence_ms()
             .get();
 
-        assert_eq!(
-            actual_cadence_ms,
-            expected_cadence_ms,
-            "{} must sign the topology-appropriate local cadence",
-            preset.slug()
-        );
+        mochi_snapshot_exact_check!(eq => actual_cadence_ms, expected_cadence_ms, "{} must sign the topology-appropriate local cadence", preset.slug());
     }
 }
 
@@ -1593,10 +1291,7 @@ fn temporary_genesis_key_file_is_owner_only_and_removed_on_drop() {
     let path = key_file.path().to_path_buf();
     let metadata = fs::metadata(&path).expect("temporary key metadata");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    assert_eq!(
-        fs::read_to_string(&path).expect("read temporary key"),
-        format!("{}\n", ExposedPrivateKey(key_pair.private_key().clone()))
-    );
+    mochi_snapshot_exact_check!(eq => fs::read_to_string(&path).expect("read temporary key"), format!("{}\n", ExposedPrivateKey(key_pair.private_key().clone())));
 
     drop(key_file);
     assert!(!path.exists(), "temporary key should be removed on drop");
@@ -1613,13 +1308,7 @@ fn temporary_genesis_key_file_resolves_symlinked_directory_components() {
 
     let key_file = TemporaryGenesisKeyFile::create(&linked_genesis_dir, &KeyPair::random())
         .expect("create key through symlinked directory");
-    assert!(
-        key_file
-            .path()
-            .starts_with(fs::canonicalize(&real_genesis_dir).expect("canonical genesis dir")),
-        "private key path must contain no symlinked directory component: {}",
-        key_file.path().display()
-    );
+    mochi_snapshot_exact_check!(bool => key_file .path() .starts_with(fs::canonicalize(&real_genesis_dir).expect("canonical genesis dir")), "private key path must contain no symlinked directory component: {}", key_file.path().display());
 }
 
 #[test]
@@ -1639,21 +1328,10 @@ fn kagami_sign_failure_is_reported_and_removes_temporary_key() {
         Ok(_) => panic!("requested kagami sign failure should fail supervisor build"),
         Err(error) => error,
     };
-    assert!(
-        matches!(error, SupervisorError::KagamiInvocation(ref message) if message.contains("`kagami genesis sign`") && message.contains("exit status: 23") && message.contains("requested kagami sign failure")),
-        "unexpected signing failure: {error}"
-    );
+    mochi_snapshot_exact_check!(bool => matches!(error, SupervisorError::KagamiInvocation(ref message) if message.contains("`kagami genesis sign`") && message.contains("exit status: 23") && message.contains("requested kagami sign failure")), "unexpected signing failure: {error}");
     let mut files = Vec::new();
     collect_files_recursive(temp.path(), &mut files).expect("collect temporary files");
-    assert!(
-        files.iter().all(|path| {
-            !path.file_name().is_some_and(|name| {
-                name.to_string_lossy()
-                    .starts_with(".mochi-genesis-signing-key-")
-            })
-        }),
-        "temporary genesis signing key leaked after failure: {files:?}"
-    );
+    mochi_snapshot_exact_check!(bool => files.iter().all(|path| { !path.file_name().is_some_and(|name| { name.to_string_lossy() .starts_with(".mochi-genesis-signing-key-") }) }), "temporary genesis signing key leaked after failure: {files:?}");
 }
 
 #[test]
@@ -1674,18 +1352,9 @@ fn genesis_profile_and_seed_forward_to_kagami() {
         .expect("build supervisor");
 
     let log = fs::read_to_string(stub.log_path()).expect("kagami invocation log");
-    assert!(
-        log.contains("--profile") && log.contains("iroha3-dev"),
-        "profile should be forwarded to kagami: {log}"
-    );
-    assert!(
-        log.contains("--vrf-seed-hex") && log.contains(seed),
-        "vrf seed should be forwarded to kagami: {log}"
-    );
-    assert!(
-        log.contains("--consensus-mode") && log.contains("npos"),
-        "npos mode should be pinned when a genesis profile is used: {log}"
-    );
+    mochi_snapshot_exact_check!(bool => log.contains("--profile") && log.contains("iroha3-dev"), "profile should be forwarded to kagami: {log}");
+    mochi_snapshot_exact_check!(bool => log.contains("--vrf-seed-hex") && log.contains(seed), "vrf seed should be forwarded to kagami: {log}");
+    mochi_snapshot_exact_check!(bool => log.contains("--consensus-mode") && log.contains("npos"), "npos mode should be pinned when a genesis profile is used: {log}");
 }
 
 #[test]
@@ -1720,14 +1389,8 @@ fn peer_config_records_chain_and_fingerprint_header() {
     let expected_chain = format!("# mochi.chain_id = {}", supervisor.chain_id());
     let expected_fingerprint = format!("# mochi.consensus_fingerprint = {fingerprint}");
 
-    assert!(
-        config_text.contains(&expected_chain),
-        "config should record chain id header"
-    );
-    assert!(
-        config_text.contains(&expected_fingerprint),
-        "config should record consensus fingerprint header"
-    );
+    mochi_snapshot_exact_check!(bool => config_text.contains(&expected_chain), "config should record chain id header");
+    mochi_snapshot_exact_check!(bool => config_text.contains(&expected_fingerprint), "config should record consensus fingerprint header");
 }
 
 #[test]
@@ -1759,11 +1422,7 @@ fn readiness_smoke_plan_uses_primary_signer_and_unique_nonces() {
         let nonce = tx.nonce().expect("nonce present");
         let nonce_value = u32::from(nonce);
         assert!(nonces.insert(nonce_value), "nonce should be unique");
-        assert_eq!(
-            nonce_value,
-            (idx as u32) + 3,
-            "nonce should incorporate offset"
-        );
+        mochi_snapshot_exact_check!(eq => nonce_value, (idx as u32) + 3, "nonce should incorporate offset");
     }
 }
 
@@ -1803,60 +1462,29 @@ fn export_snapshot_captures_storage_and_metadata() {
         .export_snapshot(Some("Smoke Snapshot 2026"))
         .expect("export snapshot");
 
-    assert_eq!(
-        snapshot_root.file_name().unwrap(),
-        std::ffi::OsStr::new("smoke-snapshot-2026"),
-        "label should be sanitized before export"
-    );
+    mochi_snapshot_exact_check!(eq => snapshot_root.file_name().unwrap(), std::ffi::OsStr::new("smoke-snapshot-2026"), "label should be sanitized before export");
     assert!(snapshot_root.exists(), "snapshot directory should exist");
 
     let metadata_path = snapshot_root.join("metadata.json");
     let metadata_bytes = fs::read(&metadata_path).expect("read metadata");
     let metadata: Value =
         norito::json::from_slice(&metadata_bytes).expect("parse snapshot metadata");
-    assert_eq!(
-        metadata
-            .get("chain_id")
-            .and_then(Value::as_str)
-            .expect("chain id present"),
-        supervisor.chain_id()
-    );
-    assert_eq!(
-        metadata
-            .get("peer_count")
-            .and_then(Value::as_u64)
-            .expect("peer count present"),
-        peer_aliases.len() as u64
-    );
-    assert!(
-        metadata.get("created_at_ms").is_some(),
-        "metadata should include creation timestamp"
-    );
-    assert_eq!(
-        metadata.get("storage_layout").and_then(Value::as_str),
-        Some(SNAPSHOT_STORAGE_LAYOUT),
-        "metadata should pin the Kura subdirectory layout"
-    );
+    mochi_snapshot_exact_check!(eq => metadata .get("chain_id") .and_then(Value::as_str) .expect("chain id present"), supervisor.chain_id());
+    mochi_snapshot_exact_check!(eq => metadata .get("peer_count") .and_then(Value::as_u64) .expect("peer count present"), peer_aliases.len() as u64);
+    mochi_snapshot_exact_check!(bool => metadata.get("created_at_ms").is_some(), "metadata should include creation timestamp");
+    mochi_snapshot_exact_check!(eq => metadata.get("storage_layout").and_then(Value::as_str), Some(SNAPSHOT_STORAGE_LAYOUT), "metadata should pin the Kura subdirectory layout");
     let genesis_hash = metadata
         .get("genesis_hash")
         .and_then(Value::as_str)
         .expect("genesis hash present");
     let actual_genesis_hash =
         Hash::new(fs::read(supervisor.genesis_manifest()).expect("read genesis"));
-    assert_eq!(
-        genesis_hash,
-        actual_genesis_hash.to_string(),
-        "metadata should record the current genesis hash"
-    );
+    mochi_snapshot_exact_check!(eq => genesis_hash, actual_genesis_hash.to_string(), "metadata should record the current genesis hash");
     let kura_hashes = metadata
         .get("kura_hashes")
         .and_then(Value::as_object)
         .expect("kura hashes map present");
-    assert_eq!(
-        kura_hashes.len(),
-        peer_aliases.len(),
-        "kura hashes should track every peer"
-    );
+    mochi_snapshot_exact_check!(eq => kura_hashes.len(), peer_aliases.len(), "kura hashes should track every peer");
 
     for (idx, alias) in peer_aliases.iter().enumerate() {
         let alias_root = snapshot_root.join("peers").join(alias);
@@ -1870,20 +1498,9 @@ fn export_snapshot_captures_storage_and_metadata() {
         let config_copy = alias_root.join("config.toml");
         let log_copy = alias_root.join("latest.log");
 
-        assert_eq!(
-            fs::read(&storage_copy).expect("storage copy should exist"),
-            expected_storage[idx].as_slice(),
-            "storage sentinel should be copied for peer {alias}"
-        );
-        assert_eq!(
-            fs::read(&snapshot_copy).expect("snapshot copy should exist"),
-            b"snapshot-marker",
-            "snapshot marker should be copied for peer {alias}"
-        );
-        assert!(
-            config_copy.exists(),
-            "config should be exported for peer {alias}"
-        );
+        mochi_snapshot_exact_check!(eq => fs::read(&storage_copy).expect("storage copy should exist"), expected_storage[idx].as_slice(), "storage sentinel should be copied for peer {alias}");
+        mochi_snapshot_exact_check!(eq => fs::read(&snapshot_copy).expect("snapshot copy should exist"), b"snapshot-marker", "snapshot marker should be copied for peer {alias}");
+        mochi_snapshot_exact_check!(bool => config_copy.exists(), "config should be exported for peer {alias}");
         assert!(log_copy.exists(), "log should be exported for peer {alias}");
         let expected_hash =
             hash_directory(&alias_root.join("storage")).expect("hash copied storage");
@@ -1891,23 +1508,13 @@ fn export_snapshot_captures_storage_and_metadata() {
             .get(alias)
             .and_then(Value::as_str)
             .expect("kura hash entry present");
-        assert_eq!(
-            recorded_hash,
-            expected_hash.to_string(),
-            "kura hash should match exported storage contents"
-        );
+        mochi_snapshot_exact_check!(eq => recorded_hash, expected_hash.to_string(), "kura hash should match exported storage contents");
     }
 
     let genesis_copy = snapshot_root.join("genesis").join(GENESIS_FILE_NAME);
     let signed_genesis_copy = snapshot_root.join("genesis").join(GENESIS_SIGNED_FILE_NAME);
-    assert!(
-        genesis_copy.exists(),
-        "snapshot should include the current genesis manifest"
-    );
-    assert!(
-        signed_genesis_copy.exists(),
-        "snapshot should include the signed genesis wire file"
-    );
+    mochi_snapshot_exact_check!(bool => genesis_copy.exists(), "snapshot should include the current genesis manifest");
+    mochi_snapshot_exact_check!(bool => signed_genesis_copy.exists(), "snapshot should include the signed genesis wire file");
 }
 
 #[test]
@@ -1942,10 +1549,7 @@ fn snapshot_export_and_restore_hold_shared_selection_lease() {
             assert!(matches!(error, SupervisorError::GenerationLocked { .. }));
         })
         .expect("restore snapshot under lease");
-    assert_eq!(
-        fs::read(storage.join("lease-marker")).expect("read restored marker"),
-        b"snapshot"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(storage.join("lease-marker")).expect("read restored marker"), b"snapshot");
     GenerationTransaction::begin_replacing(&root, expected)
         .expect("writer succeeds after snapshot operation releases its lease");
 }
@@ -2017,10 +1621,7 @@ fn export_snapshot_failure_restores_full_running_set() {
         .export_snapshot(Some("Duplicate Snapshot"))
         .expect_err("duplicate snapshot must fail after peers stop");
     assert!(matches!(error, SupervisorError::SnapshotExists { .. }));
-    assert!(
-        supervisor.peers()[0].is_running(),
-        "full running set must be restored on export failure"
-    );
+    mochi_snapshot_exact_check!(bool => supervisor.peers()[0].is_running(), "full running set must be restored on export failure");
     supervisor.stop_all().expect("stop restored peer");
 }
 
@@ -2098,10 +1699,7 @@ fn export_snapshot_preserves_multilane_catalog_and_ports() {
         .iter()
         .map(|peer| peer.peer_id())
         .collect();
-    assert_eq!(
-        actual_peer_ids, expected_peer_ids,
-        "snapshot genesis should preserve topology"
-    );
+    mochi_snapshot_exact_check!(eq => actual_peer_ids, expected_peer_ids, "snapshot genesis should preserve topology");
 
     let peers_root = snapshot_root.join("peers");
     let mut seen_ports = HashSet::new();
@@ -2130,10 +1728,7 @@ fn export_snapshot_preserves_multilane_catalog_and_ports() {
                 .parse::<iroha_primitives::addr::SocketAddr>()
                 .map(|socket| socket.port())
                 .expect("address contains a port");
-            assert!(
-                seen_ports.insert(port),
-                "port {port} should be unique across exported configs"
-            );
+            mochi_snapshot_exact_check!(bool => seen_ports.insert(port), "port {port} should be unique across exported configs");
         }
 
         let genesis_file = value
@@ -2148,60 +1743,30 @@ fn export_snapshot_preserves_multilane_catalog_and_ports() {
             .get("nexus")
             .and_then(toml::Value::as_table)
             .expect("nexus config");
-        assert_eq!(
-            nexus_table.get("enabled").and_then(toml::Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            nexus_table
-                .get("lane_count")
-                .and_then(toml::Value::as_integer),
-            Some(2)
-        );
+        mochi_snapshot_exact_check!(eq => nexus_table.get("enabled").and_then(toml::Value::as_bool), Some(true));
+        mochi_snapshot_exact_check!(eq => nexus_table .get("lane_count") .and_then(toml::Value::as_integer), Some(2));
         let lane_catalog = nexus_table
             .get("lane_catalog")
             .and_then(toml::Value::as_array)
             .expect("lane catalog");
         assert_eq!(lane_catalog.len(), 2);
         let lane0 = lane_catalog[0].as_table().expect("lane0 table");
-        assert_eq!(
-            lane0.get("alias").and_then(toml::Value::as_str),
-            Some("core")
-        );
-        assert_eq!(
-            lane0.get("index").and_then(toml::Value::as_integer),
-            Some(0)
-        );
+        mochi_snapshot_exact_check!(eq => lane0.get("alias").and_then(toml::Value::as_str), Some("core"));
+        mochi_snapshot_exact_check!(eq => lane0.get("index").and_then(toml::Value::as_integer), Some(0));
         let lane1 = lane_catalog[1].as_table().expect("lane1 table");
-        assert_eq!(
-            lane1.get("alias").and_then(toml::Value::as_str),
-            Some("governance")
-        );
-        assert_eq!(
-            lane1.get("index").and_then(toml::Value::as_integer),
-            Some(1)
-        );
+        mochi_snapshot_exact_check!(eq => lane1.get("alias").and_then(toml::Value::as_str), Some("governance"));
+        mochi_snapshot_exact_check!(eq => lane1.get("index").and_then(toml::Value::as_integer), Some(1));
         let dataspace_catalog = nexus_table
             .get("dataspace_catalog")
             .and_then(toml::Value::as_array)
             .expect("dataspace catalog");
         assert_eq!(dataspace_catalog.len(), 1);
         let dataspace = dataspace_catalog[0].as_table().expect("dataspace table");
-        assert_eq!(
-            dataspace.get("alias").and_then(toml::Value::as_str),
-            Some("universal")
-        );
-        assert_eq!(
-            dataspace.get("id").and_then(toml::Value::as_integer),
-            Some(0)
-        );
+        mochi_snapshot_exact_check!(eq => dataspace.get("alias").and_then(toml::Value::as_str), Some("universal"));
+        mochi_snapshot_exact_check!(eq => dataspace.get("id").and_then(toml::Value::as_integer), Some(0));
     }
 
-    assert_eq!(
-        genesis_files.len(),
-        1,
-        "all peers should share the same genesis manifest path"
-    );
+    mochi_snapshot_exact_check!(eq => genesis_files.len(), 1, "all peers should share the same genesis manifest path");
 }
 
 #[test]
@@ -2246,32 +1811,12 @@ fn restore_snapshot_replaces_only_mutable_runtime_state() {
         .restore_snapshot(&snapshot_root)
         .expect("restore snapshot by path");
 
-    assert_eq!(
-        fs::read(storage_dir.join("marker.txt")).expect("read storage marker after restore"),
-        b"snapshot-data"
-    );
-    assert!(
-        snapshot_dir.join("inner.txt").exists(),
-        "snapshot directory should be restored"
-    );
-    assert_eq!(
-        fs::read(&config_path).expect("read restored config"),
-        original_config
-    );
-    assert_eq!(
-        fs::read(&log_path).expect("read restored log"),
-        b"snapshot-log"
-    );
-    assert_eq!(
-        fs::read(&genesis_path).expect("read restored genesis"),
-        fs::read(snapshot_root.join("genesis").join(GENESIS_FILE_NAME))
-            .expect("read snapshot genesis")
-    );
-    assert_eq!(
-        fs::read(&genesis_block_path).expect("read restored signed genesis"),
-        fs::read(snapshot_root.join("genesis").join(GENESIS_SIGNED_FILE_NAME))
-            .expect("read snapshot signed genesis")
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(storage_dir.join("marker.txt")).expect("read storage marker after restore"), b"snapshot-data");
+    mochi_snapshot_exact_check!(bool => snapshot_dir.join("inner.txt").exists(), "snapshot directory should be restored");
+    mochi_snapshot_exact_check!(eq => fs::read(&config_path).expect("read restored config"), original_config);
+    mochi_snapshot_exact_check!(eq => fs::read(&log_path).expect("read restored log"), b"snapshot-log");
+    mochi_snapshot_exact_check!(eq => fs::read(&genesis_path).expect("read restored genesis"), fs::read(snapshot_root.join("genesis").join(GENESIS_FILE_NAME)) .expect("read snapshot genesis"));
+    mochi_snapshot_exact_check!(eq => fs::read(&genesis_block_path).expect("read restored signed genesis"), fs::read(snapshot_root.join("genesis").join(GENESIS_SIGNED_FILE_NAME)) .expect("read snapshot signed genesis"));
 
     let snapshot_name = snapshot_root
         .file_name()
@@ -2282,10 +1827,7 @@ fn restore_snapshot_replaces_only_mutable_runtime_state() {
     supervisor
         .restore_snapshot(snapshot_name.as_str())
         .expect("restore snapshot by label");
-    assert_eq!(
-        fs::read(storage_dir.join("marker.txt")).expect("read storage marker"),
-        b"snapshot-data"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(storage_dir.join("marker.txt")).expect("read storage marker"), b"snapshot-data");
 }
 
 #[test]
@@ -2315,10 +1857,9 @@ fn restore_snapshot_rejects_genesis_hash_mismatch() {
         .restore_snapshot(&snapshot_root)
         .expect_err("restore should fail when genesis hash mismatches");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("genesis hash"),
-            "expected genesis hash mismatch message, got `{message}`"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("genesis hash"), "expected genesis hash mismatch message, got `{message}`")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -2354,17 +1895,12 @@ fn restore_snapshot_rejects_tampered_signed_genesis_before_storage_mutation() {
         .restore_snapshot(&snapshot_root)
         .expect_err("tampered signed genesis must fail before restore");
     match error {
-        SupervisorError::Config(message) => assert!(
-            message.contains("signed genesis") && message.contains("byte-for-byte"),
-            "unexpected signed-genesis rejection: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("signed genesis") && message.contains("byte-for-byte"), "unexpected signed-genesis rejection: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
-    assert_eq!(
-        fs::read(&live_sentinel).expect("read live sentinel"),
-        b"live-state",
-        "signed-genesis rejection must precede mutable storage replacement"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(&live_sentinel).expect("read live sentinel"), b"live-state", "signed-genesis rejection must precede mutable storage replacement");
 }
 
 #[test]
@@ -2398,18 +1934,12 @@ fn restore_snapshot_rejects_tampered_peer_config_before_storage_mutation() {
         .restore_snapshot(&snapshot_root)
         .expect_err("tampered peer config must fail before restore");
     match error {
-        SupervisorError::Config(message) => assert!(
-            message.contains(&format!("config for peer `{alias}`"))
-                && message.contains("byte-for-byte"),
-            "unexpected peer-config rejection: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains(&format!("config for peer `{alias}`")) && message.contains("byte-for-byte"), "unexpected peer-config rejection: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
-    assert_eq!(
-        fs::read(&live_sentinel).expect("read live sentinel"),
-        b"live-state",
-        "peer-config rejection must precede mutable storage replacement"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(&live_sentinel).expect("read live sentinel"), b"live-state", "peer-config rejection must precede mutable storage replacement");
 }
 
 #[test]
@@ -2436,10 +1966,9 @@ fn restore_snapshot_rejects_kura_hash_tampering() {
         .restore_snapshot(&snapshot_root)
         .expect_err("restore should fail when kura hash mismatches metadata");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("integrity check") && message.contains(&alias),
-            "expected kura integrity error mentioning alias; got `{message}`"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("integrity check") && message.contains(&alias), "expected kura integrity error mentioning alias; got `{message}`")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -2484,10 +2013,9 @@ fn restore_snapshot_rejects_chain_mismatch() {
         .restore_snapshot(&snapshot_root)
         .expect_err("restore should fail when chains mismatch");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("other-chain"),
-            "expected chain mismatch message, got `{message}`"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("other-chain"), "expected chain mismatch message, got `{message}`")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -2528,18 +2056,12 @@ fn restore_snapshot_rejects_missing_storage_layout() {
         .restore_snapshot(&snapshot_root)
         .expect_err("unversioned storage layout must fail closed");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("missing `storage_layout`")
-                && message.contains("cannot be restored safely"),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("missing `storage_layout`") && message.contains("cannot be restored safely"), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
-    assert_eq!(
-        fs::read(live_sentinel).expect("read live sentinel"),
-        b"live-state",
-        "layout rejection must happen before live storage is mutated"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(live_sentinel).expect("read live sentinel"), b"live-state", "layout rejection must happen before live storage is mutated");
 }
 
 #[test]
@@ -2578,18 +2100,12 @@ fn restore_snapshot_rejects_unknown_storage_layout() {
         .restore_snapshot(&snapshot_root)
         .expect_err("unknown storage layout must fail closed");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("unsupported storage layout `future-layout-v99`")
-                && message.contains(SNAPSHOT_STORAGE_LAYOUT),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_snapshot_exact_check!(bool => message.contains("unsupported storage layout `future-layout-v99`") && message.contains(SNAPSHOT_STORAGE_LAYOUT), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
-    assert_eq!(
-        fs::read(live_sentinel).expect("read live sentinel"),
-        b"live-state",
-        "layout rejection must happen before live storage is mutated"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(live_sentinel).expect("read live sentinel"), b"live-state", "layout rejection must happen before live storage is mutated");
 }
 
 #[cfg(unix)]
@@ -2615,10 +2131,7 @@ fn start_rejects_intermediate_storage_generations_symlink_before_spawn() {
         .expect_err("intermediate storage symlink must fail closed");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
     assert!(!supervisor.is_any_running(), "no peer may be spawned");
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }
 
 #[cfg(unix)]
@@ -2648,10 +2161,7 @@ fn start_rejects_managed_kura_symlink_before_spawn() {
         .expect_err("managed Kura symlink must fail closed");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
     assert!(!supervisor.is_any_running(), "no peer may be spawned");
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }
 
 #[cfg(unix)]
@@ -2674,17 +2184,8 @@ fn export_rejects_intermediate_storage_generations_symlink_before_copy() {
         .export_snapshot(Some("Must Not Exist"))
         .expect_err("intermediate storage symlink must fail closed");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
-    assert!(
-        !supervisor
-            .paths()
-            .snapshots_dir()
-            .join("must-not-exist")
-            .exists()
-    );
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_snapshot_exact_check!(bool => !supervisor .paths() .snapshots_dir() .join("must-not-exist") .exists());
+    mochi_snapshot_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }
 
 #[cfg(unix)]
@@ -2710,8 +2211,5 @@ fn restore_rejects_intermediate_storage_generations_symlink_before_wipe() {
         .restore_snapshot(&snapshot)
         .expect_err("intermediate storage symlink must fail before wipe");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_snapshot_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }

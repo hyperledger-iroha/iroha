@@ -3335,6 +3335,12 @@ pub(crate) fn ca_accumulator_proof_binding_digest_v1(
 
 #[cfg(test)]
 mod tests {
+    macro_rules! assertion_rows {
+        ($($assertion:ident ! ($($arguments:tt)*);)+) => {
+            $($assertion!($($arguments)*);)+
+        };
+    }
+
     use std::sync::OnceLock;
 
     use rand::{SeedableRng as _, TryCryptoRng, TryRngCore, rngs::StdRng};
@@ -3517,24 +3523,14 @@ mod tests {
         assert_eq!(material.base_columns.len(), 695);
         assert_eq!(material.aux_columns.len(), 128);
         assert_eq!(material.fixed_columns.len(), 80);
-        assert!(
-            material
-                .base_columns
-                .iter()
-                .chain(&material.aux_columns)
-                .chain(&material.fixed_columns)
-                .all(|column| column.len() == 128)
-        );
+        assertion_rows! { assert!( material .base_columns .iter() .chain(&material.aux_columns) .chain(&material.fixed_columns) .all(|column| column.len() == 128) ); }
         assert_eq!(material.terminals.len(), 13);
         assert_eq!(material.terminals[0].call, 16);
         assert_eq!(material.terminals[0].role, ZkX509ShaCallRoleV1::CaLeaf);
         assert_eq!(material.terminals[12].call, 28);
         assert_eq!(material.terminals[12].role, ZkX509ShaCallRoleV1::CaNode(11));
         assert_eq!(material.root_spki_terminal.channel, 36);
-        assert_eq!(
-            material.root_spki_terminal.event_count,
-            ZK_X509_CA_ACCUMULATOR_ROOT_SPKI_IO_EVENTS_V1
-        );
+        assertion_rows! { assert_eq!( material.root_spki_terminal.event_count, ZK_X509_CA_ACCUMULATOR_ROOT_SPKI_IO_EVENTS_V1 ); }
         let leaf_words =
             padded_source_words_v1(&trace.hash_witnesses[0].message).expect("leaf words");
         for lane in 0..ZK_X509_SHA_BUS_LANES_V1 {
@@ -3572,10 +3568,7 @@ mod tests {
                     )?))
                 })
                 .expect("I/O product");
-            assert_eq!(
-                material.root_spki_terminal.consumer_products[lane],
-                expected_io
-            );
+            assertion_rows! { assert_eq!( material.root_spki_terminal.consumer_products[lane], expected_io ); }
         }
         assert_eq!(ZK_X509_CA_ACCUMULATOR_CHUNKS_V1, 13);
     }
@@ -3596,51 +3589,21 @@ mod tests {
             assert_eq!(request.mask_degree + 1, expected_mask_coefficients);
             assert_eq!(envelope.mask_coefficients, expected_mask_coefficients);
             assert_eq!(envelope.maximum_masked_trace_degree, expected_masked_degree);
-            assert_eq!(
-                envelope.minimum_safe_lde_rows,
-                (expected_masked_degree + 1) * ZK_X509_CA_ACCUMULATOR_FRI_RATE_DENOMINATOR_V1
-            );
-            assert_eq!(
-                envelope.fri_degree_cap,
-                lde_rows / ZK_X509_CA_ACCUMULATOR_FRI_RATE_DENOMINATOR_V1 - 1
-            );
-            assert_eq!(
-                envelope.maximum_quotient_degree,
-                usize::from(ZK_X509_CA_ACCUMULATOR_CONSTRAINT_DEGREE_V1) * expected_masked_degree
-                    + 2 * (ZK_X509_CA_ACCUMULATOR_TRACE_ROWS_V1 - 1)
-                    - ZK_X509_CA_ACCUMULATOR_TRACE_ROWS_V1
-            );
-            assert!(
-                envelope.maximum_quotient_degree
-                    < (envelope.fri_degree_cap + 1) * COMPOSITION_DEGREE_CHUNKS_V1
-            );
+            assertion_rows! { assert_eq!( envelope.minimum_safe_lde_rows, (expected_masked_degree + 1) * ZK_X509_CA_ACCUMULATOR_FRI_RATE_DENOMINATOR_V1 ); }
+            assertion_rows! { assert_eq!( envelope.fri_degree_cap, lde_rows / ZK_X509_CA_ACCUMULATOR_FRI_RATE_DENOMINATOR_V1 - 1 ); }
+            assertion_rows! { assert_eq!( envelope.maximum_quotient_degree, usize::from(ZK_X509_CA_ACCUMULATOR_CONSTRAINT_DEGREE_V1) * expected_masked_degree + 2 * (ZK_X509_CA_ACCUMULATOR_TRACE_ROWS_V1 - 1) - ZK_X509_CA_ACCUMULATOR_TRACE_ROWS_V1 ); }
+            assertion_rows! { assert!( envelope.maximum_quotient_degree < (envelope.fri_degree_cap + 1) * COMPOSITION_DEGREE_CHUNKS_V1 ); }
             assert_eq!(envelope.native_material_field_cells, 115_584);
             assert_eq!(envelope.native_material_bytes, 924_672);
-            assert_eq!(
-                envelope.committed_lde_field_evaluations,
-                (ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1 + ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1)
-                    * lde_rows
-            );
-            assert_eq!(
-                envelope.fixed_lde_field_evaluations,
-                ZK_X509_CA_ACCUMULATOR_FIXED_WIDTH_V1 * lde_rows
-            );
-            assert_eq!(
-                envelope.trace_mask_bytes,
-                (ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1 + ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1)
-                    * expected_mask_coefficients
-                    * FIELD_BYTES_V1
-            );
+            assertion_rows! { assert_eq!( envelope.committed_lde_field_evaluations, (ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1 + ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1) * lde_rows ); }
+            assertion_rows! { assert_eq!( envelope.fixed_lde_field_evaluations, ZK_X509_CA_ACCUMULATOR_FIXED_WIDTH_V1 * lde_rows ); }
+            assertion_rows! { assert_eq!( envelope.trace_mask_bytes, (ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1 + ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1) * expected_mask_coefficients * FIELD_BYTES_V1 ); }
         }
         let oversized_query_request =
             ca_accumulator_resource_request_v1(2, 1, 108).expect("arithmetic high-query request");
         assert_eq!(oversized_query_request.mask_degree + 1, 556);
         assert_eq!(oversized_query_request.lde_log2, 15);
-        assert_eq!(
-            checked_ca_accumulator_resource_envelope_v1(oversized_query_request),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource),
-            "the materialized log15 LDE must not bypass the 128 MiB adapter cap"
-        );
+        assertion_rows! { assert_eq!( checked_ca_accumulator_resource_envelope_v1(oversized_query_request), Err(ZkX509AccumulatorStarkErrorV1::Resource), "the materialized log15 LDE must not bypass the 128 MiB adapter cap" ); }
 
         // The compiled AIR is cubic, hence Haböck--Al Kindi uses d=d_AIR-1=2.
         // The outer theorem still chooses the exact DEEP and FRI counts.
@@ -3665,38 +3628,16 @@ mod tests {
         assert_eq!(envelope.composition_component_evaluations, 90_374_144);
         assert_eq!(envelope.lde_butterflies, 103_967_808);
         assert_eq!(envelope.adapter_resident_payload_bytes, 124_862_728);
-        assert!(
-            envelope.adapter_resident_payload_bytes >= envelope.total_local_lde_bytes,
-            "the materialized first-release LDE must be counted as resident"
-        );
-        assert_eq!(
-            ZK_X509_CA_ACCUMULATOR_MAX_ADAPTER_RESIDENT_BYTES_V1,
-            128 << 20
-        );
+        assertion_rows! { assert!( envelope.adapter_resident_payload_bytes >= envelope.total_local_lde_bytes, "the materialized first-release LDE must be counted as resident" ); }
+        assertion_rows! { assert_eq!( ZK_X509_CA_ACCUMULATOR_MAX_ADAPTER_RESIDENT_BYTES_V1, 128 << 20 ); }
 
-        assert_eq!(
-            ca_accumulator_resource_request_v1(0, 0, 60),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource)
-        );
-        assert_eq!(
-            ca_accumulator_resource_request_v1(2, 0, 0),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource)
-        );
-        assert_eq!(
-            ca_accumulator_resource_request_v1(1, 1, 60),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource),
-            "a quadratic-AIR substitution must fail for the compiled cubic AIR"
-        );
-        assert_eq!(
-            ca_accumulator_resource_request_v1(2, usize::MAX, usize::MAX),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource)
-        );
+        assertion_rows! { assert_eq!( ca_accumulator_resource_request_v1(0, 0, 60), Err(ZkX509AccumulatorStarkErrorV1::Resource) ); }
+        assertion_rows! { assert_eq!( ca_accumulator_resource_request_v1(2, 0, 0), Err(ZkX509AccumulatorStarkErrorV1::Resource) ); }
+        assertion_rows! { assert_eq!( ca_accumulator_resource_request_v1(1, 1, 60), Err(ZkX509AccumulatorStarkErrorV1::Resource), "a quadratic-AIR substitution must fail for the compiled cubic AIR" ); }
+        assertion_rows! { assert_eq!( ca_accumulator_resource_request_v1(2, usize::MAX, usize::MAX), Err(ZkX509AccumulatorStarkErrorV1::Resource) ); }
         let excessive =
             ca_accumulator_resource_request_v1(2, 1, 1_000).expect("arithmetic request");
-        assert_eq!(
-            checked_ca_accumulator_resource_envelope_v1(excessive),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource)
-        );
+        assertion_rows! { assert_eq!( checked_ca_accumulator_resource_envelope_v1(excessive), Err(ZkX509AccumulatorStarkErrorV1::Resource) ); }
 
         let quadratic_geometry =
             transparent_stark_zk_mask_geometry_v1(1, 4, 1, 60).expect("quadratic census only");
@@ -3705,11 +3646,7 @@ mod tests {
             mask_degree: quadratic_geometry.minimum_mask_degree,
             ..request
         };
-        assert_eq!(
-            checked_ca_accumulator_resource_envelope_v1(quadratic_substitution),
-            Err(ZkX509AccumulatorStarkErrorV1::Resource),
-            "matching a quadratic mask must not downgrade the actual cubic AIR"
-        );
+        assertion_rows! { assert_eq!( checked_ca_accumulator_resource_envelope_v1(quadratic_substitution), Err(ZkX509AccumulatorStarkErrorV1::Resource), "matching a quadratic mask must not downgrade the actual cubic AIR" ); }
 
         for hostile in [
             ZkX509CaAccumulatorResourceRequestV1 {
@@ -3745,10 +3682,7 @@ mod tests {
                 ..request
             },
         ] {
-            assert_eq!(
-                checked_ca_accumulator_resource_envelope_v1(hostile),
-                Err(ZkX509AccumulatorStarkErrorV1::Resource)
-            );
+            assertion_rows! { assert_eq!( checked_ca_accumulator_resource_envelope_v1(hostile), Err(ZkX509AccumulatorStarkErrorV1::Resource) ); }
         }
     }
 
@@ -3766,66 +3700,26 @@ mod tests {
             ca_accumulator_subproof_binding_v1(&trace, &schedule, &material).expect("binding");
         validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, binding)
             .expect("canonical binding");
-        assert_eq!(
-            ca_accumulator_subproof_terminal_claims_v1(binding),
-            ca_accumulator_stark_terminal_claims_v1(&material)
-        );
+        assertion_rows! { assert_eq!( ca_accumulator_subproof_terminal_claims_v1(binding), ca_accumulator_stark_terminal_claims_v1(&material) ); }
 
-        assert_eq!(
-            validate_ca_accumulator_subproof_terminal_sequence_v1(
-                binding.public,
-                &schedule,
-                &binding.sha_terminals[..binding.sha_terminals.len() - 1],
-                binding.root_spki_terminal,
-            ),
-            Err(ZkX509AccumulatorStarkErrorV1::CallBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_terminal_sequence_v1( binding.public, &schedule, &binding.sha_terminals[..binding.sha_terminals.len() - 1], binding.root_spki_terminal, ), Err(ZkX509AccumulatorStarkErrorV1::CallBus) ); }
         let mut extra = binding.sha_terminals.to_vec();
         extra.push(binding.sha_terminals[0]);
-        assert_eq!(
-            validate_ca_accumulator_subproof_terminal_sequence_v1(
-                binding.public,
-                &schedule,
-                &extra,
-                binding.root_spki_terminal,
-            ),
-            Err(ZkX509AccumulatorStarkErrorV1::CallBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_terminal_sequence_v1( binding.public, &schedule, &extra, binding.root_spki_terminal, ), Err(ZkX509AccumulatorStarkErrorV1::CallBus) ); }
 
         let mut reordered = binding;
         reordered.sha_terminals.swap(1, 2);
-        assert_eq!(
-            validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, reordered),
-            Err(ZkX509AccumulatorStarkErrorV1::CallBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, reordered), Err(ZkX509AccumulatorStarkErrorV1::CallBus) ); }
 
         let mut substituted = binding;
         substituted.sha_terminals[0].source_products[0] =
             substituted.sha_terminals[0].source_products[0].add(F::ONE);
-        assert_eq!(
-            validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, substituted),
-            Ok(())
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, substituted), Ok(()) ); }
         // Metadata validation alone admits canonical challenge products.  The
         // local quotient and the outer shared-SHA equality reject substitution.
         let claims = ca_accumulator_subproof_terminal_claims_v1(substituted);
         let row_index = ZK_X509_CA_ACCUMULATOR_NONPADDING_ROWS_V1 - 1;
-        assert!(
-            evaluate_ca_accumulator_stark_residues_v1(
-                binding.public,
-                &row(&material.base_columns, row_index),
-                &row(&material.base_columns, row_index + 1),
-                &row(&material.aux_columns, row_index),
-                &row(&material.aux_columns, row_index + 1),
-                &row(&material.fixed_columns, row_index),
-                sha_challenges,
-                io_challenges,
-                claims,
-            )
-            .expect("residues")
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
+        assertion_rows! { assert!( evaluate_ca_accumulator_stark_residues_v1( binding.public, &row(&material.base_columns, row_index), &row(&material.base_columns, row_index + 1), &row(&material.aux_columns, row_index), &row(&material.aux_columns, row_index + 1), &row(&material.fixed_columns, row_index), sha_challenges, io_challenges, claims, ) .expect("residues") .iter() .any(|residue| *residue != F::ZERO) ); }
 
         let mut cross_root = binding.public;
         cross_root.governed_root[0] = if cross_root.governed_root[0] == F::ZERO {
@@ -3833,24 +3727,15 @@ mod tests {
         } else {
             F::ZERO
         };
-        assert_eq!(
-            validate_ca_accumulator_subproof_binding_v1(cross_root, &schedule, binding),
-            Err(ZkX509AccumulatorStarkErrorV1::Witness)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_binding_v1(cross_root, &schedule, binding), Err(ZkX509AccumulatorStarkErrorV1::Witness) ); }
 
         let mut wrong_channel = binding;
         wrong_channel.public.root_spki_channel = wrong_channel.public.root_spki_channel.add(F::ONE);
-        assert_eq!(
-            validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, wrong_channel,),
-            Err(ZkX509AccumulatorStarkErrorV1::Witness)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, wrong_channel,), Err(ZkX509AccumulatorStarkErrorV1::Witness) ); }
 
         let mut wrong_rfc = binding;
         wrong_rfc.root_spki_terminal.event_count -= 1;
-        assert_eq!(
-            validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, wrong_rfc),
-            Err(ZkX509AccumulatorStarkErrorV1::IoBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_subproof_binding_v1(binding.public, &schedule, wrong_rfc), Err(ZkX509AccumulatorStarkErrorV1::IoBus) ); }
     }
 
     #[test]
@@ -3938,35 +3823,12 @@ mod tests {
         let padding_next_aux = row(&material.aux_columns, padding_index + 1);
         let padding_fixed = row(&material.fixed_columns, padding_index);
         padding_aux[source_aux_cell_v1(1, 0)] = F::ONE;
-        assert!(
-            evaluate_ca_accumulator_stark_residues_v1(
-                public,
-                &padding_base,
-                &padding_next,
-                &padding_aux,
-                &padding_next_aux,
-                &padding_fixed,
-                sha_challenges,
-                io_challenges,
-                terminal_claims,
-            )
-            .expect("padding mutation residues")
-            .iter()
-            .any(|residue| *residue != F::ZERO),
-            "ungated product recurrences must still force every inactive state to zero"
-        );
+        assertion_rows! { assert!( evaluate_ca_accumulator_stark_residues_v1( public, &padding_base, &padding_next, &padding_aux, &padding_next_aux, &padding_fixed, sha_challenges, io_challenges, terminal_claims, ) .expect("padding mutation residues") .iter() .any(|residue| *residue != F::ZERO), "ungated product recurrences must still force every inactive state to zero" ); }
 
         let mut changed = public;
         changed.governed_root[0] = changed.governed_root[0].add(F::ONE);
         let last = 12;
-        assert!(rejects(
-            &row(&material.base_columns, last),
-            &row(&material.base_columns, last + 1),
-            &row(&material.aux_columns, last),
-            &row(&material.aux_columns, last + 1),
-            &row(&material.fixed_columns, last),
-            changed,
-        ));
+        assertion_rows! { assert!(rejects( &row(&material.base_columns, last), &row(&material.base_columns, last + 1), &row(&material.aux_columns, last), &row(&material.aux_columns, last + 1), &row(&material.fixed_columns, last), changed, )); }
     }
 
     #[test]
@@ -4032,42 +3894,12 @@ mod tests {
         let mut changed_next_aux = next_aux.clone();
         changed_next_aux[serialized_sha_product_cell_v1(0)] =
             changed_next_aux[serialized_sha_product_cell_v1(0)].add(F::ONE);
-        assert!(
-            evaluate_ca_accumulator_stark_residues_v1(
-                public,
-                &base,
-                &next,
-                &aux,
-                &changed_next_aux,
-                &fixed,
-                sha_challenges,
-                io_challenges,
-                terminal_claims,
-            )
-            .expect("shape")
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
+        assertion_rows! { assert!( evaluate_ca_accumulator_stark_residues_v1( public, &base, &next, &aux, &changed_next_aux, &fixed, sha_challenges, io_challenges, terminal_claims, ) .expect("shape") .iter() .any(|residue| *residue != F::ZERO) ); }
 
         let mut changed_next_aux = next_aux;
         changed_next_aux[root_spki_io_product_cell_v1(3)] =
             changed_next_aux[root_spki_io_product_cell_v1(3)].add(F::ONE);
-        assert!(
-            evaluate_ca_accumulator_stark_residues_v1(
-                public,
-                &base,
-                &next,
-                &aux,
-                &changed_next_aux,
-                &fixed,
-                sha_challenges,
-                io_challenges,
-                terminal_claims,
-            )
-            .expect("shape")
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
+        assertion_rows! { assert!( evaluate_ca_accumulator_stark_residues_v1( public, &base, &next, &aux, &changed_next_aux, &fixed, sha_challenges, io_challenges, terminal_claims, ) .expect("shape") .iter() .any(|residue| *residue != F::ZERO) ); }
     }
 
     #[test]
@@ -4102,10 +3934,7 @@ mod tests {
 
         let mut changed = claims;
         changed.source_products[0][0] = changed.source_products[0][0].add(F::ONE);
-        assert!(rejects(
-            ZK_X509_CA_ACCUMULATOR_NONPADDING_ROWS_V1 - 1,
-            changed
-        ));
+        assertion_rows! { assert!(rejects( ZK_X509_CA_ACCUMULATOR_NONPADDING_ROWS_V1 - 1, changed )); }
 
         let mut changed = claims;
         changed.digest_products[0][1] = changed.digest_products[0][1].add(F::ONE);
@@ -4113,10 +3942,7 @@ mod tests {
 
         let mut changed = claims;
         changed.root_spki_consumer_products[2] = changed.root_spki_consumer_products[2].add(F::ONE);
-        assert!(rejects(
-            ZK_X509_CA_ACCUMULATOR_NONPADDING_ROWS_V1 - 1,
-            changed
-        ));
+        assertion_rows! { assert!(rejects( ZK_X509_CA_ACCUMULATOR_NONPADDING_ROWS_V1 - 1, changed )); }
 
         let mut reordered = claims;
         reordered.source_products.swap(1, 2);
@@ -4125,16 +3951,10 @@ mod tests {
 
         let mut invalid_metadata = material.root_spki_terminal;
         invalid_metadata.channel = invalid_metadata.channel.checked_add(1).expect("channel");
-        assert_eq!(
-            validate_ca_accumulator_io_terminal_v1(public, invalid_metadata),
-            Err(ZkX509AccumulatorStarkErrorV1::IoBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_io_terminal_v1(public, invalid_metadata), Err(ZkX509AccumulatorStarkErrorV1::IoBus) ); }
         invalid_metadata = material.root_spki_terminal;
         invalid_metadata.event_count -= 1;
-        assert_eq!(
-            validate_ca_accumulator_io_terminal_v1(public, invalid_metadata),
-            Err(ZkX509AccumulatorStarkErrorV1::IoBus)
-        );
+        assertion_rows! { assert_eq!( validate_ca_accumulator_io_terminal_v1(public, invalid_metadata), Err(ZkX509AccumulatorStarkErrorV1::IoBus) ); }
     }
 
     #[test]
@@ -4144,11 +3964,7 @@ mod tests {
                 disclosed_attributes: disclosures,
             })
             .expect("schedule");
-            assert_eq!(
-                ca_accumulator_root_spki_channel_v1(&schedule).expect("channel"),
-                ZK_X509_CA_ACCUMULATOR_ROOT_SPKI_BASE_CHANNEL_V1
-                    + u32::try_from(disclosures * 2).expect("bounded disclosures")
-            );
+            assertion_rows! { assert_eq!( ca_accumulator_root_spki_channel_v1(&schedule).expect("channel"), ZK_X509_CA_ACCUMULATOR_ROOT_SPKI_BASE_CHANNEL_V1 + u32::try_from(disclosures * 2).expect("bounded disclosures") ); }
         }
     }
 
@@ -4172,13 +3988,7 @@ mod tests {
         assert_eq!(last_io[FIX_IO_LAST], F::ONE);
         assert_eq!(last_io[FIX_IO_OFFSET], F(90));
         assert_eq!(padding[FIX_PADDING], F::ONE);
-        assert!(
-            padding
-                .iter()
-                .enumerate()
-                .all(|(column, value)| column == FIX_PADDING || *value == F::ZERO),
-            "the sole padding selector must remain one while every other fixed cell is zero"
-        );
+        assertion_rows! { assert!( padding .iter() .enumerate() .all(|(column, value)| column == FIX_PADDING || *value == F::ZERO), "the sole padding selector must remain one while every other fixed cell is zero" ); }
         assert_eq!(LEAF_DYNAMIC_OFFSET_V1, 65);
         assert_eq!(NODE_LEFT_DYNAMIC_OFFSET_V1, 75);
         assert_eq!(NODE_RIGHT_DYNAMIC_OFFSET_V1, 115);
@@ -4188,39 +3998,17 @@ mod tests {
     fn dedicated_proof_parameters_and_resource_gate_are_exact() {
         let layout = ca_aggregate_layout_v1().expect("dedicated layout");
         assert_eq!(layout.common_lde_log2(), 14);
-        assert_eq!(
-            layout
-                .fri_rounds(CA_AGGREGATE_PARAMETERS_V1)
-                .expect("FRI rounds"),
-            5
-        );
-        assert_eq!(
-            layout
-                .fri_degree_cap(CA_AGGREGATE_PARAMETERS_V1)
-                .expect("FRI degree cap"),
-            512
-        );
+        assertion_rows! { assert_eq!( layout .fri_rounds(CA_AGGREGATE_PARAMETERS_V1) .expect("FRI rounds"), 5 ); }
+        assertion_rows! { assert_eq!( layout .fri_degree_cap(CA_AGGREGATE_PARAMETERS_V1) .expect("FRI degree cap"), 512 ); }
         assert_eq!(CA_MASK_DEGREE_V1 + 1, 306);
         assert_eq!(CA_QUERY_COUNT_V1, 58);
         assert_eq!(CA_DEEP_BYTES_V1, 52_768);
         assert_eq!(CA_CLAIM_FIELDS_V1, 108);
-        assert!(
-            aggregate::maximum_encoded_proof_with_deep_bytes_v1(
-                CA_AGGREGATE_PARAMETERS_V1,
-                &layout,
-            )
-            .expect("maximum proof")
-                <= CA_INNER_MAXIMUM_PROOF_BYTES_V1
-        );
+        assertion_rows! { assert!( aggregate::maximum_encoded_proof_with_deep_bytes_v1( CA_AGGREGATE_PARAMETERS_V1, &layout, ) .expect("maximum proof") <= CA_INNER_MAXIMUM_PROOF_BYTES_V1 ); }
         let request = ca_accumulator_resource_request_v1(2, 1, 58).expect("exact request");
         assert_eq!(request.lde_log2, 14);
         assert_eq!(request.mask_degree, 305);
-        assert_eq!(
-            checked_ca_accumulator_resource_envelope_v1(request)
-                .expect("exact envelope")
-                .mask_coefficients,
-            306
-        );
+        assertion_rows! { assert_eq!( checked_ca_accumulator_resource_envelope_v1(request) .expect("exact envelope") .mask_coefficients, 306 ); }
     }
 
     #[test]
@@ -4249,10 +4037,7 @@ mod tests {
             CA_PROOF_ENVELOPE_BYTES_V1 - 1,
             encoded.len() - 1,
         ] {
-            assert!(
-                decode_ca_proof_envelope_v1(&encoded[..truncated]).is_err(),
-                "truncation at {truncated} must fail"
-            );
+            assertion_rows! { assert!( decode_ca_proof_envelope_v1(&encoded[..truncated]).is_err(), "truncation at {truncated} must fail" ); }
         }
         let mut trailing = encoded.clone();
         trailing.push(0);
@@ -4275,10 +4060,7 @@ mod tests {
 
         let mut noncanonical = encoded.clone();
         noncanonical[14..22].copy_from_slice(&0xffff_ffff_0000_0001_u64.to_be_bytes());
-        assert_eq!(
-            decode_ca_proof_envelope_v1(&noncanonical),
-            Err(ZkX509CaAccumulatorProofErrorV1::NonCanonicalField)
-        );
+        assertion_rows! { assert_eq!( decode_ca_proof_envelope_v1(&noncanonical), Err(ZkX509CaAccumulatorProofErrorV1::NonCanonicalField) ); }
 
         let mut zero_inner = encoded;
         zero_inner[CA_PROOF_LENGTH_OFFSET_V1..CA_PROOF_ENVELOPE_BYTES_V1]
@@ -4286,48 +4068,20 @@ mod tests {
         assert!(decode_ca_proof_envelope_v1(&zero_inner).is_err());
 
         let oversized = vec![0_u8; ZK_X509_CA_ACCUMULATOR_MAX_PROOF_BYTES_V1 + 1];
-        assert_eq!(
-            decode_ca_proof_envelope_v1(&oversized),
-            Err(ZkX509CaAccumulatorProofErrorV1::ProofTooLarge)
-        );
+        assertion_rows! { assert_eq!( decode_ca_proof_envelope_v1(&oversized), Err(ZkX509CaAccumulatorProofErrorV1::ProofTooLarge) ); }
     }
 
     #[test]
     fn prover_preflight_precedes_entropy_and_rng_health_fails_closed() {
         let (trace, schedule, _, _) = fixture();
         for period in [1, 2, 4, 8, 16, 32] {
-            assert_eq!(
-                prove_zk_x509_ca_accumulator_stark_v1_with_rng(
-                    &trace,
-                    &schedule,
-                    credential_main_pre_aux_v1(),
-                    &mut AdversarialEntropy(EntropyMode::Period(period)),
-                ),
-                Err(ZkX509CaAccumulatorProofErrorV1::RandomnessUnhealthy),
-                "period {period} must fail"
-            );
+            assertion_rows! { assert_eq!( prove_zk_x509_ca_accumulator_stark_v1_with_rng( &trace, &schedule, credential_main_pre_aux_v1(), &mut AdversarialEntropy(EntropyMode::Period(period)), ), Err(ZkX509CaAccumulatorProofErrorV1::RandomnessUnhealthy), "period {period} must fail" ); }
         }
-        assert_eq!(
-            prove_zk_x509_ca_accumulator_stark_v1_with_rng(
-                &trace,
-                &schedule,
-                credential_main_pre_aux_v1(),
-                &mut AdversarialEntropy(EntropyMode::PartialFailure),
-            ),
-            Err(ZkX509CaAccumulatorProofErrorV1::RandomnessUnavailable)
-        );
+        assertion_rows! { assert_eq!( prove_zk_x509_ca_accumulator_stark_v1_with_rng( &trace, &schedule, credential_main_pre_aux_v1(), &mut AdversarialEntropy(EntropyMode::PartialFailure), ), Err(ZkX509CaAccumulatorProofErrorV1::RandomnessUnavailable) ); }
 
         let mut invalid = trace;
         invalid.statement.governed_root[0] ^= 1;
-        assert_eq!(
-            prove_zk_x509_ca_accumulator_stark_v1_with_rng(
-                &invalid,
-                &schedule,
-                credential_main_pre_aux_v1(),
-                &mut AdversarialEntropy(EntropyMode::Panic),
-            ),
-            Err(ZkX509CaAccumulatorProofErrorV1::InvalidStatementOrWitness)
-        );
+        assertion_rows! { assert_eq!( prove_zk_x509_ca_accumulator_stark_v1_with_rng( &invalid, &schedule, credential_main_pre_aux_v1(), &mut AdversarialEntropy(EntropyMode::Panic), ), Err(ZkX509CaAccumulatorProofErrorV1::InvalidStatementOrWitness) ); }
     }
 
     #[test]
@@ -4372,20 +4126,8 @@ mod tests {
         let (decoded, deep) =
             aggregate::decode_proof_with_deep_v1(inner, CA_AGGREGATE_PARAMETERS_V1, &layout)
                 .expect("inner decode");
-        assert_eq!(
-            aggregate::encode_proof_with_deep_v1(
-                &decoded,
-                &deep,
-                CA_AGGREGATE_PARAMETERS_V1,
-                &layout,
-            )
-            .expect("canonical re-encode"),
-            inner
-        );
-        assert_eq!(
-            ca_accumulator_base_root_from_proof_v1(proof).expect("decoded CA base root"),
-            decoded.trace_groups[0].base_root
-        );
+        assertion_rows! { assert_eq!( aggregate::encode_proof_with_deep_v1( &decoded, &deep, CA_AGGREGATE_PARAMETERS_V1, &layout, ) .expect("canonical re-encode"), inner ); }
+        assertion_rows! { assert_eq!( ca_accumulator_base_root_from_proof_v1(proof).expect("decoded CA base root"), decoded.trace_groups[0].base_root ); }
     }
 
     #[test]
@@ -4395,37 +4137,23 @@ mod tests {
 
         let mut wrong_consensus = canonical;
         wrong_consensus.consensus_context_digest_mut_for_test_v1()[0] ^= 1;
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_consensus, proof,)
-                .is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_consensus, proof,) .is_err() ); }
 
         let mut wrong_profile = canonical;
         wrong_profile.main_profile_digest_mut_for_test_v1()[31] ^= 1;
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_profile, proof,)
-                .is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_profile, proof,) .is_err() ); }
 
         let mut wrong_roots = canonical;
         wrong_roots.main_base_roots_mut_for_test_v1().swap(1, 4);
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_roots, proof,).is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, wrong_roots, proof,).is_err() ); }
 
         let canonical_digest =
             ca_accumulator_proof_binding_digest_v1(*public, schedule, canonical, proof)
                 .expect("canonical outer binding digest");
         let mut changed_proof = proof.clone();
         changed_proof[CA_PROOF_ENVELOPE_BYTES_V1 + 8] ^= 1;
-        assert!(
-            ca_accumulator_base_root_from_proof_v1(&changed_proof).is_ok_and(|root| root
-                != ca_accumulator_base_root_from_proof_v1(proof).expect("canonical CA base root"))
-        );
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, canonical, &changed_proof,)
-                .is_err()
-        );
+        assertion_rows! { assert!( ca_accumulator_base_root_from_proof_v1(&changed_proof).is_ok_and(|root| root != ca_accumulator_base_root_from_proof_v1(proof).expect("canonical CA base root")) ); }
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1(*public, schedule, canonical, &changed_proof,) .is_err() ); }
         assert_ne!(canonical_digest, [0; 32]);
     }
 
@@ -4449,16 +4177,7 @@ mod tests {
         for offset in hostile_offsets {
             let mut changed = proof.clone();
             changed[offset] ^= 1;
-            assert!(
-                verify_zk_x509_ca_accumulator_stark_v1(
-                    *public,
-                    schedule,
-                    credential_main_pre_aux_v1(),
-                    &changed,
-                )
-                .is_err(),
-                "mutation at {offset} must fail"
-            );
+            assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, schedule, credential_main_pre_aux_v1(), &changed, ) .is_err(), "mutation at {offset} must fail" ); }
         }
 
         let query_bytes_v1 = 4
@@ -4475,29 +4194,11 @@ mod tests {
         let first_index = duplicate_query[query_start..query_start + 4].to_vec();
         duplicate_query[query_start + query_bytes_v1..query_start + query_bytes_v1 + 4]
             .copy_from_slice(&first_index);
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(
-                *public,
-                schedule,
-                credential_main_pre_aux_v1(),
-                &duplicate_query,
-            )
-            .is_err(),
-            "duplicate transcript query must fail"
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, schedule, credential_main_pre_aux_v1(), &duplicate_query, ) .is_err(), "duplicate transcript query must fail" ); }
 
         let mut grinding_mutation = proof.clone();
         grinding_mutation[query_start - 1] ^= 1;
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(
-                *public,
-                schedule,
-                credential_main_pre_aux_v1(),
-                &grinding_mutation,
-            )
-            .is_err(),
-            "grinding nonce mutation must fail"
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, schedule, credential_main_pre_aux_v1(), &grinding_mutation, ) .is_err(), "grinding nonce mutation must fail" ); }
 
         for truncated in [
             0,
@@ -4506,52 +4207,20 @@ mod tests {
             proof.len() / 3,
             proof.len() - 1,
         ] {
-            assert!(
-                verify_zk_x509_ca_accumulator_stark_v1(
-                    *public,
-                    schedule,
-                    credential_main_pre_aux_v1(),
-                    &proof[..truncated],
-                )
-                .is_err()
-            );
+            assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, schedule, credential_main_pre_aux_v1(), &proof[..truncated], ) .is_err() ); }
         }
         let mut trailing = proof.clone();
         trailing.extend_from_slice(&[0, 1, 2, 3]);
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(
-                *public,
-                schedule,
-                credential_main_pre_aux_v1(),
-                &trailing,
-            )
-            .is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, schedule, credential_main_pre_aux_v1(), &trailing, ) .is_err() ); }
 
         let mut wrong_public = *public;
         wrong_public.governed_root[0] = wrong_public.governed_root[0].add(F::ONE);
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(
-                wrong_public,
-                schedule,
-                credential_main_pre_aux_v1(),
-                proof,
-            )
-            .is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( wrong_public, schedule, credential_main_pre_aux_v1(), proof, ) .is_err() ); }
 
         let other_schedule = ZkX509ShaCallScheduleV1::new(ZkX509ShaCallPublicShapeV1 {
             disclosed_attributes: 3,
         })
         .expect("alternate public schedule");
-        assert!(
-            verify_zk_x509_ca_accumulator_stark_v1(
-                *public,
-                &other_schedule,
-                credential_main_pre_aux_v1(),
-                proof,
-            )
-            .is_err()
-        );
+        assertion_rows! { assert!( verify_zk_x509_ca_accumulator_stark_v1( *public, &other_schedule, credential_main_pre_aux_v1(), proof, ) .is_err() ); }
     }
 }

@@ -221,7 +221,7 @@ impl Kura {
                 rustix::fs::Mode::empty(),
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?,
+            .map_err(io_error_at(&path))?,
         );
 
         #[cfg(not(unix))]
@@ -235,13 +235,9 @@ impl Kura {
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            options
-                .open(path)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?
+            options.open(path).map_err(io_error_at(&path))?
         };
-        let opened_before = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let opened_before = file.metadata().map_err(io_error_at(&path))?;
         if !opened_before.is_file()
             || !Self::historical_autonomous_recovery_publication_metadata_unchanged(
                 &before,
@@ -258,12 +254,9 @@ impl Kura {
         std::io::Read::by_ref(&mut file)
             .take(u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES)?.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened_after = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let after = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let opened_after = file.metadata().map_err(io_error_at(&path))?;
+        let after = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         if bytes.len() != usize::try_from(before.len())?
             || !Self::historical_autonomous_recovery_publication_metadata_unchanged(
                 &before,
@@ -489,8 +482,8 @@ impl Kura {
         inventory: &HistoricalAutonomousRecoveryPublicationInventory,
     ) -> Result<()> {
         for directory in &inventory.directories {
-            let current = std::fs::symlink_metadata(&directory.path)
-                .map_err(|error| Error::IO(error, directory.path.clone()))?;
+            let current =
+                std::fs::symlink_metadata(&directory.path).map_err(io_error_at(&directory.path))?;
             if current.file_type().is_symlink()
                 || !current.file_type().is_dir()
                 || !Self::sidecar_directory_metadata_unchanged(&directory.metadata, &current)
@@ -502,8 +495,8 @@ impl Kura {
             }
         }
         for artifact in &inventory.artifacts {
-            let current = std::fs::symlink_metadata(&artifact.path)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            let current =
+                std::fs::symlink_metadata(&artifact.path).map_err(io_error_at(&artifact.path))?;
             if !Self::historical_autonomous_recovery_publication_metadata_unchanged(
                 &artifact.metadata,
                 &current,
@@ -540,13 +533,11 @@ impl Kura {
                 index_path: directory.clone(),
                 directories: vec![namespace_directory],
             };
-            let directory_before = std::fs::symlink_metadata(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_before =
+                std::fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
             let mut paths = Vec::new();
-            for child in std::fs::read_dir(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?
-            {
-                let child = child.map_err(|error| Error::IO(error, directory.clone()))?;
+            for child in std::fs::read_dir(&directory).map_err(io_error_at(&directory))? {
+                let child = child.map_err(io_error_at(&directory))?;
                 if artifacts.len().saturating_add(paths.len())
                     == HISTORICAL_AUTONOMOUS_RECOVERY_PUBLICATION_MAX_ARTIFACTS
                 {
@@ -640,8 +631,8 @@ impl Kura {
                     ));
                 }
             }
-            let directory_after = std::fs::symlink_metadata(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_after =
+                std::fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
             if !Self::sidecar_directory_metadata_unchanged(&directory_before, &directory_after)
                 || !Self::progress_mutation_namespace_unchanged(&namespace)
             {
@@ -706,7 +697,7 @@ impl Kura {
         let opened = artifact
             .file
             .metadata()
-            .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            .map_err(io_error_at(&artifact.path))?;
         if !Self::historical_autonomous_recovery_publication_metadata_unchanged(
             &artifact.metadata,
             &opened,
@@ -725,7 +716,7 @@ impl Kura {
             let current =
                 rustix::fs::statat(&immediate.file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(std::io::Error::from)
-                    .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+                    .map_err(io_error_at(&artifact.path))?;
             if rustix::fs::FileType::from_raw_mode(current.st_mode)
                 != rustix::fs::FileType::RegularFile
                 || current.st_dev as u64 != opened.dev()
@@ -739,13 +730,13 @@ impl Kura {
             }
             rustix::fs::unlinkat(&immediate.file, name, rustix::fs::AtFlags::empty())
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+                .map_err(io_error_at(&artifact.path))?;
         }
 
         #[cfg(not(unix))]
         {
-            let current = std::fs::symlink_metadata(&artifact.path)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            let current =
+                std::fs::symlink_metadata(&artifact.path).map_err(io_error_at(&artifact.path))?;
             if current.file_type().is_symlink()
                 || !current.file_type().is_file()
                 || !Self::historical_autonomous_recovery_publication_metadata_unchanged(
@@ -759,8 +750,7 @@ impl Kura {
                     "historical recovery publication artifact changed before no-follow removal",
                 ));
             }
-            std::fs::remove_file(&artifact.path)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            std::fs::remove_file(&artifact.path).map_err(io_error_at(&artifact.path))?;
         }
         Ok(())
     }

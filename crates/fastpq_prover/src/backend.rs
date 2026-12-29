@@ -2563,16 +2563,20 @@ mod tests {
         batch
     }
 
-    #[test]
-    fn transcript_challenges_are_deterministic() {
-        let mut transcript = Transcript::initialise(
+    fn test_transcript(parameter: &str, expectation: &str) -> Transcript {
+        Transcript::initialise(
             &crate::proof::PublicIO::default(),
-            "fastpq-lane-balanced",
+            parameter,
             1,
             1,
             TRANSCRIPT_TAG_INIT,
         )
-        .expect("transcript");
+        .expect(expectation)
+    }
+
+    #[test]
+    fn transcript_challenges_are_deterministic() {
+        let mut transcript = test_transcript("fastpq-lane-balanced", "transcript");
         transcript.append_message("tag", b"payload");
         let a = transcript.challenge_field("gamma");
         let b = transcript.challenge_field("gamma");
@@ -2735,14 +2739,7 @@ mod tests {
     #[test]
     fn fold_with_fri_emits_layers_and_betas() {
         let params = fastpq_isi::CANONICAL_PARAMETER_SETS[0];
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            "fastpq-lane-balanced",
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript("fastpq-lane-balanced", "transcript");
         let evaluations = [1u64, 2, 3, 4];
         let (layers, betas) = fold_with_fri(
             &evaluations,
@@ -2762,14 +2759,7 @@ mod tests {
 
     #[test]
     fn fold_with_fri_rejects_invalid_arity() {
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            "fastpq-lane-balanced",
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript("fastpq-lane-balanced", "transcript");
         let err =
             super::fold_with_fri(&[1, 2, 3], 4, 1, &mut transcript).expect_err("invalid arity");
         assert!(matches!(err, super::Error::FriArity(4)));
@@ -2777,14 +2767,7 @@ mod tests {
 
     #[test]
     fn sampled_queries_are_sorted_and_unique() {
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            "fastpq-lane-balanced",
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript("fastpq-lane-balanced", "transcript");
         let indices = super::sample_queries(128, 16, &mut transcript);
         assert_eq!(indices.len(), 16);
         assert!(indices.windows(2).all(|window| window[0] < window[1]));
@@ -2792,14 +2775,7 @@ mod tests {
 
     #[test]
     fn sampled_queries_cap_at_domain_size() {
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            "fastpq-lane-balanced",
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript("fastpq-lane-balanced", "transcript");
         let indices = super::sample_queries(5, 10, &mut transcript);
         assert_eq!(indices.len(), 5);
         let unique: BTreeSet<_> = indices.iter().copied().collect();
@@ -2877,28 +2853,14 @@ mod tests {
     #[test]
     fn fri_folding_reduces_layer_length() {
         let params = fastpq_isi::CANONICAL_PARAMETER_SETS[0];
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript(params.name, "transcript");
         let evaluations: Vec<u64> = (0u64..16).map(|idx| idx + 1).collect();
         let (layers, betas) =
             super::fold_with_fri(&evaluations, 8, params.fri.max_reductions, &mut transcript)
                 .expect("fri folding");
         assert_eq!(layers.len(), betas.len() + 1);
         assert_eq!(betas.len(), 2);
-        let mut transcript_again = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript_again = test_transcript(params.name, "transcript");
         let (repeat_layers, repeat_betas) = super::fold_with_fri(
             &evaluations,
             8,
@@ -2965,26 +2927,12 @@ mod tests {
         let evaluations: Vec<u64> = (0u64..64)
             .map(|idx| idx.wrapping_mul(37).wrapping_add(5) % super::GOLDILOCKS_MODULUS)
             .collect();
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript(params.name, "transcript");
         let (layers, betas) =
             super::fold_with_fri(&evaluations, params.fri.arity, 3, &mut transcript)
                 .expect("fold with fri");
 
-        let mut reference_transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("reference transcript");
+        let mut reference_transcript = test_transcript(params.name, "reference transcript");
         let mut current = evaluations.clone();
         let mut reference_layers = Vec::new();
         let mut reference_betas = Vec::new();
@@ -3015,28 +2963,14 @@ mod tests {
         let evaluations: Vec<u64> = (0u64..64)
             .map(|idx| idx.wrapping_mul(19).wrapping_add(11) % super::GOLDILOCKS_MODULUS)
             .collect();
-        let mut transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("transcript");
+        let mut transcript = test_transcript(params.name, "transcript");
         let (baseline_layers, _) =
             super::fold_with_fri(&evaluations, params.fri.arity, 3, &mut transcript)
                 .expect("baseline fold");
 
         let mut mutated = evaluations.clone();
         mutated[0] = mutated[0].wrapping_add(1);
-        let mut reference_transcript = Transcript::initialise(
-            &crate::proof::PublicIO::default(),
-            params.name,
-            1,
-            1,
-            TRANSCRIPT_TAG_INIT,
-        )
-        .expect("reference transcript");
+        let mut reference_transcript = test_transcript(params.name, "reference transcript");
         let mut current = mutated.clone();
         let mut mutated_layers = Vec::new();
         let mut round = 0usize;
@@ -3094,22 +3028,8 @@ mod tests {
                 let evaluations = planner.lde_columns(std::slice::from_ref(&coeffs));
                 let evaluation = evaluations.into_iter().next().expect("evaluation column");
 
-                let mut transcript_a = Transcript::initialise(
-                    &crate::proof::PublicIO::default(),
-                    params.name,
-                    1,
-                    1,
-                    TRANSCRIPT_TAG_INIT,
-                )
-                .expect("transcript");
-                let mut transcript_b = Transcript::initialise(
-                    &crate::proof::PublicIO::default(),
-                    params.name,
-                    1,
-                    1,
-                    TRANSCRIPT_TAG_INIT,
-                )
-                .expect("transcript");
+                let mut transcript_a = test_transcript(params.name, "transcript");
+                let mut transcript_b = test_transcript(params.name, "transcript");
 
                 let (layers_a, betas_a) = fold_with_fri(
                     &evaluation,

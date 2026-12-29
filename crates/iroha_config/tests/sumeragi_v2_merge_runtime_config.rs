@@ -59,10 +59,8 @@ merge_signing_guard_total_bytes = 18000000
     );
     assert_eq!(limits.merge_sidecar_deferred_block_capacity.get(), 17);
     assert_eq!(limits.merge_sidecar_future_block_distance.get(), 19);
-    assert_eq!(
-        limits.merge_sidecar_request_timeout,
-        Duration::from_millis(2_300)
-    );
+    let timeout = limits.merge_sidecar_request_timeout;
+    assert_eq!(timeout, Duration::from_millis(2_300));
     assert_eq!(limits.merge_sidecar_outbound_sessions_per_source.get(), 5);
     assert_eq!(
         limits.merge_sidecar_outbound_bytes_per_source.get(),
@@ -125,10 +123,8 @@ merge_signing_guard_total_bytes = {total_bytes}
     );
     assert_eq!(limits.merge_sidecar_deferred_block_capacity.get(), 2);
     assert_eq!(limits.merge_sidecar_future_block_distance.get(), 1);
-    assert_eq!(
-        limits.merge_sidecar_request_timeout,
-        Duration::from_millis(1)
-    );
+    let timeout = limits.merge_sidecar_request_timeout;
+    assert_eq!(timeout, Duration::from_millis(1));
     assert_eq!(limits.merge_sidecar_outbound_sessions_per_source.get(), 1);
     assert_eq!(
         limits.merge_sidecar_outbound_bytes_per_source.get(),

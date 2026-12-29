@@ -105,11 +105,7 @@ fn soranet_handshake_rng_reads_os_entropy() {
 fn soranet_transport_delegation_challenge_rng_failure_is_fail_closed() {
     let error = generate_soranet_transport_delegation_challenge(&mut FailingTryRng)
         .expect_err("challenge entropy failure must stop the handshake");
-    assert!(matches!(
-        error,
-        Error::HandshakeSoranet(message)
-            if message == "SoraNet delegation challenge RNG failed: failing p2p ticket RNG"
-    ));
+    assertion_rows! { assert!(matches!( error, Error::HandshakeSoranet(message) if message == "SoraNet delegation challenge RNG failed: failing p2p ticket RNG" )); }
 }
 
 #[test]
@@ -157,16 +153,8 @@ fn admission_transcript_binds_resumption_presence_and_value() {
     assert_ne!(hello_absent, hello_a);
     assert_ne!(hello_absent, hello_b);
     assert_ne!(hello_a, hello_b);
-    assert!(
-        hello_a
-            .windows(resume_a.len())
-            .any(|window| window == resume_a.as_slice())
-    );
-    assert!(
-        hello_b
-            .windows(resume_b.len())
-            .any(|window| window == resume_b.as_slice())
-    );
+    assertion_rows! { assert!( hello_a .windows(resume_a.len()) .any(|window| window == resume_a.as_slice()) ); }
+    assertion_rows! { assert!( hello_b .windows(resume_b.len()) .any(|window| window == resume_b.as_slice()) ); }
     let transcript_absent = pow::derive_admission_transcript(&hello_absent);
     let transcript_a = pow::derive_admission_transcript(&hello_a);
     let transcript_b = pow::derive_admission_transcript(&hello_b);
@@ -220,14 +208,7 @@ fn puzzle_ticket_mints_and_verifies() {
         .mint_challenge_ticket(&transcript, &mut rng)
         .expect("mint ticket")
         .expect("ticket bytes present");
-    assert_eq!(
-        minted
-            .admission
-            .expect("admission present")
-            .pow
-            .difficulty(),
-        puzzle_params.difficulty()
-    );
+    assertion_rows! { assert_eq!( minted .admission .expect("admission present") .pow .difficulty(), puzzle_params.difficulty() ); }
 
     let verification = config
         .verify_challenge_ticket(
@@ -239,21 +220,14 @@ fn puzzle_ticket_mints_and_verifies() {
             &transcript,
         )
         .expect("verify ticket");
-    assert_eq!(
-        verification.expect("verification summary").pow.difficulty(),
-        puzzle_params.difficulty()
-    );
+    assertion_rows! { assert_eq!( verification.expect("verification summary").pow.difficulty(), puzzle_params.difficulty() ); }
 
     let mut corrupted = minted.ticket.expect("ticket bytes present");
     // Corrupt the version byte to guarantee a parse/verify failure.
     // Flipping solution bytes is probabilistic for low difficulties (it may still satisfy
     // the leading-zero predicate), so do not rely on it in tests.
     corrupted[0] ^= 0xFF;
-    assert!(
-        config
-            .verify_challenge_ticket(&corrupted, &transcript)
-            .is_err()
-    );
+    assertion_rows! { assert!( config .verify_challenge_ticket(&corrupted, &transcript) .is_err() ); }
 }
 
 #[test]
@@ -322,10 +296,7 @@ fn mint_challenge_ticket_reports_rng_failure() {
     match err {
         ChallengeMintError::Pow(pow::MintError::RandomBytes { operation, message }) => {
             assert_eq!(operation, "minting PoW client nonce");
-            assert!(
-                message.contains("failing p2p ticket RNG"),
-                "unexpected message: {message}"
-            );
+            assertion_rows! { assert!( message.contains("failing p2p ticket RNG"), "unexpected message: {message}" ); }
         }
         other => panic!("expected PoW RNG failure, got {other:?}"),
     }
@@ -512,26 +483,15 @@ fn revocation_store_capacity_fails_closed_without_forgetting_replays() {
     let capacity_err = config
         .verify_challenge_ticket(second.ticket.as_ref().expect("ticket bytes"), &transcript)
         .expect_err("full store must fail closed");
-    assert!(matches!(
-        capacity_err,
-        ChallengeVerifyError::RevocationStore(_)
-    ));
-    assert_eq!(
-        config.active_revocations(),
-        1,
-        "capacity-one store must retain the first consumption record"
-    );
+    assertion_rows! { assert!(matches!( capacity_err, ChallengeVerifyError::RevocationStore(_) )); }
+    assertion_rows! { assert_eq!( config.active_revocations(), 1, "capacity-one store must retain the first consumption record" ); }
     let replay_err = config
         .verify_challenge_ticket(first.ticket.as_ref().expect("ticket bytes"), &transcript)
         .expect_err("first ticket must remain consumed");
     assert!(matches!(replay_err, ChallengeVerifyError::Replay));
 
     config.purge_expired_revocations().expect("purge succeeds");
-    assert_eq!(
-        config.active_revocations(),
-        1,
-        "purge should not drop non-expired entries"
-    );
+    assertion_rows! { assert_eq!( config.active_revocations(), 1, "purge should not drop non-expired entries" ); }
 }
 
 #[test]
@@ -725,10 +685,7 @@ fn raw_ticket_rejected_with_signed_key_present() {
     let err = config
         .verify_challenge_ticket(&ticket_bytes, &transcript)
         .expect_err("raw ticket must fail when signed-ticket key is configured");
-    assert!(matches!(
-        err,
-        ChallengeVerifyError::Pow(pow::Error::Malformed(_))
-    ));
+    assertion_rows! { assert!(matches!( err, ChallengeVerifyError::Pow(pow::Error::Malformed(_)) )); }
 }
 
 #[test]
@@ -774,10 +731,7 @@ fn signed_challenge_ticket_rejects_client_hello_substitution_before_signature_wo
     let err = config
         .verify_challenge_ticket(&signed.encode(), &substituted)
         .expect_err("signed ticket must be bound to the exact client hello");
-    assert!(matches!(
-        err,
-        ChallengeVerifyError::Pow(pow::Error::TranscriptMismatch)
-    ));
+    assertion_rows! { assert!(matches!( err, ChallengeVerifyError::Pow(pow::Error::TranscriptMismatch) )); }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -828,10 +782,7 @@ async fn puzzle_work_is_offloaded_serialized_and_remains_bounded_after_cancellat
         },
     ));
     tokio::task::yield_now().await;
-    assert!(
-        !cancelled_waiter_started.load(Ordering::Acquire),
-        "a queued handshake must apply backpressure before blocking work starts"
-    );
+    assertion_rows! { assert!( !cancelled_waiter_started.load(Ordering::Acquire), "a queued handshake must apply backpressure before blocking work starts" ); }
     cancelled_waiter.abort();
     let _ = cancelled_waiter.await;
 
@@ -844,10 +795,7 @@ async fn puzzle_work_is_offloaded_serialized_and_remains_bounded_after_cancellat
         },
     ));
     tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(
-        !second_started.load(Ordering::Acquire),
-        "a retry cannot overlap uncancellable blocking puzzle work"
-    );
+    assertion_rows! { assert!( !second_started.load(Ordering::Acquire), "a retry cannot overlap uncancellable blocking puzzle work" ); }
 
     release_first.send(()).expect("release first puzzle work");
     let result = tokio::time::timeout(Duration::from_secs(1), second)
@@ -857,10 +805,7 @@ async fn puzzle_work_is_offloaded_serialized_and_remains_bounded_after_cancellat
         .expect("retry puzzle work should succeed");
     assert_eq!(result, 2);
     assert!(second_started.load(Ordering::Acquire));
-    assert!(
-        !cancelled_waiter_started.load(Ordering::Acquire),
-        "disconnecting while queued must remove work before it reaches Argon2"
-    );
+    assertion_rows! { assert!( !cancelled_waiter_started.load(Ordering::Acquire), "disconnecting while queued must remove work before it reaches Argon2" ); }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -934,11 +879,7 @@ async fn closed_puzzle_work_gate_fails_closed_without_running_work() {
     .await
     .expect_err("a closed puzzle gate must reject work");
 
-    assert!(matches!(
-        error,
-        Error::HandshakeSoranet(message)
-            if message.starts_with("SoraNet puzzle work gate closed:")
-    ));
+    assertion_rows! { assert!(matches!( error, Error::HandshakeSoranet(message) if message.starts_with("SoraNet puzzle work gate closed:") )); }
     assert!(!started.load(Ordering::Acquire));
 }
 
@@ -1077,11 +1018,7 @@ async fn inbound_puzzle_verification_rejects_an_invalid_ticket() {
     .await
     .expect_err("malformed inbound puzzle ticket must be rejected");
 
-    assert!(matches!(
-        error,
-        Error::HandshakeSoranet(message)
-            if message.contains("unsupported pow ticket version")
-    ));
+    assertion_rows! { assert!(matches!( error, Error::HandshakeSoranet(message) if message.contains("unsupported pow ticket version") )); }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1129,8 +1066,5 @@ async fn inbound_puzzle_ticket_expiring_while_queued_is_rejected() {
         .expect("expired queued verification should finish promptly")
         .expect("queued verification task must not panic")
         .expect_err("ticket freshness must be checked after queue admission");
-    assert!(matches!(
-        error,
-        Error::HandshakeSoranet(message) if message.contains("puzzle ticket expired")
-    ));
+    assertion_rows! { assert!(matches!( error, Error::HandshakeSoranet(message) if message.contains("puzzle ticket expired") )); }
 }

@@ -5,41 +5,86 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
 use iroha_config::parameters::actual::SumeragiV2Config;
 use thiserror::Error;
 
+#[cfg(test)]
+use super::authority;
 use super::{
     AdmissionDecision, AdmissionRequest, CandidateAdmission, CoordinatorFault,
     DurablePayloadReference, LifecycleContext, LifecycleCoordinator, LifecycleDigest, LifecycleKey,
     LifecycleStage, LifecycleStageKind, LifecycleState, LifecycleWorkClass, TerminalOutcome,
-    authority::{self, AuthenticatedEpisodeAuthority},
+    authority::AuthenticatedEpisodeAuthority,
     ledger::{
         LifecycleLedgerError, LifecycleLedgerRecordV1, LifecycleLedgerStoreV1, LifecycleLedgerV1,
+        RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
     },
     replay_authority::{
         CertifiedServeTerminalReplayAuthorityPairV1, LifecycleReplayAuthorityV1,
-        PreparedDurableCertifiedFetchStartupV1,
+        PreparedDurableCertifiedFetchStartupV1, RecoveredLifecycleNextWalVoteCandidateProjectionV1,
     },
     schema::{CausalRoot, DurableContinuation, DurableContinuationEdge},
     wal_recovery::{
         AuthenticatedRecoveredWalControlProjection,
-        AuthenticatedRecoveredWalDecisionFetchProjection,
+        AuthenticatedRecoveredWalDecisionFetchProjection, RecoveredDecisionFetchStoreProjectionV1,
+        RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
     },
     work_registry::{
         AuthenticatedRecoveredWalSignProjection, CertifiedServeRegistryBatchPublicationError,
         ConcreteLifecycleWorkRegistry, PreparedCertifiedServeRegistryBatchV1,
     },
 };
-
+#[cfg(test)]
+use iroha_config::parameters::actual::SumeragiV2Config;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+use thiserror::Error;
 /// Exclusive WAL-owned startup projection admitted by storage recovery.
 #[derive(Clone, Copy)]
 enum RecoveredWalStartupProjectionV1<'authority> {
     None,
     PhaseVote(&'authority AuthenticatedRecoveredWalSignProjection),
+    PhaseBroadcast(
+        &'authority AuthenticatedRecoveredWalSignProjection,
+        &'authority super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+    ),
+    PhaseBroadcastAndSign(
+        &'authority AuthenticatedRecoveredWalSignProjection,
+        &'authority RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        &'authority RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+    ),
+    PhaseBroadcastAndNextSign(
+        &'authority AuthenticatedRecoveredWalSignProjection,
+        &'authority RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        &'authority super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        &'authority RecoveredLifecycleNextWalVoteCandidateProjectionV1,
+    ),
     ControlSign(&'authority AuthenticatedRecoveredWalControlProjection),
+    ControlBroadcast(
+        &'authority AuthenticatedRecoveredWalControlProjection,
+        &'authority super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+    ),
+    ControlBroadcastAndSign(
+        &'authority AuthenticatedRecoveredWalControlProjection,
+        &'authority RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        &'authority RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+    ),
     DecisionFetch(&'authority AuthenticatedRecoveredWalDecisionFetchProjection),
+    DecisionStore(
+        &'authority AuthenticatedRecoveredWalDecisionFetchProjection,
+        &'authority RecoveredDecisionFetchStoreProjectionV1,
+    ),
     DecisionApply(&'authority crate::sumeragi::v2::RecoveredDecisionApplyStagedStorageV1),
 }
+#[cfg(test)]
+use super::RolloverSnapshot;
+#[cfg(test)]
+use crate::sumeragi::v2_certified_serve_payload_store::{
+    CertifiedServePayloadNegativeOutcome, DurableCertifiedServeAdmissionReceipt,
+};
 use crate::sumeragi::{
     v2::VerifiedHeightContext,
     v2_body_store::{
@@ -51,14 +96,6 @@ use crate::sumeragi::{
         CertifiedServePayloadStoreError, CertifiedServePayloadStoreV1,
     },
 };
-
-#[cfg(test)]
-use super::RolloverSnapshot;
-#[cfg(test)]
-use crate::sumeragi::v2_certified_serve_payload_store::{
-    CertifiedServePayloadNegativeOutcome, DurableCertifiedServeAdmissionReceipt,
-};
-
 /// Storage-authenticated identity of one terminal Validate with no successor.
 ///
 /// The body outcome is consumed while this seal is minted and cannot be
@@ -72,7 +109,6 @@ struct AuthenticatedValidateNoSuccessorRecovery {
     stage: LifecycleStage,
     payload: DurablePayloadReference,
 }
-
 /// Ledger-authenticated claim for one terminal Validate body outcome.
 ///
 /// The claim is not storage authority: its private fields are decoded from one
@@ -88,7 +124,6 @@ pub(in crate::sumeragi) struct TerminalValidateNoSuccessorClaim {
     stage: LifecycleStage,
     payload: DurablePayloadReference,
 }
-
 impl TerminalValidateNoSuccessorClaim {
     /// Compare one sealed body-store outcome with the complete ledger identity.
     pub(in crate::sumeragi) fn matches_outcome(
@@ -105,7 +140,6 @@ impl TerminalValidateNoSuccessorClaim {
             outcome,
         )
     }
-
     fn into_authenticated(self) -> AuthenticatedValidateNoSuccessorRecovery {
         AuthenticatedValidateNoSuccessorRecovery {
             key: self.key,
@@ -116,7 +150,6 @@ impl TerminalValidateNoSuccessorClaim {
         }
     }
 }
-
 /// Move-only, post-authentication join between durable logical rows and their
 /// exact storage-reconstructed work.
 ///
@@ -140,13 +173,11 @@ pub(crate) struct AuthenticatedLifecycleRecoveryCut {
     validate_no_successor: BTreeMap<LifecycleKey, AuthenticatedValidateNoSuccessorRecovery>,
     serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
 }
-
 impl AuthenticatedLifecycleRecoveryCut {
     /// Consume the exact post-prune Serve payload census into its owner.
     pub(super) fn into_serve_payloads(self) -> AuthenticatedCertifiedServePayloadRecoveryCut {
         self.serve_payloads
     }
-
     /// Assemble an exact test fixture from already authenticated projections.
     ///
     /// Production recovery must use the sealed storage-only factory matching
@@ -212,7 +243,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             serve_payloads,
         })
     }
-
     // STORAGE_ONLY_LIFECYCLE_RECOVERY_ASSEMBLER_BEGIN
     /// Assemble the bounded storage-only recovery cut from one exact opened frame.
     ///
@@ -249,7 +279,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             serve_payloads,
         })
     }
-
     /// Assemble storage-only recovery while consuming exact terminal Validate outcomes.
     ///
     /// All ledger and Certified-Serve checks finish before the body-store
@@ -273,7 +302,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             None,
         )
     }
-
     /// Assemble the sole Ready-Fetch production startup recovery cut.
     ///
     /// The opaque Fetch phase moves every logical candidate directly into this
@@ -298,7 +326,6 @@ impl AuthenticatedLifecycleRecoveryCut {
         )?;
         Ok((recovery, fetches))
     }
-
     /// Assemble one exact post-fsync recovered-WAL Sign crash cut.
     ///
     /// This remains a storage-only factory: its only additional input is the
@@ -347,7 +374,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             serve_payloads,
         })
     }
-
     /// Assemble a repaired-WAL Sign cut together with terminal Validate outcomes.
     ///
     /// The opaque installed Sign projection remains borrowed while the exact
@@ -369,7 +395,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             None,
         )
     }
-
     /// Assemble the final repaired-WAL Sign, every durable Ready-Fetch, and
     /// all terminal Validate outcomes from one exact post-repair frame.
     ///
@@ -395,7 +420,77 @@ impl AuthenticatedLifecycleRecoveryCut {
         )?;
         Ok((recovery, fetches))
     }
-
+    /// Assemble an exact recovered Validate→Sign→Broadcast phase-vote cut.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_phase_broadcast_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        projection: &AuthenticatedRecoveredWalSignProjection,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::PhaseBroadcast(projection, broadcast),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
+    /// Assemble an exact phase Prepare-Broadcast plus follow-on Commit Sign.
+    ///
+    /// The repaired Validate/Prepare lineage, frame-bound pair, and executable
+    /// two-child projection remain one exclusive startup class. Both live
+    /// children splice before the all-row census; unrelated durable carriers
+    /// are preserved and authenticated independently.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_phase_broadcast_and_sign_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        projection: &AuthenticatedRecoveredWalSignProjection,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(projection, pair, combined),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
+    /// Assemble the same phase pair after executable ownership has split into
+    /// its two cold registry carriers.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_phase_broadcast_and_next_sign_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        projection: &AuthenticatedRecoveredWalSignProjection,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        next_sign: &RecoveredLifecycleNextWalVoteCandidateProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(
+                projection, pair, broadcast, next_sign,
+            ),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
     /// Assemble the exact standalone control Sign with every durable Fetch.
     ///
     /// The exclusive startup-projection enum makes a phase-vote/control pair
@@ -419,7 +514,54 @@ impl AuthenticatedLifecycleRecoveryCut {
         )?;
         Ok((recovery, fetches))
     }
-
+    /// Assemble an exact Advanced control Sign with its sole live Broadcast.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_control_broadcast_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        control: &AuthenticatedRecoveredWalControlProjection,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::ControlBroadcast(control, broadcast),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
+    /// Assemble an exact control-Proposal Broadcast plus follow-on WAL Vote Sign.
+    ///
+    /// The frame-bound pair and executable combined projection are borrowed as
+    /// one exclusive WAL startup class. Both live child candidates are spliced
+    /// before the all-row census runs, so neither can survive a partial
+    /// admission and unrelated durable Fetch owners remain independently
+    /// authenticated.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_control_broadcast_and_sign_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        control: &AuthenticatedRecoveredWalControlProjection,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(control, pair, combined),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
     /// Assemble the standalone Decision Fetch with every durable body-backed Fetch.
     ///
     /// The exclusive startup enum prevents coexistence with a phase vote or
@@ -443,7 +585,26 @@ impl AuthenticatedLifecycleRecoveryCut {
         )?;
         Ok((recovery, fetches))
     }
-
+    /// Assemble an advanced recovered WAL Fetch with its sole live Store child.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn assemble_storage_only_with_recovered_decision_store_and_durable_fetch_startup(
+        ledger: LifecycleLedgerV1,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+        body_store: &mut V2BodyStore,
+        fetch: &AuthenticatedRecoveredWalDecisionFetchProjection,
+        store: &RecoveredDecisionFetchStoreProjectionV1,
+        mut fetches: PreparedDurableCertifiedFetchStartupV1,
+    ) -> Result<(Self, PreparedDurableCertifiedFetchStartupV1), LifecycleRecoveryAssemblyError>
+    {
+        let recovery = Self::assemble_storage_only_with_terminal_validate_outcomes(
+            ledger,
+            serve_payloads,
+            body_store,
+            RecoveredWalStartupProjectionV1::DecisionStore(fetch, store),
+            Some(&mut fetches),
+        )?;
+        Ok((recovery, fetches))
+    }
     /// Assemble one exact recovered Decision body chain with every unrelated
     /// durable Ready-Fetch row.
     ///
@@ -469,7 +630,6 @@ impl AuthenticatedLifecycleRecoveryCut {
         )?;
         Ok((recovery, fetches))
     }
-
     #[allow(clippy::result_large_err)]
     fn assemble_storage_only_with_terminal_validate_outcomes(
         ledger: LifecycleLedgerV1,
@@ -503,7 +663,6 @@ impl AuthenticatedLifecycleRecoveryCut {
                 serve_payloads,
             });
         }
-
         let mut catalog = match body_store.detach_terminal_validate_outcome_catalog() {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -551,15 +710,13 @@ impl AuthenticatedLifecycleRecoveryCut {
         Ok(recovery)
     }
     // STORAGE_ONLY_LIFECYCLE_RECOVERY_ASSEMBLER_END
-
     fn authenticates_opened_ledger(&self, opened: &LifecycleLedgerV1) -> bool {
         &self.authenticated_ledger == opened
     }
-
     /// Assemble the empty logical side of a focused recovered-WAL fixture from
     /// a real authenticated payload-store cut.
     #[cfg(test)]
-    pub(crate) fn empty_for_recovered_wal_test(
+    pub(in crate::sumeragi) fn empty_for_recovered_wal_test(
         verified: &VerifiedHeightContext,
         authenticated_ledger: LifecycleLedgerV1,
         serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
@@ -571,7 +728,20 @@ impl AuthenticatedLifecycleRecoveryCut {
         }
         Self::from_authenticated_parts(authenticated_ledger, [], [], serve_payloads)
     }
-
+    /// Open the exact ledger frame and assemble an empty recovered-WAL test cut.
+    #[cfg(test)]
+    pub(crate) fn open_empty_for_recovered_wal_test(
+        verified: &VerifiedHeightContext,
+        ledger_root: &Path,
+        serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
+    ) -> Result<Self, LifecycleOpenError> {
+        let context = super::projection::lifecycle_context(verified.context());
+        let (_ledger_store, ledger) = LifecycleLedgerStoreV1::open(ledger_root, context)?;
+        Self::empty_for_recovered_wal_test(verified, ledger, serve_payloads).ok_or_else(|| {
+            LifecycleOpenErrorKind::InvalidRecovery("empty recovered-WAL test cut is inconsistent")
+                .into()
+        })
+    }
     // RECOVERED_WAL_SIGN_RECOVERY_SPLICE_BEGIN
     /// Replace one exact recovered Validate parent by its authenticated WAL
     /// Sign successor, or accept an already-repaired exact child.
@@ -597,7 +767,6 @@ impl AuthenticatedLifecycleRecoveryCut {
         }
         projection.splice_candidates(&mut self.candidates)
     }
-
     /// Revalidate the post-splice recovery ownership without exposing either
     /// retained candidate.
     pub(super) fn owns_recovered_wal_sign(
@@ -613,7 +782,52 @@ impl AuthenticatedLifecycleRecoveryCut {
                 .contains_key(&projection.child_key())
             && projection.owns_spliced_candidates(&self.candidates)
     }
-
+    /// Revalidate the exact live Broadcast beneath one recovered phase vote.
+    pub(super) fn owns_recovered_phase_broadcast(
+        &self,
+        projection: &AuthenticatedRecoveredWalSignProjection,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+    ) -> bool {
+        projection.belongs_to_context(self.context)
+            && broadcast.owns_spliced_candidate(&self.candidates)
+            && projection.signed_broadcast_chain_is_exact(
+                self.context,
+                self.authenticated_ledger.records(),
+                broadcast,
+            )
+    }
+    /// Revalidate both children of one frame-bound phase Prepare successor.
+    pub(super) fn owns_recovered_phase_broadcast_and_sign(
+        &self,
+        projection: &AuthenticatedRecoveredWalSignProjection,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+    ) -> bool {
+        projection.belongs_to_context(self.context)
+            && pair.exactly_matches_ledger(&self.authenticated_ledger)
+            && recovered_phase_broadcast_and_sign_records(
+                &self.authenticated_ledger,
+                projection,
+                pair,
+                combined,
+            )
+            .is_some()
+            && combined.owns_spliced_candidates(&self.candidates)
+    }
+    /// Revalidate the split phase Broadcast and next-Sign carriers.
+    pub(super) fn owns_recovered_phase_broadcast_and_next_sign(
+        &self,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        next_sign: &RecoveredLifecycleNextWalVoteCandidateProjectionV1,
+    ) -> bool {
+        matches!(
+            pair.parent(),
+            super::ledger::RecoveredLifecycleSignedBroadcastAndSignParentV1::PhasePrepare { .. }
+        ) && pair.exactly_matches_ledger(&self.authenticated_ledger)
+            && broadcast.owns_spliced_candidate(&self.candidates)
+            && next_sign.owns_spliced_candidate(&self.candidates)
+    }
     /// Revalidate the exact standalone control Sign retained by recovery.
     pub(super) fn owns_recovered_wal_control_sign(
         &self,
@@ -622,7 +836,46 @@ impl AuthenticatedLifecycleRecoveryCut {
         projection.belongs_to_context(self.context)
             && projection.owns_spliced_candidate(&self.candidates)
     }
-
+    /// Revalidate the exact live Broadcast retained beneath its control WAL parent.
+    pub(super) fn owns_recovered_control_broadcast(
+        &self,
+        control: &AuthenticatedRecoveredWalControlProjection,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+    ) -> bool {
+        control.belongs_to_context(self.context)
+            && broadcast.owns_spliced_candidate(&self.candidates)
+    }
+    /// Revalidate both children of one frame-bound control Proposal successor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn owns_recovered_control_broadcast_and_sign(
+        &self,
+        control: &AuthenticatedRecoveredWalControlProjection,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+    ) -> bool {
+        control.belongs_to_context(self.context)
+            && pair.exactly_matches_ledger(&self.authenticated_ledger)
+            && recovered_control_broadcast_and_sign_records(
+                &self.authenticated_ledger,
+                control,
+                pair,
+                combined,
+            )
+            .is_some()
+            && combined.owns_spliced_candidates(&self.candidates)
+    }
+    /// Revalidate both already-split carriers of one control-owned durable pair.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn owns_recovered_control_broadcast_and_next_sign(
+        &self,
+        pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+        broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+        next_sign: &RecoveredLifecycleNextWalVoteCandidateProjectionV1,
+    ) -> bool {
+        pair.exactly_matches_ledger(&self.authenticated_ledger)
+            && broadcast.owns_spliced_candidate(&self.candidates)
+            && next_sign.owns_spliced_candidate(&self.candidates)
+    }
     /// Revalidate the exact standalone Decision Fetch retained by recovery.
     pub(super) fn owns_recovered_wal_decision_fetch(
         &self,
@@ -631,7 +884,16 @@ impl AuthenticatedLifecycleRecoveryCut {
         projection.belongs_to_context(self.context)
             && projection.owns_spliced_candidate(&self.candidates)
     }
-
+    /// Revalidate the exact recovered Store child retained by cold recovery.
+    pub(super) fn owns_recovered_decision_store(
+        &self,
+        fetch: &AuthenticatedRecoveredWalDecisionFetchProjection,
+        store: &RecoveredDecisionFetchStoreProjectionV1,
+    ) -> bool {
+        fetch.belongs_to_context(self.context)
+            && store.context() == self.context
+            && store.owns_spliced_candidate(&self.candidates)
+    }
     /// Seed the opaque installed projection's exact Validate parent.
     #[cfg(test)]
     pub(super) fn seed_recovered_wal_parent_for_test(
@@ -643,7 +905,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             && self.validate_no_successor.is_empty()
             && projection.seed_parent_candidate_for_test(&mut self.candidates)
     }
-
     /// Seed the opaque installed projection's exact Sign child.
     #[cfg(test)]
     pub(super) fn seed_recovered_wal_child_for_test(
@@ -655,7 +916,6 @@ impl AuthenticatedLifecycleRecoveryCut {
             && self.validate_no_successor.is_empty()
             && projection.seed_child_candidate_for_test(&mut self.candidates)
     }
-
     /// Seed both opaque projection sides for an ambiguity-preservation test.
     #[cfg(test)]
     pub(super) fn seed_both_recovered_wal_candidates_for_test(
@@ -669,7 +929,6 @@ impl AuthenticatedLifecycleRecoveryCut {
     }
     // RECOVERED_WAL_SIGN_RECOVERY_SPLICE_END
 }
-
 /// Owned failure from the storage-only recovery-cut assembler.
 ///
 /// The exact opened LedgerV1 frame and the move-only authenticated Serve cut
@@ -685,7 +944,6 @@ pub(crate) struct LifecycleRecoveryAssemblyError {
     _authenticated_ledger: LifecycleLedgerV1,
     _serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
 }
-
 impl LifecycleRecoveryAssemblyError {
     /// Borrow the typed, non-authorizing diagnostic.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -693,7 +951,6 @@ impl LifecycleRecoveryAssemblyError {
         &self.kind
     }
 }
-
 /// Exhaustive reason why durable storage could not form one recovery cut.
 #[derive(Debug, Error)]
 pub(crate) enum LifecycleRecoveryAssemblyErrorKind {
@@ -750,12 +1007,10 @@ pub(crate) enum LifecycleRecoveryAssemblyErrorKind {
     #[error("Certified-Serve storage recovery is incomplete: {0}")]
     CertifiedServe(#[source] LifecycleOpenError),
 }
-
 /// Failure to open the sole durable lifecycle authority for one height.
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub(crate) struct LifecycleOpenError(LifecycleOpenErrorKind);
-
 #[derive(Debug, Error)]
 enum LifecycleOpenErrorKind {
     #[error("verified height context cannot derive bounded lifecycle authority")]
@@ -767,25 +1022,21 @@ enum LifecycleOpenErrorKind {
     #[error(transparent)]
     PayloadStore(#[from] CertifiedServePayloadStoreError),
 }
-
 impl From<LifecycleOpenErrorKind> for LifecycleOpenError {
     fn from(error: LifecycleOpenErrorKind) -> Self {
         Self(error)
     }
 }
-
 impl From<LifecycleLedgerError> for LifecycleOpenError {
     fn from(error: LifecycleLedgerError) -> Self {
         Self(LifecycleOpenErrorKind::Ledger(error))
     }
 }
-
 impl From<CertifiedServePayloadStoreError> for LifecycleOpenError {
     fn from(error: CertifiedServePayloadStoreError) -> Self {
         Self(LifecycleOpenErrorKind::PayloadStore(error))
     }
 }
-
 /// In-memory durable-open result before either local store is published.
 ///
 /// The coordinator has completed exhaustive recovery and rebinding, but its
@@ -801,31 +1052,26 @@ pub(super) struct PreparedLifecycleCoordinatorOpen {
     retained_serve_payloads: BTreeSet<CertifiedServePayloadId>,
     certified_serve_registry: Option<PreparedCertifiedServeRegistryBatchV1>,
 }
-
 /// Fail-stop durable-open commit error retaining the complete prepared state.
 #[must_use = "failed lifecycle open still owns its prepared coordinator authority"]
 pub(super) struct LifecycleOpenCommitError {
     error: LifecycleOpenError,
     _prepared: PreparedLifecycleCoordinatorOpen,
 }
-
 impl LifecycleOpenCommitError {
     pub(super) fn into_error(self) -> LifecycleOpenError {
         self.error
     }
 }
-
 impl PreparedLifecycleCoordinatorOpen {
     /// Borrow the completely rebound coordinator before store publication.
     pub(super) const fn coordinator(&self) -> &LifecycleCoordinator {
         &self.coordinator
     }
-
     /// Borrow the exact opened LedgerV1 store before publication.
     pub(super) const fn store(&self) -> &LifecycleLedgerStoreV1 {
         &self.store
     }
-
     /// Prune authenticated payload orphans, then publish the exact coordinator
     /// projection, retaining this whole stage on either failure.
     #[allow(clippy::result_large_err)]
@@ -844,7 +1090,6 @@ impl PreparedLifecycleCoordinatorOpen {
         self.coordinator.ledger_store = Some(self.store);
         Ok(self.coordinator)
     }
-
     /// Atomically install the complete Serve/Producer concrete batch around
     /// LedgerV1 publication. Registry preflight failure changes neither owner;
     /// store publication failure removes the staged carriers before returning
@@ -893,7 +1138,6 @@ impl PreparedLifecycleCoordinatorOpen {
         self.coordinator.ledger_store = Some(self.store);
         Ok(self.coordinator)
     }
-
     fn publish_durable_open(
         &self,
         payload_store: &mut CertifiedServePayloadStoreV1,
@@ -929,7 +1173,6 @@ impl PreparedLifecycleCoordinatorOpen {
         Ok(())
     }
 }
-
 impl LifecycleCoordinator {
     fn reconcile_store_ahead_terminal_serve(
         &mut self,
@@ -1053,7 +1296,6 @@ impl LifecycleCoordinator {
         }
         Ok(())
     }
-
     /// Open the sole durable coordinator from a verified height context.
     ///
     /// The persisted ledger owns the ordinal high-water mark. Every live row
@@ -1076,7 +1318,6 @@ impl LifecycleCoordinator {
                 .ok_or(LifecycleOpenErrorKind::InvalidAuthority)?;
         Self::open_with_authority(authority, ledger_root, payload_store, recovery)
     }
-
     /// Open with an already authenticated bounded episode authority.
     #[cfg(test)]
     pub(super) fn open_with_authority(
@@ -1087,7 +1328,6 @@ impl LifecycleCoordinator {
     ) -> Result<Self, LifecycleOpenError> {
         Self::open_with_authority_borrowed(authority, ledger_root, payload_store, &mut recovery)
     }
-
     // RECOVERED_WAL_SIGN_BORROWED_OPEN_BEGIN
     /// Open while retaining the move-only authenticated recovery cut outside
     /// the coordinator transaction.
@@ -1109,7 +1349,6 @@ impl LifecycleCoordinator {
             .commit(payload_store, recovery)
             .map_err(LifecycleOpenCommitError::into_error)
     }
-
     /// Complete recovery and rebinding without publishing either local store.
     pub(super) fn prepare_with_authority_borrowed(
         authority: AuthenticatedEpisodeAuthority,
@@ -1121,7 +1360,6 @@ impl LifecycleCoordinator {
         let (store, ledger) = LifecycleLedgerStoreV1::open(ledger_root, context)?;
         Self::prepare_with_exact_store_borrowed(authority, store, ledger, payload_store, recovery)
     }
-
     /// Prepare from the exact ledger-store instance retained by the consuming
     /// Ready-Fetch storage cut. No caller-selected path can be substituted.
     pub(super) fn prepare_with_authenticated_store_borrowed(
@@ -1133,7 +1371,6 @@ impl LifecycleCoordinator {
         let ledger = store.load()?;
         Self::prepare_with_exact_store_borrowed(authority, store, ledger, payload_store, recovery)
     }
-
     /// Prepare a fully authenticated prospective successor while the exact
     /// retained store still contains its predecessor frame.
     ///
@@ -1164,7 +1401,6 @@ impl LifecycleCoordinator {
             recovery,
         )
     }
-
     fn prepare_with_exact_store_borrowed(
         authority: AuthenticatedEpisodeAuthority,
         store: LifecycleLedgerStoreV1,
@@ -1181,7 +1417,6 @@ impl LifecycleCoordinator {
             recovery,
         )
     }
-
     fn prepare_with_exact_store_successor_borrowed(
         authority: AuthenticatedEpisodeAuthority,
         store: LifecycleLedgerStoreV1,
@@ -1217,7 +1452,6 @@ impl LifecycleCoordinator {
                 .into());
             }
         }
-
         let mut physical_universes = ledger
             .records()
             .iter()
@@ -1334,7 +1568,6 @@ impl LifecycleCoordinator {
             }
         }
         drop(terminal_updates_by_ordinal);
-
         let mut required_candidates = BTreeSet::new();
         let mut required_producers = BTreeSet::new();
         for record in ledger.records() {
@@ -1377,7 +1610,6 @@ impl LifecycleCoordinator {
             )
             .into());
         }
-
         let snapshot = ledger.recovery_snapshot(physical_universes)?;
         let mut coordinator =
             LifecycleCoordinator::new_with_authority(authority, ledger.high_water());
@@ -1459,13 +1691,11 @@ impl LifecycleCoordinator {
         })
     }
     // RECOVERED_WAL_SIGN_BORROWED_OPEN_END
-
     /// Exercise the test-only rollover state transition in focused reducer tests.
     #[cfg(test)]
     pub(crate) fn rollover(&mut self, snapshot: RolloverSnapshot) {
         self.rollover_inner(snapshot, None);
     }
-
     /// Exercise test-only rollover with a retained Serve payload store.
     #[cfg(test)]
     pub(crate) fn rollover_with_payload_store(
@@ -1475,7 +1705,6 @@ impl LifecycleCoordinator {
     ) {
         self.rollover_inner(snapshot, Some(payload_store));
     }
-
     #[cfg(test)]
     fn rollover_inner(
         &mut self,
@@ -1514,7 +1743,6 @@ impl LifecycleCoordinator {
             self.fault = Some(CoordinatorFault::InvalidRollover);
             return;
         };
-
         let mut retired = self.stage_durable_transaction();
         if retired.retire_for_rollover(&snapshot).is_err() {
             self.fault = Some(CoordinatorFault::InvalidRollover);
@@ -1550,7 +1778,6 @@ impl LifecycleCoordinator {
             self.fault = Some(CoordinatorFault::DurabilityFailure);
             return;
         }
-
         let successor_store =
             match LifecycleLedgerStoreV1::open(successor_root, snapshot.successor_context) {
                 Ok((store, existing))
@@ -1587,7 +1814,6 @@ impl LifecycleCoordinator {
         successor.ledger_store = Some(successor_store);
         *self = successor;
     }
-
     #[cfg(test)]
     fn rollover_snapshot_is_exact(&self, snapshot: &RolloverSnapshot) -> bool {
         let live_ordinals = self
@@ -1613,7 +1839,6 @@ impl LifecycleCoordinator {
             && snapshot.retire_ordinals == live_ordinals
             && snapshot.retire_admission_keys == pending_keys
     }
-
     #[cfg(test)]
     fn serve_cancellation_receipts_are_exact(&self, snapshot: &RolloverSnapshot) -> bool {
         let mut cancellations = BTreeMap::new();
@@ -1645,7 +1870,6 @@ impl LifecycleCoordinator {
         }
         expected == cancellations
     }
-
     #[cfg(test)]
     fn serve_wait_rollback_receipts(&self) -> Option<Vec<DurableCertifiedServeAdmissionReceipt>> {
         let mut receipts = Vec::new();
@@ -1658,7 +1882,6 @@ impl LifecycleCoordinator {
         }
         Some(receipts)
     }
-
     #[cfg(test)]
     fn retire_for_rollover(&mut self, snapshot: &RolloverSnapshot) -> Result<(), CoordinatorFault> {
         let cancellations = snapshot
@@ -1742,7 +1965,6 @@ impl LifecycleCoordinator {
         }
         Ok(())
     }
-
     #[cfg(test)]
     fn activate_successor(&mut self, snapshot: RolloverSnapshot) {
         self.records.clear();
@@ -1760,7 +1982,6 @@ impl LifecycleCoordinator {
         self.episode_authority = snapshot.successor_authority;
         self.active_context = snapshot.successor_context;
     }
-
     fn rebind_terminal_serve_producer(
         &mut self,
         serve_ordinal: u128,
@@ -1820,7 +2041,6 @@ impl LifecycleCoordinator {
         Ok(())
     }
 }
-
 fn validate_terminal_validate_no_successor_recovery(
     ledger: &LifecycleLedgerV1,
     recovered: &BTreeMap<LifecycleKey, AuthenticatedValidateNoSuccessorRecovery>,
@@ -1866,7 +2086,6 @@ fn validate_terminal_validate_no_successor_recovery(
     }
     Ok(())
 }
-
 fn decoded_records_by_key(
     ledger: &super::ledger::LifecycleLedgerV1,
 ) -> Result<BTreeMap<LifecycleKey, &LifecycleLedgerRecordV1>, LifecycleOpenError> {
@@ -1883,7 +2102,6 @@ fn decoded_records_by_key(
     }
     Ok(records)
 }
-
 fn ledger_record_at(
     ledger: &super::ledger::LifecycleLedgerV1,
     ordinal: u128,
@@ -1894,13 +2112,11 @@ fn ledger_record_at(
         .ok()
         .and_then(|index| ledger.records().get(index))
 }
-
 fn digest_bytes(bytes: &[u8]) -> LifecycleDigest {
     let mut digest = [0_u8; 32];
     digest.copy_from_slice(bytes);
     LifecycleDigest::new(digest)
 }
-
 fn validate_candidate_record(
     context: LifecycleContext,
     record: &LifecycleLedgerRecordV1,
@@ -1937,14 +2153,12 @@ fn validate_candidate_record(
     }
     Ok(())
 }
-
 struct TerminalUpdate {
     ordinal: u128,
     outcome: TerminalOutcome,
     payload: DurablePayloadReference,
     replay: CertifiedServeTerminalReplayAuthorityPairV1,
 }
-
 /// One payload-store-ahead terminal transition bound to its exact ledger pair.
 ///
 /// The only consuming surface rechecks the immutable source rows before
@@ -1957,7 +2171,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) struct CompleteTipServeTermina
     source_producer: LifecycleLedgerRecordV1,
     terminal: TerminalUpdate,
 }
-
 impl CompleteTipServeTerminalUpdateV1 {
     fn exactly_matches_pair(
         &self,
@@ -1977,7 +2190,6 @@ impl CompleteTipServeTerminalUpdateV1 {
                 &self.terminal.replay,
             )
     }
-
     /// Consume this update only for the exact Pending Serve/Producer source pair.
     ///
     /// The returned tuple is the fixed ledger mutation payload: terminal Serve
@@ -2002,7 +2214,6 @@ impl CompleteTipServeTerminalUpdateV1 {
         (parts.0 == expected_payload && parts.1 == expected_outcome).then_some(parts)
     }
 }
-
 /// Move-only CompleteTip reconciliation of one final payload cut and ledger frame.
 ///
 /// The authenticated payload cut remains owned by this seal. Every final-cut
@@ -2020,7 +2231,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) struct CompleteTipServeRetirem
         BTreeMap<u128, (LifecycleLedgerRecordV1, LifecycleLedgerRecordV1)>,
     _authenticated_payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
 }
-
 impl CompleteTipServeRetirementReconciliationV1 {
     /// Check that a ledger is byte-identical to the frame authenticated here.
     pub(in crate::sumeragi::v2_lifecycle_coordinator) fn authenticates_source(
@@ -2030,7 +2240,6 @@ impl CompleteTipServeRetirementReconciliationV1 {
         ledger.context() == self.source_context
             && ledger.frame_identity() == self.source_frame_identity
     }
-
     /// Remove the sole terminal transition for an exact live Serve pair.
     ///
     /// A mismatched or already-consumed pair leaves the reconciliation intact.
@@ -2049,7 +2258,6 @@ impl CompleteTipServeRetirementReconciliationV1 {
                     .expect("the exact update remained present")
             })
     }
-
     /// Consume no-update coverage for a terminal Serve with a live Producer.
     ///
     /// Retirement still has to terminalize the Producer and discharge its
@@ -2071,13 +2279,11 @@ impl CompleteTipServeRetirementReconciliationV1 {
         }
         exact
     }
-
     /// Return true after every required Serve action or coverage proof was consumed.
     pub(in crate::sumeragi::v2_lifecycle_coordinator) fn is_drained(&self) -> bool {
         self.terminal_updates.is_empty() && self.terminal_serve_live_producers.is_empty()
     }
 }
-
 #[allow(clippy::too_many_lines)]
 fn resolve_serve_payloads(
     context: LifecycleContext,
@@ -2110,7 +2316,6 @@ fn resolve_serve_payloads(
             .into());
         }
     }
-
     let mut candidates = Vec::new();
     let mut updates = Vec::new();
     let mut retained = BTreeSet::new();
@@ -2236,7 +2441,6 @@ fn resolve_serve_payloads(
                 replay,
             });
         }
-
         let producer_is_live = record
             .ordinal()
             .checked_add(1)
@@ -2269,7 +2473,6 @@ fn resolve_serve_payloads(
     }
     Ok((candidates, updates, retained, replay_pairs))
 }
-
 /// Authenticate the complete predecessor Serve/payload census for CompleteTip retirement.
 ///
 /// This comparison performs no payload or ledger mutation. It accepts
@@ -2296,7 +2499,126 @@ pub(super) fn authenticate_complete_tip_serve_census(
         resolve_serve_payloads(ledger.context(), ledger, &records, recovered)?;
     Ok(retained)
 }
+/// Authenticate the exact live Serve census before ordinary height retirement.
+///
+/// The durable ledger owns admitted Serve rows, while capacity-fenced Serve
+/// requests remain solely in the coordinator's bounded admission-wait map.
+/// Their payload frames are nevertheless durable and must be present as exact
+/// Pending entries in the freshly authenticated cut. No other payload orphan
+/// is accepted. This read-only join runs only after ingress closure and the
+/// exact-output handoff; the consuming retirement subsequently prunes those
+/// wait-owned Pending frames and reconciles the retained ledger-owned rows.
+pub(super) fn authenticate_live_finalization_serve_census(
+    verified: &VerifiedHeightContext,
+    ledger: &LifecycleLedgerV1,
+    coordinator: &LifecycleCoordinator,
+    recovered: &AuthenticatedCertifiedServePayloadRecoveryCut,
+) -> Result<BTreeSet<CertifiedServePayloadId>, LifecycleOpenError> {
+    let context = coordinator.active_context;
+    if coordinator.fault.is_some()
+        || coordinator.active_lease.is_some()
+        || context != super::projection::lifecycle_context(verified.context())
+        || ledger.context() != context
+        || LifecycleLedgerV1::from_coordinator(coordinator)
+            .ok()
+            .as_ref()
+            != Some(ledger)
+        || coordinator.admission_waits.len() > super::MAX_PENDING_ADMISSION_WAITS
+    {
+        return Err(LifecycleOpenErrorKind::InvalidRecovery(
+            "live finalization coordinator is not an exact quiescent ledger owner",
+        )
+        .into());
+    }
 
+    let retained = authenticate_complete_tip_serve_census(ledger, recovered)?;
+    let mut owned = retained.clone();
+    for (key, waiting) in &coordinator.admission_waits {
+        let super::WaitSource::Capacity(class) = waiting.wait_token.source() else {
+            return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                "live finalization admission wait lost its capacity fence",
+            )
+            .into());
+        };
+        let mut canonical = waiting.candidate.clone();
+        if *key != waiting.candidate.key
+            || coordinator.key_index.contains_key(key)
+            || class != waiting.candidate.work_class.capacity_class()
+            || waiting.wait_token.observed_generation() > coordinator.capacity_generation[&class]
+            || canonical.canonicalize_geometry().is_err()
+            || canonical != waiting.candidate
+            || !waiting.candidate.replay_authority_is_exact(context)
+            || !waiting
+                .candidate
+                .work_class
+                .accepts_stage(waiting.candidate.key.phase(), waiting.candidate.stage)
+            || coordinator
+                .episode_authority
+                .universe_for(waiting.candidate.key)
+                .is_none()
+        {
+            return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                "live finalization admission wait changed its sealed candidate",
+            )
+            .into());
+        }
+
+        match (waiting.candidate.work_class, waiting.serve_payload_receipt) {
+            (LifecycleWorkClass::CertifiedServe, Some(receipt)) => {
+                let Some(payload) = recovered.get(receipt.id()) else {
+                    return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                        "live finalization lost a wait-owned Serve payload",
+                    )
+                    .into());
+                };
+                if !matches!(
+                    payload.state(),
+                    AuthenticatedRecoveredCertifiedServePayloadState::Pending
+                ) || !receipt.exactly_matches_pending(payload.request())
+                {
+                    return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                        "live finalization wait-owned Serve payload changed",
+                    )
+                    .into());
+                }
+                let prepared = super::projection::prepare_certified_serve_admission(
+                    context,
+                    verified,
+                    payload.request(),
+                    receipt,
+                )
+                .map_err(|_| {
+                    LifecycleOpenError::from(LifecycleOpenErrorKind::InvalidRecovery(
+                        "live finalization Serve wait no longer projects exactly",
+                    ))
+                })?;
+                let (candidate, _replay) = prepared.into_candidate_and_replay();
+                if candidate != waiting.candidate || !owned.insert(receipt.id()) {
+                    return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                        "live finalization has duplicate or drifted Serve wait ownership",
+                    )
+                    .into());
+                }
+            }
+            (LifecycleWorkClass::CertifiedServe, None) | (_, Some(_)) => {
+                return Err(LifecycleOpenErrorKind::InvalidRecovery(
+                    "live finalization admission wait lost typed Serve ownership",
+                )
+                .into());
+            }
+            (_, None) => {}
+        }
+    }
+
+    let recovered_ids = recovered.iter().map(|payload| payload.id()).collect();
+    if owned != recovered_ids {
+        return Err(LifecycleOpenErrorKind::InvalidRecovery(
+            "live finalization payload cut contains an unexplained orphan",
+        )
+        .into());
+    }
+    Ok(retained)
+}
 /// Seal the final post-mutation Serve cut for CompleteTip ledger retirement.
 ///
 /// Unlike the pre-mutation census, this boundary permits no Pending orphan:
@@ -2317,7 +2639,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
     let (serve_candidates, terminal_updates, retained, _replay_pairs) =
         resolve_serve_payloads(ledger.context(), ledger, &records, &recovered)?;
     validate_storage_only_serve_coverage(ledger, &records, &serve_candidates, &terminal_updates)?;
-
     let final_cut_ids = recovered
         .iter()
         .map(|payload| payload.id())
@@ -2328,7 +2649,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
         )
         .into());
     }
-
     let mut expected_terminal_updates = BTreeSet::new();
     let mut expected_terminal_serve_live_producers = BTreeSet::new();
     for serve in ledger
@@ -2363,7 +2683,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
             expected_terminal_serve_live_producers.insert(serve.ordinal());
         }
     }
-
     let mut updates = BTreeMap::new();
     for terminal in terminal_updates {
         let serve = ledger_record_at(ledger, terminal.ordinal).ok_or(
@@ -2404,7 +2723,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
         )
         .into());
     }
-
     let mut terminal_serve_live_producers = BTreeMap::new();
     for serve_ordinal in expected_terminal_serve_live_producers {
         let serve =
@@ -2418,7 +2736,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
         .expect("validated Serve retained its adjacent Producer");
         terminal_serve_live_producers.insert(serve_ordinal, (serve.clone(), producer.clone()));
     }
-
     Ok(CompleteTipServeRetirementReconciliationV1 {
         source_context: ledger.context(),
         source_frame_identity: ledger.frame_identity(),
@@ -2427,7 +2744,6 @@ pub(in crate::sumeragi::v2_lifecycle_coordinator) fn reconcile_complete_tip_serv
         _authenticated_payloads: recovered,
     })
 }
-
 fn validate_storage_only_recovery(
     ledger: &LifecycleLedgerV1,
     serve_payloads: &AuthenticatedCertifiedServePayloadRecoveryCut,
@@ -2437,7 +2753,6 @@ fn validate_storage_only_recovery(
     }
     validate_storage_only_serve_recovery(ledger, serve_payloads)
 }
-
 fn terminal_validate_no_successor_claim(
     context: LifecycleContext,
     record: &LifecycleLedgerRecordV1,
@@ -2498,7 +2813,96 @@ fn terminal_validate_no_successor_claim(
         payload,
     }))
 }
-
+fn recovered_control_broadcast_and_sign_records<'ledger>(
+    ledger: &'ledger LifecycleLedgerV1,
+    control: &AuthenticatedRecoveredWalControlProjection,
+    pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+    combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+) -> Option<[&'ledger LifecycleLedgerRecordV1; 3]> {
+    if pair.parent()
+        != super::ledger::RecoveredLifecycleSignedBroadcastAndSignParentV1::ControlProposal
+        || !pair.exactly_matches_ledger(ledger)
+    {
+        return None;
+    }
+    let record_at = |ordinal| {
+        ledger
+            .records()
+            .binary_search_by_key(&ordinal, LifecycleLedgerRecordV1::ordinal)
+            .ok()
+            .and_then(|index| ledger.records().get(index))
+    };
+    let parent = record_at(pair.parent_ordinal())?;
+    let broadcast = record_at(pair.broadcast_ordinal())?;
+    let next_sign = record_at(pair.next_sign_ordinal())?;
+    (control.exactly_matches_advanced_record(parent, pair.broadcast_ordinal())
+        && combined.exactly_matches_fresh_records(ledger.context(), broadcast, next_sign))
+    .then_some([parent, broadcast, next_sign])
+}
+fn recovered_phase_broadcast_and_sign_records<'ledger>(
+    ledger: &'ledger LifecycleLedgerV1,
+    projection: &AuthenticatedRecoveredWalSignProjection,
+    pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+    combined: &RecoveredLifecycleSignedBroadcastAndSignProjectionV1,
+) -> Option<[&'ledger LifecycleLedgerRecordV1; 4]> {
+    let super::ledger::RecoveredLifecycleSignedBroadcastAndSignParentV1::PhasePrepare {
+        validate_ordinal,
+    } = pair.parent()
+    else {
+        return None;
+    };
+    if !projection.belongs_to_context(ledger.context()) || !pair.exactly_matches_ledger(ledger) {
+        return None;
+    }
+    let record_at = |ordinal| {
+        ledger
+            .records()
+            .binary_search_by_key(&ordinal, LifecycleLedgerRecordV1::ordinal)
+            .ok()
+            .and_then(|index| ledger.records().get(index))
+    };
+    let validate = record_at(validate_ordinal)?;
+    let parent = record_at(pair.parent_ordinal())?;
+    let broadcast = record_at(pair.broadcast_ordinal())?;
+    let next_sign = record_at(pair.next_sign_ordinal())?;
+    (validate.key() == Some(projection.parent_key())
+        && parent.key() == Some(projection.child_key())
+        && combined.exactly_matches_fresh_records(ledger.context(), broadcast, next_sign))
+    .then_some([validate, parent, broadcast, next_sign])
+}
+fn recovered_phase_broadcast_and_next_sign_records<'ledger>(
+    ledger: &'ledger LifecycleLedgerV1,
+    projection: &AuthenticatedRecoveredWalSignProjection,
+    pair: &RecoveredLifecycleSignedBroadcastAndSignLedgerProjectionV1,
+    broadcast: &super::wal_recovery::RecoveredLifecycleSignedBroadcastProjectionV1,
+    next_sign: &RecoveredLifecycleNextWalVoteCandidateProjectionV1,
+) -> Option<[&'ledger LifecycleLedgerRecordV1; 4]> {
+    let super::ledger::RecoveredLifecycleSignedBroadcastAndSignParentV1::PhasePrepare {
+        validate_ordinal,
+    } = pair.parent()
+    else {
+        return None;
+    };
+    if !projection.belongs_to_context(ledger.context()) || !pair.exactly_matches_ledger(ledger) {
+        return None;
+    }
+    let record_at = |ordinal| {
+        ledger
+            .records()
+            .binary_search_by_key(&ordinal, LifecycleLedgerRecordV1::ordinal)
+            .ok()
+            .and_then(|index| ledger.records().get(index))
+    };
+    let validate = record_at(validate_ordinal)?;
+    let parent = record_at(pair.parent_ordinal())?;
+    let broadcast_record = record_at(pair.broadcast_ordinal())?;
+    let next_sign_record = record_at(pair.next_sign_ordinal())?;
+    (validate.key() == Some(projection.parent_key())
+        && parent.key() == Some(projection.child_key())
+        && broadcast.exactly_matches_record(broadcast_record, parent.owner())
+        && next_sign.exactly_matches_fresh_record(ledger.context(), next_sign_record))
+    .then_some([validate, parent, broadcast_record, next_sign_record])
+}
 fn assemble_storage_only_candidates_and_terminal_validate_claims(
     ledger: &LifecycleLedgerV1,
     serve_payloads: &AuthenticatedCertifiedServePayloadRecoveryCut,
@@ -2516,11 +2920,43 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
         RecoveredWalStartupProjectionV1::PhaseVote(projection) => {
             projection.belongs_to_context(ledger.context())
         }
+        RecoveredWalStartupProjectionV1::PhaseBroadcast(projection, broadcast) => {
+            projection.belongs_to_context(ledger.context())
+                && broadcast
+                    .candidate()
+                    .replay_authority_is_exact(ledger.context())
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(projection, pair, combined) => {
+            recovered_phase_broadcast_and_sign_records(ledger, projection, pair, combined).is_some()
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(
+            projection,
+            pair,
+            broadcast,
+            next_sign,
+        ) => recovered_phase_broadcast_and_next_sign_records(
+            ledger, projection, pair, broadcast, next_sign,
+        )
+        .is_some(),
         RecoveredWalStartupProjectionV1::ControlSign(projection) => {
             projection.belongs_to_context(ledger.context())
         }
+        RecoveredWalStartupProjectionV1::ControlBroadcast(control, broadcast) => {
+            control.belongs_to_context(ledger.context())
+                && broadcast
+                    .candidate()
+                    .replay_authority_is_exact(ledger.context())
+        }
+        RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(control, pair, combined) => {
+            control.belongs_to_context(ledger.context())
+                && recovered_control_broadcast_and_sign_records(ledger, control, pair, combined)
+                    .is_some()
+        }
         RecoveredWalStartupProjectionV1::DecisionFetch(projection) => {
             projection.belongs_to_context(ledger.context())
+        }
+        RecoveredWalStartupProjectionV1::DecisionStore(fetch, store) => {
+            fetch.belongs_to_context(ledger.context()) && store.context() == ledger.context()
         }
         RecoveredWalStartupProjectionV1::DecisionApply(projection) => {
             projection.fetch().belongs_to_context(ledger.context())
@@ -2531,8 +2967,91 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
             "installed projection belongs to another lifecycle context",
         ));
     }
-
     let mut candidates = BTreeMap::new();
+    match recovered_wal {
+        RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(control, pair, combined) => {
+            let Some([_parent, broadcast, next_sign]) =
+                recovered_control_broadcast_and_sign_records(ledger, control, pair, combined)
+            else {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered control Broadcast-and-Sign lost its exact durable pair",
+                ));
+            };
+            if !combined.splice_candidates_from_records(
+                ledger.context(),
+                broadcast,
+                next_sign,
+                &mut candidates,
+            ) {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered control Broadcast-and-Sign candidates could not splice atomically",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(projection, pair, combined) => {
+            let Some([_validate, _parent, broadcast, next_sign]) =
+                recovered_phase_broadcast_and_sign_records(ledger, projection, pair, combined)
+            else {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered phase Broadcast-and-Sign lost its exact durable pair",
+                ));
+            };
+            if !combined.splice_candidates_from_records(
+                ledger.context(),
+                broadcast,
+                next_sign,
+                &mut candidates,
+            ) {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered phase Broadcast-and-Sign candidates could not splice atomically",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(
+            projection,
+            pair,
+            broadcast,
+            next_sign,
+        ) => {
+            let Some([_validate, _parent, broadcast_record, next_sign_record]) =
+                recovered_phase_broadcast_and_next_sign_records(
+                    ledger, projection, pair, broadcast, next_sign,
+                )
+            else {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered split phase Broadcast-and-Sign lost its exact durable pair",
+                ));
+            };
+            let broadcast_key = broadcast_record.key().ok_or(
+                LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered split phase Broadcast lost its semantic key",
+                ),
+            )?;
+            if candidates.contains_key(&broadcast_key)
+                || !next_sign.is_absent_from_candidates(&candidates)
+                || !broadcast.splice_candidate_from_record(
+                    broadcast_record,
+                    broadcast_record.owner(),
+                    &mut candidates,
+                )
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered split phase Broadcast-and-Sign candidates could not splice atomically",
+                ));
+            }
+            if !next_sign.splice_candidate_from_fresh_record(
+                ledger.context(),
+                next_sign_record,
+                &mut candidates,
+            ) {
+                candidates.remove(&broadcast_key);
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "recovered split phase Broadcast-and-Sign candidates could not splice atomically",
+                ));
+            }
+        }
+        _ => {}
+    }
     let mut claims = BTreeMap::new();
     for record in ledger.records() {
         match classify_storage_only_record(record) {
@@ -2569,15 +3088,76 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
                             &mut candidates,
                         )
                     }
+                    RecoveredWalStartupProjectionV1::PhaseBroadcast(_projection, broadcast)
+                        if work_class == LifecycleWorkClass::Broadcast =>
+                    {
+                        broadcast.splice_candidate_from_record(
+                            record,
+                            record.owner(),
+                            &mut candidates,
+                        )
+                    }
+                    RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(
+                        _projection,
+                        pair,
+                        combined,
+                    ) if record.ordinal() == pair.broadcast_ordinal()
+                        || record.ordinal() == pair.next_sign_ordinal() =>
+                    {
+                        combined.owns_spliced_candidates(&candidates)
+                    }
+                    RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(
+                        _projection,
+                        pair,
+                        broadcast,
+                        next_sign,
+                    ) if record.ordinal() == pair.broadcast_ordinal()
+                        || record.ordinal() == pair.next_sign_ordinal() =>
+                    {
+                        broadcast.owns_spliced_candidate(&candidates)
+                            && next_sign.owns_spliced_candidate(&candidates)
+                    }
                     RecoveredWalStartupProjectionV1::ControlSign(projection)
                         if projection.names_record(record) =>
                     {
                         projection.splice_candidate_from_record(record, &mut candidates)
                     }
+                    RecoveredWalStartupProjectionV1::ControlBroadcast(_control, broadcast)
+                        if work_class == LifecycleWorkClass::Broadcast =>
+                    {
+                        broadcast.splice_candidate_from_record(
+                            record,
+                            record.owner(),
+                            &mut candidates,
+                        )
+                    }
+                    RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(
+                        _control,
+                        pair,
+                        combined,
+                    ) if record.ordinal() == pair.broadcast_ordinal()
+                        || record.ordinal() == pair.next_sign_ordinal() =>
+                    {
+                        combined.owns_spliced_candidates(&candidates)
+                    }
                     RecoveredWalStartupProjectionV1::DecisionFetch(projection)
                         if projection.names_record(record) =>
                     {
                         projection.splice_candidate_from_record(record, &mut candidates)
+                    }
+                    RecoveredWalStartupProjectionV1::DecisionStore(fetch, store)
+                        if work_class == LifecycleWorkClass::Store =>
+                    {
+                        recovered_decision_store_chain_records(ledger, fetch, store).is_some_and(
+                            |[parent, child]| {
+                                child.ordinal() == record.ordinal()
+                                    && store.splice_candidate_from_record(
+                                        record,
+                                        parent.owner(),
+                                        &mut candidates,
+                                    )
+                            },
+                        )
                     }
                     RecoveredWalStartupProjectionV1::DecisionApply(projection)
                         if work_class == LifecycleWorkClass::Apply =>
@@ -2590,8 +3170,14 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
                         )
                     }
                     RecoveredWalStartupProjectionV1::PhaseVote(_)
+                    | RecoveredWalStartupProjectionV1::PhaseBroadcast(_, _)
+                    | RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(_, _, _)
+                    | RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(_, _, _, _)
                     | RecoveredWalStartupProjectionV1::ControlSign(_)
+                    | RecoveredWalStartupProjectionV1::ControlBroadcast(_, _)
+                    | RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(_, _, _)
                     | RecoveredWalStartupProjectionV1::DecisionFetch(_)
+                    | RecoveredWalStartupProjectionV1::DecisionStore(_, _)
                     | RecoveredWalStartupProjectionV1::DecisionApply(_) => false,
                 };
                 if admitted_recovered_wal {
@@ -2611,7 +3197,6 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
             Err(kind) => return Err(kind),
         }
     }
-
     if let Some(fetches) = durable_fetches.as_mut()
         && !fetches.splice_candidates(ledger, &mut candidates)
     {
@@ -2619,7 +3204,6 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
             "the frame-bound all-row census did not splice exactly once",
         ));
     }
-
     match recovered_wal {
         RecoveredWalStartupProjectionV1::PhaseVote(projection) => {
             if !projection.owns_spliced_candidates(&candidates) {
@@ -2633,6 +3217,47 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
                 ));
             }
         }
+        RecoveredWalStartupProjectionV1::PhaseBroadcast(projection, broadcast) => {
+            if !broadcast.owns_spliced_candidate(&candidates)
+                || !projection.signed_broadcast_chain_is_exact(
+                    ledger.context(),
+                    ledger.records(),
+                    broadcast,
+                )
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame lost its exact phase-vote Broadcast chain",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndSign(projection, pair, combined) => {
+            if recovered_phase_broadcast_and_sign_records(ledger, projection, pair, combined)
+                .is_none()
+                || !combined.owns_spliced_candidates(&candidates)
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame has no exact recovered phase Broadcast-and-Sign pair",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::PhaseBroadcastAndNextSign(
+            projection,
+            pair,
+            broadcast,
+            next_sign,
+        ) => {
+            if recovered_phase_broadcast_and_next_sign_records(
+                ledger, projection, pair, broadcast, next_sign,
+            )
+            .is_none()
+                || !broadcast.owns_spliced_candidate(&candidates)
+                || !next_sign.owns_spliced_candidate(&candidates)
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame has no exact split recovered phase Broadcast-and-Sign pair",
+                ));
+            }
+        }
         RecoveredWalStartupProjectionV1::ControlSign(projection) => {
             if !projection.owns_spliced_candidate(&candidates) {
                 return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
@@ -2640,10 +3265,54 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
                 ));
             }
         }
+        RecoveredWalStartupProjectionV1::ControlBroadcast(control, broadcast) => {
+            let exact_chain = ledger.records().iter().any(|parent| {
+                let Some((_, child_ordinal)) = parent
+                    .continuation()
+                    .and_then(DurableContinuation::successor_parts)
+                else {
+                    return false;
+                };
+                control.exactly_matches_advanced_record(parent, child_ordinal)
+                    && ledger
+                        .records()
+                        .binary_search_by_key(&child_ordinal, |record| record.ordinal())
+                        .ok()
+                        .and_then(|index| ledger.records().get(index))
+                        .is_some_and(|child| {
+                            child.owner() == parent.owner()
+                                && broadcast.exactly_matches_record(child, parent.owner())
+                        })
+            });
+            if !exact_chain || !broadcast.owns_spliced_candidate(&candidates) {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame has no exact live recovered control Broadcast",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::ControlBroadcastAndSign(control, pair, combined) => {
+            if recovered_control_broadcast_and_sign_records(ledger, control, pair, combined)
+                .is_none()
+                || !combined.owns_spliced_candidates(&candidates)
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame has no exact recovered control Broadcast-and-Sign pair",
+                ));
+            }
+        }
         RecoveredWalStartupProjectionV1::DecisionFetch(projection) => {
             if !projection.owns_spliced_candidate(&candidates) {
                 return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
                     "repaired frame has no exact live installed Decision Fetch",
+                ));
+            }
+        }
+        RecoveredWalStartupProjectionV1::DecisionStore(fetch, store) => {
+            if !store.owns_spliced_candidate(&candidates)
+                || recovered_decision_store_chain_records(ledger, fetch, store).is_none()
+            {
+                return Err(LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(
+                    "repaired frame has no exact live recovered Decision Store",
                 ));
             }
         }
@@ -2672,7 +3341,23 @@ fn assemble_storage_only_candidates_and_terminal_validate_claims(
     validate_storage_only_serve_recovery(ledger, serve_payloads)?;
     Ok((candidates, claims))
 }
-
+fn recovered_decision_store_chain_records<'ledger>(
+    ledger: &'ledger LifecycleLedgerV1,
+    fetch: &AuthenticatedRecoveredWalDecisionFetchProjection,
+    store: &RecoveredDecisionFetchStoreProjectionV1,
+) -> Option<[&'ledger LifecycleLedgerRecordV1; 2]> {
+    let (fetch_ordinal, store_ordinal) = ledger
+        .authenticate_recovered_decision_fetch_store(fetch, store)
+        .ok()?;
+    let record_at = |ordinal| {
+        ledger
+            .records()
+            .binary_search_by_key(&ordinal, LifecycleLedgerRecordV1::ordinal)
+            .ok()
+            .and_then(|index| ledger.records().get(index))
+    };
+    Some([record_at(fetch_ordinal)?, record_at(store_ordinal)?])
+}
 fn recovered_decision_apply_chain_records<'ledger>(
     ledger: &'ledger LifecycleLedgerV1,
     projection: &crate::sumeragi::v2::RecoveredDecisionApplyStagedStorageV1,
@@ -2691,8 +3376,6 @@ fn recovered_decision_apply_chain_records<'ledger>(
     else {
         return None;
     };
-    let validate_ordinal = store_ordinal.checked_add(1)?;
-    let apply_ordinal = validate_ordinal.checked_add(1)?;
     let record_at = |ordinal| {
         ledger
             .records()
@@ -2701,7 +3384,19 @@ fn recovered_decision_apply_chain_records<'ledger>(
             .and_then(|index| ledger.records().get(index))
     };
     let store = record_at(store_ordinal)?;
+    let (DurableContinuationEdge::StoreToValidate, validate_ordinal) = store
+        .continuation()
+        .and_then(DurableContinuation::successor_parts)?
+    else {
+        return None;
+    };
     let validate = record_at(validate_ordinal)?;
+    let (DurableContinuationEdge::ValidateToApply, apply_ordinal) = validate
+        .continuation()
+        .and_then(DurableContinuation::successor_parts)?
+    else {
+        return None;
+    };
     let apply = record_at(apply_ordinal)?;
     let owner = fetch.owner();
     (ledger
@@ -2718,14 +3413,12 @@ fn recovered_decision_apply_chain_records<'ledger>(
             .exactly_matches_successor_records(owner, store, validate, apply))
     .then_some([fetch, store, validate, apply])
 }
-
 fn recovered_decision_apply_chain_is_exact(
     ledger: &LifecycleLedgerV1,
     projection: &crate::sumeragi::v2::RecoveredDecisionApplyStagedStorageV1,
 ) -> bool {
     recovered_decision_apply_chain_records(ledger, projection).is_some()
 }
-
 fn splice_recovered_decision_apply_candidate(
     ledger: &LifecycleLedgerV1,
     projection: &crate::sumeragi::v2::RecoveredDecisionApplyStagedStorageV1,
@@ -2746,7 +3439,6 @@ fn splice_recovered_decision_apply_candidate(
             candidates,
         )
 }
-
 fn assemble_storage_only_recovered_wal_candidates(
     ledger: &LifecycleLedgerV1,
     serve_payloads: &AuthenticatedCertifiedServePayloadRecoveryCut,
@@ -2790,7 +3482,6 @@ fn assemble_storage_only_recovered_wal_candidates(
     validate_storage_only_serve_recovery(ledger, serve_payloads)?;
     Ok(candidates)
 }
-
 fn validate_storage_only_serve_recovery(
     ledger: &LifecycleLedgerV1,
     serve_payloads: &AuthenticatedCertifiedServePayloadRecoveryCut,
@@ -2803,7 +3494,6 @@ fn validate_storage_only_serve_recovery(
     validate_storage_only_serve_coverage(ledger, &records, &serve_candidates, &terminal_updates)
         .map_err(LifecycleRecoveryAssemblyErrorKind::CertifiedServe)
 }
-
 /// Recheck the retained post-prune Serve cut against one exact owner ledger.
 pub(super) fn authenticated_serve_payloads_match_ledger(
     ledger: &LifecycleLedgerV1,
@@ -2811,7 +3501,6 @@ pub(super) fn authenticated_serve_payloads_match_ledger(
 ) -> bool {
     validate_storage_only_serve_recovery(ledger, serve_payloads).is_ok()
 }
-
 // STORAGE_ONLY_LIFECYCLE_RECOVERY_CLASSIFIER_BEGIN
 fn classify_storage_only_record(
     record: &LifecycleLedgerRecordV1,
@@ -2844,7 +3533,6 @@ fn classify_storage_only_record(
                 ordinal,
                 field: "continuation",
             })?;
-
     let stage_work_class = match stage.kind() {
         LifecycleStageKind::SignProposal => LifecycleWorkClass::SignProposal,
         LifecycleStageKind::SignPrepareVote | LifecycleStageKind::SignCommitVote => {
@@ -2879,7 +3567,6 @@ fn classify_storage_only_record(
             },
         );
     }
-
     if work_class == LifecycleWorkClass::Validate
         && terminal == Some(TerminalOutcome::Advanced)
         && continuation == DurableContinuation::AdvancedNoSuccessor
@@ -2915,7 +3602,6 @@ fn classify_storage_only_record(
     }
 }
 // STORAGE_ONLY_LIFECYCLE_RECOVERY_CLASSIFIER_END
-
 fn validate_storage_only_serve_coverage(
     ledger: &LifecycleLedgerV1,
     records: &BTreeMap<LifecycleKey, &LifecycleLedgerRecordV1>,
@@ -3003,7 +3689,6 @@ fn validate_storage_only_serve_coverage(
             .into());
         }
     }
-
     let mut expected_serves = BTreeSet::new();
     let mut expected_producers = BTreeSet::new();
     for record in ledger.records() {
@@ -3056,1310 +3741,4 @@ fn validate_storage_only_serve_coverage(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod recovery_tests {
-    #[cfg(feature = "bls")]
-    use std::num::NonZeroU64;
-
-    #[cfg(feature = "bls")]
-    use iroha_crypto::{Algorithm, Hash, KeyPair, SignatureOf};
-    #[cfg(feature = "bls")]
-    use iroha_data_model::{
-        block::{BlockHeader, BlockSignature, SignedBlock, consensus_v2 as wire},
-        peer::PeerId,
-    };
-    #[cfg(feature = "bls")]
-    use tempfile::TempDir;
-
-    #[cfg(feature = "bls")]
-    use super::super::schema::DurableContinuationEdge;
-    use super::super::schema::{
-        CausalRoot, DurableContinuation, LifecyclePhase, LifecycleRound, LifecycleStageKind,
-        OwnerId, PredecessorScope,
-    };
-    use super::*;
-    #[cfg(feature = "bls")]
-    use crate::sumeragi::{
-        v2_body_store::{V2BodyStore, ValidatedBodyReceipt},
-        v2_chunks::encode_payload,
-    };
-
-    #[cfg(feature = "bls")]
-    struct EmptyAuthenticatedPayloadFixture {
-        context: LifecycleContext,
-        verified: VerifiedHeightContext,
-        root: TempDir,
-        payload_store: CertifiedServePayloadStoreV1,
-        payloads: AuthenticatedCertifiedServePayloadRecoveryCut,
-        body_store: V2BodyStore,
-        keys: Vec<KeyPair>,
-    }
-
-    #[cfg(feature = "bls")]
-    fn empty_authenticated_payload_fixture() -> EmptyAuthenticatedPayloadFixture {
-        let mut keys = (0xC1_u8..=0xC4)
-            .map(|seed| {
-                KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic assembler BLS key")
-            })
-            .collect::<Vec<_>>();
-        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
-        let roster = keys
-            .iter()
-            .map(|key| wire::ValidatorPower {
-                validator: PeerId::new(key.public_key().clone()),
-                power: 1,
-            })
-            .collect::<Vec<_>>();
-        let context = wire::HeightContext {
-            network_id: crate::sumeragi::synthetic_network_id(
-                "storage-only-lifecycle-recovery-assembler-test",
-            ),
-            protocol_version: wire::PROTOCOL_VERSION,
-            height: 1,
-            epoch: 0,
-            epoch_end_height: 100,
-            next_epoch_snapshot: None,
-            mode: wire::ConsensusMode::Permissioned,
-            parent_commit_qc: None,
-            snapshot_bootstrap: None,
-            quorum: wire::DualQuorum::from_roster(&roster).expect("fixture quorum"),
-            roster,
-            nexus_amx_context_hash: Hash::new(b"storage-only recovery AMX context"),
-            execution_policy_hash: Hash::new(b"storage-only recovery execution policy"),
-            da_layout: wire::DataAvailabilityLayout {
-                encoding: wire::PayloadEncoding::ReedSolomon16,
-                chunk_size_bytes: 1_048_576,
-                data_shards: 1,
-                parity_shards: 1,
-                max_payload_size_bytes: 1_048_576,
-                max_chunk_count: 2,
-            },
-            leader_seed: [0xC5; 32],
-        };
-        let proofs = keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key())
-                    .expect("fixture BLS proof of possession")
-            })
-            .collect();
-        let verified = VerifiedHeightContext::genesis(context, proofs)
-            .expect("verify assembler height context");
-        let root = TempDir::new().expect("temporary assembler storage root");
-        let body_store = crate::sumeragi::v2_body_store::V2BodyStore::open(
-            root.path().join("body"),
-            verified.context().clone(),
-        )
-        .expect("open empty body store");
-        let (payload_store, recovered) =
-            CertifiedServePayloadStoreV1::open(&root.path().join("payload"), verified.context())
-                .expect("open empty payload store");
-        let payloads = recovered
-            .authenticate(&verified, &keys[0], &body_store)
-            .expect("authenticate empty payload cut");
-        EmptyAuthenticatedPayloadFixture {
-            context: super::super::projection::lifecycle_context(verified.context()),
-            verified,
-            root,
-            payload_store,
-            payloads,
-            body_store,
-            keys,
-        }
-    }
-
-    #[cfg(feature = "bls")]
-    fn empty_authenticated_payload_cut() -> (
-        LifecycleContext,
-        AuthenticatedCertifiedServePayloadRecoveryCut,
-    ) {
-        let EmptyAuthenticatedPayloadFixture {
-            context, payloads, ..
-        } = empty_authenticated_payload_fixture();
-        (context, payloads)
-    }
-
-    #[cfg(feature = "bls")]
-    fn terminal_validate_record_with_body_outcome(
-        fixture: &mut EmptyAuthenticatedPayloadFixture,
-        ordinal: u128,
-        view: u64,
-        rejected: bool,
-    ) -> LifecycleLedgerRecordV1 {
-        let wire_context = fixture.verified.context();
-        let round = wire::ConsensusRound {
-            context_id: wire_context.id(),
-            height: wire_context.height,
-            view,
-        };
-        let leader = wire_context.leader(view);
-        let leader_index = usize::try_from(leader).expect("small fixture leader index");
-        let header = BlockHeader::new(
-            NonZeroU64::new(round.height).expect("non-zero fixture height"),
-            None,
-            None,
-            None,
-            1_000_u64.saturating_add(view),
-            view,
-        );
-        let signature =
-            SignatureOf::try_from_hash(fixture.keys[leader_index].private_key(), header.hash())
-                .expect("sign terminal Validate body");
-        let block = SignedBlock::presigned(
-            BlockSignature::new(u64::from(leader), signature),
-            header,
-            Vec::new(),
-        );
-        let canonical_wire = block.encode_wire().expect("encode terminal Validate body");
-        let subject = wire::BlockSubject {
-            parent_block_hash: None,
-            block_hash: block.hash(),
-            payload_hash: Hash::new(&canonical_wire),
-        };
-        let manifest = encode_payload(wire_context, round, subject, &canonical_wire)
-            .expect("encode terminal Validate payload")
-            .manifest()
-            .clone();
-        let receipt = fixture
-            .body_store
-            .store(manifest.clone(), canonical_wire)
-            .expect("persist terminal Validate body");
-        let replay = super::super::replay_authority::exact_local_body_record_fixture(
-            fixture.context,
-            crate::sumeragi::v2_core::EventTag::new(
-                round.height,
-                round.view,
-                crate::sumeragi::v2_core::Generation::new(0),
-            ),
-            manifest,
-            &receipt,
-            LifecycleStageKind::ValidateBody,
-        )
-        .expect("exact stored body mints one canonical Validate fixture");
-        if rejected {
-            let _rejected = fixture
-                .body_store
-                .execute_durable_validation(receipt.clone(), receipt.manifest_hash(), |_| {
-                    Err::<wire::ExecutionCommitment, _>(
-                        "deterministic terminal Validate rejection".to_owned(),
-                    )
-                })
-                .expect("persist terminal Validate rejection");
-        } else {
-            let commitment = ValidatedBodyReceipt::for_test(receipt.clone()).execution_commitment();
-            let _validated = fixture
-                .body_store
-                .execute_durable_validation(receipt.clone(), receipt.manifest_hash(), |_| {
-                    Ok::<_, String>(commitment)
-                })
-                .expect("persist terminal Validate success");
-        }
-
-        let causal_root = CausalRoot::new(LifecycleDigest::new(
-            [u8::try_from(ordinal).expect("small fixture ordinal"); 32],
-        ));
-        LifecycleLedgerRecordV1::new(
-            replay.key,
-            OwnerId::new(causal_root, ordinal),
-            ordinal,
-            replay.work_class,
-            replay.stage,
-            Some(TerminalOutcome::Advanced),
-            causal_root.digest(),
-            replay.payload,
-            replay.authority,
-            DurableContinuation::AdvancedNoSuccessor,
-        )
-        .expect("construct terminal Validate body-outcome record")
-    }
-
-    #[cfg(feature = "bls")]
-    fn sign_proposal_record(
-        context: LifecycleContext,
-        ordinal: u128,
-        marker: u8,
-        terminal: Option<TerminalOutcome>,
-    ) -> LifecycleLedgerRecordV1 {
-        let causal_root = CausalRoot::new(LifecycleDigest::new([marker; 32]));
-        let replay = super::super::replay_authority::exact_record_fixture(
-            context,
-            LifecycleStageKind::SignProposal,
-            u8::try_from(ordinal).expect("small SignProposal fixture ordinal"),
-        );
-        LifecycleLedgerRecordV1::new(
-            replay.key,
-            OwnerId::new(causal_root, ordinal),
-            ordinal,
-            replay.work_class,
-            replay.stage,
-            terminal,
-            causal_root.digest(),
-            replay.payload,
-            replay.authority,
-            DurableContinuation::None,
-        )
-        .expect("construct SignProposal record")
-    }
-
-    #[cfg(feature = "bls")]
-    fn live_sign_proposal_ledger(context: LifecycleContext) -> LifecycleLedgerV1 {
-        let record = sign_proposal_record(context, 1, 0xC6, None);
-        LifecycleLedgerV1::new(context, 1, vec![record], BTreeMap::new())
-            .expect("construct live SignProposal ledger")
-    }
-
-    #[cfg(feature = "bls")]
-    fn live_synthetic_serve_ledger(context: LifecycleContext) -> LifecycleLedgerV1 {
-        let serve = super::super::replay_authority::exact_record_fixture(
-            context,
-            LifecycleStageKind::CertifiedServe,
-            0xC7,
-        );
-        let producer = super::super::replay_authority::exact_record_fixture(
-            context,
-            LifecycleStageKind::ProducerTurn,
-            0xC7,
-        );
-        let causal_root = CausalRoot::new(LifecycleDigest::new([0xC8; 32]));
-        let owner = OwnerId::new(causal_root, 1);
-        let serve = LifecycleLedgerRecordV1::new(
-            serve.key,
-            owner,
-            1,
-            serve.work_class,
-            serve.stage,
-            None,
-            causal_root.digest(),
-            serve.payload,
-            serve.authority,
-            DurableContinuation::None,
-        )
-        .expect("construct synthetic live Serve row");
-        let producer = LifecycleLedgerRecordV1::new(
-            producer.key,
-            owner,
-            2,
-            producer.work_class,
-            producer.stage,
-            None,
-            causal_root.digest(),
-            producer.payload,
-            producer.authority,
-            DurableContinuation::None,
-        )
-        .expect("construct synthetic live Producer row");
-        LifecycleLedgerV1::new(context, 2, vec![serve, producer], BTreeMap::from([(1, 2)]))
-            .expect("construct synthetic live Serve ledger")
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn complete_tip_serve_reconciliation_binds_the_exact_source_frame() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let ledger = LifecycleLedgerV1::empty(context);
-        let reconciliation = reconcile_complete_tip_serve_retirement(&ledger, payloads)
-            .expect("empty final cut reconciles with the empty frame");
-
-        assert!(reconciliation.authenticates_source(&ledger));
-        assert!(reconciliation.is_drained());
-
-        let stale = LifecycleLedgerV1::new(
-            context,
-            1,
-            vec![sign_proposal_record(
-                context,
-                1,
-                0xC9,
-                Some(TerminalOutcome::Cancelled),
-            )],
-            BTreeMap::new(),
-        )
-        .expect("construct same-context stale frame");
-        assert!(!reconciliation.authenticates_source(&stale));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn complete_tip_serve_reconciliation_rejects_missing_final_cut_coverage() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let ledger = live_synthetic_serve_ledger(context);
-
-        assert!(reconcile_complete_tip_serve_retirement(&ledger, payloads).is_err());
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn storage_only_assembler_seals_an_empty_exact_frame() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let ledger = LifecycleLedgerV1::empty(context);
-        let mut recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only(ledger.clone(), payloads)
-                .expect("empty storage census assembles exactly");
-
-        assert_eq!(recovery.context, context);
-        assert_eq!(recovery.authenticated_ledger, ledger);
-        assert!(recovery.candidates.is_empty());
-        assert!(recovery.validate_no_successor.is_empty());
-        assert!(recovery.authenticates_opened_ledger(&ledger));
-        let foreign = LifecycleLedgerV1::empty(LifecycleContext::new(
-            LifecycleDigest::new([0xC7; 32]),
-            context.height(),
-        ));
-        assert!(!recovery.authenticates_opened_ledger(&foreign));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn storage_only_assembler_consumes_exact_success_and_rejection_outcomes() {
-        let mut fixture = empty_authenticated_payload_fixture();
-        let validated = terminal_validate_record_with_body_outcome(&mut fixture, 1, 0, false);
-        let rejected = terminal_validate_record_with_body_outcome(&mut fixture, 2, 1, true);
-        let ledger = LifecycleLedgerV1::new(
-            fixture.context,
-            2,
-            vec![validated, rejected],
-            BTreeMap::new(),
-        )
-        .expect("construct two-outcome terminal Validate ledger");
-        let strict = AuthenticatedLifecycleRecoveryCut::assemble_storage_only(
-            ledger.clone(),
-            fixture.payloads,
-        )
-        .expect_err("the body-free factory must reject terminal Validate tombstones");
-        assert!(matches!(
-            strict.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingTerminalValidateOutcome { .. }
-        ));
-        let LifecycleRecoveryAssemblyError {
-            _serve_payloads: payloads,
-            ..
-        } = strict;
-
-        let recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_body_validation_outcomes(
-                ledger.clone(),
-                payloads,
-                &mut fixture.body_store,
-            )
-            .expect("consume both exact terminal Validate outcomes");
-
-        assert_eq!(recovery.authenticated_ledger, ledger);
-        assert_eq!(recovery.validate_no_successor.len(), 2);
-        assert!(recovery.candidates.is_empty());
-        assert!(fixture.body_store.validated_recovery_catalog().is_empty());
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn terminal_validate_catalog_failure_restores_prior_exact_selection() {
-        let mut fixture = empty_authenticated_payload_fixture();
-        let first = terminal_validate_record_with_body_outcome(&mut fixture, 1, 0, false);
-        let second = terminal_validate_record_with_body_outcome(&mut fixture, 2, 1, true);
-        assert!(
-            first.key().expect("decode first key") < second.key().expect("decode second key"),
-            "the exact first claim must be selected before the substituted second claim"
-        );
-        let exact = LifecycleLedgerV1::new(
-            fixture.context,
-            2,
-            vec![first.clone(), second.clone()],
-            BTreeMap::new(),
-        )
-        .expect("construct exact two-outcome ledger");
-        let DurablePayloadReference::BodyFrame(mut substituted_frame) = second
-            .durable_payload()
-            .expect("decode second terminal body frame")
-        else {
-            panic!("terminal Validate must retain a BodyFrame")
-        };
-        substituted_frame.frame = LifecycleDigest::new([0xCE; 32]);
-        let substituted = LifecycleLedgerRecordV1::new_exact_replay_fixture(
-            second.key().expect("decode second key"),
-            second.owner(),
-            second.ordinal(),
-            second.work_class().expect("decode second class"),
-            second.stage().expect("decode second stage"),
-            second.terminal().expect("decode second terminal"),
-            second.reconstruction_source(),
-            DurablePayloadReference::BodyFrame(substituted_frame),
-            second.continuation().expect("decode second continuation"),
-        )
-        .expect("construct checksum-valid substituted body frame");
-        assert!(matches!(
-            LifecycleLedgerV1::new(
-                fixture.context,
-                2,
-                vec![first, substituted],
-                BTreeMap::new(),
-            ),
-            Err(super::super::ledger::LifecycleLedgerError::InvalidLedger(_))
-        ));
-        let recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_body_validation_outcomes(
-                exact,
-                fixture.payloads,
-                &mut fixture.body_store,
-            )
-            .expect("structural replay rejection leaves every exact outcome available");
-        assert_eq!(recovery.validate_no_successor.len(), 2);
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn repaired_wal_sign_and_terminal_validate_outcome_assemble_together() {
-        let mut fixture = empty_authenticated_payload_fixture();
-        let terminal = terminal_validate_record_with_body_outcome(&mut fixture, 3, 3, true);
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                fixture.context,
-                0xCF,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let mut records = repaired.records().to_vec();
-        records.push(terminal);
-        let combined = LifecycleLedgerV1::new(fixture.context, 3, records, BTreeMap::new())
-            .expect("construct repaired WAL plus terminal Validate ledger");
-
-        let recovery = AuthenticatedLifecycleRecoveryCut::
-            assemble_storage_only_with_recovered_wal_sign_and_body_validation_outcomes(
-                combined.clone(),
-                fixture.payloads,
-                &mut fixture.body_store,
-                &projection,
-            )
-            .expect("assemble repaired Sign and terminal outcome atomically");
-        assert_eq!(recovery.authenticated_ledger, combined);
-        assert_eq!(recovery.candidates.len(), 1);
-        assert_eq!(recovery.validate_no_successor.len(), 1);
-        assert!(recovery.owns_recovered_wal_sign(&projection));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn storage_only_assembler_failure_retains_frame_and_payload_authority() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let ledger = live_sign_proposal_ledger(context);
-        let expected = ledger.clone();
-        let error = AuthenticatedLifecycleRecoveryCut::assemble_storage_only(ledger, payloads)
-            .expect_err("live SignProposal lacks storage-only replay authority");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: 1,
-                work_class: LifecycleWorkClass::SignProposal,
-                stage,
-            } if stage.kind() == LifecycleStageKind::SignProposal
-        ));
-        assert_eq!(error._authenticated_ledger, expected);
-        assert!(error._serve_payloads.is_empty());
-        assert_eq!(
-            digest_bytes(error._serve_payloads.context_id().0.as_ref()),
-            context.id()
-        );
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn storage_only_assembler_still_rejects_repaired_wal_sign_child() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (_projection, ledger) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD0,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let error = AuthenticatedLifecycleRecoveryCut::assemble_storage_only(ledger, payloads)
-            .expect_err("unqualified storage-only recovery must reject the live Sign child");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: 2,
-                work_class: LifecycleWorkClass::SignVote,
-                stage,
-            } if stage.kind() == LifecycleStageKind::SignPrepareVote
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_seals_exact_repaired_child_and_frame() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, ledger) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD1,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                ledger.clone(),
-                payloads,
-                &projection,
-            )
-            .expect("exact repaired Sign child must assemble");
-
-        assert_eq!(recovery.authenticated_ledger, ledger);
-        assert!(projection.owns_spliced_candidates(&recovery.candidates));
-        assert!(recovery.authenticates_opened_ledger(&ledger));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_rejects_foreign_live_sign_child() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, _own_ledger) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD2,
-            )
-            .expect("construct installed WAL projection fixture");
-        let (_foreign_projection, foreign_ledger) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD3,
-            )
-            .expect("construct foreign repaired WAL ledger fixture");
-        let expected = foreign_ledger.clone();
-        let error =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                foreign_ledger,
-                payloads,
-                &projection,
-            )
-            .expect_err("foreign live Sign must not consume installed WAL authority");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: 2,
-                work_class: LifecycleWorkClass::SignVote,
-                ..
-            }
-        ));
-        assert_eq!(error._authenticated_ledger, expected);
-        assert!(error._serve_payloads.is_empty());
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_rejects_exact_child_at_wrong_durable_ordinal() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD9,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let parent = repaired.records().first().expect("repaired fixture parent");
-        let child = repaired.records().get(1).expect("repaired fixture child");
-        let displaced_parent = LifecycleLedgerRecordV1::new_exact_replay_fixture(
-            parent.key().expect("decode parent key"),
-            parent.owner(),
-            parent.ordinal(),
-            parent.work_class().expect("decode parent class"),
-            parent.stage().expect("decode parent stage"),
-            parent.terminal().expect("decode parent terminal"),
-            parent.reconstruction_source(),
-            parent.durable_payload().expect("decode parent payload"),
-            DurableContinuation::successor(DurableContinuationEdge::ValidateToSignPrepare, 3),
-        )
-        .expect("construct displaced repaired parent");
-        let filler = sign_proposal_record(context, 2, 0xDA, Some(TerminalOutcome::Cancelled));
-        let displaced_child = LifecycleLedgerRecordV1::new_exact_replay_fixture(
-            child.key().expect("decode child key"),
-            child.owner(),
-            3,
-            child.work_class().expect("decode child class"),
-            child.stage().expect("decode child stage"),
-            child.terminal().expect("decode child terminal"),
-            child.reconstruction_source(),
-            child.durable_payload().expect("decode child payload"),
-            child.continuation().expect("decode child continuation"),
-        )
-        .expect("construct displaced repaired child");
-        let ledger = LifecycleLedgerV1::new(
-            context,
-            3,
-            vec![displaced_parent, filler, displaced_child],
-            BTreeMap::new(),
-        )
-        .expect("construct valid wrong-ordinal repaired frame");
-        let error =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                ledger,
-                payloads,
-                &projection,
-            )
-            .expect_err("semantic child at a foreign durable address must fail closed");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(message)
-                if message.contains("owner, ordinal")
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_rejects_an_extra_live_ordinary_row() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD4,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let mut records = repaired.records().to_vec();
-        records.push(sign_proposal_record(context, 3, 0xD5, None));
-        let ledger = LifecycleLedgerV1::new(context, 3, records, BTreeMap::new())
-            .expect("construct repaired ledger with extra live work");
-        let error =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                ledger,
-                payloads,
-                &projection,
-            )
-            .expect_err("one opaque WAL projection cannot authorize extra live work");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: 3,
-                work_class: LifecycleWorkClass::SignProposal,
-                ..
-            }
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_rejects_exact_child_with_foreign_first_owner_row() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xDB,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let child = repaired
-            .records()
-            .get(1)
-            .expect("repaired fixture Sign child")
-            .clone();
-        let owner = child.owner();
-        let replay = super::super::replay_authority::exact_record_fixture(
-            context,
-            LifecycleStageKind::SignProposal,
-            1,
-        );
-        let foreign_parent = LifecycleLedgerRecordV1::new(
-            replay.key,
-            owner,
-            1,
-            replay.work_class,
-            replay.stage,
-            Some(TerminalOutcome::Cancelled),
-            owner.causal_root().digest(),
-            replay.payload,
-            replay.authority,
-            DurableContinuation::None,
-        )
-        .expect("construct same-owner foreign first row");
-        let ledger = LifecycleLedgerV1::new(
-            context,
-            child.ordinal(),
-            vec![foreign_parent, child],
-            BTreeMap::new(),
-        )
-        .expect("construct structurally valid child-only repaired impostor");
-        let error =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                ledger,
-                payloads,
-                &projection,
-            )
-            .expect_err("exact Sign child cannot replace its typed Validate parent edge");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::RecoveredWalSign(message)
-                if message.contains("terminal Validate parent")
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembler_rejects_pre_repair_live_validate() {
-        let (context, payloads) = empty_authenticated_payload_cut();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD6,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let repaired_parent = repaired
-            .records()
-            .first()
-            .expect("repaired fixture retains its Validate parent");
-        let live_parent = LifecycleLedgerRecordV1::new_exact_replay_fixture(
-            repaired_parent.key().expect("decode parent key"),
-            repaired_parent.owner(),
-            repaired_parent.ordinal(),
-            repaired_parent.work_class().expect("decode parent class"),
-            repaired_parent.stage().expect("decode parent stage"),
-            None,
-            repaired_parent.reconstruction_source(),
-            repaired_parent
-                .durable_payload()
-                .expect("decode parent payload"),
-            DurableContinuation::None,
-        )
-        .expect("construct pre-repair live Validate parent");
-        let ledger = LifecycleLedgerV1::new(context, 1, vec![live_parent], BTreeMap::new())
-            .expect("construct pre-repair WAL ledger");
-        let error =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                ledger,
-                payloads,
-                &projection,
-            )
-            .expect_err("post-repair factory must not authorize the old live Validate parent");
-
-        assert!(matches!(
-            error.kind(),
-            LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: 1,
-                work_class: LifecycleWorkClass::Validate,
-                ..
-            }
-        ));
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn recovered_wal_assembled_cut_rejects_same_context_stale_reread() {
-        let EmptyAuthenticatedPayloadFixture {
-            context,
-            verified,
-            root,
-            payload_store,
-            payloads,
-            ..
-        } = empty_authenticated_payload_fixture();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD7,
-            )
-            .expect("construct repaired WAL ledger fixture");
-        let recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                repaired.clone(),
-                payloads,
-                &projection,
-            )
-            .expect("assemble exact production-shaped repaired cut");
-
-        let mut stale_records = repaired.records().to_vec();
-        stale_records.push(sign_proposal_record(
-            context,
-            3,
-            0xD8,
-            Some(TerminalOutcome::Cancelled),
-        ));
-        let stale = LifecycleLedgerV1::new(context, 3, stale_records, BTreeMap::new())
-            .expect("construct valid same-context stale frame");
-        assert!(!recovery.authenticates_opened_ledger(&stale));
-
-        let ledger_root = root.path().join("ledger");
-        let (ledger_store, opened) = LifecycleLedgerStoreV1::open(&ledger_root, context)
-            .expect("open stale-reread ledger store");
-        assert_eq!(opened, LifecycleLedgerV1::empty(context));
-        ledger_store
-            .persist(&stale)
-            .expect("persist same-context stale frame");
-        let authority = authority::recovered_wal_test_authority(&verified)
-            .expect("construct focused recovered-WAL authority");
-        let prepared = LifecycleCoordinator::prepare_with_authority_borrowed(
-            authority,
-            &ledger_root,
-            &payload_store,
-            &recovery,
-        );
-        let Err(LifecycleOpenError(LifecycleOpenErrorKind::InvalidRecovery(message))) = prepared
-        else {
-            panic!("durable open did not reject the changed authenticated ledger frame")
-        };
-        assert_eq!(
-            message,
-            "lifecycle ledger changed after recovery-cut authentication"
-        );
-    }
-
-    #[cfg(feature = "bls")]
-    #[test]
-    fn prepared_open_rejects_same_store_drift_without_overwrite() {
-        let EmptyAuthenticatedPayloadFixture {
-            context,
-            verified,
-            root,
-            mut payload_store,
-            payloads,
-            ..
-        } = empty_authenticated_payload_fixture();
-        let (projection, repaired) =
-            AuthenticatedRecoveredWalSignProjection::repaired_ledger_fixture_for_test(
-                context, 0xD9,
-            )
-            .expect("construct prepared-open repaired WAL fixture");
-        let recovery =
-            AuthenticatedLifecycleRecoveryCut::assemble_storage_only_with_recovered_wal_sign(
-                repaired.clone(),
-                payloads,
-                &projection,
-            )
-            .expect("assemble exact prepared-open recovery cut");
-
-        let ledger_root = root.path().join("ledger");
-        let (ledger_store, opened) = LifecycleLedgerStoreV1::open(&ledger_root, context)
-            .expect("open prepared-open ledger store");
-        assert_eq!(opened, LifecycleLedgerV1::empty(context));
-        ledger_store
-            .persist(&repaired)
-            .expect("persist prepared-open predecessor frame");
-        let authority = authority::recovered_wal_test_authority(&verified)
-            .expect("construct prepared-open recovered-WAL authority");
-        let prepared = LifecycleCoordinator::prepare_with_authority_borrowed(
-            authority,
-            &ledger_root,
-            &payload_store,
-            &recovery,
-        )
-        .expect("prepare against the exact predecessor frame");
-
-        let drift = LifecycleLedgerV1::empty(context);
-        ledger_store
-            .persist(&drift)
-            .expect("replace the predecessor after preparation");
-        let error = prepared
-            .commit(&mut payload_store, &mut recovery)
-            .expect_err("commit must not overwrite a changed predecessor frame")
-            .into_error();
-        let LifecycleOpenError(LifecycleOpenErrorKind::Ledger(
-            LifecycleLedgerError::InvalidLedger(message),
-        )) = error
-        else {
-            panic!("prepare-to-commit drift returned the wrong error")
-        };
-        assert_eq!(
-            message,
-            "attached lifecycle ledger changed before successor publication"
-        );
-        assert_eq!(
-            ledger_store
-                .load()
-                .expect("reload the externally changed predecessor"),
-            drift,
-            "failed exact-successor publication must not overwrite the changed frame"
-        );
-    }
-
-    fn classifier_record(
-        ordinal: u128,
-        work_class: LifecycleWorkClass,
-        stage_kind: LifecycleStageKind,
-        terminal: Option<TerminalOutcome>,
-        continuation: DurableContinuation,
-    ) -> LifecycleLedgerRecordV1 {
-        let context = LifecycleContext::new(LifecycleDigest::new([0x91; 32]), 11);
-        let replay = super::super::replay_authority::exact_record_fixture(
-            context,
-            stage_kind,
-            u8::try_from(ordinal).expect("small classifier view"),
-        );
-        assert_eq!(replay.work_class, work_class);
-        let causal_root = CausalRoot::new(LifecycleDigest::new(
-            [u8::try_from(ordinal).expect("small classifier marker"); 32],
-        ));
-        LifecycleLedgerRecordV1::new(
-            replay.key,
-            OwnerId::new(causal_root, ordinal),
-            ordinal,
-            work_class,
-            replay.stage,
-            terminal,
-            causal_root.digest(),
-            replay.payload,
-            replay.authority,
-            continuation,
-        )
-        .expect("construct classifier-only durable record")
-    }
-
-    fn ordinary_stage_inventory() -> [(LifecycleWorkClass, LifecycleStageKind); 20] {
-        [
-            (
-                LifecycleWorkClass::SignProposal,
-                LifecycleStageKind::SignProposal,
-            ),
-            (
-                LifecycleWorkClass::SignVote,
-                LifecycleStageKind::SignPrepareVote,
-            ),
-            (
-                LifecycleWorkClass::SignVote,
-                LifecycleStageKind::SignCommitVote,
-            ),
-            (
-                LifecycleWorkClass::SignTimeout,
-                LifecycleStageKind::SignTimeoutVote,
-            ),
-            (LifecycleWorkClass::Fetch, LifecycleStageKind::FetchBody),
-            (LifecycleWorkClass::Store, LifecycleStageKind::StoreBody),
-            (
-                LifecycleWorkClass::Validate,
-                LifecycleStageKind::ValidateBody,
-            ),
-            (LifecycleWorkClass::Apply, LifecycleStageKind::ApplyDecision),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastProposal,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastPrepareVote,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastCommitVote,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastPrepareQc,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastCommitQc,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastTimeoutVote,
-            ),
-            (
-                LifecycleWorkClass::Broadcast,
-                LifecycleStageKind::BroadcastTc,
-            ),
-            (LifecycleWorkClass::EnterView, LifecycleStageKind::EnterView),
-            (
-                LifecycleWorkClass::EquivocationReport,
-                LifecycleStageKind::ReportProposalEquivocation,
-            ),
-            (
-                LifecycleWorkClass::EquivocationReport,
-                LifecycleStageKind::ReportVoteEquivocation,
-            ),
-            (
-                LifecycleWorkClass::EquivocationReport,
-                LifecycleStageKind::ReportTimeoutEquivocation,
-            ),
-            (
-                LifecycleWorkClass::InvalidBodyReport,
-                LifecycleStageKind::ReportInvalidBody,
-            ),
-        ]
-    }
-
-    #[test]
-    fn storage_only_classifier_rejects_every_live_ordinary_stage_typed() {
-        for (index, (work_class, stage_kind)) in ordinary_stage_inventory().into_iter().enumerate()
-        {
-            let ordinal = u128::try_from(index + 1).expect("small classifier ordinal");
-            let record = classifier_record(
-                ordinal,
-                work_class,
-                stage_kind,
-                None,
-                DurableContinuation::None,
-            );
-            let Err(LifecycleRecoveryAssemblyErrorKind::MissingDurableRecoveryAuthority {
-                ordinal: observed_ordinal,
-                work_class: observed_class,
-                stage: observed_stage,
-            }) = classify_storage_only_record(&record)
-            else {
-                panic!("live {work_class:?}/{stage_kind:?} did not fail with typed authority debt")
-            };
-            assert_eq!(observed_ordinal, ordinal);
-            assert_eq!(observed_class, work_class);
-            assert_eq!(observed_stage.kind(), stage_kind);
-        }
-    }
-
-    #[test]
-    fn storage_only_classifier_accepts_terminal_inventory_and_serve_pair_only() {
-        for (ordinal, work_class, stage_kind) in [
-            (
-                1,
-                LifecycleWorkClass::CertifiedServe,
-                LifecycleStageKind::CertifiedServe,
-            ),
-            (
-                2,
-                LifecycleWorkClass::ProducerTurn,
-                LifecycleStageKind::ProducerTurn,
-            ),
-        ] {
-            let record = classifier_record(
-                ordinal,
-                work_class,
-                stage_kind,
-                None,
-                DurableContinuation::None,
-            );
-            assert!(classify_storage_only_record(&record).is_ok());
-        }
-        for (index, (work_class, stage_kind)) in ordinary_stage_inventory()
-            .into_iter()
-            .chain([
-                (
-                    LifecycleWorkClass::CertifiedServe,
-                    LifecycleStageKind::CertifiedServe,
-                ),
-                (
-                    LifecycleWorkClass::ProducerTurn,
-                    LifecycleStageKind::ProducerTurn,
-                ),
-            ])
-            .enumerate()
-        {
-            let ordinal = u128::try_from(index + 1).expect("small classifier ordinal");
-            let record = classifier_record(
-                ordinal,
-                work_class,
-                stage_kind,
-                Some(TerminalOutcome::Cancelled),
-                DurableContinuation::None,
-            );
-            assert!(
-                classify_storage_only_record(&record).is_ok(),
-                "terminal {work_class:?}/{stage_kind:?} should need no physical carrier"
-            );
-        }
-        assert_eq!(LifecycleWorkClass::ALL.len(), 13);
-        assert_eq!(LifecycleStageKind::ALL.len(), 22);
-    }
-
-    #[test]
-    fn storage_only_classifier_rejects_a_class_stage_mismatch() {
-        let record = classifier_record(
-            3,
-            LifecycleWorkClass::SignProposal,
-            LifecycleStageKind::FetchBody,
-            Some(TerminalOutcome::Cancelled),
-            DurableContinuation::None,
-        );
-        assert!(matches!(
-            classify_storage_only_record(&record),
-            Err(LifecycleRecoveryAssemblyErrorKind::InvalidDurableRecordShape {
-                ordinal: 3,
-                work_class: LifecycleWorkClass::SignProposal,
-                stage,
-            }) if stage.kind() == LifecycleStageKind::FetchBody
-        ));
-    }
-
-    #[test]
-    fn storage_only_classifier_checks_validate_no_successor_before_terminality() {
-        let record = classifier_record(
-            7,
-            LifecycleWorkClass::Validate,
-            LifecycleStageKind::ValidateBody,
-            Some(TerminalOutcome::Advanced),
-            DurableContinuation::AdvancedNoSuccessor,
-        );
-        let Err(LifecycleRecoveryAssemblyErrorKind::MissingTerminalValidateOutcome {
-            ordinal,
-            stage,
-        }) = classify_storage_only_record(&record)
-        else {
-            panic!("terminal Validate/no-successor lost its typed body-outcome debt")
-        };
-        assert_eq!(ordinal, 7);
-        assert_eq!(stage.kind(), LifecycleStageKind::ValidateBody);
-    }
-
-    #[test]
-    fn storage_only_assembler_source_is_sealed_and_exhaustive() {
-        let source = include_str!("v2_lifecycle_open.rs");
-        let assembler_start = source
-            .find("// STORAGE_ONLY_LIFECYCLE_RECOVERY_ASSEMBLER_BEGIN")
-            .expect("locate storage-only assembler");
-        let assembler_end = source[assembler_start..]
-            .find("// STORAGE_ONLY_LIFECYCLE_RECOVERY_ASSEMBLER_END")
-            .map(|offset| assembler_start + offset)
-            .expect("locate storage-only assembler end");
-        let assembler = &source[assembler_start..assembler_end];
-        for required in [
-            "ledger: LifecycleLedgerV1",
-            "serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut",
-            "validate_storage_only_recovery(&ledger, &serve_payloads)",
-            "_authenticated_ledger: ledger",
-            "_serve_payloads: serve_payloads",
-            "authenticated_ledger: ledger",
-            "assemble_storage_only_with_recovered_wal_sign(",
-            "projection: &AuthenticatedRecoveredWalSignProjection",
-            "assemble_storage_only_recovered_wal_candidates(",
-            "assemble_storage_only_with_body_validation_outcomes(",
-            "assemble_storage_only_with_recovered_wal_sign_and_body_validation_outcomes(",
-            "detach_terminal_validate_outcome_catalog()",
-            "select_exact_terminal_validate(claim)",
-            "catalog.commit_selected()",
-        ] {
-            assert!(assembler.contains(required), "assembler omitted {required}");
-        }
-        for forbidden in [
-            "CandidateAdmission",
-            "from_authenticated_parts",
-            "into_parts",
-        ] {
-            assert!(
-                !assembler.contains(forbidden),
-                "assembler exposes forbidden raw surface {forbidden}"
-            );
-        }
-
-        let classifier_start = source
-            .find("// STORAGE_ONLY_LIFECYCLE_RECOVERY_CLASSIFIER_BEGIN")
-            .expect("locate storage-only classifier");
-        let classifier_end = source[classifier_start..]
-            .find("// STORAGE_ONLY_LIFECYCLE_RECOVERY_CLASSIFIER_END")
-            .map(|offset| classifier_start + offset)
-            .expect("locate storage-only classifier end");
-        let classifier = &source[classifier_start..classifier_end];
-        for stage in [
-            "SignProposal",
-            "SignPrepareVote",
-            "SignCommitVote",
-            "SignTimeoutVote",
-            "FetchBody",
-            "StoreBody",
-            "ValidateBody",
-            "ApplyDecision",
-            "BroadcastProposal",
-            "BroadcastPrepareVote",
-            "BroadcastCommitVote",
-            "BroadcastPrepareQc",
-            "BroadcastCommitQc",
-            "BroadcastTimeoutVote",
-            "BroadcastTc",
-            "EnterView",
-            "ReportProposalEquivocation",
-            "ReportVoteEquivocation",
-            "ReportTimeoutEquivocation",
-            "ReportInvalidBody",
-            "CertifiedServe",
-            "ProducerTurn",
-        ] {
-            assert!(
-                classifier.contains(&format!("LifecycleStageKind::{stage}")),
-                "classifier omitted stage {stage}"
-            );
-        }
-        assert!(classifier.contains("MissingDurableRecoveryAuthority"));
-        assert!(classifier.contains("MissingTerminalValidateOutcome"));
-        assert!(source.contains("#[cfg(test)]\n    pub(super) fn from_authenticated_parts("));
-        assert!(source.contains("&self.authenticated_ledger == opened"));
-        assert!(source.contains("if !recovery.authenticates_opened_ledger(&ledger)"));
-        assert!(
-            source
-                .contains("projection.repaired_pair_is_exact(ledger.context(), ledger.records())")
-        );
-
-        let production = source
-            .split("\n#[cfg(test)]\nmod recovery_tests {")
-            .next()
-            .expect("lifecycle open has one production prefix");
-        assert_eq!(
-            production
-                .matches("assemble_storage_only_with_recovered_wal_sign(")
-                .count(),
-            1,
-            "post-repair assembly must remain inside the future consuming installed-cut join"
-        );
-        assert_eq!(
-            production
-                .matches("assemble_storage_only_with_body_validation_outcomes(")
-                .count(),
-            1,
-            "terminal Validate storage assembly has one sealed production entry point"
-        );
-    }
-
-    fn terminal_validate_no_successor_ledger()
-    -> (LifecycleLedgerV1, AuthenticatedValidateNoSuccessorRecovery) {
-        let context = LifecycleContext::new(LifecycleDigest::new([0x81; 32]), 9);
-        let replay = super::super::replay_authority::exact_record_fixture(
-            context,
-            LifecycleStageKind::ValidateBody,
-            4,
-        );
-        let key = replay.key;
-        let causal_root = CausalRoot::new(LifecycleDigest::new([0x83; 32]));
-        let owner = OwnerId::new(causal_root, 1);
-        let stage = replay.stage;
-        let payload = replay.payload;
-        let record = LifecycleLedgerRecordV1::new(
-            key,
-            owner,
-            1,
-            replay.work_class,
-            stage,
-            Some(TerminalOutcome::Advanced),
-            causal_root.digest(),
-            payload,
-            replay.authority,
-            DurableContinuation::AdvancedNoSuccessor,
-        )
-        .expect("construct terminal Validate ledger record");
-        let ledger = LifecycleLedgerV1::new(context, 1, vec![record], BTreeMap::new())
-            .expect("construct exact terminal Validate ledger");
-        let proof = AuthenticatedValidateNoSuccessorRecovery {
-            key,
-            causal_root,
-            reconstruction_source: causal_root.digest(),
-            stage,
-            payload,
-        };
-        (ledger, proof)
-    }
-
-    #[test]
-    fn terminal_validate_no_successor_requires_exact_recovery_coverage() {
-        let (ledger, proof) = terminal_validate_no_successor_ledger();
-        assert!(
-            validate_terminal_validate_no_successor_recovery(&ledger, &BTreeMap::new()).is_err()
-        );
-
-        let exact = BTreeMap::from([(proof.key, proof)]);
-        assert!(validate_terminal_validate_no_successor_recovery(&ledger, &exact).is_ok());
-
-        let mut foreign = proof;
-        foreign.reconstruction_source = LifecycleDigest::new([0x86; 32]);
-        assert!(
-            validate_terminal_validate_no_successor_recovery(
-                &ledger,
-                &BTreeMap::from([(foreign.key, foreign)]),
-            )
-            .is_err()
-        );
-
-        let mut substituted = proof;
-        let DurablePayloadReference::BodyFrame(mut frame) = substituted.payload else {
-            panic!("terminal Validate proof must retain one body frame");
-        };
-        frame.frame = LifecycleDigest::new([0x87; 32]);
-        substituted.payload = DurablePayloadReference::BodyFrame(frame);
-        assert!(
-            validate_terminal_validate_no_successor_recovery(
-                &ledger,
-                &BTreeMap::from([(substituted.key, substituted)]),
-            )
-            .is_err()
-        );
-    }
-}
+include!("v2_lifecycle_open_recovery_tests.rs");

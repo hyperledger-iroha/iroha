@@ -4,7 +4,6 @@
 //! used by the relay runtime when a circuit requests an exit-bound stream
 //! (e.g., Norito RPC/streaming). The actual protocol adapters live in the
 //! runtime; this module focuses on configuration and deterministic decoding.
-
 use std::{
     collections::HashMap,
     fs,
@@ -12,7 +11,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-
 use blake3::Hasher as Blake3Hasher;
 use iroha_data_model::soranet::RelayId;
 use norito::{
@@ -20,11 +18,9 @@ use norito::{
     streaming::{PrivacyRouteUpdate, SoranetAccessKind, SoranetRoute, SoranetStreamTag},
 };
 use thiserror::Error;
-
 use crate::config::{
     ConfigError, ExitRoutingConfig, KaigiStreamRoutingConfig, NoritoStreamRoutingConfig,
 };
-
 const DEFAULT_GAR_CATEGORY_READ_ONLY: &str = "stream.norito.read_only";
 const DEFAULT_GAR_CATEGORY_AUTH: &str = "stream.norito.authenticated";
 const ROUTE_OPEN_FRAME_LEN: usize = 34;
@@ -36,14 +32,12 @@ const NORITO_FILE_EXTENSION: &str = "norito";
 const DEFAULT_KAIGI_CATEGORY_PUBLIC: &str = "stream.kaigi.public";
 const DEFAULT_KAIGI_CATEGORY_AUTH: &str = "stream.kaigi.authenticated";
 const KAIGI_ROOM_DOMAIN_TAG: &[u8] = b"soranet.kaigi.room_id.v1";
-
 /// Static exit routing configuration derived from user config.
 #[derive(Clone, Debug)]
 pub struct ExitRouting {
     norito_stream: Option<NoritoStreamRoute>,
     kaigi_stream: Option<KaigiStreamRoute>,
 }
-
 impl ExitRouting {
     pub fn from_config(cfg: &ExitRoutingConfig) -> Result<Self, ConfigError> {
         let norito_stream = match &cfg.norito_stream {
@@ -54,13 +48,11 @@ impl ExitRouting {
             Some(route_cfg) => Some(KaigiStreamRoute::from_config(route_cfg)?),
             None => None,
         };
-
         Ok(Self {
             norito_stream,
             kaigi_stream,
         })
     }
-
     pub fn prepare(&self, relay_id: RelayId) -> ExitRoutingState {
         let norito_stream = self
             .norito_stream
@@ -76,24 +68,20 @@ impl ExitRouting {
         }
     }
 }
-
 /// Prepared exit routing state bound to a relay identifier.
 #[derive(Clone)]
 pub struct ExitRoutingState {
     norito_stream: Option<Arc<NoritoStreamState>>,
     kaigi_stream: Option<Arc<KaigiStreamState>>,
 }
-
 impl ExitRoutingState {
     pub fn norito_stream(&self) -> Option<Arc<NoritoStreamState>> {
         self.norito_stream.as_ref().map(Arc::clone)
     }
-
     pub fn kaigi_stream(&self) -> Option<Arc<KaigiStreamState>> {
         self.kaigi_stream.as_ref().map(Arc::clone)
     }
 }
-
 /// Norito streaming route configuration resolved from user config.
 #[derive(Clone, Debug)]
 pub struct NoritoStreamRoute {
@@ -105,7 +93,6 @@ pub struct NoritoStreamRoute {
     spool_dir: Option<PathBuf>,
     route_refresh_interval: Duration,
 }
-
 impl NoritoStreamRoute {
     fn from_config(cfg: &NoritoStreamRoutingConfig) -> Result<Self, ConfigError> {
         let url = cfg.torii_ws_url.trim();
@@ -119,7 +106,6 @@ impl NoritoStreamRoute {
                 "norito_stream.torii_ws_url must start with ws:// or wss:// (got `{url}`)"
             )));
         }
-
         let gar_read_only = cfg
             .gar_category_read_only
             .as_deref()
@@ -130,7 +116,6 @@ impl NoritoStreamRoute {
             .as_deref()
             .unwrap_or(DEFAULT_GAR_CATEGORY_AUTH)
             .to_owned();
-
         let connect_timeout = Duration::from_millis(cfg.connect_timeout_millis.max(1));
         let padding_target = Duration::from_millis(cfg.padding_target_millis.max(1));
         let route_refresh_interval = Duration::from_secs(cfg.route_refresh_secs.max(1));
@@ -144,19 +129,15 @@ impl NoritoStreamRoute {
             route_refresh_interval,
         })
     }
-
     fn torii_ws_url(&self) -> &str {
         &self.torii_ws_url
     }
-
     fn connect_timeout(&self) -> Duration {
         self.connect_timeout
     }
-
     fn padding_target(&self) -> Duration {
         self.padding_target
     }
-
     fn gar_category(&self, authenticated: bool) -> &str {
         if authenticated {
             &self.gar_authenticated
@@ -164,7 +145,6 @@ impl NoritoStreamRoute {
             &self.gar_read_only
         }
     }
-
     fn spool_dir(&self, relay_id: RelayId) -> Option<PathBuf> {
         let base = self.spool_dir.clone()?;
         let relay_hex = hex::encode(relay_id);
@@ -172,12 +152,10 @@ impl NoritoStreamRoute {
         path.push(NORITO_STREAM_SUBDIR);
         Some(path)
     }
-
     fn route_refresh_interval(&self) -> Duration {
         self.route_refresh_interval
     }
 }
-
 /// Kaigi streaming route configuration resolved from user config.
 #[derive(Clone, Debug)]
 pub struct KaigiStreamRoute {
@@ -188,7 +166,6 @@ pub struct KaigiStreamRoute {
     spool_dir: Option<PathBuf>,
     route_refresh_interval: Duration,
 }
-
 impl KaigiStreamRoute {
     fn from_config(cfg: &KaigiStreamRoutingConfig) -> Result<Self, ConfigError> {
         let url = cfg.hub_ws_url.trim();
@@ -202,7 +179,6 @@ impl KaigiStreamRoute {
                 "kaigi_stream.hub_ws_url must start with ws:// or wss:// (got `{url}`)"
             )));
         }
-
         let gar_public = cfg
             .gar_category_public
             .as_deref()
@@ -213,10 +189,8 @@ impl KaigiStreamRoute {
             .as_deref()
             .unwrap_or(DEFAULT_KAIGI_CATEGORY_AUTH)
             .to_owned();
-
         let connect_timeout = Duration::from_millis(cfg.connect_timeout_millis.max(1));
         let route_refresh_interval = Duration::from_secs(cfg.route_refresh_secs.max(1));
-
         Ok(Self {
             hub_ws_url: url.to_owned(),
             connect_timeout,
@@ -226,15 +200,12 @@ impl KaigiStreamRoute {
             route_refresh_interval,
         })
     }
-
     fn hub_ws_url(&self) -> &str {
         &self.hub_ws_url
     }
-
     fn connect_timeout(&self) -> Duration {
         self.connect_timeout
     }
-
     fn gar_category(&self, authenticated: bool) -> &str {
         if authenticated {
             &self.gar_authenticated
@@ -242,7 +213,6 @@ impl KaigiStreamRoute {
             &self.gar_public
         }
     }
-
     fn spool_dir(&self, relay_id: RelayId) -> Option<PathBuf> {
         let base = self.spool_dir.clone()?;
         let relay_hex = hex::encode(relay_id);
@@ -250,12 +220,10 @@ impl KaigiStreamRoute {
         path.push(KAIGI_STREAM_SUBDIR);
         Some(path)
     }
-
     fn route_refresh_interval(&self) -> Duration {
         self.route_refresh_interval
     }
 }
-
 /// Cached route record extracted from a Norito/Kaigi route update.
 #[derive(Clone, Debug)]
 pub struct RouteRecord {
@@ -270,7 +238,6 @@ pub struct RouteRecord {
     pub valid_from_segment: u64,
     pub valid_until_segment: u64,
 }
-
 struct RouteCatalog {
     root: PathBuf,
     refresh_interval: Duration,
@@ -278,12 +245,10 @@ struct RouteCatalog {
     stream_label: &'static str,
     cache: Mutex<RouteCache>,
 }
-
 struct RouteCache {
     last_refresh: Option<Instant>,
     routes: HashMap<[u8; 32], RouteRecord>,
 }
-
 impl RouteCatalog {
     fn new(
         root: PathBuf,
@@ -302,7 +267,6 @@ impl RouteCatalog {
             }),
         }
     }
-
     fn lookup(&self, channel_id: &[u8; 32]) -> Result<Option<RouteRecord>, RouteCatalogError> {
         let mut cache = self.cache.lock().expect("route catalog mutex poisoned");
         let refresh_due = match cache.last_refresh {
@@ -315,7 +279,6 @@ impl RouteCatalog {
         }
         Ok(cache.routes.get(channel_id).cloned())
     }
-
     fn scan(&self) -> Result<HashMap<[u8; 32], RouteRecord>, RouteCatalogError> {
         let mut records = HashMap::new();
         let entries = match fs::read_dir(&self.root) {
@@ -329,7 +292,6 @@ impl RouteCatalog {
                 });
             }
         };
-
         for entry in entries {
             let entry = entry.map_err(|error| RouteCatalogError::Io {
                 stream_label: self.stream_label,
@@ -369,11 +331,9 @@ impl RouteCatalog {
                 }
             }
         }
-
         Ok(records)
     }
 }
-
 /// Errors surfaced while reading or decoding route catalogs.
 #[derive(Debug, Error)]
 pub enum RouteCatalogError {
@@ -390,7 +350,6 @@ pub enum RouteCatalogError {
         error: NoritoError,
     },
 }
-
 impl RouteRecord {
     #[allow(clippy::useless_conversion)]
     fn from_update(update: &PrivacyRouteUpdate, route: &SoranetRoute) -> Self {
@@ -411,14 +370,12 @@ impl RouteRecord {
         }
     }
 }
-
 /// Prepared Norito streaming state with optional on-disk route catalog.
 #[derive(Clone)]
 pub struct NoritoStreamState {
     config: NoritoStreamRoute,
     catalog: Option<Arc<RouteCatalog>>,
 }
-
 impl NoritoStreamState {
     fn new(config: NoritoStreamRoute, relay_id: RelayId) -> Self {
         let catalog = config.spool_dir(relay_id).map(|root| {
@@ -431,23 +388,18 @@ impl NoritoStreamState {
         });
         Self { config, catalog }
     }
-
     pub fn connect_timeout(&self) -> Duration {
         self.config.connect_timeout()
     }
-
     pub fn padding_target(&self) -> Duration {
         self.config.padding_target()
     }
-
     pub fn torii_ws_url(&self) -> &str {
         self.config.torii_ws_url()
     }
-
     pub fn gar_category(&self, authenticated: bool) -> &str {
         self.config.gar_category(authenticated)
     }
-
     pub fn lookup_channel(
         &self,
         channel_id: &[u8; 32],
@@ -458,14 +410,12 @@ impl NoritoStreamState {
         }
     }
 }
-
 /// Prepared Kaigi streaming state with optional on-disk route catalog.
 #[derive(Clone)]
 pub struct KaigiStreamState {
     config: KaigiStreamRoute,
     catalog: Option<Arc<RouteCatalog>>,
 }
-
 impl KaigiStreamState {
     fn new(config: KaigiStreamRoute, relay_id: RelayId) -> Self {
         let catalog = config.spool_dir(relay_id).map(|root| {
@@ -478,19 +428,15 @@ impl KaigiStreamState {
         });
         Self { config, catalog }
     }
-
     pub fn connect_timeout(&self) -> Duration {
         self.config.connect_timeout()
     }
-
     pub fn hub_ws_url(&self) -> &str {
         self.config.hub_ws_url()
     }
-
     pub fn gar_category(&self, authenticated: bool) -> &str {
         self.config.gar_category(authenticated)
     }
-
     pub fn lookup_channel(
         &self,
         channel_id: &[u8; 32],
@@ -501,7 +447,6 @@ impl KaigiStreamState {
         }
     }
 }
-
 /// Derive a blinded Kaigi room identifier from route metadata.
 ///
 /// The derivation uses BLAKE3 with a fixed domain separator so room identifiers
@@ -523,7 +468,6 @@ pub fn derive_kaigi_room_id(
     room_id.copy_from_slice(digest.as_bytes());
     room_id
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitStreamTag {
     /// Norito streaming route.
@@ -531,7 +475,6 @@ pub enum ExitStreamTag {
     /// Kaigi streaming route.
     KaigiStream,
 }
-
 impl ExitStreamTag {
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -540,7 +483,6 @@ impl ExitStreamTag {
             _ => None,
         }
     }
-
     pub fn as_u8(self) -> u8 {
         match self {
             Self::NoritoStream => 0x01,
@@ -548,45 +490,36 @@ impl ExitStreamTag {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteFlags(u8);
-
 impl RouteFlags {
     /// Flag indicating an authenticated exit route.
     pub const AUTHENTICATED: u8 = 0x01;
-
     pub const fn new(raw: u8) -> Self {
         Self(raw)
     }
-
     pub const fn raw(self) -> u8 {
         self.0
     }
-
     pub const fn is_authenticated(self) -> bool {
         (self.0 & Self::AUTHENTICATED) != 0
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteOpenFrame {
     tag: ExitStreamTag,
     flags: RouteFlags,
     channel_id: [u8; 32],
 }
-
 impl RouteOpenFrame {
     /// Fixed length of the on-wire route-open frame.
     pub const fn length() -> usize {
         ROUTE_OPEN_FRAME_LEN
     }
-
     pub fn decode(bytes: &[u8]) -> Result<Self, RouteOpenFrameError> {
         if bytes.len() != ROUTE_OPEN_FRAME_LEN {
             return Err(RouteOpenFrameError::InvalidLength(bytes.len()));
         }
-
         let tag_byte = bytes[0];
         let Some(tag) = ExitStreamTag::from_u8(tag_byte) else {
             return Err(RouteOpenFrameError::UnknownTag(tag_byte));
@@ -597,27 +530,22 @@ impl RouteOpenFrame {
         if channel_id.iter().all(|&b| b == 0) {
             return Err(RouteOpenFrameError::ZeroChannelId);
         }
-
         Ok(Self {
             tag,
             flags,
             channel_id,
         })
     }
-
     pub const fn tag(&self) -> ExitStreamTag {
         self.tag
     }
-
     pub const fn flags(&self) -> RouteFlags {
         self.flags
     }
-
     pub const fn channel_id(&self) -> &[u8; 32] {
         &self.channel_id
     }
 }
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RouteOpenFrameError {
     /// Frame length does not match the expected 34-byte payload.
@@ -630,7 +558,6 @@ pub enum RouteOpenFrameError {
     #[error("channel identifier must not be all zeros")]
     ZeroChannelId,
 }
-
 #[cfg(test)]
 mod tests {
     use norito::{
@@ -638,9 +565,7 @@ mod tests {
         to_bytes,
     };
     use tempfile::TempDir;
-
     use super::*;
-
     fn sample_route() -> NoritoStreamRoutingConfig {
         NoritoStreamRoutingConfig {
             torii_ws_url: "wss://torii.test/norito/stream".into(),
@@ -652,7 +577,6 @@ mod tests {
             route_refresh_secs: 5,
         }
     }
-
     fn sample_kaigi_route() -> KaigiStreamRoutingConfig {
         KaigiStreamRoutingConfig {
             hub_ws_url: "wss://kaigi.test/hub".into(),
@@ -663,7 +587,6 @@ mod tests {
             route_refresh_secs: 6,
         }
     }
-
     #[test]
     fn norito_route_defaults_apply() {
         let cfg = sample_route();
@@ -680,7 +603,6 @@ mod tests {
         assert_eq!(route.gar_category(false), DEFAULT_GAR_CATEGORY_READ_ONLY);
         assert_eq!(route.gar_category(true), DEFAULT_GAR_CATEGORY_AUTH);
     }
-
     #[test]
     fn kaigi_route_defaults_apply() {
         let cfg = sample_kaigi_route();
@@ -693,7 +615,6 @@ mod tests {
         assert_eq!(route.gar_category(false), DEFAULT_KAIGI_CATEGORY_PUBLIC);
         assert_eq!(route.gar_category(true), DEFAULT_KAIGI_CATEGORY_AUTH);
     }
-
     #[test]
     fn exit_routing_constructs_optional_route() {
         let cfg = ExitRoutingConfig {
@@ -706,30 +627,24 @@ mod tests {
         assert!(state.norito_stream().is_some());
         assert!(state.kaigi_stream().is_some());
     }
-
     #[test]
     fn exit_routing_uses_relay_scoped_spool_dirs() {
         let temp = TempDir::new().expect("temp dir");
         let relay_id = [0x42; 32];
         let channel_id = [0x99; 32];
-
         let mut norito_cfg = sample_route();
         norito_cfg.spool_dir = Some(temp.path().to_path_buf());
         norito_cfg.route_refresh_secs = 0;
-
         let mut kaigi_cfg = sample_kaigi_route();
         kaigi_cfg.spool_dir = Some(temp.path().to_path_buf());
         kaigi_cfg.route_refresh_secs = 0;
-
         let routing = ExitRouting::from_config(&ExitRoutingConfig {
             norito_stream: Some(norito_cfg),
             kaigi_stream: Some(kaigi_cfg),
         })
         .expect("routing config");
         let state = routing.prepare(relay_id);
-
         let spool_root = temp.path().join(format!("exit-{}", hex::encode(relay_id)));
-
         let write_update = |dir: &std::path::Path,
                             route_id: [u8; 32],
                             stream_tag: SoranetStreamTag,
@@ -758,7 +673,6 @@ mod tests {
             let bytes = to_bytes(&update).expect("encode route");
             fs::write(dir.join(file_name), bytes).expect("write route");
         };
-
         write_update(
             &spool_root.join(NORITO_STREAM_SUBDIR),
             [0x11; 32],
@@ -771,7 +685,6 @@ mod tests {
             SoranetStreamTag::Kaigi,
             "/dns/kaigi.example/tcp/443/quic",
         );
-
         let norito_record = state
             .norito_stream()
             .expect("norito route configured")
@@ -783,7 +696,6 @@ mod tests {
             norito_record.exit_multiaddr,
             "/dns/norito.example/tcp/443/quic"
         );
-
         let kaigi_record = state
             .kaigi_stream()
             .expect("kaigi route configured")
@@ -796,57 +708,47 @@ mod tests {
             "/dns/kaigi.example/tcp/443/quic"
         );
     }
-
     #[test]
     fn route_open_decodes_norito_stream() {
         let mut bytes = [0u8; ROUTE_OPEN_FRAME_LEN];
         bytes[0] = ExitStreamTag::NoritoStream.as_u8();
         bytes[1] = RouteFlags::AUTHENTICATED;
         bytes[2..34].copy_from_slice(&[0xAA; 32]);
-
         let frame = RouteOpenFrame::decode(&bytes).expect("decode frame");
         assert_eq!(frame.tag(), ExitStreamTag::NoritoStream);
         assert!(frame.flags().is_authenticated());
         assert_eq!(frame.channel_id(), &[0xAA; 32]);
     }
-
     #[test]
     fn route_open_decodes_kaigi_stream() {
         let mut bytes = [0u8; ROUTE_OPEN_FRAME_LEN];
         bytes[0] = ExitStreamTag::KaigiStream.as_u8();
         bytes[2..34].copy_from_slice(&[0xBB; 32]);
-
         let frame = RouteOpenFrame::decode(&bytes).expect("decode frame");
         assert_eq!(frame.tag(), ExitStreamTag::KaigiStream);
         assert!(!frame.flags().is_authenticated());
         assert_eq!(frame.channel_id(), &[0xBB; 32]);
     }
-
     #[test]
     fn route_open_rejects_unknown_tag() {
         let mut bytes = [0u8; ROUTE_OPEN_FRAME_LEN];
         bytes[0] = 0xFF;
         bytes[2..34].copy_from_slice(&[0x01; 32]);
-
         let err = RouteOpenFrame::decode(&bytes).expect_err("decode fails");
         assert_eq!(err, RouteOpenFrameError::UnknownTag(0xFF));
     }
-
     #[test]
     fn route_open_rejects_zero_channel() {
         let mut bytes = [0u8; ROUTE_OPEN_FRAME_LEN];
         bytes[0] = ExitStreamTag::NoritoStream.as_u8();
-
         let err = RouteOpenFrame::decode(&bytes).expect_err("decode fails");
         assert_eq!(err, RouteOpenFrameError::ZeroChannelId);
     }
-
     #[test]
     fn derive_kaigi_room_id_blinds_channel_and_route_ids() {
         let channel_id = [0x01; 32];
         let route_id = [0x02; 32];
         let stream_id = [0x03; 32];
-
         let room_id = derive_kaigi_room_id(&channel_id, &route_id, &stream_id);
         assert_eq!(
             room_id,
@@ -856,7 +758,6 @@ mod tests {
         assert_ne!(room_id, channel_id, "room id must not leak the channel id");
         assert_ne!(room_id, route_id, "room id must not reuse the route id");
         assert_ne!(room_id, stream_id, "room id must not reuse the stream id");
-
         let changed_route = derive_kaigi_room_id(&channel_id, &[0x04; 32], &stream_id);
         let changed_stream = derive_kaigi_room_id(&channel_id, &route_id, &[0x05; 32]);
         assert_ne!(
@@ -868,17 +769,14 @@ mod tests {
             "stream id changes must produce distinct room ids"
         );
     }
-
     #[test]
     fn route_catalog_returns_latest_route() {
         let temp = TempDir::new().expect("temp dir");
         let catalog_root = temp.path();
-
         let channel_id = [0x11; 32];
         let route_id_old = [0x22; 32];
         let route_id_new = [0x33; 32];
         let stream_id = [0x44; 32];
-
         let make_update = |route_id: [u8; 32], valid_from: u64| PrivacyRouteUpdate {
             route_id,
             stream_id,
@@ -894,7 +792,6 @@ mod tests {
                 stream_tag: SoranetStreamTag::NoritoStream,
             }),
         };
-
         let write_update = |root: &std::path::Path, update: PrivacyRouteUpdate, seq: u32| {
             let file_name = format!(
                 "{seq:08x}-route-{}.{}",
@@ -906,12 +803,10 @@ mod tests {
             let bytes = to_bytes(&update).expect("encode norito");
             fs::write(path, bytes).expect("write norito file");
         };
-
         let older = make_update(route_id_old, 10);
         let newer = make_update(route_id_new, 42);
         write_update(catalog_root, older, 0);
         write_update(catalog_root, newer, 1);
-
         let catalog = RouteCatalog::new(
             catalog_root.to_path_buf(),
             Duration::from_millis(0),
@@ -930,13 +825,11 @@ mod tests {
         assert_eq!(record.access_kind, SoranetAccessKind::Authenticated);
         assert_eq!(record.stream_tag, SoranetStreamTag::NoritoStream);
     }
-
     #[test]
     fn route_catalog_filters_by_stream_tag() {
         let temp = TempDir::new().expect("temp dir");
         let catalog_root = temp.path();
         let channel_id = [0x55; 32];
-
         let update = PrivacyRouteUpdate {
             route_id: [0x11; 32],
             stream_id: [0x22; 32],
@@ -952,7 +845,6 @@ mod tests {
                 stream_tag: SoranetStreamTag::Kaigi,
             }),
         };
-
         let file_name = format!(
             "00000001-route-{}.{}",
             hex::encode(update.route_id),
@@ -962,7 +854,6 @@ mod tests {
         fs::create_dir_all(catalog_root).expect("create catalog dir");
         let bytes = to_bytes(&update).expect("encode kaigi route");
         fs::write(path, bytes).expect("write kaigi route");
-
         let norito_catalog = RouteCatalog::new(
             catalog_root.to_path_buf(),
             Duration::from_secs(0),
@@ -976,7 +867,6 @@ mod tests {
                 .is_none(),
             "catalog configured for norito must skip kaigi routes"
         );
-
         let kaigi_catalog = RouteCatalog::new(
             catalog_root.to_path_buf(),
             Duration::from_secs(0),
@@ -989,7 +879,6 @@ mod tests {
             .expect("kaigi route expected");
         assert_eq!(record.stream_tag, SoranetStreamTag::Kaigi);
     }
-
     #[test]
     fn route_catalog_respects_refresh_interval() {
         let temp = TempDir::new().expect("temp dir");
@@ -998,7 +887,6 @@ mod tests {
         let route_id_initial = [0x99; 32];
         let route_id_updated = [0xA5; 32];
         let stream_id = [0x77; 32];
-
         let make_update = |route_id: [u8; 32], valid_from: u64| PrivacyRouteUpdate {
             route_id,
             stream_id,
@@ -1014,7 +902,6 @@ mod tests {
                 stream_tag: SoranetStreamTag::NoritoStream,
             }),
         };
-
         let write_update = |root: &std::path::Path, update: PrivacyRouteUpdate, seq: u32| {
             let file_name = format!(
                 "{seq:08x}-route-{}.{}",
@@ -1026,9 +913,7 @@ mod tests {
             let bytes = to_bytes(&update).expect("encode norito");
             fs::write(path, bytes).expect("write norito file");
         };
-
         write_update(catalog_root, make_update(route_id_initial, 2), 0);
-
         let catalog = RouteCatalog::new(
             catalog_root.to_path_buf(),
             Duration::from_secs(1),
@@ -1042,18 +927,14 @@ mod tests {
         assert_eq!(initial.route_id, route_id_initial);
         assert_eq!(initial.valid_from_segment, 2);
         assert_eq!(initial.stream_tag, SoranetStreamTag::NoritoStream);
-
         write_update(catalog_root, make_update(route_id_updated, 7), 1);
-
         let cached = catalog
             .lookup(&channel_id)
             .expect("catalog lookup")
             .expect("route present");
         assert_eq!(cached.route_id, route_id_initial);
         assert_eq!(cached.stream_tag, SoranetStreamTag::NoritoStream);
-
         std::thread::sleep(Duration::from_millis(1100));
-
         let refreshed = catalog
             .lookup(&channel_id)
             .expect("catalog lookup")
@@ -1062,24 +943,20 @@ mod tests {
         assert_eq!(refreshed.valid_from_segment, 7);
         assert_eq!(refreshed.stream_tag, SoranetStreamTag::NoritoStream);
     }
-
     #[test]
     fn derive_room_id_depends_on_route_metadata() {
         let channel = [0xA1; 32];
         let route_one = [0xB2; 32];
         let route_two = [0xC3; 32];
         let stream = [0xD4; 32];
-
         let room_one = derive_kaigi_room_id(&channel, &route_one, &stream);
         let room_two = derive_kaigi_room_id(&channel, &route_two, &stream);
-
         assert_ne!(room_one, channel, "room id must not leak the channel id");
         assert_ne!(
             room_one, room_two,
             "changing the route id must yield a different room id"
         );
     }
-
     #[test]
     fn route_catalog_returns_none_when_empty() {
         let temp = TempDir::new().expect("temp dir");

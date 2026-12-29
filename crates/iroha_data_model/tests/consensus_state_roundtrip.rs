@@ -3,10 +3,7 @@ use core::convert::TryFrom;
 
 use iroha_crypto::{Hash, HashOf, KeyPair};
 use iroha_data_model::{
-    block::{
-        BlockHeader,
-        consensus::{CertPhase, PERMISSIONED_TAG, Qc, QcAggregate},
-    },
+    block::{BlockHeader, consensus::*},
     consensus::{VrfEpochRecord, VrfLateRevealRecord, VrfParticipantRecord},
     peer::PeerId,
 };

@@ -1,0 +1,13 @@
+
+    {
+        "Sample": {
+            "Struct": [
+                {"name": "id", "type": "u64"},
+                {"name": "name", "type": "String"},
+                {"name": "flag", "type": "bool"}
+            ]
+        },
+        "String": "String",
+        "bool": "bool",
+        "u64": {"Int": "FixedWidth"}
+    }

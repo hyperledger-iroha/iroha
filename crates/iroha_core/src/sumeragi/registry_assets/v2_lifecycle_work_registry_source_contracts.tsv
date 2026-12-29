@@ -1,0 +1,440 @@
+source-contract-001	pub(super) fn seal_live_wal_apply(
+source-contract-001	retained_validated_receipt_is_exact()
+source-contract-001	project_validate_apply_successor
+source-contract-001	retained_apply_join_is_exact(&persisted)
+source-contract-002	#[derive(Clone
+source-contract-002	Option<SealedLiveWalPersistedEffectV1>
+source-contract-002	pub(super) fn effect(
+source-contract-002	pub(super) fn pending(
+source-contract-002	pub(super) fn receipt(
+source-contract-002	pub(super) fn source(
+source-contract-002	into_parts
+source-contract-002	fn install(
+source-contract-002	fn commit(
+source-contract-003	effect: AdapterEffect
+source-contract-003	pending: PendingRuntimeEffectBinding
+source-contract-003	replay_evidence: DirectSignedReplayEvidenceV1
+source-contract-003	Broadcast(SignedBroadcastReplayEvidenceV1)
+source-contract-003	ReportEquivocation(SignedEquivocationReplayEvidenceV1)
+source-contract-003	pub(super) fn seal_exact(
+source-contract-003	SignedBroadcastReplayEvidenceV1::from_exact_effect(&effect, &pending)
+source-contract-003	SignedEquivocationReplayEvidenceV1::from_exact_effect(&effect, &pending)
+source-contract-003	evidence.exactly_matches_effect(&self.effect, &self.pending)
+source-contract-003	_effect: AdapterEffect
+source-contract-003	_pending: PendingRuntimeEffectBinding
+source-contract-004	fn new(
+source-contract-004	fn from_parts(
+source-contract-004	fn into_parts(
+source-contract-004	fn effect(
+source-contract-004	fn pending(
+source-contract-004	fn replay_evidence(
+source-contract-004	fn install(
+source-contract-004	fn commit(
+source-contract-004	ConcreteLifecycleWorkRegistry
+source-contract-004	.entries
+source-contract-004	PendingAdapter {
+source-contract-005	PreparedRemoteProposalStoreReplayPreAdmission
+source-contract-005	PreparedRemoteProposalStoredReplayPreAdmission
+source-contract-005	PreparedRemoteProposalValidateReplayPreAdmission
+source-contract-005	replay_evidence: RemoteProposalFetchReplayEvidenceV1
+source-contract-005	replay_evidence: RemoteProposalStoreReplayEvidenceV1
+source-contract-005	replay_evidence: RemoteProposalStoredReplayEvidenceV1
+source-contract-005	replay_evidence: RemoteProposalValidateReplayEvidenceV1
+source-contract-005	pub(super) fn seal_exact_fetch(
+source-contract-005	ownership.exact_remote_proposal_fetch_replay(&effect)
+source-contract-005	pub(super) fn project_store(
+source-contract-005	.project_exact_store(&effect, &pending)
+source-contract-005	pub(super) fn bind_durable_body(
+source-contract-005	.bind_durable_body(&effect, &durable_receipt)
+source-contract-005	pub(super) fn project_validate(
+source-contract-005	.project_exact_validate(
+source-contract-005	fn into_durable_validate_carrier(
+source-contract-005	replay_evidence: DurableValidateReplayEvidenceV1::remote_proposal(
+source-contract-005	_fetch: PreparedRemoteProposalFetchReplayPreAdmission
+source-contract-005	_store: PreparedRemoteProposalStoreReplayPreAdmission
+source-contract-005	_stored: PreparedRemoteProposalStoredReplayPreAdmission
+source-contract-005	_ownership: RuntimeEffectOwnership
+source-contract-006	PreparedRemoteProposalFetchReplayPreAdmission {
+source-contract-006	PreparedRemoteProposalStoreReplayPreAdmission {
+source-contract-006	PreparedRemoteProposalStoredReplayPreAdmission {
+source-contract-006	PreparedRemoteProposalValidateReplayPreAdmission {
+source-contract-007	Decode
+source-contract-007	fn from_parts(
+source-contract-007	fn into_parts(
+source-contract-007	fn effect(
+source-contract-007	fn pending(
+source-contract-007	fn receipt(
+source-contract-007	fn source(
+source-contract-007	fn ingress(
+source-contract-007	fn proposal(
+source-contract-007	fn install(
+source-contract-007	fn commit(
+source-contract-007	ConcreteLifecycleWorkRegistry
+source-contract-007	.entries
+source-contract-007	!= [0; 32]
+source-contract-007	== [0; 32]
+source-contract-007	is_zero()
+source-contract-008	registry: PreparedReadyDurableValidateExecution
+source-contract-008	adapter: PreparedInvalidBodyReportAdapterReplay
+source-contract-008	preview: PreparedReadyDurableValidateAdapterPreview
+source-contract-008	pub(super) fn seal_invalid_body_report_replay(
+source-contract-008	ReadyDurableValidateOutcomeKind::Rejected
+source-contract-008	BodyValidationRejectionIdentity::Rejected
+source-contract-008	let validate_origin = completion.incumbent.replay_evidence.clone()
+source-contract-008	adapter.seal_invalid_body_report_replay(
+source-contract-008	&completion.incumbent.effect
+source-contract-008	&completion.incumbent.pending
+source-contract-008	&completion.incumbent.durable_receipt
+source-contract-008	Err(adapter) =>
+source-contract-008	preview: Self
+source-contract-008	fn validates(&self)
+source-contract-008	pub(super) fn project_for_body_transition(
+source-contract-008	SealedInvalidBodyReportProjectionPermit
+source-contract-008	.project_invalid_body_report_candidate(
+source-contract-008	candidate.replay_authority_is_exact(active_context)
+source-contract-008	SealedInvalidBodyReportProjection::from_registry
+source-contract-009	derive(Clone
+source-contract-009	Decode
+source-contract-009	Option<InvalidBodyReport
+source-contract-009	fn into_parts(
+source-contract-009	fn effect(
+source-contract-009	fn pending(
+source-contract-009	fn receipt(
+source-contract-009	fn certificate(
+source-contract-009	fn source(
+source-contract-009	fn install(
+source-contract-009	fn commit(
+source-contract-009	fn candidate(
+source-contract-009	fn report_effect(
+source-contract-009	projection::admission_request
+source-contract-009	!= [0; 32]
+source-contract-009	== [0; 32]
+source-contract-009	is_zero()
+source-contract-010	derive(Clone
+source-contract-010	derive(Copy
+source-contract-010	fn into_parts(
+source-contract-010	fn effect(
+source-contract-010	fn pending(
+source-contract-010	fn certificate(
+source-contract-011	registry.validate_sign_predecessor_authority()
+source-contract-011	adapter.bind_validate_sign_predecessor(predecessor)
+source-contract-011	adapter.append_live_wal()
+source-contract-011	ReadyDurableValidateSignPreAdmissionFailure::PreWal
+source-contract-011	ReadyDurableValidateSignPreAdmissionFailure::Wal
+source-contract-011	PreparedReadyDurableValidatePersistedSignPreAdmission
+source-contract-012	&AdapterEffect
+source-contract-012	&PendingRuntimeEffectBinding
+source-contract-012	&DurableBodyReceipt
+source-contract-012	QuorumCertificate
+source-contract-012	LiveWalFrameIdentity
+source-contract-012	fn into_parts(
+source-contract-012	fn commit(
+source-contract-012	fn install(
+source-contract-013	_linearity: InstalledBodyCandidateProjectionLinearity
+source-contract-013	impl Drop for InstalledBodyCandidateProjectionLinearity
+source-contract-013	struct SealedBodySuccessorProjectionPermit
+source-contract-013	_linearity: SealedBodySuccessorProjectionLinearity
+source-contract-013	impl Drop for SealedBodySuccessorProjectionLinearity
+source-contract-013	fn new() -> Self
+source-contract-014	bind_authenticated_remote_proposal_replay_for_test
+source-contract-014	exact_remote_proposal_fetch_replay
+source-contract-014	project_proposal_fetch_store_successor
+source-contract-014	project_exact_store
+source-contract-014	bind_durable_body
+source-contract-014	project_store_validate_successor
+source-contract-014	project_exact_validate
+source-contract-014	DurableValidateReplayEvidenceV1::remote_proposal
+source-contract-014	project_installed_validate_candidate
+source-contract-015	certified_pipeline_replay_evidence_for_test
+source-contract-015	projection::admission_request(
+source-contract-015	DurableValidateReplayEvidenceV1::certified
+source-contract-016	fn project_installed_store_candidate(
+source-contract-016	fn project_installed_validate_candidate(
+source-contract-016	fn project_sealed_store_successor_candidate(
+source-contract-016	fn project_sealed_validate_successor_candidate(
+source-contract-016	_permit: InstalledBodyCandidateProjectionPermit
+source-contract-016	_permit: SealedBodySuccessorProjectionPermit
+source-contract-016	authority_free_admission_projection(
+source-contract-017	ConcreteWorkAddress::new(lease.owner(), lease.ordinal(), slot)
+source-contract-017	work.validates_at(address)
+source-contract-017	work.digest != digest
+source-contract-017	completion.address != self._completion_address
+source-contract-017	store.address != self._store_address
+source-contract-017	self._durable_body.manifest_hash() != self._expected_manifest_hash
+source-contract-017	self._store_digest
+source-contract-017	self._validate_digest
+source-contract-017	project_sealed_store_successor_candidate
+source-contract-017	project_sealed_validate_successor_candidate
+source-contract-017	SealedBodySuccessorProjectionPermit::new()
+source-contract-017	sealed_successor_candidate_has_exact_geometry
+source-contract-018	projection::admission_request(
+source-contract-018	candidate.payload =
+source-contract-018	fn commit(
+source-contract-018	.insert(
+source-contract-018	.remove(
+source-contract-018	for_test
+source-contract-019	address: ConcreteWorkAddress
+source-contract-019	effect: AdapterEffect
+source-contract-019	pending: PendingRuntimeEffectBinding
+source-contract-019	durable_receipt: DurableBodyReceipt
+source-contract-019	expected_manifest_hash: HashOf<wire::PayloadManifest>
+source-contract-020	ConcreteWorkAddress::new
+source-contract-020	causal_lifecycle_key()
+source-contract-020	exactly_binds_adapter_effect
+source-contract-020	exact_effect_identity()
+source-contract-020	durable_receipt.context_id()
+source-contract-020	durable_receipt.round()
+source-contract-020	durable_receipt.subject()
+source-contract-020	durable_receipt.manifest_hash() == self.expected_manifest_hash
+source-contract-021	pub(super) fn adapter_preview_inputs
+source-contract-021	pub(super) fn durable_body_receipt
+source-contract-021	pub(super) fn matches_durable_payload
+source-contract-021	pub(super) fn expected_manifest_hash
+source-contract-021	pub(super) fn seal_validate_successor
+source-contract-021	project_store_validate_successor
+source-contract-021	candidate_statement()
+source-contract-021	exact_effect_identity()
+source-contract-022	fn commit(
+source-contract-022	.insert(
+source-contract-022	.remove(
+source-contract-022	into_parts
+source-contract-022	for_test
+source-contract-023	address: ConcreteWorkAddress
+source-contract-023	effect: AdapterEffect
+source-contract-023	pending: PendingRuntimeEffectBinding
+source-contract-023	durable_receipt: DurableBodyReceipt
+source-contract-023	expected_manifest_hash: HashOf<wire::PayloadManifest>
+source-contract-024	AdapterEffect::ValidateBody
+source-contract-024	ConcreteWorkAddress::new
+source-contract-024	self.address.owner.causal_root()
+source-contract-024	causal_lifecycle_key()
+source-contract-024	exactly_binds_adapter_effect
+source-contract-024	exact_effect_identity()
+source-contract-024	durable_receipt.context_id()
+source-contract-024	durable_receipt.round()
+source-contract-024	durable_receipt.subject()
+source-contract-024	durable_receipt.manifest_hash() == self.expected_manifest_hash
+source-contract-025	fn new(
+source-contract-025	for_test
+source-contract-025	derive(Clone
+source-contract-025	fn commit(
+source-contract-026	work: ConcreteLifecycleWork
+source-contract-026	_permit: LiveValidateSignWorkProjectionPermit
+source-contract-026	ConcreteLifecycleWork::from_exact(effect, pending)
+source-contract-026	self.work.validate_exact()
+source-contract-026	self.work.digest() == digest
+source-contract-026	self.work.causal_root() == owner.causal_root()
+source-contract-026	ConcreteLifecycleWorkKind::PendingAdapter
+source-contract-026	SignRequest::Vote(vote)
+source-contract-026	wire::GlobalPhase::Prepare | wire::GlobalPhase::Commit
+source-contract-026	ConcreteWorkAddress::new(owner, ordinal, slot)
+source-contract-026	PhysicalSlotId::for_capacity(CapacityClass::Effect, 0)
+source-contract-026	reservation.install_live_sign(self.work)
+source-contract-027	pub work:
+source-contract-027	derive(Clone
+source-contract-027	into_parts
+source-contract-027	fn effect(
+source-contract-027	fn pending(
+source-contract-027	fn receipt(
+source-contract-027	fn candidate(
+source-contract-028	fn commit(
+source-contract-028	.insert(
+source-contract-028	.remove(
+source-contract-028	into_parts
+source-contract-028	for_test
+source-contract-029	pub(super) fn adapter_preview_inputs
+source-contract-029	pub(super) fn durable_body_receipt
+source-contract-029	pub(super) fn expected_manifest_hash
+source-contract-029	pub(super) fn durable_validation_wait_source
+source-contract-029	pub(super) fn seal_waiting_dispatch
+source-contract-029	pub(super) fn detach
+source-contract-029	pub(super) fn bind_validated_receipt
+source-contract-029	AdapterEffect::ValidateBody
+source-contract-029	self.durable_validate().expected_manifest_hash
+source-contract-029	validate_validated_receipt_authority
+source-contract-029	validated_body_completion_digest
+source-contract-030	fn commit(
+source-contract-030	.insert(
+source-contract-030	.remove(
+source-contract-030	into_parts
+source-contract-030	for_test
+source-contract-030	fn new(
+source-contract-030	durable_body_receipt().manifest_hash()
+source-contract-031	&'a mut ConcreteLifecycleWorkRegistry
+source-contract-031	incumbent_digest: LifecycleDigest
+source-contract-031	replacement_digest: LifecycleDigest
+source-contract-031	validated_receipt: ValidatedBodyReceipt
+source-contract-032	pub(super) const fn adapter_preview_inputs
+source-contract-032	pub(super) const fn validated_receipt
+source-contract-032	pub(super) const fn incumbent_digest
+source-contract-032	pub(super) const fn replacement_digest
+source-contract-033	fn commit(
+source-contract-033	.insert(
+source-contract-033	.remove(
+source-contract-033	into_parts
+source-contract-033	for_test
+source-contract-034	&'a mut ConcreteLifecycleWorkRegistry
+source-contract-034	_store_address: ConcreteWorkAddress
+source-contract-034	_validate_effect: AdapterEffect
+source-contract-034	_validate_digest: LifecycleDigest
+source-contract-034	_validate_pending: PendingRuntimeEffectBinding
+source-contract-034	_durable_body: DurableBodyReceipt
+source-contract-034	_expected_manifest_hash: HashOf<wire::PayloadManifest>
+source-contract-035	project_no_successor_for_body_transition
+source-contract-035	self._registry.matches_exact_lease(lease)
+source-contract-035	self._adapter.kind()
+source-contract-035	SealedValidateNoSuccessorProjectionPermit
+source-contract-035	sealed_validate_no_successor_reservation(
+source-contract-035	durable_validate_body_payload(&completion.incumbent.durable_receipt)
+source-contract-035	SealedValidateNoSuccessorProjection::from_registry
+source-contract-036	into_parts
+source-contract-036	-> &DurableBodyReceipt
+source-contract-036	-> Option<&DurableBodyReceipt>
+source-contract-036	fn durable_receipt(
+source-contract-036	fn receipt(
+source-contract-036	matches_exact_successor_effect
+source-contract-036	publication_kind
+source-contract-036	projection::admission_request
+source-contract-036	CandidateAdmission
+source-contract-037	fn commit(
+source-contract-037	.insert(
+source-contract-037	.remove(
+source-contract-037	into_parts
+source-contract-037	rejection_reason
+source-contract-037	EffectWorkId
+source-contract-037	BodyValidationTask
+source-contract-037	SchedulerRank
+source-contract-037	TurnPlan
+source-contract-038	pub(crate) const fn outcome_kind
+source-contract-038	fn validated_authority
+source-contract-038	fn rejected_authority
+source-contract-038	pub(super) fn prepare_adapter_preview
+source-contract-038	adapter.prepare_sealed_ready_durable_validate_succeeded(authority)
+source-contract-038	adapter.prepare_sealed_ready_durable_validate_failed(authority)
+source-contract-038	adapter_preview.preflight_publication()
+source-contract-038	receipt.durable().manifest_hash()
+source-contract-038	completion.incumbent.expected_manifest_hash
+source-contract-038	BodyValidationRejectionIdentity::Rejected
+source-contract-038	validate_validated_receipt_authority
+source-contract-039	with_validated_preview
+source-contract-039	with_rejected_preview
+source-contract-039	FnOnce
+source-contract-039	-> Option<R>
+source-contract-039	rejection_reason
+source-contract-039	fn commit(
+source-contract-039	.insert(
+source-contract-039	.remove(
+source-contract-039	into_parts
+source-contract-039	pub(crate) fn validated_receipt
+source-contract-039	pub(crate) fn durable_body_receipt
+source-contract-039	for_test
+source-contract-040	into_recovered_wal_validate_registry_cut
+source-contract-040	ReadyDurableValidateOutcomeKind::Validated
+source-contract-040	self.completion().is_none()
+source-contract-040	self.registry.entries.remove(&address)
+source-contract-040	work: Some(work)
+source-contract-041	into_parts
+source-contract-041	Clone
+source-contract-041	pub(super) fn new(
+source-contract-041	for_test
+source-contract-042	prepare_registry_work(LiveValidateSignWorkProjectionPermit::new())
+source-contract-042	ConcreteWorkAddress::new(lease.owner(), child_ordinal, child_slot)
+source-contract-042	adapter.registry_work_matches(
+source-contract-042	registry.into_recovered_wal_validate_registry_cut()
+source-contract-042	.into_live_validate_sign_reservation()
+source-contract-042	reservation.bind_exact_child(child_address, child_digest)
+source-contract-042	PreparedLiveValidateSignRegistryPublication
+source-contract-042	publish_after_ledger_fsync
+source-contract-042	.install_registry_and_commit_adapter(self.reservation)
+source-contract-043	into_parts
+source-contract-043	fn effect(
+source-contract-043	fn pending(
+source-contract-043	fn receipt(
+source-contract-043	fn candidate(
+source-contract-043	persist_durable_projection
+source-contract-043	publish_status(
+source-contract-044	pub(crate) fn join_recovered_vote
+source-contract-044	completion.outcome.validated_receipt()
+source-contract-044	receipt.execution_commitment() == recovered_commitment
+source-contract-044	pending.project_recovered_wal_vote_successor(&effect, recovered)
+source-contract-044	DetachedValidateReplayEvidenceV1::Retained(replay_evidence)
+source-contract-044	authenticate_recovered_wal_vote_lifecycle_from_durable_body(
+source-contract-044	completion.restore(effect, pending)
+source-contract-044	self.registry.take()
+source-contract-044	RecoveredWalValidateRegistryReservation
+source-contract-045	into_parts
+source-contract-045	pub(crate) fn effect(
+source-contract-045	pub(crate) fn pending(
+source-contract-045	fresh_for_test
+source-contract-045	RuntimeEffectOwnership
+source-contract-046	pub(crate) struct DurableAuthenticatedRecoveredWalValidateLifecycleRepair<'registry>
+source-contract-046	pub(crate) struct RecoveredWalValidateLedgerPersistError<'registry>
+source-contract-046	AuthenticatedRecoveredWalValidateLifecycleRepair<'registry>
+source-contract-046	RecoveredWalValidateRegistryReservation<'registry>
+source-contract-046	fn ledger_parent_core_identity_is_exact(
+source-contract-046	parent.owner() == self.validation.address.owner
+source-contract-046	parent.ordinal() == self.validation.address.ordinal
+source-contract-046	fn projected_child_address(
+source-contract-046	bind_child_if_vacant(child_address, child_digest)
+source-contract-046	pub(super) fn persist_in_opened_ledger(
+source-contract-046	opened.stage_authenticated_wal_vote_repair(&self.repair)
+source-contract-046	store.persist_authenticated_wal_vote_repair(opened, repair)
+source-contract-046	DurableAuthenticatedWalVoteLifecycleRepair
+source-contract-046	PostFsync
+source-contract-047	into_parts
+source-contract-047	pub(crate) fn effect(
+source-contract-047	pub(crate) fn pending(
+source-contract-047	pub(crate) fn receipt(
+source-contract-047	FnOnce
+source-contract-047	RuntimeEffectOwnership
+source-contract-047	PendingRuntimeEffectBinding
+source-contract-048	pub(super) fn install_recovered_sign(
+source-contract-048	self.post_fsync_authority_is_exact(store)
+source-contract-048	PhysicalSlotId::for_capacity(CapacityClass::Effect, 0)
+source-contract-048	.all(|address| address.owner != child.owner)
+source-contract-048	store.revalidates_durable_authenticated_wal_vote_repair(
+source-contract-048	ConcreteLifecycleWorkKind::DurableRecoveredWalSign(
+source-contract-048	std::collections::btree_map::Entry::Vacant(entry)
+source-contract-048	entry.insert(work);
+source-contract-048	pub(crate) struct InstalledRecoveredWalSignRegistryCut<'registry>
+source-contract-048	pub(crate) struct RecoveredWalSignInstallError<'registry>
+source-contract-048	fn installed_entry_is_exact(
+source-contract-048	self.registry.entries.contains_key(&self.parent_address)
+source-contract-048	.filter(|address| address.owner == self.child_address.owner)
+source-contract-048	sign.validates_in_store(
+source-contract-049	into_parts
+source-contract-049	into_pair
+source-contract-049	pub(crate) fn effect(
+source-contract-049	pub(crate) fn pending(
+source-contract-049	pub(crate) fn receipt(
+source-contract-049	PendingRuntimeEffectBinding
+source-contract-049	RuntimeEffectOwnership
+source-contract-049	DurableWalVoteLedgerRepairReceipt {
+source-contract-049	DetachedRecoveredValidateCompletion {
+source-contract-049	FnOnce
+source-contract-049	LifecycleCoordinator
+source-contract-049	publish_status(
+source-contract-049	.remove(
+source-contract-050	return Err
+source-contract-050	?
+source-contract-050	if
+source-contract-050	match
+source-contract-050	debug_assert
+source-contract-051	repair: DurableAuthenticatedWalVoteLifecycleRepair
+source-contract-051	validation: DetachedRecoveredValidateCompletion
+source-contract-051	fn validates_digest(
+source-contract-051	fn validates_in_store(
+source-contract-052	derive(Clone
+source-contract-052	into_parts
+source-contract-052	into_pair
+source-contract-052	PendingRuntimeEffectBinding
+source-contract-053	pending
+source-contract-053	into_
+source-contract-053	clone
+source-contract-053	receipt
+source-contract-054	let Ok(loaded) = self.load()
+source-contract-054	durable.belongs_to_loaded(self, &loaded)
+source-contract-054	loaded.stage_authenticated_wal_vote_repair(durable.repair())
+source-contract-054	!changed
+source-contract-054	observed_child_ordinal == durable.child_ordinal()
+source-contract-054	staged == loaded

@@ -295,18 +295,18 @@ recovered and reviewed.
 
 ```console
 # In the base checkout:
-cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline base
-cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
-cargo bench --locked -p iroha_core --bench queries -- \
+cargo bench --locked -p ivm --bench bench_kotodama --features dev-tools -- --save-baseline base
+cargo bench --locked -p iroha_core --bench kotodama_runtime_cache --features dev-tools -- --save-baseline base
+cargo bench --locked -p iroha_core --bench queries --features dev-tools -- \
   typed_core_query_ --save-baseline base
 
 # Remove only Criterion `new` directories so candidate evidence cannot be reused.
 find "$CARGO_TARGET_DIR/criterion" -type d -name new -prune -exec rm -rf {} +
 
 # In the candidate checkout:
-cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline candidate
-cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate
-cargo bench --locked -p iroha_core --bench queries -- \
+cargo bench --locked -p ivm --bench bench_kotodama --features dev-tools -- --save-baseline candidate
+cargo bench --locked -p iroha_core --bench kotodama_runtime_cache --features dev-tools -- --save-baseline candidate
+cargo bench --locked -p iroha_core --bench queries --features dev-tools -- \
   typed_core_query_ --save-baseline candidate
 python3 scripts/check_kotodama_perf.py \
   --criterion-dir "$CARGO_TARGET_DIR/criterion" \

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,6 +17,46 @@ assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+def aggregate_budget(
+    *,
+    baseline: int = 1_000,
+    closeout_ceiling: int = 900,
+    ratchet_ceiling: int = 950,
+    working_target: int = 850,
+):
+    """Build a compact aggregate Rust budget fixture."""
+
+    return MODULE.AggregateRustBudget(
+        baseline=baseline,
+        closeout_ceiling=closeout_ceiling,
+        ratchet_ceiling=ratchet_ceiling,
+        working_target=working_target,
+    )
+
+
+def initialize_git_repository(path: Path) -> None:
+    """Create a quiet Git repository for candidate-tree integration tests."""
+
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+
+def write_budget(path: Path, aggregate: dict[str, int]) -> None:
+    """Write one schema-v2 source-budget fixture."""
+
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "limits": {"production": 5_000, "test": 3_000},
+                "excluded_prefixes": ["target/", "vendor/"],
+                "exceptions": {},
+                "aggregate_rust": aggregate,
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def budget(**exceptions: int):
@@ -77,13 +118,8 @@ def test_evaluate_requires_exact_ratcheting_baselines() -> None:
     )[0].message
 
 
-def test_evaluate_enforces_the_optional_aggregate_rust_ceiling() -> None:
-    aggregate = MODULE.AggregateRustBudget(
-        baseline=1_000,
-        ceiling=900,
-        ratchet_ceiling=950,
-        working_target=850,
-    )
+def test_evaluate_enforces_ratchet_and_optional_closeout_objective() -> None:
+    aggregate = aggregate_budget()
     configured = MODULE.Budget(
         production_limit=5_000,
         test_limit=3_000,
@@ -114,6 +150,22 @@ def test_evaluate_enforces_the_optional_aggregate_rust_ceiling() -> None:
     assert MODULE.evaluate(
         {"crates/a/src/lib.rs": 599, "crates/b/tests/cases.rs": 301},
         configured,
+    ) == []
+    objective_finding = MODULE.evaluate(
+        counts,
+        configured,
+        require_objective=True,
+    )
+    assert [(item.path, item.message) for item in objective_finding] == [
+        (
+            "<aggregate Rust objective>",
+            "901 lines exceeds the closeout ceiling 900",
+        )
+    ]
+    assert MODULE.evaluate(
+        {"crates/a/src/lib.rs": 599, "crates/b/tests/cases.rs": 301},
+        configured,
+        require_objective=True,
     ) == []
 
 
@@ -155,14 +207,14 @@ def test_load_budget_validates_and_normalizes(tmp_path: Path) -> None:
     path.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "limits": {"production": 5_000, "test": 3_000},
                 "excluded_prefixes": ["vendor", "target/"],
                 "exceptions": {"crates/core/src/lib.rs": 6_000},
                 "aggregate_rust": {
                     "baseline": 10_000,
-                    "ceiling": 9_000,
-                    "ratchet_ceiling": 10_250,
+                    "closeout_ceiling": 9_000,
+                    "ratchet_ceiling": 9_500,
                     "working_target": 8_500,
                 },
             }
@@ -174,8 +226,8 @@ def test_load_budget_validates_and_normalizes(tmp_path: Path) -> None:
     assert parsed.exceptions == {"crates/core/src/lib.rs": 6_000}
     assert parsed.aggregate_rust == MODULE.AggregateRustBudget(
         baseline=10_000,
-        ceiling=9_000,
-        ratchet_ceiling=10_250,
+        closeout_ceiling=9_000,
+        ratchet_ceiling=9_500,
         working_target=8_500,
     )
 
@@ -185,7 +237,7 @@ def test_load_budget_requires_the_aggregate_rust_contract(tmp_path: Path) -> Non
     path.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "limits": {"production": 5_000, "test": 3_000},
                 "excluded_prefixes": [],
                 "exceptions": {},
@@ -200,8 +252,8 @@ def test_load_budget_requires_the_aggregate_rust_contract(tmp_path: Path) -> Non
 def test_baseline_payload_preserves_aggregate_targets() -> None:
     aggregate = MODULE.AggregateRustBudget(
         baseline=10_000,
-        ceiling=9_000,
-        ratchet_ceiling=10_250,
+        closeout_ceiling=9_000,
+        ratchet_ceiling=9_500,
         working_target=8_500,
     )
     payload = MODULE.baseline_payload(
@@ -213,10 +265,41 @@ def test_baseline_payload_preserves_aggregate_targets() -> None:
     )
     assert payload["aggregate_rust"] == {
         "baseline": 10_000,
-        "ceiling": 9_000,
-        "ratchet_ceiling": 10_250,
+        "closeout_ceiling": 9_000,
+        "ratchet_ceiling": 9_000,
         "working_target": 8_500,
     }
+
+
+def test_baseline_payload_only_moves_the_aggregate_ratchet_downward() -> None:
+    aggregate = aggregate_budget()
+
+    payload = MODULE.baseline_payload(
+        {"crates/core/src/lib.rs": 925},
+        production_limit=5_000,
+        test_limit=3_000,
+        excluded_prefixes=("vendor/",),
+        aggregate_rust=aggregate,
+    )
+    assert payload["aggregate_rust"]["ratchet_ceiling"] == 925
+
+    closed_out = MODULE.baseline_payload(
+        {"crates/core/src/lib.rs": 875},
+        production_limit=5_000,
+        test_limit=3_000,
+        excluded_prefixes=("vendor/",),
+        aggregate_rust=aggregate,
+    )
+    assert closed_out["aggregate_rust"]["ratchet_ceiling"] == 900
+
+    with pytest.raises(ValueError, match="refusing to raise aggregate Rust ratchet"):
+        MODULE.baseline_payload(
+            {"crates/core/src/lib.rs": 951},
+            production_limit=5_000,
+            test_limit=3_000,
+            excluded_prefixes=("vendor/",),
+            aggregate_rust=aggregate,
+        )
 
 
 @pytest.mark.parametrize(
@@ -225,16 +308,18 @@ def test_baseline_payload_preserves_aggregate_targets() -> None:
         (
             {
                 "baseline": 10_000,
-                "ceiling": 9_001,
-                "ratchet_ceiling": 10_250,
+                "closeout_ceiling": 9_001,
+                "ratchet_ceiling": 9_500,
+                "working_target": 8_500,
             },
             "at least a 10% reduction",
         ),
         (
             {
                 "baseline": 10_000,
-                "ceiling": 9_000,
+                "closeout_ceiling": 9_000,
                 "ratchet_ceiling": 8_999,
+                "working_target": 8_500,
             },
             "ratchet_ceiling must not be below",
         ),
@@ -247,7 +332,7 @@ def test_load_budget_rejects_invalid_aggregate_contract(
     path.write_text(
         json.dumps(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "limits": {"production": 5_000, "test": 3_000},
                 "excluded_prefixes": [],
                 "exceptions": {},
@@ -257,6 +342,22 @@ def test_load_budget_rejects_invalid_aggregate_contract(
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match=message):
+        MODULE.load_budget(path)
+
+
+def test_schema_v2_rejects_the_retired_ceiling_alias(tmp_path: Path) -> None:
+    path = tmp_path / "budget.json"
+    write_budget(
+        path,
+        {
+            "baseline": 1_000,
+            "ceiling": 900,
+            "ratchet_ceiling": 950,
+            "working_target": 850,
+        },
+    )
+
+    with pytest.raises(ValueError, match="fields must be exactly"):
         MODULE.load_budget(path)
 
 
@@ -299,3 +400,137 @@ def test_tracked_paths_uses_the_complete_nonignored_candidate_tree(
         ],
         "cwd": tmp_path,
     }
+
+
+def test_candidate_tree_counts_tracked_and_nonignored_untracked_rust(
+    tmp_path: Path,
+) -> None:
+    initialize_git_repository(tmp_path)
+    (tmp_path / ".gitignore").write_text("ignored.rs\ntarget/\n", encoding="utf-8")
+    (tmp_path / "tracked.rs").write_text("one\ntwo\n", encoding="utf-8")
+    (tmp_path / "untracked.rs").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (tmp_path / "ignored.rs").write_text("ignored\n" * 100, encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "hidden.rs").write_text("hidden\n" * 100, encoding="utf-8")
+    subprocess.run(
+        ["git", "add", ".gitignore", "tracked.rs"],
+        cwd=tmp_path,
+        check=True,
+    )
+
+    paths = MODULE.tracked_paths(tmp_path)
+    assert "tracked.rs" in paths
+    assert "untracked.rs" in paths
+    assert "ignored.rs" not in paths
+    assert "target/hidden.rs" not in paths
+    counts = MODULE.collect_counts(tmp_path, paths, ("target/", "vendor/"))
+    assert MODULE.rust_line_count(counts) == 5
+
+
+def test_require_objective_controls_exit_and_top_level_report(tmp_path: Path) -> None:
+    initialize_git_repository(tmp_path)
+    source = tmp_path / "candidate.rs"
+    source.write_text("line\n" * 91, encoding="utf-8")
+    subprocess.run(["git", "add", "candidate.rs"], cwd=tmp_path, check=True)
+    budget_path = tmp_path / "budget.json"
+    write_budget(
+        budget_path,
+        {
+            "baseline": 100,
+            "closeout_ceiling": 90,
+            "ratchet_ceiling": 95,
+            "working_target": 85,
+        },
+    )
+
+    transitional_report = tmp_path / "transitional.json"
+    assert MODULE.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--baseline",
+            str(budget_path),
+            "--json-out",
+            str(transitional_report),
+        ]
+    ) == 0
+    transitional = json.loads(transitional_report.read_text(encoding="utf-8"))
+    assert transitional["schema_version"] == 2
+    assert transitional["rust_lines"] == 91
+    assert transitional["objective_met"] is False
+    assert transitional["findings"] == []
+
+    closeout_report = tmp_path / "closeout.json"
+    assert MODULE.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--baseline",
+            str(budget_path),
+            "--require-objective",
+            "--json-out",
+            str(closeout_report),
+        ]
+    ) == 1
+    closeout = json.loads(closeout_report.read_text(encoding="utf-8"))
+    assert closeout["objective_met"] is False
+    assert closeout["findings"] == [
+        {
+            "message": "91 lines exceeds the closeout ceiling 90",
+            "path": "<aggregate Rust objective>",
+        }
+    ]
+
+    source.write_text("line\n" * 90, encoding="utf-8")
+    exact_report = tmp_path / "exact.json"
+    assert MODULE.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--baseline",
+            str(budget_path),
+            "--require-objective",
+            "--json-out",
+            str(exact_report),
+        ]
+    ) == 0
+    exact = json.loads(exact_report.read_text(encoding="utf-8"))
+    assert exact["rust_lines"] == 90
+    assert exact["objective_met"] is True
+    assert exact["findings"] == []
+
+
+def test_write_baseline_refuses_growth_and_incompatible_objective_mode(
+    tmp_path: Path,
+) -> None:
+    initialize_git_repository(tmp_path)
+    source = tmp_path / "candidate.rs"
+    source.write_text("line\n" * 93, encoding="utf-8")
+    subprocess.run(["git", "add", "candidate.rs"], cwd=tmp_path, check=True)
+    budget_path = tmp_path / "budget.json"
+    write_budget(
+        budget_path,
+        {
+            "baseline": 100,
+            "closeout_ceiling": 90,
+            "ratchet_ceiling": 95,
+            "working_target": 85,
+        },
+    )
+
+    common = ["--root", str(tmp_path), "--baseline", str(budget_path)]
+    assert MODULE.main([*common, "--write-baseline"]) == 0
+    refreshed = json.loads(budget_path.read_text(encoding="utf-8"))
+    assert refreshed["aggregate_rust"] == {
+        "baseline": 100,
+        "closeout_ceiling": 90,
+        "ratchet_ceiling": 93,
+        "working_target": 85,
+    }
+
+    source.write_text("line\n" * 94, encoding="utf-8")
+    assert MODULE.main([*common, "--write-baseline"]) == 2
+    assert MODULE.main(
+        [*common, "--write-baseline", "--require-objective"]
+    ) == 2

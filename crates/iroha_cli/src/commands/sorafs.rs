@@ -1,10 +1,46 @@
 //! `SoraFS` helper commands for interacting with Torii REST endpoints.
 #![allow(clippy::size_of_ref)]
 
+#[cfg(test)]
+const _: (
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    usize,
+) = (
+    include_str!("sorafs/cli_sorafs_logical_case_inventory.v1.tsv"),
+    "2e7f83f5cdcd35e853e8de13534b544b776558114b459ab79e14c9f50191a3a8",
+    "21231e83672a78bb4360dd78c296510da18300720ed672e34f261924ec50b0ed",
+    "56009d37422da468a4a65389fd2eb334de04ed569931ebcabd0047f63395a973",
+    "9a89a1b2322e58ff0d4a750e6de746ecf5836165f81af51837b1711971e0f254",
+    "264da4bbcecf9e0910123220189fa7b9d8263a905ba9688a2b5763d0c3c18a0f",
+    "5ab16e49de4fadfc2209cf6d852911367100ed02f4b3e9242f8e09533b687bdc",
+    "e2ae5df173796fc939f35c24e9bf0a5ef600e13b9b05c350522ddfe263d6164e",
+    "388d88ac3781704f4dc4d8f348adc81f3e3013ccb2fff523a3f49038cb0ef30c",
+    "eb8cbf591d2da852c159d750860154701e3437c0ffefd310229a25fa29fb1af7",
+    229,
+);
+
+#[cfg(test)]
+macro_rules! cli_sorafs_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $path:literal, $ordinal:literal, $attr_sha:literal, $signature_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() $body
+    };
+}
+
 use super::{
     da::{normalize_ticket_hex, persist_manifest_bundle},
     da_common::DaManifestFetcher,
 };
+mod hedging_billing_response;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryFrom,
@@ -253,31 +289,11 @@ mod capture_path_tests {
     use super::{default_orchestrator_capture_dir, scoreboard_capture_paths};
     use std::path::PathBuf;
 
-    #[test]
-    fn defaults_use_artifacts_directory() {
-        let capture = scoreboard_capture_paths(None, None);
-        let expected_dir = default_orchestrator_capture_dir();
-        assert_eq!(capture.scoreboard, expected_dir.join("scoreboard.json"));
-        assert_eq!(
-            capture.summary.as_ref(),
-            Some(&expected_dir.join("summary.json"))
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0001, "defaults_use_artifacts_directory", "sorafs.rs", 1, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3ee7ac607ff0dbd6576270ab01f5a7d554c92ab8ba5ccaaff4ab3f2284e0835c", "fe83e004935d1d26e94c6da952d1651b412b56a008cf19b1f7cc51dcb4b4cf4b", 2 => { let capture = scoreboard_capture_paths(None, None); let expected_dir = default_orchestrator_capture_dir(); assert_eq!(capture.scoreboard, expected_dir.join("scoreboard.json")); assert_eq!( capture.summary.as_ref(), Some(&expected_dir.join("summary.json")) ); });
 
-    #[test]
-    fn scoreboard_override_preserves_parent_for_summary() {
-        let base = PathBuf::from("/tmp/custom");
-        let capture = scoreboard_capture_paths(Some(base.join("sb.json")), None);
-        assert_eq!(capture.scoreboard, base.join("sb.json"));
-        assert_eq!(capture.summary.as_ref(), Some(&base.join("summary.json")));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0002, "scoreboard_override_preserves_parent_for_summary", "sorafs.rs", 2, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b4e2a3105cd279e9c10649444156500c0aa78c3368f799ea234df2359b812e4e", "4258cd78c9130dfc2e6d9d34652b5002ef4b47418f38c1d73a4e68b0afd2e5f2", 2 => { let base = PathBuf::from("/tmp/custom"); let capture = scoreboard_capture_paths(Some(base.join("sb.json")), None); assert_eq!(capture.scoreboard, base.join("sb.json")); assert_eq!(capture.summary.as_ref(), Some(&base.join("summary.json"))); });
 
-    #[test]
-    fn summary_override_wins() {
-        let summary = PathBuf::from("/tmp/out.json");
-        let capture = scoreboard_capture_paths(None, Some(summary.clone()));
-        assert_eq!(capture.summary.as_ref(), Some(&summary));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0003, "summary_override_wins", "sorafs.rs", 3, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7770e970275a74d0bef82b5f7699cc2947c1a687fb36814285a6e4d2fb03b0c4", "1c2364749e813f835824ecbaeb0b284751b8f8b5f99d0a90b10702702dd3b8cb", 1 => { let summary = PathBuf::from("/tmp/out.json"); let capture = scoreboard_capture_paths(None, Some(summary.clone())); assert_eq!(capture.summary.as_ref(), Some(&summary)); });
 }
 
 #[cfg(test)]
@@ -285,35 +301,9 @@ mod provider_count_tests {
     use super::{ProviderCounts, insert_provider_counts};
     use norito::json::Value;
 
-    #[test]
-    fn provider_counts_include_gateway_only_runs() {
-        let mut summary = norito::json::Map::new();
-        insert_provider_counts(&mut summary, ProviderCounts::new(0, 3));
-        assert_eq!(
-            summary.get("provider_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            summary
-                .get("gateway_provider_count")
-                .and_then(Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            summary.get("provider_mix").and_then(Value::as_str),
-            Some("gateway-only")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0004, "provider_counts_include_gateway_only_runs", "sorafs.rs", 4, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ce3c8ee4bb3b4b1999eb501899474f9b39e2f8f08b05bd0a2c825d0d54c26176", "73a602cbac093197febb272075015ef8e31bd0ed66d52fc020aaee99d8a9f426", 3 => { let mut summary = norito::json::Map::new(); insert_provider_counts(&mut summary, ProviderCounts::new(0, 3)); assert_eq!( summary.get("provider_count").and_then(Value::as_u64), Some(0) ); assert_eq!( summary .get("gateway_provider_count") .and_then(Value::as_u64), Some(3) ); assert_eq!( summary.get("provider_mix").and_then(Value::as_str), Some("gateway-only") ); });
 
-    #[test]
-    fn provider_counts_report_mixed_classifications() {
-        let mut summary = norito::json::Map::new();
-        insert_provider_counts(&mut summary, ProviderCounts::new(2, 2));
-        assert_eq!(
-            summary.get("provider_mix").and_then(Value::as_str),
-            Some("mixed")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0005, "provider_counts_report_mixed_classifications", "sorafs.rs", 5, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "dafb00e900a2aa592cbf7ec54e33881ddc87704a15de1534350d68ea1a214e76", "f25a5f604b0a0a990c3f595020229d92c6d429064d38c7e0b1b6dea0915b6dcb", 1 => { let mut summary = norito::json::Map::new(); insert_provider_counts(&mut summary, ProviderCounts::new(2, 2)); assert_eq!( summary.get("provider_mix").and_then(Value::as_str), Some("mixed") ); });
 }
 
 #[cfg(test)]
@@ -321,52 +311,9 @@ mod transport_policy_summary_tests {
     use super::{TransportPolicy, insert_transport_policy};
     use norito::json::Value;
 
-    #[test]
-    fn summary_records_transport_policy_overrides() {
-        let mut summary = norito::json::Map::new();
-        insert_transport_policy(
-            &mut summary,
-            Some(TransportPolicy::SoranetPreferred),
-            Some(TransportPolicy::DirectOnly),
-        );
-        assert_eq!(
-            summary.get("transport_policy").and_then(Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override_label")
-                .and_then(Value::as_str),
-            Some("direct-only")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0006, "summary_records_transport_policy_overrides", "sorafs.rs", 6, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "78a05e309245eebfd35a4ee5f40e480834e768f8d5e19931ac98bdcdce751397", "3e5cbd627faad2ce9521f0cc27fc46f2d0fd0be0b2e510cd3ce897ed25f16cc7", 3 => { let mut summary = norito::json::Map::new(); insert_transport_policy( &mut summary, Some(TransportPolicy::SoranetPreferred), Some(TransportPolicy::DirectOnly), ); assert_eq!( summary.get("transport_policy").and_then(Value::as_str), Some("direct-only") ); assert_eq!( summary .get("transport_policy_override") .and_then(Value::as_bool), Some(true) ); assert_eq!( summary .get("transport_policy_override_label") .and_then(Value::as_str), Some("direct-only") ); });
 
-    #[test]
-    fn summary_defaults_transport_policy_without_override() {
-        let mut summary = norito::json::Map::new();
-        insert_transport_policy(&mut summary, None, None);
-        assert_eq!(
-            summary.get("transport_policy").and_then(Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            summary
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            summary
-                .get("transport_policy_override_label")
-                .is_none_or(Value::is_null)
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0007, "summary_defaults_transport_policy_without_override", "sorafs.rs", 7, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "db11c09ff1c3d59658e77f36cf52578c31f464ba2eced4771032fac9b30309c9", "cd71caea6d9134057a03c4c53310d448b2cf0b2622dc790cdd2e25c9d5749e61", 3 => { let mut summary = norito::json::Map::new(); insert_transport_policy(&mut summary, None, None); assert_eq!( summary.get("transport_policy").and_then(Value::as_str), Some("soranet-first") ); assert_eq!( summary .get("transport_policy_override") .and_then(Value::as_bool), Some(false) ); assert!( summary .get("transport_policy_override_label") .is_none_or(Value::is_null) ); });
 }
 
 #[cfg(test)]
@@ -374,39 +321,13 @@ mod telemetry_summary_tests {
     use super::{insert_summary_telemetry_region, insert_summary_telemetry_source};
     use norito::json::Value;
 
-    #[test]
-    fn summary_records_telemetry_label() {
-        let mut summary = norito::json::Map::new();
-        insert_summary_telemetry_source(&mut summary, Some("otel::prod"));
-        assert_eq!(
-            summary.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::prod")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0008, "summary_records_telemetry_label", "sorafs.rs", 8, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "94aa539034a9d4c46462f8bee8e041ae02e76842febbdd035100aeec09912cbc", "3cf865e8d1f908b39083af3698306c05ba46e798801bf0e6a82990557e740484", 1 => { let mut summary = norito::json::Map::new(); insert_summary_telemetry_source(&mut summary, Some("otel::prod")); assert_eq!( summary.get("telemetry_source").and_then(Value::as_str), Some("otel::prod") ); });
 
-    #[test]
-    fn summary_omits_telemetry_label_when_missing() {
-        let mut summary = norito::json::Map::new();
-        insert_summary_telemetry_source(&mut summary, None);
-        assert!(!summary.contains_key("telemetry_source"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0009, "summary_omits_telemetry_label_when_missing", "sorafs.rs", 9, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "96aadf63c91f63c02d01126c83aeba1312d16715f68ff11969c84d7950819712", "2a3e492b06e8dc706de30b2c256647283c179fcb46201f9207b70ac925aa84ec", 1 => { let mut summary = norito::json::Map::new(); insert_summary_telemetry_source(&mut summary, None); assert!(!summary.contains_key("telemetry_source")); });
 
-    #[test]
-    fn summary_records_telemetry_region() {
-        let mut summary = norito::json::Map::new();
-        insert_summary_telemetry_region(&mut summary, Some("iad-prod"));
-        assert_eq!(
-            summary.get("telemetry_region").and_then(Value::as_str),
-            Some("iad-prod")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0010, "summary_records_telemetry_region", "sorafs.rs", 10, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d592bb9a802d7fd9be86fd1587bb89dd8f657673295a7c39cdc3f0675cc82738", "0e6286a7a5f949dfb1c567d97764e45fe79728d060cadf72fafa32febb072d26", 1 => { let mut summary = norito::json::Map::new(); insert_summary_telemetry_region(&mut summary, Some("iad-prod")); assert_eq!( summary.get("telemetry_region").and_then(Value::as_str), Some("iad-prod") ); });
 
-    #[test]
-    fn summary_omits_telemetry_region_when_missing() {
-        let mut summary = norito::json::Map::new();
-        insert_summary_telemetry_region(&mut summary, None);
-        assert!(!summary.contains_key("telemetry_region"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0011, "summary_omits_telemetry_region_when_missing", "sorafs.rs", 11, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "017ebd42ce66227f052d309cd791ff1445b241521592768af44d974dce424551", "3b93a4d558be65adf0be72226f5ecca6992b07a0c1020437e2b3a51cda66ceba", 1 => { let mut summary = norito::json::Map::new(); insert_summary_telemetry_region(&mut summary, None); assert!(!summary.contains_key("telemetry_region")); });
 }
 
 impl fmt::Display for MlDsaSuiteArg {
@@ -634,7 +555,7 @@ impl BillingStatementsArgs {
             limit,
         };
         let client = context.client_from_config();
-        render_json_response(context, list(&client, filter)?)
+        hedging_billing_response::render(context, list(&client, filter)?, &checkpoint)
     }
 }
 
@@ -1143,7 +1064,7 @@ impl HedgingProjectionArgs {
             limit,
         };
         let client = context.client_from_config();
-        render_json_response(context, get(&client, filter)?)
+        hedging_billing_response::render(context, get(&client, filter)?, &checkpoint)
     }
 }
 
@@ -1773,6 +1694,7 @@ impl Run for TransparencyExplorerCanaryArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent("sorafs-cli transparency-explorer-canary")
             .build()
@@ -1836,6 +1758,7 @@ impl Run for TransparencyPublicationCanaryArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent("sorafs-cli transparency-publication-canary")
             .build()
@@ -3175,6 +3098,7 @@ impl Run for ModerationQuarantineNotificationsDeliverArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let http_client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent("iroha-cli sorafs-moderation-notifications")
             .build()
@@ -3315,6 +3239,7 @@ impl Run for ModerationQuarantineNotificationsCanaryArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let http_client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent("iroha-cli sorafs-moderation-notification-canary")
             .build()
@@ -3664,6 +3589,7 @@ impl Run for ModerationQuarantineOperatorCanaryArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         let client = BlockingHttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent("sorafs-cli moderation-operator-canary")
             .build()
@@ -4764,26 +4690,11 @@ fn parse_optional_timestamp(value: Option<&str>, field: &str) -> Result<Option<u
 mod gar_receipt_cli_tests {
     use super::*;
 
-    #[test]
-    fn parse_timestamp_accepts_rfc3339() {
-        let ts = parse_timestamp_value("2026-05-10T10:15:00Z", "triggered-at")
-            .expect("timestamp parsed");
-        assert_eq!(ts, 1_778_408_100);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0012, "parse_timestamp_accepts_rfc3339", "sorafs.rs", 12, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "92365d5918eedc36b2f800456f54105e58eb2ed139b1761a0cf219b1426020b5", "221af8d44921177e605ba57a53cb014eff554fedb2c3d22a3d3d60a877fdd940", 1 => { let ts = parse_timestamp_value("2026-05-10T10:15:00Z", "triggered-at") .expect("timestamp parsed"); assert_eq!(ts, 1_778_408_100); });
 
-    #[test]
-    fn parse_timestamp_accepts_unix_prefix() {
-        let ts = parse_timestamp_value("@1778408100", "triggered-at").expect("timestamp parsed");
-        assert_eq!(ts, 1_778_408_100);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0013, "parse_timestamp_accepts_unix_prefix", "sorafs.rs", 13, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cebe8b7092a3c1c40576890a00a8e234d2dc381bc4be451d383b5e3a53a1a5d4", "221af8d44921177e605ba57a53cb014eff554fedb2c3d22a3d3d60a877fdd940", 1 => { let ts = parse_timestamp_value("@1778408100", "triggered-at").expect("timestamp parsed"); assert_eq!(ts, 1_778_408_100); });
 
-    #[test]
-    fn custom_action_requires_slug() {
-        let err = GarActionArg::Custom
-            .to_enforcement_action(None)
-            .expect_err("missing slug should fail");
-        assert!(err.to_string().contains("--custom-action-slug"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0014, "custom_action_requires_slug", "sorafs.rs", 14, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6e0cf96f7c8129db9aca208bf81d7c3eb69b6e77ff306d033beb86135863ca27", "f18276650b88464e5e82445f51535b7ba497724a2d280d86ceddef7e6c86dbe6", 1 => { let err = GarActionArg::Custom .to_enforcement_action(None) .expect_err("missing slug should fail"); assert!(err.to_string().contains("--custom-action-slug")); });
 }
 
 #[derive(clap::Args, Debug)]
@@ -7284,51 +7195,11 @@ mod fetch_args_manifest_tests {
     use super::{DownloadedManifest, merge_manifest_inputs};
     use std::path::PathBuf;
 
-    #[test]
-    fn merge_inputs_prefers_explicit_values() {
-        let manifest = PathBuf::from("/tmp/manifest_explicit.to");
-        let plan = PathBuf::from("/tmp/plan_explicit.json");
-        let manifest_id = "11".repeat(32);
-        let fallback = DownloadedManifest {
-            manifest_path: PathBuf::from("/tmp/fallback_manifest.to"),
-            plan_path: PathBuf::from("/tmp/fallback_plan.json"),
-            manifest_id: "22".repeat(32),
-        };
-        let inputs = merge_manifest_inputs(
-            Some(&manifest),
-            Some(&plan),
-            Some(&manifest_id),
-            Some(&fallback),
-        )
-        .expect("inputs");
-        assert_eq!(inputs.manifest_path, manifest);
-        assert_eq!(inputs.plan_path, plan);
-        assert_eq!(inputs.manifest_id, manifest_id);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0015, "merge_inputs_prefers_explicit_values", "sorafs.rs", 15, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "2e6b5efc4b81f44bb382761a7846d3d42b7e1fab6ec18532a288d9462b4d5ba1", "05c4afd0935e7c3c737f4829a82cc81b545428852a72bea705d94ee575810cee", 3 => { let manifest = PathBuf::from("/tmp/manifest_explicit.to"); let plan = PathBuf::from("/tmp/plan_explicit.json"); let manifest_id = "11".repeat(32); let fallback = DownloadedManifest { manifest_path: PathBuf::from("/tmp/fallback_manifest.to"), plan_path: PathBuf::from("/tmp/fallback_plan.json"), manifest_id: "22".repeat(32), }; let inputs = merge_manifest_inputs( Some(&manifest), Some(&plan), Some(&manifest_id), Some(&fallback), ) .expect("inputs"); assert_eq!(inputs.manifest_path, manifest); assert_eq!(inputs.plan_path, plan); assert_eq!(inputs.manifest_id, manifest_id); });
 
-    #[test]
-    fn merge_inputs_uses_fallback_when_missing() {
-        let manifest_id = "aa".repeat(32);
-        let fallback = DownloadedManifest {
-            manifest_path: PathBuf::from("/tmp/fetched_manifest.to"),
-            plan_path: PathBuf::from("/tmp/fetched_plan.json"),
-            manifest_id: manifest_id.clone(),
-        };
-        let inputs =
-            merge_manifest_inputs(None, None, None, Some(&fallback)).expect("resolved inputs");
-        assert_eq!(inputs.manifest_path, fallback.manifest_path);
-        assert_eq!(inputs.plan_path, fallback.plan_path);
-        assert_eq!(inputs.manifest_id, manifest_id);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0016, "merge_inputs_uses_fallback_when_missing", "sorafs.rs", 16, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "460c4a3adbead415a727819bea932b99279297ab06ce1c80cab0f33e40090326", "feb0dd5b82c73d5d25749ffddaf2301989aa8bce0fb81fe2d99ab887aede0dac", 3 => { let manifest_id = "aa".repeat(32); let fallback = DownloadedManifest { manifest_path: PathBuf::from("/tmp/fetched_manifest.to"), plan_path: PathBuf::from("/tmp/fetched_plan.json"), manifest_id: manifest_id.clone(), }; let inputs = merge_manifest_inputs(None, None, None, Some(&fallback)).expect("resolved inputs"); assert_eq!(inputs.manifest_path, fallback.manifest_path); assert_eq!(inputs.plan_path, fallback.plan_path); assert_eq!(inputs.manifest_id, manifest_id); });
 
-    #[test]
-    fn merge_inputs_errors_without_source() {
-        let err = merge_manifest_inputs(None, None, None, None).expect_err("expected failure");
-        assert!(
-            err.to_string().contains("`--storage-ticket` provides one"),
-            "error message should mention storage ticket fallback"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0017, "merge_inputs_errors_without_source", "sorafs.rs", 17, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b62b49cc598eb71f835dbd2f26c43f4ad497833bc5bd8a9abb4360bcc4d0a750", "8a6825ad3371adad8b51b143e6626e5941158caf2c3af2c697b1b53dd3148c97", 1 => { let err = merge_manifest_inputs(None, None, None, None).expect_err("expected failure"); assert!( err.to_string().contains("`--storage-ticket` provides one"), "error message should mention storage ticket fallback" ); });
 }
 
 #[cfg(test)]
@@ -7345,15 +7216,7 @@ mod manifest_envelope_tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    #[test]
-    fn load_manifest_envelope_rejects_empty_files() {
-        let file = NamedTempFile::new().expect("temp file");
-        let err = load_manifest_envelope(file.path()).expect_err("empty envelope must fail");
-        assert!(
-            err.to_string().contains("must not be empty"),
-            "error should mention empty envelope"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0018, "load_manifest_envelope_rejects_empty_files", "sorafs.rs", 18, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c9fcf501b771c5ea9bba42f473045aaca101e33e52efe94237033107063d341c", "311d8329d679c00bc56bf09b219214bd5bf328f92028d1212ebba520a8ef017b", 1 => { let file = NamedTempFile::new().expect("temp file"); let err = load_manifest_envelope(file.path()).expect_err("empty envelope must fail"); assert!( err.to_string().contains("must not be empty"), "error should mention empty envelope" ); });
 
     #[test]
     fn load_manifest_envelope_encodes_valid_envelope() {
@@ -7374,29 +7237,7 @@ mod manifest_envelope_tests {
         assert_eq!(encoded, expected);
     }
 
-    #[test]
-    fn load_manifest_envelope_rejects_invalid_contents() {
-        let mut file = NamedTempFile::new().expect("temp file");
-        let envelope = HybridPayloadEnvelopeV1 {
-            version: HYBRID_PAYLOAD_ENVELOPE_VERSION_V1,
-            suite: HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string(),
-            kem: HybridKemBundleV1 {
-                ephemeral_public: Vec::new(),
-                kyber_ciphertext: Vec::new(),
-            },
-            nonce: [0u8; 12],
-            ciphertext: Vec::new(),
-        };
-        let encoded = to_bytes(&envelope).expect("encode envelope");
-        file.write_all(&encoded).expect("write envelope");
-        let err =
-            load_manifest_envelope(file.path()).expect_err("invalid manifest envelope must fail");
-        assert!(
-            err.to_string()
-                .contains("manifest envelope is missing required KEM or ciphertext fields"),
-            "error should call out missing fields"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0019, "load_manifest_envelope_rejects_invalid_contents", "sorafs.rs", 20, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fa1cd5d82f7882cf76eec0e028b15042da7c72435c499efc067a4428c1c835d0", "f6233afecc92dc15ac270957fdb9dac26f02e73eafd76fac83a218dd78e76734", 1 => { let mut file = NamedTempFile::new().expect("temp file"); let envelope = HybridPayloadEnvelopeV1 { version: HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, suite: HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string(), kem: HybridKemBundleV1 { ephemeral_public: Vec::new(), kyber_ciphertext: Vec::new(), }, nonce: [0u8; 12], ciphertext: Vec::new(), }; let encoded = to_bytes(&envelope).expect("encode envelope"); file.write_all(&encoded).expect("write envelope"); let err = load_manifest_envelope(file.path()).expect_err("invalid manifest envelope must fail"); assert!( err.to_string() .contains("manifest envelope is missing required KEM or ciphertext fields"), "error should call out missing fields" ); });
 }
 
 #[cfg(test)]
@@ -7404,209 +7245,15 @@ mod cli_scoreboard_metadata_tests {
     use super::*;
     use norito::json::Value;
 
-    #[test]
-    fn cli_scoreboard_metadata_records_policy_overrides() {
-        let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
-            provider_counts: ProviderCounts::new(2, 2),
-            max_peers: Some(3),
-            retry_budget: Some(5),
-            manifest_envelope_present: true,
-            gateway_manifest_id: Some("deadbeef".to_string()),
-            gateway_manifest_cid: Some("c0ffee".to_string()),
-            transport_policy: Some(TransportPolicy::SoranetPreferred),
-            transport_policy_override: Some(TransportPolicy::DirectOnly),
-            anonymity_policy: Some(AnonymityPolicy::GuardPq),
-            anonymity_policy_override: Some(AnonymityPolicy::StrictPq),
-            write_mode: WriteModeHint::ReadOnly,
-            scoreboard_now: None,
-            telemetry_source: None,
-            telemetry_region: None,
-        });
-        let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object
-                .get("transport_policy")
-                .and_then(Value::as_str)
-                .expect("transport_policy string"),
-            "direct-only"
-        );
-        assert_eq!(
-            object
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            object
-                .get("transport_policy_override_label")
-                .and_then(Value::as_str),
-            Some("direct-only")
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy")
-                .and_then(Value::as_str)
-                .expect("anonymity label"),
-            "anon-strict-pq"
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy_override")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            object
-                .get("anonymity_policy_override_label")
-                .and_then(Value::as_str),
-            Some("anon-strict-pq")
-        );
-        assert_eq!(
-            object.get("gateway_manifest_id").and_then(Value::as_str),
-            Some("deadbeef")
-        );
-        assert_eq!(
-            object.get("gateway_manifest_cid").and_then(Value::as_str),
-            Some("c0ffee")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0020, "cli_scoreboard_metadata_records_policy_overrides", "sorafs.rs", 21, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "94fac693e5d27a7f9908622ab91ea7b3a765ddcc3c6a75d995b80d1407faa450", "e9f971d48e26520598a71c71bd04d37854e7552790e55852ebb91f3970e42476", 8 => { let value = cli_scoreboard_metadata(&ScoreboardMetadataInput { provider_counts: ProviderCounts::new(2, 2), max_peers: Some(3), retry_budget: Some(5), manifest_envelope_present: true, gateway_manifest_id: Some("deadbeef".to_string()), gateway_manifest_cid: Some("c0ffee".to_string()), transport_policy: Some(TransportPolicy::SoranetPreferred), transport_policy_override: Some(TransportPolicy::DirectOnly), anonymity_policy: Some(AnonymityPolicy::GuardPq), anonymity_policy_override: Some(AnonymityPolicy::StrictPq), write_mode: WriteModeHint::ReadOnly, scoreboard_now: None, telemetry_source: None, telemetry_region: None, }); let object = value.as_object().expect("metadata should be a JSON object"); assert_eq!( object .get("transport_policy") .and_then(Value::as_str) .expect("transport_policy string"), "direct-only" ); assert_eq!( object .get("transport_policy_override") .and_then(Value::as_bool), Some(true) ); assert_eq!( object .get("transport_policy_override_label") .and_then(Value::as_str), Some("direct-only") ); assert_eq!( object .get("anonymity_policy") .and_then(Value::as_str) .expect("anonymity label"), "anon-strict-pq" ); assert_eq!( object .get("anonymity_policy_override") .and_then(Value::as_bool), Some(true) ); assert_eq!( object .get("anonymity_policy_override_label") .and_then(Value::as_str), Some("anon-strict-pq") ); assert_eq!( object.get("gateway_manifest_id").and_then(Value::as_str), Some("deadbeef") ); assert_eq!( object.get("gateway_manifest_cid").and_then(Value::as_str), Some("c0ffee") ); });
 
-    #[test]
-    fn cli_scoreboard_metadata_includes_timestamp_and_telemetry_label() {
-        let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
-            provider_counts: ProviderCounts::new(1, 0),
-            max_peers: None,
-            retry_budget: None,
-            manifest_envelope_present: false,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            transport_policy: None,
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
-            write_mode: WriteModeHint::ReadOnly,
-            scoreboard_now: Some(1_700_000_000),
-            telemetry_source: Some("otel::prod".to_string()),
-            telemetry_region: Some("iad-prod".to_string()),
-        });
-        let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object.get("assume_now").and_then(Value::as_u64),
-            Some(1_700_000_000)
-        );
-        assert_eq!(
-            object.get("telemetry_source").and_then(Value::as_str),
-            Some("otel::prod")
-        );
-        assert_eq!(
-            object.get("telemetry_region").and_then(Value::as_str),
-            Some("iad-prod")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0021, "cli_scoreboard_metadata_includes_timestamp_and_telemetry_label", "sorafs.rs", 22, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "97b634b56142de7091e3a5512b6aaeabd3c59fd088e4413b43112999b67d78c9", "a70a972213d7a24c7aca3724a4b2a69562d7a8d48e845fcfe2698a93c7713717", 3 => { let value = cli_scoreboard_metadata(&ScoreboardMetadataInput { provider_counts: ProviderCounts::new(1, 0), max_peers: None, retry_budget: None, manifest_envelope_present: false, gateway_manifest_id: None, gateway_manifest_cid: None, transport_policy: None, transport_policy_override: None, anonymity_policy: None, anonymity_policy_override: None, write_mode: WriteModeHint::ReadOnly, scoreboard_now: Some(1_700_000_000), telemetry_source: Some("otel::prod".to_string()), telemetry_region: Some("iad-prod".to_string()), }); let object = value.as_object().expect("metadata should be a JSON object"); assert_eq!( object.get("assume_now").and_then(Value::as_u64), Some(1_700_000_000) ); assert_eq!( object.get("telemetry_source").and_then(Value::as_str), Some("otel::prod") ); assert_eq!( object.get("telemetry_region").and_then(Value::as_str), Some("iad-prod") ); });
 
-    #[test]
-    fn cli_scoreboard_metadata_defaults_to_soranet_first_transport() {
-        let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
-            provider_counts: ProviderCounts::new(0, 2),
-            max_peers: None,
-            retry_budget: None,
-            manifest_envelope_present: false,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            transport_policy: None,
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
-            write_mode: WriteModeHint::ReadOnly,
-            scoreboard_now: None,
-            telemetry_source: None,
-            telemetry_region: None,
-        });
-        let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object
-                .get("transport_policy")
-                .and_then(Value::as_str)
-                .expect("transport_policy string"),
-            "soranet-first"
-        );
-        assert_eq!(
-            object
-                .get("transport_policy_override")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            object.get("provider_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert_eq!(
-            object.get("gateway_provider_count").and_then(Value::as_u64),
-            Some(2)
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0022, "cli_scoreboard_metadata_defaults_to_soranet_first_transport", "sorafs.rs", 23, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a284876bcc02f8b25bfccf0d8eb21a8ec54494304ba84811fecac64774d3b596", "c7b5bdc998b7f8250bee6b082807fd95d68e9bac04e42e67e9cd1aa47c0bb2a2", 4 => { let value = cli_scoreboard_metadata(&ScoreboardMetadataInput { provider_counts: ProviderCounts::new(0, 2), max_peers: None, retry_budget: None, manifest_envelope_present: false, gateway_manifest_id: None, gateway_manifest_cid: None, transport_policy: None, transport_policy_override: None, anonymity_policy: None, anonymity_policy_override: None, write_mode: WriteModeHint::ReadOnly, scoreboard_now: None, telemetry_source: None, telemetry_region: None, }); let object = value.as_object().expect("metadata should be a JSON object"); assert_eq!( object .get("transport_policy") .and_then(Value::as_str) .expect("transport_policy string"), "soranet-first" ); assert_eq!( object .get("transport_policy_override") .and_then(Value::as_bool), Some(false) ); assert_eq!( object.get("provider_count").and_then(Value::as_u64), Some(0) ); assert_eq!( object.get("gateway_provider_count").and_then(Value::as_u64), Some(2) ); });
 
-    #[test]
-    fn cli_scoreboard_metadata_distinguishes_gateway_providers() {
-        let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
-            provider_counts: ProviderCounts::new(5, 7),
-            max_peers: Some(4),
-            retry_budget: Some(6),
-            manifest_envelope_present: true,
-            gateway_manifest_id: Some("abc123".to_string()),
-            gateway_manifest_cid: Some("def456".to_string()),
-            transport_policy: Some(TransportPolicy::SoranetPreferred),
-            transport_policy_override: None,
-            anonymity_policy: Some(AnonymityPolicy::MajorityPq),
-            anonymity_policy_override: None,
-            write_mode: WriteModeHint::ReadOnly,
-            scoreboard_now: Some(123),
-            telemetry_source: Some("ci".to_string()),
-            telemetry_region: None,
-        });
-        let object = value.as_object().expect("metadata should be a JSON object");
-        assert_eq!(
-            object.get("provider_count").and_then(Value::as_u64),
-            Some(5)
-        );
-        assert_eq!(
-            object.get("gateway_provider_count").and_then(Value::as_u64),
-            Some(7)
-        );
-        assert_eq!(
-            object.get("transport_policy").and_then(Value::as_str),
-            Some("soranet-first")
-        );
-        assert_eq!(
-            object.get("anonymity_policy").and_then(Value::as_str),
-            Some("anon-majority-pq")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0023, "cli_scoreboard_metadata_distinguishes_gateway_providers", "sorafs.rs", 24, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c9e5edf9382fcb01c9ce054c6e498a30952c0e50d21eb4db56adcb1664586ace", "5ec9b6bf61e111df76ffabbfbec4010add3f96c4ef5df9cbf7c8d6004fa8a572", 4 => { let value = cli_scoreboard_metadata(&ScoreboardMetadataInput { provider_counts: ProviderCounts::new(5, 7), max_peers: Some(4), retry_budget: Some(6), manifest_envelope_present: true, gateway_manifest_id: Some("abc123".to_string()), gateway_manifest_cid: Some("def456".to_string()), transport_policy: Some(TransportPolicy::SoranetPreferred), transport_policy_override: None, anonymity_policy: Some(AnonymityPolicy::MajorityPq), anonymity_policy_override: None, write_mode: WriteModeHint::ReadOnly, scoreboard_now: Some(123), telemetry_source: Some("ci".to_string()), telemetry_region: None, }); let object = value.as_object().expect("metadata should be a JSON object"); assert_eq!( object.get("provider_count").and_then(Value::as_u64), Some(5) ); assert_eq!( object.get("gateway_provider_count").and_then(Value::as_u64), Some(7) ); assert_eq!( object.get("transport_policy").and_then(Value::as_str), Some("soranet-first") ); assert_eq!( object.get("anonymity_policy").and_then(Value::as_str), Some("anon-majority-pq") ); });
 
-    #[test]
-    fn cli_scoreboard_metadata_sets_provider_mix() {
-        let value = cli_scoreboard_metadata(&ScoreboardMetadataInput {
-            provider_counts: ProviderCounts::new(0, 1),
-            max_peers: None,
-            retry_budget: None,
-            manifest_envelope_present: false,
-            gateway_manifest_id: None,
-            gateway_manifest_cid: None,
-            transport_policy: None,
-            transport_policy_override: None,
-            anonymity_policy: None,
-            anonymity_policy_override: None,
-            write_mode: WriteModeHint::ReadOnly,
-            scoreboard_now: None,
-            telemetry_source: None,
-            telemetry_region: None,
-        });
-        let object = value.as_object().expect("metadata object");
-        assert_eq!(
-            object.get("provider_mix").and_then(Value::as_str),
-            Some("gateway-only")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0024, "cli_scoreboard_metadata_sets_provider_mix", "sorafs.rs", 25, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c0117a12158c80560dfca8dbb595a5c04a49a7bdead158d01b19bfe99bd7d794", "582edec103e2df565838871fbcbea4e97c6cc845aa57293f77503b66cea96cda", 1 => { let value = cli_scoreboard_metadata(&ScoreboardMetadataInput { provider_counts: ProviderCounts::new(0, 1), max_peers: None, retry_budget: None, manifest_envelope_present: false, gateway_manifest_id: None, gateway_manifest_cid: None, transport_policy: None, transport_policy_override: None, anonymity_policy: None, anonymity_policy_override: None, write_mode: WriteModeHint::ReadOnly, scoreboard_now: None, telemetry_source: None, telemetry_region: None, }); let object = value.as_object().expect("metadata object"); assert_eq!( object.get("provider_mix").and_then(Value::as_str), Some("gateway-only") ); });
 }
 
 #[derive(Debug, norito::json::JsonSerialize)]
@@ -14207,75 +13854,11 @@ mod gateway_tests {
     use super::tests::{TestContext, assert_sorafs_config_snippet_is_schema_valid};
     use super::*;
 
-    #[test]
-    fn template_config_uses_host_override() {
-        let args = GatewayTemplateConfigArgs {
-            hosts: vec![
-                "gateway-a.example.com".to_owned(),
-                "gateway-b.example.com".to_owned(),
-            ],
-        };
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0025, "template_config_uses_host_override", "sorafs.rs", 26, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5dbecb93b0221acf0b6e7278e3a8a15573e184c7d4a3976b327c020e78927afc", "2378a91256a664442d24f56cab57b2c686f9d8c84fafbb4719a276a13f6ff302", 10 => { let args = GatewayTemplateConfigArgs { hosts: vec![ "gateway-a.example.com".to_owned(), "gateway-b.example.com".to_owned(), ], }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("template command runs"); let rendered = ctx.outputs().join("\n"); let config = assert_sorafs_config_snippet_is_schema_valid(&rendered); assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60)); assert_eq!(config.gateway.rate_limit.ban, Some(Duration::from_secs(30))); assert_eq!( config.gateway.acme.renewal_window, Duration::from_secs(30 * 24 * 60 * 60) ); assert_eq!( config.gateway.acme.retry_backoff, Duration::from_secs(30 * 60) ); assert_eq!( config.gateway.acme.retry_jitter, Duration::from_secs(5 * 60) ); assert!(rendered.contains("[sorafs.gateway]")); assert!(!rendered.contains("[torii.sorafs_gateway]")); assert!(rendered.contains("gateway-a.example.com")); assert!(rendered.contains("gateway-b.example.com")); assert!(!rendered.contains("denylist")); });
 
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("template command runs");
-        let rendered = ctx.outputs().join("\n");
-        let config = assert_sorafs_config_snippet_is_schema_valid(&rendered);
-        assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60));
-        assert_eq!(config.gateway.rate_limit.ban, Some(Duration::from_secs(30)));
-        assert_eq!(
-            config.gateway.acme.renewal_window,
-            Duration::from_secs(30 * 24 * 60 * 60)
-        );
-        assert_eq!(
-            config.gateway.acme.retry_backoff,
-            Duration::from_secs(30 * 60)
-        );
-        assert_eq!(
-            config.gateway.acme.retry_jitter,
-            Duration::from_secs(5 * 60)
-        );
-        assert!(rendered.contains("[sorafs.gateway]"));
-        assert!(!rendered.contains("[torii.sorafs_gateway]"));
-        assert!(rendered.contains("gateway-a.example.com"));
-        assert!(rendered.contains("gateway-b.example.com"));
-        assert!(!rendered.contains("denylist"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0026, "direct_mode_documentation_fixture_satisfies_config_schema", "sorafs.rs", 27, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "158e287cff83be1992719d8a3517d51f5549d6501282dfa7d9836f9e9d3852c7", "374ac27da99cf02a1568ad651b658ff6ef3fab47fe77b13ce023524212ba4620", 3 => { let fixture = include_str!(concat!( env!("CARGO_MANIFEST_DIR"), "/../../fixtures/documentation/sorafs_gateway_direct_mode.toml" )); let config = assert_sorafs_config_snippet_is_schema_valid(fixture); assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60)); assert_eq!( config.gateway.rate_limit.ban, Some(Duration::from_secs(10 * 60)) ); assert!(config.gateway.direct_mode.is_some()); });
 
-    #[test]
-    fn direct_mode_documentation_fixture_satisfies_config_schema() {
-        let fixture = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/documentation/sorafs_gateway_direct_mode.toml"
-        ));
-
-        let config = assert_sorafs_config_snippet_is_schema_valid(fixture);
-        assert_eq!(config.gateway.rate_limit.window, Duration::from_secs(60));
-        assert_eq!(
-            config.gateway.rate_limit.ban,
-            Some(Duration::from_secs(10 * 60))
-        );
-        assert!(config.gateway.direct_mode.is_some());
-    }
-
-    #[test]
-    fn generate_hosts_outputs_summary() {
-        let args = GatewayGenerateHostsArgs {
-            provider_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                .to_owned(),
-            chain_id: "nexus".to_owned(),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("generate-hosts runs");
-        assert!(
-            !ctx.outputs().is_empty(),
-            "expected at least one daemon output entry"
-        );
-        let output = &ctx.outputs()[0];
-        assert!(output.contains("canonical"));
-        assert!(output.contains("vanity"));
-        assert!(output.contains("aaaaaaaa.nexus.sorafs"));
-        assert!(output.contains("aaaa.nexus.direct.sorafs"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0027, "generate_hosts_outputs_summary", "sorafs.rs", 28, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5ae37f59075f5efd132174c8ba9f06425dc64ef502814133d42f6b89a3564764", "a152a0830a0a68208dc60454e7c626d4e5224a11aeb4f537d759e93e47eab42c", 5 => { let args = GatewayGenerateHostsArgs { provider_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" .to_owned(), chain_id: "nexus".to_owned(), }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("generate-hosts runs"); assert!( !ctx.outputs().is_empty(), "expected at least one daemon output entry" ); let output = &ctx.outputs()[0]; assert!(output.contains("canonical")); assert!(output.contains("vanity")); assert!(output.contains("aaaaaaaa.nexus.sorafs")); assert!(output.contains("aaaa.nexus.direct.sorafs")); });
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -18335,6 +17918,12 @@ const fn reserve_lifecycle_stage_label(stage: ReserveLifecycleStage) -> &'static
 
 #[cfg(test)]
 mod tests {
+    macro_rules! cli_sorafs_exact_check {
+        (bool => $($args:tt)+) => { assert!($($args)+) };
+        (eq => $($args:tt)+) => { assert_eq!($($args)+) };
+        (ne => $($args:tt)+) => { assert_ne!($($args)+) };
+    }
+
     use super::*;
     use crate::CliOutputFormat;
     use blake3::Hasher as Blake3Hasher;
@@ -18396,7 +17985,7 @@ mod tests {
     use std::{
         fmt::{self, Display},
         fs,
-        io::Write,
+        io::{Read as _, Write},
         path::Path,
         str::FromStr,
         time::{Duration, SystemTime},
@@ -18404,21 +17993,10 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
     use url::Url;
 
-    #[test]
-    fn quantity_to_nanos_checked_rejects_sub_nano_precision() {
-        let exact = "1.000000001"
-            .parse::<Quantity>()
-            .expect("canonical nano quantity");
-        assert_eq!(quantity_to_nanos_checked(&exact), Ok(1_000_000_001));
+    include!("sorafs/hedging_billing_response_tests.rs");
+    include!("sorafs_guard_directory_tests.rs");
 
-        let inexact = "0.0000000001"
-            .parse::<Quantity>()
-            .expect("canonical sub-nano quantity");
-        assert_eq!(
-            quantity_to_nanos_checked(&inexact),
-            Err(QuantityToNanosError::InexactNanos)
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0028, "quantity_to_nanos_checked_rejects_sub_nano_precision", "sorafs.rs", 29, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "39e0f38a480fa0a0d9bb3e670d1b806bd295b5895b3a3fcf629a00398123700e", "87a906f73cb0faba956ce19e4552fa6dd2f10ffabd98bc5f333b744bb677526d", 2 => { let exact = "1.000000001" .parse::<Quantity>() .expect("canonical nano quantity"); assert_eq!(quantity_to_nanos_checked(&exact), Ok(1_000_000_001)); let inexact = "0.0000000001" .parse::<Quantity>() .expect("canonical sub-nano quantity"); cli_sorafs_exact_check!(eq => quantity_to_nanos_checked(&inexact), Err(QuantityToNanosError::InexactNanos)); });
 
     struct FailingSorafsCliNonceRng;
 
@@ -18449,498 +18027,37 @@ mod tests {
 
     impl TryCryptoRng for FailingSorafsCliNonceRng {}
 
-    #[test]
-    fn parse_receipt_id_reports_rng_failure() {
-        let mut rng = FailingSorafsCliNonceRng;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0029, "parse_receipt_id_reports_rng_failure", "sorafs.rs", 30, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7bdf411d07c9b68075eae47442119cca6bf736e3b82cc446ddc3ae7107287ca1", "be4348a468e51eb15a8f8d7064797ab2a507de66d8f60ef54bc3fe3a28320b35", 2 => { let mut rng = FailingSorafsCliNonceRng; let error = parse_receipt_id_with_rng(None, &mut rng) .expect_err("receipt-id generation should fail when entropy fails"); let message = format!("{error:?}"); assert!(message.contains("SoraFS receipt-id OS RNG failed")); assert!(message.contains("failing SoraFS CLI nonce RNG")); });
 
-        let error = parse_receipt_id_with_rng(None, &mut rng)
-            .expect_err("receipt-id generation should fail when entropy fails");
-        let message = format!("{error:?}");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0030, "generate_nonce_hex_reports_rng_failure", "sorafs.rs", 31, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3f7155914143fc5a0d208fc0e5bd20aec3d72bdcf89e9a3f2f5f3b039888df17", "dc1ea47ee7331a065c7fc6c94700fb99dcbdad2b62927920bb5faa77bcb54f9d", 2 => { let mut rng = FailingSorafsCliNonceRng; let error = generate_nonce_hex_with_rng(12, &mut rng) .expect_err("nonce generation should fail when entropy fails"); let message = format!("{error:?}"); assert!(message.contains("SoraFS CLI nonce OS RNG failed")); assert!(message.contains("failing SoraFS CLI nonce RNG")); });
 
-        assert!(message.contains("SoraFS receipt-id OS RNG failed"));
-        assert!(message.contains("failing SoraFS CLI nonce RNG"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0031, "hedging_billing_subcommands_parse_all_read_and_ack_routes", "sorafs.rs", 32, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "28205e20f4877734b2ffa8664e287bee3982b9c115e57a9f0dbb9fccbf4c44a2", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { use clap::Parser as _; #[derive(clap::Parser)] struct Parser { #[command(subcommand)] command: Command, } let checkpoint = "11".repeat(32); let statement_id = "22".repeat(32); let request_nonce = "33".repeat(32); let commands = [ vec![ "sorafs-test".to_owned(), "billing".to_owned(), "status".to_owned(), ], vec![ "sorafs-test".to_owned(), "billing".to_owned(), "statements".to_owned(), "--expected-checkpoint-fingerprint".to_owned(), checkpoint.clone(), "--limit".to_owned(), "10".to_owned(), ], vec![ "sorafs-test".to_owned(), "billing".to_owned(), "statement".to_owned(), "--statement-id".to_owned(), statement_id.clone(), "--expected-checkpoint-fingerprint".to_owned(), checkpoint.clone(), "--output".to_owned(), "statement.norito".to_owned(), ], vec![ "sorafs-test".to_owned(), "billing".to_owned(), "acknowledge".to_owned(), "--statement-id".to_owned(), statement_id, "--expected-checkpoint-fingerprint".to_owned(), checkpoint.clone(), "--request-nonce".to_owned(), request_nonce, "--authentication-proof".to_owned(), "proof.bin".to_owned(), ], vec![ "sorafs-test".to_owned(), "billing".to_owned(), "reconciliation".to_owned(), ], vec![ "sorafs-test".to_owned(), "hedging".to_owned(), "exposure".to_owned(), "--expected-checkpoint-fingerprint".to_owned(), checkpoint.clone(), "--limit".to_owned(), "10".to_owned(), ], vec![ "sorafs-test".to_owned(), "hedging".to_owned(), "intents".to_owned(), "--expected-checkpoint-fingerprint".to_owned(), checkpoint, "--limit".to_owned(), "10".to_owned(), ], ]; for command in commands { let parsed = Parser::try_parse_from(command).expect("hedging/billing command parses"); let _ = parsed.command; } });
 
-    #[test]
-    fn generate_nonce_hex_reports_rng_failure() {
-        let mut rng = FailingSorafsCliNonceRng;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0032, "billing_statements_cli_builds_exact_checkpoint_filter", "sorafs.rs", 33, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "25e410cdf5a3acc074cc6c3e99e3759bf644c7d8ad2c240cab9ceef8a9543c1f", "c5748348f6d64cf958a14e6d65105b803dab29e279220592dc8e39382035da14", 4 => { let checkpoint = "11".repeat(32); let after_statement_id = "22".repeat(32); let args = BillingStatementsArgs { expected_checkpoint_fingerprint: checkpoint.clone(), after_statement_id: Some(after_statement_id.clone()), limit: 25, }; let mut context = TestContext::new(); args.run_with(&mut context, |_client, filter| { cli_sorafs_exact_check!(eq => filter.expected_checkpoint_fingerprint_hex, checkpoint.as_str()); cli_sorafs_exact_check!(eq => filter.after_statement_id_hex, Some(after_statement_id.as_str())); assert_eq!(filter.limit, 25); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "anchor": {"checkpoint_fingerprint": checkpoint.to_ascii_uppercase()} }))?) .expect("billing statement page response")) }) .expect("billing statement list succeeds"); assert!(context.printed[0].contains("\"anchor\"")); });
 
-        let error = generate_nonce_hex_with_rng(12, &mut rng)
-            .expect_err("nonce generation should fail when entropy fails");
-        let message = format!("{error:?}");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0033, "hedging_projection_cli_builds_read_only_exact_checkpoint_filter", "sorafs.rs", 34, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ba83aa332f0fa27fc7563554154f714c616e91960aa8883cc8d2d98249c82e1f", "8007f977c8f798f99db7491a5d3d327c3ece6da6ffbc7a206bf211d5ad5a4ca7", 4 => { let checkpoint = "33".repeat(32); let after = "44".repeat(32); let args = HedgingProjectionArgs { expected_checkpoint_fingerprint: checkpoint.clone(), after: Some(after.clone()), limit: 100, }; let mut context = TestContext::new(); args.run_with(&mut context, |_client, filter| { cli_sorafs_exact_check!(eq => filter.expected_checkpoint_fingerprint_hex, checkpoint.as_str()); assert_eq!(filter.after_hex, Some(after.as_str())); assert_eq!(filter.limit, 100); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "anchor": {"checkpoint_fingerprint": checkpoint.to_ascii_uppercase()}, "automatic_execution_enabled": false }))?) .expect("hedging projection response")) }) .expect("hedging projection read succeeds"); let output: Value = norito::json::from_str(&context.printed[0]).expect("projection output JSON"); cli_sorafs_exact_check!(eq => output .get("automatic_execution_enabled") .and_then(Value::as_bool), Some(false), "projection output must preserve the disabled execution claim",); });
 
-        assert!(message.contains("SoraFS CLI nonce OS RNG failed"));
-        assert!(message.contains("failing SoraFS CLI nonce RNG"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0034, "billing_acknowledgement_cli_reads_bounded_binary_proof", "sorafs.rs", 35, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "662af1839371e71b6ee0a776f55f41904ad143c4b85d8230b69e153aec230d32", "d259b9c85f4bc928305a8cbb972508ba12e35ec0ef0554c2de21c9414b1f51b9", 6 => { let checkpoint = "55".repeat(32); let statement_id = "66".repeat(32); let request_nonce = "77".repeat(32); let mut proof_file = NamedTempFile::new().expect("proof file"); proof_file .write_all(&[0xA5; 48]) .expect("write authentication proof"); let args = BillingAcknowledgeArgs { statement_id: statement_id.clone(), expected_checkpoint_fingerprint: checkpoint.clone(), request_nonce: request_nonce.clone(), authentication_proof: proof_file.path().to_path_buf(), }; let expected = SorafsBillingAcknowledgementProof::try_from_hex(&request_nonce, vec![0xA5; 48]) .expect("expected proof"); let mut context = TestContext::new(); args.run_with( &mut context, |_client, actual_statement_id, actual_checkpoint, proof| { assert_eq!(actual_statement_id, statement_id); assert_eq!(actual_checkpoint, checkpoint); assert_eq!(proof, &expected); cli_sorafs_exact_check!(bool => format!("{proof:?}").contains("[REDACTED]"), "proof debug output must not expose authentication bytes"); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "acknowledged": true }))?) .expect("billing acknowledgement response")) }, ) .expect("billing acknowledgement succeeds"); assert_eq!(context.printed.len(), 1); let output: Value = norito::json::from_str(&context.printed[0]).expect("acknowledgement output JSON"); cli_sorafs_exact_check!(eq => output.get("acknowledged").and_then(Value::as_bool), Some(true)); });
 
-    #[test]
-    fn hedging_billing_subcommands_parse_all_read_and_ack_routes() {
-        use clap::Parser as _;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0035, "hedging_billing_cli_rejects_non_regular_and_oversized_proofs", "sorafs.rs", 36, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bf55c4aa3f07f4f22c48cc49d8b232cb9bef65e20fd7fdc41ab85f525d3fe6ed", "9c76ba3b74d71c3b6d27057792b40daaccbdb1860dff63f57cd4e303625194ac", 2 => { let proof_dir = TempDir::new().expect("proof directory"); let error = read_billing_acknowledgement_proof(proof_dir.path()) .expect_err("directory proof must fail closed"); assert!(error.to_string().contains("regular non-symlink file")); let oversized = proof_dir.path().join("oversized-proof.bin"); fs::write( &oversized, vec![0xA5; SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 + 1], ) .expect("write oversized proof"); let error = read_billing_acknowledgement_proof(&oversized) .expect_err("oversized proof must fail closed"); assert!(error.to_string().contains("must contain between 1 and")); });
 
-        #[derive(clap::Parser)]
-        struct Parser {
-            #[command(subcommand)]
-            command: Command,
-        }
+    cli_sorafs_logical_case!(#[cfg(any(unix, windows))] #[test] sync cli_sorafs_case_0036, "hedging_billing_cli_rejects_multiply_linked_proof", "sorafs.rs", 37, "7e98281d3af54f68f2b6a142e775004dbe8b4b8d227515a4a5322f5cbec05b68", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c91446339137f00a64a512eb8711a300f52905b4525ad97e162e4ba447b22d55", "243cad6a09de9188e0c394800830896544129a910174bc50799687d6a2bfeb1e", 1 => { let proof_dir = TempDir::new().expect("proof directory"); let target = proof_dir.path().join("proof-target.bin"); let alias = proof_dir.path().join("proof-alias.bin"); fs::write(&target, [0xA5; 32]).expect("write proof target"); fs::hard_link(&target, &alias).expect("create proof hard link"); let error = read_billing_acknowledgement_proof(&target) .expect_err("multiply linked proof must fail closed"); assert!(error.to_string().contains("stable single-link identity")); });
 
-        let checkpoint = "11".repeat(32);
-        let statement_id = "22".repeat(32);
-        let request_nonce = "33".repeat(32);
-        let commands = [
-            vec![
-                "sorafs-test".to_owned(),
-                "billing".to_owned(),
-                "status".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "billing".to_owned(),
-                "statements".to_owned(),
-                "--expected-checkpoint-fingerprint".to_owned(),
-                checkpoint.clone(),
-                "--limit".to_owned(),
-                "10".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "billing".to_owned(),
-                "statement".to_owned(),
-                "--statement-id".to_owned(),
-                statement_id.clone(),
-                "--expected-checkpoint-fingerprint".to_owned(),
-                checkpoint.clone(),
-                "--output".to_owned(),
-                "statement.norito".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "billing".to_owned(),
-                "acknowledge".to_owned(),
-                "--statement-id".to_owned(),
-                statement_id,
-                "--expected-checkpoint-fingerprint".to_owned(),
-                checkpoint.clone(),
-                "--request-nonce".to_owned(),
-                request_nonce,
-                "--authentication-proof".to_owned(),
-                "proof.bin".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "billing".to_owned(),
-                "reconciliation".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "hedging".to_owned(),
-                "exposure".to_owned(),
-                "--expected-checkpoint-fingerprint".to_owned(),
-                checkpoint.clone(),
-                "--limit".to_owned(),
-                "10".to_owned(),
-            ],
-            vec![
-                "sorafs-test".to_owned(),
-                "hedging".to_owned(),
-                "intents".to_owned(),
-                "--expected-checkpoint-fingerprint".to_owned(),
-                checkpoint,
-                "--limit".to_owned(),
-                "10".to_owned(),
-            ],
-        ];
+    cli_sorafs_logical_case!(#[cfg(unix)] #[test] sync cli_sorafs_case_0037, "hedging_billing_cli_rejects_symlink_proof", "sorafs.rs", 38, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c6299df6aa092e7aab8b4f3a1821c5dad9e4f43c8c93c7af72bc3e7394c174e5", "afec686fe05f09137a870e960aa0af5bcfdd217d5e3affab3dab36ee6fd5078d", 1 => { use std::os::unix::fs::symlink; let proof_dir = TempDir::new().expect("proof directory"); let target = proof_dir.path().join("proof-target.bin"); let link = proof_dir.path().join("proof-link.bin"); fs::write(&target, [0xA5; 32]).expect("write proof target"); symlink(&target, &link).expect("create proof symlink"); let error = read_billing_acknowledgement_proof(&link).expect_err("symlink proof must fail closed"); assert!(error.to_string().contains("regular non-symlink file")); });
 
-        for command in commands {
-            let parsed = Parser::try_parse_from(command).expect("hedging/billing command parses");
-            let _ = parsed.command;
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0038, "billing_proof_reader_retains_windows_direct_identity_guards", "sorafs.rs", 39, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3d83e5bb3f4c25e63a420181fd25b7ea240122f5e6e5f17e6e761b6a889c4670", "1f5892805107b6f756c860ac059ceadc3886d9e92c38f3d4da28be215a5522ab", 1 => { let source = include_str!("sorafs.rs"); for required_guard in [ "FILE_FLAG_OPEN_REPARSE_POINT", "metadata.volume_serial_number()", "metadata.file_index()", "left.file_size() == right.file_size()", "left.last_write_time() == right.last_write_time()", "left.creation_time() == right.creation_time()", "billing_proof_metadata_unchanged(&path_metadata, &opened_metadata)", "billing_proof_metadata_unchanged(&opened_metadata, &after_file_metadata)", "billing_proof_metadata_unchanged(&opened_metadata, &after_path_metadata)", "this platform does not expose a stable direct-file identity", ] { cli_sorafs_exact_check!(bool => source.contains(required_guard), "billing proof reader lost required direct-file guard `{required_guard}`"); } });
 
-    #[test]
-    fn billing_statements_cli_builds_exact_checkpoint_filter() {
-        let checkpoint = "11".repeat(32);
-        let after_statement_id = "22".repeat(32);
-        let args = BillingStatementsArgs {
-            expected_checkpoint_fingerprint: checkpoint.clone(),
-            after_statement_id: Some(after_statement_id.clone()),
-            limit: 25,
-        };
-        let mut context = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0039, "hedging_billing_proof_exact_read_detects_length_drift", "sorafs.rs", 40, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8c119f7ee654efe0c3f1df11367ec97f69a1699ec9a77360b13f2be43fd60273", "01fc490bab813970e390fbcdbbc2b3893e9421c82b9d1110a2417a5e62bfcead", 2 => { let path = Path::new("drifting-proof.bin"); let mut truncated = std::io::Cursor::new(vec![0xA5; 3]); let error = read_billing_acknowledgement_proof_exact(path, &mut truncated, 4) .expect_err("truncated proof must fail closed"); assert!(error.to_string().contains("changed length")); let mut extended = std::io::Cursor::new(vec![0xA5; 5]); let error = read_billing_acknowledgement_proof_exact(path, &mut extended, 4) .expect_err("extended proof must fail closed"); assert!(error.to_string().contains("changed length")); });
 
-        args.run_with(&mut context, |_client, filter| {
-            assert_eq!(
-                filter.expected_checkpoint_fingerprint_hex,
-                checkpoint.as_str()
-            );
-            assert_eq!(
-                filter.after_statement_id_hex,
-                Some(after_statement_id.as_str())
-            );
-            assert_eq!(filter.limit, 25);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "items": [],
-                    "next_after_statement_id": null
-                }))?)
-                .expect("billing statement page response"))
-        })
-        .expect("billing statement list succeeds");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0040, "billing_statement_cli_writes_exact_norito_response", "sorafs.rs", 41, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "79415bc9aca447bd448fca7ef9965d0977fdd41433314d962f3db93833e31c21", "0df83a8e4007fbeac300bac8f93804f03980056785b73847146ff7e4411a3049", 5 => { let checkpoint = "88".repeat(32); let statement_id = "99".repeat(32); let output_dir = TempDir::new().expect("statement output directory"); let output = output_dir.path().join("statement.norito"); let args = BillingStatementArgs { statement_id: statement_id.clone(), expected_checkpoint_fingerprint: checkpoint.clone(), output: output.clone(), }; let expected_bytes = vec![0x4E, 0x52, 0x54, 0x31]; let mut context = TestContext::new(); args.run_with(&mut context, |_client, actual_id, actual_checkpoint| { assert_eq!(actual_id, statement_id); assert_eq!(actual_checkpoint, checkpoint); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/x-norito") .body(expected_bytes.clone()) .expect("published statement response")) }) .expect("published statement write succeeds"); cli_sorafs_exact_check!(eq => fs::read(output).expect("read written statement"), expected_bytes); assert_eq!(context.printed.len(), 1); let summary: Value = norito::json::from_str(&context.printed[0]).expect("statement summary JSON"); cli_sorafs_exact_check!(eq => summary.get("bytes_written").and_then(Value::as_u64), Some(4)); });
 
-        assert_eq!(context.printed.len(), 1);
-        assert!(context.printed[0].contains("\"items\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0041, "billing_statement_cli_refuses_to_clobber_existing_file", "sorafs.rs", 42, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cc659f7f023868c2be288f81285a955997d1e53287758bb92bcfbbe46961a49a", "a97964b237ff25e3c2a6430d2b3e96001ee2ee1a397564a1405345dc57e96508", 3 => { let output_dir = TempDir::new().expect("statement output directory"); let output = output_dir.path().join("statement.norito"); let original = b"existing-statement".to_vec(); fs::write(&output, &original).expect("write existing statement"); let args = BillingStatementArgs { statement_id: "99".repeat(32), expected_checkpoint_fingerprint: "88".repeat(32), output: output.clone(), }; let mut context = TestContext::new(); let error = args .run_with(&mut context, |_client, _statement_id, _checkpoint| { Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/x-norito") .body(vec![0x4E, 0x52, 0x54, 0x31]) .expect("published statement response")) }) .expect_err("existing output must fail closed"); assert!(error.to_string().contains("without replacing")); cli_sorafs_exact_check!(eq => fs::read(&output).expect("read preserved statement"), original); assert!(context.printed.is_empty()); });
 
-    #[test]
-    fn hedging_projection_cli_builds_read_only_exact_checkpoint_filter() {
-        let checkpoint = "33".repeat(32);
-        let after = "44".repeat(32);
-        let args = HedgingProjectionArgs {
-            expected_checkpoint_fingerprint: checkpoint.clone(),
-            after: Some(after.clone()),
-            limit: 100,
-        };
-        let mut context = TestContext::new();
+    cli_sorafs_logical_case!(#[cfg(unix)] #[test] sync cli_sorafs_case_0042, "billing_statement_cli_refuses_to_follow_output_symlink", "sorafs.rs", 43, "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "08c1400b835398d03d4bf33c16548f23474c43382b5aff208d87bcc5db9ec934", "b645e31d77b0b3469348aba7f2f31fad85049d7d95290ae89b0da7dd3327c571", 4 => { use std::os::unix::fs::symlink; let output_dir = TempDir::new().expect("statement output directory"); let target = output_dir.path().join("target.norito"); let output = output_dir.path().join("statement.norito"); let original = b"target-statement".to_vec(); fs::write(&target, &original).expect("write statement target"); symlink(&target, &output).expect("create output symlink"); let args = BillingStatementArgs { statement_id: "99".repeat(32), expected_checkpoint_fingerprint: "88".repeat(32), output: output.clone(), }; let mut context = TestContext::new(); let error = args .run_with(&mut context, |_client, _statement_id, _checkpoint| { Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/x-norito") .body(vec![0x4E, 0x52, 0x54, 0x31]) .expect("published statement response")) }) .expect_err("symlink output must fail closed"); assert!(error.to_string().contains("without replacing")); cli_sorafs_exact_check!(eq => fs::read(&target).expect("read preserved target statement"), original); cli_sorafs_exact_check!(bool => fs::symlink_metadata(&output) .expect("inspect preserved output symlink") .file_type() .is_symlink()); assert!(context.printed.is_empty()); });
 
-        args.run_with(&mut context, |_client, filter| {
-            assert_eq!(
-                filter.expected_checkpoint_fingerprint_hex,
-                checkpoint.as_str()
-            );
-            assert_eq!(filter.after_hex, Some(after.as_str()));
-            assert_eq!(filter.limit, 100);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "items": [],
-                    "automatic_execution_enabled": false
-                }))?)
-                .expect("hedging projection response"))
-        })
-        .expect("hedging projection read succeeds");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0043, "billing_statement_cli_rejects_substituted_media_type", "sorafs.rs", 44, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "4bd43e608d11ec58aa764f4da5c2cabbc52ead33d4a743abf804fc661b372ce1", "039451e645e9d4197c752395033b3a5cd4ab9edb2e234f0e2197742d42eacc3f", 3 => { let output_dir = TempDir::new().expect("statement output directory"); let output = output_dir.path().join("statement.norito"); let args = BillingStatementArgs { statement_id: "99".repeat(32), expected_checkpoint_fingerprint: "88".repeat(32), output: output.clone(), }; let mut context = TestContext::new(); let error = args .run_with(&mut context, |_client, _statement_id, _checkpoint| { Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(br#"{"substituted":true}"#.to_vec()) .expect("substituted statement response")) }) .expect_err("non-Norito response must fail closed"); assert!(error.to_string().contains("application/x-norito")); cli_sorafs_exact_check!(bool => !output.exists(), "substituted response must not be persisted"); assert!(context.printed.is_empty()); });
 
-        assert_eq!(context.printed.len(), 1);
-        let output: Value =
-            norito::json::from_str(&context.printed[0]).expect("projection output JSON");
-        assert_eq!(
-            output
-                .get("automatic_execution_enabled")
-                .and_then(Value::as_bool),
-            Some(false),
-            "projection output must preserve the disabled execution claim",
-        );
-    }
-
-    #[test]
-    fn billing_acknowledgement_cli_reads_bounded_binary_proof() {
-        let checkpoint = "55".repeat(32);
-        let statement_id = "66".repeat(32);
-        let request_nonce = "77".repeat(32);
-        let mut proof_file = NamedTempFile::new().expect("proof file");
-        proof_file
-            .write_all(&[0xA5; 48])
-            .expect("write authentication proof");
-        let args = BillingAcknowledgeArgs {
-            statement_id: statement_id.clone(),
-            expected_checkpoint_fingerprint: checkpoint.clone(),
-            request_nonce: request_nonce.clone(),
-            authentication_proof: proof_file.path().to_path_buf(),
-        };
-        let expected =
-            SorafsBillingAcknowledgementProof::try_from_hex(&request_nonce, vec![0xA5; 48])
-                .expect("expected proof");
-        let mut context = TestContext::new();
-
-        args.run_with(
-            &mut context,
-            |_client, actual_statement_id, actual_checkpoint, proof| {
-                assert_eq!(actual_statement_id, statement_id);
-                assert_eq!(actual_checkpoint, checkpoint);
-                assert_eq!(proof, &expected);
-                assert!(
-                    format!("{proof:?}").contains("[REDACTED]"),
-                    "proof debug output must not expose authentication bytes"
-                );
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "acknowledged": true
-                    }))?)
-                    .expect("billing acknowledgement response"))
-            },
-        )
-        .expect("billing acknowledgement succeeds");
-
-        assert_eq!(context.printed.len(), 1);
-        let output: Value =
-            norito::json::from_str(&context.printed[0]).expect("acknowledgement output JSON");
-        assert_eq!(
-            output.get("acknowledged").and_then(Value::as_bool),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn hedging_billing_cli_rejects_non_regular_and_oversized_proofs() {
-        let proof_dir = TempDir::new().expect("proof directory");
-        let error = read_billing_acknowledgement_proof(proof_dir.path())
-            .expect_err("directory proof must fail closed");
-        assert!(error.to_string().contains("regular non-symlink file"));
-
-        let oversized = proof_dir.path().join("oversized-proof.bin");
-        fs::write(
-            &oversized,
-            vec![0xA5; SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 + 1],
-        )
-        .expect("write oversized proof");
-        let error = read_billing_acknowledgement_proof(&oversized)
-            .expect_err("oversized proof must fail closed");
-        assert!(error.to_string().contains("must contain between 1 and"));
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn hedging_billing_cli_rejects_multiply_linked_proof() {
-        let proof_dir = TempDir::new().expect("proof directory");
-        let target = proof_dir.path().join("proof-target.bin");
-        let alias = proof_dir.path().join("proof-alias.bin");
-        fs::write(&target, [0xA5; 32]).expect("write proof target");
-        fs::hard_link(&target, &alias).expect("create proof hard link");
-
-        let error = read_billing_acknowledgement_proof(&target)
-            .expect_err("multiply linked proof must fail closed");
-        assert!(error.to_string().contains("stable single-link identity"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn hedging_billing_cli_rejects_symlink_proof() {
-        use std::os::unix::fs::symlink;
-
-        let proof_dir = TempDir::new().expect("proof directory");
-        let target = proof_dir.path().join("proof-target.bin");
-        let link = proof_dir.path().join("proof-link.bin");
-        fs::write(&target, [0xA5; 32]).expect("write proof target");
-        symlink(&target, &link).expect("create proof symlink");
-
-        let error =
-            read_billing_acknowledgement_proof(&link).expect_err("symlink proof must fail closed");
-        assert!(error.to_string().contains("regular non-symlink file"));
-    }
-
-    #[test]
-    fn billing_proof_reader_retains_windows_direct_identity_guards() {
-        let source = include_str!("sorafs.rs");
-
-        for required_guard in [
-            "FILE_FLAG_OPEN_REPARSE_POINT",
-            "metadata.volume_serial_number()",
-            "metadata.file_index()",
-            "left.file_size() == right.file_size()",
-            "left.last_write_time() == right.last_write_time()",
-            "left.creation_time() == right.creation_time()",
-            "billing_proof_metadata_unchanged(&path_metadata, &opened_metadata)",
-            "billing_proof_metadata_unchanged(&opened_metadata, &after_file_metadata)",
-            "billing_proof_metadata_unchanged(&opened_metadata, &after_path_metadata)",
-            "this platform does not expose a stable direct-file identity",
-        ] {
-            assert!(
-                source.contains(required_guard),
-                "billing proof reader lost required direct-file guard `{required_guard}`"
-            );
-        }
-    }
-
-    #[test]
-    fn hedging_billing_proof_exact_read_detects_length_drift() {
-        let path = Path::new("drifting-proof.bin");
-        let mut truncated = std::io::Cursor::new(vec![0xA5; 3]);
-        let error = read_billing_acknowledgement_proof_exact(path, &mut truncated, 4)
-            .expect_err("truncated proof must fail closed");
-        assert!(error.to_string().contains("changed length"));
-
-        let mut extended = std::io::Cursor::new(vec![0xA5; 5]);
-        let error = read_billing_acknowledgement_proof_exact(path, &mut extended, 4)
-            .expect_err("extended proof must fail closed");
-        assert!(error.to_string().contains("changed length"));
-    }
-
-    #[test]
-    fn billing_statement_cli_writes_exact_norito_response() {
-        let checkpoint = "88".repeat(32);
-        let statement_id = "99".repeat(32);
-        let output_dir = TempDir::new().expect("statement output directory");
-        let output = output_dir.path().join("statement.norito");
-        let args = BillingStatementArgs {
-            statement_id: statement_id.clone(),
-            expected_checkpoint_fingerprint: checkpoint.clone(),
-            output: output.clone(),
-        };
-        let expected_bytes = vec![0x4E, 0x52, 0x54, 0x31];
-        let mut context = TestContext::new();
-
-        args.run_with(&mut context, |_client, actual_id, actual_checkpoint| {
-            assert_eq!(actual_id, statement_id);
-            assert_eq!(actual_checkpoint, checkpoint);
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/x-norito")
-                .body(expected_bytes.clone())
-                .expect("published statement response"))
-        })
-        .expect("published statement write succeeds");
-
-        assert_eq!(
-            fs::read(output).expect("read written statement"),
-            expected_bytes
-        );
-        assert_eq!(context.printed.len(), 1);
-        let summary: Value =
-            norito::json::from_str(&context.printed[0]).expect("statement summary JSON");
-        assert_eq!(
-            summary.get("bytes_written").and_then(Value::as_u64),
-            Some(4)
-        );
-    }
-
-    #[test]
-    fn billing_statement_cli_refuses_to_clobber_existing_file() {
-        let output_dir = TempDir::new().expect("statement output directory");
-        let output = output_dir.path().join("statement.norito");
-        let original = b"existing-statement".to_vec();
-        fs::write(&output, &original).expect("write existing statement");
-        let args = BillingStatementArgs {
-            statement_id: "99".repeat(32),
-            expected_checkpoint_fingerprint: "88".repeat(32),
-            output: output.clone(),
-        };
-        let mut context = TestContext::new();
-
-        let error = args
-            .run_with(&mut context, |_client, _statement_id, _checkpoint| {
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/x-norito")
-                    .body(vec![0x4E, 0x52, 0x54, 0x31])
-                    .expect("published statement response"))
-            })
-            .expect_err("existing output must fail closed");
-
-        assert!(error.to_string().contains("without replacing"));
-        assert_eq!(
-            fs::read(&output).expect("read preserved statement"),
-            original
-        );
-        assert!(context.printed.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn billing_statement_cli_refuses_to_follow_output_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let output_dir = TempDir::new().expect("statement output directory");
-        let target = output_dir.path().join("target.norito");
-        let output = output_dir.path().join("statement.norito");
-        let original = b"target-statement".to_vec();
-        fs::write(&target, &original).expect("write statement target");
-        symlink(&target, &output).expect("create output symlink");
-        let args = BillingStatementArgs {
-            statement_id: "99".repeat(32),
-            expected_checkpoint_fingerprint: "88".repeat(32),
-            output: output.clone(),
-        };
-        let mut context = TestContext::new();
-
-        let error = args
-            .run_with(&mut context, |_client, _statement_id, _checkpoint| {
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/x-norito")
-                    .body(vec![0x4E, 0x52, 0x54, 0x31])
-                    .expect("published statement response"))
-            })
-            .expect_err("symlink output must fail closed");
-
-        assert!(error.to_string().contains("without replacing"));
-        assert_eq!(
-            fs::read(&target).expect("read preserved target statement"),
-            original
-        );
-        assert!(
-            fs::symlink_metadata(&output)
-                .expect("inspect preserved output symlink")
-                .file_type()
-                .is_symlink()
-        );
-        assert!(context.printed.is_empty());
-    }
-
-    #[test]
-    fn billing_statement_cli_rejects_substituted_media_type() {
-        let output_dir = TempDir::new().expect("statement output directory");
-        let output = output_dir.path().join("statement.norito");
-        let args = BillingStatementArgs {
-            statement_id: "99".repeat(32),
-            expected_checkpoint_fingerprint: "88".repeat(32),
-            output: output.clone(),
-        };
-        let mut context = TestContext::new();
-
-        let error = args
-            .run_with(&mut context, |_client, _statement_id, _checkpoint| {
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(br#"{"substituted":true}"#.to_vec())
-                    .expect("substituted statement response"))
-            })
-            .expect_err("non-Norito response must fail closed");
-
-        assert!(error.to_string().contains("application/x-norito"));
-        assert!(
-            !output.exists(),
-            "substituted response must not be persisted"
-        );
-        assert!(context.printed.is_empty());
-    }
-
-    #[test]
-    fn hedging_billing_cli_rejects_aliases_and_invalid_bounds_before_http() {
-        let mut context = TestContext::new();
-        let uppercase = "AA".repeat(32);
-        let list = BillingStatementsArgs {
-            expected_checkpoint_fingerprint: uppercase,
-            after_statement_id: None,
-            limit: 1,
-        };
-        let error = list
-            .run_with(&mut context, |_client, _filter| {
-                unreachable!("invalid checkpoint must fail before HTTP")
-            })
-            .expect_err("uppercase checkpoint rejected");
-        assert!(error.to_string().contains("lowercase hexadecimal"));
-
-        let projection = HedgingProjectionArgs {
-            expected_checkpoint_fingerprint: "11".repeat(32),
-            after: None,
-            limit: SORAFS_HEDGING_BILLING_MAX_PAGE_ITEMS_V1 + 1,
-        };
-        let error = projection
-            .run_with(&mut context, |_client, _filter| {
-                unreachable!("invalid limit must fail before HTTP")
-            })
-            .expect_err("out-of-range limit rejected");
-        assert!(error.to_string().contains("--limit"));
-
-        let zero_nonce = SorafsBillingAcknowledgementProof::try_from_hex(&"00".repeat(32), vec![1])
-            .expect_err("zero nonce rejected");
-        assert!(zero_nonce.to_string().contains("request nonce"));
-        assert!(context.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0044, "hedging_billing_cli_rejects_aliases_and_invalid_bounds_before_http", "sorafs.rs", 45, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ed924b2ba51c8ce4ad1a90fe1271f4d6c941211be6cd2b9bd593cd58279e38f6", "563fdc85324aacbe656dbd6c1c748c6b0cead550a56ed4503e5a25ddca07a330", 4 => { let mut context = TestContext::new(); let uppercase = "AA".repeat(32); let list = BillingStatementsArgs { expected_checkpoint_fingerprint: uppercase, after_statement_id: None, limit: 1, }; let error = list .run_with(&mut context, |_client, _filter| { unreachable!("invalid checkpoint must fail before HTTP") }) .expect_err("uppercase checkpoint rejected"); assert!(error.to_string().contains("lowercase hexadecimal")); let projection = HedgingProjectionArgs { expected_checkpoint_fingerprint: "11".repeat(32), after: None, limit: SORAFS_HEDGING_BILLING_MAX_PAGE_ITEMS_V1 + 1, }; let error = projection .run_with(&mut context, |_client, _filter| { unreachable!("invalid limit must fail before HTTP") }) .expect_err("out-of-range limit rejected"); assert!(error.to_string().contains("--limit")); let zero_nonce = SorafsBillingAcknowledgementProof::try_from_hex(&"00".repeat(32), vec![1]) .expect_err("zero nonce rejected"); assert!(zero_nonce.to_string().contains("request nonce")); assert!(context.printed.is_empty()); });
 
     #[test]
     fn token_issue_rng_reports_os_seed_failure() {
@@ -18954,218 +18071,17 @@ mod tests {
         assert!(message.contains("failing SoraFS CLI nonce RNG"));
     }
 
-    #[test]
-    fn parse_xor_quantity_accepts_canonical_sub_micro_and_wide_inputs() {
-        for canonical in [
-            "12.3456",
-            "0.000000001",
-            "340282366920938463463374607431768211456.000000001",
-        ] {
-            let amount = parse_xor_quantity(canonical).expect("canonical quantity parses");
-            assert_eq!(amount.to_string(), canonical);
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0045, "parse_xor_quantity_accepts_canonical_sub_micro_and_wide_inputs", "sorafs.rs", 47, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "09493163aa4ee1027367bc3f0688971f7a689291461709a49dc16879909cfe16", "2ac9195ce9d1167cf1f68ccad74f104832e27634a8027e00d7a6992d923d80eb", 1 => { for canonical in [ "12.3456", "0.000000001", "340282366920938463463374607431768211456.000000001", ] { let amount = parse_xor_quantity(canonical).expect("canonical quantity parses"); assert_eq!(amount.to_string(), canonical); } });
 
-    #[test]
-    fn parse_xor_quantity_rejects_noncanonical_negative_and_over_scale_inputs() {
-        for invalid in [
-            "",
-            " 1",
-            "1 ",
-            "+1",
-            "01",
-            "1.0",
-            ".5",
-            "1.",
-            "-1",
-            "0.0000000001",
-        ] {
-            assert!(
-                parse_xor_quantity(invalid).is_err(),
-                "invalid XOR quantity must be rejected: {invalid:?}"
-            );
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0046, "parse_xor_quantity_rejects_noncanonical_negative_and_over_scale_inputs", "sorafs.rs", 48, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "75602eb46c9bcd39a53fabee843a0b5c4a902d889704f933ed7f00becad620db", "6d65bcee44e1ad81c26de3de26dd6045aacf7d72c2643298fe3e48e500060ed3", 1 => { for invalid in [ "", " 1", "1 ", "+1", "01", "1.0", ".5", "1.", "-1", "0.0000000001", ] { cli_sorafs_exact_check!(bool => parse_xor_quantity(invalid).is_err(), "invalid XOR quantity must be rejected: {invalid:?}"); } });
 
-    #[test]
-    fn reserve_quote_builder_renders_inputs() {
-        let policy = ReservePolicyV1::default();
-        let quote = policy
-            .quote(
-                super::StorageClass::Hot,
-                4,
-                ReserveDuration::Monthly,
-                ReserveTier::TierA,
-                XorQuantity::zero(),
-            )
-            .expect("quote");
-        let value = build_reserve_quote_value(
-            &policy,
-            super::StorageClass::Hot,
-            ReserveTier::TierA,
-            ReserveDuration::Monthly,
-            4,
-            &XorQuantity::zero(),
-            &quote,
-            "test policy",
-        )
-        .expect("build");
-        let root = value
-            .as_object()
-            .expect("quote payload should be a JSON object");
-        assert_eq!(
-            root.get("policy_source").and_then(Value::as_str),
-            Some("test policy")
-        );
-        let inputs = root
-            .get("inputs")
-            .and_then(Value::as_object)
-            .expect("inputs object");
-        assert_eq!(
-            inputs.get("storage_class").and_then(Value::as_str),
-            Some("hot")
-        );
-        assert_eq!(inputs.get("capacity_gib").and_then(Value::as_u64), Some(4));
-        let quote_value = root.get("quote").expect("quote field exists");
-        assert!(
-            quote_value.get("monthly_rent").is_some(),
-            "quote field should carry rent breakdown: {quote_value:?}"
-        );
-        let ledger_projection = root
-            .get("ledger_projection")
-            .and_then(Value::as_object)
-            .expect("ledger projection should be serialized");
-        assert!(
-            ledger_projection.contains_key("rent_due"),
-            "ledger projection exposes rent_due amount: {ledger_projection:?}"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0047, "reserve_quote_builder_renders_inputs", "sorafs.rs", 49, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7324a8073168c7b819c48fb7df30b41f4485dc699be1650dd13f224740672d99", "11a03f57e15ff6286509afaa17c1d0897e3f312fde06e23d3e381abd9f2dcdd5", 5 => { let policy = ReservePolicyV1::default(); let quote = policy .quote( super::StorageClass::Hot, 4, ReserveDuration::Monthly, ReserveTier::TierA, XorQuantity::zero(), ) .expect("quote"); let value = build_reserve_quote_value( &policy, super::StorageClass::Hot, ReserveTier::TierA, ReserveDuration::Monthly, 4, &XorQuantity::zero(), &quote, "test policy", ) .expect("build"); let root = value .as_object() .expect("quote payload should be a JSON object"); cli_sorafs_exact_check!(eq => root.get("policy_source").and_then(Value::as_str), Some("test policy")); let inputs = root .get("inputs") .and_then(Value::as_object) .expect("inputs object"); cli_sorafs_exact_check!(eq => inputs.get("storage_class").and_then(Value::as_str), Some("hot")); assert_eq!(inputs.get("capacity_gib").and_then(Value::as_u64), Some(4)); let quote_value = root.get("quote").expect("quote field exists"); cli_sorafs_exact_check!(bool => quote_value.get("monthly_rent").is_some(), "quote field should carry rent breakdown: {quote_value:?}"); let ledger_projection = root .get("ledger_projection") .and_then(Value::as_object) .expect("ledger projection should be serialized"); cli_sorafs_exact_check!(bool => ledger_projection.contains_key("rent_due"), "ledger projection exposes rent_due amount: {ledger_projection:?}"); });
 
-    #[test]
-    fn reserve_ledger_projection_rejects_non_string_and_noncanonical_quantities() {
-        let policy = ReservePolicyV1::default();
-        let reserve_balance = XorQuantity::zero();
-        let quote = policy
-            .quote(
-                super::StorageClass::Hot,
-                4,
-                ReserveDuration::Monthly,
-                ReserveTier::TierA,
-                reserve_balance.clone(),
-            )
-            .expect("quote");
-        let valid = build_reserve_quote_value(
-            &policy,
-            super::StorageClass::Hot,
-            ReserveTier::TierA,
-            ReserveDuration::Monthly,
-            4,
-            &reserve_balance,
-            &quote,
-            "test policy",
-        )
-        .expect("quote artifact");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0048, "reserve_ledger_projection_rejects_non_string_and_noncanonical_quantities", "sorafs.rs", 50, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "531895800587229d374803af122eea112543f1ba27365a62887e5f2e78d33b9b", "0a46bd8a4b7849c5c3cd1825394726cc4c64efdcf4aad0b9d21d8ddcf10c570d", 1 => { let policy = ReservePolicyV1::default(); let reserve_balance = XorQuantity::zero(); let quote = policy .quote( super::StorageClass::Hot, 4, ReserveDuration::Monthly, ReserveTier::TierA, reserve_balance.clone(), ) .expect("quote"); let valid = build_reserve_quote_value( &policy, super::StorageClass::Hot, ReserveTier::TierA, ReserveDuration::Monthly, 4, &reserve_balance, &quote, "test policy", ) .expect("quote artifact"); for invalid in [ Value::Number(Number::from(1_u64)), Value::String("+1".into()), Value::String("01".into()), Value::String("1.0".into()), Value::String("-1".into()), Value::String("0.0000000001".into()), ] { let mut artifact = valid.clone(); artifact .as_object_mut() .expect("quote object") .get_mut("ledger_projection") .expect("ledger projection") .as_object_mut() .expect("ledger object") .insert("rent_due".into(), invalid.clone()); cli_sorafs_exact_check!(bool => extract_ledger_projection(&artifact).is_err(), "invalid exact quantity must be rejected: {invalid:?}"); } });
 
-        for invalid in [
-            Value::Number(Number::from(1_u64)),
-            Value::String("+1".into()),
-            Value::String("01".into()),
-            Value::String("1.0".into()),
-            Value::String("-1".into()),
-            Value::String("0.0000000001".into()),
-        ] {
-            let mut artifact = valid.clone();
-            artifact
-                .as_object_mut()
-                .expect("quote object")
-                .get_mut("ledger_projection")
-                .expect("ledger projection")
-                .as_object_mut()
-                .expect("ledger object")
-                .insert("rent_due".into(), invalid.clone());
-            assert!(
-                extract_ledger_projection(&artifact).is_err(),
-                "invalid exact quantity must be rejected: {invalid:?}"
-            );
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0049, "reserve_ledger_plan_preserves_sub_micro_and_wide_quantities", "sorafs.rs", 51, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fce5a239bf998232db5ccfa13d09f212748c9400ea4a88322cb8c5c9ef6bec5c", "a2938c9a38fb7a8820ccc9da81b752cc5a332cb100161db72bffb6f8218c62fc", 6 => { let sub_micro: XorQuantity = "0.000000001".parse().expect("sub-micro quantity"); let wide: XorQuantity = "340282366920938463463374607431768211456.000000001" .parse() .expect("wide quantity"); let projection = LedgerProjectionAmounts { rent_due: sub_micro.clone(), reserve_shortfall: wide.clone(), top_up_shortfall: XorQuantity::zero(), }; let provider = sample_account_id("reserve-ledger-provider"); let treasury = sample_account_id("reserve-ledger-treasury"); let reserve = sample_account_id("reserve-ledger-escrow"); let plan = build_reserve_ledger_plan( Path::new("quote.json"), projection, &provider, &treasury, &reserve, &xor_asset_id(), ) .expect("exact reserve ledger plan"); let root = plan.as_object().expect("ledger plan object"); cli_sorafs_exact_check!(eq => root.get("rent_due").and_then(Value::as_str), Some(sub_micro.to_string().as_str())); cli_sorafs_exact_check!(eq => root.get("reserve_shortfall").and_then(Value::as_str), Some(wide.to_string().as_str())); assert!(!root.contains_key("rent_due_micro_xor")); cli_sorafs_exact_check!(eq => root.get("instructions") .and_then(Value::as_array) .map(Vec::len), Some(2)); let rendered = norito::json::to_json(&plan).expect("ledger plan JSON"); assert!(rendered.contains(&sub_micro.to_string())); assert!(rendered.contains(&wide.to_string())); });
 
-    #[test]
-    fn reserve_ledger_plan_preserves_sub_micro_and_wide_quantities() {
-        let sub_micro: XorQuantity = "0.000000001".parse().expect("sub-micro quantity");
-        let wide: XorQuantity = "340282366920938463463374607431768211456.000000001"
-            .parse()
-            .expect("wide quantity");
-        let projection = LedgerProjectionAmounts {
-            rent_due: sub_micro.clone(),
-            reserve_shortfall: wide.clone(),
-            top_up_shortfall: XorQuantity::zero(),
-        };
-        let provider = sample_account_id("reserve-ledger-provider");
-        let treasury = sample_account_id("reserve-ledger-treasury");
-        let reserve = sample_account_id("reserve-ledger-escrow");
-        let plan = build_reserve_ledger_plan(
-            Path::new("quote.json"),
-            projection,
-            &provider,
-            &treasury,
-            &reserve,
-            &xor_asset_id(),
-        )
-        .expect("exact reserve ledger plan");
-        let root = plan.as_object().expect("ledger plan object");
-        assert_eq!(
-            root.get("rent_due").and_then(Value::as_str),
-            Some(sub_micro.to_string().as_str())
-        );
-        assert_eq!(
-            root.get("reserve_shortfall").and_then(Value::as_str),
-            Some(wide.to_string().as_str())
-        );
-        assert!(!root.contains_key("rent_due_micro_xor"));
-        assert_eq!(
-            root.get("instructions")
-                .and_then(Value::as_array)
-                .map(Vec::len),
-            Some(2)
-        );
-        let rendered = norito::json::to_json(&plan).expect("ledger plan JSON");
-        assert!(rendered.contains(&sub_micro.to_string()));
-        assert!(rendered.contains(&wide.to_string()));
-    }
-
-    #[test]
-    fn reserve_lifecycle_builder_renders_stage_and_credit_fields() {
-        let policy = ReservePolicyV1::default();
-        let quote = policy
-            .quote(
-                super::StorageClass::Hot,
-                10,
-                ReserveDuration::Monthly,
-                ReserveTier::TierA,
-                XorQuantity::zero(),
-            )
-            .expect("quote");
-        let lifecycle = quote
-            .lifecycle_projection(3, 7, 30)
-            .expect("lifecycle projection");
-        let value = build_reserve_lifecycle_value(Path::new("quote.json"), &lifecycle)
-            .expect("build lifecycle JSON");
-        let root = value
-            .as_object()
-            .expect("lifecycle payload should be a JSON object");
-
-        assert_eq!(root.get("stage").and_then(Value::as_str), Some("grace"));
-        assert_eq!(root.get("credit_draw").and_then(Value::as_str), Some("120"));
-        assert_eq!(
-            root.get("disable_adverts").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            root.get("lifecycle_projection").is_some(),
-            "full projection should be embedded"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0050, "reserve_lifecycle_builder_renders_stage_and_credit_fields", "sorafs.rs", 52, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5d8b8a23318276e99f0e99b58edf39559a2e12df2f2e0c07dc71029ee34316f4", "1150ffebc344b8a86c3d179d6c8720b6b6c9796f3a121e4d4137569d596d223d", 4 => { let policy = ReservePolicyV1::default(); let quote = policy .quote( super::StorageClass::Hot, 10, ReserveDuration::Monthly, ReserveTier::TierA, XorQuantity::zero(), ) .expect("quote"); let lifecycle = quote .lifecycle_projection(3, 7, 30) .expect("lifecycle projection"); let value = build_reserve_lifecycle_value(Path::new("quote.json"), &lifecycle) .expect("build lifecycle JSON"); let root = value .as_object() .expect("lifecycle payload should be a JSON object"); assert_eq!(root.get("stage").and_then(Value::as_str), Some("grace")); assert_eq!(root.get("credit_draw").and_then(Value::as_str), Some("120")); cli_sorafs_exact_check!(eq => root.get("disable_adverts").and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => root.get("lifecycle_projection").is_some(), "full projection should be embedded"); });
 
     fn sample_guard_directory_snapshot_bytes() -> Vec<u8> {
         let mut rng = StdRng::seed_from_u64(0x5EED);
@@ -19310,16 +18226,7 @@ mod tests {
             .expect("generate checked SoraFS fixture key")
     }
 
-    #[test]
-    fn sorafs_fixture_uses_checked_ed25519_key_generation() {
-        let key_pair = checked_sorafs_ed25519_key_fixture();
-        let actual = key_pair
-            .public_key()
-            .try_algorithm()
-            .expect("SoraFS fixture key advertises a valid algorithm");
-
-        assert_eq!(actual, Algorithm::Ed25519);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0051, "sorafs_fixture_uses_checked_ed25519_key_generation", "sorafs.rs", 53, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5c5b75c54daebc2ccfcd6e5f55554842cb09e633a2d8bc43c033799223746d5e", "4bd17ddb46f2144ca768ab2e652a3c3253be69c91d2bf61451f19c73d97f63ec", 1 => { let key_pair = checked_sorafs_ed25519_key_fixture(); let actual = key_pair .public_key() .try_algorithm() .expect("SoraFS fixture key advertises a valid algorithm"); assert_eq!(actual, Algorithm::Ed25519); });
 
     struct OutputModeContext {
         config: Config,
@@ -19378,35 +18285,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn output_summary_prefers_json_in_json_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Json);
-        let summary = DaemonIterationSummary::default();
-        output_summary(&mut ctx, &summary, false).expect("summary output");
-        assert_eq!(ctx.printed, vec!["json"]);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0052, "output_summary_prefers_json_in_json_mode", "sorafs.rs", 54, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a7a769199175108f553a02e91eac581d57a589bcfa2a4fc4e5ef9c7c637ec594", "0cadfc1fb9483dbb52dbed89b7f214f95c96a5e646b52fc1e15addc4b141c786", 1 => { let mut ctx = OutputModeContext::new(CliOutputFormat::Json); let summary = DaemonIterationSummary::default(); output_summary(&mut ctx, &summary, false).expect("summary output"); assert_eq!(ctx.printed, vec!["json"]); });
 
-    #[test]
-    fn output_summary_uses_text_in_text_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Text);
-        let summary = DaemonIterationSummary::default();
-        output_summary(&mut ctx, &summary, false).expect("summary output");
-        assert_eq!(ctx.printed, vec!["text"]);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0053, "output_summary_uses_text_in_text_mode", "sorafs.rs", 55, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7d057657fbd773397759932839c165994bbb41c3eaa7d78903249fc71e923a31", "557fb43bcbfdce179cda533a2fffb5e9bc91768fed756a7bd4be6aa9c3c4697a", 1 => { let mut ctx = OutputModeContext::new(CliOutputFormat::Text); let summary = DaemonIterationSummary::default(); output_summary(&mut ctx, &summary, false).expect("summary output"); assert_eq!(ctx.printed, vec!["text"]); });
 
-    #[test]
-    fn log_daemon_summary_emits_json_in_json_mode() {
-        let mut ctx = OutputModeContext::new(CliOutputFormat::Json);
-        let summary = DaemonIterationSummary::default();
-        log_daemon_summary(&mut ctx, &summary, false).expect("daemon summary");
-        assert_eq!(ctx.printed, vec!["json"]);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0054, "log_daemon_summary_emits_json_in_json_mode", "sorafs.rs", 56, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "53d13ed91fe98bba10a12dd1349392739ce0bd4adda51f3de1d5b6723edf3d18", "0cadfc1fb9483dbb52dbed89b7f214f95c96a5e646b52fc1e15addc4b141c786", 1 => { let mut ctx = OutputModeContext::new(CliOutputFormat::Json); let summary = DaemonIterationSummary::default(); log_daemon_summary(&mut ctx, &summary, false).expect("daemon summary"); assert_eq!(ctx.printed, vec!["json"]); });
 
-    #[test]
-    fn handshake_update_requires_flags() {
-        let result = HandshakeUpdateArgs::default().into_update();
-        assert!(result.is_err(), "expected at least one override");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0055, "handshake_update_requires_flags", "sorafs.rs", 57, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e94a72d45556ac4aaa68b30dff03ca9897840cdd32b898228737977ba4387d9e", "c1858d334588c2a421bb94e14d4af318b7511fae203a86c619b09cade16a61d4", 1 => { let result = HandshakeUpdateArgs::default().into_update(); assert!(result.is_err(), "expected at least one override"); });
 
     #[test]
     fn handshake_update_accepts_pow_overrides() {
@@ -19427,29 +18312,7 @@ mod tests {
         assert!(pow.ticket_ttl_secs.is_none());
     }
 
-    #[test]
-    fn handshake_update_validates_resume_hash_length() {
-        let args = HandshakeUpdateArgs {
-            descriptor_commit: Some("aa".into()),
-            resume_hash: Some("deadbeef".into()),
-            ..Default::default()
-        };
-        assert!(args.into_update().is_err(), "resume hash must be 32 bytes");
-
-        let ok_args = HandshakeUpdateArgs {
-            descriptor_commit: Some("aa".into()),
-            resume_hash: Some("ab".repeat(32)),
-            ..Default::default()
-        };
-        let update = ok_args.into_update().expect("valid resume hash");
-        match update
-            .resume_hash_hex
-            .expect("resume hash directive present")
-        {
-            ResumeHashDirective::Set(hex) => assert_eq!(hex.len(), 64),
-            ResumeHashDirective::Clear => panic!("expected Set directive"),
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0056, "handshake_update_validates_resume_hash_length", "sorafs.rs", 59, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e6176fde15cd4c3ab5d9f764fdfd099906998ae45e985f387c5969540450b84b", "fcb97bcb23dcd5c9e725d8c7d7c95e4e08227c16cf5a4847d3e5676f14de0a58", 2 => { let args = HandshakeUpdateArgs { descriptor_commit: Some("aa".into()), resume_hash: Some("deadbeef".into()), ..Default::default() }; assert!(args.into_update().is_err(), "resume hash must be 32 bytes"); let ok_args = HandshakeUpdateArgs { descriptor_commit: Some("aa".into()), resume_hash: Some("ab".repeat(32)), ..Default::default() }; let update = ok_args.into_update().expect("valid resume hash"); match update .resume_hash_hex .expect("resume hash directive present") { ResumeHashDirective::Set(hex) => assert_eq!(hex.len(), 64), ResumeHashDirective::Clear => panic!("expected Set directive"), } });
 
     fn sample_reward_config_json() -> norito::json::Value {
         let mut policy = norito::json::Map::new();
@@ -19555,41 +18418,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn incentive_quantity_parser_rejects_negative_amounts() {
-        let error = parse_quantity_str("-1", "--requested-amount")
-            .expect_err("negative reward quantities must be rejected");
-        assert!(error.to_string().contains("non-negative quantity"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0057, "incentive_quantity_parser_rejects_negative_amounts", "sorafs.rs", 60, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0f2a9b15a52a66cd4cbd84cf0be7b430c1a7fec31d8bd8daea508e4a1d5f3e68", "3b7098bc3c350a2e1506607a96a745f90d9c949b5a4a583cc3554748be0ca72e", 1 => { let error = parse_quantity_str("-1", "--requested-amount") .expect_err("negative reward quantities must be rejected"); assert!(error.to_string().contains("non-negative quantity")); });
 
-    #[test]
-    fn ledger_export_schema_mismatch_reports_expected_and_actual() {
-        const SCHEMA_OFFSET: usize = 4 + 1 + 1;
-
-        let export = LedgerExportFile {
-            version: LedgerExportFile::VERSION,
-            transfers: vec![sample_transfer_record(TransferKind::Payout, 5)],
-        };
-        let mut bytes = to_bytes(&export).expect("encode ledger export");
-        bytes[SCHEMA_OFFSET] ^= 0xFF;
-        let file = NamedTempFile::new().expect("temp file");
-        fs::write(file.path(), bytes).expect("write ledger export");
-        let err = read_ledger_export(file.path()).expect_err("schema mismatch should fail");
-        let messages = err.chain().map(ToString::to_string).collect::<Vec<_>>();
-        let combined = messages.join("\n");
-        assert!(
-            combined.contains("schema mismatch"),
-            "expected schema mismatch in error chain: {combined}"
-        );
-        assert!(
-            combined.contains("expected"),
-            "expected schema hash detail in error chain: {combined}"
-        );
-        assert!(
-            combined.contains("got"),
-            "expected actual schema hash detail in error chain: {combined}"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0058, "ledger_export_schema_mismatch_reports_expected_and_actual", "sorafs.rs", 61, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bd58696adab559a254478c9d83ff51d03e6ddff6434cd1b00b5ea9db06a47dac", "f1675f65306a2d9bf5f05a5a76186b8da8daa37bb41307f506af890771c7a9eb", 3 => { const SCHEMA_OFFSET: usize = 4 + 1 + 1; let export = LedgerExportFile { version: LedgerExportFile::VERSION, transfers: vec![sample_transfer_record(TransferKind::Payout, 5)], }; let mut bytes = to_bytes(&export).expect("encode ledger export"); bytes[SCHEMA_OFFSET] ^= 0xFF; let file = NamedTempFile::new().expect("temp file"); fs::write(file.path(), bytes).expect("write ledger export"); let err = read_ledger_export(file.path()).expect_err("schema mismatch should fail"); let messages = err.chain().map(ToString::to_string).collect::<Vec<_>>(); let combined = messages.join("\n"); cli_sorafs_exact_check!(bool => combined.contains("schema mismatch"), "expected schema mismatch in error chain: {combined}"); cli_sorafs_exact_check!(bool => combined.contains("expected"), "expected schema hash detail in error chain: {combined}"); cli_sorafs_exact_check!(bool => combined.contains("got"), "expected actual schema hash detail in error chain: {combined}"); });
 
     #[test]
     fn reconciliation_summary_builds_expected_counts() {
@@ -19630,36 +18461,14 @@ mod tests {
         assert_eq!(summary.missing_transfers.len(), 1);
         assert_eq!(summary.unexpected_transfers.len(), 1);
         assert_eq!(summary.mismatched_transfers.len(), 1);
-        assert_eq!(
-            summary.missing_transfers[0].relay_id,
-            relay_id_to_hex(missing_record.relay_id)
-        );
-        assert_eq!(
-            summary.unexpected_transfers[0].kind,
-            transfer_kind_label(unexpected_record.kind)
-        );
-        assert!(
-            summary.mismatched_transfers[0]
-                .reasons
-                .iter()
-                .any(|reason| reason == "amount")
-        );
+        cli_sorafs_exact_check!(eq => summary.missing_transfers[0].relay_id, relay_id_to_hex(missing_record.relay_id));
+        cli_sorafs_exact_check!(eq => summary.unexpected_transfers[0].kind, transfer_kind_label(unexpected_record.kind));
+        cli_sorafs_exact_check!(bool => summary.mismatched_transfers[0] .reasons .iter() .any(|reason| reason == "amount"));
         assert_eq!(summary.amount_arithmetic_errors.len(), 1);
         assert_eq!(summary.amount_arithmetic_errors[0].source, "exported");
-        assert_eq!(
-            summary.amount_arithmetic_errors[0].record.amount,
-            invalid_amount_record.amount.to_string()
-        );
-        assert_eq!(
-            summary.amount_arithmetic_errors[0].record.amount_nanos,
-            None
-        );
-        assert!(
-            summary.amount_arithmetic_errors[0]
-                .record
-                .amount_conversion_error
-                .is_some()
-        );
+        cli_sorafs_exact_check!(eq => summary.amount_arithmetic_errors[0].record.amount, invalid_amount_record.amount.to_string());
+        cli_sorafs_exact_check!(eq => summary.amount_arithmetic_errors[0].record.amount_nanos, None);
+        cli_sorafs_exact_check!(bool => summary.amount_arithmetic_errors[0] .record .amount_conversion_error .is_some());
     }
 
     fn sample_account_id(name: &str) -> AccountId {
@@ -19786,131 +18595,11 @@ mod tests {
         save_incentives_state(path, &state).expect("write incentives state");
     }
 
-    #[test]
-    fn handshake_token_issue_generates_verifiable_token() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair");
-        let secret_hex = hex::encode(keypair.secret_key());
-        let public_hex = hex::encode(keypair.public_key());
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0059, "handshake_token_issue_generates_verifiable_token", "sorafs.rs", 63, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ad520d9038802f64e4e540fce4c9c82ac01c7ad4bd99a86b762bad75b58d8812", "15cf68e03eae65cd3ab4e5606ca9a1f5ba92e2439c8802fe6daf2990489589bf", 2 => { let mut ctx = TestContext::new(); let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair"); let secret_hex = hex::encode(keypair.secret_key()); let public_hex = hex::encode(keypair.public_key()); let args = HandshakeTokenIssueArgs { suite: MlDsaSuiteArg::MlDsa44, issuer_secret_key: None, issuer_secret_hex: Some(secret_hex), issuer_public_key: None, issuer_public_hex: Some(public_hex.clone()), relay_id: "11".repeat(32), transcript_hash: "22".repeat(32), issued_at: Some("2026-01-01T00:00:00Z".to_string()), expires_at: None, ttl_secs: Some(900), flags: Some(0), output: None, token_encoding: TokenOutputFormat::Base64, }; let mut rng = StdRng::seed_from_u64(0x5eed); let default_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1); let artifacts = args .issue_with_rng(&mut ctx, &mut rng, default_now) .expect("issue token"); let verifier = AdmissionTokenVerifier::new( MlDsaSuite::MlDsa44, keypair.public_key().to_vec(), Duration::from_secs(900), Duration::from_secs(5), ); let verify_now = SystemTime::UNIX_EPOCH + Duration::from_secs(artifacts.token.issued_at().saturating_add(1)); verifier .verify( &artifacts.token, &artifacts.relay_id, &artifacts.transcript_hash, verify_now, ) .expect("token should verify"); HandshakeTokenIssueArgs::emit(&mut ctx, &artifacts, None, TokenOutputFormat::Base64) .expect("emit output"); let output = ctx.outputs().last().expect("json output present"); let json: Value = norito::json::from_str(output).expect("valid json"); assert_eq!(json["flags"], Value::from(0u64)); cli_sorafs_exact_check!(eq => json["token_id_hex"], Value::from(hex::encode(artifacts.token.token_id()))); });
 
-        let args = HandshakeTokenIssueArgs {
-            suite: MlDsaSuiteArg::MlDsa44,
-            issuer_secret_key: None,
-            issuer_secret_hex: Some(secret_hex),
-            issuer_public_key: None,
-            issuer_public_hex: Some(public_hex.clone()),
-            relay_id: "11".repeat(32),
-            transcript_hash: "22".repeat(32),
-            issued_at: Some("2026-01-01T00:00:00Z".to_string()),
-            expires_at: None,
-            ttl_secs: Some(900),
-            flags: Some(0),
-            output: None,
-            token_encoding: TokenOutputFormat::Base64,
-        };
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0060, "handshake_token_id_reports_expected_digest", "sorafs.rs", 64, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3dacbbe7aa01a2e546f7a340bb8021056553a012f12e868a2dd17909c3cfff75", "384aaf40c50999dbbaa21786cde4bff150791a538d2e025264ed2a48a1df2f3e", 1 => { let mut ctx = TestContext::new(); let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair"); let secret_hex = hex::encode(keypair.secret_key()); let public_hex = hex::encode(keypair.public_key()); let args = HandshakeTokenIssueArgs { suite: MlDsaSuiteArg::MlDsa44, issuer_secret_key: None, issuer_secret_hex: Some(secret_hex), issuer_public_key: None, issuer_public_hex: Some(public_hex), relay_id: "33".repeat(32), transcript_hash: "44".repeat(32), issued_at: Some("2026-02-01T00:00:00Z".to_string()), expires_at: None, ttl_secs: Some(600), flags: None, output: None, token_encoding: TokenOutputFormat::Base64, }; let mut rng = StdRng::seed_from_u64(0xabad_1dea); let artifacts = args .issue_with_rng( &mut ctx, &mut rng, SystemTime::UNIX_EPOCH + Duration::from_secs(10), ) .expect("issue token"); let token_hex = hex::encode(&artifacts.token_bytes); let id_args = HandshakeTokenIdArgs { path: None, hex_input: Some(token_hex), base64_input: None, }; id_args.run(&mut ctx).expect("compute id"); let output = ctx.outputs().last().expect("json output"); let json: Value = norito::json::from_str(output).expect("valid json"); cli_sorafs_exact_check!(eq => json["token_id_hex"], Value::from(hex::encode(artifacts.token.token_id()))); });
 
-        let mut rng = StdRng::seed_from_u64(0x5eed);
-        let default_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let artifacts = args
-            .issue_with_rng(&mut ctx, &mut rng, default_now)
-            .expect("issue token");
-
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        );
-        let verify_now = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(artifacts.token.issued_at().saturating_add(1));
-        verifier
-            .verify(
-                &artifacts.token,
-                &artifacts.relay_id,
-                &artifacts.transcript_hash,
-                verify_now,
-            )
-            .expect("token should verify");
-
-        HandshakeTokenIssueArgs::emit(&mut ctx, &artifacts, None, TokenOutputFormat::Base64)
-            .expect("emit output");
-        let output = ctx.outputs().last().expect("json output present");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(json["flags"], Value::from(0u64));
-        assert_eq!(
-            json["token_id_hex"],
-            Value::from(hex::encode(artifacts.token.token_id()))
-        );
-    }
-
-    #[test]
-    fn handshake_token_id_reports_expected_digest() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("keypair");
-        let secret_hex = hex::encode(keypair.secret_key());
-        let public_hex = hex::encode(keypair.public_key());
-
-        let args = HandshakeTokenIssueArgs {
-            suite: MlDsaSuiteArg::MlDsa44,
-            issuer_secret_key: None,
-            issuer_secret_hex: Some(secret_hex),
-            issuer_public_key: None,
-            issuer_public_hex: Some(public_hex),
-            relay_id: "33".repeat(32),
-            transcript_hash: "44".repeat(32),
-            issued_at: Some("2026-02-01T00:00:00Z".to_string()),
-            expires_at: None,
-            ttl_secs: Some(600),
-            flags: None,
-            output: None,
-            token_encoding: TokenOutputFormat::Base64,
-        };
-
-        let mut rng = StdRng::seed_from_u64(0xabad_1dea);
-        let artifacts = args
-            .issue_with_rng(
-                &mut ctx,
-                &mut rng,
-                SystemTime::UNIX_EPOCH + Duration::from_secs(10),
-            )
-            .expect("issue token");
-        let token_hex = hex::encode(&artifacts.token_bytes);
-
-        let id_args = HandshakeTokenIdArgs {
-            path: None,
-            hex_input: Some(token_hex),
-            base64_input: None,
-        };
-        id_args.run(&mut ctx).expect("compute id");
-
-        let output = ctx.outputs().last().expect("json output");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(
-            json["token_id_hex"],
-            Value::from(hex::encode(artifacts.token.token_id()))
-        );
-    }
-
-    #[test]
-    fn handshake_token_fingerprint_matches_helper() {
-        let mut ctx = TestContext::new();
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa65).expect("keypair");
-        let public_hex = hex::encode(keypair.public_key());
-        let expected = token::compute_issuer_fingerprint(keypair.public_key());
-
-        let args = HandshakeTokenFingerprintArgs {
-            public_key: None,
-            public_key_hex: Some(public_hex),
-        };
-        args.run(&mut ctx).expect("fingerprint");
-
-        let output = ctx.outputs().last().expect("json output");
-        let json: Value = norito::json::from_str(output).expect("valid json");
-        assert_eq!(
-            json["issuer_fingerprint_hex"],
-            Value::from(hex::encode(expected))
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0061, "handshake_token_fingerprint_matches_helper", "sorafs.rs", 65, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ffb1f2ac49bdbe8f16a4210bb27e856ccf0ec9e599bbdcd35c67bb939124e246", "577c1b14fa7e0dbd8bcbc029118402f5a95db51afbbe147d89d527957642c647", 1 => { let mut ctx = TestContext::new(); let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa65).expect("keypair"); let public_hex = hex::encode(keypair.public_key()); let expected = token::compute_issuer_fingerprint(keypair.public_key()); let args = HandshakeTokenFingerprintArgs { public_key: None, public_key_hex: Some(public_hex), }; args.run(&mut ctx).expect("fingerprint"); let output = ctx.outputs().last().expect("json output"); let json: Value = norito::json::from_str(output).expect("valid json"); cli_sorafs_exact_check!(eq => json["issuer_fingerprint_hex"], Value::from(hex::encode(expected))); });
 
     impl RunContext for TestContext {
         fn config(&self) -> &Config {
@@ -19953,162 +18642,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gateway_provider_spec_parses_expected_keys() {
-        let id_hex = "11".repeat(32);
-        let key_hex = "22".repeat(32);
-        let spec = format!(
-            "name=alpha, provider-id={id_hex}, gateway-key={key_hex}, base-url=https://example.com, stream-token=YWJj"
-        );
-        let parsed = parse_gateway_provider_spec(&spec).expect("parse spec");
-        assert_eq!(parsed.name, "alpha");
-        assert_eq!(parsed.provider_id_hex, id_hex);
-        assert_eq!(parsed.gateway_public_key_hex, key_hex);
-        assert_eq!(parsed.base_url, "https://example.com");
-        assert_eq!(parsed.stream_token_b64, "YWJj");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0062, "gateway_provider_spec_parses_expected_keys", "sorafs.rs", 66, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "56bf644dc09ec2d8106253031ecb9eb6d9b0630afac9974d86bc06d6b9a5600e", "d84736f2e2341201f8b4546102b389dc255ffe91e81515026692eeb13b752728", 5 => { let id_hex = "11".repeat(32); let key_hex = "22".repeat(32); let spec = format!( "name=alpha, provider-id={id_hex}, gateway-key={key_hex}, base-url=https://example.com, stream-token=YWJj" ); let parsed = parse_gateway_provider_spec(&spec).expect("parse spec"); assert_eq!(parsed.name, "alpha"); assert_eq!(parsed.provider_id_hex, id_hex); assert_eq!(parsed.gateway_public_key_hex, key_hex); assert_eq!(parsed.base_url, "https://example.com"); assert_eq!(parsed.stream_token_b64, "YWJj"); });
 
-    #[test]
-    fn gateway_provider_spec_rejects_missing_fields() {
-        let err = parse_gateway_provider_spec("name=alpha, base-url=https://example.com")
-            .expect_err("missing provider-id should fail");
-        assert!(
-            err.to_string().contains("provider-id"),
-            "unexpected error: {err}"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0063, "gateway_provider_spec_rejects_missing_fields", "sorafs.rs", 67, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "54157d01d3c101cf87ea08fb92664a33cb1173fb940c36adefbe323fa617ab2a", "25ff313b37683c2dedcc9f77d898592889a445bc22a64ee30936179c82d0d780", 1 => { let err = parse_gateway_provider_spec("name=alpha, base-url=https://example.com") .expect_err("missing provider-id should fail"); cli_sorafs_exact_check!(bool => err.to_string().contains("provider-id"), "unexpected error: {err}"); });
 
-    #[test]
-    fn validate_hex_digest_enforces_format() {
-        let valid = validate_hex_digest(&"ab".repeat(32), "--flag").expect("valid digest");
-        assert_eq!(valid, "ab".repeat(32));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0064, "validate_hex_digest_enforces_format", "sorafs.rs", 68, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1ef8c967962f25f929dbc9ec3304e87e57f2d78a034b683ab0099711dc718396", "b43251a101a8fa31d0b7c9bd1d0f1ac4b2901033c75b8cd9586b977c421c440d", 2 => { let valid = validate_hex_digest(&"ab".repeat(32), "--flag").expect("valid digest"); assert_eq!(valid, "ab".repeat(32)); let err = validate_hex_digest("zz", "--flag").expect_err("invalid digest"); assert!(err.to_string().contains("--flag")); });
 
-        let err = validate_hex_digest("zz", "--flag").expect_err("invalid digest");
-        assert!(err.to_string().contains("--flag"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0065, "parse_transport_policy_flag_accepts_valid_value", "sorafs.rs", 69, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "13723f29ea245ee3b07afb656d51814034e737b3723997b189af16eb929a0919", "eff361164509a71c49c73417839fa022c20041ab70f102975aee102cda8276cc", 1 => { let value = "soranet-strict".to_string(); let parsed = parse_transport_policy_flag(Some(&value), "--transport-policy-override") .expect("parse transport policy"); assert_eq!(parsed, Some(TransportPolicy::SoranetStrict)); });
 
-    #[test]
-    fn parse_transport_policy_flag_accepts_valid_value() {
-        let value = "soranet-strict".to_string();
-        let parsed = parse_transport_policy_flag(Some(&value), "--transport-policy-override")
-            .expect("parse transport policy");
-        assert_eq!(parsed, Some(TransportPolicy::SoranetStrict));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0066, "parse_transport_policy_flag_rejects_noncanonical_inputs", "sorafs.rs", 70, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "06b45bcc6fec8ecc178d43a1ddecfb50362d557ed8a956d11d680f4ee3f14231", "98c785ed97bbd68451fb9b3a1b95305b725ff5e3580d5cd99178905af853ebbc", 1 => { for rejected in [ "", " ", " soranet-first", "soranet-first ", "SORANET-FIRST", "soranet_first", "soranet_strict", "direct_only", "soranet-only", "soranet_only", ] { let rejected_value = rejected.to_owned(); cli_sorafs_exact_check!(bool => parse_transport_policy_flag(Some(&rejected_value), "--transport-policy").is_err(), "noncanonical transport label `{rejected}` must fail"); } });
 
-    #[test]
-    fn parse_transport_policy_flag_rejects_noncanonical_inputs() {
-        for rejected in [
-            "",
-            " ",
-            " soranet-first",
-            "soranet-first ",
-            "SORANET-FIRST",
-            "soranet_first",
-            "soranet_strict",
-            "direct_only",
-            "soranet-only",
-            "soranet_only",
-        ] {
-            let rejected_value = rejected.to_owned();
-            assert!(
-                parse_transport_policy_flag(Some(&rejected_value), "--transport-policy").is_err(),
-                "noncanonical transport label `{rejected}` must fail"
-            );
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0067, "parse_anonymity_policy_flag_accepts_canonical_value", "sorafs.rs", 71, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5010fc01e32f6ababeeebde8f57dd760afc64640d8e9689bc2b99b7a0c6a710f", "327391c51361774b69248e761f297173442a6db7729691899f6f7163a1034e17", 1 => { let value = "anon-majority-pq".to_string(); let parsed = parse_anonymity_policy_flag(Some(&value), "--anonymity-policy-override") .expect("parse anonymity policy"); assert_eq!(parsed, Some(AnonymityPolicy::MajorityPq)); });
 
-    #[test]
-    fn parse_anonymity_policy_flag_accepts_canonical_value() {
-        let value = "anon-majority-pq".to_string();
-        let parsed = parse_anonymity_policy_flag(Some(&value), "--anonymity-policy-override")
-            .expect("parse anonymity policy");
-        assert_eq!(parsed, Some(AnonymityPolicy::MajorityPq));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0068, "parse_anonymity_policy_flag_rejects_noncanonical_inputs", "sorafs.rs", 72, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e7e5aec28f6d2327769d940fd63a1cdf03b619a850fd6a733092fbc56bae6d48", "64e4831b5917f2fd8af20eaf72c88a4b76cf12db52794bffe969c1bc44f1e584", 1 => { for rejected in [ "", " ", " anon-guard-pq", "anon-guard-pq ", "ANON-GUARD-PQ", "anon_guard_pq", "anon_majority_pq", "anon_strict_pq", "stage-a", "stage_a", "stagea", "stage-b", "stage_b", "stageb", "stage-c", "stage_c", "stagec", "anon-unknown", ] { let rejected_value = rejected.to_owned(); cli_sorafs_exact_check!(bool => parse_anonymity_policy_flag(Some(&rejected_value), "--anonymity-policy").is_err(), "noncanonical anonymity label `{rejected}` must fail"); } });
 
-    #[test]
-    fn parse_anonymity_policy_flag_rejects_noncanonical_inputs() {
-        for rejected in [
-            "",
-            " ",
-            " anon-guard-pq",
-            "anon-guard-pq ",
-            "ANON-GUARD-PQ",
-            "anon_guard_pq",
-            "anon_majority_pq",
-            "anon_strict_pq",
-            "stage-a",
-            "stage_a",
-            "stagea",
-            "stage-b",
-            "stage_b",
-            "stageb",
-            "stage-c",
-            "stage_c",
-            "stagec",
-            "anon-unknown",
-        ] {
-            let rejected_value = rejected.to_owned();
-            assert!(
-                parse_anonymity_policy_flag(Some(&rejected_value), "--anonymity-policy").is_err(),
-                "noncanonical anonymity label `{rejected}` must fail"
-            );
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0069, "parse_write_mode_flag_accepts_only_exact_v1_labels", "sorafs.rs", 73, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0926a749cde48925259a952738220d4238cdee74611fa929e5f5e1de3b77deac", "8b0025f6470bedb7b74f2930b2060a1970f735532879d5c70a2cd9a9105d0a80", 2 => { for (label, expected) in [ ("read-only", WriteModeHint::ReadOnly), ("upload-pq-only", WriteModeHint::UploadPqOnly), ] { let label_value = label.to_owned(); cli_sorafs_exact_check!(eq => parse_write_mode_flag(Some(&label_value), "--write-mode") .expect("canonical write mode"), Some(expected)); } for rejected in [ "", " ", " read-only", "read-only ", "READ-ONLY", "read_only", "upload_pq_only", ] { let rejected_value = rejected.to_owned(); cli_sorafs_exact_check!(bool => parse_write_mode_flag(Some(&rejected_value), "--write-mode").is_err(), "noncanonical write-mode label `{rejected}` must fail"); } });
 
-    #[test]
-    fn parse_write_mode_flag_accepts_only_exact_v1_labels() {
-        for (label, expected) in [
-            ("read-only", WriteModeHint::ReadOnly),
-            ("upload-pq-only", WriteModeHint::UploadPqOnly),
-        ] {
-            let label_value = label.to_owned();
-            assert_eq!(
-                parse_write_mode_flag(Some(&label_value), "--write-mode")
-                    .expect("canonical write mode"),
-                Some(expected)
-            );
-        }
-        for rejected in [
-            "",
-            " ",
-            " read-only",
-            "read-only ",
-            "READ-ONLY",
-            "read_only",
-            "upload_pq_only",
-        ] {
-            let rejected_value = rejected.to_owned();
-            assert!(
-                parse_write_mode_flag(Some(&rejected_value), "--write-mode").is_err(),
-                "noncanonical write-mode label `{rejected}` must fail"
-            );
-        }
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0070, "anonymity_policy_label_matches_expected_values", "sorafs.rs", 74, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d2d92fd4ebff3a5de61ba0398f8ffa3831e93669b1fc617570609af22100f99d", "4825bd0c4c8847c24a6c3a5cf68228b5ccab758b067361bad65fabe7fba19760", 3 => { cli_sorafs_exact_check!(eq => anonymity_policy_label(AnonymityPolicy::GuardPq), "anon-guard-pq"); cli_sorafs_exact_check!(eq => anonymity_policy_label(AnonymityPolicy::MajorityPq), "anon-majority-pq"); cli_sorafs_exact_check!(eq => anonymity_policy_label(AnonymityPolicy::StrictPq), "anon-strict-pq"); });
 
-    #[test]
-    fn anonymity_policy_label_matches_expected_values() {
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::GuardPq),
-            "anon-guard-pq"
-        );
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::MajorityPq),
-            "anon-majority-pq"
-        );
-        assert_eq!(
-            anonymity_policy_label(AnonymityPolicy::StrictPq),
-            "anon-strict-pq"
-        );
-    }
-
-    #[test]
-    fn load_guard_directory_json_rejected() {
-        let mut file = NamedTempFile::new().expect("temp file");
-        let id_primary = "01".repeat(32);
-        let id_secondary = "02".repeat(32);
-        let pq_hex = "aa".repeat(ML_KEM_768_PUBLIC_LEN);
-        let json = format!(
-            r#"{{
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0071, "load_guard_directory_json_rejected", "sorafs.rs", 75, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "28a2f993fc3464f1d22a6febbc67e29918510cad513f2f79c8afd1c6387f02a2", "0c9951a7a9ffb73d13cd32ee964cdb2419e2f2671a53fc451302744390c1ad3e", 2 => { let mut file = NamedTempFile::new().expect("temp file"); let id_primary = "01".repeat(32); let id_secondary = "02".repeat(32); let pq_hex = "aa".repeat(ML_KEM_768_PUBLIC_LEN); let json = format!( r#"{{
   "relays": [
     {{
       "relay_id_hex": "{id_primary}",
@@ -20125,23 +18677,7 @@ mod tests {
     }}
   ]
 }}
-"#
-        );
-        write!(file, "{json}").expect("write guard directory");
-        let json_bytes = fs::read(file.path()).expect("read fixture");
-        let digest = hex::encode(compute_snapshot_digest(&json_bytes));
-        let err = load_guard_directory(file.path(), &digest, 1_734_000_000)
-            .expect_err("json format must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("failed to authenticate guard directory"),
-            "unexpected error message: {msg}"
-        );
-        assert!(
-            msg.contains("SRCv2"),
-            "error should mention the canonical SRCv2 Norito format: {msg}"
-        );
-    }
+"# ); write!(file, "{json}").expect("write guard directory"); let json_bytes = fs::read(file.path()).expect("read fixture"); let digest = hex::encode(compute_snapshot_digest(&json_bytes)); let err = load_guard_directory(file.path(), &digest, 1_734_000_000) .expect_err("json format must be rejected"); let msg = err.to_string(); cli_sorafs_exact_check!(bool => msg.contains("failed to authenticate guard directory"), "unexpected error message: {msg}"); cli_sorafs_exact_check!(bool => msg.contains("SRCv2"), "error should mention the canonical SRCv2 Norito format: {msg}"); });
 
     #[test]
     fn load_guard_directory_decodes_srcv2_bundle() {
@@ -20158,311 +18694,36 @@ mod tests {
         assert_eq!(descriptor.relay_id, [0x11; 32]);
         assert!(descriptor.is_pq_capable());
         assert!(descriptor.certificate().is_some());
-        assert_eq!(
-            descriptor.certificate_validity(),
-            directory.valid_after().zip(directory.valid_until())
-        );
+        cli_sorafs_exact_check!(eq => descriptor.certificate_validity(), directory.valid_after().zip(directory.valid_until()));
         assert_eq!(directory.valid_after(), Some(1_734_000_000));
         assert_eq!(directory.valid_until(), Some(1_734_086_400));
     }
 
-    #[test]
-    fn guard_directory_summary_reports_expected_counts() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let summary = inspect_guard_directory_bytes(&bytes).expect("inspect directory");
-        assert_eq!(summary.version, 2);
-        assert_eq!(summary.authentication, "structural_inspection_only");
-        assert_eq!(
-            summary.snapshot_digest_hex,
-            hex::encode(compute_snapshot_digest(&bytes))
-        );
-        assert_eq!(summary.issuer_count, 1);
-        assert_eq!(summary.relay_count, 1);
-        assert_eq!(summary.entry_guards, 1);
-        assert_eq!(summary.entry_guards_pq, 1);
-        assert_eq!(summary.exit_relays, 0);
-        assert_eq!(summary.dual_signed_relays, 1);
-        let expected_hash = "ab".repeat(32);
-        assert_eq!(
-            summary.directory_hash_hex.as_deref(),
-            Some(expected_hash.as_str())
-        );
-        assert!(summary.entry_guard_pq_ratio > 0.99);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0072, "guard_directory_summary_reports_expected_counts", "sorafs.rs", 77, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "107777a6a772732619d2df6ca2b2a1e134948a77455a5d8789fa3ed5fff5327c", "637cabb4be67b09f4191819e05f359411b1866d6056aff4b1d0c999005df8c02", 11 => { let bytes = sample_guard_directory_snapshot_bytes(); let summary = inspect_guard_directory_bytes(&bytes).expect("inspect directory"); assert_eq!(summary.version, 2); assert_eq!(summary.authentication, "structural_inspection_only"); cli_sorafs_exact_check!(eq => summary.snapshot_digest_hex, hex::encode(compute_snapshot_digest(&bytes))); assert_eq!(summary.issuer_count, 1); assert_eq!(summary.relay_count, 1); assert_eq!(summary.entry_guards, 1); assert_eq!(summary.entry_guards_pq, 1); assert_eq!(summary.exit_relays, 0); assert_eq!(summary.dual_signed_relays, 1); let expected_hash = "ab".repeat(32); cli_sorafs_exact_check!(eq => summary.directory_hash_hex.as_deref(), Some(expected_hash.as_str())); assert!(summary.entry_guard_pq_ratio > 0.99); });
 
-    #[test]
-    fn authenticated_directory_accepts_matching_snapshot_digest() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let expected = hex::encode(compute_snapshot_digest(&bytes));
-        let summary = authenticate_guard_directory_bytes(&bytes, &expected, 1_734_000_000)
-            .expect("digest and time should authenticate");
-        assert_eq!(summary.authentication, "authenticated");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0073, "authenticated_directory_accepts_matching_snapshot_digest", "sorafs.rs", 78, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fb46dffd522fd4063ba96cfec5c11e0ac868deed0eebf3be5310871b5703b217", "1c36d1d3cf241607ea468891c77965bb75ba12cc29c11628ea03a432a4dd54cd", 1 => { let bytes = sample_guard_directory_snapshot_bytes(); let expected = hex::encode(compute_snapshot_digest(&bytes)); let summary = authenticate_guard_directory_bytes(&bytes, &expected, 1_734_000_000) .expect("digest and time should authenticate"); assert_eq!(summary.authentication, "authenticated"); });
 
-    #[test]
-    fn authenticated_directory_rejects_mismatch_and_expiry() {
-        let bytes = sample_guard_directory_snapshot_bytes();
-        let mismatch = authenticate_guard_directory_bytes(&bytes, &"00".repeat(32), 1_734_000_000);
-        assert!(mismatch.is_err(), "snapshot digest mismatch should fail");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0074, "authenticated_directory_rejects_mismatch_and_expiry", "sorafs.rs", 79, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "44b57200bb64f9c04483b256b8a14508a3c4d3aedbc5f990eacdb426587575eb", "ab7b365a9955a2563d92e6d283c7cd83ab401538eb2a6f4d186b801545d1b8b3", 2 => { let bytes = sample_guard_directory_snapshot_bytes(); let mismatch = authenticate_guard_directory_bytes(&bytes, &"00".repeat(32), 1_734_000_000); assert!(mismatch.is_err(), "snapshot digest mismatch should fail"); let expected = hex::encode(compute_snapshot_digest(&bytes)); let expired = authenticate_guard_directory_bytes(&bytes, &expected, 1_734_086_400); assert!(expired.is_err(), "expired snapshot should fail"); });
 
-        let expected = hex::encode(compute_snapshot_digest(&bytes));
-        let expired = authenticate_guard_directory_bytes(&bytes, &expected, 1_734_086_400);
-        assert!(expired.is_err(), "expired snapshot should fail");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0075, "write_guard_directory_snapshot_honours_overwrite_flag", "sorafs.rs", 80, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "eb372a574468b7aab97b31681093c569d1d9a6f6284149cd9ce163e69c9cff80", "95a088c924a67bf6e4e9b79b1476ba69481b89d8b228cc8d41d30869d12c3255", 1 => { use tempfile::TempDir; let temp_dir = TempDir::new().expect("temp dir"); let path = temp_dir.path().join("snapshot.norito"); let bytes = sample_guard_directory_snapshot_bytes(); write_guard_directory_snapshot(&path, &bytes, false).expect("first write should succeed"); let second = write_guard_directory_snapshot(&path, &bytes, false); assert!(second.is_err(), "expected overwrite protection"); write_guard_directory_snapshot(&path, &bytes, true).expect("overwrite when allowed"); });
 
-    #[test]
-    fn write_guard_directory_snapshot_honours_overwrite_flag() {
-        use tempfile::TempDir;
-        let temp_dir = TempDir::new().expect("temp dir");
-        let path = temp_dir.path().join("snapshot.norito");
-        let bytes = sample_guard_directory_snapshot_bytes();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0076, "pin_list_with_prints_payload", "sorafs.rs", 81, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bf8393ca7225db3adea687d18a4514ea8346a9bb332bc7f5e51561a2983da5dd", "7a77a69611f8f5fd58ccffbd60c435703260c7c10275063ea53d651dc6fd1f60", 8 => { let block_hash = "11".repeat(32); let after_digest = "22".repeat(32); let args = PinListArgs { status: Some(PinStatusSelector::Approved), limit: Some(5), max_bytes: Some(4096), after_digest_hex: Some(after_digest.clone()), expected_finalized_height: Some(7), expected_finalized_block_hash_hex: Some(block_hash.clone()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.status, Some(PinStatusKindV1::Approved)); assert_eq!(filter.limit, Some(5)); assert_eq!(filter.max_bytes, Some(4096)); assert_eq!(filter.after_digest_hex, Some(after_digest.as_str())); assert_eq!(filter.finalized.expected_finalized_height, Some(7)); cli_sorafs_exact_check!(eq => filter.finalized.expected_finalized_block_hash_hex, Some(block_hash.as_str())); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "manifests": [ { "digest": "aa" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"manifests\"")); });
 
-        write_guard_directory_snapshot(&path, &bytes, false).expect("first write should succeed");
-        let second = write_guard_directory_snapshot(&path, &bytes, false);
-        assert!(second.is_err(), "expected overwrite protection");
-        write_guard_directory_snapshot(&path, &bytes, true).expect("overwrite when allowed");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0077, "pin_list_with_propagates_error_status", "sorafs.rs", 82, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "786a6cdbdabffa7d1f472420802ad153ec0b8781c85f5d705ca4111c76ca3e26", "1ed1cb57cd809ad33a1e2e9a88839c8f24b63c0bdb88026e4a090f0d6fc0ac59", 2 => { let args = PinListArgs { status: None, limit: None, max_bytes: None, after_digest_hex: None, expected_finalized_height: None, expected_finalized_block_hash_hex: None, }; let mut ctx = TestContext::new(); let result = args.run_with(&mut ctx, |_client, _| { Ok(Response::builder() .status(StatusCode::BAD_REQUEST) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "error": "bad request" }), )?) .unwrap()) }); assert!(result.is_err()); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn pin_list_with_prints_payload() {
-        let block_hash = "11".repeat(32);
-        let after_digest = "22".repeat(32);
-        let args = PinListArgs {
-            status: Some(PinStatusSelector::Approved),
-            limit: Some(5),
-            max_bytes: Some(4096),
-            after_digest_hex: Some(after_digest.clone()),
-            expected_finalized_height: Some(7),
-            expected_finalized_block_hash_hex: Some(block_hash.clone()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0078, "pin_show_with_handles_not_found", "sorafs.rs", 83, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1d7088a6546cc6b586d67c7874d334affb32b593e8b4580857c91c05c8743ffd", "c3d15aaee678f14dfb85e51252dd5fd11a369b151365a04b31b5168c323fd1c3", 2 => { let args = PinShowArgs { digest: "deadbeef".to_string(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, digest| { assert_eq!(digest, "deadbeef"); Ok(Response::builder() .status(StatusCode::NOT_FOUND) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "error": "missing" }), )?) .unwrap()) }) .expect("run should succeed for 404"); cli_sorafs_exact_check!(eq => ctx.printed, vec!["manifest `deadbeef` not found".to_string()]); });
 
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.status, Some(PinStatusKindV1::Approved));
-            assert_eq!(filter.limit, Some(5));
-            assert_eq!(filter.max_bytes, Some(4096));
-            assert_eq!(filter.after_digest_hex, Some(after_digest.as_str()));
-            assert_eq!(filter.finalized.expected_finalized_height, Some(7));
-            assert_eq!(
-                filter.finalized.expected_finalized_block_hash_hex,
-                Some(block_hash.as_str())
-            );
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "manifests": [ { "digest": "aa" } ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0079, "alias_list_with_prints_payload", "sorafs.rs", 84, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b3a5a8314ef407983bbb405168f1aaa99164b098c20bf7f8faa04544ecc925e1", "5aa3cf8f7cc21782043b90afad693a8107db6262802ada681c1514d765c44ea7", 5 => { let args = AliasListArgs { limit: Some(3), offset: Some(0), namespace: Some("docs".to_string()), manifest_digest: Some("aa".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(3)); assert_eq!(filter.namespace, Some("docs")); assert_eq!(filter.manifest_digest, Some("aa")); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "aliases": [ { "alias": "docs/latest", "digest": "aa" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"aliases\"")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"manifests\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0080, "replication_list_with_prints_payload", "sorafs.rs", 85, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "14b86de5ae4cc9d54df497a6b17c265675f1a055f6eea1f50404e75ec5dde153", "8b25120166e69afbb8dab5591d0f9b2fdea3a100ecaf3f0244fc5e4170750a12", 3 => { let args = ReplicationListArgs { limit: Some(2), offset: None, status: Some("completed".to_string()), manifest_digest: None, }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.status, Some("completed")); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "orders": [ { "id": "order1", "status": "completed" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"orders\"")); });
 
-    #[test]
-    fn pin_list_with_propagates_error_status() {
-        let args = PinListArgs {
-            status: None,
-            limit: None,
-            max_bytes: None,
-            after_digest_hex: None,
-            expected_finalized_height: None,
-            expected_finalized_block_hash_hex: None,
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0081, "transparency_cycles_list_prints_payload", "sorafs.rs", 86, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f91c7addb35f93d2f82002342cd4d181abc48b9f4f281b95aaffda62cfcfab44", "e6f9f258f51c9eb06f5decfe2bc371ab0d573276a5c06d568d7b6e5137c5f968", 3 => { let args = TransparencyCyclesListArgs { limit: Some(8) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(8)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "cycles": [ { "cycle_id_hex": "aa" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"cycles\"")); });
 
-        let result = args.run_with(&mut ctx, |_client, _| {
-            Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "error": "bad request" }),
-                )?)
-                .unwrap())
-        });
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0082, "transparency_cycles_get_normalizes_cycle_id", "sorafs.rs", 87, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7c7482a12ec6c1bd35acc4da19372ef8fedc874895fde4090ac0fff545ac0064", "3c1caecfd037d892ada7122249269d762d74598374023f806fa9c0346e465c6f", 4 => { let args = TransparencyCyclesGetArgs { cycle_id: format!(" 0x{} ", "AA".repeat(16)), limit: Some(3), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, cycle_id, filter| { assert_eq!(cycle_id, "aa".repeat(16)); assert_eq!(filter.limit, Some(3)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "cycle_id_hex": "aa" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"cycle_id_hex\"")); });
 
-        assert!(result.is_err());
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0083, "transparency_cycles_entry_normalizes_identifiers", "sorafs.rs", 88, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "be789b88afb1091244eb1cf76de122dac95269593e96ba1c1ff20d3288a60771", "95bd6bc1d86ba9b3abdaa9b6481e7cf7e96d05d4059684b34c7e9a53562e1dbe", 4 => { let args = TransparencyCyclesEntryArgs { cycle_id: format!(" 0x{} ", "AB".repeat(16)), entry_id: format!(" 0x{} ", "CD".repeat(16)), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, cycle_id, entry_id| { assert_eq!(cycle_id, "ab".repeat(16)); assert_eq!(entry_id, "cd".repeat(16)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "entry_id_hex": "bb" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"entry_id_hex\"")); });
 
-    #[test]
-    fn pin_show_with_handles_not_found() {
-        let args = PinShowArgs {
-            digest: "deadbeef".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, digest| {
-            assert_eq!(digest, "deadbeef");
-            Ok(Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "error": "missing" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed for 404");
-
-        assert_eq!(
-            ctx.printed,
-            vec!["manifest `deadbeef` not found".to_string()]
-        );
-    }
-
-    #[test]
-    fn alias_list_with_prints_payload() {
-        let args = AliasListArgs {
-            limit: Some(3),
-            offset: Some(0),
-            namespace: Some("docs".to_string()),
-            manifest_digest: Some("aa".to_string()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(3));
-            assert_eq!(filter.namespace, Some("docs"));
-            assert_eq!(filter.manifest_digest, Some("aa"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "aliases": [
-                        { "alias": "docs/latest", "digest": "aa" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"aliases\""));
-    }
-
-    #[test]
-    fn replication_list_with_prints_payload() {
-        let args = ReplicationListArgs {
-            limit: Some(2),
-            offset: None,
-            status: Some("completed".to_string()),
-            manifest_digest: None,
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.status, Some("completed"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "orders": [
-                        { "id": "order1", "status": "completed" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"orders\""));
-    }
-
-    #[test]
-    fn transparency_cycles_list_prints_payload() {
-        let args = TransparencyCyclesListArgs { limit: Some(8) };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(8));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "cycles": [
-                        { "cycle_id_hex": "aa" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"cycles\""));
-    }
-
-    #[test]
-    fn transparency_cycles_get_normalizes_cycle_id() {
-        let args = TransparencyCyclesGetArgs {
-            cycle_id: format!(" 0x{} ", "AA".repeat(16)),
-            limit: Some(3),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, cycle_id, filter| {
-            assert_eq!(cycle_id, "aa".repeat(16));
-            assert_eq!(filter.limit, Some(3));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "cycle_id_hex": "aa"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"cycle_id_hex\""));
-    }
-
-    #[test]
-    fn transparency_cycles_entry_normalizes_identifiers() {
-        let args = TransparencyCyclesEntryArgs {
-            cycle_id: format!(" 0x{} ", "AB".repeat(16)),
-            entry_id: format!(" 0x{} ", "CD".repeat(16)),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, cycle_id, entry_id| {
-            assert_eq!(cycle_id, "ab".repeat(16));
-            assert_eq!(entry_id, "cd".repeat(16));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "entry_id_hex": "bb"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"entry_id_hex\""));
-    }
-
-    #[test]
-    fn transparency_explorer_prints_payload() {
-        let args = TransparencyExplorerArgs { limit: Some(5) };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(5));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.transparency.explorer_snapshot.v1"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("explorer_snapshot"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0084, "transparency_explorer_prints_payload", "sorafs.rs", 89, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "dd6ac0704f9539394c55708ebab0966371d553d30aa4fd30b694a6d9f43a943f", "a16296442095befb38770805fed558e52adb38715a0c3c8f1de55aecf26771fa", 3 => { let args = TransparencyExplorerArgs { limit: Some(5) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(5)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.transparency.explorer_snapshot.v1" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("explorer_snapshot")); });
 
     fn transparency_explorer_canary_fixture_json(
         value: Value,
@@ -20481,13 +18742,7 @@ mod tests {
         let parsed = Url::parse(url).expect("canary URL should parse");
         let path = parsed.path();
         if path.ends_with("/v1/sorafs/transparency/explorer") {
-            assert_eq!(
-                parsed
-                    .query_pairs()
-                    .find(|(key, _)| key == "limit")
-                    .map(|(_, value)| value.into_owned()),
-                Some("6".to_string())
-            );
+            cli_sorafs_exact_check!(eq => parsed .query_pairs() .find(|(key, _)| key == "limit") .map(|(_, value)| value.into_owned()), Some("6".to_string()));
             let value = if include_private_key {
                 norito::json!({
                     "schema": "sorafs.transparency.explorer_snapshot.v1",
@@ -20516,13 +18771,7 @@ mod tests {
             });
         }
         if path.ends_with("/v1/sorafs/transparency/tokens") {
-            assert_eq!(
-                parsed
-                    .query_pairs()
-                    .find(|(key, _)| key == "limit")
-                    .map(|(_, value)| value.into_owned()),
-                Some("6".to_string())
-            );
+            cli_sorafs_exact_check!(eq => parsed .query_pairs() .find(|(key, _)| key == "limit") .map(|(_, value)| value.into_owned()), Some("6".to_string()));
             return transparency_explorer_canary_fixture_json(norito::json!({
                 "schema": "sorafs.transparency.proof_token_issuances.v1",
                 "payload_bytes_included": false,
@@ -20533,100 +18782,9 @@ mod tests {
         panic!("unexpected transparency explorer canary route: {url}");
     }
 
-    #[test]
-    fn transparency_explorer_canary_builds_payload_free_evidence() {
-        let out_dir = TempDir::new().expect("canary evidence dir");
-        let out = out_dir.path().join("nested/evidence.json");
-        let args = TransparencyExplorerCanaryArgs {
-            torii_url: Some(" https://torii.test/root ".to_string()),
-            limit: Some(6),
-            timeout_secs: 1,
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        let mut requested = Vec::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0085, "transparency_explorer_canary_builds_payload_free_evidence", "sorafs.rs", 90, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d8e5039264ccebb2f47c77b54ea633598e157d8b5be49a1cb7c31bf310999103", "c6fcceb24dee9e0cfe82bfc37a8880e90d1af55106e1e0b4a3c301fa913b931b", 14 => { let out_dir = TempDir::new().expect("canary evidence dir"); let out = out_dir.path().join("nested/evidence.json"); let args = TransparencyExplorerCanaryArgs { torii_url: Some(" https://torii.test/root ".to_string()), limit: Some(6), timeout_secs: 1, out: Some(out.clone()), }; let mut ctx = TestContext::new(); let mut requested = Vec::new(); args.run_with_fetch(&mut ctx, |url| { requested.push(url.to_string()); transparency_explorer_canary_fixture_response(url, false) }) .expect("transparency explorer canary should render evidence"); assert_eq!(requested.len(), 3); assert_eq!(ctx.printed.len(), 1); assert!(!ctx.printed[0].contains("proof_token_digest_key")); let value: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.transparency.explorer_canary.v1")); assert_eq!(value.get("status").and_then(Value::as_str), Some("passed")); assert_eq!(value.get("limit").and_then(Value::as_u64), Some(6)); assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(3)); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value .get("private_digest_keys_included") .and_then(Value::as_bool), Some(false)); let routes = value .get("routes") .and_then(Value::as_array) .expect("canary routes"); cli_sorafs_exact_check!(bool => routes .iter() .any(|route| route.get("name").and_then(Value::as_str) == Some("browser_ui"))); cli_sorafs_exact_check!(bool => routes .iter() .any(|route| route.get("name").and_then(Value::as_str) == Some("proof_token_issuance_index"))); let explorer = routes .iter() .find(|route| route.get("name").and_then(Value::as_str) == Some("explorer_snapshot")) .expect("explorer route evidence"); let explorer_url = explorer .get("url") .and_then(Value::as_str) .expect("explorer URL"); assert!(explorer_url.contains("/root/v1/sorafs/transparency/explorer")); assert!(explorer_url.contains("limit=6")); let written: Value = norito::json::from_slice(&fs::read(out).expect("written canary evidence")) .expect("written evidence JSON"); cli_sorafs_exact_check!(eq => written.get("schema").and_then(Value::as_str), Some("sorafs.transparency.explorer_canary.v1")); });
 
-        args.run_with_fetch(&mut ctx, |url| {
-            requested.push(url.to_string());
-            transparency_explorer_canary_fixture_response(url, false)
-        })
-        .expect("transparency explorer canary should render evidence");
-
-        assert_eq!(requested.len(), 3);
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(!ctx.printed[0].contains("proof_token_digest_key"));
-        let value: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.explorer_canary.v1")
-        );
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("passed"));
-        assert_eq!(value.get("limit").and_then(Value::as_u64), Some(6));
-        assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(3));
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value
-                .get("private_digest_keys_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        let routes = value
-            .get("routes")
-            .and_then(Value::as_array)
-            .expect("canary routes");
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.get("name").and_then(Value::as_str) == Some("browser_ui"))
-        );
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.get("name").and_then(Value::as_str)
-                    == Some("proof_token_issuance_index"))
-        );
-        let explorer = routes
-            .iter()
-            .find(|route| route.get("name").and_then(Value::as_str) == Some("explorer_snapshot"))
-            .expect("explorer route evidence");
-        let explorer_url = explorer
-            .get("url")
-            .and_then(Value::as_str)
-            .expect("explorer URL");
-        assert!(explorer_url.contains("/root/v1/sorafs/transparency/explorer"));
-        assert!(explorer_url.contains("limit=6"));
-
-        let written: Value =
-            norito::json::from_slice(&fs::read(out).expect("written canary evidence"))
-                .expect("written evidence JSON");
-        assert_eq!(
-            written.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.explorer_canary.v1")
-        );
-    }
-
-    #[test]
-    fn transparency_explorer_canary_rejects_private_digest_keys() {
-        let args = TransparencyExplorerCanaryArgs {
-            torii_url: Some("https://torii.test/root".to_string()),
-            limit: Some(6),
-            timeout_secs: 1,
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with_fetch(&mut ctx, |url| {
-                transparency_explorer_canary_fixture_response(url, true)
-            })
-            .expect_err("transparency explorer canary must reject private digest keys");
-
-        assert!(err.to_string().contains("digest-key"));
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0086, "transparency_explorer_canary_rejects_private_digest_keys", "sorafs.rs", 91, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b508b818d3f0afffeadd05ded0bdb9ba492cb092321ba713fe74d229e0413cf2", "360df96dbd5bcf6cdd0360dc0a1e80d856fb93992caefb2acc148ce584d7eb62", 2 => { let args = TransparencyExplorerCanaryArgs { torii_url: Some("https://torii.test/root".to_string()), limit: Some(6), timeout_secs: 1, out: None, }; let mut ctx = TestContext::new(); let err = args .run_with_fetch(&mut ctx, |url| { transparency_explorer_canary_fixture_response(url, true) }) .expect_err("transparency explorer canary must reject private digest keys"); assert!(err.to_string().contains("digest-key")); assert!(ctx.printed.is_empty()); });
 
     fn transparency_publication_canary_fixture_response(
         url: &str,
@@ -20641,13 +18799,7 @@ mod tests {
             });
         }
         let parsed = Url::parse(url).expect("publication canary URL should parse");
-        assert_eq!(
-            parsed
-                .query_pairs()
-                .find(|(key, _)| key == "limit")
-                .map(|(_, value)| value.into_owned()),
-            Some("3".to_string())
-        );
+        cli_sorafs_exact_check!(eq => parsed .query_pairs() .find(|(key, _)| key == "limit") .map(|(_, value)| value.into_owned()), Some("3".to_string()));
         let path = parsed.path();
         let cycle_id = "11".repeat(16);
         let publisher_labels = if include_publisher_identity {
@@ -20709,103 +18861,9 @@ mod tests {
         panic!("unexpected transparency publication canary route: {url}");
     }
 
-    #[test]
-    fn transparency_publication_canary_builds_payload_free_evidence() {
-        let out_dir = TempDir::new().expect("publication canary evidence dir");
-        let out = out_dir.path().join("nested/evidence.json");
-        let cycle_id = "11".repeat(16);
-        let args = TransparencyPublicationCanaryArgs {
-            torii_url: Some(" https://torii.test/root ".to_string()),
-            cycle_ids: vec![cycle_id],
-            limit: Some(3),
-            timeout_secs: 1,
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        let mut requested = Vec::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0087, "transparency_publication_canary_builds_payload_free_evidence", "sorafs.rs", 92, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f1d2994516b82c9274734c02654d948e78ff8bcc0b54ba585faa179cdfb96c08", "238f2a32686e72a8232aa4900a2ac452f9d6f59e33e582b219565ae257653429", 12 => { let out_dir = TempDir::new().expect("publication canary evidence dir"); let out = out_dir.path().join("nested/evidence.json"); let cycle_id = "11".repeat(16); let args = TransparencyPublicationCanaryArgs { torii_url: Some(" https://torii.test/root ".to_string()), cycle_ids: vec![cycle_id], limit: Some(3), timeout_secs: 1, out: Some(out.clone()), }; let mut ctx = TestContext::new(); let mut requested = Vec::new(); args.run_with_fetch(&mut ctx, |url| { requested.push(url.to_string()); transparency_publication_canary_fixture_response(url, true, StatusCode::OK) }) .expect("publication canary should render evidence"); assert_eq!(requested.len(), 2); assert_eq!(ctx.printed.len(), 1); assert!(!ctx.printed[0].contains("manifest-must-not-leak")); let value: Value = norito::json::from_str(&ctx.printed[0]).expect("publication canary evidence JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.transparency.publication_canary.v1")); assert_eq!(value.get("status").and_then(Value::as_str), Some("passed")); assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => value.get("passed_route_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => value .get("cycle_detail_probe_count") .and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => value .get("publication_bodies_included") .and_then(Value::as_bool), Some(false)); let routes = value .get("routes") .and_then(Value::as_array) .expect("publication canary routes"); cli_sorafs_exact_check!(bool => routes.iter().all(|route| { route .get("anchor_metadata_present") .and_then(Value::as_bool) == Some(true) })); cli_sorafs_exact_check!(bool => routes.iter().all(|route| { route .get("publisher_identity_present") .and_then(Value::as_bool) == Some(true) })); let written: Value = norito::json::from_slice(&fs::read(out).expect("written publication canary evidence")) .expect("written evidence JSON"); cli_sorafs_exact_check!(eq => written.get("schema").and_then(Value::as_str), Some("sorafs.transparency.publication_canary.v1")); });
 
-        args.run_with_fetch(&mut ctx, |url| {
-            requested.push(url.to_string());
-            transparency_publication_canary_fixture_response(url, true, StatusCode::OK)
-        })
-        .expect("publication canary should render evidence");
-
-        assert_eq!(requested.len(), 2);
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(!ctx.printed[0].contains("manifest-must-not-leak"));
-        let value: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("publication canary evidence JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.publication_canary.v1")
-        );
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("passed"));
-        assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            value.get("passed_route_count").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            value
-                .get("cycle_detail_probe_count")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            value
-                .get("publication_bodies_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        let routes = value
-            .get("routes")
-            .and_then(Value::as_array)
-            .expect("publication canary routes");
-        assert!(routes.iter().all(|route| {
-            route
-                .get("anchor_metadata_present")
-                .and_then(Value::as_bool)
-                == Some(true)
-        }));
-        assert!(routes.iter().all(|route| {
-            route
-                .get("publisher_identity_present")
-                .and_then(Value::as_bool)
-                == Some(true)
-        }));
-
-        let written: Value =
-            norito::json::from_slice(&fs::read(out).expect("written publication canary evidence"))
-                .expect("written evidence JSON");
-        assert_eq!(
-            written.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.publication_canary.v1")
-        );
-    }
-
-    #[test]
-    fn transparency_publication_canary_rejects_malformed_cycle_id_before_fetch() {
-        let args = TransparencyPublicationCanaryArgs {
-            torii_url: Some("https://torii.test/root".to_string()),
-            cycle_ids: vec!["not-a-cycle-id".to_string()],
-            limit: Some(3),
-            timeout_secs: 1,
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with_fetch(&mut ctx, |_url| {
-                panic!("malformed cycle id must fail before HTTP fetch")
-            })
-            .expect_err("malformed cycle id must be rejected");
-
-        assert!(
-            err.to_string()
-                .contains("--cycle-id must be a 16-byte hex string")
-        );
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0088, "transparency_publication_canary_rejects_malformed_cycle_id_before_fetch", "sorafs.rs", 93, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "15582caa641c6f8291e6aa675f751d3177cf0e4404a5a2abae6a4a1ebfa7c2ce", "4b8818aa9422626016bb534be3caf5e7c10ea18adedbdedd979e623dd256d0f6", 2 => { let args = TransparencyPublicationCanaryArgs { torii_url: Some("https://torii.test/root".to_string()), cycle_ids: vec!["not-a-cycle-id".to_string()], limit: Some(3), timeout_secs: 1, out: None, }; let mut ctx = TestContext::new(); let err = args .run_with_fetch(&mut ctx, |_url| { panic!("malformed cycle id must fail before HTTP fetch") }) .expect_err("malformed cycle id must be rejected"); cli_sorafs_exact_check!(bool => err.to_string() .contains("--cycle-id must be a 16-byte hex string")); assert!(ctx.printed.is_empty()); });
 
     #[test]
     fn transparency_publication_canary_fails_missing_publisher_identity() {
@@ -20826,515 +18884,31 @@ mod tests {
         let value: Value =
             norito::json::from_str(&ctx.printed[0]).expect("publication canary evidence JSON");
         assert_eq!(value.get("status").and_then(Value::as_str), Some("failed"));
-        assert_eq!(
-            value.get("passed_route_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            value
-                .get("routes")
-                .and_then(Value::as_array)
-                .expect("routes")
-                .iter()
-                .all(|route| route
-                    .get("publisher_identity_present")
-                    .and_then(Value::as_bool)
-                    == Some(false))
-        );
+        cli_sorafs_exact_check!(eq => value.get("passed_route_count").and_then(Value::as_u64), Some(0));
+        cli_sorafs_exact_check!(bool => value .get("routes") .and_then(Value::as_array) .expect("routes") .iter() .all(|route| route .get("publisher_identity_present") .and_then(Value::as_bool) == Some(false)));
     }
 
-    #[test]
-    fn transparency_publication_canary_records_http_failure_without_body() {
-        let args = TransparencyPublicationCanaryArgs {
-            torii_url: Some("https://torii.test/root".to_string()),
-            cycle_ids: Vec::new(),
-            limit: Some(3),
-            timeout_secs: 1,
-            out: None,
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0089, "transparency_publication_canary_records_http_failure_without_body", "sorafs.rs", 95, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "27b2c0fcfa6d6624abf29fdea52aede5c06eda0a96c4b5db32efa7e130d4f5fe", "a227a4e33c2e5bdc17019cfdf2c94f0cf37088585a59a66aec0fe9a2441a6caf", 4 => { let args = TransparencyPublicationCanaryArgs { torii_url: Some("https://torii.test/root".to_string()), cycle_ids: Vec::new(), limit: Some(3), timeout_secs: 1, out: None, }; let mut ctx = TestContext::new(); args.run_with_fetch(&mut ctx, |url| { transparency_publication_canary_fixture_response(url, true, StatusCode::BAD_GATEWAY) }) .expect("HTTP failure should still emit canary evidence"); assert_eq!(ctx.printed.len(), 1); assert!(!ctx.printed[0].contains("publication route unavailable")); let value: Value = norito::json::from_str(&ctx.printed[0]).expect("publication canary evidence JSON"); assert_eq!(value.get("status").and_then(Value::as_str), Some("failed")); cli_sorafs_exact_check!(eq => value.get("passed_route_count").and_then(Value::as_u64), Some(0)); });
 
-        args.run_with_fetch(&mut ctx, |url| {
-            transparency_publication_canary_fixture_response(url, true, StatusCode::BAD_GATEWAY)
-        })
-        .expect("HTTP failure should still emit canary evidence");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0090, "transparency_tokens_prints_payload", "sorafs.rs", 96, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "dfad135b3a2bf7dc7e50a116d680495d311799815fcd3dc45ca089ede18c7371", "e014da606de118e6d88c8653aa3aaabc51627dfa510d9625bd8fc53f6bd9b20a", 3 => { let args = TransparencyTokensArgs { limit: Some(7) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(7)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "entries": [ { "payload_kind": "proof_token_issuance" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"proof_token_issuance\"")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(!ctx.printed[0].contains("publication route unavailable"));
-        let value: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("publication canary evidence JSON");
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("failed"));
-        assert_eq!(
-            value.get("passed_route_count").and_then(Value::as_u64),
-            Some(0)
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0091, "transparency_token_issuance_submit_reads_json_payload", "sorafs.rs", 97, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "4f410aa77b7179f5f1a88c9c95c5aa7aa992d4a7828706efbdd3c3df08a7c360", "f8c42788a98c3b6897230389af4229d256af31dd1beb1a8f32483a8d0f32e431", 4 => { let file = write_json_file(&norito::json!({ "token_b64": "proof-token-frame", "signer_key_hex": ("a1".repeat(32)), "evidence_digest_hex": ("b2".repeat(32)), "policy_digest_hex": ("c3".repeat(32)), "metadata": [ { "key": "producer", "value": "gateway-a" } ] })); let args = TransparencyTokenIssuanceSubmitArgs { payload: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); cli_sorafs_exact_check!(eq => value.get("token_b64").and_then(Value::as_str), Some("proof-token-frame")); cli_sorafs_exact_check!(eq => value.get("signer_key_hex").and_then(Value::as_str), Some("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.transparency.proof_token_issuance.ingest.v1" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("proof_token_issuance")); });
 
-    #[test]
-    fn transparency_tokens_prints_payload() {
-        let args = TransparencyTokensArgs { limit: Some(7) };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0092, "transparency_token_issuance_canary_writes_payload_free_evidence", "sorafs.rs", 98, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1aaabc918a1baff1cfcf05a32ea3e69d9a109a303bfc71c9776f026be5ef621f", "97a6abd39b26cdfa875fdbc95b3e1368240c0640610553120c1edb9302884c5c", 14 => { let issuance_file = write_json_file(&norito::json!({ "token_b64": "proof-token-frame-must-not-leak", "signer_key_hex": ("a1".repeat(32)), "evidence_digest_hex": ("b2".repeat(32)), "policy_digest_hex": ("c3".repeat(32)), "metadata": [ { "key": "producer", "value": "gateway-a" } ] })); let out_dir = TempDir::new().expect("proof-token issuance canary evidence dir"); let out = out_dir.path().join("nested/evidence.json"); let args = TransparencyTokenIssuanceCanaryArgs { issuances: vec![issuance_file.path().to_path_buf()], out: Some(out.clone()), }; let mut ctx = TestContext::new(); let mut submitted = 0_usize; args.run_with(&mut ctx, |_client, payload| { submitted += 1; let value: Value = norito::json::from_slice(payload).expect("issuance payload JSON"); cli_sorafs_exact_check!(eq => value.get("token_b64").and_then(Value::as_str), Some("proof-token-frame-must-not-leak")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.transparency.proof_token_issuance.ingest.v1", "token_id_hex": "token-id-must-not-leak" }))?) .unwrap()) }) .expect("proof-token issuance canary should succeed"); assert_eq!(submitted, 1); assert!(out.exists(), "canary evidence should be written"); assert_eq!(ctx.printed.len(), 1); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("schema").and_then(Value::as_str), Some("sorafs.transparency.proof_token_issuance.canary.v1")); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("passed")); assert_eq!(evidence.get("probe_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => evidence.get("passed_probe_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => evidence.get("issuance_probe_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => evidence .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => evidence .get("proof_token_frames_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => evidence .get("response_bodies_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("proof-token-frame-must-not-leak"), "canary evidence must not include proof-token frames"); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("token-id-must-not-leak"), "canary evidence must not archive response bodies"); });
 
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(7));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "entries": [
-                        { "payload_kind": "proof_token_issuance" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0093, "transparency_token_issuance_canary_records_failed_probe_without_body", "sorafs.rs", 99, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ac920de9d4d8503f61e009f74736d6961ad0665c07374dec1cc6c09bbac1b35f", "863bb443d37c1034dd40ffdc25bacbb30cacf0bbc4a3997731ed718d2f52b49f", 4 => { let issuance_file = write_json_file(&norito::json!({ "token_b64": "proof-token-frame-must-not-leak", "signer_key_hex": ("a1".repeat(32)), "evidence_digest_hex": ("b2".repeat(32)), "policy_digest_hex": ("c3".repeat(32)), })); let args = TransparencyTokenIssuanceCanaryArgs { issuances: vec![issuance_file.path().to_path_buf()], out: None, }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, _payload| { Ok(Response::builder() .status(StatusCode::BAD_GATEWAY) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "error": "proof-token producer unavailable" }))?) .unwrap()) }) .expect("failed probe should still emit canary evidence"); assert_eq!(ctx.printed.len(), 1); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("failed")); cli_sorafs_exact_check!(eq => evidence.get("passed_probe_count").and_then(Value::as_u64), Some(0)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("proof-token producer unavailable"), "canary evidence must not archive response bodies"); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"proof_token_issuance\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0094, "transparency_token_issuance_canary_rejects_empty_payload_list", "sorafs.rs", 100, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8d15c4bc2557d4e30bab43884d899f2ccefb27ec8a93e34962d79fbeed25ba25", "10b6f4fe3dd9b655bd1786ef5eb913195f089d55cca3d68af0a7d5de2d7c4bcf", 2 => { let args = TransparencyTokenIssuanceCanaryArgs { issuances: Vec::new(), out: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("missing issuance payloads must be rejected"); assert!(err.to_string().contains("at least one --issuance")); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn transparency_token_issuance_submit_reads_json_payload() {
-        let file = write_json_file(&norito::json!({
-            "token_b64": "proof-token-frame",
-            "signer_key_hex": ("a1".repeat(32)),
-            "evidence_digest_hex": ("b2".repeat(32)),
-            "policy_digest_hex": ("c3".repeat(32)),
-            "metadata": [
-                { "key": "producer", "value": "gateway-a" }
-            ]
-        }));
-        let args = TransparencyTokenIssuanceSubmitArgs {
-            payload: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0095, "transparency_privacy_aggregate_source_event_reads_json_payload", "sorafs.rs", 101, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5cac7bb5761224c0fc745e4fc564a3509a2df655e6bbef0dd648491589565b4d", "437b1073c7105144bcf46bffec3a836d2abd1371bc22f51d30364f8c70b2ba19", 4 => { let mut file = NamedTempFile::new().expect("privacy aggregate source-event file"); file.write_all( &norito::json::to_vec(&norito::json!({ "event_id": "privacy-event-1", "occurred_at_unix": 1_800_000_500_u64, "population_label": "moderation.global", "metrics": [ { "key": "quarantined", "value": 3_u64 } ], "policy_digest_hex": ("a1".repeat(32)), })) .expect("serialize privacy aggregate source-event JSON"), ) .expect("write privacy aggregate source-event JSON"); let args = TransparencyPrivacyAggregateSourceEventArgs { payload: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); cli_sorafs_exact_check!(eq => value.get("event_id").and_then(Value::as_str), Some("privacy-event-1")); cli_sorafs_exact_check!(eq => value.get("population_label").and_then(Value::as_str), Some("moderation.global")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "accepted" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"accepted\"")); });
 
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(
-                value.get("token_b64").and_then(Value::as_str),
-                Some("proof-token-frame")
-            );
-            assert_eq!(
-                value.get("signer_key_hex").and_then(Value::as_str),
-                Some("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
-            );
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.transparency.proof_token_issuance.ingest.v1"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0096, "transparency_privacy_aggregate_publish_due_reads_json_payload", "sorafs.rs", 102, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e5d41652024d9bd513cab548e5192986c5effb100e9ad821702bfb76a96d9389", "e30dad5d5fcbfdc22463afd9501b9a81329e5d65170e8bf0d6c244a3fea3d2ad", 4 => { let mut file = NamedTempFile::new().expect("privacy aggregate publish-due file"); file.write_all( &norito::json::to_vec(&norito::json!({ "now_unix": 1_800_000_800_u64, "previous_block_hash_hex": ("d4".repeat(32)), })) .expect("serialize privacy aggregate publish-due JSON"), ) .expect("write privacy aggregate publish-due JSON"); let args = TransparencyPrivacyAggregatePublishDueArgs { payload: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); cli_sorafs_exact_check!(eq => value.get("previous_block_hash_hex").and_then(Value::as_str), Some("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4")); assert!(value.get("cycle_prf_output_hex").is_none()); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "published" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"published\"")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("proof_token_issuance"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0097, "transparency_privacy_aggregate_commands_reject_empty_payloads", "sorafs.rs", 103, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c579bfd11556026672080a06d3bbf6f14dbe298ab38fd2d6f7ba5d91506bb2fa", "ffb0b8892e6363dca571fe446b7d46b5f31af2338b6c2749008bb8f34359a677", 3 => { let file = NamedTempFile::new().expect("empty privacy aggregate file"); let mut ctx = TestContext::new(); let source_args = TransparencyPrivacyAggregateSourceEventArgs { payload: file.path().to_path_buf(), }; let err = source_args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("empty source-event payload must be rejected"); assert!(err.to_string().contains("source-event payload")); let publish_args = TransparencyPrivacyAggregatePublishDueArgs { payload: file.path().to_path_buf(), }; let err = publish_args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("empty publish-due payload must be rejected"); assert!(err.to_string().contains("publish-due payload")); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn transparency_token_issuance_canary_writes_payload_free_evidence() {
-        let issuance_file = write_json_file(&norito::json!({
-            "token_b64": "proof-token-frame-must-not-leak",
-            "signer_key_hex": ("a1".repeat(32)),
-            "evidence_digest_hex": ("b2".repeat(32)),
-            "policy_digest_hex": ("c3".repeat(32)),
-            "metadata": [
-                { "key": "producer", "value": "gateway-a" }
-            ]
-        }));
-        let out_dir = TempDir::new().expect("proof-token issuance canary evidence dir");
-        let out = out_dir.path().join("nested/evidence.json");
-        let args = TransparencyTokenIssuanceCanaryArgs {
-            issuances: vec![issuance_file.path().to_path_buf()],
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        let mut submitted = 0_usize;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0098, "transparency_privacy_aggregate_canary_writes_payload_free_evidence", "sorafs.rs", 104, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "963c5d0f5d65b4460085a7a6896fc895b8275e2a4f4974bc8a9b07aebf74db08", "e08413b0a32f54870b388ced649b627f6d738f9b055e6756b3da43685c0c4678", 15 => { let source_file = write_json_file(&norito::json!({ "event_id": "privacy-event-1", "occurred_at_unix": 1_800_000_500_u64, "population_label": "moderation.global", "subject_digest_hex": ("b2".repeat(32)), "metrics": [ { "key": "quarantined", "value": 3_u64, "unit": "count" } ], "policy_digest_hex": ("a1".repeat(32)), })); let publish_file = write_json_file(&norito::json!({ "now_unix": 1_800_000_800_u64, "previous_block_hash_hex": ("d4".repeat(32)), })); let out_dir = TempDir::new().expect("privacy aggregate canary evidence dir"); let out = out_dir.path().join("nested/evidence.json"); let args = TransparencyPrivacyAggregateCanaryArgs { source_events: vec![source_file.path().to_path_buf()], publish_due: vec![publish_file.path().to_path_buf()], out: Some(out.clone()), }; let mut ctx = TestContext::new(); let mut submitted_source = 0_usize; let mut submitted_publish = 0_usize; args.run_with( &mut ctx, |_client, payload| { submitted_source += 1; let value: Value = norito::json::from_slice(payload).expect("source payload JSON"); cli_sorafs_exact_check!(eq => value.get("event_id").and_then(Value::as_str), Some("privacy-event-1")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "status": "accepted", "event_id": "privacy-event-1" }))?) .unwrap()) }, |_client, payload| { submitted_publish += 1; let value: Value = norito::json::from_slice(payload).expect("publish payload JSON"); cli_sorafs_exact_check!(eq => value.get("previous_block_hash_hex").and_then(Value::as_str), Some("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4")); assert!(value.get("cycle_prf_output_hex").is_none()); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "status": "published", "cycle_id_hex": "aa" }))?) .unwrap()) }, ) .expect("privacy aggregate canary should succeed"); assert_eq!(submitted_source, 1); assert_eq!(submitted_publish, 1); assert!(out.exists(), "canary evidence should be written"); assert_eq!(ctx.printed.len(), 1); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("schema").and_then(Value::as_str), Some("sorafs.transparency.privacy_aggregate.canary.v1")); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("passed")); assert_eq!(evidence.get("probe_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => evidence.get("passed_probe_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => evidence .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => evidence .get("raw_metric_values_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("\"metrics\""), "canary evidence must not include raw metric arrays"); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("\"quarantined\""), "canary evidence must not include raw metric names"); });
 
-        args.run_with(&mut ctx, |_client, payload| {
-            submitted += 1;
-            let value: Value = norito::json::from_slice(payload).expect("issuance payload JSON");
-            assert_eq!(
-                value.get("token_b64").and_then(Value::as_str),
-                Some("proof-token-frame-must-not-leak")
-            );
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.transparency.proof_token_issuance.ingest.v1",
-                    "token_id_hex": "token-id-must-not-leak"
-                }))?)
-                .unwrap())
-        })
-        .expect("proof-token issuance canary should succeed");
-
-        assert_eq!(submitted, 1);
-        assert!(out.exists(), "canary evidence should be written");
-        assert_eq!(ctx.printed.len(), 1);
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.proof_token_issuance.canary.v1")
-        );
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("passed")
-        );
-        assert_eq!(evidence.get("probe_count").and_then(Value::as_u64), Some(1));
-        assert_eq!(
-            evidence.get("passed_probe_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            evidence.get("issuance_probe_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            evidence
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            evidence
-                .get("proof_token_frames_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            evidence
-                .get("response_bodies_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("proof-token-frame-must-not-leak"),
-            "canary evidence must not include proof-token frames"
-        );
-        assert!(
-            !ctx.printed[0].contains("token-id-must-not-leak"),
-            "canary evidence must not archive response bodies"
-        );
-    }
-
-    #[test]
-    fn transparency_token_issuance_canary_records_failed_probe_without_body() {
-        let issuance_file = write_json_file(&norito::json!({
-            "token_b64": "proof-token-frame-must-not-leak",
-            "signer_key_hex": ("a1".repeat(32)),
-            "evidence_digest_hex": ("b2".repeat(32)),
-            "policy_digest_hex": ("c3".repeat(32)),
-        }));
-        let args = TransparencyTokenIssuanceCanaryArgs {
-            issuances: vec![issuance_file.path().to_path_buf()],
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, _payload| {
-            Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "error": "proof-token producer unavailable"
-                }))?)
-                .unwrap())
-        })
-        .expect("failed probe should still emit canary evidence");
-
-        assert_eq!(ctx.printed.len(), 1);
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            evidence.get("passed_probe_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            !ctx.printed[0].contains("proof-token producer unavailable"),
-            "canary evidence must not archive response bodies"
-        );
-    }
-
-    #[test]
-    fn transparency_token_issuance_canary_rejects_empty_payload_list() {
-        let args = TransparencyTokenIssuanceCanaryArgs {
-            issuances: Vec::new(),
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("missing issuance payloads must be rejected");
-        assert!(err.to_string().contains("at least one --issuance"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn transparency_privacy_aggregate_source_event_reads_json_payload() {
-        let mut file = NamedTempFile::new().expect("privacy aggregate source-event file");
-        file.write_all(
-            &norito::json::to_vec(&norito::json!({
-                "event_id": "privacy-event-1",
-                "occurred_at_unix": 1_800_000_500_u64,
-                "population_label": "moderation.global",
-                "metrics": [
-                    { "key": "quarantined", "value": 3_u64 }
-                ],
-                "policy_digest_hex": ("a1".repeat(32)),
-            }))
-            .expect("serialize privacy aggregate source-event JSON"),
-        )
-        .expect("write privacy aggregate source-event JSON");
-        let args = TransparencyPrivacyAggregateSourceEventArgs {
-            payload: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(
-                value.get("event_id").and_then(Value::as_str),
-                Some("privacy-event-1")
-            );
-            assert_eq!(
-                value.get("population_label").and_then(Value::as_str),
-                Some("moderation.global")
-            );
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "accepted" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"accepted\""));
-    }
-
-    #[test]
-    fn transparency_privacy_aggregate_publish_due_reads_json_payload() {
-        let mut file = NamedTempFile::new().expect("privacy aggregate publish-due file");
-        file.write_all(
-            &norito::json::to_vec(&norito::json!({
-                "now_unix": 1_800_000_800_u64,
-                "previous_block_hash_hex": ("d4".repeat(32)),
-            }))
-            .expect("serialize privacy aggregate publish-due JSON"),
-        )
-        .expect("write privacy aggregate publish-due JSON");
-        let args = TransparencyPrivacyAggregatePublishDueArgs {
-            payload: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(
-                value.get("previous_block_hash_hex").and_then(Value::as_str),
-                Some("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4")
-            );
-            assert!(value.get("cycle_prf_output_hex").is_none());
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "published" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"published\""));
-    }
-
-    #[test]
-    fn transparency_privacy_aggregate_commands_reject_empty_payloads() {
-        let file = NamedTempFile::new().expect("empty privacy aggregate file");
-        let mut ctx = TestContext::new();
-
-        let source_args = TransparencyPrivacyAggregateSourceEventArgs {
-            payload: file.path().to_path_buf(),
-        };
-        let err = source_args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("empty source-event payload must be rejected");
-        assert!(err.to_string().contains("source-event payload"));
-
-        let publish_args = TransparencyPrivacyAggregatePublishDueArgs {
-            payload: file.path().to_path_buf(),
-        };
-        let err = publish_args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("empty publish-due payload must be rejected");
-        assert!(err.to_string().contains("publish-due payload"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn transparency_privacy_aggregate_canary_writes_payload_free_evidence() {
-        let source_file = write_json_file(&norito::json!({
-            "event_id": "privacy-event-1",
-            "occurred_at_unix": 1_800_000_500_u64,
-            "population_label": "moderation.global",
-            "subject_digest_hex": ("b2".repeat(32)),
-            "metrics": [
-                { "key": "quarantined", "value": 3_u64, "unit": "count" }
-            ],
-            "policy_digest_hex": ("a1".repeat(32)),
-        }));
-        let publish_file = write_json_file(&norito::json!({
-            "now_unix": 1_800_000_800_u64,
-            "previous_block_hash_hex": ("d4".repeat(32)),
-        }));
-        let out_dir = TempDir::new().expect("privacy aggregate canary evidence dir");
-        let out = out_dir.path().join("nested/evidence.json");
-        let args = TransparencyPrivacyAggregateCanaryArgs {
-            source_events: vec![source_file.path().to_path_buf()],
-            publish_due: vec![publish_file.path().to_path_buf()],
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        let mut submitted_source = 0_usize;
-        let mut submitted_publish = 0_usize;
-
-        args.run_with(
-            &mut ctx,
-            |_client, payload| {
-                submitted_source += 1;
-                let value: Value = norito::json::from_slice(payload).expect("source payload JSON");
-                assert_eq!(
-                    value.get("event_id").and_then(Value::as_str),
-                    Some("privacy-event-1")
-                );
-                Ok(Response::builder()
-                    .status(StatusCode::ACCEPTED)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "status": "accepted",
-                        "event_id": "privacy-event-1"
-                    }))?)
-                    .unwrap())
-            },
-            |_client, payload| {
-                submitted_publish += 1;
-                let value: Value = norito::json::from_slice(payload).expect("publish payload JSON");
-                assert_eq!(
-                    value.get("previous_block_hash_hex").and_then(Value::as_str),
-                    Some("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4")
-                );
-                assert!(value.get("cycle_prf_output_hex").is_none());
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "status": "published",
-                        "cycle_id_hex": "aa"
-                    }))?)
-                    .unwrap())
-            },
-        )
-        .expect("privacy aggregate canary should succeed");
-
-        assert_eq!(submitted_source, 1);
-        assert_eq!(submitted_publish, 1);
-        assert!(out.exists(), "canary evidence should be written");
-        assert_eq!(ctx.printed.len(), 1);
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("schema").and_then(Value::as_str),
-            Some("sorafs.transparency.privacy_aggregate.canary.v1")
-        );
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("passed")
-        );
-        assert_eq!(evidence.get("probe_count").and_then(Value::as_u64), Some(2));
-        assert_eq!(
-            evidence.get("passed_probe_count").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            evidence
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            evidence
-                .get("raw_metric_values_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("\"metrics\""),
-            "canary evidence must not include raw metric arrays"
-        );
-        assert!(
-            !ctx.printed[0].contains("\"quarantined\""),
-            "canary evidence must not include raw metric names"
-        );
-    }
-
-    #[test]
-    fn transparency_privacy_aggregate_canary_records_failed_probe_without_body() {
-        let publish_file = write_json_file(&norito::json!({
-            "now_unix": 1_800_000_800_u64,
-            "aggregate_id_prefix": "moderation",
-            "privacy_mode": "suppression",
-            "suppression_threshold": 4_u64,
-        }));
-        let args = TransparencyPrivacyAggregateCanaryArgs {
-            source_events: Vec::new(),
-            publish_due: vec![publish_file.path().to_path_buf()],
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(
-            &mut ctx,
-            |_client, _payload| unreachable!("source-event submit must not run"),
-            |_client, _payload| {
-                Ok(Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "error": "scheduler unavailable"
-                    }))?)
-                    .unwrap())
-            },
-        )
-        .expect("failed probe should still emit canary evidence");
-
-        assert_eq!(ctx.printed.len(), 1);
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            evidence.get("passed_probe_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            !ctx.printed[0].contains("scheduler unavailable"),
-            "canary evidence must not archive response bodies"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0099, "transparency_privacy_aggregate_canary_records_failed_probe_without_body", "sorafs.rs", 105, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "97cfe728c77d5ad4c9d48dc9d69fd496f104b969dd80a9971aac21e0d876c877", "7e1a74203173f92d52874e2c371a02cc5cf65198981b2855e080d605574c54e1", 4 => { let publish_file = write_json_file(&norito::json!({ "now_unix": 1_800_000_800_u64, "aggregate_id_prefix": "moderation", "privacy_mode": "suppression", "suppression_threshold": 4_u64, })); let args = TransparencyPrivacyAggregateCanaryArgs { source_events: Vec::new(), publish_due: vec![publish_file.path().to_path_buf()], out: None, }; let mut ctx = TestContext::new(); args.run_with( &mut ctx, |_client, _payload| unreachable!("source-event submit must not run"), |_client, _payload| { Ok(Response::builder() .status(StatusCode::BAD_GATEWAY) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "error": "scheduler unavailable" }))?) .unwrap()) }, ) .expect("failed probe should still emit canary evidence"); assert_eq!(ctx.printed.len(), 1); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("failed")); cli_sorafs_exact_check!(eq => evidence.get("passed_probe_count").and_then(Value::as_u64), Some(0)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("scheduler unavailable"), "canary evidence must not archive response bodies"); });
 
     fn write_json_file(value: &Value) -> NamedTempFile {
         let mut file = NamedTempFile::new().expect("json file");
@@ -21343,167 +18917,17 @@ mod tests {
         file
     }
 
-    #[test]
-    fn appeals_pricing_quote_reads_json_payload() {
-        let file = write_json_file(&norito::json!({
-            "class": "content",
-            "backlog": 4_u64,
-            "evidence_size_mb": 12_u64,
-            "urgency": "normal"
-        }));
-        let args = AppealsPricingQuoteArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0100, "appeals_pricing_quote_reads_json_payload", "sorafs.rs", 106, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ca4298430a2e0f5a8782420dc6702e5267bdf7b66838283f8d4667c18135d6bb", "f6861697f4a650f7763db325360614e14f3b9cc92ed8d5c1b62347c6495ae169", 3 => { let file = write_json_file(&norito::json!({ "class": "content", "backlog": 4_u64, "evidence_size_mb": 12_u64, "urgency": "normal" })); let args = AppealsPricingQuoteArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); assert_eq!(value.get("class").and_then(Value::as_str), Some("content")); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "deposit_xor": "123" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"123\"")); });
 
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(value.get("class").and_then(Value::as_str), Some("content"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "deposit_xor": "123" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0101, "appeals_finance_deposit_create_reads_json_payload", "sorafs.rs", 107, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "e0916a79e3b30befda6c0d7f799f948e2224f2fa14cb76f1fcd87f6c025478e1", "77ab9ff4624894654d318bd9d2b12b4eab20ed3d466758e1183359ac3c330035", 3 => { let file = write_json_file(&norito::json!({ "case_id": "case-401", "payer_account": "payer", "destination_account": "treasury", "asset_definition_id": "xor#wonderland", "deposit_xor": "100", "idempotency_key": "case-401-round-7" })); let args = AppealsFinanceDepositCreateArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); cli_sorafs_exact_check!(eq => value.get("case_id").and_then(Value::as_str), Some("case-401")); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "deposit_instruction" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("deposit_instruction")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"123\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0102, "appeals_finance_deposit_get_trims_escrow_id", "sorafs.rs", 108, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d8ed291186426e63826a3aa72f623c4c250d82ee4de4b21f53bb3c4500f5f677", "7347b6f31f84f5b78d38038dca40016f49e776124ae00b666240469825b1bda6", 3 => { let args = AppealsFinanceDepositGetArgs { escrow_id: " 0xAAAA ".to_string(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, escrow_id| { assert_eq!(escrow_id, "0xAAAA"); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "escrow_id_hex": "aa" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("escrow_id_hex")); });
 
-    #[test]
-    fn appeals_finance_deposit_create_reads_json_payload() {
-        let file = write_json_file(&norito::json!({
-            "case_id": "case-401",
-            "payer_account": "payer",
-            "destination_account": "treasury",
-            "asset_definition_id": "xor#wonderland",
-            "deposit_xor": "100",
-            "idempotency_key": "case-401-round-7"
-        }));
-        let args = AppealsFinanceDepositCreateArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0103, "appeals_finance_deposit_submit_settlement_accepts_accepted_status", "sorafs.rs", 109, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b640c4a9992460c541aeea6e7f9e396aeb22961526b18a6397927e278b696e16", "58b6c477998cd81f8412a056d8c20097df57a69814ac53385111589b3f1794ca", 3 => { let file = write_json_file(&norito::json!({ "deposit_confirmation": { "escrow_id_hex": ("11".repeat(32)), "case_id": "case-401", "payer_account": "payer", "destination_account": "treasury", "asset_definition_id": "xor#wonderland", "deposit_xor": "100", "idempotency_key": "case-401-round-7" }, "outcome": "uphold" })); let args = AppealsFinanceDepositSubmitSettlementArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, payload| { let value: Value = norito::json::from_slice(payload).expect("payload is json"); assert_eq!(value.get("outcome").and_then(Value::as_str), Some("uphold")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "queued" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("queued")); });
 
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(
-                value.get("case_id").and_then(Value::as_str),
-                Some("case-401")
-            );
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "deposit_instruction" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0104, "appeals_finance_reports_list_prints_payload", "sorafs.rs", 110, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0f5a893ba8170f524d0bb3e4cbccfab2321b967a75ad2d4d301a8c3db996495a", "58fc7dc41564b02a54fdf0ebffab888bddb9902054db23b6912d2263c7d8a1cf", 3 => { let args = AppealsFinanceReportsArgs { limit: Some(5) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(5)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "entries": [ { "payload_kind": "appeal_finance_report" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("appeal_finance_report")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("deposit_instruction"));
-    }
-
-    #[test]
-    fn appeals_finance_deposit_get_trims_escrow_id() {
-        let args = AppealsFinanceDepositGetArgs {
-            escrow_id: " 0xAAAA ".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, escrow_id| {
-            assert_eq!(escrow_id, "0xAAAA");
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "escrow_id_hex": "aa" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("escrow_id_hex"));
-    }
-
-    #[test]
-    fn appeals_finance_deposit_submit_settlement_accepts_accepted_status() {
-        let file = write_json_file(&norito::json!({
-            "deposit_confirmation": {
-                "escrow_id_hex": ("11".repeat(32)),
-                "case_id": "case-401",
-                "payer_account": "payer",
-                "destination_account": "treasury",
-                "asset_definition_id": "xor#wonderland",
-                "deposit_xor": "100",
-                "idempotency_key": "case-401-round-7"
-            },
-            "outcome": "uphold"
-        }));
-        let args = AppealsFinanceDepositSubmitSettlementArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, payload| {
-            let value: Value = norito::json::from_slice(payload).expect("payload is json");
-            assert_eq!(value.get("outcome").and_then(Value::as_str), Some("uphold"));
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "queued" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("queued"));
-    }
-
-    #[test]
-    fn appeals_finance_reports_list_prints_payload() {
-        let args = AppealsFinanceReportsArgs { limit: Some(5) };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(5));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "entries": [
-                        { "payload_kind": "appeal_finance_report" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("appeal_finance_report"));
-    }
-
-    #[test]
-    fn appeals_finance_deposit_create_rejects_empty_payload() {
-        let file = NamedTempFile::new().expect("empty payload");
-        let args = AppealsFinanceDepositCreateArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("empty payload must be rejected");
-        assert!(err.to_string().contains("appeal finance deposit payload"));
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0105, "appeals_finance_deposit_create_rejects_empty_payload", "sorafs.rs", 111, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a71440880e137278477187ad15e0609fd0f919afeded0347dac713470dd9fa5e", "63a9d517c933a2d3722ba67109e9676e8f9181e204b802955f757189b1008481", 2 => { let file = NamedTempFile::new().expect("empty payload"); let args = AppealsFinanceDepositCreateArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("empty payload must be rejected"); assert!(err.to_string().contains("appeal finance deposit payload")); assert!(ctx.printed.is_empty()); });
 
     fn signed_moderation_repro_manifest_fixture() -> ModerationReproManifestV1 {
         use iroha_data_model::sorafs::moderation::{
@@ -21757,56 +19181,9 @@ mod tests {
         })
     }
 
-    #[test]
-    fn moderation_ballots_list_prints_payload() {
-        let args = ModerationBallotsListArgs { limit: Some(8) };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0106, "moderation_ballots_list_prints_payload", "sorafs.rs", 112, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "926011fc53c5c5bd40979ba6a21099165ce449b06acfce9dde85ff7232751549", "69bb93be630bc43af61cf43288388c938e45690a619aa662186038c821131e16", 3 => { let args = ModerationBallotsListArgs { limit: Some(8) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(8)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "ballots": [ { "case_id": "case-401", "round_id": "round-7" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"ballots\"")); });
 
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(8));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "ballots": [
-                        { "case_id": "case-401", "round_id": "round-7" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"ballots\""));
-    }
-
-    #[test]
-    fn moderation_ballots_get_trims_identifiers() {
-        let args = ModerationBallotsGetArgs {
-            case_id: " case-401 ".to_string(),
-            round_id: " round-7 ".to_string(),
-            limit: Some(3),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, case_id, round_id, filter| {
-            assert_eq!(case_id, "case-401");
-            assert_eq!(round_id, "round-7");
-            assert_eq!(filter.limit, Some(3));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "case_id": "case-401",
-                    "round_id": "round-7"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"case-401\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0107, "moderation_ballots_get_trims_identifiers", "sorafs.rs", 113, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c3659f17dc251ab34b67aa7f5097bb88446664dc4d81aec55950f09537df812b", "6d26543916ca74192ccb95406834ef79935688e2539a471464bf70bc28700a04", 5 => { let args = ModerationBallotsGetArgs { case_id: " case-401 ".to_string(), round_id: " round-7 ".to_string(), limit: Some(3), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, case_id, round_id, filter| { assert_eq!(case_id, "case-401"); assert_eq!(round_id, "round-7"); assert_eq!(filter.limit, Some(3)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "case_id": "case-401", "round_id": "round-7" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"case-401\"")); });
 
     #[test]
     fn moderation_ballots_no_show_plan_trims_identifiers_and_prints_payload() {
@@ -21838,693 +19215,37 @@ mod tests {
         assert!(ctx.printed[0].contains("\"penalty_plan_digest_hex\""));
     }
 
-    #[test]
-    fn moderation_ballots_events_prints_payload() {
-        let args = ModerationBallotsEventsArgs {
-            since: Some(12),
-            limit: Some(4),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0108, "moderation_ballots_events_prints_payload", "sorafs.rs", 115, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5bf58d7d7628aaaa9a3440bb8d97bd98e9c4914368a3de8b50374edfe3eb85d4", "dee367464a07946a851c35d68f441225a6e63988e452548611b2437ebecfc29c", 4 => { let args = ModerationBallotsEventsArgs { since: Some(12), limit: Some(4), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.since, Some(12)); assert_eq!(filter.limit, Some(4)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "events": [ { "sequence": 13, "kind": "commit_accepted" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"events\"")); });
 
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.since, Some(12));
-            assert_eq!(filter.limit, Some(4));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "events": [
-                        { "sequence": 13, "kind": "commit_accepted" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0109, "moderation_ballots_commit_reads_json_payload", "sorafs.rs", 116, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3be827628b89b157117cb88a4f6c4a9422f8511daf137941d1aa521ed3ec4d8c", "9b841d570826b1be45ffea41f12287028f2b740658c63a92e134e03fa860a70a", 3 => { let mut ctx = TestContext::new(); let commit = moderation_ballot_commit_fixture_for_juror(&ctx.cfg.account.to_string()); let mut file = NamedTempFile::new().expect("commit file"); file.write_all( norito::json::to_json_pretty(&commit) .expect("render commit json") .as_bytes(), ) .expect("write commit json"); let args = ModerationBallotsCommitArgs { payload: file.path().to_path_buf(), format: "json".to_string(), }; args.run_with(&mut ctx, |_client, transaction| { assert_eq!(moderation_commit_from_transaction(transaction), commit); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"transaction_hash_hex\"")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"events\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0110, "moderation_ballots_reveal_reads_norito_payload", "sorafs.rs", 117, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "18540d28611e9a439b22c88a6130d7d43ca6ce410396ef73d8e4b453873c4f47", "7416ff3caa6a780746234155d4f78604fbd50a78b86ff7701a23aa3369432e67", 3 => { let mut ctx = TestContext::new(); let reveal = moderation_ballot_reveal_fixture_for_juror(&ctx.cfg.account.to_string()); let encoded = to_bytes(&reveal).expect("encode reveal"); let mut file = NamedTempFile::new().expect("reveal file"); file.write_all(&encoded).expect("write reveal norito"); let args = ModerationBallotsRevealArgs { payload: file.path().to_path_buf(), format: "norito".to_string(), }; args.run_with(&mut ctx, |_client, transaction| { assert_eq!(moderation_reveal_from_transaction(transaction), reveal); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"transaction_hash_hex\"")); });
 
-    #[test]
-    fn moderation_ballots_commit_reads_json_payload() {
-        let mut ctx = TestContext::new();
-        let commit = moderation_ballot_commit_fixture_for_juror(&ctx.cfg.account.to_string());
-        let mut file = NamedTempFile::new().expect("commit file");
-        file.write_all(
-            norito::json::to_json_pretty(&commit)
-                .expect("render commit json")
-                .as_bytes(),
-        )
-        .expect("write commit json");
-        let args = ModerationBallotsCommitArgs {
-            payload: file.path().to_path_buf(),
-            format: "json".to_string(),
-        };
-        args.run_with(&mut ctx, |_client, transaction| {
-            assert_eq!(moderation_commit_from_transaction(transaction), commit);
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0111, "moderation_ballots_tally_builds_request", "sorafs.rs", 118, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "76593f87bd29bf6fe84628dccd923ec62bd81a4f4c539feef5fce32fd6d2c979", "78d2bd6513964194ccba59300f9b2922952adb0841dbfeceff1c9f3db884b755", 4 => { let args = ModerationBallotsTallyArgs { case_id: " case-401 ".to_string(), round_id: " round-7 ".to_string(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, transaction| { let instruction = moderation_finalization_from_transaction(transaction); assert_eq!(instruction.case_id(), "case-401"); assert_eq!(instruction.round_id(), "round-7"); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"transaction_hash_hex\"")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"transaction_hash_hex\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0112, "moderation_ballots_commit_rejects_invalid_format", "sorafs.rs", 119, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f33a6c0df6b74bb28666d513e53ac689b76709fded75fc3bbfbf00e757b4f9bd", "7eb027a79ee535c79977b6eac434aa78a9c48fe4dfb04d085c7a3ae941516efc", 2 => { let file = NamedTempFile::new().expect("commit file"); let args = ModerationBallotsCommitArgs { payload: file.path().to_path_buf(), format: "yaml".to_string(), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("invalid format must be rejected"); assert!(err.to_string().contains("--format")); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn moderation_ballots_reveal_reads_norito_payload() {
-        let mut ctx = TestContext::new();
-        let reveal = moderation_ballot_reveal_fixture_for_juror(&ctx.cfg.account.to_string());
-        let encoded = to_bytes(&reveal).expect("encode reveal");
-        let mut file = NamedTempFile::new().expect("reveal file");
-        file.write_all(&encoded).expect("write reveal norito");
-        let args = ModerationBallotsRevealArgs {
-            payload: file.path().to_path_buf(),
-            format: "norito".to_string(),
-        };
-        args.run_with(&mut ctx, |_client, transaction| {
-            assert_eq!(moderation_reveal_from_transaction(transaction), reveal);
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0113, "moderation_native_action_and_coordination_inputs_are_bounded", "sorafs.rs", 120, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "644642889c989a587992a37cfc58f38a5d50cd82b56d54dff219183b7e5427e9", "13774ef5306d3c863844ed201f4deced9187698fadf901799df3406d4616046d", 2 => { let action = NamedTempFile::new().expect("action payload file"); action .as_file() .set_len((MODERATION_NATIVE_ACTION_INPUT_MAX_BYTES_V1 + 1) as u64) .expect("extend action payload"); let action_err = read_moderation_ballot_payload_file(action.path()) .expect_err("oversized native action input must be rejected"); assert!(action_err.to_string().contains("between 1 and")); let status = NamedTempFile::new().expect("coordination status file"); status .as_file() .set_len((MODERATION_COORDINATION_STATUS_MAX_BYTES_V1 + 1) as u64) .expect("extend coordination status"); let status_err = load_moderation_commit_reveal_status_payload(status.path()) .expect_err("oversized coordination input must be rejected"); assert!(status_err.to_string().contains("between 1 and")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"transaction_hash_hex\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0114, "moderation_native_juror_actions_reject_caller_timestamps", "sorafs.rs", 121, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a765f0662606481bb7f5225823f86fdf28f7036ef10f287b073b537d368ca956", "3edad2d14463f0d969e6042005309f78df22d4bb80d7207e81d50555ed8b4965", 2 => { let ctx = TestContext::new(); let client = ctx.client_from_config(); let juror_id = client.account.to_string(); let mut commit = moderation_ballot_commit_fixture_for_juror(&juror_id); commit.committed_at_unix_ms = 1; let commit_err = build_moderation_commit_transaction(&client, &commit) .expect_err("caller-supplied commit timestamp must be rejected"); assert!(commit_err.to_string().contains("must be zero")); let mut reveal = moderation_ballot_reveal_fixture_for_juror(&juror_id); reveal.revealed_at_unix_ms = 1; let reveal_err = build_moderation_reveal_transaction(&client, &reveal) .expect_err("caller-supplied reveal timestamp must be rejected"); assert!(reveal_err.to_string().contains("must be zero")); });
 
-    #[test]
-    fn moderation_ballots_tally_builds_request() {
-        let args = ModerationBallotsTallyArgs {
-            case_id: " case-401 ".to_string(),
-            round_id: " round-7 ".to_string(),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0115, "moderation_native_juror_actions_require_transaction_authority", "sorafs.rs", 122, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0fdec3969dbfe7acbc2fbb4b932598e9c91206d4115e0ba3353aded90ba58138", "22379b5764ca7db9b6d0ae5bba7cfd07c35439afbe0112d70099cb3a12cee7ec", 2 => { let ctx = TestContext::new(); let client = ctx.client_from_config(); let commit = moderation_ballot_commit_fixture_for_juror("other-juror@moderation"); let commit_err = build_moderation_commit_transaction(&client, &commit) .expect_err("substituted commit juror must be rejected"); assert!(commit_err.to_string().contains("transaction authority")); let reveal = moderation_ballot_reveal_fixture_for_juror("other-juror@moderation"); let reveal_err = build_moderation_reveal_transaction(&client, &reveal) .expect_err("substituted reveal juror must be rejected"); assert!(reveal_err.to_string().contains("transaction authority")); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let instruction = moderation_finalization_from_transaction(transaction);
-            assert_eq!(instruction.case_id(), "case-401");
-            assert_eq!(instruction.round_id(), "round-7");
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0116, "moderation_ballots_execute_submits_pending_actions_payload_free", "sorafs.rs", 123, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "120faf74aec5b66b9abacde8afd9e4da64e35ccd59cf53dd5744586c71c3ca39", "8a0db0f68c68f1867037041c3aa6f030b5d181344ba72af4bacff159cef126ee", 9 => { let mut ctx = TestContext::new(); let juror_id = ctx.cfg.account.to_string(); let commit = moderation_ballot_commit_fixture_for_juror(&juror_id); let reveal = moderation_ballot_reveal_fixture_for_juror(&juror_id); let mut commit_file = NamedTempFile::new().expect("commit file"); commit_file .write_all( norito::json::to_json_pretty(&commit) .expect("render commit json") .as_bytes(), ) .expect("write commit json"); let mut reveal_file = NamedTempFile::new().expect("reveal file"); reveal_file .write_all(&to_bytes(&reveal).expect("encode reveal")) .expect("write reveal norito"); let status_file = write_commit_reveal_status_file(&[juror_id.as_str()], &[juror_id.as_str()], true); let args = ModerationBallotsExecuteArgs { status: status_file.path().to_path_buf(), commit_payloads: vec![commit_file.path().to_path_buf()], reveal_payloads: vec![reveal_file.path().to_path_buf()], commit_format: "json".to_string(), reveal_format: "norito".to_string(), submit_tally: true, }; let mut committed = Vec::new(); let mut revealed = Vec::new(); let mut tallied = Vec::new(); args.run_with( &mut ctx, |_client, transaction| { committed.push(moderation_commit_from_transaction(transaction).juror_id); Ok(transaction.hash()) }, |_client, transaction| { revealed.push(moderation_reveal_from_transaction(transaction).juror_id); Ok(transaction.hash()) }, |_client, transaction| { let instruction = moderation_finalization_from_transaction(transaction); tallied.push(( instruction.case_id().to_string(), instruction.round_id().to_string(), )); Ok(transaction.hash()) }, ) .expect("execution should succeed"); assert_eq!(committed, vec![juror_id.clone()]); assert_eq!(revealed, vec![juror_id]); cli_sorafs_exact_check!(eq => tallied, vec![("case-401".to_string(), "round-7".to_string())]); assert_eq!(ctx.printed.len(), 1); let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("execution summary JSON"); cli_sorafs_exact_check!(eq => summary.get("schema").and_then(Value::as_str), Some("sorafs.moderation.ballots.execution.v1")); assert_eq!(summary.get("action_count").and_then(Value::as_u64), Some(3)); cli_sorafs_exact_check!(eq => summary .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => summary .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("nonce"), "execution summary must not print reveal payload internals"); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"transaction_hash_hex\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0117, "moderation_ballots_execute_rejects_non_pending_commit", "sorafs.rs", 124, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "311a11fea2011a73a1764df20de3b063b3eccf3a07c884da149203c3e443f606", "5a97d3fc84be0f174cf2429561ad2e430fc93e82ff5a99033803678feb6b9d08", 2 => { let commit = moderation_ballot_commit_fixture_for_juror("juror-1@moderation"); let mut commit_file = NamedTempFile::new().expect("commit file"); commit_file .write_all( norito::json::to_json_pretty(&commit) .expect("render commit json") .as_bytes(), ) .expect("write commit json"); let status_file = write_commit_reveal_status_file(&["juror-other@moderation"], &[], false); let args = ModerationBallotsExecuteArgs { status: status_file.path().to_path_buf(), commit_payloads: vec![commit_file.path().to_path_buf()], reveal_payloads: Vec::new(), commit_format: "json".to_string(), reveal_format: "json".to_string(), submit_tally: false, }; let mut ctx = TestContext::new(); let err = args .run_with( &mut ctx, |_client, _| unreachable!("commit submit must not run"), |_client, _| unreachable!("reveal submit must not run"), |_client, _| unreachable!("tally submit must not run"), ) .expect_err("non-pending commit must be rejected"); assert!(err.to_string().contains("not pending in --status")); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn moderation_ballots_commit_rejects_invalid_format() {
-        let file = NamedTempFile::new().expect("commit file");
-        let args = ModerationBallotsCommitArgs {
-            payload: file.path().to_path_buf(),
-            format: "yaml".to_string(),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0118, "moderation_ballots_executor_bundle_writes_supervised_job_payload_free", "sorafs.rs", 125, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "90f818cade141efcd1bc6c25c933d3294ecf9555659be341e4edd77483af8a38", "6554d5532dc76f7dfe14fae4157618f823ee769a2282fb7afeccc588671590fc", 23 => { let temp = TempDir::new().expect("executor bundle temp dir"); let bundle_dir = temp.path().join("executor-bundle"); let status_path = temp.path().join("runtime/commit-reveal-status.json"); let commit_path = temp.path().join("private/commit.json"); let reveal_path = temp.path().join("private/reveal.to"); let args = ModerationBallotsExecutorBundleArgs { status: status_path.clone(), bundle_out: bundle_dir.clone(), commit_payloads: vec![commit_path.clone()], reveal_payloads: vec![reveal_path.clone()], commit_format: "json".to_string(), reveal_format: "norito".to_string(), submit_tally: true, iroha_bin: "/usr/local/bin/iroha".to_string(), service_name: "org.sora.sorafs.ballots-executor-test".to_string(), service_user: "sorafs-exec".to_string(), service_group: "sorafs-exec".to_string(), interval_secs: 30, }; let mut ctx = TestContext::new(); args.run_with(&mut ctx) .expect("executor bundle should be written"); assert_eq!(ctx.printed.len(), 1); let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("executor bundle summary JSON"); cli_sorafs_exact_check!(eq => summary.get("schema").and_then(Value::as_str), Some("sorafs.moderation.ballots.executor_bundle.v1")); cli_sorafs_exact_check!(eq => summary.get("commit_payload_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => summary.get("reveal_payload_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => summary.get("submit_tally").and_then(Value::as_bool), Some(true)); cli_sorafs_exact_check!(eq => summary .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => summary .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => summary .get("private_payload_files_copied") .and_then(Value::as_bool), Some(false)); let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("read run script"); assert!(run_script.contains("sorafs moderation ballots execute")); assert!(run_script.contains("--submit-tally")); assert!(run_script.contains(&format!("--commit-payload='{}'", commit_path.display()))); assert!(run_script.contains(&format!("--reveal-payload='{}'", reveal_path.display()))); assert!(!run_script.contains("nonce")); let env = fs::read_to_string(bundle_dir.join("executor.env")).expect("read env"); assert!(env.contains("IROHA_BIN='/usr/local/bin/iroha'")); cli_sorafs_exact_check!(bool => env.contains(&format!( "SORAFS_BALLOTS_EXECUTOR_STATUS_PATH='{}'", status_path.display() ))); assert!(!env.contains("commitment_blake2b_256")); let systemd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.service")) .expect("read systemd unit"); assert!(systemd.contains("Type=oneshot")); assert!(systemd.contains("NoNewPrivileges=true")); let timer = fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.timer")) .expect("read systemd timer"); assert!(timer.contains("OnUnitActiveSec=30s")); let launchd = fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.plist")) .expect("read launchd plist"); assert!(launchd.contains("<key>StartInterval</key>")); assert!(launchd.contains("<integer>30</integer>")); let metadata: Value = norito::json::from_slice(&fs::read(bundle_dir.join("bundle.json")).expect("metadata")) .expect("metadata JSON"); cli_sorafs_exact_check!(eq => metadata.get("schema").and_then(Value::as_str), Some("sorafs.moderation.ballots.executor_bundle.v1")); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; let mode = fs::metadata(bundle_dir.join("run.sh")) .expect("run script metadata") .permissions() .mode(); assert_ne!(mode & 0o111, 0, "run.sh should be executable"); } });
 
-        let err = args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("invalid format must be rejected");
-        assert!(err.to_string().contains("--format"));
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0119, "moderation_ballots_executor_bundle_rejects_empty_action_set", "sorafs.rs", 126, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b173a3f152573f89a8a583bd5bab18be12ecf1c20018c364ee808477bd9ba0c1", "97bef8133d1e350714f1bbfc826369c2fd03c8983f3bd83eca97fa2fd3679c21", 3 => { let temp = TempDir::new().expect("executor bundle temp dir"); let args = ModerationBallotsExecutorBundleArgs { status: temp.path().join("status.json"), bundle_out: temp.path().join("executor-bundle"), commit_payloads: Vec::new(), reveal_payloads: Vec::new(), commit_format: "json".to_string(), reveal_format: "json".to_string(), submit_tally: false, iroha_bin: "iroha".to_string(), service_name: "org.sora.sorafs.ballots-executor-test".to_string(), service_user: "sorafs-exec".to_string(), service_group: "sorafs-exec".to_string(), interval_secs: 60, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx) .expect_err("empty executor bundle action set must be rejected"); assert!(err.to_string().contains("at least one --commit-payload")); assert!(ctx.printed.is_empty()); cli_sorafs_exact_check!(bool => !temp.path().join("executor-bundle").exists(), "bundle directory must not be created on validation failure"); });
 
-    #[test]
-    fn moderation_native_action_and_coordination_inputs_are_bounded() {
-        let action = NamedTempFile::new().expect("action payload file");
-        action
-            .as_file()
-            .set_len((MODERATION_NATIVE_ACTION_INPUT_MAX_BYTES_V1 + 1) as u64)
-            .expect("extend action payload");
-        let action_err = read_moderation_ballot_payload_file(action.path())
-            .expect_err("oversized native action input must be rejected");
-        assert!(action_err.to_string().contains("between 1 and"));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0120, "moderation_ballots_executor_canary_writes_payload_free_evidence", "sorafs.rs", 127, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b504e0b48d1d885aecc1490d0bae118dbe23059bde1263a551c4633601584335", "81e564b28cae86f6da3856050faee062e0f3ee6bbd77cbb5036c8ed6a64b5e5f", 12 => { let temp = TempDir::new().expect("executor canary temp dir"); let bundle_dir = temp.path().join("executor-bundle"); let bundle_args = ModerationBallotsExecutorBundleArgs { status: temp.path().join("runtime/commit-reveal-status.json"), bundle_out: bundle_dir.clone(), commit_payloads: vec![temp.path().join("private/commit.json")], reveal_payloads: vec![temp.path().join("private/reveal.to")], commit_format: "json".to_string(), reveal_format: "norito".to_string(), submit_tally: true, iroha_bin: "/usr/local/bin/iroha".to_string(), service_name: "org.sora.sorafs.ballots-executor-test".to_string(), service_user: "sorafs-exec".to_string(), service_group: "sorafs-exec".to_string(), interval_secs: 30, }; let mut setup_ctx = TestContext::new(); bundle_args .run_with(&mut setup_ctx) .expect("executor bundle should be written"); let execution_summary = write_json_file(&norito::json!({ "schema": "sorafs.moderation.ballots.execution.v1", "source": "commit-reveal-status", "status": "executed", "action_count": 2_u64, "commit_action_count": 1_u64, "reveal_action_count": 0_u64, "tally_action_count": 1_u64, "payload_bytes_included": false, "private_payloads_included": false, "actions": [{ "action": "commit", "case_id": "case-401", "round_id": "round-7", "juror_id": "juror-1@moderation", "transaction_hash_hex": ("ab".repeat(32)), "payload_bytes_included": false, "private_payloads_included": false }, { "action": "tally", "case_id": "case-401", "round_id": "round-7", "juror_id": null, "transaction_hash_hex": ("cd".repeat(32)), "payload_bytes_included": false, "private_payloads_included": false }] })); let out = temp.path().join("nested/executor-canary.json"); let args = ModerationBallotsExecutorCanaryArgs { bundle: bundle_dir.clone(), execution_summary: Some(execution_summary.path().to_path_buf()), out: Some(out.clone()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx) .expect("executor canary should emit evidence"); assert_eq!(ctx.printed.len(), 1); assert!(out.exists(), "executor canary evidence should be written"); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("executor canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("schema").and_then(Value::as_str), Some("sorafs.moderation.ballots.executor_canary.v1")); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("passed")); cli_sorafs_exact_check!(eq => evidence.get("artifact_count").and_then(Value::as_u64), Some(7)); cli_sorafs_exact_check!(eq => evidence .get("passed_artifact_count") .and_then(Value::as_u64), Some(7)); cli_sorafs_exact_check!(eq => evidence .get("execution_summary_present") .and_then(Value::as_bool), Some(true)); cli_sorafs_exact_check!(eq => evidence .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => evidence .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("payload_b64"), "canary evidence must not include payload bytes"); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("nonce"), "canary evidence must not include reveal internals"); let artifacts = evidence .get("artifacts") .and_then(Value::as_array) .expect("artifact probes"); cli_sorafs_exact_check!(bool => artifacts .iter() .any(|artifact| artifact.get("kind").and_then(Value::as_str) == Some("run_script"))); });
 
-        let status = NamedTempFile::new().expect("coordination status file");
-        status
-            .as_file()
-            .set_len((MODERATION_COORDINATION_STATUS_MAX_BYTES_V1 + 1) as u64)
-            .expect("extend coordination status");
-        let status_err = load_moderation_commit_reveal_status_payload(status.path())
-            .expect_err("oversized coordination input must be rejected");
-        assert!(status_err.to_string().contains("between 1 and"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0121, "moderation_ballots_executor_canary_rejects_payload_bearing_summary", "sorafs.rs", 128, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d9a47f5e4de6855c1f1e483e99578b21694983241fdc426c4e5c1bbbd8b7ba55", "9b1fd652a7dc17581172ea389a1af5565e4502d3d54f8bbe94aa9e21dacc848f", 2 => { let temp = TempDir::new().expect("executor canary temp dir"); let bundle_dir = temp.path().join("executor-bundle"); let bundle_args = ModerationBallotsExecutorBundleArgs { status: temp.path().join("runtime/commit-reveal-status.json"), bundle_out: bundle_dir.clone(), commit_payloads: vec![temp.path().join("private/commit.json")], reveal_payloads: Vec::new(), commit_format: "json".to_string(), reveal_format: "json".to_string(), submit_tally: false, iroha_bin: "iroha".to_string(), service_name: "org.sora.sorafs.ballots-executor-test".to_string(), service_user: "sorafs-exec".to_string(), service_group: "sorafs-exec".to_string(), interval_secs: 60, }; let mut setup_ctx = TestContext::new(); bundle_args .run_with(&mut setup_ctx) .expect("executor bundle should be written"); let execution_summary = write_json_file(&norito::json!({ "schema": "sorafs.moderation.ballots.execution.v1", "payload_bytes_included": false, "private_payloads_included": false, "payload_b64": "AAAA", "actions": [] })); let args = ModerationBallotsExecutorCanaryArgs { bundle: bundle_dir, execution_summary: Some(execution_summary.path().to_path_buf()), out: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx) .expect_err("payload-bearing execution summary must be rejected"); assert!(err.to_string().contains("payload bytes")); assert!(ctx.printed.is_empty()); });
 
-    #[test]
-    fn moderation_native_juror_actions_reject_caller_timestamps() {
-        let ctx = TestContext::new();
-        let client = ctx.client_from_config();
-        let juror_id = client.account.to_string();
-        let mut commit = moderation_ballot_commit_fixture_for_juror(&juror_id);
-        commit.committed_at_unix_ms = 1;
-        let commit_err = build_moderation_commit_transaction(&client, &commit)
-            .expect_err("caller-supplied commit timestamp must be rejected");
-        assert!(commit_err.to_string().contains("must be zero"));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0122, "moderation_quarantine_notifications_deliver_writes_outbox_and_webhook_summary", "sorafs.rs", 129, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "153ee708ea271583c58c404d1bf8f1d2958cd374a01a6d750549547ac2cb8983", "e2fa9c26d7c088df0b03d32ac03b6b4f38e637a05e3249c32a497f77ba7a75ee", 11 => { let manifest = juror_notifications_manifest_fixture(false); let manifest_file = write_json_file(&manifest); let out_dir = TempDir::new().expect("notification outbox"); let args = ModerationQuarantineNotificationsDeliverArgs { manifest: manifest_file.path().to_path_buf(), out_dir: Some(out_dir.path().to_path_buf()), webhook_url: Some("https://moderation.example.test/webhook".to_string()), timeout_secs: 5, }; let mut ctx = TestContext::new(); let mut posts = Vec::new(); args.run_with(&mut ctx, |url, body| { assert_eq!(url, "https://moderation.example.test/webhook"); posts.push(body.to_vec()); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "status": "accepted" }))?) .unwrap()) }) .expect("notification delivery should succeed"); assert_eq!(posts.len(), 1); let posted: Value = norito::json::from_slice(&posts[0]).expect("posted notification JSON"); cli_sorafs_exact_check!(eq => posted.get("delivery_id").and_then(Value::as_str), Some("notify-1")); let outbox_file = out_dir.path().join("notify-1.json"); assert!(outbox_file.exists(), "outbox file should be written"); let outbox_body = fs::read_to_string(outbox_file).expect("read outbox file"); assert!(!outbox_body.contains("payload_b64")); assert_eq!(ctx.printed.len(), 1); let summary: Value = norito::json::from_str(&ctx.printed[0]).expect("delivery summary JSON"); cli_sorafs_exact_check!(eq => summary.get("schema").and_then(Value::as_str), Some("sorafs.moderation.juror_notifications.delivery.v1")); cli_sorafs_exact_check!(eq => summary.get("delivery_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => summary .get("payload_bytes_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => summary .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("Build the private commit payload locally."), "delivery summary must not repeat notification body text"); });
 
-        let mut reveal = moderation_ballot_reveal_fixture_for_juror(&juror_id);
-        reveal.revealed_at_unix_ms = 1;
-        let reveal_err = build_moderation_reveal_transaction(&client, &reveal)
-            .expect_err("caller-supplied reveal timestamp must be rejected");
-        assert!(reveal_err.to_string().contains("must be zero"));
-    }
-
-    #[test]
-    fn moderation_native_juror_actions_require_transaction_authority() {
-        let ctx = TestContext::new();
-        let client = ctx.client_from_config();
-        let commit = moderation_ballot_commit_fixture_for_juror("other-juror@moderation");
-        let commit_err = build_moderation_commit_transaction(&client, &commit)
-            .expect_err("substituted commit juror must be rejected");
-        assert!(commit_err.to_string().contains("transaction authority"));
-
-        let reveal = moderation_ballot_reveal_fixture_for_juror("other-juror@moderation");
-        let reveal_err = build_moderation_reveal_transaction(&client, &reveal)
-            .expect_err("substituted reveal juror must be rejected");
-        assert!(reveal_err.to_string().contains("transaction authority"));
-    }
-
-    #[test]
-    fn moderation_ballots_execute_submits_pending_actions_payload_free() {
-        let mut ctx = TestContext::new();
-        let juror_id = ctx.cfg.account.to_string();
-        let commit = moderation_ballot_commit_fixture_for_juror(&juror_id);
-        let reveal = moderation_ballot_reveal_fixture_for_juror(&juror_id);
-        let mut commit_file = NamedTempFile::new().expect("commit file");
-        commit_file
-            .write_all(
-                norito::json::to_json_pretty(&commit)
-                    .expect("render commit json")
-                    .as_bytes(),
-            )
-            .expect("write commit json");
-        let mut reveal_file = NamedTempFile::new().expect("reveal file");
-        reveal_file
-            .write_all(&to_bytes(&reveal).expect("encode reveal"))
-            .expect("write reveal norito");
-        let status_file =
-            write_commit_reveal_status_file(&[juror_id.as_str()], &[juror_id.as_str()], true);
-        let args = ModerationBallotsExecuteArgs {
-            status: status_file.path().to_path_buf(),
-            commit_payloads: vec![commit_file.path().to_path_buf()],
-            reveal_payloads: vec![reveal_file.path().to_path_buf()],
-            commit_format: "json".to_string(),
-            reveal_format: "norito".to_string(),
-            submit_tally: true,
-        };
-        let mut committed = Vec::new();
-        let mut revealed = Vec::new();
-        let mut tallied = Vec::new();
-
-        args.run_with(
-            &mut ctx,
-            |_client, transaction| {
-                committed.push(moderation_commit_from_transaction(transaction).juror_id);
-                Ok(transaction.hash())
-            },
-            |_client, transaction| {
-                revealed.push(moderation_reveal_from_transaction(transaction).juror_id);
-                Ok(transaction.hash())
-            },
-            |_client, transaction| {
-                let instruction = moderation_finalization_from_transaction(transaction);
-                tallied.push((
-                    instruction.case_id().to_string(),
-                    instruction.round_id().to_string(),
-                ));
-                Ok(transaction.hash())
-            },
-        )
-        .expect("execution should succeed");
-
-        assert_eq!(committed, vec![juror_id.clone()]);
-        assert_eq!(revealed, vec![juror_id]);
-        assert_eq!(
-            tallied,
-            vec![("case-401".to_string(), "round-7".to_string())]
-        );
-        assert_eq!(ctx.printed.len(), 1);
-        let summary: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("execution summary JSON");
-        assert_eq!(
-            summary.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.ballots.execution.v1")
-        );
-        assert_eq!(summary.get("action_count").and_then(Value::as_u64), Some(3));
-        assert_eq!(
-            summary
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            summary
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("nonce"),
-            "execution summary must not print reveal payload internals"
-        );
-    }
-
-    #[test]
-    fn moderation_ballots_execute_rejects_non_pending_commit() {
-        let commit = moderation_ballot_commit_fixture_for_juror("juror-1@moderation");
-        let mut commit_file = NamedTempFile::new().expect("commit file");
-        commit_file
-            .write_all(
-                norito::json::to_json_pretty(&commit)
-                    .expect("render commit json")
-                    .as_bytes(),
-            )
-            .expect("write commit json");
-        let status_file = write_commit_reveal_status_file(&["juror-other@moderation"], &[], false);
-        let args = ModerationBallotsExecuteArgs {
-            status: status_file.path().to_path_buf(),
-            commit_payloads: vec![commit_file.path().to_path_buf()],
-            reveal_payloads: Vec::new(),
-            commit_format: "json".to_string(),
-            reveal_format: "json".to_string(),
-            submit_tally: false,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(
-                &mut ctx,
-                |_client, _| unreachable!("commit submit must not run"),
-                |_client, _| unreachable!("reveal submit must not run"),
-                |_client, _| unreachable!("tally submit must not run"),
-            )
-            .expect_err("non-pending commit must be rejected");
-
-        assert!(err.to_string().contains("not pending in --status"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_ballots_executor_bundle_writes_supervised_job_payload_free() {
-        let temp = TempDir::new().expect("executor bundle temp dir");
-        let bundle_dir = temp.path().join("executor-bundle");
-        let status_path = temp.path().join("runtime/commit-reveal-status.json");
-        let commit_path = temp.path().join("private/commit.json");
-        let reveal_path = temp.path().join("private/reveal.to");
-        let args = ModerationBallotsExecutorBundleArgs {
-            status: status_path.clone(),
-            bundle_out: bundle_dir.clone(),
-            commit_payloads: vec![commit_path.clone()],
-            reveal_payloads: vec![reveal_path.clone()],
-            commit_format: "json".to_string(),
-            reveal_format: "norito".to_string(),
-            submit_tally: true,
-            iroha_bin: "/usr/local/bin/iroha".to_string(),
-            service_name: "org.sora.sorafs.ballots-executor-test".to_string(),
-            service_user: "sorafs-exec".to_string(),
-            service_group: "sorafs-exec".to_string(),
-            interval_secs: 30,
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx)
-            .expect("executor bundle should be written");
-
-        assert_eq!(ctx.printed.len(), 1);
-        let summary: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("executor bundle summary JSON");
-        assert_eq!(
-            summary.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.ballots.executor_bundle.v1")
-        );
-        assert_eq!(
-            summary.get("commit_payload_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            summary.get("reveal_payload_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            summary.get("submit_tally").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            summary
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            summary
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            summary
-                .get("private_payload_files_copied")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-
-        let run_script = fs::read_to_string(bundle_dir.join("run.sh")).expect("read run script");
-        assert!(run_script.contains("sorafs moderation ballots execute"));
-        assert!(run_script.contains("--submit-tally"));
-        assert!(run_script.contains(&format!("--commit-payload='{}'", commit_path.display())));
-        assert!(run_script.contains(&format!("--reveal-payload='{}'", reveal_path.display())));
-        assert!(!run_script.contains("nonce"));
-
-        let env = fs::read_to_string(bundle_dir.join("executor.env")).expect("read env");
-        assert!(env.contains("IROHA_BIN='/usr/local/bin/iroha'"));
-        assert!(env.contains(&format!(
-            "SORAFS_BALLOTS_EXECUTOR_STATUS_PATH='{}'",
-            status_path.display()
-        )));
-        assert!(!env.contains("commitment_blake2b_256"));
-
-        let systemd =
-            fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.service"))
-                .expect("read systemd unit");
-        assert!(systemd.contains("Type=oneshot"));
-        assert!(systemd.contains("NoNewPrivileges=true"));
-        let timer =
-            fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.timer"))
-                .expect("read systemd timer");
-        assert!(timer.contains("OnUnitActiveSec=30s"));
-        let launchd =
-            fs::read_to_string(bundle_dir.join("org.sora.sorafs.ballots-executor-test.plist"))
-                .expect("read launchd plist");
-        assert!(launchd.contains("<key>StartInterval</key>"));
-        assert!(launchd.contains("<integer>30</integer>"));
-        let metadata: Value =
-            norito::json::from_slice(&fs::read(bundle_dir.join("bundle.json")).expect("metadata"))
-                .expect("metadata JSON");
-        assert_eq!(
-            metadata.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.ballots.executor_bundle.v1")
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let mode = fs::metadata(bundle_dir.join("run.sh"))
-                .expect("run script metadata")
-                .permissions()
-                .mode();
-            assert_ne!(mode & 0o111, 0, "run.sh should be executable");
-        }
-    }
-
-    #[test]
-    fn moderation_ballots_executor_bundle_rejects_empty_action_set() {
-        let temp = TempDir::new().expect("executor bundle temp dir");
-        let args = ModerationBallotsExecutorBundleArgs {
-            status: temp.path().join("status.json"),
-            bundle_out: temp.path().join("executor-bundle"),
-            commit_payloads: Vec::new(),
-            reveal_payloads: Vec::new(),
-            commit_format: "json".to_string(),
-            reveal_format: "json".to_string(),
-            submit_tally: false,
-            iroha_bin: "iroha".to_string(),
-            service_name: "org.sora.sorafs.ballots-executor-test".to_string(),
-            service_user: "sorafs-exec".to_string(),
-            service_group: "sorafs-exec".to_string(),
-            interval_secs: 60,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx)
-            .expect_err("empty executor bundle action set must be rejected");
-
-        assert!(err.to_string().contains("at least one --commit-payload"));
-        assert!(ctx.printed.is_empty());
-        assert!(
-            !temp.path().join("executor-bundle").exists(),
-            "bundle directory must not be created on validation failure"
-        );
-    }
-
-    #[test]
-    fn moderation_ballots_executor_canary_writes_payload_free_evidence() {
-        let temp = TempDir::new().expect("executor canary temp dir");
-        let bundle_dir = temp.path().join("executor-bundle");
-        let bundle_args = ModerationBallotsExecutorBundleArgs {
-            status: temp.path().join("runtime/commit-reveal-status.json"),
-            bundle_out: bundle_dir.clone(),
-            commit_payloads: vec![temp.path().join("private/commit.json")],
-            reveal_payloads: vec![temp.path().join("private/reveal.to")],
-            commit_format: "json".to_string(),
-            reveal_format: "norito".to_string(),
-            submit_tally: true,
-            iroha_bin: "/usr/local/bin/iroha".to_string(),
-            service_name: "org.sora.sorafs.ballots-executor-test".to_string(),
-            service_user: "sorafs-exec".to_string(),
-            service_group: "sorafs-exec".to_string(),
-            interval_secs: 30,
-        };
-        let mut setup_ctx = TestContext::new();
-        bundle_args
-            .run_with(&mut setup_ctx)
-            .expect("executor bundle should be written");
-        let execution_summary = write_json_file(&norito::json!({
-            "schema": "sorafs.moderation.ballots.execution.v1",
-            "source": "commit-reveal-status",
-            "status": "executed",
-            "action_count": 2_u64,
-            "commit_action_count": 1_u64,
-            "reveal_action_count": 0_u64,
-            "tally_action_count": 1_u64,
-            "payload_bytes_included": false,
-            "private_payloads_included": false,
-            "actions": [{
-                "action": "commit",
-                "case_id": "case-401",
-                "round_id": "round-7",
-                "juror_id": "juror-1@moderation",
-                "transaction_hash_hex": ("ab".repeat(32)),
-                "payload_bytes_included": false,
-                "private_payloads_included": false
-            }, {
-                "action": "tally",
-                "case_id": "case-401",
-                "round_id": "round-7",
-                "juror_id": null,
-                "transaction_hash_hex": ("cd".repeat(32)),
-                "payload_bytes_included": false,
-                "private_payloads_included": false
-            }]
-        }));
-        let out = temp.path().join("nested/executor-canary.json");
-        let args = ModerationBallotsExecutorCanaryArgs {
-            bundle: bundle_dir.clone(),
-            execution_summary: Some(execution_summary.path().to_path_buf()),
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx)
-            .expect("executor canary should emit evidence");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(out.exists(), "executor canary evidence should be written");
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("executor canary evidence JSON");
-        assert_eq!(
-            evidence.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.ballots.executor_canary.v1")
-        );
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("passed")
-        );
-        assert_eq!(
-            evidence.get("artifact_count").and_then(Value::as_u64),
-            Some(7)
-        );
-        assert_eq!(
-            evidence
-                .get("passed_artifact_count")
-                .and_then(Value::as_u64),
-            Some(7)
-        );
-        assert_eq!(
-            evidence
-                .get("execution_summary_present")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            evidence
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            evidence
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("payload_b64"),
-            "canary evidence must not include payload bytes"
-        );
-        assert!(
-            !ctx.printed[0].contains("nonce"),
-            "canary evidence must not include reveal internals"
-        );
-        let artifacts = evidence
-            .get("artifacts")
-            .and_then(Value::as_array)
-            .expect("artifact probes");
-        assert!(
-            artifacts
-                .iter()
-                .any(|artifact| artifact.get("kind").and_then(Value::as_str) == Some("run_script"))
-        );
-    }
-
-    #[test]
-    fn moderation_ballots_executor_canary_rejects_payload_bearing_summary() {
-        let temp = TempDir::new().expect("executor canary temp dir");
-        let bundle_dir = temp.path().join("executor-bundle");
-        let bundle_args = ModerationBallotsExecutorBundleArgs {
-            status: temp.path().join("runtime/commit-reveal-status.json"),
-            bundle_out: bundle_dir.clone(),
-            commit_payloads: vec![temp.path().join("private/commit.json")],
-            reveal_payloads: Vec::new(),
-            commit_format: "json".to_string(),
-            reveal_format: "json".to_string(),
-            submit_tally: false,
-            iroha_bin: "iroha".to_string(),
-            service_name: "org.sora.sorafs.ballots-executor-test".to_string(),
-            service_user: "sorafs-exec".to_string(),
-            service_group: "sorafs-exec".to_string(),
-            interval_secs: 60,
-        };
-        let mut setup_ctx = TestContext::new();
-        bundle_args
-            .run_with(&mut setup_ctx)
-            .expect("executor bundle should be written");
-        let execution_summary = write_json_file(&norito::json!({
-            "schema": "sorafs.moderation.ballots.execution.v1",
-            "payload_bytes_included": false,
-            "private_payloads_included": false,
-            "payload_b64": "AAAA",
-            "actions": []
-        }));
-        let args = ModerationBallotsExecutorCanaryArgs {
-            bundle: bundle_dir,
-            execution_summary: Some(execution_summary.path().to_path_buf()),
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx)
-            .expect_err("payload-bearing execution summary must be rejected");
-
-        assert!(err.to_string().contains("payload bytes"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_notifications_deliver_writes_outbox_and_webhook_summary() {
-        let manifest = juror_notifications_manifest_fixture(false);
-        let manifest_file = write_json_file(&manifest);
-        let out_dir = TempDir::new().expect("notification outbox");
-        let args = ModerationQuarantineNotificationsDeliverArgs {
-            manifest: manifest_file.path().to_path_buf(),
-            out_dir: Some(out_dir.path().to_path_buf()),
-            webhook_url: Some("https://moderation.example.test/webhook".to_string()),
-            timeout_secs: 5,
-        };
-        let mut ctx = TestContext::new();
-        let mut posts = Vec::new();
-
-        args.run_with(&mut ctx, |url, body| {
-            assert_eq!(url, "https://moderation.example.test/webhook");
-            posts.push(body.to_vec());
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "status": "accepted"
-                }))?)
-                .unwrap())
-        })
-        .expect("notification delivery should succeed");
-
-        assert_eq!(posts.len(), 1);
-        let posted: Value = norito::json::from_slice(&posts[0]).expect("posted notification JSON");
-        assert_eq!(
-            posted.get("delivery_id").and_then(Value::as_str),
-            Some("notify-1")
-        );
-        let outbox_file = out_dir.path().join("notify-1.json");
-        assert!(outbox_file.exists(), "outbox file should be written");
-        let outbox_body = fs::read_to_string(outbox_file).expect("read outbox file");
-        assert!(!outbox_body.contains("payload_b64"));
-
-        assert_eq!(ctx.printed.len(), 1);
-        let summary: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("delivery summary JSON");
-        assert_eq!(
-            summary.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.juror_notifications.delivery.v1")
-        );
-        assert_eq!(
-            summary.get("delivery_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            summary
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            summary
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("Build the private commit payload locally."),
-            "delivery summary must not repeat notification body text"
-        );
-    }
-
-    #[test]
-    fn moderation_quarantine_notifications_deliver_rejects_private_payload_flags() {
-        let manifest = juror_notifications_manifest_fixture(true);
-        let manifest_file = write_json_file(&manifest);
-        let out_dir = TempDir::new().expect("notification outbox");
-        let args = ModerationQuarantineNotificationsDeliverArgs {
-            manifest: manifest_file.path().to_path_buf(),
-            out_dir: Some(out_dir.path().to_path_buf()),
-            webhook_url: None,
-            timeout_secs: 5,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_url, _body| {
-                unreachable!("webhook delivery must not run")
-            })
-            .expect_err("private payload flag must be rejected");
-
-        assert!(err.to_string().contains("private_payload_included"));
-        assert!(ctx.printed.is_empty());
-        assert!(
-            fs::read_dir(out_dir.path())
-                .expect("read outbox dir")
-                .next()
-                .is_none(),
-            "outbox must stay empty on validation failure"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0123, "moderation_quarantine_notifications_deliver_rejects_private_payload_flags", "sorafs.rs", 130, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "63479e1f21f239df90c25a294f7daf3a79a9d27782bb04456a32899542426e97", "427f14a3923887e8e2d474d18b68cb93e01ca43b2b24a63192bd2d2f3a0bbab4", 3 => { let manifest = juror_notifications_manifest_fixture(true); let manifest_file = write_json_file(&manifest); let out_dir = TempDir::new().expect("notification outbox"); let args = ModerationQuarantineNotificationsDeliverArgs { manifest: manifest_file.path().to_path_buf(), out_dir: Some(out_dir.path().to_path_buf()), webhook_url: None, timeout_secs: 5, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_url, _body| { unreachable!("webhook delivery must not run") }) .expect_err("private payload flag must be rejected"); assert!(err.to_string().contains("private_payload_included")); assert!(ctx.printed.is_empty()); cli_sorafs_exact_check!(bool => fs::read_dir(out_dir.path()) .expect("read outbox dir") .next() .is_none(), "outbox must stay empty on validation failure"); });
 
     #[test]
     fn moderation_quarantine_notifications_canary_writes_payload_free_evidence() {
@@ -22559,681 +19280,188 @@ mod tests {
         assert_eq!(ctx.printed.len(), 1);
         let evidence: Value =
             norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.juror_notifications.transport_canary.v1")
-        );
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("passed")
-        );
+        cli_sorafs_exact_check!(eq => evidence.get("schema").and_then(Value::as_str), Some("sorafs.moderation.juror_notifications.transport_canary.v1"));
+        cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("passed"));
         assert_eq!(evidence.get("probe_count").and_then(Value::as_u64), Some(1));
-        assert_eq!(
-            evidence.get("accepted_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert!(
-            evidence
-                .get("manifest_body_blake3_hex")
-                .and_then(Value::as_str)
-                .is_some(),
-            "canary evidence should expose the typed manifest digest key"
-        );
-        assert!(
-            evidence.get("manifest_body_blake3").is_none(),
-            "canary evidence must not emit the ambiguous manifest digest key"
-        );
-        assert_eq!(
-            evidence
-                .get("payload_bytes_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            evidence
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert!(
-            !ctx.printed[0].contains("Build the private commit payload locally."),
-            "canary evidence must not repeat notification body text"
-        );
+        cli_sorafs_exact_check!(eq => evidence.get("accepted_count").and_then(Value::as_u64), Some(1));
+        cli_sorafs_exact_check!(bool => evidence .get("manifest_body_blake3_hex") .and_then(Value::as_str) .is_some(), "canary evidence should expose the typed manifest digest key");
+        cli_sorafs_exact_check!(bool => evidence.get("manifest_body_blake3").is_none(), "canary evidence must not emit the ambiguous manifest digest key");
+        cli_sorafs_exact_check!(eq => evidence .get("payload_bytes_included") .and_then(Value::as_bool), Some(false));
+        cli_sorafs_exact_check!(eq => evidence .get("private_payloads_included") .and_then(Value::as_bool), Some(false));
+        cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("Build the private commit payload locally."), "canary evidence must not repeat notification body text");
     }
 
-    #[test]
-    fn moderation_quarantine_notifications_canary_records_failed_probe_without_body() {
-        let manifest = juror_notifications_manifest_fixture(false);
-        let manifest_file = write_json_file(&manifest);
-        let args = ModerationQuarantineNotificationsCanaryArgs {
-            manifest: manifest_file.path().to_path_buf(),
-            webhook_url: "https://moderation.example.test/webhook".to_string(),
-            out: None,
-            timeout_secs: 5,
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0124, "moderation_quarantine_notifications_canary_records_failed_probe_without_body", "sorafs.rs", 132, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "500e2deb03406af2af4fe6a6e284b50039db13c99f8e15aa2fffea84ada49ec0", "ae2231dabccd2b4d229989a2539b65e3b3ebe7ba9a55a563016432cdacafffce", 3 => { let manifest = juror_notifications_manifest_fixture(false); let manifest_file = write_json_file(&manifest); let args = ModerationQuarantineNotificationsCanaryArgs { manifest: manifest_file.path().to_path_buf(), webhook_url: "https://moderation.example.test/webhook".to_string(), out: None, timeout_secs: 5, }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_url, _body| { Ok(Response::builder() .status(StatusCode::BAD_GATEWAY) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "error": "transport unavailable" }))?) .unwrap()) }) .expect("canary should emit failed evidence instead of hiding probe failure"); let evidence: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => evidence.get("status").and_then(Value::as_str), Some("failed")); cli_sorafs_exact_check!(eq => evidence.get("accepted_count").and_then(Value::as_u64), Some(0)); cli_sorafs_exact_check!(bool => !ctx.printed[0].contains("transport unavailable"), "canary evidence must hash response bodies instead of archiving them"); });
 
-        args.run_with(&mut ctx, |_url, _body| {
-            Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "error": "transport unavailable"
-                }))?)
-                .unwrap())
-        })
-        .expect("canary should emit failed evidence instead of hiding probe failure");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0125, "moderation_registry_list_with_prints_payload", "sorafs.rs", 133, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "23945f463a6014a41802919059eb33f33697126ba8a468f673673a9505c5708b", "501084d8736d68a5d974ddfff164262d88772841ea45b4f931daed7f6a88ab6f", 3 => { let args = ModerationRegistryListArgs { limit: Some(5) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(5)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "repro_manifests": [ { "manifest_id_hex": "aa", "model_count": 1 } ], "adversarial_corpora": [] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"repro_manifests\"")); });
 
-        let evidence: Value =
-            norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            evidence.get("status").and_then(Value::as_str),
-            Some("failed")
-        );
-        assert_eq!(
-            evidence.get("accepted_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        assert!(
-            !ctx.printed[0].contains("transport unavailable"),
-            "canary evidence must hash response bodies instead of archiving them"
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0126, "moderation_registry_submit_repro_reads_json_manifest", "sorafs.rs", 134, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "495d2baf587dedd9f329e1cab2f257146403be2575e9a033eef48440dbdaac86", "09256f347696fcf6b1084d04714455cec363bc5511b9f0073a3404576c05a5db", 3 => { let manifest = signed_moderation_repro_manifest_fixture(); let expected_bytes = to_bytes(&manifest).expect("encode canonical repro manifest"); let mut file = NamedTempFile::new().expect("repro manifest file"); file.write_all( norito::json::to_json_pretty(&manifest) .expect("render repro json") .as_bytes(), ) .expect("write repro json"); let args = ModerationRegistrySubmitReproArgs { manifest: file.path().to_path_buf(), format: "json".to_string(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, manifest_bytes| { assert_eq!(manifest_bytes, expected_bytes.as_slice()); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "admitted" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"admitted\"")); });
 
-    #[test]
-    fn moderation_registry_list_with_prints_payload() {
-        let args = ModerationRegistryListArgs { limit: Some(5) };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0127, "moderation_registry_submit_corpus_reads_norito_manifest", "sorafs.rs", 135, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c73c5fa53cd5e880bba49e9a4e41df03510b671e45566b2c0010ba38113f9842", "09256f347696fcf6b1084d04714455cec363bc5511b9f0073a3404576c05a5db", 3 => { let manifest = adversarial_corpus_manifest_fixture(); let expected_bytes = to_bytes(&manifest).expect("encode canonical corpus manifest"); let mut file = NamedTempFile::new().expect("corpus manifest file"); file.write_all(&expected_bytes) .expect("write corpus norito"); let args = ModerationRegistrySubmitCorpusArgs { manifest: file.path().to_path_buf(), format: "norito".to_string(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, manifest_bytes| { assert_eq!(manifest_bytes, expected_bytes.as_slice()); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "admitted" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"admitted\"")); });
 
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(5));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "repro_manifests": [
-                        { "manifest_id_hex": "aa", "model_count": 1 }
-                    ],
-                    "adversarial_corpora": []
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0128, "moderation_registry_submit_repro_rejects_invalid_format", "sorafs.rs", 136, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f98faac5990b0b4558a70abc27207992363817e58d9ac0059316ee214a024baf", "7eb027a79ee535c79977b6eac434aa78a9c48fe4dfb04d085c7a3ae941516efc", 2 => { let file = NamedTempFile::new().expect("manifest file"); let args = ModerationRegistrySubmitReproArgs { manifest: file.path().to_path_buf(), format: "yaml".to_string(), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("invalid format must be rejected"); assert!(err.to_string().contains("--format")); assert!(ctx.printed.is_empty()); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"repro_manifests\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0129, "moderation_screening_list_with_prints_payload", "sorafs.rs", 137, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "84bba35c0a6e47ff41ab6ec8782d6c8a6c1637182bd8dcadae287e9b3ee3ec9f", "622757a5625cb21d7f11edd4165eb15cec506a1ea4f6cd2c166c9f714d95a8b4", 3 => { let args = ModerationScreeningListArgs { limit: Some(6) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(6)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "screening_records": [ { "record_id_hex": "aa", "verdict": "quarantine" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"screening_records\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0130, "moderation_screening_submit_reads_authenticated_authority_json", "sorafs.rs", 138, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bbf4884eed92272d9c32301a84b5dc3d11d1a42b9742fc61716f9763a734475f", "bb6f18d6789d112f8bab11cd3f1e175fbd93361bd0cb4e50e5a73e779a6ecfca", 6 => { let idempotency_key = [0xA1_u8; 32]; let expected_idempotency_key = encode(idempotency_key); let uppercase_idempotency_key = format!("0x{}", encode(idempotency_key).to_ascii_uppercase()); let authority_b64 = STANDARD.encode(b"canonical committee aggregate"); let member_one_b64 = STANDARD.encode(b"canonical signed member one"); let member_two_b64 = STANDARD.encode(b"canonical signed member two"); let mut file = NamedTempFile::new().expect("screening result file"); let mut screening_result = Map::new(); screening_result.insert( "idempotency_key_hex".to_owned(), Value::String(uppercase_idempotency_key), ); screening_result.insert( "evidence_kind".to_owned(), Value::String("committee_aggregate".to_owned()), ); screening_result.insert( "authority_b64".to_owned(), Value::String(authority_b64.clone()), ); screening_result.insert( "committee_member_results_b64".to_owned(), Value::Array(vec![ Value::String(member_one_b64.clone()), Value::String(member_two_b64.clone()), ]), ); file.write_all( &norito::json::to_vec(&Value::Object(screening_result)) .expect("serialize screening JSON"), ) .expect("write screening JSON"); let args = ModerationScreeningSubmitArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, request| { assert_eq!(request.idempotency_key_hex, expected_idempotency_key); assert_eq!(request.evidence_kind, "committee_aggregate"); assert_eq!(request.authority_b64, authority_b64); cli_sorafs_exact_check!(eq => request.committee_member_results_b64, [member_one_b64.clone(), member_two_b64.clone()]); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "accepted" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"accepted\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0131, "moderation_screening_submit_rejects_missing_field", "sorafs.rs", 139, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "92870bd606f95cd13fdd04c8d3704f2a76dfcb83d8e594f719b73c976c93ed34", "59bbfa86a8f1f00b3cb47285c0d0da3be6da4867e5be21f86ef53aeff73c885c", 2 => { let mut file = NamedTempFile::new().expect("screening result file"); file.write_all( &norito::json::to_vec(&norito::json!({ "idempotency_key_hex": (encode([0x11_u8; 32])), "evidence_kind": "signed_result", "committee_member_results_b64": [], })) .expect("serialize screening JSON"), ) .expect("write screening JSON"); let args = ModerationScreeningSubmitArgs { input: file.path().to_path_buf(), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _| unreachable!("submit must not run")) .expect_err("missing authority must be rejected"); assert!(err.to_string().contains("authority_b64")); assert!(ctx.printed.is_empty()); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0132, "moderation_quarantine_list_with_prints_payload", "sorafs.rs", 140, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6dac7eed5ec5875d025c73e8f13cf9588869f7958c73de265588243d55dad45a", "4511585165f47f29c2510c92015ded58c15dd848ecd32738ccccacb1b6a60a42", 3 => { let args = ModerationQuarantineListArgs { limit: Some(4) }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(4)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "quarantine_records": [ { "quarantine_id_hex": "aa", "state": "pending_review" } ] }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"quarantine_records\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0133, "moderation_quarantine_object_store_reads_payload_file", "sorafs.rs", 141, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "20e47ef17a1b36ff19558c9df681fe4111d5f7e83477fa54509119d95c2f5e00", "115080f593e3466165b58039f77781f1b78ce6aea872070ecb333a2585935484", 7 => { let quarantine_id = [0xA7_u8; 16]; let mut file = NamedTempFile::new().expect("temp payload"); file.write_all(b"quarantine payload bytes") .expect("write payload"); let args = ModerationQuarantineObjectStoreArgs { quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()), payload_file: file.path().to_path_buf(), captured_at: Some("@1800000310".to_string()), content_type: Some(" application/octet-stream ".to_string()), notes: Some(" sealed via cli ".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id, request| { assert_eq!(id, encode(quarantine_id)); assert_eq!(request.payload, b"quarantine payload bytes"); assert_eq!(request.captured_at_unix, Some(1_800_000_310)); assert_eq!(request.content_type, Some("application/octet-stream")); assert_eq!(request.notes, Some("sealed via cli")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "status": "stored" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"stored\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0134, "moderation_quarantine_object_read_prints_payload_json", "sorafs.rs", 142, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "35c8af6357321e71bd2a253393a3ca7fcc1e1d7a4e53f8cc50addb1b42a5aeb6", "1b7c75f5524d63be49e27e28675439864b30465fac995a255c95dad8fe7110d0", 3 => { let quarantine_id = [0xB8_u8; 16]; let args = ModerationQuarantineObjectReadArgs { quarantine_id: encode(quarantine_id), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id| { assert_eq!(id, encode(quarantine_id)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "status": "read", "payload_b64": "cGF5bG9hZA==" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"payload_b64\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0135, "moderation_quarantine_object_store_rejects_empty_payload_file", "sorafs.rs", 143, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "70e911dc235e1ae24c9f41eadf55b05d054f41b64a3f1556bb4863c0834c28fa", "7df3551178e16e53228d5a87e97ed093e0712fb828f7945d6451c940d924570b", 2 => { let file = NamedTempFile::new().expect("empty payload"); let args = ModerationQuarantineObjectStoreArgs { quarantine_id: encode([0xC9_u8; 16]), payload_file: file.path().to_path_buf(), captured_at: Some("@1800000310".to_string()), content_type: None, notes: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _, _| { unreachable!("submit must not run") }) .expect_err("empty payload must be rejected"); assert!(err.to_string().contains("--payload-file")); assert!(ctx.printed.is_empty()); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0136, "moderation_quarantine_review_builds_request", "sorafs.rs", 144, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6f1d0caf9dfeac699dc001244c1f2256f843da0418d2c149d5129d3afce8f941", "d19f65ffb3b394548c043d595b24d1958ddb32d2bb9e0cabca600707b6b2c64b", 6 => { let quarantine_id = [0xAB_u8; 16]; let args = ModerationQuarantineReviewArgs { quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()), reviewed_by: Some(" operator@moderation ".to_string()), reviewed_at: Some("@1800000210".to_string()), notes: Some(" reviewed locally ".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id, request| { assert_eq!(id, encode(quarantine_id)); assert_eq!(request.reviewed_by, "operator@moderation"); assert_eq!(request.reviewed_at_unix, Some(1_800_000_210)); assert_eq!(request.notes, Some("reviewed locally")); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "state": "reviewed" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"reviewed\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0137, "moderation_quarantine_release_defaults_authority_to_cli_account", "sorafs.rs", 145, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d16bbc3aaac017b817b77401ff9a5668687d1b2d2d96f32c686db1fd968fe7c3", "e2c9a9befd8b1a58448429d8ff2dba03752bfd0d756d9d5a568b91376cf4872f", 6 => { let quarantine_id = [0xCD_u8; 16]; let args = ModerationQuarantineReleaseArgs { quarantine_id: encode(quarantine_id), release_authority: None, released_at: Some("@1800000220".to_string()), notes: None, }; let mut ctx = TestContext::new(); let expected_authority = ctx.config().account.to_string(); args.run_with(&mut ctx, |_client, id, request| { assert_eq!(id, encode(quarantine_id)); assert_eq!(request.release_authority, expected_authority); assert_eq!(request.released_at_unix, Some(1_800_000_220)); assert_eq!(request.notes, None); Ok(Response::builder() .status(StatusCode::ACCEPTED) .header("Content-Type", "application/json") .body(norito::json::to_vec( &norito::json!({ "state": "released" }), )?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"released\"")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0138, "moderation_quarantine_appeal_handoff_reads_json_payload", "sorafs.rs", 146, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "eda6db3479c24c053c211e4d55a929e944fd306b6e7d15593d039362c7a5d7c1", "0d49bc0120e93493c4e6cfd858da960953de047b55b43884b7d30f0922d53ca3", 4 => { let quarantine_id = [0xA4_u8; 16]; let input = write_json_file(&norito::json!({ "class": "content", "backlog": 2_u64, "evidence_size_mb": 8_u64, "payer_account": "payer", "destination_account": "treasury", "asset_definition_id": "xor#wonderland" })); let args = ModerationQuarantineAppealHandoffArgs { quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()), input: input.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id, payload| { assert_eq!(id, encode(quarantine_id)); let value: Value = norito::json::from_slice(payload)?; assert_eq!(value.get("class").and_then(Value::as_str), Some("content")); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.moderation.quarantine.appeal_handoff.v1", "status": "ready_for_deposit" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("ready_for_deposit")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0139, "moderation_quarantine_appeal_handoff_rejects_empty_payload", "sorafs.rs", 147, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f6df1de8d547289d596141387d8bbc0600847527d66d6861a0ed6f50dc48ed2a", "dbb766337f2aa575fe04e58f23349f7553c9967f06bf104fb57bf117dd0d72dc", 2 => { let input = NamedTempFile::new().expect("empty appeal handoff payload"); let args = ModerationQuarantineAppealHandoffArgs { quarantine_id: encode([0xA5_u8; 16]), input: input.path().to_path_buf(), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _, _| { unreachable!("submit must not run") }) .expect_err("empty appeal handoff payload must be rejected"); cli_sorafs_exact_check!(bool => err.to_string() .contains("moderation quarantine appeal handoff payload")); assert!(ctx.printed.is_empty()); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0140, "moderation_quarantine_operator_panel_reads_workflow_view", "sorafs.rs", 148, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "02965cb550dd53ea93d7ae73cb1dbffee941bb60efe407588c8af4f7489906d2", "0ce4258d28b3ba26d12cdd4913377de68f09ac9c2135998b930c09f757e17c9b", 4 => { let quarantine_id = [0xA8_u8; 16]; let args = ModerationQuarantineOperatorPanelArgs { quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()), limit: Some(4), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id, filter| { assert_eq!(id, encode(quarantine_id)); assert_eq!(filter.limit, Some(4)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready" }))?) .unwrap()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("operator_panel")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0141, "moderation_quarantine_operator_panel_rejects_bad_quarantine_id", "sorafs.rs", 149, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fdce79ddf58dca0088a8e7d2626587c77baf930f32afee8a4423a5a97b8ee0a2", "5af24e335339b8c0a692b3e44d2a8d072e58b166ed64008240786c7a4d9d759e", 2 => { let args = ModerationQuarantineOperatorPanelArgs { quarantine_id: "abcd".to_owned(), limit: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _, _| unreachable!("get must not run")) .expect_err("bad quarantine id must be rejected"); assert!(err.to_string().contains("--quarantine-id")); assert!(ctx.printed.is_empty()); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0142, "moderation_quarantine_bridge_plan_derives_workflow_actions", "sorafs.rs", 150, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0a020e4d779795cd75422f67660419dcbd93658731a4dd8a860b8d8028490158", "b0c9356921cff06518d7009a3e226e611523c3d9b622b3abc359baf775db40ce", 9 => { let quarantine_id = [0xA9_u8; 16]; let args = ModerationQuarantineBridgePlanArgs { quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()), limit: Some(5), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, id, filter| { assert_eq!(id, encode(quarantine_id)); assert_eq!(filter.limit, Some(5)); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (encode(quarantine_id)), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "cases": [(fixture_finalized_moderation_case(&[], &[], &[]))], "operator_routes": { "object": "/v1/sorafs/moderation/quarantine/object" }, "next_actions": [ { "action": "read_object", "route": "/v1/sorafs/moderation/quarantine/object", "required": false }, { "action": "submit_native_case_actions", "route": "/v1/sorafs/moderation/ballots", "required": true } ] }))?) .unwrap()) }) .expect("bridge plan should render"); assert_eq!(ctx.printed.len(), 1); let value: Value = norito::json::from_str(&ctx.printed[0]).expect("bridge plan json"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.bridge_plan.v1")); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); let actions = value .get("actions") .and_then(Value::as_array) .expect("actions"); assert_eq!(actions.len(), 2); cli_sorafs_exact_check!(eq => actions[1].get("automation_status").and_then(Value::as_str), Some("waiting_for_native_commit_reveal_finalization")); let cli = actions[1] .get("cli") .and_then(Value::as_array) .expect("cli"); cli_sorafs_exact_check!(bool => cli.iter() .any(|part| part.as_str() == Some("quarantine-case"))); assert!(!ctx.printed[0].contains("payload_b64")); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0143, "moderation_quarantine_bridge_plan_rejects_payload_bytes", "sorafs.rs", 151, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5a5ec3f687a0ec2251ae4770110fc55d08741d33b5ee56e5e6e70b6241210bdf", "9b1fd652a7dc17581172ea389a1af5565e4502d3d54f8bbe94aa9e21dacc848f", 2 => { let quarantine_id = [0xAA_u8; 16]; let args = ModerationQuarantineBridgePlanArgs { quarantine_id: encode(quarantine_id), limit: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _id, _filter| { Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "record": { "state": "reviewed" }, "object_status": "stored", "payload_b64": "c2hvdWxkLW5vdC1iZS1oZXJl", "next_actions": [] }))?) .unwrap()) }) .expect_err("payload bytes must be rejected"); assert!(err.to_string().contains("payload bytes")); assert!(ctx.printed.is_empty()); });
+
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0144, "moderation_quarantine_bridge_plan_rejects_bad_quarantine_id", "sorafs.rs", 152, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3de01fec68dfbefcbdcf6a8cc3db5ebcc934f05d41d4989e984429f4e02e5cec", "5af24e335339b8c0a692b3e44d2a8d072e58b166ed64008240786c7a4d9d759e", 2 => { let args = ModerationQuarantineBridgePlanArgs { quarantine_id: "abcd".to_owned(), limit: None, }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _, _| unreachable!("get must not run")) .expect_err("bad quarantine id must be rejected"); assert!(err.to_string().contains("--quarantine-id")); assert!(ctx.printed.is_empty()); });
 
     #[test]
-    fn moderation_registry_submit_repro_reads_json_manifest() {
-        let manifest = signed_moderation_repro_manifest_fixture();
-        let expected_bytes = to_bytes(&manifest).expect("encode canonical repro manifest");
-        let mut file = NamedTempFile::new().expect("repro manifest file");
-        file.write_all(
-            norito::json::to_json_pretty(&manifest)
-                .expect("render repro json")
-                .as_bytes(),
-        )
-        .expect("write repro json");
-        let args = ModerationRegistrySubmitReproArgs {
-            manifest: file.path().to_path_buf(),
-            format: "json".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, manifest_bytes| {
-            assert_eq!(manifest_bytes, expected_bytes.as_slice());
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "admitted" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"admitted\""));
-    }
-
-    #[test]
-    fn moderation_registry_submit_corpus_reads_norito_manifest() {
-        let manifest = adversarial_corpus_manifest_fixture();
-        let expected_bytes = to_bytes(&manifest).expect("encode canonical corpus manifest");
-        let mut file = NamedTempFile::new().expect("corpus manifest file");
-        file.write_all(&expected_bytes)
-            .expect("write corpus norito");
-        let args = ModerationRegistrySubmitCorpusArgs {
-            manifest: file.path().to_path_buf(),
-            format: "norito".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, manifest_bytes| {
-            assert_eq!(manifest_bytes, expected_bytes.as_slice());
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "admitted" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"admitted\""));
-    }
-
-    #[test]
-    fn moderation_registry_submit_repro_rejects_invalid_format() {
-        let file = NamedTempFile::new().expect("manifest file");
-        let args = ModerationRegistrySubmitReproArgs {
-            manifest: file.path().to_path_buf(),
-            format: "yaml".to_string(),
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("invalid format must be rejected");
-        assert!(err.to_string().contains("--format"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_screening_list_with_prints_payload() {
-        let args = ModerationScreeningListArgs { limit: Some(6) };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(6));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "screening_records": [
-                        { "record_id_hex": "aa", "verdict": "quarantine" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"screening_records\""));
-    }
-
-    #[test]
-    fn moderation_screening_submit_reads_authenticated_authority_json() {
-        let idempotency_key = [0xA1_u8; 32];
-        let expected_idempotency_key = encode(idempotency_key);
-        let uppercase_idempotency_key =
-            format!("0x{}", encode(idempotency_key).to_ascii_uppercase());
-        let authority_b64 = STANDARD.encode(b"canonical committee aggregate");
-        let member_one_b64 = STANDARD.encode(b"canonical signed member one");
-        let member_two_b64 = STANDARD.encode(b"canonical signed member two");
-        let mut file = NamedTempFile::new().expect("screening result file");
-        let mut screening_result = Map::new();
-        screening_result.insert(
-            "idempotency_key_hex".to_owned(),
-            Value::String(uppercase_idempotency_key),
-        );
-        screening_result.insert(
-            "evidence_kind".to_owned(),
-            Value::String("committee_aggregate".to_owned()),
-        );
-        screening_result.insert(
-            "authority_b64".to_owned(),
-            Value::String(authority_b64.clone()),
-        );
-        screening_result.insert(
-            "committee_member_results_b64".to_owned(),
-            Value::Array(vec![
-                Value::String(member_one_b64.clone()),
-                Value::String(member_two_b64.clone()),
-            ]),
-        );
-        file.write_all(
-            &norito::json::to_vec(&Value::Object(screening_result))
-                .expect("serialize screening JSON"),
-        )
-        .expect("write screening JSON");
-        let args = ModerationScreeningSubmitArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, request| {
-            assert_eq!(request.idempotency_key_hex, expected_idempotency_key);
-            assert_eq!(request.evidence_kind, "committee_aggregate");
-            assert_eq!(request.authority_b64, authority_b64);
-            assert_eq!(
-                request.committee_member_results_b64,
-                [member_one_b64.clone(), member_two_b64.clone()]
+    fn moderation_quarantine_notifications_run_does_not_follow_cross_origin_redirects() {
+        for canary in [false, true] {
+            let manifest = write_json_file(&juror_notifications_manifest_fixture(false));
+            let origin = TcpListener::bind("127.0.0.1:0").expect("bind redirect origin");
+            let origin_addr = origin.local_addr().expect("redirect origin address");
+            let target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+            let target_addr = target.local_addr().expect("redirect target address");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = origin.accept().expect("accept webhook request");
+                let mut request = [0_u8; 8192];
+                let len = stream.read(&mut request).expect("read webhook request");
+                assert!(request[..len].starts_with(b"POST "));
+                write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .expect("write redirect response");
+            });
+            let webhook_url = format!("http://{origin_addr}/webhook");
+            let mut ctx = TestContext::new();
+            if canary {
+                ModerationQuarantineNotificationsCanaryArgs {
+                    manifest: manifest.path().to_path_buf(),
+                    webhook_url,
+                    out: None,
+                    timeout_secs: 1,
+                }
+                .run(&mut ctx)
+                .expect("redirect must produce failed canary evidence");
+                let evidence: Value =
+                    norito::json::from_str(&ctx.printed[0]).expect("redirect canary evidence JSON");
+                assert_eq!(evidence["status"].as_str(), Some("failed"));
+                assert_eq!(evidence["accepted_count"].as_u64(), Some(0));
+                assert_eq!(evidence["probes"][0]["response_status"].as_u64(), Some(307));
+            } else {
+                let err = ModerationQuarantineNotificationsDeliverArgs {
+                    manifest: manifest.path().to_path_buf(),
+                    out_dir: None,
+                    webhook_url: Some(webhook_url),
+                    timeout_secs: 1,
+                }
+                .run(&mut ctx)
+                .expect_err("redirected delivery must fail");
+                assert!(err.to_string().contains("status 307"));
+                assert!(ctx.printed.is_empty());
+            }
+            server.join().expect("redirect server finished");
+            target
+                .set_nonblocking(true)
+                .expect("set target nonblocking");
+            assert!(
+                matches!(target.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+                "cross-origin redirect target must receive no connection"
             );
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "accepted" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"accepted\""));
+        }
     }
 
     #[test]
-    fn moderation_screening_submit_rejects_missing_field() {
-        let mut file = NamedTempFile::new().expect("screening result file");
-        file.write_all(
-            &norito::json::to_vec(&norito::json!({
-                "idempotency_key_hex": (encode([0x11_u8; 32])),
-                "evidence_kind": "signed_result",
-                "committee_member_results_b64": [],
-            }))
-            .expect("serialize screening JSON"),
-        )
-        .expect("write screening JSON");
-        let args = ModerationScreeningSubmitArgs {
-            input: file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _| unreachable!("submit must not run"))
-            .expect_err("missing authority must be rejected");
-        assert!(err.to_string().contains("authority_b64"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_list_with_prints_payload() {
-        let args = ModerationQuarantineListArgs { limit: Some(4) };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, filter| {
-            assert_eq!(filter.limit, Some(4));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "quarantine_records": [
-                        { "quarantine_id_hex": "aa", "state": "pending_review" }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"quarantine_records\""));
-    }
-
-    #[test]
-    fn moderation_quarantine_object_store_reads_payload_file() {
-        let quarantine_id = [0xA7_u8; 16];
-        let mut file = NamedTempFile::new().expect("temp payload");
-        file.write_all(b"quarantine payload bytes")
-            .expect("write payload");
-        let args = ModerationQuarantineObjectStoreArgs {
-            quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()),
-            payload_file: file.path().to_path_buf(),
-            captured_at: Some("@1800000310".to_string()),
-            content_type: Some(" application/octet-stream ".to_string()),
-            notes: Some(" sealed via cli ".to_string()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id, request| {
-            assert_eq!(id, encode(quarantine_id));
-            assert_eq!(request.payload, b"quarantine payload bytes");
-            assert_eq!(request.captured_at_unix, Some(1_800_000_310));
-            assert_eq!(request.content_type, Some("application/octet-stream"));
-            assert_eq!(request.notes, Some("sealed via cli"));
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "status": "stored" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"stored\""));
-    }
-
-    #[test]
-    fn moderation_quarantine_object_read_prints_payload_json() {
-        let quarantine_id = [0xB8_u8; 16];
-        let args = ModerationQuarantineObjectReadArgs {
-            quarantine_id: encode(quarantine_id),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id| {
-            assert_eq!(id, encode(quarantine_id));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "status": "read",
-                    "payload_b64": "cGF5bG9hZA=="
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"payload_b64\""));
-    }
-
-    #[test]
-    fn moderation_quarantine_object_store_rejects_empty_payload_file() {
-        let file = NamedTempFile::new().expect("empty payload");
-        let args = ModerationQuarantineObjectStoreArgs {
-            quarantine_id: encode([0xC9_u8; 16]),
-            payload_file: file.path().to_path_buf(),
-            captured_at: Some("@1800000310".to_string()),
-            content_type: None,
-            notes: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _, _| {
-                unreachable!("submit must not run")
-            })
-            .expect_err("empty payload must be rejected");
-        assert!(err.to_string().contains("--payload-file"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_review_builds_request() {
-        let quarantine_id = [0xAB_u8; 16];
-        let args = ModerationQuarantineReviewArgs {
-            quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()),
-            reviewed_by: Some(" operator@moderation ".to_string()),
-            reviewed_at: Some("@1800000210".to_string()),
-            notes: Some(" reviewed locally ".to_string()),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id, request| {
-            assert_eq!(id, encode(quarantine_id));
-            assert_eq!(request.reviewed_by, "operator@moderation");
-            assert_eq!(request.reviewed_at_unix, Some(1_800_000_210));
-            assert_eq!(request.notes, Some("reviewed locally"));
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "state": "reviewed" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"reviewed\""));
-    }
-
-    #[test]
-    fn moderation_quarantine_release_defaults_authority_to_cli_account() {
-        let quarantine_id = [0xCD_u8; 16];
-        let args = ModerationQuarantineReleaseArgs {
-            quarantine_id: encode(quarantine_id),
-            release_authority: None,
-            released_at: Some("@1800000220".to_string()),
-            notes: None,
-        };
-        let mut ctx = TestContext::new();
-        let expected_authority = ctx.config().account.to_string();
-
-        args.run_with(&mut ctx, |_client, id, request| {
-            assert_eq!(id, encode(quarantine_id));
-            assert_eq!(request.release_authority, expected_authority);
-            assert_eq!(request.released_at_unix, Some(1_800_000_220));
-            assert_eq!(request.notes, None);
-            Ok(Response::builder()
-                .status(StatusCode::ACCEPTED)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(
-                    &norito::json!({ "state": "released" }),
-                )?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"released\""));
-    }
-
-    #[test]
-    fn moderation_quarantine_appeal_handoff_reads_json_payload() {
-        let quarantine_id = [0xA4_u8; 16];
-        let input = write_json_file(&norito::json!({
-            "class": "content",
-            "backlog": 2_u64,
-            "evidence_size_mb": 8_u64,
-            "payer_account": "payer",
-            "destination_account": "treasury",
-            "asset_definition_id": "xor#wonderland"
-        }));
-        let args = ModerationQuarantineAppealHandoffArgs {
-            quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()),
-            input: input.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id, payload| {
-            assert_eq!(id, encode(quarantine_id));
-            let value: Value = norito::json::from_slice(payload)?;
-            assert_eq!(value.get("class").and_then(Value::as_str), Some("content"));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.moderation.quarantine.appeal_handoff.v1",
-                    "status": "ready_for_deposit"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("ready_for_deposit"));
-    }
-
-    #[test]
-    fn moderation_quarantine_appeal_handoff_rejects_empty_payload() {
-        let input = NamedTempFile::new().expect("empty appeal handoff payload");
-        let args = ModerationQuarantineAppealHandoffArgs {
-            quarantine_id: encode([0xA5_u8; 16]),
-            input: input.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _, _| {
-                unreachable!("submit must not run")
-            })
-            .expect_err("empty appeal handoff payload must be rejected");
-        assert!(
-            err.to_string()
-                .contains("moderation quarantine appeal handoff payload")
-        );
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_operator_panel_reads_workflow_view() {
-        let quarantine_id = [0xA8_u8; 16];
-        let args = ModerationQuarantineOperatorPanelArgs {
-            quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()),
-            limit: Some(4),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id, filter| {
-            assert_eq!(id, encode(quarantine_id));
-            assert_eq!(filter.limit, Some(4));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                    "status": "ready"
-                }))?)
-                .unwrap())
-        })
-        .expect("run should succeed");
-
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("operator_panel"));
-    }
-
-    #[test]
-    fn moderation_quarantine_operator_panel_rejects_bad_quarantine_id() {
-        let args = ModerationQuarantineOperatorPanelArgs {
-            quarantine_id: "abcd".to_owned(),
-            limit: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _, _| unreachable!("get must not run"))
-            .expect_err("bad quarantine id must be rejected");
-        assert!(err.to_string().contains("--quarantine-id"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_bridge_plan_derives_workflow_actions() {
-        let quarantine_id = [0xA9_u8; 16];
-        let args = ModerationQuarantineBridgePlanArgs {
-            quarantine_id: format!("0x{}", encode(quarantine_id).to_ascii_uppercase()),
-            limit: Some(5),
-        };
-        let mut ctx = TestContext::new();
-
-        args.run_with(&mut ctx, |_client, id, filter| {
-            assert_eq!(id, encode(quarantine_id));
-            assert_eq!(filter.limit, Some(5));
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&norito::json!({
-                    "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                    "status": "ready",
-                    "record": {
-                        "quarantine_id_hex": (encode(quarantine_id)),
-                        "state": "reviewed"
-                    },
-                    "object_status": "stored",
-                    "case_count": 1_u64,
-                    "returned_case_count": 1_u64,
-                    "cases": [(fixture_finalized_moderation_case(&[], &[], &[]))],
-                    "operator_routes": {
-                        "object": "/v1/sorafs/moderation/quarantine/object"
-                    },
-                    "next_actions": [
-                        {
-                            "action": "read_object",
-                            "route": "/v1/sorafs/moderation/quarantine/object",
-                            "required": false
-                        },
-                        {
-                            "action": "submit_native_case_actions",
-                            "route": "/v1/sorafs/moderation/ballots",
-                            "required": true
-                        }
-                    ]
-                }))?)
-                .unwrap())
-        })
-        .expect("bridge plan should render");
-
-        assert_eq!(ctx.printed.len(), 1);
-        let value: Value = norito::json::from_str(&ctx.printed[0]).expect("bridge plan json");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.bridge_plan.v1")
-        );
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        let actions = value
-            .get("actions")
-            .and_then(Value::as_array)
-            .expect("actions");
-        assert_eq!(actions.len(), 2);
-        assert_eq!(
-            actions[1].get("automation_status").and_then(Value::as_str),
-            Some("waiting_for_native_commit_reveal_finalization")
-        );
-        let cli = actions[1]
-            .get("cli")
-            .and_then(Value::as_array)
-            .expect("cli");
-        assert!(
-            cli.iter()
-                .any(|part| part.as_str() == Some("quarantine-case"))
-        );
-        assert!(!ctx.printed[0].contains("payload_b64"));
-    }
-
-    #[test]
-    fn moderation_quarantine_bridge_plan_rejects_payload_bytes() {
-        let quarantine_id = [0xAA_u8; 16];
-        let args = ModerationQuarantineBridgePlanArgs {
-            quarantine_id: encode(quarantine_id),
-            limit: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _id, _filter| {
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                        "record": {
-                            "state": "reviewed"
-                        },
-                        "object_status": "stored",
-                        "payload_b64": "c2hvdWxkLW5vdC1iZS1oZXJl",
-                        "next_actions": []
-                    }))?)
-                    .unwrap())
-            })
-            .expect_err("payload bytes must be rejected");
-        assert!(err.to_string().contains("payload bytes"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_bridge_plan_rejects_bad_quarantine_id() {
-        let args = ModerationQuarantineBridgePlanArgs {
-            quarantine_id: "abcd".to_owned(),
-            limit: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _, _| unreachable!("get must not run"))
-            .expect_err("bad quarantine id must be rejected");
-        assert!(err.to_string().contains("--quarantine-id"));
-        assert!(ctx.printed.is_empty());
+    fn sorafs_get_canary_runs_do_not_follow_cross_origin_redirects() {
+        for command in 0_u8..3 {
+            let origin = TcpListener::bind("127.0.0.1:0").expect("bind redirect origin");
+            let origin_addr = origin.local_addr().expect("redirect origin address");
+            let target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+            let target_addr = target.local_addr().expect("redirect target address");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = origin.accept().expect("accept GET canary request");
+                let mut request = [0_u8; 8192];
+                let len = stream.read(&mut request).expect("read GET canary request");
+                assert!(request[..len].starts_with(b"GET "));
+                write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/substitute\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .expect("write redirect response");
+            });
+            let base_url = format!("http://{origin_addr}/root");
+            let mut ctx = TestContext::new();
+            match command {
+                0 => {
+                    let error = TransparencyExplorerCanaryArgs {
+                        torii_url: Some(base_url),
+                        limit: None,
+                        timeout_secs: 1,
+                        out: None,
+                    }
+                    .run(&mut ctx)
+                    .expect_err("explorer redirect must fail");
+                    assert!(error.to_string().contains("307"));
+                    assert!(ctx.printed.is_empty());
+                }
+                1 => {
+                    TransparencyPublicationCanaryArgs {
+                        torii_url: Some(base_url),
+                        cycle_ids: Vec::new(),
+                        limit: None,
+                        timeout_secs: 1,
+                        out: None,
+                    }
+                    .run(&mut ctx)
+                    .expect("publication redirect must emit failed evidence");
+                    let evidence: Value = norito::json::from_str(&ctx.printed[0])
+                        .expect("publication redirect evidence JSON");
+                    assert_eq!(evidence["status"].as_str(), Some("failed"));
+                    assert_eq!(evidence["routes"][0]["status_code"].as_u64(), Some(307));
+                    assert_eq!(evidence["routes"][0]["passed"].as_bool(), Some(false));
+                }
+                2 => {
+                    let error = ModerationQuarantineOperatorCanaryArgs {
+                        operator_url: base_url,
+                        quarantine_id: "ba".repeat(16),
+                        limit: None,
+                        timeout_secs: 1,
+                        out: None,
+                    }
+                    .run(&mut ctx)
+                    .expect_err("operator redirect must fail");
+                    assert!(error.to_string().contains("307"));
+                    assert!(ctx.printed.is_empty());
+                }
+                _ => unreachable!("bounded GET canary selector"),
+            }
+            server.join().expect("redirect server finished");
+            target.set_nonblocking(true).expect("nonblocking target");
+            assert!(
+                matches!(target.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+                "cross-origin redirect target must receive no GET connection"
+            );
+        }
     }
 
     fn moderation_operator_canary_fixture_json(
@@ -23255,10 +19483,7 @@ mod tests {
         let parsed = Url::parse(url).expect("canary URL should parse");
         let path = parsed.path();
         if path.contains("/quarantine/") {
-            assert!(
-                path.contains(&format!("/quarantine/{quarantine_id_hex}/")),
-                "unexpected canary quarantine route: {path}"
-            );
+            cli_sorafs_exact_check!(bool => path.contains(&format!("/quarantine/{quarantine_id_hex}/")), "unexpected canary quarantine route: {path}");
         }
         if path.ends_with("/healthz")
             || path.ends_with("/v1/sorafs/moderation/operator-panel/status")
@@ -23339,137 +19564,11 @@ mod tests {
         panic!("unexpected canary route: {url}");
     }
 
-    #[test]
-    fn moderation_quarantine_operator_canary_builds_payload_free_evidence() {
-        let quarantine_id = [0xBA_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let out_dir = TempDir::new().expect("canary evidence dir");
-        let out = out_dir.path().join("nested/evidence.json");
-        let args = ModerationQuarantineOperatorCanaryArgs {
-            operator_url: " https://operator.test/root ".to_string(),
-            quarantine_id: format!("0x{}", quarantine_id_hex.to_ascii_uppercase()),
-            limit: Some(4),
-            timeout_secs: 1,
-            out: Some(out.clone()),
-        };
-        let mut ctx = TestContext::new();
-        let mut requested = Vec::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0145, "moderation_quarantine_operator_canary_builds_payload_free_evidence", "sorafs.rs", 155, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "30dcdf3cf6ad0f94e050ac651c3e2c4b86aa317845da84dbd980dd65f0844aa4", "e08548b7a1d8477fb17afa79e77b47d46a95b0c830b743da46c6459ba22a36cb", 14 => { let quarantine_id = [0xBA_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let out_dir = TempDir::new().expect("canary evidence dir"); let out = out_dir.path().join("nested/evidence.json"); let args = ModerationQuarantineOperatorCanaryArgs { operator_url: " https://operator.test/root ".to_string(), quarantine_id: format!("0x{}", quarantine_id_hex.to_ascii_uppercase()), limit: Some(4), timeout_secs: 1, out: Some(out.clone()), }; let mut ctx = TestContext::new(); let mut requested = Vec::new(); args.run_with_fetch(&mut ctx, |url| { requested.push(url.to_string()); moderation_operator_canary_fixture_response( url, &quarantine_id_hex, false, "sorafs.moderation.quarantine.bridge_plan.v1", ) }) .expect("operator canary should render evidence"); assert_eq!(requested.len(), 8); assert_eq!(ctx.printed.len(), 1); assert!(!ctx.printed[0].contains("payload_b64")); let value: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.operator_canary.v1")); assert_eq!(value.get("status").and_then(Value::as_str), Some("passed")); assert_eq!(value.get("limit").and_then(Value::as_u64), Some(4)); assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(8)); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); let routes = value .get("routes") .and_then(Value::as_array) .expect("canary routes"); assert_eq!(routes.len(), 8); cli_sorafs_exact_check!(bool => routes .iter() .any(|route| route.get("name").and_then(Value::as_str) == Some("commit_reveal_status"))); let operator_panel = routes .iter() .find(|route| route.get("name").and_then(Value::as_str) == Some("operator_panel")) .expect("operator-panel route evidence"); let operator_panel_url = operator_panel .get("url") .and_then(Value::as_str) .expect("operator-panel URL"); assert!(operator_panel_url.contains("/root/v1/sorafs/moderation/quarantine/")); assert!(operator_panel_url.contains("limit=4")); cli_sorafs_exact_check!(bool => routes.iter().all(|route| { route.get("payload_bytes_included").and_then(Value::as_bool) == Some(false) })); let written: Value = norito::json::from_slice(&fs::read(out).expect("written canary evidence")) .expect("written evidence JSON"); cli_sorafs_exact_check!(eq => written.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.operator_canary.v1")); });
 
-        args.run_with_fetch(&mut ctx, |url| {
-            requested.push(url.to_string());
-            moderation_operator_canary_fixture_response(
-                url,
-                &quarantine_id_hex,
-                false,
-                "sorafs.moderation.quarantine.bridge_plan.v1",
-            )
-        })
-        .expect("operator canary should render evidence");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0146, "moderation_quarantine_operator_canary_rejects_payload_bytes", "sorafs.rs", 156, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "2c048af6600520a348a7a5fef97792dbf92f5db5763978592eb011a258f352ce", "9b1fd652a7dc17581172ea389a1af5565e4502d3d54f8bbe94aa9e21dacc848f", 2 => { let quarantine_id = [0xBB_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let args = ModerationQuarantineOperatorCanaryArgs { operator_url: "https://operator.test/root".to_string(), quarantine_id: quarantine_id_hex.clone(), limit: Some(4), timeout_secs: 1, out: None, }; let mut ctx = TestContext::new(); let err = args .run_with_fetch(&mut ctx, |url| { moderation_operator_canary_fixture_response( url, &quarantine_id_hex, true, "sorafs.moderation.quarantine.bridge_plan.v1", ) }) .expect_err("operator canary must reject payload bytes"); assert!(err.to_string().contains("payload bytes")); assert!(ctx.printed.is_empty()); });
 
-        assert_eq!(requested.len(), 8);
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(!ctx.printed[0].contains("payload_b64"));
-        let value: Value = norito::json::from_str(&ctx.printed[0]).expect("canary evidence JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.operator_canary.v1")
-        );
-        assert_eq!(value.get("status").and_then(Value::as_str), Some("passed"));
-        assert_eq!(value.get("limit").and_then(Value::as_u64), Some(4));
-        assert_eq!(value.get("route_count").and_then(Value::as_u64), Some(8));
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        let routes = value
-            .get("routes")
-            .and_then(Value::as_array)
-            .expect("canary routes");
-        assert_eq!(routes.len(), 8);
-        assert!(
-            routes
-                .iter()
-                .any(|route| route.get("name").and_then(Value::as_str)
-                    == Some("commit_reveal_status"))
-        );
-        let operator_panel = routes
-            .iter()
-            .find(|route| route.get("name").and_then(Value::as_str) == Some("operator_panel"))
-            .expect("operator-panel route evidence");
-        let operator_panel_url = operator_panel
-            .get("url")
-            .and_then(Value::as_str)
-            .expect("operator-panel URL");
-        assert!(operator_panel_url.contains("/root/v1/sorafs/moderation/quarantine/"));
-        assert!(operator_panel_url.contains("limit=4"));
-        assert!(routes.iter().all(|route| {
-            route.get("payload_bytes_included").and_then(Value::as_bool) == Some(false)
-        }));
-
-        let written: Value =
-            norito::json::from_slice(&fs::read(out).expect("written canary evidence"))
-                .expect("written evidence JSON");
-        assert_eq!(
-            written.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.operator_canary.v1")
-        );
-    }
-
-    #[test]
-    fn moderation_quarantine_operator_canary_rejects_payload_bytes() {
-        let quarantine_id = [0xBB_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let args = ModerationQuarantineOperatorCanaryArgs {
-            operator_url: "https://operator.test/root".to_string(),
-            quarantine_id: quarantine_id_hex.clone(),
-            limit: Some(4),
-            timeout_secs: 1,
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with_fetch(&mut ctx, |url| {
-                moderation_operator_canary_fixture_response(
-                    url,
-                    &quarantine_id_hex,
-                    true,
-                    "sorafs.moderation.quarantine.bridge_plan.v1",
-                )
-            })
-            .expect_err("operator canary must reject payload bytes");
-
-        assert!(err.to_string().contains("payload bytes"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn moderation_quarantine_operator_canary_rejects_schema_drift() {
-        let quarantine_id = [0xBC_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let args = ModerationQuarantineOperatorCanaryArgs {
-            operator_url: "https://operator.test/root".to_string(),
-            quarantine_id: quarantine_id_hex.clone(),
-            limit: None,
-            timeout_secs: 1,
-            out: None,
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with_fetch(&mut ctx, |url| {
-                moderation_operator_canary_fixture_response(
-                    url,
-                    &quarantine_id_hex,
-                    false,
-                    "sorafs.moderation.quarantine.unexpected_bridge_plan.v1",
-                )
-            })
-            .expect_err("operator canary must reject schema drift");
-
-        assert!(err.to_string().contains("schema"));
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0147, "moderation_quarantine_operator_canary_rejects_schema_drift", "sorafs.rs", 157, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1ca1abc9d6ea51c0a03916f404cbb7eaf465790977c9e2791587142ec916721f", "8280ad6d444b986f451fcecdab82368eee287671f2d2e04e34cad7cdecb4ac85", 2 => { let quarantine_id = [0xBC_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let args = ModerationQuarantineOperatorCanaryArgs { operator_url: "https://operator.test/root".to_string(), quarantine_id: quarantine_id_hex.clone(), limit: None, timeout_secs: 1, out: None, }; let mut ctx = TestContext::new(); let err = args .run_with_fetch(&mut ctx, |url| { moderation_operator_canary_fixture_response( url, &quarantine_id_hex, false, "sorafs.moderation.quarantine.unexpected_bridge_plan.v1", ) }) .expect_err("operator canary must reject schema drift"); assert!(err.to_string().contains("schema")); assert!(ctx.printed.is_empty()); });
 
     struct FixtureModerationOperatorPanelSource {
         expected_quarantine_id_hex: String,
@@ -23690,598 +19789,31 @@ mod tests {
         service.handle_request(&request)
     }
 
-    #[test]
-    fn moderation_operator_service_routes_operator_panel_with_query_limit() {
-        let quarantine_id = [0xAB_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            Some(7),
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/operator-panel?limit=7 HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0148, "moderation_operator_service_routes_operator_panel_with_query_limit", "sorafs.rs", 158, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "901dbcc4be415b13a12a59e31c46d07f1126e78c5082b86554ca7c350329b73b", "e26851bd3d4ec84eb818dfd964e478e46d0568789a23bc7ff5f88d4ad797c858", 3 => { let quarantine_id = [0xAB_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, Some(7), norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/operator-panel?limit=7 HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::OK); let value: Value = norito::json::from_slice(&response.body).expect("operator panel JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.operator_panel.v1")); assert!(!String::from_utf8_lossy(&response.body).contains("payload_b64")); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let value: Value = norito::json::from_slice(&response.body).expect("operator panel JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.operator_panel.v1")
-        );
-        assert!(!String::from_utf8_lossy(&response.body).contains("payload_b64"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0149, "moderation_operator_service_builds_bridge_plan_without_payload", "sorafs.rs", 159, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f1bbdcfe5442fdd93f4a1e4b1bd785a86368abd6ca7565bf39328ad0b4b5751d", "dd02697ad6eeac3944f68110a1aa3b83d02742b1ad3c34f71f34ae8a54ed6f0d", 4 => { let quarantine_id = [0xAC_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, Some(5), norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 0_u64, "returned_case_count": 0_u64, "cases": [], "next_actions": [{ "action": "review", "route": "/v1/sorafs/moderation/quarantine/review", "required": true }] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/bridge-plan HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::OK); let value: Value = norito::json::from_slice(&response.body).expect("bridge plan JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.bridge_plan.v1")); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); let actions = value .get("actions") .and_then(Value::as_array) .expect("planned actions"); cli_sorafs_exact_check!(eq => actions[0].get("automation_status").and_then(Value::as_str), Some("operator_review_required")); });
 
-    #[test]
-    fn moderation_operator_service_builds_bridge_plan_without_payload() {
-        let quarantine_id = [0xAC_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            Some(5),
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 0_u64,
-                "returned_case_count": 0_u64,
-                "cases": [],
-                "next_actions": [{
-                    "action": "review",
-                    "route": "/v1/sorafs/moderation/quarantine/review",
-                    "required": true
-                }]
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/bridge-plan HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0150, "moderation_operator_service_builds_juror_plan_without_payload", "sorafs.rs", 160, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "990e7abd12742dd70492fc82259aa2d3247941258d3f4756a1b95945f5105db7", "404c03f89a3ed927d5e0103c00cc949ff7c7192e14fd8cbd09964235c18760eb", 11 => { let quarantine_id = [0xA4_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, Some(2), norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "truncated_cases": false, "cases": [( fixture_finalized_moderation_case( &["juror-a@moderation", "juror-b@moderation"], &["juror-a@moderation"], &[], ) )], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::OK); let body = String::from_utf8(response.body.clone()).expect("juror plan body UTF-8"); assert!(!body.contains("payload_b64")); let value: Value = norito::json::from_slice(&response.body).expect("juror plan JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.juror_plan.v1")); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value.get("notification_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => value.get("pending_commit_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => value.get("pending_reveal_count").and_then(Value::as_u64), Some(1)); let ballots = value .get("ballots") .and_then(Value::as_array) .expect("planned ballots"); let jurors = ballots[0] .get("jurors") .and_then(Value::as_array) .expect("planned jurors"); cli_sorafs_exact_check!(eq => jurors[0].get("notification_status").and_then(Value::as_str), Some("reveal_required")); cli_sorafs_exact_check!(eq => jurors[0].get("signed_by").and_then(Value::as_str), Some("juror-a@moderation")); cli_sorafs_exact_check!(eq => jurors[1].get("notification_status").and_then(Value::as_str), Some("commit_required")); cli_sorafs_exact_check!(eq => jurors[1] .get("routes") .and_then(Value::as_object) .and_then(|routes| routes.get("commit")) .and_then(Value::as_str), Some("/v1/sorafs/moderation/ballots/commits")); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let value: Value = norito::json::from_slice(&response.body).expect("bridge plan JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.bridge_plan.v1")
-        );
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        let actions = value
-            .get("actions")
-            .and_then(Value::as_array)
-            .expect("planned actions");
-        assert_eq!(
-            actions[0].get("automation_status").and_then(Value::as_str),
-            Some("operator_review_required")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0151, "moderation_operator_service_builds_juror_notifications_without_payload", "sorafs.rs", 161, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "714d22685a7c9d0abfb5087c2d3ca674e85a28593816c954010efaab6c937125", "caf74327d8534c1f6729f56358ab9e4d2b0bd235e0d8451026cd5dc9bd610afc", 16 => { let quarantine_id = [0xA6_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, Some(3), norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "truncated_cases": false, "cases": [( fixture_finalized_moderation_case( &[ "juror-a@moderation", "juror-b@moderation", "juror-c@moderation", ], &["juror-a@moderation", "juror-c@moderation"], &["juror-c@moderation"], ) )], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::OK); let body = String::from_utf8(response.body.clone()).expect("notification body UTF-8"); assert!(!body.contains("payload_b64")); let value: Value = norito::json::from_slice(&response.body).expect("juror notifications JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.juror_notifications.v1")); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value.get("planned_juror_count").and_then(Value::as_u64), Some(3)); cli_sorafs_exact_check!(eq => value.get("notification_count").and_then(Value::as_u64), Some(2)); cli_sorafs_exact_check!(eq => value.get("skipped_complete_count").and_then(Value::as_u64), Some(1)); let notifications = value .get("notifications") .and_then(Value::as_array) .expect("notifications"); assert_eq!(notifications.len(), 2); cli_sorafs_exact_check!(eq => notifications[0].get("action").and_then(Value::as_str), Some("submit_reveal")); cli_sorafs_exact_check!(eq => notifications[0].get("route").and_then(Value::as_str), Some("/v1/sorafs/moderation/ballots/reveals")); cli_sorafs_exact_check!(eq => notifications[1].get("action").and_then(Value::as_str), Some("submit_commit")); cli_sorafs_exact_check!(eq => notifications[1].get("route").and_then(Value::as_str), Some("/v1/sorafs/moderation/ballots/commits")); cli_sorafs_exact_check!(eq => notifications[1] .get("private_payload_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => notifications[1] .get("delivery_id") .and_then(Value::as_str) .map(str::len), Some(64)); cli_sorafs_exact_check!(bool => notifications[1] .get("body") .and_then(Value::as_str) .expect("notification body") .contains("carries no payload bytes")); });
 
-    #[test]
-    fn moderation_operator_service_builds_juror_plan_without_payload() {
-        let quarantine_id = [0xA4_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            Some(2),
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "truncated_cases": false,
-                "cases": [(
-                    fixture_finalized_moderation_case(
-                        &["juror-a@moderation", "juror-b@moderation"],
-                        &["juror-a@moderation"],
-                        &[],
-                    )
-                )],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0152, "moderation_operator_service_builds_commit_reveal_status_without_payload", "sorafs.rs", 162, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "b80c813ba7de9ee78299c73a21342a677a7ae46fa031ac8d3c7f1ba63ff23a7e", "d54c2e83691f2483b1d1fca2b10219ced6960489370d132768abd34b532dfef4", 14 => { let quarantine_id = [0xA8_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, Some(3), norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "truncated_cases": false, "cases": [( fixture_finalized_moderation_case( &[ "juror-a@moderation", "juror-b@moderation", "juror-c@moderation", ], &["juror-a@moderation", "juror-c@moderation"], &["juror-a@moderation", "juror-c@moderation"], ) )], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::OK); let body = String::from_utf8(response.body.clone()).expect("status body UTF-8"); assert!(!body.contains("payload_b64")); let value: Value = norito::json::from_slice(&response.body).expect("commit/reveal status JSON"); cli_sorafs_exact_check!(eq => value.get("schema").and_then(Value::as_str), Some("sorafs.moderation.quarantine.commit_reveal_status.v1")); cli_sorafs_exact_check!(eq => value.get("payload_bytes_included").and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value .get("private_payloads_included") .and_then(Value::as_bool), Some(false)); cli_sorafs_exact_check!(eq => value.get("tally_ready_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => value.get("pending_commit_count").and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => value.get("pending_reveal_count").and_then(Value::as_u64), Some(0)); let ballots = value .get("ballots") .and_then(Value::as_array) .expect("ballot statuses"); cli_sorafs_exact_check!(eq => ballots[0].get("next_action").and_then(Value::as_str), Some("submit_tally")); cli_sorafs_exact_check!(eq => ballots[0].get("ready_to_tally").and_then(Value::as_bool), Some(true)); let missing_commit = ballots[0] .get("missing_commit_jurors") .and_then(Value::as_array) .expect("missing commit jurors"); assert_eq!(missing_commit[0].as_str(), Some("juror-b@moderation")); cli_sorafs_exact_check!(eq => ballots[0] .get("tally_request") .and_then(Value::as_object) .and_then(|request| request.get("route")) .and_then(Value::as_str), Some("/v1/sorafs/moderation/ballots/tally")); cli_sorafs_exact_check!(eq => ballots[0] .get("tally_request") .and_then(Value::as_object) .and_then(|request| request.get("submission")) .and_then(Value::as_str), Some("caller-signed-native-transaction")); cli_sorafs_exact_check!(bool => ballots[0] .get("tally_request") .and_then(Value::as_object) .is_some_and(|request| !request.contains_key("body"))); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let body = String::from_utf8(response.body.clone()).expect("juror plan body UTF-8");
-        assert!(!body.contains("payload_b64"));
-        let value: Value = norito::json::from_slice(&response.body).expect("juror plan JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.juror_plan.v1")
-        );
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value.get("notification_count").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            value.get("pending_commit_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            value.get("pending_reveal_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        let ballots = value
-            .get("ballots")
-            .and_then(Value::as_array)
-            .expect("planned ballots");
-        let jurors = ballots[0]
-            .get("jurors")
-            .and_then(Value::as_array)
-            .expect("planned jurors");
-        assert_eq!(
-            jurors[0].get("notification_status").and_then(Value::as_str),
-            Some("reveal_required")
-        );
-        assert_eq!(
-            jurors[0].get("signed_by").and_then(Value::as_str),
-            Some("juror-a@moderation")
-        );
-        assert_eq!(
-            jurors[1].get("notification_status").and_then(Value::as_str),
-            Some("commit_required")
-        );
-        assert_eq!(
-            jurors[1]
-                .get("routes")
-                .and_then(Value::as_object)
-                .and_then(|routes| routes.get("commit"))
-                .and_then(Value::as_str),
-            Some("/v1/sorafs/moderation/ballots/commits")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0153, "moderation_operator_service_rejects_juror_plan_payload_bytes", "sorafs.rs", 163, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "12bc27c139613671124e196831f17d4739c1972d8bc99051481f4a7b0ed91d84", "9d8c827cb5930a5781c176cfb03556c0f3863738a36c70e3dfd5b1b10c457b0c", 2 => { let quarantine_id = [0xA5_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, None, norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "cases": [(fixture_payload_bearing_finalized_moderation_case())], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::BAD_GATEWAY); let body = String::from_utf8(response.body).expect("error JSON is UTF-8"); assert!(body.contains("payload bytes")); });
 
-    #[test]
-    fn moderation_operator_service_builds_juror_notifications_without_payload() {
-        let quarantine_id = [0xA6_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            Some(3),
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "truncated_cases": false,
-                "cases": [(
-                    fixture_finalized_moderation_case(
-                        &[
-                            "juror-a@moderation",
-                            "juror-b@moderation",
-                            "juror-c@moderation",
-                        ],
-                        &["juror-a@moderation", "juror-c@moderation"],
-                        &["juror-c@moderation"],
-                    )
-                )],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0154, "moderation_operator_service_rejects_juror_notifications_payload_bytes", "sorafs.rs", 164, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a47b7aabc041f804fefd8dd96e265c6c24f57e83aa9014d3201b57aff5e4e83b", "9d8c827cb5930a5781c176cfb03556c0f3863738a36c70e3dfd5b1b10c457b0c", 2 => { let quarantine_id = [0xA7_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, None, norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "cases": [(fixture_payload_bearing_finalized_moderation_case())], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::BAD_GATEWAY); let body = String::from_utf8(response.body).expect("error JSON is UTF-8"); assert!(body.contains("payload bytes")); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let body = String::from_utf8(response.body.clone()).expect("notification body UTF-8");
-        assert!(!body.contains("payload_b64"));
-        let value: Value =
-            norito::json::from_slice(&response.body).expect("juror notifications JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.juror_notifications.v1")
-        );
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value.get("planned_juror_count").and_then(Value::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            value.get("notification_count").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            value.get("skipped_complete_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        let notifications = value
-            .get("notifications")
-            .and_then(Value::as_array)
-            .expect("notifications");
-        assert_eq!(notifications.len(), 2);
-        assert_eq!(
-            notifications[0].get("action").and_then(Value::as_str),
-            Some("submit_reveal")
-        );
-        assert_eq!(
-            notifications[0].get("route").and_then(Value::as_str),
-            Some("/v1/sorafs/moderation/ballots/reveals")
-        );
-        assert_eq!(
-            notifications[1].get("action").and_then(Value::as_str),
-            Some("submit_commit")
-        );
-        assert_eq!(
-            notifications[1].get("route").and_then(Value::as_str),
-            Some("/v1/sorafs/moderation/ballots/commits")
-        );
-        assert_eq!(
-            notifications[1]
-                .get("private_payload_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            notifications[1]
-                .get("delivery_id")
-                .and_then(Value::as_str)
-                .map(str::len),
-            Some(64)
-        );
-        assert!(
-            notifications[1]
-                .get("body")
-                .and_then(Value::as_str)
-                .expect("notification body")
-                .contains("carries no payload bytes")
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0155, "moderation_operator_service_rejects_commit_reveal_status_payload_bytes", "sorafs.rs", 165, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "73461f8db6a06936713d8a6737e506b3e755f61512c434cabc2d752c0b101d4e", "9d8c827cb5930a5781c176cfb03556c0f3863738a36c70e3dfd5b1b10c457b0c", 2 => { let quarantine_id = [0xA9_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, None, norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "case_count": 1_u64, "returned_case_count": 1_u64, "cases": [(fixture_payload_bearing_finalized_moderation_case())], "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::BAD_GATEWAY); let body = String::from_utf8(response.body).expect("error JSON is UTF-8"); assert!(body.contains("payload bytes")); });
 
-    #[test]
-    fn moderation_operator_service_builds_commit_reveal_status_without_payload() {
-        let quarantine_id = [0xA8_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            Some(3),
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "truncated_cases": false,
-                "cases": [(
-                    fixture_finalized_moderation_case(
-                        &[
-                            "juror-a@moderation",
-                            "juror-b@moderation",
-                            "juror-c@moderation",
-                        ],
-                        &["juror-a@moderation", "juror-c@moderation"],
-                        &["juror-a@moderation", "juror-c@moderation"],
-                    )
-                )],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0156, "moderation_operator_service_rejects_payload_b64_from_upstream", "sorafs.rs", 166, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "51190d0c4cacb4390630479468895ed4f0bbd1071aea4802269add827159bcdf", "9d8c827cb5930a5781c176cfb03556c0f3863738a36c70e3dfd5b1b10c457b0c", 2 => { let quarantine_id = [0xAD_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_service( quarantine_id, None, norito::json!({ "schema": "sorafs.moderation.quarantine.operator_panel.v1", "status": "ready", "record": { "quarantine_id_hex": (quarantine_id_hex.clone()), "state": "reviewed" }, "object_status": "stored", "payload_b64": "c2hvdWxkLW5vdC1sZWFr", "next_actions": [] }), ); let response = handle_moderation_operator_raw_request( &service, format!( "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/operator-panel HTTP/1.1\r\nHost: local\r\n\r\n" ), ); assert_eq!(response.status, StatusCode::BAD_GATEWAY); let body = String::from_utf8(response.body).expect("error JSON is UTF-8"); assert!(body.contains("payload bytes")); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let body = String::from_utf8(response.body.clone()).expect("status body UTF-8");
-        assert!(!body.contains("payload_b64"));
-        let value: Value =
-            norito::json::from_slice(&response.body).expect("commit/reveal status JSON");
-        assert_eq!(
-            value.get("schema").and_then(Value::as_str),
-            Some("sorafs.moderation.quarantine.commit_reveal_status.v1")
-        );
-        assert_eq!(
-            value.get("payload_bytes_included").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value
-                .get("private_payloads_included")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            value.get("tally_ready_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            value.get("pending_commit_count").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            value.get("pending_reveal_count").and_then(Value::as_u64),
-            Some(0)
-        );
-        let ballots = value
-            .get("ballots")
-            .and_then(Value::as_array)
-            .expect("ballot statuses");
-        assert_eq!(
-            ballots[0].get("next_action").and_then(Value::as_str),
-            Some("submit_tally")
-        );
-        assert_eq!(
-            ballots[0].get("ready_to_tally").and_then(Value::as_bool),
-            Some(true)
-        );
-        let missing_commit = ballots[0]
-            .get("missing_commit_jurors")
-            .and_then(Value::as_array)
-            .expect("missing commit jurors");
-        assert_eq!(missing_commit[0].as_str(), Some("juror-b@moderation"));
-        assert_eq!(
-            ballots[0]
-                .get("tally_request")
-                .and_then(Value::as_object)
-                .and_then(|request| request.get("route"))
-                .and_then(Value::as_str),
-            Some("/v1/sorafs/moderation/ballots/tally")
-        );
-        assert_eq!(
-            ballots[0]
-                .get("tally_request")
-                .and_then(Value::as_object)
-                .and_then(|request| request.get("submission"))
-                .and_then(Value::as_str),
-            Some("caller-signed-native-transaction")
-        );
-        assert!(
-            ballots[0]
-                .get("tally_request")
-                .and_then(Value::as_object)
-                .is_some_and(|request| !request.contains_key("body"))
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0157, "moderation_operator_service_rejects_request_body", "sorafs.rs", 167, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f547d1a718f87a2ded02c193b7f0645af3575b0db8b1afbf6ba04a8a0029320c", "59664cabcbdf6a297985e981af826387e18de83603f92d95a9599e71b35acbf7", 1 => { let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}"; let parsed = moderation_operator_parse_http_request(request, 1024).expect("parse request body"); let args = ModerationQuarantineOperatorServeArgs { listen: "127.0.0.1:0".to_string(), limit: None, max_body_bytes: 1024, }; let service = args .service( Arc::new(FixtureModerationOperatorPanelSource { expected_quarantine_id_hex: encode([0_u8; 16]), expected_limit: None, status: StatusCode::OK, body: Vec::new(), }), "http://torii.test/".to_string(), "operator@moderation".to_string(), ) .expect("operator service"); let response = service.handle_request(&parsed); assert_eq!(response.status, StatusCode::BAD_REQUEST); });
 
-    #[test]
-    fn moderation_operator_service_rejects_juror_plan_payload_bytes() {
-        let quarantine_id = [0xA5_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            None,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "cases": [(fixture_payload_bearing_finalized_moderation_case())],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0158, "moderation_operator_parse_rejects_post_without_content_length", "sorafs.rs", 168, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8a7a07bef803119e5582de02069fb8028718e2f1e9b95b77cd62c437a92698b1", "b17fef88d6b34307a5e9af91b32c7eae739d289fed714d71fa431940ee88f2b0", 2 => { let quarantine_id_hex = encode([0x42_u8; 16]); let request = format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\n\r\n{{}}" ); let error = moderation_operator_parse_http_request(request.as_bytes(), 1024) .expect_err("POST bodies must declare Content-Length"); assert_eq!(error.status, StatusCode::BAD_REQUEST); assert!(error.message.contains("requires Content-Length")); });
 
-        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
-        let body = String::from_utf8(response.body).expect("error JSON is UTF-8");
-        assert!(body.contains("payload bytes"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0159, "moderation_operator_parse_rejects_body_without_content_length", "sorafs.rs", 169, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8ce27318863585dfd95fa6b326225aec3e07a7c2a59bc0c7f53c0d2f32920bc5", "b17fef88d6b34307a5e9af91b32c7eae739d289fed714d71fa431940ee88f2b0", 2 => { let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n{}"; let error = moderation_operator_parse_http_request(request, 1024) .expect_err("undeclared body bytes must be rejected"); assert_eq!(error.status, StatusCode::BAD_REQUEST); assert!(error.message.contains("requires Content-Length")); });
 
-    #[test]
-    fn moderation_operator_service_rejects_juror_notifications_payload_bytes() {
-        let quarantine_id = [0xA7_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            None,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "cases": [(fixture_payload_bearing_finalized_moderation_case())],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
-        let body = String::from_utf8(response.body).expect("error JSON is UTF-8");
-        assert!(body.contains("payload bytes"));
-    }
-
-    #[test]
-    fn moderation_operator_service_rejects_commit_reveal_status_payload_bytes() {
-        let quarantine_id = [0xA9_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            None,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "case_count": 1_u64,
-                "returned_case_count": 1_u64,
-                "cases": [(fixture_payload_bearing_finalized_moderation_case())],
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
-        let body = String::from_utf8(response.body).expect("error JSON is UTF-8");
-        assert!(body.contains("payload bytes"));
-    }
-
-    #[test]
-    fn moderation_operator_service_rejects_payload_b64_from_upstream() {
-        let quarantine_id = [0xAD_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_service(
-            quarantine_id,
-            None,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.operator_panel.v1",
-                "status": "ready",
-                "record": {
-                    "quarantine_id_hex": (quarantine_id_hex.clone()),
-                    "state": "reviewed"
-                },
-                "object_status": "stored",
-                "payload_b64": "c2hvdWxkLW5vdC1sZWFr",
-                "next_actions": []
-            }),
-        );
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "GET /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/operator-panel HTTP/1.1\r\nHost: local\r\n\r\n"
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::BAD_GATEWAY);
-        let body = String::from_utf8(response.body).expect("error JSON is UTF-8");
-        assert!(body.contains("payload bytes"));
-    }
-
-    #[test]
-    fn moderation_operator_service_rejects_request_body() {
-        let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}";
-        let parsed =
-            moderation_operator_parse_http_request(request, 1024).expect("parse request body");
-        let args = ModerationQuarantineOperatorServeArgs {
-            listen: "127.0.0.1:0".to_string(),
-            limit: None,
-            max_body_bytes: 1024,
-        };
-        let service = args
-            .service(
-                Arc::new(FixtureModerationOperatorPanelSource {
-                    expected_quarantine_id_hex: encode([0_u8; 16]),
-                    expected_limit: None,
-                    status: StatusCode::OK,
-                    body: Vec::new(),
-                }),
-                "http://torii.test/".to_string(),
-                "operator@moderation".to_string(),
-            )
-            .expect("operator service");
-
-        let response = service.handle_request(&parsed);
-
-        assert_eq!(response.status, StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn moderation_operator_parse_rejects_post_without_content_length() {
-        let quarantine_id_hex = encode([0x42_u8; 16]);
-        let request = format!(
-            "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\n\r\n{{}}"
-        );
-
-        let error = moderation_operator_parse_http_request(request.as_bytes(), 1024)
-            .expect_err("POST bodies must declare Content-Length");
-
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert!(error.message.contains("requires Content-Length"));
-    }
-
-    #[test]
-    fn moderation_operator_parse_rejects_body_without_content_length() {
-        let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\n\r\n{}";
-
-        let error = moderation_operator_parse_http_request(request, 1024)
-            .expect_err("undeclared body bytes must be rejected");
-
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert!(error.message.contains("requires Content-Length"));
-    }
-
-    #[test]
-    fn moderation_operator_parse_rejects_trailing_bytes_after_declared_body() {
-        let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\n\r\n";
-
-        let error = moderation_operator_parse_http_request(request, 1024)
-            .expect_err("trailing bytes after declared body must be rejected");
-
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert!(error.message.contains("trailing bytes"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0160, "moderation_operator_parse_rejects_trailing_bytes_after_declared_body", "sorafs.rs", 170, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "f211845f80cd4bb41b0657537556b777d3913b87e45b4ba40afa3ae37d39af56", "f8da8c73ddb08b392f8ba4a6a4b840f9aebc02774a8e26f968b6f1133d1ffcc7", 2 => { let request = b"GET /healthz HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\nGET / HTTP/1.1\r\n\r\n"; let error = moderation_operator_parse_http_request(request, 1024) .expect_err("trailing bytes after declared body must be rejected"); assert_eq!(error.status, StatusCode::BAD_REQUEST); assert!(error.message.contains("trailing bytes")); });
 
     #[test]
     fn moderation_operator_read_rejects_trailing_bytes_after_declared_body() {
@@ -24305,282 +19837,27 @@ mod tests {
         client.join().expect("client thread finished");
     }
 
-    #[test]
-    fn moderation_operator_service_serves_browser_ui() {
-        let quarantine_id = [0xA1_u8; 16];
-        let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({}));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0161, "moderation_operator_service_serves_browser_ui", "sorafs.rs", 172, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "15183a50879942f83e56e3ba349816ad47a8a6d06598e37915458f85b5464242", "8e771e8f912479df21365ba5516e95fc192a814307ee2c4fed7fa3b49973d2c9", 11 => { let quarantine_id = [0xA1_u8; 16]; let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({})); let response = handle_moderation_operator_raw_request( &service, "GET / HTTP/1.1\r\nHost: local\r\n\r\n".to_string(), ); assert_eq!(response.status, StatusCode::OK); cli_sorafs_exact_check!(eq => response.content_type, ModerationOperatorService::HTML_CONTENT_TYPE); let body = String::from_utf8(response.body.clone()).expect("UI body UTF-8"); assert!(body.contains("SoraFS Moderation Operator")); assert!(body.contains("juror-plan")); assert!(body.contains("juror-notifications")); assert!(body.contains("commit-reveal-status")); assert!(!body.contains(&["ballot", "tally"].join("-"))); assert!(body.contains(MODERATION_OPERATOR_CSRF_HEADER)); assert!(body.contains(&service.csrf_token)); let http = String::from_utf8(response.to_http_bytes()).expect("HTTP response UTF-8"); assert!(http.contains("Content-Type: text/html; charset=utf-8")); assert!(http.contains("X-Content-Type-Options: nosniff")); });
 
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            "GET / HTTP/1.1\r\nHost: local\r\n\r\n".to_string(),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0162, "moderation_operator_service_status_lists_browser_ui_route", "sorafs.rs", 173, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "9086d0dab303505a0588e13ac2bd560374f26a39f70a205b42fa2dd5d77cdc5a", "a6c4db168f4f52962fe9b6be6ea9de913c85a6ac1ec2e058ee0cdce84da04e05", 7 => { let quarantine_id = [0xA2_u8; 16]; let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({})); let response = handle_moderation_operator_raw_request( &service, "GET /v1/sorafs/moderation/operator-panel/status HTTP/1.1\r\nHost: local\r\n\r\n" .to_string(), ); assert_eq!(response.status, StatusCode::OK); let value: Value = norito::json::from_slice(&response.body).expect("status JSON"); let routes = value .get("routes") .and_then(Value::as_array) .expect("status routes"); cli_sorafs_exact_check!(eq => value.get("csrf_header").and_then(Value::as_str), Some(MODERATION_OPERATOR_CSRF_HEADER)); cli_sorafs_exact_check!(eq => value.get("csrf_token").and_then(Value::as_str), Some(service.csrf_token.as_str())); cli_sorafs_exact_check!(bool => routes .iter() .any(|route| { route.as_str() == Some("/v1/sorafs/moderation/operator-panel/ui") })); cli_sorafs_exact_check!(bool => routes.iter().any(|route| { route.as_str() == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan") })); cli_sorafs_exact_check!(bool => routes.iter().any(|route| { route.as_str() == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications") })); cli_sorafs_exact_check!(bool => routes.iter().any(|route| { route.as_str() == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status") })); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(
-            response.content_type,
-            ModerationOperatorService::HTML_CONTENT_TYPE
-        );
-        let body = String::from_utf8(response.body.clone()).expect("UI body UTF-8");
-        assert!(body.contains("SoraFS Moderation Operator"));
-        assert!(body.contains("juror-plan"));
-        assert!(body.contains("juror-notifications"));
-        assert!(body.contains("commit-reveal-status"));
-        assert!(!body.contains(&["ballot", "tally"].join("-")));
-        assert!(body.contains(MODERATION_OPERATOR_CSRF_HEADER));
-        assert!(body.contains(&service.csrf_token));
-        let http = String::from_utf8(response.to_http_bytes()).expect("HTTP response UTF-8");
-        assert!(http.contains("Content-Type: text/html; charset=utf-8"));
-        assert!(http.contains("X-Content-Type-Options: nosniff"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0163, "moderation_operator_service_rejects_browser_ui_request_body", "sorafs.rs", 174, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fa0aba2750cf31ab270761e17919c5b5df88ee5674afd120c25e481973e9379e", "c95e89810b4b28b767a3f192c9ead7feb5381ca6398deed75606d7c94efcd259", 2 => { let quarantine_id = [0xA3_u8; 16]; let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({})); let response = handle_moderation_operator_raw_request( &service, "GET /v1/sorafs/moderation/operator-panel/ui HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}" .to_string(), ); assert_eq!(response.status, StatusCode::BAD_REQUEST); cli_sorafs_exact_check!(eq => response.content_type, ModerationOperatorService::JSON_CONTENT_TYPE); });
 
-    #[test]
-    fn moderation_operator_service_status_lists_browser_ui_route() {
-        let quarantine_id = [0xA2_u8; 16];
-        let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({}));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0164, "moderation_operator_service_rejects_mutation_without_csrf_token", "sorafs.rs", 175, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "879d60795a03c8e89c0ccce23a6d7ab746f6589a2f4759874c91813c138b1beb", "62de544f45b7c38c9b322e16860a0337865f4f099a399bde42dc04758aa0691a", 2 => { let quarantine_id = [0xA9_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "review", StatusCode::ACCEPTED, norito::json!({ "status": "must_not_be_called" }), ); let body = r#"{"notes":"missing token"}"#; let response = handle_moderation_operator_raw_request_without_csrf( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::FORBIDDEN); let body = String::from_utf8(response.body).expect("error body UTF-8"); assert!(body.contains(MODERATION_OPERATOR_CSRF_HEADER)); });
 
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            "GET /v1/sorafs/moderation/operator-panel/status HTTP/1.1\r\nHost: local\r\n\r\n"
-                .to_string(),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0165, "moderation_operator_service_rejects_mutation_with_wrong_csrf_token", "sorafs.rs", 176, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0f3f3d2e8e1d44fee6486a14fee126eeaaa9c6d6d081fa047b81cccaee7b9ed9", "f1adb9f11cdfcc1ca059615262f12c4f0af39afa5cf2a04e4a69750cd1e28d80", 2 => { let quarantine_id = [0xAA_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "review", StatusCode::ACCEPTED, norito::json!({ "status": "must_not_be_called" }), ); let body = r#"{"notes":"wrong token"}"#; let response = handle_moderation_operator_raw_request_without_csrf( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\n{MODERATION_OPERATOR_CSRF_HEADER}: wrong\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::FORBIDDEN); let body = String::from_utf8(response.body).expect("error body UTF-8"); assert!(body.contains("CSRF")); });
 
-        assert_eq!(response.status, StatusCode::OK);
-        let value: Value = norito::json::from_slice(&response.body).expect("status JSON");
-        let routes = value
-            .get("routes")
-            .and_then(Value::as_array)
-            .expect("status routes");
-        assert_eq!(
-            value.get("csrf_header").and_then(Value::as_str),
-            Some(MODERATION_OPERATOR_CSRF_HEADER)
-        );
-        assert_eq!(
-            value.get("csrf_token").and_then(Value::as_str),
-            Some(service.csrf_token.as_str())
-        );
-        assert!(
-            routes
-                .iter()
-                .any(|route| { route.as_str() == Some("/v1/sorafs/moderation/operator-panel/ui") })
-        );
-        assert!(routes.iter().any(|route| {
-            route.as_str()
-                == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-plan")
-        }));
-        assert!(routes.iter().any(|route| {
-            route.as_str()
-                == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/juror-notifications")
-        }));
-        assert!(routes.iter().any(|route| {
-            route.as_str()
-                == Some("/v1/sorafs/moderation/quarantine/{quarantine_id_hex}/commit-reveal-status")
-        }));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0166, "moderation_operator_service_forwards_review_with_default_actor", "sorafs.rs", 177, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "67c867e768238efd4f8891ee9665391628e3e44f0972841478d09783e77e2602", "073c6b07ef3450fbb31e9f69fb79d68553435b2e7ec8dbae61b3be3a08a363be", 2 => { let quarantine_id = [0xAE_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "review", StatusCode::ACCEPTED, norito::json!({ "schema": "sorafs.moderation.quarantine.review.v1", "status": "reviewed" }), ); let body = r#"{"reviewed_at_unix":1800000310,"notes":"reviewed through service"}"#; let response = handle_moderation_operator_raw_request( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::ACCEPTED); let value: Value = norito::json::from_slice(&response.body).expect("review response JSON"); cli_sorafs_exact_check!(eq => value.get("status").and_then(Value::as_str), Some("reviewed")); });
 
-    #[test]
-    fn moderation_operator_service_rejects_browser_ui_request_body() {
-        let quarantine_id = [0xA3_u8; 16];
-        let service = fixture_moderation_operator_service(quarantine_id, None, norito::json!({}));
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0167, "moderation_operator_service_forwards_release_with_explicit_authority", "sorafs.rs", 178, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ebd1ea39508f83e706e79cdb68d4641df1eeb79d636d6a6dac247288a7a943a1", "de43d63783e8d62be19f54fa9cdbbcb6baec2e6de531e68cdac9bc10e23fc38e", 2 => { let quarantine_id = [0xAF_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "release", StatusCode::ACCEPTED, norito::json!({ "schema": "sorafs.moderation.quarantine.release.v1", "status": "released" }), ); let body = r#"{"release_authority":"release@moderation","released_at_unix":1800000320,"notes":"released through service"}"#; let response = handle_moderation_operator_raw_request( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/release HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::ACCEPTED); let value: Value = norito::json::from_slice(&response.body).expect("release response JSON"); cli_sorafs_exact_check!(eq => value.get("status").and_then(Value::as_str), Some("released")); });
 
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            "GET /v1/sorafs/moderation/operator-panel/ui HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}"
-                .to_string(),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0168, "moderation_operator_service_forwards_appeal_handoff_payload", "sorafs.rs", 179, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "746f0138e97f2f2668db1197e8571a51b4a9869e56547728091eadb181646703", "3b162cdac4d70656fcb57565d7fc9df7a9d587930dcc4be293188b454ff44af3", 2 => { let quarantine_id = [0xB0_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "appeal-handoff", StatusCode::OK, norito::json!({ "schema": "sorafs.moderation.quarantine.appeal_handoff.v1", "status": "handoff_ready" }), ); let body = r#"{"class":"content","backlog":3,"evidence_size_mb":8}"#; let response = handle_moderation_operator_raw_request( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/appeal-handoff HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::OK); let value: Value = norito::json::from_slice(&response.body).expect("handoff response JSON"); cli_sorafs_exact_check!(eq => value.get("status").and_then(Value::as_str), Some("handoff_ready")); });
 
-        assert_eq!(response.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.content_type,
-            ModerationOperatorService::JSON_CONTENT_TYPE
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0169, "moderation_operator_service_rejects_mutation_payload_bytes", "sorafs.rs", 180, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5e4e8f3195feedd995ff3bd5d0f1b9f779f3d079fce81df19f5633c6d882d68e", "c07b948316c148ef76729b839e91689b7504d0e38db958cf55d881164dbe3660", 2 => { let quarantine_id = [0xB2_u8; 16]; let quarantine_id_hex = encode(quarantine_id); let service = fixture_moderation_operator_mutation_service( quarantine_id, "appeal-handoff", StatusCode::OK, norito::json!({ "status": "must_not_be_called" }), ); let body = r#"{"class":"content","payload_b64":"c2hvdWxkLW5vdC1sZWFr"}"#; let response = handle_moderation_operator_raw_request( &service, format!( "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/appeal-handoff HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}", body.len() ), ); assert_eq!(response.status, StatusCode::BAD_REQUEST); let body = String::from_utf8(response.body).expect("error body UTF-8"); assert!(body.contains("payload bytes")); });
 
-    #[test]
-    fn moderation_operator_service_rejects_mutation_without_csrf_token() {
-        let quarantine_id = [0xA9_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "review",
-            StatusCode::ACCEPTED,
-            norito::json!({ "status": "must_not_be_called" }),
-        );
-        let body = r#"{"notes":"missing token"}"#;
-        let response = handle_moderation_operator_raw_request_without_csrf(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0170, "moderation_quarantine_review_rejects_blank_notes", "sorafs.rs", 181, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "54dfb5040566e04df4050fd4cdef971b908a2a918743ba1eb92a0c8f6a996b2c", "ef2766b4904396d13217bd62900f15232863c74829f4f3af0c41831b34407f3c", 2 => { let args = ModerationQuarantineReviewArgs { quarantine_id: encode([0xEF_u8; 16]), reviewed_by: Some("operator@moderation".to_string()), reviewed_at: Some("@1800000210".to_string()), notes: Some("   ".to_string()), }; let mut ctx = TestContext::new(); let err = args .run_with(&mut ctx, |_client, _, _| { unreachable!("submit must not run") }) .expect_err("blank notes must be rejected"); assert!(err.to_string().contains("--notes")); assert!(ctx.printed.is_empty()); });
 
-        assert_eq!(response.status, StatusCode::FORBIDDEN);
-        let body = String::from_utf8(response.body).expect("error body UTF-8");
-        assert!(body.contains(MODERATION_OPERATOR_CSRF_HEADER));
-    }
-
-    #[test]
-    fn moderation_operator_service_rejects_mutation_with_wrong_csrf_token() {
-        let quarantine_id = [0xAA_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "review",
-            StatusCode::ACCEPTED,
-            norito::json!({ "status": "must_not_be_called" }),
-        );
-        let body = r#"{"notes":"wrong token"}"#;
-        let response = handle_moderation_operator_raw_request_without_csrf(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\n{MODERATION_OPERATOR_CSRF_HEADER}: wrong\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::FORBIDDEN);
-        let body = String::from_utf8(response.body).expect("error body UTF-8");
-        assert!(body.contains("CSRF"));
-    }
-
-    #[test]
-    fn moderation_operator_service_forwards_review_with_default_actor() {
-        let quarantine_id = [0xAE_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "review",
-            StatusCode::ACCEPTED,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.review.v1",
-                "status": "reviewed"
-            }),
-        );
-        let body = r#"{"reviewed_at_unix":1800000310,"notes":"reviewed through service"}"#;
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/review HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::ACCEPTED);
-        let value: Value = norito::json::from_slice(&response.body).expect("review response JSON");
-        assert_eq!(
-            value.get("status").and_then(Value::as_str),
-            Some("reviewed")
-        );
-    }
-
-    #[test]
-    fn moderation_operator_service_forwards_release_with_explicit_authority() {
-        let quarantine_id = [0xAF_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "release",
-            StatusCode::ACCEPTED,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.release.v1",
-                "status": "released"
-            }),
-        );
-        let body = r#"{"release_authority":"release@moderation","released_at_unix":1800000320,"notes":"released through service"}"#;
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/release HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::ACCEPTED);
-        let value: Value = norito::json::from_slice(&response.body).expect("release response JSON");
-        assert_eq!(
-            value.get("status").and_then(Value::as_str),
-            Some("released")
-        );
-    }
-
-    #[test]
-    fn moderation_operator_service_forwards_appeal_handoff_payload() {
-        let quarantine_id = [0xB0_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "appeal-handoff",
-            StatusCode::OK,
-            norito::json!({
-                "schema": "sorafs.moderation.quarantine.appeal_handoff.v1",
-                "status": "handoff_ready"
-            }),
-        );
-        let body = r#"{"class":"content","backlog":3,"evidence_size_mb":8}"#;
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/appeal-handoff HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::OK);
-        let value: Value = norito::json::from_slice(&response.body).expect("handoff response JSON");
-        assert_eq!(
-            value.get("status").and_then(Value::as_str),
-            Some("handoff_ready")
-        );
-    }
-
-    #[test]
-    fn moderation_operator_service_rejects_mutation_payload_bytes() {
-        let quarantine_id = [0xB2_u8; 16];
-        let quarantine_id_hex = encode(quarantine_id);
-        let service = fixture_moderation_operator_mutation_service(
-            quarantine_id,
-            "appeal-handoff",
-            StatusCode::OK,
-            norito::json!({ "status": "must_not_be_called" }),
-        );
-        let body = r#"{"class":"content","payload_b64":"c2hvdWxkLW5vdC1sZWFr"}"#;
-        let response = handle_moderation_operator_raw_request(
-            &service,
-            format!(
-                "POST /v1/sorafs/moderation/quarantine/{quarantine_id_hex}/appeal-handoff HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
-
-        assert_eq!(response.status, StatusCode::BAD_REQUEST);
-        let body = String::from_utf8(response.body).expect("error body UTF-8");
-        assert!(body.contains("payload bytes"));
-    }
-
-    #[test]
-    fn moderation_quarantine_review_rejects_blank_notes() {
-        let args = ModerationQuarantineReviewArgs {
-            quarantine_id: encode([0xEF_u8; 16]),
-            reviewed_by: Some("operator@moderation".to_string()),
-            reviewed_at: Some("@1800000210".to_string()),
-            notes: Some("   ".to_string()),
-        };
-        let mut ctx = TestContext::new();
-
-        let err = args
-            .run_with(&mut ctx, |_client, _, _| {
-                unreachable!("submit must not run")
-            })
-            .expect_err("blank notes must be rejected");
-        assert!(err.to_string().contains("--notes"));
-        assert!(ctx.printed.is_empty());
-    }
-
-    #[test]
-    fn repair_ticket_id_rejects_lowercase() {
-        let result = parse_repair_ticket_id("rep-1", "--ticket-id");
-        assert!(result.is_err(), "lowercase ticket id should fail");
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0171, "repair_ticket_id_rejects_lowercase", "sorafs.rs", 182, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ef157fbbca4fad9d7bc1bdb75d3049ebe9009e50eae51bdee20dc48daa18bb27", "198e1e59b653cf3c39f216f43219088744ee32350a2b938c381f3242f95fbb69", 1 => { let result = parse_repair_ticket_id("rep-1", "--ticket-id"); assert!(result.is_err(), "lowercase ticket id should fail"); });
 
     fn single_repair_action(transaction: &SignedTransaction) -> &ApplySorafsRepairTaskAction {
         let iroha_data_model::transaction::Executable::Instructions(instructions) =
@@ -24595,618 +19872,45 @@ mod tests {
             .expect("repair transaction contains ApplySorafsRepairTaskAction")
     }
 
-    #[test]
-    fn repair_list_uses_finalized_task_cursor() {
-        let args = RepairListArgs {
-            ticket_id: None,
-            limit: Some(25),
-            expected_finalized_height: Some(7),
-            expected_finalized_block_hash: Some(format!("0x{}", "AB".repeat(32))),
-            after_task_id: Some("CD".repeat(32)),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0172, "repair_list_uses_finalized_task_cursor", "sorafs.rs", 183, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "97f8652246ffac11cf14a8dd8f80033d8b1e281f4972f331be6c69460204c341", "72d6a06e5d81959cf1370580724fe341c2a5d36492fe2f0d76827b8d39291b61", 6 => { let args = RepairListArgs { ticket_id: None, limit: Some(25), expected_finalized_height: Some(7), expected_finalized_block_hash: Some(format!("0x{}", "AB".repeat(32))), after_task_id: Some("CD".repeat(32)), }; let mut ctx = TestContext::new(); args.run_with( &mut ctx, |_client, filter| { assert_eq!(filter.limit, Some(25)); assert_eq!(filter.finalized.expected_finalized_height, Some(7)); cli_sorafs_exact_check!(eq => filter.finalized.expected_finalized_block_hash_hex, Some("ab".repeat(32).as_str())); assert_eq!(filter.after_task_id_hex, Some("cd".repeat(32).as_str())); Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(norito::json::to_vec(&norito::json!({ "tasks": [ { "ticket_id": "REP-1" } ] }))?) .unwrap()) }, |_client, _, _| unreachable!("single-task lookup should not be called"), ) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("\"tasks\"")); });
 
-        args.run_with(
-            &mut ctx,
-            |_client, filter| {
-                assert_eq!(filter.limit, Some(25));
-                assert_eq!(filter.finalized.expected_finalized_height, Some(7));
-                assert_eq!(
-                    filter.finalized.expected_finalized_block_hash_hex,
-                    Some("ab".repeat(32).as_str())
-                );
-                assert_eq!(filter.after_task_id_hex, Some("cd".repeat(32).as_str()));
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(norito::json::to_vec(&norito::json!({
-                        "tasks": [ { "ticket_id": "REP-1" } ]
-                    }))?)
-                    .unwrap())
-            },
-            |_client, _, _| unreachable!("single-task lookup should not be called"),
-        )
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0173, "repair_claim_builds_native_signed_transaction", "sorafs.rs", 184, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "a89e977eacf35a90057348fb4e6bd5d8d82e7594355fd013b732b719f0f50856", "46c14f537c186c936ff831840f9d5bc2aa46f9011410d3573e9aca285faac66c", 6 => { let args = RepairClaimArgs { ticket_id: "REP-501".to_string(), expected_revision: 2, lease_duration_ms: 60_000, idempotency_key: Some("claim-501".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, transaction| { let apply = single_repair_action(transaction); assert_eq!(apply.ticket_id, "REP-501"); assert_eq!(apply.expected_revision, 2); let SorafsRepairTaskActionV1::Claim(action) = &apply.action else { panic!("expected claim action"); }; assert_eq!(action.lease_duration_ms, 60_000); assert_eq!(action.idempotency_key, "claim-501"); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); assert!(ctx.printed[0].contains("transaction_hash_hex")); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("\"tasks\""));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0174, "repair_renew_builds_native_signed_transaction", "sorafs.rs", 185, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6e1f0901597530ff56fcc939b36616498bc1fe6afb141e636e3afce0ea702eaa", "533884401d7c74cbcaa09f83f1a9fa54d8db642d8759dd8f86f815723ca8a3c8", 6 => { let args = RepairRenewArgs { ticket_id: "REP-502".to_string(), expected_revision: 3, lease_generation: 2, lease_duration_ms: 90_000, idempotency_key: Some("renew-502".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, transaction| { let apply = single_repair_action(transaction); assert_eq!(apply.ticket_id, "REP-502"); assert_eq!(apply.expected_revision, 3); let SorafsRepairTaskActionV1::Renew(action) = &apply.action else { panic!("expected renew action"); }; assert_eq!(action.lease_generation, 2); assert_eq!(action.lease_duration_ms, 90_000); assert_eq!(action.idempotency_key, "renew-502"); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); });
 
-    #[test]
-    fn repair_claim_builds_native_signed_transaction() {
-        let args = RepairClaimArgs {
-            ticket_id: "REP-501".to_string(),
-            expected_revision: 2,
-            lease_duration_ms: 60_000,
-            idempotency_key: Some("claim-501".to_string()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0175, "repair_complete_builds_native_signed_transaction", "sorafs.rs", 186, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "41df7d04f9a46bbef9fc07d744901738b3ea74ef96e2432611eb40da0ed3c658", "be565ecf253246c8e96d2a13cad005baa18fe274b569610cb00732455b72747c", 6 => { let evidence_digest = [0x33_u8; 32]; let args = RepairCompleteArgs { ticket_id: "REP-503".to_string(), expected_revision: 4, lease_generation: 2, evidence_digest: encode(evidence_digest), idempotency_key: Some("complete-503".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, transaction| { let apply = single_repair_action(transaction); assert_eq!(apply.ticket_id, "REP-503"); assert_eq!(apply.expected_revision, 4); let SorafsRepairTaskActionV1::Complete(action) = &apply.action else { panic!("expected complete action"); }; assert_eq!(action.lease_generation, 2); assert_eq!(action.evidence_digest, evidence_digest); assert_eq!(action.idempotency_key, "complete-503"); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let apply = single_repair_action(transaction);
-            assert_eq!(apply.ticket_id, "REP-501");
-            assert_eq!(apply.expected_revision, 2);
-            let SorafsRepairTaskActionV1::Claim(action) = &apply.action else {
-                panic!("expected claim action");
-            };
-            assert_eq!(action.lease_duration_ms, 60_000);
-            assert_eq!(action.idempotency_key, "claim-501");
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0176, "repair_fail_builds_native_signed_transaction", "sorafs.rs", 187, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "1af57c1e203c7395224aa931b5de024dc3b365cd2c9e7a90f787cfb2a9ce33b0", "d7ced9430f7c431eb04daa07ceb68818a9e100fb1e41f13c9dd68839b2f27910", 6 => { let failure_digest = [0x55_u8; 32]; let args = RepairFailArgs { ticket_id: "REP-504".to_string(), expected_revision: 5, lease_generation: 3, failure_digest: encode(failure_digest), idempotency_key: Some("fail-504".to_string()), }; let mut ctx = TestContext::new(); args.run_with(&mut ctx, |_client, transaction| { let apply = single_repair_action(transaction); assert_eq!(apply.ticket_id, "REP-504"); assert_eq!(apply.expected_revision, 5); let SorafsRepairTaskActionV1::Fail(action) = &apply.action else { panic!("expected fail action"); }; assert_eq!(action.lease_generation, 3); assert_eq!(action.failure_digest, failure_digest); assert_eq!(action.idempotency_key, "fail-504"); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); });
 
-        assert_eq!(ctx.printed.len(), 1);
-        assert!(ctx.printed[0].contains("transaction_hash_hex"));
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0177, "repair_escalate_builds_native_atomic_slash_transaction", "sorafs.rs", 188, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "4ce66780111912b3b17a49a05ded5d8cd1d2dca971a0d15a9d278a4deaccabf6", "735d0c34b001c58ef69e14ec70039494072f7625d1f1393dabe36397932b6f7a", 12 => { let manifest_digest = [0x77_u8; 32]; let provider_id = [0x88_u8; 32]; let args = RepairEscalateArgs { ticket_id: "REP-505".to_string(), expected_revision: 6, lease_generation: 4, manifest_digest: encode(manifest_digest), provider_id: encode(provider_id), penalty: "0.0000009".to_owned(), rationale: "sla_missed".to_string(), auditor: None, submitted_at: Some("@1700000504".to_string()), idempotency_key: Some("escalate-505".to_string()), }; let mut ctx = TestContext::new(); let expected_auditor = ctx.config().account.to_string(); args.run_with(&mut ctx, |_client, transaction| { let apply = single_repair_action(transaction); assert_eq!(apply.ticket_id, "REP-505"); assert_eq!(apply.expected_revision, 6); let SorafsRepairTaskActionV1::Escalate(action) = &apply.action else { panic!("expected escalate action"); }; assert_eq!(action.lease_generation, 4); assert_eq!(action.idempotency_key, "escalate-505"); let proposal: RepairSlashProposalV1 = norito::decode_from_bytes(&action.slash_proposal_payload) .expect("decode canonical slash proposal"); assert_eq!(proposal.ticket_id.0, "REP-505"); assert_eq!(proposal.provider_id, provider_id); assert_eq!(proposal.manifest_digest, manifest_digest); assert_eq!(proposal.auditor_account, expected_auditor); cli_sorafs_exact_check!(eq => proposal.proposed_penalty, "0.0000009".parse::<XorQuantity>().expect("valid quantity")); assert_eq!(proposal.submitted_at_unix, 1_700_000_504); assert!(proposal.approval.is_none()); Ok(transaction.hash()) }) .expect("run should succeed"); assert_eq!(ctx.printed.len(), 1); });
 
-    #[test]
-    fn repair_renew_builds_native_signed_transaction() {
-        let args = RepairRenewArgs {
-            ticket_id: "REP-502".to_string(),
-            expected_revision: 3,
-            lease_generation: 2,
-            lease_duration_ms: 90_000,
-            idempotency_key: Some("renew-502".to_string()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0178, "repair_action_rejects_zero_compare_and_set_revision", "sorafs.rs", 189, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "0d2c66ae0f0676fa6e4c2458ee9f8dba8e6020c2b79bc6e45c8675be61988916", "dcb9d478711af06a5cceb1b9592b3347c4009228926c70e59da2d0eaf9fdc310", 2 => { let args = RepairClaimArgs { ticket_id: "REP-506".to_string(), expected_revision: 0, lease_duration_ms: 60_000, idempotency_key: Some("claim-506".to_string()), }; let mut ctx = TestContext::new(); let error = args .run_with(&mut ctx, |_client, _| { unreachable!("zero revision must fail before submission") }) .expect_err("zero compare-and-set revision must fail"); assert!(error.to_string().contains("--expected-revision")); assert!(ctx.printed.is_empty()); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let apply = single_repair_action(transaction);
-            assert_eq!(apply.ticket_id, "REP-502");
-            assert_eq!(apply.expected_revision, 3);
-            let SorafsRepairTaskActionV1::Renew(action) = &apply.action else {
-                panic!("expected renew action");
-            };
-            assert_eq!(action.lease_generation, 2);
-            assert_eq!(action.lease_duration_ms, 90_000);
-            assert_eq!(action.idempotency_key, "renew-502");
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0179, "gc_inspect_reports_expiry_state", "sorafs.rs", 190, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "44cbbe6a000bee6d50ed0ba8953a993f718443a64b518bfaafc1c32a4b1230b5", "69d5ce134f0d7a21829818ae80e1a498ae74bb246bd6a1faaeb837279aa8f30c", 21 => { let dir = TempDir::new().expect("temp dir"); write_gc_manifest( dir.path(), "alpha", 1_000, ManifestStorageClass::Hot, 100, 10, ); write_gc_manifest( dir.path(), "beta", 2_000, ManifestStorageClass::Warm, 200, 20, ); write_gc_manifest(dir.path(), "gamma", 0, ManifestStorageClass::Cold, 300, 30); let report = build_gc_report("inspect", Some(dir.path()), Some("@1500"), Some(100), false) .expect("report"); assert_eq!(report.mode, "inspect"); assert_eq!(report.total_manifests, 3); assert_eq!(report.total_payload_bytes, 600); assert_eq!(report.total_car_bytes, 60); assert_eq!(report.expired_count, 1); assert_eq!(report.expired_payload_bytes, 100); assert_eq!(report.expired_car_bytes, 10); assert_eq!(report.entries.len(), 3); assert_eq!(report.now_unix, 1_500); assert_eq!(report.grace_secs, 100); let first = &report.entries[0]; assert_eq!(first.manifest_id, "alpha"); assert_eq!(first.storage_class, "hot"); assert_eq!(first.expires_at_unix, Some(1_100)); assert!(first.expired); assert_eq!(first.payload_bytes, 100); assert_eq!(first.car_bytes, 10); assert_eq!(first.manifest_digest_hex.len(), 64); let last = &report.entries[2]; assert_eq!(last.manifest_id, "gamma"); assert_eq!(last.storage_class, "cold"); assert_eq!(last.expires_at_unix, None); assert!(!last.expired); });
 
-        assert_eq!(ctx.printed.len(), 1);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0180, "gc_dry_run_filters_expired", "sorafs.rs", 191, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "abd5838408fc8eea69478df2f1472a3f35b4911b9904cb36f16346f1f4f321d6", "d9a8da6218266601ea06a014ed1dabd8c8801ae5ee5893c963eba70e1139d7a6", 6 => { let dir = TempDir::new().expect("temp dir"); write_gc_manifest( dir.path(), "alpha", 1_000, ManifestStorageClass::Hot, 100, 10, ); write_gc_manifest( dir.path(), "beta", 2_000, ManifestStorageClass::Warm, 200, 20, ); let report = build_gc_report("dry_run", Some(dir.path()), Some("@1500"), Some(100), true) .expect("report"); assert_eq!(report.mode, "dry_run"); assert_eq!(report.total_manifests, 2); assert_eq!(report.expired_count, 1); assert_eq!(report.entries.len(), 1); assert_eq!(report.entries[0].manifest_id, "alpha"); assert!(report.entries[0].expired); });
 
-    #[test]
-    fn repair_complete_builds_native_signed_transaction() {
-        let evidence_digest = [0x33_u8; 32];
-        let args = RepairCompleteArgs {
-            ticket_id: "REP-503".to_string(),
-            expected_revision: 4,
-            lease_generation: 2,
-            evidence_digest: encode(evidence_digest),
-            idempotency_key: Some("complete-503".to_string()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0181, "gc_inspect_command_prints_json_report", "sorafs.rs", 192, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "c7dc08cab0d03c0f084573ccc07c8122ef26bf558151c2b0593045eaf0446092", "4492da8557d4e3c1a6a0adff4e46147144fa359b5a6f1f1a11ecf65f8d5e0439", 3 => { let dir = TempDir::new().expect("temp dir"); write_gc_manifest(dir.path(), "alpha", 0, ManifestStorageClass::Hot, 50, 5); let args = GcInspectArgs { data_dir: Some(dir.path().to_path_buf()), now: Some("@1500".to_string()), grace_secs: Some(100), }; let mut ctx = TestContext::new(); GcCommand::Inspect(args).run(&mut ctx).expect("inspect run"); let output = ctx.outputs().last().expect("output"); let json: Value = norito::json::from_str(output).expect("json"); assert_eq!(json["mode"], Value::from("inspect")); assert_eq!(json["total_manifests"], Value::from(1u64)); assert_eq!(json["entries"].as_array().map(Vec::len), Some(1)); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let apply = single_repair_action(transaction);
-            assert_eq!(apply.ticket_id, "REP-503");
-            assert_eq!(apply.expected_revision, 4);
-            let SorafsRepairTaskActionV1::Complete(action) = &apply.action else {
-                panic!("expected complete action");
-            };
-            assert_eq!(action.lease_generation, 2);
-            assert_eq!(action.evidence_digest, evidence_digest);
-            assert_eq!(action.idempotency_key, "complete-503");
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0182, "gc_dry_run_command_filters_json_entries", "sorafs.rs", 193, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "052beb5169c6e62893f72690fb28abd1af37b53c42d2b467cc9e0b988d195edb", "42ceda43db867f3f3f528aeb73a0f29c9f5d88d4fb4a8d547d5d88c76d8d97d4", 3 => { let dir = TempDir::new().expect("temp dir"); write_gc_manifest( dir.path(), "alpha", 1_000, ManifestStorageClass::Warm, 10, 1, ); write_gc_manifest(dir.path(), "beta", 2_000, ManifestStorageClass::Cold, 20, 2); let args = GcDryRunArgs { data_dir: Some(dir.path().to_path_buf()), now: Some("@1500".to_string()), grace_secs: Some(100), }; let mut ctx = TestContext::new(); GcCommand::DryRun(args).run(&mut ctx).expect("dry run"); let output = ctx.outputs().last().expect("output"); let json: Value = norito::json::from_str(output).expect("json"); assert_eq!(json["mode"], Value::from("dry_run")); assert_eq!(json["total_manifests"], Value::from(2u64)); assert_eq!(json["entries"].as_array().map(Vec::len), Some(1)); });
 
-        assert_eq!(ctx.printed.len(), 1);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0183, "gc_manifest_entries_require_manifest_dir", "sorafs.rs", 194, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "668cfd7023aad3336b6cf6a0e43a8573755b6f2e6fa1b0659efc959988d75118", "0525afd9b62e886d490ade108bbbc9885d2e14bb5a718f547ee6975e87fa5345", 1 => { let dir = TempDir::new().expect("temp dir"); let err = load_gc_manifest_entries(dir.path()).expect_err("missing manifests"); cli_sorafs_exact_check!(bool => err.to_string().contains("SoraFS manifests directory"), "unexpected error: {err}"); });
 
-    #[test]
-    fn repair_fail_builds_native_signed_transaction() {
-        let failure_digest = [0x55_u8; 32];
-        let args = RepairFailArgs {
-            ticket_id: "REP-504".to_string(),
-            expected_revision: 5,
-            lease_generation: 3,
-            failure_digest: encode(failure_digest),
-            idempotency_key: Some("fail-504".to_string()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0184, "gc_retention_deadline_respects_zero_epoch", "sorafs.rs", 195, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "6a5709c333f5a05f7d2bcfafc9436f50b83f65081c173fd4e84b0e5cbd10990c", "a108ee1e6772979b3447f5da756eb93beb43c3463908cb86e267ee353256d009", 2 => { assert_eq!(retention_deadline(0, 5), None); assert_eq!(retention_deadline(10, 5), Some(15)); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let apply = single_repair_action(transaction);
-            assert_eq!(apply.ticket_id, "REP-504");
-            assert_eq!(apply.expected_revision, 5);
-            let SorafsRepairTaskActionV1::Fail(action) = &apply.action else {
-                panic!("expected fail action");
-            };
-            assert_eq!(action.lease_generation, 3);
-            assert_eq!(action.failure_digest, failure_digest);
-            assert_eq!(action.idempotency_key, "fail-504");
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0185, "gc_storage_class_labels_match_expected_values", "sorafs.rs", 196, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "54cfde8f14c9bf13a0452c24fc6de298189ee3753792c324b98e2267715ad0ac", "fe1dd31f4c1dd3b66e324d9e5fd270e1ee52a183c8c405cb95e50d3e2145cf2f", 3 => { cli_sorafs_exact_check!(eq => manifest_storage_class_label(ManifestStorageClass::Hot), "hot"); cli_sorafs_exact_check!(eq => manifest_storage_class_label(ManifestStorageClass::Warm), "warm"); cli_sorafs_exact_check!(eq => manifest_storage_class_label(ManifestStorageClass::Cold), "cold"); });
 
-        assert_eq!(ctx.printed.len(), 1);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0186, "storage_token_issue_passes_arguments_and_prints_nonce", "sorafs.rs", 197, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cd9c5a8f53e8a69c6efd133b4fcf6e4f78fc40cb4f7ef2f69bc2b91c574b6d30", "42ad4f810dd0618cc11f6ac143649847526a89dd978c9874f008ef8eb3d6d347", 11 => { use std::cell::RefCell; let args = StorageTokenIssueArgs { manifest_id: "aa".repeat(32), provider_id: "bb".repeat(32), client_id: "gateway-alpha".into(), nonce: None, ttl_secs: Some(600), max_streams: Some(5), rate_limit_bytes: Some(256_000), requests_per_minute: Some(90), }; let mut ctx = TestContext::new(); let captured = RefCell::new(None); args.run_with( &mut ctx, |_, manifest, provider, client_id, nonce, overrides| { *captured.borrow_mut() = Some(( manifest.to_owned(), provider.to_owned(), client_id.to_owned(), nonce.to_owned(), *overrides, )); let body = norito::json::to_vec(&norito::json!({ "token": { "body": {} } }))?; Ok(Response::builder() .status(StatusCode::OK) .header("Content-Type", "application/json") .body(body) .unwrap()) }, ) .expect("token issue succeeds"); let (manifest, provider, client_id, nonce, overrides) = captured.borrow().clone().expect("captured arguments"); assert_eq!(manifest, "aa".repeat(32)); assert_eq!(provider, "bb".repeat(32)); assert_eq!(client_id, "gateway-alpha"); assert_eq!(overrides.ttl_secs, Some(600)); assert_eq!(overrides.max_streams, Some(5)); assert_eq!(overrides.rate_limit_bytes, Some(256_000)); assert_eq!(overrides.requests_per_minute, Some(90)); assert_eq!(ctx.printed.len(), 2); cli_sorafs_exact_check!(bool => ctx.printed[0].starts_with("nonce: "), "expected nonce println, got {}", ctx.printed[0]); cli_sorafs_exact_check!(eq => ctx.printed[1], "{\"token\":{\"body\":{}}}", "expected JSON payload output"); cli_sorafs_exact_check!(eq => nonce.len(), 24, "nonce should be 12 random bytes hex encoded"); });
 
-    #[test]
-    fn repair_escalate_builds_native_atomic_slash_transaction() {
-        let manifest_digest = [0x77_u8; 32];
-        let provider_id = [0x88_u8; 32];
-        let args = RepairEscalateArgs {
-            ticket_id: "REP-505".to_string(),
-            expected_revision: 6,
-            lease_generation: 4,
-            manifest_digest: encode(manifest_digest),
-            provider_id: encode(provider_id),
-            penalty: "0.0000009".to_owned(),
-            rationale: "sla_missed".to_string(),
-            auditor: None,
-            submitted_at: Some("@1700000504".to_string()),
-            idempotency_key: Some("escalate-505".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let expected_auditor = ctx.config().account.to_string();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0187, "direct_mode_plan_generates_summary", "sorafs.rs", 198, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "cd858446bf6288dd3070134f087e69285e681ccd959608af562d2fbc206b98cd", "8c408df4c7fd06d4fc6093037f8a57f23439eb02bdac70109ac3dfa222e58f2e", 5 => { let manifest = ManifestBuilder::new() .root_cid(vec![0x01, 0x02, 0x03]) .dag_codec(DagCodecId(0x71)) .chunking_profile(ChunkingProfileV1 { profile_id: ProfileId(7), namespace: "sorafs".into(), name: "sf1".into(), semver: "1.0.0".into(), min_size: 4096, target_size: 262_144, max_size: 524_288, break_mask: 0, multihash_code: BLAKE3_256_MULTIHASH_CODE, aliases: vec!["sf1".into()], }) .chunk_digest_sha3_256([0xCD; 32]) .por_root([0xCE; 32]) .content_length(1_048_576) .car_digest([0xAB; 32]) .car_size(1_111_111) .pin_policy(PinPolicy { min_replicas: 3, storage_class: ManifestStorageClass::Hot, retention_epoch: 0, }) .add_metadata("manifest.requires_envelope", "true") .add_metadata("capability.direct_car", "true") .build() .expect("build manifest"); let bytes = to_bytes(&manifest).expect("encode manifest"); let mut temp_manifest = NamedTempFile::new().expect("temp manifest"); temp_manifest .write_all(&bytes) .expect("write manifest bytes"); let provider = [0xAA; 32]; let args = GatewayDirectModePlanArgs { manifest: temp_manifest.path().to_path_buf(), admission_envelope: None, provider_id: Some(hex::encode(provider)), chain_id: Some("nexus".to_owned()), scheme: "https".to_owned(), }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("plan command runs"); assert_eq!(ctx.outputs().len(), 1); let plan: DirectModePlanOutput = norito::json::from_str(&ctx.outputs()[0]).expect("parse plan"); assert_eq!(plan.provider_id_hex, hex::encode(provider)); assert_eq!(plan.chain_id, "nexus"); cli_sorafs_exact_check!(bool => plan.direct_car.canonical_url.contains("/direct/v1/car/"), "direct car locator should reference the manifest digest"); assert!(plan.capabilities.direct_car_supported); });
 
-        args.run_with(&mut ctx, |_client, transaction| {
-            let apply = single_repair_action(transaction);
-            assert_eq!(apply.ticket_id, "REP-505");
-            assert_eq!(apply.expected_revision, 6);
-            let SorafsRepairTaskActionV1::Escalate(action) = &apply.action else {
-                panic!("expected escalate action");
-            };
-            assert_eq!(action.lease_generation, 4);
-            assert_eq!(action.idempotency_key, "escalate-505");
-            let proposal: RepairSlashProposalV1 =
-                norito::decode_from_bytes(&action.slash_proposal_payload)
-                    .expect("decode canonical slash proposal");
-            assert_eq!(proposal.ticket_id.0, "REP-505");
-            assert_eq!(proposal.provider_id, provider_id);
-            assert_eq!(proposal.manifest_digest, manifest_digest);
-            assert_eq!(proposal.auditor_account, expected_auditor);
-            assert_eq!(
-                proposal.proposed_penalty,
-                "0.0000009".parse::<XorQuantity>().expect("valid quantity")
-            );
-            assert_eq!(proposal.submitted_at_unix, 1_700_000_504);
-            assert!(proposal.approval.is_none());
-            Ok(transaction.hash())
-        })
-        .expect("run should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0188, "toolkit_pack_emits_manifest_and_report", "sorafs.rs", 199, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "06bd7442b0acf226ead28561a9cd50253b49a99837b5cc3bb899292c15dace32", "9253e5c9109917369d840e2402f1940da3995a1f7ecdd734629c1cf6d921821d", 9 => { let temp = TempDir::new().expect("temp dir"); let payload_path = temp.path().join("payload.bin"); fs::write(&payload_path, b"payload-bytes").expect("write payload"); let manifest_path = temp.path().join("manifest.to"); let car_path = temp.path().join("payload.car"); let json_path = temp.path().join("report.json"); let args = ToolkitPackArgs { input: payload_path, manifest_out: Some(manifest_path.clone()), car_out: Some(car_path.clone()), json_out: Some(json_path.clone()), hybrid_envelope_out: None, hybrid_envelope_json_out: None, hybrid_recipient_x25519: None, hybrid_recipient_kyber: None, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("pack"); let manifest_bytes = fs::read(&manifest_path).expect("read manifest"); let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest"); assert_eq!(manifest.content_length, 13); let car_bytes = fs::read(&car_path).expect("read CAR archive"); assert_eq!(manifest.car_size, car_bytes.len() as u64); let archive_digest = *blake3::hash(&car_bytes).as_bytes(); let archive_digest_hex = hex::encode(archive_digest); cli_sorafs_exact_check!(eq => manifest.car_digest, archive_digest, "manifest must bind every byte of the canonical CARv2 archive"); let report_bytes = fs::read(&json_path).expect("read report"); let report: Value = norito::json::from_slice(&report_bytes).expect("decode report"); cli_sorafs_exact_check!(eq => report.get("car_archive_digest_hex").and_then(Value::as_str), Some(archive_digest_hex.as_str())); cli_sorafs_exact_check!(eq => report .get("manifest") .and_then(|manifest| manifest.get("car_digest_hex")) .and_then(Value::as_str), Some(archive_digest_hex.as_str())); cli_sorafs_exact_check!(ne => report.get("car_payload_digest_hex").and_then(Value::as_str), Some(archive_digest_hex.as_str()), "CARv1 payload-section digest must remain diagnostic-only"); let digest_hex = hex::encode(manifest.digest().expect("manifest digest").as_bytes()); cli_sorafs_exact_check!(eq => report.get("manifest_digest_hex").and_then(Value::as_str), Some(digest_hex.as_str())); let por_root_hex = hex::encode(manifest.por_root); cli_sorafs_exact_check!(eq => report.get("por_root_hex").and_then(Value::as_str), Some(por_root_hex.as_str())); cli_sorafs_exact_check!(eq => report .get("manifest") .and_then(|manifest| manifest.get("por_root_hex")) .and_then(Value::as_str), Some(por_root_hex.as_str())); });
 
-        assert_eq!(ctx.printed.len(), 1);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0189, "hybrid_manifest_aad_appends_filename", "sorafs.rs", 200, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "7b92aadb881ed5547ba89f35c0c8617c4d7195828496cb9611fadf1be5937caa", "24d0ee7ebf4019a5aee750c112803635b0fe9f92ee8acd48dc61c79f1cb37d5b", 2 => { let digest = blake3::hash(b"manifest"); let chunk_digest = [0x11; 32]; let aad = build_hybrid_manifest_aad(&digest, chunk_digest, Some("manifest.to")); let name_len_offset = HYBRID_MANIFEST_AAD_DOMAIN.len() + 32 + 32; let length_bytes: [u8; 4] = aad[name_len_offset..name_len_offset + 4] .try_into() .expect("length bytes"); let length = u32::from_be_bytes(length_bytes); assert_eq!(length as usize, "manifest.to".len()); assert_eq!(&aad[name_len_offset + 4..], b"manifest.to"); });
 
-    #[test]
-    fn repair_action_rejects_zero_compare_and_set_revision() {
-        let args = RepairClaimArgs {
-            ticket_id: "REP-506".to_string(),
-            expected_revision: 0,
-            lease_duration_ms: 60_000,
-            idempotency_key: Some("claim-506".to_string()),
-        };
-        let mut ctx = TestContext::new();
-        let error = args
-            .run_with(&mut ctx, |_client, _| {
-                unreachable!("zero revision must fail before submission")
-            })
-            .expect_err("zero compare-and-set revision must fail");
-        assert!(error.to_string().contains("--expected-revision"));
-        assert!(ctx.printed.is_empty());
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0190, "chunk_digest_sha3_matches_manual_hash", "sorafs.rs", 201, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "dc01b09e8411ec4af54fe86b6b91a9aaf099651c73730a575128d09971997107", "1c6d86667e28d49705b1374306863a9202bed16534ce3143428e1fd3eed29cf1", 1 => { let payload = b"hello-world".to_vec(); let plan = CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan"); let computed = compute_chunk_digest_sha3(&plan.chunks); let mut hasher = Sha3::v256(); for chunk in &plan.chunks { hasher.update(&chunk.offset.to_le_bytes()); hasher.update(&u64::from(chunk.length).to_le_bytes()); hasher.update(&chunk.digest); } let mut expected = [0u8; 32]; hasher.finalize(&mut expected); assert_eq!(computed, expected); });
 
-    #[test]
-    fn gc_inspect_reports_expiry_state() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Hot,
-            100,
-            10,
-        );
-        write_gc_manifest(
-            dir.path(),
-            "beta",
-            2_000,
-            ManifestStorageClass::Warm,
-            200,
-            20,
-        );
-        write_gc_manifest(dir.path(), "gamma", 0, ManifestStorageClass::Cold, 300, 30);
-
-        let report = build_gc_report("inspect", Some(dir.path()), Some("@1500"), Some(100), false)
-            .expect("report");
-
-        assert_eq!(report.mode, "inspect");
-        assert_eq!(report.total_manifests, 3);
-        assert_eq!(report.total_payload_bytes, 600);
-        assert_eq!(report.total_car_bytes, 60);
-        assert_eq!(report.expired_count, 1);
-        assert_eq!(report.expired_payload_bytes, 100);
-        assert_eq!(report.expired_car_bytes, 10);
-        assert_eq!(report.entries.len(), 3);
-        assert_eq!(report.now_unix, 1_500);
-        assert_eq!(report.grace_secs, 100);
-
-        let first = &report.entries[0];
-        assert_eq!(first.manifest_id, "alpha");
-        assert_eq!(first.storage_class, "hot");
-        assert_eq!(first.expires_at_unix, Some(1_100));
-        assert!(first.expired);
-        assert_eq!(first.payload_bytes, 100);
-        assert_eq!(first.car_bytes, 10);
-        assert_eq!(first.manifest_digest_hex.len(), 64);
-
-        let last = &report.entries[2];
-        assert_eq!(last.manifest_id, "gamma");
-        assert_eq!(last.storage_class, "cold");
-        assert_eq!(last.expires_at_unix, None);
-        assert!(!last.expired);
-    }
-
-    #[test]
-    fn gc_dry_run_filters_expired() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Hot,
-            100,
-            10,
-        );
-        write_gc_manifest(
-            dir.path(),
-            "beta",
-            2_000,
-            ManifestStorageClass::Warm,
-            200,
-            20,
-        );
-
-        let report = build_gc_report("dry_run", Some(dir.path()), Some("@1500"), Some(100), true)
-            .expect("report");
-
-        assert_eq!(report.mode, "dry_run");
-        assert_eq!(report.total_manifests, 2);
-        assert_eq!(report.expired_count, 1);
-        assert_eq!(report.entries.len(), 1);
-        assert_eq!(report.entries[0].manifest_id, "alpha");
-        assert!(report.entries[0].expired);
-    }
-
-    #[test]
-    fn gc_inspect_command_prints_json_report() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(dir.path(), "alpha", 0, ManifestStorageClass::Hot, 50, 5);
-        let args = GcInspectArgs {
-            data_dir: Some(dir.path().to_path_buf()),
-            now: Some("@1500".to_string()),
-            grace_secs: Some(100),
-        };
-        let mut ctx = TestContext::new();
-
-        GcCommand::Inspect(args).run(&mut ctx).expect("inspect run");
-
-        let output = ctx.outputs().last().expect("output");
-        let json: Value = norito::json::from_str(output).expect("json");
-        assert_eq!(json["mode"], Value::from("inspect"));
-        assert_eq!(json["total_manifests"], Value::from(1u64));
-        assert_eq!(json["entries"].as_array().map(Vec::len), Some(1));
-    }
-
-    #[test]
-    fn gc_dry_run_command_filters_json_entries() {
-        let dir = TempDir::new().expect("temp dir");
-        write_gc_manifest(
-            dir.path(),
-            "alpha",
-            1_000,
-            ManifestStorageClass::Warm,
-            10,
-            1,
-        );
-        write_gc_manifest(dir.path(), "beta", 2_000, ManifestStorageClass::Cold, 20, 2);
-        let args = GcDryRunArgs {
-            data_dir: Some(dir.path().to_path_buf()),
-            now: Some("@1500".to_string()),
-            grace_secs: Some(100),
-        };
-        let mut ctx = TestContext::new();
-
-        GcCommand::DryRun(args).run(&mut ctx).expect("dry run");
-
-        let output = ctx.outputs().last().expect("output");
-        let json: Value = norito::json::from_str(output).expect("json");
-        assert_eq!(json["mode"], Value::from("dry_run"));
-        assert_eq!(json["total_manifests"], Value::from(2u64));
-        assert_eq!(json["entries"].as_array().map(Vec::len), Some(1));
-    }
-
-    #[test]
-    fn gc_manifest_entries_require_manifest_dir() {
-        let dir = TempDir::new().expect("temp dir");
-        let err = load_gc_manifest_entries(dir.path()).expect_err("missing manifests");
-        assert!(
-            err.to_string().contains("SoraFS manifests directory"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn gc_retention_deadline_respects_zero_epoch() {
-        assert_eq!(retention_deadline(0, 5), None);
-        assert_eq!(retention_deadline(10, 5), Some(15));
-    }
-
-    #[test]
-    fn gc_storage_class_labels_match_expected_values() {
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Hot),
-            "hot"
-        );
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Warm),
-            "warm"
-        );
-        assert_eq!(
-            manifest_storage_class_label(ManifestStorageClass::Cold),
-            "cold"
-        );
-    }
-
-    #[test]
-    fn storage_token_issue_passes_arguments_and_prints_nonce() {
-        use std::cell::RefCell;
-
-        let args = StorageTokenIssueArgs {
-            manifest_id: "aa".repeat(32),
-            provider_id: "bb".repeat(32),
-            client_id: "gateway-alpha".into(),
-            nonce: None,
-            ttl_secs: Some(600),
-            max_streams: Some(5),
-            rate_limit_bytes: Some(256_000),
-            requests_per_minute: Some(90),
-        };
-        let mut ctx = TestContext::new();
-        let captured = RefCell::new(None);
-
-        args.run_with(
-            &mut ctx,
-            |_, manifest, provider, client_id, nonce, overrides| {
-                *captured.borrow_mut() = Some((
-                    manifest.to_owned(),
-                    provider.to_owned(),
-                    client_id.to_owned(),
-                    nonce.to_owned(),
-                    *overrides,
-                ));
-                let body = norito::json::to_vec(&norito::json!({ "token": { "body": {} } }))?;
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "application/json")
-                    .body(body)
-                    .unwrap())
-            },
-        )
-        .expect("token issue succeeds");
-
-        let (manifest, provider, client_id, nonce, overrides) =
-            captured.borrow().clone().expect("captured arguments");
-        assert_eq!(manifest, "aa".repeat(32));
-        assert_eq!(provider, "bb".repeat(32));
-        assert_eq!(client_id, "gateway-alpha");
-        assert_eq!(overrides.ttl_secs, Some(600));
-        assert_eq!(overrides.max_streams, Some(5));
-        assert_eq!(overrides.rate_limit_bytes, Some(256_000));
-        assert_eq!(overrides.requests_per_minute, Some(90));
-        assert_eq!(ctx.printed.len(), 2);
-        assert!(
-            ctx.printed[0].starts_with("nonce: "),
-            "expected nonce println, got {}",
-            ctx.printed[0]
-        );
-        assert_eq!(
-            ctx.printed[1], "{\"token\":{\"body\":{}}}",
-            "expected JSON payload output"
-        );
-        assert_eq!(
-            nonce.len(),
-            24,
-            "nonce should be 12 random bytes hex encoded"
-        );
-    }
-
-    #[test]
-    fn direct_mode_plan_generates_summary() {
-        let manifest = ManifestBuilder::new()
-            .root_cid(vec![0x01, 0x02, 0x03])
-            .dag_codec(DagCodecId(0x71))
-            .chunking_profile(ChunkingProfileV1 {
-                profile_id: ProfileId(7),
-                namespace: "sorafs".into(),
-                name: "sf1".into(),
-                semver: "1.0.0".into(),
-                min_size: 4096,
-                target_size: 262_144,
-                max_size: 524_288,
-                break_mask: 0,
-                multihash_code: BLAKE3_256_MULTIHASH_CODE,
-                aliases: vec!["sf1".into()],
-            })
-            .chunk_digest_sha3_256([0xCD; 32])
-            .por_root([0xCE; 32])
-            .content_length(1_048_576)
-            .car_digest([0xAB; 32])
-            .car_size(1_111_111)
-            .pin_policy(PinPolicy {
-                min_replicas: 3,
-                storage_class: ManifestStorageClass::Hot,
-                retention_epoch: 0,
-            })
-            .add_metadata("manifest.requires_envelope", "true")
-            .add_metadata("capability.direct_car", "true")
-            .build()
-            .expect("build manifest");
-        let bytes = to_bytes(&manifest).expect("encode manifest");
-        let mut temp_manifest = NamedTempFile::new().expect("temp manifest");
-        temp_manifest
-            .write_all(&bytes)
-            .expect("write manifest bytes");
-
-        let provider = [0xAA; 32];
-        let args = GatewayDirectModePlanArgs {
-            manifest: temp_manifest.path().to_path_buf(),
-            admission_envelope: None,
-            provider_id: Some(hex::encode(provider)),
-            chain_id: Some("nexus".to_owned()),
-            scheme: "https".to_owned(),
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("plan command runs");
-        assert_eq!(ctx.outputs().len(), 1);
-        let plan: DirectModePlanOutput =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse plan");
-        assert_eq!(plan.provider_id_hex, hex::encode(provider));
-        assert_eq!(plan.chain_id, "nexus");
-        assert!(
-            plan.direct_car.canonical_url.contains("/direct/v1/car/"),
-            "direct car locator should reference the manifest digest"
-        );
-        assert!(plan.capabilities.direct_car_supported);
-    }
-
-    #[test]
-    fn toolkit_pack_emits_manifest_and_report() {
-        let temp = TempDir::new().expect("temp dir");
-        let payload_path = temp.path().join("payload.bin");
-        fs::write(&payload_path, b"payload-bytes").expect("write payload");
-        let manifest_path = temp.path().join("manifest.to");
-        let car_path = temp.path().join("payload.car");
-        let json_path = temp.path().join("report.json");
-
-        let args = ToolkitPackArgs {
-            input: payload_path,
-            manifest_out: Some(manifest_path.clone()),
-            car_out: Some(car_path.clone()),
-            json_out: Some(json_path.clone()),
-            hybrid_envelope_out: None,
-            hybrid_envelope_json_out: None,
-            hybrid_recipient_x25519: None,
-            hybrid_recipient_kyber: None,
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("pack");
-
-        let manifest_bytes = fs::read(&manifest_path).expect("read manifest");
-        let manifest: ManifestV1 = decode_from_bytes(&manifest_bytes).expect("decode manifest");
-        assert_eq!(manifest.content_length, 13);
-        let car_bytes = fs::read(&car_path).expect("read CAR archive");
-        assert_eq!(manifest.car_size, car_bytes.len() as u64);
-        let archive_digest = *blake3::hash(&car_bytes).as_bytes();
-        let archive_digest_hex = hex::encode(archive_digest);
-        assert_eq!(
-            manifest.car_digest, archive_digest,
-            "manifest must bind every byte of the canonical CARv2 archive"
-        );
-
-        let report_bytes = fs::read(&json_path).expect("read report");
-        let report: Value = norito::json::from_slice(&report_bytes).expect("decode report");
-        assert_eq!(
-            report.get("car_archive_digest_hex").and_then(Value::as_str),
-            Some(archive_digest_hex.as_str())
-        );
-        assert_eq!(
-            report
-                .get("manifest")
-                .and_then(|manifest| manifest.get("car_digest_hex"))
-                .and_then(Value::as_str),
-            Some(archive_digest_hex.as_str())
-        );
-        assert_ne!(
-            report.get("car_payload_digest_hex").and_then(Value::as_str),
-            Some(archive_digest_hex.as_str()),
-            "CARv1 payload-section digest must remain diagnostic-only"
-        );
-        let digest_hex = hex::encode(manifest.digest().expect("manifest digest").as_bytes());
-        assert_eq!(
-            report.get("manifest_digest_hex").and_then(Value::as_str),
-            Some(digest_hex.as_str())
-        );
-        let por_root_hex = hex::encode(manifest.por_root);
-        assert_eq!(
-            report.get("por_root_hex").and_then(Value::as_str),
-            Some(por_root_hex.as_str())
-        );
-        assert_eq!(
-            report
-                .get("manifest")
-                .and_then(|manifest| manifest.get("por_root_hex"))
-                .and_then(Value::as_str),
-            Some(por_root_hex.as_str())
-        );
-    }
-
-    #[test]
-    fn hybrid_manifest_aad_appends_filename() {
-        let digest = blake3::hash(b"manifest");
-        let chunk_digest = [0x11; 32];
-        let aad = build_hybrid_manifest_aad(&digest, chunk_digest, Some("manifest.to"));
-        let name_len_offset = HYBRID_MANIFEST_AAD_DOMAIN.len() + 32 + 32;
-        let length_bytes: [u8; 4] = aad[name_len_offset..name_len_offset + 4]
-            .try_into()
-            .expect("length bytes");
-        let length = u32::from_be_bytes(length_bytes);
-        assert_eq!(length as usize, "manifest.to".len());
-        assert_eq!(&aad[name_len_offset + 4..], b"manifest.to");
-    }
-
-    #[test]
-    fn chunk_digest_sha3_matches_manual_hash() {
-        let payload = b"hello-world".to_vec();
-        let plan =
-            CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("plan");
-        let computed = compute_chunk_digest_sha3(&plan.chunks);
-
-        let mut hasher = Sha3::v256();
-        for chunk in &plan.chunks {
-            hasher.update(&chunk.offset.to_le_bytes());
-            hasher.update(&u64::from(chunk.length).to_le_bytes());
-            hasher.update(&chunk.digest);
-        }
-        let mut expected = [0u8; 32];
-        hasher.finalize(&mut expected);
-        assert_eq!(computed, expected);
-    }
-
-    #[test]
-    fn ensure_metadata_entry_dedupes_case_insensitive() {
-        let mut metadata = vec![("manifest.requires_envelope".to_string(), "true".to_string())];
-        ensure_metadata_entry(&mut metadata, "Manifest.Requires_Envelope", "false");
-        assert_eq!(metadata.len(), 1);
-        ensure_metadata_entry(&mut metadata, "manifest.hybrid_suite", "suite");
-        assert_eq!(metadata.len(), 2);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0191, "ensure_metadata_entry_dedupes_case_insensitive", "sorafs.rs", 202, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8f10b249c5d7f942402f5e53dc81d7500e10e73a0c262f4466148e5a693f447b", "c4bee4b5d82b2e2ce143ab06cb9ebbe272f0cfa9fff348cd523388e546a53557", 2 => { let mut metadata = vec![("manifest.requires_envelope".to_string(), "true".to_string())]; ensure_metadata_entry(&mut metadata, "Manifest.Requires_Envelope", "false"); assert_eq!(metadata.len(), 1); ensure_metadata_entry(&mut metadata, "manifest.hybrid_suite", "suite"); assert_eq!(metadata.len(), 2); });
 
     fn direct_mode_enable_capabilities() -> ManifestCapabilitySummary {
         ManifestCapabilitySummary {
@@ -25253,10 +19957,7 @@ mod tests {
         let sorafs = root
             .remove("sorafs")
             .expect("generated snippet must use the top-level `sorafs` table");
-        assert!(
-            root.is_empty(),
-            "generated snippet contains unexpected top-level keys: {root:?}"
-        );
+        cli_sorafs_exact_check!(bool => root.is_empty(), "generated snippet contains unexpected top-level keys: {root:?}");
         let sorafs = sorafs
             .as_table()
             .expect("top-level `sorafs` value must be a table")
@@ -25268,28 +19969,7 @@ mod tests {
             .expect("generated snippet must satisfy the iroha_config SoraFS schema")
     }
 
-    #[test]
-    fn direct_mode_enable_renders_snippet() {
-        let plan = direct_mode_enable_test_plan(direct_mode_enable_capabilities());
-        let plan_file = write_direct_mode_plan(&plan);
-
-        let args = GatewayDirectModeEnableArgs {
-            plan: plan_file.path().to_path_buf(),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("enable command runs");
-        assert_eq!(ctx.outputs().len(), 1);
-        let snippet = &ctx.outputs()[0];
-        assert!(snippet.contains("require_manifest_envelope = true"));
-        assert!(snippet.contains("enforce_admission = true"));
-        assert!(snippet.contains("enforce_capabilities = true"));
-        assert!(!snippet.contains(" = false"));
-        assert!(snippet.contains("direct_car_canonical"));
-        assert!(snippet.contains(&plan.provider_id_hex));
-        assert!(snippet.contains("[sorafs.gateway.direct_mode]"));
-        assert!(!snippet.contains("[torii.sorafs_gateway]"));
-        assert_sorafs_config_snippet_is_schema_valid(snippet);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0192, "direct_mode_enable_renders_snippet", "sorafs.rs", 203, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "47d63242f689bae987068f19235bca716811580f10503d42270e534cdff8d569", "bd408511cac053a31228f5f7a56d8c712714af0a4ec3c311aec9c836a2efea1f", 9 => { let plan = direct_mode_enable_test_plan(direct_mode_enable_capabilities()); let plan_file = write_direct_mode_plan(&plan); let args = GatewayDirectModeEnableArgs { plan: plan_file.path().to_path_buf(), }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("enable command runs"); assert_eq!(ctx.outputs().len(), 1); let snippet = &ctx.outputs()[0]; assert!(snippet.contains("require_manifest_envelope = true")); assert!(snippet.contains("enforce_admission = true")); assert!(snippet.contains("enforce_capabilities = true")); assert!(!snippet.contains(" = false")); assert!(snippet.contains("direct_car_canonical")); assert!(snippet.contains(&plan.provider_id_hex)); assert!(snippet.contains("[sorafs.gateway.direct_mode]")); assert!(!snippet.contains("[torii.sorafs_gateway]")); assert_sorafs_config_snippet_is_schema_valid(snippet); });
 
     #[test]
     fn direct_mode_enable_rejects_missing_direct_car_capability() {
@@ -25347,566 +20027,28 @@ mod tests {
 
     #[test]
     fn direct_mode_toml_string_escape_blocks_config_injection() {
-        assert_eq!(
-            escape_toml_basic_string("nexus\"\nenforce_admission = false\\"),
-            "nexus\\\"\\nenforce_admission = false\\\\"
-        );
+        cli_sorafs_exact_check!(eq => escape_toml_basic_string("nexus\"\nenforce_admission = false\\"), "nexus\\\"\\nenforce_admission = false\\\\");
     }
 
-    #[test]
-    fn direct_mode_rollback_snippet_matches_defaults() {
-        let args = GatewayDirectModeRollbackArgs;
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("rollback command runs");
-        assert_eq!(
-            ctx.outputs(),
-            &[render_direct_mode_rollback_snippet().to_owned()]
-        );
-        let snippet = &ctx.outputs()[0];
-        assert!(snippet.contains("[sorafs.gateway]"));
-        assert!(!snippet.contains("[torii.sorafs_gateway]"));
-        assert_sorafs_config_snippet_is_schema_valid(snippet);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0193, "direct_mode_rollback_snippet_matches_defaults", "sorafs.rs", 208, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "2775da5938ae55f31a260dd861028919cc81a282d19e17f9e02cebe995282e23", "30ca680448383ab29bed5e01130e2f28178e6581b69a85e4b1e7b5931e20d64f", 3 => { let args = GatewayDirectModeRollbackArgs; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("rollback command runs"); cli_sorafs_exact_check!(eq => ctx.outputs(), &[render_direct_mode_rollback_snippet().to_owned()]); let snippet = &ctx.outputs()[0]; assert!(snippet.contains("[sorafs.gateway]")); assert!(!snippet.contains("[torii.sorafs_gateway]")); assert_sorafs_config_snippet_is_schema_valid(snippet); });
 
-    #[test]
-    fn gateway_route_plan_writes_plan_and_headers() {
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use tempfile::TempDir;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0194, "gateway_route_plan_writes_plan_and_headers", "sorafs.rs", 209, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "643008985c66b2d3c7affc1b51380c12117384c92f0435a62248a2dee8d31da9", "11abf8685a932c362795f2000ee5fbeadfc052a43c6e5f1deb8a3b4654532d5c", 7 => { use base64::engine::general_purpose::STANDARD as BASE64; use tempfile::TempDir; let tmp = TempDir::new().expect("temp dir"); let manifest_path = tmp.path().join("manifest.json"); fs::write(&manifest_path, r#"{"root_cid":[1,2,3]}"#).expect("write manifest"); let output_path = tmp.path().join("route_plan.json"); let headers_path = tmp.path().join("gateway.route.headers.txt"); let args = GatewayRoutePlanArgs { manifest_json: manifest_path.clone(), hostname: "docs.sora.link".to_owned(), alias: Some("sora:docs".to_owned()), route_label: Some("docs@2026-03-21".to_owned()), proof_status: None, release_tag: Some("v2026.03.21".to_owned()), cutover_window: Some("2026-03-21T15:00Z/2026-03-21T15:30Z".to_owned()), output_path: output_path.clone(), headers_out: Some(headers_path.clone()), rollback_manifest_json: None, rollback_headers_out: None, rollback_route_label: None, rollback_release_tag: None, no_csp: false, no_permissions_policy: false, no_hsts: false, now_override: Some("2026-03-21T10:00:00Z".to_owned()), }; let mut ctx = TestContext::new(); args.run(&mut ctx) .expect("route plan command should succeed"); let plan_bytes = fs::read(&output_path).expect("route plan json"); let plan: Value = norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse"); cli_sorafs_exact_check!(eq => plan["manifest_json"].as_str().expect("manifest string"), manifest_path.display().to_string()); cli_sorafs_exact_check!(eq => plan["hostname"].as_str().expect("hostname string"), "docs.sora.link"); let headers = plan["headers"].as_object().expect("headers object missing"); cli_sorafs_exact_check!(eq => headers["Sora-Name"].as_str().expect("Sora-Name must exist"), "sora:docs"); let proof_json = BASE64 .decode(headers["Sora-Proof"].as_str().expect("Sora-Proof base64")) .expect("decode proof payload"); let proof_value: Value = norito::json::from_slice(&proof_json).expect("decode proof payload JSON"); cli_sorafs_exact_check!(eq => proof_value["alias"].as_str().expect("alias string"), "sora:docs"); cli_sorafs_exact_check!(bool => plan["headers_template"] .as_str() .expect("headers template string") .contains("Sora-Route-Binding"), "expected rendered header template"); let header_file = fs::read_to_string(&headers_path).expect("header template"); assert!(header_file.contains("Sora-Content-CID")); cli_sorafs_exact_check!(bool => ctx.outputs() .iter() .any(|line| line.contains(output_path.to_string_lossy().as_ref()))); });
 
-        let tmp = TempDir::new().expect("temp dir");
-        let manifest_path = tmp.path().join("manifest.json");
-        fs::write(&manifest_path, r#"{"root_cid":[1,2,3]}"#).expect("write manifest");
-        let output_path = tmp.path().join("route_plan.json");
-        let headers_path = tmp.path().join("gateway.route.headers.txt");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0195, "gateway_route_plan_supports_rollback_and_toggles", "sorafs.rs", 210, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "ba28d8c5624b0734a8b885f885d2aa4aec9d005fca7628f07c65801d1fa5df60", "1258371701804a9394a0934a339c427a95cba58c77e90968e4e71579dfb629d4", 9 => { use tempfile::TempDir; let tmp = TempDir::new().expect("temp dir"); let manifest_path = tmp.path().join("manifest.json"); let rollback_path = tmp.path().join("rollback.json"); fs::write(&manifest_path, r#"{"root_cid_hex":"0102"}"#).expect("write manifest"); fs::write(&rollback_path, r#"{"root_cid":[240,5]}"#).expect("write rollback manifest"); let output_path = tmp.path().join("route_plan.json"); let headers_path = tmp.path().join("gateway.route.headers.txt"); let rollback_headers_path = tmp.path().join("gateway.route.rollback.headers.txt"); let args = GatewayRoutePlanArgs { manifest_json: manifest_path.clone(), hostname: "nexus.sora.link".to_owned(), alias: None, route_label: None, proof_status: None, release_tag: None, cutover_window: None, output_path: output_path.clone(), headers_out: Some(headers_path.clone()), rollback_manifest_json: Some(rollback_path.clone()), rollback_headers_out: Some(rollback_headers_path.clone()), rollback_route_label: Some("docs@previous".to_owned()), rollback_release_tag: Some("previous".to_owned()), no_csp: true, no_permissions_policy: true, no_hsts: true, now_override: Some("2026-03-21T10:00:00Z".to_owned()), }; let mut ctx = TestContext::new(); args.run(&mut ctx) .expect("route plan command should succeed"); let plan_bytes = fs::read(&output_path).expect("route plan json"); let plan: Value = norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse"); assert!(plan["headers"].get("Content-Security-Policy").is_none()); assert!(plan["headers"].get("Permissions-Policy").is_none()); assert!(plan["headers"].get("Strict-Transport-Security").is_none()); let rollback = plan["rollback"] .as_object() .expect("rollback object missing"); cli_sorafs_exact_check!(eq => rollback["manifest_json"] .as_str() .expect("rollback manifest"), rollback_path.display().to_string()); cli_sorafs_exact_check!(eq => rollback["release_tag"].as_str().expect("release tag"), "previous"); cli_sorafs_exact_check!(bool => rollback .get("headers_path") .and_then(Value::as_str) .is_some_and(|value| value.contains("gateway.route.rollback.headers.txt"))); let header_file = fs::read_to_string(&headers_path).expect("header template"); cli_sorafs_exact_check!(bool => !header_file.contains("Content-Security-Policy"), "CSP header should be omitted when --no-csp is set"); let rollback_headers = fs::read_to_string(&rollback_headers_path).expect("rollback header template"); cli_sorafs_exact_check!(bool => rollback_headers.contains("Sora-Route-Binding"), "rollback template should include Sora-Route-Binding"); cli_sorafs_exact_check!(bool => ctx.outputs() .iter() .any(|line| line.contains("rollback headers written")), "expected rollback output message"); });
 
-        let args = GatewayRoutePlanArgs {
-            manifest_json: manifest_path.clone(),
-            hostname: "docs.sora.link".to_owned(),
-            alias: Some("sora:docs".to_owned()),
-            route_label: Some("docs@2026-03-21".to_owned()),
-            proof_status: None,
-            release_tag: Some("v2026.03.21".to_owned()),
-            cutover_window: Some("2026-03-21T15:00Z/2026-03-21T15:30Z".to_owned()),
-            output_path: output_path.clone(),
-            headers_out: Some(headers_path.clone()),
-            rollback_manifest_json: None,
-            rollback_headers_out: None,
-            rollback_route_label: None,
-            rollback_release_tag: None,
-            no_csp: false,
-            no_permissions_policy: false,
-            no_hsts: false,
-            now_override: Some("2026-03-21T10:00:00Z".to_owned()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0196, "gateway_cache_invalidate_prints_payload_and_curl", "sorafs.rs", 211, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "d5f3b9e16c42928a4399f4295c4ecbc88592d23f6a4e1415641ac276599bc4b8", "a483da40d768705b7bc2422ee03b83e85fe908c4f670cbfe2218dec947996ebd", 7 => { let args = GatewayCacheInvalidateArgs { endpoint: "https://cache.example.com/purge".to_owned(), aliases: vec!["docs:portal".to_owned()], manifest_digest_hex: "AA".repeat(32), car_digest_hex: None, release_tag: Some("portal-2026.04.01".to_owned()), auth_env: "CACHE_TOKEN".to_owned(), output: None, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("cache invalidate command runs"); assert_eq!(ctx.outputs().len(), 2); let payload: Value = norito::json::from_str(&ctx.outputs()[0]).expect("json payload"); cli_sorafs_exact_check!(eq => payload["aliases"], Value::Array(vec![Value::from("docs:portal")])); assert_eq!(payload["manifest_digest_hex"], Value::from("aa".repeat(32))); assert_eq!(payload["release_tag"], Value::from("portal-2026.04.01")); assert_eq!(payload["car_digest_hex"], Value::Null); let curl = &ctx.outputs()[1]; assert!( curl.contains("https://cache.example.com/purge"), "curl snippet should reference endpoint" ); cli_sorafs_exact_check!(bool => curl.contains("Authorization: Bearer $CACHE_TOKEN"), "curl snippet should reference the auth env var"); });
 
-        args.run(&mut ctx)
-            .expect("route plan command should succeed");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0197, "gateway_cache_invalidate_writes_payload_file", "sorafs.rs", 212, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "06b84fab1add67fe3aa08625f854a920037cce62a8d9bf2982517489b819dfec", "311a5790f3b6dc5f826f485519368a711c3b3c04b1ffd5b376e62ab8706c8fb3", 5 => { let temp_payload = NamedTempFile::new().expect("temp payload file"); let path = temp_payload.into_temp_path(); let args = GatewayCacheInvalidateArgs { endpoint: "https://cache.example.com/purge".to_owned(), aliases: vec!["docs:portal".to_owned(), "sns:preview".to_owned()], manifest_digest_hex: "bb".repeat(32), car_digest_hex: Some("cc".repeat(32)), release_tag: None, auth_env: String::new(), output: Some(path.to_path_buf()), }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("cache invalidate command runs"); assert_eq!(ctx.outputs().len(), 2); cli_sorafs_exact_check!(eq => ctx.outputs()[0], format!("wrote cache invalidation payload to {}", path.display())); let payload_str = std::fs::read_to_string(&path).expect("read payload"); let payload: Value = norito::json::from_str(&payload_str).expect("json payload"); assert_eq!(payload["release_tag"], Value::Null); assert_eq!(payload["car_digest_hex"], Value::from("cc".repeat(32))); let curl = &ctx.outputs()[1]; cli_sorafs_exact_check!(bool => curl.contains("--data '{"), "curl snippet should embed the JSON payload"); });
 
-        let plan_bytes = fs::read(&output_path).expect("route plan json");
-        let plan: Value =
-            norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse");
-        assert_eq!(
-            plan["manifest_json"].as_str().expect("manifest string"),
-            manifest_path.display().to_string()
-        );
-        assert_eq!(
-            plan["hostname"].as_str().expect("hostname string"),
-            "docs.sora.link"
-        );
-        let headers = plan["headers"].as_object().expect("headers object missing");
-        assert_eq!(
-            headers["Sora-Name"].as_str().expect("Sora-Name must exist"),
-            "sora:docs"
-        );
-        let proof_json = BASE64
-            .decode(headers["Sora-Proof"].as_str().expect("Sora-Proof base64"))
-            .expect("decode proof payload");
-        let proof_value: Value =
-            norito::json::from_slice(&proof_json).expect("decode proof payload JSON");
-        assert_eq!(
-            proof_value["alias"].as_str().expect("alias string"),
-            "sora:docs"
-        );
-        assert!(
-            plan["headers_template"]
-                .as_str()
-                .expect("headers template string")
-                .contains("Sora-Route-Binding"),
-            "expected rendered header template"
-        );
-        let header_file = fs::read_to_string(&headers_path).expect("header template");
-        assert!(header_file.contains("Sora-Content-CID"));
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains(output_path.to_string_lossy().as_ref()))
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0198, "gateway_cache_invalidate_rejects_invalid_alias", "sorafs.rs", 213, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8eafdd1dac170e71201e32d363fe7e6f9d2505d1fd28fc8f34ff6346d769e598", "88447e8e865239d69041ee91195fd619b9d002c2abdb9dcfa17c45211344d3fc", 1 => { let args = GatewayCacheInvalidateArgs { endpoint: "https://cache.example.com/purge".to_owned(), aliases: vec!["invalid-alias".to_owned()], manifest_digest_hex: "aa".repeat(32), car_digest_hex: None, release_tag: None, auth_env: "CACHE_TOKEN".to_owned(), output: None, }; let mut ctx = TestContext::new(); let result = args.run(&mut ctx); assert!(result.is_err(), "invalid alias should fail"); });
 
-    #[test]
-    fn gateway_route_plan_supports_rollback_and_toggles() {
-        use tempfile::TempDir;
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0199, "incentives_compute_generates_instruction", "sorafs.rs", 214, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8e6fec033bf24f538942bb77adf6d1743598548386353019c94871ddb01940fe", "18aa7d67a9161241de6fc2187f9ab10f82b8bb15345116b804d49ff23c6276c2", 4 => { let mut config_file = NamedTempFile::new().expect("config file"); config_file .write_all( &norito::json::to_vec(&sample_reward_config_json()).expect("serialize config"), ) .expect("write config"); let metrics = sample_metrics(); let mut metrics_file = NamedTempFile::new().expect("metrics file"); metrics_file .write_all(&to_bytes(&metrics).expect("encode metrics")) .expect("write metrics"); let bond = sample_bond_entry(2_000); let mut bond_file = NamedTempFile::new().expect("bond file"); bond_file .write_all(&to_bytes(&bond).expect("encode bond")) .expect("write bond"); let instruction_file = NamedTempFile::new().expect("instruction file"); let instruction_path = instruction_file.path().to_path_buf(); let args = IncentivesComputeArgs { config: config_file.path().to_path_buf(), metrics: metrics_file.path().to_path_buf(), bond: bond_file.path().to_path_buf(), beneficiary: sample_account_literal("beneficiary"), norito_out: Some(instruction_path.clone()), pretty: true, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("compute command runs"); assert_eq!(ctx.outputs().len(), 1, "expected JSON output"); let value: norito::json::Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse instruction JSON"); cli_sorafs_exact_check!(bool => value.get("relay_id").is_some(), "relay id missing in output"); let bytes = std::fs::read(&instruction_path).expect("read instruction"); let decoded: RelayRewardInstructionV1 = decode_from_bytes(&bytes).expect("decode instruction"); assert_eq!(decoded.beneficiary, sample_account_id("beneficiary")); assert!(decoded.payout_amount > Quantity::zero()); });
 
-        let tmp = TempDir::new().expect("temp dir");
-        let manifest_path = tmp.path().join("manifest.json");
-        let rollback_path = tmp.path().join("rollback.json");
-        fs::write(&manifest_path, r#"{"root_cid_hex":"0102"}"#).expect("write manifest");
-        fs::write(&rollback_path, r#"{"root_cid":[240,5]}"#).expect("write rollback manifest");
-        let output_path = tmp.path().join("route_plan.json");
-        let headers_path = tmp.path().join("gateway.route.headers.txt");
-        let rollback_headers_path = tmp.path().join("gateway.route.rollback.headers.txt");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0200, "incentives_open_dispute_produces_payload", "sorafs.rs", 215, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "bab336c59a3e6a22388a7c950bbc8d804e474c6e057d37633d276a6f25a69511", "356e4207a07b131d8d4b3b7d05fcb4c4f488dc774d64af143e7bb50a21128a93", 4 => { let instruction = sample_reward_instruction(); let mut instruction_file = NamedTempFile::new().expect("instruction file"); let instruction_bytes = to_bytes(&instruction).expect("encode instruction"); instruction_file .write_all(&instruction_bytes) .expect("write instruction"); let dispute_file = NamedTempFile::new().expect("dispute file"); let dispute_path = dispute_file.path().to_path_buf(); let args = IncentivesOpenDisputeArgs { instruction: instruction_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), submitted_by: sample_account_literal("operator"), requested_amount: "25".into(), reason: "calibration".into(), submitted_at: Some(1_234), norito_out: Some(dispute_path.clone()), pretty: false, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("open dispute runs"); assert_eq!(ctx.outputs().len(), 1, "expected JSON output"); let value: norito::json::Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse dispute JSON"); assert_eq!(value["reason"].as_str(), Some("calibration")); let bytes = std::fs::read(&dispute_path).expect("read dispute"); let dispute: RelayRewardDisputeV1 = decode_from_bytes(&bytes).expect("decode dispute"); assert_eq!(dispute.submitted_at_unix, 1_234); assert_eq!(dispute.submitted_by, sample_account_id("operator")); });
 
-        let args = GatewayRoutePlanArgs {
-            manifest_json: manifest_path.clone(),
-            hostname: "nexus.sora.link".to_owned(),
-            alias: None,
-            route_label: None,
-            proof_status: None,
-            release_tag: None,
-            cutover_window: None,
-            output_path: output_path.clone(),
-            headers_out: Some(headers_path.clone()),
-            rollback_manifest_json: Some(rollback_path.clone()),
-            rollback_headers_out: Some(rollback_headers_path.clone()),
-            rollback_route_label: Some("docs@previous".to_owned()),
-            rollback_release_tag: Some("previous".to_owned()),
-            no_csp: true,
-            no_permissions_policy: true,
-            no_hsts: true,
-            now_override: Some("2026-03-21T10:00:00Z".to_owned()),
-        };
-        let mut ctx = TestContext::new();
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0201, "incentives_dashboard_summarises_rewards", "sorafs.rs", 216, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "394f075262491051e984c2b79af0163bad5b9adefc4283e28c1ab1e5091854ae", "f1703eb79b2ac526d4de91457c9f8c7a5afb7c62f3108376a95e8c1dd49e0cfc", 6 => { let mut inst1 = sample_reward_instruction(); inst1.payout_amount = Quantity::from(40_u32); let mut inst1_file = NamedTempFile::new().expect("inst1"); let inst1_bytes = to_bytes(&inst1).expect("encode inst1"); inst1_file.write_all(&inst1_bytes).expect("write inst1"); let mut inst2 = sample_reward_instruction(); inst2.epoch = inst1.epoch + 1; inst2.payout_amount = Quantity::from(10_u32); let mut inst2_file = NamedTempFile::new().expect("inst2"); let inst2_bytes = to_bytes(&inst2).expect("encode inst2"); inst2_file.write_all(&inst2_bytes).expect("write inst2"); let args = IncentivesDashboardArgs { instructions: vec![ inst1_file.path().to_path_buf(), inst2_file.path().to_path_buf(), ], }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("dashboard runs"); assert_eq!(ctx.outputs().len(), 1, "expected JSON output"); let summary: norito::json::Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary"); assert_eq!(summary["total_relays"].as_u64(), Some(1)); assert_eq!(summary["total_payout"].as_str(), Some("50")); let rows = summary["rows"].as_array().expect("rows present"); assert_eq!(rows.len(), 1); assert_eq!(rows[0]["payout_count"].as_u64(), Some(2)); assert_eq!(rows[0]["payout_amount"].as_str(), Some("50")); });
 
-        args.run(&mut ctx)
-            .expect("route plan command should succeed");
-
-        let plan_bytes = fs::read(&output_path).expect("route plan json");
-        let plan: Value =
-            norito::json::from_slice(&plan_bytes).expect("route plan JSON should parse");
-        assert!(plan["headers"].get("Content-Security-Policy").is_none());
-        assert!(plan["headers"].get("Permissions-Policy").is_none());
-        assert!(plan["headers"].get("Strict-Transport-Security").is_none());
-        let rollback = plan["rollback"]
-            .as_object()
-            .expect("rollback object missing");
-        assert_eq!(
-            rollback["manifest_json"]
-                .as_str()
-                .expect("rollback manifest"),
-            rollback_path.display().to_string()
-        );
-        assert_eq!(
-            rollback["release_tag"].as_str().expect("release tag"),
-            "previous"
-        );
-        assert!(
-            rollback
-                .get("headers_path")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.contains("gateway.route.rollback.headers.txt"))
-        );
-        let header_file = fs::read_to_string(&headers_path).expect("header template");
-        assert!(
-            !header_file.contains("Content-Security-Policy"),
-            "CSP header should be omitted when --no-csp is set"
-        );
-        let rollback_headers =
-            fs::read_to_string(&rollback_headers_path).expect("rollback header template");
-        assert!(
-            rollback_headers.contains("Sora-Route-Binding"),
-            "rollback template should include Sora-Route-Binding"
-        );
-        assert!(
-            ctx.outputs()
-                .iter()
-                .any(|line| line.contains("rollback headers written")),
-            "expected rollback output message"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_prints_payload_and_curl() {
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["docs:portal".to_owned()],
-            manifest_digest_hex: "AA".repeat(32),
-            car_digest_hex: None,
-            release_tag: Some("portal-2026.04.01".to_owned()),
-            auth_env: "CACHE_TOKEN".to_owned(),
-            output: None,
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("cache invalidate command runs");
-        assert_eq!(ctx.outputs().len(), 2);
-        let payload: Value = norito::json::from_str(&ctx.outputs()[0]).expect("json payload");
-        assert_eq!(
-            payload["aliases"],
-            Value::Array(vec![Value::from("docs:portal")])
-        );
-        assert_eq!(payload["manifest_digest_hex"], Value::from("aa".repeat(32)));
-        assert_eq!(payload["release_tag"], Value::from("portal-2026.04.01"));
-        assert_eq!(payload["car_digest_hex"], Value::Null);
-        let curl = &ctx.outputs()[1];
-        assert!(
-            curl.contains("https://cache.example.com/purge"),
-            "curl snippet should reference endpoint"
-        );
-        assert!(
-            curl.contains("Authorization: Bearer $CACHE_TOKEN"),
-            "curl snippet should reference the auth env var"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_writes_payload_file() {
-        let temp_payload = NamedTempFile::new().expect("temp payload file");
-        let path = temp_payload.into_temp_path();
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["docs:portal".to_owned(), "sns:preview".to_owned()],
-            manifest_digest_hex: "bb".repeat(32),
-            car_digest_hex: Some("cc".repeat(32)),
-            release_tag: None,
-            auth_env: String::new(),
-            output: Some(path.to_path_buf()),
-        };
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("cache invalidate command runs");
-        assert_eq!(ctx.outputs().len(), 2);
-        assert_eq!(
-            ctx.outputs()[0],
-            format!("wrote cache invalidation payload to {}", path.display())
-        );
-        let payload_str = std::fs::read_to_string(&path).expect("read payload");
-        let payload: Value = norito::json::from_str(&payload_str).expect("json payload");
-        assert_eq!(payload["release_tag"], Value::Null);
-        assert_eq!(payload["car_digest_hex"], Value::from("cc".repeat(32)));
-        let curl = &ctx.outputs()[1];
-        assert!(
-            curl.contains("--data '{"),
-            "curl snippet should embed the JSON payload"
-        );
-    }
-
-    #[test]
-    fn gateway_cache_invalidate_rejects_invalid_alias() {
-        let args = GatewayCacheInvalidateArgs {
-            endpoint: "https://cache.example.com/purge".to_owned(),
-            aliases: vec!["invalid-alias".to_owned()],
-            manifest_digest_hex: "aa".repeat(32),
-            car_digest_hex: None,
-            release_tag: None,
-            auth_env: "CACHE_TOKEN".to_owned(),
-            output: None,
-        };
-        let mut ctx = TestContext::new();
-        let result = args.run(&mut ctx);
-        assert!(result.is_err(), "invalid alias should fail");
-    }
-
-    #[test]
-    fn incentives_compute_generates_instruction() {
-        let mut config_file = NamedTempFile::new().expect("config file");
-        config_file
-            .write_all(
-                &norito::json::to_vec(&sample_reward_config_json()).expect("serialize config"),
-            )
-            .expect("write config");
-        let metrics = sample_metrics();
-        let mut metrics_file = NamedTempFile::new().expect("metrics file");
-        metrics_file
-            .write_all(&to_bytes(&metrics).expect("encode metrics"))
-            .expect("write metrics");
-
-        let bond = sample_bond_entry(2_000);
-        let mut bond_file = NamedTempFile::new().expect("bond file");
-        bond_file
-            .write_all(&to_bytes(&bond).expect("encode bond"))
-            .expect("write bond");
-
-        let instruction_file = NamedTempFile::new().expect("instruction file");
-        let instruction_path = instruction_file.path().to_path_buf();
-        let args = IncentivesComputeArgs {
-            config: config_file.path().to_path_buf(),
-            metrics: metrics_file.path().to_path_buf(),
-            bond: bond_file.path().to_path_buf(),
-            beneficiary: sample_account_literal("beneficiary"),
-            norito_out: Some(instruction_path.clone()),
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("compute command runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let value: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse instruction JSON");
-        assert!(
-            value.get("relay_id").is_some(),
-            "relay id missing in output"
-        );
-
-        let bytes = std::fs::read(&instruction_path).expect("read instruction");
-        let decoded: RelayRewardInstructionV1 =
-            decode_from_bytes(&bytes).expect("decode instruction");
-        assert_eq!(decoded.beneficiary, sample_account_id("beneficiary"));
-        assert!(decoded.payout_amount > Quantity::zero());
-    }
-
-    #[test]
-    fn incentives_open_dispute_produces_payload() {
-        let instruction = sample_reward_instruction();
-        let mut instruction_file = NamedTempFile::new().expect("instruction file");
-        let instruction_bytes = to_bytes(&instruction).expect("encode instruction");
-        instruction_file
-            .write_all(&instruction_bytes)
-            .expect("write instruction");
-
-        let dispute_file = NamedTempFile::new().expect("dispute file");
-        let dispute_path = dispute_file.path().to_path_buf();
-        let args = IncentivesOpenDisputeArgs {
-            instruction: instruction_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            submitted_by: sample_account_literal("operator"),
-            requested_amount: "25".into(),
-            reason: "calibration".into(),
-            submitted_at: Some(1_234),
-            norito_out: Some(dispute_path.clone()),
-            pretty: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("open dispute runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let value: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse dispute JSON");
-        assert_eq!(value["reason"].as_str(), Some("calibration"));
-
-        let bytes = std::fs::read(&dispute_path).expect("read dispute");
-        let dispute: RelayRewardDisputeV1 = decode_from_bytes(&bytes).expect("decode dispute");
-        assert_eq!(dispute.submitted_at_unix, 1_234);
-        assert_eq!(dispute.submitted_by, sample_account_id("operator"));
-    }
-
-    #[test]
-    fn incentives_dashboard_summarises_rewards() {
-        let mut inst1 = sample_reward_instruction();
-        inst1.payout_amount = Quantity::from(40_u32);
-        let mut inst1_file = NamedTempFile::new().expect("inst1");
-        let inst1_bytes = to_bytes(&inst1).expect("encode inst1");
-        inst1_file.write_all(&inst1_bytes).expect("write inst1");
-
-        let mut inst2 = sample_reward_instruction();
-        inst2.epoch = inst1.epoch + 1;
-        inst2.payout_amount = Quantity::from(10_u32);
-        let mut inst2_file = NamedTempFile::new().expect("inst2");
-        let inst2_bytes = to_bytes(&inst2).expect("encode inst2");
-        inst2_file.write_all(&inst2_bytes).expect("write inst2");
-
-        let args = IncentivesDashboardArgs {
-            instructions: vec![
-                inst1_file.path().to_path_buf(),
-                inst2_file.path().to_path_buf(),
-            ],
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("dashboard runs");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON output");
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(summary["total_relays"].as_u64(), Some(1));
-        assert_eq!(summary["total_payout"].as_str(), Some("50"));
-        let rows = summary["rows"].as_array().expect("rows present");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["payout_count"].as_u64(), Some(2));
-        assert_eq!(rows[0]["payout_amount"].as_str(), Some("50"));
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn incentives_service_shadow_run_generates_summary() {
-        fn metrics_for(
-            relay_id: RelayId,
-            epoch: u32,
-            uptime: u32,
-            scheduled: u32,
-            bandwidth: u128,
-            compliance: RelayComplianceStatusV1,
-        ) -> RelayEpochMetricsV1 {
-            RelayEpochMetricsV1 {
-                relay_id,
-                epoch,
-                uptime_seconds: u64::from(uptime),
-                scheduled_uptime_seconds: u64::from(scheduled),
-                verified_bandwidth_bytes: bandwidth,
-                compliance,
-                reward_score: 0,
-                confidence_floor_per_mille: 1_000,
-                measurement_ids: Vec::new(),
-                metadata: Metadata::default(),
-            }
-        }
-
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let relay_a = [0x21_u8; 32];
-        let relay_b = [0x43_u8; 32];
-        let relay_primary_bond = RelayBondLedgerEntryV1 {
-            relay_id: relay_a,
-            bonded_amount: Quantity::from(5_000_u32),
-            bond_asset_id: xor_asset_id(),
-            bonded_since_unix: 1,
-            exit_capable: true,
-        };
-        let relay_secondary_bond = RelayBondLedgerEntryV1 {
-            relay_id: relay_b,
-            bonded_amount: Quantity::from(7_500_u32),
-            bond_asset_id: xor_asset_id(),
-            bonded_since_unix: 1,
-            exit_capable: true,
-        };
-        let relay_primary_bond_file = write_bond_file(&relay_primary_bond);
-        let relay_secondary_bond_file = write_bond_file(&relay_secondary_bond);
-
-        let write_metrics_file = |relay: RelayId, epoch: u32, metrics: RelayEpochMetricsV1| {
-            let relay_hex = relay_id_to_hex(relay);
-            let file_path = metrics_dir.join(format!("relay-{relay_hex}-epoch-{epoch}.to"));
-            fs::write(
-                &file_path,
-                to_bytes(&metrics).expect("encode metrics snapshot"),
-            )
-            .expect("write metrics snapshot");
-        };
-
-        write_metrics_file(
-            relay_a,
-            1,
-            metrics_for(
-                relay_a,
-                1,
-                3_600,
-                3_600,
-                1_000_000,
-                RelayComplianceStatusV1::Clean,
-            ),
-        );
-        write_metrics_file(
-            relay_a,
-            2,
-            metrics_for(
-                relay_a,
-                2,
-                3_500,
-                3_600,
-                950_000,
-                RelayComplianceStatusV1::Warning,
-            ),
-        );
-        write_metrics_file(
-            relay_b,
-            1,
-            metrics_for(
-                relay_b,
-                1,
-                3_400,
-                3_600,
-                1_200_000,
-                RelayComplianceStatusV1::Clean,
-            ),
-        );
-
-        let mut relay_entries = Vec::new();
-        let mut primary_relay_entry = Map::new();
-        primary_relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(relay_a)),
-        );
-        primary_relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        primary_relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(relay_primary_bond_file.path().display().to_string()),
-        );
-        relay_entries.push(Value::Object(primary_relay_entry));
-
-        let mut secondary_relay_entry = Map::new();
-        secondary_relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(relay_b)),
-        );
-        secondary_relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-b")),
-        );
-        secondary_relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(relay_secondary_bond_file.path().display().to_string()),
-        );
-        relay_entries.push(Value::Object(secondary_relay_entry));
-
-        let mut root = Map::new();
-        root.insert("relays".to_string(), Value::Array(relay_entries));
-        let config_json = Value::Object(root);
-        let config_path = tmp_dir.path().join("shadow_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&config_json).expect("encode config"),
-        )
-        .expect("write config");
-
-        let args = IncentivesServiceShadowRunArgs {
-            state: state_path.clone(),
-            config: config_path,
-            metrics_dir: metrics_dir.clone(),
-            report_out: None,
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("shadow run executes");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse summary json");
-        assert_eq!(summary["processed_payouts"].as_u64(), Some(3));
-        assert_eq!(summary["total_relays"].as_u64(), Some(2));
-        let expected_budget_hex = sample_budget_id_hex();
-        assert_eq!(
-            summary["expected_budget_approval"].as_str(),
-            Some(expected_budget_hex.as_str())
-        );
-        assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0));
-        assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0));
-        let relays = summary["relays"]
-            .as_array()
-            .expect("relay summaries present");
-        assert_eq!(relays.len(), 2);
-        assert!(
-            relays
-                .iter()
-                .any(|relay| relay["warning_epochs"].as_u64() == Some(1))
-        );
-    }
+    cli_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync cli_sorafs_case_0202, "incentives_service_shadow_run_generates_summary", "sorafs.rs", 217, "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "2194bae28adf045b94ba07414b9fbcecbbe0e720c05985e31c0c30694abeb17a", "de3b65c5cbe99320f39bd2dec8fdc5b75ec4c18dca823575c07a5e8370719cc5", 8 => { fn metrics_for( relay_id: RelayId, epoch: u32, uptime: u32, scheduled: u32, bandwidth: u128, compliance: RelayComplianceStatusV1, ) -> RelayEpochMetricsV1 { RelayEpochMetricsV1 { relay_id, epoch, uptime_seconds: u64::from(uptime), scheduled_uptime_seconds: u64::from(scheduled), verified_bandwidth_bytes: bandwidth, compliance, reward_score: 0, confidence_floor_per_mille: 1_000, measurement_ids: Vec::new(), metadata: Metadata::default(), } } let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let init_args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut init_ctx = TestContext::new(); init_args.run(&mut init_ctx).expect("init command runs"); let metrics_dir = tmp_dir.path().join("metrics"); fs::create_dir_all(&metrics_dir).expect("create metrics dir"); let relay_a = [0x21_u8; 32]; let relay_b = [0x43_u8; 32]; let relay_primary_bond = RelayBondLedgerEntryV1 { relay_id: relay_a, bonded_amount: Quantity::from(5_000_u32), bond_asset_id: xor_asset_id(), bonded_since_unix: 1, exit_capable: true, }; let relay_secondary_bond = RelayBondLedgerEntryV1 { relay_id: relay_b, bonded_amount: Quantity::from(7_500_u32), bond_asset_id: xor_asset_id(), bonded_since_unix: 1, exit_capable: true, }; let relay_primary_bond_file = write_bond_file(&relay_primary_bond); let relay_secondary_bond_file = write_bond_file(&relay_secondary_bond); let write_metrics_file = |relay: RelayId, epoch: u32, metrics: RelayEpochMetricsV1| { let relay_hex = relay_id_to_hex(relay); let file_path = metrics_dir.join(format!("relay-{relay_hex}-epoch-{epoch}.to")); fs::write( &file_path, to_bytes(&metrics).expect("encode metrics snapshot"), ) .expect("write metrics snapshot"); }; write_metrics_file( relay_a, 1, metrics_for( relay_a, 1, 3_600, 3_600, 1_000_000, RelayComplianceStatusV1::Clean, ), ); write_metrics_file( relay_a, 2, metrics_for( relay_a, 2, 3_500, 3_600, 950_000, RelayComplianceStatusV1::Warning, ), ); write_metrics_file( relay_b, 1, metrics_for( relay_b, 1, 3_400, 3_600, 1_200_000, RelayComplianceStatusV1::Clean, ), ); let mut relay_entries = Vec::new(); let mut primary_relay_entry = Map::new(); primary_relay_entry.insert( "relay_id".to_string(), Value::String(relay_id_to_hex(relay_a)), ); primary_relay_entry.insert( "beneficiary".to_string(), Value::String(sample_account_literal("relay-a")), ); primary_relay_entry.insert( "bond_path".to_string(), Value::String(relay_primary_bond_file.path().display().to_string()), ); relay_entries.push(Value::Object(primary_relay_entry)); let mut secondary_relay_entry = Map::new(); secondary_relay_entry.insert( "relay_id".to_string(), Value::String(relay_id_to_hex(relay_b)), ); secondary_relay_entry.insert( "beneficiary".to_string(), Value::String(sample_account_literal("relay-b")), ); secondary_relay_entry.insert( "bond_path".to_string(), Value::String(relay_secondary_bond_file.path().display().to_string()), ); relay_entries.push(Value::Object(secondary_relay_entry)); let mut root = Map::new(); root.insert("relays".to_string(), Value::Array(relay_entries)); let config_json = Value::Object(root); let config_path = tmp_dir.path().join("shadow_config.json"); fs::write( &config_path, norito::json::to_vec_pretty(&config_json).expect("encode config"), ) .expect("write config"); let args = IncentivesServiceShadowRunArgs { state: state_path.clone(), config: config_path, metrics_dir: metrics_dir.clone(), report_out: None, pretty: true, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("shadow run executes"); assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output"); let summary: norito::json::Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary json"); assert_eq!(summary["processed_payouts"].as_u64(), Some(3)); assert_eq!(summary["total_relays"].as_u64(), Some(2)); let expected_budget_hex = sample_budget_id_hex(); cli_sorafs_exact_check!(eq => summary["expected_budget_approval"].as_str(), Some(expected_budget_hex.as_str())); assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0)); assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0)); let relays = summary["relays"] .as_array() .expect("relay summaries present"); assert_eq!(relays.len(), 2); cli_sorafs_exact_check!(bool => relays .iter() .any(|relay| relay["warning_epochs"].as_u64() == Some(1))); });
 
     #[test]
     fn incentives_service_shadow_run_rejects_state_without_budget_id() {
@@ -25931,10 +20073,7 @@ mod tests {
         let err = args
             .run(&mut ctx)
             .expect_err("shadow run must require budget approval id");
-        assert!(
-            err.to_string().contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
+        cli_sorafs_exact_check!(bool => err.to_string().contains("budget_approval_id"), "unexpected error: {err}");
         assert!(ctx.outputs().is_empty());
     }
 
@@ -25979,39 +20118,7 @@ mod tests {
         assert_eq!(shadow.relays[0].payout_nanos, 0);
     }
 
-    #[test]
-    fn incentives_state_roundtrip_serializes() {
-        let policy = RelayBondPolicyV1 {
-            minimum_exit_bond: Quantity::from(1_000_u32),
-            bond_asset_id: xor_asset_id(),
-            uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
-        };
-        let reward_config = RewardConfig {
-            policy: policy.clone(),
-            base_reward: Quantity::from(75_u32),
-            uptime_weight_per_mille: 600,
-            bandwidth_weight_per_mille: 400,
-            compliance_penalty_basis_points: 0,
-            bandwidth_target_bytes: 10_000,
-            budget_approval_id: Some(sample_budget_id()),
-            metrics_log_path: None,
-        };
-        let treasury_account = sample_account_id("treasury");
-        let mut state = IncentivesState::new(&reward_config, treasury_account.clone());
-        state.payouts.push(sample_reward_instruction());
-
-        let bytes = to_bytes(&state).expect("encode incentives state");
-        let decoded: IncentivesState = decode_from_bytes(&bytes).expect("decode incentives state");
-        decoded.ensure_current().expect("state version matches");
-        assert_eq!(decoded.treasury_account, treasury_account);
-        assert_eq!(decoded.payouts.len(), state.payouts.len());
-        assert_eq!(
-            decoded.reward_config.base_reward,
-            state.reward_config.base_reward
-        );
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0203, "incentives_state_roundtrip_serializes", "sorafs.rs", 220, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "26072ee83be786259b9f1ac488c26b6fabbfe858c683271bcb276368a8010e8f", "488afeb2d67e5571b0616eba28ac99093de425aac1566894e1651f93796d3d61", 3 => { let policy = RelayBondPolicyV1 { minimum_exit_bond: Quantity::from(1_000_u32), bond_asset_id: xor_asset_id(), uptime_floor_per_mille: 900, slash_penalty_basis_points: 250, activation_grace_epochs: 0, }; let reward_config = RewardConfig { policy: policy.clone(), base_reward: Quantity::from(75_u32), uptime_weight_per_mille: 600, bandwidth_weight_per_mille: 400, compliance_penalty_basis_points: 0, bandwidth_target_bytes: 10_000, budget_approval_id: Some(sample_budget_id()), metrics_log_path: None, }; let treasury_account = sample_account_id("treasury"); let mut state = IncentivesState::new(&reward_config, treasury_account.clone()); state.payouts.push(sample_reward_instruction()); let bytes = to_bytes(&state).expect("encode incentives state"); let decoded: IncentivesState = decode_from_bytes(&bytes).expect("decode incentives state"); decoded.ensure_current().expect("state version matches"); assert_eq!(decoded.treasury_account, treasury_account); assert_eq!(decoded.payouts.len(), state.payouts.len()); cli_sorafs_exact_check!(eq => decoded.reward_config.base_reward, state.reward_config.base_reward); });
 
     #[test]
     fn incentives_service_init_rejects_missing_budget_id() {
@@ -26029,14 +20136,8 @@ mod tests {
         let err = args
             .run(&mut ctx)
             .expect_err("init must require budget approval id");
-        assert!(
-            err.to_string().contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            !state_path.exists(),
-            "init must not write state without budget approval"
-        );
+        cli_sorafs_exact_check!(bool => err.to_string().contains("budget_approval_id"), "unexpected error: {err}");
+        cli_sorafs_exact_check!(bool => !state_path.exists(), "init must not write state without budget approval");
     }
 
     #[test]
@@ -26063,213 +20164,16 @@ mod tests {
         let err = args
             .run(&mut ctx)
             .expect_err("budget id should be required");
-        assert!(
-            err.to_string().contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
+        cli_sorafs_exact_check!(bool => err.to_string().contains("budget_approval_id"), "unexpected error: {err}");
     }
 
-    #[test]
-    fn incentives_service_audit_flags_underbonded_relay() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0204, "incentives_service_audit_flags_underbonded_relay", "sorafs.rs", 223, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "5a95ce5a9a88aae8faa56f86d11b29cc8f3fac5eefa87f10fd16966aaf207b81", "c3725187a8afde83c7894dbb032d419ce5f7763426e059d46c460429cdc27c25", 3 => { let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let init_args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut init_ctx = TestContext::new(); init_args.run(&mut init_ctx).expect("init command runs"); let underbonded = sample_bond_entry(500); let bond_file = write_bond_file(&underbonded); let mut relay_entry = Map::new(); relay_entry.insert( "relay_id".to_string(), Value::String(relay_id_to_hex(underbonded.relay_id)), ); relay_entry.insert( "beneficiary".to_string(), Value::String(sample_account_literal("relay-audited")), ); relay_entry.insert( "bond_path".to_string(), Value::String(bond_file.path().display().to_string()), ); let mut root = Map::new(); root.insert( "relays".to_string(), Value::Array(vec![Value::Object(relay_entry)]), ); let daemon_config = tmp_dir.path().join("daemon_config.json"); fs::write( &daemon_config, norito::json::to_vec_pretty(&root).expect("encode daemon config"), ) .expect("write daemon config"); let args = IncentivesServiceAuditArgs { state: state_path, config: daemon_config, scopes: vec![IncentiveAuditScope::Bond], pretty: true, }; let mut ctx = TestContext::new(); let err = args .run(&mut ctx) .expect_err("audit should fail when bond minimum is not met"); assert!(err.to_string().contains("issue"), "unexpected error: {err}"); assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output"); let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary"); cli_sorafs_exact_check!(eq => summary["bond"]["insufficient_bond"].as_u64(), Some(1), "underbonded relay should be reported"); });
 
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0205, "incentives_service_audit_flags_budget_mismatch_and_missing", "sorafs.rs", 224, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "8db7e9af0f0feac8e3f56aaa30138b54b23fa71828871b6b7d80ec5517a0f0a0", "c399183355530041a674c6723ed26a76fabf6b72182c3bdc91e9cd4ebdb4a8c3", 5 => { let config_file = write_sample_reward_config_file(); let reward_config = read_reward_config(config_file.path()).expect("reward config"); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let mut state = IncentivesState::new(&reward_config, sample_account_id("treasury-budget-audit")); let mut mismatched = sample_reward_instruction(); mismatched.relay_id = [0xEE; 32]; mismatched.budget_approval_id = Some([0xFF; 32]); let mut missing = sample_reward_instruction(); missing.relay_id = [0xDD; 32]; missing.budget_approval_id = None; state.payouts = vec![mismatched, missing]; save_incentives_state(&state_path, &state).expect("write incentives state"); let daemon_config = tmp_dir.path().join("daemon_config.json"); fs::write(&daemon_config, r#"{"relays": []}"#).expect("write daemon config"); let args = IncentivesServiceAuditArgs { state: state_path, config: daemon_config, scopes: vec![IncentiveAuditScope::Budget], pretty: true, }; let mut ctx = TestContext::new(); let err = args.run(&mut ctx).expect_err("budget audit should fail"); assert!(err.to_string().contains("issue"), "unexpected error: {err}"); assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output"); let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary"); let budget = summary["budget"] .as_object() .expect("budget summary present"); let expected_budget = sample_budget_id_hex(); cli_sorafs_exact_check!(eq => budget .get("configured_budget_approval_id") .and_then(Value::as_str), Some(expected_budget.as_str())); cli_sorafs_exact_check!(eq => budget .get("mismatched_budget_approval") .and_then(Value::as_u64), Some(1)); cli_sorafs_exact_check!(eq => budget.get("payouts_without_budget").and_then(Value::as_u64), Some(1)); });
 
-        let underbonded = sample_bond_entry(500);
-        let bond_file = write_bond_file(&underbonded);
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0206, "incentives_service_init_writes_state", "sorafs.rs", 225, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "4e0612b1558481f1e6cc852585d6fe32a6c931cb7516e568e57183ea82ccf0f1", "8f7f49d51e246152a5fa7d336b3bb146c10eff3d393b8bd7c8e0103a7089323a", 6 => { let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut ctx = TestContext::new(); args.run(&mut ctx).expect("init command runs"); assert!(state_path.exists()); let state = read_state(&state_path); assert_eq!(state.version, IncentivesState::VERSION); assert_eq!(state.treasury_account, sample_account_id("treasury")); assert!(state.payouts.is_empty()); assert!(state.disputes.is_empty()); cli_sorafs_exact_check!(eq => state.reward_config.policy.bond_asset_id, xor_asset_id().to_string()); });
 
-        let mut relay_entry = Map::new();
-        relay_entry.insert(
-            "relay_id".to_string(),
-            Value::String(relay_id_to_hex(underbonded.relay_id)),
-        );
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-audited")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let daemon_config = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &daemon_config,
-            norito::json::to_vec_pretty(&root).expect("encode daemon config"),
-        )
-        .expect("write daemon config");
-
-        let args = IncentivesServiceAuditArgs {
-            state: state_path,
-            config: daemon_config,
-            scopes: vec![IncentiveAuditScope::Bond],
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        let err = args
-            .run(&mut ctx)
-            .expect_err("audit should fail when bond minimum is not met");
-        assert!(err.to_string().contains("issue"), "unexpected error: {err}");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-        let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(
-            summary["bond"]["insufficient_bond"].as_u64(),
-            Some(1),
-            "underbonded relay should be reported"
-        );
-    }
-
-    #[test]
-    fn incentives_service_audit_flags_budget_mismatch_and_missing() {
-        let config_file = write_sample_reward_config_file();
-        let reward_config = read_reward_config(config_file.path()).expect("reward config");
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let mut state =
-            IncentivesState::new(&reward_config, sample_account_id("treasury-budget-audit"));
-        let mut mismatched = sample_reward_instruction();
-        mismatched.relay_id = [0xEE; 32];
-        mismatched.budget_approval_id = Some([0xFF; 32]);
-        let mut missing = sample_reward_instruction();
-        missing.relay_id = [0xDD; 32];
-        missing.budget_approval_id = None;
-        state.payouts = vec![mismatched, missing];
-        save_incentives_state(&state_path, &state).expect("write incentives state");
-
-        let daemon_config = tmp_dir.path().join("daemon_config.json");
-        fs::write(&daemon_config, r#"{"relays": []}"#).expect("write daemon config");
-
-        let args = IncentivesServiceAuditArgs {
-            state: state_path,
-            config: daemon_config,
-            scopes: vec![IncentiveAuditScope::Budget],
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        let err = args.run(&mut ctx).expect_err("budget audit should fail");
-        assert!(err.to_string().contains("issue"), "unexpected error: {err}");
-        assert_eq!(ctx.outputs().len(), 1, "expected JSON summary output");
-        let summary: Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse summary");
-        let budget = summary["budget"]
-            .as_object()
-            .expect("budget summary present");
-        let expected_budget = sample_budget_id_hex();
-        assert_eq!(
-            budget
-                .get("configured_budget_approval_id")
-                .and_then(Value::as_str),
-            Some(expected_budget.as_str())
-        );
-        assert_eq!(
-            budget
-                .get("mismatched_budget_approval")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            budget.get("payouts_without_budget").and_then(Value::as_u64),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn incentives_service_init_writes_state() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-
-        let mut ctx = TestContext::new();
-        args.run(&mut ctx).expect("init command runs");
-        assert!(state_path.exists());
-
-        let state = read_state(&state_path);
-        assert_eq!(state.version, IncentivesState::VERSION);
-        assert_eq!(state.treasury_account, sample_account_id("treasury"));
-        assert!(state.payouts.is_empty());
-        assert!(state.disputes.is_empty());
-        assert_eq!(
-            state.reward_config.policy.bond_asset_id,
-            xor_asset_id().to_string()
-        );
-    }
-
-    #[test]
-    fn incentives_service_process_records_reward() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics = sample_metrics();
-        let metrics_file = write_metrics_file(&metrics);
-        let bond_file = write_bond_file(&sample_bond_entry(2_000));
-        let instruction_out = NamedTempFile::new().expect("instruction file");
-
-        let args = IncentivesServiceProcessArgs {
-            state: state_path.clone(),
-            metrics: vec![metrics_file.path().to_path_buf()],
-            bond: vec![bond_file.path().to_path_buf()],
-            beneficiary: vec![sample_account_literal("beneficiary")],
-            instruction_out: Some(instruction_out.path().to_path_buf()),
-            transfer_out: None,
-            submit_transfer: false,
-            pretty: true,
-        };
-
-        let mut process_ctx = TestContext::new();
-        args.run(&mut process_ctx).expect("process command runs");
-        assert_eq!(process_ctx.outputs().len(), 1);
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&process_ctx.outputs()[0]).expect("parse summary");
-        assert_eq!(summary["epoch"].as_u64(), Some(u64::from(metrics.epoch)));
-        assert_eq!(summary["ledger"]["total_paid"].as_str(), Some("100"));
-
-        let state = read_state(&state_path);
-        assert_eq!(state.payouts.len(), 1);
-        assert_eq!(state.payouts[0].epoch, metrics.epoch);
-        assert_eq!(
-            state.payouts[0].beneficiary,
-            sample_account_id("beneficiary")
-        );
-
-        let instruction_bytes = fs::read(instruction_out.path()).expect("read instruction");
-        let instruction: RelayRewardInstructionV1 =
-            decode_from_bytes(&instruction_bytes).expect("decode instruction");
-        assert_eq!(instruction.epoch, metrics.epoch);
-    }
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0207, "incentives_service_process_records_reward", "sorafs.rs", 226, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "fa26bd14003cd2424c7193959103ece0ecb1cb0752c5ab383e08ed836267d9a0", "ca11630cfa2d09ea3ba39c84f58c456e89a29ef2b15520ecab1fabe19f0ea448", 7 => { let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let init_args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut init_ctx = TestContext::new(); init_args.run(&mut init_ctx).expect("init command runs"); let metrics = sample_metrics(); let metrics_file = write_metrics_file(&metrics); let bond_file = write_bond_file(&sample_bond_entry(2_000)); let instruction_out = NamedTempFile::new().expect("instruction file"); let args = IncentivesServiceProcessArgs { state: state_path.clone(), metrics: vec![metrics_file.path().to_path_buf()], bond: vec![bond_file.path().to_path_buf()], beneficiary: vec![sample_account_literal("beneficiary")], instruction_out: Some(instruction_out.path().to_path_buf()), transfer_out: None, submit_transfer: false, pretty: true, }; let mut process_ctx = TestContext::new(); args.run(&mut process_ctx).expect("process command runs"); assert_eq!(process_ctx.outputs().len(), 1); let summary: norito::json::Value = norito::json::from_str(&process_ctx.outputs()[0]).expect("parse summary"); assert_eq!(summary["epoch"].as_u64(), Some(u64::from(metrics.epoch))); assert_eq!(summary["ledger"]["total_paid"].as_str(), Some("100")); let state = read_state(&state_path); assert_eq!(state.payouts.len(), 1); assert_eq!(state.payouts[0].epoch, metrics.epoch); cli_sorafs_exact_check!(eq => state.payouts[0].beneficiary, sample_account_id("beneficiary")); let instruction_bytes = fs::read(instruction_out.path()).expect("read instruction"); let instruction: RelayRewardInstructionV1 = decode_from_bytes(&instruction_bytes).expect("decode instruction"); assert_eq!(instruction.epoch, metrics.epoch); });
 
     #[test]
     fn incentives_daemon_rejects_state_without_budget_id() {
@@ -26323,204 +20227,10 @@ mod tests {
         let result = daemon_args.run(&mut ctx);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("budget_approval_id"),
-            "unexpected error: {err}"
-        );
+        cli_sorafs_exact_check!(bool => err.contains("budget_approval_id"), "unexpected error: {err}");
     }
 
-    #[test]
-    fn incentives_daemon_reports_budget_hash() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
+    cli_sorafs_logical_case!(#[test] sync cli_sorafs_case_0208, "incentives_daemon_reports_budget_hash", "sorafs.rs", 228, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "58ded2adc486b0a74891c67f1f3be2a6aa1c891c9bd9f9cc99bcf9b9e5b8a90c", "75be4296f39abbf157aa617359fd1a57ff82e82e7fa8d2ccd0b38216f753892c", 5 => { let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let init_args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut init_ctx = TestContext::new(); init_args.run(&mut init_ctx).expect("init command runs"); let metrics_dir = tmp_dir.path().join("metrics"); fs::create_dir_all(&metrics_dir).expect("create metrics dir"); let metrics = sample_metrics(); let relay_hex = relay_id_to_hex(metrics.relay_id); let metrics_path = metrics_dir.join(format!("relay-{relay_hex}-epoch-{}.to", metrics.epoch)); fs::write( &metrics_path, to_bytes(&metrics).expect("encode metrics snapshot"), ) .expect("write metrics"); let bond_entry = sample_bond_entry(2_000); let bond_file = write_bond_file(&bond_entry); let mut relay_entry = Map::new(); relay_entry.insert("relay_id".to_string(), Value::String(relay_hex)); relay_entry.insert( "beneficiary".to_string(), Value::String(sample_account_literal("relay-a")), ); relay_entry.insert( "bond_path".to_string(), Value::String(bond_file.path().display().to_string()), ); let mut root = Map::new(); root.insert( "relays".to_string(), Value::Array(vec![Value::Object(relay_entry)]), ); let config_path = tmp_dir.path().join("daemon_config.json"); fs::write( &config_path, norito::json::to_vec_pretty(&root).expect("encode config"), ) .expect("write config"); let daemon_args = IncentivesServiceDaemonArgs { state: state_path, config: config_path, metrics_dir, instruction_out_dir: None, transfer_out_dir: None, archive_dir: None, poll_interval: 1, once: true, pretty: true, }; let mut ctx = TestContext::new(); daemon_args.run(&mut ctx).expect("daemon run succeeds"); assert_eq!(ctx.outputs().len(), 1); let summary: norito::json::Value = norito::json::from_str(&ctx.outputs()[0]).expect("parse daemon summary"); assert_eq!(summary["processed"].as_array().map(Vec::len), Some(1)); assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0)); assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0)); let expected_budget_hex = sample_budget_id_hex(); cli_sorafs_exact_check!(eq => summary["expected_budget_approval"].as_str(), Some(expected_budget_hex.as_str())); });
 
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_dir = tmp_dir.path().join("metrics");
-        fs::create_dir_all(&metrics_dir).expect("create metrics dir");
-
-        let metrics = sample_metrics();
-        let relay_hex = relay_id_to_hex(metrics.relay_id);
-        let metrics_path =
-            metrics_dir.join(format!("relay-{relay_hex}-epoch-{}.to", metrics.epoch));
-        fs::write(
-            &metrics_path,
-            to_bytes(&metrics).expect("encode metrics snapshot"),
-        )
-        .expect("write metrics");
-
-        let bond_entry = sample_bond_entry(2_000);
-        let bond_file = write_bond_file(&bond_entry);
-
-        let mut relay_entry = Map::new();
-        relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
-        relay_entry.insert(
-            "beneficiary".to_string(),
-            Value::String(sample_account_literal("relay-a")),
-        );
-        relay_entry.insert(
-            "bond_path".to_string(),
-            Value::String(bond_file.path().display().to_string()),
-        );
-
-        let mut root = Map::new();
-        root.insert(
-            "relays".to_string(),
-            Value::Array(vec![Value::Object(relay_entry)]),
-        );
-        let config_path = tmp_dir.path().join("daemon_config.json");
-        fs::write(
-            &config_path,
-            norito::json::to_vec_pretty(&root).expect("encode config"),
-        )
-        .expect("write config");
-
-        let daemon_args = IncentivesServiceDaemonArgs {
-            state: state_path,
-            config: config_path,
-            metrics_dir,
-            instruction_out_dir: None,
-            transfer_out_dir: None,
-            archive_dir: None,
-            poll_interval: 1,
-            once: true,
-            pretty: true,
-        };
-
-        let mut ctx = TestContext::new();
-        daemon_args.run(&mut ctx).expect("daemon run succeeds");
-        assert_eq!(ctx.outputs().len(), 1);
-
-        let summary: norito::json::Value =
-            norito::json::from_str(&ctx.outputs()[0]).expect("parse daemon summary");
-        assert_eq!(summary["processed"].as_array().map(Vec::len), Some(1));
-        assert_eq!(summary["missing_budget_approval"].as_u64(), Some(0));
-        assert_eq!(summary["mismatched_budget_approval"].as_u64(), Some(0));
-        let expected_budget_hex = sample_budget_id_hex();
-        assert_eq!(
-            summary["expected_budget_approval"].as_str(),
-            Some(expected_budget_hex.as_str())
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn incentives_service_dispute_flow_updates_state() {
-        let config_file = write_sample_reward_config_file();
-        let tmp_dir = tempfile::tempdir().expect("temp dir");
-        let state_path = tmp_dir.path().join("payout_state.json");
-
-        let init_args = IncentivesServiceInitArgs {
-            state: state_path.clone(),
-            config: config_file.path().to_path_buf(),
-            treasury_account: sample_account_literal("treasury"),
-            force: false,
-        };
-        let mut init_ctx = TestContext::new();
-        init_args.run(&mut init_ctx).expect("init command runs");
-
-        let metrics_file = write_metrics_file(&sample_metrics());
-        let bond_file = write_bond_file(&sample_bond_entry(2_000));
-        let process_args = IncentivesServiceProcessArgs {
-            state: state_path.clone(),
-            metrics: vec![metrics_file.path().to_path_buf()],
-            bond: vec![bond_file.path().to_path_buf()],
-            beneficiary: vec![sample_account_literal("beneficiary")],
-            instruction_out: None,
-            transfer_out: None,
-            submit_transfer: false,
-            pretty: false,
-        };
-        let mut process_ctx = TestContext::new();
-        process_args
-            .run(&mut process_ctx)
-            .expect("process command runs");
-
-        let state = read_state(&state_path);
-        let instruction = state.payouts[0].clone();
-
-        let file_args = IncentivesServiceDisputeFileArgs {
-            state: state_path.clone(),
-            relay_id: hex::encode(instruction.relay_id),
-            epoch: instruction.epoch,
-            submitted_by: sample_account_literal("operator"),
-            requested_amount: "120".into(),
-            reason: "missing bandwidth".into(),
-            filed_at: Some(9_999),
-            adjust_credit: Some("25".into()),
-            adjust_debit: None,
-            norito_out: None,
-            pretty: true,
-        };
-        let mut dispute_ctx = TestContext::new();
-        file_args.run(&mut dispute_ctx).expect("file dispute runs");
-        assert_eq!(dispute_ctx.outputs().len(), 1);
-
-        let state = read_state(&state_path);
-        assert_eq!(state.disputes.len(), 1);
-        let stored = &state.disputes[0];
-        assert_eq!(
-            stored.requested_amount,
-            Quantity::from_str("120").expect("quantity literal")
-        );
-        assert_eq!(
-            stored
-                .requested_adjustment
-                .as_ref()
-                .expect("adjustment present")
-                .amount,
-            Quantity::from_str("25").expect("quantity literal")
-        );
-
-        let transfer_file = NamedTempFile::new().expect("transfer file");
-        let resolve_args = IncentivesServiceDisputeResolveArgs {
-            state: state_path.clone(),
-            dispute_id: stored.id,
-            resolution: IncentivesDisputeResolutionKind::Credit,
-            amount: Some("25".into()),
-            notes: "approved".into(),
-            resolved_at: Some(10_500),
-            transfer_out: Some(transfer_file.path().to_path_buf()),
-            pretty: true,
-        };
-        let mut resolve_ctx = TestContext::new();
-        resolve_args
-            .run(&mut resolve_ctx)
-            .expect("resolve dispute runs");
-        assert_eq!(resolve_ctx.outputs().len(), 1);
-
-        let state = read_state(&state_path);
-        assert_eq!(state.disputes.len(), 1);
-        match &state.disputes[0].status {
-            StoredDisputeStatus::Resolved { kind, amount, .. } => {
-                assert!(matches!(kind, StoredResolutionKind::Credit));
-                assert_eq!(
-                    amount.clone(),
-                    Some(Quantity::from_str("25").expect("quantity literal"))
-                );
-            }
-            other => panic!("unexpected dispute status: {other:?}"),
-        }
-
-        let transfer_bytes = fs::read(transfer_file.path()).expect("read transfer");
-        let transfer: InstructionBox = decode_from_bytes(&transfer_bytes).expect("decode transfer");
-        let transfer_box = transfer
-            .as_any()
-            .downcast_ref::<TransferBox>()
-            .expect("transfer instruction");
-        let TransferBox::Asset(transfer) = transfer_box else {
-            panic!("expected asset transfer, found {transfer_box:?}");
-        };
-        assert_eq!(transfer.object, Quantity::from(25_u32));
-        assert_eq!(transfer.destination, sample_account_id("beneficiary"));
-        assert_eq!(transfer.source.account, sample_account_id("treasury"));
-    }
+    cli_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync cli_sorafs_case_0209, "incentives_service_dispute_flow_updates_state", "sorafs.rs", 229, "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "f35e0d562982a3b828e30bc3deee3bafb7a6204576848d765515d3f5eaf80bf2", "3211a4c475ebf39c48a43c08a00f9a3520e9a6a1a15584827ffc091b1eb8d9a1", "1cca574ac4479d18edd9729d2994e1e46fa483114b5ca01cc4078f34f28d4b50", 11 => { let config_file = write_sample_reward_config_file(); let tmp_dir = tempfile::tempdir().expect("temp dir"); let state_path = tmp_dir.path().join("payout_state.json"); let init_args = IncentivesServiceInitArgs { state: state_path.clone(), config: config_file.path().to_path_buf(), treasury_account: sample_account_literal("treasury"), force: false, }; let mut init_ctx = TestContext::new(); init_args.run(&mut init_ctx).expect("init command runs"); let metrics_file = write_metrics_file(&sample_metrics()); let bond_file = write_bond_file(&sample_bond_entry(2_000)); let process_args = IncentivesServiceProcessArgs { state: state_path.clone(), metrics: vec![metrics_file.path().to_path_buf()], bond: vec![bond_file.path().to_path_buf()], beneficiary: vec![sample_account_literal("beneficiary")], instruction_out: None, transfer_out: None, submit_transfer: false, pretty: false, }; let mut process_ctx = TestContext::new(); process_args .run(&mut process_ctx) .expect("process command runs"); let state = read_state(&state_path); let instruction = state.payouts[0].clone(); let file_args = IncentivesServiceDisputeFileArgs { state: state_path.clone(), relay_id: hex::encode(instruction.relay_id), epoch: instruction.epoch, submitted_by: sample_account_literal("operator"), requested_amount: "120".into(), reason: "missing bandwidth".into(), filed_at: Some(9_999), adjust_credit: Some("25".into()), adjust_debit: None, norito_out: None, pretty: true, }; let mut dispute_ctx = TestContext::new(); file_args.run(&mut dispute_ctx).expect("file dispute runs"); assert_eq!(dispute_ctx.outputs().len(), 1); let state = read_state(&state_path); assert_eq!(state.disputes.len(), 1); let stored = &state.disputes[0]; cli_sorafs_exact_check!(eq => stored.requested_amount, Quantity::from_str("120").expect("quantity literal")); cli_sorafs_exact_check!(eq => stored .requested_adjustment .as_ref() .expect("adjustment present") .amount, Quantity::from_str("25").expect("quantity literal")); let transfer_file = NamedTempFile::new().expect("transfer file"); let resolve_args = IncentivesServiceDisputeResolveArgs { state: state_path.clone(), dispute_id: stored.id, resolution: IncentivesDisputeResolutionKind::Credit, amount: Some("25".into()), notes: "approved".into(), resolved_at: Some(10_500), transfer_out: Some(transfer_file.path().to_path_buf()), pretty: true, }; let mut resolve_ctx = TestContext::new(); resolve_args .run(&mut resolve_ctx) .expect("resolve dispute runs"); assert_eq!(resolve_ctx.outputs().len(), 1); let state = read_state(&state_path); assert_eq!(state.disputes.len(), 1); match &state.disputes[0].status { StoredDisputeStatus::Resolved { kind, amount, .. } => { assert!(matches!(kind, StoredResolutionKind::Credit)); cli_sorafs_exact_check!(eq => amount.clone(), Some(Quantity::from_str("25").expect("quantity literal"))); } other => panic!("unexpected dispute status: {other:?}"), } let transfer_bytes = fs::read(transfer_file.path()).expect("read transfer"); let transfer: InstructionBox = decode_from_bytes(&transfer_bytes).expect("decode transfer"); let transfer_box = transfer .as_any() .downcast_ref::<TransferBox>() .expect("transfer instruction"); let TransferBox::Asset(transfer) = transfer_box else { panic!("expected asset transfer, found {transfer_box:?}"); }; assert_eq!(transfer.object, Quantity::from(25_u32)); assert_eq!(transfer.destination, sample_account_id("beneficiary")); assert_eq!(transfer.source.account, sample_account_id("treasury")); });
 }

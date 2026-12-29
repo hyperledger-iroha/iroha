@@ -12,16 +12,57 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "profile_cargo_build.py"
-SPEC = importlib.util.spec_from_file_location("profile_cargo_build", SCRIPT)
+SPEC = importlib.util.spec_from_file_location("profile_cargo_build_test_subject", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 _PREVIOUS_DONT_WRITE_BYTECODE = sys.dont_write_bytecode
 try:
     sys.dont_write_bytecode = True
+    sys.path.insert(0, str(SCRIPT.parent))
     SPEC.loader.exec_module(MODULE)
 finally:
+    sys.path.pop(0)
     sys.dont_write_bytecode = _PREVIOUS_DONT_WRITE_BYTECODE
+
+
+class _ChunkedStdout:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.index = 0
+        self.closed = False
+
+    def read(self, _size: int) -> bytes:
+        if self.index >= len(self.chunks):
+            return b""
+        chunk = self.chunks[self.index]
+        self.index += 1
+        return chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeGitProcess:
+    def __init__(self, chunks: list[bytes], returncode: int = 0) -> None:
+        self.stdout = _ChunkedStdout(chunks)
+        self.final_returncode = returncode
+        self.returncode: int | None = None
+        self.killed = False
+        self.waits = 0
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self) -> int:
+        self.waits += 1
+        if self.returncode is None:
+            self.returncode = self.final_returncode
+        return self.returncode
 
 
 def _fake_profile_fixture(
@@ -29,18 +70,39 @@ def _fake_profile_fixture(
     monkeypatch: pytest.MonkeyPatch,
     *,
     mutate_source_snapshot: bool = False,
+    split_control: bool = False,
 ) -> dict[str, Path]:
     """Create a Git/Cargo/rustc-free profiler fixture using executable fakes."""
 
     root = tmp_path / "repo"
     root.mkdir()
     (root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-    (root / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
     (root / "source.rs").write_text("fn caller() {}\n", encoding="utf-8")
+    control_root = root
+    qualification = root / "qualification.json"
+    if split_control:
+        control_root = tmp_path / "control"
+        control_root.mkdir()
+        (control_root / "Cargo.toml").write_text(
+            "[workspace]\n", encoding="utf-8"
+        )
+        (control_root / "control.rs").write_text(
+            "fn audited_driver() {}\n", encoding="utf-8"
+        )
+        qualification = control_root / "qualification.json"
+    reviewed = tmp_path / "reviewed"
+    reviewed.mkdir()
+    lock = reviewed / "Cargo.lock"
+    lock.write_text(
+        'version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.0.0"\n',
+        encoding="utf-8",
+    )
 
     cargo_home = tmp_path / "caller-cargo-home"
     (cargo_home / "registry").mkdir(parents=True)
     (cargo_home / "registry" / "seed").write_text("cache seed\n", encoding="utf-8")
+    (cargo_home / "git").mkdir()
+    (cargo_home / "git" / "seed").write_text("git cache seed\n", encoding="utf-8")
     cargo_home.chmod(0o700)
     rustup_home = tmp_path / "caller-rustup-home"
     toolchain_bin = rustup_home / "toolchains" / "test" / "bin"
@@ -55,7 +117,7 @@ def _fake_profile_fixture(
     cargo = toolchain_bin / "cargo"
     cargo.write_text(
         "#!/bin/sh\n"
-        'if [ "${1:-}" = "-Vv" ]; then printf "fake cargo 1.0\\n"; exit 0; fi\n'
+        'if [ "${1:-}" = "-Vv" ]; then printf "cargo 1.93.1 (fixture)\\n"; exit 0; fi\n'
         + source_action
         + 'printf "private cache write\\n" > "$CARGO_HOME/build-write"\n'
         + 'mkdir -p "$CARGO_TARGET_DIR/cargo-timings"\n'
@@ -65,7 +127,7 @@ def _fake_profile_fixture(
     )
     rustc = toolchain_bin / "rustc"
     rustc.write_text(
-        "#!/bin/sh\nprintf 'fake rustc 1.0\\n'\n",
+        "#!/bin/sh\nprintf 'rustc 1.93.1 (fixture)\\nrelease: 1.93.1\\n'\n",
         encoding="utf-8",
     )
     cargo.chmod(0o700)
@@ -91,11 +153,27 @@ def _fake_profile_fixture(
         "esac\n"
         "for argument in \"$@\"; do\n"
         "  if [ \"$argument\" = ls-files ]; then\n"
-        "    printf 'Cargo.lock\\0Cargo.toml\\0source.rs\\0'\n"
+        "    tagged=\n"
+        "    for option in \"$@\"; do\n"
+        "      if [ \"$option\" = -t ]; then tagged=1; fi\n"
+        "    done\n"
+        "    if [ -n \"$tagged\" ]; then\n"
+        "      printf 'H Cargo.toml\\0H qualification.json\\0H source.rs\\0'\n"
+        "    else\n"
+        "      printf 'Cargo.toml\\0qualification.json\\0source.rs\\0'\n"
+        "    fi\n"
+        "    exit 0\n"
+        "  fi\n"
+        "  if [ \"$argument\" = status ]; then\n"
         "    exit 0\n"
         "  fi\n"
         "  if [ \"$argument\" = rev-parse ]; then\n"
-        "    printf 'fake-revision\\n'\n"
+        "    for option in \"$@\"; do\n"
+        "      if [ \"$option\" = --show-object-format ]; then\n"
+        "        printf 'sha1\\n'; exit 0\n"
+        "      fi\n"
+        "    done\n"
+        "    printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'\n"
         "    exit 0\n"
         "  fi\n"
         "done\n"
@@ -104,13 +182,116 @@ def _fake_profile_fixture(
     )
     git.chmod(0o700)
     monkeypatch.setenv("PATH", f"{fake_bin}:/usr/bin:/bin")
+    # Functional isolation tests use deterministic fake Git output.  The exact
+    # commit/blob verifier itself is covered with a real repository in the Unix
+    # corridor tests.
+    source_inventory = ["Cargo.toml", "source.rs"] if split_control else [
+        "Cargo.toml",
+        "qualification.json",
+        "source.rs",
+    ]
+    control_inventory = ["Cargo.toml", "control.rs", "qualification.json"]
+    monkeypatch.setattr(
+        MODULE,
+        "require_clean_source_at_commit",
+        lambda selected_root, *_args, **_kwargs: (
+            control_inventory
+            if split_control and selected_root.resolve() == control_root.resolve()
+            else source_inventory
+        ),
+    )
+    monkeypatch.setattr(MODULE, "gitlinks_at_commit", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(
+        MODULE, "build_minimal_git_database", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        MODULE, "assert_snapshot_git_unchanged", lambda *_args, **_kwargs: None
+    )
     return {
         "root": root,
+        "control_root": control_root,
         "cargo_home": cargo_home,
         "rustup_home": rustup_home,
         "target": tmp_path / "target",
         "report": tmp_path / "reports" / "report.json",
+        "lock": lock,
+        "qualification": qualification,
     }
+
+
+def _authenticated_arguments(fixture: dict[str, Path]) -> list[str]:
+    lock = fixture["lock"]
+    payload = lock.read_bytes()
+    manifest = MODULE.cargo_manifest_tree_fingerprint(
+        fixture["root"], ["Cargo.toml", "source.rs"]
+    )
+    qualification = fixture["qualification"]
+    cargo_cache = MODULE.cargo_cache_tree_fingerprint(fixture["cargo_home"])
+    qualification.write_text(
+        json.dumps(
+            {
+                "cargo_lock": {
+                    "bytes": len(payload),
+                    "sha256": MODULE.sha256_bytes(payload),
+                },
+                "cargo_cache": {
+                    "bundle": {"bytes": 456, "sha256": "c" * 64},
+                    "tree": MODULE.tree_fingerprint_json(cargo_cache),
+                },
+                "manifest_tree_sha256": manifest.sha256,
+                "qualification": "qualified",
+                "required_rust_release": "1.93.1",
+                "review": {
+                    "artifact_id": "123",
+                    "reviewed_by": "fixture-reviewer",
+                },
+                "schema_version": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    qualification_payload = qualification.read_bytes()
+    return [
+        "--cargo-lock",
+        str(lock),
+        "--cargo-lock-sha256",
+        MODULE.sha256_bytes(payload),
+        "--cargo-lock-bytes",
+        str(len(payload)),
+        "--qualification",
+        str(qualification),
+        "--qualification-sha256",
+        MODULE.sha256_bytes(qualification_payload),
+        "--qualification-bytes",
+        str(len(qualification_payload)),
+        "--qualification-artifact-id",
+        "123",
+        "--qualification-reviewed-by",
+        "fixture-reviewer",
+        "--cargo-cache-bundle-sha256",
+        "c" * 64,
+        "--cargo-cache-bundle-bytes",
+        "456",
+        "--cargo-cache-tree-sha256",
+        cargo_cache.sha256,
+        "--cargo-cache-tree-bytes",
+        str(cargo_cache.bytes),
+        "--cargo-cache-tree-files",
+        str(cargo_cache.files),
+        "--cargo-cache-tree-records",
+        str(cargo_cache.records),
+        "--source-commit",
+        "a" * 40,
+        "--manifest-tree-sha256",
+        manifest.sha256,
+    ]
+
+
+def test_subject_import_does_not_replace_the_canonical_profile_module() -> None:
+    assert SPEC.name == "profile_cargo_build_test_subject"
+    assert sys.modules.get("profile_cargo_build") is not MODULE
 
 
 def test_normalized_cargo_args_adds_reproducible_defaults() -> None:
@@ -439,7 +620,7 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     monkeypatch.setenv("RUSTFLAGS", "must-not-leak")
 
     environment = MODULE.minimal_environment(
-        root, root, target, 3, cargo_home, rustup_home, state, rustc
+        root, root, target, 3, cargo_home, rustup_home, state, rustc, "a" * 40
     )
 
     assert "UNREVIEWED_PROFILE_INPUT" not in environment
@@ -452,6 +633,8 @@ def test_minimal_environment_is_closed_and_cargo_pinned(
     assert environment["HOME"] == str(state / "home")
     assert environment["TMPDIR"] == str(state / "tmp")
     assert environment["RUSTC"] == str(rustc)
+    assert environment["IROHA_GIT_COMMIT_HASH"] == "a" * 40
+    assert environment["VERGEN_GIT_SHA"] == "a" * 40
     assert environment["GIT_OPTIONAL_LOCKS"] == "0"
     assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
     assert environment["GIT_CONFIG_GLOBAL"] == MODULE.os.devnull
@@ -471,6 +654,12 @@ def test_source_fingerprint_is_order_independent_and_content_bound(
     (tmp_path / "a.rs").write_text("fn a() {}\n", encoding="utf-8")
     (tmp_path / "b.rs").write_text("fn b() {}\n", encoding="utf-8")
     first = MODULE.source_fingerprint(tmp_path, ["a.rs", "b.rs"])
+    assert first == MODULE.SourceFingerprint(
+        sha256="8efccd1d38469d34e1ba12f310e5ca2d1fa0898201e3f2f7d4dbff1260fb9622",
+        files=2,
+        bytes=20,
+        deleted=0,
+    )
     assert first == MODULE.source_fingerprint(tmp_path, ["b.rs", "a.rs"])
     assert first.files == 2
     assert first.deleted == 0
@@ -489,6 +678,23 @@ def test_source_fingerprint_binds_tracked_deletions(tmp_path: Path) -> None:
     assert with_deleted.files == 1
     assert with_deleted.deleted == 1
     assert with_deleted.sha256 != without_deleted.sha256
+
+
+def test_source_fingerprint_caps_iterable_before_sorting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    visited: list[str] = []
+
+    def paths():  # noqa: ANN202
+        for relative in ("a.rs", "b.rs", "c.rs", "must-not-be-read.rs"):
+            visited.append(relative)
+            yield relative
+
+    monkeypatch.setattr(MODULE, "_MAX_TREE_RECORDS", 2)
+    with pytest.raises(ValueError, match="too many paths"):
+        MODULE.source_fingerprint(tmp_path, paths())
+
+    assert visited == ["a.rs", "b.rs", "c.rs"]
 
 
 def test_source_snapshot_is_inode_independent_and_preserves_dirty_deletion(
@@ -586,7 +792,7 @@ def test_source_snapshot_rejects_replaced_source_ancestor(
         nonlocal reads
         if Path(display) == root / "src" / "lib.rs":
             reads += 1
-            if reads == 2:
+            if reads == 1:
                 (root / "src").rename(moved_source)
                 (root / "src").symlink_to(
                     moved_source, target_is_directory=True
@@ -597,7 +803,7 @@ def test_source_snapshot_rejects_replaced_source_ancestor(
     with pytest.raises((OSError, ValueError)):
         MODULE.capture_source_snapshot(root, ["src/lib.rs"], snapshot)
 
-    assert reads >= 2
+    assert reads == 1
     assert not snapshot.exists()
     assert (moved_source / "lib.rs").read_text(encoding="utf-8") == (
         "fn trusted() {}\n"
@@ -627,7 +833,7 @@ def test_failed_tree_copy_never_deletes_replacement_directory(
         nonlocal reads
         if Path(display) == source / "payload":
             reads += 1
-            if reads == 2:
+            if reads == 1:
                 destination.rename(saved_owned_copy)
                 caller_directory.rename(destination)
                 raise ValueError("forced failure after destination replacement")
@@ -851,6 +1057,99 @@ def test_writable_tree_rejects_hardlinks_to_caller_inputs(tmp_path: Path) -> Non
     assert caller.read_text(encoding="utf-8") == "caller\n"
 
 
+def test_cargo_cache_copy_accepts_internal_hardlinks_but_breaks_them(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "cargo-home"
+    database = source / "git" / "db" / "dependency"
+    checkout = source / "git" / "checkouts" / "dependency" / "revision"
+    database.mkdir(parents=True)
+    checkout.mkdir(parents=True)
+    pack = database / "pack-file"
+    pack.write_bytes(b"reviewed cargo cache\n")
+    checkout_pack = checkout / "pack-file"
+    MODULE.os.link(pack, checkout_pack)
+    assert pack.stat().st_nlink == 2
+
+    destination = tmp_path / "private-cargo-home"
+    source_fingerprint = MODULE.copy_bounded_tree(
+        source,
+        destination,
+        roots=("git", "registry"),
+        reject_source_hardlinks=False,
+    )
+
+    copied_pack = destination / "git" / "db" / "dependency" / "pack-file"
+    copied_checkout_pack = (
+        destination
+        / "git"
+        / "checkouts"
+        / "dependency"
+        / "revision"
+        / "pack-file"
+    )
+    assert source_fingerprint == MODULE.bounded_tree_fingerprint(
+        source,
+        ("git", "registry"),
+        reject_hardlinks=False,
+    )
+    assert copied_pack.read_bytes() == pack.read_bytes()
+    assert copied_checkout_pack.read_bytes() == checkout_pack.read_bytes()
+    assert copied_pack.stat().st_nlink == 1
+    assert copied_checkout_pack.stat().st_nlink == 1
+    assert copied_pack.stat().st_ino != copied_checkout_pack.stat().st_ino
+    assert MODULE.bounded_tree_fingerprint(
+        destination,
+        ("git", "registry"),
+        reject_hardlinks=True,
+    ) == source_fingerprint
+
+
+def test_portable_authenticated_cargo_cache_fingerprint_and_mutation(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "cargo-home"
+    (cache / "git").mkdir(parents=True)
+    (cache / "registry").mkdir()
+    seed = cache / "registry" / "seed"
+    seed.write_bytes(b"reviewed cache\n")
+    MODULE.os.link(seed, cache / "git" / "shared")
+    opening = MODULE.cargo_cache_tree_fingerprint(
+        cache, reject_hardlinks=False
+    )
+    assert opening.files == 2
+    with pytest.raises(ValueError, match="hard-linked"):
+        MODULE.cargo_cache_tree_fingerprint(cache, reject_hardlinks=True)
+
+    private = tmp_path / "private"
+    MODULE.copy_bounded_tree(
+        cache,
+        private,
+        roots=("git", "registry"),
+        reject_source_hardlinks=False,
+    )
+    assert MODULE.cargo_cache_tree_fingerprint(
+        private, reject_hardlinks=True
+    ) == opening
+    seed.write_bytes(b"mutated cache\n")
+    assert MODULE.cargo_cache_tree_fingerprint(cache) != opening
+
+
+def test_portable_authenticated_cargo_cache_rejects_links_and_missing_roots(
+    tmp_path: Path,
+) -> None:
+    cache = tmp_path / "cargo-home"
+    (cache / "registry").mkdir(parents=True)
+    (cache / "registry" / "seed").write_bytes(b"seed\n")
+    with pytest.raises(ValueError, match="exactly git/ and registry"):
+        MODULE.cargo_cache_tree_fingerprint(cache)
+
+    (cache / "git").mkdir()
+    (cache / "git" / "link").symlink_to("../registry/seed")
+    with pytest.raises(ValueError, match="link or special"):
+        MODULE.cargo_cache_tree_fingerprint(cache)
+
+
 def test_cargo_controls_never_disclose_original_caller_paths(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
@@ -899,19 +1198,25 @@ def test_git_inventory_uses_closed_config_and_external_cwd(
     safe_cwd = tmp_path / "safe"
     safe_cwd.mkdir()
     observed: dict[str, object] = {}
+    process = _FakeGitProcess([b"Car", b"go.tom", b"l\0", b""])
 
-    def check_output(command: list[str], **kwargs: object) -> bytes:
+    def popen(command: list[str], **kwargs: object) -> _FakeGitProcess:
         observed["command"] = command
         observed["cwd"] = kwargs["cwd"]
-        return b"Cargo.toml\0"
+        observed["stdout"] = kwargs["stdout"]
+        return process
 
-    monkeypatch.setattr(MODULE.subprocess, "check_output", check_output)
+    monkeypatch.setattr(MODULE.subprocess, "Popen", popen)
     paths = MODULE.tracked_and_untracked_paths(
         root, {"PATH": "/bin"}, "/fake/git", safe_cwd
     )
 
     assert paths == ["Cargo.toml"]
     assert observed["cwd"] == safe_cwd
+    assert observed["stdout"] == MODULE.subprocess.PIPE
+    assert process.stdout.closed is True
+    assert process.killed is False
+    assert process.waits == 2
     command = observed["command"]
     assert "--no-pager" in command
     assert "--no-optional-locks" in command
@@ -920,6 +1225,107 @@ def test_git_inventory_uses_closed_config_and_external_cwd(
     assert "core.untrackedCache=false" in command
     assert f"core.excludesFile={MODULE.os.devnull}" in command
     assert command[command.index("-C") + 1] == str(root)
+
+
+def test_git_inventory_enforces_record_limit_while_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    safe_cwd = tmp_path / "safe"
+    safe_cwd.mkdir()
+    process = _FakeGitProcess(
+        [b"a\0", b"b\0", b"c\0", b"must-not-be-read\0", b""]
+    )
+    monkeypatch.setattr(MODULE, "_MAX_TREE_RECORDS", 2)
+    monkeypatch.setattr(MODULE.subprocess, "Popen", lambda *args, **kwargs: process)
+
+    with pytest.raises(ValueError, match="inventory exceeds its record limit"):
+        MODULE.tracked_and_untracked_paths(
+            root, {"PATH": "/bin"}, "/fake/git", safe_cwd
+        )
+
+    assert process.stdout.index == 3
+    assert process.stdout.closed is True
+    assert process.killed is True
+    assert process.waits == 1
+
+
+@pytest.mark.parametrize(
+    ("chunks", "message", "reads"),
+    (
+        ([b"x" * (MODULE._MAX_TREE_PATH_BYTES + 129), b"sentinel\0"], "over-limit", 1),
+        ([b"unterminated", b""], "unterminated", 2),
+    ),
+)
+def test_git_inventory_rejects_bounded_malformed_streams(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[bytes],
+    message: str,
+    reads: int,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    safe_cwd = tmp_path / "safe"
+    safe_cwd.mkdir()
+    process = _FakeGitProcess(chunks)
+    monkeypatch.setattr(MODULE.subprocess, "Popen", lambda *args, **kwargs: process)
+
+    with pytest.raises(ValueError, match=message):
+        MODULE.tracked_and_untracked_paths(
+            root, {"PATH": "/bin"}, "/fake/git", safe_cwd
+        )
+
+    assert process.stdout.index == reads
+    assert process.stdout.closed is True
+    assert process.killed is True
+    assert process.waits == 1
+
+
+def test_git_inventory_preserves_nonzero_child_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    safe_cwd = tmp_path / "safe"
+    safe_cwd.mkdir()
+    process = _FakeGitProcess([b""], returncode=7)
+    monkeypatch.setattr(MODULE.subprocess, "Popen", lambda *args, **kwargs: process)
+
+    with pytest.raises(MODULE.subprocess.CalledProcessError) as failure:
+        MODULE.tracked_and_untracked_paths(
+            root, {"PATH": "/bin"}, "/fake/git", safe_cwd
+        )
+
+    assert failure.value.returncode == 7
+    assert process.stdout.closed is True
+    assert process.killed is False
+
+
+@pytest.mark.parametrize("algorithm", ("sha1", "sha256"))
+def test_stable_hash_supports_streamed_git_blob_identity(
+    tmp_path: Path, algorithm: str
+) -> None:
+    payload = b"0123456789abcdef" * (128 * 1024) + b"x"
+    path = tmp_path / "large.bin"
+    path.write_bytes(payload)
+    prefix = f"blob {len(payload)}\0".encode("ascii")
+    parent_fd = MODULE._open_directory_anchored(tmp_path)
+    try:
+        size, observed = MODULE._hash_regular_stable_at(
+            parent_fd,
+            path.name,
+            path.lstat(),
+            path,
+            algorithm=algorithm,
+            prefix=prefix,
+        )
+    finally:
+        MODULE.os.close(parent_fd)
+
+    assert size == len(payload)
+    assert observed == MODULE.hashlib.new(algorithm, prefix + payload).hexdigest()
 
 
 def test_verify_isolated_tool_binds_path_original_and_copy(
@@ -979,11 +1385,91 @@ def test_parse_cargo_messages_has_stable_unit_inventory() -> None:
     ]
     units, fresh, compiled = MODULE.parse_cargo_messages(lines)
     assert [unit["name"] for unit in units] == ["a", "b"]
-    assert units[0]["package_id"] == "workspace#a@0.1.0"
+    assert units[0]["package_id"] == "path+file:///repo/crates/a#a@0.1.0"
     assert units[0]["features"] == ["a", "z"]
     assert fresh == 1
     assert compiled == 1
     assert all("filenames" not in unit for unit in units)
+
+
+def test_parse_cargo_messages_deduplicates_units_and_compiled_wins() -> None:
+    """Repeated Cargo artifacts remain one unit and a rebuild beats freshness."""
+
+    artifact = {
+        "reason": "compiler-artifact",
+        "package_id": "path+file:///repo/crates/a#a@0.1.0",
+        "target": {"name": "a", "kind": ["lib"], "crate_types": ["lib"]},
+        "profile": {
+            "opt_level": "0",
+            "debuginfo": 2,
+            "debug_assertions": True,
+            "overflow_checks": True,
+            "test": False,
+        },
+        "features": [],
+        "fresh": True,
+    }
+    compiled = {**artifact, "fresh": False}
+    lines = [
+        MODULE.canonical_json_bytes(artifact).decode() + "\n",
+        MODULE.canonical_json_bytes(compiled).decode() + "\n",
+    ]
+    units, fresh, compiled_count = MODULE.parse_cargo_messages(lines)
+    assert len(units) == 1
+    assert fresh == 0
+    assert compiled_count == 1
+    assert units[0]["profile"]["overflow_checks"] is True
+
+
+def test_parse_cargo_messages_keeps_distinct_same_version_path_packages() -> None:
+    artifact = {
+        "reason": "compiler-artifact",
+        "package_id": "path+file:///sealed/source/crates/first#same@1.0.0",
+        "target": {"name": "same", "kind": ["lib"], "crate_types": ["lib"]},
+        "profile": {"opt_level": "0", "test": False},
+        "features": [],
+        "fresh": False,
+    }
+    other = {
+        **artifact,
+        "package_id": "path+file:///sealed/source/crates/second#same@1.0.0",
+    }
+    units, fresh, compiled = MODULE.parse_cargo_messages(
+        [
+            MODULE.canonical_json_bytes(artifact).decode() + "\n",
+            MODULE.canonical_json_bytes(other).decode() + "\n",
+        ]
+    )
+    assert len(units) == 2
+    assert fresh == 0
+    assert compiled == 2
+
+
+def test_artifact_unit_schema_v4_source_normalization_keeps_relative_paths(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "private source"
+    source.mkdir()
+    encoded = MODULE.urllib.parse.quote(source.as_posix(), safe="/:-._~")
+    artifact = {
+        "reason": "compiler-artifact",
+        "package_id": f"path+file://{encoded}/crates/one#same@1.0.0",
+        "target": {"name": "same", "kind": ["lib"], "crate_types": ["lib"]},
+        "profile": {"opt_level": "0", "test": False},
+        "features": [],
+        "fresh": False,
+    }
+    other = {
+        **artifact,
+        "package_id": f"path+file://{encoded}/crates/two#same@1.0.0",
+    }
+    assert MODULE.artifact_unit(artifact, source)["package_id"] == (
+        "path+file:///workspace/crates/one#same@1.0.0"
+    )
+    assert MODULE.artifact_unit(other, source)["package_id"] == (
+        "path+file:///workspace/crates/two#same@1.0.0"
+    )
+    assert MODULE.artifact_unit(artifact)["package_id"] == artifact["package_id"]
 
 
 @pytest.mark.parametrize(
@@ -1043,6 +1529,7 @@ def test_main_isolates_source_cache_and_rustup_and_cleans_state(
             str(fixture["cargo_home"]),
             "--rustup-home",
             str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
             "--",
             "build",
         ]
@@ -1085,6 +1572,7 @@ def test_main_binds_warm_target_and_accepts_private_cache_writes(
             str(fixture["cargo_home"]),
             "--rustup-home",
             str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
             "--",
             "build",
         ]
@@ -1094,9 +1582,191 @@ def test_main_binds_warm_target_and_accepts_private_cache_writes(
     assert returncode == 0
     assert report["valid"] is True
     assert report["input"]["profile_mode"] == "warm"
+    qualification_payload = fixture["qualification"].read_bytes()
+    cargo_cache = MODULE.cargo_cache_tree_fingerprint(fixture["cargo_home"])
+    assert report["input"]["qualification"] == {
+        "artifact_id": "123",
+        "bytes": len(qualification_payload),
+        "cargo_cache_bundle_bytes": 456,
+        "cargo_cache_bundle_sha256": "c" * 64,
+        "cargo_cache_tree": MODULE.tree_fingerprint_json(cargo_cache),
+        "reviewed_by": "fixture-reviewer",
+        "sha256": MODULE.sha256_bytes(qualification_payload),
+    }
+    assert report["result"]["unit_identity"] == MODULE.COMPILE_UNIT_IDENTITY
+    assert report["result"]["message_log_bytes"] == 0
+    assert report["result"]["message_log_sha256"] == MODULE.sha256_bytes(b"")
     assert report["input"]["target_initial"] == MODULE.tree_fingerprint_json(warm)
     assert MODULE.bounded_tree_fingerprint(fixture["cargo_home"]) == caller_cache
     assert MODULE.bounded_tree_fingerprint(fixture["rustup_home"]) == caller_rustup
+    assert not MODULE.private_state_path(fixture["report"]).exists()
+
+
+def test_main_authenticates_separate_control_and_historical_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fake_profile_fixture(tmp_path, monkeypatch, split_control=True)
+    control_paths = ["Cargo.toml", "control.rs", "qualification.json"]
+    authenticated = _authenticated_arguments(fixture)
+    expected_control = MODULE.source_fingerprint(
+        fixture["control_root"], control_paths
+    )
+
+    returncode = MODULE.main(
+        [
+            "--root",
+            str(fixture["root"]),
+            "--control-root",
+            str(fixture["control_root"]),
+            "--control-commit",
+            "b" * 40,
+            "--target-dir",
+            str(fixture["target"]),
+            "--out",
+            str(fixture["report"]),
+            "--cargo-home",
+            str(fixture["cargo_home"]),
+            "--rustup-home",
+            str(fixture["rustup_home"]),
+            *authenticated,
+            "--",
+            "build",
+        ]
+    )
+
+    assert returncode == 0
+    report = json.loads(fixture["report"].read_text(encoding="utf-8"))
+    assert report["valid"] is True
+    assert report["input"]["git_revision"] == "a" * 40
+    assert report["input"]["control"] == {
+        "git_revision": "b" * 40,
+        "qualification_path": "qualification.json",
+        "source": {
+            "bytes": expected_control.bytes,
+            "deleted": expected_control.deleted,
+            "files": expected_control.files,
+            "sha256": expected_control.sha256,
+        },
+    }
+    assert report["input_validation"]["post_input"]["control"] == report[
+        "input"
+    ]["control"]
+
+
+def test_main_requires_qualification_tracked_by_control_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fake_profile_fixture(tmp_path, monkeypatch, split_control=True)
+    monkeypatch.setattr(
+        MODULE,
+        "require_clean_source_at_commit",
+        lambda selected_root, *_args, **_kwargs: (
+            ["Cargo.toml", "control.rs"]
+            if selected_root.resolve() == fixture["control_root"].resolve()
+            else ["Cargo.toml", "source.rs"]
+        ),
+    )
+
+    returncode = MODULE.main(
+        [
+            "--root",
+            str(fixture["root"]),
+            "--control-root",
+            str(fixture["control_root"]),
+            "--control-commit",
+            "b" * 40,
+            "--target-dir",
+            str(fixture["target"]),
+            "--out",
+            str(fixture["report"]),
+            "--cargo-home",
+            str(fixture["cargo_home"]),
+            "--rustup-home",
+            str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
+            "--",
+            "build",
+        ]
+    )
+
+    assert returncode == 2
+    assert not fixture["report"].exists()
+
+
+def test_main_rejects_oversized_cargo_message_line_without_unbounded_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fake_profile_fixture(tmp_path, monkeypatch)
+    cargo = fixture["rustup_home"] / "toolchains" / "test" / "bin" / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "-Vv" ]; then printf "cargo 1.93.1 (fixture)\\n"; exit 0; fi\n'
+        "printf 'abcdefghijklmnopqrstuvwxyz0123456789'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o700)
+    monkeypatch.setattr(MODULE, "_MAX_CARGO_MESSAGE_LINE_BYTES", 16)
+
+    returncode = MODULE.main(
+        [
+            "--root",
+            str(fixture["root"]),
+            "--target-dir",
+            str(fixture["target"]),
+            "--out",
+            str(fixture["report"]),
+            "--cargo-home",
+            str(fixture["cargo_home"]),
+            "--rustup-home",
+            str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
+            "--",
+            "build",
+        ]
+    )
+
+    assert returncode == 2
+    assert not fixture["report"].exists()
+    assert not MODULE.private_state_path(fixture["report"]).exists()
+
+
+def test_main_rejects_ancestor_cargo_config_before_tool_or_cargo_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = _fake_profile_fixture(tmp_path, monkeypatch)
+    ambient = tmp_path / ".cargo"
+    ambient.mkdir()
+    (ambient / "config.toml").write_text(
+        '[build]\nrustc-wrapper = "/tmp/unreviewed-wrapper"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        MODULE,
+        "resolve_isolated_tool",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("ancestor Cargo config reached tool discovery")
+        ),
+    )
+    returncode = MODULE.main(
+        [
+            "--root",
+            str(fixture["root"]),
+            "--target-dir",
+            str(fixture["target"]),
+            "--out",
+            str(fixture["report"]),
+            "--cargo-home",
+            str(fixture["cargo_home"]),
+            "--rustup-home",
+            str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
+            "--",
+            "build",
+        ]
+    )
+    assert returncode == 2
+    assert not fixture["report"].exists()
     assert not MODULE.private_state_path(fixture["report"]).exists()
 
 
@@ -1125,6 +1795,7 @@ def test_main_cleans_every_owned_path_when_late_manifest_resolution_fails(
             str(fixture["cargo_home"]),
             "--rustup-home",
             str(fixture["rustup_home"]),
+            *_authenticated_arguments(fixture),
             "--",
             "build",
             "--manifest-path",
@@ -1135,3 +1806,50 @@ def test_main_cleans_every_owned_path_when_late_manifest_resolution_fails(
     assert returncode == 2
     assert not MODULE.private_state_path(fixture["report"]).exists()
     assert all(not path.exists() for path in MODULE.report_paths(fixture["report"]))
+
+
+@pytest.mark.parametrize(
+    "name", ("cargo-fmt", "rustfmt", "cargo-clippy", "clippy-driver")
+)
+def test_resolve_tool_authenticates_selected_rustup_component(
+    tmp_path: Path, name: str
+) -> None:
+    """A rustup proxy digest cannot stand in for the component it launches."""
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    tool_bin = tmp_path / "toolchain" / "bin"
+    tool_bin.mkdir(parents=True)
+    selected = tool_bin / name
+    selected.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    selected.chmod(0o700)
+    launcher_bin = tmp_path / "launcher-bin"
+    launcher_bin.mkdir()
+    rustup = launcher_bin / "rustup"
+    rustup.write_text(
+        "#!/bin/sh\n"
+        'test "$1" = which\n'
+        'test "$2" = --toolchain\n'
+        'test "$3" = 1.93.1\n'
+        'printf "%s/%s\\n" "$FIXTURE_TOOL_BIN" "$4"\n',
+        encoding="utf-8",
+    )
+    rustup.chmod(0o700)
+    (launcher_bin / name).symlink_to(rustup)
+    environment = {
+        "FIXTURE_TOOL_BIN": str(tool_bin),
+        "HOME": str(home),
+        "PATH": str(launcher_bin),
+        "RUSTUP_TOOLCHAIN": "1.93.1",
+    }
+
+    identity = MODULE.resolve_tool(
+        name, root, str(launcher_bin), environment
+    )
+
+    assert identity["launcher_path"] == str(rustup)
+    assert identity["resolved_path"] == str(selected)
+    assert identity["launcher_sha256"] == MODULE.sha256_bytes(rustup.read_bytes())
+    assert identity["sha256"] == MODULE.sha256_bytes(selected.read_bytes())

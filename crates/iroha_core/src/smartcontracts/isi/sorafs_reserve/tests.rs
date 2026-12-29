@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! sorafs_reserve_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use iroha_crypto::{Algorithm, Hash, KeyPair, PrivateKey};
 use iroha_data_model::{
     account::{Account, AccountId},
@@ -242,11 +255,7 @@ fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
             Transfer::asset_quantity(custody_asset.clone(), quantity_micro(1), provider.clone())
                 .execute(&custody, transaction)
                 .expect_err("ordinary transfer must not debit reserve custody");
-        assert!(
-            transfer_error
-                .to_string()
-                .contains("SoraFS reserve custody")
-        );
+        sorafs_reserve_exact_check!(bool => transfer_error .to_string() .contains("SoraFS reserve custody"));
         let burn_error = Burn::asset_quantity(quantity_micro(1), custody_asset)
             .execute(&custody, transaction)
             .expect_err("ordinary burn must not debit reserve custody");
@@ -258,11 +267,7 @@ fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
         let definition_error = Unregister::asset_definition(asset_definition())
             .execute(&governance, transaction)
             .expect_err("active reserve asset definition must remain registered");
-        assert!(
-            definition_error
-                .to_string()
-                .contains("SoraFS reserve custody")
-        );
+        sorafs_reserve_exact_check!(bool => definition_error .to_string() .contains("SoraFS reserve custody"));
 
         let mut credit = ProviderCreditRecord::new(
             PROVIDER_ID,
@@ -303,15 +308,8 @@ fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
     })
     .expect("reserve custody flow");
 
-    assert_eq!(
-        reserve_asset_balance(&state, &custody),
-        top_up.checked_sub(&withdrawal).expect("bounded withdrawal")
-    );
-    assert_eq!(
-        verified_provider_bond(state.view().world(), PROVIDER_ID, &provider, 10)
-            .expect("remaining native reserve stays verified"),
-        top_up.checked_sub(&withdrawal).expect("bounded withdrawal")
-    );
+    sorafs_reserve_exact_check!(eq => reserve_asset_balance(&state, &custody), top_up.checked_sub(&withdrawal).expect("bounded withdrawal"));
+    sorafs_reserve_exact_check!(eq => verified_provider_bond(state.view().world(), PROVIDER_ID, &provider, 10) .expect("remaining native reserve stays verified"), top_up.checked_sub(&withdrawal).expect("bounded withdrawal"));
     let view = state.view();
     let credit = view
         .world()
@@ -319,14 +317,7 @@ fn reserve_custody_rejects_user_debits_but_allows_exact_approved_withdrawal() {
         .get(&PROVIDER_ID)
         .expect("credit projection remains");
     assert_eq!(credit.slashed, slash_lien.clone().into_quantity());
-    assert_eq!(
-        credit.bonded,
-        top_up
-            .checked_sub(&slash_lien)
-            .and_then(|bonded| bonded.checked_sub(&withdrawal))
-            .expect("unslashed withdrawal projection")
-            .into_quantity()
-    );
+    sorafs_reserve_exact_check!(eq => credit.bonded, top_up .checked_sub(&slash_lien) .and_then(|bonded| bonded.checked_sub(&withdrawal)) .expect("unslashed withdrawal projection") .into_quantity());
 }
 
 #[test]
@@ -344,12 +335,7 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
 
     let first = policy(1, None, custody.clone(), treasury.clone(), &governance);
     let first_digest = first.digest().expect("first policy digest");
-    assert!(
-        SetSorafsReservePolicy::new(first.clone())
-            .execute(&provider, &mut stx)
-            .is_err(),
-        "provider cannot activate reserve governance policy"
-    );
+    sorafs_reserve_exact_check!(bool => SetSorafsReservePolicy::new(first.clone()) .execute(&provider, &mut stx) .is_err(), "provider cannot activate reserve governance policy");
     SetSorafsReservePolicy::new(first)
         .execute(&governance, &mut stx)
         .expect("activate first policy");
@@ -357,12 +343,7 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
         .execute(&governance, &mut stx)
         .expect("register reserve account");
     stx.world.provider_owners.remove(PROVIDER_ID);
-    assert!(
-        read_provider(stx.world(), PROVIDER_ID)
-            .expect("read provider after registry withdrawal")
-            .is_some(),
-        "registered reserve state remains authoritative after provider registry withdrawal"
-    );
+    sorafs_reserve_exact_check!(bool => read_provider(stx.world(), PROVIDER_ID) .expect("read provider after registry withdrawal") .is_some(), "registered reserve state remains authoritative after provider registry withdrawal");
 
     for (id, revision) in [(0x81, 1), (0x82, 2)] {
         RequestSorafsReserveMovement::new(
@@ -380,25 +361,8 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
         .expect("read provider")
         .expect("provider");
     assert_eq!((pending.revision, pending.pending_movements), (3, 2));
-    assert!(
-        RequestSorafsReserveMovement::new(
-            [0x83; 32],
-            PROVIDER_ID,
-            ReserveMovementKindV1::TopUp,
-            xor_micro(1_000_000),
-            1,
-            first_digest,
-        )
-        .execute(&provider, &mut stx)
-        .is_err(),
-        "stale provider revision must fail closed"
-    );
-    assert_eq!(
-        read_provider(stx.world(), PROVIDER_ID)
-            .expect("read provider")
-            .expect("provider"),
-        pending
-    );
+    sorafs_reserve_exact_check!(bool => RequestSorafsReserveMovement::new( [0x83; 32], PROVIDER_ID, ReserveMovementKindV1::TopUp, xor_micro(1_000_000), 1, first_digest, ) .execute(&provider, &mut stx) .is_err(), "stale provider revision must fail closed");
+    sorafs_reserve_exact_check!(eq => read_provider(stx.world(), PROVIDER_ID) .expect("read provider") .expect("provider"), pending);
     for (id, revision) in [(0x81, 3), (0x82, 4)] {
         DecideSorafsReserveMovement::new(
             [id; 32],
@@ -473,28 +437,14 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
     assert_eq!(before_cap_reduction.revision, 11);
     assert_eq!(before_cap_reduction.policy_digest, second_digest);
     assert_eq!(before_cap_reduction.reserve_balance, xor_micro(30_000_000));
-    assert_eq!(
-        verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10)
-            .expect("approved native custody top-ups are verified collateral"),
-        xor_micro(30_000_000)
-    );
+    sorafs_reserve_exact_check!(eq => verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10) .expect("approved native custody top-ups are verified collateral"), xor_micro(30_000_000));
     assert_eq!(before_cap_reduction.open_appeals, 0);
-    assert_eq!(
-        FindSorafsReserveAppealById::new([0x91; 32])
-            .execute(&stx)
-            .expect("query appeal")
-            .status,
-        ReserveAppealStatusV1::Rejected
-    );
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveAppealById::new([0x91; 32]) .execute(&stx) .expect("query appeal") .status, ReserveAppealStatusV1::Rejected);
 
     DrawSorafsReserveCredit::new(PROVIDER_ID, 11, xor_micro(10_000_000), second_digest)
         .execute(&governance, &mut stx)
         .expect("draw credit before cap reduction");
-    assert_eq!(
-        verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10)
-            .expect("treasury-funded credit is held in custody but is not provider stake"),
-        xor_micro(30_000_000)
-    );
+    sorafs_reserve_exact_check!(eq => verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10) .expect("treasury-funded credit is held in custody but is not provider stake"), xor_micro(30_000_000));
     let mut unsafe_apr_change = policy(
         3,
         Some(second_digest),
@@ -509,19 +459,8 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
         .find(|tier| tier.tier == ReserveTier::TierA)
         .expect("tier A fixture")
         .interest_apr_bps += 1;
-    assert!(
-        SetSorafsReservePolicy::new(unsafe_apr_change)
-            .execute(&governance, &mut stx)
-            .is_err(),
-        "APR rotation with outstanding debt must fail rather than reprice it retroactively"
-    );
-    assert_eq!(
-        read_policy(stx.world())
-            .expect("read policy")
-            .expect("active policy")
-            .policy_digest,
-        second_digest
-    );
+    sorafs_reserve_exact_check!(bool => SetSorafsReservePolicy::new(unsafe_apr_change) .execute(&governance, &mut stx) .is_err(), "APR rotation with outstanding debt must fail rather than reprice it retroactively");
+    sorafs_reserve_exact_check!(eq => read_policy(stx.world()) .expect("read policy") .expect("active policy") .policy_digest, second_digest);
     let mut third = policy(
         3,
         Some(second_digest),
@@ -545,11 +484,7 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
     assert_eq!(final_account.reserve_balance, xor_micro(40_000_000));
     assert_eq!(final_account.debt_principal, XorQuantity::zero());
     assert_eq!(final_account.credit_cap, xor_micro(1_000_000));
-    assert_eq!(
-        verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10)
-            .expect("repaid principal becomes owner-funded reserve"),
-        xor_micro(40_000_000)
-    );
+    sorafs_reserve_exact_check!(eq => verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10) .expect("repaid principal becomes owner-funded reserve"), xor_micro(40_000_000));
 
     let provider_balance = stx
         .world
@@ -572,11 +507,7 @@ fn pending_operations_survive_concurrency_and_policy_rotation() {
     stx.world.assets.remove(custody_asset_id);
     let error = verified_provider_bond(stx.world(), PROVIDER_ID, &provider, 10)
         .expect_err("an unfunded reserve partition must not qualify as bonded stake");
-    assert!(matches!(
-        error,
-        InstructionExecutionError::InvariantViolation(message)
-            if message.contains("aggregate provider reserve partitions exceed")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( error, InstructionExecutionError::InvariantViolation(message) if message.contains("aggregate provider reserve partitions exceed") ));
 }
 
 #[test]
@@ -645,14 +576,7 @@ fn committed_record_queries_are_finalized_exclusive_and_deterministic() {
         .execute(&view)
         .expect("query first provider page");
     assert_eq!(provider_first.finalized_cursor.height, 2);
-    assert_eq!(
-        provider_first
-            .accounts
-            .iter()
-            .map(|account| account.terms.provider_id)
-            .collect::<Vec<_>>(),
-        provider_ids[..2]
-    );
+    sorafs_reserve_exact_check!(eq => provider_first .accounts .iter() .map(|account| account.terms.provider_id) .collect::<Vec<_>>(), provider_ids[..2]);
     assert!(provider_first.has_more);
     assert_eq!(provider_first.next_after, Some(provider_ids[1]));
     let provider_second = FindSorafsReserveProviders::new(
@@ -662,28 +586,14 @@ fn committed_record_queries_are_finalized_exclusive_and_deterministic() {
     )
     .execute(&view)
     .expect("query second provider page");
-    assert_eq!(
-        provider_second
-            .accounts
-            .iter()
-            .map(|account| account.terms.provider_id)
-            .collect::<Vec<_>>(),
-        vec![provider_ids[2]]
-    );
+    sorafs_reserve_exact_check!(eq => provider_second .accounts .iter() .map(|account| account.terms.provider_id) .collect::<Vec<_>>(), vec![provider_ids[2]]);
     assert!(!provider_second.has_more);
     assert!(provider_second.next_after.is_none());
 
     let movement_first = FindSorafsReserveMovements::new(None, None, 2)
         .execute(&view)
         .expect("query first movement page");
-    assert_eq!(
-        movement_first
-            .movements
-            .iter()
-            .map(|movement| movement.movement_id)
-            .collect::<Vec<_>>(),
-        vec![[0xB1; 32], [0xB2; 32]]
-    );
+    sorafs_reserve_exact_check!(eq => movement_first .movements .iter() .map(|movement| movement.movement_id) .collect::<Vec<_>>(), vec![[0xB1; 32], [0xB2; 32]]);
     assert!(movement_first.has_more);
     assert_eq!(movement_first.next_after, Some([0xB2; 32]));
     let movement_second = FindSorafsReserveMovements::new(
@@ -693,28 +603,14 @@ fn committed_record_queries_are_finalized_exclusive_and_deterministic() {
     )
     .execute(&view)
     .expect("query second movement page");
-    assert_eq!(
-        movement_second
-            .movements
-            .iter()
-            .map(|movement| movement.movement_id)
-            .collect::<Vec<_>>(),
-        vec![[0xB3; 32]]
-    );
+    sorafs_reserve_exact_check!(eq => movement_second .movements .iter() .map(|movement| movement.movement_id) .collect::<Vec<_>>(), vec![[0xB3; 32]]);
     assert!(!movement_second.has_more);
     assert!(movement_second.next_after.is_none());
 
     let appeal_first = FindSorafsReserveAppeals::new(None, None, 2)
         .execute(&view)
         .expect("query first appeal page");
-    assert_eq!(
-        appeal_first
-            .appeals
-            .iter()
-            .map(|appeal| appeal.appeal_id)
-            .collect::<Vec<_>>(),
-        vec![[0xC1; 32], [0xC2; 32]]
-    );
+    sorafs_reserve_exact_check!(eq => appeal_first .appeals .iter() .map(|appeal| appeal.appeal_id) .collect::<Vec<_>>(), vec![[0xC1; 32], [0xC2; 32]]);
     assert!(appeal_first.has_more);
     assert_eq!(appeal_first.next_after, Some([0xC2; 32]));
     let appeal_second = FindSorafsReserveAppeals::new(
@@ -724,31 +620,15 @@ fn committed_record_queries_are_finalized_exclusive_and_deterministic() {
     )
     .execute(&view)
     .expect("query second appeal page");
-    assert_eq!(
-        appeal_second
-            .appeals
-            .iter()
-            .map(|appeal| appeal.appeal_id)
-            .collect::<Vec<_>>(),
-        vec![[0xC3; 32]]
-    );
+    sorafs_reserve_exact_check!(eq => appeal_second .appeals .iter() .map(|appeal| appeal.appeal_id) .collect::<Vec<_>>(), vec![[0xC3; 32]]);
     assert!(!appeal_second.has_more);
     assert!(appeal_second.next_after.is_none());
 
     let mut stale_anchor = provider_first.finalized_cursor;
     stale_anchor.block_hash[0] ^= 0xFF;
-    assert_eq!(
-        FindSorafsReserveProviders::new(Some(stale_anchor), None, 1).execute(&view),
-        Err(QueryExecutionFail::Expired)
-    );
-    assert_eq!(
-        FindSorafsReserveMovements::new(Some(stale_anchor), None, 1).execute(&view),
-        Err(QueryExecutionFail::Expired)
-    );
-    assert_eq!(
-        FindSorafsReserveAppeals::new(Some(stale_anchor), None, 1).execute(&view),
-        Err(QueryExecutionFail::Expired)
-    );
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveProviders::new(Some(stale_anchor), None, 1).execute(&view), Err(QueryExecutionFail::Expired));
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveMovements::new(Some(stale_anchor), None, 1).execute(&view), Err(QueryExecutionFail::Expired));
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveAppeals::new(Some(stale_anchor), None, 1).execute(&view), Err(QueryExecutionFail::Expired));
 }
 
 #[test]
@@ -771,18 +651,9 @@ fn committed_record_queries_enforce_limits_budgets_and_corruption_checks() {
     let state = build_policy_state();
     let view = state.view();
     for invalid_limit in [0, RESERVE_QUERY_MAX_ITEMS_V1 + 1] {
-        assert!(matches!(
-            FindSorafsReserveProviders::new(None, None, invalid_limit).execute(&view),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-        assert!(matches!(
-            FindSorafsReserveMovements::new(None, None, invalid_limit).execute(&view),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-        assert!(matches!(
-            FindSorafsReserveAppeals::new(None, None, invalid_limit).execute(&view),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveProviders::new(None, None, invalid_limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) ));
+        sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveMovements::new(None, None, invalid_limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) ));
+        sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveAppeals::new(None, None, invalid_limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) ));
     }
 
     let mut maximum_page = build_policy_state();
@@ -824,23 +695,9 @@ fn committed_record_queries_enforce_limits_budgets_and_corruption_checks() {
     let maximum = FindSorafsReserveProviders::new(None, None, RESERVE_QUERY_MAX_ITEMS_V1)
         .execute(&maximum_page.view())
         .expect("maximum provider page remains within query budgets");
-    assert_eq!(
-        maximum.accounts.len(),
-        usize::try_from(RESERVE_QUERY_MAX_ITEMS_V1).expect("query maximum fits usize")
-    );
-    assert_eq!(
-        maximum.accounts[0].terms.provider_id,
-        ProviderId::new([1; 32])
-    );
-    assert_eq!(
-        maximum
-            .accounts
-            .last()
-            .expect("terminal provider")
-            .terms
-            .provider_id,
-        ProviderId::new([128; 32])
-    );
+    sorafs_reserve_exact_check!(eq => maximum.accounts.len(), usize::try_from(RESERVE_QUERY_MAX_ITEMS_V1).expect("query maximum fits usize"));
+    sorafs_reserve_exact_check!(eq => maximum.accounts[0].terms.provider_id, ProviderId::new([1; 32]));
+    sorafs_reserve_exact_check!(eq => maximum .accounts .last() .expect("terminal provider") .terms .provider_id, ProviderId::new([128; 32]));
     assert!(maximum.has_more);
     assert_eq!(maximum.next_after, Some(ProviderId::new([128; 32])));
 
@@ -878,10 +735,7 @@ fn committed_record_queries_enforce_limits_budgets_and_corruption_checks() {
         block.commit().expect("commit mismatched provider key");
         mismatched_key.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header));
     }
-    assert!(matches!(
-        FindSorafsReserveProviders::new(None, None, 1).execute(&mismatched_key.view()),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("key does not match")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveProviders::new(None, None, 1).execute(&mismatched_key.view()), Err(QueryExecutionFail::Conversion(message)) if message.contains("key does not match") ));
 
     let mut oversized_record = build_policy_state();
     {
@@ -896,49 +750,31 @@ fn committed_record_queries_enforce_limits_budgets_and_corruption_checks() {
         block.commit().expect("commit oversized provider record");
         oversized_record.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header));
     }
-    assert!(matches!(
-        FindSorafsReserveProviders::new(None, None, 1).execute(&oversized_record.view()),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("record exceeds")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveProviders::new(None, None, 1).execute(&oversized_record.view()), Err(QueryExecutionFail::Conversion(message)) if message.contains("record exceeds") ));
 
     validate_encoded_record_page(&vec![0_u8; RESERVE_QUERY_MAX_EVENT_PAGE_BYTES_V1 - 64])
         .expect("record page below the response-byte ceiling is accepted");
-    assert!(matches!(
-        validate_encoded_record_page(&vec![
-            0_u8;
-            RESERVE_QUERY_MAX_EVENT_PAGE_BYTES_V1
-        ]),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("record page encodes")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( validate_encoded_record_page(&vec![ 0_u8; RESERVE_QUERY_MAX_EVENT_PAGE_BYTES_V1 ]), Err(QueryExecutionFail::Conversion(message)) if message.contains("record page encodes") ));
 
     let mut read_budget = ReserveEventQueryBudgetV1::default();
     read_budget
         .inspect_storage_probe(1, None, RESERVE_QUERY_MAX_EVENT_READ_BYTES_V1)
         .expect("exact reserve query read-byte ceiling is accepted");
-    assert!(matches!(
-        read_budget.inspect_storage_probe(1, None, 1),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("read bytes")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( read_budget.inspect_storage_probe(1, None, 1), Err(QueryExecutionFail::Conversion(message)) if message.contains("read bytes") ));
     let mut probe_budget = ReserveEventQueryBudgetV1::default();
     for _ in 0..RESERVE_QUERY_MAX_EVENT_STORAGE_PROBES_V1 {
         probe_budget
             .inspect_storage_probe(1, None, 0)
             .expect("exact reserve query storage-probe ceiling is accepted");
     }
-    assert!(matches!(
-        probe_budget.inspect_storage_probe(1, None, 0),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( probe_budget.inspect_storage_probe(1, None, 0), Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes") ));
     let mut key_budget = ReserveEventQueryBudgetV1::default();
     for _ in 0..128 {
         key_budget
             .inspect_storage_probe(RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1, None, 0)
             .expect("exact reserve query key-byte ceiling is accepted");
     }
-    assert!(matches!(
-        key_budget.inspect_storage_probe(1, None, 0),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( key_budget.inspect_storage_probe(1, None, 0), Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes") ));
 }
 
 #[test]
@@ -975,10 +811,7 @@ fn persisted_reserve_event_requires_exact_lifecycle_projection_shape() {
     let mut policy_with_provider_stage = policy_activation;
     policy_with_provider_stage.event.resulting_lifecycle_stage =
         Some(ReserveLifecycleStage::Active);
-    assert!(matches!(
-        validate_persisted_event(&policy_with_provider_stage, 1),
-        Err(InstructionExecutionError::InvariantViolation(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( validate_persisted_event(&policy_with_provider_stage, 1), Err(InstructionExecutionError::InvariantViolation(_)) ));
 
     for (kind, operation_id, provider_revision) in [
         (SorafsReserveLedgerEventKind::ProviderRegistered, None, 1),
@@ -1028,10 +861,7 @@ fn persisted_reserve_event_requires_exact_lifecycle_projection_shape() {
             .expect("provider event with resulting lifecycle is valid");
         let mut missing_projection = projected;
         missing_projection.event.resulting_lifecycle_stage = None;
-        assert!(matches!(
-            validate_persisted_event(&missing_projection, 1),
-            Err(InstructionExecutionError::InvariantViolation(_))
-        ));
+        sorafs_reserve_exact_check!(bool => matches!( validate_persisted_event(&missing_projection, 1), Err(InstructionExecutionError::InvariantViolation(_)) ));
     }
 }
 
@@ -1080,24 +910,7 @@ fn provider_event_projection_uses_exact_authoritative_after_state() {
     .execute(&governance, &mut transaction)
     .expect("accept lifecycle appeal");
 
-    assert_eq!(
-        (1..=5)
-            .map(|sequence| {
-                read_persisted_event(transaction.world(), sequence)
-                    .expect("read reserve event")
-                    .expect("reserve event exists")
-                    .event
-                    .resulting_lifecycle_stage
-            })
-            .collect::<Vec<_>>(),
-        vec![
-            None,
-            Some(ReserveLifecycleStage::Warning),
-            Some(ReserveLifecycleStage::Default),
-            Some(ReserveLifecycleStage::Default),
-            Some(ReserveLifecycleStage::Active),
-        ]
-    );
+    sorafs_reserve_exact_check!(eq => (1..=5) .map(|sequence| { read_persisted_event(transaction.world(), sequence) .expect("read reserve event") .expect("reserve event exists") .event .resulting_lifecycle_stage }) .collect::<Vec<_>>(), vec![ None, Some(ReserveLifecycleStage::Warning), Some(ReserveLifecycleStage::Default), Some(ReserveLifecycleStage::Default), Some(ReserveLifecycleStage::Active), ]);
 
     let account = read_provider(transaction.world(), PROVIDER_ID)
         .expect("read provider after appeal")
@@ -1159,57 +972,18 @@ fn provider_event_projection_uses_exact_authoritative_after_state() {
             NOW,
         ),
     ] {
-        assert!(matches!(
-            rejected,
-            Err(InstructionExecutionError::InvariantViolation(_))
-        ));
+        sorafs_reserve_exact_check!(bool => matches!( rejected, Err(InstructionExecutionError::InvariantViolation(_)) ));
     }
-    assert_eq!(
-        read_reserve_state(transaction.world())
-            .expect("read reserve state after rejected events")
-            .expect("reserve state exists")
-            .journal_head,
-        journal_head
-    );
-    assert!(
-        transaction
-            .world
-            .smart_contract_state
-            .get(&event_key(next_sequence))
-            .is_none()
-    );
+    sorafs_reserve_exact_check!(eq => read_reserve_state(transaction.world()) .expect("read reserve state after rejected events") .expect("reserve state exists") .journal_head, journal_head);
+    sorafs_reserve_exact_check!(bool => transaction .world .smart_contract_state .get(&event_key(next_sequence)) .is_none());
 
     transaction
         .world
         .smart_contract_state
         .remove(provider_key(PROVIDER_ID));
-    assert!(matches!(
-        emit_reserve_event(
-            &mut transaction,
-            SorafsReserveLedgerEventKind::RentCharged,
-            PROVIDER_ID,
-            None,
-            account.policy_digest,
-            account.revision,
-            &governance,
-            NOW,
-        ),
-        Err(InstructionExecutionError::InvariantViolation(_))
-    ));
-    assert_eq!(
-        read_reserve_state(transaction.world())
-            .expect("read reserve state after missing provider")
-            .expect("reserve state exists")
-            .journal_head,
-        journal_head
-    );
-    assert!(
-        transaction
-            .world
-            .smart_contract_state
-            .get(&event_key(next_sequence))
-            .is_none()
-    );
+    sorafs_reserve_exact_check!(bool => matches!( emit_reserve_event( &mut transaction, SorafsReserveLedgerEventKind::RentCharged, PROVIDER_ID, None, account.policy_digest, account.revision, &governance, NOW, ), Err(InstructionExecutionError::InvariantViolation(_)) ));
+    sorafs_reserve_exact_check!(eq => read_reserve_state(transaction.world()) .expect("read reserve state after missing provider") .expect("reserve state exists") .journal_head, journal_head);
+    sorafs_reserve_exact_check!(bool => transaction .world .smart_contract_state .get(&event_key(next_sequence)) .is_none());
 }
 
 #[test]
@@ -1252,51 +1026,18 @@ fn committed_event_query_is_finalized_cursor_bounded_and_deterministic() {
     assert_eq!(first_page.finalized_cursor.height, 3);
     assert_eq!(first_page.events.len(), 2);
     assert!(first_page.has_more);
-    assert_eq!(
-        first_page
-            .events
-            .iter()
-            .map(|event| (event.sequence, event.block_height, event.event_index))
-            .collect::<Vec<_>>(),
-        vec![(1, 1, 0), (2, 2, 0)]
-    );
+    sorafs_reserve_exact_check!(eq => first_page .events .iter() .map(|event| (event.sequence, event.block_height, event.event_index)) .collect::<Vec<_>>(), vec![(1, 1, 0), (2, 2, 0)]);
     let anchor = first_page.finalized_cursor;
     let cursor = first_page.next_after.expect("event continuation");
     let second_page = FindSorafsReserveEvents::new(Some(anchor), Some(cursor), 2)
         .execute(&view)
         .expect("query second committed reserve event page");
-    assert_eq!(
-        second_page
-            .events
-            .iter()
-            .map(|event| (event.sequence, event.block_height, event.event_index))
-            .collect::<Vec<_>>(),
-        vec![(3, 2, 1), (4, 3, 0)]
-    );
+    sorafs_reserve_exact_check!(eq => second_page .events .iter() .map(|event| (event.sequence, event.block_height, event.event_index)) .collect::<Vec<_>>(), vec![(3, 2, 1), (4, 3, 0)]);
     assert!(!second_page.has_more);
     assert!(second_page.next_after.is_none());
-    assert_eq!(
-        first_page.events[0].event.kind,
-        SorafsReserveLedgerEventKind::PolicyActivated
-    );
-    assert_eq!(
-        second_page.events[1].event.kind,
-        SorafsReserveLedgerEventKind::MovementRejected
-    );
-    assert_eq!(
-        first_page
-            .events
-            .iter()
-            .chain(&second_page.events)
-            .map(|event| event.event.resulting_lifecycle_stage)
-            .collect::<Vec<_>>(),
-        vec![
-            None,
-            Some(ReserveLifecycleStage::Warning),
-            Some(ReserveLifecycleStage::Warning),
-            Some(ReserveLifecycleStage::Warning),
-        ]
-    );
+    sorafs_reserve_exact_check!(eq => first_page.events[0].event.kind, SorafsReserveLedgerEventKind::PolicyActivated);
+    sorafs_reserve_exact_check!(eq => second_page.events[1].event.kind, SorafsReserveLedgerEventKind::MovementRejected);
+    sorafs_reserve_exact_check!(eq => first_page .events .iter() .chain(&second_page.events) .map(|event| event.event.resulting_lifecycle_stage) .collect::<Vec<_>>(), vec![ None, Some(ReserveLifecycleStage::Warning), Some(ReserveLifecycleStage::Warning), Some(ReserveLifecycleStage::Warning), ]);
 
     let expected_hashes = [
         *iroha_crypto::HashOf::new(&block_header_at(1, NOW)).as_ref(),
@@ -1311,21 +1052,12 @@ fn committed_event_query_is_finalized_cursor_bounded_and_deterministic() {
 
     let mut stale_anchor = anchor;
     stale_anchor.block_hash[0] ^= 0xFF;
-    assert_eq!(
-        FindSorafsReserveEvents::new(Some(stale_anchor), None, 1).execute(&view),
-        Err(QueryExecutionFail::Expired)
-    );
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveEvents::new(Some(stale_anchor), None, 1).execute(&view), Err(QueryExecutionFail::Expired));
     let mut tampered_cursor = cursor;
     tampered_cursor.event_index += 1;
-    assert_eq!(
-        FindSorafsReserveEvents::new(Some(anchor), Some(tampered_cursor), 1).execute(&view),
-        Err(QueryExecutionFail::Expired)
-    );
+    sorafs_reserve_exact_check!(eq => FindSorafsReserveEvents::new(Some(anchor), Some(tampered_cursor), 1).execute(&view), Err(QueryExecutionFail::Expired));
     for invalid_limit in [0, RESERVE_QUERY_MAX_ITEMS_V1 + 1] {
-        assert!(matches!(
-            FindSorafsReserveEvents::new(Some(anchor), None, invalid_limit).execute(&view),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
+        sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveEvents::new(Some(anchor), None, invalid_limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) ));
     }
 }
 
@@ -1390,10 +1122,7 @@ fn committed_event_query_accepts_maximum_page_with_full_metering() {
     )
     .execute(&view)
     .expect("maximum reserve event page remains within every budget");
-    assert_eq!(
-        page.events.len(),
-        usize::try_from(RESERVE_QUERY_MAX_ITEMS_V1).expect("query maximum fits into usize")
-    );
+    sorafs_reserve_exact_check!(eq => page.events.len(), usize::try_from(RESERVE_QUERY_MAX_ITEMS_V1).expect("query maximum fits into usize"));
     assert_eq!(page.events[0].sequence, 3);
     assert_eq!(page.events.last().expect("terminal event").sequence, 130);
     assert!(!page.has_more);
@@ -1435,10 +1164,7 @@ fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
         block.commit().expect("commit missing-head corruption");
         missing_head.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header));
     }
-    assert!(matches!(
-        FindSorafsReserveEvents::new(None, None, 10).execute(&missing_head.view()),
-        Err(QueryExecutionFail::Conversion(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveEvents::new(None, None, 10).execute(&missing_head.view()), Err(QueryExecutionFail::Conversion(_)) ));
 
     let mut oversized = build_policy_state();
     {
@@ -1453,10 +1179,7 @@ fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
         block.commit().expect("commit oversized-event corruption");
         oversized.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header));
     }
-    assert!(matches!(
-        FindSorafsReserveEvents::new(None, None, 10).execute(&oversized.view()),
-        Err(QueryExecutionFail::Conversion(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveEvents::new(None, None, 10).execute(&oversized.view()), Err(QueryExecutionFail::Conversion(_)) ));
 
     let mut orphan = build_policy_state();
     {
@@ -1477,19 +1200,13 @@ fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
         block.commit().expect("commit orphan-event corruption");
         orphan.push_block_hash_for_testing(iroha_crypto::HashOf::new(&header));
     }
-    assert!(matches!(
-        FindSorafsReserveEvents::new(None, None, 10).execute(&orphan.view()),
-        Err(QueryExecutionFail::Conversion(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( FindSorafsReserveEvents::new(None, None, 10).execute(&orphan.view()), Err(QueryExecutionFail::Conversion(_)) ));
 
     let mut read_budget = ReserveEventQueryBudgetV1::default();
     read_budget
         .inspect_storage_probe(1, None, RESERVE_QUERY_MAX_EVENT_READ_BYTES_V1)
         .expect("exact reserve query read-byte ceiling is accepted");
-    assert!(matches!(
-        read_budget.inspect_storage_probe(1, None, 1),
-        Err(QueryExecutionFail::Conversion(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( read_budget.inspect_storage_probe(1, None, 1), Err(QueryExecutionFail::Conversion(_)) ));
 
     let mut probe_budget = ReserveEventQueryBudgetV1::default();
     for _ in 0..RESERVE_QUERY_MAX_EVENT_STORAGE_PROBES_V1 {
@@ -1497,10 +1214,7 @@ fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
             .inspect_storage_probe(1, None, 0)
             .expect("exact reserve query storage-probe ceiling is accepted");
     }
-    assert!(matches!(
-        probe_budget.inspect_storage_probe(1, None, 0),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( probe_budget.inspect_storage_probe(1, None, 0), Err(QueryExecutionFail::Conversion(message)) if message.contains("storage probes") ));
 
     let mut key_budget = ReserveEventQueryBudgetV1::default();
     for _ in 0..128 {
@@ -1508,18 +1222,8 @@ fn committed_event_queries_fail_closed_on_corruption_and_resource_exhaustion() {
             .inspect_storage_probe(RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1, None, 0)
             .expect("exact reserve query total key-byte ceiling is accepted");
     }
-    assert!(matches!(
-        key_budget.inspect_storage_probe(1, None, 0),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes")
-    ));
-    assert!(matches!(
-        ReserveEventQueryBudgetV1::default().inspect_storage_probe(
-            RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1 + 1,
-            None,
-            0,
-        ),
-        Err(QueryExecutionFail::Conversion(message)) if message.contains("probe key")
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( key_budget.inspect_storage_probe(1, None, 0), Err(QueryExecutionFail::Conversion(message)) if message.contains("probed key bytes") ));
+    sorafs_reserve_exact_check!(bool => matches!( ReserveEventQueryBudgetV1::default().inspect_storage_probe( RESERVE_QUERY_MAX_EVENT_PROBE_KEY_BYTES_V1 + 1, None, 0, ), Err(QueryExecutionFail::Conversion(message)) if message.contains("probe key") ));
 }
 
 #[test]
@@ -1541,27 +1245,11 @@ fn initial_policy_activation_rejects_a_nonempty_reserve_namespace_atomically() {
             .execute(&governance, transaction)
     });
 
-    assert!(matches!(
-        result,
-        Err(InstructionExecutionError::InvariantViolation(_))
-    ));
+    sorafs_reserve_exact_check!(bool => matches!( result, Err(InstructionExecutionError::InvariantViolation(_)) ));
     let view = state.view();
-    assert_eq!(
-        view.world().smart_contract_state().get(&legacy_key),
-        Some(&vec![0xA5])
-    );
-    assert!(
-        view.world()
-            .smart_contract_state()
-            .get(reserve_state_key())
-            .is_none()
-    );
-    assert!(
-        view.world()
-            .smart_contract_state()
-            .get(&event_key(1))
-            .is_none()
-    );
+    sorafs_reserve_exact_check!(eq => view.world().smart_contract_state().get(&legacy_key), Some(&vec![0xA5]));
+    sorafs_reserve_exact_check!(bool => view.world() .smart_contract_state() .get(reserve_state_key()) .is_none());
+    sorafs_reserve_exact_check!(bool => view.world() .smart_contract_state() .get(&event_key(1)) .is_none());
 }
 
 #[test]
@@ -1601,31 +1289,11 @@ fn rent_charge_advances_only_due_periods_in_bounded_catchup_batches() {
         .expect("read provider after first catchup batch")
         .expect("provider remains");
     assert_eq!(after_first.revision, 2);
-    assert_eq!(
-        after_first.rent_charged_through_unix,
-        NOW + 12 * RESERVE_RENT_BILLING_PERIOD_SECONDS_V1
-    );
-    assert_eq!(
-        after_first
-            .rent_periods_due_at(catchup_at)
-            .expect("one period remains due"),
-        1
-    );
+    sorafs_reserve_exact_check!(eq => after_first.rent_charged_through_unix, NOW + 12 * RESERVE_RENT_BILLING_PERIOD_SECONDS_V1);
+    sorafs_reserve_exact_check!(eq => after_first .rent_periods_due_at(catchup_at) .expect("one period remains due"), 1);
 
-    assert!(
-        transact(&mut state, 3, catchup_at, |transaction| {
-            ChargeSorafsReserveRent::new(PROVIDER_ID, 2, 2, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "a charge cannot move the rent anchor beyond the finalized block time"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after rejected overcharge")
-            .expect("provider remains"),
-        after_first
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, catchup_at, |transaction| { ChargeSorafsReserveRent::new(PROVIDER_ID, 2, 2, policy_digest) .execute(&governance, transaction) }) .is_err(), "a charge cannot move the rent anchor beyond the finalized block time");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after rejected overcharge") .expect("provider remains"), after_first);
 
     transact(&mut state, 3, catchup_at, |transaction| {
         ChargeSorafsReserveRent::new(PROVIDER_ID, 2, 1, policy_digest)
@@ -1637,12 +1305,7 @@ fn rent_charge_advances_only_due_periods_in_bounded_catchup_batches() {
         .expect("provider remains");
     assert_eq!(caught_up.revision, 3);
     assert_eq!(caught_up.rent_charged_through_unix, catchup_at);
-    assert_eq!(
-        caught_up
-            .rent_periods_due_at(catchup_at)
-            .expect("provider is current"),
-        0
-    );
+    sorafs_reserve_exact_check!(eq => caught_up .rent_periods_due_at(catchup_at) .expect("provider is current"), 0);
 }
 
 #[test]
@@ -1691,20 +1354,8 @@ fn exact_balance_charge_succeeds_and_stale_revision_cannot_double_settle() {
     assert_eq!(settled.rent_charged_through_unix, due_at);
     assert!(reserve_asset_balance(&state, &provider).is_zero());
 
-    assert!(
-        transact(&mut state, 3, due_at, |transaction| {
-            ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "the stale compare-and-set revision cannot settle rent twice"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after stale replay")
-            .expect("provider remains"),
-        settled
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, due_at, |transaction| { ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest) .execute(&governance, transaction) }) .is_err(), "the stale compare-and-set revision cannot settle rent twice");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after stale replay") .expect("provider remains"), settled);
 }
 
 #[test]
@@ -1727,28 +1378,9 @@ fn lifecycle_uses_exact_anchor_age_and_rejects_noop_or_timestamp_regression() {
         .expect("provider exists");
     let exact_boundary = NOW + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
 
-    assert!(
-        transact(&mut state, 2, exact_boundary, |transaction| {
-            AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 1, 1, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "the exact due boundary is day zero, never day one"
-    );
-    assert!(
-        transact(&mut state, 2, exact_boundary, |transaction| {
-            AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 1, 0, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "an exact-day lifecycle no-op cannot churn the provider revision"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after rejected boundary transitions")
-            .expect("provider remains"),
-        baseline
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 2, exact_boundary, |transaction| { AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 1, 1, policy_digest) .execute(&governance, transaction) }) .is_err(), "the exact due boundary is day zero, never day one");
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 2, exact_boundary, |transaction| { AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 1, 0, policy_digest) .execute(&governance, transaction) }) .is_err(), "an exact-day lifecycle no-op cannot churn the provider revision");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after rejected boundary transitions") .expect("provider remains"), baseline);
 
     let one_day_overdue = exact_boundary + 86_400;
     transact(&mut state, 2, one_day_overdue, |transaction| {
@@ -1762,20 +1394,8 @@ fn lifecycle_uses_exact_anchor_age_and_rejects_noop_or_timestamp_regression() {
     assert_eq!(overdue.days_past_due, 1);
     assert_eq!(overdue.lifecycle_stage, ReserveLifecycleStage::Grace);
 
-    assert!(
-        transact(&mut state, 3, exact_boundary, |transaction| {
-            AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 2, 0, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "a later height cannot regress the provider timestamp or overdue age"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after timestamp regression")
-            .expect("provider remains"),
-        overdue
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, exact_boundary, |transaction| { AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 2, 0, policy_digest) .execute(&governance, transaction) }) .is_err(), "a later height cannot regress the provider timestamp or overdue age");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after timestamp regression") .expect("provider remains"), overdue);
 }
 
 #[test]
@@ -1836,20 +1456,8 @@ fn lifecycle_requires_anchor_advancement_for_zero_or_funded_rent_periods() {
     assert_eq!(active.lifecycle_stage, ReserveLifecycleStage::Active);
 
     let first_due = NOW + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
-    assert!(
-        transact(&mut state, 2, first_due, |transaction| {
-            AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 4, 0, first_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "a zero-rent period must advance through ChargeRent, not lifecycle aging"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after rejected zero-rent aging")
-            .expect("provider remains"),
-        active
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 2, first_due, |transaction| { AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 4, 0, first_digest) .execute(&governance, transaction) }) .is_err(), "a zero-rent period must advance through ChargeRent, not lifecycle aging");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after rejected zero-rent aging") .expect("provider remains"), active);
 
     let mut second = policy(2, Some(first_digest), custody, treasury, &governance);
     second
@@ -1874,20 +1482,8 @@ fn lifecycle_requires_anchor_advancement_for_zero_or_funded_rent_periods() {
     assert_eq!(after_zero_rent.rent_charged_through_unix, first_due);
 
     let second_due = first_due + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
-    assert!(
-        transact(&mut state, 3, second_due, |transaction| {
-            AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 5, 0, second_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "one exactly affordable positive-rent period must be charged, never aged"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after rejected funded aging")
-            .expect("provider remains"),
-        after_zero_rent
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, second_due, |transaction| { AdvanceSorafsReserveLifecycle::new(PROVIDER_ID, 5, 0, second_digest) .execute(&governance, transaction) }) .is_err(), "one exactly affordable positive-rent period must be charged, never aged");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after rejected funded aging") .expect("provider remains"), after_zero_rent);
     transact(&mut state, 3, second_due, |transaction| {
         ChargeSorafsReserveRent::new(PROVIDER_ID, 5, 1, second_digest)
             .execute(&governance, transaction)
@@ -1926,38 +1522,13 @@ fn failed_transfer_and_finalized_timestamp_rollback_preserve_rent_anchor() {
     let treasury_balance = reserve_asset_balance(&state, &treasury);
 
     let due_at = NOW + RESERVE_RENT_BILLING_PERIOD_SECONDS_V1;
-    assert!(
-        transact(&mut state, 3, due_at, |transaction| {
-            ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "the fixture provider cannot cover one whole rent period"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after failed transfer")
-            .expect("provider remains"),
-        baseline,
-        "a failed custody transfer cannot advance revision, lifecycle, or rent anchor"
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, due_at, |transaction| { ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest) .execute(&governance, transaction) }) .is_err(), "the fixture provider cannot cover one whole rent period");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after failed transfer") .expect("provider remains"), baseline, "a failed custody transfer cannot advance revision, lifecycle, or rent anchor");
     assert_eq!(reserve_asset_balance(&state, &provider), provider_balance);
     assert_eq!(reserve_asset_balance(&state, &treasury), treasury_balance);
 
-    assert!(
-        transact(&mut state, 3, NOW - 1, |transaction| {
-            ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest)
-                .execute(&governance, transaction)
-        })
-        .is_err(),
-        "a later height cannot supply a timestamp before the ledger rent anchor"
-    );
-    assert_eq!(
-        read_provider(state.view().world(), PROVIDER_ID)
-            .expect("read provider after timestamp rollback")
-            .expect("provider remains"),
-        baseline
-    );
+    sorafs_reserve_exact_check!(bool => transact(&mut state, 3, NOW - 1, |transaction| { ChargeSorafsReserveRent::new(PROVIDER_ID, 1, 1, policy_digest) .execute(&governance, transaction) }) .is_err(), "a later height cannot supply a timestamp before the ledger rent anchor");
+    sorafs_reserve_exact_check!(eq => read_provider(state.view().world(), PROVIDER_ID) .expect("read provider after timestamp rollback") .expect("provider remains"), baseline);
 }
 
 #[test]
@@ -2036,10 +1607,7 @@ fn every_provider_mutation_rejects_regressed_block_time() {
     let mut transaction = block.transaction();
     let assert_regression = |result: Result<(), InstructionExecutionError>, operation: &str| {
         let error = result.expect_err(operation);
-        assert!(
-            error.to_string().contains("predates provider update"),
-            "{operation} failed for the wrong reason: {error}"
-        );
+        sorafs_reserve_exact_check!(bool => error.to_string().contains("predates provider update"), "{operation} failed for the wrong reason: {error}");
     };
 
     assert_regression(
@@ -2123,51 +1691,14 @@ fn every_provider_mutation_rejects_regressed_block_time() {
         "regressed appeal decision",
     );
 
-    assert_eq!(
-        read_provider(transaction.world(), PROVIDER_ID)
-            .expect("read provider after rejected mutations")
-            .expect("provider remains"),
-        baseline_provider
-    );
-    assert_eq!(
-        read_movement(transaction.world(), [0xE5; 32])
-            .expect("read top-up after rejected mutations")
-            .expect("top-up remains"),
-        baseline_top_up
-    );
-    assert_eq!(
-        read_movement(transaction.world(), [0xE6; 32])
-            .expect("read withdrawal after rejected mutations")
-            .expect("withdrawal remains"),
-        baseline_withdrawal
-    );
-    assert_eq!(
-        read_appeal(transaction.world(), [0xE7; 32])
-            .expect("read appeal after rejected mutations")
-            .expect("appeal remains"),
-        baseline_appeal
-    );
-    assert!(
-        read_movement(transaction.world(), [0xE9; 32])
-            .expect("read rejected top-up request")
-            .is_none()
-    );
-    assert!(
-        read_movement(transaction.world(), [0xEA; 32])
-            .expect("read rejected withdrawal request")
-            .is_none()
-    );
-    assert!(
-        read_appeal(transaction.world(), [0xEB; 32])
-            .expect("read rejected appeal")
-            .is_none()
-    );
-    assert_eq!(
-        read_reserve_state(transaction.world())
-            .expect("read reserve state after rejected mutations")
-            .expect("reserve state remains"),
-        baseline_reserve_state
-    );
+    sorafs_reserve_exact_check!(eq => read_provider(transaction.world(), PROVIDER_ID) .expect("read provider after rejected mutations") .expect("provider remains"), baseline_provider);
+    sorafs_reserve_exact_check!(eq => read_movement(transaction.world(), [0xE5; 32]) .expect("read top-up after rejected mutations") .expect("top-up remains"), baseline_top_up);
+    sorafs_reserve_exact_check!(eq => read_movement(transaction.world(), [0xE6; 32]) .expect("read withdrawal after rejected mutations") .expect("withdrawal remains"), baseline_withdrawal);
+    sorafs_reserve_exact_check!(eq => read_appeal(transaction.world(), [0xE7; 32]) .expect("read appeal after rejected mutations") .expect("appeal remains"), baseline_appeal);
+    sorafs_reserve_exact_check!(bool => read_movement(transaction.world(), [0xE9; 32]) .expect("read rejected top-up request") .is_none());
+    sorafs_reserve_exact_check!(bool => read_movement(transaction.world(), [0xEA; 32]) .expect("read rejected withdrawal request") .is_none());
+    sorafs_reserve_exact_check!(bool => read_appeal(transaction.world(), [0xEB; 32]) .expect("read rejected appeal") .is_none());
+    sorafs_reserve_exact_check!(eq => read_reserve_state(transaction.world()) .expect("read reserve state after rejected mutations") .expect("reserve state remains"), baseline_reserve_state);
 }
 
 #[test]
@@ -2195,24 +1726,9 @@ fn policy_rotation_rejects_regressed_activation_time() {
     let error = SetSorafsReservePolicy::new(second)
         .execute(&governance, &mut transaction)
         .expect_err("regressed reserve policy activation must fail");
-    assert!(
-        error
-            .to_string()
-            .contains("predates active policy activation"),
-        "policy rotation failed for the wrong reason: {error}"
-    );
-    assert_eq!(
-        read_reserve_state(transaction.world())
-            .expect("read reserve state after rejected policy")
-            .expect("reserve state remains"),
-        baseline
-    );
-    assert!(
-        read_persisted_event(transaction.world(), 2)
-            .expect("read absent policy event")
-            .is_none(),
-        "rejected policy rotation cannot append an event"
-    );
+    sorafs_reserve_exact_check!(bool => error .to_string() .contains("predates active policy activation"), "policy rotation failed for the wrong reason: {error}");
+    sorafs_reserve_exact_check!(eq => read_reserve_state(transaction.world()) .expect("read reserve state after rejected policy") .expect("reserve state remains"), baseline);
+    sorafs_reserve_exact_check!(bool => read_persisted_event(transaction.world(), 2) .expect("read absent policy event") .is_none(), "rejected policy rotation cannot append an event");
 }
 
 #[test]
@@ -2236,18 +1752,8 @@ fn exact_service_authorities_and_decision_cas_fail_without_mutation() {
         .expect("activate first policy");
 
     let registration = RegisterSorafsReserveAccount::new(terms(provider.clone()), first_digest);
-    assert!(
-        registration
-            .clone()
-            .execute(&governance, &mut transaction)
-            .is_err(),
-        "broad reserve-governance permission must not substitute for the operations account"
-    );
-    assert!(
-        read_provider(transaction.world(), PROVIDER_ID)
-            .expect("read provider after rejected registration")
-            .is_none()
-    );
+    sorafs_reserve_exact_check!(bool => registration .clone() .execute(&governance, &mut transaction) .is_err(), "broad reserve-governance permission must not substitute for the operations account");
+    sorafs_reserve_exact_check!(bool => read_provider(transaction.world(), PROVIDER_ID) .expect("read provider after rejected registration") .is_none());
     registration
         .execute(&operations, &mut transaction)
         .expect("exact operations account registers provider");
@@ -2288,29 +1794,9 @@ fn exact_service_authorities_and_decision_cas_fail_without_mutation() {
         (&decision, 1, second_digest),
         (&decision, 2, first_digest),
     ] {
-        assert!(
-            DecideSorafsReserveMovement::new(
-                [0xA6; 32],
-                revision,
-                digest,
-                true,
-                "approve top-up".to_owned(),
-            )
-            .execute(authority, &mut transaction)
-            .is_err()
-        );
-        assert_eq!(
-            read_provider(transaction.world(), PROVIDER_ID)
-                .expect("read provider after rejected decision")
-                .expect("provider remains"),
-            provider_before
-        );
-        assert_eq!(
-            read_movement(transaction.world(), [0xA6; 32])
-                .expect("read movement after rejected decision")
-                .expect("movement remains"),
-            movement_before
-        );
+        sorafs_reserve_exact_check!(bool => DecideSorafsReserveMovement::new( [0xA6; 32], revision, digest, true, "approve top-up".to_owned(), ) .execute(authority, &mut transaction) .is_err());
+        sorafs_reserve_exact_check!(eq => read_provider(transaction.world(), PROVIDER_ID) .expect("read provider after rejected decision") .expect("provider remains"), provider_before);
+        sorafs_reserve_exact_check!(eq => read_movement(transaction.world(), [0xA6; 32]) .expect("read movement after rejected decision") .expect("movement remains"), movement_before);
     }
 
     DecideSorafsReserveMovement::new(
@@ -2327,16 +1813,6 @@ fn exact_service_authorities_and_decision_cas_fail_without_mutation() {
         .expect("provider remains");
     assert_eq!(after_decision.revision, 3);
 
-    assert!(
-        ChargeSorafsReserveRent::new(PROVIDER_ID, 3, 1, second_digest)
-            .execute(&governance, &mut transaction)
-            .is_err(),
-        "broad governance permission must not substitute for operations"
-    );
-    assert_eq!(
-        read_provider(transaction.world(), PROVIDER_ID)
-            .expect("read provider after rejected charge")
-            .expect("provider remains"),
-        after_decision
-    );
+    sorafs_reserve_exact_check!(bool => ChargeSorafsReserveRent::new(PROVIDER_ID, 3, 1, second_digest) .execute(&governance, &mut transaction) .is_err(), "broad governance permission must not substitute for operations");
+    sorafs_reserve_exact_check!(eq => read_provider(transaction.world(), PROVIDER_ID) .expect("read provider after rejected charge") .expect("provider remains"), after_decision);
 }

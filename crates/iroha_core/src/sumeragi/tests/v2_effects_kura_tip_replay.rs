@@ -1,731 +1,9 @@
-#[test]
-fn pending_kura_tip_requires_exact_decision_body_and_validation_replay() {
-    let fixture = Fixture::new();
-    let directory = TempDir::new().expect("body-store directory");
-    let mut store = V2BodyStore::open_with_policy(
-        directory.path(),
-        fixture.context.clone(),
-        BlockSignaturePolicy::GenesisAuthority(fixture.validator_keys[0].public_key().clone()),
-    )
-    .expect("open body store");
-    let durable = store
-        .store(fixture.manifest.clone(), fixture.body.clone())
-        .expect("persist exact body");
-    let validated = store
-        .validate(&durable, |_| {
-            Ok::<_, &'static str>(
-                ValidatedBodyReceipt::for_test(durable.clone()).execution_commitment(),
-            )
-        })
-        .expect("persist validation marker");
-    drop(store);
-    let mut reopened = V2BodyStore::open_with_policy(
-        directory.path(),
-        fixture.context.clone(),
-        BlockSignaturePolicy::GenesisAuthority(fixture.validator_keys[0].public_key().clone()),
-    )
-    .expect("reopen exact body store");
-    reopened
-        .revalidate_recovered_markers(|_| Ok::<_, String>(validated.execution_commitment()))
-        .expect("semantically replay recovered validation marker");
-    let recovered = reopened.recovery_catalog().expect("recovery catalog");
-    let validations = reopened.validated_recovery_catalog();
-    assert_eq!(
-        validations
-            .get(&(fixture.manifest.round, fixture.manifest.subject))
-            .map(ValidatedBodyReceipt::durable),
-        Some(&durable)
-    );
-    let expected = PendingKuraApply::for_test(
-        fixture.context.id(),
-        fixture.context.height,
-        fixture.block.hash(),
-    );
-    let decision = Some((
-        fixture.manifest.round,
-        fixture.manifest.round,
-        fixture.manifest.subject,
-        validated.execution_commitment(),
-    ));
-    let mut certificate = fixture.qc(wire::GlobalPhase::Commit);
-    certificate.execution_commitment = validated.execution_commitment();
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0066, "pending_kura_tip_requires_exact_decision_body_and_validation_replay", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2dfde5becc29affe23fda3506abd7aa97f0ccd9fb7d0fdcc1e29910dd38b5290", "9d98eedc44e61ed552a0cf2b95125dff0afc3c2c06f747eeec01a02d6619c6fe" => { let fixture = Fixture::new(); let directory = TempDir::new().expect("body-store directory"); let mut store = V2BodyStore::open_with_policy( directory.path(), fixture.context.clone(), BlockSignaturePolicy::GenesisAuthority(fixture.validator_keys[0].public_key().clone()), ) .expect("open body store"); let durable = store .store(fixture.manifest.clone(), fixture.body.clone()) .expect("persist exact body"); let validated = store .validate(&durable, |_| { Ok::<_, &'static str>( ValidatedBodyReceipt::for_test(durable.clone()).execution_commitment(), ) }) .expect("persist validation marker"); drop(store); let mut reopened = V2BodyStore::open_with_policy( directory.path(), fixture.context.clone(), BlockSignaturePolicy::GenesisAuthority(fixture.validator_keys[0].public_key().clone()), ) .expect("reopen exact body store"); reopened .revalidate_recovered_markers(|_| Ok::<_, String>(validated.execution_commitment())) .expect("semantically replay recovered validation marker"); let recovered = reopened.recovery_catalog().expect("recovery catalog"); let validations = reopened.validated_recovery_catalog(); assert_eq!( validations .get(&(fixture.manifest.round, fixture.manifest.subject)) .map(ValidatedBodyReceipt::durable), Some(&durable) ); let expected = PendingKuraApply::for_test( fixture.context.id(), fixture.context.height, fixture.block.hash(), ); let decision = Some(( fixture.manifest.round, fixture.manifest.round, fixture.manifest.subject, validated.execution_commitment(), )); let mut certificate = fixture.qc(wire::GlobalPhase::Commit); certificate.execution_commitment = validated.execution_commitment(); let (authenticated_genesis_context, evidence) = verify_pending_kura_apply_parts( &fixture.context, decision, &recovered, &validations, expected, tag(0), tag(0), certificate.clone(), Some(&fixture.manifest), ) .expect("exact replay binding"); let authenticated_genesis_context = authenticated_genesis_context .expect("height-one replay mints a genesis projection capability"); assert_eq!( authenticated_genesis_context.hash(), fixture.context.nexus_amx_context_hash ); assert_eq!(evidence.expected(), expected); assert_eq!(evidence.expected().state_height(), 0); assert_eq!(evidence.frozen_context_id(), fixture.context.id()); assert_eq!(evidence.frozen_height(), fixture.context.height); assert_eq!(evidence.replay_tag(), tag(0)); assert_eq!(evidence.owner_tag(), tag(0)); assert_eq!(evidence.replay_generation(), tag(0).generation().get()); assert_eq!(evidence.commit_qc(), &certificate); assert_eq!(evidence.commit_round(), certificate.round); assert_eq!(evidence.commit_phase(), wire::GlobalPhase::Commit); assert_eq!(evidence.commit_subject(), certificate.subject); assert_eq!( evidence.execution_commitment(), certificate.execution_commitment ); assert_eq!(evidence.commit_signers(), certificate.signers.as_slice()); assert_eq!( evidence.commit_aggregate_signature(), certificate.aggregate_signature.as_slice() ); assert_eq!(evidence.manifest(), &fixture.manifest); assert_eq!(evidence.manifest_hash(), HashOf::new(&fixture.manifest)); assert_eq!(evidence.durable_receipt(), &durable); assert_eq!( evidence.durable_receipt().frame_hash(), durable.frame_hash() ); assert_eq!(evidence.validated_receipt(), &validated); assert_eq!( evidence.stage(), PendingKuraApplyRecoveryStage::CertifiedFetch ); let (_, delayed_evidence) = verify_pending_kura_apply_parts( &fixture.context, decision, &recovered, &validations, expected, tag(3), tag(3), certificate.clone(), Some(&fixture.manifest), ) .expect("historical CommitQC remains replayable by the current owner"); assert_eq!(delayed_evidence.replay_tag(), tag(3)); assert_eq!(delayed_evidence.owner_tag(), tag(3)); let mut later_certificate = certificate.clone(); later_certificate.round.view = fixture .manifest .round .view .checked_add(2) .expect("fixture reproposal view increment"); later_certificate.proposal_round = later_certificate.round; let later_decision = Some(( later_certificate.round, later_certificate.proposal_round, later_certificate.subject, later_certificate.execution_commitment, )); let alias_round = wire::ConsensusRound { view: fixture .manifest .round .view .checked_add(1) .expect("fixture alias view increment"), ..fixture.manifest.round }; let alias_manifest = canonical_payload_manifest( &fixture.context, alias_round, fixture.manifest.subject, &fixture.body, ); let alias_durable = DurableBodyReceipt::for_test( fixture.context.id(), alias_round, fixture.manifest.subject, HashOf::new(&alias_manifest), ); let alias_validated = ValidatedBodyReceipt::for_test_with_commitment( alias_durable.clone(), validated.execution_commitment(), ); let later_manifest = canonical_payload_manifest( &fixture.context, later_certificate.round, fixture.manifest.subject, &fixture.body, ); let later_durable = DurableBodyReceipt::for_test( fixture.context.id(), later_certificate.round, fixture.manifest.subject, HashOf::new(&later_manifest), ); let later_validated = ValidatedBodyReceipt::for_test_with_commitment( later_durable.clone(), validated.execution_commitment(), ); let mut recovered_with_alias = recovered.clone(); recovered_with_alias.insert( (alias_round, fixture.manifest.subject), (alias_manifest, alias_durable), ); recovered_with_alias.insert( (later_certificate.round, fixture.manifest.subject), (later_manifest.clone(), later_durable), ); let mut validations_with_alias = validations.clone(); validations_with_alias.insert((alias_round, fixture.manifest.subject), alias_validated); validations_with_alias.insert( (later_certificate.round, fixture.manifest.subject), later_validated, ); let (_, later_finality_evidence) = verify_pending_kura_apply_parts( &fixture.context, later_decision, &recovered_with_alias, &validations_with_alias, expected, tag(0), tag(0), later_certificate.clone(), Some(&later_manifest), ) .expect("reproposal CommitQC selects its same-round body among exact aliases"); assert_eq!( later_finality_evidence.durable_round(), later_certificate.round ); assert_eq!( later_finality_evidence.commit_round(), later_certificate.round ); assert!(later_finality_evidence.is_exact(&fixture.context)); let mut conflicting_body = fixture.body.clone(); let first_byte = conflicting_body .first_mut() .expect("fixture body is non-empty"); *first_byte ^= 0xff; let conflicting_manifest = deliberately_conflicting_payload_manifest( &fixture.context, alias_round, fixture.manifest.subject, &conflicting_body, ); let conflicting_durable = DurableBodyReceipt::for_test( fixture.context.id(), alias_round, fixture.manifest.subject, HashOf::new(&conflicting_manifest), ); let mut recovered_with_conflict = recovered_with_alias.clone(); recovered_with_conflict.insert( (alias_round, fixture.manifest.subject), (conflicting_manifest, conflicting_durable), ); assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, later_decision, &recovered_with_conflict, &validations_with_alias, expected, tag(0), tag(0), later_certificate.clone(), Some(&later_manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("aliases conflict") )); let later_sources = certified_sources(&fixture, &later_certificate); assert_eq!( later_finality_evidence .transition_for_effect(&AdapterEffect::FetchBody { tag: tag(0), round: later_certificate.round, subject: fixture.manifest.subject, manifest: Some(later_manifest), certified_sources: later_sources, certificate: Some(later_certificate), }) .expect("same-round reproposal Fetch is authorized by its CommitQC"), PendingKuraApplyRecoveryStage::DurableStore ); assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, decision, &recovered, &validations, expected, tag(3), tag(2), certificate.clone(), Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("frozen reducer incarnation") )); let mut altered_generation = evidence.clone(); altered_generation.replay_generation = altered_generation .replay_generation .checked_add(1) .expect("fixture generation increment"); assert!(!altered_generation.is_exact(&fixture.context)); let mut altered_manifest = evidence.clone(); altered_manifest.manifest.chunk_root = Hash::new(b"altered recovery manifest root"); assert!(!altered_manifest.is_exact(&fixture.context)); let mut altered_frame = evidence.clone(); altered_frame.durable_receipt = DurableBodyReceipt::for_test( fixture.context.id(), fixture.manifest.round, fixture.manifest.subject, HashOf::new(&fixture.manifest), ); assert_ne!( altered_frame.durable_receipt().frame_hash(), altered_frame.durable_frame_hash() ); assert!(!altered_frame.is_exact(&fixture.context)); let apply_effect = AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: certificate.clone(), }; let certified_sources = certified_sources(&fixture, &certificate); let recovery_sequence = [ AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: None, certified_sources, certificate: Some(certificate.clone()), }, AdapterEffect::StoreBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, }, AdapterEffect::ValidateBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, }, apply_effect.clone(), ]; let mut staged = evidence.clone(); for effect in &recovery_sequence { staged.stage = staged .transition_for_effect(effect) .expect("exact recovery stage transition"); } assert_eq!( staged.stage(), PendingKuraApplyRecoveryStage::ApplicationDispatched ); let mut clock_fixture = ProductionTransportFixture::new(); clock_fixture.executor.pending_tip_recovery = Some(evidence.clone()); assert_eq!( clock_fixture.executor.arm_live_clocks( ProductionLifecycleLiveClockActivationPermitV1::for_test(), Instant::now(), ), Err(RuntimeClockError::PendingKuraRecovery), "pending Kura recovery must keep the ordinary pacemaker sealed", ); let mut direct_apply_executor = fixture.executor(EffectQueueConfig::default()); direct_apply_executor.validated_bodies = validations.clone(); direct_apply_executor.pending_tip_recovery = Some(evidence.clone()); let mut direct_apply_services = fixture.services(); assert!(matches!( direct_apply_executor.consume_pending_tip_recovery_effects( vec![apply_effect.clone()], &mut direct_apply_services, ), Err(EffectExecutorError::Contract(reason)) if reason.contains("does not match its exact authenticated stage") )); let mut apply_stage = evidence.clone(); apply_stage.stage = PendingKuraApplyRecoveryStage::Apply; assert_eq!( apply_stage .transition_for_effect(&apply_effect) .expect("exact Apply advances the closed-ingress stage"), PendingKuraApplyRecoveryStage::ApplicationDispatched ); let mut altered_signers = certificate.clone(); altered_signers.signers.swap(0, 1); assert!( apply_stage .transition_for_effect(&AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: altered_signers, }) .is_err(), "recovery must compare the complete canonical signer evidence" ); let mut altered_signature = certificate.clone(); altered_signature.aggregate_signature.push(0xA5); assert!( apply_stage .transition_for_effect(&AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: altered_signature, }) .is_err(), "recovery must compare the complete aggregate-signature evidence" ); for effects in [Vec::new(), vec![apply_effect.clone(), apply_effect.clone()]] { let mut executor = fixture.executor(EffectQueueConfig::default()); executor.validated_bodies = validations.clone(); executor.pending_tip_recovery = Some(apply_stage.clone()); let mut services = fixture.services(); assert!(matches!( executor.consume_pending_tip_recovery_effects(effects, &mut services), Err(EffectExecutorError::Contract(reason)) if reason.contains("must emit exactly one effect") )); } let mut wrong_context = fixture.context.clone(); wrong_context.nexus_amx_context_hash = Hash::new(b"different frozen Nexus/AMX context"); assert_ne!( wrong_context.id(), fixture.context.id(), "height-context identity must bind the Nexus/AMX projection" ); assert!(matches!( verify_pending_kura_apply_parts( &wrong_context, decision, &recovered, &validations, expected, tag(0), tag(0), certificate.clone(), Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("different frozen height context") )); assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, None, &recovered, &validations, expected, tag(0), tag(0), certificate.clone(), Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("no complete durable Decision") )); let wrong_tip = PendingKuraApply::for_test( fixture.context.id(), fixture.context.height, HashOf::from_untyped_unchecked(Hash::new(b"different Kura tip")), ); assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, decision, &recovered, &validations, wrong_tip, tag(0), tag(0), certificate.clone(), Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("does not identify the canonical") )); assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, decision, &recovered, &BTreeMap::new(), expected, tag(0), tag(0), certificate.clone(), Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("no matching durable validation marker") )); let mismatched_execution_commitment = fixture_execution_commitment(); assert_ne!( mismatched_execution_commitment, validated.execution_commitment(), "the adversarial Decision fixture must change the consensus-bound execution result" ); let mut mismatched_certificate = certificate.clone(); mismatched_certificate.execution_commitment = mismatched_execution_commitment; assert!(matches!( verify_pending_kura_apply_parts( &fixture.context, Some(( fixture.manifest.round, fixture.manifest.round, fixture.manifest.subject, mismatched_execution_commitment, )), &recovered, &validations, expected, tag(0), tag(0), mismatched_certificate, Some(&fixture.manifest), ), Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason)) if reason.contains("Decision commitment differs") )); assert_eq!(validated.durable(), &durable); });
 
-    let (authenticated_genesis_context, evidence) = verify_pending_kura_apply_parts(
-        &fixture.context,
-        decision,
-        &recovered,
-        &validations,
-        expected,
-        tag(0),
-        tag(0),
-        certificate.clone(),
-        Some(&fixture.manifest),
-    )
-    .expect("exact replay binding");
-    let authenticated_genesis_context = authenticated_genesis_context
-        .expect("height-one replay mints a genesis projection capability");
-    assert_eq!(
-        authenticated_genesis_context.hash(),
-        fixture.context.nexus_amx_context_hash
-    );
-    assert_eq!(evidence.expected(), expected);
-    assert_eq!(evidence.expected().state_height(), 0);
-    assert_eq!(evidence.frozen_context_id(), fixture.context.id());
-    assert_eq!(evidence.frozen_height(), fixture.context.height);
-    assert_eq!(evidence.replay_tag(), tag(0));
-    assert_eq!(evidence.owner_tag(), tag(0));
-    assert_eq!(evidence.replay_generation(), tag(0).generation().get());
-    assert_eq!(evidence.commit_qc(), &certificate);
-    assert_eq!(evidence.commit_round(), certificate.round);
-    assert_eq!(evidence.commit_phase(), wire::GlobalPhase::Commit);
-    assert_eq!(evidence.commit_subject(), certificate.subject);
-    assert_eq!(
-        evidence.execution_commitment(),
-        certificate.execution_commitment
-    );
-    assert_eq!(evidence.commit_signers(), certificate.signers.as_slice());
-    assert_eq!(
-        evidence.commit_aggregate_signature(),
-        certificate.aggregate_signature.as_slice()
-    );
-    assert_eq!(evidence.manifest(), &fixture.manifest);
-    assert_eq!(evidence.manifest_hash(), HashOf::new(&fixture.manifest));
-    assert_eq!(evidence.durable_receipt(), &durable);
-    assert_eq!(
-        evidence.durable_receipt().frame_hash(),
-        durable.frame_hash()
-    );
-    assert_eq!(evidence.validated_receipt(), &validated);
-    assert_eq!(
-        evidence.stage(),
-        PendingKuraApplyRecoveryStage::CertifiedFetch
-    );
-    let (_, delayed_evidence) = verify_pending_kura_apply_parts(
-        &fixture.context,
-        decision,
-        &recovered,
-        &validations,
-        expected,
-        tag(3),
-        tag(3),
-        certificate.clone(),
-        Some(&fixture.manifest),
-    )
-    .expect("historical CommitQC remains replayable by the current owner");
-    assert_eq!(delayed_evidence.replay_tag(), tag(3));
-    assert_eq!(delayed_evidence.owner_tag(), tag(3));
-
-    let mut later_certificate = certificate.clone();
-    later_certificate.round.view = fixture
-        .manifest
-        .round
-        .view
-        .checked_add(2)
-        .expect("fixture reproposal view increment");
-    later_certificate.proposal_round = later_certificate.round;
-    let later_decision = Some((
-        later_certificate.round,
-        later_certificate.proposal_round,
-        later_certificate.subject,
-        later_certificate.execution_commitment,
-    ));
-    let alias_round = wire::ConsensusRound {
-        view: fixture
-            .manifest
-            .round
-            .view
-            .checked_add(1)
-            .expect("fixture alias view increment"),
-        ..fixture.manifest.round
-    };
-    let alias_manifest = canonical_payload_manifest(
-        &fixture.context,
-        alias_round,
-        fixture.manifest.subject,
-        &fixture.body,
-    );
-    let alias_durable = DurableBodyReceipt::for_test(
-        fixture.context.id(),
-        alias_round,
-        fixture.manifest.subject,
-        HashOf::new(&alias_manifest),
-    );
-    let alias_validated = ValidatedBodyReceipt::for_test_with_commitment(
-        alias_durable.clone(),
-        validated.execution_commitment(),
-    );
-    let later_manifest = canonical_payload_manifest(
-        &fixture.context,
-        later_certificate.round,
-        fixture.manifest.subject,
-        &fixture.body,
-    );
-    let later_durable = DurableBodyReceipt::for_test(
-        fixture.context.id(),
-        later_certificate.round,
-        fixture.manifest.subject,
-        HashOf::new(&later_manifest),
-    );
-    let later_validated = ValidatedBodyReceipt::for_test_with_commitment(
-        later_durable.clone(),
-        validated.execution_commitment(),
-    );
-    let mut recovered_with_alias = recovered.clone();
-    recovered_with_alias.insert(
-        (alias_round, fixture.manifest.subject),
-        (alias_manifest, alias_durable),
-    );
-    recovered_with_alias.insert(
-        (later_certificate.round, fixture.manifest.subject),
-        (later_manifest.clone(), later_durable),
-    );
-    let mut validations_with_alias = validations.clone();
-    validations_with_alias.insert((alias_round, fixture.manifest.subject), alias_validated);
-    validations_with_alias.insert(
-        (later_certificate.round, fixture.manifest.subject),
-        later_validated,
-    );
-    let (_, later_finality_evidence) = verify_pending_kura_apply_parts(
-        &fixture.context,
-        later_decision,
-        &recovered_with_alias,
-        &validations_with_alias,
-        expected,
-        tag(0),
-        tag(0),
-        later_certificate.clone(),
-        Some(&later_manifest),
-    )
-    .expect("reproposal CommitQC selects its same-round body among exact aliases");
-    assert_eq!(
-        later_finality_evidence.durable_round(),
-        later_certificate.round
-    );
-    assert_eq!(
-        later_finality_evidence.commit_round(),
-        later_certificate.round
-    );
-    assert!(later_finality_evidence.is_exact(&fixture.context));
-
-    let mut conflicting_body = fixture.body.clone();
-    let first_byte = conflicting_body
-        .first_mut()
-        .expect("fixture body is non-empty");
-    *first_byte ^= 0xff;
-    let conflicting_manifest = deliberately_conflicting_payload_manifest(
-        &fixture.context,
-        alias_round,
-        fixture.manifest.subject,
-        &conflicting_body,
-    );
-    let conflicting_durable = DurableBodyReceipt::for_test(
-        fixture.context.id(),
-        alias_round,
-        fixture.manifest.subject,
-        HashOf::new(&conflicting_manifest),
-    );
-    let mut recovered_with_conflict = recovered_with_alias.clone();
-    recovered_with_conflict.insert(
-        (alias_round, fixture.manifest.subject),
-        (conflicting_manifest, conflicting_durable),
-    );
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            later_decision,
-            &recovered_with_conflict,
-            &validations_with_alias,
-            expected,
-            tag(0),
-            tag(0),
-            later_certificate.clone(),
-            Some(&later_manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("aliases conflict")
-    ));
-
-    let later_sources = certified_sources(&fixture, &later_certificate);
-    assert_eq!(
-        later_finality_evidence
-            .transition_for_effect(&AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: later_certificate.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(later_manifest),
-                certified_sources: later_sources,
-                certificate: Some(later_certificate),
-            })
-            .expect("same-round reproposal Fetch is authorized by its CommitQC"),
-        PendingKuraApplyRecoveryStage::DurableStore
-    );
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            decision,
-            &recovered,
-            &validations,
-            expected,
-            tag(3),
-            tag(2),
-            certificate.clone(),
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("frozen reducer incarnation")
-    ));
-    let mut altered_generation = evidence.clone();
-    altered_generation.replay_generation = altered_generation
-        .replay_generation
-        .checked_add(1)
-        .expect("fixture generation increment");
-    assert!(!altered_generation.is_exact(&fixture.context));
-    let mut altered_manifest = evidence.clone();
-    altered_manifest.manifest.chunk_root = Hash::new(b"altered recovery manifest root");
-    assert!(!altered_manifest.is_exact(&fixture.context));
-    let mut altered_frame = evidence.clone();
-    altered_frame.durable_receipt = DurableBodyReceipt::for_test(
-        fixture.context.id(),
-        fixture.manifest.round,
-        fixture.manifest.subject,
-        HashOf::new(&fixture.manifest),
-    );
-    assert_ne!(
-        altered_frame.durable_receipt().frame_hash(),
-        altered_frame.durable_frame_hash()
-    );
-    assert!(!altered_frame.is_exact(&fixture.context));
-
-    let apply_effect = AdapterEffect::Apply {
-        tag: tag(0),
-        subject: fixture.manifest.subject,
-        certificate: certificate.clone(),
-    };
-    let certified_sources = certified_sources(&fixture, &certificate);
-    let recovery_sequence = [
-        AdapterEffect::FetchBody {
-            tag: tag(0),
-            round: fixture.manifest.round,
-            subject: fixture.manifest.subject,
-            manifest: None,
-            certified_sources,
-            certificate: Some(certificate.clone()),
-        },
-        AdapterEffect::StoreBody {
-            tag: tag(0),
-            round: fixture.manifest.round,
-            subject: fixture.manifest.subject,
-        },
-        AdapterEffect::ValidateBody {
-            tag: tag(0),
-            round: fixture.manifest.round,
-            subject: fixture.manifest.subject,
-        },
-        apply_effect.clone(),
-    ];
-    let mut staged = evidence.clone();
-    for effect in &recovery_sequence {
-        staged.stage = staged
-            .transition_for_effect(effect)
-            .expect("exact recovery stage transition");
-    }
-    assert_eq!(
-        staged.stage(),
-        PendingKuraApplyRecoveryStage::ApplicationDispatched
-    );
-
-    let mut direct_apply_executor = fixture.executor(EffectQueueConfig::default());
-    direct_apply_executor.validated_bodies = validations.clone();
-    direct_apply_executor.pending_tip_recovery = Some(evidence.clone());
-    let mut direct_apply_services = fixture.services();
-    assert!(matches!(
-        direct_apply_executor.consume_pending_tip_recovery_effects(
-            vec![apply_effect.clone()],
-            &mut direct_apply_services,
-        ),
-        Err(EffectExecutorError::Contract(reason))
-            if reason.contains("does not match its exact authenticated stage")
-    ));
-
-    let mut apply_stage = evidence.clone();
-    apply_stage.stage = PendingKuraApplyRecoveryStage::Apply;
-    assert_eq!(
-        apply_stage
-            .transition_for_effect(&apply_effect)
-            .expect("exact Apply advances the closed-ingress stage"),
-        PendingKuraApplyRecoveryStage::ApplicationDispatched
-    );
-    let mut altered_signers = certificate.clone();
-    altered_signers.signers.swap(0, 1);
-    assert!(
-        apply_stage
-            .transition_for_effect(&AdapterEffect::Apply {
-                tag: tag(0),
-                subject: fixture.manifest.subject,
-                certificate: altered_signers,
-            })
-            .is_err(),
-        "recovery must compare the complete canonical signer evidence"
-    );
-    let mut altered_signature = certificate.clone();
-    altered_signature.aggregate_signature.push(0xA5);
-    assert!(
-        apply_stage
-            .transition_for_effect(&AdapterEffect::Apply {
-                tag: tag(0),
-                subject: fixture.manifest.subject,
-                certificate: altered_signature,
-            })
-            .is_err(),
-        "recovery must compare the complete aggregate-signature evidence"
-    );
-
-    for effects in [Vec::new(), vec![apply_effect.clone(), apply_effect.clone()]] {
-        let mut executor = fixture.executor(EffectQueueConfig::default());
-        executor.validated_bodies = validations.clone();
-        executor.pending_tip_recovery = Some(apply_stage.clone());
-        let mut services = fixture.services();
-        assert!(matches!(
-            executor.consume_pending_tip_recovery_effects(effects, &mut services),
-            Err(EffectExecutorError::Contract(reason))
-                if reason.contains("must emit exactly one effect")
-        ));
-    }
-
-    let mut wrong_context = fixture.context.clone();
-    wrong_context.nexus_amx_context_hash = Hash::new(b"different frozen Nexus/AMX context");
-    assert_ne!(
-        wrong_context.id(),
-        fixture.context.id(),
-        "height-context identity must bind the Nexus/AMX projection"
-    );
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &wrong_context,
-            decision,
-            &recovered,
-            &validations,
-            expected,
-            tag(0),
-            tag(0),
-            certificate.clone(),
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("different frozen height context")
-    ));
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            None,
-            &recovered,
-            &validations,
-            expected,
-            tag(0),
-            tag(0),
-            certificate.clone(),
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("no complete durable Decision")
-    ));
-
-    let wrong_tip = PendingKuraApply::for_test(
-        fixture.context.id(),
-        fixture.context.height,
-        HashOf::from_untyped_unchecked(Hash::new(b"different Kura tip")),
-    );
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            decision,
-            &recovered,
-            &validations,
-            wrong_tip,
-            tag(0),
-            tag(0),
-            certificate.clone(),
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("does not identify the canonical")
-    ));
-
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            decision,
-            &recovered,
-            &BTreeMap::new(),
-            expected,
-            tag(0),
-            tag(0),
-            certificate.clone(),
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("no matching durable validation marker")
-    ));
-
-    let mismatched_execution_commitment = fixture_execution_commitment();
-    assert_ne!(
-        mismatched_execution_commitment,
-        validated.execution_commitment(),
-        "the adversarial Decision fixture must change the consensus-bound execution result"
-    );
-    let mut mismatched_certificate = certificate.clone();
-    mismatched_certificate.execution_commitment = mismatched_execution_commitment;
-    assert!(matches!(
-        verify_pending_kura_apply_parts(
-            &fixture.context,
-            Some((
-                fixture.manifest.round,
-                fixture.manifest.round,
-                fixture.manifest.subject,
-                mismatched_execution_commitment,
-            )),
-            &recovered,
-            &validations,
-            expected,
-            tag(0),
-            tag(0),
-            mismatched_certificate,
-            Some(&fixture.manifest),
-        ),
-        Err(EffectExecutorError::PendingApplyRecoveryMismatch(reason))
-            if reason.contains("Decision commitment differs")
-    ));
-    assert_eq!(validated.durable(), &durable);
-}
-
-
-#[test]
-fn mismatched_kura_completion_fails_closed_before_application_ack() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .admit_local_proposal(
-            tag(0),
-            fixture.manifest.clone(),
-            fixture.body.clone(),
-            &mut services,
-        )
-        .expect("local proposal");
-    complete_local_proposal_chain(&mut executor, &mut services);
-    let commit = fixture.qc(wire::GlobalPhase::Commit);
-    executor
-        .consume_effects(
-            vec![AdapterEffect::Apply {
-                tag: tag(0),
-                subject: fixture.manifest.subject,
-                certificate: commit.clone(),
-            }],
-            &mut services,
-        )
-        .expect("begin apply");
-    let work_id = services.apply_tasks[0].id();
-    let mut artifact = wire::finality::V2FinalityArtifact::new(
-        fixture.context.clone(),
-        fixture.manifest.subject,
-        commit,
-        vec![vec![0x5D]; fixture.context.roster.len()],
-    );
-    artifact.block_hash = HashOf::from_untyped_unchecked(Hash::new(b"wrong block"));
-    let receipt = KuraV2CommitReceipt::for_test(&artifact);
-    let completions_before = executor.runtime.completions.len();
-    assert!(matches!(
-        executor.complete_application(
-            DurableApplyCompletion::new(work_id, receipt, artifact),
-            &mut services,
-        ),
-        Err(EffectExecutorError::InvalidApplyCompletion)
-    ));
-    assert_eq!(executor.runtime.completions.len(), completions_before);
-    assert!(executor.status().fail_closed);
-}
-
-#[test]
-fn service_runtime_body_store_and_status_failures_close_executor() {
-    let fixture = Fixture::new();
-
-    let mut service_executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    services.fail_on = Some("broadcast");
-    let message = wire::ConsensusMessageV2 {
-        protocol_version: wire::PROTOCOL_VERSION,
-        payload: wire::ConsensusMessageV2Payload::Vote(wire::Vote {
-            signature: vec![1],
-            ..vote(&fixture)
-        }),
-    };
-    assert!(matches!(
-        service_executor
-            .consume_effects(vec![AdapterEffect::Broadcast(message)], &mut services),
-        Err(EffectExecutorError::Service(_))
-    ));
-    assert!(service_executor.status().fail_closed);
-    assert!(
-        services.fail_on.is_none(),
-        "failure injection was not consumed"
-    );
-
-    let mut runtime_executor = fixture.executor(EffectQueueConfig::default());
-    let mut runtime_services = fixture.services();
-    runtime_executor
-        .runtime
-        .steps
-        .push_back(Err("driver failed".to_owned()));
-    assert!(matches!(
-        runtime_executor.step(Instant::now(), &mut runtime_services),
-        Err(EffectExecutorError::Runtime(_))
-    ));
-
-    let mut body_executor = fixture.executor(EffectQueueConfig::default());
-    let mut body_services = fixture.services();
-    body_executor
-        .admit_local_proposal(
-            tag(0),
-            fixture.manifest.clone(),
-            fixture.body.clone(),
-            &mut body_services,
-        )
-        .expect("queue asynchronous body store");
-    let store_id = body_services.store_tasks[0].id();
-    assert!(matches!(
-        body_executor.body_service_failed(store_id, "fsync failed", &mut body_services,),
-        Err(EffectExecutorError::BodyStore(_))
-    ));
-
-    let mut status_executor = fixture.executor(EffectQueueConfig::default());
-    let mut status_services = fixture.services();
-    status_services.fail_on = Some("status");
-    assert!(matches!(
-        status_executor.consume_effects(Vec::new(), &mut status_services),
-        Err(EffectExecutorError::Service(_))
-    ));
-    assert!(status_executor.status().fail_closed);
-    assert!(
-        status_services.fail_on.is_none(),
-        "failure injection was not consumed"
-    );
-}
-
-#[test]
-fn proposal_fanout_retires_active_producer_only_after_service_acceptance() {
-    let fixture = Fixture::new();
-    let message = proposal(&fixture);
-
-    let mut failed = fixture.executor(EffectQueueConfig::default());
-    failed.runtime.active_view_producer_retained = true;
-    let mut failed_services = fixture.services();
-    failed_services.fail_on = Some("broadcast");
-    assert!(matches!(
-        failed.consume_effects(
-            vec![AdapterEffect::Broadcast(message.clone())],
-            &mut failed_services,
-        ),
-        Err(EffectExecutorError::Service(_))
-    ));
-    assert!(
-        failed.runtime.active_view_producer_retained,
-        "a rejected fanout must retain the exact producer fence"
-    );
-    assert!(failed.runtime.completed_proposal_fanouts.is_empty());
-    assert!(failed_services.broadcasts.is_empty());
-
-    let mut retained = fixture.executor(EffectQueueConfig::default());
-    retained.runtime.active_view_producer_retained = true;
-    let mut retained_services = fixture.services();
-    retained_services
-        .broadcast_dispositions
-        .push_back(ConsensusBroadcastDisposition::SourceRetained);
-    retained
-        .consume_effects(
-            vec![AdapterEffect::Broadcast(message.clone())],
-            &mut retained_services,
-        )
-        .expect("corridor pressure retains the Proposal source without failing closed");
-    assert!(
-        retained.runtime.active_view_producer_retained,
-        "a source-retained Proposal must keep the active producer fence"
-    );
-    assert!(retained.runtime.completed_proposal_fanouts.is_empty());
-    assert_eq!(retained_services.broadcast_attempts, vec![message.clone()]);
-    assert!(retained_services.broadcasts.is_empty());
-    assert!(retained.retained_effect_batch.is_none());
-    assert!(!retained.status().fail_closed);
-
-    retained
-        .consume_effects(
-            vec![AdapterEffect::Broadcast(message.clone())],
-            &mut retained_services,
-        )
-        .expect("periodic Proposal retransmission reaches exact service acceptance");
-    assert!(!retained.runtime.active_view_producer_retained);
-    assert_eq!(retained_services.broadcast_attempts.len(), 2);
-    assert_eq!(retained_services.broadcasts, vec![message.clone()]);
-    let [(round, ownership)] = retained.runtime.completed_proposal_fanouts.as_slice() else {
-        panic!("only the accepted Proposal occurrence may retire the producer")
-    };
-    assert_eq!(*round, fixture.manifest.round);
-    assert_ne!(ownership.owner().lifecycle_ordinal(), 0);
-
-    let mut accepted = fixture.executor(EffectQueueConfig::default());
-    accepted.runtime.active_view_producer_retained = true;
-    let mut accepted_services = fixture.services();
-    accepted
-        .consume_effects(
-            vec![AdapterEffect::Broadcast(message.clone())],
-            &mut accepted_services,
-        )
-        .expect("guarded Proposal fanout accepts the exact source owner");
-    assert!(!accepted.runtime.active_view_producer_retained);
-    assert_eq!(accepted_services.broadcasts, vec![message]);
-    let [(round, ownership)] = accepted.runtime.completed_proposal_fanouts.as_slice() else {
-        panic!("one accepted Proposal fanout must retire one active producer")
-    };
-    assert_eq!(*round, fixture.manifest.round);
-    assert_ne!(ownership.owner().lifecycle_ordinal(), 0);
-}
-
-#[test]
-fn source_retained_non_proposal_control_remains_retransmittable() {
-    let fixture = Fixture::new();
-    let control =
-        wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(vote(&fixture)));
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    services
-        .broadcast_dispositions
-        .push_back(ConsensusBroadcastDisposition::SourceRetained);
-
-    executor
-        .consume_effects(
-            vec![AdapterEffect::Broadcast(control.clone())],
-            &mut services,
-        )
-        .expect("corridor pressure is retryable for ordinary controls");
-    assert_eq!(services.broadcast_attempts, vec![control.clone()]);
-    assert!(services.broadcasts.is_empty());
-    assert!(executor.runtime.completed_proposal_fanouts.is_empty());
-    assert!(!executor.status().fail_closed);
-
-    executor
-        .consume_effects(
-            vec![AdapterEffect::Broadcast(control.clone())],
-            &mut services,
-        )
-        .expect("periodic control retransmission is accepted later");
-    assert_eq!(
-        services.broadcast_attempts,
-        vec![control.clone(), control.clone()]
-    );
-    assert_eq!(services.broadcasts, vec![control]);
-    assert!(executor.runtime.completed_proposal_fanouts.is_empty());
-    assert!(!executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0067, "mismatched_kura_completion_fails_closed_before_application_ack", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "23b4083c96fc2167c2311fea7200a8c8c0ceba73edc460cb3a643217a310c8ec", "219a64c7b66de86c5b24bbf81c4a52554c57b1c76b66f2b0ce03f9a1a0a11b0b" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .admit_local_proposal( tag(0), fixture.manifest.clone(), fixture.body.clone(), &mut services, ) .expect("local proposal"); complete_local_proposal_chain(&mut executor, &mut services); let commit = fixture.qc(wire::GlobalPhase::Commit); executor .consume_effects( vec![AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: commit.clone(), }], &mut services, ) .expect("begin apply"); let work_id = services.apply_tasks[0].id(); let mut artifact = wire::finality::V2FinalityArtifact::new( fixture.context.clone(), fixture.manifest.subject, commit, vec![vec![0x5D]; fixture.context.roster.len()], ); artifact.block_hash = HashOf::from_untyped_unchecked(Hash::new(b"wrong block")); let receipt = KuraV2CommitReceipt::for_test(&artifact); let completions_before = executor.runtime.completions.len(); assert!(matches!( executor.complete_application( DurableApplyCompletion::new(work_id, receipt, artifact), &mut services, ), Err(EffectExecutorError::InvalidApplyCompletion) )); assert_eq!(executor.runtime.completions.len(), completions_before); assert!(executor.status().fail_closed); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0068, "service_runtime_body_store_and_status_failures_close_executor", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "edd76959e7b6b0f26956306b18b6772ee9c1b91e327a666d37e40660bacbe5e9", "d30007b65b6bb101bb16271f15dc70b62a52ce9fc888526fa9df1644e131429b" => { let fixture = Fixture::new(); let mut service_executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); services.fail_on = Some("broadcast"); let message = wire::ConsensusMessageV2 { protocol_version: wire::PROTOCOL_VERSION, payload: wire::ConsensusMessageV2Payload::Vote(wire::Vote { signature: vec![1], ..vote(&fixture) }), }; assert!(matches!( service_executor.consume_effects(vec![AdapterEffect::Broadcast(message)], &mut services), Err(EffectExecutorError::Service(_)) )); assert!(service_executor.status().fail_closed); assert!( services.fail_on.is_none(), "failure injection was not consumed" ); let mut runtime_executor = fixture.executor(EffectQueueConfig::default()); let mut runtime_services = fixture.services(); runtime_executor .runtime .steps .push_back(Err("driver failed".to_owned())); assert!(matches!( runtime_executor.step(Instant::now(), &mut runtime_services), Err(EffectExecutorError::Runtime(_)) )); let mut body_executor = fixture.executor(EffectQueueConfig::default()); let mut body_services = fixture.services(); body_executor .admit_local_proposal( tag(0), fixture.manifest.clone(), fixture.body.clone(), &mut body_services, ) .expect("queue asynchronous body store"); let store_id = body_services.store_tasks[0].id(); assert!(matches!( body_executor.body_service_failed(store_id, "fsync failed", &mut body_services,), Err(EffectExecutorError::BodyStore(_)) )); let mut status_executor = fixture.executor(EffectQueueConfig::default()); let mut status_services = fixture.services(); status_services.fail_on = Some("status"); assert!(matches!( status_executor.consume_effects(Vec::new(), &mut status_services), Err(EffectExecutorError::Service(_)) )); assert!(status_executor.status().fail_closed); assert!( status_services.fail_on.is_none(), "failure injection was not consumed" ); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0069, "proposal_fanout_retires_active_producer_only_after_service_acceptance", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "35059edb84bb11a1e1f9c56027469be634cbb88c8cf9b367a9656f3461517fc2", "52165fe9c4a50d1ab88cc86f25c973508ce520ba3b284b619c3583d9fb19b22a" => { let fixture = Fixture::new(); let message = proposal(&fixture); let mut failed = fixture.executor(EffectQueueConfig::default()); failed.runtime.active_view_producer_retained = true; let mut failed_services = fixture.services(); failed_services.fail_on = Some("broadcast"); assert!(matches!( failed.consume_effects( vec![AdapterEffect::Broadcast(message.clone())], &mut failed_services, ), Err(EffectExecutorError::Service(_)) )); assert!( failed.runtime.active_view_producer_retained, "a rejected fanout must retain the exact producer fence" ); assert!(failed.runtime.completed_proposal_fanouts.is_empty()); assert!(failed_services.broadcasts.is_empty()); let mut retained = fixture.executor(EffectQueueConfig::default()); retained.runtime.active_view_producer_retained = true; let mut retained_services = fixture.services(); retained_services .broadcast_dispositions .push_back(ConsensusBroadcastDisposition::SourceRetained); retained .consume_effects( vec![AdapterEffect::Broadcast(message.clone())], &mut retained_services, ) .expect("corridor pressure retains the Proposal source without failing closed"); assert!( retained.runtime.active_view_producer_retained, "a source-retained Proposal must keep the active producer fence" ); assert!(retained.runtime.completed_proposal_fanouts.is_empty()); assert_eq!(retained_services.broadcast_attempts, vec![message.clone()]); assert!(retained_services.broadcasts.is_empty()); assert!(retained.retained_effect_batch.is_none()); assert!(!retained.status().fail_closed); retained .consume_effects( vec![AdapterEffect::Broadcast(message.clone())], &mut retained_services, ) .expect("periodic Proposal retransmission reaches exact service acceptance"); assert!(!retained.runtime.active_view_producer_retained); assert_eq!(retained_services.broadcast_attempts.len(), 2); assert_eq!(retained_services.broadcasts, vec![message.clone()]); let [(round, ownership)] = retained.runtime.completed_proposal_fanouts.as_slice() else { panic!("only the accepted Proposal occurrence may retire the producer") }; assert_eq!(*round, fixture.manifest.round); assert_ne!(ownership.owner().lifecycle_ordinal(), 0); let mut accepted = fixture.executor(EffectQueueConfig::default()); accepted.runtime.active_view_producer_retained = true; let mut accepted_services = fixture.services(); accepted .consume_effects( vec![AdapterEffect::Broadcast(message.clone())], &mut accepted_services, ) .expect("guarded Proposal fanout accepts the exact source owner"); assert!(!accepted.runtime.active_view_producer_retained); assert_eq!(accepted_services.broadcasts, vec![message]); let [(round, ownership)] = accepted.runtime.completed_proposal_fanouts.as_slice() else { panic!("one accepted Proposal fanout must retire one active producer") }; assert_eq!(*round, fixture.manifest.round); assert_ne!(ownership.owner().lifecycle_ordinal(), 0); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0070, "source_retained_non_proposal_control_remains_retransmittable", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8d337ff51522624bd7618a5077161a486ba5c125e59317e3f784b5f3151cd985", "2348a047d4ba8ba0066e88b42acb6af7da66fcf21e0a4c4df3e05dbc430fe095" => { let fixture = Fixture::new(); let control = wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::Vote(vote(&fixture))); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); services .broadcast_dispositions .push_back(ConsensusBroadcastDisposition::SourceRetained); executor .consume_effects( vec![AdapterEffect::Broadcast(control.clone())], &mut services, ) .expect("corridor pressure is retryable for ordinary controls"); assert_eq!(services.broadcast_attempts, vec![control.clone()]); assert!(services.broadcasts.is_empty()); assert!(executor.runtime.completed_proposal_fanouts.is_empty()); assert!(!executor.status().fail_closed); executor .consume_effects( vec![AdapterEffect::Broadcast(control.clone())], &mut services, ) .expect("periodic control retransmission is accepted later"); assert_eq!( services.broadcast_attempts, vec![control.clone(), control.clone()] ); assert_eq!(services.broadcasts, vec![control]); assert!(executor.runtime.completed_proposal_fanouts.is_empty()); assert!(!executor.status().fail_closed); });
 fn leader_wire_runtime_terminal_fixture(
     fixture: &Fixture,
     scheduler_ordinal: u128,
@@ -753,8 +31,8 @@ fn leader_wire_runtime_terminal_fixture(
         scheduler_ordinal,
         source_class: super::super::FairV2IngressLeaderWireSourceClass::Control,
     };
-    let owner = [u8::try_from(scheduler_ordinal)
-        .expect("leader-wire fixture ordinal fits one byte"); 32];
+    let owner =
+        [u8::try_from(scheduler_ordinal).expect("leader-wire fixture ordinal fits one byte"); 32];
     let capacity =
         super::super::serviced_candidate_store::LeaderWireLifecycleStoreGate::derived_capacity(
             fixture.context.roster.len(),
@@ -801,7 +79,6 @@ fn leader_wire_runtime_terminal_fixture(
         .expect("transfer leader-wire effect owner to runtime");
     (directory, LeaderWireRuntimeTerminal::Volatile(receipt))
 }
-
 #[test]
 fn effect_dispatch_consumes_leader_wire_terminal_created_while_batch_drains() {
     let fixture = Fixture::new();
@@ -836,60 +113,8 @@ fn effect_dispatch_consumes_leader_wire_terminal_created_while_batch_drains() {
         EffectExecutorStep::Idle
     );
 }
-
-#[test]
-fn lock_reconciliation_consumes_retirement_terminal_before_the_next_turn() {
-    let fixture = Fixture::new();
-    let (_directory, terminal) = leader_wire_runtime_terminal_fixture(&fixture, 96);
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    executor.runtime.leader_wire_terminal_after_lock = Some(terminal.clone());
-    let mut services = fixture.services();
-
-    executor
-        .reconcile_locked_body_for_recovery(
-            tag(fixture.manifest.round.view),
-            (fixture.manifest.round, fixture.manifest.subject),
-            &mut services,
-        )
-        .expect("lock retirement transfers its terminal in the same synchronous call");
-
-    assert_eq!(services.leader_wire_terminals, vec![terminal]);
-    assert!(executor.runtime.leader_wire_terminal_after_lock.is_none());
-    assert!(executor.runtime.leader_wire_terminal_batches.is_empty());
-    assert_eq!(
-        executor
-            .step(Instant::now(), &mut services)
-            .expect("the next scheduler turn cannot overtake a lock-retirement terminal"),
-        EffectExecutorStep::Idle
-    );
-}
-
-#[test]
-fn leader_wire_terminal_batch_attempts_every_owner_after_one_transfer_fails() {
-    let fixture = Fixture::new();
-    let (_first_directory, first) = leader_wire_runtime_terminal_fixture(&fixture, 95);
-    let (_second_directory, second) = leader_wire_runtime_terminal_fixture(&fixture, 96);
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    executor
-        .runtime
-        .leader_wire_terminal_batches
-        .push_back(vec![first, second.clone()]);
-    let mut services = fixture.services();
-    services.fail_on = Some("leader-wire-terminal");
-
-    assert!(
-        executor.consume_effects(Vec::new(), &mut services).is_err(),
-        "the first injected terminal-transfer failure must fail closed"
-    );
-    assert_eq!(
-        services.leader_wire_terminals,
-        vec![second],
-        "a failed first transfer cannot drop later independent runtime owners"
-    );
-    assert!(executor.runtime.leader_wire_terminal_batches.is_empty());
-    assert!(executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0071, "lock_reconciliation_consumes_retirement_terminal_before_the_next_turn", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "046f1cca37d3b22558b02ff9719bdaafcf7a8d0cf116322439bed3a08fd2c13a", "046c36ab99202a0a3c51c6df57be2d930c0b887ac1b5a5afca04b763f577c27e" => { let fixture = Fixture::new(); let (_directory, terminal) = leader_wire_runtime_terminal_fixture(&fixture, 96); let mut executor = fixture.executor(EffectQueueConfig::default()); executor.runtime.leader_wire_terminal_after_lock = Some(terminal.clone()); let mut services = fixture.services(); executor .reconcile_locked_body_for_recovery( tag(fixture.manifest.round.view), (fixture.manifest.round, fixture.manifest.subject), &mut services, ) .expect("lock retirement transfers its terminal in the same synchronous call"); assert_eq!(services.leader_wire_terminals, vec![terminal]); assert!(executor.runtime.leader_wire_terminal_after_lock.is_none()); assert!(executor.runtime.leader_wire_terminal_batches.is_empty()); assert_eq!( executor .step(Instant::now(), &mut services) .expect("the next scheduler turn cannot overtake a lock-retirement terminal"), EffectExecutorStep::Idle ); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0072, "leader_wire_terminal_batch_attempts_every_owner_after_one_transfer_fails", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "446357ae679aa83bbc3405491d01bb94e1f39979b72b798e09366197e5c9dbdd", "4bd280d260520b138c0afa6c1ee77a249e4b9e9ff46d334a437254b3fda0353f" => { let fixture = Fixture::new(); let (_first_directory, first) = leader_wire_runtime_terminal_fixture(&fixture, 95); let (_second_directory, second) = leader_wire_runtime_terminal_fixture(&fixture, 96); let mut executor = fixture.executor(EffectQueueConfig::default()); executor .runtime .leader_wire_terminal_batches .push_back(vec![first, second.clone()]); let mut services = fixture.services(); services.fail_on = Some("leader-wire-terminal"); assert!( executor.consume_effects(Vec::new(), &mut services).is_err(), "the first injected terminal-transfer failure must fail closed" ); assert_eq!( services.leader_wire_terminals, vec![second], "a failed first transfer cannot drop later independent runtime owners" ); assert!(executor.runtime.leader_wire_terminal_batches.is_empty()); assert!(executor.status().fail_closed); });
 #[test]
 fn retained_live_retry_consumes_decision_retirement_terminal_same_cycle() {
     let fixture = Fixture::new();
@@ -906,7 +131,6 @@ fn retained_live_retry_consumes_decision_retirement_terminal_same_cycle() {
         1
     );
     assert!(executor.retained_effect_batch.is_some());
-
     let commit = fixture.qc(wire::GlobalPhase::Commit);
     executor.runtime.decided_body = Some((
         commit.round,
@@ -915,7 +139,6 @@ fn retained_live_retry_consumes_decision_retirement_terminal_same_cycle() {
         commit.execution_commitment,
     ));
     executor.runtime.leader_wire_terminal_after_decision = Some(terminal.clone());
-
     assert_eq!(
         executor
             .step(Instant::now(), &mut services)
@@ -934,53 +157,7 @@ fn retained_live_retry_consumes_decision_retirement_terminal_same_cycle() {
     assert!(executor.pending_signatures.is_empty());
     assert!(!executor.status().fail_closed);
 }
-
-#[test]
-fn retained_drain_failure_transfers_decision_terminal_before_fail_close() {
-    let fixture = Fixture::new();
-    let (_directory, terminal) = leader_wire_runtime_terminal_fixture(&fixture, 100);
-    let mut executor = fixture.executor(EffectQueueConfig::new(1, 4, 1 << 20, 4));
-    let mut services = fixture.services();
-    assert_eq!(
-        executor
-            .consume_effects(
-                vec![timeout_sign(&fixture, 0), timeout_sign(&fixture, 1)],
-                &mut services,
-            )
-            .expect("retain the second timeout-sign effect at pending-work capacity"),
-        1
-    );
-    assert!(executor.retained_effect_batch.is_some());
-
-    let commit = fixture.qc(wire::GlobalPhase::Commit);
-    executor.runtime.decided_body = Some((
-        commit.round,
-        commit.proposal_round,
-        commit.subject,
-        commit.execution_commitment,
-    ));
-    executor.runtime.leader_wire_terminal_after_decision = Some(terminal.clone());
-    services.fail_on = Some("cancel-sign");
-
-    assert!(
-        executor.step(Instant::now(), &mut services).is_err(),
-        "the injected retained-suffix cancellation failure must fail closed"
-    );
-    assert_eq!(
-        services.leader_wire_terminals,
-        vec![terminal],
-        "the earlier Decision terminal must cross its gate before fail-close teardown"
-    );
-    assert!(
-        executor
-            .runtime
-            .leader_wire_terminal_after_decision
-            .is_none()
-    );
-    assert!(executor.runtime.leader_wire_terminal_batches.is_empty());
-    assert!(executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0073, "retained_drain_failure_transfers_decision_terminal_before_fail_close", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4ce8b2f52549981aaa5088085ca4cd09ce46c190a629da86f4d6ebcc39b0b31b", "50a4207d5f741205ac251e0bd181e724d8db1b79c302b32dbe18debd738b17ce" => { let fixture = Fixture::new(); let (_directory, terminal) = leader_wire_runtime_terminal_fixture(&fixture, 100); let mut executor = fixture.executor(EffectQueueConfig::new(1, 4, 1 << 20, 4)); let mut services = fixture.services(); assert_eq!( executor .consume_effects( vec![timeout_sign(&fixture, 0), timeout_sign(&fixture, 1)], &mut services, ) .expect("retain the second timeout-sign effect at pending-work capacity"), 1 ); assert!(executor.retained_effect_batch.is_some()); let commit = fixture.qc(wire::GlobalPhase::Commit); executor.runtime.decided_body = Some(( commit.round, commit.proposal_round, commit.subject, commit.execution_commitment, )); executor.runtime.leader_wire_terminal_after_decision = Some(terminal.clone()); services.fail_on = Some("cancel-sign"); assert!( executor.step(Instant::now(), &mut services).is_err(), "the injected retained-suffix cancellation failure must fail closed" ); assert_eq!( services.leader_wire_terminals, vec![terminal], "the earlier Decision terminal must cross its gate before fail-close teardown" ); assert!( executor .runtime .leader_wire_terminal_after_decision .is_none() ); assert!(executor.runtime.leader_wire_terminal_batches.is_empty()); assert!(executor.status().fail_closed); });
 #[test]
 fn retained_recovery_retry_consumes_decision_retirement_terminal_same_cycle() {
     let fixture = Fixture::new();
@@ -1002,7 +179,6 @@ fn retained_recovery_retry_consumes_decision_retirement_terminal_same_cycle() {
         1
     );
     assert!(executor.retained_effect_batch.is_some());
-
     let durable = DurableBodyReceipt::for_test(
         fixture.context.id(),
         fixture.manifest.round,
@@ -1021,7 +197,6 @@ fn retained_recovery_retry_consumes_decision_retirement_terminal_same_cycle() {
         commit.execution_commitment,
     ));
     executor.runtime.leader_wire_terminal_after_decision = Some(terminal.clone());
-
     assert_eq!(
         executor
             .step_pending_tip_recovery(Instant::now(), &mut services)
@@ -1044,7 +219,6 @@ fn retained_recovery_retry_consumes_decision_retirement_terminal_same_cycle() {
     );
     assert!(!executor.status().fail_closed);
 }
-
 #[test]
 fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
     let fixture = Fixture::new();
@@ -1085,7 +259,6 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
         ),
         Err(EffectTransportError::BodyMismatch(_))
     ));
-
     let prepare = fixture.qc(wire::GlobalPhase::Prepare);
     let sources = certified_sources(&fixture, &prepare);
     executor
@@ -1119,7 +292,6 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
     )
     .payload()
     .to_vec();
-
     let responder = fixture.context.roster[0].validator.clone();
     let (_leader_wire_directory, leader_wire_ingress, leader_wire_gate, ingress_ownership) =
         certified_response_runtime_ingress_ownership(&fixture, &response, responder.clone());
@@ -1186,8 +358,7 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
     );
     assert!(!executor.status().fail_closed);
 
-    executor.config.max_ready_body_bytes =
-        u64::try_from(fixture.body.len()).expect("body length");
+    executor.config.max_ready_body_bytes = u64::try_from(fixture.body.len()).expect("body length");
     services.retry_certified_fetch_once = true;
     assert_eq!(
         executor.retry_retained_certified_body_response(&mut services),
@@ -1230,7 +401,6 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
         "typed retry must preserve the exact runtime identity",
     );
     assert!(!executor.status().fail_closed);
-
     let mut timeout = timeout_at_view(&fixture, 0);
     timeout.groups[0].highest_prepare_qc = Some(prepare.clone());
     executor.runtime.round_tag = Some(tag(1));
@@ -1272,7 +442,6 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
         "EnterView cannot remint the retained leader-wire ticket",
     );
     assert!(!executor.status().fail_closed);
-
     assert_eq!(
         executor
             .retry_retained_certified_body_response(&mut services)
@@ -1327,7 +496,6 @@ fn ready_body_backpressure_retains_exact_ingress_until_capacity_retry() {
     assert_eq!(services.completed_certified_fetches, vec![fetch_task.id()]);
     assert!(!executor.status().fail_closed);
 }
-
 #[test]
 fn tc_retires_unprotected_retryable_body_token_before_the_next_fetch() {
     let fixture = Fixture::new();
@@ -1378,7 +546,6 @@ fn tc_retires_unprotected_retryable_body_token_before_the_next_fetch() {
             .map(BodyAvailableReservation::tag),
         Some(tag(0)),
     );
-
     let timeout = timeout_at_view(&fixture, 0);
     executor.runtime.round_tag = Some(tag(1));
     executor
@@ -1403,7 +570,6 @@ fn tc_retires_unprotected_retryable_body_token_before_the_next_fetch() {
         "retiring the fetch must release its unpublished Completion owner",
     );
     assert!(executor.runtime.completions.is_empty());
-
     assert!(matches!(
         executor.retry_retained_certified_body_response(&mut services),
         Err(EffectTransportError::Authentication(
@@ -1411,7 +577,6 @@ fn tc_retires_unprotected_retryable_body_token_before_the_next_fetch() {
         ))
     ));
     assert!(!executor.has_retained_certified_body_response());
-
     let (subject_b, body_b) = distinct_body(&fixture);
     let manifest_b = canonical_payload_manifest(
         &fixture.context,
@@ -1454,242 +619,9 @@ fn tc_retires_unprotected_retryable_body_token_before_the_next_fetch() {
     ));
     assert!(!executor.status().fail_closed);
 }
-
-#[test]
-fn body_fetch_authority_upgrades_monotonically_in_both_orders() {
-    let fixture = Fixture::new();
-    let prepare = fixture.qc(wire::GlobalPhase::Prepare);
-    let sources = certified_sources(&fixture, &prepare);
-
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: Vec::new(),
-                certificate: None,
-            }],
-            &mut services,
-        )
-        .expect("proposal starts ordinary acquisition");
-    let work_id = services.fetch_tasks[0].id();
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: sources.clone(),
-                certificate: Some(prepare.clone()),
-            }],
-            &mut services,
-        )
-        .expect("PrepareQC adds certified authority");
-    let upgraded = services.fetch_tasks.last().expect("upgraded task");
-    assert_eq!(upgraded.id(), work_id);
-    assert_eq!(upgraded.manifest(), Some(&fixture.manifest));
-    assert_eq!(
-        upgraded
-            .certified_request()
-            .map(|request| &request.certificate),
-        Some(&prepare)
-    );
-    assert_eq!(executor.pending_fetches.len(), 1);
-    assert_eq!(executor.outstanding_requests.len(), 1);
-
-    let first_request = upgraded
-        .certified_request()
-        .expect("first certified authority")
-        .clone();
-    let commit = fixture.qc(wire::GlobalPhase::Commit);
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: sources.clone(),
-                certificate: Some(commit),
-            }],
-            &mut services,
-        )
-        .expect("later same-subject QC retransmits first authority");
-    assert_eq!(
-        services
-            .fetch_tasks
-            .last()
-            .and_then(BodyFetchTask::certified_request),
-        Some(&first_request)
-    );
-    assert_eq!(executor.outstanding_requests.len(), 1);
-
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: None,
-                certified_sources: sources.clone(),
-                certificate: Some(prepare.clone()),
-            }],
-            &mut services,
-        )
-        .expect("PrepareQC starts certified acquisition");
-    let work_id = services.fetch_tasks[0].id();
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: sources,
-                certificate: Some(prepare.clone()),
-            }],
-            &mut services,
-        )
-        .expect("proposal adds manifest authority");
-    let upgraded = services.fetch_tasks.last().expect("upgraded task");
-    assert_eq!(upgraded.id(), work_id);
-    assert_eq!(upgraded.manifest(), Some(&fixture.manifest));
-    assert_eq!(
-        upgraded
-            .certified_request()
-            .map(|request| &request.certificate),
-        Some(&prepare)
-    );
-    assert_eq!(executor.pending_fetches.len(), 1);
-    assert_eq!(executor.outstanding_requests.len(), 1);
-}
-
-#[test]
-fn hybrid_reconstruction_wins_and_retires_certified_request() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    let prepare = fixture.qc(wire::GlobalPhase::Prepare);
-    let sources = certified_sources(&fixture, &prepare);
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: sources,
-                certificate: Some(prepare),
-            }],
-            &mut services,
-        )
-        .expect("start hybrid acquisition");
-    let task = services.fetch_tasks[0].clone();
-
-    assert_eq!(
-        executor
-            .complete_body_reconstruction(
-                &task,
-                fixture.manifest.clone(),
-                fixture.body.clone(),
-                &mut services,
-            )
-            .expect("authenticated reconstruction wins"),
-        CompletionDisposition::Accepted
-    );
-    assert!(executor.pending_fetches.is_empty());
-    assert!(executor.certified_work.is_empty());
-    assert!(executor.outstanding_requests.is_empty());
-    assert!(services.completed_certified_fetches.is_empty());
-}
-
-#[test]
-fn authenticated_genesis_satisfies_later_view_fetch_through_normal_body_pipeline() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .install_authenticated_genesis_body(&fixture.block)
-        .expect("retain authenticated staged genesis");
-
-    let manifest = manifest_at_view(&fixture, 5);
-    let round = manifest.round;
-    let subject = manifest.subject;
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(5),
-                round,
-                subject,
-                manifest: Some(manifest.clone()),
-                certified_sources: Vec::new(),
-                certificate: None,
-            }],
-            &mut services,
-        )
-        .expect("derive the later-view manifest from authenticated genesis");
-
-    assert!(services.fetch_tasks.is_empty());
-    assert!(executor.pending_fetches.is_empty());
-    assert_eq!(executor.ready_bodies.len(), 1);
-    assert_eq!(executor.ready_bodies[&(round, subject)].manifest, manifest);
-    assert_eq!(
-        executor.ready_bodies[&(round, subject)].bytes.as_ref(),
-        fixture.body.as_slice()
-    );
-    assert!(executor.durable_bodies.is_empty());
-    assert!(executor.validated_bodies.is_empty());
-    assert_eq!(
-        executor.runtime.completions,
-        vec![RuntimeCompletion::BodyAvailable(tag(5), manifest.clone())]
-    );
-
-    executor
-        .consume_effects(
-            vec![AdapterEffect::StoreBody {
-                tag: tag(5),
-                round,
-                subject,
-            }],
-            &mut services,
-        )
-        .expect("enter the ordinary durable-store stage");
-    assert_eq!(services.store_tasks.len(), 1);
-    assert_eq!(services.store_tasks[0].manifest(), &manifest);
-    assert_eq!(
-        services.store_tasks[0].canonical_wire(),
-        fixture.body.as_slice()
-    );
-    let store_id = services.store_tasks[0].id();
-    let store_completion = services.execute_store(store_id);
-    executor
-        .complete_body_store(store_completion, &mut services)
-        .expect("complete the current-round durable store");
-    assert_eq!(executor.durable_bodies[&(round, subject)].round(), round);
-
-    executor
-        .consume_effects(
-            vec![AdapterEffect::ValidateBody {
-                tag: tag(5),
-                round,
-                subject,
-            }],
-            &mut services,
-        )
-        .expect("enter ordinary deterministic validation");
-    assert_eq!(services.validation_tasks.len(), 1);
-    assert_eq!(services.validation_tasks[0].round(), round);
-    assert_eq!(services.validation_tasks[0].subject(), subject);
-    assert!(executor.validated_bodies.is_empty());
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0074, "body_fetch_authority_upgrades_monotonically_in_both_orders", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f761d232a182075ed74762038cce6f8e972a9bcd0aff26787b40bc68845bad8c", "89eca8c4edcd01fab5dd8b43db40dc870eebd10671477e007eb8e4a87c582160" => { let fixture = Fixture::new(); let prepare = fixture.qc(wire::GlobalPhase::Prepare); let sources = certified_sources(&fixture, &prepare); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: Vec::new(), certificate: None, }], &mut services, ) .expect("proposal starts ordinary acquisition"); let work_id = services.fetch_tasks[0].id(); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: sources.clone(), certificate: Some(prepare.clone()), }], &mut services, ) .expect("PrepareQC adds certified authority"); let upgraded = services.fetch_tasks.last().expect("upgraded task"); assert_eq!(upgraded.id(), work_id); assert_eq!(upgraded.manifest(), Some(&fixture.manifest)); assert_eq!( upgraded .certified_request() .map(|request| &request.certificate), Some(&prepare) ); assert_eq!(executor.pending_fetches.len(), 1); assert_eq!(executor.outstanding_requests.len(), 1); let first_request = upgraded .certified_request() .expect("first certified authority") .clone(); let commit = fixture.qc(wire::GlobalPhase::Commit); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: sources.clone(), certificate: Some(commit), }], &mut services, ) .expect("later same-subject QC retransmits first authority"); assert_eq!( services .fetch_tasks .last() .and_then(BodyFetchTask::certified_request), Some(&first_request) ); assert_eq!(executor.outstanding_requests.len(), 1); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: None, certified_sources: sources.clone(), certificate: Some(prepare.clone()), }], &mut services, ) .expect("PrepareQC starts certified acquisition"); let work_id = services.fetch_tasks[0].id(); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: sources, certificate: Some(prepare.clone()), }], &mut services, ) .expect("proposal adds manifest authority"); let upgraded = services.fetch_tasks.last().expect("upgraded task"); assert_eq!(upgraded.id(), work_id); assert_eq!(upgraded.manifest(), Some(&fixture.manifest)); assert_eq!( upgraded .certified_request() .map(|request| &request.certificate), Some(&prepare) ); assert_eq!(executor.pending_fetches.len(), 1); assert_eq!(executor.outstanding_requests.len(), 1); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0075, "hybrid_reconstruction_wins_and_retires_certified_request", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3fbe162766f75280f3ee6daf679433afe81ca8c1920297850f650c3eb86d8484", "9e38588f34a68e312c546a77a4ee4d133aaae70fa10e42e55f9328fd42c355e3" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); let prepare = fixture.qc(wire::GlobalPhase::Prepare); let sources = certified_sources(&fixture, &prepare); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: sources, certificate: Some(prepare), }], &mut services, ) .expect("start hybrid acquisition"); let task = services.fetch_tasks[0].clone(); assert_eq!( executor .complete_body_reconstruction( &task, fixture.manifest.clone(), fixture.body.clone(), &mut services, ) .expect("authenticated reconstruction wins"), CompletionDisposition::Accepted ); assert!(executor.pending_fetches.is_empty()); assert!(executor.certified_work.is_empty()); assert!(executor.outstanding_requests.is_empty()); assert!(services.completed_certified_fetches.is_empty()); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0076, "authenticated_genesis_satisfies_later_view_fetch_through_normal_body_pipeline", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a9e4912d35156484569c7c57a809d1147347410ae6f6d189121b12c17683cd63", "14206150a5c01f0630f1d32da7d499319ec03df736e36914cc5c1b58540f12da" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .install_authenticated_genesis_body(&fixture.block) .expect("retain authenticated staged genesis"); let manifest = manifest_at_view(&fixture, 5); let round = manifest.round; let subject = manifest.subject; executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(5), round, subject, manifest: Some(manifest.clone()), certified_sources: Vec::new(), certificate: None, }], &mut services, ) .expect("derive the later-view manifest from authenticated genesis"); assert!(services.fetch_tasks.is_empty()); assert!(executor.pending_fetches.is_empty()); assert_eq!(executor.ready_bodies.len(), 1); assert_eq!(executor.ready_bodies[&(round, subject)].manifest, manifest); assert_eq!( executor.ready_bodies[&(round, subject)].bytes.as_ref(), fixture.body.as_slice() ); assert!(executor.durable_bodies.is_empty()); assert!(executor.validated_bodies.is_empty()); assert_eq!( executor.runtime.completions, vec![RuntimeCompletion::BodyAvailable(tag(5), manifest.clone())] ); executor .consume_effects( vec![AdapterEffect::StoreBody { tag: tag(5), round, subject, }], &mut services, ) .expect("enter the ordinary durable-store stage"); assert_eq!(services.store_tasks.len(), 1); assert_eq!(services.store_tasks[0].manifest(), &manifest); assert_eq!( services.store_tasks[0].canonical_wire(), fixture.body.as_slice() ); let store_id = services.store_tasks[0].id(); let store_completion = services.execute_store(store_id); executor .complete_body_store(store_completion, &mut services) .expect("complete the current-round durable store"); assert_eq!(executor.durable_bodies[&(round, subject)].round(), round); executor .consume_effects( vec![AdapterEffect::ValidateBody { tag: tag(5), round, subject, }], &mut services, ) .expect("enter ordinary deterministic validation"); assert_eq!(services.validation_tasks.len(), 1); assert_eq!(services.validation_tasks[0].round(), round); assert_eq!(services.validation_tasks[0].subject(), subject); assert!(executor.validated_bodies.is_empty()); });
 #[test]
 fn authenticated_genesis_satisfies_manifestless_certified_decision_fetch_locally() {
     let fixture = Fixture::new();
@@ -1698,7 +630,6 @@ fn authenticated_genesis_satisfies_manifestless_certified_decision_fetch_locally
     executor
         .install_authenticated_genesis_body(&fixture.block)
         .expect("retain authenticated staged genesis");
-
     let certificate = fixture.qc(wire::GlobalPhase::Commit);
     let sources = certified_sources(&fixture, &certificate);
     executor
@@ -1714,7 +645,6 @@ fn authenticated_genesis_satisfies_manifestless_certified_decision_fetch_locally
             &mut services,
         )
         .expect("consume certified Decision from authenticated local genesis");
-
     assert!(services.fetch_tasks.is_empty());
     assert!(executor.pending_fetches.is_empty());
     assert!(executor.certified_work.is_empty());
@@ -1731,154 +661,9 @@ fn authenticated_genesis_satisfies_manifestless_certified_decision_fetch_locally
         )]
     );
 }
-
-#[test]
-fn authenticated_genesis_cache_does_not_satisfy_a_different_subject() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .install_authenticated_genesis_body(&fixture.block)
-        .expect("retain authenticated staged genesis");
-
-    let proposal_round = round(&fixture.context, 4);
-    let (subject, body) = distinct_body(&fixture);
-    let manifest = canonical_payload_manifest(&fixture.context, proposal_round, subject, &body);
-    executor
-        .consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(4),
-                round: proposal_round,
-                subject,
-                manifest: Some(manifest.clone()),
-                certified_sources: Vec::new(),
-                certificate: None,
-            }],
-            &mut services,
-        )
-        .expect("unrelated proposal uses network acquisition");
-
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert_eq!(services.fetch_tasks[0].manifest(), Some(&manifest));
-    assert_eq!(executor.pending_fetches.len(), 1);
-    assert!(executor.ready_bodies.is_empty());
-    assert!(executor.runtime.completions.is_empty());
-}
-
-#[test]
-fn retained_exact_body_pipeline_prevents_reacquisition_at_every_stage() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    let fetch = AdapterEffect::FetchBody {
-        tag: tag(0),
-        round: fixture.manifest.round,
-        subject: fixture.manifest.subject,
-        manifest: Some(fixture.manifest.clone()),
-        certified_sources: Vec::new(),
-        certificate: None,
-    };
-    executor
-        .consume_effects(vec![fetch.clone()], &mut services)
-        .expect("start one exact acquisition");
-    let task = services.fetch_tasks[0].clone();
-    executor
-        .complete_body_reconstruction(
-            &task,
-            fixture.manifest.clone(),
-            fixture.body.clone(),
-            &mut services,
-        )
-        .expect("retain reconstructed body");
-    assert_eq!(executor.runtime.queued_commands(), 1);
-
-    executor
-        .consume_effects(vec![fetch.clone()], &mut services)
-        .expect("ready body makes FetchBody idempotent");
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert!(executor.pending_fetches.is_empty());
-    assert_eq!(executor.ready_bodies.len(), 1);
-    assert_eq!(executor.runtime.queued_commands(), 1);
-
-    executor
-        .consume_effects(
-            vec![AdapterEffect::StoreBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-            }],
-            &mut services,
-        )
-        .expect("advance body into exact store ownership");
-    executor
-        .consume_effects(vec![fetch.clone()], &mut services)
-        .expect("pending store makes FetchBody idempotent");
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert_eq!(executor.pending_stores.len(), 1);
-    assert_eq!(executor.runtime.queued_commands(), 1);
-
-    let store_id = services.store_tasks[0].id();
-    let completion = services.execute_store(store_id);
-    executor
-        .complete_body_store(completion, &mut services)
-        .expect("advance body into durable ownership");
-    assert_eq!(executor.runtime.queued_commands(), 2);
-    executor
-        .consume_effects(vec![fetch], &mut services)
-        .expect("durable receipt makes FetchBody idempotent");
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert!(executor.pending_fetches.is_empty());
-    assert_eq!(executor.durable_bodies.len(), 1);
-    assert_eq!(executor.runtime.queued_commands(), 2);
-
-    let mut conflicting_manifest = fixture.manifest.clone();
-    conflicting_manifest.payload_size_bytes = conflicting_manifest
-        .payload_size_bytes
-        .checked_add(1)
-        .expect("small fixture body");
-    let conflicting_result = executor.consume_effects(
-        vec![AdapterEffect::FetchBody {
-            tag: tag(0),
-            round: fixture.manifest.round,
-            subject: fixture.manifest.subject,
-            manifest: Some(conflicting_manifest),
-            certified_sources: Vec::new(),
-            certificate: None,
-        }],
-        &mut services,
-    );
-    assert!(
-        matches!(conflicting_result, Err(EffectExecutorError::Contract(_))),
-        "conflicting retained manifest must fail closed: {conflicting_result:?}"
-    );
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert!(executor.status().fail_closed);
-}
-
-#[test]
-fn uncertified_fetch_rejects_spurious_certified_sources() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-
-    assert!(matches!(
-        executor.consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: tag(0),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: vec![fixture.context.roster[0].validator.clone()],
-                certificate: None,
-            }],
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(_))
-    ));
-    assert!(services.fetch_tasks.is_empty());
-    assert!(executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0077, "authenticated_genesis_cache_does_not_satisfy_a_different_subject", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c71255774683d02e216ec02cfba34468a024cf03529668b575a9867577c518cb", "3ce8263a705dc39e068fcd7b339b84603847f8dd97f6bd6e227cadfad6e0a51e" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .install_authenticated_genesis_body(&fixture.block) .expect("retain authenticated staged genesis"); let proposal_round = round(&fixture.context, 4); let (subject, body) = distinct_body(&fixture); let manifest = canonical_payload_manifest(&fixture.context, proposal_round, subject, &body); executor .consume_effects( vec![AdapterEffect::FetchBody { tag: tag(4), round: proposal_round, subject, manifest: Some(manifest.clone()), certified_sources: Vec::new(), certificate: None, }], &mut services, ) .expect("unrelated proposal uses network acquisition"); assert_eq!(services.fetch_tasks.len(), 1); assert_eq!(services.fetch_tasks[0].manifest(), Some(&manifest)); assert_eq!(executor.pending_fetches.len(), 1); assert!(executor.ready_bodies.is_empty()); assert!(executor.runtime.completions.is_empty()); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0078, "retained_exact_body_pipeline_prevents_reacquisition_at_every_stage", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6aa3d10c3b012afd7b801f871470fccfdc8a57b5f892155f48f859fa27e336f2", "f012c5aad9aaa5c15994908b97670b737313761a29a2057a1263b5d6fc7f6910" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); let fetch = AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: Vec::new(), certificate: None, }; executor .consume_effects(vec![fetch.clone()], &mut services) .expect("start one exact acquisition"); let task = services.fetch_tasks[0].clone(); executor .complete_body_reconstruction( &task, fixture.manifest.clone(), fixture.body.clone(), &mut services, ) .expect("retain reconstructed body"); assert_eq!(executor.runtime.queued_commands(), 1); executor .consume_effects(vec![fetch.clone()], &mut services) .expect("ready body makes FetchBody idempotent"); assert_eq!(services.fetch_tasks.len(), 1); assert!(executor.pending_fetches.is_empty()); assert_eq!(executor.ready_bodies.len(), 1); assert_eq!(executor.runtime.queued_commands(), 1); executor .consume_effects( vec![AdapterEffect::StoreBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, }], &mut services, ) .expect("advance body into exact store ownership"); executor .consume_effects(vec![fetch.clone()], &mut services) .expect("pending store makes FetchBody idempotent"); assert_eq!(services.fetch_tasks.len(), 1); assert_eq!(executor.pending_stores.len(), 1); assert_eq!(executor.runtime.queued_commands(), 1); let store_id = services.store_tasks[0].id(); let completion = services.execute_store(store_id); executor .complete_body_store(completion, &mut services) .expect("advance body into durable ownership"); assert_eq!(executor.runtime.queued_commands(), 2); executor .consume_effects(vec![fetch], &mut services) .expect("durable receipt makes FetchBody idempotent"); assert_eq!(services.fetch_tasks.len(), 1); assert!(executor.pending_fetches.is_empty()); assert_eq!(executor.durable_bodies.len(), 1); assert_eq!(executor.runtime.queued_commands(), 2); let mut conflicting_manifest = fixture.manifest.clone(); conflicting_manifest.payload_size_bytes = conflicting_manifest .payload_size_bytes .checked_add(1) .expect("small fixture body"); let conflicting_result = executor.consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(conflicting_manifest), certified_sources: Vec::new(), certificate: None, }], &mut services, ); assert!( matches!(conflicting_result, Err(EffectExecutorError::Contract(_))), "conflicting retained manifest must fail closed: {conflicting_result:?}" ); assert_eq!(services.fetch_tasks.len(), 1); assert!(executor.status().fail_closed); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0079, "uncertified_fetch_rejects_spurious_certified_sources", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "58635f306ea2e966cc70dad49575d8c3ed8cdcd4a7c425152590a9b318ac88d8", "301060c1eac33e171e44292d2a11b889282d093462240b691998e4a6bfd08693" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); assert!(matches!( executor.consume_effects( vec![AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: vec![fixture.context.roster[0].validator.clone()], certificate: None, }], &mut services, ), Err(EffectExecutorError::Contract(_)) )); assert!(services.fetch_tasks.is_empty()); assert!(executor.status().fail_closed); });
 #[test]
 fn fetch_retransmissions_reuse_one_work_slot_and_one_signed_request() {
     let fixture = Fixture::new();
@@ -1943,41 +728,7 @@ fn fetch_retransmissions_reuse_one_work_slot_and_one_signed_request() {
     assert_eq!(executor.status().effect_dispatch_queue.depth, 0);
     assert!(executor.retained_effect_batch.is_none());
 }
-
-#[test]
-fn conflicting_fetch_retransmission_fails_closed() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    let effect = AdapterEffect::FetchBody {
-        tag: tag(0),
-        round: fixture.manifest.round,
-        subject: fixture.manifest.subject,
-        manifest: Some(fixture.manifest.clone()),
-        certified_sources: Vec::new(),
-        certificate: None,
-    };
-    executor
-        .consume_effects(vec![effect], &mut services)
-        .expect("first fetch");
-    assert!(matches!(
-        executor.consume_effects(
-            vec![AdapterEffect::FetchBody {
-                tag: EventTag::new(1, 0, Generation::new(8)),
-                round: fixture.manifest.round,
-                subject: fixture.manifest.subject,
-                manifest: Some(fixture.manifest.clone()),
-                certified_sources: Vec::new(),
-                certificate: None,
-            }],
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(_))
-    ));
-    assert_eq!(services.fetch_tasks.len(), 1);
-    assert!(executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0080, "conflicting_fetch_retransmission_fails_closed", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ab05773a60c7c80fc2041d560df514984fa17cc7ff8f751471b19651742ed203", "561dc4a20439ead3f28183b606e99e3f53669724f272f8e9e2a5d343a153fbb7" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); let effect = AdapterEffect::FetchBody { tag: tag(0), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: Vec::new(), certificate: None, }; executor .consume_effects(vec![effect], &mut services) .expect("first fetch"); assert!(matches!( executor.consume_effects( vec![AdapterEffect::FetchBody { tag: EventTag::new(1, 0, Generation::new(8)), round: fixture.manifest.round, subject: fixture.manifest.subject, manifest: Some(fixture.manifest.clone()), certified_sources: Vec::new(), certificate: None, }], &mut services, ), Err(EffectExecutorError::Contract(_)) )); assert_eq!(services.fetch_tasks.len(), 1); assert!(executor.status().fail_closed); });
 #[test]
 fn apply_retransmissions_reuse_one_work_slot() {
     let fixture = Fixture::new();
@@ -2021,7 +772,6 @@ fn apply_retransmissions_reuse_one_work_slot() {
         lifecycle_ordinal_before + 1,
         "eight retries retain the first immutable Apply owner"
     );
-
     let mut alternate_evidence = fixture.qc(wire::GlobalPhase::Commit);
     alternate_evidence.aggregate_signature = vec![2];
     executor
@@ -2037,16 +787,14 @@ fn apply_retransmissions_reuse_one_work_slot() {
     assert_eq!(services.apply_tasks.len(), 9);
     assert_eq!(services.apply_tasks[8].certificate(), &certificate);
     assert!(!executor.status().fail_closed);
-
     let mut conflicting = fixture.qc(wire::GlobalPhase::Commit);
-    conflicting.execution_commitment =
-        wire::ExecutionCommitment::without_topups_or_merge_carrier(
-            Hash::new(b"conflicting terminal parent state"),
-            Hash::new(b"conflicting terminal post state"),
-            Hash::new(b"conflicting terminal ordinary writes"),
-            1,
-            Hash::new(b"conflicting terminal executed block"),
-        );
+    conflicting.execution_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier(
+        Hash::new(b"conflicting terminal parent state"),
+        Hash::new(b"conflicting terminal post state"),
+        Hash::new(b"conflicting terminal ordinary writes"),
+        1,
+        Hash::new(b"conflicting terminal executed block"),
+    );
     executor.runtime.effect_owners.clear();
     assert!(matches!(
         executor.consume_effects(
@@ -2063,121 +811,7 @@ fn apply_retransmissions_reuse_one_work_slot() {
     assert_eq!(services.apply_tasks.len(), 9);
     assert!(executor.status().fail_closed);
 }
-
-#[test]
-fn apply_retransmission_after_durable_finality_does_not_schedule_a_second_write() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    executor
-        .admit_local_proposal(
-            tag(0),
-            fixture.manifest.clone(),
-            fixture.body.clone(),
-            &mut services,
-        )
-        .expect("local proposal");
-    complete_local_proposal_chain(&mut executor, &mut services);
-    let certificate = fixture.qc(wire::GlobalPhase::Commit);
-    let effect = AdapterEffect::Apply {
-        tag: tag(0),
-        subject: fixture.manifest.subject,
-        certificate: certificate.clone(),
-    };
-    executor
-        .consume_effects(vec![effect.clone()], &mut services)
-        .expect("begin application");
-    let work_id = services.apply_tasks[0].id();
-    let artifact = wire::finality::V2FinalityArtifact::new(
-        fixture.context.clone(),
-        fixture.manifest.subject,
-        certificate.clone(),
-        vec![vec![0x5C]; fixture.context.roster.len()],
-    );
-    let receipt = KuraV2CommitReceipt::for_test(&artifact);
-    executor
-        .complete_application(
-            DurableApplyCompletion::new(work_id, receipt, artifact.clone()),
-            &mut services,
-        )
-        .expect("durable application");
-    assert!(executor.pending_applications.is_empty());
-    assert_eq!(services.apply_tasks.len(), 1);
-    let completions_before = executor.runtime.completions.clone();
-
-    // Keep ApplicationCompleted queued in the fake runtime and reproduce
-    // the production timer/CommitQC race which rediscovered Apply first.
-    // The runtime retains its authoritative incarnation after finality;
-    // the durable completion itself remains the exact retry tombstone.
-    for _ in 0..8 {
-        executor
-            .consume_effects(vec![effect.clone()], &mut services)
-            .expect("coalesce post-finality Apply retransmission");
-    }
-
-    assert!(executor.pending_applications.is_empty());
-    assert_eq!(services.apply_tasks.len(), 1);
-    assert_eq!(executor.runtime.completions, completions_before);
-    assert_eq!(
-        executor.durable_finality().expect("durable finality").1,
-        &artifact
-    );
-    assert!(!executor.status().fail_closed);
-
-    assert!(matches!(
-        executor.begin_apply(
-            tag(1),
-            fixture.manifest.subject,
-            certificate,
-            RuntimeEffectOwnership::fresh_for_test(tag(1), u128::MAX - 1),
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(reason))
-            if reason == "conflicting Apply retransmission after durable finality"
-    ));
-    assert!(!executor.status().fail_closed);
-
-    let mut alternate_evidence = fixture.qc(wire::GlobalPhase::Commit);
-    alternate_evidence.aggregate_signature = vec![2];
-    executor
-        .consume_effects(
-            vec![AdapterEffect::Apply {
-                tag: tag(0),
-                subject: fixture.manifest.subject,
-                certificate: alternate_evidence,
-            }],
-            &mut services,
-        )
-        .expect("coalesce alternate evidence for the durable committed decision");
-    assert_eq!(services.apply_tasks.len(), 1);
-    assert!(!executor.status().fail_closed);
-
-    let mut conflicting = fixture.qc(wire::GlobalPhase::Commit);
-    conflicting.execution_commitment =
-        wire::ExecutionCommitment::without_topups_or_merge_carrier(
-            Hash::new(b"conflicting terminal parent state"),
-            Hash::new(b"conflicting terminal post state"),
-            Hash::new(b"conflicting terminal ordinary writes"),
-            1,
-            Hash::new(b"conflicting terminal executed block"),
-        );
-    executor.runtime.effect_owners.clear();
-    assert!(matches!(
-        executor.consume_effects(
-            vec![AdapterEffect::Apply {
-                tag: tag(0),
-                subject: fixture.manifest.subject,
-                certificate: conflicting,
-            }],
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(reason))
-            if reason.contains("conflicting Apply retransmission after durable finality")
-    ));
-    assert_eq!(services.apply_tasks.len(), 1);
-    assert!(executor.status().fail_closed);
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0081, "apply_retransmission_after_durable_finality_does_not_schedule_a_second_write", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3fea30dabcdf7443e03fea7be0a3b7754b9ece4c224815518574f997cd5716c4", "30be96739d07a5102345eb4bf84d152cf46890666bd9d3828572f2875c0ad02c" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); executor .admit_local_proposal( tag(0), fixture.manifest.clone(), fixture.body.clone(), &mut services, ) .expect("local proposal"); complete_local_proposal_chain(&mut executor, &mut services); let certificate = fixture.qc(wire::GlobalPhase::Commit); let effect = AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: certificate.clone(), }; executor .consume_effects(vec![effect.clone()], &mut services) .expect("begin application"); let work_id = services.apply_tasks[0].id(); let artifact = wire::finality::V2FinalityArtifact::new( fixture.context.clone(), fixture.manifest.subject, certificate.clone(), vec![vec![0x5C]; fixture.context.roster.len()], ); let receipt = KuraV2CommitReceipt::for_test(&artifact); executor .complete_application( DurableApplyCompletion::new(work_id, receipt, artifact.clone()), &mut services, ) .expect("durable application"); assert!(executor.pending_applications.is_empty()); assert_eq!(services.apply_tasks.len(), 1); let completions_before = executor.runtime.completions.clone(); for _ in 0..8 { executor .consume_effects(vec![effect.clone()], &mut services) .expect("coalesce post-finality Apply retransmission"); } assert!(executor.pending_applications.is_empty()); assert_eq!(services.apply_tasks.len(), 1); assert_eq!(executor.runtime.completions, completions_before); assert_eq!( executor.durable_finality().expect("durable finality").1, &artifact ); assert!(!executor.status().fail_closed); assert!(matches!( executor.begin_apply( tag(1), fixture.manifest.subject, certificate, RuntimeEffectOwnership::fresh_for_test(tag(1), u128::MAX - 1), &mut services, ), Err(EffectExecutorError::Contract(reason)) if reason == "conflicting Apply retransmission after durable finality" )); assert!(!executor.status().fail_closed); let mut alternate_evidence = fixture.qc(wire::GlobalPhase::Commit); alternate_evidence.aggregate_signature = vec![2]; executor .consume_effects( vec![AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: alternate_evidence, }], &mut services, ) .expect("coalesce alternate evidence for the durable committed decision"); assert_eq!(services.apply_tasks.len(), 1); assert!(!executor.status().fail_closed); let mut conflicting = fixture.qc(wire::GlobalPhase::Commit); conflicting.execution_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier( Hash::new(b"conflicting terminal parent state"), Hash::new(b"conflicting terminal post state"), Hash::new(b"conflicting terminal ordinary writes"), 1, Hash::new(b"conflicting terminal executed block"), ); executor.runtime.effect_owners.clear(); assert!(matches!( executor.consume_effects( vec![AdapterEffect::Apply { tag: tag(0), subject: fixture.manifest.subject, certificate: conflicting, }], &mut services, ), Err(EffectExecutorError::Contract(reason)) if reason.contains("conflicting Apply retransmission after durable finality") )); assert_eq!(services.apply_tasks.len(), 1); assert!(executor.status().fail_closed); });
 #[test]
 fn tc_body_rebind_preserves_the_exact_fetch_until_reconstruction_completes() {
     let fixture = Fixture::new();
@@ -2194,12 +828,10 @@ fn tc_body_rebind_preserves_the_exact_fetch_until_reconstruction_completes() {
         certified_sources: sources.clone(),
         certificate: Some(high_prepare.clone()),
     };
-
     executor
         .consume_effects(vec![fetch(0)], &mut services)
         .expect("begin exact high-QC fetch");
     let work_id = services.fetch_tasks[0].id();
-
     for view in 0..3 {
         let mut timeout = timeout_at_view(&fixture, view);
         timeout.groups[0].highest_prepare_qc = Some(high_prepare.clone());
@@ -2230,7 +862,6 @@ fn tc_body_rebind_preserves_the_exact_fetch_until_reconstruction_completes() {
         assert_eq!(executor.pending_fetches.len(), 1);
         assert_eq!(executor.pending_work(), 1);
     }
-
     let same_view_tag = EventTag::new(1, 3, Generation::new(11));
     let mut timeout_upgrade = timeout_at_view(&fixture, 2);
     timeout_upgrade.groups[0].highest_prepare_qc = Some(high_prepare.clone());
@@ -2244,7 +875,6 @@ fn tc_body_rebind_preserves_the_exact_fetch_until_reconstruction_completes() {
             &mut services,
         )
         .expect("rebind the protected fetch across a same-view generation upgrade");
-
     let task = executor.pending_fetches[&work_id].task.clone();
     assert_eq!(task.tag, same_view_tag);
     assert_eq!(
@@ -2267,7 +897,6 @@ fn tc_body_rebind_preserves_the_exact_fetch_until_reconstruction_completes() {
     ));
     assert!(!executor.status().fail_closed);
 }
-
 #[test]
 fn tc_body_rebind_preserves_certified_request_ownership_through_signed_response() {
     let fixture = Fixture::new();
@@ -2277,7 +906,6 @@ fn tc_body_rebind_preserves_certified_request_ownership_through_signed_response(
     let original_tag = EventTag::new(1, 0, Generation::new(70));
     let rebound_tag = EventTag::new(1, 1, Generation::new(71));
     let sources = certified_sources(&fixture, &prepare);
-
     executor
         .consume_effects(
             vec![AdapterEffect::FetchBody {
@@ -2300,7 +928,6 @@ fn tc_body_rebind_preserves_certified_request_ownership_through_signed_response(
     let request_hash = HashOf::new(&request);
     assert_eq!(executor.certified_work.get(&request_hash), Some(&work_id));
     assert_eq!(executor.outstanding_requests.len(), 1);
-
     let mut timeout = timeout_at_view(&fixture, 0);
     timeout.groups[0].highest_prepare_qc = Some(prepare.clone());
     executor.runtime.round_tag = Some(rebound_tag);
@@ -2315,13 +942,11 @@ fn tc_body_rebind_preserves_certified_request_ownership_through_signed_response(
             &mut services,
         )
         .expect("rebind the certified acquisition across TC installation");
-
     let rebound = executor.pending_fetches[&work_id].task.clone();
     assert!(rebound.rebinds_consumer_of(&original));
     assert_eq!(rebound.certified_request(), Some(&request));
     assert_eq!(executor.certified_work.get(&request_hash), Some(&work_id));
     assert_eq!(executor.outstanding_requests.len(), 1);
-
     let mut response = wire::CertifiedBodyResponse {
         request_hash,
         manifest: fixture.manifest.clone(),
@@ -2356,7 +981,6 @@ fn tc_body_rebind_preserves_certified_request_ownership_through_signed_response(
     ));
     assert!(!executor.status().fail_closed);
 }
-
 #[test]
 fn tc_body_rebind_uses_the_effective_local_lock_when_the_tc_omits_or_lowers_it() {
     let fixture = Fixture::new();
@@ -2377,12 +1001,10 @@ fn tc_body_rebind_uses_the_effective_local_lock_when_the_tc_omits_or_lowers_it()
         certified_sources: sources.clone(),
         certificate: Some(local_lock.clone()),
     };
-
     executor
         .consume_effects(vec![fetch(1)], &mut services)
         .expect("begin local-lock fetch");
     let work_id = services.fetch_tasks[0].id();
-
     let omitted = timeout_at_view(&fixture, 1);
     executor
         .consume_effects(
@@ -2394,7 +1016,6 @@ fn tc_body_rebind_uses_the_effective_local_lock_when_the_tc_omits_or_lowers_it()
             &mut services,
         )
         .expect("an omitted TC high cannot lower the effective local lock");
-
     let mut lowered = timeout_at_view(&fixture, 2);
     lowered.groups[0].highest_prepare_qc = Some(fixture.qc(wire::GlobalPhase::Prepare));
     executor
@@ -2407,12 +1028,10 @@ fn tc_body_rebind_uses_the_effective_local_lock_when_the_tc_omits_or_lowers_it()
             &mut services,
         )
         .expect("a lower TC high cannot replace the effective local lock");
-
     assert_eq!(executor.pending_fetches.len(), 1);
     assert_eq!(executor.pending_fetches[&work_id].task.tag, consumer_tag(3));
     assert!(services.fetch_tasks.iter().all(|task| task.id() == work_id));
     assert!(services.cancelled_fetches.is_empty());
-
     let task = executor.pending_fetches[&work_id].task.clone();
     assert_eq!(
         executor
@@ -2426,64 +1045,8 @@ fn tc_body_rebind_uses_the_effective_local_lock_when_the_tc_omits_or_lowers_it()
             if *completion_tag == consumer_tag(3)
     ));
 }
-
-#[test]
-fn enter_view_rejects_a_tc_high_without_an_effective_protected_lock() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    let mut timeout = timeout_at_view(&fixture, 0);
-    timeout.groups[0].highest_prepare_qc = Some(fixture.qc(wire::GlobalPhase::Prepare));
-
-    assert!(matches!(
-        executor.consume_effects(
-            vec![AdapterEffect::EnterView {
-                tag: tag(1),
-                certificate: timeout,
-                protected_lock: None,
-            }],
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(reason))
-            if reason.contains("omitted the lock selected")
-    ));
-    assert!(executor.status().fail_closed);
-}
-
-#[test]
-fn enter_view_rejects_a_protected_lock_with_a_conflicting_execution_commitment() {
-    let fixture = Fixture::new();
-    let mut executor = fixture.executor(EffectQueueConfig::default());
-    let mut services = fixture.services();
-    let highest = fixture.qc(wire::GlobalPhase::Prepare);
-    let mut timeout = timeout_at_view(&fixture, 0);
-    timeout.groups[0].highest_prepare_qc = Some(highest.clone());
-    let mut conflicting = highest;
-    conflicting.execution_commitment =
-        wire::ExecutionCommitment::without_topups_or_merge_carrier(
-            Hash::new(b"conflicting EnterView parent state"),
-            Hash::new(b"conflicting EnterView post state"),
-            Hash::new(b"conflicting EnterView ordinary writes"),
-            1,
-            Hash::new(b"conflicting EnterView executed block"),
-        );
-
-    assert!(matches!(
-        executor.consume_effects(
-            vec![AdapterEffect::EnterView {
-                tag: tag(1),
-                certificate: timeout,
-                protected_lock: Some(conflicting),
-            }],
-            &mut services,
-        ),
-        Err(EffectExecutorError::Contract(reason))
-            if reason.contains("conflicts with its highest PrepareQC")
-    ));
-    assert!(executor.status().fail_closed);
-    assert!(services.entered_views.is_empty());
-}
-
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0082, "enter_view_rejects_a_tc_high_without_an_effective_protected_lock", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "716ca8e69ddf569697c5387432458563f9cb5407a52272b6c07b9ab6de152e92", "b8ef8a1b51ccded9ddad4b6d19e930ee75192cef37a072ff898821ff93fd51b4" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); let mut timeout = timeout_at_view(&fixture, 0); timeout.groups[0].highest_prepare_qc = Some(fixture.qc(wire::GlobalPhase::Prepare)); assert!(matches!( executor.consume_effects( vec![AdapterEffect::EnterView { tag: tag(1), certificate: timeout, protected_lock: None, }], &mut services, ), Err(EffectExecutorError::Contract(reason)) if reason.contains("omitted the lock selected") )); assert!(executor.status().fail_closed); });
+sumeragi_effects_logical_case!(#[test] sumeragi_effects_case_0083, "enter_view_rejects_a_protected_lock_with_a_conflicting_execution_commitment", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bcf7641bafbeba8ce7d936fea9e3913e51b7b136dc800aec05007b0dac1a4eb3", "47e06be1fca55dfeb82789d08850f307507cf8d5981bddc6e87bb287000bae3b" => { let fixture = Fixture::new(); let mut executor = fixture.executor(EffectQueueConfig::default()); let mut services = fixture.services(); let highest = fixture.qc(wire::GlobalPhase::Prepare); let mut timeout = timeout_at_view(&fixture, 0); timeout.groups[0].highest_prepare_qc = Some(highest.clone()); let mut conflicting = highest; conflicting.execution_commitment = wire::ExecutionCommitment::without_topups_or_merge_carrier( Hash::new(b"conflicting EnterView parent state"), Hash::new(b"conflicting EnterView post state"), Hash::new(b"conflicting EnterView ordinary writes"), 1, Hash::new(b"conflicting EnterView executed block"), ); assert!(matches!( executor.consume_effects( vec![AdapterEffect::EnterView { tag: tag(1), certificate: timeout, protected_lock: Some(conflicting), }], &mut services, ), Err(EffectExecutorError::Contract(reason)) if reason.contains("conflicts with its highest PrepareQC") )); assert!(executor.status().fail_closed); assert!(services.entered_views.is_empty()); });
 #[test]
 fn tc_body_rebind_retags_a_queued_body_available_completion() {
     let fixture = Fixture::new();
@@ -2500,7 +1063,6 @@ fn tc_body_rebind_retags_a_queued_body_available_completion() {
         certified_sources: sources.clone(),
         certificate: Some(high_prepare.clone()),
     };
-
     executor
         .consume_effects(vec![fetch(0)], &mut services)
         .expect("begin exact high-QC fetch");
@@ -2515,7 +1077,6 @@ fn tc_body_rebind_retags_a_queued_body_available_completion() {
         .expect("queue old-view body completion");
     assert!(executor.pending_fetches.is_empty());
     assert_eq!(executor.ready_bodies.len(), 1);
-
     for view in 0..3 {
         let mut timeout = timeout_at_view(&fixture, view);
         timeout.groups[0].highest_prepare_qc = Some(high_prepare.clone());
@@ -2546,7 +1107,6 @@ fn tc_body_rebind_retags_a_queued_body_available_completion() {
     assert_eq!(executor.pending_work(), 0);
     assert!(!executor.status().fail_closed);
 }
-
 #[test]
 fn tc_body_rebind_retires_a_superseded_completion_and_releases_capacity() {
     let fixture = Fixture::new();
@@ -2578,7 +1138,6 @@ fn tc_body_rebind_retires_a_superseded_completion_and_releases_capacity() {
         .expect("queue original BodyAvailable");
     assert_eq!(executor.runtime.completions.len(), 1);
     assert_eq!(executor.ready_bodies.len(), 1);
-
     let replacement_manifest = manifest_at_view(&fixture, 1);
     let mut replacement = original;
     replacement.round = replacement_manifest.round;
@@ -2596,12 +1155,10 @@ fn tc_body_rebind_retires_a_superseded_completion_and_releases_capacity() {
             &mut services,
         )
         .expect("supersede the old completion with a higher exact lock");
-
     assert!(executor.runtime.completions.is_empty());
     assert!(executor.ready_bodies.is_empty());
     assert_eq!(executor.ready_body_bytes, 0);
     assert!(executor.body_pipeline_owners.is_empty());
-
     let replacement_sources = certified_sources(&fixture, &replacement);
     executor
         .consume_effects(
@@ -2619,7 +1176,6 @@ fn tc_body_rebind_retires_a_superseded_completion_and_releases_capacity() {
     assert_eq!(executor.pending_fetches.len(), 1);
     assert_eq!(executor.pending_work(), 1);
 }
-
 #[test]
 fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
     let mut keys = (1_u8..=4)
@@ -2685,7 +1241,6 @@ fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
     )
     .expect("open observing adapter");
     assert!(startup.is_empty());
-
     let round = wire::ConsensusRound {
         context_id: context.id(),
         height: context.height,
@@ -2701,8 +1256,7 @@ fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
     );
     let block_signature = SignatureOf::try_from_hash(keys[0].private_key(), header.hash())
         .expect("canonical body signature");
-    let block =
-        SignedBlock::presigned(BlockSignature::new(0, block_signature), header, Vec::new());
+    let block = SignedBlock::presigned(BlockSignature::new(0, block_signature), header, Vec::new());
     let body = block.encode_wire().expect("canonical SignedBlockWire");
     let subject = wire::BlockSubject {
         parent_block_hash: None,
@@ -2755,7 +1309,6 @@ fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
         .to_vec();
         wire::ConsensusMessageV2::new(wire::ConsensusMessageV2Payload::TimeoutVote(vote))
     };
-
     for signer in 0_u32..2 {
         let authenticated = adapter
             .authenticate(signed_timeout(signer))
@@ -2786,7 +1339,6 @@ fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
             _ => None,
         })
         .expect("effective-lock EnterView effect");
-
     let started = Instant::now();
     let (runtime, startup_effects) = SerializedV2Runtime::new(
         adapter,
@@ -2830,9 +1382,11 @@ fn serialized_runtime_rebinds_busy_deferred_body_completion_before_service() {
         executor.body_pipeline_owners[&(round, subject)].tag,
         rebound_tag
     );
-
     executor
-        .arm_live_clocks(started)
+        .arm_live_clocks(
+            ProductionLifecycleLiveClockActivationPermitV1::for_test(),
+            started,
+        )
         .expect("arm clocks after startup effects");
     assert!(matches!(
         executor

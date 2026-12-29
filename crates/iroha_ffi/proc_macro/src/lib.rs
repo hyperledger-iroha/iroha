@@ -1,6 +1,7 @@
 //! Crate containing FFI related macro functionality
 use darling::FromDeriveInput;
 use impl_visitor::{FnDescriptor, ImplDescriptor};
+use iroha_derive_primitives::EmitterExt;
 use manyhow::{Emitter, emit, manyhow};
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -10,13 +11,11 @@ use wrapper::wrap_method;
 use crate::{
     attr_parse::derive::Derive,
     convert::{FfiTypeData, FfiTypeInput, derive_ffi_type},
-    emitter_ext::EmitterExt,
     utils::darling_result,
 };
 
 mod attr_parse;
 mod convert;
-mod emitter_ext;
 mod ffi_fn;
 mod getset_gen;
 mod impl_visitor;

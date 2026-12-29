@@ -1,13 +1,11 @@
-use std::{fs, path::Path};
+use std::fs;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::tempdir;
 
 #[test]
 fn sorafs_fetch_fixture_copies_and_verifies_local_files() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask crate resides in workspace root");
+    let workspace_root = super::workspace_parent().expect("xtask crate resides in workspace root");
     let fixtures_dir = workspace_root.join("fixtures").join("sorafs_chunker");
     let signatures_path = fixtures_dir.join("manifest_signatures.json");
     let manifest_path = fixtures_dir.join("manifest_blake3.json");

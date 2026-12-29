@@ -4,26 +4,37 @@
 //! admission. Each token binds to a specific relay identity and handshake
 //! transcript hash and is signed with an ML-DSA key managed by the relay or a
 //! delegated issuer.
+//!
+//! Persistent token-consumption snapshots are hard-bounded, decoded under
+//! explicit Norito limits, and loaded only from stable direct regular files.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
-    io::{self, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use blake3::Hasher;
+#[cfg(test)]
+use norito::codec::encode_adaptive;
 use norito::{
-    codec::{decode_adaptive, encode_adaptive},
+    DecodeLimits,
+    codec::{decode_exact_from_slice_with_limits, encode_adaptive_into},
     derive::{NoritoDeserialize, NoritoSerialize},
 };
 use rand_core::TryCryptoRng;
 use soranet_pq::{MlDsaError, MlDsaSuite, sign_mldsa_from_os, verify_mldsa};
 use thiserror::Error;
 
-use super::replay_lock::ExclusiveLedgerLock;
+use super::{
+    replay_lock::ExclusiveLedgerLock,
+    snapshot_file::{
+        BoundedWriter, create_temporary_direct_regular_file, persist_temporary_snapshot,
+        read_optional_bounded_regular_file,
+    },
+};
 
 const TOKEN_MAGIC: &[u8; 4] = b"SNTK";
 const BODY_DOMAIN: &[u8; 21] = b"soranet.token.body.v1";
@@ -38,6 +49,12 @@ const SIGNING_BODY_LEN: usize = BODY_DOMAIN.len() + BODY_LEN - 1;
 const MIN_FRAME_LEN: usize = TOKEN_MAGIC.len() + 1 + BODY_LEN + 2;
 /// Flags defined for v1 tokens (all bits reserved).
 const TOKEN_FLAG_MASK: u8 = 0;
+const TOKEN_STORE_SNAPSHOT_BASE_LIMIT_BYTES: usize = 4 * 1024;
+const TOKEN_STORE_SNAPSHOT_ENTRY_LIMIT_BYTES: usize = 128;
+const TOKEN_STORE_SNAPSHOT_DECODE_MAX_NESTING_DEPTH_V1: usize = 8;
+
+/// First-release hard ceiling for persistent admission-token replay entries.
+pub const TOKEN_STORE_MAX_ENTRIES_V1: usize = 65_536;
 
 /// Admission token issued by a relay operator or delegated gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,14 +586,21 @@ pub struct TokenStoreLimits {
 }
 
 impl TokenStoreLimits {
-    /// Create new limits, rejecting zero capacity so callers avoid silent disablement.
+    /// Create new limits, rejecting zero or excessive capacity.
     ///
     /// # Errors
-    /// Returns [`TokenStoreError::CapacityZero`] when `max_entries` is zero or
-    /// [`TokenStoreError::TtlZero`] when `max_ttl` is zero.
+    /// Returns [`TokenStoreError::CapacityZero`] when `max_entries` is zero,
+    /// [`TokenStoreError::CapacityTooLarge`] above the first-release ceiling,
+    /// or [`TokenStoreError::TtlZero`] when `max_ttl` is zero.
     pub fn new(max_entries: usize, max_ttl: Duration) -> Result<Self, TokenStoreError> {
         if max_entries == 0 {
             return Err(TokenStoreError::CapacityZero);
+        }
+        if max_entries > TOKEN_STORE_MAX_ENTRIES_V1 {
+            return Err(TokenStoreError::CapacityTooLarge {
+                requested: max_entries,
+                limit: TOKEN_STORE_MAX_ENTRIES_V1,
+            });
         }
         if max_ttl.is_zero() {
             return Err(TokenStoreError::TtlZero);
@@ -585,6 +609,24 @@ impl TokenStoreLimits {
             max_entries,
             max_ttl,
         })
+    }
+
+    fn max_snapshot_bytes(self) -> usize {
+        self.max_entries
+            .checked_mul(TOKEN_STORE_SNAPSHOT_ENTRY_LIMIT_BYTES)
+            .and_then(|bytes| bytes.checked_add(TOKEN_STORE_SNAPSHOT_BASE_LIMIT_BYTES))
+            .expect("hard-bounded token-store capacity fits snapshot envelope")
+    }
+
+    fn decode_limits(self) -> DecodeLimits {
+        let max_snapshot_bytes = self.max_snapshot_bytes();
+        DecodeLimits::new(
+            TOKEN_STORE_MAX_ENTRIES_V1,
+            max_snapshot_bytes,
+            TOKEN_STORE_MAX_ENTRIES_V1.saturating_add(4),
+            max_snapshot_bytes.saturating_mul(2),
+            TOKEN_STORE_SNAPSHOT_DECODE_MAX_NESTING_DEPTH_V1,
+        )
     }
 }
 
@@ -628,9 +670,26 @@ pub enum TokenStoreError {
     /// Store was configured with zero capacity.
     #[error("token store capacity must be greater than zero")]
     CapacityZero,
+    /// Store capacity exceeds the first-release hard ceiling.
+    #[error("token store capacity {requested} exceeds first-release limit {limit}")]
+    CapacityTooLarge {
+        /// Requested entry count.
+        requested: usize,
+        /// First-release entry ceiling.
+        limit: usize,
+    },
     /// Store was configured with a zero TTL.
     #[error("token store max_ttl must be greater than zero")]
     TtlZero,
+    /// A bounded collection could not reserve its configured capacity.
+    #[error("token store allocation failed while reserving {entries} entries")]
+    Allocation {
+        /// Number of entries requested from the allocator.
+        entries: usize,
+    },
+    /// Persistent replay paths must identify a concrete file.
+    #[error("token replay store path must not be empty")]
+    PathEmpty,
     /// Store rejected an insertion attempt.
     #[error("token store insertion failed: {status:?}")]
     InsertFailed {
@@ -687,6 +746,7 @@ struct TokenStoreEntry {
 }
 
 #[derive(Debug, NoritoSerialize, NoritoDeserialize)]
+#[norito(decode_from_slice)]
 struct TokenStoreSnapshot {
     entries: Vec<TokenStoreEntry>,
 }
@@ -703,12 +763,15 @@ pub struct InMemoryTokenStore {
 }
 
 impl InMemoryTokenStore {
-    /// Create a new store with the provided limits.
-    pub fn new(limits: TokenStoreLimits) -> Self {
-        Self {
-            limits,
+    /// Create a new store with validated limits.
+    ///
+    /// # Errors
+    /// Returns [`TokenStoreError`] when a limit is zero or exceeds the first-release ceiling.
+    pub fn new(limits: TokenStoreLimits) -> Result<Self, TokenStoreError> {
+        Ok(Self {
+            limits: TokenStoreLimits::new(limits.max_entries, limits.max_ttl)?,
             records: HashMap::new(),
-        }
+        })
     }
 
     fn prune_expired(&mut self, now: SystemTime) {
@@ -737,6 +800,9 @@ impl TokenStore for InMemoryTokenStore {
         if self.records.len() >= self.limits.max_entries {
             return Ok(TokenInsertOutcome::rejected(TokenInsertStatus::Capacity));
         }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| TokenStoreError::Allocation { entries: 1 })?;
         self.records.insert(token_id, TokenRecord { expires_at });
         Ok(TokenInsertOutcome::accepted())
     }
@@ -788,6 +854,9 @@ impl PersistentTokenStore {
     ) -> Result<Self, TokenStoreError> {
         let limits = TokenStoreLimits::new(limits.max_entries, limits.max_ttl)?;
         let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(TokenStoreError::PathEmpty);
+        }
         let ledger_lock = ExclusiveLedgerLock::acquire(&path)
             .map_err(|err| TokenStoreError::Io(err.to_string()))?;
         let mut store = Self {
@@ -808,11 +877,15 @@ impl PersistentTokenStore {
     }
 
     fn load_from_disk(&mut self, now: SystemTime) -> Result<(), TokenStoreError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        let bytes = match read_optional_bounded_regular_file(
+            &self.path,
+            self.limits.max_snapshot_bytes(),
+            "token replay snapshot",
+        ) {
+            Ok(Some(bytes)) => bytes,
             // Materialise the empty ledger immediately so startup validates
             // that replay state is actually durable before serving clients.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return self.persist(),
+            Ok(None) => return self.persist(),
             Err(err) => return Err(TokenStoreError::Io(err.to_string())),
         };
         if bytes.is_empty() {
@@ -821,9 +894,14 @@ impl PersistentTokenStore {
             ));
         }
 
-        let snapshot = decode_adaptive::<TokenStoreSnapshot>(&bytes).map_err(|decode_err| {
+        let snapshot = decode_exact_from_slice_with_limits::<TokenStoreSnapshot>(
+            &bytes,
+            self.limits.decode_limits(),
+        )
+        .map_err(|decode_err| {
             TokenStoreError::Parse(format!("norito decode failed: {decode_err}"))
         })?;
+        drop(bytes);
         self.ingest_snapshot(snapshot, now)?;
 
         self.prune_expired(now);
@@ -835,13 +913,26 @@ impl PersistentTokenStore {
         snapshot: TokenStoreSnapshot,
         now: SystemTime,
     ) -> Result<(), TokenStoreError> {
-        let mut seen_ids = HashSet::with_capacity(snapshot.entries.len());
+        if snapshot.entries.len() > self.limits.max_entries {
+            return Err(TokenStoreError::Parse(
+                "token replay snapshot exceeds capacity".to_string(),
+            ));
+        }
+        if snapshot
+            .entries
+            .windows(2)
+            .any(|pair| token_store_entry_order(&pair[0], &pair[1]) != std::cmp::Ordering::Less)
+        {
+            return Err(TokenStoreError::Parse(
+                "token replay snapshot entries are not in strict canonical order".to_string(),
+            ));
+        }
+        self.records
+            .try_reserve(snapshot.entries.len())
+            .map_err(|_| TokenStoreError::Allocation {
+                entries: snapshot.entries.len(),
+            })?;
         for entry in snapshot.entries {
-            if !seen_ids.insert(entry.id) {
-                return Err(TokenStoreError::Parse(
-                    "duplicate token id in snapshot".to_string(),
-                ));
-            }
             let expires_at = UNIX_EPOCH
                 .checked_add(Duration::from_secs(entry.expires_at_secs))
                 .ok_or_else(|| {
@@ -850,22 +941,23 @@ impl PersistentTokenStore {
                         entry.expires_at_secs
                     ))
                 })?;
-            if is_expired(expires_at, now) {
-                continue;
+            if self
+                .records
+                .insert(entry.id, TokenRecord { expires_at })
+                .is_some()
+            {
+                return Err(TokenStoreError::Parse(
+                    "duplicate token id in snapshot".to_string(),
+                ));
             }
-            if exceeds_ttl(expires_at, now, self.limits.max_ttl) {
+            if !is_expired(expires_at, now) && exceeds_ttl(expires_at, now, self.limits.max_ttl) {
                 return Err(TokenStoreError::Parse(format!(
                     "active token expiry exceeds configured max_ttl of {:?}",
                     self.limits.max_ttl
                 )));
             }
-            let _ = self.records.insert(entry.id, TokenRecord { expires_at });
-            if self.records.len() > self.limits.max_entries {
-                return Err(TokenStoreError::Parse(
-                    "token replay snapshot exceeds capacity".to_string(),
-                ));
-            }
         }
+        self.prune_expired(now);
         Ok(())
     }
 
@@ -882,32 +974,43 @@ impl PersistentTokenStore {
         {
             fs::create_dir_all(parent).map_err(|err| TokenStoreError::Io(err.to_string()))?;
         }
-        let mut entries: Vec<_> = self.records.iter().collect();
-        entries.sort_by(|(left_id, left), (right_id, right)| {
-            left.expires_at
-                .cmp(&right.expires_at)
-                .then_with(|| left_id.cmp(right_id))
-        });
-        let snapshot = TokenStoreSnapshot {
-            entries: entries
-                .into_iter()
-                .filter_map(|(id, record)| {
-                    let expires_secs = record.expires_at.duration_since(UNIX_EPOCH).ok()?;
-                    Some(TokenStoreEntry {
-                        id: *id,
-                        expires_at_secs: expires_secs.as_secs(),
-                    })
-                })
-                .collect(),
-        };
-        let buf = encode_adaptive(&snapshot);
-        let tmp_path = self.path.with_extension("tmp");
-        let mut tmp =
-            fs::File::create(&tmp_path).map_err(|err| TokenStoreError::Io(err.to_string()))?;
-        tmp.write_all(&buf)
-            .and_then(|()| tmp.sync_all())
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.records.len())
+            .map_err(|_| TokenStoreError::Allocation {
+                entries: self.records.len(),
+            })?;
+        for (id, record) in &self.records {
+            let expires_at_secs = record
+                .expires_at
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| {
+                    TokenStoreError::Parse("token expiry predates the Unix epoch".to_owned())
+                })?
+                .as_secs();
+            entries.push(TokenStoreEntry {
+                id: *id,
+                expires_at_secs,
+            });
+        }
+        entries.sort_by(token_store_entry_order);
+        let snapshot = TokenStoreSnapshot { entries };
+        let tmp =
+            create_temporary_direct_regular_file(&self.path, "temporary token replay snapshot")
+                .map_err(|err| TokenStoreError::Io(err.to_string()))?;
+        let mut bounded = BoundedWriter::new(
+            tmp,
+            self.limits.max_snapshot_bytes(),
+            "token replay snapshot",
+        );
+        encode_adaptive_into(&snapshot, &mut bounded)
             .map_err(|err| TokenStoreError::Io(err.to_string()))?;
-        fs::rename(&tmp_path, &self.path).map_err(|err| TokenStoreError::Io(err.to_string()))?;
+        let tmp = bounded.into_inner();
+        tmp.as_file()
+            .sync_all()
+            .map_err(|err| TokenStoreError::Io(err.to_string()))?;
+        persist_temporary_snapshot(tmp, &self.path)
+            .map_err(|err| TokenStoreError::Io(err.to_string()))?;
         #[cfg(unix)]
         if let Some(parent) = self
             .path
@@ -942,6 +1045,9 @@ impl TokenStore for PersistentTokenStore {
         if self.records.len() >= self.limits.max_entries {
             return Ok(TokenInsertOutcome::rejected(TokenInsertStatus::Capacity));
         }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| TokenStoreError::Allocation { entries: 1 })?;
         self.records.insert(token_id, TokenRecord { expires_at });
         self.persist()?;
         Ok(TokenInsertOutcome::accepted())
@@ -969,6 +1075,12 @@ impl TokenStore for PersistentTokenStore {
         }
         Ok(removed)
     }
+}
+
+fn token_store_entry_order(left: &TokenStoreEntry, right: &TokenStoreEntry) -> std::cmp::Ordering {
+    left.expires_at_secs
+        .cmp(&right.expires_at_secs)
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 fn is_expired(expires_at: SystemTime, now: SystemTime) -> bool {
@@ -1207,15 +1319,131 @@ pub fn frame_looks_like_token(frame: &[u8]) -> bool {
 mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use rand_core::{TryCryptoRng, TryRngCore};
-    use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-    use tempfile::tempdir;
+    use soranet_pq::{MlDsaKeyPair, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
 
     const RELAY_ID: [u8; 32] = [0xAB; 32];
     const TRANSCRIPT: [u8; 32] = [0xCD; 32];
 
-    fn write_token_store_snapshot(path: &std::path::Path, entries: Vec<TokenStoreEntry>) {
+    struct MintedTokenFixture {
+        suite: MlDsaSuite,
+        keypair: MlDsaKeyPair,
+        issued: SystemTime,
+        expires: SystemTime,
+        token: AdmissionToken,
+    }
+
+    impl MintedTokenFixture {
+        fn verifier(&self, max_ttl_secs: u64, clock_skew_secs: u64) -> AdmissionTokenVerifier {
+            AdmissionTokenVerifier::new(
+                self.suite,
+                self.keypair.public_key().to_vec(),
+                Duration::from_secs(max_ttl_secs),
+                Duration::from_secs(clock_skew_secs),
+            )
+        }
+
+        fn verifier_with_store(
+            &self,
+            store_ttl_secs: u64,
+            max_ttl_secs: u64,
+            clock_skew_secs: u64,
+        ) -> (AdmissionTokenVerifier, SharedTokenStore) {
+            let store = replay_store(store_ttl_secs);
+            (
+                self.verifier(max_ttl_secs, clock_skew_secs)
+                    .with_replay_store(store.clone()),
+                store,
+            )
+        }
+    }
+
+    type SharedTokenStore = Arc<Mutex<dyn TokenStore + Send>>;
+
+    fn minted_token_with_expectation(
+        seed: u64,
+        ttl_secs: u64,
+        keypair_expectation: &str,
+    ) -> MintedTokenFixture {
+        let suite = MlDsaSuite::MlDsa44;
+        let keypair = generate_mldsa_keypair(suite).expect(keypair_expectation);
+        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
+        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let expires = issued + Duration::from_secs(ttl_secs);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let token = AdmissionToken::mint(
+            suite,
+            keypair.secret_key(),
+            fingerprint,
+            RELAY_ID,
+            TRANSCRIPT,
+            issued,
+            expires,
+            0,
+            &mut rng,
+        )
+        .expect("mint");
+        MintedTokenFixture {
+            suite,
+            keypair,
+            issued,
+            expires,
+            token,
+        }
+    }
+
+    fn minted_token(seed: u64, ttl_secs: u64) -> MintedTokenFixture {
+        minted_token_with_expectation(seed, ttl_secs, "ML-DSA keypair generation should succeed")
+    }
+
+    fn standard_token(seed: u64) -> MintedTokenFixture {
+        minted_token(seed, 10 * 60)
+    }
+
+    fn generated_token(seed: u64, ttl_secs: u64) -> MintedTokenFixture {
+        minted_token_with_expectation(seed, ttl_secs, "ML-DSA keypair generation")
+    }
+
+    fn replay_store(max_ttl_secs: u64) -> SharedTokenStore {
+        let limits = TokenStoreLimits::new(4, Duration::from_secs(max_ttl_secs)).expect("limits");
+        Arc::new(Mutex::new(InMemoryTokenStore::new(limits).expect("store")))
+    }
+
+    struct PersistentStoreFixture {
+        _dir: TempDir,
+        path: PathBuf,
+        limits: TokenStoreLimits,
+        now: SystemTime,
+    }
+
+    impl PersistentStoreFixture {
+        fn new(capacity: usize, max_ttl_secs: u64, now_secs: u64, filename: &str) -> Self {
+            let limits =
+                TokenStoreLimits::new(capacity, Duration::from_secs(max_ttl_secs)).expect("limits");
+            let now = UNIX_EPOCH + Duration::from_secs(now_secs);
+            let dir = tempdir().expect("tempdir");
+            let path = dir.path().join(filename);
+            Self {
+                _dir: dir,
+                path,
+                limits,
+                now,
+            }
+        }
+
+        fn load(&self) -> Result<PersistentTokenStore, TokenStoreError> {
+            PersistentTokenStore::load(&self.path, self.limits, self.now)
+        }
+
+        fn write(&self, entries: Vec<TokenStoreEntry>) {
+            write_token_store_snapshot(&self.path, entries);
+        }
+    }
+
+    fn write_token_store_snapshot(path: &std::path::Path, mut entries: Vec<TokenStoreEntry>) {
+        entries.sort_by(token_store_entry_order);
         let snapshot = TokenStoreSnapshot { entries };
         let content = encode_adaptive(&snapshot);
         std::fs::write(path, content).expect("write token store snapshot");
@@ -1227,6 +1455,16 @@ mod tests {
                 assert!(err.to_string().contains(field));
             }
             other => panic!("expected ML-DSA bad encoding error, got {other:?}"),
+        }
+    }
+
+    fn assert_parse_error_contains(error: TokenStoreError, fragments: &[&str]) {
+        let message = match error {
+            TokenStoreError::Parse(message) => message,
+            other => panic!("expected parse error, got {other:?}"),
+        };
+        for fragment in fragments {
+            assert!(message.contains(fragment));
         }
     }
 
@@ -1327,24 +1565,7 @@ mod tests {
 
     #[test]
     fn encode_decode_round_trip() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let token = standard_token(0xDEAD_BEEF).token;
 
         let encoded = token.encode();
         let decoded = AdmissionToken::decode(&encoded).expect("decode");
@@ -1355,24 +1576,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_all_zero_signature_material() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(0xF00D);
-        let mut token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let mut token = standard_token(0xF00D).token;
         token.signature.fill(0);
 
         let err = AdmissionToken::decode(&token.encode())
@@ -1383,22 +1587,7 @@ mod tests {
 
     #[test]
     fn decode_truncated_token_prefixes_fail_closed() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let mut rng = StdRng::seed_from_u64(0xFACE_FEED);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_600),
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let token = standard_token(0xFACE_FEED).token;
         let encoded = token.encode();
 
         for len in 0..encoded.len() {
@@ -1530,33 +1719,11 @@ mod tests {
 
     #[test]
     fn verify_accepts_valid_token() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(42);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        );
+        let fixture = standard_token(42);
+        let verifier = fixture.verifier(900, 5);
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect("verify");
     }
 
@@ -1581,115 +1748,49 @@ mod tests {
     #[test]
     fn admission_token_reuse_is_currently_allowed() {
         // Without a replay store attached, tokens remain reusable.
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(7);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(1),
-        );
+        let fixture = standard_token(7);
+        let verifier = fixture.verifier(900, 1);
 
         verifier
             .verify(
-                &token,
+                &fixture.token,
                 &RELAY_ID,
                 &TRANSCRIPT,
-                issued + Duration::from_secs(1),
+                fixture.issued + Duration::from_secs(1),
             )
             .expect("first use");
         verifier
             .verify(
-                &token,
+                &fixture.token,
                 &RELAY_ID,
                 &TRANSCRIPT,
-                issued + Duration::from_secs(2),
+                fixture.issued + Duration::from_secs(2),
             )
             .expect("replay use");
     }
 
     #[test]
     fn verify_rejects_relay_mismatch() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(7);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        );
+        let fixture = standard_token(7);
+        let verifier = fixture.verifier(900, 5);
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
-        let result = verifier.verify(&token, &[0xEF; 32], &TRANSCRIPT, now);
+        let result = verifier.verify(&fixture.token, &[0xEF; 32], &TRANSCRIPT, now);
         assert!(matches!(result, Err(VerifyError::RelayMismatch)));
     }
 
     #[test]
     fn verify_rejects_invalid_temporal_bounds_before_signature_preflight() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = UNIX_EPOCH + Duration::from_secs(1_700_000_600);
-        let mut rng = StdRng::seed_from_u64(0x0BAD_5EED);
-        let mut token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        token.expires_at = token.issued_at;
-        token.signature.clear();
+        let mut fixture = standard_token(0x0BAD_5EED);
+        fixture.token.expires_at = fixture.token.issued_at;
+        fixture.token.signature.clear();
 
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        );
+        let verifier = fixture.verifier(900, 5);
         let err = verifier
             .verify(
-                &token,
+                &fixture.token,
                 &RELAY_ID,
                 &TRANSCRIPT,
-                issued + Duration::from_secs(1),
+                fixture.issued + Duration::from_secs(1),
             )
             .expect_err("invalid temporal bounds must fail before signature checks");
         assert!(matches!(err, VerifyError::InvalidTemporalBounds));
@@ -1697,44 +1798,14 @@ mod tests {
 
     #[test]
     fn frame_detection() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let mut rng = StdRng::seed_from_u64(99);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_600),
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let token = standard_token(99).token;
         let encoded = token.encode();
         assert!(frame_looks_like_token(&encoded));
     }
 
     #[test]
     fn decode_rejects_non_zero_flags() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let mut rng = StdRng::seed_from_u64(123);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_600),
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let token = standard_token(123).token;
         let mut encoded = token.encode();
         encoded[TOKEN_MAGIC.len() + 1] = 0x01;
         let err = AdmissionToken::decode(&encoded).expect_err("flags must be zero");
@@ -1895,22 +1966,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_zero_ttl() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let mut rng = StdRng::seed_from_u64(456);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_600),
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let token = standard_token(456).token;
         let mut encoded = token.encode();
         let issued_range = TOKEN_MAGIC.len() + 2..TOKEN_MAGIC.len() + 10;
         let expires_range = TOKEN_MAGIC.len() + 10..TOKEN_MAGIC.len() + 18;
@@ -1923,7 +1979,7 @@ mod tests {
     #[test]
     fn token_store_rejects_expired_and_ttl_overflow() {
         let limits = TokenStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
-        let mut store = InMemoryTokenStore::new(limits);
+        let mut store = InMemoryTokenStore::new(limits).expect("store");
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let expired = now - Duration::from_secs(1);
         let too_far = now + Duration::from_secs(301);
@@ -1938,9 +1994,39 @@ mod tests {
     }
 
     #[test]
+    fn token_store_limits_enforce_first_release_ceiling() {
+        let ttl = Duration::from_secs(1);
+        assert!(TokenStoreLimits::new(TOKEN_STORE_MAX_ENTRIES_V1, ttl).is_ok());
+        assert_eq!(
+            TokenStoreLimits::new(TOKEN_STORE_MAX_ENTRIES_V1 + 1, ttl)
+                .expect_err("capacity above the first-release ceiling"),
+            TokenStoreError::CapacityTooLarge {
+                requested: TOKEN_STORE_MAX_ENTRIES_V1 + 1,
+                limit: TOKEN_STORE_MAX_ENTRIES_V1,
+            }
+        );
+        assert!(matches!(
+            InMemoryTokenStore::new(TokenStoreLimits {
+                max_entries: TOKEN_STORE_MAX_ENTRIES_V1 + 1,
+                max_ttl: ttl,
+            }),
+            Err(TokenStoreError::CapacityTooLarge { .. })
+        ));
+        assert_eq!(
+            PersistentTokenStore::load(
+                PathBuf::new(),
+                TokenStoreLimits::new(1, ttl).expect("limits"),
+                UNIX_EPOCH,
+            )
+            .expect_err("empty persistent path"),
+            TokenStoreError::PathEmpty
+        );
+    }
+
+    #[test]
     fn token_store_fails_closed_without_evicting_active_records() {
         let limits = TokenStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
-        let mut store = InMemoryTokenStore::new(limits);
+        let mut store = InMemoryTokenStore::new(limits).expect("store");
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let a_exp = now + Duration::from_secs(60);
         let b_exp = now + Duration::from_secs(90);
@@ -1962,73 +2048,30 @@ mod tests {
 
     #[test]
     fn verifier_rejects_replay_with_store() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(13);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
+        let fixture = minted_token(13, 300);
+        let (verifier, _store) = fixture.verifier_with_store(900, 900, 5);
 
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store = Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        )
-        .with_replay_store(store);
-
-        let now = issued + Duration::from_secs(5);
+        let now = fixture.issued + Duration::from_secs(5);
         verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect("first use");
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("replay must be blocked");
         assert!(matches!(err, VerifyError::Replay(_)));
     }
 
     #[test]
     fn verifier_retains_replay_marker_through_clock_skew_window() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(60);
+        let fixture = minted_token(0x5A17, 60);
         let clock_skew = Duration::from_secs(5);
-        let mut rng = StdRng::seed_from_u64(0x5A17);
-        let token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
 
         let limits =
             TokenStoreLimits::new(4, Duration::from_secs(70)).expect("replay store limits");
-        let store = Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
+        let store = Arc::new(Mutex::new(InMemoryTokenStore::new(limits).expect("store")));
         let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
+            fixture.suite,
+            fixture.keypair.public_key().to_vec(),
             Duration::from_secs(60),
             clock_skew,
         )
@@ -2036,18 +2079,18 @@ mod tests {
 
         verifier
             .verify(
-                &token,
+                &fixture.token,
                 &RELAY_ID,
                 &TRANSCRIPT,
-                issued - Duration::from_secs(4),
+                fixture.issued - Duration::from_secs(4),
             )
             .expect("first use inside the early clock-skew allowance");
         let replay = verifier
             .verify(
-                &token,
+                &fixture.token,
                 &RELAY_ID,
                 &TRANSCRIPT,
-                expires + Duration::from_secs(4),
+                fixture.expires + Duration::from_secs(4),
             )
             .expect_err("replay inside the accepted skew window must remain blocked");
         assert!(matches!(replay, VerifyError::Replay(_)));
@@ -2055,40 +2098,13 @@ mod tests {
 
     #[test]
     fn invalid_signatures_do_not_poison_replay_store() {
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44)
-            .expect("ML-DSA keypair generation should succeed");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(77);
-        let mut token = AdmissionToken::mint(
-            MlDsaSuite::MlDsa44,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        token.signature[0] ^= 0xFF;
+        let mut fixture = minted_token(77, 300);
+        fixture.token.signature[0] ^= 0xFF;
+        let (verifier, store) = fixture.verifier_with_store(900, 900, 5);
 
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store: Arc<Mutex<dyn TokenStore + Send>> =
-            Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
-        let verifier = AdmissionTokenVerifier::new(
-            MlDsaSuite::MlDsa44,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        )
-        .with_replay_store(store.clone());
-
-        let now = issued + Duration::from_secs(5);
+        let now = fixture.issued + Duration::from_secs(5);
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("invalid signature should be rejected");
         assert!(matches!(err, VerifyError::Signature(_)));
         assert_eq!(store.lock().expect("store lock").len(now), 0);
@@ -2119,42 +2135,22 @@ mod tests {
 
     #[test]
     fn verifier_new_with_invalid_public_key_fails_closed_during_verify() {
-        let suite = MlDsaSuite::MlDsa44;
-        let keypair = generate_mldsa_keypair(suite).expect("ML-DSA keypair generation");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(0x0BAD_5EED);
-        let mut token = AdmissionToken::mint(
-            suite,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-
-        let mut bad_public_key = keypair.public_key().to_vec();
+        let mut fixture = generated_token(0x0BAD_5EED, 300);
+        let mut bad_public_key = fixture.keypair.public_key().to_vec();
         bad_public_key.pop();
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store: Arc<Mutex<dyn TokenStore + Send>> =
-            Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
+        let store = replay_store(900);
         let verifier = AdmissionTokenVerifier::new(
-            suite,
+            fixture.suite,
             bad_public_key,
             Duration::from_secs(900),
             Duration::from_secs(5),
         )
         .with_replay_store(store.clone());
-        token.issuer_fingerprint = *verifier.issuer_fingerprint();
+        fixture.token.issuer_fingerprint = *verifier.issuer_fingerprint();
 
-        let now = issued + Duration::from_secs(5);
+        let now = fixture.issued + Duration::from_secs(5);
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("malformed verifier public key must fail closed");
         assert_mldsa_bad_encoding(err, "public key");
         assert_eq!(store.lock().expect("store lock").len(now), 0);
@@ -2162,40 +2158,16 @@ mod tests {
 
     #[test]
     fn verifier_rejects_signature_length_before_replay_store() {
-        let suite = MlDsaSuite::MlDsa44;
-        let keypair = generate_mldsa_keypair(suite).expect("ML-DSA keypair generation");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(0x51A);
-        let mut token = AdmissionToken::mint(
-            suite,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        token.signature.truncate(token.signature.len() - 1);
-
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store: Arc<Mutex<dyn TokenStore + Send>> =
-            Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
-        let verifier = AdmissionTokenVerifier::new(
-            suite,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        )
-        .with_replay_store(store.clone());
-        let now = issued + Duration::from_secs(5);
+        let mut fixture = generated_token(0x51A, 300);
+        fixture
+            .token
+            .signature
+            .truncate(fixture.token.signature.len() - 1);
+        let (verifier, store) = fixture.verifier_with_store(900, 900, 5);
+        let now = fixture.issued + Duration::from_secs(5);
 
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("bad signature length must fail");
         assert_mldsa_bad_encoding(err, "signature");
         assert_eq!(store.lock().expect("store lock").len(now), 0);
@@ -2203,41 +2175,17 @@ mod tests {
 
     #[test]
     fn verifier_rejects_short_all_zero_signature_as_bad_encoding() {
-        let suite = MlDsaSuite::MlDsa44;
-        let keypair = generate_mldsa_keypair(suite).expect("ML-DSA keypair generation");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(0x51A0);
-        let mut token = AdmissionToken::mint(
-            suite,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        token.signature.fill(0);
-        token.signature.truncate(token.signature.len() - 1);
-
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store: Arc<Mutex<dyn TokenStore + Send>> =
-            Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
-        let verifier = AdmissionTokenVerifier::new(
-            suite,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        )
-        .with_replay_store(store.clone());
-        let now = issued + Duration::from_secs(5);
+        let mut fixture = generated_token(0x51A0, 300);
+        fixture.token.signature.fill(0);
+        fixture
+            .token
+            .signature
+            .truncate(fixture.token.signature.len() - 1);
+        let (verifier, store) = fixture.verifier_with_store(900, 900, 5);
+        let now = fixture.issued + Duration::from_secs(5);
 
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("short all-zero signature must remain a malformed signature");
         assert_mldsa_bad_encoding(err, "signature");
         assert_eq!(store.lock().expect("store lock").len(now), 0);
@@ -2245,40 +2193,13 @@ mod tests {
 
     #[test]
     fn verifier_rejects_all_zero_signature_before_backend_and_replay_store() {
-        let suite = MlDsaSuite::MlDsa44;
-        let keypair = generate_mldsa_keypair(suite).expect("ML-DSA keypair generation");
-        let fingerprint = compute_issuer_fingerprint(keypair.public_key());
-        let issued = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let expires = issued + Duration::from_secs(300);
-        let mut rng = StdRng::seed_from_u64(0x5A);
-        let mut token = AdmissionToken::mint(
-            suite,
-            keypair.secret_key(),
-            fingerprint,
-            RELAY_ID,
-            TRANSCRIPT,
-            issued,
-            expires,
-            0,
-            &mut rng,
-        )
-        .expect("mint");
-        token.signature.fill(0);
-
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(900)).expect("limits");
-        let store: Arc<Mutex<dyn TokenStore + Send>> =
-            Arc::new(Mutex::new(InMemoryTokenStore::new(limits)));
-        let verifier = AdmissionTokenVerifier::new(
-            suite,
-            keypair.public_key().to_vec(),
-            Duration::from_secs(900),
-            Duration::from_secs(5),
-        )
-        .with_replay_store(store.clone());
-        let now = issued + Duration::from_secs(5);
+        let mut fixture = generated_token(0x5A, 300);
+        fixture.token.signature.fill(0);
+        let (verifier, store) = fixture.verifier_with_store(900, 900, 5);
+        let now = fixture.issued + Duration::from_secs(5);
 
         let err = verifier
-            .verify(&token, &RELAY_ID, &TRANSCRIPT, now)
+            .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("all-zero signature must fail before backend verification");
         assert!(matches!(err, VerifyError::InertSignature));
         assert_eq!(store.lock().expect("store lock").len(now), 0);
@@ -2286,247 +2207,197 @@ mod tests {
 
     #[test]
     fn persistent_store_materializes_empty_ledger_on_load() {
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("nested/replay_store.norito");
+        let fixture = PersistentStoreFixture::new(4, 300, 10_000, "nested/replay_store.norito");
 
-        let store = PersistentTokenStore::load(&path, limits, now).expect("create ledger");
-        assert_eq!(store.len(now), 0);
+        let store = fixture.load().expect("create ledger");
+        assert_eq!(store.len(fixture.now), 0);
         assert!(
-            std::fs::metadata(&path).expect("ledger metadata").len() > 0,
+            std::fs::metadata(&fixture.path)
+                .expect("ledger metadata")
+                .len()
+                > 0,
             "startup must materialize a parseable durable snapshot"
         );
         drop(store);
-        let reloaded = PersistentTokenStore::load(&path, limits, now).expect("reload ledger");
-        assert_eq!(reloaded.len(now), 0);
+        let reloaded = fixture.load().expect("reload ledger");
+        assert_eq!(reloaded.len(fixture.now), 0);
     }
 
     #[test]
     fn persistent_store_blocks_replay_after_restart() {
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(300)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("replay_store.txt");
+        let fixture = PersistentStoreFixture::new(4, 300, 10_000, "replay_store.txt");
         {
-            let mut store = PersistentTokenStore::load(&path, limits, now).expect("load");
-            let expires = now + Duration::from_secs(60);
-            let outcome = store.insert([0xAA; 32], expires, now).expect("insert");
+            let mut store = fixture.load().expect("load");
+            let expires = fixture.now + Duration::from_secs(60);
+            let outcome = store
+                .insert([0xAA; 32], expires, fixture.now)
+                .expect("insert");
             assert_eq!(outcome.status, TokenInsertStatus::Accepted);
-            assert!(store.contains(&[0xAA; 32], now));
+            assert!(store.contains(&[0xAA; 32], fixture.now));
         }
-        let mut store = PersistentTokenStore::load(&path, limits, now).expect("reload");
-        assert!(store.contains(&[0xAA; 32], now));
+        let mut store = fixture.load().expect("reload");
+        assert!(store.contains(&[0xAA; 32], fixture.now));
         let duplicate = store
-            .insert([0xAA; 32], now + Duration::from_secs(30), now)
+            .insert(
+                [0xAA; 32],
+                fixture.now + Duration::from_secs(30),
+                fixture.now,
+            )
             .expect("duplicate insert");
         assert_eq!(duplicate.status, TokenInsertStatus::Duplicate);
     }
 
     #[test]
     fn persistent_store_capacity_preserves_active_records_across_restart() {
-        let limits = TokenStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(50_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("persist_store.txt");
+        let fixture = PersistentStoreFixture::new(2, 300, 50_000, "persist_store.txt");
 
-        let mut store = PersistentTokenStore::load(&path, limits, now).expect("load");
+        let mut store = fixture.load().expect("load");
         let _ = store
-            .insert([0x01; 32], now + Duration::from_secs(10), now)
+            .insert(
+                [0x01; 32],
+                fixture.now + Duration::from_secs(10),
+                fixture.now,
+            )
             .expect("insert a");
         let _ = store
-            .insert([0x02; 32], now + Duration::from_secs(20), now)
+            .insert(
+                [0x02; 32],
+                fixture.now + Duration::from_secs(20),
+                fixture.now,
+            )
             .expect("insert b");
         let rejected = store
-            .insert([0x03; 32], now + Duration::from_secs(30), now)
+            .insert(
+                [0x03; 32],
+                fixture.now + Duration::from_secs(30),
+                fixture.now,
+            )
             .expect("insert c");
         assert_eq!(rejected.status, TokenInsertStatus::Capacity);
 
         drop(store);
-        let store = PersistentTokenStore::load(&path, limits, now).expect("reload");
-        assert!(store.contains(&[0x01; 32], now));
-        assert!(store.contains(&[0x02; 32], now));
-        assert!(!store.contains(&[0x03; 32], now));
-        assert_eq!(store.len(now), 2);
+        let store = fixture.load().expect("reload");
+        assert!(store.contains(&[0x01; 32], fixture.now));
+        assert!(store.contains(&[0x02; 32], fixture.now));
+        assert!(!store.contains(&[0x03; 32], fixture.now));
+        assert_eq!(store.len(fixture.now), 2);
     }
 
     #[test]
     fn persistent_store_prunes_expired_on_load() {
-        let limits = TokenStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("prune_store.txt");
-        let expired_secs = (now - Duration::from_secs(10))
+        let fixture = PersistentStoreFixture::new(2, 120, 10_000, "prune_store.txt");
+        let expired_secs = (fixture.now - Duration::from_secs(10))
             .duration_since(UNIX_EPOCH)
             .expect("expired >= epoch")
             .as_secs();
-        let valid_secs = (now + Duration::from_secs(10))
+        let valid_secs = (fixture.now + Duration::from_secs(10))
             .duration_since(UNIX_EPOCH)
             .expect("valid >= epoch")
             .as_secs();
-        write_token_store_snapshot(
-            &path,
-            vec![
-                TokenStoreEntry {
-                    id: [0xAA; 32],
-                    expires_at_secs: expired_secs,
-                },
-                TokenStoreEntry {
-                    id: [0xBB; 32],
-                    expires_at_secs: valid_secs,
-                },
-            ],
-        );
+        fixture.write(vec![
+            TokenStoreEntry {
+                id: [0xAA; 32],
+                expires_at_secs: expired_secs,
+            },
+            TokenStoreEntry {
+                id: [0xBB; 32],
+                expires_at_secs: valid_secs,
+            },
+        ]);
 
-        let store = PersistentTokenStore::load(&path, limits, now).expect("load");
-        assert!(!store.contains(&[0xAA; 32], now));
-        assert!(store.contains(&[0xBB; 32], now));
-        assert_eq!(store.len(now), 1);
+        let store = fixture.load().expect("load");
+        assert!(!store.contains(&[0xAA; 32], fixture.now));
+        assert!(store.contains(&[0xBB; 32], fixture.now));
+        assert_eq!(store.len(fixture.now), 1);
     }
 
     #[test]
     fn persistent_store_rejects_duplicate_token_ids_on_load() {
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("duplicate_store.txt");
-        write_token_store_snapshot(
-            &path,
-            vec![
-                TokenStoreEntry {
-                    id: [0xAA; 32],
-                    expires_at_secs: 10_030,
-                },
-                TokenStoreEntry {
-                    id: [0xAA; 32],
-                    expires_at_secs: 10_060,
-                },
-            ],
-        );
+        let fixture = PersistentStoreFixture::new(4, 120, 10_000, "duplicate_store.txt");
+        fixture.write(vec![
+            TokenStoreEntry {
+                id: [0xAA; 32],
+                expires_at_secs: 10_030,
+            },
+            TokenStoreEntry {
+                id: [0xAA; 32],
+                expires_at_secs: 10_060,
+            },
+        ]);
 
-        let err =
-            PersistentTokenStore::load(&path, limits, now).expect_err("duplicate id should fail");
-        match err {
-            TokenStoreError::Parse(message) => {
-                assert!(message.contains("duplicate"));
-                assert!(message.contains("token id"));
-            }
-            other => panic!("expected parse error, got {other:?}"),
-        }
+        let err = fixture.load().expect_err("duplicate id should fail");
+        assert_parse_error_contains(err, &["duplicate", "token id"]);
     }
 
     #[test]
     fn persistent_store_rejects_active_snapshot_beyond_ttl() {
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("over_ttl_store.txt");
-        write_token_store_snapshot(
-            &path,
-            vec![TokenStoreEntry {
-                id: [0xAC; 32],
-                expires_at_secs: 10_121,
-            }],
-        );
+        let fixture = PersistentStoreFixture::new(4, 120, 10_000, "over_ttl_store.txt");
+        fixture.write(vec![TokenStoreEntry {
+            id: [0xAC; 32],
+            expires_at_secs: 10_121,
+        }]);
 
-        let err =
-            PersistentTokenStore::load(&path, limits, now).expect_err("over-TTL entry should fail");
-        match err {
-            TokenStoreError::Parse(message) => assert!(message.contains("max_ttl")),
-            other => panic!("expected parse error, got {other:?}"),
-        }
+        let err = fixture.load().expect_err("over-TTL entry should fail");
+        assert_parse_error_contains(err, &["max_ttl"]);
     }
 
     #[test]
     fn persistent_store_rejects_snapshot_over_capacity() {
-        let limits = TokenStoreLimits::new(1, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("over_capacity_store.txt");
-        write_token_store_snapshot(
-            &path,
-            vec![
-                TokenStoreEntry {
-                    id: [0xAD; 32],
-                    expires_at_secs: 10_030,
-                },
-                TokenStoreEntry {
-                    id: [0xAE; 32],
-                    expires_at_secs: 10_060,
-                },
-            ],
-        );
+        let fixture = PersistentStoreFixture::new(1, 120, 10_000, "over_capacity_store.txt");
+        fixture.write(vec![
+            TokenStoreEntry {
+                id: [0xAD; 32],
+                expires_at_secs: 10_030,
+            },
+            TokenStoreEntry {
+                id: [0xAE; 32],
+                expires_at_secs: 10_060,
+            },
+        ]);
 
-        let err = PersistentTokenStore::load(&path, limits, now)
+        let err = fixture
+            .load()
             .expect_err("over-capacity snapshot should fail");
-        match err {
-            TokenStoreError::Parse(message) => assert!(message.contains("capacity")),
-            other => panic!("expected parse error, got {other:?}"),
-        }
+        assert_parse_error_contains(err, &["capacity"]);
     }
 
     #[test]
     fn persistent_store_rejects_empty_snapshot() {
-        let limits = TokenStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("empty_store.txt");
+        let fixture = PersistentStoreFixture::new(2, 120, 10_000, "empty_store.txt");
 
-        std::fs::write(&path, b"").expect("write empty snapshot");
-        let err =
-            PersistentTokenStore::load(&path, limits, now).expect_err("empty snapshot should fail");
-        match err {
-            TokenStoreError::Parse(message) => assert!(message.contains("empty")),
-            other => panic!("expected parse error, got {other:?}"),
-        }
+        std::fs::write(&fixture.path, b"").expect("write empty snapshot");
+        let err = fixture.load().expect_err("empty snapshot should fail");
+        assert_parse_error_contains(err, &["empty"]);
     }
 
     #[test]
     fn persistent_store_rejects_overflowing_expiry_on_load() {
-        let limits = TokenStoreLimits::new(4, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("overflow_store.txt");
-        write_token_store_snapshot(
-            &path,
-            vec![TokenStoreEntry {
-                id: [0xBB; 32],
-                expires_at_secs: u64::MAX,
-            }],
-        );
+        let fixture = PersistentStoreFixture::new(4, 120, 10_000, "overflow_store.txt");
+        fixture.write(vec![TokenStoreEntry {
+            id: [0xBB; 32],
+            expires_at_secs: u64::MAX,
+        }]);
 
-        let err = PersistentTokenStore::load(&path, limits, now).expect_err("overflow should fail");
-        match err {
-            TokenStoreError::Parse(message) => {
-                assert!(message.contains("expiry"));
-                assert!(message.contains("overflows"));
-            }
-            other => panic!("expected parse error, got {other:?}"),
-        }
+        let err = fixture.load().expect_err("overflow should fail");
+        assert_parse_error_contains(err, &["expiry", "overflows"]);
     }
 
     #[test]
     fn persistent_store_rejects_non_norito_snapshot() {
-        let limits = TokenStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("invalid_store.txt");
+        let fixture = PersistentStoreFixture::new(2, 120, 10_000, "invalid_store.txt");
 
-        std::fs::write(&path, b"not norito").expect("write invalid");
-        let err = PersistentTokenStore::load(&path, limits, now)
-            .expect_err("invalid snapshot should fail");
+        std::fs::write(&fixture.path, b"not norito").expect("write invalid");
+        let err = fixture.load().expect_err("invalid snapshot should fail");
         assert!(matches!(err, TokenStoreError::Parse(_)));
     }
 
     #[test]
     fn persistent_store_rejects_concurrent_ledger_owner() {
-        let limits = TokenStoreLimits::new(2, Duration::from_secs(120)).expect("limits");
-        let now = UNIX_EPOCH + Duration::from_secs(10_000);
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("single_owner.norito");
-        let owner = PersistentTokenStore::load(&path, limits, now).expect("first owner");
+        let fixture = PersistentStoreFixture::new(2, 120, 10_000, "single_owner.norito");
+        let owner = fixture.load().expect("first owner");
 
-        let error = PersistentTokenStore::load(&path, limits, now)
+        let error = fixture
+            .load()
             .expect_err("a second ledger owner must fail closed");
         assert!(
             matches!(&error, TokenStoreError::Io(message) if message.contains("exclusive replay-ledger lock")),
@@ -2534,6 +2405,6 @@ mod tests {
         );
 
         drop(owner);
-        PersistentTokenStore::load(&path, limits, now).expect("lock released with owner");
+        fixture.load().expect("lock released with owner");
     }
 }

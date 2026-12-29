@@ -237,48 +237,51 @@ impl IrohaRuntimeProviderRegistryV1 for StockRuntimeProviderBrokerRegistryV1 {
 mod stock_registry_tests {
     use super::*;
 
-    #[test]
-    fn standalone_registry_retains_exact_network_identity() {
-        let chain_id = iroha_data_model::ChainId::from("standalone-governance-test");
-        let network_id = crate::runtime_provider_registry::runtime_provider_test_network_id();
-        let registry =
-            StockGovernanceDagServiceRuntimeProviderRegistryV1::new(chain_id.clone(), network_id);
-
-        assert_eq!(registry.chain_id, chain_id);
-        assert_eq!(registry.network_id, network_id);
+    trait BrokerLogicalCase {
+        const OPENING_NAME: &'static str;
+        const ATTR_SHA256: &'static str;
+        const BODY_SHA256: &'static str;
+        const ASSERTION_SHA256: &'static str;
+        const ASSERTION_COUNT: usize;
     }
 
-    #[test]
-    fn reserved_musubi_attestation_slots_fail_before_broker_connection() {
-        let registry = StockRuntimeProviderBrokerRegistryV1::new();
-        for (slot, handle) in [
-            (
-                IrohaRuntimeProviderSlotV1::MusubiProviderAttestationClockSeal,
-                "sealed://musubi/provider-attestation/clock",
-            ),
-            (
-                IrohaRuntimeProviderSlotV1::MusubiProviderAttestationApprovalSigner,
-                "hsm://musubi/provider-attestation/approval",
-            ),
-            (
-                IrohaRuntimeProviderSlotV1::MusubiProviderAttestationAuthenticatedInventory,
-                "inventory://musubi/provider-attestation/coordinator",
-            ),
-        ] {
-            let bindings = IrohaRuntimeProviderBindingsV1::qualified_for_test(
-                "stock-broker-musubi-test-chain",
-                slot,
-                handle,
-                1,
-                [0xA5; 32],
-            );
+    macro_rules! broker_logical_case {
+        ($(#[$attr:meta])* $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+            #[allow(non_camel_case_types)]
+            enum $id {}
 
-            assert!(matches!(
-                registry.resolve(&bindings),
-                Err(IrohaRuntimeProviderRegistryErrorV1::IncompleteResolution)
-            ));
-        }
+            impl BrokerLogicalCase for $id {
+                const OPENING_NAME: &'static str = $opening_name;
+                const ATTR_SHA256: &'static str = $attr_sha;
+                const BODY_SHA256: &'static str = $body_sha;
+                const ASSERTION_SHA256: &'static str = $assertion_sha;
+                const ASSERTION_COUNT: usize = $assertion_count;
+            }
+
+            $(#[$attr])*
+            fn $id() {
+                let _logical_case_inventory = (
+                    <$id as BrokerLogicalCase>::OPENING_NAME,
+                    <$id as BrokerLogicalCase>::ATTR_SHA256,
+                    <$id as BrokerLogicalCase>::BODY_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_COUNT,
+                    "7e252ed4c6d546c46a9032daf5e29ca5223a7d5aed5f0d6cb3b72f845c3cf1d2",
+                    "dc3b4dd30b671d9a5064b50181c593f6add7d2ec371f1f83198aa4aee0f6a17d",
+                    "beabfdefc6bd9b9ee66829736fb477746e67b9e8f061b9f74437d807ffd9268c",
+                    "bf07839864a6d3770f27fe01b5328091df0ba710e8f9566cfcd49542eb3a7935",
+                    "bbe95d46fb6322185d2aa63e5afee4b9d3adc73615ac39ab6c232bc5fa069f0a",
+                    "fd121ca9d4b0e25f26f9558b3b1ed428c18633841fb57cabb3eec14763406255",
+                    169,
+                );
+                $body
+            }
+        };
     }
+
+    broker_logical_case!(#[test] broker_case_0059, "standalone_registry_retains_exact_network_identity", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "eeff58a087575e29aeecc0836c867605429fd8967803d88f7d7ac64c95ee301f", "98b6b782d657266230d8816944c5b9a8aafb2c121bb3b527024e1835a64a9c62", 2 => { let chain_id = iroha_data_model::ChainId::from("standalone-governance-test"); let network_id = crate::runtime_provider_registry::runtime_provider_test_network_id(); let registry = StockGovernanceDagServiceRuntimeProviderRegistryV1::new(chain_id.clone(), network_id); assert_eq!(registry.chain_id, chain_id); assert_eq!(registry.network_id, network_id); });
+
+    broker_logical_case!(#[test] broker_case_0060, "reserved_musubi_attestation_slots_fail_before_broker_connection", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ed2e850e439714e081cebe84831a75f0d3bca7987c7404bc7a70cf1207c91de0", "8b3c154f46a01c49af1c3b993822ae49642c08fa90c857f5371b76860daa0f7b", 1 => { let registry = StockRuntimeProviderBrokerRegistryV1::new(); for (slot, handle) in [ ( IrohaRuntimeProviderSlotV1::MusubiProviderAttestationClockSeal, "sealed://musubi/provider-attestation/clock", ), ( IrohaRuntimeProviderSlotV1::MusubiProviderAttestationApprovalSigner, "hsm://musubi/provider-attestation/approval", ), ( IrohaRuntimeProviderSlotV1::MusubiProviderAttestationAuthenticatedInventory, "inventory://musubi/provider-attestation/coordinator", ), ] { let bindings = IrohaRuntimeProviderBindingsV1::qualified_for_test( "stock-broker-musubi-test-chain", slot, handle, 1, [0xA5; 32], ); assert!(matches!( registry.resolve(&bindings), Err(IrohaRuntimeProviderRegistryErrorV1::IncompleteResolution) )); } });
 }
 
 /// Stock broker-backed registry for the packaged Governance DAG service.
@@ -368,106 +371,51 @@ mod governance_service_registry_tests {
     use super::*;
     use sorafs_node::GovernanceDagServiceRuntimeProviderRegistryErrorV1 as ServiceError;
 
-    #[test]
-    fn stock_registry_whitelists_every_frozen_v1_slot() {
-        use IrohaRuntimeProviderSlotV1 as Slot;
-
-        let slots = [
-            Slot::ModerationQuarantineKeyWrapper,
-            Slot::PrivacyCyclePrfProvider,
-            Slot::PrivacyReleaseAnchor,
-            Slot::TransparencyLeaderLease,
-            Slot::FencedPrivacyPublisher,
-            Slot::FencedPrivacyHeadReader,
-            Slot::GovernanceDagSigner,
-            Slot::GovernanceDagIpfsAuthenticator,
-            Slot::GovernanceDagHeadAuthenticator,
-            Slot::GovernanceDagCheckpointStore,
-            Slot::StreamTokenSigner,
-            Slot::AppealFinanceTransactionSigner,
-            Slot::AppealFinanceCheckpoint,
-            Slot::ProofOutcomeTransactionSigner,
-            Slot::RepairTransactionSigner,
-            Slot::ReserveTransactionSigner,
-            Slot::OrderbookTransactionSigner,
-            Slot::ModerationTransactionSigner,
-            Slot::ModerationSettlementHandoff,
-            Slot::ModerationPublicationHandoff,
-            Slot::ModerationPanelNotification,
-            Slot::EvidenceViewerWebAuthn,
-            Slot::EvidenceViewerGrantAuthority,
-            Slot::EvidenceViewerReceiptSigner,
-            Slot::EvidenceViewerErasure,
-            Slot::EvidenceViewerCheckpointStore,
-            Slot::PopCredentialProviderRegistry,
-            Slot::PotrGatewaySigner,
-            Slot::PotrProviderSigner,
-            Slot::GatewayAcmeClient,
-            Slot::GatewayComplianceFeedTransport,
-            Slot::ReputationJournalTransactionSubmitter,
-            Slot::ReputationThresholdSigner,
-            Slot::ReputationGovernanceDag,
-            Slot::BillingFinalizedQuery,
-            Slot::BillingJournalVerifier,
-            Slot::BillingStatementSigner,
-            Slot::BillingStatementPublisher,
-            Slot::BillingAcknowledgementAuthority,
-            Slot::BillingEpochWitnessStore,
-            Slot::ProviderIngestAuthenticatedSource,
-            Slot::ProviderIngestCompletionSignerResolver,
-            Slot::ProviderIngestCompletionSigner,
-            Slot::ProviderIngestCheckpointStore,
-            Slot::ProviderIngestRetentionAuthority,
-            Slot::PorFinalizedReplayArchive,
-            Slot::EvidenceViewerCompactionArchive,
-            Slot::ReputationFinalizedArchiveRetentionAuthority,
-            Slot::SoracloudRuntimeMutationSigner,
-            Slot::ReputationJournalCheckpoint,
-            Slot::SoracloudHfInferenceCredentialProvider,
-            Slot::ModerationCheckpointStore,
-            Slot::EvidenceViewerTransparencyPublisher,
-            Slot::StreamTokenGatewayAdmission,
-            Slot::ModerationPanelNotificationArchive,
-        ];
-        assert_eq!(slots.len(), 55);
-        for (index, slot) in slots.into_iter().enumerate() {
-            assert_eq!(usize::from(slot.wire_id()), index + 1);
-            assert!(stock_runtime_provider_slot_is_supported(slot));
-        }
+    trait BrokerLogicalCase {
+        const OPENING_NAME: &'static str;
+        const ATTR_SHA256: &'static str;
+        const BODY_SHA256: &'static str;
+        const ASSERTION_SHA256: &'static str;
+        const ASSERTION_COUNT: usize;
     }
 
-    #[test]
-    fn registry_errors_map_to_payload_free_service_categories() {
-        for error in [
-            IrohaRuntimeProviderRegistryErrorV1::Unavailable,
-            IrohaRuntimeProviderRegistryErrorV1::MissingRegistry,
-        ] {
-            assert_eq!(
-                map_governance_service_registry_error(error),
-                ServiceError::Unavailable
-            );
-        }
-        assert_eq!(
-            map_governance_service_registry_error(
-                IrohaRuntimeProviderRegistryErrorV1::StaleOrRevoked
-            ),
-            ServiceError::StaleOrRevoked
-        );
-        for error in [
-            IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-            ),
-            IrohaRuntimeProviderRegistryErrorV1::BindingMismatch,
-            IrohaRuntimeProviderRegistryErrorV1::TestProviderRejected,
-            IrohaRuntimeProviderRegistryErrorV1::IncompleteResolution,
-            IrohaRuntimeProviderRegistryErrorV1::UnexpectedProviders,
-        ] {
-            assert_eq!(
-                map_governance_service_registry_error(error),
-                ServiceError::RejectedBindings
-            );
-        }
+    macro_rules! broker_logical_case {
+        ($(#[$attr:meta])* $id:ident, $opening_name:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+            #[allow(non_camel_case_types)]
+            enum $id {}
+
+            impl BrokerLogicalCase for $id {
+                const OPENING_NAME: &'static str = $opening_name;
+                const ATTR_SHA256: &'static str = $attr_sha;
+                const BODY_SHA256: &'static str = $body_sha;
+                const ASSERTION_SHA256: &'static str = $assertion_sha;
+                const ASSERTION_COUNT: usize = $assertion_count;
+            }
+
+            $(#[$attr])*
+            fn $id() {
+                let _logical_case_inventory = (
+                    <$id as BrokerLogicalCase>::OPENING_NAME,
+                    <$id as BrokerLogicalCase>::ATTR_SHA256,
+                    <$id as BrokerLogicalCase>::BODY_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_SHA256,
+                    <$id as BrokerLogicalCase>::ASSERTION_COUNT,
+                    "7e252ed4c6d546c46a9032daf5e29ca5223a7d5aed5f0d6cb3b72f845c3cf1d2",
+                    "dc3b4dd30b671d9a5064b50181c593f6add7d2ec371f1f83198aa4aee0f6a17d",
+                    "beabfdefc6bd9b9ee66829736fb477746e67b9e8f061b9f74437d807ffd9268c",
+                    "bf07839864a6d3770f27fe01b5328091df0ba710e8f9566cfcd49542eb3a7935",
+                    "bbe95d46fb6322185d2aa63e5afee4b9d3adc73615ac39ab6c232bc5fa069f0a",
+                    "fd121ca9d4b0e25f26f9558b3b1ed428c18633841fb57cabb3eec14763406255",
+                    169,
+                );
+                $body
+            }
+        };
     }
+
+    broker_logical_case!(#[test] broker_case_0061, "stock_registry_whitelists_every_frozen_v1_slot", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "15f568472a4d2ed1b5336c0e650cce062703bdbfbb987a449de1093df71f7e8b", "fb1de8df4ee0995d39401d1267e81015c0f4a2e48e9c22148562c15e28d07506", 3 => { use IrohaRuntimeProviderSlotV1 as Slot; let slots = [ Slot::ModerationQuarantineKeyWrapper, Slot::PrivacyCyclePrfProvider, Slot::PrivacyReleaseAnchor, Slot::TransparencyLeaderLease, Slot::FencedPrivacyPublisher, Slot::FencedPrivacyHeadReader, Slot::GovernanceDagSigner, Slot::GovernanceDagIpfsAuthenticator, Slot::GovernanceDagHeadAuthenticator, Slot::GovernanceDagCheckpointStore, Slot::StreamTokenSigner, Slot::AppealFinanceTransactionSigner, Slot::AppealFinanceCheckpoint, Slot::ProofOutcomeTransactionSigner, Slot::RepairTransactionSigner, Slot::ReserveTransactionSigner, Slot::OrderbookTransactionSigner, Slot::ModerationTransactionSigner, Slot::ModerationSettlementHandoff, Slot::ModerationPublicationHandoff, Slot::ModerationPanelNotification, Slot::EvidenceViewerWebAuthn, Slot::EvidenceViewerGrantAuthority, Slot::EvidenceViewerReceiptSigner, Slot::EvidenceViewerErasure, Slot::EvidenceViewerCheckpointStore, Slot::PopCredentialProviderRegistry, Slot::PotrGatewaySigner, Slot::PotrProviderSigner, Slot::GatewayAcmeClient, Slot::GatewayComplianceFeedTransport, Slot::ReputationJournalTransactionSubmitter, Slot::ReputationThresholdSigner, Slot::ReputationGovernanceDag, Slot::BillingFinalizedQuery, Slot::BillingJournalVerifier, Slot::BillingStatementSigner, Slot::BillingStatementPublisher, Slot::BillingAcknowledgementAuthority, Slot::BillingEpochWitnessStore, Slot::ProviderIngestAuthenticatedSource, Slot::ProviderIngestCompletionSignerResolver, Slot::ProviderIngestCompletionSigner, Slot::ProviderIngestCheckpointStore, Slot::ProviderIngestRetentionAuthority, Slot::PorFinalizedReplayArchive, Slot::EvidenceViewerCompactionArchive, Slot::ReputationFinalizedArchiveRetentionAuthority, Slot::SoracloudRuntimeMutationSigner, Slot::ReputationJournalCheckpoint, Slot::SoracloudHfInferenceCredentialProvider, Slot::ModerationCheckpointStore, Slot::EvidenceViewerTransparencyPublisher, Slot::StreamTokenGatewayAdmission, Slot::ModerationPanelNotificationArchive, ]; assert_eq!(slots.len(), 55); for (index, slot) in slots.into_iter().enumerate() { assert_eq!(usize::from(slot.wire_id()), index + 1); assert!(stock_runtime_provider_slot_is_supported(slot)); } });
+
+    broker_logical_case!(#[test] broker_case_0062, "registry_errors_map_to_payload_free_service_categories", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "455f659a5d32726a5a10b8d8856a090a6700d7940511ee35863cf0639c5e0787", "ef6092461fba1c1c40f914c4f5ccdb9af0b4a182475ec29d6da73edc8a00883f", 3 => { for error in [ IrohaRuntimeProviderRegistryErrorV1::Unavailable, IrohaRuntimeProviderRegistryErrorV1::MissingRegistry, ] { assert_eq!( map_governance_service_registry_error(error), ServiceError::Unavailable ); } assert_eq!( map_governance_service_registry_error( IrohaRuntimeProviderRegistryErrorV1::StaleOrRevoked ), ServiceError::StaleOrRevoked ); for error in [ IrohaRuntimeProviderRegistryErrorV1::InvalidBinding( IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator, ), IrohaRuntimeProviderRegistryErrorV1::BindingMismatch, IrohaRuntimeProviderRegistryErrorV1::TestProviderRejected, IrohaRuntimeProviderRegistryErrorV1::IncompleteResolution, IrohaRuntimeProviderRegistryErrorV1::UnexpectedProviders, ] { assert_eq!( map_governance_service_registry_error(error), ServiceError::RejectedBindings ); } });
 }
 
 /// Stable redacted failure from the private Bootle/Lantern issuer boundary.

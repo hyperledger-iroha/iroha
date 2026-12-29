@@ -2,10 +2,7 @@
 
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
-    account::AccountId,
-    domain::prelude::DomainId,
-    name::Name,
-    nft::NftId,
+    prelude::{AccountId, DomainId, Name, NftId},
     smart_contract::manifest::{AccessSetHints, ContractManifest},
 };
 use ivm::{PointerType, validate_tlv_bytes};

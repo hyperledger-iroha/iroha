@@ -1,12 +1,7 @@
 // SCCP request-authentication fixtures shared by the split runtime-handler tests.
 
 fn sccp_ingress_auth_fixture() -> (AccountId, KeyPair) {
-    let key_pair = checked_torii_test_keypair_from_seed_byte(
-        0xC7,
-        Algorithm::Ed25519,
-        "derive SCCP ingress account fixture key",
-    );
-    let account = AccountId::new(key_pair.public_key().clone());
+    let (key_pair, account) = account_fixture(0xC7, "derive SCCP ingress account fixture key");
     (account, key_pair)
 }
 

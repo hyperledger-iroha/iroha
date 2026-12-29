@@ -2507,6 +2507,19 @@ mod tests {
     const TEST_CONSENSUS_LIMITS: PrivacyConsensusLimitsV1 =
         PrivacyConsensusLimitsV1::taira_default();
 
+    // Keep each unchanged privacy assertion payload as one declarative case row.
+    macro_rules! privacy_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     fn network_id(seed: u8) -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([seed; Hash::LENGTH]),
@@ -3341,11 +3354,7 @@ mod tests {
             )
             .expect("canonical Orchard runtime consensus binding");
             let (public, authorization) = orchard_native_fixture(1, [0xA7; 32], consensus_binding);
-            assert_eq!(
-                public.anchor,
-                snapshot.current_root().into_bytes(),
-                "native fixture uses the canonical empty Orchard anchor"
-            );
+            privacy_check!(eq => public.anchor, snapshot.current_root().into_bytes(), "native fixture uses the canonical empty Orchard anchor");
             let value_balance = match public.value_balance.cmp(&0) {
                 core::cmp::Ordering::Equal => PrivacyValueBalanceV1::balanced(),
                 core::cmp::Ordering::Less => PrivacyValueBalanceV1 {
@@ -3601,14 +3610,7 @@ mod tests {
             let native_root = build_fcmp_frontier_v1(&[initial_native])
                 .expect("FCMP++ origin frontier")
                 .root;
-            assert_eq!(
-                snapshot
-                    .fcmp_accumulator_state()
-                    .expect("FCMP++ frontier")
-                    .root()
-                    .point,
-                native_root.point()
-            );
+            privacy_check!(eq => snapshot .fcmp_accumulator_state() .expect("FCMP++ frontier") .root() .point, native_root.point());
 
             let (first_native_output, first_spend_x, first_output_y) =
                 fcmp_test_spendable_output_v1(43, 47, 53, 4, 29);
@@ -4593,11 +4595,7 @@ mod tests {
         network_id: &NetworkId,
         label: &str,
     ) {
-        assert!(
-            verify_privacy_envelope_v1(envelope, verification_context(activation, network_id))
-                .is_err(),
-            "adversarial envelope `{label}` was accepted"
-        );
+        privacy_check!(bool => verify_privacy_envelope_v1(envelope, verification_context(activation, network_id)) .is_err(), "adversarial envelope `{label}` was accepted");
     }
 
     fn assert_native_jindo_rejected(
@@ -4605,13 +4603,7 @@ mod tests {
         context: PrivacyVerificationContextV1<'_>,
         label: &str,
     ) {
-        assert!(
-            matches!(
-                verify_privacy_envelope_v1(envelope, context),
-                Err(PrivacyVerificationErrorV1::NativeJindo(_))
-            ),
-            "Jindo adversarial envelope `{label}` did not reach and fail the native verifier"
-        );
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(envelope, context), Err(PrivacyVerificationErrorV1::NativeJindo(_)) ), "Jindo adversarial envelope `{label}` did not reach and fail the native verifier");
     }
 
     #[cfg(feature = "zk-stark")]
@@ -4639,14 +4631,8 @@ mod tests {
         else {
             unreachable!("ZK-ACE runtime fixture")
         };
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::ZkAcePqAuthorizationV0
-        );
-        assert_eq!(
-            effects.statement_digest(),
-            fixture.envelope.statement_digest
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::ZkAcePqAuthorizationV0);
+        privacy_check!(eq => effects.statement_digest(), fixture.envelope.statement_digest);
         assert_eq!(effects.action_index(), 0);
         let VerifiedPrivacyLedgerEffectsV1::ZkAceAuthorization(effect) = effects.ledger() else {
             panic!("ZK-ACE dispatch returned the wrong ledger effect")
@@ -4667,10 +4653,7 @@ mod tests {
         };
         let middle = proof.bytes.len() / 2;
         proof.bytes[middle] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&corrupted, context()),
-            Err(PrivacyVerificationErrorV1::NativeZkAce(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&corrupted, context()), Err(PrivacyVerificationErrorV1::NativeZkAce(_)) ));
 
         let mut rebound = fixture.envelope.clone();
         let PrivacyStatementV1::ZkAcePqAuthorizationV0(statement) = &mut rebound.statement else {
@@ -4681,10 +4664,7 @@ mod tests {
             .statement
             .digest()
             .expect("mutated statement remains canonical");
-        assert!(matches!(
-            verify_privacy_envelope_v1(&rebound, context()),
-            Err(PrivacyVerificationErrorV1::NativeZkAce(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&rebound, context()), Err(PrivacyVerificationErrorV1::NativeZkAce(_)) ));
     }
 
     #[test]
@@ -4724,10 +4704,7 @@ mod tests {
         assert_eq!(effect.next_root, batch.next_account_registry_root);
         assert_eq!(effect.next_epoch, batch.next_account_registry_root_epoch);
         assert_eq!(effect.anchors, batch.anchors);
-        assert_eq!(
-            effect.registry_record_digest,
-            batch_statement.registry_record_digest
-        );
+        privacy_check!(eq => effect.registry_record_digest, batch_statement.registry_record_digest);
 
         let provision_effects = verify_privacy_envelope_v1(&fixture.provision_envelope, context(0))
             .expect("native ZK-AMS provision dispatch");
@@ -4749,10 +4726,7 @@ mod tests {
         assert_eq!(effect.ring, provision.admitted_seed_key_ring);
         assert_eq!(effect.account_id, provision.account_id);
         assert_eq!(effect.key_image, provision.key_image);
-        assert_eq!(
-            effect.registry_record_digest,
-            provision_statement.registry_record_digest
-        );
+        privacy_check!(eq => effect.registry_record_digest, provision_statement.registry_record_digest);
 
         let mut corrupt_batch = fixture.batch_envelope.clone();
         let PrivacyProofV1::IrohaZkAmsV1(proof) = &mut corrupt_batch.proof else {
@@ -4761,10 +4735,7 @@ mod tests {
         let proof = proof.bytes_mut();
         let middle = proof.bytes.len() / 2;
         proof.bytes[middle] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&corrupt_batch, context(0)),
-            Err(PrivacyVerificationErrorV1::NativeZkAms(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&corrupt_batch, context(0)), Err(PrivacyVerificationErrorV1::NativeZkAms(_)) ));
 
         let mut rebound = fixture.provision_envelope.clone();
         let PrivacyStatementV1::IrohaZkAmsV1(statement) = &mut rebound.statement else {
@@ -4780,17 +4751,11 @@ mod tests {
             .statement
             .digest()
             .expect("mutated ZK-AMS statement remains canonical");
-        assert!(matches!(
-            verify_privacy_envelope_v1(&rebound, context(0)),
-            Err(PrivacyVerificationErrorV1::NativeZkAms(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&rebound, context(0)), Err(PrivacyVerificationErrorV1::NativeZkAms(_)) ));
 
         let mut wrong_action_proof = fixture.batch_envelope.clone();
         wrong_action_proof.proof = fixture.provision_envelope.proof.clone();
-        assert!(matches!(
-            verify_privacy_envelope_v1(&wrong_action_proof, context(0)),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&wrong_action_proof, context(0)), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     #[test]
@@ -4799,17 +4764,11 @@ mod tests {
         let effects =
             verify_privacy_envelope_v1(&envelope, verification_context(&activation, &network_id))
                 .expect("valid proof");
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::VeRangeTransparentRangeV1
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::VeRangeTransparentRangeV1);
         assert_eq!(effects.statement_digest(), envelope.statement_digest);
         assert_eq!(effects.action_index(), 0);
         assert_eq!(effects.ledger(), &VerifiedPrivacyLedgerEffectsV1::None);
-        assert_eq!(
-            effects.encoded_action_bytes(),
-            u64::try_from(norito::to_bytes(&envelope).expect("encode").len()).expect("length")
-        );
+        privacy_check!(eq => effects.encoded_action_bytes(), u64::try_from(norito::to_bytes(&envelope).expect("encode").len()).expect("length"));
     }
 
     #[test]
@@ -4817,14 +4776,8 @@ mod tests {
         let fixture = PgcFixture::new();
         let effects = verify_privacy_envelope_v1(&fixture.envelope, fixture.verification_context())
             .expect("valid PGC payment");
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1
-        );
-        assert_eq!(
-            effects.statement_digest(),
-            fixture.envelope.statement_digest
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::AnonymousPgcKOutOfNV1);
+        privacy_check!(eq => effects.statement_digest(), fixture.envelope.statement_digest);
         let effect = match effects.ledger() {
             VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(effect) => effect,
             VerifiedPrivacyLedgerEffectsV1::None => panic!("missing PGC ledger effect"),
@@ -4843,30 +4796,12 @@ mod tests {
         assert_eq!(effect.current_epoch(), fixture.current_epoch);
         assert_eq!(effect.next_epoch(), fixture.current_epoch + 1);
         assert_eq!(effect.accounts().len(), fixture.accounts.len());
-        assert!(
-            effect
-                .accounts()
-                .iter()
-                .zip(&fixture.accounts)
-                .all(|(next, current)| next.public_key == current.public_key)
-        );
-        assert_eq!(
-            compute_privacy_pgc_account_state_root_v1(
-                effect.namespace(),
-                effect.next_epoch(),
-                effect.total_supply(),
-                effect.accounts(),
-            )
-            .expect("recompute verified next root"),
-            effect.next_root()
-        );
+        privacy_check!(bool => effect .accounts() .iter() .zip(&fixture.accounts) .all(|(next, current)| next.public_key == current.public_key));
+        privacy_check!(eq => compute_privacy_pgc_account_state_root_v1( effect.namespace(), effect.next_epoch(), effect.total_supply(), effect.accounts(), ) .expect("recompute verified next root"), effect.next_root());
         let next_accounts = effect.accounts().to_vec();
         let next_root = effect.next_root();
         let next_epoch = effect.next_epoch();
-        assert!(matches!(
-            effects.into_ledger(),
-            VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(_)
-        ));
+        privacy_check!(bool => matches!( effects.into_ledger(), VerifiedPrivacyLedgerEffectsV1::AnonymousPgcPayment(_) ));
 
         let mut replay_state = fixture.pgc_state(&next_accounts);
         replay_state.current_root = next_root;
@@ -4874,11 +4809,7 @@ mod tests {
         replay_state.retained_current_root = Some((next_epoch, next_root));
         let mut replay_context = fixture.verification_context();
         replay_context.pgc_state = Some(replay_state);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, replay_context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::StaleHead
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, replay_context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::StaleHead ));
     }
 
     #[test]
@@ -4887,90 +4818,54 @@ mod tests {
 
         let mut missing = fixture.verification_context();
         missing.pgc_state = None;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, missing),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::MissingTrustedState
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, missing), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::MissingTrustedState ));
 
         let mut state = fixture.pgc_state(&fixture.accounts);
         state.retained_current_root = None;
         let mut context = fixture.verification_context();
         context.pgc_state = Some(state);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code
-                    == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootNotRetained ));
 
         let mut state = fixture.pgc_state(&fixture.accounts);
         state.current_epoch += 1;
         let mut context = fixture.verification_context();
         context.pgc_state = Some(state);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::StaleHead
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::StaleHead ));
 
         let mut reordered = fixture.accounts.clone();
         reordered.swap(0, 1);
         let mut context = fixture.verification_context();
         context.pgc_state = Some(fixture.pgc_state(&reordered));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch ));
 
         let mut context = fixture.verification_context();
         context.pgc_state = Some(fixture.pgc_state(&fixture.accounts[..15]));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch ));
 
         let mut duplicate = fixture.accounts.clone();
         duplicate[1].public_key = duplicate[0].public_key;
         let mut context = fixture.verification_context();
         context.pgc_state = Some(fixture.pgc_state(&duplicate));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::AccountTableMismatch ));
 
         let mut changed_ciphertext = fixture.accounts.clone();
         changed_ciphertext[0].encrypted_balance = changed_ciphertext[1].encrypted_balance;
         let mut context = fixture.verification_context();
         context.pgc_state = Some(fixture.pgc_state(&changed_ciphertext));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootMismatch ));
 
         let mut state = fixture.pgc_state(&fixture.accounts);
         state.total_supply += 1;
         let mut context = fixture.verification_context();
         context.pgc_state = Some(state);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootMismatch ));
 
         let mut changed_provenance = fixture.pgc_state(&fixture.accounts);
         changed_provenance.bootstrap_proof_digest =
             PrivacyPgcBootstrapProofDigestV1::new([0xb5; 32]);
         let mut context = fixture.verification_context();
         context.pgc_state = Some(changed_provenance);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_)) ));
 
         let mut altered_proof = fixture.envelope.clone();
         let PrivacyProofV1::AnonymousPgcKOutOfNV1(proof) = &altered_proof.proof else {
@@ -4981,10 +4876,7 @@ mod tests {
         proof_bytes[proof_middle] ^= 1;
         altered_proof.proof =
             PrivacyProofV1::AnonymousPgcKOutOfNV1(PrivacyProofBytesV1::new(proof_bytes));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&altered_proof, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&altered_proof, fixture.verification_context()), Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_)) ));
 
         let PrivacyProofV1::AnonymousPgcKOutOfNV1(valid_proof) = &fixture.envelope.proof else {
             unreachable!("PGC proof")
@@ -5000,26 +4892,17 @@ mod tests {
             let mut invalid = fixture.envelope.clone();
             invalid.proof =
                 PrivacyProofV1::AnonymousPgcKOutOfNV1(PrivacyProofBytesV1::new(invalid_bytes));
-            assert!(matches!(
-                verify_privacy_envelope_v1(&invalid, fixture.verification_context()),
-                Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1(&invalid, fixture.verification_context()), Err(PrivacyVerificationErrorV1::NativeAnonymousPgc(_)) ));
         }
         let mut empty = fixture.envelope.clone();
         empty.proof = PrivacyProofV1::AnonymousPgcKOutOfNV1(PrivacyProofBytesV1::new(Vec::new()));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&empty, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&empty, fixture.verification_context()), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
         let mut all_zero = fixture.envelope.clone();
         all_zero.proof = PrivacyProofV1::AnonymousPgcKOutOfNV1(PrivacyProofBytesV1::new(vec![
             0;
             valid_proof.as_bytes().len()
         ]));
-        assert!(matches!(
-            verify_privacy_envelope_v1(&all_zero, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&all_zero, fixture.verification_context()), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut duplicate_statement = fixture.envelope.clone();
         let PrivacyStatementV1::AnonymousPgcKOutOfNV1(statement) =
@@ -5029,31 +4912,15 @@ mod tests {
         };
         statement.anonymity_set_public_keys[1] = statement.anonymity_set_public_keys[0];
         refresh_statement_digest(&mut duplicate_statement);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&duplicate_statement, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&duplicate_statement, fixture.verification_context()), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let forged_next_root =
             PgcFixture::with_declared_transition(Some(PrivacyRootV1::new([0xc1; 32])), None);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &forged_next_root.envelope,
-                forged_next_root.verification_context(),
-            ),
-            Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail))
-                if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::NextRootMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &forged_next_root.envelope, forged_next_root.verification_context(), ), Err(PrivacyVerificationErrorV1::AnonymousPgcState(detail)) if detail.code == PrivacyAnonymousPgcStateFailureCodeV1::NextRootMismatch ));
 
         let forged_next_epoch =
             PgcFixture::with_declared_transition(None, Some(fixture.current_epoch + 2));
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &forged_next_epoch.envelope,
-                forged_next_epoch.verification_context(),
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &forged_next_epoch.envelope, forged_next_epoch.verification_context(), ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     include!("privacy_verifier/cross_suite_replay_test.rs");
@@ -5063,24 +4930,10 @@ mod tests {
         let fixture = orchard_fixture();
         let effects = verify_privacy_envelope_v1(&fixture.envelope, fixture.verification_context())
             .expect("valid Orchard action");
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::OrchardHalo2ActionsV1
-        );
-        assert_eq!(
-            effects.statement_digest(),
-            fixture.envelope.statement_digest
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::OrchardHalo2ActionsV1);
+        privacy_check!(eq => effects.statement_digest(), fixture.envelope.statement_digest);
         assert_eq!(effects.action_index(), 0);
-        assert_eq!(
-            effects.encoded_action_bytes(),
-            u64::try_from(
-                norito::to_bytes(&fixture.envelope)
-                    .expect("encode Orchard envelope")
-                    .len()
-            )
-            .expect("bounded envelope length")
-        );
+        privacy_check!(eq => effects.encoded_action_bytes(), u64::try_from( norito::to_bytes(&fixture.envelope) .expect("encode Orchard envelope") .len() ) .expect("bounded envelope length"));
         let statement = match &fixture.envelope.statement {
             PrivacyStatementV1::OrchardHalo2ActionsV1(statement) => statement,
             _ => unreachable!("Orchard fixture"),
@@ -5098,39 +4951,17 @@ mod tests {
             }
         };
         assert_eq!(effect.namespace(), fixture.namespace);
-        assert_eq!(
-            effect.bootstrap_digest(),
-            fixture.snapshot.bootstrap_digest()
-        );
-        assert_eq!(
-            effect.asset_definition_id(),
-            fixture.snapshot.state().asset_definition_id()
-        );
-        assert_eq!(
-            effect.reserve_account(),
-            fixture.snapshot.state().reserve_account()
-        );
+        privacy_check!(eq => effect.bootstrap_digest(), fixture.snapshot.bootstrap_digest());
+        privacy_check!(eq => effect.asset_definition_id(), fixture.snapshot.state().asset_definition_id());
+        privacy_check!(eq => effect.reserve_account(), fixture.snapshot.state().reserve_account());
         assert_eq!(effect.anchor(), statement.anchor);
         assert_eq!(effect.anchor_epoch(), statement.anchor_epoch);
         assert_eq!(effect.current_root(), fixture.snapshot.current_root());
         assert_eq!(effect.current_epoch(), fixture.snapshot.current_epoch());
-        assert_eq!(
-            effect.successor_state().epoch(),
-            fixture.snapshot.current_epoch() + 1
-        );
+        privacy_check!(eq => effect.successor_state().epoch(), fixture.snapshot.current_epoch() + 1);
         assert_eq!(effect.successor_state().tree_size(), 1);
-        assert_ne!(
-            effect.successor_state().root(),
-            fixture.snapshot.current_root()
-        );
-        assert_eq!(
-            effect.nullifiers(),
-            statement
-                .actions
-                .iter()
-                .map(|action| action.nullifier)
-                .collect::<Vec<_>>()
-        );
+        privacy_check!(ne => effect.successor_state().root(), fixture.snapshot.current_root());
+        privacy_check!(eq => effect.nullifiers(), statement .actions .iter() .map(|action| action.nullifier) .collect::<Vec<_>>());
         assert_eq!(effect.value_balance(), statement.value_balance);
         assert_eq!(effect.expiry_height(), statement.expiry_height);
     }
@@ -5150,15 +4981,7 @@ mod tests {
         assert_ne!(changed_context.genesis_hash, original_genesis);
         let error = verify_privacy_envelope_v1(&fixture.envelope, changed_context)
             .expect_err("the exact Orchard envelope must not replay across genesis");
-        assert!(
-            matches!(
-                error,
-                PrivacyVerificationErrorV1::Context(ref detail)
-                    if detail.code
-                        == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-            ),
-            "changed genesis must fail the typed network binding: {error:?}"
-        );
+        privacy_check!(bool => matches!( error, PrivacyVerificationErrorV1::Context(ref detail) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ), "changed genesis must fail the typed network binding: {error:?}");
     }
 
     #[test]
@@ -5167,11 +4990,7 @@ mod tests {
 
         let mut context = fixture.verification_context();
         context.orchard_state = None;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::MissingTrustedState
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::MissingTrustedState ));
 
         let other_namespace = PrivacyNamespaceV1::new(
             PrivacyProtocolIdV1::OrchardHalo2ActionsV1,
@@ -5187,11 +5006,7 @@ mod tests {
         );
         let mut context = fixture.verification_context();
         context.orchard_state = Some(&other_pool);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::NamespaceMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::NamespaceMismatch ));
 
         let wrong_asset = PrivacyOrchardPoolSnapshotV1::canonical_bootstrap_for_test(
             fixture.namespace,
@@ -5204,11 +5019,7 @@ mod tests {
         );
         let mut context = fixture.verification_context();
         context.orchard_state = Some(&wrong_asset);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::AssetMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::AssetMismatch ));
 
         let wrong_scope = PrivacyOrchardPoolSnapshotV1::canonical_bootstrap_for_test(
             fixture.namespace,
@@ -5218,52 +5029,30 @@ mod tests {
         );
         let mut context = fixture.verification_context();
         context.orchard_state = Some(&wrong_scope);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::PublicBalanceScopeMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::PublicBalanceScopeMismatch ));
 
         let mut stale_anchor = fixture.envelope.clone();
         let statement = orchard_statement_mut(&mut stale_anchor);
         statement.anchor = PrivacyRootV1::new([0xC4; 32]);
         statement.anchor_epoch += 1;
         refresh_statement_digest(&mut stale_anchor);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&stale_anchor, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&stale_anchor, fixture.verification_context()), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::AnchorNotRetained ));
 
         let mut context = fixture.verification_context();
         context.current_height = 101;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::Expired
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::Expired ));
 
         let mut invalid_commitment = fixture.envelope.clone();
         orchard_statement_mut(&mut invalid_commitment).actions[0].note_commitment = [u8::MAX; 32];
         refresh_statement_digest(&mut invalid_commitment);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &invalid_commitment,
-                fixture.verification_context()
-            ),
-            Err(PrivacyVerificationErrorV1::OrchardState(detail))
-                if detail.code == PrivacyOrchardStateFailureCodeV1::SuccessorDerivation
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &invalid_commitment, fixture.verification_context() ), Err(PrivacyVerificationErrorV1::OrchardState(detail)) if detail.code == PrivacyOrchardStateFailureCodeV1::SuccessorDerivation ));
 
         let mut wrong_width = fixture.envelope.clone();
         orchard_statement_mut(&mut wrong_width).actions[0]
             .encrypted_note
             .pop();
         refresh_statement_digest(&mut wrong_width);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&wrong_width, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&wrong_width, fixture.verification_context()), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let public_mutations: [fn(&mut OrchardHalo2ActionsStatementV1); 7] = [
             |statement| statement.context.transaction_intent_digest.0[0] ^= 1,
@@ -5278,13 +5067,7 @@ mod tests {
             let mut changed = fixture.envelope.clone();
             mutate(orchard_statement_mut(&mut changed));
             refresh_statement_digest(&mut changed);
-            assert!(
-                matches!(
-                    verify_privacy_envelope_v1(&changed, fixture.verification_context()),
-                    Err(PrivacyVerificationErrorV1::NativeOrchard(_))
-                ),
-                "every native public field must be proof/signature bound"
-            );
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed, fixture.verification_context()), Err(PrivacyVerificationErrorV1::NativeOrchard(_)) ), "every native public field must be proof/signature bound");
         }
 
         let mut changed_balance = fixture.envelope.clone();
@@ -5293,10 +5076,7 @@ mod tests {
             amount: 1,
         };
         refresh_statement_digest(&mut changed_balance);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&changed_balance, fixture.verification_context()),
-            Err(PrivacyVerificationErrorV1::NativeOrchard(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed_balance, fixture.verification_context()), Err(PrivacyVerificationErrorV1::NativeOrchard(_)) ));
 
         let PrivacyProofV1::OrchardHalo2ActionsV1(valid_proof) = &fixture.envelope.proof else {
             unreachable!("Orchard proof")
@@ -5329,10 +5109,7 @@ mod tests {
             let mut changed = fixture.envelope.clone();
             changed.proof =
                 PrivacyProofV1::OrchardHalo2ActionsV1(PrivacyProofBytesV1::new(invalid_bytes));
-            assert!(matches!(
-                verify_privacy_envelope_v1(&changed, fixture.verification_context()),
-                Err(PrivacyVerificationErrorV1::NativeOrchard(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed, fixture.verification_context()), Err(PrivacyVerificationErrorV1::NativeOrchard(_)) ));
         }
     }
 
@@ -5353,10 +5130,7 @@ mod tests {
             _ => panic!("missing FCMP++ ledger effect"),
         };
         assert_eq!(effect.namespace(), fixture.snapshot.namespace());
-        assert_eq!(
-            effect.bootstrap_digest(),
-            fixture.snapshot.bootstrap_digest()
-        );
+        privacy_check!(eq => effect.bootstrap_digest(), fixture.snapshot.bootstrap_digest());
         assert_eq!(effect.asset_definition_id(), &statement.asset_definition_id);
         assert_eq!(effect.current_root(), fixture.snapshot.current_root());
         assert_eq!(effect.current_epoch(), fixture.snapshot.current_epoch());
@@ -5366,24 +5140,14 @@ mod tests {
             .snapshot
             .derive_fcmp_successor(&statement.outputs)
             .expect("authoritative FCMP++ successor");
-        assert_eq!(
-            effect.next_root(),
-            expected_successor.root().history_commitment()
-        );
+        privacy_check!(eq => effect.next_root(), expected_successor.root().history_commitment());
         match effect.transition() {
             VerifiedProofManagedPoolTransitionV1::Fcmp {
                 key_images,
                 outputs,
                 successor_state,
             } => {
-                assert_eq!(
-                    key_images,
-                    &statement
-                        .inputs
-                        .iter()
-                        .map(|input| input.key_image)
-                        .collect::<Vec<_>>()
-                );
+                privacy_check!(eq => key_images, &statement .inputs .iter() .map(|input| input.key_image) .collect::<Vec<_>>());
                 assert_eq!(outputs, &statement.outputs);
                 assert_eq!(successor_state, &expected_successor);
             }
@@ -5409,17 +5173,11 @@ mod tests {
         };
         assert_eq!(historical_effect.current_root(), advanced.current_root());
         assert_eq!(historical_effect.current_epoch(), advanced.current_epoch());
-        assert_ne!(
-            historical_effect.current_root(),
-            statement.output_set_root.history_commitment()
-        );
+        privacy_check!(ne => historical_effect.current_root(), statement.output_set_root.history_commitment());
         let historical_successor = advanced
             .derive_fcmp_successor(&statement.outputs)
             .expect("current-head FCMP++ successor");
-        assert_eq!(
-            historical_effect.next_root(),
-            historical_successor.root().history_commitment()
-        );
+        privacy_check!(eq => historical_effect.next_root(), historical_successor.root().history_commitment());
     }
 
     #[test]
@@ -5436,10 +5194,7 @@ mod tests {
             .derive_note_successor(&fixture.statement.output_commitments)
             .expect("origin-head private-IVM successor");
         assert_eq!(prepared.namespace, fixture.snapshot.namespace());
-        assert_eq!(
-            prepared.bootstrap_digest,
-            fixture.snapshot.bootstrap_digest()
-        );
+        privacy_check!(eq => prepared.bootstrap_digest, fixture.snapshot.bootstrap_digest());
         assert_eq!(prepared.current_root, fixture.snapshot.current_root());
         assert_eq!(prepared.current_epoch, fixture.snapshot.current_epoch());
         assert_eq!(prepared.successor_state, expected);
@@ -5462,10 +5217,7 @@ mod tests {
             .derive_note_successor(&fixture.statement.output_commitments)
             .expect("current-head private-IVM successor");
         assert_eq!(historical.successor_state, expected_from_current);
-        assert_eq!(
-            historical.successor_state.epoch(),
-            advanced.current_epoch() + 1
-        );
+        privacy_check!(eq => historical.successor_state.epoch(), advanced.current_epoch() + 1);
     }
 
     #[test]
@@ -5474,36 +5226,14 @@ mod tests {
         let pristine = fixture.snapshot.clone();
         let namespace = fixture.expected_namespace();
 
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(&fixture.statement, namespace, None),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code
-                    == PrivacyIvmPrivateNoteStateFailureCodeV1::MissingTrustedState
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1(&fixture.statement, namespace, None), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::MissingTrustedState ));
 
         let no_current = fixture.snapshot.without_retained_current_root_for_test();
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&no_current),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code
-                    == PrivacyIvmPrivateNoteStateFailureCodeV1::CurrentRootNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&no_current), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::CurrentRootNotRetained ));
         let inconsistent = fixture
             .snapshot
             .with_inconsistent_note_output_count_for_test();
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&inconsistent),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::FrontierMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&inconsistent), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::FrontierMismatch ));
 
         let advanced = fixture
             .snapshot
@@ -5512,29 +5242,13 @@ mod tests {
             fixture.statement.root_epoch,
             fixture.statement.state_root,
         );
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&evicted),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&evicted), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AnchorNotRetained ));
 
         let mut unknown_anchor = fixture.statement.clone();
         let mut unknown_root = unknown_anchor.state_root.into_bytes();
         unknown_root[0] ^= 1;
         unknown_anchor.state_root = PrivacyRootV1::new(unknown_root);
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &unknown_anchor,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &unknown_anchor, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AnchorNotRetained ));
 
         for (pool_id, program_id) in [
             (
@@ -5559,15 +5273,7 @@ mod tests {
                         },
                     ),
                 );
-            assert!(matches!(
-                prepare_ivm_private_note_transition_v1(
-                    &fixture.statement,
-                    namespace,
-                    Some(&other),
-                ),
-                Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                    if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::NamespaceMismatch
-            ));
+            privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&other), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::NamespaceMismatch ));
         }
 
         let wrong_asset =
@@ -5586,15 +5292,7 @@ mod tests {
                     },
                 ),
             );
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&wrong_asset),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AssetMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&wrong_asset), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::AssetMismatch ));
 
         let wrong_scope =
             PrivacyProofManagedPoolSnapshotV1::canonical_private_note_bootstrap_for_test(
@@ -5611,48 +5309,18 @@ mod tests {
                     },
                 ),
             );
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&wrong_scope),
-            ),
-            Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail))
-                if detail.code
-                    == PrivacyIvmPrivateNoteStateFailureCodeV1::PublicBalanceScopeMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &fixture.statement, namespace, Some(&wrong_scope), ), Err(PrivacyVerificationErrorV1::IvmPrivateNoteState(detail)) if detail.code == PrivacyIvmPrivateNoteStateFailureCodeV1::PublicBalanceScopeMismatch ));
 
         let mut invalid_key = fixture.statement.clone();
         invalid_key.encrypted_outputs[0].ephemeral_public_key =
             PrivacyEncryptionKeyV1::new([u8::MAX; 32]);
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &invalid_key,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_))
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &invalid_key, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_)) ));
         let mut mismatched_commitment = fixture.statement.clone();
         mismatched_commitment.output_commitments[0] = PrivacyCommitmentV1::new([0xD6; 32]);
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &mismatched_commitment,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_))
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &mismatched_commitment, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_)) ));
         let mut omitted_ciphertext = fixture.statement.clone();
         omitted_ciphertext.encrypted_outputs.clear();
-        assert!(matches!(
-            prepare_ivm_private_note_transition_v1(
-                &omitted_ciphertext,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_))
-        ));
+        privacy_check!(bool => matches!( prepare_ivm_private_note_transition_v1( &omitted_ciphertext, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::NativeIvmPrivateNote(_)) ));
 
         assert_eq!(fixture.snapshot, pristine);
     }
@@ -5671,10 +5339,7 @@ mod tests {
             .derive_note_successor(&fixture.statement.output_commitments)
             .expect("origin-head PQ-MASP successor");
         assert_eq!(prepared.namespace, fixture.snapshot.namespace());
-        assert_eq!(
-            prepared.bootstrap_digest,
-            fixture.snapshot.bootstrap_digest()
-        );
+        privacy_check!(eq => prepared.bootstrap_digest, fixture.snapshot.bootstrap_digest());
         assert_eq!(prepared.current_root, fixture.snapshot.current_root());
         assert_eq!(prepared.current_epoch, fixture.snapshot.current_epoch());
         assert_eq!(prepared.successor_state, expected);
@@ -5697,10 +5362,7 @@ mod tests {
             .derive_note_successor(&fixture.statement.output_commitments)
             .expect("current-head PQ-MASP successor");
         assert_eq!(historical.successor_state, expected_from_current);
-        assert_eq!(
-            historical.successor_state.epoch(),
-            advanced.current_epoch() + 1
-        );
+        privacy_check!(eq => historical.successor_state.epoch(), advanced.current_epoch() + 1);
     }
 
     #[test]
@@ -5709,26 +5371,14 @@ mod tests {
         let pristine = fixture.snapshot.clone();
         let namespace = fixture.expected_namespace();
 
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, None),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::MissingTrustedState
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, None), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::MissingTrustedState ));
 
         let no_current = fixture.snapshot.without_retained_current_root_for_test();
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&no_current)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::CurrentRootNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&no_current)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::CurrentRootNotRetained ));
         let inconsistent = fixture
             .snapshot
             .with_inconsistent_note_output_count_for_test();
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&inconsistent)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::FrontierMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&inconsistent)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::FrontierMismatch ));
 
         let advanced = fixture
             .snapshot
@@ -5737,25 +5387,13 @@ mod tests {
             fixture.statement.anchor_epoch,
             fixture.statement.anchor,
         );
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&evicted)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&evicted)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained ));
 
         let mut unknown_anchor = fixture.statement.clone();
         let mut unknown_root = unknown_anchor.anchor.into_bytes();
         unknown_root[0] ^= 1;
         unknown_anchor.anchor = PrivacyRootV1::new(unknown_root);
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(
-                &unknown_anchor,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1( &unknown_anchor, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained ));
 
         let other_pool = PrivacyProofManagedPoolSnapshotV1::canonical_pq_masp_bootstrap_for_test(
             PrivacyProofManagedPoolBootstrapV1::PqMaspStarkV0(PrivacyPqMaspPoolBootstrapV1 {
@@ -5764,31 +5402,15 @@ mod tests {
                 initial_note_commitments: vec![fixture.input_commitment],
             }),
         );
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&other_pool)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::NamespaceMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&other_pool)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::NamespaceMismatch ));
 
         let ivm = IvmPrivateNotePreflightFixture::new();
         let cross_protocol = ivm.snapshot.with_namespace_for_test(namespace);
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(
-                &fixture.statement,
-                namespace,
-                Some(&cross_protocol),
-            ),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::ProtocolOrRoleMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1( &fixture.statement, namespace, Some(&cross_protocol), ), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::ProtocolOrRoleMismatch ));
         let wrong_role = fixture
             .snapshot
             .with_root_role_for_test(PrivacyRootRoleV1::ProgramState);
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&wrong_role)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::ProtocolOrRoleMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&wrong_role)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::ProtocolOrRoleMismatch ));
 
         let wrong_asset = PrivacyProofManagedPoolSnapshotV1::canonical_pq_masp_bootstrap_for_test(
             PrivacyProofManagedPoolBootstrapV1::PqMaspStarkV0(PrivacyPqMaspPoolBootstrapV1 {
@@ -5800,36 +5422,19 @@ mod tests {
                 initial_note_commitments: vec![fixture.input_commitment],
             }),
         );
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&wrong_asset)),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::AssetMismatch
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&fixture.statement, namespace, Some(&wrong_asset)), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::AssetMismatch ));
 
         let mut mismatched_commitment = fixture.statement.clone();
         mismatched_commitment.encrypted_outputs[0].commitment =
             PrivacyCommitmentV1::new([0xE5; 32]);
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(
-                &mismatched_commitment,
-                namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(_))
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1( &mismatched_commitment, namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::NativePqMasp(_)) ));
         let mut corrupt_ciphertext = fixture.statement.clone();
         corrupt_ciphertext.encrypted_outputs[0].ciphertext[0] ^= 1;
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&corrupt_ciphertext, namespace, Some(&fixture.snapshot),),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(_))
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&corrupt_ciphertext, namespace, Some(&fixture.snapshot),), Err(PrivacyVerificationErrorV1::NativePqMasp(_)) ));
         let mut wrong_key_digest = fixture.statement.clone();
         wrong_key_digest.note_encryption_key_digest =
             PrivacyNoteEncryptionKeyDigestV1::new([0xE6; 32]);
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&wrong_key_digest, namespace, Some(&fixture.snapshot),),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(_))
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&wrong_key_digest, namespace, Some(&fixture.snapshot),), Err(PrivacyVerificationErrorV1::NativePqMasp(_)) ));
 
         let mut reordered_keys = fixture.statement.clone();
         let mut second_commitment = reordered_keys.output_commitments[0].into_bytes();
@@ -5850,27 +5455,11 @@ mod tests {
         let ordered_namespace = PrivacyNamespaceV1::from_statement(
             &PrivacyStatementV1::PqMaspStarkV0(reordered_keys.clone()),
         );
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(
-                &reordered_keys,
-                ordered_namespace,
-                Some(&fixture.snapshot),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Ciphertext(
-                        PqMaspWireErrorV1::EncryptedOutputBinding
-                    )
-                )
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1( &reordered_keys, ordered_namespace, Some(&fixture.snapshot), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Ciphertext( PqMaspWireErrorV1::EncryptedOutputBinding ) ) ));
 
         let mut omitted_ciphertext = fixture.statement.clone();
         omitted_ciphertext.encrypted_outputs.clear();
-        assert!(matches!(
-            prepare_pq_masp_transition_v1(&omitted_ciphertext, namespace, Some(&fixture.snapshot),),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(_))
-        ));
+        privacy_check!(bool => matches!( prepare_pq_masp_transition_v1(&omitted_ciphertext, namespace, Some(&fixture.snapshot),), Err(PrivacyVerificationErrorV1::NativePqMasp(_)) ));
 
         assert_eq!(fixture.snapshot, pristine);
     }
@@ -5931,19 +5520,7 @@ mod tests {
 
         // A valid PQA1 wrapper around non-PQS1 bytes reaches and is rejected
         // by the inner native STARK verifier.
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &statement,
-                envelope.proof.bytes(),
-                &envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Proof(_)
-                )
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &statement, envelope.proof.bytes(), &envelope, &context(), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Proof(_) ) ));
 
         let mut changed_genesis_context = context();
         let proving_genesis = changed_genesis_context.genesis_hash;
@@ -5976,36 +5553,12 @@ mod tests {
         let mut changed_inner = outer.clone();
         *changed_inner.last_mut().expect("inner proof byte") ^= 1;
         let changed_inner_envelope = fixture.envelope(statement.clone(), changed_inner);
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &statement,
-                changed_inner_envelope.proof.bytes(),
-                &changed_inner_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Authorization(_)
-                )
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &statement, changed_inner_envelope.proof.bytes(), &changed_inner_envelope, &context(), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Authorization(_) ) ));
 
         let mut changed_signature = outer.clone();
         changed_signature[2_000] ^= 1;
         let changed_signature_envelope = fixture.envelope(statement.clone(), changed_signature);
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &statement,
-                changed_signature_envelope.proof.bytes(),
-                &changed_signature_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Authorization(_)
-                )
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &statement, changed_signature_envelope.proof.bytes(), &changed_signature_envelope, &context(), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Authorization(_) ) ));
 
         let wrong_keys = generate_mldsa_keypair_from_seed(
             MlDsaSuite::MlDsa65,
@@ -6025,72 +5578,26 @@ mod tests {
         )
         .expect("wrong-key PQA1 wrapper");
         let wrong_key_envelope = fixture.envelope(statement.clone(), wrong_key_outer);
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &statement,
-                wrong_key_envelope.proof.bytes(),
-                &wrong_key_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Authorization(
-                        PqMaspWireErrorV1::AuthorizationKeyMismatch
-                    )
-                )
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &statement, wrong_key_envelope.proof.bytes(), &wrong_key_envelope, &context(), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Authorization( PqMaspWireErrorV1::AuthorizationKeyMismatch ) ) ));
 
         let mut wrong_authorization_epoch = statement.clone();
         wrong_authorization_epoch.authorization_epoch += 1;
         let wrong_authorization_epoch_envelope =
             fixture.envelope(wrong_authorization_epoch.clone(), outer.clone());
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &wrong_authorization_epoch,
-                wrong_authorization_epoch_envelope.proof.bytes(),
-                &wrong_authorization_epoch_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::NativePqMasp(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyPqMaspNativeFailureSourceV1::Authorization(
-                        PqMaspWireErrorV1::AuthorizationFailed
-                    )
-                )
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &wrong_authorization_epoch, wrong_authorization_epoch_envelope.proof.bytes(), &wrong_authorization_epoch_envelope, &context(), ), Err(PrivacyVerificationErrorV1::NativePqMasp(detail)) if matches!( detail.source, PrivacyPqMaspNativeFailureSourceV1::Authorization( PqMaspWireErrorV1::AuthorizationFailed ) ) ));
 
         let mut wrong_epoch = statement.clone();
         wrong_epoch.anchor_epoch += 1;
         wrong_epoch.authorization_epoch += 1;
         let wrong_epoch_envelope = fixture.envelope(wrong_epoch.clone(), outer.clone());
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &wrong_epoch,
-                wrong_epoch_envelope.proof.bytes(),
-                &wrong_epoch_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &wrong_epoch, wrong_epoch_envelope.proof.bytes(), &wrong_epoch_envelope, &context(), ), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained ));
 
         let mut wrong_anchor = statement.clone();
         let mut root = wrong_anchor.anchor.into_bytes();
         root[0] ^= 1;
         wrong_anchor.anchor = PrivacyRootV1::new(root);
         let wrong_anchor_envelope = fixture.envelope(wrong_anchor.clone(), outer);
-        assert!(matches!(
-            verify_pq_masp_action_v1(
-                &wrong_anchor,
-                wrong_anchor_envelope.proof.bytes(),
-                &wrong_anchor_envelope,
-                &context(),
-            ),
-            Err(PrivacyVerificationErrorV1::PqMaspState(detail))
-                if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_pq_masp_action_v1( &wrong_anchor, wrong_anchor_envelope.proof.bytes(), &wrong_anchor_envelope, &context(), ), Err(PrivacyVerificationErrorV1::PqMaspState(detail)) if detail.code == PrivacyPqMaspStateFailureCodeV1::AnchorNotRetained ));
 
         assert_eq!(fixture.snapshot, pristine);
     }
@@ -6100,14 +5607,7 @@ mod tests {
         let fixture = fcmp_fixture();
         let pristine = fixture.snapshot.clone();
 
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(None)
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::MissingTrustedState
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(None) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::MissingTrustedState ));
 
         let statement = match &fixture.envelope.statement {
             PrivacyStatementV1::MoneroFcmpPlusPlusV1(statement) => statement,
@@ -6120,14 +5620,7 @@ mod tests {
                 initial_outputs: vec![fixture.initial_output],
             }),
         );
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(Some(&other_namespace))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::NamespaceMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(Some(&other_namespace)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::NamespaceMismatch ));
 
         let wrong_asset = PrivacyProofManagedPoolSnapshotV1::canonical_fcmp_bootstrap_for_test(
             PrivacyProofManagedPoolBootstrapV1::MoneroFcmpPlusPlusV1(PrivacyFcmpPoolBootstrapV1 {
@@ -6139,35 +5632,14 @@ mod tests {
                 initial_outputs: vec![fixture.initial_output],
             }),
         );
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(Some(&wrong_asset))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::AssetMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(Some(&wrong_asset)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::AssetMismatch ));
 
         let no_current = fixture.snapshot.without_retained_current_root_for_test();
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(Some(&no_current))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::CurrentRootNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(Some(&no_current)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::CurrentRootNotRetained ));
         let inconsistent = fixture
             .snapshot
             .with_inconsistent_fcmp_output_count_for_test();
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(Some(&inconsistent))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::FrontierMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(Some(&inconsistent)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::FrontierMismatch ));
 
         let (unrelated_native, _, _) = fcmp_test_spendable_output_v1(103, 107, 109, 1, 113);
         let advanced = fixture
@@ -6177,14 +5649,7 @@ mod tests {
             statement.root_epoch,
             statement.output_set_root.history_commitment(),
         );
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(Some(&evicted))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(Some(&evicted)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::AnchorNotRetained ));
 
         let mut unknown_anchor = fixture.envelope.clone();
         let (other_native, _, _) = fcmp_test_spendable_output_v1(127, 131, 137, 1, 139);
@@ -6198,14 +5663,7 @@ mod tests {
         other_typed_root.validate().expect("typed other root");
         fcmp_statement_mut(&mut unknown_anchor).output_set_root = other_typed_root;
         refresh_statement_digest(&mut unknown_anchor);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &unknown_anchor,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::FcmpState(detail))
-                if detail.code == PrivacyFcmpStateFailureCodeV1::AnchorNotRetained
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &unknown_anchor, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::FcmpState(detail)) if detail.code == PrivacyFcmpStateFailureCodeV1::AnchorNotRetained ));
         assert_eq!(fixture.snapshot, pristine);
     }
 
@@ -6220,15 +5678,7 @@ mod tests {
         };
         let middle = proof.bytes.len() / 2;
         proof.bytes[middle] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &corrupt_proof,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code
-                    == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &corrupt_proof, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ));
 
         let mut corrupt_range_proof = fixture.envelope.clone();
         let PrivacyProofV1::MoneroFcmpPlusPlusV1(proof) = &mut corrupt_range_proof.proof else {
@@ -6236,13 +5686,7 @@ mod tests {
         };
         let last = proof.bytes.len() - 1;
         proof.bytes[last] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &corrupt_range_proof,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &corrupt_range_proof, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut mismatching_output_count = fixture.envelope.clone();
         let PrivacyProofV1::MoneroFcmpPlusPlusV1(proof) = &mut mismatching_output_count.proof
@@ -6250,52 +5694,28 @@ mod tests {
             unreachable!("FCMP++ proof")
         };
         proof.bytes[6] = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &mismatching_output_count,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &mismatching_output_count, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut changed_commitment = fixture.envelope.clone();
         let statement = fcmp_statement_mut(&mut changed_commitment);
         statement.outputs[0].amount_commitment = fixture.initial_output.amount_commitment;
         statement.encrypted_outputs[0].output_id = statement.outputs[0].output_id();
         refresh_statement_digest(&mut changed_commitment);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &changed_commitment,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &changed_commitment, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut omitted_output = fixture.envelope.clone();
         let statement = fcmp_statement_mut(&mut omitted_output);
         statement.outputs.pop();
         statement.encrypted_outputs.pop();
         refresh_statement_digest(&mut omitted_output);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &omitted_output,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &omitted_output, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut reordered = fixture.envelope.clone();
         let statement = fcmp_statement_mut(&mut reordered);
         statement.outputs.swap(0, 1);
         statement.encrypted_outputs.swap(0, 1);
         refresh_statement_digest(&mut reordered);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &reordered,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &reordered, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut changed_intent = fixture.envelope.clone();
         fcmp_statement_mut(&mut changed_intent)
@@ -6303,58 +5723,28 @@ mod tests {
             .transaction_intent_digest
             .0[0] ^= 1;
         refresh_statement_digest(&mut changed_intent);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &changed_intent,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &changed_intent, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut tampered_ciphertext = fixture.envelope.clone();
         fcmp_statement_mut(&mut tampered_ciphertext).encrypted_outputs[0].ciphertext[40] ^= 1;
         refresh_statement_digest(&mut tampered_ciphertext);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &tampered_ciphertext,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &tampered_ciphertext, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
         let mut invalid_codec = fixture.envelope.clone();
         fcmp_statement_mut(&mut invalid_codec).encrypted_outputs[0].ciphertext[0] ^= 1;
         refresh_statement_digest(&mut invalid_codec);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &invalid_codec,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &invalid_codec, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
         let mut invalid_ephemeral = fixture.envelope.clone();
         fcmp_statement_mut(&mut invalid_ephemeral).encrypted_outputs[0].ephemeral_public_key =
             PrivacyEncryptionKeyV1::new([u8::MAX; 32]);
         refresh_statement_digest(&mut invalid_ephemeral);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &invalid_ephemeral,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &invalid_ephemeral, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut duplicate_output = fixture.envelope.clone();
         let statement = fcmp_statement_mut(&mut duplicate_output);
         statement.outputs[1] = statement.outputs[0];
         statement.encrypted_outputs[1].output_id = statement.outputs[0].output_id();
         refresh_statement_digest(&mut duplicate_output);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &duplicate_output,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &duplicate_output, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut too_many_inputs = fixture.envelope.clone();
         let statement = fcmp_statement_mut(&mut too_many_inputs);
@@ -6373,13 +5763,7 @@ mod tests {
             statement.inputs.push(input);
         }
         refresh_statement_digest(&mut too_many_inputs);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &too_many_inputs,
-                fixture.verification_context(Some(&fixture.snapshot))
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &too_many_inputs, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
         assert_eq!(fixture.snapshot, pristine);
     }
 
@@ -6397,16 +5781,7 @@ mod tests {
             let mut changed = fixture.envelope.clone();
             mutate(&mut fcmp_statement_mut(&mut changed).inputs[0]);
             refresh_statement_digest(&mut changed);
-            assert!(
-                matches!(
-                    verify_privacy_envelope_v1(
-                        &changed,
-                        fixture.verification_context(Some(&fixture.snapshot))
-                    ),
-                    Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-                ),
-                "every authoritative O~/I~/R/C~/L component must be proof bound"
-            );
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &changed, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ), "every authoritative O~/I~/R/C~/L component must be proof bound");
         }
 
         let statement_mutations: [(&str, fn(&mut MoneroFcmpPlusPlusStatementV1)); 4] = [
@@ -6431,16 +5806,7 @@ mod tests {
             let mut changed = fixture.envelope.clone();
             mutate(fcmp_statement_mut(&mut changed));
             refresh_statement_digest(&mut changed);
-            assert!(
-                matches!(
-                    verify_privacy_envelope_v1(
-                        &changed,
-                        fixture.verification_context(Some(&fixture.snapshot))
-                    ),
-                    Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-                ),
-                "FCMP++ proof accepted a structurally valid {label} substitution"
-            );
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &changed, fixture.verification_context(Some(&fixture.snapshot)) ), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ), "FCMP++ proof accepted a structurally valid {label} substitution");
         }
 
         let other_network = network_id(0xA8);
@@ -6450,10 +5816,7 @@ mod tests {
         let mut cross_chain_context = fixture.verification_context(Some(&fixture.snapshot));
         cross_chain_context.network_id = &other_network;
         cross_chain_context.genesis_hash = *other_network.as_bytes();
-        assert!(matches!(
-            verify_privacy_envelope_v1(&cross_chain, cross_chain_context),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&cross_chain, cross_chain_context), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
 
         let mut other_action = fixture.envelope.clone();
         fcmp_statement_mut(&mut other_action).context.action_index = 1;
@@ -6462,22 +5825,7 @@ mod tests {
         other_action_context.expected_action_index = 1;
         let action_error = verify_privacy_envelope_v1(&other_action, other_action_context)
             .expect_err("the first-release Taira action limit admits only index zero");
-        assert!(
-            matches!(
-                &action_error,
-                PrivacyVerificationErrorV1::Envelope(detail)
-                    if matches!(
-                        detail.source,
-                        PrivacyProofEnvelopeValidationError::Statement(
-                            PrivacyStatementValidationError::ActionIndexOutOfBounds {
-                                index: 1,
-                                max_actions: 1,
-                            }
-                        )
-                    )
-            ),
-            "unexpected canonical action-index rejection: {action_error:?}"
-        );
+        privacy_check!(bool => matches!( &action_error, PrivacyVerificationErrorV1::Envelope(detail) if matches!( detail.source, PrivacyProofEnvelopeValidationError::Statement( PrivacyStatementValidationError::ActionIndexOutOfBounds { index: 1, max_actions: 1, } ) ) ), "unexpected canonical action-index rejection: {action_error:?}");
 
         // The Taira limit makes a second canonical action index impossible,
         // so exercise the lower native binding directly. This distinguishes
@@ -6542,10 +5890,7 @@ mod tests {
 
         let mut other_genesis_context = fixture.verification_context(Some(&fixture.snapshot));
         other_genesis_context.genesis_hash[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, other_genesis_context),
-            Err(PrivacyVerificationErrorV1::NativeFcmp(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, other_genesis_context), Err(PrivacyVerificationErrorV1::NativeFcmp(_)) ));
     }
 
     #[test]
@@ -6560,29 +5905,17 @@ mod tests {
         other_network_context.genesis_hash = *other_network.as_bytes();
         let error = verify_privacy_envelope_v1(&envelope, other_network_context)
             .expect_err("wrong network");
-        assert!(matches!(
-            error,
-            PrivacyVerificationErrorV1::Context(detail)
-                if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkIdMismatch
-        ));
+        privacy_check!(bool => matches!( error, PrivacyVerificationErrorV1::Context(detail) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkIdMismatch ));
 
         let mut context = verification_context(&activation, &network_id);
         context.expected_action_index = 1;
         let error = verify_privacy_envelope_v1(&envelope, context).expect_err("wrong action index");
-        assert!(matches!(
-            error,
-            PrivacyVerificationErrorV1::Context(detail)
-                if detail.code == PrivacyVerificationContextFailureCodeV1::ActionIndexMismatch
-        ));
+        privacy_check!(bool => matches!( error, PrivacyVerificationErrorV1::Context(detail) if detail.code == PrivacyVerificationContextFailureCodeV1::ActionIndexMismatch ));
 
         let mut context = verification_context(&activation, &network_id);
         context.genesis_hash = [0; 32];
         let error = verify_privacy_envelope_v1(&envelope, context).expect_err("zero genesis");
-        assert!(matches!(
-            error,
-            PrivacyVerificationErrorV1::Context(detail)
-                if detail.code == PrivacyVerificationContextFailureCodeV1::ZeroGenesisHash
-        ));
+        privacy_check!(bool => matches!( error, PrivacyVerificationErrorV1::Context(detail) if detail.code == PrivacyVerificationContextFailureCodeV1::ZeroGenesisHash ));
     }
 
     #[test]
@@ -6599,27 +5932,17 @@ mod tests {
         let mut all_invalid_context = verification_context(&altered_activation, &wrong_network);
         all_invalid_context.genesis_hash = [0; 32];
         all_invalid_context.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&malformed_envelope, all_invalid_context),
-            Err(PrivacyVerificationErrorV1::CompiledActivation(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&malformed_envelope, all_invalid_context), Err(PrivacyVerificationErrorV1::CompiledActivation(_)) ));
 
         let mut envelope_and_context_invalid = verification_context(&activation, &wrong_network);
         envelope_and_context_invalid.genesis_hash = [0; 32];
         envelope_and_context_invalid.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&malformed_envelope, envelope_and_context_invalid),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&malformed_envelope, envelope_and_context_invalid), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut context_only_invalid = verification_context(&activation, &wrong_network);
         context_only_invalid.genesis_hash = [0; 32];
         context_only_invalid.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context_only_invalid),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code == PrivacyVerificationContextFailureCodeV1::ZeroGenesisHash
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context_only_invalid), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::ZeroGenesisHash ));
     }
 
     #[test]
@@ -6628,13 +5951,7 @@ mod tests {
 
         let mut altered_activation = activation;
         altered_activation.verifier_digest.0[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &envelope,
-                verification_context(&altered_activation, &network_id)
-            ),
-            Err(PrivacyVerificationErrorV1::CompiledActivation(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &envelope, verification_context(&altered_activation, &network_id) ), Err(PrivacyVerificationErrorV1::CompiledActivation(_)) ));
 
         let mut altered_statement = envelope.clone();
         let PrivacyStatementV1::VeRangeTransparentRangeV1(statement) =
@@ -6647,15 +5964,7 @@ mod tests {
             .statement
             .digest()
             .expect("changed digest");
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &altered_statement,
-                verification_context(&activation, &network_id)
-            ),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code
-                    == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &altered_statement, verification_context(&activation, &network_id) ), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ));
 
         let mut altered_proof = envelope.clone();
         let PrivacyProofV1::VeRangeTransparentRangeV1(proof) = &mut altered_proof.proof else {
@@ -6663,20 +5972,11 @@ mod tests {
         };
         let last = proof.bytes.last_mut().expect("proof is non-empty");
         *last ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &altered_proof,
-                verification_context(&activation, &network_id)
-            ),
-            Err(PrivacyVerificationErrorV1::NativeVeRange(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &altered_proof, verification_context(&activation, &network_id) ), Err(PrivacyVerificationErrorV1::NativeVeRange(_)) ));
 
         let mut context = verification_context(&activation, &network_id);
         context.genesis_hash[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::NativeVeRange(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::NativeVeRange(_)) ));
     }
 
     #[test]
@@ -6811,37 +6111,14 @@ mod tests {
             proposed_at_height: 1,
             activate_at_height: 20,
         });
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &envelope,
-                verification_context(&proposed, &network_id)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyProofEnvelopeValidationError::ActivationNotActive
-                )
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &envelope, verification_context(&proposed, &network_id) ), Err(PrivacyVerificationErrorV1::Envelope(detail)) if matches!( detail.source, PrivacyProofEnvelopeValidationError::ActivationNotActive ) ));
 
         let mut future = activation;
         let PrivacyProtocolLifecycleV1::Active(ref mut active) = future.lifecycle else {
             unreachable!("active fixture")
         };
         active.state_since_height = 11;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &envelope,
-                verification_context(&future, &network_id)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(detail))
-                if matches!(
-                    detail.source,
-                    PrivacyProofEnvelopeValidationError::ActivationNotEffective {
-                        current_height: 10,
-                        effective_height: 11,
-                    }
-                )
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &envelope, verification_context(&future, &network_id) ), Err(PrivacyVerificationErrorV1::Envelope(detail)) if matches!( detail.source, PrivacyProofEnvelopeValidationError::ActivationNotEffective { current_height: 10, effective_height: 11, } ) ));
 
         let replay_network = self::network_id(0xA8);
         let mut replayed = envelope.clone();
@@ -6849,21 +6126,14 @@ mod tests {
         refresh_statement_digest(&mut replayed);
         let mut replay_context = verification_context(&activation, &replay_network);
         replay_context.genesis_hash = *replay_network.as_bytes();
-        assert!(matches!(
-            verify_privacy_envelope_v1(&replayed, replay_context),
-            Err(PrivacyVerificationErrorV1::NativeVeRange(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&replayed, replay_context), Err(PrivacyVerificationErrorV1::NativeVeRange(_)) ));
 
         let mut replayed = envelope.clone();
         verange_statement_mut(&mut replayed).context.action_index = 1;
         refresh_statement_digest(&mut replayed);
         let mut context = verification_context(&activation, &network_id);
         context.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&replayed, context),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-                | Err(PrivacyVerificationErrorV1::NativeVeRange(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&replayed, context), Err(PrivacyVerificationErrorV1::Envelope(_)) | Err(PrivacyVerificationErrorV1::NativeVeRange(_)) ));
     }
 
     #[test]
@@ -6880,14 +6150,8 @@ mod tests {
             fixture.verification_context(&TEST_CONSENSUS_LIMITS),
         )
         .expect("valid native Jindo proof");
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0
-        );
-        assert_eq!(
-            effects.statement_digest(),
-            fixture.envelope.statement_digest
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::IrohaJindoPolynomialCommitmentV0);
+        privacy_check!(eq => effects.statement_digest(), fixture.envelope.statement_digest);
         assert_eq!(effects.action_index(), 0);
         assert_eq!(effects.ledger(), &VerifiedPrivacyLedgerEffectsV1::None);
 
@@ -6902,25 +6166,14 @@ mod tests {
 
         let mut one_byte_below = exact_limit;
         one_byte_below.max_proof_bytes_per_action = proof_len - 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(&one_byte_below)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(&one_byte_below) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     #[test]
     fn vega_runtime_dispatches_to_the_native_verifier_and_enforces_its_tighter_cap() {
         let (envelope, activation, network_id, issuer_record) = vega_invalid_proof_fixture();
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code
-                    == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ));
 
         let mut oversized = envelope.clone();
         oversized.proof =
@@ -6930,20 +6183,14 @@ mod tests {
                     + 1
             ]));
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&oversized, context),
-            Err(PrivacyVerificationErrorV1::NativeVega(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&oversized, context), Err(PrivacyVerificationErrorV1::NativeVega(_)) ));
 
         for bytes in [Vec::new(), vec![0; 1], vec![0; 32]] {
             let mut malformed = envelope.clone();
             malformed.proof =
                 PrivacyProofV1::VegaExistingCredentialZkV0(PrivacyProofBytesV1::new(bytes));
             let context = vega_verification_context(&activation, &network_id, &issuer_record);
-            assert!(matches!(
-                verify_privacy_envelope_v1(&malformed, context),
-                Err(PrivacyVerificationErrorV1::Envelope(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1(&malformed, context), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
         }
     }
 
@@ -6952,21 +6199,13 @@ mod tests {
         let (envelope, activation, network_id, issuer_record) = vega_invalid_proof_fixture();
 
         let context = verification_context(&activation, &network_id);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::MissingTrustedIssuer
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::MissingTrustedIssuer ));
 
         let mut unknown = envelope.clone();
         vega_statement_mut(&mut unknown).issuer_id = PrivacyIssuerIdV1::new([0x42; 32]);
         refresh_statement_digest(&mut unknown);
         let context = verification_context(&activation, &network_id);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&unknown, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::MissingTrustedIssuer
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&unknown, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::MissingTrustedIssuer ));
 
         let revoked = PrivacyVegaIssuerRecordV1::new(
             issuer_record.issuer_id,
@@ -6982,50 +6221,30 @@ mod tests {
         )
         .expect("canonical terminal Vega issuer record");
         let context = vega_verification_context(&activation, &network_id, &revoked);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::IssuerRevoked
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::IssuerRevoked ));
 
         let mut stale_epoch = envelope.clone();
         vega_statement_mut(&mut stale_epoch).issuer_record_epoch += 1;
         refresh_statement_digest(&mut stale_epoch);
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&stale_epoch, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::IssuerEpochMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&stale_epoch, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::IssuerEpochMismatch ));
 
         let mut wrong_digest = envelope.clone();
         vega_statement_mut(&mut wrong_digest).issuer_record_digest.0[0] ^= 1;
         refresh_statement_digest(&mut wrong_digest);
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&wrong_digest, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::IssuerRecordDigestMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&wrong_digest, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::IssuerRecordDigestMismatch ));
 
         let mut wrong_key = envelope.clone();
         vega_statement_mut(&mut wrong_key).issuer_public_key.0[0] ^= 1;
         refresh_statement_digest(&mut wrong_key);
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&wrong_key, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::IssuerPublicKeyMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&wrong_key, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::IssuerPublicKeyMismatch ));
 
         let mut corrupt = issuer_record;
         corrupt.record_digest.0[0] ^= 1;
         let context = vega_verification_context(&activation, &network_id, &corrupt);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::VegaState(detail))
-                if detail.code == PrivacyVegaStateFailureCodeV1::InvalidTrustedIssuer
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::VegaState(detail)) if detail.code == PrivacyVegaStateFailureCodeV1::InvalidTrustedIssuer ));
     }
 
     #[test]
@@ -7038,10 +6257,7 @@ mod tests {
         ] {
             let mut context = vega_verification_context(&activation, &network_id, &issuer_record);
             context.block_timestamp_ms = timestamp;
-            assert!(matches!(
-                verify_privacy_envelope_v1(&envelope, context),
-                Err(PrivacyVerificationErrorV1::NativeVega(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::NativeVega(_)) ));
         }
 
         let mut changed_device = envelope.clone();
@@ -7050,10 +6266,7 @@ mod tests {
             .0[0] ^= 1;
         refresh_statement_digest(&mut changed_device);
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&changed_device, context),
-            Err(PrivacyVerificationErrorV1::NativeVega(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed_device, context), Err(PrivacyVerificationErrorV1::NativeVega(_)) ));
 
         let mut replayed_intent = envelope.clone();
         vega_statement_mut(&mut replayed_intent)
@@ -7062,36 +6275,23 @@ mod tests {
             .0[0] ^= 1;
         refresh_statement_digest(&mut replayed_intent);
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&replayed_intent, context),
-            Err(PrivacyVerificationErrorV1::NativeVega(detail))
-                if detail.source == VegaMdlError::DeviceAuthenticationDigestMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&replayed_intent, context), Err(PrivacyVerificationErrorV1::NativeVega(detail)) if detail.source == VegaMdlError::DeviceAuthenticationDigestMismatch ));
 
         let mut changed_genesis =
             vega_verification_context(&activation, &network_id, &issuer_record);
         changed_genesis.genesis_hash[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, changed_genesis),
-            Err(PrivacyVerificationErrorV1::NativeVega(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, changed_genesis), Err(PrivacyVerificationErrorV1::NativeVega(_)) ));
 
         let mut cross_suite = envelope.clone();
         cross_suite.proof =
             PrivacyProofV1::VeRangeTransparentRangeV1(PrivacyProofBytesV1::new(vec![0x51]));
         let context = vega_verification_context(&activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&cross_suite, context),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&cross_suite, context), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut altered_activation = activation;
         altered_activation.verifier_digest.0[0] ^= 1;
         let context = vega_verification_context(&altered_activation, &network_id, &issuer_record);
-        assert!(matches!(
-            verify_privacy_envelope_v1(&envelope, context),
-            Err(PrivacyVerificationErrorV1::CompiledActivation(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&envelope, context), Err(PrivacyVerificationErrorV1::CompiledActivation(_)) ));
     }
 
     #[test]
@@ -7148,37 +6348,19 @@ mod tests {
         let mut empty = fixture.envelope.clone();
         empty.proof =
             PrivacyProofV1::IrohaJindoPolynomialCommitmentV0(PrivacyProofBytesV1::new(Vec::new()));
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &empty,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &empty, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut all_zero = fixture.envelope.clone();
         all_zero.proof = PrivacyProofV1::IrohaJindoPolynomialCommitmentV0(
             PrivacyProofBytesV1::new(vec![0; proof_len]),
         );
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &all_zero,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &all_zero, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut cross_suite = fixture.envelope.clone();
         cross_suite.proof = PrivacyProofV1::VeRangeTransparentRangeV1(PrivacyProofBytesV1::new(
             valid_proof.as_bytes().to_vec(),
         ));
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &cross_suite,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &cross_suite, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     #[test]
@@ -7187,13 +6369,7 @@ mod tests {
 
         let mut stale_digest = fixture.envelope.clone();
         jindo_statement_mut(&mut stale_digest).claimed_evaluations[0] = jindo_field(17);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &stale_digest,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &stale_digest, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut changed_intent = fixture.envelope.clone();
         jindo_statement_mut(&mut changed_intent)
@@ -7257,12 +6433,7 @@ mod tests {
 
         let mut changed_genesis_context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         changed_genesis_context.genesis_hash[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, changed_genesis_context),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code
-                    == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, changed_genesis_context), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ));
 
         let mut changed_action = fixture.envelope.clone();
         jindo_statement_mut(&mut changed_action)
@@ -7271,11 +6442,7 @@ mod tests {
         refresh_statement_digest(&mut changed_action);
         let mut action_context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         action_context.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&changed_action, action_context),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-                | Err(PrivacyVerificationErrorV1::NativeJindo(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed_action, action_context), Err(PrivacyVerificationErrorV1::Envelope(_)) | Err(PrivacyVerificationErrorV1::NativeJindo(_)) ));
 
         let governed_mutations: [fn(&mut PrivacyProofEnvelopeV1); 5] = [
             |value| value.parameter_id.0[0] ^= 1,
@@ -7287,23 +6454,14 @@ mod tests {
         for mutate in governed_mutations {
             let mut candidate = fixture.envelope.clone();
             mutate(&mut candidate);
-            assert!(matches!(
-                verify_privacy_envelope_v1(
-                    &candidate,
-                    fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-                ),
-                Err(PrivacyVerificationErrorV1::Envelope(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &candidate, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
         }
 
         let mut altered_activation = fixture.activation;
         altered_activation.verifier_digest.0[0] ^= 1;
         let mut context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         context.activation = &altered_activation;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, context),
-            Err(PrivacyVerificationErrorV1::CompiledActivation(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, context), Err(PrivacyVerificationErrorV1::CompiledActivation(_)) ));
     }
 
     #[test]
@@ -7319,14 +6477,8 @@ mod tests {
             fixture.verification_context(&TEST_CONSENSUS_LIMITS),
         )
         .expect("valid Bootle/Lantern presentation");
-        assert_eq!(
-            effects.protocol_id(),
-            PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1
-        );
-        assert_eq!(
-            effects.statement_digest(),
-            fixture.envelope.statement_digest
-        );
+        privacy_check!(eq => effects.protocol_id(), PrivacyProtocolIdV1::IrohaBootleLanternAnoncredV1);
+        privacy_check!(eq => effects.statement_digest(), fixture.envelope.statement_digest);
         assert_eq!(effects.action_index(), 0);
         assert_eq!(effects.ledger(), &VerifiedPrivacyLedgerEffectsV1::None);
 
@@ -7342,13 +6494,7 @@ mod tests {
 
         let mut one_byte_below = exact_limit;
         one_byte_below.max_proof_bytes_per_action = proof_len - 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &fixture.envelope,
-                fixture.verification_context(&one_byte_below)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &fixture.envelope, fixture.verification_context(&one_byte_below) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     include!("privacy_verifier/bootle_lantern_policy_test.rs");
@@ -7368,16 +6514,7 @@ mod tests {
                 unreachable!("Bootle/Lantern fixture")
             };
             bytes.bytes.truncate(length);
-            assert!(
-                matches!(
-                    verify_privacy_envelope_v1(
-                        &candidate,
-                        fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-                    ),
-                    Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-                ),
-                "truncated Bootle/Lantern proof length {length} was not rejected by the native boundary"
-            );
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &candidate, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ), "truncated Bootle/Lantern proof length {length} was not rejected by the native boundary");
         }
 
         for suffix in [&[0_u8][..], &[0xff][..], &[0, 0xff][..]] {
@@ -7386,13 +6523,7 @@ mod tests {
                 unreachable!("Bootle/Lantern fixture")
             };
             bytes.bytes.extend_from_slice(suffix);
-            assert!(matches!(
-                verify_privacy_envelope_v1(
-                    &candidate,
-                    fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-                ),
-                Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &candidate, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ));
         }
 
         for offset in [0, 1, proof_len / 3, proof_len / 2, proof_len - 1] {
@@ -7401,13 +6532,7 @@ mod tests {
                 unreachable!("Bootle/Lantern fixture")
             };
             bytes.bytes[offset] ^= 0x80;
-            assert!(matches!(
-                verify_privacy_envelope_v1(
-                    &candidate,
-                    fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-                ),
-                Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &candidate, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ));
         }
 
         let mut noncanonical_residue = fixture.envelope.clone();
@@ -7416,27 +6541,13 @@ mod tests {
             unreachable!("Bootle/Lantern fixture")
         };
         bytes.bytes[8..16].fill(0xff);
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &noncanonical_residue,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Context(detail))
-                if detail.code
-                    == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &noncanonical_residue, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Context(detail)) if detail.code == PrivacyVerificationContextFailureCodeV1::NetworkGenesisMismatch ));
 
         let mut cross_suite = fixture.envelope.clone();
         cross_suite.proof = PrivacyProofV1::IrohaJindoPolynomialCommitmentV0(
             PrivacyProofBytesV1::new(valid_proof.as_bytes().to_vec()),
         );
-        assert!(matches!(
-            verify_privacy_envelope_v1(
-                &cross_suite,
-                fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-            ),
-            Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1( &cross_suite, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::Envelope(_)) ));
     }
 
     #[test]
@@ -7457,13 +6568,7 @@ mod tests {
             let mut candidate = fixture.envelope.clone();
             mutate(bootle_lantern_statement_mut(&mut candidate));
             refresh_statement_digest(&mut candidate);
-            assert!(matches!(
-                verify_privacy_envelope_v1(
-                    &candidate,
-                    fixture.verification_context(&TEST_CONSENSUS_LIMITS)
-                ),
-                Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-            ));
+            privacy_check!(bool => matches!( verify_privacy_envelope_v1( &candidate, fixture.verification_context(&TEST_CONSENSUS_LIMITS) ), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ));
         }
 
         let replay_network = network_id(0xA8);
@@ -7475,17 +6580,11 @@ mod tests {
         let mut replay_context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         replay_context.network_id = &replay_network;
         replay_context.genesis_hash = *replay_network.as_bytes();
-        assert!(matches!(
-            verify_privacy_envelope_v1(&changed_network, replay_context),
-            Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed_network, replay_context), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ));
 
         let mut changed_genesis = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         changed_genesis.genesis_hash[0] ^= 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, changed_genesis),
-            Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, changed_genesis), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) ));
 
         let mut changed_action = fixture.envelope.clone();
         bootle_lantern_statement_mut(&mut changed_action)
@@ -7494,20 +6593,13 @@ mod tests {
         refresh_statement_digest(&mut changed_action);
         let mut action_context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         action_context.expected_action_index = 1;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&changed_action, action_context),
-            Err(PrivacyVerificationErrorV1::NativeBootleLantern(_))
-                | Err(PrivacyVerificationErrorV1::Envelope(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&changed_action, action_context), Err(PrivacyVerificationErrorV1::NativeBootleLantern(_)) | Err(PrivacyVerificationErrorV1::Envelope(_)) ));
 
         let mut altered_activation = fixture.activation;
         altered_activation.engine_manifest_digest.0[0] ^= 1;
         let mut activation_context = fixture.verification_context(&TEST_CONSENSUS_LIMITS);
         activation_context.activation = &altered_activation;
-        assert!(matches!(
-            verify_privacy_envelope_v1(&fixture.envelope, activation_context),
-            Err(PrivacyVerificationErrorV1::CompiledActivation(_))
-        ));
+        privacy_check!(bool => matches!( verify_privacy_envelope_v1(&fixture.envelope, activation_context), Err(PrivacyVerificationErrorV1::CompiledActivation(_)) ));
     }
 
     include!("privacy_verifier/governed_binding_tests.rs");

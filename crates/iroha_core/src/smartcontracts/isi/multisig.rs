@@ -3389,12 +3389,363 @@ mod tests {
 
     include!("multisig/core_execution_tests.rs");
 
+    fn random_account_id() -> AccountId {
+        new_account_id(&checked_keypair())
+    }
+
+    fn domain_name_lease_entry(
+        owner: &AccountId,
+        domain_id: &iroha_data_model::domain::DomainId,
+    ) -> (iroha_data_model::state_path::StatePath, Vec<u8>) {
+        let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
+        let address =
+            iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
+        let record = iroha_data_model::sns::NameRecordV1::new(
+            selector.clone(),
+            owner.clone(),
+            vec![iroha_data_model::sns::NameControllerV1::account(&address)],
+            0,
+            0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            Metadata::default(),
+        );
+        (
+            crate::sns::record_storage_key(&selector),
+            norito::codec::Encode::encode(&record),
+        )
+    }
+
+    fn register_domain_accounts(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        domain_id: &DomainId,
+        registration: TestDomainRegistration,
+        accounts: &[(&AccountId, &str)],
+    ) {
+        match registration {
+            TestDomainRegistration::WithNameLease => register_domain_with_name_lease(
+                state_transaction,
+                authority,
+                domain_id,
+                "domain registration",
+            ),
+            TestDomainRegistration::Plain => Register::domain(Domain::new(domain_id.clone()))
+                .execute(authority, state_transaction)
+                .expect("domain registration"),
+        }
+        for (account_id, label) in accounts {
+            register_account_in_domain(state_transaction, authority, domain_id, account_id, label);
+        }
+    }
+
+    fn multisig_state(world: World, chain_id: &str) -> State {
+        State::new_with_chain(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            chain_id.parse::<ChainId>().expect("valid test chain id"),
+        )
+    }
+
+    fn blank_multisig_state(chain_id: &str) -> State {
+        multisig_state(World::new(), chain_id)
+    }
+
+    fn test_block(
+        state: &State,
+        height: u64,
+        creation_time_ms: u64,
+    ) -> crate::state::StateBlock<'_> {
+        state.block(BlockHeader::new(
+            NonZeroU64::new(height).expect("test block height must be non-zero"),
+            None,
+            None,
+            None,
+            creation_time_ms,
+            0,
+        ))
+    }
+
+    fn register_owner_in_domain(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        domain_name: &str,
+    ) -> (KeyPair, AccountId, DomainId) {
+        let domain_id = DomainId::try_new(domain_name, "universal").expect("test domain");
+        let (owner, owner_id) = register_domain_owner(state_transaction, &domain_id);
+        (owner, owner_id, domain_id)
+    }
+
+    fn register_domain_owner(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        domain_id: &DomainId,
+    ) -> (KeyPair, AccountId) {
+        let owner = checked_keypair();
+        let owner_id = new_account_id(&owner);
+        register_domain_accounts(
+            state_transaction,
+            &owner_id,
+            domain_id,
+            TestDomainRegistration::WithNameLease,
+            &[(&owner_id, "register owner")],
+        );
+        (owner, owner_id)
+    }
+
+    fn register_random_signer(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        owner_id: &AccountId,
+        domain_id: &DomainId,
+        label: &str,
+    ) -> (KeyPair, AccountId) {
+        let signer = checked_keypair();
+        let signer_id = new_account_id(&signer);
+        register_account_in_domain(state_transaction, owner_id, domain_id, &signer_id, label);
+        (signer, signer_id)
+    }
+
+    fn register_two_signer_domain(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        domain_id: &DomainId,
+    ) -> (AccountId, AccountId) {
+        let signer1_id = random_account_id();
+        let signer2_id = random_account_id();
+        register_domain_accounts(
+            state_transaction,
+            &signer1_id,
+            domain_id,
+            TestDomainRegistration::WithNameLease,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+            ],
+        );
+        (signer1_id, signer2_id)
+    }
+
+    fn register_accounts_in_domain(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        owner_id: &AccountId,
+        domain_id: &DomainId,
+        account_ids: &[&AccountId],
+    ) {
+        for account_id in account_ids {
+            register_account_in_domain(
+                state_transaction,
+                owner_id,
+                domain_id,
+                account_id,
+                "register signer",
+            );
+        }
+    }
+
+    fn test_multisig_spec(signatories: BTreeMap<AccountId, u8>, quorum: u16) -> MultisigSpec {
+        MultisigSpec {
+            signatories,
+            quorum: NonZeroU16::new(quorum).expect("non-zero multisig quorum"),
+            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
+                .expect("non-zero multisig ttl"),
+        }
+    }
+
+    fn register_two_signer_multisig(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        owner_id: &AccountId,
+        domain_id: &DomainId,
+        signers: [&AccountId; 2],
+        quorum: u16,
+    ) -> (MultisigSpec, AccountId) {
+        let spec = test_multisig_spec(
+            BTreeMap::from([(signers[0].clone(), 1), (signers[1].clone(), 1)]),
+            quorum,
+        );
+        let multisig_id = register_multisig_account(
+            state_transaction,
+            owner_id,
+            domain_id,
+            &spec,
+            "register multisig account",
+        );
+        (spec, multisig_id)
+    }
+
+    fn register_single_signer_multisig(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        domain_id: &DomainId,
+        registration_label: &'static str,
+    ) -> SingleSignerMultisigFixture {
+        let (_, owner_id) = register_domain_owner(state_transaction, domain_id);
+        let (_, signer_id) =
+            register_random_signer(state_transaction, &owner_id, domain_id, "register signer");
+        let spec = test_multisig_spec(BTreeMap::from([(signer_id.clone(), 1)]), 1);
+        execute_register(
+            state_transaction,
+            &owner_id,
+            MultisigRegister::with_account(random_account_id(), domain_id.clone(), spec.clone()),
+        )
+        .expect(registration_label);
+        let multisig_id =
+            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        SingleSignerMultisigFixture {
+            owner_id,
+            signer_id,
+            spec,
+            multisig_id,
+        }
+    }
+
+    fn assert_rekeyed_alias_proposal(
+        state_transaction: &StateTransaction<'_, '_>,
+        alias: &AccountAlias,
+        previous_account: &AccountId,
+        active_account: &AccountId,
+        instructions_hash: &HashOf<Vec<InstructionBox>>,
+        proposer: &AccountId,
+    ) {
+        let rekey_record = state_transaction
+            .world
+            .account_rekey_records
+            .get(alias)
+            .expect("alias rekey record");
+        assert_eq!(&rekey_record.active_account_id, active_account);
+        assert_eq!(
+            rekey_record.previous_account_ids,
+            vec![previous_account.clone()],
+            "rekey record should retain the prior concrete multisig account"
+        );
+        let proposal = proposal_value(state_transaction, active_account, instructions_hash)
+            .expect("proposal should move to the rekeyed account");
+        assert_eq!(
+            proposal.approvals,
+            BTreeSet::from([proposer.clone()]),
+            "existing approvals should survive multisig rekey"
+        );
+    }
+
+    fn assert_proposal_executed_or_pruned(
+        state_transaction: &StateTransaction<'_, '_>,
+        account: &AccountId,
+        instructions_hash: &HashOf<Vec<InstructionBox>>,
+    ) {
+        match proposal_value(state_transaction, account, instructions_hash) {
+            Ok(proposal) => assert!(matches!(proposal.is_relayed, Some(true))),
+            Err(ValidationFail::QueryFailed(QueryExecutionFail::Find(FindError::MetadataKey(
+                _,
+            ))))
+            | Err(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
+            Err(err) => panic!("unexpected proposal state after approval: {err:?}"),
+        }
+    }
+
+    fn propose_empty(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        proposer: &AccountId,
+        multisig_id: &AccountId,
+        label: &str,
+    ) -> HashOf<Vec<InstructionBox>> {
+        let instructions = Vec::new();
+        let instructions_hash = HashOf::new(&instructions);
+        execute_propose(
+            state_transaction,
+            proposer,
+            &MultisigPropose::new(multisig_id.clone(), instructions, None),
+        )
+        .expect(label);
+        instructions_hash
+    }
+
+    fn alias_mutation_fixture(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        setup: AliasMutationSetup,
+    ) -> AliasMutationFixture {
+        let (plain_domain, include_third_signer, quorum) = match setup {
+            AliasMutationSetup::AddSignatory => (false, false, 2),
+            AliasMutationSetup::RemoveSignatory => (false, true, 2),
+            AliasMutationSetup::SetQuorum => (true, true, 3),
+        };
+        let (owner_id, domain_id) = if plain_domain {
+            let domain_id = DomainId::try_new("wonderland", "universal").unwrap();
+            let owner_key = checked_keypair();
+            let owner_id = new_account_id(&owner_key);
+            register_domain_accounts(
+                state_transaction,
+                &owner_id,
+                &domain_id,
+                TestDomainRegistration::Plain,
+                &[(&owner_id, "register owner")],
+            );
+            (owner_id, domain_id)
+        } else {
+            let (_, owner_id, domain_id) =
+                register_owner_in_domain(state_transaction, "wonderland");
+            (owner_id, domain_id)
+        };
+
+        let signer1 = checked_keypair();
+        let signer2 = checked_keypair();
+        let signer3 = checked_keypair();
+        let signer1_id = new_account_id(&signer1);
+        let signer2_id = new_account_id(&signer2);
+        let signer3_id = new_account_id(&signer3);
+        register_accounts_in_domain(
+            state_transaction,
+            &owner_id,
+            &domain_id,
+            &[&signer1_id, &signer2_id, &signer3_id],
+        );
+
+        let signatories = if include_third_signer {
+            BTreeMap::from([
+                (signer1_id.clone(), 1),
+                (signer2_id.clone(), 1),
+                (signer3_id.clone(), 1),
+            ])
+        } else {
+            BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)])
+        };
+        let spec = test_multisig_spec(signatories, quorum);
+        let multisig_id = register_multisig_account(
+            state_transaction,
+            &owner_id,
+            &domain_id,
+            &spec,
+            "register multisig account",
+        );
+        let alias = bind_account_label(
+            state_transaction,
+            &owner_id,
+            &multisig_id,
+            &domain_id,
+            "cbdc",
+        );
+        let instructions_hash = propose_empty(
+            state_transaction,
+            &signer1_id,
+            &multisig_id,
+            "initial propose",
+        );
+
+        AliasMutationFixture {
+            owner_id,
+            signer1_id,
+            signer2_id,
+            signer3,
+            signer3_id,
+            spec,
+            multisig_id,
+            alias,
+            instructions_hash,
+        }
+    }
+
     fn assert_multisig_executes_fi_registration_alias_batch(include_registration_uaid: bool) {
         let signer1 = checked_keypair();
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        let retail_account = new_account_id(&checked_keypair());
+        let retail_account = random_account_id();
         let sbp = DataSpaceId::new(10);
         let hbl_domain = DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain");
         let payment_asset_definition_id: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
@@ -3422,12 +3773,7 @@ mod tests {
             ),
             "fixture SNS policies must use the configured Nexus fee asset"
         );
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-fi-registration-alias-batch"),
-        );
+        let state = multisig_state(world, "multisig-fi-registration-alias-batch");
         state.nexus.write().dataspace_catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
@@ -3440,22 +3786,16 @@ mod tests {
         .expect("sbp dataspace catalog");
         state.nexus.write().fees.fee_asset_id = payment_asset_definition_id.to_string();
 
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(
+            BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+            2,
+        );
         execute_register(
             &mut state_transaction,
             &signer1_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                hbl_domain.clone(),
-                spec.clone(),
-            ),
+            MultisigRegister::with_account(random_account_id(), hbl_domain.clone(), spec.clone()),
         )
         .expect("register multisig");
         let multisig_id =
@@ -3584,64 +3924,16 @@ mod tests {
 
     #[test]
     fn register_existing_multisig_account_refreshes_ttl() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-refresh-ttl"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-refresh-ttl");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer = checked_keypair();
-        let signer_id = new_account_id(&signer);
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer_id,
-            "register signer",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        execute_register(
-            &mut state_transaction,
-            &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
-        )
-        .expect("initial register");
-
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        let domain_id = DomainId::try_new("acme", "universal").expect("test domain");
+        let SingleSignerMultisigFixture {
+            owner_id,
+            spec,
+            multisig_id: registered_multisig_id,
+            ..
+        } = register_single_signer_multisig(&mut state_transaction, &domain_id, "initial register");
         let refreshed_ttl = NonZeroU64::new(86_400_000).unwrap();
         let refreshed_spec = MultisigSpec {
             transaction_ttl_ms: refreshed_ttl,
@@ -3667,45 +3959,20 @@ mod tests {
 
     #[test]
     fn register_materializes_missing_signatory_accounts() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-materialize"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-materialize");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "acme");
 
         let missing_signer = checked_keypair();
         let missing_signer_id = new_account_id(&missing_signer);
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(
+            BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
+            2,
+        );
 
-        let multisig_seed = new_account_id(&checked_keypair());
+        let multisig_seed = random_account_id();
         execute_register(
             &mut state_transaction,
             &owner_id,
@@ -3725,35 +3992,11 @@ mod tests {
 
     #[test]
     fn register_allows_non_owner_without_permission() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-authority-reject"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-authority-reject");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "acme");
 
         let registrar = checked_keypair();
         let registrar_id = new_account_id(&registrar);
@@ -3765,12 +4008,8 @@ mod tests {
             "register registrar",
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(owner_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
+        let spec = test_multisig_spec(BTreeMap::from([(owner_id.clone(), 1)]), 1);
+        let multisig_seed = random_account_id();
 
         execute_register(
             &mut state_transaction,
@@ -3782,58 +4021,15 @@ mod tests {
 
     #[test]
     fn register_persists_multisig_metadata_on_authority_account() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-persists-metadata"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-persists-metadata");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
+        let domain_id = DomainId::try_new("acme", "universal").expect("test domain");
+        let SingleSignerMultisigFixture { spec, .. } = register_single_signer_multisig(
             &mut state_transaction,
-            &owner_id,
             &domain_id,
-            "domain registration",
+            "register multisig",
         );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer = checked_keypair();
-        let signer_id = new_account_id(&signer);
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer_id,
-            "register signer",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
-        execute_register(
-            &mut state_transaction,
-            &owner_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), spec.clone()),
-        )
-        .expect("register multisig");
 
         let registered_multisig_id = state_transaction
             .world
@@ -3875,44 +4071,19 @@ mod tests {
 
     #[test]
     fn register_invalid_spec_does_not_materialize_missing_signatory() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-invalid-no-materialize"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-invalid-no-materialize");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "acme");
 
         let missing_signer = checked_keypair();
         let missing_signer_id = new_account_id(&missing_signer);
-        let invalid_spec = MultisigSpec {
-            signatories: BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(3).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
+        let invalid_spec = test_multisig_spec(
+            BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
+            3,
+        );
+        let multisig_seed = random_account_id();
 
         let err = execute_register(
             &mut state_transaction,
@@ -3935,49 +4106,22 @@ mod tests {
 
     #[test]
     fn register_existing_account_does_not_materialize_missing_signatory() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-register-existing-account-no-materialize"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-register-existing-account-no-materialize");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("acme", "universal").unwrap();
-
-        let owner = checked_keypair();
-        let owner_id = new_account_id(&owner);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "acme");
 
         let missing_signer = checked_keypair();
         let missing_signer_id = new_account_id(&missing_signer);
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
-        register_account_in_domain(
+        let spec = test_multisig_spec(
+            BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
+            2,
+        );
+        let (_, multisig_seed) = register_random_signer(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &multisig_seed,
             "pre-register multisig seed account",
         );
 
@@ -3998,60 +4142,24 @@ mod tests {
 
     #[test]
     fn add_signatory_updates_multisig_spec_and_roles() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-add-signatory"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-add-signatory");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "wonderland");
 
         let signer1 = checked_keypair();
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        register_account_in_domain(
+        register_accounts_in_domain(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
+            &[&signer1_id, &signer2_id],
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(BTreeMap::from([(signer1_id.clone(), 1)]), 1);
         let multisig_id = register_multisig_account(
             &mut state_transaction,
             &owner_id,
@@ -4120,80 +4228,20 @@ mod tests {
 
     #[test]
     fn add_signatory_keeps_alias_record_and_pending_proposal_approvable() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-add-signatory-alias-continuity"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-add-signatory-alias-continuity");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer3 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
-        let signer3_id = new_account_id(&signer3);
-        for signer_id in [&signer1_id, &signer2_id, &signer3_id] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &owner_id,
-                &domain_id,
-                signer_id,
-                "register signer",
-            );
-        }
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
-        );
-        let alias = bind_account_label(
-            &mut state_transaction,
-            &owner_id,
-            &multisig_id,
-            &domain_id,
-            "cbdc",
-        );
-
-        let instructions = Vec::<InstructionBox>::new();
-        let instructions_hash = HashOf::new(&instructions);
-        execute_propose(
-            &mut state_transaction,
-            &signer1_id,
-            &MultisigPropose::new(multisig_id.clone(), instructions, None),
-        )
-        .expect("initial propose");
+        let AliasMutationFixture {
+            owner_id,
+            signer1_id,
+            signer2_id,
+            signer3,
+            signer3_id,
+            spec,
+            multisig_id,
+            alias,
+            instructions_hash,
+        } = alias_mutation_fixture(&mut state_transaction, AliasMutationSetup::AddSignatory);
 
         AddSignatory::new(multisig_id.clone(), signer3.public_key().clone())
             .execute(&owner_id, &mut state_transaction)
@@ -4216,18 +4264,17 @@ mod tests {
             .get(&alias)
             .expect("alias rekey record");
         assert_eq!(
-            rekey_record.active_account_id, updated_account,
-            "alias should resolve to the rekeyed multisig account"
-        );
-        assert_eq!(
-            rekey_record.previous_account_ids,
-            vec![multisig_id.clone()],
-            "rekey record should retain the prior concrete multisig account"
-        );
-        assert_eq!(
             rekey_record.transition_provenance,
             vec![AccountRekeyTransitionProvenance::AccountIdRekey],
             "canonical multisig rekey must record trusted account-id provenance"
+        );
+        assert_rekeyed_alias_proposal(
+            &state_transaction,
+            &alias,
+            &multisig_id,
+            &updated_account,
+            &instructions_hash,
+            &signer1_id,
         );
         let lease = account_alias_lease_record(&state_transaction, &alias);
         assert_eq!(
@@ -4253,14 +4300,6 @@ mod tests {
                 .all(|controller| controller.account_address.as_ref() != Some(&old_address)),
             "SNS controllers must not retain the obsolete multisig account id"
         );
-        let proposal = proposal_value(&state_transaction, &updated_account, &instructions_hash)
-            .expect("proposal should move to the rekeyed account");
-        assert_eq!(
-            proposal.approvals,
-            BTreeSet::from([signer1_id.clone()]),
-            "existing approvals should survive add-signatory rekey"
-        );
-
         let approval_entrypoint_hash = Hash::prehashed([0xd1; Hash::LENGTH]);
         state_transaction.tx_call_hash = Some(approval_entrypoint_hash);
         execute_approve(
@@ -4305,68 +4344,29 @@ mod tests {
             terminal_execution.terminal.multisig_account_id,
             updated_account
         );
-        match proposal_value(&state_transaction, &updated_account, &instructions_hash) {
-            Ok(proposal) => {
-                assert!(
-                    matches!(proposal.is_relayed, Some(true)),
-                    "executed proposal should be marked relayed when not pruned immediately"
-                );
-            }
-            Err(ValidationFail::QueryFailed(QueryExecutionFail::Find(FindError::MetadataKey(
-                _,
-            ))))
-            | Err(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
-            Err(err) => panic!("unexpected proposal state after approval: {err:?}"),
-        }
+        assert_proposal_executed_or_pruned(
+            &state_transaction,
+            &updated_account,
+            &instructions_hash,
+        );
     }
 
     #[test]
     fn add_signatory_materializes_missing_account() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-add-signatory-materialize"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-add-signatory-materialize");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "wonderland");
 
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
+        let (_signer1, signer1_id) = register_random_signer(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer1 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer1_id,
             "register signer1",
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(BTreeMap::from([(signer1_id.clone(), 1)]), 1);
         let multisig_id = register_multisig_account(
             &mut state_transaction,
             &owner_id,
@@ -4401,66 +4401,29 @@ mod tests {
 
     #[test]
     fn remove_signatory_updates_multisig_spec_and_revokes_roles() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-remove-signatory"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-remove-signatory");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "wonderland");
 
         let signer1 = checked_keypair();
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        register_account_in_domain(
+        register_accounts_in_domain(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
+            &[&signer1_id, &signer2_id],
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        let (spec, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
         configure_roles(
             &mut state_transaction,
@@ -4518,84 +4481,20 @@ mod tests {
 
     #[test]
     fn remove_signatory_keeps_alias_record_and_pending_proposal_approvable() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-remove-signatory-alias-continuity"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-remove-signatory-alias-continuity");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer3 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
-        let signer3_id = new_account_id(&signer3);
-        for signer_id in [&signer1_id, &signer2_id, &signer3_id] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &owner_id,
-                &domain_id,
-                signer_id,
-                "register signer",
-            );
-        }
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer1_id.clone(), 1),
-                (signer2_id.clone(), 1),
-                (signer3_id.clone(), 1),
-            ]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
-        );
-        let alias = bind_account_label(
-            &mut state_transaction,
-            &owner_id,
-            &multisig_id,
-            &domain_id,
-            "cbdc",
-        );
-
-        let instructions = Vec::<InstructionBox>::new();
-        let instructions_hash = HashOf::new(&instructions);
-        execute_propose(
-            &mut state_transaction,
-            &signer1_id,
-            &MultisigPropose::new(multisig_id.clone(), instructions, None),
-        )
-        .expect("initial propose");
+        let AliasMutationFixture {
+            owner_id,
+            signer1_id,
+            signer2_id,
+            signer3,
+            spec,
+            multisig_id,
+            alias,
+            instructions_hash,
+            ..
+        } = alias_mutation_fixture(&mut state_transaction, AliasMutationSetup::RemoveSignatory);
 
         RemoveSignatory::new(multisig_id.clone(), signer3.public_key().clone())
             .execute(&owner_id, &mut state_transaction)
@@ -4608,26 +4507,13 @@ mod tests {
         };
         let updated_account =
             AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
-        let rekey_record = state_transaction
-            .world
-            .account_rekey_records
-            .get(&alias)
-            .expect("alias rekey record");
-        assert_eq!(
-            rekey_record.active_account_id, updated_account,
-            "alias should resolve to the rekeyed multisig account"
-        );
-        assert_eq!(
-            rekey_record.previous_account_ids,
-            vec![multisig_id.clone()],
-            "rekey record should retain the prior concrete multisig account"
-        );
-        let proposal = proposal_value(&state_transaction, &updated_account, &instructions_hash)
-            .expect("proposal should move to the rekeyed account");
-        assert_eq!(
-            proposal.approvals,
-            BTreeSet::from([signer1_id.clone()]),
-            "existing approvals should survive remove-signatory rekey"
+        assert_rekeyed_alias_proposal(
+            &state_transaction,
+            &alias,
+            &multisig_id,
+            &updated_account,
+            &instructions_hash,
+            &signer1_id,
         );
 
         execute_approve(
@@ -4636,83 +4522,38 @@ mod tests {
             &MultisigApprove::new(updated_account.clone(), instructions_hash),
         )
         .expect("approval through rekeyed account");
-        match proposal_value(&state_transaction, &updated_account, &instructions_hash) {
-            Ok(proposal) => {
-                assert!(
-                    matches!(proposal.is_relayed, Some(true)),
-                    "executed proposal should be marked relayed when not pruned immediately"
-                );
-            }
-            Err(ValidationFail::QueryFailed(QueryExecutionFail::Find(FindError::MetadataKey(
-                _,
-            ))))
-            | Err(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
-            Err(err) => panic!("unexpected proposal state after approval: {err:?}"),
-        }
+        assert_proposal_executed_or_pruned(
+            &state_transaction,
+            &updated_account,
+            &instructions_hash,
+        );
     }
 
     #[test]
     fn set_account_quorum_updates_multisig_spec() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-set-quorum"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-set-quorum");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_owner_key, owner_id, domain_id) =
+            register_owner_in_domain(&mut state_transaction, "wonderland");
 
         let signer1 = checked_keypair();
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        register_account_in_domain(
+        register_accounts_in_domain(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
+            &[&signer1_id, &signer2_id],
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        let (spec, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            1,
         );
 
         let new_quorum = NonZeroU16::new(2).unwrap();
@@ -4741,81 +4582,19 @@ mod tests {
 
     #[test]
     fn set_account_quorum_keeps_alias_record_and_pending_proposal_approvable() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-set-quorum-alias-continuity"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-set-quorum-alias-continuity");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let domain_id: iroha_data_model::domain::DomainId =
-            DomainId::try_new("wonderland", "universal").unwrap();
-
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        Register::domain(Domain::new(domain_id.clone()))
-            .execute(&owner_id, &mut state_transaction)
-            .expect("domain registration");
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer3 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
-        let signer3_id = new_account_id(&signer3);
-        for signer_id in [&signer1_id, &signer2_id, &signer3_id] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &owner_id,
-                &domain_id,
-                signer_id,
-                "register signer",
-            );
-        }
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer1_id.clone(), 1),
-                (signer2_id.clone(), 1),
-                (signer3_id.clone(), 1),
-            ]),
-            quorum: NonZeroU16::new(3).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
-        );
-        let alias = bind_account_label(
-            &mut state_transaction,
-            &owner_id,
-            &multisig_id,
-            &domain_id,
-            "cbdc",
-        );
-
-        let instructions = Vec::<InstructionBox>::new();
-        let instructions_hash = HashOf::new(&instructions);
-        execute_propose(
-            &mut state_transaction,
-            &signer1_id,
-            &MultisigPropose::new(multisig_id.clone(), instructions, None),
-        )
-        .expect("initial propose");
+        let AliasMutationFixture {
+            owner_id,
+            signer1_id,
+            signer2_id,
+            spec,
+            multisig_id,
+            alias,
+            instructions_hash,
+            ..
+        } = alias_mutation_fixture(&mut state_transaction, AliasMutationSetup::SetQuorum);
 
         let new_quorum = NonZeroU16::new(2).unwrap();
         SetAccountQuorum::new(multisig_id.clone(), new_quorum)
@@ -4829,26 +4608,13 @@ mod tests {
         };
         let updated_account =
             AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
-        let rekey_record = state_transaction
-            .world
-            .account_rekey_records
-            .get(&alias)
-            .expect("alias rekey record");
-        assert_eq!(
-            rekey_record.active_account_id, updated_account,
-            "alias should resolve to the rekeyed multisig account"
-        );
-        assert_eq!(
-            rekey_record.previous_account_ids,
-            vec![multisig_id.clone()],
-            "rekey record should retain the prior concrete multisig account"
-        );
-        let proposal = proposal_value(&state_transaction, &updated_account, &instructions_hash)
-            .expect("proposal should move to the rekeyed account");
-        assert_eq!(
-            proposal.approvals,
-            BTreeSet::from([signer1_id.clone()]),
-            "existing approvals should survive quorum-change rekey"
+        assert_rekeyed_alias_proposal(
+            &state_transaction,
+            &alias,
+            &multisig_id,
+            &updated_account,
+            &instructions_hash,
+            &signer1_id,
         );
 
         execute_approve(
@@ -4857,38 +4623,22 @@ mod tests {
             &MultisigApprove::new(updated_account.clone(), instructions_hash),
         )
         .expect("approval through rekeyed account");
-        match proposal_value(&state_transaction, &updated_account, &instructions_hash) {
-            Ok(proposal) => {
-                assert!(
-                    matches!(proposal.is_relayed, Some(true)),
-                    "executed proposal should be marked relayed when not pruned immediately"
-                );
-            }
-            Err(ValidationFail::QueryFailed(QueryExecutionFail::Find(FindError::MetadataKey(
-                _,
-            ))))
-            | Err(ValidationFail::QueryFailed(QueryExecutionFail::NotFound)) => {}
-            Err(err) => panic!("unexpected proposal state after approval: {err:?}"),
-        }
+        assert_proposal_executed_or_pruned(
+            &state_transaction,
+            &updated_account,
+            &instructions_hash,
+        );
     }
 
     #[test]
     fn rekey_account_id_preflights_every_alias_lease_without_partial_mutation() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-rekey-alias-lease-preflight"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-rekey-alias-lease-preflight");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id = DomainId::try_new("rekey", "universal").expect("domain id");
-        let old_account = new_account_id(&checked_keypair());
-        let new_account = new_account_id(&checked_keypair());
-        let foreign_owner = new_account_id(&checked_keypair());
+        let old_account = random_account_id();
+        let new_account = random_account_id();
+        let foreign_owner = random_account_id();
 
         register_domain_with_name_lease(
             &mut state_transaction,
@@ -5136,17 +4886,12 @@ mod tests {
 
     #[test]
     fn rekey_account_id_migrates_acquired_unbound_and_binding_cleared_leases() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-rekey-unbound-alias-leases"),
-        );
-        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 10, 0));
+        let state = blank_multisig_state("multisig-rekey-unbound-alias-leases");
+        let mut block = test_block(&state, 1, 10);
         let mut state_transaction = block.transaction();
         let domain_id = DomainId::try_new("unbound", "universal").expect("domain id");
-        let old_account = new_account_id(&checked_keypair());
-        let new_account = new_account_id(&checked_keypair());
+        let old_account = random_account_id();
+        let new_account = random_account_id();
         register_domain_with_name_lease(
             &mut state_transaction,
             &old_account,
@@ -5298,16 +5043,8 @@ mod tests {
 
     #[test]
     fn rekey_account_id_updates_subject_domain_indexes() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-rekey-indexes"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-rekey-indexes");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("default", "universal").unwrap();
@@ -5353,17 +5090,12 @@ mod tests {
 
     #[test]
     fn rekey_settlement_receipt_updates_fx_detail_accounts_with_legs() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-rekey-settlement-receipt"),
-        );
-        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0));
+        let state = blank_multisig_state("multisig-rekey-settlement-receipt");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
-        let old_account = new_account_id(&checked_keypair());
-        let new_account = new_account_id(&checked_keypair());
-        let counterparty = new_account_id(&checked_keypair());
+        let old_account = random_account_id();
+        let new_account = random_account_id();
+        let counterparty = random_account_id();
         let domain_id = DomainId::try_new("fx", "universal").expect("domain id");
         let source_asset_definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
@@ -5466,16 +5198,8 @@ mod tests {
 
     #[test]
     fn rekey_public_lane_validators_ignores_mismatched_rows() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-rekey-public-lane-validators"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-rekey-public-lane-validators");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let old_key = checked_keypair();
@@ -5672,16 +5396,8 @@ mod tests {
 
     #[test]
     fn rekey_account_id_moves_asset_holder_index_to_new_account() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-rekey-asset-holder-index"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-rekey-asset-holder-index");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("default", "universal").unwrap();
@@ -5771,17 +5487,10 @@ mod tests {
     fn multisig_register_preserves_explicit_home_domain() {
         let source_domain: iroha_data_model::domain::DomainId =
             DomainId::try_new("default", "universal").unwrap();
-        let signer = new_account_id(&checked_keypair());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let register = MultisigRegister::with_account(
-            new_account_id(&checked_keypair()),
-            source_domain.clone(),
-            spec,
-        );
+        let signer = random_account_id();
+        let spec = test_multisig_spec(BTreeMap::from([(signer.clone(), 1)]), 1);
+        let register =
+            MultisigRegister::with_account(random_account_id(), source_domain.clone(), spec);
 
         let signer_in_spec = register
             .spec
@@ -5795,60 +5504,20 @@ mod tests {
 
     #[test]
     fn multisig_metadata_cannot_reconstruct_missing_native_account_state() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-native-state-required"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-native-state-required");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
-        let owner_id = new_account_id(&checked_keypair());
-        register_domain_with_name_lease(
+        let SingleSignerMultisigFixture {
+            signer_id,
+            multisig_id: registered_multisig_id,
+            ..
+        } = register_single_signer_multisig(
             &mut state_transaction,
-            &owner_id,
             &domain_id,
-            "domain registration",
+            "register multisig",
         );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer_id = new_account_id(&checked_keypair());
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer_id,
-            "register signer",
-        );
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        execute_register(
-            &mut state_transaction,
-            &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
-        )
-        .expect("register multisig");
-
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
         state_transaction
             .world
             .smart_contract_state
@@ -5875,60 +5544,21 @@ mod tests {
 
     #[test]
     fn multisig_metadata_must_match_native_account_state() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-metadata-native-state-consistency"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-metadata-native-state-consistency");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
-        let owner_id = new_account_id(&checked_keypair());
-        register_domain_with_name_lease(
+        let SingleSignerMultisigFixture {
+            signer_id,
+            spec,
+            multisig_id: registered_multisig_id,
+            ..
+        } = register_single_signer_multisig(
             &mut state_transaction,
-            &owner_id,
             &domain_id,
-            "domain registration",
+            "register multisig",
         );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
-
-        let signer_id = new_account_id(&checked_keypair());
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &signer_id,
-            "register signer",
-        );
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        execute_register(
-            &mut state_transaction,
-            &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
-        )
-        .expect("register multisig");
-
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
         let mut divergent_spec = spec.clone();
         divergent_spec.transaction_ttl_ms = NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS + 1).unwrap();
         state_transaction
@@ -5976,30 +5606,18 @@ mod tests {
 
     #[test]
     fn multisig_register_supports_domainless_home_domain() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-domainless-register"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-domainless-register");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        let owner_id = new_account_id(&checked_keypair());
+        let owner_id = random_account_id();
         Register::account(iroha_data_model::account::NewAccount::new(owner_id.clone()))
             .execute(&owner_id, &mut state_transaction)
             .expect("register domainless owner");
 
-        let signer = new_account_id(&checked_keypair());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
+        let signer = random_account_id();
+        let spec = test_multisig_spec(BTreeMap::from([(signer.clone(), 1)]), 1);
+        let multisig_seed = random_account_id();
 
         execute_register(
             &mut state_transaction,
@@ -6043,11 +5661,7 @@ mod tests {
 
         let first = AccountId::new(shared_key.clone());
         let second = AccountId::new(shared_key);
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(first, 1), (second, 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(BTreeMap::from([(first, 1), (second, 1)]), 1);
 
         assert_eq!(
             spec.signatories.len(),
@@ -6058,16 +5672,8 @@ mod tests {
 
     #[test]
     fn set_account_quorum_rejects_unreachable_quorum() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-set-quorum-invalid"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-set-quorum-invalid");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("wonderland", "universal").unwrap();
@@ -6085,36 +5691,25 @@ mod tests {
             "register owner",
         );
 
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
-        register_account_in_domain(
+        let (_, signer1_id) = register_random_signer(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &signer1_id,
             "register signer1",
         );
-        register_account_in_domain(
+        let (_, signer2_id) = register_random_signer(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &signer2_id,
             "register signer2",
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        let (_, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &owner_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            1,
         );
 
         let unreachable_quorum = NonZeroU16::new(3).unwrap();
@@ -6134,52 +5729,19 @@ mod tests {
 
     #[test]
     fn multisig_propose_rejects_ttl_above_default() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-ttl-chain"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-ttl-chain");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("ttl", "universal").unwrap();
 
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
+        let (signer1_id, signer2_id) =
+            register_two_signer_domain(&mut state_transaction, &domain_id);
 
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            "domain registration",
+        let spec = test_multisig_spec(
+            BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+            2,
         );
-
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
         let multisig_account_key = checked_keypair();
         let multisig_id = new_account_id(&multisig_account_key);
         let register =
@@ -6216,57 +5778,21 @@ mod tests {
 
     #[test]
     fn multisig_signatory_can_propose_without_roles() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-signatory-propose"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-signatory-propose");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("signatory", "universal").unwrap();
 
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
+        let (signer1_id, signer2_id) =
+            register_two_signer_domain(&mut state_transaction, &domain_id);
 
-        register_domain_with_name_lease(
+        let (_, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         let instructions: Vec<InstructionBox> = Vec::new();
@@ -6277,8 +5803,6 @@ mod tests {
 
     #[test]
     fn multisig_propose_repairs_missing_state_from_controller() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("repairable", "universal").unwrap();
 
@@ -6305,48 +5829,27 @@ mod tests {
             crate::sns::record_storage_key(&selector),
             norito::codec::Encode::encode(&lease),
         );
-        let state = State::new_with_chain(
-            world,
-            kura,
-            query_handle,
-            ChainId::from("multisig-repair-from-controller"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = multisig_state(world, "multisig-repair-from-controller");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        register_domain_with_name_lease(
+        register_domain_accounts(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
+            TestDomainRegistration::WithNameLease,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+            ],
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        let (_, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         state_transaction
@@ -6391,57 +5894,21 @@ mod tests {
 
     #[test]
     fn multisig_register_indexes_signatory_memberships() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-signatory-index-register"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-signatory-index-register");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("signatory-index", "universal").unwrap();
 
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
+        let (signer1_id, signer2_id) =
+            register_two_signer_domain(&mut state_transaction, &domain_id);
 
-        register_domain_with_name_lease(
+        let (_, multisig_account_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_account_id = register_multisig_account(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         assert_eq!(
@@ -6456,16 +5923,8 @@ mod tests {
 
     #[test]
     fn multisig_rekey_repoints_signatory_memberships() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-signatory-index-rekey"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-signatory-index-rekey");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("signatory-rekey", "universal").unwrap();
@@ -6477,37 +5936,24 @@ mod tests {
         let signer2_id = new_account_id(&signer2);
         let signer3_id = new_account_id(&signer3);
 
-        register_domain_with_name_lease(
+        register_domain_accounts(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            "domain registration",
+            TestDomainRegistration::WithNameLease,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+                (&signer3_id, "register signer3"),
+            ],
         );
-        for (account_id, label) in [
-            (&signer1_id, "register signer1"),
-            (&signer2_id, "register signer2"),
-            (&signer3_id, "register signer3"),
-        ] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &signer1_id,
-                &domain_id,
-                account_id,
-                label,
-            );
-        }
 
-        let initial_spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let initial_multisig_account_id = register_multisig_account(
+        let (_, initial_multisig_account_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &initial_spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         AddSignatory {
@@ -6517,15 +5963,14 @@ mod tests {
         .execute(&signer1_id, &mut state_transaction)
         .expect("add signatory");
 
-        let updated_spec = MultisigSpec {
-            signatories: BTreeMap::from([
+        let updated_spec = test_multisig_spec(
+            BTreeMap::from([
                 (signer1_id.clone(), 1),
                 (signer2_id.clone(), 1),
                 (signer3_id.clone(), 1),
             ]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+            2,
+        );
         let updated_multisig_account_id =
             AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
 
@@ -6564,17 +6009,9 @@ mod tests {
             kotodama::compiler::{CompilerMode, CompilerOptions},
         };
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-trigger-contract-entrypoint"),
-        );
+        let state = blank_multisig_state("multisig-trigger-contract-entrypoint");
 
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let signer1 = checked_keypair();
@@ -6598,12 +6035,11 @@ mod tests {
         .execute(&owner_id, &mut state_transaction)
         .expect("register signer2");
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = new_account_id(&checked_keypair());
+        let spec = test_multisig_spec(
+            BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+            2,
+        );
+        let multisig_id = random_account_id();
         execute_register(
             &mut state_transaction,
             &owner_id,
@@ -6735,57 +6171,21 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_signatory_can_approve_without_roles() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-signatory-approve"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-signatory-approve");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("signatory-approve", "universal").unwrap();
 
-        let signer1 = checked_keypair();
-        let signer2 = checked_keypair();
-        let signer1_id = new_account_id(&signer1);
-        let signer2_id = new_account_id(&signer2);
+        let (signer1_id, signer2_id) =
+            register_two_signer_domain(&mut state_transaction, &domain_id);
 
-        register_domain_with_name_lease(
+        let (_, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
-        );
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         let instructions: Vec<InstructionBox> = Vec::new();
@@ -6887,19 +6287,11 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn relayed_multisig_execution_leaves_only_transaction_bound_terminal_state() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-relayed-terminal-state"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-relayed-terminal-state");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        let relay_account = new_account_id(&checked_keypair());
+        let relay_account = random_account_id();
         let relay_instructions = vec![InstructionBox::from(Log::new(
             Level::INFO,
             "relay execution".to_owned(),
@@ -6963,20 +6355,12 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn terminal_state_rekey_does_not_fabricate_transaction_bound_execution_evidence() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-terminal-rekey-evidence"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-terminal-rekey-evidence");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        let old_account = new_account_id(&checked_keypair());
-        let new_account = new_account_id(&checked_keypair());
+        let old_account = random_account_id();
+        let new_account = random_account_id();
         let instructions = vec![InstructionBox::from(Log::new(
             Level::INFO,
             "historical execution".to_owned(),
@@ -7252,16 +6636,8 @@ seiyaku TriggerDispatch {
             },
         };
 
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-staged-mint-json-args"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-staged-mint-json-args");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: DomainId = DomainId::try_new("staged", "universal").unwrap();
 
@@ -7269,35 +6645,23 @@ seiyaku TriggerDispatch {
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        Register::domain(Domain::new(domain_id.clone()))
-            .execute(&signer1_id, &mut state_transaction)
-            .expect("domain registration");
-        register_account_in_domain(
+        register_domain_accounts(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &signer1_id,
-            "register signer1",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &signer1_id,
-            &domain_id,
-            &signer2_id,
-            "register signer2",
+            TestDomainRegistration::Plain,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+            ],
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        let (_, multisig_id) = register_two_signer_multisig(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            [&signer1_id, &signer2_id],
+            2,
         );
         Grant::account_permission(
             Permission::new("staged_mint_request_run".into(), Json::new(())),
@@ -7468,14 +6832,7 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_propose_replaces_expired_duplicate() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-expired-duplicate-replace"),
-        );
+        let state = blank_multisig_state("multisig-expired-duplicate-replace");
 
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("retryable", "universal").unwrap();
@@ -7490,29 +6847,18 @@ seiyaku TriggerDispatch {
         };
 
         let multisig_id = {
-            let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-            let mut block = state.block(block_header);
+            let mut block = test_block(&state, 1, 1);
             let mut state_transaction = block.transaction();
 
-            register_domain_with_name_lease(
+            register_domain_accounts(
                 &mut state_transaction,
                 &signer1_id,
                 &domain_id,
-                "domain registration",
-            );
-            register_account_in_domain(
-                &mut state_transaction,
-                &signer1_id,
-                &domain_id,
-                &signer1_id,
-                "register signer1",
-            );
-            register_account_in_domain(
-                &mut state_transaction,
-                &signer1_id,
-                &domain_id,
-                &signer2_id,
-                "register signer2",
+                TestDomainRegistration::WithNameLease,
+                &[
+                    (&signer1_id, "register signer1"),
+                    (&signer2_id, "register signer2"),
+                ],
             );
 
             let multisig_id = register_multisig_account(
@@ -7535,18 +6881,15 @@ seiyaku TriggerDispatch {
             multisig_id
         };
 
-        let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 3, 0);
-        let mut block = state.block(block_header);
+        let mut block = test_block(&state, 2, 3);
         let mut state_transaction = block.transaction();
 
-        let instructions = Vec::<InstructionBox>::new();
-        let instructions_hash = HashOf::new(&instructions);
-        execute_propose(
+        let instructions_hash = propose_empty(
             &mut state_transaction,
             &signer2_id,
-            &MultisigPropose::new(multisig_id.clone(), instructions, None),
-        )
-        .expect("expired duplicate should be replaced");
+            &multisig_id,
+            "expired duplicate should be replaced",
+        );
 
         let proposal = proposal_value(&state_transaction, &multisig_id, &instructions_hash)
             .expect("replacement proposal");
@@ -7561,14 +6904,8 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_register_accepts_cross_domain_signatory_subjects() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-cross-domain-signatories"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-cross-domain-signatories");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let multisig_domain: iroha_data_model::domain::DomainId =
@@ -7624,12 +6961,11 @@ seiyaku TriggerDispatch {
             "multisig domain owner should follow registering authority",
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_remote.clone(), 1), (signer2_remote.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
+        let spec = test_multisig_spec(
+            BTreeMap::from([(signer1_remote.clone(), 1), (signer2_remote.clone(), 1)]),
+            2,
+        );
+        let multisig_seed = random_account_id();
         let register = MultisigRegister::with_account(
             multisig_seed.clone(),
             multisig_domain.clone(),
@@ -7669,14 +7005,12 @@ seiyaku TriggerDispatch {
             "registered multisig must retain the explicit home domain"
         );
 
-        let instructions: Vec<InstructionBox> = Vec::new();
-        let instructions_hash = HashOf::new(&instructions);
-        execute_propose(
+        let instructions_hash = propose_empty(
             &mut state_transaction,
             &signer1_remote,
-            &MultisigPropose::new(registered_multisig_id.clone(), instructions, None),
-        )
-        .expect("remote-domain signatory should be able to propose by subject");
+            &registered_multisig_id,
+            "remote-domain signatory should be able to propose by subject",
+        );
         execute_approve(
             &mut state_transaction,
             &signer2_remote,
@@ -7687,14 +7021,8 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_approval_counts_subject_once_with_multiple_domain_links() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-unique-subject-approvals"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-unique-subject-approvals");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         let home_domain: iroha_data_model::domain::DomainId =
@@ -7745,16 +7073,15 @@ seiyaku TriggerDispatch {
             "home domain owner should follow registering authority",
         );
 
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
+        let spec = test_multisig_spec(
+            BTreeMap::from([
                 (shared_account.clone(), 1),
                 (signer_b_id.clone(), 1),
                 (signer_c_id.clone(), 1),
             ]),
-            quorum: NonZeroU16::new(3).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_seed = new_account_id(&checked_keypair());
+            3,
+        );
+        let multisig_seed = random_account_id();
         execute_register(
             &mut state_transaction,
             &owner_id,
@@ -7833,14 +7160,8 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_signatories_must_be_single_accounts() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-signatories-single"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-signatories-single");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("signatory-single", "universal").unwrap();
@@ -7871,14 +7192,13 @@ seiyaku TriggerDispatch {
             );
         }
 
-        let child_spec = MultisigSpec {
-            signatories: BTreeMap::from([
+        let child_spec = test_multisig_spec(
+            BTreeMap::from([
                 (first_leaf_account_id.clone(), 1),
                 (second_leaf_account_id.clone(), 1),
             ]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+            2,
+        );
         let child_id = register_multisig_account(
             &mut state_transaction,
             &owner_id,
@@ -7887,11 +7207,10 @@ seiyaku TriggerDispatch {
             "register child multisig account",
         );
 
-        let parent_spec = MultisigSpec {
-            signatories: BTreeMap::from([(owner_id.clone(), 1), (child_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let parent_spec = test_multisig_spec(
+            BTreeMap::from([(owner_id.clone(), 1), (child_id.clone(), 1)]),
+            2,
+        );
         let parent_key = checked_keypair();
         let parent_id = new_account_id(&parent_key);
         let register = MultisigRegister::with_account(parent_id, domain_id.clone(), parent_spec);
@@ -7915,17 +7234,11 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_deferred_execution_reenters_active_executor_and_preserves_valid_flow() {
-        let state = State::new_with_chain(
-            World::new(),
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-deferred-active-executor"),
-        );
-        let block_header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-deferred-active-executor");
+        let mut block = test_block(&state, 2, 0);
         let mut state_transaction = block.transaction();
         let domain_id = DomainId::try_new("deferred", "universal").expect("domain id");
-        let signer_id = new_account_id(&checked_keypair());
+        let signer_id = random_account_id();
 
         register_domain_with_name_lease(
             &mut state_transaction,
@@ -7940,11 +7253,7 @@ seiyaku TriggerDispatch {
             &signer_id,
             "register deferred-execution signer",
         );
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).expect("non-zero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("non-zero ttl"),
-        };
+        let spec = test_multisig_spec(BTreeMap::from([(signer_id.clone(), 1)]), 1);
         let multisig_id = register_multisig_account(
             &mut state_transaction,
             &signer_id,
@@ -8054,7 +7363,7 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_deferred_execution_guard_rejects_cycles_and_excessive_depth() {
-        let account = new_account_id(&checked_keypair());
+        let account = random_account_id();
         let first_hash = HashOf::new(&vec![InstructionBox::from(Log::new(
             Level::INFO,
             "cycle".to_owned(),
@@ -8103,16 +7412,10 @@ seiyaku TriggerDispatch {
             MultisigMember::new(member_key.public_key().clone(), 1).expect("multisig member");
         let policy = MultisigPolicy::new(1, vec![member]).expect("multisig policy");
         let multisig_id = AccountId::new_multisig(policy);
-        let owner_id = new_account_id(&checked_keypair());
+        let owner_id = random_account_id();
         let world = World::with([], [Account::new(multisig_id.clone()).build(&owner_id)], []);
-        let state = State::new_with_chain(
-            world,
-            Kura::blank_kura_for_testing(),
-            LiveQueryStore::start_test(),
-            ChainId::from("multisig-expiry-traversal-guard"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-        let mut block = state.block(block_header);
+        let state = multisig_state(world, "multisig-expiry-traversal-guard");
+        let mut block = test_block(&state, 1, 1);
         let mut state_transaction = block.transaction();
 
         let cycle_hash = HashOf::new(&Vec::<InstructionBox>::new());
@@ -8174,35 +7477,13 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_spec_missing_metadata_returns_error() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-missing-spec"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-missing-spec");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("missing", "universal").unwrap();
 
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_, owner_id) = register_domain_owner(&mut state_transaction, &domain_id);
 
         let err = multisig_spec(&state_transaction, &owner_id)
             .expect_err("missing multisig spec should error");
@@ -8244,35 +7525,13 @@ seiyaku TriggerDispatch {
 
     #[test]
     fn multisig_approval_weight_sum_does_not_overflow() {
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
-        let state = State::new_with_chain(
-            World::new(),
-            kura,
-            query_handle,
-            ChainId::from("multisig-weight-overflow"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = blank_multisig_state("multisig-weight-overflow");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
         let domain_id: iroha_data_model::domain::DomainId =
             DomainId::try_new("weights", "universal").unwrap();
 
-        let owner_key = checked_keypair();
-        let owner_id = new_account_id(&owner_key);
-        register_domain_with_name_lease(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            "domain registration",
-        );
-        register_account_in_domain(
-            &mut state_transaction,
-            &owner_id,
-            &domain_id,
-            &owner_id,
-            "register owner",
-        );
+        let (_, owner_id) = register_domain_owner(&mut state_transaction, &domain_id);
 
         let weight = u8::MAX;
         let signatory_count = (u16::MAX as usize / weight as usize) + 1;
@@ -8290,11 +7549,7 @@ seiyaku TriggerDispatch {
             signatories.insert(signer_id, weight);
         }
 
-        let spec = MultisigSpec {
-            signatories: signatories.clone(),
-            quorum: NonZeroU16::new(u16::MAX).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        let spec = test_multisig_spec(signatories.clone(), u16::MAX);
         let multisig_id = register_multisig_account(
             &mut state_transaction,
             &owner_id,
@@ -8362,18 +7617,10 @@ seiyaku TriggerDispatch {
             DomainId::try_new("replace", "universal").unwrap();
         let owner_key = checked_keypair();
         let owner_id = new_account_id(&owner_key);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         let mut world = World::new();
         seed_domain_name_lease(&mut world, &owner_id, &domain_id);
-        let state = State::new_with_chain(
-            world,
-            kura,
-            query_handle,
-            ChainId::from("replace-single-to-multisig"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = multisig_state(world, "replace-single-to-multisig");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
         register_domain_with_name_lease(
@@ -8450,47 +7697,29 @@ seiyaku TriggerDispatch {
         let signer2 = checked_keypair();
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         let mut world = World::new();
         seed_domain_name_lease(&mut world, &signer1_id, &domain_id);
-        let state = State::new_with_chain(
-            world,
-            kura,
-            query_handle,
-            ChainId::from("replace-multisig-to-single"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = multisig_state(world, "replace-multisig-to-single");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        Register::domain(Domain::new(domain_id.clone()))
-            .execute(&signer1_id, &mut state_transaction)
-            .expect("domain registration");
-        for (account_id, label) in [
-            (&signer1_id, "register signer1"),
-            (&signer2_id, "register signer2"),
-        ] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &signer1_id,
-                &domain_id,
-                account_id,
-                label,
-            );
-        }
-
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        register_domain_accounts(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &spec,
-            "register multisig account",
+            TestDomainRegistration::Plain,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+            ],
+        );
+
+        let (_, multisig_id) = register_two_signer_multisig(
+            &mut state_transaction,
+            &signer1_id,
+            &domain_id,
+            [&signer1_id, &signer2_id],
+            2,
         );
         let alias = bind_account_label(
             &mut state_transaction,
@@ -8544,48 +7773,30 @@ seiyaku TriggerDispatch {
         let signer1_id = new_account_id(&signer1);
         let signer2_id = new_account_id(&signer2);
         let signer3_id = new_account_id(&signer3);
-        let kura = Kura::blank_kura_for_testing();
-        let query_handle = LiveQueryStore::start_test();
         let mut world = World::new();
         seed_domain_name_lease(&mut world, &signer1_id, &domain_id);
-        let state = State::new_with_chain(
-            world,
-            kura,
-            query_handle,
-            ChainId::from("replace-multisig-to-multisig"),
-        );
-        let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(block_header);
+        let state = multisig_state(world, "replace-multisig-to-multisig");
+        let mut block = test_block(&state, 1, 0);
         let mut state_transaction = block.transaction();
 
-        Register::domain(Domain::new(domain_id.clone()))
-            .execute(&signer1_id, &mut state_transaction)
-            .expect("domain registration");
-        for (account_id, label) in [
-            (&signer1_id, "register signer1"),
-            (&signer2_id, "register signer2"),
-            (&signer3_id, "register signer3"),
-        ] {
-            register_account_in_domain(
-                &mut state_transaction,
-                &signer1_id,
-                &domain_id,
-                account_id,
-                label,
-            );
-        }
-
-        let initial_spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
-        let multisig_id = register_multisig_account(
+        register_domain_accounts(
             &mut state_transaction,
             &signer1_id,
             &domain_id,
-            &initial_spec,
-            "register multisig account",
+            TestDomainRegistration::Plain,
+            &[
+                (&signer1_id, "register signer1"),
+                (&signer2_id, "register signer2"),
+                (&signer3_id, "register signer3"),
+            ],
+        );
+
+        let (_, multisig_id) = register_two_signer_multisig(
+            &mut state_transaction,
+            &signer1_id,
+            &domain_id,
+            [&signer1_id, &signer2_id],
+            2,
         );
 
         let outstanding_instructions = vec![InstructionBox::from(Log::new(

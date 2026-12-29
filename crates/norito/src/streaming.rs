@@ -8774,10 +8774,139 @@ pub mod codec {
             },
         };
 
+        const CONSOLIDATED_CASE_INVENTORY: &str =
+            include_str!("streaming_test_case_inventory.v1.tsv");
+
         fn hash_seed(seed: u8) -> Hash {
             let mut bytes = [0u8; 32];
             bytes.fill(seed);
             bytes
+        }
+
+        fn encode_default_test_segment(
+            segment_number: u64,
+            timeline_start_ns: u64,
+            content_key_id: u64,
+            frame_values: &[u8],
+        ) -> EncodedSegment {
+            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
+            let dims = encoder.config.frame_dimensions;
+            let frames = frame_values
+                .iter()
+                .map(|value| RawFrame::new(dims, vec![*value; dims.pixel_count()]).expect("frame"))
+                .collect::<Vec<_>>();
+            encoder
+                .encode_segment(
+                    segment_number,
+                    timeline_start_ns,
+                    content_key_id,
+                    &frames,
+                    None,
+                )
+                .expect("encode")
+        }
+
+        fn silent_audio_test_fixture(
+            dims: FrameDimensions,
+            frame_duration_ns: u32,
+            audio_config: AudioEncoderConfig,
+            frame_values: &[u8],
+        ) -> (BaselineEncoder, Vec<RawFrame>, Vec<i16>) {
+            let frames_per_segment =
+                u16::try_from(frame_values.len()).expect("test frame count fits u16");
+            let encoder = BaselineEncoder::new(BaselineEncoderConfig {
+                frame_dimensions: dims,
+                frames_per_segment,
+                frame_duration_ns,
+                audio: Some(audio_config),
+                ..BaselineEncoderConfig::default()
+            });
+            let frames = frame_values
+                .iter()
+                .map(|value| RawFrame::new(dims, vec![*value; dims.pixel_count()]).expect("frame"))
+                .collect::<Vec<_>>();
+            let samples_per_frame =
+                audio_config.frame_samples as usize * audio_config.channel_count();
+            let pcm = vec![0i16; samples_per_frame * frames.len()];
+            (encoder, frames, pcm)
+        }
+
+        fn encode_bundled_test_segment(
+            segment_number: u64,
+            timeline_start_ns: u64,
+            content_key_id: u64,
+            fill: u8,
+            bundle_width: u8,
+            bundle_acceleration: BundleAcceleration,
+        ) -> (BaselineEncoder, EncodedSegment) {
+            let dims = FrameDimensions::new(8, 8);
+            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig {
+                frame_dimensions: dims,
+                frames_per_segment: 1,
+                entropy_mode: EntropyMode::RansBundled,
+                bundle_width,
+                bundle_acceleration,
+                ..BaselineEncoderConfig::default()
+            });
+            let frame = RawFrame::new(dims, vec![fill; dims.pixel_count()]).expect("frame");
+            let segment = encoder
+                .encode_segment(
+                    segment_number,
+                    timeline_start_ns,
+                    content_key_id,
+                    &[frame],
+                    None,
+                )
+                .expect("bundled segment");
+            (encoder, segment)
+        }
+
+        fn encode_golden_q4_test_segment(
+            segment_number: u64,
+            timeline_start_ns: u64,
+            content_key_id: u64,
+        ) -> EncodedSegment {
+            let dims = FrameDimensions::new(8, 8);
+            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig {
+                frame_dimensions: dims,
+                frame_duration_ns: 16_666_666,
+                duration_ns: 16_666_666,
+                quantizer: 4,
+                frames_per_segment: 1,
+                ..BaselineEncoderConfig::default()
+            });
+            let frame_bytes = (0..dims.pixel_count())
+                .map(|idx| (idx as u8).wrapping_mul(3).wrapping_add(17))
+                .collect();
+            let frame = RawFrame::new(dims, frame_bytes).expect("frame");
+            encoder
+                .encode_segment(
+                    segment_number,
+                    timeline_start_ns,
+                    content_key_id,
+                    &[frame],
+                    None,
+                )
+                .expect("encode")
+        }
+
+        fn bundle_test_recorder(
+            bundle_width: u8,
+            quantizer: u8,
+            acceleration: BundleAcceleration,
+            prefetch_distance: u16,
+        ) -> (Arc<BundleAnsTables>, BundleStreamRecorder) {
+            let tables = default_bundle_tables();
+            let recorder = BundleStreamRecorder::new(
+                bundle_width,
+                FrameDimensions::new(8, 8),
+                quantizer,
+                Arc::clone(&tables),
+                acceleration,
+                prefetch_distance,
+                None,
+            );
+            (tables, recorder)
         }
 
         const JPEG_SAMPLE_BLOCK: [i16; BLOCK_PIXELS] = [
@@ -8941,120 +9070,116 @@ pub mod codec {
         }
 
         #[test]
-        fn verify_detects_tampered_chunk() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![10u8; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![11u8; dims.pixel_count()]).expect("frame"),
-            ];
-            let mut encoded = encoder
-                .encode_segment(7, 2_000, 4, &frames, None)
-                .expect("encode");
-            encoded.chunks[0][0] ^= 0xFF;
-            let err = verify_segment(
-                &encoded.header,
-                &encoded.descriptors,
-                &encoded.chunks,
-                encoded.audio.as_ref(),
-            )
-            .expect_err("should fail");
-            assert!(matches!(err, SegmentError::CommitmentMismatch(0)));
-        }
+        fn verify_segment_rejects_corrupt_metadata_and_payloads() {
+            assert_eq!(CONSOLIDATED_CASE_INVENTORY.lines().count(), 19);
+            assert!(CONSOLIDATED_CASE_INVENTORY.starts_with("stable_id\topening_test\t"));
 
-        #[test]
-        fn verify_rejects_unsorted_chunk_ids() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![3u8; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![4u8; dims.pixel_count()]).expect("frame"),
+            #[derive(Clone, Copy)]
+            enum Rejection {
+                TamperedChunk,
+                UnsortedChunkIds,
+                HeaderCountMismatch,
+                DescriptorOffsetMismatch,
+                DescriptorLengthMismatch,
+            }
+            struct Case(Rejection, u64, u64, u64, &'static [u8], &'static str);
+            let cases = [
+                Case(
+                    Rejection::TamperedChunk,
+                    7,
+                    2_000,
+                    4,
+                    &[10, 11],
+                    "should fail",
+                ),
+                Case(
+                    Rejection::UnsortedChunkIds,
+                    9,
+                    3_000,
+                    7,
+                    &[3, 4],
+                    "unsorted ids must fail",
+                ),
+                Case(
+                    Rejection::HeaderCountMismatch,
+                    11,
+                    5_000,
+                    8,
+                    &[0xAB],
+                    "header mismatch must fail",
+                ),
+                Case(
+                    Rejection::DescriptorOffsetMismatch,
+                    13,
+                    7_000,
+                    9,
+                    &[0x01, 0x02],
+                    "offset mismatch must fail",
+                ),
+                Case(
+                    Rejection::DescriptorLengthMismatch,
+                    17,
+                    8_000,
+                    10,
+                    &[0x05, 0x06],
+                    "length mismatch must fail",
+                ),
             ];
-            let mut encoded = encoder
-                .encode_segment(9, 3_000, 7, &frames, None)
-                .expect("encode");
-            encoded.descriptors[0].chunk_id = encoded.descriptors[1].chunk_id;
-            let err = verify_segment(
-                &encoded.header,
-                &encoded.descriptors,
-                &encoded.chunks,
-                encoded.audio.as_ref(),
-            )
-            .expect_err("unsorted ids must fail");
-            assert!(matches!(err, SegmentError::UnsortedChunkIds));
-        }
 
-        #[test]
-        fn verify_rejects_header_count_mismatch() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![RawFrame::new(dims, vec![0xAB; dims.pixel_count()]).expect("frame")];
-            let mut encoded = encoder
-                .encode_segment(11, 5_000, 8, &frames, None)
-                .expect("encode");
-            encoded.header.chunk_count = 0;
-            let err = verify_segment(
-                &encoded.header,
-                &encoded.descriptors,
-                &encoded.chunks,
-                encoded.audio.as_ref(),
-            )
-            .expect_err("header mismatch must fail");
-            assert!(matches!(
-                err,
-                SegmentError::HeaderCountMismatch(details)
-                    if details.header == 0 && details.actual == 1
-            ));
-        }
+            for Case(
+                rejection,
+                segment_number,
+                timeline_start_ns,
+                content_key_id,
+                frame_values,
+                error_message,
+            ) in cases
+            {
+                let mut encoded = encode_default_test_segment(
+                    segment_number,
+                    timeline_start_ns,
+                    content_key_id,
+                    frame_values,
+                );
 
-        #[test]
-        fn verify_rejects_descriptor_offset_mismatch() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![0x01; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![0x02; dims.pixel_count()]).expect("frame"),
-            ];
-            let mut encoded = encoder
-                .encode_segment(13, 7_000, 9, &frames, None)
-                .expect("encode");
-            encoded.descriptors[1].offset += 1;
-            let err = verify_segment(
-                &encoded.header,
-                &encoded.descriptors,
-                &encoded.chunks,
-                encoded.audio.as_ref(),
-            )
-            .expect_err("offset mismatch must fail");
-            assert!(matches!(
-                err,
-                SegmentError::DescriptorOffsetMismatch(details) if details.index == 1
-            ));
-        }
+                match rejection {
+                    Rejection::TamperedChunk => encoded.chunks[0][0] ^= 0xFF,
+                    Rejection::UnsortedChunkIds => {
+                        encoded.descriptors[0].chunk_id = encoded.descriptors[1].chunk_id;
+                    }
+                    Rejection::HeaderCountMismatch => encoded.header.chunk_count = 0,
+                    Rejection::DescriptorOffsetMismatch => encoded.descriptors[1].offset += 1,
+                    Rejection::DescriptorLengthMismatch => encoded.descriptors[0].length -= 1,
+                }
 
-        #[test]
-        fn verify_rejects_descriptor_length_mismatch() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![0x05; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![0x06; dims.pixel_count()]).expect("frame"),
-            ];
-            let mut encoded = encoder
-                .encode_segment(17, 8_000, 10, &frames, None)
-                .expect("encode");
-            encoded.descriptors[0].length -= 1;
-            let err = verify_segment(
-                &encoded.header,
-                &encoded.descriptors,
-                &encoded.chunks,
-                encoded.audio.as_ref(),
-            )
-            .expect_err("length mismatch must fail");
-            assert!(matches!(
-                err,
-                SegmentError::DescriptorLengthMismatch(details) if details.index == 0
-            ));
+                let err = verify_segment(
+                    &encoded.header,
+                    &encoded.descriptors,
+                    &encoded.chunks,
+                    encoded.audio.as_ref(),
+                )
+                .expect_err(error_message);
+                let expected = match rejection {
+                    Rejection::TamperedChunk => {
+                        matches!(&err, SegmentError::CommitmentMismatch(0))
+                    }
+                    Rejection::UnsortedChunkIds => matches!(&err, SegmentError::UnsortedChunkIds),
+                    Rejection::HeaderCountMismatch => matches!(
+                        &err,
+                        SegmentError::HeaderCountMismatch(details)
+                            if details.header == 0 && details.actual == 1
+                    ),
+                    Rejection::DescriptorOffsetMismatch => matches!(
+                        &err,
+                        SegmentError::DescriptorOffsetMismatch(details) if details.index == 1
+                    ),
+                    Rejection::DescriptorLengthMismatch => matches!(
+                        &err,
+                        SegmentError::DescriptorLengthMismatch(details) if details.index == 0
+                    ),
+                };
+                assert!(expected, "{error_message}: unexpected error: {err:?}");
+            }
         }
 
         #[test]
@@ -9151,15 +9276,7 @@ pub mod codec {
 
         #[test]
         fn manifest_build_and_verify() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![1u8; dims.pixel_count()]).unwrap(),
-                RawFrame::new(dims, vec![2u8; dims.pixel_count()]).unwrap(),
-            ];
-            let encoded = encoder
-                .encode_segment(11, 5_000, 9, &frames, None)
-                .expect("encode");
+            let encoded = encode_default_test_segment(11, 5_000, 9, &[1, 2]);
 
             let params = BaselineManifestParams {
                 stream_id: hash_seed(3),
@@ -9188,13 +9305,8 @@ pub mod codec {
         }
 
         #[test]
-        fn manifest_verify_detects_descriptor_mismatch() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frame = RawFrame::new(dims, vec![0xAA; dims.pixel_count()]).unwrap();
-            let encoded = encoder
-                .encode_segment(21, 10_000, 5, &[frame], None)
-                .expect("encode");
+        fn manifest_verify_detects_content_mismatches() {
+            let encoded = encode_default_test_segment(21, 10_000, 5, &[0xAA]);
             let mut manifest = encoded.build_manifest(BaselineManifestParams {
                 stream_id: hash_seed(1),
                 da_endpoint: "/dns/test/quic".into(),
@@ -9205,19 +9317,8 @@ pub mod codec {
                 .verify_manifest(&manifest)
                 .expect_err("should detect descriptor mismatch");
             assert!(matches!(err, ManifestError::DescriptorMismatch(0)));
-        }
 
-        #[test]
-        fn manifest_verify_detects_chunk_root_mismatch() {
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig::default());
-            let dims = encoder.config.frame_dimensions;
-            let frames = vec![
-                RawFrame::new(dims, vec![0x01; dims.pixel_count()]).unwrap(),
-                RawFrame::new(dims, vec![0x02; dims.pixel_count()]).unwrap(),
-            ];
-            let encoded = encoder
-                .encode_segment(4, 2_500, 3, &frames, None)
-                .expect("encode");
+            let encoded = encode_default_test_segment(4, 2_500, 3, &[0x01, 0x02]);
             let mut manifest = encoded.build_manifest(BaselineManifestParams {
                 stream_id: hash_seed(8),
                 da_endpoint: "/dns/test/quic".into(),
@@ -9228,23 +9329,13 @@ pub mod codec {
                 .verify_manifest(&manifest)
                 .expect_err("should detect chunk root mismatch");
             assert!(matches!(err, ManifestError::ChunkRootMismatch));
-        }
 
-        #[test]
-        fn manifest_verify_detects_audio_summary_mismatch() {
             let dims = FrameDimensions::new(4, 4);
             let audio_cfg = AudioEncoderConfig::default();
-            let mut encoder = BaselineEncoder::new(BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frames_per_segment: 1,
-                frame_duration_ns: 5_000_000,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            });
-            let frame = RawFrame::new(dims, vec![0x55; dims.pixel_count()]).unwrap();
-            let pcm = vec![0i16; audio_cfg.channel_count() * audio_cfg.frame_samples as usize];
+            let (mut encoder, frames, pcm) =
+                silent_audio_test_fixture(dims, 5_000_000, audio_cfg, &[0x55]);
             let segment = encoder
-                .encode_segment(5, 10_000, 11, &[frame], Some(&pcm))
+                .encode_segment(5, 10_000, 11, &frames, Some(&pcm))
                 .expect("encode segment");
             let mut manifest = segment.build_manifest(BaselineManifestParams {
                 stream_id: hash_seed(7),
@@ -9356,15 +9447,10 @@ pub mod codec {
                 frame_samples: 0,
                 ..AudioEncoderConfig::default()
             };
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(dims, vec![0u8; dims.pixel_count()]).expect("frame");
+            let (mut encoder, frames, pcm) =
+                silent_audio_test_fixture(dims, 33_333_333, audio_cfg, &[0]);
             let err = encoder
-                .encode_segment(1, 0, 0, &[frame], Some(&[]))
+                .encode_segment(1, 0, 0, &frames, Some(&pcm))
                 .expect_err("zero frame_samples should error");
             assert!(matches!(
                 err,
@@ -9425,7 +9511,7 @@ pub mod codec {
         }
 
         #[test]
-        fn checked_frame_count_rejects_overflow() {
+        fn checked_counts_reject_overflow() {
             let err = checked_frame_count(u16::MAX as usize + 1)
                 .expect_err("frame count above u16 should fail");
             assert!(matches!(
@@ -9433,10 +9519,7 @@ pub mod codec {
                 CodecError::FrameCountOverflow(info)
                     if info.found == u32::from(u16::MAX) + 1
             ));
-        }
 
-        #[test]
-        fn checked_chunk_count_rejects_overflow() {
             let err = checked_chunk_count(u16::MAX as usize + 1)
                 .expect_err("chunk count above u16 should fail");
             assert!(matches!(
@@ -9447,7 +9530,7 @@ pub mod codec {
         }
 
         #[test]
-        fn audio_frame_cadence_mismatch_rejected() {
+        fn audio_frame_cadence_is_validated_with_rounding() {
             let dims = FrameDimensions::new(8, 8);
             let audio_cfg = AudioEncoderConfig {
                 sample_rate: 48_000,
@@ -9455,29 +9538,17 @@ pub mod codec {
                 layout: AudioLayout::Stereo,
                 ..AudioEncoderConfig::default()
             };
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frame_duration_ns: 33_333_333,
-                frames_per_segment: 1,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(dims, vec![0x22; dims.pixel_count()]).expect("frame");
-            let channels = audio_cfg.channel_count();
-            let pcm = vec![0i16; audio_cfg.frame_samples as usize * channels];
+            let (mut encoder, frames, pcm) =
+                silent_audio_test_fixture(dims, 33_333_333, audio_cfg, &[0x22]);
             let err = encoder
-                .encode_segment(1, 1_000, 1, &[frame], Some(&pcm))
+                .encode_segment(1, 1_000, 1, &frames, Some(&pcm))
                 .expect_err("cadence mismatch must fail");
             assert!(matches!(
                 err,
                 CodecError::AudioFrameCadenceMismatch(info)
                     if info.expected == 1600 && info.found == 240
             ));
-        }
 
-        #[test]
-        fn audio_frame_cadence_rounding_accepts_30fps() {
             let dims = FrameDimensions::new(8, 8);
             let audio_cfg = AudioEncoderConfig {
                 sample_rate: 48_000,
@@ -9485,48 +9556,23 @@ pub mod codec {
                 layout: AudioLayout::Stereo,
                 ..AudioEncoderConfig::default()
             };
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frame_duration_ns: 33_333_333,
-                frames_per_segment: 1,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(dims, vec![0x33; dims.pixel_count()]).expect("frame");
-            let channels = audio_cfg.channel_count();
-            let pcm = vec![0i16; audio_cfg.frame_samples as usize * channels];
+            let (mut encoder, frames, pcm) =
+                silent_audio_test_fixture(dims, 33_333_333, audio_cfg, &[0x33]);
             encoder
-                .encode_segment(2, 2_000, 2, &[frame], Some(&pcm))
+                .encode_segment(2, 2_000, 2, &frames, Some(&pcm))
                 .expect("rounded cadence should pass");
         }
 
         #[test]
         fn bundled_entropy_stats_recorded() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                ..BaselineEncoderConfig::default()
-            };
-
-            let mut encoder = BaselineEncoder::new(config.clone());
-            let frame = RawFrame::new(
-                config.frame_dimensions,
-                vec![0x55; config.frame_dimensions.pixel_count()],
-            )
-            .expect("frame");
-
-            let segment = encoder
-                .encode_segment(1, 0, 7, &[frame], None)
-                .expect("encode");
+            let (encoder, segment) =
+                encode_bundled_test_segment(1, 0, 7, 0x55, 2, BundleAcceleration::None);
             assert_eq!(segment.header.entropy_mode, EntropyMode::RansBundled);
 
             let telemetry = encoder
                 .bundled_telemetry()
                 .expect("bundled telemetry recorded");
-            assert_eq!(telemetry.stats.bundle_width, config.bundle_width);
+            assert_eq!(telemetry.stats.bundle_width, 2);
             assert!(telemetry.stats.blocks_encoded > 0);
             assert!(telemetry.stats.dc_events >= telemetry.stats.blocks_encoded);
             assert!(telemetry.stats.flush_type_complete > 0);
@@ -9550,24 +9596,8 @@ pub mod codec {
 
         #[test]
         fn bundled_context_stats_cover_flushes() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 3,
-                ..BaselineEncoderConfig::default()
-            };
-
-            let mut encoder = BaselineEncoder::new(config.clone());
-            let frame = RawFrame::new(
-                config.frame_dimensions,
-                vec![0x11; config.frame_dimensions.pixel_count()],
-            )
-            .expect("frame");
-
-            encoder
-                .encode_segment(2, 10, 9, &[frame], None)
-                .expect("bundled encode");
+            let (encoder, _) =
+                encode_bundled_test_segment(2, 10, 9, 0x11, 3, BundleAcceleration::None);
 
             let telemetry = encoder
                 .bundled_telemetry()
@@ -9609,17 +9639,7 @@ pub mod codec {
 
         #[test]
         fn bundle_stream_recorder_counts_zero_runs_and_tokens() {
-            let dims = FrameDimensions::new(8, 8);
-            let tables = default_bundle_tables();
-            let mut recorder = BundleStreamRecorder::new(
-                2,
-                dims,
-                4,
-                Arc::clone(&tables),
-                BundleAcceleration::None,
-                0,
-                None,
-            );
+            let (_, mut recorder) = bundle_test_recorder(2, 4, BundleAcceleration::None, 0);
             let mut coeffs = [0i16; BLOCK_PIXELS];
             coeffs[ZIG_ZAG[1]] = 5;
             coeffs[ZIG_ZAG[4]] = -2;
@@ -9655,17 +9675,7 @@ pub mod codec {
 
         #[test]
         fn bundle_stream_recorder_flushes_zero_only_blocks() {
-            let dims = FrameDimensions::new(8, 8);
-            let tables = default_bundle_tables();
-            let mut recorder = BundleStreamRecorder::new(
-                2,
-                dims,
-                4,
-                Arc::clone(&tables),
-                BundleAcceleration::None,
-                0,
-                None,
-            );
+            let (_, mut recorder) = bundle_test_recorder(2, 4, BundleAcceleration::None, 0);
             let coeffs = [0i16; BLOCK_PIXELS];
 
             recorder.record_block(0, &coeffs, FrameType::Intra);
@@ -9699,18 +9709,8 @@ pub mod codec {
 
         #[test]
         fn bundle_stream_recorder_accumulates_significance_stats() {
-            let dims = FrameDimensions::new(8, 8);
-            let tables = default_bundle_tables();
             // Use width four so both parity and geq2 counters are active.
-            let mut recorder = BundleStreamRecorder::new(
-                4,
-                dims,
-                4,
-                Arc::clone(&tables),
-                BundleAcceleration::None,
-                0,
-                None,
-            );
+            let (_, mut recorder) = bundle_test_recorder(4, 4, BundleAcceleration::None, 0);
             let mut coeffs = [0i16; BLOCK_PIXELS];
             // Populate the first three AC slots with deterministic values.
             coeffs[ZIG_ZAG[1]] = 3; // odd positive
@@ -9736,17 +9736,7 @@ pub mod codec {
 
         #[test]
         fn bundle_prefetch_keeps_stream_deterministic() {
-            let dims = FrameDimensions::new(8, 8);
-            let tables = default_bundle_tables();
-            let mut recorder = BundleStreamRecorder::new(
-                2,
-                dims,
-                6,
-                Arc::clone(&tables),
-                BundleAcceleration::None,
-                3,
-                None,
-            );
+            let (tables, mut recorder) = bundle_test_recorder(2, 6, BundleAcceleration::None, 3);
 
             for block_idx in 0..6 {
                 let mut coeffs = [0i16; BLOCK_PIXELS];
@@ -9913,17 +9903,7 @@ pub mod codec {
             if !cpu_simd_supported() {
                 return;
             }
-            let dims = FrameDimensions::new(8, 8);
-            let tables = default_bundle_tables();
-            let mut recorder = BundleStreamRecorder::new(
-                3,
-                dims,
-                5,
-                Arc::clone(&tables),
-                BundleAcceleration::CpuSimd,
-                2,
-                None,
-            );
+            let (tables, mut recorder) = bundle_test_recorder(3, 5, BundleAcceleration::CpuSimd, 2);
 
             let mut coeffs = [0i16; BLOCK_PIXELS];
             coeffs[ZIG_ZAG[1]] = 5;
@@ -9950,59 +9930,125 @@ pub mod codec {
         }
 
         #[test]
-        fn bundled_manifest_requires_checksum() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config.clone());
-            let frame = RawFrame::new(
-                config.frame_dimensions,
-                vec![0x33; config.frame_dimensions.pixel_count()],
-            )
-            .expect("frame");
-            let segment = encoder
-                .encode_segment(2, 0, 5, &[frame], None)
-                .expect("bundled segment");
-            let mut manifest = segment.build_manifest(BaselineManifestParams {
-                stream_id: [0x20; 32],
-                ..BaselineManifestParams::default()
-            });
-            assert!(
-                manifest.entropy_tables_checksum.is_some(),
-                "bundled manifest must carry checksum"
-            );
-            segment
-                .verify_manifest(&manifest)
-                .expect("checksum matches");
-            manifest.entropy_tables_checksum = None;
-            let err = segment
-                .verify_manifest(&manifest)
-                .expect_err("missing checksum must fail");
-            assert!(matches!(err, ManifestError::EntropyTablesMismatch));
+        fn bundled_manifest_rejects_inconsistent_capabilities() {
+            #[derive(Clone, Copy)]
+            enum Rejection {
+                MissingChecksum,
+                MissingEntropyFeature,
+                MissingAcceleration,
+                WrongAcceleration,
+            }
+            struct Case(Rejection, u8, u64, BundleAcceleration, &'static str);
+            let cases = [
+                Case(
+                    Rejection::MissingChecksum,
+                    0x33,
+                    2,
+                    BundleAcceleration::None,
+                    "missing checksum must fail",
+                ),
+                Case(
+                    Rejection::MissingEntropyFeature,
+                    0x33,
+                    6,
+                    BundleAcceleration::None,
+                    "missing bundled bit must fail manifest verification",
+                ),
+                Case(
+                    Rejection::MissingAcceleration,
+                    0x66,
+                    9,
+                    BundleAcceleration::CpuSimd,
+                    "missing acceleration bit must fail verification",
+                ),
+                Case(
+                    Rejection::WrongAcceleration,
+                    0x77,
+                    10,
+                    BundleAcceleration::Gpu,
+                    "wrong acceleration bit must fail verification",
+                ),
+            ];
+            for Case(rejection, fill, segment_number, bundle_acceleration, error_message) in cases {
+                let (_, segment) =
+                    encode_bundled_test_segment(segment_number, 0, 5, fill, 2, bundle_acceleration);
+                let params = match rejection {
+                    Rejection::MissingChecksum => BaselineManifestParams {
+                        stream_id: [0x20; 32],
+                        ..BaselineManifestParams::default()
+                    },
+                    _ => BaselineManifestParams::default(),
+                };
+                let mut manifest = segment.build_manifest(params);
+
+                match rejection {
+                    Rejection::MissingChecksum => {
+                        assert!(
+                            manifest.entropy_tables_checksum.is_some(),
+                            "bundled manifest must carry checksum"
+                        );
+                        segment
+                            .verify_manifest(&manifest)
+                            .expect("checksum matches");
+                        manifest.entropy_tables_checksum = None;
+                    }
+                    Rejection::MissingEntropyFeature => {
+                        manifest.capabilities = manifest
+                            .capabilities
+                            .remove(CapabilityFlags::FEATURE_ENTROPY_BUNDLED);
+                    }
+                    Rejection::MissingAcceleration => {
+                        manifest.capabilities = manifest
+                            .capabilities
+                            .remove(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD);
+                    }
+                    Rejection::WrongAcceleration => {
+                        manifest.capabilities = manifest
+                            .capabilities
+                            .remove(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU)
+                            .insert(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD);
+                    }
+                }
+
+                let err = segment.verify_manifest(&manifest).expect_err(error_message);
+                let expected = match rejection {
+                    Rejection::MissingChecksum => {
+                        matches!(&err, ManifestError::EntropyTablesMismatch)
+                    }
+                    Rejection::MissingEntropyFeature => matches!(
+                        &err,
+                        ManifestError::CapabilityEntropyFlagMismatch {
+                            required_bundled: true,
+                            found_bundled: false
+                        }
+                    ),
+                    Rejection::MissingAcceleration => matches!(
+                        &err,
+                        ManifestError::CapabilityAccelerationFlagMismatch {
+                            required_mask,
+                            found_mask,
+                            ..
+                        } if *required_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD
+                            && *found_mask == 0
+                    ),
+                    Rejection::WrongAcceleration => matches!(
+                        &err,
+                        ManifestError::CapabilityAccelerationFlagMismatch {
+                            required_mask,
+                            found_mask,
+                            ..
+                        } if *required_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU
+                            && *found_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD
+                    ),
+                };
+                assert!(expected, "{error_message}: unexpected error: {err:?}");
+            }
         }
 
         #[test]
         fn manifest_capabilities_follow_entropy_mode() {
-            let bundled_config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut bundled_encoder = BaselineEncoder::new(bundled_config.clone());
-            let bundled_frame = RawFrame::new(
-                bundled_config.frame_dimensions,
-                vec![0x21; bundled_config.frame_dimensions.pixel_count()],
-            )
-            .expect("frame");
-            let bundled_segment = bundled_encoder
-                .encode_segment(3, 0, 5, &[bundled_frame], None)
-                .expect("bundled segment");
+            let (_, bundled_segment) =
+                encode_bundled_test_segment(3, 0, 5, 0x21, 2, BundleAcceleration::None);
             let manifest = bundled_segment.build_manifest(BaselineManifestParams {
                 capabilities: CapabilityFlags::from_bits(0),
                 ..BaselineManifestParams::default()
@@ -10016,134 +10062,9 @@ pub mod codec {
         }
 
         #[test]
-        fn bundled_manifest_missing_entropy_feature_bit_rejected() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config.clone());
-            let frame = RawFrame::new(
-                config.frame_dimensions,
-                vec![0x33; config.frame_dimensions.pixel_count()],
-            )
-            .expect("frame");
-            let segment = encoder
-                .encode_segment(6, 0, 5, &[frame], None)
-                .expect("bundled segment");
-            let mut manifest = segment.build_manifest(BaselineManifestParams::default());
-            manifest.capabilities = manifest
-                .capabilities
-                .remove(CapabilityFlags::FEATURE_ENTROPY_BUNDLED);
-            let err = segment
-                .verify_manifest(&manifest)
-                .expect_err("missing bundled bit must fail manifest verification");
-            assert!(matches!(
-                err,
-                ManifestError::CapabilityEntropyFlagMismatch {
-                    required_bundled: true,
-                    found_bundled: false
-                }
-            ));
-        }
-
-        #[test]
-        fn bundled_manifest_missing_required_acceleration_bit_rejected() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                bundle_acceleration: BundleAcceleration::CpuSimd,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(
-                FrameDimensions::new(8, 8),
-                vec![0x66; FrameDimensions::new(8, 8).pixel_count()],
-            )
-            .expect("frame");
-            let segment = encoder
-                .encode_segment(9, 0, 5, &[frame], None)
-                .expect("bundled segment");
-            let mut manifest = segment.build_manifest(BaselineManifestParams::default());
-            manifest.capabilities = manifest
-                .capabilities
-                .remove(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD);
-            let err = segment
-                .verify_manifest(&manifest)
-                .expect_err("missing acceleration bit must fail verification");
-            assert!(matches!(
-                err,
-                ManifestError::CapabilityAccelerationFlagMismatch {
-                    required_mask,
-                    found_mask,
-                    ..
-                }
-                if required_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD
-                    && found_mask == 0
-            ));
-        }
-
-        #[test]
-        fn bundled_manifest_with_wrong_acceleration_bit_rejected() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                bundle_acceleration: BundleAcceleration::Gpu,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(
-                FrameDimensions::new(8, 8),
-                vec![0x77; FrameDimensions::new(8, 8).pixel_count()],
-            )
-            .expect("frame");
-            let segment = encoder
-                .encode_segment(10, 0, 5, &[frame], None)
-                .expect("bundled segment");
-            let mut manifest = segment.build_manifest(BaselineManifestParams::default());
-            manifest.capabilities = manifest
-                .capabilities
-                .remove(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU)
-                .insert(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD);
-            let err = segment
-                .verify_manifest(&manifest)
-                .expect_err("wrong acceleration bit must fail verification");
-            assert!(matches!(
-                err,
-                ManifestError::CapabilityAccelerationFlagMismatch {
-                    required_mask,
-                    found_mask,
-                    ..
-                }
-                if required_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU
-                    && found_mask == CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD
-            ));
-        }
-
-        #[test]
         fn bundled_telemetry_roundtrips_tokens_via_ans_stream() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 3,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(
-                FrameDimensions::new(8, 8),
-                vec![0x22; FrameDimensions::new(8, 8).pixel_count()],
-            )
-            .expect("frame");
-            encoder
-                .encode_segment(10, 0, 7, &[frame], None)
-                .expect("bundled segment");
+            let (encoder, _) =
+                encode_bundled_test_segment(10, 0, 7, 0x22, 3, BundleAcceleration::None);
             let telemetry = encoder
                 .bundled_telemetry()
                 .expect("bundled telemetry recorded")
@@ -10160,22 +10081,8 @@ pub mod codec {
 
         #[test]
         fn bundled_telemetry_checksum_mismatch_signalled() {
-            let config = BaselineEncoderConfig {
-                frame_dimensions: FrameDimensions::new(8, 8),
-                frames_per_segment: 1,
-                entropy_mode: EntropyMode::RansBundled,
-                bundle_width: 2,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame = RawFrame::new(
-                FrameDimensions::new(8, 8),
-                vec![0x33; FrameDimensions::new(8, 8).pixel_count()],
-            )
-            .expect("frame");
-            encoder
-                .encode_segment(11, 0, 7, &[frame], None)
-                .expect("bundled segment");
+            let (encoder, _) =
+                encode_bundled_test_segment(11, 0, 7, 0x33, 2, BundleAcceleration::None);
             let mut telemetry = encoder
                 .bundled_telemetry()
                 .expect("bundled telemetry recorded")
@@ -10292,24 +10199,14 @@ pub mod codec {
         }
 
         #[test]
-        fn verify_segment_accepts_audio_within_tolerance() {
+        fn verify_segment_enforces_audio_tolerance() {
             let dims = FrameDimensions::new(4, 4);
-            let audio_cfg = AudioEncoderConfig::default();
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frames_per_segment: 2,
-                frame_duration_ns: 5_000_000,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frames = vec![
-                RawFrame::new(dims, vec![0x11; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![0x22; dims.pixel_count()]).expect("frame"),
-            ];
-            let channels = audio_cfg.channel_count();
-            let samples_per_frame = audio_cfg.frame_samples as usize * channels;
-            let pcm = vec![0i16; samples_per_frame * frames.len()];
+            let (mut encoder, frames, pcm) = silent_audio_test_fixture(
+                dims,
+                5_000_000,
+                AudioEncoderConfig::default(),
+                &[0x11, 0x22],
+            );
             let segment = encoder
                 .encode_segment(41, 3_000, 5, &frames, Some(&pcm))
                 .expect("encode segment");
@@ -10326,27 +10223,14 @@ pub mod codec {
                 skewed.audio.as_ref(),
             )
             .expect("skew within tolerance");
-        }
 
-        #[test]
-        fn verify_segment_rejects_audio_skew_beyond_tolerance() {
             let dims = FrameDimensions::new(4, 4);
-            let audio_cfg = AudioEncoderConfig::default();
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frames_per_segment: 2,
-                frame_duration_ns: 5_000_000,
-                audio: Some(audio_cfg),
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frames = vec![
-                RawFrame::new(dims, vec![0x33; dims.pixel_count()]).expect("frame"),
-                RawFrame::new(dims, vec![0x44; dims.pixel_count()]).expect("frame"),
-            ];
-            let channels = audio_cfg.channel_count();
-            let samples_per_frame = audio_cfg.frame_samples as usize * channels;
-            let pcm = vec![0i16; samples_per_frame * frames.len()];
+            let (mut encoder, frames, pcm) = silent_audio_test_fixture(
+                dims,
+                5_000_000,
+                AudioEncoderConfig::default(),
+                &[0x33, 0x44],
+            );
             let segment = encoder
                 .encode_segment(43, 5_000, 9, &frames, Some(&pcm))
                 .expect("encode segment");
@@ -10386,23 +10270,7 @@ pub mod codec {
 
         #[test]
         fn baseline_encoder_entropy_matches_golden_chunk() {
-            let dims = FrameDimensions::new(8, 8);
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frame_duration_ns: 16_666_666,
-                duration_ns: 16_666_666,
-                quantizer: 4,
-                frames_per_segment: 1,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame_bytes: Vec<u8> = (0..dims.pixel_count())
-                .map(|idx| (idx as u8).wrapping_mul(3).wrapping_add(17))
-                .collect();
-            let frame = RawFrame::new(dims, frame_bytes).expect("frame");
-            let segment = encoder
-                .encode_segment(42, 1_000, 7, &[frame], None)
-                .expect("encode");
+            let segment = encode_golden_q4_test_segment(42, 1_000, 7);
 
             assert_eq!(segment.chunks.len(), 1);
             assert_eq!(segment.chunks[0].as_slice(), GOLDEN_Q4_CHUNK);
@@ -10410,23 +10278,7 @@ pub mod codec {
 
         #[test]
         fn decode_block_rle_rejects_overflow_run() {
-            let dims = FrameDimensions::new(8, 8);
-            let config = BaselineEncoderConfig {
-                frame_dimensions: dims,
-                frame_duration_ns: 16_666_666,
-                duration_ns: 16_666_666,
-                quantizer: 4,
-                frames_per_segment: 1,
-                ..BaselineEncoderConfig::default()
-            };
-            let mut encoder = BaselineEncoder::new(config);
-            let frame_bytes: Vec<u8> = (0..dims.pixel_count())
-                .map(|idx| (idx as u8).wrapping_mul(3).wrapping_add(17))
-                .collect();
-            let frame = RawFrame::new(dims, frame_bytes).expect("frame");
-            let segment = encoder
-                .encode_segment(7, 10_000, 3, &[frame], None)
-                .expect("encode");
+            let segment = encode_golden_q4_test_segment(7, 10_000, 3);
 
             let mut corrupted = segment.chunks[0].clone();
             let run_offset = FRAME_HEADER_LEN + 2;

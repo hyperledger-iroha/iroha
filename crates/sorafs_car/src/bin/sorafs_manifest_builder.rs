@@ -2182,6 +2182,50 @@ mod tests {
         manifest
     }
 
+    fn signature_fixture_file(
+        descriptor: &chunker_registry::ChunkerProfileDescriptor,
+        manifest_digest: &Hash,
+        chunk_digest_sha3: [u8; 32],
+        signer_hex: String,
+        signature: &[u8],
+        signer_multihash: String,
+    ) -> NamedTempFile {
+        let profile = format!(
+            "{}.{}@{}",
+            descriptor.namespace, descriptor.name, descriptor.semver
+        );
+        let mut entry = Map::new();
+        entry.insert("algorithm".to_owned(), Value::from("ed25519"));
+        entry.insert("signer".to_owned(), Value::from(signer_hex));
+        entry.insert("signature".to_owned(), Value::from(to_hex(signature)));
+        entry.insert("signer_multihash".to_owned(), Value::from(signer_multihash));
+
+        let mut root = Map::new();
+        root.insert("profile".to_owned(), Value::from(profile.clone()));
+        root.insert(
+            "profile_aliases".to_owned(),
+            Value::Array(vec![Value::from(profile)]),
+        );
+        root.insert("manifest".to_owned(), Value::from("manifest.norito"));
+        root.insert(
+            "manifest_blake3".to_owned(),
+            Value::from(to_hex(manifest_digest.as_bytes())),
+        );
+        root.insert(
+            "chunk_digest_sha3_256".to_owned(),
+            Value::from(to_hex(&chunk_digest_sha3)),
+        );
+        root.insert(
+            "signatures".to_owned(),
+            Value::Array(vec![Value::Object(entry)]),
+        );
+
+        let file = NamedTempFile::new().expect("temp file");
+        let json = to_string_pretty(&Value::Object(root)).expect("signature json");
+        fs::write(file.path(), json).expect("write signature json");
+        file
+    }
+
     #[test]
     fn usage_uses_cargo_binary_name() {
         let text = usage();
@@ -2460,49 +2504,20 @@ mod tests {
     #[test]
     fn manifest_signatures_file_rejects_all_zero_signature_material() {
         let descriptor = chunker_registry::default_descriptor();
-        let profile = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let manifest_digest = Hash::from_bytes([0x33; 32]);
         let chunk_digest_sha3 = [0x44; 32];
         let signing_key = SigningKey::from_bytes(&[0xAB; 32]);
         let signer_bytes = signing_key.verifying_key().to_bytes();
         let public_key = PublicKey::from_bytes(Algorithm::Ed25519, &signer_bytes)
             .expect("test signer public key should parse");
-
-        let mut entry = Map::new();
-        entry.insert("algorithm".to_owned(), Value::from("ed25519"));
-        entry.insert("signer".to_owned(), Value::from(to_hex(&signer_bytes)));
-        entry.insert("signature".to_owned(), Value::from(to_hex(&[0u8; 64])));
-        entry.insert(
-            "signer_multihash".to_owned(),
-            Value::from(public_key.to_string()),
+        let file = signature_fixture_file(
+            descriptor,
+            &manifest_digest,
+            chunk_digest_sha3,
+            to_hex(&signer_bytes),
+            &[0u8; 64],
+            public_key.to_string(),
         );
-
-        let mut root = Map::new();
-        root.insert("profile".to_owned(), Value::from(profile.clone()));
-        root.insert(
-            "profile_aliases".to_owned(),
-            Value::Array(vec![Value::from(profile)]),
-        );
-        root.insert("manifest".to_owned(), Value::from("manifest.norito"));
-        root.insert(
-            "manifest_blake3".to_owned(),
-            Value::from(to_hex(manifest_digest.as_bytes())),
-        );
-        root.insert(
-            "chunk_digest_sha3_256".to_owned(),
-            Value::from(to_hex(&chunk_digest_sha3)),
-        );
-        root.insert(
-            "signatures".to_owned(),
-            Value::Array(vec![Value::Object(entry)]),
-        );
-
-        let file = NamedTempFile::new().expect("temp file");
-        let json = to_string_pretty(&Value::Object(root)).expect("signature json");
-        fs::write(file.path(), json).expect("write signature json");
 
         let err = verify_manifest_signatures_file(
             file.path(),
@@ -2519,10 +2534,6 @@ mod tests {
     #[test]
     fn manifest_signatures_file_rejects_malformed_signature_r() {
         let descriptor = chunker_registry::default_descriptor();
-        let profile = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let manifest_digest = Hash::from_bytes([0x33; 32]);
         let chunk_digest_sha3 = [0x44; 32];
         let signing_key = SigningKey::from_bytes(&[0xAB; 32]);
@@ -2536,39 +2547,14 @@ mod tests {
         ] {
             let mut signature = signing_key.sign(manifest_digest.as_bytes()).to_bytes();
             signature[..32].copy_from_slice(&replacement_r);
-
-            let mut entry = Map::new();
-            entry.insert("algorithm".to_owned(), Value::from("ed25519"));
-            entry.insert("signer".to_owned(), Value::from(to_hex(&signer_bytes)));
-            entry.insert("signature".to_owned(), Value::from(to_hex(&signature)));
-            entry.insert(
-                "signer_multihash".to_owned(),
-                Value::from(public_key.to_string()),
+            let file = signature_fixture_file(
+                descriptor,
+                &manifest_digest,
+                chunk_digest_sha3,
+                to_hex(&signer_bytes),
+                &signature,
+                public_key.to_string(),
             );
-
-            let mut root = Map::new();
-            root.insert("profile".to_owned(), Value::from(profile.clone()));
-            root.insert(
-                "profile_aliases".to_owned(),
-                Value::Array(vec![Value::from(profile.clone())]),
-            );
-            root.insert("manifest".to_owned(), Value::from("manifest.norito"));
-            root.insert(
-                "manifest_blake3".to_owned(),
-                Value::from(to_hex(manifest_digest.as_bytes())),
-            );
-            root.insert(
-                "chunk_digest_sha3_256".to_owned(),
-                Value::from(to_hex(&chunk_digest_sha3)),
-            );
-            root.insert(
-                "signatures".to_owned(),
-                Value::Array(vec![Value::Object(entry)]),
-            );
-
-            let file = NamedTempFile::new().expect("temp file");
-            let json = to_string_pretty(&Value::Object(root)).expect("signature json");
-            fs::write(file.path(), json).expect("write signature json");
 
             let err = verify_manifest_signatures_file(
                 file.path(),
@@ -2589,10 +2575,6 @@ mod tests {
     #[test]
     fn manifest_signatures_file_rejects_invalid_signer_fallback_multihash() {
         let descriptor = chunker_registry::default_descriptor();
-        let profile = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
         let manifest_digest = Hash::from_bytes([0x33; 32]);
         let chunk_digest_sha3 = [0x44; 32];
         let signing_key = SigningKey::from_bytes(&[0xAB; 32]);
@@ -2603,38 +2585,14 @@ mod tests {
             ("noncanonical", NONCANONICAL_ED25519_IDENTITY),
         ] {
             let signer_hex = to_hex(&signer_bytes);
-            let mut entry = Map::new();
-            entry.insert("algorithm".to_owned(), Value::from("ed25519"));
-            entry.insert("signer".to_owned(), Value::from(signer_hex.clone()));
-            entry.insert("signature".to_owned(), Value::from(to_hex(&signature)));
-            entry.insert(
-                "signer_multihash".to_owned(),
-                Value::from(format!("hex:{signer_hex}")),
+            let file = signature_fixture_file(
+                descriptor,
+                &manifest_digest,
+                chunk_digest_sha3,
+                signer_hex.clone(),
+                &signature,
+                format!("hex:{signer_hex}"),
             );
-
-            let mut root = Map::new();
-            root.insert("profile".to_owned(), Value::from(profile.clone()));
-            root.insert(
-                "profile_aliases".to_owned(),
-                Value::Array(vec![Value::from(profile.clone())]),
-            );
-            root.insert("manifest".to_owned(), Value::from("manifest.norito"));
-            root.insert(
-                "manifest_blake3".to_owned(),
-                Value::from(to_hex(manifest_digest.as_bytes())),
-            );
-            root.insert(
-                "chunk_digest_sha3_256".to_owned(),
-                Value::from(to_hex(&chunk_digest_sha3)),
-            );
-            root.insert(
-                "signatures".to_owned(),
-                Value::Array(vec![Value::Object(entry)]),
-            );
-
-            let file = NamedTempFile::new().expect("temp file");
-            let json = to_string_pretty(&Value::Object(root)).expect("signature json");
-            fs::write(file.path(), json).expect("write signature json");
 
             let err = verify_manifest_signatures_file(
                 file.path(),

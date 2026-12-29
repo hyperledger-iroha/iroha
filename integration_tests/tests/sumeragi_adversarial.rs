@@ -14,7 +14,7 @@ use iroha::{
     data_model::{Level, isi::Log},
 };
 use iroha_core::sumeragi::network_topology::commit_quorum_from_len;
-use iroha_test_network::NetworkBuilder;
+use iroha_test_network::{Network, NetworkBuilder};
 use norito::json::{self, Map, Value};
 use tokio::time::sleep;
 use toml::Table;
@@ -24,6 +24,7 @@ const CHUNK_DROP_QUORUM_WAIT: Duration = Duration::from_secs(60);
 const CHUNK_REORDER_NETWORK_START_ATTEMPTS: usize = 3;
 const CHUNK_REORDER_NETWORK_START_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DUPLICATE_INIT_QUORUM_TIMEOUT: Duration = Duration::from_secs(420);
+const RBC_CHUNK_MAX_BYTES: i64 = 16 * 1024;
 
 #[derive(Clone)]
 struct ConfigLayer(Table);
@@ -91,20 +92,101 @@ async fn sumeragi_adversarial_all_chunks_corrupted_abort() -> Result<()> {
 
 use integration_tests::sandbox;
 
-async fn run_chunk_drop_scenario() -> Result<()> {
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
+#[derive(Clone, Copy)]
+enum RbcTestConfig {
+    TelemetryOnly,
+    Chunked,
+    ChunkDrop,
+    ChunkReorder,
+    WitnessCorruption,
+    DuplicateInits,
+    ValidatorSelectiveDrop(i64),
+    ChunkEquivocation {
+        chunk_mask: i64,
+        validator_mask: i64,
+    },
+    PartialChunkWithholding(i64),
+}
+
+fn adversarial_network_builder(peer_count: usize, config: RbcTestConfig) -> NetworkBuilder {
+    NetworkBuilder::new()
+        .with_peers(peer_count)
         .with_auto_populated_trusted_peers()
         .with_config_layer(|layer| {
             layer
                 .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
+                .write("telemetry_profile", "full");
+            if !matches!(
+                config,
+                RbcTestConfig::TelemetryOnly
+                    | RbcTestConfig::WitnessCorruption
+                    | RbcTestConfig::DuplicateInits
+            ) {
+                layer.write(
                     ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(["sumeragi", "debug", "rbc", "drop_every_nth_chunk"], 2_i64);
-        });
+                    RBC_CHUNK_MAX_BYTES,
+                );
+            }
+            match config {
+                RbcTestConfig::ChunkDrop => {
+                    layer.write(["sumeragi", "debug", "rbc", "drop_every_nth_chunk"], 2_i64);
+                }
+                RbcTestConfig::ChunkReorder => {
+                    layer.write(["sumeragi", "debug", "rbc", "shuffle_chunks"], true);
+                }
+                RbcTestConfig::WitnessCorruption => {
+                    layer.write(["sumeragi", "debug", "rbc", "corrupt_witness_ack"], true);
+                }
+                RbcTestConfig::DuplicateInits => {
+                    layer.write(["sumeragi", "debug", "rbc", "duplicate_inits"], true);
+                }
+                RbcTestConfig::ValidatorSelectiveDrop(mask) => {
+                    layer.write(["sumeragi", "debug", "rbc", "drop_validator_mask"], mask);
+                }
+                RbcTestConfig::ChunkEquivocation {
+                    chunk_mask,
+                    validator_mask,
+                } => {
+                    layer
+                        .write(
+                            ["sumeragi", "debug", "rbc", "equivocate_chunk_mask"],
+                            chunk_mask,
+                        )
+                        .write(
+                            ["sumeragi", "debug", "rbc", "equivocate_validator_mask"],
+                            validator_mask,
+                        );
+                }
+                RbcTestConfig::PartialChunkWithholding(mask) => {
+                    layer.write(["sumeragi", "debug", "rbc", "partial_chunk_mask"], mask);
+                }
+                RbcTestConfig::TelemetryOnly | RbcTestConfig::Chunked => {}
+            }
+        })
+}
+
+fn network_clients(network: &Network) -> Vec<Client> {
+    network.peers().iter().map(|peer| peer.client()).collect()
+}
+
+fn progress_summary(scenario: &str, heights: (u64, u64, u64, u64), quorum: (usize, usize)) -> Map {
+    let (height, before, min, max) = heights;
+    let (quorum, quorum_blocks) = quorum;
+    [
+        ("scenario".to_owned(), Value::from(scenario)),
+        ("expected_height".to_owned(), height.into()),
+        ("status_before_blocks".to_owned(), before.into()),
+        ("status_after_blocks".to_owned(), max.into()),
+        ("status_after_min_blocks".to_owned(), min.into()),
+        ("progress_quorum".to_owned(), quorum.into()),
+        ("progress_quorum_blocks".to_owned(), quorum_blocks.into()),
+    ]
+    .into_iter()
+    .collect()
+}
+
+async fn run_chunk_drop_scenario() -> Result<()> {
+    let builder = adversarial_network_builder(4, RbcTestConfig::ChunkDrop);
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_chunk_drop_scenario)).await?
     else {
@@ -112,7 +194,7 @@ async fn run_chunk_drop_scenario() -> Result<()> {
     };
 
     let client = network.client();
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
 
     let status_before = blocking_status(&client)?;
     let expected_height = status_before.blocks + 1;
@@ -138,16 +220,7 @@ async fn run_chunk_drop_scenario() -> Result<()> {
         Some(statuses) => statuses,
         None => collect_client_statuses_best_effort(&cluster_clients)?,
     };
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_after.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_after.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_after.blocks);
     let delivered = require_bool(&session, "delivered")?
         || any_delivered_session_for_height(&sessions_after, session_height);
     let incomplete = session_has_missing_chunks(&session)
@@ -176,20 +249,14 @@ async fn run_chunk_drop_scenario() -> Result<()> {
         );
     }
 
-    let mut summary_map = Map::new();
-    summary_map.insert("scenario".into(), Value::from("chunk_drop"));
-    summary_map.insert("expected_height".into(), Value::from(expected_height));
-    summary_map.insert(
-        "status_before_blocks".into(),
-        Value::from(status_before.blocks),
+    let heights = (
+        expected_height,
+        status_before.blocks,
+        min_blocks,
+        max_blocks,
     );
-    summary_map.insert("status_after_blocks".into(), Value::from(max_blocks));
-    summary_map.insert("status_after_min_blocks".into(), Value::from(min_blocks));
-    summary_map.insert("progress_quorum".into(), Value::from(progress_quorum));
-    summary_map.insert(
-        "progress_quorum_blocks".into(),
-        Value::from(progress_quorum_blocks),
-    );
+    let quorum = (progress_quorum, progress_quorum_blocks);
+    let mut summary_map = progress_summary("chunk_drop", heights, quorum);
     summary_map.insert("delivered".into(), Value::from(delivered));
     summary_map.insert("incomplete".into(), Value::from(incomplete));
     summary_map.insert(
@@ -207,19 +274,7 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
     let context = stringify!(run_chunk_reorder_scenario);
     let network = 'startup: loop {
         for attempt in 1..=CHUNK_REORDER_NETWORK_START_ATTEMPTS {
-            let builder = NetworkBuilder::new()
-                .with_peers(4)
-                .with_auto_populated_trusted_peers()
-                .with_config_layer(|layer| {
-                    layer
-                        .write("telemetry_enabled", true)
-                        .write("telemetry_profile", "full")
-                        .write(
-                            ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                            16_i64 * 1024,
-                        )
-                        .write(["sumeragi", "debug", "rbc", "shuffle_chunks"], true);
-                });
+            let builder = adversarial_network_builder(4, RbcTestConfig::ChunkReorder);
             match sandbox::start_network_async_or_skip(builder, context).await {
                 Ok(Some(network)) => break 'startup network,
                 Ok(None) => return Ok(()),
@@ -244,7 +299,7 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
     };
 
     let client = network.client();
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
 
     let status_before = blocking_status(&client)?;
     let expected_height = status_before.blocks + 1;
@@ -269,16 +324,7 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
         Some(statuses) => statuses,
         None => collect_client_statuses(&cluster_clients)?,
     };
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_before.blocks);
     let progress_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_all, expected_height);
     let sessions_after = rbc_observation_snapshot(&client, session_height).await?;
@@ -309,20 +355,14 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
         "reorder scenario should either deliver or retain complete RBC chunk telemetry when session summaries remain present"
     );
 
-    let mut summary_map = Map::new();
-    summary_map.insert("scenario".into(), Value::from("chunk_reorder"));
-    summary_map.insert("expected_height".into(), Value::from(expected_height));
-    summary_map.insert(
-        "status_before_blocks".into(),
-        Value::from(status_before.blocks),
+    let heights = (
+        expected_height,
+        status_before.blocks,
+        min_blocks,
+        max_blocks,
     );
-    summary_map.insert("status_after_blocks".into(), Value::from(max_blocks));
-    summary_map.insert("status_after_min_blocks".into(), Value::from(min_blocks));
-    summary_map.insert("progress_quorum".into(), Value::from(progress_quorum));
-    summary_map.insert(
-        "progress_quorum_blocks".into(),
-        Value::from(progress_quorum_blocks),
-    );
+    let quorum = (progress_quorum, progress_quorum_blocks);
+    let mut summary_map = progress_summary("chunk_reorder", heights, quorum);
     summary_map.insert("rbc_session".into(), session.unwrap_or(Value::Null));
     emit_summary("chunk_reorder", &Value::Object(summary_map))?;
 
@@ -331,15 +371,7 @@ async fn run_chunk_reorder_scenario() -> Result<()> {
 }
 
 async fn run_witness_corruption_scenario() -> Result<()> {
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(["sumeragi", "debug", "rbc", "corrupt_witness_ack"], true);
-        });
+    let builder = adversarial_network_builder(4, RbcTestConfig::WitnessCorruption);
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_witness_corruption_scenario))
             .await?
@@ -405,15 +437,7 @@ async fn run_witness_corruption_scenario() -> Result<()> {
 }
 
 async fn run_duplicate_inits_scenario() -> Result<()> {
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(["sumeragi", "debug", "rbc", "duplicate_inits"], true);
-        });
+    let builder = adversarial_network_builder(4, RbcTestConfig::DuplicateInits);
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_duplicate_inits_scenario))
             .await?
@@ -422,7 +446,7 @@ async fn run_duplicate_inits_scenario() -> Result<()> {
     };
 
     let client = network.client();
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
 
     let status_before = blocking_status(&client)?;
     let expected_height = status_before.blocks + 1;
@@ -456,16 +480,7 @@ async fn run_duplicate_inits_scenario() -> Result<()> {
         Some(statuses) => statuses,
         None => collect_client_statuses(&cluster_clients)?,
     };
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_before.blocks);
     let progress_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_all, expected_height);
 
@@ -507,27 +522,21 @@ async fn run_duplicate_inits_scenario() -> Result<()> {
             status_before.blocks
         )
     })?;
-    if duplicate_progress == DuplicateInitProgressOutcome::BoundedPartialProgress {
+    if duplicate_progress == ProgressOutcome::BoundedPartialProgress {
         ensure!(
             saw_duplicate_session_evidence || views.is_empty(),
             "bounded partial duplicate-init progress requires duplicate session evidence or absent session telemetry; observed_views={views:?}"
         );
     }
 
-    let mut summary_map = Map::new();
-    summary_map.insert("scenario".into(), Value::from("duplicate_inits"));
-    summary_map.insert("expected_height".into(), Value::from(expected_height));
-    summary_map.insert(
-        "status_before_blocks".into(),
-        Value::from(status_before.blocks),
+    let heights = (
+        expected_height,
+        status_before.blocks,
+        min_blocks,
+        max_blocks,
     );
-    summary_map.insert("status_after_blocks".into(), Value::from(max_blocks));
-    summary_map.insert("status_after_min_blocks".into(), Value::from(min_blocks));
-    summary_map.insert("progress_quorum".into(), Value::from(progress_quorum));
-    summary_map.insert(
-        "progress_quorum_blocks".into(),
-        Value::from(progress_quorum_blocks),
-    );
+    let quorum = (progress_quorum, progress_quorum_blocks);
+    let mut summary_map = progress_summary("duplicate_inits", heights, quorum);
     summary_map.insert(
         "progress_outcome".into(),
         Value::from(duplicate_progress.as_str()),
@@ -540,19 +549,7 @@ async fn run_duplicate_inits_scenario() -> Result<()> {
 }
 
 async fn run_chunk_drop_recovery_scenario() -> Result<()> {
-    let drop_builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(["sumeragi", "debug", "rbc", "drop_every_nth_chunk"], 2_i64);
-        });
+    let drop_builder = adversarial_network_builder(4, RbcTestConfig::ChunkDrop);
     let Some(drop_network) = sandbox::start_network_async_or_skip(
         drop_builder,
         stringify!(run_chunk_drop_recovery_scenario_drop_phase),
@@ -587,14 +584,7 @@ async fn run_chunk_drop_recovery_scenario() -> Result<()> {
 
     drop_network.shutdown_and_release().await;
 
-    let recovery_builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full");
-        });
+    let recovery_builder = adversarial_network_builder(4, RbcTestConfig::TelemetryOnly);
     let Some(recovery_network) = sandbox::start_network_async_or_skip(
         recovery_builder,
         stringify!(run_chunk_drop_recovery_scenario_recovery_phase),
@@ -605,11 +595,7 @@ async fn run_chunk_drop_recovery_scenario() -> Result<()> {
     };
 
     let recovery_client = recovery_network.client();
-    let recovery_clients: Vec<Client> = recovery_network
-        .peers()
-        .iter()
-        .map(|peer| peer.client())
-        .collect();
+    let recovery_clients = network_clients(&recovery_network);
     let recovery_quorum = commit_quorum_from_len(recovery_clients.len()).max(1);
     let status_before_recovery = blocking_status(&recovery_client)?;
     let recovery_height = status_before_recovery.blocks + 1;
@@ -629,16 +615,8 @@ async fn run_chunk_drop_recovery_scenario() -> Result<()> {
         Some(statuses) => statuses,
         None => collect_client_statuses_best_effort(&recovery_clients)?,
     };
-    let recovery_min_blocks = status_after_recovery_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before_recovery.blocks);
-    let recovery_max_blocks = status_after_recovery_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before_recovery.blocks);
+    let (recovery_min_blocks, recovery_max_blocks) =
+        status_block_range(&status_after_recovery_all, status_before_recovery.blocks);
     let recovery_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_recovery_all, recovery_height);
     ensure!(
@@ -701,22 +679,7 @@ async fn run_chunk_drop_recovery_scenario() -> Result<()> {
 
 async fn run_validator_selective_drop_scenario() -> Result<()> {
     const DROP_MASK: i64 = 0b0010;
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "debug", "rbc", "drop_validator_mask"],
-                    DROP_MASK,
-                );
-        });
+    let builder = adversarial_network_builder(4, RbcTestConfig::ValidatorSelectiveDrop(DROP_MASK));
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
         stringify!(run_validator_selective_drop_scenario),
@@ -763,7 +726,7 @@ async fn run_validator_selective_drop_scenario() -> Result<()> {
         }
     }
 
-    let peer_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let peer_clients = network_clients(&network);
     let progress_quorum = commit_quorum_from_len(peer_clients.len()).max(1);
     let status_after_all = if delivered > 0 {
         match try_wait_for_cluster_height_quorum(
@@ -825,23 +788,13 @@ async fn run_validator_selective_drop_scenario() -> Result<()> {
 async fn run_chunk_equivocation_scenario() -> Result<()> {
     const TARGET_VALIDATOR_IDX: usize = 2;
     const EQUIVOCATE_MASK: i64 = 1 << TARGET_VALIDATOR_IDX;
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(["sumeragi", "debug", "rbc", "equivocate_chunk_mask"], 1_i64)
-                .write(
-                    ["sumeragi", "debug", "rbc", "equivocate_validator_mask"],
-                    EQUIVOCATE_MASK,
-                );
-        });
+    let builder = adversarial_network_builder(
+        4,
+        RbcTestConfig::ChunkEquivocation {
+            chunk_mask: 1,
+            validator_mask: EQUIVOCATE_MASK,
+        },
+    );
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_chunk_equivocation_scenario))
             .await?
@@ -920,7 +873,7 @@ async fn run_chunk_equivocation_scenario() -> Result<()> {
             .iter()
             .any(|status| status.blocks >= expected_height)
     {
-        let peer_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+        let peer_clients = network_clients(&network);
         if let Some(quorum_statuses) = try_wait_for_cluster_height_quorum(
             &peer_clients,
             expected_height,
@@ -932,16 +885,7 @@ async fn run_chunk_equivocation_scenario() -> Result<()> {
             status_after_all = quorum_statuses;
         }
     }
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_before.blocks);
     let progress_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_all, expected_height);
 
@@ -981,26 +925,13 @@ async fn run_all_chunks_corrupted_scenario() -> Result<()> {
     const CHUNK_MASK: i64 = 1;
     const VALIDATOR_MASK: i64 = (1i64 << PEER_COUNT) - 1;
 
-    let builder = NetworkBuilder::new()
-        .with_peers(PEER_COUNT)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "debug", "rbc", "equivocate_chunk_mask"],
-                    CHUNK_MASK,
-                )
-                .write(
-                    ["sumeragi", "debug", "rbc", "equivocate_validator_mask"],
-                    VALIDATOR_MASK,
-                );
-        });
+    let builder = adversarial_network_builder(
+        PEER_COUNT,
+        RbcTestConfig::ChunkEquivocation {
+            chunk_mask: CHUNK_MASK,
+            validator_mask: VALIDATOR_MASK,
+        },
+    );
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
         stringify!(run_all_chunks_corrupted_scenario),
@@ -1029,7 +960,7 @@ async fn run_all_chunks_corrupted_scenario() -> Result<()> {
 
     sleep(Duration::from_secs(3)).await;
 
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
     let mut invalid_total = 0usize;
     let mut delivered_total = 0usize;
     let mut stalled_total = 0usize;
@@ -1088,16 +1019,7 @@ async fn run_all_chunks_corrupted_scenario() -> Result<()> {
                 .map(|consensus| consensus.block_created_proposal_mismatch_total)
         })
         .sum::<u64>();
-    let min_blocks = status_after
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(base_height);
-    let max_blocks = status_after
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(base_height);
+    let (min_blocks, max_blocks) = status_block_range(&status_after, base_height);
     let mismatch_after_total = status_after
         .iter()
         .filter_map(|status| {
@@ -1183,18 +1105,7 @@ async fn run_all_chunks_corrupted_scenario() -> Result<()> {
 async fn run_conflicting_ready_scenario() -> Result<()> {
     const TARGET_VALIDATOR_IDX: usize = 0;
     const FORK_MASK: i64 = 1 << TARGET_VALIDATOR_IDX;
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                );
-        });
+    let builder = adversarial_network_builder(4, RbcTestConfig::Chunked);
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_conflicting_ready_scenario))
             .await?
@@ -1207,7 +1118,7 @@ async fn run_conflicting_ready_scenario() -> Result<()> {
         .get(TARGET_VALIDATOR_IDX)
         .ok_or_else(|| eyre!("targeted validator index {TARGET_VALIDATOR_IDX} missing"))?;
     let targeted_client = targeted_peer.client();
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
 
     let status_before = blocking_status(&targeted_client)?;
     let mut debug_layer = Table::new();
@@ -1292,16 +1203,7 @@ async fn run_conflicting_ready_scenario() -> Result<()> {
     } else {
         collect_client_statuses_best_effort(&cluster_clients)?
     };
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_before.blocks);
     let progress_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_all, expected_height);
 
@@ -1330,20 +1232,14 @@ async fn run_conflicting_ready_scenario() -> Result<()> {
         );
     }
 
-    let mut summary_map = Map::new();
-    summary_map.insert("scenario".into(), Value::from("conflicting_ready"));
-    summary_map.insert("expected_height".into(), Value::from(expected_height));
-    summary_map.insert(
-        "status_before_blocks".into(),
-        Value::from(status_before.blocks),
+    let heights = (
+        expected_height,
+        status_before.blocks,
+        min_blocks,
+        max_blocks,
     );
-    summary_map.insert("status_after_blocks".into(), Value::from(max_blocks));
-    summary_map.insert("status_after_min_blocks".into(), Value::from(min_blocks));
-    summary_map.insert("progress_quorum".into(), Value::from(progress_quorum));
-    summary_map.insert(
-        "progress_quorum_blocks".into(),
-        Value::from(progress_quorum_blocks),
-    );
+    let quorum = (progress_quorum, progress_quorum_blocks);
+    let mut summary_map = progress_summary("conflicting_ready", heights, quorum);
     summary_map.insert(
         "invalid_sessions".into(),
         Value::from(invalid_sessions as u64),
@@ -1363,7 +1259,7 @@ async fn run_conflicting_ready_scenario() -> Result<()> {
 }
 
 async fn restart_network_with_extra_layer(
-    network: &iroha_test_network::Network,
+    network: &Network,
     extra_layer: Table,
     context: &str,
 ) -> Result<()> {
@@ -1388,15 +1284,7 @@ async fn restart_network_with_extra_layer(
 }
 
 async fn run_locked_qc_gate_drop_scenario() -> Result<()> {
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(["sumeragi", "debug", "rbc", "duplicate_inits"], true);
-        });
+    let builder = adversarial_network_builder(4, RbcTestConfig::DuplicateInits);
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_locked_qc_gate_drop_scenario))
             .await?
@@ -1541,22 +1429,8 @@ async fn run_locked_qc_gate_drop_scenario() -> Result<()> {
 
 async fn run_partial_erasure_scenario() -> Result<()> {
     const PARTIAL_MASK: i64 = 0b1; // withhold the first chunk deterministically
-    let builder = NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer
-                .write("telemetry_enabled", true)
-                .write("telemetry_profile", "full")
-                .write(
-                    ["sumeragi", "advanced", "rbc", "chunk_max_bytes"],
-                    16_i64 * 1024,
-                )
-                .write(
-                    ["sumeragi", "debug", "rbc", "partial_chunk_mask"],
-                    PARTIAL_MASK,
-                );
-        });
+    let builder =
+        adversarial_network_builder(4, RbcTestConfig::PartialChunkWithholding(PARTIAL_MASK));
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(run_partial_erasure_scenario))
             .await?
@@ -1565,7 +1439,7 @@ async fn run_partial_erasure_scenario() -> Result<()> {
     };
 
     let base_client = network.client();
-    let cluster_clients: Vec<Client> = network.peers().iter().map(|peer| peer.client()).collect();
+    let cluster_clients = network_clients(&network);
 
     let status_before = blocking_status(&base_client)?;
     let expected_height = status_before.blocks + 1;
@@ -1612,16 +1486,7 @@ async fn run_partial_erasure_scenario() -> Result<()> {
         Some(statuses) => statuses,
         None => collect_client_statuses_best_effort(&cluster_clients)?,
     };
-    let min_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .min()
-        .unwrap_or(status_before.blocks);
-    let max_blocks = status_after_all
-        .iter()
-        .map(|status| status.blocks)
-        .max()
-        .unwrap_or(status_before.blocks);
+    let (min_blocks, max_blocks) = status_block_range(&status_after_all, status_before.blocks);
     let progress_quorum_blocks =
         count_statuses_at_or_above_height(&status_after_all, expected_height);
     if max_blocks < expected_height {
@@ -1718,6 +1583,14 @@ async fn submit_heavy_log(client: &Client, bytes: usize) -> Result<()> {
 fn blocking_status(client: &Client) -> Result<Status> {
     let client_clone = client.clone();
     tokio::task::block_in_place(|| client_clone.get_status()).wrap_err("fetch status")
+}
+
+fn status_block_range(statuses: &[Status], fallback: u64) -> (u64, u64) {
+    let blocks = || statuses.iter().map(|status| status.blocks);
+    (
+        blocks().min().unwrap_or(fallback),
+        blocks().max().unwrap_or(fallback),
+    )
 }
 
 fn is_transient_status_fetch_error(err: &Report) -> bool {
@@ -1874,13 +1747,13 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChunkDropProgressOutcome {
+enum ProgressOutcome {
     CommitQuorumProgress,
     BoundedPartialProgress,
     PinnedStall,
 }
 
-impl ChunkDropProgressOutcome {
+impl ProgressOutcome {
     fn as_str(self) -> &'static str {
         match self {
             Self::CommitQuorumProgress => "commit_quorum_progress",
@@ -1901,39 +1774,22 @@ fn classify_chunk_drop_progress(
     max_blocks: u64,
     progress_quorum: usize,
     progress_quorum_blocks: usize,
-) -> Option<ChunkDropProgressOutcome> {
+) -> Option<ProgressOutcome> {
     if max_blocks >= expected_height {
         if max_blocks.saturating_sub(min_blocks) > 1 {
             return None;
         }
         if progress_quorum_blocks >= progress_quorum {
-            return Some(ChunkDropProgressOutcome::CommitQuorumProgress);
+            return Some(ProgressOutcome::CommitQuorumProgress);
         }
         if progress_quorum_blocks > 0 && min_blocks == status_before_blocks {
-            return Some(ChunkDropProgressOutcome::BoundedPartialProgress);
+            return Some(ProgressOutcome::BoundedPartialProgress);
         }
         return None;
     }
 
     (max_blocks == status_before_blocks && min_blocks == status_before_blocks)
-        .then_some(ChunkDropProgressOutcome::PinnedStall)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DuplicateInitProgressOutcome {
-    CommitQuorumProgress,
-    BoundedPartialProgress,
-    PinnedStall,
-}
-
-impl DuplicateInitProgressOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::CommitQuorumProgress => "commit_quorum_progress",
-            Self::BoundedPartialProgress => "bounded_partial_progress",
-            Self::PinnedStall => "pinned_stall",
-        }
-    }
+        .then_some(ProgressOutcome::PinnedStall)
 }
 
 fn classify_duplicate_init_progress(
@@ -1943,22 +1799,15 @@ fn classify_duplicate_init_progress(
     max_blocks: u64,
     progress_quorum: usize,
     progress_quorum_blocks: usize,
-) -> Option<DuplicateInitProgressOutcome> {
-    if max_blocks >= expected_height {
-        if max_blocks.saturating_sub(min_blocks) > 1 {
-            return None;
-        }
-        if progress_quorum_blocks >= progress_quorum {
-            return Some(DuplicateInitProgressOutcome::CommitQuorumProgress);
-        }
-        if progress_quorum_blocks > 0 && min_blocks == status_before_blocks {
-            return Some(DuplicateInitProgressOutcome::BoundedPartialProgress);
-        }
-        return None;
-    }
-
-    (max_blocks == status_before_blocks && min_blocks == status_before_blocks)
-        .then_some(DuplicateInitProgressOutcome::PinnedStall)
+) -> Option<ProgressOutcome> {
+    classify_chunk_drop_progress(
+        status_before_blocks,
+        expected_height,
+        min_blocks,
+        max_blocks,
+        progress_quorum,
+        progress_quorum_blocks,
+    )
 }
 
 fn extract_session(value: &Value, target_height: u64) -> Option<Value> {
@@ -1999,15 +1848,15 @@ fn count_heights_at_or_above_height_counts_quorum_candidates() {
 fn chunk_drop_progress_classifier_accepts_safe_outcomes() {
     assert_eq!(
         classify_chunk_drop_progress(1, 2, 1, 2, 3, 3),
-        Some(ChunkDropProgressOutcome::CommitQuorumProgress)
+        Some(ProgressOutcome::CommitQuorumProgress)
     );
     assert_eq!(
         classify_chunk_drop_progress(1, 2, 1, 2, 3, 2),
-        Some(ChunkDropProgressOutcome::BoundedPartialProgress)
+        Some(ProgressOutcome::BoundedPartialProgress)
     );
     assert_eq!(
         classify_chunk_drop_progress(1, 2, 1, 1, 3, 0),
-        Some(ChunkDropProgressOutcome::PinnedStall)
+        Some(ProgressOutcome::PinnedStall)
     );
 }
 
@@ -2020,24 +1869,24 @@ fn chunk_drop_progress_classifier_rejects_unsafe_splits() {
 
 #[test]
 fn chunk_drop_loss_evidence_is_required_for_faulted_non_quorum_outcomes() {
-    assert!(!ChunkDropProgressOutcome::CommitQuorumProgress.requires_loss_evidence());
-    assert!(ChunkDropProgressOutcome::BoundedPartialProgress.requires_loss_evidence());
-    assert!(ChunkDropProgressOutcome::PinnedStall.requires_loss_evidence());
+    assert!(!ProgressOutcome::CommitQuorumProgress.requires_loss_evidence());
+    assert!(ProgressOutcome::BoundedPartialProgress.requires_loss_evidence());
+    assert!(ProgressOutcome::PinnedStall.requires_loss_evidence());
 }
 
 #[test]
 fn duplicate_init_progress_classifier_accepts_safe_outcomes() {
     assert_eq!(
         classify_duplicate_init_progress(1, 2, 1, 2, 3, 3),
-        Some(DuplicateInitProgressOutcome::CommitQuorumProgress)
+        Some(ProgressOutcome::CommitQuorumProgress)
     );
     assert_eq!(
         classify_duplicate_init_progress(1, 2, 1, 2, 3, 2),
-        Some(DuplicateInitProgressOutcome::BoundedPartialProgress)
+        Some(ProgressOutcome::BoundedPartialProgress)
     );
     assert_eq!(
         classify_duplicate_init_progress(1, 2, 1, 1, 3, 0),
-        Some(DuplicateInitProgressOutcome::PinnedStall)
+        Some(ProgressOutcome::PinnedStall)
     );
 }
 

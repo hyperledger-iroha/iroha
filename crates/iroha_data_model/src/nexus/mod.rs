@@ -413,10 +413,11 @@ impl LaneLifecycleParameterV1 {
 )]
 pub struct LaneId(u32);
 
-/// Identifier for a storage shard serving one or more lanes.
+/// Identifier for a storage shard within a data space.
 ///
-/// Shards map to physical DA/Kura partitions; today they track lane bindings
-/// one-to-one but remain distinct to allow future resharding.
+/// Shards map to DA/Kura partitions; today they track lane bindings one-to-one
+/// but remain distinct to allow future resharding. A shard is not a separate
+/// validator/server boundary; that identity belongs to [`DataSpaceId`].
 #[derive(
     Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema,
 )]
@@ -561,6 +562,13 @@ impl norito::json::FastJsonWrite for LaneId {
     fn write_json(&self, out: &mut String) {
         norito::json::JsonSerialize::json_serialize(&self.0, out);
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::JsonSerialize::json_serialize_to(&self.0, out)
+    }
 }
 
 #[cfg(feature = "json")]
@@ -580,6 +588,13 @@ impl norito::json::FastJsonWrite for ShardId {
     fn write_json(&self, out: &mut String) {
         norito::json::JsonSerialize::json_serialize(&self.0, out);
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::JsonSerialize::json_serialize_to(&self.0, out)
+    }
 }
 
 #[cfg(feature = "json")]
@@ -594,7 +609,7 @@ impl norito::json::JsonDeserialize for ShardId {
     }
 }
 
-/// Identifier for a data space.
+/// Identifier for a physical execution, storage, and validator boundary.
 #[derive(
     Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema,
 )]
@@ -679,7 +694,7 @@ pub const AUTOSCALE_META_COMMITTEE: &str = "autoscale.committee_v1";
 pub struct LaneConfig {
     /// Lane identifier.
     pub id: LaneId,
-    /// Dataspace the lane belongs to.
+    /// Physical dataspace this logical lane belongs to.
     pub dataspace_id: DataSpaceId,
     /// Human-friendly alias.
     pub alias: String,
@@ -901,6 +916,13 @@ impl norito::json::FastJsonWrite for LaneVisibility {
         out.push_str(self.as_str());
         out.push('"');
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_json_string_to(self.as_str(), out)
+    }
 }
 
 #[cfg(feature = "json")]
@@ -921,6 +943,13 @@ impl norito::json::FastJsonWrite for LaneStorageProfile {
         out.push('"');
         out.push_str(self.as_str());
         out.push('"');
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::write_json_string_to(self.as_str(), out)
     }
 }
 
@@ -984,6 +1013,38 @@ impl norito::json::FastJsonWrite for LaneConfig {
         out.push(':');
         norito::json::JsonSerialize::json_serialize(&self.metadata, out);
         out.push('}');
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        out.push_str("{\"id\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.id, out)?;
+        out.push_str(",\"dataspace_id\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.dataspace_id, out)?;
+        out.push_str(",\"alias\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.alias, out)?;
+        out.push_str(",\"description\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.description, out)?;
+        out.push_str(",\"visibility\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.visibility, out)?;
+        out.push_str(",\"lane_type\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.lane_type, out)?;
+        out.push_str(",\"governance\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.governance, out)?;
+        out.push_str(",\"settlement\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.settlement, out)?;
+        out.push_str(",\"storage\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.storage, out)?;
+        out.push_str(",\"proof_scheme\":")?;
+        norito::json::write_json_string_to(&self.proof_scheme.to_string(), out)?;
+        out.push_str(",\"metadata\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.metadata, out)?;
+        out.push('}')?;
+        out.end_container();
+        Ok(())
     }
 }
 
@@ -1077,6 +1138,20 @@ impl norito::json::FastJsonWrite for LaneLifecyclePlan {
         norito::json::JsonSerialize::json_serialize(&self.retire, out);
         out.push('}');
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        out.push_str("{\"additions\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.additions, out)?;
+        out.push_str(",\"retire\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.retire, out)?;
+        out.push('}')?;
+        out.end_container();
+        Ok(())
+    }
 }
 
 #[cfg(feature = "json")]
@@ -1144,6 +1219,24 @@ impl norito::json::FastJsonWrite for LaneLifecycleParameterV1 {
         out.push(':');
         norito::json::JsonSerialize::json_serialize(&self.plan, out);
         out.push('}');
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        out.push_str("{\"version\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.version, out)?;
+        out.push_str(",\"expected_catalog_hash\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.expected_catalog_hash, out)?;
+        out.push_str(",\"expected_incarnation_root\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.expected_incarnation_root, out)?;
+        out.push_str(",\"plan\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.plan, out)?;
+        out.push('}')?;
+        out.end_container();
+        Ok(())
     }
 }
 
@@ -1244,6 +1337,20 @@ impl norito::json::FastJsonWrite for LaneLifecycleIncarnationEntry {
         norito::json::JsonSerialize::json_serialize(&self.incarnation, out);
         out.push('}');
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        out.push_str("{\"lane_id\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.lane_id, out)?;
+        out.push_str(",\"incarnation\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.incarnation, out)?;
+        out.push('}')?;
+        out.end_container();
+        Ok(())
+    }
 }
 
 #[cfg(feature = "json")]
@@ -1329,6 +1436,30 @@ impl norito::json::FastJsonWrite for LaneLifecycleStatusV1 {
         out.push(':');
         norito::json::JsonSerialize::json_serialize(&self.incarnation_root, out);
         out.push('}');
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        out.push_str("{\"version\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.version, out)?;
+        out.push_str(",\"nexus_enabled\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.nexus_enabled, out)?;
+        out.push_str(",\"lane_count\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.lane_count, out)?;
+        out.push_str(",\"lanes\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.lanes, out)?;
+        out.push_str(",\"catalog_hash\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.catalog_hash, out)?;
+        out.push_str(",\"incarnations\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.incarnations, out)?;
+        out.push_str(",\"incarnation_root\":")?;
+        norito::json::JsonSerialize::json_serialize_to(&self.incarnation_root, out)?;
+        out.push('}')?;
+        out.end_container();
+        Ok(())
     }
 }
 
@@ -1602,7 +1733,7 @@ pub enum LaneCatalogError {
     },
 }
 
-/// Metadata describing a configured data space.
+/// Metadata describing a configured physical data space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataSpaceMetadata {
     /// Identifier assigned to the data space.
@@ -1611,7 +1742,7 @@ pub struct DataSpaceMetadata {
     pub alias: String,
     /// Optional description for dashboards and docs.
     pub description: Option<String>,
-    /// Fault tolerance value (f) used to size lane-local consensus and relay committees (3f + 1).
+    /// Fault tolerance value (f) used to size data-space consensus and relay committees (3f + 1).
     pub fault_tolerance: u32,
 }
 
@@ -1717,6 +1848,13 @@ impl norito::json::FastJsonWrite for DataSpaceId {
     fn write_json(&self, out: &mut String) {
         norito::json::JsonSerialize::json_serialize(&self.0, out);
     }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        norito::json::JsonSerialize::json_serialize_to(&self.0, out)
+    }
 }
 
 #[cfg(feature = "json")]
@@ -1753,6 +1891,23 @@ mod tests {
     fn lifecycle_status(catalog: &LaneCatalog) -> LaneLifecycleStatusV1 {
         LaneLifecycleStatusV1::new(true, catalog, &incarnation_map(catalog))
             .expect("valid lifecycle status")
+    }
+
+    fn default_lane(id: u32, alias: &str) -> LaneConfig {
+        LaneConfig {
+            id: LaneId::new(id),
+            alias: alias.to_owned(),
+            ..LaneConfig::default()
+        }
+    }
+
+    fn dataspace(id: u64, alias: &str, fault_tolerance: u32) -> DataSpaceMetadata {
+        DataSpaceMetadata {
+            id: DataSpaceId::new(id),
+            alias: alias.to_owned(),
+            description: None,
+            fault_tolerance,
+        }
     }
 
     #[test]
@@ -1825,49 +1980,20 @@ mod tests {
     #[test]
     fn lane_catalog_validates_alias_and_range() {
         let lane_count = NonZeroU32::new(2).expect("nonzero");
-        let catalog = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "alpha".into(),
-                description: None,
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("valid catalog");
+        let catalog =
+            LaneCatalog::new(lane_count, vec![default_lane(0, "alpha")]).expect("valid catalog");
         assert_eq!(catalog.lane_count(), lane_count);
         assert!(catalog.by_alias("alpha").is_some());
 
         let dup = LaneCatalog::new(
             lane_count,
-            vec![
-                LaneConfig {
-                    id: LaneId::new(0),
-                    alias: "dup".into(),
-                    description: None,
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(0),
-                    alias: "dup".into(),
-                    description: None,
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![default_lane(0, "dup"), default_lane(0, "dup")],
         )
         .expect_err("duplicate lanes");
         assert!(matches!(dup, LaneCatalogError::DuplicateLaneId(_)));
 
-        let out_of_range = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(5),
-                alias: "gamma".into(),
-                description: None,
-                ..LaneConfig::default()
-            }],
-        )
-        .expect_err("out of range lane");
+        let out_of_range = LaneCatalog::new(lane_count, vec![default_lane(5, "gamma")])
+            .expect_err("out of range lane");
         assert!(matches!(
             out_of_range,
             LaneCatalogError::LaneOutOfBounds { lane, lane_count: 2 }
@@ -1892,11 +2018,7 @@ mod tests {
 
         let overflow_id =
             LaneId::new(u32::try_from(MAX_ACTIVE_EXECUTION_LANES).expect("bound fits u32"));
-        let overflow = LaneConfig {
-            id: overflow_id,
-            alias: "overflow".to_owned(),
-            ..LaneConfig::default()
-        };
+        let overflow = default_lane(overflow_id.as_u32(), "overflow");
         let overflow_count = NonZeroU32::new(
             u32::try_from(MAX_ACTIVE_EXECUTION_LANES + 1).expect("bound plus one fits u32"),
         )
@@ -1929,11 +2051,7 @@ mod tests {
     #[test]
     fn lane_catalog_canonicalizes_entry_order_and_lifecycle_commitment() {
         let lane_count = NonZeroU32::new(2).expect("nonzero lane count");
-        let secondary = LaneConfig {
-            id: LaneId::new(1),
-            alias: "secondary".to_owned(),
-            ..LaneConfig::default()
-        };
+        let secondary = default_lane(1, "secondary");
         let canonical =
             LaneCatalog::new(lane_count, vec![LaneConfig::default(), secondary.clone()])
                 .expect("canonical catalog");
@@ -1981,51 +2099,23 @@ mod tests {
 
     #[test]
     fn dataspace_catalog_validates_entries() {
-        let catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(1),
-            alias: "telemetry".into(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect("valid dataspace");
+        let catalog =
+            DataSpaceCatalog::new(vec![dataspace(1, "telemetry", 1)]).expect("valid dataspace");
         assert!(catalog.by_alias("telemetry").is_some());
 
-        let invalid_fault_tolerance = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(9),
-            alias: "invalid".into(),
-            description: None,
-            fault_tolerance: 0,
-        }])
-        .expect_err("fault tolerance below 1 should fail");
+        let invalid_fault_tolerance = DataSpaceCatalog::new(vec![dataspace(9, "invalid", 0)])
+            .expect_err("fault tolerance below 1 should fail");
         assert!(matches!(
             invalid_fault_tolerance,
             DataSpaceCatalogError::InvalidFaultTolerance { .. }
         ));
 
-        let dup = DataSpaceCatalog::new(vec![
-            DataSpaceMetadata {
-                id: DataSpaceId::new(2),
-                alias: "ops".into(),
-                description: None,
-                fault_tolerance: 1,
-            },
-            DataSpaceMetadata {
-                id: DataSpaceId::new(2),
-                alias: "ops".into(),
-                description: None,
-                fault_tolerance: 1,
-            },
-        ])
-        .expect_err("duplicate dataspace");
+        let dup = DataSpaceCatalog::new(vec![dataspace(2, "ops", 1), dataspace(2, "ops", 1)])
+            .expect_err("duplicate dataspace");
         assert!(matches!(dup, DataSpaceCatalogError::DuplicateId(_)));
 
-        let empty_alias = DataSpaceCatalog::new(vec![DataSpaceMetadata {
-            id: DataSpaceId::new(3),
-            alias: "   ".into(),
-            description: None,
-            fault_tolerance: 1,
-        }])
-        .expect_err("blank alias");
+        let empty_alias =
+            DataSpaceCatalog::new(vec![dataspace(3, "   ", 1)]).expect_err("blank alias");
         assert!(matches!(empty_alias, DataSpaceCatalogError::EmptyAlias(_)));
     }
 
@@ -2038,11 +2128,7 @@ mod tests {
 
     #[test]
     fn lane_config_identifies_only_valid_autoscale_managed_elastic_lanes() {
-        let mut lane = LaneConfig {
-            id: LaneId::new(3),
-            alias: "elastic-lane-3".into(),
-            ..LaneConfig::default()
-        };
+        let mut lane = default_lane(3, "elastic-lane-3");
         assert!(!lane.claims_autoscale_managed());
         assert!(!lane.is_autoscale_managed_elastic());
 
@@ -2198,22 +2284,11 @@ mod tests {
     #[test]
     fn lane_lifecycle_plan_adds_and_retires() {
         let lane_count = NonZeroU32::new(2).expect("nonzero");
-        let base = LaneCatalog::new(
-            lane_count,
-            vec![LaneConfig {
-                id: LaneId::new(0),
-                alias: "alpha".into(),
-                ..LaneConfig::default()
-            }],
-        )
-        .expect("base catalog");
+        let base =
+            LaneCatalog::new(lane_count, vec![default_lane(0, "alpha")]).expect("base catalog");
 
         let plan = LaneLifecyclePlan {
-            additions: vec![LaneConfig {
-                id: LaneId::new(1),
-                alias: "beta".into(),
-                ..LaneConfig::default()
-            }],
+            additions: vec![default_lane(1, "beta")],
             retire: Vec::new(),
         };
 
@@ -2242,11 +2317,7 @@ mod tests {
             &catalog,
             &incarnation_entries,
             LaneLifecyclePlan {
-                additions: vec![LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "manual-lane".to_owned(),
-                    ..LaneConfig::default()
-                }],
+                additions: vec![default_lane(1, "manual-lane")],
                 retire: Vec::new(),
             },
         )
@@ -2260,14 +2331,7 @@ mod tests {
 
         let changed = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "other".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "other")],
         )
         .expect("changed catalog");
         assert_ne!(
@@ -2310,14 +2374,7 @@ mod tests {
     fn lane_lifecycle_status_roundtrips_json_and_norito() {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "secondary".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "secondary")],
         )
         .expect("valid lifecycle status catalog");
         let status = lifecycle_status(&catalog);
@@ -2352,14 +2409,7 @@ mod tests {
 
         let canonical = LaneCatalog::new(
             NonZeroU32::new(2).expect("nonzero lane count"),
-            vec![
-                LaneConfig::default(),
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "secondary".to_owned(),
-                    ..LaneConfig::default()
-                },
-            ],
+            vec![LaneConfig::default(), default_lane(1, "secondary")],
         )
         .expect("valid catalog");
         let mut status = lifecycle_status(&canonical);
@@ -2465,11 +2515,7 @@ mod tests {
         ));
 
         let forged_present = LaneLifecyclePlan {
-            additions: vec![LaneConfig {
-                id: LaneId::new(9),
-                alias: "forged-present".into(),
-                ..LaneConfig::default()
-            }],
+            additions: vec![default_lane(9, "forged-present")],
             retire: vec![LaneId::new(9)],
         };
         let err = base
@@ -2492,18 +2538,7 @@ mod tests {
         let base = LaneCatalog::default();
 
         let duplicate_id = LaneLifecyclePlan {
-            additions: vec![
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "gamma".into(),
-                    ..LaneConfig::default()
-                },
-            ],
+            additions: vec![default_lane(1, "beta"), default_lane(1, "gamma")],
             retire: Vec::new(),
         };
         let err = base
@@ -2515,18 +2550,7 @@ mod tests {
         ));
 
         let duplicate_alias = LaneLifecyclePlan {
-            additions: vec![
-                LaneConfig {
-                    id: LaneId::new(1),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-                LaneConfig {
-                    id: LaneId::new(2),
-                    alias: "beta".into(),
-                    ..LaneConfig::default()
-                },
-            ],
+            additions: vec![default_lane(1, "beta"), default_lane(2, "beta")],
             retire: Vec::new(),
         };
         let err = base

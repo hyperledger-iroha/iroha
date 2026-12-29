@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! mochi_runtime_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 #[test]
 fn post_commit_failure_preserves_reconciliation_and_publication_uncertainty() {
     let failure = combine_post_commit_failures(
@@ -17,10 +30,7 @@ fn post_commit_failure_preserves_reconciliation_and_publication_uncertainty() {
             uncertainty,
         } => {
             assert!(matches!(*reconciliation, SupervisorError::Config(_)));
-            assert!(matches!(
-                *uncertainty,
-                SupervisorError::PublicationUncertain { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *uncertainty, SupervisorError::PublicationUncertain { .. } ));
         }
         other => panic!("expected compound post-commit failure, got {other:?}"),
     }
@@ -43,10 +53,7 @@ fn post_commit_failure_combiner_preserves_single_failures_and_success() {
         }),
     )
     .expect("publication uncertainty");
-    assert!(matches!(
-        uncertainty,
-        SupervisorError::PublicationUncertain { .. }
-    ));
+    mochi_runtime_exact_check!(bool => matches!( uncertainty, SupervisorError::PublicationUncertain { .. } ));
     assert!(combine_post_commit_failures(None, None).is_none());
 }
 
@@ -69,15 +76,8 @@ fn builder_early_reconciliation_failure_preserves_publication_uncertainty() {
             reconciliation,
             uncertainty,
         } => {
-            assert!(matches!(
-                *reconciliation,
-                SupervisorError::GenerationValidation(ref message)
-                    if message.contains("injected early builder")
-            ));
-            assert!(matches!(
-                *uncertainty,
-                SupervisorError::PublicationUncertain { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *reconciliation, SupervisorError::GenerationValidation(ref message) if message.contains("injected early builder") ));
+            mochi_runtime_exact_check!(bool => matches!( *uncertainty, SupervisorError::PublicationUncertain { .. } ));
         }
         other => panic!("expected compound builder post-commit failure, got {other:?}"),
     }
@@ -149,17 +149,8 @@ fn selected_storage_resolver_rejects_pointer_change_before_shared_lock() {
     })
     .expect_err("resolver must reject a selection changed before its shared lock");
     let newer_generation = newer_generation.expect("capture newer generation");
-    assert!(matches!(
-        error,
-        SupervisorError::GenerationSelectionChanged {
-            expected: Some(ref expected),
-            actual: Some(ref actual),
-        } if expected == &initial_generation && actual == &newer_generation
-    ));
-    assert_eq!(
-        current_generation_id(&root).expect("read newer selection"),
-        Some(newer_generation)
-    );
+    mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::GenerationSelectionChanged { expected: Some(ref expected), actual: Some(ref actual), } if expected == &initial_generation && actual == &newer_generation ));
+    mochi_runtime_exact_check!(eq => current_generation_id(&root).expect("read newer selection"), Some(newer_generation));
 }
 
 #[test]
@@ -231,10 +222,7 @@ fn supervisor_respects_explicit_kagami_override() {
         .expect("build supervisor with explicit kagami path");
 
     let log = fs::read_to_string(stub.log_path()).expect("explicit kagami log");
-    assert!(
-        log.contains("--genesis-public-key"),
-        "expected explicit kagami stub to capture genesis args, got `{log}`"
-    );
+    mochi_runtime_exact_check!(bool => log.contains("--genesis-public-key"), "expected explicit kagami stub to capture genesis args, got `{log}`");
 }
 
 #[test]
@@ -255,18 +243,9 @@ fn supervisor_runs_kagami_verify_for_profile() {
 
     let log = fs::read_to_string(stub.log_path()).expect("read kagami log");
     let lines: Vec<_> = log.lines().collect();
-    assert!(
-        lines.contains(&"genesis"),
-        "expected kagami genesis invocation, got `{log}`"
-    );
-    assert!(
-        lines.contains(&"generate"),
-        "expected kagami generate invocation, got `{log}`"
-    );
-    assert!(
-        lines.contains(&"verify"),
-        "expected kagami verify invocation, got `{log}`"
-    );
+    mochi_runtime_exact_check!(bool => lines.contains(&"genesis"), "expected kagami genesis invocation, got `{log}`");
+    mochi_runtime_exact_check!(bool => lines.contains(&"generate"), "expected kagami generate invocation, got `{log}`");
+    mochi_runtime_exact_check!(bool => lines.contains(&"verify"), "expected kagami verify invocation, got `{log}`");
 }
 
 #[test]
@@ -283,10 +262,7 @@ fn existing_peer_directories_preserve_unmanaged_artifacts_during_build() {
     let stale_file = peer_dir.join("stale.bin");
     fs::create_dir_all(&peer_dir).expect("create stale peer dir");
     fs::write(&stale_file, b"leftover").expect("write stale file");
-    assert!(
-        stale_file.exists(),
-        "stale file should exist before supervisor build"
-    );
+    mochi_runtime_exact_check!(bool => stale_file.exists(), "stale file should exist before supervisor build");
 
     let _stub = KagamiStub::install(temp.path());
     let supervisor = SupervisorBuilder::new(ProfilePreset::SinglePeer)
@@ -294,16 +270,10 @@ fn existing_peer_directories_preserve_unmanaged_artifacts_during_build() {
         .build()
         .expect("build supervisor");
 
-    assert!(
-        stale_file.exists(),
-        "building a new generation must not delete unmanaged peer artifacts"
-    );
+    mochi_runtime_exact_check!(bool => stale_file.exists(), "building a new generation must not delete unmanaged peer artifacts");
 
     let rebuilt_storage = supervisor.peers()[0].spec.storage_dir.clone();
-    assert!(
-        rebuilt_storage.exists(),
-        "storage directory should be recreated after cleanup"
-    );
+    mochi_runtime_exact_check!(bool => rebuilt_storage.exists(), "storage directory should be recreated after cleanup");
 }
 
 #[test]
@@ -336,10 +306,7 @@ fn selected_storage_resolver_reports_config_only_overlay_separately() {
     assert_eq!(selected.storage_generation_id(), old_config_generation);
     assert_eq!(selected.storage_dir(), old_storage);
     assert_eq!(selected.storage_dir(), supervisor.peers()[0].storage_dir());
-    assert_eq!(
-        selected.snapshot_dir(),
-        supervisor.peers()[0].snapshot_dir()
-    );
+    mochi_runtime_exact_check!(eq => selected.snapshot_dir(), supervisor.peers()[0].snapshot_dir());
 }
 
 #[test]
@@ -364,14 +331,8 @@ fn second_supervisor_cannot_publish_until_current_owner_drops() {
         .err()
         .expect("second supervisor must not share a live runtime root");
     assert!(matches!(error, SupervisorError::SupervisorLocked { .. }));
-    assert_eq!(
-        current_generation_id(current.paths().root()).expect("read preserved selection"),
-        Some(current_generation.clone())
-    );
-    assert_eq!(
-        fs::read(&current_config).expect("read preserved config"),
-        current_config_bytes
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(current.paths().root()).expect("read preserved selection"), Some(current_generation.clone()));
+    mochi_runtime_exact_check!(eq => fs::read(&current_config).expect("read preserved config"), current_config_bytes);
 
     drop(current);
     let replacement = SupervisorBuilder::new(ProfilePreset::SinglePeer)
@@ -422,10 +383,7 @@ fn consuming_replacement_returns_previous_only_after_precommit_failure() {
     let (_error, previous) = failure.into_parts();
     let previous = previous.expect("precommit failure must return previous owner");
     assert_eq!(previous.generation_id(), generation);
-    assert_eq!(
-        current_generation_id(previous.paths().root()).expect("read selected generation"),
-        Some(generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(previous.paths().root()).expect("read selected generation"), Some(generation));
 }
 
 #[test]
@@ -469,10 +427,7 @@ fn consuming_postcommit_failure_permanently_retires_previous() {
         .build_replacing(previous)
         .expect_err("inject postcommit uncertainty");
     let (error, previous) = failure.into_parts();
-    assert!(matches!(
-        error,
-        SupervisorError::ReconciliationAndPublicationUncertainty { .. }
-    ));
+    mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::ReconciliationAndPublicationUncertainty { .. } ));
     assert!(previous.is_none(), "stale previous handle must be retired");
 }
 
@@ -497,14 +452,8 @@ fn overlay_rejects_retained_storage_symlink_before_publication() {
         .restart_peer_with_extra_layers("peer0", &[])
         .expect_err("overlay must reject redirected retained storage");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
-    assert_eq!(
-        current_generation_id(supervisor.paths().root()).expect("read selected generation"),
-        Some(generation)
-    );
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths().root()).expect("read selected generation"), Some(generation));
+    mochi_runtime_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }
 
 #[cfg(unix)]
@@ -535,14 +484,8 @@ fn overlay_rejects_retained_streaming_symlink_before_publication() {
         .restart_peer_with_extra_layers("peer0", &[])
         .expect_err("overlay must reject redirected streaming storage");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
-    assert_eq!(
-        current_generation_id(supervisor.paths().root()).expect("read selected generation"),
-        Some(generation)
-    );
-    assert_eq!(
-        fs::read(sentinel).expect("read sentinel"),
-        b"must-not-touch"
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths().root()).expect("read selected generation"), Some(generation));
+    mochi_runtime_exact_check!(eq => fs::read(sentinel).expect("read sentinel"), b"must-not-touch");
 }
 
 #[cfg(unix)]
@@ -581,24 +524,15 @@ fn overlay_precommit_failure_preserves_primary_when_peer_restart_fails() {
     match error {
         SupervisorError::OperationAndRunningSetRestore { primary, restore } => {
             assert!(matches!(*primary, SupervisorError::GenerationValidation(_)));
-            assert!(matches!(
-                *restore,
-                SupervisorError::RunningSetRestore { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *restore, SupervisorError::RunningSetRestore { .. } ));
         }
         other => panic!("expected compound overlay restoration error, got {other:?}"),
     }
     assert_eq!(supervisor.generation_id(), old_generation);
     assert_eq!(supervisor.peers()[0].config_path(), old_config);
-    assert_eq!(
-        fs::read(supervisor.peers()[0].config_path()).expect("read preserved config"),
-        old_config_bytes
-    );
+    mochi_runtime_exact_check!(eq => fs::read(supervisor.peers()[0].config_path()).expect("read preserved config"), old_config_bytes);
     assert_eq!(supervisor.peers()[0].storage_dir(), old_storage);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read old selection"),
-        Some(old_generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read old selection"), Some(old_generation));
     assert!(!supervisor.peers()[0].is_running());
 }
 
@@ -636,10 +570,7 @@ fn overlay_publication_uncertainty_adopts_commit_before_restart_failure() {
         .expect_err("uncertain overlay commit and restart must both be surfaced");
     let committed_generation = match error {
         SupervisorError::OperationAndRunningSetRestore { primary, restore } => {
-            assert!(matches!(
-                *restore,
-                SupervisorError::RunningSetRestore { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *restore, SupervisorError::RunningSetRestore { .. } ));
             match *primary {
                 SupervisorError::PublicationUncertain { generation_id, .. } => generation_id,
                 other => panic!("expected overlay publication uncertainty, got {other:?}"),
@@ -651,10 +582,7 @@ fn overlay_publication_uncertainty_adopts_commit_before_restart_failure() {
     assert_eq!(supervisor.generation_id(), committed_generation);
     assert_ne!(supervisor.peers()[0].config_path(), old_config);
     assert_eq!(supervisor.peers()[0].storage_dir(), old_storage);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read committed selection"),
-        Some(committed_generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read committed selection"), Some(committed_generation));
     assert!(!supervisor.peers()[0].is_running());
 }
 
@@ -691,10 +619,7 @@ fn committed_overlay_surfaces_final_peer_restart_failure() {
     assert_ne!(committed_generation, old_generation);
     assert_ne!(supervisor.peers()[0].config_path(), old_config);
     assert_eq!(supervisor.peers()[0].storage_dir(), old_storage);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read committed selection"),
-        Some(committed_generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read committed selection"), Some(committed_generation));
     assert!(!supervisor.peers()[0].is_running());
 }
 
@@ -709,11 +634,7 @@ fn selected_storage_resolver_rejects_unsafe_alias_without_a_selection() {
 #[test]
 fn selected_storage_resolver_reports_absent_selection() {
     let temp = tempfile::tempdir().expect("tempdir");
-    assert_eq!(
-        resolve_selected_peer_storage_paths(temp.path(), "peer0")
-            .expect("resolve absent selection"),
-        None
-    );
+    mochi_runtime_exact_check!(eq => resolve_selected_peer_storage_paths(temp.path(), "peer0") .expect("resolve absent selection"), None);
 }
 
 #[test]
@@ -732,17 +653,11 @@ fn wipe_and_regenerate_resets_storage_and_genesis() {
     for (idx, peer) in supervisor.peers().iter().enumerate() {
         let storage_file = peer.storage_dir().join(format!("leftover-{idx}.bin"));
         fs::write(&storage_file, b"stale").expect("write stale storage file");
-        assert!(
-            storage_file.exists(),
-            "stale storage file should exist before wipe"
-        );
+        mochi_runtime_exact_check!(bool => storage_file.exists(), "stale storage file should exist before wipe");
 
         let snapshot_file = peer.snapshot_dir().join("stale.txt");
         fs::write(&snapshot_file, b"stale-snapshot").expect("write stale snapshot file");
-        assert!(
-            snapshot_file.exists(),
-            "stale snapshot file should exist before wipe"
-        );
+        mochi_runtime_exact_check!(bool => snapshot_file.exists(), "stale snapshot file should exist before wipe");
     }
 
     let retired_genesis_path = supervisor.genesis_manifest().to_path_buf();
@@ -753,49 +668,20 @@ fn wipe_and_regenerate_resets_storage_and_genesis() {
         .expect("wipe and regenerate should succeed");
 
     let genesis_path = supervisor.genesis_manifest().to_path_buf();
-    assert_ne!(
-        genesis_path, retired_genesis_path,
-        "regeneration must select a new immutable generation"
-    );
+    mochi_runtime_exact_check!(ne => genesis_path, retired_genesis_path, "regeneration must select a new immutable generation");
     let manifest_bytes = fs::read(&genesis_path).expect("read regenerated genesis");
     let manifest: Value =
         norito::json::from_slice(&manifest_bytes).expect("genesis should be valid JSON");
-    assert_eq!(
-        manifest
-            .get("chain")
-            .and_then(Value::as_str)
-            .expect("chain field present"),
-        supervisor.chain_id(),
-        "regenerated genesis should carry supervisor chain id"
-    );
+    mochi_runtime_exact_check!(eq => manifest .get("chain") .and_then(Value::as_str) .expect("chain field present"), supervisor.chain_id(), "regenerated genesis should carry supervisor chain id");
 
     for (idx, peer) in supervisor.peers().iter().enumerate() {
         let storage_file = peer.storage_dir().join(format!("leftover-{idx}.bin"));
-        assert!(
-            !storage_file.exists(),
-            "wipe should remove stale storage file for peer {}",
-            peer.alias()
-        );
+        mochi_runtime_exact_check!(bool => !storage_file.exists(), "wipe should remove stale storage file for peer {}", peer.alias());
         let snapshot_file = peer.snapshot_dir().join("stale.txt");
-        assert!(
-            !snapshot_file.exists(),
-            "wipe should remove stale snapshot file for peer {}",
-            peer.alias()
-        );
+        mochi_runtime_exact_check!(bool => !snapshot_file.exists(), "wipe should remove stale snapshot file for peer {}", peer.alias());
         let generations = peer.snapshot_dir().join(SNAPSHOT_GENERATIONS_DIR_NAME);
-        assert!(
-            generations.is_dir(),
-            "wipe should recreate the snapshot generations directory for peer {}",
-            peer.alias()
-        );
-        assert!(
-            fs::read_dir(generations)
-                .expect("snapshot generations directory")
-                .next()
-                .is_none(),
-            "wipe should leave snapshot generations empty for peer {}",
-            peer.alias()
-        );
+        mochi_runtime_exact_check!(bool => generations.is_dir(), "wipe should recreate the snapshot generations directory for peer {}", peer.alias());
+        mochi_runtime_exact_check!(bool => fs::read_dir(generations) .expect("snapshot generations directory") .next() .is_none(), "wipe should leave snapshot generations empty for peer {}", peer.alias());
     }
 }
 
@@ -833,33 +719,17 @@ fn post_commit_publication_fault_reconciles_generation_and_storage_atomically() 
     };
     assert_ne!(committed_generation, old_generation);
     assert_eq!(supervisor.generation_id(), committed_generation);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read committed pointer"),
-        Some(committed_generation.clone())
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read committed pointer"), Some(committed_generation.clone()));
     let verified = verify_selected_generation(supervisor.paths.root(), &committed_generation)
         .expect("post-rename selected generation remains complete");
     supervisor
         .ensure_selected_generation_metadata(&verified)
         .expect("in-memory metadata follows the committed selection");
     for (index, peer) in supervisor.peers().iter().enumerate() {
-        assert!(
-            peer.config_path().starts_with(&verified.root),
-            "peer config must move as one generation"
-        );
+        mochi_runtime_exact_check!(bool => peer.config_path().starts_with(&verified.root), "peer config must move as one generation");
         assert_ne!(peer.storage_dir(), old_storage[index]);
-        assert!(
-            !peer
-                .storage_dir()
-                .join(format!("sentinel-{index}"))
-                .exists(),
-            "fresh generation storage starts empty"
-        );
-        assert_eq!(
-            fs::read(old_storage[index].join(format!("sentinel-{index}")))
-                .expect("retired generation state remains intact"),
-            b"old state"
-        );
+        mochi_runtime_exact_check!(bool => !peer .storage_dir() .join(format!("sentinel-{index}")) .exists(), "fresh generation storage starts empty");
+        mochi_runtime_exact_check!(eq => fs::read(old_storage[index].join(format!("sentinel-{index}"))) .expect("retired generation state remains intact"), b"old state");
     }
 }
 
@@ -900,25 +770,15 @@ fn precommit_publication_fault_removes_only_candidate_runtime_storage() {
         .expect_err("precommit publication fault must fail");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
     assert_eq!(supervisor.generation_id(), generation);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read preserved pointer"),
-        Some(generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read preserved pointer"), Some(generation));
     for (index, peer) in supervisor.peers().iter().enumerate() {
         assert_eq!(peer.storage_dir(), storage[index]);
-        assert_eq!(
-            fs::read(storage[index].join(format!("sentinel-{index}")))
-                .expect("read preserved active state"),
-            b"active state"
-        );
+        mochi_runtime_exact_check!(eq => fs::read(storage[index].join(format!("sentinel-{index}"))) .expect("read preserved active state"), b"active state");
         let after = fs::read_dir(storage[index].parent().expect("storage-generations parent"))
             .expect("read storage generations after fault")
             .map(|entry| entry.expect("storage generation entry").file_name())
             .collect::<HashSet<_>>();
-        assert_eq!(
-            after, storage_entries[index],
-            "precommit failure must remove the candidate storage generation"
-        );
+        mochi_runtime_exact_check!(eq => after, storage_entries[index], "precommit failure must remove the candidate storage generation");
     }
 }
 
@@ -956,10 +816,7 @@ fn precommit_failure_guard_blocks_competing_writer_through_peer_restoration() {
         .expect_err("injected precommit failure");
     assert!(matches!(error, SupervisorError::GenerationValidation(_)));
     assert!(hook_called);
-    assert!(
-        supervisor.peers()[0].is_running(),
-        "captured peer must be restored before the failure guard drops"
-    );
+    mochi_runtime_exact_check!(bool => supervisor.peers()[0].is_running(), "captured peer must be restored before the failure guard drops");
 
     GenerationTransaction::begin_replacing(&root, expected)
         .expect("competing writer succeeds after lifecycle restoration returns");
@@ -1018,32 +875,15 @@ fn every_precommit_publication_fault_restores_exact_running_sandbox() {
         let error = supervisor
             .wipe_and_regenerate_with_publication_fault(point)
             .expect_err("precommit fault must fail");
-        assert!(
-            matches!(error, SupervisorError::GenerationValidation(_)),
-            "successful lifecycle restoration must preserve the primary fault at {point:?}: {error}"
-        );
+        mochi_runtime_exact_check!(bool => matches!(error, SupervisorError::GenerationValidation(_)), "successful lifecycle restoration must preserve the primary fault at {point:?}: {error}");
         assert_eq!(supervisor.generation_id(), old_generation);
-        assert_eq!(
-            current_generation_id(supervisor.paths.root()).expect("read preserved selection"),
-            Some(old_generation.clone())
-        );
+        mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read preserved selection"), Some(old_generation.clone()));
         for (index, peer) in supervisor.peers().iter().enumerate() {
-            assert!(
-                peer.is_running(),
-                "peer {} must be running again after {point:?}",
-                peer.alias()
-            );
+            mochi_runtime_exact_check!(bool => peer.is_running(), "peer {} must be running again after {point:?}", peer.alias());
             assert_eq!(peer.config_path(), old_configs[index].0);
-            assert_eq!(
-                fs::read(peer.config_path()).expect("read preserved config"),
-                old_configs[index].1
-            );
+            mochi_runtime_exact_check!(eq => fs::read(peer.config_path()).expect("read preserved config"), old_configs[index].1);
             assert_eq!(peer.storage_dir(), old_storage[index]);
-            assert_eq!(
-                fs::read(old_storage[index].join(format!("running-sentinel-{index}")))
-                    .expect("read preserved running state"),
-                b"old-state"
-            );
+            mochi_runtime_exact_check!(eq => fs::read(old_storage[index].join(format!("running-sentinel-{index}"))) .expect("read preserved running state"), b"old-state");
         }
     }
 }
@@ -1079,12 +919,7 @@ fn precommit_failure_restores_only_the_captured_partial_running_set() {
     assert_eq!(supervisor.generation_id(), old_generation);
     for (index, peer) in supervisor.peers().iter().enumerate() {
         let expected_running = matches!(peer.alias(), "peer0" | "peer2");
-        assert_eq!(
-            peer.is_running(),
-            expected_running,
-            "peer {} must preserve its exact pre-operation lifecycle state",
-            peer.alias()
-        );
+        mochi_runtime_exact_check!(eq => peer.is_running(), expected_running, "peer {} must preserve its exact pre-operation lifecycle state", peer.alias());
         assert_eq!(peer.storage_dir(), old_storage[index]);
     }
 }
@@ -1120,20 +955,14 @@ fn precommit_failure_surfaces_running_set_restoration_failure() {
     match error {
         SupervisorError::OperationAndRunningSetRestore { primary, restore } => {
             assert!(matches!(*primary, SupervisorError::GenerationValidation(_)));
-            assert!(matches!(
-                *restore,
-                SupervisorError::RunningSetRestore { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *restore, SupervisorError::RunningSetRestore { .. } ));
         }
         other => panic!("expected compound restoration error, got {other:?}"),
     }
     assert_eq!(supervisor.generation_id(), old_generation);
     assert_eq!(supervisor.peers()[0].config_path(), old_config);
     assert_eq!(supervisor.peers()[0].storage_dir(), old_storage);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read old selection"),
-        Some(old_generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read old selection"), Some(old_generation));
     assert!(!supervisor.peers()[0].is_running());
 }
 
@@ -1167,10 +996,7 @@ fn publication_uncertainty_adopts_commit_before_surfacing_restart_failure() {
         .expect_err("uncertain commit and restart must both be surfaced");
     let committed_generation = match error {
         SupervisorError::OperationAndRunningSetRestore { primary, restore } => {
-            assert!(matches!(
-                *restore,
-                SupervisorError::RunningSetRestore { .. }
-            ));
+            mochi_runtime_exact_check!(bool => matches!( *restore, SupervisorError::RunningSetRestore { .. } ));
             match *primary {
                 SupervisorError::PublicationUncertain { generation_id, .. } => generation_id,
                 other => panic!("expected publication uncertainty, got {other:?}"),
@@ -1180,15 +1006,9 @@ fn publication_uncertainty_adopts_commit_before_surfacing_restart_failure() {
     };
     assert_ne!(committed_generation, old_generation);
     assert_eq!(supervisor.generation_id(), committed_generation);
-    assert_eq!(
-        current_generation_id(supervisor.paths.root()).expect("read committed selection"),
-        Some(committed_generation)
-    );
+    mochi_runtime_exact_check!(eq => current_generation_id(supervisor.paths.root()).expect("read committed selection"), Some(committed_generation));
     assert_ne!(supervisor.peers()[0].storage_dir(), old_storage);
-    assert_eq!(
-        fs::read(old_storage.join("old-state")).expect("read retained old state"),
-        b"retained"
-    );
+    mochi_runtime_exact_check!(eq => fs::read(old_storage.join("old-state")).expect("read retained old state"), b"retained");
     assert!(!supervisor.peers()[0].is_running());
 }
 
@@ -1234,20 +1054,13 @@ fn genesis_topology_matches_peer_configuration_across_presets() {
             .map(|peer| peer.peer_id())
             .collect();
 
-        assert_eq!(
-            actual_peer_ids, expected_peer_ids,
-            "topology should mirror prepared peers for preset {preset:?}"
-        );
+        mochi_runtime_exact_check!(eq => actual_peer_ids, expected_peer_ids, "topology should mirror prepared peers for preset {preset:?}");
 
         let chain = manifest
             .get("chain")
             .and_then(norito::json::Value::as_str)
             .expect("chain field");
-        assert_eq!(
-            chain,
-            supervisor.chain_id(),
-            "manifest chain id should match supervisor for preset {preset:?}"
-        );
+        mochi_runtime_exact_check!(eq => chain, supervisor.chain_id(), "manifest chain id should match supervisor for preset {preset:?}");
     }
 }
 
@@ -1343,24 +1156,15 @@ fn normalize_peer_config_overrides_sets_lane_count_and_local_services() {
         .expect("normalize overrides");
 
     let nexus = nexus.expect("nexus config");
-    assert_eq!(
-        nexus.get("lane_count").and_then(toml::Value::as_integer),
-        Some(2)
-    );
+    mochi_runtime_exact_check!(eq => nexus.get("lane_count").and_then(toml::Value::as_integer), Some(2));
     assert!(sumeragi.is_none());
     let torii = torii.expect("torii config");
     let mcp = torii
         .get("mcp")
         .and_then(toml::Value::as_table)
         .expect("mcp table");
-    assert!(matches!(
-        mcp.get("enabled"),
-        Some(toml::Value::Boolean(true))
-    ));
-    assert!(matches!(
-        mcp.get("profile"),
-        Some(toml::Value::String(value)) if value == LOCAL_MCP_PROFILE
-    ));
+    mochi_runtime_exact_check!(bool => matches!( mcp.get("enabled"), Some(toml::Value::Boolean(true)) ));
+    mochi_runtime_exact_check!(bool => matches!( mcp.get("profile"), Some(toml::Value::String(value)) if value == LOCAL_MCP_PROFILE ));
 }
 
 #[test]
@@ -1375,10 +1179,9 @@ fn normalize_peer_config_overrides_rejects_disabled_nexus_with_lanes() {
     let err = normalize_peer_config_overrides(&mut nexus, &mut sumeragi, &mut torii)
         .expect_err("disabled nexus should fail");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("nexus.enabled = false"),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_runtime_exact_check!(bool => message.contains("nexus.enabled = false"), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -1400,10 +1203,7 @@ fn supervisor_defaults_nexus_disabled_for_local_permissioned_profiles() {
     let nexus = supervisor
         .nexus_config_overrides()
         .expect("default nexus overrides");
-    assert!(matches!(
-        nexus.get("enabled"),
-        Some(toml::Value::Boolean(false))
-    ));
+    mochi_runtime_exact_check!(bool => matches!( nexus.get("enabled"), Some(toml::Value::Boolean(false)) ));
 }
 
 #[test]
@@ -1421,10 +1221,9 @@ fn supervisor_rejects_enabled_nexus_without_npos_consensus() {
         .build()
         .expect_err("permissioned localnet should reject nexus");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("NPoS signed-genesis consensus mode"),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_runtime_exact_check!(bool => message.contains("NPoS signed-genesis consensus mode"), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -1460,24 +1259,12 @@ fn supervisor_exposes_config_overrides() {
     let nexus = supervisor
         .nexus_config_overrides()
         .expect("nexus overrides");
-    assert!(matches!(
-        nexus.get("enabled"),
-        Some(toml::Value::Boolean(true))
-    ));
-    assert_eq!(
-        supervisor
-            .sumeragi_config_overrides()
-            .and_then(|table| table.get("msg_channel_cap_votes"))
-            .and_then(toml::Value::as_integer),
-        Some(16)
-    );
+    mochi_runtime_exact_check!(bool => matches!( nexus.get("enabled"), Some(toml::Value::Boolean(true)) ));
+    mochi_runtime_exact_check!(eq => supervisor .sumeragi_config_overrides() .and_then(|table| table.get("msg_channel_cap_votes")) .and_then(toml::Value::as_integer), Some(16));
     let torii = supervisor
         .torii_config_overrides()
         .expect("torii overrides");
-    assert!(matches!(
-        torii.get("address"),
-        Some(toml::Value::String(value)) if value == "127.0.0.1:8080"
-    ));
+    mochi_runtime_exact_check!(bool => matches!( torii.get("address"), Some(toml::Value::String(value)) if value == "127.0.0.1:8080" ));
 }
 
 #[test]
@@ -1495,21 +1282,9 @@ fn lane_path_comments_include_default_aliases_for_multilane() {
     nexus.insert("lane_count".into(), toml::Value::Integer(3));
 
     let comments = lane_path_comments(temp.path(), Some(&nexus));
-    assert!(
-        comments
-            .iter()
-            .any(|line| line.contains("mochi.lane[0].alias = default"))
-    );
-    assert!(
-        comments
-            .iter()
-            .any(|line| line.contains("mochi.lane[1].alias = lane1"))
-    );
-    assert!(
-        comments
-            .iter()
-            .any(|line| line.contains("mochi.lane[2].alias = lane2"))
-    );
+    mochi_runtime_exact_check!(bool => comments .iter() .any(|line| line.contains("mochi.lane[0].alias = default")));
+    mochi_runtime_exact_check!(bool => comments .iter() .any(|line| line.contains("mochi.lane[1].alias = lane1")));
+    mochi_runtime_exact_check!(bool => comments .iter() .any(|line| line.contains("mochi.lane[2].alias = lane2")));
 }
 
 #[test]
@@ -1539,10 +1314,7 @@ fn peer_spec_writes_nexus_and_always_on_da_storage() {
         .get("nexus")
         .and_then(toml::Value::as_table)
         .expect("nexus table");
-    assert!(matches!(
-        nexus.get("enabled"),
-        Some(toml::Value::Boolean(true))
-    ));
+    mochi_runtime_exact_check!(bool => matches!( nexus.get("enabled"), Some(toml::Value::Boolean(true)) ));
     let torii = value
         .get("torii")
         .and_then(toml::Value::as_table)
@@ -1551,19 +1323,10 @@ fn peer_spec_writes_nexus_and_always_on_da_storage() {
         .get("mcp")
         .and_then(toml::Value::as_table)
         .expect("mcp table");
-    assert!(matches!(
-        mcp.get("enabled"),
-        Some(toml::Value::Boolean(true))
-    ));
-    assert!(matches!(
-        mcp.get("profile"),
-        Some(toml::Value::String(value)) if value == LOCAL_MCP_PROFILE
-    ));
+    mochi_runtime_exact_check!(bool => matches!( mcp.get("enabled"), Some(toml::Value::Boolean(true)) ));
+    mochi_runtime_exact_check!(bool => matches!( mcp.get("profile"), Some(toml::Value::String(value)) if value == LOCAL_MCP_PROFILE ));
     let expected_torii_dir = spec.storage_dir.join("torii").display().to_string();
-    assert_eq!(
-        torii.get("data_dir").and_then(toml::Value::as_str),
-        Some(expected_torii_dir.as_str())
-    );
+    mochi_runtime_exact_check!(eq => torii.get("data_dir").and_then(toml::Value::as_str), Some(expected_torii_dir.as_str()));
     let da_ingest = torii
         .get("da_ingest")
         .and_then(toml::Value::as_table)
@@ -1574,24 +1337,14 @@ fn peer_spec_writes_nexus_and_always_on_da_storage() {
         .join("da_replay")
         .display()
         .to_string();
-    assert_eq!(
-        da_ingest
-            .get("replay_cache_store_dir")
-            .and_then(toml::Value::as_str),
-        Some(expected_replay.as_str())
-    );
+    mochi_runtime_exact_check!(eq => da_ingest .get("replay_cache_store_dir") .and_then(toml::Value::as_str), Some(expected_replay.as_str()));
     let expected_manifest = spec
         .storage_dir
         .join("torii")
         .join("da_manifests")
         .display()
         .to_string();
-    assert_eq!(
-        da_ingest
-            .get("manifest_store_dir")
-            .and_then(toml::Value::as_str),
-        Some(expected_manifest.as_str())
-    );
+    mochi_runtime_exact_check!(eq => da_ingest .get("manifest_store_dir") .and_then(toml::Value::as_str), Some(expected_manifest.as_str()));
 }
 
 #[test]
@@ -1633,10 +1386,7 @@ fn peer_specs_write_distinct_managed_sorafs_state_roots() {
             .expect("managed SoraFS data directory");
         let expected = spec.storage_dir.join("sorafs").display().to_string();
         assert_eq!(configured, expected);
-        assert!(
-            configured_roots.insert(configured.to_owned()),
-            "each peer must own a distinct SoraFS checkpoint root"
-        );
+        mochi_runtime_exact_check!(bool => configured_roots.insert(configured.to_owned()), "each peer must own a distinct SoraFS checkpoint root");
     }
     assert_eq!(configured_roots.len(), specs.len());
 }
@@ -1673,15 +1423,9 @@ fn peer_spec_preserves_managed_sorafs_root_when_overlay_enables_storage() {
         .and_then(|table| table.get("storage"))
         .and_then(toml::Value::as_table)
         .expect("SoraFS storage config");
-    assert_eq!(
-        storage.get("enabled").and_then(toml::Value::as_bool),
-        Some(true)
-    );
+    mochi_runtime_exact_check!(eq => storage.get("enabled").and_then(toml::Value::as_bool), Some(true));
     let expected = spec.storage_dir.join("sorafs").display().to_string();
-    assert_eq!(
-        storage.get("data_dir").and_then(toml::Value::as_str),
-        Some(expected.as_str())
-    );
+    mochi_runtime_exact_check!(eq => storage.get("data_dir").and_then(toml::Value::as_str), Some(expected.as_str()));
 }
 
 #[test]
@@ -1712,11 +1456,9 @@ fn peer_spec_rejects_sorafs_state_root_override() {
         )
         .expect_err("SoraFS root override must fail closed");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("must preserve Mochi's managed SoraFS root")
-                && message.contains(spec.storage_dir.to_string_lossy().as_ref()),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_runtime_exact_check!(bool => message.contains("must preserve Mochi's managed SoraFS root") && message.contains(spec.storage_dir.to_string_lossy().as_ref()), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -1785,10 +1527,7 @@ fn peer_specs_write_distinct_managed_streaming_state_roots() {
         assert!(Path::new(session).is_absolute());
         assert!(Path::new(soranet_spool).is_absolute());
         assert!(Path::new(soravpn_spool).is_absolute());
-        assert_eq!(
-            soranet.get("enabled").and_then(toml::Value::as_bool),
-            Some(false)
-        );
+        mochi_runtime_exact_check!(eq => soranet.get("enabled").and_then(toml::Value::as_bool), Some(false));
         for required in [
             "exit_multiaddr",
             "padding_budget_ms",
@@ -1798,10 +1537,7 @@ fn peer_specs_write_distinct_managed_streaming_state_roots() {
             "provision_window_segments",
             "provision_queue_capacity",
         ] {
-            assert!(
-                soranet.contains_key(required),
-                "generated streaming.soranet is missing required field {required}"
-            );
+            mochi_runtime_exact_check!(bool => soranet.contains_key(required), "generated streaming.soranet is missing required field {required}");
         }
         let soravpn = streaming
             .get("soravpn")
@@ -1852,28 +1588,11 @@ fn peer_specs_stage_distinct_rans_tables_and_write_absolute_paths() {
             .and_then(|table| table.get("codec"))
             .and_then(toml::Value::as_table)
             .expect("streaming codec config");
-        assert_eq!(
-            codec.get("cabac_mode").and_then(toml::Value::as_str),
-            Some("disabled")
-        );
-        assert!(
-            codec
-                .get("trellis_blocks")
-                .and_then(toml::Value::as_array)
-                .is_some_and(|blocks| blocks.is_empty())
-        );
-        assert_eq!(
-            codec.get("entropy_mode").and_then(toml::Value::as_str),
-            Some("rans_bundled")
-        );
-        assert_eq!(
-            codec.get("bundle_width").and_then(toml::Value::as_integer),
-            Some(2)
-        );
-        assert_eq!(
-            codec.get("bundle_accel").and_then(toml::Value::as_str),
-            Some("none")
-        );
+        mochi_runtime_exact_check!(eq => codec.get("cabac_mode").and_then(toml::Value::as_str), Some("disabled"));
+        mochi_runtime_exact_check!(bool => codec .get("trellis_blocks") .and_then(toml::Value::as_array) .is_some_and(|blocks| blocks.is_empty()));
+        mochi_runtime_exact_check!(eq => codec.get("entropy_mode").and_then(toml::Value::as_str), Some("rans_bundled"));
+        mochi_runtime_exact_check!(eq => codec.get("bundle_width").and_then(toml::Value::as_integer), Some(2));
+        mochi_runtime_exact_check!(eq => codec.get("bundle_accel").and_then(toml::Value::as_str), Some("none"));
         let configured = codec
             .get("rans_tables_path")
             .and_then(toml::Value::as_str)
@@ -1883,17 +1602,11 @@ fn peer_specs_stage_distinct_rans_tables_and_write_absolute_paths() {
         assert!(configured.is_absolute());
         assert_eq!(configured, spec.rans_tables_path);
         assert!(configured.is_file());
-        assert_eq!(
-            fs::read(configured).expect("read staged rANS tables"),
-            MANAGED_RANS_SEED0_TABLE
-        );
+        mochi_runtime_exact_check!(eq => fs::read(configured).expect("read staged rANS tables"), MANAGED_RANS_SEED0_TABLE);
         let tables = norito::streaming::codec::load_bundle_tables_from_toml(configured)
             .expect("parse staged SignedRansTablesV1");
         assert!(tables.max_width() >= 2);
-        assert!(
-            configured_paths.insert(configured.to_path_buf()),
-            "each peer must reference a distinct staged rANS table"
-        );
+        mochi_runtime_exact_check!(bool => configured_paths.insert(configured.to_path_buf()), "each peer must reference a distinct staged rANS table");
     }
     assert_eq!(configured_paths.len(), specs.len());
 }
@@ -1964,28 +1677,15 @@ fn peer_spec_preserves_managed_streaming_roots_with_shallow_opt_in_overlay() {
         .canonicalize()
         .expect("storage root")
         .join("streaming");
-    assert_eq!(
-        streaming
-            .get("session_store_dir")
-            .and_then(toml::Value::as_str),
-        Some(expected.to_string_lossy().as_ref())
-    );
-    assert_eq!(
-        streaming
-            .get("feature_bits")
-            .and_then(toml::Value::as_integer),
-        Some(7)
-    );
+    mochi_runtime_exact_check!(eq => streaming .get("session_store_dir") .and_then(toml::Value::as_str), Some(expected.to_string_lossy().as_ref()));
+    mochi_runtime_exact_check!(eq => streaming .get("feature_bits") .and_then(toml::Value::as_integer), Some(7));
     assert!(streaming.contains_key("identity_public_key"));
     assert!(streaming.contains_key("identity_private_key"));
     let codec = streaming
         .get("codec")
         .and_then(toml::Value::as_table)
         .expect("streaming codec config");
-    assert_eq!(
-        codec.get("cabac_mode").and_then(toml::Value::as_str),
-        Some("adaptive")
-    );
+    mochi_runtime_exact_check!(eq => codec.get("cabac_mode").and_then(toml::Value::as_str), Some("adaptive"));
     let trellis_blocks = codec
         .get("trellis_blocks")
         .and_then(toml::Value::as_array)
@@ -1993,52 +1693,22 @@ fn peer_spec_preserves_managed_streaming_roots_with_shallow_opt_in_overlay() {
     assert_eq!(trellis_blocks.len(), 2);
     assert_eq!(trellis_blocks[0].as_integer(), Some(16));
     assert_eq!(trellis_blocks[1].as_integer(), Some(32));
-    assert_eq!(
-        codec.get("entropy_mode").and_then(toml::Value::as_str),
-        Some("rans-bundled")
-    );
-    assert_eq!(
-        codec.get("bundle_width").and_then(toml::Value::as_integer),
-        Some(3)
-    );
-    assert_eq!(
-        codec.get("bundle_accel").and_then(toml::Value::as_str),
-        Some("cpu_simd")
-    );
+    mochi_runtime_exact_check!(eq => codec.get("entropy_mode").and_then(toml::Value::as_str), Some("rans-bundled"));
+    mochi_runtime_exact_check!(eq => codec.get("bundle_width").and_then(toml::Value::as_integer), Some(3));
+    mochi_runtime_exact_check!(eq => codec.get("bundle_accel").and_then(toml::Value::as_str), Some("cpu_simd"));
     let soranet = streaming
         .get("soranet")
         .and_then(toml::Value::as_table)
         .expect("SoraNet config");
-    assert_eq!(
-        soranet.get("enabled").and_then(toml::Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        soranet.get("exit_multiaddr").and_then(toml::Value::as_str),
-        Some("/dns/example.test/tcp/443")
-    );
-    assert_eq!(
-        soranet
-            .get("provision_spool_dir")
-            .and_then(toml::Value::as_str),
-        Some(expected.join("soranet_routes").to_string_lossy().as_ref())
-    );
+    mochi_runtime_exact_check!(eq => soranet.get("enabled").and_then(toml::Value::as_bool), Some(true));
+    mochi_runtime_exact_check!(eq => soranet.get("exit_multiaddr").and_then(toml::Value::as_str), Some("/dns/example.test/tcp/443"));
+    mochi_runtime_exact_check!(eq => soranet .get("provision_spool_dir") .and_then(toml::Value::as_str), Some(expected.join("soranet_routes").to_string_lossy().as_ref()));
     let soravpn = streaming
         .get("soravpn")
         .and_then(toml::Value::as_table)
         .expect("SoraVPN config");
-    assert_eq!(
-        soravpn
-            .get("provision_spool_max_bytes")
-            .and_then(toml::Value::as_integer),
-        Some(4096)
-    );
-    assert_eq!(
-        soravpn
-            .get("provision_spool_dir")
-            .and_then(toml::Value::as_str),
-        Some(expected.join("soravpn_routes").to_string_lossy().as_ref())
-    );
+    mochi_runtime_exact_check!(eq => soravpn .get("provision_spool_max_bytes") .and_then(toml::Value::as_integer), Some(4096));
+    mochi_runtime_exact_check!(eq => soravpn .get("provision_spool_dir") .and_then(toml::Value::as_str), Some(expected.join("soravpn_routes").to_string_lossy().as_ref()));
 }
 
 #[test]
@@ -2084,11 +1754,9 @@ fn peer_spec_rejects_managed_streaming_state_redirects() {
             )
             .expect_err("managed streaming redirect must be rejected");
         match err {
-            SupervisorError::Config(message) => assert!(
-                message.contains(expected_error)
-                    && message.contains(spec.storage_dir.to_string_lossy().as_ref()),
-                "unexpected error: {message}"
-            ),
+            SupervisorError::Config(message) => {
+                mochi_runtime_exact_check!(bool => message.contains(expected_error) && message.contains(spec.storage_dir.to_string_lossy().as_ref()), "unexpected error: {message}")
+            }
             other => panic!("expected SupervisorError::Config, got {other:?}"),
         }
     }
@@ -2133,18 +1801,8 @@ fn peer_spec_config_honors_torii_da_ingest_overrides() {
         .get("da_ingest")
         .and_then(toml::Value::as_table)
         .expect("da_ingest table");
-    assert_eq!(
-        da_ingest
-            .get("replay_cache_store_dir")
-            .and_then(toml::Value::as_str),
-        Some("/custom/replay")
-    );
-    assert_eq!(
-        da_ingest
-            .get("manifest_store_dir")
-            .and_then(toml::Value::as_str),
-        Some("/custom/manifests")
-    );
+    mochi_runtime_exact_check!(eq => da_ingest .get("replay_cache_store_dir") .and_then(toml::Value::as_str), Some("/custom/replay"));
+    mochi_runtime_exact_check!(eq => da_ingest .get("manifest_store_dir") .and_then(toml::Value::as_str), Some("/custom/manifests"));
 }
 
 #[test]
@@ -2173,11 +1831,9 @@ fn peer_spec_rejects_kura_store_override() {
         )
         .expect_err("Kura root override must fail closed");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("must preserve Mochi's managed Kura root")
-                && message.contains(spec.kura_dir.to_string_lossy().as_ref()),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_runtime_exact_check!(bool => message.contains("must preserve Mochi's managed Kura root") && message.contains(spec.kura_dir.to_string_lossy().as_ref()), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -2205,10 +1861,9 @@ fn peer_spec_rejects_non_string_kura_store_overlay() {
         )
         .expect_err("malformed Kura root override must fail closed");
     match err {
-        SupervisorError::Config(message) => assert!(
-            message.contains("must preserve Mochi's managed Kura root"),
-            "unexpected error: {message}"
-        ),
+        SupervisorError::Config(message) => {
+            mochi_runtime_exact_check!(bool => message.contains("must preserve Mochi's managed Kura root"), "unexpected error: {message}")
+        }
         other => panic!("expected SupervisorError::Config, got {other:?}"),
     }
 }
@@ -2323,16 +1978,8 @@ fn onboarding_bundle_reuses_existing_material_without_rotation() {
     assert_eq!(second.token_file, first.token_file);
     assert_eq!(fs::read(&second.private_key_file).unwrap(), signer_before);
     assert_eq!(fs::read(&second.token_file).unwrap(), token_before);
-    assert_eq!(
-        fs::metadata(&second.private_key_file).unwrap().ino(),
-        signer_inode,
-        "valid signer must not be replaced"
-    );
-    assert_eq!(
-        fs::metadata(&second.token_file).unwrap().ino(),
-        token_inode,
-        "valid token must not be rotated or replaced"
-    );
+    mochi_runtime_exact_check!(eq => fs::metadata(&second.private_key_file).unwrap().ino(), signer_inode, "valid signer must not be replaced");
+    mochi_runtime_exact_check!(eq => fs::metadata(&second.token_file).unwrap().ino(), token_inode, "valid token must not be rotated or replaced");
 }
 
 #[test]
@@ -2368,10 +2015,7 @@ fn onboarding_bundle_reuses_dpn_tokens_and_hashes_normalized_body() {
         let bundle = OnboardingRuntimeBundle::create(&paths, authority)
             .expect("reuse DPN onboarding material");
 
-        assert_eq!(
-            bundle.token_hash,
-            *blake3::hash(token_body.as_bytes()).as_bytes()
-        );
+        mochi_runtime_exact_check!(eq => bundle.token_hash, *blake3::hash(token_body.as_bytes()).as_bytes());
         assert_eq!(fs::read(&signer).unwrap(), signer_payload.as_bytes());
         assert_eq!(fs::read(&token).unwrap(), persisted_token);
         assert_eq!(fs::metadata(&signer).unwrap().ino(), signer_inode);
@@ -2399,10 +2043,7 @@ fn onboarding_bundle_rejects_conflicting_signer_without_mutation() {
     let error = OnboardingRuntimeBundle::create(&paths, authority)
         .expect_err("conflicting signer must fail");
 
-    assert!(matches!(
-        error,
-        SupervisorError::Config(message) if message.contains("signer conflicts")
-    ));
+    mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::Config(message) if message.contains("signer conflicts") ));
     assert_eq!(fs::read(&first.private_key_file).unwrap(), signer_before);
     assert_eq!(fs::read(&first.token_file).unwrap(), token_before);
 }
@@ -2441,10 +2082,7 @@ fn onboarding_bundle_rejects_partial_material_without_completion() {
 
         let error = OnboardingRuntimeBundle::create(&paths, authority)
             .expect_err("partial bundle must fail");
-        assert!(matches!(
-            error,
-            SupervisorError::Config(message) if message.contains("must either both exist or both be absent")
-        ));
+        mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::Config(message) if message.contains("must either both exist or both be absent") ));
         assert_eq!(signer.exists(), signer_only);
         assert_eq!(token.exists(), !signer_only);
     }
@@ -2477,15 +2115,8 @@ fn onboarding_bundle_rejects_unsafe_private_file_modes() {
 
         let error = OnboardingRuntimeBundle::create(&paths, authority)
             .expect_err("unsafe private file must fail");
-        assert!(matches!(
-            error,
-            SupervisorError::Config(message) if message.contains("owner-only 0600")
-        ));
-        assert_eq!(
-            fs::metadata(target).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "validation must not silently repair an unsafe file"
-        );
+        mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::Config(message) if message.contains("owner-only 0600") ));
+        mochi_runtime_exact_check!(eq => fs::metadata(target).unwrap().permissions().mode() & 0o777, 0o644, "validation must not silently repair an unsafe file");
     }
 }
 
@@ -2516,10 +2147,7 @@ fn onboarding_bundle_rejects_malformed_tokens() {
 
         let error = OnboardingRuntimeBundle::create(&paths, authority)
             .expect_err("malformed token must fail");
-        assert!(matches!(
-            error,
-            SupervisorError::Config(message) if message.contains("32 through 256 printable")
-        ));
+        mochi_runtime_exact_check!(bool => matches!( error, SupervisorError::Config(message) if message.contains("32 through 256 printable") ));
     }
 }
 
@@ -2542,18 +2170,9 @@ fn four_peer_onboarding_bundle_is_private_identical_and_session_metadata_is_safe
         .expect("build four-peer supervisor");
 
     let session = supervisor.session_info().expect("session info");
-    assert_eq!(
-        session.onboarding_token_file,
-        supervisor.onboarding.token_file
-    );
-    assert_eq!(
-        session.onboarding_credential_id,
-        LOCAL_ONBOARDING_CREDENTIAL_ID
-    );
-    assert_eq!(
-        session.onboarding_signer_file,
-        supervisor.onboarding.private_key_file
-    );
+    mochi_runtime_exact_check!(eq => session.onboarding_token_file, supervisor.onboarding.token_file);
+    mochi_runtime_exact_check!(eq => session.onboarding_credential_id, LOCAL_ONBOARDING_CREDENTIAL_ID);
+    mochi_runtime_exact_check!(eq => session.onboarding_signer_file, supervisor.onboarding.private_key_file);
     assert!(session.onboarding_token_file.is_absolute());
     let token =
         fs::read_to_string(&session.onboarding_token_file).expect("read private onboarding token");
@@ -2566,14 +2185,7 @@ fn four_peer_onboarding_bundle_is_private_identical_and_session_metadata_is_safe
         .onboarding_token_file
         .parent()
         .expect("runtime directory");
-    assert_eq!(
-        fs::metadata(runtime_dir)
-            .expect("runtime metadata")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    mochi_runtime_exact_check!(eq => fs::metadata(runtime_dir) .expect("runtime metadata") .permissions() .mode() & 0o777, 0o700);
     for private_file in [
         &supervisor.onboarding.private_key_file,
         &supervisor.onboarding.token_file,
@@ -2586,12 +2198,7 @@ fn four_peer_onboarding_bundle_is_private_identical_and_session_metadata_is_safe
     let admin = localnet_admin_signer().expect("localnet admin");
     let admin_account = admin.account_id().to_string();
     let admin_private = ExposedPrivateKey(admin.key_pair().private_key().clone()).to_string();
-    assert_eq!(
-        fs::read_to_string(&supervisor.onboarding.private_key_file)
-            .expect("read onboarding signer")
-            .trim_end(),
-        admin_private
-    );
+    mochi_runtime_exact_check!(eq => fs::read_to_string(&supervisor.onboarding.private_key_file) .expect("read onboarding signer") .trim_end(), admin_private);
     let expected_digest = format!("blake3:{}", blake3::hash(token.as_bytes()).to_hex());
     let mut expected_onboarding = None;
     for peer in supervisor.peers() {
@@ -2605,50 +2212,18 @@ fn four_peer_onboarding_bundle_is_private_identical_and_session_metadata_is_safe
             .and_then(|torii| torii.get("account_onboarding"))
             .and_then(toml::Value::as_table)
             .expect("managed account onboarding");
-        assert_eq!(
-            onboarding.get("authority").and_then(toml::Value::as_str),
-            Some(admin_account.as_str())
-        );
-        assert_eq!(
-            onboarding
-                .get("private_key_file")
-                .and_then(toml::Value::as_str),
-            Some(
-                supervisor
-                    .onboarding
-                    .private_key_file
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        assert!(
-            onboarding
-                .get("additional_permissions")
-                .and_then(toml::Value::as_array)
-                .is_some_and(|permissions| permissions.is_empty())
-        );
+        mochi_runtime_exact_check!(eq => onboarding.get("authority").and_then(toml::Value::as_str), Some(admin_account.as_str()));
+        mochi_runtime_exact_check!(eq => onboarding .get("private_key_file") .and_then(toml::Value::as_str), Some( supervisor .onboarding .private_key_file .to_string_lossy() .as_ref() ));
+        mochi_runtime_exact_check!(bool => onboarding .get("additional_permissions") .and_then(toml::Value::as_array) .is_some_and(|permissions| permissions.is_empty()));
         let credential = onboarding
             .get("credentials")
             .and_then(toml::Value::as_array)
             .and_then(|credentials| credentials.first())
             .and_then(toml::Value::as_table)
             .expect("single onboarding credential");
-        assert_eq!(
-            credential.get("id").and_then(toml::Value::as_str),
-            Some(LOCAL_ONBOARDING_CREDENTIAL_ID)
-        );
-        assert_eq!(
-            credential
-                .get("scope")
-                .and_then(toml::Value::as_table)
-                .and_then(|scope| scope.get("dataspace"))
-                .and_then(toml::Value::as_str),
-            Some(LOCAL_ONBOARDING_DATASPACE)
-        );
-        assert_eq!(
-            credential.get("token_hash").and_then(toml::Value::as_str),
-            Some(expected_digest.as_str())
-        );
+        mochi_runtime_exact_check!(eq => credential.get("id").and_then(toml::Value::as_str), Some(LOCAL_ONBOARDING_CREDENTIAL_ID));
+        mochi_runtime_exact_check!(eq => credential .get("scope") .and_then(toml::Value::as_table) .and_then(|scope| scope.get("dataspace")) .and_then(toml::Value::as_str), Some(LOCAL_ONBOARDING_DATASPACE));
+        mochi_runtime_exact_check!(eq => credential.get("token_hash").and_then(toml::Value::as_str), Some(expected_digest.as_str()));
         let onboarding = toml::Value::Table(onboarding.clone());
         if let Some(expected) = expected_onboarding.as_ref() {
             assert_eq!(&onboarding, expected);
@@ -2682,24 +2257,15 @@ fn supervisor_session_info_reports_workspace_and_mcp_urls() {
         .expect("build supervisor");
 
     let info = supervisor.session_info().expect("session info");
-    assert_eq!(
-        info.workspace_root.as_deref(),
-        Some(workspace_root.as_path())
-    );
+    mochi_runtime_exact_check!(eq => info.workspace_root.as_deref(), Some(workspace_root.as_path()));
     assert!(info.sandbox_root.ends_with(Path::new("single-peer")));
     assert_eq!(info.torii_url, "http://127.0.0.1:8080");
     assert_eq!(info.mcp_url, "http://127.0.0.1:8080/v1/mcp");
     assert!(info.account_id.is_some());
     assert!(info.private_key.is_some());
-    assert_eq!(
-        info.onboarding_token_file,
-        info.sandbox_root.join("runtime/onboarding.token")
-    );
+    mochi_runtime_exact_check!(eq => info.onboarding_token_file, info.sandbox_root.join("runtime/onboarding.token"));
     assert_eq!(info.onboarding_credential_id, "local-dev");
-    assert_eq!(
-        info.onboarding_signer_file,
-        info.sandbox_root.join("runtime/onboarding-signer.key")
-    );
+    mochi_runtime_exact_check!(eq => info.onboarding_signer_file, info.sandbox_root.join("runtime/onboarding-signer.key"));
 }
 
 #[test]
@@ -2863,24 +2429,15 @@ exit 1
     supervisor.refresh_peer_states();
 
     let peer = &supervisor.peers()[0];
-    assert!(
-        matches!(peer.state, PeerState::Restarting | PeerState::Stopped),
-        "peer should schedule a restart after failure"
-    );
-    assert!(
-        peer.next_restart_at.is_some(),
-        "failure should set a restart timer"
-    );
+    mochi_runtime_exact_check!(bool => matches!(peer.state, PeerState::Restarting | PeerState::Stopped), "peer should schedule a restart after failure");
+    mochi_runtime_exact_check!(bool => peer.next_restart_at.is_some(), "failure should set a restart timer");
 
     supervisor
         .stop_peer("peer0")
         .expect("manual stop should succeed");
 
     let peer = &supervisor.peers()[0];
-    assert!(
-        peer.next_restart_at.is_none(),
-        "restart timer should be cleared"
-    );
+    mochi_runtime_exact_check!(bool => peer.next_restart_at.is_none(), "restart timer should be cleared");
     assert_eq!(peer.restart_attempts, 0);
     assert!(matches!(peer.state, PeerState::Stopped));
 
@@ -2889,10 +2446,7 @@ exit 1
     supervisor.refresh_peer_states();
 
     let peer = &supervisor.peers()[0];
-    assert!(
-        peer.process.is_none(),
-        "manual stop should keep the peer offline"
-    );
+    mochi_runtime_exact_check!(bool => peer.process.is_none(), "manual stop should keep the peer offline");
     assert!(peer.next_restart_at.is_none());
     assert_eq!(peer.restart_attempts, 0);
     assert!(matches!(peer.state, PeerState::Stopped));

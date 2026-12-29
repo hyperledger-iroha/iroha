@@ -11,10 +11,7 @@ fn copy_rans_tables_writes_seed_table() {
         .join("tables")
         .join("rans_seed0.toml");
     assert!(emitted_path.is_absolute());
-    assert_eq!(
-        emitted_path,
-        fs::canonicalize(&seed_path).expect("canonical emitted rANS table")
-    );
+    assertion_rows! { assert_eq!( emitted_path, fs::canonicalize(&seed_path).expect("canonical emitted rANS table") ); }
     let bytes = fs::read(&emitted_path).expect("read rANS seed table");
     assert_eq!(bytes, RANS_SEED0_TABLE);
 }
@@ -74,14 +71,8 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
         let expected_path =
             fs::canonicalize(canonical_out_dir.join(LOCALNET_RANS_TABLE_RELATIVE_PATH))
                 .expect("canonical generated rANS table");
-        assert!(
-            expected_path.starts_with(&canonical_out_dir),
-            "{label} rANS table must remain inside its generated output"
-        );
-        assert_eq!(
-            fs::read(&expected_path).expect("read generated rANS table"),
-            RANS_SEED0_TABLE
-        );
+        assertion_rows! { assert!( expected_path.starts_with(&canonical_out_dir), "{label} rANS table must remain inside its generated output" ); }
+        assertion_rows! { assert_eq!( fs::read(&expected_path).expect("read generated rANS table"), RANS_SEED0_TABLE ); }
 
         for peer_index in 0..opts.peers.get() {
             let config_path = out_dir.join(format!("peer{peer_index}.toml"));
@@ -98,20 +89,11 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
                 .and_then(toml::Value::as_str)
                 .map(PathBuf::from)
                 .expect("generated streaming codec rANS tables path");
-            assert!(
-                configured_path.is_absolute(),
-                "{label} peer {peer_index} rANS table path must be absolute"
-            );
-            assert_eq!(
-                configured_path, expected_path,
-                "{label} peer {peer_index} must bind its own generated rANS table"
-            );
+            assertion_rows! { assert!( configured_path.is_absolute(), "{label} peer {peer_index} rANS table path must be absolute" ); }
+            assertion_rows! { assert_eq!( configured_path, expected_path, "{label} peer {peer_index} must bind its own generated rANS table" ); }
         }
 
-        assert!(
-            generated_paths.insert(expected_path),
-            "{label} must not reuse another generated network's rANS table"
-        );
+        assertion_rows! { assert!( generated_paths.insert(expected_path), "{label} must not reuse another generated network's rANS table" ); }
     }
 
     assert_eq!(generated_paths.len(), profiles.len());

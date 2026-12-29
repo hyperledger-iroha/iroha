@@ -116,9 +116,7 @@ impl GatewayComplianceTrustPolicyV1 {
     /// Validate the complete threshold and revocation policy.
     pub fn validate(&self) -> Result<(), GatewayComplianceError> {
         if self.policy_id.iter().all(|byte| *byte == 0) {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "policy_id must not be all zeroes".into(),
-            ));
+            return Err(invalid_policy("policy_id must not be all zeroes"));
         }
         validate_signer_inventory(
             &self.catalog_signers,
@@ -359,8 +357,8 @@ impl GatewayComplianceCatalogPayloadV1 {
         for anchor in &mut self.source_anchors {
             anchor.feed_id = normalize_token(&anchor.feed_id, "feed_id")?;
             if anchor.feed_digest.iter().all(|byte| *byte == 0) || anchor.generated_at_unix == 0 {
-                return Err(GatewayComplianceError::InvalidCatalog(
-                    "source feed digest and generation time must be non-zero".into(),
+                return Err(invalid_catalog(
+                    "source feed digest and generation time must be non-zero",
                 ));
             }
         }
@@ -414,19 +412,13 @@ impl GatewayComplianceCatalogPayloadV1 {
             )));
         }
         if self.sequence == 0 {
-            return Err(GatewayComplianceError::InvalidCatalog(
-                "catalog sequence must be non-zero".into(),
-            ));
+            return Err(invalid_catalog("catalog sequence must be non-zero"));
         }
         if self.policy_digest.iter().all(|byte| *byte == 0) {
-            return Err(GatewayComplianceError::InvalidCatalog(
-                "policy digest must not be all zeroes".into(),
-            ));
+            return Err(invalid_catalog("policy digest must not be all zeroes"));
         }
         if self.generated_at_unix == 0 || self.valid_until_unix <= self.generated_at_unix {
-            return Err(GatewayComplianceError::InvalidCatalog(
-                "catalog validity interval is invalid".into(),
-            ));
+            return Err(invalid_catalog("catalog validity interval is invalid"));
         }
         let entry_count = self
             .baseline_rules
@@ -443,9 +435,7 @@ impl GatewayComplianceCatalogPayloadV1 {
         }
         let normalized = self.clone().normalize()?;
         if normalized != *self {
-            return Err(GatewayComplianceError::NonCanonical(
-                "catalog inventories or fields".into(),
-            ));
+            return Err(non_canonical("catalog inventories or fields"));
         }
         encode_bounded(self, MAX_GATEWAY_COMPLIANCE_CATALOG_BYTES_V1)?;
         Ok(())
@@ -541,9 +531,7 @@ impl GatewayComplianceCatalogV1 {
                         ));
                     }
                     Ordering::Greater => {
-                        return Err(GatewayComplianceError::NonCanonical(
-                            "catalog approval order".into(),
-                        ));
+                        return Err(non_canonical("catalog approval order"));
                     }
                     Ordering::Less => {}
                 }
@@ -611,15 +599,13 @@ impl GatewayComplianceAcknowledgementV1 {
         max_clock_skew_secs: u64,
     ) -> Result<(), GatewayComplianceError> {
         if self.payload.version != GATEWAY_COMPLIANCE_ACK_VERSION_V1 {
-            return Err(GatewayComplianceError::InvalidAcknowledgement(
-                "unsupported acknowledgement version".into(),
+            return Err(invalid_acknowledgement(
+                "unsupported acknowledgement version",
             ));
         }
         validate_token(&self.payload.gateway_id, "gateway_id")?;
         if self.payload.catalog_digest != expected_catalog_digest {
-            return Err(GatewayComplianceError::InvalidAcknowledgement(
-                "catalog digest mismatch".into(),
-            ));
+            return Err(invalid_acknowledgement("catalog digest mismatch"));
         }
         if self.payload.observed_at_unix == 0
             || self.payload.observed_at_unix > observed_at_unix.saturating_add(max_clock_skew_secs)
@@ -629,8 +615,8 @@ impl GatewayComplianceAcknowledgementV1 {
                 .saturating_add(max_clock_skew_secs)
                 < observed_at_unix
         {
-            return Err(GatewayComplianceError::InvalidAcknowledgement(
-                "acknowledgement timestamp is invalid".into(),
+            return Err(invalid_acknowledgement(
+                "acknowledgement timestamp is invalid",
             ));
         }
         match (self.payload.accepted, self.payload.rejection_code.as_ref()) {
@@ -727,15 +713,11 @@ impl GatewayComplianceFeedDocumentV1 {
     /// Normalize and validate one external feed.
     pub fn normalize(mut self) -> Result<Self, GatewayComplianceError> {
         if self.version != GATEWAY_COMPLIANCE_FEED_VERSION_V1 {
-            return Err(GatewayComplianceError::InvalidFeed(
-                "unsupported feed version".into(),
-            ));
+            return Err(invalid_feed("unsupported feed version"));
         }
         self.feed_id = normalize_token(&self.feed_id, "feed_id")?;
         if self.generated_at_unix == 0 {
-            return Err(GatewayComplianceError::InvalidFeed(
-                "feed generated_at_unix must be non-zero".into(),
-            ));
+            return Err(invalid_feed("feed generated_at_unix must be non-zero"));
         }
         let payload = GatewayComplianceCatalogPayloadV1 {
             version: GATEWAY_COMPLIANCE_CATALOG_VERSION_V1,
@@ -776,9 +758,7 @@ impl GatewayComplianceFeedDocumentV1 {
     pub fn canonical_digest(&self) -> Result<[u8; 32], GatewayComplianceError> {
         let normalized = self.clone().normalize()?;
         if normalized != *self {
-            return Err(GatewayComplianceError::NonCanonical(
-                "external feed document".into(),
-            ));
+            return Err(non_canonical("external feed document"));
         }
         hash_canonical(
             FEED_DIGEST_DOMAIN_V1,
@@ -995,20 +975,18 @@ impl GatewayComplianceControllerConfig {
         if normalize_scope(&self.region_scope).ok().as_deref() != Some(self.region_scope.as_str())
             || !self.region_scope.starts_with("region:")
         {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "region_scope must be one canonical region:<id> scope".into(),
+            return Err(invalid_policy(
+                "region_scope must be one canonical region:<id> scope",
             ));
         }
         if normalize_scope(&self.gateway_scope).ok().as_deref() != Some(self.gateway_scope.as_str())
         {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "gateway_scope must be one canonical gateway:<id> scope".into(),
+            return Err(invalid_policy(
+                "gateway_scope must be one canonical gateway:<id> scope",
             ));
         }
         let gateway_id = self.gateway_scope.strip_prefix("gateway:").ok_or_else(|| {
-            GatewayComplianceError::InvalidPolicy(
-                "gateway_scope must be one canonical gateway:<id> scope".into(),
-            )
+            invalid_policy("gateway_scope must be one canonical gateway:<id> scope")
         })?;
         if self
             .trust_policy
@@ -1021,8 +999,8 @@ impl GatewayComplianceControllerConfig {
                 .binary_search_by(|signer_id| signer_id.as_str().cmp(gateway_id))
                 .is_ok()
         {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "gateway_scope must name one active configured gateway signer".into(),
+            return Err(invalid_policy(
+                "gateway_scope must name one active configured gateway signer",
             ));
         }
         if self.feeds.len() > MAX_GATEWAY_COMPLIANCE_SIGNERS_V1 {
@@ -1044,9 +1022,7 @@ impl GatewayComplianceControllerConfig {
             || self.fetch_limits.total_timeout < self.fetch_limits.connect_timeout
             || self.fetch_limits.total_timeout > Duration::from_secs(120)
         {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "invalid compliance fetch limits".into(),
-            ));
+            return Err(invalid_policy("invalid compliance fetch limits"));
         }
         if self.max_history_entries == 0
             || self.max_history_entries > MAX_GATEWAY_COMPLIANCE_HISTORY_V1
@@ -1056,17 +1032,13 @@ impl GatewayComplianceControllerConfig {
             || self.max_catalog_validity_secs == 0
             || self.max_catalog_validity_secs > 30 * 24 * 60 * 60
         {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "invalid compliance controller bounds".into(),
-            ));
+            return Err(invalid_policy("invalid compliance controller bounds"));
         }
         let mut previous: Option<&str> = None;
         for feed in &self.feeds {
             validate_token(&feed.feed_id, "feed_id")?;
             if previous.is_some_and(|value| value >= feed.feed_id.as_str()) {
-                return Err(GatewayComplianceError::NonCanonical(
-                    "configured feed order".into(),
-                ));
+                return Err(non_canonical("configured feed order"));
             }
             if feed.hosts.is_empty() {
                 return Err(GatewayComplianceError::InvalidPolicy(format!(
@@ -1121,9 +1093,7 @@ impl GatewayComplianceControllerConfig {
         &self,
     ) -> Result<GatewayComplianceFeedTransportIdentityV1, GatewayComplianceError> {
         let binding = self.feed_transport_provider.as_ref().ok_or_else(|| {
-            GatewayComplianceError::InvalidPolicy(
-                "feed transport provider binding is required for external feed access".into(),
-            )
+            invalid_policy("feed transport provider binding is required for external feed access")
         })?;
         if binding.policy_digest() != self.feed_transport_policy_digest()? {
             return Err(GatewayComplianceError::InvalidPolicy(
@@ -1147,8 +1117,8 @@ impl GatewayComplianceControllerConfig {
                     .insert(host.hostname.clone(), host.accepted_spki_sha256.clone())
                     && existing != host.accepted_spki_sha256
                 {
-                    return Err(GatewayComplianceError::InvalidPolicy(
-                        "one compliance hostname has conflicting trust inventories".into(),
+                    return Err(invalid_policy(
+                        "one compliance hostname has conflicting trust inventories",
                     ));
                 }
             }
@@ -1172,16 +1142,16 @@ pub fn gateway_compliance_feed_transport_policy_digest(
     pins_by_hostname: &std::collections::BTreeMap<String, BTreeSet<[u8; 32]>>,
 ) -> Result<[u8; 32], GatewayComplianceError> {
     if pins_by_hostname.is_empty() {
-        return Err(GatewayComplianceError::InvalidPolicy(
-            "compliance feed transport trust inventory must not be empty".into(),
+        return Err(invalid_policy(
+            "compliance feed transport trust inventory must not be empty",
         ));
     }
     let mut hosts = Vec::with_capacity(pins_by_hostname.len());
     for (hostname, pins) in pins_by_hostname {
         validate_dns_hostname(hostname)?;
         if pins.is_empty() || pins.iter().any(|pin| pin.iter().all(|byte| *byte == 0)) {
-            return Err(GatewayComplianceError::InvalidPolicy(
-                "invalid compliance feed transport trust inventory".into(),
+            return Err(invalid_policy(
+                "invalid compliance feed transport trust inventory",
             ));
         }
         hosts.push(GatewayComplianceFeedTransportHostDigestV1 {
@@ -1417,25 +1387,29 @@ pub trait GatewayComplianceStore: Debug + Send + Sync {
 
 #[cfg(test)]
 #[derive(Debug, Default)]
-struct TestGatewayComplianceStore {
-    state: Arc<std::sync::Mutex<TestGatewayComplianceStoreState>>,
+struct MemoryStore {
+    state: Arc<std::sync::Mutex<MemoryStoreState>>,
+    fail_next_store: Arc<AtomicBool>,
+    fail_after_store: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
 #[derive(Debug, Default)]
-struct TestGatewayComplianceStoreState {
+struct MemoryStoreState {
     bytes: Option<Vec<u8>>,
     leased: bool,
 }
 
 #[cfg(test)]
 #[derive(Debug)]
-struct TestGatewayComplianceStoreLease {
-    state: Arc<std::sync::Mutex<TestGatewayComplianceStoreState>>,
+struct MemoryStoreLease {
+    state: Arc<std::sync::Mutex<MemoryStoreState>>,
+    fail_next_store: Arc<AtomicBool>,
+    fail_after_store: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
-impl Drop for TestGatewayComplianceStoreLease {
+impl Drop for MemoryStoreLease {
     fn drop(&mut self) {
         if let Ok(mut state) = self.state.lock() {
             state.leased = false;
@@ -1444,7 +1418,26 @@ impl Drop for TestGatewayComplianceStoreLease {
 }
 
 #[cfg(test)]
-impl GatewayComplianceStore for TestGatewayComplianceStore {
+impl MemoryStore {
+    fn fail_next_store(&self) {
+        self.fail_next_store.store(true, AtomicOrdering::SeqCst);
+    }
+
+    fn fail_after_store(&self) {
+        self.fail_after_store.store(true, AtomicOrdering::SeqCst);
+    }
+
+    fn durable_bytes(&self) -> Option<Vec<u8>> {
+        self.state.lock().expect("memory store lock").bytes.clone()
+    }
+
+    fn force_store(&self, bytes: Vec<u8>) {
+        self.state.lock().expect("memory store lock").bytes = Some(bytes);
+    }
+}
+
+#[cfg(test)]
+impl GatewayComplianceStore for MemoryStore {
     fn try_acquire(&self) -> Result<Box<dyn GatewayComplianceStoreLease>, GatewayComplianceError> {
         let mut state = self
             .state
@@ -1455,14 +1448,16 @@ impl GatewayComplianceStore for TestGatewayComplianceStore {
         }
         state.leased = true;
         drop(state);
-        Ok(Box::new(TestGatewayComplianceStoreLease {
+        Ok(Box::new(MemoryStoreLease {
             state: Arc::clone(&self.state),
+            fail_next_store: Arc::clone(&self.fail_next_store),
+            fail_after_store: Arc::clone(&self.fail_after_store),
         }))
     }
 }
 
 #[cfg(test)]
-impl GatewayComplianceStoreLease for TestGatewayComplianceStoreLease {
+impl GatewayComplianceStoreLease for MemoryStoreLease {
     fn load(&self) -> Result<GatewayComplianceStoreSnapshot, GatewayComplianceError> {
         let state = self
             .state
@@ -1490,7 +1485,13 @@ impl GatewayComplianceStoreLease for TestGatewayComplianceStoreLease {
         if checkpoint_store_generation(state.bytes.as_deref()) != expected {
             return Err(GatewayComplianceError::CheckpointConflict);
         }
+        if self.fail_next_store.swap(false, AtomicOrdering::SeqCst) {
+            return Err(persistence_error("injected test store failure"));
+        }
         state.bytes = Some(bytes.to_vec());
+        if self.fail_after_store.swap(false, AtomicOrdering::SeqCst) {
+            return Err(GatewayComplianceError::CheckpointConflict);
+        }
         Ok(checkpoint_store_generation(Some(bytes)))
     }
 }
@@ -1517,13 +1518,13 @@ impl FileGatewayComplianceStore {
     /// be group- or world-writable.
     pub fn new(path: PathBuf) -> Result<Self, GatewayComplianceError> {
         if !path.is_absolute() || path.file_name().is_none() {
-            return Err(GatewayComplianceError::Persistence(
-                "compliance checkpoint path must be an absolute file path".into(),
+            return Err(persistence_error(
+                "compliance checkpoint path must be an absolute file path",
             ));
         }
-        let parent = path.parent().ok_or_else(|| {
-            GatewayComplianceError::Persistence("compliance checkpoint path has no parent".into())
-        })?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| persistence_error("compliance checkpoint path has no parent"))?;
         validate_checkpoint_parent(parent)?;
         Ok(Self {
             path,
@@ -1554,9 +1555,10 @@ struct FileGatewayComplianceStoreLease {
 
 impl GatewayComplianceStore for FileGatewayComplianceStore {
     fn try_acquire(&self) -> Result<Box<dyn GatewayComplianceStoreLease>, GatewayComplianceError> {
-        let parent = self.path.parent().ok_or_else(|| {
-            GatewayComplianceError::Persistence("compliance checkpoint path has no parent".into())
-        })?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| persistence_error("compliance checkpoint path has no parent"))?;
         validate_checkpoint_parent(parent)?;
         let lock_path = checkpoint_lock_path(&self.path)?;
         validate_output_file(&lock_path)?;
@@ -1619,18 +1621,20 @@ impl GatewayComplianceStoreLease for FileGatewayComplianceStoreLease {
                 maximum: self.max_bytes,
             });
         }
-        let parent = self.path.parent().ok_or_else(|| {
-            GatewayComplianceError::Persistence("compliance checkpoint path has no parent".into())
-        })?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| persistence_error("compliance checkpoint path has no parent"))?;
         let current_generation = read_checkpoint_snapshot(&self.path, self.max_bytes)?.generation;
         if current_generation != expected {
             return Err(GatewayComplianceError::CheckpointConflict);
         }
         validate_checkpoint_parent(parent)?;
         validate_output_file(&self.path)?;
-        let filename = self.path.file_name().ok_or_else(|| {
-            GatewayComplianceError::Persistence("compliance checkpoint path has no filename".into())
-        })?;
+        let filename = self
+            .path
+            .file_name()
+            .ok_or_else(|| persistence_error("compliance checkpoint path has no filename"))?;
         let mut prefix = std::ffi::OsString::from(".");
         prefix.push(filename);
         prefix.push(".tmp-");
@@ -1651,8 +1655,8 @@ impl GatewayComplianceStoreLease for FileGatewayComplianceStoreLease {
             .metadata()
             .map_err(|error| persistence_io("inspect checkpoint temp file", error))?;
         if !temporary_metadata.is_file() || hard_link_count(&temporary_metadata) != 1 {
-            return Err(GatewayComplianceError::Persistence(
-                "compliance checkpoint temp must be an unlinked regular file".into(),
+            return Err(persistence_error(
+                "compliance checkpoint temp must be an unlinked regular file",
             ));
         }
         temporary
@@ -1832,8 +1836,8 @@ impl GatewayComplianceController {
                 GatewayComplianceError::InvalidFeed(format!("invalid canonical feed JSON: {error}"))
             })?;
         if document.feed_id != feed.feed_id {
-            return Err(GatewayComplianceError::InvalidFeed(
-                "feed identity does not match configured endpoint".into(),
+            return Err(invalid_feed(
+                "feed identity does not match configured endpoint",
             ));
         }
         document.normalize()
@@ -1947,18 +1951,14 @@ impl GatewayComplianceController {
             next.candidate = Some(catalog);
             next.acknowledgements.clear();
         }
-        append_mutation_record(
-            &mut next,
+        self.commit_mutation(
+            &mut guard,
+            next,
             GatewayComplianceMutationKindV1::Stage,
             binding,
             digest,
             observed_at_unix,
-        );
-        self.commit(&mut guard, next)?;
-        Ok(GatewayComplianceMutationResultV1 {
-            catalog_digest: digest,
-            recorded_at_unix: observed_at_unix,
-        })
+        )
     }
 
     /// Durably record one signed gateway acknowledgement under an exact
@@ -2017,18 +2017,14 @@ impl GatewayComplianceController {
             next.acknowledgements
                 .sort_by(|left, right| left.payload.gateway_id.cmp(&right.payload.gateway_id));
         }
-        append_mutation_record(
-            &mut next,
+        self.commit_mutation(
+            &mut guard,
+            next,
             GatewayComplianceMutationKindV1::Acknowledge,
             binding,
             digest,
             observed_at_unix,
-        );
-        self.commit(&mut guard, next)?;
-        Ok(GatewayComplianceMutationResultV1 {
-            catalog_digest: digest,
-            recorded_at_unix: observed_at_unix,
-        })
+        )
     }
 
     /// Promote the exact expected staged catalog after the configured
@@ -2105,18 +2101,14 @@ impl GatewayComplianceController {
             action: "promotion".into(),
             reason_code: "gateway-quorum".into(),
         });
-        append_mutation_record(
-            &mut next,
+        self.commit_mutation(
+            &mut guard,
+            next,
             GatewayComplianceMutationKindV1::Promote,
             binding,
             digest,
             observed_at_unix,
-        );
-        self.commit(&mut guard, next)?;
-        Ok(GatewayComplianceMutationResultV1 {
-            catalog_digest: digest,
-            recorded_at_unix: observed_at_unix,
-        })
+        )
     }
 
     /// Roll the serving pointer back to the last-known-good catalog while
@@ -2186,18 +2178,14 @@ impl GatewayComplianceController {
             action: "rollback".into(),
             reason_code: authorization.payload.reason_code.clone(),
         });
-        append_mutation_record(
-            &mut next,
+        self.commit_mutation(
+            &mut guard,
+            next,
             GatewayComplianceMutationKindV1::Rollback,
             binding,
             previous_digest,
             observed_at_unix,
-        );
-        self.commit(&mut guard, next)?;
-        Ok(GatewayComplianceMutationResultV1 {
-            catalog_digest: previous_digest,
-            recorded_at_unix: observed_at_unix,
-        })
+        )
     }
 
     /// Evaluate the active catalog with mandatory precedence:
@@ -2363,9 +2351,11 @@ impl GatewayComplianceController {
         guard: &mut RwLockWriteGuard<'_, GatewayComplianceControllerState>,
         mut next: GatewayComplianceControllerState,
     ) -> Result<(), GatewayComplianceError> {
-        next.checkpoint.revision = guard.checkpoint.revision.checked_add(1).ok_or_else(|| {
-            GatewayComplianceError::InvalidCheckpoint("checkpoint revision overflow".into())
-        })?;
+        next.checkpoint.revision = guard
+            .checkpoint
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_checkpoint("checkpoint revision overflow"))?;
         validate_checkpoint(&next.checkpoint, &self.config, 1)?;
         let bytes = encode_bounded(&next.checkpoint, MAX_GATEWAY_COMPLIANCE_CHECKPOINT_BYTES_V1)?;
         next.generation = match self.lease.compare_and_store(guard.generation, &bytes) {
@@ -2378,6 +2368,23 @@ impl GatewayComplianceController {
         };
         **guard = next;
         Ok(())
+    }
+
+    fn commit_mutation(
+        &self,
+        guard: &mut RwLockWriteGuard<'_, GatewayComplianceControllerState>,
+        mut next: GatewayComplianceControllerState,
+        kind: GatewayComplianceMutationKindV1,
+        binding: GatewayComplianceMutationBindingV1,
+        catalog_digest: [u8; 32],
+        recorded_at_unix: u64,
+    ) -> Result<GatewayComplianceMutationResultV1, GatewayComplianceError> {
+        append_mutation_record(&mut next, kind, binding, catalog_digest, recorded_at_unix);
+        self.commit(guard, next)?;
+        Ok(GatewayComplianceMutationResultV1 {
+            catalog_digest,
+            recorded_at_unix,
+        })
     }
 }
 
@@ -2519,7 +2526,7 @@ pub(crate) fn allow_all_gateway_compliance_controller_for_tests() -> Arc<Gateway
         }],
     };
     let controller = Arc::new(
-        GatewayComplianceController::new(config, Arc::new(TestGatewayComplianceStore::default()))
+        GatewayComplianceController::new(config, Arc::new(MemoryStore::default()))
             .expect("test compliance controller must initialize"),
     );
     let catalog_digest = controller
@@ -2706,8 +2713,8 @@ fn normalize_appeal(
     appeal.scope = normalize_scope(&appeal.scope)?;
     appeal.subject = normalize_subject(appeal.subject_kind, &appeal.subject)?;
     if appeal.decision_digest.iter().all(|byte| *byte == 0) {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "accepted appeal decision digest must not be all zeroes".into(),
+        return Err(invalid_catalog(
+            "accepted appeal decision digest must not be all zeroes",
         ));
     }
     validate_interval(appeal.effective_from_unix, Some(appeal.expires_at_unix))
@@ -2737,8 +2744,8 @@ fn validate_interval(
     if effective_from_unix == 0
         || expires_at_unix.is_some_and(|expiry| expiry <= effective_from_unix)
     {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "compliance entry validity interval is invalid".into(),
+        return Err(invalid_catalog(
+            "compliance entry validity interval is invalid",
         ));
     }
     Ok(())
@@ -2780,8 +2787,8 @@ fn normalize_scope(value: &str) -> Result<String, GatewayComplianceError> {
     {
         Ok(normalized)
     } else {
-        Err(GatewayComplianceError::InvalidCatalog(
-            "scope must be global, region:<id>, or gateway:<id>".into(),
+        Err(invalid_catalog(
+            "scope must be global, region:<id>, or gateway:<id>",
         ))
     }
 }
@@ -2796,8 +2803,8 @@ fn normalize_subject(
         || !trimmed.is_ascii()
         || trimmed.bytes().any(|byte| byte.is_ascii_control())
     {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "compliance subject is not bounded canonical ASCII".into(),
+        return Err(invalid_catalog(
+            "compliance subject is not bounded canonical ASCII",
         ));
     }
     match kind {
@@ -2810,23 +2817,21 @@ fn normalize_subject(
 
 fn normalize_cid(value: &str) -> Result<String, GatewayComplianceError> {
     let encoded = value.strip_prefix('b').ok_or_else(|| {
-        GatewayComplianceError::InvalidCatalog(
-            "CID subjects must use the lowercase base32 multibase prefix".into(),
-        )
+        invalid_catalog("CID subjects must use the lowercase base32 multibase prefix")
     })?;
     if encoded.is_empty()
         || encoded
             .bytes()
             .any(|byte| !matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
     {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "CID subjects must use canonical lowercase base32 without padding".into(),
+        return Err(invalid_catalog(
+            "CID subjects must use canonical lowercase base32 without padding",
         ));
     }
     let decoded = decode_base32_lower(encoded)?;
     if encode_base32_lower(&decoded) != encoded {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "CID subject is not a canonical base32 round-trip".into(),
+        return Err(invalid_catalog(
+            "CID subject is not a canonical base32 round-trip",
         ));
     }
     Ok(value.to_owned())
@@ -2841,9 +2846,7 @@ fn decode_base32_lower(value: &str) -> Result<Vec<u8>, GatewayComplianceError> {
             b'a'..=b'z' => byte - b'a',
             b'2'..=b'7' => byte - b'2' + 26,
             _ => {
-                return Err(GatewayComplianceError::InvalidCatalog(
-                    "CID subject contains a non-base32 digit".into(),
-                ));
+                return Err(invalid_catalog("CID subject contains a non-base32 digit"));
             }
         };
         accumulator = (accumulator << 5) | u16::from(digit);
@@ -2855,8 +2858,8 @@ fn decode_base32_lower(value: &str) -> Result<Vec<u8>, GatewayComplianceError> {
         }
     }
     if bits != 0 && accumulator != 0 {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "CID subject contains non-zero base32 padding bits".into(),
+        return Err(invalid_catalog(
+            "CID subject contains non-zero base32 padding bits",
         ));
     }
     Ok(output)
@@ -2907,9 +2910,7 @@ fn normalize_subject_url(value: &str) -> Result<String, GatewayComplianceError> 
         || parsed.fragment().is_some()
         || parsed.host_str().is_none()
     {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "URL subject contains forbidden components".into(),
-        ));
+        return Err(invalid_catalog("URL subject contains forbidden components"));
     }
     Ok(parsed.to_string())
 }
@@ -2939,9 +2940,7 @@ fn reject_duplicate_toggle_scope(
     if toggles.windows(2).any(|window| {
         window[0].toggle_id == window[1].toggle_id && window[0].scope == window[1].scope
     }) {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "toggles contains duplicate id/scope pairs".into(),
-        ));
+        return Err(invalid_catalog("toggles contains duplicate id/scope pairs"));
     }
     Ok(())
 }
@@ -3016,8 +3015,8 @@ fn validate_catalog_against_config(
         .checked_add(config.max_catalog_validity_secs)
         .ok_or(GatewayComplianceError::TimeOverflow)?;
     if payload.valid_until_unix > maximum_valid_until {
-        return Err(GatewayComplianceError::InvalidCatalog(
-            "catalog validity exceeds the configured maximum".into(),
+        return Err(invalid_catalog(
+            "catalog validity exceeds the configured maximum",
         ));
     }
     let mut seen = BTreeSet::new();
@@ -3075,9 +3074,7 @@ fn verify_rollback(
             .saturating_add(max_clock_skew_secs)
             < observed_at_unix
     {
-        return Err(GatewayComplianceError::InvalidRollback(
-            "rollback payload is malformed or stale".into(),
-        ));
+        return Err(invalid_rollback("rollback payload is malformed or stale"));
     }
     validate_token(&payload.reason_code, "reason_code")?;
     if authorization.approvals.len() < usize::from(policy.catalog_threshold) {
@@ -3101,14 +3098,10 @@ fn verify_rollback(
     let mut previous: Option<&str> = None;
     for approval in &authorization.approvals {
         if approval.version != GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1 {
-            return Err(GatewayComplianceError::InvalidRollback(
-                "rollback approval version is unsupported".into(),
-            ));
+            return Err(invalid_rollback("rollback approval version is unsupported"));
         }
         if previous.is_some_and(|value| value >= approval.signer_id.as_str()) {
-            return Err(GatewayComplianceError::NonCanonical(
-                "rollback approval order".into(),
-            ));
+            return Err(non_canonical("rollback approval order"));
         }
         let trusted = policy
             .catalog_signer(&approval.signer_id)
@@ -3138,19 +3131,13 @@ fn validate_checkpoint(
     observed_at_unix: u64,
 ) -> Result<(), GatewayComplianceError> {
     if checkpoint.version != GATEWAY_COMPLIANCE_CHECKPOINT_VERSION_V1 {
-        return Err(GatewayComplianceError::InvalidCheckpoint(
-            "unsupported checkpoint version".into(),
-        ));
+        return Err(invalid_checkpoint("unsupported checkpoint version"));
     }
-    let durable_mutation_count =
-        u64::try_from(checkpoint.idempotency_records.len()).map_err(|_| {
-            GatewayComplianceError::InvalidCheckpoint(
-                "checkpoint mutation inventory length overflow".into(),
-            )
-        })?;
+    let durable_mutation_count = u64::try_from(checkpoint.idempotency_records.len())
+        .map_err(|_| invalid_checkpoint("checkpoint mutation inventory length overflow"))?;
     if checkpoint.revision != durable_mutation_count {
-        return Err(GatewayComplianceError::InvalidCheckpoint(
-            "checkpoint revision must equal its durable mutation inventory length".into(),
+        return Err(invalid_checkpoint(
+            "checkpoint revision must equal its durable mutation inventory length",
         ));
     }
     if checkpoint.policy_digest != config.trust_policy.canonical_digest()? {
@@ -3160,8 +3147,8 @@ fn validate_checkpoint(
         || checkpoint.acknowledgements.len() > MAX_GATEWAY_COMPLIANCE_ACKS_V1
         || checkpoint.idempotency_records.len() > MAX_GATEWAY_COMPLIANCE_IDEMPOTENCY_RECORDS_V1
     {
-        return Err(GatewayComplianceError::InvalidCheckpoint(
-            "checkpoint inventory exceeds configured bounds".into(),
+        return Err(invalid_checkpoint(
+            "checkpoint inventory exceeds configured bounds",
         ));
     }
     for catalog in [
@@ -3210,15 +3197,15 @@ fn validate_checkpoint(
                 .flatten()
                 .any(|digest| Some(digest) == chain_head_digest)
             {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "chain head is not one of the retained serving catalogs".into(),
+                return Err(invalid_checkpoint(
+                    "chain head is not one of the retained serving catalogs",
                 ));
             }
             if let Some(previous) = previous {
                 let serving = checkpoint.serving.as_ref().expect("matched Some serving");
                 if serving_digest == previous_serving_digest {
-                    return Err(GatewayComplianceError::InvalidCheckpoint(
-                        "serving and previous_serving catalogs must be distinct".into(),
+                    return Err(invalid_checkpoint(
+                        "serving and previous_serving catalogs must be distinct",
                     ));
                 }
                 let (older, newer) = if serving.payload.sequence < previous.payload.sequence {
@@ -3228,9 +3215,7 @@ fn validate_checkpoint(
                 };
                 if older.payload.sequence.checked_add(1) == Some(newer.payload.sequence) {
                     validate_catalog_transition(Some(older), newer).map_err(|_| {
-                        GatewayComplianceError::InvalidCheckpoint(
-                            "adjacent retained catalogs break predecessor lineage".into(),
-                        )
+                        invalid_checkpoint("adjacent retained catalogs break predecessor lineage")
                     })?;
                 } else if chain_head_digest != serving_digest
                     || older.payload.sequence >= newer.payload.sequence
@@ -3243,8 +3228,8 @@ fn validate_checkpoint(
             }
         }
         _ => {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "chain_head, serving, and previous_serving topology is inconsistent".into(),
+            return Err(invalid_checkpoint(
+                "chain_head, serving, and previous_serving topology is inconsistent",
             ));
         }
     }
@@ -3254,8 +3239,8 @@ fn validate_checkpoint(
         let mut previous_gateway: Option<&str> = None;
         for ack in &checkpoint.acknowledgements {
             if previous_gateway.is_some_and(|value| value >= ack.payload.gateway_id.as_str()) {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "acknowledgements are not strictly ordered".into(),
+                return Err(invalid_checkpoint(
+                    "acknowledgements are not strictly ordered",
                 ));
             }
             ack.verify(
@@ -3267,8 +3252,8 @@ fn validate_checkpoint(
             previous_gateway = Some(&ack.payload.gateway_id);
         }
     } else if !checkpoint.acknowledgements.is_empty() {
-        return Err(GatewayComplianceError::InvalidCheckpoint(
-            "acknowledgements exist without a candidate".into(),
+        return Err(invalid_checkpoint(
+            "acknowledgements exist without a candidate",
         ));
     }
     let mut operation_ids = BTreeSet::new();
@@ -3280,33 +3265,33 @@ fn validate_checkpoint(
             || record.serving_digest.iter().all(|byte| *byte == 0)
             || !operation_ids.insert(record.operation_id)
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "history contains zero digests or duplicate operation ids".into(),
+            return Err(invalid_checkpoint(
+                "history contains zero digests or duplicate operation ids",
             ));
         }
         validate_token(&record.action, "history action")?;
         validate_token(&record.reason_code, "history reason_code")?;
         if record.recorded_at_unix == 0 || record.recorded_at_unix < previous_recorded_at {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "history timestamps must be non-zero and monotonic".into(),
+            return Err(invalid_checkpoint(
+                "history timestamps must be non-zero and monotonic",
             ));
         }
         if record.previous_serving_digest != active_history_digest {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "history serving lineage is discontinuous".into(),
+            return Err(invalid_checkpoint(
+                "history serving lineage is discontinuous",
             ));
         }
         match record.action.as_str() {
             "promotion" => last_promotion_digest = Some(record.serving_digest),
             "rollback" if record.previous_serving_digest.is_some() => {}
             "rollback" => {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "rollback history requires a previous serving digest".into(),
+                return Err(invalid_checkpoint(
+                    "rollback history requires a previous serving digest",
                 ));
             }
             _ => {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "history action must be promotion or rollback".into(),
+                return Err(invalid_checkpoint(
+                    "history action must be promotion or rollback",
                 ));
             }
         }
@@ -3318,8 +3303,8 @@ fn validate_checkpoint(
             || serving_digest.is_some()
             || previous_serving_digest.is_some()
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "serving catalogs require promotion history".into(),
+            return Err(invalid_checkpoint(
+                "serving catalogs require promotion history",
             ));
         }
     } else {
@@ -3328,8 +3313,8 @@ fn validate_checkpoint(
             || last_promotion_digest != chain_head_digest
             || last.previous_serving_digest != previous_serving_digest
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "checkpoint pointers do not match durable history lineage".into(),
+            return Err(invalid_checkpoint(
+                "checkpoint pointers do not match durable history lineage",
             ));
         }
     }
@@ -3360,19 +3345,19 @@ fn validate_checkpoint(
             || record.catalog_digest.iter().all(|byte| *byte == 0)
             || !idempotency_keys.insert(record.key_digest)
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "idempotency records contain zero digests or duplicate keys".into(),
+            return Err(invalid_checkpoint(
+                "idempotency records contain zero digests or duplicate keys",
             ));
         }
         if record.recorded_at_unix == 0 || record.recorded_at_unix < previous_idempotency_timestamp
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "idempotency record timestamps must be non-zero and monotonic".into(),
+            return Err(invalid_checkpoint(
+                "idempotency record timestamps must be non-zero and monotonic",
             ));
         }
         if !known_catalog_digests.contains(&record.catalog_digest) {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "idempotency record references an unknown catalog".into(),
+            return Err(invalid_checkpoint(
+                "idempotency record references an unknown catalog",
             ));
         }
         if let Some(action) = record.operation.history_action() {
@@ -3381,16 +3366,16 @@ fn validate_checkpoint(
                 .iter()
                 .find(|history| history.operation_id == record.key_digest)
             else {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "terminal mutation idempotency record has no matching history".into(),
+                return Err(invalid_checkpoint(
+                    "terminal mutation idempotency record has no matching history",
                 ));
             };
             if history.action != action
                 || history.serving_digest != record.catalog_digest
                 || history.recorded_at_unix != record.recorded_at_unix
             {
-                return Err(GatewayComplianceError::InvalidCheckpoint(
-                    "terminal mutation idempotency record disagrees with history".into(),
+                return Err(invalid_checkpoint(
+                    "terminal mutation idempotency record disagrees with history",
                 ));
             }
         }
@@ -3407,16 +3392,16 @@ fn validate_checkpoint(
             .iter()
             .find(|record| record.key_digest == history.operation_id)
         else {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "history has no matching idempotency record".into(),
+            return Err(invalid_checkpoint(
+                "history has no matching idempotency record",
             ));
         };
         if record.operation != expected_operation
             || record.catalog_digest != history.serving_digest
             || record.recorded_at_unix != history.recorded_at_unix
         {
-            return Err(GatewayComplianceError::InvalidCheckpoint(
-                "history disagrees with its idempotency record".into(),
+            return Err(invalid_checkpoint(
+                "history disagrees with its idempotency record",
             ));
         }
     }
@@ -3447,9 +3432,7 @@ fn decode_checkpoint(
     .map_err(|error| GatewayComplianceError::InvalidCheckpoint(error.to_string()))?;
     let canonical = encode_bounded(&checkpoint, MAX_GATEWAY_COMPLIANCE_CHECKPOINT_BYTES_V1)?;
     if canonical != bytes {
-        return Err(GatewayComplianceError::NonCanonical(
-            "compliance checkpoint encoding".into(),
-        ));
+        return Err(non_canonical("compliance checkpoint encoding"));
     }
     Ok(checkpoint)
 }
@@ -3523,9 +3506,9 @@ fn fetch_feed_bytes(
             if redirect_count == limits.max_redirects {
                 return Err(GatewayComplianceError::TooManyRedirects);
             }
-            let location = response.redirect_location.ok_or_else(|| {
-                GatewayComplianceError::InvalidFeed("redirect lacks Location".into())
-            })?;
+            let location = response
+                .redirect_location
+                .ok_or_else(|| invalid_feed("redirect lacks Location"))?;
             let redirected = current.join(&location).map_err(|error| {
                 GatewayComplianceError::UnsafeUrl(format!("invalid redirect: {error}"))
             })?;
@@ -3948,12 +3931,12 @@ fn encode_bounded<T: norito::NoritoSerialize>(
 }
 
 fn checkpoint_lock_path(path: &Path) -> Result<PathBuf, GatewayComplianceError> {
-    let parent = path.parent().ok_or_else(|| {
-        GatewayComplianceError::Persistence("compliance checkpoint path has no parent".into())
-    })?;
-    let filename = path.file_name().ok_or_else(|| {
-        GatewayComplianceError::Persistence("compliance checkpoint path has no filename".into())
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| persistence_error("compliance checkpoint path has no parent"))?;
+    let filename = path
+        .file_name()
+        .ok_or_else(|| persistence_error("compliance checkpoint path has no filename"))?;
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(filename);
     lock_name.push(".lock");
@@ -3964,9 +3947,9 @@ fn read_checkpoint_snapshot(
     path: &Path,
     max_bytes: usize,
 ) -> Result<GatewayComplianceStoreSnapshot, GatewayComplianceError> {
-    let parent = path.parent().ok_or_else(|| {
-        GatewayComplianceError::Persistence("compliance checkpoint path has no parent".into())
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| persistence_error("compliance checkpoint path has no parent"))?;
     validate_checkpoint_parent(parent)?;
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -4018,8 +4001,8 @@ fn validate_checkpoint_parent(path: &Path) -> Result<(), GatewayComplianceError>
         let metadata = fs::symlink_metadata(path)
             .map_err(|error| persistence_io("inspect checkpoint parent", error))?;
         if metadata.permissions().mode() & 0o022 != 0 {
-            return Err(GatewayComplianceError::Persistence(
-                "checkpoint parent must not be group- or world-writable".into(),
+            return Err(persistence_error(
+                "checkpoint parent must not be group- or world-writable",
             ));
         }
     }
@@ -4034,9 +4017,7 @@ fn validate_existing_directory_chain(path: &Path) -> Result<(), GatewayComplianc
                 current.push(component.as_os_str());
             }
             Component::CurDir | Component::ParentDir => {
-                return Err(GatewayComplianceError::Persistence(
-                    "checkpoint path contains traversal".into(),
-                ));
+                return Err(persistence_error("checkpoint path contains traversal"));
             }
         }
         let metadata = fs::symlink_metadata(&current)
@@ -4055,8 +4036,8 @@ fn validate_checkpoint_file_metadata(
     metadata: &fs::Metadata,
 ) -> Result<(), GatewayComplianceError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() || hard_link_count(metadata) != 1 {
-        return Err(GatewayComplianceError::Persistence(
-            "compliance checkpoint must be a single-link regular non-symlink file".into(),
+        return Err(persistence_error(
+            "compliance checkpoint must be a single-link regular non-symlink file",
         ));
     }
     validate_file_permissions(metadata, "compliance checkpoint")
@@ -4069,8 +4050,8 @@ fn validate_output_file(path: &Path) -> Result<(), GatewayComplianceError> {
                 || !metadata.is_file()
                 || hard_link_count(&metadata) != 1 =>
         {
-            Err(GatewayComplianceError::Persistence(
-                "checkpoint output must be absent or a single-link regular non-symlink file".into(),
+            Err(persistence_error(
+                "checkpoint output must be absent or a single-link regular non-symlink file",
             ))
         }
         Ok(metadata) => validate_file_permissions(&metadata, "checkpoint output"),
@@ -4353,6 +4334,46 @@ pub enum GatewayComplianceError {
     StatePoisoned,
 }
 
+#[cold]
+fn invalid_policy(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidPolicy(message.into())
+}
+
+#[cold]
+fn invalid_catalog(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidCatalog(message.into())
+}
+
+#[cold]
+fn invalid_feed(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidFeed(message.into())
+}
+
+#[cold]
+fn invalid_checkpoint(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidCheckpoint(message.into())
+}
+
+#[cold]
+fn non_canonical(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::NonCanonical(message.into())
+}
+
+#[cold]
+fn invalid_acknowledgement(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidAcknowledgement(message.into())
+}
+
+#[cold]
+fn invalid_rollback(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::InvalidRollback(message.into())
+}
+
+#[cold]
+fn persistence_error(message: &'static str) -> GatewayComplianceError {
+    GatewayComplianceError::Persistence(message.into())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -4371,118 +4392,6 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
 
-    #[derive(Debug, Default)]
-    struct MemoryStore {
-        state: Arc<Mutex<MemoryStoreState>>,
-        fail_next_store: Arc<AtomicBool>,
-        fail_after_store: Arc<AtomicBool>,
-    }
-
-    #[derive(Debug, Default)]
-    struct MemoryStoreState {
-        bytes: Option<Vec<u8>>,
-        leased: bool,
-    }
-
-    #[derive(Debug)]
-    struct MemoryStoreLease {
-        state: Arc<Mutex<MemoryStoreState>>,
-        fail_next_store: Arc<AtomicBool>,
-        fail_after_store: Arc<AtomicBool>,
-    }
-
-    impl Drop for MemoryStoreLease {
-        fn drop(&mut self) {
-            if let Ok(mut state) = self.state.lock() {
-                state.leased = false;
-            }
-        }
-    }
-
-    impl MemoryStore {
-        fn fail_next_store(&self) {
-            self.fail_next_store.store(true, TestAtomicOrdering::SeqCst);
-        }
-
-        fn fail_after_store(&self) {
-            self.fail_after_store
-                .store(true, TestAtomicOrdering::SeqCst);
-        }
-
-        fn durable_bytes(&self) -> Option<Vec<u8>> {
-            self.state.lock().expect("memory store lock").bytes.clone()
-        }
-
-        fn force_store(&self, bytes: Vec<u8>) {
-            self.state.lock().expect("memory store lock").bytes = Some(bytes);
-        }
-    }
-
-    impl GatewayComplianceStore for MemoryStore {
-        fn try_acquire(
-            &self,
-        ) -> Result<Box<dyn GatewayComplianceStoreLease>, GatewayComplianceError> {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| GatewayComplianceError::StatePoisoned)?;
-            if state.leased {
-                return Err(GatewayComplianceError::LeaseHeld);
-            }
-            state.leased = true;
-            drop(state);
-            Ok(Box::new(MemoryStoreLease {
-                state: Arc::clone(&self.state),
-                fail_next_store: Arc::clone(&self.fail_next_store),
-                fail_after_store: Arc::clone(&self.fail_after_store),
-            }))
-        }
-    }
-
-    impl GatewayComplianceStoreLease for MemoryStoreLease {
-        fn load(&self) -> Result<GatewayComplianceStoreSnapshot, GatewayComplianceError> {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| GatewayComplianceError::StatePoisoned)?;
-            Ok(checkpoint_store_snapshot(state.bytes.clone()))
-        }
-
-        fn compare_and_store(
-            &self,
-            expected: GatewayComplianceStoreGeneration,
-            bytes: &[u8],
-        ) -> Result<GatewayComplianceStoreGeneration, GatewayComplianceError> {
-            if bytes.len() > MAX_GATEWAY_COMPLIANCE_CHECKPOINT_BYTES_V1 {
-                return Err(GatewayComplianceError::ResourceLimit {
-                    resource: "compliance checkpoint bytes",
-                    found: bytes.len(),
-                    maximum: MAX_GATEWAY_COMPLIANCE_CHECKPOINT_BYTES_V1,
-                });
-            }
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| GatewayComplianceError::StatePoisoned)?;
-            if checkpoint_store_generation(state.bytes.as_deref()) != expected {
-                return Err(GatewayComplianceError::CheckpointConflict);
-            }
-            if self.fail_next_store.swap(false, TestAtomicOrdering::SeqCst) {
-                return Err(GatewayComplianceError::Persistence(
-                    "injected test store failure".into(),
-                ));
-            }
-            state.bytes = Some(bytes.to_vec());
-            if self
-                .fail_after_store
-                .swap(false, TestAtomicOrdering::SeqCst)
-            {
-                return Err(GatewayComplianceError::CheckpointConflict);
-            }
-            Ok(checkpoint_store_generation(Some(bytes)))
-        }
-    }
-
     fn catalog_keys() -> [SigningKey; 2] {
         [
             SigningKey::from_bytes(&[0x11; 32]),
@@ -4497,6 +4406,13 @@ mod tests {
         ]
     }
 
+    fn trusted_signer(signer_id: &str, key: &SigningKey) -> GatewayComplianceTrustedSignerV1 {
+        GatewayComplianceTrustedSignerV1 {
+            signer_id: signer_id.into(),
+            public_key: key.verifying_key().to_bytes(),
+        }
+    }
+
     fn trust_policy() -> GatewayComplianceTrustPolicyV1 {
         let catalog = catalog_keys();
         let gateways = gateway_keys();
@@ -4504,26 +4420,14 @@ mod tests {
             policy_id: [0xA5; 32],
             catalog_threshold: 2,
             catalog_signers: vec![
-                GatewayComplianceTrustedSignerV1 {
-                    signer_id: "council-a".into(),
-                    public_key: catalog[0].verifying_key().to_bytes(),
-                },
-                GatewayComplianceTrustedSignerV1 {
-                    signer_id: "council-b".into(),
-                    public_key: catalog[1].verifying_key().to_bytes(),
-                },
+                trusted_signer("council-a", &catalog[0]),
+                trusted_signer("council-b", &catalog[1]),
             ],
             revoked_catalog_signer_ids: Vec::new(),
             gateway_ack_threshold: 2,
             gateway_signers: vec![
-                GatewayComplianceTrustedSignerV1 {
-                    signer_id: "gateway-eu".into(),
-                    public_key: gateways[0].verifying_key().to_bytes(),
-                },
-                GatewayComplianceTrustedSignerV1 {
-                    signer_id: "gateway-us".into(),
-                    public_key: gateways[1].verifying_key().to_bytes(),
-                },
+                trusted_signer("gateway-eu", &gateways[0]),
+                trusted_signer("gateway-us", &gateways[1]),
             ],
             revoked_gateway_signer_ids: Vec::new(),
         }
@@ -4653,6 +4557,92 @@ mod tests {
         }
     }
 
+    fn qualified_controller(transport: &QualifiableTransport) -> GatewayComplianceController {
+        GatewayComplianceController::new_with_feed_transport(
+            config(),
+            Arc::new(MemoryStore::default()),
+            transport,
+        )
+        .expect("qualified controller")
+    }
+
+    fn memory_controller() -> (Arc<MemoryStore>, GatewayComplianceController) {
+        let store = Arc::new(MemoryStore::default());
+        let controller = controller_with_store(store.clone());
+        (store, controller)
+    }
+
+    fn controller_with_store(
+        store: Arc<dyn GatewayComplianceStore>,
+    ) -> GatewayComplianceController {
+        GatewayComplianceController::new(config(), store).expect("test controller")
+    }
+
+    fn fresh_controller() -> GatewayComplianceController {
+        controller_with_store(Arc::new(MemoryStore::default()))
+    }
+
+    fn temp_root() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        (temp, root)
+    }
+
+    fn file_store_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        Arc<FileGatewayComplianceStore>,
+    ) {
+        let (temp, root) = temp_root();
+        let path = root.join("checkpoint.to");
+        let store =
+            Arc::new(FileGatewayComplianceStore::new(path.clone()).expect("file checkpoint store"));
+        (temp, root, path, store)
+    }
+
+    fn assert_no_temporary_checkpoint_files(root: &Path, message: &str) {
+        assert!(
+            fs::read_dir(root)
+                .expect("checkpoint directory")
+                .all(|entry| !entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")),
+            "{message}"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum TransportIdentityFault {
+        Provider(&'static str),
+        IncrementRevision,
+        ZeroRevision,
+        FlipPolicyDigest,
+        ZeroPolicyDigest,
+        TestMarked,
+    }
+
+    fn faulted_transport_identity(
+        fault: TransportIdentityFault,
+    ) -> GatewayComplianceFeedTransportIdentityV1 {
+        let mut identity = config()
+            .expected_feed_transport_identity()
+            .expect("expected identity");
+        match fault {
+            TransportIdentityFault::Provider(provider) => {
+                identity.provider_handle = provider.into()
+            }
+            TransportIdentityFault::IncrementRevision => identity.revision += 1,
+            TransportIdentityFault::ZeroRevision => identity.revision = 0,
+            TransportIdentityFault::FlipPolicyDigest => identity.policy_digest[0] ^= 0xFF,
+            TransportIdentityFault::ZeroPolicyDigest => identity.policy_digest = [0; 32],
+            TransportIdentityFault::TestMarked => identity.test_marked = true,
+        }
+        identity
+    }
+
     #[derive(Debug, Default)]
     struct UnexpectedStore {
         acquire_calls: AtomicUsize,
@@ -4663,9 +4653,7 @@ mod tests {
             &self,
         ) -> Result<Box<dyn GatewayComplianceStoreLease>, GatewayComplianceError> {
             self.acquire_calls.fetch_add(1, TestAtomicOrdering::SeqCst);
-            Err(GatewayComplianceError::Persistence(
-                "checkpoint store must not be accessed".into(),
-            ))
+            Err(persistence_error("checkpoint store must not be accessed"))
         }
     }
 
@@ -4714,89 +4702,41 @@ mod tests {
     fn feed_transport_qualification_rejects_bad_providers_before_store_access() {
         let cases = [
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.provider_handle = "sorafs.gateway.compliance.other.v1".into();
-                    identity
-                },
+                TransportIdentityFault::Provider("sorafs.gateway.compliance.other.v1"),
                 GatewayComplianceError::FeedTransportSubstituted,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.revision += 1;
-                    identity
-                },
+                TransportIdentityFault::IncrementRevision,
                 GatewayComplianceError::FeedTransportStale,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.policy_digest[0] ^= 0xFF;
-                    identity
-                },
+                TransportIdentityFault::FlipPolicyDigest,
                 GatewayComplianceError::FeedTransportSubstituted,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.test_marked = true;
-                    identity
-                },
+                TransportIdentityFault::TestMarked,
                 GatewayComplianceError::FeedTransportTestMarked,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.provider_handle = "sorafs.gateway.compliance.feed-dummy.v1".into();
-                    identity
-                },
+                TransportIdentityFault::Provider("sorafs.gateway.compliance.feed-dummy.v1"),
                 GatewayComplianceError::FeedTransportTestMarked,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.provider_handle = "sorafs gateway compliance feed".into();
-                    identity
-                },
+                TransportIdentityFault::Provider("sorafs gateway compliance feed"),
                 GatewayComplianceError::FeedTransportUnqualified,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.revision = 0;
-                    identity
-                },
+                TransportIdentityFault::ZeroRevision,
                 GatewayComplianceError::FeedTransportStale,
             ),
             (
-                {
-                    let mut identity = config()
-                        .expected_feed_transport_identity()
-                        .expect("expected identity");
-                    identity.policy_digest = [0; 32];
-                    identity
-                },
+                TransportIdentityFault::ZeroPolicyDigest,
                 GatewayComplianceError::FeedTransportUnqualified,
             ),
         ];
 
-        for (identity, expected_error) in cases {
-            let transport = QualifiableTransport::new(identity);
+        for (fault, expected_error) in cases {
+            let transport = QualifiableTransport::new(faulted_transport_identity(fault));
             let store = Arc::new(UnexpectedStore::default());
             let error = GatewayComplianceController::new_with_feed_transport(
                 config(),
@@ -4847,8 +4787,8 @@ mod tests {
 
     #[test]
     fn feed_transport_operation_diagnostics_are_redacted() {
-        let error = redact_feed_transport_operation_error(GatewayComplianceError::InvalidFeed(
-            "PRIVATE provider credential diagnostic".into(),
+        let error = redact_feed_transport_operation_error(invalid_feed(
+            "PRIVATE provider credential diagnostic",
         ));
         assert!(matches!(
             &error,
@@ -4893,12 +4833,7 @@ mod tests {
     #[test]
     fn feed_transport_identity_is_revalidated_before_each_network_use() {
         let transport = QualifiableTransport::expected();
-        let controller = GatewayComplianceController::new_with_feed_transport(
-            config(),
-            Arc::new(MemoryStore::default()),
-            &transport,
-        )
-        .expect("qualified controller");
+        let controller = qualified_controller(&transport);
         assert_eq!(
             transport
                 .qualification_calls
@@ -4935,12 +4870,7 @@ mod tests {
             (true, GatewayComplianceError::FeedTransportSubstituted),
         ] {
             let transport = QualifiableTransport::expected();
-            let controller = GatewayComplianceController::new_with_feed_transport(
-                config(),
-                Arc::new(MemoryStore::default()),
-                &transport,
-            )
-            .expect("qualified controller");
+            let controller = qualified_controller(&transport);
             if drift_policy {
                 transport
                     .drift_policy_on_fetch
@@ -4976,12 +4906,7 @@ mod tests {
     #[test]
     fn feed_transport_drift_during_dns_discards_addresses_before_http() {
         let transport = QualifiableTransport::expected();
-        let controller = GatewayComplianceController::new_with_feed_transport(
-            config(),
-            Arc::new(MemoryStore::default()),
-            &transport,
-        )
-        .expect("qualified controller");
+        let controller = qualified_controller(&transport);
         transport
             .drift_revision_on_resolve
             .store(true, TestAtomicOrdering::SeqCst);
@@ -5003,9 +4928,7 @@ mod tests {
     #[test]
     fn unbound_controller_cannot_reach_a_feed_transport() {
         let transport = QualifiableTransport::expected();
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller core");
+        let controller = fresh_controller();
         assert!(matches!(
             controller.fetch_feed("baseline", &transport),
             Err(GatewayComplianceError::FeedTransportNotQualified)
@@ -5065,24 +4988,28 @@ mod tests {
         }
     }
 
+    fn catalog_approvals(digest: &[u8; 32]) -> Vec<GatewayComplianceCatalogApprovalV1> {
+        let keys = catalog_keys();
+        vec![
+            GatewayComplianceCatalogApprovalV1 {
+                version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
+                signer_id: "council-a".into(),
+                signature: keys[0].sign(digest).to_bytes(),
+            },
+            GatewayComplianceCatalogApprovalV1 {
+                version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
+                signer_id: "council-b".into(),
+                signature: keys[1].sign(digest).to_bytes(),
+            },
+        ]
+    }
+
     fn sign_catalog(payload: GatewayComplianceCatalogPayloadV1) -> GatewayComplianceCatalogV1 {
         let payload = payload.normalize().expect("normalize catalog");
         let digest = payload.signing_digest().expect("catalog signing digest");
-        let keys = catalog_keys();
         GatewayComplianceCatalogV1 {
             payload,
-            approvals: vec![
-                GatewayComplianceCatalogApprovalV1 {
-                    version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
-                    signer_id: "council-a".into(),
-                    signature: keys[0].sign(&digest).to_bytes(),
-                },
-                GatewayComplianceCatalogApprovalV1 {
-                    version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
-                    signer_id: "council-b".into(),
-                    signature: keys[1].sign(&digest).to_bytes(),
-                },
-            ],
+            approvals: catalog_approvals(&digest),
         }
     }
 
@@ -5145,21 +5072,9 @@ mod tests {
             MAX_GATEWAY_COMPLIANCE_CATALOG_BYTES_V1,
         )
         .expect("rollback digest");
-        let keys = catalog_keys();
         GatewayComplianceRollbackV1 {
             payload,
-            approvals: vec![
-                GatewayComplianceCatalogApprovalV1 {
-                    version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
-                    signer_id: "council-a".into(),
-                    signature: keys[0].sign(&digest).to_bytes(),
-                },
-                GatewayComplianceCatalogApprovalV1 {
-                    version: GATEWAY_COMPLIANCE_APPROVAL_VERSION_V1,
-                    signer_id: "council-b".into(),
-                    signature: keys[1].sign(&digest).to_bytes(),
-                },
-            ],
+            approvals: catalog_approvals(&digest),
         }
     }
 
@@ -5205,9 +5120,7 @@ mod tests {
 
     #[test]
     fn threshold_promotion_is_durable_and_predecessor_bound() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let first = sign_catalog(payload(1, None));
         let first_digest = controller
             .stage_catalog(first.clone(), NOW + 5, mutation_binding(1))
@@ -5241,8 +5154,7 @@ mod tests {
 
         assert_eq!(controller.checkpoint().expect("checkpoint").revision, 4);
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover checkpoint");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .checkpoint()
@@ -5264,9 +5176,7 @@ mod tests {
 
     #[test]
     fn exact_mutation_replays_survive_promotion_expiry_and_restart() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         let stage_binding = indexed_mutation_binding(1);
         let first_ack_binding = indexed_mutation_binding(2);
@@ -5290,8 +5200,7 @@ mod tests {
         assert_eq!(controller.checkpoint().expect("checkpoint").revision, 4);
 
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover checkpoint");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .stage_catalog(catalog, NOW + 7_200, stage_binding)
@@ -5322,9 +5231,7 @@ mod tests {
 
     #[test]
     fn new_keys_for_identical_stage_and_acknowledgement_commit_distinct_replay_records() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         let first = controller
             .stage_catalog(catalog.clone(), NOW + 5, indexed_mutation_binding(1))
@@ -5351,8 +5258,7 @@ mod tests {
         assert_eq!(checkpoint.idempotency_records.len(), 4);
         assert_eq!(checkpoint.revision, 4);
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover checkpoint");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .checkpoint()
@@ -5365,9 +5271,7 @@ mod tests {
 
     #[test]
     fn idempotency_key_substitution_and_cross_action_reuse_fail_closed() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let catalog = sign_catalog(payload(1, None));
         let binding = indexed_mutation_binding(1);
         let staged = controller
@@ -5401,9 +5305,7 @@ mod tests {
 
     #[test]
     fn promotion_expectation_failure_does_not_consume_the_operation_key() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let catalog = sign_catalog(payload(1, None));
         let digest = controller
             .stage_catalog(catalog, NOW + 5, indexed_mutation_binding(1))
@@ -5434,9 +5336,7 @@ mod tests {
 
     #[test]
     fn crash_before_durable_replace_commits_neither_state_nor_replay_binding() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         let binding = indexed_mutation_binding(1);
         store.fail_next_store();
@@ -5463,24 +5363,20 @@ mod tests {
     #[test]
     fn memory_store_allows_one_controller_lease_until_drop() {
         let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("first controller");
+        let controller = controller_with_store(store.clone());
         assert!(matches!(
             GatewayComplianceController::new(config(), store.clone()),
             Err(GatewayComplianceError::LeaseHeld)
         ));
 
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("lease after controller drop");
+        let recovered = controller_with_store(store);
         assert_eq!(recovered.checkpoint().expect("checkpoint").revision, 0);
     }
 
     #[test]
     fn stale_generation_fences_controller_without_overwriting_durable_bytes() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         controller
             .stage_catalog(catalog.clone(), NOW + 5, indexed_mutation_binding(1))
@@ -5501,9 +5397,7 @@ mod tests {
 
     #[test]
     fn crash_after_durable_replace_recovers_exactly_once_and_fences_old_controller() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         let binding = indexed_mutation_binding(1);
         let catalog_digest = catalog.payload.catalog_digest().expect("catalog digest");
@@ -5527,8 +5421,7 @@ mod tests {
         assert_eq!(durable.idempotency_records.len(), 1);
 
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover durable replacement");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .stage_catalog(catalog, NOW + 7_200, binding)
@@ -5543,9 +5436,7 @@ mod tests {
 
     #[test]
     fn full_idempotency_registry_replays_known_keys_and_rejects_new_keys() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let catalog = sign_catalog(payload(1, None));
         let digest = controller
             .stage_catalog(catalog.clone(), NOW + 5, indexed_mutation_binding(1))
@@ -5573,8 +5464,7 @@ mod tests {
         drop(controller);
         store.force_store(bytes);
 
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover full registry");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .stage_catalog(catalog.clone(), NOW + 7_200, indexed_mutation_binding(1),)
@@ -5608,9 +5498,7 @@ mod tests {
 
     #[test]
     fn checkpoint_rejects_duplicate_idempotency_keys() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         controller
             .stage_catalog(
                 sign_catalog(payload(1, None)),
@@ -5638,9 +5526,7 @@ mod tests {
 
     #[test]
     fn checkpoint_rejects_revision_rollback_and_truncated_bytes_on_restart() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         controller
             .stage_catalog(
                 sign_catalog(payload(1, None)),
@@ -5688,9 +5574,7 @@ mod tests {
 
     #[test]
     fn catalog_rejects_stale_and_future_source_anchors() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
 
         let mut stale = payload(1, None);
         stale.source_anchors[0].generated_at_unix = NOW - 3_601;
@@ -5720,9 +5604,7 @@ mod tests {
 
     #[test]
     fn serving_rejects_zero_rolled_back_and_expired_clocks() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         promote(&controller, sign_catalog(payload(1, None)));
         for observed_at_unix in [0, NOW - 301, NOW + 3_600] {
             assert!(matches!(
@@ -5738,9 +5620,7 @@ mod tests {
 
     #[test]
     fn promotion_revalidates_acknowledgement_freshness() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let digest = controller
             .stage_catalog(sign_catalog(payload(1, None)), NOW + 5, mutation_binding(1))
             .expect("stage")
@@ -5769,9 +5649,7 @@ mod tests {
 
     #[test]
     fn every_mutation_rejects_clock_rollback_before_state_change() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let first_digest = controller
             .stage_catalog(sign_catalog(payload(1, None)), NOW + 5, mutation_binding(1))
             .expect("stage first")
@@ -5875,9 +5753,7 @@ mod tests {
 
     #[test]
     fn serving_evaluation_fails_closed_without_a_promoted_catalog() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         assert!(matches!(
             controller.evaluate_serving(
                 GatewayComplianceSubjectKindV1::ManifestDigest,
@@ -5916,9 +5792,7 @@ mod tests {
 
     #[test]
     fn serving_precedence_spans_global_region_and_gateway_scopes() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let mut candidate = payload(1, None);
         candidate
             .baseline_rules
@@ -6006,9 +5880,7 @@ mod tests {
 
     #[test]
     fn hold_then_appeal_then_baseline_precedence_is_deterministic() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (_store, controller) = memory_controller();
         let mut candidate = payload(1, None);
         for (id, byte) in [
             ("held", 1_u8),
@@ -6100,9 +5972,7 @@ mod tests {
 
     #[test]
     fn threshold_rollback_changes_serving_pointer_but_preserves_chain_head() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         let first = sign_catalog(payload(1, None));
         let first_digest = promote(&controller, first);
         let second = sign_catalog(payload(2, Some(first_digest)));
@@ -6181,8 +6051,7 @@ mod tests {
         );
         let revision = controller.checkpoint().expect("checkpoint").revision;
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("recover rollback state");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .rollback(&rollback, NOW + 7_200, mutation_binding(0xC1))
@@ -6200,9 +6069,7 @@ mod tests {
 
     #[test]
     fn rollback_rejects_an_expired_last_known_good_catalog() {
-        let controller =
-            GatewayComplianceController::new(config(), Arc::new(MemoryStore::default()))
-                .expect("controller");
+        let controller = fresh_controller();
         let mut first = payload(1, None);
         first.valid_until_unix = NOW + 100;
         let first_digest = promote(&controller, sign_catalog(first));
@@ -6236,9 +6103,7 @@ mod tests {
 
     #[test]
     fn checkpoint_rejects_pointer_and_history_lineage_substitution() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         promote(&controller, sign_catalog(payload(1, None)));
 
         let mut checkpoint = controller.checkpoint().expect("checkpoint");
@@ -6255,9 +6120,7 @@ mod tests {
 
     #[test]
     fn checkpoint_rejects_terminal_history_without_exact_replay_record() {
-        let store = Arc::new(MemoryStore::default());
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (store, controller) = memory_controller();
         promote(&controller, sign_catalog(payload(1, None)));
 
         let mut checkpoint = controller.checkpoint().expect("checkpoint");
@@ -6301,7 +6164,7 @@ mod tests {
                 .lock()
                 .expect("resolution lock")
                 .pop_front()
-                .ok_or_else(|| GatewayComplianceError::InvalidFeed("missing DNS script".into()))
+                .ok_or_else(|| invalid_feed("missing DNS script"))
         }
 
         fn fetch(
@@ -6407,13 +6270,8 @@ mod tests {
 
     #[test]
     fn file_store_lease_restart_and_exact_replay_are_durable() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
-        let path = root.join("checkpoint.to");
-        let store =
-            Arc::new(FileGatewayComplianceStore::new(path.clone()).expect("file checkpoint store"));
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("first controller");
+        let (_temp, root, path, store) = file_store_fixture();
+        let controller = controller_with_store(store.clone());
         assert!(matches!(
             GatewayComplianceController::new(config(), store.clone()),
             Err(GatewayComplianceError::LeaseHeld)
@@ -6428,20 +6286,13 @@ mod tests {
         let target_metadata = fs::symlink_metadata(&path).expect("checkpoint metadata");
         assert!(target_metadata.is_file());
         assert_eq!(hard_link_count(&target_metadata), 1);
-        assert!(
-            fs::read_dir(&root)
-                .expect("checkpoint directory")
-                .all(|entry| !entry
-                    .expect("directory entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".tmp-")),
-            "same-directory temporary files must not survive a successful replacement"
+        assert_no_temporary_checkpoint_files(
+            &root,
+            "same-directory temporary files must not survive a successful replacement",
         );
 
         drop(controller);
-        let recovered =
-            GatewayComplianceController::new(config(), store).expect("restart controller");
+        let recovered = controller_with_store(store);
         assert_eq!(
             recovered
                 .stage_catalog(catalog, NOW + 7_200, binding)
@@ -6453,12 +6304,8 @@ mod tests {
 
     #[test]
     fn file_store_exact_byte_cas_fences_stale_controller() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
-        let path = root.join("checkpoint.to");
-        let store =
-            Arc::new(FileGatewayComplianceStore::new(path.clone()).expect("file checkpoint store"));
-        let controller = GatewayComplianceController::new(config(), store).expect("controller");
+        let (_temp, _root, path, store) = file_store_fixture();
+        let controller = controller_with_store(store);
         let catalog = sign_catalog(payload(1, None));
         controller
             .stage_catalog(catalog.clone(), NOW + 5, indexed_mutation_binding(1))
@@ -6479,13 +6326,8 @@ mod tests {
 
     #[test]
     fn file_store_rechecks_generation_immediately_before_persist() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
-        let path = root.join("checkpoint.to");
-        let store =
-            Arc::new(FileGatewayComplianceStore::new(path.clone()).expect("file checkpoint store"));
-        let controller =
-            GatewayComplianceController::new(config(), store.clone()).expect("controller");
+        let (_temp, root, path, store) = file_store_fixture();
+        let controller = controller_with_store(store.clone());
         let catalog = sign_catalog(payload(1, None));
         controller
             .stage_catalog(catalog.clone(), NOW + 5, indexed_mutation_binding(1))
@@ -6505,23 +6347,16 @@ mod tests {
             fs::read(&path).expect("replacement must not be overwritten"),
             replacement
         );
-        assert!(
-            fs::read_dir(&root)
-                .expect("checkpoint directory")
-                .all(|entry| !entry
-                    .expect("directory entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".tmp-")),
-            "prepared temporary file must be removed after a generation conflict"
+        assert_no_temporary_checkpoint_files(
+            &root,
+            "prepared temporary file must be removed after a generation conflict",
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn file_store_rejects_hardlinked_checkpoint() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let (_temp, root) = temp_root();
         let path = root.join("checkpoint.to");
         let alias = root.join("checkpoint.alias");
         fs::write(&path, b"seed").expect("seed checkpoint");
@@ -6541,8 +6376,7 @@ mod tests {
     fn file_store_rejects_group_or_world_writable_parent() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let (_temp, root) = temp_root();
         let unsafe_parent = root.join("unsafe");
         fs::create_dir(&unsafe_parent).expect("unsafe checkpoint directory");
         fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o777))
@@ -6558,8 +6392,7 @@ mod tests {
     fn file_store_rejects_symlink_lease_file() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let (_temp, root) = temp_root();
         let path = root.join("checkpoint.to");
         let lock_path = checkpoint_lock_path(&path).expect("checkpoint lock path");
         let target = root.join("lease-target");
@@ -6578,8 +6411,7 @@ mod tests {
     fn file_store_rejects_symlink_checkpoint() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let (_temp, root) = temp_root();
         let target = root.join("real.to");
         fs::write(&target, b"old").expect("seed target");
         let link = root.join("checkpoint.to");

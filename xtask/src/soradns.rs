@@ -2970,6 +2970,111 @@ mod tests {
 
     use super::*;
 
+    fn binding_manifest(root_cid: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempdir().expect("tempdir");
+        let manifest_path = temp.path().join("manifest.json");
+        let manifest = serde_json::json!({ "root_cid": root_cid });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
+        (temp, manifest_path)
+    }
+
+    fn binding_options(
+        manifest_path: PathBuf,
+        alias: &str,
+        hostname: &str,
+    ) -> BindingTemplateOptions {
+        BindingTemplateOptions {
+            manifest_path,
+            alias: alias.to_string(),
+            hostname: hostname.to_string(),
+            route_label: None,
+            proof_status: None,
+            csp_template: None,
+            permissions_template: None,
+            hsts_template: None,
+            include_csp: true,
+            include_permissions: true,
+            include_hsts: true,
+            generated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn gar_options(name: &str, manifest_cid: &str, manifest_digest: &str) -> GarTemplateOptions {
+        GarTemplateOptions {
+            name: name.to_string(),
+            pretty_suffix: default_pretty_gateway_suffix(),
+            manifest_cid: manifest_cid.to_string(),
+            manifest_digest: Some(manifest_digest.to_string()),
+            csp_template: None,
+            hsts_template: None,
+            permissions_template: None,
+            valid_from_epoch: 0,
+            valid_until_epoch: None,
+            telemetry_labels: Vec::new(),
+        }
+    }
+
+    fn gateway_binding_payload(
+        content_cid: &str,
+        proof_manifest: &str,
+        route_binding: &str,
+    ) -> SerdeJsonValue {
+        let proof_payload = serde_json::json!({
+            "alias": "docs.sora",
+            "manifest": proof_manifest
+        });
+        let proof_header = BASE64_STANDARD.encode(serde_json::to_vec(&proof_payload).unwrap());
+        serde_json::json!({
+            "alias": "docs.sora",
+            "hostname": "docs.sora.link",
+            "contentCid": content_cid,
+            "proofStatus": "ok",
+            "generatedAt": "2026-01-02T03:04:05Z",
+            "headers": {
+                "Sora-Name": "docs.sora",
+                "Sora-Content-CID": content_cid,
+                "Sora-Proof": proof_header,
+                "Sora-Proof-Status": "ok",
+                "Sora-Route-Binding": route_binding,
+                "Content-Security-Policy": DEFAULT_CSP_TEMPLATE,
+                "Permissions-Policy": DEFAULT_PERMISSIONS_POLICY,
+                "Strict-Transport-Security": DEFAULT_HSTS_TEMPLATE,
+            }
+        })
+    }
+
+    fn write_pretty_json(path: &Path, payload: &SerdeJsonValue, expectation: &str) {
+        fs::write(
+            path,
+            serde_json::to_vec_pretty(payload).expect("serialize binding"),
+        )
+        .expect(expectation);
+    }
+
+    fn json_fixture(
+        payload: &SerdeJsonValue,
+        pretty: bool,
+        expectation: &str,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("gar.json");
+        let bytes = if pretty {
+            serde_json::to_vec_pretty(payload).unwrap()
+        } else {
+            serde_json::to_vec(payload).unwrap()
+        };
+        fs::write(&path, bytes).expect(expectation);
+        (temp, path)
+    }
+
+    fn docs_gar_verify_options() -> GarVerifyOptions {
+        GarVerifyOptions {
+            name: "docs.sora".to_string(),
+            pretty_suffix: default_pretty_gateway_suffix(),
+            ..GarVerifyOptions::default()
+        }
+    }
+
     #[test]
     fn derives_host_summaries_with_normalisation() {
         let names = vec!["example.sora".to_string(), "Example.Dao.Sora".to_string()];
@@ -3027,8 +3132,6 @@ mod tests {
         let summaries = derive_host_summaries(&names).expect("derivation succeeds");
         let summary = &summaries[0];
 
-        let temp = tempdir().expect("tempdir");
-        let file = temp.path().join("gar.json");
         let payload = serde_json::json!({
             "docs.sora": [
                 summary.canonical_host,
@@ -3036,7 +3139,7 @@ mod tests {
                 summary.pretty_host
             ]
         });
-        fs::write(&file, serde_json::to_vec(&payload).unwrap()).expect("write file");
+        let (_temp, file) = json_fixture(&payload, false, "write file");
 
         verify_host_patterns(&summaries, &[file]).expect("verification succeeds");
     }
@@ -3046,8 +3149,6 @@ mod tests {
         let names = vec!["docs.sora".to_string()];
         let summaries = derive_host_summaries(&names).expect("derivation succeeds");
         let summary = &summaries[0];
-        let temp = tempdir().expect("tempdir");
-        let file = temp.path().join("gar.json");
         let payload = serde_json::json!([
             {
                 "name": "docs.sora",
@@ -3057,7 +3158,7 @@ mod tests {
                 ]
             }
         ]);
-        fs::write(&file, serde_json::to_vec(&payload).unwrap()).expect("write file");
+        let (_temp, file) = json_fixture(&payload, false, "write file");
 
         let error =
             verify_host_patterns(&summaries, &[file]).expect_err("verification should fail");
@@ -3090,27 +3191,10 @@ mod tests {
 
     #[test]
     fn binding_template_emits_payload_and_headers() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest = serde_json::json!({
-            "root_cid": [1, 2, 3, 4],
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
-
-        let options = BindingTemplateOptions {
-            manifest_path: manifest_path.clone(),
-            alias: "docs.sora".to_string(),
-            hostname: "docs.sora.link".to_string(),
-            route_label: Some("production".to_string()),
-            proof_status: Some("ok".to_string()),
-            csp_template: None,
-            permissions_template: None,
-            hsts_template: None,
-            include_csp: true,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at: OffsetDateTime::UNIX_EPOCH,
-        };
+        let (_temp, manifest_path) = binding_manifest(&[1, 2, 3, 4]);
+        let mut options = binding_options(manifest_path, "docs.sora", "docs.sora.link");
+        options.route_label = Some("production".to_string());
+        options.proof_status = Some("ok".to_string());
         let render = build_binding_template(&options).expect("template");
         let payload = render
             .payload
@@ -3134,30 +3218,11 @@ mod tests {
 
     #[test]
     fn binding_template_populates_default_headers() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        fs::write(
-            &manifest_path,
-            serde_json::json!({ "root_cid": [0_u8, 1, 2, 3] }).to_string(),
-        )
-        .expect("write manifest");
-
+        let (_temp, manifest_path) = binding_manifest(&[0_u8, 1, 2, 3]);
         let generated_at = OffsetDateTime::UNIX_EPOCH;
         let hostname = "portal.gw.sora.name";
-        let options = BindingTemplateOptions {
-            manifest_path: manifest_path.clone(),
-            alias: "portal.sora".to_string(),
-            hostname: hostname.to_string(),
-            route_label: Some("preview".to_string()),
-            proof_status: None,
-            csp_template: None,
-            permissions_template: None,
-            hsts_template: None,
-            include_csp: true,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at,
-        };
+        let mut options = binding_options(manifest_path, "portal.sora", hostname);
+        options.route_label = Some("preview".to_string());
 
         let render = build_binding_template(&options).expect("template render");
         let payload = render.payload.as_object().expect("json payload");
@@ -3190,23 +3255,19 @@ mod tests {
     #[test]
     fn gar_template_normalizes_labels_and_digest() {
         let manifest_digest = "ABCDEF12".repeat(8);
-        let options = GarTemplateOptions {
-            name: "Docs.Sora".to_string(),
-            pretty_suffix: default_pretty_gateway_suffix(),
-            manifest_cid: "bafybeigdyrzt2vx7demoexamplecid".to_string(),
-            manifest_digest: Some(manifest_digest.clone()),
-            csp_template: None,
-            hsts_template: None,
-            permissions_template: None,
-            valid_from_epoch: 1_735_771_200,
-            valid_until_epoch: Some(1_735_771_800),
-            telemetry_labels: vec![
-                "  ops  ".to_string(),
-                "".to_string(),
-                "DG-3".to_string(),
-                "ops".to_string(),
-            ],
-        };
+        let mut options = gar_options(
+            "Docs.Sora",
+            "bafybeigdyrzt2vx7demoexamplecid",
+            &manifest_digest,
+        );
+        options.valid_from_epoch = 1_735_771_200;
+        options.valid_until_epoch = Some(1_735_771_800);
+        options.telemetry_labels = vec![
+            "  ops  ".to_string(),
+            "".to_string(),
+            "DG-3".to_string(),
+            "ops".to_string(),
+        ];
         let payload = build_gar_template(&options).expect("gar payload");
         let labels = payload
             .get("telemetry_labels")
@@ -3262,27 +3323,8 @@ mod tests {
 
     #[test]
     fn binding_template_rejects_empty_alias() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest = serde_json::json!({
-            "root_cid": [1, 2, 3],
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
-
-        let options = BindingTemplateOptions {
-            manifest_path,
-            alias: " ".to_string(),
-            hostname: "docs.sora.link".to_string(),
-            route_label: None,
-            proof_status: None,
-            csp_template: None,
-            permissions_template: None,
-            hsts_template: None,
-            include_csp: true,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at: OffsetDateTime::UNIX_EPOCH,
-        };
+        let (_temp, manifest_path) = binding_manifest(&[1, 2, 3]);
+        let options = binding_options(manifest_path, " ", "docs.sora.link");
         let err = build_binding_template(&options).expect_err("alias missing");
         match err {
             BindingTemplateError::MissingAlias => {}
@@ -3292,27 +3334,11 @@ mod tests {
 
     #[test]
     fn binding_template_custom_headers_replace_defaults() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest = serde_json::json!({
-            "root_cid": [5, 6, 7, 8],
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
-
-        let options = BindingTemplateOptions {
-            manifest_path,
-            alias: "docs.sora".to_string(),
-            hostname: "docs.sora.link".to_string(),
-            route_label: None,
-            proof_status: None,
-            csp_template: Some("default-src 'self' sorafs://;".to_string()),
-            permissions_template: Some("geolocation=(self)".to_string()),
-            hsts_template: Some("max-age=123; preload".to_string()),
-            include_csp: true,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at: OffsetDateTime::UNIX_EPOCH,
-        };
+        let (_temp, manifest_path) = binding_manifest(&[5, 6, 7, 8]);
+        let mut options = binding_options(manifest_path, "docs.sora", "docs.sora.link");
+        options.csp_template = Some("default-src 'self' sorafs://;".to_string());
+        options.permissions_template = Some("geolocation=(self)".to_string());
+        options.hsts_template = Some("max-age=123; preload".to_string());
         let render = build_binding_template(&options).expect("template");
         let headers = render.payload["headers"].as_object().expect("headers map");
         assert_eq!(
@@ -3337,26 +3363,8 @@ mod tests {
 
     #[test]
     fn verify_gateway_binding_reports_canonical_label() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest = serde_json::json!({
-            "root_cid": [9, 10, 11, 12],
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
-        let options = BindingTemplateOptions {
-            manifest_path,
-            alias: "docs.sora".to_string(),
-            hostname: "docs.sora.link".to_string(),
-            route_label: None,
-            proof_status: None,
-            csp_template: None,
-            permissions_template: None,
-            hsts_template: None,
-            include_csp: true,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at: OffsetDateTime::UNIX_EPOCH,
-        };
+        let (temp, manifest_path) = binding_manifest(&[9, 10, 11, 12]);
+        let options = binding_options(manifest_path, "docs.sora", "docs.sora.link");
         let render = build_binding_template(&options).expect("template");
         let binding_path = temp.path().join("binding.json");
         fs::write(&binding_path, serde_json::to_vec(&render.payload).unwrap())
@@ -3370,27 +3378,10 @@ mod tests {
 
     #[test]
     fn binding_template_rejects_disabled_header_override() {
-        let temp = tempdir().expect("tempdir");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest = serde_json::json!({
-            "root_cid": [9, 10, 11],
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
-
-        let options = BindingTemplateOptions {
-            manifest_path,
-            alias: "docs.sora".to_string(),
-            hostname: "docs.sora.link".to_string(),
-            route_label: None,
-            proof_status: None,
-            csp_template: Some("default-src 'none'".to_string()),
-            permissions_template: None,
-            hsts_template: None,
-            include_csp: false,
-            include_permissions: true,
-            include_hsts: true,
-            generated_at: OffsetDateTime::UNIX_EPOCH,
-        };
+        let (_temp, manifest_path) = binding_manifest(&[9, 10, 11]);
+        let mut options = binding_options(manifest_path, "docs.sora", "docs.sora.link");
+        options.csp_template = Some("default-src 'none'".to_string());
+        options.include_csp = false;
         let err = build_binding_template(&options).expect_err("override should fail");
         match err {
             BindingTemplateError::HeaderOverrideDisabled { header } => {
@@ -3402,20 +3393,14 @@ mod tests {
 
     #[test]
     fn gar_template_includes_defaults() {
-        let options = GarTemplateOptions {
-            name: "Docs.Sora".to_string(),
-            pretty_suffix: default_pretty_gateway_suffix(),
-            manifest_cid: "bafybeigdyrzt".to_string(),
-            manifest_digest: Some(
-                "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".to_string(),
-            ),
-            csp_template: None,
-            hsts_template: None,
-            permissions_template: None,
-            valid_from_epoch: 1_700_000_000,
-            valid_until_epoch: Some(1_800_000_000),
-            telemetry_labels: vec!["dg-3".to_string(), " rollout ".to_string()],
-        };
+        let mut options = gar_options(
+            "Docs.Sora",
+            "bafybeigdyrzt",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+        );
+        options.valid_from_epoch = 1_700_000_000;
+        options.valid_until_epoch = Some(1_800_000_000);
+        options.telemetry_labels = vec!["dg-3".to_string(), " rollout ".to_string()];
         let template = build_gar_template(&options).expect("template");
         let obj = template
             .as_object()
@@ -3462,18 +3447,14 @@ mod tests {
 
     #[test]
     fn gar_template_respects_overrides_and_patterns() {
-        let options = GarTemplateOptions {
-            name: "Portal.Sora".to_string(),
-            pretty_suffix: default_pretty_gateway_suffix(),
-            manifest_cid: "bafyportalmanifest".to_string(),
-            manifest_digest: Some("FF".repeat(32)),
-            csp_template: Some("default-src 'self' sorafs://".to_string()),
-            hsts_template: Some("max-age=42; preload".to_string()),
-            permissions_template: Some("microphone=()".to_string()),
-            valid_from_epoch: 1_700_000_000,
-            valid_until_epoch: Some(1_700_003_600),
-            telemetry_labels: vec!["alpha".to_string(), "beta".to_string(), "alpha".to_string()],
-        };
+        let mut options = gar_options("Portal.Sora", "bafyportalmanifest", &"FF".repeat(32));
+        options.csp_template = Some("default-src 'self' sorafs://".to_string());
+        options.hsts_template = Some("max-age=42; preload".to_string());
+        options.permissions_template = Some("microphone=()".to_string());
+        options.valid_from_epoch = 1_700_000_000;
+        options.valid_until_epoch = Some(1_700_003_600);
+        options.telemetry_labels =
+            vec!["alpha".to_string(), "beta".to_string(), "alpha".to_string()];
         let template = build_gar_template(&options).expect("template");
         let obj = template
             .as_object()
@@ -3522,18 +3503,7 @@ mod tests {
 
     #[test]
     fn gar_template_rejects_invalid_digest() {
-        let options = GarTemplateOptions {
-            name: "docs.sora".to_string(),
-            pretty_suffix: default_pretty_gateway_suffix(),
-            manifest_cid: "bafybeigdyrzt".to_string(),
-            manifest_digest: Some("bad-digest".to_string()),
-            csp_template: None,
-            hsts_template: None,
-            permissions_template: None,
-            valid_from_epoch: 0,
-            valid_until_epoch: None,
-            telemetry_labels: Vec::new(),
-        };
+        let options = gar_options("docs.sora", "bafybeigdyrzt", "bad-digest");
         let err = build_gar_template(&options).expect_err("should fail");
         matches!(err, GarTemplateError::InvalidManifestDigest);
     }
@@ -3564,21 +3534,12 @@ mod tests {
             "telemetry_labels": ["dg-3", "docs-portal"],
             "rpt_digest": serde_json::Value::Null,
         });
-        let temp = tempdir().expect("tempdir");
-        let gar_path = temp.path().join("gar.json");
-        fs::write(&gar_path, serde_json::to_vec_pretty(&payload).unwrap()).expect("write gar");
-
-        let summary = verify_gar_payload(
-            &gar_path,
-            &GarVerifyOptions {
-                name: "docs.sora".to_string(),
-                pretty_suffix: default_pretty_gateway_suffix(),
-                expected_manifest_cid: Some(manifest_cid.to_string()),
-                expected_manifest_digest: Some(manifest_digest.to_string()),
-                required_telemetry_labels: vec!["dg-3".to_string()],
-            },
-        )
-        .expect("gar verification succeeds");
+        let (_temp, gar_path) = json_fixture(&payload, true, "write gar");
+        let mut options = docs_gar_verify_options();
+        options.expected_manifest_cid = Some(manifest_cid.to_string());
+        options.expected_manifest_digest = Some(manifest_digest.to_string());
+        options.required_telemetry_labels = vec!["dg-3".to_string()];
+        let summary = verify_gar_payload(&gar_path, &options).expect("gar verification succeeds");
         assert_eq!(summary.version, 2);
         assert_eq!(summary.normalized_name, bindings.normalized_name());
         assert_eq!(summary.canonical_label, bindings.canonical_label());
@@ -3615,19 +3576,9 @@ mod tests {
             "valid_from_epoch": 1_735_771_200u64,
             "telemetry_labels": [],
         });
-        let temp = tempdir().expect("tempdir");
-        let gar_path = temp.path().join("gar.json");
-        fs::write(&gar_path, serde_json::to_vec_pretty(&payload).unwrap()).expect("write gar");
-
-        let error = verify_gar_payload(
-            &gar_path,
-            &GarVerifyOptions {
-                name: "docs.sora".to_string(),
-                pretty_suffix: default_pretty_gateway_suffix(),
-                ..GarVerifyOptions::default()
-            },
-        )
-        .expect_err("verification should fail");
+        let (_temp, gar_path) = json_fixture(&payload, true, "write gar");
+        let error = verify_gar_payload(&gar_path, &docs_gar_verify_options())
+            .expect_err("verification should fail");
         assert!(matches!(error, GarVerifyError::MissingHostPatterns { .. }));
     }
 
@@ -3644,59 +3595,23 @@ mod tests {
             "valid_from_epoch": 1_735_771_200u64,
             "telemetry_labels": ["dg-3"]
         });
-        let temp = tempdir().expect("tempdir");
-        let gar_path = temp.path().join("gar.json");
-        fs::write(&gar_path, serde_json::to_vec_pretty(&payload).unwrap()).expect("write gar");
-
-        let error = verify_gar_payload(
-            &gar_path,
-            &GarVerifyOptions {
-                name: "docs.sora".to_string(),
-                pretty_suffix: default_pretty_gateway_suffix(),
-                expected_manifest_cid: Some("differentcid".to_string()),
-                ..GarVerifyOptions::default()
-            },
-        )
-        .expect_err("verification should fail");
+        let (_temp, gar_path) = json_fixture(&payload, true, "write gar");
+        let mut options = docs_gar_verify_options();
+        options.expected_manifest_cid = Some("differentcid".to_string());
+        let error = verify_gar_payload(&gar_path, &options).expect_err("verification should fail");
         assert!(matches!(error, GarVerifyError::ManifestCidMismatch { .. }));
     }
 
     #[test]
     fn gateway_binding_verification_accepts_valid_payload() {
-        let temp = tempdir().expect("tempdir");
+        let manifest_root = [0xAA, 0xBB, 0xCC, 0xDD];
+        let (temp, manifest_path) = binding_manifest(&manifest_root);
         let binding_path = temp.path().join("binding.json");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest_root = vec![0xAA, 0xBB, 0xCC, 0xDD];
         let expected_cid = format!("b{}", BASE32_NOPAD.encode(&manifest_root).to_lowercase());
-        fs::write(
-            &manifest_path,
-            serde_json::json!({ "root_cid": manifest_root }).to_string(),
-        )
-        .expect("write manifest");
-        let proof_payload = serde_json::json!({
-            "alias": "docs.sora",
-            "manifest": expected_cid
-        });
-        let proof_header = BASE64_STANDARD.encode(serde_json::to_vec(&proof_payload).unwrap());
-        let payload = serde_json::json!({
-            "alias": "docs.sora",
-            "hostname": "docs.sora.link",
-            "contentCid": expected_cid,
-            "proofStatus": "ok",
-            "generatedAt": "2026-01-02T03:04:05Z",
-            "headers": {
-                "Sora-Name": "docs.sora",
-            "Sora-Content-CID": expected_cid,
-            "Sora-Proof": proof_header,
-            "Sora-Proof-Status": "ok",
-            "Sora-Route-Binding": format!("host=docs.sora.link;cid={expected_cid};generated_at=2026-01-02T03:04:05Z"),
-            "Content-Security-Policy": DEFAULT_CSP_TEMPLATE,
-            "Permissions-Policy": DEFAULT_PERMISSIONS_POLICY,
-            "Strict-Transport-Security": DEFAULT_HSTS_TEMPLATE,
-        }
-        });
-        fs::write(&binding_path, serde_json::to_vec_pretty(&payload).unwrap())
-            .expect("write binding");
+        let route_binding =
+            format!("host=docs.sora.link;cid={expected_cid};generated_at=2026-01-02T03:04:05Z");
+        let payload = gateway_binding_payload(&expected_cid, &expected_cid, &route_binding);
+        write_pretty_json(&binding_path, &payload, "write binding");
 
         let summary = verify_gateway_binding(
             &binding_path,
@@ -3719,30 +3634,12 @@ mod tests {
     fn gateway_binding_verification_rejects_mismatched_proof() {
         let temp = tempdir().expect("tempdir");
         let binding_path = temp.path().join("binding.json");
-        let proof_payload = serde_json::json!({
-            "alias": "docs.sora",
-            "manifest": "bafwrong"
-        });
-        let proof_header = BASE64_STANDARD.encode(serde_json::to_vec(&proof_payload).unwrap());
-        let payload = serde_json::json!({
-            "alias": "docs.sora",
-            "hostname": "docs.sora.link",
-            "contentCid": "bafgatewaycid",
-            "proofStatus": "ok",
-            "generatedAt": "2026-01-02T03:04:05Z",
-            "headers": {
-                "Sora-Name": "docs.sora",
-            "Sora-Content-CID": "bafgatewaycid",
-            "Sora-Proof": proof_header,
-            "Sora-Proof-Status": "ok",
-            "Sora-Route-Binding": "host=docs.sora.link;cid=bafgatewaycid;generated_at=2026-01-02T03:04:05Z",
-            "Content-Security-Policy": DEFAULT_CSP_TEMPLATE,
-            "Permissions-Policy": DEFAULT_PERMISSIONS_POLICY,
-            "Strict-Transport-Security": DEFAULT_HSTS_TEMPLATE,
-        }
-        });
-        fs::write(&binding_path, serde_json::to_vec_pretty(&payload).unwrap())
-            .expect("write binding");
+        let payload = gateway_binding_payload(
+            "bafgatewaycid",
+            "bafwrong",
+            "host=docs.sora.link;cid=bafgatewaycid;generated_at=2026-01-02T03:04:05Z",
+        );
+        write_pretty_json(&binding_path, &payload, "write binding");
 
         let err = verify_gateway_binding(&binding_path, &GatewayBindingExpectations::default())
             .expect_err("verification should fail");
@@ -3751,41 +3648,14 @@ mod tests {
 
     #[test]
     fn gateway_binding_verification_rejects_manifest_mismatch() {
-        let temp = tempdir().expect("tempdir");
+        let (temp, manifest_path) = binding_manifest(&[0x10, 0x20, 0x30]);
         let binding_path = temp.path().join("binding.json");
-        let manifest_path = temp.path().join("manifest.json");
-        let manifest_root = vec![0x10, 0x20, 0x30];
-        fs::write(
-            &manifest_path,
-            serde_json::json!({ "root_cid": manifest_root }).to_string(),
-        )
-        .expect("write manifest");
-        let binding_root = vec![0xAA, 0xBB, 0xCC];
+        let binding_root = [0xAA, 0xBB, 0xCC];
         let binding_cid = format!("b{}", BASE32_NOPAD.encode(&binding_root).to_lowercase());
-        let proof_payload = serde_json::json!({
-            "alias": "docs.sora",
-            "manifest": binding_cid
-        });
-        let proof_header = BASE64_STANDARD.encode(serde_json::to_vec(&proof_payload).unwrap());
-        let payload = serde_json::json!({
-            "alias": "docs.sora",
-            "hostname": "docs.sora.link",
-            "contentCid": binding_cid,
-            "proofStatus": "ok",
-            "generatedAt": "2026-01-02T03:04:05Z",
-            "headers": {
-                "Sora-Name": "docs.sora",
-            "Sora-Content-CID": binding_cid,
-            "Sora-Proof": proof_header,
-            "Sora-Proof-Status": "ok",
-            "Sora-Route-Binding": format!("host=docs.sora.link;cid={binding_cid};generated_at=2026-01-02T03:04:05Z"),
-            "Content-Security-Policy": DEFAULT_CSP_TEMPLATE,
-            "Permissions-Policy": DEFAULT_PERMISSIONS_POLICY,
-            "Strict-Transport-Security": DEFAULT_HSTS_TEMPLATE,
-        }
-        });
-        fs::write(&binding_path, serde_json::to_vec_pretty(&payload).unwrap())
-            .expect("write binding");
+        let route_binding =
+            format!("host=docs.sora.link;cid={binding_cid};generated_at=2026-01-02T03:04:05Z");
+        let payload = gateway_binding_payload(&binding_cid, &binding_cid, &route_binding);
+        write_pretty_json(&binding_path, &payload, "write binding");
 
         let err = verify_gateway_binding(
             &binding_path,
@@ -3805,27 +3675,19 @@ mod tests {
     fn gateway_binding_verification_requires_permissions_policy() {
         let temp = tempdir().expect("tempdir");
         let binding_path = temp.path().join("binding.json");
-        let payload = serde_json::json!({
-            "alias": "docs.sora",
-            "hostname": "docs.sora.link",
-            "contentCid": "bafgatewaycid",
-            "proofStatus": "ok",
-            "generatedAt": "2026-01-02T03:04:05Z",
-            "headers": {
-                "Sora-Name": "docs.sora",
-                "Sora-Content-CID": "bafgatewaycid",
-                "Sora-Proof": BASE64_STANDARD.encode(br#"{"alias":"docs.sora","manifest":"bafgatewaycid"}"#),
-                "Sora-Proof-Status": "ok",
-                "Sora-Route-Binding": "host=docs.sora.link;cid=bafgatewaycid;generated_at=2026-01-02T03:04:05Z",
-                "Content-Security-Policy": DEFAULT_CSP_TEMPLATE,
-                "Strict-Transport-Security": DEFAULT_HSTS_TEMPLATE
-            }
-        });
-        fs::write(
-            &binding_path,
-            serde_json::to_vec_pretty(&payload).expect("serialize binding"),
-        )
-        .expect("write binding");
+        let mut payload = gateway_binding_payload(
+            "bafgatewaycid",
+            "bafgatewaycid",
+            "host=docs.sora.link;cid=bafgatewaycid;generated_at=2026-01-02T03:04:05Z",
+        );
+        payload["headers"]["Sora-Proof"] = SerdeJsonValue::String(
+            BASE64_STANDARD.encode(br#"{"alias":"docs.sora","manifest":"bafgatewaycid"}"#),
+        );
+        payload["headers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Permissions-Policy");
+        write_pretty_json(&binding_path, &payload, "write binding");
 
         let err = verify_gateway_binding(&binding_path, &GatewayBindingExpectations::default())
             .expect_err("verification should fail without Permissions-Policy");

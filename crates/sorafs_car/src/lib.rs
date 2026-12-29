@@ -1,12 +1,7 @@
 //! Planning and encoding utilities for assembling CARv2 archives for SoraFS.
 //!
-//! The crate exposes deterministic planning structures that describe which
-//! chunks must be included (and in which order) alongside a reference
-//! implementation of a spec-compliant CARv2 writer. Downstream tooling can use
-//! `CarBuildPlan` to reason about chunk boundaries and pass the plan to
-//! `CarWriter` when it is time to emit a CARv2 archive (pragma + header +
-//! CARv1 payload + MultihashIndexSorted index), or to `CarStreamingWriter`
-//! when the source payload cannot be buffered in memory.
+//! Exposes deterministic chunk plans and spec-compliant CARv2 writers for
+//! buffered or streaming payloads.
 
 #![allow(unexpected_cfgs)]
 
@@ -23,9 +18,8 @@ use std::{
 #[cfg(any(unix, test))]
 use std::fs;
 #[cfg(unix)]
-use std::fs::OpenOptions;
-#[cfg(unix)]
 use std::{
+    fs::OpenOptions,
     io::{Seek as _, SeekFrom},
     path::Component,
 };
@@ -57,6 +51,8 @@ use sorafs_manifest::{
 use thiserror::Error;
 
 pub mod bundle_archive;
+#[cfg(feature = "dev-tools")]
+pub mod chunk_store_cli;
 pub mod chunker_registry;
 mod chunker_registry_data;
 pub mod fetch_plan;

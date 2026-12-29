@@ -1,5 +1,17 @@
 #![allow(clippy::restriction)]
 
+macro_rules! metrics_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::time::Duration;
 
 use norito::json::{self, Value};
@@ -7,10 +19,7 @@ use norito::json::{self, Value};
 use super::*;
 
 fn assert_float_metric_eq(actual: f64, expected: f64, context: &str) {
-    assert!(
-        (actual - expected).abs() < f64::EPSILON,
-        "{context}: expected {expected}, got {actual}"
-    );
+    metrics_exact_check!(bool => (actual - expected).abs() < f64::EPSILON, "{context}: expected {expected}, got {actual}");
 }
 
 #[test]
@@ -77,13 +86,7 @@ fn nexus_status_exports_optional_rule_dataspace() {
     assert_eq!(status.routing_policy.default_dataspace, 10);
     assert_eq!(status.routing_policy.rules[0].lane, 3);
     assert_eq!(status.routing_policy.rules[0].dataspace_id, Some(11));
-    assert_eq!(
-        status.routing_policy.rules[0]
-            .matcher
-            .description
-            .as_deref(),
-        Some("explicit dataspace")
-    );
+    metrics_exact_check!(eq => status.routing_policy.rules[0] .matcher .description .as_deref(), Some("explicit dataspace"));
     assert_eq!(status.routing_policy.rules[1].lane, 4);
     assert_eq!(status.routing_policy.rules[1].dataspace_id, None);
 }
@@ -92,10 +95,7 @@ fn nexus_status_exports_optional_rule_dataspace() {
 fn pacemaker_metrics_are_exported() {
     let metrics = Metrics::default();
     let dump = metrics.try_to_string().expect("metrics text");
-    assert!(
-        dump.contains("sumeragi_pacemaker_view_timeout_target_ms"),
-        "metrics export missing pacemaker view timeout target"
-    );
+    metrics_exact_check!(bool => dump.contains("sumeragi_pacemaker_view_timeout_target_ms"), "metrics export missing pacemaker view timeout target");
 }
 
 #[test]
@@ -103,10 +103,7 @@ fn p2p_queue_depth_metric_accepts_updates() {
     let metrics = Metrics::default();
     metrics.p2p_queue_depth.with_label_values(&["High"]).set(12);
     metrics.p2p_queue_depth.with_label_values(&["Low"]).set(7);
-    assert_eq!(
-        metrics.p2p_queue_depth.with_label_values(&["High"]).get(),
-        12
-    );
+    metrics_exact_check!(eq => metrics.p2p_queue_depth.with_label_values(&["High"]).get(), 12);
     assert_eq!(metrics.p2p_queue_depth.with_label_values(&["Low"]).get(), 7);
 }
 
@@ -135,20 +132,8 @@ fn records_norito_rpc_gate_outcomes() {
     let metrics = Metrics::default();
     metrics.inc_torii_norito_rpc_gate("canary", "allowed");
     metrics.inc_torii_norito_rpc_gate("canary", "canary_denied");
-    assert_eq!(
-        metrics
-            .torii_norito_rpc_gate_total
-            .with_label_values(&["canary", "allowed"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_norito_rpc_gate_total
-            .with_label_values(&["canary", "canary_denied"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_norito_rpc_gate_total .with_label_values(&["canary", "allowed"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_norito_rpc_gate_total .with_label_values(&["canary", "canary_denied"]) .get(), 1);
 }
 
 #[test]
@@ -158,25 +143,10 @@ fn records_api_token_hits_without_exporting_token_material() {
 
     metrics.inc_torii_api_token_hit("v1/sccp/capabilities", "present");
 
-    assert_eq!(
-        metrics
-            .torii_api_token_hits_total
-            .with_label_values(&["v1/sccp/capabilities", "present"])
-            .get(),
-        1,
-        "API-token hit counter increments"
-    );
+    metrics_exact_check!(eq => metrics .torii_api_token_hits_total .with_label_values(&["v1/sccp/capabilities", "present"]) .get(), 1, "API-token hit counter increments");
     let exported = metrics.try_to_string().expect("metrics should serialize");
-    assert!(
-        exported.contains(
-            "torii_api_token_hits_total{endpoint=\"v1/sccp/capabilities\",token_state=\"present\"} 1"
-        ),
-        "bounded API-token hit labels missing from metrics output: {exported}"
-    );
-    assert!(
-        !exported.contains(token),
-        "metrics output must not expose raw API token material"
-    );
+    metrics_exact_check!(bool => exported.contains( "torii_api_token_hits_total{endpoint=\"v1/sccp/capabilities\",token_state=\"present\"} 1" ), "bounded API-token hit labels missing from metrics output: {exported}");
+    metrics_exact_check!(bool => !exported.contains(token), "metrics output must not expose raw API token material");
 }
 
 #[test]
@@ -209,20 +179,8 @@ fn records_operator_auth_metrics() {
     let metrics = Metrics::default();
     metrics.inc_torii_operator_auth("gate", "allowed", "session");
     metrics.inc_torii_operator_auth_lockout("gate", "invalid_session");
-    assert_eq!(
-        metrics
-            .torii_operator_auth_total
-            .with_label_values(&["gate", "allowed", "session"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_operator_auth_lockout_total
-            .with_label_values(&["gate", "invalid_session"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_operator_auth_total .with_label_values(&["gate", "allowed", "session"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_operator_auth_lockout_total .with_label_values(&["gate", "invalid_session"]) .get(), 1);
 }
 
 #[test]
@@ -230,20 +188,8 @@ fn records_sns_registrar_status_metrics() {
     let metrics = Metrics::default();
     metrics.inc_sns_registrar_status("ok", "sora");
     metrics.inc_sns_registrar_status("error", "sora");
-    assert_eq!(
-        metrics
-            .sns_registrar_status_total
-            .with_label_values(&["ok", "sora"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sns_registrar_status_total
-            .with_label_values(&["error", "sora"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .sns_registrar_status_total .with_label_values(&["ok", "sora"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .sns_registrar_status_total .with_label_values(&["error", "sora"]) .get(), 1);
 }
 
 #[test]
@@ -257,20 +203,8 @@ fn records_rbc_rebroadcast_skips_by_kind() {
         .sumeragi_rbc_rebroadcast_skipped_total
         .with_label_values(&["ready"])
         .inc();
-    assert_eq!(
-        metrics
-            .sumeragi_rbc_rebroadcast_skipped_total
-            .with_label_values(&["payload"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sumeragi_rbc_rebroadcast_skipped_total
-            .with_label_values(&["ready"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .sumeragi_rbc_rebroadcast_skipped_total .with_label_values(&["payload"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .sumeragi_rbc_rebroadcast_skipped_total .with_label_values(&["ready"]) .get(), 1);
 }
 
 #[test]
@@ -306,19 +240,13 @@ fn records_privacy_suppression_reason_metrics() {
         .soranet_privacy_bucket_suppressed
         .with_label_values(&["entry", "1"])
         .get();
-    assert!(
-        (suppression_gauge - 1.0).abs() < f64::EPSILON,
-        "suppression gauge toggles"
-    );
+    metrics_exact_check!(bool => (suppression_gauge - 1.0).abs() < f64::EPSILON, "suppression gauge toggles");
 
     let reason_counter = metrics
         .soranet_privacy_suppression_total
         .with_label_values(&["entry", "collector_suppressed"])
         .get();
-    assert_eq!(
-        reason_counter, 1,
-        "suppression counter increments for the reason"
-    );
+    metrics_exact_check!(eq => reason_counter, 1, "suppression counter increments for the reason");
 }
 
 fn sample_privacy_snapshot() -> PrivacyDrainSnapshot {
@@ -352,84 +280,29 @@ fn records_privacy_queue_snapshot_metrics() {
         .soranet_privacy_open_buckets
         .with_label_values(&["entry"])
         .get();
-    assert!(
-        (open_entry - 3.0).abs() < f64::EPSILON,
-        "entry bucket count recorded"
-    );
-    assert!(
-        metrics
-            .soranet_privacy_open_buckets
-            .with_label_values(&["middle"])
-            .get()
-            .abs()
-            < f64::EPSILON,
-        "missing modes should be reset to zero"
-    );
-    assert_eq!(
-        metrics.soranet_privacy_evicted_buckets_total.get(),
-        2,
-        "evicted counter increments"
-    );
-    assert_eq!(
-        metrics.soranet_privacy_snapshot_drained.get(),
-        5,
-        "drained gauge reflects snapshot"
-    );
+    metrics_exact_check!(bool => (open_entry - 3.0).abs() < f64::EPSILON, "entry bucket count recorded");
+    metrics_exact_check!(bool => metrics .soranet_privacy_open_buckets .with_label_values(&["middle"]) .get() .abs() < f64::EPSILON, "missing modes should be reset to zero");
+    metrics_exact_check!(eq => metrics.soranet_privacy_evicted_buckets_total.get(), 2, "evicted counter increments");
+    metrics_exact_check!(eq => metrics.soranet_privacy_snapshot_drained.get(), 5, "drained gauge reflects snapshot");
     let collector_gauge = metrics
         .soranet_privacy_snapshot_suppressed
         .with_label_values(&["collector_suppressed"])
         .get();
-    assert!(
-        (collector_gauge - 4.0).abs() < f64::EPSILON,
-        "snapshot gauge reflects supplied suppression counts"
-    );
+    metrics_exact_check!(bool => (collector_gauge - 4.0).abs() < f64::EPSILON, "snapshot gauge reflects supplied suppression counts");
     let pending_collectors = metrics
         .soranet_privacy_pending_collectors
         .with_label_values(&["entry"])
         .get();
-    assert!(
-        (pending_collectors - 7.0).abs() < f64::EPSILON,
-        "pending collector gauge reflects backlog"
-    );
-    assert!(
-        metrics
-            .soranet_privacy_pending_collectors
-            .with_label_values(&["middle"])
-            .get()
-            .abs()
-            < f64::EPSILON,
-        "unspecified collector backlog resets to zero"
-    );
-    assert!(
-        (metrics.soranet_privacy_snapshot_suppression_ratio.get() - 0.8).abs() < f64::EPSILON,
-        "suppression ratio reflects suppressed/share of drained buckets"
-    );
-    assert!(
-        metrics
-            .soranet_privacy_snapshot_suppressed
-            .with_label_values(&["forced_flush_window_elapsed"])
-            .get()
-            .abs()
-            < f64::EPSILON,
-        "unspecified reasons reset to zero"
-    );
+    metrics_exact_check!(bool => (pending_collectors - 7.0).abs() < f64::EPSILON, "pending collector gauge reflects backlog");
+    metrics_exact_check!(bool => metrics .soranet_privacy_pending_collectors .with_label_values(&["middle"]) .get() .abs() < f64::EPSILON, "unspecified collector backlog resets to zero");
+    metrics_exact_check!(bool => (metrics.soranet_privacy_snapshot_suppression_ratio.get() - 0.8).abs() < f64::EPSILON, "suppression ratio reflects suppressed/share of drained buckets");
+    metrics_exact_check!(bool => metrics .soranet_privacy_snapshot_suppressed .with_label_values(&["forced_flush_window_elapsed"]) .get() .abs() < f64::EPSILON, "unspecified reasons reset to zero");
     let collector_by_mode = metrics
         .soranet_privacy_snapshot_suppressed_by_mode
         .with_label_values(&["entry", "collector_suppressed"])
         .get();
-    assert!(
-        (collector_by_mode - 2.0).abs() < f64::EPSILON,
-        "per-mode suppression gauge tracks counts"
-    );
-    assert!(
-        metrics
-            .soranet_privacy_snapshot_suppressed_by_mode
-            .with_label_values(&["middle", "insufficient_contributors"])
-            .get()
-            .abs()
-            < f64::EPSILON,
-        "unspecified per-mode suppression resets to zero"
-    );
+    metrics_exact_check!(bool => (collector_by_mode - 2.0).abs() < f64::EPSILON, "per-mode suppression gauge tracks counts");
+    metrics_exact_check!(bool => metrics .soranet_privacy_snapshot_suppressed_by_mode .with_label_values(&["middle", "insufficient_contributors"]) .get() .abs() < f64::EPSILON, "unspecified per-mode suppression resets to zero");
 }
 
 #[test]
@@ -439,10 +312,7 @@ fn records_tls_metrics() {
     metrics.record_sorafs_tls_renewal("success");
 
     let expiry = metrics.torii_sorafs_tls_cert_expiry_seconds.get();
-    assert!(
-        (expiry - 90.0).abs() < f64::EPSILON,
-        "TLS expiry gauge records seconds remaining"
-    );
+    metrics_exact_check!(bool => (expiry - 90.0).abs() < f64::EPSILON, "TLS expiry gauge records seconds remaining");
 
     let ech_enabled = metrics.torii_sorafs_tls_ech_enabled.get();
     assert_eq!(ech_enabled, 1, "ECH gauge reflects enabled state");
@@ -454,15 +324,8 @@ fn records_tls_metrics() {
     assert_eq!(renewal_total, 1, "TLS renewal counter increments");
 
     metrics.set_sorafs_tls_state(false, None);
-    assert_eq!(
-        metrics.torii_sorafs_tls_ech_enabled.get(),
-        0,
-        "ECH gauge resets when disabled"
-    );
-    assert!(
-        metrics.torii_sorafs_tls_cert_expiry_seconds.get().abs() < f64::EPSILON,
-        "TLS expiry gauge resets when expiry is unknown"
-    );
+    metrics_exact_check!(eq => metrics.torii_sorafs_tls_ech_enabled.get(), 0, "ECH gauge resets when disabled");
+    metrics_exact_check!(bool => metrics.torii_sorafs_tls_cert_expiry_seconds.get().abs() < f64::EPSILON, "TLS expiry gauge resets when expiry is unknown");
 }
 
 #[test]
@@ -498,46 +361,11 @@ fn records_torii_proof_metrics() {
     metrics.inc_torii_proof_cache_hit("v1/zk/proof");
     metrics.inc_torii_proof_throttled("v1/zk/proof");
 
-    assert_eq!(
-        metrics
-            .torii_proof_requests_total
-            .with_label_values(&["v1/zk/proof", "ok"])
-            .get(),
-        1,
-        "proof request counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_proof_response_bytes_total
-            .with_label_values(&["v1/zk/proof", "ok"])
-            .get(),
-        128,
-        "proof response bytes counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_proof_request_duration_seconds
-            .with_label_values(&["v1/zk/proof", "ok"])
-            .get_sample_count(),
-        1,
-        "proof request latency histogram records observation"
-    );
-    assert_eq!(
-        metrics
-            .torii_proof_cache_hits_total
-            .with_label_values(&["v1/zk/proof"])
-            .get(),
-        1,
-        "proof cache hits counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_proof_throttled_total
-            .with_label_values(&["v1/zk/proof"])
-            .get(),
-        1,
-        "proof throttle counter increments"
-    );
+    metrics_exact_check!(eq => metrics .torii_proof_requests_total .with_label_values(&["v1/zk/proof", "ok"]) .get(), 1, "proof request counter increments");
+    metrics_exact_check!(eq => metrics .torii_proof_response_bytes_total .with_label_values(&["v1/zk/proof", "ok"]) .get(), 128, "proof response bytes counter increments");
+    metrics_exact_check!(eq => metrics .torii_proof_request_duration_seconds .with_label_values(&["v1/zk/proof", "ok"]) .get_sample_count(), 1, "proof request latency histogram records observation");
+    metrics_exact_check!(eq => metrics .torii_proof_cache_hits_total .with_label_values(&["v1/zk/proof"]) .get(), 1, "proof cache hits counter increments");
+    metrics_exact_check!(eq => metrics .torii_proof_throttled_total .with_label_values(&["v1/zk/proof"]) .get(), 1, "proof throttle counter increments");
 }
 
 #[test]
@@ -554,38 +382,10 @@ fn records_torii_explorer_metrics() {
         Duration::from_millis(7),
     );
 
-    assert_eq!(
-        metrics
-            .torii_explorer_requests_total
-            .with_label_values(&["/v1/explorer/transactions", "ok"])
-            .get(),
-        1,
-        "explorer request counter increments for ok outcomes"
-    );
-    assert_eq!(
-        metrics
-            .torii_explorer_requests_total
-            .with_label_values(&["/v1/explorer/transactions", "error"])
-            .get(),
-        1,
-        "explorer request counter increments for error outcomes"
-    );
-    assert_eq!(
-        metrics
-            .torii_explorer_request_duration_seconds
-            .with_label_values(&["/v1/explorer/transactions", "ok"])
-            .get_sample_count(),
-        1,
-        "explorer request latency histogram records ok outcomes"
-    );
-    assert_eq!(
-        metrics
-            .torii_explorer_request_duration_seconds
-            .with_label_values(&["/v1/explorer/transactions", "error"])
-            .get_sample_count(),
-        1,
-        "explorer request latency histogram records error outcomes"
-    );
+    metrics_exact_check!(eq => metrics .torii_explorer_requests_total .with_label_values(&["/v1/explorer/transactions", "ok"]) .get(), 1, "explorer request counter increments for ok outcomes");
+    metrics_exact_check!(eq => metrics .torii_explorer_requests_total .with_label_values(&["/v1/explorer/transactions", "error"]) .get(), 1, "explorer request counter increments for error outcomes");
+    metrics_exact_check!(eq => metrics .torii_explorer_request_duration_seconds .with_label_values(&["/v1/explorer/transactions", "ok"]) .get_sample_count(), 1, "explorer request latency histogram records ok outcomes");
+    metrics_exact_check!(eq => metrics .torii_explorer_request_duration_seconds .with_label_values(&["/v1/explorer/transactions", "error"]) .get_sample_count(), 1, "explorer request latency histogram records error outcomes");
 }
 
 #[test]
@@ -617,24 +417,8 @@ fn records_sorafs_egress_reconciliation_metrics() {
         900.0,
         "orchestrator egress bytes",
     );
-    assert!(
-        (metrics
-            .torii_sorafs_egress_drift_ratio
-            .with_label_values(&["provider-a", "gateway"])
-            .get()
-            - 0.1)
-            .abs()
-            < f64::EPSILON
-    );
-    assert!(
-        (metrics
-            .torii_sorafs_egress_drift_ratio
-            .with_label_values(&["provider-a", "orchestrator"])
-            .get()
-            - 0.1)
-            .abs()
-            < f64::EPSILON
-    );
+    metrics_exact_check!(bool => (metrics .torii_sorafs_egress_drift_ratio .with_label_values(&["provider-a", "gateway"]) .get() - 0.1) .abs() < f64::EPSILON);
+    metrics_exact_check!(bool => (metrics .torii_sorafs_egress_drift_ratio .with_label_values(&["provider-a", "orchestrator"]) .get() - 0.1) .abs() < f64::EPSILON);
     assert_float_metric_eq(
         metrics
             .torii_sorafs_egress_drift_ratio
@@ -644,17 +428,8 @@ fn records_sorafs_egress_reconciliation_metrics() {
         "billing egress drift ratio",
     );
     let exported = metrics.try_to_string().expect("metrics should serialize");
-    assert!(
-        exported
-            .contains("torii_sorafs_egress_bytes{provider=\"provider-a\",source=\"gateway\"} 1100"),
-        "egress bytes should be exported: {exported}"
-    );
-    assert!(
-        exported.contains(
-            "torii_sorafs_egress_drift_ratio{provider=\"provider-a\",source=\"gateway\"} 0.1"
-        ),
-        "egress drift should be exported: {exported}"
-    );
+    metrics_exact_check!(bool => exported .contains("torii_sorafs_egress_bytes{provider=\"provider-a\",source=\"gateway\"} 1100"), "egress bytes should be exported: {exported}");
+    metrics_exact_check!(bool => exported.contains( "torii_sorafs_egress_drift_ratio{provider=\"provider-a\",source=\"gateway\"} 0.1" ), "egress drift should be exported: {exported}");
 }
 
 #[test]
@@ -678,48 +453,12 @@ fn records_sorafs_governance_dag_publication_metrics() {
     metrics.set_sorafs_governance_dag_backlog("filesystem", 3);
     metrics.set_sorafs_governance_dag_head_age_seconds("filesystem", 45);
 
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_publish_total
-            .with_label_values(&["deal_settlement", "success", "filesystem"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_publish_total
-            .with_label_values(&["repair_audit", "failure", "filesystem"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_published_bytes_total
-            .with_label_values(&["deal_settlement", "filesystem"])
-            .get(),
-        512
-    );
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_last_publish_timestamp_seconds
-            .with_label_values(&["deal_settlement", "filesystem"])
-            .get(),
-        1_800_000_000
-    );
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_backlog
-            .with_label_values(&["filesystem"])
-            .get(),
-        3
-    );
-    assert_eq!(
-        metrics
-            .sorafs_governance_dag_head_age_seconds
-            .with_label_values(&["filesystem"])
-            .get(),
-        45
-    );
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_publish_total .with_label_values(&["deal_settlement", "success", "filesystem"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_publish_total .with_label_values(&["repair_audit", "failure", "filesystem"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_published_bytes_total .with_label_values(&["deal_settlement", "filesystem"]) .get(), 512);
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_last_publish_timestamp_seconds .with_label_values(&["deal_settlement", "filesystem"]) .get(), 1_800_000_000);
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_backlog .with_label_values(&["filesystem"]) .get(), 3);
+    metrics_exact_check!(eq => metrics .sorafs_governance_dag_head_age_seconds .with_label_values(&["filesystem"]) .get(), 45);
 
     let exported = metrics.try_to_string().expect("metrics should serialize");
     for metric_name in [
@@ -729,10 +468,7 @@ fn records_sorafs_governance_dag_publication_metrics() {
         "sorafs_governance_dag_backlog",
         "sorafs_governance_dag_head_age_seconds",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing governance DAG metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing governance DAG metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -751,40 +487,18 @@ fn records_sorafs_reputation_snapshot_metrics() {
 
     assert_eq!(metrics.sorafs_reputation_ingest_lag_seconds.get(), 60);
     assert_eq!(metrics.sorafs_reputation_snapshot_age_seconds.get(), 60);
-    assert_eq!(
-        metrics.sorafs_reputation_snapshot_generated_at_unix.get(),
-        100
-    );
+    metrics_exact_check!(eq => metrics.sorafs_reputation_snapshot_generated_at_unix.get(), 100);
     assert_eq!(metrics.sorafs_reputation_provider_count.get(), 3);
     assert_eq!(metrics.sorafs_reputation_low_score_providers.get(), 1);
-    assert_eq!(
-        metrics
-            .sorafs_reputation_threshold_crossings_total
-            .with_label_values(&["low_score"])
-            .get(),
-        0,
-        "initial snapshot seeds threshold state without false crossings"
-    );
+    metrics_exact_check!(eq => metrics .sorafs_reputation_threshold_crossings_total .with_label_values(&["low_score"]) .get(), 0, "initial snapshot seeds threshold state without false crossings");
 
     metrics.record_sorafs_reputation_snapshot(
         200,
         210,
         &[("provider-a", 1_200, true), ("provider-b", 2_000, false)],
     );
-    assert_eq!(
-        metrics
-            .sorafs_reputation_threshold_crossings_total
-            .with_label_values(&["low_score"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_reputation_threshold_crossings_total
-            .with_label_values(&["recovered"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .sorafs_reputation_threshold_crossings_total .with_label_values(&["low_score"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_reputation_threshold_crossings_total .with_label_values(&["recovered"]) .get(), 1);
     assert_float_metric_eq(
         metrics
             .sorafs_reputation_score
@@ -793,14 +507,7 @@ fn records_sorafs_reputation_snapshot_metrics() {
         1_200.0,
         "provider reputation score",
     );
-    assert_eq!(
-        metrics
-            .sorafs_reputation_score_tracked_providers
-            .read()
-            .expect("tracked reputation score labels")
-            .len(),
-        2
-    );
+    metrics_exact_check!(eq => metrics .sorafs_reputation_score_tracked_providers .read() .expect("tracked reputation score labels") .len(), 2);
 
     let many_providers: Vec<(String, u16, bool)> = (0_u16..105)
         .map(|index| (format!("provider-{index:03}"), 10_000_u16 - index, false))
@@ -810,28 +517,11 @@ fn records_sorafs_reputation_snapshot_metrics() {
         .map(|(provider_id, score_bps, low_score)| (provider_id.as_str(), *score_bps, *low_score))
         .collect();
     metrics.record_sorafs_reputation_snapshot(300, 295, &many_provider_refs);
-    assert_eq!(
-        metrics
-            .sorafs_reputation_score_tracked_providers
-            .read()
-            .expect("tracked reputation score labels")
-            .len(),
-        SORAFS_REPUTATION_SCORE_LABEL_LIMIT
-    );
-    assert_eq!(
-        metrics.sorafs_reputation_snapshot_age_seconds.get(),
-        0,
-        "future-dated snapshots saturate observed age at zero"
-    );
+    metrics_exact_check!(eq => metrics .sorafs_reputation_score_tracked_providers .read() .expect("tracked reputation score labels") .len(), SORAFS_REPUTATION_SCORE_LABEL_LIMIT);
+    metrics_exact_check!(eq => metrics.sorafs_reputation_snapshot_age_seconds.get(), 0, "future-dated snapshots saturate observed age at zero");
     let exported = metrics.try_to_string().expect("metrics should serialize");
-    assert!(
-        exported.contains("sorafs_reputation_provider_count 105"),
-        "reputation provider count should be exported: {exported}"
-    );
-    assert!(
-        exported.contains("sorafs_reputation_score{provider_id=\"provider-000\"} 10000"),
-        "bounded reputation score should be exported: {exported}"
-    );
+    metrics_exact_check!(bool => exported.contains("sorafs_reputation_provider_count 105"), "reputation provider count should be exported: {exported}");
+    metrics_exact_check!(bool => exported.contains("sorafs_reputation_score{provider_id=\"provider-000\"} 10000"), "bounded reputation score should be exported: {exported}");
 }
 
 #[test]
@@ -857,36 +547,14 @@ fn records_committed_sorafs_reputation_runtime_metrics() {
 
     assert_eq!(metrics.sorafs_reputation_runtime_live.get(), 1);
     assert_eq!(metrics.sorafs_reputation_runtime_ready.get(), 0);
-    assert_eq!(
-        metrics.sorafs_reputation_runtime_dependencies_ready.get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_reputation_journal_transaction_submitter_ready
-            .get(),
-        0
-    );
+    metrics_exact_check!(eq => metrics.sorafs_reputation_runtime_dependencies_ready.get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_reputation_journal_transaction_submitter_ready .get(), 0);
     assert_eq!(metrics.sorafs_reputation_runtime_finalized_height.get(), 42);
-    assert_eq!(
-        metrics.sorafs_reputation_runtime_consecutive_failures.get(),
-        3
-    );
-    assert_eq!(
-        metrics
-            .sorafs_reputation_runtime_material_acknowledged
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics.sorafs_reputation_runtime_consecutive_failures.get(), 3);
+    metrics_exact_check!(eq => metrics .sorafs_reputation_runtime_material_acknowledged .get(), 1);
     assert_eq!(metrics.sorafs_reputation_runtime_provider_count.get(), 17);
     for result in ["success", "failure", "unknown"] {
-        assert_eq!(
-            metrics
-                .sorafs_reputation_runtime_ticks_total
-                .with_label_values(&[result])
-                .get(),
-            1
-        );
+        metrics_exact_check!(eq => metrics .sorafs_reputation_runtime_ticks_total .with_label_values(&[result]) .get(), 1);
     }
 }
 
@@ -924,53 +592,23 @@ fn records_committed_sorafs_hedging_billing_runtime_metrics() {
 
     assert_eq!(metrics.sorafs_hedging_billing_runtime_live.get(), 1);
     assert_eq!(metrics.sorafs_hedging_billing_runtime_ready.get(), 0);
-    assert_eq!(
-        metrics
-            .sorafs_hedging_billing_runtime_dependencies_ready
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_hedging_billing_automatic_execution_enabled
-            .get(),
-        0
-    );
+    metrics_exact_check!(eq => metrics .sorafs_hedging_billing_runtime_dependencies_ready .get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_hedging_billing_automatic_execution_enabled .get(), 0);
     assert_eq!(metrics.sorafs_hedging_billing_last_tick_fresh.get(), 1);
-    assert_eq!(
-        metrics
-            .sorafs_hedging_billing_finalized_projection_ready
-            .get(),
-        0
-    );
+    metrics_exact_check!(eq => metrics .sorafs_hedging_billing_finalized_projection_ready .get(), 0);
     assert_eq!(metrics.sorafs_hedging_billing_finalized_height.get(), 42);
-    assert_eq!(
-        metrics.sorafs_hedging_billing_finalized_head_height.get(),
-        45
-    );
+    metrics_exact_check!(eq => metrics.sorafs_hedging_billing_finalized_head_height.get(), 45);
     assert_eq!(metrics.sorafs_hedging_billing_finalized_lag_blocks.get(), 3);
     assert_eq!(metrics.sorafs_hedging_billing_next_event_sequence.get(), 88);
     assert_eq!(metrics.sorafs_hedging_billing_ready_for_signing.get(), 1);
-    assert_eq!(
-        metrics.sorafs_hedging_billing_ready_for_publication.get(),
-        2
-    );
-    assert_eq!(
-        metrics.sorafs_hedging_billing_publication_ambiguous.get(),
-        3
-    );
+    metrics_exact_check!(eq => metrics.sorafs_hedging_billing_ready_for_publication.get(), 2);
+    metrics_exact_check!(eq => metrics.sorafs_hedging_billing_publication_ambiguous.get(), 3);
     assert_eq!(metrics.sorafs_hedging_billing_published.get(), 4);
     assert_eq!(metrics.sorafs_hedging_billing_acknowledged.get(), 5);
     assert_eq!(metrics.sorafs_hedging_billing_dead_letter.get(), 6);
     assert_eq!(metrics.sorafs_hedging_billing_hedge_intents.get(), 7);
     for result in ["success", "failure", "unknown"] {
-        assert_eq!(
-            metrics
-                .sorafs_hedging_billing_runtime_ticks_total
-                .with_label_values(&[result])
-                .get(),
-            1
-        );
+        metrics_exact_check!(eq => metrics .sorafs_hedging_billing_runtime_ticks_total .with_label_values(&[result]) .get(), 1);
     }
 }
 
@@ -983,49 +621,17 @@ fn records_sorafs_por_scheduler_metrics() {
     metrics.record_sorafs_por_scheduler_challenge(true, 4);
     metrics.record_sorafs_por_scheduler_failure();
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_por_challenges_total
-            .with_label_values(&["scheduled"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_por_challenges_total
-            .with_label_values(&["forced"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_por_challenges_total
-            .with_label_values(&["failed"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_por_challenges_total .with_label_values(&["scheduled"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_por_challenges_total .with_label_values(&["forced"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_por_challenges_total .with_label_values(&["failed"]) .get(), 1);
     assert_eq!(metrics.torii_sorafs_por_forced_challenges_total.get(), 1);
     assert_eq!(metrics.torii_sorafs_por_sampling_duplicates_total.get(), 4);
 
     let exported = metrics.try_to_string().expect("metrics should serialize");
-    assert!(
-        exported.contains("torii_sorafs_por_challenges_total{result=\"forced\"} 1"),
-        "forced challenge counter should be exported: {exported}"
-    );
-    assert!(
-        exported.contains("torii_sorafs_por_forced_challenges_total 1"),
-        "forced challenge total should be exported: {exported}"
-    );
-    assert!(
-        exported.contains("torii_sorafs_por_sampling_duplicates_total 4"),
-        "duplicate sample counter should be exported: {exported}"
-    );
-    assert!(
-        exported.contains(
-            "torii_sorafs_por_ingest_backlog{manifest=\"manifest-a\",provider=\"provider-a\"} 3"
-        ),
-        "PoR ingestion backlog gauge should be exported: {exported}"
-    );
+    metrics_exact_check!(bool => exported.contains("torii_sorafs_por_challenges_total{result=\"forced\"} 1"), "forced challenge counter should be exported: {exported}");
+    metrics_exact_check!(bool => exported.contains("torii_sorafs_por_forced_challenges_total 1"), "forced challenge total should be exported: {exported}");
+    metrics_exact_check!(bool => exported.contains("torii_sorafs_por_sampling_duplicates_total 4"), "duplicate sample counter should be exported: {exported}");
+    metrics_exact_check!(bool => exported.contains( "torii_sorafs_por_ingest_backlog{manifest=\"manifest-a\",provider=\"provider-a\"} 3" ), "PoR ingestion backlog gauge should be exported: {exported}");
 }
 
 #[test]
@@ -1076,50 +682,32 @@ fn records_lane_settlement_snapshot_metrics() {
         .settlement_buffer_xor
         .with_label_values(&["lane-1", "ds-42"])
         .get();
-    assert!(
-        (buffer - 500.0).abs() < f64::EPSILON,
-        "buffer gauge captures remaining headroom"
-    );
+    metrics_exact_check!(bool => (buffer - 500.0).abs() < f64::EPSILON, "buffer gauge captures remaining headroom");
     let capacity = metrics
         .settlement_buffer_capacity_xor
         .with_label_values(&["lane-1", "ds-42"])
         .get();
-    assert!(
-        (capacity - 1_500.0).abs() < f64::EPSILON,
-        "buffer capacity gauge records configured capacity"
-    );
+    metrics_exact_check!(bool => (capacity - 1_500.0).abs() < f64::EPSILON, "buffer capacity gauge records configured capacity");
     let status = metrics
         .settlement_buffer_status
         .with_label_values(&["lane-1", "ds-42"])
         .get();
-    assert!(
-        (status - 1.0).abs() < f64::EPSILON,
-        "buffer status gauge encodes alert/throttle/xor-only/halt states"
-    );
+    metrics_exact_check!(bool => (status - 1.0).abs() < f64::EPSILON, "buffer status gauge encodes alert/throttle/xor-only/halt states");
     let pnl = metrics
         .settlement_pnl_xor
         .with_label_values(&["lane-1", "ds-42"])
         .get();
-    assert!(
-        (pnl - u128_to_f64(250)).abs() < f64::EPSILON,
-        "pnl gauge captures variance"
-    );
+    metrics_exact_check!(bool => (pnl - u128_to_f64(250)).abs() < f64::EPSILON, "pnl gauge captures variance");
     let haircut = metrics
         .settlement_haircut_bp
         .with_label_values(&["lane-1", "ds-42"])
         .get();
-    assert!(
-        (haircut - 25.0).abs() < f64::EPSILON,
-        "haircut gauge captures epsilon bps"
-    );
+    metrics_exact_check!(bool => (haircut - 25.0).abs() < f64::EPSILON, "haircut gauge captures epsilon bps");
     let swapline = metrics
         .settlement_swapline_utilisation
         .with_label_values(&["lane-1", "ds-42", "tier1-deep"])
         .get();
-    assert!(
-        (swapline - u128_to_f64(1_000)).abs() < f64::EPSILON,
-        "swapline gauge records utilisation"
-    );
+    metrics_exact_check!(bool => (swapline - u128_to_f64(1_000)).abs() < f64::EPSILON, "swapline gauge records utilisation");
 }
 
 #[test]
@@ -1138,10 +726,7 @@ fn settlement_conversion_and_haircut_totals_increment() {
         .settlement_haircut_total
         .with_label_values(&["lane-1", "ds-7"])
         .get();
-    assert!(
-        (haircut - (3_500_000_f64 / 1_000_000.0)).abs() < f64::EPSILON,
-        "haircut counter tracks XOR totals"
-    );
+    metrics_exact_check!(bool => (haircut - (3_500_000_f64 / 1_000_000.0)).abs() < f64::EPSILON, "haircut counter tracks XOR totals");
 }
 
 #[test]
@@ -1159,10 +744,7 @@ fn records_chunk_range_metrics() {
         .torii_sorafs_chunk_range_bytes_total
         .with_label_values(&["car_range"])
         .get();
-    assert_eq!(
-        bytes_counter, 4_096,
-        "chunk-range bytes counter tracks payload"
-    );
+    metrics_exact_check!(eq => bytes_counter, 4_096, "chunk-range bytes counter tracks payload");
 
     metrics.set_sorafs_provider_range_capability("providers", 2);
     let provider_total = metrics
@@ -1175,38 +757,10 @@ fn records_chunk_range_metrics() {
     metrics.inc_sorafs_routing_authority_cache("stale_rejected");
     metrics.inc_sorafs_routing_authority_cache("fork_rejected");
     metrics.inc_sorafs_routing_authority_cache("unbounded-runtime-value");
-    assert_eq!(
-        metrics
-            .torii_sorafs_routing_authority_cache_total
-            .with_label_values(&["hit"])
-            .get(),
-        1,
-        "routing authority cache hit counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_routing_authority_cache_total
-            .with_label_values(&["stale_rejected"])
-            .get(),
-        1,
-        "routing authority stale rejection counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_routing_authority_cache_total
-            .with_label_values(&["fork_rejected"])
-            .get(),
-        1,
-        "routing authority fork rejection counter increments"
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_routing_authority_cache_total
-            .with_label_values(&["invalid"])
-            .get(),
-        1,
-        "routing authority cache labels remain bounded"
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_routing_authority_cache_total .with_label_values(&["hit"]) .get(), 1, "routing authority cache hit counter increments");
+    metrics_exact_check!(eq => metrics .torii_sorafs_routing_authority_cache_total .with_label_values(&["stale_rejected"]) .get(), 1, "routing authority stale rejection counter increments");
+    metrics_exact_check!(eq => metrics .torii_sorafs_routing_authority_cache_total .with_label_values(&["fork_rejected"]) .get(), 1, "routing authority fork rejection counter increments");
+    metrics_exact_check!(eq => metrics .torii_sorafs_routing_authority_cache_total .with_label_values(&["invalid"]) .get(), 1, "routing authority cache labels remain bounded");
 
     metrics.inc_sorafs_range_fetch_throttle("concurrency");
     let throttle_total = metrics
@@ -1216,17 +770,9 @@ fn records_chunk_range_metrics() {
     assert_eq!(throttle_total, 1, "throttle counter increments");
 
     metrics.inc_sorafs_range_fetch_concurrency();
-    assert_eq!(
-        metrics.torii_sorafs_range_fetch_concurrency_current.get(),
-        1,
-        "concurrency gauge increments"
-    );
+    metrics_exact_check!(eq => metrics.torii_sorafs_range_fetch_concurrency_current.get(), 1, "concurrency gauge increments");
     metrics.dec_sorafs_range_fetch_concurrency();
-    assert_eq!(
-        metrics.torii_sorafs_range_fetch_concurrency_current.get(),
-        0,
-        "concurrency gauge decrements"
-    );
+    metrics_exact_check!(eq => metrics.torii_sorafs_range_fetch_concurrency_current.get(), 0, "concurrency gauge decrements");
 }
 
 #[test]
@@ -1238,39 +784,12 @@ fn records_sorafs_gc_metrics() {
     metrics.inc_sorafs_gc_blocked("repair_active");
     metrics.set_sorafs_gc_expired_snapshot(3, 120);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_gc_runs_total
-            .with_label_values(&["success"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gc_evictions_total
-            .with_label_values(&["retention_expired"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gc_bytes_freed_total
-            .with_label_values(&["retention_expired"])
-            .get(),
-        2_048
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gc_blocked_total
-            .with_label_values(&["repair_active"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_gc_runs_total .with_label_values(&["success"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gc_evictions_total .with_label_values(&["retention_expired"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gc_bytes_freed_total .with_label_values(&["retention_expired"]) .get(), 2_048);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gc_blocked_total .with_label_values(&["repair_active"]) .get(), 1);
     assert_eq!(metrics.torii_sorafs_gc_expired_manifests.get(), 3);
-    assert_eq!(
-        metrics.torii_sorafs_gc_oldest_expired_age_seconds.get(),
-        120
-    );
+    metrics_exact_check!(eq => metrics.torii_sorafs_gc_oldest_expired_age_seconds.get(), 120);
 }
 
 #[test]
@@ -1279,17 +798,8 @@ fn records_sorafs_reconciliation_metrics() {
     metrics.inc_sorafs_reconciliation_runs("success");
     metrics.set_sorafs_reconciliation_divergence_count(7);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_reconciliation_runs_total
-            .with_label_values(&["success"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics.torii_sorafs_reconciliation_divergence_count.get(),
-        7
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reconciliation_runs_total .with_label_values(&["success"]) .get(), 1);
+    metrics_exact_check!(eq => metrics.torii_sorafs_reconciliation_divergence_count.get(), 7);
 }
 
 #[test]
@@ -1311,27 +821,10 @@ fn records_orderbook_metrics_used_by_dashboard_and_alerts() {
     metrics.record_sorafs_orderbook_api_request("/v1/sorafs/orderbook/orders", false);
     metrics.record_sorafs_orderbook_api_request("/v1/sorafs/orderbook/orders", true);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_finalized_events_total
-            .with_label_values(&["trade_matched"])
-            .get(),
-        3
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_finalized_events_total .with_label_values(&["trade_matched"]) .get(), 3);
     assert_eq!(metrics.torii_sorafs_orderbook_settlement_backlog.get(), 7);
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_finalized_projection_ready
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_api_requests_total
-            .with_label_values(&["orders", "error"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_finalized_projection_ready .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_api_requests_total .with_label_values(&["orders", "error"]) .get(), 1);
 
     let exported = metrics.try_to_string().expect("metrics text");
     for metric_name in [
@@ -1349,10 +842,7 @@ fn records_orderbook_metrics_used_by_dashboard_and_alerts() {
         "torii_sorafs_orderbook_matcher_scan_book_revision",
         "torii_sorafs_orderbook_api_requests_total",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing orderbook metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing orderbook metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -1388,10 +878,7 @@ fn gateway_compliance_metrics_are_registered_and_exposable() {
         "torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds",
         "torii_sorafs_gateway_compliance_ready",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing gateway compliance metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing gateway compliance metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -1402,26 +889,9 @@ fn orderbook_metric_labels_are_bounded_and_fail_closed() {
     metrics.record_sorafs_orderbook_api_request("/attacker/controlled/path", true);
     metrics.record_sorafs_orderbook_finalized_projection_failure("attacker-controlled-reason");
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_api_requests_total
-            .with_label_values(&["other", "error"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_finalized_projection_failures_total
-            .with_label_values(&["other"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_orderbook_finalized_projection_ready
-            .get(),
-        0
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_api_requests_total .with_label_values(&["other", "error"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_finalized_projection_failures_total .with_label_values(&["other"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_orderbook_finalized_projection_ready .get(), 0);
 }
 
 #[test]
@@ -1437,39 +907,11 @@ fn records_gateway_compliance_metrics_used_by_dashboard_and_alerts() {
     metrics.record_sorafs_gateway_compliance_failure("serving", "expired_catalog");
     metrics.record_sorafs_gateway_compliance_serving_catalog(Some(42), Some(1_800_003_600), true);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_requests_total
-            .with_label_values(&["promote", "success"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_serving_decisions_total
-            .with_label_values(&["manifest_digest", "deny", "legal_safety_hold"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_failures_total
-            .with_label_values(&["serving", "expired_catalog"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_serving_catalog_sequence
-            .get(),
-        42
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds
-            .get(),
-        1_800_003_600
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_requests_total .with_label_values(&["promote", "success"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_serving_decisions_total .with_label_values(&["manifest_digest", "deny", "legal_safety_hold"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_failures_total .with_label_values(&["serving", "expired_catalog"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_serving_catalog_sequence .get(), 42);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds .get(), 1_800_003_600);
     assert_eq!(metrics.torii_sorafs_gateway_compliance_ready.get(), 1);
 
     let exported = metrics.try_to_string().expect("metrics text");
@@ -1481,10 +923,7 @@ fn records_gateway_compliance_metrics_used_by_dashboard_and_alerts() {
         "torii_sorafs_gateway_compliance_serving_catalog_valid_until_seconds",
         "torii_sorafs_gateway_compliance_ready",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing gateway compliance metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing gateway compliance metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -1508,27 +947,9 @@ fn gateway_compliance_metric_labels_are_bounded_and_state_fails_closed() {
     metrics.record_sorafs_gateway_compliance_serving_catalog(Some(9), Some(10), true);
     metrics.mark_sorafs_gateway_compliance_unready();
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_requests_total
-            .with_label_values(&["other", "internal_error"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_serving_decisions_total
-            .with_label_values(&["other", "other", "other"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_gateway_compliance_failures_total
-            .with_label_values(&["other", "internal"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_requests_total .with_label_values(&["other", "internal_error"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_serving_decisions_total .with_label_values(&["other", "other", "other"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_gateway_compliance_failures_total .with_label_values(&["other", "internal"]) .get(), 1);
     assert_eq!(metrics.torii_sorafs_gateway_compliance_ready.get(), 0);
 }
 
@@ -1545,41 +966,11 @@ fn records_hedging_billing_metrics_used_by_dashboard_and_alerts() {
     metrics.set_sorafs_billing_statement_ack_backlog("localnet", 9);
     metrics.set_sorafs_billing_escrow_runway_seconds("localnet", "provider", 172_800);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_hedging_xor_usd_reference_price_micro_usd
-            .with_label_values(&["localnet"])
-            .get(),
-        2_000_000
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_hedging_feed_lag_seconds
-            .with_label_values(&["localnet", "primary"])
-            .get(),
-        120
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_billing_statement_generation_total
-            .with_label_values(&["localnet", "provider"])
-            .get(),
-        2
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_billing_statement_failure_total
-            .with_label_values(&["localnet", "provider"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_billing_statement_ack_backlog
-            .with_label_values(&["localnet"])
-            .get(),
-        9
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_hedging_xor_usd_reference_price_micro_usd .with_label_values(&["localnet"]) .get(), 2_000_000);
+    metrics_exact_check!(eq => metrics .torii_sorafs_hedging_feed_lag_seconds .with_label_values(&["localnet", "primary"]) .get(), 120);
+    metrics_exact_check!(eq => metrics .torii_sorafs_billing_statement_generation_total .with_label_values(&["localnet", "provider"]) .get(), 2);
+    metrics_exact_check!(eq => metrics .torii_sorafs_billing_statement_failure_total .with_label_values(&["localnet", "provider"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_billing_statement_ack_backlog .with_label_values(&["localnet"]) .get(), 9);
 
     let exported = metrics.try_to_string().expect("metrics text");
     for metric_name in [
@@ -1592,10 +983,7 @@ fn records_hedging_billing_metrics_used_by_dashboard_and_alerts() {
         "torii_sorafs_billing_statement_ack_backlog",
         "torii_sorafs_billing_escrow_runway_seconds",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing hedging/billing metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing hedging/billing metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -1617,50 +1005,18 @@ fn records_sorafs_reserve_finalized_projection_metrics() {
     let metrics = Metrics::default();
     record_sample_sorafs_reserve_finalized_projection(&metrics);
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_lifecycle_stage_providers
-            .with_label_values(&["active"])
-            .get(),
-        2
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_lifecycle_stage_providers .with_label_values(&["active"]) .get(), 2);
     assert_eq!(metrics.torii_sorafs_reserve_defaulted_providers.get(), 1);
     assert_eq!(metrics.torii_sorafs_reserve_appeal_backlog.get(), 3);
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_custody_movements
-            .with_label_values(&["approved"])
-            .get(),
-        2
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_chain_reconciled_movements
-            .with_label_values(&["approved"])
-            .get(),
-        2
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_custody_movements .with_label_values(&["approved"]) .get(), 2);
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_chain_reconciled_movements .with_label_values(&["approved"]) .get(), 2);
     let active_credit_draw = metrics
         .torii_sorafs_reserve_credit_draw_micro_xor
         .with_label_values(&["active"])
         .get();
-    assert_eq!(
-        active_credit_draw.to_bits(),
-        120_000_000_f64.to_bits(),
-        "the integer micro-XOR value must be represented exactly"
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_finalized_projection_ready
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_finalized_projection_height
-            .get(),
-        42
-    );
+    metrics_exact_check!(eq => active_credit_draw.to_bits(), 120_000_000_f64.to_bits(), "the integer micro-XOR value must be represented exactly");
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_finalized_projection_ready .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_finalized_projection_height .get(), 42);
 }
 
 #[test]
@@ -1669,44 +1025,16 @@ fn bounds_sorafs_reserve_service_labels_and_records_failures() {
     metrics.record_sorafs_reserve_service_request("top_up", "accepted");
     metrics.inc_sorafs_reserve_service_rate_limit("top_up", "quota");
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_service_requests_total
-            .with_label_values(&["top_up", "accepted"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_service_rate_limit_total
-            .with_label_values(&["top_up", "quota"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_service_requests_total .with_label_values(&["top_up", "accepted"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_service_rate_limit_total .with_label_values(&["top_up", "quota"]) .get(), 1);
 
     metrics.record_sorafs_reserve_service_request("attacker-controlled", "also-controlled");
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_service_requests_total
-            .with_label_values(&["unknown", "unknown"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_service_requests_total .with_label_values(&["unknown", "unknown"]) .get(), 1);
 
     record_sample_sorafs_reserve_finalized_projection(&metrics);
     metrics.record_sorafs_reserve_finalized_projection_failure();
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_finalized_projection_ready
-            .get(),
-        0
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_reserve_finalized_projection_failure_total
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_finalized_projection_ready .get(), 0);
+    metrics_exact_check!(eq => metrics .torii_sorafs_reserve_finalized_projection_failure_total .get(), 1);
 }
 
 #[test]
@@ -1732,10 +1060,7 @@ fn exports_sorafs_reserve_metric_families() {
         "torii_sorafs_reserve_service_requests_total",
         "torii_sorafs_reserve_service_rate_limit_total",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing reserve metric {metric_name} from export:\n{exported}"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing reserve metric {metric_name} from export:\n{exported}");
     }
 }
 
@@ -1752,45 +1077,12 @@ fn records_sorafs_repair_metrics() {
     metrics.inc_sorafs_repair_lease_expired("requeued");
     metrics.inc_sorafs_slash_proposals("submitted");
 
-    assert_eq!(
-        metrics
-            .torii_sorafs_repair_tasks_total
-            .with_label_values(&["queued"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_repair_queue_depth
-            .with_label_values(&["provider-a"])
-            .get(),
-        2
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_repair_queue_depth
-            .with_label_values(&["provider-b"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics.torii_sorafs_repair_backlog_oldest_age_seconds.get(),
-        300
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_repair_lease_expired_total
-            .with_label_values(&["requeued"])
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .torii_sorafs_slash_proposals_total
-            .with_label_values(&["submitted"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .torii_sorafs_repair_tasks_total .with_label_values(&["queued"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_repair_queue_depth .with_label_values(&["provider-a"]) .get(), 2);
+    metrics_exact_check!(eq => metrics .torii_sorafs_repair_queue_depth .with_label_values(&["provider-b"]) .get(), 1);
+    metrics_exact_check!(eq => metrics.torii_sorafs_repair_backlog_oldest_age_seconds.get(), 300);
+    metrics_exact_check!(eq => metrics .torii_sorafs_repair_lease_expired_total .with_label_values(&["requeued"]) .get(), 1);
+    metrics_exact_check!(eq => metrics .torii_sorafs_slash_proposals_total .with_label_values(&["submitted"]) .get(), 1);
 }
 
 #[test]
@@ -1883,19 +1175,7 @@ fn exports_canonical_gateway_metric_families() {
         profile: "unknown",
     };
     metrics.start_sorafs_gateway_request(request);
-    assert_eq!(
-        metrics
-            .sorafs_gateway_active
-            .with_label_values(&[
-                request.endpoint,
-                request.method,
-                request.variant,
-                request.chunker,
-                request.profile,
-            ])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .sorafs_gateway_active .with_label_values(&[ request.endpoint, request.method, request.variant, request.chunker, request.profile, ]) .get(), 1);
 
     let response = SorafsGatewayResponseMetricLabels {
         request,
@@ -1916,27 +1196,9 @@ fn exports_canonical_gateway_metric_families() {
         "206",
         response.error_code,
     ];
-    assert_eq!(
-        metrics
-            .sorafs_gateway_responses_total
-            .with_label_values(&response_labels)
-            .get(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_gateway_ttfb_ms
-            .with_label_values(&response_labels)
-            .get_sample_count(),
-        1
-    );
-    assert_eq!(
-        metrics
-            .sorafs_gateway_proof_verifications_total
-            .with_label_values(&["sf1", "failure", "sequence_invalid"])
-            .get(),
-        1
-    );
+    metrics_exact_check!(eq => metrics .sorafs_gateway_responses_total .with_label_values(&response_labels) .get(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_gateway_ttfb_ms .with_label_values(&response_labels) .get_sample_count(), 1);
+    metrics_exact_check!(eq => metrics .sorafs_gateway_proof_verifications_total .with_label_values(&["sf1", "failure", "sequence_invalid"]) .get(), 1);
 
     let exported = metrics.try_to_string().expect("gateway metrics text");
     for metric_name in [
@@ -1946,20 +1208,14 @@ fn exports_canonical_gateway_metric_families() {
         "sorafs_gateway_proof_verifications_total",
         "sorafs_gateway_proof_duration_ms_bucket",
     ] {
-        assert!(
-            exported.contains(metric_name),
-            "missing canonical gateway metric {metric_name} from export"
-        );
+        metrics_exact_check!(bool => exported.contains(metric_name), "missing canonical gateway metric {metric_name} from export");
     }
     for retired_name in [
         "sorafs_gateway_requests_total",
         "sorafs_gateway_proof_events_total",
         "sorafs_gateway_proof_latency_ms",
     ] {
-        assert!(
-            !exported.contains(retired_name),
-            "retired gateway metric {retired_name} must not be exported"
-        );
+        metrics_exact_check!(bool => !exported.contains(retired_name), "retired gateway metric {retired_name} must not be exported");
     }
 }
 
@@ -1991,10 +1247,7 @@ fn records_gateway_fixture_metadata() {
         .torii_sorafs_gateway_fixture_info
         .with_label_values(&["v1", "sf1", "deadbeef"])
         .get();
-    assert_eq!(
-        gauge, 123,
-        "fixture metadata gauge stores release timestamp"
-    );
+    metrics_exact_check!(eq => gauge, 123, "fixture metadata gauge stores release timestamp");
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2440,10 +1693,7 @@ fn status_from_metrics_includes_queue_and_block_liveness() {
     assert_eq!(status.queue_queued, 5);
     assert_eq!(status.queue_inflight, 3);
     assert_eq!(status.last_block_committed_at_ms, now.saturating_sub(250));
-    assert_eq!(
-        status.last_non_empty_block_committed_at_ms,
-        now.saturating_sub(500)
-    );
+    metrics_exact_check!(eq => status.last_non_empty_block_committed_at_ms, now.saturating_sub(500));
     assert!(status.time_since_last_block_ms >= 250);
     assert!(status.time_since_last_non_empty_block_ms >= 500);
 }

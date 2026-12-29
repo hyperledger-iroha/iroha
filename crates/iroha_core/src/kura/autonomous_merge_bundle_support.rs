@@ -2560,11 +2560,9 @@ impl Kura {
                 ));
             }
             if !self.sync_bound_progress_sidecar(bound, AutonomousLaneMergeBundleV1::FORMAT_LABEL) {
-                return Err(Error::IO(
-                    std::io::Error::other(
-                        "failed to make existing autonomous merge bundle durable",
-                    ),
-                    data_path,
+                return Err(io_other_at(
+                    &data_path,
+                    "failed to make existing autonomous merge bundle durable",
                 ));
             }
             self.consume_autonomous_bundle_pair_capacity(source)?;
@@ -2645,9 +2643,9 @@ impl Kura {
             SidecarIndexOrigin::FirstWrite,
             &namespace,
         ) {
-            return Err(Error::IO(
-                std::io::Error::other("failed to persist autonomous merge bundle"),
-                data_path,
+            return Err(io_other_at(
+                &data_path,
+                "failed to persist autonomous merge bundle",
             ));
         }
         let mut readback_pair = self.open_bound_progress_pair(&data_path, &index_path)?;

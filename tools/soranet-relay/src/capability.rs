@@ -645,20 +645,19 @@ mod tests {
         }
     }
 
-    fn sample_client_vector() -> Vec<u8> {
-        let mut bytes = Vec::new();
+    fn push_required_security(bytes: &mut Vec<u8>, kem: KemId) {
+        push_tlv(bytes, TYPE_PQ_KEM, &[kem.code(), REQUIRED_FLAG]).expect("pqkem TLV");
         push_tlv(
-            &mut bytes,
-            TYPE_PQ_KEM,
-            &[KemId::MlKem768.code(), REQUIRED_FLAG],
-        )
-        .expect("pqkem TLV");
-        push_tlv(
-            &mut bytes,
+            bytes,
             TYPE_PQ_SIG,
             &[SignatureId::Dilithium3.code(), REQUIRED_FLAG],
         )
         .expect("pqsig TLV");
+    }
+
+    fn sample_client_vector() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_required_security(&mut bytes, KemId::MlKem768);
         push_tlv(&mut bytes, TYPE_PADDING, &1024u16.to_le_bytes()).expect("padding TLV");
         let value = sample_constant_rate(ConstantRateMode::BestEffort).encode_value();
         push_tlv(&mut bytes, TYPE_CONSTANT_RATE, &value).expect("constant-rate TLV");
@@ -668,6 +667,10 @@ mod tests {
     }
 
     fn sample_server_caps() -> ServerCapabilities {
+        sample_server_caps_with_rate(Some(ConstantRateMode::Strict))
+    }
+
+    fn sample_server_caps_with_rate(mode: Option<ConstantRateMode>) -> ServerCapabilities {
         ServerCapabilities::new(
             vec![KemAdvertisement {
                 id: KemId::MlKem768,
@@ -680,7 +683,7 @@ mod tests {
             1024,
             Some([0xAA; 32]),
             0x01,
-            Some(sample_constant_rate(ConstantRateMode::Strict)),
+            mode.map(sample_constant_rate),
         )
     }
 
@@ -722,18 +725,7 @@ mod tests {
     #[test]
     fn required_kem_missing_fails() {
         let mut bytes = Vec::new();
-        push_tlv(
-            &mut bytes,
-            TYPE_PQ_KEM,
-            &[KemId::MlKem1024.code(), REQUIRED_FLAG],
-        )
-        .expect("pqkem TLV");
-        push_tlv(
-            &mut bytes,
-            TYPE_PQ_SIG,
-            &[SignatureId::Dilithium3.code(), REQUIRED_FLAG],
-        )
-        .expect("pqsig TLV");
+        push_required_security(&mut bytes, KemId::MlKem1024);
         push_tlv(&mut bytes, TYPE_TRANSCRIPT_COMMIT, &[0xAA; 32]).expect("commit TLV");
 
         let client = parse_client_advertisement(&bytes).expect("parse client");
@@ -761,20 +753,7 @@ mod tests {
     fn constant_rate_strict_requires_server_support() {
         let mut client = parse_client_advertisement(&sample_client_vector()).expect("parse");
         client.constant_rate = Some(sample_constant_rate(ConstantRateMode::Strict));
-        let server = ServerCapabilities::new(
-            vec![KemAdvertisement {
-                id: KemId::MlKem768,
-                required: true,
-            }],
-            vec![SignatureAdvertisement {
-                id: SignatureId::Dilithium3,
-                required: true,
-            }],
-            1024,
-            Some([0xAA; 32]),
-            0x01,
-            Some(sample_constant_rate(ConstantRateMode::BestEffort)),
-        );
+        let server = sample_server_caps_with_rate(Some(ConstantRateMode::BestEffort));
         let err = negotiate_capabilities(&client, &server).unwrap_err();
         matches!(err, CapabilityError::ConstantRateStrictRequired);
     }
@@ -792,20 +771,7 @@ mod tests {
     #[test]
     fn constant_rate_best_effort_allows_degraded_session() {
         let client = parse_client_advertisement(&sample_client_vector()).expect("parse");
-        let server = ServerCapabilities::new(
-            vec![KemAdvertisement {
-                id: KemId::MlKem768,
-                required: true,
-            }],
-            vec![SignatureAdvertisement {
-                id: SignatureId::Dilithium3,
-                required: true,
-            }],
-            1024,
-            Some([0xAA; 32]),
-            0x01,
-            None,
-        );
+        let server = sample_server_caps_with_rate(None);
         let negotiated = negotiate_capabilities(&client, &server).expect("negotiate");
         assert!(negotiated.constant_rate.is_none());
     }
@@ -814,20 +780,7 @@ mod tests {
     fn constant_rate_strict_request_rejected_when_server_disabled() {
         let mut client = parse_client_advertisement(&sample_client_vector()).expect("parse");
         client.constant_rate = Some(sample_constant_rate(ConstantRateMode::Strict));
-        let server = ServerCapabilities::new(
-            vec![KemAdvertisement {
-                id: KemId::MlKem768,
-                required: true,
-            }],
-            vec![SignatureAdvertisement {
-                id: SignatureId::Dilithium3,
-                required: true,
-            }],
-            1024,
-            Some([0xAA; 32]),
-            0x01,
-            None,
-        );
+        let server = sample_server_caps_with_rate(None);
         let err = negotiate_capabilities(&client, &server).unwrap_err();
         assert!(matches!(err, CapabilityError::ConstantRateUnsupported));
     }

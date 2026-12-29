@@ -779,6 +779,86 @@ v2_apply_test!(
             .bind_execution_batch(&reference, lane_count)
             .expect("bind exact autonomous execution batch");
         let (checked, projection) = checked_apply_carrier();
+        let witness = *checked
+            .first_release_witness()
+            .expect("production ApplyCarrier checker must attach its V1 witness");
+        assert!(
+            crate::sumeragi::v2_core::authenticate_production_in_flight_first_release_transition_witness_v1(
+                projection,
+                witness,
+            ),
+            "the attached witness must authenticate the exact action, parameters, states, and model source",
+        );
+        for tampered in [
+            crate::sumeragi::v2_core::ProductionInFlightFirstReleaseTransitionWitnessV1 {
+                action: IN_FLIGHT_FIRST_RELEASE_ACTION_REPAIR_POST_CARRIER,
+                ..witness
+            },
+            crate::sumeragi::v2_core::ProductionInFlightFirstReleaseTransitionWitnessV1 {
+                before_state_digest: crate::sumeragi::v2_core::ProductionDigest256Projection {
+                    word0: witness.before_state_digest.word0 ^ 1,
+                    ..witness.before_state_digest
+                },
+                ..witness
+            },
+            crate::sumeragi::v2_core::ProductionInFlightFirstReleaseTransitionWitnessV1 {
+                after_state_digest: crate::sumeragi::v2_core::ProductionDigest256Projection {
+                    word0: witness.after_state_digest.word0 ^ 1,
+                    ..witness.after_state_digest
+                },
+                ..witness
+            },
+            crate::sumeragi::v2_core::ProductionInFlightFirstReleaseTransitionWitnessV1 {
+                source_identity: crate::sumeragi::v2_core::ProductionDigest256Projection {
+                    word0: witness.source_identity.word0 ^ 1,
+                    ..witness.source_identity
+                },
+                ..witness
+            },
+        ] {
+            assert!(
+                !crate::sumeragi::v2_core::authenticate_production_in_flight_first_release_transition_witness_v1(
+                    projection,
+                    tampered,
+                ),
+                "a tampered witness must fail independent authentication",
+            );
+        }
+        let snapshot_stutter = ProductionInFlightFirstReleaseTransitionProjection {
+            action: crate::sumeragi::v2_core::IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT,
+            actor: 0,
+            target: 0,
+            before: projection.before,
+            after: projection.before,
+        };
+        assert!(
+            crate::sumeragi::v2_core::check_production_in_flight_first_release_replay_step_v1(
+                snapshot_stutter,
+                crate::sumeragi::v2_core::ProductionInFlightFirstReleaseReplayStepV1::ComposedNext,
+            )
+            .is_none(),
+            "a named stutter must not pass as an ordinary composed Next step",
+        );
+        assert!(
+            crate::sumeragi::v2_core::check_production_in_flight_first_release_replay_step_v1(
+                snapshot_stutter,
+                crate::sumeragi::v2_core::ProductionInFlightFirstReleaseReplayStepV1::RecoverReservationSnapshotStutter,
+            )
+            .is_some(),
+            "the exact unchanged snapshot reconstruction must pass its explicit stutter class",
+        );
+        let changed_snapshot = ProductionInFlightFirstReleaseTransitionProjection {
+            after: projection.after,
+            ..snapshot_stutter
+        };
+        assert!(
+            crate::sumeragi::v2_core::check_production_in_flight_first_release_replay_step_v1(
+                changed_snapshot,
+                crate::sumeragi::v2_core::ProductionInFlightFirstReleaseReplayStepV1::RecoverReservationSnapshotStutter,
+            )
+            .is_none(),
+            "a state-changing step must not pass through a stutter classification",
+        );
         exact
             .push(checked, projection)
             .expect("retain exact checked ApplyCarrier transition");

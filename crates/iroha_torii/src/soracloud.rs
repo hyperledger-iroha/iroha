@@ -7,12 +7,37 @@
 //! top-level POST request schema is strict and excludes inline account
 //! authority/private-key fields; caller identity comes only from the verified
 //! HTTP signature or witness headers.
+//! Node-local autonomy summaries are read through the same 16 MiB V1 ceiling
+//! enforced by the runtime writer and from a stable direct file description.
+
+#[cfg(test)]
+const TORII_SORACLOUD_LOGICAL_CASE_INVENTORY: &str =
+    include_str!("soracloud/logical_case_inventory.v1.tsv");
+
+#[allow(unused_macros)]
+macro_rules! torii_soracloud_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $path:literal, $ordinal:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = ($opening_name, $path, $ordinal, "sync", $attr_sha, $body_sha, $assertion_sha, $assertion_count, "428b62f157d4784f41e9331b7b18671f5cef0fa39a243fb046f5b1b8335c9ac3", "f92424de3a2f6629269fb80aa2d7b869bae06297fbe2ca068b904969ee25c90b", "fa2a2c1081377e00144f3899f7988d944739aad304e3da36c1046b3604a2d275", "d4c865ff4606d417896636e2a8154d9e051d07f59c49f351e13a08bfeb012c95", "f418352483d2a0e67634b7dd948b92041e42b713dd9a1e96cba2772b6e27ea3d", "26eb678414ed15b691c11afcee19f55ae2b0294fe3bb5c3c2c85ddb52942f3f5", TORII_SORACLOUD_LOGICAL_CASE_INVENTORY, "37f19b31b4d4852b93f79ef9c3954f7b97cadb9da130c80f8c322fa1dd5b4415");
+            $body
+        }
+    };
+    ($(#[$attr:meta])* async $id:ident, $opening_name:literal, $path:literal, $ordinal:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        async fn $id() {
+            let _logical_case_inventory = ($opening_name, $path, $ordinal, "async", $attr_sha, $body_sha, $assertion_sha, $assertion_count, "428b62f157d4784f41e9331b7b18671f5cef0fa39a243fb046f5b1b8335c9ac3", "f92424de3a2f6629269fb80aa2d7b869bae06297fbe2ca068b904969ee25c90b", "fa2a2c1081377e00144f3899f7988d944739aad304e3da36c1046b3604a2d275", "d4c865ff4606d417896636e2a8154d9e051d07f59c49f351e13a08bfeb012c95", "f418352483d2a0e67634b7dd948b92041e42b713dd9a1e96cba2772b6e27ea3d", "26eb678414ed15b691c11afcee19f55ae2b0294fe3bb5c3c2c85ddb52942f3f5", TORII_SORACLOUD_LOGICAL_CASE_INVENTORY, "37f19b31b4d4852b93f79ef9c3954f7b97cadb9da130c80f8c322fa1dd5b4415");
+            $body
+        }
+    };
+}
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, Read as _},
     num::NonZeroU64,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     time::Duration,
 };
 
@@ -24,13 +49,13 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use iroha_core::soracloud_runtime::{
     HF_GENERATED_AGENT_AUTONOMY_BUDGET_UNITS, HF_GENERATED_AGENT_LEASE_TICKS,
+    SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1,
     SoracloudApartmentAutonomyExecutionSummaryV1, SoracloudApartmentExecutionRequest,
     SoracloudLocalReadKind, SoracloudPrivateUploadedModelExecutionRequestV1,
     SoracloudQuantizedCpuModelV1, SoracloudQuantizedRoundingV1, SoracloudRuntimeExecutionErrorKind,
     SoracloudRuntimeHfSourcePlan, SoracloudRuntimeHfSourceStatus,
-    SoracloudUploadedModelEncryptionRecipient, build_soracloud_hf_generated_agent_manifest,
-    build_soracloud_hf_generated_service_bundle, execute_private_uploaded_model_quantized_cpu_v1,
-    soracloud_hf_generated_source_binding,
+    build_soracloud_hf_generated_agent_manifest, build_soracloud_hf_generated_service_bundle,
+    execute_private_uploaded_model_quantized_cpu_v1, soracloud_hf_generated_source_binding,
 };
 use iroha_core::state::{StateReadOnly, WorldReadOnly};
 use iroha_crypto::{Algorithm, Hash, PublicKey, Signature};
@@ -112,6 +137,9 @@ use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSe
 use tokio::sync::RwLock;
 
 use crate::{JsonBody, NoritoJson, NoritoQuery, SharedAppState};
+
+mod bounded_public_response;
+mod hf_model_info_response;
 
 const CONTROL_PLANE_SCHEMA_VERSION: u16 = 1;
 const PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME: &str = "soracloud/public_service_discovery";
@@ -2895,62 +2923,26 @@ async fn derive_hf_resource_profile(
             response.status()
         )));
     }
-    let body = response.bytes().await.map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to read Hugging Face model info response from {info_url}: {err}"
-        ))
-    })?;
-    let model_info: norito::json::Value = norito::json::from_slice(&body).map_err(|err| {
-        SoracloudError::internal(format!(
-            "failed to decode Hugging Face model info JSON for `{repo_id}@{resolved_revision}`: {err}"
-        ))
-    })?;
-    let sibling_paths = model_info
-        .get("siblings")
-        .and_then(norito::json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.get("rfilename").and_then(norito::json::Value::as_str))
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-
-    let select_paths = |extensions: &[&str]| {
-        sibling_paths
-            .iter()
-            .filter(|path| {
-                let normalized = path.to_ascii_lowercase();
-                extensions
-                    .iter()
-                    .any(|extension| normalized.ends_with(extension))
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let (backend_family, model_format, weight_files) = if let files @ [_first, ..] =
-        select_paths(&[".gguf"]).as_slice()
-    {
-        (
-            SoraHfBackendFamilyV1::Gguf,
-            SoraHfModelFormatV1::Gguf,
-            files.to_vec(),
-        )
-    } else if let files @ [_first, ..] = select_paths(&[".safetensors"]).as_slice() {
-        (
-            SoraHfBackendFamilyV1::Transformers,
-            SoraHfModelFormatV1::Safetensors,
-            files.to_vec(),
-        )
-    } else if let files @ [_first, ..] = select_paths(&[".bin", ".pt", ".pth"]).as_slice() {
-        (
-            SoraHfBackendFamilyV1::Transformers,
-            SoraHfModelFormatV1::PyTorch,
-            files.to_vec(),
-        )
-    } else {
+    let body = hf_model_info_response::read(response, config, repo_id, resolved_revision).await?;
+    let model_info = hf_model_info_response::decode(&body, config, repo_id, resolved_revision)?;
+    // The decoded tree owns its strings, so the bounded wire buffer need not
+    // remain resident while the provider-controlled sibling list is handled.
+    drop(body);
+    let Some((backend_family, model_format, weight_files)) =
+        hf_model_info_response::select_weight_files(
+            &model_info,
+            config,
+            repo_id,
+            resolved_revision,
+        )?
+    else {
         return Err(SoracloudError::conflict(format!(
             "no supported Hugging Face model weights were found for `{repo_id}@{resolved_revision}`"
         )));
     };
+    // Release the decoded metadata before issuing one HEAD request per selected
+    // weight file; only the paths needed for deterministic profile derivation remain.
+    drop(model_info);
 
     let mut required_model_bytes = 0_u64;
     for file_path in &weight_files {
@@ -7693,20 +7685,6 @@ fn authoritative_agent_execution_audit_record(
     }
 }
 
-fn authoritative_uploaded_model_encryption_recipient(
-    recipient: SoracloudUploadedModelEncryptionRecipient,
-) -> SoraUploadedModelEncryptionRecipientV1 {
-    SoraUploadedModelEncryptionRecipientV1 {
-        schema_version: recipient.schema_version,
-        key_id: recipient.key_id,
-        key_version: recipient.key_version,
-        kem: recipient.kem,
-        aead: recipient.aead,
-        public_key_bytes: recipient.public_key_bytes,
-        public_key_fingerprint: recipient.public_key_fingerprint,
-    }
-}
-
 fn authoritative_agent_runtime_receipt_for_run(
     world: &impl WorldReadOnly,
     run: &SoraAgentAutonomyRunRecordV1,
@@ -7798,6 +7776,107 @@ fn authoritative_agent_runtime_recent_runs(
         .collect()
 }
 
+#[cfg(unix)]
+fn same_agent_runtime_summary_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.nlink() == 1
+        && right.nlink() == 1
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+
+#[cfg(windows)]
+fn same_agent_runtime_summary_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    left.volume_serial_number().is_some()
+        && left.volume_serial_number() == right.volume_serial_number()
+        && left.file_index().is_some()
+        && left.file_index() == right.file_index()
+        && left.number_of_links() == Some(1)
+        && right.number_of_links() == Some(1)
+        && left.file_size() == right.file_size()
+        && left.last_write_time() == right.last_write_time()
+        && left.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && right.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_agent_runtime_summary_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    false
+}
+
+fn read_agent_runtime_execution_summary_bytes(path: &FsPath) -> io::Result<Vec<u8>> {
+    let named_before = fs::symlink_metadata(path)?;
+    if named_before.file_type().is_symlink()
+        || !named_before.is_file()
+        || named_before.len() > SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud autonomy summary is not a bounded direct regular file",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let opened_before = file.metadata()?;
+    if !opened_before.is_file() || !same_agent_runtime_summary_file(&named_before, &opened_before) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud autonomy summary changed while opening",
+        ));
+    }
+    let expected_len = usize::try_from(opened_before.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud autonomy summary length is not addressable",
+        )
+    })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected_len)
+        .map_err(|error| io::Error::other(format!("reserve bounded summary buffer: {error}")))?;
+    bytes.resize(expected_len, 0);
+    file.read_exact(&mut bytes)?;
+    let mut growth_probe = [0_u8; 1];
+    if file.read(&mut growth_probe)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud autonomy summary grew beyond its admitted length",
+        ));
+    }
+    let opened_after = file.metadata()?;
+    let named_after = fs::symlink_metadata(path)?;
+    if named_after.file_type().is_symlink()
+        || !named_after.is_file()
+        || !same_agent_runtime_summary_file(&opened_before, &opened_after)
+        || !same_agent_runtime_summary_file(&opened_after, &named_after)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Soracloud autonomy summary changed during bounded read",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_agent_runtime_execution_summary(
     state_dir: &std::path::Path,
     apartment_name: &str,
@@ -7809,7 +7888,7 @@ fn read_agent_runtime_execution_summary(
         .join("runs")
         .join(sanitize_runtime_path_component(run_id))
         .join("execution_summary.json");
-    let summary_bytes = match fs::read(&summary_path) {
+    let summary_bytes = match read_agent_runtime_execution_summary_bytes(&summary_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -9622,7 +9701,7 @@ pub(crate) async fn handle_service_public_discovery(
         Err(err) => return err.into_response(),
     };
     match authoritative_service_public_discovery_response(&app, service_name.as_ref(), None) {
-        Ok(response) => JsonBody(response).into_response(),
+        Ok(response) => bounded_public_response::json(&response),
         Err(err) => err.into_response(),
     }
 }
@@ -9658,7 +9737,7 @@ pub(crate) async fn handle_service_revision_public_discovery(
         service_name.as_ref(),
         Some(service_version),
     ) {
-        Ok(response) => JsonBody(response).into_response(),
+        Ok(response) => bounded_public_response::json(&response),
         Err(err) => err.into_response(),
     }
 }
@@ -10668,10 +10747,7 @@ pub(crate) async fn handle_uploaded_model_encryption_recipient(
         )
         .into_response();
     };
-    JsonBody(UploadedModelEncryptionRecipientResponse {
-        recipient: authoritative_uploaded_model_encryption_recipient(recipient),
-    })
-    .into_response()
+    bounded_public_response::encryption_recipient(recipient)
 }
 
 pub(crate) async fn handle_uploaded_model_status(
@@ -12437,6 +12513,32 @@ mod tests {
 
     use crate::tests_runtime_handlers::mk_app_state_for_tests_with_world;
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn autonomy_summary_reader_accepts_v1_limit_and_rejects_first_overflow_byte() {
+        let directory = tempfile::tempdir().expect("temporary autonomy summary directory");
+        let path = directory.path().join("execution_summary.json");
+        let limit = SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_MAX_BYTES_V1;
+        let file = fs::File::create(&path).expect("create exact-bound sparse summary");
+        file.set_len(limit)
+            .expect("size exact-bound sparse summary");
+        drop(file);
+        let exact = read_agent_runtime_execution_summary_bytes(&path)
+            .expect("an exact-bound direct summary is accepted");
+        assert_eq!(u64::try_from(exact.len()).expect("length fits u64"), limit);
+        drop(exact);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen summary for overflow fixture");
+        file.set_len(limit.saturating_add(1))
+            .expect("size overflowing sparse summary");
+        drop(file);
+        let error = read_agent_runtime_execution_summary_bytes(&path)
+            .expect_err("the first byte beyond the V1 summary ceiling must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
     fn checked_test_signature(private_key: &iroha_crypto::PrivateKey, payload: &[u8]) -> Signature {
         Signature::try_new(private_key, payload).expect("test fixture signing should succeed")
     }
@@ -12446,29 +12548,7 @@ mod tests {
             .expect("test fixture key derivation should succeed")
     }
 
-    #[test]
-    fn fhe_policy_lifecycle_actions_keep_distinct_control_plane_identity() {
-        for (source, expected, label) in [
-            (
-                SoraServiceLifecycleActionV1::FhePolicyRegister,
-                SoracloudAction::FhePolicyRegister,
-                "fhe_policy_register",
-            ),
-            (
-                SoraServiceLifecycleActionV1::FhePolicyRotate,
-                SoracloudAction::FhePolicyRotate,
-                "fhe_policy_rotate",
-            ),
-            (
-                SoraServiceLifecycleActionV1::FhePolicyRevoke,
-                SoracloudAction::FhePolicyRevoke,
-                "fhe_policy_revoke",
-            ),
-        ] {
-            assert_eq!(audit_action_to_control_plane_action(source), expected);
-            assert_eq!(soracloud_action_label(expected), label);
-        }
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0001, "fhe_policy_lifecycle_actions_keep_distinct_control_plane_identity", "soracloud.rs", 1, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae40d9845e19f3b859a471d54212ee7dd98f22db3828d77c084ce9802fe6ee20", "77a1cb66bccafef6e81e3cc49d177339a25ae6940af2625f7fe052171b378fe0", 2 => { for (source, expected, label) in [ ( SoraServiceLifecycleActionV1::FhePolicyRegister, SoracloudAction::FhePolicyRegister, "fhe_policy_register", ), ( SoraServiceLifecycleActionV1::FhePolicyRotate, SoracloudAction::FhePolicyRotate, "fhe_policy_rotate", ), ( SoraServiceLifecycleActionV1::FhePolicyRevoke, SoracloudAction::FhePolicyRevoke, "fhe_policy_revoke", ), ] { assert_eq!(audit_action_to_control_plane_action(source), expected); assert_eq!(soracloud_action_label(expected), label); } });
 
     fn checked_test_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).unwrap_or_else(|err| {
@@ -12919,172 +12999,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn signed_mutation_request_rejects_inline_signing_material() {
-        let key_pair = checked_test_keypair(0x60);
-        let request = signed_rollback_request("inline-secret-test", None, &key_pair);
-        let mut payload = norito::json::Map::new();
-        payload.insert(
-            "service_name".to_owned(),
-            norito::json::Value::from(request.payload.service_name),
-        );
-        payload.insert("target_version".to_owned(), norito::json::Value::Null);
-        let mut fields = norito::json::Map::new();
-        fields.insert("payload".to_owned(), norito::json::Value::Object(payload));
-        fields.insert(
-            "provenance".to_owned(),
-            norito::json::to_value(&request.provenance)
-                .expect("serialize valid request provenance"),
-        );
-        fields.insert(
-            "authority".to_owned(),
-            norito::json::Value::from("inline-authority-is-forbidden"),
-        );
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0002, "signed_mutation_request_rejects_inline_signing_material", "soracloud.rs", 5, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "348d31fa19c62de4b95c9389fdec27354a4e387a32781fd0fa92b91ef7b49b91", "57d73a1c336aca8752aa1917741412a900d0ca311cfa04c7953b31ca7256e7c2", 1 => { let key_pair = checked_test_keypair(0x60); let request = signed_rollback_request("inline-secret-test", None, &key_pair); let mut payload = norito::json::Map::new(); payload.insert( "service_name".to_owned(), norito::json::Value::from(request.payload.service_name), ); payload.insert("target_version".to_owned(), norito::json::Value::Null); let mut fields = norito::json::Map::new(); fields.insert("payload".to_owned(), norito::json::Value::Object(payload)); fields.insert( "provenance".to_owned(), norito::json::to_value(&request.provenance) .expect("serialize valid request provenance"), ); fields.insert( "authority".to_owned(), norito::json::Value::from("inline-authority-is-forbidden"), ); let error = norito::json::from_value::<SignedRollbackRequest>(norito::json::Value::Object(fields)) .expect_err("inline signing material must be rejected during decoding"); assert!( error.to_string().contains("unknown field `authority`"), "unexpected inline-authority rejection: {error}" ); });
 
-        let error =
-            norito::json::from_value::<SignedRollbackRequest>(norito::json::Value::Object(fields))
-                .expect_err("inline signing material must be rejected during decoding");
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0003, "soracloud_post_requests_reject_inline_signing_fields_during_decode", "soracloud.rs", 6, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d1919d6965f11d76024c2dbb7d11f46472347ca282d33283b6ca0df821ef4d47", "ecb1c61c7db31f0fcb1ef8de0a98c6147bf8e85228c4884d70a38d0f5f633354", 1 => { macro_rules! assert_rejects_inline_signing_fields { ($($request:ty),+ $(,)?) => { $( for field in ["authority", "private_key"] { let json = format!(r#"{{"{field}":"must-not-cross-torii"}}"#); let error = norito::json::from_str::<$request>(&json) .expect_err("retired inline signing field must fail JSON admission"); let message = error.to_string(); assert!( message.contains("unknown field") && message.contains(field), "{} admitted retired field `{field}`: {message}", stringify!($request), ); } )+ }; } assert_rejects_inline_signing_fields!( SignedBundleRequest, SignedAppInfraRequest, SignedRollbackRequest, SignedStateMutationRequest, SignedServiceConfigSetRequest, SignedServiceConfigDeleteRequest, SignedServiceSecretSetRequest, SignedServiceSecretDeleteRequest, SignedRolloutAdvanceRequest, SignedAgentDeployRequest, SignedAgentLeaseRenewRequest, SignedHfDeployRequest, SignedHfLeaseLeaveRequest, SignedHfLeaseRenewRequest, SignedModelHostAdvertiseRequest, SignedModelHostHeartbeatRequest, SignedModelHostWithdrawRequest, SignedAgentRestartRequest, SignedAgentPolicyRevokeRequest, SignedAgentWalletSpendRequest, SignedAgentWalletApproveRequest, SignedAgentMessageSendRequest, SignedAgentMessageAckRequest, SignedAgentArtifactAllowRequest, SignedAgentAutonomyRunRequest, SignedFheJobRunRequest, SignedTrainingJobStartRequest, SignedTrainingJobCheckpointRequest, SignedTrainingJobRetryRequest, SignedModelWeightRegisterRequest, SignedModelWeightPromoteRequest, SignedModelWeightRollbackRequest, SignedModelArtifactRegisterRequest, SignedUploadedModelRegisterRequest, SignedDecryptionRequest, SignedCiphertextQueryRequest, PrivateUploadedModelExecuteRequest, AgentAutonomyFinalizeRequest, ); });
 
-        assert!(
-            error.to_string().contains("unknown field `authority`"),
-            "unexpected inline-authority rejection: {error}"
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0004, "require_soracloud_mutation_signer_derives_authority_from_verified_headers", "soracloud.rs", 7, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "262a59f7532dfa7321e47388169e6994f9beff38827f633997a21739b1c607ea", "1e4dd7ecde35b07114154b4f3093009a1987c3582725110e380e61d1cbe7d070", 2 => { let key_pair = checked_test_keypair(0x60); let account = AccountId::new(key_pair.public_key().clone()); let headers = verified_request_headers(&account, key_pair.public_key()); let provenance = ManifestProvenance { signer: key_pair.public_key().clone(), signature: checked_test_signature(key_pair.private_key(), b"mutation"), }; let signer = require_soracloud_mutation_signer(&headers, &provenance) .expect("verified headers and matching provenance must identify the mutation signer"); assert_eq!(signer.authority, account); assert_eq!(signer.request_signer, provenance.signer); });
 
-    #[test]
-    fn soracloud_post_requests_reject_inline_signing_fields_during_decode() {
-        macro_rules! assert_rejects_inline_signing_fields {
-            ($($request:ty),+ $(,)?) => {
-                $(
-                    for field in ["authority", "private_key"] {
-                        let json = format!(r#"{{"{field}":"must-not-cross-torii"}}"#);
-                        let error = norito::json::from_str::<$request>(&json)
-                            .expect_err("retired inline signing field must fail JSON admission");
-                        let message = error.to_string();
-                        assert!(
-                            message.contains("unknown field") && message.contains(field),
-                            "{} admitted retired field `{field}`: {message}",
-                            stringify!($request),
-                        );
-                    }
-                )+
-            };
-        }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0005, "app_infra_request_rejects_inline_signing_fields_in_nested_service_bundles", "soracloud.rs", 8, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "97810247297e912085a71a941c8bdfb5fa2358710501b88bc18efbcca68c5418", "66c7decdcb043eb7958746e18a4a8b7e3c2cd0848c1aac21eb13009168821fce", 1 => { for field in ["authority", "private_key"] { let json = format!(r#"{{"deploy_services":[{{"{field}":"must-not-cross-torii"}}]}}"#); let error = norito::json::from_str::<SignedAppInfraRequest>(&json) .expect_err("nested service bundle signing material must fail JSON admission"); let message = error.to_string(); assert!( message.contains("unknown field") && message.contains(field), "nested retired field `{field}` was not rejected: {message}" ); } });
 
-        assert_rejects_inline_signing_fields!(
-            SignedBundleRequest,
-            SignedAppInfraRequest,
-            SignedRollbackRequest,
-            SignedStateMutationRequest,
-            SignedServiceConfigSetRequest,
-            SignedServiceConfigDeleteRequest,
-            SignedServiceSecretSetRequest,
-            SignedServiceSecretDeleteRequest,
-            SignedRolloutAdvanceRequest,
-            SignedAgentDeployRequest,
-            SignedAgentLeaseRenewRequest,
-            SignedHfDeployRequest,
-            SignedHfLeaseLeaveRequest,
-            SignedHfLeaseRenewRequest,
-            SignedModelHostAdvertiseRequest,
-            SignedModelHostHeartbeatRequest,
-            SignedModelHostWithdrawRequest,
-            SignedAgentRestartRequest,
-            SignedAgentPolicyRevokeRequest,
-            SignedAgentWalletSpendRequest,
-            SignedAgentWalletApproveRequest,
-            SignedAgentMessageSendRequest,
-            SignedAgentMessageAckRequest,
-            SignedAgentArtifactAllowRequest,
-            SignedAgentAutonomyRunRequest,
-            SignedFheJobRunRequest,
-            SignedTrainingJobStartRequest,
-            SignedTrainingJobCheckpointRequest,
-            SignedTrainingJobRetryRequest,
-            SignedModelWeightRegisterRequest,
-            SignedModelWeightPromoteRequest,
-            SignedModelWeightRollbackRequest,
-            SignedModelArtifactRegisterRequest,
-            SignedUploadedModelRegisterRequest,
-            SignedDecryptionRequest,
-            SignedCiphertextQueryRequest,
-            PrivateUploadedModelExecuteRequest,
-            AgentAutonomyFinalizeRequest,
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0006, "require_soracloud_mutation_signer_binds_provenance_to_request_signer", "soracloud.rs", 9, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0bbd28696920e4bb5dce7b573813eef755e740871b4f6b9973bd703149bdfc54", "cb4c3f774b59a06dbf101b2f1de3c5f7ca182b3a1f7314cf0f4a25b7a647ee2f", 1 => { let request_keypair = checked_test_keypair(0x61); let provenance_keypair = checked_test_keypair(0x62); let account = AccountId::new(request_keypair.public_key().clone()); let headers = verified_request_headers(&account, request_keypair.public_key()); let provenance = ManifestProvenance { signer: provenance_keypair.public_key().clone(), signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"), }; let error = match require_soracloud_mutation_signer(&headers, &provenance) { Ok(_) => panic!("provenance signer mismatch must be rejected"), Err(error) => error, }; assert_eq!(error.status(), StatusCode::UNAUTHORIZED); });
 
-    #[test]
-    fn require_soracloud_mutation_signer_derives_authority_from_verified_headers() {
-        let key_pair = checked_test_keypair(0x60);
-        let account = AccountId::new(key_pair.public_key().clone());
-        let headers = verified_request_headers(&account, key_pair.public_key());
-        let provenance = ManifestProvenance {
-            signer: key_pair.public_key().clone(),
-            signature: checked_test_signature(key_pair.private_key(), b"mutation"),
-        };
-
-        let signer = require_soracloud_mutation_signer(&headers, &provenance)
-            .expect("verified headers and matching provenance must identify the mutation signer");
-        assert_eq!(signer.authority, account);
-        assert_eq!(signer.request_signer, provenance.signer);
-    }
-
-    #[test]
-    fn app_infra_request_rejects_inline_signing_fields_in_nested_service_bundles() {
-        for field in ["authority", "private_key"] {
-            let json = format!(r#"{{"deploy_services":[{{"{field}":"must-not-cross-torii"}}]}}"#);
-            let error = norito::json::from_str::<SignedAppInfraRequest>(&json)
-                .expect_err("nested service bundle signing material must fail JSON admission");
-            let message = error.to_string();
-            assert!(
-                message.contains("unknown field") && message.contains(field),
-                "nested retired field `{field}` was not rejected: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn require_soracloud_mutation_signer_binds_provenance_to_request_signer() {
-        let request_keypair = checked_test_keypair(0x61);
-        let provenance_keypair = checked_test_keypair(0x62);
-        let account = AccountId::new(request_keypair.public_key().clone());
-        let headers = verified_request_headers(&account, request_keypair.public_key());
-        let provenance = ManifestProvenance {
-            signer: provenance_keypair.public_key().clone(),
-            signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"),
-        };
-
-        let error = match require_soracloud_mutation_signer(&headers, &provenance) {
-            Ok(_) => panic!("provenance signer mismatch must be rejected"),
-            Err(error) => error,
-        };
-
-        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn require_soracloud_mutation_signer_accepts_multisig_member_provenance() {
-        let primary_request_keypair = checked_test_keypair(0x63);
-        let provenance_keypair = checked_test_keypair(0x64);
-        let account = AccountId::new(primary_request_keypair.public_key().clone());
-        let headers = verified_request_headers_with_signers(
-            &account,
-            primary_request_keypair.public_key(),
-            &[
-                primary_request_keypair.public_key().clone(),
-                provenance_keypair.public_key().clone(),
-            ],
-        );
-        let provenance = ManifestProvenance {
-            signer: provenance_keypair.public_key().clone(),
-            signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"),
-        };
-
-        let signer = require_soracloud_mutation_signer(&headers, &provenance)
-            .expect("multisig member provenance must be accepted");
-        assert_eq!(signer.authority, account);
-        assert_eq!(signer.request_signer, provenance.signer);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0007, "require_soracloud_mutation_signer_accepts_multisig_member_provenance", "soracloud.rs", 10, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8fd97b9c492043d6d6b08de26d9c54b888567a47416d1d972526c1f00362a312", "1e4dd7ecde35b07114154b4f3093009a1987c3582725110e380e61d1cbe7d070", 2 => { let primary_request_keypair = checked_test_keypair(0x63); let provenance_keypair = checked_test_keypair(0x64); let account = AccountId::new(primary_request_keypair.public_key().clone()); let headers = verified_request_headers_with_signers( &account, primary_request_keypair.public_key(), &[ primary_request_keypair.public_key().clone(), provenance_keypair.public_key().clone(), ], ); let provenance = ManifestProvenance { signer: provenance_keypair.public_key().clone(), signature: checked_test_signature(provenance_keypair.private_key(), b"mutation"), }; let signer = require_soracloud_mutation_signer(&headers, &provenance) .expect("multisig member provenance must be accepted"); assert_eq!(signer.authority, account); assert_eq!(signer.request_signer, provenance.signer); });
 
     #[test]
     fn control_plane_snapshot_uses_authoritative_soracloud_state() -> Result<(), eyre::Report> {
@@ -13203,578 +13128,21 @@ mod tests {
         })
     }
 
-    #[test]
-    fn error_chain_message_includes_nested_validation_details() {
-        let error = iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-            iroha_data_model::ValidationFail::InstructionFailed(
-                iroha_data_model::isi::error::InstructionExecutionError::InvalidParameter(
-                    iroha_data_model::isi::error::InvalidParameterError::SmartContract(
-                        "resources.cpu_millis exceeds SCR cap".to_owned(),
-                    ),
-                ),
-            ),
-        );
-        let message = transaction_rejection_message(&error);
-        assert!(message.contains("Validation failed"));
-        assert!(message.contains("Instruction execution failed"));
-        assert!(message.contains("Invalid instruction parameter"));
-        assert!(message.contains("resources.cpu_millis exceeds SCR cap"));
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0008, "error_chain_message_includes_nested_validation_details", "soracloud.rs", 12, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "959c0e073d86da643476413bdb05a331e4085749367a13483232d65686144fd9", "0ac8656fbeabe5cf29ba5a9b3c6087203d5db1e7d45ba14652cbb010696a4244", 4 => { let error = iroha_data_model::transaction::error::TransactionRejectionReason::Validation( iroha_data_model::ValidationFail::InstructionFailed( iroha_data_model::isi::error::InstructionExecutionError::InvalidParameter( iroha_data_model::isi::error::InvalidParameterError::SmartContract( "resources.cpu_millis exceeds SCR cap".to_owned(), ), ), ), ); let message = transaction_rejection_message(&error); assert!(message.contains("Validation failed")); assert!(message.contains("Instruction execution failed")); assert!(message.contains("Invalid instruction parameter")); assert!(message.contains("resources.cpu_millis exceeds SCR cap")); });
 
-    #[test]
-    fn admit_scr_host_bundle_rejects_over_cap_cpu() {
-        let mut bundle = fixture_bundle("1.0.0");
-        bundle.container.resources.cpu_millis = NonZeroU32::new(64_001).expect("non-zero cpu");
-        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
-        let error = admit_scr_host_bundle(&bundle).expect_err("SCR over-cap cpu should fail");
-        assert!(
-            error
-                .message
-                .contains("container.resources.cpu_millis exceeds SCR cap")
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0009, "admit_scr_host_bundle_rejects_over_cap_cpu", "soracloud.rs", 13, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a54248bac5a229e55b251745d27ae4c545c1fa192febd8821cdf5f08bd0791cc", "0e880e694614313e840a299221a85e8ada69ebf710ea3a638f7c96812812be18", 1 => { let mut bundle = fixture_bundle("1.0.0"); bundle.container.resources.cpu_millis = NonZeroU32::new(64_001).expect("non-zero cpu"); bundle.service.container.manifest_hash = bundle.container_manifest_hash(); let error = admit_scr_host_bundle(&bundle).expect_err("SCR over-cap cpu should fail"); assert!( error .message .contains("container.resources.cpu_millis exceeds SCR cap") ); });
 
-    #[tokio::test]
-    async fn resolve_public_local_read_route_uses_authoritative_service_route_state() {
-        use iroha_core::state::World;
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0010, "resolve_public_local_read_route_uses_authoritative_service_route_state", "soracloud.rs", 14, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "995e56d0704ab24a355e5cd9311355a5647c16237307d55392657d1d3f5857c8", "8ef6732254e702598bd7a1929e0134c9f5585c7db505812f6d0a4c092e58c75d", 10 => { use iroha_core::state::World; let mut world = World::new(); let bundle = fixture_bundle("2026.02.0"); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let assets = resolve_public_local_read_route(&app, "portal.sora:443", "/app/assets") .expect("asset route"); assert_eq!(assets.service_name, "web_portal"); assert_eq!(assets.service_version, "2026.02.0"); assert_eq!(assets.handler_name, "assets"); assert_eq!(assets.handler_class, SoracloudLocalReadKind::Asset); assert_eq!(assets.handler_path, "/"); let query = resolve_public_local_read_route(&app, "portal.sora", "/app/query/stats") .expect("query route"); assert_eq!(query.handler_name, "query"); assert_eq!(query.handler_class, SoracloudLocalReadKind::Query); assert_eq!(query.handler_path, "/stats"); assert!( resolve_public_local_read_route(&app, "portal.sora", "/app/private/update").is_none(), "replicated write handlers must not resolve through the local read fast path" ); assert!( resolve_public_local_read_route(&app, "wrong.sora", "/app/assets").is_none(), "host matching must stay authoritative" ); });
 
-        let mut world = World::new();
-        let bundle = fixture_bundle("2026.02.0");
-        let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
-        world
-            .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0011, "resolve_public_route_projects_http_service_inrous", "soracloud.rs", 15, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "9389c4f6b486e57eff95c7d15f19392419b8bd0557b193e6d4720d0c5dce7a3a", "3187f3742908bacd83ebfe5797f24f8e726c11b5b3f6bf22cfc5ada28710eccf", 4 => { use iroha_core::state::World; let mut world = World::new(); let mut bundle = fixture_bundle("2026.04.0"); bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou; bundle.service.execution_plane = iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService; bundle.service.state_bindings.clear(); bundle.service.handlers.clear(); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name, current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1, status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active, quota_class: "taira-open".to_string(), deployment_deposit: "1".parse().expect("deployment deposit quantity"), prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"), runtime_price_per_sequence: "0.00025" .parse() .expect("runtime price quantity"), storage_price_per_gib_sequence: "0.000025" .parse() .expect("storage price quantity"), egress_price_per_mib: "0.000005".parse().expect("egress price quantity"), lease_started_sequence: 0, lease_expires_sequence: 100, last_billed_sequence: 0, accounted_egress_bytes: 0, last_status_reason: None, }), lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let route_match = resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health") .expect("http service route"); match route_match { PublicRouteMatch::HostedHttp(route_match) => { assert_eq!(route_match.service_name, "web_portal"); assert_eq!(route_match.service_version, "2026.04.0"); assert_eq!(route_match.request_path, "/v1/health"); } other => panic!("expected hosted-http route, got {other:?}"), } assert!( resolve_public_route(&app, "wrong.sora", "GET", "/app/v1/health").is_none(), "host matching must stay authoritative for hosted http services" ); });
 
-        let assets = resolve_public_local_read_route(&app, "portal.sora:443", "/app/assets")
-            .expect("asset route");
-        assert_eq!(assets.service_name, "web_portal");
-        assert_eq!(assets.service_version, "2026.02.0");
-        assert_eq!(assets.handler_name, "assets");
-        assert_eq!(assets.handler_class, SoracloudLocalReadKind::Asset);
-        assert_eq!(assets.handler_path, "/");
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0012, "resolve_public_route_splits_hosted_live_search_from_vault_handlers", "soracloud.rs", 16, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "7211d9ba1080c5e0ae66e9ab4f3ddbfce5328c5bf783f211cd5d00ad45bc4e51", "76aaa9822e7df995ddcc4c541302cbeb2acee9861e130f6fe8ef4cb00d9cb456", 4 => { use iroha_core::state::World; use iroha_data_model::soracloud::SoraMailboxContractV1; let mut world = World::new(); let mut live_bundle = fixture_bundle("2026.04.0"); live_bundle.service.service_name = "travel_ops_live".parse().expect("service name"); live_bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou; live_bundle.service.execution_plane = iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService; live_bundle.service.route = Some(SoraRouteTargetV1 { host: "travel.sora".to_owned(), path_prefix: "/api/v1".to_owned(), service_port: NonZeroU16::new(8787).expect("nonzero literal"), visibility: SoraRouteVisibilityV1::Public, tls_mode: SoraTlsModeV1::Required, }); live_bundle.service.state_bindings.clear(); live_bundle.service.handlers.clear(); let mut vault_bundle = fixture_bundle("2026.04.0"); vault_bundle.service.service_name = "travel_ops_vault".parse().expect("service name"); vault_bundle.service.route = Some(SoraRouteTargetV1 { host: "travel.sora".to_owned(), path_prefix: "/api".to_owned(), service_port: NonZeroU16::new(8788).expect("nonzero literal"), visibility: SoraRouteVisibilityV1::Public, tls_mode: SoraTlsModeV1::Required, }); vault_bundle.service.handlers = vec![ SoraServiceHandlerV1 { handler_name: "auth_me".parse().expect("handler"), class: SoraServiceHandlerClassV1::Query, entrypoint: "serve_auth_me".to_owned(), route_path: Some("/auth/me".to_owned()), certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt, mailbox: None, }, SoraServiceHandlerV1 { handler_name: "saved_searches_get".parse().expect("handler"), class: SoraServiceHandlerClassV1::Query, entrypoint: "serve_saved_searches".to_owned(), route_path: Some("/v1/user/saved-searches".to_owned()), certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt, mailbox: None, }, SoraServiceHandlerV1 { handler_name: "saved_searches_put".parse().expect("handler"), class: SoraServiceHandlerClassV1::PrivateUpdate, entrypoint: "store_saved_search".to_owned(), route_path: Some("/v1/user/saved-searches".to_owned()), certified_response: SoraCertifiedResponsePolicyV1::None, mailbox: Some(SoraMailboxContractV1 { queue_name: "private_updates".parse().expect("queue"), max_pending_messages: NonZeroU32::new(128).expect("pending"), max_message_bytes: NonZeroU64::new(131_072).expect("bytes"), retention_blocks: NonZeroU32::new(64).expect("retention"), }), }, ]; for bundle in [live_bundle.clone(), vault_bundle.clone()] { let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name, current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: if bundle.service.execution_plane == iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService { Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1, status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active, quota_class: "taira-open".to_string(), deployment_deposit: "1" .parse() .expect("deployment deposit quantity"), prepaid_runtime_balance: "50" .parse() .expect("prepaid runtime quantity"), runtime_price_per_sequence: "0.00025" .parse() .expect("runtime price quantity"), storage_price_per_gib_sequence: "0.000025" .parse() .expect("storage price quantity"), egress_price_per_mib: "0.000005" .parse() .expect("egress price quantity"), lease_started_sequence: 0, lease_expires_sequence: 100, last_billed_sequence: 0, accounted_egress_bytes: 0, last_status_reason: None, }) } else { None }, lease_volume_states: Vec::new(), }, ); } let app = mk_app_state_for_tests_with_world(world); let live_route = resolve_public_route(&app, "travel.sora", "POST", "/api/v1/search") .expect("hosted live route"); match live_route { PublicRouteMatch::HostedHttp(route_match) => { assert_eq!(route_match.service_name, "travel_ops_live"); assert_eq!(route_match.request_path, "/search"); } other => panic!("expected hosted-http live route, got {other:?}"), } let auth_route = resolve_public_route(&app, "travel.sora", "GET", "/api/auth/me").expect("auth route"); match auth_route { PublicRouteMatch::LocalRead(route_match) => { assert_eq!(route_match.handler_name, "auth_me"); } other => panic!("expected local-read auth route, got {other:?}"), } let saved_search_route = resolve_public_route(&app, "travel.sora", "GET", "/api/v1/user/saved-searches") .expect("saved searches route"); match saved_search_route { PublicRouteMatch::LocalRead(route_match) => { assert_eq!(route_match.handler_name, "saved_searches_get"); } other => panic!("expected local-read saved searches route, got {other:?}"), } });
 
-        let query = resolve_public_local_read_route(&app, "portal.sora", "/app/query/stats")
-            .expect("query route");
-        assert_eq!(query.handler_name, "query");
-        assert_eq!(query.handler_class, SoracloudLocalReadKind::Query);
-        assert_eq!(query.handler_path, "/stats");
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0013, "resolve_public_route_rejects_http_service_with_expired_lease", "soracloud.rs", 17, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "e5bb05afd138ecf0791df4a6684a53c398e2221f768e830c53277eb824d27ca3", "c85aac52dd76f77495f7f831350744326eb67013c3d75d629597f3aa5fe0cfe8", 1 => { use iroha_core::state::World; let mut world = World::new(); let mut bundle = fixture_bundle("2026.04.1"); bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou; bundle.service.execution_plane = iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService; bundle.service.state_bindings.clear(); bundle.service.handlers.clear(); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name, SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: bundle.service.service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1, status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active, quota_class: "taira-open".to_string(), deployment_deposit: "1".parse().expect("deployment deposit quantity"), prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"), runtime_price_per_sequence: "0.00025" .parse() .expect("runtime price quantity"), storage_price_per_gib_sequence: "0.000025" .parse() .expect("storage price quantity"), egress_price_per_mib: "0.000005".parse().expect("egress price quantity"), lease_started_sequence: 0, lease_expires_sequence: 0, last_billed_sequence: 0, accounted_egress_bytes: 0, last_status_reason: None, }), lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); assert!( resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health").is_none(), "expired hosted leases must fail closed before proxy routing" ); });
 
-        assert!(
-            resolve_public_local_read_route(&app, "portal.sora", "/app/private/update").is_none(),
-            "replicated write handlers must not resolve through the local read fast path"
-        );
-        assert!(
-            resolve_public_local_read_route(&app, "wrong.sora", "/app/assets").is_none(),
-            "host matching must stay authoritative"
-        );
-    }
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0014, "resolve_public_route_projects_ordered_mailbox_handlers", "soracloud.rs", 18, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "3da56729587c1e1663fbee884911cc94ce8ee28d890e957226cb26f200bab5cc", "d025badce2a9a9d748186f6a709349900bd882a980628b74f07372ea392de9c2", 8 => { use iroha_core::state::World; let mut world = World::new(); let bundle = fixture_bundle("2026.02.0"); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name, SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: bundle.service.service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let route_match = resolve_public_route(&app, "portal.sora", "POST", "/app/update/search") .expect("ordered mailbox route"); match route_match { PublicRouteMatch::OrderedMailbox(route_match) => { assert_eq!(route_match.service_name, "web_portal"); assert_eq!(route_match.service_version, "2026.02.0"); assert_eq!(route_match.handler_name, "update"); assert_eq!(route_match.handler_class, SoraServiceHandlerClassV1::Update); assert_eq!(route_match.handler_path, "/search"); } other => panic!("expected ordered-mailbox route, got {other:?}"), } let private_route = resolve_public_route(&app, "portal.sora", "POST", "/app/private/update/vault") .expect("private ordered mailbox route"); match private_route { PublicRouteMatch::OrderedMailbox(route_match) => { assert_eq!(route_match.handler_name, "private_update"); assert_eq!( route_match.handler_class, SoraServiceHandlerClassV1::PrivateUpdate ); assert_eq!(route_match.handler_path, "/vault"); } other => panic!("expected private ordered-mailbox route, got {other:?}"), } });
 
-    #[tokio::test]
-    async fn resolve_public_route_projects_http_service_inrous() {
-        use iroha_core::state::World;
-
-        let mut world = World::new();
-        let mut bundle = fixture_bundle("2026.04.0");
-        bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
-        let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
-        world
-            .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name,
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                        status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                        quota_class: "taira-open".to_string(),
-                        deployment_deposit: "1".parse().expect("deployment deposit quantity"),
-                        prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
-                        runtime_price_per_sequence: "0.00025"
-                            .parse()
-                            .expect("runtime price quantity"),
-                        storage_price_per_gib_sequence: "0.000025"
-                            .parse()
-                            .expect("storage price quantity"),
-                        egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
-                        lease_started_sequence: 0,
-                        lease_expires_sequence: 100,
-                        last_billed_sequence: 0,
-                        accounted_egress_bytes: 0,
-                        last_status_reason: None,
-                    }),
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
-
-        let route_match = resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health")
-            .expect("http service route");
-        match route_match {
-            PublicRouteMatch::HostedHttp(route_match) => {
-                assert_eq!(route_match.service_name, "web_portal");
-                assert_eq!(route_match.service_version, "2026.04.0");
-                assert_eq!(route_match.request_path, "/v1/health");
-            }
-            other => panic!("expected hosted-http route, got {other:?}"),
-        }
-
-        assert!(
-            resolve_public_route(&app, "wrong.sora", "GET", "/app/v1/health").is_none(),
-            "host matching must stay authoritative for hosted http services"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_public_route_splits_hosted_live_search_from_vault_handlers() {
-        use iroha_core::state::World;
-        use iroha_data_model::soracloud::SoraMailboxContractV1;
-
-        let mut world = World::new();
-
-        let mut live_bundle = fixture_bundle("2026.04.0");
-        live_bundle.service.service_name = "travel_ops_live".parse().expect("service name");
-        live_bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        live_bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        live_bundle.service.route = Some(SoraRouteTargetV1 {
-            host: "travel.sora".to_owned(),
-            path_prefix: "/api/v1".to_owned(),
-            service_port: NonZeroU16::new(8787).expect("nonzero literal"),
-            visibility: SoraRouteVisibilityV1::Public,
-            tls_mode: SoraTlsModeV1::Required,
-        });
-        live_bundle.service.state_bindings.clear();
-        live_bundle.service.handlers.clear();
-
-        let mut vault_bundle = fixture_bundle("2026.04.0");
-        vault_bundle.service.service_name = "travel_ops_vault".parse().expect("service name");
-        vault_bundle.service.route = Some(SoraRouteTargetV1 {
-            host: "travel.sora".to_owned(),
-            path_prefix: "/api".to_owned(),
-            service_port: NonZeroU16::new(8788).expect("nonzero literal"),
-            visibility: SoraRouteVisibilityV1::Public,
-            tls_mode: SoraTlsModeV1::Required,
-        });
-        vault_bundle.service.handlers = vec![
-            SoraServiceHandlerV1 {
-                handler_name: "auth_me".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::Query,
-                entrypoint: "serve_auth_me".to_owned(),
-                route_path: Some("/auth/me".to_owned()),
-                certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                mailbox: None,
-            },
-            SoraServiceHandlerV1 {
-                handler_name: "saved_searches_get".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::Query,
-                entrypoint: "serve_saved_searches".to_owned(),
-                route_path: Some("/v1/user/saved-searches".to_owned()),
-                certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                mailbox: None,
-            },
-            SoraServiceHandlerV1 {
-                handler_name: "saved_searches_put".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::PrivateUpdate,
-                entrypoint: "store_saved_search".to_owned(),
-                route_path: Some("/v1/user/saved-searches".to_owned()),
-                certified_response: SoraCertifiedResponsePolicyV1::None,
-                mailbox: Some(SoraMailboxContractV1 {
-                    queue_name: "private_updates".parse().expect("queue"),
-                    max_pending_messages: NonZeroU32::new(128).expect("pending"),
-                    max_message_bytes: NonZeroU64::new(131_072).expect("bytes"),
-                    retention_blocks: NonZeroU32::new(64).expect("retention"),
-                }),
-            },
-        ];
-
-        for bundle in [live_bundle.clone(), vault_bundle.clone()] {
-            let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name,
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        fhe_policy_records: BTreeMap::new(),
-                        service_lease: if bundle.service.execution_plane
-                            == iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
-                        {
-                            Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                                schema_version:
-                                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                                status:
-                                    iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                                quota_class: "taira-open".to_string(),
-                                deployment_deposit: "1"
-                                    .parse()
-                                    .expect("deployment deposit quantity"),
-                                prepaid_runtime_balance: "50"
-                                    .parse()
-                                    .expect("prepaid runtime quantity"),
-                                runtime_price_per_sequence: "0.00025"
-                                    .parse()
-                                    .expect("runtime price quantity"),
-                                storage_price_per_gib_sequence: "0.000025"
-                                    .parse()
-                                    .expect("storage price quantity"),
-                                egress_price_per_mib: "0.000005"
-                                    .parse()
-                                    .expect("egress price quantity"),
-                                lease_started_sequence: 0,
-                                lease_expires_sequence: 100,
-                                last_billed_sequence: 0,
-                                accounted_egress_bytes: 0,
-                                last_status_reason: None,
-                            })
-                        } else {
-                            None
-                        },
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-        }
-
-        let app = mk_app_state_for_tests_with_world(world);
-
-        let live_route = resolve_public_route(&app, "travel.sora", "POST", "/api/v1/search")
-            .expect("hosted live route");
-        match live_route {
-            PublicRouteMatch::HostedHttp(route_match) => {
-                assert_eq!(route_match.service_name, "travel_ops_live");
-                assert_eq!(route_match.request_path, "/search");
-            }
-            other => panic!("expected hosted-http live route, got {other:?}"),
-        }
-
-        let auth_route =
-            resolve_public_route(&app, "travel.sora", "GET", "/api/auth/me").expect("auth route");
-        match auth_route {
-            PublicRouteMatch::LocalRead(route_match) => {
-                assert_eq!(route_match.handler_name, "auth_me");
-            }
-            other => panic!("expected local-read auth route, got {other:?}"),
-        }
-
-        let saved_search_route =
-            resolve_public_route(&app, "travel.sora", "GET", "/api/v1/user/saved-searches")
-                .expect("saved searches route");
-        match saved_search_route {
-            PublicRouteMatch::LocalRead(route_match) => {
-                assert_eq!(route_match.handler_name, "saved_searches_get");
-            }
-            other => panic!("expected local-read saved searches route, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_public_route_rejects_http_service_with_expired_lease() {
-        use iroha_core::state::World;
-
-        let mut world = World::new();
-        let mut bundle = fixture_bundle("2026.04.1");
-        bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
-        bundle.service.execution_plane =
-            iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
-        bundle.service.state_bindings.clear();
-        bundle.service.handlers.clear();
-        let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
-        world
-            .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name,
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: bundle.service.service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: Some(iroha_data_model::soracloud::SoraServiceLeaseStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
-                        status: iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
-                        quota_class: "taira-open".to_string(),
-                        deployment_deposit: "1".parse().expect("deployment deposit quantity"),
-                        prepaid_runtime_balance: "50".parse().expect("prepaid runtime quantity"),
-                        runtime_price_per_sequence: "0.00025"
-                            .parse()
-                            .expect("runtime price quantity"),
-                        storage_price_per_gib_sequence: "0.000025"
-                            .parse()
-                            .expect("storage price quantity"),
-                        egress_price_per_mib: "0.000005".parse().expect("egress price quantity"),
-                        lease_started_sequence: 0,
-                        lease_expires_sequence: 0,
-                        last_billed_sequence: 0,
-                        accounted_egress_bytes: 0,
-                        last_status_reason: None,
-                    }),
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
-
-        assert!(
-            resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health").is_none(),
-            "expired hosted leases must fail closed before proxy routing"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_public_route_projects_ordered_mailbox_handlers() {
-        use iroha_core::state::World;
-
-        let mut world = World::new();
-        let bundle = fixture_bundle("2026.02.0");
-        let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
-        world
-            .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name,
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: bundle.service.service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
-
-        let route_match = resolve_public_route(&app, "portal.sora", "POST", "/app/update/search")
-            .expect("ordered mailbox route");
-        match route_match {
-            PublicRouteMatch::OrderedMailbox(route_match) => {
-                assert_eq!(route_match.service_name, "web_portal");
-                assert_eq!(route_match.service_version, "2026.02.0");
-                assert_eq!(route_match.handler_name, "update");
-                assert_eq!(route_match.handler_class, SoraServiceHandlerClassV1::Update);
-                assert_eq!(route_match.handler_path, "/search");
-            }
-            other => panic!("expected ordered-mailbox route, got {other:?}"),
-        }
-
-        let private_route =
-            resolve_public_route(&app, "portal.sora", "POST", "/app/private/update/vault")
-                .expect("private ordered mailbox route");
-        match private_route {
-            PublicRouteMatch::OrderedMailbox(route_match) => {
-                assert_eq!(route_match.handler_name, "private_update");
-                assert_eq!(
-                    route_match.handler_class,
-                    SoraServiceHandlerClassV1::PrivateUpdate
-                );
-                assert_eq!(route_match.handler_path, "/vault");
-            }
-            other => panic!("expected private ordered-mailbox route, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn resolve_public_route_prefers_handler_class_for_http_method() {
-        use iroha_core::state::World;
-        use iroha_data_model::soracloud::SoraMailboxContractV1;
-
-        let mut world = World::new();
-        let mut bundle = fixture_bundle("2026.03.0");
-        bundle.service.handlers = vec![
-            SoraServiceHandlerV1 {
-                handler_name: "preferences_get".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::Query,
-                entrypoint: "serve_user_preferences".to_owned(),
-                route_path: Some("/v1/user/preferences".to_owned()),
-                certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                mailbox: None,
-            },
-            SoraServiceHandlerV1 {
-                handler_name: "preferences_put".parse().expect("handler"),
-                class: SoraServiceHandlerClassV1::PrivateUpdate,
-                entrypoint: "store_user_preferences".to_owned(),
-                route_path: Some("/v1/user/preferences".to_owned()),
-                certified_response: SoraCertifiedResponsePolicyV1::None,
-                mailbox: Some(SoraMailboxContractV1 {
-                    queue_name: "private_updates".parse().expect("queue"),
-                    max_pending_messages: std::num::NonZeroU32::new(128).expect("pending"),
-                    max_message_bytes: std::num::NonZeroU64::new(131_072).expect("bytes"),
-                    retention_blocks: std::num::NonZeroU32::new(64).expect("retention"),
-                }),
-            },
-        ];
-        let service_name = bundle.service.service_name.clone();
-        world.soracloud_service_revisions_mut_for_testing().insert(
-            (
-                bundle.service.service_name.to_string(),
-                bundle.service.service_version.clone(),
-            ),
-            bundle.clone(),
-        );
-        world
-            .soracloud_service_deployments_mut_for_testing()
-            .insert(
-                service_name,
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: bundle.service.service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-        let app = mk_app_state_for_tests_with_world(world);
-
-        let get_route =
-            resolve_public_route(&app, "portal.sora", "GET", "/app/v1/user/preferences")
-                .expect("query route");
-        match get_route {
-            PublicRouteMatch::LocalRead(route_match) => {
-                assert_eq!(route_match.handler_name, "preferences_get");
-                assert_eq!(route_match.handler_class, SoracloudLocalReadKind::Query);
-            }
-            other => panic!("expected query route, got {other:?}"),
-        }
-
-        let put_route =
-            resolve_public_route(&app, "portal.sora", "PUT", "/app/v1/user/preferences")
-                .expect("private update route");
-        match put_route {
-            PublicRouteMatch::OrderedMailbox(route_match) => {
-                assert_eq!(route_match.handler_name, "preferences_put");
-                assert_eq!(
-                    route_match.handler_class,
-                    SoraServiceHandlerClassV1::PrivateUpdate
-                );
-            }
-            other => panic!("expected private update route, got {other:?}"),
-        }
-    }
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0015, "resolve_public_route_prefers_handler_class_for_http_method", "soracloud.rs", 19, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "d1df8f6e11338ac9be19fb48d537d2e9d915db37e2d9a48defae46ae936cdeb8", "1b54749e7c532961393bdb3eb558ef526147d01ffecbcb3cfefdeafdc1e23055", 4 => { use iroha_core::state::World; use iroha_data_model::soracloud::SoraMailboxContractV1; let mut world = World::new(); let mut bundle = fixture_bundle("2026.03.0"); bundle.service.handlers = vec![ SoraServiceHandlerV1 { handler_name: "preferences_get".parse().expect("handler"), class: SoraServiceHandlerClassV1::Query, entrypoint: "serve_user_preferences".to_owned(), route_path: Some("/v1/user/preferences".to_owned()), certified_response: SoraCertifiedResponsePolicyV1::AuditReceipt, mailbox: None, }, SoraServiceHandlerV1 { handler_name: "preferences_put".parse().expect("handler"), class: SoraServiceHandlerClassV1::PrivateUpdate, entrypoint: "store_user_preferences".to_owned(), route_path: Some("/v1/user/preferences".to_owned()), certified_response: SoraCertifiedResponsePolicyV1::None, mailbox: Some(SoraMailboxContractV1 { queue_name: "private_updates".parse().expect("queue"), max_pending_messages: std::num::NonZeroU32::new(128).expect("pending"), max_message_bytes: std::num::NonZeroU64::new(131_072).expect("bytes"), retention_blocks: std::num::NonZeroU32::new(64).expect("retention"), }), }, ]; let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name, SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: bundle.service.service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let get_route = resolve_public_route(&app, "portal.sora", "GET", "/app/v1/user/preferences") .expect("query route"); match get_route { PublicRouteMatch::LocalRead(route_match) => { assert_eq!(route_match.handler_name, "preferences_get"); assert_eq!(route_match.handler_class, SoracloudLocalReadKind::Query); } other => panic!("expected query route, got {other:?}"), } let put_route = resolve_public_route(&app, "portal.sora", "PUT", "/app/v1/user/preferences") .expect("private update route"); match put_route { PublicRouteMatch::OrderedMailbox(route_match) => { assert_eq!(route_match.handler_name, "preferences_put"); assert_eq!( route_match.handler_class, SoraServiceHandlerClassV1::PrivateUpdate ); } other => panic!("expected private update route, got {other:?}"), } });
 
     #[test]
     fn authoritative_ciphertext_query_reads_world_state() -> Result<(), eyre::Report> {
@@ -14027,427 +13395,15 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn health_compliance_report_rate_limit_keys_transport_remote_when_internal_header_missing()
-     {
-        let mut app = mk_app_state_for_tests_with_world(Default::default());
-        Arc::get_mut(&mut app)
-            .expect("unique app state")
-            .rate_limiter = crate::limits::RateLimiter::new(Some(1), Some(1));
+    torii_soracloud_logical_case!(#[tokio::test] async torii_soracloud_case_0016, "health_compliance_report_rate_limit_keys_transport_remote_when_internal_header_missing", "soracloud.rs", 22, "0a704c8e689ea3ced40ae4acaec9d30d65e5d755737133abb6fcdafe1ffed13e", "9cb0f9dea86b63a4d2e7c6a2c3bb123084f14e7877a6d266698be012a97803b7", "7bcb21105c745403831d8e5dda68bc4d497502a65945af937e3d21eecb481c50", 2 => { let mut app = mk_app_state_for_tests_with_world(Default::default()); Arc::get_mut(&mut app) .expect("unique app state") .rate_limiter = crate::limits::RateLimiter::new(Some(1), Some(1)); let first = handle_health_compliance_report( State(app.clone()), HeaderMap::new(), axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0))), NoritoQuery(HealthComplianceReportQuery::default()), ) .await; assert_eq!(first.status(), StatusCode::OK); let second = handle_health_compliance_report( State(app), HeaderMap::new(), axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 21], 0))), NoritoQuery(HealthComplianceReportQuery::default()), ) .await; assert_eq!(second.status(), StatusCode::OK); });
 
-        let first = handle_health_compliance_report(
-            State(app.clone()),
-            HeaderMap::new(),
-            axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0))),
-            NoritoQuery(HealthComplianceReportQuery::default()),
-        )
-        .await;
-        assert_eq!(first.status(), StatusCode::OK);
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0017, "authoritative_training_job_status_reads_world_state", "soracloud.rs", 23, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "939baed06f863e6378b3ac57215199317254e447ef8711a1ddf16c3ba3068dcc", "9dcb11df43763f43a63a0a909ffd5c80316f371b2f5b27cf69160b5a344a2eb7", 3 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let bundle = fixture_bundle_with_training("1.0.0", true); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( service_name.as_ref().to_owned(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); world.soracloud_training_jobs_mut_for_testing().insert( (service_name.as_ref().to_owned(), "job-1".to_string()), iroha_data_model::soracloud::SoraTrainingJobRecordV1 { schema_version: iroha_data_model::soracloud::SORA_TRAINING_JOB_RECORD_VERSION_V1, service_name: service_name.clone(), service_version: bundle.service.service_version.clone(), model_name: "vision_model".to_string(), job_id: "job-1".to_string(), status: iroha_data_model::soracloud::SoraTrainingJobStatusV1::Completed, worker_group_size: 4, target_steps: 100, completed_steps: 100, checkpoint_interval_steps: 20, last_checkpoint_step: Some(100), checkpoint_count: 5, retry_count: 1, max_retries: 3, step_compute_units: 50, compute_budget_units: 40_000, compute_consumed_units: 20_000, storage_budget_bytes: 8_192, storage_consumed_bytes: 4_096, latest_metrics_hash: Some(Hash::new(b"metrics")), last_failure_reason: None, created_sequence: 1, updated_sequence: 5, }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_training_job_status_response(&app, "web_portal", "job-1") .map_err(|err| { eyre::eyre!("authoritative training job status query failed: {err:?}") })?; assert_eq!(response.job.job_id, "job-1"); assert_eq!(response.job.status, TrainingJobStatus::Completed); assert_eq!(response.job.compute_remaining_units, 20_000); Ok(()) }) });
 
-        let second = handle_health_compliance_report(
-            State(app),
-            HeaderMap::new(),
-            axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 21], 0))),
-            NoritoQuery(HealthComplianceReportQuery::default()),
-        )
-        .await;
-        assert_eq!(second.status(), StatusCode::OK);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0018, "authoritative_service_config_status_reads_world_state", "soracloud.rs", 24, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6602ba290f90c0b49cea0e33591466d154d2fe2d15af69c8aeb387e16514b419", "dcd0e252d695b9421896baedefb906bbfb6b110e16435c5eefbf3749141872b2", 7 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let bundle = fixture_bundle("1.0.0"); let service_name = bundle.service.service_name.clone(); let config_value = norito::json!({ "theme": "dark", "max_connections": 32 }); world.soracloud_service_revisions_mut_for_testing().insert( ( service_name.as_ref().to_owned(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 4, secret_generation: 0, service_configs: BTreeMap::from([( "ui/theme".to_string(), SoraServiceConfigEntryV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1, config_name: "ui/theme".to_string(), value_hash: Hash::new( norito::json::to_vec(&config_value) .expect("config json should encode"), ), value_json: Json::from(config_value.clone()), last_update_sequence: 12, }, )]), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_service_config_status_response(&app, "web_portal", Some("ui/theme")) .map_err(|err| { eyre::eyre!("authoritative service config status query failed: {err:?}") })?; assert_eq!(response.service_name, "web_portal"); assert_eq!(response.current_version, "1.0.0"); assert_eq!(response.config_generation, 4); assert_eq!(response.config_entry_count, 1); assert_eq!(response.configs[0].config_name, "ui/theme"); assert_eq!(response.configs[0].value_json, config_value); assert_eq!(response.configs[0].last_update_sequence, 12); Ok(()) }) });
 
-    #[test]
-    fn authoritative_training_job_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0019, "authoritative_service_public_discovery_reads_world_state", "soracloud.rs", 25, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e211dd8fa895e1b25f733049a25c304779ee01fe7443c4fd5ccecf4fab038a98", "31460e98762683f221afdd98a1773c40095cbe36fce2c9288691bea89b6105d6", 5 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let bundle = fixture_bundle("1.0.0"); let service_name = bundle.service.service_name.clone(); let discovery = SoracloudPublicServiceDiscoveryV1 { schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1, service_name: service_name.to_string(), service_version: bundle.service.service_version.clone(), execution_plane: format!("{:?}", bundle.service.execution_plane), runtime: format!("{:?}", bundle.container.runtime), route_host: bundle .service .route .as_ref() .expect("fixture route") .host .clone(), path_prefix: bundle .service .route .as_ref() .expect("fixture route") .path_prefix .clone(), base_url: "https://web_portal.taira.sora.org/api/v1/".to_owned(), healthcheck_path: bundle.container.lifecycle.healthcheck_path.clone(), healthcheck_url: Some("https://web_portal.taira.sora.org/api/v1/health".to_owned()), service_manifest_hash: bundle.service_manifest_hash(), container_manifest_hash: bundle.container_manifest_hash(), deployment_bundle_hash: Hash::new(Encode::encode(&bundle)), content_cid: "bafytestpublicdiscovery".to_owned(), public_discovery_url: "https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json" .to_owned(), public_discovery_cid_host_url: "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json".to_owned(), manifest_digest_hex: "deadbeef".to_owned(), manifest_id_hex: Some("feedface".to_owned()), }; let registry = SoracloudPublicServiceDiscoveryRegistryV1 { schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1, service_name: service_name.to_string(), current_version: bundle.service.service_version.clone(), revisions: BTreeMap::from([( bundle.service.service_version.clone(), discovery.clone(), )]), }; world.soracloud_service_revisions_mut_for_testing().insert( ( service_name.as_ref().to_owned(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 1, secret_generation: 0, service_configs: BTreeMap::from([( PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(), SoraServiceConfigEntryV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1, config_name: PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(), value_hash: Hash::new( norito::json::to_vec(&registry) .expect("registry json should encode"), ), value_json: Json::from( norito::json::to_json(&registry) .expect("registry json should encode") .as_str(), ), last_update_sequence: 21, }, )]), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_service_public_discovery_response(&app, service_name.as_ref(), None) .map_err(|err| { eyre::eyre!("authoritative service public discovery query failed: {err:?}") })?; assert_eq!(response.discovery.content_cid, "bafytestpublicdiscovery"); assert_eq!( response.discovery.public_discovery_cid_host_url, "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json" ); let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10)?; assert_eq!(snapshot.services.len(), 1); assert_eq!( snapshot.services[0].public_discovery_content_cid.as_deref(), Some("bafytestpublicdiscovery") ); assert_eq!( snapshot.services[0] .latest_revision .as_ref() .and_then(|revision| revision.public_discovery_url.as_deref()), Some("https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json") ); Ok(()) }) });
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let bundle = fixture_bundle_with_training("1.0.0", true);
-            let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        fhe_policy_records: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            world.soracloud_training_jobs_mut_for_testing().insert(
-                (service_name.as_ref().to_owned(), "job-1".to_string()),
-                iroha_data_model::soracloud::SoraTrainingJobRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_TRAINING_JOB_RECORD_VERSION_V1,
-                    service_name: service_name.clone(),
-                    service_version: bundle.service.service_version.clone(),
-                    model_name: "vision_model".to_string(),
-                    job_id: "job-1".to_string(),
-                    status: iroha_data_model::soracloud::SoraTrainingJobStatusV1::Completed,
-                    worker_group_size: 4,
-                    target_steps: 100,
-                    completed_steps: 100,
-                    checkpoint_interval_steps: 20,
-                    last_checkpoint_step: Some(100),
-                    checkpoint_count: 5,
-                    retry_count: 1,
-                    max_retries: 3,
-                    step_compute_units: 50,
-                    compute_budget_units: 40_000,
-                    compute_consumed_units: 20_000,
-                    storage_budget_bytes: 8_192,
-                    storage_consumed_bytes: 4_096,
-                    latest_metrics_hash: Some(Hash::new(b"metrics")),
-                    last_failure_reason: None,
-                    created_sequence: 1,
-                    updated_sequence: 5,
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_training_job_status_response(&app, "web_portal", "job-1")
-                .map_err(|err| {
-                    eyre::eyre!("authoritative training job status query failed: {err:?}")
-                })?;
-            assert_eq!(response.job.job_id, "job-1");
-            assert_eq!(response.job.status, TrainingJobStatus::Completed);
-            assert_eq!(response.job.compute_remaining_units, 20_000);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_service_config_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let bundle = fixture_bundle("1.0.0");
-            let service_name = bundle.service.service_name.clone();
-            let config_value = norito::json!({
-                "theme": "dark",
-                "max_connections": 32
-            });
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 4,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::from([(
-                        "ui/theme".to_string(),
-                        SoraServiceConfigEntryV1 {
-                            schema_version:
-                                iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1,
-                            config_name: "ui/theme".to_string(),
-                            value_hash: Hash::new(
-                                norito::json::to_vec(&config_value)
-                                    .expect("config json should encode"),
-                            ),
-                            value_json: Json::from(config_value.clone()),
-                            last_update_sequence: 12,
-                        },
-                    )]),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response =
-                authoritative_service_config_status_response(&app, "web_portal", Some("ui/theme"))
-                    .map_err(|err| {
-                        eyre::eyre!("authoritative service config status query failed: {err:?}")
-                    })?;
-            assert_eq!(response.service_name, "web_portal");
-            assert_eq!(response.current_version, "1.0.0");
-            assert_eq!(response.config_generation, 4);
-            assert_eq!(response.config_entry_count, 1);
-            assert_eq!(response.configs[0].config_name, "ui/theme");
-            assert_eq!(response.configs[0].value_json, config_value);
-            assert_eq!(response.configs[0].last_update_sequence, 12);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_service_public_discovery_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let bundle = fixture_bundle("1.0.0");
-            let service_name = bundle.service.service_name.clone();
-            let discovery = SoracloudPublicServiceDiscoveryV1 {
-                schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1,
-                service_name: service_name.to_string(),
-                service_version: bundle.service.service_version.clone(),
-                execution_plane: format!("{:?}", bundle.service.execution_plane),
-                runtime: format!("{:?}", bundle.container.runtime),
-                route_host: bundle
-                    .service
-                    .route
-                    .as_ref()
-                    .expect("fixture route")
-                    .host
-                    .clone(),
-                path_prefix: bundle
-                    .service
-                    .route
-                    .as_ref()
-                    .expect("fixture route")
-                    .path_prefix
-                    .clone(),
-                base_url: "https://web_portal.taira.sora.org/api/v1/".to_owned(),
-                healthcheck_path: bundle.container.lifecycle.healthcheck_path.clone(),
-                healthcheck_url: Some("https://web_portal.taira.sora.org/api/v1/health".to_owned()),
-                service_manifest_hash: bundle.service_manifest_hash(),
-                container_manifest_hash: bundle.container_manifest_hash(),
-                deployment_bundle_hash: Hash::new(Encode::encode(&bundle)),
-                content_cid: "bafytestpublicdiscovery".to_owned(),
-                public_discovery_url:
-                    "https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json"
-                        .to_owned(),
-                public_discovery_cid_host_url:
-                    "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json".to_owned(),
-                manifest_digest_hex: "deadbeef".to_owned(),
-                manifest_id_hex: Some("feedface".to_owned()),
-            };
-            let registry = SoracloudPublicServiceDiscoveryRegistryV1 {
-                schema_version: PUBLIC_SERVICE_DISCOVERY_SCHEMA_VERSION_V1,
-                service_name: service_name.to_string(),
-                current_version: bundle.service.service_version.clone(),
-                revisions: BTreeMap::from([(
-                    bundle.service.service_version.clone(),
-                    discovery.clone(),
-                )]),
-            };
-
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 1,
-                    secret_generation: 0,
-                    service_configs: BTreeMap::from([(
-                        PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
-                        SoraServiceConfigEntryV1 {
-                            schema_version:
-                                iroha_data_model::soracloud::SORA_SERVICE_CONFIG_ENTRY_VERSION_V1,
-                            config_name: PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME.to_string(),
-                            value_hash: Hash::new(
-                                norito::json::to_vec(&registry)
-                                    .expect("registry json should encode"),
-                            ),
-                            value_json: Json::from(
-                                norito::json::to_json(&registry)
-                                    .expect("registry json should encode")
-                                    .as_str(),
-                            ),
-                            last_update_sequence: 21,
-                        },
-                    )]),
-                    service_secrets: BTreeMap::new(),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response =
-                authoritative_service_public_discovery_response(&app, service_name.as_ref(), None)
-                    .map_err(|err| {
-                        eyre::eyre!("authoritative service public discovery query failed: {err:?}")
-                    })?;
-            assert_eq!(response.discovery.content_cid, "bafytestpublicdiscovery");
-            assert_eq!(
-                response.discovery.public_discovery_cid_host_url,
-                "https://bafytestpublicdiscovery.sorafs.taira.sora.org/index.json"
-            );
-
-            let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10)?;
-            assert_eq!(snapshot.services.len(), 1);
-            assert_eq!(
-                snapshot.services[0].public_discovery_content_cid.as_deref(),
-                Some("bafytestpublicdiscovery")
-            );
-            assert_eq!(
-                snapshot.services[0]
-                    .latest_revision
-                    .as_ref()
-                    .and_then(|revision| revision.public_discovery_url.as_deref()),
-                Some("https://taira.sora.org/sorafs/cid/bafytestpublicdiscovery/index.json")
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_service_secret_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let bundle = fixture_bundle("1.0.0");
-            let service_name = bundle.service.service_name.clone();
-            let secret = SecretEnvelopeV1 {
-                schema_version: iroha_data_model::soracloud::SECRET_ENVELOPE_VERSION_V1,
-                encryption: SecretEnvelopeEncryptionV1::ClientCiphertext,
-                key_id: "kms/config/test".to_string(),
-                key_version: std::num::NonZeroU32::new(7).expect("non-zero"),
-                nonce: vec![1, 2, 3, 4],
-                ciphertext: b"encrypted-db-password".to_vec(),
-                commitment: Hash::new(b"service-secret"),
-                aad_digest: None,
-            };
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                service_name.clone(),
-                SoraServiceDeploymentStateV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                    service_name: service_name.clone(),
-                    current_service_version: bundle.service.service_version.clone(),
-                    current_service_manifest_hash: bundle.service_manifest_hash(),
-                    current_container_manifest_hash: bundle.container_manifest_hash(),
-                    revision_count: 1,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    active_rollout: None,
-                    last_rollout: None,
-                    config_generation: 0,
-                    secret_generation: 3,
-                    service_configs: BTreeMap::new(),
-                    service_secrets: BTreeMap::from([(
-                        "db/password".to_string(),
-                        SoraServiceSecretEntryV1 {
-                            schema_version:
-                                iroha_data_model::soracloud::SORA_SERVICE_SECRET_ENTRY_VERSION_V1,
-                            secret_name: "db/password".to_string(),
-                            envelope: secret.clone(),
-                            last_update_sequence: 9,
-                        },
-                    )]),
-                    fhe_policy_records: BTreeMap::new(),
-                    service_lease: None,
-                    lease_volume_states: Vec::new(),
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_service_secret_status_response(
-                &app,
-                "web_portal",
-                Some("db/password"),
-            )
-            .map_err(|err| {
-                eyre::eyre!("authoritative service secret status query failed: {err:?}")
-            })?;
-            assert_eq!(response.service_name, "web_portal");
-            assert_eq!(response.current_version, "1.0.0");
-            assert_eq!(response.secret_generation, 3);
-            assert_eq!(response.secret_entry_count, 1);
-            assert_eq!(response.secrets[0].secret_name, "db/password");
-            assert_eq!(
-                response.secrets[0].encryption,
-                SecretEnvelopeEncryptionV1::ClientCiphertext
-            );
-            assert_eq!(response.secrets[0].key_id, "kms/config/test");
-            assert_eq!(response.secrets[0].key_version, 7);
-            assert_eq!(response.secrets[0].commitment, Hash::new(b"service-secret"));
-            assert_eq!(
-                response.secrets[0].ciphertext_bytes,
-                u64::try_from(secret.ciphertext.len()).expect("fits in u64")
-            );
-            assert_eq!(response.secrets[0].last_update_sequence, 9);
-            Ok(())
-        })
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0020, "authoritative_service_secret_status_reads_world_state", "soracloud.rs", 26, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7c388a65582a79d7c73bcc9f0e0ec1e8a0f96f88b5783e0937644dcfe4f0a1cf", "74f1f5d8f86b43bd96ae2ff0c4b48b923c4d64469942a5cb4484166fc38cbcf6", 11 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let bundle = fixture_bundle("1.0.0"); let service_name = bundle.service.service_name.clone(); let secret = SecretEnvelopeV1 { schema_version: iroha_data_model::soracloud::SECRET_ENVELOPE_VERSION_V1, encryption: SecretEnvelopeEncryptionV1::ClientCiphertext, key_id: "kms/config/test".to_string(), key_version: std::num::NonZeroU32::new(7).expect("non-zero"), nonce: vec![1, 2, 3, 4], ciphertext: b"encrypted-db-password".to_vec(), commitment: Hash::new(b"service-secret"), aad_digest: None, }; world.soracloud_service_revisions_mut_for_testing().insert( ( service_name.as_ref().to_owned(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 3, service_configs: BTreeMap::new(), service_secrets: BTreeMap::from([( "db/password".to_string(), SoraServiceSecretEntryV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_SECRET_ENTRY_VERSION_V1, secret_name: "db/password".to_string(), envelope: secret.clone(), last_update_sequence: 9, }, )]), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_service_secret_status_response( &app, "web_portal", Some("db/password"), ) .map_err(|err| { eyre::eyre!("authoritative service secret status query failed: {err:?}") })?; assert_eq!(response.service_name, "web_portal"); assert_eq!(response.current_version, "1.0.0"); assert_eq!(response.secret_generation, 3); assert_eq!(response.secret_entry_count, 1); assert_eq!(response.secrets[0].secret_name, "db/password"); assert_eq!( response.secrets[0].encryption, SecretEnvelopeEncryptionV1::ClientCiphertext ); assert_eq!(response.secrets[0].key_id, "kms/config/test"); assert_eq!(response.secrets[0].key_version, 7); assert_eq!(response.secrets[0].commitment, Hash::new(b"service-secret")); assert_eq!( response.secrets[0].ciphertext_bytes, u64::try_from(secret.ciphertext.len()).expect("fits in u64") ); assert_eq!(response.secrets[0].last_update_sequence, 9); Ok(()) }) });
 
     #[test]
     fn authoritative_model_weight_status_reads_world_state() -> Result<(), eyre::Report> {
@@ -14553,421 +13509,15 @@ mod tests {
         })
     }
 
-    #[test]
-    fn authoritative_model_artifact_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0021, "authoritative_model_artifact_status_reads_world_state", "soracloud.rs", 28, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b16e0533cafa04c73cfeb2411c0ca4dae3ef4e344f2abbdbb1ddc7bb7509819d", "0205475b4ca5b71d06fd116bc5908c256c5cabb4873f1d381cfc7d8e8b1bc95f", 3 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let bundle = fixture_bundle_with_training("1.0.0", true); let service_name = bundle.service.service_name.clone(); world.soracloud_service_revisions_mut_for_testing().insert( ( service_name.as_ref().to_owned(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); world.soracloud_model_artifacts_mut_for_testing().insert( (service_name.as_ref().to_owned(), "job-1".to_string()), iroha_data_model::soracloud::SoraModelArtifactRecordV1 { schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1, service_name: service_name.clone(), service_version: bundle.service.service_version.clone(), model_name: "vision_model".to_string(), artifact_id: "job-1".to_string(), training_job_id: "job-1".to_string(), weight_version: Some("v2".to_string()), source_provenance: Some( iroha_data_model::soracloud::SoraModelProvenanceRefV1 { kind: iroha_data_model::soracloud::SoraModelProvenanceKindV1::TrainingJob, id: "job-1".to_string(), }, ), weight_artifact_hash: Hash::new(b"weights"), dataset_ref: "dataset://train".to_string(), training_config_hash: Hash::new(b"train-config"), reproducibility_hash: Hash::new(b"repro"), provenance_attestation_hash: Hash::new(b"prov"), registered_sequence: 8, consumed_by_version: Some("v2".to_string()), chunk_manifest_root: None, }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_model_artifact_status_response( &app, "web_portal", Some("vision_model"), Some("job-1"), Some("job-1"), Some("v2"), ) .map_err(|err| { eyre::eyre!("authoritative model artifact status query failed: {err:?}") })?; assert_eq!(response.artifact.training_job_id, "job-1"); assert_eq!(response.artifact.artifact_id, "job-1"); assert_eq!(response.artifact.consumed_by_version.as_deref(), Some("v2")); Ok(()) }) });
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0022, "authoritative_uploaded_model_status_reads_world_state", "soracloud.rs", 29, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d112127139f0f4357d02f40cfbcd5aa9e551951a7b11461459fac7fee01e2c0b", "40c44d4c2baaa7a6bb8d830d51a1f77ec28c7538e664a52020f58d0e92063ddb", 6 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let mut world = World::default(); let service_name: Name = "web_portal".parse().expect("service name"); let bundle_root = Hash::new(b"bundle-root"); let chunk_manifest_root = Hash::new(b"chunk-manifest-root"); world .soracloud_uploaded_model_bundles_mut_for_testing() .insert( ( service_name.as_ref().to_owned(), "upload-1".to_string(), "v1".to_string(), ), SoraUploadedModelBundleV1 { schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_BUNDLE_VERSION_V1, service_name: service_name.clone(), model_id: "upload-1".to_string(), weight_version: "v1".to_string(), family: "decoder-only".to_string(), modalities: vec!["text".to_string(), "image".to_string()], plaintext_root: Hash::new(b"plaintext-root"), runtime_format: SoraUploadedModelRuntimeFormatV1::HuggingFaceSafetensors, bundle_root, sorafs_manifest_digest: iroha_data_model::sorafs::pin_registry::ManifestDigest::new( [0xA5; 32], ), chunk_count: 1, plaintext_bytes: 16, ciphertext_bytes: 24, chunk_manifest_root, upload_recipient: iroha_data_model::soracloud::SoraUploadedModelEncryptionRecipientV1 { schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_ENCRYPTION_RECIPIENT_VERSION_V1, key_id: "soracloud-upload".to_string(), key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"), kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256, aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm, public_key_bytes: vec![7u8; 32], public_key_fingerprint: Hash::new([7u8; 32]), }, wrapped_bundle_key: iroha_data_model::soracloud::SoraUploadedModelWrappedKeyV1 { schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_WRAPPED_KEY_VERSION_V1, recipient_key_id: "soracloud-upload".to_string(), recipient_key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"), kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256, aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm, ephemeral_public_key: vec![8u8; 32], nonce: vec![9u8; 12], wrapped_key_ciphertext: vec![10u8; 48], ciphertext_hash: Hash::new([10u8; 48]), aad_digest: Hash::new(b"wrapped-aad"), }, pricing_policy: SoraUploadedModelPricingPolicyV1 { storage_price: "0.000000001" .parse() .expect("canonical storage price"), }, decryption_policy_ref: "policy-1".to_string(), }, ); world.soracloud_model_artifacts_mut_for_testing().insert( (service_name.as_ref().to_owned(), "artifact-1".to_string()), iroha_data_model::soracloud::SoraModelArtifactRecordV1 { schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1, service_name: service_name.clone(), service_version: "1.0.0".to_string(), model_name: "vision_model".to_string(), artifact_id: "artifact-1".to_string(), training_job_id: "artifact-1".to_string(), weight_version: Some("v1".to_string()), source_provenance: Some(SoraModelProvenanceRefV1 { kind: SoraModelProvenanceKindV1::UserUpload, id: "upload-1".to_string(), }), weight_artifact_hash: Hash::new(b"weights"), dataset_ref: "hf://repo".to_string(), training_config_hash: Hash::new(b"cfg"), reproducibility_hash: Hash::new(b"repro"), provenance_attestation_hash: Hash::new(b"prov"), registered_sequence: 11, consumed_by_version: Some("v1".to_string()), chunk_manifest_root: Some(chunk_manifest_root), }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_uploaded_model_status_response(&app, "web_portal", "upload-1", "v1") .map_err(|err| eyre::eyre!("uploaded model status query failed: {err:?}"))?; assert_eq!(response.bundle.sorafs_manifest_digest.as_bytes(), &[0xA5; 32]); assert_eq!( response .artifact .as_ref() .map(|artifact| artifact.artifact_id.as_str()), Some("artifact-1") ); let err = authoritative_uploaded_model_status_from_query( &app, &UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: Some("upload-1".to_string()), model_name: None, bundle_root: Some(Hash::new(b"wrong-bundle-root")), }, ) .expect_err("bundle_root mismatch must be rejected"); assert_eq!(err.status(), StatusCode::CONFLICT); assert!(err.message.contains("bundle_root does not match")); let err = authoritative_uploaded_model_status_from_query( &app, &UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: None, model_name: Some("vision_model".to_string()), bundle_root: Some(Hash::new(b"wrong-bundle-root")), }, ) .expect_err("model-name status with mismatched bundle_root must be rejected"); assert_eq!(err.status(), StatusCode::NOT_FOUND); assert!(err.message.contains("uploaded model status not found")); Ok(()) }) });
 
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let bundle = fixture_bundle_with_training("1.0.0", true);
-            let service_name = bundle.service.service_name.clone();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        fhe_policy_records: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            world.soracloud_model_artifacts_mut_for_testing().insert(
-                (service_name.as_ref().to_owned(), "job-1".to_string()),
-                iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
-                    service_name: service_name.clone(),
-                    service_version: bundle.service.service_version.clone(),
-                    model_name: "vision_model".to_string(),
-                    artifact_id: "job-1".to_string(),
-                    training_job_id: "job-1".to_string(),
-                    weight_version: Some("v2".to_string()),
-                    source_provenance: Some(
-                        iroha_data_model::soracloud::SoraModelProvenanceRefV1 {
-                            kind:
-                                iroha_data_model::soracloud::SoraModelProvenanceKindV1::TrainingJob,
-                            id: "job-1".to_string(),
-                        },
-                    ),
-                    weight_artifact_hash: Hash::new(b"weights"),
-                    dataset_ref: "dataset://train".to_string(),
-                    training_config_hash: Hash::new(b"train-config"),
-                    reproducibility_hash: Hash::new(b"repro"),
-                    provenance_attestation_hash: Hash::new(b"prov"),
-                    registered_sequence: 8,
-                    consumed_by_version: Some("v2".to_string()),
-                    chunk_manifest_root: None,
-                },
-            );
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0023, "authoritative_uploaded_model_status_rejects_orphan_user_upload_artifact", "soracloud.rs", 30, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7c6e057787678645eca158d0b8db1f52b47ab692a13843bcf4bc0fd227ca5d22", "561c7960bd82a9e1021d04addf690252f31e4fbc2a8239f7bc525ba8fc3a855a", 2 => { use iroha_core::state::World; let mut world = World::default(); let service_name: Name = "web_portal".parse().expect("service name"); world.soracloud_model_artifacts_mut_for_testing().insert( (service_name.as_ref().to_owned(), "artifact-1".to_string()), iroha_data_model::soracloud::SoraModelArtifactRecordV1 { schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1, service_name, service_version: "1.0.0".to_string(), model_name: "vision_model".to_string(), artifact_id: "artifact-1".to_string(), training_job_id: "artifact-1".to_string(), weight_version: Some("v1".to_string()), source_provenance: Some(SoraModelProvenanceRefV1 { kind: SoraModelProvenanceKindV1::UserUpload, id: "orphan-upload".to_string(), }), weight_artifact_hash: Hash::new(b"weights"), dataset_ref: "hf://repo".to_string(), training_config_hash: Hash::new(b"cfg"), reproducibility_hash: Hash::new(b"repro"), provenance_attestation_hash: Hash::new(b"prov"), registered_sequence: 11, consumed_by_version: Some("v1".to_string()), chunk_manifest_root: Some(Hash::new(b"chunk-manifest-root")), }, ); let app = mk_app_state_for_tests_with_world(world); let err = authoritative_uploaded_model_status_from_query( &app, &UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: None, model_name: Some("vision_model".to_string()), bundle_root: None, }, ) .expect_err("artifact-only user upload status must not be authoritative"); assert_eq!(err.status(), StatusCode::NOT_FOUND); assert!(err.message.contains("orphan-upload")); });
 
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_model_artifact_status_response(
-                &app,
-                "web_portal",
-                Some("vision_model"),
-                Some("job-1"),
-                Some("job-1"),
-                Some("v2"),
-            )
-            .map_err(|err| {
-                eyre::eyre!("authoritative model artifact status query failed: {err:?}")
-            })?;
-            assert_eq!(response.artifact.training_job_id, "job-1");
-            assert_eq!(response.artifact.artifact_id, "job-1");
-            assert_eq!(response.artifact.consumed_by_version.as_deref(), Some("v2"));
-            Ok(())
-        })
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0024, "authoritative_uploaded_model_status_ignores_non_upload_artifacts", "soracloud.rs", 31, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "efb3bf6368f88181831ae247a5306e0ba8ee28c1a71a33a45f17dedf72753c03", "f792f5701858a571106f1f0105f5a0ac7e622711cc7d6a32385241f7faeb3043", 1 => { use iroha_core::state::World; let payload = sample_uploaded_model_register_payload(); let service_name = payload.bundle.service_name.clone(); let mut world = World::default(); world .soracloud_uploaded_model_bundles_mut_for_testing() .insert( ( service_name.as_ref().to_owned(), payload.bundle.model_id.clone(), payload.bundle.weight_version.clone(), ), payload.bundle.clone(), ); world.soracloud_model_artifacts_mut_for_testing().insert( ( service_name.as_ref().to_owned(), "training-artifact".to_string(), ), iroha_data_model::soracloud::SoraModelArtifactRecordV1 { schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1, service_name: service_name.clone(), service_version: "1.0.0".to_string(), model_name: payload.model_name.clone(), artifact_id: "training-artifact".to_string(), training_job_id: payload.bundle.model_id.clone(), weight_version: Some(payload.bundle.weight_version.clone()), source_provenance: Some(SoraModelProvenanceRefV1 { kind: SoraModelProvenanceKindV1::TrainingJob, id: payload.bundle.model_id.clone(), }), weight_artifact_hash: Hash::new(b"weights"), dataset_ref: "dataset://train".to_string(), training_config_hash: Hash::new(b"cfg"), reproducibility_hash: Hash::new(b"repro"), provenance_attestation_hash: Hash::new(b"prov"), registered_sequence: 11, consumed_by_version: Some(payload.bundle.weight_version.clone()), chunk_manifest_root: None, }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_uploaded_model_status_response( &app, service_name.as_ref(), &payload.bundle.model_id, &payload.bundle.weight_version, ) .expect("uploaded bundle status should still resolve"); assert!( response.artifact.is_none(), "training-job artifacts must not be projected as uploaded-model artifacts" ); });
 
-    #[test]
-    fn authoritative_uploaded_model_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let mut world = World::default();
-            let service_name: Name = "web_portal".parse().expect("service name");
-            let bundle_root = Hash::new(b"bundle-root");
-            let chunk_manifest_root = Hash::new(b"chunk-manifest-root");
-
-            world
-                .soracloud_uploaded_model_bundles_mut_for_testing()
-                .insert(
-                    (
-                        service_name.as_ref().to_owned(),
-                        "upload-1".to_string(),
-                        "v1".to_string(),
-                    ),
-                    SoraUploadedModelBundleV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_UPLOADED_MODEL_BUNDLE_VERSION_V1,
-                        service_name: service_name.clone(),
-                        model_id: "upload-1".to_string(),
-                        weight_version: "v1".to_string(),
-                        family: "decoder-only".to_string(),
-                        modalities: vec!["text".to_string(), "image".to_string()],
-                        plaintext_root: Hash::new(b"plaintext-root"),
-                        runtime_format: SoraUploadedModelRuntimeFormatV1::HuggingFaceSafetensors,
-                        bundle_root,
-                        sorafs_manifest_digest:
-                            iroha_data_model::sorafs::pin_registry::ManifestDigest::new(
-                                [0xA5; 32],
-                            ),
-                        chunk_count: 1,
-                        plaintext_bytes: 16,
-                        ciphertext_bytes: 24,
-                        chunk_manifest_root,
-                        upload_recipient:
-                            iroha_data_model::soracloud::SoraUploadedModelEncryptionRecipientV1 {
-                                schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_ENCRYPTION_RECIPIENT_VERSION_V1,
-                                key_id: "soracloud-upload".to_string(),
-                                key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"),
-                                kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256,
-                                aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm,
-                                public_key_bytes: vec![7u8; 32],
-                                public_key_fingerprint: Hash::new([7u8; 32]),
-                            },
-                        wrapped_bundle_key:
-                            iroha_data_model::soracloud::SoraUploadedModelWrappedKeyV1 {
-                                schema_version: iroha_data_model::soracloud::SORA_UPLOADED_MODEL_WRAPPED_KEY_VERSION_V1,
-                                recipient_key_id: "soracloud-upload".to_string(),
-                                recipient_key_version: std::num::NonZeroU32::new(1).expect("non-zero key version"),
-                                kem: iroha_data_model::soracloud::SoraUploadedModelKeyEncapsulationV1::X25519HkdfSha256,
-                                aead: iroha_data_model::soracloud::SoraUploadedModelKeyWrapAeadV1::Aes256Gcm,
-                                ephemeral_public_key: vec![8u8; 32],
-                                nonce: vec![9u8; 12],
-                                wrapped_key_ciphertext: vec![10u8; 48],
-                                ciphertext_hash: Hash::new([10u8; 48]),
-                                aad_digest: Hash::new(b"wrapped-aad"),
-                            },
-                        pricing_policy: SoraUploadedModelPricingPolicyV1 {
-                            storage_price: "0.000000001"
-                                .parse()
-                                .expect("canonical storage price"),
-                        },
-                        decryption_policy_ref: "policy-1".to_string(),
-                    },
-                );
-            world.soracloud_model_artifacts_mut_for_testing().insert(
-                (service_name.as_ref().to_owned(), "artifact-1".to_string()),
-                iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
-                    service_name: service_name.clone(),
-                    service_version: "1.0.0".to_string(),
-                    model_name: "vision_model".to_string(),
-                    artifact_id: "artifact-1".to_string(),
-                    training_job_id: "artifact-1".to_string(),
-                    weight_version: Some("v1".to_string()),
-                    source_provenance: Some(SoraModelProvenanceRefV1 {
-                        kind: SoraModelProvenanceKindV1::UserUpload,
-                        id: "upload-1".to_string(),
-                    }),
-                    weight_artifact_hash: Hash::new(b"weights"),
-                    dataset_ref: "hf://repo".to_string(),
-                    training_config_hash: Hash::new(b"cfg"),
-                    reproducibility_hash: Hash::new(b"repro"),
-                    provenance_attestation_hash: Hash::new(b"prov"),
-                    registered_sequence: 11,
-                    consumed_by_version: Some("v1".to_string()),
-                    chunk_manifest_root: Some(chunk_manifest_root),
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response =
-                authoritative_uploaded_model_status_response(&app, "web_portal", "upload-1", "v1")
-                    .map_err(|err| eyre::eyre!("uploaded model status query failed: {err:?}"))?;
-            assert_eq!(response.bundle.sorafs_manifest_digest.as_bytes(), &[0xA5; 32]);
-            assert_eq!(
-                response
-                    .artifact
-                    .as_ref()
-                    .map(|artifact| artifact.artifact_id.as_str()),
-                Some("artifact-1")
-            );
-            let err = authoritative_uploaded_model_status_from_query(
-                &app,
-                &UploadedModelStatusQuery {
-                    service_name: "web_portal".to_string(),
-                    weight_version: "v1".to_string(),
-                    model_id: Some("upload-1".to_string()),
-                    model_name: None,
-                    bundle_root: Some(Hash::new(b"wrong-bundle-root")),
-                },
-            )
-            .expect_err("bundle_root mismatch must be rejected");
-            assert_eq!(err.status(), StatusCode::CONFLICT);
-            assert!(err.message.contains("bundle_root does not match"));
-            let err = authoritative_uploaded_model_status_from_query(
-                &app,
-                &UploadedModelStatusQuery {
-                    service_name: "web_portal".to_string(),
-                    weight_version: "v1".to_string(),
-                    model_id: None,
-                    model_name: Some("vision_model".to_string()),
-                    bundle_root: Some(Hash::new(b"wrong-bundle-root")),
-                },
-            )
-            .expect_err("model-name status with mismatched bundle_root must be rejected");
-            assert_eq!(err.status(), StatusCode::NOT_FOUND);
-            assert!(err.message.contains("uploaded model status not found"));
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_uploaded_model_status_rejects_orphan_user_upload_artifact() {
-        use iroha_core::state::World;
-
-        let mut world = World::default();
-        let service_name: Name = "web_portal".parse().expect("service name");
-        world.soracloud_model_artifacts_mut_for_testing().insert(
-            (service_name.as_ref().to_owned(), "artifact-1".to_string()),
-            iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
-                schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
-                service_name,
-                service_version: "1.0.0".to_string(),
-                model_name: "vision_model".to_string(),
-                artifact_id: "artifact-1".to_string(),
-                training_job_id: "artifact-1".to_string(),
-                weight_version: Some("v1".to_string()),
-                source_provenance: Some(SoraModelProvenanceRefV1 {
-                    kind: SoraModelProvenanceKindV1::UserUpload,
-                    id: "orphan-upload".to_string(),
-                }),
-                weight_artifact_hash: Hash::new(b"weights"),
-                dataset_ref: "hf://repo".to_string(),
-                training_config_hash: Hash::new(b"cfg"),
-                reproducibility_hash: Hash::new(b"repro"),
-                provenance_attestation_hash: Hash::new(b"prov"),
-                registered_sequence: 11,
-                consumed_by_version: Some("v1".to_string()),
-                chunk_manifest_root: Some(Hash::new(b"chunk-manifest-root")),
-            },
-        );
-
-        let app = mk_app_state_for_tests_with_world(world);
-        let err = authoritative_uploaded_model_status_from_query(
-            &app,
-            &UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: None,
-                model_name: Some("vision_model".to_string()),
-                bundle_root: None,
-            },
-        )
-        .expect_err("artifact-only user upload status must not be authoritative");
-        assert_eq!(err.status(), StatusCode::NOT_FOUND);
-        assert!(err.message.contains("orphan-upload"));
-    }
-
-    #[test]
-    fn authoritative_uploaded_model_status_ignores_non_upload_artifacts() {
-        use iroha_core::state::World;
-
-        let payload = sample_uploaded_model_register_payload();
-        let service_name = payload.bundle.service_name.clone();
-        let mut world = World::default();
-        world
-            .soracloud_uploaded_model_bundles_mut_for_testing()
-            .insert(
-                (
-                    service_name.as_ref().to_owned(),
-                    payload.bundle.model_id.clone(),
-                    payload.bundle.weight_version.clone(),
-                ),
-                payload.bundle.clone(),
-            );
-        world.soracloud_model_artifacts_mut_for_testing().insert(
-            (
-                service_name.as_ref().to_owned(),
-                "training-artifact".to_string(),
-            ),
-            iroha_data_model::soracloud::SoraModelArtifactRecordV1 {
-                schema_version: iroha_data_model::soracloud::SORA_MODEL_ARTIFACT_RECORD_VERSION_V1,
-                service_name: service_name.clone(),
-                service_version: "1.0.0".to_string(),
-                model_name: payload.model_name.clone(),
-                artifact_id: "training-artifact".to_string(),
-                training_job_id: payload.bundle.model_id.clone(),
-                weight_version: Some(payload.bundle.weight_version.clone()),
-                source_provenance: Some(SoraModelProvenanceRefV1 {
-                    kind: SoraModelProvenanceKindV1::TrainingJob,
-                    id: payload.bundle.model_id.clone(),
-                }),
-                weight_artifact_hash: Hash::new(b"weights"),
-                dataset_ref: "dataset://train".to_string(),
-                training_config_hash: Hash::new(b"cfg"),
-                reproducibility_hash: Hash::new(b"repro"),
-                provenance_attestation_hash: Hash::new(b"prov"),
-                registered_sequence: 11,
-                consumed_by_version: Some(payload.bundle.weight_version.clone()),
-                chunk_manifest_root: None,
-            },
-        );
-
-        let app = mk_app_state_for_tests_with_world(world);
-        let response = authoritative_uploaded_model_status_response(
-            &app,
-            service_name.as_ref(),
-            &payload.bundle.model_id,
-            &payload.bundle.weight_version,
-        )
-        .expect("uploaded bundle status should still resolve");
-        assert!(
-            response.artifact.is_none(),
-            "training-job artifacts must not be projected as uploaded-model artifacts"
-        );
-    }
-
-    #[test]
-    fn authoritative_uploaded_model_status_rejects_malformed_queries() {
-        use iroha_core::state::World;
-
-        let app = mk_app_state_for_tests_with_world(World::default());
-        let assert_bad_request = |query: UploadedModelStatusQuery, expected: &str| {
-            let err = authoritative_uploaded_model_status_from_query(&app, &query)
-                .expect_err("malformed uploaded-model status query must fail");
-            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                err.message.contains(expected),
-                "expected `{expected}` in `{}`",
-                err.message
-            );
-        };
-
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: Some("upload-1".to_string()),
-                model_name: None,
-                bundle_root: None,
-            },
-            "invalid service_name",
-        );
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1 shadow".to_string(),
-                model_id: Some("upload-1".to_string()),
-                model_name: None,
-                bundle_root: None,
-            },
-            "weight_version must not contain whitespace",
-        );
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: Some("upload 1".to_string()),
-                model_name: None,
-                bundle_root: None,
-            },
-            "job_id must not contain whitespace",
-        );
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: None,
-                model_name: Some("vision model".to_string()),
-                bundle_root: None,
-            },
-            "invalid model_name",
-        );
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: None,
-                model_name: None,
-                bundle_root: None,
-            },
-            "model_id or model_name must be provided",
-        );
-        assert_bad_request(
-            UploadedModelStatusQuery {
-                service_name: "web_portal".to_string(),
-                weight_version: "v1".to_string(),
-                model_id: Some("upload-1".to_string()),
-                model_name: Some("vision_model".to_string()),
-                bundle_root: None,
-            },
-            "exactly one of model_id or model_name",
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0025, "authoritative_uploaded_model_status_rejects_malformed_queries", "soracloud.rs", 32, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "44aedcb39afe85c66a51adf527d1f68430279c270f236ce0570df2511484986a", "a1b24552afcaf62478d50f4e11a74c40606590fe7e4aeaac7546d02e7ff32928", 2 => { use iroha_core::state::World; let app = mk_app_state_for_tests_with_world(World::default()); let assert_bad_request = |query: UploadedModelStatusQuery, expected: &str| { let err = authoritative_uploaded_model_status_from_query(&app, &query) .expect_err("malformed uploaded-model status query must fail"); assert_eq!(err.status(), StatusCode::BAD_REQUEST); assert!( err.message.contains(expected), "expected `{expected}` in `{}`", err.message ); }; assert_bad_request( UploadedModelStatusQuery { service_name: "web portal".to_string(), weight_version: "v1".to_string(), model_id: Some("upload-1".to_string()), model_name: None, bundle_root: None, }, "invalid service_name", ); assert_bad_request( UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1 shadow".to_string(), model_id: Some("upload-1".to_string()), model_name: None, bundle_root: None, }, "weight_version must not contain whitespace", ); assert_bad_request( UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: Some("upload 1".to_string()), model_name: None, bundle_root: None, }, "job_id must not contain whitespace", ); assert_bad_request( UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: None, model_name: Some("vision model".to_string()), bundle_root: None, }, "invalid model_name", ); assert_bad_request( UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: None, model_name: None, bundle_root: None, }, "model_id or model_name must be provided", ); assert_bad_request( UploadedModelStatusQuery { service_name: "web_portal".to_string(), weight_version: "v1".to_string(), model_id: Some("upload-1".to_string()), model_name: Some("vision_model".to_string()), bundle_root: None, }, "exactly one of model_id or model_name", ); });
 
     fn signed_fhe_job_run_request(
         payload: FheJobRunPayload,
@@ -15108,56 +13658,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn uploaded_model_register_pin_gate_rejects_missing_inactive_or_mismatched_pin() {
-        use iroha_core::state::World;
-
-        let payload = sample_uploaded_model_register_payload();
-        let digest = payload.bundle.sorafs_manifest_digest;
-        let missing_app = mk_app_state_for_tests_with_world(World::default());
-        let missing_err = require_active_sorafs_uploaded_model_pin(&missing_app, &payload.bundle)
-            .expect_err("missing pin must fail before upload registration");
-        assert_eq!(missing_err.status(), StatusCode::CONFLICT);
-        assert!(missing_err.message.contains("is not registered"));
-
-        for (status, expected_message) in [
-            (PinStatus::Pending, "is not approved"),
-            (PinStatus::Retired(3), "retired at epoch"),
-        ] {
-            let record =
-                sample_uploaded_model_pin_record(digest, payload.bundle.ciphertext_bytes, status);
-            let err = require_active_sorafs_uploaded_model_pin_record(&record, &payload.bundle)
-                .expect_err("inactive pin must fail before upload registration");
-            assert_eq!(err.status(), StatusCode::CONFLICT);
-            assert!(err.message.contains(expected_message));
-        }
-
-        let digest_mismatch_record = sample_uploaded_model_pin_record(
-            ManifestDigest::new([0xB6; 32]),
-            payload.bundle.ciphertext_bytes,
-            PinStatus::Approved(1),
-        );
-        let digest_mismatch_err = require_active_sorafs_uploaded_model_pin_record(
-            &digest_mismatch_record,
-            &payload.bundle,
-        )
-        .expect_err("pin digest mismatch must fail before upload registration");
-        assert_eq!(digest_mismatch_err.status(), StatusCode::CONFLICT);
-        assert!(digest_mismatch_err.message.contains("record digest"));
-
-        let length_mismatch_record = sample_uploaded_model_pin_record(
-            digest,
-            payload.bundle.ciphertext_bytes + 1,
-            PinStatus::Approved(1),
-        );
-        let length_mismatch_err = require_active_sorafs_uploaded_model_pin_record(
-            &length_mismatch_record,
-            &payload.bundle,
-        )
-        .expect_err("pin length mismatch must fail before upload registration");
-        assert_eq!(length_mismatch_err.status(), StatusCode::CONFLICT);
-        assert!(length_mismatch_err.message.contains("content_length"));
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0026, "uploaded_model_register_pin_gate_rejects_missing_inactive_or_mismatched_pin", "soracloud.rs", 33, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8ce1c4e7acd477825f8f4673e5196df0fddcb6ff18f0b5f9e0201d134fdb0774", "a371a32060f1d9c5391cf076958232286b8a43ded0d3a56ee36593ddfa2553fa", 8 => { use iroha_core::state::World; let payload = sample_uploaded_model_register_payload(); let digest = payload.bundle.sorafs_manifest_digest; let missing_app = mk_app_state_for_tests_with_world(World::default()); let missing_err = require_active_sorafs_uploaded_model_pin(&missing_app, &payload.bundle) .expect_err("missing pin must fail before upload registration"); assert_eq!(missing_err.status(), StatusCode::CONFLICT); assert!(missing_err.message.contains("is not registered")); for (status, expected_message) in [ (PinStatus::Pending, "is not approved"), (PinStatus::Retired(3), "retired at epoch"), ] { let record = sample_uploaded_model_pin_record(digest, payload.bundle.ciphertext_bytes, status); let err = require_active_sorafs_uploaded_model_pin_record(&record, &payload.bundle) .expect_err("inactive pin must fail before upload registration"); assert_eq!(err.status(), StatusCode::CONFLICT); assert!(err.message.contains(expected_message)); } let digest_mismatch_record = sample_uploaded_model_pin_record( ManifestDigest::new([0xB6; 32]), payload.bundle.ciphertext_bytes, PinStatus::Approved(1), ); let digest_mismatch_err = require_active_sorafs_uploaded_model_pin_record( &digest_mismatch_record, &payload.bundle, ) .expect_err("pin digest mismatch must fail before upload registration"); assert_eq!(digest_mismatch_err.status(), StatusCode::CONFLICT); assert!(digest_mismatch_err.message.contains("record digest")); let length_mismatch_record = sample_uploaded_model_pin_record( digest, payload.bundle.ciphertext_bytes + 1, PinStatus::Approved(1), ); let length_mismatch_err = require_active_sorafs_uploaded_model_pin_record( &length_mismatch_record, &payload.bundle, ) .expect_err("pin length mismatch must fail before upload registration"); assert_eq!(length_mismatch_err.status(), StatusCode::CONFLICT); assert!(length_mismatch_err.message.contains("content_length")); });
 
     #[test]
     fn private_uploaded_model_execute_requires_finalized_quantized_bundle_and_active_artifacts() {
@@ -15452,85 +13953,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn uploaded_model_register_signature_rejects_signer_mismatch() {
-        let key_pair = checked_test_keypair(0x81);
-        let other_key_pair = checked_test_keypair(0x82);
-        let payload = sample_uploaded_model_register_payload();
-        let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload)
-            .expect("encode uploaded model finalize payload");
-        let mut request = signed_uploaded_model_register_request(payload, &key_pair);
-        request.finalize_provenance = ManifestProvenance {
-            signer: other_key_pair.public_key().clone(),
-            signature: checked_test_signature(other_key_pair.private_key(), &finalize_encoded),
-        };
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0027, "uploaded_model_register_signature_rejects_signer_mismatch", "soracloud.rs", 36, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c28cda2a116f89469b79bab99a0cc2f9491db3a6da09b92c1f030340c6969ba1", "9fb9eadc0ebbc15a075a032498ef9327c71615c9ddcebacbb4e80749c5869bdf", 2 => { let key_pair = checked_test_keypair(0x81); let other_key_pair = checked_test_keypair(0x82); let payload = sample_uploaded_model_register_payload(); let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload) .expect("encode uploaded model finalize payload"); let mut request = signed_uploaded_model_register_request(payload, &key_pair); request.finalize_provenance = ManifestProvenance { signer: other_key_pair.public_key().clone(), signature: checked_test_signature(other_key_pair.private_key(), &finalize_encoded), }; let err = verify_uploaded_model_register_signature(&request) .expect_err("mismatched upload register signers must fail"); assert_eq!(err.status(), StatusCode::UNAUTHORIZED); assert!(err.message.contains("signers must match")); });
 
-        let err = verify_uploaded_model_register_signature(&request)
-            .expect_err("mismatched upload register signers must fail");
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-        assert!(err.message.contains("signers must match"));
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0028, "uploaded_model_register_signature_rejects_swapped_same_signer_provenances", "soracloud.rs", 37, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "438839e71ab2f4b8345e85a24eb59ef826276403e771795d4ec7991ac653d4a5", "962c4bb4f1b47c5f19d9f2692fda5b426a99ebfc5ebba06b0c31e87546f73a68", 2 => { let key_pair = checked_test_keypair(0x83); let payload = sample_uploaded_model_register_payload(); let bundle_encoded = encode_uploaded_model_register_bundle_signature_payload(&payload) .expect("encode uploaded model bundle payload"); let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload) .expect("encode uploaded model finalize payload"); let request = SignedUploadedModelRegisterRequest { payload, bundle_provenance: ManifestProvenance { signer: key_pair.public_key().clone(), signature: checked_test_signature(key_pair.private_key(), &finalize_encoded), }, finalize_provenance: ManifestProvenance { signer: key_pair.public_key().clone(), signature: checked_test_signature(key_pair.private_key(), &bundle_encoded), }, }; let err = verify_uploaded_model_register_signature(&request) .expect_err("swapped upload register provenances must fail"); assert_eq!(err.status(), StatusCode::UNAUTHORIZED); assert!( err.message .contains("bundle provenance signature verification failed") ); });
 
-    #[test]
-    fn uploaded_model_register_signature_rejects_swapped_same_signer_provenances() {
-        let key_pair = checked_test_keypair(0x83);
-        let payload = sample_uploaded_model_register_payload();
-        let bundle_encoded = encode_uploaded_model_register_bundle_signature_payload(&payload)
-            .expect("encode uploaded model bundle payload");
-        let finalize_encoded = encode_uploaded_model_register_finalize_signature_payload(&payload)
-            .expect("encode uploaded model finalize payload");
-        let request = SignedUploadedModelRegisterRequest {
-            payload,
-            bundle_provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature: checked_test_signature(key_pair.private_key(), &finalize_encoded),
-            },
-            finalize_provenance: ManifestProvenance {
-                signer: key_pair.public_key().clone(),
-                signature: checked_test_signature(key_pair.private_key(), &bundle_encoded),
-            },
-        };
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0029, "uploaded_model_register_signature_rejects_tampered_bundle_payload", "soracloud.rs", 38, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "61279ab37ff27ef70eecd17b1a695b8456deb0e05e6871c82469daf8fbe0d3d0", "962c4bb4f1b47c5f19d9f2692fda5b426a99ebfc5ebba06b0c31e87546f73a68", 2 => { let key_pair = checked_test_keypair(0x84); let payload = sample_uploaded_model_register_payload(); let mut request = signed_uploaded_model_register_request(payload, &key_pair); request.payload.bundle.model_id = "upload-replayed".to_string(); let err = verify_uploaded_model_register_signature(&request) .expect_err("tampered upload bundle payload must fail"); assert_eq!(err.status(), StatusCode::UNAUTHORIZED); assert!( err.message .contains("bundle provenance signature verification failed") ); });
 
-        let err = verify_uploaded_model_register_signature(&request)
-            .expect_err("swapped upload register provenances must fail");
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            err.message
-                .contains("bundle provenance signature verification failed")
-        );
-    }
-
-    #[test]
-    fn uploaded_model_register_signature_rejects_tampered_bundle_payload() {
-        let key_pair = checked_test_keypair(0x84);
-        let payload = sample_uploaded_model_register_payload();
-        let mut request = signed_uploaded_model_register_request(payload, &key_pair);
-        request.payload.bundle.model_id = "upload-replayed".to_string();
-
-        let err = verify_uploaded_model_register_signature(&request)
-            .expect_err("tampered upload bundle payload must fail");
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            err.message
-                .contains("bundle provenance signature verification failed")
-        );
-    }
-
-    #[test]
-    fn uploaded_model_register_signature_rejects_tampered_finalize_payload() {
-        let key_pair = checked_test_keypair(0x85);
-        let payload = sample_uploaded_model_register_payload();
-        let mut request = signed_uploaded_model_register_request(payload, &key_pair);
-        request.payload.dataset_ref = "dataset://replayed".to_string();
-
-        let err = verify_uploaded_model_register_signature(&request)
-            .expect_err("tampered upload finalize payload must fail");
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            err.message
-                .contains("finalize provenance signature verification failed")
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0030, "uploaded_model_register_signature_rejects_tampered_finalize_payload", "soracloud.rs", 39, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b5094d58f1db7528b4cb5db744c904fc709d446c65a43bd58aa6138219fe8523", "1e281da5c168612514ada3d3af4a7809a122def64c57783c0c180840cb6aae4e", 2 => { let key_pair = checked_test_keypair(0x85); let payload = sample_uploaded_model_register_payload(); let mut request = signed_uploaded_model_register_request(payload, &key_pair); request.payload.dataset_ref = "dataset://replayed".to_string(); let err = verify_uploaded_model_register_signature(&request) .expect_err("tampered upload finalize payload must fail"); assert_eq!(err.status(), StatusCode::UNAUTHORIZED); assert!( err.message .contains("finalize provenance signature verification failed") ); });
 
     fn signed_ciphertext_query_request(
         query: CiphertextQuerySpecV1,
@@ -15566,2344 +13995,111 @@ mod tests {
         manifest
     }
 
-    #[test]
-    fn bundle_signature_payload_layout_is_canonical_layout() {
-        let bundle = fixture_bundle("1.0.0");
-        let encoded = encode_bundle_signature_payload(&bundle, &BTreeMap::new(), &BTreeMap::new())
-            .expect("encode signature payload");
-        let expected =
-            iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
-                &bundle,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-            )
-            .expect("encode canonical layout");
-        assert_eq!(encoded, expected);
-        assert_ne!(
-            encoded,
-            norito::to_bytes(&bundle).expect("encode legacy layout"),
-            "bundle signatures must commit to the bundle-plus-materials payload, not the legacy raw bundle layout",
-        );
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0031, "bundle_signature_payload_layout_is_canonical_layout", "soracloud.rs", 40, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7be77b67e208280abce4d9e429f64120ef184571001e1830493bc4d7693e466c", "f6d53d1c4a2604496a234fe4ac4037776b0c2b609fe8c902eb8829fa1af293f6", 2 => { let bundle = fixture_bundle("1.0.0"); let encoded = encode_bundle_signature_payload(&bundle, &BTreeMap::new(), &BTreeMap::new()) .expect("encode signature payload"); let expected = iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload( &bundle, &BTreeMap::new(), &BTreeMap::new(), ) .expect("encode canonical layout"); assert_eq!(encoded, expected); assert_ne!( encoded, norito::to_bytes(&bundle).expect("encode legacy layout"), "bundle signatures must commit to the bundle-plus-materials payload, not the legacy raw bundle layout", ); });
 
-    #[test]
-    fn state_mutation_signature_payload_layout_is_canonical_layout() {
-        let governance_tx_hash = Hash::new(b"governance");
-        let payload = StateMutationRequest {
-            service_name: "health_portal".to_owned(),
-            binding_name: "private_state".to_owned(),
-            key: "/state/private/records/1".to_owned(),
-            operation: StateMutationOperation::Upsert,
-            value_size_bytes: Some(3),
-            value_payload_hex: Some("010203".to_string()),
-            encryption: SoraStateEncryptionV1::ClientCiphertext,
-            governance_tx_hash,
-            fhe_input_admission_proof: None,
-        };
-        let payload_commitment = Hash::new([1_u8, 2, 3]);
-        let encoded =
-            encode_state_mutation_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.binding_name.as_str(),
-            payload.key.as_str(),
-            "upsert",
-            payload.value_size_bytes,
-            Some(payload_commitment),
-            payload.encryption,
-            governance_tx_hash,
-            None::<SoracloudFheInputAdmissionProofV1>,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0032, "state_mutation_signature_payload_layout_is_canonical_layout", "soracloud.rs", 41, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "51245b8ae102865c97d0471914b8c1739f797277b9a9af23ae7ec79d8f526d5a", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let governance_tx_hash = Hash::new(b"governance"); let payload = StateMutationRequest { service_name: "health_portal".to_owned(), binding_name: "private_state".to_owned(), key: "/state/private/records/1".to_owned(), operation: StateMutationOperation::Upsert, value_size_bytes: Some(3), value_payload_hex: Some("010203".to_string()), encryption: SoraStateEncryptionV1::ClientCiphertext, governance_tx_hash, fhe_input_admission_proof: None, }; let payload_commitment = Hash::new([1_u8, 2, 3]); let encoded = encode_state_mutation_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.binding_name.as_str(), payload.key.as_str(), "upsert", payload.value_size_bytes, Some(payload_commitment), payload.encryption, governance_tx_hash, None::<SoracloudFheInputAdmissionProofV1>, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn state_mutation_signature_payload_uses_delete_operation_label() {
-        let governance_tx_hash = Hash::new(b"delete-governance");
-        let payload = StateMutationRequest {
-            service_name: "health_portal".to_owned(),
-            binding_name: "private_state".to_owned(),
-            key: "/state/private/records/1".to_owned(),
-            operation: StateMutationOperation::Delete,
-            value_size_bytes: None,
-            value_payload_hex: None,
-            encryption: SoraStateEncryptionV1::ClientCiphertext,
-            governance_tx_hash,
-            fhe_input_admission_proof: None,
-        };
-        let encoded =
-            encode_state_mutation_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.binding_name.as_str(),
-            payload.key.as_str(),
-            "delete",
-            None::<u64>,
-            None::<Hash>,
-            payload.encryption,
-            governance_tx_hash,
-            None::<SoracloudFheInputAdmissionProofV1>,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0033, "state_mutation_signature_payload_uses_delete_operation_label", "soracloud.rs", 42, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e57966890598c93d783c39a3e46d4cf338805a99f32e74f72eefc0b82a69b9ae", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let governance_tx_hash = Hash::new(b"delete-governance"); let payload = StateMutationRequest { service_name: "health_portal".to_owned(), binding_name: "private_state".to_owned(), key: "/state/private/records/1".to_owned(), operation: StateMutationOperation::Delete, value_size_bytes: None, value_payload_hex: None, encryption: SoraStateEncryptionV1::ClientCiphertext, governance_tx_hash, fhe_input_admission_proof: None, }; let encoded = encode_state_mutation_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.binding_name.as_str(), payload.key.as_str(), "delete", None::<u64>, None::<Hash>, payload.encryption, governance_tx_hash, None::<SoracloudFheInputAdmissionProofV1>, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn fhe_job_run_signature_payload_binds_exact_governed_reference() {
-        let job = fixture_fhe_job_spec();
-        let policy_reference = fixture_fhe_policy_reference();
-        let payload = FheJobRunPayload {
-            service_name: "health_portal".to_owned(),
-            binding_name: "private_state".to_owned(),
-            job: job.clone(),
-            policy_reference: policy_reference.clone(),
-            public_key_proof: None,
-            bootstrap_key_zero_refresh_proof: None,
-            full_bootstrap_execution_proofs: Vec::new(),
-        };
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0034, "fhe_job_run_signature_payload_binds_exact_governed_reference", "soracloud.rs", 43, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c365217af481fb0a80a76adcd68bf8e0432793406b4e683307f52d0c3bfde7a", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let job = fixture_fhe_job_spec(); let policy_reference = fixture_fhe_policy_reference(); let payload = FheJobRunPayload { service_name: "health_portal".to_owned(), binding_name: "private_state".to_owned(), job: job.clone(), policy_reference: policy_reference.clone(), public_key_proof: None, bootstrap_key_zero_refresh_proof: None, full_bootstrap_execution_proofs: Vec::new(), }; let encoded = encode_fhe_job_run_signature_payload(&payload).expect("encode signature payload"); let expected = encode_fhe_job_run_provenance_payload( payload.service_name.as_str(), payload.binding_name.as_str(), job, policy_reference, None, None, Vec::new(), ) .expect("encode canonical payload"); assert_eq!(encoded, expected); });
 
-        let encoded =
-            encode_fhe_job_run_signature_payload(&payload).expect("encode signature payload");
-        let expected = encode_fhe_job_run_provenance_payload(
-            payload.service_name.as_str(),
-            payload.binding_name.as_str(),
-            job,
-            policy_reference,
-            None,
-            None,
-            Vec::new(),
-        )
-        .expect("encode canonical payload");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0035, "fhe_job_run_signature_rejects_policy_reference_substitution", "soracloud.rs", 44, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e2c95afc4912915a86ee8f83c9ce4e0285c08abf2c65507844e5f072ed9cad99", "9190b5d8da6d0d72766fbeae017c8ae30c2e0f91100ad3d0235987b339ac4d3f", 1 => { let payload = FheJobRunPayload { service_name: "health_portal".to_owned(), binding_name: "private_state".to_owned(), job: fixture_fhe_job_spec(), policy_reference: fixture_fhe_policy_reference(), public_key_proof: None, bootstrap_key_zero_refresh_proof: None, full_bootstrap_execution_proofs: Vec::new(), }; let key_pair = checked_test_keypair(0x90); let mut request = signed_fhe_job_run_request(payload, &key_pair); request.payload.policy_reference.material_digest = Hash::new(b"different-governed-fhe-material"); let err = verify_fhe_job_run_signature(&request) .expect_err("signed jobs must bind the exact governed material digest"); assert_eq!(err.status(), StatusCode::UNAUTHORIZED); });
 
-    #[test]
-    fn fhe_job_run_signature_rejects_policy_reference_substitution() {
-        let payload = FheJobRunPayload {
-            service_name: "health_portal".to_owned(),
-            binding_name: "private_state".to_owned(),
-            job: fixture_fhe_job_spec(),
-            policy_reference: fixture_fhe_policy_reference(),
-            public_key_proof: None,
-            bootstrap_key_zero_refresh_proof: None,
-            full_bootstrap_execution_proofs: Vec::new(),
-        };
-        let key_pair = checked_test_keypair(0x90);
-        let mut request = signed_fhe_job_run_request(payload, &key_pair);
-        request.payload.policy_reference.material_digest =
-            Hash::new(b"different-governed-fhe-material");
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0036, "fhe_job_run_preflight_validates_reference_and_attachment_syntax_only", "soracloud.rs", 45, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "398cb3ca46d3559a86a2e812cb26917a0a0e6434e42ddff62813e8bcd81b5f30", "8b225cabc58098a25e57ab7e6eb266ddde3f29aa4d552b4a60a616b1330863ae", 2 => { let mut payload = FheJobRunPayload { service_name: "health_portal".to_owned(), binding_name: "private_state".to_owned(), job: fixture_fhe_job_spec(), policy_reference: fixture_fhe_policy_reference(), public_key_proof: None, bootstrap_key_zero_refresh_proof: None, full_bootstrap_execution_proofs: Vec::new(), }; validate_fhe_job_run_proof_attachments(&payload) .expect("state-bound execution material is resolved by the instruction executor"); payload.policy_reference.schema_version = 0; let err = validate_fhe_job_run_proof_attachments(&payload) .expect_err("unsupported governed reference versions must fail at Torii"); assert_eq!(err.status(), StatusCode::BAD_REQUEST); assert!(err.message.contains("invalid policy_reference")); });
 
-        let err = verify_fhe_job_run_signature(&request)
-            .expect_err("signed jobs must bind the exact governed material digest");
-        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0037, "decryption_request_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 46, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0ffc524b77b2222a7edd09f17cbc3724694e5fd24c8b9e60a2c6b7910d009a41", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let policy = fixture_decryption_authority_policy(); let request = fixture_decryption_request(); let payload = DecryptionRequestPayload { service_name: "health_portal".to_owned(), policy: policy.clone(), request: request.clone(), }; let encoded = encode_decryption_request_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&(payload.service_name.as_str(), policy, request)) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn fhe_job_run_preflight_validates_reference_and_attachment_syntax_only() {
-        let mut payload = FheJobRunPayload {
-            service_name: "health_portal".to_owned(),
-            binding_name: "private_state".to_owned(),
-            job: fixture_fhe_job_spec(),
-            policy_reference: fixture_fhe_policy_reference(),
-            public_key_proof: None,
-            bootstrap_key_zero_refresh_proof: None,
-            full_bootstrap_execution_proofs: Vec::new(),
-        };
-        validate_fhe_job_run_proof_attachments(&payload)
-            .expect("state-bound execution material is resolved by the instruction executor");
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0038, "ciphertext_query_signature_payload_layout_is_canonical_layout", "soracloud.rs", 47, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "67c5b248aa5921ceb9af2f626d0c25cc4217c548356cea4bc32e9b5605a08c44", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let query = fixture_ciphertext_query_spec(); let encoded = encode_ciphertext_query_signature_payload(&query).expect("encode signature payload"); let expected = norito::to_bytes(&query).expect("encode canonical layout"); assert_eq!(encoded, expected); });
 
-        payload.policy_reference.schema_version = 0;
-        let err = validate_fhe_job_run_proof_attachments(&payload)
-            .expect_err("unsupported governed reference versions must fail at Torii");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(err.message.contains("invalid policy_reference"));
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0039, "rollback_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 48, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4aea09925d5f53227fd594b6e0d344e6fc6cd30e49ff8d59dc6336636b4f5234", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = RollbackPayload { service_name: "web_portal".to_owned(), target_version: Some("1.0.0".to_owned()), }; let encoded = encode_rollback_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.target_version.as_deref(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn decryption_request_signature_payload_layout_is_canonical_tuple() {
-        let policy = fixture_decryption_authority_policy();
-        let request = fixture_decryption_request();
-        let payload = DecryptionRequestPayload {
-            service_name: "health_portal".to_owned(),
-            policy: policy.clone(),
-            request: request.clone(),
-        };
-        let encoded = encode_decryption_request_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(payload.service_name.as_str(), policy, request))
-            .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0040, "rollout_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 49, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4f038cd6a158918b878d6e7b05a187c5151b62656631428c4b8ae969825e21b3", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let governance_tx_hash = Hash::new(b"governance"); let payload = RolloutAdvancePayload { service_name: "web_portal".to_owned(), rollout_handle: "web_portal:rollout:2".to_owned(), healthy: true, promote_to_percent: Some(100), governance_tx_hash: governance_tx_hash.clone(), }; let encoded = encode_rollout_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.rollout_handle.as_str(), payload.healthy, payload.promote_to_percent, governance_tx_hash, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn ciphertext_query_signature_payload_layout_is_canonical_layout() {
-        let query = fixture_ciphertext_query_spec();
-        let encoded =
-            encode_ciphertext_query_signature_payload(&query).expect("encode signature payload");
-        let expected = norito::to_bytes(&query).expect("encode canonical layout");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0041, "agent_deploy_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 50, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f2dad6e955dbaaf376d7832f5dd3f1589f91c6d0f2aa0b6cae333c676cfd555e", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let manifest = fixture_agent_manifest(); let payload = AgentDeployPayload { manifest: manifest.clone(), lease_ticks: 120, autonomy_budget_units: Some(500), }; let encoded = encode_agent_deploy_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&(manifest, 120u64, Some(500u64))).expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn rollback_signature_payload_layout_is_canonical_tuple() {
-        let payload = RollbackPayload {
-            service_name: "web_portal".to_owned(),
-            target_version: Some("1.0.0".to_owned()),
-        };
-        let encoded =
-            encode_rollback_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.target_version.as_deref(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0042, "agent_lease_renew_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 51, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5a5ff765d043f935264116d0f1731febce037d206d24d7559ee4076d91b7fd3e", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentLeaseRenewPayload { apartment_name: "ops_agent".to_owned(), lease_ticks: 120, }; let encoded = encode_agent_lease_renew_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.lease_ticks)) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn rollout_signature_payload_layout_is_canonical_tuple() {
-        let governance_tx_hash = Hash::new(b"governance");
-        let payload = RolloutAdvancePayload {
-            service_name: "web_portal".to_owned(),
-            rollout_handle: "web_portal:rollout:2".to_owned(),
-            healthy: true,
-            promote_to_percent: Some(100),
-            governance_tx_hash: governance_tx_hash.clone(),
-        };
-        let encoded = encode_rollout_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.rollout_handle.as_str(),
-            payload.healthy,
-            payload.promote_to_percent,
-            governance_tx_hash,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0043, "agent_restart_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 52, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6350d03440434879bdce6d8b8c7fdf0936eb180e35071a73eaa01a9e252c6af1", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentRestartPayload { apartment_name: "ops_agent".to_owned(), reason: "manual-restart".to_owned(), }; let encoded = encode_agent_restart_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.reason.as_str())) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn agent_deploy_signature_payload_layout_is_canonical_tuple() {
-        let manifest = fixture_agent_manifest();
-        let payload = AgentDeployPayload {
-            manifest: manifest.clone(),
-            lease_ticks: 120,
-            autonomy_budget_units: Some(500),
-        };
-        let encoded =
-            encode_agent_deploy_signature_payload(&payload).expect("encode signature payload");
-        let expected =
-            norito::to_bytes(&(manifest, 120u64, Some(500u64))).expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0044, "agent_policy_revoke_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 53, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0258355faf51c4c94af7488dc6db7ca519282ed1c44320a90a1ebf72fe3239c6", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentPolicyRevokePayload { apartment_name: "ops_agent".to_owned(), capability: "agent.autonomy.run".to_owned(), reason: Some("manual-review".to_owned()), }; let encoded = encode_agent_policy_revoke_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.apartment_name.as_str(), payload.capability.as_str(), payload.reason.as_deref(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
-    #[test]
-    fn agent_lease_renew_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentLeaseRenewPayload {
-            apartment_name: "ops_agent".to_owned(),
-            lease_ticks: 120,
-        };
-        let encoded =
-            encode_agent_lease_renew_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.lease_ticks))
-            .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_restart_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentRestartPayload {
-            apartment_name: "ops_agent".to_owned(),
-            reason: "manual-restart".to_owned(),
-        };
-        let encoded =
-            encode_agent_restart_signature_payload(&payload).expect("encode signature payload");
-        let expected =
-            norito::to_bytes(&(payload.apartment_name.as_str(), payload.reason.as_str()))
-                .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_policy_revoke_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentPolicyRevokePayload {
-            apartment_name: "ops_agent".to_owned(),
-            capability: "agent.autonomy.run".to_owned(),
-            reason: Some("manual-review".to_owned()),
-        };
-        let encoded = encode_agent_policy_revoke_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.apartment_name.as_str(),
-            payload.capability.as_str(),
-            payload.reason.as_deref(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_wallet_spend_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentWalletSpendPayload {
-            apartment_name: "ops_agent".to_owned(),
-            asset_definition: "61CtjvNd9T3THAR65GsMVHr82Bjc".to_owned(),
-            amount: "0.001".parse().expect("canonical quantity"),
-        };
-        let encoded = encode_agent_wallet_spend_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.apartment_name.as_str(),
-            payload.asset_definition.as_str(),
-            payload.amount.clone(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0045, "agent_wallet_spend_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 54, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5e495339d7dca6fa116cc3bf7c22655a78c411f00c27833838e867d7b99dd9c8", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentWalletSpendPayload { apartment_name: "ops_agent".to_owned(), asset_definition: "61CtjvNd9T3THAR65GsMVHr82Bjc".to_owned(), amount: "0.001".parse().expect("canonical quantity"), }; let encoded = encode_agent_wallet_spend_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.apartment_name.as_str(), payload.asset_definition.as_str(), payload.amount.clone(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
 
     // Exact-quantity boundary coverage is kept in an included child so this
     // production route module remains within the repository source budget.
     include!("soracloud/wallet_quantity_tests.rs");
 
-    #[test]
-    fn control_plane_snapshot_exposes_canonical_quantities_without_nano_aliases() {
-        let snapshot = ControlPlaneServiceSnapshot {
-            service_name: "web_portal".to_owned(),
-            current_version: "1.0.0".to_owned(),
-            revision_count: 1,
-            config_generation: 0,
-            secret_generation: 0,
-            config_entry_count: 0,
-            secret_entry_count: 0,
-            quota_class: Some("taira-open".to_owned()),
-            service_lease_status: Some(SoraServiceLeaseStatusV1::Active),
-            lease_expires_sequence: Some(100),
-            prepaid_runtime_balance: Some(
-                "340282366920938463463374607431768211456.0000000001"
-                    .parse()
-                    .expect("wide exact prepaid quantity"),
-            ),
-            remaining_runtime_balance: Some(
-                "0.0000000000000000000000000001"
-                    .parse()
-                    .expect("scale-28 remaining quantity"),
-            ),
-            public_discovery_content_cid: None,
-            public_discovery_url: None,
-            public_discovery_cid_host_url: None,
-            latest_revision: None,
-            active_rollout: None,
-            last_rollout: None,
-        };
-
-        let value = norito::json::to_value(&snapshot).expect("serialize control-plane snapshot");
-        let object = value.as_object().expect("control-plane snapshot object");
-        assert_eq!(
-            object
-                .get("prepaid_runtime_balance")
-                .and_then(norito::json::Value::as_str),
-            Some("340282366920938463463374607431768211456.0000000001")
-        );
-        assert_eq!(
-            object
-                .get("remaining_runtime_balance")
-                .and_then(norito::json::Value::as_str),
-            Some("0.0000000000000000000000000001")
-        );
-        for retired in [
-            "prepaid_runtime_balance_nanos",
-            "remaining_runtime_balance_nanos",
-        ] {
-            assert!(
-                !object.contains_key(retired),
-                "retired fixed-nano field {retired} must not be exposed"
-            );
-        }
-    }
-
-    #[test]
-    fn agent_wallet_approve_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentWalletApprovePayload {
-            apartment_name: "ops_agent".to_owned(),
-            request_id: "ops_agent:wallet:7".to_owned(),
-        };
-        let encoded = encode_agent_wallet_approve_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected =
-            norito::to_bytes(&(payload.apartment_name.as_str(), payload.request_id.as_str()))
-                .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_message_send_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentMessageSendPayload {
-            from_apartment: "ops_agent".to_owned(),
-            to_apartment: "worker_agent".to_owned(),
-            channel: "ops.sync".to_owned(),
-            payload: "rotate-key-42".to_owned(),
-        };
-        let encoded = encode_agent_message_send_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.from_apartment.as_str(),
-            payload.to_apartment.as_str(),
-            payload.channel.as_str(),
-            payload.payload.as_str(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_message_ack_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentMessageAckPayload {
-            apartment_name: "worker_agent".to_owned(),
-            message_id: "worker_agent:mail:3".to_owned(),
-        };
-        let encoded =
-            encode_agent_message_ack_signature_payload(&payload).expect("encode signature payload");
-        let expected =
-            norito::to_bytes(&(payload.apartment_name.as_str(), payload.message_id.as_str()))
-                .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_artifact_allow_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentArtifactAllowPayload {
-            apartment_name: "ops_agent".to_owned(),
-            artifact_hash: "hash:ABCD0123#01".to_owned(),
-            provenance_hash: Some("hash:PROV0001#01".to_owned()),
-        };
-        let encoded = encode_agent_artifact_allow_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.apartment_name.as_str(),
-            payload.artifact_hash.as_str(),
-            payload.provenance_hash.as_deref(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn agent_autonomy_run_signature_payload_layout_is_canonical_tuple() {
-        let payload = AgentAutonomyRunPayload {
-            apartment_name: "ops_agent".to_owned(),
-            artifact_hash: "hash:ABCD0123#01".to_owned(),
-            provenance_hash: Some("hash:PROV0001#01".to_owned()),
-            budget_units: 120,
-            run_label: "nightly-train-step-1".to_owned(),
-            workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()),
-        };
-        let encoded = encode_agent_autonomy_run_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.apartment_name.as_str(),
-            payload.artifact_hash.as_str(),
-            payload.provenance_hash.as_deref(),
-            payload.budget_units,
-            payload.run_label.as_str(),
-            payload.workflow_input_json.as_deref(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn training_job_start_signature_payload_layout_is_canonical_tuple() {
-        let payload = TrainingJobStartPayload {
-            service_name: "web_portal".to_owned(),
-            model_name: "model-1".to_owned(),
-            job_id: "job-1".to_owned(),
-            worker_group_size: 4,
-            target_steps: 100,
-            checkpoint_interval_steps: 20,
-            max_retries: 3,
-            step_compute_units: 500,
-            compute_budget_units: 50_000,
-            storage_budget_bytes: 4_096,
-        };
-        let encoded = encode_training_job_start_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.model_name.as_str(),
-            payload.job_id.as_str(),
-            payload.worker_group_size,
-            payload.target_steps,
-            payload.checkpoint_interval_steps,
-            payload.max_retries,
-            payload.step_compute_units,
-            payload.compute_budget_units,
-            payload.storage_budget_bytes,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn training_job_checkpoint_signature_payload_layout_is_canonical_tuple() {
-        let metrics_hash = Hash::new(b"metrics");
-        let payload = TrainingJobCheckpointPayload {
-            service_name: "web_portal".to_owned(),
-            job_id: "job-1".to_owned(),
-            completed_step: 20,
-            checkpoint_size_bytes: 1_024,
-            metrics_hash: metrics_hash.clone(),
-        };
-        let encoded = encode_training_job_checkpoint_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.job_id.as_str(),
-            payload.completed_step,
-            payload.checkpoint_size_bytes,
-            metrics_hash,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn training_job_retry_signature_payload_layout_is_canonical_tuple() {
-        let payload = TrainingJobRetryPayload {
-            service_name: "web_portal".to_owned(),
-            job_id: "job-1".to_owned(),
-            reason: "worker unavailable".to_owned(),
-        };
-        let encoded = encode_training_job_retry_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.job_id.as_str(),
-            payload.reason.as_str(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn model_artifact_register_signature_payload_layout_is_canonical_tuple() {
-        let weight_artifact_hash = Hash::new(b"weight-artifact");
-        let training_config_hash = Hash::new(b"train-config");
-        let reproducibility_hash = Hash::new(b"repro");
-        let provenance_attestation_hash = Hash::new(b"attestation");
-        let payload = ModelArtifactRegisterPayload {
-            service_name: "web_portal".to_owned(),
-            model_name: "model-1".to_owned(),
-            training_job_id: "job-1".to_owned(),
-            weight_artifact_hash: weight_artifact_hash.clone(),
-            dataset_ref: "dataset://synthetic/v2".to_owned(),
-            training_config_hash: training_config_hash.clone(),
-            reproducibility_hash: reproducibility_hash.clone(),
-            provenance_attestation_hash: provenance_attestation_hash.clone(),
-        };
-        let encoded = encode_model_artifact_register_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.model_name.as_str(),
-            payload.training_job_id.as_str(),
-            weight_artifact_hash,
-            payload.dataset_ref.as_str(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn model_weight_register_signature_payload_layout_is_canonical_tuple() {
-        let weight_artifact_hash = Hash::new(b"weight-artifact");
-        let training_config_hash = Hash::new(b"train-config");
-        let reproducibility_hash = Hash::new(b"repro");
-        let provenance_attestation_hash = Hash::new(b"attestation");
-        let payload = ModelWeightRegisterPayload {
-            service_name: "web_portal".to_owned(),
-            model_name: "model-1".to_owned(),
-            weight_version: "1.0.0".to_owned(),
-            training_job_id: "job-1".to_owned(),
-            parent_version: Some("0.9.0".to_owned()),
-            weight_artifact_hash: weight_artifact_hash.clone(),
-            dataset_ref: "dataset://synthetic/v2".to_owned(),
-            training_config_hash: training_config_hash.clone(),
-            reproducibility_hash: reproducibility_hash.clone(),
-            provenance_attestation_hash: provenance_attestation_hash.clone(),
-        };
-        let encoded = encode_model_weight_register_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.model_name.as_str(),
-            payload.weight_version.as_str(),
-            payload.training_job_id.as_str(),
-            payload.parent_version.as_deref(),
-            weight_artifact_hash,
-            payload.dataset_ref.as_str(),
-            training_config_hash,
-            reproducibility_hash,
-            provenance_attestation_hash,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn model_weight_promote_signature_payload_layout_is_canonical_tuple() {
-        let gate_report_hash = Hash::new(b"gate-report");
-        let payload = ModelWeightPromotePayload {
-            service_name: "web_portal".to_owned(),
-            model_name: "model-1".to_owned(),
-            weight_version: "1.0.0".to_owned(),
-            gate_approved: true,
-            gate_report_hash: gate_report_hash.clone(),
-        };
-        let encoded = encode_model_weight_promote_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.model_name.as_str(),
-            payload.weight_version.as_str(),
-            payload.gate_approved,
-            gate_report_hash,
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn model_weight_rollback_signature_payload_layout_is_canonical_tuple() {
-        let payload = ModelWeightRollbackPayload {
-            service_name: "web_portal".to_owned(),
-            model_name: "model-1".to_owned(),
-            target_version: "0.9.0".to_owned(),
-            reason: "gate regression".to_owned(),
-        };
-        let encoded = encode_model_weight_rollback_signature_payload(&payload)
-            .expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            payload.service_name.as_str(),
-            payload.model_name.as_str(),
-            payload.target_version.as_str(),
-            payload.reason.as_str(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn hf_deploy_signature_payload_layout_is_canonical_tuple() {
-        let payload = HfDeployPayload {
-            repo_id: "openai/gpt-oss".to_owned(),
-            revision: None,
-            model_name: "gpt_oss_20b".to_owned(),
-            service_name: "vision_portal".to_owned(),
-            apartment_name: Some("ops_agent".to_owned()),
-            storage_class: StorageClass::Warm,
-            lease_term_ms: 604_800_000,
-            lease_asset_definition_id: hf_shared_lease_asset_definition(),
-            base_fee: "0.0000000001".parse().expect("sub-nano quantity"),
-        };
-        let encoded =
-            encode_hf_deploy_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            "openai/gpt-oss",
-            "main",
-            "gpt_oss_20b",
-            "vision_portal",
-            Some("ops_agent"),
-            StorageClass::Warm,
-            604_800_000_u64,
-            hf_shared_lease_asset_definition(),
-            payload.base_fee.clone(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-
-        let canonical_json = String::from_utf8(
-            norito::json::to_vec(&payload).expect("serialize exact HF deploy payload"),
-        )
-        .expect("HF deploy JSON is UTF-8");
-        assert!(canonical_json.contains(r#""base_fee":"0.0000000001""#));
-        assert!(!canonical_json.contains("base_fee_nanos"));
-        for hostile in [
-            canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee":1"#),
-            canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee_nanos":1"#),
-        ] {
-            assert!(
-                norito::json::from_str::<HfDeployPayload>(&hostile).is_err(),
-                "accepted noncanonical or retired HF base-fee payload `{hostile}`"
-            );
-        }
-    }
-
-    #[test]
-    fn hf_lease_leave_signature_payload_layout_is_canonical_tuple() {
-        let payload = HfLeaseLeavePayload {
-            repo_id: "openai/gpt-oss".to_owned(),
-            revision: Some("refs/pr/7".to_owned()),
-            storage_class: StorageClass::Warm,
-            lease_term_ms: 604_800_000,
-            service_name: Some("vision_portal".to_owned()),
-            apartment_name: Some("ops_agent".to_owned()),
-        };
-        let encoded =
-            encode_hf_lease_leave_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            "openai/gpt-oss",
-            "refs/pr/7",
-            StorageClass::Warm,
-            604_800_000_u64,
-            Some("vision_portal"),
-            Some("ops_agent"),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn hf_lease_renew_signature_payload_layout_is_canonical_tuple() {
-        let payload = HfLeaseRenewPayload {
-            repo_id: "openai/gpt-oss".to_owned(),
-            revision: Some("0123456789abcdef".to_owned()),
-            model_name: "gpt_oss_20b".to_owned(),
-            service_name: "vision_portal".to_owned(),
-            apartment_name: Some("ops_agent".to_owned()),
-            storage_class: StorageClass::Warm,
-            lease_term_ms: 604_800_000,
-            lease_asset_definition_id: hf_shared_lease_asset_definition(),
-            base_fee: "340282366920938463463374607431768211456.0000000001"
-                .parse()
-                .expect("wide exact quantity"),
-        };
-        let encoded =
-            encode_hf_lease_renew_signature_payload(&payload).expect("encode signature payload");
-        let expected = norito::to_bytes(&(
-            "openai/gpt-oss",
-            "0123456789abcdef",
-            "gpt_oss_20b",
-            "vision_portal",
-            Some("ops_agent"),
-            StorageClass::Warm,
-            604_800_000_u64,
-            hf_shared_lease_asset_definition(),
-            payload.base_fee.clone(),
-        ))
-        .expect("encode canonical tuple");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_reuses_matching_existing_service()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main")
-                .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?;
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let mut world = World::default();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    bundle.service.service_name.to_string(),
-                    bundle.service.service_version.clone(),
-                ),
-                bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    bundle.service.service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: bundle.service.service_name.clone(),
-                        current_service_version: bundle.service.service_version.clone(),
-                        current_service_manifest_hash: bundle.service_manifest_hash(),
-                        current_container_manifest_hash: bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        fhe_policy_records: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.expect_single_signatory().clone(),
-            };
-
-            let instruction = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .map_err(|err| eyre::eyre!("ensure service instruction failed: {}", err.message))?;
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_requires_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let app = mk_app_state_for_tests_with_world(World::default());
-            let signer = test_soracloud_mutation_signer(&checked_test_keypair(0xA0));
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .expect_err("new HF-generated service must require auxiliary provenance");
-
-            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                error
-                    .message
-                    .contains("generated_service_provenance is required")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_accepts_valid_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let key_pair = checked_test_keypair(0xA1);
-            let signer = test_soracloud_mutation_signer(&key_pair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let provenance = signed_generated_service_provenance(&bundle, &key_pair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let instruction = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                Some(&provenance),
-            )
-            .expect("valid generated provenance should be accepted");
-
-            assert!(instruction.is_some());
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_rejects_signer_mismatch() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let signer_keypair = checked_test_keypair(0xA2);
-            let provenance_keypair = checked_test_keypair(0xA3);
-            let signer = test_soracloud_mutation_signer(&signer_keypair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let provenance = signed_generated_service_provenance(&bundle, &provenance_keypair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                Some(&provenance),
-            )
-            .expect_err("mismatched generated service signer must be rejected");
-
-            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                error
-                    .message
-                    .contains("generated service provenance signer must match")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_service_instruction_rejects_unrelated_existing_service() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let expected_bundle = build_soracloud_hf_generated_service_bundle(
-                "web_portal".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let mut existing_bundle = fixture_bundle("1.0.0");
-            existing_bundle.service.service_name =
-                "web_portal".parse().expect("valid service name");
-            existing_bundle.service.container.manifest_hash =
-                existing_bundle.container_manifest_hash();
-
-            let mut world = World::default();
-            world.soracloud_service_revisions_mut_for_testing().insert(
-                (
-                    existing_bundle.service.service_name.to_string(),
-                    existing_bundle.service.service_version.clone(),
-                ),
-                existing_bundle.clone(),
-            );
-            world
-                .soracloud_service_deployments_mut_for_testing()
-                .insert(
-                    existing_bundle.service.service_name.clone(),
-                    SoraServiceDeploymentStateV1 {
-                        schema_version:
-                            iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                        service_name: existing_bundle.service.service_name.clone(),
-                        current_service_version: existing_bundle.service.service_version.clone(),
-                        current_service_manifest_hash: existing_bundle.service_manifest_hash(),
-                        current_container_manifest_hash: existing_bundle.container_manifest_hash(),
-                        revision_count: 1,
-                        process_generation: 1,
-                        process_started_sequence: 1,
-                        active_rollout: None,
-                        last_rollout: None,
-                        config_generation: 0,
-                        secret_generation: 0,
-                        service_configs: BTreeMap::new(),
-                        service_secrets: BTreeMap::new(),
-                        fhe_policy_records: BTreeMap::new(),
-                        service_lease: None,
-                        lease_volume_states: Vec::new(),
-                    },
-                );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.expect_single_signatory().clone(),
-            };
-
-            let error = ensure_hf_generated_service_instruction(
-                &app,
-                &signer,
-                &expected_bundle,
-                &source_id,
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-                None,
-            )
-            .expect_err("unrelated existing service should be rejected");
-            assert!(
-                error
-                    .message
-                    .contains("not an auto-generated HF inference service")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_reuses_matching_existing_apartment()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main")
-                .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?;
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let mut world = World::default();
-            world.soracloud_agent_apartments_mut_for_testing().insert(
-                manifest.apartment_name.to_string(),
-                SoraAgentApartmentRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-                    manifest_hash: Hash::new(Encode::encode(&manifest)),
-                    manifest: manifest.clone(),
-                    status: SoraAgentRuntimeStatusV1::Running,
-                    deployed_sequence: 1,
-                    lease_started_sequence: 1,
-                    lease_expires_sequence: 100,
-                    last_renewed_sequence: 1,
-                    restart_count: 0,
-                    last_restart_sequence: None,
-                    last_restart_reason: None,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    last_active_sequence: 1,
-                    last_checkpoint_sequence: None,
-                    checkpoint_count: 0,
-                    persistent_state: iroha_data_model::soracloud::SoraAgentPersistentStateV1 {
-                        total_bytes: 0,
-                        key_sizes: BTreeMap::new(),
-                    },
-                    revoked_policy_capabilities: BTreeSet::new(),
-                    pending_wallet_requests: BTreeMap::new(),
-                    wallet_daily_spend: BTreeMap::new(),
-                    mailbox_queue: Vec::new(),
-                    autonomy_budget_ceiling_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS,
-                    autonomy_budget_remaining_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS,
-                    artifact_allowlist: BTreeMap::new(),
-                    autonomy_run_history: Vec::new(),
-                },
-            );
-            let app = mk_app_state_for_tests_with_world(world);
-            let signer = SoracloudMutationSigner {
-                authority: ALICE_ID.clone(),
-                request_signer: ALICE_ID.expect_single_signatory().clone(),
-            };
-
-            let instruction = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None)
-                .map_err(|err| {
-                    eyre::eyre!("ensure apartment instruction failed: {}", err.message)
-                })?;
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_requires_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let app = mk_app_state_for_tests_with_world(World::default());
-            let signer = test_soracloud_mutation_signer(&checked_test_keypair(0xA4));
-
-            let error = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None)
-                .expect_err("new HF-generated apartment must require auxiliary provenance");
-
-            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-            assert!(
-                error
-                    .message
-                    .contains("generated_apartment_provenance is required")
-            );
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_accepts_valid_generated_provenance() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let key_pair = checked_test_keypair(0xA5);
-            let signer = test_soracloud_mutation_signer(&key_pair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let provenance = signed_generated_apartment_provenance(&manifest, &key_pair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let instruction =
-                ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance))
-                    .expect("valid generated provenance should be accepted");
-
-            assert!(instruction.is_some());
-        });
-    }
-
-    #[test]
-    fn ensure_hf_generated_agent_instruction_rejects_signer_mismatch() {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-
-        runtime.block_on(async move {
-            let signer_keypair = checked_test_keypair(0xA6);
-            let provenance_keypair = checked_test_keypair(0xA7);
-            let signer = test_soracloud_mutation_signer(&signer_keypair);
-            let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id");
-            let bundle = build_soracloud_hf_generated_service_bundle(
-                "hf_generated_service".parse().expect("valid service name"),
-                &source_id.to_string(),
-                "openai/gpt-oss",
-                "main",
-                "gpt_oss_20b",
-            );
-            let manifest = build_soracloud_hf_generated_agent_manifest(
-                "hf_generated_agent".parse().expect("valid apartment name"),
-                &bundle,
-            );
-            let provenance = signed_generated_apartment_provenance(&manifest, &provenance_keypair);
-            let app = mk_app_state_for_tests_with_world(World::default());
-
-            let error =
-                ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance))
-                    .expect_err("mismatched generated apartment signer must be rejected");
-
-            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                error
-                    .message
-                    .contains("generated apartment provenance signer must match")
-            );
-        });
-    }
-
-    #[test]
-    fn admit_scr_host_bundle_exposes_model_inference_capability() {
-        let mut bundle = fixture_bundle("2026.04.0");
-        bundle.container.capabilities.allow_model_inference = true;
-        bundle.service.container.manifest_hash = bundle.container_manifest_hash();
-
-        let admission = admit_scr_host_bundle(&bundle).expect("SCR admission should succeed");
-        assert!(admission.allow_model_inference);
-
-        let deployment = SoraServiceDeploymentStateV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-            service_name: bundle.service.service_name.clone(),
-            current_service_version: bundle.service.service_version.clone(),
-            current_service_manifest_hash: bundle.service_manifest_hash(),
-            current_container_manifest_hash: bundle.container_manifest_hash(),
-            revision_count: 1,
-            process_generation: 1,
-            process_started_sequence: 1,
-            active_rollout: None,
-            last_rollout: None,
-            config_generation: 0,
-            secret_generation: 0,
-            service_configs: BTreeMap::new(),
-            service_secrets: BTreeMap::new(),
-            fhe_policy_records: BTreeMap::new(),
-            service_lease: None,
-            lease_volume_states: Vec::new(),
-        };
-        let revision =
-            deployment_bundle_to_control_plane_revision(&deployment, &bundle, None, None);
-        assert!(revision.allow_model_inference);
-    }
-
-    #[test]
-    fn parse_storage_class_query_accepts_case_insensitive_labels() {
-        assert_eq!(
-            parse_storage_class_query("warm").expect("warm should parse"),
-            StorageClass::Warm
-        );
-        assert_eq!(
-            parse_storage_class_query("Hot").expect("Hot should parse"),
-            StorageClass::Hot
-        );
-        assert!(parse_storage_class_query("archive").is_err());
-    }
-
-    #[test]
-    fn authoritative_hf_shared_lease_status_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let model_name = "gpt_oss_20b";
-            let storage_class = StorageClass::Warm;
-            let lease_term_ms = 604_800_000_u64;
-            let source_id = hf_source_id(repo_id, resolved_revision)
-                .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?;
-            let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)
-                .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?;
-            let asset_definition = hf_shared_lease_asset_definition();
-            let mut world = World::default();
-
-            world.soracloud_hf_sources_mut_for_testing().insert(
-                source_id,
-                SoraHfSourceRecordV1 {
-                    schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-                    source_id,
-                    repo_id: repo_id.to_owned(),
-                    resolved_revision: resolved_revision.to_owned(),
-                    model_name: model_name.to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::PendingImport,
-                    created_at_ms: 10,
-                    updated_at_ms: 20,
-                    last_error: None,
-                },
-            );
-            world
-                .soracloud_hf_shared_lease_pools_mut_for_testing()
-                .insert(
-                    pool_id,
-                    SoraHfSharedLeasePoolV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_POOL_VERSION_V1,
-                        pool_id,
-                        source_id,
-                        storage_class,
-                        lease_asset_definition_id: asset_definition.clone(),
-                        base_fee: "0.00001".parse().expect("base fee"),
-                        lease_term_ms,
-                        window_started_at_ms: 10,
-                        window_expires_at_ms: lease_term_ms + 10,
-                        active_member_count: 1,
-                        status: SoraHfSharedLeaseStatusV1::Active,
-                        queued_next_window: Some(
-                            iroha_data_model::soracloud::SoraHfSharedLeaseQueuedWindowV1 {
-                                sponsor_account_id: ALICE_ID.clone(),
-                                model_name: "gpt_oss_20b_v2".to_owned(),
-                                lease_asset_definition_id: asset_definition.clone(),
-                                base_fee: "0.00002".parse().expect("base fee"),
-                                compute_reservation_fee: "0.000008"
-                                    .parse()
-                                    .expect("compute reservation fee"),
-                                planned_placement:
-                                    iroha_data_model::soracloud::SoraHfPlacementRecordV1 {
-                                        schema_version:
-                                            iroha_data_model::soracloud::SORA_HF_PLACEMENT_RECORD_VERSION_V1,
-                                        placement_id: Hash::new(b"queued-placement"),
-                                        source_id,
-                                        pool_id,
-                                        status:
-                                            iroha_data_model::soracloud::SoraHfPlacementStatusV1::Selecting,
-                                        selection_seed_hash: Hash::new(b"queued-seed"),
-                                        resource_profile:
-                                            iroha_data_model::soracloud::SoraHfResourceProfileV1 {
-                                                required_model_bytes: 4_096,
-                                                backend_family:
-                                                    iroha_data_model::soracloud::SoraHfBackendFamilyV1::Transformers,
-                                                model_format:
-                                                    iroha_data_model::soracloud::SoraHfModelFormatV1::Safetensors,
-                                                disk_cache_bytes_floor: 8_192,
-                                                ram_bytes_floor: 8_192,
-                                                vram_bytes_floor: 0,
-                                            },
-                                        eligible_validator_count: 0,
-                                        adaptive_target_host_count: 1,
-                                        assigned_hosts: Vec::new(),
-                                        total_reservation_fee: "0.000008"
-                                            .parse()
-                                            .expect("total reservation fee"),
-                                        last_rebalance_at_ms: 15,
-                                        last_error: None,
-                                    },
-                                sponsored_at_ms: 15,
-                                window_started_at_ms: lease_term_ms + 10,
-                                window_expires_at_ms: (lease_term_ms * 2) + 10,
-                                service_name: "vision_portal_v2".parse().expect("service"),
-                                apartment_name: Some("ops_agent_v2".parse().expect("apartment")),
-                            },
-                        ),
-                    },
-                );
-            world
-                .soracloud_hf_shared_lease_members_mut_for_testing()
-                .insert(
-                    (pool_id.to_string(), ALICE_ID.to_string()),
-                    SoraHfSharedLeaseMemberV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_MEMBER_VERSION_V1,
-                        pool_id,
-                        source_id,
-                        account_id: ALICE_ID.clone(),
-                        status: SoraHfSharedLeaseMemberStatusV1::Active,
-                        joined_at_ms: 10,
-                        updated_at_ms: 20,
-                        total_paid: "0.00001".parse().expect("total paid"),
-                        total_refunded: Quantity::zero(),
-                        last_charge: "0.00001".parse().expect("last charge"),
-                        total_compute_paid: Quantity::zero(),
-                        total_compute_refunded: Quantity::zero(),
-                        last_compute_charge: Quantity::zero(),
-                        service_bindings: std::collections::BTreeSet::from([
-                            "vision_portal".to_owned()
-                        ]),
-                        apartment_bindings: std::collections::BTreeSet::from([
-                            "ops_agent".to_owned()
-                        ]),
-                    },
-                );
-            world
-                .soracloud_hf_shared_lease_audit_events_mut_for_testing()
-                .insert(
-                    7,
-                    SoraHfSharedLeaseAuditEventV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
-                        sequence: 7,
-                        action: SoraHfSharedLeaseActionV1::CreateWindow,
-                        pool_id,
-                        source_id,
-                        account_id: ALICE_ID.clone(),
-                        occurred_at_ms: 10,
-                        active_member_count: 1,
-                        charged: "0.00001".parse().expect("charged amount"),
-                        refunded: Quantity::zero(),
-                        lease_expires_at_ms: lease_term_ms + 10,
-                        service_name: Some("vision_portal".to_owned()),
-                        apartment_name: Some("ops_agent".to_owned()),
-                    },
-                );
-            world
-                .soracloud_hf_shared_lease_audit_events_mut_for_testing()
-                .insert(
-                    8,
-                    SoraHfSharedLeaseAuditEventV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
-                        sequence: 8,
-                        action: SoraHfSharedLeaseActionV1::Join,
-                        pool_id,
-                        source_id,
-                        account_id: BOB_ID.clone(),
-                        occurred_at_ms: 11,
-                        active_member_count: 2,
-                        charged: "0.000005".parse().expect("charged amount"),
-                        refunded: Quantity::zero(),
-                        lease_expires_at_ms: lease_term_ms + 10,
-                        service_name: Some("concurrent_portal".to_owned()),
-                        apartment_name: None,
-                    },
-                );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_hf_shared_lease_status_response(
-                &app,
-                repo_id,
-                resolved_revision,
-                storage_class,
-                lease_term_ms,
-                Some(&ALICE_ID),
-            )
-            .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?;
-
-            assert_eq!(
-                response.schema_version,
-                HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1
-            );
-            assert_eq!(response.source.source_id, source_id);
-            assert_eq!(response.pool.as_ref().expect("pool").pool_id, pool_id);
-            assert_eq!(
-                response.member.as_ref().expect("member").account_id,
-                ALICE_ID.clone()
-            );
-            assert_eq!(response.audit_event_count, 2);
-            assert!(response.importer_pending);
-            assert!(response.runtime_projection.is_none());
-            assert_eq!(
-                response
-                    .latest_audit_event
-                    .as_ref()
-                    .expect("audit event")
-                    .account_id,
-                ALICE_ID.clone()
-            );
-            assert_eq!(
-                response
-                    .latest_audit_event
-                    .as_ref()
-                    .expect("audit event")
-                    .sequence,
-                7
-            );
-            let unscoped_response = authoritative_hf_shared_lease_status_response(
-                &app,
-                repo_id,
-                resolved_revision,
-                storage_class,
-                lease_term_ms,
-                None,
-            )
-            .map_err(|err| eyre::eyre!("unscoped authoritative hf status failed: {err:?}"))?;
-            assert_eq!(
-                unscoped_response
-                    .latest_audit_event
-                    .as_ref()
-                    .expect("unscoped latest audit event")
-                    .account_id,
-                BOB_ID.clone()
-            );
-            assert_eq!(
-                unscoped_response
-                    .latest_audit_event
-                    .as_ref()
-                    .expect("unscoped latest audit event")
-                    .sequence,
-                8
-            );
-            assert_eq!(
-                response
-                    .pool
-                    .as_ref()
-                    .expect("pool")
-                    .queued_next_window
-                    .as_ref()
-                    .expect("queued next window")
-                    .service_name
-                    .as_ref(),
-                "vision_portal_v2"
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_hf_shared_lease_mutation_reads_world_state() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let model_name = "gpt_oss_20b";
-            let storage_class = StorageClass::Warm;
-            let lease_term_ms = 604_800_000_u64;
-            let source_id = hf_source_id(repo_id, resolved_revision)
-                .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?;
-            let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms)
-                .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?;
-            let asset_definition = hf_shared_lease_asset_definition();
-            let mut world = World::default();
-
-            world.soracloud_hf_sources_mut_for_testing().insert(
-                source_id,
-                SoraHfSourceRecordV1 {
-                    schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-                    source_id,
-                    repo_id: repo_id.to_owned(),
-                    resolved_revision: resolved_revision.to_owned(),
-                    model_name: model_name.to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::Ready,
-                    created_at_ms: 10,
-                    updated_at_ms: 30,
-                    last_error: None,
-                },
-            );
-            world
-                .soracloud_hf_shared_lease_pools_mut_for_testing()
-                .insert(
-                    pool_id,
-                    SoraHfSharedLeasePoolV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_POOL_VERSION_V1,
-                        pool_id,
-                        source_id,
-                        storage_class,
-                        lease_asset_definition_id: asset_definition.clone(),
-                        base_fee: "0.00001".parse().expect("base fee"),
-                        lease_term_ms,
-                        window_started_at_ms: 10,
-                        window_expires_at_ms: lease_term_ms + 10,
-                        active_member_count: 2,
-                        status: SoraHfSharedLeaseStatusV1::Active,
-                        queued_next_window: None,
-                    },
-                );
-            world
-                .soracloud_hf_shared_lease_members_mut_for_testing()
-                .insert(
-                    (pool_id.to_string(), ALICE_ID.to_string()),
-                    SoraHfSharedLeaseMemberV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_MEMBER_VERSION_V1,
-                        pool_id,
-                        source_id,
-                        account_id: ALICE_ID.clone(),
-                        status: SoraHfSharedLeaseMemberStatusV1::Active,
-                        joined_at_ms: 30,
-                        updated_at_ms: 30,
-                        total_paid: "0.000013333".parse().expect("total paid"),
-                        total_refunded: Quantity::zero(),
-                        last_charge: "0.000003333".parse().expect("last charge"),
-                        total_compute_paid: Quantity::zero(),
-                        total_compute_refunded: Quantity::zero(),
-                        last_compute_charge: Quantity::zero(),
-                        service_bindings: std::collections::BTreeSet::from([
-                            "vision_portal".to_owned()
-                        ]),
-                        apartment_bindings: std::collections::BTreeSet::from([
-                            "ops_agent".to_owned()
-                        ]),
-                    },
-                );
-            world
-                .soracloud_hf_shared_lease_audit_events_mut_for_testing()
-                .insert(
-                    5,
-                    SoraHfSharedLeaseAuditEventV1 {
-                        schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1,
-                        sequence: 5,
-                        action: SoraHfSharedLeaseActionV1::Join,
-                        pool_id,
-                        source_id,
-                        account_id: ALICE_ID.clone(),
-                        occurred_at_ms: 30,
-                        active_member_count: 2,
-                        charged: "0.000003333".parse().expect("charged amount"),
-                        refunded: Quantity::zero(),
-                        lease_expires_at_ms: lease_term_ms + 10,
-                        service_name: Some("vision_portal".to_owned()),
-                        apartment_name: Some("ops_agent".to_owned()),
-                    },
-                );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let response = authoritative_hf_shared_lease_mutation_response(
-                &app,
-                &SoracloudAuditBaseline {
-                    hf_shared_lease_max: 4,
-                    ..SoracloudAuditBaseline::default()
-                },
-                repo_id,
-                resolved_revision,
-                storage_class,
-                lease_term_ms,
-                &ALICE_ID,
-                Some("vision_portal"),
-                Some("ops_agent"),
-            )
-            .map_err(|err| eyre::eyre!("authoritative hf mutation failed: {err:?}"))?;
-
-            assert_eq!(response.action, SoraHfSharedLeaseActionV1::Join);
-            assert_eq!(response.source.status, SoraHfSourceStatusV1::Ready);
-            assert_eq!(response.pool.pool_id, pool_id);
-            assert_eq!(response.member.account_id, ALICE_ID.clone());
-            assert_eq!(
-                response
-                    .latest_audit_event
-                    .as_ref()
-                    .expect("audit event")
-                    .sequence,
-                5
-            );
-            assert!(!response.importer_pending);
-            assert!(response.runtime_projection.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_hf_shared_lease_status_uses_runtime_projection_when_available()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let repo_id = "openai/gpt-oss";
-            let resolved_revision = "0123456789abcdef";
-            let source_id = hf_source_id(repo_id, resolved_revision)
-                .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?;
-            let mut world = World::default();
-            world.soracloud_hf_sources_mut_for_testing().insert(
-                source_id,
-                SoraHfSourceRecordV1 {
-                    schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-                    source_id,
-                    repo_id: repo_id.to_owned(),
-                    resolved_revision: resolved_revision.to_owned(),
-                    model_name: "gpt_oss_20b".to_owned(),
-                    adapter_id: "hf.shared.v1".to_owned(),
-                    normalized_runtime_hash: Hash::new(b"hf-runtime"),
-                    resource_profile: None,
-                    status: SoraHfSourceStatusV1::PendingImport,
-                    created_at_ms: 10,
-                    updated_at_ms: 20,
-                    last_error: None,
-                },
-            );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let runtime_snapshot = SoracloudRuntimeSnapshot {
-                hf_sources: std::collections::BTreeMap::from([(
-                    source_id.to_string(),
-                    SoracloudRuntimeHfSourcePlan {
-                        source_id: source_id.to_string(),
-                        repo_id: repo_id.to_owned(),
-                        resolved_revision: resolved_revision.to_owned(),
-                        model_name: "gpt_oss_20b".to_owned(),
-                        adapter_id: "hf.shared.v1".to_owned(),
-                        authoritative_status: SoraHfSourceStatusV1::PendingImport,
-                        runtime_status: SoracloudRuntimeHfSourceStatus::Ready,
-                        pool_count: 1,
-                        active_pool_count: 1,
-                        active_member_count: 1,
-                        queued_window_count: 0,
-                        bound_service_count: 1,
-                        bound_service_names: vec!["vision_portal".to_owned()],
-                        materialized_service_count: 1,
-                        materialized_service_names: vec!["vision_portal".to_owned()],
-                        hydrating_service_count: 0,
-                        bound_apartment_count: 0,
-                        bound_apartment_names: Vec::new(),
-                        materialized_apartment_count: 0,
-                        materialized_apartment_names: Vec::new(),
-                        bundle_cache_miss_count: 0,
-                        artifact_cache_miss_count: 0,
-                        last_error: None,
-                    },
-                )]),
-                ..SoracloudRuntimeSnapshot::default()
-            };
-            Arc::get_mut(&mut app)
-                .expect("unique app state")
-                .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle {
-                snapshot: runtime_snapshot,
-                state_dir: PathBuf::from("/tmp/soracloud/hf-runtime"),
-            }));
-
-            let response = authoritative_hf_shared_lease_status_response(
-                &app,
-                repo_id,
-                resolved_revision,
-                StorageClass::Warm,
-                60_000,
-                None,
-            )
-            .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?;
-
-            assert_eq!(response.source.status, SoraHfSourceStatusV1::PendingImport);
-            assert!(!response.importer_pending);
-            assert_eq!(
-                response
-                    .runtime_projection
-                    .as_ref()
-                    .expect("runtime projection")
-                    .runtime_status,
-                SoracloudRuntimeHfSourceStatus::Ready
-            );
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn hf_importer_pending_false_for_failed_sources_without_runtime() {
-        let source = SoraHfSourceRecordV1 {
-            schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1,
-            source_id: Hash::new(b"hf-source"),
-            repo_id: "openai/gpt-oss".to_owned(),
-            resolved_revision: "main".to_owned(),
-            model_name: "gpt_oss_20b".to_owned(),
-            adapter_id: "hf.shared.v1".to_owned(),
-            normalized_runtime_hash: Hash::new(b"hf-runtime"),
-            resource_profile: None,
-            status: SoraHfSourceStatusV1::Failed,
-            created_at_ms: 10,
-            updated_at_ms: 20,
-            last_error: Some("download failed".to_owned()),
-        };
-
-        assert!(!hf_importer_pending(&source, None));
-    }
-
-    #[test]
-    fn authoritative_agent_runtime_receipt_for_run_prefers_latest_receipt() {
-        use iroha_core::state::World;
-
-        let request_commitment = Hash::new(b"ops-agent-request");
-        let run = SoraAgentAutonomyRunRecordV1 {
-            run_id: "ops_agent:autonomy:9".to_owned(),
-            artifact_hash: "hash:artifact#1".to_owned(),
-            provenance_hash: Some("hash:prov#1".to_owned()),
-            budget_units: 25,
-            run_label: "nightly".to_owned(),
-            workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()),
-            approved_process_generation: 1,
-            request_commitment,
-            approved_sequence: 9,
-        };
-        let service_name: Name = "hf_agent_service".parse().expect("valid service name");
-        let handler_name: Name = "infer".parse().expect("valid handler name");
-        let mut world = World::default();
-        world.soracloud_runtime_receipts_mut_for_testing().insert(
-            Hash::new(b"ops-agent-receipt-older"),
-            SoraRuntimeReceiptV1 {
-                schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                receipt_id: Hash::new(b"ops-agent-receipt-older"),
-                service_name: service_name.clone(),
-                service_version: "hf.generated.v1".to_owned(),
-                handler_name: handler_name.clone(),
-                handler_class: SoraServiceHandlerClassV1::Query,
-                request_commitment,
-                result_commitment: Hash::new(b"ops-agent-result-older"),
-                certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                emitted_sequence: 40,
-                mailbox_message_id: None,
-                journal_artifact_hash: None,
-                checkpoint_artifact_hash: None,
-                placement_id: None,
-                selected_validator_account_id: None,
-                selected_peer_id: None,
-            },
-        );
-        world.soracloud_runtime_receipts_mut_for_testing().insert(
-            Hash::new(b"ops-agent-receipt-newer"),
-            SoraRuntimeReceiptV1 {
-                schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                receipt_id: Hash::new(b"ops-agent-receipt-newer"),
-                service_name,
-                service_version: "hf.generated.v1".to_owned(),
-                handler_name,
-                handler_class: SoraServiceHandlerClassV1::Query,
-                request_commitment,
-                result_commitment: Hash::new(b"ops-agent-result-newer"),
-                certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                emitted_sequence: 41,
-                mailbox_message_id: None,
-                journal_artifact_hash: None,
-                checkpoint_artifact_hash: None,
-                placement_id: None,
-                selected_validator_account_id: None,
-                selected_peer_id: None,
-            },
-        );
-
-        let world_view = world.view();
-        let receipt = authoritative_agent_runtime_receipt_for_run(&world_view, &run)
-            .expect("matching receipt should be resolved");
-        assert_eq!(receipt.receipt_id, Hash::new(b"ops-agent-receipt-newer"));
-        assert_eq!(receipt.emitted_sequence, 41);
-        assert_eq!(
-            receipt.result_commitment,
-            Hash::new(b"ops-agent-result-newer")
-        );
-    }
-
-    #[test]
-    fn handle_agent_autonomy_run_finalize_rejects_signer_mismatch() -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let apartment_name = "ops_agent";
-            let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:1", 7, 1);
-            let manifest = fixture_agent_manifest();
-            let record = fixture_agent_apartment_record(manifest.clone(), run.clone(), 1);
-            let approval_signer = checked_test_keypair(0xB0);
-            let finalize_signer = checked_test_keypair(0xB1);
-
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartments_mut_for_testing()
-                .insert(apartment_name.to_owned(), record.clone());
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    run.approved_sequence,
-                    fixture_autonomy_approval_event(
-                        apartment_name,
-                        record.manifest_hash,
-                        &approval_signer,
-                        &run,
-                    ),
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let temp_dir = tempfile::tempdir()?;
-            attach_test_runtime(&mut app, temp_dir.path().to_path_buf());
-
-            let account = AccountId::new(finalize_signer.public_key().clone());
-            let headers = verified_request_headers(&account, finalize_signer.public_key());
-            let response = handle_agent_autonomy_run_finalize(
-                State(app),
-                headers,
-                crate::loopback_connect_info(),
-                NoritoJson(AgentAutonomyFinalizeRequest {
-                    apartment_name: apartment_name.to_owned(),
-                    run_id: run.run_id.clone(),
-                }),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn execute_runtime_agent_autonomy_run_returns_none_for_non_hf_apartment()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let apartment_name = "ops_agent";
-            let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:2", 9, 1);
-            let mut manifest = fixture_agent_manifest();
-            manifest.tool_capabilities.clear();
-            let record = fixture_agent_apartment_record(manifest, run.clone(), 1);
-            let signer = checked_test_keypair(0xB2);
-
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartments_mut_for_testing()
-                .insert(apartment_name.to_owned(), record.clone());
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    run.approved_sequence,
-                    fixture_autonomy_approval_event(
-                        apartment_name,
-                        record.manifest_hash,
-                        &signer,
-                        &run,
-                    ),
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            let temp_dir = tempfile::tempdir()?;
-            attach_test_runtime(&mut app, temp_dir.path().to_path_buf());
-
-            let response = authoritative_agent_autonomy_mutation_response(
-                &app,
-                &record,
-                &fixture_autonomy_approval_event(
-                    apartment_name,
-                    record.manifest_hash,
-                    &signer,
-                    &run,
-                ),
-            )
-            .map_err(|err| eyre::eyre!("autonomy mutation response failed: {err:?}"))?;
-            let runtime_execution = execute_runtime_agent_autonomy_run(&app, &response)
-                .map_err(|error| eyre::eyre!("runtime execution check failed: {error}"))?;
-            assert!(runtime_execution.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn build_authoritative_agent_runtime_receipt_instruction_is_idempotent()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let receipt_id = Hash::new(b"ops-agent-runtime-receipt");
-            let request_commitment = Hash::new(b"ops-agent-runtime-request");
-            let result_commitment = Hash::new(b"ops-agent-runtime-result");
-            let journal_artifact_hash = Hash::new(b"ops-agent-runtime-journal");
-            let checkpoint_artifact_hash = Hash::new(b"ops-agent-runtime-checkpoint");
-            let mut world = World::default();
-            world.soracloud_runtime_receipts_mut_for_testing().insert(
-                receipt_id,
-                SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id,
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment,
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                },
-            );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let summary = AgentRuntimeExecutionSummary {
-                apartment_name: "ops_agent".to_owned(),
-                run_id: "ops_agent:autonomy:runtime".to_owned(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment,
-                journal_artifact_hash,
-                checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                runtime_receipt: Some(AgentRuntimeReceiptRecord {
-                    receipt_id,
-                    service_name: "hf_agent_service".to_owned(),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".to_owned(),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment,
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                }),
-                workflow_steps: Vec::new(),
-                content_type: None,
-                response_json: None,
-                response_text: None,
-                error: None,
-            };
-
-            let instruction = build_authoritative_agent_runtime_receipt_instruction(&app, &summary)
-                .expect("idempotent receipt helper should succeed");
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn build_authoritative_agent_autonomy_execution_audit_instruction_is_idempotent()
-    -> Result<(), eyre::Report> {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let result_commitment = Hash::new(b"ops-agent-executed-result");
-            let runtime_receipt_id = Hash::new(b"ops-agent-executed-receipt");
-            let journal_artifact_hash = Hash::new(b"ops-agent-executed-journal");
-            let checkpoint_artifact_hash = Hash::new(b"ops-agent-executed-checkpoint");
-            let mut world = World::default();
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    88,
-                    SoraAgentApartmentAuditEventV1 {
-                        schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
-                        sequence: 88,
-                        action: SoraAgentApartmentActionV1::AutonomyRunExecuted,
-                        apartment_name: "ops_agent".parse().expect("valid apartment name"),
-                        status: SoraAgentRuntimeStatusV1::Running,
-                        lease_expires_sequence: 100,
-                        manifest_hash: Hash::new(b"agent-manifest"),
-                        restart_count: 0,
-                        signer: checked_test_keypair(0xB3).public_key().clone(),
-                        request_id: Some("ops_agent:autonomy:executed".to_owned()),
-                        asset_definition: None,
-                        amount: None,
-                        capability: None,
-                        reason: None,
-                        from_apartment: None,
-                        to_apartment: None,
-                        channel: None,
-                        payload_hash: None,
-                        artifact_hash: Some("hash:artifact#1".to_owned()),
-                        provenance_hash: Some("hash:prov#1".to_owned()),
-                        run_id: Some("ops_agent:autonomy:executed".to_owned()),
-                        run_label: Some("nightly".to_owned()),
-                        budget_units: Some(25),
-                        service_name: Some("hf_agent_service".to_owned()),
-                        service_version: Some("hf.generated.v1".to_owned()),
-                        handler_name: Some("infer".to_owned()),
-                        result_commitment: Some(result_commitment),
-                        runtime_receipt_id: Some(runtime_receipt_id),
-                        journal_artifact_hash: Some(journal_artifact_hash),
-                        checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                        succeeded: Some(true),
-                    },
-                );
-
-            let app = mk_app_state_for_tests_with_world(world);
-            let summary = AgentRuntimeExecutionSummary {
-                apartment_name: "ops_agent".to_owned(),
-                run_id: "ops_agent:autonomy:executed".to_owned(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment,
-                journal_artifact_hash,
-                checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                runtime_receipt: Some(AgentRuntimeReceiptRecord {
-                    receipt_id: runtime_receipt_id,
-                    service_name: "hf_agent_service".to_owned(),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".to_owned(),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: Hash::new(b"ops-agent-executed-request"),
-                    result_commitment,
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 88,
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                    journal_artifact_hash: Some(journal_artifact_hash),
-                    checkpoint_artifact_hash: Some(checkpoint_artifact_hash),
-                }),
-                workflow_steps: Vec::new(),
-                content_type: None,
-                response_json: None,
-                response_text: None,
-                error: None,
-            };
-
-            let instruction = build_authoritative_agent_autonomy_execution_audit_instruction(
-                &app,
-                "ops_agent",
-                1,
-                &summary,
-                Some(runtime_receipt_id),
-            )
-            .expect("idempotent audit helper should succeed");
-            assert!(instruction.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn authoritative_agent_autonomy_status_includes_runtime_recent_runs() -> Result<(), eyre::Report>
-    {
-        use iroha_core::state::World;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        runtime.block_on(async move {
-            let temp_dir = tempfile::tempdir()?;
-            let mut world = World::default();
-            let manifest = fixture_agent_manifest();
-            let request_commitment =
-                iroha_data_model::soracloud::derive_agent_autonomy_request_commitment(
-                    "ops_agent",
-                    "hash:artifact#1",
-                    Some("hash:prov#1"),
-                    25,
-                    "ops_agent:autonomy:7",
-                    "nightly",
-                    Some("{\"inputs\":\"nightly\"}"),
-                    1,
-                );
-            let run = SoraAgentAutonomyRunRecordV1 {
-                run_id: "ops_agent:autonomy:7".to_owned(),
-                artifact_hash: "hash:artifact#1".to_owned(),
-                provenance_hash: Some("hash:prov#1".to_owned()),
-                budget_units: 25,
-                run_label: "nightly".to_owned(),
-                workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()),
-                approved_process_generation: 1,
-                request_commitment,
-                approved_sequence: 7,
-            };
-            world.soracloud_agent_apartments_mut_for_testing().insert(
-                manifest.apartment_name.to_string(),
-                SoraAgentApartmentRecordV1 {
-                    schema_version:
-                        iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1,
-                    manifest_hash: Hash::new(b"agent-manifest"),
-                    status: SoraAgentRuntimeStatusV1::Running,
-                    deployed_sequence: 1,
-                    lease_started_sequence: 1,
-                    lease_expires_sequence: 100,
-                    last_renewed_sequence: 1,
-                    restart_count: 0,
-                    last_restart_sequence: None,
-                    last_restart_reason: None,
-                    process_generation: 1,
-                    process_started_sequence: 1,
-                    last_active_sequence: 7,
-                    last_checkpoint_sequence: Some(7),
-                    checkpoint_count: 1,
-                    persistent_state: SoraAgentPersistentStateV1 {
-                        total_bytes: 64,
-                        key_sizes: BTreeMap::from([("/agent/checkpoint/7".to_owned(), 64)]),
-                    },
-                    revoked_policy_capabilities: BTreeSet::new(),
-                    pending_wallet_requests: BTreeMap::new(),
-                    wallet_daily_spend: BTreeMap::new(),
-                    mailbox_queue: Vec::new(),
-                    autonomy_budget_ceiling_units: 100,
-                    autonomy_budget_remaining_units: 75,
-                    artifact_allowlist: BTreeMap::new(),
-                    autonomy_run_history: vec![run.clone()],
-                    manifest,
-                },
-            );
-            world.soracloud_runtime_receipts_mut_for_testing().insert(
-                Hash::new(b"ops-agent-authoritative-receipt"),
-                SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id: Hash::new(b"ops-agent-authoritative-receipt"),
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: run.request_commitment,
-                    result_commitment: Hash::new(b"authoritative-runtime-result"),
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                    checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                },
-            );
-            world
-                .soracloud_agent_apartment_audit_events_mut_for_testing()
-                .insert(
-                    78,
-                    SoraAgentApartmentAuditEventV1 {
-                        schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1,
-                        sequence: 78,
-                        action: SoraAgentApartmentActionV1::AutonomyRunExecuted,
-                        apartment_name: "ops_agent".parse().expect("valid apartment name"),
-                        status: SoraAgentRuntimeStatusV1::Running,
-                        lease_expires_sequence: 100,
-                        manifest_hash: Hash::new(b"agent-manifest"),
-                        restart_count: 0,
-                        signer: checked_test_keypair(0xB4).public_key().clone(),
-                        request_id: Some(run.run_id.clone()),
-                        asset_definition: None,
-                        amount: None,
-                        capability: None,
-                        reason: None,
-                        from_apartment: None,
-                        to_apartment: None,
-                        channel: None,
-                        payload_hash: None,
-                        artifact_hash: Some(run.artifact_hash.clone()),
-                        provenance_hash: run.provenance_hash.clone(),
-                        run_id: Some(run.run_id.clone()),
-                        run_label: Some(run.run_label.clone()),
-                        budget_units: Some(run.budget_units),
-                        service_name: Some("hf_agent_service".to_owned()),
-                        service_version: Some("hf.generated.v1".to_owned()),
-                        handler_name: Some("infer".to_owned()),
-                        result_commitment: Some(Hash::new(b"authoritative-runtime-result")),
-                        runtime_receipt_id: Some(Hash::new(b"ops-agent-authoritative-receipt")),
-                        journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                        checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                        succeeded: Some(true),
-                    },
-                );
-
-            let mut app = mk_app_state_for_tests_with_world(world);
-            Arc::get_mut(&mut app)
-                .expect("unique app state")
-                .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle {
-                snapshot: SoracloudRuntimeSnapshot::default(),
-                state_dir: temp_dir.path().to_path_buf(),
-            }));
-
-            let summary_dir = temp_dir
-                .path()
-                .join("apartments")
-                .join(sanitize_runtime_path_component("ops_agent"))
-                .join("runs")
-                .join(sanitize_runtime_path_component(&run.run_id));
-            fs::create_dir_all(&summary_dir)?;
-            let summary = SoracloudApartmentAutonomyExecutionSummaryV1 {
-                schema_version: SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1,
-                apartment_name: "ops_agent".to_owned(),
-                run_id: run.run_id.clone(),
-                service_name: Some("hf_agent_service".to_owned()),
-                service_version: Some("hf.generated.v1".to_owned()),
-                handler_name: Some("infer".to_owned()),
-                succeeded: true,
-                result_commitment: Hash::new(b"runtime-result"),
-                checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                runtime_receipt: Some(SoraRuntimeReceiptV1 {
-                    schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1,
-                    receipt_id: Hash::new(b"ops-agent-authoritative-receipt"),
-                    service_name: "hf_agent_service".parse().expect("valid service name"),
-                    service_version: "hf.generated.v1".to_owned(),
-                    handler_name: "infer".parse().expect("valid handler name"),
-                    handler_class: SoraServiceHandlerClassV1::Query,
-                    request_commitment: run.request_commitment,
-                    result_commitment: Hash::new(b"authoritative-runtime-result"),
-                    certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt,
-                    emitted_sequence: 77,
-                    mailbox_message_id: None,
-                    journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")),
-                    checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)),
-                    placement_id: None,
-                    selected_validator_account_id: None,
-                    selected_peer_id: None,
-                }),
-                workflow_steps: Vec::new(),
-                content_type: Some("application/json".to_owned()),
-                response_json: Some(norito::json!({"text":"ok","backend":"local_fixture"})),
-                response_text: Some(r#"{"text":"ok","backend":"local_fixture"}"#.to_owned()),
-                error: None,
-            };
-            let summary_bytes = norito::json::to_vec_pretty(&summary)?;
-            fs::write(summary_dir.join("execution_summary.json"), &summary_bytes)?;
-
-            let status = authoritative_agent_autonomy_status_response(&app, "ops_agent")
-                .map_err(|err| eyre::eyre!("agent autonomy status failed: {err:?}"))?;
-            assert_eq!(
-                status.recent_runs[0].workflow_input_json.as_deref(),
-                Some("{\"inputs\":\"nightly\"}")
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_runtime_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.receipt_id),
-                Some(Hash::new(b"ops-agent-authoritative-receipt"))
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .map(|audit| audit.sequence),
-                Some(78)
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .and_then(|audit| audit.runtime_receipt_id),
-                Some(Hash::new(b"ops-agent-authoritative-receipt"))
-            );
-            assert_eq!(
-                status.recent_runs[0]
-                    .authoritative_execution_audit
-                    .as_ref()
-                    .map(|audit| audit.succeeded),
-                Some(true)
-            );
-            assert_eq!(status.runtime_recent_runs.len(), 1);
-            assert_eq!(
-                status.runtime_recent_runs[0].service_name.as_deref(),
-                Some("hf_agent_service")
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0]
-                    .runtime_receipt
-                    .as_ref()
-                    .map(|receipt| receipt.request_commitment),
-                Some(run.request_commitment)
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0]
-                    .response_json
-                    .as_ref()
-                    .and_then(|value| value.get("backend"))
-                    .and_then(norito::json::Value::as_str),
-                Some("local_fixture")
-            );
-            assert_eq!(
-                status.runtime_recent_runs[0].journal_artifact_hash,
-                Hash::new(&summary_bytes)
-            );
-            Ok(())
-        })
-    }
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0046, "control_plane_snapshot_exposes_canonical_quantities_without_nano_aliases", "soracloud.rs", 55, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0ad5a981f23d9e21a9e193416cb9f3bd72a94ddd073b19743c099f09dccfa45c", "2d0100d1a6593163aba03646c46c5402a541cdbedab88ffa34714313b93fe63b", 3 => { let snapshot = ControlPlaneServiceSnapshot { service_name: "web_portal".to_owned(), current_version: "1.0.0".to_owned(), revision_count: 1, config_generation: 0, secret_generation: 0, config_entry_count: 0, secret_entry_count: 0, quota_class: Some("taira-open".to_owned()), service_lease_status: Some(SoraServiceLeaseStatusV1::Active), lease_expires_sequence: Some(100), prepaid_runtime_balance: Some( "340282366920938463463374607431768211456.0000000001" .parse() .expect("wide exact prepaid quantity"), ), remaining_runtime_balance: Some( "0.0000000000000000000000000001" .parse() .expect("scale-28 remaining quantity"), ), public_discovery_content_cid: None, public_discovery_url: None, public_discovery_cid_host_url: None, latest_revision: None, active_rollout: None, last_rollout: None, }; let value = norito::json::to_value(&snapshot).expect("serialize control-plane snapshot"); let object = value.as_object().expect("control-plane snapshot object"); assert_eq!( object .get("prepaid_runtime_balance") .and_then(norito::json::Value::as_str), Some("340282366920938463463374607431768211456.0000000001") ); assert_eq!( object .get("remaining_runtime_balance") .and_then(norito::json::Value::as_str), Some("0.0000000000000000000000000001") ); for retired in [ "prepaid_runtime_balance_nanos", "remaining_runtime_balance_nanos", ] { assert!( !object.contains_key(retired), "retired fixed-nano field {retired} must not be exposed" ); } });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0047, "agent_wallet_approve_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 56, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9bd579de3f7708d1d8543ea83aa183d6922187b78c44687e79a17aade6c38df9", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentWalletApprovePayload { apartment_name: "ops_agent".to_owned(), request_id: "ops_agent:wallet:7".to_owned(), }; let encoded = encode_agent_wallet_approve_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.request_id.as_str())) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0048, "agent_message_send_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 57, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e47c6b98bb0c7e744afedf587c79f71f7e23bedd1348330e50493f981b3ad826", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentMessageSendPayload { from_apartment: "ops_agent".to_owned(), to_apartment: "worker_agent".to_owned(), channel: "ops.sync".to_owned(), payload: "rotate-key-42".to_owned(), }; let encoded = encode_agent_message_send_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.from_apartment.as_str(), payload.to_apartment.as_str(), payload.channel.as_str(), payload.payload.as_str(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0049, "agent_message_ack_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 58, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dfe9ffb383943a8bf5ba64ecb3a6a94bbab2e39dc31e60aca7bf45bd30b70ecc", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentMessageAckPayload { apartment_name: "worker_agent".to_owned(), message_id: "worker_agent:mail:3".to_owned(), }; let encoded = encode_agent_message_ack_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&(payload.apartment_name.as_str(), payload.message_id.as_str())) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0050, "agent_artifact_allow_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 59, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4063eb143e95c20b7d544976dc9afabfde25f8a6b2b01a4d56329e5ea0c9be19", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentArtifactAllowPayload { apartment_name: "ops_agent".to_owned(), artifact_hash: "hash:ABCD0123#01".to_owned(), provenance_hash: Some("hash:PROV0001#01".to_owned()), }; let encoded = encode_agent_artifact_allow_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.apartment_name.as_str(), payload.artifact_hash.as_str(), payload.provenance_hash.as_deref(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0051, "agent_autonomy_run_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 60, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "883c1da3857e21646e86cb48e4a13aa33e74ac22d38c7b9a5c5e3301b95a76c0", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = AgentAutonomyRunPayload { apartment_name: "ops_agent".to_owned(), artifact_hash: "hash:ABCD0123#01".to_owned(), provenance_hash: Some("hash:PROV0001#01".to_owned()), budget_units: 120, run_label: "nightly-train-step-1".to_owned(), workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()), }; let encoded = encode_agent_autonomy_run_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.apartment_name.as_str(), payload.artifact_hash.as_str(), payload.provenance_hash.as_deref(), payload.budget_units, payload.run_label.as_str(), payload.workflow_input_json.as_deref(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0052, "training_job_start_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 61, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "731da090c9532944dc66f03889c8a6038f5e1d5a15a6c843e9c1bb2d622f3ada", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = TrainingJobStartPayload { service_name: "web_portal".to_owned(), model_name: "model-1".to_owned(), job_id: "job-1".to_owned(), worker_group_size: 4, target_steps: 100, checkpoint_interval_steps: 20, max_retries: 3, step_compute_units: 500, compute_budget_units: 50_000, storage_budget_bytes: 4_096, }; let encoded = encode_training_job_start_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.model_name.as_str(), payload.job_id.as_str(), payload.worker_group_size, payload.target_steps, payload.checkpoint_interval_steps, payload.max_retries, payload.step_compute_units, payload.compute_budget_units, payload.storage_budget_bytes, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0053, "training_job_checkpoint_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 62, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a6383ed0458270e2464384356b85bc193b3007339b578ad865861c92cab998b6", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let metrics_hash = Hash::new(b"metrics"); let payload = TrainingJobCheckpointPayload { service_name: "web_portal".to_owned(), job_id: "job-1".to_owned(), completed_step: 20, checkpoint_size_bytes: 1_024, metrics_hash: metrics_hash.clone(), }; let encoded = encode_training_job_checkpoint_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.job_id.as_str(), payload.completed_step, payload.checkpoint_size_bytes, metrics_hash, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0054, "training_job_retry_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 63, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d760da249b1a62d99d95b490e6fb9f984c2a0677e0256231033b787a6a4325e1", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = TrainingJobRetryPayload { service_name: "web_portal".to_owned(), job_id: "job-1".to_owned(), reason: "worker unavailable".to_owned(), }; let encoded = encode_training_job_retry_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.job_id.as_str(), payload.reason.as_str(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0055, "model_artifact_register_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 64, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a5153065261726f81e487227479f3af5a5f0ce75c20f8730412f24e741723343", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let weight_artifact_hash = Hash::new(b"weight-artifact"); let training_config_hash = Hash::new(b"train-config"); let reproducibility_hash = Hash::new(b"repro"); let provenance_attestation_hash = Hash::new(b"attestation"); let payload = ModelArtifactRegisterPayload { service_name: "web_portal".to_owned(), model_name: "model-1".to_owned(), training_job_id: "job-1".to_owned(), weight_artifact_hash: weight_artifact_hash.clone(), dataset_ref: "dataset://synthetic/v2".to_owned(), training_config_hash: training_config_hash.clone(), reproducibility_hash: reproducibility_hash.clone(), provenance_attestation_hash: provenance_attestation_hash.clone(), }; let encoded = encode_model_artifact_register_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.model_name.as_str(), payload.training_job_id.as_str(), weight_artifact_hash, payload.dataset_ref.as_str(), training_config_hash, reproducibility_hash, provenance_attestation_hash, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0056, "model_weight_register_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 65, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "17a956f88937bcdebcdb1cff721e2ad55c8280848a06c9aea911e0d9c09e26a6", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let weight_artifact_hash = Hash::new(b"weight-artifact"); let training_config_hash = Hash::new(b"train-config"); let reproducibility_hash = Hash::new(b"repro"); let provenance_attestation_hash = Hash::new(b"attestation"); let payload = ModelWeightRegisterPayload { service_name: "web_portal".to_owned(), model_name: "model-1".to_owned(), weight_version: "1.0.0".to_owned(), training_job_id: "job-1".to_owned(), parent_version: Some("0.9.0".to_owned()), weight_artifact_hash: weight_artifact_hash.clone(), dataset_ref: "dataset://synthetic/v2".to_owned(), training_config_hash: training_config_hash.clone(), reproducibility_hash: reproducibility_hash.clone(), provenance_attestation_hash: provenance_attestation_hash.clone(), }; let encoded = encode_model_weight_register_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.model_name.as_str(), payload.weight_version.as_str(), payload.training_job_id.as_str(), payload.parent_version.as_deref(), weight_artifact_hash, payload.dataset_ref.as_str(), training_config_hash, reproducibility_hash, provenance_attestation_hash, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0057, "model_weight_promote_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 66, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ff419a0f90aeef0348293bf46d62c2b7ed5cbf097af0bb54f2b57c175ee8d99f", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let gate_report_hash = Hash::new(b"gate-report"); let payload = ModelWeightPromotePayload { service_name: "web_portal".to_owned(), model_name: "model-1".to_owned(), weight_version: "1.0.0".to_owned(), gate_approved: true, gate_report_hash: gate_report_hash.clone(), }; let encoded = encode_model_weight_promote_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.model_name.as_str(), payload.weight_version.as_str(), payload.gate_approved, gate_report_hash, )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0058, "model_weight_rollback_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 67, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a69a86120b9580b9dcdf3dd63c8dadb95afcbe45fd23c3a7645344c22e1dccc1", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = ModelWeightRollbackPayload { service_name: "web_portal".to_owned(), model_name: "model-1".to_owned(), target_version: "0.9.0".to_owned(), reason: "gate regression".to_owned(), }; let encoded = encode_model_weight_rollback_signature_payload(&payload) .expect("encode signature payload"); let expected = norito::to_bytes(&( payload.service_name.as_str(), payload.model_name.as_str(), payload.target_version.as_str(), payload.reason.as_str(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0059, "hf_deploy_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 68, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "66eb4f347317a153f78b1360de24d04e52ed41bd2d4fcf1727d79e32d157e47e", "f422ffbf7daf1b12442f071d58e43909300b6f7984f23e66e0b6ed6502139672", 4 => { let payload = HfDeployPayload { repo_id: "openai/gpt-oss".to_owned(), revision: None, model_name: "gpt_oss_20b".to_owned(), service_name: "vision_portal".to_owned(), apartment_name: Some("ops_agent".to_owned()), storage_class: StorageClass::Warm, lease_term_ms: 604_800_000, lease_asset_definition_id: hf_shared_lease_asset_definition(), base_fee: "0.0000000001".parse().expect("sub-nano quantity"), }; let encoded = encode_hf_deploy_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( "openai/gpt-oss", "main", "gpt_oss_20b", "vision_portal", Some("ops_agent"), StorageClass::Warm, 604_800_000_u64, hf_shared_lease_asset_definition(), payload.base_fee.clone(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); let canonical_json = String::from_utf8( norito::json::to_vec(&payload).expect("serialize exact HF deploy payload"), ) .expect("HF deploy JSON is UTF-8"); assert!(canonical_json.contains(r#""base_fee":"0.0000000001""#)); assert!(!canonical_json.contains("base_fee_nanos")); for hostile in [ canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee":1"#), canonical_json.replace(r#""base_fee":"0.0000000001""#, r#""base_fee_nanos":1"#), ] { assert!( norito::json::from_str::<HfDeployPayload>(&hostile).is_err(), "accepted noncanonical or retired HF base-fee payload `{hostile}`" ); } });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0060, "hf_lease_leave_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 69, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f664c57707dffe0980664426534a415906bc97e073a4618e8b4d4ce24ec4aba7", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = HfLeaseLeavePayload { repo_id: "openai/gpt-oss".to_owned(), revision: Some("refs/pr/7".to_owned()), storage_class: StorageClass::Warm, lease_term_ms: 604_800_000, service_name: Some("vision_portal".to_owned()), apartment_name: Some("ops_agent".to_owned()), }; let encoded = encode_hf_lease_leave_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( "openai/gpt-oss", "refs/pr/7", StorageClass::Warm, 604_800_000_u64, Some("vision_portal"), Some("ops_agent"), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0061, "hf_lease_renew_signature_payload_layout_is_canonical_tuple", "soracloud.rs", 70, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "abf555c032eb011ada97a435139ccd05193dd7d4f5f6664c3c5357a5b6796e42", "ee8b1580f15aaf74f4a3220b0febb7a409a57f6d877b782436ab7daa20a7fb97", 1 => { let payload = HfLeaseRenewPayload { repo_id: "openai/gpt-oss".to_owned(), revision: Some("0123456789abcdef".to_owned()), model_name: "gpt_oss_20b".to_owned(), service_name: "vision_portal".to_owned(), apartment_name: Some("ops_agent".to_owned()), storage_class: StorageClass::Warm, lease_term_ms: 604_800_000, lease_asset_definition_id: hf_shared_lease_asset_definition(), base_fee: "340282366920938463463374607431768211456.0000000001" .parse() .expect("wide exact quantity"), }; let encoded = encode_hf_lease_renew_signature_payload(&payload).expect("encode signature payload"); let expected = norito::to_bytes(&( "openai/gpt-oss", "0123456789abcdef", "gpt_oss_20b", "vision_portal", Some("ops_agent"), StorageClass::Warm, 604_800_000_u64, hf_shared_lease_asset_definition(), payload.base_fee.clone(), )) .expect("encode canonical tuple"); assert_eq!(encoded, expected); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0062, "ensure_hf_generated_service_instruction_reuses_matching_existing_service", "soracloud.rs", 71, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a0acd0d3d2a7f4a4ee39f8b7a0044a1ed7fc6990a0dfa9aaa8608514f25a4967", "06c0005ae6e8dcd701d2ce22a13d3b53b6a3431e0f5e8aa294847423a1cff681", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let source_id = hf_source_id("openai/gpt-oss", "main") .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?; let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let mut world = World::default(); world.soracloud_service_revisions_mut_for_testing().insert( ( bundle.service.service_name.to_string(), bundle.service.service_version.clone(), ), bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( bundle.service.service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: bundle.service.service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let signer = SoracloudMutationSigner { authority: ALICE_ID.clone(), request_signer: ALICE_ID.expect_single_signatory().clone(), }; let instruction = ensure_hf_generated_service_instruction( &app, &signer, &bundle, &source_id, "openai/gpt-oss", "main", "gpt_oss_20b", None, ) .map_err(|err| eyre::eyre!("ensure service instruction failed: {}", err.message))?; assert!(instruction.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0063, "ensure_hf_generated_service_instruction_requires_generated_provenance", "soracloud.rs", 72, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2c630af858d7b05d55e915973628d567c83811965b6e0dd85abc0cfd1d09578e", "9b2e94df911fe18e3e210edeb630147120a6aa149eac4ac3e1e7fb207100b4bb", 2 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let app = mk_app_state_for_tests_with_world(World::default()); let signer = test_soracloud_mutation_signer(&checked_test_keypair(0xA0)); let error = ensure_hf_generated_service_instruction( &app, &signer, &bundle, &source_id, "openai/gpt-oss", "main", "gpt_oss_20b", None, ) .expect_err("new HF-generated service must require auxiliary provenance"); assert_eq!(error.status(), StatusCode::BAD_REQUEST); assert!( error .message .contains("generated_service_provenance is required") ); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0064, "ensure_hf_generated_service_instruction_accepts_valid_generated_provenance", "soracloud.rs", 73, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f75a9c77258ff64ec079837d032c7ad0a4fe7153066c8dc24196de4e7f500c6", "88ccdadee6f4b2f43914ced41d08dcd26a3d226eea087e13b52726161764a093", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let key_pair = checked_test_keypair(0xA1); let signer = test_soracloud_mutation_signer(&key_pair); let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let provenance = signed_generated_service_provenance(&bundle, &key_pair); let app = mk_app_state_for_tests_with_world(World::default()); let instruction = ensure_hf_generated_service_instruction( &app, &signer, &bundle, &source_id, "openai/gpt-oss", "main", "gpt_oss_20b", Some(&provenance), ) .expect("valid generated provenance should be accepted"); assert!(instruction.is_some()); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0065, "ensure_hf_generated_service_instruction_rejects_signer_mismatch", "soracloud.rs", 74, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0e294c877558bca0021def445f13e700e5de4c721e21dff089268537a671836b", "abd951b79b7d53c8a8a0d824981c3d688c7ea74eca66f0de0766995d2dfb7825", 2 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let signer_keypair = checked_test_keypair(0xA2); let provenance_keypair = checked_test_keypair(0xA3); let signer = test_soracloud_mutation_signer(&signer_keypair); let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let provenance = signed_generated_service_provenance(&bundle, &provenance_keypair); let app = mk_app_state_for_tests_with_world(World::default()); let error = ensure_hf_generated_service_instruction( &app, &signer, &bundle, &source_id, "openai/gpt-oss", "main", "gpt_oss_20b", Some(&provenance), ) .expect_err("mismatched generated service signer must be rejected"); assert_eq!(error.status(), StatusCode::UNAUTHORIZED); assert!( error .message .contains("generated service provenance signer must match") ); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0066, "ensure_hf_generated_service_instruction_rejects_unrelated_existing_service", "soracloud.rs", 75, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f9bbaf0bed8ce8a3785e4b0a77dd45174c193034c7b65cf083e7c4c18666026f", "eccbb6b3e225d5c2a8e110df916298bb28bb817ad16be266d568ec17777bde8b", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let expected_bundle = build_soracloud_hf_generated_service_bundle( "web_portal".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let mut existing_bundle = fixture_bundle("1.0.0"); existing_bundle.service.service_name = "web_portal".parse().expect("valid service name"); existing_bundle.service.container.manifest_hash = existing_bundle.container_manifest_hash(); let mut world = World::default(); world.soracloud_service_revisions_mut_for_testing().insert( ( existing_bundle.service.service_name.to_string(), existing_bundle.service.service_version.clone(), ), existing_bundle.clone(), ); world .soracloud_service_deployments_mut_for_testing() .insert( existing_bundle.service.service_name.clone(), SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: existing_bundle.service.service_name.clone(), current_service_version: existing_bundle.service.service_version.clone(), current_service_manifest_hash: existing_bundle.service_manifest_hash(), current_container_manifest_hash: existing_bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let signer = SoracloudMutationSigner { authority: ALICE_ID.clone(), request_signer: ALICE_ID.expect_single_signatory().clone(), }; let error = ensure_hf_generated_service_instruction( &app, &signer, &expected_bundle, &source_id, "openai/gpt-oss", "main", "gpt_oss_20b", None, ) .expect_err("unrelated existing service should be rejected"); assert!( error .message .contains("not an auto-generated HF inference service") ); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0067, "ensure_hf_generated_agent_instruction_reuses_matching_existing_apartment", "soracloud.rs", 76, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "714dfda610a4c4dd74e5298173a29fca4852afee5023a36cdb66c1d108eed1d3", "06c0005ae6e8dcd701d2ce22a13d3b53b6a3431e0f5e8aa294847423a1cff681", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let source_id = hf_source_id("openai/gpt-oss", "main") .map_err(|err| eyre::eyre!("hf source id failed: {}", err.message))?; let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let manifest = build_soracloud_hf_generated_agent_manifest( "hf_generated_agent".parse().expect("valid apartment name"), &bundle, ); let mut world = World::default(); world.soracloud_agent_apartments_mut_for_testing().insert( manifest.apartment_name.to_string(), SoraAgentApartmentRecordV1 { schema_version: iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1, manifest_hash: Hash::new(Encode::encode(&manifest)), manifest: manifest.clone(), status: SoraAgentRuntimeStatusV1::Running, deployed_sequence: 1, lease_started_sequence: 1, lease_expires_sequence: 100, last_renewed_sequence: 1, restart_count: 0, last_restart_sequence: None, last_restart_reason: None, process_generation: 1, process_started_sequence: 1, last_active_sequence: 1, last_checkpoint_sequence: None, checkpoint_count: 0, persistent_state: iroha_data_model::soracloud::SoraAgentPersistentStateV1 { total_bytes: 0, key_sizes: BTreeMap::new(), }, revoked_policy_capabilities: BTreeSet::new(), pending_wallet_requests: BTreeMap::new(), wallet_daily_spend: BTreeMap::new(), mailbox_queue: Vec::new(), autonomy_budget_ceiling_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS, autonomy_budget_remaining_units: AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS, artifact_allowlist: BTreeMap::new(), autonomy_run_history: Vec::new(), }, ); let app = mk_app_state_for_tests_with_world(world); let signer = SoracloudMutationSigner { authority: ALICE_ID.clone(), request_signer: ALICE_ID.expect_single_signatory().clone(), }; let instruction = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None) .map_err(|err| { eyre::eyre!("ensure apartment instruction failed: {}", err.message) })?; assert!(instruction.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0068, "ensure_hf_generated_agent_instruction_requires_generated_provenance", "soracloud.rs", 77, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "faa0afff8dceb888c5fcd849edc38f683a153c3869462724c3fa4c44ddda153f", "595ba9cd4f720b1d09a80fd8c3d8d567385644266975dd00a56c59f13b5e92db", 2 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let manifest = build_soracloud_hf_generated_agent_manifest( "hf_generated_agent".parse().expect("valid apartment name"), &bundle, ); let app = mk_app_state_for_tests_with_world(World::default()); let signer = test_soracloud_mutation_signer(&checked_test_keypair(0xA4)); let error = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, None) .expect_err("new HF-generated apartment must require auxiliary provenance"); assert_eq!(error.status(), StatusCode::BAD_REQUEST); assert!( error .message .contains("generated_apartment_provenance is required") ); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0069, "ensure_hf_generated_agent_instruction_accepts_valid_generated_provenance", "soracloud.rs", 78, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "df9960c4ffc535b6edfad4874009992ca6e0f11991bef46f7fcd5fa481e1d68a", "88ccdadee6f4b2f43914ced41d08dcd26a3d226eea087e13b52726161764a093", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let key_pair = checked_test_keypair(0xA5); let signer = test_soracloud_mutation_signer(&key_pair); let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let manifest = build_soracloud_hf_generated_agent_manifest( "hf_generated_agent".parse().expect("valid apartment name"), &bundle, ); let provenance = signed_generated_apartment_provenance(&manifest, &key_pair); let app = mk_app_state_for_tests_with_world(World::default()); let instruction = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance)) .expect("valid generated provenance should be accepted"); assert!(instruction.is_some()); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0070, "ensure_hf_generated_agent_instruction_rejects_signer_mismatch", "soracloud.rs", 79, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "14726735b7035f4499258822d84e029ff92309259a43bb5a3931082661746b94", "f2ba5dba44f7d3855ece8f8de488784552147cd77f437c048cd3a9fea4e2788d", 2 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build() .expect("runtime"); runtime.block_on(async move { let signer_keypair = checked_test_keypair(0xA6); let provenance_keypair = checked_test_keypair(0xA7); let signer = test_soracloud_mutation_signer(&signer_keypair); let source_id = hf_source_id("openai/gpt-oss", "main").expect("source id"); let bundle = build_soracloud_hf_generated_service_bundle( "hf_generated_service".parse().expect("valid service name"), &source_id.to_string(), "openai/gpt-oss", "main", "gpt_oss_20b", ); let manifest = build_soracloud_hf_generated_agent_manifest( "hf_generated_agent".parse().expect("valid apartment name"), &bundle, ); let provenance = signed_generated_apartment_provenance(&manifest, &provenance_keypair); let app = mk_app_state_for_tests_with_world(World::default()); let error = ensure_hf_generated_agent_instruction(&app, &signer, &manifest, Some(&provenance)) .expect_err("mismatched generated apartment signer must be rejected"); assert_eq!(error.status(), StatusCode::UNAUTHORIZED); assert!( error .message .contains("generated apartment provenance signer must match") ); }); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0071, "admit_scr_host_bundle_exposes_model_inference_capability", "soracloud.rs", 80, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d49b95c88b993f347d74be8d295ad64d2eaecc74a2da212738817e51a254a7ca", "7de1e91249e5fe6de662e12f86dea0c9de6ad9a3d80a96a26137a7cb49dac723", 2 => { let mut bundle = fixture_bundle("2026.04.0"); bundle.container.capabilities.allow_model_inference = true; bundle.service.container.manifest_hash = bundle.container_manifest_hash(); let admission = admit_scr_host_bundle(&bundle).expect("SCR admission should succeed"); assert!(admission.allow_model_inference); let deployment = SoraServiceDeploymentStateV1 { schema_version: iroha_data_model::soracloud::SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1, service_name: bundle.service.service_name.clone(), current_service_version: bundle.service.service_version.clone(), current_service_manifest_hash: bundle.service_manifest_hash(), current_container_manifest_hash: bundle.container_manifest_hash(), revision_count: 1, process_generation: 1, process_started_sequence: 1, active_rollout: None, last_rollout: None, config_generation: 0, secret_generation: 0, service_configs: BTreeMap::new(), service_secrets: BTreeMap::new(), fhe_policy_records: BTreeMap::new(), service_lease: None, lease_volume_states: Vec::new(), }; let revision = deployment_bundle_to_control_plane_revision(&deployment, &bundle, None, None); assert!(revision.allow_model_inference); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0072, "parse_storage_class_query_accepts_case_insensitive_labels", "soracloud.rs", 81, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8e58892e4ae1649ad8320bcb1ee855cd55f7754541208aced286ec8d81422d15", "b88cc37c6a2537ef0908d22e4bc62bcb4dcb4cf4f67e5faca04e9c5d3f74751d", 3 => { assert_eq!( parse_storage_class_query("warm").expect("warm should parse"), StorageClass::Warm ); assert_eq!( parse_storage_class_query("Hot").expect("Hot should parse"), StorageClass::Hot ); assert!(parse_storage_class_query("archive").is_err()); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0073, "authoritative_hf_shared_lease_status_reads_world_state", "soracloud.rs", 82, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bb6454e6a98124508d2a6a0c624f1a197771267bc39949c6b0aaa185f76831be", "b9c08f43ddd339091af76ba2bf4c4bcb2c4b74c91151cb7637d8ea3257d63f7a", 12 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let repo_id = "openai/gpt-oss"; let resolved_revision = "0123456789abcdef"; let model_name = "gpt_oss_20b"; let storage_class = StorageClass::Warm; let lease_term_ms = 604_800_000_u64; let source_id = hf_source_id(repo_id, resolved_revision) .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?; let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms) .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?; let asset_definition = hf_shared_lease_asset_definition(); let mut world = World::default(); world.soracloud_hf_sources_mut_for_testing().insert( source_id, SoraHfSourceRecordV1 { schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1, source_id, repo_id: repo_id.to_owned(), resolved_revision: resolved_revision.to_owned(), model_name: model_name.to_owned(), adapter_id: "hf.shared.v1".to_owned(), normalized_runtime_hash: Hash::new(b"hf-runtime"), resource_profile: None, status: SoraHfSourceStatusV1::PendingImport, created_at_ms: 10, updated_at_ms: 20, last_error: None, }, ); world .soracloud_hf_shared_lease_pools_mut_for_testing() .insert( pool_id, SoraHfSharedLeasePoolV1 { schema_version: SORA_HF_SHARED_LEASE_POOL_VERSION_V1, pool_id, source_id, storage_class, lease_asset_definition_id: asset_definition.clone(), base_fee: "0.00001".parse().expect("base fee"), lease_term_ms, window_started_at_ms: 10, window_expires_at_ms: lease_term_ms + 10, active_member_count: 1, status: SoraHfSharedLeaseStatusV1::Active, queued_next_window: Some( iroha_data_model::soracloud::SoraHfSharedLeaseQueuedWindowV1 { sponsor_account_id: ALICE_ID.clone(), model_name: "gpt_oss_20b_v2".to_owned(), lease_asset_definition_id: asset_definition.clone(), base_fee: "0.00002".parse().expect("base fee"), compute_reservation_fee: "0.000008" .parse() .expect("compute reservation fee"), planned_placement: iroha_data_model::soracloud::SoraHfPlacementRecordV1 { schema_version: iroha_data_model::soracloud::SORA_HF_PLACEMENT_RECORD_VERSION_V1, placement_id: Hash::new(b"queued-placement"), source_id, pool_id, status: iroha_data_model::soracloud::SoraHfPlacementStatusV1::Selecting, selection_seed_hash: Hash::new(b"queued-seed"), resource_profile: iroha_data_model::soracloud::SoraHfResourceProfileV1 { required_model_bytes: 4_096, backend_family: iroha_data_model::soracloud::SoraHfBackendFamilyV1::Transformers, model_format: iroha_data_model::soracloud::SoraHfModelFormatV1::Safetensors, disk_cache_bytes_floor: 8_192, ram_bytes_floor: 8_192, vram_bytes_floor: 0, }, eligible_validator_count: 0, adaptive_target_host_count: 1, assigned_hosts: Vec::new(), total_reservation_fee: "0.000008" .parse() .expect("total reservation fee"), last_rebalance_at_ms: 15, last_error: None, }, sponsored_at_ms: 15, window_started_at_ms: lease_term_ms + 10, window_expires_at_ms: (lease_term_ms * 2) + 10, service_name: "vision_portal_v2".parse().expect("service"), apartment_name: Some("ops_agent_v2".parse().expect("apartment")), }, ), }, ); world .soracloud_hf_shared_lease_members_mut_for_testing() .insert( (pool_id.to_string(), ALICE_ID.to_string()), SoraHfSharedLeaseMemberV1 { schema_version: SORA_HF_SHARED_LEASE_MEMBER_VERSION_V1, pool_id, source_id, account_id: ALICE_ID.clone(), status: SoraHfSharedLeaseMemberStatusV1::Active, joined_at_ms: 10, updated_at_ms: 20, total_paid: "0.00001".parse().expect("total paid"), total_refunded: Quantity::zero(), last_charge: "0.00001".parse().expect("last charge"), total_compute_paid: Quantity::zero(), total_compute_refunded: Quantity::zero(), last_compute_charge: Quantity::zero(), service_bindings: std::collections::BTreeSet::from([ "vision_portal".to_owned() ]), apartment_bindings: std::collections::BTreeSet::from([ "ops_agent".to_owned() ]), }, ); world .soracloud_hf_shared_lease_audit_events_mut_for_testing() .insert( 7, SoraHfSharedLeaseAuditEventV1 { schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1, sequence: 7, action: SoraHfSharedLeaseActionV1::CreateWindow, pool_id, source_id, account_id: ALICE_ID.clone(), occurred_at_ms: 10, active_member_count: 1, charged: "0.00001".parse().expect("charged amount"), refunded: Quantity::zero(), lease_expires_at_ms: lease_term_ms + 10, service_name: Some("vision_portal".to_owned()), apartment_name: Some("ops_agent".to_owned()), }, ); world .soracloud_hf_shared_lease_audit_events_mut_for_testing() .insert( 8, SoraHfSharedLeaseAuditEventV1 { schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1, sequence: 8, action: SoraHfSharedLeaseActionV1::Join, pool_id, source_id, account_id: BOB_ID.clone(), occurred_at_ms: 11, active_member_count: 2, charged: "0.000005".parse().expect("charged amount"), refunded: Quantity::zero(), lease_expires_at_ms: lease_term_ms + 10, service_name: Some("concurrent_portal".to_owned()), apartment_name: None, }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_hf_shared_lease_status_response( &app, repo_id, resolved_revision, storage_class, lease_term_ms, Some(&ALICE_ID), ) .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?; assert_eq!( response.schema_version, HF_SHARED_LEASE_STATUS_SCHEMA_VERSION_V1 ); assert_eq!(response.source.source_id, source_id); assert_eq!(response.pool.as_ref().expect("pool").pool_id, pool_id); assert_eq!( response.member.as_ref().expect("member").account_id, ALICE_ID.clone() ); assert_eq!(response.audit_event_count, 2); assert!(response.importer_pending); assert!(response.runtime_projection.is_none()); assert_eq!( response .latest_audit_event .as_ref() .expect("audit event") .account_id, ALICE_ID.clone() ); assert_eq!( response .latest_audit_event .as_ref() .expect("audit event") .sequence, 7 ); let unscoped_response = authoritative_hf_shared_lease_status_response( &app, repo_id, resolved_revision, storage_class, lease_term_ms, None, ) .map_err(|err| eyre::eyre!("unscoped authoritative hf status failed: {err:?}"))?; assert_eq!( unscoped_response .latest_audit_event .as_ref() .expect("unscoped latest audit event") .account_id, BOB_ID.clone() ); assert_eq!( unscoped_response .latest_audit_event .as_ref() .expect("unscoped latest audit event") .sequence, 8 ); assert_eq!( response .pool .as_ref() .expect("pool") .queued_next_window .as_ref() .expect("queued next window") .service_name .as_ref(), "vision_portal_v2" ); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0074, "authoritative_hf_shared_lease_mutation_reads_world_state", "soracloud.rs", 83, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "672b663c1bebffdffa0d0b25d362ee0d367b73eed6e4a6bbeab44fb9d062cf9e", "c3ffb14b046fde0fff6e856f121af9d6e5b2bddf8b6d39fc9d1201733a2f7ae2", 7 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let repo_id = "openai/gpt-oss"; let resolved_revision = "0123456789abcdef"; let model_name = "gpt_oss_20b"; let storage_class = StorageClass::Warm; let lease_term_ms = 604_800_000_u64; let source_id = hf_source_id(repo_id, resolved_revision) .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?; let pool_id = hf_shared_lease_pool_id(source_id, storage_class, lease_term_ms) .map_err(|err| eyre::eyre!("failed to derive hf pool id: {err:?}"))?; let asset_definition = hf_shared_lease_asset_definition(); let mut world = World::default(); world.soracloud_hf_sources_mut_for_testing().insert( source_id, SoraHfSourceRecordV1 { schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1, source_id, repo_id: repo_id.to_owned(), resolved_revision: resolved_revision.to_owned(), model_name: model_name.to_owned(), adapter_id: "hf.shared.v1".to_owned(), normalized_runtime_hash: Hash::new(b"hf-runtime"), resource_profile: None, status: SoraHfSourceStatusV1::Ready, created_at_ms: 10, updated_at_ms: 30, last_error: None, }, ); world .soracloud_hf_shared_lease_pools_mut_for_testing() .insert( pool_id, SoraHfSharedLeasePoolV1 { schema_version: SORA_HF_SHARED_LEASE_POOL_VERSION_V1, pool_id, source_id, storage_class, lease_asset_definition_id: asset_definition.clone(), base_fee: "0.00001".parse().expect("base fee"), lease_term_ms, window_started_at_ms: 10, window_expires_at_ms: lease_term_ms + 10, active_member_count: 2, status: SoraHfSharedLeaseStatusV1::Active, queued_next_window: None, }, ); world .soracloud_hf_shared_lease_members_mut_for_testing() .insert( (pool_id.to_string(), ALICE_ID.to_string()), SoraHfSharedLeaseMemberV1 { schema_version: SORA_HF_SHARED_LEASE_MEMBER_VERSION_V1, pool_id, source_id, account_id: ALICE_ID.clone(), status: SoraHfSharedLeaseMemberStatusV1::Active, joined_at_ms: 30, updated_at_ms: 30, total_paid: "0.000013333".parse().expect("total paid"), total_refunded: Quantity::zero(), last_charge: "0.000003333".parse().expect("last charge"), total_compute_paid: Quantity::zero(), total_compute_refunded: Quantity::zero(), last_compute_charge: Quantity::zero(), service_bindings: std::collections::BTreeSet::from([ "vision_portal".to_owned() ]), apartment_bindings: std::collections::BTreeSet::from([ "ops_agent".to_owned() ]), }, ); world .soracloud_hf_shared_lease_audit_events_mut_for_testing() .insert( 5, SoraHfSharedLeaseAuditEventV1 { schema_version: SORA_HF_SHARED_LEASE_AUDIT_EVENT_VERSION_V1, sequence: 5, action: SoraHfSharedLeaseActionV1::Join, pool_id, source_id, account_id: ALICE_ID.clone(), occurred_at_ms: 30, active_member_count: 2, charged: "0.000003333".parse().expect("charged amount"), refunded: Quantity::zero(), lease_expires_at_ms: lease_term_ms + 10, service_name: Some("vision_portal".to_owned()), apartment_name: Some("ops_agent".to_owned()), }, ); let app = mk_app_state_for_tests_with_world(world); let response = authoritative_hf_shared_lease_mutation_response( &app, &SoracloudAuditBaseline { hf_shared_lease_max: 4, ..SoracloudAuditBaseline::default() }, repo_id, resolved_revision, storage_class, lease_term_ms, &ALICE_ID, Some("vision_portal"), Some("ops_agent"), ) .map_err(|err| eyre::eyre!("authoritative hf mutation failed: {err:?}"))?; assert_eq!(response.action, SoraHfSharedLeaseActionV1::Join); assert_eq!(response.source.status, SoraHfSourceStatusV1::Ready); assert_eq!(response.pool.pool_id, pool_id); assert_eq!(response.member.account_id, ALICE_ID.clone()); assert_eq!( response .latest_audit_event .as_ref() .expect("audit event") .sequence, 5 ); assert!(!response.importer_pending); assert!(response.runtime_projection.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0075, "authoritative_hf_shared_lease_status_uses_runtime_projection_when_available", "soracloud.rs", 84, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c6657bbdc31419f980abdd168987c4ffb3927a80c060af33f7418073a2b7789e", "2fee6cab5ece41219b98dbbcf9059a3964f5a3ea5b433677885e00337676e94d", 3 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let repo_id = "openai/gpt-oss"; let resolved_revision = "0123456789abcdef"; let source_id = hf_source_id(repo_id, resolved_revision) .map_err(|err| eyre::eyre!("failed to derive hf source id: {err:?}"))?; let mut world = World::default(); world.soracloud_hf_sources_mut_for_testing().insert( source_id, SoraHfSourceRecordV1 { schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1, source_id, repo_id: repo_id.to_owned(), resolved_revision: resolved_revision.to_owned(), model_name: "gpt_oss_20b".to_owned(), adapter_id: "hf.shared.v1".to_owned(), normalized_runtime_hash: Hash::new(b"hf-runtime"), resource_profile: None, status: SoraHfSourceStatusV1::PendingImport, created_at_ms: 10, updated_at_ms: 20, last_error: None, }, ); let mut app = mk_app_state_for_tests_with_world(world); let runtime_snapshot = SoracloudRuntimeSnapshot { hf_sources: std::collections::BTreeMap::from([( source_id.to_string(), SoracloudRuntimeHfSourcePlan { source_id: source_id.to_string(), repo_id: repo_id.to_owned(), resolved_revision: resolved_revision.to_owned(), model_name: "gpt_oss_20b".to_owned(), adapter_id: "hf.shared.v1".to_owned(), authoritative_status: SoraHfSourceStatusV1::PendingImport, runtime_status: SoracloudRuntimeHfSourceStatus::Ready, pool_count: 1, active_pool_count: 1, active_member_count: 1, queued_window_count: 0, bound_service_count: 1, bound_service_names: vec!["vision_portal".to_owned()], materialized_service_count: 1, materialized_service_names: vec!["vision_portal".to_owned()], hydrating_service_count: 0, bound_apartment_count: 0, bound_apartment_names: Vec::new(), materialized_apartment_count: 0, materialized_apartment_names: Vec::new(), bundle_cache_miss_count: 0, artifact_cache_miss_count: 0, last_error: None, }, )]), ..SoracloudRuntimeSnapshot::default() }; Arc::get_mut(&mut app) .expect("unique app state") .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle { snapshot: runtime_snapshot, state_dir: PathBuf::from("/tmp/soracloud/hf-runtime"), })); let response = authoritative_hf_shared_lease_status_response( &app, repo_id, resolved_revision, StorageClass::Warm, 60_000, None, ) .map_err(|err| eyre::eyre!("authoritative hf status failed: {err:?}"))?; assert_eq!(response.source.status, SoraHfSourceStatusV1::PendingImport); assert!(!response.importer_pending); assert_eq!( response .runtime_projection .as_ref() .expect("runtime projection") .runtime_status, SoracloudRuntimeHfSourceStatus::Ready ); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0076, "hf_importer_pending_false_for_failed_sources_without_runtime", "soracloud.rs", 85, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8357b757300c3e74e697f2cb49741667dc268349c5ea14df65dbcabb4487fa57", "2be84b6af783ce379967c5ce877ee9eaefec0e05b4e8f3e8aef3a198b13f258e", 1 => { let source = SoraHfSourceRecordV1 { schema_version: SORA_HF_SOURCE_RECORD_VERSION_V1, source_id: Hash::new(b"hf-source"), repo_id: "openai/gpt-oss".to_owned(), resolved_revision: "main".to_owned(), model_name: "gpt_oss_20b".to_owned(), adapter_id: "hf.shared.v1".to_owned(), normalized_runtime_hash: Hash::new(b"hf-runtime"), resource_profile: None, status: SoraHfSourceStatusV1::Failed, created_at_ms: 10, updated_at_ms: 20, last_error: Some("download failed".to_owned()), }; assert!(!hf_importer_pending(&source, None)); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0077, "authoritative_agent_runtime_receipt_for_run_prefers_latest_receipt", "soracloud.rs", 86, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6a4e9a4dcaa8ff21d318548c08cee91208512f818cb3d3b9675f4aa0a3d5f578", "e9cc4ce5c9e280beeb307049e1ffe92526b5d9a1ab8ad7f4492faea21288dee5", 3 => { use iroha_core::state::World; let request_commitment = Hash::new(b"ops-agent-request"); let run = SoraAgentAutonomyRunRecordV1 { run_id: "ops_agent:autonomy:9".to_owned(), artifact_hash: "hash:artifact#1".to_owned(), provenance_hash: Some("hash:prov#1".to_owned()), budget_units: 25, run_label: "nightly".to_owned(), workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()), approved_process_generation: 1, request_commitment, approved_sequence: 9, }; let service_name: Name = "hf_agent_service".parse().expect("valid service name"); let handler_name: Name = "infer".parse().expect("valid handler name"); let mut world = World::default(); world.soracloud_runtime_receipts_mut_for_testing().insert( Hash::new(b"ops-agent-receipt-older"), SoraRuntimeReceiptV1 { schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1, receipt_id: Hash::new(b"ops-agent-receipt-older"), service_name: service_name.clone(), service_version: "hf.generated.v1".to_owned(), handler_name: handler_name.clone(), handler_class: SoraServiceHandlerClassV1::Query, request_commitment, result_commitment: Hash::new(b"ops-agent-result-older"), certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 40, mailbox_message_id: None, journal_artifact_hash: None, checkpoint_artifact_hash: None, placement_id: None, selected_validator_account_id: None, selected_peer_id: None, }, ); world.soracloud_runtime_receipts_mut_for_testing().insert( Hash::new(b"ops-agent-receipt-newer"), SoraRuntimeReceiptV1 { schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1, receipt_id: Hash::new(b"ops-agent-receipt-newer"), service_name, service_version: "hf.generated.v1".to_owned(), handler_name, handler_class: SoraServiceHandlerClassV1::Query, request_commitment, result_commitment: Hash::new(b"ops-agent-result-newer"), certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 41, mailbox_message_id: None, journal_artifact_hash: None, checkpoint_artifact_hash: None, placement_id: None, selected_validator_account_id: None, selected_peer_id: None, }, ); let world_view = world.view(); let receipt = authoritative_agent_runtime_receipt_for_run(&world_view, &run) .expect("matching receipt should be resolved"); assert_eq!(receipt.receipt_id, Hash::new(b"ops-agent-receipt-newer")); assert_eq!(receipt.emitted_sequence, 41); assert_eq!( receipt.result_commitment, Hash::new(b"ops-agent-result-newer") ); });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0078, "handle_agent_autonomy_run_finalize_rejects_signer_mismatch", "soracloud.rs", 87, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8335a1e02d3f472dfc6d57ea9c5897e79a461eec1723e093da3aa1306b6b8cca", "be976c4414c695dccf02a90d57320619ed702078ff19ca6e003d44980d2a3403", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let apartment_name = "ops_agent"; let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:1", 7, 1); let manifest = fixture_agent_manifest(); let record = fixture_agent_apartment_record(manifest.clone(), run.clone(), 1); let approval_signer = checked_test_keypair(0xB0); let finalize_signer = checked_test_keypair(0xB1); let mut world = World::default(); world .soracloud_agent_apartments_mut_for_testing() .insert(apartment_name.to_owned(), record.clone()); world .soracloud_agent_apartment_audit_events_mut_for_testing() .insert( run.approved_sequence, fixture_autonomy_approval_event( apartment_name, record.manifest_hash, &approval_signer, &run, ), ); let mut app = mk_app_state_for_tests_with_world(world); let temp_dir = tempfile::tempdir()?; attach_test_runtime(&mut app, temp_dir.path().to_path_buf()); let account = AccountId::new(finalize_signer.public_key().clone()); let headers = verified_request_headers(&account, finalize_signer.public_key()); let response = handle_agent_autonomy_run_finalize( State(app), headers, crate::loopback_connect_info(), NoritoJson(AgentAutonomyFinalizeRequest { apartment_name: apartment_name.to_owned(), run_id: run.run_id.clone(), }), ) .await; assert_eq!(response.status(), StatusCode::UNAUTHORIZED); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0079, "execute_runtime_agent_autonomy_run_returns_none_for_non_hf_apartment", "soracloud.rs", 88, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5fc17b592971a20ead0b07338e9cdf9e4a6eb981cf731da197efd7255d5edf13", "779bab9c3776ebd8c35de807f99798f4b8ef3eb6caa2e1146a228e86c76b68c0", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let apartment_name = "ops_agent"; let run = fixture_agent_run_record(apartment_name, "ops_agent:autonomy:2", 9, 1); let mut manifest = fixture_agent_manifest(); manifest.tool_capabilities.clear(); let record = fixture_agent_apartment_record(manifest, run.clone(), 1); let signer = checked_test_keypair(0xB2); let mut world = World::default(); world .soracloud_agent_apartments_mut_for_testing() .insert(apartment_name.to_owned(), record.clone()); world .soracloud_agent_apartment_audit_events_mut_for_testing() .insert( run.approved_sequence, fixture_autonomy_approval_event( apartment_name, record.manifest_hash, &signer, &run, ), ); let mut app = mk_app_state_for_tests_with_world(world); let temp_dir = tempfile::tempdir()?; attach_test_runtime(&mut app, temp_dir.path().to_path_buf()); let response = authoritative_agent_autonomy_mutation_response( &app, &record, &fixture_autonomy_approval_event( apartment_name, record.manifest_hash, &signer, &run, ), ) .map_err(|err| eyre::eyre!("autonomy mutation response failed: {err:?}"))?; let runtime_execution = execute_runtime_agent_autonomy_run(&app, &response) .map_err(|error| eyre::eyre!("runtime execution check failed: {error}"))?; assert!(runtime_execution.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0080, "build_authoritative_agent_runtime_receipt_instruction_is_idempotent", "soracloud.rs", 89, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8444e9628fdb149aa8b12225dc824f9cca7e3a37fe08d542bb41f8b9b7d1656e", "06c0005ae6e8dcd701d2ce22a13d3b53b6a3431e0f5e8aa294847423a1cff681", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let receipt_id = Hash::new(b"ops-agent-runtime-receipt"); let request_commitment = Hash::new(b"ops-agent-runtime-request"); let result_commitment = Hash::new(b"ops-agent-runtime-result"); let journal_artifact_hash = Hash::new(b"ops-agent-runtime-journal"); let checkpoint_artifact_hash = Hash::new(b"ops-agent-runtime-checkpoint"); let mut world = World::default(); world.soracloud_runtime_receipts_mut_for_testing().insert( receipt_id, SoraRuntimeReceiptV1 { schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1, receipt_id, service_name: "hf_agent_service".parse().expect("valid service name"), service_version: "hf.generated.v1".to_owned(), handler_name: "infer".parse().expect("valid handler name"), handler_class: SoraServiceHandlerClassV1::Query, request_commitment, result_commitment, certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 77, mailbox_message_id: None, journal_artifact_hash: Some(journal_artifact_hash), checkpoint_artifact_hash: Some(checkpoint_artifact_hash), placement_id: None, selected_validator_account_id: None, selected_peer_id: None, }, ); let app = mk_app_state_for_tests_with_world(world); let summary = AgentRuntimeExecutionSummary { apartment_name: "ops_agent".to_owned(), run_id: "ops_agent:autonomy:runtime".to_owned(), service_name: Some("hf_agent_service".to_owned()), service_version: Some("hf.generated.v1".to_owned()), handler_name: Some("infer".to_owned()), succeeded: true, result_commitment, journal_artifact_hash, checkpoint_artifact_hash: Some(checkpoint_artifact_hash), runtime_receipt: Some(AgentRuntimeReceiptRecord { receipt_id, service_name: "hf_agent_service".to_owned(), service_version: "hf.generated.v1".to_owned(), handler_name: "infer".to_owned(), handler_class: SoraServiceHandlerClassV1::Query, request_commitment, result_commitment, certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 77, placement_id: None, selected_validator_account_id: None, selected_peer_id: None, journal_artifact_hash: Some(journal_artifact_hash), checkpoint_artifact_hash: Some(checkpoint_artifact_hash), }), workflow_steps: Vec::new(), content_type: None, response_json: None, response_text: None, error: None, }; let instruction = build_authoritative_agent_runtime_receipt_instruction(&app, &summary) .expect("idempotent receipt helper should succeed"); assert!(instruction.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0081, "build_authoritative_agent_autonomy_execution_audit_instruction_is_idempotent", "soracloud.rs", 90, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d10784f33d9cd223b981b200120dbddc1b634747a8252fe9bb6cb86cd38d78db", "06c0005ae6e8dcd701d2ce22a13d3b53b6a3431e0f5e8aa294847423a1cff681", 1 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let result_commitment = Hash::new(b"ops-agent-executed-result"); let runtime_receipt_id = Hash::new(b"ops-agent-executed-receipt"); let journal_artifact_hash = Hash::new(b"ops-agent-executed-journal"); let checkpoint_artifact_hash = Hash::new(b"ops-agent-executed-checkpoint"); let mut world = World::default(); world .soracloud_agent_apartment_audit_events_mut_for_testing() .insert( 88, SoraAgentApartmentAuditEventV1 { schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1, sequence: 88, action: SoraAgentApartmentActionV1::AutonomyRunExecuted, apartment_name: "ops_agent".parse().expect("valid apartment name"), status: SoraAgentRuntimeStatusV1::Running, lease_expires_sequence: 100, manifest_hash: Hash::new(b"agent-manifest"), restart_count: 0, signer: checked_test_keypair(0xB3).public_key().clone(), request_id: Some("ops_agent:autonomy:executed".to_owned()), asset_definition: None, amount: None, capability: None, reason: None, from_apartment: None, to_apartment: None, channel: None, payload_hash: None, artifact_hash: Some("hash:artifact#1".to_owned()), provenance_hash: Some("hash:prov#1".to_owned()), run_id: Some("ops_agent:autonomy:executed".to_owned()), run_label: Some("nightly".to_owned()), budget_units: Some(25), service_name: Some("hf_agent_service".to_owned()), service_version: Some("hf.generated.v1".to_owned()), handler_name: Some("infer".to_owned()), result_commitment: Some(result_commitment), runtime_receipt_id: Some(runtime_receipt_id), journal_artifact_hash: Some(journal_artifact_hash), checkpoint_artifact_hash: Some(checkpoint_artifact_hash), succeeded: Some(true), }, ); let app = mk_app_state_for_tests_with_world(world); let summary = AgentRuntimeExecutionSummary { apartment_name: "ops_agent".to_owned(), run_id: "ops_agent:autonomy:executed".to_owned(), service_name: Some("hf_agent_service".to_owned()), service_version: Some("hf.generated.v1".to_owned()), handler_name: Some("infer".to_owned()), succeeded: true, result_commitment, journal_artifact_hash, checkpoint_artifact_hash: Some(checkpoint_artifact_hash), runtime_receipt: Some(AgentRuntimeReceiptRecord { receipt_id: runtime_receipt_id, service_name: "hf_agent_service".to_owned(), service_version: "hf.generated.v1".to_owned(), handler_name: "infer".to_owned(), handler_class: SoraServiceHandlerClassV1::Query, request_commitment: Hash::new(b"ops-agent-executed-request"), result_commitment, certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 88, placement_id: None, selected_validator_account_id: None, selected_peer_id: None, journal_artifact_hash: Some(journal_artifact_hash), checkpoint_artifact_hash: Some(checkpoint_artifact_hash), }), workflow_steps: Vec::new(), content_type: None, response_json: None, response_text: None, error: None, }; let instruction = build_authoritative_agent_autonomy_execution_audit_instruction( &app, "ops_agent", 1, &summary, Some(runtime_receipt_id), ) .expect("idempotent audit helper should succeed"); assert!(instruction.is_none()); Ok(()) }) });
+
+    torii_soracloud_logical_case!(#[test] sync torii_soracloud_case_0082, "authoritative_agent_autonomy_status_includes_runtime_recent_runs", "soracloud.rs", 91, "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fe5b8f359a5f3081e0f0f1165a8ebdd0360265005017c1a86e6827eb2d038b19", "8641b91518bac8a5de804dcc52c9abdc7e4f65608c99a08c4ea445a9c04df963", 10 => { use iroha_core::state::World; let runtime = tokio::runtime::Builder::new_current_thread() .enable_all() .build()?; runtime.block_on(async move { let temp_dir = tempfile::tempdir()?; let mut world = World::default(); let manifest = fixture_agent_manifest(); let request_commitment = iroha_data_model::soracloud::derive_agent_autonomy_request_commitment( "ops_agent", "hash:artifact#1", Some("hash:prov#1"), 25, "ops_agent:autonomy:7", "nightly", Some("{\"inputs\":\"nightly\"}"), 1, ); let run = SoraAgentAutonomyRunRecordV1 { run_id: "ops_agent:autonomy:7".to_owned(), artifact_hash: "hash:artifact#1".to_owned(), provenance_hash: Some("hash:prov#1".to_owned()), budget_units: 25, run_label: "nightly".to_owned(), workflow_input_json: Some("{\"inputs\":\"nightly\"}".to_owned()), approved_process_generation: 1, request_commitment, approved_sequence: 7, }; world.soracloud_agent_apartments_mut_for_testing().insert( manifest.apartment_name.to_string(), SoraAgentApartmentRecordV1 { schema_version: iroha_data_model::soracloud::SORA_AGENT_APARTMENT_RECORD_VERSION_V1, manifest_hash: Hash::new(b"agent-manifest"), status: SoraAgentRuntimeStatusV1::Running, deployed_sequence: 1, lease_started_sequence: 1, lease_expires_sequence: 100, last_renewed_sequence: 1, restart_count: 0, last_restart_sequence: None, last_restart_reason: None, process_generation: 1, process_started_sequence: 1, last_active_sequence: 7, last_checkpoint_sequence: Some(7), checkpoint_count: 1, persistent_state: SoraAgentPersistentStateV1 { total_bytes: 64, key_sizes: BTreeMap::from([("/agent/checkpoint/7".to_owned(), 64)]), }, revoked_policy_capabilities: BTreeSet::new(), pending_wallet_requests: BTreeMap::new(), wallet_daily_spend: BTreeMap::new(), mailbox_queue: Vec::new(), autonomy_budget_ceiling_units: 100, autonomy_budget_remaining_units: 75, artifact_allowlist: BTreeMap::new(), autonomy_run_history: vec![run.clone()], manifest, }, ); world.soracloud_runtime_receipts_mut_for_testing().insert( Hash::new(b"ops-agent-authoritative-receipt"), SoraRuntimeReceiptV1 { schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1, receipt_id: Hash::new(b"ops-agent-authoritative-receipt"), service_name: "hf_agent_service".parse().expect("valid service name"), service_version: "hf.generated.v1".to_owned(), handler_name: "infer".parse().expect("valid handler name"), handler_class: SoraServiceHandlerClassV1::Query, request_commitment: run.request_commitment, result_commitment: Hash::new(b"authoritative-runtime-result"), certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 77, mailbox_message_id: None, journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")), checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)), placement_id: None, selected_validator_account_id: None, selected_peer_id: None, }, ); world .soracloud_agent_apartment_audit_events_mut_for_testing() .insert( 78, SoraAgentApartmentAuditEventV1 { schema_version: SORA_AGENT_APARTMENT_AUDIT_EVENT_VERSION_V1, sequence: 78, action: SoraAgentApartmentActionV1::AutonomyRunExecuted, apartment_name: "ops_agent".parse().expect("valid apartment name"), status: SoraAgentRuntimeStatusV1::Running, lease_expires_sequence: 100, manifest_hash: Hash::new(b"agent-manifest"), restart_count: 0, signer: checked_test_keypair(0xB4).public_key().clone(), request_id: Some(run.run_id.clone()), asset_definition: None, amount: None, capability: None, reason: None, from_apartment: None, to_apartment: None, channel: None, payload_hash: None, artifact_hash: Some(run.artifact_hash.clone()), provenance_hash: run.provenance_hash.clone(), run_id: Some(run.run_id.clone()), run_label: Some(run.run_label.clone()), budget_units: Some(run.budget_units), service_name: Some("hf_agent_service".to_owned()), service_version: Some("hf.generated.v1".to_owned()), handler_name: Some("infer".to_owned()), result_commitment: Some(Hash::new(b"authoritative-runtime-result")), runtime_receipt_id: Some(Hash::new(b"ops-agent-authoritative-receipt")), journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")), checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)), succeeded: Some(true), }, ); let mut app = mk_app_state_for_tests_with_world(world); Arc::get_mut(&mut app) .expect("unique app state") .soracloud_runtime = Some(Arc::new(TestHfRuntimeHandle { snapshot: SoracloudRuntimeSnapshot::default(), state_dir: temp_dir.path().to_path_buf(), })); let summary_dir = temp_dir .path() .join("apartments") .join(sanitize_runtime_path_component("ops_agent")) .join("runs") .join(sanitize_runtime_path_component(&run.run_id)); fs::create_dir_all(&summary_dir)?; let summary = SoracloudApartmentAutonomyExecutionSummaryV1 { schema_version: SORACLOUD_APARTMENT_AUTONOMY_EXECUTION_SUMMARY_VERSION_V1, apartment_name: "ops_agent".to_owned(), run_id: run.run_id.clone(), service_name: Some("hf_agent_service".to_owned()), service_version: Some("hf.generated.v1".to_owned()), handler_name: Some("infer".to_owned()), succeeded: true, result_commitment: Hash::new(b"runtime-result"), checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)), runtime_receipt: Some(SoraRuntimeReceiptV1 { schema_version: iroha_data_model::soracloud::SORA_RUNTIME_RECEIPT_VERSION_V1, receipt_id: Hash::new(b"ops-agent-authoritative-receipt"), service_name: "hf_agent_service".parse().expect("valid service name"), service_version: "hf.generated.v1".to_owned(), handler_name: "infer".parse().expect("valid handler name"), handler_class: SoraServiceHandlerClassV1::Query, request_commitment: run.request_commitment, result_commitment: Hash::new(b"authoritative-runtime-result"), certified_by: SoraCertifiedResponsePolicyV1::AuditReceipt, emitted_sequence: 77, mailbox_message_id: None, journal_artifact_hash: Some(Hash::new(b"ops-agent-authoritative-journal")), checkpoint_artifact_hash: Some(Hash::new(br#"{"text":"ok"}"#)), placement_id: None, selected_validator_account_id: None, selected_peer_id: None, }), workflow_steps: Vec::new(), content_type: Some("application/json".to_owned()), response_json: Some(norito::json!({"text":"ok","backend":"local_fixture"})), response_text: Some(r#"{"text":"ok","backend":"local_fixture"}"#.to_owned()), error: None, }; let summary_bytes = norito::json::to_vec_pretty(&summary)?; fs::write(summary_dir.join("execution_summary.json"), &summary_bytes)?; let status = authoritative_agent_autonomy_status_response(&app, "ops_agent") .map_err(|err| eyre::eyre!("agent autonomy status failed: {err:?}"))?; assert_eq!( status.recent_runs[0].workflow_input_json.as_deref(), Some("{\"inputs\":\"nightly\"}") ); assert_eq!( status.recent_runs[0] .authoritative_runtime_receipt .as_ref() .map(|receipt| receipt.receipt_id), Some(Hash::new(b"ops-agent-authoritative-receipt")) ); assert_eq!( status.recent_runs[0] .authoritative_execution_audit .as_ref() .map(|audit| audit.sequence), Some(78) ); assert_eq!( status.recent_runs[0] .authoritative_execution_audit .as_ref() .and_then(|audit| audit.runtime_receipt_id), Some(Hash::new(b"ops-agent-authoritative-receipt")) ); assert_eq!( status.recent_runs[0] .authoritative_execution_audit .as_ref() .map(|audit| audit.succeeded), Some(true) ); assert_eq!(status.runtime_recent_runs.len(), 1); assert_eq!( status.runtime_recent_runs[0].service_name.as_deref(), Some("hf_agent_service") ); assert_eq!( status.runtime_recent_runs[0] .runtime_receipt .as_ref() .map(|receipt| receipt.request_commitment), Some(run.request_commitment) ); assert_eq!( status.runtime_recent_runs[0] .response_json .as_ref() .and_then(|value| value.get("backend")) .and_then(norito::json::Value::as_str), Some("local_fixture") ); assert_eq!( status.runtime_recent_runs[0].journal_artifact_hash, Hash::new(&summary_bytes) ); Ok(()) }) });
 }

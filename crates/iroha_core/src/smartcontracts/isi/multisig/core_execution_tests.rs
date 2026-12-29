@@ -276,24 +276,10 @@ fn seed_domain_name_lease(
     owner: &AccountId,
     domain_id: &iroha_data_model::domain::DomainId,
 ) {
-    let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
-    let address =
-        iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
-    let record = iroha_data_model::sns::NameRecordV1::new(
-        selector.clone(),
-        owner.clone(),
-        vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-        0,
-        0,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        Metadata::default(),
-    );
-    world.smart_contract_state_mut_for_testing().insert(
-        crate::sns::record_storage_key(&selector),
-        norito::codec::Encode::encode(&record),
-    );
+    let (key, value) = domain_name_lease_entry(owner, domain_id);
+    world
+        .smart_contract_state_mut_for_testing()
+        .insert(key, value);
 }
 
 fn seed_domain_name_lease_tx(
@@ -301,24 +287,11 @@ fn seed_domain_name_lease_tx(
     owner: &AccountId,
     domain_id: &iroha_data_model::domain::DomainId,
 ) {
-    let selector = crate::sns::selector_for_domain(domain_id).expect("selector");
-    let address =
-        iroha_data_model::account::AccountAddress::from_account_id(owner).expect("address");
-    let record = iroha_data_model::sns::NameRecordV1::new(
-        selector.clone(),
-        owner.clone(),
-        vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-        0,
-        0,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        Metadata::default(),
-    );
-    state_transaction.world.smart_contract_state.insert(
-        crate::sns::record_storage_key(&selector),
-        norito::codec::Encode::encode(&record),
-    );
+    let (key, value) = domain_name_lease_entry(owner, domain_id);
+    state_transaction
+        .world
+        .smart_contract_state
+        .insert(key, value);
 }
 
 fn durable_int_value(bytes: &[u8]) -> i64 {
@@ -392,16 +365,8 @@ fn register_domain_with_name_lease(
 
 #[test]
 fn initial_executor_runs_multisig_flow() {
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = LiveQueryStore::start_test();
-    let state = State::new_with_chain(
-        World::new(),
-        kura,
-        query_handle,
-        ChainId::from("multisig-test-chain"),
-    );
-    let block_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(block_header);
+    let state = blank_multisig_state("multisig-test-chain");
+    let mut block = test_block(&state, 1, 0);
     let mut state_transaction = block.transaction();
     let domain_id: iroha_data_model::domain::DomainId =
         DomainId::try_new("acme", "universal").unwrap();
@@ -411,33 +376,21 @@ fn initial_executor_runs_multisig_flow() {
     let signer1_id = new_account_id(&signer1);
     let signer2_id = new_account_id(&signer2);
 
-    register_domain_with_name_lease(
+    register_domain_accounts(
         &mut state_transaction,
         &signer1_id,
         &domain_id,
-        "domain registration",
+        TestDomainRegistration::WithNameLease,
+        &[
+            (&signer1_id, "register signer1"),
+            (&signer2_id, "register signer2"),
+        ],
     );
 
-    register_account_in_domain(
-        &mut state_transaction,
-        &signer1_id,
-        &domain_id,
-        &signer1_id,
-        "register signer1",
+    let spec = test_multisig_spec(
+        BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+        2,
     );
-    register_account_in_domain(
-        &mut state_transaction,
-        &signer1_id,
-        &domain_id,
-        &signer2_id,
-        "register signer2",
-    );
-
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-        quorum: NonZeroU16::new(2).unwrap(),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    };
     let multisig_account_key = checked_keypair();
     let multisig_id = new_account_id(&multisig_account_key);
     let register =

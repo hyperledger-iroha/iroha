@@ -42,36 +42,4 @@ fn reputation_auth_test_guard() -> impl Drop {
     )
 }
 
-#[test]
-fn sorafs_control_auth_helpers_reject_foreign_exact_network() {
-    let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
-        crate::app_auth::CanonicalRequestAuthConfig::default(),
-    );
-    let method = Method::GET;
-    let uri = Uri::from_static("/v1/sorafs/reputation/latest");
-    let (state, headers) = crate::tests_runtime_handlers::foreign_network_signed_app_fixture(
-        &method,
-        &uri,
-        &[],
-        0xD5,
-        0xE5,
-    );
-
-    let reputation = match require_reputation_canonical_auth(&state, &headers, &method, &uri, &[]) {
-        Ok(()) => panic!("foreign-network reputation auth must fail closed"),
-        Err(response) => response,
-    };
-    assert_eq!(reputation.status(), StatusCode::UNAUTHORIZED);
-
-    for response in [
-        require_moderation_request_auth(&state, &headers, &method, &uri, &[], None),
-        require_appeal_finance_request_auth(&state, &headers, &method, &uri, &[]),
-        require_transparency_source_request_auth(&state, &headers, &method, &uri, &[]),
-    ] {
-        let response = match response {
-            Ok(_) => panic!("foreign-network SoraFS control auth must fail closed"),
-            Err(response) => response,
-        };
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-}
+sorafs_api_logical_case!(#[test] sync sorafs_api_case_0053, "sorafs_control_auth_helpers_reject_foreign_exact_network", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "71c5a2df8e66951e15117c64e73f16e23bdde6f39e1e40a2abd5b1ec90ee767b", "8c25260d7b61f22074347f04d87d0cc62fd595cf83c1edad803ef4debd558eef", 2 => { let _guard = crate::tests_runtime_handlers::app_auth_test_guard( crate::app_auth::CanonicalRequestAuthConfig::default(), ); let method = Method::GET; let uri = Uri::from_static("/v1/sorafs/reputation/latest"); let (state, headers) = crate::tests_runtime_handlers::foreign_network_signed_app_fixture( &method, &uri, &[], 0xD5, 0xE5, ); let reputation = match require_reputation_canonical_auth(&state, &headers, &method, &uri, &[]) { Ok(()) => panic!("foreign-network reputation auth must fail closed"), Err(response) => response, }; assert_eq!(reputation.status(), StatusCode::UNAUTHORIZED); for response in [ require_moderation_request_auth(&state, &headers, &method, &uri, &[], None), require_appeal_finance_request_auth(&state, &headers, &method, &uri, &[]), require_transparency_source_request_auth(&state, &headers, &method, &uri, &[]), ] { let response = match response { Ok(_) => panic!("foreign-network SoraFS control auth must fail closed"), Err(response) => response, }; assert_eq!(response.status(), StatusCode::UNAUTHORIZED); } });

@@ -1,3 +1,16 @@
+#[cfg(test)]
+macro_rules! attestation_journal_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{
     collections::VecDeque,
     sync::{
@@ -60,16 +73,8 @@ fn production_checkpoint_encoding_ignores_ambient_norito_flags() {
         norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
     let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
 
-    assert_eq!(
-        encode_checkpoint(&checkpoint, policy)
-            .expect("ambient flags cannot change production checkpoint bytes"),
-        expected_bytes
-    );
-    assert_eq!(
-        checkpoint_future_reserve_bytes(&checkpoint)
-            .expect("ambient flags cannot change production reserve sizing"),
-        expected_reserve
-    );
+    attestation_journal_exact_check!(eq => encode_checkpoint(&checkpoint, policy) .expect("ambient flags cannot change production checkpoint bytes"), expected_bytes);
+    attestation_journal_exact_check!(eq => checkpoint_future_reserve_bytes(&checkpoint) .expect("ambient flags cannot change production reserve sizing"), expected_reserve);
 }
 
 #[derive(Debug)]
@@ -718,23 +723,10 @@ async fn prepare_handoff_claim(
 #[test]
 fn journal_policy_defaults_and_hard_limits_share_config_bounds() {
     let defaults = MusubiProviderAttestationJournalPolicyV1::default();
-    assert_eq!(
-        defaults.max_entries,
-        provider_attestation_journal_defaults::MAX_ENTRIES
-    );
-    assert_eq!(
-        defaults.checkpoint_max_bytes,
-        usize::try_from(provider_attestation_journal_defaults::CHECKPOINT_MAX_BYTES.0)
-            .expect("default checkpoint bound fits usize")
-    );
-    assert!(
-        provider_attestation_journal_defaults::SINGLE_ACTIVE_ENTRY_RESERVE_BYTES_V1
-            <= provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES
-    );
-    assert!(
-        provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES
-            <= defaults.checkpoint_max_bytes
-    );
+    attestation_journal_exact_check!(eq => defaults.max_entries, provider_attestation_journal_defaults::MAX_ENTRIES);
+    attestation_journal_exact_check!(eq => defaults.checkpoint_max_bytes, usize::try_from(provider_attestation_journal_defaults::CHECKPOINT_MAX_BYTES.0) .expect("default checkpoint bound fits usize"));
+    attestation_journal_exact_check!(bool => provider_attestation_journal_defaults::SINGLE_ACTIVE_ENTRY_RESERVE_BYTES_V1 <= provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES);
+    attestation_journal_exact_check!(bool => provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES <= defaults.checkpoint_max_bytes);
     defaults.validate().expect("shared defaults are valid");
     let mut exact_minimum = defaults;
     exact_minimum.checkpoint_max_bytes =
@@ -772,10 +764,7 @@ fn journal_policy_defaults_and_hard_limits_share_config_bounds() {
     for mutate in mutations {
         let mut policy = defaults;
         mutate(&mut policy);
-        assert_eq!(
-            policy.validate(),
-            Err(MusubiProviderAttestationJournalErrorV1::InvalidPolicy)
-        );
+        attestation_journal_exact_check!(eq => policy.validate(), Err(MusubiProviderAttestationJournalErrorV1::InvalidPolicy));
     }
 }
 
@@ -788,11 +777,7 @@ fn journal_policy_digest_is_stable_and_commits_every_bound() {
         0xde, 0xab,
     ];
     assert_eq!(policy.digest().expect("valid policy digest"), expected);
-    assert_eq!(
-        policy.digest().expect("repeat policy digest"),
-        expected,
-        "the same fixed-width policy must hash deterministically"
-    );
+    attestation_journal_exact_check!(eq => policy.digest().expect("repeat policy digest"), expected, "the same fixed-width policy must hash deterministically");
 
     let mutations: [fn(&mut MusubiProviderAttestationJournalPolicyV1); 8] = [
         |value| value.max_entries += 1,
@@ -807,11 +792,7 @@ fn journal_policy_digest_is_stable_and_commits_every_bound() {
     for mutate in mutations {
         let mut changed = policy;
         mutate(&mut changed);
-        assert_ne!(
-            changed.digest().expect("changed policy remains valid"),
-            expected,
-            "each policy field must affect the deployment commitment"
-        );
+        attestation_journal_exact_check!(ne => changed.digest().expect("changed policy remains valid"), expected, "each policy field must affect the deployment commitment");
     }
 }
 
@@ -857,31 +838,13 @@ fn checkpoint_writer_roundtrips_private_receipt_and_rejects_byte_budget() {
     let snapshot =
         MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(bytes.clone())
             .expect("checkpoint snapshot");
-    assert_eq!(
-        decode_checkpoint(&snapshot, policy).expect("bounded canonical decode"),
-        checkpoint
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&snapshot, policy).expect("bounded canonical decode"), checkpoint);
     let binding = &fixture.request.payload().binding;
-    assert_eq!(
-        validate_musubi_provider_attestation_journal_checkpoint_metadata_v1(
-            &bytes,
-            policy,
-            &binding.network_id,
-            binding.provider_id,
-        )
-        .expect("sealed-head metadata projection"),
-        (
-            checkpoint.checkpoint_sequence,
-            checkpoint.last_observed_unix_ms
-        )
-    );
+    attestation_journal_exact_check!(eq => validate_musubi_provider_attestation_journal_checkpoint_metadata_v1( &bytes, policy, &binding.network_id, binding.provider_id, ) .expect("sealed-head metadata projection"), ( checkpoint.checkpoint_sequence, checkpoint.last_observed_unix_ms ));
 
     let mut too_small = policy;
     too_small.checkpoint_max_bytes = bytes.len() - 1;
-    assert_eq!(
-        encode_checkpoint(&checkpoint, too_small),
-        Err(MusubiProviderAttestationJournalErrorV1::CapacityExceeded)
-    );
+    attestation_journal_exact_check!(eq => encode_checkpoint(&checkpoint, too_small), Err(MusubiProviderAttestationJournalErrorV1::CapacityExceeded));
 }
 
 #[test]
@@ -894,10 +857,7 @@ fn corrupt_checkpoint_rejects_unmarked_network_identity() {
     let bytes = norito::to_bytes(&checkpoint).expect("encode deliberately corrupt checkpoint");
     let snapshot = MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(bytes)
         .expect("content-address corrupt bytes");
-    assert_eq!(
-        decode_checkpoint(&snapshot, test_policy()),
-        Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint)
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&snapshot, test_policy()), Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint));
 
     let impossible_deadline_fixture = fixture(0x15, 0x16);
     let mut impossible_deadline = awaiting_checkpoint(&impossible_deadline_fixture);
@@ -913,10 +873,7 @@ fn corrupt_checkpoint_rejects_unmarked_network_identity() {
         norito::to_bytes(&impossible_deadline).expect("encode checkpoint with impossible deadline");
     let snapshot = MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(bytes)
         .expect("content-address impossible deadline");
-    assert_eq!(
-        decode_checkpoint(&snapshot, test_policy()),
-        Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint)
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&snapshot, test_policy()), Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint));
 
     let mut impossible_history = impossible_deadline;
     impossible_history.checkpoint_sequence = 1;
@@ -929,10 +886,7 @@ fn corrupt_checkpoint_rejects_unmarked_network_identity() {
         norito::to_bytes(&impossible_history).expect("encode impossible history checkpoint");
     let snapshot = MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(bytes)
         .expect("content-address impossible history");
-    assert_eq!(
-        decode_checkpoint(&snapshot, test_policy()),
-        Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint)
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&snapshot, test_policy()), Err(MusubiProviderAttestationJournalErrorV1::CorruptCheckpoint));
 }
 
 #[tokio::test]
@@ -940,25 +894,10 @@ async fn abstract_store_exact_replay_is_idempotent_before_predecessor_check() {
     let store = MemoryJournalStore::default();
     let replacement = vec![0x11, 0x22, 0x33];
     let revision = musubi_provider_attestation_journal_checkpoint_revision_v1(&replacement);
-    assert_eq!(
-        store.compare_and_swap(None, replacement.clone()).await,
-        Ok(MusubiProviderAttestationJournalCasOutcomeV1::Stored { revision })
-    );
-    assert_eq!(
-        store
-            .compare_and_swap(Some([0xA5; 32]), replacement.clone())
-            .await,
-        Ok(MusubiProviderAttestationJournalCasOutcomeV1::Stored { revision })
-    );
-    assert_eq!(
-        store.compare_and_swap(Some([0xA5; 32]), vec![0x44]).await,
-        Ok(MusubiProviderAttestationJournalCasOutcomeV1::Conflict)
-    );
-    assert_eq!(
-        store.load().await.expect("load exact replay winner"),
-        MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(replacement)
-            .expect("valid memory checkpoint")
-    );
+    attestation_journal_exact_check!(eq => store.compare_and_swap(None, replacement.clone()).await, Ok(MusubiProviderAttestationJournalCasOutcomeV1::Stored { revision }));
+    attestation_journal_exact_check!(eq => store .compare_and_swap(Some([0xA5; 32]), replacement.clone()) .await, Ok(MusubiProviderAttestationJournalCasOutcomeV1::Stored { revision }));
+    attestation_journal_exact_check!(eq => store.compare_and_swap(Some([0xA5; 32]), vec![0x44]).await, Ok(MusubiProviderAttestationJournalCasOutcomeV1::Conflict));
+    attestation_journal_exact_check!(eq => store.load().await.expect("load exact replay winner"), MusubiProviderAttestationJournalStoreSnapshotV1::from_checkpoint_bytes(replacement) .expect("valid memory checkpoint"));
 }
 
 #[tokio::test]
@@ -971,17 +910,8 @@ async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
         .enqueue(&initial_fixture.request)
         .await
         .expect("insert intent");
-    assert!(matches!(
-        inserted,
-        MusubiProviderAttestationEnqueueOutcomeV1::Inserted { .. }
-    ));
-    assert!(matches!(
-        journal
-            .enqueue(&initial_fixture.request)
-            .await
-            .expect("replay intent"),
-        MusubiProviderAttestationEnqueueOutcomeV1::Existing { .. }
-    ));
+    attestation_journal_exact_check!(bool => matches!( inserted, MusubiProviderAttestationEnqueueOutcomeV1::Inserted { .. } ));
+    attestation_journal_exact_check!(bool => matches!( journal .enqueue(&initial_fixture.request) .await .expect("replay intent"), MusubiProviderAttestationEnqueueOutcomeV1::Existing { .. } ));
 
     let later_request = ProviderIngestMusubiAttestationApprovalRequestV1::test_fixture(
         initial_fixture.request.payload().clone(),
@@ -993,13 +923,7 @@ async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
         initial_fixture.request.signer_policy(),
     )
     .expect("later finalized request");
-    assert!(matches!(
-        journal
-            .enqueue(&later_request)
-            .await
-            .expect("later cursor resumes exact intent"),
-        MusubiProviderAttestationEnqueueOutcomeV1::Existing { .. }
-    ));
+    attestation_journal_exact_check!(bool => matches!( journal .enqueue(&later_request) .await .expect("later cursor resumes exact intent"), MusubiProviderAttestationEnqueueOutcomeV1::Existing { .. } ));
 
     let lower_request = ProviderIngestMusubiAttestationApprovalRequestV1::test_fixture(
         initial_fixture.request.payload().clone(),
@@ -1011,10 +935,7 @@ async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
         initial_fixture.request.signer_policy(),
     )
     .expect("lower but structurally valid cursor");
-    assert_eq!(
-        journal.enqueue(&lower_request).await,
-        Err(MusubiProviderAttestationJournalErrorV1::IntentConflict)
-    );
+    attestation_journal_exact_check!(eq => journal.enqueue(&lower_request).await, Err(MusubiProviderAttestationJournalErrorV1::IntentConflict));
 
     let forked_request = ProviderIngestMusubiAttestationApprovalRequestV1::test_fixture(
         initial_fixture.request.payload().clone(),
@@ -1026,16 +947,10 @@ async fn exact_enqueue_replays_and_same_key_substitution_conflicts() {
         initial_fixture.request.signer_policy(),
     )
     .expect("same-height fork is structurally valid above the completion anchor");
-    assert_eq!(
-        journal.enqueue(&forked_request).await,
-        Err(MusubiProviderAttestationJournalErrorV1::IntentConflict)
-    );
+    attestation_journal_exact_check!(eq => journal.enqueue(&forked_request).await, Err(MusubiProviderAttestationJournalErrorV1::IntentConflict));
 
     let conflicting = fixture(0x41, 0x43);
-    assert_eq!(
-        journal.enqueue(&conflicting.request).await,
-        Err(MusubiProviderAttestationJournalErrorV1::IntentConflict)
-    );
+    attestation_journal_exact_check!(eq => journal.enqueue(&conflicting.request).await, Err(MusubiProviderAttestationJournalErrorV1::IntentConflict));
 }
 
 #[tokio::test]
@@ -1054,19 +969,9 @@ async fn pre_enqueue_probe_checks_retained_key_before_inventory() {
     *inventory.readiness_error.lock().expect("readiness lock") =
         Some(MusubiProviderAttestationInventoryRuntimeErrorV1::Unavailable);
 
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&retained.request, &inventory)
-            .await,
-        Ok(MusubiProviderAttestationPreEnqueueProbeV1::RetainedExact)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&retained.request, &inventory) .await, Ok(MusubiProviderAttestationPreEnqueueProbeV1::RetainedExact));
     let conflicting = fixture(0x42, 0x53);
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&conflicting.request, &inventory)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::IntentConflict)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&conflicting.request, &inventory) .await, Err(MusubiProviderAttestationJournalErrorV1::IntentConflict));
     assert_eq!(inventory.runtime_handle_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.qualification_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 0);
@@ -1085,12 +990,7 @@ async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
     let fixture = fixture(0x43, 0x54);
     let inventory = MemoryInventory::default();
 
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Ok(MusubiProviderAttestationPreEnqueueProbeV1::Absent)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Ok(MusubiProviderAttestationPreEnqueueProbeV1::Absent));
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 1);
 
@@ -1101,12 +1001,7 @@ async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
         .lock()
         .expect("inventory entries lock")
         .push((exact_item, 7));
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Ok(MusubiProviderAttestationPreEnqueueProbeV1::InventoryExact)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Ok(MusubiProviderAttestationPreEnqueueProbeV1::InventoryExact));
 
     let mut substituted_payload = fixture.request.payload().clone();
     substituted_payload.binding.bundle_digest = MusubiContentDigestV1::new([0xD4; 32]);
@@ -1127,12 +1022,7 @@ async fn pre_enqueue_probe_suppresses_only_an_exact_inventory_payload() {
     entries.clear();
     entries.push((substituted_item, 8));
     drop(entries);
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 6);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 3);
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
@@ -1150,19 +1040,9 @@ async fn pre_enqueue_probe_bounds_inventory_readback_and_preserves_absence() {
     let inventory = MemoryInventory::default();
     inventory.get_delay_ms.store(10, Ordering::SeqCst);
 
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable));
     inventory.get_delay_ms.store(0, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Ok(MusubiProviderAttestationPreEnqueueProbeV1::Absent)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Ok(MusubiProviderAttestationPreEnqueueProbeV1::Absent));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.inventory_calls.load(Ordering::SeqCst), 0);
 }
@@ -1187,12 +1067,7 @@ async fn pre_enqueue_probe_rejects_inventory_qualification_drift_after_get() {
         .drift_qualification_after_get
         .store(true, Ordering::SeqCst);
 
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&fixture.request, &inventory)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&fixture.request, &inventory) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
@@ -1228,16 +1103,7 @@ async fn expired_reclaim_fences_the_stale_approval_claim() {
         .expect("reclaim")
         .expect("expired work is reclaimable");
     assert!(second.generation() > first.generation());
-    assert_eq!(
-        journal
-            .record_approval_failure(
-                &first,
-                first.lease_expires_at_ms(),
-                MusubiProviderAttestationFailureClassV1::Retryable,
-            )
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::StaleClaim)
-    );
+    attestation_journal_exact_check!(eq => journal .record_approval_failure( &first, first.lease_expires_at_ms(), MusubiProviderAttestationFailureClassV1::Retryable, ) .await, Err(MusubiProviderAttestationJournalErrorV1::StaleClaim));
 }
 
 #[tokio::test]
@@ -1263,18 +1129,8 @@ async fn durable_unix_floor_rejects_backward_clock_after_restart() {
 
     let restarted =
         MusubiProviderAttestationJournalV1::new(store, test_policy()).expect("restart journal");
-    assert_eq!(
-        restarted.ready_approval_page(99, None, 1).await,
-        Err(MusubiProviderAttestationJournalErrorV1::ClockRollback)
-    );
-    assert_eq!(
-        restarted
-            .ready_approval_page(110, None, 1)
-            .await
-            .expect("expired lease is discoverable")[0]
-            .approval_id(),
-        id
-    );
+    attestation_journal_exact_check!(eq => restarted.ready_approval_page(99, None, 1).await, Err(MusubiProviderAttestationJournalErrorV1::ClockRollback));
+    attestation_journal_exact_check!(eq => restarted .ready_approval_page(110, None, 1) .await .expect("expired lease is discoverable")[0] .approval_id(), id);
 }
 
 #[tokio::test]
@@ -1291,16 +1147,7 @@ async fn approved_state_survives_restart_and_hands_off_idempotently() {
     drop(journal);
     let journal = MusubiProviderAttestationJournalV1::new(store.clone(), test_policy())
         .expect("restart before approval");
-    assert_eq!(
-        journal
-            .ready_approval_page(100, None, MUSUBI_PROVIDER_ATTESTATION_READY_PAGE_MAX_V1,)
-            .await
-            .expect("discover approval after restart")
-            .into_iter()
-            .map(MusubiProviderAttestationJournalScanKeyV1::approval_id)
-            .collect::<Vec<_>>(),
-        vec![id],
-    );
+    attestation_journal_exact_check!(eq => journal .ready_approval_page(100, None, MUSUBI_PROVIDER_ATTESTATION_READY_PAGE_MAX_V1,) .await .expect("discover approval after restart") .into_iter() .map(MusubiProviderAttestationJournalScanKeyV1::approval_id) .collect::<Vec<_>>(), vec![id],);
     let approval_claim = journal
         .claim_approval(
             id,
@@ -1326,16 +1173,7 @@ async fn approved_state_survives_restart_and_hands_off_idempotently() {
 
     let restarted =
         MusubiProviderAttestationJournalV1::new(store, test_policy()).expect("restart journal");
-    assert_eq!(
-        restarted
-            .ready_handoff_page(200, None, MUSUBI_PROVIDER_ATTESTATION_READY_PAGE_MAX_V1,)
-            .await
-            .expect("discover handoff after restart")
-            .into_iter()
-            .map(MusubiProviderAttestationJournalScanKeyV1::approval_id)
-            .collect::<Vec<_>>(),
-        vec![id],
-    );
+    attestation_journal_exact_check!(eq => restarted .ready_handoff_page(200, None, MUSUBI_PROVIDER_ATTESTATION_READY_PAGE_MAX_V1,) .await .expect("discover handoff after restart") .into_iter() .map(MusubiProviderAttestationJournalScanKeyV1::approval_id) .collect::<Vec<_>>(), vec![id],);
     let handoff = restarted
         .claim_handoff(
             id,
@@ -1356,32 +1194,11 @@ async fn approved_state_survives_restart_and_hands_off_idempotently() {
         inventory.qualification_calls.load(Ordering::SeqCst),
         inventory.readiness_calls.load(Ordering::SeqCst),
     );
-    assert_eq!(
-        restarted
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(202))
-            .await,
-        Ok(MusubiProviderAttestationDeliveryOutcomeV1::Existing)
-    );
+    attestation_journal_exact_check!(eq => restarted .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(202)) .await, Ok(MusubiProviderAttestationDeliveryOutcomeV1::Existing));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        (
-            inventory.runtime_handle_calls.load(Ordering::SeqCst),
-            inventory.qualification_calls.load(Ordering::SeqCst),
-            inventory.readiness_calls.load(Ordering::SeqCst),
-        ),
-        runtime_calls_after_delivery,
-        "an already-delivered preflight must not call the inventory runtime"
-    );
-    assert_eq!(
-        restarted
-            .status(id)
-            .await
-            .expect("read status")
-            .expect("retained status")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::Delivered
-    );
+    attestation_journal_exact_check!(eq => ( inventory.runtime_handle_calls.load(Ordering::SeqCst), inventory.qualification_calls.load(Ordering::SeqCst), inventory.readiness_calls.load(Ordering::SeqCst), ), runtime_calls_after_delivery, "an already-delivered preflight must not call the inventory runtime");
+    attestation_journal_exact_check!(eq => restarted .status(id) .await .expect("read status") .expect("retained status") .stage, MusubiProviderAttestationJournalStageV1::Delivered);
 }
 
 #[tokio::test]
@@ -1412,26 +1229,12 @@ async fn external_effect_completion_time_is_sealed_before_journal_commit_and_res
         .expect("persist signer result at second sealed sample");
     assert_eq!(clock.sealed_floor(), 104);
     let after_approval = store.load().await.expect("load approval checkpoint");
-    assert_eq!(
-        decode_checkpoint(&after_approval, test_policy())
-            .expect("decode approval checkpoint")
-            .last_observed_unix_ms,
-        clock.sealed_floor(),
-        "journal floor must equal, never exceed, the external seal"
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&after_approval, test_policy()) .expect("decode approval checkpoint") .last_observed_unix_ms, clock.sealed_floor(), "journal floor must equal, never exceed, the external seal");
 
     drop(journal);
     let restarted = MusubiProviderAttestationJournalV1::new(store.clone(), test_policy())
         .expect("restart after approval");
-    assert_eq!(
-        restarted
-            .ready_handoff_page(104, None, 1)
-            .await
-            .expect("restart accepts the sealed approval floor")
-            .first()
-            .map(|key| key.approval_id()),
-        Some(id)
-    );
+    attestation_journal_exact_check!(eq => restarted .ready_handoff_page(104, None, 1) .await .expect("restart accepts the sealed approval floor") .first() .map(|key| key.approval_id()), Some(id));
     let handoff = restarted
         .claim_handoff(
             id,
@@ -1447,26 +1250,12 @@ async fn external_effect_completion_time_is_sealed_before_journal_commit_and_res
         .expect("persist inventory result at second sealed sample");
     assert_eq!(clock.sealed_floor(), 107);
     let after_handoff = store.load().await.expect("load handoff checkpoint");
-    assert_eq!(
-        decode_checkpoint(&after_handoff, test_policy())
-            .expect("decode handoff checkpoint")
-            .last_observed_unix_ms,
-        clock.sealed_floor(),
-        "delivered journal floor must remain covered by the external seal"
-    );
+    attestation_journal_exact_check!(eq => decode_checkpoint(&after_handoff, test_policy()) .expect("decode handoff checkpoint") .last_observed_unix_ms, clock.sealed_floor(), "delivered journal floor must remain covered by the external seal");
 
     drop(restarted);
     let restarted = MusubiProviderAttestationJournalV1::new(store, test_policy())
         .expect("restart after handoff");
-    assert_eq!(
-        restarted
-            .status(id)
-            .await
-            .expect("read restarted status")
-            .expect("retained entry")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::Delivered
-    );
+    attestation_journal_exact_check!(eq => restarted .status(id) .await .expect("read restarted status") .expect("retained entry") .stage, MusubiProviderAttestationJournalStageV1::Delivered);
 }
 
 #[tokio::test]
@@ -1520,10 +1309,7 @@ async fn handoff_dead_letter_retains_evidence_and_requeues_after_restart() {
         .await
         .expect("status")
         .expect("dead letter retained");
-    assert_eq!(
-        status.stage,
-        MusubiProviderAttestationJournalStageV1::DeadLetter
-    );
+    attestation_journal_exact_check!(eq => status.stage, MusubiProviderAttestationJournalStageV1::DeadLetter);
     assert!(status.dead_letter_has_approved_attestation);
     assert_eq!(status.dead_letter_attempts, Some(1));
     assert_eq!(status.dead_lettered_at_unix_ms, Some(104));
@@ -1532,21 +1318,8 @@ async fn handoff_dead_letter_retains_evidence_and_requeues_after_restart() {
         .await
         .expect("rediscover dead letter");
     assert_eq!(dead_page[0].approval_id(), id);
-    assert_eq!(
-        restarted
-            .requeue_dead_letter(id, status.generation, 105)
-            .await
-            .expect("requeue retained evidence"),
-        MusubiProviderAttestationJournalStageV1::ApprovedPendingHandoff
-    );
-    assert_eq!(
-        restarted
-            .ready_handoff_page(105, None, 1)
-            .await
-            .expect("handoff ready again")[0]
-            .approval_id(),
-        id
-    );
+    attestation_journal_exact_check!(eq => restarted .requeue_dead_letter(id, status.generation, 105) .await .expect("requeue retained evidence"), MusubiProviderAttestationJournalStageV1::ApprovedPendingHandoff);
+    attestation_journal_exact_check!(eq => restarted .ready_handoff_page(105, None, 1) .await .expect("handoff ready again")[0] .approval_id(), id);
     let repaired_claim = restarted
         .claim_handoff(
             id,
@@ -1608,12 +1381,7 @@ async fn stale_or_mismatched_claims_cause_no_external_calls() {
         .await
         .expect("return work to retry");
     let signer = FakeApprovalSigner::new(&primary_fixture);
-    assert_eq!(
-        journal
-            .approve_claim_with_signer(&stale, &primary_fixture.request, &signer, &clock_at(102),)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::StaleClaim)
-    );
+    attestation_journal_exact_check!(eq => journal .approve_claim_with_signer(&stale, &primary_fixture.request, &signer, &clock_at(102),) .await, Err(MusubiProviderAttestationJournalErrorV1::StaleClaim));
     assert_eq!(signer.approve_calls.load(Ordering::SeqCst), 0);
 
     let current = journal
@@ -1626,12 +1394,7 @@ async fn stale_or_mismatched_claims_cause_no_external_calls() {
         .expect("reclaim")
         .expect("approval ready");
     let unrelated = fixture(0x49, 0x59);
-    assert_eq!(
-        journal
-            .approve_claim_with_signer(&current, &unrelated.request, &signer, &clock_at(107))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InvalidAttestation)
-    );
+    attestation_journal_exact_check!(eq => journal .approve_claim_with_signer(&current, &unrelated.request, &signer, &clock_at(107)) .await, Err(MusubiProviderAttestationJournalErrorV1::InvalidAttestation));
     assert_eq!(signer.approve_calls.load(Ordering::SeqCst), 0);
 
     journal
@@ -1656,12 +1419,7 @@ async fn stale_or_mismatched_claims_cause_no_external_calls() {
         .await
         .expect("return handoff to retry");
     let inventory = MemoryInventory::default();
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(111))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::StaleClaim)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(111)) .await, Err(MusubiProviderAttestationJournalErrorV1::StaleClaim));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.runtime_handle_calls.load(Ordering::SeqCst), 0);
@@ -1693,26 +1451,8 @@ async fn shared_deadline_prevents_late_external_results_from_becoming_durable() 
         .expect("approval work");
     let delayed_signer = FakeApprovalSigner::new(&fixture);
     delayed_signer.delay_ms.store(10, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .approve_claim_with_signer(
-                &approval,
-                &fixture.request,
-                &delayed_signer,
-                &clock_at(101),
-            )
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::SignerUnavailable)
-    );
-    assert_eq!(
-        journal
-            .status(id)
-            .await
-            .expect("status")
-            .expect("claim retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::ApprovalClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .approve_claim_with_signer( &approval, &fixture.request, &delayed_signer, &clock_at(101), ) .await, Err(MusubiProviderAttestationJournalErrorV1::SignerUnavailable));
+    attestation_journal_exact_check!(eq => journal .status(id) .await .expect("status") .expect("claim retained") .stage, MusubiProviderAttestationJournalStageV1::ApprovalClaimed);
 
     let signer = FakeApprovalSigner::new(&fixture);
     journal
@@ -1730,21 +1470,8 @@ async fn shared_deadline_prevents_late_external_results_from_becoming_durable() 
         .expect("handoff work");
     let delayed_inventory = MemoryInventory::default();
     delayed_inventory.delay_ms.store(10, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &delayed_inventory, &clock_at(109))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable)
-    );
-    assert_eq!(
-        journal
-            .status(id)
-            .await
-            .expect("status")
-            .expect("handoff claim retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &delayed_inventory, &clock_at(109)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable));
+    attestation_journal_exact_check!(eq => journal .status(id) .await .expect("status") .expect("handoff claim retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
 }
 
 #[tokio::test]
@@ -1771,26 +1498,8 @@ async fn post_effect_clock_timeout_is_classified_as_clock_unavailable() {
         .expect("approval work");
     let signer = FakeApprovalSigner::new(&fixture);
     let delayed_approval_clock = DelayedSecondJournalTime::new(101, 102, 20);
-    assert_eq!(
-        journal
-            .approve_claim_with_signer(
-                &approval,
-                &fixture.request,
-                &signer,
-                &delayed_approval_clock,
-            )
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::ClockUnavailable)
-    );
-    assert_eq!(
-        journal
-            .status(id)
-            .await
-            .expect("status")
-            .expect("approval claim retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::ApprovalClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .approve_claim_with_signer( &approval, &fixture.request, &signer, &delayed_approval_clock, ) .await, Err(MusubiProviderAttestationJournalErrorV1::ClockUnavailable));
+    attestation_journal_exact_check!(eq => journal .status(id) .await .expect("status") .expect("approval claim retained") .stage, MusubiProviderAttestationJournalStageV1::ApprovalClaimed);
 
     journal
         .approve_claim_with_signer(&approval, &fixture.request, &signer, &clock_at(106))
@@ -1807,21 +1516,8 @@ async fn post_effect_clock_timeout_is_classified_as_clock_unavailable() {
         .expect("handoff work");
     let inventory = MemoryInventory::default();
     let delayed_handoff_clock = DelayedSecondJournalTime::new(109, 110, 20);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &delayed_handoff_clock)
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::ClockUnavailable)
-    );
-    assert_eq!(
-        journal
-            .status(id)
-            .await
-            .expect("status")
-            .expect("handoff claim retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &delayed_handoff_clock) .await, Err(MusubiProviderAttestationJournalErrorV1::ClockUnavailable));
+    attestation_journal_exact_check!(eq => journal .status(id) .await .expect("status") .expect("handoff claim retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
 }
 
 #[tokio::test]
@@ -1909,38 +1605,10 @@ async fn capacity_prunes_only_oldest_delivered_entry() {
         .expect("delivered tombstone makes room")
         .approval_id();
 
-    assert!(
-        journal
-            .status(delivered_id)
-            .await
-            .expect("status")
-            .is_none()
-    );
-    assert_eq!(
-        journal
-            .status(dead_id)
-            .await
-            .expect("dead status")
-            .expect("dead letter retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::DeadLetter
-    );
-    assert_eq!(
-        journal
-            .status(active_id)
-            .await
-            .expect("active status")
-            .expect("active entry retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::AwaitingApproval
-    );
-    assert!(
-        journal
-            .status(replacement_id)
-            .await
-            .expect("replacement status")
-            .is_some()
-    );
+    attestation_journal_exact_check!(bool => journal .status(delivered_id) .await .expect("status") .is_none());
+    attestation_journal_exact_check!(eq => journal .status(dead_id) .await .expect("dead status") .expect("dead letter retained") .stage, MusubiProviderAttestationJournalStageV1::DeadLetter);
+    attestation_journal_exact_check!(eq => journal .status(active_id) .await .expect("active status") .expect("active entry retained") .stage, MusubiProviderAttestationJournalStageV1::AwaitingApproval);
+    attestation_journal_exact_check!(bool => journal .status(replacement_id) .await .expect("replacement status") .is_some());
     let inventory = MemoryInventory::default();
     let delivered_item =
         MusubiProviderAttestationInventoryItemV1::new(signed_attestation(&delivered_fixture))
@@ -1950,12 +1618,7 @@ async fn capacity_prunes_only_oldest_delivered_entry() {
         .lock()
         .expect("inventory entries lock")
         .push((delivered_item, 1));
-    assert_eq!(
-        journal
-            .probe_pre_enqueue_with_inventory(&delivered_fixture.request, &inventory)
-            .await,
-        Ok(MusubiProviderAttestationPreEnqueueProbeV1::InventoryExact)
-    );
+    attestation_journal_exact_check!(eq => journal .probe_pre_enqueue_with_inventory(&delivered_fixture.request, &inventory) .await, Ok(MusubiProviderAttestationPreEnqueueProbeV1::InventoryExact));
 }
 
 #[tokio::test]
@@ -1973,14 +1636,8 @@ async fn minimum_capacity_carries_one_entry_through_delivery() {
     accounting_policy.checkpoint_max_bytes = required_capacity;
     encode_checkpoint(&checkpoint, accounting_policy).expect("exact future reserve fits");
     accounting_policy.checkpoint_max_bytes = required_capacity - 1;
-    assert_eq!(
-        encode_checkpoint(&checkpoint, accounting_policy),
-        Err(MusubiProviderAttestationJournalErrorV1::CapacityExceeded)
-    );
-    assert!(
-        required_capacity <= provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES,
-        "shared minimum must cover one fixture's complete future reserve"
-    );
+    attestation_journal_exact_check!(eq => encode_checkpoint(&checkpoint, accounting_policy), Err(MusubiProviderAttestationJournalErrorV1::CapacityExceeded));
+    attestation_journal_exact_check!(bool => required_capacity <= provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES, "shared minimum must cover one fixture's complete future reserve");
 
     let mut policy = test_policy();
     policy.checkpoint_max_bytes = provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES;
@@ -2019,23 +1676,12 @@ async fn minimum_capacity_carries_one_entry_through_delivery() {
         .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
         .await
         .expect("receipt remains durable at the capacity edge");
-    assert_eq!(
-        journal
-            .status(id)
-            .await
-            .expect("status")
-            .expect("newly delivered target must not be pruned")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::Delivered
-    );
+    attestation_journal_exact_check!(eq => journal .status(id) .await .expect("status") .expect("newly delivered target must not be pruned") .stage, MusubiProviderAttestationJournalStageV1::Delivered);
 
     let mut below_minimum_policy = policy;
     below_minimum_policy.checkpoint_max_bytes =
         provider_attestation_journal_defaults::CHECKPOINT_MIN_BYTES - 1;
-    assert_eq!(
-        below_minimum_policy.validate(),
-        Err(MusubiProviderAttestationJournalErrorV1::InvalidPolicy)
-    );
+    attestation_journal_exact_check!(eq => below_minimum_policy.validate(), Err(MusubiProviderAttestationJournalErrorV1::InvalidPolicy));
 }
 
 #[tokio::test]
@@ -2105,14 +1751,7 @@ async fn dead_letter_scan_pages_every_retained_identity_after_restart() {
     }
     assert_eq!(scanned.len(), ENTRY_COUNT);
     assert!(scanned.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(
-        scanned
-            .iter()
-            .map(|cursor| cursor.approval_id())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        ENTRY_COUNT
-    );
+    attestation_journal_exact_check!(eq => scanned .iter() .map(|cursor| cursor.approval_id()) .collect::<BTreeSet<_>>() .len(), ENTRY_COUNT);
 }
 
 #[tokio::test]
@@ -2127,23 +1766,13 @@ async fn handoff_requires_exact_inventory_item_and_revision_readback() {
     let inventory = MemoryInventory::default();
 
     inventory.omit_readback.store(true, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt));
     inventory.omit_readback.store(false, Ordering::SeqCst);
 
     inventory
         .readback_revision_override
         .store(2, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt));
     inventory
         .readback_revision_override
         .store(0, Ordering::SeqCst);
@@ -2155,44 +1784,18 @@ async fn handoff_requires_exact_inventory_item_and_revision_readback() {
         .readback_item_override
         .lock()
         .expect("readback override lock") = Some(substituted);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InvalidInventoryReceipt));
     *inventory
         .readback_item_override
         .lock()
         .expect("readback override lock") = None;
 
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("handoff retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("handoff retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 3);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 3);
 
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105))
-            .await,
-        Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered)
-    );
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("delivery retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::Delivered
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105)) .await, Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered));
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("delivery retained") .stage, MusubiProviderAttestationJournalStageV1::Delivered);
 }
 
 #[tokio::test]
@@ -2207,44 +1810,18 @@ async fn handoff_recovers_when_put_commits_before_unavailable_response() {
     let inventory = MemoryInventory::default();
     inventory.fail_after_put_once.store(true, Ordering::SeqCst);
 
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("handoff retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("handoff retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
 
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105))
-            .await,
-        Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105)) .await, Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 4);
     assert_eq!(inventory.entries.lock().expect("entries lock").len(), 1);
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("delivery retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::Delivered
-    );
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("delivery retained") .stage, MusubiProviderAttestationJournalStageV1::Delivered);
 }
 
 #[tokio::test]
@@ -2259,28 +1836,10 @@ async fn handoff_readback_timeout_never_marks_delivery_and_retries_exactly() {
     let inventory = MemoryInventory::default();
     inventory.get_delay_ms.store(10, Ordering::SeqCst);
 
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable)
-    );
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("handoff retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable));
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("handoff retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
     inventory.get_delay_ms.store(0, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105))
-            .await,
-        Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105)) .await, Ok(MusubiProviderAttestationDeliveryOutcomeV1::Delivered));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.entries.lock().expect("entries lock").len(), 1);
@@ -2291,33 +1850,15 @@ fn inventory_runtime_binding_rejects_invalid_handles_and_inert_qualification() {
     let qualification = MusubiProviderAttestationInventoryQualificationV1::new(7, [0xC1; 32]);
     assert_eq!(qualification.adapter_revision(), 7);
     assert_eq!(qualification.policy_digest(), [0xC1; 32]);
-    assert_eq!(
-        validate_musubi_provider_attestation_inventory_binding_v1(
-            "inventory://sorafs/musubi/primary",
-            &qualification,
-        ),
-        Ok(())
-    );
+    attestation_journal_exact_check!(eq => validate_musubi_provider_attestation_inventory_binding_v1( "inventory://sorafs/musubi/primary", &qualification, ), Ok(()));
     for handle in ["", "inventory://sorafs/musubi/test"] {
-        assert_eq!(
-            validate_musubi_provider_attestation_inventory_binding_v1(handle, &qualification,),
-            Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidRuntimeHandle)
-        );
+        attestation_journal_exact_check!(eq => validate_musubi_provider_attestation_inventory_binding_v1(handle, &qualification,), Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidRuntimeHandle));
     }
     let mut unsupported = qualification;
     unsupported.version = INVENTORY_RUNTIME_QUALIFICATION_VERSION_V1 + 1;
-    assert_eq!(
-        unsupported.validate(),
-        Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification)
-    );
-    assert_eq!(
-        MusubiProviderAttestationInventoryQualificationV1::new(0, [0xC1; 32]).validate(),
-        Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification)
-    );
-    assert_eq!(
-        MusubiProviderAttestationInventoryQualificationV1::new(1, [0; 32]).validate(),
-        Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification)
-    );
+    attestation_journal_exact_check!(eq => unsupported.validate(), Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification));
+    attestation_journal_exact_check!(eq => MusubiProviderAttestationInventoryQualificationV1::new(0, [0xC1; 32]).validate(), Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification));
+    attestation_journal_exact_check!(eq => MusubiProviderAttestationInventoryQualificationV1::new(1, [0; 32]).validate(), Err(MusubiProviderAttestationInventoryBindingErrorV1::InvalidQualification));
 }
 
 #[tokio::test]
@@ -2334,38 +1875,18 @@ async fn handoff_rejects_unqualified_inventory_without_put_or_readback() {
     inventory
         .invalid_runtime_handle
         .store(true, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     inventory
         .invalid_runtime_handle
         .store(false, Ordering::SeqCst);
     inventory.test_runtime_handle.store(true, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     inventory.test_runtime_handle.store(false, Ordering::SeqCst);
     inventory.adapter_revision.store(0, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     inventory.adapter_revision.store(1, Ordering::SeqCst);
     *inventory.policy_digest.lock().expect("policy digest lock") = [0; 32];
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
 }
@@ -2386,20 +1907,10 @@ async fn handoff_fails_closed_when_inventory_readiness_is_unavailable_or_rejecte
 
     *inventory.readiness_error.lock().expect("readiness lock") =
         Some(MusubiProviderAttestationInventoryRuntimeErrorV1::Unavailable);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryUnavailable));
     *inventory.readiness_error.lock().expect("readiness lock") =
         Some(MusubiProviderAttestationInventoryRuntimeErrorV1::Rejected);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 0);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 0);
 }
@@ -2418,24 +1929,11 @@ async fn handoff_rejects_inventory_identity_or_qualification_drift() {
     inventory
         .drift_handle_after_put
         .store(true, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(104)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 1);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("handoff retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("handoff retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
 
     inventory
         .drift_handle_after_put
@@ -2446,24 +1944,11 @@ async fn handoff_rejects_inventory_identity_or_qualification_drift() {
     inventory
         .drift_qualification_after_put
         .store(true, Ordering::SeqCst);
-    assert_eq!(
-        journal
-            .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105))
-            .await,
-        Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected)
-    );
+    attestation_journal_exact_check!(eq => journal .handoff_claim_with_inventory(&handoff, &inventory, &clock_at(105)) .await, Err(MusubiProviderAttestationJournalErrorV1::InventoryRejected));
     assert_eq!(inventory.put_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.get_calls.load(Ordering::SeqCst), 2);
     assert_eq!(inventory.readiness_calls.load(Ordering::SeqCst), 4);
-    assert_eq!(
-        journal
-            .status(approval_id)
-            .await
-            .expect("status")
-            .expect("handoff retained")
-            .stage,
-        MusubiProviderAttestationJournalStageV1::HandoffClaimed
-    );
+    attestation_journal_exact_check!(eq => journal .status(approval_id) .await .expect("status") .expect("handoff retained") .stage, MusubiProviderAttestationJournalStageV1::HandoffClaimed);
 }
 
 #[tokio::test]
@@ -2474,10 +1959,7 @@ async fn inventory_replays_exact_item_and_rejects_same_key_different_digest() {
     let inventory = MemoryInventory::default();
     let inserted = inventory.put(first.clone()).await.expect("insert item");
     let replayed = inventory.put(first.clone()).await.expect("replay item");
-    assert_eq!(
-        inserted, replayed,
-        "identical replay returns the exact inventory revision"
-    );
+    attestation_journal_exact_check!(eq => inserted, replayed, "identical replay returns the exact inventory revision");
     let readback = inventory
         .get(first.scope(), first.key())
         .await
@@ -2485,10 +1967,7 @@ async fn inventory_replays_exact_item_and_rejects_same_key_different_digest() {
         .expect("item exists");
     assert_eq!(readback.item(), &first);
     assert_eq!(readback.inventory_revision(), inserted);
-    assert_eq!(
-        MusubiProviderAttestationInventoryReadbackV1::try_new(first.clone(), 0),
-        Err(MusubiProviderAttestationInventoryErrorV1::InvalidReceipt)
-    );
+    attestation_journal_exact_check!(eq => MusubiProviderAttestationInventoryReadbackV1::try_new(first.clone(), 0), Err(MusubiProviderAttestationInventoryErrorV1::InvalidReceipt));
     let inserted_receipt = MusubiProviderAttestationInventoryReceiptV1::new(&first, inserted)
         .expect("journal constructs receipt");
     let replayed_receipt = MusubiProviderAttestationInventoryReceiptV1::new(&first, replayed)
@@ -2510,10 +1989,7 @@ async fn inventory_replays_exact_item_and_rejects_same_key_different_digest() {
         .expect("different digest remains structurally valid");
     assert_eq!(first.key(), conflicting.key());
     assert_ne!(first.attestation_digest(), conflicting.attestation_digest());
-    assert_eq!(
-        inventory.put(conflicting).await,
-        Err(MusubiProviderAttestationInventoryErrorV1::Conflict)
-    );
+    attestation_journal_exact_check!(eq => inventory.put(conflicting).await, Err(MusubiProviderAttestationInventoryErrorV1::Conflict));
 }
 
 #[test]
@@ -2531,14 +2007,7 @@ fn inventory_is_canonicalized_by_unique_provider_identity() {
     let inventory =
         MusubiProviderAttestationInventoryV1::new(scope, vec![item_three, item_one, item_two])
             .expect("canonical inventory");
-    assert_eq!(
-        inventory
-            .items()
-            .iter()
-            .map(|item| *item.key().provider_id.as_bytes())
-            .collect::<Vec<_>>(),
-        vec![[0x61; 32], [0x62; 32], [0x63; 32]]
-    );
+    attestation_journal_exact_check!(eq => inventory .items() .iter() .map(|item| *item.key().provider_id.as_bytes()) .collect::<Vec<_>>(), vec![[0x61; 32], [0x62; 32], [0x63; 32]]);
 }
 
 #[tokio::test]
@@ -2553,76 +2022,42 @@ async fn signer_validation_rechecks_eligibility_after_approval() {
         .expect("valid signer qualification");
     let mut unsupported = qualification.clone();
     unsupported.version = APPROVAL_SIGNER_QUALIFICATION_VERSION_V1 + 1;
-    assert_eq!(
-        unsupported.validate(),
-        Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
-    );
+    attestation_journal_exact_check!(eq => unsupported.validate(), Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification));
     let mut zero_revision = qualification.clone();
     zero_revision.adapter_revision = 0;
-    assert_eq!(
-        zero_revision.validate(),
-        Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
-    );
+    attestation_journal_exact_check!(eq => zero_revision.validate(), Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification));
     let mut shared_digest_bytes = qualification.clone();
     shared_digest_bytes.adapter_policy_digest = shared_digest_bytes.signer_policy.policy_digest;
     shared_digest_bytes
         .validate()
         .expect("semantic independence does not require byte inequality");
-    assert_eq!(
-        MusubiProviderAttestationSignerQualificationV1::new(
-            1,
-            [0; 32],
-            qualification.signer_policy,
-            qualification.authority.clone(),
-            qualification.controller_policy_digest,
-        )
-        .validate(),
-        Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
-    );
+    attestation_journal_exact_check!(eq => MusubiProviderAttestationSignerQualificationV1::new( 1, [0; 32], qualification.signer_policy, qualification.authority.clone(), qualification.controller_policy_digest, ) .validate(), Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification));
     let attestation = approve_musubi_provider_attestation_v1(&signer, &fixture.request, 5)
         .await
         .expect("qualified signer succeeds");
     assert_eq!(attestation.payload, *fixture.request.payload());
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&signer, &fixture.request, u64::MAX).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::InvalidRequest)
-    );
+    attestation_journal_exact_check!(eq => approve_musubi_provider_attestation_v1(&signer, &fixture.request, u64::MAX).await, Err(MusubiProviderAttestationApprovalErrorV1::InvalidRequest));
 
     let rotating = FakeApprovalSigner::new(&fixture);
     rotating.rotate_after_approval.store(true, Ordering::SeqCst);
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&rotating, &fixture.request, 5).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::EligibilityChanged)
-    );
+    attestation_journal_exact_check!(eq => approve_musubi_provider_attestation_v1(&rotating, &fixture.request, 5).await, Err(MusubiProviderAttestationApprovalErrorV1::EligibilityChanged));
 
     let rotating_adapter = FakeApprovalSigner::new(&fixture);
     rotating_adapter
         .rotate_adapter_after_approval
         .store(true, Ordering::SeqCst);
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&rotating_adapter, &fixture.request, 5).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::EligibilityChanged)
-    );
+    attestation_journal_exact_check!(eq => approve_musubi_provider_attestation_v1(&rotating_adapter, &fixture.request, 5).await, Err(MusubiProviderAttestationApprovalErrorV1::EligibilityChanged));
 
     let invalid_adapter = FakeApprovalSigner::new(&fixture);
     *invalid_adapter
         .adapter_policy_digest
         .lock()
         .expect("adapter-policy lock") = [0; 32];
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&invalid_adapter, &fixture.request, 5).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)
-    );
+    attestation_journal_exact_check!(eq => approve_musubi_provider_attestation_v1(&invalid_adapter, &fixture.request, 5).await, Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification));
     assert_eq!(invalid_adapter.approve_calls.load(Ordering::SeqCst), 0);
 
     let mut substituted_controller = FakeApprovalSigner::new(&fixture);
     substituted_controller.controller_policy_digest = [0xFF; 32];
-    assert_eq!(
-        approve_musubi_provider_attestation_v1(&substituted_controller, &fixture.request, 5,).await,
-        Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)
-    );
-    assert_eq!(
-        substituted_controller.approve_calls.load(Ordering::SeqCst),
-        0
-    );
+    attestation_journal_exact_check!(eq => approve_musubi_provider_attestation_v1(&substituted_controller, &fixture.request, 5,).await, Err(MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification));
+    attestation_journal_exact_check!(eq => substituted_controller.approve_calls.load(Ordering::SeqCst), 0);
 }

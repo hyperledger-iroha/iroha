@@ -24,9 +24,5 @@ fn peer_admission_requires_an_exact_typed_consensus_mode() {
 
     let mut missing = matching;
     missing.mode = None;
-    assert!(matches!(
-        enforce_consensus_caps(Some(&caps), &missing),
-        Err(crate::Error::HandshakeConsensusMismatch { reason })
-            if reason == "missing consensus mode"
-    ));
+    assertion_rows! { assert!(matches!( enforce_consensus_caps(Some(&caps), &missing), Err(crate::Error::HandshakeConsensusMismatch { reason }) if reason == "missing consensus mode" )); }
 }

@@ -67,7 +67,7 @@ The `benches/` directory contains Criterion-based Norito serialization,
 compression, and columnar-layout micro-benchmarks.
 
 - `ncb_sink_vs_vec`: compares NCB encoders using a simple `Vec<u8>` growth pattern vs the internal `ByteSink` with aligned growth and coalesced writes.
-  Run: `cargo bench -p norito --bench ncb_sink_vs_vec`.
+  Run: `cargo bench -p norito --bench ncb_sink_vs_vec --features dev-tools`.
 
 ## Optional features
 
@@ -253,7 +253,7 @@ RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench
 Benches produce an optional size/throughput summary when `NORITO_BENCH_SUMMARY=1` is set. For example:
 
 ```
-NORITO_BENCH_SUMMARY=1 cargo bench -p norito --features bench-internal --bench codec
+NORITO_BENCH_SUMMARY=1 cargo bench -p norito --features bench-internal --bench codec --features dev-tools
 ```
 
 This writes a machine-readable summary to `crates/norito/benches/artifacts/size_summary.json` for Norito headered and compressed payloads.
@@ -351,13 +351,13 @@ Norito exposes lightweight counters for adaptive two-pass decisions and compress
 Example to print snapshots:
 
 ```
-cargo run -p norito --example telemetry_dump
+cargo run -p norito --example telemetry_dump --features dev-tools
 ```
 
 With per-pass timings in snapshots and decision logs:
 
 ```
-cargo run -p norito --example telemetry_dump --features adaptive-telemetry,adaptive-telemetry-log
+cargo run -p norito --example telemetry_dump --features dev-tools --features adaptive-telemetry,adaptive-telemetry-log
 ```
 ```
 
@@ -365,7 +365,7 @@ Benchmarks comparing Norito JSON encode/decode strategies live in
 `benches/json.rs`. Run:
 
 ```
-cargo bench -p norito --features json --bench json
+cargo bench -p norito --features json --bench json --features dev-tools
 ```
 
 

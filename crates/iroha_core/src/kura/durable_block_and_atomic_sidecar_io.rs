@@ -12,12 +12,10 @@ impl Kura {
             || !metadata.file_type().is_file()
             || !Self::sidecar_is_single_link(&metadata)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "debug block dump is not a single-link regular file",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "debug block dump is not a single-link regular file",
             ));
         }
         Ok(metadata.len())
@@ -116,9 +114,10 @@ impl Kura {
 
     fn append_bound_debug_block_dump(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64)> {
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidInput, "debug block dump has no parent"),
-                path.to_path_buf(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "debug block dump has no parent",
             )
         })?;
         let directory = Self::open_bound_progress_directory(&self.store_root, parent)?;
@@ -132,33 +131,27 @@ impl Kura {
             if !Self::progress_mutation_namespace_unchanged(&namespace)
                 || !self.write_atomic_synced_noclobber(path, bytes)?
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "debug block dump appeared while proving no-clobber creation",
-                    ),
-                    path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::AlreadyExists,
+                    "debug block dump appeared while proving no-clobber creation",
                 ));
             }
             let created = Self::regular_sidecar_metadata_for(&self.store_root, path, parent)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "debug block dump disappeared after no-clobber creation",
-                        ),
-                        path.to_path_buf(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "debug block dump disappeared after no-clobber creation",
                     )
                 })?;
             if created.file.len() != u64::try_from(bytes.len())?
                 || !Self::progress_mutation_namespace_unchanged(&namespace)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "debug block dump identity changed after no-clobber creation",
-                    ),
-                    path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "debug block dump identity changed after no-clobber creation",
                 ));
             }
             return Ok((0, created.file.len()));
@@ -167,18 +160,14 @@ impl Kura {
         let mut file = Self::open_bound_progress_file(&namespace, path, &expected)?;
         file.seek(SeekFrom::End(0))
             .and_then(|_| file.write_all(bytes))
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let after = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let after = file.metadata().map_err(io_error_at(&path))?;
         let current = Self::regular_sidecar_metadata_for(&self.store_root, path, parent)?
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "debug block dump disappeared after bound append",
-                    ),
-                    path.to_path_buf(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "debug block dump disappeared after bound append",
                 )
             })?;
         if !Self::sidecar_metadata_same_object(&expected.file, &after)
@@ -186,12 +175,10 @@ impl Kura {
             || !Self::sidecar_is_single_link(&after)
             || !Self::progress_mutation_namespace_unchanged(&namespace)
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "debug block dump identity changed during bound append",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "debug block dump identity changed during bound append",
             ));
         }
         Ok((before, after.len()))
@@ -212,9 +199,9 @@ impl Kura {
         self.ensure_canonical_storage_not_poisoned()?;
         #[cfg(test)]
         if self.fail_next_block_write.swap(false, Ordering::Relaxed) {
-            return Err(Error::IO(
-                std::io::Error::other("kura store_block injected failure"),
-                PathBuf::from("block_store_test_fail"),
+            return Err(io_other_at(
+                &(PathBuf::from("block_store_test_fail")),
+                "kura store_block injected failure",
             ));
         }
 
@@ -254,10 +241,7 @@ impl Kura {
             return Err(error);
         }
         if let Some(message) = block_store.take_deferred_da_recovery_fault() {
-            let recovery_error = Error::IO(
-                std::io::Error::other(message),
-                block_store.da_block_rewrite_stage_path(),
-            );
+            let recovery_error = io_other_at(&(block_store.da_block_rewrite_stage_path()), message);
             self.poison_canonical_storage("committed DA block rewrite recovery", &recovery_error);
             return Err(Error::CanonicalBlockCommittedRecoveryRequired {
                 detail: format!(
@@ -664,71 +648,55 @@ impl Kura {
     ) -> Result<bool> {
         self.durable_mutation_authorized()?;
         let parent = path.parent().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "atomic sidecar path has no parent directory",
-                ),
-                path.to_path_buf(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "atomic sidecar path has no parent directory",
             )
         })?;
         let (_, directory_before) = self.canonical_sidecar_directory(parent)?.ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    "atomic sidecar directory does not exist",
-                ),
-                parent.to_path_buf(),
+            io_error_kind_at(
+                &parent,
+                ErrorKind::NotFound,
+                "atomic sidecar directory does not exist",
             )
         })?;
         let mut temporary = tempfile::Builder::new()
             .prefix(temporary_prefix)
             .tempfile_in(parent)
-            .map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+            .map_err(io_error_at(&parent))?;
         let (_, directory_after_create) =
             self.canonical_sidecar_directory(parent)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "atomic sidecar directory disappeared",
-                    ),
-                    parent.to_path_buf(),
+                io_error_kind_at(
+                    &parent,
+                    ErrorKind::NotFound,
+                    "atomic sidecar directory disappeared",
                 )
             })?;
         if !Self::sidecar_metadata_same_object(&directory_before, &directory_after_create) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "atomic sidecar directory changed while creating the temporary file",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::InvalidData,
+                "atomic sidecar directory changed while creating the temporary file",
             ));
         }
-        let temporary_metadata = temporary
-            .as_file()
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let temporary_metadata = temporary.as_file().metadata().map_err(io_error_at(&path))?;
         if !temporary_metadata.is_file() || !Self::sidecar_is_single_link(&temporary_metadata) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "atomic sidecar temporary path is not a single-link regular file",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "atomic sidecar temporary path is not a single-link regular file",
             ));
         }
         temporary
             .as_file_mut()
             .write_all(bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         temporary
             .as_file_mut()
             .flush()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        temporary
-            .as_file()
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        temporary.as_file().sync_all().map_err(io_error_at(&path))?;
         #[cfg(test)]
         if self
             .fail_next_atomic_write_after_temporary_sync
@@ -737,30 +705,24 @@ impl Kura {
             let (_temporary_file, temporary_path) = temporary
                 .keep()
                 .map_err(|error| Error::IO(error.error, path.to_path_buf()))?;
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected atomic publication failure after temporary fsync and before rename",
-                ),
-                temporary_path,
+            return Err(io_other_at(
+                &temporary_path,
+                "injected atomic publication failure after temporary fsync and before rename",
             ));
         }
         let (_, directory_before_persist) =
             self.canonical_sidecar_directory(parent)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "atomic sidecar directory disappeared before rename",
-                    ),
-                    parent.to_path_buf(),
+                io_error_kind_at(
+                    &parent,
+                    ErrorKind::NotFound,
+                    "atomic sidecar directory disappeared before rename",
                 )
             })?;
         if !Self::sidecar_metadata_same_object(&directory_before, &directory_before_persist) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "atomic sidecar directory changed before rename",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::InvalidData,
+                "atomic sidecar directory changed before rename",
             ));
         }
         let persisted = if allow_replace {
@@ -774,22 +736,15 @@ impl Kura {
                 Err(error) => return Err(Error::IO(error.error, path.to_path_buf())),
             }
         };
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let persisted_metadata = persisted
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let path_metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        persisted.sync_all().map_err(io_error_at(&path))?;
+        let persisted_metadata = persisted.metadata().map_err(io_error_at(&path))?;
+        let path_metadata = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         let (_, directory_after_persist) =
             self.canonical_sidecar_directory(parent)?.ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "atomic sidecar directory disappeared after rename",
-                    ),
-                    parent.to_path_buf(),
+                io_error_kind_at(
+                    &parent,
+                    ErrorKind::NotFound,
+                    "atomic sidecar directory disappeared after rename",
                 )
             })?;
         if !Self::sidecar_metadata_same_object(&directory_before, &directory_after_persist)
@@ -798,15 +753,13 @@ impl Kura {
             || !Self::sidecar_file_metadata_unchanged(&persisted_metadata, &path_metadata)
             || persisted_metadata.len() != u64::try_from(bytes.len())?
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "atomic sidecar changed during durable rename",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "atomic sidecar changed during durable rename",
             ));
         }
-        sync_dir(parent).map_err(|err| Error::IO(err, parent.to_path_buf()))?;
+        sync_dir(parent).map_err(io_error_at(&parent))?;
         Ok(true)
     }
 

@@ -2,53 +2,19 @@
 
 use std::collections::HashMap;
 
-use iroha_crypto::{Hash, PublicKey};
 use ivm::{
     IVM, Memory, PointerType,
-    mock_wsv::{AccountId, MockWorldStateView, PermissionToken, WsvHost},
+    mock_wsv::{MockWorldStateView, PermissionToken, WsvHost},
     syscalls,
 };
-use norito::to_bytes;
-
 mod common;
-use common::assemble_syscalls;
-
-fn make_tlv(type_id: PointerType, payload: &[u8]) -> Vec<u8> {
-    let payload = common::payload_for_type(type_id, payload);
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&(type_id as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
+use common::{
+    account, assemble_syscalls, make_account_norito_tlv, make_account_tlv,
+    make_pointer_tlv as make_tlv,
+};
 
 fn make_domain_tlv(name: &str) -> Vec<u8> {
     make_tlv(PointerType::DomainId, name.as_bytes())
-}
-
-fn make_account_tlv(account: &AccountId) -> Vec<u8> {
-    let account = account.to_string();
-    make_tlv(PointerType::AccountId, account.as_bytes())
-}
-
-fn make_account_norito_tlv(account: &AccountId) -> Vec<u8> {
-    let payload = to_bytes(account).expect("encode account into Norito");
-    let mut out = Vec::with_capacity(7 + payload.len() + 32);
-    out.extend_from_slice(&(PointerType::AccountId as u16).to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; 32] = Hash::new(&payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-fn account(_domain: &str, public_key: &str) -> AccountId {
-    let public_key: PublicKey = public_key.parse().unwrap();
-    AccountId::new(public_key)
 }
 
 fn load_and_run(vm: &mut IVM, program: &[u8]) -> Result<(), ivm::VMError> {

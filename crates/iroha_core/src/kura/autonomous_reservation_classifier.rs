@@ -252,7 +252,7 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
             return Err(AutonomousLaneReservationEvidenceError::AggregateBudgetExceeded);
         }
         let metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         *decoded_bytes = decoded_bytes
             .checked_add(metadata.len())
             .ok_or(AutonomousLaneReservationEvidenceError::AggregateBudgetExceeded)?;
@@ -429,7 +429,7 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
         let index_len = bound
             .index
             .metadata()
-            .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?
+            .map_err(io_error_at(&bound.namespace.index_path))?
             .len();
         *decoded_bytes = decoded_bytes
             .checked_add(index_len)
@@ -476,12 +476,12 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
         let data_len = bound
             .data
             .metadata()
-            .map_err(|error| Error::IO(error, bound.namespace.data_path.clone()))?
+            .map_err(io_error_at(&bound.namespace.data_path))?
             .len();
         bound
             .index
             .seek(SeekFrom::Start(layout.entries_offset))
-            .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?;
+            .map_err(io_error_at(&bound.namespace.index_path))?;
         let mut requested_ranges = BTreeMap::<u64, (u64, u64)>::new();
         let mut encoded = [0_u8; PIPELINE_INDEX_ENTRY_SIZE];
         let mut prior_payload_end = None;
@@ -490,7 +490,7 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
             bound
                 .index
                 .read_exact(&mut encoded)
-                .map_err(|error| Error::IO(error, bound.namespace.index_path.clone()))?;
+                .map_err(io_error_at(&bound.namespace.index_path))?;
             let sidecar_entry = SidecarIndexEntry::from_bytes(encoded);
             if sidecar_entry.len == 0 {
                 if sidecar_entry.offset != 0 {
@@ -554,7 +554,7 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
                 .data
                 .seek(SeekFrom::Start(offset))
                 .and_then(|_| bound.data.read_exact(&mut bytes))
-                .map_err(|error| Error::IO(error, bound.namespace.data_path.clone()))?;
+                .map_err(io_error_at(&bound.namespace.data_path))?;
             let artifact = norito::decode_canonical::<CertifiedLaneBlockArtifact>(&bytes).map_err(
                 |error| {
                     Self::invalid_lane_artifact_error(
@@ -668,13 +668,13 @@ macro_rules! kura_autonomous_reservation_classifier_methods {
                 let pair_nonempty = bound
                     .data
                     .metadata()
-                    .map_err(|error| Error::IO(error, data_path.clone()))?
+                    .map_err(io_error_at(&data_path))?
                     .len()
                     != 0
                     || bound
                         .index
                         .metadata()
-                        .map_err(|error| Error::IO(error, index_path.clone()))?
+                        .map_err(io_error_at(&index_path))?
                         .len()
                         != 0;
                 let requested = self.read_requested_certified_lane_blocks_strict_locked(

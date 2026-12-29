@@ -1,9 +1,9 @@
 //! Periodically print aggregated Norito telemetry snapshots and deltas.
 //!
 //! Run:
-//!   cargo run -p norito --example telemetry_watch
+//!   cargo run -p norito --example telemetry_watch --features dev-tools
 //! With timings/logs:
-//!   cargo run -p norito --example telemetry_watch --features adaptive-telemetry,adaptive-telemetry-log
+//!   cargo run -p norito --example telemetry_watch --features dev-tools --features adaptive-telemetry,adaptive-telemetry-log
 
 use std::{
     thread,

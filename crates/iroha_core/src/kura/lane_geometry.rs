@@ -64,7 +64,7 @@ use super::{
     NativeAmxEvidenceKind, NativeAmxParticipantApplicationManifestArtifactV1,
     NativeAmxParticipantApplicationReceiptArtifact, RecoveredLaneBlockPayload, Result,
     STRICT_INIT_MAX_BLOCK_BYTES, bounded_historical_autonomous_recovery_entries,
-    create_dir_all_with_context, sync_dir,
+    create_dir_all_with_context, io_error_at, io_error_kind_at, io_other_at, sync_dir,
 };
 #[cfg(test)]
 use super::{
@@ -345,10 +345,9 @@ fn inject_geometry_move_target_collision_for_test(target: &Path, directory: bool
     };
     if inject_collision {
         if directory {
-            fs::create_dir(target).map_err(|error| Error::IO(error, target.to_path_buf()))?;
+            fs::create_dir(target).map_err(io_error_at(&target))?;
         } else {
-            fs::write(target, b"injected-no-clobber-target")
-                .map_err(|error| Error::IO(error, target.to_path_buf()))?;
+            fs::write(target, b"injected-no-clobber-target").map_err(io_error_at(&target))?;
         }
     }
     Ok(())
@@ -377,10 +376,8 @@ fn inject_geometry_move_parent_substitution_for_test(target_parent: &Path) -> Re
         }
     };
     if let Some((_, displaced_parent, replacement_parent)) = substitution {
-        fs::rename(target_parent, &displaced_parent)
-            .map_err(|error| Error::IO(error, target_parent.to_path_buf()))?;
-        symlink(&replacement_parent, target_parent)
-            .map_err(|error| Error::IO(error, target_parent.to_path_buf()))?;
+        fs::rename(target_parent, &displaced_parent).map_err(io_error_at(&target_parent))?;
+        symlink(&replacement_parent, target_parent).map_err(io_error_at(&target_parent))?;
     }
     Ok(())
 }
@@ -608,15 +605,11 @@ fn configured_catalog_preflight_error(
     kind: ErrorKind,
     message: impl Into<String>,
 ) -> Error {
-    Error::IO(
-        std::io::Error::new(kind, message.into()),
-        store_root.join(JOURNAL_FILE_NAME),
-    )
+    io_error_kind_at(&(store_root.join(JOURNAL_FILE_NAME)), kind, message.into())
 }
 
 fn configured_catalog_store_root_identity(store_root: &Path) -> Result<GeometryFileIdentity> {
-    let metadata = fs::symlink_metadata(store_root)
-        .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    let metadata = fs::symlink_metadata(store_root).map_err(io_error_at(&store_root))?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         return Err(configured_catalog_preflight_error(
             store_root,
@@ -647,11 +640,8 @@ fn configured_catalog_store_root_lock_identity(
     lock_file: &File,
 ) -> Result<GeometryFileIdentity> {
     let lock_path = store_root.join(super::STORE_ROOT_LOCK_FILE_NAME);
-    let opened_metadata = lock_file
-        .metadata()
-        .map_err(|error| Error::IO(error, lock_path.clone()))?;
-    let path_metadata =
-        fs::symlink_metadata(&lock_path).map_err(|error| Error::IO(error, lock_path.clone()))?;
+    let opened_metadata = lock_file.metadata().map_err(io_error_at(&lock_path))?;
+    let path_metadata = fs::symlink_metadata(&lock_path).map_err(io_error_at(&lock_path))?;
     let opened_identity = geometry_file_identity(&opened_metadata);
     if opened_metadata.file_type().is_symlink()
         || !opened_metadata.file_type().is_file()
@@ -661,12 +651,10 @@ fn configured_catalog_store_root_lock_identity(
         || !Kura::sidecar_is_single_link(&path_metadata)
         || geometry_file_identity(&path_metadata) != opened_identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "authenticated Kura store-root lock changed before configured-catalog preflight",
-            ),
-            lock_path,
+        return Err(io_error_kind_at(
+            &lock_path,
+            ErrorKind::InvalidData,
+            "authenticated Kura store-root lock changed before configured-catalog preflight",
         ));
     }
     Ok(opened_identity)
@@ -692,39 +680,31 @@ fn read_configured_catalog_journal_for_preflight(
         Err(error) => return Err(Error::IO(error, path.to_path_buf())),
     };
     if path_metadata.file_type().is_symlink() || !path_metadata.file_type().is_file() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog journal path is a symlink or has the wrong file type",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured-catalog journal path is a symlink or has the wrong file type",
         ));
     }
     if path_metadata.len() > MAX_GEOMETRY_JOURNAL_BYTES {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "lane geometry journal exceeds the encoded byte limit",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "lane geometry journal exceeds the encoded byte limit",
         ));
     }
 
     let expected_identity = checked_geometry_file_identity(&path_metadata, path)?;
-    let mut file = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let opened_metadata = file
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let mut file = File::open(path).map_err(io_error_at(&path))?;
+    let opened_metadata = file.metadata().map_err(io_error_at(&path))?;
     if !opened_metadata.is_file()
         || checked_geometry_file_identity(&opened_metadata, path)? != expected_identity
         || opened_metadata.len() > MAX_GEOMETRY_JOURNAL_BYTES
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "opened configured-catalog journal does not match its directory entry",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "opened configured-catalog journal does not match its directory entry",
         ));
     }
 
@@ -744,9 +724,8 @@ fn read_configured_catalog_journal_for_preflight(
         if should_swap {
             let replacement = store_root.join(JOURNAL_IDENTITY_SWAP_FILE_NAME);
             let displaced = store_root.join(JOURNAL_IDENTITY_DISPLACED_FILE_NAME);
-            fs::rename(path, &displaced).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-            fs::rename(&replacement, path)
-                .map_err(|error| Error::IO(error, replacement.to_path_buf()))?;
+            fs::rename(path, &displaced).map_err(io_error_at(&path))?;
+            fs::rename(&replacement, path).map_err(io_error_at(&replacement))?;
         }
     }
     #[cfg(not(test))]
@@ -757,21 +736,16 @@ fn read_configured_catalog_journal_for_preflight(
     (&mut file)
         .take(MAX_GEOMETRY_JOURNAL_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        .map_err(io_error_at(&path))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GEOMETRY_JOURNAL_BYTES {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "lane geometry journal exceeded the encoded byte limit while being read",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "lane geometry journal exceeded the encoded byte limit while being read",
         ));
     }
-    let final_opened_metadata = file
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let final_path_metadata =
-        fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let final_opened_metadata = file.metadata().map_err(io_error_at(&path))?;
+    let final_path_metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
     if !final_opened_metadata.is_file()
         || checked_geometry_file_identity(&final_opened_metadata, path)? != expected_identity
         || final_opened_metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
@@ -779,12 +753,10 @@ fn read_configured_catalog_journal_for_preflight(
         || !final_path_metadata.file_type().is_file()
         || checked_geometry_file_identity(&final_path_metadata, path)? != expected_identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog journal changed during startup preflight",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured-catalog journal changed during startup preflight",
         ));
     }
     configured_catalog_require_store_root_identity(store_root, root_identity)?;
@@ -863,12 +835,10 @@ fn preflight_configured_geometry_path(
             Err(error) => return Err(Error::IO(error, current)),
         };
         if metadata.file_type().is_symlink() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "configured geometry path contains a symbolic link",
-                ),
-                current,
+            return Err(io_error_kind_at(
+                &current,
+                ErrorKind::InvalidData,
+                "configured geometry path contains a symbolic link",
             ));
         }
         let is_target = index + 1 == components.len();
@@ -882,12 +852,10 @@ fn preflight_configured_geometry_path(
             metadata.file_type().is_dir()
         };
         if !valid_type {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "configured geometry path has an unsafe file type",
-                ),
-                current,
+            return Err(io_error_kind_at(
+                &current,
+                ErrorKind::InvalidData,
+                "configured geometry path has an unsafe file type",
             ));
         }
     }
@@ -904,8 +872,7 @@ fn configured_geometry_path_identity(
     if !preflight_configured_geometry_path(store_root, root_identity, path, directory)? {
         return Ok(None);
     }
-    let metadata =
-        fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
     let file_type = metadata.file_type();
     if file_type.is_symlink()
         || if directory {
@@ -914,12 +881,10 @@ fn configured_geometry_path_identity(
             !file_type.is_file()
         }
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry path changed after preflight",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry path changed after preflight",
         ));
     }
     configured_catalog_require_store_root_identity(store_root, root_identity)?;
@@ -935,25 +900,21 @@ fn preflight_configured_store_tree(
 
     while let Some((directory, depth, expected_directory_identity)) = pending.pop() {
         configured_catalog_require_store_root_identity(store_root, root_identity)?;
-        let before = fs::symlink_metadata(&directory)
-            .map_err(|error| Error::IO(error, directory.clone()))?;
+        let before = fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
         if before.file_type().is_symlink()
             || !before.file_type().is_dir()
             || geometry_file_identity(&before) != expected_directory_identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "configured Kura directory changed during bounded tree preflight",
-                ),
-                directory,
+            return Err(io_error_kind_at(
+                &directory,
+                ErrorKind::InvalidData,
+                "configured Kura directory changed during bounded tree preflight",
             ));
         }
 
-        let entries =
-            fs::read_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+        let entries = fs::read_dir(&directory).map_err(io_error_at(&directory))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory))?;
             entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
                 configured_catalog_preflight_error(
                     store_root,
@@ -970,16 +931,13 @@ fn preflight_configured_store_tree(
             }
 
             let path = entry.path();
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             let file_type = metadata.file_type();
             if file_type.is_symlink() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "configured Kura tree contains a symbolic link",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "configured Kura tree contains a symbolic link",
                 ));
             }
             let identity = geometry_file_identity(&metadata);
@@ -1000,49 +958,39 @@ fn preflight_configured_store_tree(
                 }
                 pending.push((path, child_depth, identity));
             } else if file_type.is_file() {
-                let file = File::open(&path).map_err(|error| Error::IO(error, path.clone()))?;
-                let opened = file
-                    .metadata()
-                    .map_err(|error| Error::IO(error, path.clone()))?;
-                let final_path =
-                    fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+                let file = File::open(&path).map_err(io_error_at(&path))?;
+                let opened = file.metadata().map_err(io_error_at(&path))?;
+                let final_path = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
                 if !opened.is_file()
                     || final_path.file_type().is_symlink()
                     || !final_path.file_type().is_file()
                     || geometry_file_identity(&opened) != identity
                     || geometry_file_identity(&final_path) != identity
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "configured Kura file changed while being opened for preflight",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "configured Kura file changed while being opened for preflight",
                     ));
                 }
             } else {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "configured Kura tree contains an unsafe file type",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "configured Kura tree contains an unsafe file type",
                 ));
             }
         }
 
-        let after = fs::symlink_metadata(&directory)
-            .map_err(|error| Error::IO(error, directory.clone()))?;
+        let after = fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
         if after.file_type().is_symlink()
             || !after.file_type().is_dir()
             || geometry_file_identity(&after) != expected_directory_identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "configured Kura directory changed during bounded tree traversal",
-                ),
-                directory,
+            return Err(io_error_kind_at(
+                &directory,
+                ErrorKind::InvalidData,
+                "configured Kura directory changed during bounded tree traversal",
             ));
         }
     }
@@ -1058,70 +1006,54 @@ fn read_preflight_file_bounded_with_identity(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, GeometryFileIdentity)> {
-    let path_metadata =
-        fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let path_metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
     if path_metadata.file_type().is_symlink() || !path_metadata.file_type().is_file() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry evidence is not a regular file",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry evidence is not a regular file",
         ));
     }
     if path_metadata.len() > max_bytes {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry evidence exceeds its encoded byte limit",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry evidence exceeds its encoded byte limit",
         ));
     }
     let expected_identity = geometry_file_identity(&path_metadata);
-    let mut file = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let opened_metadata = file
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let mut file = File::open(path).map_err(io_error_at(&path))?;
+    let opened_metadata = file.metadata().map_err(io_error_at(&path))?;
     if !opened_metadata.is_file() || geometry_file_identity(&opened_metadata) != expected_identity {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry evidence changed while being opened",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry evidence changed while being opened",
         ));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(path_metadata.len())?);
     (&mut file)
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        .map_err(io_error_at(&path))?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry evidence exceeds its encoded byte limit",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry evidence exceeds its encoded byte limit",
         ));
     }
-    let final_path_metadata =
-        fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let final_open_metadata = file
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let final_path_metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
+    let final_open_metadata = file.metadata().map_err(io_error_at(&path))?;
     if final_path_metadata.file_type().is_symlink()
         || !final_path_metadata.file_type().is_file()
         || geometry_file_identity(&final_path_metadata) != expected_identity
         || geometry_file_identity(&final_open_metadata) != expected_identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured geometry evidence changed while being read",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "configured geometry evidence changed while being read",
         ));
     }
     Ok((bytes, expected_identity))
@@ -1196,29 +1128,22 @@ fn empty_geometry_merge_digest() -> Hash {
 }
 
 fn preflight_empty_lane_artifact_directory(path: &Path) -> Result<()> {
-    let before =
-        fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let before = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "journal-owned empty block store has an invalid lane-artifact directory",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "journal-owned empty block store has an invalid lane-artifact directory",
         ));
     }
     let identity = checked_geometry_file_identity(&before, path)?;
-    let directory = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let opened = directory
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let directory = File::open(path).map_err(io_error_at(&path))?;
+    let opened = directory.metadata().map_err(io_error_at(&path))?;
     if !opened.is_dir() || checked_geometry_file_identity(&opened, path)? != identity {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "journal-owned empty block store lane-artifact directory changed while opening",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "journal-owned empty block store lane-artifact directory changed while opening",
         ));
     }
 
@@ -1226,55 +1151,47 @@ fn preflight_empty_lane_artifact_directory(path: &Path) -> Result<()> {
     {
         let mut entries = Dir::read_from(&directory)
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         for entry in &mut entries {
             let entry = entry
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                .map_err(io_error_at(&path))?;
             if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "journal-owned empty block store has a non-empty lane-artifact directory",
-                    ),
-                    path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "journal-owned empty block store has a non-empty lane-artifact directory",
                 ));
             }
         }
     }
     #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
     if fs::read_dir(path)
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?
+        .map_err(io_error_at(&path))?
         .next()
         .transpose()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?
+        .map_err(io_error_at(&path))?
         .is_some()
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "journal-owned empty block store has a non-empty lane-artifact directory",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "journal-owned empty block store has a non-empty lane-artifact directory",
         ));
     }
 
-    let opened_after = directory
-        .metadata()
-        .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-    let after = fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let opened_after = directory.metadata().map_err(io_error_at(&path))?;
+    let after = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
     if !opened_after.is_dir()
         || checked_geometry_file_identity(&opened_after, path)? != identity
         || after.file_type().is_symlink()
         || !after.is_dir()
         || checked_geometry_file_identity(&after, path)? != identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "journal-owned empty block store lane-artifact directory changed during preflight",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "journal-owned empty block store lane-artifact directory changed during preflight",
         ));
     }
     Ok(())
@@ -1287,22 +1204,16 @@ fn preflight_empty_block_store_without_marker(
 ) -> Result<()> {
     let count_temp_name = format!("{COUNT_FILE_NAME}.tmp");
     let lane_marker_temp_name = MARKER_TEMP_FILE_NAME;
-    for entry in
-        fs::read_dir(blocks_path).map_err(|error| Error::IO(error, blocks_path.to_path_buf()))?
-    {
-        let entry = entry.map_err(|error| Error::IO(error, blocks_path.to_path_buf()))?;
+    for entry in fs::read_dir(blocks_path).map_err(io_error_at(&blocks_path))? {
+        let entry = entry.map_err(io_error_at(&blocks_path))?;
         let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|error| Error::IO(error, path.clone()))?;
+        let file_type = entry.file_type().map_err(io_error_at(&path))?;
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| {
-            Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "unbound configured primary block store contains a non-UTF-8 entry",
-                ),
-                path.clone(),
+            io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "unbound configured primary block store contains a non-UTF-8 entry",
             )
         })?;
         if name == LANE_ARTIFACTS_DIR_NAME {
@@ -1310,28 +1221,19 @@ fn preflight_empty_block_store_without_marker(
             continue;
         }
         if file_type.is_symlink() || !file_type.is_file() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "unbound configured primary block store contains an unsafe entry",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "unbound configured primary block store contains an unsafe entry",
             ));
         }
         match name {
             INDEX_FILE_NAME | DATA_FILE_NAME | HASHES_FILE_NAME => {
-                if entry
-                    .metadata()
-                    .map_err(|error| Error::IO(error, path.clone()))?
-                    .len()
-                    != 0
-                {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "unbound configured primary block store is not empty",
-                        ),
-                        path,
+                if entry.metadata().map_err(io_error_at(&path))?.len() != 0 {
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "unbound configured primary block store is not empty",
                     ));
                 }
             }
@@ -1341,23 +1243,19 @@ fn preflight_empty_block_store_without_marker(
                 let marker = norito::decode_from_bytes::<BlockStoreCommitMarker>(&bytes)
                     .map_err(Error::NoritoFrame)?;
                 if marker.version != BlockStoreCommitMarker::VERSION || marker.count != 0 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "unbound configured primary block-store marker is not empty",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "unbound configured primary block-store marker is not empty",
                     ));
                 }
             }
             MARKER_FILE_NAME if allow_durable_marker => {
                 let expected = expected_marker.ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "journal-owned empty block store has a marker without an expected binding",
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "journal-owned empty block store has a marker without an expected binding",
                     )
                 })?;
                 let bytes = read_preflight_file_bounded(&path, MAX_LANE_MARKER_BYTES)?;
@@ -1371,12 +1269,10 @@ fn preflight_empty_block_store_without_marker(
                     || marker.move_target_merge.is_some()
                     || marker.merge_log_digest != empty_geometry_merge_digest()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "journal-owned empty block-store marker is not an exact unsealed binding",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "journal-owned empty block-store marker is not an exact unsealed binding",
                     ));
                 }
             }
@@ -1386,23 +1282,19 @@ fn preflight_empty_block_store_without_marker(
                 let marker = norito::decode_from_bytes::<BlockStoreCommitMarker>(&bytes)
                     .map_err(Error::NoritoFrame)?;
                 if marker.version != BlockStoreCommitMarker::VERSION || marker.count != 0 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "unbound configured primary block-store temp marker is not empty",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "unbound configured primary block-store temp marker is not empty",
                     ));
                 }
             }
             name if name == lane_marker_temp_name => {
                 let expected = expected_marker.ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "unbound configured primary block store contains a lane-marker temp",
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "unbound configured primary block store contains a lane-marker temp",
                     )
                 })?;
                 let bytes = read_preflight_file_bounded(&path, MAX_LANE_MARKER_BYTES)?;
@@ -1413,22 +1305,18 @@ fn preflight_empty_block_store_without_marker(
                     || marker.incarnation != expected.incarnation
                     || marker.activation_height != expected.activation_height
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane-marker temp differs from the durable geometry binding",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane-marker temp differs from the durable geometry binding",
                     ));
                 }
             }
             _ => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "unbound configured primary block store contains an unexpected entry",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "unbound configured primary block store contains an unexpected entry",
                 ));
             }
         }
@@ -1447,19 +1335,13 @@ fn require_pristine_configured_catalog_root(
     let lock_path = store_root.join(super::STORE_ROOT_LOCK_FILE_NAME);
     let mut saw_allowed_temp = false;
     let mut saw_authenticated_lock = false;
-    for entry in
-        fs::read_dir(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?
-    {
-        let entry = entry.map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    for entry in fs::read_dir(store_root).map_err(io_error_at(&store_root))? {
+        let entry = entry.map_err(io_error_at(&store_root))?;
         let path = entry.path();
         if path == lock_path && authenticated_lock_identity.is_some() {
             let expected = authenticated_lock_identity.expect("authenticated lock identity exists");
-            let metadata = entry
-                .metadata()
-                .map_err(|error| Error::IO(error, path.clone()))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = entry.metadata().map_err(io_error_at(&path))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if saw_authenticated_lock
                 || file_type.is_symlink()
                 || !file_type.is_file()
@@ -1477,12 +1359,8 @@ fn require_pristine_configured_catalog_root(
         }
         if allowed_path.as_deref() == Some(path.as_path()) {
             let expected = allowed_publication_temp.expect("allowed path has a preflight value");
-            let metadata = entry
-                .metadata()
-                .map_err(|error| Error::IO(error, path.clone()))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = entry.metadata().map_err(io_error_at(&path))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if saw_allowed_temp
                 || file_type.is_symlink()
                 || !file_type.is_file()
@@ -1497,12 +1375,10 @@ fn require_pristine_configured_catalog_root(
             saw_allowed_temp = true;
             continue;
         }
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "cannot establish a configured-catalog baseline on a non-pristine Kura root",
-            ),
-            path,
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "cannot establish a configured-catalog baseline on a non-pristine Kura root",
         ));
     }
     if allowed_publication_temp.is_some() != saw_allowed_temp {
@@ -1534,30 +1410,23 @@ fn write_initial_configured_catalog_temp(
         .write(true)
         .create_new(true)
         .open(temp_path)
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+        .map_err(io_error_at(&temp_path))?;
     let identity = checked_geometry_file_identity(
-        &file
-            .metadata()
-            .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?,
+        &file.metadata().map_err(io_error_at(&temp_path))?,
         temp_path,
     )?;
-    file.write_all(bytes)
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
-    file.sync_all()
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
-    let path_metadata = fs::symlink_metadata(temp_path)
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+    file.write_all(bytes).map_err(io_error_at(&temp_path))?;
+    file.sync_all().map_err(io_error_at(&temp_path))?;
+    let path_metadata = fs::symlink_metadata(temp_path).map_err(io_error_at(&temp_path))?;
     if path_metadata.file_type().is_symlink()
         || !path_metadata.file_type().is_file()
         || checked_geometry_file_identity(&path_metadata, temp_path)? != identity
         || path_metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog startup temp changed while being persisted",
-            ),
-            temp_path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &temp_path,
+            ErrorKind::InvalidData,
+            "configured-catalog startup temp changed while being persisted",
         ));
     }
     configured_catalog_require_store_root_identity(store_root, root_identity)?;
@@ -1588,12 +1457,10 @@ fn configured_catalog_reserved_temp_identity(
         Err(error) => return Err(Error::IO(error, temp_path.to_path_buf())),
     };
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog reserved temp is a symlink or has an unsafe file type",
-            ),
-            temp_path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &temp_path,
+            ErrorKind::InvalidData,
+            "configured-catalog reserved temp is a symlink or has an unsafe file type",
         ));
     }
     configured_catalog_require_store_root_identity(store_root, root_identity)?;
@@ -1622,8 +1489,8 @@ fn remove_uncommitted_configured_catalog_temp(
             "configured-catalog reserved temp identity changed before cleanup",
         ));
     }
-    fs::remove_file(temp_path).map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
-    sync_dir(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    fs::remove_file(temp_path).map_err(io_error_at(&temp_path))?;
+    sync_dir(store_root).map_err(io_error_at(&store_root))?;
     configured_catalog_require_store_root_identity(store_root, root_identity)
 }
 
@@ -1636,19 +1503,16 @@ fn promote_initial_configured_catalog_temp(
     expected_bytes: &[u8],
 ) -> Result<()> {
     configured_catalog_require_store_root_identity(store_root, root_identity)?;
-    let temp_metadata = fs::symlink_metadata(temp_path)
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+    let temp_metadata = fs::symlink_metadata(temp_path).map_err(io_error_at(&temp_path))?;
     if temp_metadata.file_type().is_symlink()
         || !temp_metadata.file_type().is_file()
         || checked_geometry_file_identity(&temp_metadata, temp_path)? != temp_identity
         || temp_metadata.len() != u64::try_from(expected_bytes.len()).unwrap_or(u64::MAX)
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog startup temp identity changed before promotion",
-            ),
-            temp_path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &temp_path,
+            ErrorKind::InvalidData,
+            "configured-catalog startup temp identity changed before promotion",
         ));
     }
 
@@ -1673,38 +1537,33 @@ fn promote_initial_configured_catalog_temp(
         Err(error) => return Err(Error::IO(error, journal_path.to_path_buf())),
     }
 
-    let journal_metadata = fs::symlink_metadata(journal_path)
-        .map_err(|error| Error::IO(error, journal_path.to_path_buf()))?;
+    let journal_metadata =
+        fs::symlink_metadata(journal_path).map_err(io_error_at(&journal_path))?;
     if journal_metadata.file_type().is_symlink()
         || !journal_metadata.file_type().is_file()
         || checked_geometry_file_identity(&journal_metadata, journal_path)? != temp_identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog journal does not retain the promoted temp identity",
-            ),
-            journal_path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &journal_path,
+            ErrorKind::InvalidData,
+            "configured-catalog journal does not retain the promoted temp identity",
         ));
     }
-    sync_dir(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    sync_dir(store_root).map_err(io_error_at(&store_root))?;
 
-    let final_temp_metadata = fs::symlink_metadata(temp_path)
-        .map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
+    let final_temp_metadata = fs::symlink_metadata(temp_path).map_err(io_error_at(&temp_path))?;
     if final_temp_metadata.file_type().is_symlink()
         || !final_temp_metadata.file_type().is_file()
         || checked_geometry_file_identity(&final_temp_metadata, temp_path)? != temp_identity
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "configured-catalog startup temp changed before exact cleanup",
-            ),
-            temp_path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &temp_path,
+            ErrorKind::InvalidData,
+            "configured-catalog startup temp changed before exact cleanup",
         ));
     }
-    fs::remove_file(temp_path).map_err(|error| Error::IO(error, temp_path.to_path_buf()))?;
-    sync_dir(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    fs::remove_file(temp_path).map_err(io_error_at(&temp_path))?;
+    sync_dir(store_root).map_err(io_error_at(&store_root))?;
     configured_catalog_require_store_root_identity(store_root, root_identity)
 }
 
@@ -2024,8 +1883,7 @@ impl Kura {
                 preflight_configured_geometry_path(store_root, root_identity, &marker_path, false)?;
             if marker_exists {
                 let blocks_identity = geometry_file_identity(
-                    &fs::symlink_metadata(&blocks)
-                        .map_err(|error| Error::IO(error, blocks.clone()))?,
+                    &fs::symlink_metadata(&blocks).map_err(io_error_at(&blocks))?,
                 );
                 let bytes = read_preflight_file_bounded(&marker_path, MAX_LANE_MARKER_BYTES)?;
                 let marker =
@@ -2035,41 +1893,35 @@ impl Kura {
                     || marker.incarnation != expected.incarnation
                     || marker.activation_height != expected.activation_height
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "configured primary marker differs from its durable binding",
-                        ),
-                        marker_path,
+                    return Err(io_error_kind_at(
+                        &marker_path,
+                        ErrorKind::InvalidData,
+                        "configured primary marker differs from its durable binding",
                     ));
                 }
-                let final_blocks_metadata = fs::symlink_metadata(&blocks)
-                    .map_err(|error| Error::IO(error, blocks.clone()))?;
+                let final_blocks_metadata =
+                    fs::symlink_metadata(&blocks).map_err(io_error_at(&blocks))?;
                 if final_blocks_metadata.file_type().is_symlink()
                     || !final_blocks_metadata.file_type().is_dir()
                     || geometry_file_identity(&final_blocks_metadata) != blocks_identity
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "configured primary block directory changed during marker authentication",
-                        ),
-                        blocks,
+                    return Err(io_error_kind_at(
+                        &blocks,
+                        ErrorKind::InvalidData,
+                        "configured primary block directory changed during marker authentication",
                     ));
                 }
             } else {
                 preflight_empty_block_store_without_marker(&blocks, Some(expected), false)?;
                 if fs::symlink_metadata(&merge)
-                    .map_err(|error| Error::IO(error, merge.clone()))?
+                    .map_err(io_error_at(&merge))?
                     .len()
                     != 0
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "markerless configured primary merge log is not empty",
-                        ),
-                        merge,
+                    return Err(io_error_kind_at(
+                        &merge,
+                        ErrorKind::InvalidData,
+                        "markerless configured primary merge log is not empty",
                     ));
                 }
             }
@@ -2089,28 +1941,24 @@ impl Kura {
                     &marker_path,
                     false,
                 )? {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "configured primary marker has no durable geometry binding",
-                        ),
-                        marker_path,
+                    return Err(io_error_kind_at(
+                        &marker_path,
+                        ErrorKind::InvalidData,
+                        "configured primary marker has no durable geometry binding",
                     ));
                 }
                 preflight_empty_block_store_without_marker(&blocks, None, false)?;
             }
             if merge_exists
                 && fs::symlink_metadata(&merge)
-                    .map_err(|error| Error::IO(error, merge.clone()))?
+                    .map_err(io_error_at(&merge))?
                     .len()
                     != 0
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "unbound configured primary merge log is not empty",
-                    ),
-                    merge,
+                return Err(io_error_kind_at(
+                    &merge,
+                    ErrorKind::InvalidData,
+                    "unbound configured primary merge log is not empty",
                 ));
             }
         }
@@ -2934,11 +2782,11 @@ impl Kura {
                 &journal.records[record_index].operations,
                 GeometryEvidencePolicy::AllowJournalIntentProvisioning,
             ) {
-                let ambiguous = Error::IO(
-                    std::io::Error::other(format!(
+                let ambiguous = io_other_at(
+                    &(self.lane_geometry_journal_path()),
+                    format!(
                         "lane geometry apply failed ({error}); rollback failed ({rollback_error})"
-                    )),
-                    self.lane_geometry_journal_path(),
+                    ),
                 );
                 self.poison_canonical_storage("lane geometry apply rollback", &ambiguous);
                 return Err(Error::CanonicalStoragePoisoned);
@@ -4505,12 +4353,10 @@ impl Kura {
                 continue;
             };
             if temporary {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence is still temporary"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence is still temporary"),
                 ));
             }
             let retained_count = match kind {
@@ -4522,77 +4368,61 @@ impl Kura {
                     NativeAmxEvidenceKind::Manifest => "manifest",
                     NativeAmxEvidenceKind::Receipt => "receipt",
                 };
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "{context} Native AMX {evidence_kind} count exceeds configured retention"
-                        ),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!(
+                        "{context} Native AMX {evidence_kind} count exceeds configured retention"
                     ),
-                    path,
                 ));
             }
             if entry_snapshot.kind != BoundProgressDirectoryEntryKind::File {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence is not a regular file"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence is not a regular file"),
                 ));
             }
             let metadata =
                 Self::regular_sidecar_metadata_for(&self.store_root, &path, lane_artifacts)?
                     .ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{context} Native AMX evidence disappeared during validation"
-                                ),
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            format!("{context} Native AMX evidence disappeared during validation"),
                         )
                     })?;
             let encoded_len = metadata.file.len();
             evidence_bytes = evidence_bytes.checked_add(encoded_len).ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence byte count overflows"),
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence byte count overflows"),
                 )
             })?;
             if evidence_bytes > self.native_amx_participant_evidence_file_bytes() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "{context} Native AMX manifests and receipts exceed their shared aggregate byte bound"
-                        ),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!(
+                        "{context} Native AMX manifests and receipts exceed their shared aggregate byte bound"
                     ),
-                    path,
                 ));
             }
             let before = self
                 .read_regular_sidecar_snapshot(&path, lane_artifacts, payload_limit)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("{context} Native AMX evidence disappeared while reading"),
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        format!("{context} Native AMX evidence disappeared while reading"),
                     )
                 })?;
             if !Self::stable_sidecar_metadata_unchanged(&metadata, &before.metadata) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence changed before decoding"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence changed before decoding"),
                 ));
             }
 
@@ -4610,14 +4440,12 @@ impl Kura {
                         .is_err()
                         || manifests.insert(lane_block_height, artifact).is_some()
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{context} Native AMX manifest is non-canonical, malformed, or duplicated"
-                                ),
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            format!(
+                                "{context} Native AMX manifest is non-canonical, malformed, or duplicated"
                             ),
-                            path,
                         ));
                     }
                 }
@@ -4635,14 +4463,12 @@ impl Kura {
                         .is_err()
                         || receipts.insert(lane_block_height, artifact).is_some()
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{context} Native AMX receipt is non-canonical, malformed, or duplicated"
-                                ),
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            format!(
+                                "{context} Native AMX receipt is non-canonical, malformed, or duplicated"
                             ),
-                            path,
                         ));
                     }
                 }
@@ -4651,47 +4477,36 @@ impl Kura {
             let file = OpenOptions::new()
                 .read(true)
                 .open(&path)
-                .map_err(|error| Error::IO(error, path.clone()))?;
-            let opened_metadata = file
-                .metadata()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+                .map_err(io_error_at(&path))?;
+            let opened_metadata = file.metadata().map_err(io_error_at(&path))?;
             if !Self::sidecar_file_metadata_unchanged(&before.metadata.file, &opened_metadata) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence changed before durability sync"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence changed before durability sync"),
                 ));
             }
-            file.sync_all()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+            file.sync_all().map_err(io_error_at(&path))?;
             let after = self
                 .read_regular_sidecar_snapshot(&path, lane_artifacts, payload_limit)?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!(
-                                "{context} Native AMX evidence disappeared after durability sync"
-                            ),
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        format!("{context} Native AMX evidence disappeared after durability sync"),
                     )
                 })?;
             if after.bytes_hash != before.bytes_hash
                 || !Self::stable_sidecar_metadata_unchanged(&before.metadata, &after.metadata)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} Native AMX evidence changed during durability sync"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} Native AMX evidence changed during durability sync"),
                 ));
             }
         }
-        sync_dir(lane_artifacts).map_err(|error| Error::IO(error, lane_artifacts.to_path_buf()))?;
+        sync_dir(lane_artifacts).map_err(io_error_at(&lane_artifacts))?;
         Ok((manifests, receipts))
     }
 
@@ -4718,27 +4533,22 @@ impl Kura {
         };
         let directory = lane_artifacts.join(raw_name);
         if snapshot.kind != BoundProgressDirectoryEntryKind::Directory {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{context} historical recovery namespace is not a directory"),
-                ),
-                directory,
+            return Err(io_error_kind_at(
+                &directory,
+                ErrorKind::InvalidData,
+                format!("{context} historical recovery namespace is not a directory"),
             ));
         }
-        let before = fs::symlink_metadata(&directory)
-            .map_err(|error| Error::IO(error, directory.clone()))?;
+        let before = fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
         if before.file_type().is_symlink()
             || !before.file_type().is_dir()
             || geometry_file_identity(&before) != snapshot.identity
             || self.canonical_sidecar_directory(&directory)?.is_none()
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{context} historical recovery directory changed or escaped Kura"),
-                ),
-                directory,
+            return Err(io_error_kind_at(
+                &directory,
+                ErrorKind::InvalidData,
+                format!("{context} historical recovery directory changed or escaped Kura"),
             ));
         }
         let entry_limit = entry_limit.min(HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS);
@@ -4747,8 +4557,7 @@ impl Kura {
             entry_limit,
             aggregate_byte_limit,
             |path| {
-                let metadata = fs::symlink_metadata(path)
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                let metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
                 Ok((metadata.clone(), metadata))
             },
         )?;
@@ -4761,12 +4570,10 @@ impl Kura {
                     Some(&accounted),
                 )?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("{context} historical recovery record disappeared"),
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        format!("{context} historical recovery record disappeared"),
                     )
                 })?;
             let descriptor = &record.payload.origin_proposal.descriptor;
@@ -4776,12 +4583,10 @@ impl Kura {
                 || expected_dataspace_id
                     .is_some_and(|dataspace_id| descriptor.dataspace_id != dataspace_id)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} historical recovery record has a stale lane binding"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} historical recovery record has a stale lane binding"),
                 ));
             }
             let (retained_header, finality, _) = self
@@ -4789,12 +4594,10 @@ impl Kura {
                     record.canonical_body.height,
                 )?
                 .ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("{context} historical recovery finality is unavailable"),
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        format!("{context} historical recovery finality is unavailable"),
                     )
                 })?;
             if retained_header.hash() != record.canonical_body.block_hash
@@ -4809,12 +4612,10 @@ impl Kura {
                 || finality.verify().is_err()
                 || finality.validate_for_header(&retained_header).is_err()
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} historical recovery has conflicting retained finality"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} historical recovery has conflicting retained finality"),
                 ));
             }
             File::open(&path)
@@ -4823,19 +4624,16 @@ impl Kura {
             records.push(record);
         }
         self.validate_historical_autonomous_recovery_inventory_collisions(&records)?;
-        sync_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
-        let after = fs::symlink_metadata(&directory)
-            .map_err(|error| Error::IO(error, directory.clone()))?;
+        sync_dir(&directory).map_err(io_error_at(&directory))?;
+        let after = fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
         if after.file_type().is_symlink()
             || !after.file_type().is_dir()
             || geometry_file_identity(&after) != snapshot.identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{context} historical recovery directory changed while reading"),
-                ),
-                directory,
+            return Err(io_error_kind_at(
+                &directory,
+                ErrorKind::InvalidData,
+                format!("{context} historical recovery directory changed while reading"),
             ));
         }
         Ok((records, encoded_bytes))
@@ -5112,42 +4910,34 @@ impl Kura {
             for (raw_name, snapshot) in &artifact_snapshot {
                 let path = lane_artifacts.join(raw_name);
                 if snapshot.kind == BoundProgressDirectoryEntryKind::Symlink {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan encountered a symlink artifact",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan encountered a symlink artifact",
                     ));
                 }
                 let name = raw_name.to_str().ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan encountered a non-UTF-8 artifact",
-                        ),
-                        path.clone(),
+                    io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan encountered a non-UTF-8 artifact",
                     )
                 })?;
                 if name == HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1 {
                     if snapshot.kind != BoundProgressDirectoryEntryKind::Directory {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane retirement historical recovery namespace is not a directory",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane retirement historical recovery namespace is not a directory",
                         ));
                     }
                     continue;
                 }
                 if snapshot.kind != BoundProgressDirectoryEntryKind::File {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan encountered a non-regular artifact",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan encountered a non-regular artifact",
                     ));
                 }
                 if name.ends_with(".tmp") {
@@ -5156,18 +4946,13 @@ impl Kura {
                     } else {
                         "lane retirement scan found an in-flight sidecar"
                     };
-                    return Err(Error::IO(
-                        std::io::Error::new(ErrorKind::WouldBlock, message),
-                        path,
-                    ));
+                    return Err(io_error_kind_at(&path, ErrorKind::WouldBlock, message));
                 }
                 if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_BUILD_FILE {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::WouldBlock,
-                            "lane retirement scan found an in-flight sidecar",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::WouldBlock,
+                        "lane retirement scan found an in-flight sidecar",
                     ));
                 }
                 if self.validate_autonomous_lifecycle_bootstrap_quarantine_for_active_entry(
@@ -5182,12 +4967,10 @@ impl Kura {
                     name,
                     AUTONOMOUS_LIFECYCLE_BOOTSTRAP_ATOMIC_TEMP_PREFIX,
                 ) {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan found an unresolved lifecycle-bootstrap temporary",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan found an unresolved lifecycle-bootstrap temporary",
                     ));
                 }
                 if Self::autonomous_lifecycle_bootstrap_coordinates(name).is_some() {
@@ -5198,35 +4981,22 @@ impl Kura {
                             AUTONOMOUS_LIFECYCLE_BOOTSTRAP_MAX_BYTES,
                         )?
                         .ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "lane retirement lifecycle bootstrap disappeared during validation",
-                                ),
-                                path.clone(),
+                            io_error_kind_at(
+                                &path,
+                                ErrorKind::InvalidData,
+                                "lane retirement lifecycle bootstrap disappeared during validation",
                             )
                         })?;
                     let bootstrap = Self::decode_autonomous_lifecycle_bootstrap(&path, &bytes)?;
                     let process_generation =
                         lifecycle_process_generation.as_ref().ok_or_else(|| {
-                            Error::IO(
-                                std::io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    "lane retirement lifecycle bootstrap lacks its Kura-root process generation",
-                                ),
-                                path.clone(),
-                            )
+                            io_error_kind_at(&path, ErrorKind::InvalidData, "lane retirement lifecycle bootstrap lacks its Kura-root process generation")
                         })?;
                     Self::validate_autonomous_lifecycle_bootstrap_process_generation(
                         process_generation,
                         &bootstrap,
                     )
-                    .map_err(|message| {
-                        Error::IO(
-                            std::io::Error::new(ErrorKind::InvalidData, message),
-                            path.clone(),
-                        )
-                    })?;
+                    .map_err(|message| io_error_kind_at(&path, ErrorKind::InvalidData, message))?;
                     let descriptor = &bootstrap.body.executable_payload.origin_proposal.descriptor;
                     let (active_incarnation, activation_height) =
                         self.active_lane_incarnation_marker(&entry)?;
@@ -5235,12 +5005,10 @@ impl Kura {
                         || descriptor.lane_incarnation != active_incarnation
                         || descriptor.proposal_height <= activation_height
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane retirement lifecycle bootstrap targets a stale route or incarnation",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane retirement lifecycle bootstrap targets a stale route or incarnation",
                         ));
                     }
                     if retiring.contains(&LaneRetirementIdentity {
@@ -5248,23 +5016,19 @@ impl Kura {
                         dataspace_id: descriptor.dataspace_id,
                         lane_incarnation: descriptor.lane_incarnation,
                     }) {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::WouldBlock,
-                                "lane retirement is blocked by an unfinished lifecycle bootstrap",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::WouldBlock,
+                            "lane retirement is blocked by an unfinished lifecycle bootstrap",
                         ));
                     }
                     continue;
                 }
                 if name.starts_with("autonomous_lifecycle_bootstrap") {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan found a malformed or legacy lifecycle bootstrap",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan found a malformed or legacy lifecycle bootstrap",
                     ));
                 }
                 if matches!(
@@ -5296,31 +5060,25 @@ impl Kura {
                         .and_then(|suffix| suffix.strip_suffix(".norito"))
                 {
                     let lane_block_height = raw_height.parse::<u64>().map_err(|_| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane retirement scan encountered a non-canonical view-state filename",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane retirement scan encountered a non-canonical view-state filename",
                         )
                     })?;
                     if lane_block_height == 0
                         || name != format!("autonomous_view_{lane_block_height:020}.norito")
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane retirement scan encountered a non-canonical view-state filename",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane retirement scan encountered a non-canonical view-state filename",
                         ));
                     }
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane retirement scan found an orphan autonomous view state",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane retirement scan found an orphan autonomous view state",
                     ));
                 }
                 if Self::autonomous_lane_block_attempt_coordinates(name).is_some()
@@ -5340,12 +5098,10 @@ impl Kura {
                 {
                     continue;
                 }
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane retirement scan encountered an unknown artifact filename",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane retirement scan encountered an unknown artifact filename",
                 ));
             }
             let lane_bound = self.open_geometry_bound_progress_sidecar(&lane_data, &lane_index)?;
@@ -6756,12 +6512,10 @@ impl Kura {
         ] {
             let retained = self.resolve_relative_path(relative)?;
             if self.validate_path_kind(&retained, directory)? {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "lane geometry archive target already exists",
-                    ),
-                    retained,
+                return Err(io_error_kind_at(
+                    &retained,
+                    ErrorKind::AlreadyExists,
+                    "lane geometry archive target already exists",
                 ));
             }
         }
@@ -7592,12 +7346,10 @@ impl Kura {
         ) {
             (None, None) => Ok(true),
             (Some(_), Some(_)) => Ok(false),
-            _ => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry marker has incomplete pair-move evidence",
-                ),
-                blocks.join(MARKER_FILE_NAME),
+            _ => Err(io_error_kind_at(
+                &(blocks.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "lane geometry marker has incomplete pair-move evidence",
             )),
         }
     }
@@ -7611,21 +7363,17 @@ impl Kura {
         self.require_complete_geometry_binding_at(binding, blocks, merge)?;
         preflight_empty_block_store_without_marker(blocks, Some(binding), true)?;
         if self.geometry_merge_log_digest(merge)? != empty_geometry_merge_digest() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "journal-owned unsealed geometry pair is not exactly empty",
-                ),
-                merge.to_path_buf(),
+            return Err(io_error_kind_at(
+                &merge,
+                ErrorKind::InvalidData,
+                "journal-owned unsealed geometry pair is not exactly empty",
             ));
         }
         if !self.lane_marker_is_unsealed_at(blocks, binding)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "journal-owned empty geometry pair unexpectedly carries a move seal",
-                ),
-                blocks.join(MARKER_FILE_NAME),
+            return Err(io_error_kind_at(
+                &(blocks.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "journal-owned empty geometry pair unexpectedly carries a move seal",
             ));
         }
         Ok(())
@@ -7651,19 +7399,17 @@ impl Kura {
             hasher: &mut blake3::Hasher,
         ) -> Result<()> {
             if depth > MAX_GEOMETRY_ARCHIVE_DEPTH {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry block-store digest exceeds the maximum directory depth",
-                    ),
-                    directory.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "lane geometry block-store digest exceeds the maximum directory depth",
                 ));
             }
             let directory_identity = kura.geometry_path_identity(directory, true)?;
             let mut entries = fs::read_dir(directory)
-                .map_err(|error| Error::IO(error, directory.to_path_buf()))?
+                .map_err(io_error_at(&directory))?
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+                .map_err(io_error_at(&directory))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 let path = entry.path();
@@ -7674,16 +7420,12 @@ impl Kura {
                         Some(MARKER_FILE_NAME) | Some(MARKER_TEMP_FILE_NAME)
                     )
                 {
-                    let file_type = entry
-                        .file_type()
-                        .map_err(|error| Error::IO(error, path.clone()))?;
+                    let file_type = entry.file_type().map_err(io_error_at(&path))?;
                     if file_type.is_symlink() || !file_type.is_file() {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry marker path has an unsafe file type",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane geometry marker path has an unsafe file type",
                         ));
                     }
                     continue;
@@ -7695,12 +7437,10 @@ impl Kura {
                     )
                 })?;
                 if *entries_seen > MAX_GEOMETRY_ARCHIVE_ENTRIES {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry block-store digest exceeds the maximum entry count",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry block-store digest exceeds the maximum entry count",
                     ));
                 }
                 let relative = path.strip_prefix(root).map_err(|_| {
@@ -7715,16 +7455,12 @@ impl Kura {
                         "lane geometry block-store digest path is not valid UTF-8",
                     )
                 })?;
-                let file_type = entry
-                    .file_type()
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
                 if file_type.is_symlink() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry block store contains a symbolic link",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry block store contains a symbolic link",
                     ));
                 }
                 if file_type.is_dir() {
@@ -7740,20 +7476,14 @@ impl Kura {
                 } else if file_type.is_file() {
                     hash_path(hasher, b'f', relative);
                     let identity = kura.geometry_path_identity(&path, false)?;
-                    let mut file =
-                        File::open(&path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                    let mut file = File::open(&path).map_err(io_error_at(&path))?;
                     kura.verify_open_geometry_file(&path, &file)?;
-                    let initial_len = file
-                        .metadata()
-                        .map_err(|error| Error::IO(error, path.to_path_buf()))?
-                        .len();
+                    let initial_len = file.metadata().map_err(io_error_at(&path))?.len();
                     hasher.update(&initial_len.to_le_bytes());
                     let mut bytes_read = 0_u64;
                     let mut buffer = [0_u8; 64 * 1024];
                     loop {
-                        let read = file
-                            .read(&mut buffer)
-                            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                        let read = file.read(&mut buffer).map_err(io_error_at(&path))?;
                         if read == 0 {
                             break;
                         }
@@ -7768,28 +7498,21 @@ impl Kura {
                                 })?;
                         hasher.update(&buffer[..read]);
                     }
-                    let final_len = file
-                        .metadata()
-                        .map_err(|error| Error::IO(error, path.to_path_buf()))?
-                        .len();
+                    let final_len = file.metadata().map_err(io_error_at(&path))?.len();
                     kura.verify_open_geometry_file(&path, &file)?;
                     kura.require_geometry_path_identity(&path, false, identity)?;
                     if bytes_read != initial_len || final_len != initial_len {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry block store changed while its move evidence was hashed",
-                            ),
-                            path,
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "lane geometry block store changed while its move evidence was hashed",
                         ));
                     }
                 } else {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry block store contains a non-regular entry",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry block store contains a non-regular entry",
                     ));
                 }
             }
@@ -7807,40 +7530,30 @@ impl Kura {
 
     fn geometry_merge_log_digest(&self, merge: &Path) -> Result<Hash> {
         let identity = self.geometry_path_identity(merge, false)?;
-        let mut file = File::open(merge).map_err(|error| Error::IO(error, merge.to_path_buf()))?;
+        let mut file = File::open(merge).map_err(io_error_at(&merge))?;
         self.verify_open_geometry_file(merge, &file)?;
-        let initial_len = file
-            .metadata()
-            .map_err(|error| Error::IO(error, merge.to_path_buf()))?
-            .len();
+        let initial_len = file.metadata().map_err(io_error_at(&merge))?.len();
         let mut hasher = blake3::Hasher::new();
         hasher.update(GEOMETRY_MERGE_DIGEST_DOMAIN);
         hasher.update(&initial_len.to_le_bytes());
         let mut buffer = [0_u8; 64 * 1024];
         let mut bytes_read = 0_u64;
         loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(|error| Error::IO(error, merge.to_path_buf()))?;
+            let read = file.read(&mut buffer).map_err(io_error_at(&merge))?;
             if read == 0 {
                 break;
             }
             bytes_read = bytes_read.saturating_add(u64::try_from(read)?);
             hasher.update(&buffer[..read]);
         }
-        let final_len = file
-            .metadata()
-            .map_err(|error| Error::IO(error, merge.to_path_buf()))?
-            .len();
+        let final_len = file.metadata().map_err(io_error_at(&merge))?.len();
         self.verify_open_geometry_file(merge, &file)?;
         self.require_geometry_path_identity(merge, false, identity)?;
         if bytes_read != initial_len || final_len != initial_len {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry merge log changed while its move evidence was hashed",
-                ),
-                merge.to_path_buf(),
+            return Err(io_error_kind_at(
+                &merge,
+                ErrorKind::InvalidData,
+                "lane geometry merge log changed while its move evidence was hashed",
             ));
         }
         Ok(Hash::prehashed(*hasher.finalize().as_bytes()))
@@ -7863,12 +7576,10 @@ impl Kura {
             || marker.block_store_digest != self.geometry_block_store_digest(blocks)?
             || marker.merge_log_digest != self.geometry_merge_log_digest(merge)?
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry pair does not match its durable block/merge evidence",
-                ),
-                blocks.to_path_buf(),
+            return Err(io_error_kind_at(
+                &blocks,
+                ErrorKind::InvalidData,
+                "lane geometry pair does not match its durable block/merge evidence",
             ));
         }
         Ok(())
@@ -7906,23 +7617,19 @@ impl Kura {
                 let source_blocks = self.relative_geometry_path(blocks)?;
                 let source_merge = self.relative_geometry_path(merge)?;
                 if sealed_blocks != source_blocks || sealed_merge != source_merge {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry pair carries stale move-target evidence",
-                        ),
-                        blocks.join(MARKER_FILE_NAME),
+                    return Err(io_error_kind_at(
+                        &(blocks.join(MARKER_FILE_NAME)),
+                        ErrorKind::InvalidData,
+                        "lane geometry pair carries stale move-target evidence",
                     ));
                 }
                 self.require_sealed_geometry_pair_at(binding, blocks, merge, blocks, merge)?;
             }
             _ => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry marker has incomplete pair-move evidence",
-                    ),
-                    blocks.join(MARKER_FILE_NAME),
+                return Err(io_error_kind_at(
+                    &(blocks.join(MARKER_FILE_NAME)),
+                    ErrorKind::InvalidData,
+                    "lane geometry marker has incomplete pair-move evidence",
                 ));
             }
         }
@@ -7971,12 +7678,10 @@ impl Kura {
             );
         }
         if sealed_target != (Some(prior_blocks.as_str()), Some(prior_merge.as_str())) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "inverse lane geometry move has no matching prior move seal",
-                ),
-                blocks.join(MARKER_FILE_NAME),
+            return Err(io_error_kind_at(
+                &(blocks.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "inverse lane geometry move has no matching prior move seal",
             ));
         }
         self.require_sealed_geometry_pair_at(
@@ -8029,12 +7734,10 @@ impl Kura {
         ) {
             (None, None) => {
                 if target_kind == GeometryPairTargetKind::ImmutableRetained {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "immutable retained lane geometry pair has no durable move seal",
-                        ),
-                        blocks.join(MARKER_FILE_NAME),
+                    return Err(io_error_kind_at(
+                        &(blocks.join(MARKER_FILE_NAME)),
+                        ErrorKind::InvalidData,
+                        "immutable retained lane geometry pair has no durable move seal",
                     ));
                 }
                 Ok(false)
@@ -8076,19 +7779,15 @@ impl Kura {
                 )?;
                 Ok(true)
             }
-            (Some(_), Some(_)) => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "completed lane geometry pair carries stale move-target evidence",
-                ),
-                blocks.join(MARKER_FILE_NAME),
+            (Some(_), Some(_)) => Err(io_error_kind_at(
+                &(blocks.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "completed lane geometry pair carries stale move-target evidence",
             )),
-            _ => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry marker has incomplete pair-move evidence",
-                ),
-                blocks.join(MARKER_FILE_NAME),
+            _ => Err(io_error_kind_at(
+                &(blocks.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "lane geometry marker has incomplete pair-move evidence",
             )),
         }
     }
@@ -8120,12 +7819,10 @@ impl Kura {
                 ErrorKind::NotFound,
                 "lane geometry move has neither its source nor target",
             )),
-            (true, true) => Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "lane geometry move has both its source and target",
-                ),
-                target.to_path_buf(),
+            (true, true) => Err(io_error_kind_at(
+                &target,
+                ErrorKind::AlreadyExists,
+                "lane geometry move has both its source and target",
             )),
         }
     }
@@ -8275,12 +7972,10 @@ impl Kura {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         if depth > MAX_GEOMETRY_ARCHIVE_DEPTH {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry GC tree exceeds the maximum directory depth",
-                ),
-                display_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &display_path,
+                ErrorKind::InvalidData,
+                "lane geometry GC tree exceeds the maximum directory depth",
             ));
         }
         loop {
@@ -8288,12 +7983,12 @@ impl Kura {
             // stream continues without skipping entries when its directory is mutated in place.
             let mut entries = Dir::read_from(directory)
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, display_path.to_path_buf()))?;
+                .map_err(io_error_at(&display_path))?;
             let mut next_name = None;
             for entry in &mut entries {
                 let entry = entry
                     .map_err(std::io::Error::from)
-                    .map_err(|error| Error::IO(error, display_path.to_path_buf()))?;
+                    .map_err(io_error_at(&display_path))?;
                 if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
                     next_name = Some(entry.file_name().to_owned());
                     break;
@@ -8302,38 +7997,32 @@ impl Kura {
             let Some(name) = next_name else { break };
             let name = name.as_c_str();
             *entries_seen = entries_seen.checked_add(1).ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry GC tree entry count overflow",
-                    ),
-                    display_path.to_path_buf(),
+                io_error_kind_at(
+                    &display_path,
+                    ErrorKind::InvalidData,
+                    "lane geometry GC tree entry count overflow",
                 )
             })?;
             if *entries_seen > MAX_GEOMETRY_ARCHIVE_ENTRIES {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry GC tree exceeds the maximum entry count",
-                    ),
-                    display_path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &display_path,
+                    ErrorKind::InvalidData,
+                    "lane geometry GC tree exceeds the maximum entry count",
                 ));
             }
 
             let child_path = display_path.join(OsStr::from_bytes(name.to_bytes()));
             let before = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, child_path.clone()))?;
+                .map_err(io_error_at(&child_path))?;
             let before_identity = geometry_stat_identity(&before);
             match RustixFileType::from_raw_mode(before.st_mode) {
                 RustixFileType::Directory => {
                     let child_depth = depth.checked_add(1).ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry GC tree depth overflow",
-                            ),
-                            child_path.clone(),
+                        io_error_kind_at(
+                            &child_path,
+                            ErrorKind::InvalidData,
+                            "lane geometry GC tree depth overflow",
                         )
                     })?;
                     let child = File::from(
@@ -8344,20 +8033,16 @@ impl Kura {
                             Mode::empty(),
                         )
                         .map_err(std::io::Error::from)
-                        .map_err(|error| Error::IO(error, child_path.clone()))?,
+                        .map_err(io_error_at(&child_path))?,
                     );
-                    let opened = child
-                        .metadata()
-                        .map_err(|error| Error::IO(error, child_path.clone()))?;
+                    let opened = child.metadata().map_err(io_error_at(&child_path))?;
                     if !opened.is_dir()
                         || checked_geometry_file_identity(&opened, &child_path)? != before_identity
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry GC directory changed while being opened",
-                            ),
-                            child_path,
+                        return Err(io_error_kind_at(
+                            &child_path,
+                            ErrorKind::InvalidData,
+                            "lane geometry GC directory changed while being opened",
                         ));
                     }
                     Self::remove_geometry_directory_contents_at(
@@ -8368,16 +8053,14 @@ impl Kura {
                     )?;
                     let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                         .map_err(std::io::Error::from)
-                        .map_err(|error| Error::IO(error, child_path.clone()))?;
+                        .map_err(io_error_at(&child_path))?;
                     if RustixFileType::from_raw_mode(after.st_mode) != RustixFileType::Directory
                         || geometry_stat_identity(&after) != before_identity
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry GC directory entry changed before removal",
-                            ),
-                            child_path,
+                        return Err(io_error_kind_at(
+                            &child_path,
+                            ErrorKind::InvalidData,
+                            "lane geometry GC directory entry changed before removal",
                         ));
                     }
                     drop(child);
@@ -8388,16 +8071,14 @@ impl Kura {
                 RustixFileType::RegularFile => {
                     let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                         .map_err(std::io::Error::from)
-                        .map_err(|error| Error::IO(error, child_path.clone()))?;
+                        .map_err(io_error_at(&child_path))?;
                     if RustixFileType::from_raw_mode(after.st_mode) != RustixFileType::RegularFile
                         || geometry_stat_identity(&after) != before_identity
                     {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "lane geometry GC file entry changed before removal",
-                            ),
-                            child_path,
+                        return Err(io_error_kind_at(
+                            &child_path,
+                            ErrorKind::InvalidData,
+                            "lane geometry GC file entry changed before removal",
                         ));
                     }
                     unlinkat(directory, name, AtFlags::empty())
@@ -8405,19 +8086,15 @@ impl Kura {
                         .map_err(|error| Error::IO(error, child_path))?;
                 }
                 _ => {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry GC tree contains a non-regular entry",
-                        ),
-                        child_path,
+                    return Err(io_error_kind_at(
+                        &child_path,
+                        ErrorKind::InvalidData,
+                        "lane geometry GC tree contains a non-regular entry",
                     ));
                 }
             }
         }
-        directory
-            .sync_all()
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))
+        directory.sync_all().map_err(io_error_at(&display_path))
     }
 
     #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
@@ -8435,45 +8112,37 @@ impl Kura {
                 Mode::empty(),
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))?,
+            .map_err(io_error_at(&display_path))?,
         );
-        let opened = root
-            .metadata()
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))?;
+        let opened = root.metadata().map_err(io_error_at(&display_path))?;
         if !opened.is_dir()
             || checked_geometry_file_identity(&opened, display_path)? != expected_identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry GC root changed while being opened",
-                ),
-                display_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &display_path,
+                ErrorKind::InvalidData,
+                "lane geometry GC root changed while being opened",
             ));
         }
         let mut entries_seen = 0_usize;
         Self::remove_geometry_directory_contents_at(&root, display_path, 0, &mut entries_seen)?;
         let final_entry = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))?;
+            .map_err(io_error_at(&display_path))?;
         if RustixFileType::from_raw_mode(final_entry.st_mode) != RustixFileType::Directory
             || geometry_stat_identity(&final_entry) != expected_identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry GC root entry changed before removal",
-                ),
-                display_path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &display_path,
+                ErrorKind::InvalidData,
+                "lane geometry GC root entry changed before removal",
             ));
         }
         drop(root);
         unlinkat(parent, name, AtFlags::REMOVEDIR)
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))?;
-        parent
-            .sync_all()
-            .map_err(|error| Error::IO(error, display_path.to_path_buf()))
+            .map_err(io_error_at(&display_path))?;
+        parent.sync_all().map_err(io_error_at(&display_path))
     }
 
     #[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "redox")))))]
@@ -8483,12 +8152,10 @@ impl Kura {
         _expected_identity: GeometryFileIdentity,
         display_path: &Path,
     ) -> Result<()> {
-        Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::Unsupported,
-                "descriptor-relative lane geometry GC is unsupported on this platform",
-            ),
-            display_path.to_path_buf(),
+        Err(io_error_kind_at(
+            &display_path,
+            ErrorKind::Unsupported,
+            "descriptor-relative lane geometry GC is unsupported on this platform",
         ))
     }
 
@@ -8549,10 +8216,10 @@ impl Kura {
                 &archive_parent_handle,
                 &quarantine_name,
             )
-            .map_err(|error| Error::IO(error, root.clone()))?;
+            .map_err(io_error_at(&root))?;
             archive_parent_handle
                 .sync_all()
-                .map_err(|error| Error::IO(error, archive_parent.clone()))?;
+                .map_err(io_error_at(&archive_parent))?;
             self.require_geometry_path_identity(&archive_parent, true, archive_parent_identity)?;
             self.require_geometry_path_identity(&quarantine, true, identity)?;
             self.fail_lane_geometry_gc_stage_for_test(GC_FAIL_AFTER_ARCHIVE_QUARANTINE)?;
@@ -8600,38 +8267,30 @@ impl Kura {
             })
             .collect::<BTreeMap<_, _>>();
         let mut bytes = 0_u64;
-        let entries = fs::read_dir(root).map_err(|error| Error::IO(error, root.to_path_buf()))?;
+        let entries = fs::read_dir(root).map_err(io_error_at(&root))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&root))?;
             let path = entry.path();
             let name = entry.file_name().into_string().map_err(|_| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry archive contains a non-UTF-8 entry",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane geometry archive contains a non-UTF-8 entry",
                 )
             })?;
             let operation = expected_lane_dirs.get(&name).ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry archive contains an unauthenticated lane directory",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane geometry archive contains an unauthenticated lane directory",
                 )
             })?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             if file_type.is_symlink() || !file_type.is_dir() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry archive lane entry is not a regular directory",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane geometry archive lane entry is not a regular directory",
                 ));
             }
             bytes = bytes.saturating_add(self.authenticated_geometry_lane_archive_bytes(
@@ -8652,32 +8311,25 @@ impl Kura {
     ) -> Result<u64> {
         self.validate_path_kind(lane_root, true)?;
         let mut bytes = 0_u64;
-        let entries =
-            fs::read_dir(lane_root).map_err(|error| Error::IO(error, lane_root.to_path_buf()))?;
+        let entries = fs::read_dir(lane_root).map_err(io_error_at(&lane_root))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, lane_root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&lane_root))?;
             let path = entry.path();
             let name = entry.file_name().into_string().map_err(|_| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry lane archive contains a non-UTF-8 entry",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane geometry lane archive contains a non-UTF-8 entry",
                 )
             })?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| Error::IO(error, path.clone()))?;
+            let file_type = entry.file_type().map_err(io_error_at(&path))?;
             match name.as_str() {
                 "previous_blocks" if file_type.is_dir() && !file_type.is_symlink() => {
                     let binding = operation.previous.as_ref().ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "previous block archive has no authenticated previous binding",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "previous block archive has no authenticated previous binding",
                         )
                     })?;
                     self.require_lane_marker_at(&path, binding)?;
@@ -8686,12 +8338,10 @@ impl Kura {
                 }
                 "unpublished_blocks" if file_type.is_dir() && !file_type.is_symlink() => {
                     let binding = operation.updated.as_ref().ok_or_else(|| {
-                        Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "unpublished block archive has no authenticated updated binding",
-                            ),
-                            path.clone(),
+                        io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "unpublished block archive has no authenticated updated binding",
                         )
                     })?;
                     self.require_lane_marker_at(&path, binding)?;
@@ -8703,32 +8353,22 @@ impl Kura {
                         && file_type.is_file()
                         && !file_type.is_symlink() =>
                 {
-                    bytes = bytes.saturating_add(
-                        entry
-                            .metadata()
-                            .map_err(|error| Error::IO(error, path.clone()))?
-                            .len(),
-                    );
+                    bytes =
+                        bytes.saturating_add(entry.metadata().map_err(io_error_at(&path))?.len());
                 }
                 "unpublished_merge.log"
                     if operation.updated.is_some()
                         && file_type.is_file()
                         && !file_type.is_symlink() =>
                 {
-                    bytes = bytes.saturating_add(
-                        entry
-                            .metadata()
-                            .map_err(|error| Error::IO(error, path.clone()))?
-                            .len(),
-                    );
+                    bytes =
+                        bytes.saturating_add(entry.metadata().map_err(io_error_at(&path))?.len());
                 }
                 _ => {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry lane archive contains an unauthenticated or unsafe entry",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry lane archive contains an unauthenticated or unsafe entry",
                     ));
                 }
             }
@@ -8889,42 +8529,34 @@ impl Kura {
         for (raw_name, snapshot) in &artifact_snapshot {
             let path = lane_artifacts.join(raw_name);
             if snapshot.kind == BoundProgressDirectoryEntryKind::Symlink {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane artifact archive contains a symlink",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane artifact archive contains a symlink",
                 ));
             }
             let name = raw_name.to_str().ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane artifact archive contains a non-UTF-8 filename",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane artifact archive contains a non-UTF-8 filename",
                 )
             })?;
             if name == HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1 {
                 if snapshot.kind != BoundProgressDirectoryEntryKind::Directory {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "retired historical recovery namespace is not a directory",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "retired historical recovery namespace is not a directory",
                     ));
                 }
                 continue;
             }
             if snapshot.kind != BoundProgressDirectoryEntryKind::File {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane artifact archive contains a non-regular entry",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane artifact archive contains a non-regular entry",
                 ));
             }
             if let Some((_, raw)) = self.read_validated_autonomous_lifecycle_bootstrap_quarantine(
@@ -8944,12 +8576,10 @@ impl Kura {
                 continue;
             }
             if name.ends_with(".tmp") {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "retired lane has an ambiguous temporary artifact",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "retired lane has an ambiguous temporary artifact",
                 ));
             }
             if name == LATEST_CERTIFIED_LANE_BLOCK_FRONTIER_BUILD_FILE {
@@ -8998,12 +8628,10 @@ impl Kura {
             {
                 continue;
             }
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane artifact archive contains an unexpected artifact",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane artifact archive contains an unexpected artifact",
             ));
         }
         let (historical_recoveries, historical_recovery_bytes) = self
@@ -9801,11 +9429,11 @@ impl Kura {
         let mut snapshot = BTreeMap::new();
         let mut entries = Dir::read_from(&directory.file)
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, directory.expected_path.clone()))?;
+            .map_err(io_error_at(&directory.expected_path))?;
         for entry in &mut entries {
             let entry = entry
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, directory.expected_path.clone()))?;
+                .map_err(io_error_at(&directory.expected_path))?;
             if matches!(entry.file_name().to_bytes(), b"." | b"..") {
                 continue;
             }
@@ -9821,7 +9449,7 @@ impl Kura {
                 .join(OsStr::from_bytes(name.to_bytes()));
             let metadata = statat(&directory.file, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, path.clone()))?;
+                .map_err(io_error_at(&path))?;
             let file_type = RustixFileType::from_raw_mode(metadata.st_mode);
             let kind = if file_type == RustixFileType::RegularFile {
                 BoundProgressDirectoryEntryKind::File
@@ -9840,12 +9468,10 @@ impl Kura {
                 },
             );
             if previous.is_some() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} contains a duplicate directory entry"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} contains a duplicate directory entry"),
                 ));
             }
         }
@@ -9872,10 +9498,10 @@ impl Kura {
             ));
         }
         let mut snapshot = BTreeMap::new();
-        for entry in fs::read_dir(&directory.expected_path)
-            .map_err(|error| Error::IO(error, directory.expected_path.clone()))?
+        for entry in
+            fs::read_dir(&directory.expected_path).map_err(io_error_at(&directory.expected_path))?
         {
-            let entry = entry.map_err(|error| Error::IO(error, directory.expected_path.clone()))?;
+            let entry = entry.map_err(io_error_at(&directory.expected_path))?;
             if snapshot.len() >= max_entries {
                 return Err(self.geometry_error_owned(
                     ErrorKind::InvalidData,
@@ -9883,8 +9509,7 @@ impl Kura {
                 ));
             }
             let path = entry.path();
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             let file_type = metadata.file_type();
             let kind = if file_type.is_file() {
                 BoundProgressDirectoryEntryKind::File
@@ -9903,12 +9528,10 @@ impl Kura {
                 },
             );
             if previous.is_some() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{context} contains a duplicate directory entry"),
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    format!("{context} contains a duplicate directory entry"),
                 ));
             }
         }
@@ -10036,15 +9659,13 @@ impl Kura {
         let mut related_entries = 0_usize;
         let mut related_bytes = 0_u64;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, lane_artifacts.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&lane_artifacts))?;
             let path = entry.path();
             let name = entry.file_name().into_string().map_err(|_| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "autonomous attempt namespace contains a non-UTF-8 artifact",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "autonomous attempt namespace contains a non-UTF-8 artifact",
                 )
             })?;
             let bootstrap_quarantine = Self::validate_autonomous_publication_quarantine(
@@ -10058,12 +9679,10 @@ impl Kura {
                 &name,
                 AUTONOMOUS_LIFECYCLE_BOOTSTRAP_ATOMIC_TEMP_PREFIX,
             ) {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "autonomous attempt namespace contains a bootstrap atomic temporary",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "autonomous attempt namespace contains a bootstrap atomic temporary",
                 ));
             }
             if !name.starts_with("autonomous_") && !bootstrap_quarantine {
@@ -10081,18 +9700,15 @@ impl Kura {
                     "autonomous attempt namespace exceeds its bounded entry limit",
                 ));
             }
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "autonomous attempt namespace contains a non-regular, linked, or symlinked artifact",
-                    ),
-                    path,
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "autonomous attempt namespace contains a non-regular, linked, or symlinked artifact",
                 ));
             }
             related_bytes = related_bytes.checked_add(metadata.len()).ok_or_else(|| {
@@ -10109,7 +9725,7 @@ impl Kura {
             }
             File::open(&path)
                 .and_then(|file| file.sync_all())
-                .map_err(|error| Error::IO(error, path.clone()))?;
+                .map_err(io_error_at(&path))?;
             if bootstrap_quarantine {
                 continue;
             }
@@ -10131,12 +9747,10 @@ impl Kura {
                 let mut artifact = norito::decode_from_bytes::<AutonomousLaneBlockArtifact>(&bytes)
                     .map_err(Error::NoritoFrame)?;
                 if artifact.encode_framed().map_err(Error::NoritoFrame)? != bytes {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous attempt is not canonical framed Norito",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous attempt is not canonical framed Norito",
                     ));
                 }
                 let pointer =
@@ -10150,12 +9764,10 @@ impl Kura {
                     || expected_dataspace_id
                         .is_some_and(|dataspace_id| descriptor.dataspace_id != dataspace_id)
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous attempt has a stale or namespace-conflicting route identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous attempt has a stale or namespace-conflicting route identity",
                     ));
                 }
                 if let Some(active_entry) = active_entry {
@@ -10222,24 +9834,13 @@ impl Kura {
                     })?;
                 let bootstrap = Self::decode_autonomous_lifecycle_bootstrap(&path, &bytes)?;
                 let process_generation = lifecycle_process_generation.as_ref().ok_or_else(|| {
-                    Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous lifecycle bootstrap exists without a Kura-root process generation",
-                        ),
-                        path.clone(),
-                    )
+                    io_error_kind_at(&path, ErrorKind::InvalidData, "autonomous lifecycle bootstrap exists without a Kura-root process generation")
                 })?;
                 Self::validate_autonomous_lifecycle_bootstrap_process_generation(
                     process_generation,
                     &bootstrap,
                 )
-                .map_err(|message| {
-                    Error::IO(
-                        std::io::Error::new(ErrorKind::InvalidData, message),
-                        path.clone(),
-                    )
-                })?;
+                .map_err(|message| io_error_kind_at(&path, ErrorKind::InvalidData, message))?;
                 let descriptor = &bootstrap.body.executable_payload.origin_proposal.descriptor;
                 if descriptor.lane_id != lane_id
                     || descriptor.lane_incarnation != expected_incarnation
@@ -10249,12 +9850,10 @@ impl Kura {
                     || expected_dataspace_id
                         .is_some_and(|dataspace_id| descriptor.dataspace_id != dataspace_id)
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous lifecycle bootstrap has a stale, duplicate, or namespace-conflicting identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous lifecycle bootstrap has a stale, duplicate, or namespace-conflicting identity",
                     ));
                 }
                 if active_entry.is_none() {
@@ -10276,12 +9875,10 @@ impl Kura {
                     )
                     .is_some()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous lifecycle bootstrap has a duplicate identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous lifecycle bootstrap has a duplicate identity",
                     ));
                 }
                 continue;
@@ -10314,12 +9911,10 @@ impl Kura {
                         .insert((lane_block_height, proposal_height), cursor)
                         .is_some()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous lifecycle cursor has a stale, duplicate, or namespace-conflicting identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous lifecycle cursor has a stale, duplicate, or namespace-conflicting identity",
                     ));
                 }
                 continue;
@@ -10355,12 +9950,10 @@ impl Kura {
                         )
                         .is_some()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous lifecycle terminal outcome has a stale, duplicate, or namespace-conflicting identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous lifecycle terminal outcome has a stale, duplicate, or namespace-conflicting identity",
                     ));
                 }
                 continue;
@@ -10396,12 +9989,10 @@ impl Kura {
                         .is_some_and(|dataspace_id| pointer.dataspace_id != dataspace_id)
                     || height_pointers.insert(lane_block_height, pointer).is_some()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous latest pointer has a stale, duplicate, or namespace-conflicting identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous latest pointer has a stale, duplicate, or namespace-conflicting identity",
                     ));
                 }
                 continue;
@@ -10426,22 +10017,18 @@ impl Kura {
                         .is_some_and(|dataspace_id| pointer.dataspace_id != dataspace_id)
                     || route_pointer.replace(pointer).is_some()
                 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "autonomous route pointer has a stale or duplicate identity",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "autonomous route pointer has a stale or duplicate identity",
                     ));
                 }
                 continue;
             }
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "unexpected or obsolete autonomous persistence artifact",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "unexpected or obsolete autonomous persistence artifact",
             ));
         }
         if !view_identities.is_subset(&attempt_identities) {
@@ -10472,24 +10059,17 @@ impl Kura {
         let mut payload_only_bootstrap_identities = BTreeSet::new();
         for (identity, (path, bootstrap)) in &lifecycle_bootstraps {
             let process_generation = lifecycle_process_generation.as_ref().ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "autonomous lifecycle bootstrap exists without a Kura-root process generation",
-                    ),
-                    path.clone(),
+                io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "autonomous lifecycle bootstrap exists without a Kura-root process generation",
                 )
             })?;
             Self::validate_autonomous_lifecycle_bootstrap_process_generation(
                 process_generation,
                 bootstrap,
             )
-            .map_err(|message| {
-                Error::IO(
-                    std::io::Error::new(ErrorKind::InvalidData, message),
-                    path.clone(),
-                )
-            })?;
+            .map_err(|message| io_error_kind_at(&path, ErrorKind::InvalidData, message))?;
             let active_entry = active_entry.expect(
                 "an autonomous lifecycle bootstrap was rejected above without an active entry",
             );
@@ -10518,12 +10098,10 @@ impl Kura {
                 }
             };
             if !stage_matches {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "autonomous lifecycle bootstrap crash boundary conflicts with geometry inventory",
-                    ),
-                    path.clone(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "autonomous lifecycle bootstrap crash boundary conflicts with geometry inventory",
                 ));
             }
         }
@@ -10592,12 +10170,10 @@ impl Kura {
                             )
                         })?;
                     if outcome.binding() != cursor.binding() {
-                        return Err(Error::IO(
-                            std::io::Error::new(
-                                ErrorKind::InvalidData,
-                                "autonomous lifecycle terminal outcome differs from its signed cursor binding",
-                            ),
-                            path.clone(),
+                        return Err(io_error_kind_at(
+                            &path,
+                            ErrorKind::InvalidData,
+                            "autonomous lifecycle terminal outcome differs from its signed cursor binding",
                         ));
                     }
                     match outcome.source() {
@@ -10764,7 +10340,7 @@ impl Kura {
                 "autonomous attempt namespace has an orphan or stale latest pointer",
             ));
         }
-        sync_dir(lane_artifacts).map_err(|error| Error::IO(error, lane_artifacts.to_path_buf()))?;
+        sync_dir(lane_artifacts).map_err(io_error_at(&lane_artifacts))?;
         Ok(latest_by_height)
     }
 
@@ -10845,68 +10421,50 @@ impl Kura {
         let mut pending = vec![(root.to_path_buf(), 0_usize)];
         while let Some((directory, depth)) = pending.pop() {
             if depth > MAX_GEOMETRY_ARCHIVE_DEPTH {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry archive exceeds the maximum directory depth",
-                    ),
-                    directory,
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "lane geometry archive exceeds the maximum directory depth",
                 ));
             }
-            let metadata = fs::symlink_metadata(&directory)
-                .map_err(|error| Error::IO(error, directory.clone()))?;
+            let metadata = fs::symlink_metadata(&directory).map_err(io_error_at(&directory))?;
             if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry block archive root is not a regular directory",
-                    ),
-                    directory,
+                return Err(io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "lane geometry block archive root is not a regular directory",
                 ));
             }
-            let entries =
-                fs::read_dir(&directory).map_err(|error| Error::IO(error, directory.clone()))?;
+            let entries = fs::read_dir(&directory).map_err(io_error_at(&directory))?;
             for entry in entries {
-                let entry = entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let entry = entry.map_err(io_error_at(&directory))?;
                 entries_seen = entries_seen.saturating_add(1);
                 if entries_seen > MAX_GEOMETRY_ARCHIVE_ENTRIES {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry archive exceeds the maximum entry count",
-                        ),
-                        directory,
+                    return Err(io_error_kind_at(
+                        &directory,
+                        ErrorKind::InvalidData,
+                        "lane geometry archive exceeds the maximum entry count",
                     ));
                 }
                 let path = entry.path();
-                let file_type = entry
-                    .file_type()
-                    .map_err(|error| Error::IO(error, path.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&path))?;
                 if file_type.is_symlink() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry block archive contains a symbolic link",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry block archive contains a symbolic link",
                     ));
                 }
                 if file_type.is_file() {
-                    bytes = bytes.saturating_add(
-                        entry
-                            .metadata()
-                            .map_err(|error| Error::IO(error, path.clone()))?
-                            .len(),
-                    );
+                    bytes =
+                        bytes.saturating_add(entry.metadata().map_err(io_error_at(&path))?.len());
                 } else if file_type.is_dir() {
                     pending.push((path, depth.saturating_add(1)));
                 } else {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry block archive contains a non-regular filesystem entry",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::InvalidData,
+                        "lane geometry block archive contains a non-regular filesystem entry",
                     ));
                 }
             }
@@ -10930,21 +10488,17 @@ impl Kura {
         let target_exists = self.validate_path_kind(target, directory)?;
         match (source_exists, target_exists) {
             (false, false) | (false, true) => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::NotFound,
-                        "lane geometry move source is missing",
-                    ),
-                    source.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &source,
+                    ErrorKind::NotFound,
+                    "lane geometry move source is missing",
                 ));
             }
             (true, true) => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "both source and target exist during idempotent geometry move",
-                    ),
-                    target.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &target,
+                    ErrorKind::AlreadyExists,
+                    "both source and target exist during idempotent geometry move",
                 ));
             }
             (true, false) => {}
@@ -10999,14 +10553,14 @@ impl Kura {
             &target_parent_handle,
             target_name,
         )
-        .map_err(|error| Error::IO(error, source.to_path_buf()))?;
+        .map_err(io_error_at(&source))?;
         source_parent_handle
             .sync_all()
-            .map_err(|error| Error::IO(error, source_parent.to_path_buf()))?;
+            .map_err(io_error_at(&source_parent))?;
         if source_parent != target_parent {
             target_parent_handle
                 .sync_all()
-                .map_err(|error| Error::IO(error, target_parent.to_path_buf()))?;
+                .map_err(io_error_at(&target_parent))?;
         }
         self.require_geometry_path_identity(source_parent, true, source_parent_identity)?;
         self.require_geometry_path_identity(target_parent, true, target_parent_identity)?;
@@ -11046,10 +10600,9 @@ impl Kura {
 
     fn sync_geometry_path_contents(&self, path: &Path, directory: bool) -> Result<()> {
         if !directory {
-            let file = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            let file = File::open(path).map_err(io_error_at(&path))?;
             self.verify_open_geometry_file(path, &file)?;
-            file.sync_all()
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            file.sync_all().map_err(io_error_at(&path))?;
             return Ok(());
         }
 
@@ -11059,57 +10612,44 @@ impl Kura {
         let mut directories = Vec::new();
         while let Some((current, depth)) = pending.pop() {
             if depth > MAX_GEOMETRY_ARCHIVE_DEPTH {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry storage exceeds the maximum directory depth",
-                    ),
-                    current,
+                return Err(io_error_kind_at(
+                    &current,
+                    ErrorKind::InvalidData,
+                    "lane geometry storage exceeds the maximum directory depth",
                 ));
             }
             self.geometry_path_identity(&current, true)?;
             directories.push(current.clone());
-            for entry in
-                fs::read_dir(&current).map_err(|error| Error::IO(error, current.clone()))?
-            {
-                let entry = entry.map_err(|error| Error::IO(error, current.clone()))?;
+            for entry in fs::read_dir(&current).map_err(io_error_at(&current))? {
+                let entry = entry.map_err(io_error_at(&current))?;
                 seen = seen.saturating_add(1);
                 if seen > MAX_GEOMETRY_ARCHIVE_ENTRIES {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry storage exceeds the maximum entry count",
-                        ),
-                        current,
+                    return Err(io_error_kind_at(
+                        &current,
+                        ErrorKind::InvalidData,
+                        "lane geometry storage exceeds the maximum entry count",
                     ));
                 }
                 let child = entry.path();
-                let file_type = entry
-                    .file_type()
-                    .map_err(|error| Error::IO(error, child.clone()))?;
+                let file_type = entry.file_type().map_err(io_error_at(&child))?;
                 if file_type.is_symlink() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry storage contains a symbolic link",
-                        ),
-                        child,
+                    return Err(io_error_kind_at(
+                        &child,
+                        ErrorKind::InvalidData,
+                        "lane geometry storage contains a symbolic link",
                     ));
                 }
                 if file_type.is_dir() {
                     pending.push((child, depth.saturating_add(1)));
                 } else if file_type.is_file() {
-                    let file =
-                        File::open(&child).map_err(|error| Error::IO(error, child.clone()))?;
+                    let file = File::open(&child).map_err(io_error_at(&child))?;
                     self.verify_open_geometry_file(&child, &file)?;
                     file.sync_all().map_err(|error| Error::IO(error, child))?;
                 } else {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry storage contains a non-regular entry",
-                        ),
-                        child,
+                    return Err(io_error_kind_at(
+                        &child,
+                        ErrorKind::InvalidData,
+                        "lane geometry storage contains a non-regular entry",
                     ));
                 }
             }
@@ -11164,10 +10704,9 @@ impl Kura {
                 .write(true)
                 .create_new(true)
                 .open(&merge)
-                .map_err(|error| Error::IO(error, merge.clone()))?;
+                .map_err(io_error_at(&merge))?;
             self.verify_open_geometry_file(&merge, &file)?;
-            file.sync_all()
-                .map_err(|error| Error::IO(error, merge.clone()))?;
+            file.sync_all().map_err(io_error_at(&merge))?;
             self.sync_geometry_parent(merge.parent())?;
             let after = Self::file_len_or_zero(&merge)?;
             self.update_disk_usage_delta(before, after);
@@ -11203,12 +10742,10 @@ impl Kura {
             let marker_path = blocks.join(MARKER_FILE_NAME);
             if !self.validate_path_kind(&marker_path, false)? {
                 if binding.activation_height != 0 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "active dynamic lane storage has no incarnation marker",
-                        ),
-                        marker_path,
+                    return Err(io_error_kind_at(
+                        &marker_path,
+                        ErrorKind::InvalidData,
+                        "active dynamic lane storage has no incarnation marker",
                     ));
                 }
                 self.write_lane_marker(&binding)?;
@@ -11244,16 +10781,14 @@ impl Kura {
         namespace
             .file
             .sync_all()
-            .map_err(|error| Error::IO(error, lane_artifacts.clone()))?;
+            .map_err(io_error_at(&lane_artifacts))?;
         self.sync_geometry_parent(Some(blocks))?;
         self.require_geometry_path_identity(blocks, true, blocks_identity)?;
         if !self.geometry_bound_progress_directory_unchanged(&namespace) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "authoritative lane artifact namespace changed while becoming durable",
-                ),
-                lane_artifacts,
+            return Err(io_error_kind_at(
+                &lane_artifacts,
+                ErrorKind::InvalidData,
+                "authoritative lane artifact namespace changed while becoming durable",
             ));
         }
         self.require_lane_marker_at(blocks, binding)
@@ -11301,12 +10836,10 @@ impl Kura {
             || marker.incarnation != binding.incarnation
             || marker.activation_height != binding.activation_height
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane storage incarnation marker does not match authoritative binding",
-                ),
-                blocks_path.join(MARKER_FILE_NAME),
+            return Err(io_error_kind_at(
+                &(blocks_path.join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "lane storage incarnation marker does not match authoritative binding",
             ));
         }
         Ok(())
@@ -11323,12 +10856,10 @@ impl Kura {
         descriptor: &LaneBlockDescriptorV1,
     ) -> Result<()> {
         if descriptor.lane_id != entry.lane_id || descriptor.dataspace_id != entry.dataspace_id {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane artifact does not match the active lane or dataspace",
-                ),
-                entry.blocks_dir(&self.store_root).join(MARKER_FILE_NAME),
+            return Err(io_error_kind_at(
+                &(entry.blocks_dir(&self.store_root).join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "lane artifact does not match the active lane or dataspace",
             ));
         }
         self.require_active_lane_incarnation(
@@ -11349,12 +10880,10 @@ impl Kura {
         ownership: &SumeragiLanePayloadOwnership,
     ) -> Result<()> {
         if ownership.lane_id != entry.lane_id || ownership.dataspace_id != entry.dataspace_id {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane ownership artifact does not match the active lane or dataspace",
-                ),
-                entry.blocks_dir(&self.store_root).join(MARKER_FILE_NAME),
+            return Err(io_error_kind_at(
+                &(entry.blocks_dir(&self.store_root).join(MARKER_FILE_NAME)),
+                ErrorKind::InvalidData,
+                "lane ownership artifact does not match the active lane or dataspace",
             ));
         }
         self.require_active_lane_incarnation(
@@ -11383,12 +10912,10 @@ impl Kura {
             || marker.incarnation != expected_incarnation
             || proposal_height <= marker.activation_height
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane artifact does not match the active geometry marker",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane artifact does not match the active geometry marker",
             ));
         }
         Ok(())
@@ -11403,12 +10930,10 @@ impl Kura {
         let path = entry.blocks_dir(&self.store_root).join(MARKER_FILE_NAME);
         let marker = self.read_lane_marker(&path)?;
         if marker.version != MARKER_VERSION || marker.lane_id != entry.lane_id {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "active lane marker has the wrong route identity",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "active lane marker has the wrong route identity",
             ));
         }
         Ok((marker.incarnation, marker.activation_height))
@@ -11453,33 +10978,26 @@ impl Kura {
 
     fn read_lane_marker(&self, path: &Path) -> Result<LaneIncarnationMarker> {
         let identity = self.geometry_path_identity(path, false)?;
-        let mut file = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let mut file = File::open(path).map_err(io_error_at(&path))?;
         self.verify_open_geometry_file(path, &file)?;
-        let length = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?
-            .len();
+        let length = file.metadata().map_err(io_error_at(&path))?.len();
         if length > MAX_LANE_MARKER_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane incarnation marker exceeds its encoded byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane incarnation marker exceeds its encoded byte limit",
             ));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(length)?);
         (&mut file)
             .take(MAX_LANE_MARKER_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LANE_MARKER_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane incarnation marker exceeds its encoded byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane incarnation marker exceeds its encoded byte limit",
             ));
         }
         self.verify_open_geometry_file(path, &file)?;
@@ -11549,36 +11067,30 @@ impl Kura {
                 self.resolve_relative_path(merge)?;
             }
             _ => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane marker temp has incomplete pair-move evidence",
-                    ),
-                    temp.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &temp,
+                    ErrorKind::InvalidData,
+                    "lane marker temp has incomplete pair-move evidence",
                 ));
             }
         }
         if stale.block_store_digest != intended.block_store_digest
             || stale.merge_log_digest != intended.merge_log_digest
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "lane marker temp does not belong to the current physical geometry pair",
-                ),
-                temp.to_path_buf(),
+            return Err(io_error_kind_at(
+                &temp,
+                ErrorKind::AlreadyExists,
+                "lane marker temp does not belong to the current physical geometry pair",
             ));
         }
         self.require_geometry_path_identity(temp, false, identity)?;
-        fs::remove_file(temp).map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+        fs::remove_file(temp).map_err(io_error_at(&temp))?;
         self.sync_geometry_parent(temp.parent())?;
         if self.validate_path_kind(temp, false)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "lane marker temp remained after authenticated crash cleanup",
-                ),
-                temp.to_path_buf(),
+            return Err(io_error_kind_at(
+                &temp,
+                ErrorKind::AlreadyExists,
+                "lane marker temp remained after authenticated crash cleanup",
             ));
         }
         Ok(())
@@ -11672,12 +11184,10 @@ impl Kura {
             || (directory && !file_type.is_dir())
             || (!directory && !file_type.is_file())
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry path is a symlink or has the wrong file type",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane geometry path is a symlink or has the wrong file type",
             ));
         }
         Ok(true)
@@ -11685,24 +11195,22 @@ impl Kura {
 
     fn geometry_path_identity(&self, path: &Path, directory: bool) -> Result<GeometryFileIdentity> {
         if !self.validate_path_kind(path, directory)? {
-            return Err(Error::IO(
-                std::io::Error::new(ErrorKind::NotFound, "lane geometry path is missing"),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::NotFound,
+                "lane geometry path is missing",
             ));
         }
-        let metadata =
-            fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let metadata = fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         let file_type = metadata.file_type();
         if file_type.is_symlink()
             || (directory && !file_type.is_dir())
             || (!directory && !file_type.is_file())
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry path changed type during identity validation",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane geometry path changed type during identity validation",
             ));
         }
         checked_geometry_file_identity(&metadata, path)
@@ -11716,12 +11224,10 @@ impl Kura {
     ) -> Result<()> {
         let actual = self.geometry_path_identity(path, directory)?;
         if actual != expected {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry path inode changed during a protected operation",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane geometry path inode changed during a protected operation",
             ));
         }
         Ok(())
@@ -11729,21 +11235,16 @@ impl Kura {
 
     fn open_geometry_parent(&self, parent: &Path) -> Result<(File, GeometryFileIdentity)> {
         let before = self.geometry_path_identity(parent, true)?;
-        let directory =
-            File::open(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
-        let opened = directory
-            .metadata()
-            .map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+        let directory = File::open(parent).map_err(io_error_at(&parent))?;
+        let opened = directory.metadata().map_err(io_error_at(&parent))?;
         if !opened.is_dir()
             || checked_geometry_file_identity(&opened, parent)? != before
             || self.geometry_path_identity(parent, true)? != before
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry parent changed while being opened",
-                ),
-                parent.to_path_buf(),
+            return Err(io_error_kind_at(
+                &parent,
+                ErrorKind::InvalidData,
+                "lane geometry parent changed while being opened",
             ));
         }
         Ok((directory, before))
@@ -11751,32 +11252,26 @@ impl Kura {
 
     fn verify_open_geometry_file(&self, path: &Path, file: &File) -> Result<()> {
         let path_identity = self.geometry_path_identity(path, false)?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let metadata = file.metadata().map_err(io_error_at(&path))?;
         if !metadata.is_file() || checked_geometry_file_identity(&metadata, path)? != path_identity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "opened lane geometry file does not match its directory entry",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "opened lane geometry file does not match its directory entry",
             ));
         }
         Ok(())
     }
 
     fn validate_geometry_ancestors(&self, path: &Path) -> Result<()> {
-        let root_metadata = fs::symlink_metadata(&self.store_root)
-            .map_err(|error| Error::IO(error, self.store_root.clone()))?;
+        let root_metadata =
+            fs::symlink_metadata(&self.store_root).map_err(io_error_at(&self.store_root))?;
         if root_metadata.file_type().is_symlink() || !root_metadata.file_type().is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Kura geometry store root must be a non-symlink directory",
-                ),
-                self.store_root.clone(),
+            return Err(io_error_kind_at(
+                &self.store_root,
+                ErrorKind::InvalidData,
+                "Kura geometry store root must be a non-symlink directory",
             ));
         }
         let relative = path.strip_prefix(&self.store_root).map_err(|_| {
@@ -11795,21 +11290,17 @@ impl Kura {
             cursor.push(component.as_os_str());
             match fs::symlink_metadata(&cursor) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry path traverses a symlink",
-                        ),
-                        cursor,
+                    return Err(io_error_kind_at(
+                        &cursor,
+                        ErrorKind::InvalidData,
+                        "lane geometry path traverses a symlink",
                     ));
                 }
                 Ok(metadata) if !metadata.file_type().is_dir() => {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "lane geometry path traverses a non-directory",
-                        ),
-                        cursor,
+                    return Err(io_error_kind_at(
+                        &cursor,
+                        ErrorKind::InvalidData,
+                        "lane geometry path traverses a non-directory",
                     ));
                 }
                 Ok(_) => {}
@@ -11824,20 +11315,16 @@ impl Kura {
         if !self.validate_path_kind(path, false)? {
             return Ok(None);
         }
-        let mut file = File::open(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let mut file = File::open(path).map_err(io_error_at(&path))?;
         self.verify_open_geometry_file(path, &file)?;
-        let initial_metadata = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let initial_metadata = file.metadata().map_err(io_error_at(&path))?;
         let file_len = initial_metadata.len();
         let identity = geometry_file_identity(&initial_metadata);
         if file_len > MAX_GEOMETRY_JOURNAL_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal exceeds the encoded byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane geometry journal exceeds the encoded byte limit",
             ));
         }
         let capacity = usize::try_from(file_len)?;
@@ -11845,21 +11332,16 @@ impl Kura {
         (&mut file)
             .take(MAX_GEOMETRY_JOURNAL_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let final_len = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?
-            .len();
+            .map_err(io_error_at(&path))?;
+        let final_len = file.metadata().map_err(io_error_at(&path))?.len();
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GEOMETRY_JOURNAL_BYTES
             || final_len != file_len
             || bytes.len() != capacity
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal changed while it was read or exceeded its encoded byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "lane geometry journal changed while it was read or exceeded its encoded byte limit",
             ));
         }
         self.verify_open_geometry_file(path, &file)?;
@@ -11874,15 +11356,13 @@ impl Kura {
         };
         let journal = decode_exact::<LaneGeometryJournal>(&bytes).map_err(Error::NoritoFrame)?;
         if journal.version != JOURNAL_VERSION {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "unsupported lane geometry journal version {}; expected {JOURNAL_VERSION}",
-                        journal.version
-                    ),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                format!(
+                    "unsupported lane geometry journal version {}; expected {JOURNAL_VERSION}",
+                    journal.version
                 ),
-                path,
             ));
         }
         self.validate_lane_geometry_journal(&journal)?;
@@ -11933,23 +11413,19 @@ impl Kura {
             let publication_temp = self.store_root.join(JOURNAL_TEMP_FILE_NAME);
             if let Some(temp_bytes) = self.read_geometry_file_bytes(&publication_temp)? {
                 if temp_bytes != published_bytes {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "refusing to remove an unexpected lane geometry publication temp file",
-                        ),
-                        publication_temp,
+                    return Err(io_error_kind_at(
+                        &publication_temp,
+                        ErrorKind::InvalidData,
+                        "refusing to remove an unexpected lane geometry publication temp file",
                     ));
                 }
                 self.remove_accounted_geometry_file(&publication_temp)?;
             }
             if self.validate_path_kind(&publication_temp, false)? {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry publication temp remained after rollback cleanup",
-                    ),
-                    publication_temp,
+                return Err(io_error_kind_at(
+                    &publication_temp,
+                    ErrorKind::InvalidData,
+                    "lane geometry publication temp remained after rollback cleanup",
                 ));
             }
         }
@@ -11973,348 +11449,31 @@ impl Kura {
         &self,
         journal: &LaneGeometryJournal,
     ) -> Result<()> {
-        if journal.version != JOURNAL_VERSION
-            || journal.records.len() > MAX_GEOMETRY_TRANSITIONS
-            || journal.pending_archive_gc.len() > MAX_GEOMETRY_TRANSITIONS
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal has an unsupported version or too many transitions",
-            ));
-        }
-        if journal.configured_primary_binding.is_some() && journal.configured_catalog_hash.is_none()
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "configured primary geometry binding has no configured-catalog baseline",
-            ));
-        }
+        // The structural pass above already validates every journal field and
+        // path. Only ledger-backed checkpoint evidence and the deliberate
+        // second path-binding pass for pending intents remain here.
         if let Some(checkpoint) = journal.checkpoint.as_ref() {
-            self.validate_lane_geometry_checkpoint(checkpoint)?;
-            if journal.records.first().is_some_and(|record| {
-                record.previous_catalog != checkpoint.catalog
-                    || record.previous_lineage_root != checkpoint.lineage_root
-            }) {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal retained history does not start at its checkpoint catalog",
-                ));
-            }
-            if let Some(first) = journal.records.first()
-                && (checkpoint
-                    .transition_sequence
-                    .is_some_and(|sequence| first.transition_sequence <= sequence)
-                    || first.transition_height <= checkpoint.snapshot_height)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "retained lane geometry history does not advance beyond its checkpoint cursor",
-                ));
-            }
-        } else if !journal.pending_archive_gc.is_empty() {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal has pending archive GC without a durable checkpoint",
-            ));
+            self.validate_geometry_merge_releases(
+                &checkpoint.merge_releases,
+                checkpoint.snapshot_height,
+            )?;
         }
-        if let Some(primary) = journal.configured_primary_binding.as_ref() {
-            if primary.lane_id != LaneId::SINGLE || primary.activation_height != 0 {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "configured primary geometry binding is not lane zero at activation zero",
-                ));
-            }
-            self.validate_geometry_binding_from_journal(primary)?;
-        }
-        self.validate_pending_lane_geometry_gc(journal)?;
-        let mut transition_ids = BTreeSet::new();
-        let mut retained_paths = BTreeSet::new();
-        if journal.records.windows(2).any(|pair| {
-            pair[0].transition_sequence >= pair[1].transition_sequence
-                || pair[0].transition_height > pair[1].transition_height
-        }) {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry journal transition cursor is not monotonic",
-            ));
-        }
-        for (record_index, record) in journal.records.iter().enumerate() {
-            if record.transition_id
-                != geometry_transition_id(
-                    record.transition_sequence,
-                    record.transition_height,
-                    record.previous_catalog,
-                    record.previous_lineage_root,
-                    record.updated_catalog,
-                    record.updated_lineage_root,
-                )
-                || record.previous_catalog == record.updated_catalog
-                    && record.previous_lineage_root == record.updated_lineage_root
-                || lineage_root_is_zero(record.previous_lineage_root)
-                || lineage_root_is_zero(record.updated_lineage_root)
-                || !transition_ids.insert(record.transition_id)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal contains an invalid or duplicate transition",
-                ));
-            }
-            for bindings in [&record.previous_bindings, &record.updated_bindings] {
-                self.validate_geometry_binding_set(bindings)?;
-            }
-            if geometry_catalog_fingerprint(&record.previous_bindings) != record.previous_catalog
-                || geometry_catalog_fingerprint(&record.updated_bindings) != record.updated_catalog
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal catalog fingerprint does not match its bindings",
-                ));
-            }
-            if record_index > 0
-                && (journal.records[record_index - 1].updated_catalog != record.previous_catalog
-                    || journal.records[record_index - 1].updated_lineage_root
-                        != record.previous_lineage_root)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal transition chain is not contiguous",
-                ));
-            }
-            let transition_hex = hex::encode(record.transition_id.as_ref());
-            let previous_by_lane = record
-                .previous_bindings
-                .iter()
-                .map(|binding| (binding.lane_id, binding))
-                .collect::<BTreeMap<_, _>>();
-            let updated_by_lane = record
-                .updated_bindings
-                .iter()
-                .map(|binding| (binding.lane_id, binding))
-                .collect::<BTreeMap<_, _>>();
-            if record
-                .operations
-                .windows(2)
-                .any(|pair| pair[0].lane_id >= pair[1].lane_id)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal operations are duplicated or unsorted",
-                ));
-            }
-            let mut lane_ids = BTreeSet::new();
-            for operation in &record.operations {
-                if !lane_ids.insert(operation.lane_id)
-                    || operation
-                        .previous
-                        .as_ref()
-                        .is_some_and(|binding| binding.lane_id != operation.lane_id)
-                    || operation
-                        .updated
-                        .as_ref()
-                        .is_some_and(|binding| binding.lane_id != operation.lane_id)
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains duplicate or mismatched lane operations",
-                    ));
-                }
-                let expected_root = format!(
-                    "retired/lane_geometry/{transition_hex}/lane_{:010}",
-                    operation.lane_id.as_u32()
-                );
-                let expected_paths = [
-                    format!("{expected_root}/previous_blocks"),
-                    format!("{expected_root}/previous_merge.log"),
-                    format!("{expected_root}/unpublished_blocks"),
-                    format!("{expected_root}/unpublished_merge.log"),
-                ];
-                let actual_paths = [
-                    &operation.archived_blocks_path,
-                    &operation.archived_merge_path,
-                    &operation.unpublished_blocks_path,
-                    &operation.unpublished_merge_path,
-                ];
-                if actual_paths
-                    .iter()
-                    .zip(expected_paths.iter())
-                    .any(|(actual, expected)| *actual != expected)
-                    || actual_paths
-                        .iter()
-                        .any(|path| !retained_paths.insert((*path).clone()))
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains forged or colliding archive paths",
-                    ));
-                }
-                for binding in operation.previous.iter().chain(operation.updated.iter()) {
-                    self.validate_geometry_binding_from_journal(binding)?;
-                }
-                if operation.previous.as_ref() != previous_by_lane.get(&operation.lane_id).copied()
-                    || operation.updated.as_ref()
-                        != updated_by_lane.get(&operation.lane_id).copied()
-                {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry operation does not match its authenticated catalog bindings",
-                    ));
-                }
-                let shape_is_valid = match operation.kind {
-                    LaneGeometryOperationKind::Create => {
-                        operation.previous.is_none() && operation.updated.is_some()
-                    }
-                    LaneGeometryOperationKind::Retire => {
-                        operation.previous.is_some() && operation.updated.is_none()
-                    }
-                    LaneGeometryOperationKind::Replace => operation
-                        .previous
-                        .as_ref()
-                        .zip(operation.updated.as_ref())
-                        .is_some_and(|(previous, updated)| {
-                            previous.incarnation != updated.incarnation
-                                || previous.activation_height != updated.activation_height
-                        }),
-                    LaneGeometryOperationKind::Relabel => operation
-                        .previous
-                        .as_ref()
-                        .zip(operation.updated.as_ref())
-                        .is_some_and(|(previous, updated)| {
-                            previous.incarnation == updated.incarnation
-                                && previous.activation_height == updated.activation_height
-                                && (previous.blocks_path != updated.blocks_path
-                                    || previous.merge_path != updated.merge_path)
-                        }),
-                };
-                if !shape_is_valid {
-                    return Err(self.geometry_error(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal contains an invalid operation shape",
-                    ));
-                }
-            }
-            let expected_changed_lanes = previous_by_lane
-                .keys()
-                .chain(updated_by_lane.keys())
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter(|lane_id| {
-                    previous_by_lane.get(lane_id).copied() != updated_by_lane.get(lane_id).copied()
-                })
-                .count();
-            if record.operations.len() != expected_changed_lanes {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal omits or invents a catalog binding operation",
-                ));
-            }
-        }
-        Ok(())
+        self.validate_pending_lane_geometry_gc(journal)
     }
 
     fn validate_lane_geometry_checkpoint(
         &self,
         checkpoint: &LaneGeometrySnapshotCheckpoint,
     ) -> Result<()> {
-        if checkpoint.version != CHECKPOINT_VERSION
-            || checkpoint
-                .snapshot_state_hash
-                .as_ref()
-                .iter()
-                .all(|byte| *byte == 0)
-            || lineage_root_is_zero(checkpoint.lineage_root)
-            || checkpoint.catalog != geometry_catalog_fingerprint(&checkpoint.bindings)
-            || checkpoint.commitment != geometry_checkpoint_commitment(checkpoint)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint commitment or catalog is invalid",
-            ));
-        }
-        self.validate_geometry_binding_set(&checkpoint.bindings)?;
+        validate_lane_geometry_checkpoint_structure(&self.store_root, checkpoint)?;
         self.validate_geometry_merge_releases(
             &checkpoint.merge_releases,
             checkpoint.snapshot_height,
-        )?;
-        if checkpoint.snapshot_height == 0
-            || checkpoint.snapshot_block_hash.is_none()
-            || checkpoint
-                .snapshot_block_hash
-                .is_some_and(|hash| hash.as_ref().iter().all(|byte| *byte == 0))
-            || checkpoint
-                .bindings
-                .iter()
-                .any(|binding| binding.activation_height > checkpoint.snapshot_height)
-            || checkpoint
-                .transition_height
-                .is_some_and(|height| height > checkpoint.snapshot_height)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint height, block hash, or activation is invalid",
-            ));
-        }
-        match (
-            checkpoint.transition_sequence,
-            checkpoint.transition_height,
-            checkpoint.transition_previous_catalog,
-            checkpoint.transition_previous_lineage_root,
-            checkpoint.transition_id,
-        ) {
-            (None, None, None, None, None) => {}
-            (
-                Some(sequence),
-                Some(height),
-                Some(previous_catalog),
-                Some(previous_lineage_root),
-                Some(transition_id),
-            ) if !lineage_root_is_zero(previous_lineage_root)
-                && transition_id
-                    == geometry_transition_id(
-                        sequence,
-                        height,
-                        previous_catalog,
-                        previous_lineage_root,
-                        checkpoint.catalog,
-                        checkpoint.lineage_root,
-                    ) => {}
-            _ => {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry checkpoint transition binding is invalid",
-                ));
-            }
-        }
-        Ok(())
+        )
     }
 
     fn validate_pending_lane_geometry_gc(&self, journal: &LaneGeometryJournal) -> Result<()> {
-        if journal.pending_archive_gc.is_empty() {
-            if journal
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.pending_archive_gc_root.is_some())
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry checkpoint commits a missing pending archive GC set",
-                ));
-            }
-            return Ok(());
-        }
-        let checkpoint = journal.checkpoint.as_ref().ok_or_else(|| {
-            self.geometry_error(
-                ErrorKind::InvalidData,
-                "pending lane geometry GC has no checkpoint",
-            )
-        })?;
-        let retained_ids = journal
-            .records
-            .iter()
-            .map(|record| record.transition_id)
-            .collect::<BTreeSet<_>>();
-        let mut pending_ids = BTreeSet::new();
-        for (index, pending) in journal.pending_archive_gc.iter().enumerate() {
+        for pending in &journal.pending_archive_gc {
             let intent = &pending.intent;
             let standalone = LaneGeometryJournal {
                 version: JOURNAL_VERSION,
@@ -12325,58 +11484,6 @@ impl Kura {
                 records: vec![intent.clone()],
             };
             self.validate_lane_geometry_journal(&standalone)?;
-            if intent.phase != LaneGeometryPhase::CatalogPublished
-                || !pending_ids.insert(intent.transition_id)
-                || retained_ids.contains(&intent.transition_id)
-                || index > 0
-                    && (journal.pending_archive_gc[index - 1].intent.updated_catalog
-                        != intent.previous_catalog
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .updated_lineage_root
-                            != intent.previous_lineage_root
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .transition_sequence
-                            >= intent.transition_sequence
-                        || journal.pending_archive_gc[index - 1]
-                            .intent
-                            .transition_height
-                            > intent.transition_height)
-            {
-                return Err(self.geometry_error(
-                    ErrorKind::InvalidData,
-                    "lane geometry journal has forged or non-contiguous pending archive GC",
-                ));
-            }
-        }
-        if checkpoint.pending_archive_gc_root
-            != Some(geometry_pending_archive_gc_root(
-                &journal.pending_archive_gc,
-            ))
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry checkpoint does not bind its exact pending archive GC set",
-            ));
-        }
-        let last = journal
-            .pending_archive_gc
-            .last()
-            .expect("non-empty pending archive GC");
-        if last.intent.updated_catalog != checkpoint.catalog
-            || last.intent.updated_lineage_root != checkpoint.lineage_root
-            || checkpoint.transition_sequence != Some(last.intent.transition_sequence)
-            || checkpoint.transition_height != Some(last.intent.transition_height)
-            || checkpoint.transition_previous_catalog != Some(last.intent.previous_catalog)
-            || checkpoint.transition_previous_lineage_root
-                != Some(last.intent.previous_lineage_root)
-            || checkpoint.transition_id != Some(last.intent.transition_id)
-        {
-            return Err(self.geometry_error(
-                ErrorKind::InvalidData,
-                "lane geometry pending archive GC does not terminate at its checkpoint",
-            ));
         }
         Ok(())
     }
@@ -12432,7 +11539,7 @@ impl Kura {
     fn remove_accounted_geometry_file(&self, path: &Path) -> Result<()> {
         let before = Self::file_len_or_zero(path)?;
         let accounting_mutation = self.begin_total_disk_usage_mutation();
-        fs::remove_file(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        fs::remove_file(path).map_err(io_error_at(&path))?;
         self.sync_geometry_parent(path.parent())?;
         self.update_disk_usage_delta(before, 0);
         accounting_mutation.finish();
@@ -12452,21 +11559,17 @@ impl Kura {
 
     fn atomic_write_geometry_file(&self, path: &Path, temp: &Path, bytes: &[u8]) -> Result<()> {
         if path.parent() != temp.parent() || path == temp {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "geometry sidecar temp must be a distinct sibling of its target",
-                ),
-                temp.to_path_buf(),
+            return Err(io_error_kind_at(
+                &temp,
+                ErrorKind::InvalidInput,
+                "geometry sidecar temp must be a distinct sibling of its target",
             ));
         }
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GEOMETRY_JOURNAL_BYTES {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "geometry sidecar exceeds the encoded byte limit",
-                ),
-                path.to_path_buf(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidInput,
+                "geometry sidecar exceeds the encoded byte limit",
             ));
         }
         self.validate_geometry_ancestors(path)?;
@@ -12475,12 +11578,10 @@ impl Kura {
             Ok(metadata)
                 if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "geometry sidecar target has an unsafe file type",
-                    ),
-                    path.to_path_buf(),
+                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "geometry sidecar target has an unsafe file type",
                 ));
             }
             Ok(_) => {}
@@ -12503,42 +11604,36 @@ impl Kura {
         let file = match fs::symlink_metadata(temp) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            "geometry sidecar temp collision has an unsafe file type",
-                        ),
-                        temp.to_path_buf(),
+                    return Err(io_error_kind_at(
+                        &temp,
+                        ErrorKind::AlreadyExists,
+                        "geometry sidecar temp collision has an unsafe file type",
                     ));
                 }
                 let mut stale = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(temp)
-                    .map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+                    .map_err(io_error_at(&temp))?;
                 self.verify_open_geometry_file(temp, &stale)?;
                 let intended_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if metadata.len() != intended_len {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            "geometry sidecar temp collision differs from the intended write",
-                        ),
-                        temp.to_path_buf(),
+                    return Err(io_error_kind_at(
+                        &temp,
+                        ErrorKind::AlreadyExists,
+                        "geometry sidecar temp collision differs from the intended write",
                     ));
                 }
                 let mut stale_bytes = Vec::with_capacity(bytes.len());
                 (&mut stale)
                     .take(intended_len.saturating_add(1))
                     .read_to_end(&mut stale_bytes)
-                    .map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+                    .map_err(io_error_at(&temp))?;
                 if stale_bytes != bytes {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            "geometry sidecar temp collision differs from the intended write",
-                        ),
-                        temp.to_path_buf(),
+                    return Err(io_error_kind_at(
+                        &temp,
+                        ErrorKind::AlreadyExists,
+                        "geometry sidecar temp collision differs from the intended write",
                     ));
                 }
                 stale
@@ -12549,11 +11644,9 @@ impl Kura {
                     .write(true)
                     .create_new(true)
                     .open(temp)
-                    .map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+                    .map_err(io_error_at(&temp))?;
                 self.verify_open_geometry_file(temp, &created)?;
-                created
-                    .write_all(bytes)
-                    .map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+                created.write_all(bytes).map_err(io_error_at(&temp))?;
                 created
             }
             Err(error) => return Err(Error::IO(error, temp.to_path_buf())),
@@ -12561,13 +11654,11 @@ impl Kura {
         // Geometry intents and incarnation markers are correctness barriers even when ordinary
         // block fsync is deferred by batching. Always synchronize the file before its directory
         // entry.
-        file.sync_all()
-            .map_err(|error| Error::IO(error, temp.to_path_buf()))?;
+        file.sync_all().map_err(io_error_at(&temp))?;
         self.verify_open_geometry_file(temp, &file)?;
-        fs::rename(temp, path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        fs::rename(temp, path).map_err(io_error_at(&path))?;
         self.verify_open_geometry_file(path, &file)?;
-        file.sync_all()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        file.sync_all().map_err(io_error_at(&path))?;
         self.sync_geometry_parent(path.parent())?;
         let after = self
             .accounted_atomic_geometry_file_len(path)?
@@ -12589,7 +11680,7 @@ impl Kura {
                 ));
             }
             self.geometry_path_identity(directory, true)?;
-            sync_dir(directory).map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+            sync_dir(directory).map_err(io_error_at(&directory))?;
             if directory == self.store_root {
                 break;
             }
@@ -12831,17 +11922,11 @@ impl Kura {
     }
 
     fn geometry_error(&self, kind: ErrorKind, message: &'static str) -> Error {
-        Error::IO(
-            std::io::Error::new(kind, message),
-            self.lane_geometry_journal_path(),
-        )
+        io_error_kind_at(&(self.lane_geometry_journal_path()), kind, message)
     }
 
     fn geometry_error_owned(&self, kind: ErrorKind, message: String) -> Error {
-        Error::IO(
-            std::io::Error::new(kind, message),
-            self.lane_geometry_journal_path(),
-        )
+        io_error_kind_at(&(self.lane_geometry_journal_path()), kind, message)
     }
 
     fn ensure_nonzero_lineage_root(&self, lineage_root: Hash) -> Result<()> {
@@ -12874,25 +11959,19 @@ fn bootstrap_validate_path_kind(store_root: &Path, path: &Path, directory: bool)
         || (directory && !metadata.is_dir())
         || (!directory && (!metadata.is_file() || !Kura::sidecar_is_single_link(&metadata)))
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "bootstrap geometry path is not an authenticated regular path",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "bootstrap geometry path is not an authenticated regular path",
         ));
     }
-    let canonical_root =
-        fs::canonicalize(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
-    let canonical_path =
-        fs::canonicalize(path).map_err(|error| Error::IO(error, path.to_path_buf()))?;
+    let canonical_root = fs::canonicalize(store_root).map_err(io_error_at(&store_root))?;
+    let canonical_path = fs::canonicalize(path).map_err(io_error_at(&path))?;
     if canonical_path != canonical_root.join(relative) {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "bootstrap geometry path traverses a symlink or escapes the store root",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidData,
+            "bootstrap geometry path traverses a symlink or escapes the store root",
         ));
     }
     Ok(true)
@@ -12907,19 +11986,15 @@ fn bootstrap_validate_existing_ancestors(store_root: &Path, path: &Path) -> Resu
         )
     })?;
     validate_relative_path(relative)?;
-    let root_metadata = fs::symlink_metadata(store_root)
-        .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    let root_metadata = fs::symlink_metadata(store_root).map_err(io_error_at(&store_root))?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "bootstrap Kura root is not a non-symlink directory",
-            ),
-            store_root.to_path_buf(),
+        return Err(io_error_kind_at(
+            &store_root,
+            ErrorKind::InvalidData,
+            "bootstrap Kura root is not a non-symlink directory",
         ));
     }
-    let canonical_root =
-        fs::canonicalize(store_root).map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    let canonical_root = fs::canonicalize(store_root).map_err(io_error_at(&store_root))?;
     let components = relative.components().collect::<Vec<_>>();
     let mut cursor = store_root.to_path_buf();
     let mut expected = PathBuf::new();
@@ -12932,23 +12007,18 @@ fn bootstrap_validate_existing_ancestors(store_root: &Path, path: &Path) -> Resu
             Err(error) => return Err(Error::IO(error, cursor)),
         };
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "bootstrap geometry ancestor is not a non-symlink directory",
-                ),
-                cursor,
+            return Err(io_error_kind_at(
+                &cursor,
+                ErrorKind::InvalidData,
+                "bootstrap geometry ancestor is not a non-symlink directory",
             ));
         }
-        let canonical =
-            fs::canonicalize(&cursor).map_err(|error| Error::IO(error, cursor.clone()))?;
+        let canonical = fs::canonicalize(&cursor).map_err(io_error_at(&cursor))?;
         if canonical != canonical_root.join(&expected) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "bootstrap geometry ancestor escapes the Kura store root",
-                ),
-                cursor,
+            return Err(io_error_kind_at(
+                &cursor,
+                ErrorKind::InvalidData,
+                "bootstrap geometry ancestor escapes the Kura store root",
             ));
         }
     }

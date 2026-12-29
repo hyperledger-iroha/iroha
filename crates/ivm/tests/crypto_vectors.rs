@@ -1,9 +1,9 @@
 //! Cross-backend crypto/vector conformance checks.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
 use ivm::{AccelerationConfig, aesdec, aesdec_impl, aesenc, aesenc_impl, sha256_compress, vadd32};
 use sha2::{Digest, Sha256};
+
+use crate::acceleration_test_common::AccelConfigGuard;
 
 const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -25,33 +25,6 @@ fn state_to_bytes(state: [u32; 8]) -> [u8; 32] {
         out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
-}
-
-struct AccelConfigGuard {
-    _lock: MutexGuard<'static, ()>,
-    original: AccelerationConfig,
-}
-
-impl AccelConfigGuard {
-    fn new() -> Self {
-        fn accel_test_lock() -> &'static Mutex<()> {
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            LOCK.get_or_init(|| Mutex::new(()))
-        }
-        let lock = accel_test_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        Self {
-            _lock: lock,
-            original: ivm::acceleration_config(),
-        }
-    }
-}
-
-impl Drop for AccelConfigGuard {
-    fn drop(&mut self) {
-        ivm::set_acceleration_config(self.original);
-    }
 }
 
 #[test]

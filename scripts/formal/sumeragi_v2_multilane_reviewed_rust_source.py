@@ -25,7 +25,7 @@ REVIEWED_RUST_INCLUDE_MANIFEST_RELATIVE = Path(
     "scripts/formal/sumeragi_v2_proof_ledger_source_seal_contracts.py"
 )
 REVIEWED_RUST_INCLUDE_MANIFEST_SHA256 = (
-    "6689c2ef7d6004b99a93afa73933bc2e01f5c9c7759e9c51786911363359ccdb"
+    "3a22332def9be77e48a73efc96e8d3443d1f843a90088c28a1eb484ee139fb6a"
 )
 WIRE_RELEASE_INVARIANT_SOURCE_CHECKS = (
     (
@@ -81,7 +81,8 @@ WIRE_RELEASE_INVARIANT_SOURCE_CHECKS = (
             "source-sealed-legacy-codec-guard command 0",
             "bash scripts/check_no_legacy_codec.sh",
             "native-amx-rust-fixture-check command 0",
-            "sumeragi_v2_wire_fixtures -- --check",
+            "regenerate_native_amx_rust_fixtures_twice",
+            "--check-regeneration rust-fixtures",
         ),
     ),
 )

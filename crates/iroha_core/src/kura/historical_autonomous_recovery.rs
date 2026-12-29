@@ -33,51 +33,41 @@ fn bounded_historical_autonomous_recovery_entries<T>(
     if record_limit > HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS
         || aggregate_byte_limit > HISTORICAL_AUTONOMOUS_RECOVERY_HARD_MAX_AGGREGATE_BYTES
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "historical autonomous recovery scan exceeds its hard bounds",
-            ),
-            directory.to_path_buf(),
+        return Err(io_error_kind_at(
+            &directory,
+            ErrorKind::InvalidInput,
+            "historical autonomous recovery scan exceeds its hard bounds",
         ));
     }
 
-    let before = std::fs::symlink_metadata(directory)
-        .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+    let before = std::fs::symlink_metadata(directory).map_err(io_error_at(&directory))?;
     if before.file_type().is_symlink() || !before.file_type().is_dir() {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "historical autonomous recovery namespace is not a direct directory",
-            ),
-            directory.to_path_buf(),
+        return Err(io_error_kind_at(
+            &directory,
+            ErrorKind::InvalidData,
+            "historical autonomous recovery namespace is not a direct directory",
         ));
     }
-    let entries =
-        std::fs::read_dir(directory).map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+    let entries = std::fs::read_dir(directory).map_err(io_error_at(&directory))?;
     let mut bounded = Vec::with_capacity(record_limit.min(64));
     let mut encoded_bytes = 0_u64;
     for entry in entries {
-        let entry = entry.map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+        let entry = entry.map_err(io_error_at(&directory))?;
         let path = entry.path();
         if bounded.len() >= record_limit {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery record count exceeds its hard bound",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery record count exceeds its hard bound",
             ));
         }
         if path.parent() != Some(directory)
             || !historical_autonomous_recovery_record_name_is_canonical(&entry.file_name())
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery namespace has a temporary, noncanonical, or unknown entry",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery namespace has a temporary, noncanonical, or unknown entry",
             ));
         }
         let (bound, metadata) = bind(&path)?;
@@ -87,63 +77,50 @@ fn bounded_historical_autonomous_recovery_entries<T>(
             || metadata.len() == 0
             || metadata.len() > u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES)?
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery entry is empty, linked, non-regular, or oversized",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery entry is empty, linked, non-regular, or oversized",
             ));
         }
         encoded_bytes = encoded_bytes
             .checked_add(metadata.len())
             .filter(|bytes| *bytes <= aggregate_byte_limit)
             .ok_or_else(|| {
-                Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "historical autonomous recovery bytes exceed their hard bound",
-                    ),
-                    directory.to_path_buf(),
+                io_error_kind_at(
+                    &directory,
+                    ErrorKind::InvalidData,
+                    "historical autonomous recovery bytes exceed their hard bound",
                 )
             })?;
-        let after_bind =
-            std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+        let after_bind = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
         if !Kura::sidecar_file_metadata_unchanged(&metadata, &after_bind) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery entry changed during its bounded scan",
-                ),
-                path,
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery entry changed during its bounded scan",
             ));
         }
         bounded.push((path, bound, metadata));
     }
-    let after = std::fs::symlink_metadata(directory)
-        .map_err(|error| Error::IO(error, directory.to_path_buf()))?;
+    let after = std::fs::symlink_metadata(directory).map_err(io_error_at(&directory))?;
     if after.file_type().is_symlink()
         || !after.file_type().is_dir()
         || !Kura::sidecar_directory_metadata_unchanged(&before, &after)
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidData,
-                "historical autonomous recovery namespace changed during its bounded scan",
-            ),
-            directory.to_path_buf(),
+        return Err(io_error_kind_at(
+            &directory,
+            ErrorKind::InvalidData,
+            "historical autonomous recovery namespace changed during its bounded scan",
         ));
     }
     for (path, _, accounted) in &bounded {
-        let current =
-            std::fs::symlink_metadata(path).map_err(|error| Error::IO(error, path.clone()))?;
+        let current = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         if !Kura::sidecar_file_metadata_unchanged(accounted, &current) {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "historical autonomous recovery entry changed after bounded accounting",
-                ),
-                path.clone(),
+            return Err(io_error_kind_at(
+                &path,
+                ErrorKind::InvalidData,
+                "historical autonomous recovery entry changed after bounded accounting",
             ));
         }
     }
@@ -307,10 +284,7 @@ macro_rules! kura_historical_autonomous_recovery_methods {
             path: PathBuf,
             detail: impl Into<String>,
         ) -> Error {
-            Error::IO(
-                std::io::Error::new(ErrorKind::InvalidData, detail.into()),
-                path,
-            )
+            io_error_kind_at(&path, ErrorKind::InvalidData, detail.into())
         }
 
         fn validate_historical_autonomous_recovery_record_shape(
@@ -706,7 +680,7 @@ macro_rules! kura_historical_autonomous_recovery_methods {
                         remaining_bytes,
                         |path| {
                             let metadata = std::fs::symlink_metadata(path)
-                                .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                                .map_err(io_error_at(&path))?;
                             Ok((metadata.clone(), metadata))
                         },
                     )?;
@@ -890,7 +864,7 @@ macro_rules! kura_historical_autonomous_recovery_methods {
                         false,
                         Some(&namespace),
                     )
-                    .map_err(|error| Error::IO(error, index_path.clone()))?;
+                    .map_err(io_error_at(&index_path))?;
                     let index_len = index_metadata.file.len();
                     let layout = SidecarIndexLayout::read_from(&mut index, index_len).map_err(
                         |reason| {
@@ -942,12 +916,12 @@ macro_rules! kura_historical_autonomous_recovery_methods {
                 false,
                 Some(&route.namespace),
             )
-            .map_err(|error| Error::IO(error, route.namespace.index_path.clone()))?;
+            .map_err(io_error_at(&route.namespace.index_path))?;
             let mut entry_bytes = [0_u8; PIPELINE_INDEX_ENTRY_SIZE];
             index
                 .seek(SeekFrom::Start(entry_position))
                 .and_then(|_| index.read_exact(&mut entry_bytes))
-                .map_err(|error| Error::IO(error, route.namespace.index_path.clone()))?;
+                .map_err(io_error_at(&route.namespace.index_path))?;
             if SidecarIndexEntry::from_bytes(entry_bytes).len == 0 {
                 return Ok(None);
             }
@@ -1592,7 +1566,7 @@ macro_rules! kura_historical_autonomous_recovery_methods {
                         "historical autonomous recovery directory disappeared after creation",
                     )
                 })?;
-                sync_dir(parent).map_err(|error| Error::IO(error, parent.to_path_buf()))?;
+                sync_dir(parent).map_err(io_error_at(&parent))?;
             }
 
             if let Some(existing) =
@@ -1768,364 +1742,11 @@ mod historical_autonomous_recovery_bound_tests {
             record_limit,
             aggregate_byte_limit,
             |path| {
-                let metadata = std::fs::symlink_metadata(path)
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+                let metadata = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
                 Ok(((), metadata))
             },
         )
     }
 
-    #[test]
-    fn aggregate_byte_bound_is_exact_and_duplicate_aware() {
-        let limit = V2_PENDING_CONTROL_SIDECAR_BYTES_MIN as u64;
-        assert_eq!(
-            accumulate_historical_autonomous_recovery_bytes(limit - 1, 1, false, limit),
-            Some(limit),
-        );
-        assert_eq!(
-            accumulate_historical_autonomous_recovery_bytes(limit, 1, false, limit),
-            None,
-            "one unique byte beyond the aggregate bound must fail",
-        );
-        assert_eq!(
-            accumulate_historical_autonomous_recovery_bytes(
-                limit,
-                HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES,
-                true,
-                limit,
-            ),
-            Some(limit),
-            "an exact immutable duplicate must not consume aggregate bytes twice",
-        );
-    }
-
-    #[test]
-    fn bounded_namespace_honors_lower_and_higher_configured_limits() {
-        let lower = tempfile::tempdir().expect("temporary lower-bound namespace");
-        std::fs::write(lower.path().join(canonical_record_name(0)), [0_u8, 1_u8])
-            .expect("write lower-bound historical recovery record");
-        scan_metadata(lower.path(), 1, 1)
-            .expect_err("the caller's configured lower byte bound must be enforced");
-
-        let higher = tempfile::tempdir().expect("temporary higher-bound namespace");
-        std::fs::write(higher.path().join(canonical_record_name(0)), [0_u8])
-            .expect("write higher-bound historical recovery record");
-        let configured_higher = HISTORICAL_AUTONOMOUS_RECOVERY_HARD_MAX_AGGREGATE_BYTES;
-        assert!(configured_higher > TEST_AGGREGATE_BYTE_LIMIT);
-        let (records, bytes) = scan_metadata(higher.path(), 1, configured_higher)
-            .expect("a valid configured limit above the release default must be accepted");
-        assert_eq!(records.len(), 1);
-        assert_eq!(bytes, 1);
-
-        scan_metadata(
-            higher.path(),
-            1,
-            HISTORICAL_AUTONOMOUS_RECOVERY_HARD_MAX_AGGREGATE_BYTES.saturating_add(1),
-        )
-        .expect_err("a configured byte limit above the hard maximum must fail closed");
-    }
-
-    #[test]
-    fn bounded_namespace_rejects_same_path_mutation_during_accounting() {
-        let temp = tempfile::tempdir().expect("temporary mutation namespace");
-        let path = temp.path().join(canonical_record_name(0));
-        std::fs::write(&path, [0_u8]).expect("write historical recovery record");
-
-        bounded_historical_autonomous_recovery_entries(
-            temp.path(),
-            1,
-            TEST_AGGREGATE_BYTE_LIMIT,
-            |path| {
-                let accounted = std::fs::symlink_metadata(path)
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-                std::fs::write(path, [0_u8, 1_u8])
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-                Ok(((), accounted))
-            },
-        )
-        .expect_err("same-path mutation after metadata accounting must fail closed");
-    }
-
-    #[test]
-    fn bounded_namespace_rechecks_every_file_after_enumeration() {
-        let temp = tempfile::tempdir().expect("temporary post-enumeration mutation namespace");
-        for index in 0..2 {
-            std::fs::write(temp.path().join(canonical_record_name(index)), [0_u8])
-                .expect("write historical recovery record");
-        }
-        let mut first_accounted_path: Option<PathBuf> = None;
-
-        bounded_historical_autonomous_recovery_entries(
-            temp.path(),
-            2,
-            TEST_AGGREGATE_BYTE_LIMIT,
-            |path| {
-                let accounted = std::fs::symlink_metadata(path)
-                    .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-                if let Some(first) = &first_accounted_path {
-                    std::fs::write(first, [0_u8, 1_u8])
-                        .map_err(|error| Error::IO(error, first.to_path_buf()))?;
-                } else {
-                    first_accounted_path = Some(path.to_path_buf());
-                }
-                Ok(((), accounted))
-            },
-        )
-        .expect_err(
-            "an earlier entry changed while a later entry was bound must fail final accounting",
-        );
-    }
-
-    #[test]
-    fn decoded_bytes_must_match_the_scanner_accounted_identity_and_length() {
-        let temp = tempfile::tempdir().expect("temporary decode-accounting namespace");
-        let path = temp.path().join(canonical_record_name(0));
-        std::fs::write(&path, [0_u8]).expect("write accounted historical recovery record");
-        let accounted = std::fs::symlink_metadata(&path).expect("accounted record metadata");
-        let directory =
-            std::fs::symlink_metadata(temp.path()).expect("recovery directory metadata");
-        let canonical_path = std::fs::canonicalize(&path).expect("canonical recovery path");
-
-        let length_drift = vec![0_u8, 1_u8];
-        let length_mismatch = StableSidecarRead {
-            bytes_hash: Hash::new(&length_drift),
-            bytes: length_drift,
-            metadata: StableSidecarMetadata {
-                canonical_path: canonical_path.clone(),
-                file: accounted.clone(),
-                directory: directory.clone(),
-            },
-        };
-        assert!(
-            !historical_autonomous_recovery_read_matches_accounting(&accounted, &length_mismatch,),
-            "bytes with a different scanner-accounted length must never reach decoding",
-        );
-
-        let replacement = temp.path().join("replacement");
-        let replacement_bytes = vec![1_u8];
-        std::fs::write(&replacement, &replacement_bytes).expect("write same-length replacement");
-        std::fs::remove_file(&path).expect("remove scanner-accounted record");
-        std::fs::rename(&replacement, &path).expect("install same-path replacement");
-        let identity_mismatch = StableSidecarRead {
-            bytes_hash: Hash::new(&replacement_bytes),
-            bytes: replacement_bytes,
-            metadata: StableSidecarMetadata {
-                canonical_path,
-                file: std::fs::symlink_metadata(&path).expect("replacement record metadata"),
-                directory,
-            },
-        };
-        assert!(
-            !historical_autonomous_recovery_read_matches_accounting(&accounted, &identity_mismatch,),
-            "same-path and same-length replacement metadata must never reach decoding",
-        );
-    }
-
-    #[test]
-    fn bounded_namespace_accepts_exact_record_and_aggregate_limits() {
-        let temp = tempfile::tempdir().expect("temporary historical recovery namespace");
-        for index in 0..HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS {
-            std::fs::write(temp.path().join(canonical_record_name(index)), [0_u8])
-                .expect("write bounded historical recovery record");
-        }
-        let (records, bytes) = scan_metadata(
-            temp.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect("the exact record-count boundary is valid");
-        assert_eq!(records.len(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS);
-        assert_eq!(
-            bytes,
-            u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS)
-                .expect("record count fits u64")
-        );
-
-        let aggregate = tempfile::tempdir().expect("temporary aggregate-bound namespace");
-        let mut remaining = TEST_AGGREGATE_BYTE_LIMIT;
-        let mut index = 0_usize;
-        while remaining != 0 {
-            let len = remaining.min(
-                u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES)
-                    .expect("record byte limit fits u64"),
-            );
-            let file = std::fs::File::create(aggregate.path().join(canonical_record_name(index)))
-                .expect("create sparse historical recovery record");
-            file.set_len(len)
-                .expect("size sparse historical recovery record");
-            remaining -= len;
-            index = index.saturating_add(1);
-        }
-        let (records, bytes) = scan_metadata(
-            aggregate.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect("the exact aggregate-byte boundary is valid");
-        assert_eq!(records.len(), index);
-        assert_eq!(bytes, TEST_AGGREGATE_BYTE_LIMIT);
-    }
-
-    #[test]
-    fn bounded_namespace_rejects_count_size_and_aggregate_overflow() {
-        let count = tempfile::tempdir().expect("temporary count-overflow namespace");
-        for index in 0..=HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS {
-            std::fs::write(count.path().join(canonical_record_name(index)), [0_u8])
-                .expect("write count-overflow historical recovery record");
-        }
-        scan_metadata(
-            count.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("the 4,097th historical recovery record must fail");
-
-        let oversized = tempfile::tempdir().expect("temporary oversized-record namespace");
-        let file = std::fs::File::create(oversized.path().join(canonical_record_name(0)))
-            .expect("create oversized sparse historical recovery record");
-        file.set_len(
-            u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES)
-                .expect("record byte limit fits u64")
-                .saturating_add(1),
-        )
-        .expect("size oversized sparse historical recovery record");
-        scan_metadata(
-            oversized.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("one byte beyond the per-record bound must fail");
-
-        let aggregate = tempfile::tempdir().expect("temporary aggregate-overflow namespace");
-        let per_record = u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES)
-            .expect("record byte limit fits u64");
-        let full_records = TEST_AGGREGATE_BYTE_LIMIT / per_record;
-        for index in 0..usize::try_from(full_records).expect("record count fits usize") {
-            let file = std::fs::File::create(aggregate.path().join(canonical_record_name(index)))
-                .expect("create aggregate sparse historical recovery record");
-            file.set_len(per_record)
-                .expect("size aggregate sparse historical recovery record");
-        }
-        std::fs::write(
-            aggregate.path().join(canonical_record_name(
-                usize::try_from(full_records).expect("count fits"),
-            )),
-            [0_u8],
-        )
-        .expect("write one byte beyond aggregate historical recovery limit");
-        scan_metadata(
-            aggregate.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("one byte beyond the aggregate bound must fail");
-    }
-
-    #[test]
-    fn bounded_namespace_rejects_noncanonical_and_nested_entries() {
-        for name in [
-            ".kura-sidecar-pending".to_owned(),
-            "ABCDEF.norito".to_owned(),
-            format!("{}.norito", "A".repeat(Hash::LENGTH.saturating_mul(2))),
-        ] {
-            let temp = tempfile::tempdir().expect("temporary malformed-name namespace");
-            std::fs::write(temp.path().join(name), [0_u8])
-                .expect("write malformed historical recovery entry");
-            scan_metadata(
-                temp.path(),
-                HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-                TEST_AGGREGATE_BYTE_LIMIT,
-            )
-            .expect_err("a temporary, short, or uppercase filename must fail");
-        }
-
-        let nested = tempfile::tempdir().expect("temporary nested-entry namespace");
-        std::fs::create_dir(nested.path().join(canonical_record_name(0)))
-            .expect("create nested historical recovery entry");
-        scan_metadata(
-            nested.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("a nested directory must fail");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bounded_namespace_rejects_symlinks_and_hardlinks() {
-        use std::os::unix::fs::symlink;
-
-        let symlinked = tempfile::tempdir().expect("temporary symlink namespace");
-        let outside = tempfile::NamedTempFile::new().expect("symlink target");
-        symlink(
-            outside.path(),
-            symlinked.path().join(canonical_record_name(0)),
-        )
-        .expect("create historical recovery symlink");
-        scan_metadata(
-            symlinked.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("a record symlink must fail");
-
-        let linked = tempfile::tempdir().expect("temporary hardlink namespace");
-        let first = linked.path().join(canonical_record_name(0));
-        let second = linked.path().join(canonical_record_name(1));
-        std::fs::write(&first, [0_u8]).expect("write hardlink source");
-        std::fs::hard_link(&first, &second).expect("create historical recovery hardlink");
-        scan_metadata(
-            linked.path(),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("a hardlinked historical recovery record must fail");
-
-        let namespace_parent = tempfile::tempdir().expect("temporary namespace parent");
-        let real_namespace = tempfile::tempdir().expect("real historical recovery namespace");
-        symlink(
-            real_namespace.path(),
-            namespace_parent
-                .path()
-                .join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1),
-        )
-        .expect("create historical recovery namespace symlink");
-        scan_metadata(
-            &namespace_parent
-                .path()
-                .join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1),
-            HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS,
-            TEST_AGGREGATE_BYTE_LIMIT,
-        )
-        .expect_err("a namespace symlink must fail");
-    }
-
-    #[test]
-    fn block_store_accounting_counts_recognized_nested_records_once() {
-        let temp = tempfile::tempdir().expect("temporary block store");
-        let lane_artifacts = temp.path().join(LANE_ARTIFACTS_DIR_NAME);
-        std::fs::create_dir(&lane_artifacts).expect("create lane artifacts");
-        let before =
-            Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT)
-                .expect("measure empty block store");
-
-        let historical = lane_artifacts.join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1);
-        std::fs::create_dir(&historical).expect("create historical recovery namespace");
-        let record = historical.join(canonical_record_name(0));
-        let record_bytes = b"bounded historical recovery accounting";
-        std::fs::write(&record, record_bytes).expect("write historical recovery record");
-        let after =
-            Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT)
-                .expect("measure nested recovery record");
-        assert_eq!(
-            after.checked_sub(before),
-            Some(u64::try_from(record_bytes.len()).expect("record length fits u64")),
-            "the recognized nested record must be counted exactly once",
-        );
-
-        std::fs::create_dir(lane_artifacts.join("unexpected_nested_namespace"))
-            .expect("create unexpected nested namespace");
-        Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT)
-            .expect_err("an unrecognized nested lane-artifact namespace must fail closed");
-    }
+    kura_logical_cases!(#[test] sync aggregate_byte_bound_is_exact_and_duplicate_aware, "aggregate_byte_bound_is_exact_and_duplicate_aware", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "27f48fc3a36e21df222f7b0214dddbda8f474b28627fca8d4ee3fda4c4e4dfcf", "3e6ff35f78b7da254d877f83220632dfef86dc59614985960c2dbab19b19580d", "8d72f9b5a4d1ae7136b7b7006dd6ea68760a97a5adb34e98934380891757a470", 3 => { let limit = V2_PENDING_CONTROL_SIDECAR_BYTES_MIN as u64; assert_eq!( accumulate_historical_autonomous_recovery_bytes(limit - 1, 1, false, limit), Some(limit), ); assert_eq!( accumulate_historical_autonomous_recovery_bytes(limit, 1, false, limit), None, "one unique byte beyond the aggregate bound must fail", ); assert_eq!( accumulate_historical_autonomous_recovery_bytes( limit, HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES, true, limit, ), Some(limit), "an exact immutable duplicate must not consume aggregate bytes twice", ); }; #[test] sync bounded_namespace_honors_lower_and_higher_configured_limits, "bounded_namespace_honors_lower_and_higher_configured_limits", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "58ab6a645d86bccaf875b95de003e4df4cbcf52b2636fec07656fd4117c8d32a", "49ac33d05278e9686a012722b27e988082f946d881bc5f2dea7d484b1638966b", "1d540f14a7c3e5f399222626f69a46481c8b42edbb83d3790e790fc83f3a9c69", 3 => { let lower = tempfile::tempdir().expect("temporary lower-bound namespace"); std::fs::write(lower.path().join(canonical_record_name(0)), [0_u8, 1_u8]) .expect("write lower-bound historical recovery record"); scan_metadata(lower.path(), 1, 1) .expect_err("the caller's configured lower byte bound must be enforced"); let higher = tempfile::tempdir().expect("temporary higher-bound namespace"); std::fs::write(higher.path().join(canonical_record_name(0)), [0_u8]) .expect("write higher-bound historical recovery record"); let configured_higher = HISTORICAL_AUTONOMOUS_RECOVERY_HARD_MAX_AGGREGATE_BYTES; assert!(configured_higher > TEST_AGGREGATE_BYTE_LIMIT); let (records, bytes) = scan_metadata(higher.path(), 1, configured_higher) .expect("a valid configured limit above the release default must be accepted"); assert_eq!(records.len(), 1); assert_eq!(bytes, 1); scan_metadata( higher.path(), 1, HISTORICAL_AUTONOMOUS_RECOVERY_HARD_MAX_AGGREGATE_BYTES.saturating_add(1), ) .expect_err("a configured byte limit above the hard maximum must fail closed"); }; #[test] sync bounded_namespace_rejects_same_path_mutation_during_accounting, "bounded_namespace_rejects_same_path_mutation_during_accounting", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "696ab13ff4b1008632d8e54109d759d8893162073943cca117711bb10ce8dd4f", "c1b54ca5b22783fdc7a40e8ba42860e6341f17965a1d284699badfedbc9d16cc", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let temp = tempfile::tempdir().expect("temporary mutation namespace"); let path = temp.path().join(canonical_record_name(0)); std::fs::write(&path, [0_u8]).expect("write historical recovery record"); bounded_historical_autonomous_recovery_entries( temp.path(), 1, TEST_AGGREGATE_BYTE_LIMIT, |path| { let accounted = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?; std::fs::write(path, [0_u8, 1_u8]).map_err(io_error_at(&path))?; Ok(((), accounted)) }, ) .expect_err("same-path mutation after metadata accounting must fail closed"); }; #[test] sync bounded_namespace_rechecks_every_file_after_enumeration, "bounded_namespace_rechecks_every_file_after_enumeration", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9cc9d217b5583ae9aa02c4dc9c01f6538260ad68b9779f39ec0ce26654e7895a", "c5f97b7f916d50674af24a5ec5b5e7bd5511901005cecfa8f36702ac6ee764c4", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let temp = tempfile::tempdir().expect("temporary post-enumeration mutation namespace"); for index in 0..2 { std::fs::write(temp.path().join(canonical_record_name(index)), [0_u8]) .expect("write historical recovery record"); } let mut first_accounted_path: Option<PathBuf> = None; bounded_historical_autonomous_recovery_entries( temp.path(), 2, TEST_AGGREGATE_BYTE_LIMIT, |path| { let accounted = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?; if let Some(first) = &first_accounted_path { std::fs::write(first, [0_u8, 1_u8]).map_err(io_error_at(&first))?; } else { first_accounted_path = Some(path.to_path_buf()); } Ok(((), accounted)) }, ) .expect_err( "an earlier entry changed while a later entry was bound must fail final accounting", ); }; #[test] sync decoded_bytes_must_match_the_scanner_accounted_identity_and_length, "decoded_bytes_must_match_the_scanner_accounted_identity_and_length", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "780918a67bf4189259117b3b4b8ea4ac961f441a3aa22e9b0e79d3d215b3b150", "e4eafb6bc2b87218f71482d7c2b8855ef2af677c15055743ac79a5064128722d", "95c9a805c9a84089078e0f7f09c892b988024555f0a9be979845e20b40792b7d", 2 => { let temp = tempfile::tempdir().expect("temporary decode-accounting namespace"); let path = temp.path().join(canonical_record_name(0)); std::fs::write(&path, [0_u8]).expect("write accounted historical recovery record"); let accounted = std::fs::symlink_metadata(&path).expect("accounted record metadata"); let directory = std::fs::symlink_metadata(temp.path()).expect("recovery directory metadata"); let canonical_path = std::fs::canonicalize(&path).expect("canonical recovery path"); let length_drift = vec![0_u8, 1_u8]; let length_mismatch = StableSidecarRead { bytes_hash: Hash::new(&length_drift), bytes: length_drift, metadata: StableSidecarMetadata { canonical_path: canonical_path.clone(), file: accounted.clone(), directory: directory.clone(), }, }; assert!( !historical_autonomous_recovery_read_matches_accounting(&accounted, &length_mismatch,), "bytes with a different scanner-accounted length must never reach decoding", ); let replacement = temp.path().join("replacement"); let replacement_bytes = vec![1_u8]; std::fs::write(&replacement, &replacement_bytes).expect("write same-length replacement"); std::fs::remove_file(&path).expect("remove scanner-accounted record"); std::fs::rename(&replacement, &path).expect("install same-path replacement"); let identity_mismatch = StableSidecarRead { bytes_hash: Hash::new(&replacement_bytes), bytes: replacement_bytes, metadata: StableSidecarMetadata { canonical_path, file: std::fs::symlink_metadata(&path).expect("replacement record metadata"), directory, }, }; assert!( !historical_autonomous_recovery_read_matches_accounting(&accounted, &identity_mismatch,), "same-path and same-length replacement metadata must never reach decoding", ); }; #[test] sync bounded_namespace_accepts_exact_record_and_aggregate_limits, "bounded_namespace_accepts_exact_record_and_aggregate_limits", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ee0cfc6a5d90567b20d3ae4a6b06dbdcdfe655578bb63bc37e2574190d5c5ffb", "6c5fa053f199edb0212ac6c6b2ebcd7ca3ca7902fcf066703e9a6d0ef79b47d1", "c82e3382bb556b96ecd4dd6d7d9e429069d8b3c774cbc4ff2594da6583cd152d", 4 => { let temp = tempfile::tempdir().expect("temporary historical recovery namespace"); for index in 0..HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS { std::fs::write(temp.path().join(canonical_record_name(index)), [0_u8]) .expect("write bounded historical recovery record"); } let (records, bytes) = scan_metadata( temp.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect("the exact record-count boundary is valid"); assert_eq!(records.len(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS); assert_eq!( bytes, u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS) .expect("record count fits u64") ); let aggregate = tempfile::tempdir().expect("temporary aggregate-bound namespace"); let mut remaining = TEST_AGGREGATE_BYTE_LIMIT; let mut index = 0_usize; while remaining != 0 { let len = remaining.min( u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES) .expect("record byte limit fits u64"), ); let file = std::fs::File::create(aggregate.path().join(canonical_record_name(index))) .expect("create sparse historical recovery record"); file.set_len(len) .expect("size sparse historical recovery record"); remaining -= len; index = index.saturating_add(1); } let (records, bytes) = scan_metadata( aggregate.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect("the exact aggregate-byte boundary is valid"); assert_eq!(records.len(), index); assert_eq!(bytes, TEST_AGGREGATE_BYTE_LIMIT); }; #[test] sync bounded_namespace_rejects_count_size_and_aggregate_overflow, "bounded_namespace_rejects_count_size_and_aggregate_overflow", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e8f4064591fd94ee50dfa83193de4dc7315cab39e7c8e1b3089c1796b9ebdf05", "c33f081d61525a502d39dd1543142db365b6ffad48dbe11df30ce5af4ea8ca78", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let count = tempfile::tempdir().expect("temporary count-overflow namespace"); for index in 0..=HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS { std::fs::write(count.path().join(canonical_record_name(index)), [0_u8]) .expect("write count-overflow historical recovery record"); } scan_metadata( count.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("the 4,097th historical recovery record must fail"); let oversized = tempfile::tempdir().expect("temporary oversized-record namespace"); let file = std::fs::File::create(oversized.path().join(canonical_record_name(0))) .expect("create oversized sparse historical recovery record"); file.set_len( u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES) .expect("record byte limit fits u64") .saturating_add(1), ) .expect("size oversized sparse historical recovery record"); scan_metadata( oversized.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("one byte beyond the per-record bound must fail"); let aggregate = tempfile::tempdir().expect("temporary aggregate-overflow namespace"); let per_record = u64::try_from(HISTORICAL_AUTONOMOUS_RECOVERY_RECORD_MAX_BYTES) .expect("record byte limit fits u64"); let full_records = TEST_AGGREGATE_BYTE_LIMIT / per_record; for index in 0..usize::try_from(full_records).expect("record count fits usize") { let file = std::fs::File::create(aggregate.path().join(canonical_record_name(index))) .expect("create aggregate sparse historical recovery record"); file.set_len(per_record) .expect("size aggregate sparse historical recovery record"); } std::fs::write( aggregate.path().join(canonical_record_name( usize::try_from(full_records).expect("count fits"), )), [0_u8], ) .expect("write one byte beyond aggregate historical recovery limit"); scan_metadata( aggregate.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("one byte beyond the aggregate bound must fail"); }; #[test] sync bounded_namespace_rejects_noncanonical_and_nested_entries, "bounded_namespace_rejects_noncanonical_and_nested_entries", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0c897a674ddc61023154988afdfc7286893e488e33c5c62fe6735b4195fb2fa9", "a6a161e2fdffa9ba0bb93c8fc16242f665dac2c47e1e95e4261710a00fa47ece", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { for name in [ ".kura-sidecar-pending".to_owned(), "ABCDEF.norito".to_owned(), format!("{}.norito", "A".repeat(Hash::LENGTH.saturating_mul(2))), ] { let temp = tempfile::tempdir().expect("temporary malformed-name namespace"); std::fs::write(temp.path().join(name), [0_u8]) .expect("write malformed historical recovery entry"); scan_metadata( temp.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("a temporary, short, or uppercase filename must fail"); } let nested = tempfile::tempdir().expect("temporary nested-entry namespace"); std::fs::create_dir(nested.path().join(canonical_record_name(0))) .expect("create nested historical recovery entry"); scan_metadata( nested.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("a nested directory must fail"); }; #[cfg(unix)] #[test] sync bounded_namespace_rejects_symlinks_and_hardlinks, "bounded_namespace_rejects_symlinks_and_hardlinks", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "bc17774d4f5837c1ac12aaa855e63fa3467ff1843847a8d639ed8ec2a1aa7c8a", "3833687c3c68bf79a6355f24f43094ecfb1f93ccce00ae5a3131dc6ea5491240", "b9d174082d62ed2b5375a8d8cdfa16cec6495fbe5c65160074d2e430975019e1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { use std::os::unix::fs::symlink; let symlinked = tempfile::tempdir().expect("temporary symlink namespace"); let outside = tempfile::NamedTempFile::new().expect("symlink target"); symlink( outside.path(), symlinked.path().join(canonical_record_name(0)), ) .expect("create historical recovery symlink"); scan_metadata( symlinked.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("a record symlink must fail"); let linked = tempfile::tempdir().expect("temporary hardlink namespace"); let first = linked.path().join(canonical_record_name(0)); let second = linked.path().join(canonical_record_name(1)); std::fs::write(&first, [0_u8]).expect("write hardlink source"); std::fs::hard_link(&first, &second).expect("create historical recovery hardlink"); scan_metadata( linked.path(), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("a hardlinked historical recovery record must fail"); let namespace_parent = tempfile::tempdir().expect("temporary namespace parent"); let real_namespace = tempfile::tempdir().expect("real historical recovery namespace"); symlink( real_namespace.path(), namespace_parent .path() .join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1), ) .expect("create historical recovery namespace symlink"); scan_metadata( &namespace_parent .path() .join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1), HISTORICAL_AUTONOMOUS_RECOVERY_MAX_RECORDS, TEST_AGGREGATE_BYTE_LIMIT, ) .expect_err("a namespace symlink must fail"); }; #[test] sync block_store_accounting_counts_recognized_nested_records_once, "block_store_accounting_counts_recognized_nested_records_once", "crates/iroha_core/src/kura/historical_autonomous_recovery.rs", "sync", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0b8cf81d366141d9929343b07aca1e5cae655b07c0ce832708bc79fb81771f9f", "59003297123453cd4857bf7316a4e51d3dd2e97ea7a47142ffd468e8384bc398", "bce045dc49e2fd99f2cc0a31699cfaa88d15a320009b0de8789fc557d2feef50", 1 => { let temp = tempfile::tempdir().expect("temporary block store"); let lane_artifacts = temp.path().join(LANE_ARTIFACTS_DIR_NAME); std::fs::create_dir(&lane_artifacts).expect("create lane artifacts"); let before = Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT) .expect("measure empty block store"); let historical = lane_artifacts.join(HISTORICAL_AUTONOMOUS_RECOVERY_DIRECTORY_V1); std::fs::create_dir(&historical).expect("create historical recovery namespace"); let record = historical.join(canonical_record_name(0)); let record_bytes = b"bounded historical recovery accounting"; std::fs::write(&record, record_bytes).expect("write historical recovery record"); let after = Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT) .expect("measure nested recovery record"); assert_eq!( after.checked_sub(before), Some(u64::try_from(record_bytes.len()).expect("record length fits u64")), "the recognized nested record must be counted exactly once", ); std::fs::create_dir(lane_artifacts.join("unexpected_nested_namespace")) .expect("create unexpected nested namespace"); Kura::block_store_bytes_with_historical_limit(temp.path(), TEST_AGGREGATE_BYTE_LIMIT) .expect_err("an unrecognized nested lane-artifact namespace must fail closed"); });
 }

@@ -21,13 +21,7 @@ mod scheduler_variant_tests {
         let row_offsets = vec![0, 1, 3, 3, 4, 4];
         let cols = vec![2, 2, 3, 4];
         let indeg = vec![0, 0, 2, 1, 1];
-        let call_hashes = vec![
-            make_hash(10),
-            make_hash(5),
-            make_hash(30),
-            make_hash(7),
-            make_hash(8),
-        ];
+        let call_hashes = block_test_expr!(value => vec![ make_hash(10), make_hash(5), make_hash(30), make_hash(7), make_hash(8), ]);
         (row_offsets, cols, indeg, call_hashes)
     }
 
@@ -98,21 +92,12 @@ mod scheduler_variant_tests {
         let row_offsets = vec![0, 1, 1, 2, 3, 3];
         let cols = vec![1, 3, 4];
         let indeg = vec![0, 1, 0, 1, 1];
-        let call_hashes = vec![
-            make_hash(10),
-            make_hash(12),
-            make_hash(5),
-            make_hash(40),
-            make_hash(50),
-        ];
+        let call_hashes = block_test_expr!(value => vec![ make_hash(10), make_hash(12), make_hash(5), make_hash(40), make_hash(50), ]);
 
-        let wave = super::schedule_components_wave(&components, &row_offsets, &cols, &call_hashes)
-            .expect("component scheduling must succeed (wave)");
+        let wave = block_test_result!(ok => super::schedule_components_wave(&components, &row_offsets, &cols, &call_hashes); "component scheduling must succeed (wave)");
         assert_eq!(wave, vec![2, 3, 4, 0, 1]);
 
-        let heap =
-            super::schedule_components_ready_heap(&components, &row_offsets, &cols, &call_hashes)
-                .expect("component scheduling must succeed (heap)");
+        let heap = block_test_result!(ok => super::schedule_components_ready_heap(&components, &row_offsets, &cols, &call_hashes); "component scheduling must succeed (heap)");
         assert_eq!(heap, vec![2, 3, 4, 0, 1]);
 
         let global_wave = super::schedule_wave_global(&row_offsets, &cols, &indeg, &call_hashes);
@@ -130,9 +115,7 @@ mod scheduler_variant_tests {
         let cols = Vec::new();
         let call_hashes = vec![make_hash(40), make_hash(10), make_hash(30), make_hash(20)];
 
-        let layers =
-            super::conflict_free_component_layers(&components, &row_offsets, &cols, &call_hashes)
-                .expect("singleton components must schedule");
+        let layers = block_test_result!(ok => super::conflict_free_component_layers(&components, &row_offsets, &cols, &call_hashes); "singleton components must schedule");
 
         assert_eq!(layers, vec![vec![1, 3, 2, 0]]);
     }
@@ -142,17 +125,9 @@ mod scheduler_variant_tests {
         let components = vec![vec![2, 0, 1], vec![4, 3]];
         let row_offsets = vec![0, 1, 2, 2, 3, 3];
         let cols = vec![1, 2, 4];
-        let call_hashes = vec![
-            make_hash(20),
-            make_hash(10),
-            make_hash(30),
-            make_hash(15),
-            make_hash(5),
-        ];
+        let call_hashes = block_test_expr!(value => vec![ make_hash(20), make_hash(10), make_hash(30), make_hash(15), make_hash(5), ]);
 
-        let layers =
-            super::conflict_free_component_layers(&components, &row_offsets, &cols, &call_hashes)
-                .expect("component-local chains must schedule");
+        let layers = block_test_result!(ok => super::conflict_free_component_layers(&components, &row_offsets, &cols, &call_hashes); "component-local chains must schedule");
 
         assert_eq!(layers, vec![vec![3, 0], vec![4, 1], vec![2]]);
     }

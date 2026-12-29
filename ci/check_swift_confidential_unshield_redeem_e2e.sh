@@ -67,7 +67,7 @@ touch "${BRIDGE_PATH}/.privacy-production-enabled"
 
 env CARGO_TARGET_DIR="${BRIDGE_TARGET_DIR}" cargo run --locked --offline -q --release \
   --target "${RUST_HOST_TARGET}" \
-  -p iroha_core --example confidential_v2_vk_json -- unshield-v3 1 \
+  -p iroha_core --example confidential_v2_vk_json --features dev-tools -- unshield-v3 1 \
   >"${TMP_DIR}/verifier-record.json"
 python3 - "${TMP_DIR}/verifier-record.json" "${TMP_DIR}/verifier-record.norito" <<'PY'
 import base64

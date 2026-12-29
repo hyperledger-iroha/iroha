@@ -1,6 +1,18 @@
 #![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration coverage for Torii MCP endpoints.
 
+macro_rules! mcp_endpoint_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
+
 use std::{collections::BTreeSet, net::SocketAddr, num::NonZeroU32, sync::Arc};
 
 use axum::{
@@ -303,15 +315,8 @@ fn checked_next_tools_cursor(
         .get("nextCursor")
         .and_then(Value::as_str)
         .map(str::to_owned)?;
-    assert_ne!(
-        requested_cursor,
-        Some(next_cursor.as_str()),
-        "tools/list returned an unchanged nextCursor"
-    );
-    assert!(
-        seen_cursors.insert(next_cursor.clone()),
-        "tools/list repeated cursor {next_cursor}"
-    );
+    mcp_endpoint_exact_check!(ne => requested_cursor, Some(next_cursor.as_str()), "tools/list returned an unchanged nextCursor");
+    mcp_endpoint_exact_check!(bool => seen_cursors.insert(next_cursor.clone()), "tools/list repeated cursor {next_cursor}");
     Some(next_cursor)
 }
 
@@ -339,10 +344,7 @@ fn assert_tool_error(response: &Value, context: &str) {
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| panic!("{context}: expected MCP isError flag, got {response:?}"));
-    assert!(
-        is_error,
-        "{context}: expected MCP tool error, got {response:?}"
-    );
+    mcp_endpoint_exact_check!(bool => is_error, "{context}: expected MCP tool error, got {response:?}");
 }
 
 fn enable_writer_mcp(cfg: &mut iroha_config::parameters::actual::Root) {
@@ -351,16 +353,9 @@ fn enable_writer_mcp(cfg: &mut iroha_config::parameters::actual::Root) {
 }
 
 fn assert_openai_compatible_top_level_input_schema(tool_name: &str, schema: &norito::json::Map) {
-    assert_eq!(
-        schema.get("type").and_then(Value::as_str),
-        Some("object"),
-        "{tool_name} schema must be a top-level object"
-    );
+    mcp_endpoint_exact_check!(eq => schema.get("type").and_then(Value::as_str), Some("object"), "{tool_name} schema must be a top-level object");
     for keyword in ["anyOf", "oneOf", "allOf", "enum", "not"] {
-        assert!(
-            !schema.contains_key(keyword),
-            "{tool_name} schema should not use top-level {keyword}"
-        );
+        mcp_endpoint_exact_check!(bool => !schema.contains_key(keyword), "{tool_name} schema should not use top-level {keyword}");
     }
 }
 
@@ -374,19 +369,13 @@ fn assert_operator_tool_contract(names: &[String]) {
         let mut columns = line.split('\t');
         let expectation = columns.next().expect("tool contract expectation");
         let tool_name = columns.next().expect("tool contract name");
-        assert_eq!(
-            columns.next(),
-            None,
-            "invalid tool contract row {}",
-            line_index + 1
-        );
+        mcp_endpoint_exact_check!(eq => columns.next(), None, "invalid tool contract row {}", line_index + 1);
         let is_present = names.iter().any(|name| name == tool_name);
         match expectation {
             "present" => assert!(is_present, "expected MCP tool `{tool_name}`"),
-            "absent" => assert!(
-                !is_present,
-                "retired or unprojected MCP tool `{tool_name}` leaked"
-            ),
+            "absent" => {
+                mcp_endpoint_exact_check!(bool => !is_present, "retired or unprojected MCP tool `{tool_name}` leaked")
+            }
             _ => panic!(
                 "invalid tool contract expectation on row {}",
                 line_index + 1
@@ -415,24 +404,9 @@ async fn mcp_capabilities_endpoint_exposes_server_metadata() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = read_json_body(response).await;
-    assert_eq!(
-        body.get("protocolVersion").and_then(Value::as_str),
-        Some("2025-06-18")
-    );
-    assert_eq!(
-        body.get("serverInfo")
-            .and_then(|value| value.get("name"))
-            .and_then(Value::as_str),
-        Some("iroha-torii-mcp")
-    );
-    assert!(
-        body.get("capabilities")
-            .and_then(|value| value.get("tools"))
-            .and_then(|value| value.get("count"))
-            .and_then(Value::as_u64)
-            .is_some_and(|count| count > 0),
-        "tool count should be present and positive"
-    );
+    mcp_endpoint_exact_check!(eq => body.get("protocolVersion").and_then(Value::as_str), Some("2025-06-18"));
+    mcp_endpoint_exact_check!(eq => body.get("serverInfo") .and_then(|value| value.get("name")) .and_then(Value::as_str), Some("iroha-torii-mcp"));
+    mcp_endpoint_exact_check!(bool => body.get("capabilities") .and_then(|value| value.get("tools")) .and_then(|value| value.get("count")) .and_then(Value::as_u64) .is_some_and(|count| count > 0), "tool count should be present and positive");
 }
 
 #[tokio::test]
@@ -460,10 +434,7 @@ async fn mcp_connect_session_delete_tools_publish_openai_compatible_schema() {
         assert!(properties.contains_key("sid"));
         assert!(properties.contains_key("session_id"));
         assert!(properties.contains_key("token_management"));
-        assert!(
-            !properties.contains_key("path"),
-            "{name} schema should keep delete parameters flat for OpenAI-compatible clients"
-        );
+        mcp_endpoint_exact_check!(bool => !properties.contains_key("path"), "{name} schema should keep delete parameters flat for OpenAI-compatible clients");
     }
 }
 
@@ -484,16 +455,7 @@ async fn mcp_connect_ticket_tools_publish_openai_compatible_schema() {
             .and_then(Value::as_object)
             .expect("inputSchema object");
         assert_openai_compatible_top_level_input_schema(name, schema);
-        assert_eq!(
-            schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|required| required
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()),
-            Some(vec!["role"])
-        );
+        mcp_endpoint_exact_check!(eq => schema .get("required") .and_then(Value::as_array) .map(|required| required .iter() .filter_map(Value::as_str) .collect::<Vec<_>>()), Some(vec!["role"]));
     }
 }
 
@@ -535,10 +497,7 @@ async fn mcp_all_published_tool_schemas_are_openai_compatible_top_level_objects(
 
     let app = build_router(cfg);
     let tools = list_all_tools(&app).await;
-    assert!(
-        !tools.is_empty(),
-        "tools/list should expose at least one tool"
-    );
+    mcp_endpoint_exact_check!(bool => !tools.is_empty(), "tools/list should expose at least one tool");
 
     for tool in tools {
         let name = tool.get("name").and_then(Value::as_str).expect("tool name");
@@ -571,13 +530,7 @@ async fn mcp_jsonrpc_initialize_list_and_call_connect_ticket() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        initialize
-            .get("result")
-            .and_then(|value| value.get("protocolVersion"))
-            .and_then(Value::as_str),
-        Some("2025-06-18")
-    );
+    mcp_endpoint_exact_check!(eq => initialize .get("result") .and_then(|value| value.get("protocolVersion")) .and_then(Value::as_str), Some("2025-06-18"));
 
     let (status, page1) = post_mcp(
         &app,
@@ -595,13 +548,7 @@ async fn mcp_jsonrpc_initialize_list_and_call_connect_ticket() {
         .and_then(Value::as_array)
         .expect("tools list");
     assert_eq!(page1_tools.len(), 2);
-    assert_eq!(
-        page1
-            .get("result")
-            .and_then(|value| value.get("nextCursor"))
-            .and_then(Value::as_str),
-        Some("2")
-    );
+    mcp_endpoint_exact_check!(eq => page1 .get("result") .and_then(|value| value.get("nextCursor")) .and_then(Value::as_str), Some("2"));
 
     let (status, page2) = post_mcp(
         &app,
@@ -623,11 +570,7 @@ async fn mcp_jsonrpc_initialize_list_and_call_connect_ticket() {
         .expect("tools list page2");
     assert_eq!(page2_tools.len(), 2);
     let connect_ticket_tool = find_tool(&app, "connect.ws.ticket").await;
-    assert_eq!(
-        connect_ticket_tool.get("name").and_then(Value::as_str),
-        Some("connect.ws.ticket"),
-        "connect.ws.ticket should be discoverable across paginated tools/list responses"
-    );
+    mcp_endpoint_exact_check!(eq => connect_ticket_tool.get("name").and_then(Value::as_str), Some("connect.ws.ticket"), "connect.ws.ticket should be discoverable across paginated tools/list responses");
 
     let (status, call) = post_mcp(
         &app,
@@ -653,22 +596,9 @@ async fn mcp_jsonrpc_initialize_list_and_call_connect_ticket() {
         .and_then(|value| value.get("structuredContent"))
         .and_then(Value::as_object)
         .expect("structured content");
-    assert_eq!(
-        structured.get("ws_url").and_then(Value::as_str),
-        Some("wss://node.example/v1/connect/ws?sid=sid-1&role=app")
-    );
-    assert_eq!(
-        structured
-            .get("authorization_header")
-            .and_then(Value::as_str),
-        Some("Bearer secret-token")
-    );
-    assert_eq!(
-        structured
-            .get("sec_websocket_protocol")
-            .and_then(Value::as_str),
-        Some("iroha-connect.token.v1.c2VjcmV0LXRva2Vu")
-    );
+    mcp_endpoint_exact_check!(eq => structured.get("ws_url").and_then(Value::as_str), Some("wss://node.example/v1/connect/ws?sid=sid-1&role=app"));
+    mcp_endpoint_exact_check!(eq => structured .get("authorization_header") .and_then(Value::as_str), Some("Bearer secret-token"));
+    mcp_endpoint_exact_check!(eq => structured .get("sec_websocket_protocol") .and_then(Value::as_str), Some("iroha-connect.token.v1.c2VjcmV0LXRva2Vu"));
 }
 
 #[tokio::test]
@@ -691,10 +621,7 @@ async fn mcp_jsonrpc_initialized_notification_returns_accepted_without_body() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        initialize.get("result").is_some(),
-        "initialize should succeed before the client sends initialized"
-    );
+    mcp_endpoint_exact_check!(bool => initialize.get("result").is_some(), "initialize should succeed before the client sends initialized");
 
     let (status, body) = post_mcp_bytes(
         &app,
@@ -705,10 +632,7 @@ async fn mcp_jsonrpc_initialized_notification_returns_accepted_without_body() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert!(
-        body.is_empty(),
-        "initialized notification should return 202 with no response body"
-    );
+    mcp_endpoint_exact_check!(bool => body.is_empty(), "initialized notification should return 202 with no response body");
 }
 
 #[tokio::test]
@@ -746,43 +670,25 @@ async fn mcp_writer_prefix_policy_lists_only_curated_iroha_tools() {
     let app = build_router(cfg);
     let names = list_all_tool_names(&app).await;
 
-    assert!(
-        !names.is_empty(),
-        "writer+allowlist policy should expose tools"
-    );
-    assert!(
-        names.iter().all(|name| name.starts_with("iroha.")),
-        "expected only curated iroha.* tools, got {names:?}"
-    );
+    mcp_endpoint_exact_check!(bool => !names.is_empty(), "writer+allowlist policy should expose tools");
+    mcp_endpoint_exact_check!(bool => names.iter().all(|name| name.starts_with("iroha.")), "expected only curated iroha.* tools, got {names:?}");
     for required in [
         "iroha.accounts.query",
         "iroha.contracts.call_and_wait",
         "iroha.accounts.onboard",
         "iroha.transactions.submit_and_wait",
     ] {
-        assert!(
-            names.iter().any(|name| name == required),
-            "expected `{required}` in visible tool list, got {names:?}"
-        );
+        mcp_endpoint_exact_check!(bool => names.iter().any(|name| name == required), "expected `{required}` in visible tool list, got {names:?}");
     }
     for retired in [
         "iroha.contracts.deploy",
         "iroha.contracts.deploy_bundle",
         "iroha.contracts.deploy_bundles.get",
     ] {
-        assert!(
-            names.iter().all(|name| name != retired),
-            "retired server-side deployment tool leaked into MCP: {retired}"
-        );
+        mcp_endpoint_exact_check!(bool => names.iter().all(|name| name != retired), "retired server-side deployment tool leaked into MCP: {retired}");
     }
-    assert!(
-        !names.iter().any(|name| name.starts_with("torii.")),
-        "raw torii.* tools must be hidden by the public allowlist"
-    );
-    assert!(
-        !names.iter().any(|name| name.starts_with("connect.")),
-        "connect.* tools must be hidden when the allowlist only permits iroha.*"
-    );
+    mcp_endpoint_exact_check!(bool => !names.iter().any(|name| name.starts_with("torii.")), "raw torii.* tools must be hidden by the public allowlist");
+    mcp_endpoint_exact_check!(bool => !names.iter().any(|name| name.starts_with("connect.")), "connect.* tools must be hidden when the allowlist only permits iroha.*");
 }
 
 #[tokio::test]
@@ -808,17 +714,8 @@ async fn mcp_writer_prefix_policy_rejects_hidden_raw_tool_calls() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        call.get("error").is_some(),
-        "hidden raw tool should be rejected at the JSON-RPC layer"
-    );
-    assert_eq!(
-        call.get("error")
-            .and_then(|value| value.get("data"))
-            .and_then(|value| value.get("error_code"))
-            .and_then(Value::as_str),
-        Some("tool_not_allowed")
-    );
+    mcp_endpoint_exact_check!(bool => call.get("error").is_some(), "hidden raw tool should be rejected at the JSON-RPC layer");
+    mcp_endpoint_exact_check!(eq => call.get("error") .and_then(|value| value.get("data")) .and_then(|value| value.get("error_code")) .and_then(Value::as_str), Some("tool_not_allowed"));
 }
 
 #[tokio::test]
@@ -843,12 +740,7 @@ async fn mcp_jsonrpc_rejects_invalid_json_payload() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = read_json_body(response).await;
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32700)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32700));
 }
 
 #[tokio::test]
@@ -873,12 +765,7 @@ async fn mcp_jsonrpc_rejects_non_object_request() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = read_json_body(response).await;
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32600)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32600));
 }
 
 #[tokio::test]
@@ -924,13 +811,7 @@ async fn mcp_jsonrpc_requires_exact_string_version() {
         let (status, body) = post_mcp(&app, request).await;
 
         assert_eq!(status, StatusCode::OK, "{label}");
-        assert_eq!(
-            body.get("error")
-                .and_then(|value| value.get("code"))
-                .and_then(Value::as_i64),
-            Some(-32600),
-            "{label}"
-        );
+        mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32600), "{label}");
     }
 }
 
@@ -954,12 +835,7 @@ async fn mcp_jsonrpc_enforces_rate_limit() {
 
     let (status, body) = post_mcp(&app, request).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32029)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32029));
 }
 
 #[tokio::test]
@@ -987,19 +863,8 @@ async fn mcp_jsonrpc_rejects_oversized_payload() {
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = read_json_body(response).await;
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32600)
-    );
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("data"))
-            .and_then(|value| value.get("max_request_bytes"))
-            .and_then(Value::as_u64),
-        Some(32)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32600));
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("data")) .and_then(|value| value.get("max_request_bytes")) .and_then(Value::as_u64), Some(32));
 }
 
 #[tokio::test]
@@ -1024,12 +889,7 @@ async fn mcp_jsonrpc_rejects_empty_batch() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = read_json_body(response).await;
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32600)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32600));
 }
 
 #[tokio::test]
@@ -1058,20 +918,8 @@ async fn mcp_jsonrpc_batch_returns_per_call_results() {
     let body = read_json_body(response).await;
     let batch = body.as_array().expect("batch response");
     assert_eq!(batch.len(), 2);
-    assert_eq!(
-        batch[0]
-            .get("result")
-            .and_then(|value| value.get("protocolVersion"))
-            .and_then(Value::as_str),
-        Some("2025-06-18")
-    );
-    assert_eq!(
-        batch[1]
-            .get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32601)
-    );
+    mcp_endpoint_exact_check!(eq => batch[0] .get("result") .and_then(|value| value.get("protocolVersion")) .and_then(Value::as_str), Some("2025-06-18"));
+    mcp_endpoint_exact_check!(eq => batch[1] .get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32601));
 }
 
 #[tokio::test]
@@ -1095,12 +943,7 @@ async fn mcp_jsonrpc_tools_call_unknown_tool_returns_invalid_params() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32602)
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32602));
 }
 
 #[tokio::test]
@@ -1114,19 +957,13 @@ async fn mcp_jsonrpc_rejects_every_unlisted_tool_alias() {
     let names = list_all_tool_names(&app).await;
     assert!(!names.iter().any(|name| name == "torii.post_transaction"));
     assert!(!names.iter().any(|name| name == "torii.healthCheck"));
-    assert!(
-        !names.iter().any(|name| name == "iroha.gov.ballots.zk"),
-        "retired legacy governance ZK-ballot tool must remain absent"
-    );
+    mcp_endpoint_exact_check!(bool => !names.iter().any(|name| name == "iroha.gov.ballots.zk"), "retired legacy governance ZK-ballot tool must remain absent");
     for retired_name in [
         "iroha.sumeragi.evidence.submit",
         "iroha.sumeragi.vrf.commit",
         "iroha.sumeragi.vrf.reveal",
     ] {
-        assert!(
-            !names.iter().any(|name| name == retired_name),
-            "retired Sumeragi mutation tool must remain absent: {retired_name}"
-        );
+        mcp_endpoint_exact_check!(bool => !names.iter().any(|name| name == retired_name), "retired Sumeragi mutation tool must remain absent: {retired_name}");
     }
     assert!(names.iter().any(|name| name == "torii.get_health"));
     assert!(names.iter().any(|name| name == "iroha.transactions.submit"));
@@ -1154,21 +991,8 @@ async fn mcp_jsonrpc_rejects_every_unlisted_tool_alias() {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body.get("error")
-                .and_then(|value| value.get("code"))
-                .and_then(Value::as_i64),
-            Some(-32602),
-            "unlisted alias must be rejected: {alias}"
-        );
-        assert_eq!(
-            body.get("error")
-                .and_then(|value| value.get("data"))
-                .and_then(|value| value.get("error_code"))
-                .and_then(Value::as_str),
-            Some("tool_not_found"),
-            "unlisted alias must not reach dispatch: {alias}"
-        );
+        mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("code")) .and_then(Value::as_i64), Some(-32602), "unlisted alias must be rejected: {alias}");
+        mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("data")) .and_then(|value| value.get("error_code")) .and_then(Value::as_str), Some("tool_not_found"), "unlisted alias must not reach dispatch: {alias}");
     }
 }
 
@@ -1190,10 +1014,7 @@ async fn mcp_jsonrpc_includes_universal_offline_operations_for_operator_profile(
         "torii.get_v1_offline_operations_operation_id",
     ];
     for name in expected {
-        assert!(
-            names.iter().any(|candidate| candidate == name),
-            "universal offline operation is missing from tools/list: {name}"
-        );
+        mcp_endpoint_exact_check!(bool => names.iter().any(|candidate| candidate == name), "universal offline operation is missing from tools/list: {name}");
     }
 
     assert!(names.iter().any(|name| name == "iroha.health"));
@@ -1211,10 +1032,7 @@ async fn mcp_jsonrpc_uncataloged_openapi_operation_fails_closed() {
     let app = build_router(cfg);
     let unprojected_name = "torii.get_v1_accounts";
     let names = list_all_tool_names(&app).await;
-    assert!(
-        !names.iter().any(|name| name == unprojected_name),
-        "OpenAPI presence without an exact catalog MCP projection must not publish a tool"
-    );
+    mcp_endpoint_exact_check!(bool => !names.iter().any(|name| name == unprojected_name), "OpenAPI presence without an exact catalog MCP projection must not publish a tool");
 
     let (status, body) = post_mcp(
         &app,
@@ -1230,14 +1048,7 @@ async fn mcp_jsonrpc_uncataloged_openapi_operation_fails_closed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body.get("error")
-            .and_then(|value| value.get("data"))
-            .and_then(|value| value.get("error_code"))
-            .and_then(Value::as_str),
-        Some("tool_not_found"),
-        "uncataloged OpenAPI operations must be rejected before dispatch"
-    );
+    mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("data")) .and_then(|value| value.get("error_code")) .and_then(Value::as_str), Some("tool_not_found"), "uncataloged OpenAPI operations must be rejected before dispatch");
 }
 
 #[tokio::test]
@@ -1262,10 +1073,7 @@ async fn mcp_jsonrpc_rejects_manual_tools_without_catalog_projection() {
         "iroha.proofs.retention",
     ];
     for name in excluded {
-        assert!(
-            !names.iter().any(|candidate| candidate == name),
-            "non-projected manual tool leaked into tools/list: {name}"
-        );
+        mcp_endpoint_exact_check!(bool => !names.iter().any(|candidate| candidate == name), "non-projected manual tool leaked into tools/list: {name}");
 
         let (status, body) = post_mcp(
             &app,
@@ -1281,14 +1089,7 @@ async fn mcp_jsonrpc_rejects_manual_tools_without_catalog_projection() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body.get("error")
-                .and_then(|value| value.get("data"))
-                .and_then(|value| value.get("error_code"))
-                .and_then(Value::as_str),
-            Some("tool_not_found"),
-            "non-projected manual tool must not be callable: {name}"
-        );
+        mcp_endpoint_exact_check!(eq => body.get("error") .and_then(|value| value.get("data")) .and_then(|value| value.get("error_code")) .and_then(Value::as_str), Some("tool_not_found"), "non-projected manual tool must not be callable: {name}");
     }
 
     assert!(names.iter().any(|name| name == "iroha.health"));
@@ -1309,27 +1110,15 @@ async fn mcp_jsonrpc_tools_call_openapi_healthcheck_dispatches_route() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "health check should not be an MCP error"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "health check should not be an MCP error");
     let structured = call
         .get("result")
         .and_then(|value| value.get("structuredContent"))
         .and_then(Value::as_object)
         .expect("structured content");
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
-    assert_eq!(
-        structured.get("body").and_then(Value::as_str),
-        Some("Healthy")
-    );
-    assert!(
-        structured
-            .get("content_type")
-            .and_then(Value::as_str)
-            .is_some_and(|content_type| content_type.contains("text/plain")),
-        "expected text/plain content type"
-    );
+    mcp_endpoint_exact_check!(eq => structured.get("body").and_then(Value::as_str), Some("Healthy"));
+    mcp_endpoint_exact_check!(bool => structured .get("content_type") .and_then(Value::as_str) .is_some_and(|content_type| content_type.contains("text/plain")), "expected text/plain content type");
 }
 
 #[tokio::test]
@@ -1413,10 +1202,7 @@ async fn mcp_jsonrpc_tools_call_openapi_healthcheck_accepts_token_from_mcp_reque
         .and_then(Value::as_object)
         .expect("structured content");
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
-    assert_eq!(
-        structured.get("body").and_then(Value::as_str),
-        Some("Healthy")
-    );
+    mcp_endpoint_exact_check!(eq => structured.get("body").and_then(Value::as_str), Some("Healthy"));
 }
 
 #[tokio::test]
@@ -1448,15 +1234,8 @@ async fn mcp_jsonrpc_tools_call_projected_node_operational_endpoints_dispatch() 
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            !tool_is_error(&call),
-            "projected operational tool `{tool_name}` should not be an MCP tool error"
-        );
-        assert_eq!(
-            http_status,
-            Some(200),
-            "projected operational tool `{tool_name}` should return HTTP 200 in test harness"
-        );
+        mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "projected operational tool `{tool_name}` should not be an MCP tool error");
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "projected operational tool `{tool_name}` should return HTTP 200 in test harness");
     }
 }
 
@@ -1480,21 +1259,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_sumeragi_commit_certificates_accepts
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "sumeragi commit-certificates alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "sumeragi commit-certificates alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "error path for sumeragi commit-certificates should reflect HTTP error status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for sumeragi commit-certificates should reflect HTTP error status");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "successful sumeragi commit-certificates lookup should return HTTP 200"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful sumeragi commit-certificates lookup should return HTTP 200");
     }
 }
 
@@ -1571,21 +1340,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_sumeragi_endpoints_dispatch() {
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "sumeragi alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "sumeragi alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1625,21 +1384,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_da_read_endpoints_dispatch() {
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "DA alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "DA alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1670,21 +1419,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_da_ingest_accepts_body() {
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "DA ingest alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "DA ingest alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "error path for DA ingest alias should reflect HTTP error status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for DA ingest alias should reflect HTTP error status");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "successful DA ingest alias calls should return HTTP 200"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful DA ingest alias calls should return HTTP 200");
     }
 }
 
@@ -1719,21 +1458,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_da_commitments_endpoints_accept_body
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "DA alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "DA alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1769,21 +1498,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_da_pin_intents_endpoints_accept_body
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "DA alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "DA alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1817,21 +1536,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_runtime_endpoints_dispatch() {
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "runtime alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "runtime alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1883,21 +1592,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_runtime_upgrade_mutation_endpoints_d
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "runtime upgrade alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "runtime upgrade alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1932,21 +1631,11 @@ async fn mcp_jsonrpc_tools_call_finality_endpoints_accept_block_height_shortcut(
         assert_eq!(status, StatusCode::OK);
         let structured = structured_content(&call);
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "finality tool `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "finality tool `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should still reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should still reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -1978,21 +1667,11 @@ async fn mcp_jsonrpc_tools_call_uncataloged_proof_query_dispatches() {
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "proof query tool should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "proof query tool should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "proof query error should reflect an HTTP error status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "proof query error should reflect an HTTP error status");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "successful proof queries should return HTTP 200"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful proof queries should return HTTP 200");
     }
 }
 
@@ -2123,21 +1802,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_gov_endpoints_dispatch() {
                 panic!("governance alias `{tool_name}` should return structured content: {call:?}")
             });
         let http_status = structured.get("status").and_then(Value::as_u64);
-        assert!(
-            http_status.is_some(),
-            "governance alias `{tool_name}` should return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some(), "governance alias `{tool_name}` should return an HTTP status");
         if tool_is_error(&call) {
-            assert!(
-                http_status.is_some_and(|status| status >= 400),
-                "error path for `{tool_name}` should reflect HTTP error status"
-            );
+            mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for `{tool_name}` should reflect HTTP error status");
         } else {
-            assert_eq!(
-                http_status,
-                Some(200),
-                "successful path for `{tool_name}` should return HTTP 200"
-            );
+            mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful path for `{tool_name}` should return HTTP 200");
         }
     }
 }
@@ -2168,15 +1837,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_contract_call_dispatches() {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            call.get("result").is_some(),
-            "contract alias `{tool_name}` should return a JSON-RPC result, got {call:?}"
-        );
+        mcp_endpoint_exact_check!(bool => call.get("result").is_some(), "contract alias `{tool_name}` should return a JSON-RPC result, got {call:?}");
         let structured = structured_content(&call);
-        assert!(
-            structured.get("status").and_then(Value::as_u64).is_some(),
-            "contract alias `{tool_name}` should dispatch and return an HTTP status"
-        );
+        mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "contract alias `{tool_name}` should dispatch and return an HTTP status");
     }
 }
 
@@ -2207,18 +1870,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_contract_call_and_wait_surfaces_subm
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid contract call payload should be surfaced as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid contract call payload should be surfaced as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected contract call-and-wait alias to surface submit HTTP error"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected contract call-and-wait alias to surface submit HTTP error");
 }
 
 #[tokio::test]
@@ -2237,18 +1891,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_contracts_code_get_accepts_hash_shor
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid code hash should be marked as MCP tool error for contract code detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid code hash should be marked as MCP tool error for contract code detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid code hash to be rejected by contract code detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid code hash to be rejected by contract code detail alias");
 }
 
 #[tokio::test]
@@ -2267,18 +1912,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_contracts_code_bytes_get_accepts_has
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid code hash should be marked as MCP tool error for contract code-bytes alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid code hash should be marked as MCP tool error for contract code-bytes alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid code hash to be rejected by contract code-bytes alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid code hash to be rejected by contract code-bytes alias");
 }
 
 #[tokio::test]
@@ -2305,10 +1941,7 @@ async fn retired_server_contract_deploy_mcp_tools_are_not_callable() {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            tool_is_error(&call),
-            "retired tool remained callable: {name}"
-        );
+        mcp_endpoint_exact_check!(bool => tool_is_error(&call), "retired tool remained callable: {name}");
     }
 }
 
@@ -2329,10 +1962,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_contracts_state_get_accepts_flat_que
 
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
-    assert!(
-        structured.get("status").and_then(Value::as_u64).is_some(),
-        "contract state alias should dispatch and return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "contract state alias should dispatch and return an HTTP status");
 }
 
 #[tokio::test]
@@ -2369,22 +1999,13 @@ async fn mcp_jsonrpc_tools_call_account_transactions_uses_path_and_query_argumen
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid query should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid query should be marked as MCP tool error");
     let structured = call
         .get("result")
         .and_then(|value| value.get("structuredContent"))
         .and_then(Value::as_object)
         .expect("structured content");
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid `limit=0` query argument to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid `limit=0` query argument to be rejected");
 }
 
 #[tokio::test]
@@ -2408,18 +2029,9 @@ async fn mcp_jsonrpc_tools_call_account_history_uses_path_and_query_arguments() 
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid account history query should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid account history query should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid `limit=0` account history query argument to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid `limit=0` account history query argument to be rejected");
 }
 
 #[tokio::test]
@@ -2455,18 +2067,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_accounts_get_accepts_flat_account_id
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid account id should be marked as MCP tool error for account detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid account id should be marked as MCP tool error for account detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid account id to be rejected by explorer account detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid account id to be rejected by explorer account detail alias");
 }
 
 #[tokio::test]
@@ -2485,18 +2088,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_accounts_qr_accepts_flat_account_id(
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid account id should be marked as MCP tool error for account QR alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid account id should be marked as MCP tool error for account QR alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid account id to be rejected by explorer account QR alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid account id to be rejected by explorer account QR alias");
 }
 
 #[tokio::test]
@@ -2517,18 +2111,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transaction_status_validates_query()
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid hash should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid hash should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid transaction hash query to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid transaction hash query to be rejected");
 }
 
 #[tokio::test]
@@ -2547,18 +2132,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transaction_status_accepts_flat_hash
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat hash should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat hash should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat hash to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat hash to be rejected");
 }
 
 #[tokio::test]
@@ -2577,18 +2153,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transaction_status_accepts_transacti
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid transaction_hash alias should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid transaction_hash alias should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid transaction_hash alias to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid transaction_hash alias to be rejected");
 }
 
 #[tokio::test]
@@ -2609,18 +2176,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transaction_wait_accepts_flat_hash()
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat hash should be marked as MCP tool error for transaction wait alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat hash should be marked as MCP tool error for transaction wait alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat hash to be rejected by transaction wait alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat hash to be rejected by transaction wait alias");
 }
 
 #[tokio::test]
@@ -2644,18 +2202,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transaction_wait_accepts_query_trans
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid query.transaction_hash alias should be marked as MCP tool error for transaction wait alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid query.transaction_hash alias should be marked as MCP tool error for transaction wait alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid query.transaction_hash alias to be rejected by transaction wait alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid query.transaction_hash alias to be rejected by transaction wait alias");
 }
 
 #[tokio::test]
@@ -2674,10 +2223,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transactions_list_accepts_flat_query
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "transactions list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "transactions list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -2698,18 +2244,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transactions_get_accepts_flat_hash()
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid hash should be marked as MCP tool error for transaction detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid hash should be marked as MCP tool error for transaction detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid transaction hash to be rejected by explorer detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid transaction hash to be rejected by explorer detail alias");
 }
 
 #[tokio::test]
@@ -2730,18 +2267,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_transactions_get_accepts_path_transa
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid nested transaction_hash alias should be marked as MCP tool error for transaction detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid nested transaction_hash alias should be marked as MCP tool error for transaction detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid nested transaction_hash alias to be rejected by explorer detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid nested transaction_hash alias to be rejected by explorer detail alias");
 }
 
 #[tokio::test]
@@ -2760,10 +2288,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_instructions_list_accepts_flat_query
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "instructions list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "instructions list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -2785,18 +2310,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_flat_hash_a
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid hash should be marked as MCP tool error for instruction detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid hash should be marked as MCP tool error for instruction detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid instruction hash to be rejected by explorer detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid instruction hash to be rejected by explorer detail alias");
 }
 
 #[tokio::test]
@@ -2816,18 +2332,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_alias_short
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid hash should be marked as MCP tool error for instruction alias shortcuts"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid hash should be marked as MCP tool error for instruction alias shortcuts");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid transaction hash alias to be rejected by explorer detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid transaction hash alias to be rejected by explorer detail alias");
 }
 
 #[tokio::test]
@@ -2849,18 +2356,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_instructions_get_accepts_path_transa
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid nested transaction_hash alias should be marked as MCP tool error for instruction detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid nested transaction_hash alias should be marked as MCP tool error for instruction detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid nested transaction_hash alias to be rejected by instruction detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid nested transaction_hash alias to be rejected by instruction detail alias");
 }
 
 #[tokio::test]
@@ -2879,10 +2377,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_assets_list_accepts_flat_query_field
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "assets list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "assets list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -2903,18 +2398,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_assets_get_accepts_flat_asset_id() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid asset id should be marked as MCP tool error for asset detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid asset id should be marked as MCP tool error for asset detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid asset id to be rejected by explorer asset detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid asset id to be rejected by explorer asset detail alias");
 }
 
 #[tokio::test]
@@ -2933,21 +2419,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_nfts_chain_list_dispatches_route() {
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "nfts chain-list alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "nfts chain-list alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "error path for nft chain-list alias should reflect HTTP error status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for nft chain-list alias should reflect HTTP error status");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "successful nft chain-list alias should return HTTP 200"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful nft chain-list alias should return HTTP 200");
     }
 }
 
@@ -2967,10 +2443,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_nfts_list_accepts_flat_query_fields(
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "nfts list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "nfts list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -2991,18 +2464,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_nfts_get_accepts_flat_nft_id() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid nft id should be marked as MCP tool error for nft detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid nft id should be marked as MCP tool error for nft detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid nft id to be rejected by explorer nft detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid nft id to be rejected by explorer nft detail alias");
 }
 
 #[tokio::test]
@@ -3021,10 +2485,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_nfts_query_accepts_flat_envelope_fie
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "nfts query alias with flat envelope fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "nfts query alias with flat envelope fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3045,21 +2506,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_rwas_chain_list_dispatches_route() {
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "rwas chain-list alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "rwas chain-list alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "error path for rwa chain-list alias should reflect HTTP error status"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "error path for rwa chain-list alias should reflect HTTP error status");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "successful rwa chain-list alias should return HTTP 200"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "successful rwa chain-list alias should return HTTP 200");
     }
 }
 
@@ -3079,10 +2530,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_rwas_list_accepts_flat_query_fields(
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "rwas list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "rwas list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3103,18 +2551,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_rwas_get_accepts_flat_rwa_id() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid rwa id should be marked as MCP tool error for rwa detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid rwa id should be marked as MCP tool error for rwa detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid rwa id to be rejected by explorer rwa detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid rwa id to be rejected by explorer rwa detail alias");
 }
 
 #[tokio::test]
@@ -3133,10 +2572,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_rwas_query_accepts_flat_envelope_fie
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "rwas query alias with flat envelope fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "rwas query alias with flat envelope fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3157,10 +2593,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_blocks_list_accepts_flat_query_field
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "blocks list alias with flat query fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "blocks list alias with flat query fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3181,18 +2614,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_blocks_get_accepts_height_alias() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid block height should be marked as MCP tool error for block detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid block height should be marked as MCP tool error for block detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid block-height alias to be rejected by explorer block detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid block-height alias to be rejected by explorer block detail alias");
 }
 
 #[tokio::test]
@@ -3212,18 +2636,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_transactions_accepts_flat_ar
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat query should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat query should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat limit to be rejected");
 }
 
 #[tokio::test]
@@ -3243,18 +2658,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_history_accepts_flat_argumen
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat account history query should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat account history query should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat account history limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat account history limit to be rejected");
 }
 
 #[tokio::test]
@@ -3274,10 +2680,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_accounts_query_accepts_flat_envelope
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "accounts query alias with flat envelope fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "accounts query alias with flat envelope fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3308,18 +2711,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_accounts_onboard_accepts_shortcuts()
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "onboarding alias should produce MCP tool error when onboarding is unavailable"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "onboarding alias should produce MCP tool error when onboarding is unavailable");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected onboarding alias dispatch to return a route error status"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected onboarding alias dispatch to return a route error status");
 }
 
 #[tokio::test]
@@ -3339,10 +2733,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_transactions_query_accepts_f
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "transactions query alias with flat arguments should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "transactions query alias with flat arguments should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3364,18 +2755,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_assets_accepts_flat_argument
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat asset query should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat asset query should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat asset limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat asset limit to be rejected");
 }
 
 #[tokio::test]
@@ -3395,10 +2777,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_assets_query_accepts_flat_ar
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "assets query alias with flat arguments should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "assets query alias with flat arguments should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3419,10 +2798,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_permissions_accepts_flat_acc
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "permissions alias with flat account id should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "permissions alias with flat account id should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3443,10 +2819,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_account_portfolio_accepts_flat_uaid(
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "portfolio alias with flat uaid should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "portfolio alias with flat uaid should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3467,18 +2840,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_domains_list_accepts_flat_query_fiel
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat domain-list limit should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat domain-list limit should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat domain-list limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat domain-list limit to be rejected");
 }
 
 #[tokio::test]
@@ -3497,18 +2861,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_domains_get_accepts_flat_domain_id()
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid domain id should be marked as MCP tool error for domain detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid domain id should be marked as MCP tool error for domain detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid domain id to be rejected by explorer domain detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid domain id to be rejected by explorer domain detail alias");
 }
 
 #[tokio::test]
@@ -3527,10 +2882,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_domains_query_accepts_flat_envelope_
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "domains query alias with flat envelope fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "domains query alias with flat envelope fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -3549,17 +2901,8 @@ async fn mcp_jsonrpc_tools_call_musubi_v1_query_requires_typed_body() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "Musubi V1 queries must reject the retired flat-field envelope"
-    );
-    assert!(
-        structured_content(&call)
-            .get("message")
-            .and_then(Value::as_str)
-            .is_some_and(|message| message.contains("body")),
-        "missing typed request body should produce a focused error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "Musubi V1 queries must reject the retired flat-field envelope");
+    mcp_endpoint_exact_check!(bool => structured_content(&call) .get("message") .and_then(Value::as_str) .is_some_and(|message| message.contains("body")), "missing typed request body should produce a focused error");
 }
 
 #[tokio::test]
@@ -3580,13 +2923,7 @@ async fn mcp_jsonrpc_tools_call_musubi_v1_rejects_signing_fields() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(tool_is_error(&call));
-    assert!(
-        structured_content(&call)
-            .get("message")
-            .and_then(Value::as_str)
-            .is_some_and(|message| message.contains("private_key")),
-        "Musubi V1 MCP tools must reject signing material before dispatch"
-    );
+    mcp_endpoint_exact_check!(bool => structured_content(&call) .get("message") .and_then(Value::as_str) .is_some_and(|message| message.contains("private_key")), "Musubi V1 MCP tools must reject signing material before dispatch");
 }
 
 #[tokio::test]
@@ -3636,40 +2973,16 @@ async fn mcp_jsonrpc_tools_call_musubi_v1_yank_instruction_builds_unsigned_paylo
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "Musubi yank instruction builder should return an unsigned payload"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "Musubi yank instruction builder should return an unsigned payload");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
     let body = structured.get("body").expect("instruction response body");
     let body_object = body.as_object().expect("instruction response body");
-    assert_eq!(
-        body_object.get("wire_id").and_then(Value::as_str),
-        Some(SetMusubiReleaseYankV1::WIRE_ID)
-    );
-    assert!(
-        body_object
-            .get("instruction_base64")
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty()),
-        "instruction base64 should be present"
-    );
-    assert_eq!(
-        body.pointer("/instruction_json/payload/yanked")
-            .and_then(Value::as_bool),
-        Some(true),
-        "instruction preview should expose the exact typed payload"
-    );
-    assert_eq!(
-        body.pointer("/instruction_json/payload/expected_yank_revision")
-            .and_then(Value::as_u64),
-        Some(1)
-    );
-    assert!(
-        !body_object.contains_key("private_key"),
-        "instruction builders must not accept or return private keys"
-    );
+    mcp_endpoint_exact_check!(eq => body_object.get("wire_id").and_then(Value::as_str), Some(SetMusubiReleaseYankV1::WIRE_ID));
+    mcp_endpoint_exact_check!(bool => body_object .get("instruction_base64") .and_then(Value::as_str) .is_some_and(|value| !value.is_empty()), "instruction base64 should be present");
+    mcp_endpoint_exact_check!(eq => body.pointer("/instruction_json/payload/yanked") .and_then(Value::as_bool), Some(true), "instruction preview should expose the exact typed payload");
+    mcp_endpoint_exact_check!(eq => body.pointer("/instruction_json/payload/expected_yank_revision") .and_then(Value::as_u64), Some(1));
+    mcp_endpoint_exact_check!(bool => !body_object.contains_key("private_key"), "instruction builders must not accept or return private keys");
 }
 
 #[tokio::test]
@@ -3704,10 +3017,7 @@ async fn mcp_musubi_instruction_schemas_do_not_publish_private_key_fields() {
         let tool = find_tool(&app, tool_name).await;
         let schema = tool.get("inputSchema").expect("input schema");
         let encoded = norito::json::to_string(schema).expect("schema JSON");
-        assert!(
-            !encoded.contains("private_key") && !encoded.contains("authority"),
-            "Musubi pre-signing tool `{tool_name}` must not publish server-side signing fields"
-        );
+        mcp_endpoint_exact_check!(bool => !encoded.contains("private_key") && !encoded.contains("authority"), "Musubi pre-signing tool `{tool_name}` must not publish server-side signing fields");
     }
 }
 
@@ -3728,10 +3038,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_plans_list_accepts_fla
 
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
-    assert!(
-        structured.get("status").and_then(Value::as_u64).is_some(),
-        "subscriptions plans list alias should dispatch and return a status code"
-    );
+    mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "subscriptions plans list alias should dispatch and return a status code");
 }
 
 #[tokio::test]
@@ -3759,10 +3066,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_plans_create_accepts_b
 
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
-    assert!(
-        structured.get("status").and_then(Value::as_u64).is_some(),
-        "subscriptions plans create alias should dispatch and return a status code"
-    );
+    mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "subscriptions plans create alias should dispatch and return a status code");
 }
 
 #[tokio::test]
@@ -3782,10 +3086,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_list_accepts_flat_quer
 
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
-    assert!(
-        structured.get("status").and_then(Value::as_u64).is_some(),
-        "subscriptions list alias should dispatch and return a status code"
-    );
+    mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "subscriptions list alias should dispatch and return a status code");
 }
 
 #[tokio::test]
@@ -3813,10 +3114,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_create_accepts_body() 
 
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
-    assert!(
-        structured.get("status").and_then(Value::as_u64).is_some(),
-        "subscriptions create alias should dispatch and return a status code"
-    );
+    mcp_endpoint_exact_check!(bool => structured.get("status").and_then(Value::as_u64).is_some(), "subscriptions create alias should dispatch and return a status code");
 }
 
 #[tokio::test]
@@ -3835,18 +3133,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_get_accepts_flat_subsc
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid subscription id should be marked as MCP tool error for subscription detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid subscription id should be marked as MCP tool error for subscription detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid subscription id to be rejected by subscription detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid subscription id to be rejected by subscription detail alias");
 }
 
 #[tokio::test]
@@ -3874,18 +3163,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscriptions_cancel_accepts_flat_su
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid subscription id should be marked as MCP tool error for subscription cancel alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid subscription id should be marked as MCP tool error for subscription cancel alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid subscription id to be rejected by subscription cancel alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid subscription id to be rejected by subscription cancel alias");
 }
 
 #[tokio::test]
@@ -3920,18 +3200,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_subscription_actions_accept_flat_sub
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            tool_is_error(&call),
-            "invalid subscription id should be marked as MCP tool error for `{tool_name}`"
-        );
+        mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid subscription id should be marked as MCP tool error for `{tool_name}`");
         let structured = structured_content(&call);
-        assert!(
-            structured
-                .get("status")
-                .and_then(Value::as_u64)
-                .is_some_and(|status| status >= 400),
-            "expected invalid subscription id to be rejected by `{tool_name}`"
-        );
+        mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid subscription id to be rejected by `{tool_name}`");
     }
 }
 
@@ -3951,18 +3222,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_asset_definitions_accepts_flat_query
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat asset-definitions limit should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat asset-definitions limit should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat asset-definitions limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat asset-definitions limit to be rejected");
 }
 
 #[tokio::test]
@@ -3981,18 +3243,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_asset_definitions_get_accepts_flat_d
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid definition id should be marked as MCP tool error for definition detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid definition id should be marked as MCP tool error for definition detail alias");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid definition id to be rejected by explorer definition detail alias"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid definition id to be rejected by explorer definition detail alias");
 }
 
 #[tokio::test]
@@ -4011,10 +3264,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_asset_definitions_query_accepts_flat
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !tool_is_error(&call),
-        "asset definitions query alias with flat envelope fields should dispatch successfully"
-    );
+    mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "asset definitions query alias with flat envelope fields should dispatch successfully");
     let structured = structured_content(&call);
     assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
 }
@@ -4036,18 +3286,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_asset_holders_accepts_flat_arguments
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid flat asset-holders limit should be marked as MCP tool error"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid flat asset-holders limit should be marked as MCP tool error");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid flat asset-holders limit to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid flat asset-holders limit to be rejected");
 }
 
 #[tokio::test]
@@ -4069,21 +3310,11 @@ async fn mcp_jsonrpc_tools_call_agent_alias_asset_holders_query_accepts_flat_arg
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "asset holders query alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "asset holders query alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "asset holders query alias should surface downstream lookup failures: {call:?}"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "asset holders query alias should surface downstream lookup failures: {call:?}");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "asset holders query alias should return HTTP 200 when holders lookup succeeds"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "asset holders query alias should return HTTP 200 when holders lookup succeeds");
     }
 }
 
@@ -4113,21 +3344,11 @@ async fn mcp_jsonrpc_tools_call_agent_aliases_resolve_accepts_flat_alias_shortcu
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "alias resolve alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "alias resolve alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "alias resolve alias should surface non-2xx errors when alias is missing/unavailable"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "alias resolve alias should surface non-2xx errors when alias is missing/unavailable");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "alias resolve alias should return HTTP 200 when alias lookup succeeds"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "alias resolve alias should return HTTP 200 when alias lookup succeeds");
     }
 }
 
@@ -4157,21 +3378,11 @@ async fn mcp_jsonrpc_tools_call_agent_aliases_resolve_index_accepts_flat_index_s
     assert_eq!(status, StatusCode::OK);
     let structured = structured_content(&call);
     let http_status = structured.get("status").and_then(Value::as_u64);
-    assert!(
-        http_status.is_some(),
-        "alias resolve-index alias should return an HTTP status"
-    );
+    mcp_endpoint_exact_check!(bool => http_status.is_some(), "alias resolve-index alias should return an HTTP status");
     if tool_is_error(&call) {
-        assert!(
-            http_status.is_some_and(|status| status >= 400),
-            "alias resolve-index alias should surface non-2xx errors when index is missing/unavailable"
-        );
+        mcp_endpoint_exact_check!(bool => http_status.is_some_and(|status| status >= 400), "alias resolve-index alias should surface non-2xx errors when index is missing/unavailable");
     } else {
-        assert_eq!(
-            http_status,
-            Some(200),
-            "alias resolve-index alias should return HTTP 200 when alias index lookup succeeds"
-        );
+        mcp_endpoint_exact_check!(eq => http_status, Some(200), "alias resolve-index alias should return HTTP 200 when alias index lookup succeeds");
     }
 }
 
@@ -4201,18 +3412,9 @@ async fn mcp_jsonrpc_tools_call_canonical_transaction_submit_dispatches_binary_p
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "invalid signed transaction bytes should be marked as MCP tool error for `{tool_name}`"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "invalid signed transaction bytes should be marked as MCP tool error for `{tool_name}`");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid Norito transaction bytes to be rejected for `{tool_name}`"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid Norito transaction bytes to be rejected for `{tool_name}`");
 }
 
 #[tokio::test]
@@ -4283,13 +3485,7 @@ async fn mcp_jsonrpc_tools_call_agent_alias_query_submit_dispatches_binary_paylo
         "invalid signed query bytes should be marked as MCP tool error",
     );
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected invalid Norito query bytes to be rejected"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected invalid Norito query bytes to be rejected");
 }
 
 #[tokio::test]
@@ -4354,18 +3550,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_iso20022_pacs008_accepts_xml_shortcu
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "ISO pacs.008 submit should surface HTTP errors when bridge is unavailable/invalid"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "ISO pacs.008 submit should surface HTTP errors when bridge is unavailable/invalid");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected pacs.008 alias to dispatch and surface non-success status"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected pacs.008 alias to dispatch and surface non-success status");
 }
 
 #[tokio::test]
@@ -4392,18 +3579,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_iso20022_pacs009_accepts_xml_shortcu
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "ISO pacs.009 submit should surface HTTP errors when bridge is unavailable/invalid"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "ISO pacs.009 submit should surface HTTP errors when bridge is unavailable/invalid");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected pacs.009 alias to dispatch and surface non-success status"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected pacs.009 alias to dispatch and surface non-success status");
 }
 
 #[tokio::test]
@@ -4422,18 +3600,9 @@ async fn mcp_jsonrpc_tools_call_agent_alias_iso20022_status_accepts_message_id_s
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        tool_is_error(&call),
-        "ISO status alias should surface HTTP errors when bridge/status lookup is unavailable"
-    );
+    mcp_endpoint_exact_check!(bool => tool_is_error(&call), "ISO status alias should surface HTTP errors when bridge/status lookup is unavailable");
     let structured = structured_content(&call);
-    assert!(
-        structured
-            .get("status")
-            .and_then(Value::as_u64)
-            .is_some_and(|status| status >= 400),
-        "expected ISO status alias to dispatch and surface non-success status"
-    );
+    mcp_endpoint_exact_check!(bool => structured .get("status") .and_then(Value::as_u64) .is_some_and(|status| status >= 400), "expected ISO status alias to dispatch and surface non-success status");
 }
 
 #[tokio::test]
@@ -4520,16 +3689,10 @@ async fn mcp_jsonrpc_connect_session_create_and_ticket_dispatches_routes() {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            !tool_is_error(&call),
-            "create-and-ticket alias `{tool_name}` should not be an MCP tool error"
-        );
+        mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "create-and-ticket alias `{tool_name}` should not be an MCP tool error");
         let structured = structured_content(&call);
         assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
-        assert_eq!(
-            structured.get("sid").and_then(Value::as_str),
-            Some(sid.as_str())
-        );
+        mcp_endpoint_exact_check!(eq => structured.get("sid").and_then(Value::as_str), Some(sid.as_str()));
         assert_eq!(structured.get("role").and_then(Value::as_str), Some(role));
 
         let create = structured
@@ -4550,14 +3713,8 @@ async fn mcp_jsonrpc_connect_session_create_and_ticket_dispatches_routes() {
             .get("ticket")
             .and_then(Value::as_object)
             .expect("ticket payload");
-        assert_eq!(
-            ticket.get("ws_url").and_then(Value::as_str),
-            Some(format!("wss://node.example/v1/connect/ws?sid={sid}&role={role}").as_str())
-        );
-        assert_eq!(
-            ticket.get("authorization_header").and_then(Value::as_str),
-            Some(format!("Bearer {token}").as_str())
-        );
+        mcp_endpoint_exact_check!(eq => ticket.get("ws_url").and_then(Value::as_str), Some(format!("wss://node.example/v1/connect/ws?sid={sid}&role={role}").as_str()));
+        mcp_endpoint_exact_check!(eq => ticket.get("authorization_header").and_then(Value::as_str), Some(format!("Bearer {token}").as_str()));
     }
 }
 
@@ -4590,10 +3747,7 @@ async fn mcp_jsonrpc_connect_session_create_generates_sid_when_omitted() {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            !tool_is_error(&call),
-            "create alias `{tool_name}` should auto-generate sid"
-        );
+        mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "create alias `{tool_name}` should auto-generate sid");
         let structured = structured_content(&call);
         assert_eq!(structured.get("status").and_then(Value::as_u64), Some(200));
         let body = structured
@@ -4639,10 +3793,7 @@ async fn mcp_jsonrpc_connect_session_create_and_ticket_generates_sid_when_omitte
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            !tool_is_error(&call),
-            "create-and-ticket alias `{tool_name}` should auto-generate sid"
-        );
+        mcp_endpoint_exact_check!(bool => !tool_is_error(&call), "create-and-ticket alias `{tool_name}` should auto-generate sid");
         let structured = structured_content(&call);
         let sid = structured
             .get("sid")
@@ -4654,10 +3805,7 @@ async fn mcp_jsonrpc_connect_session_create_and_ticket_generates_sid_when_omitte
             .get("ticket")
             .and_then(Value::as_object)
             .expect("ticket payload");
-        assert_eq!(
-            ticket.get("ws_url").and_then(Value::as_str),
-            Some(format!("wss://node.example/v1/connect/ws?sid={sid}&role={role}").as_str())
-        );
+        mcp_endpoint_exact_check!(eq => ticket.get("ws_url").and_then(Value::as_str), Some(format!("wss://node.example/v1/connect/ws?sid={sid}&role={role}").as_str()));
     }
 }
 

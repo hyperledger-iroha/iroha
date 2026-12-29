@@ -317,10 +317,9 @@ impl Kura {
         store_root: &Path,
         namespace: &BoundProgressNamespace,
     ) -> Result<()> {
-        let entries = std::fs::read_dir(store_root)
-            .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+        let entries = std::fs::read_dir(store_root).map_err(io_error_at(&store_root))?;
         for entry in entries {
-            let entry = entry.map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+            let entry = entry.map_err(io_error_at(&store_root))?;
             let name = entry.file_name();
             let allowed = name == std::ffi::OsStr::new(PRUNE_INTENT_FILE_NAME)
                 || name == std::ffi::OsStr::new(PRUNE_INTENT_TEMP_FILE_NAME);
@@ -400,7 +399,7 @@ impl Kura {
                 rustix::fs::Mode::empty(),
             )
             .map_err(std::io::Error::from)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?,
+            .map_err(io_error_at(&path))?,
         );
 
         #[cfg(not(unix))]
@@ -414,13 +413,9 @@ impl Kura {
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            options
-                .open(path)
-                .map_err(|error| Error::IO(error, path.to_path_buf()))?
+            options.open(path).map_err(io_error_at(&path))?
         };
-        let opened_before = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+        let opened_before = file.metadata().map_err(io_error_at(&path))?;
         if !opened_before.is_file()
             || !Self::canonical_prune_intent_metadata_unchanged(&before, &opened_before, links)
         {
@@ -433,12 +428,9 @@ impl Kura {
         (&mut file)
             .take(u64::try_from(PRUNE_INTENT_MAX_BYTES).unwrap_or(u64::MAX) + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let opened_after = file
-            .metadata()
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
-        let after = std::fs::symlink_metadata(path)
-            .map_err(|error| Error::IO(error, path.to_path_buf()))?;
+            .map_err(io_error_at(&path))?;
+        let opened_after = file.metadata().map_err(io_error_at(&path))?;
+        let after = std::fs::symlink_metadata(path).map_err(io_error_at(&path))?;
         if bytes.len() != usize::try_from(before.len()).unwrap_or(usize::MAX)
             || !Self::canonical_prune_intent_metadata_unchanged(&before, &opened_after, links)
             || !Self::canonical_prune_intent_metadata_unchanged(&opened_after, &after, links)
@@ -524,7 +516,7 @@ impl Kura {
         let opened = artifact
             .file
             .metadata()
-            .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            .map_err(io_error_at(&artifact.path))?;
         if !Self::canonical_prune_intent_metadata_unchanged(
             &artifact.metadata,
             &opened,
@@ -541,7 +533,7 @@ impl Kura {
             let current =
                 rustix::fs::statat(&immediate.file, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(std::io::Error::from)
-                    .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+                    .map_err(io_error_at(&artifact.path))?;
             use std::os::unix::fs::MetadataExt as _;
             if rustix::fs::FileType::from_raw_mode(current.st_mode)
                 != rustix::fs::FileType::RegularFile
@@ -556,13 +548,13 @@ impl Kura {
             }
             rustix::fs::unlinkat(&immediate.file, name, rustix::fs::AtFlags::empty())
                 .map_err(std::io::Error::from)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+                .map_err(io_error_at(&artifact.path))?;
         }
 
         #[cfg(not(unix))]
         {
-            let current = std::fs::symlink_metadata(&artifact.path)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            let current =
+                std::fs::symlink_metadata(&artifact.path).map_err(io_error_at(&artifact.path))?;
             if current.file_type().is_symlink()
                 || !current.is_file()
                 || !Self::canonical_prune_intent_metadata_unchanged(
@@ -576,8 +568,7 @@ impl Kura {
                     "changed before no-follow removal",
                 ));
             }
-            std::fs::remove_file(&artifact.path)
-                .map_err(|error| Error::IO(error, artifact.path.clone()))?;
+            std::fs::remove_file(&artifact.path).map_err(io_error_at(&artifact.path))?;
         }
         Ok(())
     }
@@ -590,7 +581,7 @@ impl Kura {
         })?;
         root.file
             .sync_all()
-            .map_err(|error| Error::IO(error, root.expected_path.clone()))?;
+            .map_err(io_error_at(&root.expected_path))?;
         if !Self::progress_mutation_namespace_unchanged(namespace) {
             return Err(Self::invalid_canonical_prune_intent_artifact(
                 &root.expected_path,
@@ -664,15 +655,15 @@ impl Kura {
             ));
         }
         let temporary_file = Self::create_new_bound_progress_temp(&namespace, &temporary_path)
-            .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+            .map_err(io_error_at(&temporary_path))?;
         let temporary_token = tempfile::TempPath::try_from_path(&temporary_path)
-            .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+            .map_err(io_error_at(&temporary_path))?;
         let mut temporary = tempfile::NamedTempFile::from_parts(temporary_file, temporary_token);
         temporary
             .write_all(bytes)
             .and_then(|()| temporary.flush())
             .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|error| Error::IO(error, temporary_path.clone()))?;
+            .map_err(io_error_at(&temporary_path))?;
         let written = Self::canonical_prune_intent_artifact_inventory(&self.store_root)?;
         if written.stable.is_some()
             || written.temporary.as_ref().is_none_or(|artifact| {
@@ -692,11 +683,9 @@ impl Kura {
             let (_file, kept_path) = temporary
                 .keep()
                 .map_err(|error| Error::IO(error.error, temporary_path.clone()))?;
-            return Err(Error::IO(
-                std::io::Error::other(
-                    "injected canonical prune-intent failure after exact temporary fsync and before no-clobber promotion",
-                ),
-                kept_path,
+            return Err(io_other_at(
+                &kept_path,
+                "injected canonical prune-intent failure after exact temporary fsync and before no-clobber promotion",
             ));
         }
         let persisted = match temporary.persist_noclobber(&stable_path) {
@@ -717,9 +706,7 @@ impl Kura {
                 return Err(Error::IO(publication_error, stable_path));
             }
         };
-        persisted
-            .sync_all()
-            .map_err(|error| Error::IO(error, stable_path.clone()))?;
+        persisted.sync_all().map_err(io_error_at(&stable_path))?;
         Self::sync_canonical_prune_intent_root(&namespace)?;
         let recovered = Self::recover_canonical_prune_intent_artifacts(&self.store_root)?;
         if recovered.as_ref() != Some(intent) {
@@ -783,18 +770,17 @@ impl Kura {
             .and_then(|relative| relative.checked_add(1))
             .unwrap_or(0)
             .min(layout.entry_count);
-        let mut index = std::fs::File::open(index_path)
-            .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+        let mut index = std::fs::File::open(index_path).map_err(io_error_at(&index_path))?;
         index
             .seek(SeekFrom::Start(layout.entries_offset))
-            .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+            .map_err(io_error_at(&index_path))?;
         let mut retained_data_bytes = 0_u64;
         let mut retained_is_compact = true;
         let mut entry_bytes = [0_u8; PIPELINE_INDEX_ENTRY_SIZE];
         for _ in 0..retained_entries {
             index
                 .read_exact(&mut entry_bytes)
-                .map_err(|error| Error::IO(error, index_path.to_path_buf()))?;
+                .map_err(io_error_at(&index_path))?;
             let entry = SidecarIndexEntry::from_bytes(entry_bytes);
             if entry.len == 0 {
                 continue;
@@ -807,7 +793,7 @@ impl Kura {
             })?;
         }
         let data_bytes = std::fs::symlink_metadata(data_path)
-            .map_err(|error| Error::IO(error, data_path.to_path_buf()))?
+            .map_err(io_error_at(&data_path))?
             .len();
         let requires_rewrite = retained_entries != layout.entry_count
             || !retained_is_compact
@@ -834,7 +820,7 @@ impl Kura {
                 })?
         };
         let index_bytes = std::fs::symlink_metadata(index_path)
-            .map_err(|error| Error::IO(error, index_path.to_path_buf()))?
+            .map_err(io_error_at(&index_path))?
             .len();
         if retained_data_bytes > data_bytes || retained_index_bytes > index_bytes {
             return Err(Error::PruneIntentConflict(format!(

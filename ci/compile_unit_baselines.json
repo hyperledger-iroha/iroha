@@ -1,18 +1,74 @@
 {
-  "iroha_data_model_lib": {
-    "artifact_identity": "cargo-package-target-features-profile-v2",
-    "artifact_scope": "workspace",
-    "budget_min_growth": 3,
-    "budget_percent": 2,
-    "cargo_locked": true,
-    "compile_units": 41,
-    "manifest_path": "Cargo.toml",
-    "packages": [
-      "iroha_data_model"
-    ],
-    "target": "lib",
-    "toolchain": "1.93.1",
-    "workspace": false
+  "artifact_identity": "cargo-package-target-features-profile-v3",
+  "baseline_identity": {
+    "cargo_cache_bundle_bytes": null,
+    "cargo_cache_bundle_sha256": null,
+    "cargo_cache_tree_bytes": null,
+    "cargo_cache_tree_files": null,
+    "cargo_cache_tree_records": null,
+    "cargo_cache_tree_sha256": null,
+    "cargo_lock_bytes": null,
+    "cargo_lock_sha256": null,
+    "comparison_identity": null,
+    "git_revision": null,
+    "manifest_tree_sha256": null,
+    "qualification_artifact_id": null,
+    "qualification_bytes": null,
+    "qualification_reviewed_by": null,
+    "qualification_sha256": null,
+    "reason": "Pending independently reviewed schema-v3 profiles for the exact baseline revision and its authenticated external lock; no qualified measurements are available.",
+    "source_sha256": null,
+    "status": "pending"
   },
-  "schema_version": 2
+  "lanes": {
+    "iroha_cli_iroha": {
+      "cargo_message_log_bytes": null,
+      "cargo_message_log_sha256": null,
+      "compile_units": null,
+      "profile_report_sha256": null,
+      "reason": "Pending a reviewed cold iroha_cli --bin iroha profile from the actual lane.",
+      "status": "pending",
+      "unit_inventory_sha256": null
+    },
+    "iroha_data_model_lib": {
+      "cargo_message_log_bytes": null,
+      "cargo_message_log_sha256": null,
+      "compile_units": null,
+      "profile_report_sha256": null,
+      "reason": "Pending a reviewed cold iroha_data_model --lib profile from the actual lane.",
+      "status": "pending",
+      "unit_inventory_sha256": null
+    },
+    "irohad_iroha3d": {
+      "cargo_message_log_bytes": null,
+      "cargo_message_log_sha256": null,
+      "compile_units": null,
+      "profile_report_sha256": null,
+      "reason": "Pending a reviewed cold irohad --bin iroha3d profile from the actual lane.",
+      "status": "pending",
+      "unit_inventory_sha256": null
+    },
+    "workspace_release": {
+      "cargo_message_log_bytes": null,
+      "cargo_message_log_sha256": null,
+      "compile_units": null,
+      "profile_report_sha256": null,
+      "reason": "Pending a reviewed cold --workspace --release profile from the actual lane.",
+      "status": "pending",
+      "unit_inventory_sha256": null
+    }
+  },
+  "policy": {
+    "max_compile_unit_growth": 0,
+    "required_profile_mode": "cold"
+  },
+  "review": {
+    "artifact_id": null,
+    "lane_records_sha256": null,
+    "profile_bundle_bytes": null,
+    "profile_bundle_sha256": null,
+    "reviewed_by": null
+  },
+  "required_rust_release": "1.93.1",
+  "schema_version": 3
 }

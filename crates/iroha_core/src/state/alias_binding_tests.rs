@@ -1,132 +1,3 @@
-fn asset_alias_test_world() -> (World, AssetDefinitionId) {
-    let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
-    let domain_id: DomainId = DomainId::try_new("issuer", "universal").expect("domain");
-    let definition_id = AssetDefinitionId::derive_from_components(
-        domain_id.clone(),
-        "usd".parse().expect("asset name"),
-    );
-    let definition = AssetDefinition::numeric(
-        definition_id.clone(),
-        "usd".to_owned(),
-        iroha_data_model::asset::AssetBalancePolicy::Global,
-        Some(domain_id.clone()),
-    )
-    .build(&authority);
-
-    let domain = Domain::new(domain_id.clone()).build(&authority);
-    let account = Account::new(authority.clone()).build(&authority);
-    (
-        World::with([domain], [account], [definition]),
-        definition_id,
-    )
-}
-
-fn alias_in_domain(domain_id: &DomainId, label: Name) -> AccountAlias {
-    AccountAlias::new(
-        label,
-        Some(AccountAliasDomain::new(domain_id.name().clone())),
-        DataSpaceId::UNIVERSAL,
-    )
-}
-
-fn seed_active_account_alias_binding(world: &mut World, owner: &AccountId, alias: &AccountAlias) {
-    world.account_aliases.insert(alias.clone(), owner.clone());
-    let mut aliases = world
-        .account_aliases_by_account
-        .view()
-        .get(owner)
-        .cloned()
-        .unwrap_or_default();
-    aliases.insert(alias.clone());
-    world
-        .account_aliases_by_account
-        .insert(owner.clone(), aliases);
-    world.account_rekey_records.insert(
-        alias.clone(),
-        AccountRekeyRecord::new(alias.clone(), owner.clone()),
-    );
-
-    let selector = crate::sns::selector_for_account_alias(alias, &DataSpaceCatalog::default())
-        .expect("account alias selector");
-    let address =
-        iroha_data_model::account::AccountAddress::from_account_id(owner).expect("account address");
-    let record = iroha_data_model::sns::NameRecordV1::new(
-        selector.clone(),
-        owner.clone(),
-        vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-        0,
-        0,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        Metadata::default(),
-    );
-    world.smart_contract_state.insert(
-        crate::sns::record_storage_key(&selector),
-        norito::codec::Encode::encode(&record),
-    );
-    world
-        .rebuild_account_scope_directory()
-        .expect("active account alias must define a valid account scope");
-}
-
-fn seed_account_alias_lease(
-    tx: &mut StateTransaction<'_, '_>,
-    owner: &AccountId,
-    alias: &AccountAlias,
-) {
-    if let Some(domain_id) = alias
-        .domain_id(&tx.nexus.dataspace_catalog)
-        .expect("fixture alias domain")
-    {
-        let selector = crate::sns::selector_for_domain(&domain_id).expect("domain selector");
-        let storage_key = crate::sns::record_storage_key(&selector);
-        if tx.world.smart_contract_state.get(&storage_key).is_none() {
-            let domain_owner = tx
-                .world
-                .domains
-                .get(&domain_id)
-                .map(|domain| domain.owned_by().clone())
-                .unwrap_or_else(|| owner.clone());
-            let address = iroha_data_model::account::AccountAddress::from_account_id(&domain_owner)
-                .expect("domain owner address");
-            let record = iroha_data_model::sns::NameRecordV1::new(
-                selector,
-                domain_owner,
-                vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-                0,
-                0,
-                u64::MAX,
-                u64::MAX,
-                u64::MAX,
-                iroha_data_model::metadata::Metadata::default(),
-            );
-            tx.world
-                .smart_contract_state
-                .insert(storage_key, norito::codec::Encode::encode(&record));
-        }
-    }
-    let selector = crate::sns::selector_for_account_alias(alias, &tx.nexus.dataspace_catalog)
-        .expect("account alias selector");
-    let address =
-        iroha_data_model::account::AccountAddress::from_account_id(owner).expect("account address");
-    let record = iroha_data_model::sns::NameRecordV1::new(
-        selector.clone(),
-        owner.clone(),
-        vec![iroha_data_model::sns::NameControllerV1::account(&address)],
-        0,
-        0,
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        iroha_data_model::metadata::Metadata::default(),
-    );
-    tx.world.smart_contract_state.insert(
-        crate::sns::record_storage_key(&selector),
-        norito::codec::Encode::encode(&record),
-    );
-}
-
 #[test]
 fn new_for_testing_seeds_reserved_universal_dataspace_name_record() {
     let genesis_id = (*SAMPLE_GENESIS_ACCOUNT_ID).clone();
@@ -139,14 +10,7 @@ fn new_for_testing_seeds_reserved_universal_dataspace_name_record() {
     );
 
     let view = state.view();
-    assert_eq!(
-        crate::sns::active_dataspace_owner_by_alias(
-            view.world(),
-            crate::sns::RESERVED_UNIVERSAL_DATASPACE_ALIAS,
-            0,
-        ),
-        Some(genesis_id)
-    );
+    state_test_check!(eq => crate::sns::active_dataspace_owner_by_alias( view.world(), crate::sns::RESERVED_UNIVERSAL_DATASPACE_ALIAS, 0, ), Some(genesis_id));
 }
 
 #[test]
@@ -167,16 +31,7 @@ fn reserved_universal_dataspace_seed_classifies_noop_then_permission_repair() {
             owner: owner.clone(),
         },
     );
-    assert_eq!(
-        crate::alias_setup::classify_alias_intent(
-            &world.view(),
-            &iroha_data_model::nexus::DataSpaceCatalog::default(),
-            &intent,
-            0,
-        )
-        .expect("classify seeded universal dataspace"),
-        iroha_data_model::alias_setup::AliasPlanDispositionV1::NoOp
-    );
+    state_test_check!(eq => crate::alias_setup::classify_alias_intent( &world.view(), &iroha_data_model::nexus::DataSpaceCatalog::default(), &intent, 0, ) .expect("classify seeded universal dataspace"), iroha_data_model::alias_setup::AliasPlanDispositionV1::NoOp);
 
     let removed = crate::alias_setup::exact_alias_permission_bundle(&intent)
         .into_iter()
@@ -190,16 +45,7 @@ fn reserved_universal_dataspace_seed_classifies_noop_then_permission_repair() {
         .expect("seeded permissions");
     assert!(permissions.remove(&removed));
     world.account_permissions.insert(owner.clone(), permissions);
-    assert_eq!(
-        crate::alias_setup::classify_alias_intent(
-            &world.view(),
-            &iroha_data_model::nexus::DataSpaceCatalog::default(),
-            &intent,
-            0,
-        )
-        .expect("classify permission repair"),
-        iroha_data_model::alias_setup::AliasPlanDispositionV1::Repair
-    );
+    state_test_check!(eq => crate::alias_setup::classify_alias_intent( &world.view(), &iroha_data_model::nexus::DataSpaceCatalog::default(), &intent, 0, ) .expect("classify permission repair"), iroha_data_model::alias_setup::AliasPlanDispositionV1::Repair);
 }
 
 #[test]
@@ -211,22 +57,10 @@ fn asset_definition_alias_binding_status_classifies_lifecycle() {
         grace_until_ms: Some(250),
         bound_at_ms: 100,
     };
-    assert_eq!(
-        binding.status_at(150),
-        AssetDefinitionAliasLeaseStatus::LeasedActive
-    );
-    assert_eq!(
-        binding.status_at(200),
-        AssetDefinitionAliasLeaseStatus::LeasedGrace
-    );
-    assert_eq!(
-        binding.status_at(250),
-        AssetDefinitionAliasLeaseStatus::LeasedGrace
-    );
-    assert_eq!(
-        binding.status_at(251),
-        AssetDefinitionAliasLeaseStatus::ExpiredPendingCleanup
-    );
+    state_test_check!(eq => binding.status_at(150), AssetDefinitionAliasLeaseStatus::LeasedActive);
+    state_test_check!(eq => binding.status_at(200), AssetDefinitionAliasLeaseStatus::LeasedGrace);
+    state_test_check!(eq => binding.status_at(250), AssetDefinitionAliasLeaseStatus::LeasedGrace);
+    state_test_check!(eq => binding.status_at(251), AssetDefinitionAliasLeaseStatus::ExpiredPendingCleanup);
 
     let permanent_binding = AssetDefinitionAliasBindingRecord {
         alias: "usd#permanent".parse().expect("permanent alias"),
@@ -234,10 +68,7 @@ fn asset_definition_alias_binding_status_classifies_lifecycle() {
         grace_until_ms: None,
         bound_at_ms: 100,
     };
-    assert_eq!(
-        permanent_binding.status_at(10_000),
-        AssetDefinitionAliasLeaseStatus::Permanent
-    );
+    state_test_check!(eq => permanent_binding.status_at(10_000), AssetDefinitionAliasLeaseStatus::Permanent);
     assert!(!permanent_binding.is_grace_expired_at(u64::MAX));
 
     let no_grace_binding = AssetDefinitionAliasBindingRecord {
@@ -248,10 +79,7 @@ fn asset_definition_alias_binding_status_classifies_lifecycle() {
     };
     assert!(!no_grace_binding.is_grace_expired_at(199));
     assert!(no_grace_binding.is_grace_expired_at(200));
-    assert_eq!(
-        no_grace_binding.status_at(200),
-        AssetDefinitionAliasLeaseStatus::ExpiredPendingCleanup
-    );
+    state_test_check!(eq => no_grace_binding.status_at(200), AssetDefinitionAliasLeaseStatus::ExpiredPendingCleanup);
 
     let malformed_binding = AssetDefinitionAliasBindingRecord {
         alias: "usd#malformed".parse().expect("malformed alias"),
@@ -259,10 +87,7 @@ fn asset_definition_alias_binding_status_classifies_lifecycle() {
         grace_until_ms: Some(250),
         bound_at_ms: 100,
     };
-    assert!(
-        malformed_binding.is_grace_expired_at(0),
-        "a grace-only record must never revive a permanent alias"
-    );
+    state_test_check!(bool => malformed_binding.is_grace_expired_at(0), "a grace-only record must never revive a permanent alias");
 }
 
 #[test]
@@ -275,10 +100,7 @@ fn contract_alias_binding_without_grace_expires_at_lease_boundary() {
     };
     assert!(!binding.is_grace_expired_at(199));
     assert!(binding.is_grace_expired_at(200));
-    assert_eq!(
-        binding.status_at(200),
-        ContractAliasLeaseStatus::ExpiredPendingCleanup
-    );
+    state_test_check!(eq => binding.status_at(200), ContractAliasLeaseStatus::ExpiredPendingCleanup);
 }
 
 #[test]
@@ -399,45 +221,20 @@ fn world_bind_contract_alias_keeps_indexes_consistent() {
             100,
         )
         .expect("bind first alias");
-    assert_eq!(
-        world.contract_aliases.view().get(&first_alias),
-        Some(&contract_address)
-    );
-    assert_eq!(
-        world
-            .contract_alias_bindings
-            .view()
-            .get(&contract_address)
-            .expect("first binding")
-            .alias,
-        first_alias
-    );
+    state_test_check!(eq => world.contract_aliases.view().get(&first_alias), Some(&contract_address));
+    state_test_check!(eq => world .contract_alias_bindings .view() .get(&contract_address) .expect("first binding") .alias, first_alias);
 
     world
         .bind_contract_alias(&contract_address, second_alias.clone(), None, None, 400)
         .expect("rebind alias");
     assert!(world.contract_aliases.view().get(&first_alias).is_none());
-    assert_eq!(
-        world.contract_aliases.view().get(&second_alias),
-        Some(&contract_address)
-    );
-    assert_eq!(
-        world
-            .contract_alias_bindings
-            .view()
-            .get(&contract_address)
-            .expect("second binding")
-            .bound_at_ms,
-        400
-    );
+    state_test_check!(eq => world.contract_aliases.view().get(&second_alias), Some(&contract_address));
+    state_test_check!(eq => world .contract_alias_bindings .view() .get(&contract_address) .expect("second binding") .bound_at_ms, 400);
 
     let err = world
         .bind_contract_alias(&other_contract_address, second_alias, None, None, 500)
         .expect_err("alias reuse across contracts must fail");
-    assert!(
-        err.to_string().contains("already bound"),
-        "unexpected error: {err}"
-    );
+    state_test_check!(bool => err.to_string().contains("already bound"), "unexpected error: {err}");
 }
 
 #[test]
@@ -458,16 +255,8 @@ fn contract_alias_time_lookup_rejects_index_without_binding_record() {
         .insert(alias.clone(), contract_address.clone());
 
     let view = world.view();
-    assert_eq!(
-        view.contract_address_by_alias(&alias),
-        Some(contract_address),
-        "the raw index remains inspectable for state repair"
-    );
-    assert_eq!(
-        view.contract_address_by_alias_at(&alias, 0),
-        None,
-        "an index-only entry must never become an effective first-release binding"
-    );
+    state_test_check!(eq => view.contract_address_by_alias(&alias), Some(contract_address), "the raw index remains inspectable for state repair");
+    state_test_check!(eq => view.contract_address_by_alias_at(&alias, 0), None, "an index-only entry must never become an effective first-release binding");
 }
 
 #[test]
@@ -479,16 +268,8 @@ fn asset_alias_time_lookup_rejects_index_without_binding_record() {
         .insert(alias.clone(), definition_id.clone());
 
     let view = world.view();
-    assert_eq!(
-        view.asset_definition_id_by_alias(&alias),
-        Some(definition_id),
-        "the raw index remains inspectable for state repair"
-    );
-    assert_eq!(
-        view.asset_definition_id_by_alias_at(&alias, 0),
-        None,
-        "an index-only entry must never become an effective first-release binding"
-    );
+    state_test_check!(eq => view.asset_definition_id_by_alias(&alias), Some(definition_id), "the raw index remains inspectable for state repair");
+    state_test_check!(eq => view.asset_definition_id_by_alias_at(&alias, 0), None, "an index-only entry must never become an effective first-release binding");
 }
 
 #[test]
@@ -510,33 +291,10 @@ fn rebuild_asset_definition_alias_indexes_prefers_persisted_bindings() {
         .expect("rebuild should succeed");
     let view = world.view();
 
-    assert_eq!(
-        view.asset_definition_aliases().get(&persisted_alias),
-        Some(&definition_id)
-    );
-    assert_eq!(
-        view.asset_definition_alias_bindings()
-            .get(&definition_id)
-            .expect("binding"),
-        &binding
-    );
-    assert_eq!(
-        view.asset_definition(&definition_id)
-            .expect("definition")
-            .alias()
-            .as_ref(),
-        Some(&persisted_alias)
-    );
-    assert!(
-        world
-            .asset_definitions
-            .view()
-            .get(&definition_id)
-            .expect("stored definition")
-            .alias()
-            .is_none(),
-        "stored asset definition alias must stay empty; bindings drive alias reads"
-    );
+    state_test_check!(eq => view.asset_definition_aliases().get(&persisted_alias), Some(&definition_id));
+    state_test_check!(eq => view.asset_definition_alias_bindings() .get(&definition_id) .expect("binding"), &binding);
+    state_test_check!(eq => view.asset_definition(&definition_id) .expect("definition") .alias() .as_ref(), Some(&persisted_alias));
+    state_test_check!(bool => world .asset_definitions .view() .get(&definition_id) .expect("stored definition") .alias() .is_none(), "stored asset definition alias must stay empty; bindings drive alias reads");
 }
 
 #[test]
@@ -573,20 +331,12 @@ fn rebuild_asset_definition_alias_indexes_preserves_mv_revert_maps() {
 
     {
         let mut definitions = world.asset_definitions.block();
-        assert!(
-            definitions
-                .insert(added_definition_id.clone(), added_definition)
-                .is_none()
-        );
+        state_test_check!(bool => definitions .insert(added_definition_id.clone(), added_definition) .is_none());
         definitions.commit();
     }
     {
         let mut bindings = world.asset_definition_alias_bindings.block();
-        assert!(
-            bindings
-                .insert(added_definition_id.clone(), binding)
-                .is_none()
-        );
+        state_test_check!(bool => bindings .insert(added_definition_id.clone(), binding) .is_none());
         bindings.commit();
     }
 
@@ -599,29 +349,14 @@ fn rebuild_asset_definition_alias_indexes_preserves_mv_revert_maps() {
         .rebuild_asset_definition_alias_indexes()
         .expect("rebuild should succeed");
 
-    assert_eq!(
-        norito::json::to_json(&world.asset_definitions).expect("serialize definitions"),
-        definitions_before,
-        "rebuilding a derived index must preserve the authoritative definition MV history"
-    );
-    assert_eq!(
-        norito::json::to_json(&world.asset_definition_alias_bindings)
-            .expect("serialize alias bindings"),
-        bindings_before,
-        "rebuilding a derived index must preserve the authoritative binding MV history"
-    );
+    state_test_check!(eq => norito::json::to_json(&world.asset_definitions).expect("serialize definitions"), definitions_before, "rebuilding a derived index must preserve the authoritative definition MV history");
+    state_test_check!(eq => norito::json::to_json(&world.asset_definition_alias_bindings) .expect("serialize alias bindings"), bindings_before, "rebuilding a derived index must preserve the authoritative binding MV history");
 
     let definitions = world.asset_definitions.block_and_revert();
-    assert!(
-        definitions.get(&added_definition_id).is_none(),
-        "the latest definition insertion must remain rollback-capable"
-    );
+    state_test_check!(bool => definitions.get(&added_definition_id).is_none(), "the latest definition insertion must remain rollback-capable");
     definitions.commit();
     let bindings = world.asset_definition_alias_bindings.block_and_revert();
-    assert!(
-        bindings.get(&added_definition_id).is_none(),
-        "the latest alias binding insertion must remain rollback-capable"
-    );
+    state_test_check!(bool => bindings.get(&added_definition_id).is_none(), "the latest alias binding insertion must remain rollback-capable");
     bindings.commit();
 }
 
@@ -645,12 +380,7 @@ fn rebuild_asset_definition_alias_indexes_rejects_inline_alias_without_binding()
     let err = world
         .rebuild_asset_definition_alias_indexes()
         .expect_err("rebuild must reject inline asset-definition aliases");
-    assert_eq!(
-        err,
-        format!(
-            "Asset definition {definition_id} stores inline alias `{legacy_alias}`; persist aliases only in asset_definition_alias_bindings"
-        )
-    );
+    state_test_check!(eq => err, format!( "Asset definition {definition_id} stores inline alias `{legacy_alias}`; persist aliases only in asset_definition_alias_bindings" ));
 }
 
 #[test]
@@ -682,12 +412,7 @@ fn rebuild_asset_definition_alias_indexes_rejects_inline_alias_even_with_binding
     let err = world
         .rebuild_asset_definition_alias_indexes()
         .expect_err("rebuild must reject inline asset-definition aliases");
-    assert_eq!(
-        err,
-        format!(
-            "Asset definition {definition_id} stores inline alias `{inline_alias}`; persist aliases only in asset_definition_alias_bindings"
-        )
-    );
+    state_test_check!(eq => err, format!( "Asset definition {definition_id} stores inline alias `{inline_alias}`; persist aliases only in asset_definition_alias_bindings" ));
 }
 
 #[test]
@@ -710,22 +435,8 @@ fn asset_definition_alias_lookup_stops_after_grace_even_before_sweep() {
         .expect("rebuild should succeed");
 
     let view = world.view();
-    assert_eq!(
-        view.asset_definition_id_by_alias_at(&alias, 249),
-        Some(definition_id.clone())
-    );
+    state_test_check!(eq => view.asset_definition_id_by_alias_at(&alias, 249), Some(definition_id.clone()));
     assert_eq!(view.asset_definition_id_by_alias_at(&alias, 251), None);
-    assert_eq!(
-        view.asset_definition_aliases().get(&alias),
-        Some(&definition_id),
-        "stale binding remains indexed until sweep"
-    );
-    assert_eq!(
-        view.asset_definition(&definition_id)
-            .expect("definition")
-            .alias()
-            .as_ref(),
-        Some(&alias),
-        "effective definition still exposes the persisted binding for inspection"
-    );
+    state_test_check!(eq => view.asset_definition_aliases().get(&alias), Some(&definition_id), "stale binding remains indexed until sweep");
+    state_test_check!(eq => view.asset_definition(&definition_id) .expect("definition") .alias() .as_ref(), Some(&alias), "effective definition still exposes the persisted binding for inspection");
 }

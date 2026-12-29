@@ -1,0 +1,39 @@
+lifecycle-open-001	ledger: LifecycleLedgerV1
+lifecycle-open-001	serve_payloads: AuthenticatedCertifiedServePayloadRecoveryCut
+lifecycle-open-001	validate_storage_only_recovery(&ledger, &serve_payloads)
+lifecycle-open-001	_authenticated_ledger: ledger
+lifecycle-open-001	_serve_payloads: serve_payloads
+lifecycle-open-001	authenticated_ledger: ledger
+lifecycle-open-001	assemble_storage_only_with_recovered_wal_sign(
+lifecycle-open-001	projection: &AuthenticatedRecoveredWalSignProjection
+lifecycle-open-001	assemble_storage_only_recovered_wal_candidates(
+lifecycle-open-001	assemble_storage_only_with_body_validation_outcomes(
+lifecycle-open-001	assemble_storage_only_with_recovered_wal_sign_and_body_validation_outcomes(
+lifecycle-open-001	detach_terminal_validate_outcome_catalog()
+lifecycle-open-001	select_exact_terminal_validate(claim)
+lifecycle-open-001	catalog.commit_selected()
+lifecycle-open-002	CandidateAdmission
+lifecycle-open-002	from_authenticated_parts
+lifecycle-open-002	into_parts
+lifecycle-open-003	SignProposal
+lifecycle-open-003	SignPrepareVote
+lifecycle-open-003	SignCommitVote
+lifecycle-open-003	SignTimeoutVote
+lifecycle-open-003	FetchBody
+lifecycle-open-003	StoreBody
+lifecycle-open-003	ValidateBody
+lifecycle-open-003	ApplyDecision
+lifecycle-open-003	BroadcastProposal
+lifecycle-open-003	BroadcastPrepareVote
+lifecycle-open-003	BroadcastCommitVote
+lifecycle-open-003	BroadcastPrepareQc
+lifecycle-open-003	BroadcastCommitQc
+lifecycle-open-003	BroadcastTimeoutVote
+lifecycle-open-003	BroadcastTc
+lifecycle-open-003	EnterView
+lifecycle-open-003	ReportProposalEquivocation
+lifecycle-open-003	ReportVoteEquivocation
+lifecycle-open-003	ReportTimeoutEquivocation
+lifecycle-open-003	ReportInvalidBody
+lifecycle-open-003	CertifiedServe
+lifecycle-open-003	ProducerTurn

@@ -1436,7 +1436,7 @@ mod tests {
         (committee, signers)
     }
 
-    fn signed_attestation_for_committee(
+    fn unsigned_attestation_for_committee(
         committee: &JdgCommitteeRecord,
         signers: &[iroha_crypto::KeyPair],
         signer_indexes: &[usize],
@@ -1444,6 +1444,7 @@ mod tests {
         block_height: u64,
         expiry_height: u64,
         epoch: u64,
+        signature_scheme: JdgSignatureScheme,
     ) -> JdgAttestation {
         let scope = JdgAttestationScope {
             jurisdiction_id: iroha_data_model::jurisdiction::JurisdictionId::new(
@@ -1453,11 +1454,11 @@ mod tests {
             dataspace,
             block_range: JdgBlockRange::new(block_height, block_height).expect("range"),
         };
-        let signer_set: Vec<_> = signer_indexes
+        let signer_set = signer_indexes
             .iter()
             .map(|idx| signers[*idx].public_key().clone())
             .collect();
-        let mut attestation = JdgAttestation {
+        JdgAttestation {
             version: iroha_data_model::jurisdiction::JDG_ATTESTATION_VERSION_V1,
             scope,
             pre_state_version: Hash::prehashed([0x10; 32]),
@@ -1476,11 +1477,32 @@ mod tests {
             epoch,
             block_height,
             signature: iroha_data_model::jurisdiction::JdgThresholdSignature {
-                scheme_id: JdgSignatureScheme::SimpleThreshold.scheme_id(),
+                scheme_id: signature_scheme.scheme_id(),
                 signer_bitmap: None,
                 signatures: Vec::new(),
             },
-        };
+        }
+    }
+
+    fn signed_attestation_for_committee(
+        committee: &JdgCommitteeRecord,
+        signers: &[iroha_crypto::KeyPair],
+        signer_indexes: &[usize],
+        dataspace: DataSpaceId,
+        block_height: u64,
+        expiry_height: u64,
+        epoch: u64,
+    ) -> JdgAttestation {
+        let mut attestation = unsigned_attestation_for_committee(
+            committee,
+            signers,
+            signer_indexes,
+            dataspace,
+            block_height,
+            expiry_height,
+            epoch,
+            JdgSignatureScheme::SimpleThreshold,
+        );
         let signing_hash = attestation.signing_hash();
         let signatures = signer_indexes
             .iter()
@@ -1500,42 +1522,16 @@ mod tests {
         expiry_height: u64,
         epoch: u64,
     ) -> JdgAttestation {
-        let scope = JdgAttestationScope {
-            jurisdiction_id: iroha_data_model::jurisdiction::JurisdictionId::new(
-                b"JUR-TEST".into(),
-            )
-            .expect("jurisdiction id"),
+        let mut attestation = unsigned_attestation_for_committee(
+            committee,
+            signers,
+            signer_indexes,
             dataspace,
-            block_range: JdgBlockRange::new(block_height, block_height).expect("range"),
-        };
-        let signer_set: Vec<_> = signer_indexes
-            .iter()
-            .map(|idx| signers[*idx].public_key().clone())
-            .collect();
-        let mut attestation = JdgAttestation {
-            version: iroha_data_model::jurisdiction::JDG_ATTESTATION_VERSION_V1,
-            scope,
-            pre_state_version: Hash::prehashed([0x10; 32]),
-            access_set: JdgStateAccessSet::normalized(vec![b"r".to_vec()], vec![b"w".to_vec()]),
-            verdict: JdgVerdict::Accept,
-            post_state_delta: vec![0xAB],
-            jurisdiction_root: Hash::prehashed([0x22; 32]),
-            sdn_commitments: Vec::new(),
-            da_ack: None,
-            expiry_height,
-            committee_id: committee.committee_id,
-            committee_threshold: committee.threshold,
-            statement_hash: Hash::prehashed([0x44; 32]),
-            proof: None,
-            signer_set,
-            epoch,
             block_height,
-            signature: iroha_data_model::jurisdiction::JdgThresholdSignature {
-                scheme_id: JdgSignatureScheme::BlsNormalAggregate.scheme_id(),
-                signer_bitmap: None,
-                signatures: Vec::new(),
-            },
-        };
+            expiry_height,
+            epoch,
+            JdgSignatureScheme::BlsNormalAggregate,
+        );
         let signing_hash = attestation.signing_hash();
         let signatures: Vec<Vec<u8>> = signer_indexes
             .iter()
@@ -1546,6 +1542,28 @@ mod tests {
             iroha_crypto::bls_normal_aggregate_signatures(&signature_refs).expect("aggregate");
         attestation.signature.signatures = vec![aggregated];
         attestation
+    }
+
+    fn simple_attestation_guard(
+        dataspace: DataSpaceId,
+        committee: &JdgCommitteeRecord,
+        grace_blocks: u64,
+        max_attestation_bytes: usize,
+        max_attestation_lag: u64,
+    ) -> JdgAttestationGuard {
+        let manifest = JdgCommitteeManifest {
+            dataspace,
+            committees: vec![committee.clone()],
+        };
+        let schedule = JdgCommitteeSchedule::from_manifests(vec![manifest], grace_blocks)
+            .expect("schedule builds");
+        JdgAttestationGuard::new(
+            schedule,
+            None,
+            max_attestation_bytes,
+            max_attestation_lag,
+            simple_signature_schemes(),
+        )
     }
 
     #[test]
@@ -1572,13 +1590,7 @@ mod tests {
     fn attestation_guard_accepts_valid_committee() {
         let dataspace = DataSpaceId::new(9);
         let (committee, signers) = committee_with_members(dataspace, 10, 20, 2, 3);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 1).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 8, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 1, 4096, 8);
 
         let attestation =
             signed_attestation_for_committee(&committee, &signers, &[0, 1], dataspace, 12, 30, 1);
@@ -1592,13 +1604,7 @@ mod tests {
     fn attestation_guard_rejects_unknown_signer() {
         let dataspace = DataSpaceId::new(10);
         let (committee, signers) = committee_with_members(dataspace, 1, 5, 1, 2);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 4, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 4096, 4);
 
         let mut attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
@@ -1616,13 +1622,7 @@ mod tests {
     fn attestation_guard_rejects_all_zero_simple_threshold_signature_material() {
         let dataspace = DataSpaceId::new(10);
         let (committee, signers) = committee_with_members(dataspace, 1, 5, 1, 2);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 4, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 4096, 4);
 
         let mut attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
@@ -1650,13 +1650,7 @@ mod tests {
 
         let dataspace = DataSpaceId::new(10);
         let (committee, signers) = committee_with_members(dataspace, 1, 5, 1, 2);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 4, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 4096, 4);
         let attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
 
@@ -1687,13 +1681,7 @@ mod tests {
         let dataspace = DataSpaceId::new(15);
         let (committee, signers) =
             committee_with_algorithm_members(dataspace, 1, 5, 1, 2, Algorithm::MlDsa);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 32_768, 4, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 32_768, 4);
         let attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 2, 8, 0);
 
@@ -1730,13 +1718,7 @@ mod tests {
     fn attestation_guard_rejects_stale_attestation() {
         let dataspace = DataSpaceId::new(11);
         let (committee, signers) = committee_with_members(dataspace, 5, 50, 1, 2);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 2, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 4096, 2);
 
         let attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 6, 20, 0);
@@ -1750,13 +1732,7 @@ mod tests {
     fn attestation_guard_rejects_bad_scheme() {
         let dataspace = DataSpaceId::new(12);
         let (committee, signers) = committee_with_members(dataspace, 0, 10, 1, 1);
-        let manifest = JdgCommitteeManifest {
-            dataspace,
-            committees: vec![committee.clone()],
-        };
-        let schedule =
-            JdgCommitteeSchedule::from_manifests(vec![manifest], 0).expect("schedule builds");
-        let guard = JdgAttestationGuard::new(schedule, None, 4096, 10, simple_signature_schemes());
+        let guard = simple_attestation_guard(dataspace, &committee, 0, 4096, 10);
 
         let mut attestation =
             signed_attestation_for_committee(&committee, &signers, &[0], dataspace, 3, 30, 0);

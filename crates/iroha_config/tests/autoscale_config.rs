@@ -172,18 +172,7 @@ max_lanes = 9
 
 #[test]
 fn autoscale_rejects_reserved_lane_metadata_claim() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-lane_count = 1
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = { "autoscale.managed" = "true" }
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-01.toml"));
 
     assert!(
         message.contains("autoscale.managed") && message.contains("reserved"),
@@ -193,28 +182,7 @@ metadata = { "autoscale.managed" = "true" }
 
 #[test]
 fn autoscale_rejects_manual_lane_inside_elastic_id_range() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-lane_count = 2
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 1
-max_lanes = 2
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 1
-alias = "manual-elastic-range"
-metadata = {}
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-02.toml"));
 
     assert!(
         message.contains("reserved autoscale elastic lane id range [1, 2)")
@@ -225,34 +193,8 @@ metadata = {}
 
 #[test]
 fn autoscale_accepts_sparse_manual_catalog_around_elastic_id_range() {
-    let config = parse_actual_config(
-        r#"
-[nexus]
-enabled = true
-lane_count = 8
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 3
-max_lanes = 6
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 2
-alias = "manual-below-range"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 6
-alias = "manual-at-exclusive-upper-bound"
-metadata = {}
-"#,
-    )
-    .expect("sparse manual lanes outside the elastic id range should parse");
+    let config = parse_actual_config(include_str!("fixtures/v1/autoscale-03.toml"))
+        .expect("sparse manual lanes outside the elastic id range should parse");
 
     let autoscale = config.nexus.autoscale;
     assert!(!autoscale.contains_elastic_lane_id(LaneId::new(2)));
@@ -274,39 +216,8 @@ metadata = {}
 
 #[test]
 fn autoscale_accepts_elastic_id_range_above_initial_catalog_namespace() {
-    let config = parse_actual_config(
-        r#"
-[nexus]
-enabled = true
-lane_count = 4
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 4
-max_lanes = 5
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "core"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 1
-alias = "governance"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 2
-alias = "zk"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 3
-alias = "reserved-base"
-metadata = {}
-"#,
-    )
-    .expect("the elastic range may reserve the next id for lifecycle expansion");
+    let config = parse_actual_config(include_str!("fixtures/v1/autoscale-04.toml"))
+        .expect("the elastic range may reserve the next id for lifecycle expansion");
 
     assert_eq!(config.nexus.lane_catalog.lane_count().get(), 4);
     assert!(
@@ -328,38 +239,7 @@ metadata = {}
 
 #[test]
 fn autoscale_rejects_manual_lane_in_sparse_elastic_id_gap() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-lane_count = 8
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 3
-max_lanes = 6
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 2
-alias = "manual-below-range"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 5
-alias = "manual-in-sparse-gap"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 6
-alias = "manual-at-exclusive-upper-bound"
-metadata = {}
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-05.toml"));
 
     assert!(
         message.contains("lane 5 is inside reserved autoscale elastic lane id range [3, 6)"),
@@ -369,33 +249,7 @@ metadata = {}
 
 #[test]
 fn autoscale_rejects_default_lane_inside_elastic_id_range() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-lane_count = 2
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 1
-alias = "elastic-default"
-metadata = {}
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 1
-max_lanes = 2
-
-[nexus.routing_policy]
-default_lane = 1
-default_dataspace = "universal"
-rules = []
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-06.toml"));
 
     assert!(
         message.contains("nexus.routing_policy.default_lane")
@@ -406,33 +260,7 @@ rules = []
 
 #[test]
 fn autoscale_rejects_default_lane_above_elastic_id_range() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-lane_count = 3
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "default"
-metadata = {}
-
-[[nexus.lane_catalog]]
-index = 2
-alias = "high-default"
-metadata = {}
-
-[nexus.autoscale]
-enabled = true
-min_lanes = 1
-max_lanes = 2
-
-[nexus.routing_policy]
-default_lane = 2
-default_dataspace = "universal"
-rules = []
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-07.toml"));
 
     assert!(
         message.contains("nexus.routing_policy.default_lane")
@@ -573,18 +401,8 @@ max_validators = 129
 
 #[test]
 fn dataspace_fault_tolerance_accepts_largest_bounded_committee() {
-    let config = parse_actual_config(
-        r#"
-[nexus]
-enabled = true
-
-[[nexus.dataspace_catalog]]
-alias = "universal"
-id = 0
-fault_tolerance = 42
-"#,
-    )
-    .expect("3f+1=127 must fit the 128-validator protocol envelope");
+    let config = parse_actual_config(include_str!("fixtures/v1/autoscale-08.toml"))
+        .expect("3f+1=127 must fit the 128-validator protocol envelope");
 
     assert_eq!(
         config.nexus.dataspace_catalog.entries()[0].fault_tolerance,
@@ -594,17 +412,7 @@ fault_tolerance = 42
 
 #[test]
 fn dataspace_fault_tolerance_rejects_oversized_committee() {
-    let message = autoscale_config_error(
-        r#"
-[nexus]
-enabled = true
-
-[[nexus.dataspace_catalog]]
-alias = "universal"
-id = 0
-fault_tolerance = 43
-"#,
-    );
+    let message = autoscale_config_error(include_str!("fixtures/v1/autoscale-09.toml"));
 
     assert!(
         message.contains("fault_tolerance 43 requires 130 validators")

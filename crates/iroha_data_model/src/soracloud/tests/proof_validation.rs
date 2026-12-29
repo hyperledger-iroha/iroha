@@ -1,3 +1,15 @@
+    macro_rules! soracloud_proof_exact_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     #[test]
     fn fhe_input_admission_proof_validate_rejects_public_input_shape_replay() {
         let sample = sample_fhe_input_admission_proof();
@@ -17,13 +29,7 @@
                 norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
             replace_fhe_input_admission_open_verify_envelope(&mut proof, &replay_envelope);
             let err = proof.validate().expect_err(label);
-            assert!(matches!(
-                err,
-                SoracloudManifestError::InvalidField {
-                    field: "proof.proof.bytes",
-                    ..
-                }
-            ));
+            soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
         };
 
         assert_rejected(
@@ -43,18 +49,9 @@
     #[test]
     fn fhe_input_admission_open_verify_bounds_match_published_caps() {
         let bounds = soracloud_fhe_input_admission_open_verify_bounds();
-        assert_eq!(
-            bounds.max_circuit_id_bytes,
-            SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1.len()
-        );
-        assert_eq!(
-            bounds.max_public_input_bytes,
-            SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1.len()
-        );
-        assert_eq!(
-            bounds.max_proof_bytes,
-            SORACLOUD_FHE_INPUT_ADMISSION_MAX_STARK_WRAPPER_BYTES
-        );
+        soracloud_proof_exact_check!(eq => bounds.max_circuit_id_bytes, SORACLOUD_FHE_INPUT_ADMISSION_CIRCUIT_ID_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_public_input_bytes, SORACLOUD_FHE_INPUT_ADMISSION_PUBLIC_INPUTS_SCHEMA_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_proof_bytes, SORACLOUD_FHE_INPUT_ADMISSION_MAX_STARK_WRAPPER_BYTES);
         assert_eq!(bounds.max_aux_bytes, 0);
         assert!(!bounds.allow_aux);
         assert!(bounds.require_nonzero_vk_hash);
@@ -78,17 +75,8 @@
         let err = oversized_outer
             .validate()
             .expect_err("oversized OpenVerify envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("OpenVerifyEnvelope length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("OpenVerifyEnvelope length"), "unexpected error: {err}");
 
         let mut oversized_circuit = sample.clone();
         let mut oversized_circuit_envelope = envelope.clone();
@@ -101,17 +89,8 @@
         let err = oversized_circuit
             .validate()
             .expect_err("oversized OpenVerify circuit id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("circuit id length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("circuit id length"), "unexpected error: {err}");
 
         let mut oversized_schema = sample.clone();
         let mut oversized_schema_envelope = envelope.clone();
@@ -125,17 +104,8 @@
         let err = oversized_schema
             .validate()
             .expect_err("oversized OpenVerify public-input schema must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("public inputs length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("public inputs length"), "unexpected error: {err}");
 
         let mut oversized_wrapper = sample.clone();
         let mut oversized_wrapper_envelope = envelope.clone();
@@ -148,17 +118,8 @@
         let err = oversized_wrapper
             .validate()
             .expect_err("oversized STARK wrapper bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("proof bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("proof bytes length"), "unexpected error: {err}");
 
         let mut oversized_native = sample;
         let mut oversized_native_envelope = envelope;
@@ -174,17 +135,8 @@
         let err = oversized_native
             .validate()
             .expect_err("oversized native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("native envelope bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("native envelope bytes length"), "unexpected error: {err}");
     }
 
     #[test]
@@ -195,13 +147,7 @@
         let err = admission
             .validate()
             .expect_err("non-canonical FHE verifier id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.name",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.name", .. } ));
     }
 
     #[test]
@@ -212,13 +158,7 @@
         let err = admission
             .validate()
             .expect_err("mismatched proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.backend", .. } ));
 
         let mut wrong_stark_profile = sample_fhe_input_admission_proof();
         wrong_stark_profile.proof.backend = "stark/fri/poseidon2-goldilocks".into();
@@ -227,17 +167,8 @@
         let err = wrong_stark_profile
             .validate()
             .expect_err("alternate STARK/FRI profile must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("canonical BFV STARK/FRI backend"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("canonical BFV STARK/FRI backend"), "unexpected error: {err}");
 
         let mut unsupported = sample_fhe_input_admission_proof();
         unsupported.proof.backend = "stark/fri/debug-proof".into();
@@ -246,13 +177,7 @@
         let err = unsupported
             .validate()
             .expect_err("unsupported FHE admission backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
     }
 
     #[test]
@@ -261,12 +186,7 @@
         proof
             .validate()
             .expect("canonical public-key proof envelope must validate");
-        assert_eq!(
-            soracloud_fhe_public_key_proof_public_inputs_schema_hash_v1(),
-            <[u8; 32]>::from(Hash::new(
-                SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-            ))
-        );
+        soracloud_proof_exact_check!(eq => soracloud_fhe_public_key_proof_public_inputs_schema_hash_v1(), <[u8; 32]>::from(Hash::new( SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1, )));
     }
 
     #[test]
@@ -277,26 +197,14 @@
         let err = proof
             .validate()
             .expect_err("missing vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         proof.proof.vk_commitment = Some([0x4A; 32]);
         proof.proof.envelope_hash = None;
         let err = proof
             .validate()
             .expect_err("missing envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.envelope_hash",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.envelope_hash", .. } ));
 
         proof.proof.envelope_hash = Some(<[u8; 32]>::from(Hash::new(&proof.proof.proof.bytes)));
         proof
@@ -308,13 +216,7 @@
         let err = forged_commitment
             .validate()
             .expect_err("forged vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         let mut forged_hash = proof.proof.envelope_hash.expect("matching hash");
         forged_hash[0] ^= 0x01;
@@ -322,10 +224,7 @@
         let err = proof
             .validate()
             .expect_err("forged envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField { field: "proof", .. }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof", .. } ));
     }
 
     #[test]
@@ -344,13 +243,7 @@
         let err = malformed
             .validate()
             .expect_err("malformed OpenVerify bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_backend = sample.clone();
         let mut wrong_backend_envelope = envelope.clone();
@@ -359,13 +252,7 @@
         let err = wrong_backend
             .validate()
             .expect_err("OpenVerify backend drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_circuit = sample.clone();
         let mut wrong_circuit_envelope = envelope.clone();
@@ -374,18 +261,8 @@
         let err = wrong_circuit
             .validate()
             .expect_err("OpenVerify circuit id drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string()
-                .contains("OpenVerifyEnvelope circuit id must be canonical v1"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string() .contains("OpenVerifyEnvelope circuit id must be canonical v1"), "unexpected error: {err}");
 
         let mut wrong_wrapper_version = sample.clone();
         let mut wrong_wrapper_version_envelope = envelope.clone();
@@ -400,13 +277,7 @@
         let err = wrong_wrapper_version
             .validate()
             .expect_err("STARK wrapper version drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_statement = sample.clone();
         let mut wrong_statement_envelope = envelope.clone();
@@ -421,13 +292,7 @@
         let err = wrong_statement
             .validate()
             .expect_err("STARK wrapper statement drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_schema = sample.clone();
         let mut wrong_schema_envelope = envelope.clone();
@@ -436,13 +301,7 @@
         let err = wrong_schema
             .validate()
             .expect_err("OpenVerify public-input schema drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut empty_native = sample.clone();
         let mut empty_native_envelope = envelope.clone();
@@ -454,13 +313,7 @@
         let err = empty_native
             .validate()
             .expect_err("empty native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut all_zero_native = sample;
         let mut all_zero_native_envelope = envelope;
@@ -475,17 +328,8 @@
         let err = all_zero_native
             .validate()
             .expect_err("all-zero native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("all-zero"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("all-zero"), "unexpected error: {err}");
     }
 
     #[test]
@@ -507,13 +351,7 @@
                 norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
             replace_fhe_public_key_open_verify_envelope(&mut proof, &replay_envelope);
             let err = proof.validate().expect_err(label);
-            assert!(matches!(
-                err,
-                SoracloudManifestError::InvalidField {
-                    field: "proof.proof.bytes",
-                    ..
-                }
-            ));
+            soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
         };
 
         assert_rejected(
@@ -533,18 +371,9 @@
     #[test]
     fn fhe_public_key_proof_open_verify_bounds_match_published_caps() {
         let bounds = soracloud_fhe_public_key_proof_open_verify_bounds();
-        assert_eq!(
-            bounds.max_circuit_id_bytes,
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1.len()
-        );
-        assert_eq!(
-            bounds.max_public_input_bytes,
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len()
-        );
-        assert_eq!(
-            bounds.max_proof_bytes,
-            SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_STARK_WRAPPER_BYTES
-        );
+        soracloud_proof_exact_check!(eq => bounds.max_circuit_id_bytes, SORACLOUD_FHE_PUBLIC_KEY_PROOF_CIRCUIT_ID_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_public_input_bytes, SORACLOUD_FHE_PUBLIC_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_proof_bytes, SORACLOUD_FHE_PUBLIC_KEY_PROOF_MAX_STARK_WRAPPER_BYTES);
         assert_eq!(bounds.max_aux_bytes, 0);
         assert!(!bounds.allow_aux);
         assert!(bounds.require_nonzero_vk_hash);
@@ -568,17 +397,8 @@
         let err = oversized_outer
             .validate()
             .expect_err("oversized OpenVerify envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("OpenVerifyEnvelope length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("OpenVerifyEnvelope length"), "unexpected error: {err}");
 
         let mut oversized_circuit = sample.clone();
         let mut oversized_circuit_envelope = envelope.clone();
@@ -591,17 +411,8 @@
         let err = oversized_circuit
             .validate()
             .expect_err("oversized OpenVerify circuit id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("circuit id length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("circuit id length"), "unexpected error: {err}");
 
         let mut oversized_schema = sample.clone();
         let mut oversized_schema_envelope = envelope.clone();
@@ -615,17 +426,8 @@
         let err = oversized_schema
             .validate()
             .expect_err("oversized OpenVerify public-input schema must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("public inputs length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("public inputs length"), "unexpected error: {err}");
 
         let mut oversized_wrapper = sample.clone();
         let mut oversized_wrapper_envelope = envelope.clone();
@@ -638,17 +440,8 @@
         let err = oversized_wrapper
             .validate()
             .expect_err("oversized STARK wrapper bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("proof bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("proof bytes length"), "unexpected error: {err}");
 
         let mut oversized_native = sample;
         let mut oversized_native_envelope = envelope;
@@ -664,17 +457,8 @@
         let err = oversized_native
             .validate()
             .expect_err("oversized native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("native envelope bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("native envelope bytes length"), "unexpected error: {err}");
     }
 
     #[test]
@@ -684,39 +468,21 @@
         let err = proof_backend_mismatch
             .validate()
             .expect_err("mismatched proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.backend", .. } ));
 
         let mut vk_backend_mismatch = sample_fhe_public_key_proof();
         vk_backend_mismatch.proof.vk_ref.backend = "stark/fri/other".into();
         let err = vk_backend_mismatch
             .validate()
             .expect_err("mismatched verifier backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.backend", .. } ));
 
         let mut wrong_vk_ref = sample_fhe_public_key_proof();
         wrong_vk_ref.proof.vk_ref.name = "soracloud_fhe_public_key_alias_v1".to_string();
         let err = wrong_vk_ref
             .validate()
             .expect_err("non-canonical public-key verifier id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.name",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.name", .. } ));
 
         let mut wrong_stark_profile = sample_fhe_public_key_proof();
         wrong_stark_profile.proof.backend = "stark/fri/poseidon2-goldilocks".into();
@@ -725,17 +491,8 @@
         let err = wrong_stark_profile
             .validate()
             .expect_err("alternate STARK/FRI profile must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("canonical BFV STARK/FRI backend"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("canonical BFV STARK/FRI backend"), "unexpected error: {err}");
 
         let mut unsupported = sample_fhe_public_key_proof();
         unsupported.proof.backend = "stark/fri/debug-proof".into();
@@ -744,13 +501,7 @@
         let err = unsupported
             .validate()
             .expect_err("unsupported public-key proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
     }
 
     #[test]
@@ -759,12 +510,7 @@
         proof
             .validate()
             .expect("canonical bootstrap-key proof envelope must validate");
-        assert_eq!(
-            soracloud_fhe_bootstrap_key_proof_public_inputs_schema_hash_v1(),
-            <[u8; 32]>::from(Hash::new(
-                SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1,
-            ))
-        );
+        soracloud_proof_exact_check!(eq => soracloud_fhe_bootstrap_key_proof_public_inputs_schema_hash_v1(), <[u8; 32]>::from(Hash::new( SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1, )));
     }
 
     #[test]
@@ -775,26 +521,14 @@
         let err = proof
             .validate()
             .expect_err("missing vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         proof.proof.vk_commitment = Some([0x52; 32]);
         proof.proof.envelope_hash = None;
         let err = proof
             .validate()
             .expect_err("missing envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.envelope_hash",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.envelope_hash", .. } ));
 
         proof.proof.envelope_hash = Some(<[u8; 32]>::from(Hash::new(&proof.proof.proof.bytes)));
         proof
@@ -806,13 +540,7 @@
         let err = forged_commitment
             .validate()
             .expect_err("forged vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         let mut forged_hash = proof.proof.envelope_hash.expect("matching hash");
         forged_hash[0] ^= 0x01;
@@ -820,10 +548,7 @@
         let err = proof
             .validate()
             .expect_err("forged envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField { field: "proof", .. }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof", .. } ));
     }
 
     #[test]
@@ -842,13 +567,7 @@
         let err = malformed
             .validate()
             .expect_err("malformed OpenVerify bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_backend = sample.clone();
         let mut wrong_backend_envelope = envelope.clone();
@@ -857,13 +576,7 @@
         let err = wrong_backend
             .validate()
             .expect_err("OpenVerify backend drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_circuit = sample.clone();
         let mut wrong_circuit_envelope = envelope.clone();
@@ -872,18 +585,8 @@
         let err = wrong_circuit
             .validate()
             .expect_err("OpenVerify circuit id drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string()
-                .contains("OpenVerifyEnvelope circuit id must be canonical v1"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string() .contains("OpenVerifyEnvelope circuit id must be canonical v1"), "unexpected error: {err}");
 
         let mut wrong_wrapper_version = sample.clone();
         let mut wrong_wrapper_version_envelope = envelope.clone();
@@ -898,13 +601,7 @@
         let err = wrong_wrapper_version
             .validate()
             .expect_err("STARK wrapper version drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_statement = sample.clone();
         let mut wrong_statement_envelope = envelope.clone();
@@ -919,13 +616,7 @@
         let err = wrong_statement
             .validate()
             .expect_err("STARK wrapper statement drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_schema = sample.clone();
         let mut wrong_schema_envelope = envelope.clone();
@@ -935,13 +626,7 @@
         let err = wrong_schema
             .validate()
             .expect_err("OpenVerify public-input schema drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut empty_native = sample.clone();
         let mut empty_native_envelope = envelope.clone();
@@ -953,13 +638,7 @@
         let err = empty_native
             .validate()
             .expect_err("empty native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut all_zero_native = sample;
         let mut all_zero_native_envelope = envelope;
@@ -974,17 +653,8 @@
         let err = all_zero_native
             .validate()
             .expect_err("all-zero native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("all-zero"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("all-zero"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1006,13 +676,7 @@
                 norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
             replace_fhe_bootstrap_key_open_verify_envelope(&mut proof, &replay_envelope);
             let err = proof.validate().expect_err(label);
-            assert!(matches!(
-                err,
-                SoracloudManifestError::InvalidField {
-                    field: "proof.proof.bytes",
-                    ..
-                }
-            ));
+            soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
         };
 
         assert_rejected(
@@ -1032,18 +696,9 @@
     #[test]
     fn fhe_bootstrap_key_proof_open_verify_bounds_match_published_caps() {
         let bounds = soracloud_fhe_bootstrap_key_proof_open_verify_bounds();
-        assert_eq!(
-            bounds.max_circuit_id_bytes,
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1.len()
-        );
-        assert_eq!(
-            bounds.max_public_input_bytes,
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len()
-        );
-        assert_eq!(
-            bounds.max_proof_bytes,
-            SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_STARK_WRAPPER_BYTES
-        );
+        soracloud_proof_exact_check!(eq => bounds.max_circuit_id_bytes, SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_CIRCUIT_ID_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_public_input_bytes, SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_proof_bytes, SORACLOUD_FHE_BOOTSTRAP_KEY_PROOF_MAX_STARK_WRAPPER_BYTES);
         assert_eq!(bounds.max_aux_bytes, 0);
         assert!(!bounds.allow_aux);
         assert!(bounds.require_nonzero_vk_hash);
@@ -1067,17 +722,8 @@
         let err = oversized_outer
             .validate()
             .expect_err("oversized OpenVerify envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("OpenVerifyEnvelope length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("OpenVerifyEnvelope length"), "unexpected error: {err}");
 
         let mut oversized_circuit = sample.clone();
         let mut oversized_circuit_envelope = envelope.clone();
@@ -1090,17 +736,8 @@
         let err = oversized_circuit
             .validate()
             .expect_err("oversized OpenVerify circuit id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("circuit id length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("circuit id length"), "unexpected error: {err}");
 
         let mut oversized_schema = sample.clone();
         let mut oversized_schema_envelope = envelope.clone();
@@ -1114,17 +751,8 @@
         let err = oversized_schema
             .validate()
             .expect_err("oversized OpenVerify public-input schema must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("public inputs length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("public inputs length"), "unexpected error: {err}");
 
         let mut oversized_wrapper = sample.clone();
         let mut oversized_wrapper_envelope = envelope.clone();
@@ -1137,17 +765,8 @@
         let err = oversized_wrapper
             .validate()
             .expect_err("oversized STARK wrapper bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("proof bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("proof bytes length"), "unexpected error: {err}");
 
         let mut oversized_native = sample;
         let mut oversized_native_envelope = envelope;
@@ -1163,17 +782,8 @@
         let err = oversized_native
             .validate()
             .expect_err("oversized native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("native envelope bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("native envelope bytes length"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1184,13 +794,7 @@
         let err = proof
             .validate()
             .expect_err("non-canonical bootstrap-key verifier id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.name",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.name", .. } ));
     }
 
     #[test]
@@ -1200,26 +804,14 @@
         let err = proof_backend_mismatch
             .validate()
             .expect_err("mismatched proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.backend", .. } ));
 
         let mut vk_backend_mismatch = sample_fhe_bootstrap_key_proof();
         vk_backend_mismatch.proof.vk_ref.backend = "stark/fri/other".into();
         let err = vk_backend_mismatch
             .validate()
             .expect_err("mismatched verifier-key backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.backend", .. } ));
 
         let mut wrong_stark_profile = sample_fhe_bootstrap_key_proof();
         wrong_stark_profile.proof.backend = "stark/fri/poseidon2-goldilocks".into();
@@ -1228,17 +820,8 @@
         let err = wrong_stark_profile
             .validate()
             .expect_err("alternate STARK/FRI profile must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("canonical BFV STARK/FRI backend"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("canonical BFV STARK/FRI backend"), "unexpected error: {err}");
 
         let mut unsupported = sample_fhe_bootstrap_key_proof();
         unsupported.proof.backend = "stark/fri/debug-proof".into();
@@ -1247,26 +830,14 @@
         let err = unsupported
             .validate()
             .expect_err("unsupported bootstrap-key proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
 
         let mut empty_backend = sample_fhe_bootstrap_key_proof();
         empty_backend.proof.backend = " \t ".into();
         let err = empty_backend
             .validate()
             .expect_err("empty bootstrap-key proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::EmptyField {
-                field: "proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::EmptyField { field: "proof.backend", .. } ));
     }
 
     #[test]
@@ -1278,20 +849,9 @@
 
         let envelope = norito::decode_from_bytes::<OpenVerifyEnvelope>(&proof.proof.proof.bytes)
             .expect("decode sample OpenVerifyEnvelope");
-        assert_eq!(
-            envelope.circuit_id,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1
-        );
-        assert_eq!(
-            envelope.public_inputs,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1
-        );
-        assert_eq!(
-            soracloud_fhe_full_bootstrap_execution_proof_public_inputs_schema_hash_v1(),
-            <[u8; 32]>::from(Hash::new(
-                SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1
-            ))
-        );
+        soracloud_proof_exact_check!(eq => envelope.circuit_id, SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1);
+        soracloud_proof_exact_check!(eq => envelope.public_inputs, SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1);
+        soracloud_proof_exact_check!(eq => soracloud_fhe_full_bootstrap_execution_proof_public_inputs_schema_hash_v1(), <[u8; 32]>::from(Hash::new( SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1 )));
     }
 
     #[test]
@@ -1303,26 +863,14 @@
         let err = proof
             .validate()
             .expect_err("missing vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         proof.proof.vk_commitment = Some([0x63; 32]);
         proof.proof.envelope_hash = None;
         let err = proof
             .validate()
             .expect_err("missing envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.envelope_hash",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.envelope_hash", .. } ));
 
         proof.proof.envelope_hash = Some(<[u8; 32]>::from(Hash::new(&proof.proof.proof.bytes)));
         proof
@@ -1334,13 +882,7 @@
         let err = forged_commitment
             .validate()
             .expect_err("forged vk_commitment must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         let mut forged_hash = proof.proof.envelope_hash.expect("matching hash");
         forged_hash[0] ^= 0x01;
@@ -1348,10 +890,7 @@
         let err = proof
             .validate()
             .expect_err("forged envelope hash must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField { field: "proof", .. }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof", .. } ));
     }
 
     #[test]
@@ -1370,13 +909,7 @@
         let err = malformed
             .validate()
             .expect_err("malformed OpenVerify bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_backend = sample.clone();
         let mut wrong_backend_envelope = envelope.clone();
@@ -1388,13 +921,7 @@
         let err = wrong_backend
             .validate()
             .expect_err("OpenVerify backend drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_circuit = sample.clone();
         let mut wrong_circuit_envelope = envelope.clone();
@@ -1406,13 +933,7 @@
         let err = wrong_circuit
             .validate()
             .expect_err("OpenVerify circuit id drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_schema = sample.clone();
         let mut wrong_schema_envelope = envelope.clone();
@@ -1425,13 +946,7 @@
         let err = wrong_schema
             .validate()
             .expect_err("OpenVerify public-input schema drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_vk_hash = sample.clone();
         let mut wrong_vk_hash_envelope = envelope.clone();
@@ -1443,13 +958,7 @@
         let err = wrong_vk_hash
             .validate()
             .expect_err("OpenVerify verifier-key commitment drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_commitment",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_commitment", .. } ));
 
         let mut wrong_wrapper_version = sample.clone();
         let mut wrong_wrapper_version_envelope = envelope.clone();
@@ -1464,13 +973,7 @@
         let err = wrong_wrapper_version
             .validate()
             .expect_err("STARK wrapper version drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut wrong_statement = sample.clone();
         let mut wrong_statement_envelope = envelope.clone();
@@ -1485,13 +988,7 @@
         let err = wrong_statement
             .validate()
             .expect_err("STARK wrapper statement drift must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut empty_native = sample.clone();
         let mut empty_native_envelope = envelope.clone();
@@ -1506,13 +1003,7 @@
         let err = empty_native
             .validate()
             .expect_err("empty native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut all_zero_native = sample;
         let mut all_zero_native_envelope = envelope;
@@ -1527,17 +1018,8 @@
         let err = all_zero_native
             .validate()
             .expect_err("all-zero native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("all-zero"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("all-zero"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1559,13 +1041,7 @@
                 norito::to_bytes(&replay_open).expect("encode replay-shaped STARK wrapper");
             replace_fhe_full_bootstrap_execution_open_verify_envelope(&mut proof, &replay_envelope);
             let err = proof.validate().expect_err(label);
-            assert!(matches!(
-                err,
-                SoracloudManifestError::InvalidField {
-                    field: "proof.proof.bytes",
-                    ..
-                }
-            ));
+            soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
         };
 
         assert_rejected(
@@ -1585,18 +1061,9 @@
     #[test]
     fn fhe_full_bootstrap_execution_proof_open_verify_bounds_match_published_caps() {
         let bounds = soracloud_fhe_full_bootstrap_execution_proof_open_verify_bounds();
-        assert_eq!(
-            bounds.max_circuit_id_bytes,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1.len()
-        );
-        assert_eq!(
-            bounds.max_public_input_bytes,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len()
-        );
-        assert_eq!(
-            bounds.max_proof_bytes,
-            SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_STARK_WRAPPER_BYTES
-        );
+        soracloud_proof_exact_check!(eq => bounds.max_circuit_id_bytes, SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_CIRCUIT_ID_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_public_input_bytes, SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_PUBLIC_INPUTS_SCHEMA_V1.len());
+        soracloud_proof_exact_check!(eq => bounds.max_proof_bytes, SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_STARK_WRAPPER_BYTES);
         assert_eq!(bounds.max_aux_bytes, 0);
         assert!(!bounds.allow_aux);
         assert!(bounds.require_nonzero_vk_hash);
@@ -1620,13 +1087,7 @@
         let err = oversized_outer
             .validate()
             .expect_err("oversized OpenVerify envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
 
         let mut oversized_circuit = sample.clone();
         let mut oversized_circuit_envelope = envelope.clone();
@@ -1639,17 +1100,8 @@
         let err = oversized_circuit
             .validate()
             .expect_err("oversized OpenVerify circuit id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("circuit id length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("circuit id length"), "unexpected error: {err}");
 
         let mut oversized_schema = sample.clone();
         let mut oversized_schema_envelope = envelope.clone();
@@ -1663,17 +1115,8 @@
         let err = oversized_schema
             .validate()
             .expect_err("oversized OpenVerify public-input schema must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("public inputs length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("public inputs length"), "unexpected error: {err}");
 
         let mut oversized_wrapper = sample.clone();
         let mut oversized_wrapper_envelope = envelope.clone();
@@ -1686,17 +1129,8 @@
         let err = oversized_wrapper
             .validate()
             .expect_err("oversized STARK wrapper bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("proof bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("proof bytes length"), "unexpected error: {err}");
 
         let mut oversized_native = sample;
         let mut oversized_native_envelope = envelope;
@@ -1712,17 +1146,8 @@
         let err = oversized_native
             .validate()
             .expect_err("oversized native STARK envelope bytes must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.bytes",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("native envelope bytes length"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.bytes", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("native envelope bytes length"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1732,26 +1157,14 @@
         let err = proof_backend_mismatch
             .validate()
             .expect_err("mismatched proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.proof.backend", .. } ));
 
         let mut vk_backend_mismatch = sample_fhe_full_bootstrap_execution_proof();
         vk_backend_mismatch.proof.vk_ref.backend = "stark/fri/other".into();
         let err = vk_backend_mismatch
             .validate()
             .expect_err("mismatched verifier-key backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.backend", .. } ));
 
         let mut wrong_vk_ref = sample_fhe_full_bootstrap_execution_proof();
         wrong_vk_ref.proof.vk_ref.name =
@@ -1759,13 +1172,7 @@
         let err = wrong_vk_ref
             .validate()
             .expect_err("non-canonical full-bootstrap execution verifier id must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.vk_ref.name",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.vk_ref.name", .. } ));
 
         let mut wrong_stark_profile = sample_fhe_full_bootstrap_execution_proof();
         wrong_stark_profile.proof.backend = "stark/fri/poseidon2-goldilocks".into();
@@ -1774,17 +1181,8 @@
         let err = wrong_stark_profile
             .validate()
             .expect_err("non-canonical full-bootstrap execution STARK profile must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
-        assert!(
-            err.to_string().contains("canonical BFV full-bootstrap"),
-            "unexpected error: {err}"
-        );
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
+        soracloud_proof_exact_check!(bool => err.to_string().contains("canonical BFV full-bootstrap"), "unexpected error: {err}");
 
         let mut unsupported = sample_fhe_full_bootstrap_execution_proof();
         unsupported.proof.backend = "stark/fri/debug-proof".into();
@@ -1793,13 +1191,7 @@
         let err = unsupported
             .validate()
             .expect_err("unsupported full-bootstrap execution proof backend must be rejected");
-        assert!(matches!(
-            err,
-            SoracloudManifestError::InvalidField {
-                field: "proof.backend",
-                ..
-            }
-        ));
+        soracloud_proof_exact_check!(bool => matches!( err, SoracloudManifestError::InvalidField { field: "proof.backend", .. } ));
     }
 
     #[test]
@@ -1955,4 +1347,3 @@
         .expect("encode tuple");
         assert_eq!(encoded, expected);
     }
-

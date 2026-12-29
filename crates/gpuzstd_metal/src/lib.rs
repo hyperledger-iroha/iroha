@@ -342,7 +342,7 @@ mod tests {
         out
     }
 
-    fn try_gpu_compress(payload: &[u8]) -> Result<Vec<u8>, i32> {
+    fn gpu_compress_or_skip(payload: &[u8]) -> Option<Vec<u8>> {
         let mut out = vec![0u8; payload.len().saturating_mul(4).saturating_add(512)];
         let mut out_len = out.len();
         let rc = unsafe {
@@ -355,13 +355,16 @@ mod tests {
             )
         };
         if rc != RC_OK {
-            return Err(rc);
+            if skip_if_unavailable(rc) {
+                return None;
+            }
+            panic!("gpu compress failed: {rc}");
         }
         out.truncate(out_len);
-        Ok(out)
+        Some(out)
     }
 
-    fn try_gpu_decompress(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
+    fn gpu_decompress_or_skip(payload: &[u8], expected_len: usize) -> Option<Vec<u8>> {
         let mut out = vec![0u8; expected_len.saturating_mul(2).saturating_add(256)];
         let mut out_len = out.len();
         let rc = unsafe {
@@ -373,10 +376,13 @@ mod tests {
             )
         };
         if rc != RC_OK {
-            return Err(rc);
+            if skip_if_unavailable(rc) {
+                return None;
+            }
+            panic!("gpu decompress failed: {rc}");
         }
         out.truncate(out_len);
-        Ok(out)
+        Some(out)
     }
 
     fn skip_if_unavailable(rc: i32) -> bool {
@@ -391,23 +397,11 @@ mod tests {
     #[test]
     fn gpu_roundtrip_matches_cpu() {
         let payload = b"gpuzstd metal roundtrip";
-        let compressed = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(compressed) = gpu_compress_or_skip(payload) else {
+            return;
         };
-        let decoded = match try_gpu_decompress(&compressed, payload.len()) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu decompress failed: {rc}");
-            }
+        let Some(decoded) = gpu_decompress_or_skip(&compressed, payload.len()) else {
+            return;
         };
         assert_eq!(decoded, payload);
     }
@@ -416,14 +410,8 @@ mod tests {
     fn gpu_decode_handles_cpu_zstd() {
         let payload = b"gpuzstd metal cpu decode";
         let cpu_encoded = zstd::encode_all(Cursor::new(payload), 1).expect("cpu encode");
-        let decoded = match try_gpu_decompress(&cpu_encoded, payload.len()) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu decompress failed: {rc}");
-            }
+        let Some(decoded) = gpu_decompress_or_skip(&cpu_encoded, payload.len()) else {
+            return;
         };
         assert_eq!(decoded, payload);
     }
@@ -431,14 +419,8 @@ mod tests {
     #[test]
     fn gpu_encode_matches_cpu_zstd() {
         let payload = b"gpuzstd metal encode";
-        let compressed = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(compressed) = gpu_compress_or_skip(payload) else {
+            return;
         };
         let decoded = zstd::decode_all(Cursor::new(&compressed)).expect("cpu decode");
         assert_eq!(decoded, payload);
@@ -460,37 +442,19 @@ mod tests {
             .into_iter()
             .chain([random_1.as_slice(), random_2.as_slice()])
         {
-            let compressed_a = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_a) = gpu_compress_or_skip(payload) else {
+                return;
             };
-            let compressed_b = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_b) = gpu_compress_or_skip(payload) else {
+                return;
             };
             assert_eq!(compressed_a, compressed_b);
 
             let decoded_cpu = zstd::decode_all(Cursor::new(&compressed_a)).expect("cpu decode");
             assert_eq!(decoded_cpu, payload);
 
-            let decoded_gpu = match try_gpu_decompress(&compressed_a, payload.len()) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu decompress failed: {rc}");
-                }
+            let Some(decoded_gpu) = gpu_decompress_or_skip(&compressed_a, payload.len()) else {
+                return;
             };
             assert_eq!(decoded_gpu, payload);
         }
@@ -513,14 +477,8 @@ mod tests {
             let gpu_start = Instant::now();
             let mut last = None;
             for _ in 0..iters {
-                let compressed = match try_gpu_compress(&payload) {
-                    Ok(bytes) => bytes,
-                    Err(rc) => {
-                        if skip_if_unavailable(rc) {
-                            return;
-                        }
-                        panic!("gpu compress failed: {rc}");
-                    }
+                let Some(compressed) = gpu_compress_or_skip(&payload) else {
+                    return;
                 };
                 last = Some(compressed);
             }
@@ -600,8 +558,7 @@ mod tests {
                 gpu_lengths.len(),
             )
         };
-        if rc == RC_GPU_UNAVAILABLE {
-            eprintln!("gpuzstd_metal unavailable; skipping test");
+        if skip_if_unavailable(rc) {
             return;
         }
         assert_eq!(rc, RC_OK);
@@ -626,8 +583,7 @@ mod tests {
                 gpu_out.len(),
             )
         };
-        if rc == RC_GPU_UNAVAILABLE {
-            eprintln!("gpuzstd_metal unavailable; skipping test");
+        if skip_if_unavailable(rc) {
             return;
         }
         assert_eq!(rc, RC_OK);
@@ -661,8 +617,7 @@ mod tests {
                 &mut gpu_len,
             )
         };
-        if rc == RC_GPU_UNAVAILABLE {
-            eprintln!("gpuzstd_metal unavailable; skipping test");
+        if skip_if_unavailable(rc) {
             return;
         }
         assert_eq!(rc, RC_OK);

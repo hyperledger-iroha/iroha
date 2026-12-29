@@ -1550,6 +1550,18 @@ impl Execute for PvpIsi {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! settlement_exact_check {
+        (bool => $($args:tt)+) => {
+            assert!($($args)+)
+        };
+        (eq => $($args:tt)+) => {
+            assert_eq!($($args)+)
+        };
+        (ne => $($args:tt)+) => {
+            assert_ne!($($args)+)
+        };
+    }
+
     use std::collections::BTreeSet;
 
     use iroha_data_model::{
@@ -1674,10 +1686,7 @@ mod tests {
         else {
             panic!("expected smart-contract parameter error, got {error:?}");
         };
-        assert!(
-            message.contains(expected),
-            "expected `{message}` to contain `{expected}`"
-        );
+        settlement_exact_check!(bool => message.contains(expected),"expected `{message}` to contain `{expected}`");
     }
 
     #[test]
@@ -1710,10 +1719,7 @@ mod tests {
                 SettlementPlan::new(SettlementExecutionOrder::DeliveryThenPayment, atomicity);
             let error = super::ensure_bilateral_settlement_shape(&first, &second, plan)
                 .expect_err("partial settlement must be rejected");
-            assert!(
-                error.to_string().contains("AllOrNothing"),
-                "unexpected error: {error}"
-            );
+            settlement_exact_check!(bool => error.to_string().contains("AllOrNothing"),"unexpected error: {error}");
         }
     }
 
@@ -1740,15 +1746,7 @@ mod tests {
     }
 
     fn assert_holding_limit_error(error: &InstructionExecutionError) {
-        assert!(
-            matches!(
-                error,
-                InstructionExecutionError::AssetTransferAdmission(
-                    AssetTransferAdmissionError::HoldingLimitExceeded(_)
-                )
-            ),
-            "expected typed holding-limit error, got {error:?}"
-        );
+        settlement_exact_check!(bool => matches!(error,InstructionExecutionError::AssetTransferAdmission(AssetTransferAdmissionError::HoldingLimitExceeded(_))),"expected typed holding-limit error, got {error:?}");
     }
 
     fn fx_corridor_state(
@@ -2045,59 +2043,32 @@ mod tests {
                 .get(&id)
                 .map_or_else(Quantity::zero, |value| value.as_ref().clone())
         };
-        assert_eq!(
-            balance(AssetId::with_scope(
-                policy.source_asset_definition_id.clone(),
-                policy.owner.clone(),
-                AssetBalanceScope::Dataspace(policy.source_dataspace),
-            )),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            balance(AssetId::with_scope(
-                policy.destination_asset_definition_id.clone(),
-                super::fx_corridor_escrow_account(&stx, &policy),
-                AssetBalanceScope::Dataspace(policy.destination_dataspace),
-            )),
-            Quantity::from(240_u32)
-        );
-        assert_eq!(
-            balance(AssetId::with_scope(
-                policy.destination_asset_definition_id.clone(),
-                BOB_ID.clone(),
-                AssetBalanceScope::Dataspace(policy.destination_dataspace),
-            )),
-            Quantity::from(760_u32)
-        );
+        settlement_exact_check!(eq => balance(AssetId::with_scope(policy.source_asset_definition_id.clone(),policy.owner.clone(),AssetBalanceScope::Dataspace(policy.source_dataspace),)),Quantity::from(10_u32));
+        settlement_exact_check!(eq => balance(AssetId::with_scope(policy.destination_asset_definition_id.clone(),super::fx_corridor_escrow_account(&stx,&policy),AssetBalanceScope::Dataspace(policy.destination_dataspace),)),Quantity::from(240_u32));
+        settlement_exact_check!(eq => balance(AssetId::with_scope(policy.destination_asset_definition_id.clone(),BOB_ID.clone(),AssetBalanceScope::Dataspace(policy.destination_dataspace),)),Quantity::from(760_u32));
         let receipt = stx
             .world
             .settlement_receipts
             .get(&instruction.settlement_id)
             .expect("FX outcome recorded");
-        assert_eq!(receipt.kind, SettlementKind::FxCorridor);
-        assert_eq!(
-            receipt.legs.iter().map(|leg| leg.role).collect::<Vec<_>>(),
-            vec![
-                SettlementLegRole::FxSource,
-                SettlementLegRole::FxDestination
-            ]
-        );
+        settlement_exact_check!(eq => receipt.kind,SettlementKind::FxCorridor);
+        settlement_exact_check!(eq => receipt.legs.iter().map(|leg|leg.role).collect::<Vec<_>>(),vec![SettlementLegRole::FxSource,SettlementLegRole::FxDestination]);
         let details = receipt
             .fx_corridor
             .as_ref()
             .expect("native FX receipt must retain exact policy and amount evidence");
-        assert_eq!(details.policy_id, policy.policy_id);
-        assert_eq!(details.policy_revision, policy.revision);
-        assert_eq!(details.source_dataspace, policy.source_dataspace);
-        assert_eq!(details.destination_dataspace, policy.destination_dataspace);
-        assert_eq!(details.source_amount, Quantity::from(10_u32));
-        assert_eq!(details.destination_amount, Quantity::from(760_u32));
-        assert_eq!(details.recipient, BOB_ID.clone());
+        settlement_exact_check!(eq => details.policy_id,policy.policy_id);
+        settlement_exact_check!(eq => details.policy_revision,policy.revision);
+        settlement_exact_check!(eq => details.source_dataspace,policy.source_dataspace);
+        settlement_exact_check!(eq => details.destination_dataspace,policy.destination_dataspace);
+        settlement_exact_check!(eq => details.source_amount,Quantity::from(10_u32));
+        settlement_exact_check!(eq => details.destination_amount,Quantity::from(760_u32));
+        settlement_exact_check!(eq => details.recipient,BOB_ID.clone());
 
         let replay = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("settlement id replay must fail");
-        assert!(replay.to_string().contains("already been committed"));
+        settlement_exact_check!(bool => replay.to_string().contains("already been committed"));
     }
 
     #[test]
@@ -2133,22 +2104,15 @@ mod tests {
                 ))
                 .map_or_else(Quantity::zero, |value| value.as_ref().clone())
         };
-        assert_eq!(source_balance(&BOB_ID), Quantity::from(8_u32));
-        assert_eq!(source_balance(&ALICE_ID), Quantity::from(10_u32));
+        settlement_exact_check!(eq => source_balance(&BOB_ID),Quantity::from(8_u32));
+        settlement_exact_check!(eq => source_balance(&ALICE_ID),Quantity::from(10_u32));
         let receipt = stx
             .world
             .settlement_receipts
             .get(&instruction.settlement_id)
             .expect("settlement receipt");
-        assert_eq!(receipt.authority, BOB_ID.clone());
-        assert_eq!(
-            receipt
-                .fx_corridor
-                .as_ref()
-                .expect("FX details")
-                .source_account,
-            BOB_ID.clone(),
-        );
+        settlement_exact_check!(eq => receipt.authority,BOB_ID.clone());
+        settlement_exact_check!(eq => receipt.fx_corridor.as_ref().expect("FX details").source_account,BOB_ID.clone(),);
     }
 
     #[test]
@@ -2278,11 +2242,7 @@ mod tests {
         }
         .execute(&BOB_ID, &mut stx)
         .expect_err("a non-owner cannot fund corridor custody");
-        assert!(
-            delegated_funding
-                .to_string()
-                .contains("exact FX corridor owner")
-        );
+        settlement_exact_check!(bool => delegated_funding.to_string().contains("exact FX corridor owner"));
 
         let mut wrong_oracle = fx_settlement(&policy, "fx_wrong_oracle", 1);
         wrong_oracle.oracle_evidence.event_hash = iroha_crypto::HashOf::new(&FeedEvent {
@@ -2330,27 +2290,14 @@ mod tests {
         }
         .execute(&ALICE_ID, &mut stx)
         .expect("disabled policy revision is a valid governance update");
-        assert!(
-            fx_settlement(&disabled, "fx_disabled", 1)
-                .execute(&ALICE_ID, &mut stx)
-                .expect_err("disabled policy must reject settlement")
-                .to_string()
-                .contains("disabled")
-        );
+        settlement_exact_check!(bool => fx_settlement(&disabled,"fx_disabled",1).execute(&ALICE_ID,&mut stx).expect_err("disabled policy must reject settlement").to_string().contains("disabled"));
         let refund = RefundFxCorridorEscrow {
             policy_id: disabled.policy_id.clone(),
             expected_policy_revision: disabled.revision,
             destination_asset_definition_id: disabled.destination_asset_definition_id.clone(),
             amount: Quantity::one(),
         };
-        assert!(
-            refund
-                .clone()
-                .execute(&ALICE_ID, &mut stx)
-                .expect_err("a corridor manager cannot refund another owner's reserve")
-                .to_string()
-                .contains("exact FX corridor owner")
-        );
+        settlement_exact_check!(bool => refund.clone().execute(&ALICE_ID,&mut stx).expect_err("a corridor manager cannot refund another owner's reserve").to_string().contains("exact FX corridor owner"));
         refund
             .execute(&disabled.owner, &mut stx)
             .expect("the exact owner may refund its disabled corridor reserve");
@@ -2369,13 +2316,7 @@ mod tests {
         .execute(&ALICE_ID, &mut stx)
         .expect("policy registration succeeds");
         let escrow_account = super::fx_corridor_escrow_account(&stx, &policy);
-        assert!(
-            Register::account(NewAccount::new(escrow_account.clone()))
-                .execute(&ALICE_ID, &mut stx)
-                .expect_err("ordinary registration cannot claim the reserved escrow identity")
-                .to_string()
-                .contains("reserved for deterministic FX corridor protocol escrow")
-        );
+        settlement_exact_check!(bool => Register::account(NewAccount::new(escrow_account.clone())).execute(&ALICE_ID,&mut stx).expect_err("ordinary registration cannot claim the reserved escrow identity").to_string().contains("reserved for deterministic FX corridor protocol escrow"));
         fund_fx_corridor(&mut stx, &policy, 1_000);
         stx.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
             [0xF3; iroha_crypto::Hash::LENGTH],
@@ -2413,26 +2354,10 @@ mod tests {
                 .execute(&ALICE_ID, &mut stx)
                 .expect_err("ordinary mint cannot inflate FX protocol escrow backing"),
         ] {
-            assert!(
-                error.to_string().contains("FX corridor escrow"),
-                "unexpected escrow guard error: {error}"
-            );
+            settlement_exact_check!(bool => error.to_string().contains("FX corridor escrow"),"unexpected escrow guard error: {error}");
         }
-        assert!(
-            Unregister::account(escrow_account)
-                .execute(&ALICE_ID, &mut stx)
-                .expect_err("ordinary unregister cannot remove FX protocol escrow")
-                .to_string()
-                .contains("retained FX protocol escrow")
-        );
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&escrow_asset)
-                .expect("escrow balance remains present"),
-            Quantity::from(1_000_u32),
-        );
+        settlement_exact_check!(bool => Unregister::account(escrow_account).execute(&ALICE_ID,&mut stx).expect_err("ordinary unregister cannot remove FX protocol escrow").to_string().contains("retained FX protocol escrow"));
+        settlement_exact_check!(eq => **stx.world.assets.get(&escrow_asset).expect("escrow balance remains present"),Quantity::from(1_000_u32),);
     }
 
     #[test]
@@ -2509,11 +2434,7 @@ mod tests {
         zero_oracle_age.max_oracle_age_ms = 0;
         cases.push(zero_oracle_age);
 
-        assert!(
-            cases
-                .iter()
-                .all(|candidate| candidate.invariant_error().is_some())
-        );
+        settlement_exact_check!(bool => cases.iter().all(|candidate|candidate.invariant_error().is_some()));
     }
 
     #[test]
@@ -2543,10 +2464,7 @@ mod tests {
             ALICE_ID.clone(),
             AssetBalanceScope::Dataspace(policy.source_dataspace),
         );
-        assert_eq!(
-            **stx.world.assets.get(&source_id).expect("source unchanged"),
-            Quantity::from(10_u32)
-        );
+        settlement_exact_check!(eq => **stx.world.assets.get(&source_id).expect("source unchanged"),Quantity::from(10_u32));
 
         let mut policy_two = policy.clone();
         policy_two.revision = 2;
@@ -2558,14 +2476,8 @@ mod tests {
         let error = fx_settlement(&policy_two, "fx_unfunded", 1)
             .execute(&ALICE_ID, &mut stx)
             .expect_err("reserve preflight must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::Math(MathError::NotEnoughQuantity)
-        ));
-        assert_eq!(
-            **stx.world.assets.get(&source_id).expect("source unchanged"),
-            Quantity::from(10_u32)
-        );
+        settlement_exact_check!(bool => matches!(error,InstructionExecutionError::Math(MathError::NotEnoughQuantity)));
+        settlement_exact_check!(eq => **stx.world.assets.get(&source_id).expect("source unchanged"),Quantity::from(10_u32));
     }
 
     #[test]
@@ -2588,14 +2500,7 @@ mod tests {
             ALICE_ID.clone(),
             AssetBalanceScope::Dataspace(policy.source_dataspace),
         );
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&actual_source_id)
-                .expect("actual source remains funded"),
-            Quantity::from(10_u32),
-        );
+        settlement_exact_check!(eq => **stx.world.assets.get(&actual_source_id).expect("actual source remains funded"),Quantity::from(10_u32),);
         let (state, policy) = fx_corridor_state(10, 1_000, 76, true);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
         let mut block = state.block(header);
@@ -2638,26 +2543,10 @@ mod tests {
             BOB_ID.clone(),
             AssetBalanceScope::Dataspace(policy.destination_dataspace),
         );
-        assert_eq!(
-            **stx.world.assets.get(&source_id).expect("source unchanged"),
-            Quantity::from(10_u32),
-        );
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&reserve_id)
-                .expect("reserve unchanged"),
-            Quantity::from(1_000_u32),
-        );
-        assert!(stx.world.assets.get(&recipient_id).is_none());
-        assert!(
-            stx.world
-                .settlement_receipts
-                .get(&frozen_instruction.settlement_id)
-                .is_none(),
-            "a preflight rejection must not record a committed settlement receipt",
-        );
+        settlement_exact_check!(eq => **stx.world.assets.get(&source_id).expect("source unchanged"),Quantity::from(10_u32),);
+        settlement_exact_check!(eq => **stx.world.assets.get(&reserve_id).expect("reserve unchanged"),Quantity::from(1_000_u32),);
+        settlement_exact_check!(bool => stx.world.assets.get(&recipient_id).is_none());
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&frozen_instruction.settlement_id).is_none(),"a preflight rejection must not record a committed settlement receipt",);
     }
 
     fn settlement_state_with_balances(
@@ -2807,18 +2696,9 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("initiator must not debit an unconsenting counterparty");
-        assert!(
-            error.to_string().contains("exact consent"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(delivery_def_id, ALICE_ID.clone())),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(payment_def_id, BOB_ID.clone())),
-            Quantity::from(1_000_u32)
-        );
+        settlement_exact_check!(bool => error.to_string().contains("exact consent"),"unexpected error: {error}");
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(delivery_def_id,ALICE_ID.clone())),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(payment_def_id,BOB_ID.clone())),Quantity::from(1_000_u32));
     }
 
     #[test]
@@ -2847,18 +2727,9 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("initiator must not debit an unconsenting FX counterparty");
-        assert!(
-            error.to_string().contains("exact consent"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(primary_def_id, ALICE_ID.clone())),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(counter_def_id, BOB_ID.clone())),
-            Quantity::from(1_000_u32)
-        );
+        settlement_exact_check!(bool => error.to_string().contains("exact consent"),"unexpected error: {error}");
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(primary_def_id,ALICE_ID.clone())),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(counter_def_id,BOB_ID.clone())),Quantity::from(1_000_u32));
     }
 
     #[test]
@@ -2911,25 +2782,13 @@ mod tests {
                 .clone()
                 .execute(&ALICE_ID, &mut stx)
                 .expect_err("unconsented victim debit must fail");
-            assert!(error.to_string().contains("exact consent"));
+            settlement_exact_check!(bool => error.to_string().contains("exact consent"));
         }
 
-        assert_eq!(
-            stx.world.settlement_receipts.len(),
-            receipts_before,
-            "repeated failures must not grow the consensus receipt map"
-        );
-        assert!(stx.world.settlement_receipts.get(&settlement_id).is_none());
-        assert_eq!(
-            stx.world.internal_event_buf.len(),
-            events_before,
-            "failed attempts must not emit asset movement events"
-        );
-        assert_eq!(
-            stx.pending_transfer_transcript_count_for_testing(),
-            transcripts_before,
-            "failed attempts must not stage transfer transcripts"
-        );
+        settlement_exact_check!(eq => stx.world.settlement_receipts.len(),receipts_before,"repeated failures must not grow the consensus receipt map");
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none());
+        settlement_exact_check!(eq => stx.world.internal_event_buf.len(),events_before,"failed attempts must not emit asset movement events");
+        settlement_exact_check!(eq => stx.pending_transfer_transcript_count_for_testing(),transcripts_before,"failed attempts must not stage transfer transcripts");
 
         Unregister::asset_definition(victim_definition.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -2937,13 +2796,8 @@ mod tests {
         Unregister::account(victim_account.clone())
             .execute(&ALICE_ID, &mut stx)
             .expect("failed settlement references must not pin an account");
-        assert!(
-            stx.world
-                .asset_definitions
-                .get(&victim_definition)
-                .is_none()
-        );
-        assert!(stx.world.accounts.get(&victim_account).is_none());
+        settlement_exact_check!(bool => stx.world.asset_definitions.get(&victim_definition).is_none());
+        settlement_exact_check!(bool => stx.world.accounts.get(&victim_account).is_none());
     }
 
     #[test]
@@ -2977,11 +2831,8 @@ mod tests {
         let error = changed_terms
             .execute(&ALICE_ID, &mut stx)
             .expect_err("changed terms require fresh counterparty consent");
-        assert!(error.to_string().contains("exact consent"));
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected substitution must not consume or persist the settlement id"
-        );
+        settlement_exact_check!(bool => error.to_string().contains("exact consent"));
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected substitution must not consume or persist the settlement id");
 
         instruction
             .clone()
@@ -2998,22 +2849,10 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("a committed settlement id must not execute twice");
-        assert!(error.to_string().contains("already been committed"));
-        assert_eq!(
-            stx.world.settlement_receipts.get(&settlement_id),
-            Some(&committed_receipt),
-            "replay must not replace or append to the committed receipt"
-        );
-        assert_eq!(
-            stx.world.internal_event_buf.len(),
-            events_after_success,
-            "replay must not emit value-movement events"
-        );
-        assert_eq!(
-            stx.pending_transfer_transcript_count_for_testing(),
-            transcripts_after_success,
-            "replay must not stage another transfer transcript"
-        );
+        settlement_exact_check!(bool => error.to_string().contains("already been committed"));
+        settlement_exact_check!(eq => stx.world.settlement_receipts.get(&settlement_id),Some(&committed_receipt),"replay must not replace or append to the committed receipt");
+        settlement_exact_check!(eq => stx.world.internal_event_buf.len(),events_after_success,"replay must not emit value-movement events");
+        settlement_exact_check!(eq => stx.pending_transfer_transcript_count_for_testing(),transcripts_after_success,"replay must not stage another transfer transcript");
     }
 
     #[test]
@@ -3048,20 +2887,9 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("settlement must honor the counterparty freeze");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::AssetTransferAdmission(
-                AssetTransferAdmissionError::OutgoingDisabled(_)
-            )
-        ));
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(delivery_def_id, ALICE_ID.clone())),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &AssetId::new(payment_def_id, BOB_ID.clone())),
-            Quantity::from(1_000_u32)
-        );
+        settlement_exact_check!(bool => matches!(error,InstructionExecutionError::AssetTransferAdmission(AssetTransferAdmissionError::OutgoingDisabled(_))));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(delivery_def_id,ALICE_ID.clone())),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::new(payment_def_id,BOB_ID.clone())),Quantity::from(1_000_u32));
     }
 
     #[test]
@@ -3105,56 +2933,19 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect("DvP execution succeeds");
         let emitted_events = &stx.world.internal_event_buf[internal_events_before..];
-        assert_eq!(
-            emitted_events.len(),
-            6,
-            "each bilateral leg must emit Removed, Added, and Transferred"
-        );
-        assert_eq!(
-            emitted_events
-                .iter()
-                .filter(|event| matches!(
-                    event.as_ref(),
-                    DataEvent::Domain(DomainEvent::Asset(ScopedAsset {
-                        event: AssetEvent::Transferred(_),
-                        ..
-                    }))
-                ))
-                .count(),
-            2,
-            "each bilateral leg must emit one canonical transfer event"
-        );
-        assert_eq!(
-            stx.pending_transfer_transcript_count_for_testing(),
-            transcripts_before + 1,
-            "both bilateral deltas must share one atomic FastPQ transcript"
-        );
+        settlement_exact_check!(eq => emitted_events.len(),6,"each bilateral leg must emit Removed, Added, and Transferred");
+        settlement_exact_check!(eq => emitted_events.iter().filter(|event|matches!(event.as_ref(),DataEvent::Domain(DomainEvent::Asset(ScopedAsset{event:AssetEvent::Transferred(_),..})))).count(),2,"each bilateral leg must emit one canonical transfer event");
+        settlement_exact_check!(eq => stx.pending_transfer_transcript_count_for_testing(),transcripts_before+1,"both bilateral deltas must share one atomic FastPQ transcript");
 
         let alice_bond = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
         let bob_bond = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        assert!(
-            stx.world.assets.get(&alice_bond).is_none(),
-            "delivery asset should leave the seller"
-        );
-        assert_eq!(
-            **stx.world.assets.get(&bob_bond).expect("buyer bond balance"),
-            Quantity::from(10_u32)
-        );
+        settlement_exact_check!(bool => stx.world.assets.get(&alice_bond).is_none(),"delivery asset should leave the seller");
+        settlement_exact_check!(eq => **stx.world.assets.get(&bob_bond).expect("buyer bond balance"),Quantity::from(10_u32));
 
         let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
         let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&alice_cash)
-                .expect("seller payment balance"),
-            Quantity::from(1_000_u32)
-        );
-        assert!(
-            stx.world.assets.get(&bob_cash).is_none(),
-            "payment asset should be debited from the payer"
-        );
+        settlement_exact_check!(eq => **stx.world.assets.get(&alice_cash).expect("seller payment balance"),Quantity::from(1_000_u32));
+        settlement_exact_check!(bool => stx.world.assets.get(&bob_cash).is_none(),"payment asset should be debited from the payer");
 
         let receipt = stx
             .world
@@ -3162,16 +2953,13 @@ mod tests {
             .get(&settlement_id)
             .cloned()
             .expect("settlement receipt recorded");
-        assert_eq!(receipt.kind, SettlementKind::Dvp);
-        assert_eq!(receipt.authority, ALICE_ID.clone());
-        assert_eq!(receipt.plan, plan);
-        assert_eq!(receipt.metadata, Metadata::default());
-        assert_eq!(receipt.block_height, stx._curr_block.height().get());
-        assert_eq!(receipt.block_hash, stx._curr_block.hash());
-        assert_eq!(
-            receipt.legs.iter().map(|leg| leg.role).collect::<Vec<_>>(),
-            vec![SettlementLegRole::Delivery, SettlementLegRole::Payment]
-        );
+        settlement_exact_check!(eq => receipt.kind,SettlementKind::Dvp);
+        settlement_exact_check!(eq => receipt.authority,ALICE_ID.clone());
+        settlement_exact_check!(eq => receipt.plan,plan);
+        settlement_exact_check!(eq => receipt.metadata,Metadata::default());
+        settlement_exact_check!(eq => receipt.block_height,stx._curr_block.height().get());
+        settlement_exact_check!(eq => receipt.block_hash,stx._curr_block.hash());
+        settlement_exact_check!(eq => receipt.legs.iter().map(|leg|leg.role).collect::<Vec<_>>(),vec![SettlementLegRole::Delivery,SettlementLegRole::Payment]);
     }
 
     #[test]
@@ -3220,32 +3008,10 @@ mod tests {
         let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
         let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
 
-        assert!(
-            world.asset(&alice_bond).is_err(),
-            "seller delivery balance should stay debited after commit"
-        );
-        assert_eq!(
-            world
-                .asset(&bob_bond)
-                .expect("buyer bond balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(10_u32),
-        );
-        assert_eq!(
-            world
-                .asset(&alice_cash)
-                .expect("seller cash balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(1_000_u32),
-        );
-        assert!(
-            world.asset(&bob_cash).is_err(),
-            "payer cash balance should stay debited after commit"
-        );
+        settlement_exact_check!(bool => world.asset(&alice_bond).is_err(),"seller delivery balance should stay debited after commit");
+        settlement_exact_check!(eq => world.asset(&bob_bond).expect("buyer bond balance").value().as_ref().clone(),Quantity::from(10_u32),);
+        settlement_exact_check!(eq => world.asset(&alice_cash).expect("seller cash balance").value().as_ref().clone(),Quantity::from(1_000_u32),);
+        settlement_exact_check!(bool => world.asset(&bob_cash).is_err(),"payer cash balance should stay debited after commit");
     }
 
     #[test]
@@ -3294,42 +3060,10 @@ mod tests {
         let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
         let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
 
-        assert_eq!(
-            world
-                .asset(&alice_bond)
-                .expect("seller delivery balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(70_u32),
-        );
-        assert_eq!(
-            world
-                .asset(&bob_bond)
-                .expect("buyer delivery balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(30_u32),
-        );
-        assert_eq!(
-            world
-                .asset(&alice_cash)
-                .expect("seller payment balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(45_u32),
-        );
-        assert_eq!(
-            world
-                .asset(&bob_cash)
-                .expect("buyer payment balance")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(155_u32),
-        );
+        settlement_exact_check!(eq => world.asset(&alice_bond).expect("seller delivery balance").value().as_ref().clone(),Quantity::from(70_u32),);
+        settlement_exact_check!(eq => world.asset(&bob_bond).expect("buyer delivery balance").value().as_ref().clone(),Quantity::from(30_u32),);
+        settlement_exact_check!(eq => world.asset(&alice_cash).expect("seller payment balance").value().as_ref().clone(),Quantity::from(45_u32),);
+        settlement_exact_check!(eq => world.asset(&bob_cash).expect("buyer payment balance").value().as_ref().clone(),Quantity::from(155_u32),);
     }
 
     #[test]
@@ -3442,28 +3176,8 @@ mod tests {
         wrong_scope_instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("consent for an unfunded scope must not discover another private bucket");
-        assert_eq!(
-            asset_balance_or_zero(
-                &stx,
-                &AssetId::with_scope(
-                    delivery_def_id.clone(),
-                    ALICE_ID.clone(),
-                    AssetBalanceScope::Dataspace(ds1),
-                ),
-            ),
-            Quantity::from(10_u32),
-        );
-        assert_eq!(
-            asset_balance_or_zero(
-                &stx,
-                &AssetId::with_scope(
-                    payment_def_id.clone(),
-                    BOB_ID.clone(),
-                    AssetBalanceScope::Dataspace(ds2),
-                ),
-            ),
-            Quantity::from(1_000_u32),
-        );
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::with_scope(delivery_def_id.clone(),ALICE_ID.clone(),AssetBalanceScope::Dataspace(ds1),),),Quantity::from(10_u32),);
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&AssetId::with_scope(payment_def_id.clone(),BOB_ID.clone(),AssetBalanceScope::Dataspace(ds2),),),Quantity::from(1_000_u32),);
 
         grant_dvp_consent(&mut stx, &ALICE_ID, &instruction);
         instruction
@@ -3491,42 +3205,10 @@ mod tests {
             iroha_data_model::asset::AssetBalanceScope::Dataspace(ds2),
         );
 
-        assert_eq!(
-            stx.world
-                .asset(&alice_delivery_ds1)
-                .expect("delivery source bucket")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::zero(),
-        );
-        assert_eq!(
-            stx.world
-                .asset(&bob_delivery_ds1)
-                .expect("delivery destination bucket")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(10_u32),
-        );
-        assert_eq!(
-            stx.world
-                .asset(&alice_payment_ds2)
-                .expect("payment destination bucket")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::from(1_000_u32),
-        );
-        assert_eq!(
-            stx.world
-                .asset(&bob_payment_ds2)
-                .expect("counterparty payment bucket")
-                .value()
-                .as_ref()
-                .clone(),
-            Quantity::zero(),
-        );
+        settlement_exact_check!(eq => stx.world.asset(&alice_delivery_ds1).expect("delivery source bucket").value().as_ref().clone(),Quantity::zero(),);
+        settlement_exact_check!(eq => stx.world.asset(&bob_delivery_ds1).expect("delivery destination bucket").value().as_ref().clone(),Quantity::from(10_u32),);
+        settlement_exact_check!(eq => stx.world.asset(&alice_payment_ds2).expect("payment destination bucket").value().as_ref().clone(),Quantity::from(1_000_u32),);
+        settlement_exact_check!(eq => stx.world.asset(&bob_payment_ds2).expect("counterparty payment bucket").value().as_ref().clone(),Quantity::zero(),);
     }
 
     #[test]
@@ -3564,32 +3246,17 @@ mod tests {
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("partial-commit DvP must be rejected");
-        assert!(
-            err.to_string().contains("AllOrNothing"),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => err.to_string().contains("AllOrNothing"),"unexpected error: {err:?}");
 
         let alice_delivery = AssetId::new(delivery_def_id.clone(), ALICE_ID.clone());
         let bob_delivery = AssetId::new(delivery_def_id.clone(), BOB_ID.clone());
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&alice_delivery)
-                .expect("seller delivery balance"),
-            Quantity::from(5_u32),
-            "seller balance must remain unchanged"
-        );
-        assert!(stx.world.assets.get(&bob_delivery).is_none());
+        settlement_exact_check!(eq => **stx.world.assets.get(&alice_delivery).expect("seller delivery balance"),Quantity::from(5_u32),"seller balance must remain unchanged");
+        settlement_exact_check!(bool => stx.world.assets.get(&bob_delivery).is_none());
 
         let bob_cash = AssetId::new(payment_def_id.clone(), BOB_ID.clone());
         let alice_cash = AssetId::new(payment_def_id.clone(), ALICE_ID.clone());
-        assert_eq!(
-            **stx.world.assets.get(&bob_cash).expect("payer cash balance"),
-            Quantity::from(2_u32),
-            "payer cash must remain unchanged"
-        );
-        assert!(stx.world.assets.get(&alice_cash).is_none());
+        settlement_exact_check!(eq => **stx.world.assets.get(&bob_cash).expect("payer cash balance"),Quantity::from(2_u32),"payer cash must remain unchanged");
+        settlement_exact_check!(bool => stx.world.assets.get(&alice_cash).is_none());
     }
 
     #[test]
@@ -3653,10 +3320,7 @@ mod tests {
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("partial-commit DvP must be rejected");
-        assert!(
-            err.to_string().contains("AllOrNothing"),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => err.to_string().contains("AllOrNothing"),"unexpected error: {err:?}");
 
         let alice_after = stx
             .world
@@ -3678,23 +3342,11 @@ mod tests {
             .map(Owned::into_inner)
             .expect("payer cash balance");
 
-        assert_eq!(
-            alice_after, initial_alice_delivery,
-            "delivery leg should be rolled back for commit-second"
-        );
-        assert_eq!(
-            bob_delivery_after, initial_bob_delivery,
-            "buyer delivery balance should remain unchanged"
-        );
-        assert_eq!(
-            bob_cash_after, initial_bob_cash,
-            "payer cash balance should be unaffected"
-        );
+        settlement_exact_check!(eq => alice_after,initial_alice_delivery,"delivery leg should be rolled back for commit-second");
+        settlement_exact_check!(eq => bob_delivery_after,initial_bob_delivery,"buyer delivery balance should remain unchanged");
+        settlement_exact_check!(eq => bob_cash_after,initial_bob_cash,"payer cash balance should be unaffected");
 
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected DvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected DvP must not create consensus receipt state");
     }
 
     #[test]
@@ -3739,26 +3391,14 @@ mod tests {
             .expect_err("first destination holding limit must reject DvP");
         assert_holding_limit_error(&error);
 
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_delivery),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_delivery), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_payment),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_payment),
-            Quantity::zero()
-        );
-        assert_eq!(stx.world.external_event_buf.len(), external_events_before);
-        assert_eq!(stx.world.internal_event_buf.len(), internal_events_before);
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_delivery),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_delivery),Quantity::zero());
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_payment),Quantity::from(1_000_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_payment),Quantity::zero());
+        settlement_exact_check!(eq => stx.world.external_event_buf.len(),external_events_before);
+        settlement_exact_check!(eq => stx.world.internal_event_buf.len(),internal_events_before);
 
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected DvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected DvP must not create consensus receipt state");
     }
 
     #[test]
@@ -3810,39 +3450,16 @@ mod tests {
                 .expect_err("second destination holding limit must reject DvP");
             assert_holding_limit_error(&error);
 
-            assert_eq!(
-                asset_balance_or_zero(&stx, &alice_delivery),
-                Quantity::from(10_u32),
-                "rollback must restore a source even when its current limit is lower"
-            );
-            assert_eq!(
-                stx.world.asset_metadata.get(&alice_delivery),
-                Some(&delivery_metadata),
-                "rollback must restore metadata removed by a full-balance debit"
-            );
-            assert_eq!(asset_balance_or_zero(&stx, &bob_delivery), Quantity::zero());
-            assert_eq!(
-                asset_balance_or_zero(&stx, &bob_payment),
-                Quantity::from(1_000_u32)
-            );
-            assert_eq!(
-                asset_balance_or_zero(&stx, &alice_payment),
-                Quantity::zero()
-            );
-            assert_eq!(stx.world.external_event_buf.len(), external_events_before);
-            assert_eq!(stx.world.internal_event_buf.len(), internal_events_before);
-            assert!(
-                stx.world
-                    .asset_definition_assets
-                    .get(&delivery_def_id)
-                    .is_some_and(|assets| !assets.contains(&bob_delivery)),
-                "rollback must remove the created destination from holder indexes"
-            );
+            settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_delivery),Quantity::from(10_u32),"rollback must restore a source even when its current limit is lower");
+            settlement_exact_check!(eq => stx.world.asset_metadata.get(&alice_delivery),Some(&delivery_metadata),"rollback must restore metadata removed by a full-balance debit");
+            settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_delivery),Quantity::zero());
+            settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_payment),Quantity::from(1_000_u32));
+            settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_payment),Quantity::zero());
+            settlement_exact_check!(eq => stx.world.external_event_buf.len(),external_events_before);
+            settlement_exact_check!(eq => stx.world.internal_event_buf.len(),internal_events_before);
+            settlement_exact_check!(bool => stx.world.asset_definition_assets.get(&delivery_def_id).is_some_and(|assets|!assets.contains(&bob_delivery)),"rollback must remove the created destination from holder indexes");
 
-            assert!(
-                stx.world.settlement_receipts.get(&settlement_id).is_none(),
-                "a rejected DvP must not create consensus receipt state"
-            );
+            settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected DvP must not create consensus receipt state");
         }
     }
 
@@ -3894,14 +3511,7 @@ mod tests {
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("insufficient payment leg must fail");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => matches!(err,InstructionExecutionError::InvariantViolation(ref message)if message.contains("available")),"unexpected error: {err:?}");
 
         let alice_after = stx
             .world
@@ -3916,19 +3526,10 @@ mod tests {
             .cloned()
             .map_or_else(Quantity::zero, Owned::into_inner);
 
-        assert_eq!(
-            alice_after, initial_alice_bond,
-            "seller bond balance changed"
-        );
-        assert_eq!(
-            bob_cash_after, initial_bob_cash,
-            "payer cash balance changed"
-        );
+        settlement_exact_check!(eq => alice_after,initial_alice_bond,"seller bond balance changed");
+        settlement_exact_check!(eq => bob_cash_after,initial_bob_cash,"payer cash balance changed");
 
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "an insufficient-funds DvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"an insufficient-funds DvP must not create consensus receipt state");
     }
 
     #[test]
@@ -3968,29 +3569,12 @@ mod tests {
 
         let alice_primary = AssetId::new(primary_def_id.clone(), ALICE_ID.clone());
         let bob_primary = AssetId::new(primary_def_id.clone(), BOB_ID.clone());
-        assert!(
-            stx.world.assets.get(&alice_primary).is_none(),
-            "primary leg should debit initiating account"
-        );
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&bob_primary)
-                .expect("counterparty primary balance"),
-            Quantity::from(10_u32)
-        );
+        settlement_exact_check!(bool => stx.world.assets.get(&alice_primary).is_none(),"primary leg should debit initiating account");
+        settlement_exact_check!(eq => **stx.world.assets.get(&bob_primary).expect("counterparty primary balance"),Quantity::from(10_u32));
 
         let alice_counter = AssetId::new(counter_def_id.clone(), ALICE_ID.clone());
         let bob_counter = AssetId::new(counter_def_id.clone(), BOB_ID.clone());
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&alice_counter)
-                .expect("initiator counter balance"),
-            Quantity::from(100_u32)
-        );
+        settlement_exact_check!(eq => **stx.world.assets.get(&alice_counter).expect("initiator counter balance"),Quantity::from(100_u32));
 
         let receipt = stx
             .world
@@ -3998,32 +3582,18 @@ mod tests {
             .get(&settlement_id)
             .cloned()
             .expect("settlement receipt recorded");
-        assert_eq!(receipt.kind, SettlementKind::Pvp);
-        assert_eq!(receipt.authority, ALICE_ID.clone());
-        assert_eq!(receipt.plan, SettlementPlan::default());
-        assert_eq!(receipt.block_height, stx._curr_block.height().get());
-        assert_eq!(receipt.block_hash, stx._curr_block.hash());
-        assert_eq!(
-            receipt.legs.iter().map(|leg| leg.role).collect::<Vec<_>>(),
-            vec![SettlementLegRole::Primary, SettlementLegRole::Counter]
-        );
-        assert_eq!(
-            **stx
-                .world
-                .assets
-                .get(&bob_counter)
-                .expect("counterparty residual balance"),
-            Quantity::from(900_u32)
-        );
+        settlement_exact_check!(eq => receipt.kind,SettlementKind::Pvp);
+        settlement_exact_check!(eq => receipt.authority,ALICE_ID.clone());
+        settlement_exact_check!(eq => receipt.plan,SettlementPlan::default());
+        settlement_exact_check!(eq => receipt.block_height,stx._curr_block.height().get());
+        settlement_exact_check!(eq => receipt.block_hash,stx._curr_block.hash());
+        settlement_exact_check!(eq => receipt.legs.iter().map(|leg|leg.role).collect::<Vec<_>>(),vec![SettlementLegRole::Primary,SettlementLegRole::Counter]);
+        settlement_exact_check!(eq => **stx.world.assets.get(&bob_counter).expect("counterparty residual balance"),Quantity::from(900_u32));
         let replay = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("a committed PvP settlement id must be one-shot");
-        assert!(replay.to_string().contains("already been committed"));
-        assert_eq!(
-            stx.world.settlement_receipts.get(&settlement_id),
-            Some(&receipt),
-            "PvP replay must not replace or append to the committed receipt"
-        );
+        settlement_exact_check!(bool => replay.to_string().contains("already been committed"));
+        settlement_exact_check!(eq => stx.world.settlement_receipts.get(&settlement_id),Some(&receipt),"PvP replay must not replace or append to the committed receipt");
     }
 
     #[test]
@@ -4074,14 +3644,7 @@ mod tests {
         let err = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("insufficient counter leg must fail");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => matches!(err,InstructionExecutionError::InvariantViolation(ref message)if message.contains("available")),"unexpected error: {err:?}");
 
         let alice_primary_after = stx
             .world
@@ -4096,13 +3659,10 @@ mod tests {
             .cloned()
             .map_or_else(Quantity::zero, Owned::into_inner);
 
-        assert_eq!(alice_primary_after, alice_primary_before);
-        assert_eq!(bob_counter_after, bob_counter_before);
+        settlement_exact_check!(eq => alice_primary_after,alice_primary_before);
+        settlement_exact_check!(eq => bob_counter_after,bob_counter_before);
 
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "an insufficient-funds PvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"an insufficient-funds PvP must not create consensus receipt state");
     }
 
     #[test]
@@ -4142,23 +3702,11 @@ mod tests {
             .expect_err("first destination holding limit must reject PvP");
         assert_holding_limit_error(&error);
 
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_primary),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_primary), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_counter),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_counter),
-            Quantity::zero()
-        );
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected PvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_primary),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_primary),Quantity::zero());
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_counter),Quantity::from(1_000_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_counter),Quantity::zero());
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected PvP must not create consensus receipt state");
     }
 
     #[test]
@@ -4199,29 +3747,14 @@ mod tests {
         let error = instruction
             .execute(&ALICE_ID, &mut stx)
             .expect_err("partial-commit PvP must be rejected");
-        assert!(
-            error.to_string().contains("AllOrNothing"),
-            "unexpected error: {error}"
-        );
+        settlement_exact_check!(bool => error.to_string().contains("AllOrNothing"),"unexpected error: {error}");
 
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_primary),
-            Quantity::from(10_u32)
-        );
-        assert_eq!(asset_balance_or_zero(&stx, &bob_primary), Quantity::zero());
-        assert_eq!(
-            asset_balance_or_zero(&stx, &bob_counter),
-            Quantity::from(1_000_u32)
-        );
-        assert_eq!(
-            asset_balance_or_zero(&stx, &alice_counter),
-            Quantity::zero()
-        );
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_primary),Quantity::from(10_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_primary),Quantity::zero());
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&bob_counter),Quantity::from(1_000_u32));
+        settlement_exact_check!(eq => asset_balance_or_zero(&stx,&alice_counter),Quantity::zero());
 
-        assert!(
-            stx.world.settlement_receipts.get(&settlement_id).is_none(),
-            "a rejected PvP must not create consensus receipt state"
-        );
+        settlement_exact_check!(bool => stx.world.settlement_receipts.get(&settlement_id).is_none(),"a rejected PvP must not create consensus receipt state");
     }
 
     #[test]
@@ -4252,14 +3785,7 @@ mod tests {
 
         let err = super::admission_validate_dvp(&ALICE_ID, &mut stx, &instruction)
             .expect_err("admission guard should reject insufficient payment leg");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                    if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => matches!(err,InstructionExecutionError::InvariantViolation(ref message)if message.contains("available")),"unexpected error: {err:?}");
     }
 
     #[test]
@@ -4320,14 +3846,7 @@ mod tests {
 
         let err = super::admission_validate_pvp(&ALICE_ID, &mut stx, &instruction)
             .expect_err("admission guard should reject insufficient counter leg");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                    if message.contains("available")
-            ),
-            "unexpected error: {err:?}"
-        );
+        settlement_exact_check!(bool => matches!(err,InstructionExecutionError::InvariantViolation(ref message)if message.contains("available")),"unexpected error: {err:?}");
     }
 
     #[test]
@@ -4367,47 +3886,32 @@ mod tests {
         let insufficient = InstructionExecutionError::InvariantViolation(
             "settlement leg requires 10 but only 5 is available".into(),
         );
-        assert_eq!(
-            super::settlement_failure_reason(&insufficient),
-            "insufficient_funds"
-        );
+        settlement_exact_check!(eq => super::settlement_failure_reason(&insufficient),"insufficient_funds");
 
         let zero_qty = InstructionExecutionError::InvariantViolation(
             "settlement legs must specify non-zero quantities".into(),
         );
-        assert_eq!(super::settlement_failure_reason(&zero_qty), "zero_quantity");
+        settlement_exact_check!(eq => super::settlement_failure_reason(&zero_qty),"zero_quantity");
 
         let mismatch = InstructionExecutionError::InvariantViolation(
             "DvP counterparties must be reciprocal across delivery and payment legs".into(),
         );
-        assert_eq!(
-            super::settlement_failure_reason(&mismatch),
-            "counterparty_mismatch"
-        );
+        settlement_exact_check!(eq => super::settlement_failure_reason(&mismatch),"counterparty_mismatch");
 
         let unsupported = InstructionExecutionError::InvariantViolation(
             "settlement atomicity policy `CommitFirstLeg` is not supported yet".into(),
         );
-        assert_eq!(
-            super::settlement_failure_reason(&unsupported),
-            "unsupported_policy"
-        );
+        settlement_exact_check!(eq => super::settlement_failure_reason(&unsupported),"unsupported_policy");
         let partial_bilateral = InstructionExecutionError::InvariantViolation(
             "DvP and PvP settlements require AllOrNothing atomicity".into(),
         );
-        assert_eq!(
-            super::settlement_failure_reason(&partial_bilateral),
-            "unsupported_policy"
-        );
+        settlement_exact_check!(eq => super::settlement_failure_reason(&partial_bilateral),"unsupported_policy");
 
         let find_missing = InstructionExecutionError::Find(FindError::Account(ALICE_ID.clone()));
-        assert_eq!(
-            super::settlement_failure_reason(&find_missing),
-            "missing_entity"
-        );
+        settlement_exact_check!(eq => super::settlement_failure_reason(&find_missing),"missing_entity");
 
         let math = InstructionExecutionError::Math(MathError::Overflow);
-        assert_eq!(super::settlement_failure_reason(&math), "math_error");
+        settlement_exact_check!(eq => super::settlement_failure_reason(&math),"math_error");
     }
 
     #[test]
@@ -4416,7 +3920,7 @@ mod tests {
             DomainId::try_new("wonderland", "universal").expect("domain"),
             "usd".parse().expect("asset name"),
         );
-        assert!(Quantity::try_from_numeric(Numeric::new(-1, 0)).is_err());
+        settlement_exact_check!(bool => Quantity::try_from_numeric(Numeric::new(-1,0)).is_err());
 
         let leg = SettlementLeg::new(
             definition_id,
@@ -4425,9 +3929,6 @@ mod tests {
             BOB_ID.clone(),
         );
 
-        assert!(matches!(
-            super::ensure_leg_quantity(&leg),
-            Err(InstructionExecutionError::InvariantViolation(_))
-        ));
+        settlement_exact_check!(bool => matches!(super::ensure_leg_quantity(&leg),Err(InstructionExecutionError::InvariantViolation(_))));
     }
 }

@@ -1,7 +1,41 @@
-use core::convert::TryFrom;
-use std::{collections::BTreeSet, str::FromStr, sync::OnceLock};
+#[cfg(test)]
+macro_rules! sorafs_isi_exact_check {
+    (bool => $($args:tt)+) => {
+        assert!($($args)+)
+    };
+    (eq => $($args:tt)+) => {
+        assert_eq!($($args)+)
+    };
+    (ne => $($args:tt)+) => {
+        assert_ne!($($args)+)
+    };
+}
 
+#[cfg(test)]
+macro_rules! core_sorafs_logical_case {
+    ($(#[$attr:meta])* sync $id:ident, $opening_name:literal, $path:literal, $attr_sha:literal, $body_sha:literal, $assertion_sha:literal, $assertion_count:literal => $body:block) => {
+        $(#[$attr])*
+        fn $id() {
+            let _logical_case_inventory = (
+                $opening_name, $path, "sync", $attr_sha, $body_sha,
+                $assertion_sha, $assertion_count,
+                "e525cef9a2d3e0060accce944e16496a48d4c9942cd79e86425dabb0bb81b00d", "de542824c2be3c7ac291b00b9ac681b2e45369efee205e528b50d2861cad3761",
+                "35304fe711941ce824cfdbb9261ec2e06a8bf2546384f67b95e76cf2c17b4ea8", "70ad8ad2bd859bd3d6a9b62f7d13da34f48f92213ebd804acffc2ae931dfb93b",
+                "b51a578ef664a34f5050a878af9871d1f72ffe3507502f2657ea3802691c0b8c", "3a3d66f187195200f1b3f636c337345efc0078597996ca41efaba8ba694e9348", 184,
+                include_str!("sorafs/sorafs_logical_case_inventory.v1.tsv"),
+                "313d6aaf5beb3f7e74020c0b2b8f1c34d0fec395bdb3fbefaaf64302e518ea63",
+            );
+            $body
+        }
+    };
+}
+use super::*;
+use crate::{
+    smartcontracts::ValidSingularQuery,
+    state::{StateBlock, StateTransaction},
+};
 use blake3::hash as blake3_hash;
+use core::convert::TryFrom;
 use iroha_crypto::{Algorithm, PublicKey, ed25519_parse_signature};
 use iroha_data_model::{
     asset::AssetId,
@@ -86,13 +120,7 @@ use sorafs_manifest::{
     repair::{RepairReportV1, RepairSlashProposalV1, RepairTicketId},
     validate_chunker_handle, validate_manifest, validate_manifest_root_cid, validate_pin_policy,
 };
-
-use super::*;
-use crate::{
-    smartcontracts::ValidSingularQuery,
-    state::{StateBlock, StateTransaction},
-};
-
+use std::{collections::BTreeSet, str::FromStr, sync::OnceLock};
 fn next_musubi_location_for_provider(
     provider: ProviderId,
     after: Option<MusubiArchiveLocationKeyV1>,
@@ -119,7 +147,6 @@ fn next_musubi_location_for_provider(
             .map(|(key, ())| key.location),
     }
 }
-
 /// Convert governance configuration into manifest validation constraints.
 pub fn manifest_pin_policy_constraints_from_config(
     config: &iroha_config::parameters::actual::SorafsPinPolicyConstraints,
@@ -130,7 +157,6 @@ pub fn manifest_pin_policy_constraints_from_config(
             .map(convert_storage_class)
             .collect::<BTreeSet<_>>()
     });
-
     ManifestPinPolicyConstraints {
         min_replicas_floor: config.min_replicas_floor,
         max_replicas_ceiling: config.max_replicas_ceiling,
@@ -139,11 +165,9 @@ pub fn manifest_pin_policy_constraints_from_config(
         require_council_signatures: config.require_council_signatures,
     }
 }
-
 fn manifest_hex(digest: &ManifestDigest) -> String {
     hex::encode(digest.as_bytes())
 }
-
 fn round_xor_quantity_ratio(
     value: &Quantity,
     multiplier: u128,
@@ -158,7 +182,6 @@ fn round_xor_quantity_ratio(
         RoundingMode::NearestAway,
     )
 }
-
 fn quantity_arithmetic_error(
     context: &str,
     error: NumericOperationError,
@@ -167,7 +190,6 @@ fn quantity_arithmetic_error(
         format!("SoraFS {context} calculation failed: {error}").into(),
     )
 }
-
 fn pricing_computation_error(
     context: &str,
     error: PricingComputationError,
@@ -176,7 +198,6 @@ fn pricing_computation_error(
         format!("SoraFS {context} calculation failed: {error}").into(),
     )
 }
-
 const STORAGE_CLASS_METADATA_KEY: &str = "sorafs.storage_class";
 const PROVIDER_OWNER_METADATA_KEY: &str = "sorafs.owner_account_id";
 const MAX_COUNCIL_ENVELOPE_BYTES: usize = 1024 * 1024;
@@ -217,17 +238,14 @@ const CAPACITY_DISPUTE_DECODE_LIMITS: DecodeLimits = DecodeLimits::new(
     MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES * 4,
     24,
 );
-
 fn pin_accounting_corruption(message: impl Into<String>) -> InstructionExecutionError {
     InstructionExecutionError::InvariantViolation(
         format!("SoraFS pin accounting is corrupt: {}", message.into()).into(),
     )
 }
-
 fn pin_consensus_epoch(state_transaction: &StateTransaction<'_, '_>) -> u64 {
     state_transaction.block_unix_timestamp_ms() / 1_000
 }
-
 fn pin_global_usage_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -235,7 +253,6 @@ fn pin_global_usage_key() -> &'static StatePath {
             .expect("static pin-accounting key is valid")
     })
 }
-
 fn pin_authority_usage_key(authority: &AccountId) -> Result<StatePath, InstructionExecutionError> {
     let authority_bytes = norito::to_bytes(authority).map_err(|error| {
         pin_accounting_corruption(format!(
@@ -251,7 +268,6 @@ fn pin_authority_usage_key(authority: &AccountId) -> Result<StatePath, Instructi
         pin_accounting_corruption(format!("failed to construct authority usage key: {error}"))
     })
 }
-
 fn pin_lineage_key(digest: &ManifestDigest) -> StatePath {
     StatePath::from_str(&format!(
         "{PIN_LINEAGE_STATE_KEY_PREFIX_V1}{}",
@@ -259,7 +275,6 @@ fn pin_lineage_key(digest: &ManifestDigest) -> StatePath {
     ))
     .expect("static prefix plus a manifest digest is a valid state key")
 }
-
 fn pin_expiry_key(retention_epoch: u64, digest: &ManifestDigest) -> StatePath {
     StatePath::from_str(&format!(
         "{PIN_EXPIRY_STATE_KEY_PREFIX_V1}{retention_epoch:016x}/{}",
@@ -267,7 +282,6 @@ fn pin_expiry_key(retention_epoch: u64, digest: &ManifestDigest) -> StatePath {
     ))
     .expect("static prefix plus fixed-width epoch and digest is a valid state key")
 }
-
 fn pin_status_label(status: &PinStatus) -> &'static str {
     match status {
         PinStatus::Pending => "pending",
@@ -275,7 +289,6 @@ fn pin_status_label(status: &PinStatus) -> &'static str {
         PinStatus::Retired(_) => "retired",
     }
 }
-
 fn pin_status_index_prefix(label: &str) -> Result<StatePath, InstructionExecutionError> {
     if !matches!(label, "pending" | "approved" | "retired") {
         return Err(pin_accounting_corruption(format!(
@@ -286,7 +299,6 @@ fn pin_status_index_prefix(label: &str) -> Result<StatePath, InstructionExecutio
         |error| pin_accounting_corruption(format!("failed to construct status prefix: {error}")),
     )
 }
-
 fn pin_status_index_key(status: &PinStatus, digest: &ManifestDigest) -> StatePath {
     StatePath::from_str(&format!(
         "{PIN_STATUS_INDEX_STATE_KEY_PREFIX_V1}{}/{}",
@@ -295,7 +307,6 @@ fn pin_status_index_key(status: &PinStatus, digest: &ManifestDigest) -> StatePat
     ))
     .expect("static status prefix plus a manifest digest is a valid state key")
 }
-
 fn prepare_pin_status_transition(
     state_transaction: &StateTransaction<'_, '_>,
     digest: &ManifestDigest,
@@ -344,7 +355,6 @@ fn prepare_pin_status_transition(
         removals: vec![previous_key],
     })
 }
-
 fn encode_pin_accounting_state<T: norito::core::NoritoSerialize>(
     value: &T,
     label: &str,
@@ -358,7 +368,6 @@ fn encode_pin_accounting_state<T: norito::core::NoritoSerialize>(
     }
     Ok(bytes)
 }
-
 fn decode_pin_accounting_state<T>(bytes: &[u8], label: &str) -> Result<T, InstructionExecutionError>
 where
     for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
@@ -378,7 +387,6 @@ where
     }
     Ok(value)
 }
-
 fn read_pin_usage(
     world: &impl crate::state::WorldReadOnly,
     key: &StatePath,
@@ -390,7 +398,6 @@ fn read_pin_usage(
         .map(|bytes| decode_pin_accounting_state(bytes, label))
         .transpose()
 }
-
 fn read_pin_lineage(
     world: &impl crate::state::WorldReadOnly,
     digest: &ManifestDigest,
@@ -403,13 +410,11 @@ fn read_pin_lineage(
         })
         .transpose()
 }
-
 #[derive(Debug)]
 struct PinAccountingMutation {
     writes: Vec<(StatePath, Vec<u8>)>,
     removals: Vec<StatePath>,
 }
-
 impl PinAccountingMutation {
     fn apply(self, state_transaction: &mut StateTransaction<'_, '_>) {
         for (key, value) in self.writes {
@@ -423,11 +428,9 @@ impl PinAccountingMutation {
         }
     }
 }
-
 fn pin_record_has_live_content_charge(record: &PinManifestRecord) -> bool {
     !matches!(record.status, PinStatus::Retired(_))
 }
-
 fn prepare_pin_admission_accounting(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -465,7 +468,6 @@ fn prepare_pin_admission_accounting(
             policy.max_global_bytes,
         )));
     }
-
     let authority_key = pin_authority_usage_key(authority)?;
     let authority_usage = match read_pin_usage(world, &authority_key, "authority resource usage")? {
         Some(usage) => usage,
@@ -498,7 +500,6 @@ fn prepare_pin_admission_accounting(
             policy.max_bytes_per_authority,
         )));
     }
-
     let (lineage, parent_update) = if let Some(parent_digest) = successor_of {
         if parent_digest == digest {
             return Err(invalid_parameter(format!(
@@ -552,7 +553,6 @@ fn prepare_pin_admission_accounting(
     } else {
         (PinLineageSummaryV1::root(), None)
     };
-
     let status_key = pin_status_index_key(initial_status, digest);
     if world.smart_contract_state().get(&status_key).is_some() {
         return Err(pin_accounting_corruption(format!(
@@ -587,7 +587,6 @@ fn prepare_pin_admission_accounting(
         removals: Vec::new(),
     })
 }
-
 fn prepare_pin_retirement_accounting(
     state_transaction: &StateTransaction<'_, '_>,
     record: &PinManifestRecord,
@@ -609,7 +608,6 @@ fn prepare_pin_retirement_accounting(
             manifest_hex(&record.digest)
         ))
     })?;
-
     let status_transition = prepare_pin_status_transition(
         state_transaction,
         &record.digest,
@@ -647,7 +645,6 @@ fn prepare_pin_retirement_accounting(
     removals.extend(status_transition.removals);
     Ok(PinAccountingMutation { writes, removals })
 }
-
 fn parse_pin_expiry_key(
     key: &StatePath,
 ) -> Result<(u64, ManifestDigest), InstructionExecutionError> {
@@ -677,7 +674,6 @@ fn parse_pin_expiry_key(
     })?;
     Ok((retention_epoch, ManifestDigest::new(digest)))
 }
-
 /// Retire every pin whose prepaid retention window has elapsed at this block's
 /// consensus timestamp.
 ///
@@ -714,7 +710,6 @@ pub(crate) fn expire_pin_manifests_at_consensus_time(
         }
         due.push((retention_epoch, digest));
     }
-
     for (retention_epoch, digest) in &due {
         let record = state_transaction
             .world
@@ -742,14 +737,12 @@ pub(crate) fn expire_pin_manifests_at_consensus_time(
         }
         .execute(&authority, &mut state_transaction)?;
     }
-
     let expired = due.len();
     if expired != 0 {
         state_transaction.apply();
     }
     Ok(expired)
 }
-
 pub(super) fn decode_capacity_declaration_payload(
     bytes: &[u8],
 ) -> Result<CapacityDeclarationV1, String> {
@@ -768,7 +761,6 @@ pub(super) fn decode_capacity_declaration_payload(
             }
         })
 }
-
 fn decode_capacity_dispute_payload(bytes: &[u8]) -> Result<CapacityDisputeV1, String> {
     if bytes.is_empty() || bytes.len() > MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES {
         return Err(format!(
@@ -785,7 +777,6 @@ fn decode_capacity_dispute_payload(bytes: &[u8]) -> Result<CapacityDisputeV1, St
             }
         })
 }
-
 fn storage_class_metadata_key() -> &'static Name {
     static KEY: OnceLock<Name> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -794,7 +785,6 @@ fn storage_class_metadata_key() -> &'static Name {
             .expect("static storage class metadata key must parse")
     })
 }
-
 fn parse_storage_class_label(
     provider_id: ProviderId,
     value: &str,
@@ -806,7 +796,6 @@ fn parse_storage_class_label(
             "capacity declaration metadata `{STORAGE_CLASS_METADATA_KEY}` for provider {provider_hex} must not be empty"
         )));
     }
-
     let normalized = trimmed.to_ascii_lowercase();
     let class = match normalized.as_str() {
         "hot" => StorageClass::Hot,
@@ -818,10 +807,8 @@ fn parse_storage_class_label(
             )));
         }
     };
-
     Ok(class)
 }
-
 fn storage_class_from_declaration_metadata(
     provider_id: ProviderId,
     metadata: &Metadata,
@@ -830,7 +817,6 @@ fn storage_class_from_declaration_metadata(
     let Some(json_value) = metadata.get(storage_class_metadata_key()) else {
         return Ok(default);
     };
-
     let value: String = json_value.try_into_any().map_err(|err| {
         invalid_parameter(format!(
             "capacity declaration metadata `{STORAGE_CLASS_METADATA_KEY}` for provider {} must be a string: {err}",
@@ -839,7 +825,6 @@ fn storage_class_from_declaration_metadata(
     })?;
     parse_storage_class_label(provider_id, &value)
 }
-
 fn storage_class_from_declaration_record(
     record: &CapacityDeclarationRecord,
     default: StorageClass,
@@ -851,7 +836,6 @@ fn storage_class_from_declaration_record(
             default,
         );
     }
-
     let provider_id = record.provider_id;
     let provider_hex = hex::encode(provider_id.as_bytes());
     let declaration = decode_capacity_declaration_payload(&record.declaration).map_err(|err| {
@@ -859,16 +843,13 @@ fn storage_class_from_declaration_record(
             "invalid capacity declaration payload for provider {provider_hex}: {err}"
         ))
     })?;
-
     for entry in &declaration.metadata {
         if entry.key.trim() == STORAGE_CLASS_METADATA_KEY {
             return parse_storage_class_label(provider_id, &entry.value);
         }
     }
-
     Ok(default)
 }
-
 fn merge_declaration_metadata_into_record(
     provider_id: ProviderId,
     record_metadata: &mut Metadata,
@@ -877,7 +858,6 @@ fn merge_declaration_metadata_into_record(
     if declaration_metadata.is_empty() {
         return Ok(());
     }
-
     let provider_hex = hex::encode(provider_id.as_bytes());
     for entry in declaration_metadata {
         let key: Name = entry.key.parse().map_err(|err| {
@@ -886,7 +866,6 @@ fn merge_declaration_metadata_into_record(
                 entry.key, provider_hex
             ))
         })?;
-
         let payload_value_trimmed = entry.value.trim();
         if let Some(existing) = record_metadata.get(&key) {
             let existing_str: String = existing.try_into_any().map_err(|err| {
@@ -903,21 +882,16 @@ fn merge_declaration_metadata_into_record(
             }
             continue;
         }
-
         record_metadata.insert(key, Json::new(payload_value_trimmed));
     }
-
     Ok(())
 }
-
 fn owner_literal_matches_authority(authority: &AccountId, literal: &str) -> bool {
     literal == authority.to_string()
 }
-
 fn same_account_subject(left: &AccountId, right: &AccountId) -> bool {
     left.subject_id() == right.subject_id()
 }
-
 fn enforce_provider_owner(
     world: &impl crate::state::WorldReadOnly,
     dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
@@ -932,13 +906,11 @@ fn enforce_provider_owner(
             "capacity declaration metadata `{PROVIDER_OWNER_METADATA_KEY}` for provider {provider_hex} must be present"
         )));
     };
-
     let owner_str: String = value.try_into_any().map_err(|err| {
         invalid_parameter(format!(
             "capacity declaration metadata `{PROVIDER_OWNER_METADATA_KEY}` for provider {provider_hex} must be a string: {err}"
         ))
     })?;
-
     let owner_literal = owner_str.trim();
     if let Some(owner) = crate::block::parse_account_literal_with_world(
         world,
@@ -953,16 +925,13 @@ fn enforce_provider_owner(
             "capacity declaration metadata `{PROVIDER_OWNER_METADATA_KEY}` for provider {provider_hex} must match the submitting authority"
         )));
     }
-
     if owner_literal_matches_authority(authority, owner_literal) {
         return Ok(());
     }
-
     Err(invalid_parameter(format!(
         "capacity declaration metadata `{PROVIDER_OWNER_METADATA_KEY}` for provider {provider_hex} must be a canonical I105 account id or on-chain alias matching the submitting authority"
     )))
 }
-
 fn ensure_provider_owner_matches_authority(
     authority: &AccountId,
     record: &CapacityDeclarationRecord,
@@ -980,7 +949,6 @@ fn ensure_provider_owner_matches_authority(
         now_ms,
     )
 }
-
 fn ensure_provider_owner_registered(
     state_transaction: &StateTransaction<'_, '_>,
     provider: &ProviderId,
@@ -994,12 +962,10 @@ fn ensure_provider_owner_registered(
         }
         return Ok(());
     }
-
     Err(invalid_parameter(format!(
         "provider {provider:?} has no registered owner"
     )))
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RegisterProviderOwner {
     fn execute(
         self,
@@ -1012,7 +978,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterProviderOwner {
         )))
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::UnregisterProviderOwner {
     fn execute(
         self,
@@ -1025,7 +990,6 @@ impl Execute for iroha_data_model::isi::sorafs::UnregisterProviderOwner {
         )))
     }
 }
-
 fn refresh_provider_musubi_locations(
     provider_id: ProviderId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1039,7 +1003,6 @@ fn refresh_provider_musubi_locations(
     }
     Ok(())
 }
-
 fn ensure_provider_owner_can_change(
     provider_id: ProviderId,
     state_transaction: &StateTransaction<'_, '_>,
@@ -1062,7 +1025,6 @@ fn ensure_provider_owner_can_change(
     }
     Ok(())
 }
-
 /// Apply one action-bound provider-owner transition after successful referendum enactment.
 ///
 /// `Ok(false)` means that the compare-and-set precondition is stale. No state
@@ -1073,7 +1035,6 @@ pub(super) fn apply_governed_provider_owner_action(
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<bool, Error> {
     use iroha_data_model::isi::sorafs::SorafsProviderGovernanceActionV1;
-
     action.validate().map_err(|error| {
         InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
             error.to_string(),
@@ -1165,7 +1126,6 @@ pub(super) fn apply_governed_provider_owner_action(
     }
     Ok(true)
 }
-
 fn validate_provider_ingest_completion_authority_successor(
     current: Option<&ProviderIngestCompletionAuthorityV1>,
     next: &ProviderIngestCompletionAuthorityV1,
@@ -1207,7 +1167,6 @@ fn validate_provider_ingest_completion_authority_successor(
     }
     Ok(())
 }
-
 impl Execute for iroha_data_model::isi::sorafs::SetProviderIngestCompletionAuthority {
     fn execute(
         self,
@@ -1237,7 +1196,6 @@ impl Execute for iroha_data_model::isi::sorafs::SetProviderIngestCompletionAutho
             .into());
         }
         state_transaction.world.account(&self.next.provider_owner)?;
-
         let current = state_transaction
             .world
             .provider_ingest_completion_authorities
@@ -1261,7 +1219,6 @@ impl Execute for iroha_data_model::isi::sorafs::SetProviderIngestCompletionAutho
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RevokeProviderIngestCompletionAuthority {
     fn execute(
         self,
@@ -1307,7 +1264,6 @@ impl Execute for iroha_data_model::isi::sorafs::RevokeProviderIngestCompletionAu
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
     fn execute(
         self,
@@ -1320,7 +1276,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             successor_of,
         } = self;
         let submitted_epoch = pin_consensus_epoch(state_transaction);
-
         if manifest_payload.is_empty()
             || manifest_payload.len() > sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES
         {
@@ -1343,7 +1298,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
         validate_manifest(&manifest, &manifest_constraints).map_err(|error| {
             invalid_parameter(format!("manifest payload failed validation: {error}"))
         })?;
-
         let chunk_digest_sha3_256 = manifest.chunk_digest_sha3_256;
         let por_root = manifest.por_root;
         let digest = ManifestDigest::from_manifest(&manifest).map_err(|error| {
@@ -1369,7 +1323,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             },
             retention_epoch: manifest.pin_policy.retention_epoch,
         };
-
         if policy.retention_epoch <= submitted_epoch {
             return Err(invalid_parameter(format!(
                 "manifest retention epoch {} must be greater than submission epoch {submitted_epoch}",
@@ -1378,7 +1331,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
         }
         ensure_chunker_handle(&chunker)?;
         ensure_pin_policy(&policy, &state_transaction.gov.sorafs_pin_policy)?;
-
         if let Some(binding) = alias.as_mut() {
             require_permission(state_transaction, authority, "CanBindSorafsAlias")?;
             let canonical_proof = validate_manifest_alias_binding(
@@ -1395,7 +1347,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
                 None,
             )?;
         }
-
         if let Some(successor_of) = &successor_of {
             if successor_of.as_bytes().iter().all(|byte| *byte == 0) {
                 return Err(invalid_parameter(
@@ -1403,13 +1354,11 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
                 ));
             }
         }
-
         if state_transaction.world.pin_manifests.get(&digest).is_some() {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!("manifest {} already registered", manifest_hex(&digest)).into(),
             ));
         }
-
         let requires_council_approval = state_transaction
             .gov
             .sorafs_pin_policy
@@ -1428,7 +1377,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             policy.retention_epoch,
             &initial_status,
         )?;
-
         let mut record = PinManifestRecord::new(
             digest,
             root_cid,
@@ -1443,7 +1391,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             successor_of,
             Metadata::default(),
         );
-
         let auto_order = if requires_council_approval {
             // Consensus must retain governed submissions as pending. Torii-side
             // manifest checks are only an early rejection layer and can be
@@ -1458,7 +1405,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             )?;
             build_auto_replication_order(&record, authority, submitted_epoch, &auto_providers)?
         };
-
         // Keep every fallible validation/allocation step ahead of fee movement.
         let pin_fee_payment = collect_public_pin_fee(
             state_transaction,
@@ -1468,10 +1414,8 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
             submitted_epoch,
         )?;
         record.record_pin_fee_payment(pin_fee_payment);
-
         if !requires_council_approval {
             record.approve(submitted_epoch, None);
-
             if let Some(alias) = &record.alias {
                 ensure_alias_unique(
                     alias,
@@ -1489,7 +1433,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
                 );
             }
         }
-
         state_transaction.world.pin_manifests.insert(digest, record);
         if let Some(order) = auto_order {
             state_transaction
@@ -1498,11 +1441,9 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
                 .insert(order.order_id, order);
         }
         accounting.apply(state_transaction);
-
         Ok(())
     }
 }
-
 #[allow(clippy::too_many_lines)]
 impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
     fn execute(
@@ -1537,7 +1478,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 record.policy.retention_epoch,
             )));
         }
-
         let was_pending = matches!(record.status, PinStatus::Pending);
         let approved_status = PinStatus::Approved(approved_epoch);
         let status_transition = prepare_pin_status_transition(
@@ -1546,7 +1486,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
             &record.status,
             &approved_status,
         )?;
-
         let executing_block_height = state_transaction._curr_block.height().get();
         let envelope_digest_from_envelope = self
             .council_envelope
@@ -1560,7 +1499,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 )
             })
             .transpose()?;
-
         if let (Some(provided), Some(computed)) =
             (self.council_envelope_digest, envelope_digest_from_envelope)
             && provided != computed
@@ -1570,9 +1508,7 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 manifest_hex(&self.digest)
             )));
         }
-
         let existing_digest = record.council_envelope_digest;
-
         let digest_to_store = match record.status {
             PinStatus::Pending => envelope_digest_from_envelope.ok_or_else(|| {
                 invalid_parameter(format!(
@@ -1621,9 +1557,7 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 ));
             }
         };
-
         record.approve(approved_epoch, Some(digest_to_store));
-
         if let Some(alias) = &record.alias {
             ensure_alias_unique(
                 alias,
@@ -1632,7 +1566,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 Some(&self.digest),
             )?;
         }
-
         let auto_order = if was_pending {
             let auto_providers = select_auto_replication_providers(
                 state_transaction,
@@ -1644,7 +1577,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
         } else {
             None
         };
-
         // Do not publish an alias until every fallible approval step has
         // completed. This keeps a failed automatic-order build from exposing a
         // binding for a manifest that remains pending.
@@ -1658,7 +1590,6 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 record.policy.retention_epoch,
             );
         }
-
         state_transaction
             .world
             .pin_manifests
@@ -1670,17 +1601,14 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
                 .insert(order.order_id, order);
         }
         status_transition.apply(state_transaction);
-
         Ok(())
     }
 }
-
 fn invalid_parameter(message: impl Into<String>) -> InstructionExecutionError {
     InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
         message.into(),
     ))
 }
-
 fn has_permission(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -1692,7 +1620,6 @@ fn has_permission(
         .get(authority)
         .is_some_and(|perms| perms.iter().any(|perm| perm.name() == permission))
 }
-
 fn require_permission(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -1706,7 +1633,6 @@ fn require_permission(
         )))
     }
 }
-
 fn grant_repair_worker_permission(
     state_transaction: &mut StateTransaction<'_, '_>,
     owner: &AccountId,
@@ -1724,7 +1650,6 @@ fn grant_repair_worker_permission(
             .insert(owner.clone(), perms);
     }
 }
-
 fn revoke_repair_worker_permission(
     state_transaction: &mut StateTransaction<'_, '_>,
     owner: &AccountId,
@@ -1735,7 +1660,6 @@ fn revoke_repair_worker_permission(
         perms.remove(&permission);
     }
 }
-
 #[allow(clippy::too_many_lines)]
 fn verify_council_envelope(
     record: &PinManifestRecord,
@@ -1777,7 +1701,6 @@ fn verify_council_envelope(
             "council envelope for manifest {manifest_label} contains unknown field `{unknown}`"
         )));
     }
-
     if let Some(manifest_name) = obj.get("manifest") {
         let manifest_name = manifest_name.as_str().ok_or_else(|| {
             invalid_parameter(format!(
@@ -1794,7 +1717,6 @@ fn verify_council_envelope(
             )));
         }
     }
-
     let expected_manifest_hex = hex::encode(record.digest.as_bytes());
     let manifest_hex_field = obj
         .get("manifest_blake3")
@@ -1823,7 +1745,6 @@ fn verify_council_envelope(
             "council envelope chunk digest `{chunk_hex_field}` does not match registered digest `{expected_chunk_hex}` for manifest {manifest_label}"
         )));
     }
-
     let canonical_profile = record.chunker.to_handle();
     let profile_field = obj.get("profile").and_then(Value::as_str).ok_or_else(|| {
         invalid_parameter(format!(
@@ -1835,7 +1756,6 @@ fn verify_council_envelope(
             "council envelope profile `{profile_field}` does not match registered profile `{canonical_profile}` for manifest {manifest_label}"
         )));
     }
-
     if let Some(aliases_value) = obj.get("profile_aliases") {
         let aliases = aliases_value.as_array().ok_or_else(|| {
             invalid_parameter(format!(
@@ -1879,7 +1799,6 @@ fn verify_council_envelope(
             )));
         }
     }
-
     let signatures = obj
         .get("signatures")
         .and_then(Value::as_array)
@@ -1899,7 +1818,6 @@ fn verify_council_envelope(
             signatures.len(),
         )));
     }
-
     let mut previous_signer: Option<[u8; 32]> = None;
     let mut verified_signatures = 0_usize;
     for entry in signatures {
@@ -1918,7 +1836,6 @@ fn verify_council_envelope(
                 "council envelope signature for manifest {manifest_label} contains unknown field `{unknown}`"
             )));
         }
-
         let algorithm = entry
             .get("algorithm")
             .and_then(Value::as_str)
@@ -1932,7 +1849,6 @@ fn verify_council_envelope(
                 "unsupported council signature algorithm `{algorithm}` for manifest {manifest_label}"
             )));
         }
-
         let signer_hex = entry
             .get("signer")
             .and_then(Value::as_str)
@@ -1994,7 +1910,6 @@ fn verify_council_envelope(
                 "council signer `{signer_hex}` for manifest {manifest_label} {reason}; executing block is {executing_block_height}"
             )));
         }
-
         let signature_hex = entry
             .get("signature")
             .and_then(Value::as_str)
@@ -2023,7 +1938,6 @@ fn verify_council_envelope(
                 "failed to verify council signature for signer `{signer_hex}` in manifest {manifest_label}: {err}"
             ))
         })?;
-
         if let Some(multihash) = entry.get("signer_multihash") {
             let multihash = multihash.as_str().ok_or_else(|| {
                 invalid_parameter(format!(
@@ -2041,19 +1955,16 @@ fn verify_council_envelope(
             .checked_add(1)
             .ok_or_else(|| invalid_parameter("council signature count overflow"))?;
     }
-
     if verified_signatures < usize::from(approval_policy.approval_quorum) {
         return Err(invalid_parameter(format!(
             "council envelope for manifest {manifest_label} has {verified_signatures} active trusted signatures; approval quorum is {}",
             approval_policy.approval_quorum
         )));
     }
-
     let mut digest_bytes = [0u8; 32];
     digest_bytes.copy_from_slice(blake3::hash(envelope).as_bytes());
     Ok(digest_bytes)
 }
-
 fn validate_council_approval_policy(
     policy: &iroha_config::parameters::actual::SorafsPinPolicyConstraints,
     executing_block_height: u64,
@@ -2079,7 +1990,6 @@ fn validate_council_approval_policy(
             policy.approval_signers.len()
         )));
     }
-
     let mut previous_signer_id: Option<&str> = None;
     let mut public_keys = BTreeSet::new();
     let mut active_signers = 0_usize;
@@ -2133,14 +2043,12 @@ fn validate_council_approval_policy(
     }
     Ok(())
 }
-
 fn is_canonical_lower_hex(value: &str, decoded_len: usize) -> bool {
     decoded_len.checked_mul(2) == Some(value.len())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
-
 fn ensure_chunker_handle(
     chunker: &iroha_data_model::sorafs::pin_registry::ChunkerProfileHandle,
 ) -> Result<(), InstructionExecutionError> {
@@ -2155,7 +2063,6 @@ fn ensure_chunker_handle(
     .map(|_| ())
     .map_err(|err| manifest_error(&err))
 }
-
 fn ensure_pin_policy(
     policy: &iroha_data_model::sorafs::pin_registry::PinPolicy,
     constraints: &iroha_config::parameters::actual::SorafsPinPolicyConstraints,
@@ -2168,7 +2075,6 @@ fn ensure_pin_policy(
     let manifest_constraints = manifest_pin_policy_constraints_from_config(constraints);
     validate_pin_policy(&manifest_policy, &manifest_constraints).map_err(|err| manifest_error(&err))
 }
-
 fn convert_storage_class(
     storage_class: iroha_data_model::sorafs::pin_registry::StorageClass,
 ) -> ManifestStorageClass {
@@ -2178,11 +2084,9 @@ fn convert_storage_class(
         iroha_data_model::sorafs::pin_registry::StorageClass::Cold => ManifestStorageClass::Cold,
     }
 }
-
 fn order_hex(order_id: &ReplicationOrderId) -> String {
     hex::encode(order_id.as_bytes())
 }
-
 const AUTO_REPLICATION_ORDER_NAMESPACE: &[u8] = b"sorafs:auto-replication-order:v1";
 const AUTO_REPLICATION_ORDER_SLICE_GIB: u64 = 1;
 const AUTO_REPLICATION_ORDER_EPOCH_SLACK: u64 = 1;
@@ -2190,7 +2094,6 @@ const AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS: u32 = 86_400;
 const AUTO_REPLICATION_ORDER_AVAILABILITY_PERCENT_MILLI: u32 = 99_500;
 const AUTO_REPLICATION_ORDER_POR_SUCCESS_PERCENT_MILLI: u32 = 98_000;
 const AUTO_REPLICATION_ORDER_SECS_PER_EPOCH: u64 = 3_600;
-
 fn supports_chunker_profile(declaration: &CapacityDeclarationV1, profile: &str) -> bool {
     declaration.chunker_commitments.iter().any(|commitment| {
         commitment.profile_id == profile
@@ -2200,7 +2103,6 @@ fn supports_chunker_profile(declaration: &CapacityDeclarationV1, profile: &str) 
                 .is_some_and(|aliases| aliases.iter().any(|alias| alias == profile))
     })
 }
-
 fn select_auto_replication_providers(
     state_transaction: &StateTransaction<'_, '_>,
     chunker: &iroha_data_model::sorafs::pin_registry::ChunkerProfileHandle,
@@ -2211,7 +2113,6 @@ fn select_auto_replication_providers(
     if required_replicas == 0 {
         return Ok(Vec::new());
     }
-
     let canonical_profile = chunker.to_handle();
     let default_storage_class = state_transaction
         .world
@@ -2224,18 +2125,15 @@ fn select_auto_replication_providers(
             "failed to reserve automatic replication provider set of {required_replicas} entries"
         ))
     })?;
-
     for (provider_id, declaration_record) in state_transaction.world.capacity_declarations.iter() {
         if providers.len() == required_replicas {
             break;
         }
-
         if submitted_epoch < declaration_record.valid_from_epoch
             || submitted_epoch > declaration_record.valid_until_epoch
         {
             continue;
         }
-
         let Some(provider_owner) = state_transaction.world.provider_owners.get(provider_id) else {
             continue;
         };
@@ -2251,7 +2149,6 @@ fn select_auto_replication_providers(
         {
             continue;
         }
-
         let Ok(storage_class) =
             storage_class_from_declaration_record(declaration_record, default_storage_class)
         else {
@@ -2260,7 +2157,6 @@ fn select_auto_replication_providers(
         if storage_class != policy.storage_class {
             continue;
         }
-
         let Ok(declaration) = decode_capacity_declaration_payload(&declaration_record.declaration)
         else {
             continue;
@@ -2268,13 +2164,10 @@ fn select_auto_replication_providers(
         if !supports_chunker_profile(&declaration, &canonical_profile) {
             continue;
         }
-
         providers.push(*provider_id);
     }
-
     Ok(providers)
 }
-
 fn auto_replication_order_id(
     digest: &ManifestDigest,
     assignments: &[ReplicationAssignmentV1],
@@ -2287,7 +2180,6 @@ fn auto_replication_order_id(
     }
     ReplicationOrderId::new(*hasher.finalize().as_bytes())
 }
-
 fn build_auto_replication_order(
     record: &PinManifestRecord,
     issued_by: &AccountId,
@@ -2297,7 +2189,6 @@ fn build_auto_replication_order(
     if assignments.len() < usize::from(record.policy.min_replicas) {
         return Ok(None);
     }
-
     let assignment_count = usize::from(record.policy.min_replicas);
     let mut canonical_assignments = Vec::new();
     canonical_assignments
@@ -2346,7 +2237,6 @@ fn build_auto_replication_order(
             format!("automatic replication order failed validation: {error}").into(),
         )
     })?;
-
     let canonical_order = norito::encode_canonical(&order).map_err(|error| {
         InstructionExecutionError::InvariantViolation(
             format!("failed to encode automatic replication order: {error}").into(),
@@ -2366,7 +2256,6 @@ fn build_auto_replication_order(
         status: ReplicationOrderStatus::Pending,
     }))
 }
-
 fn collect_public_pin_fee(
     state_transaction: &mut StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -2392,7 +2281,6 @@ fn collect_public_pin_fee(
         .sorafs_pin_fee_treasury_account
         .clone();
     let source_id = AssetId::new(fee_asset_id.clone(), authority.clone());
-
     crate::smartcontracts::isi::asset::isi::execute_user_numeric_asset_transfer(
         state_transaction,
         authority,
@@ -2400,7 +2288,6 @@ fn collect_public_pin_fee(
         treasury_account_id.clone(),
         amount.clone(),
     )?;
-
     Ok(PinFeePayment {
         paid_by: authority.clone(),
         fee_asset_id,
@@ -2408,11 +2295,9 @@ fn collect_public_pin_fee(
         amount,
     })
 }
-
 fn manifest_error(err: &ManifestValidationError) -> InstructionExecutionError {
     invalid_parameter(format!("manifest validation failed: {err}"))
 }
-
 fn validate_manifest_alias_binding(
     alias: &ManifestAliasBinding,
     expected_manifest: &ManifestDigest,
@@ -2421,7 +2306,6 @@ fn validate_manifest_alias_binding(
 ) -> Result<Vec<u8>, InstructionExecutionError> {
     validate_alias_segment(&alias.namespace, "namespace")?;
     validate_alias_segment(&alias.name, "name")?;
-
     if alias.proof.is_empty() {
         return Err(invalid_parameter(
             "alias proof must not be empty; provide AliasBindingV1 Norito payload".to_string(),
@@ -2433,7 +2317,6 @@ fn validate_manifest_alias_binding(
             alias.proof.len(),
         )));
     }
-
     let bundle = {
         // The manifest helper validates canonicality and recomputes the
         // Norito-derived binding leaf internally. Scope the complete verified
@@ -2444,7 +2327,6 @@ fn validate_manifest_alias_binding(
         decode_alias_proof_untrusted_signers(&alias.proof)
     }
     .map_err(|err| invalid_parameter(format!("alias proof failed verification: {err}")))?;
-
     let expected_alias = format!("{}/{}", alias.namespace, alias.name);
     if bundle.binding.alias != expected_alias {
         return Err(invalid_parameter(format!(
@@ -2452,14 +2334,12 @@ fn validate_manifest_alias_binding(
             bundle.binding.alias
         )));
     }
-
     if bundle.binding.manifest_cid.as_slice() != expected_root_cid.as_bytes() {
         return Err(invalid_parameter(format!(
             "alias proof manifest CID does not match content root registered for manifest {}",
             manifest_hex(expected_manifest)
         )));
     }
-
     if let Some((bound_epoch, expiry_epoch)) = expected_epoch_bounds {
         if bundle.binding.bound_at != bound_epoch {
             return Err(invalid_parameter(format!(
@@ -2474,12 +2354,10 @@ fn validate_manifest_alias_binding(
             )));
         }
     }
-
     norito::encode_canonical(&bundle).map_err(|err| {
         invalid_parameter(format!("failed to canonicalize alias proof bundle: {err}"))
     })
 }
-
 fn validate_alias_segment(value: &str, field: &str) -> Result<(), InstructionExecutionError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -2507,11 +2385,9 @@ fn validate_alias_segment(value: &str, field: &str) -> Result<(), InstructionExe
     }
     Ok(())
 }
-
 fn alias_label(alias: &ManifestAliasBinding) -> String {
     format!("{}/{}", alias.namespace, alias.name)
 }
-
 fn ensure_alias_unique(
     alias: &ManifestAliasBinding,
     manifests: &impl StorageReadOnly<ManifestDigest, PinManifestRecord>,
@@ -2520,7 +2396,6 @@ fn ensure_alias_unique(
 ) -> Result<(), InstructionExecutionError> {
     let requested = alias_label(alias);
     let alias_id = ManifestAliasId::from(alias);
-
     for (digest, record) in manifests.iter() {
         if record.alias.as_ref().is_some_and(|existing| {
             existing.namespace == alias.namespace && existing.name == alias.name
@@ -2532,7 +2407,6 @@ fn ensure_alias_unique(
             )));
         }
     }
-
     if let Some(existing) = alias_records.get(&alias_id)
         && current_manifest.is_none_or(|current| !existing.targets_manifest(current))
     {
@@ -2541,10 +2415,8 @@ fn ensure_alias_unique(
             manifest_hex(&existing.manifest)
         )));
     }
-
     Ok(())
 }
-
 fn bind_alias_record(
     state_transaction: &mut StateTransaction<'_, '_>,
     alias: &ManifestAliasBinding,
@@ -2571,7 +2443,6 @@ fn bind_alias_record(
         .manifest_aliases
         .insert(alias_id, record);
 }
-
 fn drop_alias_binding_if_matches(
     aliases: &mut StorageTransaction<'_, '_, ManifestAliasId, ManifestAliasRecord>,
     alias: &ManifestAliasBinding,
@@ -2584,49 +2455,12 @@ fn drop_alias_binding_if_matches(
         aliases.remove(alias_id);
     }
 }
-
 #[cfg(test)]
 mod pin_policy_tests {
     use super::*;
 
-    #[test]
-    fn manifest_constraints_reflect_config() {
-        use iroha_config::parameters::actual::SorafsPinPolicyConstraints as ConfigConstraints;
-        use iroha_data_model::sorafs::pin_registry::StorageClass as DmStorageClass;
-
-        let mut allowed = BTreeSet::new();
-        allowed.insert(DmStorageClass::Hot);
-        allowed.insert(DmStorageClass::Cold);
-
-        let config = ConfigConstraints {
-            min_replicas_floor: 2,
-            max_replicas_ceiling: Some(4),
-            max_retention_epoch: Some(10),
-            allowed_storage_classes: Some(allowed.clone()),
-            require_council_signatures: true,
-            approval_quorum: 1,
-            approval_signers: Vec::new(),
-            ..ConfigConstraints::default()
-        };
-
-        let constraints = manifest_pin_policy_constraints_from_config(&config);
-        assert_eq!(constraints.min_replicas_floor, 2);
-        assert_eq!(constraints.max_replicas_ceiling, Some(4));
-        assert_eq!(constraints.max_retention_epoch, Some(10));
-        assert!(constraints.require_council_signatures);
-        let produced = constraints
-            .allowed_storage_classes
-            .expect("allowed storage classes propagated");
-        assert_eq!(
-            produced,
-            allowed
-                .into_iter()
-                .map(super::convert_storage_class)
-                .collect::<BTreeSet<_>>()
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0001, "manifest_constraints_reflect_config", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d03b497c6f9a81c13dd2f32a582c4d0c00b0119f1e8e84905eacb9d7cff1b1d5", "28eef98e00e92b8f799dbd4a74485d5bcfb3fd547225336eccbf7a034e16f232", 4 => { use iroha_config::parameters::actual::SorafsPinPolicyConstraints as ConfigConstraints; use iroha_data_model::sorafs::pin_registry::StorageClass as DmStorageClass; let mut allowed = BTreeSet::new(); allowed.insert(DmStorageClass::Hot); allowed.insert(DmStorageClass::Cold); let config = ConfigConstraints { min_replicas_floor: 2, max_replicas_ceiling: Some(4), max_retention_epoch: Some(10), allowed_storage_classes: Some(allowed.clone()), require_council_signatures: true, approval_quorum: 1, approval_signers: Vec::new(), ..ConfigConstraints::default() }; let constraints = manifest_pin_policy_constraints_from_config(&config); assert_eq!(constraints.min_replicas_floor, 2); assert_eq!(constraints.max_replicas_ceiling, Some(4)); assert_eq!(constraints.max_retention_epoch, Some(10)); assert!(constraints.require_council_signatures); let produced = constraints .allowed_storage_classes .expect("allowed storage classes propagated"); sorafs_isi_exact_check!(eq => produced, allowed .into_iter() .map(super::convert_storage_class) .collect::<BTreeSet<_>>()); });
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
     fn execute(
         self,
@@ -2657,7 +2491,6 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
             .get(&self.digest)
             .filter(|reference| reference.active)
             .map(|reference| reference.location);
-
         if retired_epoch < record.submitted_epoch {
             return Err(invalid_parameter(format!(
                 "manifest {} retirement epoch {} predates submission epoch {}",
@@ -2687,13 +2520,11 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 manifest_hex(&self.digest),
             )));
         }
-
         if matches!(record.status, PinStatus::Retired(existing) if existing == retired_epoch)
             && record.retirement_reason.as_deref() == self.reason.as_deref()
         {
             return Ok(());
         }
-
         if let PinStatus::Retired(existing_epoch) = record.status {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
@@ -2704,18 +2535,15 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 .into(),
             ));
         }
-
         let retired_status = PinStatus::Retired(retired_epoch);
         let accounting =
             prepare_pin_retirement_accounting(state_transaction, &record, &retired_status)?;
-
         if let Some(location) = musubi_location {
             super::musubi::ensure_locations_may_be_invalidated(
                 &[location],
                 state_transaction.world(),
             )?;
         }
-
         let pending_order_count = state_transaction
             .world
             .replication_orders
@@ -2745,7 +2573,6 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 })
                 .map(|(order_id, _)| *order_id),
         );
-
         for order_id in pending_order_ids {
             let Some(mut order) = state_transaction
                 .world
@@ -2768,7 +2595,6 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 .replication_orders
                 .insert(order_id, order);
         }
-
         if let Some(alias) = &record.alias {
             drop_alias_binding_if_matches(
                 &mut state_transaction.world.manifest_aliases,
@@ -2776,22 +2602,18 @@ impl Execute for iroha_data_model::isi::sorafs::RetirePinManifest {
                 &self.digest,
             );
         }
-
         record.retire(retired_epoch, self.reason.clone());
         state_transaction
             .world
             .pin_manifests
             .insert(self.digest, record);
         accounting.apply(state_transaction);
-
         if let Some(location) = musubi_location {
             super::musubi::refresh_musubi_locations(&[location], state_transaction)?;
         }
-
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
     fn execute(
         self,
@@ -2799,22 +2621,18 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         require_permission(state_transaction, authority, "CanBindSorafsAlias")?;
-
         let Self {
             digest,
             mut binding,
             bound_epoch,
             expiry_epoch,
         } = self;
-
         if expiry_epoch < bound_epoch {
             return Err(invalid_parameter(
                 "alias expiry epoch must be greater than or equal to bound epoch",
             ));
         }
-
         let manifest_label = manifest_hex(&digest);
-
         let mut record = state_transaction
             .world
             .pin_manifests
@@ -2825,7 +2643,6 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
                     format!("manifest {manifest_label} not registered").into(),
                 )
             })?;
-
         let canonical_proof = validate_manifest_alias_binding(
             &binding,
             &digest,
@@ -2833,14 +2650,12 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
             Some((bound_epoch, expiry_epoch)),
         )?;
         binding.proof = canonical_proof;
-
         if !matches!(record.status, PinStatus::Approved(_)) {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!("manifest {manifest_label} must be approved before binding an alias")
                     .into(),
             ));
         }
-
         let approved_epoch = match record.status {
             PinStatus::Approved(epoch) => epoch,
             _ => unreachable!("checked above"),
@@ -2858,14 +2673,12 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
                 retention_epoch = record.policy.retention_epoch,
             )));
         }
-
         ensure_alias_unique(
             &binding,
             &state_transaction.world.pin_manifests,
             &state_transaction.world.manifest_aliases,
             Some(&digest),
         )?;
-
         if let Some(existing) = &record.alias
             && ManifestAliasId::from(existing) != ManifestAliasId::from(&binding)
         {
@@ -2875,7 +2688,6 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
                 &digest,
             );
         }
-
         bind_alias_record(
             state_transaction,
             &binding,
@@ -2884,14 +2696,11 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
             bound_epoch,
             expiry_epoch,
         );
-
         record.alias = Some(binding);
         state_transaction.world.pin_manifests.insert(digest, record);
-
         Ok(())
     }
 }
-
 fn provider_credit_locked_custody(
     record: &ProviderCreditRecord,
 ) -> Result<Quantity, InstructionExecutionError> {
@@ -2904,7 +2713,6 @@ fn provider_credit_locked_custody(
         )
     })
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
     fn execute(
         self,
@@ -2914,20 +2722,17 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
         let mut record: CapacityDeclarationRecord = self.record;
         let provider_id = record.provider_id;
         let provider_hex = hex::encode(provider_id.as_bytes());
-
         let declaration =
             decode_capacity_declaration_payload(&record.declaration).map_err(|err| {
                 invalid_parameter(format!(
                     "invalid capacity declaration payload for provider {provider_hex}: {err}"
                 ))
             })?;
-
         declaration.validate().map_err(|err| {
             invalid_parameter(format!(
                 "capacity declaration validation failed for provider {provider_hex}: {err}"
             ))
         })?;
-
         let payload_provider = ProviderId::new(declaration.provider_id);
         if payload_provider != provider_id {
             return Err(invalid_parameter(format!(
@@ -2935,7 +2740,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
                 hex::encode(payload_provider.as_bytes())
             )));
         }
-
         if declaration.committed_capacity_gib != record.committed_capacity_gib {
             return Err(invalid_parameter(format!(
                 "capacity declaration committed capacity mismatch for provider {provider_hex}: \
@@ -2943,13 +2747,11 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
                 record.committed_capacity_gib, declaration.committed_capacity_gib
             )));
         }
-
         merge_declaration_metadata_into_record(
             provider_id,
             &mut record.metadata,
             &declaration.metadata,
         )?;
-
         let registered_owner = state_transaction
             .world
             .provider_owners
@@ -2973,14 +2775,12 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
             &provider_hex,
             state_transaction.block_unix_timestamp_ms(),
         )?;
-
         let verified_bond = super::sorafs_reserve::verified_provider_bond(
             state_transaction.world(),
             provider_id,
             &registered_owner,
             declaration.committed_capacity_gib,
         )?;
-
         let credit_record = state_transaction
             .world
             .provider_credit_ledger
@@ -3024,12 +2824,10 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
                 credit_record.bonded, credit_record.required_bond
             )));
         }
-
         state_transaction
             .world
             .capacity_declarations
             .insert(provider_id, record.clone());
-
         let mut ledger = state_transaction
             .world
             .capacity_fee_ledger
@@ -3042,16 +2840,13 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
         ledger.provider_id = provider_id;
         ledger.total_declared_gib = u128::from(declaration.committed_capacity_gib);
         ledger.last_updated_epoch = record.registered_epoch;
-
         state_transaction
             .world
             .capacity_fee_ledger
             .insert(provider_id, ledger);
-
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
     #[allow(clippy::too_many_lines)]
     fn execute(
@@ -3062,7 +2857,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         let record: CapacityTelemetryRecord = self.record;
         let provider_id = record.provider_id;
         let policy = &state_transaction.gov.sorafs_telemetry;
-
         let reject = |reason: &str| {
             #[cfg(feature = "telemetry")]
             {
@@ -3077,7 +2871,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 "capacity telemetry rejected: {reason}"
             )))
         };
-
         if policy.require_submitter {
             if let Some(overrides) = policy.per_provider_submitters.get(&provider_id) {
                 if !overrides
@@ -3094,11 +2887,9 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 return reject("unauthorised_submitter");
             }
         }
-
         if policy.require_nonce && record.nonce == 0 {
             return reject("missing_nonce");
         }
-
         let declaration_record = state_transaction
             .world
             .capacity_declarations
@@ -3121,7 +2912,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         {
             return reject("provider_owner_mismatch");
         }
-
         let mut ledger = state_transaction
             .world
             .capacity_fee_ledger
@@ -3132,13 +2922,11 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 ..Default::default()
             });
         ledger.provider_id = provider_id;
-
         if policy.reject_zero_capacity
             && (record.declared_gib == 0 || record.effective_gib == 0 || record.utilised_gib == 0)
         {
             return reject("zero_capacity_window");
         }
-
         let committed_capacity = declaration_record.committed_capacity_gib;
         if record.declared_gib > committed_capacity
             || record.effective_gib > committed_capacity
@@ -3146,11 +2934,9 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         {
             return reject("capacity_exceeds_commitment");
         }
-
         if record.effective_gib > record.declared_gib || record.utilised_gib > record.declared_gib {
             return reject("capacity_exceeds_declaration");
         }
-
         if record.window_end_epoch <= record.window_start_epoch {
             return reject("invalid_window_bounds");
         }
@@ -3160,7 +2946,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         else {
             return reject("invalid_window_bounds");
         };
-
         if record.nonce != 0 && ledger.last_nonce == record.nonce {
             if record.window_start_epoch == ledger.last_window_start_epoch
                 && record.window_end_epoch == ledger.last_window_end_epoch
@@ -3170,7 +2955,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
             }
             return reject("replayed_nonce");
         }
-
         if ledger.last_window_end_epoch > 0 {
             if record.window_start_epoch < ledger.last_window_end_epoch {
                 return reject("overlapping_window");
@@ -3188,7 +2972,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 return reject("window_gap_exceeded");
             }
         }
-
         let pricing_schedule = state_transaction.world.sorafs_pricing.get();
         let storage_class = storage_class_from_declaration_record(
             declaration_record,
@@ -3217,7 +3000,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         let expected_settlement = expected_storage
             .checked_add(&egress_fee)
             .map_err(|error| quantity_arithmetic_error("expected settlement", error))?;
-
         ledger
             .accrue(&CapacityAccrual {
                 declared_delta_gib: u128::from(record.declared_gib),
@@ -3264,7 +3046,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 .low_balance_threshold(&expected_settlement)
                 .map_err(|error| pricing_computation_error("low-balance threshold", error))?;
             credit_record.track_low_balance(&low_balance_threshold, record.window_end_epoch);
-
             let penalty_policy = &state_transaction.gov.sorafs_penalty;
             // Treat failure counters as authoritative even when challenge/window counters are
             // missing, so we don't suppress proof-failure penalties and alerts.
@@ -3288,11 +3069,9 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                     u128::from(penalty_policy.utilisation_floor_bps.min(10_000));
                 let uptime_floor = u32::from(penalty_policy.uptime_floor_bps.min(10_000));
                 let por_floor = u32::from(penalty_policy.por_success_floor_bps.min(10_000));
-
                 let utilisation_fail = utilisation_ratio_bps < utilisation_floor;
                 let uptime_fail = record.uptime_bps < uptime_floor;
                 let por_success_below_floor = record.por_success_bps < por_floor;
-
                 if proof_failure {
                     let previous_strikes = credit_record.under_delivery_strikes;
                     credit_record.under_delivery_strikes = penalty_policy.strike_threshold;
@@ -3331,7 +3110,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 } else {
                     credit_record.reset_strikes();
                 }
-
                 let strikes_met =
                     credit_record.under_delivery_strikes >= penalty_policy.strike_threshold;
                 let cooldown_secs = penalty_policy
@@ -3347,7 +3125,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 if let Some(alert) = proof_alert.as_mut() {
                     alert.cooldown_active = within_cooldown;
                 }
-
                 if strikes_met && !within_cooldown {
                     let calculated_penalty = round_xor_quantity_ratio(
                         &credit_record.bonded,
@@ -3363,7 +3140,6 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                     if let Some(alert) = proof_alert.as_mut() {
                         alert.penalty_applied = penalty_amount.clone();
                     }
-
                     if !penalty_amount.is_zero() {
                         credit_record
                             .apply_penalty(&penalty_amount, record.window_end_epoch)
@@ -3385,18 +3161,15 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                     }
                 }
             }
-
             state_transaction
                 .world
                 .provider_credit_ledger
                 .insert(provider_id, credit_record);
         }
-
         state_transaction
             .world
             .capacity_fee_ledger
             .insert(provider_id, ledger);
-
         if let Some(alert) = proof_alert {
             #[cfg(feature = "telemetry")]
             {
@@ -3408,11 +3181,9 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
                 .world
                 .emit_events(Some(SorafsGatewayEvent::ProofHealth(alert)));
         }
-
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
     fn execute(
         self,
@@ -3420,22 +3191,18 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         require_permission(state_transaction, authority, "CanFileSorafsCapacityDispute")?;
-
         let mut record: CapacityDisputeRecord = self.record;
-
         let dispute = decode_capacity_dispute_payload(&record.dispute_payload)
             .map_err(|err| invalid_parameter(format!("invalid capacity dispute payload: {err}")))?;
         dispute.validate().map_err(|err| {
             invalid_parameter(format!("capacity dispute validation failed: {err}"))
         })?;
-
         let dispute_id = CapacityDisputeId::new(*blake3_hash(&record.dispute_payload).as_bytes());
         if record.dispute_id != dispute_id {
             return Err(invalid_parameter(
                 "capacity dispute identifier mismatch with payload digest",
             ));
         }
-
         let provider_id = ProviderId::new(dispute.provider_id);
         if record.provider_id != provider_id {
             return Err(invalid_parameter(
@@ -3452,7 +3219,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
                 "capacity dispute replication order identifier mismatch",
             ));
         }
-
         if matches!(dispute.kind, CapacityDisputeKind::ReplicationShortfall)
             && dispute.replication_order_id.is_none()
         {
@@ -3460,7 +3226,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
                 "capacity dispute replication order identifier is required for replication shortfall",
             ));
         }
-
         if let Some(replication_order_id) = dispute.replication_order_id {
             let order_id = ReplicationOrderId::new(replication_order_id);
             if state_transaction
@@ -3474,7 +3239,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
                 ));
             }
         }
-
         record.kind = dispute.kind as u8;
         record.replication_order_id = dispute.replication_order_id;
         record.submitted_epoch = dispute.submitted_epoch;
@@ -3489,7 +3253,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
             size_bytes: dispute.evidence.size_bytes,
         };
         record.status = CapacityDisputeStatus::Pending;
-
         if state_transaction
             .world
             .capacity_declarations
@@ -3500,7 +3263,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
                 format!("capacity dispute received for unknown provider {provider_id:?}").into(),
             ));
         }
-
         if let Some(existing) = state_transaction
             .world
             .capacity_disputes
@@ -3519,7 +3281,6 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
             )?;
             return Ok(());
         }
-
         super::sorafs_reputation::append_capacity_dispute_opened(
             state_transaction,
             authority,
@@ -3529,11 +3290,9 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute {
             .world
             .capacity_disputes
             .insert(dispute_id, record);
-
         Ok(())
     }
 }
-
 fn capacity_dispute_immutable_fields_match(
     existing: &CapacityDisputeRecord,
     candidate: &CapacityDisputeRecord,
@@ -3551,7 +3310,6 @@ fn capacity_dispute_immutable_fields_match(
         && existing.evidence == candidate.evidence
         && existing.dispute_payload == candidate.dispute_payload
 }
-
 impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
     #[allow(clippy::too_many_lines)]
     fn execute(
@@ -3564,7 +3322,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
             authority,
             "CanIssueSorafsReplicationOrder",
         )?;
-
         let order_label = order_hex(&self.order_id);
         if self.deadline_epoch <= self.issued_epoch {
             return Err(invalid_parameter(format!(
@@ -3572,7 +3329,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 self.deadline_epoch, self.issued_epoch
             )));
         }
-
         if self.order_payload.is_empty()
             || self.order_payload.len() > MAX_REPLICATION_ORDER_PAYLOAD_BYTES
         {
@@ -3581,7 +3337,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 self.order_payload.len(),
             )));
         }
-
         if state_transaction
             .world
             .replication_orders
@@ -3605,7 +3360,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 .into(),
             ));
         }
-
         let order_payload = decode_from_bytes_with_limits::<ReplicationOrderV1>(
             &self.order_payload,
             REPLICATION_ORDER_DECODE_LIMITS,
@@ -3638,13 +3392,11 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 ))
             }
         })?;
-
         if order_payload.order_id != *self.order_id.as_bytes() {
             return Err(invalid_parameter(format!(
                 "replication order {order_label} payload uses mismatched identifier"
             )));
         }
-
         let manifest_digest = ManifestDigest::new(order_payload.manifest_digest);
         let manifest_label = manifest_hex(&manifest_digest);
         let manifest_record = state_transaction
@@ -3660,7 +3412,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                     .into(),
                 )
             })?;
-
         if !manifest_record.status.is_active() {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
@@ -3669,13 +3420,11 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 .into(),
             ));
         }
-
         if order_payload.manifest_cid.as_slice() != manifest_record.root_cid.as_bytes() {
             return Err(invalid_parameter(format!(
                 "replication order {order_label} manifest CID does not match content root registered for manifest {manifest_label}"
             )));
         }
-
         let canonical_profile = manifest_record.chunker.to_handle();
         if order_payload.chunking_profile != canonical_profile {
             return Err(invalid_parameter(format!(
@@ -3683,14 +3432,12 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 order_payload.chunking_profile
             )));
         }
-
         if order_payload.target_replicas < manifest_record.policy.min_replicas {
             return Err(invalid_parameter(format!(
                 "replication order {order_label} target replicas {} below manifest minimum {}",
                 order_payload.target_replicas, manifest_record.policy.min_replicas
             )));
         }
-
         for assignment in &order_payload.assignments {
             let provider = ProviderId::new(assignment.provider_id);
             let provider_owner = state_transaction
@@ -3722,7 +3469,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 )));
             }
         }
-
         let musubi_reference = if let Some(archive_id) = self.musubi_archive {
             let archive = state_transaction
                 .world
@@ -3795,7 +3541,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
         } else {
             None
         };
-
         let record = ReplicationOrderRecord {
             order_id: self.order_id,
             manifest_digest,
@@ -3809,7 +3554,6 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
             provider_completions: Vec::new(),
             status: ReplicationOrderStatus::Pending,
         };
-
         state_transaction
             .world
             .replication_orders
@@ -3820,16 +3564,13 @@ impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder {
                 .musubi_locations_by_replication_order
                 .insert(self.order_id, reference);
         }
-
         // Issuance deliberately stops at the immutable pre-location binding. It cannot observe a
         // finalized completion, mint a completed-row claim, read provider bytes, or request an
         // attestation. The daemon-owned finalized capture path performs those post-completion
         // operations under its exact NetworkId and storage-incarnation capabilities.
-
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::ReviseReplicationOrderAssignments {
     fn execute(
         self,
@@ -3854,7 +3595,6 @@ impl Execute for iroha_data_model::isi::sorafs::ReviseReplicationOrderAssignment
             )
             .into());
         }
-
         let mut record = state_transaction
             .world
             .replication_orders
@@ -3894,7 +3634,6 @@ impl Execute for iroha_data_model::isi::sorafs::ReviseReplicationOrderAssignment
                 .into(),
             ));
         }
-
         let mut canonical_order = validate_stored_replication_order(&record, &order_label)?;
         if canonical_order.assignments == self.assignments {
             return Err(invalid_parameter(format!(
@@ -3956,7 +3695,6 @@ impl Execute for iroha_data_model::isi::sorafs::ReviseReplicationOrderAssignment
         Ok(())
     }
 }
-
 pub(crate) fn validate_stored_replication_order(
     record: &ReplicationOrderRecord,
     order_label: &str,
@@ -4035,7 +3773,6 @@ pub(crate) fn validate_stored_replication_order(
             format!("replication order {order_label} has an inert Musubi archive purpose").into(),
         ));
     }
-
     let target_replicas = usize::from(canonical_payload.target_replicas);
     if record.provider_completions.len() > target_replicas {
         return Err(InstructionExecutionError::InvariantViolation(
@@ -4103,7 +3840,6 @@ pub(crate) fn validate_stored_replication_order(
     }
     Ok(canonical_payload)
 }
-
 fn provider_ingest_anchor_matches_committed_prefix(
     anchor: ProviderIngestFinalizedAnchorV1,
     state_transaction: &StateTransaction<'_, '_>,
@@ -4122,7 +3858,6 @@ fn provider_ingest_anchor_matches_committed_prefix(
         .get(index)
         .is_some_and(|hash| *hash.as_ref() == anchor.block_hash)
 }
-
 impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
     fn execute(
         self,
@@ -4146,7 +3881,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
             )
             .into());
         }
-
         let order_label = order_hex(&self.order_id);
         let mut record = state_transaction
             .world
@@ -4165,7 +3899,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
             ))
             .into());
         }
-
         if !canonical_order
             .assignments
             .iter()
@@ -4232,7 +3965,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
                 hex::encode(self.provider_id.as_bytes())
             )));
         }
-
         match record.status {
             ReplicationOrderStatus::Pending => {}
             ReplicationOrderStatus::Completed(epoch) => {
@@ -4249,7 +3981,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
                 ));
             }
         }
-
         if self.completion_epoch < record.issued_epoch {
             return Err(invalid_parameter(format!(
                 "completion_epoch {} must be >= issued_epoch {} for replication order {order_label}",
@@ -4262,7 +3993,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
                 self.completion_epoch, record.deadline_epoch
             )));
         }
-
         let manifest = state_transaction
             .world
             .pin_manifests
@@ -4289,7 +4019,6 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
                 .into(),
             ));
         }
-
         record
             .provider_completions
             .try_reserve(1)
@@ -4309,11 +4038,9 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
             .world
             .replication_orders
             .insert(self.order_id, record);
-
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
     fn execute(
         self,
@@ -4325,7 +4052,6 @@ impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
             authority,
             "CanIssueSorafsReplicationOrder",
         )?;
-
         let order_label = order_hex(&self.order_id);
         let mut record = state_transaction
             .world
@@ -4343,7 +4069,6 @@ impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
             .get(&self.order_id)
             .and_then(MusubiReplicationOrderLocationReferenceV1::active_location);
         validate_stored_replication_order(&record, &order_label)?;
-
         let manifest = state_transaction
             .world
             .pin_manifests
@@ -4362,7 +4087,6 @@ impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
                 .into(),
             ));
         }
-
         match record.status {
             ReplicationOrderStatus::Pending => {}
             ReplicationOrderStatus::Expired(epoch) if epoch == self.expiration_epoch => {
@@ -4380,21 +4104,18 @@ impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
                 ));
             }
         }
-
         if self.expiration_epoch <= record.deadline_epoch {
             return Err(invalid_parameter(format!(
                 "expiration_epoch {} must be greater than deadline_epoch {} for replication order {order_label}",
                 self.expiration_epoch, record.deadline_epoch
             )));
         }
-
         if let Some(location) = musubi_location {
             super::musubi::ensure_locations_may_be_invalidated(
                 &[location],
                 state_transaction.world(),
             )?;
         }
-
         record.expire(self.expiration_epoch);
         state_transaction
             .world
@@ -4406,7 +4127,6 @@ impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder {
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::SetPricingSchedule {
     fn execute(
         self,
@@ -4414,7 +4134,6 @@ impl Execute for iroha_data_model::isi::sorafs::SetPricingSchedule {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         require_permission(state_transaction, authority, "CanSetSorafsPricing")?;
-
         let schedule: PricingScheduleRecord = self.schedule;
         schedule.validate().map_err(|err| {
             invalid_parameter(format!("pricing schedule validation failed: {err}"))
@@ -4423,7 +4142,6 @@ impl Execute for iroha_data_model::isi::sorafs::SetPricingSchedule {
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::UpsertProviderCredit {
     fn execute(
         self,
@@ -4435,7 +4153,6 @@ impl Execute for iroha_data_model::isi::sorafs::UpsertProviderCredit {
             authority,
             "CanUpsertSorafsProviderCredit",
         )?;
-
         let record: ProviderCreditRecord = self.record;
         if record.provider_id == ProviderId::default() {
             return Err(invalid_parameter(
@@ -4493,7 +4210,6 @@ impl Execute for iroha_data_model::isi::sorafs::UpsertProviderCredit {
                 verified_bond.as_quantity()
             )));
         }
-
         state_transaction
             .world
             .provider_credit_ledger
@@ -4501,7 +4217,6 @@ impl Execute for iroha_data_model::isi::sorafs::UpsertProviderCredit {
         Ok(())
     }
 }
-
 const REPAIR_STATUS_STATE_KEY_V1: &str = "sorafs_repair_status_v1";
 const REPAIR_TASK_STATE_KEY_PREFIX_V1: &str = "sorafs_repair_task_v1_";
 const REPAIR_SOURCE_STATE_KEY_PREFIX_V1: &str = "sorafs_repair_source_v1_";
@@ -4532,7 +4247,6 @@ const REPAIR_PAYLOAD_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     REPAIR_PAYLOAD_MAX_DECODE_ALLOCATION_BYTES_V1,
     64,
 );
-
 #[derive(Clone, Debug, norito::NoritoSerialize, norito::NoritoDeserialize)]
 struct RepairSourceBindingV1 {
     source_identity: [u8; 32],
@@ -4540,7 +4254,6 @@ struct RepairSourceBindingV1 {
     ticket_id: String,
     report_digest: [u8; 32],
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
 struct RepairPersistedEventV1 {
     sequence: u64,
@@ -4548,25 +4261,21 @@ struct RepairPersistedEventV1 {
     event_index: u32,
     event: SorafsRepairLedgerEvent,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, norito::NoritoSerialize, norito::NoritoDeserialize)]
 struct RepairEventJournalHeadV1 {
     last_sequence: u64,
     last_target_block_height: u64,
     last_event_index: u32,
 }
-
 fn corrupt_repair_state(message: impl Into<String>) -> InstructionExecutionError {
     InstructionExecutionError::InvariantViolation(message.into().into())
 }
-
 fn repair_status_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| {
         StatePath::from_str(REPAIR_STATUS_STATE_KEY_V1).expect("static key is valid")
     })
 }
-
 fn repair_ticket_digest(ticket_id: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(REPAIR_TICKET_STATE_KEY_DOMAIN_V1);
@@ -4578,33 +4287,28 @@ fn repair_ticket_digest(ticket_id: &str) -> [u8; 32] {
     hasher.update(ticket_id.as_bytes());
     *hasher.finalize().as_bytes()
 }
-
 fn repair_digest_key(prefix: &str, digest: [u8; 32]) -> StatePath {
     StatePath::from_str(&format!("{prefix}{}", hex::encode(digest)))
         .expect("static prefix plus lowercase hex is a valid state key")
 }
-
 fn repair_task_key(ticket_id: &str) -> StatePath {
     repair_digest_key(
         REPAIR_TASK_STATE_KEY_PREFIX_V1,
         repair_ticket_digest(ticket_id),
     )
 }
-
 fn repair_source_key(source_identity: [u8; 32]) -> StatePath {
     repair_digest_key(
         REPAIR_SOURCE_STATE_KEY_PREFIX_V1,
         sorafs_repair_task_id_v1(source_identity),
     )
 }
-
 fn repair_event_key(sequence: u64) -> StatePath {
     StatePath::from_str(&format!(
         "{REPAIR_EVENT_STATE_KEY_PREFIX_V1}{sequence:016x}"
     ))
     .expect("static prefix plus fixed-width lowercase hex is a valid state key")
 }
-
 fn repair_event_journal_head_key() -> &'static StatePath {
     static KEY: OnceLock<StatePath> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -4612,7 +4316,6 @@ fn repair_event_journal_head_key() -> &'static StatePath {
             .expect("static repair event journal head key is valid")
     })
 }
-
 fn encode_repair_state<T: norito::core::NoritoSerialize>(
     value: &T,
     label: &str,
@@ -4623,8 +4326,16 @@ fn encode_repair_state<T: norito::core::NoritoSerialize>(
         )
     })
 }
-
 fn decode_repair_state<T>(bytes: &[u8], label: &str) -> Result<T, InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    decode_repair_state_measured(bytes, label).map(|(value, _)| value)
+}
+fn decode_repair_state_measured<T>(
+    bytes: &[u8],
+    label: &str,
+) -> Result<(T, usize), InstructionExecutionError>
 where
     for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
 {
@@ -4633,7 +4344,20 @@ where
             format!("{label} exceeds {REPAIR_STATE_MAX_BYTES_V1} bytes").into(),
         ));
     }
-    decode_canonical_with_limits::<T>(bytes, REPAIR_STATE_LIMITS_V1).map_err(|error| {
+    let limits = crate::smartcontracts::isi::query::singular_query_decode_limits(
+        bytes.len(),
+        REPAIR_STATE_LIMITS_V1,
+    )
+    .map_err(InstructionExecutionError::Query)?;
+    let (value, usage) = norito::core::with_decode_limits_measured(limits, || {
+        decode_canonical_with_limits::<T>(bytes, limits)
+    });
+    let value = value.map_err(|error| {
+        if crate::smartcontracts::isi::query::singular_query_limits_active()
+            && error.is_decode_resource_limit()
+        {
+            return InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit);
+        }
         if matches!(&error, norito::Error::NonCanonicalEncoding) {
             InstructionExecutionError::InvariantViolation(
                 format!("{label} is not exact canonical Norito").into(),
@@ -4643,9 +4367,49 @@ where
                 format!("failed to decode {label}: {error}").into(),
             )
         }
-    })
+    })?;
+    Ok((value, usage.total_allocated_bytes()))
 }
-
+fn decode_repair_state_for_current<T>(
+    bytes: &[u8],
+    label: &str,
+    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
+) -> Result<T, InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    if bytes.len() > REPAIR_STATE_MAX_BYTES_V1 {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!("{label} exceeds {REPAIR_STATE_MAX_BYTES_V1} bytes").into(),
+        ));
+    }
+    let limits = current
+        .decode_limits(bytes.len(), REPAIR_STATE_LIMITS_V1)
+        .map_err(InstructionExecutionError::Query)?;
+    let (value, usage) = norito::core::with_decode_limits_measured(limits, || {
+        decode_canonical_with_limits::<T>(bytes, limits)
+    });
+    let value = value.map_err(|error| {
+        if crate::smartcontracts::isi::query::singular_query_limits_active()
+            && error.is_decode_resource_limit()
+        {
+            return InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit);
+        }
+        if matches!(&error, norito::Error::NonCanonicalEncoding) {
+            InstructionExecutionError::InvariantViolation(
+                format!("{label} is not exact canonical Norito").into(),
+            )
+        } else {
+            InstructionExecutionError::InvariantViolation(
+                format!("failed to decode {label}: {error}").into(),
+            )
+        }
+    })?;
+    current
+        .add_nested(usage.total_allocated_bytes())
+        .map_err(InstructionExecutionError::Query)?;
+    Ok(value)
+}
 fn decode_repair_payload<T>(bytes: &[u8], label: &str) -> Result<T, InstructionExecutionError>
 where
     for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
@@ -4664,7 +4428,6 @@ where
         }
     })
 }
-
 fn decode_stored_repair_payload<T>(
     bytes: &[u8],
     label: &str,
@@ -4693,7 +4456,50 @@ where
         }
     })
 }
-
+fn decode_stored_repair_payload_for_current<T>(
+    bytes: &[u8],
+    label: &str,
+    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
+) -> Result<T, InstructionExecutionError>
+where
+    for<'de> T: norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
+{
+    if bytes.is_empty() || bytes.len() > REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1 {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "{label} payload length {} is outside 1..={REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1}",
+                bytes.len()
+            )
+            .into(),
+        ));
+    }
+    let limits = current
+        .decode_limits(bytes.len(), REPAIR_PAYLOAD_LIMITS_V1)
+        .map_err(InstructionExecutionError::Query)?;
+    let (value, usage) = norito::core::with_decode_limits_measured(limits, || {
+        decode_canonical_with_limits::<T>(bytes, limits)
+    });
+    let value = value.map_err(|error| {
+        if crate::smartcontracts::isi::query::singular_query_limits_active()
+            && error.is_decode_resource_limit()
+        {
+            return InstructionExecutionError::Query(QueryExecutionFail::CapacityLimit);
+        }
+        if matches!(&error, norito::Error::NonCanonicalEncoding) {
+            InstructionExecutionError::InvariantViolation(
+                format!("{label} is not exact canonical Norito").into(),
+            )
+        } else {
+            InstructionExecutionError::InvariantViolation(
+                format!("failed to decode {label}: {error}").into(),
+            )
+        }
+    })?;
+    current
+        .add_nested(usage.total_allocated_bytes())
+        .map_err(InstructionExecutionError::Query)?;
+    Ok(value)
+}
 fn repair_block_time_ms(
     state_transaction: &StateTransaction<'_, '_>,
 ) -> Result<u64, InstructionExecutionError> {
@@ -4705,7 +4511,6 @@ fn repair_block_time_ms(
     }
     Ok(now)
 }
-
 fn has_repair_worker_permission(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
@@ -4726,7 +4531,6 @@ fn has_repair_worker_permission(
             .filter_map(|role_id| state_transaction.world.roles.get(role_id))
             .any(|role| role.permissions().any(|permission| permission == &required))
 }
-
 fn validate_repair_idempotency_key(key: &str) -> Result<(), InstructionExecutionError> {
     if key.is_empty()
         || key != key.trim()
@@ -4739,7 +4543,6 @@ fn validate_repair_idempotency_key(key: &str) -> Result<(), InstructionExecution
     }
     Ok(())
 }
-
 fn validate_repair_appeal_reason(reason: &str) -> Result<(), InstructionExecutionError> {
     if reason.is_empty()
         || reason != reason.trim()
@@ -4752,7 +4555,6 @@ fn validate_repair_appeal_reason(reason: &str) -> Result<(), InstructionExecutio
     }
     Ok(())
 }
-
 fn validate_repair_lease_duration(duration_ms: u64) -> Result<(), InstructionExecutionError> {
     if !(REPAIR_LEDGER_MIN_LEASE_MS_V1..=REPAIR_LEDGER_MAX_LEASE_MS_V1).contains(&duration_ms) {
         return Err(invalid_parameter(format!(
@@ -4761,7 +4563,6 @@ fn validate_repair_lease_duration(duration_ms: u64) -> Result<(), InstructionExe
     }
     Ok(())
 }
-
 fn checked_repair_inc(value: u64, label: &str) -> Result<u64, InstructionExecutionError> {
     value.checked_add(1).ok_or_else(|| {
         InstructionExecutionError::InvariantViolation(
@@ -4769,7 +4570,6 @@ fn checked_repair_inc(value: u64, label: &str) -> Result<u64, InstructionExecuti
         )
     })
 }
-
 fn read_repair_source_binding(
     world: &impl crate::state::WorldReadOnly,
     source_identity: [u8; 32],
@@ -4786,9 +4586,7 @@ fn read_repair_source_binding(
         || binding.source_identity == [0; 32]
         || binding.task_id != task_id
         || binding.report_digest == [0; 32]
-        || RepairTicketId(binding.ticket_id.clone())
-            .validate()
-            .is_err()
+        || !RepairTicketId::is_valid_str(&binding.ticket_id)
     {
         return Err(InstructionExecutionError::InvariantViolation(
             "stored repair source binding is inconsistent".into(),
@@ -4796,7 +4594,32 @@ fn read_repair_source_binding(
     }
     Ok(Some(binding))
 }
-
+fn read_repair_source_binding_for_current(
+    world: &impl crate::state::WorldReadOnly,
+    source_identity: [u8; 32],
+    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
+) -> Result<Option<RepairSourceBindingV1>, InstructionExecutionError> {
+    let Some(bytes) = world
+        .smart_contract_state()
+        .get(&repair_source_key(source_identity))
+    else {
+        return Ok(None);
+    };
+    let binding: RepairSourceBindingV1 =
+        decode_repair_state_for_current(bytes, "repair source binding", current)?;
+    let task_id = sorafs_repair_task_id_v1(binding.source_identity);
+    if binding.source_identity != source_identity
+        || binding.source_identity == [0; 32]
+        || binding.task_id != task_id
+        || binding.report_digest == [0; 32]
+        || !RepairTicketId::is_valid_str(&binding.ticket_id)
+    {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "stored repair source binding is inconsistent".into(),
+        ));
+    }
+    Ok(Some(binding))
+}
 fn read_repair_status(
     world: &impl crate::state::WorldReadOnly,
 ) -> Result<Option<RepairLedgerStatusV1>, InstructionExecutionError> {
@@ -4822,7 +4645,6 @@ fn read_repair_status(
     }
     Ok(Some(status))
 }
-
 fn repair_namespace_has_key(
     world: &impl crate::state::WorldReadOnly,
     prefix: &str,
@@ -4838,7 +4660,6 @@ fn repair_namespace_has_key(
         .next()
         .is_some_and(|(key, _)| key.to_string().starts_with(prefix)))
 }
-
 fn read_repair_status_or_prove_empty(
     world: &impl crate::state::WorldReadOnly,
 ) -> Result<RepairLedgerStatusV1, InstructionExecutionError> {
@@ -4859,13 +4680,19 @@ fn read_repair_status_or_prove_empty(
     }
     Ok(RepairLedgerStatusV1::default())
 }
-
 fn validate_repair_task_record(
     task: &RepairLedgerTaskV1,
     ticket_id: &str,
+    task_allocation: usize,
 ) -> Result<(), InstructionExecutionError> {
-    let report: RepairReportV1 =
-        decode_stored_repair_payload(&task.canonical_report, "stored repair report")?;
+    let mut report_current =
+        crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(task_allocation)
+            .map_err(InstructionExecutionError::Query)?;
+    let report: RepairReportV1 = decode_stored_repair_payload_for_current(
+        &task.canonical_report,
+        "stored repair report",
+        &mut report_current,
+    )?;
     report.validate().map_err(|error| {
         InstructionExecutionError::InvariantViolation(
             format!("stored repair report is invalid: {error}").into(),
@@ -4892,9 +4719,11 @@ fn validate_repair_task_record(
             "stored repair task metadata is inconsistent".into(),
         ));
     }
-    let mut receipt_keys = BTreeSet::new();
+    let report_submitted_at_unix = report.submitted_at_unix;
+    drop(report);
+    drop(report_current);
     let mut last_revision = 1_u64;
-    for receipt in &task.action_receipts {
+    for (index, receipt) in task.action_receipts.iter().enumerate() {
         let expected = last_revision.checked_add(1).ok_or_else(|| {
             InstructionExecutionError::InvariantViolation(
                 "stored repair receipt revision overflow".into(),
@@ -4902,7 +4731,9 @@ fn validate_repair_task_record(
         })?;
         if receipt.idempotency_digest == [0; 32]
             || receipt.action_digest == [0; 32]
-            || !receipt_keys.insert(receipt.idempotency_digest)
+            || task.action_receipts[..index]
+                .iter()
+                .any(|prior| prior.idempotency_digest == receipt.idempotency_digest)
             || receipt.resulting_revision != expected
         {
             return Err(InstructionExecutionError::InvariantViolation(
@@ -4982,8 +4813,14 @@ fn validate_repair_task_record(
         }
     }
     if let Some(slash) = &task.slash {
-        let proposal: RepairSlashProposalV1 =
-            decode_repair_state(&slash.canonical_proposal, "stored repair slash proposal")?;
+        let mut proposal_current =
+            crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(task_allocation)
+                .map_err(InstructionExecutionError::Query)?;
+        let proposal: RepairSlashProposalV1 = decode_repair_state_for_current(
+            &slash.canonical_proposal,
+            "stored repair slash proposal",
+            &mut proposal_current,
+        )?;
         proposal.validate().map_err(|error| {
             InstructionExecutionError::InvariantViolation(
                 format!("stored repair slash proposal is invalid: {error}").into(),
@@ -4994,7 +4831,7 @@ fn validate_repair_task_record(
             || proposal.manifest_digest != task.manifest_digest
             || proposal.auditor_account != task.submitted_by.to_string()
             || proposal.approval.is_some()
-            || proposal.submitted_at_unix < report.submitted_at_unix
+            || proposal.submitted_at_unix < report_submitted_at_unix
             || proposal.submitted_at_unix > slash.submitted_at_unix_ms / 1_000
         {
             return Err(InstructionExecutionError::InvariantViolation(
@@ -5014,27 +4851,43 @@ fn validate_repair_task_record(
     }
     Ok(())
 }
-
 fn read_repair_task(
     world: &impl crate::state::WorldReadOnly,
     ticket_id: &str,
 ) -> Result<Option<RepairLedgerTaskV1>, InstructionExecutionError> {
-    RepairTicketId(ticket_id.to_owned())
-        .validate()
-        .map_err(|error| invalid_parameter(format!("invalid repair ticket id: {error}")))?;
+    let mut current = crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(0)
+        .map_err(InstructionExecutionError::Query)?;
+    read_repair_task_for_current(world, ticket_id, &mut current)
+}
+fn read_repair_task_for_current(
+    world: &impl crate::state::WorldReadOnly,
+    ticket_id: &str,
+    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
+) -> Result<Option<RepairLedgerTaskV1>, InstructionExecutionError> {
+    if !RepairTicketId::is_valid_str(ticket_id) {
+        return Err(invalid_parameter("invalid repair ticket id"));
+    }
     let Some(bytes) = world
         .smart_contract_state()
         .get(&repair_task_key(ticket_id))
     else {
         return Ok(None);
     };
-    let task: RepairLedgerTaskV1 = decode_repair_state(bytes, "repair task")?;
-    validate_repair_task_record(&task, ticket_id)?;
-    let binding = read_repair_source_binding(world, task.source_identity)?.ok_or_else(|| {
-        InstructionExecutionError::InvariantViolation(
-            "stored repair task is missing its source binding".into(),
+    let task: RepairLedgerTaskV1 = decode_repair_state_for_current(bytes, "repair task", current)?;
+    let resident_task_allocation = current.resident_bytes();
+    validate_repair_task_record(&task, ticket_id, resident_task_allocation)?;
+    let mut binding_current =
+        crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(
+            resident_task_allocation,
         )
-    })?;
+        .map_err(InstructionExecutionError::Query)?;
+    let binding =
+        read_repair_source_binding_for_current(world, task.source_identity, &mut binding_current)?
+            .ok_or_else(|| {
+                InstructionExecutionError::InvariantViolation(
+                    "stored repair task is missing its source binding".into(),
+                )
+            })?;
     if binding.task_id != task.task_id
         || binding.ticket_id != task.ticket_id
         || binding.report_digest != *blake3_hash(&task.canonical_report).as_bytes()
@@ -5045,7 +4898,6 @@ fn read_repair_task(
     }
     Ok(Some(task))
 }
-
 fn validate_repair_persisted_event(
     record: &RepairPersistedEventV1,
     expected_sequence: u64,
@@ -5068,7 +4920,7 @@ fn validate_repair_persisted_event(
         || event.manifest_digest.as_bytes() == &[0; 32]
         || event.revision < revision_floor
         || event.occurred_at_unix_ms == 0
-        || RepairTicketId(event.ticket_id.clone()).validate().is_err()
+        || !RepairTicketId::is_valid_str(&event.ticket_id)
         || (event.kind == SorafsRepairLedgerEventKind::TaskSubmitted && event.revision != 1)
     {
         return Err(corrupt_repair_state(
@@ -5077,7 +4929,6 @@ fn validate_repair_persisted_event(
     }
     Ok(())
 }
-
 fn validate_repair_event_successor(
     previous: Option<&RepairPersistedEventV1>,
     current: &RepairPersistedEventV1,
@@ -5121,11 +4972,60 @@ fn validate_repair_event_successor(
         )),
     }
 }
-
+fn validate_repair_event_successor_position(
+    previous: Option<RepairQueryEventPosition>,
+    current: &RepairPersistedEventV1,
+) -> Result<(), InstructionExecutionError> {
+    let Some(previous) = previous else {
+        if current.sequence != 1
+            || current.event_index != 0
+            || current.event.kind != SorafsRepairLedgerEventKind::TaskSubmitted
+            || current.event.revision != 1
+        {
+            return Err(corrupt_repair_state(
+                "repair event journal does not begin with task submission at sequence one and block index zero",
+            ));
+        }
+        return Ok(());
+    };
+    if previous
+        .sequence
+        .checked_add(1)
+        .is_none_or(|next| current.sequence != next)
+    {
+        return Err(corrupt_repair_state(
+            "repair event journal sequence is not contiguous",
+        ));
+    }
+    match previous
+        .target_block_height
+        .cmp(&current.target_block_height)
+    {
+        core::cmp::Ordering::Less if current.event_index == 0 => Ok(()),
+        core::cmp::Ordering::Equal
+            if previous
+                .event_index
+                .checked_add(1)
+                .is_some_and(|next| current.event_index == next) =>
+        {
+            Ok(())
+        }
+        _ => Err(corrupt_repair_state(
+            "repair event journal block height/index ordering is invalid",
+        )),
+    }
+}
 fn read_repair_persisted_event(
     world: &impl crate::state::WorldReadOnly,
     sequence: u64,
 ) -> Result<Option<RepairPersistedEventV1>, InstructionExecutionError> {
+    read_repair_persisted_event_measured(world, sequence)
+        .map(|record| record.map(|(record, _)| record))
+}
+fn read_repair_persisted_event_measured(
+    world: &impl crate::state::WorldReadOnly,
+    sequence: u64,
+) -> Result<Option<(RepairPersistedEventV1, usize)>, InstructionExecutionError> {
     if sequence == 0 {
         return Err(corrupt_repair_state(
             "repair event sequence zero cannot be read",
@@ -5137,11 +5037,11 @@ fn read_repair_persisted_event(
     else {
         return Ok(None);
     };
-    let record: RepairPersistedEventV1 = decode_repair_state(bytes, "repair committed event")?;
+    let (record, allocation): (RepairPersistedEventV1, usize) =
+        decode_repair_state_measured(bytes, "repair committed event")?;
     validate_repair_persisted_event(&record, sequence)?;
-    Ok(Some(record))
+    Ok(Some((record, allocation)))
 }
-
 fn read_repair_event_journal_head(
     world: &impl crate::state::WorldReadOnly,
 ) -> Result<Option<RepairEventJournalHeadV1>, InstructionExecutionError> {
@@ -5157,6 +5057,18 @@ fn read_repair_event_journal_head(
             "stored repair event journal head is invalid",
         ));
     }
+    let predecessor = if head.last_sequence == 1 {
+        None
+    } else {
+        let predecessor_sequence = head.last_sequence - 1;
+        let predecessor =
+            read_repair_persisted_event(world, predecessor_sequence)?.ok_or_else(|| {
+                corrupt_repair_state(format!(
+                    "repair event journal is missing terminal predecessor sequence {predecessor_sequence}"
+                ))
+            })?;
+        Some(RepairQueryEventPosition::from(&predecessor))
+    };
     let record = read_repair_persisted_event(world, head.last_sequence)?.ok_or_else(|| {
         corrupt_repair_state("repair event journal head references a missing event")
     })?;
@@ -5167,22 +5079,9 @@ fn read_repair_event_journal_head(
             "repair event journal head does not match its terminal event",
         ));
     }
-    let predecessor = if head.last_sequence == 1 {
-        None
-    } else {
-        let predecessor_sequence = head.last_sequence - 1;
-        Some(
-            read_repair_persisted_event(world, predecessor_sequence)?.ok_or_else(|| {
-                corrupt_repair_state(format!(
-                    "repair event journal is missing terminal predecessor sequence {predecessor_sequence}"
-                ))
-            })?,
-        )
-    };
-    validate_repair_event_successor(predecessor.as_ref(), &record)?;
+    validate_repair_event_successor_position(predecessor, &record)?;
     Ok(Some(head))
 }
-
 fn ensure_no_repair_event_after_head(
     world: &impl crate::state::WorldReadOnly,
     head: Option<RepairEventJournalHeadV1>,
@@ -5233,22 +5132,31 @@ fn ensure_no_repair_event_after_head(
     }
     Ok(())
 }
-
 fn validate_repair_event_task_binding(
     world: &impl crate::state::WorldReadOnly,
     record: &RepairPersistedEventV1,
+) -> Result<usize, InstructionExecutionError> {
+    let mut current = crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(0)
+        .map_err(InstructionExecutionError::Query)?;
+    validate_repair_event_task_binding_for_current(world, record, &mut current)
+}
+fn validate_repair_event_task_binding_for_current(
+    world: &impl crate::state::WorldReadOnly,
+    record: &RepairPersistedEventV1,
+    current: &mut crate::smartcontracts::isi::query::SingularQueryCurrentAllocation,
 ) -> Result<usize, InstructionExecutionError> {
     let event = &record.event;
     let task_state_bytes = world
         .smart_contract_state()
         .get(&repair_task_key(&event.ticket_id))
         .map_or(0, Vec::len);
-    let task = read_repair_task(world, &event.ticket_id)?.ok_or_else(|| {
-        corrupt_repair_state(format!(
-            "repair event sequence {} references a missing task",
-            record.sequence
-        ))
-    })?;
+    let task =
+        read_repair_task_for_current(world, &event.ticket_id, current)?.ok_or_else(|| {
+            corrupt_repair_state(format!(
+                "repair event sequence {} references a missing task",
+                record.sequence
+            ))
+        })?;
     let source_state_bytes = world
         .smart_contract_state()
         .get(&repair_source_key(task.source_identity))
@@ -5377,7 +5285,6 @@ fn validate_repair_event_task_binding(
     }
     Ok(inspected_state_bytes)
 }
-
 fn validate_repair_event_current_transition(
     task: &RepairLedgerTaskV1,
     event: &SorafsRepairLedgerEvent,
@@ -5455,7 +5362,6 @@ fn validate_repair_event_current_transition(
     }
     Ok(())
 }
-
 fn append_repair_event_journal(
     state_transaction: &mut StateTransaction<'_, '_>,
     task: &RepairLedgerTaskV1,
@@ -5562,7 +5468,6 @@ fn append_repair_event_journal(
         .insert(repair_event_journal_head_key().clone(), encoded_head);
     Ok(())
 }
-
 fn repair_action_digest<T: norito::core::NoritoSerialize>(
     authority: &AccountId,
     action: &T,
@@ -5575,7 +5480,6 @@ fn repair_action_digest<T: norito::core::NoritoSerialize>(
     sorafs_repair_action_digest_v1(authority, action)
         .map_err(|error| invalid_parameter(format!("failed to encode repair action: {error}")))
 }
-
 fn repair_action_is_replay(
     task: &RepairLedgerTaskV1,
     idempotency_digest: [u8; 32],
@@ -5595,7 +5499,6 @@ fn repair_action_is_replay(
         "repair idempotency key was already used for a different action",
     ))
 }
-
 fn append_repair_receipt(
     task: &mut RepairLedgerTaskV1,
     idempotency_digest: [u8; 32],
@@ -5619,7 +5522,6 @@ fn append_repair_receipt(
     task.updated_at_unix_ms = now;
     Ok(())
 }
-
 fn ensure_repair_receipt_capacity(
     task: &RepairLedgerTaskV1,
     reserved_after: usize,
@@ -5642,7 +5544,6 @@ fn ensure_repair_receipt_capacity(
     }
     Ok(())
 }
-
 fn repair_active_lease<'a>(
     task: &'a RepairLedgerTaskV1,
     authority: &AccountId,
@@ -5666,7 +5567,6 @@ fn repair_active_lease<'a>(
     }
     Ok(lease)
 }
-
 fn emit_repair_ledger_event(
     state_transaction: &mut StateTransaction<'_, '_>,
     task: &RepairLedgerTaskV1,
@@ -5690,7 +5590,6 @@ fn emit_repair_ledger_event(
         .emit_events(Some(SorafsGatewayEvent::RepairLedger(event)));
     Ok(())
 }
-
 impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairTask {
     fn execute(
         self,
@@ -5784,7 +5683,7 @@ impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairTask {
             action_receipts: Vec::new(),
             updated_at_unix_ms: now,
         };
-        validate_repair_task_record(&task, &task.ticket_id)?;
+        validate_repair_task_record(&task, &task.ticket_id, 0)?;
         let binding = RepairSourceBindingV1 {
             source_identity: task.source_identity,
             task_id,
@@ -5824,7 +5723,6 @@ impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairTask {
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::ApplySorafsRepairTaskAction {
     #[allow(clippy::too_many_lines)]
     fn execute(
@@ -5833,10 +5731,9 @@ impl Execute for iroha_data_model::isi::sorafs::ApplySorafsRepairTaskAction {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
         use iroha_data_model::isi::sorafs::SorafsRepairTaskActionV1;
-
-        RepairTicketId(self.ticket_id.clone())
-            .validate()
-            .map_err(|error| invalid_parameter(format!("invalid repair ticket id: {error}")))?;
+        if !RepairTicketId::is_valid_str(&self.ticket_id) {
+            return Err(invalid_parameter("invalid repair ticket id"));
+        }
         validate_repair_idempotency_key(self.action.idempotency_key())?;
         let now = repair_block_time_ms(state_transaction)?;
         let action_digest = repair_action_digest(authority, &self)?;
@@ -6045,7 +5942,7 @@ impl Execute for iroha_data_model::isi::sorafs::ApplySorafsRepairTaskAction {
         };
         append_repair_receipt(&mut task, idempotency_digest, action_digest, now)?;
         status.updated_at_unix_ms = now;
-        validate_repair_task_record(&task, &task.ticket_id)?;
+        validate_repair_task_record(&task, &task.ticket_id, 0)?;
         let encoded_task = encode_repair_state(&task, "repair task")?;
         let encoded_status = encode_repair_state(&status, "repair ledger status")?;
         state_transaction
@@ -6060,16 +5957,15 @@ impl Execute for iroha_data_model::isi::sorafs::ApplySorafsRepairTaskAction {
         Ok(())
     }
 }
-
 impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairAppeal {
     fn execute(
         self,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        RepairTicketId(self.ticket_id.clone())
-            .validate()
-            .map_err(|error| invalid_parameter(format!("invalid repair ticket id: {error}")))?;
+        if !RepairTicketId::is_valid_str(&self.ticket_id) {
+            return Err(invalid_parameter("invalid repair ticket id"));
+        }
         validate_repair_idempotency_key(&self.idempotency_key)?;
         validate_repair_appeal_reason(&self.reason)?;
         if self.evidence_digest == [0; 32] {
@@ -6147,7 +6043,7 @@ impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairAppeal {
         }
         status.appeals = checked_repair_inc(status.appeals, "appeal")?;
         status.updated_at_unix_ms = now;
-        validate_repair_task_record(&task, &task.ticket_id)?;
+        validate_repair_task_record(&task, &task.ticket_id, 0)?;
         let encoded_task = encode_repair_state(&task, "repair task")?;
         let encoded_status = encode_repair_state(&status, "repair ledger status")?;
         state_transaction
@@ -6168,11 +6064,12 @@ impl Execute for iroha_data_model::isi::sorafs::SubmitSorafsRepairAppeal {
         Ok(())
     }
 }
-
 fn repair_query_failure(error: InstructionExecutionError) -> QueryExecutionFail {
-    QueryExecutionFail::Conversion(error.to_string())
+    match error {
+        InstructionExecutionError::Query(error) => error,
+        error => QueryExecutionFail::Conversion(error.to_string()),
+    }
 }
-
 fn checked_repair_query_limit(limit: u32) -> Result<usize, QueryExecutionFail> {
     if !(1..=REPAIR_QUERY_MAX_ITEMS_V1).contains(&limit) {
         return Err(QueryExecutionFail::Conversion(format!(
@@ -6183,7 +6080,6 @@ fn checked_repair_query_limit(limit: u32) -> Result<usize, QueryExecutionFail> {
         QueryExecutionFail::Conversion("SoraFS repair query limit conversion failed".to_owned())
     })
 }
-
 fn charge_repair_query_state_bytes(
     total: &mut usize,
     additional: usize,
@@ -6200,7 +6096,6 @@ fn charge_repair_query_state_bytes(
     }
     Ok(())
 }
-
 fn charge_repair_query_inspected_records(
     total: &mut usize,
     additional: usize,
@@ -6217,17 +6112,15 @@ fn charge_repair_query_inspected_records(
     }
     Ok(())
 }
-
 fn ensure_repair_query_encoded_budget<T: norito::core::NoritoSerialize>(
     value: &T,
     maximum: usize,
     label: &str,
 ) -> Result<(), QueryExecutionFail> {
-    let encoded_len = norito::encode_canonical(value)
-        .map_err(|error| {
-            QueryExecutionFail::Conversion(format!("failed to encode {label}: {error}"))
-        })?
-        .len();
+    let maximum = crate::smartcontracts::isi::query::singular_query_frame_limit(maximum);
+    let encoded_len = norito::core::encoded_frame_len(value).map_err(|error| {
+        QueryExecutionFail::Conversion(format!("failed to size {label}: {error}"))
+    })?;
     if encoded_len > maximum {
         return Err(QueryExecutionFail::Conversion(format!(
             "{label} encodes to {encoded_len} bytes, above {maximum}"
@@ -6235,7 +6128,6 @@ fn ensure_repair_query_encoded_budget<T: norito::core::NoritoSerialize>(
     }
     Ok(())
 }
-
 fn resolve_pin_manifest_finalized_cursor(
     state_ro: &impl crate::state::StateReadOnly,
 ) -> Result<PinManifestFinalizedCursorV1, QueryExecutionFail> {
@@ -6260,11 +6152,12 @@ fn resolve_pin_manifest_finalized_cursor(
     }
     Ok(PinManifestFinalizedCursorV1 { height, block_hash })
 }
-
 fn pin_query_failure(error: InstructionExecutionError) -> QueryExecutionFail {
-    QueryExecutionFail::Conversion(error.to_string())
+    match error {
+        InstructionExecutionError::Query(error) => error,
+        error => QueryExecutionFail::Conversion(error.to_string()),
+    }
 }
-
 fn pin_status_kind_label(status: PinStatusKindV1) -> &'static str {
     match status {
         PinStatusKindV1::Pending => "pending",
@@ -6272,7 +6165,6 @@ fn pin_status_kind_label(status: PinStatusKindV1) -> &'static str {
         PinStatusKindV1::Retired => "retired",
     }
 }
-
 fn parse_pin_status_index_digest(
     key: &StatePath,
     expected_status: PinStatusKindV1,
@@ -6304,7 +6196,6 @@ fn parse_pin_status_index_digest(
     }
     Ok(ManifestDigest::new(digest))
 }
-
 fn validate_pin_status_index_marker(
     world: &impl crate::state::WorldReadOnly,
     digest: &ManifestDigest,
@@ -6326,7 +6217,22 @@ fn validate_pin_status_index_marker(
     }
     Ok(())
 }
-
+fn bounded_pin_manifest_summary(
+    record: &PinManifestRecord,
+) -> Result<PinManifestSummaryV1, QueryExecutionFail> {
+    crate::smartcontracts::isi::query::own_singular_query_struct::<PinManifestSummaryV1, 7>(
+        [
+            &record.digest,
+            &record.submitted_by,
+            &record.submitted_epoch,
+            &record.content_length,
+            &record.policy.retention_epoch,
+            &record.status,
+            &record.successor_of,
+        ],
+        || PinManifestSummaryV1::from(record),
+    )
+}
 fn finalize_pin_manifest_page(
     finalized_cursor: PinManifestFinalizedCursorV1,
     charged_usage: PinResourceUsage,
@@ -6334,6 +6240,8 @@ fn finalize_pin_manifest_page(
     mut has_more: bool,
     maximum_bytes: usize,
 ) -> Result<PinManifestPageV1, QueryExecutionFail> {
+    let maximum_bytes =
+        crate::smartcontracts::isi::query::singular_query_frame_limit(maximum_bytes);
     loop {
         let next_after_digest = has_more
             .then(|| manifests.last().map(|entry| entry.digest))
@@ -6345,13 +6253,11 @@ fn finalize_pin_manifest_page(
             has_more,
             next_after_digest,
         };
-        let encoded_len = norito::encode_canonical(&page)
-            .map_err(|error| {
-                QueryExecutionFail::Conversion(format!(
-                    "failed to encode finalized pin-manifest page: {error}"
-                ))
-            })?
-            .len();
+        let encoded_len = norito::core::encoded_frame_len(&page).map_err(|error| {
+            QueryExecutionFail::Conversion(format!(
+                "failed to size finalized pin-manifest page: {error}"
+            ))
+        })?;
         if encoded_len <= maximum_bytes {
             if page.has_more && page.next_after_digest.is_none() {
                 return Err(QueryExecutionFail::Conversion(
@@ -6369,7 +6275,6 @@ fn finalize_pin_manifest_page(
         has_more = true;
     }
 }
-
 fn query_pin_manifest_page(
     query: &FindSorafsPinManifests,
     state_ro: &impl crate::state::StateReadOnly,
@@ -6395,7 +6300,6 @@ fn query_pin_manifest_page(
             "pin-manifest page cursor must be non-zero".to_owned(),
         ));
     }
-
     let world = state_ro.world();
     let charged_usage = match read_pin_usage(world, pin_global_usage_key(), "global resource usage")
         .map_err(pin_query_failure)?
@@ -6409,9 +6313,8 @@ fn query_pin_manifest_page(
         None => PinResourceUsage::default(),
     };
     let limit = usize::try_from(query.limit).expect("u32 page limit fits usize");
-    let mut manifests = Vec::with_capacity(limit);
+    let mut manifests = crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(limit)?;
     let mut has_more = false;
-
     if let Some(status) = query.status {
         let prefix =
             pin_status_index_prefix(pin_status_kind_label(status)).map_err(pin_query_failure)?;
@@ -6456,7 +6359,7 @@ fn query_pin_manifest_page(
                 has_more = true;
                 break;
             }
-            manifests.push(PinManifestSummaryV1::from(record));
+            manifests.try_push(bounded_pin_manifest_summary(record)?)?;
         }
     } else {
         let mut visit = |digest: &ManifestDigest,
@@ -6476,7 +6379,7 @@ fn query_pin_manifest_page(
                 has_more = true;
                 return Ok(false);
             }
-            manifests.push(PinManifestSummaryV1::from(record));
+            manifests.try_push(bounded_pin_manifest_summary(record)?)?;
             Ok(true)
         };
         if let Some(after) = query.after_digest {
@@ -6494,16 +6397,14 @@ fn query_pin_manifest_page(
             }
         }
     }
-
     finalize_pin_manifest_page(
         finalized_cursor,
         charged_usage,
-        manifests,
+        manifests.into_vec()?,
         has_more,
         usize::try_from(query.max_bytes).expect("u32 byte limit fits usize"),
     )
 }
-
 fn resolve_repair_finalized_cursor(
     state_ro: &impl crate::state::StateReadOnly,
 ) -> Result<RepairFinalizedCursorV1, QueryExecutionFail> {
@@ -6526,7 +6427,6 @@ fn resolve_repair_finalized_cursor(
     }
     Ok(RepairFinalizedCursorV1 { height, block_hash })
 }
-
 fn resolve_repair_query_finalized_cursor(
     expected: Option<RepairFinalizedCursorV1>,
     state_ro: &impl crate::state::StateReadOnly,
@@ -6537,10 +6437,9 @@ fn resolve_repair_query_finalized_cursor(
     }
     Ok(actual)
 }
-
 fn resolve_repair_committed_event(
     state_ro: &impl crate::state::StateReadOnly,
-    record: &RepairPersistedEventV1,
+    record: RepairPersistedEventV1,
 ) -> Result<RepairFinalizedEventV1, QueryExecutionFail> {
     let hash_index = record
         .target_block_height
@@ -6572,30 +6471,92 @@ fn resolve_repair_committed_event(
         block_height: record.target_block_height,
         block_hash,
         event_index: record.event_index,
-        event: record.event.clone(),
+        event: record.event,
     })
 }
-
+#[derive(Clone, Copy)]
+struct RepairQueryEventPosition {
+    sequence: u64,
+    target_block_height: u64,
+    event_index: u32,
+}
+impl From<&RepairPersistedEventV1> for RepairQueryEventPosition {
+    fn from(record: &RepairPersistedEventV1) -> Self {
+        Self {
+            sequence: record.sequence,
+            target_block_height: record.target_block_height,
+            event_index: record.event_index,
+        }
+    }
+}
+fn validate_repair_query_event_successor(
+    previous: Option<RepairQueryEventPosition>,
+    current: &RepairPersistedEventV1,
+) -> Result<(), QueryExecutionFail> {
+    let Some(previous) = previous else {
+        return (current.sequence == 1
+            && current.event_index == 0
+            && current.event.kind == SorafsRepairLedgerEventKind::TaskSubmitted
+            && current.event.revision == 1)
+            .then_some(())
+            .ok_or_else(|| {
+                QueryExecutionFail::Conversion(
+                    "repair event journal does not begin with task submission at sequence one and block index zero"
+                        .to_owned(),
+                )
+            });
+    };
+    if previous
+        .sequence
+        .checked_add(1)
+        .is_none_or(|next| current.sequence != next)
+    {
+        return Err(QueryExecutionFail::Conversion(
+            "repair event journal sequence is not contiguous".to_owned(),
+        ));
+    }
+    match previous
+        .target_block_height
+        .cmp(&current.target_block_height)
+    {
+        core::cmp::Ordering::Less if current.event_index == 0 => Ok(()),
+        core::cmp::Ordering::Equal
+            if previous
+                .event_index
+                .checked_add(1)
+                .is_some_and(|next| current.event_index == next) =>
+        {
+            Ok(())
+        }
+        _ => Err(QueryExecutionFail::Conversion(
+            "repair event journal block height/index ordering is invalid".to_owned(),
+        )),
+    }
+}
 fn read_repair_event_sequence(
     state_ro: &impl crate::state::StateReadOnly,
     sequence: u64,
-    previous: Option<&RepairPersistedEventV1>,
-) -> Result<(RepairPersistedEventV1, RepairFinalizedEventV1, usize), QueryExecutionFail> {
+    previous: Option<RepairQueryEventPosition>,
+) -> Result<(RepairQueryEventPosition, RepairFinalizedEventV1, usize), QueryExecutionFail> {
     let event_state_bytes = state_ro
         .world()
         .smart_contract_state()
         .get(&repair_event_key(sequence))
         .map_or(0, Vec::len);
-    let record = read_repair_persisted_event(state_ro.world(), sequence)
-        .map_err(repair_query_failure)?
-        .ok_or_else(|| {
-            QueryExecutionFail::Conversion(format!(
-                "repair event journal is missing sequence {sequence}"
-            ))
-        })?;
-    validate_repair_event_successor(previous, &record).map_err(repair_query_failure)?;
-    let binding_state_bytes = validate_repair_event_task_binding(state_ro.world(), &record)
-        .map_err(repair_query_failure)?;
+    let (record, record_allocation) =
+        read_repair_persisted_event_measured(state_ro.world(), sequence)
+            .map_err(repair_query_failure)?
+            .ok_or_else(|| {
+                QueryExecutionFail::Conversion(format!(
+                    "repair event journal is missing sequence {sequence}"
+                ))
+            })?;
+    validate_repair_query_event_successor(previous, &record)?;
+    let mut current =
+        crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(record_allocation)?;
+    let binding_state_bytes =
+        validate_repair_event_task_binding_for_current(state_ro.world(), &record, &mut current)
+            .map_err(repair_query_failure)?;
     let inspected_state_bytes = event_state_bytes
         .checked_add(binding_state_bytes)
         .ok_or_else(|| {
@@ -6603,10 +6564,56 @@ fn read_repair_event_sequence(
                 "repair event state-read byte counter overflow".to_owned(),
             )
         })?;
-    let resolved = resolve_repair_committed_event(state_ro, &record)?;
-    Ok((record, resolved, inspected_state_bytes))
+    let position = RepairQueryEventPosition::from(&record);
+    let resolved = resolve_repair_committed_event(state_ro, record)?;
+    Ok((position, resolved, inspected_state_bytes))
 }
-
+fn read_repair_indexed_task(
+    world: &impl crate::state::WorldReadOnly,
+    key: &StatePath,
+    payload: &[u8],
+    after_task_id: Option<[u8; 32]>,
+) -> Result<Option<([u8; 32], RepairLedgerTaskV1)>, QueryExecutionFail> {
+    let (binding, binding_allocation): (RepairSourceBindingV1, usize) =
+        decode_repair_state_measured(payload, "repair source binding")
+            .map_err(repair_query_failure)?;
+    let RepairSourceBindingV1 {
+        source_identity,
+        task_id,
+        ticket_id,
+        report_digest,
+    } = binding;
+    let ticket_id = RepairTicketId(ticket_id);
+    if source_identity == [0; 32]
+        || task_id == [0; 32]
+        || task_id != sorafs_repair_task_id_v1(source_identity)
+        || report_digest == [0; 32]
+        || repair_source_key(source_identity) != *key
+        || ticket_id.validate().is_err()
+    {
+        return Err(QueryExecutionFail::Conversion(
+            "authoritative repair source-binding key or record is inconsistent".to_owned(),
+        ));
+    }
+    if after_task_id.is_some_and(|cursor| task_id <= cursor) {
+        return Ok(None);
+    }
+    let mut current =
+        crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(binding_allocation)?;
+    let task = read_repair_task_for_current(world, &ticket_id.0, &mut current)
+        .map_err(repair_query_failure)?
+        .ok_or_else(|| {
+            QueryExecutionFail::Conversion(
+                "authoritative repair task disappeared during page read".to_owned(),
+            )
+        })?;
+    if task.task_id != task_id {
+        return Err(QueryExecutionFail::Conversion(
+            "authoritative repair task disagrees with its page index".to_owned(),
+        ));
+    }
+    Ok(Some((task_id, task)))
+}
 fn query_repair_task_page(
     query: &FindSorafsRepairTasks,
     state_ro: &impl crate::state::StateReadOnly,
@@ -6619,17 +6626,18 @@ fn query_repair_task_page(
         query.after_task_id.unwrap_or([0; 32]),
     );
     let read_budget = limit.saturating_add(2);
-    let task_payload_budget = REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1.saturating_sub(1_024);
+    let task_payload_budget = crate::smartcontracts::isi::query::singular_query_frame_limit(
+        REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1,
+    )
+    .saturating_sub(1_024);
     let mut reads = 0usize;
     let mut state_read_bytes = 0usize;
     let mut encoded_task_bytes = 0usize;
-    let mut tasks = Vec::with_capacity(limit);
+    let mut selected_count = 0usize;
+    let mut last_selected_task_id = None;
     let mut has_more = false;
-    for (key, payload) in world.smart_contract_state().range(start..) {
-        if !key
-            .to_string()
-            .starts_with(REPAIR_SOURCE_STATE_KEY_PREFIX_V1)
-        {
+    for (key, payload) in world.smart_contract_state().range(start.clone()..) {
+        if !key.as_ref().starts_with(REPAIR_SOURCE_STATE_KEY_PREFIX_V1) {
             break;
         }
         charge_repair_query_inspected_records(&mut reads, 1, read_budget, "repair task page")?;
@@ -6643,30 +6651,14 @@ fn query_repair_task_page(
                 "repair task page inspected more than {REPAIR_QUERY_MAX_TASK_STATE_READ_BYTES_V1} state bytes"
             )));
         }
-        let binding: RepairSourceBindingV1 =
-            decode_repair_state(payload, "repair source binding").map_err(repair_query_failure)?;
-        if binding.source_identity == [0; 32]
-            || binding.task_id == [0; 32]
-            || binding.task_id != sorafs_repair_task_id_v1(binding.source_identity)
-            || binding.report_digest == [0; 32]
-            || repair_source_key(binding.source_identity) != *key
-            || RepairTicketId(binding.ticket_id.clone())
-                .validate()
-                .is_err()
-        {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative repair source-binding key or record is inconsistent".to_owned(),
-            ));
-        }
-        if query
-            .after_task_id
-            .is_some_and(|cursor| binding.task_id <= cursor)
-        {
+        let Some((task_id, task)) =
+            read_repair_indexed_task(world, key, payload, query.after_task_id)?
+        else {
             continue;
-        }
+        };
         let indexed_state_bytes = world
             .smart_contract_state()
-            .get(&repair_task_key(&binding.ticket_id))
+            .get(&repair_task_key(&task.ticket_id))
             .map_or(0, Vec::len)
             .checked_add(payload.len())
             .ok_or_else(|| {
@@ -6686,31 +6678,17 @@ fn query_repair_task_page(
                 "repair task page inspected more than {REPAIR_QUERY_MAX_TASK_STATE_READ_BYTES_V1} state bytes"
             )));
         }
-        let task = read_repair_task(world, &binding.ticket_id)
-            .map_err(repair_query_failure)?
-            .ok_or_else(|| {
-                QueryExecutionFail::Conversion(
-                    "authoritative repair task disappeared during page read".to_owned(),
-                )
-            })?;
-        if task.task_id != binding.task_id {
-            return Err(QueryExecutionFail::Conversion(
-                "authoritative repair task disagrees with its page index".to_owned(),
-            ));
-        }
-        let task_len = norito::encode_canonical(&task)
-            .map_err(|error| {
-                QueryExecutionFail::Conversion(format!(
-                    "failed to encode authoritative repair task: {error}"
-                ))
-            })?
-            .len();
+        let task_len = norito::core::encoded_frame_len(&task).map_err(|error| {
+            QueryExecutionFail::Conversion(format!(
+                "failed to size authoritative repair task: {error}"
+            ))
+        })?;
         let next_encoded_task_bytes =
             encoded_task_bytes.checked_add(task_len).ok_or_else(|| {
                 QueryExecutionFail::Conversion("repair task-page byte counter overflow".to_owned())
             })?;
-        if tasks.len() >= limit || next_encoded_task_bytes > task_payload_budget {
-            if tasks.is_empty() {
+        if selected_count >= limit || next_encoded_task_bytes > task_payload_budget {
+            if selected_count == 0 {
                 return Err(QueryExecutionFail::Conversion(format!(
                     "one repair task cannot fit within the {REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1}-byte page budget"
                 )));
@@ -6719,25 +6697,44 @@ fn query_repair_task_page(
             break;
         }
         encoded_task_bytes = next_encoded_task_bytes;
-        tasks.push(task);
+        selected_count = selected_count.checked_add(1).ok_or_else(|| {
+            QueryExecutionFail::Conversion("repair task-page item counter overflow".to_owned())
+        })?;
+        last_selected_task_id = Some(task_id);
     }
     let next_after_task_id = if has_more {
-        Some(
-            tasks
-                .last()
-                .ok_or_else(|| {
-                    QueryExecutionFail::Conversion(
-                        "repair task-page cursor invariant failed".to_owned(),
-                    )
-                })?
-                .task_id,
-        )
+        Some(last_selected_task_id.ok_or_else(|| {
+            QueryExecutionFail::Conversion("repair task-page cursor invariant failed".to_owned())
+        })?)
     } else {
         None
     };
+    let mut tasks =
+        crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(selected_count)?;
+    if selected_count != 0 {
+        for (key, payload) in world.smart_contract_state().range(start..) {
+            if tasks.len() == selected_count {
+                break;
+            }
+            if !key.as_ref().starts_with(REPAIR_SOURCE_STATE_KEY_PREFIX_V1) {
+                break;
+            }
+            let Some((_, task)) =
+                read_repair_indexed_task(world, key, payload, query.after_task_id)?
+            else {
+                continue;
+            };
+            tasks.try_push(task)?;
+        }
+    }
+    if tasks.len() != selected_count {
+        return Err(QueryExecutionFail::Conversion(
+            "repair task-page materialization count changed during immutable read".to_owned(),
+        ));
+    }
     let page = RepairLedgerTaskPageV1 {
         finalized_cursor,
-        tasks,
+        tasks: tasks.into_vec()?,
         has_more,
         next_after_task_id,
     };
@@ -6748,7 +6745,6 @@ fn query_repair_task_page(
     )?;
     Ok(page)
 }
-
 fn query_repair_event_page(
     query: &FindSorafsRepairEvents,
     state_ro: &impl crate::state::StateReadOnly,
@@ -6782,15 +6778,21 @@ fn query_repair_event_page(
                 .map(Vec::len)
         })
         .unwrap_or(0);
-    let terminal = read_repair_persisted_event(world, head.last_sequence)
-        .map_err(repair_query_failure)?
-        .ok_or_else(|| {
-            QueryExecutionFail::Conversion(
-                "repair event journal terminal record disappeared during read".to_owned(),
-            )
-        })?;
+    let (terminal, terminal_allocation) =
+        read_repair_persisted_event_measured(world, head.last_sequence)
+            .map_err(repair_query_failure)?
+            .ok_or_else(|| {
+                QueryExecutionFail::Conversion(
+                    "repair event journal terminal record disappeared during read".to_owned(),
+                )
+            })?;
+    let mut terminal_current =
+        crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(
+            terminal_allocation,
+        )?;
     let terminal_binding_state_bytes =
-        validate_repair_event_task_binding(world, &terminal).map_err(repair_query_failure)?;
+        validate_repair_event_task_binding_for_current(world, &terminal, &mut terminal_current)
+            .map_err(repair_query_failure)?;
     let inspected_record_budget = limit.saturating_add(6);
     let mut inspected_records = 2usize + usize::from(head.last_sequence > 1);
     let mut state_read_bytes = 0usize;
@@ -6814,7 +6816,7 @@ fn query_repair_event_page(
         REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1,
         "repair event page",
     )?;
-    resolve_repair_committed_event(state_ro, &terminal)?;
+    resolve_repair_committed_event(state_ro, terminal)?;
     ensure_no_repair_event_after_head(world, Some(head)).map_err(repair_query_failure)?;
     let mut previous = match query.after {
         Some(after) => {
@@ -6825,34 +6827,7 @@ fn query_repair_event_page(
                 .smart_contract_state()
                 .get(&repair_event_key(after.sequence))
                 .map_or(0, Vec::len);
-            let record = read_repair_persisted_event(world, after.sequence)
-                .map_err(repair_query_failure)?
-                .ok_or(QueryExecutionFail::Expired)?;
-            let cursor_binding_state_bytes =
-                validate_repair_event_task_binding(world, &record).map_err(repair_query_failure)?;
-            charge_repair_query_state_bytes(
-                &mut state_read_bytes,
-                cursor_event_state_bytes
-                    .checked_add(cursor_binding_state_bytes)
-                    .ok_or_else(|| {
-                        QueryExecutionFail::Conversion(
-                            "repair event cursor read-byte counter overflow".to_owned(),
-                        )
-                    })?,
-                REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1,
-                "repair event page",
-            )?;
-            charge_repair_query_inspected_records(
-                &mut inspected_records,
-                1,
-                inspected_record_budget,
-                "repair event page",
-            )?;
-            let resolved = resolve_repair_committed_event(state_ro, &record)?;
-            if resolved.cursor() != after {
-                return Err(QueryExecutionFail::Expired);
-            }
-            let predecessor = if after.sequence == 1 {
+            let predecessor_record = if after.sequence == 1 {
                 None
             } else {
                 let predecessor_sequence = after.sequence - 1;
@@ -6882,16 +6857,53 @@ fn query_repair_event_page(
                         })?,
                 )
             };
-            validate_repair_event_successor(predecessor.as_ref(), &record)
-                .map_err(repair_query_failure)?;
-            Some(record)
+            let predecessor = predecessor_record
+                .as_ref()
+                .map(RepairQueryEventPosition::from);
+            drop(predecessor_record);
+            let (record, record_allocation) =
+                read_repair_persisted_event_measured(world, after.sequence)
+                    .map_err(repair_query_failure)?
+                    .ok_or(QueryExecutionFail::Expired)?;
+            let mut current =
+                crate::smartcontracts::isi::query::SingularQueryCurrentAllocation::new(
+                    record_allocation,
+                )?;
+            let cursor_binding_state_bytes =
+                validate_repair_event_task_binding_for_current(world, &record, &mut current)
+                    .map_err(repair_query_failure)?;
+            charge_repair_query_state_bytes(
+                &mut state_read_bytes,
+                cursor_event_state_bytes
+                    .checked_add(cursor_binding_state_bytes)
+                    .ok_or_else(|| {
+                        QueryExecutionFail::Conversion(
+                            "repair event cursor read-byte counter overflow".to_owned(),
+                        )
+                    })?,
+                REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1,
+                "repair event page",
+            )?;
+            charge_repair_query_inspected_records(
+                &mut inspected_records,
+                1,
+                inspected_record_budget,
+                "repair event page",
+            )?;
+            validate_repair_query_event_successor(predecessor, &record)?;
+            let position = RepairQueryEventPosition::from(&record);
+            let resolved = resolve_repair_committed_event(state_ro, record)?;
+            if resolved.cursor() != after {
+                return Err(QueryExecutionFail::Expired);
+            }
+            Some(position)
         }
         None => None,
     };
     let mut sequence = query
         .after
         .map_or(Some(1), |after| after.sequence.checked_add(1));
-    let mut events = Vec::with_capacity(limit);
+    let mut events = crate::smartcontracts::isi::query::SingularQueryVecBuilder::new(limit)?;
     let mut encoded_event_bytes = 0usize;
     while let Some(current_sequence) = sequence {
         if current_sequence > head.last_sequence || events.len() >= limit {
@@ -6903,8 +6915,8 @@ fn query_repair_event_page(
             inspected_record_budget,
             "repair event page",
         )?;
-        let (record, resolved, inspected_state_bytes) =
-            read_repair_event_sequence(state_ro, current_sequence, previous.as_ref())?;
+        let (position, resolved, inspected_state_bytes) =
+            read_repair_event_sequence(state_ro, current_sequence, previous)?;
         charge_repair_query_state_bytes(
             &mut state_read_bytes,
             inspected_state_bytes,
@@ -6912,15 +6924,11 @@ fn query_repair_event_page(
             "repair event page",
         )?;
         encoded_event_bytes = encoded_event_bytes
-            .checked_add(
-                norito::encode_canonical(&resolved)
-                    .map_err(|error| {
-                        QueryExecutionFail::Conversion(format!(
-                            "failed to encode committed repair event: {error}"
-                        ))
-                    })?
-                    .len(),
-            )
+            .checked_add(norito::core::encoded_frame_len(&resolved).map_err(|error| {
+                QueryExecutionFail::Conversion(format!(
+                    "failed to size committed repair event: {error}"
+                ))
+            })?)
             .ok_or_else(|| {
                 QueryExecutionFail::Conversion(
                     "committed repair event-page byte counter overflow".to_owned(),
@@ -6931,8 +6939,8 @@ fn query_repair_event_page(
                 "committed repair event page exceeds {REPAIR_QUERY_MAX_EVENT_PAGE_BYTES_V1} bytes"
             )));
         }
-        previous = Some(record);
-        events.push(resolved);
+        previous = Some(position);
+        events.try_push(resolved)?;
         sequence = current_sequence.checked_add(1);
     }
     let has_more = events
@@ -6946,7 +6954,7 @@ fn query_repair_event_page(
     });
     let page = RepairFinalizedEventPageV1 {
         finalized_cursor,
-        events,
+        events: events.into_vec()?,
         has_more,
         next_after,
     };
@@ -6957,7 +6965,6 @@ fn query_repair_event_page(
     )?;
     Ok(page)
 }
-
 impl ValidSingularQuery for FindSorafsPinManifest {
     fn execute(
         &self,
@@ -6975,21 +6982,25 @@ impl ValidSingularQuery for FindSorafsPinManifest {
         {
             return Err(QueryExecutionFail::Expired);
         }
-        let manifest = state_ro
-            .world()
-            .pin_manifests()
-            .get(&self.digest)
-            .cloned()
-            .ok_or(QueryExecutionFail::Find(FindError::SorafsPinManifest(
-                self.digest,
-            )))?;
-        Ok(PinManifestFinalizedRecordV1 {
-            finalized_cursor,
-            manifest,
+        let manifest =
+            state_ro
+                .world()
+                .pin_manifests()
+                .get(&self.digest)
+                .ok_or(QueryExecutionFail::Find(FindError::SorafsPinManifest(
+                    self.digest,
+                )))?;
+        crate::smartcontracts::isi::query::own_singular_query_struct::<
+            PinManifestFinalizedRecordV1,
+            2,
+        >([&finalized_cursor, manifest], || {
+            PinManifestFinalizedRecordV1 {
+                finalized_cursor,
+                manifest: manifest.clone(),
+            }
         })
     }
 }
-
 impl ValidSingularQuery for FindSorafsPinManifests {
     fn execute(
         &self,
@@ -7005,7 +7016,6 @@ impl ValidSingularQuery for FindSorafsPinManifests {
         query_pin_manifest_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsRepairTask {
     fn execute(
         &self,
@@ -7024,7 +7034,6 @@ impl ValidSingularQuery for FindSorafsRepairTask {
         })
     }
 }
-
 impl ValidSingularQuery for FindSorafsRepairTasks {
     fn execute(
         &self,
@@ -7036,7 +7045,6 @@ impl ValidSingularQuery for FindSorafsRepairTasks {
         query_repair_task_page(self, state_ro, finalized_cursor)
     }
 }
-
 impl ValidSingularQuery for FindSorafsRepairStatus {
     fn execute(
         &self,
@@ -7052,7 +7060,6 @@ impl ValidSingularQuery for FindSorafsRepairStatus {
         })
     }
 }
-
 impl ValidSingularQuery for FindSorafsRepairEvents {
     fn execute(
         &self,
@@ -7083,7 +7090,6 @@ impl ValidSingularQuery for FindSorafsRepairEvents {
         query_repair_event_page(self, state_ro, finalized_cursor)
     }
 }
-
 #[cfg(test)]
 mod sorafs_tests {
     use super::*;
@@ -7354,23 +7360,7 @@ mod sorafs_tests {
 
     include!("sorafs/core_ratio_and_repair_tests.rs");
 
-    #[test]
-    fn repair_committed_event_query_returns_anchored_empty_page_for_proven_empty_state() {
-        let mut state = make_state();
-        let header = repair_block_header(1, 4_000_000);
-        let block_hash = iroha_crypto::HashOf::new(&header);
-        state.push_block_hash_for_testing(block_hash);
-
-        let page = FindSorafsRepairEvents::new(None, None, 10)
-            .execute(&state.view())
-            .expect("proven-empty repair state has an anchored empty event page");
-
-        assert_eq!(page.finalized_cursor.height, 1);
-        assert_eq!(page.finalized_cursor.block_hash, *block_hash.as_ref());
-        assert!(page.events.is_empty());
-        assert!(!page.has_more);
-        assert!(page.next_after.is_none());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0002, "repair_committed_event_query_returns_anchored_empty_page_for_proven_empty_state", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "589ed034717079f2788b1c07afb5e5c8e04d48a8806f6ec57a7e314677f4a3d7", "6a68f89e38193074dde99f3ac1eaf3fe44a185f9663cef77bc6306cb2b6a552c", 5 => { let mut state = make_state(); let header = repair_block_header(1, 4_000_000); let block_hash = iroha_crypto::HashOf::new(&header); state.push_block_hash_for_testing(block_hash); let page = FindSorafsRepairEvents::new(None, None, 10) .execute(&state.view()) .expect("proven-empty repair state has an anchored empty event page"); assert_eq!(page.finalized_cursor.height, 1); assert_eq!(page.finalized_cursor.block_hash, *block_hash.as_ref()); assert!(page.events.is_empty()); assert!(!page.has_more); assert!(page.next_after.is_none()); });
 
     fn repair_report(
         ticket_id: &str,
@@ -7432,11 +7422,7 @@ mod sorafs_tests {
 
         let largest_accepted = encode_with_padding(largest_accepted_padding);
         let first_rejected = encode_with_padding(first_rejected_padding);
-        assert_eq!(
-            first_rejected_padding,
-            largest_accepted_padding + 1,
-            "boundary search finds adjacent valid report payloads"
-        );
+        sorafs_isi_exact_check!(eq => first_rejected_padding, largest_accepted_padding + 1, "boundary search finds adjacent valid report payloads");
         assert!(largest_accepted.len() <= REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1);
         assert!(first_rejected.len() > REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1);
         (largest_accepted, first_rejected)
@@ -7465,10 +7451,7 @@ mod sorafs_tests {
                 .cloned()
                 .unwrap_or_else(Permissions::default)
         };
-        assert!(
-            permissions.remove(&permission),
-            "repair operator fixture permission must exist before revocation"
-        );
+        sorafs_isi_exact_check!(bool => permissions.remove(&permission), "repair operator fixture permission must exist before revocation");
         state
             .world
             .account_permissions
@@ -7490,47 +7473,7 @@ mod sorafs_tests {
         state
     }
 
-    #[test]
-    fn provider_reverse_index_iteration_is_exact_and_ordered() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut transaction = block.transaction();
-        let provider = ProviderId::new([0xD1; 32]);
-        let other_provider = ProviderId::new([0xD2; 32]);
-        let first = MusubiArchiveLocationKeyV1::new(
-            ArchiveId::new([1; 32]),
-            MusubiArchiveLocationIdV1::new([1; 32]),
-        );
-        let second = MusubiArchiveLocationKeyV1::new(
-            ArchiveId::new([2; 32]),
-            MusubiArchiveLocationIdV1::new([2; 32]),
-        );
-        transaction
-            .world
-            .musubi_locations_by_provider
-            .insert(MusubiProviderLocationKeyV1::new(provider, second), ());
-        transaction
-            .world
-            .musubi_locations_by_provider
-            .insert(MusubiProviderLocationKeyV1::new(other_provider, first), ());
-        transaction
-            .world
-            .musubi_locations_by_provider
-            .insert(MusubiProviderLocationKeyV1::new(provider, first), ());
-
-        assert_eq!(
-            next_musubi_location_for_provider(provider, None, &transaction),
-            Some(first)
-        );
-        assert_eq!(
-            next_musubi_location_for_provider(provider, Some(first), &transaction),
-            Some(second)
-        );
-        assert_eq!(
-            next_musubi_location_for_provider(provider, Some(second), &transaction),
-            None
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0003, "provider_reverse_index_iteration_is_exact_and_ordered", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e02b9a83e7964e88b03d6d244b8dce0cd37db8c1a89170bee23c43e88f266122", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut transaction = block.transaction(); let provider = ProviderId::new([0xD1; 32]); let other_provider = ProviderId::new([0xD2; 32]); let first = MusubiArchiveLocationKeyV1::new( ArchiveId::new([1; 32]), MusubiArchiveLocationIdV1::new([1; 32]), ); let second = MusubiArchiveLocationKeyV1::new( ArchiveId::new([2; 32]), MusubiArchiveLocationIdV1::new([2; 32]), ); transaction .world .musubi_locations_by_provider .insert(MusubiProviderLocationKeyV1::new(provider, second), ()); transaction .world .musubi_locations_by_provider .insert(MusubiProviderLocationKeyV1::new(other_provider, first), ()); transaction .world .musubi_locations_by_provider .insert(MusubiProviderLocationKeyV1::new(provider, first), ()); sorafs_isi_exact_check!(eq => next_musubi_location_for_provider(provider, None, &transaction), Some(first)); sorafs_isi_exact_check!(eq => next_musubi_location_for_provider(provider, Some(first), &transaction), Some(second)); sorafs_isi_exact_check!(eq => next_musubi_location_for_provider(provider, Some(second), &transaction), None); });
 
     fn completion_anchor_hash() -> iroha_crypto::HashOf<iroha_data_model::block::BlockHeader> {
         let header =
@@ -7668,16 +7611,8 @@ mod sorafs_tests {
         treasury: &AccountId,
         treasury_balance_before: Quantity,
     ) {
-        assert_eq!(
-            pin_fee_balance(stx, account),
-            account_balance_before,
-            "rejected pin registration must not charge the submitter"
-        );
-        assert_eq!(
-            pin_fee_balance(stx, treasury),
-            treasury_balance_before,
-            "rejected pin registration must not credit treasury"
-        );
+        sorafs_isi_exact_check!(eq => pin_fee_balance(stx, account), account_balance_before, "rejected pin registration must not charge the submitter");
+        sorafs_isi_exact_check!(eq => pin_fee_balance(stx, treasury), treasury_balance_before, "rejected pin registration must not credit treasury");
     }
 
     fn seed_provider_owners(
@@ -8060,489 +7995,19 @@ mod sorafs_tests {
         alias_binding_for(default_digest(), "sora", "docs", 8, 16)
     }
 
-    #[test]
-    fn register_pin_manifest_allows_public_submission() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        if let Some(perms) = stx.world.account_permissions.get_mut(&alice()) {
-            perms.clear();
-        }
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0004, "register_pin_manifest_allows_public_submission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "52e34a8a3cee32b2834e31b1e37c020592331dba9766d79121eb1fa96435b2e9", "5833047709d844f3f9ec8845176473b5384565c9928a72a4d71c02ee9623a27c", 11 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); if let Some(perms) = stx.world.account_permissions.get_mut(&alice()) { perms.clear(); } let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; let expected_amount = stx .world .sorafs_pricing .get() .public_pin_fee( default_policy().storage_class, default_content_length(), default_policy().min_replicas, pin_consensus_epoch(&stx), default_policy().retention_epoch, ) .expect("default public pin fee"); register .execute(&alice(), &mut stx) .expect("public register must succeed"); let record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert_eq!(record.submitted_by, alice()); assert_eq!(record.status, PinStatus::Approved(5)); assert_eq!(record.content_length, default_content_length()); assert_eq!(record.digest, default_digest()); assert_eq!(record.root_cid, default_root_cid()); assert_eq!(record.chunker, default_chunker()); assert_eq!(record.por_root, por_root_for_manifest(default_digest())); assert_eq!(record.policy, default_policy()); let payment = record .pin_fee_payment .as_ref() .expect("fee payment recorded"); assert_eq!(payment.paid_by, alice()); assert_eq!(payment.fee_asset_id, stx.gov.sorafs_pin_fee_asset_id); sorafs_isi_exact_check!(eq => payment.treasury_account_id, stx.gov.sorafs_pin_fee_treasury_account); assert_eq!(payment.amount, expected_amount); sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &alice()), alice_balance_before .checked_sub(&expected_amount) .expect("alice has enough fee balance")); sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &treasury_account), treasury_balance_before .checked_add(&expected_amount) .expect("treasury balance remains representable")); let expected_usage = PinResourceUsage { manifest_count: 1, content_bytes: default_content_length(), }; sorafs_isi_exact_check!(eq => read_pin_usage(stx.world(), pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(expected_usage)); sorafs_isi_exact_check!(eq => read_pin_usage( stx.world(), &pin_authority_usage_key(&alice()).expect("authority usage key"), "authority usage", ) .expect("valid authority usage"), Some(expected_usage)); sorafs_isi_exact_check!(eq => read_pin_lineage(stx.world(), &default_digest()).expect("valid lineage"), Some(PinLineageSummaryV1::root())); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_expiry_key( default_policy().retention_epoch, &default_digest() )) .is_some(), "registration must install its deterministic expiry index"); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key(&record.status, &default_digest())) .is_some_and(Vec::is_empty), "registration must install the exact lifecycle index marker"); });
 
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        let expected_amount = stx
-            .world
-            .sorafs_pricing
-            .get()
-            .public_pin_fee(
-                default_policy().storage_class,
-                default_content_length(),
-                default_policy().min_replicas,
-                pin_consensus_epoch(&stx),
-                default_policy().retention_epoch,
-            )
-            .expect("default public pin fee");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0005, "public_pin_resource_ceilings_reject_before_fee_or_state_mutation", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "10f963d044d6e9ef45670571e66aab51a979139a905f5efa5dc12d432582c853", "5af00a02787e1cca07bcbf8ee1b4aea9d8da229f0f8038198b5e74dd0f011cc4", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_pin_policy.max_global_manifests = 1; RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("first pin remains within the configured ceiling"); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let error = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xBB), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("the second pin must exceed the global manifest ceiling"); assert!(smart_contract_error_message(&error).contains("global SoraFS pin ceiling")); assert!(stx.world.pin_manifests.get(&second_digest()).is_none()); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); sorafs_isi_exact_check!(eq => read_pin_usage(stx.world(), pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(PinResourceUsage { manifest_count: 1, content_bytes: default_content_length(), })); });
 
-        register
-            .execute(&alice(), &mut stx)
-            .expect("public register must succeed");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0006, "retired_pin_history_cannot_recycle_count_ceilings", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5faf0f9dd079464cccf41e19d263f3c5a8049aff6ae6c2456e7a6304e6c27ffc", "612aa39fa5864b343e0cb3818ea958bad7d3d21bf9ec7854441e179593bb1f1b", 2 => { for authority_scoped in [false, true] { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); if authority_scoped { stx.gov.sorafs_pin_policy.max_manifests_per_authority = 1; } else { stx.gov.sorafs_pin_policy.max_global_manifests = 1; } RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("first pin remains within the retained-record ceiling"); RetirePinManifest { digest: default_digest(), reason: Some("release replica capacity".to_owned()), } .execute(&alice(), &mut stx) .expect("the authenticated submitter may retire its pin"); let expected_usage = PinResourceUsage { manifest_count: 1, content_bytes: 0, }; sorafs_isi_exact_check!(eq => read_pin_usage(stx.world(), pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(expected_usage)); sorafs_isi_exact_check!(eq => read_pin_usage( stx.world(), &pin_authority_usage_key(&alice()).expect("authority usage key"), "authority usage", ) .expect("valid authority usage"), Some(expected_usage)); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let error = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xBB), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("retirement must not reopen a retained-record quota slot"); let expected_error = if authority_scoped { "SoraFS pin ceiling for authority" } else { "global SoraFS pin ceiling" }; assert!(smart_contract_error_message(&error).contains(expected_error)); assert!(stx.world.pin_manifests.get(&second_digest()).is_none()); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); } });
 
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert_eq!(record.submitted_by, alice());
-        assert_eq!(record.status, PinStatus::Approved(5));
-        assert_eq!(record.content_length, default_content_length());
-        assert_eq!(record.digest, default_digest());
-        assert_eq!(record.root_cid, default_root_cid());
-        assert_eq!(record.chunker, default_chunker());
-        assert_eq!(record.por_root, por_root_for_manifest(default_digest()));
-        assert_eq!(record.policy, default_policy());
-        let payment = record
-            .pin_fee_payment
-            .as_ref()
-            .expect("fee payment recorded");
-        assert_eq!(payment.paid_by, alice());
-        assert_eq!(payment.fee_asset_id, stx.gov.sorafs_pin_fee_asset_id);
-        assert_eq!(
-            payment.treasury_account_id,
-            stx.gov.sorafs_pin_fee_treasury_account
-        );
-        assert_eq!(payment.amount, expected_amount);
-        assert_eq!(
-            pin_fee_balance(&stx, &alice()),
-            alice_balance_before
-                .checked_sub(&expected_amount)
-                .expect("alice has enough fee balance")
-        );
-        assert_eq!(
-            pin_fee_balance(&stx, &treasury_account),
-            treasury_balance_before
-                .checked_add(&expected_amount)
-                .expect("treasury balance remains representable")
-        );
-        let expected_usage = PinResourceUsage {
-            manifest_count: 1,
-            content_bytes: default_content_length(),
-        };
-        assert_eq!(
-            read_pin_usage(stx.world(), pin_global_usage_key(), "global usage")
-                .expect("valid global usage"),
-            Some(expected_usage)
-        );
-        assert_eq!(
-            read_pin_usage(
-                stx.world(),
-                &pin_authority_usage_key(&alice()).expect("authority usage key"),
-                "authority usage",
-            )
-            .expect("valid authority usage"),
-            Some(expected_usage)
-        );
-        assert_eq!(
-            read_pin_lineage(stx.world(), &default_digest()).expect("valid lineage"),
-            Some(PinLineageSummaryV1::root())
-        );
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_expiry_key(
-                    default_policy().retention_epoch,
-                    &default_digest()
-                ))
-                .is_some(),
-            "registration must install its deterministic expiry index"
-        );
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(&record.status, &default_digest()))
-                .is_some_and(Vec::is_empty),
-            "registration must install the exact lifecycle index marker"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0007, "public_pin_global_and_authority_byte_ceilings_reject_before_fee_or_state", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d9b148e16b72aa1e1c15b8178ea38eee6dc83104198d1fc264ebc53671b2d4ea", "612aa39fa5864b343e0cb3818ea958bad7d3d21bf9ec7854441e179593bb1f1b", 2 => { for authority_scoped in [false, true] { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); if authority_scoped { stx.gov.sorafs_pin_policy.max_bytes_per_authority = default_content_length(); } else { stx.gov.sorafs_pin_policy.max_global_bytes = default_content_length(); } RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("first pin remains within the content-byte ceiling"); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let error = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xBB), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("the second pin must exceed the content-byte ceiling"); let expected_error = if authority_scoped { "SoraFS pin ceiling for authority" } else { "global SoraFS pin ceiling" }; assert!(smart_contract_error_message(&error).contains(expected_error)); assert!(stx.world.pin_manifests.get(&second_digest()).is_none()); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); } });
 
-    #[test]
-    fn public_pin_resource_ceilings_reject_before_fee_or_state_mutation() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        stx.gov.sorafs_pin_policy.max_global_manifests = 1;
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0008, "pin_expiry_uses_consensus_time_and_releases_live_content_atomically", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5592701658132039583657b4658582b5ff1b40e9324c7fea4c7bb2d2d5db9531", "0b90f6a520f0f5183882ffd37e52b3d3261969483c13bff8634ac5ef8e2d385a", 1 => { let state = make_state(); { let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("register paid pin fixture"); stx.apply(); block.commit().expect("commit registered pin fixture"); } let previous = state.view().latest_block().map(|block| block.hash()); { let header = iroha_data_model::block::BlockHeader::new( nonzero!(2_u64), previous.clone(), None, None, 41_999, 0, ); let mut block = state.block(header); sorafs_isi_exact_check!(eq => expire_pin_manifests_at_consensus_time(&mut block) .expect("pre-expiry maintenance succeeds"), 0, "retention epoch is inclusive until its consensus second"); sorafs_isi_exact_check!(bool => matches!( block .world .pin_manifests .get(&default_digest()) .expect("live pin record") .status, PinStatus::Approved(5) )); } let header = iroha_data_model::block::BlockHeader::new( nonzero!(2_u64), previous, None, None, 42_000, 0, ); let mut block = state.block(header); sorafs_isi_exact_check!(eq => expire_pin_manifests_at_consensus_time(&mut block) .expect("due expiry maintenance succeeds"), 1); let stored = block .world .pin_manifests .get(&default_digest()) .expect("retired pin remains queryable"); assert!(matches!(stored.status, PinStatus::Retired(42))); sorafs_isi_exact_check!(eq => stored.retirement_reason.as_deref(), Some("consensus retention expired")); sorafs_isi_exact_check!(eq => read_pin_usage(&block.world, pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(PinResourceUsage { manifest_count: 1, content_bytes: 0, }), "expiry must retain the record charge while releasing live content bytes"); sorafs_isi_exact_check!(bool => block .world .smart_contract_state .get(&pin_expiry_key(42, &default_digest())) .is_none()); });
 
-        RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("first pin remains within the configured ceiling");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0009, "pin_expiry_rejects_malformed_index_without_partial_retirement", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "405427d2637bfe62597f49eb74190af01f5f0016585017bb26a95da3d493e980", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); { let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("register paid pin fixture"); stx.apply(); block.commit().expect("commit registered pin fixture"); } let previous = state.view().latest_block().map(|block| block.hash()); let header = iroha_data_model::block::BlockHeader::new( nonzero!(2_u64), previous, None, None, 42_000, 0, ); let mut block = state.block(header); let malformed_key = StatePath::from_str(&format!( "{PIN_EXPIRY_STATE_KEY_PREFIX_V1}not-an-epoch/{}", manifest_hex(&second_digest()) )) .expect("malformed expiry fixture is still a valid state path"); block .world .smart_contract_state .insert(malformed_key, Vec::new()); let error = expire_pin_manifests_at_consensus_time(&mut block) .expect_err("malformed authenticated expiry state must reject the complete effect"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvariantViolation(message) if message.contains("non-canonical expiry key") )); sorafs_isi_exact_check!(bool => matches!( block .world .pin_manifests .get(&default_digest()) .expect("manifest remains live") .status, PinStatus::Approved(5) )); sorafs_isi_exact_check!(bool => block .world .smart_contract_state .get(&pin_expiry_key(42, &default_digest())) .is_some(), "the due canonical marker must remain when any index entry is corrupt"); sorafs_isi_exact_check!(eq => read_pin_usage(&block.world, pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(PinResourceUsage { manifest_count: 1, content_bytes: default_content_length(), })); });
 
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let error = RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xBB),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("the second pin must exceed the global manifest ceiling");
-
-        assert!(smart_contract_error_message(&error).contains("global SoraFS pin ceiling"));
-        assert!(stx.world.pin_manifests.get(&second_digest()).is_none());
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-        assert_eq!(
-            read_pin_usage(stx.world(), pin_global_usage_key(), "global usage")
-                .expect("valid global usage"),
-            Some(PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: default_content_length(),
-            })
-        );
-    }
-
-    #[test]
-    fn retired_pin_history_cannot_recycle_count_ceilings() {
-        for authority_scoped in [false, true] {
-            let state = make_state();
-            let mut block = state.block(block_header());
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            if authority_scoped {
-                stx.gov.sorafs_pin_policy.max_manifests_per_authority = 1;
-            } else {
-                stx.gov.sorafs_pin_policy.max_global_manifests = 1;
-            }
-
-            RegisterPinManifest {
-                manifest_payload: default_manifest_payload(),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect("first pin remains within the retained-record ceiling");
-            RetirePinManifest {
-                digest: default_digest(),
-                reason: Some("release replica capacity".to_owned()),
-            }
-            .execute(&alice(), &mut stx)
-            .expect("the authenticated submitter may retire its pin");
-
-            let expected_usage = PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: 0,
-            };
-            assert_eq!(
-                read_pin_usage(stx.world(), pin_global_usage_key(), "global usage")
-                    .expect("valid global usage"),
-                Some(expected_usage)
-            );
-            assert_eq!(
-                read_pin_usage(
-                    stx.world(),
-                    &pin_authority_usage_key(&alice()).expect("authority usage key"),
-                    "authority usage",
-                )
-                .expect("valid authority usage"),
-                Some(expected_usage)
-            );
-
-            let alice_balance_before = pin_fee_balance(&stx, &alice());
-            let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-            let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-            let error = RegisterPinManifest {
-                manifest_payload: manifest_payload_for_seed(0xBB),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("retirement must not reopen a retained-record quota slot");
-
-            let expected_error = if authority_scoped {
-                "SoraFS pin ceiling for authority"
-            } else {
-                "global SoraFS pin ceiling"
-            };
-            assert!(smart_contract_error_message(&error).contains(expected_error));
-            assert!(stx.world.pin_manifests.get(&second_digest()).is_none());
-            assert_pin_fee_balances_unchanged(
-                &stx,
-                &alice(),
-                alice_balance_before,
-                &treasury_account,
-                treasury_balance_before,
-            );
-        }
-    }
-
-    #[test]
-    fn public_pin_global_and_authority_byte_ceilings_reject_before_fee_or_state() {
-        for authority_scoped in [false, true] {
-            let state = make_state();
-            let mut block = state.block(block_header());
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            if authority_scoped {
-                stx.gov.sorafs_pin_policy.max_bytes_per_authority = default_content_length();
-            } else {
-                stx.gov.sorafs_pin_policy.max_global_bytes = default_content_length();
-            }
-
-            RegisterPinManifest {
-                manifest_payload: default_manifest_payload(),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect("first pin remains within the content-byte ceiling");
-
-            let alice_balance_before = pin_fee_balance(&stx, &alice());
-            let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-            let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-            let error = RegisterPinManifest {
-                manifest_payload: manifest_payload_for_seed(0xBB),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("the second pin must exceed the content-byte ceiling");
-
-            let expected_error = if authority_scoped {
-                "SoraFS pin ceiling for authority"
-            } else {
-                "global SoraFS pin ceiling"
-            };
-            assert!(smart_contract_error_message(&error).contains(expected_error));
-            assert!(stx.world.pin_manifests.get(&second_digest()).is_none());
-            assert_pin_fee_balances_unchanged(
-                &stx,
-                &alice(),
-                alice_balance_before,
-                &treasury_account,
-                treasury_balance_before,
-            );
-        }
-    }
-
-    #[test]
-    fn pin_expiry_uses_consensus_time_and_releases_live_content_atomically() {
-        let state = make_state();
-        {
-            let mut block = state.block(block_header());
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            RegisterPinManifest {
-                manifest_payload: default_manifest_payload(),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect("register paid pin fixture");
-            stx.apply();
-            block.commit().expect("commit registered pin fixture");
-        }
-
-        let previous = state.view().latest_block().map(|block| block.hash());
-        {
-            let header = iroha_data_model::block::BlockHeader::new(
-                nonzero!(2_u64),
-                previous.clone(),
-                None,
-                None,
-                41_999,
-                0,
-            );
-            let mut block = state.block(header);
-            assert_eq!(
-                expire_pin_manifests_at_consensus_time(&mut block)
-                    .expect("pre-expiry maintenance succeeds"),
-                0,
-                "retention epoch is inclusive until its consensus second"
-            );
-            assert!(matches!(
-                block
-                    .world
-                    .pin_manifests
-                    .get(&default_digest())
-                    .expect("live pin record")
-                    .status,
-                PinStatus::Approved(5)
-            ));
-        }
-
-        let header = iroha_data_model::block::BlockHeader::new(
-            nonzero!(2_u64),
-            previous,
-            None,
-            None,
-            42_000,
-            0,
-        );
-        let mut block = state.block(header);
-        assert_eq!(
-            expire_pin_manifests_at_consensus_time(&mut block)
-                .expect("due expiry maintenance succeeds"),
-            1
-        );
-        let stored = block
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("retired pin remains queryable");
-        assert!(matches!(stored.status, PinStatus::Retired(42)));
-        assert_eq!(
-            stored.retirement_reason.as_deref(),
-            Some("consensus retention expired")
-        );
-        assert_eq!(
-            read_pin_usage(&block.world, pin_global_usage_key(), "global usage")
-                .expect("valid global usage"),
-            Some(PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: 0,
-            }),
-            "expiry must retain the record charge while releasing live content bytes"
-        );
-        assert!(
-            block
-                .world
-                .smart_contract_state
-                .get(&pin_expiry_key(42, &default_digest()))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn pin_expiry_rejects_malformed_index_without_partial_retirement() {
-        let state = make_state();
-        {
-            let mut block = state.block(block_header());
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            RegisterPinManifest {
-                manifest_payload: default_manifest_payload(),
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect("register paid pin fixture");
-            stx.apply();
-            block.commit().expect("commit registered pin fixture");
-        }
-
-        let previous = state.view().latest_block().map(|block| block.hash());
-        let header = iroha_data_model::block::BlockHeader::new(
-            nonzero!(2_u64),
-            previous,
-            None,
-            None,
-            42_000,
-            0,
-        );
-        let mut block = state.block(header);
-        let malformed_key = StatePath::from_str(&format!(
-            "{PIN_EXPIRY_STATE_KEY_PREFIX_V1}not-an-epoch/{}",
-            manifest_hex(&second_digest())
-        ))
-        .expect("malformed expiry fixture is still a valid state path");
-        block
-            .world
-            .smart_contract_state
-            .insert(malformed_key, Vec::new());
-
-        let error = expire_pin_manifests_at_consensus_time(&mut block)
-            .expect_err("malformed authenticated expiry state must reject the complete effect");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("non-canonical expiry key")
-        ));
-        assert!(matches!(
-            block
-                .world
-                .pin_manifests
-                .get(&default_digest())
-                .expect("manifest remains live")
-                .status,
-            PinStatus::Approved(5)
-        ));
-        assert!(
-            block
-                .world
-                .smart_contract_state
-                .get(&pin_expiry_key(42, &default_digest()))
-                .is_some(),
-            "the due canonical marker must remain when any index entry is corrupt"
-        );
-        assert_eq!(
-            read_pin_usage(&block.world, pin_global_usage_key(), "global usage")
-                .expect("valid global usage"),
-            Some(PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: default_content_length(),
-            })
-        );
-    }
-
-    #[test]
-    fn public_pin_cannot_reserve_alias_without_alias_permission() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanBindSorafsAlias");
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let alias = default_alias_binding();
-
-        let error = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(alias.clone()),
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("permissionless public pins must not reserve governed aliases");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanBindSorafsAlias")
-        ));
-        assert!(stx.world.pin_manifests.get(&default_digest()).is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_none()
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0010, "public_pin_cannot_reserve_alias_without_alias_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3b5b8e468e373875eef6f8953fb537753704923256023c884be0e15f239d8797", "106fe1363cb61222f2a3a29c73a0eb37f08c067598f86f1b1c0f0e7c3213693e", 1 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanBindSorafsAlias"); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let alias = default_alias_binding(); let error = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(alias.clone()), successor_of: None, } .execute(&alice(), &mut stx) .expect_err("permissionless public pins must not reserve governed aliases"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanBindSorafsAlias") )); assert!(stx.world.pin_manifests.get(&default_digest()).is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_none()); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
     #[test]
     fn register_pin_manifest_rejects_unfunded_public_submission_without_side_effects() {
@@ -8569,16 +8034,9 @@ mod sorafs_tests {
             .execute(&alice(), &mut stx)
             .expect_err("unfunded public pin registration must fail");
 
-        assert!(
-            stx.world.pin_manifests.get(&default_digest()).is_none(),
-            "failed paid registration must not leave a manifest record"
-        );
+        sorafs_isi_exact_check!(bool => stx.world.pin_manifests.get(&default_digest()).is_none(), "failed paid registration must not leave a manifest record");
         assert_eq!(pin_fee_balance(&stx, &alice()), Quantity::zero());
-        assert_eq!(
-            pin_fee_balance(&stx, &treasury_account),
-            treasury_balance_before,
-            "failed paid registration must not credit treasury"
-        );
+        sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &treasury_account), treasury_balance_before, "failed paid registration must not credit treasury");
     }
 
     #[test]
@@ -8609,10 +8067,7 @@ mod sorafs_tests {
             .execute(&alice(), &mut stx)
             .expect_err("underfunded public pin registration must fail");
 
-        assert!(
-            stx.world.pin_manifests.get(&default_digest()).is_none(),
-            "failed paid registration must not leave a manifest record"
-        );
+        sorafs_isi_exact_check!(bool => stx.world.pin_manifests.get(&default_digest()).is_none(), "failed paid registration must not leave a manifest record");
         assert_pin_fee_balances_unchanged(
             &stx,
             &alice(),
@@ -8622,99 +8077,11 @@ mod sorafs_tests {
         );
     }
 
-    #[test]
-    fn threshold_approval_may_be_relayed_without_broad_permission() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest fixture")
-            .clone();
-        let signer = checked_ed25519_keypair();
-        let (council_envelope, _) = build_trusted_envelope(&mut stx, &record, &signer);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0011, "threshold_approval_may_be_relayed_without_broad_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "116e9875d550d3d142bb84f29d9e41c147ea791e24115e599019f737f0f2a2f0", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest fixture") .clone(); let signer = checked_ed25519_keypair(); let (council_envelope, _) = build_trusted_envelope(&mut stx, &record, &signer); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(council_envelope), council_envelope_digest: None, }; approve .execute(&bob(), &mut stx) .expect("any authenticated account may relay a valid governed approval"); sorafs_isi_exact_check!(bool => matches!( stx.world .pin_manifests .get(&default_digest()) .expect("approved manifest") .status, PinStatus::Approved(5) )); });
 
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(council_envelope),
-            council_envelope_digest: None,
-        };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0012, "retire_pin_manifest_requires_exact_authenticated_submitter", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a0deb0b93aac278678be58b57992627302c5d8da8e8a9ebebe5b648d6c08126f", "adb2502e3d1ead87edea9c248f871affc4245db76685ae53acfc7acf77e87fe2", 1 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("public submitter registers its paid pin"); let retire = RetirePinManifest { digest: default_digest(), reason: None, }; let error = retire .clone() .execute(&bob(), &mut stx) .expect_err("an unrelated account must not retire another account's pin"); assert!(smart_contract_error_message(&error).contains("authenticated submitter")); retire .execute(&alice(), &mut stx) .expect("the exact submitter may retire without a broad permission token"); });
 
-        approve
-            .execute(&bob(), &mut stx)
-            .expect("any authenticated account may relay a valid governed approval");
-        assert!(matches!(
-            stx.world
-                .pin_manifests
-                .get(&default_digest())
-                .expect("approved manifest")
-                .status,
-            PinStatus::Approved(5)
-        ));
-    }
-
-    #[test]
-    fn retire_pin_manifest_requires_exact_authenticated_submitter() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("public submitter registers its paid pin");
-
-        let retire = RetirePinManifest {
-            digest: default_digest(),
-            reason: None,
-        };
-
-        let error = retire
-            .clone()
-            .execute(&bob(), &mut stx)
-            .expect_err("an unrelated account must not retire another account's pin");
-        assert!(smart_contract_error_message(&error).contains("authenticated submitter"));
-
-        retire
-            .execute(&alice(), &mut stx)
-            .expect("the exact submitter may retire without a broad permission token");
-    }
-
-    #[test]
-    fn bind_manifest_alias_requires_permission() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanBindSorafsAlias");
-
-        let bind = BindManifestAlias {
-            digest: default_digest(),
-            binding: sample_alias_binding(),
-            bound_epoch: 8,
-            expiry_epoch: 12,
-        };
-
-        let error = bind
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless bind must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanBindSorafsAlias")
-        ));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0013, "bind_manifest_alias_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3f89301d0617701071a9ce3f64c83f10f44e6c2cc5273a007c7349988d315d2d", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanBindSorafsAlias"); let bind = BindManifestAlias { digest: default_digest(), binding: sample_alias_binding(), bound_epoch: 8, expiry_epoch: 12, }; let error = bind .execute(&alice(), &mut stx) .expect_err("permissionless bind must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanBindSorafsAlias") )); });
 
     pub(super) fn register_and_approve_manifest(
         stx: &mut crate::state::StateTransaction<'_, '_>,
@@ -8723,11 +8090,7 @@ mod sorafs_tests {
     ) {
         let seed = fixture_seed_for_digest(digest);
         let manifest = manifest_fixture_with_chunk_digest(seed, chunk_digest);
-        assert_eq!(
-            ManifestDigest::from_manifest(&manifest).expect("digest registration fixture"),
-            digest,
-            "registration helper chunk digest must match the fixture digest"
-        );
+        sorafs_isi_exact_check!(eq => ManifestDigest::from_manifest(&manifest).expect("digest registration fixture"), digest, "registration helper chunk digest must match the fixture digest");
         let register = RegisterPinManifest {
             manifest_payload: manifest.encode().expect("encode registration fixture"),
             alias: None,
@@ -8903,16 +8266,12 @@ mod sorafs_tests {
         match err {
             InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
                 message,
-            )) => assert!(
-                message.contains(expected_message),
-                "expected error containing `{expected_message}`, got: {message}"
-            ),
+            )) => {
+                sorafs_isi_exact_check!(bool => message.contains(expected_message), "expected error containing `{expected_message}`, got: {message}")
+            }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(
-            stx.world.pin_manifests.get(&default_digest()).is_none(),
-            "rejected alias registration must not store a pin manifest"
-        );
+        sorafs_isi_exact_check!(bool => stx.world.pin_manifests.get(&default_digest()).is_none(), "rejected alias registration must not store a pin manifest");
         assert_pin_fee_balances_unchanged(
             &stx,
             &alice(),
@@ -9136,184 +8495,9 @@ mod sorafs_tests {
         (record, dispute_id)
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn v1_norito_boundaries_ignore_ambient_layout() {
-        let declaration = sample_capacity_declaration();
-        let declaration_bytes =
-            norito::encode_canonical(&declaration).expect("encode canonical declaration");
-        let provider = ProviderId::new(declaration.provider_id);
-        let (dispute_record, _) = sample_capacity_dispute(provider);
-        let dispute = decode_capacity_dispute_payload(&dispute_record.dispute_payload)
-            .expect("decode canonical dispute fixture");
-        let report = repair_report(
-            "REP-CANONICAL-AMBIENT",
-            provider,
-            [0x45; 32],
-            &alice(),
-            4_000,
-        );
-        let report_bytes =
-            norito::encode_canonical(&report).expect("encode canonical repair report");
-        let action_digest =
-            repair_action_digest(&alice(), &report).expect("derive canonical action digest");
+    core_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync core_sorafs_case_0014, "v1_norito_boundaries_ignore_ambient_layout", "sorafs.rs", "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "96d4c9d7e294d2606b4a403ae6ef48a800f3fb733204f63695404966d64c616c", "fbc96a169e33365fe054d277f5da4760e1ec9b416243251243fbd6d5acba98a5", 2 => { let declaration = sample_capacity_declaration(); let declaration_bytes = norito::encode_canonical(&declaration).expect("encode canonical declaration"); let provider = ProviderId::new(declaration.provider_id); let (dispute_record, _) = sample_capacity_dispute(provider); let dispute = decode_capacity_dispute_payload(&dispute_record.dispute_payload) .expect("decode canonical dispute fixture"); let report = repair_report( "REP-CANONICAL-AMBIENT", provider, [0x45; 32], &alice(), 4_000, ); let report_bytes = norito::encode_canonical(&report).expect("encode canonical repair report"); let action_digest = repair_action_digest(&alice(), &report).expect("derive canonical action digest"); let digest = default_digest(); let manifest_record = PinManifestRecord::new( digest, default_root_cid(), default_chunker(), default_chunk_digest(), por_root_for_manifest(digest), default_content_length(), default_policy(), alice(), 5, None, None, Metadata::default(), ); let providers = [ ProviderId::new([0x46; 32]), ProviderId::new([0x47; 32]), ProviderId::new([0x48; 32]), ]; let automatic = build_auto_replication_order(&manifest_record, &alice(), 7, &providers) .expect("build canonical automatic order") .expect("enough providers for automatic order"); let alias = default_alias_binding(); let alternate_flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN; let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags); let ambient_report = norito::to_bytes(&report).expect("encode alternate-layout ambient report"); assert_ne!(ambient_report, report_bytes); sorafs_isi_exact_check!(eq => decode_capacity_declaration_payload(&declaration_bytes) .expect("decode declaration under alternate ambient layout"), declaration); sorafs_isi_exact_check!(eq => decode_capacity_dispute_payload(&dispute_record.dispute_payload) .expect("decode dispute under alternate ambient layout"), dispute); sorafs_isi_exact_check!(eq => encode_repair_state(&report, "ambient repair report") .expect("encode repair state under alternate ambient layout"), report_bytes); sorafs_isi_exact_check!(eq => decode_repair_state::<RepairReportV1>(&report_bytes, "ambient repair report") .expect("decode repair state under alternate ambient layout"), report); sorafs_isi_exact_check!(eq => decode_repair_payload::<RepairReportV1>(&report_bytes, "ambient repair report") .expect("decode repair payload under alternate ambient layout"), report); sorafs_isi_exact_check!(eq => repair_action_digest(&alice(), &report) .expect("derive action digest under alternate ambient layout"), action_digest); ensure_repair_query_encoded_budget(&report, report_bytes.len(), "ambient repair report") .expect("canonical query budget ignores alternate ambient layout"); let automatic_under_ambient = build_auto_replication_order(&manifest_record, &alice(), 7, &providers) .expect("build automatic order under alternate ambient layout") .expect("enough providers for automatic order"); assert_eq!(automatic_under_ambient, automatic); let validated_order = validate_stored_replication_order(&automatic, "canonical-ambient-order") .expect("validate stored order under alternate ambient layout"); sorafs_isi_exact_check!(eq => norito::encode_canonical(&validated_order).expect("encode validated order"), automatic.canonical_order); sorafs_isi_exact_check!(eq => validate_manifest_alias_binding( &alias, &digest, &default_root_cid(), Some((5, default_policy().retention_epoch)), ) .expect("validate alias under alternate ambient layout"), alias.proof); sorafs_isi_exact_check!(eq => norito::to_bytes(&report).expect("encode ambient report after canonical operations"), ambient_report, "canonical helpers must restore the caller's ambient layout"); });
 
-        let digest = default_digest();
-        let manifest_record = PinManifestRecord::new(
-            digest,
-            default_root_cid(),
-            default_chunker(),
-            default_chunk_digest(),
-            por_root_for_manifest(digest),
-            default_content_length(),
-            default_policy(),
-            alice(),
-            5,
-            None,
-            None,
-            Metadata::default(),
-        );
-        let providers = [
-            ProviderId::new([0x46; 32]),
-            ProviderId::new([0x47; 32]),
-            ProviderId::new([0x48; 32]),
-        ];
-        let automatic = build_auto_replication_order(&manifest_record, &alice(), 7, &providers)
-            .expect("build canonical automatic order")
-            .expect("enough providers for automatic order");
-        let alias = default_alias_binding();
-
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-        let ambient_report =
-            norito::to_bytes(&report).expect("encode alternate-layout ambient report");
-        assert_ne!(ambient_report, report_bytes);
-
-        assert_eq!(
-            decode_capacity_declaration_payload(&declaration_bytes)
-                .expect("decode declaration under alternate ambient layout"),
-            declaration
-        );
-        assert_eq!(
-            decode_capacity_dispute_payload(&dispute_record.dispute_payload)
-                .expect("decode dispute under alternate ambient layout"),
-            dispute
-        );
-        assert_eq!(
-            encode_repair_state(&report, "ambient repair report")
-                .expect("encode repair state under alternate ambient layout"),
-            report_bytes
-        );
-        assert_eq!(
-            decode_repair_state::<RepairReportV1>(&report_bytes, "ambient repair report")
-                .expect("decode repair state under alternate ambient layout"),
-            report
-        );
-        assert_eq!(
-            decode_repair_payload::<RepairReportV1>(&report_bytes, "ambient repair report")
-                .expect("decode repair payload under alternate ambient layout"),
-            report
-        );
-        assert_eq!(
-            repair_action_digest(&alice(), &report)
-                .expect("derive action digest under alternate ambient layout"),
-            action_digest
-        );
-        ensure_repair_query_encoded_budget(&report, report_bytes.len(), "ambient repair report")
-            .expect("canonical query budget ignores alternate ambient layout");
-
-        let automatic_under_ambient =
-            build_auto_replication_order(&manifest_record, &alice(), 7, &providers)
-                .expect("build automatic order under alternate ambient layout")
-                .expect("enough providers for automatic order");
-        assert_eq!(automatic_under_ambient, automatic);
-        let validated_order =
-            validate_stored_replication_order(&automatic, "canonical-ambient-order")
-                .expect("validate stored order under alternate ambient layout");
-        assert_eq!(
-            norito::encode_canonical(&validated_order).expect("encode validated order"),
-            automatic.canonical_order
-        );
-        assert_eq!(
-            validate_manifest_alias_binding(
-                &alias,
-                &digest,
-                &default_root_cid(),
-                Some((5, default_policy().retention_epoch)),
-            )
-            .expect("validate alias under alternate ambient layout"),
-            alias.proof
-        );
-        assert_eq!(
-            norito::to_bytes(&report).expect("encode ambient report after canonical operations"),
-            ambient_report,
-            "canonical helpers must restore the caller's ambient layout"
-        );
-    }
-
-    #[test]
-    fn v1_norito_decoders_reject_advertised_alternate_layouts() {
-        let provider = ProviderId::new([0x49; 32]);
-        let report = repair_report(
-            "REP-ALTERNATE-LAYOUT",
-            provider,
-            [0x4A; 32],
-            &alice(),
-            4_000,
-        );
-        let canonical = norito::encode_canonical(&report).expect("encode canonical repair report");
-        let alternate_flags =
-            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
-        let alternate = {
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            norito::to_bytes(&report).expect("encode alternate-layout repair report")
-        };
-        assert_ne!(alternate, canonical);
-        assert_eq!(
-            norito::decode_from_bytes::<RepairReportV1>(&alternate)
-                .expect("ordinary Norito accepts the advertised alternate layout"),
-            report
-        );
-
-        let payload_error = decode_repair_payload::<RepairReportV1>(&alternate, "repair report")
-            .expect_err("admitted repair payload must reject alternate layout");
-        assert!(
-            smart_contract_error_message(&payload_error)
-                .contains("repair report is not exact canonical Norito")
-        );
-        for error in [
-            decode_repair_state::<RepairReportV1>(&alternate, "repair report")
-                .expect_err("persisted repair state must reject alternate layout"),
-            decode_stored_repair_payload::<RepairReportV1>(&alternate, "repair report")
-                .expect_err("stored repair payload must reject alternate layout"),
-        ] {
-            assert!(matches!(
-                error,
-                InstructionExecutionError::InvariantViolation(message)
-                    if message.contains("repair report is not exact canonical Norito")
-            ));
-        }
-
-        let mut alias = default_alias_binding();
-        let bundle = decode_alias_proof_untrusted_signers(&alias.proof)
-            .expect("decode canonical alias fixture integrity");
-        alias.proof = {
-            let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
-            norito::to_bytes(&bundle).expect("encode alternate-layout alias proof")
-        };
-        let alias_error = validate_manifest_alias_binding(
-            &alias,
-            &default_digest(),
-            &default_root_cid(),
-            Some((5, default_policy().retention_epoch)),
-        )
-        .expect_err("alias proof must reject alternate layout");
-        assert!(
-            smart_contract_error_message(&alias_error).contains("not canonical Norito"),
-            "unexpected alias rejection: {alias_error:?}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0015, "v1_norito_decoders_reject_advertised_alternate_layouts", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c9e930608dea9db795fc8004ccd3badf54ac463b683773fa047c43e900c52b7e", "972ef495079afc11efc390d64cc5c479e38ecbea09d5bcb733b953691dd0a7b3", 1 => { let provider = ProviderId::new([0x49; 32]); let report = repair_report( "REP-ALTERNATE-LAYOUT", provider, [0x4A; 32], &alice(), 4_000, ); let canonical = norito::encode_canonical(&report).expect("encode canonical repair report"); let alternate_flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN; let alternate = { let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags); norito::to_bytes(&report).expect("encode alternate-layout repair report") }; assert_ne!(alternate, canonical); sorafs_isi_exact_check!(eq => norito::decode_from_bytes::<RepairReportV1>(&alternate) .expect("ordinary Norito accepts the advertised alternate layout"), report); let payload_error = decode_repair_payload::<RepairReportV1>(&alternate, "repair report") .expect_err("admitted repair payload must reject alternate layout"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&payload_error) .contains("repair report is not exact canonical Norito")); for error in [ decode_repair_state::<RepairReportV1>(&alternate, "repair report") .expect_err("persisted repair state must reject alternate layout"), decode_stored_repair_payload::<RepairReportV1>(&alternate, "repair report") .expect_err("stored repair payload must reject alternate layout"), ] { sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvariantViolation(message) if message.contains("repair report is not exact canonical Norito") )); } let mut alias = default_alias_binding(); let bundle = decode_alias_proof_untrusted_signers(&alias.proof) .expect("decode canonical alias fixture integrity"); alias.proof = { let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags); norito::to_bytes(&bundle).expect("encode alternate-layout alias proof") }; let alias_error = validate_manifest_alias_binding( &alias, &default_digest(), &default_root_cid(), Some((5, default_policy().retention_epoch)), ) .expect_err("alias proof must reject alternate layout"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&alias_error).contains("not canonical Norito"), "unexpected alias rejection: {alias_error:?}"); });
 
     pub(super) fn alice() -> AccountId {
         AccountId::new(
@@ -9331,18 +8515,7 @@ mod sorafs_tests {
         iroha_test_samples::BOB_ID.clone()
     }
 
-    #[test]
-    fn sorafs_account_fixtures_are_distinct_valid_ed25519_identities() {
-        assert_eq!(
-            alice().expect_single_signatory().algorithm(),
-            Algorithm::Ed25519
-        );
-        assert_eq!(
-            bob().expect_single_signatory().algorithm(),
-            Algorithm::Ed25519
-        );
-        assert_ne!(alice(), bob());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0016, "sorafs_account_fixtures_are_distinct_valid_ed25519_identities", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ebf9993045b90e90596c49caf40ad93f25261dbcd8e56f85a38878ddece28d85", "f2075a35c80eda863af41eb5505d5fcdcea483b62d9a7bcabcb90431aaafdea5", 1 => { sorafs_isi_exact_check!(eq => alice().expect_single_signatory().algorithm(), Algorithm::Ed25519); sorafs_isi_exact_check!(eq => bob().expect_single_signatory().algorithm(), Algorithm::Ed25519); assert_ne!(alice(), bob()); });
 
     #[test]
     fn register_capacity_dispute_inserts_record() {
@@ -9388,313 +8561,28 @@ mod sorafs_tests {
             .expect("capacity dispute must append one typed reputation event");
         assert_eq!(journal_event.provider_id, provider);
         assert_eq!(journal_event.source_revision, 1);
-        assert_eq!(
-            journal_event.source_kind,
-            iroha_data_model::sorafs::reputation::ReputationJournalSourceKindV1::ProviderDispute
-        );
+        sorafs_isi_exact_check!(eq => journal_event.source_kind, iroha_data_model::sorafs::reputation::ReputationJournalSourceKindV1::ProviderDispute);
     }
 
-    #[test]
-    fn register_capacity_dispute_rejects_noncanonical_and_resource_bomb_payloads() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register declaration");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0017, "register_capacity_dispute_rejects_noncanonical_and_resource_bomb_payloads", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "be449be246079b0bfc25fd1c92ea8c331300dcfdedf3d5c15e6a28b6786a3df7", "1b27a954095380f6b5a5e02416a33393677c1635f170a4aa072e6c6c586816c5", 3 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register declaration"); let (base_record, _) = sample_capacity_dispute(provider); let dispute: CapacityDisputeV1 = norito::decode_from_bytes(&base_record.dispute_payload) .expect("decode dispute fixture"); let alternate = { let _guard = norito::core::DecodeFlagsGuard::enter(0); norito::to_bytes(&dispute).expect("encode alternate-layout capacity dispute") }; assert_ne!(alternate, base_record.dispute_payload); let mut bomb = dispute; bomb.description = "x".repeat(2_049); let allocation_bomb = norito::to_bytes(&bomb).expect("encode dispute allocation bomb"); assert!(allocation_bomb.len() <= MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES); for (payload, expected) in [ (Vec::new(), "invalid capacity dispute payload"), (vec![0xFF], "invalid capacity dispute payload"), ( vec![0xA5; MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES + 1], "invalid capacity dispute payload", ), (alternate, "invalid capacity dispute payload"), (allocation_bomb, "description must be"), ] { let mut record = base_record.clone(); record.dispute_payload = payload; let dispute_id = record.dispute_id; let err = RegisterCapacityDispute { record } .execute(&alice(), &mut stx) .expect_err("invalid capacity dispute payload must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(expected) )); assert!(stx.world.capacity_disputes.get(&dispute_id).is_none()); } });
 
-        let (base_record, _) = sample_capacity_dispute(provider);
-        let dispute: CapacityDisputeV1 = norito::decode_from_bytes(&base_record.dispute_payload)
-            .expect("decode dispute fixture");
-        let alternate = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(0);
-            norito::to_bytes(&dispute).expect("encode alternate-layout capacity dispute")
-        };
-        assert_ne!(alternate, base_record.dispute_payload);
-        let mut bomb = dispute;
-        bomb.description = "x".repeat(2_049);
-        let allocation_bomb = norito::to_bytes(&bomb).expect("encode dispute allocation bomb");
-        assert!(allocation_bomb.len() <= MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0018, "capacity_declaration_is_permissionless_for_governed_bonded_provider_owner", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f6e343bc77ac0849b72c2df223a8354f74babe8d2cc509f4a5fe3ea41600061b", "209610fd03eed600544304fe5ed63c215ffcb7b909a3918e97a35b4d0d1d2810", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); if let Some(perms) = stx.world.account_permissions.get_mut(&alice()) { perms.clear(); } let (provider, declaration) = sample_capacity_record(); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let err = RegisterCapacityDeclaration { record: declaration, } .execute(&alice(), &mut stx); assert!(err.is_ok(), "ordinary provider owner should be allowed"); });
 
-        for (payload, expected) in [
-            (Vec::new(), "invalid capacity dispute payload"),
-            (vec![0xFF], "invalid capacity dispute payload"),
-            (
-                vec![0xA5; MAX_CAPACITY_DISPUTE_PAYLOAD_BYTES + 1],
-                "invalid capacity dispute payload",
-            ),
-            (alternate, "invalid capacity dispute payload"),
-            (allocation_bomb, "description must be"),
-        ] {
-            let mut record = base_record.clone();
-            record.dispute_payload = payload;
-            let dispute_id = record.dispute_id;
-            let err = RegisterCapacityDispute { record }
-                .execute(&alice(), &mut stx)
-                .expect_err("invalid capacity dispute payload must be rejected");
-            assert!(matches!(
-                err,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains(expected)
-            ));
-            assert!(stx.world.capacity_disputes.get(&dispute_id).is_none());
-        }
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0019, "capacity_telemetry_is_permissionless_for_provider_owner", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7e95beadc1f3e945440125abf296c0cc6cc421ed409eab3975e37e485410823a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanSubmitSorafsTelemetry"); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); let telemetry = CapacityTelemetryRecord::new( provider, 0, 1, 1, 1, 1, 0, 0, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(1); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("ordinary provider owner should be allowed"); });
 
-    #[test]
-    fn capacity_declaration_is_permissionless_for_governed_bonded_provider_owner() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        if let Some(perms) = stx.world.account_permissions.get_mut(&alice()) {
-            perms.clear();
-        }
-        let (provider, declaration) = sample_capacity_record();
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0020, "capacity_dispute_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a199c98ea1c3784ff3d5a443d4e193a7d3a6cfa5f7fe1fd6a54db99e40eda6ed", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanFileSorafsCapacityDispute"); let record = CapacityDisputeRecord::new_pending( CapacityDisputeId::new([0x11; 32]), ProviderId::new([0x22; 32]), [0x33; 32], None, 0, 0, "dispute".to_string(), None, CapacityDisputeEvidence { digest: [0u8; 32], media_type: None, uri: None, size_bytes: None, }, Vec::new(), ); let err = RegisterCapacityDispute { record } .execute(&alice(), &mut stx) .expect_err("permissionless dispute must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanFileSorafsCapacityDispute") )); });
 
-        let err = RegisterCapacityDeclaration {
-            record: declaration,
-        }
-        .execute(&alice(), &mut stx);
-        assert!(err.is_ok(), "ordinary provider owner should be allowed");
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0021, "capacity_declaration_requires_governed_owner_and_does_not_create_binding", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c7258edef61709a115cb3dd052d7054b19f90851c11feeedc59be5a8c95760ca", "ac0504ab5b77cb45cdee53652cd388ba0ae9cc8b0e296b76ec54fcabf8c69b42", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = capacity_record_with_owner(&alice()); let error = RegisterCapacityDeclaration { record: declaration, } .execute(&alice(), &mut stx) .expect_err("capacity declaration must not self-register an unknown provider"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("no governance-established owner") )); assert!(stx.world.provider_owners.get(&provider).is_none()); assert!(stx.world.capacity_declarations.get(&provider).is_none()); let permission = AccountPermission::from(CanOperateSorafsRepair { provider_id: provider, }); sorafs_isi_exact_check!(bool => !stx.world .account_permissions .get(&alice()) .is_some_and(|permissions| permissions.contains(&permission)), "rejected declaration must not grant a provider-scoped permission"); });
 
-    #[test]
-    fn capacity_telemetry_is_permissionless_for_provider_owner() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanSubmitSorafsTelemetry");
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0022, "instruction_box_dispatches_capacity_declaration", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d4b89772e8197dd3ddfff0baee001de2bce41ad98b255bc41839e85e94917906", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = capacity_record_with_owner(&alice()); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let instruction = InstructionBox::from(RegisterCapacityDeclaration { record: declaration, }); instruction .execute(&alice(), &mut stx) .expect("instruction box should dispatch SoraFS declaration"); sorafs_isi_exact_check!(eq => stx.world.provider_owners.get(&provider), Some(&alice()), "instruction box execution must preserve the governed provider owner"); });
 
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 0, 1, 1, 1, 1, 0, 0, 10_000, 10_000, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(1);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0023, "capacity_declaration_rejects_rebinding_to_new_owner", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5dafbdaefc022f0ff5be91a95afe6466b7f6eeb7f7295c0c352aa2493bb95e93", "f479fe107e2a81c57db1bf47755beccc6fc6ffb5fb4f4286072dd50becd808ef", 2 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, _declaration) = capacity_record_with_owner(&alice()); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let (_provider, second) = capacity_record_with_owner(&bob()); let err = RegisterCapacityDeclaration { record: second } .execute(&bob(), &mut stx) .expect_err("rebind to different owner must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("exact registered owner authority") )); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); assert!(stx.world.capacity_declarations.get(&provider).is_none()); });
 
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("ordinary provider owner should be allowed");
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0024, "capacity_declaration_rejects_non_owner_authority", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "010851ac33867e51e076fa1dc37274182c8c16a4caa7404e210bd01ee452a8ec", "f479fe107e2a81c57db1bf47755beccc6fc6ffb5fb4f4286072dd50becd808ef", 2 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = capacity_record_with_owner(&alice()); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let error = RegisterCapacityDeclaration { record: declaration, } .execute(&bob(), &mut stx) .expect_err("an account other than the exact governed owner must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("exact registered owner authority") )); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); assert!(stx.world.capacity_declarations.get(&provider).is_none()); });
 
-    #[test]
-    fn capacity_dispute_requires_permission() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanFileSorafsCapacityDispute");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0025, "capacity_declaration_rejects_unbonded_governed_owner", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "55990ca9abaf91bbade79c75890f11b816ff28a5da07548506fccbe9cc654035", "f479fe107e2a81c57db1bf47755beccc6fc6ffb5fb4f4286072dd50becd808ef", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = capacity_record_with_owner(&alice()); seed_provider_owners(&mut stx, &[provider], &alice()); let missing_record_error = RegisterCapacityDeclaration { record: declaration.clone(), } .execute(&alice(), &mut stx) .expect_err("a governed owner without an owner-funded reserve must fail"); sorafs_isi_exact_check!(bool => matches!( missing_record_error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("no owner-funded reserve account") )); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::zero()); let error = RegisterCapacityDeclaration { record: declaration, } .execute(&alice(), &mut stx) .expect_err("a governed owner without the declared bonded stake must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("owner-funded native reserve") )); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); assert!(stx.world.capacity_declarations.get(&provider).is_none()); });
 
-        let record = CapacityDisputeRecord::new_pending(
-            CapacityDisputeId::new([0x11; 32]),
-            ProviderId::new([0x22; 32]),
-            [0x33; 32],
-            None,
-            0,
-            0,
-            "dispute".to_string(),
-            None,
-            CapacityDisputeEvidence {
-                digest: [0u8; 32],
-                media_type: None,
-                uri: None,
-                size_bytes: None,
-            },
-            Vec::new(),
-        );
-
-        let err = RegisterCapacityDispute { record }
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless dispute must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanFileSorafsCapacityDispute")
-        ));
-    }
-
-    #[test]
-    fn capacity_declaration_requires_governed_owner_and_does_not_create_binding() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = capacity_record_with_owner(&alice());
-
-        let error = RegisterCapacityDeclaration {
-            record: declaration,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("capacity declaration must not self-register an unknown provider");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("no governance-established owner")
-        ));
-        assert!(stx.world.provider_owners.get(&provider).is_none());
-        assert!(stx.world.capacity_declarations.get(&provider).is_none());
-        let permission = AccountPermission::from(CanOperateSorafsRepair {
-            provider_id: provider,
-        });
-        assert!(
-            !stx.world
-                .account_permissions
-                .get(&alice())
-                .is_some_and(|permissions| permissions.contains(&permission)),
-            "rejected declaration must not grant a provider-scoped permission"
-        );
-    }
-
-    #[test]
-    fn instruction_box_dispatches_capacity_declaration() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = capacity_record_with_owner(&alice());
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-
-        let instruction = InstructionBox::from(RegisterCapacityDeclaration {
-            record: declaration,
-        });
-        instruction
-            .execute(&alice(), &mut stx)
-            .expect("instruction box should dispatch SoraFS declaration");
-
-        assert_eq!(
-            stx.world.provider_owners.get(&provider),
-            Some(&alice()),
-            "instruction box execution must preserve the governed provider owner"
-        );
-    }
-
-    #[test]
-    fn capacity_declaration_rejects_rebinding_to_new_owner() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, _declaration) = capacity_record_with_owner(&alice());
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-
-        let (_provider, second) = capacity_record_with_owner(&bob());
-        let err = RegisterCapacityDeclaration { record: second }
-            .execute(&bob(), &mut stx)
-            .expect_err("rebind to different owner must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("exact registered owner authority")
-        ));
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
-        assert!(stx.world.capacity_declarations.get(&provider).is_none());
-    }
-
-    #[test]
-    fn capacity_declaration_rejects_non_owner_authority() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = capacity_record_with_owner(&alice());
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-
-        let error = RegisterCapacityDeclaration {
-            record: declaration,
-        }
-        .execute(&bob(), &mut stx)
-        .expect_err("an account other than the exact governed owner must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("exact registered owner authority")
-        ));
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
-        assert!(stx.world.capacity_declarations.get(&provider).is_none());
-    }
-
-    #[test]
-    fn capacity_declaration_rejects_unbonded_governed_owner() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = capacity_record_with_owner(&alice());
-        seed_provider_owners(&mut stx, &[provider], &alice());
-
-        let missing_record_error = RegisterCapacityDeclaration {
-            record: declaration.clone(),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("a governed owner without an owner-funded reserve must fail");
-        assert!(matches!(
-            missing_record_error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("no owner-funded reserve account")
-        ));
-
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::zero());
-
-        let error = RegisterCapacityDeclaration {
-            record: declaration,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("a governed owner without the declared bonded stake must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("owner-funded native reserve")
-        ));
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
-        assert!(stx.world.capacity_declarations.get(&provider).is_none());
-    }
-
-    #[test]
-    fn capacity_telemetry_enforces_owner_metadata() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register declaration");
-
-        stx.gov.sorafs_telemetry.require_submitter = true;
-        stx.gov.sorafs_telemetry.submitters = vec![alice(), bob()];
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 1, 2, 512, 512, 512, 0, 0, 1_000, 1_000, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(1);
-        let err = RecordCapacityTelemetry { record: telemetry }
-            .execute(&bob(), &mut stx)
-            .expect_err("non-owner telemetry must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains(PROVIDER_OWNER_METADATA_KEY)
-        ));
-
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("owner telemetry succeeds");
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0026, "capacity_telemetry_enforces_owner_metadata", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "39c711a9ba5b7e6ced8cdfdbb11f66eb8c6ba1c7375857d03e3acdfec3073929", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register declaration"); stx.gov.sorafs_telemetry.require_submitter = true; stx.gov.sorafs_telemetry.submitters = vec![alice(), bob()]; let telemetry = CapacityTelemetryRecord::new( provider, 1, 2, 512, 512, 512, 0, 0, 1_000, 1_000, 0, 0, 0, 0, 0, ) .with_nonce(1); let err = RecordCapacityTelemetry { record: telemetry } .execute(&bob(), &mut stx) .expect_err("non-owner telemetry must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(PROVIDER_OWNER_METADATA_KEY) )); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("owner telemetry succeeds"); });
 
     #[test]
     fn capacity_dispute_requires_governed_recorder_authority() {
@@ -9712,84 +8600,12 @@ mod sorafs_tests {
         let err = RegisterCapacityDispute { record }
             .execute(&bob(), &mut stx)
             .expect_err("non-governed dispute recorder must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("governed dispute recorder")
-        ));
+        sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("governed dispute recorder") ));
     }
 
-    #[test]
-    fn governed_provider_credit_can_be_established_before_capacity() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, _declaration) = sample_capacity_record();
-        seed_provider_owners(&mut stx, &[provider], &alice());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0027, "governed_provider_credit_can_be_established_before_capacity", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "64e2cb6ae01c1db7020956df26d3e1dd28690a15dd934eadd6a3c83db7e8e4bd", "ac41f198ccab8c0dac477ceefc6ac23bae6ce2365fbea9b7e09b9a5a6481e8bb", 2 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, _declaration) = sample_capacity_record(); seed_provider_owners(&mut stx, &[provider], &alice()); let credit = ProviderCreditRecord::new( provider, xor_quantity_nanos(1), xor_quantity_nanos(1), Quantity::zero(), Quantity::zero(), 1, 1, Metadata::default(), ); upsert_provider_credit_with_reserve_fixture(&mut stx, &bob(), credit) .expect("permissioned credit authority may project the pre-declaration native bond"); assert!(stx.world.capacity_declarations.get(&provider).is_none()); let stored = stx .world .provider_credit_ledger .get(&provider) .expect("governed credit record is stored"); assert_eq!(stored.bonded, xor_quantity_nanos(1)); });
 
-        let credit = ProviderCreditRecord::new(
-            provider,
-            xor_quantity_nanos(1),
-            xor_quantity_nanos(1),
-            Quantity::zero(),
-            Quantity::zero(),
-            1,
-            1,
-            Metadata::default(),
-        );
-
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &bob(), credit)
-            .expect("permissioned credit authority may project the pre-declaration native bond");
-        assert!(stx.world.capacity_declarations.get(&provider).is_none());
-        let stored = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("governed credit record is stored");
-        assert_eq!(stored.bonded, xor_quantity_nanos(1));
-    }
-
-    #[test]
-    fn capacity_declaration_enforces_owner_metadata_when_present() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, mut declaration) = sample_capacity_record();
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-
-        let key = Name::from_str(PROVIDER_OWNER_METADATA_KEY).expect("metadata key");
-        declaration
-            .metadata
-            .insert(key.clone(), Json::new(account_literal(&bob())));
-
-        let err = RegisterCapacityDeclaration {
-            record: declaration.clone(),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("owner mismatch must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains(PROVIDER_OWNER_METADATA_KEY)
-        ));
-
-        // Align owner with authority and succeed
-        declaration
-            .metadata
-            .insert(key, Json::new(account_literal(&alice())));
-        RegisterCapacityDeclaration {
-            record: declaration,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("owner-aligned declaration must succeed");
-
-        assert!(stx.world.capacity_declarations.get(&provider).is_some());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0028, "capacity_declaration_enforces_owner_metadata_when_present", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "22cb2df2e832974cf60b1e4205cd5a9d35bdd2056abbe75ab8ad2c704e15cc3b", "95b27221309c1fc0ba5bb7cf3aa30db2f50796aa5c24a1dee9a7df05876fa8d8", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, mut declaration) = sample_capacity_record(); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let key = Name::from_str(PROVIDER_OWNER_METADATA_KEY).expect("metadata key"); declaration .metadata .insert(key.clone(), Json::new(account_literal(&bob()))); let err = RegisterCapacityDeclaration { record: declaration.clone(), } .execute(&alice(), &mut stx) .expect_err("owner mismatch must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(PROVIDER_OWNER_METADATA_KEY) )); declaration .metadata .insert(key, Json::new(account_literal(&alice()))); RegisterCapacityDeclaration { record: declaration, } .execute(&alice(), &mut stx) .expect("owner-aligned declaration must succeed"); assert!(stx.world.capacity_declarations.get(&provider).is_some()); });
 
     #[test]
     fn register_capacity_dispute_exact_replay_is_idempotent() {
@@ -9815,864 +8631,37 @@ mod sorafs_tests {
         assert_eq!(stx.world.capacity_disputes.iter().count(), 1);
     }
 
-    #[test]
-    fn register_capacity_dispute_rejects_unknown_replication_order() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration.clone())
-            .expect("register declaration");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0029, "register_capacity_dispute_rejects_unknown_replication_order", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c51450c392013d9339b28be6b987e34200f2ab3caf45adcfca9f38214b9ae3e3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration.clone()) .expect("register declaration"); let replication_order_id = ReplicationOrderId::new([0xAB; 32]); let dispute = CapacityDisputeV1 { version: CAPACITY_DISPUTE_VERSION_V1, provider_id: provider.as_bytes().to_owned(), complainant_id: [0x99; 32], replication_order_id: Some(*replication_order_id.as_bytes()), kind: CapacityDisputeKind::ReplicationShortfall, evidence: sorafs_manifest::capacity::CapacityDisputeEvidenceV1 { evidence_digest: [0xCD; 32], media_type: Some("application/json".into()), uri: Some("https://evidence.example/dispute.json".into()), size_bytes: Some(512), }, submitted_epoch: 1_700_000_256, description: "replication order not ingested".into(), requested_remedy: Some("slash bond".into()), }; let payload = norito::to_bytes(&dispute).expect("encode dispute payload"); let dispute_id = CapacityDisputeId::new(*blake3_hash(&payload).as_bytes()); let evidence = CapacityDisputeEvidence { digest: dispute.evidence.evidence_digest, media_type: dispute.evidence.media_type.clone(), uri: dispute.evidence.uri.clone(), size_bytes: dispute.evidence.size_bytes, }; let record = CapacityDisputeRecord::new_pending( dispute_id, provider, dispute.complainant_id, Some(*replication_order_id.as_bytes()), dispute.kind as u8, dispute.submitted_epoch, dispute.description.clone(), dispute.requested_remedy.clone(), evidence, payload, ); let err = RegisterCapacityDispute { record } .execute(&alice(), &mut stx) .expect_err("replication order reference must exist"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("replication order") )); });
 
-        let replication_order_id = ReplicationOrderId::new([0xAB; 32]);
-        let dispute = CapacityDisputeV1 {
-            version: CAPACITY_DISPUTE_VERSION_V1,
-            provider_id: provider.as_bytes().to_owned(),
-            complainant_id: [0x99; 32],
-            replication_order_id: Some(*replication_order_id.as_bytes()),
-            kind: CapacityDisputeKind::ReplicationShortfall,
-            evidence: sorafs_manifest::capacity::CapacityDisputeEvidenceV1 {
-                evidence_digest: [0xCD; 32],
-                media_type: Some("application/json".into()),
-                uri: Some("https://evidence.example/dispute.json".into()),
-                size_bytes: Some(512),
-            },
-            submitted_epoch: 1_700_000_256,
-            description: "replication order not ingested".into(),
-            requested_remedy: Some("slash bond".into()),
-        };
-        let payload = norito::to_bytes(&dispute).expect("encode dispute payload");
-        let dispute_id = CapacityDisputeId::new(*blake3_hash(&payload).as_bytes());
-        let evidence = CapacityDisputeEvidence {
-            digest: dispute.evidence.evidence_digest,
-            media_type: dispute.evidence.media_type.clone(),
-            uri: dispute.evidence.uri.clone(),
-            size_bytes: dispute.evidence.size_bytes,
-        };
-        let record = CapacityDisputeRecord::new_pending(
-            dispute_id,
-            provider,
-            dispute.complainant_id,
-            Some(*replication_order_id.as_bytes()),
-            dispute.kind as u8,
-            dispute.submitted_epoch,
-            dispute.description.clone(),
-            dispute.requested_remedy.clone(),
-            evidence,
-            payload,
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0030, "register_manifest_activates_record_immediately", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "54cb0fbfee6dfb9b98a9fe1b569d258042197de815b3a2502776354b2e6f994f", "8d83de32fd4d8912d3acd14b5546e2a7cbe46fa425a40a1511b75573f97e8c97", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let instruction = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; instruction .execute(&alice(), &mut stx) .expect("register manifest"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert_eq!(stored.status, PinStatus::Approved(5)); assert_eq!(stored.chunk_digest_sha3_256, default_chunk_digest()); assert!(stored.council_envelope_digest.is_none()); assert_eq!(stx.world.replication_orders.iter().count(), 0); });
 
-        let err = RegisterCapacityDispute { record }
-            .execute(&alice(), &mut stx)
-            .expect_err("replication order reference must exist");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("replication order")
-        ));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0031, "governed_registration_stays_pending_until_verified_approval", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "457e5f5da202a605f1575b39a98a1e72bc784d4d3134d8cbb72f6d371c77c47e", "ecfd6c061fa61324e9000866f63afef36266119114768c4a54c94a77922f312e", 6 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_pin_policy.require_council_signatures = true; let (provider, mut declaration) = capacity_record_with_owner(&alice()); declaration.valid_from_epoch = 4; declaration.valid_until_epoch = 20; seed_provider_owners(&mut stx, &[provider], &alice()); stx.world .capacity_declarations .insert(provider, declaration); let alias = default_alias_binding(); let mut manifest = manifest_fixture(0xAA); manifest.pin_policy.min_replicas = 1; let manifest_digest = ManifestDigest::from_manifest(&manifest).expect("derive governed manifest digest"); RegisterPinManifest { manifest_payload: manifest.encode().expect("encode manifest"), alias: Some(alias.clone()), successor_of: None, } .execute(&alice(), &mut stx) .expect("governed registration"); let pending = stx .world .pin_manifests .get(&manifest_digest) .expect("pending manifest stored") .clone(); assert_eq!(pending.status, PinStatus::Pending); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key(&PinStatus::Pending, &manifest_digest)) .is_some()); assert!(pending.pin_fee_payment.is_some()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_none(), "pending manifests must not publish aliases"); assert_eq!(stx.world.replication_orders.iter().count(), 0); let council_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![council_approval_signer("council-a", &council_key, 0, None)], ); let (envelope, _) = build_envelope(&pending, &council_key); ApprovePinManifest { digest: manifest_digest, council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect("verified governed approval"); let approved = stx .world .pin_manifests .get(&manifest_digest) .expect("approved manifest stored"); assert_eq!(approved.status, PinStatus::Approved(5)); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key(&PinStatus::Pending, &manifest_digest)) .is_none()); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key(&approved.status, &manifest_digest)) .is_some()); assert!(approved.council_envelope_digest.is_some()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_some(), "approval publishes the reserved alias"); let (_, order) = stx .world .replication_orders .iter() .next() .expect("approval issues deferred replication order"); assert_eq!(order.issued_epoch, 5); });
 
-    #[test]
-    fn register_manifest_activates_record_immediately() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let instruction = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0032, "governed_pending_approval_requires_payload_and_nonstale_epoch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5931b7e38bd9100b55936adbcf13b67d709b9104eff4ce24cf2bc9ee33d66e1f", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let digest_only = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: Some([0x66; 32]), } .execute(&alice(), &mut stx) .expect_err("first approval must not trust a digest without its envelope"); sorafs_isi_exact_check!(bool => matches!( digest_only, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("requires council envelope payload") )); } for (consensus_epoch, expected) in [ (4, "predates submission"), ( default_policy().retention_epoch, "earlier than retention epoch", ), ] { let state = make_state(); let mut block = state.block(block_header_at_epoch(consensus_epoch)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("pending record") .clone(); let (envelope, _) = build_envelope(&record, &checked_ed25519_keypair()); let error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("consensus-time approval boundary must fail closed"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(expected) )); sorafs_isi_exact_check!(eq => stx.world .pin_manifests .get(&default_digest()) .expect("record remains") .status, PinStatus::Pending); } });
 
-        instruction
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0033, "register_manifest_rejects_unknown_chunker_profile", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "efda310ecaeb529933b7181a47b408d307f54031be66b7efd8640c1b92e46a2c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let mut manifest = manifest_fixture(0xAA); manifest.chunking.profile_id = ProfileId(u32::MAX); let instruction = RegisterPinManifest { manifest_payload: manifest.encode().expect("encode invalid manifest fixture"), alias: None, successor_of: None, }; let err = instruction .execute(&alice(), &mut stx) .expect_err("registration must reject unknown chunker profile"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("manifest payload failed validation") )); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert_eq!(stored.status, PinStatus::Approved(5));
-        assert_eq!(stored.chunk_digest_sha3_256, default_chunk_digest());
-        assert!(stored.council_envelope_digest.is_none());
-        assert_eq!(stx.world.replication_orders.iter().count(), 0);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0034, "register_manifest_rejects_inert_commitments_and_expired_retention_before_fee", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1cb6066f12ba303756c65e882f7b07534034517a0d9adf3fd77973751908e343", "c7ab9ac4db6922da25c7345fd7e549dd3d79c652d64c015fae32b7aaeb36c210", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let base = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; let mut inert_manifest_payload = manifest_fixture(0xAA); inert_manifest_payload.root_cid[4..].fill(0); let mut zero_manifest = base.clone(); zero_manifest.manifest_payload = inert_manifest_payload .encode() .expect("encode inert manifest fixture"); let mut inert_chunk_digest_manifest = manifest_fixture(0xAA); inert_chunk_digest_manifest.chunk_digest_sha3_256 = [0; 32]; let mut zero_chunks = base.clone(); zero_chunks.manifest_payload = inert_chunk_digest_manifest .encode() .expect("encode inert chunk-digest fixture"); let mut zero_retention_payload = manifest_fixture(0xAA); zero_retention_payload.pin_policy.retention_epoch = 0; let mut zero_retention = base.clone(); zero_retention.manifest_payload = zero_retention_payload .encode() .expect("encode zero-retention fixture"); let mut zero_successor = base.clone(); zero_successor.successor_of = Some(ManifestDigest::new([0; 32])); for (instruction, expected) in [ (zero_manifest, "root CID digest must not be all zero"), ( zero_chunks, "manifest chunk-plan SHA3-256 digest must not be zero", ), (zero_retention, "pin retention epoch must be positive"), (zero_successor, "successor manifest digest must not be zero"), ] { let err = instruction .execute(&alice(), &mut stx) .expect_err("inert manifest commitment must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(expected) )); } let expired_state = make_state(); let mut expired_block = expired_state.block(block_header_at_epoch(default_policy().retention_epoch)); let mut expired_stx = expired_block.transaction(); seed_test_call_hash(&mut expired_stx); let error = base .execute(&alice(), &mut expired_stx) .expect_err("consensus-time submission at retention expiry must fail closed"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&error).contains("must be greater than submission epoch")); assert_eq!(stx.world.pin_manifests.iter().count(), 0); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-    #[test]
-    fn governed_registration_stays_pending_until_verified_approval() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        stx.gov.sorafs_pin_policy.require_council_signatures = true;
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0035, "register_manifest_rejects_malformed_noncanonical_and_oversized_payloads_atomically", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0371bfe68c0ced4a5f85e840a986c3722c7bb5b6ec414091059898c06b8cbe82", "222508ad4d963bc761d156dbf2e27bd9a896fb2fbe594e516feaf8e8d594d23f", 3 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let canonical = default_manifest_payload(); let alternate = { let _guard = norito::core::DecodeFlagsGuard::enter(0); norito::to_bytes(&manifest_fixture(0xAA)).expect("encode alternate layout") }; assert_ne!(alternate, canonical, "test requires a non-canonical layout"); let mut trailing = canonical; trailing.push(0); let mut allocation_bomb = manifest_fixture(0xAA); allocation_bomb .alias_claims .push(sorafs_manifest::AliasClaim { name: "bomb".to_owned(), namespace: "adversarial".to_owned(), proof: vec![0xA5; sorafs_manifest::MAX_MANIFEST_ALIAS_PROOF_BYTES + 1], }); let allocation_bomb = allocation_bomb .encode() .expect("encode allocation-bomb manifest fixture"); sorafs_isi_exact_check!(bool => allocation_bomb.len() <= sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES, "resource-limit fixture must pass the outer byte ceiling"); for (payload, expected) in [ (Vec::new(), "manifest payload has"), (vec![0xFF, 0x00, 0x81], "invalid canonical ManifestV1"), ( vec![0xA5; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1], "manifest payload has", ), (alternate, "canonical Norito encoding"), (trailing, "ManifestV1"), (allocation_bomb, "invalid canonical ManifestV1"), ] { let error = RegisterPinManifest { manifest_payload: payload, alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("invalid manifest payload must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(expected) )); assert_eq!(stx.world.pin_manifests.iter().count(), 0); assert_eq!(stx.world.replication_orders.iter().count(), 0); } assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let (provider, mut declaration) = capacity_record_with_owner(&alice());
-        declaration.valid_from_epoch = 4;
-        declaration.valid_until_epoch = 20;
-        seed_provider_owners(&mut stx, &[provider], &alice());
-        stx.world
-            .capacity_declarations
-            .insert(provider, declaration);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0036, "register_manifest_rejects_invalid_policy", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9f56ff484eaf715022f3a48622182916da6371b215a1213d4f7063312aeec7f3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let mut manifest = manifest_fixture(0xAA); manifest.pin_policy.min_replicas = 0; let instruction = RegisterPinManifest { manifest_payload: manifest.encode().expect("encode invalid policy fixture"), alias: None, successor_of: None, }; let err = instruction .execute(&alice(), &mut stx) .expect_err("registration must reject invalid policy"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("manifest payload failed validation") )); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let alias = default_alias_binding();
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.pin_policy.min_replicas = 1;
-        let manifest_digest =
-            ManifestDigest::from_manifest(&manifest).expect("derive governed manifest digest");
-        RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode manifest"),
-            alias: Some(alias.clone()),
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("governed registration");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0037, "register_manifest_with_alias_persists_binding", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6a470d75dbd1c361f88b75fc96d0cab419575f140e1ae1e4769820c0e3933e0f", "e4bbb8a6a96104fb7b0c47cafce619dcb8c9c95008f225e58d65c2fd385c5707", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alias = default_alias_binding(); let instruction = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(alias.clone()), successor_of: None, }; instruction .execute(&alice(), &mut stx) .expect("register manifest with alias"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); let stored_alias = stored.alias.as_ref().expect("alias stored"); assert_eq!(stored_alias.name, alias.name); assert_eq!(stored_alias.namespace, alias.namespace); let alias_record = stx .world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .expect("alias binding stored"); assert!(alias_record.targets_manifest(&default_digest())); assert_eq!(alias_record.bound_epoch, 5); });
 
-        let pending = stx
-            .world
-            .pin_manifests
-            .get(&manifest_digest)
-            .expect("pending manifest stored")
-            .clone();
-        assert_eq!(pending.status, PinStatus::Pending);
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(&PinStatus::Pending, &manifest_digest))
-                .is_some()
-        );
-        assert!(pending.pin_fee_payment.is_some());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_none(),
-            "pending manifests must not publish aliases"
-        );
-        assert_eq!(stx.world.replication_orders.iter().count(), 0);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0038, "approve_manifest_with_alias_records_council_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6c9945ce77a3e711cf437036973646a1ac454e8a8b932b4072fc95e1b689fe31", "9a6fe8864256352f5ccaf95e62aa607790bf44b69d72d437e58d9810bc5daa4a", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alias = default_alias_binding(); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(alias.clone()), successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let stored_record = stx .world .pin_manifests .get(&default_digest()) .cloned() .expect("manifest stored"); let council_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![council_approval_signer("council-a", &council_key, 0, None)], ); let (envelope, _) = build_envelope(&stored_record, &council_key); ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect("approve manifest"); let alias_id = ManifestAliasId::from(&alias); let alias_record = stx .world .manifest_aliases .get(&alias_id) .expect("alias record stored"); assert!(alias_record.targets_manifest(&default_digest())); assert_eq!(alias_record.bound_epoch, 5); assert_eq!(alias_record.expiry_epoch, default_policy().retention_epoch); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored after approval"); assert!(stored.council_envelope_digest.is_some()); });
 
-        let council_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![council_approval_signer("council-a", &council_key, 0, None)],
-        );
-        let (envelope, _) = build_envelope(&pending, &council_key);
-        ApprovePinManifest {
-            digest: manifest_digest,
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("verified governed approval");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0039, "register_manifest_auto_issues_replication_order_for_matching_capacity", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "145221af4161de8e1dbe7acf69bf9083c029ce1dccb9280795b6f3a96840118c", "a862cd3931c7dc4b459a25897931de596fe172bbcb6c9f1493d88ea8517334ca", 7 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, mut declaration) = capacity_record_with_owner(&alice()); declaration.valid_from_epoch = 4; declaration.valid_until_epoch = 20; seed_provider_owners(&mut stx, &[provider], &alice()); stx.world .capacity_declarations .insert(provider, declaration); let mut manifest = manifest_fixture(0xAA); manifest.pin_policy.min_replicas = 1; let manifest_digest = ManifestDigest::from_manifest(&manifest).expect("derive manifest digest"); RegisterPinManifest { manifest_payload: manifest.encode().expect("encode manifest"), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("register manifest"); let (_order_id, order) = stx .world .replication_orders .iter() .next() .expect("auto replication order stored"); assert_eq!(order.manifest_digest, manifest_digest); assert_eq!(order.issued_epoch, 5); assert_eq!(order.deadline_epoch, 6); let decoded = norito::decode_from_bytes::<ReplicationOrderV1>(&order.canonical_order) .expect("decode order"); assert_eq!(decoded.target_replicas, 1); assert_eq!(decoded.assignments.len(), 1); assert_eq!(decoded.assignments[0].provider_id, *provider.as_bytes()); assert_eq!(decoded.assignments[0].slice_gib, 1); });
 
-        let approved = stx
-            .world
-            .pin_manifests
-            .get(&manifest_digest)
-            .expect("approved manifest stored");
-        assert_eq!(approved.status, PinStatus::Approved(5));
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(&PinStatus::Pending, &manifest_digest))
-                .is_none()
-        );
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(&approved.status, &manifest_digest))
-                .is_some()
-        );
-        assert!(approved.council_envelope_digest.is_some());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_some(),
-            "approval publishes the reserved alias"
-        );
-        let (_, order) = stx
-            .world
-            .replication_orders
-            .iter()
-            .next()
-            .expect("approval issues deferred replication order");
-        assert_eq!(order.issued_epoch, 5);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0040, "automatic_replication_skips_provider_without_completion_authority", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "22ebcd6c8b93c7ab44ce5da0c2de83f292169470aacf7101642eac1d8ebd30ce", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, mut declaration) = capacity_record_with_owner(&alice()); declaration.valid_from_epoch = 4; declaration.valid_until_epoch = 20; stx.world.provider_owners.insert(provider, alice()); stx.world .capacity_declarations .insert(provider, declaration); let mut manifest = manifest_fixture(0xAA); manifest.pin_policy.min_replicas = 1; RegisterPinManifest { manifest_payload: manifest.encode().expect("encode manifest"), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("manifest registration remains valid without an eligible replication provider"); sorafs_isi_exact_check!(bool => stx.world.replication_orders.iter().next().is_none(), "automatic replication must not assign a provider without a completion authority"); });
 
-    #[test]
-    fn governed_pending_approval_requires_payload_and_nonstale_epoch() {
-        {
-            let state = make_state();
-            let mut block = state.block(block_header());
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0041, "automatic_replication_timestamp_overflow_fails_before_fee_or_state_mutation", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4705a318ecf46a7acf3978dd16ffd095187bb53103cfb632c6ab7070ebe5c1d4", "f37b59a3b0425046c12fe2d9aa14bb76b8298479a242c46c3a84cafe265d5035", 2 => { let state = make_state(); let submitted_epoch = u64::MAX / AUTO_REPLICATION_ORDER_SECS_PER_EPOCH + 1; let mut block = state.block(block_header_at_epoch(submitted_epoch)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, mut declaration) = capacity_record_with_owner(&alice()); declaration.valid_from_epoch = 0; declaration.valid_until_epoch = u64::MAX; seed_provider_owners(&mut stx, &[provider], &alice()); stx.world .capacity_declarations .insert(provider, declaration); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let mut manifest = manifest_fixture(0xAA); manifest.pin_policy.min_replicas = 1; manifest.pin_policy.retention_epoch = u64::MAX; let error = RegisterPinManifest { manifest_payload: manifest.encode().expect("encode manifest"), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("automatic replication time overflow must fail closed"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("issuance time overflow") )); assert_eq!(stx.world.pin_manifests.iter().count(), 0); assert_eq!(stx.world.replication_orders.iter().count(), 0); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-            let digest_only = ApprovePinManifest {
-                digest: default_digest(),
-                council_envelope: None,
-                council_envelope_digest: Some([0x66; 32]),
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("first approval must not trust a digest without its envelope");
-            assert!(matches!(
-                digest_only,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains("requires council envelope payload")
-            ));
-        }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0042, "approval_replication_overflow_does_not_publish_pending_alias", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d17a793185635357299a20c64220eaa4010f2bcb4303710b050a50ad590e4b66", "923005fc4b52df8c9cab2ae80a0828b3103f651102e4d7b944a0f9872e173b3b", 1 => { let state = make_state(); let approval_epoch = u64::MAX / AUTO_REPLICATION_ORDER_SECS_PER_EPOCH + 1; let mut block = state.block(block_header_at_epoch(approval_epoch)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, mut declaration) = capacity_record_with_owner(&alice()); declaration.valid_from_epoch = 0; declaration.valid_until_epoch = u64::MAX; seed_provider_owners(&mut stx, &[provider], &alice()); stx.world .capacity_declarations .insert(provider, declaration); let alias = default_alias_binding(); let mut policy = default_policy(); policy.min_replicas = 1; policy.retention_epoch = approval_epoch + 1; let record = PinManifestRecord::new( default_digest(), default_root_cid(), default_chunker(), default_chunk_digest(), por_root_for_manifest(default_digest()), default_content_length(), policy, alice(), approval_epoch, Some(alias.clone()), None, Metadata::default(), ); insert_pin_record_with_accounting(&mut stx, record.clone()); let council_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![council_approval_signer("council-a", &council_key, 0, None)], ); let (envelope, _) = build_envelope(&record, &council_key); let error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("automatic replication overflow must fail approval atomically"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("issuance time overflow") )); sorafs_isi_exact_check!(eq => stx.world .pin_manifests .get(&default_digest()) .expect("pending manifest remains") .status, PinStatus::Pending); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_none(), "failed approval must not publish the pending alias"); assert_eq!(stx.world.replication_orders.iter().count(), 0); });
 
-        for (consensus_epoch, expected) in [
-            (4, "predates submission"),
-            (
-                default_policy().retention_epoch,
-                "earlier than retention epoch",
-            ),
-        ] {
-            let state = make_state();
-            let mut block = state.block(block_header_at_epoch(consensus_epoch));
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-            let record = stx
-                .world
-                .pin_manifests
-                .get(&default_digest())
-                .expect("pending record")
-                .clone();
-            let (envelope, _) = build_envelope(&record, &checked_ed25519_keypair());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0043, "register_manifest_rejects_duplicate_alias_binding", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "43a68af863ab1e66af0b42285d3d4ea484009e41ba4cd472806b15c4dfb0566a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alias = default_alias_binding(); let duplicate_alias = alias_binding_for( second_digest(), "sora", "docs", 5, default_policy().retention_epoch, ); let first = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(alias.clone()), successor_of: None, }; first .execute(&alice(), &mut stx) .expect("first alias registration succeeds"); let alice_balance_after_first = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_after_first = pin_fee_balance(&stx, &treasury_account); let second = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xBB), alias: Some(duplicate_alias), successor_of: None, }; let err = second .execute(&alice(), &mut stx) .expect_err("duplicate alias must be rejected"); match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => { sorafs_isi_exact_check!(bool => message.contains("alias `sora/docs` is already bound"), "unexpected error message: {message}") } other => panic!("unexpected error: {other:?}"), } sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &alice()), alice_balance_after_first, "duplicate alias replay must not charge the submitter again"); sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &treasury_account), treasury_balance_after_first, "duplicate alias replay must not credit treasury again"); });
 
-            let error = ApprovePinManifest {
-                digest: default_digest(),
-                council_envelope: Some(envelope),
-                council_envelope_digest: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("consensus-time approval boundary must fail closed");
-            assert!(matches!(
-                error,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains(expected)
-            ));
-            assert_eq!(
-                stx.world
-                    .pin_manifests
-                    .get(&default_digest())
-                    .expect("record remains")
-                    .status,
-                PinStatus::Pending
-            );
-        }
-    }
-
-    #[test]
-    fn register_manifest_rejects_unknown_chunker_profile() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.chunking.profile_id = ProfileId(u32::MAX);
-        let instruction = RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode invalid manifest fixture"),
-            alias: None,
-            successor_of: None,
-        };
-        let err = instruction
-            .execute(&alice(), &mut stx)
-            .expect_err("registration must reject unknown chunker profile");
-
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("manifest payload failed validation")
-        ));
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_inert_commitments_and_expired_retention_before_fee() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let base = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-
-        let mut inert_manifest_payload = manifest_fixture(0xAA);
-        inert_manifest_payload.root_cid[4..].fill(0);
-        let mut zero_manifest = base.clone();
-        zero_manifest.manifest_payload = inert_manifest_payload
-            .encode()
-            .expect("encode inert manifest fixture");
-        let mut inert_chunk_digest_manifest = manifest_fixture(0xAA);
-        inert_chunk_digest_manifest.chunk_digest_sha3_256 = [0; 32];
-        let mut zero_chunks = base.clone();
-        zero_chunks.manifest_payload = inert_chunk_digest_manifest
-            .encode()
-            .expect("encode inert chunk-digest fixture");
-        let mut zero_retention_payload = manifest_fixture(0xAA);
-        zero_retention_payload.pin_policy.retention_epoch = 0;
-        let mut zero_retention = base.clone();
-        zero_retention.manifest_payload = zero_retention_payload
-            .encode()
-            .expect("encode zero-retention fixture");
-        let mut zero_successor = base.clone();
-        zero_successor.successor_of = Some(ManifestDigest::new([0; 32]));
-
-        for (instruction, expected) in [
-            (zero_manifest, "root CID digest must not be all zero"),
-            (
-                zero_chunks,
-                "manifest chunk-plan SHA3-256 digest must not be zero",
-            ),
-            (zero_retention, "pin retention epoch must be positive"),
-            (zero_successor, "successor manifest digest must not be zero"),
-        ] {
-            let err = instruction
-                .execute(&alice(), &mut stx)
-                .expect_err("inert manifest commitment must be rejected");
-            assert!(matches!(
-                err,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains(expected)
-            ));
-        }
-
-        let expired_state = make_state();
-        let mut expired_block =
-            expired_state.block(block_header_at_epoch(default_policy().retention_epoch));
-        let mut expired_stx = expired_block.transaction();
-        seed_test_call_hash(&mut expired_stx);
-        let error = base
-            .execute(&alice(), &mut expired_stx)
-            .expect_err("consensus-time submission at retention expiry must fail closed");
-        assert!(
-            smart_contract_error_message(&error).contains("must be greater than submission epoch")
-        );
-
-        assert_eq!(stx.world.pin_manifests.iter().count(), 0);
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_malformed_noncanonical_and_oversized_payloads_atomically() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let canonical = default_manifest_payload();
-        let alternate = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(0);
-            norito::to_bytes(&manifest_fixture(0xAA)).expect("encode alternate layout")
-        };
-        assert_ne!(alternate, canonical, "test requires a non-canonical layout");
-        let mut trailing = canonical;
-        trailing.push(0);
-        let mut allocation_bomb = manifest_fixture(0xAA);
-        allocation_bomb
-            .alias_claims
-            .push(sorafs_manifest::AliasClaim {
-                name: "bomb".to_owned(),
-                namespace: "adversarial".to_owned(),
-                proof: vec![0xA5; sorafs_manifest::MAX_MANIFEST_ALIAS_PROOF_BYTES + 1],
-            });
-        let allocation_bomb = allocation_bomb
-            .encode()
-            .expect("encode allocation-bomb manifest fixture");
-        assert!(
-            allocation_bomb.len() <= sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES,
-            "resource-limit fixture must pass the outer byte ceiling"
-        );
-
-        for (payload, expected) in [
-            (Vec::new(), "manifest payload has"),
-            (vec![0xFF, 0x00, 0x81], "invalid canonical ManifestV1"),
-            (
-                vec![0xA5; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1],
-                "manifest payload has",
-            ),
-            (alternate, "canonical Norito encoding"),
-            (trailing, "ManifestV1"),
-            (allocation_bomb, "invalid canonical ManifestV1"),
-        ] {
-            let error = RegisterPinManifest {
-                manifest_payload: payload,
-                alias: None,
-                successor_of: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("invalid manifest payload must fail");
-            assert!(matches!(
-                error,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains(expected)
-            ));
-            assert_eq!(stx.world.pin_manifests.iter().count(), 0);
-            assert_eq!(stx.world.replication_orders.iter().count(), 0);
-        }
-
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_invalid_policy() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.pin_policy.min_replicas = 0;
-        let instruction = RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode invalid policy fixture"),
-            alias: None,
-            successor_of: None,
-        };
-        let err = instruction
-            .execute(&alice(), &mut stx)
-            .expect_err("registration must reject invalid policy");
-
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("manifest payload failed validation")
-        ));
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_with_alias_persists_binding() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alias = default_alias_binding();
-        let instruction = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(alias.clone()),
-            successor_of: None,
-        };
-
-        instruction
-            .execute(&alice(), &mut stx)
-            .expect("register manifest with alias");
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        let stored_alias = stored.alias.as_ref().expect("alias stored");
-        assert_eq!(stored_alias.name, alias.name);
-        assert_eq!(stored_alias.namespace, alias.namespace);
-        let alias_record = stx
-            .world
-            .manifest_aliases
-            .get(&ManifestAliasId::from(&alias))
-            .expect("alias binding stored");
-        assert!(alias_record.targets_manifest(&default_digest()));
-        assert_eq!(alias_record.bound_epoch, 5);
-    }
-
-    #[test]
-    fn approve_manifest_with_alias_records_council_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alias = default_alias_binding();
-
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(alias.clone()),
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let stored_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .cloned()
-            .expect("manifest stored");
-        let council_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![council_approval_signer("council-a", &council_key, 0, None)],
-        );
-        let (envelope, _) = build_envelope(&stored_record, &council_key);
-
-        ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("approve manifest");
-
-        let alias_id = ManifestAliasId::from(&alias);
-        let alias_record = stx
-            .world
-            .manifest_aliases
-            .get(&alias_id)
-            .expect("alias record stored");
-        assert!(alias_record.targets_manifest(&default_digest()));
-        assert_eq!(alias_record.bound_epoch, 5);
-        assert_eq!(alias_record.expiry_epoch, default_policy().retention_epoch);
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored after approval");
-        assert!(stored.council_envelope_digest.is_some());
-    }
-
-    #[test]
-    fn register_manifest_auto_issues_replication_order_for_matching_capacity() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, mut declaration) = capacity_record_with_owner(&alice());
-        declaration.valid_from_epoch = 4;
-        declaration.valid_until_epoch = 20;
-        seed_provider_owners(&mut stx, &[provider], &alice());
-        stx.world
-            .capacity_declarations
-            .insert(provider, declaration);
-
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.pin_policy.min_replicas = 1;
-        let manifest_digest =
-            ManifestDigest::from_manifest(&manifest).expect("derive manifest digest");
-        RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode manifest"),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("register manifest");
-
-        let (_order_id, order) = stx
-            .world
-            .replication_orders
-            .iter()
-            .next()
-            .expect("auto replication order stored");
-        assert_eq!(order.manifest_digest, manifest_digest);
-        assert_eq!(order.issued_epoch, 5);
-        assert_eq!(order.deadline_epoch, 6);
-
-        let decoded = norito::decode_from_bytes::<ReplicationOrderV1>(&order.canonical_order)
-            .expect("decode order");
-        assert_eq!(decoded.target_replicas, 1);
-        assert_eq!(decoded.assignments.len(), 1);
-        assert_eq!(decoded.assignments[0].provider_id, *provider.as_bytes());
-        assert_eq!(decoded.assignments[0].slice_gib, 1);
-    }
-
-    #[test]
-    fn automatic_replication_skips_provider_without_completion_authority() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, mut declaration) = capacity_record_with_owner(&alice());
-        declaration.valid_from_epoch = 4;
-        declaration.valid_until_epoch = 20;
-        stx.world.provider_owners.insert(provider, alice());
-        stx.world
-            .capacity_declarations
-            .insert(provider, declaration);
-
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.pin_policy.min_replicas = 1;
-        RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode manifest"),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("manifest registration remains valid without an eligible replication provider");
-
-        assert!(
-            stx.world.replication_orders.iter().next().is_none(),
-            "automatic replication must not assign a provider without a completion authority"
-        );
-    }
-
-    #[test]
-    fn automatic_replication_timestamp_overflow_fails_before_fee_or_state_mutation() {
-        let state = make_state();
-        let submitted_epoch = u64::MAX / AUTO_REPLICATION_ORDER_SECS_PER_EPOCH + 1;
-        let mut block = state.block(block_header_at_epoch(submitted_epoch));
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, mut declaration) = capacity_record_with_owner(&alice());
-        declaration.valid_from_epoch = 0;
-        declaration.valid_until_epoch = u64::MAX;
-        seed_provider_owners(&mut stx, &[provider], &alice());
-        stx.world
-            .capacity_declarations
-            .insert(provider, declaration);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let mut manifest = manifest_fixture(0xAA);
-        manifest.pin_policy.min_replicas = 1;
-        manifest.pin_policy.retention_epoch = u64::MAX;
-        let error = RegisterPinManifest {
-            manifest_payload: manifest.encode().expect("encode manifest"),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("automatic replication time overflow must fail closed");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("issuance time overflow")
-        ));
-        assert_eq!(stx.world.pin_manifests.iter().count(), 0);
-        assert_eq!(stx.world.replication_orders.iter().count(), 0);
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn approval_replication_overflow_does_not_publish_pending_alias() {
-        let state = make_state();
-        let approval_epoch = u64::MAX / AUTO_REPLICATION_ORDER_SECS_PER_EPOCH + 1;
-        let mut block = state.block(block_header_at_epoch(approval_epoch));
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, mut declaration) = capacity_record_with_owner(&alice());
-        declaration.valid_from_epoch = 0;
-        declaration.valid_until_epoch = u64::MAX;
-        seed_provider_owners(&mut stx, &[provider], &alice());
-        stx.world
-            .capacity_declarations
-            .insert(provider, declaration);
-
-        let alias = default_alias_binding();
-        let mut policy = default_policy();
-        policy.min_replicas = 1;
-        policy.retention_epoch = approval_epoch + 1;
-        let record = PinManifestRecord::new(
-            default_digest(),
-            default_root_cid(),
-            default_chunker(),
-            default_chunk_digest(),
-            por_root_for_manifest(default_digest()),
-            default_content_length(),
-            policy,
-            alice(),
-            approval_epoch,
-            Some(alias.clone()),
-            None,
-            Metadata::default(),
-        );
-        insert_pin_record_with_accounting(&mut stx, record.clone());
-        let council_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![council_approval_signer("council-a", &council_key, 0, None)],
-        );
-        let (envelope, _) = build_envelope(&record, &council_key);
-
-        let error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("automatic replication overflow must fail approval atomically");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("issuance time overflow")
-        ));
-        assert_eq!(
-            stx.world
-                .pin_manifests
-                .get(&default_digest())
-                .expect("pending manifest remains")
-                .status,
-            PinStatus::Pending
-        );
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_none(),
-            "failed approval must not publish the pending alias"
-        );
-        assert_eq!(stx.world.replication_orders.iter().count(), 0);
-    }
-
-    #[test]
-    fn register_manifest_rejects_duplicate_alias_binding() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let alias = default_alias_binding();
-        let duplicate_alias = alias_binding_for(
-            second_digest(),
-            "sora",
-            "docs",
-            5,
-            default_policy().retention_epoch,
-        );
-        let first = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(alias.clone()),
-            successor_of: None,
-        };
-        first
-            .execute(&alice(), &mut stx)
-            .expect("first alias registration succeeds");
-        let alice_balance_after_first = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_after_first = pin_fee_balance(&stx, &treasury_account);
-
-        let second = RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xBB),
-            alias: Some(duplicate_alias),
-            successor_of: None,
-        };
-        let err = second
-            .execute(&alice(), &mut stx)
-            .expect_err("duplicate alias must be rejected");
-
-        match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => assert!(
-                message.contains("alias `sora/docs` is already bound"),
-                "unexpected error message: {message}"
-            ),
-            other => panic!("unexpected error: {other:?}"),
-        }
-        assert_eq!(
-            pin_fee_balance(&stx, &alice()),
-            alice_balance_after_first,
-            "duplicate alias replay must not charge the submitter again"
-        );
-        assert_eq!(
-            pin_fee_balance(&stx, &treasury_account),
-            treasury_balance_after_first,
-            "duplicate alias replay must not credit treasury again"
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_duplicate_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("first manifest registration succeeds");
-        let alice_balance_after_first = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_after_first = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("duplicate manifest digest must be rejected");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("already registered"),
-            "unexpected error message: {message}"
-        );
-        assert_eq!(
-            pin_fee_balance(&stx, &alice()),
-            alice_balance_after_first,
-            "duplicate digest replay must not charge the submitter again"
-        );
-        assert_eq!(
-            pin_fee_balance(&stx, &treasury_account),
-            treasury_balance_after_first,
-            "duplicate digest replay must not credit treasury again"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0044, "register_manifest_rejects_duplicate_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3f6f71eebb6c3e2b392f12eaf9f205d138b7451cc0f03170bd423b4af06a4750", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("first manifest registration succeeds"); let alice_balance_after_first = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_after_first = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect_err("duplicate manifest digest must be rejected"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("already registered"), "unexpected error message: {message}"); sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &alice()), alice_balance_after_first, "duplicate digest replay must not charge the submitter again"); sorafs_isi_exact_check!(eq => pin_fee_balance(&stx, &treasury_account), treasury_balance_after_first, "duplicate digest replay must not credit treasury again"); });
 
     #[test]
     fn register_manifest_rejects_empty_alias_proof_without_side_effects() {
@@ -10684,59 +8673,13 @@ mod sorafs_tests {
         assert_alias_registration_rejected_without_fee(alias, "alias proof must not be empty");
     }
 
-    #[test]
-    fn register_manifest_rejects_oversized_alias_proof_without_side_effects() {
-        let alias = ManifestAliasBinding {
-            name: "docs".into(),
-            namespace: "sora".into(),
-            proof: vec![0xA5; MAX_ALIAS_PROOF_BYTES + 1],
-        };
-        assert_alias_registration_rejected_without_fee(alias, "maximum is");
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0045, "register_manifest_rejects_oversized_alias_proof_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fb5d540b51c28f6161f632005766242fc01218afcfbabf732031072dfba4a108", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let alias = ManifestAliasBinding { name: "docs".into(), namespace: "sora".into(), proof: vec![0xA5; MAX_ALIAS_PROOF_BYTES + 1], }; assert_alias_registration_rejected_without_fee(alias, "maximum is"); });
 
-    #[test]
-    fn register_manifest_rejects_alias_proof_alias_mismatch_without_side_effects() {
-        let mut alias = alias_binding_for(
-            default_digest(),
-            "sora",
-            "other",
-            5,
-            default_policy().retention_epoch,
-        );
-        alias.name = "docs".to_owned();
-        assert_alias_registration_rejected_without_fee(
-            alias,
-            "does not match requested alias `sora/docs`",
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0046, "register_manifest_rejects_alias_proof_alias_mismatch_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "65eb074580e6635c1eb5dea777624720199e68fa355d890c37f3a880de331ffa", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut alias = alias_binding_for( default_digest(), "sora", "other", 5, default_policy().retention_epoch, ); alias.name = "docs".to_owned(); assert_alias_registration_rejected_without_fee( alias, "does not match requested alias `sora/docs`", ); });
 
-    #[test]
-    fn register_manifest_rejects_alias_proof_with_wrong_epoch_commitments() {
-        assert_alias_registration_rejected_without_fee(
-            alias_binding_for(
-                default_digest(),
-                "sora",
-                "docs",
-                4,
-                default_policy().retention_epoch,
-            ),
-            "alias proof bound_at",
-        );
-        assert_alias_registration_rejected_without_fee(
-            alias_binding_for(default_digest(), "sora", "docs", 5, 41),
-            "alias proof expiry_epoch",
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0047, "register_manifest_rejects_alias_proof_with_wrong_epoch_commitments", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "229486255a5991500ba234408f2d2e8615194e2f95c4983a78cd47c40fa75e14", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { assert_alias_registration_rejected_without_fee( alias_binding_for( default_digest(), "sora", "docs", 4, default_policy().retention_epoch, ), "alias proof bound_at", ); assert_alias_registration_rejected_without_fee( alias_binding_for(default_digest(), "sora", "docs", 5, 41), "alias proof expiry_epoch", ); });
 
-    #[test]
-    fn register_manifest_rejects_alias_whitespace_without_side_effects() {
-        let alias = ManifestAliasBinding {
-            name: "docs ".into(),
-            namespace: "sora".into(),
-            proof: Vec::new(),
-        };
-        assert_alias_registration_rejected_without_fee(alias, "surrounding whitespace");
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0048, "register_manifest_rejects_alias_whitespace_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "99513b05d16528c9cddaf3d4a7c194862088e0bdea4d086108dcb21a8ebfcc7a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let alias = ManifestAliasBinding { name: "docs ".into(), namespace: "sora".into(), proof: Vec::new(), }; assert_alias_registration_rejected_without_fee(alias, "surrounding whitespace"); });
 
     #[test]
     fn register_manifest_rejects_malformed_alias_proof_without_side_effects() {
@@ -10776,16 +8719,12 @@ mod sorafs_tests {
         match err {
             InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
                 message,
-            )) => assert!(
-                message.contains("alias `sora/docs` is already associated"),
-                "unexpected error message: {message}"
-            ),
+            )) => {
+                sorafs_isi_exact_check!(bool => message.contains("alias `sora/docs` is already associated"), "unexpected error message: {message}")
+            }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(
-            stx.world.pin_manifests.get(&default_digest()).is_none(),
-            "rejected stale-alias registration must not store a pin manifest"
-        );
+        sorafs_isi_exact_check!(bool => stx.world.pin_manifests.get(&default_digest()).is_none(), "rejected stale-alias registration must not store a pin manifest");
         assert_pin_fee_balances_unchanged(
             &stx,
             &alice(),
@@ -10795,579 +8734,31 @@ mod sorafs_tests {
         );
     }
 
-    #[test]
-    fn register_manifest_rejects_alias_proof_manifest_mismatch() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0049, "register_manifest_rejects_alias_proof_manifest_mismatch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5b5357ba3da14770c53541fdafc452348df5e81be3ee9c022ccbd549f7e118d8", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let mismatched_alias = alias_binding_for( second_digest(), "sora", "docs", 5, default_policy().retention_epoch, ); let instruction = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(mismatched_alias), successor_of: None, }; let err = instruction .execute(&alice(), &mut stx) .expect_err("registration must reject mismatched alias proof"); match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => { sorafs_isi_exact_check!(bool => message.contains( "alias proof manifest CID does not match content root registered for manifest" ), "unexpected error message: {message}") } other => panic!("unexpected error: {other:?}"), } assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let mismatched_alias = alias_binding_for(
-            second_digest(),
-            "sora",
-            "docs",
-            5,
-            default_policy().retention_epoch,
-        );
-        let instruction = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(mismatched_alias),
-            successor_of: None,
-        };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0050, "register_manifest_rejects_invalid_alias_characters", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "537abe20b8c2dd58cd0ac8729243b480cd8f6997f95e526b7f272b544f3f53fb", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let alias = ManifestAliasBinding { name: "Docs".into(), namespace: "sora".into(), proof: Vec::new(), }; let instruction = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: Some(alias), successor_of: None, }; let err = instruction .execute(&alice(), &mut stx) .expect_err("registration must reject invalid alias"); match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => { sorafs_isi_exact_check!(bool => message.contains("alias name `Docs`"), "unexpected error message: {message}") } other => panic!("unexpected error: {other:?}"), } assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let err = instruction
-            .execute(&alice(), &mut stx)
-            .expect_err("registration must reject mismatched alias proof");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0051, "register_manifest_with_approved_predecessor_persists_successor_of", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ae18214217e05562275930b2b76ebad3f27f307035db4a40b9bf8c8645967354", "93993e8992c64612470a71c4c808120a709b78b103b2592410e15acfd1a583e8", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xBB), alias: None, successor_of: None, } .execute(&alice(), &mut stx) .expect("register predecessor manifest"); RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xCC), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect("register successor manifest"); let stored = stx .world .pin_manifests .get(&third_digest()) .expect("successor manifest stored"); assert_eq!(stored.successor_of, Some(second_digest())); assert_eq!(stored.status, PinStatus::Approved(5)); });
 
-        match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => assert!(
-                message.contains(
-                    "alias proof manifest CID does not match content root registered for manifest"
-                ),
-                "unexpected error message: {message}"
-            ),
-            other => panic!("unexpected error: {other:?}"),
-        }
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0052, "register_manifest_rejects_self_successor_reference", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "aff7f077a23604c560b7b6fc5e96162fbf60f639379cde57fedda9b5015cf5ce", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(default_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject self successor"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("cannot declare itself as successor"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-    #[test]
-    fn register_manifest_rejects_invalid_alias_characters() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let alias = ManifestAliasBinding {
-            name: "Docs".into(),
-            namespace: "sora".into(),
-            proof: Vec::new(),
-        };
-        let instruction = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: Some(alias),
-            successor_of: None,
-        };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0053, "register_manifest_rejects_unregistered_predecessor", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b563a3dec51b0b36c196eaca76857e7f52094358b4dc25994bd73a5d1320a6b4", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject missing predecessor"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("is not registered"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let err = instruction
-            .execute(&alice(), &mut stx)
-            .expect_err("registration must reject invalid alias");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0054, "register_manifest_rejects_pending_predecessor", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6b7be6c02ccffd38b31957f49fab32dc64f0e2bc610ed48ad00f354e6377d756", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, second_digest(), [0xEE; 32]); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject pending predecessor"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("must be approved before registering successor"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => assert!(
-                message.contains("alias name `Docs`"),
-                "unexpected error message: {message}"
-            ),
-            other => panic!("unexpected error: {other:?}"),
-        }
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0055, "register_manifest_rejects_retired_predecessor", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a99e2969825c8738236bf8d12dbf027801148e11283452b592076befb2770885", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_manifest_with_status( &mut stx, second_digest(), [0xEE; 32], None, PinStatus::Retired(7), ); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject retired predecessor"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("must be approved and live"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-    #[test]
-    fn register_manifest_with_approved_predecessor_persists_successor_of() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0056, "register_manifest_rejects_predecessor_without_lineage_summary", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4bf3f1ccac6b289552db18591b981696e22372b55eb7422969798567563f4589", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_manifest_with_status( &mut stx, second_digest(), [0xEE; 32], None, PinStatus::Approved(5), ); stx.world .smart_contract_state .remove(pin_lineage_key(&second_digest())); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xCC), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject a predecessor without authenticated lineage"); let message = match &err { InstructionExecutionError::InvariantViolation(message) => message.as_ref(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("has no lineage summary"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xBB),
-            alias: None,
-            successor_of: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("register predecessor manifest");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0057, "register_manifest_rejects_successor_fanout_limit", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6edd040dfe9c5efdbc6b82f82e83c666ba0c05c605aaaf319202f8c59125cdcf", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_pin_policy.max_successor_fanout = 1; insert_manifest_with_status( &mut stx, second_digest(), [0xEE; 32], None, PinStatus::Approved(5), ); RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xCC), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect("first direct successor remains within the fanout limit"); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let err = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xDD), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("registration must reject excess direct successors"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("successor fanout 2 exceeds configured maximum 1"), "unexpected error message: {message}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xCC),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect("register successor manifest");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0058, "retired_successor_does_not_reopen_the_parent_fanout_ceiling", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2f97500de5f34608791dccfc1d3ee042e971f7801b7c24e154cb41cbb2da3d4e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_pin_policy.max_successor_fanout = 1; insert_manifest_with_status( &mut stx, second_digest(), [0xEE; 32], None, PinStatus::Approved(5), ); RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect("first direct successor remains within the fanout ceiling"); RetirePinManifest { digest: default_digest(), reason: Some("superseded".to_owned()), } .execute(&alice(), &mut stx) .expect("retire the first successor"); let parent_lineage = read_pin_lineage(stx.world(), &second_digest()) .expect("valid lineage state") .expect("parent lineage exists"); sorafs_isi_exact_check!(eq => parent_lineage.direct_successor_count, 1, "retained successor history must continue consuming fanout"); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let error = RegisterPinManifest { manifest_payload: manifest_payload_for_seed(0xDD), alias: None, successor_of: Some(second_digest()), } .execute(&alice(), &mut stx) .expect_err("retirement must not recycle the retained lineage slot"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&error) .contains("successor fanout 2 exceeds configured maximum 1")); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&third_digest())
-            .expect("successor manifest stored");
-        assert_eq!(stored.successor_of, Some(second_digest()));
-        assert_eq!(stored.status, PinStatus::Approved(5));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0059, "register_manifest_rejects_lineage_beyond_consensus_depth_limit", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3a7dae20fe8dcc91eee47ee83252edc937d045c430873710a713cd0160369f98", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_pin_policy.max_lineage_depth = 1; insert_manifest_with_status( &mut stx, second_digest(), [0xEE; 32], None, PinStatus::Approved(4), ); insert_manifest_with_status( &mut stx, third_digest(), [0xEF; 32], Some(second_digest()), PinStatus::Approved(5), ); let alice_balance_before = pin_fee_balance(&stx, &alice()); let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone(); let treasury_balance_before = pin_fee_balance(&stx, &treasury_account); let error = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: Some(third_digest()), } .execute(&alice(), &mut stx) .expect_err("lineage beyond the consensus depth limit must reject"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&error).contains("configured maximum depth 1"), "unexpected error: {error:?}"); assert_pin_fee_balances_unchanged( &stx, &alice(), alice_balance_before, &treasury_account, treasury_balance_before, ); });
 
-    #[test]
-    fn register_manifest_rejects_self_successor_reference() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0060, "approve_manifest_records_council_digest_for_auto_approved_manifest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4784d5a940574664c1e4269f4c2ae86bb10b6ab3fc1a2639dd8e1c6b4f90486a", "4818f2f92d100175f94b26150acc16834b45ee61281c8f66d00b2bbaff598034", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let stored_record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .clone(); let council_key = checked_ed25519_keypair(); let (envelope, _) = build_trusted_envelope(&mut stx, &stored_record, &council_key); let expected_digest = { let hash = blake3_hash(&envelope); let mut out = [0u8; 32]; out.copy_from_slice(hash.as_bytes()); out }; let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, }; approve .execute(&alice(), &mut stx) .expect("approve manifest"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert!(matches!(stored.status, PinStatus::Approved(5))); assert_eq!(stored.council_envelope_digest, Some(expected_digest)); });
 
-        let err = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(default_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject self successor");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("cannot declare itself as successor"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_unregistered_predecessor() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject missing predecessor");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("is not registered"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_pending_predecessor() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, second_digest(), [0xEE; 32]);
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject pending predecessor");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("must be approved before registering successor"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_retired_predecessor() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_manifest_with_status(
-            &mut stx,
-            second_digest(),
-            [0xEE; 32],
-            None,
-            PinStatus::Retired(7),
-        );
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject retired predecessor");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("must be approved and live"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_predecessor_without_lineage_summary() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_manifest_with_status(
-            &mut stx,
-            second_digest(),
-            [0xEE; 32],
-            None,
-            PinStatus::Approved(5),
-        );
-        stx.world
-            .smart_contract_state
-            .remove(pin_lineage_key(&second_digest()));
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xCC),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject a predecessor without authenticated lineage");
-        let message = match &err {
-            InstructionExecutionError::InvariantViolation(message) => message.as_ref(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("has no lineage summary"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_successor_fanout_limit() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        stx.gov.sorafs_pin_policy.max_successor_fanout = 1;
-        insert_manifest_with_status(
-            &mut stx,
-            second_digest(),
-            [0xEE; 32],
-            None,
-            PinStatus::Approved(5),
-        );
-        RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xCC),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect("first direct successor remains within the fanout limit");
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let err = RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xDD),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("registration must reject excess direct successors");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("successor fanout 2 exceeds configured maximum 1"),
-            "unexpected error message: {message}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn retired_successor_does_not_reopen_the_parent_fanout_ceiling() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        stx.gov.sorafs_pin_policy.max_successor_fanout = 1;
-        insert_manifest_with_status(
-            &mut stx,
-            second_digest(),
-            [0xEE; 32],
-            None,
-            PinStatus::Approved(5),
-        );
-        RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect("first direct successor remains within the fanout ceiling");
-        RetirePinManifest {
-            digest: default_digest(),
-            reason: Some("superseded".to_owned()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect("retire the first successor");
-
-        let parent_lineage = read_pin_lineage(stx.world(), &second_digest())
-            .expect("valid lineage state")
-            .expect("parent lineage exists");
-        assert_eq!(
-            parent_lineage.direct_successor_count, 1,
-            "retained successor history must continue consuming fanout"
-        );
-
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-        let error = RegisterPinManifest {
-            manifest_payload: manifest_payload_for_seed(0xDD),
-            alias: None,
-            successor_of: Some(second_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("retirement must not recycle the retained lineage slot");
-
-        assert!(
-            smart_contract_error_message(&error)
-                .contains("successor fanout 2 exceeds configured maximum 1")
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn register_manifest_rejects_lineage_beyond_consensus_depth_limit() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        stx.gov.sorafs_pin_policy.max_lineage_depth = 1;
-        insert_manifest_with_status(
-            &mut stx,
-            second_digest(),
-            [0xEE; 32],
-            None,
-            PinStatus::Approved(4),
-        );
-        insert_manifest_with_status(
-            &mut stx,
-            third_digest(),
-            [0xEF; 32],
-            Some(second_digest()),
-            PinStatus::Approved(5),
-        );
-        let alice_balance_before = pin_fee_balance(&stx, &alice());
-        let treasury_account = stx.gov.sorafs_pin_fee_treasury_account.clone();
-        let treasury_balance_before = pin_fee_balance(&stx, &treasury_account);
-
-        let error = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: Some(third_digest()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("lineage beyond the consensus depth limit must reject");
-
-        assert!(
-            smart_contract_error_message(&error).contains("configured maximum depth 1"),
-            "unexpected error: {error:?}"
-        );
-        assert_pin_fee_balances_unchanged(
-            &stx,
-            &alice(),
-            alice_balance_before,
-            &treasury_account,
-            treasury_balance_before,
-        );
-    }
-
-    #[test]
-    fn approve_manifest_records_council_digest_for_auto_approved_manifest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let stored_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .clone();
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _) = build_trusted_envelope(&mut stx, &stored_record, &council_key);
-        let expected_digest = {
-            let hash = blake3_hash(&envelope);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(hash.as_bytes());
-            out
-        };
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        };
-        approve
-            .execute(&alice(), &mut stx)
-            .expect("approve manifest");
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert!(matches!(stored.status, PinStatus::Approved(5)));
-        assert_eq!(stored.council_envelope_digest, Some(expected_digest));
-    }
-
-    #[test]
-    fn approve_manifest_rejects_mismatched_manifest_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let stored_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .clone();
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _signature_hex) =
-            build_trusted_envelope(&mut stx, &stored_record, &council_key);
-
-        let mut invalid_json =
-            String::from_utf8(envelope.clone()).expect("envelope is valid UTF-8 JSON");
-        let manifest_hex = hex::encode(default_digest().as_bytes());
-        let bogus_manifest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        invalid_json = invalid_json.replacen(&manifest_hex, bogus_manifest, 1);
-        let invalid_envelope = invalid_json.into_bytes();
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(invalid_envelope),
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject mismatched manifest digest");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("manifest digest"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0061, "approve_manifest_rejects_mismatched_manifest_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bd82d999b46a318a1846a35945fdd9ce05c85cb7e636fb69c464f5101f26de95", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let stored_record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .clone(); let council_key = checked_ed25519_keypair(); let (envelope, _signature_hex) = build_trusted_envelope(&mut stx, &stored_record, &council_key); let mut invalid_json = String::from_utf8(envelope.clone()).expect("envelope is valid UTF-8 JSON"); let manifest_hex = hex::encode(default_digest().as_bytes()); let bogus_manifest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"; invalid_json = invalid_json.replacen(&manifest_hex, bogus_manifest, 1); let invalid_envelope = invalid_json.into_bytes(); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(invalid_envelope), council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject mismatched manifest digest"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("manifest digest"), "unexpected error message: {message}"); });
 
     #[test]
     fn approve_manifest_rejects_invalid_signature() {
@@ -11418,11 +8809,7 @@ mod sorafs_tests {
             )) => message,
             other => panic!("unexpected error: {other:?}"),
         };
-        assert!(
-            message.contains("failed to verify council signature")
-                || message.contains("invalid council signature material"),
-            "unexpected error message: {message}"
-        );
+        sorafs_isi_exact_check!(bool => message.contains("failed to verify council signature") || message.contains("invalid council signature material"), "unexpected error message: {message}");
     }
 
     #[test]
@@ -11470,10 +8857,7 @@ mod sorafs_tests {
             )) => message,
             other => panic!("unexpected error: {other:?}"),
         };
-        assert!(
-            message.contains("signature payload must not be all zero"),
-            "unexpected error message: {message}"
-        );
+        sorafs_isi_exact_check!(bool => message.contains("signature payload must not be all zero"), "unexpected error message: {message}");
     }
 
     #[test]
@@ -11530,10 +8914,7 @@ mod sorafs_tests {
                 ) => message,
                 other => panic!("unexpected error for {label} signer key: {other:?}"),
             };
-            assert!(
-                message.contains("failed to parse council signer"),
-                "{label} signer key produced unexpected error message: {message}"
-            );
+            sorafs_isi_exact_check!(bool => message.contains("failed to parse council signer"), "{label} signer key produced unexpected error message: {message}");
         }
     }
 
@@ -11589,748 +8970,40 @@ mod sorafs_tests {
                 ) => message,
                 other => panic!("unexpected error: {other:?}"),
             };
-            assert!(
-                message.contains("invalid council signature material"),
-                "{label} signature R produced unexpected error message: {message}"
-            );
-            assert!(
-                !message.contains("failed to verify council signature"),
-                "{label} signature R reached backend verification: {message}"
-            );
+            sorafs_isi_exact_check!(bool => message.contains("invalid council signature material"), "{label} signature R produced unexpected error message: {message}");
+            sorafs_isi_exact_check!(bool => !message.contains("failed to verify council signature"), "{label} signature R reached backend verification: {message}");
         }
     }
 
-    #[test]
-    fn approve_manifest_rejects_self_selected_signer_and_below_quorum() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest")
-            .clone();
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0062, "approve_manifest_rejects_self_selected_signer_and_below_quorum", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "15aaaf04086f3f90ff8d72c30ef1ffc65ddc08bbf9231b946f23ded69d27c9a6", "851adb3e9a194db079a7f22b6ad46d7f3f7dcb7a499df5696566718c3c5c708b", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest") .clone(); let trusted_key = checked_ed25519_keypair(); let second_trusted_key = checked_ed25519_keypair(); let attacker_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![council_approval_signer("council-a", &trusted_key, 0, None)], ); let (attacker_envelope, _) = build_envelope(&record, &attacker_key); let untrusted_error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(attacker_envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("an envelope must not self-select its approval key"); sorafs_isi_exact_check!(bool => matches!( untrusted_error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("not present in the governed approval roster") )); set_council_approval_policy( &mut stx, 2, vec![ council_approval_signer("council-a", &trusted_key, 0, None), council_approval_signer("council-b", &second_trusted_key, 0, None), ], ); let (single_signature_envelope, _) = build_envelope(&record, &trusted_key); let quorum_error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(single_signature_envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("one trusted signature must not satisfy a two-signer quorum"); sorafs_isi_exact_check!(bool => matches!( quorum_error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("has 1 active trusted signatures") && message.contains("approval quorum is 2") )); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert_eq!(stored.status, PinStatus::Pending); assert!(stored.council_envelope_digest.is_none()); });
 
-        let trusted_key = checked_ed25519_keypair();
-        let second_trusted_key = checked_ed25519_keypair();
-        let attacker_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![council_approval_signer("council-a", &trusted_key, 0, None)],
-        );
-        let (attacker_envelope, _) = build_envelope(&record, &attacker_key);
-        let untrusted_error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(attacker_envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("an envelope must not self-select its approval key");
-        assert!(matches!(
-            untrusted_error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("not present in the governed approval roster")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0063, "approve_manifest_rejects_not_yet_active_governed_signer", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "01415743589ecea988ebe492d0b05393a1a30767d37c6c7f4f2af79a2e9845f2", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest") .clone(); let active_key = checked_ed25519_keypair(); let future_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![ council_approval_signer("council-active", &active_key, 0, None), council_approval_signer("council-future", &future_key, 2, None), ], ); let (envelope, _) = build_envelope(&record, &future_key); let error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("a scheduled future key must not approve early"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("is not active until block 2") && message.contains("executing block is 1") )); sorafs_isi_exact_check!(eq => stx.world .pin_manifests .get(&default_digest()) .expect("manifest remains stored") .status, PinStatus::Pending); });
 
-        set_council_approval_policy(
-            &mut stx,
-            2,
-            vec![
-                council_approval_signer("council-a", &trusted_key, 0, None),
-                council_approval_signer("council-b", &second_trusted_key, 0, None),
-            ],
-        );
-        let (single_signature_envelope, _) = build_envelope(&record, &trusted_key);
-        let quorum_error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(single_signature_envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("one trusted signature must not satisfy a two-signer quorum");
-        assert!(matches!(
-            quorum_error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("has 1 active trusted signatures")
-                && message.contains("approval quorum is 2")
-        ));
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert_eq!(stored.status, PinStatus::Pending);
-        assert!(stored.council_envelope_digest.is_none());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0064, "approve_manifest_rejects_revoked_signer_despite_backdated_approval_epoch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "20f5b60e6be251f574448bff3a17a4cd6f5eb3098b486e2371cfe3e37fdc01ce", "851adb3e9a194db079a7f22b6ad46d7f3f7dcb7a499df5696566718c3c5c708b", 2 => { let state = make_state(); let mut block = state.block(repair_block_header(10, 0)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let record = PinManifestRecord::new( default_digest(), default_root_cid(), default_chunker(), default_chunk_digest(), por_root_for_manifest(default_digest()), default_content_length(), default_policy(), alice(), 0, None, None, Metadata::default(), ); insert_pin_record_with_accounting(&mut stx, record.clone()); let current_key = checked_ed25519_keypair(); let revoked_key = checked_ed25519_keypair(); set_council_approval_policy( &mut stx, 1, vec![ council_approval_signer("council-current", &current_key, 0, None), council_approval_signer("council-revoked", &revoked_key, 0, Some(10)), ], ); let (envelope, _) = build_envelope(&record, &revoked_key); let error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("caller-selected approval epoch must not backdate signer authority"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("was revoked at block 10") && message.contains("executing block is 10") )); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert_eq!(stored.status, PinStatus::Pending); assert!(stored.council_envelope_digest.is_none()); });
 
-    #[test]
-    fn approve_manifest_rejects_not_yet_active_governed_signer() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest")
-            .clone();
-        let active_key = checked_ed25519_keypair();
-        let future_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![
-                council_approval_signer("council-active", &active_key, 0, None),
-                council_approval_signer("council-future", &future_key, 2, None),
-            ],
-        );
-        let (envelope, _) = build_envelope(&record, &future_key);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0065, "council_envelope_rejects_resource_and_canonicalization_attacks", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fe37770aaed263358fa280651613883ebc3ce7b576f3f674264eef321a2f944d", "b09e0d7d365c53242e6f6b59fd382b9fec22e71b41c0bedb21d21373f5a7840a", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest") .clone(); let council_key = checked_ed25519_keypair(); let policy = council_approval_policy( 1, vec![council_approval_signer("council-a", &council_key, 0, None)], ); let (envelope, _) = build_envelope(&record, &council_key); verify_council_envelope(&record, &envelope, &policy, 1) .expect("baseline envelope verifies"); let oversized = vec![b' '; MAX_COUNCIL_ENVELOPE_BYTES + 1]; assert!(council_envelope_error(&record, &oversized, &policy, 1).contains("expected 1..=")); let baseline: Value = json::from_slice(&envelope).expect("parse baseline envelope"); let mut unknown_top = baseline.clone(); unknown_top .as_object_mut() .expect("envelope object") .insert("unexpected".into(), Value::from(true)); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&unknown_top).expect("encode unknown-field envelope"), &policy, 1, ) .contains("unknown field")); let mut unknown_signature_field = baseline.clone(); unknown_signature_field .get_mut("signatures") .and_then(Value::as_array_mut) .and_then(|signatures| signatures.first_mut()) .and_then(Value::as_object_mut) .expect("signature object") .insert("weight".into(), Value::from(1_u64)); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&unknown_signature_field) .expect("encode signature unknown-field envelope"), &policy, 1, ) .contains("unknown field")); let mut invalid_multihash_type = baseline.clone(); invalid_multihash_type .get_mut("signatures") .and_then(Value::as_array_mut) .and_then(|signatures| signatures.first_mut()) .and_then(Value::as_object_mut) .expect("signature object") .insert("signer_multihash".into(), Value::from(7_u64)); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&invalid_multihash_type) .expect("encode invalid multihash type envelope"), &policy, 1, ) .contains("must be a string")); let mut uppercase_signer = baseline.clone(); let signer = uppercase_signer .get_mut("signatures") .and_then(Value::as_array_mut) .and_then(|signatures| signatures.first_mut()) .and_then(Value::as_object_mut) .expect("signature object") .get("signer") .and_then(Value::as_str) .expect("signer hex") .to_ascii_uppercase(); uppercase_signer .get_mut("signatures") .and_then(Value::as_array_mut) .and_then(|signatures| signatures.first_mut()) .and_then(Value::as_object_mut) .expect("signature object") .insert("signer".into(), Value::from(signer)); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&uppercase_signer).expect("encode uppercase envelope"), &policy, 1, ) .contains("lowercase hex")); let mut duplicate_signer = baseline.clone(); let signatures = duplicate_signer .get_mut("signatures") .and_then(Value::as_array_mut) .expect("signature array"); let first_signature = signatures[0].clone(); signatures.push(first_signature); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&duplicate_signer).expect("encode duplicate signer envelope"), &policy, 1, ) .contains("distinct signer keys")); let mut signature_flood = baseline.clone(); let signatures = signature_flood .get_mut("signatures") .and_then(Value::as_array_mut) .expect("signature array"); let first_signature = signatures[0].clone(); signatures.resize(MAX_COUNCIL_ENVELOPE_SIGNATURES + 1, first_signature); sorafs_isi_exact_check!(bool => council_envelope_error( &record, &json::to_vec(&signature_flood).expect("encode signature flood"), &policy, 1, ) .contains("maximum")); for aliases in [ vec![Value::from("sorafs.sf1@1.0.0"), Value::from("unknown")], vec![ Value::from("sorafs.sf1@1.0.0"), Value::from("sorafs.sf1@1.0.0"), ], ] { let mut invalid_aliases = baseline.clone(); invalid_aliases .as_object_mut() .expect("envelope object") .insert("profile_aliases".into(), Value::Array(aliases)); let message = council_envelope_error( &record, &json::to_vec(&invalid_aliases).expect("encode invalid aliases"), &policy, 1, ); sorafs_isi_exact_check!(bool => message.contains("unknown profile alias") || message.contains("repeats profile alias"), "unexpected aliases error: {message}"); } });
 
-        let error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("a scheduled future key must not approve early");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("is not active until block 2")
-                && message.contains("executing block is 1")
-        ));
-        assert_eq!(
-            stx.world
-                .pin_manifests
-                .get(&default_digest())
-                .expect("manifest remains stored")
-                .status,
-            PinStatus::Pending
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0066, "approve_manifest_rejects_digest_mismatch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c200ac63e4a9657b35e72529e2b5d22e93cdb0b118f43cf0d60734d57194a23c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let stored_record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .clone(); let council_key = checked_ed25519_keypair(); let (envelope, _signature_hex) = build_trusted_envelope(&mut stx, &stored_record, &council_key); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: Some([0x42; 32]), }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject digest mismatch"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("approval digest mismatch"), "unexpected error message: {message}"); });
 
-    #[test]
-    fn approve_manifest_rejects_revoked_signer_despite_backdated_approval_epoch() {
-        let state = make_state();
-        let mut block = state.block(repair_block_header(10, 0));
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let record = PinManifestRecord::new(
-            default_digest(),
-            default_root_cid(),
-            default_chunker(),
-            default_chunk_digest(),
-            por_root_for_manifest(default_digest()),
-            default_content_length(),
-            default_policy(),
-            alice(),
-            0,
-            None,
-            None,
-            Metadata::default(),
-        );
-        insert_pin_record_with_accounting(&mut stx, record.clone());
-        let current_key = checked_ed25519_keypair();
-        let revoked_key = checked_ed25519_keypair();
-        set_council_approval_policy(
-            &mut stx,
-            1,
-            vec![
-                council_approval_signer("council-current", &current_key, 0, None),
-                council_approval_signer("council-revoked", &revoked_key, 0, Some(10)),
-            ],
-        );
-        let (envelope, _) = build_envelope(&record, &revoked_key);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0067, "approve_manifest_rejects_provided_digest_mismatch_with_envelope", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "523dca9f664486ae84da3809778f37e08d5c30b8a3c071d5667b9b1e6fc4838a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let stored_record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .clone(); let council_key = checked_ed25519_keypair(); let (envelope, _) = build_trusted_envelope(&mut stx, &stored_record, &council_key); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: Some([0x24; 32]), }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject provided digest mismatch with envelope"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("approval digest mismatch with provided envelope"), "unexpected error message: {message}"); });
 
-        let error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("caller-selected approval epoch must not backdate signer authority");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("was revoked at block 10")
-                && message.contains("executing block is 10")
-        ));
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert_eq!(stored.status, PinStatus::Pending);
-        assert!(stored.council_envelope_digest.is_none());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0068, "approve_manifest_rejects_unknown_manifest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b0d8d5d683e7f7adcc94ed454dd6d12a5a7059624a4ee0360a7cfcf35a94a5b8", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject unknown manifest"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("not registered"), "unexpected error message: {message}"); });
 
-    #[test]
-    fn council_envelope_rejects_resource_and_canonicalization_attacks() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest")
-            .clone();
-        let council_key = checked_ed25519_keypair();
-        let policy = council_approval_policy(
-            1,
-            vec![council_approval_signer("council-a", &council_key, 0, None)],
-        );
-        let (envelope, _) = build_envelope(&record, &council_key);
-        verify_council_envelope(&record, &envelope, &policy, 1)
-            .expect("baseline envelope verifies");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0069, "approve_manifest_rejects_different_epoch_for_auto_approved_manifest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b7bec4ddc051ed74bb30f870db8ca3ea35dcf978456188d3f55690f4a623ee8e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject different epoch"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("already approved with different epoch"), "unexpected error message: {message}"); });
 
-        let oversized = vec![b' '; MAX_COUNCIL_ENVELOPE_BYTES + 1];
-        assert!(council_envelope_error(&record, &oversized, &policy, 1).contains("expected 1..="));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0070, "approve_manifest_reapproval_accepts_stored_digest_without_payload", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "149ab1fee3d1578ee193118247bf2fa0771d44ffb60d6dbe3831f23b3d51c80d", "dda5676b2c70aa2f076e4fc7aad63475e26077ccad619b4066c2cf1fe83094f0", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let expected_digest = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .council_envelope_digest .expect("digest recorded"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; approve .execute(&alice(), &mut stx) .expect("re-approval should reuse stored digest"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert_eq!(stored.council_envelope_digest, Some(expected_digest)); assert!(matches!(stored.status, PinStatus::Approved(5))); });
 
-        let baseline: Value = json::from_slice(&envelope).expect("parse baseline envelope");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0071, "approve_manifest_reapproval_accepts_matching_stored_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "478ec86e73227317a780a1ec9a841b08b100e64bb233a93e6dbe0b873b394aeb", "dda5676b2c70aa2f076e4fc7aad63475e26077ccad619b4066c2cf1fe83094f0", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let expected_digest = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .council_envelope_digest .expect("digest recorded"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: Some(expected_digest), }; approve .execute(&alice(), &mut stx) .expect("re-approval should accept matching stored digest"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert_eq!(stored.council_envelope_digest, Some(expected_digest)); assert!(matches!(stored.status, PinStatus::Approved(5))); });
 
-        let mut unknown_top = baseline.clone();
-        unknown_top
-            .as_object_mut()
-            .expect("envelope object")
-            .insert("unexpected".into(), Value::from(true));
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&unknown_top).expect("encode unknown-field envelope"),
-                &policy,
-                1,
-            )
-            .contains("unknown field")
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0072, "approve_manifest_reapproval_rejects_valid_replacement_envelope", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7522818ee9ec5128de2f6612bb1656f9d6c8c70ad87a416e581a417b9d1c4098", "fcaa4577cc1c0bcdad19d04c6d701063d0abbf0e8afa07a48e572e2a21cede2b", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let record = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored") .clone(); let expected_digest = record .council_envelope_digest .expect("initial approval digest recorded"); let replacement_key = checked_ed25519_keypair(); stx.gov .sorafs_pin_policy .approval_signers .push(council_approval_signer( "council-b", &replacement_key, 0, None, )); let (replacement, _) = build_envelope(&record, &replacement_key); let error = ApprovePinManifest { digest: default_digest(), council_envelope: Some(replacement), council_envelope_digest: None, } .execute(&alice(), &mut stx) .expect_err("a valid alternate envelope must not rewrite approval history"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("cannot replace its stored council envelope digest") )); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert_eq!(stored.council_envelope_digest, Some(expected_digest)); assert_eq!(stored.status, PinStatus::Approved(5)); });
 
-        let mut unknown_signature_field = baseline.clone();
-        unknown_signature_field
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .and_then(|signatures| signatures.first_mut())
-            .and_then(Value::as_object_mut)
-            .expect("signature object")
-            .insert("weight".into(), Value::from(1_u64));
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&unknown_signature_field)
-                    .expect("encode signature unknown-field envelope"),
-                &policy,
-                1,
-            )
-            .contains("unknown field")
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0073, "approve_manifest_reapproval_rejects_mismatched_stored_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ddacc46f436d427bf4f2bcb86c7dd68fd23ab4307ab24d1cbad54976ca1e916c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: Some([0x77; 32]), }; let err = approve .execute(&alice(), &mut stx) .expect_err("re-approval must reject mismatched stored digest"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("stored council envelope digest"), "unexpected error message: {message}"); });
 
-        let mut invalid_multihash_type = baseline.clone();
-        invalid_multihash_type
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .and_then(|signatures| signatures.first_mut())
-            .and_then(Value::as_object_mut)
-            .expect("signature object")
-            .insert("signer_multihash".into(), Value::from(7_u64));
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&invalid_multihash_type)
-                    .expect("encode invalid multihash type envelope"),
-                &policy,
-                1,
-            )
-            .contains("must be a string")
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0074, "approve_manifest_reapproval_requires_payload_without_stored_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "d3438ec8dbfa93f64fb5f73ecabaad385d044438b19810df508c8a625eec3a73", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("re-approval must require payload when no digest is stored"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("re-approval requires council envelope payload"), "unexpected error message: {message}"); });
 
-        let mut uppercase_signer = baseline.clone();
-        let signer = uppercase_signer
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .and_then(|signatures| signatures.first_mut())
-            .and_then(Value::as_object_mut)
-            .expect("signature object")
-            .get("signer")
-            .and_then(Value::as_str)
-            .expect("signer hex")
-            .to_ascii_uppercase();
-        uppercase_signer
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .and_then(|signatures| signatures.first_mut())
-            .and_then(Value::as_object_mut)
-            .expect("signature object")
-            .insert("signer".into(), Value::from(signer));
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&uppercase_signer).expect("encode uppercase envelope"),
-                &policy,
-                1,
-            )
-            .contains("lowercase hex")
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0075, "approve_pending_manifest_rejects_provided_digest_without_envelope", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e03fa4c9b2e0dbb18653f2b42e2df998d95dfd17fb8af69e5482923d0908e2c5", "4e153d32ebe13ceb76f48e49389253c77cfd8dcb4b6cf06b2dbefd10e88315f7", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: Some([0x66; 32]), }; let error = approve .execute(&alice(), &mut stx) .expect_err("pending approval must require the actual envelope"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("requires council envelope payload") )); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert!(matches!(stored.status, PinStatus::Pending)); assert_eq!(stored.council_envelope_digest, None); });
 
-        let mut duplicate_signer = baseline.clone();
-        let signatures = duplicate_signer
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .expect("signature array");
-        let first_signature = signatures[0].clone();
-        signatures.push(first_signature);
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&duplicate_signer).expect("encode duplicate signer envelope"),
-                &policy,
-                1,
-            )
-            .contains("distinct signer keys")
-        );
-
-        let mut signature_flood = baseline.clone();
-        let signatures = signature_flood
-            .get_mut("signatures")
-            .and_then(Value::as_array_mut)
-            .expect("signature array");
-        let first_signature = signatures[0].clone();
-        signatures.resize(MAX_COUNCIL_ENVELOPE_SIGNATURES + 1, first_signature);
-        assert!(
-            council_envelope_error(
-                &record,
-                &json::to_vec(&signature_flood).expect("encode signature flood"),
-                &policy,
-                1,
-            )
-            .contains("maximum")
-        );
-
-        for aliases in [
-            vec![Value::from("sorafs.sf1@1.0.0"), Value::from("unknown")],
-            vec![
-                Value::from("sorafs.sf1@1.0.0"),
-                Value::from("sorafs.sf1@1.0.0"),
-            ],
-        ] {
-            let mut invalid_aliases = baseline.clone();
-            invalid_aliases
-                .as_object_mut()
-                .expect("envelope object")
-                .insert("profile_aliases".into(), Value::Array(aliases));
-            let message = council_envelope_error(
-                &record,
-                &json::to_vec(&invalid_aliases).expect("encode invalid aliases"),
-                &policy,
-                1,
-            );
-            assert!(
-                message.contains("unknown profile alias")
-                    || message.contains("repeats profile alias"),
-                "unexpected aliases error: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn approve_manifest_rejects_digest_mismatch() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let stored_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .clone();
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _signature_hex) =
-            build_trusted_envelope(&mut stx, &stored_record, &council_key);
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: Some([0x42; 32]),
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject digest mismatch");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("approval digest mismatch"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_rejects_provided_digest_mismatch_with_envelope() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let stored_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .clone();
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _) = build_trusted_envelope(&mut stx, &stored_record, &council_key);
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: Some([0x24; 32]),
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject provided digest mismatch with envelope");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("approval digest mismatch with provided envelope"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_rejects_unknown_manifest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject unknown manifest");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("not registered"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_rejects_different_epoch_for_auto_approved_manifest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject different epoch");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("already approved with different epoch"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_accepts_stored_digest_without_payload() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let expected_digest = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .council_envelope_digest
-            .expect("digest recorded");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        approve
-            .execute(&alice(), &mut stx)
-            .expect("re-approval should reuse stored digest");
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert_eq!(stored.council_envelope_digest, Some(expected_digest));
-        assert!(matches!(stored.status, PinStatus::Approved(5)));
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_accepts_matching_stored_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let expected_digest = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .council_envelope_digest
-            .expect("digest recorded");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: Some(expected_digest),
-        };
-        approve
-            .execute(&alice(), &mut stx)
-            .expect("re-approval should accept matching stored digest");
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert_eq!(stored.council_envelope_digest, Some(expected_digest));
-        assert!(matches!(stored.status, PinStatus::Approved(5)));
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_rejects_valid_replacement_envelope() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored")
-            .clone();
-        let expected_digest = record
-            .council_envelope_digest
-            .expect("initial approval digest recorded");
-        let replacement_key = checked_ed25519_keypair();
-        stx.gov
-            .sorafs_pin_policy
-            .approval_signers
-            .push(council_approval_signer(
-                "council-b",
-                &replacement_key,
-                0,
-                None,
-            ));
-        let (replacement, _) = build_envelope(&record, &replacement_key);
-
-        let error = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(replacement),
-            council_envelope_digest: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("a valid alternate envelope must not rewrite approval history");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("cannot replace its stored council envelope digest")
-        ));
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert_eq!(stored.council_envelope_digest, Some(expected_digest));
-        assert_eq!(stored.status, PinStatus::Approved(5));
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_rejects_mismatched_stored_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: Some([0x77; 32]),
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("re-approval must reject mismatched stored digest");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("stored council envelope digest"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_requires_payload_without_stored_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("re-approval must require payload when no digest is stored");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("re-approval requires council envelope payload"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_pending_manifest_rejects_provided_digest_without_envelope() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: Some([0x66; 32]),
-        };
-        let error = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("pending approval must require the actual envelope");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("requires council envelope payload")
-        ));
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert!(matches!(stored.status, PinStatus::Pending));
-        assert_eq!(stored.council_envelope_digest, None);
-    }
-
-    #[test]
-    fn approve_pending_manifest_requires_envelope_or_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("pending approval should require envelope or digest");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("approval requires council envelope payload"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0076, "approve_pending_manifest_requires_envelope_or_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "83bc988d8877944209498db62aebd0837a4bda6c261ba90635596e0f44d5be8f", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("pending approval should require envelope or digest"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("approval requires council envelope payload"), "unexpected error message: {message}"); });
 
     #[test]
     fn approve_pending_manifest_rejects_invalid_signature_without_side_effects() {
@@ -12370,11 +9043,7 @@ mod sorafs_tests {
             )) => message,
             other => panic!("unexpected error: {other:?}"),
         };
-        assert!(
-            message.contains("failed to verify council signature")
-                || message.contains("invalid council signature material"),
-            "unexpected error message: {message}"
-        );
+        sorafs_isi_exact_check!(bool => message.contains("failed to verify council signature") || message.contains("invalid council signature material"), "unexpected error message: {message}");
 
         let stored = stx
             .world
@@ -12383,344 +9052,20 @@ mod sorafs_tests {
             .expect("pending manifest remains stored");
         assert!(matches!(stored.status, PinStatus::Pending));
         assert!(stored.council_envelope_digest.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_none(),
-            "failed approval must not bind the pending alias"
-        );
+        sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_none(), "failed approval must not bind the pending alias");
     }
 
-    #[test]
-    fn approve_pending_manifest_rejects_alias_collision_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alias = default_alias_binding();
-        let record = insert_pending_manifest_with_alias(
-            &mut stx,
-            default_digest(),
-            default_chunk_digest(),
-            alias.clone(),
-        );
-        let stale_alias = alias_binding_for(second_digest(), "sora", "docs", 0, 0);
-        let stale_record =
-            ManifestAliasRecord::new(stale_alias.clone(), second_digest(), bob(), 1, 10);
-        let alias_id = ManifestAliasId::from(&stale_alias);
-        stx.world
-            .manifest_aliases
-            .insert(alias_id.clone(), stale_record);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0077, "approve_pending_manifest_rejects_alias_collision_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b35bd01ab2e734253b86cfbfeee150c6952b06484d272d70ec04aa7772d39ad3", "6139b2b4a0f87470392be3977ddd2bdbd90d6cd40070b382f0009293dd047238", 3 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alias = default_alias_binding(); let record = insert_pending_manifest_with_alias( &mut stx, default_digest(), default_chunk_digest(), alias.clone(), ); let stale_alias = alias_binding_for(second_digest(), "sora", "docs", 0, 0); let stale_record = ManifestAliasRecord::new(stale_alias.clone(), second_digest(), bob(), 1, 10); let alias_id = ManifestAliasId::from(&stale_alias); stx.world .manifest_aliases .insert(alias_id.clone(), stale_record); let council_key = checked_ed25519_keypair(); let (envelope, _) = build_trusted_envelope(&mut stx, &record, &council_key); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("pending approval must reject alias collision"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("alias `sora/docs` is already associated"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest remains stored"); assert!(matches!(stored.status, PinStatus::Pending)); assert!(stored.council_envelope_digest.is_none()); let stale = stx .world .manifest_aliases .get(&alias_id) .expect("stale alias record remains"); assert!(stale.targets_manifest(&second_digest())); });
 
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _) = build_trusted_envelope(&mut stx, &record, &council_key);
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("pending approval must reject alias collision");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("alias `sora/docs` is already associated"),
-            "unexpected error message: {message}"
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0078, "approve_pending_manifest_rejects_digest_mismatch_with_envelope_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "04e6b5942ef19e88464a35c3d7a432484cccc7bf6a45f990811a6a806739f75a", "0ff32ba5b8e817f6ba6a13a4fe63c74d6fa5b7ca6cd09d031d0901dd20f8ca6a", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let alias = default_alias_binding(); let record = insert_pending_manifest_with_alias( &mut stx, default_digest(), default_chunk_digest(), alias.clone(), ); let council_key = checked_ed25519_keypair(); let (envelope, _) = build_trusted_envelope(&mut stx, &record, &council_key); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: Some(envelope), council_envelope_digest: Some([0x99; 32]), }; let err = approve .execute(&alice(), &mut stx) .expect_err("pending approval must reject mismatched supplied digest"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("approval digest mismatch with provided envelope"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("pending manifest remains stored"); assert!(matches!(stored.status, PinStatus::Pending)); assert!(stored.council_envelope_digest.is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&alias)) .is_none(), "failed digest-mismatch approval must not bind the pending alias"); });
 
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest remains stored");
-        assert!(matches!(stored.status, PinStatus::Pending));
-        assert!(stored.council_envelope_digest.is_none());
-        let stale = stx
-            .world
-            .manifest_aliases
-            .get(&alias_id)
-            .expect("stale alias record remains");
-        assert!(stale.targets_manifest(&second_digest()));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0079, "approve_manifest_reapproval_rejects_digest_without_stored_digest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b73f62529620fc54948efda4792a6fa5f120280fe5f2852757f8b79d019289bf", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: Some([0x12; 32]), }; let err = approve .execute(&alice(), &mut stx) .expect_err("re-approval should reject digest-only input without stored digest"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("because no digest is stored"), "unexpected error message: {message}"); });
 
-    #[test]
-    fn approve_pending_manifest_rejects_digest_mismatch_with_envelope_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let alias = default_alias_binding();
-        let record = insert_pending_manifest_with_alias(
-            &mut stx,
-            default_digest(),
-            default_chunk_digest(),
-            alias.clone(),
-        );
-        let council_key = checked_ed25519_keypair();
-        let (envelope, _) = build_trusted_envelope(&mut stx, &record, &council_key);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0080, "approve_manifest_rejects_retired_manifest", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "11d5ab3a6ef80fec0e6dddb6bba70cfe3d7f0cc53d44d83e5cf1787d1ca6df21", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let retire = RetirePinManifest { digest: default_digest(), reason: Some("superseded".into()), }; retire.execute(&alice(), &mut stx).expect("retire manifest"); let approve = ApprovePinManifest { digest: default_digest(), council_envelope: None, council_envelope_digest: None, }; let err = approve .execute(&alice(), &mut stx) .expect_err("approval must reject retired manifest"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("is retired and cannot be approved"), "unexpected error message: {message}"); });
 
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: Some(envelope),
-            council_envelope_digest: Some([0x99; 32]),
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("pending approval must reject mismatched supplied digest");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("approval digest mismatch with provided envelope"),
-            "unexpected error message: {message}"
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0081, "retire_manifest_marks_record", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "54253f569880bf35cff43be86b3567dd281cc335a2fd1958ef2018ca195f1700", "065c7227211c304b4027791e797ea8214eee8fbd226993678d4fe931b65df4d1", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let register = RegisterPinManifest { manifest_payload: default_manifest_payload(), alias: None, successor_of: None, }; register .execute(&alice(), &mut stx) .expect("register manifest"); let retire = RetirePinManifest { digest: default_digest(), reason: Some("superseded".into()), }; retire.execute(&alice(), &mut stx).expect("retire manifest"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert!(matches!(stored.status, PinStatus::Retired(5))); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key( &PinStatus::Approved(5), &default_digest() )) .is_none()); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_status_index_key(&stored.status, &default_digest())) .is_some()); assert_eq!(stored.retirement_reason.as_deref(), Some("superseded")); sorafs_isi_exact_check!(eq => read_pin_usage(stx.world(), pin_global_usage_key(), "global usage") .expect("valid global usage"), Some(PinResourceUsage { manifest_count: 1, content_bytes: 0, }), "retirement must retain the global record charge and release live content bytes"); sorafs_isi_exact_check!(eq => read_pin_usage( stx.world(), &pin_authority_usage_key(&alice()).expect("authority usage key"), "authority usage", ) .expect("valid authority usage"), Some(PinResourceUsage { manifest_count: 1, content_bytes: 0, }), "retirement must retain the submitter record charge and release live content bytes"); sorafs_isi_exact_check!(bool => stx.world .smart_contract_state .get(&pin_expiry_key( default_policy().retention_epoch, &default_digest() )) .is_none(), "retirement must remove its expiry index entry"); });
 
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("pending manifest remains stored");
-        assert!(matches!(stored.status, PinStatus::Pending));
-        assert!(stored.council_envelope_digest.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&alias))
-                .is_none(),
-            "failed digest-mismatch approval must not bind the pending alias"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_reapproval_rejects_digest_without_stored_digest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: Some([0x12; 32]),
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("re-approval should reject digest-only input without stored digest");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("because no digest is stored"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn approve_manifest_rejects_retired_manifest() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let retire = RetirePinManifest {
-            digest: default_digest(),
-            reason: Some("superseded".into()),
-        };
-        retire.execute(&alice(), &mut stx).expect("retire manifest");
-
-        let approve = ApprovePinManifest {
-            digest: default_digest(),
-            council_envelope: None,
-            council_envelope_digest: None,
-        };
-        let err = approve
-            .execute(&alice(), &mut stx)
-            .expect_err("approval must reject retired manifest");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("is retired and cannot be approved"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn retire_manifest_marks_record() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let register = RegisterPinManifest {
-            manifest_payload: default_manifest_payload(),
-            alias: None,
-            successor_of: None,
-        };
-        register
-            .execute(&alice(), &mut stx)
-            .expect("register manifest");
-
-        let retire = RetirePinManifest {
-            digest: default_digest(),
-            reason: Some("superseded".into()),
-        };
-        retire.execute(&alice(), &mut stx).expect("retire manifest");
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert!(matches!(stored.status, PinStatus::Retired(5)));
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(
-                    &PinStatus::Approved(5),
-                    &default_digest()
-                ))
-                .is_none()
-        );
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_status_index_key(&stored.status, &default_digest()))
-                .is_some()
-        );
-        assert_eq!(stored.retirement_reason.as_deref(), Some("superseded"));
-        assert_eq!(
-            read_pin_usage(stx.world(), pin_global_usage_key(), "global usage")
-                .expect("valid global usage"),
-            Some(PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: 0,
-            }),
-            "retirement must retain the global record charge and release live content bytes"
-        );
-        assert_eq!(
-            read_pin_usage(
-                stx.world(),
-                &pin_authority_usage_key(&alice()).expect("authority usage key"),
-                "authority usage",
-            )
-            .expect("valid authority usage"),
-            Some(PinResourceUsage {
-                manifest_count: 1,
-                content_bytes: 0,
-            }),
-            "retirement must retain the submitter record charge and release live content bytes"
-        );
-        assert!(
-            stx.world
-                .smart_contract_state
-                .get(&pin_expiry_key(
-                    default_policy().retention_epoch,
-                    &default_digest()
-                ))
-                .is_none(),
-            "retirement must remove its expiry index entry"
-        );
-    }
-
-    #[test]
-    fn retire_manifest_rejects_nonmonotonic_epochs_and_adversarial_reasons() {
-        for (consensus_epoch, expected) in [
-            (4, "predates submission epoch"),
-            (8, "predates approval epoch"),
-        ] {
-            let state = make_state();
-            let mut block = state.block(block_header_at_epoch(consensus_epoch));
-            let mut stx = block.transaction();
-            seed_test_call_hash(&mut stx);
-            insert_manifest_with_status(
-                &mut stx,
-                default_digest(),
-                default_chunk_digest(),
-                None,
-                PinStatus::Approved(9),
-            );
-            let error = RetirePinManifest {
-                digest: default_digest(),
-                reason: None,
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("nonmonotonic retirement epoch must fail");
-            assert!(matches!(
-                error,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains(expected)
-            ));
-        }
-
-        let state = make_state();
-        let mut block = state.block(block_header_at_epoch(9));
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_manifest_with_status(
-            &mut stx,
-            default_digest(),
-            default_chunk_digest(),
-            None,
-            PinStatus::Approved(9),
-        );
-        for reason in [
-            String::new(),
-            " padded".to_owned(),
-            "line\nbreak".to_owned(),
-            "x".repeat(MAX_RETIREMENT_REASON_BYTES + 1),
-        ] {
-            let error = RetirePinManifest {
-                digest: default_digest(),
-                reason: Some(reason),
-            }
-            .execute(&alice(), &mut stx)
-            .expect_err("noncanonical retirement reason must fail");
-            assert!(matches!(
-                error,
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message)
-                ) if message.contains("retirement reason must be canonical")
-            ));
-        }
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert_eq!(stored.status, PinStatus::Approved(9));
-        assert!(stored.retirement_reason.is_none());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0082, "retire_manifest_rejects_nonmonotonic_epochs_and_adversarial_reasons", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c925d0c4157409b0152722547a6749d792793f1b303a4503929f02db8092e75f", "6b389e943a57ae0cdbe4199179d291fb3f7e8d448fb897d02fb713f47b1df2eb", 2 => { for (consensus_epoch, expected) in [ (4, "predates submission epoch"), (8, "predates approval epoch"), ] { let state = make_state(); let mut block = state.block(block_header_at_epoch(consensus_epoch)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_manifest_with_status( &mut stx, default_digest(), default_chunk_digest(), None, PinStatus::Approved(9), ); let error = RetirePinManifest { digest: default_digest(), reason: None, } .execute(&alice(), &mut stx) .expect_err("nonmonotonic retirement epoch must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains(expected) )); } let state = make_state(); let mut block = state.block(block_header_at_epoch(9)); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_manifest_with_status( &mut stx, default_digest(), default_chunk_digest(), None, PinStatus::Approved(9), ); for reason in [ String::new(), " padded".to_owned(), "line\nbreak".to_owned(), "x".repeat(MAX_RETIREMENT_REASON_BYTES + 1), ] { let error = RetirePinManifest { digest: default_digest(), reason: Some(reason), } .execute(&alice(), &mut stx) .expect_err("noncanonical retirement reason must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("retirement reason must be canonical") )); } let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert_eq!(stored.status, PinStatus::Approved(9)); assert!(stored.retirement_reason.is_none()); });
 
     #[test]
     fn retire_manifest_rejects_conflicting_repeat_without_side_effects() {
@@ -12758,10 +9103,7 @@ mod sorafs_tests {
             InstructionExecutionError::InvariantViolation(message) => message.to_string(),
             other => panic!("unexpected error: {other:?}"),
         };
-        assert!(
-            message.contains("already retired at epoch 5"),
-            "unexpected error message: {message}"
-        );
+        sorafs_isi_exact_check!(bool => message.contains("already retired at epoch 5"), "unexpected error message: {message}");
 
         let stored = stx
             .world
@@ -12770,2119 +9112,96 @@ mod sorafs_tests {
             .expect("manifest remains stored");
         assert!(matches!(stored.status, PinStatus::Retired(5)));
         assert_eq!(stored.retirement_reason.as_deref(), Some("superseded"));
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "retirement must keep the old alias record removed"
-        );
+        sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "retirement must keep the old alias record removed");
     }
 
-    #[test]
-    fn bind_manifest_alias_registers_record() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0083, "bind_manifest_alias_registers_record", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "22f65b42f9fbe8821a7763e497354333845025d5d8f5d800fb300a4eb8b329fb", "657b3373f47378854f448f8871738a33aea7e2dda1266ea7ba26774c75fd28af", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let binding = sample_alias_binding(); let bind = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 16, }; bind.execute(&alice(), &mut stx).expect("bind alias"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest stored"); assert_eq!(stored.alias.as_ref(), Some(&binding)); let alias_id = ManifestAliasId::from(&binding); let alias_record = stx .world .manifest_aliases .get(&alias_id) .expect("alias record stored"); assert!(alias_record.targets_manifest(&default_digest())); assert_eq!(alias_record.bound_epoch, 8); assert_eq!(alias_record.expiry_epoch, 16); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0084, "bind_manifest_alias_rejects_duplicates", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a48d1f38ce001f323d5c5da480fd39bce9e01d561c860b5b30da0df5fc7aa399", "ee46201a5296d9d88cf34ce509cf81b9cba94fea701da3a66f24d48917fec97e", 3 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); register_and_approve_manifest(&mut stx, second_digest(), chunk_digest_for_seed(0xBB)); let binding = sample_alias_binding(); let first = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 16, }; first.execute(&alice(), &mut stx).expect("bind alias"); let duplicate = BindManifestAlias { digest: second_digest(), binding: alias_binding_for(second_digest(), "sora", "docs", 9, 18), bound_epoch: 9, expiry_epoch: 18, }; let err = duplicate .execute(&alice(), &mut stx) .expect_err("duplicate alias must fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; assert!(message.contains("alias"), "unexpected message: {message}"); let first_record = stx .world .pin_manifests .get(&default_digest()) .expect("first manifest remains stored"); assert_eq!(first_record.alias.as_ref(), Some(&binding)); let second_record = stx .world .pin_manifests .get(&second_digest()) .expect("second manifest remains stored"); sorafs_isi_exact_check!(bool => second_record.alias.is_none(), "failed duplicate bind must not attach the contested alias to the second manifest"); let alias_record = stx .world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .expect("first alias record remains"); assert!(alias_record.targets_manifest(&default_digest())); });
 
-        let binding = sample_alias_binding();
-        let bind = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 16,
-        };
-        bind.execute(&alice(), &mut stx).expect("bind alias");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0085, "bind_manifest_alias_rejects_expiry_before_bound_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5cee577da016e13cf24dc823152433886f90c027e1b4de789e1b0da98756cf1a", "b482fac7c780830e45711eb3b9563e430fac26b0397d46f6f3ed50aea125df07", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let binding = alias_binding_for(default_digest(), "sora", "docs", 8, 7); let err = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 7, } .execute(&alice(), &mut stx) .expect_err("expiry before bound must fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("expiry epoch"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert!(stored.alias.is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "failed bind must not create an alias record"); });
 
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest stored");
-        assert_eq!(stored.alias.as_ref(), Some(&binding));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0086, "bind_manifest_alias_rejects_pending_manifest_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "25c86cd36d542e6851d35267ed47e34809b79b48cd765041fe9ee87b31ae86e1", "dacad0b366a8105ac47d0de8bdb230cbee2606ff4dc2cde400c6ddb7862bd5c6", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest()); let binding = sample_alias_binding(); let err = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 16, } .execute(&alice(), &mut stx) .expect_err("pending manifest must not accept alias binding"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("must be approved before binding an alias"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert!(matches!(stored.status, PinStatus::Pending)); assert!(stored.alias.is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "failed pending bind must not create an alias record"); });
 
-        let alias_id = ManifestAliasId::from(&binding);
-        let alias_record = stx
-            .world
-            .manifest_aliases
-            .get(&alias_id)
-            .expect("alias record stored");
-        assert!(alias_record.targets_manifest(&default_digest()));
-        assert_eq!(alias_record.bound_epoch, 8);
-        assert_eq!(alias_record.expiry_epoch, 16);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0087, "bind_manifest_alias_rejects_expiry_past_retention_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "4fb19770fc8e98b0cb4f2946b71ba4179f5099981b76afc47af48ad7dd3d0334", "b482fac7c780830e45711eb3b9563e430fac26b0397d46f6f3ed50aea125df07", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let binding = alias_binding_for(default_digest(), "sora", "docs", 8, 43); let err = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 43, } .execute(&alice(), &mut stx) .expect_err("alias expiry beyond retention must fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("exceeds manifest retention epoch"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert!(stored.alias.is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "failed retention bind must not create an alias record"); });
 
-    #[test]
-    fn bind_manifest_alias_rejects_duplicates() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0088, "bind_manifest_alias_rejects_bound_before_approval_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "2c8cc5f456a08092421b8b89f92a3bec5612850da1ce93ae31fe0c4e709b6327", "34c6854ff0919d97bd4e635494a12b5fc638b3fce1dc23569aed7c356b8e2ecf", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let binding = alias_binding_for(default_digest(), "sora", "docs", 4, 16); let err = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 4, expiry_epoch: 16, } .execute(&alice(), &mut stx) .expect_err("alias bound before approval must fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("precedes manifest approval epoch"), "unexpected error message: {message}"); let stored = stx .world .pin_manifests .get(&default_digest()) .expect("manifest remains stored"); assert!(matches!(stored.status, PinStatus::Approved(5))); assert!(stored.alias.is_none()); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "failed early-bound bind must not create an alias record"); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-        register_and_approve_manifest(&mut stx, second_digest(), chunk_digest_for_seed(0xBB));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0089, "bind_manifest_alias_rejects_unknown_manifest_without_side_effects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a2b65d91313cd7d5f92afcf952becbd3921f9586d773abe4fa362d0215f71978", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let binding = sample_alias_binding(); let err = BindManifestAlias { digest: default_digest(), binding: binding.clone(), bound_epoch: 8, expiry_epoch: 16, } .execute(&alice(), &mut stx) .expect_err("unknown manifest must not accept alias binding"); let message = match err { InstructionExecutionError::InvariantViolation(message) => message.to_string(), other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("not registered"), "unexpected error message: {message}"); sorafs_isi_exact_check!(bool => stx.world.pin_manifests.get(&default_digest()).is_none(), "failed unknown-manifest bind must not create a manifest"); sorafs_isi_exact_check!(bool => stx.world .manifest_aliases .get(&ManifestAliasId::from(&binding)) .is_none(), "failed unknown-manifest bind must not create an alias record"); });
 
-        let binding = sample_alias_binding();
-        let first = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 16,
-        };
-        first.execute(&alice(), &mut stx).expect("bind alias");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0090, "bind_manifest_alias_rejects_proof_epoch_mismatch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cbc82417207ee3de347e59b8ef12305f5c4bbfd3acf4add98efa49672e2191fb", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let mismatched_binding = alias_binding_for(default_digest(), "sora", "docs", 4, 12); let bind = BindManifestAlias { digest: default_digest(), binding: mismatched_binding, bound_epoch: 8, expiry_epoch: 16, }; let err = bind .execute(&alice(), &mut stx) .expect_err("binding must reject mismatched alias proof epochs"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("alias proof bound_at"), "unexpected error message: {message}"); });
 
-        let duplicate = BindManifestAlias {
-            digest: second_digest(),
-            binding: alias_binding_for(second_digest(), "sora", "docs", 9, 18),
-            bound_epoch: 9,
-            expiry_epoch: 18,
-        };
-        let err = duplicate
-            .execute(&alice(), &mut stx)
-            .expect_err("duplicate alias must fail");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(message.contains("alias"), "unexpected message: {message}");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0091, "issue_replication_order_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "819f47192d0b651215aef8829709c5270378561b9862f4f409d4ce9d514942ea", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanIssueSorafsReplicationOrder"); let issue = IssueReplicationOrder { order_id: ReplicationOrderId::new([0x44; 32]), order_payload: Vec::new(), issued_epoch: 1, deadline_epoch: 2, musubi_archive: None, }; let err = issue .execute(&alice(), &mut stx) .expect_err("permissionless issue must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanIssueSorafsReplicationOrder") )); });
 
-        let first_record = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("first manifest remains stored");
-        assert_eq!(first_record.alias.as_ref(), Some(&binding));
-        let second_record = stx
-            .world
-            .pin_manifests
-            .get(&second_digest())
-            .expect("second manifest remains stored");
-        assert!(
-            second_record.alias.is_none(),
-            "failed duplicate bind must not attach the contested alias to the second manifest"
-        );
-        let alias_record = stx
-            .world
-            .manifest_aliases
-            .get(&ManifestAliasId::from(&binding))
-            .expect("first alias record remains");
-        assert!(alias_record.targets_manifest(&default_digest()));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0092, "complete_replication_order_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1600d9c687d96b495b6a606dcd2745cc3ec740bda5ab8544f3d36c9f6f5182f5", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanCompleteSorafsReplicationOrder"); let complete = completion_instruction( ReplicationOrderId::new([0x55; 32]), ProviderId::new([0x56; 32]), 5, &alice(), ); let err = complete .execute(&alice(), &mut stx) .expect_err("permissionless completion must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanCompleteSorafsReplicationOrder") )); });
 
-    #[test]
-    fn bind_manifest_alias_rejects_expiry_before_bound_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0093, "pricing_schedule_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e4246f7ed3383e88d1c9ea8f55d0d2492c7a169efcf664de0679b0f05bde992a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanSetSorafsPricing"); let schedule = PricingScheduleRecord::launch_default(); let err = SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect_err("permissionless pricing must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanSetSorafsPricing") )); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0094, "provider_credit_requires_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "737e6ffa38f320ac0b088965ea11eecf15e7b088b8c0a971cc25e6d060281f75", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanUpsertSorafsProviderCredit"); let credit = ProviderCreditRecord::new( ProviderId::new([0x77; 32]), xor_quantity_nanos(1), Quantity::zero(), Quantity::zero(), Quantity::zero(), 1, 1, Metadata::default(), ); let err = UpsertProviderCredit { record: credit } .execute(&alice(), &mut stx) .expect_err("permissionless credit update must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("CanUpsertSorafsProviderCredit") )); });
 
-        let binding = alias_binding_for(default_digest(), "sora", "docs", 8, 7);
-        let err = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 7,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("expiry before bound must fail");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("expiry epoch"),
-            "unexpected error message: {message}"
-        );
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert!(stored.alias.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "failed bind must not create an alias record"
-        );
-    }
-
-    #[test]
-    fn bind_manifest_alias_rejects_pending_manifest_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        insert_pending_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let binding = sample_alias_binding();
-        let err = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("pending manifest must not accept alias binding");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("must be approved before binding an alias"),
-            "unexpected error message: {message}"
-        );
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert!(matches!(stored.status, PinStatus::Pending));
-        assert!(stored.alias.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "failed pending bind must not create an alias record"
-        );
-    }
-
-    #[test]
-    fn bind_manifest_alias_rejects_expiry_past_retention_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let binding = alias_binding_for(default_digest(), "sora", "docs", 8, 43);
-        let err = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 43,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("alias expiry beyond retention must fail");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("exceeds manifest retention epoch"),
-            "unexpected error message: {message}"
-        );
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert!(stored.alias.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "failed retention bind must not create an alias record"
-        );
-    }
-
-    #[test]
-    fn bind_manifest_alias_rejects_bound_before_approval_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let binding = alias_binding_for(default_digest(), "sora", "docs", 4, 16);
-        let err = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 4,
-            expiry_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("alias bound before approval must fail");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("precedes manifest approval epoch"),
-            "unexpected error message: {message}"
-        );
-
-        let stored = stx
-            .world
-            .pin_manifests
-            .get(&default_digest())
-            .expect("manifest remains stored");
-        assert!(matches!(stored.status, PinStatus::Approved(5)));
-        assert!(stored.alias.is_none());
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "failed early-bound bind must not create an alias record"
-        );
-    }
-
-    #[test]
-    fn bind_manifest_alias_rejects_unknown_manifest_without_side_effects() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let binding = sample_alias_binding();
-        let err = BindManifestAlias {
-            digest: default_digest(),
-            binding: binding.clone(),
-            bound_epoch: 8,
-            expiry_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("unknown manifest must not accept alias binding");
-        let message = match err {
-            InstructionExecutionError::InvariantViolation(message) => message.to_string(),
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("not registered"),
-            "unexpected error message: {message}"
-        );
-        assert!(
-            stx.world.pin_manifests.get(&default_digest()).is_none(),
-            "failed unknown-manifest bind must not create a manifest"
-        );
-        assert!(
-            stx.world
-                .manifest_aliases
-                .get(&ManifestAliasId::from(&binding))
-                .is_none(),
-            "failed unknown-manifest bind must not create an alias record"
-        );
-    }
-
-    #[test]
-    fn bind_manifest_alias_rejects_proof_epoch_mismatch() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let mismatched_binding = alias_binding_for(default_digest(), "sora", "docs", 4, 12);
-        let bind = BindManifestAlias {
-            digest: default_digest(),
-            binding: mismatched_binding,
-            bound_epoch: 8,
-            expiry_epoch: 16,
-        };
-
-        let err = bind
-            .execute(&alice(), &mut stx)
-            .expect_err("binding must reject mismatched alias proof epochs");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("alias proof bound_at"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn issue_replication_order_requires_permission() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanIssueSorafsReplicationOrder");
-
-        let issue = IssueReplicationOrder {
-            order_id: ReplicationOrderId::new([0x44; 32]),
-            order_payload: Vec::new(),
-            issued_epoch: 1,
-            deadline_epoch: 2,
-            musubi_archive: None,
-        };
-
-        let err = issue
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless issue must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanIssueSorafsReplicationOrder")
-        ));
-    }
-
-    #[test]
-    fn complete_replication_order_requires_permission() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanCompleteSorafsReplicationOrder");
-
-        let complete = completion_instruction(
-            ReplicationOrderId::new([0x55; 32]),
-            ProviderId::new([0x56; 32]),
-            5,
-            &alice(),
-        );
-
-        let err = complete
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless completion must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanCompleteSorafsReplicationOrder")
-        ));
-    }
-
-    #[test]
-    fn pricing_schedule_requires_permission() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanSetSorafsPricing");
-
-        let schedule = PricingScheduleRecord::launch_default();
-        let err = SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless pricing must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanSetSorafsPricing")
-        ));
-    }
-
-    #[test]
-    fn provider_credit_requires_permission() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanUpsertSorafsProviderCredit");
-
-        let credit = ProviderCreditRecord::new(
-            ProviderId::new([0x77; 32]),
-            xor_quantity_nanos(1),
-            Quantity::zero(),
-            Quantity::zero(),
-            Quantity::zero(),
-            1,
-            1,
-            Metadata::default(),
-        );
-
-        let err = UpsertProviderCredit { record: credit }
-            .execute(&alice(), &mut stx)
-            .expect_err("permissionless credit update must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("CanUpsertSorafsProviderCredit")
-        ));
-    }
-
-    #[test]
-    fn issue_replication_order_stores_record() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x44; 32]);
-        let providers = vec![
-            ProviderId::new([0x11; 32]),
-            ProviderId::new([0x12; 32]),
-            ProviderId::new([0x13; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload.clone(),
-            issued_epoch: 12,
-            deadline_epoch: 32,
-            musubi_archive: None,
-        };
-        issue
-            .execute(&alice(), &mut stx)
-            .expect("issue replication order");
-
-        let record = stx
-            .world
-            .replication_orders
-            .get(&order_id)
-            .expect("order stored");
-        assert_eq!(record.manifest_digest, default_digest());
-        assert_eq!(record.issued_epoch, 12);
-        assert_eq!(record.deadline_epoch, 32);
-        assert_eq!(record.issued_by, alice());
-        assert_eq!(record.canonical_order, payload);
-        assert!(matches!(record.status, ReplicationOrderStatus::Pending));
-
-        let decoded = norito::decode_from_bytes::<ReplicationOrderV1>(&record.canonical_order)
-            .expect("decode order");
-        assert_eq!(decoded.order_id, *order_id.as_bytes());
-        assert!(
-            stx.world
-                .musubi_locations_by_replication_order
-                .get(&order_id)
-                .is_none(),
-            "generic SoraFS orders must not acquire a Musubi binding"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0095, "issue_replication_order_stores_record", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8c3b9819639a2cb67bc93c2c5f207d31277f020aa66a2bf7f497b15a3aff70bb", "4cf0a12691fa5ed4122c25cf88a267a3322ec7c040ffc324442665ee2e01ba93", 7 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x44; 32]); let providers = vec![ ProviderId::new([0x11; 32]), ProviderId::new([0x12; 32]), ProviderId::new([0x13; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload.clone(), issued_epoch: 12, deadline_epoch: 32, musubi_archive: None, }; issue .execute(&alice(), &mut stx) .expect("issue replication order"); let record = stx .world .replication_orders .get(&order_id) .expect("order stored"); assert_eq!(record.manifest_digest, default_digest()); assert_eq!(record.issued_epoch, 12); assert_eq!(record.deadline_epoch, 32); assert_eq!(record.issued_by, alice()); assert_eq!(record.canonical_order, payload); assert!(matches!(record.status, ReplicationOrderStatus::Pending)); let decoded = norito::decode_from_bytes::<ReplicationOrderV1>(&record.canonical_order) .expect("decode order"); assert_eq!(decoded.order_id, *order_id.as_bytes()); sorafs_isi_exact_check!(bool => stx.world .musubi_locations_by_replication_order .get(&order_id) .is_none(), "generic SoraFS orders must not acquire a Musubi binding"); });
 
     include!("sorafs/musubi_replication_order_tests.rs");
 
-    #[test]
-    fn issue_replication_order_rejects_musubi_commitment_mismatch_without_partial_state() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0096, "issue_replication_order_rejects_musubi_commitment_mismatch_without_partial_state", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b95c67fc6bd36832a588e552bf7f58ba293c45dcba707273e82ffd7e80bbf3d4", "1026639931d38f31269d5886c6a448700276d7ddd2cc2108169128748a08cf98", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let canonical_pin = registry_grade_musubi_pin(); let archive = musubi_archive_for_pin(&canonical_pin, 0x71); let archive_id = archive.archive_id; let mut substituted_pin = canonical_pin; substituted_pin.content_length = substituted_pin .content_length .checked_add(1) .expect("fixture length remains bounded"); stx.world .pin_manifests .insert(substituted_pin.digest, substituted_pin); stx.world.musubi_archives.insert(archive_id, archive); let order_id = ReplicationOrderId::new([0x72; 32]); let providers = vec![ ProviderId::new([0x73; 32]), ProviderId::new([0x74; 32]), ProviderId::new([0x75; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order = replication_order_struct(order_id, default_digest(), &providers, 3); let error = IssueReplicationOrder::new(order_id, encode_replication_order(&order), 12, 32) .for_musubi_archive(archive_id) .execute(&alice(), &mut stx) .expect_err("substituted pin commitment must fail closed"); sorafs_isi_exact_check!(bool => error .to_string() .contains("complete Musubi archive commitment")); assert!(stx.world.replication_orders.get(&order_id).is_none()); sorafs_isi_exact_check!(bool => stx.world .musubi_locations_by_replication_order .get(&order_id) .is_none()); });
 
-        let canonical_pin = registry_grade_musubi_pin();
-        let archive = musubi_archive_for_pin(&canonical_pin, 0x71);
-        let archive_id = archive.archive_id;
-        let mut substituted_pin = canonical_pin;
-        substituted_pin.content_length = substituted_pin
-            .content_length
-            .checked_add(1)
-            .expect("fixture length remains bounded");
-        stx.world
-            .pin_manifests
-            .insert(substituted_pin.digest, substituted_pin);
-        stx.world.musubi_archives.insert(archive_id, archive);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0097, "instruction_box_dispatches_replication_order_issue", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5289960da8b96709955fd346f5b04ac047542edd3144c8aa712fed04dc920f47", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x54; 32]); let providers = vec![ ProviderId::new([0x21; 32]), ProviderId::new([0x22; 32]), ProviderId::new([0x23; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let instruction = InstructionBox::from(IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 12, deadline_epoch: 32, musubi_archive: None, }); instruction .execute(&alice(), &mut stx) .expect("instruction box should dispatch SoraFS replication orders"); sorafs_isi_exact_check!(bool => stx.world.replication_orders.get(&order_id).is_some(), "instruction box execution should store the replication order"); });
 
-        let order_id = ReplicationOrderId::new([0x72; 32]);
-        let providers = vec![
-            ProviderId::new([0x73; 32]),
-            ProviderId::new([0x74; 32]),
-            ProviderId::new([0x75; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let error = IssueReplicationOrder::new(order_id, encode_replication_order(&order), 12, 32)
-            .for_musubi_archive(archive_id)
-            .execute(&alice(), &mut stx)
-            .expect_err("substituted pin commitment must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("complete Musubi archive commitment")
-        );
-        assert!(stx.world.replication_orders.get(&order_id).is_none());
-        assert!(
-            stx.world
-                .musubi_locations_by_replication_order
-                .get(&order_id)
-                .is_none()
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0098, "issue_replication_order_rejects_duplicates", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f9f98bb7ae9a0cc6d5d8f904a91875e07e4712d11ec2ff67ad04beb38ef3697", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x55; 32]); let providers = vec![ ProviderId::new([0x21; 32]), ProviderId::new([0x22; 32]), ProviderId::new([0x23; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload.clone(), issued_epoch: 20, deadline_epoch: 40, musubi_archive: None, }; issue .execute(&alice(), &mut stx) .expect("issue replication order"); let duplicate = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 21, deadline_epoch: 41, musubi_archive: None, }; let err = duplicate .execute(&alice(), &mut stx) .expect_err("duplicate order must fail"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvariantViolation(_) )); });
 
-    #[test]
-    fn instruction_box_dispatches_replication_order_issue() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0099, "issue_replication_order_rejects_target_below_policy", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "670f2d0db1653e4366c53d3cd91e2d5ede8d21a27bda1c333f92a5b74bd0a54e", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x66; 32]); let providers = vec![ ProviderId::new([0x41; 32]), ProviderId::new([0x42; 32]), ProviderId::new([0x43; 32]), ]; let mut order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); order_struct.target_replicas = 2; let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 10, deadline_epoch: 20, musubi_archive: None, }; let err = issue .execute(&alice(), &mut stx) .expect_err("target replicas below policy should fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("target replicas"), "unexpected error message: {message}"); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0100, "issue_replication_order_rejects_chunker_mismatch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "759dbbcbfd018557ee6454ac3f03e462bcf58592ba731f652ffed4e6aaf90a84", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x67; 32]); let providers = vec![ ProviderId::new([0x51; 32]), ProviderId::new([0x52; 32]), ProviderId::new([0x53; 32]), ]; let mut order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); order_struct.chunking_profile = "sorafs.sf2@2.0.0".to_owned(); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 15, deadline_epoch: 25, musubi_archive: None, }; let err = issue .execute(&alice(), &mut stx) .expect_err("chunking profile mismatch should fail"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("unknown chunker handle"), "unexpected error message: {message}"); });
 
-        let order_id = ReplicationOrderId::new([0x54; 32]);
-        let providers = vec![
-            ProviderId::new([0x21; 32]),
-            ProviderId::new([0x22; 32]),
-            ProviderId::new([0x23; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0101, "issue_replication_order_rejects_noncanonical_unbound_and_oversized_payloads", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f6467ad6ac2ee10a93551bc787715051a834ed2821ca10d1b43cf2c687a7c8b0", "64b4426b47959191d165c3a99787ec7ae2d715f5c6ceebf82a9303aad3edb2e1", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let providers = vec![ ProviderId::new([0x50; 32]), ProviderId::new([0x51; 32]), ProviderId::new([0x52; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let mismatch_id = ReplicationOrderId::new([0x68; 32]); let mut mismatch = replication_order_struct(mismatch_id, default_digest(), &providers, 3); mismatch.manifest_cid = manifest_fixture(0xBB).root_cid; let error = IssueReplicationOrder { order_id: mismatch_id, order_payload: encode_replication_order(&mismatch), issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect_err("manifest CID must be bound to the digest"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("manifest CID does not match content root") )); let noncanonical_id = ReplicationOrderId::new([0x69; 32]); let noncanonical = replication_order_struct(noncanonical_id, default_digest(), &providers, 3); let noncanonical_bytes = { let _guard = norito::core::DecodeFlagsGuard::enter(0); norito::to_bytes(&noncanonical).expect("encode alternate-layout fixture") }; let error = IssueReplicationOrder { order_id: noncanonical_id, order_payload: noncanonical_bytes, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect_err("alternate Norito layout must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("canonical first-release Norito") )); let oversized_id = ReplicationOrderId::new([0x6A; 32]); let error = IssueReplicationOrder { order_id: oversized_id, order_payload: vec![0xA5; MAX_REPLICATION_ORDER_PAYLOAD_BYTES + 1], issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect_err("oversized payload must fail before decode"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("expected 1..=") )); let allocation_bomb_id = ReplicationOrderId::new([0x6C; 32]); let mut allocation_bomb = replication_order_struct(allocation_bomb_id, default_digest(), &providers, 3); allocation_bomb.metadata.push(CapacityMetadataEntry { key: "bomb".to_owned(), value: "x".repeat(sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES + 1), }); let allocation_bomb = encode_replication_order(&allocation_bomb); assert!(allocation_bomb.len() <= MAX_REPLICATION_ORDER_PAYLOAD_BYTES); let error = IssueReplicationOrder { order_id: allocation_bomb_id, order_payload: allocation_bomb, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect_err("sequence allocation bomb must fail before semantic validation"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("replication order validation failed") )); assert_eq!(stx.world.replication_orders.iter().count(), 0); });
 
-        let instruction = InstructionBox::from(IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 12,
-            deadline_epoch: 32,
-            musubi_archive: None,
-        });
-        instruction
-            .execute(&alice(), &mut stx)
-            .expect("instruction box should dispatch SoraFS replication orders");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0102, "issue_replication_order_rejects_zero_length_epoch_window", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a25fdd84f3f141d3f1d3aba945ca1e55357c103fc9d7f5fe714f141179fc313a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let error = IssueReplicationOrder { order_id: ReplicationOrderId::new([0x6B; 32]), order_payload: vec![1], issued_epoch: 5, deadline_epoch: 5, musubi_archive: None, } .execute(&alice(), &mut stx) .expect_err("zero-length order epoch window must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must be greater than issued_epoch") )); });
 
-        assert!(
-            stx.world.replication_orders.get(&order_id).is_some(),
-            "instruction box execution should store the replication order"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0103, "issue_replication_order_requires_permission_after_manifest_setup", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "12ce3e367ba944c419ca5ffbfacdeba98e223ddf9a3882b3d96c36a1e10fd439", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); remove_permission(&mut stx, "CanIssueSorafsReplicationOrder"); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x47; 32]); let providers = vec![ProviderId::new([0x26; 32])]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 22, deadline_epoch: 33, musubi_archive: None, }; let err = issue .execute(&alice(), &mut stx) .expect_err("missing permission must reject order issue"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_)) )); });
 
-    #[test]
-    fn issue_replication_order_rejects_duplicates() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0104, "issue_replication_order_allows_registered_provider_owned_by_another_account", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "253581a90c41fe37d64c3634a1b4e6b1a5d51688fc7705a4d747eb1dd4209dd5", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x45; 32]); let providers = vec![ ProviderId::new([0x24; 32]), ProviderId::new([0x25; 32]), ProviderId::new([0x26; 32]), ]; seed_provider_owners(&mut stx, &providers, &bob()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 22, deadline_epoch: 33, musubi_archive: None, }; issue .execute(&alice(), &mut stx) .expect("permissioned governance issuer may assign another owner's provider"); sorafs_isi_exact_check!(bool => matches!( stx.world .replication_orders .get(&order_id) .expect("order stored") .status, ReplicationOrderStatus::Pending )); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0105, "issue_replication_order_rejects_missing_owner", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "fc476f00a6a43a1a0abc40a2cb2a0680a2bc62eb4b2c6d25fcfaf5c96b38c05a", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x46; 32]); let providers = vec![ProviderId::new([0x25; 32])]; let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); let issue = IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 22, deadline_epoch: 33, musubi_archive: None, }; let err = issue .execute(&alice(), &mut stx) .expect_err("missing owner must reject order issue"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_)) )); });
 
-        let order_id = ReplicationOrderId::new([0x55; 32]);
-        let providers = vec![
-            ProviderId::new([0x21; 32]),
-            ProviderId::new([0x22; 32]),
-            ProviderId::new([0x23; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload.clone(),
-            issued_epoch: 20,
-            deadline_epoch: 40,
-            musubi_archive: None,
-        };
-        issue
-            .execute(&alice(), &mut stx)
-            .expect("issue replication order");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0106, "complete_replication_order_updates_status", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a77c0e125154cb37743b33048a3c6465158957b57301c0e3442081fb2cde45a3", "ec16ce74dc90195c962fb2531462603c2507e1c4c076648dab26cc5a14e2dff4", 3 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x77; 32]); let providers = vec![ ProviderId::new([0x31; 32]), ProviderId::new([0x32; 32]), ProviderId::new([0x33; 32]), ProviderId::new([0x34; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 30, deadline_epoch: 60, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue replication order"); let complete = completion_instruction(order_id, providers[0], 45, &alice()); complete .execute(&alice(), &mut stx) .expect("complete replication order"); SetProviderIngestCompletionAuthority::new( providers[0], Some(completion_authority(&alice(), 1)), completion_authority(&alice(), 2), ) .execute(&alice(), &mut stx) .expect("rotate completion authority after the retained completion"); completion_instruction(order_id, providers[0], 45, &alice()) .execute(&alice(), &mut stx) .expect("exact retained completion replay remains idempotent after policy rotation"); let conflicting_replay = completion_instruction(order_id, providers[0], 46, &alice()) .execute(&alice(), &mut stx) .expect_err("completion replay at a different epoch must fail"); sorafs_isi_exact_check!(bool => matches!( conflicting_replay, InstructionExecutionError::InvariantViolation(message) if message.contains("different retained completion context") )); let partial_record = stx .world .replication_orders .get(&order_id) .expect("order stored"); assert_eq!(partial_record.provider_completions.len(), 1); assert_eq!(partial_record.status, ReplicationOrderStatus::Pending); completion_instruction(order_id, providers[1], 46, &alice()) .execute(&alice(), &mut stx) .expect("second provider completion"); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("order stored") .status, ReplicationOrderStatus::Pending); completion_instruction(order_id, providers[2], 47, &alice()) .execute(&alice(), &mut stx) .expect("target provider completion"); let surplus_completion = completion_instruction(order_id, providers[3], 48, &alice()) .execute(&alice(), &mut stx) .expect_err("completed redundancy target must reject surplus completion"); sorafs_isi_exact_check!(bool => matches!( surplus_completion, InstructionExecutionError::InvariantViolation(message) if message.contains("reached its redundancy target at epoch 47") )); let record = stx .world .replication_orders .get(&order_id) .expect("order stored"); sorafs_isi_exact_check!(bool => matches!( record.status, ReplicationOrderStatus::Completed(epoch) if epoch == 47 )); assert_eq!(record.provider_completions.len(), 3); });
 
-        let duplicate = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 21,
-            deadline_epoch: 41,
-            musubi_archive: None,
-        };
-        let err = duplicate
-            .execute(&alice(), &mut stx)
-            .expect_err("duplicate order must fail");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvariantViolation(_)
-        ));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0107, "completion_revalidates_policy_assignment_and_finalized_anchor_at_commit", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b844593e83f32b8f1bffc1122060d510af549c6ee98cbf5fc43712e3f4e7d772", "8d8852186a9e9c69e313491b7e1427ad39d1a7b84f944399b567a310602a971e", 2 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x7B; 32]); let original_provider = ProviderId::new([0x3A; 32]); let replacement_provider = ProviderId::new([0x3B; 32]); seed_provider_owners( &mut stx, &[original_provider, replacement_provider], &alice(), ); let payload = encode_replication_order(&replication_order_struct( order_id, default_digest(), &[original_provider], 1, )); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 30, deadline_epoch: 60, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue replication order"); let revision_one = completion_authority(&alice(), 1); let revision_two = completion_authority(&alice(), 2); let prepared_under_revision_one = completion_instruction(order_id, original_provider, 45, &alice()); SetProviderIngestCompletionAuthority::new( original_provider, Some(revision_one), revision_two, ) .execute(&alice(), &mut stx) .expect("rotate original provider completion policy"); let stale_policy = prepared_under_revision_one .execute(&alice(), &mut stx) .expect_err("completion prepared under the old policy must fail after rotation"); sorafs_isi_exact_check!(bool => matches!( stale_policy, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("completion authority") )); let prepared_before_reassignment = completion_instruction(order_id, original_provider, 45, &alice()); ReviseReplicationOrderAssignments::new( order_id, 1, 2, vec![ReplicationAssignmentV1 { provider_id: *replacement_provider.as_bytes(), slice_gib: 512, lane: None, }], ) .execute(&alice(), &mut stx) .expect("atomically reassign pending order"); let stale_assignment = prepared_before_reassignment .execute(&alice(), &mut stx) .expect_err("completion prepared before reassignment must fail"); sorafs_isi_exact_check!(bool => matches!( stale_assignment, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("assignment revision") )); let mut stale_anchor = completion_instruction(order_id, replacement_provider, 46, &alice()); stale_anchor.expected_assignment_revision = 2; stale_anchor.finalized_anchor.block_hash = [0xEE; 32]; let stale_anchor = stale_anchor .execute(&alice(), &mut stx) .expect_err("completion anchored to another committed prefix must fail"); sorafs_isi_exact_check!(bool => matches!( stale_anchor, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("finalized anchor") )); let mut valid = completion_instruction(order_id, replacement_provider, 46, &alice()); valid.expected_assignment_revision = 2; valid .execute(&alice(), &mut stx) .expect("current authority, assignment revision, and anchor must complete"); let record = stx .world .replication_orders .get(&order_id) .expect("completed order retained"); let completion = record .provider_completion(replacement_provider) .expect("completion audit context retained"); assert_eq!(completion.assignment_revision, 2); sorafs_isi_exact_check!(eq => completion.completion_authority, completion_authority(&alice(), 1)); assert_eq!(completion.finalized_anchor, completion_anchor()); });
 
-    #[test]
-    fn issue_replication_order_rejects_target_below_policy() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0108, "completion_after_deadline_fails_without_changing_pending_order", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "856d7c9317da40298950ab19fe83d09dd317bc6d0fe5c516784db0e8ac067d8d", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x76; 32]); let providers = vec![ ProviderId::new([0x30; 32]), ProviderId::new([0x31; 32]), ProviderId::new([0x32; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let payload = encode_replication_order(&replication_order_struct( order_id, default_digest(), &providers, 3, )); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue order"); let error = completion_instruction(order_id, providers[0], 16, &alice()) .execute(&alice(), &mut stx) .expect_err("late completion must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("exceeds deadline_epoch") )); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("order remains") .status, ReplicationOrderStatus::Pending); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0109, "expire_replication_order_is_deadline_bound_and_idempotent", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "238a739e4e53dfe276d83f7b461e2e0714489fc05201d3872719b12759fff5b4", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x74; 32]); let providers = vec![ ProviderId::new([0x2E; 32]), ProviderId::new([0x2F; 32]), ProviderId::new([0x30; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let payload = encode_replication_order(&replication_order_struct( order_id, default_digest(), &providers, 3, )); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue order"); let early = ExpireReplicationOrder { order_id, expiration_epoch: 15, } .execute(&alice(), &mut stx) .expect_err("deadline remains completion-eligible"); sorafs_isi_exact_check!(bool => matches!( early, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must be greater than deadline_epoch") )); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("order remains pending") .status, ReplicationOrderStatus::Pending); ExpireReplicationOrder { order_id, expiration_epoch: 16, } .execute(&alice(), &mut stx) .expect("expire after deadline"); ExpireReplicationOrder { order_id, expiration_epoch: 16, } .execute(&alice(), &mut stx) .expect("exact expiration replay is idempotent"); let conflict = ExpireReplicationOrder { order_id, expiration_epoch: 17, } .execute(&alice(), &mut stx) .expect_err("conflicting expiration replay must fail"); sorafs_isi_exact_check!(bool => matches!( conflict, InstructionExecutionError::InvariantViolation(message) if message.contains("already expired at epoch 16") )); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("expired order retained") .status, ReplicationOrderStatus::Expired(16)); let completion = completion_instruction(order_id, providers[0], 15, &alice()) .execute(&alice(), &mut stx) .expect_err("expired order cannot complete"); sorafs_isi_exact_check!(bool => matches!( completion, InstructionExecutionError::InvariantViolation(message) if message.contains("expired at epoch 16") )); });
 
-        let order_id = ReplicationOrderId::new([0x66; 32]);
-        let providers = vec![
-            ProviderId::new([0x41; 32]),
-            ProviderId::new([0x42; 32]),
-            ProviderId::new([0x43; 32]),
-        ];
-        let mut order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        order_struct.target_replicas = 2;
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 10,
-            deadline_epoch: 20,
-            musubi_archive: None,
-        };
-        let err = issue
-            .execute(&alice(), &mut stx)
-            .expect_err("target replicas below policy should fail");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0110, "expire_replication_order_rejects_completed_order_and_missing_permission", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5181fc24f8fe73ce251c62bf55e19b5ed88202fb9fc3dfedca4fd24e9369d45c", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x73; 32]); let providers = vec![ ProviderId::new([0x2D; 32]), ProviderId::new([0x2E; 32]), ProviderId::new([0x2F; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let payload = encode_replication_order(&replication_order_struct( order_id, default_digest(), &providers, 3, )); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue order"); remove_permission(&mut stx, "CanIssueSorafsReplicationOrder"); let denied = ExpireReplicationOrder { order_id, expiration_epoch: 16, } .execute(&alice(), &mut stx) .expect_err("expiration requires governance issue permission"); sorafs_isi_exact_check!(bool => matches!( denied, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_)) )); grant_permission(&mut stx, "CanIssueSorafsReplicationOrder"); for provider_id in providers { completion_instruction(order_id, provider_id, 15, &alice()) .execute(&alice(), &mut stx) .expect("complete provider assignment at deadline"); } let completed = ExpireReplicationOrder { order_id, expiration_epoch: 16, } .execute(&alice(), &mut stx) .expect_err("completed order cannot expire"); sorafs_isi_exact_check!(bool => matches!( completed, InstructionExecutionError::InvariantViolation(message) if message.contains("completed at epoch 15") )); });
 
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("target replicas"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0111, "retiring_manifest_expires_its_pending_replication_orders", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ce6c143ee59173318f34f08db9e3aa5948dc3755b7039c88ec5d53dcb06475dc", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state_with_completion_anchor(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x75; 32]); let providers = vec![ ProviderId::new([0x2F; 32]), ProviderId::new([0x30; 32]), ProviderId::new([0x31; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let payload = encode_replication_order(&replication_order_struct( order_id, default_digest(), &providers, 3, )); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue order"); RetirePinManifest { digest: default_digest(), reason: Some("superseded".to_owned()), } .execute(&alice(), &mut stx) .expect("retire manifest"); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("order remains auditable") .status, ReplicationOrderStatus::Expired(10)); let error = completion_instruction(order_id, providers[0], 10, &alice()) .execute(&alice(), &mut stx) .expect_err("expired order must not complete"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvariantViolation(message) if message.contains("expired at epoch 10") )); });
 
-    #[test]
-    fn issue_replication_order_rejects_chunker_mismatch() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0112, "complete_replication_order_requires_permission_after_manifest_setup", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1f668ce17774c03666641112b536131486e5f66fedf8e68b88751af5e199aca1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x7A; 32]); let providers = vec![ ProviderId::new([0x36; 32]), ProviderId::new([0x37; 32]), ProviderId::new([0x38; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 30, deadline_epoch: 60, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue replication order"); remove_permission(&mut stx, "CanCompleteSorafsReplicationOrder"); let complete = completion_instruction(order_id, providers[0], 45, &alice()); let err = complete .execute(&alice(), &mut stx) .expect_err("missing permission should reject completion"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_)) )); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0113, "complete_replication_order_rejects_permissioned_non_owner_governance", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "207680df050781112ad7af192504b588a7091ead11a0d62bbc6c666beb1640b1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state_with_completion_anchor(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x78; 32]); let providers = vec![ ProviderId::new([0x34; 32]), ProviderId::new([0x44; 32]), ProviderId::new([0x54; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue replication order"); let complete = completion_instruction(order_id, providers[0], 10, &alice()); let error = complete .execute(&bob(), &mut stx) .expect_err("governance cannot impersonate the assigned provider owner"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must be authorized by its registered owner") )); sorafs_isi_exact_check!(eq => stx.world .replication_orders .get(&order_id) .expect("order stored") .status, ReplicationOrderStatus::Pending); });
 
-        let order_id = ReplicationOrderId::new([0x67; 32]);
-        let providers = vec![
-            ProviderId::new([0x51; 32]),
-            ProviderId::new([0x52; 32]),
-            ProviderId::new([0x53; 32]),
-        ];
-        let mut order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        order_struct.chunking_profile = "sorafs.sf2@2.0.0".to_owned();
-        let payload = encode_replication_order(&order_struct);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0114, "complete_replication_order_rejects_stale_authority_after_owner_transfer", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "a0f95c827918b4f9378657db8f56db6c524c6539b22035196633d49dc8cda130", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state_with_completion_anchor(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest()); let order_id = ReplicationOrderId::new([0x79; 32]); let providers = vec![ ProviderId::new([0x35; 32]), ProviderId::new([0x45; 32]), ProviderId::new([0x55; 32]), ]; seed_provider_owners(&mut stx, &providers, &alice()); let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3); let payload = encode_replication_order(&order_struct); IssueReplicationOrder { order_id, order_payload: payload, issued_epoch: 5, deadline_epoch: 15, musubi_archive: None, } .execute(&alice(), &mut stx) .expect("issue replication order"); sorafs_isi_exact_check!(bool => apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 { provider_id: providers[0], expected_owner: alice(), next_owner: bob(), }), &mut stx, ) .expect("enacted governance replaces the provider owner")); SetProviderIngestCompletionAuthority::new( providers[0], None, completion_authority(&bob(), 1), ) .execute(&bob(), &mut stx) .expect("install the replacement owner's completion authority"); let complete = completion_instruction(order_id, providers[0], 12, &alice()); let error = complete .execute(&bob(), &mut stx) .expect_err("owner transfer without completion-authority rotation must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must be authorized by its registered owner") )); });
 
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 15,
-            deadline_epoch: 25,
-            musubi_archive: None,
-        };
-        let err = issue
-            .execute(&alice(), &mut stx)
-            .expect_err("chunking profile mismatch should fail");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0115, "register_capacity_declaration_accepts_governed_owner_with_native_reserve_bond", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8bf659cd3c61d0dfb702c32a1b9d6ee188d4361984f860ca23953f91e89077db", "be346a8d9e2672cc5377fa5e6181b8df71b797506954b5065a1ed90754857646", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, record) = sample_capacity_record(); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let instruction = RegisterCapacityDeclaration { record: record.clone(), }; instruction .execute(&alice(), &mut stx) .expect("register capacity declaration"); let stored = stx .world .capacity_declarations .get(&provider) .expect("capacity declaration stored"); assert_eq!(stored.committed_capacity_gib, record.committed_capacity_gib); let ledger = stx .world .capacity_fee_ledger .get(&provider) .expect("capacity ledger updated"); sorafs_isi_exact_check!(eq => ledger.total_declared_gib, u128::from(record.committed_capacity_gib)); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); });
 
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("unknown chunker handle"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0116, "capacity_declaration_accepts_i105_owner_literal_with_governed_registry", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9976d94accbceb1b8482e259cb6f85c3397ae29969b6d02f4c1f1570b32159f8", "95b27221309c1fc0ba5bb7cf3aa30db2f50796aa5c24a1dee9a7df05876fa8d8", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let mut declaration = sample_capacity_declaration(); declaration.metadata = vec![CapacityMetadataEntry { key: PROVIDER_OWNER_METADATA_KEY.to_owned(), value: alice().to_string(), }]; let provider = ProviderId::new(declaration.provider_id); let record = CapacityDeclarationRecord::new( provider, norito::to_bytes(&declaration).expect("serialize declaration"), declaration.committed_capacity_gib, 9, 10, 20, Metadata::default(), ); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register declaration with I105 owner"); assert!(stx.world.capacity_declarations.get(&provider).is_some()); });
 
-    #[test]
-    fn issue_replication_order_rejects_noncanonical_unbound_and_oversized_payloads() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-        let providers = vec![
-            ProviderId::new([0x50; 32]),
-            ProviderId::new([0x51; 32]),
-            ProviderId::new([0x52; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0117, "record_capacity_telemetry_updates_pricing_and_credit", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ba67d00d6bc9d1cf841f74800f30ae9a8acacde2f88d9773ec2dbf8f47a252d0", "4e44a14e54be21afa90f53e9ebd0068d196e810cb349eed6558c5b3d9da0796a", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); replace_test_tier( &mut schedule, TierRate::new( StorageClass::Hot, xor_quantity_nanos(1_000_000_000), xor_quantity_nanos(1_000_000), ), ); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 2_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 30_000, onboarding_discount_bps: 5_000, onboarding_period_secs: SECONDS_PER_BILLING_MONTH, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = ProviderCreditRecord::new( provider, xor_quantity_nanos(15_000_000_000), Quantity::zero(), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let telemetry = CapacityTelemetryRecord::new( provider, 0, SECONDS_PER_BILLING_MONTH, 75, 75, 10, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(SECONDS_PER_BILLING_MONTH); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("record capacity telemetry"); let ledger = stx .world .capacity_fee_ledger .get(&provider) .expect("capacity fee ledger stored"); assert_eq!(ledger.storage_fee, xor_quantity_nanos(10_000_000_000)); assert_eq!(ledger.egress_fee, Quantity::zero()); assert_eq!(ledger.accrued_fee, xor_quantity_nanos(10_000_000_000)); sorafs_isi_exact_check!(eq => ledger.expected_settlement, xor_quantity_nanos(10_000_000_000)); let credit_after = stx .world .provider_credit_ledger .get(&provider) .expect("credit ledger stored"); sorafs_isi_exact_check!(eq => credit_after.available_credit, xor_quantity_nanos(5_000_000_000)); sorafs_isi_exact_check!(eq => credit_after.expected_settlement, xor_quantity_nanos(10_000_000_000)); sorafs_isi_exact_check!(eq => credit_after.required_bond, xor_quantity_nanos(30_000_000_000)); assert_eq!(credit_after.low_balance_since_epoch, None); });
 
-        let mismatch_id = ReplicationOrderId::new([0x68; 32]);
-        let mut mismatch = replication_order_struct(mismatch_id, default_digest(), &providers, 3);
-        mismatch.manifest_cid = manifest_fixture(0xBB).root_cid;
-        let error = IssueReplicationOrder {
-            order_id: mismatch_id,
-            order_payload: encode_replication_order(&mismatch),
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("manifest CID must be bound to the digest");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("manifest CID does not match content root")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0118, "record_capacity_telemetry_caps_credit_debit_at_zero", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "43104a2d04a541d17ce3508e9739e8c8082d53560447e4d89a5edebe545b62e1", "bbd75844152308ea44d2418fb037fbbcfc37ec641d3399d946997568870a92e9", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); replace_test_tier( &mut schedule, TierRate::new( StorageClass::Hot, xor_quantity_nanos(1_000_000_000), xor_quantity_nanos(1), ), ); schedule.credit.settlement_window_secs = SECONDS_PER_BILLING_MONTH; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); upsert_provider_credit_with_reserve_fixture( &mut stx, &alice(), provider_credit_nanos(provider, 1, 0), ) .expect("seed one-nano provider credit"); let ledger_before = stx .world .capacity_fee_ledger .get(&provider) .cloned() .expect("capacity ledger exists"); let telemetry = CapacityTelemetryRecord::new( provider, 0, SECONDS_PER_BILLING_MONTH, 75, 75, 1, 0, 0, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(SECONDS_PER_BILLING_MONTH); let err = RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect_err("debit larger than credit must fail closed"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvariantViolation(ref message) if message.contains("credit debit") && message.contains("exceeds available balance") ), "unexpected insufficient-credit error: {err:?}"); let credit = stx .world .provider_credit_ledger .get(&provider) .expect("provider credit stored"); assert_eq!(credit.available_credit, xor_quantity_nanos(1)); sorafs_isi_exact_check!(eq => stx.world.capacity_fee_ledger.get(&provider), Some(&ledger_before), "failed debit must leave the existing capacity ledger unchanged"); });
 
-        let noncanonical_id = ReplicationOrderId::new([0x69; 32]);
-        let noncanonical =
-            replication_order_struct(noncanonical_id, default_digest(), &providers, 3);
-        let noncanonical_bytes = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(0);
-            norito::to_bytes(&noncanonical).expect("encode alternate-layout fixture")
-        };
-        let error = IssueReplicationOrder {
-            order_id: noncanonical_id,
-            order_payload: noncanonical_bytes,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("alternate Norito layout must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("canonical first-release Norito")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0119, "record_capacity_telemetry_rejects_quantity_overflow_without_partial_mutation", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "823db9a54ebf2c91b19c51ee142d79ac3859d77506031f6e75f53254a39cb99b", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); replace_test_tier( &mut schedule, TierRate::new( StorageClass::Hot, max_positive_quantity(), xor_quantity_nanos(1), ), ); schedule.credit.settlement_window_secs = SECONDS_PER_BILLING_MONTH; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("maximum bounded price is structurally valid"); upsert_provider_credit_with_reserve_fixture( &mut stx, &alice(), provider_credit_nanos(provider, 10_000_000_000, 0), ) .expect("seed provider credit"); let ledger_before = stx .world .capacity_fee_ledger .get(&provider) .cloned() .expect("capacity ledger exists"); let credit_before = stx .world .provider_credit_ledger .get(&provider) .cloned() .expect("provider credit exists"); let telemetry = CapacityTelemetryRecord::new( provider, 0, SECONDS_PER_BILLING_MONTH, 75, 75, 10, 0, 0, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(SECONDS_PER_BILLING_MONTH); let error = RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect_err("overflowing storage charge must be rejected"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvariantViolation(message) if message.contains("SoraFS storage fee calculation failed") )); sorafs_isi_exact_check!(eq => stx.world.capacity_fee_ledger.get(&provider), Some(&ledger_before), "rejected arithmetic must not mutate capacity accounting"); sorafs_isi_exact_check!(eq => stx.world.provider_credit_ledger.get(&provider), Some(&credit_before), "rejected arithmetic must not mutate provider credit"); });
 
-        let oversized_id = ReplicationOrderId::new([0x6A; 32]);
-        let error = IssueReplicationOrder {
-            order_id: oversized_id,
-            order_payload: vec![0xA5; MAX_REPLICATION_ORDER_PAYLOAD_BYTES + 1],
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("oversized payload must fail before decode");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("expected 1..=")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0120, "record_capacity_telemetry_rejects_overcommit_and_zero_capacity", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc017b2ca9f8bdf39f807ae5cde38026c3fed5c6764424fe25110287c65104d4", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); let oversized = CapacityTelemetryRecord::new( provider, 0, 10, 2_048, 2_048, 2_048, 1, 1, 10_000, 10_000, 1, 0, 0, 0, 0, ) .with_nonce(10); let err = RecordCapacityTelemetry { record: oversized } .execute(&alice(), &mut stx) .expect_err("telemetry exceeding committed capacity must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("capacity_exceeds_commitment") )); let zero_capacity = CapacityTelemetryRecord::new( provider, 10, 20, 10, 10, 0, 1, 1, 10_000, 10_000, 1, 0, 0, 0, 0, ) .with_nonce(20); let err = RecordCapacityTelemetry { record: zero_capacity, } .execute(&alice(), &mut stx) .expect_err("telemetry with zero capacity must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("zero_capacity_window") )); });
 
-        let allocation_bomb_id = ReplicationOrderId::new([0x6C; 32]);
-        let mut allocation_bomb =
-            replication_order_struct(allocation_bomb_id, default_digest(), &providers, 3);
-        allocation_bomb.metadata.push(CapacityMetadataEntry {
-            key: "bomb".to_owned(),
-            value: "x".repeat(sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES + 1),
-        });
-        let allocation_bomb = encode_replication_order(&allocation_bomb);
-        assert!(allocation_bomb.len() <= MAX_REPLICATION_ORDER_PAYLOAD_BYTES);
-        let error = IssueReplicationOrder {
-            order_id: allocation_bomb_id,
-            order_payload: allocation_bomb,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("sequence allocation bomb must fail before semantic validation");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("replication order validation failed")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0121, "record_capacity_telemetry_rejects_overlap_gap_and_replay", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "21273cc63f0e9e1ba47d90f223bcb3dd664f8be3220705d351c0b54c97b0ffcd", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); record_capacity_window(&mut stx, provider, 0, 10, 50, 50, 25, 9_500, 9_500, 0); let overlap = CapacityTelemetryRecord::new( provider, 5, 12, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0, ) .with_nonce(12); let err = RecordCapacityTelemetry { record: overlap } .execute(&alice(), &mut stx) .expect_err("overlapping telemetry must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("overlapping_window") )); let replay = CapacityTelemetryRecord::new( provider, 11, 18, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0, ) .with_nonce(10); let err = RecordCapacityTelemetry { record: replay } .execute(&alice(), &mut stx) .expect_err("replayed nonce must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("replayed_nonce") )); stx.gov.sorafs_telemetry.max_window_gap = core::time::Duration::from_secs(2); let gap = CapacityTelemetryRecord::new( provider, 30, 35, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0, ) .with_nonce(35); let err = RecordCapacityTelemetry { record: gap } .execute(&alice(), &mut stx) .expect_err("gap beyond policy must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("window_gap_exceeded") )); });
 
-        assert_eq!(stx.world.replication_orders.iter().count(), 0);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0122, "record_capacity_telemetry_rejects_replay_when_nonce_optional", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "040ab9f5322abc575394865fdbd18a7ba067ec046165c2e0ead530914f73feec", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); stx.gov.sorafs_telemetry.require_nonce = false; record_capacity_window(&mut stx, provider, 0, 10, 50, 50, 25, 9_500, 9_500, 0); let replay = CapacityTelemetryRecord::new( provider, 11, 18, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0, ) .with_nonce(10); let err = RecordCapacityTelemetry { record: replay } .execute(&alice(), &mut stx) .expect_err("replayed nonce must be rejected even when optional"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("replayed_nonce") )); });
 
-    #[test]
-    fn issue_replication_order_rejects_zero_length_epoch_window() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let error = IssueReplicationOrder {
-            order_id: ReplicationOrderId::new([0x6B; 32]),
-            order_payload: vec![1],
-            issued_epoch: 5,
-            deadline_epoch: 5,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("zero-length order epoch window must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must be greater than issued_epoch")
-        ));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0123, "record_capacity_telemetry_requires_authorised_submitter", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "689a4762dbfa470ed301544c2aff1f2aeb566c21e1def16807497887a84c7de3", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state(); let bob = bob(); seed_sorafs_permissions(&mut state, &bob); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); stx.gov.sorafs_telemetry.submitters = vec![alice()]; stx.gov.sorafs_telemetry.require_submitter = true; let telemetry = CapacityTelemetryRecord::new( provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(10); let err = RecordCapacityTelemetry { record: telemetry } .execute(&bob, &mut stx) .expect_err("unauthorised submitter must be rejected"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("unauthorised_submitter"), "unexpected error message: {message}"); });
 
-    #[test]
-    fn issue_replication_order_requires_permission_after_manifest_setup() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        remove_permission(&mut stx, "CanIssueSorafsReplicationOrder");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0124, "record_capacity_telemetry_provider_override_allows_owner_when_global_rejects", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "e755aab65f2562b0f3b11e18db716e866954f8150285be70ca63b6e4636d1678", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let mut state = make_state(); seed_sorafs_permissions(&mut state, &bob()); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = capacity_record_with_owner(&bob()); register_governed_capacity_declaration(&mut stx, &bob(), declaration) .expect("register capacity declaration"); stx.gov.sorafs_telemetry.require_submitter = true; stx.gov.sorafs_telemetry.submitters = vec![alice()]; stx.gov .sorafs_telemetry .per_provider_submitters .insert(provider, vec![bob()]); let telemetry = CapacityTelemetryRecord::new( provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(10); RecordCapacityTelemetry { record: telemetry } .execute(&bob(), &mut stx) .expect("per-provider allow-list should allow owner"); });
 
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x47; 32]);
-        let providers = vec![ProviderId::new([0x26; 32])];
-        seed_provider_owners(&mut stx, &providers, &alice());
-
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 22,
-            deadline_epoch: 33,
-            musubi_archive: None,
-        };
-
-        let err = issue
-            .execute(&alice(), &mut stx)
-            .expect_err("missing permission must reject order issue");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_))
-        ));
-    }
-
-    #[test]
-    fn issue_replication_order_allows_registered_provider_owned_by_another_account() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x45; 32]);
-        let providers = vec![
-            ProviderId::new([0x24; 32]),
-            ProviderId::new([0x25; 32]),
-            ProviderId::new([0x26; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &bob());
-
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 22,
-            deadline_epoch: 33,
-            musubi_archive: None,
-        };
-
-        issue
-            .execute(&alice(), &mut stx)
-            .expect("permissioned governance issuer may assign another owner's provider");
-        assert!(matches!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order stored")
-                .status,
-            ReplicationOrderStatus::Pending
-        ));
-    }
-
-    #[test]
-    fn issue_replication_order_rejects_missing_owner() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x46; 32]);
-        let providers = vec![ProviderId::new([0x25; 32])];
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        let issue = IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 22,
-            deadline_epoch: 33,
-            musubi_archive: None,
-        };
-
-        let err = issue
-            .execute(&alice(), &mut stx)
-            .expect_err("missing owner must reject order issue");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_))
-        ));
-    }
-
-    #[test]
-    fn complete_replication_order_updates_status() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x77; 32]);
-        let providers = vec![
-            ProviderId::new([0x31; 32]),
-            ProviderId::new([0x32; 32]),
-            ProviderId::new([0x33; 32]),
-            ProviderId::new([0x34; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 30,
-            deadline_epoch: 60,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue replication order");
-
-        let complete = completion_instruction(order_id, providers[0], 45, &alice());
-        complete
-            .execute(&alice(), &mut stx)
-            .expect("complete replication order");
-        SetProviderIngestCompletionAuthority::new(
-            providers[0],
-            Some(completion_authority(&alice(), 1)),
-            completion_authority(&alice(), 2),
-        )
-        .execute(&alice(), &mut stx)
-        .expect("rotate completion authority after the retained completion");
-        completion_instruction(order_id, providers[0], 45, &alice())
-            .execute(&alice(), &mut stx)
-            .expect("exact retained completion replay remains idempotent after policy rotation");
-        let conflicting_replay = completion_instruction(order_id, providers[0], 46, &alice())
-            .execute(&alice(), &mut stx)
-            .expect_err("completion replay at a different epoch must fail");
-        assert!(matches!(
-            conflicting_replay,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("different retained completion context")
-        ));
-
-        let partial_record = stx
-            .world
-            .replication_orders
-            .get(&order_id)
-            .expect("order stored");
-        assert_eq!(partial_record.provider_completions.len(), 1);
-        assert_eq!(partial_record.status, ReplicationOrderStatus::Pending);
-
-        completion_instruction(order_id, providers[1], 46, &alice())
-            .execute(&alice(), &mut stx)
-            .expect("second provider completion");
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order stored")
-                .status,
-            ReplicationOrderStatus::Pending
-        );
-        completion_instruction(order_id, providers[2], 47, &alice())
-            .execute(&alice(), &mut stx)
-            .expect("target provider completion");
-        let surplus_completion = completion_instruction(order_id, providers[3], 48, &alice())
-            .execute(&alice(), &mut stx)
-            .expect_err("completed redundancy target must reject surplus completion");
-        assert!(matches!(
-            surplus_completion,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("reached its redundancy target at epoch 47")
-        ));
-
-        let record = stx
-            .world
-            .replication_orders
-            .get(&order_id)
-            .expect("order stored");
-        assert!(matches!(
-            record.status,
-            ReplicationOrderStatus::Completed(epoch) if epoch == 47
-        ));
-        assert_eq!(record.provider_completions.len(), 3);
-    }
-
-    #[test]
-    fn completion_revalidates_policy_assignment_and_finalized_anchor_at_commit() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x7B; 32]);
-        let original_provider = ProviderId::new([0x3A; 32]);
-        let replacement_provider = ProviderId::new([0x3B; 32]);
-        seed_provider_owners(
-            &mut stx,
-            &[original_provider, replacement_provider],
-            &alice(),
-        );
-        let payload = encode_replication_order(&replication_order_struct(
-            order_id,
-            default_digest(),
-            &[original_provider],
-            1,
-        ));
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 30,
-            deadline_epoch: 60,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue replication order");
-
-        let revision_one = completion_authority(&alice(), 1);
-        let revision_two = completion_authority(&alice(), 2);
-        let prepared_under_revision_one =
-            completion_instruction(order_id, original_provider, 45, &alice());
-        SetProviderIngestCompletionAuthority::new(
-            original_provider,
-            Some(revision_one),
-            revision_two,
-        )
-        .execute(&alice(), &mut stx)
-        .expect("rotate original provider completion policy");
-        let stale_policy = prepared_under_revision_one
-            .execute(&alice(), &mut stx)
-            .expect_err("completion prepared under the old policy must fail after rotation");
-        assert!(matches!(
-            stale_policy,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("completion authority")
-        ));
-
-        let prepared_before_reassignment =
-            completion_instruction(order_id, original_provider, 45, &alice());
-        ReviseReplicationOrderAssignments::new(
-            order_id,
-            1,
-            2,
-            vec![ReplicationAssignmentV1 {
-                provider_id: *replacement_provider.as_bytes(),
-                slice_gib: 512,
-                lane: None,
-            }],
-        )
-        .execute(&alice(), &mut stx)
-        .expect("atomically reassign pending order");
-
-        let stale_assignment = prepared_before_reassignment
-            .execute(&alice(), &mut stx)
-            .expect_err("completion prepared before reassignment must fail");
-        assert!(matches!(
-            stale_assignment,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("assignment revision")
-        ));
-
-        let mut stale_anchor = completion_instruction(order_id, replacement_provider, 46, &alice());
-        stale_anchor.expected_assignment_revision = 2;
-        stale_anchor.finalized_anchor.block_hash = [0xEE; 32];
-        let stale_anchor = stale_anchor
-            .execute(&alice(), &mut stx)
-            .expect_err("completion anchored to another committed prefix must fail");
-        assert!(matches!(
-            stale_anchor,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("finalized anchor")
-        ));
-
-        let mut valid = completion_instruction(order_id, replacement_provider, 46, &alice());
-        valid.expected_assignment_revision = 2;
-        valid
-            .execute(&alice(), &mut stx)
-            .expect("current authority, assignment revision, and anchor must complete");
-
-        let record = stx
-            .world
-            .replication_orders
-            .get(&order_id)
-            .expect("completed order retained");
-        let completion = record
-            .provider_completion(replacement_provider)
-            .expect("completion audit context retained");
-        assert_eq!(completion.assignment_revision, 2);
-        assert_eq!(
-            completion.completion_authority,
-            completion_authority(&alice(), 1)
-        );
-        assert_eq!(completion.finalized_anchor, completion_anchor());
-    }
-
-    #[test]
-    fn completion_after_deadline_fails_without_changing_pending_order() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x76; 32]);
-        let providers = vec![
-            ProviderId::new([0x30; 32]),
-            ProviderId::new([0x31; 32]),
-            ProviderId::new([0x32; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let payload = encode_replication_order(&replication_order_struct(
-            order_id,
-            default_digest(),
-            &providers,
-            3,
-        ));
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue order");
-
-        let error = completion_instruction(order_id, providers[0], 16, &alice())
-            .execute(&alice(), &mut stx)
-            .expect_err("late completion must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("exceeds deadline_epoch")
-        ));
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order remains")
-                .status,
-            ReplicationOrderStatus::Pending
-        );
-    }
-
-    #[test]
-    fn expire_replication_order_is_deadline_bound_and_idempotent() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x74; 32]);
-        let providers = vec![
-            ProviderId::new([0x2E; 32]),
-            ProviderId::new([0x2F; 32]),
-            ProviderId::new([0x30; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let payload = encode_replication_order(&replication_order_struct(
-            order_id,
-            default_digest(),
-            &providers,
-            3,
-        ));
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue order");
-
-        let early = ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 15,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("deadline remains completion-eligible");
-        assert!(matches!(
-            early,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must be greater than deadline_epoch")
-        ));
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order remains pending")
-                .status,
-            ReplicationOrderStatus::Pending
-        );
-
-        ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("expire after deadline");
-        ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("exact expiration replay is idempotent");
-        let conflict = ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 17,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("conflicting expiration replay must fail");
-        assert!(matches!(
-            conflict,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("already expired at epoch 16")
-        ));
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("expired order retained")
-                .status,
-            ReplicationOrderStatus::Expired(16)
-        );
-        let completion = completion_instruction(order_id, providers[0], 15, &alice())
-            .execute(&alice(), &mut stx)
-            .expect_err("expired order cannot complete");
-        assert!(matches!(
-            completion,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("expired at epoch 16")
-        ));
-    }
-
-    #[test]
-    fn expire_replication_order_rejects_completed_order_and_missing_permission() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x73; 32]);
-        let providers = vec![
-            ProviderId::new([0x2D; 32]),
-            ProviderId::new([0x2E; 32]),
-            ProviderId::new([0x2F; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let payload = encode_replication_order(&replication_order_struct(
-            order_id,
-            default_digest(),
-            &providers,
-            3,
-        ));
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue order");
-
-        remove_permission(&mut stx, "CanIssueSorafsReplicationOrder");
-        let denied = ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("expiration requires governance issue permission");
-        assert!(matches!(
-            denied,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_))
-        ));
-        grant_permission(&mut stx, "CanIssueSorafsReplicationOrder");
-        for provider_id in providers {
-            completion_instruction(order_id, provider_id, 15, &alice())
-                .execute(&alice(), &mut stx)
-                .expect("complete provider assignment at deadline");
-        }
-        let completed = ExpireReplicationOrder {
-            order_id,
-            expiration_epoch: 16,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("completed order cannot expire");
-        assert!(matches!(
-            completed,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("completed at epoch 15")
-        ));
-    }
-
-    #[test]
-    fn retiring_manifest_expires_its_pending_replication_orders() {
-        let state = make_state_with_completion_anchor();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x75; 32]);
-        let providers = vec![
-            ProviderId::new([0x2F; 32]),
-            ProviderId::new([0x30; 32]),
-            ProviderId::new([0x31; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let payload = encode_replication_order(&replication_order_struct(
-            order_id,
-            default_digest(),
-            &providers,
-            3,
-        ));
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue order");
-
-        RetirePinManifest {
-            digest: default_digest(),
-            reason: Some("superseded".to_owned()),
-        }
-        .execute(&alice(), &mut stx)
-        .expect("retire manifest");
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order remains auditable")
-                .status,
-            ReplicationOrderStatus::Expired(10)
-        );
-        let error = completion_instruction(order_id, providers[0], 10, &alice())
-            .execute(&alice(), &mut stx)
-            .expect_err("expired order must not complete");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("expired at epoch 10")
-        ));
-    }
-
-    #[test]
-    fn complete_replication_order_requires_permission_after_manifest_setup() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x7A; 32]);
-        let providers = vec![
-            ProviderId::new([0x36; 32]),
-            ProviderId::new([0x37; 32]),
-            ProviderId::new([0x38; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 30,
-            deadline_epoch: 60,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue replication order");
-
-        remove_permission(&mut stx, "CanCompleteSorafsReplicationOrder");
-
-        let complete = completion_instruction(order_id, providers[0], 45, &alice());
-        let err = complete
-            .execute(&alice(), &mut stx)
-            .expect_err("missing permission should reject completion");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(_))
-        ));
-    }
-
-    #[test]
-    fn complete_replication_order_rejects_permissioned_non_owner_governance() {
-        let mut state = make_state_with_completion_anchor();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x78; 32]);
-        let providers = vec![
-            ProviderId::new([0x34; 32]),
-            ProviderId::new([0x44; 32]),
-            ProviderId::new([0x54; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue replication order");
-
-        let complete = completion_instruction(order_id, providers[0], 10, &alice());
-        let error = complete
-            .execute(&bob(), &mut stx)
-            .expect_err("governance cannot impersonate the assigned provider owner");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must be authorized by its registered owner")
-        ));
-        assert_eq!(
-            stx.world
-                .replication_orders
-                .get(&order_id)
-                .expect("order stored")
-                .status,
-            ReplicationOrderStatus::Pending
-        );
-    }
-
-    #[test]
-    fn complete_replication_order_rejects_stale_authority_after_owner_transfer() {
-        let mut state = make_state_with_completion_anchor();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        register_and_approve_manifest(&mut stx, default_digest(), default_chunk_digest());
-
-        let order_id = ReplicationOrderId::new([0x79; 32]);
-        let providers = vec![
-            ProviderId::new([0x35; 32]),
-            ProviderId::new([0x45; 32]),
-            ProviderId::new([0x55; 32]),
-        ];
-        seed_provider_owners(&mut stx, &providers, &alice());
-        let order_struct = replication_order_struct(order_id, default_digest(), &providers, 3);
-        let payload = encode_replication_order(&order_struct);
-        IssueReplicationOrder {
-            order_id,
-            order_payload: payload,
-            issued_epoch: 5,
-            deadline_epoch: 15,
-            musubi_archive: None,
-        }
-        .execute(&alice(), &mut stx)
-        .expect("issue replication order");
-
-        assert!(
-            apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 {
-                    provider_id: providers[0],
-                    expected_owner: alice(),
-                    next_owner: bob(),
-                }),
-                &mut stx,
-            )
-            .expect("enacted governance replaces the provider owner")
-        );
-        SetProviderIngestCompletionAuthority::new(
-            providers[0],
-            None,
-            completion_authority(&bob(), 1),
-        )
-        .execute(&bob(), &mut stx)
-        .expect("install the replacement owner's completion authority");
-
-        let complete = completion_instruction(order_id, providers[0], 12, &alice());
-        let error = complete
-            .execute(&bob(), &mut stx)
-            .expect_err("owner transfer without completion-authority rotation must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must be authorized by its registered owner")
-        ));
-    }
-
-    #[test]
-    fn register_capacity_declaration_accepts_governed_owner_with_native_reserve_bond() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, record) = sample_capacity_record();
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-        let instruction = RegisterCapacityDeclaration {
-            record: record.clone(),
-        };
-
-        instruction
-            .execute(&alice(), &mut stx)
-            .expect("register capacity declaration");
-
-        let stored = stx
-            .world
-            .capacity_declarations
-            .get(&provider)
-            .expect("capacity declaration stored");
-        assert_eq!(stored.committed_capacity_gib, record.committed_capacity_gib);
-
-        let ledger = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("capacity ledger updated");
-        assert_eq!(
-            ledger.total_declared_gib,
-            u128::from(record.committed_capacity_gib)
-        );
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
-    }
-
-    #[test]
-    fn capacity_declaration_accepts_i105_owner_literal_with_governed_registry() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let mut declaration = sample_capacity_declaration();
-        declaration.metadata = vec![CapacityMetadataEntry {
-            key: PROVIDER_OWNER_METADATA_KEY.to_owned(),
-            value: alice().to_string(),
-        }];
-        let provider = ProviderId::new(declaration.provider_id);
-        let record = CapacityDeclarationRecord::new(
-            provider,
-            norito::to_bytes(&declaration).expect("serialize declaration"),
-            declaration.committed_capacity_gib,
-            9,
-            10,
-            20,
-            Metadata::default(),
-        );
-
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register declaration with I105 owner");
-
-        assert!(stx.world.capacity_declarations.get(&provider).is_some());
-    }
-
-    #[test]
-    fn record_capacity_telemetry_updates_pricing_and_credit() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        replace_test_tier(
-            &mut schedule,
-            TierRate::new(
-                StorageClass::Hot,
-                xor_quantity_nanos(1_000_000_000),
-                xor_quantity_nanos(1_000_000),
-            ),
-        );
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 2_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 30_000,
-            onboarding_discount_bps: 5_000,
-            onboarding_period_secs: SECONDS_PER_BILLING_MONTH,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = ProviderCreditRecord::new(
-            provider,
-            xor_quantity_nanos(15_000_000_000),
-            Quantity::zero(),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider,
-            0,
-            SECONDS_PER_BILLING_MONTH,
-            75,
-            75,
-            10,
-            1,
-            1,
-            10_000,
-            10_000,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
-        .with_nonce(SECONDS_PER_BILLING_MONTH);
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("record capacity telemetry");
-
-        let ledger = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("capacity fee ledger stored");
-        assert_eq!(ledger.storage_fee, xor_quantity_nanos(10_000_000_000));
-        assert_eq!(ledger.egress_fee, Quantity::zero());
-        assert_eq!(ledger.accrued_fee, xor_quantity_nanos(10_000_000_000));
-        assert_eq!(
-            ledger.expected_settlement,
-            xor_quantity_nanos(10_000_000_000)
-        );
-
-        let credit_after = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit ledger stored");
-        assert_eq!(
-            credit_after.available_credit,
-            xor_quantity_nanos(5_000_000_000)
-        );
-        assert_eq!(
-            credit_after.expected_settlement,
-            xor_quantity_nanos(10_000_000_000)
-        );
-        assert_eq!(
-            credit_after.required_bond,
-            xor_quantity_nanos(30_000_000_000)
-        );
-        assert_eq!(credit_after.low_balance_since_epoch, None);
-    }
-
-    #[test]
-    fn record_capacity_telemetry_caps_credit_debit_at_zero() {
-        // The zero lower bound is enforced fail-closed: an unaffordable debit
-        // is rejected atomically rather than clamped into a partial charge.
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        replace_test_tier(
-            &mut schedule,
-            TierRate::new(
-                StorageClass::Hot,
-                xor_quantity_nanos(1_000_000_000),
-                xor_quantity_nanos(1),
-            ),
-        );
-        schedule.credit.settlement_window_secs = SECONDS_PER_BILLING_MONTH;
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        upsert_provider_credit_with_reserve_fixture(
-            &mut stx,
-            &alice(),
-            provider_credit_nanos(provider, 1, 0),
-        )
-        .expect("seed one-nano provider credit");
-        let ledger_before = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .cloned()
-            .expect("capacity ledger exists");
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider,
-            0,
-            SECONDS_PER_BILLING_MONTH,
-            75,
-            75,
-            1,
-            0,
-            0,
-            10_000,
-            10_000,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
-        .with_nonce(SECONDS_PER_BILLING_MONTH);
-        let err = RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect_err("debit larger than credit must fail closed");
-        assert!(
-            matches!(
-                err,
-                InstructionExecutionError::InvariantViolation(ref message)
-                    if message.contains("credit debit")
-                        && message.contains("exceeds available balance")
-            ),
-            "unexpected insufficient-credit error: {err:?}"
-        );
-
-        let credit = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("provider credit stored");
-        assert_eq!(credit.available_credit, xor_quantity_nanos(1));
-        assert_eq!(
-            stx.world.capacity_fee_ledger.get(&provider),
-            Some(&ledger_before),
-            "failed debit must leave the existing capacity ledger unchanged"
-        );
-    }
-
-    #[test]
-    fn record_capacity_telemetry_rejects_quantity_overflow_without_partial_mutation() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        replace_test_tier(
-            &mut schedule,
-            TierRate::new(
-                StorageClass::Hot,
-                max_positive_quantity(),
-                xor_quantity_nanos(1),
-            ),
-        );
-        schedule.credit.settlement_window_secs = SECONDS_PER_BILLING_MONTH;
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("maximum bounded price is structurally valid");
-
-        upsert_provider_credit_with_reserve_fixture(
-            &mut stx,
-            &alice(),
-            provider_credit_nanos(provider, 10_000_000_000, 0),
-        )
-        .expect("seed provider credit");
-        let ledger_before = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .cloned()
-            .expect("capacity ledger exists");
-        let credit_before = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .cloned()
-            .expect("provider credit exists");
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider,
-            0,
-            SECONDS_PER_BILLING_MONTH,
-            75,
-            75,
-            10,
-            0,
-            0,
-            10_000,
-            10_000,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
-        .with_nonce(SECONDS_PER_BILLING_MONTH);
-        let error = RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect_err("overflowing storage charge must be rejected");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvariantViolation(message)
-                if message.contains("SoraFS storage fee calculation failed")
-        ));
-        assert_eq!(
-            stx.world.capacity_fee_ledger.get(&provider),
-            Some(&ledger_before),
-            "rejected arithmetic must not mutate capacity accounting"
-        );
-        assert_eq!(
-            stx.world.provider_credit_ledger.get(&provider),
-            Some(&credit_before),
-            "rejected arithmetic must not mutate provider credit"
-        );
-    }
-
-    #[test]
-    fn record_capacity_telemetry_rejects_overcommit_and_zero_capacity() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
-
-        let oversized = CapacityTelemetryRecord::new(
-            provider, 0, 10, 2_048, 2_048, 2_048, 1, 1, 10_000, 10_000, 1, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        let err = RecordCapacityTelemetry { record: oversized }
-            .execute(&alice(), &mut stx)
-            .expect_err("telemetry exceeding committed capacity must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("capacity_exceeds_commitment")
-        ));
-
-        let zero_capacity = CapacityTelemetryRecord::new(
-            provider, 10, 20, 10, 10, 0, 1, 1, 10_000, 10_000, 1, 0, 0, 0, 0,
-        )
-        .with_nonce(20);
-        let err = RecordCapacityTelemetry {
-            record: zero_capacity,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("telemetry with zero capacity must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("zero_capacity_window")
-        ));
-    }
-
-    #[test]
-    fn record_capacity_telemetry_rejects_overlap_gap_and_replay() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
-
-        record_capacity_window(&mut stx, provider, 0, 10, 50, 50, 25, 9_500, 9_500, 0);
-
-        let overlap = CapacityTelemetryRecord::new(
-            provider, 5, 12, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(12);
-        let err = RecordCapacityTelemetry { record: overlap }
-            .execute(&alice(), &mut stx)
-            .expect_err("overlapping telemetry must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("overlapping_window")
-        ));
-
-        let replay = CapacityTelemetryRecord::new(
-            provider, 11, 18, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        let err = RecordCapacityTelemetry { record: replay }
-            .execute(&alice(), &mut stx)
-            .expect_err("replayed nonce must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("replayed_nonce")
-        ));
-
-        stx.gov.sorafs_telemetry.max_window_gap = core::time::Duration::from_secs(2);
-        let gap = CapacityTelemetryRecord::new(
-            provider, 30, 35, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(35);
-        let err = RecordCapacityTelemetry { record: gap }
-            .execute(&alice(), &mut stx)
-            .expect_err("gap beyond policy must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("window_gap_exceeded")
-        ));
-    }
-
-    #[test]
-    fn record_capacity_telemetry_rejects_replay_when_nonce_optional() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
-
-        stx.gov.sorafs_telemetry.require_nonce = false;
-        record_capacity_window(&mut stx, provider, 0, 10, 50, 50, 25, 9_500, 9_500, 0);
-
-        let replay = CapacityTelemetryRecord::new(
-            provider, 11, 18, 50, 50, 25, 1, 1, 9_500, 9_500, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        let err = RecordCapacityTelemetry { record: replay }
-            .execute(&alice(), &mut stx)
-            .expect_err("replayed nonce must be rejected even when optional");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("replayed_nonce")
-        ));
-    }
-
-    #[test]
-    fn record_capacity_telemetry_requires_authorised_submitter() {
-        let mut state = make_state();
-        let bob = bob();
-        seed_sorafs_permissions(&mut state, &bob);
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
-
-        stx.gov.sorafs_telemetry.submitters = vec![alice()];
-        stx.gov.sorafs_telemetry.require_submitter = true;
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        let err = RecordCapacityTelemetry { record: telemetry }
-            .execute(&bob, &mut stx)
-            .expect_err("unauthorised submitter must be rejected");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("unauthorised_submitter"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn record_capacity_telemetry_provider_override_allows_owner_when_global_rejects() {
-        let mut state = make_state();
-        seed_sorafs_permissions(&mut state, &bob());
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = capacity_record_with_owner(&bob());
-        register_governed_capacity_declaration(&mut stx, &bob(), declaration)
-            .expect("register capacity declaration");
-
-        stx.gov.sorafs_telemetry.require_submitter = true;
-        stx.gov.sorafs_telemetry.submitters = vec![alice()];
-        stx.gov
-            .sorafs_telemetry
-            .per_provider_submitters
-            .insert(provider, vec![bob()]);
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&bob(), &mut stx)
-            .expect("per-provider allow-list should allow owner");
-    }
-
-    #[test]
-    fn record_capacity_telemetry_provider_override_blocks_owner_not_listed() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let (provider, declaration) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), declaration)
-            .expect("register capacity declaration");
-
-        stx.gov.sorafs_telemetry.require_submitter = true;
-        stx.gov.sorafs_telemetry.submitters = vec![alice()];
-        stx.gov
-            .sorafs_telemetry
-            .per_provider_submitters
-            .insert(provider, vec![bob()]);
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0,
-        )
-        .with_nonce(10);
-        let err = RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect_err("owner not in provider allow-list must be rejected");
-        assert!(matches!(
-            err,
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message
-            )) if message.contains("unauthorised_submitter_provider")
-        ));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0125, "record_capacity_telemetry_provider_override_blocks_owner_not_listed", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "07cf3ad9344a46a1f3cb832992c5ee6f297e3346166f3567ed1ce62415639f80", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, declaration) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), declaration) .expect("register capacity declaration"); stx.gov.sorafs_telemetry.require_submitter = true; stx.gov.sorafs_telemetry.submitters = vec![alice()]; stx.gov .sorafs_telemetry .per_provider_submitters .insert(provider, vec![bob()]); let telemetry = CapacityTelemetryRecord::new( provider, 0, 10, 50, 50, 25, 1, 1, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(10); let err = RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect_err("owner not in provider allow-list must be rejected"); sorafs_isi_exact_check!(bool => matches!( err, InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message )) if message.contains("unauthorised_submitter_provider") )); });
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -15037,10 +9356,7 @@ mod sorafs_tests {
         assert_eq!(credit_snapshot.under_delivery_strikes, 0);
         assert_eq!(credit_snapshot.last_penalty_epoch, Some(window * 4));
         let total_slashed = credit_snapshot.slashed.clone();
-        assert!(
-            total_slashed > first_penalty,
-            "penalty total should increase after second slash"
-        );
+        sorafs_isi_exact_check!(bool => total_slashed > first_penalty, "penalty total should increase after second slash");
         assert_eq!(total_slashed, xor_quantity_nanos(6_000_000_000));
         let ledger_snapshot = stx
             .world
@@ -15051,355 +9367,11 @@ mod sorafs_tests {
         assert_eq!(ledger_snapshot.penalty_slashed, total_slashed);
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn record_capacity_telemetry_respects_cooldown_between_penalties() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync core_sorafs_case_0126, "record_capacity_telemetry_respects_cooldown_between_penalties", "sorafs.rs", "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "57375b6c027143b86cc36dc235bec8ba26eaaf6602d62cb5b53fa5f708d82865", "8cb488d5245357e4f69e6f9e00538442256ef2216afc207991e55c25d738fcdb", 11 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 9_500, uptime_floor_bps: 9_500, por_success_floor_bps: 9_500, strike_threshold: 1, penalty_bond_bps: 5_000, cooldown_windows: 2, max_pdp_failures: u32::MAX, max_potr_breaches: u32::MAX, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: 10, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; let settlement_window_secs = schedule.credit.settlement_window_secs; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let bonded = xor_quantity_nanos(8_000_000_000); let credit = ProviderCreditRecord::new( provider, xor_quantity_nanos(10_000_000_000), bonded.clone(), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let penalty_policy = stx.gov.sorafs_penalty; let cooldown_secs = penalty_policy.cooldown_window_secs(settlement_window_secs); let expected_first_penalty = round_xor_quantity_ratio(&bonded, u128::from(penalty_policy.penalty_bond_bps), 10_000) .expect("expected first penalty"); record_capacity_window( &mut stx, provider, 0, settlement_window_secs, 100, 90, 40, 7_500, 7_400, 0, ); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); let ledger_snapshot = stx .world .capacity_fee_ledger .get(&provider) .expect("ledger snapshot"); assert_eq!(ledger_snapshot.penalty_events, 1); assert_eq!(ledger_snapshot.penalty_slashed, expected_first_penalty); assert_eq!(credit_snapshot.slashed, expected_first_penalty); sorafs_isi_exact_check!(eq => credit_snapshot.last_penalty_epoch, Some(settlement_window_secs)); let bonded_after_first = bonded .checked_sub(&expected_first_penalty) .expect("bond covers first penalty"); record_capacity_window( &mut stx, provider, settlement_window_secs, settlement_window_secs * 2, 100, 90, 40, 7_500, 7_400, 0, ); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); let ledger_snapshot = stx .world .capacity_fee_ledger .get(&provider) .expect("ledger snapshot"); assert_eq!(ledger_snapshot.penalty_events, 1); assert_eq!(ledger_snapshot.penalty_slashed, expected_first_penalty); assert_eq!(credit_snapshot.slashed, expected_first_penalty); sorafs_isi_exact_check!(eq => credit_snapshot.last_penalty_epoch, Some(settlement_window_secs)); assert_eq!(credit_snapshot.under_delivery_strikes, 1); record_capacity_window( &mut stx, provider, settlement_window_secs * 2, settlement_window_secs * 3, 100, 90, 40, 7_500, 7_400, 0, ); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); let ledger_snapshot = stx .world .capacity_fee_ledger .get(&provider) .expect("ledger snapshot"); let expected_second_penalty = round_xor_quantity_ratio( &bonded_after_first, u128::from(penalty_policy.penalty_bond_bps), 10_000, ) .expect("expected second penalty"); let expected_total_penalty = expected_first_penalty .checked_add(&expected_second_penalty) .expect("expected cumulative penalty"); sorafs_isi_exact_check!(bool => settlement_window_secs .checked_add(cooldown_secs) .expect("settlement plus cooldown") <= settlement_window_secs * 3, "third window must fall outside cooldown"); assert_eq!(ledger_snapshot.penalty_events, 2); assert_eq!(ledger_snapshot.penalty_slashed, expected_total_penalty); assert_eq!(credit_snapshot.slashed, expected_total_penalty); sorafs_isi_exact_check!(eq => credit_snapshot.last_penalty_epoch, Some(settlement_window_secs * 3)); sorafs_isi_exact_check!(eq => credit_snapshot.bonded, bonded .checked_sub(&expected_total_penalty) .expect("bond covers cumulative penalty")); assert_eq!(credit_snapshot.under_delivery_strikes, 0); });
 
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 9_500,
-            uptime_floor_bps: 9_500,
-            por_success_floor_bps: 9_500,
-            strike_threshold: 1,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 2,
-            max_pdp_failures: u32::MAX,
-            max_potr_breaches: u32::MAX,
-        };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0127, "record_capacity_telemetry_forces_penalty_on_pdp_failure", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "3d5ff45813600db28e3d2f40cb1fbebcc3b24c8d38ff2bdc85ed936add98388d", "6c2d392ddf64eef44f5524848767d2c07779c6b3846034522d779cd392b73714", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 3, penalty_bond_bps: 5_000, cooldown_windows: 1, max_pdp_failures: 0, max_potr_breaches: 0, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = ProviderCreditRecord::new( provider, xor_quantity_nanos(1_000_000_000_000), xor_quantity_nanos(6_000_000_000), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; record_capacity_window_with_proofs( &mut stx, provider, 0, window, 100, 100, 80, 10_000, 10_000, 0, ProofWindowCounters { pdp_challenges: 5, pdp_failures: 1, ..ProofWindowCounters::default() }, ); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); sorafs_isi_exact_check!(bool => !credit_snapshot.slashed.is_zero(), "PDP failure should slash collateral immediately"); assert_eq!(credit_snapshot.under_delivery_strikes, 0); assert_eq!(credit_snapshot.last_penalty_epoch, Some(window)); let ledger_snapshot = stx .world .capacity_fee_ledger .get(&provider) .expect("ledger snapshot"); assert_eq!(ledger_snapshot.penalty_events, 1); assert_eq!(ledger_snapshot.penalty_slashed, credit_snapshot.slashed); });
 
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: 10,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        let settlement_window_secs = schedule.credit.settlement_window_secs;
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let bonded = xor_quantity_nanos(8_000_000_000);
-        let credit = ProviderCreditRecord::new(
-            provider,
-            xor_quantity_nanos(10_000_000_000),
-            bonded.clone(),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let penalty_policy = stx.gov.sorafs_penalty;
-        let cooldown_secs = penalty_policy.cooldown_window_secs(settlement_window_secs);
-        let expected_first_penalty =
-            round_xor_quantity_ratio(&bonded, u128::from(penalty_policy.penalty_bond_bps), 10_000)
-                .expect("expected first penalty");
-
-        record_capacity_window(
-            &mut stx,
-            provider,
-            0,
-            settlement_window_secs,
-            100,
-            90,
-            40,
-            7_500,
-            7_400,
-            0,
-        );
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        let ledger_snapshot = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("ledger snapshot");
-        assert_eq!(ledger_snapshot.penalty_events, 1);
-        assert_eq!(ledger_snapshot.penalty_slashed, expected_first_penalty);
-        assert_eq!(credit_snapshot.slashed, expected_first_penalty);
-        assert_eq!(
-            credit_snapshot.last_penalty_epoch,
-            Some(settlement_window_secs)
-        );
-        let bonded_after_first = bonded
-            .checked_sub(&expected_first_penalty)
-            .expect("bond covers first penalty");
-
-        record_capacity_window(
-            &mut stx,
-            provider,
-            settlement_window_secs,
-            settlement_window_secs * 2,
-            100,
-            90,
-            40,
-            7_500,
-            7_400,
-            0,
-        );
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        let ledger_snapshot = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("ledger snapshot");
-        assert_eq!(ledger_snapshot.penalty_events, 1);
-        assert_eq!(ledger_snapshot.penalty_slashed, expected_first_penalty);
-        assert_eq!(credit_snapshot.slashed, expected_first_penalty);
-        assert_eq!(
-            credit_snapshot.last_penalty_epoch,
-            Some(settlement_window_secs)
-        );
-        assert_eq!(credit_snapshot.under_delivery_strikes, 1);
-
-        record_capacity_window(
-            &mut stx,
-            provider,
-            settlement_window_secs * 2,
-            settlement_window_secs * 3,
-            100,
-            90,
-            40,
-            7_500,
-            7_400,
-            0,
-        );
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        let ledger_snapshot = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("ledger snapshot");
-        let expected_second_penalty = round_xor_quantity_ratio(
-            &bonded_after_first,
-            u128::from(penalty_policy.penalty_bond_bps),
-            10_000,
-        )
-        .expect("expected second penalty");
-        let expected_total_penalty = expected_first_penalty
-            .checked_add(&expected_second_penalty)
-            .expect("expected cumulative penalty");
-        assert!(
-            settlement_window_secs
-                .checked_add(cooldown_secs)
-                .expect("settlement plus cooldown")
-                <= settlement_window_secs * 3,
-            "third window must fall outside cooldown"
-        );
-        assert_eq!(ledger_snapshot.penalty_events, 2);
-        assert_eq!(ledger_snapshot.penalty_slashed, expected_total_penalty);
-        assert_eq!(credit_snapshot.slashed, expected_total_penalty);
-        assert_eq!(
-            credit_snapshot.last_penalty_epoch,
-            Some(settlement_window_secs * 3)
-        );
-        assert_eq!(
-            credit_snapshot.bonded,
-            bonded
-                .checked_sub(&expected_total_penalty)
-                .expect("bond covers cumulative penalty")
-        );
-        assert_eq!(credit_snapshot.under_delivery_strikes, 0);
-    }
-
-    #[test]
-    fn record_capacity_telemetry_forces_penalty_on_pdp_failure() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 3,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 1,
-            max_pdp_failures: 0,
-            max_potr_breaches: 0,
-        };
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = ProviderCreditRecord::new(
-            provider,
-            xor_quantity_nanos(1_000_000_000_000),
-            xor_quantity_nanos(6_000_000_000),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            0,
-            window,
-            100,
-            100,
-            80,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                pdp_challenges: 5,
-                pdp_failures: 1,
-                ..ProofWindowCounters::default()
-            },
-        );
-
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        assert!(
-            !credit_snapshot.slashed.is_zero(),
-            "PDP failure should slash collateral immediately"
-        );
-        assert_eq!(credit_snapshot.under_delivery_strikes, 0);
-        assert_eq!(credit_snapshot.last_penalty_epoch, Some(window));
-
-        let ledger_snapshot = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("ledger snapshot");
-        assert_eq!(ledger_snapshot.penalty_events, 1);
-        assert_eq!(ledger_snapshot.penalty_slashed, credit_snapshot.slashed);
-    }
-
-    #[test]
-    fn record_capacity_telemetry_penalises_pdp_failures_without_challenge_count() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 3,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 1,
-            max_pdp_failures: 0,
-            max_potr_breaches: 0,
-        };
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = ProviderCreditRecord::new(
-            provider,
-            xor_quantity_nanos(1_000_000_000_000),
-            xor_quantity_nanos(6_000_000_000),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            0,
-            window,
-            100,
-            100,
-            80,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                pdp_challenges: 0,
-                pdp_failures: 1,
-                ..ProofWindowCounters::default()
-            },
-        );
-
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        assert!(
-            !credit_snapshot.slashed.is_zero(),
-            "PDP failure without challenges should still slash collateral"
-        );
-        assert_eq!(credit_snapshot.last_penalty_epoch, Some(window));
-        let ledger_snapshot = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("ledger snapshot");
-        assert_eq!(ledger_snapshot.penalty_events, 1);
-        assert_eq!(ledger_snapshot.penalty_slashed, credit_snapshot.slashed);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0128, "record_capacity_telemetry_penalises_pdp_failures_without_challenge_count", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "cee270641a5d3c5aa8b5531649b6863318ec68899c4aa517aacce894ec4cc2f8", "c6bd33760ee62a07ea94ea5dbf0b6b005df1f45ab709d7cd397c3907533f9416", 3 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 3, penalty_bond_bps: 5_000, cooldown_windows: 1, max_pdp_failures: 0, max_potr_breaches: 0, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = ProviderCreditRecord::new( provider, xor_quantity_nanos(1_000_000_000_000), xor_quantity_nanos(6_000_000_000), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; record_capacity_window_with_proofs( &mut stx, provider, 0, window, 100, 100, 80, 10_000, 10_000, 0, ProofWindowCounters { pdp_challenges: 0, pdp_failures: 1, ..ProofWindowCounters::default() }, ); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); sorafs_isi_exact_check!(bool => !credit_snapshot.slashed.is_zero(), "PDP failure without challenges should still slash collateral"); assert_eq!(credit_snapshot.last_penalty_epoch, Some(window)); let ledger_snapshot = stx .world .capacity_fee_ledger .get(&provider) .expect("ledger snapshot"); assert_eq!(ledger_snapshot.penalty_events, 1); assert_eq!(ledger_snapshot.penalty_slashed, credit_snapshot.slashed); });
 
     #[test]
     fn record_capacity_telemetry_does_not_mutate_capacity_disputes() {
@@ -15453,72 +9425,10 @@ mod sorafs_tests {
             &mut stx, provider, 0, window, 100, 90, 40, 7_500, 7_400, 128, proof,
         );
 
-        assert_eq!(
-            stx.world.capacity_disputes.iter().count(),
-            0,
-            "telemetry must not bypass canonical RegisterCapacityDispute execution"
-        );
+        sorafs_isi_exact_check!(eq => stx.world.capacity_disputes.iter().count(), 0, "telemetry must not bypass canonical RegisterCapacityDispute execution");
     }
 
-    #[test]
-    fn duplicate_proof_failure_telemetry_remains_dispute_free() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 3,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 1,
-            max_pdp_failures: 0,
-            max_potr_breaches: 0,
-        };
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = provider_credit_nanos(provider, 1_000_000_000_000, 6_000_000_000);
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        let telemetry = CapacityTelemetryRecord::new(
-            provider, 0, window, 100, 90, 40, 1, 1, 7_500, 7_400, 128, 5, 1, 0, 0,
-        )
-        .with_nonce(window);
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("first telemetry submission");
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("duplicate telemetry submission");
-
-        assert_eq!(
-            stx.world.capacity_disputes.iter().count(),
-            0,
-            "duplicate telemetry must not create an independent capacity dispute"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0129, "duplicate_proof_failure_telemetry_remains_dispute_free", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "0f98fe5c0861601db358456fff6ea1624a2df70da3e7361ff836e1de94c85374", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 3, penalty_bond_bps: 5_000, cooldown_windows: 1, max_pdp_failures: 0, max_potr_breaches: 0, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = provider_credit_nanos(provider, 1_000_000_000_000, 6_000_000_000); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; let telemetry = CapacityTelemetryRecord::new( provider, 0, window, 100, 90, 40, 1, 1, 7_500, 7_400, 128, 5, 1, 0, 0, ) .with_nonce(window); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("first telemetry submission"); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("duplicate telemetry submission"); sorafs_isi_exact_check!(eq => stx.world.capacity_disputes.iter().count(), 0, "duplicate telemetry must not create an independent capacity dispute"); });
 
     #[test]
     fn proof_failure_telemetry_replay_is_deterministic() {
@@ -15594,11 +9504,7 @@ mod sorafs_tests {
                 .get(&provider)
                 .cloned()
                 .expect("credit snapshot");
-            assert_eq!(
-                stx.world.capacity_disputes.iter().count(),
-                0,
-                "telemetry replay must stay outside canonical dispute mutation"
-            );
+            sorafs_isi_exact_check!(eq => stx.world.capacity_disputes.iter().count(), 0, "telemetry replay must stay outside canonical dispute mutation");
             (ledger, credit_snapshot)
         }
 
@@ -15609,280 +9515,11 @@ mod sorafs_tests {
         assert_eq!(credit_a, credit_b, "credits must replay identically");
     }
 
-    #[test]
-    fn record_capacity_telemetry_emits_proof_health_event() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0130, "record_capacity_telemetry_emits_proof_health_event", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "11aeb804e9f026bfe5dc165bcbd399c936383049a12be9fed7b487eb052d9010", "1c06159f9aada3ccf06493934bb92ad9c93c7842162a99f206aec78e3b06bd97", 9 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 2, penalty_bond_bps: 5_000, cooldown_windows: 0, max_pdp_failures: 0, max_potr_breaches: 0, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = provider_credit_nanos(provider, 1_000_000_000_000, 5_000_000_000); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; record_capacity_window_with_proofs( &mut stx, provider, 0, window, 64, 64, 40, 10_000, 10_000, 0, ProofWindowCounters { pdp_challenges: 4, pdp_failures: 2, ..ProofWindowCounters::default() }, ); let event = stx .world .internal_event_buf .iter() .find_map(|entry| match entry.as_ref() { DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()), _ => None, }) .expect("proof health alert should be emitted"); assert_eq!(event.provider_id, provider); assert_eq!(event.window_end_epoch, window); assert!(event.triggered_by_pdp); assert!(!event.triggered_by_potr); assert_eq!(event.pdp_failures, 2); assert_eq!(event.max_pdp_failures, 0); assert!(!event.cooldown_active); assert_eq!(event.prior_strikes, 0); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); assert_eq!(event.penalty_applied, credit_snapshot.slashed); });
 
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 2,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 0,
-            max_pdp_failures: 0,
-            max_potr_breaches: 0,
-        };
+    core_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync core_sorafs_case_0131, "proof_health_alert_emitted_for_potr_failures", "sorafs.rs", "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "0de6169fc363094a42b0551bebcd05a4e9bd8b6424cb1fe098015464fbbea492", "134ee8d9d45385684ece20c2d2574817ca0a98390a5d96e3bc9dab1d22b239d8", 8 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 1, penalty_bond_bps: 4_000, cooldown_windows: 0, max_pdp_failures: u32::MAX, max_potr_breaches: 0, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = provider_credit_nanos(provider, 1_000_000_000_000, 3_500_000_000); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; record_capacity_window_with_proofs( &mut stx, provider, 0, window, 64, 64, 50, 10_000, 10_000, 0, ProofWindowCounters { potr_windows: 3, potr_breaches: 1, ..ProofWindowCounters::default() }, ); let event = stx .world .internal_event_buf .iter() .find_map(|entry| match entry.as_ref() { DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()), _ => None, }) .expect("proof health alert should be emitted"); assert_eq!(event.provider_id, provider); assert!(event.triggered_by_potr); assert!(!event.triggered_by_pdp); assert_eq!(event.potr_breaches, 1); assert_eq!(event.max_potr_breaches, 0); assert_eq!(event.prior_strikes, 0); assert!(!event.cooldown_active); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); assert_eq!(event.penalty_applied, credit_snapshot.slashed); });
 
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = provider_credit_nanos(provider, 1_000_000_000_000, 5_000_000_000);
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            0,
-            window,
-            64,
-            64,
-            40,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                pdp_challenges: 4,
-                pdp_failures: 2,
-                ..ProofWindowCounters::default()
-            },
-        );
-
-        let event = stx
-            .world
-            .internal_event_buf
-            .iter()
-            .find_map(|entry| match entry.as_ref() {
-                DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()),
-                _ => None,
-            })
-            .expect("proof health alert should be emitted");
-
-        assert_eq!(event.provider_id, provider);
-        assert_eq!(event.window_end_epoch, window);
-        assert!(event.triggered_by_pdp);
-        assert!(!event.triggered_by_potr);
-        assert_eq!(event.pdp_failures, 2);
-        assert_eq!(event.max_pdp_failures, 0);
-        assert!(!event.cooldown_active);
-        assert_eq!(event.prior_strikes, 0);
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        assert_eq!(event.penalty_applied, credit_snapshot.slashed);
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn proof_health_alert_emitted_for_potr_failures() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 1,
-            penalty_bond_bps: 4_000,
-            cooldown_windows: 0,
-            max_pdp_failures: u32::MAX,
-            max_potr_breaches: 0,
-        };
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = provider_credit_nanos(provider, 1_000_000_000_000, 3_500_000_000);
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            0,
-            window,
-            64,
-            64,
-            50,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                potr_windows: 3,
-                potr_breaches: 1,
-                ..ProofWindowCounters::default()
-            },
-        );
-
-        let event = stx
-            .world
-            .internal_event_buf
-            .iter()
-            .find_map(|entry| match entry.as_ref() {
-                DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()),
-                _ => None,
-            })
-            .expect("proof health alert should be emitted");
-
-        assert_eq!(event.provider_id, provider);
-        assert!(event.triggered_by_potr);
-        assert!(!event.triggered_by_pdp);
-        assert_eq!(event.potr_breaches, 1);
-        assert_eq!(event.max_potr_breaches, 0);
-        assert_eq!(event.prior_strikes, 0);
-        assert!(!event.cooldown_active);
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        assert_eq!(event.penalty_applied, credit_snapshot.slashed);
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn proof_health_alert_reports_cooldown_state() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy {
-            utilisation_floor_bps: 7_500,
-            uptime_floor_bps: 9_000,
-            por_success_floor_bps: 9_000,
-            strike_threshold: 1,
-            penalty_bond_bps: 5_000,
-            cooldown_windows: 2,
-            max_pdp_failures: 0,
-            max_potr_breaches: u32::MAX,
-        };
-
-        let (provider, record) = sample_capacity_record();
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.credit = CreditPolicy {
-            settlement_window_secs: SECONDS_PER_BILLING_MONTH,
-            settlement_grace_secs: 0,
-            low_balance_alert_bps: 1_000,
-        };
-        schedule.collateral = CollateralPolicy {
-            multiplier_bps: 20_000,
-            onboarding_discount_bps: 1,
-            onboarding_period_secs: 1,
-        };
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = provider_credit_nanos(provider, 1_000_000_000_000, 4_000_000_000);
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let window = SECONDS_PER_BILLING_MONTH;
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            0,
-            window,
-            64,
-            64,
-            40,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                pdp_challenges: 2,
-                pdp_failures: 1,
-                ..ProofWindowCounters::default()
-            },
-        );
-        record_capacity_window_with_proofs(
-            &mut stx,
-            provider,
-            window,
-            window * 2,
-            64,
-            64,
-            38,
-            10_000,
-            10_000,
-            0,
-            ProofWindowCounters {
-                pdp_challenges: 1,
-                pdp_failures: 1,
-                ..ProofWindowCounters::default()
-            },
-        );
-
-        let alerts: Vec<_> = stx
-            .world
-            .internal_event_buf
-            .iter()
-            .filter_map(|entry| match entry.as_ref() {
-                DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(alerts.len(), 2);
-        let first = &alerts[0];
-        let second = &alerts[1];
-        assert!(!first.cooldown_active);
-        assert!(second.cooldown_active);
-        assert!(!first.penalty_applied.is_zero());
-        assert_eq!(second.penalty_applied, Quantity::zero());
-        assert!(first.window_end_epoch < second.window_end_epoch);
-        let credit_snapshot = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .expect("credit snapshot");
-        assert_eq!(credit_snapshot.slashed, first.penalty_applied);
-    }
+    core_sorafs_logical_case!(#[test] #[allow(clippy::too_many_lines)] sync core_sorafs_case_0132, "proof_health_alert_reports_cooldown_state", "sorafs.rs", "eb73937160a7f8b3724f0467dfeedb3fe762be6b6007f2e715d2fa40650a80f1", "43f927a04b7cfe4cc403e8dcb413adc8d0a6a80e8df22d73261764742fa0c155", "18591e94634fcc71630567eae9a92b42de8001fa97eb9215737412126faf59a7", 7 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); stx.gov.sorafs_penalty = iroha_config::parameters::actual::SorafsPenaltyPolicy { utilisation_floor_bps: 7_500, uptime_floor_bps: 9_000, por_success_floor_bps: 9_000, strike_threshold: 1, penalty_bond_bps: 5_000, cooldown_windows: 2, max_pdp_failures: 0, max_potr_breaches: u32::MAX, }; let (provider, record) = sample_capacity_record(); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.credit = CreditPolicy { settlement_window_secs: SECONDS_PER_BILLING_MONTH, settlement_grace_secs: 0, low_balance_alert_bps: 1_000, }; schedule.collateral = CollateralPolicy { multiplier_bps: 20_000, onboarding_discount_bps: 1, onboarding_period_secs: 1, }; SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = provider_credit_nanos(provider, 1_000_000_000_000, 4_000_000_000); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let window = SECONDS_PER_BILLING_MONTH; record_capacity_window_with_proofs( &mut stx, provider, 0, window, 64, 64, 40, 10_000, 10_000, 0, ProofWindowCounters { pdp_challenges: 2, pdp_failures: 1, ..ProofWindowCounters::default() }, ); record_capacity_window_with_proofs( &mut stx, provider, window, window * 2, 64, 64, 38, 10_000, 10_000, 0, ProofWindowCounters { pdp_challenges: 1, pdp_failures: 1, ..ProofWindowCounters::default() }, ); let alerts: Vec<_> = stx .world .internal_event_buf .iter() .filter_map(|entry| match entry.as_ref() { DataEvent::Sorafs(SorafsGatewayEvent::ProofHealth(alert)) => Some(alert.clone()), _ => None, }) .collect(); assert_eq!(alerts.len(), 2); let first = &alerts[0]; let second = &alerts[1]; assert!(!first.cooldown_active); assert!(second.cooldown_active); assert!(!first.penalty_applied.is_zero()); assert_eq!(second.penalty_applied, Quantity::zero()); assert!(first.window_end_epoch < second.window_end_epoch); let credit_snapshot = stx .world .provider_credit_ledger .get(&provider) .expect("credit snapshot"); assert_eq!(credit_snapshot.slashed, first.penalty_applied); });
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -16079,10 +9716,7 @@ mod sorafs_tests {
         // to print the current digest before refreshing the value below.
         let expected_digest = "71db9e1a17f66920cd4fe6d2bb6a1b008f9cfe1acbb3149d727fa9c80eee80d1";
         println!("capacity_soak_digest={digest}");
-        assert_eq!(
-            digest, expected_digest,
-            "refresh the soak digest if the accrual math or launch pricing schedule changes"
-        );
+        sorafs_isi_exact_check!(eq => digest, expected_digest, "refresh the soak digest if the accrual math or launch pricing schedule changes");
     }
 
     #[test]
@@ -16155,12 +9789,7 @@ mod sorafs_tests {
             .expect("expected settlement sum");
         assert_eq!(ledger.storage_fee, expected_storage_fee);
         assert_eq!(ledger.egress_fee, expected_egress_fee);
-        assert_eq!(
-            ledger.accrued_fee,
-            expected_storage_fee
-                .checked_add(&expected_egress_fee)
-                .expect("bounded expected accrued fee")
-        );
+        sorafs_isi_exact_check!(eq => ledger.accrued_fee, expected_storage_fee .checked_add(&expected_egress_fee) .expect("bounded expected accrued fee"));
         assert_eq!(ledger.expected_settlement, expected_settlement);
 
         let credit_after = stx
@@ -16171,364 +9800,29 @@ mod sorafs_tests {
         let debit = expected_storage_fee
             .checked_add(&expected_egress_fee)
             .expect("expected debit sum");
-        assert_eq!(
-            credit_after.available_credit,
-            xor_quantity_nanos(5_000_000_000)
-                .checked_sub(&debit)
-                .expect("fixture credit covers debit")
-        );
+        sorafs_isi_exact_check!(eq => credit_after.available_credit, xor_quantity_nanos(5_000_000_000) .checked_sub(&debit) .expect("fixture credit covers debit"));
         assert_eq!(credit_after.expected_settlement, expected_settlement);
     }
 
-    #[test]
-    fn record_capacity_telemetry_uses_declaration_storage_class() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0133, "record_capacity_telemetry_uses_declaration_storage_class", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1ed01cae2a638ad87fe5277d076085b9c9158555d521430ef9cf9312df94f63b", "164c3dfff7b0277743f94013e4f51e81605dc33668d8b9460357559ec8a7ed8d", 2 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let mut declaration = sample_capacity_declaration(); declaration.metadata.push(CapacityMetadataEntry { key: STORAGE_CLASS_METADATA_KEY.to_string(), value: "cold".to_string(), }); let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration"); let provider = ProviderId::new(declaration.provider_id); let record = CapacityDeclarationRecord::new( provider, canonical_bytes, declaration.committed_capacity_gib, 9, 10, 20, Metadata::default(), ); register_governed_capacity_declaration(&mut stx, &alice(), record) .expect("register capacity declaration"); let key: Name = STORAGE_CLASS_METADATA_KEY .parse() .expect("metadata key parses"); let stored = stx .world .capacity_declarations .get(&provider) .expect("declaration stored"); let stored_value = stored .metadata .get(&key) .expect("metadata copied from declaration"); let stored_str: String = stored_value .try_into_any() .expect("metadata decodes as string"); assert_eq!(stored_str, "cold"); let mut schedule = PricingScheduleRecord::launch_default(); schedule.default_storage_class = StorageClass::Hot; replace_test_tier( &mut schedule, TierRate::new( StorageClass::Hot, xor_quantity_nanos(5_000_000), xor_quantity_nanos(5_000), ), ); replace_test_tier( &mut schedule, TierRate::new( StorageClass::Cold, xor_quantity_nanos(1_000_000), xor_quantity_nanos(1_000), ), ); SetPricingSchedule { schedule } .execute(&alice(), &mut stx) .expect("set pricing schedule"); let credit = provider_credit_nanos(provider, 1_000_000_000, 0); upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit) .expect("seed provider credit"); let telemetry = CapacityTelemetryRecord::new( provider, 0, SECONDS_PER_BILLING_MONTH, 100, 100, 100, 0, 0, 10_000, 10_000, 0, 0, 0, 0, 0, ) .with_nonce(SECONDS_PER_BILLING_MONTH); RecordCapacityTelemetry { record: telemetry } .execute(&alice(), &mut stx) .expect("record capacity telemetry"); let ledger = stx .world .capacity_fee_ledger .get(&provider) .expect("capacity fee ledger stored"); assert_eq!(ledger.storage_fee, xor_quantity_nanos(100_000_000)); });
 
-        let mut declaration = sample_capacity_declaration();
-        declaration.metadata.push(CapacityMetadataEntry {
-            key: STORAGE_CLASS_METADATA_KEY.to_string(),
-            value: "cold".to_string(),
-        });
-        let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration");
-        let provider = ProviderId::new(declaration.provider_id);
-        let record = CapacityDeclarationRecord::new(
-            provider,
-            canonical_bytes,
-            declaration.committed_capacity_gib,
-            9,
-            10,
-            20,
-            Metadata::default(),
-        );
-
-        register_governed_capacity_declaration(&mut stx, &alice(), record)
-            .expect("register capacity declaration");
-
-        let key: Name = STORAGE_CLASS_METADATA_KEY
-            .parse()
-            .expect("metadata key parses");
-        let stored = stx
-            .world
-            .capacity_declarations
-            .get(&provider)
-            .expect("declaration stored");
-        let stored_value = stored
-            .metadata
-            .get(&key)
-            .expect("metadata copied from declaration");
-        let stored_str: String = stored_value
-            .try_into_any()
-            .expect("metadata decodes as string");
-        assert_eq!(stored_str, "cold");
-
-        let mut schedule = PricingScheduleRecord::launch_default();
-        schedule.default_storage_class = StorageClass::Hot;
-        replace_test_tier(
-            &mut schedule,
-            TierRate::new(
-                StorageClass::Hot,
-                xor_quantity_nanos(5_000_000),
-                xor_quantity_nanos(5_000),
-            ),
-        );
-        replace_test_tier(
-            &mut schedule,
-            TierRate::new(
-                StorageClass::Cold,
-                xor_quantity_nanos(1_000_000),
-                xor_quantity_nanos(1_000),
-            ),
-        );
-        SetPricingSchedule { schedule }
-            .execute(&alice(), &mut stx)
-            .expect("set pricing schedule");
-
-        let credit = provider_credit_nanos(provider, 1_000_000_000, 0);
-        upsert_provider_credit_with_reserve_fixture(&mut stx, &alice(), credit)
-            .expect("seed provider credit");
-
-        let telemetry = CapacityTelemetryRecord::new(
-            provider,
-            0,
-            SECONDS_PER_BILLING_MONTH,
-            100,
-            100,
-            100,
-            0,
-            0,
-            10_000,
-            10_000,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
-        .with_nonce(SECONDS_PER_BILLING_MONTH);
-        RecordCapacityTelemetry { record: telemetry }
-            .execute(&alice(), &mut stx)
-            .expect("record capacity telemetry");
-
-        let ledger = stx
-            .world
-            .capacity_fee_ledger
-            .get(&provider)
-            .expect("capacity fee ledger stored");
-        assert_eq!(ledger.storage_fee, xor_quantity_nanos(100_000_000));
-    }
-
-    #[test]
-    fn register_capacity_declaration_rejects_metadata_conflict() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let mut declaration = sample_capacity_declaration();
-        declaration.metadata.push(CapacityMetadataEntry {
-            key: STORAGE_CLASS_METADATA_KEY.to_string(),
-            value: "cold".to_string(),
-        });
-        let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration");
-        let provider = ProviderId::new(declaration.provider_id);
-        let mut metadata = Metadata::default();
-        let key: Name = STORAGE_CLASS_METADATA_KEY
-            .parse()
-            .expect("metadata key parses");
-        metadata.insert(key, Json::new("hot"));
-
-        let record = CapacityDeclarationRecord::new(
-            provider,
-            canonical_bytes,
-            declaration.committed_capacity_gib,
-            9,
-            10,
-            20,
-            metadata,
-        );
-
-        let err = RegisterCapacityDeclaration { record }
-            .execute(&alice(), &mut stx)
-            .expect_err("conflicting metadata must be rejected");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error variant: {other:?}"),
-        };
-        assert!(
-            message.contains("metadata conflict"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0134, "register_capacity_declaration_rejects_metadata_conflict", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dc9ee2e4dc5c3f66fda4c0da7b973e42f8eb3183791b60cad10703d0ef768cde", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let mut declaration = sample_capacity_declaration(); declaration.metadata.push(CapacityMetadataEntry { key: STORAGE_CLASS_METADATA_KEY.to_string(), value: "cold".to_string(), }); let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration"); let provider = ProviderId::new(declaration.provider_id); let mut metadata = Metadata::default(); let key: Name = STORAGE_CLASS_METADATA_KEY .parse() .expect("metadata key parses"); metadata.insert(key, Json::new("hot")); let record = CapacityDeclarationRecord::new( provider, canonical_bytes, declaration.committed_capacity_gib, 9, 10, 20, metadata, ); let err = RegisterCapacityDeclaration { record } .execute(&alice(), &mut stx) .expect_err("conflicting metadata must be rejected"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error variant: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("metadata conflict"), "unexpected error message: {message}"); });
 
     include!("sorafs/storage_class_default_test.rs");
 
-    #[test]
-    fn storage_class_metadata_overrides_case_insensitively() {
-        let provider = ProviderId::new([0x22; 32]);
-        let mut metadata = Metadata::default();
-        let key = STORAGE_CLASS_METADATA_KEY
-            .parse()
-            .expect("metadata key must parse");
-        let _ = metadata.insert(key, Json::new("CoLd"));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0135, "storage_class_metadata_overrides_case_insensitively", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "30a85ec4225ac8d4c5c3a7d45aa6ffe811a3a6b6978c891afae73e99e467f6a8", "f7645decfd0ceeb67dc83fdfc42bea521caab9c53da74be2a749009f7d231bd8", 1 => { let provider = ProviderId::new([0x22; 32]); let mut metadata = Metadata::default(); let key = STORAGE_CLASS_METADATA_KEY .parse() .expect("metadata key must parse"); let _ = metadata.insert(key, Json::new("CoLd")); let class = super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Hot) .expect("metadata override must succeed"); assert_eq!(class, StorageClass::Cold); });
 
-        let class =
-            super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Hot)
-                .expect("metadata override must succeed");
-        assert_eq!(class, StorageClass::Cold);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0136, "storage_class_metadata_rejects_invalid_value", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "06f9b9f8ac8ae1a11c1907818bc9d23f74dd70f53596f69e5dab970731049184", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let provider = ProviderId::new([0x33; 32]); let mut metadata = Metadata::default(); let key = STORAGE_CLASS_METADATA_KEY .parse() .expect("metadata key must parse"); let _ = metadata.insert(key, Json::new("glacier")); let err = super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Hot) .expect_err("invalid value must error"); match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => { sorafs_isi_exact_check!(bool => message.contains("must be one of hot, warm, or cold"), "unexpected error: {message}"); } other => panic!("unexpected error variant: {other:?}"), } });
 
-    #[test]
-    fn storage_class_metadata_rejects_invalid_value() {
-        let provider = ProviderId::new([0x33; 32]);
-        let mut metadata = Metadata::default();
-        let key = STORAGE_CLASS_METADATA_KEY
-            .parse()
-            .expect("metadata key must parse");
-        let _ = metadata.insert(key, Json::new("glacier"));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0137, "storage_class_from_declaration_record_reads_payload_metadata", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "9e5977200e599b80752e0e7e507cb524ed8d232e7b0d11527c32fda1d602ddb0", "f7645decfd0ceeb67dc83fdfc42bea521caab9c53da74be2a749009f7d231bd8", 1 => { let mut declaration = sample_capacity_declaration(); declaration.metadata.push(CapacityMetadataEntry { key: STORAGE_CLASS_METADATA_KEY.to_string(), value: "cold".to_string(), }); let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration"); let provider = ProviderId::new(declaration.provider_id); let record = CapacityDeclarationRecord::new( provider, canonical_bytes, declaration.committed_capacity_gib, 9, 10, 20, Metadata::default(), ); let class = super::storage_class_from_declaration_record(&record, StorageClass::Hot) .expect("payload metadata lookup must succeed"); assert_eq!(class, StorageClass::Cold); });
 
-        let err =
-            super::storage_class_from_declaration_metadata(provider, &metadata, StorageClass::Hot)
-                .expect_err("invalid value must error");
-        match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => {
-                assert!(
-                    message.contains("must be one of hot, warm, or cold"),
-                    "unexpected error: {message}"
-                );
-            }
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0138, "upsert_provider_credit_requires_registered_provider", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "38dbb3687b1e60506d32132a5b965b9b06430a766857ba1975737cbe299a3db1", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let record = provider_credit_nanos(ProviderId::new([0x55; 32]), 1_000, 0); let err = UpsertProviderCredit { record } .execute(&alice(), &mut stx) .expect_err("provider must exist before credit entry"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("has no governance-established owner"), "unexpected error message: {message}"); });
 
-    #[test]
-    fn storage_class_from_declaration_record_reads_payload_metadata() {
-        let mut declaration = sample_capacity_declaration();
-        declaration.metadata.push(CapacityMetadataEntry {
-            key: STORAGE_CLASS_METADATA_KEY.to_string(),
-            value: "cold".to_string(),
-        });
-        let canonical_bytes = norito::to_bytes(&declaration).expect("serialize declaration");
-        let provider = ProviderId::new(declaration.provider_id);
-        let record = CapacityDeclarationRecord::new(
-            provider,
-            canonical_bytes,
-            declaration.committed_capacity_gib,
-            9,
-            10,
-            20,
-            Metadata::default(),
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0139, "upsert_provider_credit_cannot_mint_bonded_stake", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6dc0af26724e4d89cd8682708e1d28e9577596edd05525f6f3adc2369e64e999", "55b412f50145a1aeb5dd1e1d5c68c55d08da9772434b922f1b5deec019d23e16", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0x56; 32]); seed_provider_owners(&mut stx, &[provider], &alice()); let record = ProviderCreditRecord::new( provider, Quantity::zero(), Quantity::from(1_u32), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); let error = UpsertProviderCredit { record } .execute(&alice(), &mut stx) .expect_err("an administrator-authored number cannot create bonded stake"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("no owner-funded reserve account") )); assert!(stx.world.provider_credit_ledger.get(&provider).is_none()); });
 
-        let class = super::storage_class_from_declaration_record(&record, StorageClass::Hot)
-            .expect("payload metadata lookup must succeed");
-        assert_eq!(class, StorageClass::Cold);
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0140, "upsert_provider_credit_cannot_diverge_from_native_reserve", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1faa1961ea056cf25bf8479e6ef4bf6ba898bfe374222d4a5cdc310c6d6829d9", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0x57; 32]); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32)); let forged = ProviderCreditRecord::new( provider, Quantity::zero(), Quantity::from(2_u32), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); let error = UpsertProviderCredit { record: forged } .execute(&alice(), &mut stx) .expect_err("credit projection cannot exceed native reserve custody"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must equal its owner-funded native reserve") )); sorafs_isi_exact_check!(eq => stx.world .provider_credit_ledger .get(&provider) .expect("original projection remains") .bonded, Quantity::from(1_u32)); });
 
-    #[test]
-    fn upsert_provider_credit_requires_registered_provider() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-
-        let record = provider_credit_nanos(ProviderId::new([0x55; 32]), 1_000, 0);
-        let err = UpsertProviderCredit { record }
-            .execute(&alice(), &mut stx)
-            .expect_err("provider must exist before credit entry");
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("has no governance-established owner"),
-            "unexpected error message: {message}"
-        );
-    }
-
-    #[test]
-    fn upsert_provider_credit_cannot_mint_bonded_stake() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0x56; 32]);
-        seed_provider_owners(&mut stx, &[provider], &alice());
-
-        let record = ProviderCreditRecord::new(
-            provider,
-            Quantity::zero(),
-            Quantity::from(1_u32),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        let error = UpsertProviderCredit { record }
-            .execute(&alice(), &mut stx)
-            .expect_err("an administrator-authored number cannot create bonded stake");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("no owner-funded reserve account")
-        ));
-        assert!(stx.world.provider_credit_ledger.get(&provider).is_none());
-    }
-
-    #[test]
-    fn upsert_provider_credit_cannot_diverge_from_native_reserve() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0x57; 32]);
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(1_u32));
-
-        let forged = ProviderCreditRecord::new(
-            provider,
-            Quantity::zero(),
-            Quantity::from(2_u32),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        let error = UpsertProviderCredit { record: forged }
-            .execute(&alice(), &mut stx)
-            .expect_err("credit projection cannot exceed native reserve custody");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must equal its owner-funded native reserve")
-        ));
-        assert_eq!(
-            stx.world
-                .provider_credit_ledger
-                .get(&provider)
-                .expect("original projection remains")
-                .bonded,
-            Quantity::from(1_u32)
-        );
-    }
-
-    #[test]
-    fn upsert_provider_credit_cannot_release_a_custody_backed_slash_lien() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0x58; 32]);
-        seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(2_u32));
-
-        let mut penalized = stx
-            .world
-            .provider_credit_ledger
-            .get(&provider)
-            .cloned()
-            .expect("credit fixture");
-        penalized
-            .apply_penalty(&Quantity::from(1_u32), 1)
-            .expect("apply custody-backed slash lien");
-        stx.world
-            .provider_credit_ledger
-            .insert(provider, penalized.clone());
-
-        let reset = ProviderCreditRecord::new(
-            provider,
-            Quantity::zero(),
-            Quantity::from(2_u32),
-            Quantity::zero(),
-            Quantity::zero(),
-            0,
-            0,
-            Metadata::default(),
-        );
-        let error = UpsertProviderCredit { record: reset }
-            .execute(&alice(), &mut stx)
-            .expect_err("credit upsert must not erase a native-custody slash lien");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("cannot reset its custody-backed slash lien")
-        ));
-        assert_eq!(
-            stx.world.provider_credit_ledger.get(&provider),
-            Some(&penalized)
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0141, "upsert_provider_credit_cannot_release_a_custody_backed_slash_lien", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "1134a7948b2eba0f6877cf07bdecb9cee974b19ae85abbe5b8f54304864f6055", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0x58; 32]); seed_governed_capacity_provider(&mut stx, provider, &alice(), Quantity::from(2_u32)); let mut penalized = stx .world .provider_credit_ledger .get(&provider) .cloned() .expect("credit fixture"); penalized .apply_penalty(&Quantity::from(1_u32), 1) .expect("apply custody-backed slash lien"); stx.world .provider_credit_ledger .insert(provider, penalized.clone()); let reset = ProviderCreditRecord::new( provider, Quantity::zero(), Quantity::from(2_u32), Quantity::zero(), Quantity::zero(), 0, 0, Metadata::default(), ); let error = UpsertProviderCredit { record: reset } .execute(&alice(), &mut stx) .expect_err("credit upsert must not erase a native-custody slash lien"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("cannot reset its custody-backed slash lien") )); sorafs_isi_exact_check!(eq => stx.world.provider_credit_ledger.get(&provider), Some(&penalized)); });
 
     #[test]
     fn register_capacity_declaration_rejects_provider_mismatch() {
@@ -16550,1611 +9844,42 @@ mod sorafs_tests {
             )) => message,
             other => panic!("unexpected error: {other:?}"),
         };
-        assert!(
-            message.contains("provider mismatch"),
-            "unexpected error message: {message}"
-        );
+        sorafs_isi_exact_check!(bool => message.contains("provider mismatch"), "unexpected error message: {message}");
     }
 
-    #[test]
-    fn register_capacity_declaration_rejects_committed_capacity_mismatch() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (_provider, mut record) = sample_capacity_record();
-        record.committed_capacity_gib += 1;
-        let instruction = RegisterCapacityDeclaration { record };
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0142, "register_capacity_declaration_rejects_committed_capacity_mismatch", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ad82701f92222158757baea385cc5aa84e72c0f163337b9aaac72ef8b7cfea03", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (_provider, mut record) = sample_capacity_record(); record.committed_capacity_gib += 1; let instruction = RegisterCapacityDeclaration { record }; let err = instruction .execute(&alice(), &mut stx) .expect_err("committed capacity mismatch must be rejected"); let message = match err { InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract( message, )) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains("committed capacity mismatch"), "unexpected error message: {message}"); });
 
-        let err = instruction
-            .execute(&alice(), &mut stx)
-            .expect_err("committed capacity mismatch must be rejected");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0143, "register_capacity_declaration_rejects_noncanonical_and_resource_bomb_payloads", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "92b35f212b5d38914b20ef3a72003387d2e679e47f91ed4618b6779bbb3e033c", "b503aaa8020e469ba8578007a01641d661f42770eb047fe40e5e3b2218988de9", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let (provider, base_record) = sample_capacity_record(); let alternate = { let _guard = norito::core::DecodeFlagsGuard::enter(0); norito::to_bytes(&sample_capacity_declaration()) .expect("encode alternate-layout capacity declaration") }; assert_ne!(alternate, base_record.declaration); let mut allocation_bomb = sample_capacity_declaration(); allocation_bomb.metadata.push(CapacityMetadataEntry { key: "bomb".to_owned(), value: "x".repeat(sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES + 1), }); let allocation_bomb = norito::to_bytes(&allocation_bomb) .expect("encode capacity declaration allocation bomb"); assert!(allocation_bomb.len() <= MAX_CAPACITY_DECLARATION_PAYLOAD_BYTES); for (payload, expected) in [ (Vec::new(), "invalid capacity declaration payload"), (vec![0xFF], "invalid capacity declaration payload"), ( vec![0xA5; MAX_CAPACITY_DECLARATION_PAYLOAD_BYTES + 1], "invalid capacity declaration payload", ), (alternate, "invalid capacity declaration payload"), (allocation_bomb, "capacity declaration validation failed"), ] { let mut record = base_record.clone(); record.declaration = payload; let err = RegisterCapacityDeclaration { record } .execute(&alice(), &mut stx) .expect_err("invalid capacity declaration payload must be rejected"); let message = match err { InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message), ) => message, other => panic!("unexpected error: {other:?}"), }; sorafs_isi_exact_check!(bool => message.contains(expected), "unexpected error message: {message}"); assert!(stx.world.capacity_declarations.get(&provider).is_none()); assert!(stx.world.provider_owners.get(&provider).is_none()); } });
 
-        let message = match err {
-            InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                message,
-            )) => message,
-            other => panic!("unexpected error: {other:?}"),
-        };
-        assert!(
-            message.contains("committed capacity mismatch"),
-            "unexpected error message: {message}"
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0144, "direct_provider_owner_instructions_are_retired_even_for_permission_holder", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c2e48d9cd2067414bafab586fa2d57dddf697b53f29d35356476e2b11510aa29", "b5212fe1c0c1156477bf23bfa9659ad884632a58ba5bef25fe41b53f02fe3ee3", 1 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0xA1; 32]); let register_error = RegisterProviderOwner { provider_id: provider, owner: bob(), } .execute(&alice(), &mut stx) .expect_err("direct registration must be retired"); sorafs_isi_exact_check!(bool => matches!( register_error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("direct SoraFS provider-owner registration is retired") )); stx.world.provider_owners.insert(provider, alice()); let unregister_error = UnregisterProviderOwner { provider_id: provider, } .execute(&alice(), &mut stx) .expect_err("direct removal must be retired"); sorafs_isi_exact_check!(bool => matches!( unregister_error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("direct SoraFS provider-owner removal is retired") )); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); });
 
-    #[test]
-    fn register_capacity_declaration_rejects_noncanonical_and_resource_bomb_payloads() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let (provider, base_record) = sample_capacity_record();
-        let alternate = {
-            let _guard = norito::core::DecodeFlagsGuard::enter(0);
-            norito::to_bytes(&sample_capacity_declaration())
-                .expect("encode alternate-layout capacity declaration")
-        };
-        assert_ne!(alternate, base_record.declaration);
-        let mut allocation_bomb = sample_capacity_declaration();
-        allocation_bomb.metadata.push(CapacityMetadataEntry {
-            key: "bomb".to_owned(),
-            value: "x".repeat(sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES + 1),
-        });
-        let allocation_bomb = norito::to_bytes(&allocation_bomb)
-            .expect("encode capacity declaration allocation bomb");
-        assert!(allocation_bomb.len() <= MAX_CAPACITY_DECLARATION_PAYLOAD_BYTES);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0145, "governed_provider_owner_actions_enforce_compare_and_set", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "c50c3451a2be5042f2fca23faac9e817064f6ef0c2a69e3a4ddf1179bfccb85f", "1ab6343a93f79193b22275973a4a4c90c1e857011186fc2d3bca033fd598a47b", 4 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0xA2; 32]); sorafs_isi_exact_check!(bool => apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Establish(EstablishSorafsProviderOwnerV1 { provider_id: provider, owner: alice(), },), &mut stx, ) .expect("establish owner")); sorafs_isi_exact_check!(bool => !apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 { provider_id: provider, expected_owner: bob(), next_owner: alice(), }), &mut stx, ) .expect("stale rebind is superseded")); assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice())); sorafs_isi_exact_check!(bool => apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 { provider_id: provider, expected_owner: alice(), next_owner: bob(), }), &mut stx, ) .expect("exact rebind")); assert_eq!(stx.world.provider_owners.get(&provider), Some(&bob())); sorafs_isi_exact_check!(bool => !apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Remove(RemoveSorafsProviderOwnerV1 { provider_id: provider, expected_owner: alice(), }), &mut stx, ) .expect("stale removal is superseded")); assert_eq!(stx.world.provider_owners.get(&provider), Some(&bob())); sorafs_isi_exact_check!(bool => apply_governed_provider_owner_action( SorafsProviderGovernanceActionV1::Remove(RemoveSorafsProviderOwnerV1 { provider_id: provider, expected_owner: bob(), }), &mut stx, ) .expect("exact removal")); assert!(stx.world.provider_owners.get(&provider).is_none()); });
 
-        for (payload, expected) in [
-            (Vec::new(), "invalid capacity declaration payload"),
-            (vec![0xFF], "invalid capacity declaration payload"),
-            (
-                vec![0xA5; MAX_CAPACITY_DECLARATION_PAYLOAD_BYTES + 1],
-                "invalid capacity declaration payload",
-            ),
-            (alternate, "invalid capacity declaration payload"),
-            (allocation_bomb, "capacity declaration validation failed"),
-        ] {
-            let mut record = base_record.clone();
-            record.declaration = payload;
-            let err = RegisterCapacityDeclaration { record }
-                .execute(&alice(), &mut stx)
-                .expect_err("invalid capacity declaration payload must be rejected");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0146, "provider_ingest_completion_authority_requires_exact_predecessor_chain", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b82acdac5add17a12003e213872e2e6d4b96272977dc837288b2620d196bd1d0", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let state = make_state(); let mut block = state.block(block_header()); let mut stx = block.transaction(); seed_test_call_hash(&mut stx); let provider = ProviderId::new([0xA6; 32]); stx.world.provider_owners.insert(provider, alice()); let revision_one = completion_authority(&alice(), 1); let error = SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone()) .execute(&bob(), &mut stx) .expect_err( "a transferable proposal token must not rotate another owner's signer policy", ); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("exact governed provider owner") )); let error = SetProviderIngestCompletionAuthority::new( provider, None, completion_authority(&alice(), 2), ) .execute(&alice(), &mut stx) .expect_err("initial policy must begin at revision one"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("must begin at revision 1") )); SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone()) .execute(&alice(), &mut stx) .expect("install initial completion authority"); SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone()) .execute(&alice(), &mut stx) .expect("exact initial authority replay is idempotent"); SetProviderIngestCompletionAuthority::new( provider, Some(revision_one.clone()), revision_one.clone(), ) .execute(&alice(), &mut stx) .expect("exact policy replay is idempotent"); let mut wrong_predecessor = completion_authority(&alice(), 2); wrong_predecessor.signer_policy.predecessor_digest = Some([0xEE; 32]); let error = SetProviderIngestCompletionAuthority::new( provider, Some(revision_one.clone()), wrong_predecessor, ) .execute(&alice(), &mut stx) .expect_err("substituted predecessor digest must fail"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("predecessor-bound") )); sorafs_isi_exact_check!(eq => stx.world .provider_ingest_completion_authorities .get(&provider), Some(&revision_one)); let revision_two = completion_authority(&alice(), 2); SetProviderIngestCompletionAuthority::new( provider, Some(revision_one), revision_two.clone(), ) .execute(&alice(), &mut stx) .expect("install exact predecessor-bound successor"); sorafs_isi_exact_check!(eq => stx.world .provider_ingest_completion_authorities .get(&provider), Some(&revision_two)); let mut malformed_replacement = completion_authority(&alice(), 2); malformed_replacement.signer_policy.policy_id = [0xB1; 32]; let error = SetProviderIngestCompletionAuthority::new( provider, Some(revision_two.clone()), malformed_replacement, ) .execute(&alice(), &mut stx) .expect_err("replacement policy identity must restart at revision one"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("replacement") && message.contains("revision 1") )); let replacement = ProviderIngestCompletionAuthorityV1::new( alice(), ProviderIngestCompletionSignerPolicyV1 { policy_id: [0xB1; 32], revision: 1, predecessor_digest: None, policy_digest: [0xB2; 32], }, ); SetProviderIngestCompletionAuthority::new( provider, Some(revision_two), replacement.clone(), ) .execute(&alice(), &mut stx) .expect("canonical replacement policy identity starts at revision one"); sorafs_isi_exact_check!(eq => stx.world .provider_ingest_completion_authorities .get(&provider), Some(&replacement)); let error = RevokeProviderIngestCompletionAuthority::new(provider, replacement.clone()) .execute(&bob(), &mut stx) .expect_err("a non-owner must not revoke the governed owner's signer policy"); sorafs_isi_exact_check!(bool => matches!( error, InstructionExecutionError::InvalidParameter( InvalidParameterError::SmartContract(message) ) if message.contains("exact governed provider owner") )); RevokeProviderIngestCompletionAuthority::new(provider, replacement) .execute(&alice(), &mut stx) .expect("the exact governed owner may revoke its signer policy"); sorafs_isi_exact_check!(bool => stx.world .provider_ingest_completion_authorities .get(&provider) .is_none()); });
 
-            let message = match err {
-                InstructionExecutionError::InvalidParameter(
-                    InvalidParameterError::SmartContract(message),
-                ) => message,
-                other => panic!("unexpected error: {other:?}"),
-            };
-            assert!(
-                message.contains(expected),
-                "unexpected error message: {message}"
-            );
-            assert!(stx.world.capacity_declarations.get(&provider).is_none());
-            assert!(stx.world.provider_owners.get(&provider).is_none());
-        }
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0147, "sorafs_provider_owner_query_resolves_binding", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "dac132f321616aff049d31131a34ce6bceeb200ad336bdee92d0d82b3a3d4e42", "93712b3819b7a3901dd1258948135def8c8270bcd5b454701b3421bb6ecbe7d6", 1 => { use crate::smartcontracts::ValidSingularQuery; let mut state = make_state(); let provider = ProviderId::new([0xA4; 32]); state.world.provider_owners.insert(provider, alice()); let query = iroha_data_model::query::sorafs::prelude::FindSorafsProviderOwner { provider_id: provider, }; let result = query.execute(&state.view()).expect("query resolves owner"); assert_eq!(result, alice()); });
 
-    #[test]
-    fn direct_provider_owner_instructions_are_retired_even_for_permission_holder() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0xA1; 32]);
-        let register_error = RegisterProviderOwner {
-            provider_id: provider,
-            owner: bob(),
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("direct registration must be retired");
-        assert!(matches!(
-            register_error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("direct SoraFS provider-owner registration is retired")
-        ));
-        stx.world.provider_owners.insert(provider, alice());
-        let unregister_error = UnregisterProviderOwner {
-            provider_id: provider,
-        }
-        .execute(&alice(), &mut stx)
-        .expect_err("direct removal must be retired");
-        assert!(matches!(
-            unregister_error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("direct SoraFS provider-owner removal is retired")
-        ));
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0148, "pin_manifest_query_is_finalized_cursor_bound_and_authoritative", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "506955b467e0eea4101cce434fe964e7205e0fd098c0a389fd077fa55c099c41", "44ad24872a10c185194cb3963526d598b3155b3f8f813897376635ad6733afab", 10 => { use crate::smartcontracts::ValidSingularQuery; let mut state = make_state(); let digest = default_digest(); let record = PinManifestRecord::new( digest, default_root_cid(), default_chunker(), default_chunk_digest(), por_root_for_manifest(digest), default_content_length(), default_policy(), alice(), 5, None, None, Metadata::default(), ); state.world.pin_manifests.insert(digest, record.clone()); state.world.smart_contract_state.insert( pin_global_usage_key().clone(), encode_pin_accounting_state( &PinResourceUsage { manifest_count: 1, content_bytes: record.content_length, }, "query fixture global usage", ) .expect("encode query fixture usage"), ); state .world .smart_contract_state .insert(pin_status_index_key(&record.status, &digest), Vec::new()); let header = block_header(); let block_hash = iroha_crypto::HashOf::new(&header); let block_hash_bytes = *block_hash.as_ref(); state.push_block_hash_for_testing(block_hash); let result = FindSorafsPinManifest::new(digest, None) .execute(&state.view()) .expect("finalized pin-manifest query"); assert_eq!(result.manifest, record); assert_eq!(result.finalized_cursor.height, 1); assert_eq!(result.finalized_cursor.block_hash, block_hash_bytes); let page = FindSorafsPinManifests::new( None, Some(PinStatusKindV1::Pending), None, 1, PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1, ) .execute(&state.view()) .expect("bounded finalized pin-manifest page"); assert_eq!(page.finalized_cursor, result.finalized_cursor); assert_eq!(page.charged_usage.manifest_count, 1); assert_eq!(page.manifests, vec![PinManifestSummaryV1::from(&record)]); assert!(!page.has_more); assert_eq!(page.next_after_digest, None); let exhausted = FindSorafsPinManifests::new( Some(result.finalized_cursor), Some(PinStatusKindV1::Pending), Some(digest), 1, PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1, ) .execute(&state.view()) .expect("exclusive cursor exhausts the one-record page"); assert!(exhausted.manifests.is_empty()); assert!(!exhausted.has_more); let stale = PinManifestFinalizedCursorV1 { height: 1, block_hash: [0xED; 32], }; sorafs_isi_exact_check!(eq => FindSorafsPinManifest::new(digest, Some(stale)).execute(&state.view()), Err(QueryExecutionFail::Expired)); sorafs_isi_exact_check!(eq => FindSorafsPinManifests::new( Some(stale), None, None, 1, PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1, ) .execute(&state.view()), Err(QueryExecutionFail::Expired)); sorafs_isi_exact_check!(eq => FindSorafsPinManifest::new(ManifestDigest::new([0xEF; 32]), None) .execute(&state.view()), Err(QueryExecutionFail::Find(FindError::SorafsPinManifest( ManifestDigest::new([0xEF; 32]) )))); });
 
-    #[test]
-    fn governed_provider_owner_actions_enforce_compare_and_set() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0xA2; 32]);
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0149, "pin_manifest_page_enforces_byte_ceiling_and_authenticated_status_index", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "bc80c422367c29c629e7e8e32cbc3e7a2cc88025c4d6e62f1caa543cded88dd2", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { use crate::smartcontracts::ValidSingularQuery; const RECORD_COUNT: u64 = 24; let mut state = make_state(); let mut first_digest = None; for ordinal in 1..=RECORD_COUNT { let digest = ManifestDigest::new([u8::try_from(ordinal).expect("small ordinal"); 32]); first_digest.get_or_insert(digest); let record = PinManifestRecord::new( digest, default_root_cid(), default_chunker(), default_chunk_digest(), por_root_for_manifest(digest), default_content_length(), default_policy(), alice(), 5, None, None, Metadata::default(), ); state.world.pin_manifests.insert(digest, record.clone()); state .world .smart_contract_state .insert(pin_status_index_key(&record.status, &digest), Vec::new()); } state.world.smart_contract_state.insert( pin_global_usage_key().clone(), encode_pin_accounting_state( &PinResourceUsage { manifest_count: RECORD_COUNT, content_bytes: default_content_length() .checked_mul(RECORD_COUNT) .expect("fixture usage fits u64"), }, "byte-ceiling query fixture global usage", ) .expect("encode byte-ceiling query fixture usage"), ); let block_hash = iroha_crypto::HashOf::new(&block_header()); state.push_block_hash_for_testing(block_hash); let page = FindSorafsPinManifests::new( None, Some(PinStatusKindV1::Pending), None, u32::try_from(RECORD_COUNT).expect("fixture count fits u32"), PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1, ) .execute(&state.view()) .expect("byte-bounded finalized page"); sorafs_isi_exact_check!(bool => page.has_more, "the minimum byte ceiling must truncate this fixture"); sorafs_isi_exact_check!(bool => !page.manifests.is_empty(), "the minimum byte ceiling fits one row"); sorafs_isi_exact_check!(bool => page.manifests.len() < usize::try_from(RECORD_COUNT).expect("fixture count fits usize")); sorafs_isi_exact_check!(eq => page.next_after_digest, page.manifests.last().map(|entry| entry.digest)); sorafs_isi_exact_check!(bool => norito::encode_canonical(&page) .expect("encode byte-bounded page") .len() <= usize::try_from(PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1) .expect("page byte limit fits usize")); let cursor = page .next_after_digest .expect("truncated page carries an exclusive cursor"); let next_page = FindSorafsPinManifests::new( Some(page.finalized_cursor), Some(PinStatusKindV1::Pending), Some(cursor), u32::try_from(RECORD_COUNT).expect("fixture count fits u32"), PIN_MANIFEST_QUERY_MAX_PAGE_BYTES_V1, ) .execute(&state.view()) .expect("exclusive cursor continues from the next digest"); sorafs_isi_exact_check!(bool => next_page .manifests .first() .is_some_and(|entry| entry.digest > cursor)); let first_digest = first_digest.expect("fixture contains records"); state.world.smart_contract_state.insert( pin_status_index_key(&PinStatus::Pending, &first_digest), vec![1], ); sorafs_isi_exact_check!(bool => matches!( FindSorafsPinManifests::new( None, Some(PinStatusKindV1::Pending), None, 1, PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1, ) .execute(&state.view()), Err(QueryExecutionFail::Conversion(message)) if message.contains("status-index marker is not empty") )); });
 
-        assert!(
-            apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Establish(EstablishSorafsProviderOwnerV1 {
-                    provider_id: provider,
-                    owner: alice(),
-                },),
-                &mut stx,
-            )
-            .expect("establish owner")
-        );
-        assert!(
-            !apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 {
-                    provider_id: provider,
-                    expected_owner: bob(),
-                    next_owner: alice(),
-                }),
-                &mut stx,
-            )
-            .expect("stale rebind is superseded")
-        );
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&alice()));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0150, "repair_report_payload_boundary_is_shared_and_rejection_is_atomic", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "6a73b3a89f0fa5a7fb33243c57f85aa235c55a6a0cdac758c534f81ea2a6920d", "54e81a49d3d5019832ef6750f4cc45216ec583bf71b397f382dd046003573ada", 2 => { let mut state = make_state(); let provider = ProviderId::new([0xC7; 32]); let authority = alice(); let source_identity = [0xC8; 32]; grant_repair_operator(&mut state, &authority, provider); let report = repair_report( "REP-PAYLOAD-BOUNDARY", provider, [0xC9; 32], &authority, 2_000, ); let (largest_accepted, first_rejected) = repair_report_payloads_at_ledger_boundary(&report); decode_repair_payload::<RepairReportV1>(&largest_accepted, "repair report") .expect("largest in-bound canonical report passes the native decoder"); let decode_error = decode_repair_payload::<RepairReportV1>(&first_rejected, "repair report") .expect_err("first out-of-bound canonical report fails the native decoder"); let decode_message = smart_contract_error_message(&decode_error); sorafs_isi_exact_check!(bool => decode_message.contains("payload length"), "unexpected boundary decode error: {decode_error:?}"); let error = transact_repair(&mut state, 1, 2_000_000, |transaction| { SubmitSorafsRepairTask::new(source_identity, first_rejected.clone()) .execute(&authority, transaction) }) .expect_err("oversized canonical report must not mutate repair state"); let error_message = smart_contract_error_message(&error); sorafs_isi_exact_check!(bool => error_message.contains("payload length"), "unexpected oversized report error: {error:?}"); { let view = state.view(); let world = view.world(); sorafs_isi_exact_check!(bool => read_repair_status(world) .expect("read repair status") .is_none()); sorafs_isi_exact_check!(bool => read_repair_source_binding(world, source_identity) .expect("read repair source binding") .is_none()); sorafs_isi_exact_check!(bool => read_repair_task(world, &report.ticket_id.0) .expect("read repair task") .is_none()); sorafs_isi_exact_check!(bool => read_repair_event_journal_head(world) .expect("read repair event journal") .is_none()); } transact_repair(&mut state, 1, 2_000_000, |transaction| { SubmitSorafsRepairTask::new(source_identity, largest_accepted.clone()) .execute(&authority, transaction) }) .expect("largest in-bound canonical report commits"); let view = state.view(); let world = view.world(); let status = read_repair_status(world) .expect("read committed repair status") .expect("repair status exists"); assert_eq!(status.tasks, 1); let task = read_repair_task(world, &report.ticket_id.0) .expect("read committed repair task") .expect("repair task exists"); assert_eq!(task.canonical_report, largest_accepted); sorafs_isi_exact_check!(eq => read_repair_source_binding(world, source_identity) .expect("read committed source binding") .expect("source binding exists") .task_id, task.task_id); sorafs_isi_exact_check!(eq => read_repair_event_journal_head(world) .expect("read committed repair journal") .expect("repair journal exists") .last_sequence, 1); });
 
-        assert!(
-            apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Rebind(RebindSorafsProviderOwnerV1 {
-                    provider_id: provider,
-                    expected_owner: alice(),
-                    next_owner: bob(),
-                }),
-                &mut stx,
-            )
-            .expect("exact rebind")
-        );
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&bob()));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0151, "repair_ledger_prevents_split_brain_and_duplicate_terminal_outcomes", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "202799b713cd3e43f690559377b5909e86897a5a3cb3641239c861d454b1a694", "ae5be5d2ddef66dcf7d1a2a0fe56f9dbdd881ed765caa59fe5a4c9b7067cc71b", 17 => { let mut state = make_state(); let provider = ProviderId::new([0xD1; 32]); grant_repair_operator(&mut state, &alice(), provider); grant_repair_operator(&mut state, &bob(), provider); let report = repair_report("REP-CHAIN-1", provider, [0xD2; 32], &alice(), 2_000); let report_payload = to_bytes(&report).expect("encode repair report"); let source_identity = [0xD3; 32]; let first_header = repair_block_header(1, 2_000_000); let first_hash = iroha_crypto::HashOf::new(&first_header); let first_hash_bytes = *first_hash.as_ref(); { let mut block = state.block(first_header.clone()); let mut transaction = block.transaction(); SubmitSorafsRepairTask::new(source_identity, report_payload.clone()) .execute(&alice(), &mut transaction) .expect("submit repair task"); SubmitSorafsRepairTask::new(source_identity, report_payload.clone()) .execute(&alice(), &mut transaction) .expect("exact source replay is idempotent"); let conflicting_report = repair_report("REP-CHAIN-CONFLICT", provider, [0xD2; 32], &alice(), 2_000); let conflict = SubmitSorafsRepairTask::new( source_identity, to_bytes(&conflicting_report).expect("encode conflicting report"), ) .execute(&alice(), &mut transaction) .expect_err("source identity cannot bind a different report"); assert!(smart_contract_error_message(&conflict).contains("different canonical report")); ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 1, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "claim-alice".to_owned(), }), ) .execute(&alice(), &mut transaction) .expect("first worker claims task"); let competing_claim = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "claim-bob-early".to_owned(), }), ) .execute(&bob(), &mut transaction) .expect_err("second worker cannot claim an unexpired lease"); assert!(smart_contract_error_message(&competing_claim).contains("lease is held")); transaction.apply(); block.commit().expect("commit first repair block"); } state.push_block_hash_for_testing(first_hash); let second_header = repair_block_header(2, 2_001_000); let second_hash = iroha_crypto::HashOf::new(&second_header); let second_hash_bytes = *second_hash.as_ref(); { let mut block = state.block(second_header.clone()); let mut transaction = block.transaction(); ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "claim-bob-expired".to_owned(), }), ) .execute(&bob(), &mut transaction) .expect("expired lease can be reclaimed exactly once"); let stale_terminal = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 3, SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 { lease_generation: 1, evidence_digest: [0xD4; 32], idempotency_key: "complete-stale".to_owned(), }), ) .execute(&alice(), &mut transaction) .expect_err("old lease owner cannot finalize after reclaim"); let stale_terminal_message = smart_contract_error_message(&stale_terminal); sorafs_isi_exact_check!(bool => stale_terminal_message.contains("different account") || stale_terminal_message.contains("generation mismatch")); let completion = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 3, SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 { lease_generation: 2, evidence_digest: [0xD5; 32], idempotency_key: "complete-bob".to_owned(), }), ); completion .clone() .execute(&bob(), &mut transaction) .expect("current lease owner completes task"); completion .execute(&bob(), &mut transaction) .expect("exact terminal replay is idempotent"); let reused_key = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 3, SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 { lease_generation: 2, failure_digest: [0xD6; 32], idempotency_key: "complete-bob".to_owned(), }), ) .execute(&bob(), &mut transaction) .expect_err("same idempotency key cannot authorize a different terminal"); assert!(smart_contract_error_message(&reused_key).contains("different action")); let second_terminal = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 4, SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 { lease_generation: 2, failure_digest: [0xD7; 32], idempotency_key: "fail-after-complete".to_owned(), }), ) .execute(&bob(), &mut transaction) .expect_err("a task has exactly one terminal outcome"); assert!(smart_contract_error_message(&second_terminal).contains("terminal outcome")); transaction.apply(); block.commit().expect("commit second repair block"); } state.push_block_hash_for_testing(second_hash); let view = state.view(); let task = FindSorafsRepairTask::new(report.ticket_id.0.clone(), None) .execute(&view) .expect("typed finalized task query"); assert_eq!(task.task.revision, 4); sorafs_isi_exact_check!(bool => matches!( task.task.terminal_outcome, Some(RepairLedgerTerminalOutcomeV1 { kind: RepairLedgerTerminalKindV1::Completed(_), lease_generation: 2, .. }) )); assert_eq!(task.finalized_cursor.height, 2); assert_eq!(task.finalized_cursor.block_hash, second_hash_bytes); let status = FindSorafsRepairStatus::new(Some(task.finalized_cursor)) .execute(&view) .expect("typed finalized status query"); assert_eq!(status.status.tasks, 1); assert_eq!(status.status.terminal_outcomes, 1); assert_eq!(status.status.completed, 1); assert_eq!(status.status.leased_tasks, 0); let first_event_page = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 2) .execute(&view) .expect("first finalized repair event page"); assert_eq!(first_event_page.events.len(), 2); assert!(first_event_page.has_more); sorafs_isi_exact_check!(eq => first_event_page .events .iter() .map(|event| (event.sequence, event.block_height, event.event_index)) .collect::<Vec<_>>(), vec![(1, 1, 0), (2, 1, 1)]); sorafs_isi_exact_check!(bool => first_event_page .events .iter() .all(|event| event.block_hash == first_hash_bytes)); let event_cursor = first_event_page .next_after .expect("first event page has continuation cursor"); sorafs_isi_exact_check!(eq => event_cursor, first_event_page .events .last() .expect("first event page is non-empty") .cursor()); let second_event_page = FindSorafsRepairEvents::new(Some(task.finalized_cursor), Some(event_cursor), 2) .execute(&view) .expect("second finalized repair event page"); assert_eq!(second_event_page.events.len(), 2); assert!(!second_event_page.has_more); sorafs_isi_exact_check!(eq => second_event_page .events .iter() .map(|event| (event.sequence, event.block_height, event.event_index)) .collect::<Vec<_>>(), vec![(3, 2, 0), (4, 2, 1)]); sorafs_isi_exact_check!(bool => second_event_page .events .iter() .all(|event| event.block_hash == second_hash_bytes)); sorafs_isi_exact_check!(eq => second_event_page.events[1].event.kind, SorafsRepairLedgerEventKind::Completed); let task_page = FindSorafsRepairTasks::new(Some(task.finalized_cursor), None, 1) .execute(&view) .expect("bounded repair task page"); assert_eq!(task_page.tasks, vec![task.task.clone()]); assert!(!task_page.has_more); let mut stale_anchor = task.finalized_cursor; stale_anchor.height = 1; sorafs_isi_exact_check!(eq => FindSorafsRepairStatus::new(Some(stale_anchor)).execute(&view), Err(QueryExecutionFail::Expired)); let mut tampered_event_cursor = event_cursor; tampered_event_cursor.block_hash[0] ^= 0xFF; sorafs_isi_exact_check!(eq => FindSorafsRepairEvents::new( Some(task.finalized_cursor), Some(tampered_event_cursor), 1, ) .execute(&view), Err(QueryExecutionFail::Expired)); for limit in [0, REPAIR_QUERY_MAX_ITEMS_V1 + 1] { sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairTasks::new(None, None, limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) )); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, limit).execute(&view), Err(QueryExecutionFail::Conversion(_)) )); } });
 
-        assert!(
-            !apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Remove(RemoveSorafsProviderOwnerV1 {
-                    provider_id: provider,
-                    expected_owner: alice(),
-                }),
-                &mut stx,
-            )
-            .expect("stale removal is superseded")
-        );
-        assert_eq!(stx.world.provider_owners.get(&provider), Some(&bob()));
-        assert!(
-            apply_governed_provider_owner_action(
-                SorafsProviderGovernanceActionV1::Remove(RemoveSorafsProviderOwnerV1 {
-                    provider_id: provider,
-                    expected_owner: bob(),
-                }),
-                &mut stx,
-            )
-            .expect("exact removal")
-        );
-        assert!(stx.world.provider_owners.get(&provider).is_none());
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0152, "repair_status_and_task_queries_prove_a_clean_empty_ledger", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "19b46de9f6a7e54354d45ba9c45a27846aa20b093a1447ea91e751e7fa4ba255", "f9b88e2963cd5a187649e1ac93dce0c7a78873fdf3368091e8c67c258fd5733d", 5 => { let mut state = make_state(); transact_repair(&mut state, 1, 1_000, |_| Ok(())).expect("commit empty finalized block"); let view = state.view(); let status = FindSorafsRepairStatus::new(None) .execute(&view) .expect("clean repair ledger status"); assert_eq!(status.status, RepairLedgerStatusV1::default()); let page = FindSorafsRepairTasks::new(Some(status.finalized_cursor), None, 10) .execute(&view) .expect("clean empty repair task page"); assert_eq!(page.finalized_cursor, status.finalized_cursor); assert!(page.tasks.is_empty()); assert!(!page.has_more); assert_eq!(page.next_after_task_id, None); });
 
-    #[test]
-    fn provider_ingest_completion_authority_requires_exact_predecessor_chain() {
-        let state = make_state();
-        let mut block = state.block(block_header());
-        let mut stx = block.transaction();
-        seed_test_call_hash(&mut stx);
-        let provider = ProviderId::new([0xA6; 32]);
-        stx.world.provider_owners.insert(provider, alice());
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0153, "absent_repair_status_rejects_every_orphaned_namespace", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "8b89225180aa8dc756a6f81586484145726027abf75c9bc9a28f26f5c5c33392", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let orphan_keys = [ repair_task_key("REP-ORPHAN-TASK"), repair_source_key([0x91; 32]), repair_event_key(1), repair_event_journal_head_key().clone(), ]; for (index, orphan_key) in orphan_keys.into_iter().enumerate() { let mut state = make_state(); transact_repair( &mut state, 1, 2_000 + u64::try_from(index).expect("index fits u64"), |transaction| { transaction .world .smart_contract_state .insert(orphan_key, vec![0xFF]); Ok(()) }, ) .expect("commit orphaned repair state"); let view = state.view(); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairStatus::new(None).execute(&view), Err(QueryExecutionFail::Conversion(_)) )); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairTasks::new(None, None, 10).execute(&view), Err(QueryExecutionFail::Conversion(_)) )); } });
 
-        let revision_one = completion_authority(&alice(), 1);
-        let error = SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone())
-            .execute(&bob(), &mut stx)
-            .expect_err(
-                "a transferable proposal token must not rotate another owner's signer policy",
-            );
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("exact governed provider owner")
-        ));
-        let error = SetProviderIngestCompletionAuthority::new(
-            provider,
-            None,
-            completion_authority(&alice(), 2),
-        )
-        .execute(&alice(), &mut stx)
-        .expect_err("initial policy must begin at revision one");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("must begin at revision 1")
-        ));
-        SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone())
-            .execute(&alice(), &mut stx)
-            .expect("install initial completion authority");
-        SetProviderIngestCompletionAuthority::new(provider, None, revision_one.clone())
-            .execute(&alice(), &mut stx)
-            .expect("exact initial authority replay is idempotent");
-        SetProviderIngestCompletionAuthority::new(
-            provider,
-            Some(revision_one.clone()),
-            revision_one.clone(),
-        )
-        .execute(&alice(), &mut stx)
-        .expect("exact policy replay is idempotent");
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0154, "revoked_lease_owner_cannot_mutate_and_authorized_worker_reclaims_immediately", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "7943803703bde300b77684f0317814d10a551fe4ab2050efe1400d5a99787e62", "98e94be8864f714e4d906d3747e598c48286d4abe1aaf9c56f15d23f1f911cb0", 2 => { let mut state = make_state(); let provider = ProviderId::new([0xB1; 32]); grant_repair_operator(&mut state, &alice(), provider); grant_repair_operator(&mut state, &bob(), provider); let report = repair_report("REP-REVOKE-1", provider, [0xB2; 32], &alice(), 7_000); let report_payload = to_bytes(&report).expect("encode revoked-worker repair report"); let claim = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 1, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "claim-before-revocation".to_owned(), }), ); transact_repair(&mut state, 1, 7_000_000, |transaction| { SubmitSorafsRepairTask::new([0xB3; 32], report_payload) .execute(&alice(), transaction)?; claim.clone().execute(&alice(), transaction) }) .expect("commit initial repair lease"); revoke_repair_operator(&mut state, &alice(), provider); transact_repair(&mut state, 2, 7_000_500, |transaction| { claim .execute(&alice(), transaction) .expect("exact pre-revocation claim replay remains a no-op"); let revoked_renewal = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Renew(SorafsRepairRenewV1 { lease_generation: 1, lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "revoked-renewal".to_owned(), }), ) .execute(&alice(), transaction) .expect_err("revoked lease owner cannot renew"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&revoked_renewal).contains("current provider-scoped")); let revoked_terminal = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 { lease_generation: 1, evidence_digest: [0xB4; 32], idempotency_key: "revoked-completion".to_owned(), }), ) .execute(&alice(), transaction) .expect_err("revoked lease owner cannot commit a terminal outcome"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&revoked_terminal).contains("current provider-scoped")); let revoked_slash = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Escalate(SorafsRepairEscalateV1 { lease_generation: 1, slash_proposal_payload: vec![0xFF], idempotency_key: "revoked-escalation".to_owned(), }), ) .execute(&alice(), transaction) .expect_err("revoked lease owner cannot commit a slash proposal"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&revoked_slash).contains("current provider-scoped")); ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "authorized-reclaim".to_owned(), }), ) .execute(&bob(), transaction) .expect("authorized worker reclaims revoked owner's unexpired lease"); let revoked_after_reclaim = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 3, SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 { lease_generation: 1, failure_digest: [0xB5; 32], idempotency_key: "revoked-failure".to_owned(), }), ) .execute(&alice(), transaction) .expect_err("revoked former owner cannot race the replacement"); sorafs_isi_exact_check!(bool => smart_contract_error_message(&revoked_after_reclaim) .contains("current provider-scoped")); let completion = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 3, SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 { lease_generation: 2, evidence_digest: [0xB6; 32], idempotency_key: "replacement-completion".to_owned(), }), ); completion .clone() .execute(&bob(), transaction) .expect("replacement commits the single terminal outcome"); completion .execute(&bob(), transaction) .expect("replacement terminal replay is idempotent"); let duplicate_terminal = ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 4, SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 { lease_generation: 2, failure_digest: [0xB7; 32], idempotency_key: "replacement-second-terminal".to_owned(), }), ) .execute(&bob(), transaction) .expect_err("replacement cannot commit a second terminal outcome"); assert!(smart_contract_error_message(&duplicate_terminal).contains("terminal outcome")); Ok(()) }) .expect("commit permission-revocation takeover"); let view = state.view(); let task = FindSorafsRepairTask::new(report.ticket_id.0, None) .execute(&view) .expect("query revoked-worker repair task"); assert_eq!(task.task.revision, 4); sorafs_isi_exact_check!(bool => matches!( task.task.terminal_outcome, Some(RepairLedgerTerminalOutcomeV1 { kind: RepairLedgerTerminalKindV1::Completed(_), lease_generation: 2, ref finalized_by, .. }) if finalized_by == &bob() )); let events = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 10) .execute(&view) .expect("query permission-revocation event journal"); sorafs_isi_exact_check!(eq => events .events .iter() .map(|event| (event.event.kind, event.event.authority.clone())) .collect::<Vec<_>>(), vec![ (SorafsRepairLedgerEventKind::TaskSubmitted, alice()), (SorafsRepairLedgerEventKind::LeaseClaimed, alice()), (SorafsRepairLedgerEventKind::LeaseClaimed, bob()), (SorafsRepairLedgerEventKind::Completed, bob()), ], "replays and rejected revoked-worker mutations must not create journal events"); });
 
-        let mut wrong_predecessor = completion_authority(&alice(), 2);
-        wrong_predecessor.signer_policy.predecessor_digest = Some([0xEE; 32]);
-        let error = SetProviderIngestCompletionAuthority::new(
-            provider,
-            Some(revision_one.clone()),
-            wrong_predecessor,
-        )
-        .execute(&alice(), &mut stx)
-        .expect_err("substituted predecessor digest must fail");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("predecessor-bound")
-        ));
-        assert_eq!(
-            stx.world
-                .provider_ingest_completion_authorities
-                .get(&provider),
-            Some(&revision_one)
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0155, "repair_task_pages_are_deterministic_and_exclusive", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "008327fea04802c4f18663ee4e5e7aa1f2e34d67bb85498925c73274666194f7", "9ad5c12b7e17be5142e47c81607a7a26ab423009460fe55b26bcc6d908b2ceb2", 6 => { let mut state = make_state(); let provider = ProviderId::new([0xC1; 32]); grant_repair_operator(&mut state, &alice(), provider); let fixtures = [ ("REP-PAGE-1", [0x31; 32], [0x41; 32]), ("REP-PAGE-2", [0x32; 32], [0x42; 32]), ("REP-PAGE-3", [0x33; 32], [0x43; 32]), ]; transact_repair(&mut state, 1, 5_000_000, |transaction| { for (ticket_id, source_identity, manifest_digest) in fixtures { let report = repair_report(ticket_id, provider, manifest_digest, &alice(), 5_000); SubmitSorafsRepairTask::new( source_identity, to_bytes(&report).expect("encode paginated repair report"), ) .execute(&alice(), transaction)?; } Ok(()) }) .expect("commit paginated repair tasks"); let view = state.view(); let first = FindSorafsRepairTasks::new(None, None, 1) .execute(&view) .expect("first repair task page"); let anchor = first.finalized_cursor; let mut page = first; let mut tasks = Vec::new(); loop { let expected_after = page.tasks.last().map(|task| task.task_id); let next_after = page.next_after_task_id; tasks.extend(page.tasks); let Some(after) = next_after else { assert!(!page.has_more); break; }; assert!(page.has_more); assert_eq!(Some(after), expected_after); page = FindSorafsRepairTasks::new(Some(anchor), Some(after), 1) .execute(&view) .expect("continued repair task page"); assert_eq!(page.finalized_cursor, anchor); } assert_eq!(tasks.len(), fixtures.len()); sorafs_isi_exact_check!(bool => tasks .windows(2) .all(|pair| pair[0].task_id < pair[1].task_id), "repair task pages must follow immutable task-id order"); let expected = fixtures .into_iter() .map(|(_, source_identity, _)| sorafs_repair_task_id_v1(source_identity)) .collect::<BTreeSet<_>>(); sorafs_isi_exact_check!(eq => tasks .iter() .map(|task| task.task_id) .collect::<BTreeSet<_>>(), expected); let events = FindSorafsRepairEvents::new(Some(anchor), None, 10) .execute(&view) .expect("query task-submission events"); assert_eq!(events.events.len(), fixtures.len()); sorafs_isi_exact_check!(bool => events .events .iter() .all(|event| event.event.kind == SorafsRepairLedgerEventKind::TaskSubmitted)); });
 
-        let revision_two = completion_authority(&alice(), 2);
-        SetProviderIngestCompletionAuthority::new(
-            provider,
-            Some(revision_one),
-            revision_two.clone(),
-        )
-        .execute(&alice(), &mut stx)
-        .expect("install exact predecessor-bound successor");
-        assert_eq!(
-            stx.world
-                .provider_ingest_completion_authorities
-                .get(&provider),
-            Some(&revision_two)
-        );
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0156, "repair_task_byte_budget_returns_stable_continuation_cursor", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "f4030d32b452198d08f4d580437c8b162c6132dc8fb945b17fc97990b3c3535a", "5811194ff2d72e07f4c757e59263c08ed7fa5f8470bfbf64f92b6360babac432", 5 => { const TASK_COUNT: usize = 300; const EVIDENCE_PADDING_BYTES: usize = 30 * 1024; let mut state = make_state(); let provider = ProviderId::new([0xC2; 32]); grant_repair_operator(&mut state, &alice(), provider); let evidence_json = format!(r#"{{"padding":"{}"}}"#, "x".repeat(EVIDENCE_PADDING_BYTES)); transact_repair(&mut state, 1, 6_000_000, |transaction| { for index in 0..TASK_COUNT { let sequence = u16::try_from(index + 1).expect("bounded repair fixture sequence"); let mut source_identity = [0u8; 32]; source_identity[..2].copy_from_slice(&sequence.to_be_bytes()); let mut manifest_digest = [0xC3; 32]; manifest_digest[..2].copy_from_slice(&sequence.to_be_bytes()); let mut report = repair_report( &format!("REP-BYTE-{sequence:03}"), provider, manifest_digest, &alice(), 6_000, ); report.evidence.evidence_json = Some(evidence_json.clone()); let report_payload = to_bytes(&report).expect("encode large repair report"); sorafs_isi_exact_check!(bool => report_payload.len() <= REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1, "large repair fixture must remain an admissible bounded payload"); SubmitSorafsRepairTask::new(source_identity, report_payload) .execute(&alice(), transaction)?; } Ok(()) }) .expect("commit large repair task index"); let view = state.view(); let first = FindSorafsRepairTasks::new(None, None, REPAIR_QUERY_MAX_ITEMS_V1) .execute(&view) .expect("query byte-bounded repair task page"); assert!(first.has_more); assert!(first.tasks.len() < TASK_COUNT); let after = first .next_after_task_id .expect("byte-bounded task page has continuation cursor"); sorafs_isi_exact_check!(eq => after, first .tasks .last() .expect("byte-bounded task page is non-empty") .task_id); let second = FindSorafsRepairTasks::new( Some(first.finalized_cursor), Some(after), REPAIR_QUERY_MAX_ITEMS_V1, ) .execute(&view) .expect("continue byte-bounded repair task page"); assert!(!second.has_more); assert_eq!(second.finalized_cursor, first.finalized_cursor); let mut task_ids = first .tasks .iter() .map(|task| task.task_id) .collect::<Vec<_>>(); task_ids.extend(second.tasks.iter().map(|task| task.task_id)); assert_eq!(task_ids.len(), TASK_COUNT); sorafs_isi_exact_check!(bool => task_ids.windows(2).all(|pair| pair[0] < pair[1]), "byte-budget continuation must preserve strict task-id order"); });
 
-        let mut malformed_replacement = completion_authority(&alice(), 2);
-        malformed_replacement.signer_policy.policy_id = [0xB1; 32];
-        let error = SetProviderIngestCompletionAuthority::new(
-            provider,
-            Some(revision_two.clone()),
-            malformed_replacement,
-        )
-        .execute(&alice(), &mut stx)
-        .expect_err("replacement policy identity must restart at revision one");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("replacement") && message.contains("revision 1")
-        ));
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0157, "repair_committed_event_queries_fail_closed_on_corrupt_journals", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "b1ff5a7d5a06283a375ae17c6ab4c907e8637cf67721e784cb584d7dbed5eb0d", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let missing_head = committed_repair_fixture("REP-CORRUPT-HEAD", [0x61; 32], |_, transaction| { transaction .world .smart_contract_state .remove(repair_event_journal_head_key().clone()); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&missing_head.view()), Err(QueryExecutionFail::Conversion(_)) )); let malformed_event = committed_repair_fixture("REP-CORRUPT-BYTES", [0x62; 32], |_, transaction| { transaction .world .smart_contract_state .insert(repair_event_key(1), vec![0xFF; 16]); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&malformed_event.view()), Err(QueryExecutionFail::Conversion(_)) )); let orphan_event = committed_repair_fixture("REP-CORRUPT-ORPHAN", [0x63; 32], |_, transaction| { let mut orphan = read_repair_persisted_event(transaction.world(), 1)? .expect("initial repair event exists"); orphan.sequence = 2; orphan.event_index = 1; transaction.world.smart_contract_state.insert( repair_event_key(2), encode_repair_state(&orphan, "orphan repair event")?, ); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&orphan_event.view()), Err(QueryExecutionFail::Conversion(_)) )); let orphan_task = committed_repair_fixture("REP-CORRUPT-TASK", [0x64; 32], |_, transaction| { let mut orphan = read_repair_persisted_event(transaction.world(), 1)? .expect("initial repair event exists"); orphan.event.ticket_id = "REP-MISSING-TASK".to_owned(); transaction.world.smart_contract_state.insert( repair_event_key(1), encode_repair_state(&orphan, "orphan-task repair event")?, ); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&orphan_task.view()), Err(QueryExecutionFail::Conversion(_)) )); let missing_middle = committed_repair_fixture("REP-CORRUPT-GAP", [0x65; 32], |report, transaction| { ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 1, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "gap-claim".to_owned(), }), ) .execute(&alice(), transaction)?; ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Renew(SorafsRepairRenewV1 { lease_generation: 1, lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "gap-renew".to_owned(), }), ) .execute(&alice(), transaction)?; transaction .world .smart_contract_state .remove(repair_event_key(2)); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&missing_middle.view()), Err(QueryExecutionFail::Conversion(_)) )); let nonfinalized = committed_repair_fixture("REP-CORRUPT-HEIGHT", [0x66; 32], |_, transaction| { let mut event = read_repair_persisted_event(transaction.world(), 1)? .expect("initial repair event exists"); event.target_block_height = 2; let mut head = read_repair_event_journal_head(transaction.world())? .expect("repair event head exists"); head.last_target_block_height = 2; transaction.world.smart_contract_state.insert( repair_event_key(1), encode_repair_state(&event, "non-finalized repair event")?, ); transaction.world.smart_contract_state.insert( repair_event_journal_head_key().clone(), encode_repair_state(&head, "non-finalized repair event head")?, ); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairEvents::new(None, None, 10).execute(&nonfinalized.view()), Err(QueryExecutionFail::Conversion(_)) )); });
 
-        let replacement = ProviderIngestCompletionAuthorityV1::new(
-            alice(),
-            ProviderIngestCompletionSignerPolicyV1 {
-                policy_id: [0xB1; 32],
-                revision: 1,
-                predecessor_digest: None,
-                policy_digest: [0xB2; 32],
-            },
-        );
-        SetProviderIngestCompletionAuthority::new(
-            provider,
-            Some(revision_two),
-            replacement.clone(),
-        )
-        .execute(&alice(), &mut stx)
-        .expect("canonical replacement policy identity starts at revision one");
-        assert_eq!(
-            stx.world
-                .provider_ingest_completion_authorities
-                .get(&provider),
-            Some(&replacement)
-        );
-        let error = RevokeProviderIngestCompletionAuthority::new(provider, replacement.clone())
-            .execute(&bob(), &mut stx)
-            .expect_err("a non-owner must not revoke the governed owner's signer policy");
-        assert!(matches!(
-            error,
-            InstructionExecutionError::InvalidParameter(
-                InvalidParameterError::SmartContract(message)
-            ) if message.contains("exact governed provider owner")
-        ));
-        RevokeProviderIngestCompletionAuthority::new(provider, replacement)
-            .execute(&alice(), &mut stx)
-            .expect("the exact governed owner may revoke its signer policy");
-        assert!(
-            stx.world
-                .provider_ingest_completion_authorities
-                .get(&provider)
-                .is_none()
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0158, "repair_query_resource_and_encoded_budget_guards_fail_closed", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "ff82f4c6b684c1a703de3da5449405bb1c4112d181d4da83e48e89975f82618d", "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", 0 => { let oversized_record = committed_repair_fixture("REP-BUDGET-STATE", [0x67; 32], |_, transaction| { transaction.world.smart_contract_state.insert( repair_source_key([0x67; 32]), vec![0xFF; REPAIR_STATE_MAX_BYTES_V1 + 1], ); Ok(()) }); sorafs_isi_exact_check!(bool => matches!( FindSorafsRepairTasks::new(None, None, 1).execute(&oversized_record.view()), Err(QueryExecutionFail::Conversion(_)) )); let mut inspected_records = 3usize; sorafs_isi_exact_check!(bool => charge_repair_query_inspected_records( &mut inspected_records, 1, 3, "adversarial sparse repair projection", ) .is_err()); let mut state_read_bytes = REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1; sorafs_isi_exact_check!(bool => charge_repair_query_state_bytes( &mut state_read_bytes, 1, REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1, "adversarial repair projection", ) .is_err()); let state = committed_repair_fixture("REP-BUDGET-PAGE", [0x68; 32], |_, _| Ok(())); let view = state.view(); let finalized_task = FindSorafsRepairTask::new("REP-BUDGET-PAGE".to_owned(), None) .execute(&view) .expect("query repair budget fixture task"); let mut oversized_task = finalized_task.task; oversized_task.canonical_report = vec![0xA5; REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1 + 1]; let oversized_task_page = RepairLedgerTaskPageV1 { finalized_cursor: finalized_task.finalized_cursor, tasks: vec![oversized_task], has_more: false, next_after_task_id: None, }; sorafs_isi_exact_check!(bool => ensure_repair_query_encoded_budget( &oversized_task_page, REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1, "adversarial repair task page", ) .is_err()); let event_page = FindSorafsRepairEvents::new(Some(finalized_task.finalized_cursor), None, 1) .execute(&view) .expect("query repair budget fixture event"); let event = event_page .events .into_iter() .next() .expect("repair budget fixture has one event"); let mut oversized_event = event; oversized_event.event.ticket_id = "x".repeat(REPAIR_QUERY_MAX_EVENT_PAGE_BYTES_V1 + 1); let oversized_event_page = RepairFinalizedEventPageV1 { finalized_cursor: finalized_task.finalized_cursor, events: vec![oversized_event], has_more: false, next_after: None, }; sorafs_isi_exact_check!(bool => ensure_repair_query_encoded_budget( &oversized_event_page, REPAIR_QUERY_MAX_EVENT_PAGE_BYTES_V1, "adversarial repair event page", ) .is_err()); });
 
-    #[test]
-    fn sorafs_provider_owner_query_resolves_binding() {
-        use crate::smartcontracts::ValidSingularQuery;
-        let mut state = make_state();
-        let provider = ProviderId::new([0xA4; 32]);
-        state.world.provider_owners.insert(provider, alice());
-
-        let query = iroha_data_model::query::sorafs::prelude::FindSorafsProviderOwner {
-            provider_id: provider,
-        };
-        let result = query.execute(&state.view()).expect("query resolves owner");
-
-        assert_eq!(result, alice());
-    }
-
-    #[test]
-    fn pin_manifest_query_is_finalized_cursor_bound_and_authoritative() {
-        use crate::smartcontracts::ValidSingularQuery;
-        let mut state = make_state();
-        let digest = default_digest();
-        let record = PinManifestRecord::new(
-            digest,
-            default_root_cid(),
-            default_chunker(),
-            default_chunk_digest(),
-            por_root_for_manifest(digest),
-            default_content_length(),
-            default_policy(),
-            alice(),
-            5,
-            None,
-            None,
-            Metadata::default(),
-        );
-        state.world.pin_manifests.insert(digest, record.clone());
-        state.world.smart_contract_state.insert(
-            pin_global_usage_key().clone(),
-            encode_pin_accounting_state(
-                &PinResourceUsage {
-                    manifest_count: 1,
-                    content_bytes: record.content_length,
-                },
-                "query fixture global usage",
-            )
-            .expect("encode query fixture usage"),
-        );
-        state
-            .world
-            .smart_contract_state
-            .insert(pin_status_index_key(&record.status, &digest), Vec::new());
-        let header = block_header();
-        let block_hash = iroha_crypto::HashOf::new(&header);
-        let block_hash_bytes = *block_hash.as_ref();
-        state.push_block_hash_for_testing(block_hash);
-
-        let result = FindSorafsPinManifest::new(digest, None)
-            .execute(&state.view())
-            .expect("finalized pin-manifest query");
-        assert_eq!(result.manifest, record);
-        assert_eq!(result.finalized_cursor.height, 1);
-        assert_eq!(result.finalized_cursor.block_hash, block_hash_bytes);
-
-        let page = FindSorafsPinManifests::new(
-            None,
-            Some(PinStatusKindV1::Pending),
-            None,
-            1,
-            PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1,
-        )
-        .execute(&state.view())
-        .expect("bounded finalized pin-manifest page");
-        assert_eq!(page.finalized_cursor, result.finalized_cursor);
-        assert_eq!(page.charged_usage.manifest_count, 1);
-        assert_eq!(page.manifests, vec![PinManifestSummaryV1::from(&record)]);
-        assert!(!page.has_more);
-        assert_eq!(page.next_after_digest, None);
-
-        let exhausted = FindSorafsPinManifests::new(
-            Some(result.finalized_cursor),
-            Some(PinStatusKindV1::Pending),
-            Some(digest),
-            1,
-            PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1,
-        )
-        .execute(&state.view())
-        .expect("exclusive cursor exhausts the one-record page");
-        assert!(exhausted.manifests.is_empty());
-        assert!(!exhausted.has_more);
-
-        let stale = PinManifestFinalizedCursorV1 {
-            height: 1,
-            block_hash: [0xED; 32],
-        };
-        assert_eq!(
-            FindSorafsPinManifest::new(digest, Some(stale)).execute(&state.view()),
-            Err(QueryExecutionFail::Expired)
-        );
-        assert_eq!(
-            FindSorafsPinManifests::new(
-                Some(stale),
-                None,
-                None,
-                1,
-                PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1,
-            )
-            .execute(&state.view()),
-            Err(QueryExecutionFail::Expired)
-        );
-        assert_eq!(
-            FindSorafsPinManifest::new(ManifestDigest::new([0xEF; 32]), None)
-                .execute(&state.view()),
-            Err(QueryExecutionFail::Find(FindError::SorafsPinManifest(
-                ManifestDigest::new([0xEF; 32])
-            )))
-        );
-    }
-
-    #[test]
-    fn pin_manifest_page_enforces_byte_ceiling_and_authenticated_status_index() {
-        use crate::smartcontracts::ValidSingularQuery;
-
-        const RECORD_COUNT: u64 = 24;
-        let mut state = make_state();
-        let mut first_digest = None;
-        for ordinal in 1..=RECORD_COUNT {
-            let digest = ManifestDigest::new([u8::try_from(ordinal).expect("small ordinal"); 32]);
-            first_digest.get_or_insert(digest);
-            let record = PinManifestRecord::new(
-                digest,
-                default_root_cid(),
-                default_chunker(),
-                default_chunk_digest(),
-                por_root_for_manifest(digest),
-                default_content_length(),
-                default_policy(),
-                alice(),
-                5,
-                None,
-                None,
-                Metadata::default(),
-            );
-            state.world.pin_manifests.insert(digest, record.clone());
-            state
-                .world
-                .smart_contract_state
-                .insert(pin_status_index_key(&record.status, &digest), Vec::new());
-        }
-        state.world.smart_contract_state.insert(
-            pin_global_usage_key().clone(),
-            encode_pin_accounting_state(
-                &PinResourceUsage {
-                    manifest_count: RECORD_COUNT,
-                    content_bytes: default_content_length()
-                        .checked_mul(RECORD_COUNT)
-                        .expect("fixture usage fits u64"),
-                },
-                "byte-ceiling query fixture global usage",
-            )
-            .expect("encode byte-ceiling query fixture usage"),
-        );
-        let block_hash = iroha_crypto::HashOf::new(&block_header());
-        state.push_block_hash_for_testing(block_hash);
-
-        let page = FindSorafsPinManifests::new(
-            None,
-            Some(PinStatusKindV1::Pending),
-            None,
-            u32::try_from(RECORD_COUNT).expect("fixture count fits u32"),
-            PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1,
-        )
-        .execute(&state.view())
-        .expect("byte-bounded finalized page");
-        assert!(
-            page.has_more,
-            "the minimum byte ceiling must truncate this fixture"
-        );
-        assert!(
-            !page.manifests.is_empty(),
-            "the minimum byte ceiling fits one row"
-        );
-        assert!(
-            page.manifests.len() < usize::try_from(RECORD_COUNT).expect("fixture count fits usize")
-        );
-        assert_eq!(
-            page.next_after_digest,
-            page.manifests.last().map(|entry| entry.digest)
-        );
-        assert!(
-            norito::encode_canonical(&page)
-                .expect("encode byte-bounded page")
-                .len()
-                <= usize::try_from(PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1)
-                    .expect("page byte limit fits usize")
-        );
-
-        let cursor = page
-            .next_after_digest
-            .expect("truncated page carries an exclusive cursor");
-        let next_page = FindSorafsPinManifests::new(
-            Some(page.finalized_cursor),
-            Some(PinStatusKindV1::Pending),
-            Some(cursor),
-            u32::try_from(RECORD_COUNT).expect("fixture count fits u32"),
-            PIN_MANIFEST_QUERY_MAX_PAGE_BYTES_V1,
-        )
-        .execute(&state.view())
-        .expect("exclusive cursor continues from the next digest");
-        assert!(
-            next_page
-                .manifests
-                .first()
-                .is_some_and(|entry| entry.digest > cursor)
-        );
-
-        let first_digest = first_digest.expect("fixture contains records");
-        state.world.smart_contract_state.insert(
-            pin_status_index_key(&PinStatus::Pending, &first_digest),
-            vec![1],
-        );
-        assert!(matches!(
-            FindSorafsPinManifests::new(
-                None,
-                Some(PinStatusKindV1::Pending),
-                None,
-                1,
-                PIN_MANIFEST_QUERY_MIN_PAGE_BYTES_V1,
-            )
-            .execute(&state.view()),
-            Err(QueryExecutionFail::Conversion(message))
-                if message.contains("status-index marker is not empty")
-        ));
-    }
-
-    #[test]
-    fn repair_report_payload_boundary_is_shared_and_rejection_is_atomic() {
-        let mut state = make_state();
-        let provider = ProviderId::new([0xC7; 32]);
-        let authority = alice();
-        let source_identity = [0xC8; 32];
-        grant_repair_operator(&mut state, &authority, provider);
-        let report = repair_report(
-            "REP-PAYLOAD-BOUNDARY",
-            provider,
-            [0xC9; 32],
-            &authority,
-            2_000,
-        );
-        let (largest_accepted, first_rejected) = repair_report_payloads_at_ledger_boundary(&report);
-
-        decode_repair_payload::<RepairReportV1>(&largest_accepted, "repair report")
-            .expect("largest in-bound canonical report passes the native decoder");
-        let decode_error =
-            decode_repair_payload::<RepairReportV1>(&first_rejected, "repair report")
-                .expect_err("first out-of-bound canonical report fails the native decoder");
-        let decode_message = smart_contract_error_message(&decode_error);
-        assert!(
-            decode_message.contains("payload length"),
-            "unexpected boundary decode error: {decode_error:?}"
-        );
-
-        let error = transact_repair(&mut state, 1, 2_000_000, |transaction| {
-            SubmitSorafsRepairTask::new(source_identity, first_rejected.clone())
-                .execute(&authority, transaction)
-        })
-        .expect_err("oversized canonical report must not mutate repair state");
-        let error_message = smart_contract_error_message(&error);
-        assert!(
-            error_message.contains("payload length"),
-            "unexpected oversized report error: {error:?}"
-        );
-        {
-            let view = state.view();
-            let world = view.world();
-            assert!(
-                read_repair_status(world)
-                    .expect("read repair status")
-                    .is_none()
-            );
-            assert!(
-                read_repair_source_binding(world, source_identity)
-                    .expect("read repair source binding")
-                    .is_none()
-            );
-            assert!(
-                read_repair_task(world, &report.ticket_id.0)
-                    .expect("read repair task")
-                    .is_none()
-            );
-            assert!(
-                read_repair_event_journal_head(world)
-                    .expect("read repair event journal")
-                    .is_none()
-            );
-        }
-
-        transact_repair(&mut state, 1, 2_000_000, |transaction| {
-            SubmitSorafsRepairTask::new(source_identity, largest_accepted.clone())
-                .execute(&authority, transaction)
-        })
-        .expect("largest in-bound canonical report commits");
-        let view = state.view();
-        let world = view.world();
-        let status = read_repair_status(world)
-            .expect("read committed repair status")
-            .expect("repair status exists");
-        assert_eq!(status.tasks, 1);
-        let task = read_repair_task(world, &report.ticket_id.0)
-            .expect("read committed repair task")
-            .expect("repair task exists");
-        assert_eq!(task.canonical_report, largest_accepted);
-        assert_eq!(
-            read_repair_source_binding(world, source_identity)
-                .expect("read committed source binding")
-                .expect("source binding exists")
-                .task_id,
-            task.task_id
-        );
-        assert_eq!(
-            read_repair_event_journal_head(world)
-                .expect("read committed repair journal")
-                .expect("repair journal exists")
-                .last_sequence,
-            1
-        );
-    }
-
-    #[test]
-    fn repair_ledger_prevents_split_brain_and_duplicate_terminal_outcomes() {
-        let mut state = make_state();
-        let provider = ProviderId::new([0xD1; 32]);
-        grant_repair_operator(&mut state, &alice(), provider);
-        grant_repair_operator(&mut state, &bob(), provider);
-        let report = repair_report("REP-CHAIN-1", provider, [0xD2; 32], &alice(), 2_000);
-        let report_payload = to_bytes(&report).expect("encode repair report");
-        let source_identity = [0xD3; 32];
-        let first_header = repair_block_header(1, 2_000_000);
-        let first_hash = iroha_crypto::HashOf::new(&first_header);
-        let first_hash_bytes = *first_hash.as_ref();
-
-        {
-            let mut block = state.block(first_header.clone());
-            let mut transaction = block.transaction();
-            SubmitSorafsRepairTask::new(source_identity, report_payload.clone())
-                .execute(&alice(), &mut transaction)
-                .expect("submit repair task");
-            SubmitSorafsRepairTask::new(source_identity, report_payload.clone())
-                .execute(&alice(), &mut transaction)
-                .expect("exact source replay is idempotent");
-
-            let conflicting_report =
-                repair_report("REP-CHAIN-CONFLICT", provider, [0xD2; 32], &alice(), 2_000);
-            let conflict = SubmitSorafsRepairTask::new(
-                source_identity,
-                to_bytes(&conflicting_report).expect("encode conflicting report"),
-            )
-            .execute(&alice(), &mut transaction)
-            .expect_err("source identity cannot bind a different report");
-            assert!(smart_contract_error_message(&conflict).contains("different canonical report"));
-
-            ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                1,
-                SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                    idempotency_key: "claim-alice".to_owned(),
-                }),
-            )
-            .execute(&alice(), &mut transaction)
-            .expect("first worker claims task");
-            let competing_claim = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                    idempotency_key: "claim-bob-early".to_owned(),
-                }),
-            )
-            .execute(&bob(), &mut transaction)
-            .expect_err("second worker cannot claim an unexpired lease");
-            assert!(smart_contract_error_message(&competing_claim).contains("lease is held"));
-
-            transaction.apply();
-            block.commit().expect("commit first repair block");
-        }
-        state.push_block_hash_for_testing(first_hash);
-
-        let second_header = repair_block_header(2, 2_001_000);
-        let second_hash = iroha_crypto::HashOf::new(&second_header);
-        let second_hash_bytes = *second_hash.as_ref();
-        {
-            let mut block = state.block(second_header.clone());
-            let mut transaction = block.transaction();
-            ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                    idempotency_key: "claim-bob-expired".to_owned(),
-                }),
-            )
-            .execute(&bob(), &mut transaction)
-            .expect("expired lease can be reclaimed exactly once");
-
-            let stale_terminal = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                3,
-                SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
-                    lease_generation: 1,
-                    evidence_digest: [0xD4; 32],
-                    idempotency_key: "complete-stale".to_owned(),
-                }),
-            )
-            .execute(&alice(), &mut transaction)
-            .expect_err("old lease owner cannot finalize after reclaim");
-            let stale_terminal_message = smart_contract_error_message(&stale_terminal);
-            assert!(
-                stale_terminal_message.contains("different account")
-                    || stale_terminal_message.contains("generation mismatch")
-            );
-
-            let completion = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                3,
-                SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
-                    lease_generation: 2,
-                    evidence_digest: [0xD5; 32],
-                    idempotency_key: "complete-bob".to_owned(),
-                }),
-            );
-            completion
-                .clone()
-                .execute(&bob(), &mut transaction)
-                .expect("current lease owner completes task");
-            completion
-                .execute(&bob(), &mut transaction)
-                .expect("exact terminal replay is idempotent");
-
-            let reused_key = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                3,
-                SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
-                    lease_generation: 2,
-                    failure_digest: [0xD6; 32],
-                    idempotency_key: "complete-bob".to_owned(),
-                }),
-            )
-            .execute(&bob(), &mut transaction)
-            .expect_err("same idempotency key cannot authorize a different terminal");
-            assert!(smart_contract_error_message(&reused_key).contains("different action"));
-
-            let second_terminal = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                4,
-                SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
-                    lease_generation: 2,
-                    failure_digest: [0xD7; 32],
-                    idempotency_key: "fail-after-complete".to_owned(),
-                }),
-            )
-            .execute(&bob(), &mut transaction)
-            .expect_err("a task has exactly one terminal outcome");
-            assert!(smart_contract_error_message(&second_terminal).contains("terminal outcome"));
-
-            transaction.apply();
-            block.commit().expect("commit second repair block");
-        }
-        state.push_block_hash_for_testing(second_hash);
-
-        let view = state.view();
-        let task = FindSorafsRepairTask::new(report.ticket_id.0.clone(), None)
-            .execute(&view)
-            .expect("typed finalized task query");
-        assert_eq!(task.task.revision, 4);
-        assert!(matches!(
-            task.task.terminal_outcome,
-            Some(RepairLedgerTerminalOutcomeV1 {
-                kind: RepairLedgerTerminalKindV1::Completed(_),
-                lease_generation: 2,
-                ..
-            })
-        ));
-        assert_eq!(task.finalized_cursor.height, 2);
-        assert_eq!(task.finalized_cursor.block_hash, second_hash_bytes);
-        let status = FindSorafsRepairStatus::new(Some(task.finalized_cursor))
-            .execute(&view)
-            .expect("typed finalized status query");
-        assert_eq!(status.status.tasks, 1);
-        assert_eq!(status.status.terminal_outcomes, 1);
-        assert_eq!(status.status.completed, 1);
-        assert_eq!(status.status.leased_tasks, 0);
-
-        let first_event_page = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 2)
-            .execute(&view)
-            .expect("first finalized repair event page");
-        assert_eq!(first_event_page.events.len(), 2);
-        assert!(first_event_page.has_more);
-        assert_eq!(
-            first_event_page
-                .events
-                .iter()
-                .map(|event| (event.sequence, event.block_height, event.event_index))
-                .collect::<Vec<_>>(),
-            vec![(1, 1, 0), (2, 1, 1)]
-        );
-        assert!(
-            first_event_page
-                .events
-                .iter()
-                .all(|event| event.block_hash == first_hash_bytes)
-        );
-        let event_cursor = first_event_page
-            .next_after
-            .expect("first event page has continuation cursor");
-        assert_eq!(
-            event_cursor,
-            first_event_page
-                .events
-                .last()
-                .expect("first event page is non-empty")
-                .cursor()
-        );
-        let second_event_page =
-            FindSorafsRepairEvents::new(Some(task.finalized_cursor), Some(event_cursor), 2)
-                .execute(&view)
-                .expect("second finalized repair event page");
-        assert_eq!(second_event_page.events.len(), 2);
-        assert!(!second_event_page.has_more);
-        assert_eq!(
-            second_event_page
-                .events
-                .iter()
-                .map(|event| (event.sequence, event.block_height, event.event_index))
-                .collect::<Vec<_>>(),
-            vec![(3, 2, 0), (4, 2, 1)]
-        );
-        assert!(
-            second_event_page
-                .events
-                .iter()
-                .all(|event| event.block_hash == second_hash_bytes)
-        );
-        assert_eq!(
-            second_event_page.events[1].event.kind,
-            SorafsRepairLedgerEventKind::Completed
-        );
-
-        let task_page = FindSorafsRepairTasks::new(Some(task.finalized_cursor), None, 1)
-            .execute(&view)
-            .expect("bounded repair task page");
-        assert_eq!(task_page.tasks, vec![task.task.clone()]);
-        assert!(!task_page.has_more);
-
-        let mut stale_anchor = task.finalized_cursor;
-        stale_anchor.height = 1;
-        assert_eq!(
-            FindSorafsRepairStatus::new(Some(stale_anchor)).execute(&view),
-            Err(QueryExecutionFail::Expired)
-        );
-        let mut tampered_event_cursor = event_cursor;
-        tampered_event_cursor.block_hash[0] ^= 0xFF;
-        assert_eq!(
-            FindSorafsRepairEvents::new(
-                Some(task.finalized_cursor),
-                Some(tampered_event_cursor),
-                1,
-            )
-            .execute(&view),
-            Err(QueryExecutionFail::Expired)
-        );
-        for limit in [0, REPAIR_QUERY_MAX_ITEMS_V1 + 1] {
-            assert!(matches!(
-                FindSorafsRepairTasks::new(None, None, limit).execute(&view),
-                Err(QueryExecutionFail::Conversion(_))
-            ));
-            assert!(matches!(
-                FindSorafsRepairEvents::new(None, None, limit).execute(&view),
-                Err(QueryExecutionFail::Conversion(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn repair_status_and_task_queries_prove_a_clean_empty_ledger() {
-        let mut state = make_state();
-        transact_repair(&mut state, 1, 1_000, |_| Ok(())).expect("commit empty finalized block");
-        let view = state.view();
-
-        let status = FindSorafsRepairStatus::new(None)
-            .execute(&view)
-            .expect("clean repair ledger status");
-        assert_eq!(status.status, RepairLedgerStatusV1::default());
-        let page = FindSorafsRepairTasks::new(Some(status.finalized_cursor), None, 10)
-            .execute(&view)
-            .expect("clean empty repair task page");
-        assert_eq!(page.finalized_cursor, status.finalized_cursor);
-        assert!(page.tasks.is_empty());
-        assert!(!page.has_more);
-        assert_eq!(page.next_after_task_id, None);
-    }
-
-    #[test]
-    fn absent_repair_status_rejects_every_orphaned_namespace() {
-        let orphan_keys = [
-            repair_task_key("REP-ORPHAN-TASK"),
-            repair_source_key([0x91; 32]),
-            repair_event_key(1),
-            repair_event_journal_head_key().clone(),
-        ];
-        for (index, orphan_key) in orphan_keys.into_iter().enumerate() {
-            let mut state = make_state();
-            transact_repair(
-                &mut state,
-                1,
-                2_000 + u64::try_from(index).expect("index fits u64"),
-                |transaction| {
-                    transaction
-                        .world
-                        .smart_contract_state
-                        .insert(orphan_key, vec![0xFF]);
-                    Ok(())
-                },
-            )
-            .expect("commit orphaned repair state");
-            let view = state.view();
-            assert!(matches!(
-                FindSorafsRepairStatus::new(None).execute(&view),
-                Err(QueryExecutionFail::Conversion(_))
-            ));
-            assert!(matches!(
-                FindSorafsRepairTasks::new(None, None, 10).execute(&view),
-                Err(QueryExecutionFail::Conversion(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn revoked_lease_owner_cannot_mutate_and_authorized_worker_reclaims_immediately() {
-        let mut state = make_state();
-        let provider = ProviderId::new([0xB1; 32]);
-        grant_repair_operator(&mut state, &alice(), provider);
-        grant_repair_operator(&mut state, &bob(), provider);
-        let report = repair_report("REP-REVOKE-1", provider, [0xB2; 32], &alice(), 7_000);
-        let report_payload = to_bytes(&report).expect("encode revoked-worker repair report");
-        let claim = ApplySorafsRepairTaskAction::new(
-            report.ticket_id.0.clone(),
-            1,
-            SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                idempotency_key: "claim-before-revocation".to_owned(),
-            }),
-        );
-        transact_repair(&mut state, 1, 7_000_000, |transaction| {
-            SubmitSorafsRepairTask::new([0xB3; 32], report_payload)
-                .execute(&alice(), transaction)?;
-            claim.clone().execute(&alice(), transaction)
-        })
-        .expect("commit initial repair lease");
-
-        revoke_repair_operator(&mut state, &alice(), provider);
-        transact_repair(&mut state, 2, 7_000_500, |transaction| {
-            claim
-                .execute(&alice(), transaction)
-                .expect("exact pre-revocation claim replay remains a no-op");
-
-            let revoked_renewal = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Renew(SorafsRepairRenewV1 {
-                    lease_generation: 1,
-                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                    idempotency_key: "revoked-renewal".to_owned(),
-                }),
-            )
-            .execute(&alice(), transaction)
-            .expect_err("revoked lease owner cannot renew");
-            assert!(
-                smart_contract_error_message(&revoked_renewal).contains("current provider-scoped")
-            );
-
-            let revoked_terminal = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
-                    lease_generation: 1,
-                    evidence_digest: [0xB4; 32],
-                    idempotency_key: "revoked-completion".to_owned(),
-                }),
-            )
-            .execute(&alice(), transaction)
-            .expect_err("revoked lease owner cannot commit a terminal outcome");
-            assert!(
-                smart_contract_error_message(&revoked_terminal).contains("current provider-scoped")
-            );
-            let revoked_slash = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Escalate(SorafsRepairEscalateV1 {
-                    lease_generation: 1,
-                    slash_proposal_payload: vec![0xFF],
-                    idempotency_key: "revoked-escalation".to_owned(),
-                }),
-            )
-            .execute(&alice(), transaction)
-            .expect_err("revoked lease owner cannot commit a slash proposal");
-            assert!(
-                smart_contract_error_message(&revoked_slash).contains("current provider-scoped")
-            );
-
-            ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                2,
-                SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                    idempotency_key: "authorized-reclaim".to_owned(),
-                }),
-            )
-            .execute(&bob(), transaction)
-            .expect("authorized worker reclaims revoked owner's unexpired lease");
-
-            let revoked_after_reclaim = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                3,
-                SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
-                    lease_generation: 1,
-                    failure_digest: [0xB5; 32],
-                    idempotency_key: "revoked-failure".to_owned(),
-                }),
-            )
-            .execute(&alice(), transaction)
-            .expect_err("revoked former owner cannot race the replacement");
-            assert!(
-                smart_contract_error_message(&revoked_after_reclaim)
-                    .contains("current provider-scoped")
-            );
-
-            let completion = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                3,
-                SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
-                    lease_generation: 2,
-                    evidence_digest: [0xB6; 32],
-                    idempotency_key: "replacement-completion".to_owned(),
-                }),
-            );
-            completion
-                .clone()
-                .execute(&bob(), transaction)
-                .expect("replacement commits the single terminal outcome");
-            completion
-                .execute(&bob(), transaction)
-                .expect("replacement terminal replay is idempotent");
-            let duplicate_terminal = ApplySorafsRepairTaskAction::new(
-                report.ticket_id.0.clone(),
-                4,
-                SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
-                    lease_generation: 2,
-                    failure_digest: [0xB7; 32],
-                    idempotency_key: "replacement-second-terminal".to_owned(),
-                }),
-            )
-            .execute(&bob(), transaction)
-            .expect_err("replacement cannot commit a second terminal outcome");
-            assert!(smart_contract_error_message(&duplicate_terminal).contains("terminal outcome"));
-            Ok(())
-        })
-        .expect("commit permission-revocation takeover");
-
-        let view = state.view();
-        let task = FindSorafsRepairTask::new(report.ticket_id.0, None)
-            .execute(&view)
-            .expect("query revoked-worker repair task");
-        assert_eq!(task.task.revision, 4);
-        assert!(matches!(
-            task.task.terminal_outcome,
-            Some(RepairLedgerTerminalOutcomeV1 {
-                kind: RepairLedgerTerminalKindV1::Completed(_),
-                lease_generation: 2,
-                ref finalized_by,
-                ..
-            }) if finalized_by == &bob()
-        ));
-        let events = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 10)
-            .execute(&view)
-            .expect("query permission-revocation event journal");
-        assert_eq!(
-            events
-                .events
-                .iter()
-                .map(|event| (event.event.kind, event.event.authority.clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (SorafsRepairLedgerEventKind::TaskSubmitted, alice()),
-                (SorafsRepairLedgerEventKind::LeaseClaimed, alice()),
-                (SorafsRepairLedgerEventKind::LeaseClaimed, bob()),
-                (SorafsRepairLedgerEventKind::Completed, bob()),
-            ],
-            "replays and rejected revoked-worker mutations must not create journal events"
-        );
-    }
-
-    #[test]
-    fn repair_task_pages_are_deterministic_and_exclusive() {
-        let mut state = make_state();
-        let provider = ProviderId::new([0xC1; 32]);
-        grant_repair_operator(&mut state, &alice(), provider);
-        let fixtures = [
-            ("REP-PAGE-1", [0x31; 32], [0x41; 32]),
-            ("REP-PAGE-2", [0x32; 32], [0x42; 32]),
-            ("REP-PAGE-3", [0x33; 32], [0x43; 32]),
-        ];
-        transact_repair(&mut state, 1, 5_000_000, |transaction| {
-            for (ticket_id, source_identity, manifest_digest) in fixtures {
-                let report = repair_report(ticket_id, provider, manifest_digest, &alice(), 5_000);
-                SubmitSorafsRepairTask::new(
-                    source_identity,
-                    to_bytes(&report).expect("encode paginated repair report"),
-                )
-                .execute(&alice(), transaction)?;
-            }
-            Ok(())
-        })
-        .expect("commit paginated repair tasks");
-
-        let view = state.view();
-        let first = FindSorafsRepairTasks::new(None, None, 1)
-            .execute(&view)
-            .expect("first repair task page");
-        let anchor = first.finalized_cursor;
-        let mut page = first;
-        let mut tasks = Vec::new();
-        loop {
-            let expected_after = page.tasks.last().map(|task| task.task_id);
-            let next_after = page.next_after_task_id;
-            tasks.extend(page.tasks);
-            let Some(after) = next_after else {
-                assert!(!page.has_more);
-                break;
-            };
-            assert!(page.has_more);
-            assert_eq!(Some(after), expected_after);
-            page = FindSorafsRepairTasks::new(Some(anchor), Some(after), 1)
-                .execute(&view)
-                .expect("continued repair task page");
-            assert_eq!(page.finalized_cursor, anchor);
-        }
-        assert_eq!(tasks.len(), fixtures.len());
-        assert!(
-            tasks
-                .windows(2)
-                .all(|pair| pair[0].task_id < pair[1].task_id),
-            "repair task pages must follow immutable task-id order"
-        );
-        let expected = fixtures
-            .into_iter()
-            .map(|(_, source_identity, _)| sorafs_repair_task_id_v1(source_identity))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            tasks
-                .iter()
-                .map(|task| task.task_id)
-                .collect::<BTreeSet<_>>(),
-            expected
-        );
-        let events = FindSorafsRepairEvents::new(Some(anchor), None, 10)
-            .execute(&view)
-            .expect("query task-submission events");
-        assert_eq!(events.events.len(), fixtures.len());
-        assert!(
-            events
-                .events
-                .iter()
-                .all(|event| event.event.kind == SorafsRepairLedgerEventKind::TaskSubmitted)
-        );
-    }
-
-    #[test]
-    fn repair_task_byte_budget_returns_stable_continuation_cursor() {
-        const TASK_COUNT: usize = 300;
-        const EVIDENCE_PADDING_BYTES: usize = 30 * 1024;
-
-        let mut state = make_state();
-        let provider = ProviderId::new([0xC2; 32]);
-        grant_repair_operator(&mut state, &alice(), provider);
-        let evidence_json = format!(r#"{{"padding":"{}"}}"#, "x".repeat(EVIDENCE_PADDING_BYTES));
-        transact_repair(&mut state, 1, 6_000_000, |transaction| {
-            for index in 0..TASK_COUNT {
-                let sequence = u16::try_from(index + 1).expect("bounded repair fixture sequence");
-                let mut source_identity = [0u8; 32];
-                source_identity[..2].copy_from_slice(&sequence.to_be_bytes());
-                let mut manifest_digest = [0xC3; 32];
-                manifest_digest[..2].copy_from_slice(&sequence.to_be_bytes());
-                let mut report = repair_report(
-                    &format!("REP-BYTE-{sequence:03}"),
-                    provider,
-                    manifest_digest,
-                    &alice(),
-                    6_000,
-                );
-                report.evidence.evidence_json = Some(evidence_json.clone());
-                let report_payload = to_bytes(&report).expect("encode large repair report");
-                assert!(
-                    report_payload.len() <= REPAIR_LEDGER_MAX_CANONICAL_PAYLOAD_BYTES_V1,
-                    "large repair fixture must remain an admissible bounded payload"
-                );
-                SubmitSorafsRepairTask::new(source_identity, report_payload)
-                    .execute(&alice(), transaction)?;
-            }
-            Ok(())
-        })
-        .expect("commit large repair task index");
-
-        let view = state.view();
-        let first = FindSorafsRepairTasks::new(None, None, REPAIR_QUERY_MAX_ITEMS_V1)
-            .execute(&view)
-            .expect("query byte-bounded repair task page");
-        assert!(first.has_more);
-        assert!(first.tasks.len() < TASK_COUNT);
-        let after = first
-            .next_after_task_id
-            .expect("byte-bounded task page has continuation cursor");
-        assert_eq!(
-            after,
-            first
-                .tasks
-                .last()
-                .expect("byte-bounded task page is non-empty")
-                .task_id
-        );
-        let second = FindSorafsRepairTasks::new(
-            Some(first.finalized_cursor),
-            Some(after),
-            REPAIR_QUERY_MAX_ITEMS_V1,
-        )
-        .execute(&view)
-        .expect("continue byte-bounded repair task page");
-        assert!(!second.has_more);
-        assert_eq!(second.finalized_cursor, first.finalized_cursor);
-        let mut task_ids = first
-            .tasks
-            .iter()
-            .map(|task| task.task_id)
-            .collect::<Vec<_>>();
-        task_ids.extend(second.tasks.iter().map(|task| task.task_id));
-        assert_eq!(task_ids.len(), TASK_COUNT);
-        assert!(
-            task_ids.windows(2).all(|pair| pair[0] < pair[1]),
-            "byte-budget continuation must preserve strict task-id order"
-        );
-    }
-
-    #[test]
-    fn repair_committed_event_queries_fail_closed_on_corrupt_journals() {
-        let missing_head =
-            committed_repair_fixture("REP-CORRUPT-HEAD", [0x61; 32], |_, transaction| {
-                transaction
-                    .world
-                    .smart_contract_state
-                    .remove(repair_event_journal_head_key().clone());
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&missing_head.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let malformed_event =
-            committed_repair_fixture("REP-CORRUPT-BYTES", [0x62; 32], |_, transaction| {
-                transaction
-                    .world
-                    .smart_contract_state
-                    .insert(repair_event_key(1), vec![0xFF; 16]);
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&malformed_event.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let orphan_event =
-            committed_repair_fixture("REP-CORRUPT-ORPHAN", [0x63; 32], |_, transaction| {
-                let mut orphan = read_repair_persisted_event(transaction.world(), 1)?
-                    .expect("initial repair event exists");
-                orphan.sequence = 2;
-                orphan.event_index = 1;
-                transaction.world.smart_contract_state.insert(
-                    repair_event_key(2),
-                    encode_repair_state(&orphan, "orphan repair event")?,
-                );
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&orphan_event.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let orphan_task =
-            committed_repair_fixture("REP-CORRUPT-TASK", [0x64; 32], |_, transaction| {
-                let mut orphan = read_repair_persisted_event(transaction.world(), 1)?
-                    .expect("initial repair event exists");
-                orphan.event.ticket_id = "REP-MISSING-TASK".to_owned();
-                transaction.world.smart_contract_state.insert(
-                    repair_event_key(1),
-                    encode_repair_state(&orphan, "orphan-task repair event")?,
-                );
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&orphan_task.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let missing_middle =
-            committed_repair_fixture("REP-CORRUPT-GAP", [0x65; 32], |report, transaction| {
-                ApplySorafsRepairTaskAction::new(
-                    report.ticket_id.0.clone(),
-                    1,
-                    SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                        lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                        idempotency_key: "gap-claim".to_owned(),
-                    }),
-                )
-                .execute(&alice(), transaction)?;
-                ApplySorafsRepairTaskAction::new(
-                    report.ticket_id.0.clone(),
-                    2,
-                    SorafsRepairTaskActionV1::Renew(SorafsRepairRenewV1 {
-                        lease_generation: 1,
-                        lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                        idempotency_key: "gap-renew".to_owned(),
-                    }),
-                )
-                .execute(&alice(), transaction)?;
-                transaction
-                    .world
-                    .smart_contract_state
-                    .remove(repair_event_key(2));
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&missing_middle.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let nonfinalized =
-            committed_repair_fixture("REP-CORRUPT-HEIGHT", [0x66; 32], |_, transaction| {
-                let mut event = read_repair_persisted_event(transaction.world(), 1)?
-                    .expect("initial repair event exists");
-                event.target_block_height = 2;
-                let mut head = read_repair_event_journal_head(transaction.world())?
-                    .expect("repair event head exists");
-                head.last_target_block_height = 2;
-                transaction.world.smart_contract_state.insert(
-                    repair_event_key(1),
-                    encode_repair_state(&event, "non-finalized repair event")?,
-                );
-                transaction.world.smart_contract_state.insert(
-                    repair_event_journal_head_key().clone(),
-                    encode_repair_state(&head, "non-finalized repair event head")?,
-                );
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairEvents::new(None, None, 10).execute(&nonfinalized.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-    }
-
-    #[test]
-    fn repair_query_resource_and_encoded_budget_guards_fail_closed() {
-        let oversized_record =
-            committed_repair_fixture("REP-BUDGET-STATE", [0x67; 32], |_, transaction| {
-                transaction.world.smart_contract_state.insert(
-                    repair_source_key([0x67; 32]),
-                    vec![0xFF; REPAIR_STATE_MAX_BYTES_V1 + 1],
-                );
-                Ok(())
-            });
-        assert!(matches!(
-            FindSorafsRepairTasks::new(None, None, 1).execute(&oversized_record.view()),
-            Err(QueryExecutionFail::Conversion(_))
-        ));
-
-        let mut inspected_records = 3usize;
-        assert!(
-            charge_repair_query_inspected_records(
-                &mut inspected_records,
-                1,
-                3,
-                "adversarial sparse repair projection",
-            )
-            .is_err()
-        );
-        let mut state_read_bytes = REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1;
-        assert!(
-            charge_repair_query_state_bytes(
-                &mut state_read_bytes,
-                1,
-                REPAIR_QUERY_MAX_EVENT_STATE_READ_BYTES_V1,
-                "adversarial repair projection",
-            )
-            .is_err()
-        );
-
-        let state = committed_repair_fixture("REP-BUDGET-PAGE", [0x68; 32], |_, _| Ok(()));
-        let view = state.view();
-        let finalized_task = FindSorafsRepairTask::new("REP-BUDGET-PAGE".to_owned(), None)
-            .execute(&view)
-            .expect("query repair budget fixture task");
-        let mut oversized_task = finalized_task.task;
-        oversized_task.canonical_report = vec![0xA5; REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1 + 1];
-        let oversized_task_page = RepairLedgerTaskPageV1 {
-            finalized_cursor: finalized_task.finalized_cursor,
-            tasks: vec![oversized_task],
-            has_more: false,
-            next_after_task_id: None,
-        };
-        assert!(
-            ensure_repair_query_encoded_budget(
-                &oversized_task_page,
-                REPAIR_QUERY_MAX_TASK_PAGE_BYTES_V1,
-                "adversarial repair task page",
-            )
-            .is_err()
-        );
-
-        let event_page =
-            FindSorafsRepairEvents::new(Some(finalized_task.finalized_cursor), None, 1)
-                .execute(&view)
-                .expect("query repair budget fixture event");
-        let event = event_page
-            .events
-            .into_iter()
-            .next()
-            .expect("repair budget fixture has one event");
-        let mut oversized_event = event;
-        oversized_event.event.ticket_id = "x".repeat(REPAIR_QUERY_MAX_EVENT_PAGE_BYTES_V1 + 1);
-        let oversized_event_page = RepairFinalizedEventPageV1 {
-            finalized_cursor: finalized_task.finalized_cursor,
-            events: vec![oversized_event],
-            has_more: false,
-            next_after: None,
-        };
-        assert!(
-            ensure_repair_query_encoded_budget(
-                &oversized_event_page,
-                REPAIR_QUERY_MAX_EVENT_PAGE_BYTES_V1,
-                "adversarial repair event page",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn repair_escalation_and_provider_appeal_are_atomic_and_idempotent() {
-        let mut state = make_state();
-        let provider = ProviderId::new([0xE1; 32]);
-        grant_repair_operator(&mut state, &alice(), provider);
-        state.world.provider_owners.insert(provider, bob());
-        let report = repair_report("REP-SLASH-1", provider, [0xE2; 32], &alice(), 3_000);
-        let header = repair_block_header(1, 3_000_000);
-        let block_hash = iroha_crypto::HashOf::new(&header);
-        let mut block = state.block(header);
-        let mut transaction = block.transaction();
-
-        SubmitSorafsRepairTask::new([0xE3; 32], to_bytes(&report).expect("encode repair report"))
-            .execute(&alice(), &mut transaction)
-            .expect("submit repair task");
-        ApplySorafsRepairTaskAction::new(
-            report.ticket_id.0.clone(),
-            1,
-            SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
-                lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
-                idempotency_key: "claim-slash".to_owned(),
-            }),
-        )
-        .execute(&alice(), &mut transaction)
-        .expect("claim repair task");
-        let slash = RepairSlashProposalV1 {
-            version: REPAIR_SLASH_PROPOSAL_VERSION_V1,
-            ticket_id: report.ticket_id.clone(),
-            provider_id: *provider.as_bytes(),
-            manifest_digest: report.evidence.manifest_digest,
-            auditor_account: report.auditor_account.clone(),
-            proposed_penalty: "0.000001".parse().expect("valid XOR quantity"),
-            submitted_at_unix: report.submitted_at_unix,
-            rationale: "repair SLA failed".to_owned(),
-            approval: None,
-        };
-        ApplySorafsRepairTaskAction::new(
-            report.ticket_id.0.clone(),
-            2,
-            SorafsRepairTaskActionV1::Escalate(SorafsRepairEscalateV1 {
-                lease_generation: 1,
-                slash_proposal_payload: to_bytes(&slash).expect("encode slash proposal"),
-                idempotency_key: "escalate-1".to_owned(),
-            }),
-        )
-        .execute(&alice(), &mut transaction)
-        .expect("slash proposal and terminal escalation commit atomically");
-
-        let appeal = SubmitSorafsRepairAppeal::new(
-            report.ticket_id.0.clone(),
-            3,
-            [0xE4; 32],
-            "provider counter-evidence".to_owned(),
-            "appeal-1".to_owned(),
-        );
-        appeal
-            .clone()
-            .execute(&bob(), &mut transaction)
-            .expect("provider owner appeals committed slash");
-        appeal
-            .execute(&bob(), &mut transaction)
-            .expect("exact appeal replay is idempotent");
-
-        let conflicting_replay = SubmitSorafsRepairAppeal::new(
-            report.ticket_id.0.clone(),
-            3,
-            [0xE5; 32],
-            "different evidence".to_owned(),
-            "appeal-1".to_owned(),
-        )
-        .execute(&bob(), &mut transaction)
-        .expect_err("appeal idempotency key cannot be rebound");
-        assert!(smart_contract_error_message(&conflicting_replay).contains("different action"));
-        let duplicate_appeal = SubmitSorafsRepairAppeal::new(
-            report.ticket_id.0.clone(),
-            4,
-            [0xE6; 32],
-            "second appeal".to_owned(),
-            "appeal-2".to_owned(),
-        )
-        .execute(&bob(), &mut transaction)
-        .expect_err("slash proposal permits only one appeal");
-        assert!(smart_contract_error_message(&duplicate_appeal).contains("single appeal"));
-
-        transaction.apply();
-        block.commit().expect("commit repair escalation block");
-        state.push_block_hash_for_testing(block_hash);
-
-        let view = state.view();
-        let task = FindSorafsRepairTask::new(report.ticket_id.0, None)
-            .execute(&view)
-            .expect("typed finalized task query");
-        assert!(task.task.slash.is_some());
-        assert!(task.task.appeal.is_some());
-        assert!(matches!(
-            task.task.terminal_outcome,
-            Some(RepairLedgerTerminalOutcomeV1 {
-                kind: RepairLedgerTerminalKindV1::Escalated(_),
-                ..
-            })
-        ));
-        let status = FindSorafsRepairStatus::new(Some(task.finalized_cursor))
-            .execute(&view)
-            .expect("typed finalized status query");
-        assert_eq!(status.status.escalated, 1);
-        assert_eq!(status.status.slash_proposals, 1);
-        assert_eq!(status.status.appeals, 1);
-        let events = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 10)
-            .execute(&view)
-            .expect("query escalation event journal");
-        assert_eq!(events.events.len(), 4, "exact replays emit no journal rows");
-        assert_eq!(
-            events
-                .events
-                .iter()
-                .map(|event| event.event.kind)
-                .collect::<Vec<_>>(),
-            vec![
-                SorafsRepairLedgerEventKind::TaskSubmitted,
-                SorafsRepairLedgerEventKind::LeaseClaimed,
-                SorafsRepairLedgerEventKind::Escalated,
-                SorafsRepairLedgerEventKind::Appealed,
-            ]
-        );
-    }
+    core_sorafs_logical_case!(#[test] sync core_sorafs_case_0159, "repair_escalation_and_provider_appeal_are_atomic_and_idempotent", "sorafs.rs", "fa446a9ff7394384b520fde70a97a552048f4bdb9a7a1b1d763c14ab091d3bd3", "5c22da127759a62c3caa24ab1bbc208a3200065f4e442d0acda72845f7bc2359", "a586787c0868fa6cf45fff01b64f9eb444909d289ece3a1f47c38ca1e95a0d86", 8 => { let mut state = make_state(); let provider = ProviderId::new([0xE1; 32]); grant_repair_operator(&mut state, &alice(), provider); state.world.provider_owners.insert(provider, bob()); let report = repair_report("REP-SLASH-1", provider, [0xE2; 32], &alice(), 3_000); let header = repair_block_header(1, 3_000_000); let block_hash = iroha_crypto::HashOf::new(&header); let mut block = state.block(header); let mut transaction = block.transaction(); SubmitSorafsRepairTask::new([0xE3; 32], to_bytes(&report).expect("encode repair report")) .execute(&alice(), &mut transaction) .expect("submit repair task"); ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 1, SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 { lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1, idempotency_key: "claim-slash".to_owned(), }), ) .execute(&alice(), &mut transaction) .expect("claim repair task"); let slash = RepairSlashProposalV1 { version: REPAIR_SLASH_PROPOSAL_VERSION_V1, ticket_id: report.ticket_id.clone(), provider_id: *provider.as_bytes(), manifest_digest: report.evidence.manifest_digest, auditor_account: report.auditor_account.clone(), proposed_penalty: "0.000001".parse().expect("valid XOR quantity"), submitted_at_unix: report.submitted_at_unix, rationale: "repair SLA failed".to_owned(), approval: None, }; ApplySorafsRepairTaskAction::new( report.ticket_id.0.clone(), 2, SorafsRepairTaskActionV1::Escalate(SorafsRepairEscalateV1 { lease_generation: 1, slash_proposal_payload: to_bytes(&slash).expect("encode slash proposal"), idempotency_key: "escalate-1".to_owned(), }), ) .execute(&alice(), &mut transaction) .expect("slash proposal and terminal escalation commit atomically"); let appeal = SubmitSorafsRepairAppeal::new( report.ticket_id.0.clone(), 3, [0xE4; 32], "provider counter-evidence".to_owned(), "appeal-1".to_owned(), ); appeal .clone() .execute(&bob(), &mut transaction) .expect("provider owner appeals committed slash"); appeal .execute(&bob(), &mut transaction) .expect("exact appeal replay is idempotent"); let conflicting_replay = SubmitSorafsRepairAppeal::new( report.ticket_id.0.clone(), 3, [0xE5; 32], "different evidence".to_owned(), "appeal-1".to_owned(), ) .execute(&bob(), &mut transaction) .expect_err("appeal idempotency key cannot be rebound"); assert!(smart_contract_error_message(&conflicting_replay).contains("different action")); let duplicate_appeal = SubmitSorafsRepairAppeal::new( report.ticket_id.0.clone(), 4, [0xE6; 32], "second appeal".to_owned(), "appeal-2".to_owned(), ) .execute(&bob(), &mut transaction) .expect_err("slash proposal permits only one appeal"); assert!(smart_contract_error_message(&duplicate_appeal).contains("single appeal")); transaction.apply(); block.commit().expect("commit repair escalation block"); state.push_block_hash_for_testing(block_hash); let view = state.view(); let task = FindSorafsRepairTask::new(report.ticket_id.0, None) .execute(&view) .expect("typed finalized task query"); assert!(task.task.slash.is_some()); assert!(task.task.appeal.is_some()); sorafs_isi_exact_check!(bool => matches!( task.task.terminal_outcome, Some(RepairLedgerTerminalOutcomeV1 { kind: RepairLedgerTerminalKindV1::Escalated(_), .. }) )); let status = FindSorafsRepairStatus::new(Some(task.finalized_cursor)) .execute(&view) .expect("typed finalized status query"); assert_eq!(status.status.escalated, 1); assert_eq!(status.status.slash_proposals, 1); assert_eq!(status.status.appeals, 1); let events = FindSorafsRepairEvents::new(Some(task.finalized_cursor), None, 10) .execute(&view) .expect("query escalation event journal"); assert_eq!(events.events.len(), 4, "exact replays emit no journal rows"); sorafs_isi_exact_check!(eq => events .events .iter() .map(|event| event.event.kind) .collect::<Vec<_>>(), vec![ SorafsRepairLedgerEventKind::TaskSubmitted, SorafsRepairLedgerEventKind::LeaseClaimed, SorafsRepairLedgerEventKind::Escalated, SorafsRepairLedgerEventKind::Appealed, ]); });
 }

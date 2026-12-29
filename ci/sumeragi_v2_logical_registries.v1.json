@@ -1,0 +1,512 @@
+{
+  "external_renames": {
+    "completed_exact_serve_episode_reopens_once_for_new_runtime_witness": "exact_serve_predecessor_admission_is_transient_and_barrier_bound",
+    "exact_serve_claim_waits_out_full_control_prefix_before_older_causal_admission": "exact_serve_admission_waits_out_full_control_prefix_before_older_causal_work",
+    "exact_serve_predecessor_episode_services_older_local_without_admitting_later_io": "exact_serve_predecessor_admission_services_older_local_without_admitting_later_io",
+    "late_passive_fetch_completion_issues_one_serve_predecessor_episode_and_steps": "late_passive_fetch_completion_opens_one_serve_predecessor_admission_and_steps",
+    "repeated_exact_serve_claims_close_all_older_sources_before_later_io": "repeated_exact_serve_admissions_close_all_older_sources_before_later_io"
+  },
+  "families": [
+    {
+      "column_sha256": {
+        "assertion_token_sha256": "99f3499173abd9d9b2c3f4d25766d06734dbe545bcab3718ab135eeb2b88d546",
+        "attribute_sha256": "11e61bf3f4b9ef66a7b6814ae8d69c339ab894a6a28eada5e90fc60da63502d8",
+        "body_token_sha256": "016b9405b0ff7863f33b3f5ed7d7a329bf2b48ca2951cf0226547659e4153166",
+        "candidate_body_token_sha256": "048aa4bc3ff0b8139800fbe0b292e52325072bd5366f495795afc31b87074a4b",
+        "candidate_target": "b67bbd76b3dcae854779ff5efac439808cbea2b3fa8e0f194c1b087c643127f6",
+        "classification": "bb97c07e7f0ed0c29464ae9279191d62fe5afc32eb7e5069cacb7d740d431557",
+        "opening_name": "c9628624f932aca73738c5fa62282113e3d61a6357ee3e0c46e55a0060c23787",
+        "source_path": "792b544879077b092acc05d301d3da0fed09384c9b6f150a8d4f549461fd2414"
+      },
+      "external_wrappers": 154,
+      "inventory": "crates/iroha_core/src/sumeragi/worker_logical_case_inventory.v1.tsv",
+      "inventory_bytes": 118554,
+      "inventory_sha256": "1d2d31bcfa56c86191ac54d04949bccde20309bba7f296c16992087cacae797a",
+      "logical_cases": 263,
+      "name": "worker",
+      "stable_cases": 109
+    },
+    {
+      "column_sha256": {
+        "assertion_token_sha256": "cd0502b0d0eeefc7c8474fcd147c55d57fcf3cb370df594d7c3b81a29e55d9a6",
+        "attribute_sha256": "89bc064de7b141e0ee4bc1b22ee3677581bccba8ed625f7808308ff422b6881d",
+        "body_token_sha256": "4a18769685b0fa250b8e3111741b52fd6aee83d6cca04a74c132751a2b2c0e2b",
+        "candidate_body_token_sha256": "f6b05133d1fe7509917eb2487405281977f6827e3f6767aeab0aed81ed4a9f87",
+        "candidate_target": "3a644a0b373dc8fb46b397575ede2668430e936c9278c5528e8d4240af178c0a",
+        "classification": "cbd7bcb3f8f71dba167aa6b672fee00ecbfa9489c462ab8b1e4d648d24ebcc32",
+        "opening_name": "3f209eb5600b464f8b8f1d2b12e51ab94e171d8a9a7216c46910ac94302f7c42",
+        "source_path": "f3928ab004d1788a250cac0b67a51274efa58f9928590fc9208bfa5d6a3d6108"
+      },
+      "external_wrappers": 90,
+      "inventory": "crates/iroha_core/src/sumeragi/runtime_logical_case_inventory.v1.tsv",
+      "inventory_bytes": 74143,
+      "inventory_sha256": "33aab8fa89cef6852109fa55547fb0336253c4253914fdb406ebf111bf38ee0a",
+      "logical_cases": 164,
+      "name": "runtime",
+      "stable_cases": 74
+    },
+    {
+      "column_sha256": {
+        "assertion_token_sha256": "bb33e9c8ba73167723bd78cfa5c91a84b92b378a1b66afc765967a1c3d0a2a4b",
+        "attribute_sha256": "c924b37bde7b366abe1742177fbbe0f674a8fa2c45d29327ffc284a44da2f335",
+        "body_token_sha256": "2e1bb133d3f1a2dee0afb04b4ffbaec4066d9ba450b5caad5574548e226a3fd6",
+        "candidate_body_token_sha256": "e1a5a9e769e9b69543498ca79af12c5eb244edee8fc96a0102445a7c3bf54114",
+        "candidate_target": "4d535ae319d0ec2c216085e252982113f1c62c8a2ea12fd32c784c8bfb4f2640",
+        "classification": "73162fc60f99e2519c9f6083d1affd85abe418610db362ba5e5ca37775f20fcf",
+        "opening_name": "84f0daab4467534b1349ac74e56dda08747b2d1ba428c34dfe090ed8d5186199",
+        "source_path": "0e719afce7b2d2f4e057f77c4ec01887d877616e2a3dd4f492394b6e945e3bbb"
+      },
+      "external_wrappers": 77,
+      "inventory": "crates/iroha_core/src/sumeragi/effects_logical_case_inventory.v1.tsv",
+      "inventory_bytes": 85067,
+      "inventory_sha256": "690b5b42eeffce7a82cab0da36854c0899b6709581e9fdebca625a410a60fd52",
+      "logical_cases": 191,
+      "name": "effects",
+      "stable_cases": 114
+    }
+  ],
+  "opening_revision": "live accepted state derived from 1db922ca891cf0f1ec8c8487b0975bc6a875c141",
+  "reviewed_postimage_provenance": {
+    "base_revision": "c2599ce52c4f66162bbebfb99961e04c63b10410",
+    "overlay_revision": "d248cbd127b0188282b761c85239a62c0c4c3d80",
+    "review_method": "preserve the c259 consolidation layout and apply the d248 semantic source delta",
+    "sources": [
+      {
+        "base_closing_sha256": "8e426b7f81e919e3adfd730eb88e7bbdbe2216121499c80046d651a969cb41ef",
+        "closing_sha256": "3bf0eadbdef88da4d3ebad97bd628b2e68e08fd7d7b5857e629c7f68a5f93e8d",
+        "overlay_opening_sha256": "3a7218521153eac953f002e7e9215c092f693101d217e771acd4fea6a0267dfe",
+        "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_equivocation_and_selected_serve_fixture.rs",
+        "semantic_delta": "replace predecessor-admission helpers with exact episode witness, claim, and finish helpers"
+      },
+      {
+        "base_closing_sha256": "b4e023c528ce068df688c6470a27a25ba14df45fb7553f053f8877cdda253fa9",
+        "closing_sha256": "a512258454aed5eebed75c4a546aeaf4c34d41aaa3bd4353ebcc88e9b888234a",
+        "overlay_opening_sha256": "a512258454aed5eebed75c4a546aeaf4c34d41aaa3bd4353ebcc88e9b888234a",
+        "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_nonzero_view_restart.rs",
+        "semantic_delta": "use the d248 live-clock activation API without the retired test permit argument"
+      },
+      {
+        "base_closing_sha256": "65c47cdfb4ef5f55a80970a06ddf987380013c6753eea7511d469d9c2484dd63",
+        "closing_sha256": "0017799251ff0e4919aea03aef34c4a36c73f53f14673c7d16b63030b4c0f094",
+        "overlay_opening_sha256": "8869209a8a964cca2c30ddc06edcaae21bc1569a7fa87b29f3d55d4195d3c62e",
+        "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_unsealed_01b_lifecycle_bounds.rs",
+        "semantic_delta": "name the exact Serve predecessor unit an episode in the reviewed assertion"
+      }
+    ]
+  },
+  "schema_version": 2,
+  "self_sha256_excluding_field": "9e5654f8523b7e8838d1239d64b9a7cbace33eed2fb89f54d10972e14403a48f",
+  "sources": [
+    {
+      "closing_lines": 2759,
+      "closing_sha256": "d07f1c6ae83e829581045a260677fa83cab09cfcaaffd8526b922bad1222fd6d",
+      "family": "worker",
+      "gross_deletion": 130,
+      "opening_lines": 2888,
+      "opening_sha256": "fdbcc73d2d6dbe68e0ffa683f9a6413043e58a7b5013df9c8f080ca4185b26e5",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_backpressure_cases.rs",
+      "replacement_lines": 1
+    },
+    {
+      "closing_lines": 1342,
+      "closing_sha256": "69edd8556d763e650a292543e979de97c41b7e7a8a78f2d193d358e4afec7f7b",
+      "family": "worker",
+      "gross_deletion": 66,
+      "opening_lines": 1407,
+      "opening_sha256": "0bad66535d74184e0576248ed79fd63754bc38f82c765126459bdcf5489a61ff",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_certified_serve_budget_cases.rs",
+      "replacement_lines": 1
+    },
+    {
+      "closing_lines": 877,
+      "closing_sha256": "3bf0eadbdef88da4d3ebad97bd628b2e68e08fd7d7b5857e629c7f68a5f93e8d",
+      "family": "worker",
+      "gross_deletion": 79,
+      "opening_lines": 954,
+      "opening_sha256": "3a7218521153eac953f002e7e9215c092f693101d217e771acd4fea6a0267dfe",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_equivocation_and_selected_serve_fixture.rs",
+      "replacement_lines": 2
+    },
+    {
+      "closing_lines": 328,
+      "closing_sha256": "7bb8112d74e6f32304da0ef5ca3c6a38d5a6864000531d4dc0ec6e86f0a7cd04",
+      "family": "worker",
+      "gross_deletion": 697,
+      "opening_lines": 1011,
+      "opening_sha256": "884f2be1a2022c160d8ce98295a47df640ae1c7a131209ca06a52363d56ca277",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_lifecycle_capacity_cases.rs",
+      "replacement_lines": 14
+    },
+    {
+      "closing_lines": 1444,
+      "closing_sha256": "ec34a4edfd2acaf126709248ecdb4825d314c8dee6ca9b10052b983131f5d53e",
+      "family": "worker",
+      "gross_deletion": 79,
+      "opening_lines": 1521,
+      "opening_sha256": "1abf12dd48acd5f75a6ca64d3ba9f328a9360af572b6da6814b4ae0639a4d7cd",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_00.rs",
+      "replacement_lines": 2
+    },
+    {
+      "closing_lines": 2082,
+      "closing_sha256": "86cd6d5748ddd6fe5d31fcdbce7be95e5df0cc30e573af727f8af8a8a1f7451c",
+      "family": "worker",
+      "gross_deletion": 583,
+      "opening_lines": 2652,
+      "opening_sha256": "ee167c4eadb759d9457f40abeafafd9dac456b43f412e8303098b2bb2d785ae2",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_01.rs",
+      "replacement_lines": 13
+    },
+    {
+      "closing_lines": 1189,
+      "closing_sha256": "377a13e6bc050865bc82331592681e722f9aa610475ed0f5a0346d4e73cd4aeb",
+      "family": "worker",
+      "gross_deletion": 1458,
+      "opening_lines": 2623,
+      "opening_sha256": "040c04fb163ce43656d971eb8b42f88c018584c7692c040cdd27e18eafb22172",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_02.rs",
+      "replacement_lines": 24
+    },
+    {
+      "closing_lines": 1448,
+      "closing_sha256": "5bc383316e700f1eb9763f2d95aa7271eddcca2894cf326332a07ef7dfa5450a",
+      "family": "worker",
+      "gross_deletion": 945,
+      "opening_lines": 2385,
+      "opening_sha256": "783d9a0d05df314025a11ae830ea424c40f4cc381702a128c1a92405d7a36e0c",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_03.rs",
+      "replacement_lines": 8
+    },
+    {
+      "closing_lines": 1113,
+      "closing_sha256": "63cdf478d64e22a83037306bda206e0823c7e042acc66e01d1c36ebc94c11c7f",
+      "family": "worker",
+      "gross_deletion": 1445,
+      "opening_lines": 2539,
+      "opening_sha256": "81bc60cb3d5a2853cecde61433258795df2544f66ffbc79a0bc932df18c03b8d",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_04.rs",
+      "replacement_lines": 19
+    },
+    {
+      "closing_lines": 1355,
+      "closing_sha256": "eada39bb4aa0de726c025b78b2650325655588ad28196abce3aee3a535b5f461",
+      "family": "worker",
+      "gross_deletion": 1016,
+      "opening_lines": 2350,
+      "opening_sha256": "df582dd66137b70b402e74e5f6208a20b92a0cca4b0e27b44eca54a19a91654a",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_main_05.rs",
+      "replacement_lines": 21
+    },
+    {
+      "closing_lines": 359,
+      "closing_sha256": "a512258454aed5eebed75c4a546aeaf4c34d41aaa3bd4353ebcc88e9b888234a",
+      "family": "worker",
+      "gross_deletion": 0,
+      "opening_lines": 359,
+      "opening_sha256": "a512258454aed5eebed75c4a546aeaf4c34d41aaa3bd4353ebcc88e9b888234a",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_nonzero_view_restart.rs",
+      "replacement_lines": 0
+    },
+    {
+      "closing_lines": 2287,
+      "closing_sha256": "c742bc186239447a039bc823aa2efd3bd654291811f7508538bb0194aa660217",
+      "family": "worker",
+      "gross_deletion": 0,
+      "opening_lines": 2287,
+      "opening_sha256": "c742bc186239447a039bc823aa2efd3bd654291811f7508538bb0194aa660217",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_reply_route_cases.rs",
+      "replacement_lines": 0
+    },
+    {
+      "closing_lines": 2346,
+      "closing_sha256": "4756497a5ce66a906a0b1e8195afe6e6978c55f88acb1ea7ca0ae0bbce131de6",
+      "family": "worker",
+      "gross_deletion": 0,
+      "opening_lines": 2346,
+      "opening_sha256": "4756497a5ce66a906a0b1e8195afe6e6978c55f88acb1ea7ca0ae0bbce131de6",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_serve_decision_restart_cases.rs",
+      "replacement_lines": 0
+    },
+    {
+      "closing_lines": 2386,
+      "closing_sha256": "3540c3f8e58dd787954ae296122717ad1510d1b4aec9fc63e9111de5f4945fd3",
+      "family": "worker",
+      "gross_deletion": 246,
+      "opening_lines": 2630,
+      "opening_sha256": "aaeeebba50f95dff140bda57b82be1c2379dc2e7c5330639e9cb0a02fe77b842",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_worker_serve_unsealed_cases.rs",
+      "replacement_lines": 2
+    },
+    {
+      "closing_lines": 23221,
+      "closing_sha256": "c71af63dbaff48c1ad8fa75af44691198e80d12e511eba8306d56c92a5cc99d5",
+      "family": "worker",
+      "gross_deletion": 0,
+      "opening_lines": 23207,
+      "opening_sha256": "341da0e11b8fc323c7c23beb971e6d32dbc0d64cef551eaf172e7c490b8bacf9",
+      "path": "crates/iroha_core/src/sumeragi/v2_worker.rs",
+      "replacement_lines": 14
+    },
+    {
+      "closing_lines": 793,
+      "closing_sha256": "bbf0ae24d887495eff0f6d916d489068b2c23ded86cbe9e0f8c809635bfef84a",
+      "family": "worker",
+      "gross_deletion": 77,
+      "opening_lines": 869,
+      "opening_sha256": "3cc464075a88605e981483d90ff4d41d5a81fb76e4efdd44bd13a480f7221e13",
+      "path": "crates/iroha_core/src/sumeragi/v2_worker/applied_height_handoff_tests.rs",
+      "replacement_lines": 1
+    },
+    {
+      "closing_lines": 712,
+      "closing_sha256": "cedb719fd6d2f41f9d5e369ed58272fa4e46f9f3bb0f3f985b3fcc6ecd92475a",
+      "family": "worker",
+      "gross_deletion": 0,
+      "opening_lines": 712,
+      "opening_sha256": "cedb719fd6d2f41f9d5e369ed58272fa4e46f9f3bb0f3f985b3fcc6ecd92475a",
+      "path": "crates/iroha_core/src/sumeragi/v2_worker/kura_replica_advert_refresh.rs",
+      "replacement_lines": 0
+    },
+    {
+      "closing_lines": 2,
+      "closing_sha256": "93e9d194489fd451ad80a82326fd6da782349a573600b677a4d9fbee9b0312e4",
+      "family": "worker",
+      "gross_deletion": 110,
+      "opening_lines": 111,
+      "opening_sha256": "8cdfdd6be678597db550b0a3a8828507239cdfa2c4214ac66a0aa700be39fb84",
+      "path": "crates/iroha_core/src/sumeragi/v2_worker/upstream_reply_route_test.rs",
+      "replacement_lines": 1
+    },
+    {
+      "closing_lines": 1556,
+      "closing_sha256": "1442c676645702c2947b818b66406c1cc540d89c6a3621ea20da29051e21ebee",
+      "family": "runtime",
+      "gross_deletion": 308,
+      "opening_lines": 1861,
+      "opening_sha256": "92e5966ba1072b145c34038345874e99d88934fa8b001eec205f326406830570",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_00.rs",
+      "replacement_lines": 3
+    },
+    {
+      "closing_lines": 1268,
+      "closing_sha256": "0e7cc7cb6f78c5ef58efa0435c15962d8830543cce3022cca9b7120360b99c64",
+      "family": "runtime",
+      "gross_deletion": 561,
+      "opening_lines": 1822,
+      "opening_sha256": "5697f6ab4aca1344234d788d66cbcc2a2b9a733c617ebc82d6e3f0373f8f28bd",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_01.rs",
+      "replacement_lines": 7
+    },
+    {
+      "closing_lines": 1123,
+      "closing_sha256": "477aa0f00d1df1faf3904883d731031a35a898cdccbe7a2b2afbcb9a606cb531",
+      "family": "runtime",
+      "gross_deletion": 742,
+      "opening_lines": 1849,
+      "opening_sha256": "784b1c91cba5a2d734173580ed85dc2839fb7631555ffc36b8a32d61aa4afa5b",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_02.rs",
+      "replacement_lines": 16
+    },
+    {
+      "closing_lines": 1308,
+      "closing_sha256": "bd560517818ef3421fdd80e2da2b21c51077c8286b628b57f1505d65ddbd9cef",
+      "family": "runtime",
+      "gross_deletion": 554,
+      "opening_lines": 1853,
+      "opening_sha256": "b024d716798cadaba86595171df8d478c58b39aab8b025d1d5a3f1ecfae3f4b2",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_03.rs",
+      "replacement_lines": 9
+    },
+    {
+      "closing_lines": 1525,
+      "closing_sha256": "2c9782921166a0b20b5cefb9bc99aca7ff73a69ae857148f204d28fe29448db9",
+      "family": "runtime",
+      "gross_deletion": 455,
+      "opening_lines": 1977,
+      "opening_sha256": "e0d5ec119fbdacc38c10e77ff0e1f52ec6b0b95659b8ed780c29e9880008e9fe",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_04.rs",
+      "replacement_lines": 3
+    },
+    {
+      "closing_lines": 1410,
+      "closing_sha256": "863e6bff37910963724a275521478b9505a77999e3cbe0ded4232426fccfa790",
+      "family": "runtime",
+      "gross_deletion": 414,
+      "opening_lines": 1820,
+      "opening_sha256": "a084644a826448192c9f09b50fb2a5649f8eef494c0927f5e96aeeb04728113e",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_05.rs",
+      "replacement_lines": 4
+    },
+    {
+      "closing_lines": 905,
+      "closing_sha256": "4f5d982ae7c9f6a2861d657a80c058d3ef4c4dd2bbf2ebe3f79ee22749cf89a6",
+      "family": "runtime",
+      "gross_deletion": 943,
+      "opening_lines": 1835,
+      "opening_sha256": "99c608112cfea44723aff6303951ea832c1f205407c790a8e02b9677e64d51fa",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_main_06.rs",
+      "replacement_lines": 13
+    },
+    {
+      "closing_lines": 985,
+      "closing_sha256": "0293e0ac7f95f0c0c4a7082ed6a8fa5a1a1764b33bf2ad24403c7c015fac8139",
+      "family": "runtime",
+      "gross_deletion": 805,
+      "opening_lines": 1784,
+      "opening_sha256": "b693d07a60672cf5912b54af5bec4d861c3e2dff9a62fdf428472251d65fa4fb",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_pending_binding_cases.rs",
+      "replacement_lines": 6
+    },
+    {
+      "closing_lines": 1132,
+      "closing_sha256": "0017799251ff0e4919aea03aef34c4a36c73f53f14673c7d16b63030b4c0f094",
+      "family": "runtime",
+      "gross_deletion": 458,
+      "opening_lines": 1582,
+      "opening_sha256": "8869209a8a964cca2c30ddc06edcaae21bc1569a7fa87b29f3d55d4195d3c62e",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_unsealed_01b_lifecycle_bounds.rs",
+      "replacement_lines": 8
+    },
+    {
+      "closing_lines": 1693,
+      "closing_sha256": "ddc5730337ae37da74714f4a0c6a2a6014aa368aaeb0eb70a66bbd3c6cc80da8",
+      "family": "runtime",
+      "gross_deletion": 514,
+      "opening_lines": 2202,
+      "opening_sha256": "c44f1f16b17721ee23269b0f70b2eb1caa092f637be920df52aae418b0d97bb2",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_runtime_unsealed_02_owner_retirement_and_fairness.rs",
+      "replacement_lines": 5
+    },
+    {
+      "closing_lines": 19609,
+      "closing_sha256": "62709206e470721b1447c12abbf22ea93db17bd76c61dc33f21a35e1d075c992",
+      "family": "runtime",
+      "gross_deletion": 0,
+      "opening_lines": 19595,
+      "opening_sha256": "184e5e513c4aab41d69cf783b3a41286bbe2ddab30a9337115ee13f330f895b8",
+      "path": "crates/iroha_core/src/sumeragi/v2_runtime.rs",
+      "replacement_lines": 14
+    },
+    {
+      "closing_lines": 140,
+      "closing_sha256": "081bd81e44b550babb626ccd1f884cb7e8cbef7f39219f0fa0af7fc4b6c059a3",
+      "family": "effects",
+      "gross_deletion": 710,
+      "opening_lines": 843,
+      "opening_sha256": "a501328c92ab3e588df8bd6299870819cc79ccd0bcefe18f2953b7f04fafdd13",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_01_view_churn_and_runtime_steps.rs",
+      "replacement_lines": 7
+    },
+    {
+      "closing_lines": 58,
+      "closing_sha256": "7aefc00d1b599bd10a38da84e96fdc0535f2218c1adf6d51796782fb2aa1816e",
+      "family": "effects",
+      "gross_deletion": 886,
+      "opening_lines": 920,
+      "opening_sha256": "f05bc7bb45ea82c7ba3a8d3d491dcc0f4a72293ffdfd849b5b12829e99015226",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_02_admission_handoffs.rs",
+      "replacement_lines": 24
+    },
+    {
+      "closing_lines": 303,
+      "closing_sha256": "5493c80e2d6f23256fd80b14ad2ada7850d05fc0f24d329671a44c59d1150d64",
+      "family": "effects",
+      "gross_deletion": 418,
+      "opening_lines": 718,
+      "opening_sha256": "28023caaa5dc0fdc780183fae397abb758b70028de946f1432c4b1cc3709a671",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_03_locked_body_and_sidecar.rs",
+      "replacement_lines": 3
+    },
+    {
+      "closing_lines": 1401,
+      "closing_sha256": "44824bc68e52c27fcb78a1cdb9cc8a71aeb5131cb92a94abb8f7449ac8112c17",
+      "family": "effects",
+      "gross_deletion": 1355,
+      "opening_lines": 2738,
+      "opening_sha256": "233021730653882618e777ad34ca8da5dd9035981647b05dad929105925212b7",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_kura_tip_replay.rs",
+      "replacement_lines": 18
+    },
+    {
+      "closing_lines": 157,
+      "closing_sha256": "d08130772265790c2e42e25dee4c73a4846f51e1780e3d9defdb6fbe0d9834f8",
+      "family": "effects",
+      "gross_deletion": 0,
+      "opening_lines": 157,
+      "opening_sha256": "d08130772265790c2e42e25dee4c73a4846f51e1780e3d9defdb6fbe0d9834f8",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_lifecycle_predecessor.rs",
+      "replacement_lines": 0
+    },
+    {
+      "closing_lines": 1981,
+      "closing_sha256": "1ff334fa8cb6041122cf644e9ff13afd223b37d22fe0d0888c2ce86010dccf9a",
+      "family": "effects",
+      "gross_deletion": 31,
+      "opening_lines": 2011,
+      "opening_sha256": "e2da8c07fb2efa0cf9276cb760131d699b2b0e14aca796c05fb575bf91ff849e",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_00.rs",
+      "replacement_lines": 1
+    },
+    {
+      "closing_lines": 1395,
+      "closing_sha256": "bb84fae898fe0640e48b764e46923635dc46cac9f6f9b6031fc839aa01aee1fc",
+      "family": "effects",
+      "gross_deletion": 499,
+      "opening_lines": 1890,
+      "opening_sha256": "ad92dc08ab8b8867b9fe745ba26ba4c882c252b8b30fc2a3f5ca24211f0b6561",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_01.rs",
+      "replacement_lines": 4
+    },
+    {
+      "closing_lines": 1280,
+      "closing_sha256": "631d2b5f1d211c3a9a4100a5c74f343bdb7d53203f29e5074b38ad751ccfc2e7",
+      "family": "effects",
+      "gross_deletion": 838,
+      "opening_lines": 2105,
+      "opening_sha256": "a02fc8d27ebe9b36aa77a203e6ee46f32724d887879e7b4bcc57353b117794a3",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_02.rs",
+      "replacement_lines": 13
+    },
+    {
+      "closing_lines": 847,
+      "closing_sha256": "0bf5f80483d29931df3264baa6e05397ffc25ee3e3c868f886b0e081d959fec7",
+      "family": "effects",
+      "gross_deletion": 1227,
+      "opening_lines": 2059,
+      "opening_sha256": "5ad9ece60d26bda24f59f21c8071637cb8bb9fbeacb380d69078f68056f66a46",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_03.rs",
+      "replacement_lines": 15
+    },
+    {
+      "closing_lines": 591,
+      "closing_sha256": "7a2b29edc6f0caea8599e11ad5f7348a486a52198814c02dc1f0545b53bceb48",
+      "family": "effects",
+      "gross_deletion": 1638,
+      "opening_lines": 2213,
+      "opening_sha256": "6a44593052bb7076982e4c0ff02fb950f7df5e53ba804ca001facfbbb61f5938",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_04.rs",
+      "replacement_lines": 16
+    },
+    {
+      "closing_lines": 1058,
+      "closing_sha256": "643c6297606a27f5f8b90d8c7a49076d52c8bac6a10e41ac76656ef5199cbfb7",
+      "family": "effects",
+      "gross_deletion": 1036,
+      "opening_lines": 2081,
+      "opening_sha256": "20fd668a563f004226bb883c154ede83ca9337b3f3ab2f22ecec8842be15f46f",
+      "path": "crates/iroha_core/src/sumeragi/tests/v2_effects_main_05.rs",
+      "replacement_lines": 13
+    },
+    {
+      "closing_lines": 13661,
+      "closing_sha256": "3c273ec7906187fce8d0d51afe80ba58f8ea1245d10718fe2990cbb37f924be4",
+      "family": "effects",
+      "gross_deletion": 0,
+      "opening_lines": 13647,
+      "opening_sha256": "1c5df7974f44e19128f3bceb1ead45fd109828dcf96a31ea5f7c1653263bbc5b",
+      "path": "crates/iroha_core/src/sumeragi/v2_effects.rs",
+      "replacement_lines": 14
+    }
+  ],
+  "upstream_replay_revision": "c2599ce52c4f66162bbebfb99961e04c63b10410"
+}

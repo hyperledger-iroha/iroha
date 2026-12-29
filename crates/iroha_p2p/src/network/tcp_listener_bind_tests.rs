@@ -7,14 +7,7 @@ async fn reusable_tcp_listener_binds_loopback() {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let listener = bind_reusable_tcp_listener(&[addr]).expect("reusable listener should bind");
 
-    assert_ne!(
-        listener
-            .local_addr()
-            .expect("listener has local addr")
-            .port(),
-        0,
-        "OS should assign an ephemeral port"
-    );
+    assertion_rows! { assert_ne!( listener .local_addr() .expect("listener has local addr") .port(), 0, "OS should assign an ephemeral port" ); }
 }
 
 #[tokio::test(flavor = "current_thread")]

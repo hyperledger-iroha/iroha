@@ -2170,7 +2170,19 @@ mod tests {
 
     use super::*;
 
+    const REPORT_CYCLE: PorReportIsoWeek = PorReportIsoWeek {
+        year: 2023,
+        week: 46,
+    };
+
     fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
+        canonical_temp_root_with_repeat(dir, None)
+    }
+
+    fn canonical_temp_root_with_repeat(
+        dir: &tempfile::TempDir,
+        _repeat_permission_context: Option<&str>,
+    ) -> PathBuf {
         let root = fs::canonicalize(dir.path()).expect("canonical temp root");
         #[cfg(unix)]
         {
@@ -2178,6 +2190,9 @@ mod tests {
 
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
                 .expect("private canonical temp root");
+            if let Some(context) = _repeat_permission_context {
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect(context);
+            }
         }
         root
     }
@@ -2203,6 +2218,24 @@ mod tests {
 
     fn auditor_keys() -> Vec<Vec<u8>> {
         vec![auditor_signing_key().verifying_key().to_bytes().to_vec()]
+    }
+
+    fn record_provider_proof(
+        coordinator: &PorCoordinator,
+        proof: &sorafs_manifest::por::PorProofV1,
+    ) -> Result<(), PorCoordinatorError> {
+        coordinator.record_proof(proof, &provider_key())
+    }
+
+    fn record_trusted_verdict(
+        coordinator: &PorCoordinator,
+        verdict: &AuditVerdictV1,
+    ) -> Result<PorCoordinatorVerdictOutcome, PorCoordinatorError> {
+        coordinator.record_verdict(verdict, &auditor_keys(), 1)
+    }
+
+    fn all_statuses(coordinator: &PorCoordinator) -> Vec<PorChallengeStatusV1> {
+        coordinator.query_statuses(&PorStatusFilter::default(), None, None)
     }
 
     fn resign_proof(proof: &mut sorafs_manifest::por::PorProofV1) {
@@ -2236,11 +2269,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn immutable_secure_publication_is_exactly_idempotent_and_conflict_safe() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private root"));
         let path = root.join("challenge.json");
         secure_atomic_write(&path, b"canonical-a", 1_024, false).expect("first publication");
         secure_atomic_write(&path, b"canonical-a", 1_024, false).expect("exact replay");
@@ -2262,11 +2292,10 @@ mod tests {
     #[cfg(all(unix, not(any(target_os = "espidf", target_os = "redox"))))]
     #[test]
     fn descriptor_relative_link_publication_is_exclusive_and_unlinks_source() {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private root"));
         let source = root.join(".publication.tmp");
         let destination = root.join("published.json");
         fs::write(&source, b"canonical").expect("write source");
@@ -2436,12 +2465,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_immutable_publication_has_one_canonical_winner() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const WORKERS: usize = 16;
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private root"));
         let path = StdArc::new(root.join("challenge.json"));
         let barrier = StdArc::new(Barrier::new(WORKERS));
         let results = std::thread::scope(|scope| {
@@ -2495,13 +2521,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_identical_immutable_publication_is_idempotent() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         const WORKERS: usize = 16;
         const CANONICAL: &[u8] = b"one-canonical-publication";
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private root"));
         let path = StdArc::new(root.join("challenge.json"));
         let barrier = StdArc::new(Barrier::new(WORKERS));
         let results = std::thread::scope(|scope| {
@@ -2542,8 +2565,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private root"));
         assert!(matches!(
             secure_atomic_write(&root.join("nested/../escape"), b"x", 8, true),
             Err(SecureFileError::UnsafePath(_))
@@ -2597,11 +2619,8 @@ mod tests {
     #[cfg(all(unix, feature = "app_api"))]
     #[tokio::test]
     async fn drand_high_water_commits_atomically_under_concurrency() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempdir().expect("temp dir");
-        let root = canonical_temp_root(&dir);
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private state root");
+        let root = canonical_temp_root_with_repeat(&dir, Some("private state root"));
         let state_path = root.join("drand-state.to");
         let provider = StdArc::new(drand_test_provider(state_path.clone()));
         let lower = VerifiedDrandBeacon {
@@ -3867,14 +3886,12 @@ mod tests {
                 _ => unreachable!(),
             }
             resign_proof(&mut forged);
-            assert!(coordinator.record_proof(&forged, &provider_key()).is_err());
-            let status = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
+            assert!(record_provider_proof(&coordinator, &forged).is_err());
+            let status = all_statuses(&coordinator);
             assert_eq!(status[0].proof_digest, None);
         }
 
-        coordinator
-            .record_proof(&proof, &provider_key())
-            .expect("valid proof retry");
+        record_provider_proof(&coordinator, &proof).expect("valid proof retry");
         let digest = proof.proof_digest();
         let valid = sample_verdict(&challenge, AuditOutcomeV1::Success, Some(digest));
         for mutation in 0..5 {
@@ -3898,20 +3915,16 @@ mod tests {
             assert_eq!(status[0].proof_digest, Some(digest));
         }
 
-        coordinator
-            .record_verdict(&valid, &auditor_keys(), 1)
-            .expect("valid verdict retry");
+        record_trusted_verdict(&coordinator, &valid).expect("valid verdict retry");
         assert_eq!(
-            coordinator
-                .record_verdict(&valid, &auditor_keys(), 1)
-                .expect("exact verdict replay"),
+            record_trusted_verdict(&coordinator, &valid).expect("exact verdict replay"),
             PorCoordinatorVerdictOutcome::Existing
         );
         let mut conflicting = valid.clone();
         conflicting.decided_at = conflicting.decided_at.saturating_add(1);
         resign_verdict(&mut conflicting);
         assert!(matches!(
-            coordinator.record_verdict(&conflicting, &auditor_keys(), 1),
+            record_trusted_verdict(&coordinator, &conflicting),
             Err(PorCoordinatorError::VerdictConflict { .. })
         ));
     }
@@ -3929,9 +3942,7 @@ mod tests {
                 sorafs_manifest::por::PorSignatureVerificationError::ProviderSignerMismatch
             ))
         ));
-        coordinator
-            .record_proof(&proof, &provider_key())
-            .expect("admitted provider proof");
+        record_provider_proof(&coordinator, &proof).expect("admitted provider proof");
 
         let verdict = sample_verdict(
             &challenge,
@@ -3955,9 +3966,7 @@ mod tests {
                 }
             ))
         ));
-        coordinator
-            .record_verdict(&verdict, &auditor_keys(), 1)
-            .expect("trusted auditor threshold");
+        record_trusted_verdict(&coordinator, &verdict).expect("trusted auditor threshold");
     }
 
     #[test]
@@ -3971,28 +3980,24 @@ mod tests {
         ));
 
         let proof = sample_proof(&challenge);
-        coordinator.record_proof(&proof, &provider_key()).unwrap();
+        record_provider_proof(&coordinator, &proof).unwrap();
         assert!(matches!(
-            coordinator.record_proof(&proof, &provider_key()),
+            record_provider_proof(&coordinator, &proof),
             Err(PorCoordinatorError::DuplicateProof { .. })
         ));
         coordinator.rollback_proof(&proof).unwrap();
-        let status = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
+        let status = all_statuses(&coordinator);
         assert_eq!(status[0].proof_digest, None);
 
-        coordinator.record_proof(&proof, &provider_key()).unwrap();
+        record_provider_proof(&coordinator, &proof).unwrap();
         let verdict = sample_verdict(
             &challenge,
             AuditOutcomeV1::Success,
             Some(proof.proof_digest()),
         );
-        coordinator
-            .record_verdict(&verdict, &auditor_keys(), 1)
-            .unwrap();
+        record_trusted_verdict(&coordinator, &verdict).unwrap();
         assert_eq!(
-            coordinator
-                .record_verdict(&verdict, &auditor_keys(), 1)
-                .expect("exact replay"),
+            record_trusted_verdict(&coordinator, &verdict).expect("exact replay"),
             PorCoordinatorVerdictOutcome::Existing
         );
         coordinator.rollback_verdict(&verdict).unwrap();
@@ -4037,7 +4042,7 @@ mod tests {
                 .count(),
             WORKERS - 1
         );
-        let statuses = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
+        let statuses = all_statuses(&coordinator);
         assert!(statuses[0].proof_digest.is_some());
     }
 
@@ -4058,11 +4063,7 @@ mod tests {
             coordinator.record_challenge(&challenge),
             Err(PorCoordinatorError::Persistence(_))
         ));
-        assert!(
-            coordinator
-                .query_statuses(&PorStatusFilter::default(), None, None)
-                .is_empty()
-        );
+        assert!(all_statuses(&coordinator).is_empty());
 
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o700)).unwrap();
         coordinator
@@ -4071,21 +4072,20 @@ mod tests {
         let proof = sample_proof(&challenge);
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(
-            coordinator.record_proof(&proof, &provider_key()),
+            record_provider_proof(&coordinator, &proof),
             Err(PorCoordinatorError::Persistence(_))
         ));
-        let status = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
+        let status = all_statuses(&coordinator);
         assert_eq!(status[0].proof_digest, None);
 
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o700)).unwrap();
-        coordinator
-            .record_proof(&proof, &provider_key())
+        record_provider_proof(&coordinator, &proof)
             .expect("proof succeeds after persistence recovery");
         let digest = proof.proof_digest();
         let verdict = sample_verdict(&challenge, AuditOutcomeV1::Success, Some(digest));
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(
-            coordinator.record_verdict(&verdict, &auditor_keys(), 1),
+            record_trusted_verdict(&coordinator, &verdict),
             Err(PorCoordinatorError::Persistence(_))
         ));
         let status = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
@@ -4094,8 +4094,7 @@ mod tests {
         assert_eq!(status[0].proof_digest, Some(digest));
 
         fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o700)).unwrap();
-        coordinator
-            .record_verdict(&verdict, &auditor_keys(), 1)
+        record_trusted_verdict(&coordinator, &verdict)
             .expect("verdict succeeds after persistence recovery");
     }
 
@@ -4107,11 +4106,8 @@ mod tests {
         challenge.deadline_at = challenge.issued_at + 600;
         coordinator.record_challenge(&challenge).expect("challenge");
         let verdict = sample_verdict(&challenge, AuditOutcomeV1::Failed, None);
-        coordinator
-            .record_verdict(&verdict, &auditor_keys(), 1)
-            .expect("verdict");
-        let status = coordinator
-            .query_statuses(&PorStatusFilter::default(), None, None)
+        record_trusted_verdict(&coordinator, &verdict).expect("verdict");
+        let status = all_statuses(&coordinator)
             .pop()
             .expect("failed challenge status");
         assert_eq!(
@@ -4124,10 +4120,7 @@ mod tests {
         assert_eq!(status.proof_digest, None);
         assert_eq!(status.verifier_latency_ms, None);
         status.validate().expect("canonical failed status");
-        let cycle = PorReportIsoWeek {
-            year: 2023,
-            week: 46,
-        };
+        let cycle = REPORT_CYCLE;
         let report = coordinator.weekly_report(cycle).expect("report");
         assert_eq!(report.challenges_total, 1);
         assert_eq!(report.challenges_failed, 1);
@@ -4152,12 +4145,7 @@ mod tests {
         challenge.deadline_at = u64::MAX;
         coordinator.record_challenge(&challenge).expect("challenge");
 
-        let report = coordinator
-            .weekly_report(PorReportIsoWeek {
-                year: 2023,
-                week: 46,
-            })
-            .expect("report");
+        let report = coordinator.weekly_report(REPORT_CYCLE).expect("report");
         assert_eq!(report.challenges_total, 0);
         assert!(report.top_offenders.is_empty());
     }
@@ -4207,9 +4195,7 @@ mod tests {
         let mut verdict = sample_verdict(&challenge, AuditOutcomeV1::Failed, None);
         verdict.decided_at = issued_at + 500;
         resign_verdict(&mut verdict);
-        coordinator
-            .record_verdict(&verdict, &auditor_keys(), 1)
-            .expect("verdict");
+        record_trusted_verdict(coordinator, &verdict).expect("verdict");
     }
 
     #[test]
@@ -4234,10 +4220,7 @@ mod tests {
             );
         }
 
-        let cycle = PorReportIsoWeek {
-            year: 2023,
-            week: 46,
-        };
+        let cycle = REPORT_CYCLE;
         let generated_at = 1_700_100_000;
         let first_report = first
             .weekly_report_at(cycle, generated_at)
@@ -4338,19 +4321,15 @@ mod tests {
             coordinator.record_challenge(&challenge).expect("challenge");
             let proof = sample_proof(&challenge);
             let proof_digest = proof.proof_digest();
-            coordinator
-                .record_proof(&proof, &provider_key())
-                .expect("proof");
+            record_provider_proof(&coordinator, &proof).expect("proof");
             let verdict = sample_verdict(&challenge, AuditOutcomeV1::Repaired, Some(proof_digest));
-            coordinator
-                .record_verdict(&verdict, &auditor_keys(), 1)
-                .expect("verdict");
+            record_trusted_verdict(&coordinator, &verdict).expect("verdict");
             expected_digest = proof_digest;
         }
 
         let coordinator =
             PorCoordinator::with_persistence(&snapshot_path).expect("reload coordinator");
-        let statuses = coordinator.query_statuses(&PorStatusFilter::default(), None, None);
+        let statuses = all_statuses(&coordinator);
         assert_eq!(statuses.len(), 1);
         let status = &statuses[0];
         assert_eq!(status.status, PorChallengeOutcome::Repaired);
@@ -4711,10 +4690,7 @@ mod tests {
     fn prepared_weekly_report_survives_restart_and_history_changes() {
         let dir = tempdir().expect("temp dir");
         let snapshot_path = canonical_temp_root(&dir).join("por_snapshot.to");
-        let cycle = PorReportIsoWeek {
-            year: 2023,
-            week: 46,
-        };
+        let cycle = REPORT_CYCLE;
 
         let prepared = {
             let coordinator =

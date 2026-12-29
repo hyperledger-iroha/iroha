@@ -26,65 +26,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_i18n::{Bundle, Language, Localizer};
-
-    struct TestContext {
-        output_format: CliOutputFormat,
-        printed: Vec<String>,
-        config: iroha::config::Config,
-        i18n: Localizer,
-    }
-
-    impl TestContext {
-        fn new(output_format: CliOutputFormat) -> Self {
-            Self {
-                output_format,
-                printed: Vec::new(),
-                config: crate::fallback_config(),
-                i18n: Localizer::new(Bundle::Cli, Language::English),
-            }
-        }
-    }
-
-    impl RunContext for TestContext {
-        fn config(&self) -> &iroha::config::Config {
-            &self.config
-        }
-
-        fn transaction_metadata(&self) -> Option<&iroha::data_model::metadata::Metadata> {
-            None
-        }
-
-        fn input_instructions(&self) -> bool {
-            false
-        }
-
-        fn output_instructions(&self) -> bool {
-            false
-        }
-
-        fn i18n(&self) -> &Localizer {
-            &self.i18n
-        }
-
-        fn output_format(&self) -> CliOutputFormat {
-            self.output_format
-        }
-
-        fn print_data<T>(&mut self, data: &T) -> eyre::Result<()>
-        where
-            T: JsonSerialize + ?Sized,
-        {
-            let rendered = norito::json::to_json_pretty(data)?;
-            self.printed.push(rendered);
-            Ok(())
-        }
-
-        fn println(&mut self, data: impl std::fmt::Display) -> eyre::Result<()> {
-            self.printed.push(data.to_string());
-            Ok(())
-        }
-    }
+    use crate::test_context::TestContext;
 
     #[test]
     fn print_with_optional_text_prefers_json_in_json_mode() {

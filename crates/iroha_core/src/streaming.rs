@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     error::Error as StdError,
     fmt, fs, io,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
@@ -67,6 +67,7 @@ use norito::{
     },
     to_bytes,
 };
+use soranet_pq::MlKemSuite;
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -649,6 +650,27 @@ const KAIGI_STREAM_SUBDIR: &str = "kaigi-stream";
 
 const SNAPSHOT_VERSION: u8 = 1;
 const SNAPSHOT_AAD: &[u8] = b"iroha.streaming.snapshot.v1";
+/// First-release ceiling across viewer and publisher entries in one snapshot.
+const SNAPSHOT_MAX_ENTRIES_V1: usize = 4_096;
+/// First-release ceiling for one canonical decrypted snapshot.
+const SNAPSHOT_MAX_PLAINTEXT_BYTES_V1: usize = 16 * 1024 * 1024;
+/// ChaCha20-Poly1305 easy envelopes prefix a 12-byte nonce and append a 16-byte tag.
+const SNAPSHOT_AEAD_OVERHEAD_BYTES_V1: usize = 12 + 16;
+/// First-release ceiling for one encrypted snapshot file.
+const SNAPSHOT_MAX_CIPHERTEXT_BYTES_V1: usize =
+    SNAPSHOT_MAX_PLAINTEXT_BYTES_V1 + SNAPSHOT_AEAD_OVERHEAD_BYTES_V1;
+/// A snapshot can retain at most one local and one remote key from the largest v1 ML-KEM suite.
+const SNAPSHOT_MAX_KEM_PUBLIC_KEY_BYTES_V1: usize = MlKemSuite::MlKem1024.public_key_len();
+/// Group content keys are fixed-width inputs to streaming CEK derivation.
+const SNAPSHOT_GROUP_CONTENT_KEY_BYTES_V1: usize = 32;
+/// Decode budget applied before Norito allocates any snapshot-owned sequence.
+const SNAPSHOT_DECODE_LIMITS_V1: norito_core::DecodeLimits = norito_core::DecodeLimits::new(
+    SNAPSHOT_MAX_ENTRIES_V1,
+    SNAPSHOT_MAX_PLAINTEXT_BYTES_V1,
+    SNAPSHOT_MAX_PLAINTEXT_BYTES_V1,
+    SNAPSHOT_MAX_PLAINTEXT_BYTES_V1 * 4,
+    32,
+);
 
 #[cfg(feature = "quic")]
 const FEATURE_PRIVACY_REQUIRED: u32 = 1 << 10;
@@ -983,6 +1005,14 @@ pub enum StreamingProcessError {
     /// No key material configured for this handle.
     #[error("streaming key material not configured")]
     MissingKeyMaterial,
+    /// A snapshot source or restore stream exceeded the first-release session ceiling.
+    #[error("streaming snapshot entry limit exceeded (attempted {attempted}, limit {limit})")]
+    SnapshotEntryLimitExceeded {
+        /// One-based entry count that crossed the ceiling.
+        attempted: usize,
+        /// Maximum entries accepted by snapshot version 1.
+        limit: usize,
+    },
 }
 
 /// Classification of audio/video sync violations.
@@ -1051,6 +1081,16 @@ pub enum StreamingSnapshotError {
     UnsupportedVersion {
         /// Version value encountered on disk.
         found: u8,
+    },
+    /// A snapshot resource exceeded its first-release protocol ceiling.
+    #[error("streaming snapshot {resource} exceeds limit (observed {observed}, limit {limit})")]
+    ResourceLimitExceeded {
+        /// Resource whose size crossed the ceiling.
+        resource: &'static str,
+        /// Observed byte or element count.
+        observed: u64,
+        /// Maximum byte or element count accepted by snapshot version 1.
+        limit: u64,
     },
     /// Session restoration failed due to handshake invariants.
     #[error(transparent)]
@@ -2645,6 +2685,13 @@ impl StreamingHandle {
             .map_err(|_| StreamingProcessError::StatePoisoned)?;
         for (peer, session) in guard.iter() {
             if let Some(snapshot) = session.snapshot_state() {
+                let attempted = entries.len().saturating_add(1);
+                if attempted > SNAPSHOT_MAX_ENTRIES_V1 {
+                    return Err(StreamingProcessError::SnapshotEntryLimitExceeded {
+                        attempted,
+                        limit: SNAPSHOT_MAX_ENTRIES_V1,
+                    });
+                }
                 entries.push(StreamingSnapshotEntry {
                     role,
                     peer: peer.clone(),
@@ -2748,12 +2795,24 @@ impl StreamingHandle {
             version: SNAPSHOT_VERSION,
             entries: snapshots,
         };
+        validate_snapshot_file_bounds(&file)?;
         let plaintext = norito_core::to_bytes(&file).map_err(StreamingSnapshotError::Codec)?;
+        ensure_snapshot_resource_limit(
+            "plaintext bytes",
+            plaintext.len(),
+            SNAPSHOT_MAX_PLAINTEXT_BYTES_V1,
+        )?;
         let encryptor = self
             .snapshot_encryptor
             .as_ref()
             .ok_or(StreamingSnapshotError::MissingEncryptionKey)?;
-        let bytes = encryptor.encrypt_easy(SNAPSHOT_AAD, &plaintext)?;
+        let mut bytes = Vec::new();
+        encryptor.encrypt_easy_into(SNAPSHOT_AAD, plaintext.as_slice(), &mut bytes)?;
+        ensure_snapshot_resource_limit(
+            "ciphertext bytes",
+            bytes.len(),
+            SNAPSHOT_MAX_CIPHERTEXT_BYTES_V1,
+        )?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2818,50 +2877,45 @@ impl StreamingHandle {
     ) -> Result<(), StreamingSnapshotError> {
         let path = path.as_ref();
         let tmp_path = snapshot_temp_path(path);
-        let tmp_bytes = read_snapshot_bytes(&tmp_path)?;
-        let main_bytes = read_snapshot_bytes(path)?;
-        if tmp_bytes.is_none() && main_bytes.is_none() {
-            return Ok(());
-        }
-        let encryptor = self
-            .snapshot_encryptor
-            .as_ref()
-            .ok_or(StreamingSnapshotError::MissingEncryptionKey)?;
         let mut tmp_error = None;
-        let mut selected = None;
-        let mut used_tmp = false;
 
-        if let Some(bytes) = tmp_bytes.as_deref() {
-            match decode_snapshot_bytes(bytes, encryptor) {
-                Ok(file) => {
-                    used_tmp = true;
-                    selected = Some(file);
-                }
-                Err(err) => {
-                    warn!(
-                        ?err,
-                        path = %tmp_path.display(),
-                        "streaming snapshot temp file is not usable"
-                    );
-                    tmp_error = Some(err);
+        match read_snapshot_bytes(&tmp_path) {
+            Ok(Some(bytes)) => {
+                let encryptor = self
+                    .snapshot_encryptor
+                    .as_ref()
+                    .ok_or(StreamingSnapshotError::MissingEncryptionKey)?;
+                match decode_snapshot_bytes(bytes, encryptor) {
+                    Ok(file) => {
+                        warn!(
+                            path = %tmp_path.display(),
+                            "streaming snapshot temp file detected; promoting"
+                        );
+                        promote_snapshot_temp(&tmp_path, path);
+                        self.restore_snapshots(file.entries)?;
+                        return Ok(());
+                    }
+                    Err(err) => tmp_error = Some(err),
                 }
             }
+            Ok(None) => {}
+            Err(err) => tmp_error = Some(err),
         }
 
-        if selected.is_none() {
-            if let Some(bytes) = main_bytes.as_deref() {
-                selected = Some(decode_snapshot_bytes(bytes, encryptor)?);
-            }
+        if let Some(err) = tmp_error.as_ref() {
+            warn!(
+                ?err,
+                path = %tmp_path.display(),
+                "streaming snapshot temp file is not usable"
+            );
         }
 
-        if let Some(file) = selected {
-            if used_tmp {
-                warn!(
-                    path = %tmp_path.display(),
-                    "streaming snapshot temp file detected; promoting"
-                );
-                promote_snapshot_temp(&tmp_path, path);
-            }
+        if let Some(bytes) = read_snapshot_bytes(path)? {
+            let encryptor = self
+                .snapshot_encryptor
+                .as_ref()
+                .ok_or(StreamingSnapshotError::MissingEncryptionKey)?;
+            let file = decode_snapshot_bytes(bytes, encryptor)?;
             self.restore_snapshots(file.entries)?;
             return Ok(());
         }
@@ -2882,7 +2936,14 @@ impl StreamingHandle {
     where
         I: IntoIterator<Item = StreamingSnapshotEntry>,
     {
-        for entry in entries {
+        for (index, entry) in entries.into_iter().enumerate() {
+            let attempted = index.saturating_add(1);
+            if attempted > SNAPSHOT_MAX_ENTRIES_V1 {
+                return Err(StreamingProcessError::SnapshotEntryLimitExceeded {
+                    attempted,
+                    limit: SNAPSHOT_MAX_ENTRIES_V1,
+                });
+            }
             let map = self.map_for_role(entry.role);
             let mut guard = map
                 .write()
@@ -3179,26 +3240,207 @@ fn snapshot_temp_path(path: &Path) -> PathBuf {
     path.with_added_extension("tmp")
 }
 
-fn read_snapshot_bytes(path: &Path) -> Result<Option<Vec<u8>>, StreamingSnapshotError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(StreamingSnapshotError::Io(err)),
+fn snapshot_resource_limit_error(
+    resource: &'static str,
+    observed: u64,
+    limit: usize,
+) -> StreamingSnapshotError {
+    StreamingSnapshotError::ResourceLimitExceeded {
+        resource,
+        observed,
+        limit: u64::try_from(limit).unwrap_or(u64::MAX),
     }
 }
 
+fn ensure_snapshot_resource_limit(
+    resource: &'static str,
+    observed: usize,
+    limit: usize,
+) -> Result<(), StreamingSnapshotError> {
+    if observed > limit {
+        return Err(snapshot_resource_limit_error(
+            resource,
+            u64::try_from(observed).unwrap_or(u64::MAX),
+            limit,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_snapshot_file_bounds(
+    file: &StreamingSnapshotFile,
+) -> Result<(), StreamingSnapshotError> {
+    ensure_snapshot_resource_limit("entries", file.entries.len(), SNAPSHOT_MAX_ENTRIES_V1)?;
+    for entry in &file.entries {
+        if let Some(gck) = entry.snapshot.latest_gck.as_ref() {
+            ensure_snapshot_resource_limit(
+                "group content key bytes",
+                gck.len(),
+                SNAPSHOT_GROUP_CONTENT_KEY_BYTES_V1,
+            )?;
+        }
+        if let Some(public_key) = entry.snapshot.kyber_remote_public.as_ref() {
+            ensure_snapshot_resource_limit(
+                "remote ML-KEM public key bytes",
+                public_key.len(),
+                SNAPSHOT_MAX_KEM_PUBLIC_KEY_BYTES_V1,
+            )?;
+        }
+        if let Some(public_key) = entry.snapshot.kyber_local_public.as_ref() {
+            ensure_snapshot_resource_limit(
+                "local ML-KEM public key bytes",
+                public_key.len(),
+                SNAPSHOT_MAX_KEM_PUBLIC_KEY_BYTES_V1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_snapshot_bytes(path: &Path) -> Result<Option<Vec<u8>>, StreamingSnapshotError> {
+    read_snapshot_bytes_with_limit(path, SNAPSHOT_MAX_CIPHERTEXT_BYTES_V1)
+}
+
+fn read_snapshot_bytes_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, StreamingSnapshotError> {
+    let path_before = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if path_before.file_type().is_symlink() || !path_before.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "streaming snapshot must be a direct regular file",
+        )
+        .into());
+    }
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if path_before.len() > max_bytes_u64 {
+        return Err(snapshot_resource_limit_error(
+            "ciphertext bytes",
+            path_before.len(),
+            max_bytes,
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let opened_before = file.metadata()?;
+    if !snapshot_file_metadata_unchanged(&path_before, &opened_before) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "streaming snapshot identity changed while opening",
+        )
+        .into());
+    }
+
+    let capacity = usize::try_from(opened_before.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "streaming snapshot length does not fit in memory",
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    io::Read::by_ref(&mut file)
+        .take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(snapshot_resource_limit_error(
+            "ciphertext bytes",
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            max_bytes,
+        ));
+    }
+
+    let opened_after = file.metadata()?;
+    let path_after = fs::symlink_metadata(path)?;
+    if path_after.file_type().is_symlink()
+        || !path_after.is_file()
+        || !snapshot_file_metadata_unchanged(&opened_before, &opened_after)
+        || !snapshot_file_metadata_unchanged(&opened_before, &path_after)
+        || opened_after.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "streaming snapshot changed while reading",
+        )
+        .into());
+    }
+    Ok(Some(bytes))
+}
+
 fn decode_snapshot_bytes(
-    bytes: &[u8],
+    mut bytes: Vec<u8>,
     encryptor: &SymmetricEncryptor<ChaCha20Poly1305>,
 ) -> Result<StreamingSnapshotFile, StreamingSnapshotError> {
-    let plaintext = encryptor.decrypt_easy(SNAPSHOT_AAD, bytes)?;
-    let file = decode_snapshot_plaintext(&plaintext)?;
+    ensure_snapshot_resource_limit(
+        "ciphertext bytes",
+        bytes.len(),
+        SNAPSHOT_MAX_CIPHERTEXT_BYTES_V1,
+    )?;
+    let plaintext = encryptor.decrypt_easy_in_place(SNAPSHOT_AAD, bytes.as_mut_slice())?;
+    ensure_snapshot_resource_limit(
+        "plaintext bytes",
+        plaintext.len(),
+        SNAPSHOT_MAX_PLAINTEXT_BYTES_V1,
+    )?;
+    let file = decode_snapshot_plaintext(plaintext)?;
     if file.version != SNAPSHOT_VERSION {
         return Err(StreamingSnapshotError::UnsupportedVersion {
             found: file.version,
         });
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn snapshot_file_metadata_unchanged(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    left.is_file()
+        && right.is_file()
+        && left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+
+#[cfg(windows)]
+fn snapshot_file_metadata_unchanged(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    left.is_file()
+        && right.is_file()
+        && left.volume_serial_number().is_some()
+        && left.file_index().is_some()
+        && left.volume_serial_number() == right.volume_serial_number()
+        && left.file_index() == right.file_index()
+        && left.file_size() == right.file_size()
+        && left.last_write_time() == right.last_write_time()
+        && left.creation_time() == right.creation_time()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn snapshot_file_metadata_unchanged(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    false
 }
 
 fn promote_snapshot_temp(tmp_path: &Path, main_path: &Path) {
@@ -3251,16 +3493,24 @@ fn promote_snapshot_temp(tmp_path: &Path, main_path: &Path) {
 fn decode_snapshot_plaintext(
     plaintext: &[u8],
 ) -> Result<StreamingSnapshotFile, StreamingSnapshotError> {
+    ensure_snapshot_resource_limit(
+        "plaintext bytes",
+        plaintext.len(),
+        SNAPSHOT_MAX_PLAINTEXT_BYTES_V1,
+    )?;
     if plaintext.len() < norito_core::Header::SIZE || !plaintext.starts_with(&norito_core::MAGIC) {
         return Err(StreamingSnapshotError::Codec(NoritoError::LengthMismatch));
     }
     let align = norito_core::archived_payload_align::<StreamingSnapshotFile>();
     let aligned = align_slice(plaintext, align, norito_core::Header::SIZE)?;
-    norito_core::from_bytes_view(aligned.as_slice())
-        .and_then(|view| {
+    let file = norito_core::with_decode_limits(SNAPSHOT_DECODE_LIMITS_V1, || {
+        norito_core::from_bytes_view(aligned.as_slice()).and_then(|view| {
             view.decode_exact_with(norito_core::decode_field_canonical::<StreamingSnapshotFile>)
         })
-        .map_err(StreamingSnapshotError::Codec)
+    })
+    .map_err(StreamingSnapshotError::Codec)?;
+    validate_snapshot_file_bounds(&file)?;
+    Ok(file)
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
@@ -3453,6 +3703,23 @@ impl TransportKeysSnapshot {
 
 #[cfg(test)]
 mod tests {
+    macro_rules! streaming_test {
+        ($(#[$attr:meta])* $name:ident => $body:block) => {
+            $(#[$attr])*
+            fn $name() $body
+        };
+        ($(#[$attr:meta])* async $name:ident => $body:block) => {
+            $(#[$attr])*
+            async fn $name() $body
+        };
+    }
+
+    macro_rules! streaming_exact_check {
+        {$($body:tt)+} => {
+            $($body)+
+        };
+    }
+
     use std::{
         fs,
         path::PathBuf,
@@ -3494,15 +3761,13 @@ mod tests {
             .expect("generate checked streaming Ed25519 fixture keypair")
     }
 
-    #[test]
-    fn snapshot_temp_path_appends_suffix() {
+    streaming_test!(#[test]  snapshot_temp_path_appends_suffix => {
         let base = Path::new("/var/lib/iroha/streaming.snap.norito");
         let tmp = snapshot_temp_path(base);
-        assert_eq!(tmp, Path::new("/var/lib/iroha/streaming.snap.norito.tmp"));
-    }
+        streaming_exact_check! { assert_eq!(tmp, Path::new("/var/lib/iroha/streaming.snap.norito.tmp")); }
+    });
 
-    #[test]
-    fn file_names_append_tmp_extension() {
+    streaming_test!(#[test]  file_names_append_tmp_extension => {
         let provisioner = FilesystemSoranetProvisioner::new(PathBuf::from("/tmp/spool"), 0);
         let update = PrivacyRouteUpdate {
             route_id: hash_with(0xAA),
@@ -3514,23 +3779,18 @@ mod tests {
             soranet: None,
         };
         let (_, tmp_name) = provisioner.file_names(&update);
-        assert!(
-            tmp_name.ends_with(".norito.tmp"),
-            "tmp path should append extension, got {tmp_name:?}"
-        );
-    }
+        streaming_exact_check! { assert!( tmp_name.ends_with(".norito.tmp"), "tmp path should append extension, got {tmp_name:?}"); }
+    });
 
-    #[cfg(feature = "telemetry")]
-    #[test]
-    fn streaming_handle_exposes_telemetry_handle() {
+    streaming_test!(#[cfg(feature = "telemetry")] #[test]  streaming_handle_exposes_telemetry_handle => {
         let metrics = Arc::new(crate::telemetry::Metrics::default());
         let telemetry = crate::telemetry::StreamingTelemetry::new(metrics, true);
         let handle = StreamingHandle::new();
-        assert!(handle.telemetry_handle().is_none());
+        streaming_exact_check! { assert!(handle.telemetry_handle().is_none()); }
 
         let handle = handle.with_telemetry(telemetry);
-        assert!(handle.telemetry_handle().is_some());
-    }
+        streaming_exact_check! { assert!(handle.telemetry_handle().is_some()); }
+    });
 
     fn make_peer(key_pair: &KeyPair, port: u16) -> Peer {
         let addr = SocketAddr::from_str(&format!("127.0.0.1:{port}")).expect("valid addr");
@@ -3543,13 +3803,12 @@ mod tests {
         out
     }
 
-    #[test]
-    fn stream_hash_conversion_matches_bytes() {
+    streaming_test!(#[test]  stream_hash_conversion_matches_bytes => {
         let hash = CryptoHash::new(b"stream-hash");
         let bytes = stream_hash_from_crypto(&hash);
         let expected: [u8; CryptoHash::LENGTH] = hash.into();
-        assert_eq!(bytes, expected);
-    }
+        streaming_exact_check! { assert_eq!(bytes, expected); }
+    });
 
     fn sample_resolution() -> TransportCapabilityResolution {
         TransportCapabilityResolution {
@@ -3616,34 +3875,180 @@ mod tests {
         dir.join("codec/rans/tables/rans_seed0.toml")
     }
 
-    #[test]
-    fn codec_config_loads_default_bundle_tables() {
+    fn bundled_codec(acceleration: actual::BundleAcceleration) -> actual::StreamingCodec {
+        let mut codec = actual::StreamingCodec::from_defaults();
+        codec.entropy_mode = EntropyMode::RansBundled;
+        codec.bundle_width = 2;
+        codec.bundle_accel = acceleration;
+        codec.rans_tables_path = repo_rans_tables_path();
+        codec
+    }
+
+    fn record_peer_capabilities(
+        handle: &StreamingHandle,
+        peer: &Peer,
+        role: CapabilityRole,
+        resolution: TransportCapabilityResolution,
+        features: CapabilityFlags,
+    ) {
+        handle
+            .record_transport_capabilities(peer, role, resolution)
+            .expect("record transport capabilities");
+        handle
+            .record_negotiated_capabilities(peer, role, features)
+            .expect("record negotiated capabilities");
+    }
+
+    fn peer_capability_fixture(
+        handle: StreamingHandle,
+        key_pair: KeyPair,
+        port: u16,
+        role: CapabilityRole,
+        features: CapabilityFlags,
+    ) -> (StreamingHandle, Peer, TransportCapabilityResolution) {
+        let peer = make_peer(&key_pair, port);
+        let resolution = sample_resolution();
+        record_peer_capabilities(&handle, &peer, role, resolution, features);
+        (handle, peer, resolution)
+    }
+
+    #[cfg(feature = "quic")]
+    fn sample_capability_report(
+        stream_seed: u8,
+        role: CapabilityRole,
+        protocol_version: u16,
+        feature_bits: CapabilityFlags,
+    ) -> norito::streaming::CapabilityReport {
+        norito::streaming::CapabilityReport {
+            stream_id: hash_with(stream_seed),
+            endpoint_role: role,
+            protocol_version,
+            max_resolution: Resolution::R720p,
+            hdr_supported: false,
+            capture_hdr: false,
+            neural_bundles: Vec::new(),
+            audio_caps: norito::streaming::AudioCapability {
+                sample_rates: vec![48_000],
+                ambisonics: false,
+                max_channels: 2,
+            },
+            feature_bits,
+            max_datagram_size: 900,
+            dplpmtud: false,
+        }
+    }
+
+    struct SnapshotRoundtripFixture {
+        _directory: tempfile::TempDir,
+        snapshot_path: PathBuf,
+        material: StreamingKeyMaterial,
+        publisher_handle: StreamingHandle,
+        viewer_peer: Peer,
+        resolution: TransportCapabilityResolution,
+    }
+
+    fn snapshot_roundtrip_fixture(
+        publisher_port: u16,
+        viewer_port: u16,
+        session_seed: u8,
+        suite_seed: u8,
+    ) -> SnapshotRoundtripFixture {
+        let directory = tempfile::tempdir().expect("create temp dir");
+        let snapshot_path = directory.path().join("sessions.norito");
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_keypair();
+        let publisher_peer = make_peer(&publisher_keys, publisher_port);
+        let viewer_peer = make_peer(&viewer_keys, viewer_port);
+        let session_id = hash_with(session_seed);
+        let suite = EncryptionSuite::X25519ChaCha20Poly1305(hash_with(suite_seed));
+        let resolution = sample_resolution();
+
+        let material = StreamingKeyMaterial::new(publisher_keys.clone())
+            .expect("publisher material requires ed25519");
+        let encryption_key = snapshot_session_key(&material);
+        let publisher_handle = StreamingHandle::with_key_material(material.clone())
+            .with_snapshot_path(snapshot_path.clone())
+            .with_snapshot_encryption_key(&encryption_key)
+            .expect("configure snapshot encryption key");
+        let viewer_handle = StreamingHandle::new()
+            .with_snapshot_encryption_key(&encryption_key)
+            .expect("configure viewer snapshot encryption key");
+
+        let publisher_update = publisher_handle
+            .build_key_update(
+                &viewer_peer,
+                CapabilityRole::Publisher,
+                &KeyUpdateSpec {
+                    session_id,
+                    suite: &suite,
+                    protocol_version: 1,
+                    key_counter: 1,
+                },
+                publisher_keys.private_key(),
+            )
+            .expect("publisher key update");
+        viewer_handle
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(publisher_update))
+            .expect("viewer processes key update");
+
+        let viewer_update = viewer_handle
+            .build_key_update(
+                &publisher_peer,
+                CapabilityRole::Viewer,
+                &KeyUpdateSpec {
+                    session_id,
+                    suite: &suite,
+                    protocol_version: 1,
+                    key_counter: 2,
+                },
+                viewer_keys.private_key(),
+            )
+            .expect("viewer key update");
+        publisher_handle
+            .process_control_frame(&viewer_peer, &ControlFrame::KeyUpdate(viewer_update))
+            .expect("publisher processes viewer key update");
+
+        let negotiated =
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED | 0b101);
+        record_peer_capabilities(
+            &publisher_handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            negotiated,
+        );
+        record_peer_capabilities(
+            &viewer_handle,
+            &publisher_peer,
+            CapabilityRole::Viewer,
+            resolution,
+            negotiated,
+        );
+
+        SnapshotRoundtripFixture {
+            _directory: directory,
+            snapshot_path,
+            material,
+            publisher_handle,
+            viewer_peer,
+            resolution,
+        }
+    }
+
+    streaming_test!(#[test]  codec_config_loads_default_bundle_tables => {
         let mut handle = StreamingHandle::new();
         let mut codec = actual::StreamingCodec::from_defaults();
         codec.rans_tables_path = repo_rans_tables_path();
         handle
             .apply_codec_config(&codec)
             .expect("default bundle tables must load");
-        assert_eq!(
-            handle.entropy_mode, codec.entropy_mode,
-            "codec config must update entropy mode"
-        );
+        streaming_exact_check! { assert_eq!( handle.entropy_mode, codec.entropy_mode, "codec config must update entropy mode"); }
         let expected_tables =
             load_bundle_tables_from_toml(&codec.rans_tables_path).expect("bundle tables");
-        assert_eq!(
-            handle.bundle_tables.precision_bits(),
-            default_bundle_tables().precision_bits(),
-            "handle should cache loaded bundle tables"
-        );
-        assert_eq!(
-            handle.bundle_tables_checksum(),
-            expected_tables.checksum(),
-            "bundle table checksum should reflect loaded artefact"
-        );
-    }
+        streaming_exact_check! { assert_eq!( handle.bundle_tables.precision_bits(), default_bundle_tables().precision_bits(), "handle should cache loaded bundle tables"); assert_eq!( handle.bundle_tables_checksum(), expected_tables.checksum(), "bundle table checksum should reflect loaded artefact"); }
+    });
 
-    #[test]
-    fn codec_config_reports_missing_bundle_tables() {
+    streaming_test!(#[test]  codec_config_reports_missing_bundle_tables => {
         let mut handle = StreamingHandle::new();
         let dir = tempdir().expect("tempdir");
         let mut codec = actual::StreamingCodec::from_defaults();
@@ -3653,14 +4058,13 @@ mod tests {
             .expect_err("should error for missing tables");
         match err {
             StreamingCodecConfigError::BundleTables { path, .. } => {
-                assert_eq!(path, codec.rans_tables_path);
+                streaming_exact_check! { assert_eq!(path, codec.rans_tables_path); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn codec_config_rejects_bundle_width_above_tables() {
+    streaming_test!(#[test]  codec_config_rejects_bundle_width_above_tables => {
         let mut handle = StreamingHandle::new();
         let mut codec = actual::StreamingCodec::from_defaults();
         codec.rans_tables_path = repo_rans_tables_path();
@@ -3674,15 +4078,13 @@ mod tests {
                 requested,
                 available,
             } => {
-                assert_eq!(requested, 5);
-                assert_eq!(available, 3);
+                streaming_exact_check! { assert_eq!(requested, 5); assert_eq!(available, 3); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn codec_config_sets_cpu_bundle_acceleration_capabilities() {
+    streaming_test!(#[test]  codec_config_sets_cpu_bundle_acceleration_capabilities => {
         let mut handle = StreamingHandle::new();
         let mut codec = actual::StreamingCodec::from_defaults();
         codec.rans_tables_path = repo_rans_tables_path();
@@ -3693,28 +4095,10 @@ mod tests {
             .apply_codec_config(&codec)
             .expect("cpu-accelerated bundled config must load");
 
-        assert!(
-            handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"
-        );
-        assert!(
-            handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "cpu-accelerated manifests must advertise FEATURE_BUNDLE_ACCEL_CPU_SIMD"
-        );
-        assert!(
-            !handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "cpu-only configs must not leak GPU capability bits"
-        );
-    }
+        streaming_exact_check! { assert!( handle .capabilities .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"); assert!( handle .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "cpu-accelerated manifests must advertise FEATURE_BUNDLE_ACCEL_CPU_SIMD"); assert!( !handle .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "cpu-only configs must not leak GPU capability bits"); }
+    });
 
-    #[test]
-    fn codec_config_sets_gpu_bundle_acceleration_capabilities() {
+    streaming_test!(#[test]  codec_config_sets_gpu_bundle_acceleration_capabilities => {
         let mut handle = StreamingHandle::new();
         let mut codec = actual::StreamingCodec::from_defaults();
         codec.rans_tables_path = repo_rans_tables_path();
@@ -3726,7 +4110,7 @@ mod tests {
             let err = result.expect_err("cpu-only builds must reject GPU bundle acceleration");
             match err {
                 StreamingCodecConfigError::BundleAccelerationUnavailable { requested } => {
-                    assert_eq!(requested, actual::BundleAcceleration::Gpu);
+                    streaming_exact_check! { assert_eq!(requested, actual::BundleAcceleration::Gpu); }
                 }
                 other => panic!("unexpected error: {other:?}"),
             }
@@ -3735,28 +4119,10 @@ mod tests {
 
         result.expect("gpu-accelerated bundled config must load");
 
-        assert!(
-            handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"
-        );
-        assert!(
-            handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "gpu-accelerated manifests must advertise FEATURE_BUNDLE_ACCEL_GPU"
-        );
-        assert!(
-            !handle
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "gpu configs must not leak CPU capability bits"
-        );
-    }
+        streaming_exact_check! { assert!( handle .capabilities .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"); assert!( handle .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "gpu-accelerated manifests must advertise FEATURE_BUNDLE_ACCEL_GPU"); assert!( !handle .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "gpu configs must not leak CPU capability bits"); }
+    });
 
-    #[test]
-    fn normalize_viewer_bits_reflects_handle_capabilities() {
+    streaming_test!(#[test]  normalize_viewer_bits_reflects_handle_capabilities => {
         let mut handle = StreamingHandle::new();
         handle.entropy_mode = EntropyMode::RansBundled;
         handle.bundle_accel = actual::BundleAcceleration::CpuSimd;
@@ -3764,22 +4130,10 @@ mod tests {
 
         let normalized = handle.normalize_viewer_feature_bits(viewer_bits);
 
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled handles must force FEATURE_ENTROPY_BUNDLED"
-        );
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "bundled handles must propagate the configured acceleration bit"
-        );
-        assert!(
-            !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "cpu handles must not leak GPU capability bits"
-        );
-    }
+        streaming_exact_check! { assert!( normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled handles must force FEATURE_ENTROPY_BUNDLED"); assert!( normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "bundled handles must propagate the configured acceleration bit"); assert!( !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "cpu handles must not leak GPU capability bits"); }
+    });
 
-    #[test]
-    fn normalize_viewer_bits_clear_unavailable_capabilities() {
+    streaming_test!(#[test]  normalize_viewer_bits_clear_unavailable_capabilities => {
         let mut handle = StreamingHandle::new();
         handle.entropy_mode = EntropyMode::RansBundled;
         handle.bundle_accel = actual::BundleAcceleration::None;
@@ -3791,19 +4145,8 @@ mod tests {
 
         let normalized = handle.normalize_viewer_feature_bits(viewer_bits);
 
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled handles must enforce bundled entropy capability bits"
-        );
-        assert!(
-            !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "handles without acceleration must strip CPU acceleration bits"
-        );
-        assert!(
-            !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "handles without acceleration must strip GPU acceleration bits"
-        );
-    }
+        streaming_exact_check! { assert!( normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled handles must enforce bundled entropy capability bits"); assert!( !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "handles without acceleration must strip CPU acceleration bits"); assert!( !normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "handles without acceleration must strip GPU acceleration bits"); }
+    });
 
     fn sample_privacy_route() -> PrivacyRoute {
         PrivacyRoute {
@@ -3831,8 +4174,7 @@ mod tests {
         StreamingPrivacyRoute::from(route.clone())
     }
 
-    #[test]
-    fn process_streaming_event_registers_ticket_from_ready_event() {
+    streaming_test!(#[test]  process_streaming_event_registers_ticket_from_ready_event => {
         let handle = StreamingHandle::new();
         let ready = sample_ticket_ready("stream-ready", 0xA0, 0xB0);
         let stream_key = stream_hash_from_crypto(ready.stream_id());
@@ -3847,11 +4189,10 @@ mod tests {
             .stream_tickets
             .read()
             .expect("ticket state lock");
-        assert!(tickets.contains_key(&stream_key));
-    }
+        streaming_exact_check! { assert!(tickets.contains_key(&stream_key)); }
+    });
 
-    #[test]
-    fn process_streaming_event_revokes_ticket() {
+    streaming_test!(#[test]  process_streaming_event_revokes_ticket => {
         let handle = StreamingHandle::new();
         let ready = sample_ticket_ready("stream-revoke", 0xC0, 0xD0);
         let stream_key = stream_hash_from_crypto(ready.stream_id());
@@ -3865,7 +4206,7 @@ mod tests {
                 .stream_tickets
                 .read()
                 .expect("ticket state lock");
-            assert!(tickets.contains_key(&stream_key));
+            streaming_exact_check! { assert!(tickets.contains_key(&stream_key)); }
         }
 
         let revoked = StreamingTicketRevoked::new(
@@ -3886,11 +4227,10 @@ mod tests {
             .stream_tickets
             .read()
             .expect("ticket state lock");
-        assert!(!tickets.contains_key(&stream_key));
-    }
+        streaming_exact_check! { assert!(!tickets.contains_key(&stream_key)); }
+    });
 
-    #[test]
-    fn register_stream_ticket_populates_soranet_defaults() {
+    streaming_test!(#[test]  register_stream_ticket_populates_soranet_defaults => {
         let mut handle = StreamingHandle::new();
         let config = actual::StreamingSoranet::from_defaults();
         handle.set_soranet_config(&config);
@@ -3918,11 +4258,8 @@ mod tests {
             .routes
             .get(first_route_id)
             .expect("route entry available");
-        assert!(
-            stored.route.soranet().is_some(),
-            "expected SoraNet metadata injected via defaults"
-        );
-    }
+        streaming_exact_check! { assert!( stored.route.soranet().is_some(), "expected SoraNet metadata injected via defaults"); }
+    });
 
     fn sample_ticket_ready(domain: &str, stream_seed: u8, ticket_seed: u8) -> StreamingTicketReady {
         let binding = StreamingRouteBinding::new(
@@ -3973,6 +4310,63 @@ mod tests {
         )
     }
 
+    fn ticket_ready_with_route(
+        base: &StreamingTicketReady,
+        route: StreamingPrivacyRoute,
+        valid_from_segment: u64,
+        valid_until_segment: u64,
+        acknowledged: bool,
+    ) -> StreamingTicketReady {
+        StreamingTicketReady::new(
+            base.domain().clone(),
+            *base.stream_id(),
+            base.ticket().clone(),
+            vec![StreamingRouteBinding::new(
+                route,
+                valid_from_segment,
+                valid_until_segment,
+                acknowledged,
+            )],
+        )
+    }
+
+    fn register_privacy_route(
+        handle: &StreamingHandle,
+        domain: &str,
+        stream_seed: u8,
+        ticket_seed: u8,
+        route: &PrivacyRoute,
+        acknowledged: bool,
+    ) -> StreamingTicketReady {
+        let streaming_route = streaming_route_from_privacy(route);
+        let base = sample_ticket_ready(domain, stream_seed, ticket_seed);
+        let ready = ticket_ready_with_route(
+            &base,
+            streaming_route.clone(),
+            0,
+            route.expiry_segment,
+            acknowledged,
+        );
+        handle
+            .register_stream_ticket(&ready, vec![streaming_route])
+            .expect("register stream ticket");
+        ready
+    }
+
+    fn manifest_for_ticket(
+        ready: &StreamingTicketReady,
+        segment_number: u64,
+        content_key_id: u64,
+    ) -> ManifestV1 {
+        let mut manifest = sample_manifest();
+        manifest.stream_id = stream_hash_from_crypto(ready.stream_id());
+        manifest.segment_number = segment_number;
+        manifest.content_key_id = content_key_id;
+        manifest.public_metadata.access_policy_id = None;
+        manifest.privacy_routes.clear();
+        manifest
+    }
+
     fn make_privacy_relay(seed: u8, capabilities: u32) -> PrivacyRelay {
         PrivacyRelay {
             relay_id: hash_with(seed),
@@ -4014,6 +4408,32 @@ mod tests {
             stream_tag: SoranetStreamTag::NoritoStream,
         });
         route
+    }
+
+    fn filesystem_route_fixture() -> (tempfile::TempDir, PrivacyRelay, PrivacyRouteUpdate) {
+        let directory = tempdir().expect("create temp dir");
+        let exit = PrivacyRelay {
+            relay_id: hash_with(0xE1),
+            endpoint: Multiaddr::from("/dns/exit-relay/udp/9443/quic"),
+            key_fingerprint: hash_with(0xE2),
+            capabilities: PrivacyCapabilities::from_bits(0b101),
+        };
+        let update = PrivacyRouteUpdate {
+            route_id: hash_with(0xA1),
+            stream_id: hash_with(0xB2),
+            content_key_id: 17,
+            valid_from_segment: 4,
+            valid_until_segment: 9,
+            exit_token: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            soranet: Some(SoranetRoute {
+                channel_id: SoranetChannelId::new(hash_with(0xC3)),
+                exit_multiaddr: Multiaddr::from("/dns/torii/udp/9443/quic"),
+                padding_budget_ms: Some(25),
+                access_kind: SoranetAccessKind::Authenticated,
+                stream_tag: SoranetStreamTag::NoritoStream,
+            }),
+        };
+        (directory, exit, update)
     }
 
     #[derive(Clone, Default)]
@@ -4103,8 +4523,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn publisher_viewer_gck_roundtrip() {
+    streaming_test!(#[test]  publisher_viewer_gck_roundtrip => {
         let publisher_keys = checked_random_keypair();
         let viewer_keys = checked_random_keypair();
         let publisher_peer = make_peer(&publisher_keys, 12001);
@@ -4163,22 +4582,7 @@ mod tests {
             .record_transport_capabilities(&publisher_peer, CapabilityRole::Viewer, resolution)
             .expect("viewer records capabilities");
 
-        assert!(
-            handle_publisher.transport_keys(viewer_peer.id()).is_some(),
-            "publisher should have negotiated transport keys"
-        );
-        assert!(
-            handle_viewer.transport_keys(publisher_peer.id()).is_some(),
-            "viewer should have negotiated transport keys"
-        );
-        assert_eq!(
-            handle_publisher.transport_capabilities_hash(viewer_peer.id()),
-            Some(resolution.capabilities_hash())
-        );
-        assert_eq!(
-            handle_viewer.transport_capabilities_hash(publisher_peer.id()),
-            Some(resolution.capabilities_hash())
-        );
+        streaming_exact_check! { assert!( handle_publisher.transport_keys(viewer_peer.id()).is_some(), "publisher should have negotiated transport keys"); assert!( handle_viewer.transport_keys(publisher_peer.id()).is_some(), "viewer should have negotiated transport keys"); assert_eq!( handle_publisher.transport_capabilities_hash(viewer_peer.id()), Some(resolution.capabilities_hash())); assert_eq!( handle_viewer.transport_capabilities_hash(publisher_peer.id()), Some(resolution.capabilities_hash())); }
 
         let gck = vec![0xAB; 32];
         let content_update = handle_publisher
@@ -4188,7 +4592,7 @@ mod tests {
         let publisher_gck = handle_publisher
             .latest_gck(viewer_peer.id())
             .expect("publisher stores latest gck");
-        assert_eq!(publisher_gck, gck);
+        streaming_exact_check! { assert_eq!(publisher_gck, gck); }
 
         let content_frame = ControlFrame::ContentKeyUpdate(content_update);
         handle_viewer
@@ -4198,16 +4602,15 @@ mod tests {
         let viewer_gck = handle_viewer
             .latest_gck(publisher_peer.id())
             .expect("viewer stores latest gck");
-        assert_eq!(viewer_gck, gck);
+        streaming_exact_check! { assert_eq!(viewer_gck, gck); }
 
         let duplicate_err = handle_publisher
             .build_content_key_update(&viewer_peer, &gck, 1, 84)
             .expect_err("non-monotonic content key id must fail");
-        assert!(matches!(duplicate_err, StreamingProcessError::Handshake(_)));
-    }
+        streaming_exact_check! { assert!(matches!(duplicate_err, StreamingProcessError::Handshake(_))); }
+    });
 
-    #[test]
-    fn content_key_update_requires_negotiation() {
+    streaming_test!(#[test]  content_key_update_requires_negotiation => {
         let handle = StreamingHandle::new();
         let publisher_keys = checked_random_keypair();
         let remote_peer = make_peer(&publisher_keys, 13000);
@@ -4216,16 +4619,10 @@ mod tests {
         let err = handle
             .build_content_key_update(&remote_peer, &gck, 1, 1)
             .expect_err("suite must be negotiated first");
-        assert!(matches!(
-            err,
-            StreamingProcessError::Handshake(
-                HandshakeError::SuiteNotNegotiated | HandshakeError::MissingTransportKeys
-            )
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::Handshake( HandshakeError::SuiteNotNegotiated | HandshakeError::MissingTransportKeys ) )); }
+    });
 
-    #[test]
-    fn build_key_update_with_material_requires_config() {
+    streaming_test!(#[test]  build_key_update_with_material_requires_config => {
         let handle = StreamingHandle::new();
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 15000);
@@ -4243,11 +4640,10 @@ mod tests {
                 },
             )
             .expect_err("missing key material must be reported");
-        assert!(matches!(err, StreamingProcessError::MissingKeyMaterial));
-    }
+        streaming_exact_check! { assert!(matches!(err, StreamingProcessError::MissingKeyMaterial)); }
+    });
 
-    #[test]
-    fn build_key_update_with_material_uses_identity() {
+    streaming_test!(#[test]  build_key_update_with_material_uses_identity => {
         let publisher_keys = checked_random_ed25519_keypair();
         let viewer_keys = checked_random_keypair();
         let publisher_peer = make_peer(&publisher_keys, 15001);
@@ -4277,49 +4673,35 @@ mod tests {
         viewer_handle
             .process_control_frame(&publisher_peer, &key_update_frame)
             .expect("viewer processes key update");
-    }
+    });
 
-    #[test]
-    fn records_transport_capabilities_and_exposes_hash() {
+    streaming_test!(#[test]  records_transport_capabilities_and_exposes_hash => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13500);
         let handle = StreamingHandle::new();
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record publisher capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record publisher negotiated capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
-        assert_eq!(
-            handle.transport_capabilities_hash(viewer_peer.id()),
-            Some(resolution.capabilities_hash())
+        let bundled = CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED);
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Viewer,
+            resolution,
+            bundled,
         );
-    }
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            bundled,
+        );
+        handle
+            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Viewer, bundled)
+            .expect("record negotiated capabilities");
+        streaming_exact_check! { assert_eq!( handle.transport_capabilities_hash(viewer_peer.id()), Some(resolution.capabilities_hash())); }
+    });
 
-    #[test]
-    fn rejects_invalid_transport_capabilities_without_overwriting_hash() {
+    streaming_test!(#[test]  rejects_invalid_transport_capabilities_without_overwriting_hash => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13550);
         let handle = StreamingHandle::new();
@@ -4357,53 +4739,32 @@ mod tests {
                 StreamingProcessError::Handshake(HandshakeError::InvalidTransportCapabilities(
                     reason,
                 )) => {
-                    assert!(reason.contains(expected_reason));
+                    streaming_exact_check! { assert!(reason.contains(expected_reason)); }
                 }
                 other => panic!("unexpected error: {other:?}"),
             }
-            assert_eq!(handle.transport_capabilities(viewer_peer.id()), Some(valid));
-            assert_eq!(
-                handle.transport_capabilities_hash(viewer_peer.id()),
-                Some(valid.capabilities_hash())
-            );
+            streaming_exact_check! { assert_eq!(handle.transport_capabilities(viewer_peer.id()), Some(valid)); assert_eq!( handle.transport_capabilities_hash(viewer_peer.id()), Some(valid.capabilities_hash())); }
         }
-    }
+    });
 
-    #[test]
-    fn default_capabilities_match_config_default() {
+    streaming_test!(#[test]  default_capabilities_match_config_default => {
         let handle = StreamingHandle::new();
-        assert_eq!(
-            handle.capabilities().bits(),
-            config_defaults::streaming::FEATURE_BITS,
-            "StreamingHandle::new should seed capability mask from defaults",
-        );
+        streaming_exact_check! { assert_eq!( handle.capabilities().bits(), config_defaults::streaming::FEATURE_BITS, "StreamingHandle::new should seed capability mask from defaults",); }
 
         let kp = checked_random_ed25519_keypair();
         let material = StreamingKeyMaterial::new(kp).expect("material");
         let handle_with_material = StreamingHandle::with_key_material(material);
-        assert_eq!(
-            handle_with_material.capabilities().bits(),
-            config_defaults::streaming::FEATURE_BITS,
-            "StreamingHandle::with_key_material should seed capability mask from defaults",
-        );
-    }
+        streaming_exact_check! { assert_eq!( handle_with_material.capabilities().bits(), config_defaults::streaming::FEATURE_BITS, "StreamingHandle::with_key_material should seed capability mask from defaults",); }
+    });
 
-    #[test]
-    fn validate_manifest_detects_hash_mismatch() {
-        let viewer_keys = checked_random_keypair();
-        let viewer_peer = make_peer(&viewer_keys, 13600);
-        let handle = StreamingHandle::new();
-        let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+    streaming_test!(#[test]  validate_manifest_detects_hash_mismatch => {
+        let (handle, viewer_peer, resolution) = peer_capability_fixture(
+            StreamingHandle::new(),
+            checked_random_keypair(),
+            13600,
+            CapabilityRole::Viewer,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let mut manifest = sample_manifest();
         handle
@@ -4414,28 +4775,17 @@ mod tests {
         let err = handle
             .validate_manifest_transport_capabilities(viewer_peer.id(), &manifest)
             .expect_err("mismatch must raise error");
-        assert!(matches!(
-            err,
-            StreamingProcessError::TransportCapabilitiesHashMismatch { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::TransportCapabilitiesHashMismatch { .. } )); }
+    });
 
-    #[test]
-    fn process_control_frame_rejects_invalid_manifest() {
-        let viewer_keys = checked_random_keypair();
-        let viewer_peer = make_peer(&viewer_keys, 13700);
-        let handle = StreamingHandle::new();
-        let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+    streaming_test!(#[test]  process_control_frame_rejects_invalid_manifest => {
+        let (handle, viewer_peer, _resolution) = peer_capability_fixture(
+            StreamingHandle::new(),
+            checked_random_keypair(),
+            13700,
+            CapabilityRole::Viewer,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let mut manifest = sample_manifest();
         manifest.transport_capabilities_hash = hash_with(0xEE);
@@ -4443,28 +4793,17 @@ mod tests {
         let err = handle
             .process_control_frame(&viewer_peer, &frame)
             .expect_err("manifest hash mismatch must be reported");
-        assert!(matches!(
-            err,
-            StreamingProcessError::TransportCapabilitiesHashMismatch { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::TransportCapabilitiesHashMismatch { .. } )); }
+    });
 
-    #[test]
-    fn process_control_frame_accepts_valid_manifest() {
-        let viewer_keys = checked_random_keypair();
-        let viewer_peer = make_peer(&viewer_keys, 13800);
-        let handle = StreamingHandle::new();
-        let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+    streaming_test!(#[test]  process_control_frame_accepts_valid_manifest => {
+        let (handle, viewer_peer, _resolution) = peer_capability_fixture(
+            StreamingHandle::new(),
+            checked_random_keypair(),
+            13800,
+            CapabilityRole::Viewer,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let mut manifest = sample_manifest();
         handle
@@ -4474,10 +4813,9 @@ mod tests {
         handle
             .process_control_frame(&viewer_peer, &frame)
             .expect("valid manifest must be accepted");
-    }
+    });
 
-    #[test]
-    fn feedback_frames_update_handle_parity() {
+    streaming_test!(#[test]  feedback_frames_update_handle_parity => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13850);
         let handle = StreamingHandle::new();
@@ -4519,7 +4857,7 @@ mod tests {
             .process_control_frame(&viewer_peer, &ControlFrame::ReceiverReport(report))
             .expect("receiver report accepted");
 
-        assert_eq!(handle.feedback_parity(viewer_peer.id()), Some(2));
+        streaming_exact_check! { assert_eq!(handle.feedback_parity(viewer_peer.id()), Some(2)); }
 
         // Refresh negotiated state to mirror a completed capability handshake before stamping manifests.
         handle
@@ -4551,30 +4889,15 @@ mod tests {
         handle
             .populate_manifest(viewer_peer.id(), &mut manifest, &mut outbound_hint)
             .expect("populate manifest and hint");
-        assert_eq!(
-            manifest.transport_capabilities_hash,
-            resolution.capabilities_hash()
-        );
-        assert_eq!(
-            outbound_hint.report_interval_ms,
-            resolution.fec_feedback_interval_ms
-        );
-        assert_eq!(outbound_hint.parity_chunks, 2);
-    }
+        streaming_exact_check! { assert_eq!( manifest.transport_capabilities_hash, resolution.capabilities_hash()); assert_eq!( outbound_hint.report_interval_ms, resolution.fec_feedback_interval_ms); assert_eq!(outbound_hint.parity_chunks, 2); }
+    });
 
-    #[test]
-    fn apply_ticket_ready_populates_manifest_routes() {
+    streaming_test!(#[test]  apply_ticket_ready_populates_manifest_routes => {
         let handle = StreamingHandle::new();
         let mut manifest = sample_manifest();
         let route = streaming_route_from_privacy(&sample_privacy_route());
         let base_ready = sample_ticket_ready("route-ready", 0x11, 0xA0);
-        let binding = StreamingRouteBinding::new(route.clone(), 0, 16, true);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![binding],
-        );
+        let ready = ticket_ready_with_route(&base_ready, route.clone(), 0, 16, true);
         let ticket_id = stream_hash_from_crypto(ready.ticket_id());
 
         handle
@@ -4585,25 +4908,17 @@ mod tests {
             .apply_manifest_ticket_and_routes(&mut manifest)
             .expect("manifest populated");
 
-        assert_eq!(manifest.public_metadata.access_policy_id, Some(ticket_id));
-        assert_eq!(manifest.privacy_routes.len(), 1);
+        streaming_exact_check! { assert_eq!(manifest.public_metadata.access_policy_id, Some(ticket_id)); assert_eq!(manifest.privacy_routes.len(), 1); }
         let expected_route_id: [u8; iroha_crypto::Hash::LENGTH] = route.route_id;
-        assert_eq!(manifest.privacy_routes[0].route_id, expected_route_id);
-    }
+        streaming_exact_check! { assert_eq!(manifest.privacy_routes[0].route_id, expected_route_id); }
+    });
 
-    #[test]
-    fn apply_manifest_requires_acknowledged_routes() {
+    streaming_test!(#[test]  apply_manifest_requires_acknowledged_routes => {
         let handle = StreamingHandle::new();
         let mut manifest = sample_manifest();
         let route = streaming_route_from_privacy(&sample_privacy_route());
         let base_ready = sample_ticket_ready("route-ready", 0x11, 0xA1);
-        let binding = StreamingRouteBinding::new(route.clone(), 0, 8, false);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![binding],
-        );
+        let ready = ticket_ready_with_route(&base_ready, route.clone(), 0, 8, false);
 
         handle
             .apply_ticket_ready(&ready)
@@ -4615,27 +4930,20 @@ mod tests {
         match err {
             StreamingProcessError::PrivacyRouteUnacknowledged { route_id } => {
                 let expected_route_id: [u8; iroha_crypto::Hash::LENGTH] = route.route_id;
-                assert_eq!(route_id, expected_route_id);
+                streaming_exact_check! { assert_eq!(route_id, expected_route_id); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn ticket_revoked_removes_registered_state() {
+    streaming_test!(#[test]  ticket_revoked_removes_registered_state => {
         let handle = StreamingHandle::new();
         let mut manifest = sample_manifest();
         let stream_id = manifest.stream_id;
         let route = streaming_route_from_privacy(&sample_privacy_route());
         let base_ready = sample_ticket_ready("route-ready", 0x11, 0xA2);
-        let binding = StreamingRouteBinding::new(route, 0, 32, true);
         let domain_id = sample_domain_id("route-ready");
-        let ready = StreamingTicketReady::new(
-            domain_id.clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![binding],
-        );
+        let ready = ticket_ready_with_route(&base_ready, route, 0, 32, true);
         handle.apply_ticket_ready(&ready).expect("ticket ready");
 
         let revoked = StreamingTicketRevoked::new(
@@ -4655,14 +4963,13 @@ mod tests {
             .expect_err("manifest should fail without ticket");
         match err {
             StreamingProcessError::MissingStreamTicket { stream } => {
-                assert_eq!(stream, stream_id);
+                streaming_exact_check! { assert_eq!(stream, stream_id); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn duplicate_ticket_nullifier_is_rejected() {
+    streaming_test!(#[test]  duplicate_ticket_nullifier_is_rejected => {
         let handle = StreamingHandle::new();
         let first_ready = sample_ticket_ready("dup-nullifier", 0x21, 0x31);
         let first_routes: Vec<StreamingPrivacyRoute> = first_ready
@@ -4688,14 +4995,10 @@ mod tests {
         let err = handle
             .register_stream_ticket(&conflicting_ready, conflict_routes)
             .expect_err("duplicate nullifier should be rejected");
-        assert!(
-            matches!(err, StreamingProcessError::DuplicateTicketNullifier { .. }),
-            "unexpected error: {err:?}"
-        );
-    }
+        streaming_exact_check! { assert!( matches!(err, StreamingProcessError::DuplicateTicketNullifier { .. }), "unexpected error: {err:?}"); }
+    });
 
-    #[test]
-    fn ticket_envelope_commitment_mismatch_is_rejected() {
+    streaming_test!(#[test]  ticket_envelope_commitment_mismatch_is_rejected => {
         let handle = StreamingHandle::new();
         let base_ready = sample_ticket_ready("ticket-envelope-mismatch", 0x31, 0x41);
 
@@ -4722,13 +5025,7 @@ mod tests {
         };
         streaming_route = streaming_route.with_ticket(envelope);
 
-        let binding = StreamingRouteBinding::new(streaming_route.clone(), 0, 16, true);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![binding],
-        );
+        let ready = ticket_ready_with_route(&base_ready, streaming_route.clone(), 0, 16, true);
 
         let err = handle
             .apply_ticket_ready(&ready)
@@ -4736,28 +5033,20 @@ mod tests {
         match err {
             StreamingProcessError::TicketEnvelopeInvalid { route_id, .. } => {
                 let expected: [u8; iroha_crypto::Hash::LENGTH] = streaming_route.route_id;
-                assert_eq!(route_id, expected);
+                streaming_exact_check! { assert_eq!(route_id, expected); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn manifest_publisher_sends_manifest_and_hint() {
-        let viewer_keys = checked_random_keypair();
-        let viewer_peer = make_peer(&viewer_keys, 13900);
-        let handle = StreamingHandle::new();
-        let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+    streaming_test!(#[test]  manifest_publisher_sends_manifest_and_hint => {
+        let (handle, viewer_peer, resolution) = peer_capability_fixture(
+            StreamingHandle::new(),
+            checked_random_keypair(),
+            13900,
+            CapabilityRole::Publisher,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
         let ready = sample_ticket_ready("manifest-publisher", 0x11, 0xA0);
         handle
             .apply_ticket_ready(&ready)
@@ -4807,44 +5096,29 @@ mod tests {
             .expect("manifest announce");
 
         let frames = tx.frames();
-        assert_eq!(frames.len(), 2, "manifest and feedback hint expected");
-        assert_eq!(frames[0].0, viewer_peer.id().clone());
+        streaming_exact_check! { assert_eq!(frames.len(), 2, "manifest and feedback hint expected"); assert_eq!(frames[0].0, viewer_peer.id().clone()); }
         match &frames[0].1 {
             ControlFrame::ManifestAnnounce(frame) => {
-                assert_eq!(frame.manifest.transport_capabilities_hash, transport_hash);
-                assert_eq!(frame.manifest.stream_id, hash_with(0x11));
+                streaming_exact_check! { assert_eq!(frame.manifest.transport_capabilities_hash, transport_hash); assert_eq!(frame.manifest.stream_id, hash_with(0x11)); }
             }
             other => panic!("unexpected frame: {other:?}"),
         }
         match &frames[1].1 {
             ControlFrame::FeedbackHint(out_hint) => {
-                assert_eq!(out_hint.stream_id, hash_with(0x11));
-                assert_eq!(out_hint.parity_chunks, 2);
-                assert_eq!(
-                    out_hint.report_interval_ms,
-                    resolution.fec_feedback_interval_ms
-                );
+                streaming_exact_check! { assert_eq!(out_hint.stream_id, hash_with(0x11)); assert_eq!(out_hint.parity_chunks, 2); assert_eq!( out_hint.report_interval_ms, resolution.fec_feedback_interval_ms); }
             }
             other => panic!("unexpected frame: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn manifest_publisher_emits_manifest_without_feedback_when_missing_state() {
-        let viewer_keys = checked_random_keypair();
-        let viewer_peer = make_peer(&viewer_keys, 13950);
-        let handle = StreamingHandle::new();
-        let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+    streaming_test!(#[test]  manifest_publisher_emits_manifest_without_feedback_when_missing_state => {
+        let (handle, viewer_peer, resolution) = peer_capability_fixture(
+            StreamingHandle::new(),
+            checked_random_keypair(),
+            13950,
+            CapabilityRole::Publisher,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
         let ready = sample_ticket_ready("manifest-publisher-no-feedback", 0x11, 0xA0);
         handle
             .apply_ticket_ready(&ready)
@@ -4861,17 +5135,16 @@ mod tests {
             .expect("manifest announce without feedback");
 
         let frames = tx.frames();
-        assert_eq!(frames.len(), 1, "only manifest expected without feedback");
+        streaming_exact_check! { assert_eq!(frames.len(), 1, "only manifest expected without feedback"); }
         match &frames[0].1 {
             ControlFrame::ManifestAnnounce(frame) => {
-                assert_eq!(frame.manifest.transport_capabilities_hash, transport_hash);
+                streaming_exact_check! { assert_eq!(frame.manifest.transport_capabilities_hash, transport_hash); }
             }
             other => panic!("unexpected frame: {other:?}"),
         }
-    }
+    });
 
-    #[test]
-    fn manifest_requires_privacy_route_ack_before_delivery() {
+    streaming_test!(#[test]  manifest_requires_privacy_route_ack_before_delivery => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13960);
         let handle = StreamingHandle::new();
@@ -4881,40 +5154,20 @@ mod tests {
         let resolution = sample_resolution();
         let negotiated =
             CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED | 0b101);
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Publisher, negotiated)
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            negotiated,
+        );
 
         let stream_id = hash_with(0x91);
         let route = privacy_route_with_seed(0xA1, 24);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0x91, 0x92);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
+        let ready = register_privacy_route(&handle, "nsc", 0x91, 0x92, &route, false);
         let ticket_id = stream_hash_from_crypto(ready.ticket_id());
-        let routes = vec![streaming_route];
-        handle
-            .register_stream_ticket(&ready, routes)
-            .expect("register stream ticket");
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_id;
-        manifest.segment_number = 8;
-        manifest.content_key_id = 77;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let manifest = manifest_for_ticket(&ready, 8, 77);
 
         let updates = handle
             .prepare_privacy_route_updates(
@@ -4924,30 +5177,14 @@ mod tests {
                 manifest.segment_number + 3,
             )
             .expect("prepare privacy route updates");
-        assert_eq!(updates.len(), 1, "single route provision expected");
+        streaming_exact_check! { assert_eq!(updates.len(), 1, "single route provision expected"); }
         let prepared = &updates[0];
-        assert_eq!(prepared.update.route_id, route.route_id);
-        assert_eq!(prepared.update.stream_id, stream_id);
-        assert_eq!(prepared.update.content_key_id, manifest.content_key_id);
-        assert_eq!(prepared.update.valid_from_segment, manifest.segment_number);
-        assert_eq!(
-            prepared.update.valid_until_segment,
-            route.expiry_segment.min(manifest.segment_number + 3)
-        );
-        assert_eq!(prepared.update.exit_token, route.ticket_exit);
-        assert_eq!(prepared.exit_relay, route.exit);
+        streaming_exact_check! { assert_eq!(prepared.update.route_id, route.route_id); assert_eq!(prepared.update.stream_id, stream_id); assert_eq!(prepared.update.content_key_id, manifest.content_key_id); assert_eq!(prepared.update.valid_from_segment, manifest.segment_number); assert_eq!( prepared.update.valid_until_segment, route.expiry_segment.min(manifest.segment_number + 3)); assert_eq!(prepared.update.exit_token, route.ticket_exit); assert_eq!(prepared.exit_relay, route.exit); }
 
         let err = publisher
             .announce(&viewer_peer, manifest.clone(), None)
             .expect_err("manifest must be gated until privacy route is acknowledged");
-        assert!(matches!(
-            err,
-            StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id
-        ));
-        assert!(
-            tx.frames().is_empty(),
-            "no frames should be sent before the privacy route is acknowledged"
-        );
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id )); assert!( tx.frames().is_empty(), "no frames should be sent before the privacy route is acknowledged"); }
 
         handle
             .record_privacy_route_ack(&route.route_id)
@@ -4958,10 +5195,7 @@ mod tests {
             .expect("manifest should be delivered once the route is acknowledged");
 
         let frames = tx.frames();
-        assert!(
-            !frames.is_empty(),
-            "expected manifest frames once privacy route is acknowledged"
-        );
+        streaming_exact_check! { assert!( !frames.is_empty(), "expected manifest frames once privacy route is acknowledged"); }
 
         let manifest_frame = frames
             .iter()
@@ -4971,20 +5205,10 @@ mod tests {
             })
             .expect("manifest announce frame present");
 
-        assert_eq!(
-            manifest_frame.privacy_routes,
-            vec![route.clone()],
-            "acknowledged routes should populate the manifest"
-        );
-        assert_eq!(
-            manifest_frame.public_metadata.access_policy_id,
-            Some(ticket_id),
-            "manifest should advertise the ticket id as access policy"
-        );
-    }
+        streaming_exact_check! { assert_eq!( manifest_frame.privacy_routes, vec![route.clone()], "acknowledged routes should populate the manifest"); assert_eq!( manifest_frame.public_metadata.access_policy_id, Some(ticket_id), "manifest should advertise the ticket id as access policy"); }
+    });
 
-    #[test]
-    fn manifest_publisher_triggers_privacy_route_provisioning() {
+    streaming_test!(#[test]  manifest_publisher_triggers_privacy_route_provisioning => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13961);
         let mut handle = StreamingHandle::new();
@@ -4992,47 +5216,19 @@ mod tests {
         handle.set_soranet_transport(Some(Arc::new(recorder.clone())));
 
         let route = soranet_privacy_route(0xB6, 24);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0x19, 0x29);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
+        let ready = register_privacy_route(&handle, "nsc", 0x19, 0x29, &route, false);
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_hash_from_crypto(ready.stream_id());
-        manifest.segment_number = 8;
-        manifest.content_key_id = 64;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let manifest = manifest_for_ticket(&ready, 8, 64);
 
         let tx = TestControlTx::default();
         let publisher = ManifestPublisher::new(handle, tx);
         let err = publisher
             .announce(&viewer_peer, manifest, None)
             .expect_err("manifest must be gated until privacy route is acknowledged");
-        assert!(matches!(
-            err,
-            StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id
-        ));
-        assert!(
-            recorder.wait_for_calls(1, Duration::from_millis(250)),
-            "auto-provisioning should call the SoraNet transport"
-        );
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id )); assert!( recorder.wait_for_calls(1, Duration::from_millis(250)), "auto-provisioning should call the SoraNet transport"); }
+    });
 
-    #[test]
-    fn manifest_publisher_skips_provisioning_when_disabled() {
+    streaming_test!(#[test]  manifest_publisher_skips_provisioning_when_disabled => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13962);
         let mut handle = StreamingHandle::new();
@@ -5043,28 +5239,20 @@ mod tests {
         handle.set_soranet_transport(Some(Arc::new(recorder.clone())));
 
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let ready = sample_ticket_ready("nsc", 0x1A, 0x2A);
         handle
             .apply_ticket_ready(&ready)
             .expect("ticket ready must register before announce");
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_hash_from_crypto(ready.stream_id());
-        manifest.segment_number = 8;
-        manifest.content_key_id = 64;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let manifest = manifest_for_ticket(&ready, 8, 64);
 
         let tx = TestControlTx::default();
         let publisher = ManifestPublisher::new(handle, tx);
@@ -5072,118 +5260,48 @@ mod tests {
             .announce(&viewer_peer, manifest, None)
             .expect("manifest announce when provisioning disabled");
 
-        assert!(
-            recorder.calls().is_empty(),
-            "provisioning should be skipped when disabled"
-        );
-    }
+        streaming_exact_check! { assert!( recorder.calls().is_empty(), "provisioning should be skipped when disabled"); }
+    });
 
-    #[test]
-    fn prepare_privacy_route_updates_for_manifest_uses_window_segments() {
+    streaming_test!(#[test]  prepare_privacy_route_updates_for_manifest_uses_window_segments => {
         let mut handle = StreamingHandle::new();
         let mut config = actual::StreamingSoranet::from_defaults();
         config.provision_window_segments = 4;
         handle.set_soranet_config(&config);
 
         let route = soranet_privacy_route(0xB7, 24);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0x21, 0x31);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
+        let ready = register_privacy_route(&handle, "nsc", 0x21, 0x31, &route, false);
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_hash_from_crypto(ready.stream_id());
-        manifest.segment_number = 9;
-        manifest.content_key_id = 64;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let manifest = manifest_for_ticket(&ready, 9, 64);
 
         let updates = handle
             .prepare_privacy_route_updates_for_manifest(&manifest)
             .expect("prepare manifest privacy route updates");
-        assert_eq!(updates.len(), 1);
+        streaming_exact_check! { assert_eq!(updates.len(), 1); }
         let prepared = &updates[0];
-        assert_eq!(prepared.update.valid_from_segment, 9);
-        assert_eq!(prepared.update.valid_until_segment, 11);
-    }
+        streaming_exact_check! { assert_eq!(prepared.update.valid_from_segment, 9); assert_eq!(prepared.update.valid_until_segment, 11); }
+    });
 
-    #[test]
-    fn prepare_privacy_route_updates_does_not_call_transport() {
+    streaming_test!(#[test]  prepare_privacy_route_updates_does_not_call_transport => {
         let mut handle = StreamingHandle::new();
         let recorder = RecordingSoranetTransport::default();
         handle.set_soranet_transport(Some(Arc::new(recorder.clone())));
 
         let route = soranet_privacy_route(0xB5, 24);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0x31, 0x32);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
+        let ready = register_privacy_route(&handle, "nsc", 0x31, 0x32, &route, false);
 
         let stream_id = stream_hash_from_crypto(ready.stream_id());
         let updates = handle
             .prepare_privacy_route_updates(&stream_id, 77, 0, 8)
             .expect("prepare privacy route updates");
-        assert_eq!(updates.len(), 1, "single route provision expected");
-        assert!(
-            updates[0].update.soranet.is_some(),
-            "soranet metadata must be surfaced in prepared update"
-        );
+        streaming_exact_check! { assert_eq!(updates.len(), 1, "single route provision expected"); assert!( updates[0].update.soranet.is_some(), "soranet metadata must be surfaced in prepared update"); }
 
-        assert!(
-            recorder.calls().is_empty(),
-            "prepare_privacy_route_updates should not invoke transport I/O"
-        );
-    }
+        streaming_exact_check! { assert!( recorder.calls().is_empty(), "prepare_privacy_route_updates should not invoke transport I/O"); }
+    });
 
-    #[test]
-    fn filesystem_soranet_provisioner_writes_updates_to_disk() {
-        let dir = tempdir().expect("create temp dir");
+    streaming_test!(#[test]  filesystem_soranet_provisioner_writes_updates_to_disk => {
+        let (dir, exit, update) = filesystem_route_fixture();
         let provisioner = FilesystemSoranetProvisioner::new(dir.path().to_path_buf(), 0);
-        let exit = PrivacyRelay {
-            relay_id: hash_with(0xE1),
-            endpoint: Multiaddr::from("/dns/exit-relay/udp/9443/quic"),
-            key_fingerprint: hash_with(0xE2),
-            capabilities: PrivacyCapabilities::from_bits(0b101),
-        };
-        let update = PrivacyRouteUpdate {
-            route_id: hash_with(0xA1),
-            stream_id: hash_with(0xB2),
-            content_key_id: 17,
-            valid_from_segment: 4,
-            valid_until_segment: 9,
-            exit_token: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            soranet: Some(SoranetRoute {
-                channel_id: SoranetChannelId::new(hash_with(0xC3)),
-                exit_multiaddr: Multiaddr::from("/dns/torii/udp/9443/quic"),
-                padding_budget_ms: Some(25),
-                access_kind: SoranetAccessKind::Authenticated,
-                stream_tag: SoranetStreamTag::NoritoStream,
-            }),
-        };
 
         provisioner
             .provision_privacy_route(&update, &exit)
@@ -5193,31 +5311,23 @@ mod tests {
             .path()
             .join(format!("exit-{}", hex::encode(exit.relay_id)))
             .join(NORITO_STREAM_SUBDIR);
-        assert!(
-            exit_dir.is_dir(),
-            "provisioner should create exit-specific directory"
-        );
+        streaming_exact_check! { assert!( exit_dir.is_dir(), "provisioner should create exit-specific directory"); }
         let mut entries = fs::read_dir(&exit_dir)
             .expect("read spool directory")
             .map(|res| res.expect("dir entry").path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "norito"))
             .collect::<Vec<_>>();
         entries.sort();
-        assert_eq!(
-            entries.len(),
-            1,
-            "exactly one queued privacy route update expected"
-        );
+        streaming_exact_check! { assert_eq!( entries.len(), 1, "exactly one queued privacy route update expected"); }
 
         let encoded = fs::read(&entries[0]).expect("read spooled file");
         let decoded: PrivacyRouteUpdate =
             decode_from_bytes(&encoded).expect("decode privacy route update");
-        assert_eq!(decoded, update);
-    }
+        streaming_exact_check! { assert_eq!(decoded, update); }
+    });
 
-    #[test]
-    fn filesystem_soranet_provisioner_rejects_when_budget_exceeded() {
-        let dir = tempdir().expect("create temp dir");
+    streaming_test!(#[test]  filesystem_soranet_provisioner_rejects_when_budget_exceeded => {
+        let (dir, exit, update) = filesystem_route_fixture();
         #[cfg(feature = "telemetry")]
         let metrics = Arc::new(crate::telemetry::Metrics::default());
         #[cfg(feature = "telemetry")]
@@ -5228,53 +5338,17 @@ mod tests {
             let base = base.with_telemetry(telemetry);
             base
         };
-        let exit = PrivacyRelay {
-            relay_id: hash_with(0xE1),
-            endpoint: Multiaddr::from("/dns/exit-relay/udp/9443/quic"),
-            key_fingerprint: hash_with(0xE2),
-            capabilities: PrivacyCapabilities::from_bits(0b101),
-        };
-        let update = PrivacyRouteUpdate {
-            route_id: hash_with(0xA1),
-            stream_id: hash_with(0xB2),
-            content_key_id: 17,
-            valid_from_segment: 4,
-            valid_until_segment: 9,
-            exit_token: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            soranet: Some(SoranetRoute {
-                channel_id: SoranetChannelId::new(hash_with(0xC3)),
-                exit_multiaddr: Multiaddr::from("/dns/torii/udp/9443/quic"),
-                padding_budget_ms: Some(25),
-                access_kind: SoranetAccessKind::Authenticated,
-                stream_tag: SoranetStreamTag::NoritoStream,
-            }),
-        };
-
         let err = provisioner
             .provision_privacy_route(&update, &exit)
             .expect_err("spool budget should reject updates");
-        assert!(err.to_string().contains("spool budget"));
+        streaming_exact_check! { assert!(err.to_string().contains("spool budget")); }
         #[cfg(feature = "telemetry")]
         {
-            assert_eq!(
-                metrics
-                    .storage_budget_exceeded_total
-                    .with_label_values(&["soranet_spool"])
-                    .get(),
-                1
-            );
-            assert_eq!(
-                metrics
-                    .storage_budget_bytes_limit
-                    .with_label_values(&["soranet_spool"])
-                    .get(),
-                1
-            );
+            streaming_exact_check! { assert_eq!( metrics .storage_budget_exceeded_total .with_label_values(&["soranet_spool"]) .get(), 1); assert_eq!( metrics .storage_budget_bytes_limit .with_label_values(&["soranet_spool"]) .get(), 1); }
         }
-    }
+    });
 
-    #[test]
-    fn filesystem_soranet_provisioner_routes_kaigi_updates() {
+    streaming_test!(#[test]  filesystem_soranet_provisioner_routes_kaigi_updates => {
         let dir = tempdir().expect("create temp dir");
         let provisioner = FilesystemSoranetProvisioner::new(dir.path().to_path_buf(), 0);
         let exit = PrivacyRelay {
@@ -5307,60 +5381,34 @@ mod tests {
             .path()
             .join(format!("exit-{}", hex::encode(exit.relay_id)))
             .join(KAIGI_STREAM_SUBDIR);
-        assert!(
-            exit_dir.is_dir(),
-            "provisioner should create kaigi-specific directory"
-        );
+        streaming_exact_check! { assert!( exit_dir.is_dir(), "provisioner should create kaigi-specific directory"); }
         let entries = fs::read_dir(&exit_dir)
             .expect("read kaigi spool directory")
             .map(|res| res.expect("dir entry").path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "norito"))
             .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 1);
-    }
+        streaming_exact_check! { assert_eq!(entries.len(), 1); }
+    });
 
-    #[test]
-    fn prepare_privacy_route_updates_uses_soranet_defaults() {
+    streaming_test!(#[test]  prepare_privacy_route_updates_uses_soranet_defaults => {
         let mut handle = StreamingHandle::new();
         let recorder = RecordingSoranetTransport::default();
         handle.set_soranet_transport(Some(Arc::new(recorder.clone())));
         let config = actual::StreamingSoranet::from_defaults();
         handle.set_soranet_config(&config);
 
-        let streaming_route = streaming_route_from_privacy(&sample_privacy_route());
-        let base_ready = sample_ticket_ready("nsc", 0x52, 0x62);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                streaming_route.expiry_segment,
-                false,
-            )],
-        );
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
+        let route = sample_privacy_route();
+        let ready = register_privacy_route(&handle, "nsc", 0x52, 0x62, &route, false);
 
         let stream_id = stream_hash_from_crypto(ready.stream_id());
         let updates = handle
             .prepare_privacy_route_updates(&stream_id, 91, 0, 12)
             .expect("prepare privacy route updates");
 
-        assert!(
-            updates.iter().all(|update| update.update.soranet.is_some()),
-            "expected prepared updates to include SoraNet metadata derived from defaults"
-        );
-        assert!(
-            recorder.calls().is_empty(),
-            "prepare_privacy_route_updates should not invoke SoraNet transport"
-        );
-    }
+        streaming_exact_check! { assert!( updates.iter().all(|update| update.update.soranet.is_some()), "expected prepared updates to include SoraNet metadata derived from defaults"); assert!( recorder.calls().is_empty(), "prepare_privacy_route_updates should not invoke SoraNet transport"); }
+    });
 
-    #[test]
-    fn soranet_provision_queue_reports_backpressure() {
+    streaming_test!(#[test]  soranet_provision_queue_reports_backpressure => {
         let mut handle = StreamingHandle::new();
         let mut config = actual::StreamingSoranet::from_defaults();
         config.provision_queue_capacity = 1;
@@ -5399,7 +5447,7 @@ mod tests {
             .expect_err("queue capacity should trigger backpressure");
         match err {
             StreamingProcessError::SoranetProvision { source, .. } => {
-                assert_eq!(source.to_string(), "soranet provision queue full");
+                streaming_exact_check! { assert_eq!(source.to_string(), "soranet provision queue full"); }
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -5407,10 +5455,9 @@ mod tests {
         for _ in 0..3 {
             let _ = release_tx.send(());
         }
-    }
+    });
 
-    #[test]
-    fn provision_state_update_ignores_missing_ticket() {
+    streaming_test!(#[test]  provision_state_update_ignores_missing_ticket => {
         let handle = StreamingHandle::new();
         let route = sample_privacy_route();
         let streaming_route = streaming_route_from_privacy(&route);
@@ -5429,14 +5476,10 @@ mod tests {
             &route.route_id,
             1,
         );
-        assert!(
-            handle_provisioned_state_update(result, stream_id, route.route_id).is_ok(),
-            "missing tickets should be ignored after provisioning races"
-        );
-    }
+        streaming_exact_check! { assert!( handle_provisioned_state_update(result, stream_id, route.route_id).is_ok(), "missing tickets should be ignored after provisioning races"); }
+    });
 
-    #[test]
-    fn set_soranet_config_populates_missing_metadata() {
+    streaming_test!(#[test]  set_soranet_config_populates_missing_metadata => {
         let mut config = actual::StreamingSoranet::from_defaults();
         config.exit_multiaddr = "/dns/exit-default.test/quic".to_owned();
         config.padding_budget_ms = Some(37);
@@ -5469,9 +5512,7 @@ mod tests {
             .soranet()
             .expect("soranet defaults must be attached");
 
-        assert_eq!(soranet.exit_multiaddr, config.exit_multiaddr);
-        assert_eq!(soranet.padding_budget_ms(), config.padding_budget_ms);
-        assert_eq!(soranet.access_kind, StreamingSoranetAccessKind::ReadOnly);
+        streaming_exact_check! { assert_eq!(soranet.exit_multiaddr, config.exit_multiaddr); assert_eq!(soranet.padding_budget_ms(), config.padding_budget_ms); assert_eq!(soranet.access_kind, StreamingSoranetAccessKind::ReadOnly); }
 
         let expected_channel: [u8; 32] = {
             let mut hasher = Blake3Hasher::new();
@@ -5480,11 +5521,10 @@ mod tests {
             hasher.update(&route_state.route.route_id);
             hasher.finalize().into()
         };
-        assert_eq!(soranet.channel_id, expected_channel);
-    }
+        streaming_exact_check! { assert_eq!(soranet.channel_id, expected_channel); }
+    });
 
-    #[test]
-    fn set_soranet_config_disabled_skips_population() {
+    streaming_test!(#[test]  set_soranet_config_disabled_skips_population => {
         let mut config = actual::StreamingSoranet::from_defaults();
         config.enabled = false;
 
@@ -5509,14 +5549,10 @@ mod tests {
             .expect("ticket state lock");
         let state = tickets.get(&stream_id).expect("ticket registered");
         let route_state = state.routes.values().next().expect("route entry present");
-        assert!(
-            route_state.route.soranet().is_none(),
-            "soranet metadata should not attach when disabled"
-        );
-    }
+        streaming_exact_check! { assert!( route_state.route.soranet().is_none(), "soranet metadata should not attach when disabled"); }
+    });
 
-    #[test]
-    fn privacy_route_expiry_blocks_updates_and_manifest() {
+    streaming_test!(#[test]  privacy_route_expiry_blocks_updates_and_manifest => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13961);
         let handle = StreamingHandle::new();
@@ -5524,47 +5560,24 @@ mod tests {
         let publisher = ManifestPublisher::new(handle.clone(), tx);
 
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(0b11),
-            )
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(0b11),
+        );
 
         let stream_id = hash_with(0xA3);
         let route = privacy_route_with_seed(0xB1, 5);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0xA3, 0xA4);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
+        let ready = register_privacy_route(&handle, "nsc", 0xA3, 0xA4, &route, false);
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_id;
-        manifest.segment_number = 4;
-        manifest.content_key_id = 33;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let mut manifest = manifest_for_ticket(&ready, 4, 33);
 
         let initial_updates = handle
             .prepare_privacy_route_updates(&stream_id, 33, 3, 5)
             .expect("prepare updates within validity window");
-        assert_eq!(initial_updates.len(), 1, "expected one initial update");
+        streaming_exact_check! { assert_eq!(initial_updates.len(), 1, "expected one initial update"); }
         handle
             .record_privacy_route_ack(&route.route_id)
             .expect("ack initial route provisioning");
@@ -5572,28 +5585,16 @@ mod tests {
         let expired_err = handle
             .prepare_privacy_route_updates(&stream_id, 33, 6, 7)
             .expect_err("updates beyond expiry must fail");
-        assert!(matches!(
-            expired_err,
-            StreamingProcessError::PrivacyRouteExpired {
-                route_id,
-                expiry_segment,
-                requested_segment
-            } if route_id == route.route_id && expiry_segment == 5 && requested_segment == 6
-        ));
+        streaming_exact_check! { assert!(matches!( expired_err, StreamingProcessError::PrivacyRouteExpired { route_id, expiry_segment, requested_segment } if route_id == route.route_id && expiry_segment == 5 && requested_segment == 6 )); }
 
         manifest.segment_number = 6;
         let announce_err = publisher
             .announce(&viewer_peer, manifest, None)
             .expect_err("manifest past expiry must be rejected");
-        assert!(matches!(
-        announce_err,
-        StreamingProcessError::NoActivePrivacyRoutes { stream, segment }
-            if stream == stream_id && segment == 6
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( announce_err, StreamingProcessError::NoActivePrivacyRoutes { stream, segment } if stream == stream_id && segment == 6 )); }
+    });
 
-    #[test]
-    fn sync_policy_detects_hard_cap() {
+    streaming_test!(#[test]  sync_policy_detects_hard_cap => {
         let policy = SyncPolicy {
             enabled: true,
             observe_only: false,
@@ -5611,18 +5612,10 @@ mod tests {
             ewma_av_drift_ms: 4,
             violation_count: 1,
         };
-        assert!(matches!(
-            policy.violation(&diagnostics),
-            Some(SyncViolation::HardCap {
-                observed_ms: 15,
-                hard_cap_ms: 12,
-                window_ms: 250
-            })
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( policy.violation(&diagnostics), Some(SyncViolation::HardCap { observed_ms: 15, hard_cap_ms: 12, window_ms: 250 }) )); }
+    });
 
-    #[test]
-    fn receiver_report_violation_returns_error() {
+    streaming_test!(#[test]  receiver_report_violation_returns_error => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13855);
         let handle = StreamingHandle::new().with_sync_policy(SyncPolicy {
@@ -5667,15 +5660,10 @@ mod tests {
         let err = handle
             .process_control_frame(&viewer_peer, &ControlFrame::ReceiverReport(report))
             .expect_err("violation must be surfaced");
-        assert!(matches!(
-            err,
-            StreamingProcessError::AudioSyncViolation { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::AudioSyncViolation { .. } )); }
+    });
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn privacy_route_reprovision_required_for_extended_window() {
+    streaming_test!(#[test] #[allow(clippy::too_many_lines)]  privacy_route_reprovision_required_for_extended_window => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13962);
         let handle = StreamingHandle::new();
@@ -5683,49 +5671,28 @@ mod tests {
         let resolution = sample_resolution();
         let negotiated =
             CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED | 0b101);
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Publisher, negotiated)
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            negotiated,
+        );
 
         let stream_id = hash_with(0xC1);
         let route = privacy_route_with_seed(0xD1, 40);
-        let streaming_route = streaming_route_from_privacy(&route);
-        let base_ready = sample_ticket_ready("nsc", 0xC1, 0xC2);
-        let ready = StreamingTicketReady::new(
-            base_ready.domain().clone(),
-            *base_ready.stream_id(),
-            base_ready.ticket().clone(),
-            vec![StreamingRouteBinding::new(
-                streaming_route.clone(),
-                0,
-                route.expiry_segment,
-                false,
-            )],
-        );
+        let ready = register_privacy_route(&handle, "nsc", 0xC1, 0xC2, &route, false);
         let ticket_id = stream_hash_from_crypto(ready.ticket_id());
-        handle
-            .register_stream_ticket(&ready, vec![streaming_route])
-            .expect("register stream ticket");
 
-        let mut manifest = sample_manifest();
-        manifest.stream_id = stream_id;
-        manifest.segment_number = 8;
-        manifest.content_key_id = 55;
-        manifest.public_metadata.access_policy_id = None;
-        manifest.privacy_routes.clear();
+        let manifest = manifest_for_ticket(&ready, 8, 55);
 
         // First provisioning window covers the initial segment range.
         let initial_updates = handle
             .prepare_privacy_route_updates(&stream_id, manifest.content_key_id, 8, 12)
             .expect("prepare initial route updates");
-        assert_eq!(initial_updates.len(), 1);
+        streaming_exact_check! { assert_eq!(initial_updates.len(), 1); }
         let prepared = &initial_updates[0];
-        assert_eq!(prepared.update.route_id, route.route_id);
-        assert_eq!(prepared.update.valid_from_segment, 8);
-        assert_eq!(prepared.update.valid_until_segment, 12);
+        streaming_exact_check! { assert_eq!(prepared.update.route_id, route.route_id); assert_eq!(prepared.update.valid_from_segment, 8); assert_eq!(prepared.update.valid_until_segment, 12); }
 
         handle
             .record_privacy_route_ack(&route.route_id)
@@ -5736,23 +5703,16 @@ mod tests {
         publisher_initial
             .announce(&viewer_peer, manifest.clone(), None)
             .expect("manifest delivered after initial ack");
-        assert!(
-            tx_initial
-                .frames()
-                .iter()
-                .any(|(_, frame)| matches!(frame, ControlFrame::ManifestAnnounce(_))),
-            "initial manifest announce expected after ack"
-        );
+        streaming_exact_check! { assert!( tx_initial .frames() .iter() .any(|(_, frame)| matches!(frame, ControlFrame::ManifestAnnounce(_))), "initial manifest announce expected after ack"); }
 
         // Extend the validity window; reprovisioning should be required.
         let next_segment = 13;
         let extended_updates = handle
             .prepare_privacy_route_updates(&stream_id, manifest.content_key_id, next_segment, 18)
             .expect("prepare extended route updates");
-        assert_eq!(extended_updates.len(), 1);
+        streaming_exact_check! { assert_eq!(extended_updates.len(), 1); }
         let reprovisioned = &extended_updates[0];
-        assert_eq!(reprovisioned.update.valid_from_segment, next_segment);
-        assert_eq!(reprovisioned.update.valid_until_segment, 18);
+        streaming_exact_check! { assert_eq!(reprovisioned.update.valid_from_segment, next_segment); assert_eq!(reprovisioned.update.valid_until_segment, 18); }
 
         let mut next_manifest = manifest.clone();
         next_manifest.segment_number = next_segment;
@@ -5764,14 +5724,7 @@ mod tests {
         let reprovision_err = publisher_next
             .announce(&viewer_peer, next_manifest.clone(), None)
             .expect_err("manifest must be gated until reprovisioned route is acknowledged");
-        assert!(matches!(
-            reprovision_err,
-            StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id
-        ));
-        assert!(
-            tx_next.frames().is_empty(),
-            "no frames should be sent before extended window is acknowledged"
-        );
+        streaming_exact_check! { assert!(matches!( reprovision_err, StreamingProcessError::PrivacyRouteUnacknowledged { route_id } if route_id == route.route_id )); assert!( tx_next.frames().is_empty(), "no frames should be sent before extended window is acknowledged"); }
 
         handle
             .record_privacy_route_ack(&route.route_id)
@@ -5790,42 +5743,24 @@ mod tests {
             })
             .expect("manifest announce frame present after extended ack");
 
-        assert_eq!(
-            manifest_frame.segment_number, next_segment,
-            "manifest should target the extended segment"
-        );
-        assert_eq!(
-            manifest_frame.privacy_routes,
-            vec![route.clone()],
-            "acknowledged route should populate manifest after reprovision"
-        );
-        assert_eq!(
-            manifest_frame.public_metadata.access_policy_id,
-            Some(ticket_id),
-            "manifest should advertise ticket id once reprovisioned route is acknowledged"
-        );
-    }
+        streaming_exact_check! { assert_eq!( manifest_frame.segment_number, next_segment, "manifest should target the extended segment"); assert_eq!( manifest_frame.privacy_routes, vec![route.clone()], "acknowledged route should populate manifest after reprovision"); assert_eq!( manifest_frame.public_metadata.access_policy_id, Some(ticket_id), "manifest should advertise ticket id once reprovisioned route is acknowledged"); }
+    });
 
-    #[test]
-    fn apply_manifest_capabilities_reflect_configured_features() {
+    streaming_test!(#[test]  apply_manifest_capabilities_reflect_configured_features => {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13990);
         let capabilities = CapabilityFlags::from_bits(0b101);
         let handle = StreamingHandle::new().with_capabilities(capabilities);
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(
-                    CapabilityFlags::FEATURE_ENTROPY_BUNDLED
-                        | CapabilityFlags::FEATURE_FEEDBACK_HINTS,
-                ),
-            )
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(
+                CapabilityFlags::FEATURE_ENTROPY_BUNDLED | CapabilityFlags::FEATURE_FEEDBACK_HINTS,
+            ),
+        );
 
         let mut manifest = sample_manifest();
         // overwrite capability field to ensure method updates it
@@ -5835,11 +5770,10 @@ mod tests {
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut manifest)
             .expect("apply transport hash");
 
-        assert_eq!(manifest.capabilities, handle.capabilities());
-    }
+        streaming_exact_check! { assert_eq!(manifest.capabilities, handle.capabilities()); }
+    });
 
-    #[test]
-    fn bundled_manifest_capabilities_include_entropy_and_accel_bits() {
+    streaming_test!(#[test]  bundled_manifest_capabilities_include_entropy_and_accel_bits => {
         let bundled_bits = CapabilityFlags::from_bits(
             CapabilityFlags::FEATURE_ENTROPY_BUNDLED
                 | CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD,
@@ -5851,19 +5785,16 @@ mod tests {
         let viewer_keys = checked_random_keypair();
         let viewer_peer = make_peer(&viewer_keys, 13991);
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("record capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(
-                    CapabilityFlags::FEATURE_ENTROPY_BUNDLED
-                        | CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD,
-                ),
-            )
-            .expect("record negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(
+                CapabilityFlags::FEATURE_ENTROPY_BUNDLED
+                    | CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD,
+            ),
+        );
 
         let mut manifest = sample_manifest();
         manifest.capabilities = CapabilityFlags::from_bits(0);
@@ -5872,19 +5803,8 @@ mod tests {
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut manifest)
             .expect("apply transport hash");
 
-        assert!(
-            manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "manifest should advertise bundled entropy capability"
-        );
-        assert!(
-            manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "manifest should advertise configured acceleration capability"
-        );
-    }
+        streaming_exact_check! { assert!( manifest .capabilities .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "manifest should advertise bundled entropy capability"); assert!( manifest .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "manifest should advertise configured acceleration capability"); }
+    });
 
     #[cfg(feature = "quic")]
     async fn run_publisher_transport_negotiation(
@@ -5901,11 +5821,7 @@ mod tests {
             .negotiate_publisher_transport(&viewer_peer, &mut conn, publisher_caps)
             .await
             .expect("publisher negotiation");
-        assert_eq!(ack.max_datagram_size, resolution.max_segment_datagram_size);
-        assert_eq!(
-            publisher_handle.transport_capabilities_hash(viewer_peer.id()),
-            Some(resolution.capabilities_hash())
-        );
+        streaming_exact_check! { assert_eq!(ack.max_datagram_size, resolution.max_segment_datagram_size); assert_eq!( publisher_handle.transport_capabilities_hash(viewer_peer.id()), Some(resolution.capabilities_hash())); }
         sleep(TokioDuration::from_millis(50)).await;
         conn.close();
     }
@@ -5954,17 +5870,11 @@ mod tests {
             .negotiate_viewer_transport(&publisher_peer, client.connection(), viewer_caps, report)
             .await
             .expect("viewer negotiation");
-        assert_eq!(ack.max_datagram_size, resolution.max_segment_datagram_size);
-        assert_eq!(
-            viewer_handle.transport_capabilities_hash(publisher_peer.id()),
-            Some(resolution.capabilities_hash())
-        );
+        streaming_exact_check! { assert_eq!(ack.max_datagram_size, resolution.max_segment_datagram_size); assert_eq!( viewer_handle.transport_capabilities_hash(publisher_peer.id()), Some(resolution.capabilities_hash())); }
         client.close().await;
     }
 
-    #[cfg(feature = "quic")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn negotiate_transport_records_hashes() {
+    streaming_test!(#[cfg(feature = "quic")] #[tokio::test(flavor = "multi_thread")]  async negotiate_transport_records_hashes => {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         use iroha_p2p::streaming::{StreamingServer, quic::TransportConfigSettings};
@@ -6002,38 +5912,22 @@ mod tests {
 
         tokio::join!(server_task, viewer_task);
 
-        assert!(
-            publisher_handle
-                .transport_capabilities_hash(viewer_peer.id())
-                .is_some()
-        );
-        assert!(
-            viewer_handle
-                .transport_capabilities_hash(publisher_peer.id())
-                .is_some()
-        );
+        streaming_exact_check! { assert!( publisher_handle .transport_capabilities_hash(viewer_peer.id()) .is_some()); assert!( viewer_handle .transport_capabilities_hash(publisher_peer.id()) .is_some()); }
 
         let mut manifest = sample_manifest();
 
         publisher_handle
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut manifest)
             .expect("apply transport hash");
-        assert_eq!(
-            manifest.transport_capabilities_hash,
-            publisher_handle
-                .transport_capabilities_hash(viewer_peer.id())
-                .expect("publisher hash recorded")
-        );
+        streaming_exact_check! { assert_eq!( manifest.transport_capabilities_hash, publisher_handle .transport_capabilities_hash(viewer_peer.id()) .expect("publisher hash recorded")); }
         viewer_handle
             .validate_manifest_transport_capabilities(publisher_peer.id(), &manifest)
             .expect("manifest matches negotiated capabilities");
 
         server.shutdown().await;
-    }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn privacy_requirement_without_provider_rejected() {
+    streaming_test!(#[cfg(feature = "quic")] #[test]  privacy_requirement_without_provider_rejected => {
         use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
         let handle = StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0));
         let report = CapabilityReport {
@@ -6057,24 +5951,19 @@ mod tests {
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher without privacy provider must reject viewer");
-        assert!(matches!(
-            err,
-            StreamingProcessError::PrivacyOverlayUnsupported
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::PrivacyOverlayUnsupported )); }
+    });
 
-    #[test]
-    fn publisher_rejects_bundled_manifest_without_support() {
+    streaming_test!(#[test]  publisher_rejects_bundled_manifest_without_support => {
         let handle = StreamingHandle::new();
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
         handle
             .ensure_manifest_entropy_mode_supported(&manifest)
             .expect("bundled manifests should be accepted when bundled support is required");
-    }
+    });
 
-    #[test]
-    fn bundled_manifest_without_checksum_rejected() {
+    streaming_test!(#[test]  bundled_manifest_without_checksum_rejected => {
         let handle = StreamingHandle::new();
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6082,22 +5971,16 @@ mod tests {
         let err = handle
             .ensure_manifest_entropy_mode_supported(&manifest)
             .expect_err("bundled manifests must carry a checksum");
-        assert!(matches!(
-            err,
-            StreamingProcessError::ManifestEntropyTablesMismatch { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::ManifestEntropyTablesMismatch { .. } )); }
+    });
 
-    #[test]
-    fn bundled_manifest_checksum_mismatch_rejected() {
+    streaming_test!(#[test]  bundled_manifest_checksum_mismatch_rejected => {
         let mut handle = StreamingHandle::new();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.bundle_width = 2;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::None);
         handle
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
-        assert!(handle.entropy_mode.is_bundled(), "handle must be bundled");
+        streaming_exact_check! { assert!(handle.entropy_mode.is_bundled(), "handle must be bundled"); }
 
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6106,47 +5989,30 @@ mod tests {
             .entropy_tables_checksum
             .as_mut()
             .expect("checksum set")[0] ^= 0xFF;
-        assert!(
-            manifest.entropy_mode.is_bundled(),
-            "manifest must advertise bundled entropy mode"
-        );
-        assert_ne!(
-            manifest.entropy_tables_checksum,
-            Some(handle.bundle_tables_checksum()),
-            "checksum mutation must differ"
-        );
+        streaming_exact_check! { assert!( manifest.entropy_mode.is_bundled(), "manifest must advertise bundled entropy mode"); assert_ne!( manifest.entropy_tables_checksum, Some(handle.bundle_tables_checksum()), "checksum mutation must differ"); }
 
         let err = handle
             .ensure_manifest_entropy_mode_supported(&manifest)
             .expect_err("checksum should be enforced");
-        assert!(matches!(
-            err,
-            StreamingProcessError::ManifestEntropyTablesMismatch { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::ManifestEntropyTablesMismatch { .. } )); }
+    });
 
-    #[test]
-    fn viewer_requires_negotiated_bundled_capability() {
+    streaming_test!(#[test]  viewer_requires_negotiated_bundled_capability => {
         let mut handle = StreamingHandle::new();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.bundle_width = 2;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::None);
         handle
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
         let publisher_keys = checked_random_ed25519_keypair();
         let publisher_peer = make_peer(&publisher_keys, 19001);
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&publisher_peer, CapabilityRole::Publisher, resolution)
-            .expect("record transport capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &publisher_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(0),
-            )
-            .expect("record negotiated bits");
+        record_peer_capabilities(
+            &handle,
+            &publisher_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(0),
+        );
 
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6156,36 +6022,25 @@ mod tests {
         let err = handle
             .validate_manifest_transport_capabilities(publisher_peer.id(), &manifest)
             .expect_err("viewer must reject bundled manifest without negotiated flag");
-        assert!(matches!(
-            err,
-            StreamingProcessError::ManifestEntropyModeNotNegotiated { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::ManifestEntropyModeNotNegotiated { .. } )); }
+    });
 
-    #[test]
-    fn viewer_requires_negotiated_bundle_acceleration() {
+    streaming_test!(#[test]  viewer_requires_negotiated_bundle_acceleration => {
         let mut handle = StreamingHandle::new();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
-        codec.bundle_accel = actual::BundleAcceleration::CpuSimd;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::CpuSimd);
         handle
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
         let publisher_keys = checked_random_ed25519_keypair();
         let publisher_peer = make_peer(&publisher_keys, 19011);
         let resolution = sample_resolution();
-        handle
-            .record_transport_capabilities(&publisher_peer, CapabilityRole::Publisher, resolution)
-            .expect("record transport capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &publisher_peer,
-                CapabilityRole::Publisher,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record negotiated bits");
+        record_peer_capabilities(
+            &handle,
+            &publisher_peer,
+            CapabilityRole::Publisher,
+            resolution,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6195,37 +6050,27 @@ mod tests {
         let err = handle
             .validate_manifest_transport_capabilities(publisher_peer.id(), &manifest)
             .expect_err("viewer must reject bundled manifest without negotiated acceleration flag");
-        assert!(matches!(
-            err,
-            StreamingProcessError::ManifestAccelerationNotNegotiated { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::ManifestAccelerationNotNegotiated { .. } )); }
+    });
 
-    #[test]
-    fn manifest_capabilities_track_codec_config_changes() {
+    streaming_test!(#[test]  manifest_capabilities_track_codec_config_changes => {
         let viewer_keys = checked_random_ed25519_keypair();
         let viewer_peer = make_peer(&viewer_keys, 19021);
         let resolution = sample_resolution();
 
         let mut handle =
             StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b111));
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.rans_tables_path = repo_rans_tables_path();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
+        let codec = bundled_codec(actual::BundleAcceleration::None);
         handle
             .apply_codec_config(&codec)
             .expect("bundled codec config should load");
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record viewer transport capabilities");
-        handle
-            .record_negotiated_capabilities(
-                &viewer_peer,
-                CapabilityRole::Viewer,
-                CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            )
-            .expect("record viewer negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Viewer,
+            resolution,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
 
         let mut bundled_manifest = sample_manifest();
         bundled_manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6233,40 +6078,31 @@ mod tests {
         handle
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut bundled_manifest)
             .expect("stamp bundled manifest");
-        assert!(
-            bundled_manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"
-        );
-    }
+        streaming_exact_check! { assert!( bundled_manifest .capabilities .contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled manifests must advertise FEATURE_ENTROPY_BUNDLED"); }
+    });
 
-    #[test]
-    fn bundled_manifest_updates_acceleration_bits_on_config_change() {
+    streaming_test!(#[test]  bundled_manifest_updates_acceleration_bits_on_config_change => {
         let viewer_keys = checked_random_ed25519_keypair();
         let viewer_peer = make_peer(&viewer_keys, 19031);
         let resolution = sample_resolution();
 
         let mut handle =
             StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b111));
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
-        codec.bundle_accel = actual::BundleAcceleration::CpuSimd;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let mut codec = bundled_codec(actual::BundleAcceleration::CpuSimd);
         handle
             .apply_codec_config(&codec)
             .expect("bundled codec config should load");
-        handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Viewer, resolution)
-            .expect("record viewer transport capabilities");
         let negotiated = CapabilityFlags::from_bits(
             CapabilityFlags::FEATURE_ENTROPY_BUNDLED
                 | CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD,
         );
-        handle
-            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Viewer, negotiated)
-            .expect("record viewer negotiated capabilities");
+        record_peer_capabilities(
+            &handle,
+            &viewer_peer,
+            CapabilityRole::Viewer,
+            resolution,
+            negotiated,
+        );
 
         let mut manifest = sample_manifest();
         manifest.entropy_mode = EntropyMode::RansBundled;
@@ -6276,18 +6112,7 @@ mod tests {
         handle
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut manifest)
             .expect("stamp bundled manifest");
-        assert!(
-            manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "CPU manifests must advertise FEATURE_BUNDLE_ACCEL_CPU_SIMD"
-        );
-        assert!(
-            !manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "CPU manifests must not advertise the GPU acceleration bit"
-        );
+        streaming_exact_check! { assert!( manifest .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "CPU manifests must advertise FEATURE_BUNDLE_ACCEL_CPU_SIMD"); assert!( !manifest .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "CPU manifests must not advertise the GPU acceleration bit"); }
 
         codec.bundle_accel = actual::BundleAcceleration::Gpu;
         let gpu_config = handle.apply_codec_config(&codec);
@@ -6295,7 +6120,7 @@ mod tests {
             let err = gpu_config.expect_err("cpu-only builds must reject GPU bundle acceleration");
             match err {
                 StreamingCodecConfigError::BundleAccelerationUnavailable { requested } => {
-                    assert_eq!(requested, actual::BundleAcceleration::Gpu);
+                    streaming_exact_check! { assert_eq!(requested, actual::BundleAcceleration::Gpu); }
                 }
                 other => panic!("unexpected GPU bundle acceleration error: {other:?}"),
             }
@@ -6311,101 +6136,52 @@ mod tests {
         handle
             .apply_manifest_transport_capabilities(viewer_peer.id(), &mut manifest)
             .expect("stamp manifest after switching acceleration");
-        assert!(
-            manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "GPU manifests must advertise FEATURE_BUNDLE_ACCEL_GPU"
-        );
-        assert!(
-            !manifest
-                .capabilities
-                .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "GPU manifests must drop the CPU acceleration bit"
-        );
-    }
+        streaming_exact_check! { assert!( manifest .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "GPU manifests must advertise FEATURE_BUNDLE_ACCEL_GPU"); assert!( !manifest .capabilities .contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "GPU manifests must drop the CPU acceleration bit"); }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn bundled_entropy_requires_viewer_support() {
-        use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
+    streaming_test!(#[cfg(feature = "quic")] #[test]  bundled_entropy_requires_viewer_support => {
         let mut handle =
             StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b101));
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::None);
         handle
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
 
-        let report = CapabilityReport {
-            stream_id: hash_with(0xCB),
-            endpoint_role: CapabilityRole::Viewer,
-            protocol_version: 1,
-            max_resolution: Resolution::R720p,
-            hdr_supported: false,
-            capture_hdr: false,
-            neural_bundles: Vec::new(),
-            audio_caps: AudioCapability {
-                sample_rates: vec![48_000],
-                ambisonics: false,
-                max_channels: 2,
-            },
-            feature_bits: CapabilityFlags::from_bits(0),
-            max_datagram_size: 900,
-            dplpmtud: false,
-        };
+        let report = sample_capability_report(
+            0xCB,
+            CapabilityRole::Viewer,
+            1,
+            CapabilityFlags::from_bits(0),
+        );
         let resolution = sample_resolution();
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher should reject viewers lacking bundled rANS support");
-        assert!(matches!(
-            err,
-            StreamingProcessError::BundledEntropyUnsupported
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::BundledEntropyUnsupported )); }
+    });
 
-    #[test]
-    fn normalize_viewer_feature_bits_tracks_codec_config() {
+    streaming_test!(#[test]  normalize_viewer_feature_bits_tracks_codec_config => {
         let handle = StreamingHandle::new();
         let base = CapabilityFlags::from_bits(0);
         let normalized = handle.normalize_viewer_feature_bits(base);
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled mode should advertise FEATURE_ENTROPY_BUNDLED by default"
-        );
+        streaming_exact_check! { assert!( normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled mode should advertise FEATURE_ENTROPY_BUNDLED by default"); }
 
         let mut bundled = handle.clone();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.bundle_width = 2;
-        codec.bundle_accel = actual::BundleAcceleration::CpuSimd;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::CpuSimd);
         bundled
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
         let normalized = bundled.normalize_viewer_feature_bits(base);
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled mode should advertise FEATURE_ENTROPY_BUNDLED"
-        );
-        assert!(
-            normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "bundled mode should advertise the configured acceleration bit"
-        );
+        streaming_exact_check! { assert!( normalized.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled mode should advertise FEATURE_ENTROPY_BUNDLED"); assert!( normalized.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "bundled mode should advertise the configured acceleration bit"); }
 
         let mut gpu = handle.clone();
-        let mut gpu_codec = actual::StreamingCodec::from_defaults();
-        gpu_codec.entropy_mode = EntropyMode::RansBundled;
-        gpu_codec.bundle_width = 2;
-        gpu_codec.bundle_accel = actual::BundleAcceleration::Gpu;
-        gpu_codec.rans_tables_path = repo_rans_tables_path();
+        let gpu_codec = bundled_codec(actual::BundleAcceleration::Gpu);
         let gpu_result = gpu.apply_codec_config(&gpu_codec);
         if !norito::streaming::BUNDLED_RANS_GPU_BUILD_AVAILABLE {
             let err = gpu_result.expect_err("cpu-only builds must reject GPU bundle acceleration");
             match err {
                 StreamingCodecConfigError::BundleAccelerationUnavailable { requested } => {
-                    assert_eq!(requested, actual::BundleAcceleration::Gpu);
+                    streaming_exact_check! { assert_eq!(requested, actual::BundleAcceleration::Gpu); }
                 }
                 other => panic!("unexpected GPU bundle acceleration error: {other:?}"),
             }
@@ -6413,20 +6189,12 @@ mod tests {
         }
         gpu_result.expect("bundle tables should load");
         let normalized_gpu = gpu.normalize_viewer_feature_bits(base);
-        assert!(
-            normalized_gpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "GPU acceleration should set the GPU capability bit"
-        );
-    }
+        streaming_exact_check! { assert!( normalized_gpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "GPU acceleration should set the GPU capability bit"); }
+    });
 
-    #[test]
-    fn normalize_viewer_feature_bits_strips_conflicting_acceleration_bits() {
+    streaming_test!(#[test]  normalize_viewer_feature_bits_strips_conflicting_acceleration_bits => {
         let mut cpu_handle = StreamingHandle::new();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
-        codec.bundle_accel = actual::BundleAcceleration::CpuSimd;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let mut codec = bundled_codec(actual::BundleAcceleration::CpuSimd);
         cpu_handle
             .apply_codec_config(&codec)
             .expect("CPU bundler config should load");
@@ -6435,18 +6203,7 @@ mod tests {
             CapabilityFlags::FEATURE_ENTROPY_BUNDLED | CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU,
         );
         let normalized_cpu = cpu_handle.normalize_viewer_feature_bits(gpu_bit);
-        assert!(
-            normalized_cpu.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            "bundled mode must preserve FEATURE_ENTROPY_BUNDLED"
-        );
-        assert!(
-            normalized_cpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-            "CPU handle must enforce FEATURE_BUNDLE_ACCEL_CPU_SIMD"
-        );
-        assert!(
-            !normalized_cpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-            "CPU handle must drop conflicting GPU bits"
-        );
+        streaming_exact_check! { assert!( normalized_cpu.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled mode must preserve FEATURE_ENTROPY_BUNDLED"); assert!( normalized_cpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "CPU handle must enforce FEATURE_BUNDLE_ACCEL_CPU_SIMD"); assert!( !normalized_cpu.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "CPU handle must drop conflicting GPU bits"); }
 
         let mut gpu_handle = StreamingHandle::new();
         codec.bundle_accel = actual::BundleAcceleration::Gpu;
@@ -6458,174 +6215,85 @@ mod tests {
                     | CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD,
             );
             let normalized_gpu_caps = gpu_handle.normalize_viewer_feature_bits(cpu_caps);
-            assert!(
-                normalized_gpu_caps.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-                "bundled mode must preserve FEATURE_ENTROPY_BUNDLED"
-            );
-            assert!(
-                normalized_gpu_caps.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU),
-                "GPU handle must enforce FEATURE_BUNDLE_ACCEL_GPU"
-            );
-            assert!(
-                !normalized_gpu_caps.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD),
-                "GPU handle must drop conflicting CPU bits"
-            );
+            streaming_exact_check! { assert!( normalized_gpu_caps.contains(CapabilityFlags::FEATURE_ENTROPY_BUNDLED), "bundled mode must preserve FEATURE_ENTROPY_BUNDLED"); assert!( normalized_gpu_caps.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_GPU), "GPU handle must enforce FEATURE_BUNDLE_ACCEL_GPU"); assert!( !normalized_gpu_caps.contains(CapabilityFlags::FEATURE_BUNDLE_ACCEL_CPU_SIMD), "GPU handle must drop conflicting CPU bits"); }
         } else {
             let err = gpu_result.expect_err("cpu-only builds must reject GPU bundle acceleration");
             match err {
                 StreamingCodecConfigError::BundleAccelerationUnavailable { requested } => {
-                    assert_eq!(requested, actual::BundleAcceleration::Gpu);
+                    streaming_exact_check! { assert_eq!(requested, actual::BundleAcceleration::Gpu); }
                 }
                 other => panic!("unexpected GPU bundle acceleration error: {other:?}"),
             }
         }
-    }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn unsupported_feature_bits_rejected() {
-        use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
+    streaming_test!(#[cfg(feature = "quic")] #[test]  unsupported_feature_bits_rejected => {
         let handle = StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0));
         // Request a feature bit outside the allowed mask (bit 14).
-        let report = CapabilityReport {
-            stream_id: hash_with(0xDD),
-            endpoint_role: CapabilityRole::Viewer,
-            protocol_version: 1,
-            max_resolution: Resolution::R720p,
-            hdr_supported: false,
-            capture_hdr: false,
-            neural_bundles: Vec::new(),
-            audio_caps: AudioCapability {
-                sample_rates: vec![48_000],
-                ambisonics: false,
-                max_channels: 2,
-            },
-            feature_bits: CapabilityFlags::from_bits(1 << 14),
-            max_datagram_size: 900,
-            dplpmtud: false,
-        };
+        let report = sample_capability_report(
+            0xDD,
+            CapabilityRole::Viewer,
+            1,
+            CapabilityFlags::from_bits(1 << 14),
+        );
         let resolution = sample_resolution();
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher should reject unsupported feature bits");
-        assert!(matches!(
-            err,
-            StreamingProcessError::UnsupportedFeatures { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::UnsupportedFeatures { .. } )); }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn zero_capability_report_protocol_version_rejected() {
-        use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
+    streaming_test!(#[cfg(feature = "quic")] #[test]  zero_capability_report_protocol_version_rejected => {
         let handle = StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b101));
-        let report = CapabilityReport {
-            stream_id: hash_with(0xDE),
-            endpoint_role: CapabilityRole::Viewer,
-            protocol_version: 0,
-            max_resolution: Resolution::R720p,
-            hdr_supported: false,
-            capture_hdr: false,
-            neural_bundles: Vec::new(),
-            audio_caps: AudioCapability {
-                sample_rates: vec![48_000],
-                ambisonics: false,
-                max_channels: 2,
-            },
-            feature_bits: CapabilityFlags::from_bits(0),
-            max_datagram_size: 900,
-            dplpmtud: false,
-        };
+        let report = sample_capability_report(
+            0xDE,
+            CapabilityRole::Viewer,
+            0,
+            CapabilityFlags::from_bits(0),
+        );
         let resolution = sample_resolution();
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher should reject zero protocol version");
-        assert!(matches!(
-            err,
-            StreamingProcessError::InvalidProtocolVersion { found: 0 }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::InvalidProtocolVersion { found: 0 } )); }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn non_viewer_capability_report_role_rejected() {
-        use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
-
+    streaming_test!(#[cfg(feature = "quic")] #[test]  non_viewer_capability_report_role_rejected => {
         let handle = StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b101));
-        let report = CapabilityReport {
-            stream_id: hash_with(0xDF),
-            endpoint_role: CapabilityRole::Publisher,
-            protocol_version: 1,
-            max_resolution: Resolution::R720p,
-            hdr_supported: false,
-            capture_hdr: false,
-            neural_bundles: Vec::new(),
-            audio_caps: AudioCapability {
-                sample_rates: vec![48_000],
-                ambisonics: false,
-                max_channels: 2,
-            },
-            feature_bits: CapabilityFlags::from_bits(0),
-            max_datagram_size: 900,
-            dplpmtud: false,
-        };
+        let report = sample_capability_report(
+            0xDF,
+            CapabilityRole::Publisher,
+            1,
+            CapabilityFlags::from_bits(0),
+        );
         let resolution = sample_resolution();
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher should reject non-viewer report role");
-        assert!(matches!(
-            err,
-            StreamingProcessError::InvalidCapabilityReportRole {
-                expected: CapabilityRole::Viewer,
-                found: CapabilityRole::Publisher
-            }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::InvalidCapabilityReportRole { expected: CapabilityRole::Viewer, found: CapabilityRole::Publisher } )); }
+    });
 
-    #[cfg(feature = "quic")]
-    #[test]
-    fn publisher_rejects_missing_bundle_acceleration_support() {
-        use norito::streaming::{AudioCapability, CapabilityReport, Resolution};
-
+    streaming_test!(#[cfg(feature = "quic")] #[test]  publisher_rejects_missing_bundle_acceleration_support => {
         let mut handle = StreamingHandle::new();
-        let mut codec = actual::StreamingCodec::from_defaults();
-        codec.entropy_mode = EntropyMode::RansBundled;
-        codec.bundle_width = 2;
-        codec.bundle_accel = actual::BundleAcceleration::CpuSimd;
-        codec.rans_tables_path = repo_rans_tables_path();
+        let codec = bundled_codec(actual::BundleAcceleration::CpuSimd);
         handle
             .apply_codec_config(&codec)
             .expect("bundle tables should load");
 
-        let report = CapabilityReport {
-            stream_id: hash_with(0xDE),
-            endpoint_role: CapabilityRole::Viewer,
-            protocol_version: 1,
-            max_resolution: Resolution::R720p,
-            hdr_supported: false,
-            capture_hdr: false,
-            neural_bundles: Vec::new(),
-            audio_caps: AudioCapability {
-                sample_rates: vec![48_000],
-                ambisonics: false,
-                max_channels: 2,
-            },
-            feature_bits: CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
-            max_datagram_size: 900,
-            dplpmtud: false,
-        };
+        let report = sample_capability_report(
+            0xDE,
+            CapabilityRole::Viewer,
+            1,
+            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED),
+        );
         let resolution = sample_resolution();
         let err = handle
             .build_capability_ack(&report, resolution)
             .expect_err("publisher should reject viewers lacking bundle acceleration support");
-        assert!(matches!(
-            err,
-            StreamingProcessError::BundledAccelerationUnsupported { .. }
-        ));
-    }
+        streaming_exact_check! { assert!(matches!( err, StreamingProcessError::BundledAccelerationUnsupported { .. } )); }
+    });
 
-    #[test]
-    fn snapshot_decode_tolerates_misaligned_plaintext() {
+    streaming_test!(#[test]  snapshot_decode_tolerates_misaligned_plaintext => {
         let key_pair = checked_random_keypair();
         let peer = make_peer(&key_pair, 16001);
         let resolution = sample_resolution();
@@ -6662,106 +6330,33 @@ mod tests {
         let plaintext = norito_core::to_bytes(&file).expect("canonical snapshot encode");
         let decoded =
             super::decode_snapshot_plaintext(&plaintext).expect("aligned decode succeeds");
-        assert_eq!(decoded, file);
+        streaming_exact_check! { assert_eq!(decoded, file); }
 
         let align = norito_core::archived_payload_align::<StreamingSnapshotFile>();
-        assert!(align > 1, "expected archived snapshot alignment > 1");
+        streaming_exact_check! { assert!(align > 1, "expected archived snapshot alignment > 1"); }
         let mut envelope = vec![0u8; align - 1 + plaintext.len()];
         envelope[align - 1..align - 1 + plaintext.len()].copy_from_slice(&plaintext);
         let misaligned_slice = &envelope[align - 1..align - 1 + plaintext.len()];
-        assert_eq!(misaligned_slice, plaintext.as_slice());
-        assert_ne!(
-            (misaligned_slice.as_ptr() as usize) % align,
-            0,
-            "test failed to craft a misaligned view"
-        );
+        streaming_exact_check! { assert_eq!(misaligned_slice, plaintext.as_slice()); assert_ne!( (misaligned_slice.as_ptr() as usize) % align, 0, "test failed to craft a misaligned view"); }
         let decoded =
             super::decode_snapshot_plaintext(misaligned_slice).expect("misaligned decode succeeds");
-        assert_eq!(decoded, file);
-    }
+        streaming_exact_check! { assert_eq!(decoded, file); }
+    });
 
-    #[test]
-    fn snapshot_persist_roundtrip() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let snapshot_path = dir.path().join("sessions.norito");
-
-        let publisher_keys = checked_random_ed25519_keypair();
-        let viewer_keys = checked_random_keypair();
-        let publisher_peer = make_peer(&publisher_keys, 17001);
-        let viewer_peer = make_peer(&viewer_keys, 17002);
-        let session_id = hash_with(0x55);
-        let suite = EncryptionSuite::X25519ChaCha20Poly1305(hash_with(0x66));
-        let resolution = sample_resolution();
-
-        let material = StreamingKeyMaterial::new(publisher_keys.clone())
-            .expect("publisher material requires ed25519");
-        let publisher_key = snapshot_session_key(&material);
-        let publisher_handle = StreamingHandle::with_key_material(material.clone())
-            .with_snapshot_path(snapshot_path.clone())
-            .with_snapshot_encryption_key(&publisher_key)
-            .expect("configure snapshot encryption key");
-        let viewer_key = snapshot_session_key(&material);
-        let viewer_handle = StreamingHandle::new()
-            .with_snapshot_encryption_key(&viewer_key)
-            .expect("configure viewer snapshot encryption key");
-
-        let publisher_update = publisher_handle
-            .build_key_update(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                &KeyUpdateSpec {
-                    session_id,
-                    suite: &suite,
-                    protocol_version: 1,
-                    key_counter: 1,
-                },
-                publisher_keys.private_key(),
-            )
-            .expect("publisher key update");
-
-        let publisher_frame = ControlFrame::KeyUpdate(publisher_update.clone());
-        viewer_handle
-            .process_control_frame(&publisher_peer, &publisher_frame)
-            .expect("viewer processes key update");
-
-        let viewer_update = viewer_handle
-            .build_key_update(
-                &publisher_peer,
-                CapabilityRole::Viewer,
-                &KeyUpdateSpec {
-                    session_id,
-                    suite: &suite,
-                    protocol_version: 1,
-                    key_counter: 2,
-                },
-                viewer_keys.private_key(),
-            )
-            .expect("viewer key update");
-
-        let viewer_frame = ControlFrame::KeyUpdate(viewer_update);
-        publisher_handle
-            .process_control_frame(&viewer_peer, &viewer_frame)
-            .expect("publisher processes viewer key update");
-
-        publisher_handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("publisher records capabilities");
-        viewer_handle
-            .record_transport_capabilities(&publisher_peer, CapabilityRole::Viewer, resolution)
-            .expect("viewer records capabilities");
-        let negotiated =
-            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED | 0b101);
-        publisher_handle
-            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Publisher, negotiated)
-            .expect("publisher records features");
-        viewer_handle
-            .record_negotiated_capabilities(&publisher_peer, CapabilityRole::Viewer, negotiated)
-            .expect("viewer records features");
+    streaming_test!(#[test]  snapshot_persist_roundtrip => {
+        let SnapshotRoundtripFixture {
+            _directory,
+            snapshot_path,
+            material,
+            publisher_handle,
+            viewer_peer,
+            resolution,
+        } = snapshot_roundtrip_fixture(17001, 17002, 0x55, 0x66);
 
         publisher_handle
             .persist_snapshots()
             .expect("persist streaming snapshots");
-        assert!(snapshot_path.exists(), "snapshot file should exist");
+        streaming_exact_check! { assert!(snapshot_path.exists(), "snapshot file should exist"); }
 
         let restored_key = snapshot_session_key(&material);
         let restored_handle = StreamingHandle::with_key_material(material)
@@ -6771,92 +6366,18 @@ mod tests {
         restored_handle
             .load_snapshots_from_path(&snapshot_path)
             .expect("load streaming snapshots");
-        assert!(
-            restored_handle.transport_keys(viewer_peer.id()).is_some(),
-            "restored handle should retain transport keys"
-        );
-        assert_eq!(
-            restored_handle.transport_capabilities_hash(viewer_peer.id()),
-            Some(resolution.capabilities_hash()),
-            "restored handle retains transport capability hash"
-        );
-    }
+        streaming_exact_check! { assert!( restored_handle.transport_keys(viewer_peer.id()).is_some(), "restored handle should retain transport keys"); assert_eq!( restored_handle.transport_capabilities_hash(viewer_peer.id()), Some(resolution.capabilities_hash()), "restored handle retains transport capability hash"); }
+    });
 
-    #[test]
-    fn snapshot_load_promotes_temp_file() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let snapshot_path = dir.path().join("sessions.norito");
-
-        let publisher_keys = checked_random_ed25519_keypair();
-        let viewer_keys = checked_random_keypair();
-        let publisher_peer = make_peer(&publisher_keys, 18001);
-        let viewer_peer = make_peer(&viewer_keys, 18002);
-        let session_id = hash_with(0x5A);
-        let suite = EncryptionSuite::X25519ChaCha20Poly1305(hash_with(0x6B));
-        let resolution = sample_resolution();
-
-        let material = StreamingKeyMaterial::new(publisher_keys.clone())
-            .expect("publisher material requires ed25519");
-        let publisher_key = snapshot_session_key(&material);
-        let publisher_handle = StreamingHandle::with_key_material(material.clone())
-            .with_snapshot_path(snapshot_path.clone())
-            .with_snapshot_encryption_key(&publisher_key)
-            .expect("configure snapshot encryption key");
-        let viewer_key = snapshot_session_key(&material);
-        let viewer_handle = StreamingHandle::new()
-            .with_snapshot_encryption_key(&viewer_key)
-            .expect("configure viewer snapshot encryption key");
-
-        let publisher_update = publisher_handle
-            .build_key_update(
-                &viewer_peer,
-                CapabilityRole::Publisher,
-                &KeyUpdateSpec {
-                    session_id,
-                    suite: &suite,
-                    protocol_version: 1,
-                    key_counter: 1,
-                },
-                publisher_keys.private_key(),
-            )
-            .expect("publisher key update");
-        let publisher_frame = ControlFrame::KeyUpdate(publisher_update);
-        viewer_handle
-            .process_control_frame(&publisher_peer, &publisher_frame)
-            .expect("viewer processes key update");
-
-        let viewer_update = viewer_handle
-            .build_key_update(
-                &publisher_peer,
-                CapabilityRole::Viewer,
-                &KeyUpdateSpec {
-                    session_id,
-                    suite: &suite,
-                    protocol_version: 1,
-                    key_counter: 2,
-                },
-                viewer_keys.private_key(),
-            )
-            .expect("viewer key update");
-        let viewer_frame = ControlFrame::KeyUpdate(viewer_update);
-        publisher_handle
-            .process_control_frame(&viewer_peer, &viewer_frame)
-            .expect("publisher processes viewer key update");
-
-        publisher_handle
-            .record_transport_capabilities(&viewer_peer, CapabilityRole::Publisher, resolution)
-            .expect("publisher records capabilities");
-        viewer_handle
-            .record_transport_capabilities(&publisher_peer, CapabilityRole::Viewer, resolution)
-            .expect("viewer records capabilities");
-        let negotiated =
-            CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED | 0b101);
-        publisher_handle
-            .record_negotiated_capabilities(&viewer_peer, CapabilityRole::Publisher, negotiated)
-            .expect("publisher records features");
-        viewer_handle
-            .record_negotiated_capabilities(&publisher_peer, CapabilityRole::Viewer, negotiated)
-            .expect("viewer records features");
+    streaming_test!(#[test]  snapshot_load_promotes_temp_file => {
+        let SnapshotRoundtripFixture {
+            _directory,
+            snapshot_path,
+            material,
+            publisher_handle,
+            viewer_peer,
+            ..
+        } = snapshot_roundtrip_fixture(18001, 18002, 0x5A, 0x6B);
 
         publisher_handle
             .persist_snapshots()
@@ -6872,47 +6393,30 @@ mod tests {
         restored_handle
             .load_snapshots_from_path(&snapshot_path)
             .expect("load streaming snapshots from temp");
-        assert!(snapshot_path.exists(), "snapshot file should be promoted");
-        assert!(!tmp_path.exists(), "temp snapshot file should be removed");
-        assert!(
-            restored_handle.transport_keys(viewer_peer.id()).is_some(),
-            "restored handle should retain transport keys"
-        );
-    }
+        streaming_exact_check! { assert!(snapshot_path.exists(), "snapshot file should be promoted"); assert!(!tmp_path.exists(), "temp snapshot file should be removed"); assert!( restored_handle.transport_keys(viewer_peer.id()).is_some(), "restored handle should retain transport keys"); }
+    });
 
-    #[test]
-    fn snapshot_session_key_derivation_is_deterministic() {
+    streaming_test!(#[test]  snapshot_session_key_derivation_is_deterministic => {
         let key_pair = checked_random_ed25519_keypair();
         let material = StreamingKeyMaterial::new(key_pair.clone()).expect("material created");
         let first = snapshot_session_key(&material);
         let second = snapshot_session_key(&material);
-        assert_eq!(first.payload(), second.payload());
+        streaming_exact_check! { assert_eq!(first.payload(), second.payload()); }
 
         let other_pair = checked_random_ed25519_keypair();
         let other_material = StreamingKeyMaterial::new(other_pair).expect("material created");
         let other = snapshot_session_key(&other_material);
-        assert_ne!(first.payload(), other.payload());
-    }
+        streaming_exact_check! { assert_ne!(first.payload(), other.payload()); }
+    });
 
-    #[test]
-    fn apply_crypto_config_sets_sm_feature_bit_from_build() {
+    streaming_test!(#[test]  apply_crypto_config_sets_sm_feature_bit_from_build => {
         let mut handle = StreamingHandle::new().with_capabilities(CapabilityFlags::from_bits(0b1));
         let cfg = actual::Crypto::default();
         handle.apply_crypto_config(&cfg);
         #[cfg(feature = "sm")]
-        assert!(
-            !handle
-                .capabilities()
-                .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS),
-            "SM feature bit should be cleared when SM support is disabled in config"
-        );
+        streaming_exact_check! { assert!( !handle .capabilities() .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS), "SM feature bit should be cleared when SM support is disabled in config"); }
         #[cfg(not(feature = "sm"))]
-        assert!(
-            !handle
-                .capabilities()
-                .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS),
-            "SM feature bit should be absent when the build lacks SM support"
-        );
+        streaming_exact_check! { assert!( !handle .capabilities() .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS), "SM feature bit should be absent when the build lacks SM support"); }
 
         #[cfg(feature = "sm")]
         {
@@ -6921,11 +6425,8 @@ mod tests {
             handle.apply_crypto_config(&cfg_enabled);
         }
         #[cfg(feature = "sm")]
-        assert!(
-            handle
-                .capabilities()
-                .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS),
-            "SM feature bit should be present when both build and config enable SM support"
-        );
-    }
+        streaming_exact_check! { assert!( handle .capabilities() .contains(CapabilityFlags::FEATURE_SM_TRANSACTIONS), "SM feature bit should be present when both build and config enable SM support"); }
+    });
+
+    include!("streaming/snapshot_bounds_and_capability_tests.rs");
 }

@@ -4,7 +4,7 @@
 //! - view: iterate borrowed rows and compute a checksum-like accumulator
 //! - materialize: build owned Vec<(u64, String, bool)> and perform the same work
 //!
-//! Run with: cargo bench -p norito --bench view_vs_materialize
+//! Run with: cargo bench -p norito --bench view_vs_materialize --features dev-tools
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 

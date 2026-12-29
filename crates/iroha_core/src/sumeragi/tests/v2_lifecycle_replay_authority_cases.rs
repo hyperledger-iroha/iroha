@@ -1253,41 +1253,13 @@
             )
             .next()
             .expect("certified replay evidence follows local replay authority");
-        for required in [
-            "store_pending: PendingRuntimeEffectBinding",
-            "pub(in crate::sumeragi) struct LocalValidateReplayEvidenceV1",
-            "pub(in crate::sumeragi) struct LocalProposalReadyReplayEvidenceV1",
-            "pub(in crate::sumeragi) struct LocalProposalIntentReplayEvidenceV1",
-            "fn bind_and_project_validate(",
-            "project_store_validate_successor(store_effect, validate_effect)",
-            "fn complete_local_proposal(",
-            "command_identity: LocalProposalReadyCommandIdentity",
-            "exactly_matches_proposal_intent(",
-            "exactly_matches_proposal_intent_effect(",
-            "fn bind_proposal_intent(",
-            "BodyPipelineOriginV1::LocalBody(manifest.clone())",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-001") {
             assert!(
                 local.contains(required),
                 "local replay authority omitted {required}"
             );
         }
-        for forbidden in [
-            "#[derive(Clone",
-            "#[derive(Copy",
-            "Decode",
-            "pub(in crate::sumeragi) fn source(",
-            "pub(in crate::sumeragi) fn receipt(",
-            "pub(in crate::sumeragi) fn pending(",
-            "pub(in crate::sumeragi) fn manifest(",
-            "pub(in crate::sumeragi) fn into_parts(",
-            "Arc<LocalBodyPreIntentReplaySealV1>",
-            "Arc<LocalValidateReplayEvidenceV1>",
-            "Arc<LocalProposalIntentReplayEvidenceV1>",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-002") {
             assert!(
                 !local.contains(forbidden),
                 "local replay authority exposed or reserved {forbidden}"
@@ -1313,17 +1285,7 @@
             2,
             "only the active-view and fresh local producer branches mint the composite"
         );
-        for required in [
-            "local_store_replay: BTreeMap<EffectWorkId, LocalProposalEffectOwnership>",
-            "local_validate_replay: BTreeMap<EffectWorkId, LocalValidateReplayEvidenceV1>",
-            "BTreeMap<LocalProposalReadyCommandIdentity, LocalProposalReadyReplayEvidenceV1>",
-            "BTreeMap<LocalProposalReadyCommandIdentity, LocalProposalIntentReplayEvidenceV1>",
-            ".project_exact_validate(",
-            ".complete_local_proposal(",
-            ".bind_proposal_intent(",
-            "plan_local_proposal_replay_consumptions(",
-            "retire_local_proposal_ready_replay(",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-003") {
             assert!(
                 executor.contains(required),
                 "executor omitted local replay cut {required}"
@@ -1347,41 +1309,13 @@
             .split("struct CertifiedBodyPipelineReplayFamilyV1 {")
             .next()
             .expect("certified body replay family follows Serve evidence");
-        for required in [
-            "source: CertifiedServeStorageSourceV1",
-            "struct CertifiedServeReplayEvidenceV1",
-            "struct CertifiedServeProducerTurnReplayEvidenceV1",
-            "pub(super) struct CertifiedServeReplayEvidencePairV1",
-            "family: Arc<CertifiedServeStorageReplayFamilyV1>",
-            "pub(super) fn from_post_fsync_pending(",
-            "receipt.exactly_matches_pending(authenticated)",
-            "pub(super) fn from_authenticated_recovery(",
-            "recovered.exactly_matches_persisted_payload()",
-            "recovered.local_retainer()",
-            "binary_search(&local_retainer)",
-            "pub(super) fn exactly_matches_serve_record(",
-            "pub(super) fn exactly_matches_terminal_serve_record(",
-            "pub(super) fn exactly_matches_producer_record(",
-            "pub(super) fn admission_candidate(",
-            "pub(super) fn exactly_matches_serve_carrier(",
-            "pub(super) fn exactly_matches_producer_carrier(",
-            "Some(CandidateAdmission::new(",
-            "Arc::ptr_eq(&self.serve.family, &self.producer.family)",
-            "LifecycleStageKind::CertifiedServe",
-            "LifecycleStageKind::ProducerTurn",
-            "producer_turn_key_for_serve(serve.key)",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-004") {
             assert!(
                 evidence.contains(required),
                 "Certified-Serve replay evidence omitted {required}"
             );
         }
-        for runtime_seal in [
-            "CertifiedServeStorageReplayFamilyV1",
-            "CertifiedServeReplayEvidenceV1",
-            "CertifiedServeProducerTurnReplayEvidenceV1",
-            "CertifiedServeReplayEvidencePairV1",
-        ] {
+        for runtime_seal in replay_authority_source_contract_inventory("replay-authority-005") {
             let derive = production
                 .split(runtime_seal)
                 .next()
@@ -1397,22 +1331,7 @@
                 "Serve runtime seal {runtime_seal} became codec-constructible"
             );
         }
-        for forbidden in [
-            "pub(super) fn from_parts(",
-            "pub(super) fn into_parts(",
-            "pub(super) fn source(",
-            "pub(super) fn request(",
-            "pub(super) fn certificate(",
-            "pub(super) fn payload_hash(",
-            "pub(super) fn local_retainer(",
-            "pub(super) fn encoded(",
-            "pub(super) fn authority(",
-            "pub(super) fn serve(",
-            "pub(super) fn producer(",
-            "into_concrete_evidence",
-            "pub(super) fn into_admission(",
-            "impl Drop for CertifiedServe",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-006") {
             assert!(
                 !evidence.contains(forbidden),
                 "Certified-Serve replay evidence exposed {forbidden}"
@@ -1426,12 +1345,7 @@
             .split("enum ReplayPayloadBindingV1 {")
             .next()
             .expect("replay payload binding follows Serve storage source");
-        for required in [
-            "local_retainer >= wire::MAX_VALIDATORS_PER_HEIGHT",
-            ".binary_search(&self.local_retainer)",
-            "LifecycleStageKind::CertifiedServe => LifecyclePhase::Serve",
-            "LifecycleStageKind::ProducerTurn => LifecyclePhase::ProducerTurn",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-007") {
             assert!(
                 storage.contains(required),
                 "canonical Certified-Serve source omitted {required}"
@@ -1474,24 +1388,13 @@
             .split("\n#[cfg(test)]\nmod tests {")
             .next()
             .expect("registry production prefix is bounded");
-        for required in [
-            "CertifiedServeReplayEvidencePairV1",
-            "Arc<CertifiedServeReplayEvidencePairV1>",
-            "Arc::clone(&replay_evidence)",
-            "exactly_matches_serve_carrier(",
-            "exactly_matches_terminal_serve_record(",
-            "exactly_matches_producer_carrier(",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-008") {
             assert!(
                 registry.contains(required),
                 "whole-pair registry ownership omitted {required}"
             );
         }
-        for forbidden in [
-            "CertifiedServeReplayEvidenceV1,",
-            "CertifiedServeProducerTurnReplayEvidenceV1,",
-            "into_concrete_evidence",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-009") {
             assert!(
                 !registry.contains(forbidden),
                 "registry decomposed Certified-Serve replay authority through {forbidden}"
@@ -1591,10 +1494,7 @@
             1,
             "only the production owner may expose negative Serve settlement"
         );
-        for terminal_method in [
-            "settle_certified_serve_completed",
-            "settle_certified_serve_negative",
-        ] {
+        for terminal_method in replay_authority_source_contract_inventory("replay-authority-010") {
             let signature_marker = format!("fn {terminal_method}(");
             let signature = projection
                 .split(signature_marker.as_str())
@@ -1603,18 +1503,7 @@
                 .split(") -> Result<(), CertifiedServeTerminalSettlementErrorV1>")
                 .next()
                 .expect("terminal owner signature is bounded");
-            for forbidden in [
-                "receipt:",
-                "payload_id",
-                "CandidateAdmission",
-                "ordinal:",
-                "digest:",
-                "ReplayEvidence",
-                "parts",
-                "route",
-                "effect",
-                "pending",
-            ] {
+            for forbidden in replay_authority_source_contract_inventory("replay-authority-011") {
                 assert!(
                     !signature.contains(forbidden),
                     "terminal owner transaction accepted raw {forbidden}"
@@ -1628,16 +1517,7 @@
             .split(") -> CertifiedServeConcreteAdmissionV1")
             .next()
             .expect("fresh Serve owner signature is bounded");
-        for forbidden in [
-            "CandidateAdmission",
-            "AdapterEffect",
-            "PendingRuntimeEffectBinding",
-            "ReplayEvidence",
-            "ordinal:",
-            "digest:",
-            "route",
-            "queue",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-012") {
             assert!(
                 !fresh_signature.contains(forbidden),
                 "fresh Serve owner transaction accepted raw {forbidden}"
@@ -1672,20 +1552,7 @@
                 "payload-first Serve ownership omitted {required}"
             );
         }
-        for required in [
-            "fn exactly_matches_fresh_staged_append(",
-            "exactly_covers_recovered_ready_work(current)",
-            "exactly_covers_recovered_ready_work_and_wal_authority(current)",
-            "carrier.matches_record(record, metadata, work.digest)",
-            "fn matches_current_ready_record(",
-            "fn exact_optional_recovered_wal_authority(",
-            "fn preflight_certified_serve_terminal_owner_state(",
-            "fn preflights_exact_staged_successor(",
-            "staged.high_water == current.high_water",
-            "staged.producer_debts == expected_debts",
-            "staged.capacity_used == expected_capacity_used",
-            "fn publish_certified_serve_terminal_transition",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-013") {
             assert!(
                 registry.contains(required),
                 "fresh Serve whole-census preflight omitted {required}"
@@ -1762,13 +1629,7 @@
         assert_eq!(family.lines().filter(|line| line.contains(':')).count(), 2);
         assert!(!family.contains("LifecycleReplayAuthorityV1"));
 
-        for runtime_seal in [
-            "AuthenticatedCertifiedFetchReplayOriginV1",
-            "CertifiedFetchReplayEvidenceV1",
-            "CertifiedStoreReplayEvidenceV1",
-            "CertifiedValidateReplayEvidenceV1",
-            "CertifiedBodyPipelineReplayFamilyV1",
-        ] {
+        for runtime_seal in replay_authority_source_contract_inventory("replay-authority-014") {
             let derive = production
                 .split(runtime_seal)
                 .next()
@@ -1784,21 +1645,7 @@
                 "runtime seal {runtime_seal} became codec-constructible"
             );
         }
-        for forbidden in [
-            "pub(crate) struct CertifiedFetchReplayEvidenceV1",
-            "pub(crate) struct CertifiedStoreReplayEvidenceV1",
-            "pub(crate) struct CertifiedValidateReplayEvidenceV1",
-            "pub(super) fn encoded(",
-            "pub(super) fn into_parts(",
-            "pub(super) fn from_parts(",
-            "pub(super) fn certificate(",
-            "pub(super) fn manifest(",
-            "pub(super) fn receipt(",
-            "pub(super) fn body_frame(",
-            "[0_u8; 32]",
-            "!= [0; 32]",
-            "== [0; 32]",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-015") {
             assert!(
                 !evidence.contains(forbidden),
                 "certified body replay evidence exposed or reserved {forbidden}"
@@ -1814,10 +1661,7 @@
             3,
             "body-transition candidate helpers must remain test-only"
         );
-        for helper in [
-            "exact_live_wal_body_successor_candidate_for_test",
-            "exact_invalid_body_report_candidate_for_test",
-        ] {
+        for helper in replay_authority_source_contract_inventory("replay-authority-016") {
             assert!(
                 production.contains(&format!("#[cfg(test)]\npub(super) fn {helper}(")),
                 "transition fixture helper {helper} lost its test-only gate"
@@ -2014,11 +1858,7 @@
             );
         }
 
-        for runtime_seal in [
-            "SignedBroadcastReplayEvidenceV1",
-            "SignedEquivocationReplayEvidenceV1",
-            "DirectSignedPendingBindingV1",
-        ] {
+        for runtime_seal in replay_authority_source_contract_inventory("replay-authority-017") {
             let derive = production
                 .split(runtime_seal)
                 .next()
@@ -2034,20 +1874,7 @@
                 "runtime seal {runtime_seal} became codec-constructible"
             );
         }
-        for forbidden in [
-            "pub(crate) struct SignedBroadcastReplayEvidenceV1",
-            "pub(crate) struct SignedEquivocationReplayEvidenceV1",
-            "pub(super) fn source(",
-            "pub(super) fn message(",
-            "pub(super) fn evidence(",
-            "pub(super) fn encoded(",
-            "pub(super) fn into_parts(",
-            "pub(super) fn pending(",
-            "pub(super) fn effect_identity(",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-018") {
             assert!(
                 !direct.contains(forbidden),
                 "direct signed replay wrapper exposed or reserved {forbidden}"
@@ -2080,37 +1907,13 @@
             .split("/// Move-only pre-intent replay seal for one exact local")
             .next()
             .expect("local body replay follows remote Proposal replay");
-        for required in [
-            "RemoteProposalStoreReplayEvidenceV1",
-            "RemoteProposalStoredReplayEvidenceV1",
-            "RemoteProposalValidateReplayEvidenceV1",
-            "from_exact_authenticated_proposal(",
-            "RemoteProposalReplayMintPermit",
-            "ingress.exactly_matches_authenticated(authenticated)",
-            "certificate: None",
-            "certified_sources.is_empty()",
-            "pending.exactly_binds_adapter_effect(effect)",
-            "project_proposal_fetch_store_successor",
-            "project_store_validate_successor",
-            "bind_durable_body(",
-            "durable_body_frame_reference",
-            "ReplayPayloadBindingV1::BodyFrame",
-            "LifecycleStageKind::FetchBody",
-            "LifecycleStageKind::StoreBody",
-            "LifecycleStageKind::ValidateBody",
-            "canonical_replay_authority(",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-019") {
             assert!(
                 remote.contains(required),
                 "remote Proposal replay wrapper omitted {required}"
             );
         }
-        for wrapper in [
-            "RemoteProposalFetchReplayEvidenceV1",
-            "RemoteProposalStoreReplayEvidenceV1",
-            "RemoteProposalStoredReplayEvidenceV1",
-            "RemoteProposalValidateReplayEvidenceV1",
-        ] {
+        for wrapper in replay_authority_source_contract_inventory("replay-authority-020") {
             let derive = production
                 .split(wrapper)
                 .next()
@@ -2126,19 +1929,7 @@
                 "runtime replay wrapper {wrapper} became codec-constructible"
             );
         }
-        for forbidden in [
-            "pub(crate) struct RemoteProposal",
-            "pub(in crate::sumeragi) fn authenticated(",
-            "pub(in crate::sumeragi) fn ingress(",
-            "pub(in crate::sumeragi) fn source(",
-            "pub(in crate::sumeragi) fn proposal(",
-            "pub(in crate::sumeragi) fn pending(",
-            "pub(in crate::sumeragi) fn receipt(",
-            "pub(in crate::sumeragi) fn into_parts(",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-021") {
             assert!(
                 !remote.contains(forbidden),
                 "remote Proposal replay wrapper exposed or reserved {forbidden}"
@@ -2156,14 +1947,7 @@
             1,
             "only authenticated runtime dispatch mints remote Proposal evidence"
         );
-        for required in [
-            "remote_proposal_replay: Option<AuthenticatedRemoteProposalDispatchOrigin>",
-            "deferred_remote_proposal_replay",
-            "DeferredEventKind::ProposalReceived",
-            "bind_remote_proposal_fetch_replay(",
-            "certificate: None",
-            "exact_remote_proposal_fetch_replay(",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-022") {
             assert!(
                 runtime.contains(required),
                 "runtime remote Proposal transport omitted {required}"
@@ -2197,31 +1981,7 @@
             .split("fn exact_certified_fetch_coordinates(")
             .next()
             .expect("certified Fetch projection follows invalid-body evidence");
-        for required in [
-            "Certified(CertifiedValidateReplayEvidenceV1)",
-            "RemoteProposal(RemoteProposalValidateReplayEvidenceV1)",
-            "pub(in crate::sumeragi) struct InvalidBodyReportReplayEvidenceV1",
-            "authority: LifecycleReplayAuthorityV1",
-            "validate_origin: DurableValidateReplayEvidenceV1",
-            "report_pending: DirectSignedPendingBindingV1",
-            "pub(in crate::sumeragi) fn seal_invalid_body_report(",
-            "capability: RegisteredPrepareInvalidBodyReportCapability",
-            "capability.exactly_matches_report(report_effect)",
-            "validate_origin.exactly_matches_validate_pending(",
-            "validate_pending: &PendingRuntimeEffectBinding",
-            ".project_validate_report_invalid_certified_body_successor(",
-            ".project_validate_report_invalid_certified_body_with_registered_prepare(",
-            "DirectSignedPendingBindingV1::from_exact_effect(report_effect, report_pending)",
-            "const CANONICAL_REJECTION_CODE: u8 = 0",
-            "LifecycleReplaySourceV1::InvalidCertifiedBody",
-            "body_frame_hash: *receipt.frame_hash().as_ref()",
-            "LifecycleStageKind::ReportInvalidBody",
-            "ReplayPayloadBindingV1::None",
-            "project_sealed_invalid_body_report_candidate(",
-            "_permit: &SealedInvalidBodyReportProjectionPermit",
-            "authority_free_admission_projection(",
-            "self.authority.clone()",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-023") {
             assert!(
                 invalid.contains(required),
                 "invalid-body runtime evidence omitted {required}"
@@ -2234,25 +1994,13 @@
             .split("struct CertifiedServeStorageSourceV1 {")
             .next()
             .expect("Certified Serve source follows invalid-body source");
-        for required in [
-            "validation_origin: BodyPipelineReplaySourceV1",
-            "self.validation_origin.project(",
-            "LifecycleStageKind::ValidateBody",
-            "self.certificate.round != self.certificate.proposal_round",
-            "BodyPipelineOriginV1::Proposal(proposal)",
-            "certificate == &self.certificate && manifest == &self.outcome.manifest",
-            "BodyPipelineOriginV1::LocalBody(_)",
-            "origin_shape.key.context() != context.id()",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-024") {
             assert!(
                 persisted_invalid.contains(required),
                 "persisted invalid-body source omitted {required}"
             );
         }
-        for runtime_seal in [
-            "DurableValidateReplayEvidenceV1",
-            "InvalidBodyReportReplayEvidenceV1",
-        ] {
+        for runtime_seal in replay_authority_source_contract_inventory("replay-authority-025") {
             let derive = production
                 .split(runtime_seal)
                 .next()
@@ -2268,20 +2016,7 @@
                 "runtime seal {runtime_seal} became codec-constructible"
             );
         }
-        for forbidden in [
-            "fn from_parts(",
-            "fn into_parts(",
-            "fn certificate(",
-            "fn manifest(",
-            "fn receipt(",
-            "fn pending(",
-            "fn source(",
-            "fn encoded(",
-            "fn candidate(",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-026") {
             assert!(
                 !invalid.contains(forbidden),
                 "invalid-body evidence exposed or reserved {forbidden}"
@@ -2299,17 +2034,7 @@
             1,
             "only the fixed adapter preview mints invalid-body evidence"
         );
-        for required in [
-            "struct RegisteredPrepareInvalidBodyReportCapability",
-            "report_effect: AdapterEffect",
-            "fn registered_prepare_report_capability(",
-            ".project_validate_report_invalid_certified_body_with_registered_prepare(",
-            "PreparedInvalidBodyReportAdapterReplay",
-            "projected.as_ref() == Some(&self.child_pending)",
-            "project_invalid_body_report_candidate(",
-            "permit: &SealedInvalidBodyReportProjectionPermit",
-            ".project_sealed_invalid_body_report_candidate(",
-        ] {
+        for required in replay_authority_source_contract_inventory("replay-authority-027") {
             assert!(
                 adapter.contains(required),
                 "adapter invalid-body seal omitted {required}"
@@ -2322,14 +2047,7 @@
             .split("/// Closed classification of one direct deterministic validation rejection.")
             .next()
             .expect("direct rejection classification follows its capability");
-        for forbidden in [
-            "derive(Clone",
-            "fn into_parts(",
-            "fn certificate(",
-            "fn statement(",
-            "RegisteredPrepareInvalidBodyReportLinearity",
-            "impl Drop for RegisteredPrepareInvalidBodyReportCapability",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-028") {
             assert!(
                 !capability.contains(forbidden),
                 "registered Prepare capability exposed {forbidden}"
@@ -2373,21 +2091,7 @@
         ] {
             assert!(live.contains(required), "live WAL seal omitted {required}");
         }
-        for forbidden in [
-            "#[derive(Clone",
-            "#[derive(Copy",
-            "Decode",
-            "pub(super) fn locator(",
-            "pub(super) fn action(",
-            "pub(super) fn source(",
-            "pub(super) fn effect(",
-            "pub(super) fn pending(",
-            "into_parts",
-            "RecoveredWalFrameIdentity",
-            "!= [0; 32]",
-            "== [0; 32]",
-            "is_zero()",
-        ] {
+        for forbidden in replay_authority_source_contract_inventory("replay-authority-029") {
             assert!(
                 !live.contains(forbidden),
                 "live WAL seal exposed or reserved forbidden surface {forbidden}"
@@ -2776,4 +2480,15 @@
             ),
             Err(ReplayAuthorityValidationError::RecordMismatch)
         ));
+    }
+
+    fn replay_authority_source_contract_inventory(
+        section: &'static str,
+    ) -> impl Iterator<Item = &'static str> {
+        include_str!("../registry_assets/v2_lifecycle_replay_authority_source_contracts.tsv")
+            .lines()
+            .filter_map(move |line| {
+                line.split_once('\t')
+                    .and_then(|(owner, value)| (owner == section).then_some(value))
+            })
     }

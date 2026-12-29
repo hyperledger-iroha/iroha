@@ -23,8 +23,5 @@ fn ncb_enum_invalid_tag_detected() {
     assert!(off < body.len());
     body[off] = 2u8;
     let res = norito::columnar::view_ncb_u64_enum_bool(&body);
-    assert!(res.is_err());
-    if let Err(e) = res {
-        assert!(matches!(e, Error::InvalidTag { .. }));
-    }
+    assert!(matches!(res, Err(Error::InvalidTag { .. })));
 }

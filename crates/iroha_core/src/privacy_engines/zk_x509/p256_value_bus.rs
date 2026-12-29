@@ -3317,6 +3317,12 @@ pub(crate) fn evaluate_p256_value_bus_stark_terminal_opened_rows_v1(
 
 #[cfg(test)]
 mod tests {
+    macro_rules! p256_value_bus_exact_check {
+        (bool => $($args:tt)+) => { assert!($($args)+) };
+        (eq => $($args:tt)+) => { assert_eq!($($args)+) };
+        (ne => $($args:tt)+) => { assert_ne!($($args)+) };
+    }
+
     use super::super::p256_air::{
         ZkX509P256ArithmeticKindV1, build_zk_x509_p256_arithmetic_trace_v1,
     };
@@ -3695,34 +3701,17 @@ mod tests {
         )
         .expect("execution schedule");
         assert_eq!(execution.len(), 8 * P256_VALUE_BUS_SEGMENT_ROWS_V1);
-        assert_eq!(
-            execution
-                .iter()
-                .filter(|event| event.fixed == P256ValueBusFixedAccessV1::Inactive)
-                .count(),
-            80
-        );
+        p256_value_bus_exact_check!(eq => execution .iter() .filter(|event| event.fixed == P256ValueBusFixedAccessV1::Inactive) .count(), 80);
         for (index, segment) in trace.execution.segments.iter().enumerate() {
             assert_eq!(segment.index as usize, index);
             assert_eq!(segment.rows.len(), P256_VALUE_BUS_SEGMENT_ROWS_V1);
             if index == 0 {
                 assert_eq!(segment.product_before, [F::ONE; P256_VALUE_BUS_LANES_V1]);
             } else {
-                assert_eq!(
-                    segment.product_before,
-                    trace.execution.segments[index - 1].product_after
-                );
+                p256_value_bus_exact_check!(eq => segment.product_before, trace.execution.segments[index - 1].product_after);
             }
         }
-        assert!(
-            evaluate_zk_x509_p256_value_bus_terminal_constraints_v1(
-                &trace.execution,
-                &trace.sorted,
-            )
-            .expect("terminal constraints")
-            .iter()
-            .all(|constraint| *constraint == F::ZERO)
-        );
+        p256_value_bus_exact_check!(bool => evaluate_zk_x509_p256_value_bus_terminal_constraints_v1( &trace.execution, &trace.sorted, ) .expect("terminal constraints") .iter() .all(|constraint| *constraint == F::ZERO));
 
         let mut arithmetic_only = program;
         arithmetic_only.equalities.clear();
@@ -3752,67 +3741,17 @@ mod tests {
                 .collect(),
         };
 
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &trace,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Ok(F(3))
-        );
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &trace,
-                initial_count,
-                P256ValueIdV1(1),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Constant,
-            ),
-            Ok(F(5))
-        );
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &trace,
-                initial_count,
-                P256ValueIdV1(5),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Derived,
-            ),
-            Ok(F(15))
-        );
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &trace,
-                initial_count,
-                P256ValueIdV1(5),
-                15,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Derived,
-            ),
-            Ok(F::ZERO)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &trace, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Ok(F(3)));
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &trace, initial_count, P256ValueIdV1(1), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Constant, ), Ok(F(5)));
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &trace, initial_count, P256ValueIdV1(5), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Derived, ), Ok(F(15)));
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &trace, initial_count, P256ValueIdV1(5), 15, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Derived, ), Ok(F::ZERO));
         for (id, limb, kind, expected) in [
             (0, 0, P256ValueKindV1::Input, F(3)),
             (1, 0, P256ValueKindV1::Constant, F(5)),
             (5, 0, P256ValueKindV1::Derived, F(15)),
             (5, 15, P256ValueKindV1::Derived, F::ZERO),
         ] {
-            assert_eq!(
-                p256_value_bus_base_writer_limb_cell_v1(
-                    &base,
-                    initial_count,
-                    P256ValueIdV1(id),
-                    limb,
-                    ZkX509P256ModulusV1::BaseField,
-                    kind,
-                ),
-                Ok(expected)
-            );
+            p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &base, initial_count, P256ValueIdV1(id), limb, ZkX509P256ModulusV1::BaseField, kind, ), Ok(expected));
         }
 
         for result in [
@@ -3870,130 +3809,40 @@ mod tests {
 
         let mut wrong_endpoint = trace.clone();
         wrong_endpoint.execution.endpoint = P256ValueBusEndpointV1::Sorted;
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &wrong_endpoint,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &wrong_endpoint, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Topology));
 
         let mut wrong_address = trace.clone();
         wrong_address.execution.segments[0].rows[48].fixed = P256ValueBusFixedAccessV1::Inactive;
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &wrong_address,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &wrong_address, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Source));
 
         let mut non_limb = trace;
         non_limb.execution.segments[0].rows[48].value = F(u64::from(u16::MAX) + 1);
-        assert_eq!(
-            p256_value_bus_writer_limb_cell_v1(
-                &non_limb,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Range)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_writer_limb_cell_v1( &non_limb, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Range));
 
         let mut wrong_base_endpoint = base.clone();
         wrong_base_endpoint.endpoint = P256ValueBusEndpointV1::Sorted;
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &wrong_base_endpoint,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &wrong_base_endpoint, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Topology));
         let mut wrong_base_address = base.clone();
         wrong_base_address.rows[48].fixed = P256ValueBusFixedAccessV1::Inactive;
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &wrong_base_address,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &wrong_base_address, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Source));
         let mut coordinated_wrong_base_address = base.clone();
         coordinated_wrong_base_address.rows[48] = P256ValueBusBaseCellV1 {
             fixed: P256ValueBusFixedAccessV1::Inactive,
             value: F(u64::MAX),
         };
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &coordinated_wrong_base_address,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &coordinated_wrong_base_address, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Source));
         let mut truncated_base = base.clone();
         let _ = truncated_base.rows.pop();
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &truncated_base,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &truncated_base, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Topology));
         let mut extended_base = base.clone();
         extended_base.rows.push(P256ValueBusBaseCellV1 {
             fixed: P256ValueBusFixedAccessV1::Inactive,
             value: F::ZERO,
         });
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &extended_base,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &extended_base, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Topology));
         let mut non_limb_base = base;
         non_limb_base.rows[48].value = F(u64::from(u16::MAX) + 1);
-        assert_eq!(
-            p256_value_bus_base_writer_limb_cell_v1(
-                &non_limb_base,
-                initial_count,
-                P256ValueIdV1(0),
-                0,
-                ZkX509P256ModulusV1::BaseField,
-                P256ValueKindV1::Input,
-            ),
-            Err(P256ValueBusErrorV1::Range)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_base_writer_limb_cell_v1( &non_limb_base, initial_count, P256ValueIdV1(0), 0, ZkX509P256ModulusV1::BaseField, P256ValueKindV1::Input, ), Err(P256ValueBusErrorV1::Range));
     }
 
     #[test]
@@ -4004,43 +3853,22 @@ mod tests {
         for ordinal in 0..rows {
             let segment = ordinal / P256_VALUE_BUS_SEGMENT_ROWS_V1;
             let local = ordinal % P256_VALUE_BUS_SEGMENT_ROWS_V1;
-            assert_eq!(
-                p256_value_bus_execution_source_cell_v1(&trace, ordinal),
-                Ok((
-                    trace.execution.segments[segment].rows[local].fixed,
-                    trace.execution.segments[segment].rows[local].value,
-                ))
-            );
+            p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&trace, ordinal), Ok(( trace.execution.segments[segment].rows[local].fixed, trace.execution.segments[segment].rows[local].value, )));
         }
-        assert_eq!(
-            p256_value_bus_execution_source_cell_v1(&trace, rows),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&trace, rows), Err(P256ValueBusErrorV1::Topology));
 
         let mut wrong_endpoint = trace.clone();
         wrong_endpoint.execution.endpoint = P256ValueBusEndpointV1::Sorted;
-        assert_eq!(
-            p256_value_bus_execution_source_cell_v1(&wrong_endpoint, 0),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&wrong_endpoint, 0), Err(P256ValueBusErrorV1::Topology));
         let mut wrong_segment = trace.clone();
         wrong_segment.execution.segments[0].index = 1;
-        assert_eq!(
-            p256_value_bus_execution_source_cell_v1(&wrong_segment, 0),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&wrong_segment, 0), Err(P256ValueBusErrorV1::Topology));
         let mut short_segment = trace.clone();
         short_segment.execution.segments[0].rows.pop();
-        assert_eq!(
-            p256_value_bus_execution_source_cell_v1(&short_segment, 0),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&short_segment, 0), Err(P256ValueBusErrorV1::Topology));
         let mut non_limb = trace;
         non_limb.execution.segments[0].rows[0].value = F(u64::from(u16::MAX) + 1);
-        assert_eq!(
-            p256_value_bus_execution_source_cell_v1(&non_limb, 0),
-            Err(P256ValueBusErrorV1::Range)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_execution_source_cell_v1(&non_limb, 0), Err(P256ValueBusErrorV1::Range));
     }
 
     #[test]
@@ -4063,11 +3891,7 @@ mod tests {
             let mut changed = trace.clone();
             let value = event.value.0 as u16 ^ 1;
             set_row_value(row_mut(&mut changed.execution, ordinal), value);
-            assert_eq!(
-                validate(&changed, &program),
-                Err(P256ValueBusErrorV1::Source),
-                "source access {ordinal}"
-            );
+            p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Source), "source access {ordinal}");
             mutations += 1;
         }
         assert_eq!(mutations, 6 * 48 + 5 * 16);
@@ -4089,11 +3913,7 @@ mod tests {
         for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
             let mut row = trace.execution.segments[0].rows[0];
             row.value_bits[bit] = F(2);
-            assert_eq!(
-                validate_row_range_v1(&row),
-                Err(P256ValueBusErrorV1::Range),
-                "bit {bit}"
-            );
+            p256_value_bus_exact_check!(eq => validate_row_range_v1(&row), Err(P256ValueBusErrorV1::Range), "bit {bit}");
         }
         let mut row = trace.execution.segments[0].rows[0];
         row.value = F(1 << 16);
@@ -4107,52 +3927,24 @@ mod tests {
                 let mut changed = trace.execution.clone();
                 row_mut(&mut changed, ordinal).product_after[lane] =
                     row_mut(&mut changed, ordinal).product_after[lane].add(F::ONE);
-                assert_eq!(
-                    changed.validate(
-                        P256ValueBusEndpointV1::Execution,
-                        &expected,
-                        true,
-                        challenges(),
-                    ),
-                    Err(P256ValueBusErrorV1::Constraint),
-                    "product row {ordinal}, lane {lane}"
-                );
+                p256_value_bus_exact_check!(eq => changed.validate( P256ValueBusEndpointV1::Execution, &expected, true, challenges(), ), Err(P256ValueBusErrorV1::Constraint), "product row {ordinal}, lane {lane}");
             }
         }
 
         let inactive = 5 * P256_VALUE_BUS_SEGMENT_ROWS_V1 + 48;
-        assert_eq!(
-            trace.execution.row(inactive).expect("inactive").fixed,
-            P256ValueBusFixedAccessV1::Inactive
-        );
+        p256_value_bus_exact_check!(eq => trace.execution.row(inactive).expect("inactive").fixed, P256ValueBusFixedAccessV1::Inactive);
         let mut changed = trace.clone();
         set_row_value(row_mut(&mut changed.execution, inactive), 1);
-        assert_eq!(
-            validate(&changed, &program),
-            Err(P256ValueBusErrorV1::Range)
-        );
+        p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Range));
         let mut changed = trace.clone();
         row_mut(&mut changed.execution, inactive).fixed = trace.execution.segments[0].rows[0].fixed;
-        assert_eq!(
-            validate(&changed, &program),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Topology));
 
         let sorted_inactive = expected.len() - 1;
-        assert_eq!(
-            trace
-                .sorted
-                .row(sorted_inactive)
-                .expect("sorted inactive")
-                .fixed,
-            P256ValueBusFixedAccessV1::Inactive
-        );
+        p256_value_bus_exact_check!(eq => trace .sorted .row(sorted_inactive) .expect("sorted inactive") .fixed, P256ValueBusFixedAccessV1::Inactive);
         let mut changed = trace;
         set_row_value(row_mut(&mut changed.sorted, sorted_inactive), 1);
-        assert_eq!(
-            validate(&changed, &program),
-            Err(P256ValueBusErrorV1::Range)
-        );
+        p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Range));
     }
 
     #[test]
@@ -4225,10 +4017,7 @@ mod tests {
             modulus,
             value_kind,
         };
-        assert_eq!(
-            validate_unique_writers_v1(&duplicate_events, 11),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate_unique_writers_v1(&duplicate_events, 11), Err(P256ValueBusErrorV1::Topology));
         let mut missing_events = expected;
         let P256ValueBusFixedAccessV1::Active {
             id,
@@ -4247,17 +4036,11 @@ mod tests {
             modulus,
             value_kind,
         };
-        assert_eq!(
-            validate_unique_writers_v1(&missing_events, 11),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate_unique_writers_v1(&missing_events, 11), Err(P256ValueBusErrorV1::Topology));
 
         let mut changed_program = canonical.clone();
         changed_program.initial[0].kind = P256InitialValueKindV1::Constant;
-        assert_eq!(
-            validate(&trace, &changed_program),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate(&trace, &changed_program), Err(P256ValueBusErrorV1::Topology));
 
         let mut duplicate_writer = trace.clone();
         let read = duplicate_writer.execution.segments[0].rows[0].fixed;
@@ -4279,10 +4062,7 @@ mod tests {
             value_kind,
         };
         duplicate_writer.execution = rebuild_endpoint(&duplicate_writer.execution);
-        assert_eq!(
-            validate(&duplicate_writer, &canonical),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate(&duplicate_writer, &canonical), Err(P256ValueBusErrorV1::Topology));
 
         let mut missing_writer = trace;
         let writer = missing_writer.execution.segments[0].rows[2].fixed;
@@ -4304,10 +4084,7 @@ mod tests {
             value_kind,
         };
         missing_writer.execution = rebuild_endpoint(&missing_writer.execution);
-        assert_eq!(
-            validate(&missing_writer, &canonical),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => validate(&missing_writer, &canonical), Err(P256ValueBusErrorV1::Topology));
     }
 
     #[test]
@@ -4366,10 +4143,7 @@ mod tests {
             let mut changed = trace.clone();
             changed.execution.segments[0].rows[0].fixed = fixed;
             changed.execution = rebuild_endpoint(&changed.execution);
-            assert_eq!(
-                validate(&changed, &program),
-                Err(P256ValueBusErrorV1::Topology)
-            );
+            p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Topology));
         }
     }
 
@@ -4398,10 +4172,7 @@ mod tests {
         changed.sorted =
             build_endpoint_v1(P256ValueBusEndpointV1::Sorted, &sorted_events, challenges())
                 .expect("changed sorted products");
-        assert_eq!(
-            validate(&changed, &program),
-            Err(P256ValueBusErrorV1::Adjacency)
-        );
+        p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Adjacency));
 
         let mut sorted_events = endpoint_events(&trace.sorted);
         set_id_value(&mut sorted_events, P256ValueIdV1(0), 4);
@@ -4409,10 +4180,7 @@ mod tests {
         changed.sorted =
             build_endpoint_v1(P256ValueBusEndpointV1::Sorted, &sorted_events, challenges())
                 .expect("changed sorted group");
-        assert_eq!(
-            validate(&changed, &program),
-            Err(P256ValueBusErrorV1::Terminal)
-        );
+        p256_value_bus_exact_check!(eq => validate(&changed, &program), Err(P256ValueBusErrorV1::Terminal));
 
         let mut execution_events = endpoint_events(&trace.execution);
         let mut sorted_events = endpoint_events(&trace.sorted);
@@ -4428,25 +4196,14 @@ mod tests {
             sorted: build_endpoint_v1(P256ValueBusEndpointV1::Sorted, &sorted_events, challenges())
                 .expect("coordinated sorted"),
         };
-        assert_eq!(
-            validate(&coordinated, &program),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => validate(&coordinated, &program), Err(P256ValueBusErrorV1::Source));
 
         for lane in 0..P256_VALUE_BUS_LANES_V1 {
             let canonical = compress_access_v1(original_active(), F(3), challenges().lanes[lane]);
             for mutation in tuple_mutations() {
-                assert_ne!(
-                    canonical,
-                    compress_access_v1(mutation, F(3), challenges().lanes[lane]),
-                    "tuple lane {lane}"
-                );
+                p256_value_bus_exact_check!(ne => canonical, compress_access_v1(mutation, F(3), challenges().lanes[lane]), "tuple lane {lane}");
             }
-            assert_ne!(
-                canonical,
-                compress_access_v1(original_active(), F(4), challenges().lanes[lane]),
-                "value tuple lane {lane}"
-            );
+            p256_value_bus_exact_check!(ne => canonical, compress_access_v1(original_active(), F(4), challenges().lanes[lane]), "value tuple lane {lane}");
         }
     }
 
@@ -4511,20 +4268,14 @@ mod tests {
             right: P256ValueIdV1(8),
         };
         assert_eq!(build(&false_equality), Err(P256ValueBusErrorV1::Equality));
-        assert_eq!(
-            validate(&raw_trace(&false_equality), &false_equality),
-            Err(P256ValueBusErrorV1::Equality)
-        );
+        p256_value_bus_exact_check!(eq => validate(&raw_trace(&false_equality), &false_equality), Err(P256ValueBusErrorV1::Equality));
 
         let mut different_modulus = canonical.clone();
         different_modulus.equalities[0] = P256EqualityBindingV1 {
             left: P256ValueIdV1(3),
             right: P256ValueIdV1(4),
         };
-        assert_eq!(
-            build(&different_modulus),
-            Err(P256ValueBusErrorV1::Topology)
-        );
+        p256_value_bus_exact_check!(eq => build(&different_modulus), Err(P256ValueBusErrorV1::Topology));
 
         let mut self_equality = canonical.clone();
         self_equality.equalities[0].right = self_equality.equalities[0].left;
@@ -4549,10 +4300,7 @@ mod tests {
             sorted: build_endpoint_v1(P256ValueBusEndpointV1::Sorted, &sorted_events, challenges())
                 .expect("coordinated equality sorted"),
         };
-        assert_eq!(
-            validate(&coordinated, &false_equality),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => validate(&coordinated, &false_equality), Err(P256ValueBusErrorV1::Source));
     }
 
     #[test]
@@ -4560,10 +4308,7 @@ mod tests {
         build(&program(0)).expect("zero bridge");
         build(&program(1)).expect("one bridge");
         assert_eq!(build(&program(2)), Err(P256ValueBusErrorV1::BooleanBridge));
-        assert_eq!(
-            build(&program(1 << 16)),
-            Err(P256ValueBusErrorV1::BooleanBridge)
-        );
+        p256_value_bus_exact_check!(eq => build(&program(1 << 16)), Err(P256ValueBusErrorV1::BooleanBridge));
 
         let mut swapped = program(0);
         swapped.bridges[0] = P256BooleanBridgeBindingV1 {
@@ -4590,10 +4335,7 @@ mod tests {
             sorted: build_endpoint_v1(P256ValueBusEndpointV1::Sorted, &sorted_events, challenges())
                 .expect("coordinated bridge sorted"),
         };
-        assert_eq!(
-            validate(&coordinated, &program),
-            Err(P256ValueBusErrorV1::Source)
-        );
+        p256_value_bus_exact_check!(eq => validate(&coordinated, &program), Err(P256ValueBusErrorV1::Source));
     }
 
     #[test]
@@ -4689,18 +4431,12 @@ mod tests {
 
         let mut reindexed = trace.clone();
         reindexed.sorted.segments[2].index ^= 1;
-        assert_eq!(
-            validate(&reindexed, &program),
-            Err(P256ValueBusErrorV1::Constraint)
-        );
+        p256_value_bus_exact_check!(eq => validate(&reindexed, &program), Err(P256ValueBusErrorV1::Constraint));
 
         let mut boundary = trace;
         boundary.execution.segments[1].product_before[2] =
             boundary.execution.segments[1].product_before[2].add(F::ONE);
-        assert_eq!(
-            validate(&boundary, &program),
-            Err(P256ValueBusErrorV1::Constraint)
-        );
+        p256_value_bus_exact_check!(eq => validate(&boundary, &program), Err(P256ValueBusErrorV1::Constraint));
     }
 
     type NumericEndpointRowsV1 = (
@@ -4769,11 +4505,7 @@ mod tests {
             P256ValueBusStarkEndpointV1::Sorted,
         ] {
             let (base, aux, fixed) = numeric_endpoint_rows(&program, &trace, endpoint, trace_size);
-            assert!(
-                numeric_endpoint_residues(&base, &aux, &fixed)
-                    .iter()
-                    .all(|residue| *residue == F::ZERO)
-            );
+            p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&base, &aux, &fixed) .iter() .all(|residue| *residue == F::ZERO));
             let typed = match endpoint {
                 P256ValueBusStarkEndpointV1::Execution => &trace.execution,
                 P256ValueBusStarkEndpointV1::Sorted => &trace.sorted,
@@ -4786,35 +4518,20 @@ mod tests {
                 let mut output = vec![F::ZERO; trace_size];
                 rows.fill_base_column_v1(column, &mut output)
                     .expect("base column");
-                assert!(
-                    output
-                        .iter()
-                        .zip(&base)
-                        .all(|(value, row)| *value == row[column])
-                );
+                p256_value_bus_exact_check!(bool => output .iter() .zip(&base) .all(|(value, row)| *value == row[column]));
             }
             for column in 0..P256_VALUE_BUS_STARK_AUX_WIDTH_V1 {
                 let mut output = vec![F::ZERO; trace_size];
                 rows.fill_aux_column_v1(column, &mut output)
                     .expect("aux column");
-                assert!(
-                    output
-                        .iter()
-                        .zip(&aux)
-                        .all(|(value, row)| *value == row[column])
-                );
+                p256_value_bus_exact_check!(bool => output .iter() .zip(&aux) .all(|(value, row)| *value == row[column]));
             }
             for column in 0..P256_VALUE_BUS_STARK_FIXED_WIDTH_V1 {
                 let mut output = vec![F::ZERO; trace_size];
                 fixed_provider
                     .fill_fixed_column_v1(column, &mut output)
                     .expect("fixed column");
-                assert!(
-                    output
-                        .iter()
-                        .zip(&fixed)
-                        .all(|(value, row)| *value == row[column])
-                );
+                p256_value_bus_exact_check!(bool => output .iter() .zip(&fixed) .all(|(value, row)| *value == row[column]));
             }
             assert_eq!(fixed[0][STARK_FIXED_FIRST], F::ONE);
             assert_eq!(fixed[trace_size - 1][STARK_FIXED_CONTINUATION], F::ZERO);
@@ -4823,10 +4540,7 @@ mod tests {
             for row in packed_rows..trace_size {
                 assert_eq!(base[row], [F::ZERO; P256_VALUE_BUS_STARK_BASE_WIDTH_V1]);
                 assert_eq!(fixed[row][STARK_FIXED_PADDING], F::ONE);
-                assert_eq!(
-                    fixed[row][stark_fixed_offset_v1(1) + STARK_FIXED_PADDING],
-                    F::ONE
-                );
+                p256_value_bus_exact_check!(eq => fixed[row][stark_fixed_offset_v1(1) + STARK_FIXED_PADDING], F::ONE);
             }
         }
 
@@ -4848,38 +4562,14 @@ mod tests {
             [terminal_offset..terminal_offset + P256_VALUE_BUS_LANES_V1]
             .try_into()
             .expect("terminal width");
-        assert_eq!(
-            p256_value_bus_stark_opened_terminal_v1(&execution_aux[trace_size - 1]),
-            opened_execution_terminal,
-        );
-        assert_eq!(
-            p256_value_bus_stark_opened_terminal_v1(&execution_aux[trace_size - 1]),
-            p256_value_bus_stark_opened_terminal_v1(&sorted_aux[trace_size - 1]),
-        );
-        assert!(
-            evaluate_p256_value_bus_stark_terminal_openings_v1(
-                &execution_aux[trace_size - 1],
-                &sorted_aux[trace_size - 1],
-            )
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
+        p256_value_bus_exact_check!(eq => p256_value_bus_stark_opened_terminal_v1(&execution_aux[trace_size - 1]), opened_execution_terminal,);
+        p256_value_bus_exact_check!(eq => p256_value_bus_stark_opened_terminal_v1(&execution_aux[trace_size - 1]), p256_value_bus_stark_opened_terminal_v1(&sorted_aux[trace_size - 1]),);
+        p256_value_bus_exact_check!(bool => evaluate_p256_value_bus_stark_terminal_openings_v1( &execution_aux[trace_size - 1], &sorted_aux[trace_size - 1], ) .iter() .all(|residue| *residue == F::ZERO));
         let last_selector =
             p256_value_bus_stark_last_domain_selector_v1(&execution_fixed[trace_size - 1]);
         assert_eq!(last_selector, F::ONE);
-        assert!(
-            evaluate_p256_value_bus_stark_terminal_opened_rows_v1(
-                last_selector,
-                &execution_aux[trace_size - 1],
-                &sorted_aux[trace_size - 1],
-            )
-            .iter()
-            .all(|residue| *residue == F::ZERO)
-        );
-        assert_eq!(
-            p256_value_bus_stark_last_domain_selector_v1(&execution_fixed[0]),
-            F::ZERO
-        );
+        p256_value_bus_exact_check!(bool => evaluate_p256_value_bus_stark_terminal_opened_rows_v1( last_selector, &execution_aux[trace_size - 1], &sorted_aux[trace_size - 1], ) .iter() .all(|residue| *residue == F::ZERO));
+        p256_value_bus_exact_check!(eq => p256_value_bus_stark_last_domain_selector_v1(&execution_fixed[0]), F::ZERO);
     }
 
     #[test]
@@ -4896,11 +4586,7 @@ mod tests {
             let second =
                 fixed_provider_v1(&second, endpoint, trace_size).expect("second fixed provider");
             for row in 0..trace_size {
-                assert_eq!(
-                    first.row_v1(row).expect("first fixed row"),
-                    second.row_v1(row).expect("second fixed row"),
-                    "private-value-dependent fixed row {row}",
-                );
+                p256_value_bus_exact_check!(eq => first.row_v1(row).expect("first fixed row"), second.row_v1(row).expect("second fixed row"), "private-value-dependent fixed row {row}",);
             }
         }
     }
@@ -4914,18 +4600,7 @@ mod tests {
                        linked: &[P256LinkedOperationTopologyV1],
                        equalities: &[P256EqualityBindingV1],
                        bridges: &[P256BooleanBridgeBindingV1]| {
-            assert_eq!(
-                P256ValueBusStarkFixedProviderV1::new_v1(
-                    P256ValueBusStarkEndpointV1::Execution,
-                    initial,
-                    linked,
-                    equalities,
-                    bridges,
-                    trace_size,
-                )
-                .map(|_| ()),
-                Err(P256ValueBusErrorV1::Topology),
-            );
+            p256_value_bus_exact_check!(eq => P256ValueBusStarkFixedProviderV1::new_v1( P256ValueBusStarkEndpointV1::Execution, initial, linked, equalities, bridges, trace_size, ) .map(|_| ()), Err(P256ValueBusErrorV1::Topology),);
         };
 
         let mut changed_initial = initial.clone();
@@ -4986,31 +4661,17 @@ mod tests {
             P256ValueBusStarkEndpointV1::Execution,
             trace_size,
         );
-        assert!(
-            numeric_endpoint_residues(&base, &aux, &fixed)
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
+        p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&base, &aux, &fixed) .iter() .all(|residue| *residue == F::ZERO));
 
         for column in 0..P256_VALUE_BUS_STARK_BASE_WIDTH_V1 {
             let mut changed = base.clone();
             changed[0][column] = changed[0][column].add(F::ONE);
-            assert!(
-                numeric_endpoint_residues(&changed, &aux, &fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
-                "active base column {column}"
-            );
+            p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&changed, &aux, &fixed) .iter() .any(|residue| *residue != F::ZERO), "active base column {column}");
         }
         for column in 0..P256_VALUE_BUS_STARK_AUX_WIDTH_V1 {
             let mut changed = aux.clone();
             changed[0][column] = changed[0][column].add(F::ONE);
-            assert!(
-                numeric_endpoint_residues(&base, &changed, &fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
-                "active aux column {column}"
-            );
+            p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&base, &changed, &fixed) .iter() .any(|residue| *residue != F::ZERO), "active aux column {column}");
         }
 
         let padding = trace.execution.segments.len() * P256_VALUE_BUS_SEGMENT_ROWS_V1
@@ -5018,23 +4679,13 @@ mod tests {
         for column in 0..P256_VALUE_BUS_STARK_BASE_WIDTH_V1 {
             let mut changed = base.clone();
             changed[padding][column] = F::ONE;
-            assert!(
-                numeric_endpoint_residues(&changed, &aux, &fixed)
-                    .iter()
-                    .any(|residue| *residue != F::ZERO),
-                "padding base column {column}"
-            );
+            p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&changed, &aux, &fixed) .iter() .any(|residue| *residue != F::ZERO), "padding base column {column}");
         }
         for row in [padding, trace_size - 1] {
             for column in 0..P256_VALUE_BUS_STARK_AUX_WIDTH_V1 {
                 let mut changed = aux.clone();
                 changed[row][column] = changed[row][column].add(F::ONE);
-                assert!(
-                    numeric_endpoint_residues(&base, &changed, &fixed)
-                        .iter()
-                        .any(|residue| *residue != F::ZERO),
-                    "boundary aux row {row} column {column}"
-                );
+                p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&base, &changed, &fixed) .iter() .any(|residue| *residue != F::ZERO), "boundary aux row {row} column {column}");
             }
         }
 
@@ -5047,31 +4698,9 @@ mod tests {
         let terminal_offset = stark_aux_product_offset_v1(P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1);
         sorted_aux[trace_size - 1][terminal_offset] =
             sorted_aux[trace_size - 1][terminal_offset].add(F::ONE);
-        assert!(
-            evaluate_p256_value_bus_stark_terminal_openings_v1(
-                &aux[trace_size - 1],
-                &sorted_aux[trace_size - 1],
-            )
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
-        assert!(
-            evaluate_p256_value_bus_stark_terminal_opened_rows_v1(
-                F::ONE,
-                &aux[trace_size - 1],
-                &sorted_aux[trace_size - 1],
-            )
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
-        assert_eq!(
-            evaluate_p256_value_bus_stark_terminal_opened_rows_v1(
-                F::ZERO,
-                &aux[trace_size - 1],
-                &sorted_aux[trace_size - 1],
-            ),
-            [F::ZERO; P256_VALUE_BUS_LANES_V1]
-        );
+        p256_value_bus_exact_check!(bool => evaluate_p256_value_bus_stark_terminal_openings_v1( &aux[trace_size - 1], &sorted_aux[trace_size - 1], ) .iter() .any(|residue| *residue != F::ZERO));
+        p256_value_bus_exact_check!(bool => evaluate_p256_value_bus_stark_terminal_opened_rows_v1( F::ONE, &aux[trace_size - 1], &sorted_aux[trace_size - 1], ) .iter() .any(|residue| *residue != F::ZERO));
+        p256_value_bus_exact_check!(eq => evaluate_p256_value_bus_stark_terminal_opened_rows_v1( F::ZERO, &aux[trace_size - 1], &sorted_aux[trace_size - 1], ), [F::ZERO; P256_VALUE_BUS_LANES_V1]);
     }
 
     fn assert_numeric_base_attack_rejected_v1(
@@ -5079,11 +4708,7 @@ mod tests {
         aux: &[[F; P256_VALUE_BUS_STARK_AUX_WIDTH_V1]],
         fixed: &[[F; P256_VALUE_BUS_STARK_FIXED_WIDTH_V1]],
     ) {
-        assert!(
-            numeric_endpoint_residues(base, aux, fixed)
-                .iter()
-                .any(|residue| *residue != F::ZERO)
-        );
+        p256_value_bus_exact_check!(bool => numeric_endpoint_residues(base, aux, fixed) .iter() .any(|residue| *residue != F::ZERO));
     }
 
     #[test]
@@ -5097,11 +4722,7 @@ mod tests {
             P256ValueBusStarkEndpointV1::Execution,
             trace_size,
         );
-        assert!(
-            numeric_endpoint_residues(&base, &aux, &fixed)
-                .iter()
-                .all(|residue| *residue == F::ZERO)
-        );
+        p256_value_bus_exact_check!(bool => numeric_endpoint_residues(&base, &aux, &fixed) .iter() .all(|residue| *residue == F::ZERO));
 
         let mut within_row_swap = base.clone();
         for column in 0..STARK_BASE_SLOT_WIDTH {
@@ -5184,19 +4805,7 @@ mod tests {
 
         let mut forged = aux;
         forged[stark_aux_product_offset_v1(2)] = forged[stark_aux_product_offset_v1(2)].add(F::ONE);
-        assert!(
-            evaluate_p256_value_bus_stark_residues_v1(
-                &current,
-                &current,
-                &forged,
-                &forged,
-                &fixed,
-                challenges(),
-            )
-            .expect("forged odd-factor residues")
-            .iter()
-            .any(|residue| *residue != F::ZERO)
-        );
+        p256_value_bus_exact_check!(bool => evaluate_p256_value_bus_stark_residues_v1( &current, &current, &forged, &forged, &fixed, challenges(), ) .expect("forged odd-factor residues") .iter() .any(|residue| *residue != F::ZERO));
     }
 
     #[test]
@@ -5204,59 +4813,19 @@ mod tests {
         let program = program(0);
         let mut bad = challenges();
         bad.lanes[1].terms[4] = F::ZERO;
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        p256_value_bus_exact_check!(eq => build_zk_x509_p256_value_bus_trace_v1( &program.initial, &program.linked, &program.equalities, &program.bridges, &program.arithmetic, bad, ), Err(P256ValueBusErrorV1::Challenge));
 
         let mut bad = challenges();
         bad.lanes[2] = bad.lanes[0];
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        p256_value_bus_exact_check!(eq => build_zk_x509_p256_value_bus_trace_v1( &program.initial, &program.linked, &program.equalities, &program.bridges, &program.arithmetic, bad, ), Err(P256ValueBusErrorV1::Challenge));
 
         let mut bad = challenges();
         bad.lanes[2].terms[6] = bad.lanes[0].terms[1];
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        p256_value_bus_exact_check!(eq => build_zk_x509_p256_value_bus_trace_v1( &program.initial, &program.linked, &program.equalities, &program.bridges, &program.arithmetic, bad, ), Err(P256ValueBusErrorV1::Challenge));
 
         let mut bad = challenges();
         bad.lanes[0].terms[0] = F(u64::MAX);
-        assert_eq!(
-            build_zk_x509_p256_value_bus_trace_v1(
-                &program.initial,
-                &program.linked,
-                &program.equalities,
-                &program.bridges,
-                &program.arithmetic,
-                bad,
-            ),
-            Err(P256ValueBusErrorV1::Challenge)
-        );
+        p256_value_bus_exact_check!(eq => build_zk_x509_p256_value_bus_trace_v1( &program.initial, &program.linked, &program.equalities, &program.bridges, &program.arithmetic, bad, ), Err(P256ValueBusErrorV1::Challenge));
 
         let mut transcript =
             TransparentTranscriptV1::new(b"p256-value-bus-test", &[0x51; 32], &[0xa7; 32])
@@ -5281,16 +4850,8 @@ mod tests {
             P256ValueBusStarkEndpointV1::Sorted,
         ] {
             for row in 0..sampled_rows {
-                assert_eq!(
-                    first.base_row_v1(endpoint, row),
-                    second.base_row_v1(endpoint, row),
-                    "base row depended on a future X5B1 token at {endpoint:?}/{row}",
-                );
-                assert_eq!(
-                    first.fixed_row_v1(endpoint, row),
-                    second.fixed_row_v1(endpoint, row),
-                    "fixed row depended on a future X5B1 token at {endpoint:?}/{row}",
-                );
+                p256_value_bus_exact_check!(eq => first.base_row_v1(endpoint, row), second.base_row_v1(endpoint, row), "base row depended on a future X5B1 token at {endpoint:?}/{row}",);
+                p256_value_bus_exact_check!(eq => first.fixed_row_v1(endpoint, row), second.fixed_row_v1(endpoint, row), "fixed row depended on a future X5B1 token at {endpoint:?}/{row}",);
             }
         }
         assert!(!first.bind_attempted_for_test_v1());
@@ -5314,32 +4875,15 @@ mod tests {
         let second_bound = second.bind_v1(post_base_v1(0x71)).expect("second bind");
         assert!(first.bind_attempted_for_test_v1());
         assert!(second.bind_attempted_for_test_v1());
-        assert_eq!(
-            first.bind_v1(post_base_v1(0x12)).map(|_| ()),
-            Err(P256ValueBusErrorV1::Phase),
-        );
-        assert_eq!(
-            first
-                .base_row_v1(P256ValueBusStarkEndpointV1::Execution, 0)
-                .map(|_| ()),
-            Err(P256ValueBusErrorV1::Phase),
-            "base-phase capability survived X5B1 binding",
-        );
+        p256_value_bus_exact_check!(eq => first.bind_v1(post_base_v1(0x12)).map(|_| ()), Err(P256ValueBusErrorV1::Phase),);
+        p256_value_bus_exact_check!(eq => first .base_row_v1(P256ValueBusStarkEndpointV1::Execution, 0) .map(|_| ()), Err(P256ValueBusErrorV1::Phase), "base-phase capability survived X5B1 binding",);
 
         let first_bound_base = first_bound
             .execution_base_rows_v1()
             .expect("bound base rows");
         for row in 0..sampled_rows {
-            assert_eq!(
-                first_bound_base.base_row_v1(row).expect("bound base"),
-                first_base[row],
-            );
-            assert_eq!(
-                first_bound
-                    .execution_fixed_row_v1(row)
-                    .expect("bound fixed"),
-                first_fixed[row],
-            );
+            p256_value_bus_exact_check!(eq => first_bound_base.base_row_v1(row).expect("bound base"), first_base[row],);
+            p256_value_bus_exact_check!(eq => first_bound .execution_fixed_row_v1(row) .expect("bound fixed"), first_fixed[row],);
         }
 
         let mut first_aux = first_bound
@@ -5360,17 +4904,8 @@ mod tests {
                 .expect("second auxiliary row exists");
             differs |= first_row != second_row;
         }
-        assert!(
-            differs,
-            "distinct X5B1 tokens produced identical auxiliaries"
-        );
-        assert_eq!(
-            first_aux.terminal_v1(),
-            first_bound
-                .sorted_aux_source_v1()
-                .expect("sorted auxiliary replay")
-                .terminal_v1(),
-        );
+        p256_value_bus_exact_check!(bool => differs, "distinct X5B1 tokens produced identical auxiliaries");
+        p256_value_bus_exact_check!(eq => first_aux.terminal_v1(), first_bound .sorted_aux_source_v1() .expect("sorted auxiliary replay") .terminal_v1(),);
     }
 
     #[test]
@@ -5379,16 +4914,9 @@ mod tests {
         let challenge = challenges();
         let legacy = build(&program).expect("legacy test-only bus");
         let base = base_material_v1(&program);
-        assert_eq!(
-            base.execution.rows.len(),
-            legacy.execution.segments.len() * 64
-        );
+        p256_value_bus_exact_check!(eq => base.execution.rows.len(), legacy.execution.segments.len() * 64);
         for ordinal in 0..base.execution.rows.len() {
-            assert_eq!(
-                p256_value_bus_base_execution_source_cell_v1(&base.execution, ordinal),
-                p256_value_bus_execution_source_cell_v1(&legacy, ordinal),
-                "writer projection diverged at logical row {ordinal}",
-            );
+            p256_value_bus_exact_check!(eq => p256_value_bus_base_execution_source_cell_v1(&base.execution, ordinal), p256_value_bus_execution_source_cell_v1(&legacy, ordinal), "writer projection diverged at logical row {ordinal}",);
         }
 
         let trace_size = 1 << 10;
@@ -5418,19 +4946,8 @@ mod tests {
             )
             .expect("phased auxiliary rows");
             for row in 0..trace_size {
-                assert_eq!(
-                    phased_base.base_row_v1(row).expect("phased base"),
-                    legacy_rows.base_row_v1(row).expect("legacy base"),
-                    "base projection diverged at {endpoint:?}/{row}",
-                );
-                assert_eq!(
-                    phased_aux
-                        .next_aux_row_v1()
-                        .expect("phased auxiliary")
-                        .expect("phased row"),
-                    legacy_rows.aux_row_v1(row).expect("legacy auxiliary"),
-                    "auxiliary replay diverged at {endpoint:?}/{row}",
-                );
+                p256_value_bus_exact_check!(eq => phased_base.base_row_v1(row).expect("phased base"), legacy_rows.base_row_v1(row).expect("legacy base"), "base projection diverged at {endpoint:?}/{row}",);
+                p256_value_bus_exact_check!(eq => phased_aux .next_aux_row_v1() .expect("phased auxiliary") .expect("phased row"), legacy_rows.aux_row_v1(row).expect("legacy auxiliary"), "auxiliary replay diverged at {endpoint:?}/{row}",);
             }
             assert_eq!(phased_aux.next_aux_row_v1(), Ok(None));
         }
@@ -5442,10 +4959,7 @@ mod tests {
 
         let mut changed = base_material_v1(&program);
         changed.execution.rows[0].fixed = P256ValueBusFixedAccessV1::Inactive;
-        assert_eq!(
-            changed.validate_integrity_v1(),
-            Err(P256ValueBusErrorV1::Topology),
-        );
+        p256_value_bus_exact_check!(eq => changed.validate_integrity_v1(), Err(P256ValueBusErrorV1::Topology),);
 
         let mut changed = base_material_v1(&program);
         changed.execution.rows[0].value = changed.execution.rows[0].value.add(F::ONE);
@@ -5459,10 +4973,7 @@ mod tests {
             .position(|row| row.fixed == P256ValueBusFixedAccessV1::Inactive)
             .expect("logical segment padding");
         changed.execution.rows[padding].value = F::ONE;
-        assert_eq!(
-            changed.validate_integrity_v1(),
-            Err(P256ValueBusErrorV1::Range),
-        );
+        p256_value_bus_exact_check!(eq => changed.validate_integrity_v1(), Err(P256ValueBusErrorV1::Range),);
 
         let mut changed = base_material_v1(&program);
         changed.sorted.rows.swap(0, 1);
@@ -5470,10 +4981,7 @@ mod tests {
 
         let mut changed = base_material_v1(&program);
         changed.sorted.rows[0].value = changed.sorted.rows[0].value.add(F::ONE);
-        assert_eq!(
-            changed.validate_integrity_v1(),
-            Err(P256ValueBusErrorV1::Adjacency),
-        );
+        p256_value_bus_exact_check!(eq => changed.validate_integrity_v1(), Err(P256ValueBusErrorV1::Adjacency),);
 
         let mut source = base_source_v1(&program);
         source
@@ -5482,22 +4990,10 @@ mod tests {
             .sorted
             .rows[0]
             .value = F(0xffff);
-        assert!(
-            source.bind_v1(post_base_v1(0x31)).is_err(),
-            "corrupted base source reached the auxiliary phase",
-        );
+        p256_value_bus_exact_check!(bool => source.bind_v1(post_base_v1(0x31)).is_err(), "corrupted base source reached the auxiliary phase",);
         assert!(source.bind_attempted_for_test_v1());
-        assert_eq!(
-            source.bind_v1(post_base_v1(0x32)).map(|_| ()),
-            Err(P256ValueBusErrorV1::Phase),
-            "failed bind was retryable with another token",
-        );
-        assert_eq!(
-            source
-                .fixed_row_v1(P256ValueBusStarkEndpointV1::Execution, 0)
-                .map(|_| ()),
-            Err(P256ValueBusErrorV1::Phase),
-        );
+        p256_value_bus_exact_check!(eq => source.bind_v1(post_base_v1(0x32)).map(|_| ()), Err(P256ValueBusErrorV1::Phase), "failed bind was retryable with another token",);
+        p256_value_bus_exact_check!(eq => source .fixed_row_v1(P256ValueBusStarkEndpointV1::Execution, 0) .map(|_| ()), Err(P256ValueBusErrorV1::Phase),);
     }
 
     #[test]
@@ -5564,11 +5060,6 @@ mod tests {
         let mut source = base_source_v1(&program);
         source.zeroize_private_v1();
         assert!(source.private_is_zeroized_v1());
-        assert_eq!(
-            source
-                .base_row_v1(P256ValueBusStarkEndpointV1::Execution, 0)
-                .map(|_| ()),
-            Err(P256ValueBusErrorV1::Phase),
-        );
+        p256_value_bus_exact_check!(eq => source .base_row_v1(P256ValueBusStarkEndpointV1::Execution, 0) .map(|_| ()), Err(P256ValueBusErrorV1::Phase),);
     }
 }

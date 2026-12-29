@@ -12,10 +12,7 @@ fn join_prover_reports_paths() {
     let u = join_torii_url(&base, "v1/zk/prover/reports");
     assert_eq!(u.as_str(), "http://localhost:8080/api/v1/zk/prover/reports");
     let u2 = join_torii_url(&base, "v1/zk/prover/reports/abcd");
-    assert_eq!(
-        u2.as_str(),
-        "http://localhost:8080/api/v1/zk/prover/reports/abcd"
-    );
+    client_test_check!(eq => u2.as_str(), "http://localhost:8080/api/v1/zk/prover/reports/abcd");
 }
 
 #[test]
@@ -30,21 +27,14 @@ fn join_vk_path_encodes_slash_containing_backend_segment() {
     let base = Url::parse("http://localhost:8080/api/").unwrap();
     let u = join_torii_url_with_path_segments(&base, "v1/zk/vk", &["halo2/ipa", "ivm_execution"]);
 
-    assert_eq!(
-        u.as_str(),
-        "http://localhost:8080/api/v1/zk/vk/halo2%2Fipa/ivm_execution"
-    );
+    client_test_check!(eq => u.as_str(), "http://localhost:8080/api/v1/zk/vk/halo2%2Fipa/ivm_execution");
 }
 
 #[test]
 fn join_proof_path_encodes_slash_containing_backend_segment() {
     let base = Url::parse("http://localhost:8080/api/").unwrap();
     let proof_hash = "aa".repeat(32);
-    let u = join_torii_url_with_path_segments(
-        &base,
-        "v1/zk/proof",
-        &["halo2/ipa", proof_hash.as_str()],
-    );
+    let u = client_test_expr!(value => join_torii_url_with_path_segments( &base, "v1/zk/proof", &["halo2/ipa", proof_hash.as_str()], ));
     let expected = format!("http://localhost:8080/api/v1/zk/proof/halo2%2Fipa/{proof_hash}");
 
     assert_eq!(u.as_str(), expected.as_str());
@@ -53,15 +43,8 @@ fn join_proof_path_encodes_slash_containing_backend_segment() {
 #[test]
 fn zk_client_backend_guard_accepts_exact_registry_labels() {
     for &backend in iroha_data_model::zk::ZK_VERIFIER_BACKEND_REGISTRY_LABELS_V1 {
-        assert!(
-            is_verifier_backend_registry_label_v1(backend),
-            "registry label {backend} must be admitted"
-        );
-        assert_eq!(
-            require_verifier_backend_registry_label_v1(backend, "backend")
-                .expect("exact registry label"),
-            backend
-        );
+        client_test_check!(bool => is_verifier_backend_registry_label_v1(backend), "registry label {backend} must be admitted");
+        client_test_check!(eq => require_verifier_backend_registry_label_v1(backend, "backend") .expect("exact registry label"), backend);
     }
 }
 
@@ -140,16 +123,9 @@ fn zk_client_backend_guard_rejects_protocol_trusted_setup_and_path_labels() {
         "halo2/ipa:vote-bool-commit-merkle16",
         "mock/dev",
     ] {
-        assert!(
-            !is_verifier_backend_registry_label_v1(backend),
-            "unsupported backend {backend:?} must stay fail-closed"
-        );
-        let err = require_verifier_backend_registry_label_v1(backend, "backend")
-            .expect_err("unsupported backend rejected");
-        assert!(
-            format!("{err}").contains("exact supported verifier-registry label"),
-            "unexpected backend error for {backend:?}: {err}"
-        );
+        client_test_check!(bool => !is_verifier_backend_registry_label_v1(backend), "unsupported backend {backend:?} must stay fail-closed");
+        let err = client_test_result!(err => require_verifier_backend_registry_label_v1(backend, "backend"); "unsupported backend rejected");
+        client_test_check!(bool => format!("{err}").contains("exact supported verifier-registry label"), "unexpected backend error for {backend:?}: {err}");
     }
 }
 
@@ -166,10 +142,7 @@ fn zk_client_proof_filter_rejects_unsupported_backends_before_request() {
         "halo2/kzg",
         "mock/dev",
     ] {
-        let filter = ZkProofsFilter {
-            backend: Some(backend),
-            ..ZkProofsFilter::default()
-        };
+        let filter = client_test_expr!(value => ZkProofsFilter { backend: Some(backend), ..ZkProofsFilter::default() });
         let err =
             validate_zk_proofs_filter(&filter).expect_err("unsupported filter backend rejected");
         assert!(format!("{err}").contains("exact supported verifier-registry label"));
@@ -178,10 +151,7 @@ fn zk_client_proof_filter_rejects_unsupported_backends_before_request() {
 
 #[test]
 fn zk_client_proof_hash_canonicalizes_and_rejects_malformed_values() {
-    assert_eq!(
-        normalize_hex32_lower(&format!("0x{}", "AA".repeat(32)), "proof hash").expect("hash"),
-        "aa".repeat(32)
-    );
+    client_test_check!(eq => normalize_hex32_lower(&format!("0x{}", "AA".repeat(32)), "proof hash").expect("hash"), "aa".repeat(32));
 
     for hash in [
         String::new(),
@@ -190,9 +160,6 @@ fn zk_client_proof_hash_canonicalizes_and_rejects_malformed_values() {
         "a".repeat(63),
         format!("0x0x{}", "aa".repeat(32)),
     ] {
-        assert!(
-            normalize_hex32_lower(&hash, "proof hash").is_err(),
-            "malformed proof hash {hash:?} must be rejected"
-        );
+        client_test_check!(bool => normalize_hex32_lower(&hash, "proof hash").is_err(), "malformed proof hash {hash:?} must be rejected");
     }
 }

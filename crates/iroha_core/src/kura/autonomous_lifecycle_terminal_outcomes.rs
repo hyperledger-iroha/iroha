@@ -230,8 +230,7 @@ impl Kura {
         let mut bootstrap_stages =
             BTreeMap::<(u64, u64), AutonomousLifecycleBootstrapRecoveryStage>::new();
         for directory_entry in directory_entries {
-            let directory_entry =
-                directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+            let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
             let path = directory_entry.path();
             let name = directory_entry.file_name().into_string().map_err(|_| {
                 Self::invalid_lane_artifact_error(
@@ -263,8 +262,7 @@ impl Kura {
                     "autonomous lifecycle inventory exceeds its hard file-count limit",
                 ));
             }
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|error| Error::IO(error, path.clone()))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(io_error_at(&path))?;
             if metadata.file_type().is_symlink()
                 || !metadata.file_type().is_file()
                 || !Self::sidecar_is_single_link(&metadata)
@@ -613,12 +611,10 @@ impl Kura {
                         ));
                     }
                 } else {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::WouldBlock,
-                            "autonomous lifecycle Pending terminal outcome must be reconciled before lifecycle attempt inventory",
-                        ),
-                        path,
+                    return Err(io_error_kind_at(
+                        &path,
+                        ErrorKind::WouldBlock,
+                        "autonomous lifecycle Pending terminal outcome must be reconciled before lifecycle attempt inventory",
                     ));
                 }
             }
@@ -1130,12 +1126,10 @@ impl Kura {
             .regular_sidecar_metadata(&bootstrap_path, bootstrap_parent)?
             .is_some()
         {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::WouldBlock,
-                    "terminal outcome waits for signed lifecycle bootstrap completion",
-                ),
-                bootstrap_path,
+            return Err(io_error_kind_at(
+                &bootstrap_path,
+                ErrorKind::WouldBlock,
+                "terminal outcome waits for signed lifecycle bootstrap completion",
             ));
         }
         let attempt = self
@@ -1336,12 +1330,10 @@ impl Kura {
             let next_len = u64::try_from(bytes.len())?;
             let accounting_mutation = self.begin_total_disk_usage_mutation();
             if !self.write_atomic_synced_noclobber(&plan.path, bytes)? {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        "autonomous lifecycle terminal outcome appeared during pending publication",
-                    ),
-                    plan.path.clone(),
+                return Err(io_error_kind_at(
+                    &plan.path,
+                    ErrorKind::AlreadyExists,
+                    "autonomous lifecycle terminal outcome appeared during pending publication",
                 ));
             }
             self.update_disk_usage_delta(0, next_len);
@@ -2039,8 +2031,7 @@ impl Kura {
             let _ = self.autonomous_lane_attempt_inventory_counts_locked(&entry, 1)?;
             let mut outcomes = BTreeMap::new();
             for directory_entry in directory_entries {
-                let directory_entry =
-                    directory_entry.map_err(|error| Error::IO(error, directory.clone()))?;
+                let directory_entry = directory_entry.map_err(io_error_at(&directory))?;
                 let path = directory_entry.path();
                 let name = directory_entry.file_name().into_string().map_err(|_| {
                     Self::invalid_lane_artifact_error(
@@ -2924,12 +2915,10 @@ impl Kura {
         if replacing_existing {
             self.write_atomic_synced_replace(&cursor_path, &next_bytes)?;
         } else if !self.write_atomic_synced_noclobber(&cursor_path, &next_bytes)? {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "autonomous lifecycle bootstrap cursor appeared during publication",
-                ),
-                cursor_path,
+            return Err(io_error_kind_at(
+                &cursor_path,
+                ErrorKind::AlreadyExists,
+                "autonomous lifecycle bootstrap cursor appeared during publication",
             ));
         }
         self.update_disk_usage_delta(previous_len, next_len);

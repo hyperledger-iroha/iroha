@@ -10,7 +10,6 @@
 use std::{
     collections::HashMap,
     env, fs, io,
-    io::Write,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,9 +21,7 @@ use norito::{
     decode_from_bytes, json,
     json::{Map, Value},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use sorafs_car::scoreboard::write_output_bytes;
 
 const USAGE: &str = "\
 taikai_viewer --segment envelope=PATH,car=PATH [--segment ...] [--cluster LABEL] [--lane LABEL]
@@ -187,167 +184,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
-}
-
-fn write_output_bytes(path: &Path, label: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open_output_file(path, label)?;
-    file.write_all(bytes)
-}
-
-fn open_output_file(path: &Path, label: &str) -> io::Result<fs::File> {
-    validate_output_path(path)?;
-    ensure_parent_dir(path)?;
-    validate_output_path(path)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    set_no_follow_flag(&mut options);
-    let file = options.open(path).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("failed to open {label} `{}`: {err}", path.display()),
-        )
-    })?;
-    let metadata = file.metadata().map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!(
-                "failed to inspect {label} `{}` after open: {err}",
-                path.display()
-            ),
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(io::Error::other(format!(
-            "failed to write {label} `{}`: output must be a regular file",
-            path.display()
-        )));
-    }
-    Ok(file)
-}
-
-fn ensure_parent_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to create output parent `{}`: {err}",
-                    parent.display()
-                ),
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_output_path(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(io::Error::other(format!(
-                    "output `{}` must not be a symlink",
-                    path.display()
-                )));
-            }
-            if metadata.is_dir() {
-                return Err(io::Error::other(format!(
-                    "output `{}` must not be a directory",
-                    path.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("failed to inspect output `{}`: {err}", path.display()),
-            ));
-        }
-    }
-
-    if let Some(parent) = path.parent() {
-        for ancestor in std::iter::once(parent).chain(parent.ancestors().skip(1)) {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            match fs::symlink_metadata(ancestor) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err(io::Error::other(format!(
-                            "output parent `{}` must not be a symlink",
-                            ancestor.display()
-                        )));
-                    }
-                    if !metadata.is_dir() {
-                        return Err(io::Error::other(format!(
-                            "output parent `{}` must be a directory",
-                            ancestor.display()
-                        )));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to inspect output parent `{}`: {err}",
-                            ancestor.display()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_no_follow_flag(options: &mut fs::OpenOptions) {
-    options.custom_flags(platform_no_follow_flag());
-}
-
-#[cfg(not(unix))]
-fn set_no_follow_flag(_options: &mut fs::OpenOptions) {}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn platform_no_follow_flag() -> i32 {
-    0o400000
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android")),
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-fn platform_no_follow_flag() -> i32 {
-    0x100
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-fn platform_no_follow_flag() -> i32 {
-    0
 }
 
 fn load_envelope(path: &Path) -> Result<TaikaiSegmentEnvelopeV1, Box<dyn std::error::Error>> {

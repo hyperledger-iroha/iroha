@@ -92,6 +92,32 @@ def test_guard_allows_clean_root_and_crate_manifests(tmp_path: Path) -> None:
     assert "No retired PK2 multilane compatibility paths found." in result.stdout
 
 
+def test_guard_fails_closed_when_ripgrep_is_unavailable(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    for name in ("git", "find"):
+        executable = shutil.which(name)
+        assert executable is not None
+        (tool_dir / name).symlink_to(executable)
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    result = subprocess.run(
+        [bash, "check_no_legacy_codec.sh"],
+        cwd=repo,
+        env={"PATH": str(tool_dir)},
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    assert result.returncode == 2
+    assert "required legacy-codec guard tool is unavailable: rg" in result.stderr
+    assert "No retired codec dependencies found." not in result.stdout
+
+
 def test_guard_rejects_root_manifest_dependency(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     (repo / "Cargo.toml").write_text(

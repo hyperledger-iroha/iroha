@@ -5,10 +5,7 @@ fn lane_geometry_journal_structure_error(
     kind: ErrorKind,
     message: &'static str,
 ) -> Error {
-    Error::IO(
-        std::io::Error::new(kind, message),
-        store_root.join(JOURNAL_FILE_NAME),
-    )
+    io_error_kind_at(&(store_root.join(JOURNAL_FILE_NAME)), kind, message)
 }
 
 fn validate_lane_geometry_phase_frontier(
@@ -571,8 +568,7 @@ fn validate_geometry_journal_relative_path(
 ) -> Result<()> {
     let relative = Path::new(relative);
     validate_relative_path(relative)?;
-    let root_metadata = fs::symlink_metadata(store_root)
-        .map_err(|error| Error::IO(error, store_root.to_path_buf()))?;
+    let root_metadata = fs::symlink_metadata(store_root).map_err(io_error_at(&store_root))?;
     if root_metadata.file_type().is_symlink() || !root_metadata.file_type().is_dir() {
         return Err(configured_catalog_preflight_error(
             store_root,
@@ -588,21 +584,17 @@ fn validate_geometry_journal_relative_path(
         let is_target = index + 1 == components.len();
         match fs::symlink_metadata(&cursor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal path traverses or targets a symlink",
-                    ),
-                    cursor,
+                return Err(io_error_kind_at(
+                    &cursor,
+                    ErrorKind::InvalidData,
+                    "lane geometry journal path traverses or targets a symlink",
                 ));
             }
             Ok(metadata) if !is_target && !metadata.file_type().is_dir() => {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal path traverses a non-directory",
-                    ),
-                    cursor,
+                return Err(io_error_kind_at(
+                    &cursor,
+                    ErrorKind::InvalidData,
+                    "lane geometry journal path traverses a non-directory",
                 ));
             }
             Ok(metadata)
@@ -610,12 +602,10 @@ fn validate_geometry_journal_relative_path(
                     && ((directory && !metadata.file_type().is_dir())
                         || (!directory && !metadata.file_type().is_file())) =>
             {
-                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane geometry journal path target has the wrong file type",
-                    ),
-                    cursor,
+                return Err(io_error_kind_at(
+                    &cursor,
+                    ErrorKind::InvalidData,
+                    "lane geometry journal path target has the wrong file type",
                 ));
             }
             Ok(_) => {}
@@ -883,12 +873,10 @@ fn validate_relative_path(path: &Path) -> Result<()> {
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
     {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "lane geometry journal contains an unsafe relative path",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::InvalidInput,
+            "lane geometry journal contains an unsafe relative path",
         ));
     }
     Ok(())
@@ -941,23 +929,19 @@ fn checked_geometry_file_identity(
     let identity = geometry_file_identity(metadata);
     #[cfg(windows)]
     if identity.unsupported_nonce != 0 {
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::Unsupported,
-                "Windows filesystem did not expose a stable volume and file identity",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::Unsupported,
+            "Windows filesystem did not expose a stable volume and file identity",
         ));
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = identity;
-        return Err(Error::IO(
-            std::io::Error::new(
-                ErrorKind::Unsupported,
-                "lane geometry requires stable filesystem object identities",
-            ),
-            path.to_path_buf(),
+        return Err(io_error_kind_at(
+            &path,
+            ErrorKind::Unsupported,
+            "lane geometry requires stable filesystem object identities",
         ));
     }
     #[cfg(any(unix, windows))]

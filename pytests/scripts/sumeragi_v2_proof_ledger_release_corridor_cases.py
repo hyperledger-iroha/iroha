@@ -6,12 +6,12 @@ def test_release_inventory_constants_match_current_source_seal(
     """Every release consumer binds the current production and focus seals."""
 
     module = load_checker()
-    assert module._PRODUCTION_LIVENESS_RELEASE_COUNT == 854
+    assert module._PRODUCTION_LIVENESS_RELEASE_COUNT == 856
     assert module._PRODUCTION_LIVENESS_RELEASE_INVENTORY_SHA256 == (
-        "07da36398f20bccca0d535ebad55cf21c1239e1773369ba063af7bed643eb9bf"
+        "327e13cc5b9853ec8a36d3c0e8b1805bb3c33ebe0dc923be87ffd502859b3a21"
     )
     assert module._PRODUCTION_LIVENESS_INVENTORY_GUARD_SHA256 == (
-        "d581ede7aed449c27f24b27be9ef88cc7ef640e3d5149ba9070fcc99d5cf6fed"
+        "268f4b341000f41c43d68ea3e35aa9ffb6d80f04ba866f3ff23f14662450d42b"
     )
     assert module._SUMERAGI_V2_PACKAGE_LAYOUT_GUARD_SHA256 == (
         "e99da2c824b86930b76c741d2f7aa47ab16092c2f84e43550fb6362a36133268"
@@ -182,9 +182,9 @@ def test_release_inventory_constants_match_current_source_seal(
     receipt_module = importlib.util.module_from_spec(receipt_spec)
     sys.modules[receipt_spec.name] = receipt_module
     receipt_spec.loader.exec_module(receipt_module)
-    assert receipt_module._PRODUCTION_TEST_COUNT == 854
+    assert receipt_module._PRODUCTION_TEST_COUNT == 856
     assert receipt_module._G_UNIT_TEST_COUNT == 525
-    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 854
+    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 856
     receipt_module_counts = {
         module_name: count
         for _leg_id, module_name, count in receipt_module._PRODUCTION_MODULES
@@ -194,7 +194,7 @@ def test_release_inventory_constants_match_current_source_seal(
     assert receipt_module_counts["sumeragi::v2_lane_work::tests"] == 61
     assert receipt_module_counts["sumeragi::v2_runtime::tests"] == 68
     assert receipt_module_counts["sumeragi::v2_runner::tests"] == 37
-    assert receipt_module_counts["sumeragi::v2_worker::tests"] == 133
+    assert receipt_module_counts["sumeragi::v2_worker::tests"] == 134
     assert "sumeragi::v2_core::network_simulation" not in receipt_module_counts
     assert (
         sum(count for _, _, _, count, _ in receipt_module._G_UNIT_GROUPS)
@@ -269,19 +269,43 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
 
     def read_reviewed_source_bundle(relative_path: str) -> str:
         """Mirror the complete source-sealed include manifest for one Rust parent."""
-        parent = Path(relative_path)
-        components = module._REVIEWED_RUST_INCLUDE_MANIFESTS.get(relative_path, ())
-        return read_source_bundle(
-            relative_path,
-            *((parent.parent / component).as_posix() for component in components),
-        )
+        ordered_paths: list[str] = []
+        visited: set[str] = set()
+        active: set[str] = set()
+
+        def visit(path: str) -> None:
+            if path in active:
+                raise AssertionError(f"reviewed Rust include cycle at {path}")
+            if path in visited:
+                return
+            active.add(path)
+            visited.add(path)
+            ordered_paths.append(path)
+            parent = Path(path)
+            for component in module._REVIEWED_RUST_INCLUDE_MANIFESTS.get(path, ()):
+                visit((parent.parent / component).as_posix())
+            active.remove(path)
+
+        visit(relative_path)
+        return read_source_bundle(*ordered_paths)
 
     seed_source = (
         ROOT_DIR / "scripts" / "run_sumeragi_v2_seed_matrix.sh"
     ).read_text(encoding="utf-8")
-    release_source = (
+    release_parent_source = (
         ROOT_DIR / "scripts" / "run_sumeragi_v2_release_gates.sh"
     ).read_text(encoding="utf-8")
+    release_support_source = (
+        ROOT_DIR / "scripts" / "run_sumeragi_v2_release_gates_support.sh"
+    ).read_text(encoding="utf-8")
+    release_support_loader = (
+        'source "${repo_root}/scripts/run_sumeragi_v2_release_gates_support.sh"'
+    )
+    assert release_parent_source.count(release_support_loader) == 1
+    release_source = release_parent_source.replace(
+        release_support_loader,
+        f"{release_support_loader}\n{release_support_source}",
+    )
     harness_source = (
         ROOT_DIR / "scripts" / "formal" / "run_sumeragi_v2_harness.sh"
     ).read_text(encoding="utf-8")
@@ -292,6 +316,8 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
         "scripts/write_sumeragi_v2_release_receipt.py",
         "scripts/write_sumeragi_v2_release_receipt_formal_artifacts.py",
         "scripts/write_sumeragi_v2_release_receipt_corridor_log.py",
+        "scripts/write_sumeragi_v2_release_receipt_gate_evidence.py",
+        "scripts/write_sumeragi_v2_release_receipt_publication.py",
     )
     taira_source = read_reviewed_source_bundle(
         "integration_tests/tests/taira_public_localnet.rs"
@@ -322,6 +348,17 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     runner_source = read_reviewed_source_bundle(
         "crates/iroha_core/src/sumeragi/v2_runner.rs"
     )
+    ordinary_lifecycle_runner_source = (
+        ROOT_DIR
+        / "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_run_inner.rs"
+    ).read_text(encoding="utf-8")
+    pending_lifecycle_runner_source = (
+        ROOT_DIR
+        / "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs"
+    ).read_text(encoding="utf-8")
+    lifecycle_launch_source = (
+        ROOT_DIR / "crates/iroha_core/src/sumeragi/v2_lifecycle_launch.rs"
+    ).read_text(encoding="utf-8")
     runner_tests_source = read_reviewed_source_bundle(
         "crates/iroha_core/src/sumeragi/v2_runner_tests.rs"
     )
@@ -574,10 +611,12 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
             check=False,
         )
         assert direct.returncode != 0
-        assert (
+        expected_diagnostic = (
             "production release requires matching bootstrap path aliases"
-            in direct.stderr
+            if sealed_value == "0"
+            else "production release sealed child requires its authenticated Python"
         )
+        assert expected_diagnostic in direct.stderr
 
     assert "export IROHA_TEST_REQUIRE_NETWORK=1" in seed_source
     assert "export IROHA_TEST_NETWORK_START_ATTEMPTS=1" in seed_source
@@ -598,7 +637,28 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     assert "require_validator_storage_platform(" in lane_work_source
     assert "sumeragi_v2_validator_storage_supported()" in lane_work_source
     assert 'cfg!(any(target_os = "linux", target_os = "macos"))' in kura_source
-    run_inner = runner_source[runner_source.index("fn run_inner(") :]
+    run_inner_items = module.rust_items(runner_source, "run_inner")
+    assert len(run_inner_items) == 1
+    run_inner = run_inner_items[0].source
+    ordinary_loop_items = module.rust_items(
+        ordinary_lifecycle_runner_source, "run_non_pending_lifecycle_loop"
+    )
+    ordinary_launch_items = module.rust_items(
+        ordinary_lifecycle_runner_source, "launch_non_pending_lifecycle_height"
+    )
+    pending_loop_items = module.rust_items(
+        pending_lifecycle_runner_source, "run_pending_kura_lifecycle_height"
+    )
+    pending_reconcile_items = module.rust_items(
+        pending_lifecycle_runner_source, "reconcile_pending_lane_startup"
+    )
+    assert len(ordinary_loop_items) == len(ordinary_launch_items) == 1
+    assert len(pending_loop_items) == 1
+    assert len(pending_reconcile_items) == 1
+    ordinary_loop = ordinary_loop_items[0].source
+    ordinary_launch = ordinary_launch_items[0].source
+    pending_loop = pending_loop_items[0].source
+    pending_reconcile = pending_reconcile_items[0].source
     runner_platform_gate = run_inner.index("    require_validator_storage_platform(")
     runner_gate_end = run_inner.index("    )?;", runner_platform_gate)
     runner_gate = run_inner[runner_platform_gate:runner_gate_end]
@@ -606,21 +666,36 @@ def test_release_corridor_rejects_network_skips_and_zero_test_filters(
     for side_effect in (
         "output_guard\n        .begin_fail_stop_operation()",
         "recover_active_height_with_plan(",
-        "let wal_path =",
-        "SumeragiV2Adapter::open",
-        "ProductionV2Services::start",
-        "V2LaneWorkAdapter::new_with_output_guard_and_transport",
     ):
         assert runner_platform_gate < run_inner.index(side_effect)
+    ordinary_handoff = run_inner.index(
+        "lifecycle_run_inner::run_non_pending_lifecycle_loop("
+    )
+    pending_handoff = run_inner.index(
+        "lifecycle_pending_kura::run_pending_kura_lifecycle_height("
+    )
+    assert runner_platform_gate < ordinary_handoff < pending_handoff
+    ordinary_adapter_open = ordinary_loop.index(
+        "SumeragiV2Adapter::open_recovered_startup_with_capacity_geometry("
+    )
+    ordinary_launch_call = ordinary_loop.index(
+        "launch_non_pending_lifecycle_height(", ordinary_adapter_open
+    )
+    assert ordinary_adapter_open < ordinary_launch_call
+    assert "owner.launch(inputs)?" in ordinary_launch
+    pending_adapter_open = pending_loop.index(
+        "SumeragiV2Adapter::open_recovered_startup_with_capacity_geometry("
+    )
+    pending_launch_call = pending_loop.index("owner.launch(", pending_adapter_open)
+    assert pending_adapter_open < pending_launch_call
+    assert "ProductionV2Services::start_with_apply_service(" in lifecycle_launch_source
     recovered_context = run_inner.index("let recovered = recover_active_height_with_plan(")
     recovered_parts = run_inner.index("    ) = recovered.into_parts();", recovered_context)
     lifecycle_generation_claim = run_inner.index(
         "claim_runner_lifecycle_process_generation("
     )
-    first_lane_service = run_inner.index(
-        "V2LaneWorkAdapter::new_with_output_guard_and_transport("
-    )
-    assert recovered_parts < lifecycle_generation_claim < first_lane_service
+    assert recovered_parts < lifecycle_generation_claim < ordinary_handoff
+    assert lifecycle_generation_claim < pending_handoff
     membership_gate = run_inner.index(
         "local_validator_index(verified_context.context(), &local_peer, config.role)?;"
     )
@@ -730,17 +805,41 @@ kura.claim_autonomous_lifecycle_process_generation(
         )
         is None
     )
-    startup_reconcile = run_inner.index(
-        "reconcile_autonomous_lifecycle_startup(", lifecycle_generation_claim
+    ordinary_startup_reconcile = ordinary_loop.index(
+        "reconcile_autonomous_lifecycle_startup("
     )
-    startup_claim_handoff = run_inner.index(
-        "_lifecycle_process_generation.as_ref(),", startup_reconcile
+    ordinary_startup_claim_handoff = ordinary_loop.index(
+        "lifecycle_process_generation.as_ref(),", ordinary_startup_reconcile
     )
-    adapter_claim_handoff = run_inner.index(
-        "_lifecycle_process_generation.clone(),", first_lane_service
+    ordinary_lane_service = ordinary_loop.index(
+        "V2LaneWorkAdapter::new_with_output_guard_and_transport("
     )
-    assert lifecycle_generation_claim < startup_reconcile < startup_claim_handoff
-    assert startup_claim_handoff < first_lane_service < adapter_claim_handoff
+    ordinary_adapter_claim_handoff = ordinary_loop.index(
+        "lifecycle_process_generation.clone(),", ordinary_lane_service
+    )
+    assert ordinary_startup_reconcile < ordinary_startup_claim_handoff
+    assert ordinary_startup_claim_handoff < ordinary_lane_service
+    assert ordinary_lane_service < ordinary_adapter_claim_handoff
+    pending_startup_reconcile = pending_reconcile.index(
+        "reconcile_autonomous_lifecycle_startup("
+    )
+    pending_startup_claim_handoff = pending_reconcile.index(
+        "lifecycle_process_generation,", pending_startup_reconcile
+    )
+    pending_reconcile_call = pending_loop.index("reconcile_pending_lane_startup(")
+    pending_reconcile_claim_handoff = pending_loop.index(
+        "lifecycle_process_generation.as_ref(),", pending_reconcile_call
+    )
+    pending_lane_service = pending_loop.index(
+        "V2LaneWorkAdapter::new_with_output_guard_and_transport("
+    )
+    pending_adapter_claim_handoff = pending_loop.index(
+        "lifecycle_process_generation.clone(),", pending_lane_service
+    )
+    assert pending_startup_reconcile < pending_startup_claim_handoff
+    assert pending_reconcile_call < pending_reconcile_claim_handoff
+    assert pending_reconcile_claim_handoff < pending_lane_service
+    assert pending_lane_service < pending_adapter_claim_handoff
     lane_constructor_start = lane_work_source.index(
         "    fn new_with_output_guard_and_transport_inner("
     )
@@ -768,15 +867,22 @@ kura.claim_autonomous_lifecycle_process_generation(
     )
     drive = activation.index("self.drive_lane_sessions();")
     assert hydration < queue_revalidation < drive
-    queue_install = run_inner.index(
+    queue_install = ordinary_loop.index(
         "lane_work.install_lane_drain_queue(Arc::clone(&queue))?;"
     )
-    lane_activation = run_inner.index(
+    lane_activation = ordinary_loop.index(
         "lane_work.activate_after_lane_drain_queue_install(&queue)?;"
     )
     assert queue_install < lane_activation
-    assert "config.role == NodeRole::Validator," in run_inner
-    assert "local_validator.is_some()," not in run_inner
+    for lifecycle_source in (ordinary_loop, pending_loop):
+        lane_constructor = lifecycle_source[
+            lifecycle_source.index(
+                "V2LaneWorkAdapter::new_with_output_guard_and_transport("
+            ) :
+        ]
+        lane_constructor = lane_constructor[: lane_constructor.index(".map_err(")]
+        assert "config.role == NodeRole::Validator," in lane_constructor
+        assert "local_validator.is_some()," not in lane_constructor
     assert "(NodeRole::Observer, _) => Ok(None)" in runner_source
     assert (
         module._kura_retirement_progress_production_source_fidelity_errors(
@@ -967,12 +1073,10 @@ kura.claim_autonomous_lifecycle_process_generation(
         ),
         (
             "ensure_first_release_lane_retirement_admissible_with_certified_locked",
-            """                return Err(Error::IO(
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "lane retirement scan encountered an unknown artifact filename",
-                    ),
-                    path,
+            """                return Err(io_error_kind_at(
+                    &path,
+                    ErrorKind::InvalidData,
+                    "lane retirement scan encountered an unknown artifact filename",
                 ));
 """,
             """                continue;
@@ -1812,7 +1916,10 @@ kura.claim_autonomous_lifecycle_process_generation(
         not in module._PRODUCTION_LIVENESS_RETIRED_REGRESSIONS
     )
     for module_name, test_name, source in production_inventory_additions:
-        declaration_count = source.count(f"fn {test_name}(")
+        declaration_count = source.count(f"fn {test_name}(") + sum(
+            source.count(f"{mode} {test_name},")
+            for mode in ("sync", "result", "async")
+        )
         assert declaration_count == 1, (
             module_name,
             test_name,
@@ -1832,9 +1939,7 @@ kura.claim_autonomous_lifecycle_process_generation(
         in normalized_liveness_doc
     )
 
-    bootstrap_validation = release_source.index(
-        "validate_sumeragi_v2_release_bootstrap.py"
-    )
+    bootstrap_validation = release_source.index("for bootstrap_suffix in")
     required_network = release_source.index("export IROHA_TEST_REQUIRE_NETWORK=1")
     production_units = release_source.index("required_production_liveness_tests")
     taira_rust_contracts = release_source.index(
@@ -1862,14 +1967,36 @@ kura.claim_autonomous_lifecycle_process_generation(
     pr_fast_formal = release_source.index(
         "run_sumeragi_v2_harness.sh --unit", pr_branch
     )
+    formal_definition = release_source.index("run_release_formal_gate() {")
     formal_gate = release_source.index("run_sumeragi_v2_formal_release.sh")
+    formal_call = release_source.index("\n  run_release_formal_gate\n", formal_gate)
+    scaling_definition = release_source.index("run_release_scaling_gate() {")
+    scaling_gate = release_source.index(
+        "validate_multilane_scaling_evidence.py", scaling_definition
+    )
+    g12_soak = release_source.index(
+        'verify_release_identity "after G-12P two-hour rotating-validator fault soak"'
+    )
+    scaling_call = release_source.index("\n  run_release_scaling_gate\n", g12_soak)
     chaos_gate = release_source.index("run_sumeragi_v2_100k_chaos.sh")
     pre_soak_manifest = release_source.index("pre_soak_source_manifest_sha256")
     taira_run = release_source.index("run_taira_v2_24h_soak.sh")
     final_manifest = release_source.index("final_release_source_manifest_sha256")
     final_proof_check = release_source.index("final_proof_evidence_args=(")
+    final_proof_invocation = release_source.index(
+        '"${final_proof_evidence_args[@]}"', final_proof_check
+    )
+    sealed_child_call = release_source.index(
+        '"$release_child_bin/bash" '
+        '"$sealed_repo_root/scripts/run_sumeragi_v2_release_gates.sh" --release'
+    )
+    outer_child_status = release_source.index("  sealed_status=$?", sealed_child_call)
     aggregate_receipt = release_source.index(
-        "write_sumeragi_v2_release_receipt.py"
+        "write_sumeragi_v2_release_receipt.py", outer_child_status
+    )
+    protected_receipt_validation = release_source.index(
+        '"$release_bootstrap_evidence_dir/validate-receipt.py"',
+        aggregate_receipt,
     )
     assert (
         bootstrap_validation
@@ -1883,17 +2010,31 @@ kura.claim_autonomous_lifecycle_process_generation(
         < proof_fidelity_preflight
         < formal_launcher_preflight
         < taira_soak_preflight
+        < formal_definition
         < formal_gate
+        < formal_call
         < seed_matrix
         < chaos_gate
         < pre_soak_manifest
         < taira_run
         < final_manifest
         < final_proof_check
-        < aggregate_receipt
     )
+    assert (
+        sealed_child_call
+        < outer_child_status
+        < aggregate_receipt
+        < protected_receipt_validation
+    )
+    assert scaling_definition < scaling_gate < g12_soak < scaling_call < pr_branch
+    assert "run_release_scaling_and_formal_gates" not in release_source
+    assert release_source.count("\n  run_release_formal_gate\n") == 1
+    assert release_source.count("\n  run_release_scaling_gate\n") == 1
     assert seed_matrix < pr_branch < pr_fast_formal
-    final_proof_region = release_source[final_proof_check:aggregate_receipt]
+    final_proof_region = release_source[
+        final_proof_check : final_proof_invocation
+        + len('"${final_proof_evidence_args[@]}"')
+    ]
     assert "--release" in final_proof_region
     assert (
         '--evidence "${SUMERAGI_V2_FORMAL_EVIDENCE_DIR}/proof_evidence.json"'
@@ -1910,11 +2051,23 @@ kura.claim_autonomous_lifecycle_process_generation(
     assert '"${final_proof_evidence_args[@]}"' in final_proof_region
     assert "/tmp/iroha-sumeragi-v2-release-host-" not in release_source
     assert "IROHA_RELEASE_AGGREGATE_RECEIPT_PATH_FILE" not in release_source
-    assert 'release_invocation_root="${release_bootstrap_evidence_dir}/release-runner"' in release_source
+    assert "release_invocation_base=/private/tmp" in release_source
+    assert "release_invocation_base=/tmp" in release_source
+    assert (
+        'tempfile.mkdtemp(prefix="iroha-sumeragi-v2-release.", dir=base)'
+        in release_source
+    )
+    assert (
+        '"$release_invocation_base" "$repo_root" '
+        '"$release_bootstrap_evidence_dir" \\\n'
+        '    "$inherited_cargo_cache_home"'
+        in release_source
+    )
+    assert 'readonly sealed_repo_root="${release_invocation_root}/source"' in release_source
     assert '--bootstrap-completion "$SUMERAGI_V2_RELEASE_BOOTSTRAP_COMPLETION"' in release_source
     assert '--expected-bootstrap-completion-sha256' in release_source
-    assert '--bootstrap-candidate-root "$IROHA_RELEASE_BOOTSTRAP_CANDIDATE_ROOT"' in release_source
-    assert '--bootstrap-runner "$IROHA_RELEASE_BOOTSTRAP_RUNNER"' in release_source
+    assert '--bootstrap-candidate-root "$repo_root"' in release_source
+    assert '--bootstrap-runner "$repo_root/scripts/run_sumeragi_v2_release_gates.sh"' in release_source
     assert 'mv -- "$release_receipt_partial"' not in release_source
     production_inventory_end = release_source.index("\n)", production_units)
     production_inventory = tuple(
@@ -1942,8 +2095,8 @@ kura.claim_autonomous_lifecycle_process_generation(
             )
         )
     )
-    assert len(production_inventory) == 854
-    assert len(set(production_inventory)) == 854
+    assert len(production_inventory) == 856
+    assert len(set(production_inventory)) == 856
     native_merge_projection_regressions = {
         "sumeragi::v2_lane_work::tests::native_amx_manifest_projects_finality_bound_merge_batch_in_canonical_order",
         "sumeragi::v2_lane_work::tests::native_amx_merge_projection_rejects_multiple_participant_heights_in_one_carrier",
@@ -1989,10 +2142,11 @@ kura.claim_autonomous_lifecycle_process_generation(
         "sumeragi::authoritative_runtime_gate_tests::fair_v2_ingress_certified_request_cutoff_blocks_later_same_source_serve",
         "sumeragi::authoritative_runtime_gate_tests::fair_v2_ingress_certified_request_cutoff_blocks_later_churn",
         "sumeragi::authoritative_runtime_gate_tests::fair_v2_ingress_occurrence_ordinal_coalesces_and_overflow_closes",
-        "sumeragi::v2_worker::tests::exact_serve_predecessor_episode_services_older_local_without_admitting_later_io",
-        "sumeragi::v2_worker::tests::repeated_exact_serve_claims_close_all_older_sources_before_later_io",
-        "sumeragi::v2_worker::tests::completed_exact_serve_episode_reopens_once_for_new_runtime_witness",
-        "sumeragi::v2_worker::tests::exact_serve_claim_waits_out_full_control_prefix_before_older_causal_admission",
+        "sumeragi::v2_worker::tests::exact_serve_predecessor_admission_services_older_local_without_admitting_later_io",
+        "sumeragi::v2_worker::tests::repeated_exact_serve_admissions_close_all_older_sources_before_later_io",
+        "sumeragi::v2_worker::tests::dropping_exact_serve_predecessor_admission_closes_transient_aperture",
+        "sumeragi::v2_worker::tests::exact_serve_predecessor_admission_is_transient_and_barrier_bound",
+        "sumeragi::v2_worker::tests::exact_serve_admission_waits_out_full_control_prefix_before_older_causal_work",
         "sumeragi::v2_worker::tests::fair_ingress_exact_ticket_coalesces_and_commits_before_later_io_producers",
         "sumeragi::v2_worker::tests::drained_exact_retransmission_gets_fresh_scheduler_ordinal",
         "sumeragi::v2_worker::tests::fair_ingress_gate_overflow_closes_without_partial_admission",
@@ -2023,7 +2177,7 @@ kura.claim_autonomous_lifecycle_process_generation(
         "sumeragi::v2_worker::tests::certified_serve_receiver_close_aborts_reserved_replacement_without_orphan",
         "sumeragi::v2_worker::tests::certified_serve_delayed_lower_view_cross_relay_cannot_resurrect",
     }
-    assert len(exact_certified_serve_regressions) == 37
+    assert len(exact_certified_serve_regressions) == 38
     assert exact_certified_serve_regressions <= set(production_inventory)
     assert exact_certified_serve_regressions <= set(
         module._PRODUCTION_LIVENESS_NEW_REGRESSIONS
@@ -2054,12 +2208,12 @@ kura.claim_autonomous_lifecycle_process_generation(
     )
     late_passive_fetch_regression = (
         "sumeragi::v2_effects::tests::"
-        "late_passive_fetch_completion_issues_one_serve_predecessor_episode_and_steps"
+        "late_passive_fetch_completion_opens_one_serve_predecessor_admission_and_steps"
     )
     assert late_passive_fetch_regression in production_inventory
     assert late_passive_fetch_regression in module._PRODUCTION_LIVENESS_NEW_REGRESSIONS
-    assert len(module._PRODUCTION_LIVENESS_NEW_REGRESSIONS) == 436
-    assert "readonly expected_production_liveness_test_count=854" in release_source
+    assert len(module._PRODUCTION_LIVENESS_NEW_REGRESSIONS) == 437
+    assert "readonly expected_production_liveness_test_count=856" in release_source
     assert (
         "readonly expected_typed_rollover_formal_mutation_count=45"
         in release_source
@@ -2069,7 +2223,7 @@ kura.claim_autonomous_lifecycle_process_generation(
         'root-anchored V3 matrix passed"'
         in release_source
     )
-    assert "_PRODUCTION_TEST_COUNT = 854" in receipt_source
+    assert "_PRODUCTION_TEST_COUNT = 856" in receipt_source
     receipt_spec = importlib.util.spec_from_file_location(
         "sumeragi_v2_release_receipt_inventory",
         ROOT_DIR / "scripts" / "write_sumeragi_v2_release_receipt.py",
@@ -2079,7 +2233,7 @@ kura.claim_autonomous_lifecycle_process_generation(
     receipt_module = importlib.util.module_from_spec(receipt_spec)
     sys.modules[receipt_spec.name] = receipt_module
     receipt_spec.loader.exec_module(receipt_module)
-    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 854
+    assert sum(count for _, _, count in receipt_module._PRODUCTION_MODULES) == 856
     assert (
         receipt_module._PRODUCTION_MODULES
         == module._PRODUCTION_LIVENESS_RELEASE_MODULE_CONTRACTS
@@ -2091,7 +2245,7 @@ kura.claim_autonomous_lifecycle_process_generation(
     assert (
         len(receipt_module._corridor_legs())
         == module._PRODUCTION_LIVENESS_RELEASE_CORRIDOR_LEG_COUNT
-        == 88
+        == 90
     )
     assert len(receipt_module._TAIRA_CONTRACT_TESTS) == 6
     assert receipt_module._TAIRA_CONTRACT_TESTS[-1] == (
@@ -2334,7 +2488,12 @@ kura.claim_autonomous_lifecycle_process_generation(
     assert "source_manifest_contract_tests=(" in release_source
     assert "pytests/scripts/workspace_source_manifest_test.py" in release_source
     assert "pytests/scripts/seal_workspace_source_test.py" in release_source
-    assert "did not run exactly 30 passing tests" in release_source
+    assert "did not run exactly 78 passing tests" in release_source
+    assert "preflight-source-seal pytest 78" in release_source
+    assert (
+        '"preflight-source-seal",\n                "pytest",\n                78,'
+        in receipt_source
+    )
     assert "seed_launcher_contract_tests=(" in release_source
     assert "did not run exactly 14 passing tests" in release_source
     for seed_contract in (
@@ -2349,14 +2508,18 @@ kura.claim_autonomous_lifecycle_process_generation(
     )
     assert "did not run exactly five passing tests" in release_source
     assert "preflight-chaos-launcher pytest 5" in release_source
-    assert "did not run exactly 68 passing tests" in release_source
-    assert "preflight-release-identity pytest 68" in release_source
-    assert "did not run exactly 257 passing tests" in release_source
-    assert "preflight-release-bootstrap pytest 257" in release_source
-    assert "did not run exactly 37 passing tests" in release_source
-    assert "preflight-release-bootstrap-validator pytest 37" in release_source
-    assert "did not run exactly 363 passing tests" in release_source
-    assert "preflight-release-receipt pytest 363" in release_source
+    assert "did not run exactly 75 passing tests" in release_source
+    assert "preflight-release-identity pytest 75" in release_source
+    assert "did not run exactly 262 passing tests" in release_source
+    assert "preflight-release-bootstrap pytest 262" in release_source
+    assert "did not run exactly 52 passing tests" in release_source
+    assert "preflight-release-bootstrap-validator pytest 52" in release_source
+    assert "did not run exactly 20 passing tests" in release_source
+    assert "preflight-release-tool-probe pytest 20" in release_source
+    assert "did not run exactly 21 passing tests" in release_source
+    assert "preflight-release-sdk-closure pytest 21" in release_source
+    assert "did not run exactly 370 passing tests" in release_source
+    assert "preflight-release-receipt pytest 370" in release_source
     assert (
         "pytests/scripts/sumeragi_v2_release_receipt_components_test.py"
         in release_source
@@ -2375,19 +2538,27 @@ kura.claim_autonomous_lifecycle_process_generation(
         in receipt_source
     )
     assert (
-        '"preflight-release-identity",\n                "pytest",\n                68,'
+        '"preflight-release-identity",\n                "pytest",\n                75,'
         in receipt_source
     )
     assert (
-        '"preflight-release-bootstrap",\n                "pytest",\n                257,'
+        '"preflight-release-bootstrap",\n                "pytest",\n                262,'
         in receipt_source
     )
     assert (
-        '"preflight-release-bootstrap-validator",\n                "pytest",\n                37,'
+        '"preflight-release-bootstrap-validator",\n                "pytest",\n                52,'
         in receipt_source
     )
     assert (
-        '"preflight-release-receipt",\n                "pytest",\n                363,'
+        '"preflight-release-tool-probe",\n                "pytest",\n                20,'
+        in receipt_source
+    )
+    assert (
+        '"preflight-release-sdk-closure",\n                "pytest",\n                21,'
+        in receipt_source
+    )
+    assert (
+        '"preflight-release-receipt",\n                "pytest",\n                370,'
         in receipt_source
     )
     assert "did not run exactly 5291 passing tests" in release_source
@@ -2478,15 +2649,15 @@ kura.claim_autonomous_lifecycle_process_generation(
         '"preflight-proof-fidelity",\n                "pytest",\n                5291,'
         in receipt_source
     )
-    assert "did not run exactly 26 passing tests" in release_source
-    assert "preflight-formal-launcher pytest 26" in release_source
+    assert "did not run exactly 27 passing tests" in release_source
+    assert "preflight-formal-launcher pytest 27" in release_source
     assert (
-        "^26 passed in [0-9]+([.][0-9]+)?s( "
+        "^27 passed in [0-9]+([.][0-9]+)?s( "
         r"\([0-9]+:[0-5][0-9]:[0-5][0-9]\))?$"
         in release_source
     )
     assert (
-        '"preflight-formal-launcher",\n                "pytest",\n                26,'
+        '"preflight-formal-launcher",\n                "pytest",\n                27,'
         in receipt_source
     )
     assert "taira_release_ignored_contract_list=" in release_source
@@ -2671,9 +2842,9 @@ kura.claim_autonomous_lifecycle_process_generation(
         assert expected_flag in release_source
     assert (
         '--g4p-completion "$multilane_four_peer_completion_path" \\\n'
-        '  --g12-seed-completion "$nexus_cross_completion_path" \\\n'
-        '  --g12-fault-soak-completion "$nexus_cross_soak_completion_path" \\\n'
-        '  --scaling-evidence-manifest "$IROHA_RELEASE_SCALING_EVIDENCE_MANIFEST"'
+        '      --g12-seed-completion "$nexus_cross_completion_path" \\\n'
+        '      --g12-fault-soak-completion "$nexus_cross_soak_completion_path" \\\n'
+        '      --scaling-evidence-manifest "$release_scaling_evidence_manifest"'
         in release_source
     )
     for expected_flag in (
@@ -2689,7 +2860,12 @@ kura.claim_autonomous_lifecycle_process_generation(
         Path("scripts/run_sumeragi_v2_release_gates.sh"),
         Path("ci/check_sumeragi_v2_multilane_release_inventory.sh"),
         Path("scripts/write_sumeragi_v2_release_receipt.py"),
+        Path("scripts/write_sumeragi_v2_release_receipt_formal_artifacts.py"),
+        Path("scripts/write_sumeragi_v2_release_receipt_corridor_log.py"),
+        Path("scripts/write_sumeragi_v2_release_receipt_gate_evidence.py"),
+        Path("scripts/write_sumeragi_v2_release_receipt_publication.py"),
         Path("scripts/bootstrap_sumeragi_v2_release.py"),
+        Path("scripts/bootstrap_sumeragi_v2_release_receipt_replay.py"),
         Path("scripts/validate_sumeragi_v2_release_bootstrap.py"),
         Path("formal/sumeragi_v2/README.md"),
         Path("formal/sumeragi_v2/PROOF.md"),
@@ -2708,7 +2884,7 @@ kura.claim_autonomous_lifecycle_process_generation(
     )
     canonical_g4p_runner = g4p_runner_path.read_text(encoding="utf-8")
     g4p_argument = (
-        '  --g4p-completion "$multilane_four_peer_completion_path" \\\n'
+        '      --g4p-completion "$multilane_four_peer_completion_path" \\\n'
     )
     assert canonical_g4p_runner.count(g4p_argument) == 1
     baseline_errors = module._production_liveness_release_inventory_errors(
@@ -2723,10 +2899,64 @@ kura.claim_autonomous_lifecycle_process_generation(
         or "canonical module/test inventory SHA-256" in error
         for error in baseline_errors
     ), baseline_errors
+    for component_relative, expected_error in (
+        (
+            Path("scripts/write_sumeragi_v2_release_receipt_gate_evidence.py"),
+            "release receipt component SHA-256 must equal",
+        ),
+        (
+            Path("scripts/bootstrap_sumeragi_v2_release_receipt_replay.py"),
+            "release bootstrap component SHA-256 must equal",
+        ),
+    ):
+        component_path = g4p_fidelity_root / component_relative
+        canonical_component = component_path.read_text(encoding="utf-8")
+        component_path.write_text(
+            canonical_component + "\n# source-binding mutation\n",
+            encoding="utf-8",
+        )
+        component_errors = module._production_liveness_release_inventory_errors(
+            g4p_fidelity_root
+        )
+        assert any(expected_error in error for error in component_errors), (
+            expected_error,
+            component_errors,
+        )
+        component_path.write_text(canonical_component, encoding="utf-8")
+
+    for parent_relative, manifest_name, component_name, expected_error in (
+        (
+            Path("scripts/write_sumeragi_v2_release_receipt.py"),
+            "_RELEASE_RECEIPT_COMPONENT_FILES",
+            "write_sumeragi_v2_release_receipt_publication.py",
+            "release receipt component manifest must equal",
+        ),
+        (
+            Path("scripts/bootstrap_sumeragi_v2_release.py"),
+            "_BOOTSTRAP_COMPONENT_FILES",
+            "bootstrap_sumeragi_v2_release_receipt_replay.py",
+            "release bootstrap component manifest must equal",
+        ),
+    ):
+        parent_path = g4p_fidelity_root / parent_relative
+        canonical_parent = parent_path.read_text(encoding="utf-8")
+        assert canonical_parent.count(f'    "{component_name}",') == 1
+        parent_path.write_text(
+            canonical_parent.replace(f'    "{component_name}",\n', "", 1),
+            encoding="utf-8",
+        )
+        manifest_errors = module._production_liveness_release_inventory_errors(
+            g4p_fidelity_root
+        )
+        assert any(expected_error in error for error in manifest_errors), (
+            manifest_name,
+            manifest_errors,
+        )
+        parent_path.write_text(canonical_parent, encoding="utf-8")
     g4p_runner_path.write_text(
         canonical_g4p_runner.replace(
             g4p_argument,
-            '  --g4p-completion "$nexus_cross_completion_path" \\\n',
+            '      --g4p-completion "$nexus_cross_completion_path" \\\n',
             1,
         ),
         encoding="utf-8",
@@ -3187,6 +3417,11 @@ def test_release_corridor_prebuilds_and_publishes_source_bound_binaries() -> Non
         / "scripts"
         / "write_sumeragi_v2_release_receipt_corridor_log.py"
     ).read_text(encoding="utf-8")
+    receipt_publication_source = (
+        ROOT_DIR
+        / "scripts"
+        / "write_sumeragi_v2_release_receipt_publication.py"
+    ).read_text(encoding="utf-8")
     process_policy_source = (
         ROOT_DIR / "scripts" / "sumeragi_v2_release_process_policy.sh"
     ).read_text(encoding="utf-8")
@@ -3236,16 +3471,15 @@ def test_release_corridor_prebuilds_and_publishes_source_bound_binaries() -> Non
     assert 'fields["cargo_target_root_path"] != str(cargo_target_root)' in (
         receipt_corridor_source
     )
-    assert 'bootstrap_evidence_dir_path / "release-runner" / "output"' in (
-        receipt_source
+    assert 'release_root_path.parent / "output"' in (
+        receipt_publication_source
     )
-    assert 'bootstrap_evidence_dir_path / "release-runner" / "target"' in (
-        receipt_source
+    assert 'release_root_path.parent / "target"' in (
+        receipt_publication_source
     )
-    assert 'Path(prebuilt_binary_bundle["cargo_target_root"])' in receipt_source
-    assert 'Path(prebuilt_binary_bundle["artifact_root"])' in receipt_source
     assert 'repo_root / "target"' not in receipt_source
     assert 'repo_root / "target"' not in receipt_corridor_source
+    assert 'repo_root / "target"' not in receipt_publication_source
     assert 'readonly release_target_root="${release_invocation_root}/target"' in (
         release_source
     )
@@ -3344,7 +3578,7 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
     helper_start = checker_source.index("require_exact_token() {")
     helper_end = checker_source.index("\n}\n", helper_start) + 3
     helper = checker_source[helper_start:helper_end]
-    canonical_declaration = "readonly canonical_production_test_count=854"
+    canonical_declaration = "readonly canonical_production_test_count=856"
     count_guard = (
         "require_exact_token \\\n"
         '  "$release_runner" \\\n'
@@ -3366,8 +3600,8 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
     bash = shutil.which("bash")
     assert bash is not None
     runner = tmp_path / "run_sumeragi_v2_release_gates.sh"
-    canonical = "readonly expected_production_liveness_test_count=854"
-    weakened = "readonly expected_production_liveness_test_count=853"
+    canonical = "readonly expected_production_liveness_test_count=856"
+    weakened = "readonly expected_production_liveness_test_count=855"
     runner.write_text(f"{canonical}\n", encoding="utf-8")
 
     baseline = subprocess.run(
@@ -3417,8 +3651,8 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
     guard_mutations = (
         (
             canonical_declaration,
-            "readonly canonical_production_test_count=853",
-            "must seal exactly 854 production tests",
+            "readonly canonical_production_test_count=855",
+            "must seal exactly 856 production tests",
         ),
         (
             '    "sumeragi::v2_effects::tests": 72,',
@@ -3439,21 +3673,21 @@ def test_multilane_inventory_checker_rejects_weakened_production_count(
             '    "sumeragi::v2_lane_work::tests": 61,',
             '    "sumeragi::v2_lane_work::tests": 60,',
             "changed-module counts must equal the exact reviewed release inventory",
-            ),
-            (
-                '    "df90ef7d94284bc805ff55ead6c6d938"',
-                '    "00000000000000000000000000000000"',
-                "canonical production TSV SHA-256 must equal",
-            ),
+        ),
+        (
+            '    "327e13cc5b9853ec8a36d3c0e8b1805b"',
+            '    "00000000000000000000000000000000"',
+            "canonical production TSV SHA-256 must equal",
+        ),
         (
             "readonly expected_production_liveness_test_count="
             '${canonical_production_test_count}"',
-            "readonly expected_production_liveness_test_count=853\"",
+            "readonly expected_production_liveness_test_count=855\"",
             "must bind the release-runner production count exactly once",
         ),
         (
             '_PRODUCTION_TEST_COUNT = ${canonical_production_test_count}"',
-            '_PRODUCTION_TEST_COUNT = 853"',
+            '_PRODUCTION_TEST_COUNT = 855"',
             "must bind the receipt-writer production count exactly once",
         ),
         (
@@ -4027,7 +4261,7 @@ def test_workspace_excluded_harness_rejects_indirect_cargo_dispatch(
     )
 
 
-def test_formal_workflows_use_fresh_private_external_layouts() -> None:
+def test_formal_workflows_use_private_runtime_or_pending_preflight() -> None:
     def job(source: str, name: str) -> str:
         match = re.search(
             rf"(?ms)^  {re.escape(name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
@@ -4046,38 +4280,53 @@ def test_formal_workflows_use_fresh_private_external_layouts() -> None:
     assert "cancel-in-progress: true" not in nightly
     assert "cancel-in-progress: false" in pull_request
     assert "cancel-in-progress: true" not in pull_request
-    formal_jobs = (
-        job(nightly, "sumeragi-v2-formal"),
-        job(pull_request, "sumeragi_formal"),
+    nightly_formal = job(nightly, "sumeragi-v2-formal")
+    assert "timeout-minutes:" not in nightly_formal
+    assert "--fetch" not in nightly_formal
+    assert re.search(
+        r"(?m)^\s*(?:run:\s*)?(?:command\s+)?cargo(?:\s|$)", nightly_formal
+    ) is None
+    assert "mktemp -d /private/tmp/iroha-sumeragi-v2-formal.XXXXXX" in nightly_formal
+    for variable in (
+        "CARGO_TARGET_DIR",
+        "IROHA_RELEASE_ARTIFACT_ROOT",
+        "IROHA_RELEASE_CANCEL_REQUEST_PATH",
+        "SUMERAGI_V2_FORMAL_EVIDENCE_DIR",
+        "TLAPM_INSTALL_ROOT",
+        "TLA2TOOLS_INSTALL_ROOT",
+        "APALACHE_INSTALL_ROOT",
+        "VERUS_INSTALL_ROOT",
+    ):
+        assert f"printf '{variable}=%s\\n'" in nightly_formal
+    assert nightly_formal.index("mktemp -d /private/tmp") < nightly_formal.index(
+        "bash scripts/formal/install_sumeragi_v2_tlapm.sh"
     )
-    for formal_job in formal_jobs:
-        assert "timeout-minutes:" not in formal_job
-        assert "--fetch" not in formal_job
-        assert re.search(
-            r"(?m)^\s*(?:run:\s*)?(?:command\s+)?cargo(?:\s|$)", formal_job
-        ) is None
-        assert (
-            "mktemp -d /private/tmp/iroha-sumeragi-v2-formal.XXXXXX"
-            in formal_job
-        )
-        for variable in (
-            "CARGO_TARGET_DIR",
-            "IROHA_RELEASE_ARTIFACT_ROOT",
-            "IROHA_RELEASE_CANCEL_REQUEST_PATH",
-            "SUMERAGI_V2_FORMAL_EVIDENCE_DIR",
-            "TLAPM_INSTALL_ROOT",
-            "TLA2TOOLS_INSTALL_ROOT",
-            "APALACHE_INSTALL_ROOT",
-            "VERUS_INSTALL_ROOT",
-        ):
-            assert f"printf '{variable}=%s\\n'" in formal_job
-        assert formal_job.index("mktemp -d /private/tmp") < formal_job.index(
-            "bash scripts/formal/install_sumeragi_v2_tlapm.sh"
-        )
-        assert formal_job.index(
-            "bash scripts/formal/install_sumeragi_v2_verus.sh"
-        ) < formal_job.index("run: bash ci/check_sumeragi_formal.sh")
-        assert "steps.formal_layout.outputs.artifact_root" in formal_job
+    assert nightly_formal.index(
+        "bash scripts/formal/install_sumeragi_v2_verus.sh"
+    ) < nightly_formal.index("run: bash ci/check_sumeragi_formal.sh")
+    assert "steps.formal_layout.outputs.artifact_root" in nightly_formal
+
+    pr_formal = job(pull_request, "sumeragi_formal")
+    assert "timeout-minutes:" not in pr_formal
+    assert "python3 scripts/run_authenticated_sumeragi_formal.py" in pr_formal
+    assert "--qualification ci/sumeragi_formal_qualification.json" in pr_formal
+    assert '--expected-source-commit "$GITHUB_SHA"' in pr_formal
+    assert '--json-out "$RUNNER_TEMP/sumeragi-formal-preflight.json"' in pr_formal
+    assert "if-no-files-found: error" in pr_formal
+    for forbidden in (
+        "mktemp -d /private/tmp",
+        "actions/setup-java",
+        "actions/cache",
+        "install_sumeragi_v2_tlapm.sh",
+        "install_sumeragi_v2_tla2tools.sh",
+        "install_apalache.sh",
+        "install_sumeragi_v2_verus.sh",
+        "check_sumeragi_formal.sh",
+        "run_sumeragi_v2_formal_release.sh",
+        "CARGO_TARGET_DIR",
+        "TLAPM_INSTALL_ROOT",
+    ):
+        assert forbidden not in pr_formal
 
     chaos_job = job(nightly, "sumeragi-v2-chaos-100k")
     assert "timeout-minutes:" not in chaos_job

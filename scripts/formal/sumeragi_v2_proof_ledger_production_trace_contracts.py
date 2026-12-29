@@ -1,5 +1,95 @@
 # Executed lexically in check_sumeragi_v2_proof_ledger.py; do not import directly.
 
+# Canonical one-to-one operational-correspondence mapping. The source snapshot
+# below proves that every model action appears exactly once, every Rust action
+# tag and numeric discriminant appears exactly once, and every mapped tag is an
+# arm of the shared composed transition kernel. Multiple concrete production
+# call sites may refine one action, but they cannot mint a second mapping.
+PRODUCTION_TRACE_EXTRACTION_ACTION_WITNESS_MAPPINGS = (
+    ("SelectQueuePlanV4Conjunction", "IN_FLIGHT_FIRST_RELEASE_ACTION_SELECT_QUEUE_PLAN_V4", 1),
+    ("FsyncReservationV5", "IN_FLIGHT_FIRST_RELEASE_ACTION_FSYNC_RESERVATION_V5", 2),
+    ("ActivateKura", "IN_FLIGHT_FIRST_RELEASE_ACTION_ACTIVATE_KURA", 3),
+    ("FanoutFromProducer", "IN_FLIGHT_FIRST_RELEASE_ACTION_FANOUT_FROM_PRODUCER", 4),
+    ("ServeLateBody", "IN_FLIGHT_FIRST_RELEASE_ACTION_SERVE_LATE_BODY", 5),
+    ("PersistExecutionInput", "IN_FLIGHT_FIRST_RELEASE_ACTION_PERSIST_EXECUTION_INPUT", 6),
+    ("AuthorizeReady", "IN_FLIGHT_FIRST_RELEASE_ACTION_AUTHORIZE_READY", 7),
+    ("SignReady", "IN_FLIGHT_FIRST_RELEASE_ACTION_SIGN_READY", 8),
+    ("PersistReadyQc", "IN_FLIGHT_FIRST_RELEASE_ACTION_PERSIST_READY_QC", 9),
+    ("Crash", "IN_FLIGHT_FIRST_RELEASE_ACTION_CRASH", 10),
+    ("Recover", "IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER", 11),
+    (
+        "RecoverReservationSnapshot",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT",
+        25,
+    ),
+    (
+        "ReleaseReservationDirect",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_RELEASE_RESERVATION_DIRECT",
+        26,
+    ),
+    (
+        "RehydrateLocalKuraCustody",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_REHYDRATE_LOCAL_KURA_CUSTODY",
+        27,
+    ),
+    ("LaneCommit", "IN_FLIGHT_FIRST_RELEASE_ACTION_LANE_COMMIT", 12),
+    ("ApplyCarrier", "IN_FLIGHT_FIRST_RELEASE_ACTION_APPLY_CARRIER", 13),
+    (
+        "PersistReservationCommitted",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_PERSIST_RESERVATION_COMMITTED",
+        14,
+    ),
+    (
+        "PersistPlanTombstone",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_PERSIST_PLAN_TOMBSTONE",
+        15,
+    ),
+    (
+        "ForgetReservationCommit",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_FORGET_RESERVATION_COMMIT",
+        16,
+    ),
+    (
+        "PersistKuraRetirement",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_PERSIST_KURA_RETIREMENT",
+        17,
+    ),
+    (
+        "AdvanceReleasePendingPrefix",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_ADVANCE_RELEASE_PENDING",
+        18,
+    ),
+    (
+        "PrepareReservationRelease",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_PREPARE_RESERVATION_RELEASE",
+        19,
+    ),
+    (
+        "AdvanceReleasedPrefix",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_ADVANCE_RELEASED",
+        20,
+    ),
+    (
+        "CompleteReservationRelease",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_COMPLETE_RESERVATION_RELEASE",
+        21,
+    ),
+    (
+        "RestoreReleasedFifo",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_RESTORE_RELEASED_FIFO",
+        22,
+    ),
+    (
+        "ForgetReservationRelease",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_FORGET_RESERVATION_RELEASE",
+        23,
+    ),
+    (
+        "RepairPostCarrierEvidence",
+        "IN_FLIGHT_FIRST_RELEASE_ACTION_REPAIR_POST_CARRIER",
+        24,
+    ),
+)
 
 def _retained_effect_frontier_adapter_contracts(
     effects_path: Path,
@@ -614,8 +704,7 @@ PRODUCTION_TRACE_EXTRACTION_BINDINGS = (
                     "NodeRole::Observer => Ok(None)",
                     "NodeRole::Validator =>",
                     "kura.claim_autonomous_lifecycle_process_generation(",
-                    "context.network_id,",
-                    "local_peer,",
+                    "context.network_id, local_peer)",
                     ".map(Some)",
                 ),
             },
@@ -650,27 +739,86 @@ PRODUCTION_TRACE_EXTRACTION_BINDINGS = (
                 ),
             },
             {
-                "role": "runner lifecycle process-generation claim handoff",
+                "role": "runner lifecycle process-generation branch handoff",
                 "path": "crates/iroha_core/src/sumeragi/v2_runner.rs",
                 "impl": None,
                 "symbol": "run_inner",
                 "required_tokens": (
                     "claim_runner_lifecycle_process_generation",
-                    "reconcile_autonomous_lifecycle_startup",
-                    "_lifecycle_process_generation.as_ref",
-                    "V2LaneWorkAdapter::new_with_output_guard_and_transport",
-                    "_lifecycle_process_generation.clone",
-                    "let context = verified_context.context().clone",
+                    "let reservation_reconciliation_pending = true",
+                    "match pending_kura_apply",
+                    "lifecycle_run_inner::run_non_pending_lifecycle_loop",
+                    "lifecycle_pending_kura::run_pending_kura_lifecycle_height",
+                    "_lifecycle_process_generation",
+                    "reservation_reconciliation_pending",
                 ),
                 "ordered_tokens": (
                     "let _initial_local_validator = local_validator_index(verified_context.context(), &local_peer, config.role)?",
                     "let _lifecycle_process_generation = claim_runner_lifecycle_process_generation(",
                     "config.role, kura.as_ref(), verified_context.context(), &local_peer,",
+                    "let reservation_reconciliation_pending = true",
+                    "match pending_kura_apply",
+                    "None => lifecycle_run_inner::run_non_pending_lifecycle_loop(",
+                    "Some(pending) => lifecycle_pending_kura::run_pending_kura_lifecycle_height(",
+                ),
+            },
+            {
+                "role": "ordinary lifecycle process-generation startup propagation",
+                "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_run_inner.rs",
+                "impl": None,
+                "symbol": "run_non_pending_lifecycle_loop",
+                "required_tokens": (
+                    "let context = verified_context.context().clone",
+                    "reconcile_autonomous_lifecycle_startup",
+                    "lifecycle_process_generation.as_ref",
+                    "V2LaneWorkAdapter::new_with_output_guard_and_transport",
+                    "lifecycle_process_generation.clone",
+                ),
+                "ordered_tokens": (
                     "let context = verified_context.context().clone()",
                     "reconcile_autonomous_lifecycle_startup(",
-                    "_lifecycle_process_generation.as_ref(),",
+                    "lifecycle_process_generation.as_ref(),",
                     "V2LaneWorkAdapter::new_with_output_guard_and_transport(",
-                    "_lifecycle_process_generation.clone(),",
+                    "lifecycle_process_generation.clone(),",
+                ),
+            },
+            {
+                "role": "pending Kura lifecycle reconciliation propagation",
+                "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs",
+                "impl": None,
+                "symbol": "reconcile_pending_lane_startup",
+                "required_tokens": (
+                    "reconcile_autonomous_lifecycle_startup",
+                    "lifecycle_process_generation",
+                    "plan_lane_reservation_ownership",
+                    "Some(lifecycle)",
+                ),
+                "ordered_tokens": (
+                    "let deferred_terminal_recovery = reconcile_lifecycle_terminal_outcomes_before_queue_planning(",
+                    "let planning = plan_lane_reservation_ownership(",
+                    "let lifecycle = reconcile_autonomous_lifecycle_startup(",
+                    "lifecycle_process_generation,",
+                    "Some(lifecycle),",
+                ),
+            },
+            {
+                "role": "pending Kura lifecycle process-generation lane handoff",
+                "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs",
+                "impl": None,
+                "symbol": "run_pending_kura_lifecycle_height",
+                "required_tokens": (
+                    "reconcile_pending_lane_startup",
+                    "lifecycle_process_generation.as_ref",
+                    "pending.prepare_lane_recovery",
+                    "V2LaneWorkAdapter::new_with_output_guard_and_transport",
+                    "lifecycle_process_generation.clone",
+                ),
+                "ordered_tokens": (
+                    "let (pending, control) = reconcile_pending_lane_startup(",
+                    "lifecycle_process_generation.as_ref(),",
+                    "let mut prepared = pending.prepare_lane_recovery(",
+                    "V2LaneWorkAdapter::new_with_output_guard_and_transport(",
+                    "lifecycle_process_generation.clone(),",
                 ),
             },
             {
@@ -1846,7 +1994,7 @@ PRODUCTION_TRACE_EXTRACTION_BINDINGS = (
                 "role": "finality-to-State ApplyCarrier orchestration",
                 "path": "crates/iroha_core/src/sumeragi/v2_apply.rs",
                 "impl": "V2ApplyService",
-                "symbol": "execute",
+                "symbol": "execute_exact_apply",
                 "required_tokens": (
                     "check_production_application_transition",
                     "CheckedCarrierApplications::for_block",
@@ -1856,7 +2004,6 @@ PRODUCTION_TRACE_EXTRACTION_BINDINGS = (
                     "application.projection",
                     "checked_carrier_applications.push",
                     "validate_and_apply",
-                    "finish_durable_apply_completion_against",
                 ),
                 "ordered_tokens": (
                     "check_production_application_transition",
@@ -1867,7 +2014,22 @@ PRODUCTION_TRACE_EXTRACTION_BINDINGS = (
                     "application.checked_transition()",
                     "application.projection",
                     "validate_and_apply",
-                    "finish_durable_apply_completion_against",
+                ),
+            },
+            {
+                "role": "ordinary Apply completion wrapper",
+                "path": "crates/iroha_core/src/sumeragi/v2_apply.rs",
+                "impl": "V2ApplyService",
+                "symbol": "execute",
+                "required_tokens": (
+                    "self.execute_exact_apply(context, body_store, ExactApplyTaskRef::Ordinary(task))",
+                    "material.ordinary_projection",
+                    "self.finish_durable_apply_completion_against(evidence, prospective_application)",
+                ),
+                "ordered_tokens": (
+                    "self.execute_exact_apply(context, body_store, ExactApplyTaskRef::Ordinary(task))",
+                    "material.ordinary_projection",
+                    "self.finish_durable_apply_completion_against(evidence, prospective_application)",
                 ),
             },
         ),
@@ -2373,7 +2535,7 @@ PRODUCTION_SNAPSHOT_RECOVERY_BRIDGE_BINDINGS = (
         ),
     },
     {
-        "path": "crates/iroha_core/src/kura.rs",
+        "path": "crates/iroha_core/src/kura/autonomous_lifecycle_terminal_outcomes.rs",
         "impl": "Kura",
         "symbol": "publish_autonomous_lifecycle_bootstrap_cursor_stage",
         "required_tokens": (
@@ -2425,7 +2587,7 @@ PRODUCTION_SNAPSHOT_RECOVERY_BRIDGE_BINDINGS = (
         ),
     },
     {
-        "path": "crates/iroha_core/src/kura.rs",
+        "path": "crates/iroha_core/src/kura/autonomous_lifecycle_terminal_outcomes.rs",
         "impl": "Kura",
         "symbol": "revalidate_autonomous_lifecycle_bootstrap_for_completion",
         "required_tokens": (
@@ -2740,9 +2902,9 @@ PRODUCTION_SNAPSHOT_RECOVERY_BRIDGE_BINDINGS = (
         ),
     },
     {
-        "path": "crates/iroha_core/src/sumeragi/v2_runner.rs",
+        "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_run_inner.rs",
         "impl": None,
-        "symbol": "run_inner",
+        "symbol": "run_non_pending_lifecycle_loop",
         "required_tokens": (
             "reservation_reconciliation_pending",
             "reconcile_lifecycle_terminal_outcomes_before_queue_planning",
@@ -2766,11 +2928,67 @@ PRODUCTION_SNAPSHOT_RECOVERY_BRIDGE_BINDINGS = (
             "let planner_evidence = pre_lifecycle_plan.startup_snapshot_recovery_evidence()?",
             "let lifecycle = reconcile_autonomous_lifecycle_startup(",
             "planner_evidence, deferred_terminal_recovery,",
-            "let replanned = plan_lane_reservation_ownership(state.as_ref(), queue.as_ref(), kura.as_ref(), &verified_context, Some(lifecycle),)?",
+            "plan_lane_reservation_ownership(state.as_ref(), queue.as_ref(), kura.as_ref(), &verified_context, Some(lifecycle),)?",
             "apply_lane_reservation_reconciliation_plan(",
             "let mut lane_work = construct_after_pending_tip_application_recovery(",
             "lane_work.install_lane_drain_queue(Arc::clone(&queue))",
             "lane_work.activate_after_lane_drain_queue_install(&queue)",
+        ),
+    },
+    {
+        "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs",
+        "impl": None,
+        "symbol": "reconcile_pending_lane_startup",
+        "required_tokens": (
+            "reconcile_lifecycle_terminal_outcomes_before_queue_planning",
+            "plan_lane_reservation_ownership",
+            "LaneReservationReconciliationPlanning::Ready(pre_lifecycle_plan)",
+            "pre_lifecycle_plan.startup_snapshot_recovery_evidence",
+            "reconcile_autonomous_lifecycle_startup",
+            "deferred_terminal_recovery",
+            "Some(lifecycle)",
+            "apply_lane_reservation_reconciliation_plan",
+        ),
+        "ordered_tokens": (
+            "let deferred_terminal_recovery = reconcile_lifecycle_terminal_outcomes_before_queue_planning(",
+            "let planning = plan_lane_reservation_ownership(",
+            "LaneReservationReconciliationPlanning::Ready(pre_lifecycle_plan) =>",
+            "let planner_evidence = pre_lifecycle_plan.startup_snapshot_recovery_evidence()?",
+            "let lifecycle = reconcile_autonomous_lifecycle_startup(",
+            "deferred_terminal_recovery,",
+            "plan_lane_reservation_ownership(state.as_ref(), queue.as_ref(), kura.as_ref(), verified_context, Some(lifecycle),)?",
+            "apply_lane_reservation_reconciliation_plan(",
+        ),
+    },
+    {
+        "path": "crates/iroha_core/src/sumeragi/v2_runner/lifecycle_pending_kura.rs",
+        "impl": None,
+        "symbol": "run_pending_kura_lifecycle_height",
+        "required_tokens": (
+            "reconcile_pending_lane_startup",
+            "pending.prepare_lane_recovery",
+            "V2LaneWorkAdapter::new_with_output_guard_and_transport",
+        ),
+        "ordered_tokens": (
+            "let (pending, control) = reconcile_pending_lane_startup(",
+            "let mut prepared = pending.prepare_lane_recovery(",
+            "V2LaneWorkAdapter::new_with_output_guard_and_transport(",
+        ),
+    },
+    {
+        "path": "crates/iroha_core/src/sumeragi/v2_lifecycle_pending_kura.rs",
+        "impl": "PendingKuraProductionLifecycleV1",
+        "symbol": "prepare_lane_recovery",
+        "required_tokens": (
+            "lane_work.install_lane_drain_queue",
+            "lane_work.activate_after_lane_drain_queue_install",
+            "matches_lifecycle_lane_work",
+        ),
+        "ordered_tokens": (
+            "if !services.matches_lifecycle_lane_work(&lane_work)",
+            "lane_work.install_lane_drain_queue(Arc::clone(&queue))?",
+            "lane_work.activate_after_lane_drain_queue_install(&queue)?",
+            "Ok(lane_work)",
         ),
     },
     {
@@ -3243,8 +3461,6 @@ def _production_trace_artifact_entry(role: str, path: Path) -> dict[str, Any]:
         "sha256": _sha256_bytes(payload),
         "size_bytes": len(payload),
     }
-
-
 def _production_trace_rust_item_entry(
     *, path: str, kind: str, symbol: str, item: RustItem
 ) -> dict[str, Any]:
@@ -3411,6 +3627,7 @@ def _production_trace_extraction_source_snapshot(
     for symbol in (
         *ordered_actions,
         "Next",
+        "ConflictingPayloadBindingMutation",
         "MLExecutionInputBeforeReadyAuthorization",
         "MLLaneCommitBeforeAtomicWsvCarrierApplication",
         "MLExactlyOnceCarrierApplication",
@@ -3425,12 +3642,30 @@ def _production_trace_extraction_source_snapshot(
         model_symbols.append(
             _production_trace_tla_symbol_entry(model_relative, symbol, extracted[0])
         )
+        if symbol == "ConflictingPayloadBindingMutation":
+            mutation_tokens = tla_code_tokens(extracted[0])
+            for required in (
+                'Mode = "PayloadBindingConflict"',
+                "payloadBinding'",
+                "BindingB",
+            ):
+                if _token_sequence_count(
+                    mutation_tokens,
+                    tla_code_tokens(required),
+                ) != 1:
+                    errors.append(
+                        "production operational-correspondence requires the "
+                        "unmapped payload-binding mutation to remain explicitly "
+                        f"test-mode-only: missing {required!r}"
+                    )
 
     core_relative = "crates/iroha_core/src/sumeragi/v2_core/refinement.rs"
     core_items: list[dict[str, Any]] = []
     for symbol in (
         "check_production_in_flight_first_release_transition",
         "check_production_in_flight_first_release_rehydrate_local_kura_custody_transition",
+        "production_in_flight_first_release_transition_kernel",
+        "production_in_flight_first_release_witness_binding_kernel",
         "production_in_flight_first_release_terminal_owner",
     ):
         item = _production_trace_unique_function(
@@ -3474,6 +3709,112 @@ def _production_trace_extraction_source_snapshot(
             )
         )
 
+    witness_structs = rust_struct_items(
+        core_source,
+        "ProductionInFlightFirstReleaseTransitionWitnessV1",
+    )
+    if len(witness_structs) != 1 or _rust_item_is_test_only(witness_structs[0]):
+        errors.append(
+            "production trace-extraction theorem requires exactly one "
+            "non-test ProductionInFlightFirstReleaseTransitionWitnessV1 struct"
+        )
+    else:
+        core_items.append(
+            _production_trace_rust_item_entry(
+                path=core_relative,
+                kind="struct",
+                symbol="ProductionInFlightFirstReleaseTransitionWitnessV1",
+                item=witness_structs[0],
+            )
+        )
+    witness_binding_macros = rust_macro_items(
+        core_source,
+        "production_in_flight_first_release_witness_binding_body",
+    )
+    if len(witness_binding_macros) != 1:
+        errors.append(
+            "production trace-extraction theorem requires exactly one "
+            "production_in_flight_first_release_witness_binding_body macro"
+        )
+    else:
+        core_items.append(
+            _production_trace_rust_item_entry(
+                path=core_relative,
+                kind="macro",
+                symbol="production_in_flight_first_release_witness_binding_body",
+                item=witness_binding_macros[0],
+            )
+        )
+
+    action_mappings = PRODUCTION_TRACE_EXTRACTION_ACTION_WITNESS_MAPPINGS
+    mapped_model_actions = tuple(mapping[0] for mapping in action_mappings)
+    mapped_action_tags = tuple(mapping[1] for mapping in action_mappings)
+    mapped_discriminants = tuple(mapping[2] for mapping in action_mappings)
+    if mapped_model_actions != PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS:
+        errors.append(
+            "production operational-correspondence mapping has an unmapped, "
+            "unexpected, or reordered model action"
+        )
+    if len(set(mapped_model_actions)) != len(mapped_model_actions):
+        errors.append(
+            "production operational-correspondence mapping contains a duplicate model action"
+        )
+    if len(set(mapped_action_tags)) != len(mapped_action_tags):
+        errors.append(
+            "production operational-correspondence mapping contains a duplicate Rust action tag"
+        )
+    if set(mapped_discriminants) != set(range(1, 28)) or len(
+        set(mapped_discriminants)
+    ) != len(mapped_discriminants):
+        errors.append(
+            "production operational-correspondence mapping must use each V1 "
+            "discriminant from 1 through 27 exactly once"
+        )
+
+    core_statements = rust_top_level_statements(core_source)
+    action_mapping_entries: list[dict[str, Any]] = []
+    transition_macro_tokens = (
+        () if len(transition_macros) != 1 else rust_code_tokens(transition_macros[0].source)
+    )
+    for model_action, action_tag, discriminant in action_mappings:
+        expected_statement = rust_code_tokens(
+            f"pub(crate) const {action_tag}: u8 = {discriminant};"
+        )
+        matching_statements = [
+            statement
+            for statement in core_statements
+            if statement.tokens == expected_statement
+        ]
+        kernel_occurrences = _token_sequence_count(
+            transition_macro_tokens,
+            rust_code_tokens(f"refinement_tag_value!({action_tag})"),
+        )
+        if len(matching_statements) != 1:
+            errors.append(
+                "production operational-correspondence action tag definition "
+                f"is missing or ambiguous for {model_action}: {action_tag}={discriminant}"
+            )
+            continue
+        if kernel_occurrences != 1:
+            errors.append(
+                "production operational-correspondence action must have exactly "
+                f"one shared-kernel arm for {model_action}; found {kernel_occurrences}"
+            )
+            continue
+        statement = matching_statements[0]
+        action_mapping_entries.append(
+            {
+                "model_action": model_action,
+                "rust_action_tag": action_tag,
+                "discriminant": discriminant,
+                "tag_source_sha256": _sha256_bytes(
+                    statement.source.encode("utf-8")
+                ),
+                "tag_token_sha256": _rust_statement_token_sha256(statement),
+                "shared_kernel_occurrences": kernel_occurrences,
+            }
+        )
+
     verus_relative = (
         "crates/iroha_sumeragi_core/src/verus_proofs/"
         "in_flight_first_release_proofs.rs"
@@ -3481,6 +3822,7 @@ def _production_trace_extraction_source_snapshot(
     verus_items: list[dict[str, Any]] = []
     for symbol in (
         "production_in_flight_first_release_transition_refines_named_next",
+        "production_in_flight_first_release_witness_refines_named_next",
         "production_in_flight_reservation_snapshot_replay_refines_composed_stutter",
         "production_in_flight_first_release_snapshot_recovery_is_stutter",
         "production_in_flight_first_release_local_kura_rehydration_is_exact",
@@ -3529,6 +3871,52 @@ def _production_trace_extraction_source_snapshot(
                     "does not retain its exact checked-transition implication"
                 )
 
+    witness_theorem = _production_trace_unique_function(
+        root_dir=root_dir,
+        relative=verus_relative,
+        symbol="production_in_flight_first_release_witness_refines_named_next",
+        impl_name=None,
+        errors=[],
+    )
+    if witness_theorem is not None:
+        witness_theorem_tokens = rust_code_tokens(witness_theorem.source)
+        for required in (
+            "production_in_flight_first_release_transition_kernel(projection)",
+            "production_in_flight_first_release_witness_binding_kernel(projection, witness)",
+            "witness.action == projection.action",
+            "witness.actor == projection.actor",
+            "witness.target == projection.target",
+        ):
+            if _token_sequence_count(
+                witness_theorem_tokens,
+                rust_code_tokens(required),
+            ) == 0:
+                errors.append(
+                    "Verus first-release witness theorem lost required structural "
+                    f"binding {required!r}"
+                )
+
+    verus_kernel_relative = (
+        "crates/iroha_sumeragi_core/src/verus_proofs/"
+        "in_flight_first_release_proofs.rs"
+    )
+    verus_witness_kernel = _production_trace_unique_function(
+        root_dir=root_dir,
+        relative=verus_kernel_relative,
+        symbol="production_in_flight_first_release_witness_binding_kernel",
+        impl_name=None,
+        errors=errors,
+    )
+    if verus_witness_kernel is not None:
+        verus_items.append(
+            _production_trace_rust_item_entry(
+                path=verus_kernel_relative,
+                kind="verus_spec_fn",
+                symbol="production_in_flight_first_release_witness_binding_kernel",
+                item=verus_witness_kernel,
+            )
+        )
+
     shared_identity_relative = "crates/iroha_core/src/queue.rs"
     shared_identity_symbol = (
         "canonical_lane_queue_reservation_group_identity_projection"
@@ -3563,12 +3951,258 @@ def _production_trace_extraction_source_snapshot(
         )
 
     production_items: list[dict[str, Any]] = []
+    operational_relative = "crates/iroha_core/src/sumeragi/v2_core.rs"
+    operational_items: list[dict[str, Any]] = []
+    operational_source = ""
+    try:
+        operational_source = _bounded_regular_file_bytes(
+            root_dir / operational_relative,
+            label="production first-release operational-correspondence wrapper",
+            maximum_bytes=PRODUCTION_TRACE_EXTRACTION_COMPONENT_MAX_BYTES,
+        ).decode("utf-8")
+    except (UnicodeDecodeError, ValueError) as error:
+        errors.append(str(error))
+
+    operational_required_tokens = {
+        "canonical_first_release_state_bytes_v1": (
+            "state.validator_count",
+            "state.producer",
+            "state.producer_selected_owner",
+            "state.replicated_carrier_owners",
+            "state.payload_binding_a",
+            "state.binding_a",
+            "state.queue.plan_state",
+            "state.queue.selected_count",
+            "state.queue.reservation_state",
+            "state.carrier.kura_active",
+            "state.carrier.execution_input_durable",
+            "state.carrier.ready_qc_durable",
+            "state.session.bodies",
+            "state.session.ready_authorized",
+            "state.session.crashed",
+            "state.session.producer_alive",
+            "state.history.ever_queue_plan_v4",
+            "state.history.ever_reservation_v5",
+            "state.history.ever_execution_input_durable",
+            "state.history.ever_ready_authorized",
+            "state.history.ready_signed",
+            "state.history.ever_ready_qc_durable",
+            "state.history.reservation_committed_prefix",
+            "state.history.queue_plan_tombstoned_prefix",
+            "state.history.reservation_commit_forgotten_prefix",
+            "state.history.pending_high_water",
+            "state.history.released_high_water",
+            "state.decision.lane_commit_scope",
+            "state.decision.release_scope",
+            "state.decision.lane_commit_owner",
+            "state.decision.release_owner",
+            "state.decision.wsv_committed",
+            "state.decision.application_count",
+            "state.decision.applied_by",
+            "state.release.kura_retired",
+            "state.release.pending_prefix",
+            "state.release.released_prefix",
+            "state.release.fifo_restored",
+        ),
+        "production_in_flight_first_release_state_digest_v1": (
+            "iroha_crypto::sha256(canonical_first_release_state_bytes_v1(state))",
+        ),
+        "production_in_flight_first_release_transition_witness_v1": (
+            "schema_version: PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TRANSITION_WITNESS_VERSION",
+            "action: projection.action",
+            "actor: projection.actor",
+            "target: projection.target",
+            "before_state_digest: production_in_flight_first_release_state_digest_v1(projection.before)",
+            "after_state_digest: production_in_flight_first_release_state_digest_v1(projection.after)",
+            "source_identity: PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TLA_SOURCE_SHA256",
+        ),
+        "authenticate_production_in_flight_first_release_transition_witness_v1": (
+            "refinement::production_in_flight_first_release_transition_kernel(projection)",
+            "production_in_flight_first_release_witness_binding_kernel(projection, witness)",
+            "witness == production_in_flight_first_release_transition_witness_v1(projection)",
+        ),
+        "check_production_in_flight_first_release_replay_step_v1": (
+            "ProductionInFlightFirstReleaseReplayStepV1::ComposedNext",
+            "projection.action != IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT",
+            "projection.action != IN_FLIGHT_FIRST_RELEASE_ACTION_REPAIR_POST_CARRIER",
+            "projection.before != projection.after",
+            "ProductionInFlightFirstReleaseReplayStepV1::RecoverReservationSnapshotStutter",
+            "projection.before == projection.after",
+            "ProductionInFlightFirstReleaseReplayStepV1::RepairPostCarrierEvidenceStutter",
+            "refinement::check_production_in_flight_first_release_transition(projection)",
+            "authenticate_production_in_flight_first_release_transition_witness_v1(projection, witness)",
+            "checked.with_first_release_witness(witness)",
+        ),
+        "check_production_in_flight_first_release_transition": (
+            "IN_FLIGHT_FIRST_RELEASE_ACTION_RECOVER_RESERVATION_SNAPSHOT",
+            "ProductionInFlightFirstReleaseReplayStepV1::RecoverReservationSnapshotStutter",
+            "IN_FLIGHT_FIRST_RELEASE_ACTION_REPAIR_POST_CARRIER",
+            "ProductionInFlightFirstReleaseReplayStepV1::RepairPostCarrierEvidenceStutter",
+            "_ => ProductionInFlightFirstReleaseReplayStepV1::ComposedNext",
+            "check_production_in_flight_first_release_replay_step_v1(projection, classification)",
+        ),
+    }
+    for symbol, required_tokens in operational_required_tokens.items():
+        item = _production_trace_unique_function(
+            root_dir=root_dir,
+            relative=operational_relative,
+            symbol=symbol,
+            impl_name=None,
+            errors=errors,
+        )
+        if item is None:
+            continue
+        item_tokens = rust_code_tokens(item.source)
+        missing = [
+            token
+            for token in required_tokens
+            if _token_sequence_count(item_tokens, rust_code_tokens(token)) == 0
+        ]
+        if missing:
+            errors.append(
+                "production operational-correspondence wrapper is incomplete at "
+                f"{symbol}: missing exact code tokens {missing!r}"
+            )
+            continue
+        entry = _production_trace_rust_item_entry(
+            path=operational_relative,
+            kind="fn",
+            symbol=symbol,
+            item=item,
+        )
+        operational_items.append(entry)
+        production_items.append(entry)
+
+    replay_enums = rust_enum_items(
+        operational_source,
+        "ProductionInFlightFirstReleaseReplayStepV1",
+    )
+    if len(replay_enums) != 1 or _rust_item_is_test_only(replay_enums[0]):
+        errors.append(
+            "production operational-correspondence requires exactly one non-test "
+            "ProductionInFlightFirstReleaseReplayStepV1 enum"
+        )
+    else:
+        replay_enum_tokens = rust_code_tokens(replay_enums[0].source)
+        for variant in (
+            "ComposedNext",
+            "RecoverReservationSnapshotStutter",
+            "RepairPostCarrierEvidenceStutter",
+        ):
+            if _token_sequence_count(replay_enum_tokens, rust_code_tokens(variant)) != 1:
+                errors.append(
+                    "production trace replay classification must define exactly "
+                    f"one {variant} variant"
+                )
+        entry = _production_trace_rust_item_entry(
+            path=operational_relative,
+            kind="enum",
+            symbol="ProductionInFlightFirstReleaseReplayStepV1",
+            item=replay_enums[0],
+        )
+        operational_items.append(entry)
+        production_items.append(entry)
+
+    operational_statements = rust_top_level_statements(operational_source)
+    model_source_identity = _sha256_bytes(model_payload)
+    identity_words = [
+        model_source_identity[offset : offset + 16]
+        for offset in range(0, 64, 16)
+    ]
+    identity_literals = [
+        "0x" + "_".join(word[index : index + 4] for index in range(0, 16, 4))
+        for word in identity_words
+    ]
+    expected_operational_statements = {
+        "PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TRANSITION_WITNESS_VERSION": rust_code_tokens(
+            "pub(crate) const PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TRANSITION_WITNESS_VERSION: u16 = 1;"
+        ),
+        "PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TLA_SOURCE_SHA256": rust_code_tokens(
+            "pub(crate) const PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TLA_SOURCE_SHA256: "
+            "ProductionDigest256Projection = ProductionDigest256Projection { "
+            f"word0: {identity_literals[0]}, word1: {identity_literals[1]}, "
+            f"word2: {identity_literals[2]}, word3: {identity_literals[3]}, }};"
+        ),
+    }
+    for symbol, expected_tokens in expected_operational_statements.items():
+        matches = [
+            statement
+            for statement in operational_statements
+            if statement.tokens == expected_tokens
+        ]
+        if len(matches) != 1:
+            errors.append(
+                "production operational-correspondence constant is missing, "
+                f"ambiguous, or stale for {symbol}"
+            )
+            continue
+        statement = matches[0]
+        entry = {
+            "path": operational_relative,
+            "kind": "const",
+            "symbol": symbol,
+            "source_sha256": _sha256_bytes(statement.source.encode("utf-8")),
+            "token_sha256": _rust_statement_token_sha256(statement),
+        }
+        operational_items.append(entry)
+        production_items.append(entry)
+
     if shared_identity_entry is not None:
         production_items.append(shared_identity_entry)
     source_bindings: list[dict[str, Any]] = []
     model_by_symbol = {entry["symbol"]: entry for entry in model_symbols}
     core_by_symbol = {entry["symbol"]: entry for entry in core_items}
     verus_by_symbol = {entry["symbol"]: entry for entry in verus_items}
+    operational_by_symbol = {
+        entry["symbol"]: entry for entry in operational_items
+    }
+    operational_correspondence = {
+        "id": "first_release_transition_witness_v1",
+        "schema_version": 1,
+        "model_source_sha256": model_source_identity,
+        "action_mappings": action_mapping_entries,
+        "canonical_state_encoder": operational_by_symbol.get(
+            "canonical_first_release_state_bytes_v1"
+        ),
+        "state_digest_builder": operational_by_symbol.get(
+            "production_in_flight_first_release_state_digest_v1"
+        ),
+        "witness_builder": operational_by_symbol.get(
+            "production_in_flight_first_release_transition_witness_v1"
+        ),
+        "witness_authenticator": operational_by_symbol.get(
+            "authenticate_production_in_flight_first_release_transition_witness_v1"
+        ),
+        "trace_replay_reducer": operational_by_symbol.get(
+            "check_production_in_flight_first_release_replay_step_v1"
+        ),
+        "production_transition_checker": operational_by_symbol.get(
+            "check_production_in_flight_first_release_transition"
+        ),
+        "replay_classification": operational_by_symbol.get(
+            "ProductionInFlightFirstReleaseReplayStepV1"
+        ),
+        "witness_schema_version": operational_by_symbol.get(
+            "PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TRANSITION_WITNESS_VERSION"
+        ),
+        "model_source_identity": operational_by_symbol.get(
+            "PRODUCTION_IN_FLIGHT_FIRST_RELEASE_TLA_SOURCE_SHA256"
+        ),
+        "shared_transition_kernel": core_by_symbol.get(
+            "production_in_flight_first_release_transition_kernel"
+        ),
+        "shared_witness_binding_kernel": core_by_symbol.get(
+            "production_in_flight_first_release_witness_binding_kernel"
+        ),
+        "verus_witness_binding_kernel": verus_by_symbol.get(
+            "production_in_flight_first_release_witness_binding_kernel"
+        ),
+        "verus_witness_theorem": verus_by_symbol.get(
+            "production_in_flight_first_release_witness_refines_named_next"
+        ),
+        "digest_proof_boundary": "canonical-recomputation-plus-trusted-cryptography-contract",
+        "authenticated": True,
+    }
     snapshot_recovery_bridge_entries: list[dict[str, Any]] = []
     for binding in PRODUCTION_SNAPSHOT_RECOVERY_BRIDGE_BINDINGS:
         item = _production_trace_unique_function(
@@ -3652,6 +4286,7 @@ def _production_trace_extraction_source_snapshot(
                 "verus_theorem": verus_by_symbol.get(
                     "production_in_flight_reservation_snapshot_replay_refines_composed_stutter"
                 ),
+                "operational_correspondence_id": operational_correspondence["id"],
                 "bridge_symbols": snapshot_recovery_bridge_entries,
                 "authenticated": True,
             }
@@ -4109,6 +4744,7 @@ def _production_trace_extraction_source_snapshot(
                 "verus_theorem": verus_by_symbol.get(
                     "production_in_flight_first_release_transition_refines_named_next"
                 ),
+                "operational_correspondence_id": operational_correspondence["id"],
                 "authenticated": True,
             }
         )
@@ -4156,283 +4792,6 @@ def _production_trace_extraction_source_snapshot(
         "refinement_symbols": core_items,
         "production_symbols": production_items,
         "verus_theorems": verus_items,
+        "operational_correspondence": operational_correspondence,
         "source_bindings": source_bindings,
     }
-
-
-def _production_trace_ordered_token_sequence_error(
-    source_tokens: Sequence[str], required_tokens: Sequence[str]
-) -> str | None:
-    """Return a fail-closed error unless each token sequence occurs once in order."""
-
-    cursor = -1
-    for required in required_tokens:
-        needle = rust_code_tokens(required)
-        positions = [
-            index
-            for index in range(len(source_tokens) - len(needle) + 1)
-            if tuple(source_tokens[index : index + len(needle)]) == tuple(needle)
-        ]
-        if len(positions) != 1:
-            return (
-                f"ordered code token {required!r} must occur exactly once, "
-                f"found {len(positions)}"
-            )
-        if positions[0] <= cursor:
-            return f"ordered code token {required!r} moved before its predecessor"
-        cursor = positions[0]
-    return None
-
-
-def _production_trace_extraction_action_partition_errors() -> list[str]:
-    """Require concrete bindings plus explicit debt to cover the whole model."""
-
-    required = PRODUCTION_TRACE_EXTRACTION_REQUIRED_MODEL_ACTIONS
-    open_actions = PRODUCTION_TRACE_EXTRACTION_OPEN_MODEL_ACTIONS
-    bound_actions = tuple(
-        action
-        for binding in PRODUCTION_TRACE_EXTRACTION_BINDINGS
-        for action in binding["model_actions"]
-    )
-    required_set = set(required)
-    open_set = set(open_actions)
-    bound_set = set(bound_actions)
-    errors: list[str] = []
-    if len(required_set) != len(required):
-        errors.append(
-            "production trace-extraction required model-action inventory "
-            "contains duplicates"
-        )
-    if len(open_set) != len(open_actions):
-        errors.append(
-            "production trace-extraction open model-action inventory contains "
-            "duplicates"
-        )
-    overlap = [
-        action
-        for action in required
-        if action in open_set and action in bound_set
-    ]
-    missing = [action for action in required if action not in open_set | bound_set]
-    unexpected = sorted((open_set | bound_set) - required_set)
-    if overlap or missing or unexpected:
-        errors.append(
-            "production trace-extraction bindings and explicit open actions do "
-            "not partition the exact model-action inventory: "
-            f"overlap={overlap!r}, missing={missing!r}, unexpected={unexpected!r}"
-        )
-    return errors
-
-
-def _production_trace_extraction_ledger_dependency_snapshot(
-    ledger: dict[str, Any],
-) -> list[dict[str, str]]:
-    """Return the exact proved/trusted ledger slice used by this theorem."""
-
-    obligations = ledger.get("obligations")
-    if not isinstance(obligations, list):
-        raise ValueError(
-            "production trace-extraction evidence requires a proof obligation array"
-        )
-    by_id: dict[str, dict[str, Any]] = {}
-    for obligation in obligations:
-        if not isinstance(obligation, dict):
-            continue
-        obligation_id = obligation.get("id")
-        if not _nonempty_string(obligation_id):
-            continue
-        if obligation_id in by_id:
-            raise ValueError(
-                "production trace-extraction ledger dependency inventory contains "
-                f"duplicate obligation {obligation_id}"
-            )
-        by_id[obligation_id] = obligation
-
-    snapshot: list[dict[str, str]] = []
-    for obligation_id, expected_status in (
-        PRODUCTION_TRACE_EXTRACTION_LEDGER_DEPENDENCIES
-    ):
-        obligation = by_id.get(obligation_id)
-        if obligation is None:
-            raise ValueError(
-                "production trace-extraction ledger dependency is missing: "
-                f"{obligation_id}"
-            )
-        observed_status = obligation.get("status")
-        if observed_status != expected_status:
-            raise ValueError(
-                "production trace-extraction ledger dependency status drifted: "
-                f"{obligation_id} expected {expected_status}, found "
-                f"{observed_status!r}"
-            )
-        snapshot.append({"id": obligation_id, "status": expected_status})
-    return snapshot
-
-
-def build_production_trace_extraction_evidence(
-    ledger: dict[str, Any],
-    *,
-    tlaps_evidence: dict[str, Any],
-    verus_evidence: dict[str, Any],
-    cross_tool_evidence: dict[str, Any] | None,
-    artifacts: ProductionTraceExtractionArtifactPaths,
-    root_dir: Path = ROOT_DIR,
-    formal_dir: Path = FORMAL_DIR,
-) -> dict[str, Any]:
-    """Build the exact source- and backend-bound production theorem certificate."""
-
-    ledger_dependencies = _production_trace_extraction_ledger_dependency_snapshot(
-        ledger
-    )
-    partition_errors = _production_trace_extraction_action_partition_errors()
-    if partition_errors:
-        raise ValueError("\n".join(partition_errors))
-    if PRODUCTION_TRACE_EXTRACTION_OPEN_MODEL_ACTIONS:
-        raise ValueError(
-            "production trace-extraction evidence cannot be certified while "
-            "model actions remain unextracted: "
-            + ", ".join(PRODUCTION_TRACE_EXTRACTION_OPEN_MODEL_ACTIONS)
-        )
-    if not all(
-        isinstance(value, dict) for value in (tlaps_evidence, verus_evidence)
-    ):
-        raise ValueError(
-            "production trace-extraction evidence requires TLAPS and Verus "
-            "evidence objects"
-        )
-    formal_manifest = tlaps_evidence.get("source_manifest")
-    if not isinstance(formal_manifest, dict) or not _nonempty_string(
-        formal_manifest.get("sha256")
-    ):
-        raise ValueError("TLAPS evidence lacks its formal source manifest")
-    workspace_manifest = verus_evidence.get("source_manifest_sha256")
-    if not _nonempty_string(workspace_manifest):
-        raise ValueError("Verus evidence lacks its workspace source manifest")
-    component_evidence = {
-        "tlaps_sha256": _canonical_json_sha256(tlaps_evidence),
-        "verus_sha256": _canonical_json_sha256(verus_evidence),
-    }
-    if cross_tool_evidence is not None:
-        if not isinstance(cross_tool_evidence, dict):
-            raise ValueError("cross-tool evidence must be an object when supplied")
-        source_manifests = cross_tool_evidence.get("source_manifests")
-        if source_manifests != {
-            "formal_sha256": formal_manifest["sha256"],
-            "workspace_sha256": workspace_manifest,
-        }:
-            raise ValueError(
-                "cross-tool evidence does not link the exact formal and workspace "
-                "manifests"
-            )
-        if cross_tool_evidence.get("ledger_sha256") != _canonical_json_sha256(
-            ledger
-        ):
-            raise ValueError(
-                "cross-tool evidence does not link the exact proof ledger"
-            )
-        if cross_tool_evidence.get("component_evidence") != component_evidence:
-            raise ValueError(
-                "cross-tool evidence does not link the exact backend evidence"
-            )
-
-    source_snapshot = _production_trace_extraction_source_snapshot(
-        root_dir=root_dir, formal_dir=formal_dir
-    )
-    artifact_entries = [
-        _production_trace_artifact_entry("proof_ledger", artifacts.ledger),
-        _production_trace_artifact_entry("tlaps_evidence", artifacts.evidence),
-        _production_trace_artifact_entry("verus_evidence", artifacts.verus_evidence),
-        _production_trace_artifact_entry("verus_log", artifacts.verus_log),
-    ]
-    if artifacts.cross_tool_evidence is not None:
-        artifact_entries.append(
-            _production_trace_artifact_entry(
-                "cross_tool_evidence", artifacts.cross_tool_evidence
-            )
-        )
-    return {
-        "schema_version": PRODUCTION_TRACE_EXTRACTION_EVIDENCE_SCHEMA_VERSION,
-        "certificate_type": "production_trace_extraction_theorem",
-        "theorem": PRODUCTION_TRACE_EXTRACTION_THEOREM,
-        "canonical_encoding": PRODUCTION_TRACE_EXTRACTION_CANONICAL_ENCODING,
-        "backend_verification": True,
-        "workspace_source_manifest_sha256": workspace_manifest,
-        "formal_source_manifest_sha256": formal_manifest["sha256"],
-        "multilane_source_manifest_sha256": source_snapshot[
-            "multilane_source_manifest_sha256"
-        ],
-        "artifacts": artifact_entries,
-        "model_sources": source_snapshot["model_sources"],
-        "model_symbols": source_snapshot["model_symbols"],
-        "refinement_symbols": source_snapshot["refinement_symbols"],
-        "production_symbols": source_snapshot["production_symbols"],
-        "verus_theorems": source_snapshot["verus_theorems"],
-        "source_bindings": source_snapshot["source_bindings"],
-        "proof_linkage": {
-            "ledger_document_sha256": _canonical_json_sha256(ledger),
-            "tlaps_document_sha256": _canonical_json_sha256(tlaps_evidence),
-            "verus_document_sha256": _canonical_json_sha256(verus_evidence),
-            "cross_tool_document_sha256": (
-                None
-                if cross_tool_evidence is None
-                else _canonical_json_sha256(cross_tool_evidence)
-            ),
-            "cross_tool_ledger_sha256": (
-                None
-                if cross_tool_evidence is None
-                else cross_tool_evidence["ledger_sha256"]
-            ),
-            "component_evidence": component_evidence,
-            "verus_log_sha256": verus_evidence.get("log_sha256"),
-            "multilane_dependency_completion": True,
-            "multilane_ledger_dependencies": ledger_dependencies,
-            "global_machine_checked_completion": ledger.get(
-                "machine_checked_completion"
-            ),
-        },
-    }
-
-
-def _production_trace_extraction_evidence_errors(
-    ledger: dict[str, Any],
-    observed: dict[str, Any] | None,
-    *,
-    tlaps_evidence: dict[str, Any] | None,
-    verus_evidence: dict[str, Any] | None,
-    cross_tool_evidence: dict[str, Any] | None,
-    artifacts: ProductionTraceExtractionArtifactPaths | None,
-    root_dir: Path = ROOT_DIR,
-    formal_dir: Path = FORMAL_DIR,
-) -> list[str]:
-    if observed is None:
-        return []
-    if not isinstance(observed, dict):
-        return ["production trace-extraction evidence must be a JSON object"]
-    if artifacts is None:
-        return ["production trace-extraction evidence lacks exact artifact paths"]
-    if not all(
-        isinstance(value, dict) for value in (tlaps_evidence, verus_evidence)
-    ):
-        return [
-            "production trace-extraction evidence requires linked TLAPS and "
-            "Verus evidence"
-        ]
-    try:
-        expected = build_production_trace_extraction_evidence(
-            ledger,
-            tlaps_evidence=tlaps_evidence,
-            verus_evidence=verus_evidence,
-            cross_tool_evidence=cross_tool_evidence,
-            artifacts=artifacts,
-            root_dir=root_dir,
-            formal_dir=formal_dir,
-        )
-    except (OSError, UnicodeDecodeError, ValueError) as error:
-        return [f"production trace-extraction theorem cannot be authenticated: {error}"]
-    mismatch = _first_json_mismatch(expected, observed)
-    if mismatch is not None:
-        return [
-            "production trace-extraction evidence does not match the canonical "
-            f"current theorem certificate at {mismatch}"
-        ]
-    return []

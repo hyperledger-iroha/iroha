@@ -1,0 +1,351 @@
+direct-lifecycle-001	Busy(PreparedDirectValidationSucceededBusy<'a>)
+direct-lifecycle-001	Inactive(PreparedDirectValidationSucceededInactive<'a>)
+direct-lifecycle-001	NoEffect(PreparedDirectValidationSucceededNoEffect<'a>)
+direct-lifecycle-001	Apply(PreparedDirectValidationSucceededApply<'a>)
+direct-lifecycle-001	Persist(PreparedDirectValidationSucceededPersist<'a>)
+direct-lifecycle-002	#[derive(Clone
+direct-lifecycle-002	fn new(
+direct-lifecycle-002	fn commit(
+direct-lifecycle-002	fn install(
+direct-lifecycle-002	into_parts
+direct-lifecycle-002	Vec<u8>
+direct-lifecycle-002	WalRecord
+direct-lifecycle-002	BodyPipelineCompletionEvidence
+direct-lifecycle-002	AdapterOutcome
+direct-lifecycle-002	encode_wal_entry
+direct-lifecycle-003	drive_effects(
+direct-lifecycle-003	wal.append(
+direct-lifecycle-003	step_with_completion_evidence(
+direct-lifecycle-003	deferred_completions
+direct-lifecycle-003	serviced_candidates
+direct-lifecycle-003	producer_continuations
+direct-lifecycle-003	LifecycleCoordinator
+direct-lifecycle-003	v2_runtime
+direct-lifecycle-003	.commit(
+direct-lifecycle-004	Busy(PreparedDirectValidationFailedBusy<'a>)
+direct-lifecycle-004	Inactive(PreparedDirectValidationFailedInactive<'a>)
+direct-lifecycle-004	NoEffect(PreparedDirectValidationFailedNoEffect<'a>)
+direct-lifecycle-004	Report(PreparedDirectValidationFailedReport<'a>)
+direct-lifecycle-005	#[derive(Clone
+direct-lifecycle-005	fn new(
+direct-lifecycle-005	fn commit(
+direct-lifecycle-005	fn install(
+direct-lifecycle-005	into_parts
+direct-lifecycle-005	Vec<u8>
+direct-lifecycle-005	encode_wal_entry
+direct-lifecycle-006	ValidatedBodyReceipt
+direct-lifecycle-006	self.validation_failed(
+direct-lifecycle-006	BodyPipelineCompletionEvidence
+direct-lifecycle-006	AdapterOutcome
+direct-lifecycle-006	WalRecord
+direct-lifecycle-006	drive_effects(
+direct-lifecycle-006	wal.append(
+direct-lifecycle-006	step_with_completion_evidence(
+direct-lifecycle-006	deferred_completions
+direct-lifecycle-006	serviced_candidates
+direct-lifecycle-006	producer_continuations
+direct-lifecycle-006	LifecycleCoordinator
+direct-lifecycle-006	v2_runtime
+direct-lifecycle-006	.commit(
+direct-lifecycle-007	ValidatedBusy
+direct-lifecycle-007	ValidatedInactive
+direct-lifecycle-007	ValidatedNoEffect
+direct-lifecycle-007	ValidatedApply
+direct-lifecycle-007	ValidatedPersist
+direct-lifecycle-007	RejectedBusy
+direct-lifecycle-007	RejectedInactive
+direct-lifecycle-007	RejectedNoEffect
+direct-lifecycle-007	RejectedReport
+direct-lifecycle-008	PreparedReadyDurableValidatePersistPublication
+direct-lifecycle-008	reducer::WalRecord::PrepareIntent(vote)
+direct-lifecycle-008	reducer::WalRecord::LockAndCommit { prepare, vote }
+direct-lifecycle-008	vote.phase() == reducer::Phase::Commit
+direct-lifecycle-008	next_registry.encode_wal_entry
+direct-lifecycle-008	reducer::Event::Persisted
+direct-lifecycle-008	continuation_effects.len() != 1
+direct-lifecycle-008	reducer::SignableMessage::Vote(vote)
+direct-lifecycle-008	expected_wal_sequence.checked_add(1)
+direct-lifecycle-008	next_reducer.pending_persistence_record().is_some()
+direct-lifecycle-009	fn commit(
+direct-lifecycle-009	fn install(
+direct-lifecycle-009	into_parts
+direct-lifecycle-009	PreparedReadyDurableValidateExecution
+direct-lifecycle-009	ReadyValidatedAdapterAuthority
+direct-lifecycle-009	ReadyRejectedAdapterAuthority
+direct-lifecycle-009	ValidatedBodyReceipt::
+direct-lifecycle-009	DurableBodyReceipt::
+direct-lifecycle-009	rejection_reason
+direct-lifecycle-009	wal.append(
+direct-lifecycle-009	drive_effects(
+direct-lifecycle-009	publish_status(
+direct-lifecycle-009	fn encoded_wal_payload(
+direct-lifecycle-009	fn sign_effect(
+direct-lifecycle-009	fn persisted_event(
+direct-lifecycle-010	PreparedReadyDurableValidateBoundSignPublication
+direct-lifecycle-010	PreparedReadyDurableValidatePersistedSign
+direct-lifecycle-010	ReadyValidateSignPredecessorAuthority
+direct-lifecycle-010	.project_successor(&self.sign_effect, self.registered_prepare.as_ref())
+direct-lifecycle-010	adapter.wal.append(&encoded_wal_payload)
+direct-lifecycle-010	LiveWalFrameIdentity::from_append_receipt(frame, receipt, persistence_id)
+direct-lifecycle-010	bind_exact_validate_sign_pending(child_pending)
+direct-lifecycle-010	impl Drop for PreparedReadyDurableValidatePersistedSign
+direct-lifecycle-010	self.adapter.fail_closed = true
+direct-lifecycle-010	registry_work: Option<PreparedLiveValidateSignRegistryWork>
+direct-lifecycle-010	committed_status: Option<wire::SumeragiV2Status>
+direct-lifecycle-010	let committed_status = adapter.status()
+direct-lifecycle-010	work.install_into(reservation)
+direct-lifecycle-010	self.adapter.pending_persistence_id = None
+direct-lifecycle-010	self.adapter.record_reducer_outcome(
+direct-lifecycle-010	.log_body_progress(&validation_event, reducer::StepDisposition::Applied, 1)
+direct-lifecycle-010	self.armed = false
+direct-lifecycle-010	super::status::set_v2_status(committed_status)
+direct-lifecycle-011	?
+direct-lifecycle-011	return Err
+direct-lifecycle-011	publish_status(
+direct-lifecycle-011	.wal.append(
+direct-lifecycle-012	LiveWalFrameIdentity::for_test
+direct-lifecycle-012	fn into_parts(
+direct-lifecycle-012	fn effect(
+direct-lifecycle-012	fn pending(
+direct-lifecycle-012	fn receipt(
+direct-lifecycle-012	fn locator(
+direct-lifecycle-012	fn commit(
+direct-lifecycle-012	fn install(
+direct-lifecycle-012	LifecycleCoordinator
+direct-lifecycle-012	persist_durable_projection
+direct-lifecycle-013	PreparedReadyDurableValidateExecution
+direct-lifecycle-013	ReadyDurableValidateOutcomeKind
+direct-lifecycle-013	with_validated_preview
+direct-lifecycle-013	with_rejected_preview
+direct-lifecycle-013	FnOnce
+direct-lifecycle-013	-> R
+direct-lifecycle-013	.commit(
+direct-lifecycle-013	wal.append(
+direct-lifecycle-013	drive_effects(
+direct-lifecycle-013	step_with_completion_evidence(
+direct-lifecycle-013	EffectWorkId
+direct-lifecycle-013	BodyValidationTask
+direct-lifecycle-013	deferred_completions
+direct-lifecycle-013	serviced_candidates
+direct-lifecycle-013	producer_continuations
+direct-lifecycle-013	LifecycleCoordinator
+direct-lifecycle-013	v2_runtime
+direct-lifecycle-013	rejection_reason
+direct-lifecycle-013	reducer::Event::
+direct-lifecycle-014	self.reducer.durable_state().last_id().get()
+direct-lifecycle-014	self.wal.recovered_records().last()
+direct-lifecycle-014	self.authenticate_recovered_wal_frame(frame)?
+direct-lifecycle-014	envelope.persistence_id != durable_last_id
+direct-lifecycle-015	startup_effects.len() > MAX_ADAPTER_EFFECTS_PER_MACRO_STEP
+direct-lifecycle-015	self.reducer.awaiting_signature()
+direct-lifecycle-015	.unsigned_vote_to_wire(*awaiting_vote)?
+direct-lifecycle-015	vote.round != vote.proposal_round
+direct-lifecycle-015	vote.proposal_round.context_id != self.wire_context.id()
+direct-lifecycle-015	vote.proposal_round.height != self.wire_context.height
+direct-lifecycle-015	self.wal.recovered_records().iter().rev()
+direct-lifecycle-015	self.authenticate_recovered_wal_frame(frame)?
+direct-lifecycle-015	WalRecordV2::PrepareIntent(candidate)
+direct-lifecycle-015	WalRecordV2::LockAndCommit {
+direct-lifecycle-015	vote: candidate
+direct-lifecycle-015	prepare.round == prepare.proposal_round
+direct-lifecycle-015	commit_intent_for_lock(locked)
+direct-lifecycle-015	self.registry.reducer_qc_matches_wire(locked, &prepare)
+direct-lifecycle-015	prepare.execution_commitment
+direct-lifecycle-015	vote.execution_commitment
+direct-lifecycle-015	RecoveredWalVoteReplayEvidenceV1::from_sealed_recovered_vote
+direct-lifecycle-015	startup_effects.remove(effect_index)
+direct-lifecycle-015	RecoveredWalVoteSign {
+direct-lifecycle-016	FnOnce
+direct-lifecycle-016	LifecycleCoordinator
+direct-lifecycle-016	CandidateAdmission
+direct-lifecycle-016	wal.append(
+direct-lifecycle-016	drive_effects(
+direct-lifecycle-016	step_reducer(
+direct-lifecycle-016	publish_status(
+direct-lifecycle-016	for_test(
+direct-lifecycle-016	pub(crate) fn authenticate_recovered_wal_vote_sign(
+direct-lifecycle-016	self.wal.recovered_records().last()
+direct-lifecycle-017	wal_identity: RecoveredWalFrameIdentity
+direct-lifecycle-017	fn wal_identity_is_exact(&self) -> bool
+direct-lifecycle-017	replay_evidence: RecoveredWalVoteReplayEvidenceV1
+direct-lifecycle-017	fn replay_evidence_is_exact(&self) -> bool
+direct-lifecycle-017	predecessor_effect: AdapterEffect
+direct-lifecycle-017	predecessor_pending: PendingRuntimeEffectBinding
+direct-lifecycle-017	pending: PendingRuntimeEffectBinding
+direct-lifecycle-017	_prepare_certificate: Option<wire::QuorumCertificate>
+direct-lifecycle-017	CommitSuccessorTagRelation::RecoveredMonotone
+direct-lifecycle-017	fn into_ledger_lifecycle_projection(
+direct-lifecycle-017	fn into_durable_lifecycle_projection(
+direct-lifecycle-017	RecoveredWalCandidateProjectionPermit::new()
+direct-lifecycle-017	_linearity: RecoveredWalCandidateProjectionLinearity
+direct-lifecycle-018	#[derive(Clone
+direct-lifecycle-018	into_effect_and_pending
+direct-lifecycle-018	into_parts
+direct-lifecycle-018	fn predecessor_effect(
+direct-lifecycle-018	fn predecessor_pending(
+direct-lifecycle-018	pub(crate) const fn effect(
+direct-lifecycle-018	pub(crate) const fn pending(
+direct-lifecycle-019	LiveExact
+direct-lifecycle-019	RecoveredMonotone
+direct-lifecycle-019	predecessor == successor
+direct-lifecycle-019	successor.view() == vote_round.view
+direct-lifecycle-019	predecessor.generation() == successor.generation()
+direct-lifecycle-019	predecessor.view() >= vote_round.view
+direct-lifecycle-019	predecessor.view() <= successor.view()
+direct-lifecycle-019	recovered_prepare_matches_commit_vote
+direct-lifecycle-019	prepare.execution_commitment == vote.execution_commitment
+direct-lifecycle-020	pub(crate) struct RecoveredWalVoteReplayEvidenceV1
+direct-lifecycle-020	locator: PersistedWalFrameLocatorV1
+direct-lifecycle-020	fn from_sealed_recovered_vote(
+direct-lifecycle-020	fn exactly_matches_recovered_vote(
+direct-lifecycle-020	fn project_recovered_vote_candidate(
+direct-lifecycle-020	source.locator.exactly_matches_runtime(locator)
+direct-lifecycle-020	LifecycleReplayAuthorityV1::decode_canonical
+direct-lifecycle-020	wire::GlobalPhase::Prepare => tag.view() == vote.round.view
+direct-lifecycle-020	wire::GlobalPhase::Commit => tag.view() >= vote.round.view
+direct-lifecycle-020	wire::GlobalPhase::Prepare => self.tag.view == vote.round.view
+direct-lifecycle-020	wire::GlobalPhase::Commit => true
+direct-lifecycle-021	struct ReplayWalLocatorV1
+direct-lifecycle-021	pub(crate) fn encoded(
+direct-lifecycle-021	pub(crate) fn into_parts(
+direct-lifecycle-021	pub(crate) fn locator(
+direct-lifecycle-021	pub(crate) fn action(
+direct-lifecycle-022	struct RecoveredDecisionApplyReplayLineageV1
+direct-lifecycle-022	fetch: LifecycleReplayAuthorityV1
+direct-lifecycle-022	body: RecoveredDecisionBodyPipelineReplayFamilyV1
+direct-lifecycle-022	apply: LifecycleReplayAuthorityV1
+direct-lifecycle-022	BodyPipelineOriginV1::RecoveredDecision
+direct-lifecycle-022	WalReplayActionV1::FetchDecision
+direct-lifecycle-022	WalReplayActionV1::ApplyDecision
+direct-lifecycle-022	fn is_stage_closed(&self, context: LifecycleContext) -> bool
+direct-lifecycle-022	DurableContinuationEdge::FetchToStore
+direct-lifecycle-022	DurableContinuationEdge::StoreToValidate
+direct-lifecycle-022	DurableContinuationEdge::ValidateToApply
+direct-lifecycle-023	parent.exactly_matches_recovered_vote(&recovered)
+direct-lifecycle-023	parent.runtime_causal_lifecycle_key()
+direct-lifecycle-023	parent.inherited_prepare_authority()
+direct-lifecycle-023	project_recovered_wal_vote_successor(&predecessor, recovered)
+direct-lifecycle-024	RuntimeEffectOwnership
+direct-lifecycle-024	RuntimeLifecycleOrdinalSource
+direct-lifecycle-024	lifecycle_ordinal
+direct-lifecycle-024	fresh_for_test
+direct-lifecycle-024	into_parts
+direct-lifecycle-024	pub(crate) fn effect(
+direct-lifecycle-024	pub(crate) fn pending(
+direct-lifecycle-025	store: &'store mut V2BodyStore
+direct-lifecycle-025	impl Drop for RecoveredValidatedBodyCut<'_>
+direct-lifecycle-025	self.store.validated.insert(self.key, validated)
+direct-lifecycle-025	pub(super) fn exactly_matches_ledger_parent
+direct-lifecycle-025	pub(super) fn into_validation_outcome
+direct-lifecycle-025	pub(in crate::sumeragi) struct RecoveredDecisionApplyBodyCut<'store>
+direct-lifecycle-025	store_identity: V2BodyStoreInstanceIdentity
+direct-lifecycle-025	context: wire::HeightContext
+direct-lifecycle-025	envelope: StoredBodyEnvelope
+direct-lifecycle-025	impl Drop for RecoveredDecisionApplyBodyCut<'_>
+direct-lifecycle-025	a detached recovered Decision body cannot collide while restoring
+direct-lifecycle-025	wire::GlobalPhase::Prepare => recovered.tag().view() == vote.round.view
+direct-lifecycle-025	wire::GlobalPhase::Commit => recovered.tag().view() >= vote.round.view
+direct-lifecycle-026	pub(crate) struct RecoveredValidatedBodyCut
+direct-lifecycle-026	fn receipt(
+direct-lifecycle-026	fn into_receipt(
+direct-lifecycle-026	into_parts
+direct-lifecycle-026	fn manifest(
+direct-lifecycle-026	fn body(
+direct-lifecycle-027	pub(crate) struct RevalidatedV2BodyStore(V2BodyStore)
+direct-lifecycle-027	pub(crate) fn into_revalidated_startup(
+direct-lifecycle-027	self.ensure_recovered_markers_revalidated()?
+direct-lifecycle-027	fn matches_context(&self, context: &wire::HeightContext)
+direct-lifecycle-027	fn detach_recovered_decision_apply_body(
+direct-lifecycle-027	fn into_lifecycle_owner_store(
+direct-lifecycle-027	if &self.0.context != expected_context
+direct-lifecycle-028	_fetch: AuthenticatedRecoveredWalDecisionFetchProjection
+direct-lifecycle-028	_body: RecoveredDecisionApplyBodyCut<'store>
+direct-lifecycle-028	RecoveredDecisionApplyReplayLineageV1
+direct-lifecycle-028	_staged: super::v2::RecoveredDecisionApplyStagedAdapterV1
+direct-lifecycle-028	RecoveredDecisionApplyAdapterPreviewFailure<'store>
+direct-lifecycle-029	fn effect(
+direct-lifecycle-029	fn pending(
+direct-lifecycle-029	fn candidate(
+direct-lifecycle-029	fn body(
+direct-lifecycle-029	fn replay(
+direct-lifecycle-029	into_parts
+direct-lifecycle-030	let mut comparison_registry = self.registry.clone()
+direct-lifecycle-030	prepare_direct_certified_body_available
+direct-lifecycle-030	prepare_direct_body_stored
+direct-lifecycle-030	prepare_direct_validation_succeeded
+direct-lifecycle-030	apply_certificate == &certificate
+direct-lifecycle-030	project_decision_apply_pending_lineage
+direct-lifecycle-030	project_certified_fetch_store_successor
+direct-lifecycle-030	project_store_validate_successor
+direct-lifecycle-030	project_validate_apply_successor
+direct-lifecycle-030	RecoveredDecisionApplyAdapterRollback
+direct-lifecycle-030	reducer_fence_generation
+direct-lifecycle-030	last_progress
+direct-lifecycle-030	rollback.restore(&mut adapter)
+direct-lifecycle-031	.commit()
+direct-lifecycle-031	commit_recovered_decision_apply
+direct-lifecycle-031	CandidateAdmission
+direct-lifecycle-031	LifecycleCoordinator
+direct-lifecycle-031	LifecycleWorkRegistry
+direct-lifecycle-031	.wal.append(
+direct-lifecycle-031	publish_status(
+direct-lifecycle-032	fn authenticate_recovered_wal_validate_parent(
+direct-lifecycle-032	recovered.prepare_certificate().is_none()
+direct-lifecycle-032	prepare.execution_commitment == vote.execution_commitment
+direct-lifecycle-032	wire::GlobalPhase::Prepare => recovered.tag().view() == vote.round.view
+direct-lifecycle-032	wire::GlobalPhase::Commit => recovered.tag().view() >= vote.round.view
+direct-lifecycle-032	LifecycleStageKind::ValidateBody
+direct-lifecycle-032	DurableContinuation::None
+direct-lifecycle-032	TerminalOutcome::Advanced
+direct-lifecycle-032	pub(crate) fn matches_durable_receipt(
+direct-lifecycle-032	pub(in crate::sumeragi) fn project_recovered_candidate(
+direct-lifecycle-032	Hash::prehashed(*self.owner.causal_root().digest().as_bytes())
+direct-lifecycle-033	into_parts
+direct-lifecycle-033	pub(crate) fn candidate(
+direct-lifecycle-033	pub(crate) fn ordinal(
+direct-lifecycle-033	RuntimeEffectOwnership
+direct-lifecycle-033	RuntimeLifecycleOrdinalSource
+direct-lifecycle-034	store: super::ledger::LifecycleLedgerStoreV1
+direct-lifecycle-034	opened: super::ledger::LifecycleLedgerV1
+direct-lifecycle-034	struct PersistedRecoveredWalValidateLedger<'registry>
+direct-lifecycle-034	struct InstalledRecoveredWalSignStorage<'registry>
+direct-lifecycle-034	persist_recovered_wal_repair
+direct-lifecycle-034	install_recovered_wal_sign
+direct-lifecycle-034	authenticate_durable_certified_fetch_startup(verified, body_store)
+direct-lifecycle-034	assemble_storage_only_with_recovered_wal_sign_and_durable_fetch_startup
+direct-lifecycle-034	install_alongside_recovered_wal_authority
+direct-lifecycle-034	open_with_exact_store_authority(authority, store, payload_store, recovery)
+direct-lifecycle-034	let body_store_identity = body_store.instance_identity()
+direct-lifecycle-034	let payload_store_identity = payload_store.instance_identity()
+direct-lifecycle-034	ProductionOpenedRecoveredWalSignLifecycleCut
+direct-lifecycle-035	ledger_root
+direct-lifecycle-035	LifecycleLedgerStoreV1::open(
+direct-lifecycle-035	fn into_parts(
+direct-lifecycle-035	pub(crate) fn store(
+direct-lifecycle-035	pub(crate) fn ledger(
+direct-lifecycle-036	verified: VerifiedHeightContext
+direct-lifecycle-036	registry_identity: ConcreteLifecycleWorkRegistryInstanceIdentity
+direct-lifecycle-036	V2BodyStoreInstanceIdentity
+direct-lifecycle-036	CertifiedServePayloadStoreInstanceIdentity
+direct-lifecycle-037	opened: OpenedRecoveredWalSignLifecycleCut<'registry>
+direct-lifecycle-037	verified: VerifiedHeightContext
+direct-lifecycle-037	V2BodyStoreInstanceIdentity
+direct-lifecycle-037	CertifiedServePayloadStoreInstanceIdentity
+direct-lifecycle-038	verified: VerifiedHeightContext,
+direct-lifecycle-038	body_store_identity:
+direct-lifecycle-038	payload_store_identity:
+direct-lifecycle-039	struct AuthenticatedRecoveredWalVoteProjection
+direct-lifecycle-039	_permit: RecoveredWalCandidateProjectionPermit
+direct-lifecycle-039	RecoveredValidatePayloadAuthority::Ledger(parent)
+direct-lifecycle-039	RecoveredValidatePayloadAuthority::Durable
+direct-lifecycle-039	successor.into_ledger_lifecycle_projection(verified, parent)
+direct-lifecycle-039	successor.into_durable_lifecycle_projection(verified, receipt, replay_evidence)
+direct-lifecycle-040	projection::admission_request(
+direct-lifecycle-040	bind_projected_candidate(
+direct-lifecycle-040	predecessor_effect()
+direct-lifecycle-040	predecessor_pending()
+direct-lifecycle-040	successor.pending()
+direct-lifecycle-041	pub(super) const fn parent(&self)
+direct-lifecycle-041	pub(super) const fn child(&self)
+direct-lifecycle-041	pub(in crate::sumeragi) const fn parent(&self)
+direct-lifecycle-041	pub(in crate::sumeragi) const fn child(&self)

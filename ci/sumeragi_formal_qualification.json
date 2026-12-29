@@ -1,0 +1,60 @@
+{
+  "formal_workspace": {
+    "cargo_manifest": {
+      "bytes": 581,
+      "sha256": "040e35912408afa7b42172a2caa030579adf124b32b0291905b8aaef6db5be98"
+    },
+    "harness_lock": {
+      "bytes": 3655,
+      "sha256": "9c49a60551d9f66c8786f2497cb107fb3214fb3420c4f5c23ba3d24814b3f97e"
+    }
+  },
+  "formal_tools": {
+    "payload_tree": {
+      "bytes": null,
+      "files": null,
+      "sha256": null
+    },
+    "requirements": {
+      "apalache": {
+        "archive_sha256": "e0ebea7e45c8f99df8d92f2755101dda84ab71df06d1ec3a21955d3b53a886e2",
+        "jar_sha256": "1ac65e9c16595c19241519b209c8055d1aa79bf718f23df7cde5cf9b3dd88f2a",
+        "launcher_sha256": "bda52d2dbdbc7f6e95289a69dfe7ddeb162493ddd3501898d33ea7d1da3a8cd7",
+        "version": "0.52.2"
+      },
+      "java": {
+        "distribution": "temurin",
+        "major": 17
+      },
+      "rust": {
+        "release": "1.93.1"
+      },
+      "tla2tools": {
+        "jar_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+        "version": "1.7.4"
+      },
+      "tlapm": {
+        "archive_sha256": "a686da5dc31892edcd02f25bb14061427e29e16317002d43c5b5be970d1d5daf",
+        "commit": "3ab43c7ff31db4ced850619d4746fa4c841a7681",
+        "linux_asset_id": "482292328",
+        "version": "1.6.0-pre"
+      },
+      "verus": {
+        "archive_sha256": "d234121e38718860e00edaadd2807278f720f9715f8d6c90e22f5d606be92cf1",
+        "platform": "x86-linux",
+        "version": "0.2026.05.31.5dd6d83"
+      }
+    }
+  },
+  "input_bundle": {
+    "artifact_id": null,
+    "bytes": null,
+    "sha256": null
+  },
+  "qualification": "pending",
+  "reason": "Pending an independently reviewed immutable formal-input bundle and authenticated executor; no formal tool or Cargo workload may start.",
+  "required_source_commit": null,
+  "reviewed_by": null,
+  "schema_version": 1,
+  "workspace_source_manifest_sha256": null
+}
